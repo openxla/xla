@@ -1254,6 +1254,10 @@ class HloModule {
     // This method will create `OriginalValue` and placeholder `OriginalArray`s
     // for `new_inst` if they don't already exist and a recovery is
     // established.
+    //
+    // This method is a no-op unless the
+    // `xla_enable_original_value_recovery_table` debug option of the module
+    // containing `old_inst` is enabled.
     void AddRecoveryComputation(
         const HloInstruction* old_inst, HloInstruction* new_inst,
         std::function<std::optional<std::unique_ptr<HloModule>>(

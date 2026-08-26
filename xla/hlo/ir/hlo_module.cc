@@ -2180,6 +2180,14 @@ void HloModule::OriginalValueRecoveryTable::AddRecoveryComputation(
         const ShapeIndex& index, const OriginalArray& old_original_array,
         const xla::Shape& old_array_shape, const xla::Shape& new_array_shape)>&&
         build_recovery_computation) {
+  // The recovery table is only populated when it is explicitly enabled, since
+  // building the recovery computations can be expensive.
+  const HloModule* module = old_inst->GetModule();
+  if (module == nullptr || !module->config()
+                                .debug_options()
+                                .xla_enable_original_value_recovery_table()) {
+    return;
+  }
   CHECK(ShapeUtil::EqualStructure(old_inst->shape(), new_inst->shape()));
   std::shared_ptr<OriginalValue> old_original_value =
       old_inst->original_value();

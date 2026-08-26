@@ -20,6 +20,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_original_value.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
@@ -34,7 +35,16 @@ namespace xla {
 namespace {
 
 using PropagateOriginalValueTest = HloHardwareIndependentTestBase;
-using OriginalValueRecoveryTableTest = HloHardwareIndependentTestBase;
+
+class OriginalValueRecoveryTableTest : public HloHardwareIndependentTestBase {
+ protected:
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options =
+        HloHardwareIndependentTestBase::GetDebugOptionsForTest();
+    debug_options.set_xla_enable_original_value_recovery_table(true);
+    return debug_options;
+  }
+};
 
 TEST_F(PropagateOriginalValueTest, Clone) {
   HloComputation::Builder builder(TestName());
@@ -218,8 +228,7 @@ ENTRY %main (param0: (f32[5]{0}, f32[5]{0})) -> f32[1,2,3,5,1] {
   RunAndFilecheckHloRewrite(hlo_string, AlgebraicSimplifier(options));
 }
 
-TEST_F(OriginalValueRecoveryTableTest,
-       ReplicatedShardingPropagatesOriginalValue) {
+TEST_F(PropagateOriginalValueTest, ReplicatedShardingPropagatesOriginalValue) {
   constexpr absl::string_view hlo_string = R"hlo(
 // CHECK-NOT: origin_recovery_table
 // CHECK:       ENTRY %[[COMPUTATION:.*]] (param: f32[4]) -> f32[4]
@@ -240,6 +249,51 @@ ENTRY %main (a: f32[4]) -> f32[4] {
   options.allow_module_signature_change = true;
 
   RunAndFilecheckHloRewrite(hlo_string, spmd::SpmdPartitioner(2, 1, options));
+}
+
+TEST_F(PropagateOriginalValueTest,
+       AlgebraicSimplifierDoesNotPopulateRecoveryTableByDefault) {
+  constexpr absl::string_view hlo_string = R"(
+// CHECK-NOT: origin_recovery_table
+// CHECK:     %param0 = f32[5]{0} parameter(0), origin={{[{]}}{"param0"}}
+// CHECK:     ROOT %broadcast = f32[1,2,3,5,1]{4,3,2,1,0} broadcast(%param0), dimensions={3}{{$}}
+
+HloModule test
+
+ENTRY %ReshapeAndBroadcastMerged (param0: f32[5]) -> f32[1,2,3,5,1] {
+  %param0 = f32[5]{0} parameter(0), origin={{"param0"}}
+  %reshape = f32[1,5,1]{2,1,0} reshape(%param0), origin={{"reshape"}}
+  ROOT %broadcast = f32[1,2,3,5,1]{4,3,2,1,0} broadcast(%reshape), dimensions={0,3,4}
+}
+  )";
+
+  AlgebraicSimplifierOptions options;
+  RunAndFilecheckHloRewrite(hlo_string, AlgebraicSimplifier(options));
+}
+
+TEST_F(PropagateOriginalValueTest,
+       SpmdPartitionerDoesNotPopulateRecoveryTableByDefault) {
+  constexpr absl::string_view hlo_string = R"hlo(
+HloModule test, num_partitions=2
+
+ENTRY %main (param0: f32[4]) -> f32[4] {
+  %param0 = f32[4]{0} parameter(0), sharding={devices=[2]<=[2]}, origin={{"param0"}}
+  ROOT %negate = f32[4]{0} negate(%param0), sharding={devices=[2]<=[2]}, origin={{"negate"}}
+}
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  spmd::SpmdPartitionerOptions options;
+  options.allow_module_signature_change = true;
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      RunHloPass(spmd::SpmdPartitioner(/*num_partitions=*/2,
+                                       /*num_replicas=*/1, options),
+                 module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_TRUE(module->original_value_recovery_table().empty());
+  EXPECT_EQ(module->entry_computation()->root_instruction()->original_value(),
+            nullptr);
 }
 }  // namespace
 }  // namespace xla
