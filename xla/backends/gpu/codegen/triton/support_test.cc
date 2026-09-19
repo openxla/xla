@@ -3875,7 +3875,8 @@ ENTRY triton_computation {
   input = f16[1,5,6,2] parameter(0)  // N=1, H=5, W=6, C_in=2
   kernel = f16[3,3,2,3] parameter(1) // H=3, W=3, C_in=2, C_out=3
   ROOT conv = f16[1,2,2,3] convolution(input, kernel),
-    window={size=3x3 stride=2x2}, dim_labels=b01f_01io->b01f
+    window={size=3x3 stride=2x2}, dim_labels=b01f_01io->b01f,
+    backend_config={"sizes":["1","1","16"]}
 })";
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
@@ -3892,8 +3893,9 @@ ENTRY triton_computation {
   input = f16[1,5,6,2] parameter(0)  // N=1, H=5, W=6, C_in=2
   kernel = f16[3,3,2,3] parameter(1) // H=3, W=3, C_in=2, C_out=3
   ROOT conv = f16[1,1,2,3] convolution(input, kernel),
-    window={size=3x3 rhs_dilate=2x2}, dim_labels=b01f_01io->b01f
-  })";
+    window={size=3x3 rhs_dilate=2x2}, dim_labels=b01f_01io->b01f,
+    backend_config={"sizes":["1","1","16"]}
+})";
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
       ParseTemplateAndGetInstruction(kHloTestTemplate, PRIMITIVE_TYPE_INVALID,
