@@ -131,16 +131,16 @@ xla_test(
         "a100",
         "h100",
         "b200",
+        "amdgpu_any",
     ],
     tags = [
-        "cuda-only",
+        "gpu",
         "no_mac",
     ],
     use_legacy_runtime = True,
     deps = [
         ":block_level_emitter",
         "//xla:xla_proto_cc",
-        "//xla/backends/gpu:nvptx_compiler_impl",
         "//xla/backends/gpu/codegen/emitters:mlir_kernel_emitter",
         "//xla/backends/gpu/codegen/triton:triton_version",
         "//xla/backends/gpu/core:backend_configs_proto_cc",
