@@ -111,6 +111,7 @@ cc_library(
         "//xla/backends/gpu/hlo/transforms:collective_ptable_stats_collection",
         "//xla/backends/gpu/hlo/transforms:config_assigner_pass",
         "//xla/backends/gpu/hlo/transforms:constant_fill_copy_rewriter",
+        "//xla/backends/gpu/hlo/transforms:convert_triton_conv_config",
         "//xla/backends/gpu/hlo/transforms:convert_triton_gemm_config",
         "//xla/backends/gpu/hlo/transforms:copy_fusion",
         "//xla/backends/gpu/hlo/transforms:cublas_pad_for_gemms",
