@@ -25,6 +25,7 @@ limitations under the License.
 #include <cstdint>  // IWYU pragma: keep
 #include <cstring>
 
+#include "absl/base/config.h"  // IWYU pragma: keep
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
@@ -33,6 +34,14 @@ limitations under the License.
 #include "xla/backends/cpu/codegen/builtin_fp16.h"
 #include "xla/backends/cpu/codegen/builtin_pow.h"
 #include "xla/backends/cpu/runtime/msan_emulated_tls.h"
+
+#ifdef ABSL_HAVE_MEMORY_SANITIZER
+#include <dlfcn.h>
+
+#include <string>
+
+#include "absl/strings/match.h"
+#endif  // ABSL_HAVE_MEMORY_SANITIZER
 
 namespace xla::cpu {
 
@@ -236,12 +245,32 @@ Registry CreateRegistry() {
   return registry;
 }
 
+// MSan-instrumented kernels call version-dependent `__msan_*` runtime helpers
+// (e.g. `__msan_warning_noreturn`), which both ORC and the shared-object
+// linker/loader resolve via `FindBuiltinSymbol`. `dlsym(RTLD_DEFAULT, ...)`
+// avoids hardcoding LLVM-version-specific names without depending on LLVM;
+// the #ifdef keeps `<dlfcn.h>` out of Windows and non-MSan builds since
+// `tsl::Env::GetSymbolFromLibrary` does not support `RTLD_DEFAULT`.
+#ifdef ABSL_HAVE_MEMORY_SANITIZER
+void* absl_nullable FindMsanSymbol(absl::string_view name) {
+  if (!absl::StartsWith(name, "__msan_")) {
+    return nullptr;
+  }
+  return dlsym(RTLD_DEFAULT, std::string(name).c_str());
+}
+#else
+void* absl_nullable FindMsanSymbol(absl::string_view name) { return nullptr; }
+#endif  // ABSL_HAVE_MEMORY_SANITIZER
+
 }  // namespace
 
 void* absl_nullable FindBuiltinSymbol(absl::string_view name) {
   static const absl::NoDestructor<Registry> registry(CreateRegistry());
   auto it = registry->find(name);
-  return it == registry->end() ? nullptr : it->second;
+  if (it != registry->end()) {
+    return it->second;
+  }
+  return FindMsanSymbol(name);
 }
 
 }  // namespace xla::cpu

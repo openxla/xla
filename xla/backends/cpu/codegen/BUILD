@@ -47,8 +47,6 @@ cc_library(
     copts = tsl_copts(),
     deps = [
         ":builtin_symbols",
-        "@com_google_absl//absl/base:config",
-        "@com_google_absl//absl/log",
         "@com_google_absl//absl/strings:string_view",
         "@llvm-project//llvm:Core",
         "@llvm-project//llvm:OrcJIT",
@@ -66,9 +64,11 @@ cc_library(
         ":builtin_atan2",
         ":builtin_fp16",
         ":builtin_pow",
+        "@com_google_absl//absl/base:config",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         # Weak fallbacks for __truncsfbf2 and __truncdfbf2. Unlike
         # mlir_c_runner_utils, it doesn't depend on LLVM.
@@ -84,6 +84,7 @@ xla_cc_test(
     deps = [
         ":builtin_symbols",
         "//xla/backends/cpu/runtime:msan_emulated_tls",
+        "@com_google_absl//absl/base:config",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -134,6 +135,16 @@ cc_library(
         # TODO(basioli): This dependency increases the binary size significantly.
         # Consider reducing the dependency size, or use something alternative.
         "//xla:util",
+    ],
+)
+
+xla_cc_test(
+    name = "contiguous_section_memory_manager_test",
+    srcs = ["contiguous_section_memory_manager_test.cc"],
+    deps = [
+        ":contiguous_section_memory_manager",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Support",
     ],
 )
 
@@ -414,6 +425,7 @@ xla_cc_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
@@ -640,9 +652,12 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
+        "@llvm-project//llvm:BinaryFormat",
         "@llvm-project//llvm:ExecutionEngine",
+        "@llvm-project//llvm:Object",
         "@llvm-project//llvm:OrcJIT",
         "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:TargetParser",
         "@llvm-project//llvm:ir_headers",
     ],
 )
@@ -838,6 +853,77 @@ xla_cc_test(
         "@llvm-project//llvm:OrcShared",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:Target",
+        "@llvm-project//llvm:ir_headers",
+    ],
+)
+
+cc_library(
+    name = "shared_object_linker",
+    srcs = ["shared_object_linker.cc"],
+    hdrs = ["shared_object_linker.h"],
+    compatible_with = [],
+    visibility = internal_visibility([":friends"]),
+    deps = [
+        ":builtin_symbols",
+        ":ir_compiler",
+        "//xla:util",
+        "//xla/backends/cpu:target_machine_options",
+        "//xla/service/cpu:executable_proto_cc",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/container:btree",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:any_span",
+        "@com_google_absl//absl/types:span",
+        "@llvm-project//lld:Common",
+        "@llvm-project//lld:ELF",  # buildcleaner: keep
+        "@llvm-project//llvm:AllTargetsAsmParsers",  # buildcleaner: keep
+        "@llvm-project//llvm:Object",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:Target",
+        "@llvm-project//llvm:TargetParser",
+        "@llvm-project//llvm:ir_headers",
+        "@tsl//tsl/platform:path",
+    ],
+)
+
+xla_cc_test(
+    name = "shared_object_linker_test",
+    srcs = ["shared_object_linker_test.cc"],
+    deps = [
+        ":builtin_symbols",
+        ":ir_compiler",
+        ":shared_object_linker",
+        "//xla/backends/cpu:target_machine_options",
+        "//xla/service/cpu:executable_proto_cc",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:AsmParser",
+        "@llvm-project//llvm:BinaryFormat",
+        "@llvm-project//llvm:MC",
+        "@llvm-project//llvm:Object",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:Target",
+        "@llvm-project//llvm:TargetParser",
         "@llvm-project//llvm:ir_headers",
     ],
 )
