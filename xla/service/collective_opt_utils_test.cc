@@ -25,6 +25,9 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -2075,6 +2078,81 @@ TEST_F(BuildDSSplitReplicaGroupsTest,
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> deep_module,
                        ParseAndReturnVerifiedModule(BuildModuleHlo(deep_hlo)));
   EXPECT_EQ(RunBuildDSSplit(deep_module.get()), std::nullopt);
+}
+
+class MatchReduceScatterTest : public HloHardwareIndependentTestBase {
+ protected:
+  absl::StatusOr<bool> Matches(
+      absl::string_view t0, absl::string_view t1 = "s32[4] constant({0,1,0,1})",
+      absl::string_view ar_d = "2,2,16,128",
+      absl::string_view ds_d = "1,1,16,128") {
+    std::string hlo = absl::StrCat(
+        "HloModule m\nsum { a = f32[] parameter(0)\n"
+        " b = f32[] parameter(1)\n ROOT add = f32[] add(a, b) }\n"
+        "ENTRY entry { param = f32[",
+        ar_d,
+        "] parameter(0)\n"
+        " ar = f32[",
+        ar_d,
+        "] all-reduce(param),"
+        " replica_groups={{0,1,2,3}}, to_apply=sum,"
+        " channel_id=1, use_global_device_ids=true\n"
+        " pid = u32[] partition-id()\n t0 = ",
+        t0, "\n t1 = ", t1,
+        "\n ds0 = s32[1] dynamic-slice(t0, pid),"
+        " dynamic_slice_sizes={1}\n"
+        " ds1 = s32[1] dynamic-slice(t1, pid),"
+        " dynamic_slice_sizes={1}\n"
+        " o0 = s32[] reshape(ds0)\n o1 = s32[] reshape(ds1)\n"
+        " z = s32[] constant(0)\n ROOT ds = f32[",
+        ds_d,
+        "] dynamic-slice(ar, o0, o1, z, z),"
+        " dynamic_slice_sizes={",
+        ds_d, "} }");
+    absl::StatusOr<std::unique_ptr<HloModule>> mod =
+        ParseAndReturnUnverifiedModule(hlo);
+    if (!mod.ok()) {
+      return mod.status();
+    }
+    const auto* ar = Cast<HloAllReduceInstructionBase>(
+        (*mod)->entry_computation()->GetInstructionWithName("ar"));
+    return MatchReduceScatter(ar, 4, 1, /*allow_multiple_split_dims=*/true,
+                              /*allow_intervening_reshape=*/false, 2,
+                              HloPredicateIsOp<HloOpcode::kPartitionId>,
+                              HloPredicateIsOp<HloOpcode::kReplicaId>)
+        .has_value();
+  }
+};
+
+TEST_F(MatchReduceScatterTest, MultiSplitDimsAcceptsValidContiguousSlice) {
+  EXPECT_THAT(Matches("s32[4] constant({0,0,1,1})"),
+              absl_testing::IsOkAndHolds(true));
+}
+
+TEST_F(MatchReduceScatterTest, MultiSplitDimsRejectsStridedSlice) {
+  EXPECT_THAT(Matches("s32[4] constant({0,1,1,2})",
+                      "s32[4] constant({0,0,2,2})", "4,2,16,128", "2,1,16,128"),
+              absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(MatchReduceScatterTest, MultiSplitDimsRejectsOutOfBoundsOffsets) {
+  EXPECT_THAT(
+      Matches("s32[4] constant({0,0,0,1})", "s32[4] constant({0,1,2,1})"),
+      absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(
+      Matches("s32[4] constant({0,1,1,1})", "s32[4] constant({0,-1,0,1})"),
+      absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(MatchReduceScatterTest,
+       MultiSplitDimsRejectsShortTablesAndSlicedNonSplitDims) {
+  EXPECT_THAT(Matches("s32[2] constant({0,1})"),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(Matches("s32[2] iota(), iota_dimension=0"),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(Matches("s32[4] constant({0,0,1,1})",
+                      "s32[4] constant({0,1,0,1})", "2,2,16,128", "1,1,8,128"),
+              absl_testing::IsOkAndHolds(false));
 }
 
 }  // namespace

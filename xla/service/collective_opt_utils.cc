@@ -226,7 +226,8 @@ bool IsPerIdOffsets(absl::Span<const HloInstruction*> offsets,
 
         std::optional<int64_t> table_entry =
             GetTableEntry(scalar_offset->operand(0), table_index);
-        if (!table_entry) {
+        if (!table_entry || *table_entry < 0 ||
+            *table_entry >= slice_group_sizes[dim]) {
           return false;
         }
         slice_group_size /= slice_group_sizes[dim];
@@ -1548,6 +1549,16 @@ std::optional<ReduceScatterSpec> MatchWithDynamicSlice(
     return std::nullopt;
   }
   if (split_dims.size() > 1) {
+    for (int64_t d = 0; d < user->shape().dimensions().size(); ++d) {
+      int64_t expected = absl::c_linear_search(split_dims, d)
+                             ? 1
+                             : user->operand(0)->shape().dimensions(d);
+      if (user->dynamic_slice_sizes()[d] != expected) {
+        VLOG(2) << "MatchWithDynamicSlice fails on dimension " << d << ": "
+                << user->ToString();
+        return std::nullopt;
+      }
+    }
     std::vector<const HloInstruction*> offsets;
     int shard_size = 1;
     for (auto dim : split_dims) {
