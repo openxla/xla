@@ -111,7 +111,8 @@ AutotuneDecision AllowRegSpillsForGpuInstruction(
           gpu_config->fusion_backend_config();
       if (backend_config.kind() == kTritonGemmFusionKind ||
           backend_config.kind() == kCuDnnFusionKind ||
-          backend_config.kind() == kCustomFusionKind) {
+          backend_config.kind() == kCustomFusionKind ||
+          backend_config.kind() == kTritonConvFusionKind) {
         return AutotuneDecision::Forbid(
             "Register spilling is not allowed for GEMM/Conv fusions");
       }
@@ -187,6 +188,13 @@ AutotuneDecision ShouldAssignConfigToGemmFusion(
     return AutotuneDecision::Allow();
   }
   if (IsRaggedDotTritonFusion(instruction)) {
+    return AutotuneDecision::Allow();
+  }
+  if (backend_config.kind() == kTritonConvFusionKind) {
+    if (backend_config.has_triton_conv_config()) {
+      return AutotuneDecision::Forbid(
+          "Triton convolution fusion already has a config");
+    }
     return AutotuneDecision::Allow();
   }
   return AutotuneDecision::Forbid(
@@ -280,7 +288,8 @@ AutotuneDecision ShouldAssignConfigToInstruction(
     }
     if (backend_config.kind() == kTritonGemmFusionKind ||
         backend_config.kind() == kCuDnnFusionKind ||
-        backend_config.kind() == kCustomFusionKind) {
+        backend_config.kind() == kCustomFusionKind ||
+        backend_config.kind() == kTritonConvFusionKind) {
       return ShouldAssignConfigToGemmFusion(instruction);
     }
     // 3. Generic Triton-only fusions. These are expected to only be tuned by
