@@ -299,11 +299,15 @@ bool PositionIsUsed(const HloInstruction* instruction,
                   },
                   kRematCallBoundaryOptions);
             }
-            if (!used_in_caller &&
-                PositionIsUsed(boundary.callsite,
-                               boundary.CallerOutputIndex(alias.index),
-                               dataflow_analysis, visited)) {
-              used_in_caller = true;
+            if (!used_in_caller) {
+              const ShapeIndex caller_index =
+                  boundary.CallerOutputIndex(alias.index);
+              if (ShapeUtil::IndexIsValid(boundary.callsite->shape(),
+                                          caller_index) &&
+                  PositionIsUsed(boundary.callsite, caller_index,
+                                 dataflow_analysis, visited)) {
+                used_in_caller = true;
+              }
             }
           },
           kRematCallBoundaryOptions);
@@ -324,7 +328,9 @@ bool InstructionOperandUsesBuffer(const HloInstruction* user, int64_t op_idx,
   if (user->opcode() == HloOpcode::kGetTupleElement && !shape_idx.empty()) {
     return false;
   }
-  if (user->opcode() == HloOpcode::kConditional && op_idx == 0) {
+  if ((user->opcode() == HloOpcode::kConditional ||
+       user->opcode() == HloOpcode::kAsyncUpdate) &&
+      op_idx == 0) {
     return true;
   }
   bool has_boundary = false;

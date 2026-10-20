@@ -433,7 +433,7 @@ class HloDataflowAnalysis {
 struct HloCallBoundaryOptions {
   // Include kCall instructions.
   bool include_calls = true;
-  // Include kWhile, kConditional, and kAsyncStart instructions.
+  // Include kWhile, kConditional, kAsyncStart, and kAsyncUpdate instructions.
   bool include_control_flow = true;
   // Include kFusion instructions.
   bool include_fusions = true;
@@ -441,7 +441,8 @@ struct HloCallBoundaryOptions {
   bool include_associative_scans = true;
   // Optional execution thread filter applied to caller and callee computations
   // across all boundary instruction kinds (and async_execution_thread() on
-  // kAsyncStart). When nullptr or empty, all threads are included.
+  // kAsyncStart and kAsyncUpdate). When nullptr or empty, all threads are
+  // included.
   const absl::flat_hash_set<absl::string_view>* execution_threads = nullptr;
 
   constexpr HloCallBoundaryOptions() = default;
@@ -460,39 +461,47 @@ struct HloCallBoundaryOptions {
 // Describes the dataflow boundary between a callsite instruction and one of its
 // called computations.
 struct HloCallBoundary {
-  // The calling instruction (kCall, kWhile, kConditional, kAsyncStart, kFusion,
-  // or associative kScan).
+  // The calling instruction (kCall, kWhile, kConditional, kAsyncStart,
+  // kAsyncUpdate, kFusion, or associative kScan).
   const HloInstruction* callsite = nullptr;
   // The called computation.
   HloComputation* callee = nullptr;
   // Contiguous span of caller operands feeding `callee`'s parameters in order:
   // `caller_operands[param_no]` feeds
-  // `callee->parameter_instruction(param_no)`.
+  // `callee->parameter_instruction(first_parameter_index + param_no)`.
   absl::Span<HloInstruction* const> caller_operands;
   // Index of `caller_operands[0]` in `callsite->operands()` (b + 1 for
-  // conditional branch b, 0 for all other instructions).
+  // conditional branch b, 1 for kAsyncUpdate, 0 for all other instructions).
   int64_t first_operand_index = 0;
+  // Index of the first callee parameter fed by `caller_operands[0]` (count of
+  // previously bound async parameters for kAsyncUpdate, 0 otherwise).
+  int64_t first_parameter_index = 0;
   // True if `callee->root_instruction()` flows into `callsite`'s output (true
   // for all boundary types except `while_condition()`).
   bool root_feeds_callsite = true;
   // ShapeIndex prefix on `callsite->shape()` where `callee->root_instruction()`
-  // appears ({1} for kAsyncStart, {} for all other instructions).
+  // appears ({1} for kAsyncStart and kAsyncUpdate, {} for all other
+  // instructions).
   ShapeIndex callsite_output_prefix;
 
   HloCallBoundary() = default;
   HloCallBoundary(const HloInstruction* callsite_in, HloComputation* callee_in,
                   absl::Span<HloInstruction* const> caller_operands_in,
                   int64_t first_operand_index_in, bool root_feeds_callsite_in,
-                  ShapeIndex callsite_output_prefix_in)
+                  ShapeIndex callsite_output_prefix_in,
+                  int64_t first_parameter_index_in = 0)
       : callsite(callsite_in),
         callee(callee_in),
         caller_operands(caller_operands_in),
         first_operand_index(first_operand_index_in),
+        first_parameter_index(first_parameter_index_in),
         root_feeds_callsite(root_feeds_callsite_in),
         callsite_output_prefix(std::move(callsite_output_prefix_in)) {}
 
   int64_t num_parameters() const {
-    return std::min<int64_t>(caller_operands.size(), callee->num_parameters());
+    return std::min<int64_t>(
+        caller_operands.size(),
+        std::max<int64_t>(0, callee->num_parameters() - first_parameter_index));
   }
 
   int64_t caller_operand_index(int64_t param_no) const {
@@ -504,7 +513,7 @@ struct HloCallBoundary {
   }
 
   HloInstruction* callee_parameter(int64_t param_no) const {
-    return callee->parameter_instruction(param_no);
+    return callee->parameter_instruction(first_parameter_index + param_no);
   }
 
   HloInstruction* callee_root() const { return callee->root_instruction(); }

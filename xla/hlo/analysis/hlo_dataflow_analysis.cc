@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -1562,7 +1563,7 @@ bool HloDataflowAnalysis::UpdateCollectivePermuteDoneValueSet(
 }
 
 // TODO(asrao): Implement the remaining forwarding opcodes:
-//   kAddDependency, kAsyncUpdate, kCopy (tuple-shaped only), kAllGatherStart,
+//   kAddDependency, kCopy (tuple-shaped only), kAllGatherStart,
 //   kAllGatherDone, kAllReduceDone, kCollectivePermuteStart,
 //   kCollectivePermuteDone, kCopyStart, kCopyDone, kSend, kRecvDone, and the
 //   call-marker custom calls (kCallMarkerBeforeTarget/kCallMarkerAfterTarget).
@@ -1571,37 +1572,80 @@ bool HloDataflowAnalysis::UpdateCollectivePermuteDoneValueSet(
 std::vector<std::pair<HloOperandIndex, ShapeIndex>>
 GetForwardedInputOutputPairs(const HloInstruction* instruction) {
   std::vector<std::pair<HloOperandIndex, ShapeIndex>> pairs;
+  auto append_forwarded_async_results =
+      [&](const Shape& bound_results, const Shape& output_results,
+          absl::Span<const int64_t> output_prefix) {
+        if (!ShapeUtil::IsEmptyTuple(bound_results) &&
+            ShapeUtil::Compatible(bound_results, output_results)) {
+          pairs.push_back(
+              {HloOperandIndex{0, {1}},
+               ShapeIndex(output_prefix.begin(), output_prefix.end())});
+          return;
+        }
+        ShapeUtil::ForEachSubshape(bound_results, [&](const Shape& subshape,
+                                                      const ShapeIndex& index) {
+          if (!subshape.IsArray() && !subshape.IsToken()) {
+            return;
+          }
+          ShapeIndex operand_index = {1};
+          operand_index.insert(operand_index.end(), index.begin(), index.end());
+          ShapeIndex output_index(output_prefix.begin(), output_prefix.end());
+          output_index.insert(output_index.end(), index.begin(), index.end());
+          if (ShapeUtil::IndexIsValid(instruction->shape(), output_index) &&
+              ShapeUtil::Compatible(
+                  subshape,
+                  ShapeUtil::GetSubshape(instruction->shape(), output_index))) {
+            pairs.push_back({HloOperandIndex{0, operand_index}, output_index});
+          }
+        });
+      };
+
   switch (instruction->opcode()) {
     case HloOpcode::kAsyncStart:
-      // All operands are forwarded to the bound-input tuple at {0}.
+      // All operands are forwarded to the bound input tuple at {0}.
       for (int64_t i = 0; i < instruction->operand_count(); ++i) {
         pairs.push_back({HloOperandIndex{i, {}}, {0, i}});
       }
       break;
-    case HloOpcode::kAsyncDone: {
-      // The results bound in the async state at {1} are forwarded to the
-      // output.
-      const Shape& bound_results =
-          ShapeUtil::GetSubshape(instruction->operand(0)->shape(), {1});
-
-      // No late-binding so forward the whole subtree.
-      if (ShapeUtil::Compatible(bound_results, instruction->shape())) {
-        pairs.push_back({HloOperandIndex{0, {1}}, {}});
-        break;
+    case HloOpcode::kAsyncUpdate: {
+      // Forward previously bound inputs in operand 0's {0} and newly bound
+      // operands into the bound input tuple at {0}.
+      const HloInstruction* prev = instruction->operand(0);
+      const Shape& prev_inputs = ShapeUtil::GetSubshape(prev->shape(), {0});
+      const int64_t prev_count = prev_inputs.tuple_shapes().size();
+      for (int64_t i = 0; i < prev_count; ++i) {
+        pairs.push_back({HloOperandIndex{0, {0, i}}, {0, i}});
       }
-
-      // We have late-bound outputs so forward each bound leaf.
-      ShapeUtil::ForEachSubshape(bound_results, [&](const Shape& subshape,
-                                                    const ShapeIndex& index) {
-        if (!subshape.IsArray() && !subshape.IsToken()) {
-          return;
-        }
-        ShapeIndex operand_index = {1};
-        operand_index.insert(operand_index.end(), index.begin(), index.end());
-        pairs.push_back({HloOperandIndex{0, operand_index}, index});
-      });
+      for (int64_t i = 1; i < instruction->operand_count(); ++i) {
+        pairs.push_back({HloOperandIndex{i, {}}, {0, prev_count + (i - 1)}});
+      }
+      // Forward any results already bound in operand 0's {1} to {1}, except
+      // when an async-start wrapping dynamic-update-slice placed its
+      // destination operand in {1} while async-update reads the wrapped root.
+      const HloInstruction* start = instruction->async_chain_start();
+      const HloInstruction* wrapped_root =
+          (start != nullptr && start->async_wrapped_computation() != nullptr)
+              ? start->async_wrapped_computation()->root_instruction()
+              : nullptr;
+      const bool start_forwards_dus_dst =
+          wrapped_root != nullptr &&
+          wrapped_root->opcode() == HloOpcode::kDynamicUpdateSlice &&
+          wrapped_root->operand(0)->opcode() == HloOpcode::kParameter &&
+          wrapped_root->operand(0)->parameter_number() < start->operand_count();
+      if (!start_forwards_dus_dst) {
+        append_forwarded_async_results(
+            ShapeUtil::GetSubshape(prev->shape(), {1}),
+            ShapeUtil::GetSubshape(instruction->shape(), {1}),
+            /*output_prefix=*/{1});
+      }
       break;
     }
+    case HloOpcode::kAsyncDone:
+      // Forward results bound in operand 0's async state at {1} to the output.
+      append_forwarded_async_results(
+          ShapeUtil::GetSubshape(instruction->operand(0)->shape(), {1}),
+          instruction->shape(), /*output_prefix=*/{});
+      break;
     case HloOpcode::kGetTupleElement:
       // The tuple_index-th entry of the input is forwarded to the output.
       pairs.push_back({HloOperandIndex{0, {instruction->tuple_index()}}, {}});
@@ -2788,6 +2832,29 @@ absl::Status HloDataflowPropagation::ForEachCallBoundaryWithStatus(
       }
       return absl::OkStatus();
     }
+    case HloOpcode::kAsyncUpdate: {
+      if (!options.include_control_flow ||
+          !is_thread_included(callsite->async_execution_thread()) ||
+          operands.empty() || !operands[0]->shape().IsTuple() ||
+          operands[0]->shape().tuple_shapes().empty() ||
+          !operands[0]->shape().tuple_shapes(0).IsTuple()) {
+        return absl::OkStatus();
+      }
+      HloComputation* wrapped = callsite->async_wrapped_computation();
+      if (wrapped != nullptr &&
+          is_thread_included(wrapped->execution_thread())) {
+        const int64_t first_param =
+            operands[0]->shape().tuple_shapes(0).tuple_shapes().size();
+        return fn(HloCallBoundary(
+            callsite, wrapped,
+            absl::Span<HloInstruction* const>(operands).subspan(1),
+            /*first_operand_index_in=*/1,
+            /*root_feeds_callsite_in=*/true,
+            /*callsite_output_prefix_in=*/{1},
+            /*first_parameter_index_in=*/first_param));
+      }
+      return absl::OkStatus();
+    }
     case HloOpcode::kFusion: {
       if (!options.include_fusions) {
         return absl::OkStatus();
@@ -2841,7 +2908,33 @@ absl::Status HloDataflowPropagation::ForEachCallerBoundaryWithStatus(
   if (callee == nullptr) {
     return absl::OkStatus();
   }
-  for (HloInstruction* caller : callee->caller_instructions()) {
+  absl::InlinedVector<HloInstruction*, 1> callers =
+      callee->caller_instructions();
+  if (options.include_control_flow) {
+    absl::flat_hash_set<const HloInstruction*> seen;
+    const size_t initial_count = callers.size();
+    for (size_t i = 0; i < initial_count; ++i) {
+      if (callers[i]->opcode() != HloOpcode::kAsyncStart) {
+        continue;
+      }
+      if (seen.empty()) {
+        seen.insert(callers.begin(), callers.begin() + initial_count);
+      }
+      for (HloAsyncInstruction* member :
+           Cast<HloAsyncInstruction>(callers[i])->GetAsyncChain()) {
+        if (member->opcode() == HloOpcode::kAsyncUpdate &&
+            seen.insert(member).second) {
+          callers.push_back(member);
+        }
+      }
+    }
+  }
+  if (callers.size() > 1) {
+    absl::c_sort(callers, [](const HloInstruction* a, const HloInstruction* b) {
+      return a->unique_id() < b->unique_id();
+    });
+  }
+  for (HloInstruction* caller : callers) {
     ABSL_RETURN_IF_ERROR(ForEachCallBoundaryWithStatus(
         caller,
         [&](const HloCallBoundary& boundary) -> absl::Status {
@@ -3045,23 +3138,25 @@ absl::Status HloDataflowPropagation::PropagateWhileBoundary(
 absl::Status HloDataflowPropagation::PropagateParameterToCallers(
     const HloInstruction* param, const ShapeIndex& index, bool allow_override,
     bool* changed) {
-  const int64_t param_no = param->parameter_number();
   return ForEachCallerBoundaryWithStatus(
       param->parent(),
       [&](const HloCallBoundary& boundary) -> absl::Status {
         const HloInstruction* caller = boundary.callsite;
-        if (!IsComputationIncluded(caller->parent()) ||
+        const int64_t param_no =
+            param->parameter_number() - boundary.first_parameter_index;
+        if (!IsComputationIncluded(caller->parent()) || param_no < 0 ||
             param_no >= boundary.num_parameters()) {
           return absl::OkStatus();
         }
         if (caller->opcode() == HloOpcode::kWhile) {
-          return PropagateWhileBoundary(caller, index, param, allow_override,
-                                        changed,
-                                        /*check_caller_to_body=*/false);
+          return PropagateWhileBoundary(
+              caller, index, param, allow_override, changed,
+              /*check_caller_to_body=*/param->parent() != caller->while_body());
         }
         return PropagateAcrossEdge(
             param, index, boundary.caller_operand(param_no), index,
-            allow_override && caller->opcode() == HloOpcode::kAsyncStart,
+            allow_override && (caller->opcode() == HloOpcode::kAsyncStart ||
+                               caller->opcode() == HloOpcode::kAsyncUpdate),
             changed);
       },
       options_);
@@ -3102,8 +3197,11 @@ absl::Status HloDataflowPropagation::PropagateRootToCallers(
                                      index, allow_override && use_best,
                                      changed);
         }
-        return PropagateAcrossEdge(root, index, caller,
-                                   boundary.CallerOutputIndex(index),
+        const ShapeIndex caller_index = boundary.CallerOutputIndex(index);
+        if (!ShapeUtil::IndexIsValid(caller->shape(), caller_index)) {
+          return absl::OkStatus();
+        }
+        return PropagateAcrossEdge(root, index, caller, caller_index,
                                    allow_override, changed);
       },
       options_);

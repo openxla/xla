@@ -48,10 +48,9 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
-#include "xla/hlo/transforms/simplifiers/hlo_dce.h"
-#include "xla/hlo/transforms/simplifiers/tuple_simplifier.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/map_util.h"
@@ -75,12 +74,97 @@ bool IsLayoutConstrainedCollective(const HloInstruction* instruction) {
       DynCast<HloCollectiveInstruction>(instruction);
   return collective != nullptr && collective->constrain_layout();
 }
-
 // Computations for which this is true are required by the HLO verifier to
 // contain only parameter instructions and a single root, and currently do.
 bool IsProtectedAsyncComputation(const HloComputation* computation) {
   return computation->IsRestrictedAsyncComputation() &&
          computation->CanExpandIntoSingleInstruction();
+}
+
+bool IsVariadicPairedCollective(const HloInstruction* instruction) {
+  switch (instruction->opcode()) {
+    case HloOpcode::kAllReduce:
+    case HloOpcode::kAllReduceStart:
+    case HloOpcode::kAllGather:
+    case HloOpcode::kReduceScatter:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsLayoutConstrainedCustomCall(const HloInstruction* instruction) {
+  const HloCustomCallInstruction* custom_call =
+      DynCast<HloCustomCallInstruction>(instruction);
+  return custom_call != nullptr && custom_call->layout_constrained();
+}
+
+bool IsHardLayoutConstrainedInstruction(const HloInstruction* instruction) {
+  return instruction->opcode() == HloOpcode::kInfeed ||
+         IsLayoutConstrainedCustomCall(instruction) ||
+         IsLayoutConstrainedCollective(instruction);
+}
+
+bool IsSubcomputationOrAsyncInstruction(const HloInstruction* instruction) {
+  switch (instruction->opcode()) {
+    case HloOpcode::kCall:
+    case HloOpcode::kWhile:
+    case HloOpcode::kConditional:
+    case HloOpcode::kAllGatherStart:
+    case HloOpcode::kAllGatherDone:
+    case HloOpcode::kAllReduceStart:
+    case HloOpcode::kAllReduceDone:
+      return true;
+    default:
+      return instruction->IsAsynchronous();
+  }
+}
+
+bool IsRankChangingBitcastConvert(const HloInstruction* instruction,
+                                  int64_t operand_rank) {
+  return instruction->opcode() == HloOpcode::kBitcastConvert &&
+         instruction->shape().dimensions().size() != operand_rank;
+}
+
+bool HasConflictingMandatorySiblingOperand(
+    const HloInstruction* instruction,
+    const LayoutAssignment::LayoutConstraints& constraints,
+    const Layout& layout, int64_t min_priority, int64_t skip_operand_no) {
+  const int64_t rank = layout.minor_to_major().size();
+  if (rank <= 1 || IsVariadicPairedCollective(instruction)) {
+    return false;
+  }
+  for (int64_t i = 0; i < instruction->operand_count(); ++i) {
+    if (i == skip_operand_no) {
+      continue;
+    }
+    const OperandLayoutConstraint* op_c =
+        constraints.GetOperandLayoutConstraint(instruction, i);
+    if (op_c != nullptr && op_c->mandatory() &&
+        op_c->priority() >= min_priority &&
+        op_c->shape_layout().shape().IsArray() &&
+        op_c->shape_layout().shape().dimensions().size() == rank &&
+        !Layout::Equal().MinorToMajorOnly()(op_c->shape_layout().layout(),
+                                            layout)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const HloInstruction* EnforcingInstruction(const HloValue& buffer,
+                                           bool mandatory,
+                                           const HloInstruction* user) {
+  return user != nullptr ? user : (mandatory ? buffer.instruction() : nullptr);
+}
+
+void ResetLayoutPreservingMemorySpace(ShapeLayout* dst, const ShapeIndex& index,
+                                      const Shape& mem_space_src,
+                                      Layout layout) {
+  if (mem_space_src.has_layout()) {
+    layout.set_memory_space(mem_space_src.layout().memory_space());
+  }
+  dst->ResetLayout(layout, index);
 }
 }  // namespace
 
@@ -90,11 +174,12 @@ std::ostream& operator<<(std::ostream& out,
   return out;
 }
 
-BufferLayoutConstraint::BufferLayoutConstraint(const Layout& layout,
-                                               const HloValue& buffer,
-                                               bool mandatory, bool dfs,
-                                               int64_t priority)
-    : LayoutConstraint(mandatory, dfs, priority), buffer_(&buffer) {
+BufferLayoutConstraint::BufferLayoutConstraint(
+    const Layout& layout, const HloValue& buffer, bool mandatory, bool dfs,
+    int64_t priority, const HloInstruction* enforcing_instruction)
+    : LayoutConstraint(mandatory, dfs, priority),
+      buffer_(&buffer),
+      enforcing_instruction_(enforcing_instruction) {
   CHECK_OK(LayoutUtil::ValidateLayoutForShape(layout, buffer.shape()));
   layout_.push_back(layout);
 }
@@ -115,6 +200,9 @@ bool BufferLayoutConstraint::UpdateLayout(int64_t priority,
     bool change = false;
     if (!mandatory_ && mandatory) {
       mandatory_ = mandatory;
+      priority_ = priority;
+      enforcing_instruction_ = EnforcingInstruction(*buffer_, mandatory, user);
+      negotiated_ = false;
       change = true;
     }
     // if dfs_ is true, it means an earlier propagation had required the layout
@@ -127,8 +215,9 @@ bool BufferLayoutConstraint::UpdateLayout(int64_t priority,
       dfs_ = dfs;
       change = true;
     }
-    if (priority_ < priority) {
+    if ((!mandatory_ || mandatory) && priority_ < priority) {
       priority_ = priority;
+      enforcing_instruction_ = EnforcingInstruction(*buffer_, mandatory, user);
       change = true;
     }
     return change;
@@ -136,6 +225,7 @@ bool BufferLayoutConstraint::UpdateLayout(int64_t priority,
   VLOG(3) << "Updating existing Buffer layout:" << ToString()
           << " with new layout" << LayoutUtil::HumanString(new_layout);
 
+  bool negotiated = false;
   if (!mandatory) {
     // Do not update if this constraint has been updated too many times, to
     // make sure the propagation can terminate.
@@ -145,16 +235,24 @@ bool BufferLayoutConstraint::UpdateLayout(int64_t priority,
     if (!buffer_->instruction()->shape().IsArray()) {
       return false;
     }
-    if ((mandatory_ || priority <= priority_) &&
-        !assignment->NegotiateLayout(buffer_->instruction(), new_layout,
-                                     layout(), user, from_user_)) {
-      return false;
+    if (mandatory_ || priority <= priority_) {
+      const HloInstruction* orig_user =
+          layout_.size() > 1 ? enforcing_instruction_ : nullptr;
+      if (!assignment->NegotiateLayout(buffer_->instruction(), new_layout,
+                                       layout(), user, orig_user)) {
+        return false;
+      }
+      negotiated = true;
     }
+  } else if (mandatory_ && priority_ > priority) {
+    return false;
   }
+  const bool upgrading_to_mandatory = !mandatory_ && mandatory;
   mandatory_ = mandatory;
   dfs_ = dfs;
-  priority_ = std::max(priority_, priority);
-  from_user_ = user;
+  priority_ = upgrading_to_mandatory ? priority : std::max(priority_, priority);
+  enforcing_instruction_ = EnforcingInstruction(*buffer_, mandatory, user);
+  negotiated_ = negotiated;
   layout_.push_back(layout());
   layout_[0] = new_layout;
   return true;
@@ -164,6 +262,7 @@ OperandLayoutConstraint::OperandLayoutConstraint(
     const ShapeLayout& shape_layout, const HloInstruction* instruction,
     int64_t operand_no, bool mandatory, bool dfs, int64_t priority)
     : LayoutConstraint(mandatory, dfs, priority),
+      shape_layout_(shape_layout),
       instruction_(instruction),
       operand_no_(operand_no) {
   CHECK(shape_layout.MinorToMajorInLayoutIsSet());
@@ -173,78 +272,60 @@ OperandLayoutConstraint::OperandLayoutConstraint(
       << shape_layout.shape() << " is not compatible with "
       << instruction->operand(operand_no)->shape() << " (for operand "
       << operand_no << " of instruction " << instruction->ToString() << ")";
-  shape_layout_.push_back(shape_layout);
 }
 
 bool OperandLayoutConstraint::UpdateLayout(int64_t new_priority,
                                            const Shape& new_shape,
-                                           bool mandatory, bool dfs,
-                                           LayoutAssignment* assignment) {
-  // A mandatory constraint replaces a non-mandatory one regardless of priority.
-  const bool upgrade_to_mandatory = mandatory && !mandatory_;
-  if (shape_layout().MatchesLayoutInShape(new_shape,
-                                          /*minor_to_major_only=*/true)) {
-    if (priority_ < new_priority) {
+                                           bool mandatory, bool dfs) {
+  if (shape_layout_.MatchesLayoutInShape(new_shape,
+                                         /*minor_to_major_only=*/true)) {
+    bool change = false;
+    if (!mandatory_) {
+      if (mandatory) {
+        mandatory_ = true;
+        priority_ = new_priority;
+        dfs_ = dfs;
+        change = true;
+      } else if (!dfs_ && dfs) {
+        dfs_ = true;
+        change = true;
+      }
+    }
+    if ((!mandatory_ || mandatory) && priority_ < new_priority) {
       priority_ = new_priority;
+      change = true;
     }
     VLOG(3) << "SUCC b/c the new layout matches the existing one.";
-    // New constraint matches existing constraint. Only an upgrade to
-    // mandatory needs to be recorded.
-    if (upgrade_to_mandatory) {
-      mandatory_ = true;
-      return true;
-    }
-    return false;
+    return change;
   }
   if (!mandatory) {
-    // Do not update if:
-    // 1. We are trying to update a tuple, since NegotiateOperandLayout only
-    //    supports arrays.
-    // 2. This constraint has been updated too many times, since we want to make
-    //    sure the propagation can terminate.
-    if (!new_shape.IsArray() || shape_layout_.size() > kMaxLayoutProp) {
-      return false;
-    }
-    if (!assignment->OperandLayoutAlwaysPropagateForward(instruction_) ||
-        IsLayoutConstrainedCollective(instruction_)) {
-      VLOG(3) << "New operand layout may not be propagated. Skipping.\n";
-      return false;
-    }
-    if (!assignment->NegotiateOperandLayout(instruction_, operand_no_,
-                                            new_shape.layout(),
-                                            shape_layout().layout())) {
-      VLOG(3) << "Negotiating fail\n";
-      return false;
-    }
+    return false;
   }
-  if (!upgrade_to_mandatory && priority() > new_priority) {
-    if (mandatory) {
-      VLOG(5) << absl::StrFormat(
-          "Cannot constrain layout of operand %d of instruction %s because "
-          "Existing layout has higher priority: %d vs %d",
-          operand_no_, instruction_->name(), priority(), new_priority);
-    }
+  if (mandatory_ && priority() > new_priority) {
+    VLOG(5) << absl::StrFormat(
+        "Cannot constrain layout of operand %d of instruction %s because "
+        "Existing layout has higher priority: %d vs %d",
+        operand_no_, instruction_->name(), priority(), new_priority);
     return false;
   }
   VLOG(3) << "Updating existing Operand layout:" << ToString();
-  mandatory_ = mandatory;
+  mandatory_ = true;
   dfs_ = dfs;
-  priority_ =
-      upgrade_to_mandatory ? new_priority : std::max(priority_, new_priority);
-  shape_layout_.push_back(shape_layout_[0]);
-  shape_layout_[0] = ShapeLayout(new_shape);
+  priority_ = new_priority;
+  shape_layout_ = ShapeLayout(new_shape);
   return true;
 }
 
 std::string OperandLayoutConstraint::ToString() const {
   return absl::StrFormat(
       "OperandLayoutConstraint (priority=%d) %s, operand %d: %s", priority(),
-      instruction_->name(), operand_no_, shape_layout_[0].ToString());
+      instruction_->name(), operand_no_, shape_layout_.ToString());
 }
 
 std::string ComputationLayoutConstraint::ToString() const {
   return absl::StrFormat("ComputationLayoutConstraint (status=%d): %s",
-                         layout_state_, computation_layout_.ToString());
+                         result_layout_is_set_ ? 1 : 0,
+                         computation_layout_.ToString());
 }
 
 void LayoutAssignment::SetDataflowAnalysis(
@@ -314,10 +395,6 @@ absl::Status LayoutAssignment::SetBufferLayout(const Layout& layout,
   VLOG(3) << "SetBufferLayout : " << buffer << " : "
           << LayoutUtil::HumanString(layout) << " with priority " << priority
           << "; mandatory = " << mandatory << "; dfs = " << dfs << "\n";
-  if (unconstrained_buffer_ids_.erase(buffer.id()) > 0) {
-    VLOG(3) << "Erase buffer from unconstrained ids\n";
-  }
-
   if (!buffer.IsArray()) {
     return FailedPrecondition(
         "Layout of buffer %s cannot be constrained because buffer is not "
@@ -331,12 +408,17 @@ absl::Status LayoutAssignment::SetBufferLayout(const Layout& layout,
   ABSL_RETURN_IF_ERROR(
       LayoutUtil::ValidateLayoutForShape(layout, buffer.shape()));
 
+  if (unconstrained_buffer_ids_.erase(buffer.id()) > 0) {
+    VLOG(3) << "Erase buffer from unconstrained ids\n";
+  }
+
   BufferLayoutConstraint* buffer_constraint =
       buffer_constraints_.Find(buffer.id());
   if (buffer_constraint == nullptr) {
     buffer_constraint = buffer_constraints_.Insert(
         buffer.id(), std::make_unique<BufferLayoutConstraint>(
-                         layout, buffer, mandatory, dfs, priority));
+                         layout, buffer, mandatory, dfs, priority,
+                         EnforcingInstruction(buffer, mandatory, user)));
   } else {
     if (buffer_constraint->UpdateLayout(priority, layout, mandatory, dfs, this,
                                         user)) {
@@ -381,11 +463,26 @@ absl::Status LayoutAssignment::SetBufferLayout(const Layout& layout,
 absl::Status LayoutAssignment::SetOperandLayout(
     const Shape& shape_with_layout, const HloInstruction* instruction,
     int64_t operand_no, bool mandatory, bool dfs, int64_t priority) {
+  return SetOperandLayout(shape_with_layout, instruction, operand_no, mandatory,
+                          dfs, priority, /*elevate_mandatory_priority=*/false);
+}
+
+absl::Status LayoutAssignment::SetOperandLayout(
+    const Shape& shape_with_layout, const HloInstruction* instruction,
+    int64_t operand_no, bool mandatory, bool dfs, int64_t priority,
+    bool elevate_mandatory_priority) {
   if (shape_with_layout.IsArray() && shape_with_layout.dimensions().empty()) {
     return absl::OkStatus();
   }
   LayoutConstraints& constraints =
       *FindOrDie(computation_layouts_, instruction->parent());
+  if (elevate_mandatory_priority && mandatory) {
+    if (const OperandLayoutConstraint* existing =
+            constraints.GetOperandLayoutConstraint(instruction, operand_no);
+        existing != nullptr && existing->mandatory()) {
+      priority = std::max(priority, existing->priority());
+    }
+  }
   // The second and third operands (operand_no > 0) of a dynamic-update-slice
   // operation typically have much smaller sizes than the first (operand_no==0)
   // operand. It is necessary to downgrade the importance of the smaller
@@ -408,21 +505,13 @@ absl::Status LayoutAssignment::SetOperandLayout(
           << "; dfs = " << dfs << "\n";
   std::unique_ptr<OperandLayoutConstraint>& curr_shape_layout =
       constraints.MutableOperandLayoutConstraint(instruction, operand_no);
-  if (curr_shape_layout) {
-    if (!curr_shape_layout->UpdateLayout(priority, shape_with_layout, mandatory,
-                                         dfs, this)) {
-      return absl::OkStatus();
-    }
-    priority = curr_shape_layout->priority();
-  }
   if (curr_shape_layout == nullptr) {
     curr_shape_layout = std::make_unique<OperandLayoutConstraint>(
         ShapeLayout(shape_with_layout), instruction, operand_no, mandatory, dfs,
         priority);
-  } else {
-    *curr_shape_layout =
-        OperandLayoutConstraint(ShapeLayout(shape_with_layout), instruction,
-                                operand_no, mandatory, dfs, priority);
+  } else if (!curr_shape_layout->UpdateLayout(priority, shape_with_layout,
+                                              mandatory, dfs)) {
+    return absl::OkStatus();
   }
   PushAddedConstraints(curr_shape_layout.get());
   return absl::OkStatus();
@@ -453,16 +542,24 @@ void LayoutAssignment::PushAddedConstraints(
 absl::Status LayoutAssignment::SetArrayOperandLayout(
     const Layout& layout, const HloInstruction* instruction, int64_t operand_no,
     bool mandatory, bool dfs, int64_t priority) {
+  return SetArrayOperandLayout(layout, instruction, operand_no, mandatory, dfs,
+                               priority, /*elevate_mandatory_priority=*/false);
+}
+
+absl::Status LayoutAssignment::SetArrayOperandLayout(
+    const Layout& layout, const HloInstruction* instruction, int64_t operand_no,
+    bool mandatory, bool dfs, int64_t priority,
+    bool elevate_mandatory_priority) {
   const HloInstruction* operand = instruction->operand(operand_no);
   TF_RET_CHECK(operand->shape().IsArray());
   Shape shape(operand->shape());
   *shape.mutable_layout() = layout;
   ABSL_RETURN_IF_ERROR(LayoutUtil::ValidateLayoutInShape(shape));
   return SetOperandLayout(shape, instruction, operand_no, mandatory, dfs,
-                          priority);
+                          priority, elevate_mandatory_priority);
 }
 
-absl::Status LayoutAssignment::LayoutConstraints::SetResultLayout(
+void LayoutAssignment::LayoutConstraints::SetResultLayout(
     LayoutAssignment* assignment, const Shape& shape_with_layout,
     int64_t priority) {
   VLOG(3) << "  : " << ShapeUtil::HumanStringWithLayout(shape_with_layout)
@@ -471,7 +568,6 @@ absl::Status LayoutAssignment::LayoutConstraints::SetResultLayout(
   computation_constraint_.ResetResultLayout(ShapeLayout(shape_with_layout),
                                             priority);
   assignment->PushAddedConstraints(&computation_constraint_);
-  return absl::OkStatus();
 }
 
 absl::Status LayoutAssignment::SetInstructionLayout(
@@ -480,22 +576,15 @@ absl::Status LayoutAssignment::SetInstructionLayout(
   if (priority < 0) {
     priority = current_priority_;
   }
-  auto RequiresSameShapeForAllOutput = [](const HloInstruction* op) -> bool {
-    switch (op->opcode()) {
-      case HloOpcode::kSort:
-      case HloOpcode::kReduce:
-      case HloOpcode::kReduceWindow:
-        return true;
-      default:
-        return false;
-    }
-  };
-  CHECK(instruction->shape().IsArray() ||
-        RequiresSameShapeForAllOutput(instruction));
+  const bool requires_same_output_layout =
+      instruction->opcode() == HloOpcode::kSort ||
+      instruction->opcode() == HloOpcode::kReduce ||
+      instruction->opcode() == HloOpcode::kReduceWindow;
+  CHECK(instruction->shape().IsArray() || requires_same_output_layout);
 
   return ShapeUtil::ForEachSubshapeWithStatus(
       instruction->shape(),
-      [this, layout, instruction, mandatory, allow_alias, priority](
+      [this, &layout, instruction, mandatory, dfs, allow_alias, priority](
           const Shape& subshape, const ShapeIndex& index) -> absl::Status {
         const auto& buffers =
             dataflow_analysis_->GetValueSet(instruction, index).values();
@@ -504,8 +593,7 @@ absl::Status LayoutAssignment::SetInstructionLayout(
           CHECK_EQ(buffers[0]->instruction(), instruction);
         }
         if (subshape.IsArray()) {
-          return SetBufferLayout(layout, *buffers[0], mandatory,
-                                 /*dfs=*/true, priority);
+          return SetBufferLayout(layout, *buffers[0], mandatory, dfs, priority);
         }
         return absl::OkStatus();
       });
@@ -513,8 +601,16 @@ absl::Status LayoutAssignment::SetInstructionLayout(
 
 absl::Status LayoutAssignment::SetInstructionLayout(
     const Shape& shape_with_layout, const HloInstruction* instruction,
+    bool mandatory, bool dfs, bool allow_alias, int64_t priority) {
+  return SetInstructionLayout(shape_with_layout, instruction, mandatory, dfs,
+                              allow_alias, priority,
+                              /*elevate_mandatory_priority=*/false);
+}
+
+absl::Status LayoutAssignment::SetInstructionLayout(
+    const Shape& shape_with_layout, const HloInstruction* instruction,
     bool mandatory, bool dfs, bool allow_alias, int64_t priority,
-    ShapeIndexView subshape_index) {
+    bool elevate_mandatory_priority) {
   VLOG(3) << "SetInstructionLayout : " << instruction->name() << ", "
           << ShapeUtil::HumanStringWithLayout(shape_with_layout)
           << ": priority = " << priority << " : mandatory = " << mandatory
@@ -532,11 +628,8 @@ absl::Status LayoutAssignment::SetInstructionLayout(
   ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachSubshapeWithStatus(
       shape_with_layout,
       [this, dfs, instruction, mandatory, allow_alias, priority,
-       subshape_index](const Shape& subshape,
-                       const ShapeIndex& index) -> absl::Status {
-        if (!subshape_index.empty() && index != subshape_index) {
-          return absl::OkStatus();
-        }
+       elevate_mandatory_priority](const Shape& subshape,
+                                   const ShapeIndex& index) -> absl::Status {
         const auto& buffers =
             dataflow_analysis_->GetValueSet(instruction, index).values();
         CHECK_EQ(1, buffers.size());
@@ -545,8 +638,16 @@ absl::Status LayoutAssignment::SetInstructionLayout(
         }
 
         if (subshape.IsArray() && subshape.has_layout()) {
+          int64_t buf_priority = priority;
+          if (elevate_mandatory_priority && mandatory) {
+            if (const BufferLayoutConstraint* existing =
+                    GetBufferLayoutConstraint(*buffers[0]);
+                existing != nullptr && existing->mandatory()) {
+              buf_priority = std::max(buf_priority, existing->priority());
+            }
+          }
           return SetBufferLayout(subshape.layout(), *buffers[0], mandatory,
-                                 /*dfs=*/dfs, priority);
+                                 /*dfs=*/dfs, buf_priority);
         }
         return absl::OkStatus();
       }));
@@ -556,12 +657,28 @@ absl::Status LayoutAssignment::SetInstructionLayout(
       instruction->opcode() != HloOpcode::kConditional &&
       !InstructionCanChangeLayoutInstance(instruction)) {
     VLOG(3) << "Setting operand layout: " << instruction->ToString();
-    for (int i = 0; i < instruction->operand_count(); ++i) {
-      if (instruction->operand(i)->shape().dimensions().size() ==
-          shape_with_layout.dimensions().size()) {
+    for (int64_t i = 0; i < instruction->operand_count(); ++i) {
+      if (instruction->operand(i)->shape().IsArray() &&
+          instruction->operand(i)->shape().dimensions().size() ==
+              shape_with_layout.dimensions().size()) {
         ABSL_RETURN_IF_ERROR(SetArrayOperandLayout(
-            shape_with_layout.layout(), instruction, /*operand_no=*/i,
-            /*mandatory=*/mandatory, /*dfs=*/dfs, priority));
+            shape_with_layout.layout(), instruction, i, mandatory, dfs,
+            priority, elevate_mandatory_priority));
+      }
+    }
+  } else if (shape_with_layout.IsTuple() &&
+             IsVariadicPairedCollective(instruction)) {
+    const int64_t count = std::min<int64_t>(
+        instruction->operand_count(), shape_with_layout.tuple_shapes().size());
+    for (int64_t i = 0; i < count; ++i) {
+      const Shape& elem_shape = shape_with_layout.tuple_shapes(i);
+      if (elem_shape.IsArray() && elem_shape.has_layout() &&
+          instruction->operand(i)->shape().IsArray() &&
+          instruction->operand(i)->shape().dimensions().size() ==
+              elem_shape.dimensions().size()) {
+        ABSL_RETURN_IF_ERROR(SetArrayOperandLayout(
+            elem_shape.layout(), instruction, i, mandatory, dfs, priority,
+            elevate_mandatory_priority));
       }
     }
   }
@@ -640,40 +757,6 @@ std::string LayoutAssignment::ToString(
 
 namespace {
 
-bool IsLayoutConstrainedCustomCall(HloInstruction* instruction) {
-  const HloCustomCallInstruction* custom_call =
-      DynCast<HloCustomCallInstruction>(instruction);
-  return custom_call != nullptr && custom_call->layout_constrained();
-}
-
-absl::Status PropagateParameterLayoutToUsers(const HloInstruction* instruction,
-                                             const Shape& shape,
-                                             LayoutAssignment* constraints) {
-  for (auto* user : instruction->users()) {
-    // Excluding tuple operations as they do not participate in layout
-    // propagations (they do not create or aliase buffers).
-    if (user->opcode() == HloOpcode::kTuple) {
-      continue;
-    }
-    VLOG(3) << "Setting user layout : " << user->ToString();
-    if (user->opcode() == HloOpcode::kGetTupleElement) {
-      auto tuple_index = user->tuple_index();
-      CHECK(shape.IsTuple());
-      auto elem_shape = shape.tuple_shapes(tuple_index);
-      ABSL_RETURN_IF_ERROR(constraints->SetInstructionLayout(
-          elem_shape, user, /*mandatory=*/false, /*dfs=*/false,
-          /*allow_alias=*/true));
-      ABSL_RETURN_IF_ERROR(
-          PropagateParameterLayoutToUsers(user, elem_shape, constraints));
-    } else {
-      ABSL_RETURN_IF_ERROR(constraints->SetOperandLayout(
-          shape, user, user->operand_index(instruction), /*mandatory=*/false,
-          /*dfs=*/false));
-    }
-  }
-  return absl::OkStatus();
-}
-
 absl::Status ResetMemorySpaceInLayout(ShapeLayout& mutable_shape_layout) {
   Shape shape = mutable_shape_layout.shape();
   ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachMutableSubshapeWithStatus(
@@ -696,26 +779,22 @@ absl::Status LayoutAssignment::AddInfeedConstraints(
   // instruction.
   // TODO(b/31425034): Change infeeds to be more like parameters, with
   // shapes in the ComputationLayout.
-  return SetInstructionLayout(instruction->shape(), instruction,
-                              /*mandatory=*/true, /*dfs=*/true,
-                              /*allow_alias=*/false);
+  return EnforceInstructionLayout(instruction->shape(), instruction,
+                                  /*dfs=*/true, /*allow_alias=*/false);
 }
 
 absl::Status LayoutAssignment::AddOutfeedConstraints(
     HloInstruction* instruction) {
-  return SetOperandLayout(instruction->outfeed_shape(), instruction, 0,
-                          /*mandatory=*/true, /*dfs=*/true);
+  return EnforceOperandLayout(instruction->outfeed_shape(), instruction, 0,
+                              /*dfs=*/true);
 }
 
 absl::Status LayoutAssignment::AddParameterConstraints(
     HloInstruction* instruction, LayoutConstraints* constraints) {
-  // Allow some parameter/result layouts to be unset in the entry computation.
-  // Parameter layouts must match the respective layout in ComputationLayout, if
-  // there is one.
-  if ((constraints->computation()->IsEntryComputation() &&
-       entry_computation_layout_->AnyMinorToMajorInLayoutIsSet()) ||
-      (!conditional_mismatch_.contains(constraints->computation()) &&
-       constraints->computation_constraint().parameter_layout_is_set())) {
+  // Entry parameter layouts must match the respective layout in
+  // ComputationLayout, if there is one.
+  if (constraints->computation()->IsEntryComputation() &&
+      entry_computation_layout_->AnyMinorToMajorInLayoutIsSet()) {
     ShapeLayout parameter_layout =
         constraints->computation_layout().parameter_layout(
             instruction->parameter_number());
@@ -723,13 +802,8 @@ absl::Status LayoutAssignment::AddParameterConstraints(
       // Clear out memory space in layout. Host offloader will do the analysis
       // later.
       ABSL_RETURN_IF_ERROR(ResetMemorySpaceInLayout(parameter_layout));
-      Shape param_shape = parameter_layout.shape();
-      ABSL_RETURN_IF_ERROR(SetInstructionLayout(param_shape, instruction));
-      if (copy_disabled_while_computations_.contains(
-              constraints->computation())) {
-        ABSL_RETURN_IF_ERROR(
-            PropagateParameterLayoutToUsers(instruction, param_shape, this));
-      }
+      ABSL_RETURN_IF_ERROR(
+          EnforceInstructionLayout(parameter_layout.shape(), instruction));
     }
   }
   return absl::OkStatus();
@@ -741,9 +815,10 @@ absl::Status LayoutAssignment::AddCollectiveConstraints(
   // async collective start instructions and forwards start HloValues into
   // collective done instructions, so allow_alias is required when constraining
   // the instruction output shape.
-  ABSL_RETURN_IF_ERROR(SetInstructionLayout(instruction->shape(), instruction,
-                                            /*mandatory=*/true, /*dfs=*/true,
-                                            /*allow_alias=*/true));
+  ABSL_RETURN_IF_ERROR(EnforceInstructionLayout(instruction->shape(),
+                                                instruction,
+                                                /*dfs=*/true,
+                                                /*allow_alias=*/true));
   for (int64_t i = 0; i < instruction->operand_count(); ++i) {
     CHECK(instruction->shape().IsArray() ||
           (instruction->shape().IsTuple() &&
@@ -751,8 +826,8 @@ absl::Status LayoutAssignment::AddCollectiveConstraints(
     const Shape& shape = instruction->shape().IsTuple()
                              ? instruction->shape().tuple_shapes(i)
                              : instruction->shape();
-    ABSL_RETURN_IF_ERROR(SetOperandLayout(shape, instruction, i,
-                                          /*mandatory=*/true, /*dfs=*/true));
+    ABSL_RETURN_IF_ERROR(
+        EnforceOperandLayout(shape, instruction, i, /*dfs=*/true));
   }
   return absl::OkStatus();
 }
@@ -786,25 +861,350 @@ bool LayoutAssignment::HasConstrainedComputationLayout(
     const HloComputation* computation) const {
   auto it = computation_layouts_.find(computation);
   return it != computation_layouts_.end() &&
-         !it->second->computation_constraint().default_layout_is_used();
+         it->second->computation_constraint().result_layout_is_set();
+}
+
+int64_t LayoutAssignment::MaxBufferPriorityAt(
+    const HloInstruction* instruction) const {
+  int64_t max_p = current_priority_ + kSubcomputationPriorityBoost;
+  ShapeUtil::ForEachSubshape(instruction->shape(), [&](const Shape& subshape,
+                                                       const ShapeIndex& idx) {
+    if (!subshape.IsArray()) {
+      return;
+    }
+    for (const HloValue* buf :
+         dataflow_analysis_->GetValueSet(instruction, idx).values()) {
+      if (const BufferLayoutConstraint* bc = GetBufferLayoutConstraint(*buf)) {
+        max_p = std::max(max_p, bc->priority());
+      }
+    }
+  });
+  return max_p;
+}
+
+absl::Status LayoutAssignment::SetSubcomputationOperandLayout(
+    ShapeLayout param_layout, const HloInstruction* instruction,
+    int64_t operand_no, int64_t min_priority) {
+  ABSL_RETURN_IF_ERROR(ResetMemorySpaceInLayout(param_layout));
+  return EnforceOperandLayout(param_layout.shape(), instruction, operand_no,
+                              /*dfs=*/true, min_priority);
+}
+
+bool LayoutAssignment::CanOverrideLocalRootAtIndex(
+    const HloInstruction* instruction, const ShapeIndex& index,
+    const HloComputation* local_root_computation) const {
+  if (local_root_computation == nullptr) {
+    return true;
+  }
+  return absl::c_all_of(
+      dataflow_analysis_->GetValueSet(instruction, index).values(),
+      [local_root_computation](const HloValue* buf) {
+        const HloInstruction* def = buf->instruction();
+        return def->parent() == local_root_computation &&
+               def->opcode() != HloOpcode::kParameter &&
+               !IsSubcomputationOrAsyncInstruction(def) &&
+               !IsHardLayoutConstrainedInstruction(def);
+      });
+}
+
+absl::Status LayoutAssignment::ConstrainOrOverrideShapeBuffers(
+    const HloInstruction* instruction, const Shape& target_shape,
+    int64_t priority, const HloInstruction* enforcing_user,
+    absl::flat_hash_map<HloValue::Id, int64_t>* override_counts, bool* changed,
+    const HloComputation* local_root_computation,
+    bool allow_mandatory_override) {
+  absl::flat_hash_map<HloValue::Id, int64_t> local_override_counts;
+  if (override_counts == nullptr) {
+    override_counts = &local_override_counts;
+  }
+  return ShapeUtil::ForEachSubshapeWithStatus(
+      target_shape,
+      [&](const Shape& subshape, const ShapeIndex& index) -> absl::Status {
+        if (!subshape.IsArray() || !subshape.has_layout() ||
+            !CanOverrideLocalRootAtIndex(instruction, index,
+                                         local_root_computation)) {
+          return absl::OkStatus();
+        }
+        return ConstrainOrOverrideBuffersAtIndex(
+            instruction, index, subshape.layout(), /*dfs=*/true, priority,
+            override_counts, changed, enforcing_user, allow_mandatory_override);
+      });
+}
+
+absl::Status LayoutAssignment::PropagateCopyDisabledWhileSubcomputations(
+    HloComputation* subcomp, int64_t* sync_priority,
+    absl::flat_hash_map<HloValue::Id, int64_t>* override_counts) {
+  absl::flat_hash_set<const HloComputation*> nested_set;
+  nested_set.insert(subcomp);
+  std::vector<HloComputation*> queue = {subcomp};
+  for (size_t head = 0; head < queue.size(); ++head) {
+    for (HloInstruction* inst : queue[head]->instructions()) {
+      ForEachCallBoundary(
+          inst,
+          [&](const HloCallBoundary& boundary) {
+            if (IsComputationIncluded(boundary.callee) &&
+                copy_disabled_while_computations_.contains(boundary.callee) &&
+                nested_set.insert(boundary.callee).second) {
+              queue.push_back(boundary.callee);
+            }
+          },
+          options());
+    }
+  }
+  bool pruned = true;
+  while (pruned) {
+    pruned = false;
+    for (HloComputation* comp : queue) {
+      if (comp == subcomp || !nested_set.contains(comp)) {
+        continue;
+      }
+      bool has_external_caller = false;
+      ForEachCallerBoundary(
+          comp,
+          [&](const HloCallBoundary& boundary) {
+            const HloComputation* caller_comp = boundary.callsite->parent();
+            if (IsComputationIncluded(caller_comp) &&
+                !nested_set.contains(caller_comp)) {
+              has_external_caller = true;
+            }
+          },
+          options());
+      if (has_external_caller) {
+        nested_set.erase(comp);
+        pruned = true;
+      }
+    }
+  }
+  if (nested_set.size() <= 1) {
+    return absl::OkStatus();
+  }
+
+  std::vector<HloComputation*> postorder;
+  for (HloComputation* comp :
+       subcomp->parent()->MakeComputationPostOrder(/*dfs_postorder=*/true)) {
+    if (nested_set.contains(comp)) {
+      postorder.push_back(comp);
+    }
+  }
+
+  for (auto it = postorder.rbegin(); it != postorder.rend(); ++it) {
+    HloComputation* caller_comp = *it;
+    for (HloInstruction* callsite : caller_comp->instructions()) {
+      ABSL_RETURN_IF_ERROR(ForEachCallBoundaryWithStatus(
+          callsite,
+          [&](const HloCallBoundary& boundary) -> absl::Status {
+            if (boundary.callee == subcomp ||
+                !nested_set.contains(boundary.callee)) {
+              return absl::OkStatus();
+            }
+            HloComputation* callee = boundary.callee;
+            LayoutConstraints* callee_constraints =
+                mutable_computation_constraints(callee);
+            ComputationLayout callee_layout =
+                callee_constraints->computation_layout();
+            bool callee_updated = false;
+            for (int64_t i = 0; i < boundary.num_parameters(); ++i) {
+              const HloInstruction* caller_op = boundary.caller_operand(i);
+              HloInstruction* callee_param = boundary.callee_parameter(i);
+              const int64_t callee_param_idx =
+                  boundary.first_parameter_index + i;
+              ShapeLayout* param_layout =
+                  callee_layout.mutable_parameter_layout(callee_param_idx);
+              Shape target_shape = callee_param->shape();
+              LayoutUtil::ClearLayout(&target_shape);
+              bool mismatch = false;
+              ShapeUtil::ForEachMutableSubshape(
+                  &target_shape, [&](Shape* sub, const ShapeIndex& idx) {
+                    if (!sub->IsArray()) {
+                      return;
+                    }
+                    const BufferLayoutConstraint* bc =
+                        GetConstrainedLayoutAtIndex(caller_op, idx);
+                    if (bc == nullptr) {
+                      return;
+                    }
+                    *sub->mutable_layout() = bc->layout();
+                    sub->mutable_layout()->set_memory_space(
+                        Layout::kDefaultMemorySpace);
+                    const BufferLayoutConstraint* param_bc =
+                        GetConstrainedLayoutAtIndex(callee_param, idx);
+                    const Shape& layout_sub =
+                        ShapeUtil::GetSubshape(param_layout->shape(), idx);
+                    if (param_bc == nullptr ||
+                        !Layout::Equal().MinorToMajorOnly()(param_bc->layout(),
+                                                            sub->layout()) ||
+                        !LayoutUtil::HasMinorToMajorSetInLayout(layout_sub) ||
+                        !Layout::Equal().MinorToMajorOnly()(layout_sub.layout(),
+                                                            sub->layout())) {
+                      mismatch = true;
+                    }
+                  });
+              if (!mismatch) {
+                continue;
+              }
+              ShapeUtil::ForEachSubshape(
+                  target_shape, [&](const Shape& sub, const ShapeIndex& idx) {
+                    if (sub.IsArray() && sub.has_layout()) {
+                      ResetLayoutPreservingMemorySpace(
+                          param_layout, idx,
+                          ShapeUtil::GetSubshape(param_layout->shape(), idx),
+                          sub.layout());
+                    }
+                  });
+              ++(*sync_priority);
+              callee_updated = true;
+              ABSL_RETURN_IF_ERROR(ConstrainOrOverrideShapeBuffers(
+                  callee_param, target_shape, *sync_priority, callsite,
+                  override_counts));
+              ABSL_RETURN_IF_ERROR(EnforceInstructionLayout(
+                  target_shape, callee_param, /*dfs=*/true,
+                  /*allow_alias=*/false, *sync_priority));
+            }
+            if (callee_updated) {
+              pinned_result_computations_.erase(callee);
+              callee_constraints->mutable_computation_constraint()
+                  ->ResetComputationLayout(callee_layout, *sync_priority,
+                                           /*prop_result_layout=*/false);
+              ABSL_RETURN_IF_ERROR(PropagateConstraints());
+              CalculateComputationLayout(callee_constraints);
+            }
+            return absl::OkStatus();
+          },
+          options()));
+    }
+  }
+
+  const int64_t saved_priority = current_priority_;
+  for (HloComputation* comp : postorder) {
+    LayoutConstraints* comp_constraints = mutable_computation_constraints(comp);
+    std::vector<std::pair<const HloValue*, Layout>> prior_call_layouts;
+    for (HloInstruction* inst : comp->instructions()) {
+      bool calls_nested = false;
+      ForEachCallBoundary(
+          inst,
+          [&](const HloCallBoundary& boundary) {
+            if (nested_set.contains(boundary.callee)) {
+              calls_nested = true;
+            }
+          },
+          options());
+      if (!calls_nested) {
+        continue;
+      }
+      dataflow_analysis_->GetInstructionValueSet(inst).ForEachElement(
+          [&](const ShapeIndex&, const HloValueSet& value_set) {
+            for (const HloValue* buffer : value_set.values()) {
+              if (!buffer->IsArray() || buffer->instruction() != inst) {
+                continue;
+              }
+              if (const BufferLayoutConstraint* bc =
+                      GetBufferLayoutConstraint(*buffer)) {
+                prior_call_layouts.emplace_back(buffer, bc->layout());
+              }
+            }
+          });
+    }
+    ++(*sync_priority);
+    current_priority_ = std::max(current_priority_, *sync_priority);
+    ABSL_RETURN_IF_ERROR(AddSubcomputationLayoutConstraints(comp_constraints));
+    for (const auto& [buffer, prior_layout] : prior_call_layouts) {
+      const BufferLayoutConstraint* new_bc = GetBufferLayoutConstraint(*buffer);
+      if (new_bc == nullptr ||
+          Layout::Equal().MinorToMajorOnly()(prior_layout, new_bc->layout())) {
+        continue;
+      }
+      const int64_t buf_rank = new_bc->layout().minor_to_major().size();
+      for (auto [user, op_no] : GetArrayUsesOfBuffer(*buffer)) {
+        if (!IsComputationIncluded(user->parent()) ||
+            AnyOperandBufferForwarded(user, op_no) ||
+            IsSubcomputationOrAsyncInstruction(user) ||
+            InstructionCanChangeLayoutInstance(user) ||
+            IsHardLayoutConstrainedInstruction(user) ||
+            IsRankChangingBitcastConvert(user, buf_rank) ||
+            !CanOverrideOperandLayoutOnBufferOverride(
+                user, op_no, new_bc->layout(), prior_layout) ||
+            (user == user->parent()->root_instruction() &&
+             pinned_result_computations_.contains(user->parent()))) {
+          continue;
+        }
+        const LayoutConstraints& user_constraints =
+            computation_constraints(user->parent());
+        const OperandLayoutConstraint* op_c =
+            user_constraints.GetOperandLayoutConstraint(user, op_no);
+        if (op_c == nullptr || !op_c->shape_layout().shape().IsArray() ||
+            !Layout::Equal().MinorToMajorOnly()(op_c->shape_layout().layout(),
+                                                prior_layout)) {
+          continue;
+        }
+        int64_t override_prio = std::max<int64_t>(
+            {current_priority_, new_bc->priority(), op_c->priority() + 1});
+        auto bump_output = [&](const ShapeIndex& out_idx) {
+          if (ShapeUtil::IndexIsValid(user->shape(), out_idx) &&
+              dataflow_analysis_->ValueIsDefinedAt(user, out_idx)) {
+            if (const BufferLayoutConstraint* user_c =
+                    GetBufferLayoutConstraint(
+                        dataflow_analysis_->GetValueDefinedAt(user, out_idx))) {
+              override_prio = std::max(override_prio, user_c->priority() + 1);
+            }
+          }
+        };
+        if (IsVariadicPairedCollective(user)) {
+          bump_output(user->shape().IsArray() ? ShapeIndex()
+                                              : ShapeIndex({op_no}));
+        } else {
+          ShapeUtil::ForEachSubshape(
+              user->shape(),
+              [&](const Shape& out_sub, const ShapeIndex& out_idx) {
+                if (out_sub.IsArray() &&
+                    out_sub.dimensions().size() == buf_rank) {
+                  bump_output(out_idx);
+                }
+              });
+        }
+        if (OperandLayoutAlwaysPropagateToSiblings(user) &&
+            HasConflictingMandatorySiblingOperand(user, user_constraints,
+                                                  new_bc->layout(),
+                                                  override_prio, op_no)) {
+          continue;
+        }
+        ABSL_RETURN_IF_ERROR(
+            SetArrayOperandLayout(new_bc->layout(), user, op_no,
+                                  /*mandatory=*/true,
+                                  /*dfs=*/true, override_prio));
+      }
+    }
+    ABSL_RETURN_IF_ERROR(PropagateConstraints());
+    if (comp != subcomp) {
+      CalculateComputationLayout(comp_constraints);
+    }
+  }
+  *sync_priority = std::max(*sync_priority, current_priority_);
+  current_priority_ = saved_priority;
+  return absl::OkStatus();
 }
 
 absl::Status LayoutAssignment::AddCallConstraints(HloInstruction* instruction) {
   if (!HasConstrainedComputationLayout(instruction->to_apply())) {
     return absl::OkStatus();
   }
+  const LayoutConstraints& callee_constraints =
+      computation_constraints(instruction->to_apply());
   const ComputationLayout& called_computation_layout =
-      computation_constraints(instruction->to_apply()).computation_layout();
-  auto result_shape = UnShardedShape(
-      instruction, called_computation_layout.result_layout().shape(), -1);
-  ABSL_RETURN_IF_ERROR(SetInstructionLayout(result_shape, instruction));
+      callee_constraints.computation_layout();
+  ShapeLayout result_layout = called_computation_layout.result_layout();
+  ABSL_RETURN_IF_ERROR(ResetMemorySpaceInLayout(result_layout));
+  const int64_t result_priority =
+      std::max(current_priority_,
+               callee_constraints.computation_constraint().priority());
+  ABSL_RETURN_IF_ERROR(EnforceInstructionLayout(
+      result_layout.shape(), instruction,
+      /*dfs=*/true, /*allow_alias=*/false, result_priority));
   TF_RET_CHECK(instruction->operand_count() ==
                called_computation_layout.parameter_count());
   for (int64_t i = 0; i < instruction->operand_count(); ++i) {
-    auto operand_shape = UnShardedShape(
-        instruction, called_computation_layout.parameter_layout(i).shape(), i);
-    ABSL_RETURN_IF_ERROR(SetOperandLayout(operand_shape, instruction, i,
-                                          /*mandatory=*/true, /*dfs=*/true));
+    ABSL_RETURN_IF_ERROR(SetSubcomputationOperandLayout(
+        called_computation_layout.parameter_layout(i), instruction, i,
+        current_priority_));
   }
   return absl::OkStatus();
 }
@@ -816,51 +1216,229 @@ absl::Status LayoutAssignment::AddWhileConstraints(
   }
   HloComputation* body = instruction->while_body();
   HloComputation* condition = instruction->while_condition();
-  const ComputationLayout& body_layout =
-      computation_constraints(body).computation_layout();
 
   CHECK_EQ(1, instruction->operand_count());
   CHECK_EQ(1, body->num_parameters());
   CHECK_EQ(1, condition->num_parameters());
 
-  const int64_t reset_priority = current_priority_ + kNumberOfPropagationRounds;
+  int64_t sync_priority =
+      std::max({MaxBufferPriorityAt(body->parameter_instruction(0)),
+                MaxBufferPriorityAt(condition->parameter_instruction(0)),
+                MaxBufferPriorityAt(instruction)});
+  absl::flat_hash_map<HloValue::Id, int64_t> while_override_counts;
+
   auto sync_while_subcomputation =
       [&](HloComputation* subcomp,
           const ShapeLayout& target_param_layout) -> absl::Status {
+    LayoutConstraints* subcomp_constraints =
+        mutable_computation_constraints(subcomp);
     ComputationLayoutConstraint* subcomp_constraint =
-        mutable_computation_constraints(subcomp)
-            ->mutable_computation_constraint();
+        subcomp_constraints->mutable_computation_constraint();
     ComputationLayout subcomp_layout = subcomp_constraint->computation_layout();
-    if (subcomp_layout.parameter_layout(0) != target_param_layout) {
-      *subcomp_layout.mutable_parameter_layout(0) = target_param_layout;
-      subcomp_constraint->ResetComputationLayout(
-          subcomp_layout, reset_priority,
-          /*prop_result_layout=*/true,
-          /*prop_parameter_layout=*/true);
-      ABSL_RETURN_IF_ERROR(
-          SetInstructionLayout(subcomp_layout.parameter_layout(0).shape(),
-                               subcomp->parameter_instruction(0),
-                               /*mandatory=*/true, /*dfs=*/true,
-                               /*allow_alias=*/false, reset_priority));
-      ABSL_RETURN_IF_ERROR(
-          PropagateConstraints(mutable_computation_constraints(subcomp)));
-      if (copy_disabled_while_computations_.contains(subcomp)) {
-        while_layout_changed_ = true;
+    if (!subcomp_layout.parameter_layout(0).MatchesLayoutInShape(
+            target_param_layout.shape(), /*minor_to_major_only=*/true)) {
+      ShapeLayout clean_param_layout = target_param_layout;
+      ABSL_RETURN_IF_ERROR(ResetMemorySpaceInLayout(clean_param_layout));
+      ++sync_priority;
+      *subcomp_layout.mutable_parameter_layout(0) = clean_param_layout;
+      if (subcomp == body) {
+        *subcomp_layout.mutable_result_layout() = clean_param_layout;
       }
+      subcomp_constraint->ResetComputationLayout(
+          subcomp_layout, sync_priority,
+          /*prop_result_layout=*/subcomp == body ||
+              subcomp_constraint->result_layout_is_set());
+      if (copy_disabled_while_computations_.contains(subcomp)) {
+        ABSL_RETURN_IF_ERROR(ConstrainOrOverrideShapeBuffers(
+            subcomp->parameter_instruction(0), clean_param_layout.shape(),
+            sync_priority, instruction, &while_override_counts));
+      }
+      ABSL_RETURN_IF_ERROR(EnforceInstructionLayout(
+          clean_param_layout.shape(), subcomp->parameter_instruction(0),
+          /*dfs=*/true, /*allow_alias=*/false, sync_priority));
+      ABSL_RETURN_IF_ERROR(PropagateConstraints());
+      if (copy_disabled_while_computations_.contains(subcomp)) {
+        ABSL_RETURN_IF_ERROR(PropagateCopyDisabledWhileSubcomputations(
+            subcomp, &sync_priority, &while_override_counts));
+      }
+      CalculateComputationLayout(subcomp_constraints);
     }
     return absl::OkStatus();
   };
 
-  ABSL_RETURN_IF_ERROR(
-      sync_while_subcomputation(body, body_layout.result_layout()));
-  const ShapeLayout& synced_body_param_layout =
-      computation_constraints(body).computation_layout().parameter_layout(0);
-  ABSL_RETURN_IF_ERROR(
-      sync_while_subcomputation(condition, synced_body_param_layout));
+  absl::flat_hash_map<HloValue::Id, int64_t> while_param_update_counts;
+  while (true) {
+    const ComputationLayout& body_layout =
+        computation_constraints(body).computation_layout();
+    Shape next_param_shape = body_layout.parameter_layout(0).shape();
+    const Shape& result_shape = body_layout.result_layout().shape();
+    bool any_leaf_updated = false;
+    ShapeUtil::ForEachMutableSubshape(
+        &next_param_shape, [&](Shape* subshape, const ShapeIndex& index) {
+          if (!subshape->IsArray() ||
+              !ShapeUtil::IndexIsValid(result_shape, index)) {
+            return;
+          }
+          const Shape& result_subshape =
+              ShapeUtil::GetSubshape(result_shape, index);
+          if (!result_subshape.IsArray() ||
+              !LayoutUtil::HasMinorToMajorSetInLayout(result_subshape) ||
+              (LayoutUtil::HasMinorToMajorSetInLayout(*subshape) &&
+               Layout::Equal().MinorToMajorOnly()(subshape->layout(),
+                                                  result_subshape.layout()))) {
+            return;
+          }
+          const HloValueSet& param_values = dataflow_analysis_->GetValueSet(
+              body->parameter_instruction(0), index);
+          for (const HloValue* value : param_values.values()) {
+            if (value->IsArray() &&
+                while_param_update_counts[value->id()] >= kMaxLayoutProp) {
+              return;
+            }
+          }
+          for (const HloValue* value : param_values.values()) {
+            if (value->IsArray()) {
+              ++while_param_update_counts[value->id()];
+            }
+          }
+          *subshape->mutable_layout() = result_subshape.layout();
+          any_leaf_updated = true;
+        });
+    if (!any_leaf_updated) {
+      break;
+    }
+    ABSL_RETURN_IF_ERROR(
+        sync_while_subcomputation(body, ShapeLayout(next_param_shape)));
+  }
 
-  ABSL_RETURN_IF_ERROR(
-      SetOperandLayout(body_layout.result_shape(), instruction, 0));
-  return SetInstructionLayout(body_layout.result_shape(), instruction);
+  LayoutConstraints* body_constraints = mutable_computation_constraints(body);
+  ComputationLayout final_body_layout = body_constraints->computation_layout();
+  if (!final_body_layout.parameter_layout(0).MatchesLayoutInShape(
+          final_body_layout.result_layout().shape(),
+          /*minor_to_major_only=*/true)) {
+    *final_body_layout.mutable_result_layout() =
+        final_body_layout.parameter_layout(0);
+    sync_priority =
+        std::max(sync_priority, MaxBufferPriorityAt(body->root_instruction())) +
+        1;
+    if (copy_disabled_while_computations_.contains(body)) {
+      auto pin_copy_disabled_root = [&]() -> absl::Status {
+        ABSL_RETURN_IF_ERROR(ConstrainOrOverrideShapeBuffers(
+            body->root_instruction(), final_body_layout.result_layout().shape(),
+            sync_priority, instruction, /*override_counts=*/nullptr,
+            /*changed=*/nullptr, body));
+        body_constraints->SetResultLayout(
+            this, final_body_layout.result_layout().shape(), sync_priority);
+        ABSL_RETURN_IF_ERROR(PropagateConstraints());
+        CalculateComputationLayout(body_constraints);
+        final_body_layout = body_constraints->computation_layout();
+        return absl::OkStatus();
+      };
+      ABSL_RETURN_IF_ERROR(pin_copy_disabled_root());
+      if (!final_body_layout.parameter_layout(0).MatchesLayoutInShape(
+              final_body_layout.result_layout().shape(),
+              /*minor_to_major_only=*/true)) {
+        const HloInstruction* body_param = body->parameter_instruction(0);
+        const HloInstruction* body_root = body->root_instruction();
+        Shape unified_param_shape =
+            final_body_layout.parameter_layout(0).shape();
+        const Shape& curr_result_shape =
+            final_body_layout.result_layout().shape();
+        auto forwarded_param_index =
+            [&](const ShapeIndex& idx) -> std::optional<ShapeIndex> {
+          if (!ShapeUtil::IndexIsValid(body_root->shape(), idx)) {
+            return std::nullopt;
+          }
+          const auto& vals =
+              dataflow_analysis_->GetValueSet(body_root, idx).values();
+          if (vals.size() == 1 && vals[0]->instruction() == body_param) {
+            return vals[0]->index();
+          }
+          return std::nullopt;
+        };
+        absl::flat_hash_map<ShapeIndex, Layout> resolved_layouts;
+        ShapeUtil::ForEachMutableSubshape(
+            &unified_param_shape, [&](Shape* subshape, const ShapeIndex& idx) {
+              if (!subshape->IsArray() ||
+                  !ShapeUtil::IndexIsValid(curr_result_shape, idx)) {
+                return;
+              }
+              auto it = resolved_layouts.find(idx);
+              if (it != resolved_layouts.end()) {
+                *subshape->mutable_layout() = it->second;
+                return;
+              }
+              std::vector<ShapeIndex> chain;
+              absl::flat_hash_set<ShapeIndex> seen;
+              ShapeIndex curr = idx;
+              Layout target = subshape->layout();
+              while (true) {
+                if (auto res_it = resolved_layouts.find(curr);
+                    res_it != resolved_layouts.end()) {
+                  target = res_it->second;
+                  break;
+                }
+                if (!seen.insert(curr).second) {
+                  target =
+                      ShapeUtil::GetSubshape(
+                          final_body_layout.parameter_layout(0).shape(), curr)
+                          .layout();
+                  break;
+                }
+                chain.push_back(curr);
+                std::optional<ShapeIndex> next = forwarded_param_index(curr);
+                if (!next.has_value()) {
+                  const Shape& term_res =
+                      ShapeUtil::GetSubshape(curr_result_shape, curr);
+                  if (term_res.IsArray() &&
+                      LayoutUtil::HasMinorToMajorSetInLayout(term_res)) {
+                    target = term_res.layout();
+                  }
+                  break;
+                }
+                curr = *next;
+              }
+              for (const ShapeIndex& visited : chain) {
+                resolved_layouts.emplace(visited, target);
+              }
+              *subshape->mutable_layout() = target;
+            });
+        while_override_counts.clear();
+        ABSL_RETURN_IF_ERROR(
+            sync_while_subcomputation(body, ShapeLayout(unified_param_shape)));
+        final_body_layout = body_constraints->computation_layout();
+        if (!final_body_layout.parameter_layout(0).MatchesLayoutInShape(
+                final_body_layout.result_layout().shape(),
+                /*minor_to_major_only=*/true)) {
+          *final_body_layout.mutable_result_layout() =
+              final_body_layout.parameter_layout(0);
+          sync_priority =
+              std::max(sync_priority,
+                       MaxBufferPriorityAt(body->root_instruction())) +
+              1;
+          ABSL_RETURN_IF_ERROR(pin_copy_disabled_root());
+          *final_body_layout.mutable_result_layout() =
+              final_body_layout.parameter_layout(0);
+        }
+      }
+    }
+  }
+  body_constraints->mutable_computation_constraint()->ResetComputationLayout(
+      final_body_layout,
+      std::max(sync_priority,
+               body_constraints->computation_constraint().priority()),
+      /*prop_result_layout=*/true);
+
+  ShapeLayout converged_layout = final_body_layout.parameter_layout(0);
+  ABSL_RETURN_IF_ERROR(ResetMemorySpaceInLayout(converged_layout));
+  ABSL_RETURN_IF_ERROR(sync_while_subcomputation(condition, converged_layout));
+
+  sync_priority = std::max(sync_priority, MaxBufferPriorityAt(instruction));
+  ABSL_RETURN_IF_ERROR(SetSubcomputationOperandLayout(
+      converged_layout, instruction, 0, sync_priority));
+  return EnforceInstructionLayout(converged_layout.shape(), instruction,
+                                  /*dfs=*/true, /*allow_alias=*/false,
+                                  sync_priority);
 }
 
 namespace {
@@ -893,113 +1471,246 @@ absl::Status LayoutAssignment::AddConditionalConstraints(
     }
   }
   const int64_t largest_branch = FindLargestConditionalBranch(instruction);
-  const ComputationLayout& best_branch_computation_layout =
-      mutable_computation_constraints(
-          instruction->branch_computation(largest_branch))
-          ->computation_layout();
-  // In copy disabled while loops, avoid mandatory conditional constraints so
-  // caller while loop layouts can guide conditional inputs and outputs without
-  // inserting copies around the conditional.
-  bool is_copy_disabled =
-      copy_disabled_while_computations_.contains(instruction->parent());
-  bool mandatory = !is_copy_disabled;
-  for (int k = 0; k < instruction->branch_count(); ++k) {
-    int j = (k + largest_branch) % instruction->branch_count();
-    TF_RET_CHECK(instruction->branch_computation(j)->num_parameters() == 1);
-    ComputationLayout branch_computation_layout =
-        mutable_computation_constraints(instruction->branch_computation(k))
-            ->computation_layout();
-    if (!branch_computation_layout.result_layout().MatchesLayoutInShape(
-            best_branch_computation_layout.result_layout().shape(),
-            /*minor_to_major_only=*/true)) {
-      *branch_computation_layout.mutable_result_layout() =
-          best_branch_computation_layout.result_layout();
-      if (conditional_mismatch_
-              .try_emplace(instruction->branch_computation(k),
-                           branch_computation_layout)
-              .second) {
-        while_layout_changed_ = true;
-      }
-    } else {
-      ABSL_RETURN_IF_ERROR(
-          SetOperandLayout(branch_computation_layout.parameter_shape(0),
-                           instruction, k + 1, mandatory, /*dfs=*/true));
+  ShapeLayout best_result_layout =
+      computation_constraints(instruction->branch_computation(largest_branch))
+          .computation_layout()
+          .result_layout();
+  ABSL_RETURN_IF_ERROR(ResetMemorySpaceInLayout(best_result_layout));
+  for (int64_t k = 0; k < instruction->branch_count(); ++k) {
+    HloComputation* branch_comp = instruction->branch_computation(k);
+    TF_RET_CHECK(branch_comp->num_parameters() == 1);
+    LayoutConstraints* branch_constraints =
+        mutable_computation_constraints(branch_comp);
+    if (!branch_constraints->computation_layout()
+             .result_layout()
+             .MatchesLayoutInShape(best_result_layout.shape(),
+                                   /*minor_to_major_only=*/true)) {
+      pinned_result_computations_.insert(branch_comp);
+      const int64_t reset_priority =
+          current_priority_ + kSubcomputationPriorityBoost;
+      branch_constraints->SetResultLayout(this, best_result_layout.shape(),
+                                          reset_priority);
+      ABSL_RETURN_IF_ERROR(ConstrainOrOverrideShapeBuffers(
+          branch_comp->root_instruction(), best_result_layout.shape(),
+          reset_priority, instruction, /*override_counts=*/nullptr,
+          /*changed=*/nullptr, branch_comp));
+      ABSL_RETURN_IF_ERROR(PropagateConstraints());
+      CalculateComputationLayout(branch_constraints);
     }
+    ABSL_RETURN_IF_ERROR(SetSubcomputationOperandLayout(
+        branch_constraints->computation_layout().parameter_layout(0),
+        instruction, k + 1, current_priority_));
   }
-  ABSL_RETURN_IF_ERROR(SetOperandLayout(
-      best_branch_computation_layout.parameter_shape(0), instruction,
-      largest_branch + 1, mandatory, /*dfs=*/true));
-  return SetInstructionLayout(best_branch_computation_layout.result_shape(),
-                              instruction, mandatory, /*dfs=*/true,
-                              /*allow_alias=*/false);
+  const int64_t result_priority = MaxBufferPriorityAt(instruction);
+  return EnforceInstructionLayout(best_result_layout.shape(), instruction,
+                                  /*dfs=*/true, /*allow_alias=*/false,
+                                  result_priority);
 }
 
-absl::Status LayoutAssignment::AddAsyncStartConstraints(
-    HloInstruction* instruction) {
+namespace {
+
+Shape BuildAsyncProducerResultConstraintShape(
+    const HloInstruction* async_op, const ShapeLayout& async_result_layout) {
+  Shape out_shape = async_op->shape();
+  LayoutUtil::ClearLayout(&out_shape);
+  const Shape& result_shape = async_result_layout.shape();
+  Shape* bound_output = ShapeUtil::GetMutableSubshape(&out_shape, {1});
+  ShapeUtil::ForEachMutableSubshape(
+      bound_output, [&](Shape* subshape, const ShapeIndex& sub_index) {
+        if (!subshape->IsArray() ||
+            !ShapeUtil::IndexIsValid(result_shape, sub_index)) {
+          return;
+        }
+        const Shape& src_sub = ShapeUtil::GetSubshape(result_shape, sub_index);
+        if (ShapeUtil::Compatible(*subshape, src_sub) &&
+            LayoutUtil::HasMinorToMajorSetInLayout(src_sub)) {
+          *subshape->mutable_layout() = src_sub.layout();
+          subshape->mutable_layout()->set_memory_space(
+              Layout::kDefaultMemorySpace);
+        }
+      });
+  return out_shape;
+}
+
+}  // namespace
+
+absl::Status LayoutAssignment::AddAsyncProducerConstraints(
+    HloInstruction* instruction, bool elevate_result_priority) {
   HloComputation* async_comp = instruction->async_wrapped_computation();
   if (async_comp == nullptr || !HasConstrainedComputationLayout(async_comp)) {
     return absl::OkStatus();
   }
-  LayoutConstraints* async_constraint =
-      mutable_computation_constraints(async_comp);
-  const ComputationLayout& async_layout =
-      async_constraint->computation_layout();
-  for (int64_t i = 0; i < instruction->operand_count(); ++i) {
-    if (async_layout.parameter_layout(i).MinorToMajorInLayoutIsSet()) {
-      ABSL_RETURN_IF_ERROR(
-          SetOperandLayout(async_layout.parameter_layout(i).shape(),
-                           instruction, i, /*mandatory=*/true,
-                           /*dfs=*/true));
+  int64_t first_op = 0;
+  int64_t first_param = 0;
+  if (instruction->opcode() == HloOpcode::kAsyncUpdate) {
+    if (instruction->operand_count() < 1 ||
+        !instruction->operand(0)->shape().IsTuple() ||
+        instruction->operand(0)->shape().tuple_shapes().empty() ||
+        !instruction->operand(0)->shape().tuple_shapes(0).IsTuple()) {
+      return absl::OkStatus();
+    }
+    first_op = 1;
+    first_param =
+        instruction->operand(0)->shape().tuple_shapes(0).tuple_shapes().size();
+  }
+  const LayoutConstraints& async_constraint =
+      computation_constraints(async_comp);
+  const ComputationLayout& async_layout = async_constraint.computation_layout();
+  for (int64_t i = first_op; i < instruction->operand_count(); ++i) {
+    const int64_t param_idx = first_param + (i - first_op);
+    if (param_idx < async_layout.parameter_count() &&
+        async_layout.parameter_layout(param_idx).MinorToMajorInLayoutIsSet()) {
+      ABSL_RETURN_IF_ERROR(SetSubcomputationOperandLayout(
+          async_layout.parameter_layout(param_idx), instruction, i,
+          current_priority_));
     }
   }
-  if (async_layout.result_layout().MinorToMajorInLayoutIsSet() &&
+  if (async_layout.result_layout().AnyMinorToMajorInLayoutIsSet() &&
       instruction->shape().IsTuple() &&
-      instruction->shape().tuple_shapes().size() > 1 &&
-      ShapeUtil::Compatible(instruction->shape().tuple_shapes(1),
-                            async_layout.result_layout().shape())) {
-    // Build result_tuple_constraint_shape, which we will use to add buffer
-    // constraints to the async-start op's outputs.
-    Shape result_tuple_constraint_shape = instruction->shape();
-
-    // Element {0} of the kAsyncStart output tuple holds the operands passed to
-    // the async computation, and HloDataflowAnalysis aliases each {0, i}
-    // subshape to operand i. Mandatory OperandConstraints were already added
-    // for these values above; we clear result_tuple_constraint_shape[0] to
-    // avoid incorrectly constraining the operand's own buffer.
-    LayoutUtil::ClearLayout(
-        ShapeUtil::GetMutableSubshape(&result_tuple_constraint_shape, {0}));
-
-    *ShapeUtil::GetMutableSubshape(&result_tuple_constraint_shape, {1}) =
-        async_layout.result_layout().shape();
-
+      instruction->shape().tuple_shapes().size() > 1) {
+    Shape result_tuple_constraint_shape =
+        BuildAsyncProducerResultConstraintShape(instruction,
+                                                async_layout.result_layout());
+    const bool mandatory =
+        async_constraint.computation_constraint().result_layout_is_set();
+    const HloInstruction* done = instruction->async_chain_done();
+    const bool has_async_done =
+        done != nullptr && done->parent() == instruction->parent();
+    const bool elevate =
+        mandatory && (elevate_result_priority || !has_async_done);
+    const int64_t result_priority =
+        has_async_done && !elevate_result_priority
+            ? current_priority_
+            : std::max(current_priority_,
+                       async_constraint.computation_constraint().priority());
     ABSL_RETURN_IF_ERROR(SetInstructionLayout(
-        result_tuple_constraint_shape, instruction,
-        /*mandatory=*/
-        async_constraint->computation_constraint().result_layout_is_set(),
-        /*dfs=*/true,
-        /*allow_alias=*/true));
+        result_tuple_constraint_shape, instruction, mandatory,
+        /*dfs=*/true, /*allow_alias=*/true, result_priority,
+        /*elevate_mandatory_priority=*/elevate));
   }
   return absl::OkStatus();
 }
 
 absl::Status LayoutAssignment::AddAsyncDoneConstraints(
-    HloInstruction* instruction) {
-  HloInstruction* start = instruction->async_chain_start();
-  if (start == nullptr || start->async_wrapped_computation() == nullptr ||
-      !HasConstrainedComputationLayout(start->async_wrapped_computation())) {
+    HloInstruction* instruction, LayoutConstraints* constraints) {
+  HloComputation* async_comp = instruction->async_wrapped_computation();
+  if (async_comp == nullptr) {
+    if (HloInstruction* start = instruction->async_chain_start()) {
+      async_comp = start->async_wrapped_computation();
+    }
+  }
+  if (async_comp == nullptr || !HasConstrainedComputationLayout(async_comp)) {
     return absl::OkStatus();
   }
-  const LayoutConstraints& async_constraint =
-      computation_constraints(start->async_wrapped_computation());
-  const ComputationLayout& async_layout = async_constraint.computation_layout();
+  LayoutConstraints* async_constraint =
+      mutable_computation_constraints(async_comp);
+  ComputationLayout async_layout = async_constraint->computation_layout();
+  bool reset_needed = false;
+  if (!IsProtectedAsyncComputation(async_comp) &&
+      async_comp->caller_instructions(HloOpcode::kAsyncStart).size() == 1) {
+    Shape merged = async_layout.result_layout().shape();
+    const bool use_entry_result =
+        constraints->computation()->IsEntryComputation() &&
+        instruction == constraints->computation()->root_instruction() &&
+        entry_computation_layout_->result_layout()
+            .AnyMinorToMajorInLayoutIsSet();
+    const bool has_async_result =
+        async_layout.result_layout().AnyMinorToMajorInLayoutIsSet();
+    ShapeUtil::ForEachMutableSubshape(&merged, [&](Shape* subshape,
+                                                   const ShapeIndex& index) {
+      if (!subshape->IsArray()) {
+        return;
+      }
+      if (!LayoutUtil::HasMinorToMajorSetInLayout(*subshape)) {
+        if (const BufferLayoutConstraint* root_c = GetConstrainedLayoutAtIndex(
+                async_comp->root_instruction(), index)) {
+          *subshape->mutable_layout() = root_c->layout();
+        }
+      }
+      if (use_entry_result) {
+        const Shape& entry_sub = ShapeUtil::GetSubshape(
+            entry_computation_layout_->result_layout().shape(), index);
+        if (LayoutUtil::HasMinorToMajorSetInLayout(entry_sub)) {
+          *subshape->mutable_layout() = entry_sub.layout();
+        }
+      } else if (has_async_result) {
+        if (const BufferLayoutConstraint* done_c =
+                GetConstrainedLayoutAtIndex(instruction, index)) {
+          *subshape->mutable_layout() = done_c->layout();
+        }
+      }
+      if (subshape->has_layout()) {
+        subshape->mutable_layout()->set_memory_space(
+            Layout::kDefaultMemorySpace);
+      }
+    });
+
+    ShapeLayout merged_layout(merged);
+    if (merged_layout.MinorToMajorInLayoutIsSet() &&
+        !async_layout.result_layout().MatchesLayoutInShape(
+            merged, /*minor_to_major_only=*/true)) {
+      const int64_t override_priority =
+          current_priority_ + kSubcomputationPriorityBoost;
+      bool any_overridden = false;
+      ABSL_RETURN_IF_ERROR(ConstrainOrOverrideShapeBuffers(
+          async_comp->root_instruction(), merged, override_priority,
+          instruction, /*override_counts=*/nullptr, &any_overridden,
+          async_comp));
+      if (any_overridden) {
+        ABSL_RETURN_IF_ERROR(PropagateConstraints());
+        CalculateComputationLayout(async_constraint);
+        async_layout = async_constraint->computation_layout();
+        reset_needed = true;
+      }
+      if (!async_layout.result_layout().MatchesLayoutInShape(
+              merged, /*minor_to_major_only=*/true) &&
+          !async_comp->IsRestrictedAsyncComputation()) {
+        *async_layout.mutable_result_layout() = merged_layout;
+        pinned_result_computations_.insert(async_comp);
+        reset_needed = true;
+      }
+    }
+  }
+
+  std::vector<HloInstruction*> chain_producers;
+  if (HloInstruction* start = instruction->async_chain_start();
+      start != nullptr) {
+    for (HloAsyncInstruction* member :
+         Cast<HloAsyncInstruction>(start)->GetAsyncChain()) {
+      if ((member->opcode() == HloOpcode::kAsyncStart ||
+           member->opcode() == HloOpcode::kAsyncUpdate) &&
+          IsComputationIncluded(member->parent())) {
+        chain_producers.push_back(member);
+      }
+    }
+  }
+  if (reset_needed) {
+    int64_t reset_priority = MaxBufferPriorityAt(instruction);
+    for (HloInstruction* producer : chain_producers) {
+      reset_priority = std::max(reset_priority, MaxBufferPriorityAt(producer));
+    }
+    async_constraint->mutable_computation_constraint()->ResetComputationLayout(
+        async_layout, reset_priority, /*prop_result_layout=*/true);
+  }
+  const bool result_is_set =
+      async_constraint->computation_constraint().result_layout_is_set();
+  if (result_is_set) {
+    for (HloInstruction* producer : chain_producers) {
+      ABSL_RETURN_IF_ERROR(AddAsyncProducerConstraints(
+          producer, /*elevate_result_priority=*/true));
+    }
+  }
   if (async_layout.result_layout().MinorToMajorInLayoutIsSet()) {
-    // Require caller result buffer to conform to the wrapped async computation
-    // interface.
-    ABSL_RETURN_IF_ERROR(SetInstructionLayout(
-        async_layout.result_layout().shape(), instruction,
-        /*mandatory=*/
-        async_constraint.computation_constraint().result_layout_is_set(),
-        /*dfs=*/true, /*allow_alias=*/true));
+    // Require the caller result buffer to match the wrapped async interface.
+    ShapeLayout done_result = async_layout.result_layout();
+    ABSL_RETURN_IF_ERROR(ResetMemorySpaceInLayout(done_result));
+    const int64_t done_priority =
+        std::max(current_priority_,
+                 async_constraint->computation_constraint().priority());
+    ABSL_RETURN_IF_ERROR(
+        SetInstructionLayout(done_result.shape(), instruction, result_is_set,
+                             /*dfs=*/true, /*allow_alias=*/true, done_priority,
+                             /*elevate_mandatory_priority=*/result_is_set));
   }
   return absl::OkStatus();
 }
@@ -1018,10 +1729,11 @@ absl::Status LayoutAssignment::AddSubcomputationLayoutConstraints(
         ABSL_RETURN_IF_ERROR(AddConditionalConstraints(instruction));
         break;
       case HloOpcode::kAsyncStart:
-        ABSL_RETURN_IF_ERROR(AddAsyncStartConstraints(instruction));
+      case HloOpcode::kAsyncUpdate:
+        ABSL_RETURN_IF_ERROR(AddAsyncProducerConstraints(instruction));
         break;
       case HloOpcode::kAsyncDone:
-        ABSL_RETURN_IF_ERROR(AddAsyncDoneConstraints(instruction));
+        ABSL_RETURN_IF_ERROR(AddAsyncDoneConstraints(instruction, constraints));
         break;
       default:
         break;
@@ -1030,25 +1742,11 @@ absl::Status LayoutAssignment::AddSubcomputationLayoutConstraints(
   return absl::OkStatus();
 }
 
-absl::Status LayoutAssignment::AddComputationResultLayoutConstraints(
+void LayoutAssignment::AddComputationResultLayoutConstraints(
     LayoutConstraints* constraints) {
-  if (conditional_mismatch_.contains(constraints->computation())) {
-    VLOG(5) << "Setting mismatching conditional result:"
-            << constraints->computation()->name() << "\n";
-    ABSL_RETURN_IF_ERROR(constraints->SetResultLayout(
-        this,
-        FindOrDie(conditional_mismatch_, constraints->computation())
-            .result_layout()
-            .shape(),
-        current_priority_ + kNumberOfPropagationRounds));
-  } else if ((constraints->computation()->IsEntryComputation() &&
-              entry_computation_layout_->AnyMinorToMajorInLayoutIsSet() &&
-              entry_computation_layout_->result_layout()
-                  .AnyMinorToMajorInLayoutIsSet()) ||
-             current_priority_ > LayoutConstraint::kBeginningPriority ||
-             (copy_disabled_while_computations_.contains(
-                  constraints->computation()) &&
-              constraints->computation_constraint().result_layout_is_set())) {
+  if (constraints->computation()->IsEntryComputation() &&
+      entry_computation_layout_->result_layout()
+          .AnyMinorToMajorInLayoutIsSet()) {
     const ShapeLayout* result_layout = constraints->ResultLayout();
     if (result_layout != nullptr) {
       VLOG(2) << "Setting computation result layout.\n";
@@ -1057,7 +1755,6 @@ absl::Status LayoutAssignment::AddComputationResultLayoutConstraints(
       VLOG(2) << "Computation result layout is not set.\n";
     }
   }
-  return absl::OkStatus();
 }
 
 absl::Status LayoutAssignment::AddMandatoryConstraints(
@@ -1065,16 +1762,11 @@ absl::Status LayoutAssignment::AddMandatoryConstraints(
   VLOG(2) << "Adding mandatory layout constraints to computation "
           << constraints->computation()->name();
 
-  // Phase 1: Add constraints for instructions with pre-existing / fixed
-  // layouts.
+  // Constrain instructions with preexisting or fixed layouts.
   ABSL_RETURN_IF_ERROR(AddInstructionLayoutConstraints(constraints));
 
-  // Phase 2: Add constraints for instructions interacting with
-  // sub-computations.
-  ABSL_RETURN_IF_ERROR(AddSubcomputationLayoutConstraints(constraints));
-
-  // Phase 3: Finalize computation result layout.
-  ABSL_RETURN_IF_ERROR(AddComputationResultLayoutConstraints(constraints));
+  // Enqueue the entry computation result layout constraint when present.
+  AddComputationResultLayoutConstraints(constraints);
 
   VLOG(4) << "Done adding mandatory constraints.";
   return absl::OkStatus();
@@ -1134,7 +1826,9 @@ absl::Status CheckParameterLayout(HloInstruction* parameter,
 
 // The layout of a constant instruction must match the layout of its literal.
 absl::Status CheckConstantLayout(HloInstruction* constant) {
-  if (!LayoutsInShapesEqual(constant->literal().shape(), constant->shape())) {
+  if (Cast<HloConstantInstruction>(constant)->HasLiteral() &&
+      !Shape::Equal().IgnoreDynamicDimension().MinorToMajorOnlyInLayout()(
+          constant->literal().shape(), constant->shape())) {
     return Internal(
         "constant instruction %s does not match the layout of its literal %s",
         constant->ToString(),
@@ -1218,7 +1912,6 @@ absl::StatusOr<HloInstruction*> LayoutAssignment::CreateCopyWithNewLayout(
     HloInstruction* copy =
         instruction->parent()->AddInstruction(HloInstruction::CreateUnary(
             instruction->shape(), HloOpcode::kCopy, instruction));
-    RegisterAddedCopy(copy);
     SetupCopiedInstruction(*instruction, copy, {});
     LayoutUtil::ClearLayout(copy->mutable_shape());
     ABSL_RETURN_IF_ERROR(LayoutUtil::CopyLayoutBetweenShapes(
@@ -1233,8 +1926,7 @@ absl::StatusOr<HloInstruction*> LayoutAssignment::CreateCopyWithNewLayout(
 
 // Creates a copy of the given operand if the operand's layout does not match
 // the given layout. This copy replaces the use in the given instruction. Tuple
-// operands will be deep-copied. This could be overriden on while loops with a
-// front-end attribute.
+// operands are copied element by element.
 absl::Status LayoutAssignment::CopyOperandIfLayoutsDiffer(
     const ShapeLayout& operand_layout, HloInstruction* instruction,
     int64_t operand_no) {
@@ -1252,127 +1944,15 @@ absl::Status LayoutAssignment::CopyOperandIfLayoutsDiffer(
   VLOG(2) << "Operand " << operand->ToString() << " layout does not match "
           << operand_layout.ToString() << " in " << instruction->ToString();
 
-  // `instruction` is the consumer whose operand needs `operand_layout`.
-  // IsWhileLoopCopyDisabled holds for every computation reachable from a while
-  // loop with the attribute. Requiring that computation to be the body or the
-  // condition of its unique caller excludes computations nested in the loop.
-  // Both have exactly one parameter, the loop state tuple, so parameter 0 is
-  // the loop state.
-  std::optional<HloInstruction*> xla_while =
-      instruction->parent()->GetUniqueCaller(HloOpcode::kWhile);
-  if (IsWhileLoopCopyDisabled(*instruction) && xla_while.has_value()) {
-    HloComputation* comp = instruction->parent();
-    HloInstruction* param = comp->parameter_instruction(0);
-    HloComputation* body = (*xla_while)->while_body();
-    ShapeIndex index = {};
-    HloInstruction* current = operand;
-    while (current->opcode() == HloOpcode::kGetTupleElement) {
-      index.insert(index.begin(), current->tuple_index());
-      current = current->mutable_operand(0);
-    }
-    // This pass's dataflow does not propagate through control flow, so the body
-    // parameter defines its own value. The body root shares that value only if
-    // it forwards the element unchanged, i.e. the element is loop invariant.
-    const bool is_loop_invariant_element =
-        current == param && !index.empty() &&
-        dataflow_analysis_->GetValueSet(body->root_instruction(), index)
-                .values() ==
-            dataflow_analysis_
-                ->GetValueSet(body->parameter_instruction(0), index)
-                .values();
-    HloComputation* condition = (*xla_while)->while_condition();
-    // Changing the element's layout changes it for every consumer in the loop,
-    // so only do it when every consumer requires that layout. A consumer that
-    // requires another layout, or none, keeps the loop layout and gets its own
-    // copy. Operand constraints are complete after propagation, so this does
-    // not depend on the order consumers are visited in.
-    auto all_loop_consumers_require = [&](const Layout& layout) {
-      for (const HloInstruction* loop_param :
-           {body->parameter_instruction(0),
-            condition->parameter_instruction(0)}) {
-        for (const HloUse& use :
-             dataflow_analysis_->GetUniqueValueAt(loop_param, index)
-                 .GetUses()) {
-          if (use.instruction == body->root_instruction()) {
-            continue;
-          }
-          const ShapeLayout* required =
-              computation_constraints(use.instruction->parent())
-                  .OperandLayout(use.instruction, use.operand_number);
-          if (required == nullptr ||
-              !ShapeUtil::IndexIsValid(required->shape(), use.operand_index)) {
-            return false;
-          }
-          const Shape& required_subshape =
-              ShapeUtil::GetSubshape(required->shape(), use.operand_index);
-          if (!required_subshape.has_layout() ||
-              !Layout::Equal().MinorToMajorOnly()(required_subshape.layout(),
-                                                  layout)) {
-            return false;
-          }
-        }
-      }
-      return true;
-    };
-    // Only a loop invariant array element can take the new layout as a whole,
-    // since nothing inside the loop then needs a copy. Other cases fall through
-    // to the ordinary copy below.
-    if (is_loop_invariant_element && operand_layout.shape().IsArray() &&
-        all_loop_consumers_require(operand_layout.shape().layout())) {
-      const Layout& layout = operand_layout.shape().layout();
-      VLOG(2) << "Changing copy-disabled while loop parameter layout to "
-              << operand_layout.ToString();
-      // This runs after propagation, so update every place that is later
-      // checked against the element: the values at the loop boundary, the
-      // body and condition layouts, and the while operand constraint. The
-      // caller side mismatch is then resolved by a copy of the while init.
-      for (const HloInstruction* boundary :
-           {body->parameter_instruction(0), condition->parameter_instruction(0),
-            *xla_while}) {
-        const HloValue& value =
-            dataflow_analysis_->GetUniqueValueAt(boundary, index);
-        ABSL_RETURN_IF_ERROR(SetBufferLayout(layout, value, /*mandatory=*/true,
-                                             /*dfs=*/true, current_priority_));
-        for (const HloPosition& position : value.positions()) {
-          *ShapeUtil::GetMutableSubshape(position.instruction->mutable_shape(),
-                                         position.index)
-               ->mutable_layout() = layout;
-        }
-      }
-      ComputationLayout* body_layout = mutable_computation_constraints(body)
-                                           ->mutable_computation_constraint()
-                                           ->mutable_computation_layout();
-      body_layout->mutable_parameter_layout(0)->ResetLayout(layout, index);
-      body_layout->mutable_result_layout()->ResetLayout(layout, index);
-      mutable_computation_constraints(condition)
-          ->mutable_computation_constraint()
-          ->mutable_computation_layout()
-          ->mutable_parameter_layout(0)
-          ->ResetLayout(layout, index);
-      // Require the new layout for the element in the while's init tuple.
-      // AssignLayouts visits callees before callers, so the caller has not
-      // been assigned yet and will copy the init element to match. Start from
-      // the existing constraint: the init tuple's shape does not have its
-      // final layouts yet.
-      const OperandLayoutConstraint* init_constraint =
-          computation_constraints((*xla_while)->parent())
-              .GetOperandLayoutConstraint(*xla_while, 0);
-      TF_RET_CHECK(init_constraint != nullptr);
-      Shape init_shape = init_constraint->shape_layout().shape();
-      *ShapeUtil::GetMutableSubshape(&init_shape, index)->mutable_layout() =
-          layout;
-      ABSL_RETURN_IF_ERROR(SetOperandLayout(
-          init_shape, *xla_while, /*operand_no=*/0, /*mandatory=*/true,
-          /*dfs=*/true,
-          std::max(current_priority_, init_constraint->priority())));
-      return absl::OkStatus();
-    }
-  }
-
   // If the operand is only used by a conditional, do the copy inside the branch
   // to avoid overhead for other branches.
   if (instruction->opcode() == HloOpcode::kConditional && operand_no > 0 &&
-      instruction->operand(operand_no)->user_count() == 1) {
+      instruction->operand(operand_no)->user_count() == 1 &&
+      instruction->branch_computation(operand_no - 1)
+              ->caller_instructions()
+              .size() == 1 &&
+      absl::c_count(instruction->branch_computations(),
+                    instruction->branch_computation(operand_no - 1)) == 1) {
     auto branch_comp = instruction->branch_computation(operand_no - 1);
     auto param = branch_comp->parameter_instruction(0);
     *param->mutable_shape() = operand->shape();
@@ -1398,8 +1978,7 @@ absl::Status LayoutAssignment::CopyOperandIfLayoutsDiffer(
         ->mutable_computation_constraint()
         ->ResetComputationLayout(computed_computation_layout,
                                  current_priority_ + 1,
-                                 /* prop_result_layout=*/false,
-                                 /*prop_parameter_layout=*/false);
+                                 /* prop_result_layout=*/false);
     return absl::OkStatus();
   }
 
@@ -1490,7 +2069,8 @@ absl::Status LayoutAssignment::CheckLayouts(
       ABSL_RETURN_IF_ERROR(ForEachCallBoundaryWithStatus(
           instruction,
           [&](const HloCallBoundary& boundary) -> absl::Status {
-            if (instruction->opcode() == HloOpcode::kAsyncStart) {
+            if (instruction->opcode() == HloOpcode::kAsyncStart ||
+                instruction->opcode() == HloOpcode::kAsyncUpdate) {
               return absl::OkStatus();
             }
             TF_RET_CHECK(boundary.callee->num_parameters() ==
@@ -1510,13 +2090,12 @@ absl::Status LayoutAssignment::CheckLayouts(
             for (int64_t i = 0; i < boundary.num_parameters(); ++i) {
               TF_RET_CHECK(
                   callee_layout.parameter_layout(i).MatchesLayoutInShape(
-                      ShardedShape(instruction,
-                                   boundary.caller_operand(i)->shape(), i),
+                      boundary.caller_operand(i)->shape(),
                       /*minor_to_major_only=*/true));
             }
             if (boundary.root_feeds_callsite) {
               TF_RET_CHECK(callee_layout.result_layout().MatchesLayoutInShape(
-                  ShardedShape(instruction, instruction->shape(), -1),
+                  instruction->shape(),
                   /*minor_to_major_only=*/true));
               TF_RET_CHECK(callee_layout.result_layout().MatchesLayoutInShape(
                   boundary.callee_root()->shape(),
@@ -1698,7 +2277,7 @@ static Layout GetReduceLayoutFromOperand(const Layout& operand_layout,
   Shape operand_shape = hlo->operand(0)->shape();
   *operand_shape.mutable_layout() = operand_layout;
   operand_shape = ShapeUtil::DeleteDimensions(hlo->dimensions(), operand_shape);
-  return operand_shape.layout();
+  return LayoutUtil::MakeLayout(operand_shape.layout().minor_to_major());
 }
 
 bool LayoutAssignment::CanOverrideOperandLayoutOnBufferOverride(
@@ -1727,16 +2306,6 @@ bool LayoutAssignment::OperandLayoutAlwaysPropagateForward(
     case HloOpcode::kReduce:
     case HloOpcode::kTranspose:
       return true;
-    default:
-      return !InstructionCanChangeLayoutInstance(user);
-  }
-}
-
-bool LayoutAssignment::OutputLayoutAlwaysPropagateToOperands(
-    const HloInstruction* user) {
-  switch (user->opcode()) {
-    case HloOpcode::kReshape:
-      return false;
     default:
       return !InstructionCanChangeLayoutInstance(user);
   }
@@ -1820,8 +2389,7 @@ std::unique_ptr<Layout> LayoutAssignment::ChooseOutputLayoutFromOperandLayout(
   return nullptr;
 }
 
-absl::Status LayoutAssignment::PropagateConstraints(
-    LayoutConstraints* constraints) {
+absl::Status LayoutAssignment::PropagateConstraints() {
   // Gathers all initial constraints in a worklist and propagates them in
   // depth-first order. DFS order seems to be better than BFS because a
   // constraint is propagated as far as possible before propagating unrelated
@@ -1846,9 +2414,8 @@ absl::Status LayoutAssignment::PropagateConstraints(
   add_new_constraints_to_worklist();
 
   auto constraints_for_computation =
-      [this, constraints](const HloComputation* comp) -> LayoutConstraints* {
-    auto it = computation_layouts_.find(comp);
-    return it != computation_layouts_.end() ? it->second.get() : constraints;
+      [this](const HloComputation* comp) -> LayoutConstraints* {
+    return FindOrDie(computation_layouts_, comp).get();
   };
 
   std::deque<const BufferLayoutConstraint*> cross_comp_worklist;
@@ -1951,9 +2518,17 @@ absl::Status LayoutAssignment::PropagateUseConstraintToDefs(
                   from_async_root &&
                   buffer->instruction()->opcode() == HloOpcode::kParameter &&
                   buffer->instruction()->parent() == computation;
+              int64_t def_priority = priority;
+              if (mandatory) {
+                if (const BufferLayoutConstraint* existing =
+                        GetBufferLayoutConstraint(*buffer);
+                    existing != nullptr && existing->mandatory()) {
+                  def_priority = std::max(def_priority, existing->priority());
+                }
+              }
               ABSL_RETURN_IF_ERROR(SetBufferLayout(subshape.layout(), *buffer,
                                                    mandatory, /*dfs=*/true,
-                                                   priority, user));
+                                                   def_priority, user));
             }
           }
         }
@@ -2048,12 +2623,8 @@ absl::Status LayoutAssignment::PropagateOperandConstraint(
   auto preserve_non_mandatory_if_same_layout = [this](const HloValue& buffer,
                                                       const Layout& new_layout,
                                                       bool default_mandatory) {
-    // When `user`'s output buffer already has `new_layout` with
-    // `mandatory = false`, `operand_constraint` was induced backward from
-    // that non mandatory output constraint via
-    // `PropagateBufferConstraintToOperands`. Do not upgrade the output
-    // buffer to mandatory when `PropagateOperandConstraint` bounces the
-    // same layout back to `user`.
+    // Keep non mandatory status when bouncing an output layout back from its
+    // induced operand constraint.
     const BufferLayoutConstraint* existing = GetBufferLayoutConstraint(buffer);
     if (existing != nullptr &&
         Layout::Equal().MinorToMajorOnly()(existing->layout(), new_layout)) {
@@ -2062,23 +2633,38 @@ absl::Status LayoutAssignment::PropagateOperandConstraint(
     return default_mandatory;
   };
 
-  if (user->opcode() == HloOpcode::kAllReduce) {
-    const auto shape_index =
-        user->operand_count() == 1
-            ? ShapeIndex()
-            : ShapeIndex({operand_constraint.operand_no()});
+  if (IsVariadicPairedCollective(user)) {
+    const ShapeIndex shape_index =
+        user->shape().IsArray() ? ShapeIndex()
+                                : ShapeIndex({operand_constraint.operand_no()});
+    if (!ShapeUtil::IndexIsValid(user->shape(), shape_index) ||
+        !dataflow_analysis_->ValueIsDefinedAt(user, shape_index)) {
+      return absl::OkStatus();
+    }
     const HloValue& buffer =
         dataflow_analysis_->GetValueDefinedAt(user, shape_index);
     const Layout& new_layout = operand_constraint.shape_layout().layout();
-    ABSL_RETURN_IF_ERROR(SetBufferLayout(
+    if (!operand_constraint.mandatory()) {
+      const BufferLayoutConstraint* existing_buffer =
+          GetBufferLayoutConstraint(buffer);
+      if (existing_buffer != nullptr && existing_buffer->mandatory() &&
+          !Layout::Equal().MinorToMajorOnly()(existing_buffer->layout(),
+                                              new_layout)) {
+        return SetArrayOperandLayout(
+            existing_buffer->layout(), user, operand_constraint.operand_no(),
+            /*mandatory=*/true, /*dfs=*/true, existing_buffer->priority());
+      }
+    }
+    return SetBufferLayout(
         new_layout, buffer,
         preserve_non_mandatory_if_same_layout(buffer, new_layout,
                                               /*default_mandatory=*/true),
-        /*dfs=*/true, operand_constraint.priority()));
+        /*dfs=*/true, operand_constraint.priority());
   }
 
-  if (InstructionCanChangeLayoutInstance(user) && !user->shape().IsArray() &&
-      user->opcode() != HloOpcode::kReduce) {
+  if (InstructionCanChangeLayoutInstance(user) &&
+      user->opcode() != HloOpcode::kReduce &&
+      (!user->shape().IsArray() || user->shape().dimensions().size() <= 1)) {
     return absl::OkStatus();
   }
 
@@ -2110,6 +2696,48 @@ absl::Status LayoutAssignment::PropagateOperandConstraint(
         }
       }
     }
+    const Layout& new_layout = operand_constraint.shape_layout().layout();
+    if (!operand_constraint.mandatory()) {
+      const Layout* best_mandatory_layout = nullptr;
+      int64_t best_mandatory_priority = -1;
+      auto consider_mandatory = [&](const Layout& candidate, int64_t prio) {
+        if (!Layout::Equal().MinorToMajorOnly()(candidate, new_layout) &&
+            (best_mandatory_layout == nullptr ||
+             prio > best_mandatory_priority)) {
+          best_mandatory_layout = &candidate;
+          best_mandatory_priority = prio;
+        }
+      };
+      for (int64_t i = 0; i < user->operand_count(); ++i) {
+        const OperandLayoutConstraint* sib =
+            i != operand_constraint.operand_no()
+                ? constraints->GetOperandLayoutConstraint(user, i)
+                : nullptr;
+        if (sib != nullptr && sib->mandatory() &&
+            sib->shape_layout().shape().IsArray() &&
+            sib->shape_layout().shape().dimensions().size() == operand_rank) {
+          consider_mandatory(sib->shape_layout().layout(), sib->priority());
+        }
+      }
+      ShapeUtil::ForEachSubshape(
+          user->shape(),
+          [&](const Shape& subshape, const ShapeIndex& shape_index) {
+            if (subshape.IsArray() &&
+                subshape.dimensions().size() == operand_rank &&
+                dataflow_analysis_->ValueIsDefinedAt(user, shape_index)) {
+              const BufferLayoutConstraint* buf = GetBufferLayoutConstraint(
+                  dataflow_analysis_->GetValueDefinedAt(user, shape_index));
+              if (buf != nullptr && buf->mandatory()) {
+                consider_mandatory(buf->layout(), buf->priority());
+              }
+            }
+          });
+      if (best_mandatory_layout != nullptr) {
+        return SetArrayOperandLayout(
+            *best_mandatory_layout, user, operand_constraint.operand_no(),
+            /*mandatory=*/true, /*dfs=*/true, best_mandatory_priority);
+      }
+    }
     // Make sure all siblings have the same layout as the operand.
     for (int64_t operand_no = 0; operand_no < user->operand_count();
          ++operand_no) {
@@ -2127,16 +2755,9 @@ absl::Status LayoutAssignment::PropagateOperandConstraint(
       if (operand_rank != sibling_rank) {
         continue;
       }
-      const OperandLayoutConstraint* existing_sibling_constraint =
-          constraints->GetOperandLayoutConstraint(user, operand_no);
-      const int64_t sibling_priority =
-          existing_sibling_constraint != nullptr
-              ? std::max(operand_constraint.priority(),
-                         existing_sibling_constraint->priority())
-              : operand_constraint.priority();
       ABSL_RETURN_IF_ERROR(SetArrayOperandLayout(
-          operand_constraint.shape_layout().layout(), user, operand_no,
-          /*mandatory=*/true, /*dfs=*/true, sibling_priority));
+          new_layout, user, operand_no,
+          /*mandatory=*/true, /*dfs=*/true, operand_constraint.priority()));
     }
     ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachSubshapeWithStatus(
         user->shape(),
@@ -2162,22 +2783,16 @@ absl::Status LayoutAssignment::PropagateOperandConstraint(
           // path?
           const HloValue& buffer =
               dataflow_analysis_->GetValueDefinedAt(user, shape_index);
-          const Layout& new_layout = operand_constraint.shape_layout().layout();
-          const BufferLayoutConstraint* existing_buffer_constraint =
-              GetBufferLayoutConstraint(buffer);
-          const int64_t buffer_priority =
-              existing_buffer_constraint != nullptr
-                  ? std::max(operand_constraint.priority(),
-                             existing_buffer_constraint->priority())
-                  : operand_constraint.priority();
           ABSL_RETURN_IF_ERROR(SetBufferLayout(
               new_layout, buffer,
               preserve_non_mandatory_if_same_layout(buffer, new_layout,
                                                     /*default_mandatory=*/true),
-              /*dfs=*/true, buffer_priority));
+              /*dfs=*/true, operand_constraint.priority()));
           return absl::OkStatus();
         }));
-    return absl::OkStatus();
+    if (!InstructionCanChangeLayoutInstance(user)) {
+      return absl::OkStatus();
+    }
   }
   ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachSubshapeWithStatus(
       user->shape(),
@@ -2227,20 +2842,51 @@ absl::Status LayoutAssignment::PropagateBufferConstraintToOperands(
   auto priority_for_operand = [&](int64_t op_no) {
     const OperandLayoutConstraint* existing_op_constraint =
         constraints->GetOperandLayoutConstraint(instruction, op_no);
-    return existing_op_constraint && existing_op_constraint->mandatory()
+    return existing_op_constraint != nullptr &&
+                   existing_op_constraint->mandatory()
                ? std::max(priority, existing_op_constraint->priority())
                : priority;
   };
-  if (instruction->opcode() == HloOpcode::kAllReduce) {
+  int64_t op_begin = 0;
+  int64_t op_end = instruction->operand_count();
+  if (IsVariadicPairedCollective(instruction)) {
     const int64_t op_no =
-        instruction->operand_count() == 1 ? 0 : buffer.index()[0];
-    ABSL_RETURN_IF_ERROR(SetArrayOperandLayout(
-        buffer_constraint.layout(), instruction, op_no,
-        /*mandatory=*/true, /*dfs=*/true, priority_for_operand(op_no)));
-    return absl::OkStatus();
+        instruction->shape().IsArray()
+            ? 0
+            : (buffer.index().empty() ? -1 : buffer.index()[0]);
+    if (op_no < 0 || op_no >= op_end) {
+      return absl::OkStatus();
+    }
+    op_begin = op_no;
+    op_end = op_no + 1;
   }
-  for (int64_t operand_no = 0; operand_no < instruction->operand_count();
-       ++operand_no) {
+  if (!InstructionCanChangeLayoutInstance(instruction) && buffer.IsArray()) {
+    const int64_t buffer_rank =
+        LayoutUtil::MinorToMajor(buffer_constraint.layout()).size();
+    const Layout* best_op_layout = nullptr;
+    int64_t best_op_priority = -1;
+    for (int64_t operand_no = op_begin; operand_no < op_end; ++operand_no) {
+      const OperandLayoutConstraint* op_c =
+          constraints->GetOperandLayoutConstraint(instruction, operand_no);
+      if (op_c != nullptr && op_c->mandatory() &&
+          op_c->shape_layout().shape().IsArray() &&
+          op_c->shape_layout().shape().dimensions().size() == buffer_rank &&
+          !Layout::Equal().MinorToMajorOnly()(op_c->shape_layout().layout(),
+                                              buffer_constraint.layout()) &&
+          ((!buffer_constraint.mandatory() &&
+            !buffer_constraint.negotiated()) ||
+           op_c->priority() > priority) &&
+          (best_op_layout == nullptr || op_c->priority() > best_op_priority)) {
+        best_op_layout = &op_c->shape_layout().layout();
+        best_op_priority = op_c->priority();
+      }
+    }
+    if (best_op_layout != nullptr) {
+      return SetBufferLayout(*best_op_layout, buffer, /*mandatory=*/true,
+                             /*dfs=*/true, best_op_priority);
+    }
+  }
+  for (int64_t operand_no = op_begin; operand_no < op_end; ++operand_no) {
     const HloInstruction* operand = instruction->operand(operand_no);
     if (IsAtMostRank1(operand->shape())) {
       continue;
@@ -2252,8 +2898,7 @@ absl::Status LayoutAssignment::PropagateBufferConstraintToOperands(
             LayoutUtil::MinorToMajor(buffer_constraint.layout()).size()) {
           ABSL_RETURN_IF_ERROR(SetArrayOperandLayout(
               buffer_constraint.layout(), instruction, operand_no,
-              /*mandatory=*/true,
-              /*dfs=*/true, priority_for_operand(operand_no)));
+              /*mandatory=*/true, /*dfs=*/true, priority));
         } else if (instruction->opcode() == HloOpcode::kBitcastConvert) {
           Shape shape = instruction->shape();
           *shape.mutable_layout() = buffer_constraint.layout();
@@ -2277,8 +2922,7 @@ absl::Status LayoutAssignment::PropagateBufferConstraintToOperands(
           GetBroadcastLayoutFromOutput(buffer_constraint.layout(), instruction);
       ABSL_RETURN_IF_ERROR(SetArrayOperandLayout(
           layout, instruction, operand_no, /*mandatory=*/true,
-          /*dfs=*/
-          InstructionShouldPropagateDepthFirst(*instruction),
+          /*dfs=*/InstructionShouldPropagateDepthFirst(*instruction),
           priority_for_operand(operand_no)));
     } else {
       if (!buffer.IsTopLevel() ||
@@ -2291,14 +2935,14 @@ absl::Status LayoutAssignment::PropagateBufferConstraintToOperands(
           ChooseOperandLayoutFromOutputLayout(buffer_constraint.layout(),
                                               instruction, operand_no);
       if (operand_layout != nullptr) {
+        const bool always_propagate_to_operands =
+            OutputLayoutAlwaysPropagateToOperands(instruction);
         ABSL_RETURN_IF_ERROR(SetArrayOperandLayout(
             *operand_layout, instruction, operand_no,
-            /*mandatory=*/OutputLayoutAlwaysPropagateToOperands(instruction),
-            /*dfs=*/
-            InstructionShouldPropagateDepthFirst(*instruction),
-            OutputLayoutAlwaysPropagateToOperands(instruction)
-                ? priority_for_operand(operand_no)
-                : priority));
+            /*mandatory=*/always_propagate_to_operands,
+            /*dfs=*/InstructionShouldPropagateDepthFirst(*instruction),
+            always_propagate_to_operands ? priority_for_operand(operand_no)
+                                         : priority));
       }
     }
   }
@@ -2416,18 +3060,105 @@ const BufferLayoutConstraint* LayoutAssignment::GetConstrainedLayoutAtIndex(
 
 absl::Status LayoutAssignment::ConstrainOrOverrideBuffersAtIndex(
     const HloInstruction* instruction, const ShapeIndex& index,
-    const BufferLayoutConstraint& constraint,
-    absl::flat_hash_map<HloValue::Id, int64_t>* override_counts,
-    bool* changed) {
+    const Layout& layout, bool dfs, int64_t priority,
+    absl::flat_hash_map<HloValue::Id, int64_t>* override_counts, bool* changed,
+    const HloInstruction* enforcing_user, bool allow_mandatory_override) {
   if (instruction == nullptr || !IsComputationIncluded(instruction->parent()) ||
       !ShapeUtil::IndexIsValid(instruction->shape(), index)) {
     return absl::OkStatus();
   }
   const Shape& subshape = ShapeUtil::GetSubshape(instruction->shape(), index);
-  const int64_t rank = constraint.layout().minor_to_major().size();
+  const int64_t rank = layout.minor_to_major().size();
   if (!subshape.IsArray() || subshape.dimensions().size() != rank) {
     return absl::OkStatus();
   }
+  auto for_each_paired_output = [&](const HloInstruction* inst, int64_t op_no,
+                                    auto&& fn) {
+    auto visit = [&](const ShapeIndex& out_idx) {
+      if (ShapeUtil::IndexIsValid(inst->shape(), out_idx) &&
+          dataflow_analysis_->ValueIsDefinedAt(inst, out_idx)) {
+        const Shape& out_sub = ShapeUtil::GetSubshape(inst->shape(), out_idx);
+        if (out_sub.IsArray() && out_sub.dimensions().size() == rank) {
+          fn(dataflow_analysis_->GetValueDefinedAt(inst, out_idx));
+        }
+      }
+    };
+    if (IsVariadicPairedCollective(inst)) {
+      visit(inst->shape().IsArray() ? ShapeIndex() : ShapeIndex({op_no}));
+    } else if (!InstructionCanChangeLayoutInstance(inst)) {
+      ShapeUtil::ForEachSubshape(
+          inst->shape(), [&](const Shape& out_sub, const ShapeIndex& out_idx) {
+            if (out_sub.IsArray() && out_sub.dimensions().size() == rank) {
+              visit(out_idx);
+            }
+          });
+    }
+  };
+  auto bump_past_paired_outputs = [&](const HloInstruction* inst, int64_t op_no,
+                                      int64_t base_priority) {
+    int64_t result = base_priority;
+    for_each_paired_output(inst, op_no, [&](const HloValue& out_buf) {
+      if (const BufferLayoutConstraint* buf_c =
+              GetBufferLayoutConstraint(out_buf)) {
+        result = std::max(result, buf_c->priority() + 1);
+      }
+    });
+    return result;
+  };
+  auto can_propagate_operand_override =
+      [&](const HloInstruction* inst, int64_t op_no,
+          const LayoutConstraints& inst_comp_constraints,
+          int64_t sibling_min_priority, int64_t output_min_priority) {
+        if (rank <= 1) {
+          return true;
+        }
+        if (OperandLayoutAlwaysPropagateToSiblings(inst) &&
+            HasConflictingMandatorySiblingOperand(inst, inst_comp_constraints,
+                                                  layout, sibling_min_priority,
+                                                  op_no)) {
+          return false;
+        }
+        bool output_conflict = false;
+        for_each_paired_output(inst, op_no, [&](const HloValue& out_buf) {
+          const BufferLayoutConstraint* buf_c =
+              GetBufferLayoutConstraint(out_buf);
+          if (buf_c != nullptr && buf_c->mandatory() &&
+              buf_c->priority() >= output_min_priority &&
+              !Layout::Equal().MinorToMajorOnly()(buf_c->layout(), layout)) {
+            output_conflict = true;
+          }
+        });
+        return !output_conflict;
+      };
+  auto has_blocking_def_operand = [&](const HloInstruction* inst,
+                                      const ShapeIndex& buf_index,
+                                      int64_t max_priority) {
+    if (rank <= 1 || InstructionCanChangeLayoutInstance(inst)) {
+      return false;
+    }
+    const LayoutConstraints& def_constraints =
+        computation_constraints(inst->parent());
+    if (IsVariadicPairedCollective(inst)) {
+      if (!inst->shape().IsArray() && buf_index.size() != 1) {
+        return false;
+      }
+      const int64_t op_no = inst->shape().IsArray() ? 0 : buf_index[0];
+      if (op_no < 0 || op_no >= inst->operand_count()) {
+        return false;
+      }
+      const OperandLayoutConstraint* op_c =
+          def_constraints.GetOperandLayoutConstraint(inst, op_no);
+      return op_c != nullptr && op_c->mandatory() &&
+             op_c->priority() > max_priority &&
+             op_c->shape_layout().shape().IsArray() &&
+             op_c->shape_layout().shape().dimensions().size() == rank &&
+             !Layout::Equal().MinorToMajorOnly()(op_c->shape_layout().layout(),
+                                                 layout);
+    }
+    return HasConflictingMandatorySiblingOperand(inst, def_constraints, layout,
+                                                 max_priority + 1,
+                                                 /*skip_operand_no=*/-1);
+  };
   const HloValueSet& value_set =
       dataflow_analysis_->GetValueSet(instruction, index);
   for (const HloValue* buffer : value_set.values()) {
@@ -2436,32 +3167,55 @@ absl::Status LayoutAssignment::ConstrainOrOverrideBuffersAtIndex(
          buffer->instruction()->shape().IsTuple())) {
       continue;
     }
+    const HloInstruction* def = buffer->instruction();
+    const bool is_forced_entry_param =
+        def->opcode() == HloOpcode::kParameter &&
+        def->parent()->IsEntryComputation() &&
+        ShapeUtil::IndexIsValid(saved_entry_computation_layout_.parameter_shape(
+                                    def->parameter_number()),
+                                buffer->index()) &&
+        LayoutUtil::HasMinorToMajorSetInLayout(ShapeUtil::GetSubshape(
+            saved_entry_computation_layout_.parameter_shape(
+                def->parameter_number()),
+            buffer->index()));
+    const bool def_allows_mandatory_override =
+        allow_mandatory_override && !is_forced_entry_param &&
+        !IsSubcomputationOrAsyncInstruction(def);
     const BufferLayoutConstraint* existing = GetBufferLayoutConstraint(*buffer);
     if (existing == nullptr) {
-      ABSL_RETURN_IF_ERROR(SetBufferLayout(constraint.layout(), *buffer,
+      ABSL_RETURN_IF_ERROR(SetBufferLayout(layout, *buffer,
                                            /*mandatory=*/false, /*dfs=*/true,
-                                           constraint.priority()));
+                                           priority, enforcing_user));
       if (changed != nullptr && GetBufferLayoutConstraint(*buffer) != nullptr) {
         *changed = true;
       }
-    } else if (override_counts != nullptr && !existing->mandatory() &&
+    } else if (override_counts != nullptr &&
+               (!existing->mandatory() ||
+                (existing->priority() < priority &&
+                 (copy_disabled_while_computations_.contains(def->parent()) ||
+                  def_allows_mandatory_override) &&
+                 !IsHardLayoutConstrainedInstruction(def))) &&
                !Layout::Equal().MinorToMajorOnly()(existing->layout(),
-                                                   constraint.layout())) {
+                                                   layout)) {
+      const int64_t new_priority = std::max(priority, existing->priority() + 1);
+      if (has_blocking_def_operand(def, buffer->index(), new_priority)) {
+        continue;
+      }
       int64_t& override_count = (*override_counts)[buffer->id()];
       if (override_count >= kMaxLayoutProp) {
         continue;
       }
       ++override_count;
       const Layout existing_layout = existing->layout();
-      const int64_t new_priority =
-          std::max(constraint.priority(), existing->priority() + 1);
-      ABSL_RETURN_IF_ERROR(SetBufferLayout(constraint.layout(), *buffer,
+      ABSL_RETURN_IF_ERROR(SetBufferLayout(layout, *buffer,
                                            /*mandatory=*/true,
-                                           /*dfs=*/constraint.dfs(),
-                                           new_priority));
+                                           /*dfs=*/dfs, new_priority,
+                                           enforcing_user));
       for (auto [user, op_no] : GetArrayUsesOfBuffer(*buffer)) {
         if (!IsComputationIncluded(user->parent()) ||
-            AnyOperandBufferForwarded(user, op_no)) {
+            AnyOperandBufferForwarded(user, op_no) ||
+            IsSubcomputationOrAsyncInstruction(user) ||
+            IsRankChangingBitcastConvert(user, rank)) {
           continue;
         }
         const LayoutConstraints& user_comp_constraints =
@@ -2470,25 +3224,90 @@ absl::Status LayoutAssignment::ConstrainOrOverrideBuffersAtIndex(
             user_comp_constraints.GetOperandLayoutConstraint(user, op_no);
         const BufferLayoutConstraint* user_constraint =
             GetConstrainedLayoutAtIndex(user, {});
+        const bool user_allows_override =
+            (copy_disabled_while_computations_.contains(user->parent()) ||
+             allow_mandatory_override) &&
+            !InstructionCanChangeLayoutInstance(user) &&
+            !IsHardLayoutConstrainedInstruction(user);
+        const bool user_has_echoed_non_mandatory_op =
+            allow_mandatory_override &&
+            InstructionCanChangeLayoutInstance(user) &&
+            !IsHardLayoutConstrainedInstruction(user) &&
+            op_constraint != nullptr && !op_constraint->mandatory() &&
+            (user_constraint == nullptr || !user->shape().IsArray() ||
+             ChooseOperandLayoutFromOutputLayout(user_constraint->layout(),
+                                                 user, op_no) == nullptr);
         const bool can_override_op_constraint =
             op_constraint != nullptr &&
             (!op_constraint->mandatory() ||
-             (user_constraint != nullptr && !user_constraint->mandatory()));
+             (user_constraint != nullptr && !user_constraint->mandatory()) ||
+             user_allows_override);
         const bool is_pinned_root =
             user == user->parent()->root_instruction() &&
-            user_comp_constraints.ResultLayout() != nullptr &&
-            user_comp_constraints.ResultLayout()
-                ->AnyMinorToMajorInLayoutIsSet();
+            ((user->parent()->IsEntryComputation() &&
+              saved_entry_computation_layout_.result_layout()
+                  .AnyMinorToMajorInLayoutIsSet() &&
+              !allow_mandatory_override) ||
+             pinned_result_computations_.contains(user->parent()));
+        const int64_t op_override_priority =
+            user_allows_override
+                ? bump_past_paired_outputs(user, op_no, new_priority)
+                : new_priority;
         if (can_override_op_constraint &&
-            CanOverrideOperandLayoutOnBufferOverride(
-                user, op_no, constraint.layout(), existing_layout) &&
-            !is_pinned_root && op_constraint->priority() < new_priority &&
+            (CanOverrideOperandLayoutOnBufferOverride(user, op_no, layout,
+                                                      existing_layout) ||
+             user_has_echoed_non_mandatory_op) &&
+            !is_pinned_root &&
+            op_constraint->priority() < op_override_priority &&
             op_constraint->shape_layout().shape().IsArray() &&
             Layout::Equal().MinorToMajorOnly()(
-                op_constraint->shape_layout().layout(), existing_layout)) {
-          ABSL_RETURN_IF_ERROR(SetArrayOperandLayout(
-              constraint.layout(), user, op_no, /*mandatory=*/true,
-              /*dfs=*/constraint.dfs(), new_priority));
+                op_constraint->shape_layout().layout(), existing_layout) &&
+            can_propagate_operand_override(
+                user, op_no, user_comp_constraints,
+                allow_mandatory_override ? new_priority : op_override_priority,
+                op_override_priority)) {
+          ABSL_RETURN_IF_ERROR(SetArrayOperandLayout(layout, user, op_no,
+                                                     /*mandatory=*/true,
+                                                     /*dfs=*/dfs,
+                                                     op_override_priority));
+          if (allow_mandatory_override && user_allows_override) {
+            if (IsVariadicPairedCollective(user)) {
+              const ShapeIndex paired_idx =
+                  user->shape().IsArray() ? ShapeIndex() : ShapeIndex({op_no});
+              ABSL_RETURN_IF_ERROR(ConstrainOrOverrideBuffersAtIndex(
+                  user, paired_idx, layout, dfs, op_override_priority,
+                  override_counts, changed, enforcing_user,
+                  allow_mandatory_override));
+            } else if (user->shape().IsArray() &&
+                       user->shape().dimensions().size() == rank) {
+              ABSL_RETURN_IF_ERROR(ConstrainOrOverrideBuffersAtIndex(
+                  user, {}, layout, dfs, op_override_priority, override_counts,
+                  changed, enforcing_user, allow_mandatory_override));
+            }
+          }
+        }
+      }
+      if (allow_mandatory_override && def_allows_mandatory_override &&
+          !InstructionCanChangeLayoutInstance(def) && def->shape().IsArray() &&
+          buffer->index().empty() &&
+          !HasConflictingMandatorySiblingOperand(
+              def, computation_constraints(def->parent()), layout, new_priority,
+              /*skip_operand_no=*/-1)) {
+        for (int64_t op_no = 0; op_no < def->operand_count(); ++op_no) {
+          const HloInstruction* op = def->operand(op_no);
+          if (!op->shape().IsArray() ||
+              op->shape().dimensions().size() != rank) {
+            continue;
+          }
+          ABSL_RETURN_IF_ERROR(SetArrayOperandLayout(layout, def, op_no,
+                                                     /*mandatory=*/true,
+                                                     /*dfs=*/dfs,
+                                                     new_priority));
+          if (op->user_count() == 1) {
+            ABSL_RETURN_IF_ERROR(ConstrainOrOverrideBuffersAtIndex(
+                op, {}, layout, dfs, new_priority, override_counts, changed,
+                def, allow_mandatory_override));
+          }
         }
       }
       if (changed != nullptr) {
@@ -2536,8 +3355,10 @@ absl::Status LayoutAssignment::PropagateAcrossEdge(
 
   if (!redirect_to_root) {
     return ConstrainOrOverrideBuffersAtIndex(
-        dst_instruction, dst_index, *constraint,
-        allow_override ? &cross_comp_override_counts_ : nullptr, changed);
+        dst_instruction, dst_index, constraint->layout(), constraint->dfs(),
+        constraint->priority(),
+        allow_override ? &cross_comp_override_counts_ : nullptr, changed,
+        src_instruction);
   }
 
   // Build operand_shape using the src instruction's buffer constraints.
@@ -2596,15 +3417,112 @@ absl::Status LayoutAssignment::PropagateAcrossEdge(
   return absl::OkStatus();
 }
 
-bool LayoutAssignment::ShouldPropagateAcrossRootBoundary(
-    const HloCallBoundary& boundary) const {
-  return !conditional_mismatch_.contains(boundary.callee);
-}
-
 const HloComputation* LayoutAssignment::PreferredConditionalBranch(
     const HloInstruction* conditional) const {
   return conditional->branch_computation(
       FindLargestConditionalBranch(conditional));
+}
+
+const HloInstruction* LayoutAssignment::PreferredWhileBoundarySource(
+    const HloInstruction* while_inst, const ShapeIndex& index,
+    const HloInstruction* fallback_source) {
+  const HloComputation* body = while_inst->while_body();
+  const HloComputation* condition = while_inst->while_condition();
+  if (body != nullptr && condition != nullptr && !index.empty() &&
+      IsComputationIncluded(body) && IsComputationIncluded(condition) &&
+      copy_disabled_while_computations_.contains(body) &&
+      body->num_parameters() == 1 && condition->num_parameters() == 1) {
+    const HloInstruction* body_param = body->parameter_instruction(0);
+    const HloInstruction* body_root = body->root_instruction();
+    const HloInstruction* cond_param = condition->parameter_instruction(0);
+    if (body_root != nullptr &&
+        ShapeUtil::IndexIsValid(body_param->shape(), index) &&
+        ShapeUtil::GetSubshape(body_param->shape(), index).IsArray() &&
+        ShapeUtil::IndexIsValid(body_root->shape(), index) &&
+        ShapeUtil::IndexIsValid(cond_param->shape(), index) &&
+        dataflow_analysis_->GetValueSet(body_root, index).values() ==
+            dataflow_analysis_->GetValueSet(body_param, index).values()) {
+      absl::InlinedVector<Layout, 2> consumer_layouts;
+      auto matches_minor_to_major = [](const Layout& lhs, const Layout& rhs) {
+        return Layout::Equal().MinorToMajorOnly()(lhs, rhs);
+      };
+      auto add_layout = [&](const Layout& l) {
+        if (!l.minor_to_major().empty() &&
+            !absl::c_any_of(consumer_layouts, [&](const Layout& existing) {
+              return matches_minor_to_major(existing, l);
+            })) {
+          consumer_layouts.push_back(l);
+        }
+      };
+      for (const HloInstruction* loop_param : {body_param, cond_param}) {
+        for (const HloUse& use :
+             dataflow_analysis_->GetUniqueValueAt(loop_param, index)
+                 .GetUses()) {
+          if (use.instruction == body_root ||
+              !IsComputationIncluded(use.instruction->parent())) {
+            continue;
+          }
+          const ShapeLayout* required =
+              computation_constraints(use.instruction->parent())
+                  .OperandLayout(use.instruction, use.operand_number);
+          if (required != nullptr &&
+              ShapeUtil::IndexIsValid(required->shape(), use.operand_index)) {
+            const Shape& sub =
+                ShapeUtil::GetSubshape(required->shape(), use.operand_index);
+            if (sub.IsArray() && LayoutUtil::HasMinorToMajorSetInLayout(sub)) {
+              add_layout(sub.layout());
+            }
+          }
+          ForEachCalledParameter(
+              use.instruction, use.operand_number,
+              [&](HloInstruction* callee_param) {
+                if (const BufferLayoutConstraint* bc =
+                        GetConstrainedLayoutAtIndex(callee_param,
+                                                    use.operand_index)) {
+                  add_layout(bc->layout());
+                }
+              },
+              options());
+        }
+      }
+      const HloInstruction* init_source =
+          (while_inst->operand_count() > 0 &&
+           IsComputationIncluded(while_inst->parent()) &&
+           HasValueAt(while_inst->operand(0), index))
+              ? while_inst->operand(0)
+              : nullptr;
+      const HloInstruction* caller_source =
+          init_source != nullptr
+              ? init_source
+              : ((IsComputationIncluded(while_inst->parent()) &&
+                  HasValueAt(while_inst, index))
+                     ? while_inst
+                     : fallback_source);
+      if (consumer_layouts.size() == 1) {
+        const Layout& wanted = consumer_layouts[0];
+        for (const HloInstruction* candidate :
+             {body_param, cond_param, caller_source}) {
+          if (const BufferLayoutConstraint* bc =
+                  GetConstrainedLayoutAtIndex(candidate, index);
+              bc != nullptr &&
+              Layout::Equal().MinorToMajorOnly()(bc->layout(), wanted)) {
+            return candidate;
+          }
+        }
+      } else if (consumer_layouts.size() > 1 && caller_source != nullptr) {
+        if (const BufferLayoutConstraint* caller_bc =
+                GetConstrainedLayoutAtIndex(caller_source, index);
+            caller_bc != nullptr &&
+            absl::c_any_of(consumer_layouts, [&](const Layout& l) {
+              return matches_minor_to_major(caller_bc->layout(), l);
+            })) {
+          return caller_source;
+        }
+      }
+    }
+  }
+  return HloDataflowPropagation::PreferredWhileBoundarySource(while_inst, index,
+                                                              fallback_source);
 }
 
 void LayoutAssignment::ResetPropagationState() {
@@ -2612,11 +3530,7 @@ void LayoutAssignment::ResetPropagationState() {
 }
 
 absl::Status LayoutAssignment::FlushComputationPropagation() {
-  if (entry_computation_ == nullptr) {
-    return absl::OkStatus();
-  }
-  return PropagateConstraints(
-      mutable_computation_constraints(entry_computation_));
+  return PropagateConstraints();
 }
 
 absl::Status LayoutAssignment::PropagateResultConstraint(
@@ -2681,6 +3595,7 @@ absl::StatusOr<Layout> LayoutAssignment::InferArrayLayout(
     }
   }
 
+  TF_RET_CHECK(first_buffer_layout != nullptr);
   return *first_buffer_layout;
 }
 
@@ -2715,11 +3630,16 @@ absl::Status SetFusionLayouts(HloInstruction* fusion) {
           fused_instruction->operand(0)->shape().tuple_shapes(
               fused_instruction->tuple_index()),
           fused_instruction->mutable_shape()));
-    } else if (fused_instruction->opcode() == HloOpcode::kConstant) {
+    } else if (fused_instruction->opcode() == HloOpcode::kConstant &&
+               Cast<HloConstantInstruction>(fused_instruction)->HasLiteral()) {
       // Give constants the layout of their literal.
       ABSL_RETURN_IF_ERROR(LayoutUtil::CopyLayoutBetweenShapes(
           fused_instruction->literal().shape(),
           fused_instruction->mutable_shape()));
+    } else if (fused_instruction->opcode() == HloOpcode::kConstant) {
+      if (!LayoutUtil::HasLayout(fused_instruction->shape())) {
+        LayoutUtil::SetToDefaultLayout(fused_instruction->mutable_shape());
+      }
     } else if (fused_instruction->opcode() == HloOpcode::kInfeed) {
       // Nop; leave the infeed layout alone.
     } else if (!fusion->IsCustomFusion()) {
@@ -2779,18 +3699,24 @@ absl::Status LayoutAssignment::AssignLayouts(LayoutConstraints& constraints) {
         }
         auto* buffer_layout_constraint = GetBufferLayoutConstraint(*buffer);
         TF_RET_CHECK(buffer_layout_constraint != nullptr);
-        if (instruction->opcode() == HloOpcode::kConstant) {
-          // For constants, we also need to change the layout of the internal
-          // literal.
-          instruction->RelayoutConstant(buffer_layout_constraint->layout(),
-                                        buffer->index());
-        } else {
-          Shape* buffer_subshape = ShapeUtil::GetMutableSubshape(
-              instruction->mutable_shape(), buffer->index());
-          *buffer_subshape->mutable_layout() =
-              buffer_layout_constraint->layout();
-        }
+        Shape* buffer_subshape = ShapeUtil::GetMutableSubshape(
+            instruction->mutable_shape(), buffer->index());
+        *buffer_subshape->mutable_layout() = buffer_layout_constraint->layout();
       }
+    }
+    if (instruction->opcode() == HloOpcode::kConstant &&
+        Cast<HloConstantInstruction>(instruction)->HasLiteral()) {
+      // Clear the preassigned shape layout first so RelayoutConstant updates
+      // the underlying literal when its layout differs from constant_shape.
+      Shape constant_shape = instruction->shape();
+      LayoutUtil::ClearLayout(instruction->mutable_shape());
+      ShapeUtil::ForEachSubshape(
+          constant_shape,
+          [instruction](const Shape& subshape, const ShapeIndex& index) {
+            if (subshape.IsArray() && subshape.has_layout()) {
+              instruction->RelayoutConstant(subshape.layout(), index);
+            }
+          });
     }
 
     // Create a copy of an operand if the operand instruction's layout does not
@@ -2839,8 +3765,6 @@ absl::Status LayoutAssignment::AssignLayouts(LayoutConstraints& constraints) {
     }
 
     VLOG(3) << "Resulting instruction:" << instruction->ToString() << "\n";
-    // Execute extra verification step once the layout has been finalized.
-    ABSL_RETURN_IF_ERROR(Verify(instruction));
 
     // Shape must be valid.
     ABSL_RETURN_IF_ERROR(
@@ -2877,13 +3801,11 @@ absl::Status LayoutAssignment::AssignLayouts(LayoutConstraints& constraints) {
     if (!result_layout.MatchesLayoutInShape(
             computation->root_instruction()->shape(),
             /*minor_to_major_only=*/true)) {
-      if (!copy_disabled_while_computations_.contains(computation)) {
-        ABSL_ASSIGN_OR_RETURN(
-            HloInstruction * new_root,
-            CreateCopyWithNewLayout(result_layout.shape(),
-                                    computation->root_instruction()));
-        computation->set_root_instruction(new_root);
-      }
+      ABSL_ASSIGN_OR_RETURN(
+          HloInstruction * new_root,
+          CreateCopyWithNewLayout(result_layout.shape(),
+                                  computation->root_instruction()));
+      computation->set_root_instruction(new_root);
     } else {
       // Copy the tiling info/tail_padding_alignment_in_elements specified in
       // result layout.
@@ -2914,128 +3836,80 @@ absl::Status LayoutAssignment::AssignLayouts(LayoutConstraints& constraints) {
   return absl::OkStatus();
 }
 
-absl::Status LayoutAssignment::CalculateComputationLayout(
+void LayoutAssignment::CalculateComputationLayout(
     LayoutConstraints* constraints) {
-  const bool is_single_instruction_async =
-      IsProtectedAsyncComputation(constraints->computation());
-
-  // Process instructions that contain nested computations and may require
-  // additional layouts to be assigned on the instructions nested inside.
-
-  auto UpdateLayout = [this](const HloInstruction* operand,
-                             ShapeLayout* update) -> bool {
+  auto update_layout = [this](const HloInstruction* operand,
+                              ShapeLayout* update,
+                              const Shape* forced_reference_shape) {
     if (operand == nullptr || update == nullptr ||
         !ShapeUtil::Compatible(operand->shape(), update->shape())) {
-      return false;
+      return;
     }
-    bool change = false;
     ShapeUtil::ForEachSubshape(
-        operand->shape(), [this, &change, operand, update](
+        operand->shape(), [this, operand, update, forced_reference_shape](
                               const Shape& subshape, const ShapeIndex& index) {
           if (!subshape.IsArray()) {
             return;
           }
           const BufferLayoutConstraint* param_constraint =
               GetConstrainedLayoutAtIndex(operand, index);
-          if (param_constraint != nullptr) {
-            const Shape& target_subshape =
-                ShapeUtil::GetSubshape(update->shape(), index);
-            if (!target_subshape.has_layout() ||
-                !Layout::Equal().MinorToMajorOnly()(
-                    target_subshape.layout(), param_constraint->layout())) {
-              VLOG(5) << index << ":" << param_constraint->layout().ToString()
-                      << "\n";
-              update->ResetLayout(param_constraint->layout(), index);
-              change = true;
-            }
+          if (param_constraint == nullptr) {
+            return;
+          }
+          const Shape& target_subshape =
+              ShapeUtil::GetSubshape(update->shape(), index);
+          const bool leaf_is_forced =
+              forced_reference_shape != nullptr &&
+              LayoutUtil::HasMinorToMajorSetInLayout(
+                  ShapeUtil::GetSubshape(*forced_reference_shape, index));
+          if (!LayoutUtil::HasMinorToMajorSetInLayout(target_subshape) ||
+              (!leaf_is_forced &&
+               !Layout::Equal().MinorToMajorOnly()(
+                   target_subshape.layout(), param_constraint->layout()))) {
+            VLOG(5) << index << ":" << param_constraint->layout().ToString()
+                    << "\n";
+            ResetLayoutPreservingMemorySpace(
+                update, index,
+                forced_reference_shape != nullptr
+                    ? ShapeUtil::GetSubshape(*forced_reference_shape, index)
+                    : target_subshape,
+                param_constraint->layout());
           }
         });
-    return change;
   };
 
-  auto SetCalleeLayout = [this, UpdateLayout](
-                             const HloInstruction* result,
-                             absl::Span<const HloInstruction* const> operands,
-                             LayoutConstraints* callee, int priority,
-                             bool force_reset = false) -> absl::Status {
-    ComputationLayoutConstraint* callee_constraint =
-        callee->mutable_computation_constraint();
-    ComputationLayout callee_layout = callee_constraint->computation_layout();
-    bool is_copy_disabled =
-        copy_disabled_while_computations_.contains(callee->computation());
-    if (callee_constraint->priority() < priority ||
-        conditional_mismatch_.contains(callee->computation()) ||
-        is_copy_disabled || force_reset) {
-      bool layout_updated = false;
-      if (!conditional_mismatch_.contains(callee->computation()) &&
-          UpdateLayout(result, callee_layout.mutable_result_layout())) {
-        VLOG(2) << "Setting result layout from : " << result->ToString()
-                << "\n";
-        layout_updated = true;
-      }
-      int64_t operand_no = 0;
-      for (auto* operand : operands) {
-        if (UpdateLayout(operand,
-                         callee_layout.mutable_parameter_layout(operand_no))) {
-          VLOG(2) << "Setting callee parameter: " << operand->ToString()
-                  << "\n";
-          layout_updated = true;
-        }
-        ++operand_no;
-      }
-      VLOG(2) << "Set callee layout: " << callee->computation()->name() << ":"
-              << callee_layout.ToString()
-              << "; original priority = " << callee_constraint->priority()
-              << "\n";
-      callee_constraint->ResetComputationLayout(callee_layout, priority, true,
-                                                true);
-      if (layout_updated && is_copy_disabled) {
-        while_layout_changed_ = true;
-      }
-    }
-    return absl::OkStatus();
-  };
-  for (HloInstruction* instruction :
-       constraints->computation()->MakeInstructionPostOrder()) {
-    const HloCallBoundaryOptions boundary_options(
-        /*include_calls_in=*/false,
-        /*include_control_flow_in=*/instruction->opcode() ==
-                HloOpcode::kConditional &&
-            copy_disabled_while_computations_.contains(
-                constraints->computation()),
-        /*include_fusions_in=*/true,
-        /*include_associative_scans_in=*/false);
-    ABSL_RETURN_IF_ERROR(ForEachCallBoundaryWithStatus(
-        instruction,
-        [&](const HloCallBoundary& boundary) {
-          if (!boundary.callee->IsFusionComputation() &&
-              !IsComputationIncluded(boundary.callee)) {
-            return absl::OkStatus();
-          }
-          return SetCalleeLayout(
-              boundary.root_feeds_callsite ? instruction : nullptr,
-              boundary.caller_operands,
-              mutable_computation_constraints(boundary.callee),
-              current_priority_ + 1);
-        },
-        boundary_options));
+  const int64_t priority = current_priority_ + kSubcomputationPriorityBoost;
+  HloComputation* computation = constraints->computation();
+  const bool is_entry = computation->IsEntryComputation();
+  ComputationLayoutConstraint* callee_constraint =
+      constraints->mutable_computation_constraint();
+  const std::optional<ComputationLayout> entry_ref =
+      is_entry ? std::make_optional(*entry_computation_layout_) : std::nullopt;
+  ComputationLayout callee_layout =
+      is_entry ? *entry_ref : callee_constraint->computation_layout();
+
+  if (!pinned_result_computations_.contains(computation)) {
+    update_layout(computation->root_instruction(),
+                  callee_layout.mutable_result_layout(),
+                  is_entry ? &entry_ref->result_shape() : nullptr);
   }
-  // Reset the layout of the current computation from its body.
-  // Single-instruction async bodies need this on every call, in every round,
-  // regardless of the existing layout's priority.
-  if (is_single_instruction_async || current_priority_ == 0 ||
-      conditional_mismatch_.contains(constraints->computation()) ||
-      copy_disabled_while_computations_.contains(constraints->computation())) {
-    ABSL_RETURN_IF_ERROR(SetCalleeLayout(
-        constraints->computation()->root_instruction(),
-        constraints->computation()->parameter_instructions(), constraints,
-        current_priority_ + kNumberOfPropagationRounds,
-        /*force_reset=*/is_single_instruction_async));
-    if (constraints->computation()->IsEntryComputation()) {
-      *entry_computation_layout_ = constraints->computation_layout();
-    }
+  int64_t operand_no = 0;
+  for (auto* operand : computation->parameter_instructions()) {
+    update_layout(operand, callee_layout.mutable_parameter_layout(operand_no),
+                  is_entry ? &entry_ref->parameter_shape(operand_no) : nullptr);
+    ++operand_no;
   }
-  return absl::OkStatus();
+
+  VLOG(2) << "Set callee layout: " << computation->name() << ":"
+          << callee_layout.ToString()
+          << "; original priority = " << callee_constraint->priority() << "\n";
+  callee_constraint->ResetComputationLayout(
+      callee_layout, std::max<int64_t>(priority, callee_constraint->priority()),
+      !is_entry || entry_ref->result_layout().AnyMinorToMajorInLayoutIsSet() ||
+          callee_constraint->result_layout_is_set());
+  if (is_entry) {
+    *entry_computation_layout_ = constraints->computation_layout();
+  }
 }
 
 void LayoutAssignment::InitUnconstrainedBuffers(
@@ -3060,24 +3934,25 @@ absl::Status LayoutAssignment::AddCustomCallConstraints(
     const HloCustomCallInstruction* custom_call =
         DynCast<HloCustomCallInstruction>(instruction);
 
-    ABSL_RETURN_IF_ERROR(SetInstructionLayout(custom_call->shape(), custom_call,
-                                              /*mandatory=*/true, /*dfs=*/true,
-                                              /*allow_alias=*/true));
+    ABSL_RETURN_IF_ERROR(EnforceInstructionLayout(custom_call->shape(),
+                                                  custom_call,
+                                                  /*dfs=*/true,
+                                                  /*allow_alias=*/true));
     if (custom_call->IsCustomCall("LayoutConstraint")) {
       ABSL_RETURN_IF_ERROR(
-          SetOperandLayout(custom_call->shape(), custom_call, 0));
+          EnforceOperandLayout(custom_call->shape(), custom_call, 0));
     } else {
       for (int64_t i = 0; i < custom_call->operand_count(); ++i) {
         if (AnyOperandBufferForwarded(custom_call, i)) {
           TF_RET_CHECK(AllOperandBuffersForwarded(custom_call, i))
               << "Partial alias of an operand is not supported";
         } else {
-          ABSL_RETURN_IF_ERROR(SetOperandLayout(
+          ABSL_RETURN_IF_ERROR(EnforceOperandLayout(
               custom_call->operand_shapes_with_layout()[i], custom_call, i));
           if (instruction->operand(i)->opcode() == HloOpcode::kCopy) {
-            ABSL_RETURN_IF_ERROR(
-                SetOperandLayout(custom_call->operand_shapes_with_layout()[i],
-                                 custom_call->operand(i), 0));
+            ABSL_RETURN_IF_ERROR(EnforceOperandLayout(
+                custom_call->operand_shapes_with_layout()[i],
+                custom_call->operand(i), 0));
           }
         }
       }
@@ -3086,15 +3961,7 @@ absl::Status LayoutAssignment::AddCustomCallConstraints(
   return absl::OkStatus();
 }
 
-void LayoutAssignment::RecordUnconstrainedLayoutInstructions() {
-  for (HloValue::Id buffer_id : unconstrained_buffer_ids_) {
-    unconstrained_layout_instructions_.insert(
-        dataflow_analysis_->GetValue(buffer_id).instruction());
-  }
-}
-
-absl::Status LayoutAssignment::AssignLayoutsToUnconstrainedBuffers(
-    LayoutConstraints* constraints) {
+absl::Status LayoutAssignment::AssignLayoutsToUnconstrainedBuffers() {
   while (!unconstrained_buffer_ids_.empty()) {
     int unconstrained_count = unconstrained_buffer_ids_.size();
 
@@ -3105,7 +3972,8 @@ absl::Status LayoutAssignment::AssignLayoutsToUnconstrainedBuffers(
         dataflow_analysis_->GetValue(*unconstrained_buffer_ids_.begin());
     const HloInstruction* instruction = buffer.instruction();
     Layout new_layout =
-        instruction->opcode() == HloOpcode::kConstant
+        (instruction->opcode() == HloOpcode::kConstant &&
+         Cast<HloConstantInstruction>(instruction)->HasLiteral())
             ? ShapeUtil::GetSubshape(instruction->literal().shape(),
                                      buffer.index())
                   .layout()
@@ -3113,7 +3981,7 @@ absl::Status LayoutAssignment::AssignLayoutsToUnconstrainedBuffers(
     ABSL_RETURN_IF_ERROR(SetBufferLayout(new_layout, buffer,
                                          /*mandatory=*/false));
 
-    ABSL_RETURN_IF_ERROR(PropagateConstraints(constraints));
+    ABSL_RETURN_IF_ERROR(PropagateConstraints());
 
     // Verify progress is being made by checking that the number of
     // unconstrained buffers decreased.
@@ -3248,42 +4116,52 @@ absl::Status LayoutAssignment::PrepareHloForLayoutAssignment(
     operands_to_copy.clear();
   }
 
-  // Clone Conditional computations with multiple callsites.
+  // Clone Conditional computations with multiple callsites, repeating until
+  // nested shared conditional branches inside cloned outer branches are also
+  // cloned.
   struct CloneRequest {
     HloInstruction* caller;
     HloComputation* computation;
   };
   std::vector<CloneRequest> clone_requests;
-  for (HloComputation* computation : module->computations(execution_threads)) {
-    auto caller_instructions = computation->caller_instructions();
-    if (caller_instructions.size() <= 1) {
-      continue;
-    }
-    std::vector<HloInstruction*> cond_callers;
-    for (HloInstruction* caller : caller_instructions) {
-      if (caller->opcode() == HloOpcode::kConditional) {
-        cond_callers.push_back(caller);
+  while (true) {
+    clone_requests.clear();
+    for (HloComputation* computation :
+         module->computations(execution_threads)) {
+      auto caller_instructions = computation->caller_instructions();
+      if (caller_instructions.size() <= 1) {
+        continue;
+      }
+      std::vector<HloInstruction*> cond_callers;
+      for (HloInstruction* caller : caller_instructions) {
+        if (caller->opcode() == HloOpcode::kConditional) {
+          cond_callers.push_back(caller);
+        }
+      }
+      if (cond_callers.empty()) {
+        continue;
+      }
+      absl::c_sort(cond_callers, HloPtrComparator{});
+      // If all unique caller instructions are conditionals that we want to
+      // clone, leave the first one using the original computation to avoid
+      // redundant cloning and prevent the original computation from becoming
+      // dead.
+      size_t first_to_clone =
+          caller_instructions.size() == cond_callers.size() ? 1 : 0;
+      for (size_t i = first_to_clone; i < cond_callers.size(); ++i) {
+        clone_requests.push_back({cond_callers[i], computation});
       }
     }
-    if (cond_callers.empty()) {
-      continue;
+    if (clone_requests.empty()) {
+      break;
     }
-    absl::c_sort(cond_callers, HloPtrComparator{});
-    // If all unique caller instructions are conditionals that we want to clone,
-    // leave the first one using the original computation to avoid redundant
-    // cloning and prevent the original computation from becoming dead.
-    size_t first_to_clone =
-        caller_instructions.size() == cond_callers.size() ? 1 : 0;
-    for (size_t i = first_to_clone; i < cond_callers.size(); ++i) {
-      clone_requests.push_back({cond_callers[i], computation});
-    }
-  }
-  for (const auto& request : clone_requests) {
-    HloComputation* clone =
-        module->AddEmbeddedComputation(request.computation->Clone());
-    for (int64_t k = 0; k < request.caller->branch_count(); ++k) {
-      if (request.computation == request.caller->branch_computation(k)) {
-        request.caller->set_branch_computation(k, clone);
+    for (const auto& request : clone_requests) {
+      HloComputation* clone =
+          module->AddEmbeddedComputation(request.computation->Clone());
+      for (int64_t k = 0; k < request.caller->branch_count(); ++k) {
+        if (request.computation == request.caller->branch_computation(k)) {
+          request.caller->set_branch_computation(k, clone);
+        }
       }
     }
   }
@@ -3316,83 +4194,199 @@ absl::StatusOr<std::vector<HloComputation*>> LayoutAssignment::SetupPropagation(
                             /*precompute_uses=*/std::nullopt,
                             /*propagate_through_control_flow=*/false));
   SetDataflowAnalysis(std::move(dataflow_analysis));
-  auto computations_to_work =
+  std::vector<HloComputation*> computations_to_work =
       module->MakeNonfusionComputations(execution_threads);
   HloComputation* entry = module->entry_computation();
-  entry_computation_ = entry;
+  SynchronizeForcedInputOutputAliasing(module);
+  const bool has_entry_layout =
+      entry_computation_layout_->AnyMinorToMajorInLayoutIsSet();
   computation_layouts_.emplace(
-      entry, new LayoutConstraints(
-                 entry,
-                 entry_computation_layout_->AnyMinorToMajorInLayoutIsSet()
-                     ? entry_computation_layout_
-                     : nullptr,
-                 entry_computation_layout_->AnyMinorToMajorInLayoutIsSet()
-                     ? LayoutConstraint::kGivenPriority
-                     : LayoutConstraint::kDefaultPriority));
+      entry, std::make_unique<LayoutConstraints>(
+                 entry, has_entry_layout ? entry_computation_layout_ : nullptr,
+                 has_entry_layout ? LayoutConstraint::kGivenPriority
+                                  : LayoutConstraint::kDefaultPriority));
   return computations_to_work;
 }
 
-absl::StatusOr<bool> LayoutAssignment::ResolveInputOutputAliasing(
-    HloModule* module, ComputationLayout* entry_constraint) {
-  bool changed = false;
-  // Ensure that input-output aliasing requirements are met. Aliased
-  // parameters and results must have the same layout. If they mismatch, we
-  // resolve the mismatch by resetting one to match the other (respecting
-  // forced layouts) and set `changed = true` to trigger another propagation
-  // round.
+void LayoutAssignment::SynchronizeForcedInputOutputAliasing(HloModule* module) {
+  module->input_output_alias_config().ForEachAlias(
+      [&](const ShapeIndex& output_index,
+          const HloInputOutputAliasConfig::Alias& alias) {
+        const auto param = alias.parameter_number;
+        const auto& index = alias.parameter_index;
+        const Shape& saved_param = ShapeUtil::GetSubshape(
+            saved_entry_computation_layout_.parameter_shape(param), index);
+        const Shape& saved_result = ShapeUtil::GetSubshape(
+            saved_entry_computation_layout_.result_shape(), output_index);
+        if (!saved_param.IsArray() || !saved_result.IsArray()) {
+          return;
+        }
+        const bool param_is_forced =
+            LayoutUtil::HasMinorToMajorSetInLayout(saved_param);
+        const bool result_is_forced =
+            LayoutUtil::HasMinorToMajorSetInLayout(saved_result);
+        if (param_is_forced && !result_is_forced) {
+          ResetLayoutPreservingMemorySpace(
+              entry_computation_layout_->mutable_result_layout(), output_index,
+              saved_result, saved_param.layout());
+        } else if (!param_is_forced && result_is_forced) {
+          ResetLayoutPreservingMemorySpace(
+              entry_computation_layout_->mutable_parameter_layout(param), index,
+              saved_param, saved_result.layout());
+        }
+      });
+}
+
+absl::Status LayoutAssignment::PropagateConstrainedInputOutputAliasing(
+    HloModule* module, absl::Span<HloComputation* const> computations_to_work) {
+  HloComputation* entry = module->entry_computation();
+  bool any_propagated = false;
+  absl::flat_hash_map<HloValue::Id, int64_t> override_counts;
   ABSL_RETURN_IF_ERROR(
       module->input_output_alias_config().ForEachAliasWithStatus(
           [&](const ShapeIndex& output_index,
-              const HloInputOutputAliasConfig::Alias& alias) {
-            const auto param = alias.parameter_number;
-            const auto& index = alias.parameter_index;
-            bool param_is_forced =
-                ShapeUtil::GetSubshape(
-                    saved_entry_computation_layout_.parameter_shape(param),
-                    index)
-                    .has_layout();
-            bool result_is_forced =
-                ShapeUtil::GetSubshape(
-                    saved_entry_computation_layout_.result_shape(),
-                    output_index)
-                    .has_layout();
+              const HloInputOutputAliasConfig::Alias& alias) -> absl::Status {
+            const int64_t param = alias.parameter_number;
+            const ShapeIndex& index = alias.parameter_index;
+            const HloInstruction* param_inst =
+                entry->parameter_instruction(param);
+            const HloInstruction* root_inst = entry->root_instruction();
+            const BufferLayoutConstraint* param_c =
+                GetConstrainedLayoutAtIndex(param_inst, index);
+            const BufferLayoutConstraint* result_c =
+                GetConstrainedLayoutAtIndex(root_inst, output_index);
+            if ((param_c == nullptr && result_c == nullptr) ||
+                (param_c != nullptr && result_c != nullptr &&
+                 (Layout::Equal().MinorToMajorOnly()(param_c->layout(),
+                                                     result_c->layout()) ||
+                  (param_c->mandatory() && result_c->mandatory())))) {
+              return absl::OkStatus();
+            }
+            bool use_result = false;
+            if (param_c == nullptr) {
+              use_result = true;
+            } else if (result_c == nullptr) {
+              use_result = false;
+            } else if (result_c->mandatory() != param_c->mandatory()) {
+              use_result = result_c->mandatory();
+            } else {
+              use_result = result_c->priority() >= param_c->priority();
+            }
+            const BufferLayoutConstraint* src_c =
+                use_result ? result_c : param_c;
+            Layout clean_layout = src_c->layout();
+            clean_layout.set_memory_space(Layout::kDefaultMemorySpace);
+            return ConstrainOrOverrideBuffersAtIndex(
+                use_result ? param_inst : root_inst,
+                use_result ? index : output_index, clean_layout, src_c->dfs(),
+                src_c->priority(),
+                (param_c != nullptr && result_c != nullptr) ? &override_counts
+                                                            : nullptr,
+                &any_propagated, /*enforcing_user=*/nullptr,
+                /*allow_mandatory_override=*/param_c != nullptr &&
+                    result_c != nullptr);
+          }));
+  if (any_propagated) {
+    ABSL_RETURN_IF_ERROR(PropagateConstraints());
+    ABSL_RETURN_IF_ERROR(HloDataflowPropagation::Run(computations_to_work));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status LayoutAssignment::ResolveInputOutputAliasing(HloModule* module) {
+  HloComputation* entry = module->entry_computation();
+  LayoutConstraints* entry_constraints = mutable_computation_constraints(entry);
+  ComputationLayout* entry_constraint =
+      entry_constraints->mutable_computation_constraint()
+          ->mutable_computation_layout();
+  ComputationLayout pinned_entry = saved_entry_computation_layout_;
+  absl::flat_hash_map<HloValue::Id, int64_t> override_counts;
+  int64_t resolve_priority =
+      std::max(current_priority_,
+               MaxBufferPriorityAt(entry->root_instruction())) +
+      1;
+  for (const HloInstruction* param_inst : entry->parameter_instructions()) {
+    resolve_priority =
+        std::max(resolve_priority, MaxBufferPriorityAt(param_inst) + 1);
+  }
+  current_priority_ = resolve_priority;
+  bool changed = false;
+  ABSL_RETURN_IF_ERROR(
+      module->input_output_alias_config().ForEachAliasWithStatus(
+          [&](const ShapeIndex& output_index,
+              const HloInputOutputAliasConfig::Alias& alias) -> absl::Status {
+            const int64_t param = alias.parameter_number;
+            const ShapeIndex& index = alias.parameter_index;
+            const Shape& saved_param = ShapeUtil::GetSubshape(
+                saved_entry_computation_layout_.parameter_shape(param), index);
+            const Shape& saved_result = ShapeUtil::GetSubshape(
+                saved_entry_computation_layout_.result_shape(), output_index);
+            const bool param_is_forced =
+                LayoutUtil::HasMinorToMajorSetInLayout(saved_param);
+            const bool result_is_forced =
+                LayoutUtil::HasMinorToMajorSetInLayout(saved_result);
             if (param_is_forced && result_is_forced) {
               return absl::OkStatus();
             }
-            auto* entry = module->entry_computation();
             ABSL_ASSIGN_OR_RETURN(
-                auto param_layout,
+                Layout param_layout,
                 InferArrayLayout(entry->parameter_instruction(param), index));
             ABSL_ASSIGN_OR_RETURN(
-                auto result_layout,
+                Layout result_layout,
                 InferArrayLayout(entry->root_instruction(), output_index));
+            const Layout& target_layout =
+                param_is_forced ? saved_param.layout()
+                                : (result_is_forced ? saved_result.layout()
+                                                    : result_layout);
+            ResetLayoutPreservingMemorySpace(
+                pinned_entry.mutable_parameter_layout(param), index,
+                saved_param, target_layout);
+            ResetLayoutPreservingMemorySpace(
+                pinned_entry.mutable_result_layout(), output_index,
+                saved_result, target_layout);
             if (param_layout.minor_to_major() ==
-                result_layout.minor_to_major()) {
+                    target_layout.minor_to_major() &&
+                result_layout.minor_to_major() ==
+                    target_layout.minor_to_major()) {
               return absl::OkStatus();
             }
             changed = true;
-            if (!param_is_forced) {
-              entry_computation_layout_->mutable_parameter_layout(param)
-                  ->ResetLayout(result_layout, index);
-              entry_computation_layout_->mutable_result_layout()->ResetLayout(
-                  result_layout, output_index);
-              entry_constraint->mutable_parameter_layout(param)->ResetLayout(
-                  result_layout, index);
-              entry_constraint->mutable_result_layout()->ResetLayout(
-                  result_layout, output_index);
-              return absl::OkStatus();
+            ResetLayoutPreservingMemorySpace(
+                entry_constraint->mutable_result_layout(), output_index,
+                saved_result, target_layout);
+            Layout buffer_layout = target_layout;
+            buffer_layout.set_memory_space(Layout::kDefaultMemorySpace);
+            if (param_layout.minor_to_major() !=
+                target_layout.minor_to_major()) {
+              ABSL_RETURN_IF_ERROR(ConstrainOrOverrideBuffersAtIndex(
+                  entry->parameter_instruction(param), index, buffer_layout,
+                  /*dfs=*/true, current_priority_, &override_counts, nullptr,
+                  /*enforcing_user=*/nullptr,
+                  /*allow_mandatory_override=*/true));
             }
-            entry_computation_layout_->mutable_parameter_layout(param)
-                ->ResetLayout(param_layout, index);
-            entry_computation_layout_->mutable_result_layout()->ResetLayout(
-                param_layout, output_index);
-            entry_constraint->mutable_parameter_layout(param)->ResetLayout(
-                param_layout, index);
-            entry_constraint->mutable_result_layout()->ResetLayout(
-                param_layout, output_index);
+            if (result_layout.minor_to_major() !=
+                    target_layout.minor_to_major() &&
+                ShapeUtil::IndexIsValid(entry->root_instruction()->shape(),
+                                        output_index) &&
+                CanOverrideLocalRootAtIndex(entry->root_instruction(),
+                                            output_index, entry)) {
+              ABSL_RETURN_IF_ERROR(ConstrainOrOverrideBuffersAtIndex(
+                  entry->root_instruction(), output_index, buffer_layout,
+                  /*dfs=*/true, current_priority_, &override_counts,
+                  /*changed=*/nullptr, /*enforcing_user=*/nullptr,
+                  /*allow_mandatory_override=*/true));
+            }
             return absl::OkStatus();
           }));
-  return changed;
+  if (changed) {
+    pinned_result_computations_.erase(entry);
+    entry_constraints->SetResultLayout(
+        this, entry_constraint->result_layout().shape(), current_priority_);
+    ABSL_RETURN_IF_ERROR(PropagateConstraints());
+    *entry_computation_layout_ = pinned_entry;
+    CalculateComputationLayout(entry_constraints);
+  }
+  return absl::OkStatus();
 }
 
 absl::StatusOr<bool> LayoutAssignment::RunImpl(
@@ -3400,73 +4394,56 @@ absl::StatusOr<bool> LayoutAssignment::RunImpl(
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   // All layouts are reset then reassigned by this pass.
   VLOG(2) << "Running layout assignment on module " << module->name();
-  ABSL_RETURN_IF_ERROR(Init(module));
+  Init();
 
   ABSL_RETURN_IF_ERROR(
       PrepareHloForLayoutAssignment(module, execution_threads));
+  copy_disabled_while_computations_ =
+      WhileUtil::GetCopyDisabledWhileLoopComputations(module);
 
   ABSL_RETURN_IF_ERROR(VerifyEntryComputationLayout(module));
 
-  ABSL_ASSIGN_OR_RETURN(auto computations_to_work,
+  ABSL_ASSIGN_OR_RETURN(std::vector<HloComputation*> computations_to_work,
                         SetupPropagation(module, execution_threads));
 
-  bool changed = true;
-  for (int64_t i = 0; changed && i < kMaxPropagationRounds; ++i) {
-    changed = false;
-    while_layout_changed_ = false;
-    VLOG(1) << "Running " << (i == 0 ? "un" : "") << "constrained pass";
-    ABSL_RETURN_IF_ERROR(
-        ClearPreviousPassSideEffects(module, execution_threads));
-    // Initialize constraints for all computations and walk all HloValues in
-    // the module to populate unconstrained_buffer_ids_.
-    for (auto* computation : computations_to_work) {
-      mutable_computation_constraints(computation);
-    }
-    InitUnconstrainedBuffers(computations_to_work);
-
-    // Add mandatory, backend, and custom call constraints for all computations
-    // and propagate constraints in a module level worklist pass.
-    for (auto* computation : computations_to_work) {
-      LayoutConstraints* constraints =
-          mutable_computation_constraints(computation);
-      ABSL_RETURN_IF_ERROR(AddMandatoryConstraints(constraints));
-      ABSL_RETURN_IF_ERROR(AddBackendConstraints(constraints));
-      ABSL_RETURN_IF_ERROR(AddCustomCallConstraints(constraints));
-    }
-
-    LayoutConstraints* entry_constraints =
-        mutable_computation_constraints(module->entry_computation());
-    ABSL_RETURN_IF_ERROR(PropagateConstraints(entry_constraints));
-
-    // Propagate constrained HloValues across computation boundaries (caller <->
-    // callee) into computations whose boundary HloValues are unconstrained,
-    // before assigning any default unconstrained layouts.
-    ABSL_RETURN_IF_ERROR(HloDataflowPropagation::Run(computations_to_work));
-
-    RecordUnconstrainedLayoutInstructions();
-    propagate_cross_computation_constraints_ = true;
-    ABSL_RETURN_IF_ERROR(
-        AssignLayoutsToUnconstrainedBuffers(entry_constraints));
-    propagate_cross_computation_constraints_ = false;
-
-    for (auto* computation : computations_to_work) {
-      LayoutConstraints* constraints =
-          mutable_computation_constraints(computation);
-      ABSL_RETURN_IF_ERROR(CalculateComputationLayout(constraints));
-      ABSL_RETURN_IF_ERROR(AddSubcomputationLayoutConstraints(constraints));
-      ABSL_RETURN_IF_ERROR(PropagateConstraints(constraints));
-      ABSL_RETURN_IF_ERROR(CalculateComputationLayout(constraints));
-    }
-    current_priority_ += 1;
-    auto* entry_constraint =
-        mutable_computation_constraints(module->entry_computation())
-            ->mutable_computation_constraint()
-            ->mutable_computation_layout();
-    ABSL_ASSIGN_OR_RETURN(bool aliasing_changed,
-                          ResolveInputOutputAliasing(module, entry_constraint));
-    changed |= aliasing_changed;
-    changed |= while_layout_changed_;
+  // Initialize constraints for all computations and walk all HloValues in
+  // the module to populate unconstrained_buffer_ids_.
+  for (HloComputation* computation : computations_to_work) {
+    mutable_computation_constraints(computation);
   }
+  InitUnconstrainedBuffers(computations_to_work);
+
+  // Add mandatory, backend, and custom call constraints for all computations
+  // and propagate constraints in a module level worklist pass.
+  for (HloComputation* computation : computations_to_work) {
+    LayoutConstraints* constraints =
+        mutable_computation_constraints(computation);
+    ABSL_RETURN_IF_ERROR(AddMandatoryConstraints(constraints));
+    ABSL_RETURN_IF_ERROR(AddBackendConstraints(constraints));
+    ABSL_RETURN_IF_ERROR(AddCustomCallConstraints(constraints));
+  }
+
+  ABSL_RETURN_IF_ERROR(PropagateConstraints());
+
+  // Propagate constrained HloValues across computation boundaries into
+  // unconstrained HloValues before assigning default layouts.
+  ABSL_RETURN_IF_ERROR(HloDataflowPropagation::Run(computations_to_work));
+  ABSL_RETURN_IF_ERROR(
+      PropagateConstrainedInputOutputAliasing(module, computations_to_work));
+
+  propagate_cross_computation_constraints_ = true;
+  ABSL_RETURN_IF_ERROR(AssignLayoutsToUnconstrainedBuffers());
+  propagate_cross_computation_constraints_ = false;
+
+  for (HloComputation* computation : computations_to_work) {
+    LayoutConstraints* constraints =
+        mutable_computation_constraints(computation);
+    ABSL_RETURN_IF_ERROR(AddSubcomputationLayoutConstraints(constraints));
+    ABSL_RETURN_IF_ERROR(PropagateConstraints());
+    CalculateComputationLayout(constraints);
+  }
+  current_priority_ += 1;
+  ABSL_RETURN_IF_ERROR(ResolveInputOutputAliasing(module));
 
   // All logical buffers should have constraints at this point. All that
   // remains is assign the constraints to the buffers and infer layouts for
@@ -3644,11 +4621,6 @@ bool LayoutAssignment::InstructionCanChangeLayout(
   }
 }
 
-bool LayoutAssignment::InstructionCanChangeLayoutInstance(
-    const HloInstruction* instruction) {
-  return InstructionCanChangeLayout(instruction);
-}
-
 /* static */
 bool LayoutAssignment::IsAtMostRank1(const Shape& shape) {
   if (shape.IsArray()) {
@@ -3662,57 +4634,16 @@ bool LayoutAssignment::IsAtMostRank1(const Shape& shape) {
   return true;
 }
 
-absl::Status LayoutAssignment::Init(HloModule* module) {
-  copy_disabled_while_computations_ =
-      WhileUtil::GetCopyDisabledWhileLoopComputations(module);
-  entry_computation_ = nullptr;
+void LayoutAssignment::Init() {
+  copy_disabled_while_computations_.clear();
   computation_layouts_.clear();
-  conditional_mismatch_.clear();
-  current_priority_ = LayoutConstraint::kBeginningPriority;
-  while_layout_changed_ = false;
-  // Clear all the copies which have been added, and all the related
-  // instructions (like GTE and tuples).
-  if (!added_copies_.empty()) {
-    std::vector<HloInstruction*> copies_to_remove(added_copies_.begin(),
-                                                  added_copies_.end());
-    // Ensure determinism.
-    absl::c_sort(copies_to_remove,
-                 [](const HloInstruction* a, const HloInstruction* b) {
-                   return a->unique_id() < b->unique_id();
-                 });
-    for (HloInstruction* instruction : copies_to_remove) {
-      VLOG(5) << "Removing added copy: " << instruction->ToString();
-      HloComputation* computation = instruction->parent();
-      ABSL_RETURN_IF_ERROR(
-          instruction->ReplaceAllUsesWith(instruction->mutable_operand(0)));
-      ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(instruction));
-    }
-    added_copies_.clear();
-    TupleSimplifier tuple_simplifier;
-    HloDCE dce;
-    ABSL_RETURN_IF_ERROR(tuple_simplifier.Run(module).status());
-    ABSL_RETURN_IF_ERROR(dce.Run(module).status());
-  }
-  return absl::OkStatus();
-}
-
-absl::Status LayoutAssignment::ClearPreviousPassSideEffects(
-    HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  VLOG(5) << "Clearing previous side effects";
-  for (HloComputation* computation : module->computations(execution_threads)) {
-    if (computation_layouts_.contains(computation)) {
-      mutable_computation_constraints(computation)->ResetOperandConstraints();
-    }
-  }
+  pinned_result_computations_.clear();
   ClearAddedConstraints();
-  unconstrained_layout_instructions_.clear();
   unconstrained_buffer_ids_.clear();
   buffer_constraints_.Clear();
-  // buffer_sets_cache_ stays: it depends only on dataflow_analysis_, which
-  // SetDataflowAnalysis owns.
-  return absl::OkStatus();
+  current_priority_ = LayoutConstraint::kBeginningPriority;
 }
+
 absl::Status LayoutAssignment::AddCopyForOperand(HloInstruction* instruction,
                                                  int64_t operand_number) {
   HloInstruction* operand = instruction->mutable_operand(operand_number);
@@ -3725,11 +4656,6 @@ absl::Status LayoutAssignment::AddCopyForOperand(HloInstruction* instruction,
     ABSL_RETURN_IF_ERROR(instruction->ReplaceOperandWith(operand_number, copy));
   }
   return absl::OkStatus();
-}
-
-bool LayoutAssignment::IsWhileLoopCopyDisabled(
-    const HloInstruction& instruction) const {
-  return copy_disabled_while_computations_.contains(instruction.parent());
 }
 
 }  // namespace xla

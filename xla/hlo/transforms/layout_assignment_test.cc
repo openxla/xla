@@ -20,17 +20,23 @@ limitations under the License.
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/parser/hlo_parser.h"
@@ -39,6 +45,8 @@ limitations under the License.
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/hlo/testlib/test_helpers.h"
+#include "xla/hlo/testlib/verified_hlo_module.h"
+#include "xla/hlo/transforms/hlo_verifier.h"
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
@@ -46,7 +54,6 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/service/computation_layout.h"
 #include "xla/service/hlo_value.h"
-#include "xla/service/hlo_verifier.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
 #include "xla/shape_layout.h"
@@ -121,6 +128,82 @@ class LayoutAssignmentTest : public HloHardwareIndependentTestBase {
           << ", actual " << actual;
       ++i;
     }
+  }
+
+  class CustomBackendPass : public LayoutAssignment {
+   public:
+    using Callback = absl::Status (*)(CustomBackendPass*, LayoutConstraints*);
+    CustomBackendPass(ComputationLayout* cl, Callback cb)
+        : LayoutAssignment(cl), callback_(cb) {}
+    absl::Status SetBuf(const HloInstruction* inst,
+                        absl::Span<const int64_t> m2m, bool mandatory, bool dfs,
+                        int64_t priority, const ShapeIndex& index = {}) {
+      return SetBufferLayout(LayoutUtil::MakeLayout(m2m),
+                             dataflow_analysis_->GetUniqueValueAt(inst, index),
+                             mandatory, dfs, priority);
+    }
+    absl::Status SetOp(const HloInstruction* inst, int64_t op_no,
+                       absl::Span<const int64_t> m2m, bool mandatory, bool dfs,
+                       int64_t priority) {
+      return SetArrayOperandLayout(LayoutUtil::MakeLayout(m2m), inst, op_no,
+                                   mandatory, dfs, priority);
+    }
+    absl::Status SetInst(const HloInstruction* inst,
+                         absl::Span<const int64_t> m2m, bool mandatory,
+                         bool dfs, int64_t priority) {
+      Shape shape = inst->shape();
+      *shape.mutable_layout() = LayoutUtil::MakeLayout(m2m);
+      return SetInstructionLayout(shape, inst, mandatory, dfs,
+                                  /*allow_alias=*/true, priority);
+    }
+
+   protected:
+    absl::Status AddBackendConstraints(LayoutConstraints* c) override {
+      return callback_ != nullptr ? callback_(this, c) : absl::OkStatus();
+    }
+    Callback callback_;
+  };
+
+  absl::StatusOr<std::unique_ptr<VerifiedHloModule>> ParseAutoModule(
+      absl::string_view hlo) {
+    HloParserOptions opts;
+    opts.set_keep_module_auto_layouts(true);
+    return ParseAndReturnVerifiedModule(hlo, GetModuleConfigForTest(), opts);
+  }
+
+  absl::Status RunAndVerify(HloModule* m, ComputationLayout* saved_cl = nullptr,
+                            CustomBackendPass::Callback cb = nullptr) {
+    ComputationLayout* cl = m->mutable_entry_computation_layout();
+    ABSL_RETURN_IF_ERROR(CustomBackendPass(cl, cb).Run(m).status());
+    if (saved_cl != nullptr) {
+      *saved_cl = *cl;
+    }
+    auto strip = [](ShapeLayout* sl) -> absl::Status {
+      Shape s = sl->shape();
+      ShapeUtil::ForEachMutableSubshape(&s, [](Shape* sub, const ShapeIndex&) {
+        if (sub->IsArray() && sub->has_layout()) {
+          sub->mutable_layout()->set_memory_space(Layout::kDefaultMemorySpace);
+        }
+      });
+      return sl->CopyLayoutFromShape(s);
+    };
+    for (int64_t i = 0; i < cl->parameter_count(); ++i) {
+      ABSL_RETURN_IF_ERROR(strip(cl->mutable_parameter_layout(i)));
+    }
+    ABSL_RETURN_IF_ERROR(strip(cl->mutable_result_layout()));
+    return HloVerifier(/*layout_sensitive=*/true,
+                       /*allow_mixed_precision=*/false)
+        .Run(m)
+        .status();
+  }
+
+  absl::StatusOr<std::unique_ptr<VerifiedHloModule>> ParseAndRun(
+      absl::string_view hlo, ComputationLayout* saved_cl = nullptr,
+      CustomBackendPass::Callback cb = nullptr) {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> m,
+                          ParseAutoModule(hlo));
+    ABSL_RETURN_IF_ERROR(RunAndVerify(m.get(), saved_cl, cb));
+    return m;
   }
 };
 
@@ -4675,6 +4758,1564 @@ ENTRY main {
   HloVerifier verifier(/*layout_sensitive=*/true,
                        /*allow_mixed_precision=*/false);
   ASSERT_OK(verifier.Run(module.get()).status());
+}
+
+TEST_F(LayoutAssignmentTest,
+       BroadcastOperandPriorityAcrossCallsAndPinnedBranch) {
+  {
+    ASSERT_OK_AND_ASSIGN(auto m, ParseAndRun(R"hlo(
+HloModule BroadcastMandatoryOperand,
+  entry_computation_layout={(f32[4,8])->(f32[2,4,8],f32[4,8])}
+callee {
+  ROOT pinned = f32[4,8]{0,1} custom-call(f32[4,8] parameter(0)),
+    custom_call_target="Pinned", operand_layout_constraints={f32[4,8]{0,1}}
+}
+bcast_callee {
+  ROOT bcast = f32[2,4,8] broadcast(f32[4,8] parameter(0)), dimensions={1,2}
+}
+ENTRY main {
+  call = f32[4,8] call(f32[4,8] parameter(0)), to_apply=callee
+  hint = f32[4,8]{1,0} custom-call(call), custom_call_target="Hint",
+    operand_layout_constraints={f32[4,8]{1,0}}
+  bcast_call = f32[2,4,8] call(call), to_apply=bcast_callee
+  ROOT out = (f32[2,4,8], f32[4,8]) tuple(bcast_call, hint)
+}
+)hlo"));
+    const HloInstruction* bcast = FindInstruction(m.get(), "bcast");
+    ExpectLayoutIs(bcast->shape(), {2, 1, 0});
+    ExpectLayoutIs(bcast->operand(0)->shape(), {1, 0});
+  }
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto m, ParseAndRun(
+                    R"hlo(
+HloModule ConditionalPinnedBroadcast,
+  entry_computation_layout={(pred[],f32[2,4,8]{2,1,0},f32[4,8]{0,1})->f32[2,4,8]}
+then_branch {
+  u = f32[2,4,8] abs(f32[2,4,8] negate(f32[2,4,8] parameter(0)))
+  ROOT pinned = f32[2,4,8]{2,1,0} custom-call(u), custom_call_target="Pinned",
+    operand_layout_constraints={f32[2,4,8]{2,1,0}}
+}
+else_branch {
+  ROOT bcast = f32[2,4,8] broadcast(f32[4,8] parameter(0)), dimensions={1,2}
+  hint = f32[2,4,8]{2,0,1} custom-call(bcast), custom_call_target="Hint",
+    operand_layout_constraints={f32[2,4,8]{2,0,1}}, custom_call_has_side_effect=true
+}
+ENTRY main {
+  ROOT cond = f32[2,4,8] conditional(pred[] parameter(0),
+    f32[2,4,8]{2,1,0} parameter(1), f32[4,8]{0,1} parameter(2)),
+    true_computation=then_branch, false_computation=else_branch
+}
+)hlo",
+                    /*saved_cl=*/nullptr,
+                    [](CustomBackendPass* p,
+                       LayoutAssignment::LayoutConstraints* c) -> absl::Status {
+                      if (c->computation()->name() == "else_branch") {
+                        return p->SetBuf(
+                            c->computation()->parameter_instruction(0), {0, 1},
+                            false, true, LayoutConstraint::kGivenPriority);
+                      }
+                      return absl::OkStatus();
+                    }));
+    const HloInstruction* bcast = FindInstruction(m.get(), "bcast");
+    ExpectLayoutIs(bcast->shape(), {2, 1, 0});
+    ExpectLayoutIs(bcast->operand(0)->shape(), {1, 0});
+  }
+}
+
+TEST_F(LayoutAssignmentTest,
+       EntryComputationLayoutPreservesHostMemorySpacesAndAliases) {
+  struct Case {
+    absl::string_view entry_layout;
+    int64_t m0, m1, res0_mem;
+    bool expect_copy;
+  };
+  for (const Case& tc : {
+           Case{"{(f32[8,128]{:S(5)},f32[8,128]{0,1})->"
+                "(f32[8,128]{0,1:S(5)},f32[8,128])}",
+                0, 1, Layout::kHostMemorySpace, true},
+           Case{
+               "{(f32[8,128]{:S(5)},f32[8,128]{0,1})->(f32[8,128],f32[8,128])}",
+               1, 0, Layout::kDefaultMemorySpace, false},
+           Case{"{(f32[8,128]{0,1:S(5)},f32[8,128]{0,1})->"
+                "(f32[8,128]{0,1:S(5)},f32[8,128])}",
+                0, 1, Layout::kHostMemorySpace, true},
+       }) {
+    ComputationLayout cl(ProgramShape{});
+    std::string hlo = absl::StrCat(
+        "HloModule AliasHostTuple, input_output_alias={{0}: (0, {}, "
+        "may-alias)}, entry_computation_layout=",
+        tc.entry_layout, R"hlo(
+ENTRY main {
+  p0 = f32[8,128]{:S(5)} parameter(0)
+  p1 = f32[8,128]{0,1} parameter(1)
+  cc = f32[8,128]{1,0} custom-call(p0), custom_call_target="Pinned",
+    operand_layout_constraints={f32[8,128]{0,1}}
+  ROOT tuple = (f32[8,128], f32[8,128]) tuple(cc, f32[8,128] negate(p1))
+}
+)hlo");
+    ASSERT_OK_AND_ASSIGN(auto m, ParseAndRun(hlo, &cl));
+    const Layout& p0_l = cl.parameter_shape(0).layout();
+    const Layout& r0_l = cl.result_shape().tuple_shapes(0).layout();
+    EXPECT_THAT(p0_l.minor_to_major(), ElementsAre(tc.m0, tc.m1));
+    EXPECT_EQ(p0_l.memory_space(), Layout::kHostMemorySpace);
+    ExpectTupleLayoutIs(m->entry_computation()->root_instruction()->shape(),
+                        {{tc.m0, tc.m1}, {0, 1}});
+    EXPECT_THAT(r0_l.minor_to_major(), ElementsAre(tc.m0, tc.m1));
+    EXPECT_THAT(cl.result_shape().tuple_shapes(1).layout().minor_to_major(),
+                ElementsAre(0, 1));
+    EXPECT_EQ(r0_l.memory_space(), tc.res0_mem);
+    if (tc.expect_copy) {
+      EXPECT_NE(FindInstruction(m.get(), HloOpcode::kCopy), nullptr);
+    }
+  }
+  {
+    ComputationLayout cl(ProgramShape{});
+    ASSERT_OK_AND_ASSIGN(auto m, ParseAndRun(R"hlo(
+HloModule AutoEntryMemorySpaces,
+  entry_computation_layout={(f32[4,8]{:S(5)})->(f32[4,8]{:S(5)},f32[4,8]{:S(5)})}
+ENTRY main {
+  p0 = f32[4,8] parameter(0)
+  ROOT out = (f32[4,8], f32[4,8]) tuple(p0, f32[4,8] negate(p0))
+}
+)hlo",
+                                             &cl));
+    EXPECT_TRUE(cl.MinorToMajorInLayoutIsSet());
+    EXPECT_EQ(cl.parameter_shape(0).layout().memory_space(),
+              Layout::kHostMemorySpace);
+    for (int i : {0, 1}) {
+      EXPECT_EQ(cl.result_shape().tuple_shapes(i).layout().memory_space(),
+                Layout::kHostMemorySpace);
+    }
+    const HloInstruction* p0 = m->entry_computation()->parameter_instruction(0);
+    EXPECT_EQ(p0->shape().layout().memory_space(), Layout::kDefaultMemorySpace);
+  }
+}
+
+TEST_F(LayoutAssignmentTest,
+       CopyDisabledWhileConditionalBranchesMatchPreferredOrConstrainedRoot) {
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndRun(R"hlo(
+HloModule CopyDisabledWhileConditionalBranches
+then_branch {
+  n = f32[1,8,8] negate(f32[1,8,8] abs(f32[1,8,8] negate(f32[1,8,8] parameter(0))))
+  ROOT out = (f32[1,8,8]) tuple(n)
+}
+else_branch {
+  c0 = s32[] constant(0)
+  ds = f32[1,8,8] dynamic-slice(f32[4,16,8] parameter(0), c0, c0, c0),
+    dynamic_slice_sizes={1,8,8}
+  ROOT out = (f32[1,8,8]) tuple(ds)
+}
+nested_callee { ROOT q = f32[2,8] parameter(0) }
+branch_large {
+  ROOT c01 = f32[2,8]{0,1} custom-call(f32[2,8] abs(f32[2,8] negate(f32[2,8] parameter(0)))),
+    custom_call_target="Pinned", operand_layout_constraints={f32[2,8]{0,1}}
+}
+branch_constrained_root {
+  sub_call = f32[2,8] call(f32[2,8] parameter(0)), to_apply=nested_callee
+  ROOT c10 = f32[2,8]{1,0} custom-call(sub_call), custom_call_target="Pinned",
+    operand_layout_constraints={f32[2,8]{1,0}}
+}
+while_cond {
+  s = (f32[4,16,8], f32[1,8,8], f32[2,8]) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+while_body {
+  s = (f32[4,16,8], f32[1,8,8], f32[2,8]) parameter(0)
+  buf = f32[4,16,8] get-tuple-element(s), index=0
+  a0 = f32[1,8,8] get-tuple-element(s), index=1
+  v = f32[2,8] get-tuple-element(s), index=2
+  fa = f32[1,8,8]{1,2,0} custom-call(a0), custom_call_target="LayoutConstraint",
+    operand_layout_constraints={f32[1,8,8]{1,2,0}}
+  p_true = pred[] constant(true)
+  cond = (f32[1,8,8]) conditional(p_true, fa, buf),
+    true_computation=then_branch, false_computation=else_branch
+  cv = f32[1,8,8] get-tuple-element(cond), index=0
+  z = s32[] constant(0)
+  dus = f32[4,16,8] dynamic-update-slice(buf, cv, z, z, z)
+  cd = f32[2,8] conditional(p_true, v, v),
+    true_computation=branch_large, false_computation=branch_constrained_root
+  ROOT next_s = (f32[4,16,8], f32[1,8,8], f32[2,8]) tuple(dus, fa, cd)
+}
+ENTRY main {
+  init = (f32[4,16,8]{2,1,0}, f32[1,8,8]{1,2,0}, f32[2,8]{1,0}) parameter(0)
+  loop = (f32[4,16,8], f32[1,8,8], f32[2,8]) while(init), condition=while_cond,
+    body=while_body, frontend_attributes={xla_disable_while_loop_copies="true"}
+  o0 = f32[4,16,8]{2,1,0} get-tuple-element(loop), index=0
+  o2 = f32[2,8]{1,0} get-tuple-element(loop), index=2
+  ROOT out = (f32[4,16,8]{2,1,0}, f32[2,8]{1,0}) tuple(o0, o2)
+}
+)hlo"));
+  HloInstruction* cond = FindInstruction(m.get(), "cond");
+  for (const HloInstruction* inst :
+       {cond, cond->branch_computation(0)->root_instruction(),
+        cond->branch_computation(1)->root_instruction()}) {
+    ExpectTupleLayoutIs(inst->shape(), {{1, 2, 0}});
+  }
+  ExpectLayoutIs(FindInstruction(m.get(), "c10")->shape(), {1, 0});
+}
+
+TEST_F(LayoutAssignmentTest,
+       VariadicTupleOpsAndPairedCollectivesPropagateLayouts) {
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndRun(R"hlo(
+HloModule VariadicTupleOpsAndPairedCollectives,
+  entry_computation_layout={(f32[8,8],s32[8,8],f32[8,8],f32[4,8,16]{1,0,2},f32[4,8,16],f32[4,8]{0,1},f32[4,8]{1,0},f32[8,8]{0,1},f32[8,8]{1,0})->(f32[8,8]{0,1},f32[8,4]{0,1},(f32[4,16],f32[4,16]),(f32[4,8],f32[4,8]),(f32[8,8],f32[8,8]),(f32[4,8],f32[4,8]))}
+compare {
+  v0 = s32[] parameter(2)
+  v1 = s32[] parameter(3)
+  ROOT cmp = pred[] compare(f32[] parameter(0), f32[] parameter(1)), direction=LT
+}
+reducer {
+  ROOT t = (f32[], f32[]) tuple(
+    f32[] add(f32[] parameter(0), f32[] parameter(2)),
+    f32[] add(f32[] parameter(1), f32[] parameter(3)))
+}
+sum { ROOT add = f32[] add(f32[] parameter(0), f32[] parameter(1)) }
+ENTRY main {
+  sort = (f32[8,8], s32[8,8]) sort(f32[8,8] parameter(0), s32[8,8] parameter(1)),
+    dimensions={0}, to_apply=compare
+  topk = (f32[8,4], s32[8,4]) topk(f32[8,8] parameter(2)), k=4, largest=true
+  z = f32[] constant(0)
+  red = (f32[4,16], f32[4,16]) reduce(
+    f32[4,8,16]{1,0,2} parameter(3), f32[4,8,16] parameter(4), z, z),
+    dimensions={1}, to_apply=reducer
+  p5 = f32[4,8]{0,1} parameter(5)
+  p6 = f32[4,8]{1,0} parameter(6)
+  ar = (f32[4,8], f32[4,8]) all-reduce(p5, p6), replica_groups={{0,1}}, to_apply=sum
+  ag = (f32[8,8], f32[8,8]) all-gather(p5, p6), dimensions={0}, replica_groups={{0,1}}
+  rs = (f32[4,8], f32[4,8]) reduce-scatter(
+    f32[8,8]{0,1} parameter(7), f32[8,8]{1,0} parameter(8)),
+    dimensions={0}, replica_groups={{0,1}}, to_apply=sum
+  s0 = f32[8,8] get-tuple-element(sort), index=0
+  t0 = f32[8,4] get-tuple-element(topk), index=0
+  ROOT out = (f32[8,8], f32[8,4], (f32[4,16], f32[4,16]), (f32[4,8], f32[4,8]),
+    (f32[8,8], f32[8,8]), (f32[4,8], f32[4,8])) tuple(s0, t0, red, ar, ag, rs)
+}
+)hlo"));
+  const HloInstruction* sort = FindInstruction(m.get(), "sort");
+  const HloInstruction* topk = FindInstruction(m.get(), "topk");
+  const HloInstruction* red = FindInstruction(m.get(), "red");
+  for (int i : {0, 1}) {
+    ExpectLayoutIs(sort->operand(i)->shape(), {0, 1});
+    ExpectLayoutIs(red->operand(i)->shape(), {1, 0, 2});
+  }
+  ExpectLayoutIs(topk->operand(0)->shape(), {0, 1});
+  for (const HloInstruction* inst : {sort, topk, red}) {
+    ExpectTupleLayoutIs(inst->shape(), {{0, 1}, {0, 1}});
+  }
+  for (absl::string_view name : {"ar", "ag", "rs"}) {
+    const HloInstruction* inst = FindInstruction(m.get(), name);
+    ExpectLayoutIs(inst->operand(0)->shape(), {0, 1});
+    ExpectLayoutIs(inst->operand(1)->shape(), {1, 0});
+    ExpectTupleLayoutIs(inst->shape(), {{0, 1}, {1, 0}});
+  }
+  EXPECT_EQ(FindInstruction(m.get(), HloOpcode::kCopy), nullptr);
+}
+
+TEST_F(LayoutAssignmentTest,
+       ShiftRegisterWhileLoopConvergesParameterAndResultLayouts) {
+  for (bool disable_copies : {false, true}) {
+    std::string hlo = absl::StrCat(
+        R"hlo(
+HloModule ShiftRegisterWhileLoop
+cond {
+  s = (f32[4,8], f32[4,8], f32[4,8]) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+body {
+  s = (f32[4,8], f32[4,8], f32[4,8]) parameter(0)
+  v0 = f32[4,8] get-tuple-element(s), index=0
+  v1 = f32[4,8] get-tuple-element(s), index=1
+  v2 = f32[4,8] get-tuple-element(s), index=2
+  nv2 = f32[4,8]{0,1} custom-call(f32[4,8] add(v0, v2)),
+    custom_call_target="Pinned", operand_layout_constraints={f32[4,8]{0,1}}
+  ROOT next = (f32[4,8], f32[4,8], f32[4,8]) tuple(v1, v2, nv2)
+}
+ENTRY main {
+  init = (f32[4,8]{1,0}, f32[4,8]{1,0}, f32[4,8]{1,0}) parameter(0)
+  loop = (f32[4,8], f32[4,8], f32[4,8]) while(init), condition=cond, body=body)hlo",
+        disable_copies
+            ? ", frontend_attributes={xla_disable_while_loop_copies=\"true\"}"
+            : "",
+        "\n  ROOT out = f32[4,8]{1,0} get-tuple-element(loop), index=0\n}\n");
+    ASSERT_OK_AND_ASSIGN(auto m, ParseAndRun(hlo));
+    HloComputation* body = m->GetComputationWithName("body");
+    for (const HloInstruction* inst :
+         {body->parameter_instruction(0), body->root_instruction(),
+          m->GetComputationWithName("cond")->parameter_instruction(0)}) {
+      ExpectTupleLayoutIs(inst->shape(), {{0, 1}, {0, 1}, {0, 1}});
+    }
+    if (disable_copies) {
+      for (const HloInstruction* inst : body->instructions()) {
+        EXPECT_NE(inst->opcode(), HloOpcode::kCopy);
+      }
+    }
+  }
+}
+
+TEST_F(LayoutAssignmentTest,
+       AsyncChainPartialResultMemorySpaceIntermediaryAndLateBoundUpdate) {
+  auto sub = [](const HloInstruction* inst, ShapeIndex idx) -> const Shape& {
+    return ShapeUtil::GetSubshape(inst->shape(), idx);
+  };
+  {
+    ComputationLayout cl(ProgramShape{});
+    ASSERT_OK_AND_ASSIGN(auto m, ParseAndRun(R"hlo(
+HloModule AsyncPartialTupleAndBarrier,
+  entry_computation_layout={(f32[4,8]{1,0})->(f32[4,8]{1,0:S(5)},f32[4,8]{:S(5)})}
+async_comp {
+  pinned = f32[4,8]{0,1} custom-call(f32[4,8] parameter(0)),
+    custom_call_target="Pinned", operand_layout_constraints={f32[4,8]{0,1}}
+  ROOT res = (f32[4,8], f32[4,8]) tuple(pinned, f32[4,8] negate(pinned))
+}, execution_thread="parallel"
+ENTRY main {
+  start = ((f32[4,8]{1,0}), (f32[4,8]{1,0}, f32[4,8]{1,0}), f32[2,4]{1,0})
+    async-start(f32[4,8]{1,0} parameter(0)),
+    async_execution_thread="parallel", calls=async_comp
+  barrier = ((f32[4,8]), (f32[4,8], f32[4,8]), f32[2,4]) opt-barrier(start)
+  ctx = f32[2,4] get-tuple-element(barrier), index=2
+  ctx_u = f32[2,4]{0,1} custom-call(ctx), custom_call_target="Hint",
+    operand_layout_constraints={f32[2,4]{0,1}}, custom_call_has_side_effect=true
+  ROOT done = (f32[4,8], f32[4,8]) async-done(barrier),
+    async_execution_thread="parallel", calls=async_comp
+}
+)hlo",
+                                             &cl));
+    const Layout& r0 = cl.result_shape().tuple_shapes(0).layout();
+    const Layout& r1 = cl.result_shape().tuple_shapes(1).layout();
+    EXPECT_EQ(r0.memory_space(), Layout::kHostMemorySpace);
+    EXPECT_EQ(r1.memory_space(), Layout::kHostMemorySpace);
+    EXPECT_THAT(r0.minor_to_major(), ElementsAre(1, 0));
+    EXPECT_THAT(r1.minor_to_major(), ElementsAre(0, 1));
+    const HloInstruction* start = FindInstruction(m.get(), "start");
+    const HloInstruction* done = FindInstruction(m.get(), "done");
+    ExpectLayoutIs(sub(start, {0, 0}), {0, 1});
+    ExpectLayoutIs(sub(FindInstruction(m.get(), "barrier"), {0, 0}), {0, 1});
+    ExpectLayoutIs(sub(start, {2}), {0, 1});
+    ExpectTupleLayoutIs(sub(start, {1}), {{1, 0}, {0, 1}});
+    ExpectTupleLayoutIs(done->shape(), {{1, 0}, {0, 1}});
+    EXPECT_EQ(done->shape().tuple_shapes(0).layout().memory_space(),
+              Layout::kDefaultMemorySpace);
+  }
+  {
+    ASSERT_OK_AND_ASSIGN(auto m, ParseAndRun(R"hlo(
+HloModule AsyncLateBoundUpdate,
+  entry_computation_layout={(f32[4,8]{1,0},f32[4,8]{1,0})->f32[4,8]{1,0}}
+par_comp {
+  cc = f32[4,8]{0,1} custom-call(f32[4,8] parameter(0), f32[4,8] parameter(1)),
+    custom_call_target="Pinned", operand_layout_constraints={f32[4,8]{0,1},f32[4,8]{0,1}}
+  ROOT sum = f32[4,8] negate(cc)
+}, execution_thread="parallel"
+ENTRY main {
+  s_par = ((f32[4,8]), (), s32[]) call-start(f32[4,8]{1,0} parameter(0)),
+    async_execution_thread="parallel", to_apply=par_comp
+  update = ((f32[4,8], f32[4,8]), f32[4,8], ()) call-update(
+    s_par, f32[4,8]{1,0} parameter(1)), async_execution_thread="parallel"
+  tup = (((f32[4,8], f32[4,8]), f32[4,8], ())) tuple(update)
+  gte = ((f32[4,8], f32[4,8]), f32[4,8], ()) get-tuple-element(tup), index=0
+  ROOT d_par = f32[4,8] call-done(gte), async_execution_thread="parallel"
+}
+)hlo"));
+    const HloInstruction* update = FindInstruction(m.get(), "update");
+    ExpectLayoutIs(sub(FindInstruction(m.get(), "s_par"), {0, 0}), {0, 1});
+    ExpectLayoutIs(sub(update, {0, 0}), {0, 1});
+    ExpectLayoutIs(sub(update, {0, 1}), {0, 1});
+    ExpectLayoutIs(sub(update, {1}), {1, 0});
+    ExpectLayoutIs(sub(FindInstruction(m.get(), "gte"), {0, 1}), {0, 1});
+    ExpectLayoutIs(FindInstruction(m.get(), "d_par")->shape(), {1, 0});
+  }
+  {
+    ASSERT_OK_AND_ASSIGN(auto m, ParseAndRun(R"hlo(
+HloModule AsyncMainThreadConstrainedRoot,
+  entry_computation_layout={(f32[4,8]{1,0})->(f32[4,8]{1,0},f32[4,8])}
+async_comp {
+  ROOT cc = (f32[4,8]{0,1}, f32[4,8]{0,1}) custom-call(f32[4,8] parameter(0)),
+    custom_call_target="Pinned", operand_layout_constraints={f32[4,8]{0,1}}
+}
+ENTRY main {
+  start = ((f32[4,8]), (f32[4,8], f32[4,8]), s32[]) async-start(
+    f32[4,8]{1,0} parameter(0)), calls=async_comp
+  ROOT done = (f32[4,8], f32[4,8]) async-done(start)
+}
+)hlo"));
+    ExpectTupleLayoutIs(m->entry_computation()->root_instruction()->shape(),
+                        {{1, 0}, {0, 1}});
+    EXPECT_TRUE(m->GetComputationWithName("async_comp")
+                    ->CanExpandIntoSingleInstruction());
+  }
+  {
+    // Restricted single instruction async computation wrapping a while loop
+    // whose converged state layout overrides a higher priority redirected
+    // caller input layout without inserting a copy inside async_comp.
+    ASSERT_OK_AND_ASSIGN(auto m, ParseAndRun(
+                                     R"hlo(
+HloModule AsyncRestrictedWhileOverridesRedirectedInput,
+  entry_computation_layout={(f32[4,8]{1,0})->f32[4,8]{0,1}}
+loop_cond {
+  s = (f32[4,8], f32[4,8]) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+loop_body {
+  s = (f32[4,8], f32[4,8]) parameter(0)
+  v0 = f32[4,8] get-tuple-element(s), index=0
+  v1 = f32[4,8] get-tuple-element(s), index=1
+  nv1 = f32[4,8]{0,1} custom-call(v1), custom_call_target="Pinned",
+    operand_layout_constraints={f32[4,8]{0,1}}
+  ROOT next = (f32[4,8], f32[4,8]) tuple(v1, nv1)
+}
+async_comp {
+  p = (f32[4,8], f32[4,8]) parameter(0)
+  ROOT loop = (f32[4,8], f32[4,8]) while(p), condition=loop_cond, body=loop_body
+}
+ENTRY main {
+  p0 = f32[4,8]{1,0} parameter(0)
+  init = (f32[4,8], f32[4,8]) tuple(p0, p0)
+  start = (((f32[4,8], f32[4,8])), (f32[4,8], f32[4,8]), s32[])
+    async-start(init), calls=async_comp
+  done = (f32[4,8], f32[4,8]) async-done(start)
+  ROOT out = f32[4,8] get-tuple-element(done), index=0
+}
+)hlo"));
+    HloComputation* async_comp = m->GetComputationWithName("async_comp");
+    EXPECT_TRUE(async_comp->CanExpandIntoSingleInstruction());
+    ExpectTupleLayoutIs(async_comp->parameter_instruction(0)->shape(),
+                        {{0, 1}, {0, 1}});
+    ExpectTupleLayoutIs(async_comp->root_instruction()->shape(),
+                        {{0, 1}, {0, 1}});
+  }
+}
+
+TEST_F(LayoutAssignmentTest,
+       TwiceUpdatedHintAndPriorityZeroTransposeRespectMandatoryPriority3) {
+  ASSERT_OK_AND_ASSIGN(
+      auto m,
+      ParseAndRun(
+          R"hlo(
+HloModule PriorityProtection,
+  entry_computation_layout={(f32[4,8],f32[4,8],f32[4,8],f32[8,4])->(f32[4,8],f32[4,8],f32[4,8],f32[4,8],f32[4,8])}
+ENTRY main {
+  a = f32[4,8] parameter(0)
+  b = f32[4,8] parameter(1)
+  c = f32[4,8] parameter(2)
+  d = f32[8,4] parameter(3)
+  add_op = f32[4,8] add(a, b)
+  clamp_op = f32[4,8] clamp(a, b, c)
+  hint = f32[4,8]{1,0} custom-call(b, d), custom_call_target="Hint",
+    operand_layout_constraints={f32[4,8]{1,0},f32[8,4]{0,1}},
+    custom_call_has_side_effect=true
+  tr_op = f32[4,8] transpose(d), dimensions={1,0}
+  prod = f32[4,8]{1,0} custom-call(a), custom_call_target="Pinned",
+    operand_layout_constraints={f32[4,8]{1,0}}
+  sib_op = f32[4,8] multiply(prod, c)
+  sub_op = f32[4,8] subtract(prod, c)
+  ROOT out = (f32[4,8], f32[4,8], f32[4,8], f32[4,8], f32[4,8])
+    tuple(add_op, clamp_op, tr_op, sib_op, sub_op)
+}
+)hlo",
+          /*saved_cl=*/nullptr,
+          [](CustomBackendPass* p,
+             LayoutAssignment::LayoutConstraints* c) -> absl::Status {
+            constexpr int64_t kBegin = LayoutConstraint::kBeginningPriority;
+            constexpr int64_t kGiven = LayoutConstraint::kGivenPriority;
+            for (const HloInstruction* inst :
+                 c->computation()->instructions()) {
+              if (inst->name() == "add_op") {
+                ABSL_RETURN_IF_ERROR(
+                    p->SetOp(inst, 1, {0, 1}, true, true, kGiven));
+                ABSL_RETURN_IF_ERROR(
+                    p->SetBuf(inst, {0, 1}, false, false, kBegin));
+                ABSL_RETURN_IF_ERROR(
+                    p->SetBuf(inst, {1, 0}, false, true, kBegin + 1));
+              } else if (inst->name() == "clamp_op") {
+                ABSL_RETURN_IF_ERROR(
+                    p->SetOp(inst, 0, {1, 0}, true, false, kBegin));
+                ABSL_RETURN_IF_ERROR(
+                    p->SetOp(inst, 2, {0, 1}, true, false, kGiven));
+              } else if (inst->name() == "tr_op" || inst->name() == "sub_op") {
+                ABSL_RETURN_IF_ERROR(
+                    p->SetBuf(inst, {0, 1}, true, false, kGiven));
+              } else if (inst->name() == "sib_op") {
+                ABSL_RETURN_IF_ERROR(
+                    p->SetOp(inst, 1, {0, 1}, true, true, kBegin));
+              }
+            }
+            return absl::OkStatus();
+          }));
+  for (absl::string_view name : {"add_op", "clamp_op", "sib_op", "sub_op"}) {
+    const HloInstruction* inst = FindInstruction(m.get(), name);
+    ExpectLayoutIs(inst->shape(), {0, 1});
+    for (const HloInstruction* op : inst->operands()) {
+      ExpectLayoutIs(op->shape(), {0, 1});
+    }
+  }
+  ExpectLayoutIs(FindInstruction(m.get(), "tr_op")->shape(), {0, 1});
+}
+
+TEST_F(LayoutAssignmentTest, SharedAndAliasedSubcomputations) {
+  {
+    ASSERT_OK_AND_ASSIGN(auto m, ParseAndRun(R"hlo(
+HloModule SharedConditionals,
+  entry_computation_layout={(s32[],pred[],f32[4,8]{0,1},f32[4,8]{1,0})->(f32[4,8],f32[4,8],f32[4,8])}
+comp_large {
+  ROOT out = f32[4,8]{1,0} custom-call(f32[4,8] negate(f32[4,8] parameter(0))),
+    custom_call_target="Pinned", operand_layout_constraints={f32[4,8]{1,0}}
+}
+comp_shared {
+  ROOT cc = f32[4,8]{1,0} custom-call(f32[4,8] parameter(0)),
+    custom_call_target="Pinned", operand_layout_constraints={f32[4,8]{1,0}}
+}
+inner_shared { ROOT p = f32[4,8] parameter(0) }
+inner_other { ROOT p = f32[4,8] parameter(0) }
+outer_shared {
+  val = f32[4,8] parameter(0)
+  ROOT inner = f32[4,8] conditional(pred[] constant(true), val, val),
+    true_computation=inner_shared, false_computation=inner_other
+}
+outer_force_01 {
+  ROOT cc = f32[4,8]{0,1} custom-call(f32[4,8] negate(f32[4,8] negate(f32[4,8] parameter(0)))),
+    custom_call_target="Pinned", operand_layout_constraints={f32[4,8]{0,1}}
+}
+outer_force_10 {
+  ROOT cc = f32[4,8]{1,0} custom-call(f32[4,8] negate(f32[4,8] negate(f32[4,8] parameter(0)))),
+    custom_call_target="Pinned", operand_layout_constraints={f32[4,8]{1,0}}
+}
+ENTRY main {
+  c0 = pred[] parameter(1)
+  x = f32[4,8]{0,1} parameter(2)
+  y = f32[4,8]{1,0} parameter(3)
+  op1 = f32[4,8]{0,1} custom-call(y), custom_call_target="Pinned",
+    operand_layout_constraints={f32[4,8]{1,0}}
+  cond_reuse = f32[4,8] conditional(s32[] parameter(0), y, op1, f32[4,8] negate(y)),
+    branch_computations={comp_large, comp_shared, comp_shared}
+  cond1 = f32[4,8] conditional(c0, x, x),
+    true_computation=outer_force_01, false_computation=outer_shared
+  cond2 = f32[4,8] conditional(c0, y, y),
+    true_computation=outer_force_10, false_computation=outer_shared
+  ROOT res = (f32[4,8], f32[4,8], f32[4,8]) tuple(cond_reuse, cond1, cond2)
+}
+)hlo"));
+    const HloInstruction* cond = FindInstruction(m.get(), "cond_reuse");
+    EXPECT_EQ(cond->operand(2)->opcode(), HloOpcode::kCopy);
+    ExpectLayoutIs(cond->operand(2)->shape(), {1, 0});
+    ExpectLayoutIs(cond->operand(3)->shape(), {1, 0});
+    ExpectLayoutIs(
+        cond->branch_computation(1)->parameter_instruction(0)->shape(), {1, 0});
+    const HloInstruction* cond1 = FindInstruction(m.get(), "cond1");
+    const HloInstruction* cond2 = FindInstruction(m.get(), "cond2");
+    ExpectLayoutIs(cond1->shape(), {0, 1});
+    ExpectLayoutIs(cond2->shape(), {1, 0});
+    const HloComputation* b1 = cond1->branch_computation(1);
+    const HloComputation* b2 = cond2->branch_computation(1);
+    EXPECT_NE(b1, b2);
+    EXPECT_NE(b1->root_instruction()->branch_computation(0),
+              b2->root_instruction()->branch_computation(0));
+  }
+  {
+    ASSERT_OK_AND_ASSIGN(auto m, ParseAutoModule(R"hlo(
+HloModule CallOutputOperandAliasing,
+  entry_computation_layout={(f32[4,8]{1,0})->f32[4,8]{1,0}}
+b_pref {
+  ROOT cc = f32[4,8]{0,1} custom-call(f32[4,8] parameter(0)),
+    custom_call_target="Pinned", operand_layout_constraints={f32[4,8]{0,1}}
+}
+b_other { ROOT q = f32[4,8] parameter(0) }
+callee {
+  pp = f32[4,8]{0,1} custom-call(f32[4,8] parameter(0)),
+    custom_call_target="Pinned", operand_layout_constraints={f32[4,8]{0,1}}
+  ROOT c = f32[4,8] conditional(pred[] constant(true), pp, pp),
+    true_computation=b_pref, false_computation=b_other
+}
+ENTRY main {
+  call = f32[4,8] call(f32[4,8]{1,0} parameter(0)), to_apply=callee
+  ROOT consumer = f32[4,8]{1,0} custom-call(call), custom_call_target="Pinned",
+    operand_layout_constraints={f32[4,8]{1,0}}
+}
+)hlo"));
+    HloInstruction* call = FindInstruction(m.get(), "call");
+    Cast<HloCallableInstruction>(call)->set_output_to_operand_aliasing(
+        {{{}, {0, {}}}});
+    ASSERT_OK(RunAndVerify(m.get()));
+    ExpectLayoutIs(call->operand(0)->shape(), {0, 1});
+    ExpectLayoutIs(call->shape(), {0, 1});
+  }
+}
+
+TEST_F(LayoutAssignmentTest, ConstantAssignedNonDefaultLayoutRelayoutsLiteral) {
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndRun(R"hlo(
+HloModule ConstantNonDefaultLayout,
+  entry_computation_layout={()->(f32[2,3]{0,1},f32[2,3]{0,1},s32[])}
+ENTRY main {
+  c_arr = f32[2,3] constant({{1, 2, 3}, {4, 5, 6}})
+  c_tup = (f32[2,3], s32[]) constant(({{10, 20, 30}, {40, 50, 60}}, 7))
+  t0 = f32[2,3] get-tuple-element(c_tup), index=0
+  t1 = s32[] get-tuple-element(c_tup), index=1
+  ROOT out = (f32[2,3], f32[2,3], s32[]) tuple(c_arr, t0, t1)
+}
+)hlo"));
+  EXPECT_EQ(FindInstruction(m.get(), HloOpcode::kCopy), nullptr);
+  const HloInstruction* c_arr = FindInstruction(m.get(), "c_arr");
+  const HloInstruction* c_tup = FindInstruction(m.get(), "c_tup");
+  ExpectLayoutIs(c_arr->shape(), {0, 1});
+  ExpectLayoutIs(c_arr->literal().shape(), {0, 1});
+  ExpectLayoutIs(ShapeUtil::GetSubshape(c_tup->shape(), {0}), {0, 1});
+  ExpectLayoutIs(ShapeUtil::GetSubshape(c_tup->literal().shape(), {0}), {0, 1});
+  LiteralSlice tup_elem0(c_tup->literal(), {0});
+  const float expected[2][3] = {{1.0f, 2.0f, 3.0f}, {4.0f, 5.0f, 6.0f}};
+  for (int64_t r = 0; r < 2; ++r) {
+    for (int64_t c = 0; c < 3; ++c) {
+      EXPECT_EQ(c_arr->literal().Get<float>({r, c}), expected[r][c]);
+      EXPECT_EQ(tup_elem0.Get<float>({r, c}), 10.0f * expected[r][c]);
+    }
+  }
+}
+
+TEST_F(LayoutAssignmentTest, ChainedWhileLoopsWithConflictingBodyLayouts) {
+  {
+    ASSERT_OK_AND_ASSIGN(auto m, ParseAndRun(R"hlo(
+HloModule ChainedWhileConflictingLayouts,
+  entry_computation_layout={((s32[],f32[4,8]{1,0}))->(s32[],f32[4,8]{0,1})}
+cond0 {
+  p = (s32[], f32[4,8]) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+body0 {
+  p = (s32[], f32[4,8]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  x = f32[4,8] get-tuple-element(p), index=1
+  y = f32[4,8]{1,0} custom-call(x), custom_call_target="Pinned0",
+    operand_layout_constraints={f32[4,8]{1,0}}
+  ROOT t = (s32[], f32[4,8]) tuple(i, y)
+}
+cond1 {
+  p = (s32[], f32[4,8]) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+body1 {
+  p = (s32[], f32[4,8]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  x = f32[4,8] get-tuple-element(p), index=1
+  y = f32[4,8]{0,1} custom-call(x), custom_call_target="Pinned1",
+    operand_layout_constraints={f32[4,8]{0,1}}
+  ROOT t = (s32[], f32[4,8]) tuple(i, y)
+}
+ENTRY main {
+  init = (s32[], f32[4,8]{1,0}) parameter(0)
+  w0 = (s32[], f32[4,8]) while(init), condition=cond0, body=body0
+  i0 = s32[] get-tuple-element(w0), index=0
+  x0 = f32[4,8] get-tuple-element(w0), index=1
+  mid = (s32[], f32[4,8]) tuple(i0, x0)
+  ROOT w1 = (s32[], f32[4,8]) while(mid), condition=cond1, body=body1
+}
+)hlo"));
+    const HloInstruction* w0 = FindInstruction(m.get(), "w0");
+    const HloInstruction* w1 = FindInstruction(m.get(), "w1");
+    ExpectLayoutIs(ShapeUtil::GetSubshape(w0->shape(), {1}), {1, 0});
+    ExpectLayoutIs(ShapeUtil::GetSubshape(
+                       w0->while_body()->root_instruction()->shape(), {1}),
+                   {1, 0});
+    ExpectLayoutIs(ShapeUtil::GetSubshape(w1->shape(), {1}), {0, 1});
+    ExpectLayoutIs(ShapeUtil::GetSubshape(w1->operand(0)->shape(), {1}),
+                   {0, 1});
+    EXPECT_NE(FindInstruction(m.get(), HloOpcode::kCopy), nullptr);
+  }
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto m, ParseAndRun(
+                    R"hlo(
+HloModule ElevatedPrioritySubcomputationCallsites,
+  entry_computation_layout={(f32[4,8]{1,0})->(f32[4,8]{0,1},f32[4,8]{0,1})}
+callee10 {
+  ROOT cc = f32[4,8]{1,0} custom-call(f32[4,8] parameter(0)),
+    custom_call_target="Pinned", operand_layout_constraints={f32[4,8]{1,0}}
+}
+async10 {
+  ROOT cc = f32[4,8]{1,0} custom-call(f32[4,8] parameter(0)),
+    custom_call_target="Pinned", operand_layout_constraints={f32[4,8]{1,0}}
+}
+ENTRY main {
+  p0 = f32[4,8]{1,0} parameter(0)
+  c0 = f32[4,8] call(p0), to_apply=callee10
+  start = ((f32[4,8]), f32[4,8], s32[]) async-start(p0), calls=async10
+  done = f32[4,8] async-done(start)
+  use_c0 = f32[4,8]{0,1} custom-call(c0), custom_call_target="Pinned",
+    operand_layout_constraints={f32[4,8]{0,1}}
+  use_done = f32[4,8]{0,1} custom-call(done), custom_call_target="Pinned",
+    operand_layout_constraints={f32[4,8]{0,1}}
+  ROOT out = (f32[4,8], f32[4,8]) tuple(use_c0, use_done)
+}
+)hlo",
+                    /*saved_cl=*/nullptr,
+                    [](CustomBackendPass* p,
+                       LayoutAssignment::LayoutConstraints* c) -> absl::Status {
+                      if (c->computation()->IsEntryComputation()) {
+                        for (const HloInstruction* inst :
+                             c->computation()->instructions()) {
+                          if (inst->name() == "c0" || inst->name() == "done") {
+                            ABSL_RETURN_IF_ERROR(
+                                p->SetBuf(inst, {0, 1}, true, true,
+                                          LayoutConstraint::kGivenPriority));
+                          }
+                        }
+                      }
+                      return absl::OkStatus();
+                    }));
+    const HloInstruction* c0 = FindInstruction(m.get(), "c0");
+    const HloInstruction* done = FindInstruction(m.get(), "done");
+    ExpectLayoutIs(c0->shape(), {1, 0});
+    ExpectLayoutIs(done->shape(), {1, 0});
+    EXPECT_EQ(FindInstruction(m.get(), "use_c0")->operand(0)->opcode(),
+              HloOpcode::kCopy);
+    EXPECT_EQ(FindInstruction(m.get(), "use_done")->operand(0)->opcode(),
+              HloOpcode::kCopy);
+  }
+}
+
+TEST_F(LayoutAssignmentTest,
+       MandatoryUpgradeResetsHintPriorityAndPropagatesOperandPriorityBoost) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> m,
+      ParseAndRun(
+          R"hlo(
+HloModule PriorityUpgradeAndOperandBoost,
+  entry_computation_layout={(f32[4,8],f32[4,8],f32[4,8],f32[4,8])->(f32[4,8],f32[4,8],f32[4,8])}
+ENTRY main {
+  p0 = f32[4,8] parameter(0)
+  p1 = f32[4,8] parameter(1)
+  p2 = f32[4,8] parameter(2)
+  p3 = f32[4,8] parameter(3)
+  buf_op = f32[4,8] negate(p0)
+  op_upgrade = f32[4,8] negate(p1)
+  op_boost = f32[4,8] add(p2, p3)
+  ROOT out = (f32[4,8], f32[4,8], f32[4,8]) tuple(buf_op, op_upgrade, op_boost)
+}
+)hlo",
+          /*saved_cl=*/nullptr,
+          [](CustomBackendPass* p,
+             LayoutAssignment::LayoutConstraints* c) -> absl::Status {
+            constexpr int64_t kBegin = LayoutConstraint::kBeginningPriority;
+            constexpr int64_t kMid = kBegin + 2;
+            constexpr int64_t kGiven = LayoutConstraint::kGivenPriority;
+            for (const HloInstruction* inst :
+                 c->computation()->instructions()) {
+              if (inst->name() == "buf_op") {
+                ABSL_RETURN_IF_ERROR(p->SetBuf(inst, {0, 1},
+                                               /*mandatory=*/false,
+                                               /*dfs=*/true, kGiven));
+                ABSL_RETURN_IF_ERROR(p->SetBuf(inst, {0, 1}, /*mandatory=*/true,
+                                               /*dfs=*/true, kBegin));
+                ABSL_RETURN_IF_ERROR(p->SetBuf(inst, {1, 0}, /*mandatory=*/true,
+                                               /*dfs=*/true, kMid));
+              } else if (inst->name() == "op_upgrade") {
+                ABSL_RETURN_IF_ERROR(p->SetOp(inst, 0, {0, 1},
+                                              /*mandatory=*/false,
+                                              /*dfs=*/true, kGiven));
+                ABSL_RETURN_IF_ERROR(p->SetOp(inst, 0, {0, 1},
+                                              /*mandatory=*/true,
+                                              /*dfs=*/true, kBegin));
+                ABSL_RETURN_IF_ERROR(p->SetOp(inst, 0, {1, 0},
+                                              /*mandatory=*/true,
+                                              /*dfs=*/true, kMid));
+              } else if (inst->name() == "p3") {
+                ABSL_RETURN_IF_ERROR(p->SetBuf(inst, {1, 0}, /*mandatory=*/true,
+                                               /*dfs=*/true, kBegin + 1));
+              } else if (inst->name() == "op_boost") {
+                ABSL_RETURN_IF_ERROR(p->SetOp(inst, 0, {0, 1},
+                                              /*mandatory=*/true,
+                                              /*dfs=*/true, kBegin));
+                ABSL_RETURN_IF_ERROR(p->SetOp(inst, 0, {0, 1},
+                                              /*mandatory=*/true,
+                                              /*dfs=*/true, kGiven));
+              }
+            }
+            return absl::OkStatus();
+          }));
+  ExpectLayoutIs(FindInstruction(m.get(), "buf_op")->shape(), {1, 0});
+  ExpectLayoutIs(FindInstruction(m.get(), "op_upgrade")->operand(0)->shape(),
+                 {1, 0});
+  const HloInstruction* op_boost = FindInstruction(m.get(), "op_boost");
+  ExpectLayoutIs(op_boost->shape(), {0, 1});
+  ExpectLayoutIs(op_boost->operand(0)->shape(), {0, 1});
+  ExpectLayoutIs(op_boost->operand(1)->shape(), {0, 1});
+}
+
+TEST_F(LayoutAssignmentTest,
+       SetInstructionLayoutSkipsNonArrayOperandsOnArrayProducers) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> m,
+      ParseAndRun(
+          R"hlo(
+HloModule ArrayProducerWithNonArrayOperand,
+  entry_computation_layout={(f32[4,8])->(f32[4,8],f32[8,8])}
+ENTRY main {
+  p0 = f32[4,8] parameter(0)
+  tok = token[] after-all()
+  dep = f32[4,8] add-dependency(p0, tok)
+  ags = (f32[4,8], f32[8,8]) all-gather-start(p0), dimensions={0},
+    replica_groups={{0,1}}
+  agd = f32[8,8] all-gather-done(ags)
+  ROOT out = (f32[4,8], f32[8,8]) tuple(dep, agd)
+}
+)hlo",
+          /*saved_cl=*/nullptr,
+          [](CustomBackendPass* p,
+             LayoutAssignment::LayoutConstraints* c) -> absl::Status {
+            for (const HloInstruction* inst :
+                 c->computation()->instructions()) {
+              if (inst->name() == "dep" || inst->name() == "agd") {
+                ABSL_RETURN_IF_ERROR(
+                    p->SetInst(inst, {0, 1}, /*mandatory=*/true,
+                               /*dfs=*/true, LayoutConstraint::kGivenPriority));
+              }
+            }
+            return absl::OkStatus();
+          }));
+  const HloInstruction* dep = FindInstruction(m.get(), "dep");
+  ExpectLayoutIs(dep->shape(), {0, 1});
+  ExpectLayoutIs(dep->operand(0)->shape(), {0, 1});
+  ExpectLayoutIs(FindInstruction(m.get(), "agd")->shape(), {0, 1});
+}
+
+TEST_F(LayoutAssignmentTest,
+       TwelveSlotShiftRegisterWhileLoopConvergesAllSlots) {
+  for (bool disable_copies : {false, true}) {
+    std::string hlo = absl::StrCat(
+        R"hlo(
+HloModule TwelveSlotShiftRegisterWhileLoop
+cond {
+  s = (f32[4,8], f32[4,8], f32[4,8], f32[4,8], f32[4,8], f32[4,8],
+       f32[4,8], f32[4,8], f32[4,8], f32[4,8], f32[4,8], f32[4,8]) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+body {
+  s = (f32[4,8], f32[4,8], f32[4,8], f32[4,8], f32[4,8], f32[4,8],
+       f32[4,8], f32[4,8], f32[4,8], f32[4,8], f32[4,8], f32[4,8]) parameter(0)
+  v0 = f32[4,8] get-tuple-element(s), index=0
+  v1 = f32[4,8] get-tuple-element(s), index=1
+  v2 = f32[4,8] get-tuple-element(s), index=2
+  v3 = f32[4,8] get-tuple-element(s), index=3
+  v4 = f32[4,8] get-tuple-element(s), index=4
+  v5 = f32[4,8] get-tuple-element(s), index=5
+  v6 = f32[4,8] get-tuple-element(s), index=6
+  v7 = f32[4,8] get-tuple-element(s), index=7
+  v8 = f32[4,8] get-tuple-element(s), index=8
+  v9 = f32[4,8] get-tuple-element(s), index=9
+  v10 = f32[4,8] get-tuple-element(s), index=10
+  v11 = f32[4,8] get-tuple-element(s), index=11
+  nv11 = f32[4,8]{0,1} custom-call(f32[4,8] add(v0, v11)),
+    custom_call_target="Pinned", operand_layout_constraints={f32[4,8]{0,1}}
+  ROOT next = (f32[4,8], f32[4,8], f32[4,8], f32[4,8], f32[4,8], f32[4,8],
+               f32[4,8], f32[4,8], f32[4,8], f32[4,8], f32[4,8], f32[4,8])
+    tuple(v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, nv11)
+}
+ENTRY main {
+  init = (f32[4,8]{1,0}, f32[4,8]{1,0}, f32[4,8]{1,0}, f32[4,8]{1,0},
+          f32[4,8]{1,0}, f32[4,8]{1,0}, f32[4,8]{1,0}, f32[4,8]{1,0},
+          f32[4,8]{1,0}, f32[4,8]{1,0}, f32[4,8]{1,0}, f32[4,8]{1,0})
+    parameter(0)
+  loop = (f32[4,8], f32[4,8], f32[4,8], f32[4,8], f32[4,8], f32[4,8],
+          f32[4,8], f32[4,8], f32[4,8], f32[4,8], f32[4,8], f32[4,8])
+    while(init), condition=cond, body=body)hlo",
+        disable_copies
+            ? ", frontend_attributes={xla_disable_while_loop_copies=\"true\"}"
+            : "",
+        "\n  ROOT out = f32[4,8]{1,0} get-tuple-element(loop), index=0\n}\n");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> m,
+                         ParseAndRun(hlo));
+    HloComputation* body = m->GetComputationWithName("body");
+    HloComputation* cond = m->GetComputationWithName("cond");
+    for (const HloInstruction* inst :
+         {body->parameter_instruction(0), body->root_instruction(),
+          cond->parameter_instruction(0)}) {
+      for (int64_t i = 0; i < 12; ++i) {
+        ExpectLayoutIs(ShapeUtil::GetSubshape(inst->shape(), {i}), {0, 1});
+      }
+    }
+    if (disable_copies) {
+      for (const HloInstruction* inst : body->instructions()) {
+        EXPECT_NE(inst->opcode(), HloOpcode::kCopy);
+      }
+    }
+  }
+}
+
+TEST_F(LayoutAssignmentTest,
+       CopyDisabledWhileRootPinningPreservesForwardedParameterLeaves) {
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> m,
+                         ParseAndRun(R"hlo(
+HloModule CopyDisabledWhileForwardedParamAndElementwiseSwap,
+  entry_computation_layout={((f32[4,4]{0,1},f32[4,4]{1,0}))->(f32[4,4],f32[4,4])}
+cond {
+  s = (f32[4,4], f32[4,4]) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+body {
+  s = (f32[4,4], f32[4,4]) parameter(0)
+  v0 = f32[4,4] get-tuple-element(s), index=0
+  v1 = f32[4,4] get-tuple-element(s), index=1
+  v2 = f32[4,4] negate(v0)
+  ROOT next = (f32[4,4], f32[4,4]) tuple(v1, v2)
+}
+ENTRY main {
+  init = (f32[4,4]{0,1}, f32[4,4]{1,0}) parameter(0)
+  ROOT loop = (f32[4,4], f32[4,4]) while(init), condition=cond, body=body,
+    frontend_attributes={xla_disable_while_loop_copies="true"}
+}
+)hlo"));
+    HloComputation* body = m->GetComputationWithName("body");
+    EXPECT_EQ(body->root_instruction()->opcode(), HloOpcode::kTuple);
+    for (const HloInstruction* inst : body->instructions()) {
+      EXPECT_NE(inst->opcode(), HloOpcode::kCopy);
+    }
+    ExpectTupleLayoutIs(body->parameter_instruction(0)->shape(),
+                        {{0, 1}, {0, 1}});
+    ExpectTupleLayoutIs(body->root_instruction()->shape(), {{0, 1}, {0, 1}});
+  }
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> m,
+                         ParseAndRun(R"hlo(
+HloModule CopyDisabledWhilePureParameterSwap,
+  entry_computation_layout={((f32[4,4]{0,1},f32[4,4]{1,0}))->(f32[4,4],f32[4,4])}
+cond {
+  s = (f32[4,4], f32[4,4]) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+body {
+  s = (f32[4,4], f32[4,4]) parameter(0)
+  v0 = f32[4,4] get-tuple-element(s), index=0
+  v1 = f32[4,4] get-tuple-element(s), index=1
+  ROOT next = (f32[4,4], f32[4,4]) tuple(v1, v0)
+}
+ENTRY main {
+  init = (f32[4,4]{0,1}, f32[4,4]{1,0}) parameter(0)
+  ROOT loop = (f32[4,4], f32[4,4]) while(init), condition=cond, body=body,
+    frontend_attributes={xla_disable_while_loop_copies="true"}
+}
+)hlo"));
+    HloComputation* body = m->GetComputationWithName("body");
+    EXPECT_EQ(body->root_instruction()->opcode(), HloOpcode::kTuple);
+    for (const HloInstruction* inst : body->instructions()) {
+      EXPECT_NE(inst->opcode(), HloOpcode::kCopy);
+    }
+    EXPECT_EQ(body->parameter_instruction(0)->shape(),
+              body->root_instruction()->shape());
+  }
+}
+
+TEST_F(LayoutAssignmentTest,
+       CopyDisabledWhileLoopInvariantConditionConflictAndNestedCallees) {
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> m,
+                         ParseAndRun(R"hlo(
+HloModule CopyDisabledWhileConditionConsumer,
+  entry_computation_layout={(f32[4,8]{1,0},f32[4,8]{1,0})->f32[4,8]{1,0}}
+cond {
+  s = (s32[], f32[4,8], f32[4,8]) parameter(0)
+  i = s32[] get-tuple-element(s), index=0
+  u = f32[4,8] get-tuple-element(s), index=2
+  cc = s32[] custom-call(u), custom_call_target="CondUse",
+    operand_layout_constraints={f32[4,8]{0,1}}
+  ROOT cmp = pred[] compare(i, cc), direction=LT
+}
+body {
+  s = (s32[], f32[4,8], f32[4,8]) parameter(0)
+  i = s32[] get-tuple-element(s), index=0
+  acc = f32[4,8] get-tuple-element(s), index=1
+  u = f32[4,8] get-tuple-element(s), index=2
+  next_i = s32[] add(i, s32[] constant(1))
+  next_acc = f32[4,8] add(acc, acc)
+  ROOT next = (s32[], f32[4,8], f32[4,8]) tuple(next_i, next_acc, u)
+}
+ENTRY main {
+  p_acc = f32[4,8]{1,0} parameter(0)
+  p_u = f32[4,8]{1,0} parameter(1)
+  init = (s32[], f32[4,8], f32[4,8]) tuple(s32[] constant(0), p_acc, p_u)
+  loop = (s32[], f32[4,8], f32[4,8]) while(init), condition=cond, body=body,
+    frontend_attributes={xla_disable_while_loop_copies="true"}
+  ROOT out = f32[4,8]{1,0} get-tuple-element(loop), index=1
+}
+)hlo"));
+    const HloInstruction* loop = FindInstruction(m.get(), "loop");
+    ExpectLayoutIs(ShapeUtil::GetSubshape(loop->shape(), {2}), {0, 1});
+    ExpectLayoutIs(
+        ShapeUtil::GetSubshape(
+            loop->while_condition()->parameter_instruction(0)->shape(), {2}),
+        {0, 1});
+    for (const HloInstruction* inst : loop->while_condition()->instructions()) {
+      EXPECT_NE(inst->opcode(), HloOpcode::kCopy);
+    }
+    for (const HloInstruction* inst : loop->while_body()->instructions()) {
+      EXPECT_NE(inst->opcode(), HloOpcode::kCopy);
+    }
+    EXPECT_EQ(loop->operand(0)->operand(2)->opcode(), HloOpcode::kCopy);
+  }
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> m,
+                         ParseAndRun(R"hlo(
+HloModule CopyDisabledWhileConflictingBodyConsumers,
+  entry_computation_layout={(f32[4,8]{1,0},f32[4,8]{1,0})->f32[4,8]{1,0}}
+cond {
+  s = (s32[], f32[4,8], f32[4,8]) parameter(0)
+  i = s32[] get-tuple-element(s), index=0
+  ROOT cmp = pred[] compare(i, s32[] constant(4)), direction=LT
+}
+body {
+  s = (s32[], f32[4,8], f32[4,8]) parameter(0)
+  i = s32[] get-tuple-element(s), index=0
+  acc = f32[4,8] get-tuple-element(s), index=1
+  u = f32[4,8] get-tuple-element(s), index=2
+  use01 = f32[4,8]{1,0} custom-call(u), custom_call_target="Use01",
+    operand_layout_constraints={f32[4,8]{0,1}}
+  use10 = f32[4,8]{1,0} custom-call(u), custom_call_target="Use10",
+    operand_layout_constraints={f32[4,8]{1,0}}
+  sum = f32[4,8] add(use01, use10)
+  next_i = s32[] add(i, s32[] constant(1))
+  next_acc = f32[4,8] add(acc, sum)
+  ROOT next = (s32[], f32[4,8], f32[4,8]) tuple(next_i, next_acc, u)
+}
+ENTRY main {
+  p_acc = f32[4,8]{1,0} parameter(0)
+  p_u = f32[4,8]{1,0} parameter(1)
+  init = (s32[], f32[4,8], f32[4,8]) tuple(s32[] constant(0), p_acc, p_u)
+  loop = (s32[], f32[4,8], f32[4,8]) while(init), condition=cond, body=body,
+    frontend_attributes={xla_disable_while_loop_copies="true"}
+  ROOT out = f32[4,8]{1,0} get-tuple-element(loop), index=1
+}
+)hlo"));
+    const HloInstruction* loop = FindInstruction(m.get(), "loop");
+    ExpectLayoutIs(ShapeUtil::GetSubshape(loop->shape(), {2}), {1, 0});
+    EXPECT_NE(loop->operand(0)->opcode(), HloOpcode::kCopy);
+    EXPECT_NE(loop->operand(0)->operand(2)->opcode(), HloOpcode::kCopy);
+    EXPECT_EQ(absl::c_count_if(loop->while_body()->instructions(),
+                               [](const HloInstruction* inst) {
+                                 return inst->opcode() == HloOpcode::kCopy;
+                               }),
+              1);
+  }
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> m,
+                         ParseAndRun(R"hlo(
+HloModule CopyDisabledWhileNestedCallAndConditional,
+  entry_computation_layout={((f32[4,8]{1,0},f32[4,8]{1,0},f32[4,8]{1,0}))->f32[4,8]{1,0}}
+nested_callee {
+  p = f32[4,8] parameter(0)
+  ROOT neg = f32[4,8] negate(p)
+}
+then_branch {
+  p = f32[4,8] parameter(0)
+  ROOT neg = f32[4,8] negate(p)
+}
+else_branch {
+  p = f32[4,8] parameter(0)
+  ROOT abs = f32[4,8] abs(p)
+}
+cond {
+  s = (f32[4,8], f32[4,8], f32[4,8]) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+body {
+  s = (f32[4,8], f32[4,8], f32[4,8]) parameter(0)
+  v0 = f32[4,8] get-tuple-element(s), index=0
+  v1 = f32[4,8] get-tuple-element(s), index=1
+  v2 = f32[4,8] get-tuple-element(s), index=2
+  called = f32[4,8] call(v1), to_apply=nested_callee
+  after_call = f32[4,8] negate(called)
+  branched = f32[4,8] conditional(pred[] constant(true), v2, v2),
+    true_computation=then_branch, false_computation=else_branch
+  after_branch = f32[4,8] negate(branched)
+  nv2 = f32[4,8]{0,1} custom-call(f32[4,8] add(v0, v2)),
+    custom_call_target="Pinned", operand_layout_constraints={f32[4,8]{0,1}}
+  ROOT next = (f32[4,8], f32[4,8], f32[4,8]) tuple(after_call, after_branch, nv2)
+}
+ENTRY main {
+  init = (f32[4,8]{1,0}, f32[4,8]{1,0}, f32[4,8]{1,0}) parameter(0)
+  loop = (f32[4,8], f32[4,8], f32[4,8]) while(init), condition=cond, body=body,
+    frontend_attributes={xla_disable_while_loop_copies="true"}
+  ROOT out = f32[4,8]{1,0} get-tuple-element(loop), index=0
+}
+)hlo"));
+    for (absl::string_view comp_name :
+         {"body", "cond", "nested_callee", "then_branch", "else_branch"}) {
+      HloComputation* comp = m->GetComputationWithName(comp_name);
+      ASSERT_NE(comp, nullptr);
+      for (const HloInstruction* inst : comp->instructions()) {
+        EXPECT_NE(inst->opcode(), HloOpcode::kCopy) << comp_name;
+      }
+    }
+    HloComputation* body = m->GetComputationWithName("body");
+    ExpectTupleLayoutIs(body->parameter_instruction(0)->shape(),
+                        {{0, 1}, {0, 1}, {0, 1}});
+    ExpectTupleLayoutIs(body->root_instruction()->shape(),
+                        {{0, 1}, {0, 1}, {0, 1}});
+  }
+}
+
+TEST_F(LayoutAssignmentTest,
+       LateBoundAsyncUpdatePropagatesIntoUnconstrainedCalleeAndAcrossCopy) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> m, ParseAndRun(R"hlo(
+HloModule LateBoundAsyncUpdateUnconstrainedCalleeAndCopy,
+  entry_computation_layout={(f32[4]{0},f32[4,8]{0,1})->f32[4,8]{1,0}}
+par_comp {
+  p0 = f32[4] parameter(0)
+  p1 = f32[4,8] parameter(1)
+  ROOT neg = f32[4,8] negate(p1)
+}, execution_thread="parallel"
+ENTRY main {
+  s_par = ((f32[4]), (), s32[]) call-start(f32[4]{0} parameter(0)),
+    async_execution_thread="parallel", to_apply=par_comp
+  update = ((f32[4], f32[4,8]), f32[4,8], ()) call-update(
+    s_par, f32[4,8]{0,1} parameter(1)), async_execution_thread="parallel"
+  copied = ((f32[4], f32[4,8]), f32[4,8], ()) copy(update)
+  ROOT d_par = f32[4,8] call-done(copied), async_execution_thread="parallel"
+}
+)hlo"));
+  HloComputation* par_comp = m->GetComputationWithName("par_comp");
+  ExpectLayoutIs(par_comp->parameter_instruction(1)->shape(), {0, 1});
+  ExpectLayoutIs(par_comp->root_instruction()->shape(), {0, 1});
+  const HloInstruction* update = FindInstruction(m.get(), "update");
+  ExpectLayoutIs(ShapeUtil::GetSubshape(update->shape(), {0, 1}), {0, 1});
+  ExpectLayoutIs(ShapeUtil::GetSubshape(update->shape(), {1}), {1, 0});
+  ExpectLayoutIs(FindInstruction(m.get(), "d_par")->shape(), {1, 0});
+}
+
+TEST_F(LayoutAssignmentTest,
+       InputOutputAliasingPropagatesConflictingHintsAndResolvedElementwise) {
+  {
+    ComputationLayout cl(ProgramShape{});
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> m,
+                         ParseAndRun(R"hlo(
+HloModule ConflictingNonMandatoryInputOutputAlias,
+  input_output_alias={ {}: (0, {}, may-alias) },
+  entry_computation_layout={(f32[4,8])->f32[4,8]}
+ENTRY main {
+  p0 = f32[4,8] parameter(0)
+  n0 = f32[4,8] negate(p0)
+  t_p0 = f32[8,4] transpose(p0), dimensions={1,0}
+  use_p0 = f32[1]{0} custom-call(t_p0), custom_call_target="HintParam",
+    operand_layout_constraints={f32[8,4]{1,0}}, custom_call_has_side_effect=true
+  use_n0 = s32[] custom-call(n0), custom_call_target="Sink",
+    custom_call_has_side_effect=true
+  ROOT prod = f32[4,8] custom-call(), custom_call_target="UnconstrainedRoot"
+  use_prod = f32[1]{0} custom-call(prod), custom_call_target="HintRoot",
+    operand_layout_constraints={f32[4,8]{1,0}}, custom_call_has_side_effect=true
+}
+)hlo",
+                                     &cl));
+    ExpectLayoutIs(cl.parameter_shape(0), {1, 0});
+    ExpectLayoutIs(cl.result_shape(), {1, 0});
+    ExpectLayoutIs(FindInstruction(m.get(), "p0")->shape(), {1, 0});
+    ExpectLayoutIs(FindInstruction(m.get(), "n0")->shape(), {1, 0});
+    EXPECT_EQ(FindInstruction(m.get(), "n0")->operand(0)->opcode(),
+              HloOpcode::kParameter);
+  }
+  {
+    ComputationLayout cl(ProgramShape{});
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> m,
+                         ParseAndRun(R"hlo(
+HloModule ResolveUnconstrainedElementwiseInputOutputAlias,
+  input_output_alias={ {}: (0, {}, may-alias) },
+  entry_computation_layout={(f32[4,8],f32[8,4])->f32[4,8]}
+ENTRY main {
+  p0 = f32[4,8] parameter(0)
+  p1 = f32[8,4] parameter(1)
+  n1 = f32[4,8] negate(p0)
+  n2 = f32[4,8] negate(n1)
+  sink = s32[] custom-call(n2), custom_call_target="Sink",
+    custom_call_has_side_effect=true
+  ROOT tr = f32[4,8] transpose(p1), dimensions={1,0}
+}
+)hlo",
+                                     &cl));
+    ExpectLayoutIs(cl.parameter_shape(0), {0, 1});
+    ExpectLayoutIs(cl.result_shape(), {0, 1});
+    ExpectLayoutIs(FindInstruction(m.get(), "p0")->shape(), {0, 1});
+    ExpectLayoutIs(FindInstruction(m.get(), "n1")->shape(), {0, 1});
+    ExpectLayoutIs(FindInstruction(m.get(), "n2")->shape(), {0, 1});
+    ExpectLayoutIs(FindInstruction(m.get(), "tr")->shape(), {0, 1});
+    EXPECT_EQ(FindInstruction(m.get(), HloOpcode::kCopy), nullptr);
+  }
+  {
+    ComputationLayout cl(ProgramShape{});
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<VerifiedHloModule> m,
+        ParseAndRun(
+            R"hlo(
+HloModule ResolveForcedParamUpdatesElementwiseRoot,
+  input_output_alias={ {}: (0, {}, may-alias) },
+  entry_computation_layout={(f32[4,8]{0,1},f32[4,8])->f32[4,8]}
+ENTRY main {
+  p0 = f32[4,8] parameter(0)
+  p1 = f32[4,8] parameter(1)
+  sink = s32[] custom-call(p0), custom_call_target="Sink",
+    custom_call_has_side_effect=true
+  n1 = f32[4,8] negate(p1)
+  ROOT out = f32[4,8] negate(n1)
+}
+)hlo",
+            &cl,
+            [](CustomBackendPass* p,
+               LayoutAssignment::LayoutConstraints* c) -> absl::Status {
+              for (const HloInstruction* inst :
+                   c->computation()->instructions()) {
+                if (inst->name() == "p1") {
+                  ABSL_RETURN_IF_ERROR(p->SetBuf(
+                      inst, {1, 0}, /*mandatory=*/false,
+                      /*dfs=*/true, LayoutConstraint::kGivenPriority));
+                }
+              }
+              return absl::OkStatus();
+            }));
+    ExpectLayoutIs(cl.parameter_shape(0), {0, 1});
+    ExpectLayoutIs(cl.result_shape(), {0, 1});
+    ExpectLayoutIs(m->entry_computation()->root_instruction()->shape(), {0, 1});
+    EXPECT_EQ(m->entry_computation()->root_instruction()->opcode(),
+              HloOpcode::kNegate);
+    EXPECT_EQ(FindInstruction(m.get(), HloOpcode::kCopy), nullptr);
+  }
+}
+
+TEST_F(LayoutAssignmentTest, ReproducesResolveAliasArrayWhileOperandOverride) {
+  auto verify_layouts = [](HloModule* module) {
+    HloVerifier verifier(/*layout_sensitive=*/true,
+                         /*allow_mixed_precision=*/false,
+                         LayoutAssignment::InstructionCanChangeLayout);
+    EXPECT_THAT(verifier.Run(module), absl_testing::IsOk());
+  };
+
+  // Array while user of an aliased entry parameter overridden during
+  // ResolveInputOutputAliasing must keep its body layout via an operand copy.
+  {
+    ComputationLayout cl(ProgramShape{});
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> m, ParseAndRun(
+                                                                   R"hlo(
+HloModule ResolveAliasArrayWhileOperand,
+  input_output_alias={ {}: (0, {}, may-alias) },
+  entry_computation_layout={(f32[4,8],f32[4,8])->f32[4,8]}
+
+cond1 {
+  p = f32[4,8] parameter(0)
+  ROOT c = pred[] constant(false)
+}
+
+body1 {
+  p = f32[4,8] parameter(0)
+  ROOT cc = f32[4,8]{0,1} custom-call(p), custom_call_target="Body1",
+    operand_layout_constraints={f32[4,8]{0,1}}
+}
+
+cond2 {
+  p = f32[4,8] parameter(0)
+  ROOT c = pred[] constant(false)
+}
+
+body2 {
+  p = f32[4,8] parameter(0)
+  ROOT cc = f32[4,8]{1,0} custom-call(p), custom_call_target="Body2",
+    operand_layout_constraints={f32[4,8]{1,0}}
+}
+
+ENTRY main {
+  p0 = f32[4,8] parameter(0)
+  p1 = f32[4,8] parameter(1)
+  n0 = f32[4,8] negate(p0)
+  sink0 = f32[4,8]{1,0} custom-call(n0), custom_call_target="Sink0",
+    operand_layout_constraints={f32[4,8]{1,0}}, custom_call_has_side_effect=true
+  w1 = f32[4,8] while(p0), condition=cond1, body=body1
+  sink1 = s32[] custom-call(w1), custom_call_target="Sink1",
+    custom_call_has_side_effect=true
+  ROOT w2 = f32[4,8] while(p1), condition=cond2, body=body2
+}
+)hlo",
+                                                                   &cl));
+    verify_layouts(m.get());
+    ExpectLayoutIs(cl.parameter_shape(0), {1, 0});
+    ExpectLayoutIs(cl.result_shape(), {1, 0});
+    ExpectLayoutIs(FindInstruction(m.get(), "p0")->shape(), {1, 0});
+    ExpectLayoutIs(FindInstruction(m.get(), "w2")->shape(), {1, 0});
+    const HloInstruction* w1 = FindInstruction(m.get(), "w1");
+    EXPECT_EQ(w1->operand(0)->opcode(), HloOpcode::kCopy);
+    ExpectLayoutIs(w1->operand(0)->shape(), {0, 1});
+    ExpectLayoutIs(w1->shape(), {0, 1});
+    ExpectLayoutIs(w1->while_body()->parameter_instruction(0)->shape(), {0, 1});
+    ExpectLayoutIs(w1->while_body()->root_instruction()->shape(), {0, 1});
+    ExpectLayoutIs(w1->while_condition()->parameter_instruction(0)->shape(),
+                   {0, 1});
+  }
+
+  // Paired async collectives and rank changing bitcast-convert users of an
+  // overridden aliased entry parameter must keep valid operand/output layouts.
+  {
+    ComputationLayout cl(ProgramShape{});
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> m, ParseAndRun(
+                                                                   R"hlo(
+HloModule ResolveAliasAsyncCollectiveAndBitcastConvert,
+  input_output_alias={ {}: (0, {}, may-alias) },
+  entry_computation_layout={(f32[4,8],f32[4,8],f32[4,8]{0,1})->f32[4,8]}
+
+sum {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT s = f32[] add(a, b)
+}
+
+cond2 {
+  p = f32[4,8] parameter(0)
+  ROOT c = pred[] constant(false)
+}
+
+body2 {
+  p = f32[4,8] parameter(0)
+  ROOT cc = f32[4,8]{1,0} custom-call(p), custom_call_target="Body2",
+    operand_layout_constraints={f32[4,8]{1,0}}
+}
+
+ENTRY main {
+  p0 = f32[4,8] parameter(0)
+  p1 = f32[4,8] parameter(1)
+  p2 = f32[4,8] parameter(2)
+  ars = (f32[4,8], f32[4,8]) all-reduce-start(p0, p2), to_apply=sum,
+    replica_groups={{0}}
+  ard = (f32[4,8], f32[4,8]) all-reduce-done(ars)
+  g0 = f32[4,8] get-tuple-element(ard), index=0
+  sink_ar = f32[4,8]{0,1} custom-call(g0), custom_call_target="SinkAr",
+    operand_layout_constraints={f32[4,8]{0,1}}, custom_call_has_side_effect=true
+  bc = s8[4,8,4] bitcast-convert(p0)
+  sink_bc = s8[4,8,4]{2,0,1} custom-call(bc), custom_call_target="SinkBc",
+    operand_layout_constraints={s8[4,8,4]{2,0,1}},
+    custom_call_has_side_effect=true
+  ROOT w2 = f32[4,8] while(p1), condition=cond2, body=body2
+}
+)hlo",
+                                                                   &cl));
+    verify_layouts(m.get());
+    ExpectLayoutIs(cl.parameter_shape(0), {1, 0});
+    ExpectLayoutIs(cl.result_shape(), {1, 0});
+    const HloInstruction* ars = FindInstruction(m.get(), "ars");
+    const HloInstruction* ard = FindInstruction(m.get(), "ard");
+    EXPECT_EQ(ard->operand(0), ars);
+    ExpectLayoutIs(ars->operand(0)->shape(), {0, 1});
+    ExpectTupleLayoutIs(ars->shape(), {{0, 1}, {0, 1}});
+    ExpectTupleLayoutIs(ard->shape(), {{0, 1}, {0, 1}});
+    const HloInstruction* bc = FindInstruction(m.get(), "bc");
+    ExpectLayoutIs(bc->operand(0)->shape(), {0, 1});
+    ExpectLayoutIs(bc->shape(), {2, 0, 1});
+  }
+
+  // Nested call and array while inside a copy disabled outer while must never
+  // desynchronize the inner while operand from its body parameter.
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> m,
+                         ParseAndRun(R"hlo(
+HloModule CopyDisabledWhileNestedCallAndArrayWhile,
+  entry_computation_layout={(f32[4,8]{0,1})->f32[4,8]}
+
+callee {
+  p = f32[4,8] parameter(0)
+  ROOT n = f32[4,8] negate(p)
+}
+
+inner_cond {
+  p = f32[4,8] parameter(0)
+  ROOT c = pred[] constant(false)
+}
+
+inner_body {
+  p = f32[4,8] parameter(0)
+  ROOT cc = f32[4,8]{0,1} custom-call(p), custom_call_target="InnerBody",
+    operand_layout_constraints={f32[4,8]{0,1}}
+}
+
+outer_cond {
+  p = f32[4,8] parameter(0)
+  ROOT c = pred[] constant(false)
+}
+
+outer_body {
+  p = f32[4,8] parameter(0)
+  called = f32[4,8] call(p), to_apply=callee
+  iw = f32[4,8] while(called), condition=inner_cond, body=inner_body
+  sink = s32[] custom-call(iw), custom_call_target="Sink",
+    custom_call_has_side_effect=true
+  ROOT out = f32[4,8]{1,0} custom-call(called), custom_call_target="OuterRoot",
+    operand_layout_constraints={f32[4,8]{1,0}}
+}
+
+ENTRY main {
+  p0 = f32[4,8] parameter(0)
+  ROOT ow = f32[4,8] while(p0), condition=outer_cond, body=outer_body,
+    backend_config={"disable_layout_assignment_copies":"true"}
+}
+)hlo"));
+    verify_layouts(m.get());
+    const HloInstruction* iw = FindInstruction(m.get(), "iw");
+    EXPECT_TRUE(Layout::Equal().MinorToMajorOnly()(
+        iw->operand(0)->shape().layout(),
+        iw->while_body()->parameter_instruction(0)->shape().layout()));
+    EXPECT_TRUE(Layout::Equal().MinorToMajorOnly()(
+        iw->shape().layout(),
+        iw->while_body()->root_instruction()->shape().layout()));
+  }
+}
+
+TEST_F(LayoutAssignmentTest,
+       ResolveAliasPreservesAtomicLayoutsWithConflictingMandatorySiblings) {
+  ComputationLayout cl(ProgramShape{});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> m,
+      ParseAndRun(
+          R"hlo(
+HloModule ResolveAliasConflictingMandatorySiblings,
+  input_output_alias={ {}: (0, {}, may-alias) },
+  entry_computation_layout={(f32[4,8],f32[4,8],f32[4,8])->f32[4,8]}
+
+lt {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  c = f32[] parameter(2)
+  d = f32[] parameter(3)
+  ROOT cmp = pred[] compare(a, b), direction=LT
+}
+
+sum {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT s = f32[] add(a, b)
+}
+
+cond2 {
+  p = f32[4,8] parameter(0)
+  ROOT c = pred[] constant(false)
+}
+
+body2 {
+  p = f32[4,8] parameter(0)
+  ROOT cc = f32[4,8]{1,0} custom-call(p), custom_call_target="Body2",
+    operand_layout_constraints={f32[4,8]{1,0}}
+}
+
+ENTRY main {
+  p0 = f32[4,8] parameter(0)
+  p1 = f32[4,8] parameter(1)
+  p2 = f32[4,8] parameter(2)
+  q = f32[4,8] copy(p2)
+  add_op = f32[4,8] add(p0, q)
+  sort_op = (f32[4,8], f32[4,8]) sort(p0, q), dimensions={1}, to_apply=lt
+  topk_free = (f32[4,2], s32[4,2]) topk(p0), k=2, largest=true
+  ar_op = (f32[4,8], f32[4,8]) all-reduce(p0, q), to_apply=sum,
+    replica_groups={{0}}
+  sink = s32[] custom-call(add_op, sort_op, topk_free, ar_op),
+    custom_call_target="Sink", custom_call_has_side_effect=true
+  ROOT w2 = f32[4,8] while(p1), condition=cond2, body=body2
+}
+)hlo",
+          &cl,
+          [](CustomBackendPass* p,
+             LayoutAssignment::LayoutConstraints* c) -> absl::Status {
+            if (!c->computation()->IsEntryComputation()) {
+              return absl::OkStatus();
+            }
+            constexpr int64_t kHighPriority = 20;
+            for (const HloInstruction* inst :
+                 c->computation()->instructions()) {
+              if (inst->name() == "p0") {
+                ABSL_RETURN_IF_ERROR(
+                    p->SetBuf(inst, {0, 1}, /*mandatory=*/true,
+                              /*dfs=*/true, LayoutConstraint::kGivenPriority));
+              } else if (inst->name() == "add_op" ||
+                         inst->name() == "sort_op" || inst->name() == "ar_op") {
+                ABSL_RETURN_IF_ERROR(p->SetOp(inst, 1, {0, 1},
+                                              /*mandatory=*/true,
+                                              /*dfs=*/true, kHighPriority));
+              } else if (inst->name() == "topk_free") {
+                ABSL_RETURN_IF_ERROR(p->SetBuf(inst, {0, 1}, /*mandatory=*/true,
+                                               /*dfs=*/false, kHighPriority,
+                                               {1}));
+              }
+            }
+            return absl::OkStatus();
+          }));
+  HloVerifier verifier(/*layout_sensitive=*/true,
+                       /*allow_mixed_precision=*/false,
+                       LayoutAssignment::InstructionCanChangeLayout);
+  EXPECT_THAT(verifier.Run(m.get()), absl_testing::IsOk());
+  ExpectLayoutIs(cl.parameter_shape(0), {1, 0});
+  ExpectLayoutIs(cl.result_shape(), {1, 0});
+
+  const HloInstruction* add_op = FindInstruction(m.get(), "add_op");
+  ExpectLayoutIs(add_op->shape(), {0, 1});
+  ExpectLayoutIs(add_op->operand(0)->shape(), {0, 1});
+  ExpectLayoutIs(add_op->operand(1)->shape(), {0, 1});
+
+  const HloInstruction* sort_op = FindInstruction(m.get(), "sort_op");
+  ExpectTupleLayoutIs(sort_op->shape(), {{0, 1}, {0, 1}});
+  ExpectLayoutIs(sort_op->operand(0)->shape(), {0, 1});
+  ExpectLayoutIs(sort_op->operand(1)->shape(), {0, 1});
+
+  // Unary tuple user bumps priority past all tuple output buffers and updates
+  // its operand and both outputs atomically.
+  const HloInstruction* topk_free = FindInstruction(m.get(), "topk_free");
+  ExpectTupleLayoutIs(topk_free->shape(), {{1, 0}, {1, 0}});
+  ExpectLayoutIs(topk_free->operand(0)->shape(), {1, 0});
+
+  // Paired variadic collectives constrain each (operand, output) slot
+  // independently, so slot 0 follows the {1,0} alias while slot 1 stays {0,1}.
+  const HloInstruction* ar_op = FindInstruction(m.get(), "ar_op");
+  ExpectTupleLayoutIs(ar_op->shape(), {{1, 0}, {0, 1}});
+  ExpectLayoutIs(ar_op->operand(0)->shape(), {1, 0});
+  ExpectLayoutIs(ar_op->operand(1)->shape(), {0, 1});
+}
+
+TEST_F(LayoutAssignmentTest,
+       CopyDisabledWhileDoesNotOverrideSmallerConcatenateOperand) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule CopyDisabledWhileConcatenateOverride,
+  entry_computation_layout={(f32[2,8]{0,1},f32[6,8]{0,1})->(f32[2,8],f32[6,8])}
+
+callee {
+  p = f32[2,8] parameter(0)
+  ROOT n = f32[2,8] negate(p)
+}
+
+outer_cond {
+  p = (f32[2,8], f32[6,8]) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+
+outer_body {
+  p = (f32[2,8], f32[6,8]) parameter(0)
+  g0 = f32[2,8] get-tuple-element(p), index=0
+  g1 = f32[6,8] get-tuple-element(p), index=1
+  called = f32[2,8] call(g0), to_apply=callee
+  cat = f32[8,8] concatenate(called, g1), dimensions={0}
+  sink = f32[8,8]{0,1} custom-call(cat), custom_call_target="Sink",
+    operand_layout_constraints={f32[8,8]{0,1}},
+    custom_call_has_side_effect=true
+  out0 = f32[2,8]{1,0} custom-call(), custom_call_target="Out0",
+    operand_layout_constraints={}
+  ROOT res = (f32[2,8], f32[6,8]) tuple(out0, g1)
+}
+
+ENTRY main {
+  p0 = f32[2,8] parameter(0)
+  p1 = f32[6,8] parameter(1)
+  init = (f32[2,8], f32[6,8]) tuple(p0, p1)
+  ROOT ow = (f32[2,8], f32[6,8]) while(init), condition=outer_cond,
+    body=outer_body,
+    backend_config={"disable_layout_assignment_copies":"true"}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> m, ParseAndRun(kHlo));
+  HloVerifier verifier(/*layout_sensitive=*/true,
+                       /*allow_mixed_precision=*/false,
+                       LayoutAssignment::InstructionCanChangeLayout);
+  EXPECT_THAT(verifier.Run(m.get()), absl_testing::IsOk());
+  const HloInstruction* cat = FindInstruction(m.get(), "cat");
+  ASSERT_NE(cat, nullptr);
+  ExpectLayoutIs(cat->shape(), {0, 1});
+  EXPECT_EQ(cat->operand(0)->opcode(), HloOpcode::kCopy);
+  ExpectLayoutIs(cat->operand(0)->shape(), {0, 1});
+  ExpectLayoutIs(cat->operand(0)->operand(0)->shape(), {1, 0});
+  ExpectLayoutIs(cat->operand(1)->shape(), {0, 1});
 }
 
 }  // namespace

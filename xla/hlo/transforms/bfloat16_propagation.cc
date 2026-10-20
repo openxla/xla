@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/hlo/transforms/bfloat16_propagation.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -858,10 +859,14 @@ void BFloat16Propagation::BuildF32ConstraintGraph(HloModule* module) {
 }
 
 void BFloat16Propagation::AddPushableParams(
-    HloComputation* callee, absl::Span<HloInstruction* const> operands) {
-  CHECK_EQ(operands.size(), callee->num_parameters());
-  for (int64_t i = 0; i < operands.size(); ++i) {
-    HloInstruction* parameter = callee->parameter_instruction(i);
+    HloComputation* callee, absl::Span<HloInstruction* const> operands,
+    int64_t first_parameter_index) {
+  const int64_t count = std::min<int64_t>(
+      operands.size(),
+      std::max<int64_t>(0, callee->num_parameters() - first_parameter_index));
+  for (int64_t i = 0; i < count; ++i) {
+    HloInstruction* parameter =
+        callee->parameter_instruction(first_parameter_index + i);
     push_params_[operands[i]].push_back(parameter);
     ShapeUtil::ForEachSubshape(
         parameter->shape(),
@@ -901,7 +906,8 @@ void BFloat16Propagation::BuildCallBoundaryPushIndex(
       HloDataflowPropagation::ForEachCallBoundary(
           hlo,
           [&](const HloCallBoundary& boundary) {
-            AddPushableParams(boundary.callee, boundary.caller_operands);
+            AddPushableParams(boundary.callee, boundary.caller_operands,
+                              boundary.first_parameter_index);
             if (boundary.root_feeds_callsite) {
               AddPushableRoot(hlo, boundary.callee);
             }
