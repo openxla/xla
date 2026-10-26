@@ -20,6 +20,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -31,12 +32,15 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/gpu_pipeline.h"
 #include "xla/backends/gpu/hlo/transforms/algebraic_simplifier.h"
+#include "xla/backends/gpu/hlo/transforms/config_assigner_pass.h"
 #include "xla/backends/gpu/hlo/transforms/conv_padding_legalization.h"
 #include "xla/backends/gpu/hlo/transforms/conv_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_fused_conv_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/triangular_solve_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/triton_conv_eligibility.h"
 #include "xla/backends/gpu/target_lowering/amdgpu_backend.h"
 #include "xla/backends/gpu/target_lowering/target_constants.h"
+#include "xla/core/autotuner/backends.pb.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -112,6 +116,13 @@ absl::Status AMDGPUCompiler::OptimizeHloConvolutionCanonicalization(
   // Convert unsupported bf16 convolutions to f32.
   ConvBfloat16Support conv_bf16_support(*gpu_version.rocm_compute_capability());
   pipeline.AddPass<FloatNormalization>(&conv_bf16_support);
+
+  const DebugOptions& debug_options = hlo_module->config().debug_options();
+  if (debug_options.xla_gpu_experimental_enable_triton_conv_fusion() &&
+      absl::c_linear_search(GetEnabledBackendTypes(debug_options, gpu_version),
+                            autotuner::Backend::TRITON)) {
+    pipeline.AddPass<TritonConvEligibility>(gpu_version);
+  }
 
   if (!hlo_module->config()
            .debug_options()
