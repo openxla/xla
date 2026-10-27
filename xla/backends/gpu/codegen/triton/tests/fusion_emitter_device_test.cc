@@ -3926,6 +3926,179 @@ ENTRY entry {
       std::move(optimized_module), ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
 }
 
+class RoutedConvTritonEmitterTest : public TritonEmitterTest {
+ public:
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options = TritonEmitterTest::GetDebugOptionsForTest();
+    debug_options.set_xla_gpu_experimental_enable_triton_conv_fusion(true);
+    return debug_options;
+  }
+
+ protected:
+  // Returns the only custom fusion in the entry computation that contains a
+  // convolution. Layout assignment may surround it with transposes, so it is
+  // not necessarily the root of the entry computation.
+  absl::StatusOr<const HloInstruction*> GetOnlyConvFusion(
+      const HloModule& module) {
+    const HloInstruction* conv_fusion = nullptr;
+    for (const HloInstruction* instr :
+         module.entry_computation()->instructions()) {
+      if (instr->opcode() != HloOpcode::kFusion ||
+          instr->fusion_kind() != HloInstruction::FusionKind::kCustom ||
+          !hlo_query::ContainsInstrWithOpcode(
+              instr->fused_instructions_computation(),
+              {HloOpcode::kConvolution})) {
+        continue;
+      }
+      if (conv_fusion != nullptr) {
+        return absl::InternalError("Found more than one convolution fusion.");
+      }
+      conv_fusion = instr;
+    }
+    if (conv_fusion == nullptr) {
+      return absl::NotFoundError("Found no convolution fusion.");
+    }
+    return conv_fusion;
+  }
+};
+
+// Same as RoutedConvTritonEmitterTest but with the binary libraries enabled, so
+// ConvRewriter, ConvPaddingLegalization and CudnnFusedConvRewriter all run
+// after TritonConvEligibility has claimed the convolution. A claimed
+// convolution must survive all three and still reach the Triton fusion.
+class RoutedConvWithBinaryLibrariesTest : public RoutedConvTritonEmitterTest {
+ public:
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options =
+        RoutedConvTritonEmitterTest::GetDebugOptionsForTest();
+    debug_options.set_xla_gpu_experimental_disable_binary_libraries(false);
+    return debug_options;
+  }
+};
+
+TEST_F(RoutedConvWithBinaryLibrariesTest,
+       AsymmetricallyPaddedConvolutionStillRoutesToTriton) {
+  if (GpuComputeCapability().IsCuda()) {
+    GTEST_SKIP() << "Triton conv routing is ROCm-only";
+  }
+  constexpr absl::string_view kHlo = R"(
+ENTRY entry {
+  p0 = f32[1,16,16,32] parameter(0)
+  p1 = f32[3,3,32,16] parameter(1)
+  ROOT conv = f32[1,16,16,16] convolution(p0, p1),
+    window={size=3x3 pad=1_1x0_2}, dim_labels=b01f_01io->b01f,
+    operand_precision={highest,highest}
+})";
+
+  ASSERT_OK_AND_ASSIGN(auto optimized_module, GetOptimizedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(const HloInstruction* conv_fusion,
+                       GetOnlyConvFusion(*optimized_module));
+  ASSERT_EQ(conv_fusion->fused_expression_root()->opcode(),
+            HloOpcode::kConvolution);
+  ASSERT_OK_AND_ASSIGN(GpuBackendConfig gpu_config,
+                       conv_fusion->backend_config<GpuBackendConfig>());
+  const FusionBackendConfig& fusion_backend_config =
+      gpu_config.fusion_backend_config();
+  ASSERT_EQ(fusion_backend_config.kind(), "__triton");
+  ASSERT_TRUE(fusion_backend_config.has_block_level_fusion_config());
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      std::move(optimized_module), ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
+}
+
+TEST_F(RoutedConvTritonEmitterTest, RoutedConvolutionIsEmittedByTriton) {
+  if (GpuComputeCapability().IsCuda()) {
+    GTEST_SKIP() << "Triton conv routing is ROCm-only";
+  }
+  constexpr absl::string_view kHlo = R"(
+ENTRY entry {
+  p0 = f32[1,16,16,32] parameter(0)
+  p1 = f32[3,3,32,16] parameter(1)
+  ROOT conv = f32[1,14,14,16] convolution(p0, p1),
+    window={size=3x3}, dim_labels=b01f_01io->b01f,
+    operand_precision={highest,highest}
+})";
+
+  ASSERT_OK_AND_ASSIGN(auto optimized_module, GetOptimizedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(const HloInstruction* conv_fusion,
+                       GetOnlyConvFusion(*optimized_module));
+  ASSERT_EQ(conv_fusion->fused_expression_root()->opcode(),
+            HloOpcode::kConvolution);
+  ASSERT_OK_AND_ASSIGN(GpuBackendConfig gpu_config,
+                       conv_fusion->backend_config<GpuBackendConfig>());
+  const FusionBackendConfig& fusion_backend_config =
+      gpu_config.fusion_backend_config();
+  ASSERT_EQ(fusion_backend_config.kind(), "__triton");
+  ASSERT_TRUE(fusion_backend_config.has_block_level_fusion_config());
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      std::move(optimized_module), ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
+}
+
+TEST_F(RoutedConvTritonEmitterTest,
+       OnlyTheEligibleConvolutionIsRoutedToTriton) {
+  if (GpuComputeCapability().IsCuda()) {
+    GTEST_SKIP() << "Triton conv routing is ROCm-only";
+  }
+  constexpr absl::string_view kHlo = R"(
+ENTRY entry {
+  p0 = f32[1,16,16,32] parameter(0)
+  p1 = f32[3,3,32,16] parameter(1)
+  p2 = f32[3,3,16,16] parameter(2)
+  good = f32[1,14,14,16] convolution(p0, p1),
+    window={size=3x3}, dim_labels=b01f_01io->b01f,
+    operand_precision={highest,highest}
+  bad = f32[1,14,14,16] convolution(p0, p2),
+    window={size=3x3}, dim_labels=b01f_01io->b01f, feature_group_count=2,
+    operand_precision={highest,highest}
+  ROOT sum = f32[1,14,14,16] add(good, bad)
+})";
+
+  ASSERT_OK_AND_ASSIGN(auto optimized_module, GetOptimizedModule(kHlo));
+  const HloInstruction* root =
+      optimized_module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kFusion);
+  ASSERT_EQ(root->operand_count(), 2);
+
+  const HloInstruction* triton_fusion = nullptr;
+  const HloInstruction* loop_fusion = nullptr;
+  for (const HloInstruction* operand : root->operands()) {
+    ASSERT_EQ(operand->opcode(), HloOpcode::kFusion);
+    if (operand->fusion_kind() == HloInstruction::FusionKind::kCustom) {
+      triton_fusion = operand;
+    } else {
+      loop_fusion = operand;
+    }
+  }
+  ASSERT_NE(triton_fusion, nullptr);
+  ASSERT_NE(loop_fusion, nullptr);
+  ASSERT_EQ(loop_fusion->fusion_kind(), HloInstruction::FusionKind::kLoop);
+
+  const HloInstruction* bad_conv = loop_fusion->fused_expression_root();
+  ASSERT_EQ(bad_conv->opcode(), HloOpcode::kConvolution);
+  ASSERT_EQ(bad_conv->feature_group_count(), 2);
+  ASSERT_EQ(Cast<HloConvolutionInstruction>(bad_conv)->convolution_kind(),
+            CONVOLUTION_KIND_UNSET);
+  ASSERT_OK_AND_ASSIGN(GpuBackendConfig loop_config,
+                       loop_fusion->backend_config<GpuBackendConfig>());
+  ASSERT_TRUE(loop_config.has_native_emitter_backend_config());
+  ASSERT_FALSE(loop_config.has_fusion_backend_config());
+
+  const HloInstruction* good_conv = triton_fusion->fused_expression_root();
+  ASSERT_EQ(good_conv->opcode(), HloOpcode::kConvolution);
+  ASSERT_EQ(good_conv->feature_group_count(), 1);
+  ASSERT_EQ(Cast<HloConvolutionInstruction>(good_conv)->convolution_kind(),
+            CONVOLUTION_KIND_FPROP);
+  ASSERT_OK_AND_ASSIGN(GpuBackendConfig triton_config,
+                       triton_fusion->backend_config<GpuBackendConfig>());
+  ASSERT_EQ(triton_config.fusion_backend_config().kind(), "__triton");
+  ASSERT_TRUE(
+      triton_config.fusion_backend_config().has_block_level_fusion_config());
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      std::move(optimized_module), ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla
