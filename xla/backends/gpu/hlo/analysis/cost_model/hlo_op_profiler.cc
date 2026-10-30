@@ -62,6 +62,10 @@ limitations under the License.
 namespace xla {
 namespace gpu {
 
+static constexpr absl::Duration kCompileBudget = absl::Seconds(10);
+// Long chains of inlined ocml calls, e.g. 256 log1p, compile slowly.
+static constexpr absl::Duration kRocmCompileBudget = absl::Seconds(30);
+
 static constexpr std::array<PrimitiveType, 13> dtypes = {
     S8, S16, S32, S64, U8, U16, U32, U64, F16, F32, F64, C64, C128,
 };
@@ -221,6 +225,24 @@ static const absl::flat_hash_set<HloOpcode>& UnsupportedOps() {
   return *kOps;
 }
 
+// Returns whether LLVM folds a chain of `op` above O0, e.g. a chain of integer
+// adds becomes a single multiply, repeated rounding becomes a single rounding
+// and a chain of popcnt settles at 0 or 1.
+static bool ChainFoldsAboveO0(HloOpcode op, PrimitiveType data_type) {
+  switch (op) {
+    case HloOpcode::kAdd:
+    case HloOpcode::kMultiply:
+    case HloOpcode::kSubtract:
+      return primitive_util::IsIntegralType(data_type);
+    case HloOpcode::kPopulationCount:
+    case HloOpcode::kRoundNearestAfz:
+    case HloOpcode::kRoundNearestEven:
+      return true;
+    default:
+      return false;
+  }
+}
+
 absl::Span<const PrimitiveType> HloOpProfiler::AllSupportedDtypes() {
   return absl::MakeConstSpan(dtypes);
 }
@@ -238,9 +260,9 @@ const absl::flat_hash_set<HloOpcode>& HloOpProfiler::TooFastToMeasure() {
 }
 
 /*static*/ std::unique_ptr<HloModule> HloOpProfiler::MakeModuleForMeasurements(
-    HloOpcode op, PrimitiveType data_type, int chain_length) {
-  constexpr int64_t kInputSize = 1;
-  const Shape shape = ShapeUtil::MakeShape(data_type, {kInputSize});
+    HloOpcode op, PrimitiveType data_type, int chain_length,
+    int64_t num_elements) {
+  const Shape shape = ShapeUtil::MakeShape(data_type, {num_elements});
   HloModuleConfig config;
   config.set_debug_options(GetDebugOptionsFromFlags());
   auto module = std::make_unique<HloModule>("module", config);
@@ -325,8 +347,26 @@ static absl::StatusOr<absl::Duration> MeasureWithExecutionProfile(
 
 absl::StatusOr<absl::Duration> HloOpProfiler::MeasureOpChainDuration(
     HloOpcode op, PrimitiveType data_type, int chain_length) {
-  std::unique_ptr<HloModule> module =
-      MakeModuleForMeasurements(op, data_type, chain_length);
+  const bool is_rocm = dev_info_.gpu_compute_capability().IsRocm();
+  // On ROCm, give each thread of one wave its own element. With a single
+  // element the value is uniform, and LLVM moves integer work to the scalar
+  // unit, which real kernels do not use for per-element math.
+  std::unique_ptr<HloModule> module = MakeModuleForMeasurements(
+      op, data_type, chain_length,
+      /*num_elements=*/is_rocm ? dev_info_.threads_per_warp() : 1);
+  // On ROCm, override --xla_backend_optimization_level. At O0, which
+  // hlo_op_profiler_run passes, ocml calls stay out of line and spill on every
+  // call, inflating ops like sine more than 10x.
+  if (is_rocm) {
+    int level =
+        DefaultDebugOptionsIgnoringFlags().xla_backend_optimization_level();
+    if (ChainFoldsAboveO0(op, data_type)) {
+      level = 0;
+    }
+    module->mutable_config()
+        .mutable_debug_options()
+        .set_xla_backend_optimization_level(level);
+  }
   HloVerifier verifier(/*layout_sensitive=*/true,
                        /*allow_mixed_precision=*/false);
   ABSL_RETURN_IF_ERROR(verifier.Run(&*module).status());
@@ -349,13 +389,15 @@ absl::StatusOr<absl::Duration> HloOpProfiler::MeasureOpChainDuration(
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<OpaqueExecutable> ex,
                         runner_.CreateExecutable(std::move(module),
                                                  /*run_hlo_passes=*/false));
-  if (absl::Now() - t_compile_start > absl::Seconds(10)) {
+  const absl::Duration compile_budget =
+      is_rocm ? kRocmCompileBudget : kCompileBudget;
+  if (absl::Now() - t_compile_start > compile_budget) {
     return ResourceExhausted("Too slow compilation");
   }
 
   // On ROCm, the rocprofiler-sdk kernel tracer can deadlock when a code object
   // is unloaded.
-  if (dev_info_.gpu_compute_capability().IsRocm()) {
+  if (is_rocm) {
     if (auto* hlo_runner = dynamic_cast<HloRunner*>(&runner_)) {
       return MeasureWithExecutionProfile(*hlo_runner, ex.get(), args_small,
                                          args_large);
