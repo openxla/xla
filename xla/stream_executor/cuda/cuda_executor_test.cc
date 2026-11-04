@@ -81,8 +81,8 @@ TEST(CudaExecutorTest, PreservesReportedMemoryBusWidth) {
   CUdevice device;
   ASSERT_EQ(cuDeviceGet(&device, 0), CUDA_SUCCESS);
   int width = 0;
-  ASSERT_EQ(cuDeviceGetAttribute(&width, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH,
-                                device),
+  ASSERT_EQ(cuDeviceGetAttribute(
+                &width, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, device),
             CUDA_SUCCESS);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeviceDescription> description,
                        CudaExecutor::CreateDeviceDescription(0));
