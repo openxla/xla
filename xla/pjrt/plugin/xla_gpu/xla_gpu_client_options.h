@@ -58,8 +58,11 @@ struct GpuClientOptions {
   // Optional factory for the async work runner used for asynchronous host work
   // (such as H2D/D2H transfer staging and event callbacks). Wrapped in a
   // `std::shared_ptr` so `GpuClientOptions` remains copyable. If unset (null or
-  // empty) or if it returns nullptr, a default unbounded work queue runner with
-  // a 512 KiB thread stack is created.
+  // empty) or if it returns nullptr, a default bounded worker pool of up to
+  // `max(DefaultThreadPoolSize(), device_count)` lazily started threads
+  // draining an unbounded FIFO queue (512 KiB thread stack) is created, so
+  // `Execute()` never runs inline on the caller thread. Send callbacks run on a
+  // separate unbounded runner.
   //
   // Requirements on the returned runner:
   // - `Execute()` must be thread-safe and execute tasks asynchronously off the
@@ -68,9 +71,10 @@ struct GpuClientOptions {
   //   because Eigen's `NonBlockingThreadPool` falls back to inline execution on
   //   the caller thread when a worker queue rejects a push, risking mutex
   //   self-deadlocks or illegal inline GPU runtime calls.
-  // - Submitted tasks may block (for example, send-callback dispatch waits on
-  //   host/device synchronization and invokes user callbacks), so small
-  //   fixed-size thread pools can starve or deadlock.
+  // - Submitted tasks may block (for example, cross-host KV-store RPCs,
+  //   `RemoteSendCallback` invocations, and event waits; send callbacks run on
+  //   a separate unbounded runner), so very small fixed-size thread pools can
+  //   still starve or deadlock.
   // - Its destructor must block until all tasks previously submitted to it have
   //   completed and destroyed their captures. During teardown,
   //   `PjRtStreamExecutorRawClient` destroys the runner before tearing down

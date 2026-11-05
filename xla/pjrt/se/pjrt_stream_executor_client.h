@@ -97,6 +97,7 @@ limitations under the License.
 #include "xla/stream_executor/stream.h"
 #include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/framework/allocator.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/util.h"
@@ -191,7 +192,8 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
       se::StreamExecutor* absl_nonnull executor,
       std::unique_ptr<gpu::GpuExecutableRunOptions> gpu_run_options = nullptr,
       bool confidential_computing_enabled = false,
-      tsl::RCReference<const GpuMultiSliceConfig> multi_slice_config = {});
+      tsl::RCReference<const GpuMultiSliceConfig> multi_slice_config = {},
+      tsl::Env* env = tsl::Env::Default());
   ~PjRtStreamExecutorRawClient() override;
 
   PjRtPlatformId platform_id() const { return platform_id_; }
@@ -230,6 +232,12 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
 
   AsyncWorkRunner* async_work_runner() const {
     return async_work_runner_.get();
+  }
+
+  // Runs user send callbacks, which may block. Unbounded so that a blocked
+  // callback can neither delay other callbacks nor occupy transfer threads.
+  AsyncWorkRunner* host_callback_work_runner() const {
+    return host_callback_work_runner_.get();
   }
 
   HostMemoryAllocator* GetHostMemoryAllocator() const {
@@ -415,6 +423,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
       const PjRtTopologyDescription& target_topology, CompileOptions options);
 
   void Stop() {
+    host_callback_work_runner_.reset();
     async_work_runner_.reset();
     c_async_work_runner_.reset();
   }
@@ -477,6 +486,10 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
   tsl::RCReference<const GpuMultiSliceConfig> multi_slice_config_;
   PjRtAsyncWorkRunnerRef c_async_work_runner_;
   std::unique_ptr<AsyncWorkRunner> async_work_runner_;
+  // Destroyed before `async_work_runner_` (reverse declaration order) because
+  // completing a pending send callback can trigger downstream callbacks on
+  // `async_work_runner_`.
+  std::unique_ptr<AsyncWorkRunner> host_callback_work_runner_;
 };
 
 class PjRtStreamExecutorExecutableLoadState : public PjRtExecutableLoadState {
