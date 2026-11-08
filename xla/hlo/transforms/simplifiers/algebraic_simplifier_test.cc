@@ -10550,6 +10550,99 @@ ENTRY DynamicUpdateSliceOfBroadcastToPadHostOffloadMultiLevel {
           m::ConstantScalar(0), m::ConstantScalar(0))));
 }
 
+// A nested scan stacks a block, filled by a chain of dynamic-update-slices of
+// offloaded data, into the stacked buffer. The outer dynamic-update-slice is
+// the host offload, so it must not become a pad either.
+TEST_F(AlgebraicSimplifierTest,
+       DynamicUpdateSliceOfBroadcastToPadHostOffloadNestedBlock) {
+  const std::string hlo_string = absl::StrFormat(
+      R"(
+HloModule DynamicUpdateSliceOfBroadcastToPadHostOffloadNestedBlock
+
+ENTRY main {
+  zero = bf16[] constant(0)
+  c0 = s32[] constant(0)
+  c1 = s32[] constant(1)
+  param_0 = bf16[1,16,128] parameter(0)
+  param_1 = bf16[1,16,128] parameter(1)
+  mth_0 = bf16[1,16,128] custom-call(param_0), custom_call_target="%s"
+  mth_1 = bf16[1,16,128] custom-call(param_1), custom_call_target="%s"
+  block_init = bf16[2,16,128] broadcast(zero), dimensions={}
+  block_0 = bf16[2,16,128] dynamic-update-slice(block_init, mth_0, c0, c0, c0)
+  block_1 = bf16[2,16,128] dynamic-update-slice(block_0, mth_1, c1, c0, c0)
+  block = bf16[1,2,16,128] bitcast(block_1)
+  stack_init = bf16[4,2,16,128] broadcast(zero), dimensions={}
+  ROOT stack = bf16[4,2,16,128] dynamic-update-slice(stack_init, block, c0, c0, c0, c0)
+}
+)",
+      memory_annotations::kMoveToHostCustomCallTarget,
+      memory_annotations::kMoveToHostCustomCallTarget);
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  AlgebraicSimplifier simplifier(default_options_);
+  EXPECT_FALSE(simplifier.Run(module.get()).value());
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::DynamicUpdateSlice(
+          m::Broadcast(m::ConstantScalar(0)),
+          m::Bitcast(m::DynamicUpdateSlice()), m::ConstantScalar(0),
+          m::ConstantScalar(0), m::ConstantScalar(0), m::ConstantScalar(0))));
+}
+
+// When the outer scan iteration is peeled while the inner scan remains a while
+// loop, the outer dynamic-update-slice still offloads the block and must not
+// become a pad.
+TEST_F(AlgebraicSimplifierTest,
+       DynamicUpdateSliceOfBroadcastToPadHostOffloadNestedWhileBlock) {
+  const std::string hlo_string = absl::StrFormat(
+      R"(
+HloModule DynamicUpdateSliceOfBroadcastToPadHostOffloadNestedWhileBlock
+
+inner_body {
+  p = (s32[], bf16[16,128], bf16[3,16,128]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  x = bf16[16,128] get-tuple-element(p), index=1
+  block = bf16[3,16,128] get-tuple-element(p), index=2
+  mth = bf16[16,128] custom-call(x), custom_call_target="%s"
+  mth_bitcast = bf16[1,16,128] bitcast(mth)
+  c0 = s32[] constant(0)
+  inner_dus = bf16[3,16,128] dynamic-update-slice(block, mth_bitcast, i, c0, c0)
+  c1 = s32[] constant(1)
+  next_i = s32[] add(i, c1)
+  ROOT t = (s32[], bf16[16,128], bf16[3,16,128]) tuple(next_i, x, inner_dus)
+}
+
+inner_cond {
+  p = (s32[], bf16[16,128], bf16[3,16,128]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  c3 = s32[] constant(3)
+  ROOT lt = pred[] compare(i, c3), direction=LT
+}
+
+ENTRY main {
+  zero = bf16[] constant(0)
+  c0 = s32[] constant(0)
+  x = bf16[16,128] parameter(0)
+  block_init = bf16[3,16,128] broadcast(zero), dimensions={}
+  inner_init = (s32[], bf16[16,128], bf16[3,16,128]) tuple(c0, x, block_init)
+  inner = (s32[], bf16[16,128], bf16[3,16,128]) while(inner_init), condition=inner_cond, body=inner_body
+  inner_block = bf16[3,16,128] get-tuple-element(inner), index=2
+  block = bf16[1,3,16,128] bitcast(inner_block)
+  stack_init = bf16[4,3,16,128] broadcast(zero), dimensions={}
+  ROOT stack = bf16[4,3,16,128] dynamic-update-slice(stack_init, block, c0, c0, c0, c0)
+}
+)",
+      memory_annotations::kMoveToHostCustomCallTarget);
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  AlgebraicSimplifier simplifier(default_options_);
+  EXPECT_FALSE(simplifier.Run(module.get()).value());
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::DynamicUpdateSlice(
+          m::Broadcast(m::ConstantScalar(0)),
+          m::Bitcast(m::GetTupleElement(m::While())), m::ConstantScalar(0),
+          m::ConstantScalar(0), m::ConstantScalar(0), m::ConstantScalar(0))));
+}
+
 // Test of dynamic-update-slice with dims where update and result have the same
 // size so we can replace indices to 0.
 TEST_F(AlgebraicSimplifierTest, DynamicUpdateSliceTrivialIndices) {

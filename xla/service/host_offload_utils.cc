@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/service/host_offload_utils.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -24,18 +25,24 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
+#include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/layout.h"
 #include "xla/service/call_graph.h"
+#include "xla/service/computation_layout.h"
 #include "xla/service/memory_annotations.h"
+#include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/side_effect_util.h"
 #include "xla/util.h"
@@ -460,6 +467,386 @@ absl::flat_hash_set<int64_t> CollectDynamicVariableTupleIndices(
     }
   }
   return tuple_indices;
+}
+
+namespace {
+
+using Node = InstructionAndShapeIndex;
+using NodeList = std::vector<Node>;
+
+struct Worklist {
+  NodeList items;
+  absl::flat_hash_set<Node> visited;
+  size_t index = 0;
+
+  explicit Worklist(NodeList seeds = {}) { PushAll(seeds); }
+  void Push(Node item) {
+    if (visited.insert(item).second) {
+      items.push_back(std::move(item));
+    }
+  }
+  void PushAll(const NodeList& list) {
+    for (const Node& item : list) {
+      Push(item);
+    }
+  }
+  bool Empty() const { return index >= items.size(); }
+  Node Pop() { return items[index++]; }
+};
+
+bool HasHostMemorySpace(const Shape& shape) {
+  return shape.has_layout() &&
+         shape.layout().memory_space() == Layout::kHostMemorySpace;
+}
+
+bool IsOnlyOperandAt(const HloInstruction* user, const HloInstruction* operand,
+                     int64_t expected_index) {
+  const auto indices = user->OperandIndices(operand);
+  return indices.size() == 1 && indices.front() == expected_index;
+}
+
+// Returns true if `instr` forwards a buffer unchanged on the main execution
+// thread, so a value about to be written to host may cross it on device.
+bool ForwardsBufferUnchanged(const HloInstruction* instr,
+                             const CallGraph& call_graph,
+                             bool allow_while_condition = true) {
+  if (instr->opcode() == HloOpcode::kReshape) {
+    const Shape& operand_shape = instr->operand(0)->shape();
+    return operand_shape.has_layout() && instr->shape().has_layout() &&
+           ShapeUtil::ReshapeIsBitcast(operand_shape, instr->shape());
+  }
+  if (instr->opcode() == HloOpcode::kParameter) {
+    const auto callers = call_graph.GetComputationCallers(instr->parent());
+    return !instr->parent()->IsEntryComputation() && !callers.empty() &&
+           absl::c_all_of(callers, [&](const HloInstruction* caller) {
+             return caller->opcode() == HloOpcode::kCall ||
+                    (caller->opcode() == HloOpcode::kWhile &&
+                     (allow_while_condition ||
+                      caller->while_body() == instr->parent()));
+           });
+  }
+  return HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kCall,
+                          HloOpcode::kCopy, HloOpcode::kGetTupleElement,
+                          HloOpcode::kOptimizationBarrier, HloOpcode::kTuple,
+                          HloOpcode::kWhile>(instr);
+}
+
+bool IsTrivialReduce(const HloInstruction* instr) {
+  if (instr->opcode() != HloOpcode::kReduce) {
+    return false;
+  }
+  // A variadic reduce has a tuple shape; all elements share dimensions.
+  const Shape& out = instr->shape().IsTuple() ? instr->shape().tuple_shapes(0)
+                                              : instr->shape();
+  return ShapeUtil::TrueNumDimensions(instr->operand(0)->shape()) ==
+         ShapeUtil::TrueNumDimensions(out);
+}
+
+// Returns true if the buffer operand of `dus` originates from a broadcast, an
+// AllocateBuffer, or a host-memory entry parameter (the forms
+// HostOffloader::CreateAllocateBufferForDynamicUpdateSlice can place on host).
+bool DynamicUpdateSliceBufferIsAllocated(HloInstruction* dus,
+                                         const CallGraph& call_graph) {
+  Worklist worklist({Node(dus->mutable_operand(0))});
+  bool found = false;
+  while (!worklist.Empty()) {
+    const Node current = worklist.Pop();
+    HloInstruction* instr = current.instruction;
+    if (instr->opcode() == HloOpcode::kBroadcast ||
+        instr->IsCustomCall("AllocateBuffer")) {
+      found = true;
+    } else if (instr->opcode() == HloOpcode::kParameter &&
+               instr->parent()->IsEntryComputation()) {
+      const auto& layout = instr->GetModule()->entry_computation_layout();
+      if (!HasHostMemorySpace(ShapeUtil::GetSubshape(
+              layout.parameter_shape(instr->parameter_number()),
+              current.shape_index))) {
+        return false;
+      }
+      found = true;
+    } else if (instr->opcode() == HloOpcode::kDynamicUpdateSlice ||
+               (instr->opcode() != HloOpcode::kReshape &&
+                ForwardsBufferUnchanged(instr, call_graph,
+                                        /*allow_while_condition=*/false))) {
+      worklist.PushAll(GetPredecessors(current, call_graph));
+    } else {
+      return false;
+    }
+  }
+  return found;
+}
+
+// Pushes all buffer-forwarding predecessors of `current` onto `worklist`,
+// skipping edges already recorded in `moved_to_host_operands`. Returns true if
+// any skipped edge matched `moved_to_host_operands`.
+bool PushForwardedPredecessors(
+    const Node& current, const CallGraph& call_graph,
+    const MovedToHostOperands& moved_to_host_operands, Worklist& worklist) {
+  bool hit_moved = false;
+  auto push_or_moved = [&](const HloInstruction* user, int64_t operand_index,
+                           Node pred) {
+    if (user != nullptr && pred.shape_index.empty() &&
+        moved_to_host_operands.contains({user, operand_index})) {
+      hit_moved = true;
+    } else {
+      worklist.Push(std::move(pred));
+    }
+  };
+  HloInstruction* instr = current.instruction;
+  if (instr->opcode() == HloOpcode::kParameter) {
+    for (HloInstruction* caller :
+         call_graph.GetComputationCallers(instr->parent())) {
+      if (caller->opcode() == HloOpcode::kWhile) {
+        worklist.Push(
+            {caller->while_body()->root_instruction(), current.shape_index});
+      }
+      const int64_t param_num = instr->parameter_number();
+      push_or_moved(caller, param_num,
+                    {caller->mutable_operand(param_num), current.shape_index});
+    }
+    return hit_moved;
+  }
+  if (instr->opcode() == HloOpcode::kWhile) {
+    // A loop that runs zero times returns its initial value.
+    push_or_moved(instr, 0, {instr->mutable_operand(0), current.shape_index});
+  }
+  const HloInstruction* edge_user =
+      HloPredicateIsOp<HloOpcode::kWhile, HloOpcode::kCall>(instr) ? nullptr
+                                                                   : instr;
+  const int64_t op_idx =
+      instr->opcode() == HloOpcode::kTuple ? current.shape_index.front() : 0;
+  for (Node& pred : GetPredecessors(current, call_graph)) {
+    push_or_moved(edge_user, op_idx, std::move(pred));
+  }
+  return hit_moved;
+}
+
+// Returns true if the buffer operand of `dus` already lives in host memory or
+// originates from a MoveToHost annotation (active or already removed).
+bool DynamicUpdateSliceBufferIsHostOrMoved(
+    HloInstruction* dus, const CallGraph& call_graph,
+    const MovedToHostOperands& moved_to_host_operands) {
+  if (moved_to_host_operands.contains({dus, 0})) {
+    return true;
+  }
+  Worklist worklist({Node(dus->mutable_operand(0))});
+  while (!worklist.Empty()) {
+    const Node current = worklist.Pop();
+    HloInstruction* instr = current.instruction;
+    if (instr->IsCustomCall(kMoveToHostCustomCallTarget) ||
+        HasHostMemorySpace(
+            ShapeUtil::GetSubshape(instr->shape(), current.shape_index))) {
+      return true;
+    }
+    if (instr->opcode() == HloOpcode::kParameter &&
+        instr->parent()->IsEntryComputation()) {
+      const auto& layout = instr->GetModule()->entry_computation_layout();
+      if (HasHostMemorySpace(ShapeUtil::GetSubshape(
+              layout.parameter_shape(instr->parameter_number()),
+              current.shape_index))) {
+        return true;
+      }
+      continue;
+    }
+    if ((instr->opcode() != HloOpcode::kDynamicUpdateSlice &&
+         !ForwardsBufferUnchanged(instr, call_graph)) ||
+        (instr->opcode() == HloOpcode::kTuple && current.shape_index.empty())) {
+      continue;
+    }
+    if (PushForwardedPredecessors(current, call_graph, moved_to_host_operands,
+                                  worklist)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HoldsOnlyDataMovedToHostImpl(
+    const Node& value, const CallGraph& call_graph,
+    const MovedToHostOperands& moved_to_host_operands,
+    std::vector<HloInstruction*>* inner_duses = nullptr) {
+  Worklist worklist({value});
+  bool found = false;
+  while (!worklist.Empty()) {
+    const Node current = worklist.Pop();
+    HloInstruction* instr = current.instruction;
+    if (instr->IsCustomCall(kMoveToHostCustomCallTarget)) {
+      found = true;
+      continue;
+    }
+    if (instr->IsCustomCall("AllocateBuffer") ||
+        (instr->opcode() == HloOpcode::kBroadcast &&
+         instr->operand(0)->opcode() == HloOpcode::kConstant &&
+         ShapeUtil::IsEffectiveScalar(instr->operand(0)->shape()))) {
+      continue;
+    }
+    if (instr->opcode() == HloOpcode::kDynamicUpdateSlice) {
+      if (inner_duses != nullptr) {
+        inner_duses->push_back(instr);
+      }
+      if (moved_to_host_operands.contains({instr, 1})) {
+        found = true;
+      } else {
+        worklist.Push(Node(instr->mutable_operand(1)));
+      }
+    } else if (!ForwardsBufferUnchanged(instr, call_graph) ||
+               (instr->opcode() == HloOpcode::kTuple &&
+                current.shape_index.empty())) {
+      return false;
+    }
+    found |= PushForwardedPredecessors(current, call_graph,
+                                       moved_to_host_operands, worklist);
+  }
+  return found;
+}
+
+// Returns empty unless every forwarded path from `start` ends at the update
+// operand of a dynamic-update-slice.
+absl::StatusOr<NodeList> FindReceivingDuses(
+    const Node& start, const CallGraph& call_graph,
+    const MovedToHostOperands& moved_to_host_operands,
+    bool through_in_place_updates) {
+  if (through_in_place_updates &&
+      DynamicUpdateSliceBufferIsHostOrMoved(start.instruction, call_graph,
+                                            moved_to_host_operands)) {
+    return NodeList{};
+  }
+  NodeList result;
+  Worklist worklist({start});
+  while (!worklist.Empty()) {
+    const Node current = worklist.Pop();
+    HloInstruction* instr = current.instruction;
+    // GetSuccessors skips non-aliasing custom calls, which still read on
+    // device.
+    if ((instr->IsRoot() && instr->parent()->IsEntryComputation()) ||
+        absl::c_any_of(instr->users(),
+                       HloPredicateIsOp<HloOpcode::kCustomCall>)) {
+      return NodeList{};
+    }
+    ABSL_ASSIGN_OR_RETURN(NodeList successors,
+                          GetSuccessors(current, call_graph));
+    if (instr->IsRoot()) {
+      // A loop body root is also read by the next iteration.
+      for (HloInstruction* caller :
+           call_graph.GetComputationCallers(instr->parent())) {
+        if (caller->opcode() == HloOpcode::kWhile &&
+            caller->while_body() == instr->parent()) {
+          for (HloComputation* comp :
+               {caller->while_body(), caller->while_condition()}) {
+            successors.emplace_back(comp->parameter_instruction(0),
+                                    current.shape_index);
+          }
+        }
+      }
+    }
+    for (const Node& successor : successors) {
+      HloInstruction* user = successor.instruction;
+      if (user->opcode() == HloOpcode::kDynamicUpdateSlice) {
+        if (IsOnlyOperandAt(user, instr, 1)) {
+          if (!absl::c_linear_search(result, successor)) {
+            result.push_back(successor);
+          }
+          continue;
+        }
+        if (!through_in_place_updates || !IsOnlyOperandAt(user, instr, 0)) {
+          return NodeList{};
+        }
+      } else if (!ForwardsBufferUnchanged(user, call_graph)) {
+        return NodeList{};
+      }
+      worklist.Push(successor);
+    }
+  }
+  return result;
+}
+
+}  // namespace
+
+absl::StatusOr<std::vector<InstructionAndShapeIndex>>
+GetOutermostStackingDynamicUpdateSlices(
+    const InstructionAndShapeIndex& start, const CallGraph& call_graph,
+    const MovedToHostOperands& moved_to_host_operands) {
+  NodeList seeds = {start};
+  if (start.instruction->opcode() != HloOpcode::kDynamicUpdateSlice) {
+    ABSL_ASSIGN_OR_RETURN(
+        seeds, FindReceivingDuses(start, call_graph, moved_to_host_operands,
+                                  /*through_in_place_updates=*/false));
+  }
+  Worklist worklist(std::move(seeds));
+  NodeList result;
+  while (!worklist.Empty()) {
+    const Node current = worklist.Pop();
+    ABSL_ASSIGN_OR_RETURN(
+        const NodeList outer,
+        FindReceivingDuses(current, call_graph, moved_to_host_operands,
+                           /*through_in_place_updates=*/true));
+    bool can_lift = !outer.empty();
+    for (size_t idx = 0; can_lift && idx < outer.size(); ++idx) {
+      HloInstruction* outer_dus = outer[idx].instruction;
+      std::vector<HloInstruction*> inner_duses;
+      can_lift = DynamicUpdateSliceBufferIsAllocated(outer_dus, call_graph) &&
+                 HoldsOnlyDataMovedToHostImpl(
+                     Node(outer_dus->mutable_operand(1)), call_graph,
+                     moved_to_host_operands, &inner_duses);
+      // Every sibling DUS in the same block must also stay private until an
+      // outer DUS so processing order cannot split the block across host and
+      // device.
+      for (HloInstruction* inner_dus : inner_duses) {
+        if (can_lift && inner_dus != current.instruction) {
+          ABSL_ASSIGN_OR_RETURN(
+              const NodeList inner_outer,
+              FindReceivingDuses(Node(inner_dus), call_graph,
+                                 moved_to_host_operands,
+                                 /*through_in_place_updates=*/true));
+          can_lift = !inner_outer.empty();
+        }
+      }
+    }
+    if (can_lift) {
+      worklist.PushAll(outer);
+    } else {
+      result.push_back(current);
+    }
+  }
+  if (result.empty() &&
+      start.instruction->opcode() == HloOpcode::kDynamicUpdateSlice) {
+    result.push_back(start);
+  }
+  return result;
+}
+
+absl::StatusOr<bool> SliceLeadsToMoveToDeviceCustomCall(
+    HloInstruction* slice, const CallGraph& call_graph) {
+  const auto is_slice =
+      HloPredicateIsOp<HloOpcode::kDynamicSlice, HloOpcode::kSlice>;
+  CHECK(is_slice(slice)) << "Expected slice or dynamic-slice.";
+  Worklist worklist({Node(slice)});
+  while (!worklist.Empty()) {
+    const Node current = worklist.Pop();
+    HloInstruction* instr = current.instruction;
+    if (instr->IsCustomCall(kMoveToDeviceCustomCallTarget)) {
+      continue;
+    }
+    if (!is_slice(instr) && !IsTrivialReduce(instr) &&
+        !(ForwardsBufferUnchanged(instr, call_graph) &&
+          instr->opcode() != HloOpcode::kCall)) {
+      LOG(WARNING) << "Host " << HloOpcodeString(slice->opcode()) << " "
+                   << slice->name() << " does not reach MoveToDevice.";
+      return false;
+    }
+    ABSL_ASSIGN_OR_RETURN(const NodeList successors,
+                          GetSuccessors(current, call_graph));
+    for (const Node& successor : successors) {
+      if (is_slice(successor.instruction) &&
+          !IsOnlyOperandAt(successor.instruction, instr, 0)) {
+        // Check operand indices before visited deduplication so an index use of
+        // a nested slice cannot hide behind a data use of the same slice.
+        return false;
+      }
+      worklist.Push(successor);
+    }
+  }
+  return true;
 }
 
 }  // namespace host_offload_utils

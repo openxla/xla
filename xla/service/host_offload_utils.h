@@ -107,6 +107,29 @@ bool IsMoveToDeviceWithDynamicSlice(const HloInstruction* instr);
 absl::flat_hash_set<int64_t> CollectDynamicVariableTupleIndices(
     const HloInstruction* while_loop);
 
+// Operand edges `(user, operand_index)` where a MoveToHost custom call stood
+// before HostOffloader removed it.
+using MovedToHostOperands =
+    absl::flat_hash_set<std::pair<const HloInstruction*, int64_t>>;
+
+// Returns the outermost stacking dynamic-update-slices at which an offload
+// starting at `start` (a MoveToHost custom call or a dynamic-update-slice)
+// should begin. For a non-DUS `start`, returns empty unless every forwarded
+// path ends at a dynamic-update-slice update operand. A nested scan fills an
+// inner block buffer and writes that block into an outer stacked buffer;
+// lifting to the outer dynamic-update-slice keeps the block on device for one
+// outer iteration and moves each element to host once.
+absl::StatusOr<std::vector<InstructionAndShapeIndex>>
+GetOutermostStackingDynamicUpdateSlices(
+    const InstructionAndShapeIndex& start, const CallGraph& call_graph,
+    const MovedToHostOperands& moved_to_host_operands = {});
+
+// Returns true if every path from `slice` (`slice` or `dynamic-slice` on host
+// memory) reaches a MoveToDevice custom call through buffer forwarding ops or
+// nested slices of the resulting array.
+absl::StatusOr<bool> SliceLeadsToMoveToDeviceCustomCall(
+    HloInstruction* slice, const CallGraph& call_graph);
+
 }  // namespace host_offload_utils
 }  // namespace xla
 

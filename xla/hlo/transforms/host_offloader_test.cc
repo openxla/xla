@@ -23,12 +23,15 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -45,6 +48,7 @@ limitations under the License.
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 
 namespace m = ::xla::match;
@@ -5576,6 +5580,430 @@ ENTRY main {
                      HasSubstr("jax.memory.Space.Host"),
                      HasSubstr("Suspected Python Code Location:"),
                      HasSubstr("step.py:7"))));
+}
+
+// Builds an inner scan computation pair (`<prefix>_body` and `<prefix>_cond`)
+// that stacks `MoveToHost(x)` into a `[3,16,128]` block for `iters` steps.
+std::string BuildInnerMoveToHostScanHlo(absl::string_view prefix, int iters,
+                                        bool update_x,
+                                        absl::string_view l2 = "",
+                                        absl::string_view l3 = "") {
+  return absl::StrReplaceAll(
+      R"(
+$PREFIX_body {
+  p = (s32[], f32[16,128]$L2, f32[3,16,128]$L3) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  x = f32[16,128]$L2 get-tuple-element(p), index=1
+  block = f32[3,16,128]$L3 get-tuple-element(p), index=2
+  mth = f32[16,128]$L2 custom-call(x), custom_call_target="MoveToHost"
+  mth_bitcast = f32[1,16,128]$L3 bitcast(mth)
+  c0 = s32[] constant(0)
+  inner_dus = f32[3,16,128]$L3 dynamic-update-slice(block, mth_bitcast, i, c0, c0)
+  $UPDATE_X
+  c1 = s32[] constant(1)
+  next_i = s32[] add(i, c1)
+  ROOT t = (s32[], f32[16,128]$L2, f32[3,16,128]$L3) tuple(next_i, $OUT_X, inner_dus)
+}
+
+$PREFIX_cond {
+  p = (s32[], f32[16,128]$L2, f32[3,16,128]$L3) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  c_iters = s32[] constant($ITERS)
+  ROOT lt = pred[] compare(i, c_iters), direction=LT
+}
+)",
+      {{"$PREFIX", prefix},
+       {"$ITERS", absl::StrCat(iters)},
+       {"$L2", l2},
+       {"$L3", l3},
+       {"$UPDATE_X",
+        update_x ? absl::StrCat("next_x = f32[16,128]", l2, " tanh(x)") : ""},
+       {"$OUT_X", update_x ? "next_x" : "x"}});
+}
+
+// Builds the nested scan forward/backward HLO module.
+std::string BuildNestedScanOffloadHlo(absl::string_view module_name) {
+  return absl::StrReplaceAll(
+      R"(
+HloModule $MODULE
+$FWD_INNER
+fwd_outer_body {
+  p = (s32[], f32[16,128], f32[4,3,16,128]) parameter(0)
+  j = s32[] get-tuple-element(p), index=0
+  x = f32[16,128] get-tuple-element(p), index=1
+  stack = f32[4,3,16,128] get-tuple-element(p), index=2
+  c0 = s32[] constant(0)
+  zero = f32[] constant(0)
+  block_init = f32[3,16,128] broadcast(zero), dimensions={}
+  inner_init = (s32[], f32[16,128], f32[3,16,128]) tuple(c0, x, block_init)
+  inner = (s32[], f32[16,128], f32[3,16,128]) while(inner_init), condition=fwd_inner_cond, body=fwd_inner_body
+  inner_x = f32[16,128] get-tuple-element(inner), index=1
+  inner_block = f32[3,16,128] get-tuple-element(inner), index=2
+  block_bitcast = f32[1,3,16,128] bitcast(inner_block)
+  outer_dus = f32[4,3,16,128] dynamic-update-slice(stack, block_bitcast, j, c0, c0, c0)
+  c1 = s32[] constant(1)
+  next_j = s32[] add(j, c1)
+  ROOT t = (s32[], f32[16,128], f32[4,3,16,128]) tuple(next_j, inner_x, outer_dus)
+}
+
+fwd_outer_cond {
+  p = (s32[], f32[16,128], f32[4,3,16,128]) parameter(0)
+  j = s32[] get-tuple-element(p), index=0
+  c4 = s32[] constant(4)
+  ROOT lt = pred[] compare(j, c4), direction=LT
+}
+
+bwd_inner_body {
+  p = (s32[], f32[16,128], f32[3,16,128]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  g = f32[16,128] get-tuple-element(p), index=1
+  block = f32[3,16,128] get-tuple-element(p), index=2
+  c0 = s32[] constant(0)
+  inner_ds = f32[1,16,128] dynamic-slice(block, i, c0, c0), dynamic_slice_sizes={1,16,128}
+  inner_ds_bitcast = f32[16,128] bitcast(inner_ds)
+  mtd = f32[16,128] custom-call(inner_ds_bitcast), custom_call_target="MoveToDevice"
+  next_g = f32[16,128] multiply(g, mtd)
+  c1 = s32[] constant(1)
+  next_i = s32[] add(i, c1)
+  ROOT t = (s32[], f32[16,128], f32[3,16,128]) tuple(next_i, next_g, block)
+}
+
+bwd_inner_cond {
+  p = (s32[], f32[16,128], f32[3,16,128]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  c3 = s32[] constant(3)
+  ROOT lt = pred[] compare(i, c3), direction=LT
+}
+
+bwd_outer_body {
+  p = (s32[], f32[16,128], f32[4,3,16,128]) parameter(0)
+  j = s32[] get-tuple-element(p), index=0
+  g = f32[16,128] get-tuple-element(p), index=1
+  stack = f32[4,3,16,128] get-tuple-element(p), index=2
+  c0 = s32[] constant(0)
+  outer_ds = f32[1,3,16,128] dynamic-slice(stack, j, c0, c0, c0), dynamic_slice_sizes={1,3,16,128}
+  block = f32[3,16,128] bitcast(outer_ds)
+  inner_init = (s32[], f32[16,128], f32[3,16,128]) tuple(c0, g, block)
+  inner = (s32[], f32[16,128], f32[3,16,128]) while(inner_init), condition=bwd_inner_cond, body=bwd_inner_body
+  inner_g = f32[16,128] get-tuple-element(inner), index=1
+  c1 = s32[] constant(1)
+  next_j = s32[] add(j, c1)
+  ROOT t = (s32[], f32[16,128], f32[4,3,16,128]) tuple(next_j, inner_g, stack)
+}
+
+bwd_outer_cond {
+  p = (s32[], f32[16,128], f32[4,3,16,128]) parameter(0)
+  j = s32[] get-tuple-element(p), index=0
+  c4 = s32[] constant(4)
+  ROOT lt = pred[] compare(j, c4), direction=LT
+}
+
+ENTRY main {
+  x = f32[16,128] parameter(0)
+  c0 = s32[] constant(0)
+  zero = f32[] constant(0)
+  stack_init = f32[4,3,16,128] broadcast(zero), dimensions={}
+  fwd_init = (s32[], f32[16,128], f32[4,3,16,128]) tuple(c0, x, stack_init)
+  fwd = (s32[], f32[16,128], f32[4,3,16,128]) while(fwd_init), condition=fwd_outer_cond, body=fwd_outer_body
+  y = f32[16,128] get-tuple-element(fwd), index=1
+  stack = f32[4,3,16,128] get-tuple-element(fwd), index=2
+  bwd_init = (s32[], f32[16,128], f32[4,3,16,128]) tuple(c0, y, stack)
+  bwd = (s32[], f32[16,128], f32[4,3,16,128]) while(bwd_init), condition=bwd_outer_cond, body=bwd_outer_body
+  ROOT g = f32[16,128] get-tuple-element(bwd), index=1
+}
+)",
+      {{"$MODULE", module_name},
+       {"$FWD_INNER", BuildInnerMoveToHostScanHlo("fwd_inner", /*iters=*/3,
+                                                  /*update_x=*/true)}});
+}
+
+void ExpectNoHostComputeOrSyncCopies(const HloModule* module) {
+  for (const HloComputation* computation : module->computations()) {
+    for (const HloInstruction* instruction : computation->instructions()) {
+      EXPECT_FALSE(host_offload_utils::ComputeTypeIsHost(instruction))
+          << instruction->ToString();
+      EXPECT_FALSE(
+          host_offload_utils::IsSynchronousCopyFromOrToHost(instruction))
+          << instruction->ToString();
+    }
+  }
+}
+
+TEST_F(HostOffloaderTest, NestedScanOffloadsStackedBufferOnceAtOuterLevel) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(
+                           BuildNestedScanOffloadHlo("nested_scan_offload")));
+
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_FALSE(HaveRemainingOffloadAnnotations(module.get()));
+  HloVerifier layout_verifier(/*layout_sensitive=*/true,
+                              /*allow_mixed_precision=*/true);
+  EXPECT_OK(layout_verifier.Run(module.get()).status());
+
+  // The outer DynamicUpdateSlice is the only device to host transfer: it
+  // writes each block from device into the stacked host buffer once per outer
+  // iteration. The block buffer and the inner update stay on device.
+  HloInstruction* outer_dus = FindInstruction(module.get(), "outer_dus");
+  ASSERT_NE(outer_dus, nullptr);
+  TestShapeHasMemorySpace(outer_dus->shape(), Layout::kHostMemorySpace);
+  TestShapeHasMemorySpace(outer_dus->operand(0)->shape(),
+                          Layout::kHostMemorySpace);
+  TestShapeHasMemorySpace(outer_dus->operand(1)->shape(),
+                          Layout::kDefaultMemorySpace);
+  HloInstruction* inner_dus = FindInstruction(module.get(), "inner_dus");
+  ASSERT_NE(inner_dus, nullptr);
+  TestShapeHasMemorySpace(inner_dus->shape(), Layout::kDefaultMemorySpace);
+  TestShapeHasMemorySpace(inner_dus->operand(1)->shape(),
+                          Layout::kDefaultMemorySpace);
+
+  // The outer DynamicSlice is the only host to device transfer.
+  HloInstruction* outer_ds = FindInstruction(module.get(), "outer_ds");
+  ASSERT_NE(outer_ds, nullptr);
+  TestShapeHasMemorySpace(outer_ds->operand(0)->shape(),
+                          Layout::kHostMemorySpace);
+  TestShapeHasMemorySpace(outer_ds->shape(), Layout::kDefaultMemorySpace);
+  HloInstruction* inner_ds = FindInstruction(module.get(), "inner_ds");
+  ASSERT_NE(inner_ds, nullptr);
+  TestShapeHasMemorySpace(inner_ds->operand(0)->shape(),
+                          Layout::kDefaultMemorySpace);
+
+  // The stacked buffer lives in one host AllocateBuffer that both outer loops
+  // carry in host memory.
+  ExpectNoHostComputeOrSyncCopies(module.get());
+  int64_t host_allocate_buffers = 0;
+  for (const HloComputation* computation : module->computations()) {
+    for (const HloInstruction* instruction : computation->instructions()) {
+      if (instruction->IsCustomCall("AllocateBuffer") &&
+          instruction->shape().layout().memory_space() ==
+              Layout::kHostMemorySpace) {
+        ++host_allocate_buffers;
+        EXPECT_EQ(instruction->shape().dimensions(),
+                  outer_dus->shape().dimensions());
+      }
+    }
+  }
+  EXPECT_EQ(host_allocate_buffers, 1);
+  for (const absl::string_view name : {"fwd", "bwd"}) {
+    HloInstruction* loop = FindInstruction(module.get(), name);
+    ASSERT_NE(loop, nullptr);
+    TestShapeHasMemorySpace(ShapeUtil::GetSubshape(loop->shape(), {2}),
+                            Layout::kHostMemorySpace);
+    TestShapeHasMemorySpace(
+        ShapeUtil::GetSubshape(
+            loop->while_body()->parameter_instruction(0)->shape(), {2}),
+        Layout::kHostMemorySpace);
+  }
+}
+
+// The block is also read by device compute after the inner loop, so it is not
+// lifted; offloading still starts at the inner DynamicUpdateSlice.
+TEST_F(HostOffloaderTest, NestedScanBlockReadOnDeviceIsNotLifted) {
+  const std::string hlo_string = absl::StrCat(
+      "HloModule nested_scan_block_used_on_device\n",
+      BuildInnerMoveToHostScanHlo("inner", /*iters=*/3, /*update_x=*/false),
+      R"(
+ENTRY main {
+  x = f32[16,128] parameter(0)
+  c0 = s32[] constant(0)
+  zero = f32[] constant(0)
+  block_init = f32[3,16,128] broadcast(zero), dimensions={}
+  inner_init = (s32[], f32[16,128], f32[3,16,128]) tuple(c0, x, block_init)
+  inner = (s32[], f32[16,128], f32[3,16,128]) while(inner_init), condition=inner_cond, body=inner_body
+  inner_block = f32[3,16,128] get-tuple-element(inner), index=2
+  device_use = f32[3,16,128] tanh(inner_block)
+  device_use_mtd = f32[3,16,128] custom-call(device_use), custom_call_target="MoveToDevice"
+  stack_init = f32[4,3,16,128] broadcast(zero), dimensions={}
+  block_bitcast = f32[1,3,16,128] bitcast(inner_block)
+  outer_dus = f32[4,3,16,128] dynamic-update-slice(stack_init, block_bitcast, c0, c0, c0, c0)
+  outer_mtd = f32[4,3,16,128] custom-call(outer_dus), custom_call_target="MoveToDevice"
+  ROOT y = (f32[3,16,128], f32[4,3,16,128]) tuple(device_use_mtd, outer_mtd)
+}
+)");
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+  EXPECT_TRUE(changed);
+
+  HloInstruction* inner_dus = FindInstruction(module.get(), "inner_dus");
+  ASSERT_NE(inner_dus, nullptr);
+  TestShapeHasMemorySpace(inner_dus->shape(), Layout::kHostMemorySpace);
+  TestShapeHasMemorySpace(inner_dus->operand(1)->shape(),
+                          Layout::kDefaultMemorySpace);
+  HloInstruction* outer_dus = FindInstruction(module.get(), "outer_dus");
+  ASSERT_NE(outer_dus, nullptr);
+  TestShapeHasMemorySpace(outer_dus->operand(0)->shape(),
+                          Layout::kDefaultMemorySpace);
+}
+
+// The outer scope also stacks a value the user did not move to host into the
+// block, so writing the whole block to host would offload more than asked.
+TEST_F(HostOffloaderTest, NestedScanBlockWithDeviceDataIsNotLifted) {
+  const std::string hlo_string = absl::StrCat(
+      "HloModule nested_scan_block_with_device_data\n",
+      BuildInnerMoveToHostScanHlo("inner", /*iters=*/2, /*update_x=*/false),
+      R"(
+ENTRY main {
+  x = f32[16,128] parameter(0)
+  c0 = s32[] constant(0)
+  c2 = s32[] constant(2)
+  zero = f32[] constant(0)
+  block_init = f32[3,16,128] broadcast(zero), dimensions={}
+  inner_init = (s32[], f32[16,128], f32[3,16,128]) tuple(c0, x, block_init)
+  inner = (s32[], f32[16,128], f32[3,16,128]) while(inner_init), condition=inner_cond, body=inner_body
+  inner_block = f32[3,16,128] get-tuple-element(inner), index=2
+  device_value = f32[16,128] tanh(x)
+  device_value_bitcast = f32[1,16,128] bitcast(device_value)
+  mixed_block = f32[3,16,128] dynamic-update-slice(inner_block, device_value_bitcast, c2, c0, c0)
+  block_bitcast = f32[1,3,16,128] bitcast(mixed_block)
+  stack_init = f32[4,3,16,128] broadcast(zero), dimensions={}
+  outer_dus = f32[4,3,16,128] dynamic-update-slice(stack_init, block_bitcast, c0, c0, c0, c0)
+  ROOT out = f32[4,3,16,128] custom-call(outer_dus), custom_call_target="MoveToDevice"
+}
+)");
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+  EXPECT_TRUE(changed);
+
+  HloInstruction* inner_dus = FindInstruction(module.get(), "inner_dus");
+  ASSERT_NE(inner_dus, nullptr);
+  TestShapeHasMemorySpace(inner_dus->shape(), Layout::kHostMemorySpace);
+  HloInstruction* outer_dus = FindInstruction(module.get(), "outer_dus");
+  ASSERT_NE(outer_dus, nullptr);
+  TestShapeHasMemorySpace(outer_dus->operand(0)->shape(),
+                          Layout::kDefaultMemorySpace);
+}
+
+// An intermediate DUS in a two step block escapes to device compute, so
+// neither MoveToHost may lift to outer_dus regardless of processing order.
+TEST_F(HostOffloaderTest, NestedScanIntermediateBlockReadOnDeviceIsNotLifted) {
+  const absl::string_view hlo_string = R"(
+HloModule nested_scan_intermediate_block_read
+
+ENTRY main {
+  x0 = f32[16,128] parameter(0)
+  x1 = f32[16,128] parameter(1)
+  c0 = s32[] constant(0)
+  c1 = s32[] constant(1)
+  zero = f32[] constant(0)
+  block_init = f32[2,16,128] broadcast(zero), dimensions={}
+  mth_1 = f32[16,128] custom-call(x1), custom_call_target="MoveToHost"
+  mth_1_bitcast = f32[1,16,128] bitcast(mth_1)
+  mth_0 = f32[16,128] custom-call(x0), custom_call_target="MoveToHost"
+  mth_0_bitcast = f32[1,16,128] bitcast(mth_0)
+  block_0 = f32[2,16,128] dynamic-update-slice(block_init, mth_0_bitcast, c0, c0, c0)
+  device_use = f32[2,16,128] tanh(block_0)
+  device_use_mtd = f32[2,16,128] custom-call(device_use), custom_call_target="MoveToDevice"
+  block_1 = f32[2,16,128] dynamic-update-slice(block_0, mth_1_bitcast, c1, c0, c0)
+  block_bitcast = f32[1,2,16,128] bitcast(block_1)
+  stack_init = f32[4,2,16,128] broadcast(zero), dimensions={}
+  outer_dus = f32[4,2,16,128] dynamic-update-slice(stack_init, block_bitcast, c0, c0, c0, c0)
+  outer_mtd = f32[4,2,16,128] custom-call(outer_dus), custom_call_target="MoveToDevice"
+  ROOT y = (f32[2,16,128], f32[4,2,16,128]) tuple(device_use_mtd, outer_mtd)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+  EXPECT_TRUE(changed);
+
+  HloInstruction* block_0 = FindInstruction(module.get(), "block_0");
+  ASSERT_NE(block_0, nullptr);
+  TestShapeHasMemorySpace(block_0->shape(), Layout::kHostMemorySpace);
+  HloInstruction* block_1 = FindInstruction(module.get(), "block_1");
+  ASSERT_NE(block_1, nullptr);
+  TestShapeHasMemorySpace(block_1->shape(), Layout::kHostMemorySpace);
+  HloInstruction* outer_dus = FindInstruction(module.get(), "outer_dus");
+  ASSERT_NE(outer_dus, nullptr);
+  TestShapeHasMemorySpace(outer_dus->operand(0)->shape(),
+                          Layout::kDefaultMemorySpace);
+  // Lifting mth_1 before mth_0 would walk outer_dus twice and stack a second
+  // host compute copy on top of the MoveToDevice copy.
+  HloInstruction* y = module->entry_computation()->root_instruction();
+  EXPECT_EQ(y->operand(1)->opcode(), HloOpcode::kCopy);
+  EXPECT_EQ(y->operand(1)->operand(0), outer_dus);
+}
+
+// MoveToHost on an AllocateBuffer feeding inner_dus operand 0 places the
+// AllocateBuffer in host memory directly, so inner_dus must not be lifted to
+// outer_dus and left on device with a host operand 0 (whether mth_buf or
+// mth_val is visited first in postorder, even across call and bitcast hops).
+TEST_F(HostOffloaderTest, MoveToHostAllocateBufferFeedingDusOperand0NotLifted) {
+  const absl::string_view kBufFirstHlo = R"(
+HloModule host_alloc_operand0_buf_first
+
+ENTRY main {
+  x = f32[16,128] parameter(0)
+  c0 = s32[] constant(0)
+  zero = f32[] constant(0)
+  block_alloc = f32[3,16,128] custom-call(), custom_call_target="AllocateBuffer"
+  mth_buf = f32[3,16,128] custom-call(block_alloc), custom_call_target="MoveToHost"
+  mth_buf_bc = f32[3,16,128] bitcast(mth_buf)
+  mth_val = f32[16,128] custom-call(x), custom_call_target="MoveToHost"
+  mth_val_bc = f32[1,16,128] bitcast(mth_val)
+  inner_dus = f32[3,16,128] dynamic-update-slice(mth_buf_bc, mth_val_bc, c0, c0, c0)
+  inner_bc = f32[1,3,16,128] bitcast(inner_dus)
+  stack_init = f32[4,3,16,128] broadcast(zero), dimensions={}
+  outer_dus = f32[4,3,16,128] dynamic-update-slice(stack_init, inner_bc, c0, c0, c0, c0)
+  ROOT out = f32[4,3,16,128] custom-call(outer_dus), custom_call_target="MoveToDevice"
+}
+)";
+  const absl::string_view kValFirstHlo = R"(
+HloModule host_alloc_operand0_val_first
+
+callee {
+  val_param = f32[16,128] parameter(0)
+  buf_param = f32[3,16,128] parameter(1)
+  val_bc = f32[1,16,128] bitcast(val_param)
+  buf_bc = f32[3,16,128] bitcast(buf_param)
+  c0 = s32[] constant(0)
+  ROOT inner_dus = f32[3,16,128] dynamic-update-slice(buf_bc, val_bc, c0, c0, c0)
+}
+
+ENTRY main {
+  x = f32[16,128] parameter(0)
+  c0 = s32[] constant(0)
+  zero = f32[] constant(0)
+  block_alloc = f32[3,16,128] custom-call(), custom_call_target="AllocateBuffer"
+  mth_val = f32[16,128] custom-call(x), custom_call_target="MoveToHost"
+  mth_buf = f32[3,16,128] custom-call(block_alloc), custom_call_target="MoveToHost"
+  called = f32[3,16,128] call(mth_val, mth_buf), to_apply=callee
+  inner_bc = f32[1,3,16,128] bitcast(called)
+  stack_init = f32[4,3,16,128] broadcast(zero), dimensions={}
+  outer_dus = f32[4,3,16,128] dynamic-update-slice(stack_init, inner_bc, c0, c0, c0, c0)
+  ROOT out = f32[4,3,16,128] custom-call(outer_dus), custom_call_target="MoveToDevice"
+}
+)";
+  for (const bool mth_val_first : {false, true}) {
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         ParseAndReturnVerifiedModule(
+                             mth_val_first ? kValFirstHlo : kBufFirstHlo));
+    const std::vector<HloInstruction*> postorder =
+        module->entry_computation()->MakeInstructionPostOrder();
+    const auto pos = [&](absl::string_view name) {
+      return absl::c_find(postorder, FindInstruction(module.get(), name)) -
+             postorder.begin();
+    };
+    if (mth_val_first) {
+      ASSERT_LT(pos("mth_val"), pos("mth_buf"));
+    } else {
+      ASSERT_LT(pos("mth_buf"), pos("mth_val"));
+    }
+
+    ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+    EXPECT_TRUE(changed);
+
+    HloInstruction* inner_dus = FindInstruction(module.get(), "inner_dus");
+    ASSERT_NE(inner_dus, nullptr);
+    TestShapeHasMemorySpace(inner_dus->operand(0)->shape(),
+                            Layout::kHostMemorySpace);
+    TestShapeHasMemorySpace(inner_dus->shape(), Layout::kHostMemorySpace);
+    HloInstruction* outer_dus = FindInstruction(module.get(), "outer_dus");
+    ASSERT_NE(outer_dus, nullptr);
+    TestShapeHasMemorySpace(outer_dus->operand(0)->shape(),
+                            Layout::kDefaultMemorySpace);
+  }
 }
 
 }  // namespace

@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <iterator>
@@ -8488,20 +8489,48 @@ absl::Status AlgebraicSimplifierVisitor::HandleDynamicUpdateSlice(
     // to be rewritten to a pad. Unfortunately, the host memory space is only
     // set after HostOffloader is run, so we pattern match here. After
     // HostOffloader is run the broadcast should be rewritten to an
-    // AllocateBuffer so this dus->pad rewrite won't apply anymore.
-    auto is_host_offloading = [&](HloInstruction* hlo) {
-      const auto custom_call_pattern =
-          m::CustomCall({memory_annotations::kMoveToHostCustomCallTarget});
-      if (Match(hlo, custom_call_pattern)) {
-        return true;
-      }
-
-      const auto formatting_op =
-          m::AnyOf<HloInstruction>(m::Reshape(), m::Bitcast(), m::Copy());
-      while (Match(hlo, formatting_op)) {
-        hlo = hlo->mutable_operand(0);
-        if (Match(hlo, custom_call_pattern)) {
+    // AllocateBuffer so this dus->pad rewrite won't apply anymore. A nested
+    // scan writes a whole block filled by an inner DUS chain or inner while
+    // loop, so the walk also follows DUS, tuple, and while operands.
+    auto is_host_offloading = [](HloInstruction* root) {
+      using host_offload_utils::InstructionAndShapeIndex;
+      std::vector<InstructionAndShapeIndex> worklist = {
+          InstructionAndShapeIndex(root)};
+      absl::flat_hash_set<InstructionAndShapeIndex> visited;
+      for (size_t idx = 0; idx < worklist.size(); ++idx) {
+        InstructionAndShapeIndex current = worklist[idx];
+        if (!visited.insert(current).second) {
+          continue;
+        }
+        HloInstruction* instr = current.instruction;
+        ShapeIndex& index = current.shape_index;
+        if (instr->IsCustomCall(
+                memory_annotations::kMoveToHostCustomCallTarget)) {
           return true;
+        }
+        if (HloPredicateIsOp<HloOpcode::kReshape, HloOpcode::kBitcast,
+                             HloOpcode::kCopy, HloOpcode::kOptimizationBarrier>(
+                instr)) {
+          worklist.emplace_back(instr->mutable_operand(0), std::move(index));
+        } else if (instr->opcode() == HloOpcode::kDynamicUpdateSlice &&
+                   index.empty()) {
+          worklist.emplace_back(instr->mutable_operand(0));
+          worklist.emplace_back(instr->mutable_operand(1));
+        } else if (instr->opcode() == HloOpcode::kGetTupleElement) {
+          index.push_front(instr->tuple_index());
+          worklist.emplace_back(instr->mutable_operand(0), std::move(index));
+        } else if (instr->opcode() == HloOpcode::kTuple && !index.empty()) {
+          const int64_t elem = index.front();
+          index.pop_front();
+          worklist.emplace_back(instr->mutable_operand(elem), std::move(index));
+        } else if (instr->opcode() == HloOpcode::kWhile) {
+          worklist.emplace_back(instr->while_body()->root_instruction(), index);
+          worklist.emplace_back(instr->mutable_operand(0), std::move(index));
+        } else if (instr->opcode() == HloOpcode::kCall &&
+                   instr->called_computations().size() == 1) {
+          worklist.emplace_back(
+              instr->called_computations().front()->root_instruction(),
+              std::move(index));
         }
       }
       return false;
