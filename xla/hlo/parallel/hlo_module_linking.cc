@@ -15,8 +15,11 @@ limitations under the License.
 
 #include "xla/hlo/parallel/hlo_module_linking.h"
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <stack>
+#include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"
@@ -31,6 +34,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "xla/hlo/ir/hlo_clone_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -38,6 +42,9 @@ limitations under the License.
 #include "xla/hlo/parallel/hlo_linking_manifest.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/service/compilation_environments.h"
+#include "xla/service/computation_layout.h"
+#include "xla/service/hlo_module_config.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla::parallel {
 
@@ -54,8 +61,9 @@ struct TraversalState {
 // Helper class to encapsulate the state and logic of linking HLO computations.
 class HloLinker {
  public:
-  HloLinker(HloModule* module, const HloLinkingManifest& linking_manifest,
-            const HloComputation* root_computation)
+  HloLinker(HloModule* absl_nonnull module,
+            const HloLinkingManifest& linking_manifest,
+            const HloComputation* absl_nonnull root_computation)
       : module_(module),
         linking_manifest_(linking_manifest),
         root_computation_(root_computation),
@@ -126,27 +134,46 @@ class HloLinker {
   }
 
   // Pushes dependencies of `principal` onto stack_ if they are stubs
-  // that need to be linked.
+  // that need to be linked (including stubs called inside non-stub
+  // subcomputations on the same execution thread, such as non-split `kCall`,
+  // `kWhile`, or `kConditional`).
   void PushDependencies(const HloComputation* principal) {
     VLOG(6) << "Processing callees:";
-    std::vector<HloInstruction*> post_order_instrs =
-        principal->MakeInstructionPostOrder();
-    for (const HloInstruction* caller : post_order_instrs) {
-      if (caller->opcode() != HloOpcode::kCall) {
+    absl::flat_hash_set<const HloComputation*> visited;
+    std::vector<const HloComputation*> worklist = {principal};
+    while (!worklist.empty()) {
+      const HloComputation* current = worklist.back();
+      worklist.pop_back();
+      if (!visited.insert(current).second) {
         continue;
       }
-      HloComputation* callee = caller->to_apply();
-
-      // If callee is a stub it will be in the linking manifest.
-      // Non-stub callees within the same source module are handled
-      // automatically by CloneInContext.
-      if (auto it = linking_manifest_.stub_links.find(callee);
-          it != linking_manifest_.stub_links.end()) {
-        // Only push if its principal hasn't been mapped yet.
-        if (clone_context_.FindComputation(callee) == nullptr) {
-          const HloComputation* callee_principal = it->second;
-          stack_.push({callee_principal, callee, false});
+      std::vector<const HloComputation*> to_visit;
+      for (const HloInstruction* inst : current->MakeInstructionPostOrder()) {
+        if (inst->opcode() == HloOpcode::kCall) {
+          HloComputation* callee = inst->to_apply();
+          // If callee is a stub it will be in the linking manifest.
+          // Non-stub callees within the same source module are handled
+          // automatically by CloneInContext.
+          if (auto it = linking_manifest_.stub_links.find(callee);
+              it != linking_manifest_.stub_links.end()) {
+            // Only push if its principal hasn't been mapped yet.
+            if (clone_context_.FindComputation(callee) == nullptr) {
+              const HloComputation* callee_principal = it->second;
+              stack_.push({callee_principal, callee, false});
+            }
+            continue;
+          }
         }
+        for (const HloComputation* subcomputation :
+             inst->called_computations()) {
+          if (subcomputation->execution_thread() ==
+              current->execution_thread()) {
+            to_visit.push_back(subcomputation);
+          }
+        }
+      }
+      for (auto it = to_visit.rbegin(); it != to_visit.rend(); ++it) {
+        worklist.push_back(*it);
       }
     }
   }
@@ -175,9 +202,9 @@ class HloLinker {
     return linked_computation;
   }
 
-  HloModule* module_;
+  HloModule* absl_nonnull module_;
   const HloLinkingManifest& linking_manifest_;
-  const HloComputation* root_computation_;
+  const HloComputation* absl_nonnull root_computation_;
 
   // Cycle detection.
   absl::flat_hash_set<const HloComputation*> being_linked_;
@@ -189,6 +216,68 @@ class HloLinker {
 };
 }  // namespace
 
+absl::StatusOr<HloComputation* absl_nonnull> LinkComputationInto(
+    HloModule* absl_nonnull module, const HloLinkingManifest& linking_manifest,
+    const HloComputation* absl_nonnull root_computation) {
+  if (module == nullptr) {
+    return absl::InvalidArgumentError("Target module must not be null.");
+  }
+  if (root_computation->parent() == module) {
+    return absl::InvalidArgumentError(
+        "root_computation must belong to a different module than target "
+        "module.");
+  }
+  VLOG(6) << "Root computation: " << root_computation->name();
+  HloLinker linker(module, linking_manifest, root_computation);
+  ABSL_ASSIGN_OR_RETURN(HloComputation * linked_clone_ptr, linker.Link());
+
+  // Snapshot entry-level configs before `ReplaceEntryComputation`, which resets
+  // entry layout, aliasing, and buffer-donor configs.
+  const HloModule* source_module = root_computation->parent();
+  const bool preserve_entry_configs =
+      source_module != nullptr && root_computation->IsEntryComputation();
+  std::optional<ComputationLayout> saved_entry_layout;
+  std::optional<HloInputOutputAliasConfig> saved_alias_config;
+  std::optional<HloBufferDonorConfig> saved_donor_config;
+  std::optional<FrontendAttributes> saved_frontend_attributes;
+  if (preserve_entry_configs) {
+    if (source_module->config().has_entry_computation_layout()) {
+      saved_entry_layout = source_module->entry_computation_layout();
+    }
+    saved_alias_config = source_module->input_output_alias_config();
+    saved_donor_config = source_module->buffer_donor_config();
+    saved_frontend_attributes = source_module->frontend_attributes();
+  }
+
+  module->ReplaceEntryComputation(linked_clone_ptr);
+  if (preserve_entry_configs) {
+    if (saved_entry_layout.has_value()) {
+      *module->mutable_entry_computation_layout() =
+          std::move(*saved_entry_layout);
+    } else {
+      module->mutable_config().SetComputationLayoutIfExists(
+          linked_clone_ptr->ComputeProgramShape());
+    }
+    module->set_input_output_alias_config(std::move(*saved_alias_config));
+    module->set_buffer_donor_config(std::move(*saved_donor_config));
+    module->set_frontend_attributes(std::move(*saved_frontend_attributes));
+    // Keep the target module's canonical ID (matching `HloModule::Clone` for
+    // freshly created modules while retaining an existing target's ID) so
+    // `DumpHloModuleMetadata` does not collide with `source_module`.
+    const int64_t target_canonical_module_id =
+        module->metadata()->proto().canonical_module_id();
+    *module->metadata() = source_module->metadata();
+    module->metadata()->set_canonical_module_id(target_canonical_module_id);
+  } else {
+    module->mutable_config().SetComputationLayoutIfExists(
+        linked_clone_ptr->ComputeProgramShape());
+  }
+  xla::HloDCE dce_pass;
+  ABSL_RETURN_IF_ERROR(dce_pass.Run(module).status());
+  module->CleanupComputations();
+  return linked_clone_ptr;
+}
+
 absl::StatusOr<std::unique_ptr<HloModule>> LinkComputation(
     const HloLinkingManifest& linking_manifest,
     const HloComputation* absl_nonnull root_computation) {
@@ -198,14 +287,9 @@ absl::StatusOr<std::unique_ptr<HloModule>> LinkComputation(
       std::make_unique<CompilationEnvironments>(
           *linking_manifest.compilation_environment));
 
-  HloLinker linker(linked_module.get(), linking_manifest, root_computation);
-  ABSL_ASSIGN_OR_RETURN(HloComputation * linked_clone_ptr, linker.Link());
-
-  linked_module->ReplaceEntryComputation(linked_clone_ptr);
-  linked_module->mutable_config().SetComputationLayoutIfExists(
-      linked_clone_ptr->ComputeProgramShape());
-  xla::HloDCE dce_pass;
-  ABSL_RETURN_IF_ERROR(dce_pass.Run(linked_module.get()).status());
+  ABSL_RETURN_IF_ERROR(LinkComputationInto(linked_module.get(),
+                                           linking_manifest, root_computation)
+                           .status());
 
   if (VLOG_IS_ON(6)) {
     for (const HloComputation* comp : linked_module->computations()) {
