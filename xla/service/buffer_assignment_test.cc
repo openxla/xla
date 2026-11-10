@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/service/buffer_assignment.h"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -31,6 +32,7 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
@@ -8783,6 +8785,1015 @@ TEST_F(BufferAssignmentTest, PerAllocationHloAccessors) {
   EXPECT_FALSE(assignment->PeakMemoryLogicalBuffers(alloc).empty());
   EXPECT_TRUE(assignment->CrossColorBuffers(alloc).empty());
   EXPECT_FALSE(assignment->MemoryUsageReport(alloc, "").empty());
+}
+
+using NonSequentialAlgorithm =
+    buffer_assignment::AssignmentAlgorithmForComputationsWithoutOrderingProto;
+
+struct OrderAndAlgorithmCase {
+  BufferAssigner::BufferOrder buffer_order;
+  NonSequentialAlgorithm::Value algorithm;
+  absl::string_view label;
+};
+
+int64_t BufferSizeBytesZeroTuples(const BufferValue& buffer) {
+  return buffer.shape().IsTuple() ? 0 : BufferSizeBytes(buffer);
+}
+
+BufferAssignment::LiveRangeInterferenceOptions
+MakeCallStartCustomInterferenceOptions(
+    std::function<std::optional<bool>(const HloAliasAnalysis&, const HloValue&,
+                                      const HloValue&)>
+        interferes = nullptr) {
+  BufferAssignment::LiveRangeInterferenceOptions opts;
+  opts.has_custom_interference = [](const HloAliasAnalysis&,
+                                    const HloValue& value) -> bool {
+    return absl::StartsWith(value.instruction()->name(), "call-start") &&
+           value.index() == ShapeIndex{2, 0};
+  };
+  opts.interferes =
+      interferes != nullptr
+          ? std::move(interferes)
+          : [](const HloAliasAnalysis&, const HloValue&,
+               const HloValue&) -> std::optional<bool> { return std::nullopt; };
+  return opts;
+}
+
+absl::StatusOr<std::unique_ptr<BufferAssignment>> RunScheduledAssignment(
+    HloModule* module, const AliasInfo* alias_info,
+    BufferAssigner::Options opts) {
+  return BufferAssigner::Run(
+      module, std::make_unique<SequentialHloOrdering>(module->schedule()),
+      &BufferSizeBytesZeroTuples, alias_info,
+      [](LogicalBuffer::Color) { return 1; }, std::move(opts));
+}
+
+absl::StatusOr<BufferAllocation::Slice> GetNamedSlice(
+    const HloModule& module, const BufferAssignment& buffers,
+    absl::string_view name, const ShapeIndex& index = {}) {
+  const HloInstruction* instruction =
+      module.entry_computation()->GetInstructionWithName(name);
+  if (instruction == nullptr) {
+    return absl::NotFoundError(absl::StrCat("Instruction not found: ", name));
+  }
+  return buffers.GetUniqueSlice(instruction, index);
+}
+
+TEST_F(BufferAssignmentTest, CustomInterferenceConsolidatesAscendingSizes) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main, is_scheduled=true
+
+ENTRY main {
+  p0 = s32[1024]{0} parameter(0)
+  p_small = s32[512]{0} parameter(1)
+  call-start.0 = ((), (), (s32[1024]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-start.1 = ((), (), (s32[2048]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.0 = () call-done(call-start.0)
+  call-start.2 = ((), (), (s32[4096]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-start.other_core = ((), (), (s32[1024]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.1 = () call-done(call-start.1)
+  live_out_mid = s32[1024]{0} add(p0, p0)
+  mid_temp = s32[512]{0} negate(p_small)
+  call-done.2 = () call-done(call-start.2)
+  call-start.3 = ((), (), (s32[1024]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.3 = () call-done(call-start.3)
+  call-done.other_core = () call-done(call-start.other_core)
+  post_out = s32[512]{0} add(mid_temp, p_small)
+  ROOT out = (s32[1024]{0}, s32[512]{0}) tuple(live_out_mid, post_out)
+}
+)hlo";
+
+  constexpr std::array<OrderAndAlgorithmCase, 3> kCases = {{
+      {BufferAssigner::BufferOrder::kTopological,
+       NonSequentialAlgorithm::SPATIAL, "kTopological_SPATIAL"},
+      {BufferAssigner::BufferOrder::kLiveRangeStart,
+       NonSequentialAlgorithm::FAST_MERGE, "kLiveRangeStart_FAST_MERGE"},
+      {BufferAssigner::BufferOrder::kBiggestFirst,
+       NonSequentialAlgorithm::SPATIAL, "kBiggestFirst_SPATIAL"},
+  }};
+
+  for (const OrderAndAlgorithmCase& tc : kCases) {
+    SCOPED_TRACE(tc.label);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+
+    BufferAssigner::Options opts;
+    opts.allocate_buffers_for_constants = true;
+    opts.buffer_order = tc.buffer_order;
+    opts.assignment_algorithm_for_computations_without_ordering = tc.algorithm;
+    opts.must_not_live_out = [](const HloAliasAnalysis&,
+                                const HloInstruction* instruction,
+                                const ShapeIndex&) -> bool {
+      return absl::StartsWith(instruction->name(), "call-start");
+    };
+    opts.live_range_interference_options =
+        MakeCallStartCustomInterferenceOptions(
+            [](const HloAliasAnalysis&, const HloValue& lhs,
+               const HloValue& rhs) -> std::optional<bool> {
+              if (!absl::StartsWith(lhs.instruction()->name(), "call-start") ||
+                  !absl::StartsWith(rhs.instruction()->name(), "call-start") ||
+                  lhs.index() != ShapeIndex{2, 0} ||
+                  rhs.index() != ShapeIndex{2, 0}) {
+                return std::nullopt;
+              }
+              const bool lhs_other =
+                  lhs.instruction()->name() == "call-start.other_core";
+              const bool rhs_other =
+                  rhs.instruction()->name() == "call-start.other_core";
+              return lhs_other != rhs_other;
+            });
+
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<BufferAssignment> buffers,
+        RunScheduledAssignment(module.get(), &alias_info_, std::move(opts)));
+
+    ASSERT_OK_AND_ASSIGN(
+        const BufferAllocation::Slice slice0,
+        GetNamedSlice(*module, *buffers, "call-start.0", {2, 0}));
+    ASSERT_OK_AND_ASSIGN(
+        const BufferAllocation::Slice slice1,
+        GetNamedSlice(*module, *buffers, "call-start.1", {2, 0}));
+    ASSERT_OK_AND_ASSIGN(
+        const BufferAllocation::Slice slice2,
+        GetNamedSlice(*module, *buffers, "call-start.2", {2, 0}));
+    ASSERT_OK_AND_ASSIGN(
+        const BufferAllocation::Slice slice3,
+        GetNamedSlice(*module, *buffers, "call-start.3", {2, 0}));
+    ASSERT_OK_AND_ASSIGN(
+        const BufferAllocation::Slice slice_other,
+        GetNamedSlice(*module, *buffers, "call-start.other_core", {2, 0}));
+    ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice live_out_slice,
+                         GetNamedSlice(*module, *buffers, "live_out_mid"));
+    ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice mid_slice,
+                         GetNamedSlice(*module, *buffers, "mid_temp"));
+
+    EXPECT_EQ(slice0.index(), slice2.index());
+    EXPECT_EQ(slice1.index(), slice2.index());
+    EXPECT_EQ(slice3.index(), slice2.index());
+    EXPECT_EQ(slice0.offset(), slice2.offset());
+    EXPECT_EQ(slice1.offset(), slice2.offset());
+    EXPECT_EQ(slice3.offset(), slice2.offset());
+    EXPECT_FALSE(slice_other.OverlapsWith(slice2));
+    EXPECT_FALSE(live_out_slice.OverlapsWith(slice2));
+    EXPECT_FALSE(mid_slice.OverlapsWith(slice2));
+    // Under kBiggestFirst, CompareLiveOut assigns `post_out` ahead of
+    // `mid_temp`, so `mid_temp` reuses `post_out`'s live out allocation instead
+    // of adding 512 ints of temp memory.
+    const int64_t expected_temp_ints =
+        (tc.buffer_order == BufferAssigner::BufferOrder::kBiggestFirst)
+            ? (4096 + 1024)
+            : (4096 + 1024 + 512);
+    EXPECT_EQ(buffers->temp_allocation_total_size(),
+              expected_temp_ints * static_cast<int64_t>(sizeof(int32_t)));
+  }
+}
+
+TEST_F(BufferAssignmentTest, CustomInterferenceReusesAliasedEntryParam) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main, is_scheduled=true, input_output_alias={ {}: (0, {}) }
+
+ENTRY main {
+  p0 = s32[4096]{0} parameter(0)
+  p0_consumed = s32[4096]{0} negate(p0)
+  call-start.0 = ((), (), (s32[4096]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.0 = () call-done(call-start.0)
+  after_temp = s32[4096]{0} add(p0_consumed, p0_consumed)
+  ROOT out = s32[4096]{0} negate(after_temp)
+}
+)hlo";
+
+  constexpr std::array<OrderAndAlgorithmCase, 2> kCases = {{
+      {BufferAssigner::BufferOrder::kLiveRangeStart,
+       NonSequentialAlgorithm::FAST_MERGE, "kLiveRangeStart_FAST_MERGE"},
+      {BufferAssigner::BufferOrder::kTopological,
+       NonSequentialAlgorithm::SPATIAL, "kTopological_SPATIAL"},
+  }};
+
+  for (const OrderAndAlgorithmCase& tc : kCases) {
+    SCOPED_TRACE(tc.label);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+
+    BufferAssigner::Options opts;
+    opts.allocate_buffers_for_constants = true;
+    opts.allow_reusing_aliased_entry_params_for_temp = true;
+    opts.buffer_order = tc.buffer_order;
+    opts.assignment_algorithm_for_computations_without_ordering = tc.algorithm;
+    opts.live_range_interference_options =
+        MakeCallStartCustomInterferenceOptions();
+
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<BufferAssignment> buffers,
+        RunScheduledAssignment(module.get(), &alias_info_, std::move(opts)));
+
+    ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice p0_slice,
+                         GetNamedSlice(*module, *buffers, "p0"));
+    ASSERT_OK_AND_ASSIGN(
+        const BufferAllocation::Slice call_slice,
+        GetNamedSlice(*module, *buffers, "call-start.0", {2, 0}));
+    ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice after_slice,
+                         GetNamedSlice(*module, *buffers, "after_temp"));
+
+    // Entry parameter p0 is assigned before custom interference call-start.0,
+    // so call-start.0 reuses p0's aliased allocation while p0 is dead between
+    // p0_consumed and out.
+    EXPECT_EQ(call_slice, p0_slice);
+    if (tc.algorithm == NonSequentialAlgorithm::FAST_MERGE) {
+      // Pins that FAST_MERGE keeps aliased entry parameters out of `free_pool_`
+      // even after custom interference reuse (unlike SPATIAL, where
+      // `after_temp` shares `p0_slice` with `out = negate(...)`).
+      EXPECT_FALSE(after_slice.OverlapsWith(p0_slice));
+    } else {
+      EXPECT_EQ(after_slice, p0_slice);
+    }
+  }
+}
+
+TEST_F(BufferAssignmentTest,
+       CustomInterferenceAllowsRegularGapReuseUnderFastMerge) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main, is_scheduled=true
+
+ENTRY main {
+  p0 = s32[4096]{0} parameter(0)
+  before_gap = s32[4096]{0} add(p0, p0)
+  before_sink = s32[1]{0} slice(before_gap), slice={[0:1]}
+  call-start.0 = ((), (), (s32[4096]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.0 = () call-done(call-start.0)
+  mid_gap = s32[4096]{0} add(p0, p0)
+  mid_sink = s32[1]{0} slice(mid_gap), slice={[0:1]}
+  call-start.1 = ((), (), (s32[4096]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.1 = () call-done(call-start.1)
+  after_gap = s32[4096]{0} add(p0, p0)
+  after_sink = s32[1]{0} slice(after_gap), slice={[0:1]}
+  ROOT out = (s32[1]{0}, s32[1]{0}, s32[1]{0}) tuple(before_sink, mid_sink, after_sink)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  BufferAssigner::Options opts;
+  opts.allocate_buffers_for_constants = true;
+  opts.buffer_order = BufferAssigner::BufferOrder::kLiveRangeStart;
+  opts.assignment_algorithm_for_computations_without_ordering =
+      NonSequentialAlgorithm::FAST_MERGE;
+  opts.live_range_interference_options =
+      MakeCallStartCustomInterferenceOptions();
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> buffers,
+      RunScheduledAssignment(module.get(), &alias_info_, std::move(opts)));
+
+  ASSERT_OK_AND_ASSIGN(
+      const BufferAllocation::Slice call0_slice,
+      GetNamedSlice(*module, *buffers, "call-start.0", {2, 0}));
+  ASSERT_OK_AND_ASSIGN(
+      const BufferAllocation::Slice call1_slice,
+      GetNamedSlice(*module, *buffers, "call-start.1", {2, 0}));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice before_slice,
+                       GetNamedSlice(*module, *buffers, "before_gap"));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice mid_slice,
+                       GetNamedSlice(*module, *buffers, "mid_gap"));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice after_slice,
+                       GetNamedSlice(*module, *buffers, "after_gap"));
+
+  EXPECT_EQ(call1_slice, call0_slice);
+  EXPECT_EQ(before_slice, call0_slice);
+  EXPECT_EQ(mid_slice, call0_slice);
+  EXPECT_EQ(after_slice, call0_slice);
+  EXPECT_EQ(buffers->temp_allocation_total_size(),
+            4096 * static_cast<int64_t>(sizeof(int32_t)));
+}
+
+TEST_F(BufferAssignmentTest,
+       CustomInterferenceBestFitSelectsSmallestAllocationUnderFastMerge) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main, is_scheduled=true
+
+ENTRY main {
+  call-start.big = ((), (), (s32[4096]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-start.med = ((), (), (s32[2048]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.big = () call-done(call-start.big)
+  call-done.med = () call-done(call-start.med)
+  call-start.small = ((), (), (s32[1024]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.small = () call-done(call-start.small)
+  ROOT out = () tuple()
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  BufferAssigner::Options opts;
+  opts.allocate_buffers_for_constants = true;
+  opts.buffer_order = BufferAssigner::BufferOrder::kLiveRangeStart;
+  opts.assignment_algorithm_for_computations_without_ordering =
+      NonSequentialAlgorithm::FAST_MERGE;
+  opts.live_range_interference_options =
+      MakeCallStartCustomInterferenceOptions();
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> buffers,
+      RunScheduledAssignment(module.get(), &alias_info_, std::move(opts)));
+
+  ASSERT_OK_AND_ASSIGN(
+      const BufferAllocation::Slice big_slice,
+      GetNamedSlice(*module, *buffers, "call-start.big", {2, 0}));
+  ASSERT_OK_AND_ASSIGN(
+      const BufferAllocation::Slice med_slice,
+      GetNamedSlice(*module, *buffers, "call-start.med", {2, 0}));
+  ASSERT_OK_AND_ASSIGN(
+      const BufferAllocation::Slice small_slice,
+      GetNamedSlice(*module, *buffers, "call-start.small", {2, 0}));
+
+  EXPECT_FALSE(big_slice.OverlapsWith(med_slice));
+  EXPECT_EQ(small_slice.index(), med_slice.index());
+  EXPECT_EQ(small_slice.offset(), med_slice.offset());
+}
+
+TEST_F(BufferAssignmentTest,
+       CustomInterferenceTreatsNonEntryWhileParameterAsRegularBuffer) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main, is_scheduled=true
+
+cond {
+  cp = s32[1024]{0} parameter(0)
+  ROOT c = pred[] constant(false)
+}
+
+body {
+  bp = s32[1024]{0} parameter(0)
+  ROOT inc = s32[1024]{0} add(bp, bp)
+}
+
+ENTRY main {
+  p0 = s32[1024]{0} parameter(0)
+  early = s32[1024]{0} add(p0, p0)
+  call-start.0 = ((), (), (s32[1024]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.0 = () call-done(call-start.0)
+  init = s32[1024]{0} negate(early)
+  while_loop = s32[1024]{0} while(init), condition=cond, body=body
+  ROOT out = s32[1024]{0} add(while_loop, early)
+}
+)hlo";
+
+  constexpr std::array<OrderAndAlgorithmCase, 2> kCases = {{
+      {BufferAssigner::BufferOrder::kLiveRangeStart,
+       NonSequentialAlgorithm::FAST_MERGE, "kLiveRangeStart_FAST_MERGE"},
+      {BufferAssigner::BufferOrder::kTopological,
+       NonSequentialAlgorithm::SPATIAL, "kTopological_SPATIAL"},
+  }};
+
+  for (const OrderAndAlgorithmCase& tc : kCases) {
+    SCOPED_TRACE(tc.label);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+
+    BufferAssigner::Options opts;
+    opts.allocate_buffers_for_constants = true;
+    opts.buffer_order = tc.buffer_order;
+    opts.assignment_algorithm_for_computations_without_ordering = tc.algorithm;
+    opts.live_range_interference_options =
+        MakeCallStartCustomInterferenceOptions();
+
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<BufferAssignment> buffers,
+        RunScheduledAssignment(module.get(), &alias_info_, std::move(opts)));
+
+    ASSERT_OK_AND_ASSIGN(
+        const BufferAllocation::Slice call0_slice,
+        GetNamedSlice(*module, *buffers, "call-start.0", {2, 0}));
+    ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice while_slice,
+                         GetNamedSlice(*module, *buffers, "while_loop"));
+    // `while_loop` (containing non entry `bp`/`cp` kParameter values) stays in
+    // Tier 2, so it runs after Tier 1 `call-start.0` and reuses `call0_slice`
+    // under both FAST_MERGE and SPATIAL.
+    EXPECT_EQ(while_slice, call0_slice);
+  }
+}
+
+TEST_F(BufferAssignmentTest, CustomInterferencePreservesBiggestFirstOrder) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main, is_scheduled=true
+
+ENTRY main {
+  p0 = s32[4096]{0} parameter(0)
+  call-start.small = ((), (), (s32[1024]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.small = () call-done(call-start.small)
+  ROOT big_out = s32[4096]{0} add(p0, p0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  BufferAssigner::Options opts;
+  opts.allocate_buffers_for_constants = true;
+  opts.buffer_order = BufferAssigner::BufferOrder::kBiggestFirst;
+  opts.assignment_algorithm_for_computations_without_ordering =
+      NonSequentialAlgorithm::SPATIAL;
+  opts.live_range_interference_options =
+      MakeCallStartCustomInterferenceOptions();
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> buffers,
+      RunScheduledAssignment(module.get(), &alias_info_, std::move(opts)));
+
+  ASSERT_OK_AND_ASSIGN(
+      const BufferAllocation::Slice call_slice,
+      GetNamedSlice(*module, *buffers, "call-start.small", {2, 0}));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice big_out_slice,
+                       GetNamedSlice(*module, *buffers, "big_out"));
+
+  EXPECT_EQ(call_slice.index(), big_out_slice.index());
+  EXPECT_EQ(buffers->temp_allocation_total_size(), 0);
+}
+
+TEST_F(BufferAssignmentTest,
+       LiveRangeInterferenceOptionWithNoCustomBuffersIsNoOp) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main, is_scheduled=true
+
+ENTRY main {
+  c = s32[1024]{0} constant({...})
+  p0 = s32[1024]{0} parameter(0)
+  ROOT out = (s32[1024]{0}, s32[1024]{0}) tuple(c, p0)
+}
+)hlo";
+
+  auto run = [&](bool with_options)
+      -> absl::StatusOr<
+          std::pair<BufferAllocation::Index, BufferAllocation::Index>> {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnVerifiedModule(kHlo));
+    BufferAssigner::Options opts;
+    opts.allocate_buffers_for_constants = true;
+    opts.buffer_order = BufferAssigner::BufferOrder::kTopological;
+    opts.assignment_algorithm_for_computations_without_ordering =
+        NonSequentialAlgorithm::SPATIAL;
+    if (with_options) {
+      opts.live_range_interference_options =
+          MakeCallStartCustomInterferenceOptions();
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<BufferAssignment> buffers,
+        RunScheduledAssignment(module.get(), &alias_info_, std::move(opts)));
+    ABSL_ASSIGN_OR_RETURN(const BufferAllocation::Slice c_slice,
+                          GetNamedSlice(*module, *buffers, "c"));
+    ABSL_ASSIGN_OR_RETURN(const BufferAllocation::Slice p0_slice,
+                          GetNamedSlice(*module, *buffers, "p0"));
+    return std::make_pair(c_slice.index(), p0_slice.index());
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      (std::pair<BufferAllocation::Index, BufferAllocation::Index> baseline),
+      run(/*with_options=*/false));
+  ASSERT_OK_AND_ASSIGN(
+      (std::pair<BufferAllocation::Index, BufferAllocation::Index> with_opts),
+      run(/*with_options=*/true));
+  // Baseline topological order assigns `c` ahead of `p0`; enabling tiering
+  // without custom interference buffers would have inverted this order.
+  EXPECT_LT(baseline.first, baseline.second);
+  EXPECT_EQ(with_opts, baseline);
+}
+
+TEST_F(BufferAssignmentTest,
+       FixedOffsetCustomInterferenceDoesNotReorderNonFixedBuffers) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main, is_scheduled=true
+
+ENTRY main {
+  c = s32[1024]{0} constant({...})
+  p0 = s32[1024]{0} parameter(0)
+  fixed_op = s32[1024]{0} add(p0, p0)
+  ROOT out = (s32[1024]{0}, s32[1024]{0}, s32[1024]{0}) tuple(c, p0, fixed_op)
+}
+)hlo";
+
+  auto run = [&](bool with_custom_interference)
+      -> absl::StatusOr<
+          std::pair<BufferAllocation::Index, BufferAllocation::Index>> {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnVerifiedModule(kHlo));
+    BufferAssigner::Options opts;
+    opts.allocate_buffers_for_constants = true;
+    opts.buffer_order = BufferAssigner::BufferOrder::kTopological;
+    opts.assignment_algorithm_for_computations_without_ordering =
+        NonSequentialAlgorithm::SPATIAL;
+    opts.fixed_offset = [](const HloAliasAnalysis&,
+                           const HloInstruction* instruction,
+                           const ShapeIndex& index) -> std::optional<int64_t> {
+      if (instruction->name() == "fixed_op" && index.empty()) {
+        return 0;
+      }
+      return std::nullopt;
+    };
+    if (with_custom_interference) {
+      BufferAssignment::LiveRangeInterferenceOptions live_range_opts;
+      live_range_opts.has_custom_interference =
+          [](const HloAliasAnalysis&, const HloValue& value) -> bool {
+        return value.instruction()->name() == "fixed_op" &&
+               value.index().empty();
+      };
+      live_range_opts.interferes = [](const HloAliasAnalysis&, const HloValue&,
+                                      const HloValue&) -> std::optional<bool> {
+        return std::nullopt;
+      };
+      opts.live_range_interference_options = live_range_opts;
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<BufferAssignment> buffers,
+        RunScheduledAssignment(module.get(), &alias_info_, std::move(opts)));
+    ABSL_ASSIGN_OR_RETURN(const BufferAllocation::Slice c_slice,
+                          GetNamedSlice(*module, *buffers, "c"));
+    ABSL_ASSIGN_OR_RETURN(const BufferAllocation::Slice p0_slice,
+                          GetNamedSlice(*module, *buffers, "p0"));
+    return std::make_pair(c_slice.index(), p0_slice.index());
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      (std::pair<BufferAllocation::Index, BufferAllocation::Index> baseline),
+      run(/*with_custom_interference=*/false));
+  ASSERT_OK_AND_ASSIGN(
+      (std::pair<BufferAllocation::Index, BufferAllocation::Index> with_opts),
+      run(/*with_custom_interference=*/true));
+  // Baseline topological order assigns `c` ahead of `p0`.
+  EXPECT_LT(baseline.first, baseline.second);
+  EXPECT_EQ(with_opts, baseline);
+}
+
+TEST_F(BufferAssignmentTest,
+       CustomInterferenceTwoWayBestFitAndMustNotLiveOutUnderFastMerge) {
+  constexpr absl::string_view kAliasedSmallerHlo = R"hlo(
+HloModule main, is_scheduled=true, input_output_alias={ {}: (0, {}) }
+
+ENTRY main {
+  p0 = s32[2048]{0} parameter(0)
+  p0_consumed = s32[2048]{0} negate(p0)
+  call-start.other = ((), (), (s32[4096]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.other = () call-done(call-start.other)
+  call-start.small = ((), (), (s32[1024]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.small = () call-done(call-start.small)
+  ROOT out = s32[2048]{0} negate(p0_consumed)
+}
+)hlo";
+
+  constexpr absl::string_view kNonAliasedSmallerHlo = R"hlo(
+HloModule main, is_scheduled=true, input_output_alias={ {}: (0, {}) }
+
+ENTRY main {
+  p0 = s32[4096]{0} parameter(0)
+  call-start.other = ((), (), (s32[2048]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  p0_consumed = s32[4096]{0} negate(p0)
+  call-done.other = () call-done(call-start.other)
+  call-start.small = ((), (), (s32[1024]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.small = () call-done(call-start.small)
+  ROOT out = s32[4096]{0} negate(p0_consumed)
+}
+)hlo";
+
+  struct Case {
+    absl::string_view label;
+    absl::string_view hlo;
+    bool must_not_live_out;
+    bool expect_aliased;
+  };
+  constexpr std::array<Case, 3> kCases = {{
+      {"aliased_smaller_allow_live_out", kAliasedSmallerHlo,
+       /*must_not_live_out=*/false, /*expect_aliased=*/true},
+      {"aliased_smaller_must_not_live_out", kAliasedSmallerHlo,
+       /*must_not_live_out=*/true, /*expect_aliased=*/false},
+      {"non_aliased_smaller_allow_live_out", kNonAliasedSmallerHlo,
+       /*must_not_live_out=*/false, /*expect_aliased=*/false},
+  }};
+
+  for (const Case& tc : kCases) {
+    SCOPED_TRACE(tc.label);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(tc.hlo));
+    BufferAssigner::Options opts;
+    opts.allocate_buffers_for_constants = true;
+    opts.allow_reusing_aliased_entry_params_for_temp = true;
+    opts.buffer_order = BufferAssigner::BufferOrder::kLiveRangeStart;
+    opts.assignment_algorithm_for_computations_without_ordering =
+        NonSequentialAlgorithm::FAST_MERGE;
+    if (tc.must_not_live_out) {
+      opts.must_not_live_out = [](const HloAliasAnalysis&,
+                                  const HloInstruction* instruction,
+                                  const ShapeIndex&) {
+        return absl::StartsWith(instruction->name(), "call-start");
+      };
+    }
+    opts.live_range_interference_options =
+        MakeCallStartCustomInterferenceOptions();
+
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<BufferAssignment> buffers,
+        RunScheduledAssignment(module.get(), &alias_info_, std::move(opts)));
+
+    ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice p0_slice,
+                         GetNamedSlice(*module, *buffers, "p0"));
+    ASSERT_OK_AND_ASSIGN(
+        const BufferAllocation::Slice other_slice,
+        GetNamedSlice(*module, *buffers, "call-start.other", {2, 0}));
+    ASSERT_OK_AND_ASSIGN(
+        const BufferAllocation::Slice small_slice,
+        GetNamedSlice(*module, *buffers, "call-start.small", {2, 0}));
+
+    if (tc.expect_aliased) {
+      EXPECT_EQ(small_slice.index(), p0_slice.index());
+      EXPECT_EQ(small_slice.offset(), p0_slice.offset());
+    } else {
+      EXPECT_EQ(small_slice.index(), other_slice.index());
+      EXPECT_EQ(small_slice.offset(), other_slice.offset());
+      EXPECT_FALSE(small_slice.OverlapsWith(p0_slice));
+    }
+  }
+}
+
+TEST_F(BufferAssignmentTest,
+       CustomInterferenceLiveOutAllocationPartitionedUnderFastMerge) {
+  // Covers direct `live_out_` registration (`live_out_ci`) and `MarkLiveOut`
+  // promotion (`promoted_temp` created as non live out, promoted when reused by
+  // `promoted_live_out`, then still reusable by `reuse_promoted` while skipped
+  // by `must_not_live_out` buffer `small_ci`).
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main, is_scheduled=true
+
+ENTRY main {
+  p0 = s32[2048]{0} parameter(0)
+  reuse_promoted = s32[1792]{0} broadcast(s32[] constant(4)), dimensions={}
+  reuse_sink = s32[1]{0} slice(reuse_promoted), slice={[0:1]}
+  big_temp = s32[4096]{0} broadcast(s32[] constant(0)), dimensions={}
+  promoted_temp = s32[2048]{0} broadcast(s32[] constant(1)), dimensions={}
+  big_sink = s32[1]{0} slice(big_temp), slice={[0:1]}
+  promoted_sink = s32[1]{0} slice(promoted_temp), slice={[0:1]}
+  promoted_live_out = s32[2048]{0} add(p0, p0)
+  live_out_ci = s32[1536]{0} broadcast(s32[] constant(2)), dimensions={}
+  small_ci = s32[1024]{0} broadcast(s32[] constant(3)), dimensions={}
+  small_sink = s32[1]{0} slice(small_ci), slice={[0:1]}
+  ROOT out = (s32[1]{0}, s32[1]{0}, s32[1]{0}, s32[2048]{0}, s32[1536]{0}, s32[1]{0}) tuple(reuse_sink, big_sink, promoted_sink, promoted_live_out, live_out_ci, small_sink)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  BufferAssigner::Options opts;
+  opts.allocate_buffers_for_constants = true;
+  opts.buffer_order = BufferAssigner::BufferOrder::kLiveRangeStart;
+  opts.assignment_algorithm_for_computations_without_ordering =
+      NonSequentialAlgorithm::FAST_MERGE;
+  opts.must_not_live_out =
+      [](const HloAliasAnalysis&, const HloInstruction* instruction,
+         const ShapeIndex&) { return instruction->name() == "small_ci"; };
+  BufferAssignment::LiveRangeInterferenceOptions live_range_opts;
+  live_range_opts.has_custom_interference = [](const HloAliasAnalysis&,
+                                               const HloValue& value) -> bool {
+    absl::string_view name = value.instruction()->name();
+    return name == "reuse_promoted" || name == "big_temp" ||
+           name == "promoted_temp" || name == "promoted_live_out" ||
+           name == "live_out_ci" || name == "small_ci";
+  };
+  live_range_opts.interferes = [](const HloAliasAnalysis&, const HloValue&,
+                                  const HloValue&) -> std::optional<bool> {
+    return std::nullopt;
+  };
+  opts.live_range_interference_options = live_range_opts;
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> buffers,
+      RunScheduledAssignment(module.get(), &alias_info_, std::move(opts)));
+
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice reuse_promoted_slice,
+                       GetNamedSlice(*module, *buffers, "reuse_promoted"));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice big_slice,
+                       GetNamedSlice(*module, *buffers, "big_temp"));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice promoted_temp_slice,
+                       GetNamedSlice(*module, *buffers, "promoted_temp"));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice promoted_live_out_slice,
+                       GetNamedSlice(*module, *buffers, "promoted_live_out"));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice live_out_slice,
+                       GetNamedSlice(*module, *buffers, "live_out_ci"));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice small_slice,
+                       GetNamedSlice(*module, *buffers, "small_ci"));
+
+  // `promoted_live_out` reuses `promoted_temp`, promoting its allocation to
+  // `live_out_` via `MarkLiveOut`. `reuse_promoted` (1792, allowed to live out)
+  // then still finds and reuses that promoted 2048 allocation via `live_out_`
+  // instead of falling back to `big_temp` (4096).
+  EXPECT_EQ(promoted_live_out_slice, promoted_temp_slice);
+  EXPECT_EQ(reuse_promoted_slice.index(), promoted_temp_slice.index());
+  EXPECT_EQ(reuse_promoted_slice.offset(), promoted_temp_slice.offset());
+  // `small_ci` (`must_not_live_out`) skips both live out allocations and reuses
+  // `big_temp`.
+  EXPECT_EQ(small_slice.index(), big_slice.index());
+  EXPECT_EQ(small_slice.offset(), big_slice.offset());
+  EXPECT_FALSE(small_slice.OverlapsWith(promoted_live_out_slice));
+  EXPECT_FALSE(small_slice.OverlapsWith(live_out_slice));
+}
+
+TEST_F(BufferAssignmentTest, CustomInterferenceMixedFastAndNonFastColors) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main, is_scheduled=true
+
+ENTRY main {
+  p0 = s32[1024]{0} parameter(0)
+  fast_a = s32[1024]{0} add(p0, p0)
+  fast_a_sink = s32[1]{0} slice(fast_a), slice={[0:1]}
+  call-start.c1_small = ((), (), (s32[1024]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.c1_small = () call-done(call-start.c1_small)
+  call-start.c1_big = ((), (), (s32[4096]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.c1_big = () call-done(call-start.c1_big)
+  call-start.c2_big = ((), (), (s32[4096]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.c2_big = () call-done(call-start.c2_big)
+  fast_b = s32[1024]{0} add(p0, p0)
+  fast_b_sink = s32[1]{0} slice(fast_b), slice={[0:1]}
+  ROOT out = (s32[1]{0}, s32[1]{0}) tuple(fast_a_sink, fast_b_sink)
+}
+)hlo";
+
+  int fast_a_checks_non_fast_custom = 0;
+  int fast_a_checks_fast_custom = 0;
+  for (bool custom_colors_use_fast : {false, true}) {
+    SCOPED_TRACE(custom_colors_use_fast ? "all_colors_fast"
+                                        : "non_fast_custom_colors");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+
+    int& fast_a_checks = custom_colors_use_fast ? fast_a_checks_fast_custom
+                                                : fast_a_checks_non_fast_custom;
+    BufferAssigner::Options opts;
+    opts.allocate_buffers_for_constants = true;
+    opts.buffer_order = BufferAssigner::BufferOrder::kLiveRangeStart;
+    opts.assignment_algorithm_for_computations_without_ordering =
+        NonSequentialAlgorithm::FAST_MERGE;
+    opts.colorer = [](HloAliasAnalysis* alias_analysis,
+                      const HloOrdering&) -> absl::Status {
+      for (HloValue* value : alias_analysis->dataflow_analysis().values()) {
+        absl::string_view name = value->instruction()->name();
+        if (absl::StartsWith(name, "call-start.c1") &&
+            value->index() == ShapeIndex{2, 0}) {
+          value->set_color(1);
+        } else if (absl::StartsWith(name, "call-start.c2") &&
+                   value->index() == ShapeIndex{2, 0}) {
+          value->set_color(2);
+        } else {
+          value->set_color(0);
+        }
+      }
+      return absl::OkStatus();
+    };
+    opts.supports_fast_buffer_assignment =
+        [custom_colors_use_fast](LogicalBuffer::Color color) {
+          return color == 0 ||
+                 (custom_colors_use_fast && (color == 1 || color == 2));
+        };
+    BufferAssignment::LiveRangeInterferenceOptions live_range_opts =
+        MakeCallStartCustomInterferenceOptions();
+    live_range_opts.has_custom_interference =
+        [&fast_a_checks](const HloAliasAnalysis&, const HloValue& value) {
+          if (value.instruction()->name() == "fast_a") {
+            ++fast_a_checks;
+          }
+          return absl::StartsWith(value.instruction()->name(), "call-start") &&
+                 value.index() == ShapeIndex{2, 0};
+        };
+    opts.live_range_interference_options = live_range_opts;
+
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<BufferAssignment> buffers,
+        RunScheduledAssignment(module.get(), &alias_info_, std::move(opts)));
+
+    ASSERT_OK_AND_ASSIGN(
+        const BufferAllocation::Slice c1_small,
+        GetNamedSlice(*module, *buffers, "call-start.c1_small", {2, 0}));
+    ASSERT_OK_AND_ASSIGN(
+        const BufferAllocation::Slice c1_big,
+        GetNamedSlice(*module, *buffers, "call-start.c1_big", {2, 0}));
+    ASSERT_OK_AND_ASSIGN(
+        const BufferAllocation::Slice c2_big,
+        GetNamedSlice(*module, *buffers, "call-start.c2_big", {2, 0}));
+    ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice fast_a,
+                         GetNamedSlice(*module, *buffers, "fast_a"));
+    ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice fast_b,
+                         GetNamedSlice(*module, *buffers, "fast_b"));
+
+    // Color 1 consolidates ascending sizes whether routed to default_manager
+    // or fast_manager, and never cross assigns with color 2 or color 0.
+    EXPECT_EQ(c1_small.index(), c1_big.index());
+    EXPECT_EQ(c1_small.offset(), c1_big.offset());
+    EXPECT_NE(c1_big.index(), c2_big.index());
+    EXPECT_NE(c1_big.index(), fast_a.index());
+    EXPECT_EQ(fast_a, fast_b);
+  }
+  // When custom interference exists only on non fast colors, `fast_manager`
+  // receives `nullptr` and skips `has_custom_interference` checks on color 0.
+  EXPECT_LT(fast_a_checks_non_fast_custom, fast_a_checks_fast_custom);
+}
+
+TEST_F(BufferAssignmentTest,
+       CustomInterferenceTimeZeroReservationExpiresUnderFastMerge) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main, is_scheduled=true
+
+ENTRY main {
+  ci_zero = s32[4096]{0} iota(), iota_dimension=0
+  p0 = s32[4096]{0} parameter(0)
+  during_0 = s32[4096]{0} add(p0, p0)
+  during_sink = s32[1]{0} slice(during_0), slice={[0:1]}
+  ci_zero_sink = s32[1]{0} slice(ci_zero), slice={[0:1]}
+  after_0 = s32[4096]{0} add(p0, p0)
+  after_sink = s32[1]{0} slice(after_0), slice={[0:1]}
+  ROOT out = (s32[1]{0}, s32[1]{0}, s32[1]{0}) tuple(during_sink, ci_zero_sink, after_sink)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  BufferAssigner::Options opts;
+  opts.allocate_buffers_for_constants = true;
+  opts.buffer_order = BufferAssigner::BufferOrder::kLiveRangeStart;
+  opts.assignment_algorithm_for_computations_without_ordering =
+      NonSequentialAlgorithm::FAST_MERGE;
+  BufferAssignment::LiveRangeInterferenceOptions live_range_opts;
+  live_range_opts.has_custom_interference = [](const HloAliasAnalysis&,
+                                               const HloValue& value) -> bool {
+    return value.instruction()->name() == "ci_zero";
+  };
+  live_range_opts.interferes = [](const HloAliasAnalysis&, const HloValue&,
+                                  const HloValue&) -> std::optional<bool> {
+    return std::nullopt;
+  };
+  opts.live_range_interference_options = live_range_opts;
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> buffers,
+      RunScheduledAssignment(module.get(), &alias_info_, std::move(opts)));
+
+  const HloInstruction* ci_zero =
+      module->entry_computation()->GetInstructionWithName("ci_zero");
+  ASSERT_NE(ci_zero, nullptr);
+  const HloValue& ci_zero_val =
+      buffers->dataflow_analysis().GetUniqueValueAt(ci_zero, {});
+  EXPECT_EQ(buffers->GetValueLiveRange(ci_zero_val.id()).start, 0);
+
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice ci_zero_slice,
+                       GetNamedSlice(*module, *buffers, "ci_zero"));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice during_slice,
+                       GetNamedSlice(*module, *buffers, "during_0"));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice after_slice,
+                       GetNamedSlice(*module, *buffers, "after_0"));
+
+  EXPECT_FALSE(during_slice.OverlapsWith(ci_zero_slice));
+  EXPECT_EQ(after_slice, ci_zero_slice);
+}
+
+TEST_F(BufferAssignmentTest,
+       FastMergeManagerReservesReusedCustomInterferenceInterval) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main, is_scheduled=true
+
+ENTRY main {
+  p0 = s32[4096]{0} parameter(0)
+  call-start.0 = ((), (), (s32[4096]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  during_call0 = s32[4096]{0} add(p0, p0)
+  during0_sink = s32[1]{0} slice(during_call0), slice={[0:1]}
+  call-done.0 = () call-done(call-start.0)
+  call-start.1 = ((), (), (s32[4096]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  during_call1 = s32[4096]{0} add(p0, p0)
+  during1_sink = s32[1]{0} slice(during_call1), slice={[0:1]}
+  call-done.1 = () call-done(call-start.1)
+  after_call1 = s32[4096]{0} add(p0, p0)
+  after_sink = s32[1]{0} slice(after_call1), slice={[0:1]}
+  ROOT out = (s32[1]{0}, s32[1]{0}, s32[1]{0}) tuple(during0_sink, during1_sink, after_sink)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  int during1_custom_checks = 0;
+  BufferAssigner::Options opts;
+  opts.assignment_algorithm_for_computations_without_ordering =
+      NonSequentialAlgorithm::FAST_MERGE;
+  BufferAssignment::LiveRangeInterferenceOptions live_range_opts =
+      MakeCallStartCustomInterferenceOptions();
+  live_range_opts.has_custom_interference = [&during1_custom_checks](
+                                                const HloAliasAnalysis&,
+                                                const HloValue& value) -> bool {
+    if (value.instruction()->name() == "during_call1") {
+      ++during1_custom_checks;
+    }
+    return absl::StartsWith(value.instruction()->name(), "call-start") &&
+           value.index() == ShapeIndex{2, 0};
+  };
+  opts.live_range_interference_options = live_range_opts;
+
+  BufferAssigner assigner(&alias_info_, std::move(opts));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> assignment,
+      assigner.CreateAssignment(
+          module.get(),
+          std::make_unique<SequentialHloOrdering>(module->schedule()),
+          &BufferSizeBytesZeroTuples, [](LogicalBuffer::Color) { return 1; }));
+
+  assignment->ClearAllocations();
+  std::unique_ptr<BufferAllocationsManagerForComputationsWithoutOrdering>
+      manager = BufferAssigner::CreateFastMergeManagerForTest(assignment.get(),
+                                                              &assigner);
+
+  auto get_buffer =
+      [&](absl::string_view name,
+          const ShapeIndex& index = {}) -> absl::StatusOr<const HloBuffer*> {
+    const HloInstruction* instr =
+        module->entry_computation()->GetInstructionWithName(name);
+    if (instr == nullptr) {
+      return absl::NotFoundError(absl::StrCat("Instruction not found: ", name));
+    }
+    return &assignment->alias_analysis().GetBufferContainingValue(
+        assignment->dataflow_analysis().GetUniqueValueAt(instr, index));
+  };
+  ASSERT_OK_AND_ASSIGN(const HloBuffer* buf_call0,
+                       get_buffer("call-start.0", {2, 0}));
+  ASSERT_OK_AND_ASSIGN(const HloBuffer* buf_during0,
+                       get_buffer("during_call0"));
+  ASSERT_OK_AND_ASSIGN(const HloBuffer* buf_call1,
+                       get_buffer("call-start.1", {2, 0}));
+  ASSERT_OK_AND_ASSIGN(const HloBuffer* buf_during1,
+                       get_buffer("during_call1"));
+  ASSERT_OK_AND_ASSIGN(const HloBuffer* buf_after, get_buffer("after_call1"));
+
+  const int64_t size = assignment->HloBufferSize(*buf_call0);
+  ASSERT_OK_AND_ASSIGN(LogicalBuffer::Color color, buf_call0->color());
+  // Intentionally leave `buf_call0` unassigned on `alloc0` so
+  // `during_call0 == false` proves `free_pool_` eviction via
+  // `pending_reservations_` rather than pairwise interference.
+  BufferAllocation* alloc0 = assignment->NewEmptyAllocation(size, color);
+  manager->RegisterNewAllocation(buf_call0, alloc0->index());
+
+  EXPECT_THAT(manager->TryAssignToExistingAllocation(buf_call1, size),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(manager->TryAssignToExistingAllocation(buf_during0, size),
+              absl_testing::IsOkAndHolds(false));
+
+  during1_custom_checks = 0;
+  EXPECT_THAT(manager->TryAssignToExistingAllocation(buf_during1, size),
+              absl_testing::IsOkAndHolds(false));
+  // Only the entry check in `TryAssignToExistingAllocation` ran; `alloc0` was
+  // evicted from `free_pool_` so `MaybeAssignBuffer` was never probed.
+  EXPECT_EQ(during1_custom_checks, 1);
+
+  EXPECT_THAT(manager->TryAssignToExistingAllocation(buf_after, size),
+              absl_testing::IsOkAndHolds(true));
+  // Once regular sweeping has started, late custom interference buffers are
+  // rejected by the phase boundary check.
+  EXPECT_THAT(
+      manager->TryAssignToExistingAllocation(buf_call0, size),
+      absl_testing::StatusIs(
+          absl::StatusCode::kInternal,
+          ::testing::HasSubstr(
+              "Custom interference buffers must precede regular buffers")));
 }
 }  // namespace
 }  // namespace xla
