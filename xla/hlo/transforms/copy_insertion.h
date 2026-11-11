@@ -82,6 +82,21 @@ class CopyInsertion : public HloModulePass {
         should_skip_removal_(std::move(should_skip_removal)),
         view_color_(view_color) {}
 
+  // Callback invoked with a copy that RemoveUnnecessaryCopies is about to
+  // elide.
+  using NotifyBeforeElidingCopyFn =
+      std::function<void(const HloInstruction* copy)>;
+
+  // Sets an optional callback invoked inside RemoveUnnecessaryCopies
+  // immediately before an elided copy has its control dependencies stripped and
+  // its uses replaced with operand 0. Pass nullptr to clear the callback. When
+  // invoked, `copy` is a `kCopy` instruction whose users, root status, and
+  // control dependencies are still intact.
+  //
+  // REQUIRES: `callback`, if non null, must not mutate the module graph.
+  void set_notify_before_eliding_copy(NotifyBeforeElidingCopyFn callback) {
+    notify_before_eliding_copy_ = std::move(callback);
+  }
   // Try to remove as many copies from the module as possible without
   // introducing live range interference. Only copy instructions that are
   // eligible for copy elision are considered for removal.
@@ -148,6 +163,10 @@ class CopyInsertion : public HloModulePass {
 
   // Function to determine whether a copy should be skipped during removal.
   std::function<bool(const HloInstruction* copy)> should_skip_removal_;
+
+  // Optional callback invoked just before a copy is elided in
+  // RemoveUnnecessaryCopies.
+  NotifyBeforeElidingCopyFn notify_before_eliding_copy_;
 
   // Run the pass on the given module. Returns whether the module was changed
   // (copies were inserted).
