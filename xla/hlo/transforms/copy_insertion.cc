@@ -1906,6 +1906,9 @@ absl::Status CopyInsertion::RemoveUnnecessaryCopies(
                 instruction, insert_post_scheduling_control_dependencies,
                 should_skip_removal_)) {
           changed = true;
+          if (notify_before_eliding_copy_ != nullptr) {
+            notify_before_eliding_copy_(instruction);
+          }
           ABSL_RETURN_IF_ERROR(StripControlDependenciesFrom(instruction));
           ABSL_RETURN_IF_ERROR(
               instruction->ReplaceAllUsesWith(instruction->mutable_operand(0)));
