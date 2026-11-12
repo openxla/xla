@@ -93,6 +93,7 @@ BufferAllocationProto BufferAllocation::ToProto() const {
   }
   proto.set_is_constant(is_constant_);
   proto.set_is_persistent(is_persistent_);
+  proto.set_is_non_pageable(is_non_pageable_);
   if (!initial_data_.empty()) {
     proto.set_initial_data(initial_data_.data(), initial_data_.size());
   }
@@ -119,6 +120,9 @@ BufferAllocation BufferAllocation::FromProto(
         proto.is_parameter_aliased_with_output());
   }
   allocation.set_maybe_live_out(proto.maybe_live_out());
+  if (proto.is_non_pageable()) {
+    allocation.set_non_pageable();
+  }
 
   return allocation;
 }
@@ -155,6 +159,9 @@ std::string BufferAllocation::ToShortString(bool human_readable_size) const {
   }
   if (IsPreallocatedTempBuffer()) {
     absl::StrAppend(&output, ", preallocated-temp");
+  }
+  if (is_non_pageable()) {
+    absl::StrAppend(&output, ", non-pageable");
   }
   absl::StrAppend(&output, ":\n");
   return output;

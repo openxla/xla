@@ -895,6 +895,14 @@ class BufferAssigner {
     std::function<bool(LogicalBuffer::Color)> supports_fast_buffer_assignment =
         [](LogicalBuffer::Color) { return true; };
 
+    // Returns true for temporary HloBuffers that need a separate non pageable
+    // temporary allocation. Their own heap simulation packs them across
+    // disjoint lifetimes, and they are never split into pages, so one may
+    // exceed the page size. Applies only to preallocated temporary buffers
+    // (entry parameters, constants, thread local buffers, preset assignments,
+    // and live out outputs are unaffected).
+    std::function<bool(const HloBuffer&)> must_be_non_pageable;
+
     // If true, allows input-output aliased entry computation parameter
     // allocations to be used for temporary HloBuffers, before the final output
     // is written.
@@ -973,6 +981,8 @@ class BufferAssigner {
   // returns 0, indicating that fallback or FastMerge bounds don't apply.
   int64_t GetMemoryLimit(const BufferAssignment& assignment,
                          LogicalBuffer::Color color) const;
+
+  bool MustBeNonPageable(const HloBuffer& buffer) const;
 
  private:
   // Assigns buffers of `colors_to_assign` (all colors if null) in three steps:
@@ -1136,8 +1146,8 @@ class BufferAssigner {
   absl::Status AssignBuffersFromHeapSimulator(
       HeapSimulator::Result<HloValue>& result, BufferAssignment* assignment,
       LogicalBuffer::Color color,
-      std::optional<BufferAssignment::BufferIsolationOptions>
-          isolation_options);
+      std::optional<BufferAssignment::BufferIsolationOptions> isolation_options,
+      bool is_non_pageable);
 
   // Split a set of buffers into several sets, each of which contains buffers
   // colored with the same color.
@@ -1152,6 +1162,7 @@ class BufferAssigner {
   // requirements, and leaves the precomputed table empty when no buffer
   // requires a fixed offset.
   absl::Status PrecomputeFixedOffsets(const HloAliasAnalysis& alias_analysis);
+  void PrecomputeNonPageableBuffers(const HloAliasAnalysis& alias_analysis);
 
   std::optional<int64_t> GetRequiredFixedOffset(
       const HloBuffer& hlo_buffer) const;
@@ -1163,6 +1174,12 @@ class BufferAssigner {
   // Populated once in CreateAssignment when at least one buffer has a fixed
   // offset; empty otherwise (serving as an O(1) fast-path guard).
   std::vector<std::optional<int64_t>> fixed_offset_for_buffer_;
+
+  // Dense table of precomputed must_be_non_pageable results indexed by
+  // HloBuffer::Id. Populated once in CreateAssignment when at least one buffer
+  // is non pageable; empty otherwise (serving as an O(1) fast-path guard).
+  bool non_pageable_buffers_precomputed_ = false;
+  std::vector<uint8_t> non_pageable_buffers_;
 
   BufferAssigner(const BufferAssigner&) = delete;
   BufferAssigner& operator=(const BufferAssigner&) = delete;
