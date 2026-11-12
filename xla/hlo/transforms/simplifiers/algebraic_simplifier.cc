@@ -7783,8 +7783,17 @@ absl::Status AlgebraicSimplifierVisitor::HandleSlice(HloInstruction* slice) {
   // if the slice is entirely within the update.
   //
   // Slice(DynamicUpdateSlice(base, update, $indices), $indices) -> update
+  //
+  // Only do this when the slice is the only user of the dynamic update slice.
+  // Otherwise the dynamic update slice may stay alive and the update gets an
+  // extra user. In a chain of constant-index updates that read back what the
+  // previous update wrote, each update then feeds the next one directly, and
+  // fusion duplicates the whole elementwise chain into every
+  // dynamic-update-slice fusion, which is quadratic in the chain length.
   HloInstruction* dynamic_update_slice;
-  if (Match(slice, m::Slice(m::DynamicUpdateSlice(&dynamic_update_slice)))) {
+  if (Match(slice,
+            m::Slice(
+                m::DynamicUpdateSlice(&dynamic_update_slice).WithOneUser()))) {
     HloInstruction* dus_update = dynamic_update_slice->mutable_operand(1);
     const int64_t rank = slice->shape().dimensions().size();
     if (dynamic_update_slice->operand_count() == 2 + rank) {
