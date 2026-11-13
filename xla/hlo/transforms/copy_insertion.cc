@@ -1564,8 +1564,9 @@ absl::Status CopyInsertion::AddCopiesToResolveInterference(
           int64_t logical_operand_number = operand_index.operand_number;
           int64_t operand_index_in_this_intr = logical_operand_number;
 
-          if (op_code == HloOpcode::kAsyncUpdate ||
-              op_code == HloOpcode::kAsyncStart) {
+          if ((op_code == HloOpcode::kAsyncUpdate ||
+               op_code == HloOpcode::kAsyncStart) &&
+              instr_to_get_aliases != instruction) {
             int64_t async_base_operand_idx =
                 (op_code == HloOpcode::kAsyncUpdate) ? 1 : 0;
             int64_t nr_operands_bound_in_this_intr =
