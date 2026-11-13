@@ -1277,6 +1277,50 @@ ENTRY main {
   RunTest(hlo_text, &operand, &scatter_indices, &updates);
 }
 
+TEST_F(ScatterTest, EmptyIndexVectorSameShapeInsertedDim) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule ScatterEmptyIndexVectorSameShapeInsertedDim
+add_s32 {
+  ROOT sum = s32[] add(s32[] parameter(0), s32[] parameter(1))
+}
+ENTRY main {
+  ROOT scatter = s32[4,4] scatter(s32[4,4] parameter(0), s32[4,0] parameter(1),
+                                  s32[4,4] parameter(2)),
+      update_window_dims={1}, inserted_window_dims={0},
+      scatter_dims_to_operand_dims={}, index_vector_dim=1, to_apply=add_s32
+}
+)hlo";
+  Literal operand = LiteralUtil::CreateR2<int32_t>(
+      {{42, 43, 44, 45}, {52, 53, 54, 55}, {62, 63, 64, 65}, {72, 73, 74, 75}});
+  Literal scatter_indices = LiteralUtil::CreateFromDimensions(S32, {4, 0});
+  Literal updates = LiteralUtil::CreateR2<int32_t>(
+      {{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12}, {13, 14, 15, 16}});
+  RunTest(kHloText, &operand, &scatter_indices, &updates);
+}
+
+TEST_F(ScatterTest, EmptyIndexVectorSameShapePermutedBatchingDim) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule ScatterEmptyIndexVectorSameShapePermutedBatchingDim
+add_f32 {
+  ROOT sum = f32[] add(f32[] parameter(0), f32[] parameter(1))
+}
+ENTRY main {
+  ROOT scatter = f32[4,4] scatter(f32[4,4] parameter(0), s32[4,0] parameter(1),
+                                  f32[4,4] parameter(2)),
+      update_window_dims={1}, inserted_window_dims={},
+      scatter_dims_to_operand_dims={}, input_batching_dims={1},
+      scatter_indices_batching_dims={0}, index_vector_dim=1,
+      unique_indices=true, to_apply=add_f32
+}
+)hlo";
+  Literal operand = LiteralUtil::CreateR2<float>(
+      {{42, 43, 44, 45}, {52, 53, 54, 55}, {62, 63, 64, 65}, {72, 73, 74, 75}});
+  Literal scatter_indices = LiteralUtil::CreateFromDimensions(S32, {4, 0});
+  Literal updates = LiteralUtil::CreateR2<float>(
+      {{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12}, {13, 14, 15, 16}});
+  RunTest(kHloText, &operand, &scatter_indices, &updates);
+}
+
 // Test min/max/add scatters with edge-case values.
 class ScatterEdgeCaseTestP
     : public ScatterTest,
