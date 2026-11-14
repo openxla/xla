@@ -204,7 +204,7 @@ ENTRY main {
   constant_s32_0 = s32[] constant(0)
   broadcast = f32[2,2048,2048]{2,1,0} broadcast(constant_f32_0), dimensions={}
   offload_custom_call_2 = f32[2,2048,2048]{2,1,0} custom-call(broadcast), custom_call_target="MoveToHost"
-  while_init = (s32[], f32[2,2048,2048]{2,1,0}, f32[1,2048,2048]{2,1,0}) tuple(index_param, offload_custom_call_2, data_param)
+  while_init = (s32[], f32[2,2048,2048]{2,1,0}, f32[1,2048,2048]{2,1,0}) tuple(constant_s32_0, offload_custom_call_2, data_param)
   while = (s32[], f32[2,2048,2048]{2,1,0}, f32[1,2048,2048]{2,1,0}) while(while_init), condition=while_condition, body=while_body
   dynamic_update_slice = f32[2,2048,2048]{2,1,0} get-tuple-element(while), index=1
   dynamic_slice = f32[1,2048,2048]{2,1,0} dynamic-slice(dynamic_update_slice, index_param, constant_s32_0, constant_s32_0), dynamic_slice_sizes={1,2048,2048}
@@ -350,25 +350,25 @@ ENTRY main {
 
   EXPECT_TRUE(changed);
 
-  // Look for the following pattern:
-  // "AllocateBuffer"  param_0  _...
-  //               |  /        /
-  //           dynamic-update-slice
-  //                          |
-  //                         copy
+  // Only one of the two slices is written before the full buffer is moved back
+  // to device, so the zero broadcast must be copied to host rather than
+  // replaced with an uninitialized AllocateBuffer.
   HloInstruction* param;
-  HloInstruction* allocate_buffer;
+  HloInstruction* broadcast;
+  HloInstruction* copy_to_host;
   HloInstruction* dynamic_update_slice;
   HloInstruction* copy;
   ASSERT_THAT(
       module->entry_computation()->root_instruction(),
       GmockMatch(m::Copy(
-          &copy, m::DynamicUpdateSlice(
-                     &dynamic_update_slice,
-                     m::CustomCall(&allocate_buffer, {"AllocateBuffer"}),
-                     m::Parameter(&param, 0), m::Op(), m::Op(), m::Op()))));
+          &copy,
+          m::DynamicUpdateSlice(
+              &dynamic_update_slice,
+              m::Copy(&copy_to_host, m::Broadcast(&broadcast, m::Constant())),
+              m::Parameter(&param, 0), m::Op(), m::Op(), m::Op()))));
   TestShapeHasMemorySpace(param->shape(), Layout::kDefaultMemorySpace);
-  TestShapeHasMemorySpace(allocate_buffer->shape(), Layout::kHostMemorySpace);
+  TestShapeHasMemorySpace(broadcast->shape(), Layout::kDefaultMemorySpace);
+  TestShapeHasMemorySpace(copy_to_host->shape(), Layout::kHostMemorySpace);
   TestShapeHasMemorySpace(dynamic_update_slice->shape(),
                           Layout::kHostMemorySpace);
   TestShapeHasMemorySpace(copy->shape(), Layout::kDefaultMemorySpace);
@@ -4434,9 +4434,17 @@ TEST_F(HostOffloaderTest, AvoidRedundantCopiesToHost) {
   EXPECT_TRUE(changed);
   VLOG(1) << module->ToString();
 
+  // The redundant MoveToHost at ROOT is removed without adding a copy after the
+  // while loop; only the initial broadcast before the while loop with early
+  // exit is copied to host so unwritten rows keep their zero initialization.
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kGetTupleElement);
+  int copy_count = 0;
   for (HloInstruction* instr : module->entry_computation()->instructions()) {
-    ASSERT_NE(instr->opcode(), HloOpcode::kCopy);
+    EXPECT_FALSE(instr->IsCustomCall("AllocateBuffer"));
+    copy_count += instr->opcode() == HloOpcode::kCopy ? 1 : 0;
   }
+  EXPECT_EQ(copy_count, 1);
 }
 
 TEST_F(HostOffloaderTest, TanhOnHostMemory) {
@@ -5148,6 +5156,200 @@ ENTRY main {
   EXPECT_FALSE(HaveRemainingOffloadAnnotations(module.get()));
 }
 
+TEST_F(HostOffloaderTest,
+       DoNotReplaceBroadcastWithAllocateBufferForPartialDirectDus) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule partial_direct_dus
+ENTRY main {
+  broadcast_0 = f32[4,8,128] broadcast(f32[] constant(7)), dimensions={}
+  offload = f32[4,8,128] custom-call(broadcast_0), custom_call_target="MoveToHost"
+  mth = f32[1,8,128] custom-call(f32[1,8,128] parameter(0)), custom_call_target="MoveToHost"
+  zero = s32[] constant(0)
+  update_slice = f32[4,8,128] dynamic-update-slice(offload, mth, zero, zero, zero)
+  ROOT mtd = f32[4,8,128] custom-call(update_slice), custom_call_target="MoveToDevice"
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_FALSE(HaveRemainingOffloadAnnotations(module.get()));
+
+  for (HloInstruction* instr : module->entry_computation()->instructions()) {
+    EXPECT_FALSE(instr->IsCustomCall("AllocateBuffer"));
+  }
+  HloInstruction* copy_to_host = nullptr;
+  HloInstruction* dus = nullptr;
+  ASSERT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Copy(m::Copy(m::DynamicUpdateSlice(
+          &dus, m::Copy(&copy_to_host, m::Broadcast(m::ConstantScalar(7))),
+          m::Parameter(0), m::Op(), m::Op(), m::Op())))));
+  TestShapeHasMemorySpace(copy_to_host->shape(), Layout::kHostMemorySpace);
+  TestShapeHasMemorySpace(dus->shape(), Layout::kHostMemorySpace);
+}
+
+TEST_F(HostOffloaderTest,
+       DoNotReplaceBroadcastWithAllocateBufferForPartialWhileDus) {
+  constexpr absl::string_view kPartialS32Hlo = R"hlo(
+HloModule partial_while_dus
+while_body {
+  p = (s32[], bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  b = bf16[4,8,128]{2,1,0} get-tuple-element(p), index=1
+  d = bf16[1,8,128]{2,1,0} get-tuple-element(p), index=2
+  mth = bf16[1,8,128]{2,1,0} custom-call(d), custom_call_target="MoveToHost"
+  z = s32[] constant(0)
+  dus = bf16[4,8,128]{2,1,0} dynamic-update-slice(b, mth, i, z, z)
+  ROOT t = (s32[], bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) tuple(s32[] add(i, s32[] constant(1)), dus, d)
+}
+while_cond {
+  p = (s32[], bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  ROOT lt = pred[] compare(i, s32[] constant(2)), direction=LT
+}
+ENTRY main {
+  bcast = bf16[4,8,128]{2,1,0} broadcast(bf16[8,128]{1,0} parameter(0)), dimensions={1,2}
+  mth = bf16[4,8,128]{2,1,0} custom-call(bcast), custom_call_target="MoveToHost"
+  init = (s32[], bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) tuple(s32[] constant(0), mth, bf16[1,8,128]{2,1,0} parameter(1))
+  w = (s32[], bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) while(init), condition=while_cond, body=while_body
+  out = bf16[4,8,128]{2,1,0} get-tuple-element(w), index=1
+  ROOT mtd = bf16[4,8,128]{2,1,0} custom-call(out), custom_call_target="MoveToDevice"
+}
+)hlo";
+  constexpr absl::string_view kZeroTripU32Hlo = R"hlo(
+HloModule zero_trip_u32_while_dus
+while_body {
+  p = (u32[], bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) parameter(0)
+  i = u32[] get-tuple-element(p), index=0
+  b = bf16[4,8,128]{2,1,0} get-tuple-element(p), index=1
+  d = bf16[1,8,128]{2,1,0} get-tuple-element(p), index=2
+  mth = bf16[1,8,128]{2,1,0} custom-call(d), custom_call_target="MoveToHost"
+  z = u32[] constant(0)
+  dus = bf16[4,8,128]{2,1,0} dynamic-update-slice(b, mth, i, z, z)
+  ROOT t = (u32[], bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) tuple(u32[] add(i, u32[] constant(1)), dus, d)
+}
+while_cond {
+  p = (u32[], bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) parameter(0)
+  i = u32[] get-tuple-element(p), index=0
+  ROOT lt = pred[] compare(i, u32[] constant(0)), direction=LT
+}
+ENTRY main {
+  bcast = bf16[4,8,128]{2,1,0} broadcast(bf16[8,128]{1,0} parameter(0)), dimensions={1,2}
+  mth = bf16[4,8,128]{2,1,0} custom-call(bcast), custom_call_target="MoveToHost"
+  init = (u32[], bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) tuple(u32[] constant(0), mth, bf16[1,8,128]{2,1,0} parameter(1))
+  w = (u32[], bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) while(init), condition=while_cond, body=while_body
+  out = bf16[4,8,128]{2,1,0} get-tuple-element(w), index=1
+  ROOT mtd = bf16[4,8,128]{2,1,0} custom-call(out), custom_call_target="MoveToDevice"
+}
+)hlo";
+
+  for (absl::string_view hlo : {kPartialS32Hlo, kZeroTripU32Hlo}) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo));
+    ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+    EXPECT_TRUE(changed);
+    EXPECT_FALSE(HaveRemainingOffloadAnnotations(module.get()));
+
+    for (HloInstruction* instr : module->entry_computation()->instructions()) {
+      EXPECT_FALSE(instr->IsCustomCall("AllocateBuffer"));
+    }
+    HloInstruction* copy_to_host = nullptr;
+    ASSERT_THAT(
+        module->entry_computation()->root_instruction(),
+        GmockMatch(m::Copy(m::GetTupleElement(
+            m::While(m::Tuple(m::Op(), m::Copy(&copy_to_host, m::Broadcast()),
+                              m::Op())),
+            1))));
+    TestShapeHasMemorySpace(copy_to_host->shape(), Layout::kHostMemorySpace);
+  }
+}
+
+TEST_F(HostOffloaderTest,
+       DoNotReplaceBroadcastWithAllocateBufferForAliasedWhileTupleSlot) {
+  constexpr absl::string_view kAliasedTupleHlo = R"hlo(
+HloModule aliased_while_tuple_slot
+while_body {
+  p = (s32[], bf16[4,8,128]{2,1,0}, bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  b = bf16[4,8,128]{2,1,0} get-tuple-element(p), index=1
+  d = bf16[1,8,128]{2,1,0} get-tuple-element(p), index=3
+  mth = bf16[1,8,128]{2,1,0} custom-call(d), custom_call_target="MoveToHost"
+  z = s32[] constant(0)
+  dus = bf16[4,8,128]{2,1,0} dynamic-update-slice(b, mth, i, z, z)
+  ROOT t = (s32[], bf16[4,8,128]{2,1,0}, bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) tuple(s32[] add(i, s32[] constant(1)), dus, b, d)
+}
+while_cond {
+  p = (s32[], bf16[4,8,128]{2,1,0}, bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  ROOT lt = pred[] compare(i, s32[] constant(4)), direction=LT
+}
+ENTRY main {
+  bcast = bf16[4,8,128]{2,1,0} broadcast(bf16[8,128]{1,0} parameter(0)), dimensions={1,2}
+  mth = bf16[4,8,128]{2,1,0} custom-call(bcast), custom_call_target="MoveToHost"
+  init = (s32[], bf16[4,8,128]{2,1,0}, bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) tuple(s32[] constant(0), mth, mth, bf16[1,8,128]{2,1,0} parameter(1))
+  w = (s32[], bf16[4,8,128]{2,1,0}, bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) while(init), condition=while_cond, body=while_body
+  out = bf16[4,8,128]{2,1,0} get-tuple-element(w), index=2
+  ROOT mtd = bf16[4,8,128]{2,1,0} custom-call(out), custom_call_target="MoveToDevice"
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kAliasedTupleHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_FALSE(HaveRemainingOffloadAnnotations(module.get()));
+  for (HloInstruction* instr : module->entry_computation()->instructions()) {
+    EXPECT_FALSE(instr->IsCustomCall("AllocateBuffer"));
+  }
+}
+
+TEST_F(HostOffloaderTest,
+       DoNotInsertRedundantHostToHostCopyForMultiUserBroadcast) {
+  constexpr absl::string_view kMultiUserHlo = R"hlo(
+HloModule multi_user_broadcast_partial_while
+while_body {
+  p = (s32[], bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  b = bf16[4,8,128]{2,1,0} get-tuple-element(p), index=1
+  d = bf16[1,8,128]{2,1,0} get-tuple-element(p), index=2
+  mth = bf16[1,8,128]{2,1,0} custom-call(d), custom_call_target="MoveToHost"
+  z = s32[] constant(0)
+  dus = bf16[4,8,128]{2,1,0} dynamic-update-slice(b, mth, i, z, z)
+  ROOT t = (s32[], bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) tuple(s32[] add(i, s32[] constant(1)), dus, d)
+}
+while_cond {
+  p = (s32[], bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  ROOT lt = pred[] compare(i, s32[] constant(2)), direction=LT
+}
+ENTRY main {
+  bcast = bf16[4,8,128]{2,1,0} broadcast(bf16[8,128]{1,0} parameter(0)), dimensions={1,2}
+  mth = bf16[4,8,128]{2,1,0} custom-call(bcast), custom_call_target="MoveToHost"
+  init = (s32[], bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) tuple(s32[] constant(0), mth, bf16[1,8,128]{2,1,0} parameter(1))
+  w = (s32[], bf16[4,8,128]{2,1,0}, bf16[1,8,128]{2,1,0}) while(init), condition=while_cond, body=while_body
+  out = bf16[4,8,128]{2,1,0} get-tuple-element(w), index=1
+  mtd = bf16[4,8,128]{2,1,0} custom-call(out), custom_call_target="MoveToDevice"
+  ROOT sum = bf16[4,8,128]{2,1,0} add(mtd, bcast)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kMultiUserHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_FALSE(HaveRemainingOffloadAnnotations(module.get()));
+  for (HloInstruction* instr : module->entry_computation()->instructions()) {
+    EXPECT_FALSE(instr->IsCustomCall("AllocateBuffer"));
+    if (instr->opcode() == HloOpcode::kCopy &&
+        instr->shape().layout().memory_space() == Layout::kHostMemorySpace) {
+      EXPECT_NE(instr->operand(0)->shape().layout().memory_space(),
+                Layout::kHostMemorySpace);
+    }
+  }
+}
+
 TEST_F(HostOffloaderTest, AddResultMovedToHostAndUsedInDus) {
   const std::string& hlo_string = R"(
 HloModule my_module
@@ -5622,6 +5824,430 @@ ENTRY main {
       EXPECT_EQ(actual, expected) << "Nondeterministic output on run " << i;
     }
     modules.push_back(std::move(module));
+  }
+}
+
+TEST_F(HostOffloaderTest, DuplicateGteReadInWhilePreventsAllocateBuffer) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule duplicate_gte_read
+
+while_condition {
+  param = (s32[], f32[2,4]{1,0}) parameter(0)
+  idx = s32[] get-tuple-element(param), index=0
+  limit = s32[] constant(2)
+  ROOT cond = pred[] compare(idx, limit), direction=LT
+}
+
+while_body {
+  param = (s32[], f32[2,4]{1,0}) parameter(0)
+  idx = s32[] get-tuple-element(param), index=0
+  buf_write = f32[2,4]{1,0} get-tuple-element(param), index=1
+  buf_read = f32[2,4]{1,0} get-tuple-element(param), index=1
+  zero = s32[] constant(0)
+  one = s32[] constant(1)
+  next_idx = s32[] add(idx, one)
+  read_slice = f32[1,4]{1,0} dynamic-slice(buf_read, idx, zero), dynamic_slice_sizes={1,4}
+  updated = f32[2,4]{1,0} dynamic-update-slice(buf_write, read_slice, idx, zero)
+  ROOT out = (s32[], f32[2,4]{1,0}) tuple(next_idx, updated)
+}
+
+ENTRY main {
+  zero = s32[] constant(0)
+  c0 = f32[] constant(0.0)
+  bcast = f32[2,4]{1,0} broadcast(c0), dimensions={}
+  mth = f32[2,4]{1,0} custom-call(bcast), custom_call_target="MoveToHost"
+  init = (s32[], f32[2,4]{1,0}) tuple(zero, mth)
+  loop = (s32[], f32[2,4]{1,0}) while(init), condition=while_condition, body=while_body
+  res = f32[2,4]{1,0} get-tuple-element(loop), index=1
+  ROOT mtd = f32[2,4]{1,0} custom-call(res), custom_call_target="MoveToDevice"
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+  EXPECT_TRUE(changed);
+  for (const HloComputation* comp : module->computations()) {
+    for (const HloInstruction* inst : comp->instructions()) {
+      EXPECT_FALSE(inst->IsCustomCall("AllocateBuffer")) << inst->ToString();
+    }
+  }
+}
+
+TEST_F(HostOffloaderTest, PartialDusWithHostUpdateCopiesBroadcastToHost) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule partial_dus_host_update,
+  entry_computation_layout={(f32[1,4]{1,0:S(5)})->f32[2,4]{1,0:S(5)}}
+ENTRY main {
+  p0 = f32[1,4]{1,0:S(5)} parameter(0)
+  zero = s32[] constant(0)
+  c0 = f32[] constant(0.0)
+  bcast = f32[2,4]{1,0} broadcast(c0), dimensions={}
+  mth = f32[2,4]{1,0} custom-call(bcast), custom_call_target="MoveToHost"
+  ROOT dus = f32[2,4]{1,0} dynamic-update-slice(mth, p0, zero, zero)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+  EXPECT_TRUE(changed);
+  const HloInstruction* dus = module->entry_computation()->root_instruction();
+  ASSERT_EQ(dus->opcode(), HloOpcode::kDynamicUpdateSlice);
+  EXPECT_EQ(dus->shape().layout().memory_space(), Layout::kHostMemorySpace);
+  EXPECT_EQ(dus->operand(0)->opcode(), HloOpcode::kCopy);
+  EXPECT_EQ(dus->operand(0)->shape().layout().memory_space(),
+            Layout::kHostMemorySpace);
+  for (const HloComputation* comp : module->computations()) {
+    for (const HloInstruction* inst : comp->instructions()) {
+      EXPECT_FALSE(inst->IsCustomCall("AllocateBuffer")) << inst->ToString();
+    }
+  }
+}
+
+TEST_F(HostOffloaderTest, LargeTripCountWhileSkipsAllocateBuffer) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule large_trip_count_while
+
+while_condition {
+  param = (s32[], f32[1000000,4]{1,0}, f32[1,4]{1,0}) parameter(0)
+  idx = s32[] get-tuple-element(param), index=0
+  limit = s32[] constant(1000000)
+  ROOT cond = pred[] compare(idx, limit), direction=LT
+}
+
+while_body {
+  param = (s32[], f32[1000000,4]{1,0}, f32[1,4]{1,0}) parameter(0)
+  idx = s32[] get-tuple-element(param), index=0
+  buf = f32[1000000,4]{1,0} get-tuple-element(param), index=1
+  val = f32[1,4]{1,0} get-tuple-element(param), index=2
+  zero = s32[] constant(0)
+  one = s32[] constant(1)
+  next_idx = s32[] add(idx, one)
+  updated = f32[1000000,4]{1,0} dynamic-update-slice(buf, val, idx, zero)
+  ROOT out = (s32[], f32[1000000,4]{1,0}, f32[1,4]{1,0}) tuple(next_idx, updated, val)
+}
+
+ENTRY main {
+  p0 = f32[1,4]{1,0} parameter(0)
+  zero = s32[] constant(0)
+  c0 = f32[] constant(0.0)
+  bcast = f32[1000000,4]{1,0} broadcast(c0), dimensions={}
+  mth = f32[1000000,4]{1,0} custom-call(bcast), custom_call_target="MoveToHost"
+  init = (s32[], f32[1000000,4]{1,0}, f32[1,4]{1,0}) tuple(zero, mth, p0)
+  loop = (s32[], f32[1000000,4]{1,0}, f32[1,4]{1,0}) while(init), condition=while_condition, body=while_body
+  res = f32[1000000,4]{1,0} get-tuple-element(loop), index=1
+  ROOT mtd = f32[1000000,4]{1,0} custom-call(res), custom_call_target="MoveToDevice"
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+  EXPECT_TRUE(changed);
+  for (const HloComputation* comp : module->computations()) {
+    for (const HloInstruction* inst : comp->instructions()) {
+      EXPECT_FALSE(inst->IsCustomCall("AllocateBuffer")) << inst->ToString();
+    }
+  }
+}
+
+TEST_F(HostOffloaderTest, SelfReadingDusInWhilePreventsAllocateBuffer) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule self_reading_dus_in_while
+
+while_condition {
+  param = (s32[], f32[2,4]{1,0}) parameter(0)
+  idx = s32[] get-tuple-element(param), index=0
+  limit = s32[] constant(2)
+  ROOT cond = pred[] compare(idx, limit), direction=LT
+}
+
+while_body {
+  param = (s32[], f32[2,4]{1,0}) parameter(0)
+  idx = s32[] get-tuple-element(param), index=0
+  buf = f32[2,4]{1,0} get-tuple-element(param), index=1
+  zero = s32[] constant(0)
+  one = s32[] constant(1)
+  next_idx = s32[] add(idx, one)
+  updated = f32[2,4]{1,0} dynamic-update-slice(buf, buf, zero, zero)
+  ROOT out = (s32[], f32[2,4]{1,0}) tuple(next_idx, updated)
+}
+
+ENTRY main {
+  zero = s32[] constant(0)
+  c0 = f32[] constant(0.0)
+  bcast = f32[2,4]{1,0} broadcast(c0), dimensions={}
+  mth = f32[2,4]{1,0} custom-call(bcast), custom_call_target="MoveToHost"
+  init = (s32[], f32[2,4]{1,0}) tuple(zero, mth)
+  loop = (s32[], f32[2,4]{1,0}) while(init), condition=while_condition, body=while_body
+  res = f32[2,4]{1,0} get-tuple-element(loop), index=1
+  ROOT mtd = f32[2,4]{1,0} custom-call(res), custom_call_target="MoveToDevice"
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+  EXPECT_TRUE(changed);
+  for (const HloComputation* comp : module->computations()) {
+    for (const HloInstruction* inst : comp->instructions()) {
+      EXPECT_FALSE(inst->IsCustomCall("AllocateBuffer")) << inst->ToString();
+    }
+  }
+}
+
+TEST_F(HostOffloaderTest, NonCoveringAffineIndexPreventsAllocateBuffer) {
+  // add(i, i) for i in 0..3 writes only even rows {0, 2, 4, 5}, skipping rows
+  // 1 and 3, so the broadcast must not be replaced by AllocateBuffer.
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule add_iv_twice
+
+while_condition {
+  param = (s32[], f32[6,4]{1,0}, f32[1,4]{1,0}) parameter(0)
+  idx = s32[] get-tuple-element(param), index=0
+  limit = s32[] constant(4)
+  ROOT cond = pred[] compare(idx, limit), direction=LT
+}
+
+while_body {
+  param = (s32[], f32[6,4]{1,0}, f32[1,4]{1,0}) parameter(0)
+  idx = s32[] get-tuple-element(param), index=0
+  buf = f32[6,4]{1,0} get-tuple-element(param), index=1
+  val = f32[1,4]{1,0} get-tuple-element(param), index=2
+  zero = s32[] constant(0)
+  one = s32[] constant(1)
+  next_idx = s32[] add(idx, one)
+  even_idx = s32[] add(idx, idx)
+  updated = f32[6,4]{1,0} dynamic-update-slice(buf, val, even_idx, zero)
+  ROOT out = (s32[], f32[6,4]{1,0}, f32[1,4]{1,0}) tuple(next_idx, updated, val)
+}
+
+ENTRY main {
+  p0 = f32[1,4]{1,0} parameter(0)
+  zero = s32[] constant(0)
+  c0 = f32[] constant(0.0)
+  bcast = f32[6,4]{1,0} broadcast(c0), dimensions={}
+  mth = f32[6,4]{1,0} custom-call(bcast), custom_call_target="MoveToHost"
+  init = (s32[], f32[6,4]{1,0}, f32[1,4]{1,0}) tuple(zero, mth, p0)
+  loop = (s32[], f32[6,4]{1,0}, f32[1,4]{1,0}) while(init), condition=while_condition, body=while_body
+  res = f32[6,4]{1,0} get-tuple-element(loop), index=1
+  ROOT mtd = f32[6,4]{1,0} custom-call(res), custom_call_target="MoveToDevice"
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+  EXPECT_TRUE(changed);
+  for (const HloComputation* comp : module->computations()) {
+    for (const HloInstruction* inst : comp->instructions()) {
+      EXPECT_FALSE(inst->IsCustomCall("AllocateBuffer")) << inst->ToString();
+    }
+  }
+}
+
+TEST_F(HostOffloaderTest, OuterReadOfFusionDusOutputPreventsAllocateBuffer) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule outer_read_of_fusion_dus
+
+fused_dus {
+  buf = f32[2,4]{1,0} parameter(0)
+  val = f32[1,4]{1,0} parameter(1)
+  idx = s32[] parameter(2)
+  zero = s32[] constant(0)
+  ROOT updated = f32[2,4]{1,0} dynamic-update-slice(buf, val, idx, zero)
+}
+
+while_condition {
+  param = (s32[], f32[2,4]{1,0}, f32[1,4]{1,0}) parameter(0)
+  idx = s32[] get-tuple-element(param), index=0
+  limit = s32[] constant(2)
+  ROOT cond = pred[] compare(idx, limit), direction=LT
+}
+
+while_body {
+  param = (s32[], f32[2,4]{1,0}, f32[1,4]{1,0}) parameter(0)
+  idx = s32[] get-tuple-element(param), index=0
+  buf = f32[2,4]{1,0} get-tuple-element(param), index=1
+  val = f32[1,4]{1,0} get-tuple-element(param), index=2
+  one = s32[] constant(1)
+  next_idx = s32[] add(idx, one)
+  fused = f32[2,4]{1,0} fusion(buf, val, idx), kind=kLoop, calls=fused_dus
+  side_effect = () custom-call(fused), custom_call_target="Observe", custom_call_has_side_effect=true
+  ROOT out = (s32[], f32[2,4]{1,0}, f32[1,4]{1,0}) tuple(next_idx, fused, val)
+}
+
+ENTRY main {
+  p0 = f32[1,4]{1,0} parameter(0)
+  zero = s32[] constant(0)
+  c0 = f32[] constant(0.0)
+  bcast = f32[2,4]{1,0} broadcast(c0), dimensions={}
+  mth = f32[2,4]{1,0} custom-call(bcast), custom_call_target="MoveToHost"
+  init = (s32[], f32[2,4]{1,0}, f32[1,4]{1,0}) tuple(zero, mth, p0)
+  loop = (s32[], f32[2,4]{1,0}, f32[1,4]{1,0}) while(init), condition=while_condition, body=while_body
+  res = f32[2,4]{1,0} get-tuple-element(loop), index=1
+  ROOT mtd = f32[2,4]{1,0} custom-call(res), custom_call_target="MoveToDevice"
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+  EXPECT_TRUE(changed);
+  for (const HloComputation* comp : module->computations()) {
+    for (const HloInstruction* inst : comp->instructions()) {
+      EXPECT_FALSE(inst->IsCustomCall("AllocateBuffer")) << inst->ToString();
+    }
+  }
+}
+
+TEST_F(HostOffloaderTest, S32WraparoundSelectPreventsAllocateBuffer) {
+  // add(iv, INT32_MAX) wraps to INT32_MIN at iv=1 in s32, so compare(t, 0, LT)
+  // is true at iv=1 and select writes row 0 on both iterations, leaving row 1
+  // untouched. The broadcast must not be replaced by AllocateBuffer.
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule s32_wraparound_select
+
+while_condition {
+  param = (s32[], f32[2,4]{1,0}, f32[1,4]{1,0}) parameter(0)
+  idx = s32[] get-tuple-element(param), index=0
+  limit = s32[] constant(2)
+  ROOT cond = pred[] compare(idx, limit), direction=LT
+}
+
+while_body {
+  param = (s32[], f32[2,4]{1,0}, f32[1,4]{1,0}) parameter(0)
+  idx = s32[] get-tuple-element(param), index=0
+  buf = f32[2,4]{1,0} get-tuple-element(param), index=1
+  val = f32[1,4]{1,0} get-tuple-element(param), index=2
+  zero = s32[] constant(0)
+  one = s32[] constant(1)
+  cmax = s32[] constant(2147483647)
+  next_idx = s32[] add(idx, one)
+  wrapped = s32[] add(idx, cmax)
+  cmp = pred[] compare(wrapped, zero), direction=LT
+  sel_idx = s32[] select(cmp, zero, idx)
+  updated = f32[2,4]{1,0} dynamic-update-slice(buf, val, sel_idx, zero)
+  ROOT out = (s32[], f32[2,4]{1,0}, f32[1,4]{1,0}) tuple(next_idx, updated, val)
+}
+
+ENTRY main {
+  p0 = f32[1,4]{1,0} parameter(0)
+  zero = s32[] constant(0)
+  c0 = f32[] constant(0.0)
+  bcast = f32[2,4]{1,0} broadcast(c0), dimensions={}
+  mth = f32[2,4]{1,0} custom-call(bcast), custom_call_target="MoveToHost"
+  init = (s32[], f32[2,4]{1,0}, f32[1,4]{1,0}) tuple(zero, mth, p0)
+  loop = (s32[], f32[2,4]{1,0}, f32[1,4]{1,0}) while(init), condition=while_condition, body=while_body
+  res = f32[2,4]{1,0} get-tuple-element(loop), index=1
+  ROOT mtd = f32[2,4]{1,0} custom-call(res), custom_call_target="MoveToDevice"
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+  EXPECT_TRUE(changed);
+  for (const HloComputation* comp : module->computations()) {
+    for (const HloInstruction* inst : comp->instructions()) {
+      EXPECT_FALSE(inst->IsCustomCall("AllocateBuffer")) << inst->ToString();
+    }
+  }
+}
+
+TEST_F(HostOffloaderTest, ZeroTripUnsignedWhileDoesNotAllocateBuffer) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule zero_trip_u8_while
+
+while_condition {
+  param = (u8[], f32[2,4]{1,0}, f32[1,4]{1,0}) parameter(0)
+  idx = u8[] get-tuple-element(param), index=0
+  limit = u8[] constant(0)
+  ROOT cond = pred[] compare(idx, limit), direction=LT
+}
+
+while_body {
+  param = (u8[], f32[2,4]{1,0}, f32[1,4]{1,0}) parameter(0)
+  idx = u8[] get-tuple-element(param), index=0
+  buf = f32[2,4]{1,0} get-tuple-element(param), index=1
+  val = f32[1,4]{1,0} get-tuple-element(param), index=2
+  zero = u8[] constant(0)
+  one = u8[] constant(1)
+  next_idx = u8[] add(idx, one)
+  updated = f32[2,4]{1,0} dynamic-update-slice(buf, val, idx, zero)
+  ROOT out = (u8[], f32[2,4]{1,0}, f32[1,4]{1,0}) tuple(next_idx, updated, val)
+}
+
+ENTRY main {
+  p0 = f32[1,4]{1,0} parameter(0)
+  zero = u8[] constant(0)
+  c0 = f32[] constant(0.0)
+  bcast = f32[2,4]{1,0} broadcast(c0), dimensions={}
+  mth = f32[2,4]{1,0} custom-call(bcast), custom_call_target="MoveToHost"
+  init = (u8[], f32[2,4]{1,0}, f32[1,4]{1,0}) tuple(zero, mth, p0)
+  loop = (u8[], f32[2,4]{1,0}, f32[1,4]{1,0}) while(init), condition=while_condition, body=while_body
+  res = f32[2,4]{1,0} get-tuple-element(loop), index=1
+  ROOT mtd = f32[2,4]{1,0} custom-call(res), custom_call_target="MoveToDevice"
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+  EXPECT_TRUE(changed);
+  for (const HloComputation* comp : module->computations()) {
+    for (const HloInstruction* inst : comp->instructions()) {
+      EXPECT_FALSE(inst->IsCustomCall("AllocateBuffer")) << inst->ToString();
+    }
+  }
+}
+
+TEST_F(HostOffloaderTest, DiamondDagAffineIndexCompletesQuickly) {
+  std::string chain;
+  std::string prev = "idx";
+  for (int i = 0; i < 30; ++i) {
+    std::string cur = absl::StrCat("d", i);
+    absl::StrAppend(&chain, "  ", cur, " = s32[] add(", prev, ", ", prev,
+                    ")\n");
+    prev = cur;
+  }
+  const std::string kHlo = absl::StrCat(R"hlo(
+HloModule diamond_dag_affine
+
+while_condition {
+  param = (s32[], f32[4,4]{1,0}, f32[1,4]{1,0}) parameter(0)
+  idx = s32[] get-tuple-element(param), index=0
+  limit = s32[] constant(2)
+  ROOT cond = pred[] compare(idx, limit), direction=LT
+}
+
+while_body {
+  param = (s32[], f32[4,4]{1,0}, f32[1,4]{1,0}) parameter(0)
+  idx = s32[] get-tuple-element(param), index=0
+  buf = f32[4,4]{1,0} get-tuple-element(param), index=1
+  val = f32[1,4]{1,0} get-tuple-element(param), index=2
+  zero = s32[] constant(0)
+  one = s32[] constant(1)
+  next_idx = s32[] add(idx, one)
+)hlo",
+                                        chain, R"hlo(
+  updated = f32[4,4]{1,0} dynamic-update-slice(buf, val, d29, zero)
+  ROOT out = (s32[], f32[4,4]{1,0}, f32[1,4]{1,0}) tuple(next_idx, updated, val)
+}
+
+ENTRY main {
+  p0 = f32[1,4]{1,0} parameter(0)
+  zero = s32[] constant(0)
+  c0 = f32[] constant(0.0)
+  bcast = f32[4,4]{1,0} broadcast(c0), dimensions={}
+  mth = f32[4,4]{1,0} custom-call(bcast), custom_call_target="MoveToHost"
+  init = (s32[], f32[4,4]{1,0}, f32[1,4]{1,0}) tuple(zero, mth, p0)
+  loop = (s32[], f32[4,4]{1,0}, f32[1,4]{1,0}) while(init), condition=while_condition, body=while_body
+  res = f32[4,4]{1,0} get-tuple-element(loop), index=1
+  ROOT mtd = f32[4,4]{1,0} custom-call(res), custom_call_target="MoveToDevice"
+}
+)hlo");
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
+  EXPECT_TRUE(changed);
+  for (const HloComputation* comp : module->computations()) {
+    for (const HloInstruction* inst : comp->instructions()) {
+      EXPECT_FALSE(inst->IsCustomCall("AllocateBuffer")) << inst->ToString();
+    }
   }
 }
 

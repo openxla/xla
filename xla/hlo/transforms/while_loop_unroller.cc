@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -28,6 +29,7 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/numeric/int128.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_cat.h"
@@ -693,17 +695,41 @@ absl::Status FindIndicesCoveredByDynamicInstructionsInInnerLoop(
 
     // Here, we simulate the loop based on the xla::Range that we have computed
     // to represent the input to the DS/DUS.
+    constexpr int64_t kMaxInnerLoopSimulatedSteps = 4096;
+    const int64_t first_min = first_index_range->min().GetSignedValue();
+    const int64_t first_max = first_index_range->max()->GetSignedValue();
+    const int64_t first_step = first_index_range->step()->GetSignedValue();
+    const int64_t second_min = second_index_range->min().GetSignedValue();
+    const int64_t second_max = second_index_range->max()->GetSignedValue();
+    const int64_t second_step = second_index_range->step()->GetSignedValue();
+    const absl::int128 first_span = static_cast<absl::int128>(first_max) -
+                                    static_cast<absl::int128>(first_min);
+    const absl::int128 second_span = static_cast<absl::int128>(second_max) -
+                                     static_cast<absl::int128>(second_min);
+    if (first_step <= 0 || second_step <= 0 || first_span < 0 ||
+        second_span < 0 ||
+        first_span / first_step > kMaxInnerLoopSimulatedSteps ||
+        second_span / second_step > kMaxInnerLoopSimulatedSteps) {
+      return absl::ResourceExhaustedError(
+          "Inner loop dynamic index range exceeds simulation cap.");
+    }
+    const int64_t first_num_steps =
+        static_cast<int64_t>(first_span / first_step);
+    const int64_t second_num_steps =
+        static_cast<int64_t>(second_span / second_step);
     const int64_t slice_size = slice_shape->dimensions(dynamic_indices.first);
     TF_RET_CHECK(slice_size == slice_shape->dimensions(dynamic_indices.second));
-    for (int64_t first_start = first_index_range->min().GetSignedValue();
-         first_start <= first_index_range->max()->GetSignedValue();
-         first_start += first_index_range->step()->GetSignedValue()) {
+    for (int64_t fk = 0; fk <= first_num_steps; ++fk) {
+      const int64_t first_start =
+          static_cast<int64_t>(static_cast<absl::int128>(first_min) +
+                               static_cast<absl::int128>(fk) * first_step);
       // DUS clamps start indices so that the entire region is in-bounds.
       const int64_t clamped_first_start = std::min(
           std::max<int64_t>(first_start, 0), dimension_size - slice_size);
-      for (int64_t second_start = second_index_range->min().GetSignedValue();
-           second_start <= second_index_range->max()->GetSignedValue();
-           second_start += second_index_range->step()->GetSignedValue()) {
+      for (int64_t sk = 0; sk <= second_num_steps; ++sk) {
+        const int64_t second_start =
+            static_cast<int64_t>(static_cast<absl::int128>(second_min) +
+                                 static_cast<absl::int128>(sk) * second_step);
         // DUS clamps start indices so that the entire region is in-bounds.
         const int64_t clamped_second_start = std::min(
             std::max<int64_t>(second_start, 0), dimension_size - slice_size);
@@ -727,64 +753,305 @@ absl::Status FindIndicesCoveredByDynamicInstructionsInInnerLoop(
 // computation. For fusion computation, the input_idx is the parameter index of
 // the fusion computation, while for the while computations, the input_idx is
 // the tuple index of the input to the while.
+struct AffineExpr {
+  int64_t scale;
+  int64_t offset;
+};
+
+bool AffineExprFitsInElementType(PrimitiveType type,
+                                 const AffineExpr& candidate, int64_t iv_min,
+                                 int64_t iv_last) {
+  absl::int128 type_min = 0;
+  absl::int128 type_max = 0;
+  switch (type) {
+    case S8:
+      type_min = std::numeric_limits<int8_t>::min();
+      type_max = std::numeric_limits<int8_t>::max();
+      break;
+    case S16:
+      type_min = std::numeric_limits<int16_t>::min();
+      type_max = std::numeric_limits<int16_t>::max();
+      break;
+    case S32:
+      type_min = std::numeric_limits<int32_t>::min();
+      type_max = std::numeric_limits<int32_t>::max();
+      break;
+    case S64:
+      type_min = std::numeric_limits<int64_t>::min();
+      type_max = std::numeric_limits<int64_t>::max();
+      break;
+    case U8:
+      type_min = 0;
+      type_max = std::numeric_limits<uint8_t>::max();
+      break;
+    case U16:
+      type_min = 0;
+      type_max = std::numeric_limits<uint16_t>::max();
+      break;
+    case U32:
+      type_min = 0;
+      type_max = std::numeric_limits<uint32_t>::max();
+      break;
+    case U64:
+      type_min = 0;
+      type_max = std::numeric_limits<uint64_t>::max();
+      break;
+    default:
+      return false;
+  }
+  const absl::int128 at_min =
+      static_cast<absl::int128>(candidate.scale) * iv_min + candidate.offset;
+  const absl::int128 at_last =
+      static_cast<absl::int128>(candidate.scale) * iv_last + candidate.offset;
+  return at_min >= type_min && at_min <= type_max && at_last >= type_min &&
+         at_last <= type_max;
+}
+
+// Matches an exact non wrapping affine expression (scale * iv + offset) of the
+// loop induction variable across [iv_min, iv_last], memoized per instruction to
+// avoid exponential blowup on diamond HLO DAGs.
+std::optional<AffineExpr> MatchAffineInductionVarExpr(
+    const HloInstruction* expr, const WhileLoopConfig& config, int64_t iv_min,
+    int64_t iv_last, int depth,
+    absl::flat_hash_map<const HloInstruction*, std::optional<AffineExpr>>&
+        memo) {
+  if (auto it = memo.find(expr); it != memo.end()) {
+    return it->second;
+  }
+  if (depth > 32) {
+    return std::nullopt;
+  }
+  auto store =
+      [&](std::optional<AffineExpr> candidate) -> std::optional<AffineExpr> {
+    if (candidate.has_value() &&
+        !AffineExprFitsInElementType(expr->shape().element_type(), *candidate,
+                                     iv_min, iv_last)) {
+      candidate = std::nullopt;
+    }
+    memo[expr] = candidate;
+    return candidate;
+  };
+
+  if (expr->parent() == config.while_instr->while_body() &&
+      Match(expr, match::GetTupleElement(match::Parameter(0),
+                                         config.induction_var_idx))) {
+    return store(AffineExpr{/*scale=*/1, /*offset=*/0});
+  }
+  if (expr->opcode() == HloOpcode::kConstant &&
+      ShapeUtil::IsScalar(expr->shape()) &&
+      primitive_util::IsIntegralType(expr->shape().element_type())) {
+    std::optional<int64_t> val = expr->literal().GetFirstInteger();
+    if (!val.has_value()) {
+      return store(std::nullopt);
+    }
+    return store(AffineExpr{/*scale=*/0, /*offset=*/*val});
+  }
+  if (expr->opcode() == HloOpcode::kParameter &&
+      expr->parent()->IsFusionComputation()) {
+    const HloInstruction* fusion = expr->parent()->FusionInstruction();
+    if (fusion == nullptr) {
+      return store(std::nullopt);
+    }
+    return store(
+        MatchAffineInductionVarExpr(fusion->operand(expr->parameter_number()),
+                                    config, iv_min, iv_last, depth + 1, memo));
+  }
+  if (expr->opcode() == HloOpcode::kCopy ||
+      expr->opcode() == HloOpcode::kBitcast ||
+      expr->opcode() == HloOpcode::kReshape) {
+    if (expr->shape().element_type() !=
+        expr->operand(0)->shape().element_type()) {
+      return store(std::nullopt);
+    }
+    return store(MatchAffineInductionVarExpr(expr->operand(0), config, iv_min,
+                                             iv_last, depth + 1, memo));
+  }
+  if (expr->opcode() == HloOpcode::kAdd ||
+      expr->opcode() == HloOpcode::kSubtract) {
+    std::optional<AffineExpr> lhs = MatchAffineInductionVarExpr(
+        expr->operand(0), config, iv_min, iv_last, depth + 1, memo);
+    std::optional<AffineExpr> rhs = MatchAffineInductionVarExpr(
+        expr->operand(1), config, iv_min, iv_last, depth + 1, memo);
+    if (!lhs.has_value() || !rhs.has_value()) {
+      return store(std::nullopt);
+    }
+    const absl::int128 sign = expr->opcode() == HloOpcode::kAdd ? 1 : -1;
+    const absl::int128 s =
+        static_cast<absl::int128>(lhs->scale) + sign * rhs->scale;
+    const absl::int128 o =
+        static_cast<absl::int128>(lhs->offset) + sign * rhs->offset;
+    if (s < std::numeric_limits<int64_t>::min() ||
+        s > std::numeric_limits<int64_t>::max() ||
+        o < std::numeric_limits<int64_t>::min() ||
+        o > std::numeric_limits<int64_t>::max()) {
+      return store(std::nullopt);
+    }
+    return store(AffineExpr{static_cast<int64_t>(s), static_cast<int64_t>(o)});
+  }
+  if (expr->opcode() == HloOpcode::kMultiply) {
+    std::optional<AffineExpr> lhs = MatchAffineInductionVarExpr(
+        expr->operand(0), config, iv_min, iv_last, depth + 1, memo);
+    std::optional<AffineExpr> rhs = MatchAffineInductionVarExpr(
+        expr->operand(1), config, iv_min, iv_last, depth + 1, memo);
+    if (!lhs.has_value() || !rhs.has_value() ||
+        (lhs->scale != 0 && rhs->scale != 0)) {
+      return store(std::nullopt);
+    }
+    const AffineExpr& affine = lhs->scale != 0 ? *lhs : *rhs;
+    const int64_t factor = lhs->scale != 0 ? rhs->offset : lhs->offset;
+    const absl::int128 s = static_cast<absl::int128>(affine.scale) * factor;
+    const absl::int128 o = static_cast<absl::int128>(affine.offset) * factor;
+    if (s < std::numeric_limits<int64_t>::min() ||
+        s > std::numeric_limits<int64_t>::max() ||
+        o < std::numeric_limits<int64_t>::min() ||
+        o > std::numeric_limits<int64_t>::max()) {
+      return store(std::nullopt);
+    }
+    return store(AffineExpr{static_cast<int64_t>(s), static_cast<int64_t>(o)});
+  }
+  if (expr->opcode() == HloOpcode::kSelect &&
+      expr->operand(0)->opcode() == HloOpcode::kCompare) {
+    const HloInstruction* cmp = expr->operand(0);
+    std::optional<AffineExpr> clhs = MatchAffineInductionVarExpr(
+        cmp->operand(0), config, iv_min, iv_last, depth + 1, memo);
+    std::optional<AffineExpr> crhs = MatchAffineInductionVarExpr(
+        cmp->operand(1), config, iv_min, iv_last, depth + 1, memo);
+    if (!clhs.has_value() || !crhs.has_value()) {
+      return store(std::nullopt);
+    }
+    const absl::int128 d_min =
+        (static_cast<absl::int128>(clhs->scale) - crhs->scale) * iv_min +
+        (static_cast<absl::int128>(clhs->offset) - crhs->offset);
+    const absl::int128 d_max =
+        (static_cast<absl::int128>(clhs->scale) - crhs->scale) * iv_last +
+        (static_cast<absl::int128>(clhs->offset) - crhs->offset);
+    const absl::int128 lo = std::min(d_min, d_max);
+    const absl::int128 hi = std::max(d_min, d_max);
+    std::optional<bool> always_val;
+    switch (cmp->comparison_direction()) {
+      case ComparisonDirection::kLt:
+        if (hi < 0) {
+          always_val = true;
+        } else if (lo >= 0) {
+          always_val = false;
+        }
+        break;
+      case ComparisonDirection::kLe:
+        if (hi <= 0) {
+          always_val = true;
+        } else if (lo > 0) {
+          always_val = false;
+        }
+        break;
+      case ComparisonDirection::kGt:
+        if (lo > 0) {
+          always_val = true;
+        } else if (hi <= 0) {
+          always_val = false;
+        }
+        break;
+      case ComparisonDirection::kGe:
+        if (lo >= 0) {
+          always_val = true;
+        } else if (hi < 0) {
+          always_val = false;
+        }
+        break;
+      default:
+        break;
+    }
+    if (always_val.has_value()) {
+      return store(MatchAffineInductionVarExpr(
+          *always_val ? expr->operand(1) : expr->operand(2), config, iv_min,
+          iv_last, depth + 1, memo));
+    }
+  }
+  return store(std::nullopt);
+}
+
 bool IsInputWriteOnly(int64_t input_idx, const HloComputation* computation) {
-  // Determine the corresponding to the input at input_idx. This differs for
-  // fusion and while computations.
-  const HloInstruction* instr = nullptr;
+  // Collect every instruction corresponding to the input at input_idx. While
+  // computations may have multiple GetTupleElement users of the same slot.
+  std::vector<const HloInstruction*> instrs;
   if (computation->IsFusionComputation()) {
     if (input_idx < computation->num_parameters()) {
-      instr = computation->parameter_instruction(input_idx);
+      instrs.push_back(computation->parameter_instruction(input_idx));
     }
   } else {
     const HloInstruction* input_tuple = computation->parameter_instruction(0);
     for (const HloInstruction* gte : input_tuple->users()) {
       if (Match(gte, match::GetTupleElement().WithTupleIndex(input_idx))) {
-        instr = gte;
-        break;
+        instrs.push_back(gte);
       }
     }
   }
-  if (instr == nullptr) {
+  if (instrs.empty()) {
     // Nobody is reading from / writing to the input at all.
     return true;
   }
-  // Look through all users of instr and ensure that they are write only.
-  for (const HloInstruction* user : instr->users()) {
-    switch (user->opcode()) {
-      case HloOpcode::kFusion:
-        // For fusion ops, look inside the fusion computation.
-        if (!IsInputWriteOnly(user->operand_index(instr),
-                              user->fused_instructions_computation())) {
-          return false;
-        }
-        break;
-      case HloOpcode::kTuple:
-        // For tuple ops with a single while loop as user, look inside the
-        // while loop.
-        if (user->user_count() > 1) {
-          return false;
-        }
-        if (user->user_count() == 1) {
-          const HloInstruction* tuple_user = user->users()[0];
-          if (tuple_user->opcode() != HloOpcode::kWhile ||
-              !IsInputWriteOnly(input_idx, tuple_user->while_body()) ||
-              !IsInputWriteOnly(input_idx, tuple_user->while_condition())) {
+  // Look through all users of every matching instruction and ensure they are
+  // write only.
+  for (const HloInstruction* instr : instrs) {
+    for (const HloInstruction* user : instr->users()) {
+      switch (user->opcode()) {
+        case HloOpcode::kFusion:
+          // For fusion ops, look inside the fusion computation for every
+          // parameter slot that receives instr and also ensure the fusion's
+          // output is write only in the enclosing computation.
+          if (!WhileUtil::IsUpdatedBufferWriteOnly(user)) {
             return false;
           }
-        }
-        break;
-      case HloOpcode::kDynamicUpdateSlice:
-        // DUS operations with first operand as input are permitted.
-        if (user->operand(0) != instr) {
+          for (int64_t operand_idx : user->OperandIndices(instr)) {
+            if (!IsInputWriteOnly(operand_idx,
+                                  user->fused_instructions_computation())) {
+              return false;
+            }
+          }
+          break;
+        case HloOpcode::kTuple:
+          // For tuple ops with a single while loop as user, look inside the
+          // while loop at the nested tuple slot(s) receiving instr and ensure
+          // enclosing consumers of those nested loop outputs are write only.
+          if (user->user_count() > 1) {
+            return false;
+          }
+          if (user->user_count() == 1) {
+            const HloInstruction* tuple_user = user->users()[0];
+            if (tuple_user->opcode() != HloOpcode::kWhile) {
+              return false;
+            }
+            for (int64_t nested_idx : user->OperandIndices(instr)) {
+              if (!IsInputWriteOnly(nested_idx, tuple_user->while_body()) ||
+                  !IsInputWriteOnly(nested_idx,
+                                    tuple_user->while_condition())) {
+                return false;
+              }
+              for (const HloInstruction* while_user : tuple_user->users()) {
+                if (while_user->opcode() != HloOpcode::kGetTupleElement) {
+                  return false;
+                }
+                if (while_user->tuple_index() == nested_idx &&
+                    !WhileUtil::IsUpdatedBufferWriteOnly(while_user)) {
+                  return false;
+                }
+              }
+            }
+          }
+          break;
+        case HloOpcode::kDynamicUpdateSlice:
+          // DUS operations with only the first operand as input are permitted.
+          if (user->operand(0) != instr ||
+              user->OperandIndices(instr).size() != 1) {
+            return false;
+          }
+          if (!WhileUtil::IsUpdatedBufferWriteOnly(user)) {
+            return false;
+          }
+          break;
+        default:
+          // Any other user is not permitted.
           return false;
-        }
-        if (!WhileUtil::IsUpdatedBufferWriteOnly(user)) {
-          return false;
-        }
-        break;
-      default:
-        // Any other user is not permitted.
-        return false;
+      }
     }
   }
   return true;
@@ -971,6 +1238,9 @@ std::optional<int64_t> MatchShapeCoveringDynamicIndexInstruction(
 // AND no instruction in the while loop reads any part of the input.
 absl::StatusOr<bool> IsInputShapeCoveredByDynamicUpdateSliceInstructions(
     int64_t input_idx, const WhileLoopConfig& config) {
+  if (config.trip_count <= 0) {
+    return false;
+  }
   if (!IsInputWriteOnly(input_idx, config.while_instr->while_body()) ||
       !IsInputWriteOnly(input_idx, config.while_instr->while_condition())) {
     return false;
@@ -1018,6 +1288,10 @@ absl::StatusOr<bool> IsInputShapeCoveredByDynamicUpdateSliceInstructions(
   const int64_t dimension_size = input_shape.dimensions(dynamic_indices->at(0));
   TF_RET_CHECK(dimension_size ==
                input_shape.dimensions(dynamic_indices->at(1)));
+  constexpr int64_t kMaxNestedCoverageDimensionSize = 16384;
+  if (dimension_size <= 0 || dimension_size > kMaxNestedCoverageDimensionSize) {
+    return false;
+  }
   std::vector<std::vector<bool>> entries_written(
       dimension_size, std::vector<bool>(dimension_size, false));
 
@@ -1050,9 +1324,22 @@ absl::StatusOr<bool> IsInputShapeCoveredByDynamicUpdateSliceInstructions(
   const int64_t slice_size = slice_shape.dimensions(dynamic_indices->at(0));
   TF_RET_CHECK(slice_size == slice_shape.dimensions(dynamic_indices->at(1)));
 
-  for (int64_t start_index_value = dynamic_index_range->min().GetSignedValue();
-       start_index_value <= dynamic_index_range->max()->GetSignedValue();
-       start_index_value += dynamic_index_range->step()->GetSignedValue()) {
+  constexpr int64_t kMaxNestedLoopSimulatedSteps = 4096;
+  const int64_t outer_idx_min = dynamic_index_range->min().GetSignedValue();
+  const int64_t outer_idx_max = dynamic_index_range->max()->GetSignedValue();
+  const int64_t outer_idx_step = dynamic_index_range->step()->GetSignedValue();
+  const absl::int128 outer_idx_span = static_cast<absl::int128>(outer_idx_max) -
+                                      static_cast<absl::int128>(outer_idx_min);
+  if (outer_idx_step <= 0 || outer_idx_span < 0 ||
+      outer_idx_span / outer_idx_step > kMaxNestedLoopSimulatedSteps) {
+    return false;
+  }
+  const int64_t outer_idx_steps =
+      static_cast<int64_t>(outer_idx_span / outer_idx_step);
+  for (int64_t ok = 0; ok <= outer_idx_steps; ++ok) {
+    const int64_t start_index_value =
+        static_cast<int64_t>(static_cast<absl::int128>(outer_idx_min) +
+                             static_cast<absl::int128>(ok) * outer_idx_step);
     // DS and DUS clamp start indices so that the entire region is in-bounds.
     int64_t clamped_start_index_value = std::min(
         std::max<int64_t>(start_index_value, 0), dimension_size - slice_size);
@@ -1074,9 +1361,24 @@ absl::StatusOr<bool> IsInputShapeCoveredByDynamicUpdateSliceInstructions(
   const auto type = induction_var_gte->shape().element_type();
   const int64_t bitwidth = primitive_util::BitWidth(type);
   const bool is_signed = primitive_util::IsSignedIntegralType(type);
-  for (int64_t outer_loop_induction_var = loop_range->min().GetSignedValue();
-       outer_loop_induction_var <= loop_range->max()->GetSignedValue();
-       outer_loop_induction_var += loop_range->step()->GetSignedValue()) {
+  if (!loop_range->IsBounded() || !loop_range->IsStepKnown()) {
+    return false;
+  }
+  const int64_t outer_iv_min = loop_range->min().GetSignedValue();
+  const int64_t outer_iv_max = loop_range->max()->GetSignedValue();
+  const int64_t outer_iv_step = loop_range->step()->GetSignedValue();
+  const absl::int128 outer_iv_span = static_cast<absl::int128>(outer_iv_max) -
+                                     static_cast<absl::int128>(outer_iv_min);
+  if (outer_iv_step <= 0 || outer_iv_span < 0 ||
+      outer_iv_span / outer_iv_step > kMaxNestedLoopSimulatedSteps) {
+    return false;
+  }
+  const int64_t outer_iv_steps =
+      static_cast<int64_t>(outer_iv_span / outer_iv_step);
+  for (int64_t oiv = 0; oiv <= outer_iv_steps; ++oiv) {
+    const int64_t outer_loop_induction_var =
+        static_cast<int64_t>(static_cast<absl::int128>(outer_iv_min) +
+                             static_cast<absl::int128>(oiv) * outer_iv_step);
     // Step 2.1: Construct a single valued range for the outer loop induction
     // variable and propagate it to other operands of the inner while.
     absl::flat_hash_map<const HloInstruction*, Range> trivial_predefined_ranges;
@@ -1101,11 +1403,16 @@ absl::StatusOr<bool> IsInputShapeCoveredByDynamicUpdateSliceInstructions(
     });
 
     // Step 2.2: Simulate the dynamic update slice(s) in the inner while loop.
-    TF_RET_CHECK(
+    absl::Status inner_status =
         FindIndicesCoveredByDynamicInstructionsInInnerLoop(
             /*input=*/input_gte, inner_while_instr, trivial_predefined_ranges,
-            {dynamic_indices->at(0), dynamic_indices->at(1)}, entries_written)
-            .ok());
+            {dynamic_indices->at(0), dynamic_indices->at(1)}, entries_written);
+    if (!inner_status.ok()) {
+      if (absl::IsResourceExhausted(inner_status)) {
+        return false;
+      }
+      return inner_status;
+    }
   }
 
   // Returns true if and only if all of entries_written are true.
@@ -1186,15 +1493,39 @@ std::optional<int64_t> AdvancedMatchShapeCoveringDynamicIndexInstruction(
     return std::nullopt;
   }
 
+  if (config.trip_count <= 0) {
+    return std::nullopt;
+  }
+
   std::optional<int64_t> dynamic_index = dynamic_indices[0];
-  std::optional<Range> dynamic_index_range =
-      IdentifyRangeAsFunctionOfInductionVar(
-          instr->operand(start_indices_offset + dynamic_indices[0]), config);
-  if (dynamic_index_range == std::nullopt ||
-      !dynamic_index_range->IsBounded() ||
-      !dynamic_index_range->IsStepKnown() ||
-      dynamic_index_range->step()->GetSignedValue() <= 0) {
-    VLOG(3) << "Could not compute compact dynamic index range.";
+  std::optional<Range> loop_range = MatchTrivialLoopRange(config.while_instr);
+  if (!loop_range.has_value() || !loop_range->IsBounded() ||
+      !loop_range->IsStepKnown() || loop_range->step()->GetSignedValue() <= 0) {
+    VLOG(3) << "Could not compute exact induction variable range.";
+    return std::nullopt;
+  }
+
+  constexpr int64_t kMaxSimulatedSingleLoopSteps = 4096;
+  const int64_t iv_min = loop_range->min().GetSignedValue();
+  const int64_t iv_max = loop_range->max()->GetSignedValue();
+  const int64_t iv_step = loop_range->step()->GetSignedValue();
+  const absl::int128 iv_span =
+      static_cast<absl::int128>(iv_max) - static_cast<absl::int128>(iv_min);
+  if (iv_span < 0 || iv_span / iv_step > kMaxSimulatedSingleLoopSteps) {
+    return std::nullopt;
+  }
+  const int64_t num_steps = static_cast<int64_t>(iv_span / iv_step);
+  const int64_t iv_last =
+      static_cast<int64_t>(static_cast<absl::int128>(iv_min) +
+                           static_cast<absl::int128>(num_steps) * iv_step);
+
+  absl::flat_hash_map<const HloInstruction*, std::optional<AffineExpr>> memo;
+  std::optional<AffineExpr> affine = MatchAffineInductionVarExpr(
+      instr->operand(start_indices_offset + dynamic_indices[0]), config, iv_min,
+      iv_last, /*depth=*/0, memo);
+  if (!affine.has_value()) {
+    VLOG(3)
+        << "Dynamic index is not an exact affine function of induction var.";
     return std::nullopt;
   }
 
@@ -1202,23 +1533,24 @@ std::optional<int64_t> AdvancedMatchShapeCoveringDynamicIndexInstruction(
   const int64_t slice_size = slice_shape->dimensions(dynamic_index.value());
   int64_t covered_until = 0;
 
-  // Here, we simulate the loop based on the xla::Range that we have computed
-  // to represent the input to the DS/DUS. Because `dynamic_index_range` has a
-  // positive step (`step > 0`) and clamping to `[0, dimension_size -
-  // slice_size]` is monotonic, `clamped_start_index_value` is monotonically
-  // non-decreasing across iterations, so tracking the contiguous covered prefix
-  // `[0, covered_until)` is sufficient.
-  for (int64_t start_index_value = dynamic_index_range->min().GetSignedValue();
-       start_index_value <= dynamic_index_range->max()->GetSignedValue();
-       start_index_value += dynamic_index_range->step()->GetSignedValue()) {
-    // DS and DUS clamp start indices so that the entire region is in-bounds.
-    int64_t clamped_start_index_value = std::min(
-        std::max<int64_t>(start_index_value, 0), dimension_size - slice_size);
-    if (clamped_start_index_value > covered_until) {
+  // Iterate in order of monotonically non decreasing affine index values so
+  // tracking the contiguous covered prefix [0, covered_until) is exact.
+  for (int64_t k = 0; k <= num_steps; ++k) {
+    const int64_t step_idx = affine->scale >= 0 ? k : (num_steps - k);
+    const int64_t iv_val =
+        static_cast<int64_t>(static_cast<absl::int128>(iv_min) +
+                             static_cast<absl::int128>(step_idx) * iv_step);
+    const absl::int128 raw_start =
+        static_cast<absl::int128>(affine->scale) * iv_val + affine->offset;
+    const int64_t start_index_value =
+        raw_start < 0 ? 0
+                      : (raw_start > dimension_size - slice_size
+                             ? dimension_size - slice_size
+                             : static_cast<int64_t>(raw_start));
+    if (start_index_value > covered_until) {
       break;
     }
-    covered_until =
-        std::max(covered_until, clamped_start_index_value + slice_size);
+    covered_until = std::max(covered_until, start_index_value + slice_size);
   }
 
   if (covered_until < dimension_size) {

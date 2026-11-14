@@ -324,6 +324,7 @@ cc_library(
     srcs = ["host_offloader.cc"],
     hdrs = ["host_offloader.h"],
     deps = [
+        ":while_loop_unroller",
         "//xla:literal_util",
         "//xla:shape_tree",
         "//xla:shape_util",
@@ -2089,6 +2090,7 @@ cc_library(
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
