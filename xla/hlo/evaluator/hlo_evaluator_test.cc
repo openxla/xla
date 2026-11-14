@@ -8817,6 +8817,162 @@ TEST_F(HloEvaluatorTest, Simple4x4Conv2DWith2x2KernelNoOutputLayout) {
   EXPECT_TRUE(LiteralTestUtil::Equal(expected, result));
 }
 
+TEST_F(HloEvaluatorTest, DotFastPathTransposedAndBatchedLayouts) {
+  const absl::string_view transposed_hlo = R"hlo(
+    HloModule dot_transposed
+    ENTRY main {
+      lhs = f32[3,2] constant({{1, 2}, {3, 4}, {5, 6}})
+      rhs = f32[3,2] constant({{7, 8}, {9, 10}, {11, 12}})
+      ROOT dot = f32[2,2] dot(lhs, rhs),
+          lhs_contracting_dims={0}, rhs_contracting_dims={0}
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(transposed_hlo));
+  evaluator_.set_use_fast_path(true);
+  ASSERT_OK_AND_ASSIGN(Literal transposed_result, Evaluate());
+  Literal expected_transposed = LiteralUtil::CreateR2<float>(
+      {{1 * 7 + 3 * 9 + 5 * 11, 1 * 8 + 3 * 10 + 5 * 12},
+       {2 * 7 + 4 * 9 + 6 * 11, 2 * 8 + 4 * 10 + 6 * 12}});
+  EXPECT_TRUE(LiteralTestUtil::Equal(expected_transposed, transposed_result));
+
+  const absl::string_view batched_hlo = R"hlo(
+    HloModule dot_batched_multi_contracting
+    ENTRY main {
+      lhs = bf16[2,3,2,4]{1,3,2,0} parameter(0)
+      rhs = f32[2,4,3,5]{2,0,3,1} parameter(1)
+      ROOT dot = bf16[2,2,5]{1,2,0} dot(lhs, rhs),
+          lhs_batch_dims={0}, rhs_batch_dims={0},
+          lhs_contracting_dims={1,3}, rhs_contracting_dims={2,1}
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(batched_hlo));
+  ASSERT_OK_AND_ASSIGN(std::vector<Literal> dot_args,
+                       MakeFakeArguments(m_.get()));
+  std::vector<const Literal*> dot_arg_ptrs = {&dot_args[0], &dot_args[1]};
+  evaluator_.ResetVisitStates();
+  ASSERT_OK_AND_ASSIGN(Literal fast_batched, Evaluate(dot_arg_ptrs));
+  HloEvaluator slow_evaluator;
+  ASSERT_OK_AND_ASSIGN(
+      Literal slow_batched,
+      slow_evaluator.Evaluate(*m_->entry_computation(), dot_arg_ptrs));
+  EXPECT_EQ(fast_batched.shape(), slow_batched.shape());
+  EXPECT_TRUE(
+      LiteralTestUtil::Near(slow_batched, fast_batched, ErrorSpec{1e-2, 1e-2}));
+
+  const absl::string_view zero_k_hlo = R"hlo(
+    HloModule dot_zero_k
+    ENTRY main {
+      lhs = f32[2,0] parameter(0)
+      rhs = f32[0,3] parameter(1)
+      ROOT dot = f32[2,3] dot(lhs, rhs),
+          lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(zero_k_hlo));
+  Literal empty_lhs(ShapeUtil::MakeShape(F32, {2, 0}));
+  Literal empty_rhs(ShapeUtil::MakeShape(F32, {0, 3}));
+  evaluator_.ResetVisitStates();
+  ASSERT_OK_AND_ASSIGN(Literal zero_k_result,
+                       Evaluate({&empty_lhs, &empty_rhs}));
+  Literal expected_zero = LiteralUtil::CreateR2<float>({{0, 0, 0}, {0, 0, 0}});
+  EXPECT_TRUE(LiteralTestUtil::Equal(expected_zero, zero_k_result));
+}
+
+TEST_F(HloEvaluatorTest, DotFastPathRespectsTraceMacHandler) {
+  const absl::string_view hlo_text = R"hlo(
+    HloModule dot_traced_fast_path
+    ENTRY main {
+      lhs = f32[2,3] constant({{1, 2, 3}, {4, 5, 6}})
+      rhs = f32[3,2] constant({{1, 2}, {3, 4}, {5, 6}})
+      ROOT dot = f32[2,2] dot(lhs, rhs),
+          lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(hlo_text));
+  absl::flat_hash_set<std::array<int64_t, 3>> macs_traced;
+  evaluator_.set_use_fast_path(true);
+  evaluator_.set_trace_mac_handler([&macs_traced](int64_t result_index,
+                                                  int64_t lhs_index,
+                                                  int64_t rhs_index) {
+    macs_traced.insert({result_index, lhs_index, rhs_index});
+  });
+  ASSERT_OK_AND_ASSIGN(Literal result, Evaluate());
+  Literal expected = LiteralUtil::CreateR2<float>({{22, 28}, {49, 64}});
+  EXPECT_TRUE(LiteralTestUtil::Equal(expected, result));
+  EXPECT_EQ(macs_traced.size(), 12);
+}
+
+TEST_F(HloEvaluatorTest, ConvolutionFastPathGeneral) {
+  const absl::string_view general_conv_hlo = R"hlo(
+    HloModule conv_general_fast_path
+    ENTRY main {
+      lhs = f32[2,4,3,3]{1,3,2,0} parameter(0)
+      rhs = f32[2,2,2,4]{0,2,1,3} parameter(1)
+      ROOT conv = f32[2,4,5,2]{2,3,1,0} convolution(lhs, rhs),
+          window={size=2x2 stride=1x2 pad=1_0x1_1 lhs_dilate=2x1 rhs_dilate=1x2
+                  rhs_reversal=1x0},
+          dim_labels=bf01_01io->bf01, feature_group_count=2
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(general_conv_hlo));
+  ASSERT_OK_AND_ASSIGN(std::vector<Literal> conv_args,
+                       MakeFakeArguments(m_.get()));
+  std::vector<const Literal*> conv_arg_ptrs = {&conv_args[0], &conv_args[1]};
+  evaluator_.set_use_fast_path(true);
+  ASSERT_OK_AND_ASSIGN(Literal fast_conv, Evaluate(conv_arg_ptrs));
+  HloEvaluator slow_evaluator;
+  ASSERT_OK_AND_ASSIGN(
+      Literal slow_conv,
+      slow_evaluator.Evaluate(*m_->entry_computation(), conv_arg_ptrs));
+  EXPECT_EQ(fast_conv.shape(), slow_conv.shape());
+  EXPECT_TRUE(
+      LiteralTestUtil::Near(slow_conv, fast_conv, ErrorSpec{1e-5, 1e-5}));
+
+  const absl::string_view batch_group_hlo = R"hlo(
+    HloModule conv_batch_group_bf16
+    ENTRY main {
+      lhs = bf16[4,2,3,3] parameter(0)
+      rhs = bf16[2,2,2,4] parameter(1)
+      ROOT conv = bf16[2,4,2,2] convolution(lhs, rhs),
+          window={size=2x2}, dim_labels=bf01_01io->bf01, batch_group_count=2
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(batch_group_hlo));
+  ASSERT_OK_AND_ASSIGN(std::vector<Literal> bg_args,
+                       MakeFakeArguments(m_.get()));
+  std::vector<const Literal*> bg_arg_ptrs = {&bg_args[0], &bg_args[1]};
+  evaluator_.ResetVisitStates();
+  ASSERT_OK_AND_ASSIGN(Literal fast_bg, Evaluate(bg_arg_ptrs));
+  slow_evaluator.ResetVisitStates();
+  ASSERT_OK_AND_ASSIGN(
+      Literal slow_bg,
+      slow_evaluator.Evaluate(*m_->entry_computation(), bg_arg_ptrs));
+  EXPECT_TRUE(LiteralTestUtil::Near(slow_bg, fast_bg, ErrorSpec{1e-2, 1e-2}));
+}
+
+TEST_F(HloEvaluatorTest, ConvolutionFastPathRespectsTraceMacHandler) {
+  const absl::string_view hlo_text = R"hlo(
+    HloModule conv_traced_fast_path
+    ENTRY main {
+      lhs = f32[1,1,4,4] constant(
+          {{{{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12}, {13, 14, 15, 16}}}})
+      rhs = f32[1,1,2,2] constant({{{{5, 6}, {7, 8}}}})
+      ROOT conv = f32[1,1,4,4] convolution(lhs, rhs),
+          window={size=2x2 pad=0_1x0_1}, dim_labels=bf01_oi01->bf01
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(hlo_text));
+  absl::flat_hash_set<std::array<int64_t, 3>> macs_traced;
+  evaluator_.set_use_fast_path(true);
+  evaluator_.set_trace_mac_handler([&macs_traced](int64_t result_index,
+                                                  int64_t lhs_index,
+                                                  int64_t rhs_index) {
+    macs_traced.insert({result_index, lhs_index, rhs_index});
+  });
+  ASSERT_OK_AND_ASSIGN(Literal result, Evaluate());
+  EXPECT_EQ(macs_traced.size(), 49);
+}
+
 TEST_F(HloEvaluatorTest, Scan1D) {
   const char* const hlo_string = R"(
   HloModule scan_module

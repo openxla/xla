@@ -5692,61 +5692,6 @@ absl::Status HloEvaluator::RunElementwiseTernaryOp(
   return absl::OkStatus();
 }
 
-bool HloEvaluator::TryEvaluateDotFastPathF32(const HloInstruction* dot) {
-  const HloInstruction* lhs = dot->operand(0);
-  const HloInstruction* rhs = dot->operand(1);
-  CHECK(dot->shape().IsArray());
-  CHECK(lhs->shape().IsArray());
-  CHECK(rhs->shape().IsArray());
-
-  const auto& dnums = dot->dot_dimension_numbers();
-
-  const int64_t lhs_rank = lhs->shape().dimensions().size();
-  const int64_t rhs_rank = rhs->shape().dimensions().size();
-
-  // There must be 1 and only 1 Contracting dimension for lhs and rhs.
-  const int64_t lhs_contracting_dimension = dnums.lhs_contracting_dimensions(0);
-  const int64_t rhs_contracting_dimension = dnums.rhs_contracting_dimensions(0);
-  // Contracted dimension sizes must be the same.
-  CHECK_EQ(lhs->shape().dimensions(lhs_contracting_dimension),
-           rhs->shape().dimensions(rhs_contracting_dimension))
-      << "lhs contracted dimension: "
-      << lhs->shape().dimensions(lhs_contracting_dimension)
-      << " rhs contracted dimension: "
-      << rhs->shape().dimensions(rhs_contracting_dimension);
-
-  auto is_default_layout = [](const HloInstruction* op) {
-    return !op->shape().has_layout() ||
-           LayoutUtil::Equal(op->shape().layout(),
-                             LayoutUtil::GetDefaultLayoutForR2());
-  };
-
-  // The fast path is for a simple rank 2 dot with default layout operands.
-  if (lhs_rank != 2 || rhs_rank != 2 || lhs_contracting_dimension != 1 ||
-      rhs_contracting_dimension != 0 || !is_default_layout(lhs) ||
-      !is_default_layout(rhs) || !is_default_layout(dot)) {
-    return false;
-  }
-
-  Literal lhs_literal = GetEvaluatedLiteralFor(lhs).Convert(F32).value();
-  Literal rhs_literal = GetEvaluatedLiteralFor(rhs).Convert(F32).value();
-  const int64_t contracted_dimension_size =
-      lhs->shape().dimensions(lhs_contracting_dimension);
-  Array2D<float> lhs_array(lhs->shape().dimensions(0),
-                           contracted_dimension_size);
-  lhs_array.SetValues(lhs_literal.data<float>());
-  Array2D<float> rhs_array(contracted_dimension_size,
-                           rhs->shape().dimensions(1));
-  rhs_array.SetValues(rhs_literal.data<float>());
-  std::unique_ptr<Array2D<float>> result_array =
-      HloEvaluator::MatmulArray2D(lhs_array, rhs_array);
-  Literal result(ShapeUtil::MakeShape(F32, dot->shape().dimensions()));
-  result.PopulateR2FromArray2D(*result_array);
-  SetEvaluatedLiteralFor(
-      dot, std::move(result).Convert(dot->shape().element_type()).value());
-  return true;
-}
-
 namespace {
 
 PrimitiveType GetElementwisePrimitiveType(PrimitiveType type) {
@@ -6472,6 +6417,264 @@ absl::Status EvaluateScaledDotSlowPathWithLiterals(
   });
 }
 
+using RowMajorMatrixXf =
+    Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+using ColMajorMatrixXf =
+    Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>;
+
+bool IsRowMajorInOrder(const Shape& shape, absl::Span<const int64_t> mult,
+                       absl::Span<const int64_t> order) {
+  int64_t expected_stride = 1;
+  for (int64_t i = static_cast<int64_t>(order.size()) - 1; i >= 0; --i) {
+    const int64_t dim = order[i];
+    const int64_t size = shape.dimensions(dim);
+    if (size > 1) {
+      if (mult[dim] != expected_stride) {
+        return false;
+      }
+      expected_stride *= size;
+    }
+  }
+  return true;
+}
+
+void CopyOrderedF32(const Shape& shape, absl::Span<const int64_t> mult,
+                    absl::Span<const int64_t> order, const float* src,
+                    float* dst, bool gather) {
+  const int64_t total = ShapeUtil::ElementsIn(shape);
+  if (total == 0) {
+    return;
+  }
+  DimensionVector bounds;
+  DimensionVector steps;
+  DimensionVector resets;
+  for (int64_t dim : order) {
+    const int64_t size = shape.dimensions(dim);
+    if (size > 1) {
+      bounds.push_back(size);
+      steps.push_back(mult[dim]);
+      resets.push_back(mult[dim] * size);
+    }
+  }
+  DimensionVector coord(bounds.size(), 0);
+  int64_t linear_idx = 0;
+  for (int64_t i = 0; i < total; ++i) {
+    if (gather) {
+      dst[i] = src[linear_idx];
+    } else {
+      dst[linear_idx] = src[i];
+    }
+    for (int64_t d = static_cast<int64_t>(bounds.size()) - 1; d >= 0; --d) {
+      linear_idx += steps[d];
+      if (++coord[d] < bounds[d]) {
+        break;
+      }
+      coord[d] = 0;
+      linear_idx -= resets[d];
+    }
+  }
+}
+
+std::optional<Literal> TryEvaluateConvolutionFastPathF32(
+    const HloInstruction* conv, const Literal& lhs_f32, const Literal& rhs_f32,
+    const Shape& lhs_shape, const Shape& rhs_shape, const Shape& out_f32_shape,
+    absl::Span<const int64_t> lhs_mult, absl::Span<const int64_t> rhs_mult,
+    absl::Span<const int64_t> out_mult) {
+  const int64_t feature_group_count = conv->feature_group_count();
+  const int64_t batch_group_count = conv->batch_group_count();
+  if (feature_group_count > 1 && batch_group_count > 1) {
+    return std::nullopt;
+  }
+
+  const auto& dnums = conv->convolution_dimension_numbers();
+  const auto& window = conv->window();
+  const int64_t num_spatial_dims = dnums.output_spatial_dimensions_size();
+  const int64_t out_batch =
+      out_f32_shape.dimensions(dnums.output_batch_dimension());
+  const int64_t out_z =
+      out_f32_shape.dimensions(dnums.output_feature_dimension());
+  const int64_t c_in_per_group =
+      rhs_shape.dimensions(dnums.kernel_input_feature_dimension());
+  int64_t out_spatial_size = 1;
+  int64_t kernel_spatial_size = 1;
+  for (int64_t ki = 0; ki < num_spatial_dims; ++ki) {
+    out_spatial_size *=
+        out_f32_shape.dimensions(dnums.output_spatial_dimensions(ki));
+    kernel_spatial_size *=
+        rhs_shape.dimensions(dnums.kernel_spatial_dimensions(ki));
+  }
+
+  Literal result_f32(out_f32_shape);
+  if (ShapeUtil::IsZeroElementArray(out_f32_shape)) {
+    return result_f32;
+  }
+  const int64_t k_patch = kernel_spatial_size * c_in_per_group;
+  if (k_patch == 0) {
+    result_f32.PopulateWithValue(0.0f);
+    return result_f32;
+  }
+  if (k_patch > (1LL << 24)) {
+    return std::nullopt;
+  }
+
+  const int64_t num_groups = feature_group_count * batch_group_count;
+  const int64_t c_out_per_group = out_z / num_groups;
+  const float* rhs_data = rhs_f32.data<float>().data();
+  const int64_t rhs_iz_stride =
+      rhs_mult[dnums.kernel_input_feature_dimension()];
+  const int64_t rhs_oz_stride =
+      rhs_mult[dnums.kernel_output_feature_dimension()];
+  std::vector<float> kernel_packed(num_groups * k_patch * c_out_per_group);
+  DimensionVector ks_coord(num_spatial_dims, 0);
+  for (int64_t ks_linear = 0; ks_linear < kernel_spatial_size; ++ks_linear) {
+    int64_t rhs_spatial_offset = 0;
+    for (int64_t ki = 0; ki < num_spatial_dims; ++ki) {
+      const auto& wdim = window.dimensions(ki);
+      const int64_t k_idx = wdim.window_reversal()
+                                ? (wdim.size() - 1 - ks_coord[ki])
+                                : ks_coord[ki];
+      rhs_spatial_offset +=
+          k_idx * rhs_mult[dnums.kernel_spatial_dimensions(ki)];
+    }
+    for (int64_t g = 0; g < num_groups; ++g) {
+      const int64_t oz_base = g * c_out_per_group * rhs_oz_stride;
+      for (int64_t iz = 0; iz < c_in_per_group; ++iz) {
+        float* dst_row = &kernel_packed[((g * kernel_spatial_size + ks_linear) *
+                                             c_in_per_group +
+                                         iz) *
+                                        c_out_per_group];
+        const float* src_ptr =
+            rhs_data + rhs_spatial_offset + iz * rhs_iz_stride + oz_base;
+        for (int64_t oz = 0; oz < c_out_per_group; ++oz) {
+          dst_row[oz] = src_ptr[oz * rhs_oz_stride];
+        }
+      }
+    }
+    for (int64_t ki = num_spatial_dims - 1; ki >= 0; --ki) {
+      if (++ks_coord[ki] <
+          rhs_shape.dimensions(dnums.kernel_spatial_dimensions(ki))) {
+        break;
+      }
+      ks_coord[ki] = 0;
+    }
+  }
+
+  const int64_t total_rows = out_batch * out_spatial_size;
+  const int64_t tile_rows = std::min<int64_t>(
+      total_rows, std::max<int64_t>(1, (4LL << 20) / k_patch));
+  std::vector<float> col_buf(tile_rows * k_patch);
+  std::vector<float> gemm_out(tile_rows * c_out_per_group);
+  std::vector<int64_t> row_out_offsets(tile_rows);
+  const float* lhs_data = lhs_f32.data<float>().data();
+  float* out_data = result_f32.data<float>().data();
+  const int64_t lhs_batch_stride = lhs_mult[dnums.input_batch_dimension()];
+  const int64_t lhs_iz_stride = lhs_mult[dnums.input_feature_dimension()];
+  const int64_t out_batch_stride = out_mult[dnums.output_batch_dimension()];
+  const int64_t out_oz_stride = out_mult[dnums.output_feature_dimension()];
+  DimensionVector os_coord(num_spatial_dims, 0);
+
+  for (int64_t row_start = 0; row_start < total_rows; row_start += tile_rows) {
+    const int64_t cur_rows =
+        std::min<int64_t>(tile_rows, total_rows - row_start);
+    for (int64_t g = 0; g < num_groups; ++g) {
+      const int64_t in_batch_base = batch_group_count > 1 ? g * out_batch : 0;
+      const int64_t in_feature_base =
+          feature_group_count > 1 ? g * c_in_per_group : 0;
+      for (int64_t r = 0; r < cur_rows; ++r) {
+        const int64_t row = row_start + r;
+        const int64_t b = row / out_spatial_size;
+        int64_t rem = row % out_spatial_size;
+        for (int64_t ki = num_spatial_dims - 1; ki >= 0; --ki) {
+          const int64_t dim_size =
+              out_f32_shape.dimensions(dnums.output_spatial_dimensions(ki));
+          os_coord[ki] = rem % dim_size;
+          rem /= dim_size;
+        }
+        if (g == 0) {
+          int64_t out_offset = b * out_batch_stride;
+          for (int64_t ki = 0; ki < num_spatial_dims; ++ki) {
+            out_offset +=
+                os_coord[ki] * out_mult[dnums.output_spatial_dimensions(ki)];
+          }
+          row_out_offsets[r] = out_offset;
+        }
+
+        const int64_t lhs_base = (b + in_batch_base) * lhs_batch_stride +
+                                 in_feature_base * lhs_iz_stride;
+        std::fill(ks_coord.begin(), ks_coord.end(), 0);
+        for (int64_t ks_linear = 0; ks_linear < kernel_spatial_size;
+             ++ks_linear) {
+          float* dst_patch =
+              &col_buf[(r * kernel_spatial_size + ks_linear) * c_in_per_group];
+          int64_t lhs_spatial_offset = 0;
+          bool in_bounds = true;
+          for (int64_t ki = 0; ki < num_spatial_dims; ++ki) {
+            const auto& wdim = window.dimensions(ki);
+            const int64_t undilated = os_coord[ki] * wdim.stride() -
+                                      wdim.padding_low() +
+                                      ks_coord[ki] * wdim.window_dilation();
+            const int64_t base_dilation = wdim.base_dilation();
+            if (undilated < 0 ||
+                (base_dilation > 1 && undilated % base_dilation != 0)) {
+              in_bounds = false;
+              break;
+            }
+            const int64_t lhs_s =
+                base_dilation > 1 ? undilated / base_dilation : undilated;
+            const int64_t in_dim = dnums.input_spatial_dimensions(ki);
+            if (lhs_s >= lhs_shape.dimensions(in_dim)) {
+              in_bounds = false;
+              break;
+            }
+            lhs_spatial_offset += lhs_s * lhs_mult[in_dim];
+          }
+          if (!in_bounds) {
+            std::fill_n(dst_patch, c_in_per_group, 0.0f);
+          } else if (lhs_iz_stride == 1) {
+            std::memcpy(dst_patch, lhs_data + lhs_base + lhs_spatial_offset,
+                        c_in_per_group * sizeof(float));
+          } else {
+            const float* src_ptr = lhs_data + lhs_base + lhs_spatial_offset;
+            for (int64_t iz = 0; iz < c_in_per_group; ++iz) {
+              dst_patch[iz] = src_ptr[iz * lhs_iz_stride];
+            }
+          }
+          for (int64_t ki = num_spatial_dims - 1; ki >= 0; --ki) {
+            if (++ks_coord[ki] <
+                rhs_shape.dimensions(dnums.kernel_spatial_dimensions(ki))) {
+              break;
+            }
+            ks_coord[ki] = 0;
+          }
+        }
+      }
+
+      Eigen::Map<const RowMajorMatrixXf> a_mat(col_buf.data(), cur_rows,
+                                               k_patch);
+      Eigen::Map<const RowMajorMatrixXf> b_mat(
+          &kernel_packed[g * k_patch * c_out_per_group], k_patch,
+          c_out_per_group);
+      Eigen::Map<RowMajorMatrixXf> c_mat(gemm_out.data(), cur_rows,
+                                         c_out_per_group);
+      c_mat.noalias() = a_mat * b_mat;
+
+      const int64_t out_group_offset = g * c_out_per_group * out_oz_stride;
+      for (int64_t r = 0; r < cur_rows; ++r) {
+        const float* src_row = &gemm_out[r * c_out_per_group];
+        float* dst_ptr = out_data + row_out_offsets[r] + out_group_offset;
+        if (out_oz_stride == 1) {
+          std::memcpy(dst_ptr, src_row, c_out_per_group * sizeof(float));
+        } else {
+          for (int64_t oz = 0; oz < c_out_per_group; ++oz) {
+            dst_ptr[oz * out_oz_stride] = src_row[oz];
+          }
+        }
+      }
+    }
+  }
+  return result_f32;
+}
+
 }  // namespace
 
 absl::Status HloEvaluator::HandleConvolution(const HloInstruction* conv) {
@@ -6570,6 +6773,40 @@ absl::Status HloEvaluator::HandleConvolution(const HloInstruction* conv) {
   const int64_t batch_group_count = conv->batch_group_count();
 
   if (elementwise_type == F32) {
+    if (use_fast_path_ && trace_mac_handler_ == nullptr &&
+        !result_shape.is_dynamic() && !eval_lhs_shape.is_dynamic() &&
+        !eval_rhs_shape.is_dynamic()) {
+      std::optional<Literal> lhs_f32_storage;
+      const Literal* lhs_f32_ptr = lhs_literal_ptr;
+      if (result_type != F32) {
+        ABSL_ASSIGN_OR_RETURN(lhs_f32_storage, lhs_literal_ptr->Convert(F32));
+        lhs_f32_ptr = &*lhs_f32_storage;
+      }
+      std::optional<Literal> rhs_f32_storage;
+      const Literal* rhs_f32_ptr = rhs_literal_ptr;
+      if (result_type != F32) {
+        ABSL_ASSIGN_OR_RETURN(rhs_f32_storage, rhs_literal_ptr->Convert(F32));
+        rhs_f32_ptr = &*rhs_f32_storage;
+      }
+      Shape lhs_shape_layout = GetShapeWithLayout(lhs_f32_ptr->shape());
+      Shape rhs_shape_layout = GetShapeWithLayout(rhs_f32_ptr->shape());
+      Shape out_f32_shape = ShapeUtil::ChangeElementType(result_shape, F32);
+      DimensionVector lhs_mult = MakeDimMultipliers(lhs_shape_layout);
+      DimensionVector rhs_mult = MakeDimMultipliers(rhs_shape_layout);
+      DimensionVector out_mult = MakeDimMultipliers(out_f32_shape);
+      std::optional<Literal> fast_result = TryEvaluateConvolutionFastPathF32(
+          conv, *lhs_f32_ptr, *rhs_f32_ptr, lhs_shape_layout, rhs_shape_layout,
+          out_f32_shape, lhs_mult, rhs_mult, out_mult);
+      if (fast_result.has_value()) {
+        if (result_type != F32) {
+          ABSL_ASSIGN_OR_RETURN(*fast_result,
+                                fast_result->Convert(result_type));
+        }
+        SetEvaluatedLiteralFor(conv, *std::move(fast_result));
+        return absl::OkStatus();
+      }
+    }
+
     auto is_row_major_r2 = [](const Shape& s) {
       return s.dimensions().size() == 2 &&
              (!s.has_layout() ||
@@ -6656,17 +6893,191 @@ absl::Status HloEvaluator::HandleConvolution(const HloInstruction* conv) {
   return absl::OkStatus();
 }
 
+bool HloEvaluator::TryEvaluateDotFastPathF32(const HloInstruction* dot) {
+  if (dot->operand_count() != 2) {
+    return false;
+  }
+  const HloInstruction* lhs = dot->operand(0);
+  const HloInstruction* rhs = dot->operand(1);
+  if (!dot->shape().IsArray() || !lhs->shape().IsArray() ||
+      !rhs->shape().IsArray() || dot->shape().is_dynamic() ||
+      lhs->shape().is_dynamic() || rhs->shape().is_dynamic()) {
+    return false;
+  }
+
+  const PrimitiveType result_type = dot->shape().element_type();
+  auto convert_operand_to_f32 =
+      [result_type](const Literal& src, std::optional<Literal>& as_result,
+                    std::optional<Literal>& as_f32) -> const Literal* {
+    const Literal* cur = &src;
+    if (cur->shape().element_type() != result_type && result_type != F32) {
+      absl::StatusOr<Literal> converted = cur->Convert(result_type);
+      if (!converted.ok()) {
+        return nullptr;
+      }
+      as_result = *std::move(converted);
+      cur = &*as_result;
+    }
+    if (cur->shape().element_type() != F32) {
+      absl::StatusOr<Literal> converted = cur->Convert(F32);
+      if (!converted.ok()) {
+        return nullptr;
+      }
+      as_f32 = *std::move(converted);
+      cur = &*as_f32;
+    }
+    return cur;
+  };
+
+  std::optional<Literal> lhs_as_result;
+  std::optional<Literal> lhs_as_f32;
+  const Literal* lhs_ptr = convert_operand_to_f32(GetEvaluatedLiteralFor(lhs),
+                                                  lhs_as_result, lhs_as_f32);
+  std::optional<Literal> rhs_as_result;
+  std::optional<Literal> rhs_as_f32;
+  const Literal* rhs_ptr = convert_operand_to_f32(GetEvaluatedLiteralFor(rhs),
+                                                  rhs_as_result, rhs_as_f32);
+  if (lhs_ptr == nullptr || rhs_ptr == nullptr) {
+    return false;
+  }
+
+  Shape lhs_shape = GetShapeWithLayout(lhs_ptr->shape());
+  Shape rhs_shape = GetShapeWithLayout(rhs_ptr->shape());
+  Shape dot_shape = GetShapeWithLayout(dot->shape());
+  Shape f32_dot_shape = ShapeUtil::ChangeElementType(dot_shape, F32);
+
+  const auto& dnums = dot->dot_dimension_numbers();
+  DotDimensionInfo dot_info(lhs_shape, rhs_shape, dnums);
+  int64_t batch_size = 1;
+  for (int64_t d : dnums.lhs_batch_dimensions()) {
+    batch_size *= lhs_shape.dimensions(d);
+  }
+  int64_t m = 1;
+  for (int64_t d : dot_info.lhs_non_contracting_dims) {
+    m *= lhs_shape.dimensions(d);
+  }
+  int64_t n = 1;
+  for (int64_t d : dot_info.rhs_non_contracting_dims) {
+    n *= rhs_shape.dimensions(d);
+  }
+  const int64_t k = dot_info.total_contraction_size;
+
+  if (batch_size == 0 || m == 0 || n == 0) {
+    SetEvaluatedLiteralFor(dot, Literal(dot_shape));
+    return true;
+  }
+  Literal result_f32(f32_dot_shape);
+  if (k == 0) {
+    result_f32.PopulateWithValue(0.0f);
+    absl::StatusOr<Literal> converted =
+        result_type == F32 ? absl::StatusOr<Literal>(std::move(result_f32))
+                           : result_f32.Convert(result_type);
+    if (!converted.ok()) {
+      return false;
+    }
+    SetEvaluatedLiteralFor(dot, *std::move(converted));
+    return true;
+  }
+
+  auto build_order = [](absl::Span<const int64_t> a,
+                        absl::Span<const int64_t> b,
+                        absl::Span<const int64_t> c) {
+    DimensionVector order;
+    order.reserve(a.size() + b.size() + c.size());
+    order.insert(order.end(), a.begin(), a.end());
+    order.insert(order.end(), b.begin(), b.end());
+    order.insert(order.end(), c.begin(), c.end());
+    return order;
+  };
+
+  DimensionVector lhs_mult = MakeDimMultipliers(lhs_shape);
+  DimensionVector lhs_row_order = build_order(dnums.lhs_batch_dimensions(),
+                                              dot_info.lhs_non_contracting_dims,
+                                              dot_info.lhs_contracting_dims);
+  DimensionVector lhs_col_order =
+      build_order(dnums.lhs_batch_dimensions(), dot_info.lhs_contracting_dims,
+                  dot_info.lhs_non_contracting_dims);
+  std::vector<float> lhs_buf;
+  const float* lhs_data = lhs_ptr->data<float>().data();
+  bool lhs_row_major = IsRowMajorInOrder(lhs_shape, lhs_mult, lhs_row_order);
+  if (!lhs_row_major &&
+      !IsRowMajorInOrder(lhs_shape, lhs_mult, lhs_col_order)) {
+    lhs_buf.resize(batch_size * m * k);
+    CopyOrderedF32(lhs_shape, lhs_mult, lhs_row_order, lhs_data, lhs_buf.data(),
+                   /*gather=*/true);
+    lhs_data = lhs_buf.data();
+    lhs_row_major = true;
+  }
+
+  DimensionVector rhs_mult = MakeDimMultipliers(rhs_shape);
+  DimensionVector rhs_row_order =
+      build_order(dnums.rhs_batch_dimensions(), dot_info.rhs_contracting_dims,
+                  dot_info.rhs_non_contracting_dims);
+  DimensionVector rhs_col_order = build_order(dnums.rhs_batch_dimensions(),
+                                              dot_info.rhs_non_contracting_dims,
+                                              dot_info.rhs_contracting_dims);
+  std::vector<float> rhs_buf;
+  const float* rhs_data = rhs_ptr->data<float>().data();
+  bool rhs_row_major = IsRowMajorInOrder(rhs_shape, rhs_mult, rhs_row_order);
+  if (!rhs_row_major &&
+      !IsRowMajorInOrder(rhs_shape, rhs_mult, rhs_col_order)) {
+    rhs_buf.resize(batch_size * k * n);
+    CopyOrderedF32(rhs_shape, rhs_mult, rhs_row_order, rhs_data, rhs_buf.data(),
+                   /*gather=*/true);
+    rhs_data = rhs_buf.data();
+    rhs_row_major = true;
+  }
+
+  DimensionVector out_mult = MakeDimMultipliers(f32_dot_shape);
+  DimensionVector out_order(f32_dot_shape.dimensions().size());
+  std::iota(out_order.begin(), out_order.end(), 0);
+  const bool out_direct = IsRowMajorInOrder(f32_dot_shape, out_mult, out_order);
+  std::vector<float> out_buf;
+  float* out_ptr = result_f32.data<float>().data();
+  if (!out_direct) {
+    out_buf.resize(batch_size * m * n);
+    out_ptr = out_buf.data();
+  }
+
+  for (int64_t b = 0; b < batch_size; ++b) {
+    const float* a_ptr = lhs_data + b * m * k;
+    const float* b_ptr = rhs_data + b * k * n;
+    Eigen::Map<RowMajorMatrixXf> c_mat(out_ptr + b * m * n, m, n);
+    if (lhs_row_major && rhs_row_major) {
+      c_mat.noalias() = Eigen::Map<const RowMajorMatrixXf>(a_ptr, m, k) *
+                        Eigen::Map<const RowMajorMatrixXf>(b_ptr, k, n);
+    } else if (lhs_row_major && !rhs_row_major) {
+      c_mat.noalias() = Eigen::Map<const RowMajorMatrixXf>(a_ptr, m, k) *
+                        Eigen::Map<const ColMajorMatrixXf>(b_ptr, k, n);
+    } else if (!lhs_row_major && rhs_row_major) {
+      c_mat.noalias() = Eigen::Map<const ColMajorMatrixXf>(a_ptr, m, k) *
+                        Eigen::Map<const RowMajorMatrixXf>(b_ptr, k, n);
+    } else {
+      c_mat.noalias() = Eigen::Map<const ColMajorMatrixXf>(a_ptr, m, k) *
+                        Eigen::Map<const ColMajorMatrixXf>(b_ptr, k, n);
+    }
+  }
+
+  if (!out_direct) {
+    CopyOrderedF32(f32_dot_shape, out_mult, out_order, out_buf.data(),
+                   result_f32.data<float>().data(), /*gather=*/false);
+  }
+  absl::StatusOr<Literal> converted =
+      result_type == F32 ? absl::StatusOr<Literal>(std::move(result_f32))
+                         : result_f32.Convert(result_type);
+  if (!converted.ok()) {
+    return false;
+  }
+  SetEvaluatedLiteralFor(dot, *std::move(converted));
+  return true;
+}
+
 absl::Status HloEvaluator::HandleDot(const HloInstruction* dot) {
   const PrimitiveType result_type = dot->shape().element_type();
   const PrimitiveType elementwise_type =
       GetElementwisePrimitiveType(result_type);
-  if (elementwise_type == F32 &&
-      dot->dot_dimension_numbers().rhs_contracting_dimensions_size() == 1 &&
-      use_fast_path_ &&
-      ((ShapeUtil::SameElementType(dot->operand(0)->shape(), dot->shape()) &&
-        ShapeUtil::SameElementType(dot->operand(1)->shape(), dot->shape())) ||
-       result_type == F32) &&
-      TryEvaluateDotFastPathF32(dot)) {
+  if (use_fast_path_ && trace_mac_handler_ == nullptr &&
+      elementwise_type == F32 && TryEvaluateDotFastPathF32(dot)) {
     return absl::OkStatus();
   }
 
