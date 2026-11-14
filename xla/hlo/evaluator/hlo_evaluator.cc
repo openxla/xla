@@ -138,6 +138,530 @@ absl::StatusOr<Literal> Compare(const Shape& shape, Comparison comparison,
   return result;
 }
 
+template <typename NativeT>
+uint64_t PackScalar(NativeT val) {
+  static_assert(sizeof(NativeT) <= sizeof(uint64_t));
+  uint64_t bits = 0;
+  std::memcpy(&bits, &val, sizeof(NativeT));
+  return bits;
+}
+
+template <typename NativeT>
+NativeT UnpackScalar(uint64_t bits) {
+  static_assert(sizeof(NativeT) <= sizeof(uint64_t));
+  NativeT val;
+  std::memcpy(&val, &bits, sizeof(NativeT));
+  return val;
+}
+
+bool HasStandardHostLayout(const Shape& shape) {
+  return !shape.has_layout() || shape.layout().element_size_in_bits() == 0;
+}
+
+bool IsSupportedScalarType(PrimitiveType type) {
+  return primitive_util::IsArrayType(type) &&
+         !primitive_util::IsComplexType(type);
+}
+
+struct ScalarAccessors {
+  uint64_t (*read)(const Literal&, absl::Span<const int64_t>) = nullptr;
+  uint64_t (*read_linear)(const Literal&, int64_t) = nullptr;
+  void (*write)(Literal&, absl::Span<const int64_t>, uint64_t) = nullptr;
+};
+
+template <typename NativeT>
+ScalarAccessors MakeScalarAccessorsForType() {
+  return {
+      [](const Literal& literal, absl::Span<const int64_t> idx) {
+        return PackScalar(literal.Get<NativeT>(idx));
+      },
+      [](const Literal& literal, int64_t idx) {
+        return PackScalar(literal.GetLinear<NativeT>(idx));
+      },
+      [](Literal& literal, absl::Span<const int64_t> idx, uint64_t bits) {
+        literal.Set<NativeT>(idx, UnpackScalar<NativeT>(bits));
+      },
+  };
+}
+
+ScalarAccessors GetScalarAccessors(PrimitiveType type) {
+  return primitive_util::PrimitiveTypeSwitch<ScalarAccessors>(
+      [](auto t) -> ScalarAccessors {
+        if constexpr (primitive_util::IsArrayType(t) &&
+                      !primitive_util::IsComplexType(t)) {
+          return MakeScalarAccessorsForType<primitive_util::NativeTypeOf<t>>();
+        }
+        return {};
+      },
+      type);
+}
+
+template <PrimitiveType kType>
+using ScalarElementwiseT = std::conditional_t<
+    primitive_util::IsSignedIntegralType(kType), int64_t,
+    std::conditional_t<
+        primitive_util::IsUnsignedIntegralType(kType), uint64_t,
+        std::conditional_t<primitive_util::IsFloatingPointType(kType) &&
+                               sizeof(NativeTypeOf<kType>) < sizeof(float),
+                           float, NativeTypeOf<kType>>>>;
+
+template <typename ReturnT, typename ElementwiseT>
+ReturnT ApplyBinaryOp(HloOpcode opcode, ReturnT a, ReturnT b) {
+  ElementwiseT lhs = static_cast<ElementwiseT>(a);
+  ElementwiseT rhs = static_cast<ElementwiseT>(b);
+  switch (opcode) {
+    case HloOpcode::kAdd:
+      if constexpr (!std::is_same_v<ReturnT, bool>) {
+        return static_cast<ReturnT>(ElementwiseT(ToArithmeticSafeType(lhs) +
+                                                 ToArithmeticSafeType(rhs)));
+      }
+      break;
+    case HloOpcode::kSubtract:
+      if constexpr (!std::is_same_v<ReturnT, bool>) {
+        return static_cast<ReturnT>(ElementwiseT(ToArithmeticSafeType(lhs) -
+                                                 ToArithmeticSafeType(rhs)));
+      }
+      break;
+    case HloOpcode::kMultiply:
+      if constexpr (!std::is_same_v<ReturnT, bool>) {
+        return static_cast<ReturnT>(ElementwiseT(ToArithmeticSafeType(lhs) *
+                                                 ToArithmeticSafeType(rhs)));
+      }
+      break;
+    case HloOpcode::kMaximum:
+      if constexpr (std::is_same_v<ReturnT, tsl::float8_e8m0fnu>) {
+        return Eigen::numext::isnan(a)
+                   ? a
+                   : (Eigen::numext::isnan(b) ? b : std::max(a, b));
+      }
+      if constexpr (!is_complex_v<ElementwiseT>) {
+        if constexpr (std::numeric_limits<ElementwiseT>::has_quiet_NaN) {
+          if (std::isnan(lhs)) {
+            return static_cast<ReturnT>(lhs);
+          }
+          if (std::isnan(rhs)) {
+            return static_cast<ReturnT>(rhs);
+          }
+        }
+        return static_cast<ReturnT>(std::max(lhs, rhs));
+      }
+      break;
+    case HloOpcode::kMinimum:
+      if constexpr (std::is_same_v<ReturnT, tsl::float8_e8m0fnu>) {
+        return Eigen::numext::isnan(a)
+                   ? a
+                   : (Eigen::numext::isnan(b) ? b : std::min(a, b));
+      }
+      if constexpr (!is_complex_v<ElementwiseT>) {
+        if constexpr (std::numeric_limits<ElementwiseT>::has_quiet_NaN) {
+          if (std::isnan(lhs)) {
+            return static_cast<ReturnT>(lhs);
+          }
+          if (std::isnan(rhs)) {
+            return static_cast<ReturnT>(rhs);
+          }
+        }
+        return static_cast<ReturnT>(std::min(lhs, rhs));
+      }
+      break;
+    case HloOpcode::kAnd:
+      if constexpr (std::is_integral_v<ElementwiseT>) {
+        return static_cast<ReturnT>(lhs & rhs);
+      }
+      break;
+    case HloOpcode::kOr:
+      if constexpr (std::is_integral_v<ElementwiseT>) {
+        return static_cast<ReturnT>(lhs | rhs);
+      }
+      break;
+    case HloOpcode::kXor:
+      if constexpr (std::is_integral_v<ElementwiseT>) {
+        return static_cast<ReturnT>(lhs ^ rhs);
+      }
+      break;
+    default:
+      break;
+  }
+  LOG(FATAL) << "Unsupported opcode in ApplyBinaryOp: "
+             << HloOpcodeString(opcode);
+}
+
+// Flat scalar DAG compiled once from a scalar HloComputation (`HandleSort`,
+// `HandleReduce`, `HandleReduceWindow`, `HandleMap`). Stores every non complex
+// scalar value in an 8 byte slot so inner loops avoid per step `Literal`
+// allocations and embedded `HloEvaluator::Evaluate` calls.
+struct CompiledScalarComputation {
+  static constexpr int kInlineSteps = 16;
+
+  struct Step {
+    using EvalFn = uint64_t (*)(const Step&, absl::Span<const uint64_t>);
+
+    EvalFn eval = nullptr;
+    HloOpcode opcode = HloOpcode::kConstant;
+    int op0 = -1;
+    int op1 = -1;
+    int op2 = -1;
+    uint64_t imm = 0;
+    std::optional<Comparison> comparison;
+  };
+
+  int num_params = 0;
+  bool is_tuple_root = false;
+  absl::InlinedVector<bool, 8> param_used;
+  absl::InlinedVector<PrimitiveType, 4> param_types;
+  absl::InlinedVector<PrimitiveType, 4> root_types;
+  absl::InlinedVector<Step, kInlineSteps> steps;
+  absl::InlinedVector<int, 4> root_steps;
+
+  static uint64_t EvalConstant(const Step& step, absl::Span<const uint64_t>) {
+    return step.imm;
+  }
+
+  static uint64_t EvalSelect(const Step& step,
+                             absl::Span<const uint64_t> vals) {
+    return UnpackScalar<bool>(vals[step.op0]) ? vals[step.op1] : vals[step.op2];
+  }
+
+  template <PrimitiveType kType>
+  static uint64_t EvalCompare(const Step& step,
+                              absl::Span<const uint64_t> vals) {
+    using NativeT = NativeTypeOf<kType>;
+    return PackScalar<bool>(
+        step.comparison->Compare(UnpackScalar<NativeT>(vals[step.op0]),
+                                 UnpackScalar<NativeT>(vals[step.op1])));
+  }
+
+  template <PrimitiveType kType>
+  static uint64_t EvalNot(const Step& step, absl::Span<const uint64_t> vals) {
+    using NativeT = NativeTypeOf<kType>;
+    if constexpr (kType == PRED) {
+      return PackScalar<bool>(!UnpackScalar<bool>(vals[step.op0]));
+    } else if constexpr (primitive_util::IsIntegralType(kType)) {
+      using ElemT = ScalarElementwiseT<kType>;
+      return PackScalar<NativeT>(static_cast<NativeT>(
+          ~static_cast<ElemT>(UnpackScalar<NativeT>(vals[step.op0]))));
+    }
+    LOG(FATAL) << "Unsupported type in EvalNot";
+  }
+
+  template <PrimitiveType kType>
+  static uint64_t EvalBinary(const Step& step,
+                             absl::Span<const uint64_t> vals) {
+    using NativeT = NativeTypeOf<kType>;
+    return PackScalar<NativeT>(
+        ApplyBinaryOp<NativeT, ScalarElementwiseT<kType>>(
+            step.opcode, UnpackScalar<NativeT>(vals[step.op0]),
+            UnpackScalar<NativeT>(vals[step.op1])));
+  }
+
+  void Evaluate(absl::Span<const uint64_t> inputs,
+                absl::Span<uint64_t> outputs) const {
+    absl::InlinedVector<uint64_t, kInlineSteps> vals(num_params + steps.size());
+    std::copy(inputs.begin(), inputs.end(), vals.begin());
+    for (size_t i = 0; i < steps.size(); ++i) {
+      vals[num_params + i] = steps[i].eval(steps[i], vals);
+    }
+    for (size_t i = 0; i < root_steps.size(); ++i) {
+      outputs[i] = vals[root_steps[i]];
+    }
+  }
+
+  static std::optional<CompiledScalarComputation> TryCompile(
+      const HloComputation* computation) {
+    CompiledScalarComputation compiled;
+    compiled.num_params = computation->num_parameters();
+    compiled.param_used.assign(compiled.num_params, false);
+    compiled.param_types.reserve(compiled.num_params);
+
+    absl::flat_hash_map<const HloInstruction*, int> slot_of;
+    for (int p = 0; p < compiled.num_params; ++p) {
+      const HloInstruction* param = computation->parameter_instruction(p);
+      if (!ShapeUtil::IsScalar(param->shape()) ||
+          !IsSupportedScalarType(param->shape().element_type())) {
+        return std::nullopt;
+      }
+      compiled.param_types.push_back(param->shape().element_type());
+      slot_of.emplace(param, p);
+    }
+
+    auto lookup = [&](const HloInstruction* instr) -> int {
+      auto it = slot_of.find(instr);
+      if (it == slot_of.end()) {
+        return -1;
+      }
+      if (it->second < compiled.num_params) {
+        compiled.param_used[it->second] = true;
+      }
+      return it->second;
+    };
+
+    const HloInstruction* root = computation->root_instruction();
+    for (const HloInstruction* instr :
+         computation->MakeInstructionPostOrder()) {
+      if (instr->opcode() == HloOpcode::kParameter) {
+        continue;
+      }
+      if (instr->opcode() == HloOpcode::kTuple) {
+        if (instr != root) {
+          return std::nullopt;
+        }
+        compiled.is_tuple_root = true;
+        compiled.root_steps.reserve(instr->operand_count());
+        compiled.root_types.reserve(instr->operand_count());
+        for (const HloInstruction* op : instr->operands()) {
+          int slot = lookup(op);
+          if (slot < 0 || !ShapeUtil::IsScalar(op->shape())) {
+            return std::nullopt;
+          }
+          compiled.root_steps.push_back(slot);
+          compiled.root_types.push_back(op->shape().element_type());
+        }
+        continue;
+      }
+
+      if (!ShapeUtil::IsScalar(instr->shape()) ||
+          !IsSupportedScalarType(instr->shape().element_type())) {
+        return std::nullopt;
+      }
+      const PrimitiveType out_type = instr->shape().element_type();
+      Step step;
+      step.opcode = instr->opcode();
+      switch (instr->opcode()) {
+        case HloOpcode::kConstant: {
+          ScalarAccessors acc = GetScalarAccessors(out_type);
+          if (!HasStandardHostLayout(instr->literal().shape()) ||
+              acc.read_linear == nullptr) {
+            return std::nullopt;
+          }
+          step.eval = &EvalConstant;
+          step.imm = acc.read_linear(instr->literal(), 0);
+          break;
+        }
+        case HloOpcode::kCompare: {
+          if (out_type != PRED) {
+            return std::nullopt;
+          }
+          const HloInstruction* lhs = instr->operand(0);
+          const HloInstruction* rhs = instr->operand(1);
+          const PrimitiveType cmp_type = lhs->shape().element_type();
+          if (rhs->shape().element_type() != cmp_type ||
+              !IsSupportedScalarType(cmp_type)) {
+            return std::nullopt;
+          }
+          step.op0 = lookup(lhs);
+          step.op1 = lookup(rhs);
+          if (step.op0 < 0 || step.op1 < 0) {
+            return std::nullopt;
+          }
+          step.comparison.emplace(instr->comparison_direction(), cmp_type,
+                                  instr->comparison_order());
+          step.eval = primitive_util::PrimitiveTypeSwitch<Step::EvalFn>(
+              [](auto t) -> Step::EvalFn {
+                if constexpr (primitive_util::IsArrayType(t) &&
+                              !primitive_util::IsComplexType(t)) {
+                  return &EvalCompare<t>;
+                }
+                return nullptr;
+              },
+              cmp_type);
+          break;
+        }
+        case HloOpcode::kSelect: {
+          if (!ShapeUtil::IsScalarWithElementType(instr->operand(0)->shape(),
+                                                  PRED) ||
+              instr->operand(1)->shape().element_type() != out_type ||
+              instr->operand(2)->shape().element_type() != out_type) {
+            return std::nullopt;
+          }
+          step.op0 = lookup(instr->operand(0));
+          step.op1 = lookup(instr->operand(1));
+          step.op2 = lookup(instr->operand(2));
+          if (step.op0 < 0 || step.op1 < 0 || step.op2 < 0) {
+            return std::nullopt;
+          }
+          step.eval = &EvalSelect;
+          break;
+        }
+        case HloOpcode::kNot: {
+          if ((out_type != PRED && !primitive_util::IsIntegralType(out_type)) ||
+              instr->operand(0)->shape().element_type() != out_type) {
+            return std::nullopt;
+          }
+          step.op0 = lookup(instr->operand(0));
+          if (step.op0 < 0) {
+            return std::nullopt;
+          }
+          step.eval = primitive_util::PrimitiveTypeSwitch<Step::EvalFn>(
+              [](auto t) -> Step::EvalFn {
+                if constexpr (t == PRED || primitive_util::IsIntegralType(t)) {
+                  return &EvalNot<t>;
+                }
+                return nullptr;
+              },
+              out_type);
+          break;
+        }
+        case HloOpcode::kAdd:
+        case HloOpcode::kSubtract:
+        case HloOpcode::kMultiply:
+        case HloOpcode::kMaximum:
+        case HloOpcode::kMinimum:
+        case HloOpcode::kAnd:
+        case HloOpcode::kOr:
+        case HloOpcode::kXor: {
+          if ((instr->opcode() == HloOpcode::kAdd ||
+               instr->opcode() == HloOpcode::kSubtract ||
+               instr->opcode() == HloOpcode::kMultiply) &&
+              out_type == PRED) {
+            return std::nullopt;
+          }
+          if ((instr->opcode() == HloOpcode::kAnd ||
+               instr->opcode() == HloOpcode::kOr ||
+               instr->opcode() == HloOpcode::kXor) &&
+              out_type != PRED && !primitive_util::IsIntegralType(out_type)) {
+            return std::nullopt;
+          }
+          if (instr->operand(0)->shape().element_type() != out_type ||
+              instr->operand(1)->shape().element_type() != out_type) {
+            return std::nullopt;
+          }
+          step.op0 = lookup(instr->operand(0));
+          step.op1 = lookup(instr->operand(1));
+          if (step.op0 < 0 || step.op1 < 0) {
+            return std::nullopt;
+          }
+          step.eval = primitive_util::PrimitiveTypeSwitch<Step::EvalFn>(
+              [](auto t) -> Step::EvalFn {
+                if constexpr (primitive_util::IsArrayType(t) &&
+                              !primitive_util::IsComplexType(t)) {
+                  return &EvalBinary<t>;
+                }
+                return nullptr;
+              },
+              out_type);
+          break;
+        }
+        default:
+          return std::nullopt;
+      }
+      if (step.eval == nullptr) {
+        return std::nullopt;
+      }
+      slot_of.emplace(
+          instr, compiled.num_params + static_cast<int>(compiled.steps.size()));
+      compiled.steps.push_back(step);
+    }
+
+    if (!compiled.is_tuple_root) {
+      int root_slot = lookup(root);
+      if (root_slot < 0 || !ShapeUtil::IsScalar(root->shape())) {
+        return std::nullopt;
+      }
+      compiled.root_steps.push_back(root_slot);
+      compiled.root_types.push_back(root->shape().element_type());
+    }
+    return compiled;
+  }
+};
+
+struct CompiledReduction {
+  CompiledScalarComputation comp;
+  absl::InlinedVector<uint64_t, 4> init_slots;
+  absl::InlinedVector<ScalarAccessors, 4> input_accessors;
+  absl::InlinedVector<ScalarAccessors, 4> output_accessors;
+
+  static std::optional<CompiledReduction> TryCreate(
+      const HloComputation* function,
+      absl::Span<const Literal* const> init_values,
+      absl::Span<const Literal* const> input_args,
+      const Shape& inferred_return_shape) {
+    const int64_t num_args = input_args.size();
+    const bool is_tuple = inferred_return_shape.IsTuple();
+    std::optional<CompiledScalarComputation> comp =
+        CompiledScalarComputation::TryCompile(function);
+    if (!comp.has_value() || comp->is_tuple_root != is_tuple ||
+        comp->num_params != 2 * num_args ||
+        comp->root_types.size() != num_args) {
+      return std::nullopt;
+    }
+    CompiledReduction compiled;
+    compiled.comp = std::move(*comp);
+    compiled.init_slots.reserve(num_args);
+    compiled.input_accessors.reserve(num_args);
+    compiled.output_accessors.reserve(num_args);
+    for (int64_t i = 0; i < num_args; ++i) {
+      const Shape& out_elem_shape = is_tuple
+                                        ? inferred_return_shape.tuple_shapes(i)
+                                        : inferred_return_shape;
+      const PrimitiveType acc_type = compiled.comp.param_types[i];
+      const PrimitiveType in_type = compiled.comp.param_types[num_args + i];
+      const PrimitiveType out_type = compiled.comp.root_types[i];
+      ScalarAccessors in_acc = GetScalarAccessors(in_type);
+      ScalarAccessors out_acc = GetScalarAccessors(out_type);
+      if (acc_type != out_type || in_acc.read == nullptr ||
+          out_acc.read_linear == nullptr ||
+          !HasStandardHostLayout(init_values[i]->shape()) ||
+          !HasStandardHostLayout(input_args[i]->shape()) ||
+          !HasStandardHostLayout(out_elem_shape) ||
+          init_values[i]->shape().element_type() != acc_type ||
+          input_args[i]->shape().element_type() != in_type ||
+          out_elem_shape.element_type() != out_type) {
+        return std::nullopt;
+      }
+      compiled.init_slots.push_back(out_acc.read_linear(*init_values[i], 0));
+      compiled.input_accessors.push_back(in_acc);
+      compiled.output_accessors.push_back(out_acc);
+    }
+    return compiled;
+  }
+
+  template <typename IterateInputsFn>
+  void ReduceElement(absl::Span<const Literal* const> input_args,
+                     absl::Span<Literal> results,
+                     absl::Span<const int64_t> output_index,
+                     IterateInputsFn&& iterate_inputs) const {
+    const int64_t num_args = input_args.size();
+    absl::InlinedVector<uint64_t, 8> args(2 * num_args);
+    for (int64_t i = 0; i < num_args; ++i) {
+      args[i] = init_slots[i];
+    }
+    iterate_inputs([&](absl::Span<const int64_t> input_index) {
+      for (int64_t i = 0; i < num_args; ++i) {
+        args[num_args + i] =
+            input_accessors[i].read(*input_args[i], input_index);
+      }
+      comp.Evaluate(args, absl::MakeSpan(args.data(), num_args));
+    });
+    for (int64_t i = 0; i < num_args; ++i) {
+      output_accessors[i].write(results[i], output_index, args[i]);
+    }
+  }
+};
+
+// Returns true if `computation` is `ROOT op(parameter(0), parameter(1))` for a
+// commutative, associative binary `op`.
+bool IsSingleBinaryOpReducer(const HloComputation& computation) {
+  const HloInstruction* root = computation.root_instruction();
+  if (computation.num_parameters() != 2 ||
+      computation.instruction_count() != 3 || root->operand_count() != 2 ||
+      root->operand(0) != computation.parameter_instruction(0) ||
+      root->operand(1) != computation.parameter_instruction(1)) {
+    return false;
+  }
+  switch (root->opcode()) {
+    case HloOpcode::kAdd:
+    case HloOpcode::kMultiply:
+    case HloOpcode::kMaximum:
+    case HloOpcode::kMinimum:
+    case HloOpcode::kAnd:
+    case HloOpcode::kOr:
+    case HloOpcode::kXor:
+      return true;
+    default:
+      return false;
+  }
+}
+
 std::optional<bool> GetInstructionStaticValueAsBool(
     const HloInstruction* instruction) {
   HloEvaluator evaluator;
@@ -4506,9 +5030,54 @@ absl::Status HloEvaluator::HandleSort(const HloInstruction* sort) {
       << " accessing increment of size " << increment.size();
   increment[sort_dim] = sort_dim_elements;
 
+  std::optional<CompiledScalarComputation> fast_comparator;
+  absl::InlinedVector<ScalarAccessors, 4> sort_accessors;
+  if (CanUseCompiledScalarComputation()) {
+    std::optional<CompiledScalarComputation> comp =
+        CompiledScalarComputation::TryCompile(sort->to_apply());
+    if (comp.has_value() && !comp->is_tuple_root &&
+        comp->root_types.size() == 1 && comp->root_types[0] == PRED &&
+        comp->num_params == 2 * sort->operand_count()) {
+      bool types_ok = true;
+      sort_accessors.reserve(sort->operand_count());
+      for (int64_t i = 0; i < sort->operand_count(); ++i) {
+        const Shape& op_shape =
+            GetEvaluatedLiteralFor(sort->operand(i)).shape();
+        const PrimitiveType op_type = op_shape.element_type();
+        ScalarAccessors acc = GetScalarAccessors(op_type);
+        if (!HasStandardHostLayout(op_shape) || acc.read_linear == nullptr ||
+            comp->param_types[2 * i] != op_type ||
+            comp->param_types[2 * i + 1] != op_type) {
+          types_ok = false;
+          break;
+        }
+        sort_accessors.push_back(acc);
+      }
+      if (types_ok) {
+        fast_comparator = std::move(*comp);
+      }
+    }
+  }
+
   auto comparator =
-      [sort](absl::Span<const Literal> literals_to_sort, int64_t a, int64_t b,
-             HloEvaluator* embedded_evaluator) -> absl::StatusOr<bool> {
+      [sort, &fast_comparator, &sort_accessors](
+          absl::Span<const Literal> literals_to_sort, int64_t a, int64_t b,
+          HloEvaluator* embedded_evaluator) -> absl::StatusOr<bool> {
+    if (fast_comparator.has_value()) {
+      absl::InlinedVector<uint64_t, 8> inputs(fast_comparator->num_params, 0);
+      for (size_t i = 0; i < literals_to_sort.size(); ++i) {
+        if (fast_comparator->param_used[2 * i]) {
+          inputs[2 * i] = sort_accessors[i].read_linear(literals_to_sort[i], a);
+        }
+        if (fast_comparator->param_used[2 * i + 1]) {
+          inputs[2 * i + 1] =
+              sort_accessors[i].read_linear(literals_to_sort[i], b);
+        }
+      }
+      uint64_t out = 0;
+      fast_comparator->Evaluate(inputs, absl::MakeSpan(&out, 1));
+      return UnpackScalar<bool>(out);
+    }
     absl::InlinedVector<Literal, 8> literals;
     literals.reserve(2 * sort->operand_count());
     for (int64_t i = 0; i < sort->operand_count(); ++i) {
@@ -4594,11 +5163,12 @@ absl::Status HloEvaluator::HandleSort(const HloInstruction* sort) {
                                      : std::numeric_limits<size_t>::max();
   std::function<absl::Status(absl::Span<const Literal>, absl::Span<int64_t>,
                              std::vector<int64_t>*, HloEvaluator*)>
-      mergesort = [&merge, &mergesort, &less_than, this, env, work_per_thread](
-                      absl::Span<const Literal> literals_to_sort,
-                      absl::Span<int64_t> to_sort,
-                      std::vector<int64_t>* scratch,
-                      HloEvaluator* embedded_evaluator) -> absl::Status {
+      mergesort =
+          [&merge, &mergesort, &less_than, &fast_comparator, this, env,
+           work_per_thread](absl::Span<const Literal> literals_to_sort,
+                            absl::Span<int64_t> to_sort,
+                            std::vector<int64_t>* scratch,
+                            HloEvaluator* embedded_evaluator) -> absl::Status {
     // Base case: inputs with 0 or 1 elements are already sorted.
     if (to_sort.size() < 2) {
       return absl::OkStatus();
@@ -4610,7 +5180,7 @@ absl::Status HloEvaluator::HandleSort(const HloInstruction* sort) {
     // Allocate an evaluator if we never got one, we will reuse an
     // allocator so long as we are not moving it between threads.
     std::unique_ptr<HloEvaluator> thread_local_embedded_evaluator;
-    if (embedded_evaluator == nullptr) {
+    if (!fast_comparator.has_value() && embedded_evaluator == nullptr) {
       thread_local_embedded_evaluator = CreateEmbedded(max_loop_iterations_);
       embedded_evaluator = thread_local_embedded_evaluator.get();
     }
@@ -4957,13 +5527,6 @@ absl::Status HloEvaluator::HandleReduce(const HloInstruction* hlo) {
     }
   }
 
-  const int num_threads = ShapeUtil::GetForEachIndexParallelThreadCount() + 1;
-  std::vector<std::unique_ptr<HloEvaluator>> embedded_evaluators;
-  embedded_evaluators.reserve(num_threads);
-  for (int i = 0; i < num_threads; ++i) {
-    embedded_evaluators.push_back(CreateEmbedded(max_loop_iterations_));
-  }
-
   absl::InlinedVector<Literal, 1> results(num_args);
   for (int64_t i = 0; i < num_args; ++i) {
     ABSL_ASSIGN_OR_RETURN(
@@ -4971,14 +5534,55 @@ absl::Status HloEvaluator::HandleReduce(const HloInstruction* hlo) {
         Literal::Make(is_tuple ? out_shape.tuple_shapes(i) : out_shape));
   }
 
-  ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachIndexParallelWithStatus(
-      output_shape, [&](absl::Span<const int64_t> output_index, int thread_id) {
-        return GenerateReduceOutputElement(
-            is_tuple, use_fast_path_reduce_, output_index, init_values,
-            input_args, absl::Span<Literal>(results), function,
-            embedded_evaluators[thread_id + 1].get(), arg_dim_steps,
-            arg_dim_counts, result_to_arg_index);
-      }));
+  const bool use_fast_add =
+      use_fast_path_reduce_ &&
+      ShapeUtil::ElementIsFloating(init_values[0]->shape()) &&
+      IsScalarAdd(function) && !is_tuple;
+  std::optional<CompiledReduction> compiled_reduce =
+      (!use_fast_add && CanUseCompiledScalarComputation())
+          ? CompiledReduction::TryCreate(function, init_values, input_args,
+                                         out_shape)
+          : std::nullopt;
+
+  if (compiled_reduce.has_value()) {
+    ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachIndexParallelWithStatus(
+        output_shape,
+        [&](absl::Span<const int64_t> output_index,
+            int) -> absl::StatusOr<bool> {
+          absl::InlinedVector<int64_t, 8> base(arg_dimensions.size(), 0);
+          for (size_t i = 0; i < output_index.size(); ++i) {
+            base[result_to_arg_index[i]] = output_index[i];
+          }
+          compiled_reduce->ReduceElement(
+              input_args, absl::MakeSpan(results), output_index,
+              [&](auto&& visit) {
+                ShapeUtil::ForEachIndexNoStatus(
+                    arg_shape, base, arg_dim_counts, arg_dim_steps,
+                    [&](absl::Span<const int64_t> input_index) {
+                      visit(input_index);
+                      return true;
+                    });
+              });
+          return true;
+        }));
+  } else {
+    const int num_threads = ShapeUtil::GetForEachIndexParallelThreadCount() + 1;
+    std::vector<std::unique_ptr<HloEvaluator>> embedded_evaluators;
+    embedded_evaluators.reserve(num_threads);
+    for (int i = 0; i < num_threads; ++i) {
+      embedded_evaluators.push_back(CreateEmbedded(max_loop_iterations_));
+    }
+
+    ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachIndexParallelWithStatus(
+        output_shape,
+        [&](absl::Span<const int64_t> output_index, int thread_id) {
+          return GenerateReduceOutputElement(
+              is_tuple, use_fast_path_reduce_, output_index, init_values,
+              input_args, absl::Span<Literal>(results), function,
+              embedded_evaluators[thread_id + 1].get(), arg_dim_steps,
+              arg_dim_counts, result_to_arg_index);
+        }));
+  }
 
   if (is_tuple) {
     Literal tuple_result(inferred_return_shape);
@@ -4998,136 +5602,6 @@ absl::Status HloEvaluator::HandleReduce(const HloInstruction* hlo) {
   }
   return absl::OkStatus();
 }
-
-namespace {
-
-std::optional<HloOpcode> MatchSimpleBinaryReducer(
-    const HloComputation* computation, PrimitiveType elem_type) {
-  if (computation->num_parameters() != 2) {
-    return std::nullopt;
-  }
-  const HloInstruction* op = computation->root_instruction();
-  if (op->operand_count() != 2 ||
-      op->operand(0) != computation->parameter_instruction(0) ||
-      op->operand(1) != computation->parameter_instruction(1) ||
-      !ShapeUtil::IsScalarWithElementType(op->shape(), elem_type)) {
-    return std::nullopt;
-  }
-  const auto op_code = std::make_optional(op->opcode());
-  switch (op->opcode()) {
-    case HloOpcode::kAdd:
-    case HloOpcode::kMultiply:
-      return elem_type != PRED ? op_code : std::nullopt;
-    case HloOpcode::kMaximum:
-    case HloOpcode::kMinimum:
-      return !primitive_util::IsComplexType(elem_type) ? op_code : std::nullopt;
-    case HloOpcode::kAnd:
-    case HloOpcode::kOr:
-    case HloOpcode::kXor:
-      return (primitive_util::IsIntegralType(elem_type) || elem_type == PRED)
-                 ? op_code
-                 : std::nullopt;
-    default:
-      return std::nullopt;
-  }
-}
-
-template <typename ReturnT, typename ElementwiseT>
-ReturnT ApplyBinaryOp(HloOpcode opcode, ReturnT a, ReturnT b) {
-  ElementwiseT lhs = static_cast<ElementwiseT>(a);
-  ElementwiseT rhs = static_cast<ElementwiseT>(b);
-  switch (opcode) {
-    case HloOpcode::kAdd:
-      return static_cast<ReturnT>(
-          ElementwiseT(ToArithmeticSafeType(lhs) + ToArithmeticSafeType(rhs)));
-    case HloOpcode::kMultiply:
-      return static_cast<ReturnT>(
-          ElementwiseT(ToArithmeticSafeType(lhs) * ToArithmeticSafeType(rhs)));
-    case HloOpcode::kMaximum:
-      if constexpr (std::is_same_v<ReturnT, tsl::float8_e8m0fnu>) {
-        return Eigen::numext::isnan(a)
-                   ? a
-                   : (Eigen::numext::isnan(b) ? b : std::max(a, b));
-      }
-      if constexpr (!is_complex_v<ElementwiseT>) {
-        if constexpr (std::numeric_limits<ElementwiseT>::has_quiet_NaN) {
-          if (std::isnan(lhs)) {
-            return static_cast<ReturnT>(lhs);
-          }
-          if (std::isnan(rhs)) {
-            return static_cast<ReturnT>(rhs);
-          }
-        }
-        return static_cast<ReturnT>(std::max(lhs, rhs));
-      }
-      break;
-    case HloOpcode::kMinimum:
-      if constexpr (std::is_same_v<ReturnT, tsl::float8_e8m0fnu>) {
-        return Eigen::numext::isnan(a)
-                   ? a
-                   : (Eigen::numext::isnan(b) ? b : std::min(a, b));
-      }
-      if constexpr (!is_complex_v<ElementwiseT>) {
-        if constexpr (std::numeric_limits<ElementwiseT>::has_quiet_NaN) {
-          if (std::isnan(lhs)) {
-            return static_cast<ReturnT>(lhs);
-          }
-          if (std::isnan(rhs)) {
-            return static_cast<ReturnT>(rhs);
-          }
-        }
-        return static_cast<ReturnT>(std::min(lhs, rhs));
-      }
-      break;
-    case HloOpcode::kAnd:
-      if constexpr (std::is_integral_v<ElementwiseT>) {
-        return static_cast<ReturnT>(lhs & rhs);
-      }
-      break;
-    case HloOpcode::kOr:
-      if constexpr (std::is_integral_v<ElementwiseT>) {
-        return static_cast<ReturnT>(lhs | rhs);
-      }
-      break;
-    case HloOpcode::kXor:
-      if constexpr (std::is_integral_v<ElementwiseT>) {
-        return static_cast<ReturnT>(lhs ^ rhs);
-      }
-      break;
-    default:
-      break;
-  }
-  LOG(FATAL) << "Unsupported opcode in ApplyBinaryOp: "
-             << HloOpcodeString(opcode);
-}
-
-template <PrimitiveType kType>
-absl::Status EvaluateSimpleReduceWindowTyped(
-    HloOpcode opcode, const Literal& input, const Literal& init,
-    const Shape& window_shape, const Window& window, Literal& result) {
-  using ReturnT = NativeTypeOf<kType>;
-  using ElementwiseT = std::conditional_t<
-      primitive_util::IsSignedIntegralType(kType), int64_t,
-      std::conditional_t<
-          primitive_util::IsUnsignedIntegralType(kType), uint64_t,
-          std::conditional_t<primitive_util::IsFloatingPointType(kType) &&
-                                 sizeof(ReturnT) < sizeof(float),
-                             float, ReturnT>>>;
-  const ReturnT init_val = init.Get<ReturnT>({});
-  return result.PopulateParallel<ReturnT>(
-      [&](absl::Span<const int64_t> output_index, int) -> ReturnT {
-        ReturnT acc = init_val;
-        IterateThroughWindow(window_shape, window, input.shape(), output_index,
-                             [&](absl::Span<const int64_t> input_index) {
-                               acc = ApplyBinaryOp<ReturnT, ElementwiseT>(
-                                   opcode, acc,
-                                   input.Get<ReturnT>(input_index));
-                             });
-        return acc;
-      });
-}
-
-}  // namespace
 
 absl::Status HloEvaluator::HandleReduceWindow(const HloInstruction* hlo) {
   auto* reduce_window = Cast<HloReduceWindowInstruction>(hlo);
@@ -5167,17 +5641,42 @@ absl::Status HloEvaluator::HandleReduceWindow(const HloInstruction* hlo) {
   const Shape window_shape = ShapeUtil::MakeShape(
       input_arrays[0]->shape().element_type(), window_dimension_sizes);
 
-  if (!inferred_return_shape.IsTuple() && num_args == 1) {
-    if (std::optional<HloOpcode> fast_op = MatchSimpleBinaryReducer(
-            function, inferred_return_shape.element_type())) {
-      Literal result(inferred_return_shape);
-      ABSL_RETURN_IF_ERROR(primitive_util::ArrayTypeSwitch(
-          [&](auto type) {
-            return EvaluateSimpleReduceWindowTyped<type>(
-                *fast_op, *input_literal_vec[0], *init_literal_vec[0],
-                window_shape, window, result);
-          },
-          inferred_return_shape.element_type()));
+  // Single binary op reducers take the compiled path even when a subclass opts
+  // out, so subclass hooks do not run per window step. Running an embedded
+  // evaluator per window element is orders of magnitude slower on large
+  // windows.
+  if (CanUseCompiledScalarComputation() || IsSingleBinaryOpReducer(*function)) {
+    if (std::optional<CompiledReduction> compiled_rw =
+            CompiledReduction::TryCreate(function, init_literal_vec,
+                                         input_literal_vec,
+                                         inferred_return_shape)) {
+      const bool is_tuple = inferred_return_shape.IsTuple();
+      const Shape& output_shape = is_tuple
+                                      ? inferred_return_shape.tuple_shapes(0)
+                                      : inferred_return_shape;
+      absl::InlinedVector<Literal, 2> results(num_args);
+      for (int64_t i = 0; i < num_args; ++i) {
+        ABSL_ASSIGN_OR_RETURN(
+            results[i],
+            Literal::Make(is_tuple ? inferred_return_shape.tuple_shapes(i)
+                                   : inferred_return_shape));
+      }
+      ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachIndexParallelWithStatus(
+          output_shape,
+          [&](absl::Span<const int64_t> output_index,
+              int) -> absl::StatusOr<bool> {
+            compiled_rw->ReduceElement(
+                input_literal_vec, absl::MakeSpan(results), output_index,
+                [&](auto&& visit) {
+                  IterateThroughWindow(window_shape, window,
+                                       input_literal_vec[0]->shape(),
+                                       output_index, visit);
+                });
+            return true;
+          }));
+      Literal result = is_tuple
+                           ? Literal::MoveIntoTuple(absl::MakeSpan(results))
+                           : std::move(results[0]);
       VLOG(2) << "Final result is:" << result.ToString() << "\n";
       SetEvaluatedLiteralFor(reduce_window, std::move(result));
       return absl::OkStatus();
@@ -5294,6 +5793,52 @@ absl::Status HloEvaluator::HandleMap(const HloInstruction* map) {
   const HloComputation* computation = map->to_apply();
 
   Literal result(map->shape());
+
+  if (CanUseCompiledScalarComputation() &&
+      HasStandardHostLayout(map->shape())) {
+    std::optional<CompiledScalarComputation> compiled_map =
+        CompiledScalarComputation::TryCompile(computation);
+    if (compiled_map.has_value() && !compiled_map->is_tuple_root &&
+        compiled_map->num_params == operands.size() &&
+        compiled_map->root_types.size() == 1 &&
+        compiled_map->root_types[0] == map->shape().element_type()) {
+      ScalarAccessors out_acc = GetScalarAccessors(map->shape().element_type());
+      absl::InlinedVector<const Literal*, 4> operand_literals;
+      absl::InlinedVector<ScalarAccessors, 4> in_accs;
+      operand_literals.reserve(operands.size());
+      in_accs.reserve(operands.size());
+      bool types_ok = out_acc.write != nullptr;
+      for (int64_t i = 0; types_ok && i < operands.size(); ++i) {
+        const Literal& lit = GetEvaluatedLiteralFor(operands[i]);
+        ScalarAccessors in_acc = GetScalarAccessors(lit.shape().element_type());
+        if (!HasStandardHostLayout(lit.shape()) || in_acc.read == nullptr ||
+            lit.shape().element_type() != compiled_map->param_types[i]) {
+          types_ok = false;
+          break;
+        }
+        operand_literals.push_back(&lit);
+        in_accs.push_back(in_acc);
+      }
+      if (types_ok) {
+        absl::InlinedVector<uint64_t, 4> inputs(operands.size(), 0);
+        ShapeUtil::ForEachIndexNoStatus(
+            map->shape(), [&](absl::Span<const int64_t> multi_index) {
+              for (int64_t i = 0; i < operands.size(); ++i) {
+                if (compiled_map->param_used[i]) {
+                  inputs[i] =
+                      in_accs[i].read(*operand_literals[i], multi_index);
+                }
+              }
+              uint64_t out = 0;
+              compiled_map->Evaluate(inputs, absl::MakeSpan(&out, 1));
+              out_acc.write(result, multi_index, out);
+              return true;
+            });
+        SetEvaluatedLiteralFor(map, std::move(result));
+        return absl::OkStatus();
+      }
+    }
+  }
 
   HloEvaluator embedded_evaluator(max_loop_iterations_);
   ABSL_RETURN_IF_ERROR(
@@ -5781,61 +6326,6 @@ absl::Status HloEvaluator::RunElementwiseTernaryOp(
                                 is_lhs_scalar, is_ehs_scalar, same_layout));
   SetEvaluatedLiteralFor(instruction, std::move(result));
   return absl::OkStatus();
-}
-
-bool HloEvaluator::TryEvaluateDotFastPathF32(const HloInstruction* dot) {
-  const HloInstruction* lhs = dot->operand(0);
-  const HloInstruction* rhs = dot->operand(1);
-  CHECK(dot->shape().IsArray());
-  CHECK(lhs->shape().IsArray());
-  CHECK(rhs->shape().IsArray());
-
-  const auto& dnums = dot->dot_dimension_numbers();
-
-  const int64_t lhs_rank = lhs->shape().dimensions().size();
-  const int64_t rhs_rank = rhs->shape().dimensions().size();
-
-  // There must be 1 and only 1 Contracting dimension for lhs and rhs.
-  const int64_t lhs_contracting_dimension = dnums.lhs_contracting_dimensions(0);
-  const int64_t rhs_contracting_dimension = dnums.rhs_contracting_dimensions(0);
-  // Contracted dimension sizes must be the same.
-  CHECK_EQ(lhs->shape().dimensions(lhs_contracting_dimension),
-           rhs->shape().dimensions(rhs_contracting_dimension))
-      << "lhs contracted dimension: "
-      << lhs->shape().dimensions(lhs_contracting_dimension)
-      << " rhs contracted dimension: "
-      << rhs->shape().dimensions(rhs_contracting_dimension);
-
-  auto is_default_layout = [](const HloInstruction* op) {
-    return !op->shape().has_layout() ||
-           LayoutUtil::Equal(op->shape().layout(),
-                             LayoutUtil::GetDefaultLayoutForR2());
-  };
-
-  // The fast path is for a simple rank 2 dot with default layout operands.
-  if (lhs_rank != 2 || rhs_rank != 2 || lhs_contracting_dimension != 1 ||
-      rhs_contracting_dimension != 0 || !is_default_layout(lhs) ||
-      !is_default_layout(rhs) || !is_default_layout(dot)) {
-    return false;
-  }
-
-  Literal lhs_literal = GetEvaluatedLiteralFor(lhs).Convert(F32).value();
-  Literal rhs_literal = GetEvaluatedLiteralFor(rhs).Convert(F32).value();
-  const int64_t contracted_dimension_size =
-      lhs->shape().dimensions(lhs_contracting_dimension);
-  Array2D<float> lhs_array(lhs->shape().dimensions(0),
-                           contracted_dimension_size);
-  lhs_array.SetValues(lhs_literal.data<float>());
-  Array2D<float> rhs_array(contracted_dimension_size,
-                           rhs->shape().dimensions(1));
-  rhs_array.SetValues(rhs_literal.data<float>());
-  std::unique_ptr<Array2D<float>> result_array =
-      HloEvaluator::MatmulArray2D(lhs_array, rhs_array);
-  Literal result(ShapeUtil::MakeShape(F32, dot->shape().dimensions()));
-  result.PopulateR2FromArray2D(*result_array);
-  SetEvaluatedLiteralFor(
-      dot, std::move(result).Convert(dot->shape().element_type()).value());
-  return true;
 }
 
 namespace {
@@ -6563,6 +7053,297 @@ absl::Status EvaluateScaledDotSlowPathWithLiterals(
   });
 }
 
+using RowMajorMatrixXf =
+    Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+using ColMajorMatrixXf =
+    Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>;
+
+bool IsRowMajorInOrder(const Shape& shape, absl::Span<const int64_t> mult,
+                       absl::Span<const int64_t> order) {
+  int64_t expected_stride = 1;
+  for (int64_t i = static_cast<int64_t>(order.size()) - 1; i >= 0; --i) {
+    const int64_t dim = order[i];
+    const int64_t size = shape.dimensions(dim);
+    if (size > 1) {
+      if (mult[dim] != expected_stride) {
+        return false;
+      }
+      expected_stride *= size;
+    }
+  }
+  return true;
+}
+
+void CopyOrderedF32(const Shape& shape, absl::Span<const int64_t> mult,
+                    absl::Span<const int64_t> order, const float* src,
+                    float* dst, bool gather) {
+  const int64_t total = ShapeUtil::ElementsIn(shape);
+  if (total == 0) {
+    return;
+  }
+  DimensionVector bounds;
+  DimensionVector steps;
+  DimensionVector resets;
+  for (int64_t dim : order) {
+    const int64_t size = shape.dimensions(dim);
+    if (size > 1) {
+      bounds.push_back(size);
+      steps.push_back(mult[dim]);
+      resets.push_back(mult[dim] * size);
+    }
+  }
+  DimensionVector coord(bounds.size(), 0);
+  int64_t linear_idx = 0;
+  for (int64_t i = 0; i < total; ++i) {
+    if (gather) {
+      dst[i] = src[linear_idx];
+    } else {
+      dst[linear_idx] = src[i];
+    }
+    for (int64_t d = static_cast<int64_t>(bounds.size()) - 1; d >= 0; --d) {
+      linear_idx += steps[d];
+      if (++coord[d] < bounds[d]) {
+        break;
+      }
+      coord[d] = 0;
+      linear_idx -= resets[d];
+    }
+  }
+}
+
+// Max elements in one im2col row (64 MiB of floats); larger convolutions use
+// the slow path.
+constexpr int64_t kMaxConvPatchElements = int64_t{1} << 24;
+// Target elements in one im2col tile (16 MiB of floats).
+constexpr int64_t kConvTileElements = int64_t{4} << 20;
+
+// Repacks the kernel of `conv` into `num_groups` row-major
+// [kernel_spatial_size * c_in_per_group, c_out_per_group] matrices, applying
+// window reversal.
+std::vector<float> PackConvolutionKernelF32(
+    const HloInstruction* conv, const Literal& rhs_f32, const Shape& rhs_shape,
+    absl::Span<const int64_t> rhs_mult, int64_t num_groups,
+    int64_t kernel_spatial_size, int64_t c_in_per_group,
+    int64_t c_out_per_group) {
+  const auto& dnums = conv->convolution_dimension_numbers();
+  const auto& window = conv->window();
+  const int64_t num_spatial_dims = dnums.kernel_spatial_dimensions_size();
+  const float* rhs_data = rhs_f32.data<float>().data();
+  const int64_t rhs_iz_stride =
+      rhs_mult[dnums.kernel_input_feature_dimension()];
+  const int64_t rhs_oz_stride =
+      rhs_mult[dnums.kernel_output_feature_dimension()];
+  std::vector<float> kernel_packed(num_groups * kernel_spatial_size *
+                                   c_in_per_group * c_out_per_group);
+  DimensionVector ks_coord(num_spatial_dims, 0);
+  for (int64_t ks_linear = 0; ks_linear < kernel_spatial_size; ++ks_linear) {
+    int64_t rhs_spatial_offset = 0;
+    for (int64_t ki = 0; ki < num_spatial_dims; ++ki) {
+      const auto& wdim = window.dimensions(ki);
+      const int64_t k_idx = wdim.window_reversal()
+                                ? (wdim.size() - 1 - ks_coord[ki])
+                                : ks_coord[ki];
+      rhs_spatial_offset +=
+          k_idx * rhs_mult[dnums.kernel_spatial_dimensions(ki)];
+    }
+    for (int64_t g = 0; g < num_groups; ++g) {
+      const int64_t oz_base = g * c_out_per_group * rhs_oz_stride;
+      for (int64_t iz = 0; iz < c_in_per_group; ++iz) {
+        float* dst_row = &kernel_packed[((g * kernel_spatial_size + ks_linear) *
+                                             c_in_per_group +
+                                         iz) *
+                                        c_out_per_group];
+        const float* src_ptr =
+            rhs_data + rhs_spatial_offset + iz * rhs_iz_stride + oz_base;
+        for (int64_t oz = 0; oz < c_out_per_group; ++oz) {
+          dst_row[oz] = src_ptr[oz * rhs_oz_stride];
+        }
+      }
+    }
+    for (int64_t ki = num_spatial_dims - 1; ki >= 0; --ki) {
+      if (++ks_coord[ki] <
+          rhs_shape.dimensions(dnums.kernel_spatial_dimensions(ki))) {
+        break;
+      }
+      ks_coord[ki] = 0;
+    }
+  }
+  return kernel_packed;
+}
+
+// Writes the im2col row for output spatial position `os_coord` to `dst`
+// (kernel_spatial_size * c_in_per_group floats), zero-filling taps that fall
+// into padding or base-dilation holes. `lhs_base` points at the input element
+// for the row's batch and first input feature.
+void Im2colRowF32(const HloInstruction* conv, const float* lhs_base,
+                  const Shape& lhs_shape, absl::Span<const int64_t> lhs_mult,
+                  const Shape& rhs_shape, absl::Span<const int64_t> os_coord,
+                  int64_t kernel_spatial_size, int64_t c_in_per_group,
+                  float* dst) {
+  const auto& dnums = conv->convolution_dimension_numbers();
+  const auto& window = conv->window();
+  const int64_t num_spatial_dims = dnums.input_spatial_dimensions_size();
+  const int64_t lhs_iz_stride = lhs_mult[dnums.input_feature_dimension()];
+  DimensionVector ks_coord(num_spatial_dims, 0);
+  for (int64_t ks_linear = 0; ks_linear < kernel_spatial_size; ++ks_linear) {
+    float* dst_patch = dst + ks_linear * c_in_per_group;
+    int64_t lhs_spatial_offset = 0;
+    bool in_bounds = true;
+    for (int64_t ki = 0; ki < num_spatial_dims; ++ki) {
+      const auto& wdim = window.dimensions(ki);
+      const int64_t undilated = os_coord[ki] * wdim.stride() -
+                                wdim.padding_low() +
+                                ks_coord[ki] * wdim.window_dilation();
+      const int64_t base_dilation = wdim.base_dilation();
+      if (undilated < 0 ||
+          (base_dilation > 1 && undilated % base_dilation != 0)) {
+        in_bounds = false;
+        break;
+      }
+      const int64_t lhs_s =
+          base_dilation > 1 ? undilated / base_dilation : undilated;
+      const int64_t in_dim = dnums.input_spatial_dimensions(ki);
+      if (lhs_s >= lhs_shape.dimensions(in_dim)) {
+        in_bounds = false;
+        break;
+      }
+      lhs_spatial_offset += lhs_s * lhs_mult[in_dim];
+    }
+    if (!in_bounds) {
+      std::fill_n(dst_patch, c_in_per_group, 0.0f);
+    } else if (lhs_iz_stride == 1) {
+      std::memcpy(dst_patch, lhs_base + lhs_spatial_offset,
+                  c_in_per_group * sizeof(float));
+    } else {
+      const float* src_ptr = lhs_base + lhs_spatial_offset;
+      for (int64_t iz = 0; iz < c_in_per_group; ++iz) {
+        dst_patch[iz] = src_ptr[iz * lhs_iz_stride];
+      }
+    }
+    for (int64_t ki = num_spatial_dims - 1; ki >= 0; --ki) {
+      if (++ks_coord[ki] <
+          rhs_shape.dimensions(dnums.kernel_spatial_dimensions(ki))) {
+        break;
+      }
+      ks_coord[ki] = 0;
+    }
+  }
+}
+
+// Evaluates `conv` on F32 operands with the given layouts using tiled im2col
+// and Eigen GEMMs. Operands and result must be non-empty. Returns std::nullopt
+// if one im2col row exceeds kMaxConvPatchElements.
+std::optional<Literal> TryEvaluateConvolutionFastPathF32(
+    const HloInstruction* conv, const Literal& lhs_f32, const Literal& rhs_f32,
+    const Shape& lhs_shape, const Shape& rhs_shape, const Shape& out_f32_shape,
+    absl::Span<const int64_t> lhs_mult, absl::Span<const int64_t> rhs_mult,
+    absl::Span<const int64_t> out_mult) {
+  const int64_t feature_group_count = conv->feature_group_count();
+  const int64_t batch_group_count = conv->batch_group_count();
+  DCHECK(feature_group_count == 1 || batch_group_count == 1);
+
+  const auto& dnums = conv->convolution_dimension_numbers();
+  const int64_t num_spatial_dims = dnums.output_spatial_dimensions_size();
+  const int64_t out_batch =
+      out_f32_shape.dimensions(dnums.output_batch_dimension());
+  const int64_t out_z =
+      out_f32_shape.dimensions(dnums.output_feature_dimension());
+  const int64_t c_in_per_group =
+      rhs_shape.dimensions(dnums.kernel_input_feature_dimension());
+  int64_t out_spatial_size = 1;
+  int64_t kernel_spatial_size = 1;
+  for (int64_t ki = 0; ki < num_spatial_dims; ++ki) {
+    out_spatial_size *=
+        out_f32_shape.dimensions(dnums.output_spatial_dimensions(ki));
+    kernel_spatial_size *=
+        rhs_shape.dimensions(dnums.kernel_spatial_dimensions(ki));
+  }
+
+  const int64_t k_patch = kernel_spatial_size * c_in_per_group;
+  if (k_patch > kMaxConvPatchElements) {
+    return std::nullopt;
+  }
+  Literal result_f32(out_f32_shape);
+
+  const int64_t num_groups = feature_group_count * batch_group_count;
+  const int64_t c_out_per_group = out_z / num_groups;
+  const std::vector<float> kernel_packed = PackConvolutionKernelF32(
+      conv, rhs_f32, rhs_shape, rhs_mult, num_groups, kernel_spatial_size,
+      c_in_per_group, c_out_per_group);
+
+  const int64_t total_rows = out_batch * out_spatial_size;
+  const int64_t tile_rows = std::min<int64_t>(
+      total_rows, std::max<int64_t>(1, kConvTileElements / k_patch));
+  std::vector<float> col_buf(tile_rows * k_patch);
+  std::vector<float> gemm_out(tile_rows * c_out_per_group);
+  std::vector<int64_t> row_out_offsets(tile_rows);
+  const float* lhs_data = lhs_f32.data<float>().data();
+  float* out_data = result_f32.data<float>().data();
+  const int64_t lhs_batch_stride = lhs_mult[dnums.input_batch_dimension()];
+  const int64_t lhs_iz_stride = lhs_mult[dnums.input_feature_dimension()];
+  const int64_t out_batch_stride = out_mult[dnums.output_batch_dimension()];
+  const int64_t out_oz_stride = out_mult[dnums.output_feature_dimension()];
+  DimensionVector os_coord(num_spatial_dims, 0);
+
+  for (int64_t row_start = 0; row_start < total_rows; row_start += tile_rows) {
+    const int64_t cur_rows =
+        std::min<int64_t>(tile_rows, total_rows - row_start);
+    for (int64_t g = 0; g < num_groups; ++g) {
+      const int64_t in_batch_base = batch_group_count > 1 ? g * out_batch : 0;
+      const int64_t in_feature_base =
+          feature_group_count > 1 ? g * c_in_per_group : 0;
+      for (int64_t r = 0; r < cur_rows; ++r) {
+        const int64_t row = row_start + r;
+        const int64_t b = row / out_spatial_size;
+        int64_t rem = row % out_spatial_size;
+        for (int64_t ki = num_spatial_dims - 1; ki >= 0; --ki) {
+          const int64_t dim_size =
+              out_f32_shape.dimensions(dnums.output_spatial_dimensions(ki));
+          os_coord[ki] = rem % dim_size;
+          rem /= dim_size;
+        }
+        if (g == 0) {
+          int64_t out_offset = b * out_batch_stride;
+          for (int64_t ki = 0; ki < num_spatial_dims; ++ki) {
+            out_offset +=
+                os_coord[ki] * out_mult[dnums.output_spatial_dimensions(ki)];
+          }
+          row_out_offsets[r] = out_offset;
+        }
+
+        const int64_t lhs_base = (b + in_batch_base) * lhs_batch_stride +
+                                 in_feature_base * lhs_iz_stride;
+        Im2colRowF32(conv, lhs_data + lhs_base, lhs_shape, lhs_mult, rhs_shape,
+                     os_coord, kernel_spatial_size, c_in_per_group,
+                     &col_buf[r * k_patch]);
+      }
+
+      Eigen::Map<const RowMajorMatrixXf> a_mat(col_buf.data(), cur_rows,
+                                               k_patch);
+      Eigen::Map<const RowMajorMatrixXf> b_mat(
+          &kernel_packed[g * k_patch * c_out_per_group], k_patch,
+          c_out_per_group);
+      Eigen::Map<RowMajorMatrixXf> c_mat(gemm_out.data(), cur_rows,
+                                         c_out_per_group);
+      c_mat.noalias() = a_mat * b_mat;
+
+      const int64_t out_group_offset = g * c_out_per_group * out_oz_stride;
+      for (int64_t r = 0; r < cur_rows; ++r) {
+        const float* src_row = &gemm_out[r * c_out_per_group];
+        float* dst_ptr = out_data + row_out_offsets[r] + out_group_offset;
+        if (out_oz_stride == 1) {
+          std::memcpy(dst_ptr, src_row, c_out_per_group * sizeof(float));
+        } else {
+          for (int64_t oz = 0; oz < c_out_per_group; ++oz) {
+            dst_ptr[oz * out_oz_stride] = src_row[oz];
+          }
+        }
+      }
+    }
+  }
+  return result_f32;
+}
+
 }  // namespace
 
 absl::Status HloEvaluator::HandleConvolution(const HloInstruction* conv) {
@@ -6660,7 +7441,55 @@ absl::Status HloEvaluator::HandleConvolution(const HloInstruction* conv) {
   const int64_t feature_group_count = conv->feature_group_count();
   const int64_t batch_group_count = conv->batch_group_count();
 
+  std::optional<Literal> elementwise_lhs;
+  if (result_type != elementwise_type) {
+    ABSL_ASSIGN_OR_RETURN(elementwise_lhs,
+                          lhs_literal_ptr->Convert(elementwise_type));
+    lhs_literal_ptr = &elementwise_lhs.value();
+  }
+  std::optional<Literal> elementwise_rhs;
+  if (result_type != elementwise_type) {
+    ABSL_ASSIGN_OR_RETURN(elementwise_rhs,
+                          rhs_literal_ptr->Convert(elementwise_type));
+    rhs_literal_ptr = &elementwise_rhs.value();
+  }
+
   if (elementwise_type == F32) {
+    // Require static HLO and evaluated operand shapes matching what
+    // InferConvolveShape validated, non-empty arrays (a zero dimension can hide
+    // other dimensions whose product overflows in MakeDimMultipliers), and
+    // explicit minor_to_major layouts (AUTO layouts give all-zero multipliers).
+    if (use_fast_path_ && trace_mac_handler_ == nullptr &&
+        !result_shape.is_dynamic() && !lhs_shape.is_dynamic() &&
+        !rhs_shape.is_dynamic() && !eval_lhs_shape.is_dynamic() &&
+        !eval_rhs_shape.is_dynamic() &&
+        ShapeUtil::SameDimensions(eval_lhs_shape, lhs_shape) &&
+        ShapeUtil::SameDimensions(eval_rhs_shape, rhs_shape) &&
+        !ShapeUtil::IsZeroElementArray(result_shape) &&
+        !ShapeUtil::IsZeroElementArray(eval_lhs_shape) &&
+        !ShapeUtil::IsZeroElementArray(eval_rhs_shape) &&
+        LayoutUtil::HasMinorToMajorSetInLayout(result_shape) &&
+        LayoutUtil::HasMinorToMajorSetInLayout(eval_lhs_shape) &&
+        LayoutUtil::HasMinorToMajorSetInLayout(eval_rhs_shape)) {
+      Shape lhs_shape_layout = GetShapeWithLayout(lhs_literal_ptr->shape());
+      Shape rhs_shape_layout = GetShapeWithLayout(rhs_literal_ptr->shape());
+      Shape out_f32_shape = ShapeUtil::ChangeElementType(result_shape, F32);
+      DimensionVector lhs_mult = MakeDimMultipliers(lhs_shape_layout);
+      DimensionVector rhs_mult = MakeDimMultipliers(rhs_shape_layout);
+      DimensionVector out_mult = MakeDimMultipliers(out_f32_shape);
+      std::optional<Literal> fast_result = TryEvaluateConvolutionFastPathF32(
+          conv, *lhs_literal_ptr, *rhs_literal_ptr, lhs_shape_layout,
+          rhs_shape_layout, out_f32_shape, lhs_mult, rhs_mult, out_mult);
+      if (fast_result.has_value()) {
+        if (result_type != F32) {
+          ABSL_ASSIGN_OR_RETURN(*fast_result,
+                                fast_result->Convert(result_type));
+        }
+        SetEvaluatedLiteralFor(conv, *std::move(fast_result));
+        return absl::OkStatus();
+      }
+    }
+
     auto is_row_major_r2 = [](const Shape& s) {
       return s.dimensions().size() == 2 &&
              (!s.has_layout() ||
@@ -6703,19 +7532,6 @@ absl::Status HloEvaluator::HandleConvolution(const HloInstruction* conv) {
     }
   }
 
-  std::optional<Literal> elementwise_lhs;
-  if (result_type != elementwise_type) {
-    ABSL_ASSIGN_OR_RETURN(elementwise_lhs,
-                          lhs_literal_ptr->Convert(elementwise_type));
-    lhs_literal_ptr = &elementwise_lhs.value();
-  }
-  std::optional<Literal> elementwise_rhs;
-  if (result_type != elementwise_type) {
-    ABSL_ASSIGN_OR_RETURN(elementwise_rhs,
-                          rhs_literal_ptr->Convert(elementwise_type));
-    rhs_literal_ptr = &elementwise_rhs.value();
-  }
-
   std::vector<int64_t> window_dimension_sizes;
   window_dimension_sizes.reserve(num_spatial_dims);
   for (auto i : dnums.kernel_spatial_dimensions()) {
@@ -6747,17 +7563,213 @@ absl::Status HloEvaluator::HandleConvolution(const HloInstruction* conv) {
   return absl::OkStatus();
 }
 
+bool HloEvaluator::TryEvaluateDotFastPathF32(const HloInstruction* dot) {
+  if (dot->operand_count() != 2) {
+    return false;
+  }
+  const HloInstruction* lhs = dot->operand(0);
+  const HloInstruction* rhs = dot->operand(1);
+  if (!dot->shape().IsArray() || !lhs->shape().IsArray() ||
+      !rhs->shape().IsArray() || dot->shape().is_dynamic()) {
+    return false;
+  }
+
+  const PrimitiveType result_type = dot->shape().element_type();
+  auto convert_operand_to_f32 =
+      [result_type](const Literal& src, std::optional<Literal>& as_result,
+                    std::optional<Literal>& as_f32) -> const Literal* {
+    const Literal* cur = &src;
+    if (cur->shape().element_type() != result_type && result_type != F32) {
+      absl::StatusOr<Literal> converted = cur->Convert(result_type);
+      if (!converted.ok()) {
+        return nullptr;
+      }
+      as_result = *std::move(converted);
+      cur = &*as_result;
+    }
+    if (cur->shape().element_type() != F32) {
+      absl::StatusOr<Literal> converted = cur->Convert(F32);
+      if (!converted.ok()) {
+        return nullptr;
+      }
+      as_f32 = *std::move(converted);
+      cur = &*as_f32;
+    }
+    return cur;
+  };
+
+  std::optional<Literal> lhs_as_result;
+  std::optional<Literal> lhs_as_f32;
+  const Literal* lhs_ptr = convert_operand_to_f32(GetEvaluatedLiteralFor(lhs),
+                                                  lhs_as_result, lhs_as_f32);
+  std::optional<Literal> rhs_as_result;
+  std::optional<Literal> rhs_as_f32;
+  const Literal* rhs_ptr = convert_operand_to_f32(GetEvaluatedLiteralFor(rhs),
+                                                  rhs_as_result, rhs_as_f32);
+  if (lhs_ptr == nullptr || rhs_ptr == nullptr) {
+    return false;
+  }
+
+  Shape lhs_shape = GetShapeWithLayout(lhs_ptr->shape());
+  Shape rhs_shape = GetShapeWithLayout(rhs_ptr->shape());
+  Shape dot_shape = GetShapeWithLayout(dot->shape());
+  Shape f32_dot_shape = ShapeUtil::ChangeElementType(dot_shape, F32);
+  // AUTO layouts (empty minor_to_major) would give all-zero multipliers.
+  if (lhs_shape.is_dynamic() || rhs_shape.is_dynamic() ||
+      !LayoutUtil::HasMinorToMajorSetInLayout(lhs_shape) ||
+      !LayoutUtil::HasMinorToMajorSetInLayout(rhs_shape) ||
+      !LayoutUtil::HasMinorToMajorSetInLayout(dot_shape)) {
+    return false;
+  }
+
+  // The raw buffer indexing below relies on consistent operand and result
+  // shapes, so leave anything else to the slow path.
+  const auto& dnums = dot->dot_dimension_numbers();
+  absl::StatusOr<Shape> inferred_shape =
+      ShapeInference::InferDotOpShape(lhs_shape, rhs_shape, dnums, F32);
+  if (!inferred_shape.ok() ||
+      !ShapeUtil::SameDimensions(*inferred_shape, dot_shape)) {
+    return false;
+  }
+
+  // Handle empty arrays before multiplying dimensions: a zero dimension can
+  // hide other dimensions whose product overflows.
+  if (ShapeUtil::IsZeroElementArray(dot_shape)) {
+    SetEvaluatedLiteralFor(dot, Literal(dot_shape));
+    return true;
+  }
+  Literal result_f32(f32_dot_shape);
+  if (ShapeUtil::IsZeroElementArray(lhs_shape) ||
+      ShapeUtil::IsZeroElementArray(rhs_shape)) {
+    result_f32.PopulateWithValue(0.0f);
+    absl::StatusOr<Literal> converted =
+        result_type == F32 ? absl::StatusOr<Literal>(std::move(result_f32))
+                           : result_f32.Convert(result_type);
+    if (!converted.ok()) {
+      return false;
+    }
+    SetEvaluatedLiteralFor(dot, *std::move(converted));
+    return true;
+  }
+
+  DotDimensionInfo dot_info(lhs_shape, rhs_shape, dnums);
+  int64_t batch_size = 1;
+  for (int64_t d : dnums.lhs_batch_dimensions()) {
+    batch_size *= lhs_shape.dimensions(d);
+  }
+  int64_t m = 1;
+  for (int64_t d : dot_info.lhs_non_contracting_dims) {
+    m *= lhs_shape.dimensions(d);
+  }
+  int64_t n = 1;
+  for (int64_t d : dot_info.rhs_non_contracting_dims) {
+    n *= rhs_shape.dimensions(d);
+  }
+  const int64_t k = dot_info.total_contraction_size;
+
+  auto build_order = [](absl::Span<const int64_t> a,
+                        absl::Span<const int64_t> b,
+                        absl::Span<const int64_t> c) {
+    DimensionVector order;
+    order.reserve(a.size() + b.size() + c.size());
+    order.insert(order.end(), a.begin(), a.end());
+    order.insert(order.end(), b.begin(), b.end());
+    order.insert(order.end(), c.begin(), c.end());
+    return order;
+  };
+
+  // Leaves `data` as is if it is row-major in `row_order` or `col_order`, and
+  // otherwise gathers it into `buf` in `row_order`. Returns whether `data` is
+  // row-major in `row_order`.
+  auto prepare_gemm_operand = [](const Shape& shape,
+                                 absl::Span<const int64_t> row_order,
+                                 absl::Span<const int64_t> col_order,
+                                 const float*& data, std::vector<float>& buf) {
+    DimensionVector mult = MakeDimMultipliers(shape);
+    if (IsRowMajorInOrder(shape, mult, row_order)) {
+      return true;
+    }
+    if (IsRowMajorInOrder(shape, mult, col_order)) {
+      return false;
+    }
+    buf.resize(ShapeUtil::ElementsIn(shape));
+    CopyOrderedF32(shape, mult, row_order, data, buf.data(), /*gather=*/true);
+    data = buf.data();
+    return true;
+  };
+
+  std::vector<float> lhs_buf;
+  const float* lhs_data = lhs_ptr->data<float>().data();
+  const bool lhs_row_major = prepare_gemm_operand(
+      lhs_shape,
+      build_order(dnums.lhs_batch_dimensions(),
+                  dot_info.lhs_non_contracting_dims,
+                  dot_info.lhs_contracting_dims),
+      build_order(dnums.lhs_batch_dimensions(), dot_info.lhs_contracting_dims,
+                  dot_info.lhs_non_contracting_dims),
+      lhs_data, lhs_buf);
+
+  std::vector<float> rhs_buf;
+  const float* rhs_data = rhs_ptr->data<float>().data();
+  const bool rhs_row_major = prepare_gemm_operand(
+      rhs_shape,
+      build_order(dnums.rhs_batch_dimensions(), dot_info.rhs_contracting_dims,
+                  dot_info.rhs_non_contracting_dims),
+      build_order(dnums.rhs_batch_dimensions(),
+                  dot_info.rhs_non_contracting_dims,
+                  dot_info.rhs_contracting_dims),
+      rhs_data, rhs_buf);
+
+  DimensionVector out_mult = MakeDimMultipliers(f32_dot_shape);
+  DimensionVector out_order(f32_dot_shape.dimensions().size());
+  std::iota(out_order.begin(), out_order.end(), 0);
+  const bool out_direct = IsRowMajorInOrder(f32_dot_shape, out_mult, out_order);
+  std::vector<float> out_buf;
+  float* out_ptr = result_f32.data<float>().data();
+  if (!out_direct) {
+    out_buf.resize(batch_size * m * n);
+    out_ptr = out_buf.data();
+  }
+
+  for (int64_t b = 0; b < batch_size; ++b) {
+    const float* a_ptr = lhs_data + b * m * k;
+    const float* b_ptr = rhs_data + b * k * n;
+    Eigen::Map<RowMajorMatrixXf> c_mat(out_ptr + b * m * n, m, n);
+    if (lhs_row_major && rhs_row_major) {
+      c_mat.noalias() = Eigen::Map<const RowMajorMatrixXf>(a_ptr, m, k) *
+                        Eigen::Map<const RowMajorMatrixXf>(b_ptr, k, n);
+    } else if (lhs_row_major && !rhs_row_major) {
+      c_mat.noalias() = Eigen::Map<const RowMajorMatrixXf>(a_ptr, m, k) *
+                        Eigen::Map<const ColMajorMatrixXf>(b_ptr, k, n);
+    } else if (!lhs_row_major && rhs_row_major) {
+      c_mat.noalias() = Eigen::Map<const ColMajorMatrixXf>(a_ptr, m, k) *
+                        Eigen::Map<const RowMajorMatrixXf>(b_ptr, k, n);
+    } else {
+      c_mat.noalias() = Eigen::Map<const ColMajorMatrixXf>(a_ptr, m, k) *
+                        Eigen::Map<const ColMajorMatrixXf>(b_ptr, k, n);
+    }
+  }
+
+  if (!out_direct) {
+    CopyOrderedF32(f32_dot_shape, out_mult, out_order, out_buf.data(),
+                   result_f32.data<float>().data(), /*gather=*/false);
+  }
+  absl::StatusOr<Literal> converted =
+      result_type == F32 ? absl::StatusOr<Literal>(std::move(result_f32))
+                         : result_f32.Convert(result_type);
+  if (!converted.ok()) {
+    return false;
+  }
+  SetEvaluatedLiteralFor(dot, *std::move(converted));
+  return true;
+}
+
 absl::Status HloEvaluator::HandleDot(const HloInstruction* dot) {
   const PrimitiveType result_type = dot->shape().element_type();
   const PrimitiveType elementwise_type =
       GetElementwisePrimitiveType(result_type);
-  if (elementwise_type == F32 &&
-      dot->dot_dimension_numbers().rhs_contracting_dimensions_size() == 1 &&
-      use_fast_path_ &&
-      ((ShapeUtil::SameElementType(dot->operand(0)->shape(), dot->shape()) &&
-        ShapeUtil::SameElementType(dot->operand(1)->shape(), dot->shape())) ||
-       result_type == F32) &&
-      TryEvaluateDotFastPathF32(dot)) {
+  if (use_fast_path_ && trace_mac_handler_ == nullptr &&
+      elementwise_type == F32 && TryEvaluateDotFastPathF32(dot)) {
     return absl::OkStatus();
   }
 

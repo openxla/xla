@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/builder/xla_computation.h"
+#include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/literal.h"
@@ -340,6 +341,39 @@ TEST(InterpreterClientTest, DeserializeRejectsModuleThatFailsVerification) {
   ASSERT_FALSE(executable.ok());
   EXPECT_THAT(executable.status().message(),
               ::testing::HasSubstr("Expected inferred_dimension of reshape"));
+}
+
+class FastPathTrackingEvaluator : public HloEvaluator {
+ public:
+  explicit FastPathTrackingEvaluator(bool* use_fast_path_out)
+      : use_fast_path_out_(use_fast_path_out) {}
+
+  void set_use_fast_path(bool value) override {
+    *use_fast_path_out_ = value;
+    HloEvaluator::set_use_fast_path(value);
+  }
+
+ private:
+  bool* use_fast_path_out_;
+};
+
+TEST(InterpreterClientTest, FactoryFastPathPreservedUnderDefaultDebugOptions) {
+  bool use_fast_path = false;
+  InterpreterClient client([&use_fast_path]() {
+    auto evaluator =
+        std::make_unique<FastPathTrackingEvaluator>(&use_fast_path);
+    evaluator->set_use_fast_path(true);
+    return evaluator;
+  });
+
+  XlaBuilder builder("dot_test");
+  Shape shape = ShapeUtil::MakeShape(F32, {2, 2});
+  Dot(Parameter(&builder, 0, shape, "lhs"),
+      Parameter(&builder, 1, shape, "rhs"));
+  ASSERT_OK_AND_ASSIGN(XlaComputation computation, builder.Build());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                       client.CompileAndLoad(computation, CompileOptions()));
+  EXPECT_TRUE(use_fast_path);
 }
 
 }  // namespace
