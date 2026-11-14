@@ -743,20 +743,54 @@ absl::Status MoveCopyDown(
   return absl::OkStatus();
 }
 
+using host_offload_utils::InstructionAndShapeIndex;
+
+// Checks whether `entry` enters a single caller while whose condition ignores
+// the slot and whose body carries it directly from parameter(0) to the body
+// root tuple; if so, records the body root slot in `legal_roots`.
+bool RecordCarriedWhileBodyRoot(
+    const InstructionAndShapeIndex& entry, const CallGraph& call_graph,
+    absl::flat_hash_set<InstructionAndShapeIndex>& legal_roots) {
+  const std::vector<HloInstruction*> callers =
+      call_graph.GetComputationCallers(entry.instruction->parent());
+  if (callers.size() != 1 || callers[0]->opcode() != HloOpcode::kWhile ||
+      entry.shape_index.size() != 1) {
+    return false;
+  }
+  HloInstruction* root = callers[0]->while_body()->root_instruction();
+  const int64_t slot = entry.shape_index[0];
+  if (root->opcode() != HloOpcode::kTuple || root->user_count() != 0 ||
+      slot < 0 || slot >= root->operand_count() ||
+      root->operand(slot)->opcode() != HloOpcode::kGetTupleElement ||
+      root->operand(slot)->operand(0)->opcode() != HloOpcode::kParameter ||
+      root->operand(slot)->tuple_index() != slot) {
+    return false;
+  }
+  if (entry.instruction->parent() != root->parent()) {
+    absl::StatusOr<std::vector<InstructionAndShapeIndex>> param_successors =
+        host_offload_utils::GetSuccessors(entry, call_graph);
+    if (!param_successors.ok() || !param_successors->empty()) {
+      return false;
+    }
+  }
+  legal_roots.emplace(root, entry.shape_index);
+  return true;
+}
+
 // Returns true if the copy should be moved. A copy can be moved if there is
 // always a place for it after being moved back to device.
 bool ShouldMoveCopyDown(HloInstruction* copy_to_move,
                         const CallGraph& call_graph) {
   std::queue<host_offload_utils::InstructionAndShapeIndex> queue;
   queue.push(host_offload_utils::InstructionAndShapeIndex(copy_to_move));
+  absl::flat_hash_set<InstructionAndShapeIndex> visited;
+  absl::flat_hash_set<InstructionAndShapeIndex> legal_roots;
   while (!queue.empty()) {
     host_offload_utils::InstructionAndShapeIndex current = queue.front();
     queue.pop();
-    if (current.instruction->IsRoot() &&
-        current.instruction->parent()->IsEntryComputation()) {
+    if (current.instruction->IsRoot() && !legal_roots.contains(current)) {
       // It reaches entry computation root without being brought back to the
-      // device. Do not move this copy since there is no place to do this copy
-      // on device.
+      // device, or exits a subcomputation slot not carried through a while.
       return false;
     }
 
@@ -769,14 +803,12 @@ bool ShouldMoveCopyDown(HloInstruction* copy_to_move,
     for (const host_offload_utils::InstructionAndShapeIndex& successor :
          successors.value()) {
       if (successor.instruction->IsCustomCall(
-              memory_annotations::kMoveToDeviceCustomCallTarget)) {
+              memory_annotations::kMoveToDeviceCustomCallTarget) ||
+          !visited.insert(successor).second) {
         continue;
       }
       if (successor.instruction->opcode() == HloOpcode::kParameter &&
-          successor.instruction->parent()->execution_thread() ==
-              HloInstruction::kHostThread) {
-        // If it hits a host-call before being brought back to device, we cannot
-        // move the copy.
+          !RecordCarriedWhileBodyRoot(successor, call_graph, legal_roots)) {
         return false;
       }
       queue.push(successor);
