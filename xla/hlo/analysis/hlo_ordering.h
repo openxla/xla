@@ -35,6 +35,17 @@ limitations under the License.
 
 namespace xla {
 
+// Returns true if `computation` is a fusion computation that launches an
+// asynchronous computation (i.e. contains a kAsyncStart directly or
+// transitively through a called computation). Ordinary fusion
+// computations are opaque to HloOrdering: none of their values can alias values
+// outside the fusion, so they never need to be ordered. A fusion that launches
+// an asynchronous computation is the exception, as the launched computation's
+// values may alias values outside the fusion through the async-start's
+// aliasing, and ordering queries between them resolve through call sites inside
+// the fusion body.
+bool IsFusionLaunchingAsyncComputation(const HloComputation* computation);
+
 // Base class for describing a partial ordering of HLO instructions. Used to
 // determine live range overlap of HLO instruction output buffers.
 class HloOrdering {
@@ -240,6 +251,14 @@ class SequentialHloOrdering : public HloOrdering {
   // value. This is not a problem because ExecutesBefore also verifies
   // instructions are in the same computation.
   absl::flat_hash_map<const HloInstruction*, int> order_position_;
+
+  // Reachability maps for fusion computations that launch asynchronous
+  // computations (see IsFusionLaunchingAsyncComputation). Fusion computations
+  // are never scheduled, so cross-computation queries through call sites inside
+  // such a fusion fall back to dependency reachability.
+  absl::flat_hash_map<const HloComputation*,
+                      std::unique_ptr<HloReachabilityMap>>
+      fusion_predecessors_;
 };
 
 }  // namespace xla
