@@ -37,6 +37,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/frontend_attributes.h"
+#include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 #include "xla/hlo/analysis/hlo_operand_index.h"
@@ -640,11 +641,16 @@ bool HasAsyncConsumer(const HloInstruction* root, const ShapeIndex& idx) {
 }
 
 bool IsDisjointInPlaceWhileTupleIndex(const HloInstruction* while_instr,
-                                      const ShapeIndex& index) {
-  if (!frontend::HasDisableWhileLoopCopiesAttr(while_instr) || index.empty()) {
+                                      const ShapeIndex& index,
+                                      const AliasInfo& alias_info,
+                                      HloUse target_use = {nullptr, 0}) {
+  if ((target_use.instruction == nullptr &&
+       !frontend::HasDisableWhileLoopCopiesAttr(while_instr)) ||
+      index.empty()) {
     return false;
   }
-  int64_t tuple_idx = index[0];
+  const int64_t tuple_idx = index[0];
+  bool matched_use = target_use.instruction == nullptr;
   const HloComputation* while_body = while_instr->while_body();
   if (while_body == nullptr || while_body->num_parameters() == 0) {
     return false;
@@ -663,13 +669,9 @@ bool IsDisjointInPlaceWhileTupleIndex(const HloInstruction* while_instr,
     return false;
   }
 
-  auto is_transparent_wrapper = [](const HloInstruction* instr) {
-    return instr->opcode() == HloOpcode::kBitcast ||
-           instr->opcode() == HloOpcode::kBitcastConvert ||
-           instr->opcode() == HloOpcode::kReshape ||
-           instr->opcode() == HloOpcode::kCopy ||
-           (instr->opcode() == HloOpcode::kCustomCall &&
-            instr->operand_count() == 1);
+  auto is_transparent_wrapper = [&alias_info](const HloInstruction* instr) {
+    return alias_info.GetInPlaceInputOutputPairs(instr).empty() &&
+           alias_info.IsNoOpForAliasAnalysis(instr);
   };
 
   // Ensure param_gte has no competing readers inside the loop body unless the
@@ -698,13 +700,26 @@ bool IsDisjointInPlaceWhileTupleIndex(const HloInstruction* while_instr,
   const HloInstruction* curr = root_elem;
   while (curr != nullptr && curr != single_reader && curr != param_gte) {
     const HloInstruction* next = nullptr;
-    if (curr->opcode() == HloOpcode::kDynamicUpdateSlice) {
+    int64_t matched_operand_number = -1;
+    const auto [hlo, sub] = FollowTupleIndirection(curr, {});
+    for (const auto& [op_idx, out_idx] :
+         alias_info.GetInPlaceInputOutputPairs(hlo)) {
+      if (out_idx == sub && op_idx.operand_index.empty()) {
+        curr = hlo;
+        matched_operand_number = op_idx.operand_number;
+        next = hlo->operand(matched_operand_number);
+        break;
+      }
+    }
+    if (next != nullptr) {
       if (!frontend::HasDisjointReadWriteRegionsAttr(curr) &&
           !frontend::HasDisjointReadWriteRegionsAttr(while_instr)) {
         return false;
       }
       saw_dus = true;
-      next = curr->operand(0);
+      matched_use =
+          matched_use || (curr == target_use.instruction &&
+                          matched_operand_number == target_use.operand_number);
     } else if (curr->IsAsynchronous() &&
                curr->async_wrapped_opcode() == HloOpcode::kDynamicUpdateSlice) {
       const HloInstruction* async_start = nullptr;
@@ -722,6 +737,8 @@ bool IsDisjointInPlaceWhileTupleIndex(const HloInstruction* while_instr,
         return false;
       }
       saw_dus = true;
+      matched_use = matched_use || (async_start == target_use.instruction &&
+                                    target_use.operand_number == 0);
       next = async_start->operand(0);
     } else if (is_transparent_wrapper(curr)) {
       next = curr->operand(0);
@@ -733,7 +750,7 @@ bool IsDisjointInPlaceWhileTupleIndex(const HloInstruction* while_instr,
     }
     curr = next;
   }
-  return saw_dus && (curr == single_reader || curr == param_gte);
+  return saw_dus && matched_use && (curr == single_reader || curr == param_gte);
 }
 
 struct PrologueOperandCopies {
@@ -892,7 +909,7 @@ std::vector<const HloValue*> UnwrapPassthroughColoringHintValues(
 
 DisabledWhileCopyPlan PlanCopiesForDisabledWhile(
     const HloDataflowAnalysis& dataflow, const HloAliasAnalysis* alias_analysis,
-    HloInstruction* xla_while) {
+    const AliasInfo& alias_info, HloInstruction* xla_while) {
   DisabledWhileCopyPlan plan{ShapeTree<bool>(xla_while->shape()),
                              ShapeTree<bool>(xla_while->shape()),
                              {}};
@@ -980,7 +997,7 @@ DisabledWhileCopyPlan PlanCopiesForDisabledWhile(
     if (is_async_pipelined.element(index)) {
       continue;
     }
-    if (IsDisjointInPlaceWhileTupleIndex(xla_while, index)) {
+    if (IsDisjointInPlaceWhileTupleIndex(xla_while, index, alias_info)) {
       copy_body = false;
       *plan.init_indices_to_copy.mutable_element(index) = false;
     } else if (IsCopyableScalar(
@@ -999,7 +1016,7 @@ DisabledWhileCopyPlan PlanCopiesForDisabledWhile(
             return;
           }
           const bool is_disjoint =
-              IsDisjointInPlaceWhileTupleIndex(xla_while, index);
+              IsDisjointInPlaceWhileTupleIndex(xla_while, index, alias_info);
           for (const HloBuffer* buffer :
                alias_analysis->ComputeBuffersAt(while_init, index)) {
             if (!seen_buffers.insert(buffer).second ||
@@ -1839,7 +1856,7 @@ absl::Status CopyInsertion::AddCopiesToResolveInterference(
     for (HloInstruction* xla_while : disabled_whiles) {
       disabled_while_plans.emplace(
           xla_while, PlanCopiesForDisabledWhile(*dataflow, alias_analysis.get(),
-                                                xla_while));
+                                                *alias_info_, xla_while));
     }
   } else {
     ABSL_ASSIGN_OR_RETURN(owned_dataflow, HloDataflowAnalysis::Run(
@@ -1930,19 +1947,29 @@ absl::Status CopyInsertion::AddCopiesToResolveInterference(
             continue;
           }
 
-          // Skip copies for aliasing input/output pairs when the instruction or
-          // its enclosing while loop is annotated with
-          // xla_disjoint_read_write_regions, as fusion may wrap companion
-          // dynamic-slice readers into fusions without preserving the
-          // attribute on every user.
+          // Skip copies for aliasing input/output pairs when the instruction
+          // updates a disjoint loop carried while tuple element, or when the
+          // instruction and all other users of its operand are annotated with
+          // xla_disjoint_read_write_regions.
           bool has_disjoint_loop = false;
           if (instruction->parent() != nullptr) {
             for (const HloInstruction* caller :
                  instruction->parent()->caller_instructions(
                      HloOpcode::kWhile)) {
               if (frontend::HasDisjointReadWriteRegionsAttr(caller)) {
-                has_disjoint_loop = true;
-                break;
+                const int64_t num_elems =
+                    computation->root_instruction()->operand_count();
+                for (int64_t i = 0; i < num_elems; ++i) {
+                  if (IsDisjointInPlaceWhileTupleIndex(
+                          caller, {i}, *alias_info_,
+                          {instruction, operand_index_in_this_intr})) {
+                    has_disjoint_loop = true;
+                    break;
+                  }
+                }
+                if (has_disjoint_loop) {
+                  break;
+                }
               }
             }
           }
