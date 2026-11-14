@@ -599,7 +599,27 @@ CopyRemover::CopyRemover(
   absl::flat_hash_map<const HloValue*, ValueNode*> value_to_node;
   int next_buf_id = 0;
   for (const HloBuffer& buffer : alias_analysis.buffers()) {
-    if (buffer.values().at(0)->defining_instruction()->IsFused()) {
+    // No copies should have been inserted within fused computations, so no
+    // need to remove them. HloOrdering isn't compatible with HloValues inside
+    // fusions, so skip copy removal for them. The exception is a fusion that
+    // launches an asynchronous computation: its values may share a buffer with
+    // values outside the fusion (through the async-start's aliasing), and
+    // HloOrdering can order such fusions. Skip those buffers only when every
+    // position and use is fused.
+    const HloInstruction* first_defining_instruction =
+        buffer.values().at(0)->defining_instruction();
+    if (first_defining_instruction->IsFused() &&
+        (!IsFusionLaunchingAsyncComputation(
+             first_defining_instruction->parent()) ||
+         absl::c_all_of(buffer.values(), [](const HloValue* value) {
+           return absl::c_all_of(value->positions(),
+                                 [](const HloPosition& pos) {
+                                   return pos.instruction->IsFused();
+                                 }) &&
+                  absl::c_all_of(value->GetUses(), [](const HloUse& use) {
+                    return use.instruction->IsFused();
+                  });
+         }))) {
       continue;
     }
     std::vector<const HloValue*> values = buffer.values();
