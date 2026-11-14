@@ -1605,6 +1605,126 @@ TEST_F(WhileLoopAllReduceCodeMotionTest, ReduceScatterConvertAccumulate) {
             F32);
 }
 
+struct AccumulatorCarryCase {
+  absl::string_view name;
+  absl::string_view ar_shape;
+  absl::string_view acc_shape;
+  absl::string_view body_ops;
+  absl::string_view extra_type = "";
+  absl::string_view root_tail = "next_acc";
+  bool expect_hoisted = false;
+};
+
+class AccumulatorCarrySoundnessTest
+    : public WhileLoopAllReduceCodeMotionTest,
+      public ::testing::WithParamInterface<AccumulatorCarryCase> {};
+
+TEST_P(AccumulatorCarrySoundnessTest, ValidatesCarryTransformsAndDusBase) {
+  const AccumulatorCarryCase& tc = GetParam();
+  constexpr absl::string_view kHloTemplate = R"hlo(
+    HloModule accumulator_carry_soundness
+    reduction { ROOT sum = $0[] add($0[] parameter(0), $0[] parameter(1)) }
+    while_condition { p = (s32[], $1, $2$3) parameter(0) i = s32[] get-tuple-element(p), index=0 ROOT cmp = pred[] compare(i, s32[] constant(2)), direction=LT }
+    while_body { param = (s32[], $1, $2$3) parameter(0) iter = s32[] get-tuple-element(param), index=0 z = s32[] constant(0) in_v = $1 get-tuple-element(param), index=1 acc = $2 get-tuple-element(param), index=2
+      ar = $1 all-reduce(in_v), channel_id=1, replica_groups={{0,1}}, use_global_device_ids=true, to_apply=reduction
+      $5
+      ROOT out = (s32[], $1, $2$3) tuple(s32[] add(iter, s32[] constant(1)), in_v, $6) }
+    ENTRY main { init = (s32[], $1, $2$3) tuple(s32[] constant(0), $1 parameter(0), $2 parameter(1)$4) ROOT loop = (s32[], $1, $2$3) while(init), condition=while_condition, body=while_body }
+  )hlo";
+  const std::string extra_init =
+      tc.extra_type.empty() ? "" : std::string(tc.extra_type) + " parameter(2)";
+  const std::string hlo = absl::Substitute(
+      kHloTemplate, tc.ar_shape.substr(0, tc.ar_shape.find('[')), tc.ar_shape,
+      tc.acc_shape, tc.extra_type, extra_init, tc.body_ops, tc.root_tail);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       WhileLoopAllReduceCodeMotion{}.Run(module.get()));
+  EXPECT_EQ(changed, tc.expect_hoisted);
+  ASSERT_OK(HloVerifier(false, true).Run(module.get()).status());
+  HloInstruction* loop =
+      find_op<HloOpcode::kWhile>(module->entry_computation());
+  EXPECT_EQ(absl::c_count_if(loop->while_body()->instructions(),
+                             HloPredicateIsOp<HloOpcode::kAllReduce>),
+            tc.expect_hoisted ? 0 : 1);
+}
+
+constexpr AccumulatorCarryCase kAccumulatorCarryCases[] = {
+    {"UnpairedPreTranspose", "f32[4,4]", "f32[4,4]",
+     "tr = f32[4,4] transpose(acc), dimensions={1,0}\n"
+     "next_acc = f32[4,4] add(ar, tr)"},
+    {"UnpairedPostTranspose", "f32[4,4]", "f32[4,4]",
+     "next_acc = f32[4,4] transpose(f32[4,4] add(ar, acc)), dimensions={1,0}"},
+    {"NonInverse3DTranspose", "f32[4,4,4]", "f32[4,4,4]",
+     "tr = f32[4,4,4] transpose(acc), dimensions={1,2,0}\n"
+     "next_acc = f32[4,4,4] transpose(f32[4,4,4] add(ar, tr)), "
+     "dimensions={1,2,0}"},
+    {"LossyFloatToIntConvert", "s32[4]", "f32[4]",
+     "next_acc = f32[4] convert(s32[4] add(ar, s32[4] convert(acc)))"},
+    {"NarrowingFloatConvert", "f32[4]", "bf16[4]",
+     "next_acc = bf16[4] convert(f32[4] add(ar, f32[4] convert(acc)))"},
+    {"DusUnrelatedBase", "f32[1,4]", "f32[4,4]",
+     "other = f32[4,4] get-tuple-element(param), index=3\n"
+     "ds = f32[1,4] dynamic-slice(acc, iter, z), dynamic_slice_sizes={1,4}\n"
+     "next_acc = f32[4,4] dynamic-update-slice(other, f32[1,4] add(ar, ds), "
+     "iter, z)",
+     ", f32[4,4]", "next_acc, other"},
+    {"DusTransposedBase", "f32[1,4]", "f32[4,4]",
+     "ds = f32[1,4] dynamic-slice(acc, iter, z), dynamic_slice_sizes={1,4}\n"
+     "tr = f32[4,4] transpose(acc), dimensions={1,0}\n"
+     "next_acc = f32[4,4] dynamic-update-slice(tr, f32[1,4] add(ar, ds), iter, "
+     "z)"},
+    {"DsTransposedBase", "f32[1,4]", "f32[4,4]",
+     "tr = f32[4,4] transpose(acc), dimensions={1,0}\n"
+     "ds = f32[1,4] dynamic-slice(tr, iter, z), dynamic_slice_sizes={1,4}\n"
+     "next_acc = f32[4,4] dynamic-update-slice(acc, f32[1,4] add(ar, ds), "
+     "iter, z)"},
+    {"DusAddAsBaseOperand", "f32[4,4]", "f32[4,4]",
+     "ds = f32[4,4] dynamic-slice(acc, z, z), dynamic_slice_sizes={4,4}\n"
+     "next_acc = f32[4,4] dynamic-update-slice(f32[4,4] add(ar, ds), in_v, z, "
+     "z)"},
+    {"DusMismatchedReshapeSliceDims", "f32[4]", "f32[4,4]",
+     "ds = f32[1,4] dynamic-slice(acc, iter, iter), dynamic_slice_sizes={1,4}\n"
+     "upd = f32[4,1] reshape(f32[4] add(ar, f32[4] reshape(ds)))\n"
+     "next_acc = f32[4,4] dynamic-update-slice(acc, upd, iter, iter)"},
+    {"DsExtraUserInRoot", "f32[1,4]", "f32[4,4]",
+     "ds = f32[1,4] dynamic-slice(acc, iter, z), dynamic_slice_sizes={1,4}\n"
+     "next_acc = f32[4,4] dynamic-update-slice(acc, f32[1,4] add(ar, ds), "
+     "iter, z)",
+     ", f32[1,4]", "next_acc, ds"},
+    {"DsReshapeExtraUserInRoot", "f32[4]", "f32[4,4]",
+     "ds = f32[1,4] dynamic-slice(acc, iter, z), dynamic_slice_sizes={1,4}\n"
+     "c0 = f32[4] reshape(ds)\nupd = f32[1,4] reshape(f32[4] add(ar, c0))\n"
+     "next_acc = f32[4,4] dynamic-update-slice(acc, upd, iter, z)",
+     ", f32[4]", "next_acc, c0"},
+    {"ReshapeTransposeNonInverse", "f32[2,3]", "f32[2,3]",
+     "t0 = f32[3,2] transpose(acc), dimensions={1,0}\n"
+     "t1 = f32[3,2] transpose(f32[2,3] add(ar, f32[2,3] reshape(t0))), "
+     "dimensions={1,0}\nnext_acc = f32[2,3] reshape(t1)"},
+    {"DuplicateRootOutput", "f32[4]", "f32[4]",
+     "next_acc = f32[4] add(ar, acc)", ", f32[4]", "next_acc, next_acc"},
+    {"PairedInverse3DTranspose", "f32[3,4,2]", "f32[2,3,4]",
+     "tr = f32[3,4,2] transpose(acc), dimensions={1,2,0}\n"
+     "next_acc = f32[2,3,4] transpose(f32[3,4,2] add(ar, tr)), "
+     "dimensions={2,0,1}",
+     "", "next_acc", true},
+    {"PairedReshape", "f32[3,2]", "f32[2,3]",
+     "next_acc = f32[2,3] reshape(f32[3,2] add(ar, f32[3,2] reshape(acc)))", "",
+     "next_acc", true},
+    {"DusPairedSqueezeReshape", "f32[4]", "f32[4,4]",
+     "ds = f32[1,4] dynamic-slice(acc, iter, z), dynamic_slice_sizes={1,4}\n"
+     "upd = f32[1,4] reshape(f32[4] add(ar, f32[4] reshape(ds)))\n"
+     "next_acc = f32[4,4] dynamic-update-slice(acc, upd, iter, z)",
+     "", "next_acc", true},
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    All, AccumulatorCarrySoundnessTest,
+    ::testing::ValuesIn(kAccumulatorCarryCases),
+    [](const ::testing::TestParamInfo<AccumulatorCarryCase>& info) {
+      return std::string(info.param.name);
+    });
+
 // This test checks the add((convert(all-reduce()), buffer) case
 // code motions when setup passes are enabled.
 TEST_F(WhileLoopAllReduceCodeMotionTest, AllReduceConvertAccumulateUse) {
