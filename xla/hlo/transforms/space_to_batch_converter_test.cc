@@ -24,6 +24,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/status/status_matchers.h"
+#include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -254,6 +255,95 @@ ENTRY computation {
 
   EXPECT_GT(previous_reshape->operand(0)->shape().dimensions(batch_dim), 4);
 }
+
+struct ShrinkCase {
+  absl::string_view name;
+  absl::string_view hlo;
+};
+
+class SpaceToBatchShrinkCaseTest
+    : public SpaceToBatchConverterTest,
+      public ::testing::WithParamInterface<ShrinkCase> {};
+
+TEST_P(SpaceToBatchShrinkCaseTest, ShrinkDoesNotTruncateInputActivations) {
+  const ShrinkCase& test_case = GetParam();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(test_case.hlo));
+  SpaceToBatchConverter converter(SpaceToBatchController{
+      /*enable_propagations_on_base_dilations=*/true,
+      /*enable_propagations_on_window_dilations=*/true,
+      /*enable_propagations_on_trivial_window_dilations=*/true,
+      /*disable_starting_on_small_chains=*/true,
+      /*limit_on_batch_size=*/8});
+  ASSERT_THAT(converter.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(RunFileCheck(module->ToString(), test_case.hlo),
+              IsOkAndHolds(true));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ShrinkCases, SpaceToBatchShrinkCaseTest,
+    ::testing::ValuesIn(std::vector<ShrinkCase>{
+        {"strided_valid_grows_instead_of_truncating_f32", R"hlo(
+HloModule module
+// CHECK-LABEL: ENTRY %computation
+// CHECK:         %[[COLLAPSED:.*]] = f32[4,1,40,8]{{.*}} reshape(
+// CHECK:         %[[GROWN:.*]] = f32[4,1,64,8]{{.*}} pad(%[[COLLAPSED]], {{.*}}), padding=0_0x0_0x0_24x0_0
+// CHECK:         %[[HALO_CAT:.*]] = f32[4,1,8,12,8]{{.*}} concatenate(
+// CHECK:         %[[HALO_DUP:.*]] = f32[4,8,12,8]{{.*}} reshape(%[[HALO_CAT]])
+// CHECK:         %[[CONV1:.*]] = f32[4,8,2,8]{{.*}} convolution(%[[HALO_DUP]], {{.*}}), window={size=1x5 stride=1x4}
+// CHECK:         %[[SLICE:.*]] = f32[4,1,8,8]{{.*}} slice({{.*}}), slice={[0:4], [0:1], [0:8], [0:8]}
+ENTRY computation {
+  p0 = f32[1,4,35,8] parameter(0)
+  w0 = f32[1,3,8,8] parameter(1)
+  w1 = f32[1,5,8,8] parameter(2)
+  conv0 = f32[1,4,35,8] convolution(p0, w0), window={size=1x3 pad=0_0x1_1},
+    dim_labels=b01f_01io->b01f
+  ROOT conv1 = f32[1,4,8,8] convolution(conv0, w1),
+    window={size=1x5 stride=1x4}, dim_labels=b01f_01io->b01f
+}
+)hlo"},
+        {"strided_3x3_valid_grows_instead_of_truncating_bf16", R"hlo(
+HloModule module
+// CHECK-LABEL: ENTRY %computation
+// CHECK:         %[[COLLAPSED:.*]] = bf16[4,1,40,8]{{.*}} reshape(
+// CHECK:         %[[GROWN:.*]] = bf16[4,1,48,8]{{.*}} pad(%[[COLLAPSED]], {{.*}}), padding=0_0x0_0x0_8x0_0
+// CHECK:         %[[HALO_CAT:.*]] = bf16[4,1,8,8,8]{{.*}} concatenate(
+// CHECK:         %[[HALO_DUP:.*]] = bf16[4,8,8,8]{{.*}} reshape(%[[HALO_CAT]])
+// CHECK:         %[[CONV1:.*]] = bf16[4,8,3,8]{{.*}} convolution(%[[HALO_DUP]], {{.*}}), window={size=3x3 stride=1x2 pad=1_1x0_0}
+// CHECK:         %[[SLICE:.*]] = bf16[4,1,16,8]{{.*}} slice({{.*}}), slice={[0:4], [0:1], [0:16], [0:8]}
+ENTRY computation {
+  p0 = bf16[1,4,33,8] parameter(0)
+  w0 = bf16[1,1,8,8] parameter(1)
+  w1 = bf16[3,3,8,8] parameter(2)
+  conv0 = bf16[1,4,33,8] convolution(p0, w0), window={size=1x1},
+    dim_labels=b01f_01io->b01f
+  ROOT conv1 = bf16[1,4,16,8] convolution(conv0, w1),
+    window={size=3x3 stride=1x2 pad=1_1x0_0}, dim_labels=b01f_01io->b01f
+}
+)hlo"},
+        {"safe_shrink_preserved_when_all_inputs_fit", R"hlo(
+HloModule module
+// CHECK-LABEL: ENTRY %computation
+// CHECK:         %[[COLLAPSED:.*]] = f32[4,1,40,8]{{.*}} reshape(
+// CHECK:         %[[SHRUNK:.*]] = f32[4,1,32,8]{{.*}} slice(%[[COLLAPSED]]), slice={[0:4], [0:1], [0:32], [0:8]}
+// CHECK:         %[[HALO_CAT:.*]] = f32[4,1,8,6,8]{{.*}} concatenate(
+// CHECK:         %[[HALO_DUP:.*]] = f32[4,8,6,8]{{.*}} reshape(%[[HALO_CAT]])
+// CHECK:         %[[CONV1:.*]] = f32[4,8,1,8]{{.*}} convolution(%[[HALO_DUP]], {{.*}}), window={size=1x3 stride=1x4}
+// CHECK:         %[[SLICE:.*]] = f32[4,1,8,8]{{.*}} slice({{.*}}), slice={[0:4], [0:1], [0:8], [0:8]}
+ENTRY computation {
+  p0 = f32[1,4,36,8] parameter(0)
+  w0 = f32[1,5,8,8] parameter(1)
+  w1 = f32[1,3,8,8] parameter(2)
+  conv0 = f32[1,4,32,8] convolution(p0, w0), window={size=1x5},
+    dim_labels=b01f_01io->b01f
+  ROOT conv1 = f32[1,4,8,8] convolution(conv0, w1),
+    window={size=1x3 stride=1x4 pad=0_0x0_1}, dim_labels=b01f_01io->b01f
+}
+)hlo"},
+    }),
+    [](const ::testing::TestParamInfo<ShrinkCase>& info) {
+      return std::string(info.param.name);
+    });
 
 TEST_F(SpaceToBatchConverterTest, BaseDilationEqualToLowPad) {
   const std::string hlo_string = R"(
