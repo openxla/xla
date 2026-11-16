@@ -2887,7 +2887,7 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
                         InferGpuTopology(module->config(), stream_exec, options,
                                          debug_opts, platform_id_));
 
-  BinaryMap dnn_compiled_graphs;
+  DnnCompiledGraphs dnn_compiled_graphs;
   ABSL_RETURN_IF_ERROR(RunCudnnCompilerPasses(module.get(), stream_exec,
                                               gpu_topology.gpu_target_config(),
                                               &dnn_compiled_graphs));
@@ -3096,7 +3096,8 @@ absl::StatusOr<std::unique_ptr<CompiledModule>> GpuCompiler::Export(
   }
 
   ABSL_ASSIGN_OR_RETURN(GpuExecutableProto proto, gpu_executable->ToProto());
-  return GpuAotCompilationResult::FromProto(std::move(proto));
+  return GpuAotCompilationResult::FromProto(std::move(proto),
+                                            GetCudnnGraphRecompiler());
 }
 
 absl::Status GpuCompiler::RunPreSchedulingPasses(
@@ -3398,7 +3399,8 @@ GpuCompiler::LoadAotCompilationResult(
       std::make_unique<riegeli::StringReader<>>(serialized_aot_result);
   ABSL_ASSIGN_OR_RETURN(bool is_split_proto, IsSplitProto(*reader));
   if (is_split_proto) {
-    return GpuAotCompilationResult::FromSerialized(std::move(reader));
+    return GpuAotCompilationResult::FromSerialized(std::move(reader),
+                                                   GetCudnnGraphRecompiler());
   }
 
   return InvalidArgument(

@@ -66,6 +66,11 @@ message GpuExecutableProto {
   // serialized to JSON. (Only applicable to cuDNN)
   map<string, bytes> dnn_compiled_graphs = 5;
 
+  // Minimal standalone HloModuleProto per entry in `dnn_compiled_graphs`,
+  // keyed by the same fingerprint, used to recompile graphs on a cuDNN
+  // version mismatch without relying on `hlo_module_with_config`.
+  map<string, xla.HloModuleProto> dnn_compiled_graphs_hlo = 18;
+
   // The target compute capability of the executable.
   stream_executor.GpuComputeCapabilityProto gpu_compute_capability = 6;
 

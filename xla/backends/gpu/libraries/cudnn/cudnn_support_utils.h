@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_LIBRARIES_CUDNN_CUDNN_SUPPORT_UTILS_H_
 #define XLA_BACKENDS_GPU_LIBRARIES_CUDNN_CUDNN_SUPPORT_UTILS_H_
 
+#include <cstdint>
 #include <string>
 #include <tuple>
 
@@ -23,6 +24,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -241,6 +243,16 @@ inline constexpr absl::string_view kCudnnBlockScaledDotCallTarget =
     "__cudnn$blockScaledDot";
 
 bool IsCustomCallToBlockScaledDot(const HloInstruction& hlo);
+
+struct SerializedCudnnGraph {
+  std::string serialized_graph;
+  int64_t workspace_size = 0;
+};
+
+// Finds the forward `score_mod` computation referenced through operand 3
+// (`GTE(fwd_custom_call, 1)`) of a backward fMHA custom call.
+absl::StatusOr<HloComputation*> FindFmhaFwdScoreModComputation(
+    const HloInstruction& bwd_custom_call);
 
 }  // namespace gpu
 }  // namespace xla

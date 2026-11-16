@@ -55,14 +55,14 @@ using ::testing::ElementsAre;
 // serialized cuDNN graph as JSON.
 absl::StatusOr<nlohmann::json> CompileAndGetCudnnGraph(
     se::StreamExecutor* executor, HloModule& module) {
-  BinaryMap compilation_results;
+  DnnCompiledGraphs compilation_results;
   CuDnnFusionCompiler compiler(executor, executor->GetDeviceDescription(),
                                compilation_results);
   ABSL_RETURN_IF_ERROR(compiler.Run(&module).status());
-  if (compilation_results.size() != 1) {
+  if (compilation_results.graphs.size() != 1) {
     return absl::InternalError("Expected exactly one compiled cuDNN graph.");
   }
-  const std::string& data = compilation_results.begin()->second;
+  const std::string& data = compilation_results.graphs.begin()->second;
   return nlohmann::json::from_ubjson(data.begin(), data.end());
 }
 
@@ -520,7 +520,7 @@ TEST_F(CudnnFusionCompilerConstTest, ReusesGraphsFromCache) {
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> first_module,
                        ParseAndReturnVerifiedModule(kHlo));
-  BinaryMap first_results;
+  DnnCompiledGraphs first_results;
   ASSERT_OK(CuDnnFusionCompiler(stream_executor(),
                                 stream_executor()->GetDeviceDescription(),
                                 first_results, &cache)
@@ -535,14 +535,14 @@ TEST_F(CudnnFusionCompilerConstTest, ReusesGraphsFromCache) {
       .mutable_debug_options()
       .set_xla_gpu_cudnn_deviceless_compilation_mode(
           DebugOptions::CUDNN_DEVICELESS_COMPILATION_DISABLED);
-  BinaryMap second_results;
+  DnnCompiledGraphs second_results;
   ASSERT_OK(CuDnnFusionCompiler(/*stream_exec=*/nullptr,
                                 stream_executor()->GetDeviceDescription(),
                                 second_results, &cache)
                 .Run(second_module.get())
                 .status());
 
-  EXPECT_EQ(first_results, second_results);
+  EXPECT_EQ(first_results.graphs, second_results.graphs);
   EXPECT_EQ(first_module->entry_computation()->ToString(),
             second_module->entry_computation()->ToString());
 }

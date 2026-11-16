@@ -38,6 +38,11 @@ TEST(DebugOptionsRuntimeFieldsTest, ListsFieldsThatChangeExecution) {
       DebugOptions::kXlaGpuDeviceExecutionWarnStuckTimeoutFieldNumber));
   // An empty value makes loading fail with the NaN checker in DUMP mode.
   EXPECT_TRUE(IsRuntimeDebugOptionsField(DebugOptions::kXlaDumpToFieldNumber));
+  // Read by cuDNN graph recompilation via RequireDeterminism.
+  EXPECT_TRUE(IsRuntimeDebugOptionsField(
+      DebugOptions::kXlaGpuDeterministicOpsFieldNumber));
+  EXPECT_TRUE(IsRuntimeDebugOptionsField(
+      DebugOptions::kXlaGpuExcludeNondeterministicOpsFieldNumber));
 }
 
 TEST(DebugOptionsRuntimeFieldsTest, OmitsCompileOnlyAndDiagnosticsFields) {

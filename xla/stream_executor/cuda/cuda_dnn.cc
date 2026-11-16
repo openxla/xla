@@ -4075,7 +4075,7 @@ void FixDimsForRaggedOffset(std::vector<int64_t>& dims, int max_reg_per_batch) {
 }
 
 absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionOperationGraph(
-    dnn::DnnSupport* dnn_support, const DeviceDescription& gpu_device_info,
+    const DeviceDescription& gpu_device_info,
     const dnn::MatmulTensorDescriptor& q_descriptor,
     const dnn::MatmulTensorDescriptor& k_descriptor,
     const dnn::MatmulTensorDescriptor& v_descriptor,
@@ -4087,7 +4087,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionOperationGraph(
     double scale, const bool use_dropout,
     const std::optional<double> dropout_rate, const dnn::FMHAMaskKind mask_type,
     const int sliding_window_length, const int max_seg_per_batch,
-    ScoreModFunc* score_mod) {
+    std::shared_ptr<ScoreModFunc> score_mod) {
   using cudnn_frontend::graph::Tensor_attributes;
 
 #if CUDNN_VERSION >= 90000
@@ -4317,13 +4317,6 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionOperationGraph(
     offset_tensor->set_uid(next_uid());
   }
   CudnnGraph cudnnGraph(std::move(graph));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Prepare(dnn_support, gpu_device_info,
-                         EngineOptions{/*require_determinism=*/false,
-                                       /*allow_tf32=*/true,
-                                       /*require_command_buffer=*/false}));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Build(dnn_support, gpu_device_info, /*plan_id=*/std::nullopt));
 
   VLOG(4) << "\b flash attention operation graph: " << cudnnGraph.Graph();
   return cudnnGraph;
@@ -4334,7 +4327,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionOperationGraph(
 }
 
 absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionF8OperationGraph(
-    dnn::DnnSupport* dnn_support, const DeviceDescription& gpu_device_info,
+    const DeviceDescription& gpu_device_info,
     const dnn::MatmulTensorDescriptor& q_descriptor,
     const dnn::MatmulTensorDescriptor& k_descriptor,
     const dnn::MatmulTensorDescriptor& v_descriptor,
@@ -4453,15 +4446,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionF8OperationGraph(
         .set_uid(next_uid());
   }
   CudnnGraph cudnnGraph(std::move(graph));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Prepare(dnn_support, gpu_device_info,
-                         EngineOptions{/*require_determinism=*/false,
-                                       /*allow_tf32=*/true,
-                                       /*require_command_buffer=*/false}));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Build(dnn_support, gpu_device_info, /*plan_id=*/std::nullopt));
 
-  VLOG(4) << "\b workspace size:" << cudnnGraph.Graph().get_workspace_size();
   VLOG(4) << "\b flash attention operation graph: " << cudnnGraph.Graph();
 
   return cudnnGraph;
@@ -4472,7 +4457,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionF8OperationGraph(
 }
 
 absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardF8OperationGraph(
-    dnn::DnnSupport* dnn_support, const DeviceDescription& gpu_device_info,
+    const DeviceDescription& gpu_device_info,
     const dnn::MatmulTensorDescriptor& q_desc,
     const dnn::MatmulTensorDescriptor& k_desc,
     const dnn::MatmulTensorDescriptor& p_desc,
@@ -4647,15 +4632,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardF8OperationGraph(
       .set_uid(next_uid());
 
   CudnnGraph cudnnGraph(std::move(graph));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Prepare(dnn_support, gpu_device_info,
-                         EngineOptions{/*require_determinism=*/false,
-                                       /*allow_tf32=*/true,
-                                       /*require_command_buffer=*/false}));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Build(dnn_support, gpu_device_info, /*plan_id=*/std::nullopt));
 
-  VLOG(4) << "\b workspace size:" << cudnnGraph.Graph().get_workspace_size();
   VLOG(4) << "\b flash attention f8 operation backward graph: "
           << cudnnGraph.Graph();
 
@@ -4667,7 +4644,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardF8OperationGraph(
 }
 
 absl::StatusOr<CudnnGraph> GetCudnnBlockScaledDotOperationGraph(
-    dnn::DnnSupport* dnn_support, const DeviceDescription& gpu_device_info,
+    const DeviceDescription& gpu_device_info,
     const dnn::TensorDescriptor& lhs_data,
     const dnn::TensorDescriptor& lhs_scale,
     const dnn::TensorDescriptor& rhs_data,
@@ -4758,15 +4735,7 @@ absl::StatusOr<CudnnGraph> GetCudnnBlockScaledDotOperationGraph(
   }
 
   CudnnGraph cudnnGraph(std::move(graph));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Prepare(dnn_support, gpu_device_info,
-                         EngineOptions{/*require_determinism=*/false,
-                                       /*allow_tf32=*/true,
-                                       /*require_command_buffer=*/false}));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Build(dnn_support, gpu_device_info, /*plan_id=*/std::nullopt));
 
-  VLOG(4) << "\b workspace size:" << cudnnGraph.Graph().get_workspace_size();
   VLOG(4) << "\b block scaled dot graph: " << cudnnGraph.Graph();
 
   return cudnnGraph;
@@ -4777,7 +4746,7 @@ absl::StatusOr<CudnnGraph> GetCudnnBlockScaledDotOperationGraph(
 }
 
 absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardOperationGraph(
-    dnn::DnnSupport* dnn_support, const DeviceDescription& gpu_device_info,
+    const DeviceDescription& gpu_device_info,
     const dnn::MatmulTensorDescriptor& q_desc,
     const dnn::MatmulTensorDescriptor& k_desc,
     const dnn::MatmulTensorDescriptor& p_desc,
@@ -4790,7 +4759,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardOperationGraph(
     std::optional<double> dropout_rate, std::optional<int64_t> seed,
     double scale, bool use_dropout, bool use_bias, dnn::FMHAMaskKind mask_type,
     bool force_deterministic, const int sliding_window_length,
-    const int max_seg_per_batch, ScoreModFunc* score_mod) {
+    const int max_seg_per_batch, std::shared_ptr<ScoreModFunc> score_mod) {
 #if CUDNN_VERSION >= 90000
   VLOG(4) << "\n q: " << q_desc.ToString() << "\n k: " << k_desc.ToString()
           << "\n p: " << p_desc.ToString() << "\n v: " << v_desc.ToString()
@@ -5069,13 +5038,6 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardOperationGraph(
   }
 
   CudnnGraph cudnnGraph(std::move(graph));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Prepare(dnn_support, gpu_device_info,
-                         EngineOptions{force_deterministic,
-                                       /*allow_tf32=*/true,
-                                       /*require_command_buffer=*/false}));
-  ABSL_RETURN_IF_ERROR(
-      cudnnGraph.Build(dnn_support, gpu_device_info, /*plan_id=*/std::nullopt));
 
   VLOG(4) << "\b flash attention operation backward graph: "
           << cudnnGraph.Graph();
@@ -7074,6 +7036,19 @@ absl::Status CudnnGraph::Prepare(dnn::DnnSupport* dnn_support,
       // CUDNN_GENERIC_MEMBOUND_FUSION_TENSOR_IR_ENGINE (eng3) does not.
       graph_.deselect_numeric_notes(
           {cudnn_frontend::NumericalNote_t::TENSOR_CORE});
+    }
+    if (engine_options.max_workspace_size.has_value()) {
+      // No execution plans are built yet during Prepare(), so
+      // get_autotune_workspace_size() returns the frontend subtree workspace.
+      const int64_t fe_ws = graph_.get_autotune_workspace_size();
+      if (*engine_options.max_workspace_size < fe_ws) {
+        return absl::FailedPreconditionError(
+            absl::StrCat("cuDNN graph requires at least ", fe_ws,
+                         " bytes of frontend workspace, exceeding limit of ",
+                         *engine_options.max_workspace_size, " bytes."));
+      }
+      graph_.deselect_workspace_greater_than(
+          *engine_options.max_workspace_size - fe_ws);
     }
     return absl::OkStatus();
   };

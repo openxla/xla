@@ -509,7 +509,7 @@ TEST_F(CudnnFusionCompilerDevicelessTest,
 
   ASSERT_OK_AND_ASSIGN(GpuTargetConfig target_config,
                        DevicelessTargetConfig(GpuModel::H100_SXM));
-  BinaryMap dnn_compiled_graphs;
+  DnnCompiledGraphs dnn_compiled_graphs;
   CuDnnFusionCompiler compiler(/*stream_exec=*/nullptr,
                                target_config.device_description,
                                dnn_compiled_graphs);
@@ -535,7 +535,7 @@ TEST_F(CudnnFusionCompilerDevicelessTest,
 
   ASSERT_OK_AND_ASSIGN(GpuTargetConfig target_config,
                        DevicelessTargetConfig(GpuModel::H100_SXM));
-  BinaryMap dnn_compiled_graphs;
+  DnnCompiledGraphs dnn_compiled_graphs;
   CuDnnFusionCompiler compiler(/*stream_exec=*/nullptr,
                                target_config.device_description,
                                dnn_compiled_graphs);
@@ -572,7 +572,7 @@ TEST_F(CudnnFusionCompilerDevicelessTest,
                        DevicelessTargetConfig(GpuModel::H100_SXM));
   target_config.device_description.set_dnn_version(
       se::SemanticVersion(9, 7, 0));
-  BinaryMap dnn_compiled_graphs;
+  DnnCompiledGraphs dnn_compiled_graphs;
   CuDnnFusionCompiler compiler(/*stream_exec=*/nullptr,
                                target_config.device_description,
                                dnn_compiled_graphs);
