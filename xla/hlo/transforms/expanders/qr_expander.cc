@@ -483,6 +483,9 @@ absl::StatusOr<XlaOp> QrExpander::ProductOfElementaryHouseholderReflectors(
   for (int i = 0; i < num_batch_dims; ++i) {
     batch_dims[i] = ShapeUtil::GetDimension(a_shape, i);
   }
+  std::vector<int64_t> tau_broadcast_dims(num_batch_dims + 1);
+  absl::c_iota(tau_broadcast_dims, 0);
+  tau_broadcast_dims.back() = num_batch_dims + 1;
 
   auto q = Broadcast(IdentityMatrix(builder, type, m, n), batch_dims);
   for (int64_t i = RoundDownTo(p - 1, block_size); i >= 0; i -= block_size) {
@@ -496,6 +499,13 @@ absl::StatusOr<XlaOp> QrExpander::ProductOfElementaryHouseholderReflectors(
     // Compute the I + Y @ T @ Y^t block representation of a product of
     // Householder matrices.
     auto taus_block = SliceInMinorDims(taus, {i}, {i + k});
+
+    // Zero columns where tau is zero so unused entries in `y` cannot overflow
+    // or propagate Inf/NaN.
+    XlaOp tau_is_zero = BroadcastInDim(Eq(taus_block, ZerosLike(taus_block)),
+                                       ConcatVectors(batch_dims, {m - i, k}),
+                                       tau_broadcast_dims);
+    y = Select(tau_is_zero, ZerosLike(y), y);
 
     ABSL_ASSIGN_OR_RETURN(
         auto t, CompactWYRepresentation(type, batch_dims, y, taus_block, m - i,
