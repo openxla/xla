@@ -133,6 +133,12 @@ int main(int argc, char* argv[]) {
                 "The number of partitions."),
       tsl::Flag("num_replicas", &options.num_replicas,
                 "The number of replicas."),
+      tsl::Flag("num_devices_per_host",
+                &options.gpu_options.num_devices_per_host,
+                "The number of GPUs on each host, for GPU compilation without "
+                "an attached device. Decides which collectives count as "
+                "local to a host. 0 (default) assumes all partitions and "
+                "replicas are on one host."),
       tsl::Flag(
           "target_platform_version",
           &options.gpu_options.target_platform_version,

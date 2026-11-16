@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/tools/xla_compile_lib.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -98,11 +99,27 @@ static absl::StatusOr<stream_executor::StreamExecutor*> GetStreamExecutor(
   return executor_or;
 }
 
+DevicelessGpuTopologySizes GetDevicelessGpuTopologySizes(
+    int32_t num_partitions, int32_t num_replicas, int32_t devices_per_host) {
+  num_partitions = std::max(num_partitions, 1);
+  num_replicas = std::max(num_replicas, 1);
+  if (devices_per_host <= 0) {
+    return {/*num_hosts_per_partition=*/1,
+            /*num_devices_per_host=*/num_partitions * num_replicas};
+  }
+  // Matches InferGpuTopology: replica_count is the number of devices per
+  // partition.
+  return {
+      /*num_hosts_per_partition=*/CeilOfRatio(num_replicas, devices_per_host),
+      /*num_devices_per_host=*/devices_per_host};
+}
+
 static absl::StatusOr<std::string> CompileGpuExecutable(
     std::unique_ptr<HloModule> hlo_module,
     std::optional<Compiler::GpuTargetConfig> target_config,
     CompilationResult& result, int32_t num_partitions, int32_t num_replicas,
-    absl::string_view target_platform_version, bool use_attached_device) {
+    absl::string_view target_platform_version, bool use_attached_device,
+    int32_t devices_per_host) {
   ABSL_ASSIGN_OR_RETURN(std::string platform_name,
                         xla::PlatformUtil::CanonicalPlatformName("gpu"));
   platform_name = absl::AsciiStrToUpper(platform_name);
@@ -131,6 +148,11 @@ static absl::StatusOr<std::string> CompileGpuExecutable(
   if (aot) {
     AotCompilationOptions aot_options(platform_id);
     std::optional<GpuTopology> topology;
+    // Without an attached device the topology is the only source of the device
+    // count, and it decides which collectives count as local to a host.
+    const auto [num_hosts_per_partition, num_devices_per_host] =
+        GetDevicelessGpuTopologySizes(num_partitions, num_replicas,
+                                      devices_per_host);
 
     // TODO(aliia): remove target_config from the arguments of xla_compile_lib
     // altogether and use the GetGpuTopologyForPlatform constructor by
@@ -139,14 +161,14 @@ static absl::StatusOr<std::string> CompileGpuExecutable(
       ABSL_ASSIGN_OR_RETURN(topology,
                             GetGpuTopologyForPlatform(
                                 target_platform_version, num_partitions,
-                                /*num_hosts_per_partition=*/1, num_replicas));
+                                num_hosts_per_partition, num_devices_per_host));
       aot_options.set_gpu_topology(*topology);
 
     } else if (target_config.has_value()) {
       topology = GpuTopology(
           /*platform_version=*/"", /*num_partitions=*/num_partitions,
-          /*num_hosts_per_partition=*/1,
-          /*num_devices_per_host=*/num_replicas, *target_config);
+          num_hosts_per_partition,
+          /*num_devices_per_host=*/num_devices_per_host, *target_config);
       aot_options.set_gpu_topology(*topology);
     }
 
@@ -246,7 +268,8 @@ absl::StatusOr<std::string> CompileExecutable(
     std::optional<Compiler::CpuTargetConfig> cpu_target_config,
     int32_t num_partitions, int32_t num_replicas, CompilationResult& result,
     absl::string_view target_platform_version, bool use_attached_device,
-    const CpuSanitizerOptions& cpu_sanitizer_options) {
+    const CpuSanitizerOptions& cpu_sanitizer_options,
+    int32_t devices_per_host) {
   if (backend == BackendType::kCpu) {
     if (num_replicas > 1) {
       hlo_module->mutable_config().set_replica_count(num_replicas);
@@ -262,10 +285,10 @@ absl::StatusOr<std::string> CompileExecutable(
                                    std::move(target_options), &result,
                                    cpu_sanitizer_options);
   }
-  return CompileGpuExecutable(std::move(hlo_module),
-                              std::move(gpu_target_config), result,
-                              num_partitions, num_replicas,
-                              target_platform_version, use_attached_device);
+  return CompileGpuExecutable(
+      std::move(hlo_module), std::move(gpu_target_config), result,
+      num_partitions, num_replicas, target_platform_version,
+      use_attached_device, devices_per_host);
 }
 
 absl::Status WriteResultFile(const absl::string_view result_output_file,
@@ -629,7 +652,8 @@ absl::Status XlaCompileMain(const XlaCompileOptions& options) {
       num_partitions, num_replicas, compilation_result,
       options.gpu_options.target_platform_version,
       options.gpu_options.use_attached_device,
-      options.cpu_options.sanitizer_options);
+      options.cpu_options.sanitizer_options,
+      options.gpu_options.num_devices_per_host);
   *compilation_result.mutable_status() = tsl::StatusToProto(result.status());
   if (!result.ok()) {
     return result.status();
