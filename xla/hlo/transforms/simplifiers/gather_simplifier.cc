@@ -37,12 +37,14 @@ absl::StatusOr<HloInstruction*> GatherSimplifier::ExpandInstruction(
     HloInstruction* inst) {
   auto* gather = DynCast<HloGatherInstruction>(inst);
 
-  // If any slice size is 0, we can just return a constant zero.
+  // If any slice size is 0, we can just return a constant zero (or NaN for
+  // floating point types without a zero representation).
   if (absl::c_linear_search(gather->gather_slice_sizes(), 0)) {
-    auto* zero = gather->AddInstruction(HloInstruction::CreateConstant(
-        LiteralUtil::Zero(gather->shape().element_type())));
+    HloInstruction* constant =
+        gather->AddInstruction(HloInstruction::CreateConstant(
+            LiteralUtil::ZeroOrNan(gather->shape().element_type())));
     return gather->AddInstruction(
-        HloInstruction::CreateBroadcast(gather->shape(), zero, {}));
+        HloInstruction::CreateBroadcast(gather->shape(), constant, {}));
   }
 
   const auto& dims = gather->gather_dimension_numbers();

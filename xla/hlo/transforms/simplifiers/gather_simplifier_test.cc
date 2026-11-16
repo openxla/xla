@@ -200,5 +200,27 @@ TEST_F(GatherSimplifierTest, ZeroSizeSlice) {
   )");
 }
 
+TEST_F(GatherSimplifierTest, ZeroSizeSliceF8E8M0FnuEmitsNan) {
+  constexpr absl::string_view kModuleStr = R"hlo(
+    HloModule gather_simplifier
+
+    ENTRY kernel_entry {
+      operand = f8e8m0fnu[0,2] parameter(0)
+      indices = s32[3] parameter(1)
+
+      ROOT gather = f8e8m0fnu[3,2] gather(operand, indices),
+          offset_dims={1},
+          collapsed_slice_dims={0},
+          start_index_map={0},
+          index_vector_dim=1,
+          slice_sizes={0,2}
+    })hlo";
+
+  RunAndFilecheckHloRewrite(kModuleStr, GatherSimplifier(), R"(
+      CHECK: %[[NAN:.*]] = f8e8m0fnu[] constant(nan)
+      CHECK: ROOT {{.*}} = f8e8m0fnu[3,2]{1,0} broadcast(%[[NAN]]), dimensions={}
+  )");
+}
+
 }  // namespace
 }  // namespace xla

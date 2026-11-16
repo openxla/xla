@@ -819,7 +819,7 @@ HloInstruction* BroadcastZeros(HloComputation* computation,
                                const Shape& broadcast_shape) {
   HloInstruction* zero =
       computation->AddInstruction(HloInstruction::CreateConstant(
-          LiteralUtil::Zero(broadcast_shape.element_type())));
+          LiteralUtil::ZeroOrNan(broadcast_shape.element_type())));
   return MakeBroadcastHlo(zero, /*broadcast_dimensions=*/{}, broadcast_shape);
 }
 

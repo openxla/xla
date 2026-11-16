@@ -4072,6 +4072,105 @@ ENTRY ZeroSizedReduceWindow {
                                   m::Broadcast(m::Constant()))));
 }
 
+TEST_F(AlgebraicSimplifierTest, ZeroSizedDotF8E8M0FnuAndZerolessFloat) {
+  struct TestCase {
+    absl::string_view name;
+    absl::string_view hlo;
+    PrimitiveType element_type;
+    bool expect_nan;
+  };
+  static constexpr TestCase kCases[] = {
+      {"f8e8m0fnu_empty_contracting_2d",
+       "HloModule m\nENTRY main {\n  lhs = f8e8m0fnu[2,0] parameter(0)\n"
+       "  rhs = f8e8m0fnu[0,3] parameter(1)\n  ROOT dot = f8e8m0fnu[2,3] "
+       "dot(lhs, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}\n}",
+       F8E8M0FNU, true},
+      {"f32_to_f8e8m0fnu_empty_contracting_scalar",
+       "HloModule m\nENTRY main {\n  lhs = f32[0] parameter(0)\n"
+       "  rhs = f32[0] parameter(1)\n  ROOT dot = f8e8m0fnu[] dot(lhs, rhs), "
+       "lhs_contracting_dims={0}, rhs_contracting_dims={0}\n}",
+       F8E8M0FNU, true},
+      {"f8e8m0fnu_empty_output_dim",
+       "HloModule m\nENTRY main {\n  lhs = f8e8m0fnu[0,4] parameter(0)\n"
+       "  rhs = f8e8m0fnu[4,2] parameter(1)\n  ROOT dot = f8e8m0fnu[0,2] "
+       "dot(lhs, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}\n}",
+       F8E8M0FNU, true},
+      {"f8e4m3fn_empty_contracting_zero_preserved",
+       "HloModule m\nENTRY main {\n  lhs = f8e4m3fn[2,0] parameter(0)\n"
+       "  rhs = f8e4m3fn[0,2] parameter(1)\n  ROOT dot = f8e4m3fn[2,2] "
+       "dot(lhs, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}\n}",
+       F8E4M3FN, false},
+      {"c64_empty_contracting_zero_preserved",
+       "HloModule m\nENTRY main {\n  lhs = c64[2,0] parameter(0)\n"
+       "  rhs = c64[0,2] parameter(1)\n  ROOT dot = c64[2,2] dot(lhs, rhs), "
+       "lhs_contracting_dims={1}, rhs_contracting_dims={0}\n}",
+       C64, false},
+      {"s32_empty_contracting_zero_preserved",
+       "HloModule m\nENTRY main {\n  lhs = s32[2,0] parameter(0)\n"
+       "  rhs = s32[0,2] parameter(1)\n  ROOT dot = s32[2,2] dot(lhs, rhs), "
+       "lhs_contracting_dims={1}, rhs_contracting_dims={0}\n}",
+       S32, false},
+  };
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(tc.hlo));
+    AlgebraicSimplifier simplifier(default_options_);
+    ASSERT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(true));
+    const HloInstruction* constant = nullptr;
+    ASSERT_THAT(module->entry_computation()->root_instruction(),
+                GmockMatch(m::Broadcast(m::Constant(&constant))));
+    if (tc.expect_nan) {
+      ASSERT_OK_AND_ASSIGN(Literal expected_nan,
+                           LiteralUtil::NanValue(tc.element_type));
+      EXPECT_EQ(constant->literal().ToStringWithoutShape(),
+                expected_nan.ToStringWithoutShape());
+      EXPECT_EQ(constant->literal().ToStringWithoutShape(), "nan");
+    } else {
+      EXPECT_EQ(constant->literal(), LiteralUtil::Zero(tc.element_type));
+    }
+  }
+}
+
+TEST_F(AlgebraicSimplifierTest, MultiplyConvertPredF8E8M0FnuEmitsNan) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+    ENTRY main {
+      p = pred[2] parameter(0)
+      c = f8e8m0fnu[2] convert(p)
+      x = f8e8m0fnu[2] parameter(1)
+      ROOT mul = f8e8m0fnu[2] multiply(c, x)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  ASSERT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(true));
+  const HloInstruction* constant = nullptr;
+  ASSERT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Select(m::Parameter(0), m::Parameter(1),
+                                   m::Broadcast(m::Constant(&constant)))));
+  EXPECT_EQ(constant->literal().ToStringWithoutShape(), "nan");
+}
+
+TEST_F(AlgebraicSimplifierTest, ImagNonComplexF8E8M0FnuEmitsNan) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+    ENTRY main {
+      x = f8e8m0fnu[2] parameter(0)
+      ROOT im = f8e8m0fnu[2] imag(x)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  ASSERT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(true));
+  const HloInstruction* constant = nullptr;
+  ASSERT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Broadcast(m::Constant(&constant))));
+  EXPECT_EQ(constant->literal().ToStringWithoutShape(), "nan");
+}
+
 TEST_F(AlgebraicSimplifierTest, NopMax) {
   constexpr absl::string_view hlo_string = R"(
 HloModule test
