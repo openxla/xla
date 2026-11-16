@@ -3956,6 +3956,8 @@ xla_test(
         "//xla:literal",
         "//xla:literal_util",
         "//xla:reference_util",
+        "//xla:types",
+        "//xla/hlo/evaluator:hlo_evaluator",
         "//xla/hlo/transforms/expanders:triangular_solve_expander",
         "//xla/tsl/platform:test",
         "@com_google_googletest//:gtest",
