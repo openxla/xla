@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <optional>
 
 #include "absl/algorithm/container.h"
 #include "absl/log/log.h"
@@ -440,6 +441,8 @@ FusionDecision CpuInstructionFusion::ShouldFuse(HloInstruction* consumer,
   }
 
   if (CanBeOutputFused(producer, consumer)) {
+    RETURN_IF_NOT_FUSIBLE(InstructionFusion::ShouldFuseInPlaceOp(
+        producer, consumer, alias_info_, std::nullopt));
     VLOG(2) << "Fusion OK: Can create output fusion.";
     return FusionDecision::Allow();
   }

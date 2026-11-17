@@ -1579,5 +1579,31 @@ TEST_F(InstructionFusionTest, LoopFusionOperandBudgetRejectsMalformedValue) {
               absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST_F(InstructionFusionTest,
+       OutputFusionGuardsDisjointReadWriteSharedInPlaceOperand) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule test_module
+  ENTRY main {
+    p0 = f32[8,8]{1,0} parameter(0)
+    vec = f32[8]{0} parameter(1)
+    bias = f32[8]{0} parameter(2)
+    upd = f32[1,8]{1,0} parameter(3)
+    z = s32[] constant(0)
+    dus = f32[8,8]{1,0} dynamic-update-slice(p0, upd, z, z),
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+    dot = f32[8]{0} dot(p0, vec),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    sum = f32[8]{0} add(dot, bias),
+        frontend_attributes={xla_disjoint_read_write_regions="true"}
+    ROOT out = (f32[8,8]{1,0}, f32[8]{0}) tuple(dus, sum)
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       CpuInstructionFusion(&alias_info_).Run(module.get()));
+  EXPECT_FALSE(changed) << module->ToString();
+  EXPECT_NE(FindInstruction(module.get(), "dot"), nullptr);
+}
+
 }  // namespace
 }  // namespace xla::cpu

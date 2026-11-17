@@ -43,6 +43,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/types/span.h"
 #include "xla/debug_options_flags.h"
+#include "xla/frontend_attributes.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_operand_index.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
@@ -1229,15 +1230,189 @@ const HloInstruction* StripBitcasts(const HloInstruction* hlo,
   return hlo;
 }
 
+bool HasDisjointReadWriteAttr(const HloInstruction* instruction) {
+  if (frontend::HasDisjointReadWriteRegionsAttr(instruction)) {
+    return true;
+  }
+  if (instruction->IsAsynchronous()) {
+    const HloInstruction* wrapped = instruction->async_wrapped_instruction();
+    return wrapped != nullptr &&
+           frontend::HasDisjointReadWriteRegionsAttr(wrapped);
+  }
+  return false;
+}
+
+bool IsBufferAliasingWrapper(const HloInstruction* instruction,
+                             const AliasInfo* alias_info) {
+  if (instruction->operand_count() != 1) {
+    return false;
+  }
+  if (instruction->opcode() == HloOpcode::kBitcast ||
+      alias_info->IsNoOpForAliasAnalysis(instruction)) {
+    return true;
+  }
+  if (instruction->opcode() == HloOpcode::kReshape) {
+    const Shape& input_shape = instruction->operand(0)->shape();
+    const Shape& output_shape = instruction->shape();
+    if (!input_shape.IsArray() || !output_shape.IsArray()) {
+      return false;
+    }
+    if (!input_shape.has_layout() || !output_shape.has_layout()) {
+      return true;
+    }
+    return ShapeUtil::ReshapeIsBitcast(input_shape, output_shape);
+  }
+  return false;
+}
+
+const HloInstruction* StripBufferAliasingWrappers(
+    const HloInstruction* hlo, const AliasInfo* alias_info,
+    const ShapeIndex& index = {}) {
+  for (int64_t i : index) {
+    if (hlo->opcode() != HloOpcode::kTuple) {
+      return nullptr;
+    }
+    hlo = hlo->operand(i);
+  }
+  while (IsBufferAliasingWrapper(hlo, alias_info)) {
+    hlo = hlo->operand(0);
+  }
+  return hlo;
+}
+
 bool SharesArrayBuffer(const HloInstruction* op,
-                       const HloInstruction* target_base) {
-  op = StripBitcasts(op);
+                       const HloInstruction* target_base,
+                       const AliasInfo* alias_info) {
+  op = StripBufferAliasingWrappers(op, alias_info);
   return op == target_base ||
          (op->opcode() == HloOpcode::kTuple &&
-          absl::c_any_of(op->operands(),
-                         [target_base](const HloInstruction* operand) {
-                           return SharesArrayBuffer(operand, target_base);
-                         }));
+          absl::c_any_of(op->operands(), [target_base, alias_info](
+                                             const HloInstruction* elem) {
+            return SharesArrayBuffer(elem, target_base, alias_info);
+          }));
+}
+
+bool UpdatesOperandInPlace(const HloInstruction* user,
+                           const HloInstruction* operand,
+                           const AliasInfo* alias_info) {
+  if (user->opcode() == HloOpcode::kAsyncStart &&
+      user->output_operand_aliasing().empty()) {
+    const HloInstruction* wrapped = user->async_wrapped_instruction();
+    if (wrapped == nullptr) {
+      return false;
+    }
+    for (const auto& [operand_index, output_index] :
+         alias_info->GetInPlaceInputOutputPairs(wrapped)) {
+      if (operand_index.operand_number >= wrapped->operand_count()) {
+        continue;
+      }
+      const HloInstruction* wrapped_operand = StripBufferAliasingWrappers(
+          wrapped->operand(operand_index.operand_number), alias_info);
+      if (wrapped_operand->opcode() == HloOpcode::kParameter) {
+        const int64_t param_number = wrapped_operand->parameter_number();
+        if (param_number < user->operand_count() &&
+            user->operand(param_number) == operand) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  for (const auto& [operand_index, output_index] :
+       alias_info->GetInPlaceInputOutputPairs(user)) {
+    if (operand_index.operand_number < user->operand_count() &&
+        user->operand(operand_index.operand_number) == operand) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsDusInPlaceConsumer(const HloInstruction* consumer,
+                          const HloInstruction* operand,
+                          const AliasInfo* alias_info) {
+  if (consumer->opcode() == HloOpcode::kDynamicUpdateSlice) {
+    return true;
+  }
+  if (consumer->opcode() != HloOpcode::kFusion) {
+    return false;
+  }
+  bool matched = false;
+  for (const auto& [operand_index, output_index] :
+       alias_info->GetInPlaceInputOutputPairs(consumer)) {
+    if (operand_index.operand_number >= consumer->operand_count() ||
+        consumer->operand(operand_index.operand_number) != operand) {
+      continue;
+    }
+    matched = true;
+    const HloInstruction* root =
+        FollowTupleIndirection(consumer->fused_expression_root(), output_index)
+            .first;
+    const HloInstruction* stripped =
+        StripBufferAliasingWrappers(root, alias_info);
+    if (stripped == nullptr ||
+        stripped->opcode() != HloOpcode::kDynamicUpdateSlice) {
+      return false;
+    }
+  }
+  return matched;
+}
+
+bool HasDisjointInPlaceUser(const HloInstruction* operand,
+                            const HloInstruction* producer,
+                            const HloInstruction* consumer,
+                            const AliasInfo* alias_info) {
+  const HloInstruction* base = StripBufferAliasingWrappers(operand, alias_info);
+  absl::flat_hash_set<const HloInstruction*> visited = {base};
+  std::vector<const HloInstruction*> worklist = {base};
+  while (!worklist.empty()) {
+    const HloInstruction* current = worklist.back();
+    worklist.pop_back();
+    for (const HloInstruction* user : current->users()) {
+      if (user == producer) {
+        continue;
+      }
+      if (user == consumer) {
+        const bool direct_shared_operand =
+            producer == current ||
+            absl::c_linear_search(producer->operands(), current);
+        if (direct_shared_operand &&
+            IsDusInPlaceConsumer(consumer, current, alias_info)) {
+          continue;
+        }
+      }
+      if (HasDisjointReadWriteAttr(user) &&
+          UpdatesOperandInPlace(user, current, alias_info)) {
+        return true;
+      }
+      if (IsBufferAliasingWrapper(user, alias_info) &&
+          visited.insert(user).second) {
+        worklist.push_back(user);
+      }
+    }
+  }
+  return false;
+}
+
+// Fusing inherits consumer frontend_attributes; do not stamp disjoint read and
+// write semantics onto an unannotated in place producer or shared in place
+// input.
+FusionDecision CheckDisjointReadWriteRegions(const HloInstruction* producer,
+                                             const HloInstruction* consumer,
+                                             const AliasInfo* alias_info) {
+  if (!frontend::HasDisjointReadWriteRegionsAttr(consumer) ||
+      frontend::HasDisjointReadWriteRegionsAttr(producer)) {
+    return FusionDecision::Allow();
+  }
+  if (!alias_info->GetInPlaceInputOutputPairs(producer).empty()) {
+    return FusionDecision::Forbid("disjoint read/write attribute mismatch");
+  }
+  for (const HloInstruction* operand : producer->operands()) {
+    if (HasDisjointInPlaceUser(operand, producer, consumer, alias_info)) {
+      return FusionDecision::Forbid("disjoint read/write attribute mismatch");
+    }
+  }
+  return FusionDecision::Allow();
 }
 
 }  // namespace
@@ -1246,6 +1421,8 @@ bool SharesArrayBuffer(const HloInstruction* op,
     const HloInstruction* producer, const HloInstruction* consumer,
     const AliasInfo* alias_info,
     std::optional<const InPlaceFusionOptions> in_place_fusion_options) {
+  RETURN_IF_NOT_FUSIBLE(
+      CheckDisjointReadWriteRegions(producer, consumer, alias_info));
   // Don't fuse if the producer is a non-elementwise op that has the same
   // operand as an in-place operand of the consumer. The consumer will modify
   // the buffer in-place, which will cause producer's operand to change if we
@@ -1259,25 +1436,26 @@ bool SharesArrayBuffer(const HloInstruction* op,
             << pair.first.operand_index.ToString() << " "
             << pair.second.ToString();
     const HloInstruction* in_place_operand = consumer->operand(operand_number);
-    const HloInstruction* in_place_base =
-        StripBitcasts(in_place_operand, pair.first.operand_index);
+    const HloInstruction* in_place_base = StripBufferAliasingWrappers(
+        in_place_operand, alias_info, pair.first.operand_index);
     // Check if the consumer also has an additional operand that has the same
     // value as the in-place buffer. If so, it's unsafe to fuse.
     for (int i = 0; i < consumer->operand_count(); ++i) {
       if (i != operand_number &&
           (in_place_operand == consumer->operand(i) ||
            (in_place_base != nullptr &&
-            SharesArrayBuffer(consumer->operand(i), in_place_base)))) {
+            SharesArrayBuffer(consumer->operand(i), in_place_base,
+                              alias_info)))) {
         return FusionDecision::Forbid(
             "The consumer is an in-place operation that has an additional "
             "operand that has the same value as the in-place buffer");
       }
     }
     if (in_place_base != nullptr && producer != in_place_operand &&
-        (SharesArrayBuffer(producer, in_place_base) ||
+        (SharesArrayBuffer(producer, in_place_base, alias_info) ||
          absl::c_any_of(producer->operands(), [&](const HloInstruction* op) {
            return op != in_place_operand &&
-                  SharesArrayBuffer(op, in_place_base);
+                  SharesArrayBuffer(op, in_place_base, alias_info);
          }))) {
       return FusionDecision::Forbid(
           "Producer aliases the consumer in place buffer.");
@@ -1499,6 +1677,8 @@ FusionDecision InstructionFusion::ShouldFuse(
                                       ? "expensive producer would be duplicated"
                                       : "fusion pass cannot duplicate");
   }
+  RETURN_IF_NOT_FUSIBLE(
+      CheckDisjointReadWriteRegions(producer, consumer, alias_info_));
   return inplace_op_fusion_decider(producer, consumer, alias_info_,
                                    std::nullopt);
 }
