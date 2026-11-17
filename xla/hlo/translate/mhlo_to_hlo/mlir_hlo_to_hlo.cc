@@ -5772,14 +5772,30 @@ LogicalResult ConvertToHloModule::Lower(
     return LowerCast(inst, options_, value_lowering);
   }
 
-  if (auto composite_op = dyn_cast<mhlo::CompositeOp>(inst)) {
-    return LowerCompositeCall(inst, &module_builder_, builder, value_lowering,
-                              return_value);
-  }
-
-  if (auto composite_op = dyn_cast<stablehlo::CompositeOp>(inst)) {
-    return LowerStablehloCompositeCall(inst, &module_builder_, builder,
-                                       value_lowering, return_value);
+  if (isa<mhlo::CompositeOp, stablehlo::CompositeOp>(inst)) {
+    // ExportXlaOp(CompositeOp) returns failure(), unwinding ExportXlaOperator's
+    // sharding, frontend_attributes, and op_metadata scopes before reaching
+    // here.
+    std::optional<xla::OpSharding> sharding_attr =
+        CreateOpShardingFromAttribute(inst, this);
+    if (inst->getNumResults() > 1 && sharding_attr.has_value() &&
+        sharding_attr->type() == xla::OpSharding::TUPLE &&
+        int64_t{sharding_attr->tuple_shardings_size()} !=
+            int64_t{inst->getNumResults()}) {
+      return inst->emitOpError(
+          "tuple sharding size does not match result count");
+    }
+    xla::XlaScopedShardingAssignment sharding(builder, sharding_attr);
+    xla::XlaScopedFrontendAttributesAssignment fe_attrs(
+        builder, CreateXlaFrontendAttributesFromOp(inst));
+    xla::XlaScopedOpMetadataAssignment op_metadata(
+        builder, mhlo::CreateOpMetadataFromLocation(
+                     inst, &stack_frame_indexes_builder_));
+    return isa<mhlo::CompositeOp>(inst)
+               ? LowerCompositeCall(inst, &module_builder_, builder,
+                                    value_lowering, return_value)
+               : LowerStablehloCompositeCall(inst, &module_builder_, builder,
+                                             value_lowering, return_value);
   }
 
   ElementsAttr const_attr;
