@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -24,6 +25,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -33,9 +35,12 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/hlo/transforms/collectives/collective_pipeliner.h"
 #include "xla/hlo/transforms/collectives/collective_pipeliner_utils.h"
+#include "xla/hlo/transforms/collectives/collective_transformation_reorderer.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
+#include "xla/service/hlo_module_config.h"
 #include "xla/service/hlo_verifier.h"
-#include "xla/tests/hlo_pjrt_test_base.h"
+#include "xla/tests/hlo_test_base.h"
+#include "xla/tests/xla_test_backend_predicates.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 
@@ -1097,6 +1102,105 @@ ENTRY entry {
   XLA_VLOG_LINES(1, module2->ToString());
   EXPECT_TRUE(RunAndCompareTwoModules(std::move(module), std::move(module2),
                                       ErrorSpec{0.1, 0.1}));
+}
+
+TEST_F(CollectivePipelinerExecutionTest,
+       CollectiveTransformationReorderPreservesDisallowExcessPrecision) {
+  if (test::DeviceTypeIs(test::kInterpreter)) {
+    GTEST_SKIP();
+  }
+  constexpr absl::string_view kHloTemplate = R"hlo(
+HloModule CollectiveReorderTest, replica_count=$5
+sum {
+  p0 = $0[] parameter(0)
+  p1 = $0[] parameter(1)
+  ROOT r = $0[] add(p0, p1)
+}
+ENTRY main {
+  z = u32[] constant(0)
+  rid = u32[] $6
+  b = $0[1,2,$3,128] broadcast($0[] constant($1)), dimensions={}
+  bt = $0[1,$4,128] broadcast($0[] constant($2)), dimensions={}
+  a0 = $0[1,2,$3,128] opt-barrier(b)
+  t = $0[1,$4,128] opt-barrier(bt)
+  m0 = $0[1,2,$3,128] multiply(a0, a0)
+  ag = $0[$5,2,$3,128] all-gather(m0), dimensions={0}, replica_groups=$7, frontend_attributes={_xla_spmd_generated="true"}
+  rag = $0[$5,$4,128] reshape(ag), frontend_attributes={allow_excess_precision="false"}
+  ds = $0[1,$4,128] dynamic-slice(rag, rid, z, z), dynamic_slice_sizes={1,$4,128}
+  d0 = $0[1,$4,128] subtract(ds, t)
+  o0 = f32[1,$4,128] convert(d0)
+  a1 = $0[1,2,$3,128] opt-barrier(b)
+  m1 = $0[1,2,$3,128] multiply(a1, a1)
+  rar = $0[1,$4,128] reshape(m1), frontend_attributes={allow_excess_precision="false"}
+  ar = $0[1,$4,128] all-reduce(rar), replica_groups=$8, to_apply=sum, frontend_attributes={_xla_spmd_generated="true"}
+  d1 = $0[1,$4,128] subtract(ar, t)
+  o1 = f32[1,$4,128] convert(d1)
+  ROOT out = (f32[1,$4,128], f32[1,$4,128]) tuple(o0, o1)
+}
+)hlo";
+  constexpr absl::string_view kRefTemplate = R"hlo(
+HloModule CollectiveReorderRef, replica_count=$5
+ENTRY main {
+  b = $0[1,2,$3,128] broadcast($0[] constant($1)), dimensions={}
+  bt = $0[1,$4,128] broadcast($0[] constant($2)), dimensions={}
+  a0 = $0[1,2,$3,128] opt-barrier(b)
+  t = $0[1,$4,128] opt-barrier(bt)
+  m0 = $0[1,2,$3,128] multiply(a0, a0)
+  r0 = $0[1,$4,128] reshape(m0), frontend_attributes={allow_excess_precision="false"}
+  rb = $0[1,$4,128] opt-barrier(r0)
+  d0 = $0[1,$4,128] subtract(rb, t)
+  o0 = f32[1,$4,128] convert(d0)
+  ROOT out = (f32[1,$4,128], f32[1,$4,128]) tuple(o0, o0)
+}
+)hlo";
+  struct ShapeCase {
+    absl::string_view split_size;
+    absl::string_view merged_size;
+  };
+  struct PrecisionCase {
+    absl::string_view dtype;
+    absl::string_view lhs;
+    absl::string_view threshold;
+  };
+  const bool has_two_devices = test_runner().device_count() >= 2;
+  const int replica_count = has_two_devices ? 2 : 1;
+  const HloModuleConfig config = GetModuleConfigForTest(replica_count);
+  constexpr ShapeCase kShapeCases[] = {{"4", "8"}, {"8", "16"}, {"16", "32"}};
+  constexpr PrecisionCase kPrecisionCases[] = {
+      {"bf16", "1.0078125", "1.015625"},
+      {"f16", "1.0009765625", "1.001953125"},
+      {"f8e4m3fn", "1.125", "1.25"},
+      {"f8e5m2", "1.25", "1.5"},
+  };
+  for (const ShapeCase& shape_case : kShapeCases) {
+    for (const PrecisionCase& precision_case : kPrecisionCases) {
+      ASSERT_OK_AND_ASSIGN(
+          std::unique_ptr<HloModule> reordered,
+          ParseAndReturnVerifiedModule(
+              absl::Substitute(kHloTemplate, precision_case.dtype,
+                               precision_case.lhs, precision_case.threshold,
+                               shape_case.split_size, shape_case.merged_size,
+                               replica_count,
+                               has_two_devices ? "replica-id()" : "constant(0)",
+                               has_two_devices ? "{{0,1}}" : "{{0}}",
+                               has_two_devices ? "{{0},{1}}" : "{{0}}"),
+              config));
+      ASSERT_OK_AND_ASSIGN(
+          std::unique_ptr<HloModule> reference,
+          ParseAndReturnVerifiedModule(
+              absl::Substitute(kRefTemplate, precision_case.dtype,
+                               precision_case.lhs, precision_case.threshold,
+                               shape_case.split_size, shape_case.merged_size,
+                               replica_count),
+              config));
+      ASSERT_OK_AND_ASSIGN(
+          bool changed, CollectiveTransformationReorder().Run(reordered.get()));
+      EXPECT_TRUE(changed);
+      EXPECT_TRUE(RunAndCompareTwoModulesReplicated(
+          std::move(reordered), std::move(reference), /*run_hlo_passes=*/true,
+          /*use_threads=*/true, ErrorSpec{0, 0}));
+    }
+  }
 }
 
 TEST_F(CollectivePipelinerExecutionTest, MultiUsesElementwiseMerge) {

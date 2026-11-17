@@ -23,6 +23,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/strings/string_view.h"
 #include "tsl/platform/errors.h"
@@ -48,11 +49,14 @@ std::optional<std::vector<CollectiveTransformation>>
 GetAllGatherTransformations(HloInstruction* all_gather) {
   std::vector<HloInstruction*> transformation_hlos;
   {
-    // First find the list of reshapes.
+    // First find the list of reshapes. Only the final reshape in a chain can
+    // relay control dependencies or transfer the computation root onto the
+    // replacement all-gather.
     HloInstruction* transformation_hlo = all_gather;
     bool found_unsupported_transformation = false;
     while (transformation_hlo->user_count() == 1 &&
-           !found_unsupported_transformation) {
+           !transformation_hlo->HasControlDependencies() &&
+           !transformation_hlo->IsRoot() && !found_unsupported_transformation) {
       transformation_hlo = transformation_hlo->users()[0];
       switch (transformation_hlo->opcode()) {
         case HloOpcode::kReshape: {
@@ -164,11 +168,34 @@ std::vector<HloInstruction*> GetAllReduceTransformations(
   std::vector<HloInstruction*> transformation_hlos;
   HloInstruction* transformation_hlo = all_reduce->mutable_operand(0);
   while (transformation_hlo->opcode() == HloOpcode::kReshape &&
-         transformation_hlo->user_count() == 1) {
+         transformation_hlo->user_count() == 1 &&
+         !transformation_hlo->HasControlDependencies() &&
+         !transformation_hlo->IsRoot()) {
     transformation_hlos.push_back(transformation_hlo);
     transformation_hlo = transformation_hlo->mutable_operand(0);
   }
   return transformation_hlos;
+}
+
+// Strips shape dependent window bounds frontend attributes that become stale
+// once reordering changes collective and reshape shapes.
+void StripWindowBoundsAttributes(HloInstruction* instruction) {
+  for (absl::string_view key :
+       {"input_window_bounds", "iteration_bounds", "kernel_window_bounds",
+        "output_reverse_dimensions", "output_window_bounds"}) {
+    instruction->erase_frontend_attribute(key);
+  }
+}
+
+absl::Status ReplaceReordered(HloInstruction* old_hlo,
+                              HloInstruction* new_hlo) {
+  StripWindowBoundsAttributes(new_hlo);
+  return old_hlo->parent()
+      ->ReplaceInstruction(old_hlo, new_hlo, /*preserve_sharding=*/false,
+                           /*relay_control_dependency=*/true,
+                           /*remove_unused_operands=*/true,
+                           /*preserve_frontend_attributes=*/false)
+      .status();
 }
 }  // namespace
 
@@ -212,8 +239,7 @@ CollectiveTransformationReorder::ReorderAllGatherTransformations(
         reshaped_all_gather_operand_shape.set_dimensions(
             transformation.transformed_collective_dimension,
             operand_all_gather_dimension_size);
-        HloComputation* computation = all_gather_operand->parent();
-        return computation->AddInstruction(HloInstruction::CreateReshape(
+        return transformation.hlo->AddInstruction(HloInstruction::CreateReshape(
             reshaped_all_gather_operand_shape, all_gather_operand));
       };
   for (auto& [instruction, transformations] : all_gather_to_transformations) {
@@ -228,6 +254,7 @@ CollectiveTransformationReorder::ReorderAllGatherTransformations(
     for (const CollectiveTransformation& transformation : transformations) {
       all_gather_operand = reshape_all_gather_operand(
           all_gather_operand, all_gather_dimension, transformation);
+      StripWindowBoundsAttributes(all_gather_operand);
       all_gather_dimension = transformation.transformed_collective_dimension;
     }
     Shape new_all_gather_shape = all_gather_operand->shape();
@@ -239,10 +266,13 @@ CollectiveTransformationReorder::ReorderAllGatherTransformations(
             new_all_gather_shape, {all_gather_operand}, all_gather_dimension,
             all_gather->device_list(), all_gather->constrain_layout(),
             all_gather->channel_id(), all_gather->use_global_device_ids()));
+    new_all_gather->add_frontend_attributes(
+        all_gather_operand->frontend_attributes());
+    const bool remove_all_gather = all_gather->HasSideEffect();
     ABSL_RETURN_IF_ERROR(
-        transformations.back().hlo->ReplaceAllUsesWith(new_all_gather));
-    if (computation->root_instruction() == transformations.back().hlo) {
-      computation->set_root_instruction(new_all_gather);
+        ReplaceReordered(transformations.back().hlo, new_all_gather));
+    if (remove_all_gather) {
+      ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(all_gather));
     }
   }
   return true;
@@ -277,7 +307,6 @@ CollectiveTransformationReorder::ReorderAllReduceTransformations(
     return false;
   }
   for (auto& [inst, reshapes] : all_reduce_to_transformations) {
-    HloComputation* computation = inst->parent();
     HloAllReduceInstruction* all_reduce =
         DynCast<HloAllReduceInstruction>(inst);
     CHECK(!reshapes.empty());
@@ -292,11 +321,14 @@ CollectiveTransformationReorder::ReorderAllReduceTransformations(
     // new all-reduce result instead.
     cur_operand = new_all_reduce;
     for (int64_t i = reshapes.size() - 1; i >= 0; --i) {
-      cur_operand = computation->AddInstruction(
+      StripWindowBoundsAttributes(cur_operand);
+      cur_operand = reshapes[i]->AddInstruction(
           HloInstruction::CreateReshape(reshapes[i]->shape(), cur_operand));
     }
     ABSL_RETURN_IF_ERROR(
-        computation->ReplaceInstruction(all_reduce, cur_operand));
+        inst->CopyAllControlDepsTo(new_all_reduce, cur_operand));
+    ABSL_RETURN_IF_ERROR(inst->DropAllControlDeps());
+    ABSL_RETURN_IF_ERROR(ReplaceReordered(inst, cur_operand));
   }
   return true;
 }
