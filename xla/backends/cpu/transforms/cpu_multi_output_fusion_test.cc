@@ -73,6 +73,31 @@ TEST_F(MultiOutputFusionTest, TrivialReusedInput) {
                         op::GetTupleElement(fusion_match)));
 }
 
+TEST_F(MultiOutputFusionTest, RequiresMatchingDisjointReadWriteRegionsAttr) {
+  static constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+    add_fn { ROOT r = f32[8] add(f32[8] parameter(0), f32[8] parameter(1)) }
+    ENTRY main {
+      p0 = f32[8] parameter(0)
+      p1 = f32[8] parameter(1)
+      f0 = f32[8] fusion(p0, p1), kind=kLoop, calls=add_fn$0
+      f1 = f32[8] multiply(p0, p1)$1
+      ROOT t = (f32[8], f32[8]) tuple(f0, f1)
+    }
+  )hlo";
+  static constexpr absl::string_view kA0 =
+      R"(, frontend_attributes={xla_disjoint_read_write_regions="true"})";
+  static constexpr absl::string_view kA1 =
+      R"(, frontend_attributes={xla.disjoint_read_write_regions="true"})";
+  CpuMultiOutputFusion mof(&alias_info_);
+  EXPECT_OK(
+      RunAndCheckHloRewrite(kHlo, &mof, false, {{"$0", kA0}, {"$1", ""}}));
+  EXPECT_OK(
+      RunAndCheckHloRewrite(kHlo, &mof, false, {{"$0", ""}, {"$1", kA1}}));
+  EXPECT_OK(
+      RunAndCheckHloRewrite(kHlo, &mof, true, {{"$0", kA0}, {"$1", kA1}}));
+}
+
 // Regression test for the scan-body fusion gate in
 // InstructionFusion::ShouldFuseIntoMultiOutput.
 TEST_F(MultiOutputFusionTest, DoesNotFuseInsideScanBody) {

@@ -31,6 +31,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/debug_options_flags.h"
+#include "xla/frontend_attributes.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -98,6 +99,9 @@ absl::StatusOr<bool> MultiOutputFusion::RunImpl(
 
 HloInstruction* MultiOutputFusion::Fuse(HloInstruction* instr1,
                                         HloInstruction* instr2) {
+  const bool keep_disjoint =
+      frontend::HasDisjointReadWriteRegionsAttr(instr1) &&
+      frontend::HasDisjointReadWriteRegionsAttr(instr2);
   HloInstruction* remaining = instr1;
   HloInstruction* fused = instr2;
   // Make sure that if only one of the instructions is a fusion, or if only one
@@ -107,6 +111,9 @@ HloInstruction* MultiOutputFusion::Fuse(HloInstruction* instr1,
   }
   if (remaining->opcode() != HloOpcode::kFusion) {
     remaining = CreateFusion(remaining, fused);
+  }
+  if (!keep_disjoint) {
+    frontend::EraseDisjointReadWriteRegionsAttr(remaining);
   }
   // `fused` now computes as part of `remaining`, so its ordering constraints
   // move there. The siblings are unconnected, so this adds no cycle.
@@ -281,7 +288,8 @@ bool MultiOutputFusion::LegalToFusePreliminaryConstraints(
   if (is_connected(instr1, instr2)) {
     return false;
   }
-  return true;
+  return frontend::HasDisjointReadWriteRegionsAttr(instr1) ==
+         frontend::HasDisjointReadWriteRegionsAttr(instr2);
 }
 
 bool MultiOutputFusion::LegalToFuseMainConstraints(HloInstruction* instr1,
