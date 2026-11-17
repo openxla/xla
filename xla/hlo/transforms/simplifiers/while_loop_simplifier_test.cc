@@ -2602,5 +2602,85 @@ TEST_F(WhileLoopSimplifierTest, AsyncChainWithoutSideEffectIsDead) {
   EXPECT_THAT(FindFirstWhile(m.get()), While(Tuple(Constant())));
 }
 
+TEST_F(WhileLoopSimplifierTest, RemoveDeadParamsOnlyPreservesInductionVars) {
+  const char* const hlo_string = R"(
+  HloModule RemoveDeadParamsOnly
+  body {
+    p = (s32[], s32[], f32[2]) parameter(0)
+    i = s32[] get-tuple-element(p), index=0
+    j = s32[] get-tuple-element(p), index=1
+    dead = f32[2] get-tuple-element(p), index=2
+    one = s32[] constant(1)
+    i_next = s32[] add(i, one)
+    j_next = s32[] add(j, one)
+    ROOT tuple = (s32[], s32[], f32[2]) tuple(i_next, j_next, dead)
+  }
+  cond {
+    p = (s32[], s32[], f32[2]) parameter(0)
+    i = s32[] get-tuple-element(p), index=0
+    ten = s32[] constant(10)
+    ROOT lt = pred[] compare(i, ten), direction=LT
+  }
+  ENTRY main {
+    zero = s32[] constant(0)
+    x = f32[2] parameter(0)
+    init = (s32[], s32[], f32[2]) tuple(zero, zero, x)
+    loop = (s32[], s32[], f32[2]) while(init), condition=cond, body=body
+    i_out = s32[] get-tuple-element(loop), index=0
+    j_out = s32[] get-tuple-element(loop), index=1
+    ROOT sum = s32[] add(i_out, j_out)
+  }
+  )";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(WhileLoopSimplifier(/*simplify_compare_instrs=*/false,
+                                  /*remove_dead_params_only=*/true)
+                  .Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
+  HloInstruction* loop = FindFirstWhile(m.get());
+  EXPECT_EQ(loop->shape().tuple_shapes().size(), 2);
+  // A second run must not merge the two identical induction variables (i, j),
+  // which full WhileLoopSimplifier would merge once dead params are gone.
+  EXPECT_THAT(WhileLoopSimplifier(/*simplify_compare_instrs=*/false,
+                                  /*remove_dead_params_only=*/true)
+                  .Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_EQ(FindFirstWhile(m.get())->shape().tuple_shapes().size(), 2);
+}
+
+TEST_F(WhileLoopSimplifierTest, RemoveDeadParamsOnlyUpdatesSchedule) {
+  const char* const hlo_string = R"(
+  HloModule RemoveDeadParamsScheduled, is_scheduled=true
+  body {
+    p = (s32[], f32[2]) parameter(0)
+    i = s32[] get-tuple-element(p), index=0
+    dead = f32[2] get-tuple-element(p), index=1
+    one = s32[] constant(1)
+    i_next = s32[] add(i, one)
+    ROOT tuple = (s32[], f32[2]) tuple(i_next, dead)
+  }
+  cond {
+    p = (s32[], f32[2]) parameter(0)
+    i = s32[] get-tuple-element(p), index=0
+    ten = s32[] constant(10)
+    ROOT lt = pred[] compare(i, ten), direction=LT
+  }
+  ENTRY main {
+    zero = s32[] constant(0)
+    x = f32[2] parameter(0)
+    init = (s32[], f32[2]) tuple(zero, x)
+    loop = (s32[], f32[2]) while(init), condition=cond, body=body
+    ROOT i_out = s32[] get-tuple-element(loop), index=0
+  }
+  )";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_TRUE(m->has_schedule());
+  EXPECT_THAT(WhileLoopSimplifier(/*simplify_compare_instrs=*/false,
+                                  /*remove_dead_params_only=*/true)
+                  .Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_TRUE(m->has_schedule());
+  EXPECT_EQ(FindFirstWhile(m.get())->shape().tuple_shapes().size(), 1);
+}
+
 }  // namespace
 }  // namespace xla

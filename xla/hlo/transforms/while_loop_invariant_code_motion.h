@@ -16,9 +16,16 @@ limitations under the License.
 #ifndef XLA_HLO_TRANSFORMS_WHILE_LOOP_INVARIANT_CODE_MOTION_H_
 #define XLA_HLO_TRANSFORMS_WHILE_LOOP_INVARIANT_CODE_MOTION_H_
 
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <vector>
+
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
@@ -56,16 +63,25 @@ class WhileLoopInvariantCodeMotion : public HloModulePass {
   // mid level HLO pipeline because the reshapes will often get fused with
   // consumer instructions, and won't cost anything if not hoisted. However,
   // any stand alone reshapes after fusion will benefit from hoisting.
+  //
+  // If `preserve_footprint` is true, candidate hoisting groups invariant ops
+  // connected through freeable pass-through while-tuple slots (supporting
+  // unaliased kLoop fusions) and hoists a connected component only when its
+  // live-in output count and byte footprint (`shape_size_function`) do not
+  // exceed the freed slots. `hoist_size_inflation_ratio` is ignored in this
+  // mode.
   explicit WhileLoopInvariantCodeMotion(
       bool hoist_constants = false, bool hoist_reshapes = false,
       bool hoist_other = true,
       std::optional<float> hoist_size_inflation_ratio = std::nullopt,
-      ShapeSizeFunction shape_size_function = ShapeUtil::ByteSizeOfElements)
+      ShapeSizeFunction shape_size_function = ShapeUtil::ByteSizeOfElements,
+      bool preserve_footprint = false)
       : hoist_constants_(hoist_constants),
         hoist_reshapes_(hoist_reshapes),
         hoist_other_(hoist_other),
         hoist_size_inflation_ratio_(hoist_size_inflation_ratio),
-        shape_size_function_(shape_size_function) {}
+        shape_size_function_(shape_size_function),
+        preserve_footprint_(preserve_footprint) {}
   ~WhileLoopInvariantCodeMotion() override = default;
 
   absl::string_view name() const override {
@@ -78,15 +94,23 @@ class WhileLoopInvariantCodeMotion : public HloModulePass {
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
  private:
-  bool NotWorthHoistingIndividually(const HloInstruction& instruction);
+  bool NotWorthHoistingIndividually(const HloInstruction& instruction) const;
+  std::vector<HloInstruction*> SelectFootprintSafeLiveIns(
+      const HloInstruction& while_instr,
+      absl::Span<HloInstruction* const> post_order,
+      const absl::flat_hash_set<HloInstruction*>& removed,
+      const absl::flat_hash_set<int64_t>& invariant_gte_indices) const;
   absl::StatusOr<bool> TryHoistingInvariantInstructionsFromWhileBody(
-      HloInstruction* while_instr, BoundNonLinearCompilerAnalysis* allowance);
+      HloInstruction* while_instr, BoundNonLinearCompilerAnalysis* allowance,
+      const absl::flat_hash_set<const HloComputation*>&
+          copy_disabled_computations);
 
   bool hoist_constants_;
   bool hoist_reshapes_;
   bool hoist_other_;
   std::optional<float> hoist_size_inflation_ratio_;
   ShapeSizeFunction shape_size_function_;
+  bool preserve_footprint_;
 };
 }  // namespace xla
 

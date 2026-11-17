@@ -2002,6 +2002,7 @@ cc_library(
     hdrs = ["while_loop_invariant_code_motion.h"],
     deps = [
         ":compile_time_cap",
+        "//xla:frontend_attributes",
         "//xla:shape_util",
         "//xla:util",
         "//xla/hlo/analysis:while_loop_analysis",
@@ -2020,6 +2021,7 @@ cc_library(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
