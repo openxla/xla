@@ -15,24 +15,26 @@ limitations under the License.
 
 #include "xla/backends/gpu/cost_model/hlo_op_profiles.h"
 
+#include <array>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/log/check.h"
 #include "absl/memory/memory.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "google/protobuf/text_format.h"
-#include "tsl/platform/protobuf.h"
 #include "xla/backends/gpu/cost_model/hlo_op_profile.pb.h"
 #include "xla/backends/gpu/cost_model/hlo_op_profiles_data.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
+#include "tsl/platform/protobuf.h"
 
 namespace xla {
 namespace gpu {
@@ -61,13 +63,29 @@ namespace gpu {
 /*static*/ std::string HloOpProfiles::GetDeviceSpecificProfileName(
     const stream_executor::DeviceDescription& device_info) {
   std::string profile_name = GetProfileName(device_info);
+  std::array<absl::string_view, 2> candidates;
   if (profile_name == "sm_100") {
-    CHECK(device_info.name() !=
-          stream_executor::DeviceDescription::kUndefinedString)
-        << "Device name must be set for sm_100 device-specific profiles.";
-    std::vector<std::string> full_name =
-        absl::StrSplit(device_info.name(), ' ');
-    return absl::StrCat(profile_name, "_", full_name.back());
+    candidates = {"GB200", "B200"};
+  } else if (profile_name == "sm_103") {
+    candidates = {"GB300", "B300"};
+  } else {
+    return profile_name;
+  }
+  const std::vector<absl::string_view> tokens =
+      absl::StrSplit(device_info.name(), ' ', absl::SkipEmpty());
+  for (absl::string_view candidate : candidates) {
+    if (absl::c_contains(tokens, candidate)) {
+      absl::StrAppend(&profile_name, "_", candidate);
+      break;
+    }
+  }
+  absl::string_view previous_token;
+  for (absl::string_view token : tokens) {
+    if (previous_token == "MIG") {
+      absl::StrAppend(&profile_name, "_", token);
+      break;
+    }
+    previous_token = token;
   }
   return profile_name;
 }
