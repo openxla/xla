@@ -286,6 +286,9 @@ WhileUtil::MakeInstructionsLiveIn(
   HloInstruction* new_while = while_instr->AddInstruction(
       HloInstruction::CreateWhile(new_while_shape, new_while_condition,
                                   new_while_body, new_while_init));
+  new_while->set_metadata(while_instr->metadata());
+  new_while->set_frontend_attributes(while_instr->frontend_attributes());
+  new_while->CopyBackendConfigFrom(while_instr);
   new_while_init->set_original_value(
       while_instr->while_init()->original_value());
   new_while->set_original_value(while_instr->original_value());

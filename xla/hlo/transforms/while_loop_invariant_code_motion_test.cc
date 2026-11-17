@@ -1070,8 +1070,7 @@ ENTRY entry {
   EXPECT_EQ(hoisted_add->original_value()->ToString(), "{\"while.5#*/add.1\"}");
   ASSERT_NE(transformed_while->original_value(), nullptr);
   EXPECT_EQ(transformed_while->original_value()->ToString(),
-            "({\"while.5\" {0}}, {\"while.5\" {1}}, {\"while.5#*/c.1\"}, "
-            "{\"while.5#*/add.1\"})");
+            "({\"while.5\" {0}}, {\"while.5\" {1}}, {\"while.5#*/add.1\"})");
 }
 
 TEST_F(WhileLoopInvariantCodeMotionTest,
@@ -1131,7 +1130,7 @@ ENTRY entry {
             "{\"w1#*/add.1\"},[\"w1#*/inner#$\"]");
   ASSERT_NE(transformed_while->original_value(), nullptr);
   EXPECT_EQ(transformed_while->original_value()->ToString(),
-            "({\"while.5\" {0}}, {\"while.5\" {1}}, {\"w1#*/c.1\"}, "
+            "({\"while.5\" {0}}, {\"while.5\" {1}}, "
             "{\"w1#*/add.1\"}),[\"w1#$\"]");
 }
 
@@ -1308,6 +1307,138 @@ ENTRY entry {
 
   EXPECT_THAT(RunFileCheck(m->ToString(), hlo_string),
               absl_testing::IsOkAndHolds(true));
+}
+
+TEST_F(WhileLoopInvariantCodeMotionTest,
+       OnlyHoistedValuesWithBodyUsersBecomeLiveIn) {
+  const char* const hlo_string = R"(
+HloModule OnlyHoistedWithBodyUsers
+body {
+  p = (s32[2], s32[2]) parameter(0)
+  gte0 = s32[2] get-tuple-element(p), index=0
+  c = s32[2] constant({1, 1})
+  add1 = s32[2] add(gte0, c)
+  add2 = s32[2] add(add1, c)
+  ROOT tuple = (s32[2], s32[2]) tuple(gte0, add2)
+}
+cond {
+  p = (s32[2], s32[2]) parameter(0)
+  ROOT result = pred[] constant(true)
+}
+ENTRY entry {
+  p0 = s32[2] parameter(0)
+  init = (s32[2], s32[2]) tuple(p0, p0)
+  ROOT w = (s32[2], s32[2]) while(init), condition=cond, body=body
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(
+      (WhileLoopInvariantCodeMotion{/*hoist_constants=*/true}.Run(m.get())),
+      absl_testing::IsOkAndHolds(true));
+  HloInstruction* w;
+  FindOnlyWhileInstruction(m->entry_computation(), &w);
+  // Only add2 feeds ROOT; c and add1 must not become extra live-in slots.
+  EXPECT_EQ(w->shape().tuple_shapes().size(), 3);
+}
+
+TEST_F(WhileLoopInvariantCodeMotionTest, HoistsPartitionIdAndDuplicateGte) {
+  const char* const hlo_string = R"(
+HloModule PartitionIdAndDupGte
+body {
+  p = (u32[4], u32[]) parameter(0)
+  gte0_a = u32[4] get-tuple-element(p), index=0
+  gte0_b = u32[4] get-tuple-element(p), index=0
+  pid = u32[] partition-id()
+  rid = u32[] replica-id()
+  idx = u32[] add(pid, rid)
+  ds = u32[1] dynamic-slice(gte0_b, idx), dynamic_slice_sizes={1}
+  bc = u32[] bitcast(ds)
+  ROOT tuple = (u32[4], u32[]) tuple(gte0_a, bc)
+}
+cond {
+  p = (u32[4], u32[]) parameter(0)
+  ROOT result = pred[] constant(true)
+}
+ENTRY entry {
+  t = u32[4] parameter(0)
+  z = u32[] constant(0)
+  init = (u32[4], u32[]) tuple(t, z)
+  ROOT w = (u32[4], u32[]) while(init), condition=cond, body=body
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
+  // With a size inflation ratio set (as in pre-fusion TPU passes), partition-id
+  // and replica-id are not exempted so collective pattern matchers (e.g.
+  // MatchReduceScatter) can still see them inside the loop.
+  EXPECT_THAT((WhileLoopInvariantCodeMotion{
+                   /*hoist_constants=*/false, /*hoist_reshapes=*/false,
+                   /*hoist_other=*/true, /*hoist_size_inflation_ratio=*/1.0f})
+                  .Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT((WhileLoopInvariantCodeMotion{/*hoist_constants=*/false,
+                                            /*hoist_reshapes=*/false,
+                                            /*hoist_other=*/true})
+                  .Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(m->entry_computation()->instructions(),
+              ::testing::Contains(op::DynamicSlice()));
+}
+
+TEST_F(WhileLoopInvariantCodeMotionTest, RespectsZeroAnalysisAllowance) {
+  const char* const hlo_string = R"(
+HloModule ZeroAllowance
+body {
+  p = (s32[2], s32[2]) parameter(0)
+  gte0 = s32[2] get-tuple-element(p), index=0
+  c = s32[2] constant({1, 1})
+  add = s32[2] add(gte0, c)
+  ROOT tuple = (s32[2], s32[2]) tuple(gte0, add)
+}
+cond {
+  p = (s32[2], s32[2]) parameter(0)
+  ROOT result = pred[] constant(true)
+}
+ENTRY entry {
+  p0 = s32[2] parameter(0)
+  init = (s32[2], s32[2]) tuple(p0, p0)
+  ROOT w = (s32[2], s32[2]) while(init), condition=cond, body=body
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.SetAnalysisAllowance("while-loop-invariant-code-motion", 0);
+  ASSERT_OK_AND_ASSIGN(auto m,
+                       ParseAndReturnVerifiedModule(hlo_string, config));
+  EXPECT_THAT(
+      (WhileLoopInvariantCodeMotion{/*hoist_constants=*/true}.Run(m.get())),
+      absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(WhileLoopInvariantCodeMotionTest, UpdatesScheduleWhenPresent) {
+  const char* const hlo_string = R"(
+HloModule ScheduledLicm, is_scheduled=true
+body {
+  p = (s32[2], s32[2]) parameter(0)
+  gte0 = s32[2] get-tuple-element(p), index=0
+  c = s32[2] constant({1, 1})
+  add = s32[2] add(gte0, c)
+  ROOT tuple = (s32[2], s32[2]) tuple(gte0, add)
+}
+cond {
+  p = (s32[2], s32[2]) parameter(0)
+  ROOT result = pred[] constant(true)
+}
+ENTRY entry {
+  p0 = s32[2] parameter(0)
+  init = (s32[2], s32[2]) tuple(p0, p0)
+  ROOT w = (s32[2], s32[2]) while(init), condition=cond, body=body
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_TRUE(m->has_schedule());
+  EXPECT_THAT(
+      (WhileLoopInvariantCodeMotion{/*hoist_constants=*/true}.Run(m.get())),
+      absl_testing::IsOkAndHolds(true));
+  EXPECT_TRUE(m->has_schedule());
 }
 
 }  // namespace
