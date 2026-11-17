@@ -214,6 +214,15 @@ static absl::StatusOr<HloInstruction*> RemoveDeadTupleIndices(
   Shape new_while_shape =
       ShapeUtil::MakeTupleShapeWithPtrs(new_while_tuple_elem_shapes);
 
+  // Preserve frontend attributes, sharding, metadata, and original values on
+  // recreated parameters, surviving GTEs, and the body root tuple.
+  auto emplace = [](auto& map, const HloInstruction* src, auto dst) {
+    src->SetupDerivedInstruction(dst.get());
+    dst->set_frontend_attributes(src->frontend_attributes());
+    dst->CopyOriginalValue(src);
+    map.emplace(src, std::move(dst));
+  };
+
   // Returns a map from elements in the computation to new instructions which
   // replace the old instructions after we remove unused elements from the while
   // tuple.
@@ -222,8 +231,8 @@ static absl::StatusOr<HloInstruction*> RemoveDeadTupleIndices(
         replacements;
 
     auto* param = comp->parameter_instruction(0);
-    replacements.emplace(param, HloInstruction::CreateParameter(
-                                    0, new_while_shape, param->name()));
+    emplace(replacements, param,
+            HloInstruction::CreateParameter(0, new_while_shape, param->name()));
 
     // Materialize param's users, since we're about to add new ones below.
     std::vector<HloInstruction*> materialized_users(param->users().begin(),
@@ -240,9 +249,9 @@ static absl::StatusOr<HloInstruction*> RemoveDeadTupleIndices(
       auto new_idx_iter = old_to_new_tuple_idx.find(old_idx);
       if (new_idx_iter != old_to_new_tuple_idx.end()) {
         // This is a GTE of an index that survives.  Replace it.
-        replacements.emplace(
-            user, HloInstruction::CreateGetTupleElement(user->shape(), param,
-                                                        new_idx_iter->second));
+        emplace(replacements, user,
+                HloInstruction::CreateGetTupleElement(user->shape(), param,
+                                                      new_idx_iter->second));
       } else {
         // This is a GTE of an index that we've removed.  Remove it from the
         // cloned computation.
@@ -279,8 +288,8 @@ static absl::StatusOr<HloInstruction*> RemoveDeadTupleIndices(
     new_while_body_root_elems.push_back(
         while_body_root->mutable_operand(old_idx));
   }
-  while_body_replacements.emplace(
-      while_body_root, HloInstruction::CreateTuple(new_while_body_root_elems));
+  emplace(while_body_replacements, while_body_root,
+          HloInstruction::CreateTuple(new_while_body_root_elems));
   std::unique_ptr<HloComputation> new_while_body =
       while_body->CloneWithReplacements(&while_body_replacements);
 
@@ -408,13 +417,13 @@ InlinedBitSet<> TupleIndicesUsedAfterLoop(const HloInstruction* while_op,
 }
 
 // Whether the body passes the tuple element at 'index' of its parameter
-// through unmodified.
+// through unmodified and without adding frontend attributes.
 bool IsPassedThroughUnmodified(const HloComputation* while_body,
                                int64_t index) {
   const HloInstruction* output = while_body->root_instruction()->operand(index);
   return output->opcode() == HloOpcode::kGetTupleElement &&
          output->operand(0) == while_body->parameter_instruction(0) &&
-         output->tuple_index() == index;
+         output->tuple_index() == index && !output->has_frontend_attributes();
 }
 
 // How a while loop's body and condition depend on the loop's candidate tuple
@@ -772,7 +781,6 @@ absl::StatusOr<HloInstruction*> RemoveRepeatedWhileTupleIndices(
   HloComputation* while_cond = while_op->while_condition();
   HloComputation* while_body = while_op->while_body();
   for (HloComputation* comp : {while_body, while_cond}) {
-    absl::flat_hash_map<int32_t, HloInstruction*> surviving_indices_to_gte;
     HloInstruction* param = comp->parameter_instruction(0);
     // Make a copy of the input's users, since we're going to be mutating it in
     // the loop.
@@ -783,20 +791,16 @@ absl::StatusOr<HloInstruction*> RemoveRepeatedWhileTupleIndices(
       auto it = dead_to_surviving_index.find(gte_index);
       if (it != dead_to_surviving_index.end()) {
         int32_t surviving_index = it->second;
-        // We could track down the original GTE for the surviving index, but
-        // it's not worth it, CSE will clean this up.
-        HloInstruction* surviving_gte;
-        auto it = surviving_indices_to_gte.find(surviving_index);
-        if (it == surviving_indices_to_gte.end()) {
-          surviving_gte =
-              comp->AddInstruction(HloInstruction::CreateGetTupleElement(
-                  param->shape().tuple_shapes(surviving_index),
-                  comp->parameter_instruction(0), surviving_index));
-          surviving_indices_to_gte[surviving_index] = surviving_gte;
-        } else {
-          surviving_gte = it->second;
-        }
-        ABSL_RETURN_IF_ERROR(comp->ReplaceInstruction(gte, surviving_gte));
+        // Give each GTE its own replacement and copy metadata via
+        // SetupDerivedInstruction plus all frontend attributes explicitly
+        // (SetupDerivedInstruction strips _xla_compute_type).
+        HloInstruction* new_gte =
+            comp->AddInstruction(HloInstruction::CreateGetTupleElement(
+                param->shape().tuple_shapes(surviving_index), param,
+                surviving_index));
+        gte->SetupDerivedInstruction(new_gte);
+        new_gte->set_frontend_attributes(gte->frontend_attributes());
+        ABSL_RETURN_IF_ERROR(comp->ReplaceInstruction(gte, new_gte));
       }
     }
   }
@@ -890,7 +894,8 @@ static absl::StatusOr<bool> TryRemoveRepeatedWhileTupleIndices(
     return maybe_gte->opcode() == HloOpcode::kGetTupleElement &&
            maybe_gte->operand(0) ==
                maybe_gte->parent()->parameter_instruction(0) &&
-           maybe_gte->tuple_index() == index;
+           maybe_gte->tuple_index() == index &&
+           !maybe_gte->has_frontend_attributes();
   };
 
   // For each index in the input tuple, find all the indices where the only use

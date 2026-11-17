@@ -1136,6 +1136,100 @@ TEST_F(WhileLoopSimplifierTest, LoopWithUnusedNonPassthroughElementSimplified) {
               AllOf(op::While(), op::Shape("(s32[], s32[])")));
 }
 
+TEST_F(WhileLoopSimplifierTest,
+       RemoveDeadAndRepeatedTupleIndicesPreserveFrontendAttributes) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule preserve_frontend_attributes_on_tuple_compaction, num_partitions=2
+body_dead {
+  p = (s32[], f16[8], s32[], pred[]) parameter(0), sharding={{replicated}, {devices=[2]0,1}, {replicated}, {replicated}}, origin={({"bp0"}, {"bp1"}, {"bp2"}, {"bp3"})}, frontend_attributes={body_param_attr="1"}, metadata={op_name="bparam"}
+  v = f16[8] get-tuple-element(p), index=1, sharding={devices=[2]0,1}, origin={{"v_orig"}}, frontend_attributes={allow_excess_precision="false",_xla_tpu_high_accuracy="true"}, metadata={op_name="bgte"}
+  ROOT t = (s32[], f16[8], s32[], pred[]) tuple(s32[] add(p#0, s32[] constant(1)), f16[8] add(v, v), s32[] add(p#2, s32[] constant(1)), p#3), sharding={{replicated}, {devices=[2]0,1}, {replicated}, {replicated}}, origin={({"br0"}, {"br1"}, {"br2"}, {"br3"})}, frontend_attributes={body_root_attr="1"}, metadata={op_name="broot"}
+}
+cond_dead {
+  p = (s32[], f16[8], s32[], pred[]) parameter(0), sharding={{replicated}, {devices=[2]0,1}, {replicated}, {replicated}}, origin={({"cp0"}, {"cp1"}, {"cp2"}, {"cp3"})}
+  c = pred[] get-tuple-element(p), index=3, frontend_attributes={_xla_tpu_native_bf16="true"}
+  lt = pred[] compare(p#0, s32[] constant(4)), direction=LT
+  ROOT r = pred[] and(lt, c)
+}
+body_rep {
+  p = (s32[], f16[8], f16[8], f16[8], f16[8], f16[8]) parameter(0)
+  g2_plain = f16[8] get-tuple-element(p), index=2, sharding={replicated}, origin={{"g2"}}, metadata={source_file="g2.py", source_line=42}
+  g2_aep = f16[8] get-tuple-element(p), index=2, frontend_attributes={allow_excess_precision="false",_xla_compute_type="host"}
+  g3_plain = f16[8] get-tuple-element(p), index=3, sharding={maximal device=0}, origin={{"g3"}}
+  g3_nat = f16[8] get-tuple-element(p), index=3, frontend_attributes={_xla_tpu_native_bf16="true"}
+  g5_keep = f16[8] get-tuple-element(p), index=5, frontend_attributes={allow_excess_precision="false"}
+  s_plain = f16[8] add(g2_plain, g3_plain)
+  ROOT t = (s32[], f16[8], f16[8], f16[8], f16[8], f16[8]) tuple(s32[] add(p#0, s32[] constant(1)), p#1, p#2, p#3, f16[8] add(p#4, f16[8] add(s_plain, f16[8] add(g2_aep, g3_nat))), g5_keep)
+}
+cond_rep {
+  p = (s32[], f16[8], f16[8], f16[8], f16[8], f16[8]) parameter(0)
+  ROOT lt = pred[] compare(p#0, s32[] constant(4)), direction=LT
+}
+body_keep {
+  p = (s32[], f16[8]) parameter(0)
+  g1 = f16[8] get-tuple-element(p), index=1, frontend_attributes={allow_excess_precision="false"}
+  ROOT t = (s32[], f16[8]) tuple(s32[] add(p#0, s32[] constant(1)), g1)
+}
+cond_keep {
+  p = (s32[], f16[8]) parameter(0)
+  ROOT lt = pred[] compare(p#0, s32[] constant(4)), direction=LT
+}
+ENTRY main {
+  x = f16[8] parameter(0)
+  w_dead = (s32[], f16[8], s32[], pred[]) while((s32[], f16[8], s32[], pred[]) tuple(s32[] constant(0), x, s32[] constant(0), pred[] parameter(2))), condition=cond_dead, body=body_dead, sharding={{replicated}, {devices=[2]0,1}, {replicated}, {replicated}}, origin={({"w0"}, {"w1"}, {"w2"}, {"w3"})}
+  w_rep = (s32[], f16[8], f16[8], f16[8], f16[8], f16[8]) while((s32[], f16[8], f16[8], f16[8], f16[8], f16[8]) tuple(s32[] constant(0), x, x, x, f16[8] parameter(1), x)), condition=cond_rep, body=body_rep
+  w_keep = (s32[], f16[8]) while((s32[], f16[8]) tuple(s32[] constant(0), x)), condition=cond_keep, body=body_keep
+  ROOT out = (f16[8], f16[8], f16[8], f16[8]) tuple(w_dead#1, w_rep#4, w_rep#5, w_keep#1)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_THAT(WhileLoopSimplifier().Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  ASSERT_THAT(TupleSimplifier().Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* out = module->entry_computation()->root_instruction();
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(out->operand(i)->opcode(), HloOpcode::kGetTupleElement);
+  }
+  const HloInstruction *w_dead = out->operand(0)->operand(0),
+                       *w_rep = out->operand(1)->operand(0),
+                       *w_keep = out->operand(3)->operand(0);
+  ASSERT_EQ(ShapeUtil::TupleElementCount(w_dead->shape()), 3);
+  ASSERT_EQ(ShapeUtil::TupleElementCount(w_rep->shape()), 4);
+  EXPECT_EQ(ShapeUtil::TupleElementCount(w_keep->shape()), 2);
+  const HloInstruction *bp = w_dead->while_body()->parameter_instruction(0),
+                       *br = w_dead->while_body()->root_instruction(),
+                       *bv = br->operand(1)->operand(0);
+  EXPECT_FALSE(bp->has_sharding());
+  EXPECT_EQ(bp->get_frontend_attribute("body_param_attr"), "1");
+  EXPECT_EQ(bp->metadata().op_name(), "bparam");
+  EXPECT_EQ(br->get_frontend_attribute("body_root_attr"), "1");
+  EXPECT_EQ(br->metadata().op_name(), "broot");
+  EXPECT_EQ(bv->get_frontend_attribute("allow_excess_precision"), "false");
+  EXPECT_EQ(bv->get_frontend_attribute("_xla_tpu_high_accuracy"), "true");
+  EXPECT_TRUE(bv->has_sharding());
+  EXPECT_EQ(bv->original_value()->ToString(), R"({"v_orig"})");
+  EXPECT_EQ(bv->metadata().op_name(), "bgte");
+  const HloInstruction
+      *c1 = w_dead->while_condition()->root_instruction()->operand(1),
+      *rr = w_rep->while_body()->root_instruction(),
+      *sp = rr->operand(2)->operand(1)->operand(0),
+      *sa = rr->operand(2)->operand(1)->operand(1), *a0 = sa->operand(0),
+      *a1 = sa->operand(1), *r3 = rr->operand(3);
+  EXPECT_EQ(c1->get_frontend_attribute("_xla_tpu_native_bf16"), "true");
+  EXPECT_EQ(r3->get_frontend_attribute("allow_excess_precision"), "false");
+  EXPECT_TRUE(sp->operand(0)->sharding().IsReplicated());
+  EXPECT_EQ(sp->operand(0)->original_value()->ToString(), R"({"g2"})");
+  EXPECT_EQ(sp->operand(0)->metadata().source_file(), "g2.py");
+  EXPECT_EQ(sp->operand(0)->metadata().source_line(), 42);
+  EXPECT_TRUE(sp->operand(1)->sharding().IsSingleDevice());
+  EXPECT_EQ(sp->operand(1)->original_value()->ToString(), R"({"g3"})");
+  EXPECT_EQ(a0->get_frontend_attribute("allow_excess_precision"), "false");
+  EXPECT_EQ(a0->get_frontend_attribute("_xla_compute_type"), "host");
+  EXPECT_EQ(a1->get_frontend_attribute("_xla_tpu_native_bf16"), "true");
+}
+
 // Index 65 lives in the second 64 bit word of the dependency bitset. The
 // parameter at that index has no use after the loop and is kept only because a
 // live output depends on it, so the test fails if Add, Merge, or ForEachIndex
