@@ -86,6 +86,56 @@ TEST_F(CallOpTest, CallR0F32IdentityScalar) {
   ComputeAndCompareR0<float>(&builder, 42.0, {}, ErrorSpec(0.01f));
 }
 
+TEST_F(CallOpTest, CallPropagatesAllowExcessPrecisionFalseToInlinedOps) {
+  const char* const kHlo = R"hlo(
+HloModule CallAllowExcessPrecisionFalseModule
+t_branch {
+  p = (f16[128,256], f16[128,256]) parameter(0)
+  p0 = f16[128,256] get-tuple-element(p), index=0
+  p1 = f16[128,256] get-tuple-element(p), index=1
+  ROOT r = f32[128,256] convert(f16[128,256] add(p0, p1))
+}
+f_branch {
+  p = (f16[128,256], f16[128,256]) parameter(0)
+  p0 = f16[128,256] get-tuple-element(p), index=0
+  p1 = f16[128,256] get-tuple-element(p), index=1
+  ROOT r = f32[128,256] convert(f16[128,256] add(p0, f16[128,256] add(p1, p1)))
+}
+cf_callee {
+  flag = pred[] parameter(0)
+  d = f16[128,256] parameter(1)
+  c = f16[128,256] parameter(2)
+  pair = (f16[128,256], f16[128,256]) tuple(d, c)
+  ROOT out = f32[128,256] conditional(flag, pair, pair), true_computation=t_branch, false_computation=f_branch
+}
+tuple_callee {
+  b = f16[128,256] parameter(0)
+  c = f16[128,256] parameter(1)
+  c2 = f16[128,256] add(c, c)
+  u = f32[128,256] convert(f16[128,256] add(b, c))
+  v = f32[128,256] convert(f16[128,256] add(b, c2)), frontend_attributes={inner_tag="1"}
+  ROOT tup = (f32[128,256], f32[128,256]) tuple(u, v)
+}
+ENTRY main {
+  flag = pred[] parameter(0)
+  raw_b = u16[128,256] parameter(1)
+  raw_c = u16[128,256] parameter(2)
+  mask_511 = u16[128,256] broadcast(u16[] constant(511)), dimensions={}
+  mask_1 = u16[128,256] broadcast(u16[] constant(1)), dimensions={}
+  c4096 = f16[128,256] broadcast(f16[] constant(4096)), dimensions={}
+  c4 = f16[128,256] broadcast(f16[] constant(4)), dimensions={}
+  cq = f16[128,256] broadcast(f16[] constant(0.25)), dimensions={}
+  b = f16[128,256] add(c4096, f16[128,256] multiply(c4, f16[128,256] convert(u16[128,256] and(raw_b, mask_511))))
+  c = f16[128,256] add(cq, f16[128,256] multiply(cq, f16[128,256] convert(u16[128,256] and(raw_c, mask_1))))
+  t = (f32[128,256], f32[128,256]) call(b, c), to_apply=tuple_callee, frontend_attributes={allow_excess_precision="false"}
+  u = f32[128,256] get-tuple-element(t), index=0
+  v = f32[128,256] get-tuple-element(t), index=1
+  w = f32[128,256] call(flag, b, c), to_apply=cf_callee, frontend_attributes={allow_excess_precision="false"}
+  ROOT out = f32[128,256] add(f32[128,256] add(u, v), w)
+})hlo";
+  EXPECT_TRUE(RunAndCompare(kHlo, ErrorSpec(0.0f, 0.0f)));
+}
+
 TEST_F(CallOpTest, CallR1S0F32AddArray) {
   XlaBuilder builder(TestName());
   XlaComputation callee = CreateR1S0F32AdditionComputation();

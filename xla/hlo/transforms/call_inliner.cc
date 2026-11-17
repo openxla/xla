@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/hlo/transforms/call_inliner.h"
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
@@ -97,6 +98,24 @@ class SubcomputationInsertionVisitor : public DfsHloVisitorWithDefault {
       PropagateCallMetadata::PropagateMetadataToInstruction(
           new_hlo_pointer, call_op_name_, call_stack_frame_id_);
     }
+    for (auto k : {"inlineable", "_collectives_group", "input_window_bounds",
+                   "MUST_FUSE", "MAXIMAL_FUSE", "mosaic_fusion_group",
+                   "kernel_window_bounds", "output_window_bounds",
+                   sdy::kHasUnreducedAxes, "xla_disjoint_read_write_regions"}) {
+      call_->erase_frontend_attribute(k);
+    }
+    std::vector<HloInstruction*> q = {new_hlo_pointer};
+    for (size_t i = 0; call_->has_frontend_attributes() && i < q.size(); ++i) {
+      if (!HloPredicateIsOp<HloOpcode::kParameter, HloOpcode::kTuple,
+                            HloOpcode::kGetTupleElement>(q[i])) {
+        q[i]->add_frontend_attributes(call_->frontend_attributes());
+      }
+      if (HloPredicateIsOp<HloOpcode::kConditional, HloOpcode::kWhile>(q[i])) {
+        for (HloComputation* c : q[i]->called_computations()) {
+          q.insert(q.end(), c->instructions().begin(), c->instructions().end());
+        }
+      }
+    }
     ABSL_RETURN_IF_ERROR(NoteMapping(hlo, new_hlo_pointer));
 
     PropagateOriginalValue(new_hlo_pointer, hlo);
@@ -149,8 +168,7 @@ class SubcomputationInsertionVisitor : public DfsHloVisitorWithDefault {
                 /*preserve_sharding=*/false,
                 /*relay_control_dependency=*/true,
                 /*remove_unused_operands=*/false,
-                /*preserve_frontend_attributes=*/
-                !absl::c_linear_search(call_->operands(), new_root))
+                /*preserve_frontend_attributes=*/false)
             .status();
     // Restores the original value of the new root, which gets overwritten
     // when it's used to replace the call instruction.

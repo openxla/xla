@@ -1406,6 +1406,70 @@ TEST_F(CallInlinerTest, InlineDiamondCallGraphSingleCallSite) {
   EXPECT_EQ(module->computation_count(), 2);
 }
 
+TEST_F(CallInlinerTest, PropagatesFrontendAttributesAcrossInlinedCallees) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule test_call_fe_attrs
+w_cond {
+  wp = f16[8] parameter(0)
+  ROOT c_true = pred[] constant(true)
+}
+t_branch {
+  bp = f16[8] parameter(0)
+  ROOT b_exp = f16[8] exponential(bp)
+}
+tuple_callee {
+  flag = pred[] parameter(0)
+  p1 = f16[8] parameter(1)
+  side_effect = f16[8] custom-call(p1), custom_call_target="foo", custom_call_has_side_effect=true
+  add = f16[8] add(p1, side_effect), frontend_attributes={allow_excess_precision="true", inner_tag="keep"}
+  loop = f16[8] while(add), condition=w_cond, body=t_branch
+  cond = f16[8] conditional(flag, loop, p1), true_computation=t_branch, false_computation=t_branch
+  cvt = f32[8] convert(cond)
+  ROOT tup = (f32[8], f16[8]) tuple(cvt, cond)
+}
+inner_attr_root_callee {
+  q = f32[8] parameter(0)
+  ROOT neg = f32[8] negate(q), frontend_attributes={inner_tag="root"}
+}
+proj_callee {
+  pt = (f32[8], f32[8]) parameter(0)
+  ROOT gte = f32[8] get-tuple-element(pt), index=0
+}
+ENTRY main {
+  flag = pred[] parameter(0)
+  b = f16[8] parameter(1)
+  c1 = (f32[8], f16[8]) call(flag, b), to_apply=tuple_callee, frontend_attributes={allow_excess_precision="false", outer_tag="caller", MUST_FUSE="7", inlineable="xla_early", kernel_window_bounds="1,8", output_window_bounds="1,8", input_window_bounds="1,8", _collectives_group="", xla_disjoint_read_write_regions="true", xla.sdy.has_unreduced_axes="true"}
+  c1_0 = f32[8] get-tuple-element(c1), index=0
+  c2 = f32[8] call(c1_0), to_apply=inner_attr_root_callee, frontend_attributes={allow_excess_precision="false"}
+  caller_tup = (f32[8], f32[8]) tuple(c1_0, c2)
+  ROOT c3 = f32[8] call(caller_tup), to_apply=proj_callee, frontend_attributes={allow_excess_precision="false"}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_THAT(CallInliner().Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  for (const HloComputation* comp : module->computations()) {
+    for (const HloInstruction* h : comp->instructions()) {
+      EXPECT_FALSE(h->has_any_frontend_attribute(
+          {"inlineable", "kernel_window_bounds", "output_window_bounds",
+           "input_window_bounds", "_collectives_group",
+           "xla_disjoint_read_write_regions", "xla.sdy.has_unreduced_axes"}));
+      const bool has_prec =
+          !HloPredicateIsOp<HloOpcode::kParameter, HloOpcode::kTuple,
+                            HloOpcode::kGetTupleElement>(h);
+      EXPECT_EQ(h->get_frontend_attribute("allow_excess_precision"),
+                !has_prec ? std::nullopt
+                : h->opcode() == HloOpcode::kAdd
+                    ? std::make_optional<std::string>("true")
+                    : std::make_optional<std::string>("false"));
+      EXPECT_EQ(h->has_frontend_attribute("MUST_FUSE"),
+                (HloPredicateIsOp<HloOpcode::kAdd, HloOpcode::kConvert>(h) ||
+                 (h->opcode() == HloOpcode::kTuple &&
+                  h->operand(0)->opcode() == HloOpcode::kConvert)));
+    }
+  }
+}
+
 TEST_F(CallInlinerTest, InlineDoubleDiamondAll) {
   const absl::string_view hlo_string = R"(
   HloModule double_diamond
