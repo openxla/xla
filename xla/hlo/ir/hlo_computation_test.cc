@@ -960,6 +960,103 @@ ENTRY non_async_comp {
                    ->IsRestrictedAsyncComputation());
 }
 
+TEST_F(HLOComputationTest, ReplaceInstructionPreservesResultAccuracy) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+sub_comp {
+  p_f32 = f32[4] parameter(0)
+  p_f16 = f16[2,2] parameter(1)
+  ROOT exp_tol = f32[4] exponential(p_f32), result_accuracy={tolerance={atol=1e-5,rtol=1e-4,ulps=2}}
+}
+
+ENTRY entry {
+  p0 = bf16[4] parameter(0)
+  p1 = f32[4] parameter(1)
+  c_one = bf16[] constant(1)
+  b_one = bf16[4] broadcast(c_one), dimensions={}
+  abs0 = bf16[4] abs(p0)
+  div0 = bf16[4] divide(b_one, abs0)
+  rsqrt_hi = bf16[4] rsqrt(div0), result_accuracy={mode=highest}
+
+  log_hi = f32[4] log(p1), result_accuracy={mode=highest}
+  sqrt_hi = f32[4] sqrt(p1), result_accuracy={mode=highest}
+  tanh_hi = bf16[4] tanh(p0), result_accuracy={mode=highest}
+
+  upstream_sqrt = f32[4] sqrt(p1)
+  c_neg2 = f32[] constant(-2)
+  b_neg2 = f32[4] broadcast(c_neg2), dimensions={}
+  pw = f32[4] power(upstream_sqrt, b_neg2)
+  rsqrt_cancel = f32[4] rsqrt(pw), result_accuracy={mode=highest}
+
+  ROOT out = (bf16[4], f32[4], f32[4], bf16[4], f32[4], f32[4]) tuple(
+      rsqrt_hi, log_hi, sqrt_hi, tanh_hi, rsqrt_cancel, upstream_sqrt)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* entry = module->entry_computation();
+  HloInstruction* root = entry->root_instruction();
+
+  HloInstruction* rsqrt_hi = root->mutable_operand(0);
+  HloInstruction* abs0 = rsqrt_hi->mutable_operand(0)->mutable_operand(1);
+  ASSERT_OK(entry->ReplaceWithNewInstruction(
+      rsqrt_hi,
+      HloInstruction::CreateUnary(rsqrt_hi->shape(), HloOpcode::kSqrt, abs0)));
+  const HloInstruction* new_sqrt = root->operand(0);
+  EXPECT_TRUE(new_sqrt->has_result_accuracy());
+  EXPECT_EQ(new_sqrt->result_accuracy().mode(), ResultAccuracy::HIGHEST);
+
+  HloComputation* sub = module->GetComputationWithName("sub_comp");
+  HloInstruction* exp_tol = sub->root_instruction();
+  HloInstruction* p_f16 = sub->parameter_instruction(1);
+  HloInstruction* new_exp2 = sub->AddInstruction(
+      HloInstruction::CreateUnary(p_f16->shape(), HloOpcode::kExp2, p_f16));
+  ASSERT_OK(sub->ReplaceInstructionWithDifferentShape(exp_tol, new_exp2));
+  EXPECT_TRUE(new_exp2->has_result_accuracy());
+  EXPECT_DOUBLE_EQ(new_exp2->result_accuracy().tolerance().atol(), 1e-5);
+  EXPECT_DOUBLE_EQ(new_exp2->result_accuracy().tolerance().rtol(), 1e-4);
+  EXPECT_EQ(new_exp2->result_accuracy().tolerance().ulps(), 2);
+
+  // Explicit accuracy already set on the replacement must not be overwritten.
+  HloInstruction* log_hi = root->mutable_operand(1);
+  ResultAccuracy custom_tol;
+  custom_tol.mutable_tolerance()->set_rtol(1e-3);
+  custom_tol.mutable_tolerance()->set_ulps(1);
+  ASSERT_OK(entry->ReplaceWithNewInstruction(
+      log_hi, HloInstruction::CreateUnary(log_hi->shape(), HloOpcode::kLog,
+                                          entry->parameter_instruction(1),
+                                          custom_tol)));
+  EXPECT_EQ(root->operand(1)->result_accuracy().mode(),
+            ResultAccuracy::DEFAULT);
+  EXPECT_DOUBLE_EQ(root->operand(1)->result_accuracy().tolerance().rtol(),
+                   1e-3);
+  EXPECT_EQ(root->operand(1)->result_accuracy().tolerance().ulps(), 1);
+
+  // Opcodes without result_accuracy support must remain unannotated.
+  HloInstruction* sqrt_hi = root->mutable_operand(2);
+  ASSERT_OK(entry->ReplaceWithNewInstruction(
+      sqrt_hi, HloInstruction::CreateUnary(sqrt_hi->shape(), HloOpcode::kAbs,
+                                           entry->parameter_instruction(1))));
+  EXPECT_FALSE(root->operand(2)->has_result_accuracy());
+
+  HloInstruction* tanh_hi = root->mutable_operand(3);
+  ASSERT_OK(entry->ReplaceWithNewInstruction(
+      tanh_hi, HloInstruction::CreateBinary(tanh_hi->shape(),
+                                            HloOpcode::kMultiply, abs0, abs0)));
+  EXPECT_FALSE(root->operand(3)->has_result_accuracy());
+
+  // Forwarding to a live upstream instruction must not mutate its accuracy.
+  HloInstruction* rsqrt_cancel = root->mutable_operand(4);
+  HloInstruction* upstream_sqrt = root->mutable_operand(5);
+  ASSERT_OK(entry->ReplaceInstruction(rsqrt_cancel, upstream_sqrt));
+  EXPECT_FALSE(upstream_sqrt->has_result_accuracy());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> reparsed,
+                       ParseAndReturnVerifiedModule(module->ToString()));
+  EXPECT_NE(reparsed, nullptr);
+}
+
 std::unique_ptr<HloComputation> MakeAddChainComputation(
     int num_instructions, absl::string_view name = "add_chain") {
   const Shape shape = ShapeUtil::MakeShape(F32, {4});
