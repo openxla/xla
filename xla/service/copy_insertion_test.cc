@@ -44,6 +44,7 @@ limitations under the License.
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
+#include "xla/hlo/analysis/hlo_reachability.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -78,10 +79,16 @@ class CopyInsertionTestPeer {
     return copy_insertion.AddCopiesToResolveInterference(
         module, /*execution_threads=*/{});
   }
+  static absl::Status OrderPredecessorReadersBeforeInPlaceCopies(
+      CopyInsertion& copy_insertion, HloModule* module) {
+    return copy_insertion.OrderPredecessorReadersBeforeInPlaceCopies(
+        module, /*execution_threads=*/{});
+  }
 };
 
 namespace {
 
+using ::testing::IsEmpty;
 using ::testing::NotNull;
 using ::testing::UnorderedElementsAre;
 
@@ -2048,7 +2055,8 @@ TEST_F(CopyInsertionTest, SwizzlingWhileDisabledCopies) {
       HloInstruction::CreateTuple({constant1, constant2}));
   auto xla_while = builder.AddInstruction(
       HloInstruction::CreateWhile(loop_state_shape, condition, body, tuple));
-  xla_while->set_frontend_attribute(kXlaDisableWhileLoopCopies, "true");
+  xla_while->set_frontend_attribute(frontend::kXlaDisableWhileLoopCopies,
+                                    "true");
   module->AddEntryComputation(builder.Build());
 
   InsertCopies(module.get());
@@ -3617,6 +3625,209 @@ ENTRY main {
   EXPECT_EQ(CountCopies(*module), 1);
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               op::Scatter(op::Copy(op::Iota()), op::Fusion(), op::Iota()));
+}
+
+TEST_F(CopyInsertionTest, InPlaceCopyIsOrderedAfterPredecessorReaders) {
+  // `g` reads the scatter operand and is a predecessor of the scatter, so it
+  // must execute before the scatter anyway. Ordering it before the copy that
+  // is added for the scatter operand lets copy removal prove that the copy is
+  // redundant even when other in-place copies of the same buffer are present,
+  // e.g. for chains of gather-then-scatter updates of a loop-carried table.
+  // `n` also reads the operand but is not a predecessor of the scatter, so it
+  // must not be ordered before the copy.
+  absl::string_view hlo_string = R"(
+HloModule Module
+
+assign {
+  lhs = f32[] parameter(0)
+  ROOT rhs = f32[] parameter(1)
+}
+
+ENTRY main {
+  t = f32[8,4] parameter(0)
+  idx = s32[2,1] parameter(1)
+  upd = f32[2,4] parameter(2)
+  g = f32[2,4] gather(t, idx), offset_dims={1}, collapsed_slice_dims={0},
+      start_index_map={0}, index_vector_dim=1, slice_sizes={1,4}
+  new_rows = f32[2,4] add(g, upd)
+  n = f32[8,4] negate(t)
+  t_next = f32[8,4] scatter(t, idx, new_rows), update_window_dims={1},
+      inserted_window_dims={0}, scatter_dims_to_operand_dims={0},
+      index_vector_dim=1, to_apply=assign
+  ROOT out = (f32[8,4], f32[8,4]) tuple(t_next, n)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  CopyInsertion copy_insertion(&alias_info_);
+  copy_insertion.set_order_predecessor_readers_before_in_place_copies(true);
+  ASSERT_OK(CopyInsertionTestPeer::AddCopiesToResolveInterference(
+      copy_insertion, module.get()));
+  ASSERT_OK(CopyInsertionTestPeer::OrderPredecessorReadersBeforeInPlaceCopies(
+      copy_insertion, module.get()));
+
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* scatter = entry->GetInstructionWithName("t_next");
+  ASSERT_THAT(scatter, op::Scatter(op::Copy(op::Parameter(0)), op::Parameter(1),
+                                   op::Add()));
+  EXPECT_THAT(scatter->operand(0)->control_predecessors(),
+              UnorderedElementsAre(entry->GetInstructionWithName("g")));
+}
+
+TEST_F(CopyInsertionTest, ReaderStaysOrderedBeforeInPlaceOpAfterCopyRemoval) {
+  // `reader` reaches the in-place `t_next` only through `tup`, which
+  // TupleSimplifier removes before copy removal. `t_next` overwrites `t` in
+  // place, so either the copy of `t` is kept, or `reader` must still be
+  // ordered before `t_next`.
+  absl::string_view hlo_string = R"(
+HloModule Module
+
+ENTRY main {
+  p0 = f32[16,128] parameter(0)
+  upd = f32[1,128] parameter(1)
+  idx = s32[] parameter(2)
+  c0 = s32[] constant(0)
+  t = f32[16,128] add(p0, p0)
+  reader = f32[16,128] negate(t)
+  tup = (s32[], f32[16,128]) tuple(idx, reader)
+  idx_gte = s32[] get-tuple-element(tup), index=0
+  out_reader = f32[16,128] get-tuple-element(tup), index=1
+  t_next = f32[16,128] dynamic-update-slice(t, upd, idx_gte, c0)
+  ROOT out = (f32[16,128], f32[16,128]) tuple(t_next, out_reader)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  CopyInsertion copy_insertion(&alias_info_);
+  copy_insertion.set_order_predecessor_readers_before_in_place_copies(true);
+  ASSERT_OK(copy_insertion.Run(module.get()).status());
+
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* reader = entry->GetInstructionWithName("reader");
+  const HloInstruction* t_next = entry->GetInstructionWithName("t_next");
+  EXPECT_TRUE(t_next->operand(0)->opcode() == HloOpcode::kCopy ||
+              HloReachabilityMap::Build(entry)->IsReachable(reader, t_next))
+      << module->ToString();
+}
+
+TEST_F(CopyInsertionTest, AsyncStartIsNotOrderedBeforeInPlaceCopy) {
+  // `start` reads `t` until `done`, so ordering `start` before the copy added
+  // for the in-place `t_next` would not order the read.
+  absl::string_view hlo_string = R"(
+HloModule Module
+
+async_comp {
+  p = f32[16,128] parameter(0)
+  ROOT n = f32[16,128] negate(p)
+}
+
+ENTRY main {
+  p0 = f32[16,128] parameter(0)
+  idx = s32[] parameter(1)
+  c0 = s32[] constant(0)
+  t = f32[16,128] add(p0, p0)
+  start = ((f32[16,128]), f32[16,128], s32[]) async-start(t), calls=async_comp
+  done = f32[16,128] async-done(start)
+  upd = f32[1,128] slice(done), slice={[0:1], [0:128]}
+  ROOT t_next = f32[16,128] dynamic-update-slice(t, upd, idx, c0)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  CopyInsertion copy_insertion(&alias_info_);
+  copy_insertion.set_order_predecessor_readers_before_in_place_copies(true);
+  ASSERT_OK(CopyInsertionTestPeer::AddCopiesToResolveInterference(
+      copy_insertion, module.get()));
+  ASSERT_OK(CopyInsertionTestPeer::OrderPredecessorReadersBeforeInPlaceCopies(
+      copy_insertion, module.get()));
+
+  const HloInstruction* t_next =
+      module->entry_computation()->GetInstructionWithName("t_next");
+  ASSERT_THAT(t_next, op::DynamicUpdateSlice(op::Copy(op::Add()), op::Slice(),
+                                             op::Parameter(1), op::Constant()));
+  EXPECT_THAT(t_next->operand(0)->control_predecessors(), IsEmpty());
+}
+
+TEST_F(CopyInsertionTest, InPlaceCopiesOfSharedOperandAreNotChained) {
+  // Both scatters update their own copy of `b`. The copy added for the second
+  // scatter must not be ordered after the copy added for the first one: the
+  // copies are not removable either way, so the edge would only constrain the
+  // schedule.
+  absl::string_view hlo_string = R"(
+HloModule Module
+
+assign {
+  lhs = f32[] parameter(0)
+  ROOT rhs = f32[] parameter(1)
+}
+
+ENTRY main {
+  zero = f32[] constant(0)
+  b = f32[8,4] broadcast(zero), dimensions={}
+  idx = s32[2,1] parameter(0)
+  upd = f32[2,4] parameter(1)
+  t0 = f32[8,4] scatter(b, idx, upd), update_window_dims={1},
+      inserted_window_dims={0}, scatter_dims_to_operand_dims={0},
+      index_vector_dim=1, to_apply=assign
+  g = f32[2,4] gather(t0, idx), offset_dims={1}, collapsed_slice_dims={0},
+      start_index_map={0}, index_vector_dim=1, slice_sizes={1,4}
+  t1 = f32[8,4] scatter(b, idx, g), update_window_dims={1},
+      inserted_window_dims={0}, scatter_dims_to_operand_dims={0},
+      index_vector_dim=1, to_apply=assign
+  ROOT out = (f32[8,4], f32[8,4]) tuple(t0, t1)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  CopyInsertion copy_insertion(&alias_info_);
+  copy_insertion.set_order_predecessor_readers_before_in_place_copies(true);
+  ASSERT_OK(CopyInsertionTestPeer::AddCopiesToResolveInterference(
+      copy_insertion, module.get()));
+  ASSERT_OK(CopyInsertionTestPeer::OrderPredecessorReadersBeforeInPlaceCopies(
+      copy_insertion, module.get()));
+
+  HloComputation* entry = module->entry_computation();
+  for (absl::string_view name : {"t0", "t1"}) {
+    const HloInstruction* scatter = entry->GetInstructionWithName(name);
+    ASSERT_THAT(scatter, op::Scatter(op::Copy(op::Broadcast()),
+                                     op::Parameter(0), ::testing::_))
+        << name;
+    EXPECT_THAT(scatter->operand(0)->control_predecessors(), IsEmpty()) << name;
+  }
+}
+
+TEST_F(CopyInsertionTest, InPlaceCopyIsNotOrderedAfterReadersByDefault) {
+  absl::string_view hlo_string = R"(
+HloModule Module
+
+assign {
+  lhs = f32[] parameter(0)
+  ROOT rhs = f32[] parameter(1)
+}
+
+ENTRY main {
+  t = f32[8,4] parameter(0)
+  idx = s32[2,1] parameter(1)
+  upd = f32[2,4] parameter(2)
+  g = f32[2,4] gather(t, idx), offset_dims={1}, collapsed_slice_dims={0},
+      start_index_map={0}, index_vector_dim=1, slice_sizes={1,4}
+  new_rows = f32[2,4] add(g, upd)
+  ROOT t_next = f32[8,4] scatter(t, idx, new_rows), update_window_dims={1},
+      inserted_window_dims={0}, scatter_dims_to_operand_dims={0},
+      index_vector_dim=1, to_apply=assign
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  CopyInsertion copy_insertion(&alias_info_);
+  ASSERT_OK(CopyInsertionTestPeer::AddCopiesToResolveInterference(
+      copy_insertion, module.get()));
+
+  const HloInstruction* scatter =
+      module->entry_computation()->GetInstructionWithName("t_next");
+  ASSERT_THAT(scatter, op::Scatter(op::Copy(op::Parameter(0)), op::Parameter(1),
+                                   op::Add()));
+  EXPECT_THAT(scatter->operand(0)->control_predecessors(), IsEmpty());
 }
 
 TEST_F(CopyInsertionTest, VariadicScatterSharedOperand) {
@@ -6209,7 +6420,7 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(hlo_string));
   CopyInsertion copy_insertion(&alias_info_,
                                /*use_region_based_live_range_analysis=*/-1);
-  ASSERT_THAT(copy_insertion.Run(module.get()), ::absl_testing::IsOk());
+  ASSERT_THAT(copy_insertion.Run(module.get()), absl_testing::IsOk());
 
   HloComputation* branch_0 = module->GetComputationWithName("branch_0");
   HloComputation* branch_1 = module->GetComputationWithName("branch_1");
@@ -6266,7 +6477,7 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(hlo_string));
   CopyInsertion copy_insertion(&alias_info_,
                                /*use_region_based_live_range_analysis=*/-1);
-  ASSERT_THAT(copy_insertion.Run(module.get()), ::absl_testing::IsOk());
+  ASSERT_THAT(copy_insertion.Run(module.get()), absl_testing::IsOk());
 
   EXPECT_EQ(CountCopies(*module), 0);
 
@@ -6278,6 +6489,326 @@ ENTRY main {
   ASSERT_NE(cond, nullptr);
   EXPECT_EQ(&alias_analysis->GetUniqueBufferAt(e),
             &alias_analysis->GetUniqueBufferAt(cond, {0}));
+}
+
+TEST_F(CopyInsertionTest, DoesNotInsertCopiesInsideNestedFusionComputation) {
+  constexpr absl::string_view kHlo = R"(
+HloModule NestedFusionNoInternalCopy
+
+dus_stage {
+  p0 = s32[4,4] parameter(0)
+  slice = s32[1,1] slice(p0), slice={[0:1], [0:1]}
+  one = s32[1,1] constant({{1}})
+  add = s32[1,1] add(slice, one)
+  c1 = s32[] constant(1)
+  c0 = s32[] constant(0)
+  ROOT dus = s32[4,4] dynamic-update-slice(p0, add, c1, c0)
+}
+
+transpose_stage {
+  p0 = s32[4,4] parameter(0)
+  ROOT tr = s32[4,4] transpose(p0), dimensions={1,0}
+}
+
+outer_fusion_comp {
+  outer_p0 = s32[4,4] parameter(0)
+  stage_0 = s32[4,4] fusion(outer_p0), kind=kLoop, calls=dus_stage
+  stage_1 = s32[4,4] fusion(stage_0), kind=kLoop, calls=transpose_stage
+  ROOT out = (s32[4,4], s32[4,4]) tuple(stage_0, stage_1)
+}
+
+ENTRY main {
+  p0 = s32[4,4] parameter(0)
+  fused = (s32[4,4], s32[4,4]) fusion(p0), kind=kCustom, calls=outer_fusion_comp
+  gte_0 = s32[4,4] get-tuple-element(fused), index=0
+  gte_1 = s32[4,4] get-tuple-element(fused), index=1
+  ROOT root = (s32[4,4], s32[4,4]) tuple(gte_1, gte_0)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  InsertCopies(module.get());
+
+  HloComputation* outer_fusion_comp =
+      module->GetComputationWithName("outer_fusion_comp");
+  ASSERT_NE(outer_fusion_comp, nullptr);
+  EXPECT_EQ(CountCopies(*outer_fusion_comp), 0);
+  EXPECT_GT(CountCopies(*module->entry_computation()), 0);
+}
+
+TEST_F(CopyInsertionTest, RegionAnalysisElidesCopyWithManyUnorderedReaders) {
+  absl::string_view hlo_string = R"hlo(
+HloModule RegionAnalysisManyUnorderedReaders
+
+ENTRY main {
+  p0 = f32[16] parameter(0)
+  upd = f32[1] parameter(1)
+  idx = s32[] parameter(2)
+  src = f32[16] add(p0, p0)
+  r0 = f32[16] negate(src)
+  r1 = f32[16] negate(src)
+  r2 = f32[16] negate(src)
+  r3 = f32[16] negate(src)
+  r4 = f32[16] negate(src)
+  r5 = f32[16] negate(src)
+  r6 = f32[16] negate(src)
+  r7 = f32[16] negate(src)
+  anchor = f32[1] slice(r0), slice={[0:1]}
+  upd_anchored = f32[1] add(upd, anchor)
+  dus = f32[16] dynamic-update-slice(src, upd_anchored, idx)
+  ROOT out = (f32[16], f32[16], f32[16], f32[16], f32[16],
+              f32[16], f32[16], f32[16], f32[16])
+      tuple(dus, r0, r1, r2, r3, r4, r5, r6, r7)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  CopyInsertion copy_insertion(&alias_info_,
+                               /*use_region_based_live_range_analysis=*/-1);
+  ASSERT_THAT(copy_insertion.Run(module.get()), absl_testing::IsOk());
+
+  EXPECT_EQ(CountCopies(*module), 0);
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* dus = entry->GetInstructionWithName("dus");
+  ASSERT_NE(dus, nullptr);
+  std::unique_ptr<HloReachabilityMap> reachability =
+      HloReachabilityMap::Build(entry);
+  for (int i = 0; i < 8; ++i) {
+    const HloInstruction* reader =
+        entry->GetInstructionWithName(absl::StrCat("r", i));
+    ASSERT_NE(reader, nullptr);
+    EXPECT_TRUE(reachability->IsReachable(reader, dus)) << reader->name();
+  }
+}
+
+TEST_F(CopyInsertionTest,
+       RegionAnalysisPreservesCopyWhenPostUpdateReadInterferes) {
+  absl::string_view hlo_string = R"hlo(
+HloModule RegionAnalysisPostUpdateReadInterferes
+
+ENTRY main {
+  p0 = f32[16] parameter(0)
+  upd = f32[1] parameter(1)
+  idx = s32[] parameter(2)
+  src = f32[16] add(p0, p0)
+  r0 = f32[16] negate(src)
+  r1 = f32[16] negate(src)
+  r2 = f32[16] negate(src)
+  r3 = f32[16] negate(src)
+  anchor = f32[1] slice(r0), slice={[0:1]}
+  upd_anchored = f32[1] add(upd, anchor)
+  dus = f32[16] dynamic-update-slice(src, upd_anchored, idx)
+  post_read = f32[16] add(src, dus)
+  ROOT out = (f32[16], f32[16], f32[16], f32[16], f32[16], f32[16])
+      tuple(dus, post_read, r0, r1, r2, r3)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  CopyInsertion copy_insertion(&alias_info_,
+                               /*use_region_based_live_range_analysis=*/-1);
+  ASSERT_THAT(copy_insertion.Run(module.get()), absl_testing::IsOk());
+
+  EXPECT_EQ(CountCopies(*module), 1);
+}
+
+TEST_F(CopyInsertionTest,
+       RegionAnalysisElidesConditionalPassthroughIntoAsyncOp) {
+  absl::string_view hlo_string = R"hlo(
+HloModule ConditionalPassthroughIntoAsyncOp
+
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+while_cond {
+  p = (s32[], f32[16]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  limit = s32[] constant(4)
+  ROOT lt = pred[] compare(i, limit), direction=LT
+}
+
+while_body {
+  p = (s32[], f32[16]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  acc = f32[16] get-tuple-element(p), index=1
+  one = s32[] constant(1)
+  next_i = s32[] add(i, one)
+  next_acc = f32[16] add(acc, acc)
+  ROOT out = (s32[], f32[16]) tuple(next_i, next_acc)
+}
+
+branch_zero {
+  p = () parameter(0)
+  z = f32[] constant(0)
+  b = f32[16] broadcast(z), dimensions={}
+  ROOT out = (f32[16]) tuple(b)
+}
+
+branch_passthrough {
+  p = (f32[16]) parameter(0)
+  v = f32[16] get-tuple-element(p), index=0
+  ROOT out = (f32[16]) tuple(v)
+}
+
+rs_comp {
+  p = f32[16] parameter(0)
+  ROOT rs = f32[8] reduce-scatter(p), replica_groups={{0,1}}, dimensions={0},
+      to_apply=add_f32
+}
+
+ENTRY main {
+  branch_idx = s32[] parameter(0)
+  c0 = s32[] constant(0)
+  z = f32[] constant(0)
+  init_acc = f32[16] broadcast(z), dimensions={}
+  init = (s32[], f32[16]) tuple(c0, init_acc)
+  loop = (s32[], f32[16]) while(init), condition=while_cond, body=while_body
+  acc = f32[16] get-tuple-element(loop), index=1
+  empty = () tuple()
+  b1_arg = (f32[16]) tuple(acc)
+  cond = (f32[16]) conditional(branch_idx, empty, b1_arg),
+      branch_computations={branch_zero, branch_passthrough}
+  cond_out = f32[16] get-tuple-element(cond), index=0
+  rs_start = ((f32[16]), f32[8]) async-start(cond_out), calls=rs_comp
+  ROOT rs_done = f32[8] async-done(rs_start)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  CopyInsertion copy_insertion(&alias_info_,
+                               /*use_region_based_live_range_analysis=*/-1);
+  ASSERT_THAT(copy_insertion.Run(module.get()), absl_testing::IsOk());
+
+  const HloComputation* branch_passthrough =
+      module->GetComputationWithName("branch_passthrough");
+  const HloComputation* branch_zero =
+      module->GetComputationWithName("branch_zero");
+  ASSERT_NE(branch_passthrough, nullptr);
+  ASSERT_NE(branch_zero, nullptr);
+  EXPECT_EQ(CountCopies(*branch_passthrough), 0);
+  EXPECT_EQ(CountCopies(*branch_zero), 0);
+}
+
+TEST_F(CopyInsertionTest, RegionAnalysisHandlesHighFanoutConstantConditional) {
+  constexpr int kNumOutputs = 1024;
+  std::string types;
+  std::string zero_elems;
+  std::string true_ops;
+  std::string true_elems;
+  for (int i = 0; i < kNumOutputs; ++i) {
+    if (i > 0) {
+      absl::StrAppend(&types, ", ");
+      absl::StrAppend(&zero_elems, ", ");
+      absl::StrAppend(&true_elems, ", ");
+    }
+    absl::StrAppend(&types, "f32[]");
+    absl::StrAppend(&zero_elems, "z");
+    absl::StrAppend(&true_ops, "  k_", i, " = f32[] constant(", i + 1, ")\n");
+    absl::StrAppend(&true_ops, "  val_", i, " = f32[] add(x, k_", i, ")\n");
+    absl::StrAppend(&true_elems, "val_", i);
+  }
+  const std::string hlo_string = absl::StrCat(
+      "HloModule high_fanout_constant_conditional\n\n"
+      "false_branch {\n"
+      "  p = () parameter(0)\n"
+      "  z = f32[] constant(0)\n"
+      "  ROOT t = (",
+      types, ") tuple(", zero_elems,
+      ")\n}\n\n"
+      "true_branch {\n"
+      "  x = f32[] parameter(0)\n",
+      true_ops, "  ROOT t = (", types, ") tuple(", true_elems,
+      ")\n}\n\n"
+      "ENTRY main {\n"
+      "  branch_idx = s32[] parameter(0)\n"
+      "  x = f32[] parameter(1)\n"
+      "  empty = () tuple()\n"
+      "  ROOT out = (",
+      types,
+      ") conditional(branch_idx, empty, x), "
+      "branch_computations={false_branch, true_branch}\n"
+      "}\n");
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  CopyInsertion copy_insertion(&alias_info_,
+                               /*use_region_based_live_range_analysis=*/-1);
+  ASSERT_THAT(copy_insertion.Run(module.get()), absl_testing::IsOk());
+
+  const HloComputation* false_branch =
+      module->GetComputationWithName("false_branch");
+  const HloComputation* true_branch =
+      module->GetComputationWithName("true_branch");
+  ASSERT_NE(false_branch, nullptr);
+  ASSERT_NE(true_branch, nullptr);
+  EXPECT_EQ(CountCopies(*false_branch), kNumOutputs);
+  EXPECT_EQ(CountCopies(*true_branch), 0);
+}
+
+TEST_F(CopyInsertionTest,
+       RegionAnalysisDoesNotIntroduceControlDependencyCycleThroughDagEdge) {
+  absl::string_view hlo_string = R"hlo(
+HloModule no_control_dep_cycle
+
+id_false {
+  x = s32[] parameter(0)
+  cf = s32[] constant(9)
+  cf2 = s32[] constant(8)
+  ROOT out = (s32[], s32[]) tuple(cf, cf2)
+}
+
+branch_true {
+  bp = (s32[], s32[]) parameter(0)
+  d_val = s32[] get-tuple-element(bp), index=0
+  sh1 = s32[] get-tuple-element(bp), index=1
+  sa = s32[] custom-call(sh1, d_val), custom_call_target="InPlace",
+      output_to_operand_aliasing={{}: (0, {})},
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+  sb = s32[] negate(sh1),
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+  d3 = s32[] add(d_val, sb)
+  ROOT out = (s32[], s32[]) tuple(sa, d3)
+}
+
+make_d0 {
+  x = s32[] parameter(0)
+  ROOT d0 = s32[] copy(x)
+}
+
+ENTRY main {
+  p0 = s32[] parameter(0)
+  p_false = s32[] parameter(1)
+  idx_outer = s32[] parameter(2)
+  d_call = s32[] call(p0), to_apply=make_d0
+  bt_in = (s32[], s32[]) tuple(d_call, p0)
+  mc = (s32[], s32[]) conditional(idx_outer, bt_in, p_false),
+      branch_computations={branch_true, id_false}
+  ROOT final = ((s32[], s32[])) tuple(mc)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  CopyInsertion copy_insertion(&alias_info_,
+                               /*use_region_based_live_range_analysis=*/-1);
+  ASSERT_THAT(copy_insertion.Run(module.get()), absl_testing::IsOk());
+
+  // Verify every computation remains a DAG across both data and control edges.
+  for (const HloComputation* comp : module->computations()) {
+    std::vector<HloInstruction*> postorder = comp->MakeInstructionPostOrder();
+    ASSERT_EQ(postorder.size(), comp->instruction_count());
+    for (const HloInstruction* instr : postorder) {
+      auto instr_it = absl::c_find(postorder, instr);
+      for (const HloInstruction* op : instr->operands()) {
+        EXPECT_LT(absl::c_find(postorder, op), instr_it);
+      }
+      for (const HloInstruction* pred : instr->control_predecessors()) {
+        EXPECT_LT(absl::c_find(postorder, pred), instr_it);
+      }
+    }
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(CondOrder, CopyInsertionCondOrderTest,

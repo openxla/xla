@@ -28,7 +28,6 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/types/span.h"
 #include "tsl/platform/numa.h"
 #include "xla/stream_executor/activate_context.h"
 #include "xla/stream_executor/allocator_stats.h"
@@ -150,6 +149,17 @@ class StreamExecutor {
     return absl::UnimplementedError("Physical allocation is not supported");
   }
 
+  // Creates a MemoryAllocator whose physical memory is placed on locality
+  // domain `locality_domain_id` of this device. Backends without
+  // locality-domain memory placement return Unimplemented without falling back
+  // to ordinary device memory.
+  virtual absl::StatusOr<std::unique_ptr<MemoryAllocator>>
+  CreateLocalityDomainMemoryAllocator(int /*locality_domain_id*/) {
+    return absl::UnimplementedError(
+        "Locality-domain memory allocators are not implemented by this "
+        "executor");
+  }
+
   // Obtains metadata about the underlying device.
   // The value is cached on first use.
   virtual const DeviceDescription& GetDeviceDescription() const = 0;
@@ -195,12 +205,6 @@ class StreamExecutor {
   // for the loaded module. Otherwise, returns the error which has occurred.
   virtual absl::StatusOr<ModuleHandle> LoadModule(
       const MultiModuleLoaderSpec& spec) {
-    return absl::UnimplementedError("Not Implemented");
-  }
-
-  // Creates a shared constant using the content provided.
-  virtual absl::StatusOr<std::shared_ptr<DeviceAddressBase>>
-  CreateOrShareConstant(Stream* stream, absl::Span<const uint8_t> content) {
     return absl::UnimplementedError("Not Implemented");
   }
 

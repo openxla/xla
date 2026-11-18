@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -289,20 +290,20 @@ void UpdateDDNums(DotDimensionNumbers* new_ddnums, int64_t reshaped_dim,
                   bool lhs) {
   auto update_dims =
       [&reshaped_dim](tsl::protobuf::RepeatedField<int64_t>* dims) {
-        bool add_reshaped_dim = false;
-        if (absl::c_linear_search(*dims, reshaped_dim)) {
-          add_reshaped_dim = true;
+        std::optional<int64_t> insert_pos;
+        if (auto it = absl::c_find(*dims, reshaped_dim); it != dims->end()) {
+          insert_pos = it - dims->begin();
         }
         for (int64_t& dim : *dims) {
           if (reshaped_dim <= dim) {
             dim += 1;
           }
         }
-        if (add_reshaped_dim) {
+        if (insert_pos.has_value()) {
           dims->Add(reshaped_dim);
-          // Sort the dimensions (assumes they were sorted before the addition)
-          for (int64_t i = dims->size() - 1;
-               i >= 1 && dims->at(i) < dims->at(i - 1); i--) {
+          // Contracting and batch dimensions pair by list position, so insert
+          // at the original position rather than sorting by dimension index.
+          for (int64_t i = dims->size() - 1; i > *insert_pos; --i) {
             dims->SwapElements(i - 1, i);
           }
         }
@@ -549,12 +550,13 @@ std::optional<WindowedEinsumConfig> GetWindowedEinsumConfiguration(
           PartitionedHlo(partitioned_rhs->hlo(), partitioned_rhs->base_shape(),
                          partitioned_rhs->state());
 
-      // Check if contracting dimension sharding requires lhs/rhs resharding.
-      if (RequiresTransposeSharding(lhs->sharding(), rhs->sharding(),
-                                    dims_mapping.contracting_dims) &&
-          rhs_sharding_transposed_to_match_lhs.has_value() &&
-          lhs_sharding_transposed_to_match_rhs.has_value()) {
-        if (ShapeSizeInBytes(lhs->shape()) < ShapeSizeInBytes(rhs->shape())) {
+      // Check if contracting dimension sharding requires lhs/rhs resharding due
+      // to differing dimension shard counts or device order.
+      if (rhs_sharding_transposed_to_match_lhs.has_value() &&
+          lhs_sharding_transposed_to_match_rhs.has_value() &&
+          lhs_sharding != *rhs_sharding_transposed_to_match_lhs) {
+        if (ShapeSizeInBytes(new_lhs.hlo()->shape()) <
+            ShapeSizeInBytes(new_rhs.hlo()->shape())) {
           new_lhs = new_lhs.Reshard(*rhs_sharding_transposed_to_match_lhs);
         } else {
           new_rhs = new_rhs.Reshard(*lhs_sharding_transposed_to_match_rhs);
@@ -930,11 +932,12 @@ absl::StatusOr<HloInstruction*> EmitWindowedDotGeneral(
     rhs = rhs.PadWithZero();
   }
 
-  // Check if contracting dimension sharding requires lhs/rhs resharding.
-  if (RequiresTransposeSharding(lhs.hlo()->sharding(), rhs.hlo()->sharding(),
-                                dims_mapping.contracting_dims) &&
+  // Check if contracting dimension sharding requires lhs/rhs resharding due to
+  // differing dimension shard counts or device order.
+  if (operands_sharded_at_contracting_dims &&
       rhs_sharding_transposed_to_match_lhs.has_value() &&
-      lhs_sharding_transposed_to_match_rhs.has_value()) {
+      lhs_sharding_transposed_to_match_rhs.has_value() &&
+      lhs.sharding() != *rhs_sharding_transposed_to_match_lhs) {
     if (ShapeSizeInBytes(lhs.hlo()->shape()) <
         ShapeSizeInBytes(rhs.hlo()->shape())) {
       lhs = lhs.Reshard(*rhs_sharding_transposed_to_match_lhs).PadWithZero();
@@ -4382,8 +4385,35 @@ absl::Status SpmdPartitioningVisitor::HandleDotHelper(
           HloSharding::V3ToV2Sharding(v2_output_sharding.named_sharding());
     }
 
-    PartitionedHloMX lhs_mx(lhs_operand, lhs_scale);
-    PartitionedHloMX rhs_mx(rhs_operand, rhs_scale);
+    // The sharded block-scaled dot infers the block size from the shard shapes,
+    // so each shard along the contracting dimension must hold whole blocks.
+    // Check against both scales since PartitionDot may reshard one operand to
+    // the other's contracting sharding. Otherwise, replicate that dimension.
+    const int64_t k_dim = lhs_operand.base_shape().dimensions().size() - 1;
+    const int64_t k = lhs_operand.base_shape().dimensions(k_dim);
+    auto holds_whole_blocks = [&](const PartitionedHlo& scale,
+                                  int64_t k_shards) {
+      const int64_t scale_k = scale.base_shape().dimensions(k_dim);
+      return scale_k > 0 && k % scale_k == 0 && scale_k % k_shards == 0;
+    };
+    auto reshard_to_whole_blocks = [&](const PartitionedHlo& operand) {
+      if (!operand.sharding().IsTiled()) {
+        return operand;
+      }
+      const int64_t k_shards = ShardCountAtDim(operand.sharding(), k_dim);
+      if (k_shards == 1 || (holds_whole_blocks(lhs_scale, k_shards) &&
+                            holds_whole_blocks(rhs_scale, k_shards))) {
+        return operand;
+      }
+      return operand.Reshard(
+          hlo_sharding_util::PartiallyReplicateTiledShardingOnDims(
+              operand.sharding(), {k_dim}));
+    };
+    const PartitionedHlo lhs = reshard_to_whole_blocks(lhs_operand);
+    const PartitionedHlo rhs = reshard_to_whole_blocks(rhs_operand);
+
+    PartitionedHloMX lhs_mx(lhs, lhs_scale.Reshard(lhs.sharding()));
+    PartitionedHloMX rhs_mx(rhs, rhs_scale.Reshard(rhs.sharding()));
 
     ABSL_ASSIGN_OR_RETURN(
         partitioned_dot,
@@ -5047,17 +5077,29 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
       }
       // Mask off invalid data in collapsed dimensions.
       for (int64_t dim : dims_to_mask) {
+        int64_t dim_size = reduce_outside->operand(0)->shape().dimensions(dim);
+        HloInstruction* slice_offset = slice_offsets[dim];
+        PrimitiveType index_type =
+            (dim_size >= std::numeric_limits<int32_t>::max() ||
+             padded_shape.dimensions(dim) >=
+                 std::numeric_limits<int32_t>::max() ||
+             slice_offset->shape().element_type() == S64)
+                ? S64
+                : S32;
         auto* iota = body->AddInstruction(HloInstruction::CreateIota(
-            ShapeUtil::ChangeElementType(operand0->shape(), S32), dim));
+            ShapeUtil::ChangeElementType(operand0->shape(), index_type), dim));
+        if (slice_offset->shape().element_type() != index_type) {
+          slice_offset = body->AddInstruction(HloInstruction::CreateConvert(
+              ShapeUtil::MakeShape(index_type, {}), slice_offset));
+        }
         auto* add = body->AddInstruction(HloInstruction::CreateBinary(
             iota->shape(), HloOpcode::kAdd, iota,
             body->AddInstruction(HloInstruction::CreateBroadcast(
-                iota->shape(), slice_offsets[dim], {}))));
+                iota->shape(), slice_offset, {}))));
         auto* limit = body->AddInstruction(HloInstruction::CreateBroadcast(
             iota->shape(),
-            body->AddInstruction(
-                HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(
-                    reduce_outside->operand(0)->shape().dimensions(dim)))),
+            body->AddInstruction(HloInstruction::CreateConstant(
+                LiteralUtil::CreateR0(index_type, dim_size))),
             {}));
         auto* compare = body->AddInstruction(HloInstruction::CreateCompare(
             ShapeUtil::ChangeElementType(iota->shape(), PRED), add, limit,

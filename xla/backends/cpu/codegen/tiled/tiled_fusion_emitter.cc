@@ -488,10 +488,11 @@ absl::StatusOr<KernelDefinition<MlirKernelSource>> EmitTiledFusionKernelImpl(
   ABSL_ASSIGN_OR_RETURN(
       mlir::OwningOpRef<mlir::ModuleOp> module,
       xtile::EmitXTileModule(name, fusion, tiled_computation, context,
-                             /*opaque_args_types=*/{},
+                             /*collective_spec=*/{},
                              /*gpu_cc=*/std::nullopt,
                              /*num_tiles_per_pid=*/
-                             CeilOfRatio(num_parallel_tiles, num_work_groups)));
+                             CeilOfRatio(num_parallel_tiles, num_work_groups),
+                             /*is_cpu=*/true));
   return CreateTiledKernelDefinition(context, fusion, buffer_assignment, name,
                                      num_work_groups, std::move(module));
 }

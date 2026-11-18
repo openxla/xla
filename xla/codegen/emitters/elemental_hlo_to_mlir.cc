@@ -55,6 +55,7 @@ limitations under the License.
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/ImplicitLocOpBuilder.h"
+#include "mlir/IR/Location.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/TypeRange.h"
 #include "mlir/IR/TypeUtilities.h"
@@ -80,6 +81,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/transforms/simplifiers/gather_simplifier.h"
 #include "xla/hlo/translate/hlo_to_mhlo/hlo_utils.h"
@@ -145,6 +147,7 @@ static auto& kUnsupportedOps =
                                    HloOpcode::kCopyDone,
                                    HloOpcode::kCopyStart,
                                    HloOpcode::kCustomCall,
+                                   HloOpcode::kDotGeneral,
                                    HloOpcode::kDynamicReshape,
                                    HloOpcode::kFft,
                                    HloOpcode::kFusion,
@@ -607,12 +610,12 @@ absl::StatusOr<SmallVector<Value, 1>> EmitDot(
     MLIRContext* mlir_context) {
   VLOG(10) << "EmitDot: " << instr->ToString();
 
-  if (!algorithm_util::IsSupportedByElementalIrEmitter(
+  if (!algorithm_util::IsSupportedByElementalDotEmitter(
           instr->precision_config().algorithm())) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("Algorithm not supported by the ElementalIrEmitter: %s",
-                        PrecisionConfig::Algorithm_Name(
-                            instr->precision_config().algorithm())));
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Algorithm not supported by the ElementalDotEmitter: %s",
+        PrecisionConfig::Algorithm_Name(
+            instr->precision_config().algorithm())));
   }
   auto* dot = DynCast<HloDotInstruction>(instr);
   TF_RET_CHECK(dot != nullptr);
@@ -671,13 +674,29 @@ SmallVector<Value, 1> MapElementwiseOp(
 }  // namespace
 
 SmallVector<Value, 3> ApplyIndexing(IndexingMap map, ValueRange dims,
-                                    ValueRange symbols,
-                                    ImplicitLocOpBuilder& b) {
+                                    ValueRange symbols, ImplicitLocOpBuilder& b,
+                                    bool preserve_result_ranges) {
   SmallVector<Value, 3> results;
+  results.reserve(map.GetNumResults());
+  bool should_preserve_ranges = preserve_result_ranges && !map.IsKnownEmpty();
+  SmallVector<Interval> result_ranges;
+  if (should_preserve_ranges) {
+    result_ranges = map.ComputeResultRanges();
+  }
   for (unsigned int i = 0; i < map.GetNumResults(); ++i) {
-    SmallVector<Value, 1> result;
     IndexingMap sub_map = map.GetSubMap(i);
-    b.createOrFold<ApplyIndexingOp>(result, dims, symbols, std::move(sub_map));
+    // Annotating the op with `xla.range` keeps `ApplyIndexingOp::fold` from
+    // folding it to an operand whose range is not contained in `result_range`.
+    std::optional<Interval> result_range;
+    if (should_preserve_ranges &&
+        sub_map.GetSymbolicMap().GetResult(0).GetType() ==
+            SymbolicExprType::kVariable &&
+        result_ranges[i].IsFeasible() && !result_ranges[i].IsUnconstrained()) {
+      result_range = result_ranges[i];
+    }
+    SmallVector<Value, 1> result;
+    b.createOrFold<ApplyIndexingOp>(result, dims, symbols, std::move(sub_map),
+                                    result_range);
     results.append(result);
   }
   return results;
@@ -940,11 +959,39 @@ absl::StatusOr<SmallVector<Value, 1>> EmitCompare(
     const HloInstruction* instr, llvm::ArrayRef<mlir::Type> arg_types,
     ValueRange operands, ImplicitLocOpBuilder& builder) {
   auto* context = builder.getContext();
+  PrimitiveType element_type = instr->operand(0)->shape().element_type();
   auto direction = mhlo::symbolizeComparisonDirection(
       ComparisonDirectionToString(instr->comparison_direction()));
   mhlo::CompareOp::Properties properties;
   properties.comparison_direction =
       mhlo::ComparisonDirectionAttr::get(context, direction.value());
+  if (primitive_util::IsFloatingPointType(element_type)) {
+    switch (instr->comparison_order()) {
+      case ComparisonOrder::kPartial:
+        properties.compare_type =
+            mhlo::ComparisonTypeAttr::get(context, mhlo::ComparisonType::FLOAT);
+        break;
+      case ComparisonOrder::kTotal:
+        if (!primitive_util::HasNegativeZero(element_type)) {
+          return absl::UnimplementedError(absl::StrCat(
+              "TOTAL comparison order requires ComparisonExpander for ",
+              PrimitiveType_Name(element_type)));
+        }
+        properties.compare_type = mhlo::ComparisonTypeAttr::get(
+            context, mhlo::ComparisonType::TOTALORDER);
+        break;
+      case ComparisonOrder::kWeak:
+        properties.compare_type = mhlo::ComparisonTypeAttr::get(
+            context, mhlo::ComparisonType::WEAKORDER);
+        break;
+    }
+  } else if (primitive_util::IsComplexType(element_type) &&
+             instr->comparison_order() != ComparisonOrder::kPartial) {
+    return absl::UnimplementedError(
+        absl::StrCat(ComparisonOrderToString(instr->comparison_order()),
+                     " comparison order is not supported for ",
+                     PrimitiveType_Name(element_type)));
+  }
   auto result_types = llvm::to_vector(mlir::TypeRange{builder.getI1Type()});
   auto i1 = mhlo::MhloOpToStdScalarOp::mapOpOfType<mhlo::CompareOp>(
       builder.getLoc(), result_types, arg_types,
@@ -1365,7 +1412,49 @@ SmallVector<Value, 2> ProvideParameterRange(
   return scalars;
 }
 
+bool IsLineInfoEnabled(const DebugOptions& debug_options) {
+  return debug_options.xla_gpu_generate_line_info() ||
+         debug_options.xla_gpu_generate_debug_info();
+}
+
+mlir::Location GetInstructionLocation(const HloInstruction& instr,
+                                      MLIRContext* mlir_context) {
+  auto name = mlir::StringAttr::get(mlir_context, instr.name());
+  const OpMetadata& metadata = instr.metadata();
+  if (metadata.source_file().empty()) {
+    return mlir::NameLoc::get(name);
+  }
+  return mlir::NameLoc::get(
+      name, mlir::FileLineColLoc::get(mlir_context, metadata.source_file(),
+                                      metadata.source_line(),
+                                      metadata.source_column()));
+}
+
 namespace {
+
+// Sets the builder's location to the source location of `instr` (if
+// `enabled`) and restores the previous location on destruction.
+class ScopedInstructionLocation {
+ public:
+  ScopedInstructionLocation(const HloInstruction* instr, bool enabled,
+                            ImplicitLocOpBuilder& builder)
+      : builder_(builder) {
+    if (enabled) {
+      prev_loc_ = builder_.getLoc();
+      builder_.setLoc(GetInstructionLocation(*instr, builder_.getContext()));
+    }
+  }
+
+  ~ScopedInstructionLocation() {
+    if (prev_loc_) {
+      builder_.setLoc(prev_loc_);
+    }
+  }
+
+ private:
+  ImplicitLocOpBuilder& builder_;
+  mlir::LocationAttr prev_loc_;  // Null if the location was not changed.
+};
 
 class SubgraphConverter {
  public:
@@ -1383,6 +1472,8 @@ class SubgraphConverter {
         indices_(indices),
         builder_(builder),
         mlir_context_(mlir_context),
+        emit_source_locations_(IsLineInfoEnabled(
+            computation.computation().parent()->config().debug_options())),
         provide_operand_fn_(
             std::bind(std::mem_fn(&SubgraphConverter::ProvideOperand), this,
                       std::placeholders::_1, std::placeholders::_2,
@@ -1417,6 +1508,7 @@ class SubgraphConverter {
   ValueRange indices_;
   ImplicitLocOpBuilder& builder_;
   MLIRContext* mlir_context_;
+  bool emit_source_locations_;
   absl::node_hash_map<std::pair<const HloInstruction*, std::vector<void*>>,
                       SmallVector<Value>>
       cached_instructions_;
@@ -1521,6 +1613,8 @@ absl::StatusOr<SmallVector<Value>> SubgraphConverter::EmitInstruction(
     // only their transitive operands get emitted until they are popped again.
     WorkItem completed = std::move(item);
     workstack.pop_back();
+    ScopedInstructionLocation scoped_loc(completed.instr,
+                                         emit_source_locations_, builder_);
     ABSL_ASSIGN_OR_RETURN(
         auto entry, HloToMlir(completed.instr, this_fn_, completed.indices,
                               completed.operand_indices, provide_operand_fn_,
@@ -1895,6 +1989,38 @@ SmallVector<Value, 2> InlineBlock(OpBuilder& builder, Block& src_block,
     mapped_results.push_back(mapping.lookup(result));
   }
   return mapped_results;
+}
+
+Value EmitScatterAtomicUpdate(mlir::ImplicitLocOpBuilder& b,
+                              const HloComputation* to_apply,
+                              mlir::func::FuncOp reducer, Value update_elem,
+                              Value output_tensor, ValueRange indices) {
+  if (reducer.getArgument(0).use_empty() ||
+      to_apply->parameter_instruction(0)->IsDead()) {
+    Value unused_current;
+    if (!reducer.getArgument(0).use_empty()) {
+      mlir::Type arg_type = reducer.getArgument(0).getType();
+      if (auto complex_ty = mlir::dyn_cast<mlir::ComplexType>(arg_type)) {
+        mlir::TypedAttr zero = b.getZeroAttr(complex_ty.getElementType());
+        unused_current = mlir::complex::ConstantOp::create(
+            b, complex_ty, b.getArrayAttr({zero, zero}));
+      } else {
+        unused_current =
+            mlir::arith::ConstantOp::create(b, b.getZeroAttr(arg_type));
+      }
+    }
+    Value reduced_val = InlineBlock(b, reducer.getBody().front(),
+                                    {unused_current, update_elem})[0];
+    return AtomicStoreOp::create(b, reduced_val, output_tensor, indices)
+        .getResult();
+  }
+  auto atomic_rmw = AtomicRMWOp::create(b, output_tensor, indices);
+  mlir::OpBuilder body_b = atomic_rmw.getBodyBuilder();
+  Value reduced_val =
+      InlineBlock(body_b, reducer.getBody().front(),
+                  {atomic_rmw.getCurrentValue(), update_elem})[0];
+  xla::YieldOp::create(body_b, reducer->getLoc(), reduced_val);
+  return atomic_rmw.getResult();
 }
 
 bool IsSupportedElementalOp(HloOpcode opcode) {

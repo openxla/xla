@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -1699,6 +1700,202 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
 }
 
 TEST_F(TpuOpsVectorSubcoreVerificationTest,
+       IndirectDmaPrefixVectorGatherVerificationWorks) {
+  auto dma = Create<EnqueueIndirectDMAOp>(
+      /*source=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
+      /*target=*/AllocaI32({5, 128}, MemorySpace::kVmem),
+      /*offsets=*/
+      ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
+      /*semaphore=*/AllocaDMASemaphore(),
+      /*offset_filter=*/nullptr,
+      /*add=*/false);
+
+  ASSERT_OK(VerifyOp(dma));
+}
+
+TEST_F(TpuOpsVectorSubcoreVerificationTest,
+       IndirectDmaPrefixVectorScatterVerificationWorks) {
+  auto dma = Create<EnqueueIndirectDMAOp>(
+      /*source=*/AllocaI32({3, 128}, MemorySpace::kVmem),
+      /*target=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
+      /*offsets=*/
+      ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
+      /*semaphore=*/AllocaDMASemaphore(),
+      /*offset_filter=*/nullptr,
+      /*add=*/false);
+
+  ASSERT_OK(VerifyOp(dma));
+}
+
+TEST_F(TpuOpsVectorSubcoreVerificationTest,
+       IndirectDmaVectorGatherTargetRowsExceedOffsetsFailsVerification) {
+  auto dma = Create<EnqueueIndirectDMAOp>(
+      /*source=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
+      /*target=*/AllocaI32({9, 128}, MemorySpace::kVmem),
+      /*offsets=*/
+      ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
+      /*semaphore=*/AllocaDMASemaphore(),
+      /*offset_filter=*/nullptr,
+      /*add=*/false);
+
+  ASSERT_THAT(
+      VerifyOp(dma),
+      StatusIs(_,
+               HasSubstr("Leading dimension of the target (gather result) "
+                         "must be static and in [1, 8], got 'memref<9x128")));
+}
+
+TEST_F(TpuOpsVectorSubcoreVerificationTest,
+       IndirectDmaVectorScatterSourceRowsExceedOffsetsFailsVerification) {
+  auto dma = Create<EnqueueIndirectDMAOp>(
+      /*source=*/AllocaI32({9, 128}, MemorySpace::kVmem),
+      /*target=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
+      /*offsets=*/
+      ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
+      /*semaphore=*/AllocaDMASemaphore(),
+      /*offset_filter=*/nullptr,
+      /*add=*/false);
+
+  ASSERT_THAT(
+      VerifyOp(dma),
+      StatusIs(_,
+               HasSubstr("Leading dimension of the source (scatter updates) "
+                         "must be static and in [1, 8], got 'memref<9x128")));
+}
+
+TEST_F(TpuOpsVectorSubcoreVerificationTest,
+       IndirectDmaVectorGatherZeroRowsFailsVerification) {
+  auto dma = Create<EnqueueIndirectDMAOp>(
+      /*source=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
+      /*target=*/AllocaI32({0, 128}, MemorySpace::kVmem),
+      /*offsets=*/
+      ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
+      /*semaphore=*/AllocaDMASemaphore(),
+      /*offset_filter=*/nullptr,
+      /*add=*/false);
+
+  ASSERT_THAT(
+      VerifyOp(dma),
+      StatusIs(_,
+               HasSubstr("Leading dimension of the target (gather result) "
+                         "must be static and in [1, 8], got 'memref<0x128")));
+}
+
+TEST_F(TpuOpsVectorSubcoreVerificationTest,
+       IndirectDmaVectorGatherDynamicTargetLeadingDimFailsVerification) {
+  Value dyn_dim = Create<arith::ConstantIndexOp>(8).getResult();
+  Value dynamic_target =
+      Create<memref::AllocaOp>(
+          GetMemRefType({ShapedType::kDynamic, 128}, i32(), MemorySpace::kVmem),
+          ValueRange{dyn_dim})
+          .getMemref();
+  auto dma = Create<EnqueueIndirectDMAOp>(
+      /*source=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
+      /*target=*/dynamic_target,
+      /*offsets=*/
+      ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
+      /*semaphore=*/AllocaDMASemaphore(),
+      /*offset_filter=*/nullptr,
+      /*add=*/false);
+
+  ASSERT_THAT(
+      VerifyOp(dma),
+      StatusIs(_,
+               HasSubstr("Leading dimension of the target (gather result) "
+                         "must be static and in [1, 8], got 'memref<?x128")));
+}
+
+TEST_F(TpuOpsVectorSubcoreVerificationTest,
+       IndirectDmaVectorScatterDynamicSourceLeadingDimFailsVerification) {
+  Value dyn_dim = Create<arith::ConstantIndexOp>(8).getResult();
+  Value dynamic_source =
+      Create<memref::AllocaOp>(
+          GetMemRefType({ShapedType::kDynamic, 128}, i32(), MemorySpace::kVmem),
+          ValueRange{dyn_dim})
+          .getMemref();
+  auto dma = Create<EnqueueIndirectDMAOp>(
+      /*source=*/dynamic_source,
+      /*target=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
+      /*offsets=*/
+      ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
+      /*semaphore=*/AllocaDMASemaphore(),
+      /*offset_filter=*/nullptr,
+      /*add=*/false);
+
+  ASSERT_THAT(
+      VerifyOp(dma),
+      StatusIs(_,
+               HasSubstr("Leading dimension of the source (scatter updates) "
+                         "must be static and in [1, 8], got 'memref<?x128")));
+}
+
+TEST_F(TpuOpsVectorSubcoreVerificationTest,
+       IndirectDmaVectorGatherZeroRankTargetFailsVerification) {
+  auto dma = Create<EnqueueIndirectDMAOp>(
+      /*source=*/AllocaI32({1024}, MemorySpace::kHbm),
+      /*target=*/AllocaI32({}, MemorySpace::kVmem),
+      /*offsets=*/
+      ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
+      /*semaphore=*/AllocaDMASemaphore(),
+      /*offset_filter=*/nullptr,
+      /*add=*/false);
+
+  ASSERT_THAT(
+      VerifyOp(dma),
+      StatusIs(_, HasSubstr("Leading dimension of the target (gather result) "
+                            "must be static and in [1, 8], got 'memref<i32")));
+}
+
+TEST_F(TpuOpsVectorSubcoreVerificationTest,
+       IndirectDmaVectorScatterZeroRankSourceFailsVerification) {
+  auto dma = Create<EnqueueIndirectDMAOp>(
+      /*source=*/AllocaI32({}, MemorySpace::kVmem),
+      /*target=*/AllocaI32({1024}, MemorySpace::kHbm),
+      /*offsets=*/
+      ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
+      /*semaphore=*/AllocaDMASemaphore(),
+      /*offset_filter=*/nullptr,
+      /*add=*/false);
+
+  ASSERT_THAT(
+      VerifyOp(dma),
+      StatusIs(_, HasSubstr("Leading dimension of the source (scatter updates) "
+                            "must be static and in [1, 8], got 'memref<i32")));
+}
+
+TEST_F(TpuOpsVectorSubcoreVerificationTest,
+       IndirectDmaMemrefGatherZeroRankTargetFailsVerification) {
+  auto dma = Create<EnqueueIndirectDMAOp>(
+      /*source=*/AllocaI32({1024}, MemorySpace::kHbm),
+      /*target=*/AllocaI32({}, MemorySpace::kVmem),
+      /*offsets=*/AllocaI32({8}, MemorySpace::kVmem),
+      /*semaphore=*/AllocaDMASemaphore(),
+      /*offset_filter=*/nullptr,
+      /*add=*/false);
+
+  ASSERT_THAT(
+      VerifyOp(dma),
+      StatusIs(_, HasSubstr("Target (gather result) rank must be >= offsets "
+                            "rank, got target rank: 0, offsets rank: 1")));
+}
+
+TEST_F(TpuOpsVectorSubcoreVerificationTest,
+       IndirectDmaMemrefScatterZeroRankSourceFailsVerification) {
+  auto dma = Create<EnqueueIndirectDMAOp>(
+      /*source=*/AllocaI32({}, MemorySpace::kVmem),
+      /*target=*/AllocaI32({1024}, MemorySpace::kHbm),
+      /*offsets=*/AllocaI32({8}, MemorySpace::kVmem),
+      /*semaphore=*/AllocaDMASemaphore(),
+      /*offset_filter=*/nullptr,
+      /*add=*/false);
+
+  ASSERT_THAT(
+      VerifyOp(dma),
+      StatusIs(_, HasSubstr("Source (scatter updates) rank must be >= offsets "
+                            "rank, got source rank: 0, offsets rank: 1")));
+}
+
+TEST_F(TpuOpsVectorSubcoreVerificationTest,
        IndirectDmaScatterAddVerificationWorks) {
   auto dma = Create<EnqueueIndirectDMAOp>(
       /*source=*/AllocaI32({64, 128}, MemorySpace::kVmem),
@@ -1914,9 +2111,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
 
   ASSERT_THAT(
       VerifyOp(dma),
-      StatusIs(
-          _, HasSubstr("Offsets shape (8) must match the majormost dimensions "
-                       "of the target (gather result) shape (512, 32, 128)")));
+      StatusIs(_, HasSubstr("Leading dimension of the target (gather result) "
+                            "must be static and in [1, 8], got 'memref<512")));
 }
 
 TEST_F(TpuOpsVectorSubcoreVerificationTest,
@@ -2137,6 +2333,43 @@ TEST_F(TpuOpsVerificationTest, ReduceOpVerificationWorks) {
   ASSERT_OK(VerifyOp(reduce));
 }
 
+TEST_F(TpuOpsVerificationTest, ReduceIndexOpVerificationWorks) {
+  Value input = ConstantF32Vector(/*shape=*/{100, 200}, /*values=*/{1.0f});
+  auto reduce_index = Create<ReduceIndexOp>(
+      /*output=*/VectorType::get({1, 200}, builder().getI32Type()),
+      /*input=*/input,
+      /*axis=*/builder().getI32IntegerAttr(0),
+      /*kind=*/
+      ReductionKindAttr::get(builder().getContext(), ReductionKind::kArgMax));
+  ASSERT_OK(VerifyOp(reduce_index));
+}
+
+TEST_F(TpuOpsVerificationTest, ReduceIndexOpReducedDimNotOne) {
+  Value input = ConstantF32Vector(/*shape=*/{100, 200}, /*values=*/{1.0f});
+  auto reduce_index = Create<ReduceIndexOp>(
+      /*output=*/VectorType::get({10, 200}, builder().getI32Type()),
+      /*input=*/input,
+      /*axis=*/builder().getI32IntegerAttr(0),
+      /*kind=*/
+      ReductionKindAttr::get(builder().getContext(), ReductionKind::kArgMax));
+  ASSERT_THAT(VerifyOp(reduce_index),
+              StatusIs(_, HasSubstr("Expected output dimension 0 to have size "
+                                    "1, but got 10")));
+}
+
+TEST_F(TpuOpsVerificationTest, ReduceIndexOpNonReducedDimMismatch) {
+  Value input = ConstantF32Vector(/*shape=*/{100, 200}, /*values=*/{1.0f});
+  auto reduce_index = Create<ReduceIndexOp>(
+      /*output=*/VectorType::get({1, 300}, builder().getI32Type()),
+      /*input=*/input,
+      /*axis=*/builder().getI32IntegerAttr(0),
+      /*kind=*/
+      ReductionKindAttr::get(builder().getContext(), ReductionKind::kArgMax));
+  ASSERT_THAT(VerifyOp(reduce_index),
+              StatusIs(_, HasSubstr("Expected output dimension 1 to have "
+                                    "size 200, but got 300")));
+}
+
 TEST_F(TpuOpsVerificationTest, ReduceOpInvalidDim) {
   Value input = ConstantF32Vector(/*shape=*/{100, 200}, /*values=*/{1.0f});
   auto reduce = Create<ReduceOp>(
@@ -2234,6 +2467,89 @@ TEST_F(TpuOpsVerificationTest, ReduceOpReductionKindElementType) {
                                                        ReductionKind::kMaxF))),
       StatusIs(_, HasSubstr("maxf and minf reductions require float element "
                             "type")));
+}
+
+TEST_F(TpuOpsVerificationTest, ReduceFindFirstSetVerificationWorks) {
+  Value src = ConstantI1Vector(/*shape=*/{4, 8}, /*values=*/{true});
+  Type dst = VectorType::get(/*shape=*/{4, 1}, /*type=*/i32());
+
+  ASSERT_OK(VerifyOp(Create<ReduceIndexOp>(
+      dst, src, builder().getI32IntegerAttr(1),
+      ReductionKindAttr::get(builder().getContext(),
+                             ReductionKind::kFindFirstSet))));
+}
+
+TEST_F(TpuOpsVerificationTest, ReduceFindFirstSetDimensionOverflowsIndices) {
+  // The not found result equals the dimension size, which must fit in the
+  // output bitwidth as an unsigned integer.
+  const int64_t max_size = std::numeric_limits<uint32_t>::max();
+  Value src_valid =
+      ConstantI1Vector(/*shape=*/{2, max_size}, /*values=*/{true});
+  Type dst = VectorType::get(/*shape=*/{2, 1}, /*type=*/i32());
+
+  ASSERT_OK(VerifyOp(Create<ReduceIndexOp>(
+      dst, src_valid, builder().getI32IntegerAttr(1),
+      ReductionKindAttr::get(builder().getContext(),
+                             ReductionKind::kFindFirstSet))));
+
+  Value src_overflow =
+      ConstantI1Vector(/*shape=*/{2, max_size + 1}, /*values=*/{true});
+  ASSERT_THAT(
+      VerifyOp(Create<ReduceIndexOp>(
+          dst, src_overflow, builder().getI32IntegerAttr(1),
+          ReductionKindAttr::get(builder().getContext(),
+                                 ReductionKind::kFindFirstSet))),
+      StatusIs(_, HasSubstr("Reduction dimension size 4294967296 is too large "
+                            "for find_first_set: the largest result "
+                            "4294967296 does not fit in 32-bit unsigned "
+                            "indices")));
+}
+
+TEST_F(TpuOpsVerificationTest, ReduceIndexOpArgMaxDimensionOverflowsIndices) {
+  // The largest result is the last index, which must fit in the output
+  // bitwidth as an unsigned integer.
+  const int64_t max_size = int64_t{1} << 16;
+  Value src_valid = ConstantBF16Vector(/*shape=*/{2, max_size}, /*value=*/1.0f);
+  Type dst = VectorType::get(/*shape=*/{2, 1}, /*type=*/builder().getI16Type());
+
+  ASSERT_OK(VerifyOp(Create<ReduceIndexOp>(
+      dst, src_valid, builder().getI32IntegerAttr(1),
+      ReductionKindAttr::get(builder().getContext(), ReductionKind::kArgMax))));
+
+  Value src_overflow =
+      ConstantBF16Vector(/*shape=*/{2, max_size + 1}, /*value=*/1.0f);
+  ASSERT_THAT(
+      VerifyOp(Create<ReduceIndexOp>(
+          dst, src_overflow, builder().getI32IntegerAttr(1),
+          ReductionKindAttr::get(builder().getContext(),
+                                 ReductionKind::kArgMax))),
+      StatusIs(_, HasSubstr("Reduction dimension size 65537 is too large for "
+                            "arg_max: the largest result 65536 does not fit "
+                            "in 16-bit unsigned indices")));
+}
+
+TEST_F(TpuOpsVerificationTest, ReduceFindFirstSetInvalidInputType) {
+  Value src = ConstantI32Vector(/*shape=*/{8}, /*values=*/{1});
+  Type dst = VectorType::get(/*shape=*/{1}, /*type=*/i32());
+
+  ASSERT_THAT(VerifyOp(Create<ReduceIndexOp>(
+                  dst, src, builder().getI32IntegerAttr(0),
+                  ReductionKindAttr::get(builder().getContext(),
+                                         ReductionKind::kFindFirstSet))),
+              StatusIs(_, HasSubstr("find_first_set requires i1 input and i32 "
+                                    "output element types")));
+}
+
+TEST_F(TpuOpsVerificationTest, ReduceFindFirstSetInvalidOutputType) {
+  Value src = ConstantI1Vector(/*shape=*/{8}, /*values=*/{true});
+  Type dst = VectorType::get(/*shape=*/{1}, /*type=*/builder().getI16Type());
+
+  ASSERT_THAT(VerifyOp(Create<ReduceIndexOp>(
+                  dst, src, builder().getI32IntegerAttr(0),
+                  ReductionKindAttr::get(builder().getContext(),
+                                         ReductionKind::kFindFirstSet))),
+              StatusIs(_, HasSubstr("find_first_set requires i1 input and i32 "
+                                    "output element types")));
 }
 
 TEST_F(TpuOpsVerificationTest, ConvOpVerificationWorks) {

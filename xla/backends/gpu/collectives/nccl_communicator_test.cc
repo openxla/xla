@@ -26,11 +26,13 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/log_severity.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/globals.h"
 #include "absl/log/log.h"
+#include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
@@ -48,6 +50,7 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/reduction_kind.h"
+#include "xla/core/collectives/registered_memory.h"
 #include "xla/core/collectives/symmetric_memory.h"
 #include "xla/debug_options_flags.h"
 #include "xla/future.h"
@@ -55,6 +58,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/memory_allocation.h"
+#include "xla/stream_executor/memory_allocator.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/stream_executor/stream.h"
@@ -70,6 +74,7 @@ namespace {
 
 using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
+using ::testing::_;
 using ::testing::Contains;
 using ::testing::Each;
 using ::testing::Gt;
@@ -155,6 +160,91 @@ absl::StatusOr<CapturedGraphInfo> CaptureCollectiveGraph(
     }
   }
   return info;
+}
+
+// Register a large buffer from the normal allocator and verify the transfer.
+TEST(NcclCommunicatorTest, LargeBufferRegistration) {
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       se::PlatformManager::PlatformWithName("CUDA"));
+  if (platform->VisibleDeviceCount() < 2) {
+    GTEST_SKIP() << "Test requires two GPUs";
+  }
+  ASSERT_OK_AND_ASSIGN(std::vector<se::StreamExecutor*> executors,
+                       CreateExecutors(platform, 2));
+  if (!executors[0]->CanEnablePeerAccessTo(executors[1]) ||
+      !executors[1]->CanEnablePeerAccessTo(executors[0])) {
+    GTEST_SKIP() << "Test requires peer access between GPUs";
+  }
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::unique_ptr<GpuCommunicator>> comms,
+      CreateCommunicators(executors, {kD0, kD1}, /*blocking=*/true));
+
+  constexpr uint64_t kGiB = uint64_t{1} << 30;
+  constexpr uint64_t kSize = 6 * kGiB;
+  constexpr uint32_t kPattern = 0x5a17c3e9;
+  for (se::StreamExecutor* executor : executors) {
+    int64_t free_memory = 0;
+    int64_t total_memory = 0;
+    ASSERT_TRUE(executor->DeviceMemoryUsage(&free_memory, &total_memory));
+    if (free_memory < static_cast<int64_t>(kSize + kGiB / 2)) {
+      GTEST_SKIP() << "Need 6.5 GiB of free GPU memory on each GPU, found "
+                   << free_memory << " on GPU " << executor->device_ordinal();
+    }
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::unique_ptr<se::MemoryAllocator>> allocators,
+      CreateMemoryAllocators(executors));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::MemoryAllocation> send_alloc,
+                       allocators[0]->Allocate(kSize));
+  se::DeviceAddressBase send_addr(send_alloc->address().opaque(), kSize);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::MemoryAllocation> recv_alloc,
+                       allocators[1]->Allocate(kSize));
+  se::DeviceAddressBase recv_addr(recv_alloc->address().opaque(), kSize);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> stream0,
+                       executors[0]->CreateStream());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> stream1,
+                       executors[1]->CreateStream());
+
+  for (uint64_t chunk = 0; chunk < kSize / kGiB; ++chunk) {
+    se::DeviceAddressBase part(
+        static_cast<char*>(send_addr.opaque()) + chunk * kGiB, kGiB);
+    ASSERT_OK(stream0->Memset32(&part, kPattern + chunk, kGiB));
+  }
+  ASSERT_OK(stream1->MemZero(&recv_addr, kSize));
+  ASSERT_OK(stream0->BlockHostUntilDone());
+  ASSERT_OK(stream1->BlockHostUntilDone());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<RegisteredMemory> send_registration,
+                       comms[0]->CreateRegisteredMemory(send_addr));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<RegisteredMemory> recv_registration,
+                       comms[1]->CreateRegisteredMemory(recv_addr));
+  GpuCollectives* collectives = GpuCollectives::Default("GPU");
+  std::vector<const GpuCommunicator*> group_comms = {comms[0].get(),
+                                                     comms[1].get()};
+  ASSERT_OK(collectives->GroupLaunch(group_comms, [&]() -> absl::Status {
+    GpuCollectives::Executor executor0(stream0.get());
+    GpuCollectives::Executor executor1(stream1.get());
+    ABSL_RETURN_IF_ERROR(comms[0]->LaunchSend(
+        send_addr, U32, kSize / sizeof(uint32_t), RankId(1), executor0));
+    return comms[1]->LaunchRecv(recv_addr, U32, kSize / sizeof(uint32_t),
+                                RankId(0), executor1);
+  }));
+  ASSERT_OK(stream0->BlockHostUntilDone());
+  ASSERT_OK(stream1->BlockHostUntilDone());
+
+  for (uint64_t chunk = 0; chunk < kSize / kGiB; ++chunk) {
+    for (uint64_t offset :
+         {chunk * kGiB, (chunk + 1) * kGiB - sizeof(uint32_t)}) {
+      SCOPED_TRACE(offset);
+      uint32_t actual = 0;
+      se::DeviceAddressBase word(
+          static_cast<char*>(recv_addr.opaque()) + offset, sizeof(actual));
+      ASSERT_OK(stream1->Memcpy(&actual, word, sizeof(actual)));
+      ASSERT_OK(stream1->BlockHostUntilDone());
+      EXPECT_EQ(actual, kPattern + chunk);
+    }
+  }
 }
 
 // Test checks that there are no deadlocks when NCCL API is used concurrently
@@ -814,6 +904,128 @@ TEST(NcclCommunicatorTest, AllGatherCopyEngineGuardedByIsRma) {
     EXPECT_THAT(info.num_batch_mem_op_nodes, Gt(0));
   }
 }
+
+// Members are declared in creation order so that implicit destruction
+// releases child resources before their communicators and allocations.
+struct TeardownResources {
+  std::vector<std::unique_ptr<se::MemoryAllocator>> allocators;
+  std::vector<std::unique_ptr<se::MemoryAllocation>> allocs;
+  std::vector<std::unique_ptr<GpuCommunicator>> comms;
+  std::vector<std::unique_ptr<RegisteredMemory>> registered_memories;
+  std::vector<std::unique_ptr<SymmetricMemory>> symmetric_memories;
+  std::vector<std::unique_ptr<GpuDeviceCommunicator>> device_comms;
+};
+
+absl::StatusOr<TeardownResources> CreateTeardownResources(
+    absl::Span<se::StreamExecutor* const> executors, bool blocking) {
+  TeardownResources resources;
+  ABSL_ASSIGN_OR_RETURN(resources.allocators,
+                        CreateMemoryAllocators(executors));
+  ABSL_ASSIGN_OR_RETURN(resources.allocs, Allocate(resources.allocators, 1024));
+  ABSL_ASSIGN_OR_RETURN(resources.comms,
+                        CreateCommunicators(executors, {kD0, kD1}, blocking));
+
+  resources.registered_memories.reserve(executors.size());
+  for (size_t i = 0; i < executors.size(); ++i) {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<RegisteredMemory> registered,
+                          resources.comms[i]->CreateRegisteredMemory(
+                              resources.allocs[i]->address()));
+    resources.registered_memories.push_back(std::move(registered));
+  }
+
+  // NCCL window registration on a non-blocking communicator returns a null
+  // window, so symmetric memories and device comms need a blocking one.
+  if (blocking && executors[0]->CanEnablePeerAccessTo(executors[1]) &&
+      resources.comms[0]->SupportsDeviceComm() &&
+      resources.comms[1]->SupportsDeviceComm()) {
+    tsl::thread::ThreadPool pool(tsl::Env::Default(), "nccl_test",
+                                 executors.size());
+    tsl::Executor& exec = *pool.AsExecutor();
+
+    ABSL_ASSIGN_OR_RETURN(resources.symmetric_memories,
+                          AwaitSymmetricMemory(CreateSymmetricMemory(
+                              exec, resources.comms, resources.allocs,
+                              /*symmetric_window=*/false)));
+
+    GpuDeviceCommunicator::Requirements reqs;
+    reqs.lsa_barrier_count = 8;
+    std::vector<Future<std::unique_ptr<GpuDeviceCommunicator>>> futures;
+    futures.reserve(executors.size());
+    for (size_t i = 0; i < executors.size(); ++i) {
+      futures.push_back(MakeFutureOn(
+          exec, [&, i] { return resources.comms[i]->CreateDeviceComm(reqs); }));
+    }
+    ABSL_ASSIGN_OR_RETURN(resources.device_comms,
+                          JoinFutures(absl::MakeSpan(futures)).Await());
+  } else if (blocking) {
+    LOG(WARNING) << "Skipping symmetric memory and device comm teardown "
+                    "coverage: requires peer access and device comm support";
+  }
+  return resources;
+}
+
+// Sets up `TeardownResources` on two CUDA devices, or returns `std::nullopt`
+// if fewer than two GPUs are visible.
+absl::StatusOr<std::optional<TeardownResources>> SetUpTeardownResources(
+    bool blocking) {
+  ABSL_ASSIGN_OR_RETURN(se::Platform * platform,
+                        se::PlatformManager::PlatformWithName("CUDA"));
+  constexpr int kNumDevices = 2;
+  if (platform->VisibleDeviceCount() < kNumDevices) {
+    return std::nullopt;
+  }
+  ABSL_ASSIGN_OR_RETURN(std::vector<se::StreamExecutor*> executors,
+                        CreateExecutors(platform, kNumDevices));
+  return CreateTeardownResources(executors, blocking);
+}
+
+using NcclCommunicatorTeardownTest = testing::TestWithParam<bool>;
+
+TEST_P(NcclCommunicatorTeardownTest, DestroyChildResourcesAfterAbort) {
+  ASSERT_OK_AND_ASSIGN(std::optional<TeardownResources> resources,
+                       SetUpTeardownResources(GetParam()));
+  if (!resources.has_value()) {
+    GTEST_SKIP() << "Test requires at least 2 GPUs";
+  }
+
+  absl::ScopedMockLog log;
+  EXPECT_CALL(log, Log(absl::LogSeverity::kError, _, _)).Times(0);
+  log.StartCapturingLogs();
+
+  for (std::unique_ptr<GpuCommunicator>& comm : resources->comms) {
+    ASSERT_OK(comm->Abort());
+    EXPECT_EQ(comm->platform_comm().handle, nullptr);
+  }
+
+  resources->device_comms.clear();
+  resources->symmetric_memories.clear();
+  resources->registered_memories.clear();
+  resources->comms.clear();
+}
+
+TEST_P(NcclCommunicatorTeardownTest,
+       DestroyChildResourcesAfterParentDestroyed) {
+  ASSERT_OK_AND_ASSIGN(std::optional<TeardownResources> resources,
+                       SetUpTeardownResources(GetParam()));
+  if (!resources.has_value()) {
+    GTEST_SKIP() << "Test requires at least 2 GPUs";
+  }
+
+  absl::ScopedMockLog log;
+  EXPECT_CALL(log, Log(absl::LogSeverity::kError, _, _)).Times(0);
+  log.StartCapturingLogs();
+
+  resources->comms.clear();
+  resources->device_comms.clear();
+  resources->symmetric_memories.clear();
+  resources->registered_memories.clear();
+}
+
+INSTANTIATE_TEST_SUITE_P(Blocking, NcclCommunicatorTeardownTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Blocking" : "Async";
+                         });
 
 }  // namespace
 }  // namespace xla::gpu

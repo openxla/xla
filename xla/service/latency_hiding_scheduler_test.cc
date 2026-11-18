@@ -37,11 +37,13 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/debug_options_flags.h"
+#include "xla/frontend_attributes.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -63,6 +65,9 @@ limitations under the License.
 namespace xla {
 
 namespace {
+
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
 
 constexpr int kMaxConcurrentAsyncCollectivePermutes = 5;
 
@@ -154,56 +159,66 @@ class TestLatencyEstimator : public LatencyEstimator {
   static constexpr TimeCost kHighCost = 5000.0;
 };
 
-TEST(LatencyEstimatorTest, GetLatencyFromMetadata) {
+// Adds a custom call to `computation`, with the `latency_metadata` frontend
+// attribute set to `latency_metadata` when provided, and returns the latency
+// `TestLatencyEstimator` derives from it.
+std::optional<LatencyEstimator::TimeCost> SetAndReturnCustomCallLatency(
+    HloComputation* computation,
+    std::optional<absl::string_view> latency_metadata) {
   TestLatencyEstimator estimator;
-  auto hlo_module =
-      VerifiedHloModule("test_module", HloModuleConfig(),
-                        /*verifier_layout_sensitive=*/false,
-                        /*allow_mixed_precision_in_hlo_verifier=*/true,
-                        /*shape_size_function=*/{});
+  HloInstruction* custom_call = computation->AddInstruction(
+      HloInstruction::CreateCustomCall(ShapeUtil::MakeShape(F32, {1}), {},
+                                       "test_target", "test_backend_config"));
+  if (latency_metadata.has_value()) {
+    custom_call->set_frontend_attribute(frontend::kXlaLatencyMetadata,
+                                        *latency_metadata);
+  }
+  return estimator.GetLatencyFromMetadata(*custom_call);
+}
+
+TEST(LatencyEstimatorTest, GetLatencyFromMetadata) {
+  VerifiedHloModule hlo_module("test_module", HloModuleConfig(),
+                               /*verifier_layout_sensitive=*/false,
+                               /*allow_mixed_precision_in_hlo_verifier=*/true,
+                               /*shape_size_function=*/{});
   HloComputation::Builder builder("test_computation");
-  auto* param = builder.AddInstruction(
+  HloInstruction* param = builder.AddInstruction(
       HloInstruction::CreateParameter(0, ShapeUtil::MakeShape(F32, {1}), "p0"));
-  auto* instruction = hlo_module.AddEntryComputation(builder.Build(param));
+  HloComputation* computation =
+      hlo_module.AddEntryComputation(builder.Build(param));
 
   // Test case 1: Metadata present and valid.
   {
-    auto* custom_call = instruction->AddInstruction(
-        HloInstruction::CreateCustomCall(ShapeUtil::MakeShape(F32, {1}), {},
-                                         "test_target", "test_backend_config"));
-    FrontendAttributes attributes;
-    (*attributes.mutable_map())["latency_metadata"] = "1000";
-    custom_call->set_frontend_attributes(attributes);
-
     std::optional<LatencyEstimator::TimeCost> latency =
-        estimator.GetLatencyFromMetadata(*custom_call);
+        SetAndReturnCustomCallLatency(computation, "1000");
     ASSERT_TRUE(latency.has_value());
     // 1000 ns * 1 cycle/us / 1000 = 1 cycle.
     EXPECT_NEAR(*latency, 1.0, 1e-6);
   }
 
-  // Test case 2: Metadata present but invalid.
+  // Test case 2: Metadata present but invalid or negative.
   {
-    auto* custom_call = instruction->AddInstruction(
-        HloInstruction::CreateCustomCall(ShapeUtil::MakeShape(F32, {1}), {},
-                                         "test_target", "test_backend_config"));
-    FrontendAttributes attributes;
-    (*attributes.mutable_map())["latency_metadata"] = "invalid";
-    custom_call->set_frontend_attributes(attributes);
-
-    std::optional<LatencyEstimator::TimeCost> latency =
-        estimator.GetLatencyFromMetadata(*custom_call);
-    EXPECT_FALSE(latency.has_value());
+    EXPECT_DEATH(SetAndReturnCustomCallLatency(computation, "invalid"),
+                 "Failed to parse latency_metadata");
+    EXPECT_DEATH(SetAndReturnCustomCallLatency(computation, "1500.5"),
+                 "Failed to parse latency_metadata");
+    EXPECT_DEATH(SetAndReturnCustomCallLatency(computation, "-10"),
+                 "Expected latency_metadata to be non-negative");
   }
 
   // Test case 3: Metadata missing.
   {
-    auto* custom_call = instruction->AddInstruction(
-        HloInstruction::CreateCustomCall(ShapeUtil::MakeShape(F32, {1}), {},
-                                         "test_target", "test_backend_config"));
     std::optional<LatencyEstimator::TimeCost> latency =
-        estimator.GetLatencyFromMetadata(*custom_call);
+        SetAndReturnCustomCallLatency(computation, std::nullopt);
     EXPECT_FALSE(latency.has_value());
+  }
+
+  // Test case 4: Metadata present and zero.
+  {
+    std::optional<LatencyEstimator::TimeCost> latency =
+        SetAndReturnCustomCallLatency(computation, "0");
+    ASSERT_TRUE(latency.has_value());
+    EXPECT_EQ(*latency, 0.0);
   }
 }
 
@@ -3231,6 +3246,53 @@ ENTRY entry {
             GetIndex(new_instruction_sequence, "cp3d"));
 }
 
+// The resources used inside an async op (here by an async copy fused into the
+// fusion wrapped by the async op) are accounted for as recursive resources of
+// its start, update and done alike, not only of its start.
+TEST_F(LatencyHidingSchedulerTest,
+       RecursiveResourcesOfAsyncOpAreTheSameAtStartAndDone) {
+  constexpr absl::string_view kHlo = R"(
+HloModule module, is_scheduled=true
+
+%fused_copy (p: f32[128]) -> f32[128] {
+  %p = f32[128]{0} parameter(0)
+  ROOT %copy = f32[128]{0} copy(%p)
+}, execution_thread="parallel_thread"
+
+%fused_computation (fp: f32[128]) -> f32[128] {
+  %fp = f32[128]{0} parameter(0)
+  %fused_copy_start = ((f32[128]{0}), f32[128]{0}, u32[]) async-start(%fp), calls=%fused_copy
+  %fused_copy_done = f32[128]{0} async-done(%fused_copy_start)
+  ROOT %negate = f32[128]{0} negate(%fused_copy_done)
+}, execution_thread="parallel_thread"
+
+%async_computation (ap: f32[128]) -> f32[128] {
+  %ap = f32[128]{0} parameter(0)
+  ROOT %fusion = f32[128]{0} fusion(%ap), kind=kCustom, calls=%fused_computation
+}, execution_thread="parallel_thread"
+
+ENTRY %entry (p0: f32[128]) -> f32[128] {
+  %p0 = f32[128]{0} parameter(0)
+  %fusion_start = ((f32[128]{0}), f32[128]{0}, u32[]) async-start(%p0), async_execution_thread="parallel_thread", calls=%async_computation
+  %fusion_update = ((f32[128]{0}), f32[128]{0}, u32[]) async-update(%fusion_start)
+  ROOT %fusion_done = f32[128]{0} async-done(%fusion_update)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseHloText(kHlo));
+  AsyncTracker tracker(GetDefaultSchedConfig());
+  const int64_t copy = ResourceTypeToIndex(ResourceType::kCopy);
+  for (absl::string_view name :
+       {"fusion_start", "fusion_update", "fusion_done"}) {
+    const HloInstruction* instr = FindInstruction(hlo_module.get(), name);
+    EXPECT_THAT(tracker.GetResourcesFromInstruction(*instr),
+                ::testing::IsEmpty())
+        << name;
+    EXPECT_THAT(tracker.GetNumResourcesPerInstruction(*instr),
+                ::testing::ElementsAre(::testing::Pair(copy, 1)))
+        << name;
+  }
+}
+
 TEST_F(LatencyHidingSchedulerTest, AsyncTrackerTestForTargetDefinedResources) {
   // Extend AsyncTracker for a fake target with one target-defined resource
   class AsyncTrackerForMyTarget : public AsyncTracker {
@@ -3714,6 +3776,156 @@ ENTRY AddR2 {
   EXPECT_LT(PositionInVector(new_instruction_sequence, cps),
             PositionInVector(new_instruction_sequence, cpd2));
   XLA_VLOG_LINES(1, hlo_module->ToString());
+}
+
+// Two dependent layers each offload their result to host. Both copy-dones only
+// feed the ROOT tuple, so every other heuristic ties and, without a dedicated
+// tie-breaker, the original order would decide. The input deliberately lists
+// layer1's copy-done before layer0's. Since layer0 (copied by copy-start.0)
+// feeds copy-start.1, the scheduler should complete layer0's offload first, so
+// that its buffer is released as early as possible and the offloads finish in
+// dependency order.
+TEST_F(LatencyHidingSchedulerTest,
+       DependentLayerOffloadDonesOrderedByDependency) {
+  absl::string_view hlo_string = R"(
+HloModule DependentLayerOffload, is_scheduled=true
+ENTRY main {
+  x = f32[16,16]{1,0} parameter(0)
+  w0 = f32[16,16]{1,0} parameter(1)
+  w1 = f32[16,16]{1,0} parameter(2)
+  layer0 = f32[16,16]{1,0} convolution(x, w0), dim_labels=bf_io->bf
+  copy-start.0 = (f32[16,16]{1,0:S(5)}, f32[16,16]{1,0}, u32[]) copy-start(layer0)
+  layer1 = f32[16,16]{1,0} convolution(layer0, w1), dim_labels=bf_io->bf
+  copy-start.1 = (f32[16,16]{1,0:S(5)}, f32[16,16]{1,0}, u32[]) copy-start(layer1)
+  copy-done.1 = f32[16,16]{1,0:S(5)} copy-done(copy-start.1)
+  copy-done.0 = f32[16,16]{1,0:S(5)} copy-done(copy-start.0)
+  ROOT t = (f32[16,16]{1,0:S(5)}, f32[16,16]{1,0:S(5)}) tuple(copy-done.0, copy-done.1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseHloText(hlo_string));
+  HloSchedule& module_schedule = hlo_module->schedule();
+  HloComputation* entry_computation = hlo_module->entry_computation();
+  EXPECT_OK(RunScheduler(hlo_module.get(), GetDefaultSchedConfig()));
+  std::vector<HloInstruction*> new_instruction_sequence =
+      module_schedule.sequence(entry_computation).instructions();
+  XLA_VLOG_LINES(1, hlo_module->ToString());
+
+  // Each offload overlaps with compute.
+  EXPECT_LT(GetIndex(new_instruction_sequence, "copy-start.0"),
+            GetIndex(new_instruction_sequence, "layer1"));
+  EXPECT_LT(GetIndex(new_instruction_sequence, "layer1"),
+            GetIndex(new_instruction_sequence, "copy-done.0"));
+  // The offload of the earlier-produced data (layer0) completes first.
+  EXPECT_LT(GetIndex(new_instruction_sequence, "copy-done.0"),
+            GetIndex(new_instruction_sequence, "copy-done.1"));
+}
+
+// Two independent layers each offload their result to host. There is no data
+// dependency between the offloads, so the dependency tie-breaker must not
+// apply and the copy-dones keep their original relative order, even though
+// layer1 is deeper in the graph than layer0.
+TEST_F(LatencyHidingSchedulerTest,
+       IndependentLayerOffloadDonesKeepOriginalOrder) {
+  absl::string_view hlo_string = R"(
+HloModule IndependentLayerOffload, is_scheduled=true
+ENTRY main {
+  x = f32[16,16]{1,0} parameter(0)
+  w0 = f32[16,16]{1,0} parameter(1)
+  w1 = f32[16,16]{1,0} parameter(2)
+  layer0 = f32[16,16]{1,0} convolution(x, w0), dim_labels=bf_io->bf
+  copy-start.0 = (f32[16,16]{1,0:S(5)}, f32[16,16]{1,0}, u32[]) copy-start(layer0)
+  pre1 = f32[16,16]{1,0} convolution(x, w1), dim_labels=bf_io->bf
+  layer1 = f32[16,16]{1,0} convolution(pre1, w1), dim_labels=bf_io->bf
+  copy-start.1 = (f32[16,16]{1,0:S(5)}, f32[16,16]{1,0}, u32[]) copy-start(layer1)
+  copy-done.1 = f32[16,16]{1,0:S(5)} copy-done(copy-start.1)
+  copy-done.0 = f32[16,16]{1,0:S(5)} copy-done(copy-start.0)
+  ROOT t = (f32[16,16]{1,0:S(5)}, f32[16,16]{1,0:S(5)}) tuple(copy-done.0, copy-done.1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseHloText(hlo_string));
+  HloSchedule& module_schedule = hlo_module->schedule();
+  HloComputation* entry_computation = hlo_module->entry_computation();
+  EXPECT_OK(RunScheduler(hlo_module.get(), GetDefaultSchedConfig()));
+  std::vector<HloInstruction*> new_instruction_sequence =
+      module_schedule.sequence(entry_computation).instructions();
+  XLA_VLOG_LINES(1, hlo_module->ToString());
+
+  EXPECT_LT(GetIndex(new_instruction_sequence, "copy-done.1"),
+            GetIndex(new_instruction_sequence, "copy-done.0"));
+}
+
+// One offload copies a parameter and the other copies a layer computed from the
+// same parameter. A parameter is available from the start, so it does not
+// order the transfers: the copy-dones keep their original relative order.
+TEST_F(LatencyHidingSchedulerTest, ParameterOffloadDoesNotOrderDones) {
+  absl::string_view hlo_string = R"(
+HloModule ParameterOffload, is_scheduled=true
+ENTRY main {
+  x = f32[16,16]{1,0} parameter(0)
+  w = f32[16,16]{1,0} parameter(1)
+  copy-start.0 = (f32[16,16]{1,0:S(5)}, f32[16,16]{1,0}, u32[]) copy-start(x)
+  layer1 = f32[16,16]{1,0} convolution(x, w), dim_labels=bf_io->bf
+  copy-start.1 = (f32[16,16]{1,0:S(5)}, f32[16,16]{1,0}, u32[]) copy-start(layer1)
+  copy-done.1 = f32[16,16]{1,0:S(5)} copy-done(copy-start.1)
+  copy-done.0 = f32[16,16]{1,0:S(5)} copy-done(copy-start.0)
+  ROOT t = (f32[16,16]{1,0:S(5)}, f32[16,16]{1,0:S(5)}) tuple(copy-done.0, copy-done.1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseHloText(hlo_string));
+  HloSchedule& module_schedule = hlo_module->schedule();
+  HloComputation* entry_computation = hlo_module->entry_computation();
+  EXPECT_OK(RunScheduler(hlo_module.get(), GetDefaultSchedConfig()));
+  std::vector<HloInstruction*> new_instruction_sequence =
+      module_schedule.sequence(entry_computation).instructions();
+  XLA_VLOG_LINES(1, hlo_module->ToString());
+
+  EXPECT_LT(GetIndex(new_instruction_sequence, "copy-done.1"),
+            GetIndex(new_instruction_sequence, "copy-done.0"));
+}
+
+// Same as DependentLayerOffloadDonesOrderedByDependency, but each offload runs
+// on SparseCore as an async-start/async-update/async-done chain, so each
+// done's operand is an async-update rather than the async-start. The
+// tie-breaker must look through the async-update to the start's data.
+TEST_F(LatencyHidingSchedulerTest,
+       DependentLayerAsyncUpdateDonesOrderedByDependency) {
+  absl::string_view hlo_string = R"(
+HloModule DependentLayerAsyncUpdate, is_scheduled=true
+
+called_computation {
+  ROOT p = f32[16,16]{1,0} parameter(0)
+}
+
+ENTRY main {
+  x = f32[16,16]{1,0} parameter(0)
+  w0 = f32[16,16]{1,0} parameter(1)
+  w1 = f32[16,16]{1,0} parameter(2)
+  layer0 = f32[16,16]{1,0} convolution(x, w0), dim_labels=bf_io->bf
+  call-start.0 = ((f32[16,16]{1,0}), f32[16,16]{1,0}, u32[]) call-start(layer0), async_execution_thread="sparsecore", to_apply=called_computation
+  call-update.0 = ((f32[16,16]{1,0}), f32[16,16]{1,0}, u32[]) call-update(call-start.0)
+  layer1 = f32[16,16]{1,0} convolution(layer0, w1), dim_labels=bf_io->bf
+  call-start.1 = ((f32[16,16]{1,0}), f32[16,16]{1,0}, u32[]) call-start(layer1), async_execution_thread="sparsecore", to_apply=called_computation
+  call-update.1 = ((f32[16,16]{1,0}), f32[16,16]{1,0}, u32[]) call-update(call-start.1)
+  call-done.1 = f32[16,16]{1,0} call-done(call-update.1)
+  call-done.0 = f32[16,16]{1,0} call-done(call-update.0)
+  ROOT t = (f32[16,16]{1,0}, f32[16,16]{1,0}) tuple(call-done.0, call-done.1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseHloText(hlo_string));
+  HloSchedule& module_schedule = hlo_module->schedule();
+  HloComputation* entry_computation = hlo_module->entry_computation();
+  EXPECT_OK(RunScheduler(hlo_module.get(), GetDefaultSchedConfig()));
+  std::vector<HloInstruction*> new_instruction_sequence =
+      module_schedule.sequence(entry_computation).instructions();
+  XLA_VLOG_LINES(1, hlo_module->ToString());
+
+  // The offload of the earlier-produced data (layer0) completes first.
+  EXPECT_LT(GetIndex(new_instruction_sequence, "call-done.0"),
+            GetIndex(new_instruction_sequence, "call-done.1"));
 }
 
 TEST_F(LatencyHidingSchedulerTest, ScheduleLoopPeeledSendDoneBeforeWhile) {
@@ -4294,12 +4506,9 @@ ENTRY entry {
   const HloInstruction* cp1s = FindInstruction(hlo_module.get(), "cp1s");
   const HloInstruction* cp2s = FindInstruction(hlo_module.get(), "cp2s");
   const HloInstruction* cp3s = FindInstruction(hlo_module.get(), "cp3s");
-  EXPECT_FALSE(
-      cp1s->frontend_attributes().map().contains("_scheduling_group_id"));
-  EXPECT_TRUE(
-      cp2s->frontend_attributes().map().contains("_scheduling_group_id"));
-  EXPECT_FALSE(
-      cp3s->frontend_attributes().map().contains("_scheduling_group_id"));
+  EXPECT_FALSE(cp1s->has_frontend_attribute("_scheduling_group_id"));
+  EXPECT_TRUE(cp2s->has_frontend_attribute("_scheduling_group_id"));
+  EXPECT_FALSE(cp3s->has_frontend_attribute("_scheduling_group_id"));
 }
 
 TEST_F(LatencyHidingSchedulerTest, SchedulingAnnotationMakesAnotherGroupReady) {
@@ -4730,6 +4939,35 @@ TEST_F(LatencyHidingSchedulerTest, ResourceLimitWithinAnnotationGroup) {
   auto agd0 = GetIndex(new_instruction_sequence, "agd0");
   auto agd1 = GetIndex(new_instruction_sequence, "agd1");
   EXPECT_TRUE(agd0 < ags1 || agd1 < ags0);
+}
+
+// Check that the scheduler reports an error, instead of reading past the end
+// of the annotation ready queue, when the resource limit is exhausted while
+// instructions of the annotation group are still waiting to be scheduled.
+TEST_F(LatencyHidingSchedulerTest, AnnotationGroupExhaustsResourceLimit) {
+  constexpr absl::string_view hlo_string = R"(
+  HloModule module, is_scheduled=true
+
+  ENTRY entry {
+    p0 = f32[16]{0} parameter(0)
+    after-all = token[] after-all()
+    send0 = (f32[16]{0}, u32[], token[]) send(p0, after-all), channel_id=1
+    send1 = (f32[16]{0}, u32[], token[]) send(p0, after-all), channel_id=2
+    send2 = (f32[16]{0}, u32[], token[]) send(p0, after-all), channel_id=3
+    send-done0 = token[] send-done(send0), channel_id=1, frontend_attributes={_scheduling_group_id="0"}
+    send-done1 = token[] send-done(send1), channel_id=2, frontend_attributes={_scheduling_group_id="0"}
+    send-done2 = token[] send-done(send2), channel_id=3, frontend_attributes={_scheduling_group_id="0"}
+    ROOT tuple = (token[], token[], token[]) tuple(send-done0, send-done1, send-done2)
+  }
+)";
+  ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseHloText(hlo_string));
+  auto sched_config = GetDefaultSchedConfig();
+  sched_config.schedule_send_recvs = true;
+  sched_config.send_recv_overlap_limit = 2;
+  EXPECT_THAT(
+      RunScheduler(hlo_module.get(), sched_config),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("Couldn't find an annotated node to schedule")));
 }
 
 TEST_F(LatencyHidingSchedulerTest, AnnotatedProducerOpNotReady) {
@@ -6284,9 +6522,7 @@ TEST_F(LatencyHidingSchedulerTest, NoOOMWithManyComputationsAndBuffers) {
   // Add a dummy custom call with force_delay to trigger the scheduler.
   HloInstruction* custom_call = entry_builder.AddInstruction(
       HloInstruction::CreateCustomCall(scalar_shape, {param}, "dummy_target"));
-  FrontendAttributes attributes;
-  (*attributes.mutable_map())["scheduler_hint"] = "force_delay";
-  custom_call->set_frontend_attributes(attributes);
+  custom_call->set_frontend_attribute("scheduler_hint", "force_delay");
 
   // Create a flat chain of kNegate instructions to create kNumBuffers global
   // values/buffers.
@@ -6565,7 +6801,7 @@ ENTRY entry {
   // Verify LegalizeSchedulingAnnotations propagated group "0" onto `bc`.
   const HloInstruction* bc = FindInstruction(hlo_module.get(), "bc");
   ASSERT_NE(bc, nullptr);
-  EXPECT_TRUE(bc->frontend_attributes().map().contains("_scheduling_group_id"));
+  EXPECT_TRUE(bc->has_frontend_attribute("_scheduling_group_id"));
 
   const std::vector<HloInstruction*>& seq =
       hlo_module->schedule()

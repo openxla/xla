@@ -27,7 +27,6 @@ load(
     "//xla/tests:build_defs.bzl",
     "ALL_HARDWARE_BACKENDS",
     "generate_backend_suites",
-    "get_sc_offload_backend_args",
     "xla_test",
 )
 load("//xla/tsl:tsl.bzl", "if_google", "if_oss", "internal_visibility")
@@ -443,6 +442,7 @@ cc_library(
         "//xla/tsl/platform:logging",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:test",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
@@ -1066,6 +1066,7 @@ xla_test(
         "//xla:literal",
         "//xla:literal_util",
         "//xla:types",
+        "//xla:xla_data_proto_cc",
         "//xla/hlo/builder:xla_builder",
         "//xla/hlo/testlib:test",
         "//xla/tests:xla_test_backend_predicates",
@@ -1216,7 +1217,6 @@ xla_test(
     args = [
         "--xla_tpu_order_dot_after_layout=true",
     ],
-    # placeholder for extra args for dot_operation_test_canonicalization_after_layout
     disabled_backends = [
         "cpu",
         "gpu",
@@ -1332,6 +1332,9 @@ xla_test(
         "//xla/tsl/lib/core:status_test_util",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:test",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
     ],
 )
@@ -1352,8 +1355,6 @@ xla_test(
 xla_test(
     name = "scatter_test",
     srcs = ["scatter_test.cc"],
-    # TODO(b/577281374): The SparseCore mismatch detector fails on SparseCore scatter offloads.
-    backend_args = get_sc_offload_backend_args(enable_sparse_core_mismatch_detector = False),
     deps = [
         ":hlo_pjrt_interpreter_reference_mixin",
         ":hlo_pjrt_test_base",
@@ -1825,6 +1826,7 @@ xla_test(
         ":hlo_pjrt_interpreter_reference_mixin",
         ":hlo_pjrt_test_base",
         ":xla_internal_test_main",
+        "//xla:comparison_util",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:test",
         "@com_google_absl//absl/strings",
@@ -2044,6 +2046,7 @@ xla_test(
         "//xla/tsl/lib/core:status_test_util",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_for_library",
     ],
@@ -2754,6 +2757,8 @@ xla_test(
         "//xla:literal_util",
         "//xla:shape_util",
         "//xla:types",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/transforms/collectives:all_reduce_simplifier",
         "//xla/service:device_assignment",
         "//xla/service:hlo_module_config",
         "//xla/service:hlo_runner_interface",
@@ -2763,6 +2768,7 @@ xla_test(
         "//xla/tsl/platform:logging",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:test",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@ml_dtypes_py//ml_dtypes:float8",
@@ -2781,9 +2787,9 @@ xla_test(
         "//xla/hlo/ir:hlo",
         "//xla/hlo/parser:hlo_parser",
         "//xla/hlo/pass:hlo_pass_pipeline",
+        "//xla/hlo/transforms/collectives:collective_pipeliner",
+        "//xla/hlo/transforms/collectives:collective_pipeliner_utils",
         "//xla/hlo/transforms/simplifiers:hlo_dce",
-        "//xla/service:collective_pipeliner",
-        "//xla/service:collective_pipeliner_utils",
         "//xla/service:hlo_verifier",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/status:status_macros",
@@ -3590,6 +3596,7 @@ xla_test(
         "//xla:literal",
         "//xla:literal_util",
         "//xla/hlo/builder:xla_builder",
+        "//xla/tests:xla_test_backend_predicates",
         "@com_google_googletest//:gtest_main",
     ],
 )

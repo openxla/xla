@@ -46,7 +46,11 @@ cc_library(
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/ir:stack_frames",
         "//xla/hlo/pass:hlo_pass",
+        "//xla/hlo/pass:hlo_pass_context",
+        "//xla/hlo/pass:hlo_pass_options",
+        "//xla/hlo/pass:hlo_pass_registry",
         "//xla/hlo/transforms/simplifiers:hlo_dce",
         "//xla/hlo/transforms/simplifiers:tuple_simplifier",
         "//xla/hlo/translate:stablehlo",
@@ -82,6 +86,7 @@ cc_library(
         "@tsl//tsl/platform",
         "@tsl//tsl/platform:path",
     ],
+    alwayslink = True,
 )
 
 cc_library(
@@ -133,6 +138,33 @@ cc_library(
     name = "constants",
     hdrs = ["constants.h"],
     deps = ["@llvm-project//llvm:Support"],
+)
+
+cc_library(
+    name = "shardy_manual_computation_inliner",
+    srcs = ["shardy_manual_computation_inliner.cc"],
+    hdrs = ["shardy_manual_computation_inliner.h"],
+    deps = [
+        ":constants",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass_registry",
+        "//xla/service:call_inliner",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+    alwayslink = True,
+)
+
+xla_cc_test(
+    name = "shardy_manual_computation_inliner_test",
+    srcs = ["shardy_manual_computation_inliner_test.cc"],
+    deps = [
+        ":shardy_manual_computation_inliner",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
 )
 
 xla_cc_test(

@@ -128,6 +128,20 @@ cc_library(
     ],
 )
 
+xla_cc_test(
+    name = "ifrt_interfaces_test",
+    srcs = ["ifrt_interfaces_test.cc"],
+    deps = [
+        ":ifrt_ir_test_base",
+        ":ir",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
+    ],
+)
+
 cc_library(
     name = "sharding_param",
     srcs = ["sharding_param.cc"],
@@ -135,7 +149,6 @@ cc_library(
     compatible_with = get_compatible_with_portable(),
     visibility = internal_visibility([":friends"]),
     deps = [
-        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -153,6 +166,7 @@ xla_cc_test(
     deps = [
         ":sharding_param",
         "//xla/tsl/platform:errors",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Support",
@@ -256,6 +270,8 @@ xla_cc_test(
         "//xla/pjrt:pjrt_executable",
         "//xla/python/ifrt",
         "//xla/python/ifrt:mock",
+        "//xla/python/ifrt:serdes_test_util",
+        "//xla/python/ifrt:serdes_version",
         "//xla/python/ifrt/ir/support:module_parsing",
         "//xla/python/ifrt/mlir:fingerprint_utils",
         "//xla/service:device_assignment",
@@ -290,10 +306,10 @@ cc_library(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:cord",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:BytecodeWriter",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Pass",
         "@llvm-project//mlir:Support",
@@ -306,6 +322,7 @@ xla_cc_test(
     srcs = ["ifrt_ir_program_serdes_test.cc"],
     deps = [
         ":ifrt_ir_program",
+        ":ifrt_ir_program_proto_cc",
         ":ifrt_ir_program_serdes",
         ":version",
         "//xla/python/ifrt:serdes",
@@ -314,8 +331,11 @@ xla_cc_test(
         "//xla/python/ifrt:serdes_version",
         "//xla/python/ifrt/ir/support:module_parsing",
         "//xla/tsl/platform:statusor",
+        "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
@@ -398,7 +418,6 @@ cc_library(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
@@ -414,12 +433,31 @@ cc_library(
 )
 
 cc_library(
+    name = "ifrt_ir_test_base",
+    testonly = True,
+    srcs = ["ifrt_ir_test_base.cc"],
+    hdrs = ["ifrt_ir_test_base.h"],
+    deps = [
+        "//xla/mlir/utils:error_util",
+        "//xla/python/ifrt/ir/support:module_parsing",
+        "//xla/tsl/platform:test",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Parser",
+    ],
+)
+
+cc_library(
     name = "ifrt_ir_loaded_executable_test_base",
     testonly = True,
     srcs = ["ifrt_ir_loaded_executable_test_base.cc"],
     hdrs = ["ifrt_ir_loaded_executable_test_base.h"],
     deps = [
         ":ifrt_ir_program",
+        ":ifrt_ir_test_base",
         ":version",
         "//xla:status_macros",
         "//xla/mlir/utils:error_util",
@@ -428,18 +466,15 @@ cc_library(
         "//xla/python/ifrt:test_util",
         "//xla/python/ifrt/ir/import:passes",
         "//xla/python/ifrt/ir/support:module_parsing",
-        "//xla/tsl/platform:test",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_for_library",
         "@llvm-project//mlir:IR",
-        "@llvm-project//mlir:Parser",
         "@llvm-project//mlir:Pass",
         "@llvm-project//mlir:Support",
         "@shardy//shardy/dialect/sdy/ir:dialect",
@@ -737,7 +772,6 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:BytecodeWriter",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
@@ -748,10 +782,16 @@ xla_cc_test(
     name = "utils_test",
     srcs = ["utils_test.cc"],
     deps = [
+        ":ir",
         ":utils",
+        "//xla/mlir/utils:error_util",
         "//xla/python/ifrt/ir/support:module_parsing",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Support",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
     ],
 )
