@@ -123,6 +123,12 @@ bool DotIsDefault(const HloInstruction* instruction) {
       instruction->operand_count() > 2) {
     return false;
   }
+  // stablehlo.dot does not support an algorithm attribute, so dots with an
+  // explicit algorithm must be lowered to stablehlo.dot_general.
+  if (instruction->precision_config().algorithm() !=
+      PrecisionConfig::ALG_UNSET) {
+    return false;
+  }
   // If LHS/RHS has rank greater than 2, not default dot
   const auto& operands = instruction->operands();
   if (operands[0]->shape().dimensions().size() > 2 ||
