@@ -41,6 +41,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/comparison_util.h"
+#include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -2989,6 +2990,150 @@ TEST_F(AlgebraicSimplifierTest, DivOfDivAndDiv) {
       computation->root_instruction(),
       GmockMatch(m::Divide(m::Multiply(m::Parameter(0), m::Parameter(3)),
                            m::Multiply(m::Parameter(1), m::Parameter(2)))));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       DivideReassociationPreservesDisallowExcessPrecisionBarrier) {
+  constexpr absl::string_view kModuleStr = R"hlo(
+    HloModule m
+    ENTRY test {
+      a_bf16 = bf16[2]{0} bitcast-convert(u16[2]{0} parameter(0))
+      b_bf16 = bf16[2]{0} bitcast-convert(u16[2]{0} parameter(1))
+      c_bf16 = bf16[2]{0} bitcast-convert(u16[2]{0} parameter(2))
+      d_bf16 = bf16[2]{0} bitcast-convert(u16[2]{0} parameter(3))
+      a_f16 = f16[1]{0} bitcast-convert(u16[1]{0} parameter(4))
+      b_f16 = f16[1]{0} bitcast-convert(u16[1]{0} parameter(5))
+      c_f16 = f16[1]{0} bitcast-convert(u16[1]{0} parameter(6))
+      d_f16 = f16[1]{0} bitcast-convert(u16[1]{0} parameter(7))
+      a_f32 = f32[1]{0} bitcast-convert(u32[1]{0} parameter(8))
+      b_f32 = f32[1]{0} bitcast-convert(u32[1]{0} parameter(9))
+      c_f32 = f32[1]{0} bitcast-convert(u32[1]{0} parameter(10))
+      q_bf16_0 = bf16[2]{0} divide(a_bf16, b_bf16), frontend_attributes={allow_excess_precision="true"}
+      q_bf16_1 = bf16[2]{0} divide(c_bf16, d_bf16)
+      d4_bf16 = bf16[2]{0} divide(q_bf16_0, q_bf16_1), frontend_attributes={allow_excess_precision="false"}
+      q_f16_0 = f16[1]{0} divide(a_f16, b_f16), frontend_attributes={allow_excess_precision="false"}
+      q_f16_1 = f16[1]{0} divide(c_f16, d_f16), frontend_attributes={allow_excess_precision="false"}
+      d4_f16 = f16[1]{0} divide(q_f16_0, q_f16_1)
+      lhs_bf16_in = bf16[2]{0} divide(a_bf16, b_bf16), frontend_attributes={allow_excess_precision="false"}
+      lhs_bf16 = bf16[2]{0} divide(lhs_bf16_in, c_bf16)
+      lhs_f16_in = f16[1]{0} divide(a_f16, b_f16), frontend_attributes={allow_excess_precision="true"}
+      lhs_f16 = f16[1]{0} divide(lhs_f16_in, c_f16), frontend_attributes={allow_excess_precision="false"}
+      rhs_bf16_in = bf16[2]{0} divide(a_bf16, c_bf16), frontend_attributes={allow_excess_precision="false"}
+      rhs_bf16 = bf16[2]{0} divide(d_bf16, rhs_bf16_in)
+      rhs_f32 = f32[1]{0} divide(a_f32, f32[1]{0} divide(b_f32, c_f32)), frontend_attributes={allow_excess_precision="false"}
+      ROOT out = (u16[2]{0}, u16[1]{0}, u16[2]{0}, u16[1]{0}, u16[2]{0}, u32[1]{0}) tuple(
+          u16[2]{0} bitcast-convert(d4_bf16), u16[1]{0} bitcast-convert(d4_f16),
+          u16[2]{0} bitcast-convert(lhs_bf16), u16[1]{0} bitcast-convert(lhs_f16),
+          u16[2]{0} bitcast-convert(rhs_bf16), u32[1]{0} bitcast-convert(rhs_f32))
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+  AlgebraicSimplifierOptions options = default_options_;
+  options.set_enable_fast_math(true);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+  const HloInstruction* root = m->entry_computation()->root_instruction();
+  for (int i = 0; i < 6; ++i) {
+    EXPECT_EQ(root->operand(i)->operand(0)->opcode(), HloOpcode::kDivide)
+        << "index " << i;
+  }
+  const Literal args[] = {
+      LiteralUtil::CreateR1<uint16_t>({0x409eu, 0x3fc8u}),
+      LiteralUtil::CreateR1<uint16_t>({0x40bfu, 0x3fe8u}),
+      LiteralUtil::CreateR1<uint16_t>({0x40c9u, 0x404cu}),
+      LiteralUtil::CreateR1<uint16_t>({0x4108u, 0x4070u}),
+      LiteralUtil::CreateR1<uint16_t>({0x3e40u}),
+      LiteralUtil::CreateR1<uint16_t>({0x3f40u}),
+      LiteralUtil::CreateR1<uint16_t>({0x3fc0u}),
+      LiteralUtil::CreateR1<uint16_t>({0x4020u}),
+      LiteralUtil::CreateR1<uint32_t>({0x3fc80000u}),
+      LiteralUtil::CreateR1<uint32_t>({0x3fd80000u}),
+      LiteralUtil::CreateR1<uint32_t>({0x40340000u}),
+  };
+  HloEvaluator evaluator;
+  ASSERT_OK_AND_ASSIGN(Literal result,
+                       evaluator.Evaluate(*m, absl::MakeConstSpan(args)));
+  std::vector<Literal> elems = result.DecomposeTuple();
+  EXPECT_EQ(elems[0].Get<uint16_t>({0}), 0x3f90u);
+  EXPECT_EQ(elems[1].Get<uint16_t>({0}), 0x3b58u);
+  EXPECT_EQ(elems[2].Get<uint16_t>({1}), 0x3e8bu);
+  EXPECT_EQ(elems[3].Get<uint16_t>({0}), 0x371fu);
+  EXPECT_EQ(elems[4].Get<uint16_t>({1}), 0x40f5u);
+  EXPECT_EQ(elems[5].Get<uint32_t>({0}), 0x4026aaaau);
+
+  constexpr absl::string_view kComplexModuleStr = R"hlo(
+    HloModule m_complex
+    ENTRY test {
+      p0 = c64[2]{0} parameter(0)
+      p1 = c64[2]{0} parameter(1)
+      p2 = c64[2]{0} parameter(2)
+      q = c64[2]{0} divide(p0, p1), frontend_attributes={allow_excess_precision="false"}
+      ROOT r = c64[2]{0} divide(q, p2)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> cm,
+                       ParseAndReturnVerifiedModule(kComplexModuleStr));
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(cm.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(cm->entry_computation()->root_instruction(),
+              GmockMatch(m::Divide(m::Divide(m::Parameter(0), m::Parameter(1)),
+                                   m::Parameter(2))));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       DivideReassociationSimplifiesWhenExcessPrecisionBarrierNotLost) {
+  constexpr absl::string_view kModuleStr = R"hlo(
+    HloModule m
+    ENTRY test {
+      p0 = bf16[4]{0} parameter(0)
+      p1 = bf16[4]{0} parameter(1)
+      p2 = bf16[4]{0} parameter(2)
+      p3 = bf16[4]{0} parameter(3)
+      q0_allow = bf16[4]{0} divide(p0, p1), frontend_attributes={allow_excess_precision="true"}
+      q1_allow = bf16[4]{0} divide(p2, p3), frontend_attributes={allow_excess_precision="true"}
+      d4_allow = bf16[4]{0} divide(q0_allow, q1_allow), frontend_attributes={allow_excess_precision="true"}
+      lhs_allow = f16[4]{0} divide(f16[4]{0} divide(f16[4]{0} parameter(4), f16[4]{0} parameter(5)), f16[4]{0} parameter(6)), frontend_attributes={allow_excess_precision="true"}
+      rhs_allow = f32[4]{0} divide(f32[4]{0} parameter(7), f32[4]{0} divide(f32[4]{0} parameter(8), f32[4]{0} parameter(9))), frontend_attributes={allow_excess_precision="true"}
+      q_lhs_aep = bf16[4]{0} divide(p0, p1), frontend_attributes={allow_excess_precision="false"}
+      d4_keep_lhs = bf16[4]{0} divide(q_lhs_aep, bf16[4]{0} divide(p2, p3))
+      q_rhs_aep = bf16[4]{0} divide(p2, p3), frontend_attributes={allow_excess_precision="false"}
+      d4_keep_rhs = bf16[4]{0} divide(bf16[4]{0} divide(p0, p1), q_rhs_aep)
+      ROOT out = (bf16[4]{0}, f16[4]{0}, f32[4]{0}, bf16[4]{0}, bf16[4]{0}) tuple(
+          d4_allow, lhs_allow, rhs_allow, d4_keep_lhs, d4_keep_rhs)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+  AlgebraicSimplifierOptions options = default_options_;
+  options.set_enable_fast_math(true);
+  ASSERT_THAT(AlgebraicSimplifier(options).Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* root = m->entry_computation()->root_instruction();
+  EXPECT_THAT(
+      root,
+      GmockMatch(m::Tuple(
+          m::Divide(m::Multiply(m::Parameter(0), m::Parameter(3)),
+                    m::Multiply(m::Parameter(1), m::Parameter(2))),
+          m::Divide(m::Parameter(4),
+                    m::Multiply(m::Parameter(5), m::Parameter(6))),
+          m::Divide(m::Multiply(m::Parameter(7), m::Parameter(9)),
+                    m::Parameter(8)),
+          m::Divide(m::Multiply(m::Divide(m::Parameter(0), m::Parameter(1)),
+                                m::Parameter(3)),
+                    m::Parameter(2)),
+          m::Divide(
+              m::Parameter(0),
+              m::Multiply(m::Parameter(1),
+                          m::Divide(m::Parameter(2), m::Parameter(3)))))));
+  EXPECT_EQ(root->operand(0)->get_frontend_attribute("allow_excess_precision"),
+            "true");
+  EXPECT_EQ(root->operand(3)->operand(0)->operand(0)->get_frontend_attribute(
+                "allow_excess_precision"),
+            "false");
+  EXPECT_EQ(root->operand(4)->operand(1)->operand(1)->get_frontend_attribute(
+                "allow_excess_precision"),
+            "false");
 }
 
 // Test that A/exp(B) is simplified only with fast-math.

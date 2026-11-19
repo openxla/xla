@@ -2761,10 +2761,23 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
                     divide->shape(), HloOpcode::kMultiply, a, recip_bcast));
   }
 
+  // Preserve floating point and complex divisions that set
+  // allow_excess_precision="false" so reassociating quotients into products
+  // neither elides intermediate target precision rounding nor drops the
+  // barrier from created multiplies.
+  auto disallows_excess_precision = [divide](const HloInstruction* inst) {
+    return (ShapeUtil::ElementIsFloating(divide->shape()) ||
+            ShapeUtil::ElementIsComplex(divide->shape())) &&
+           inst->get_frontend_attribute("allow_excess_precision") == "false";
+  };
+
   // (A / B) / (C / D)  =>  (A / B)*(D / C) => (A * D) / (B * C)
   if (ShouldReassociateDivide() &&
       Match(divide, m::Divide(m::Divide(m::Op(&a), m::Op(&b)),
-                              m::Divide(m::Op(&c), m::Op(&d))))) {
+                              m::Divide(m::Op(&c), m::Op(&d)))) &&
+      !disallows_excess_precision(divide) &&
+      !disallows_excess_precision(divide->operand(0)) &&
+      !disallows_excess_precision(divide->operand(1))) {
     ABSL_ASSIGN_OR_RETURN(auto a_times_d,
                           MakeBinaryHlo(HloOpcode::kMultiply, a, d));
     ABSL_ASSIGN_OR_RETURN(auto b_times_c,
@@ -2777,7 +2790,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
 
   // (A / B) / C => A / (B * C)
   if (ShouldReassociateDivide() &&
-      Match(divide, m::Divide(m::Divide(m::Op(&a), m::Op(&b)), m::Op(&c)))) {
+      Match(divide, m::Divide(m::Divide(m::Op(&a), m::Op(&b)), m::Op(&c))) &&
+      !disallows_excess_precision(divide) &&
+      !disallows_excess_precision(divide->operand(0))) {
     ABSL_ASSIGN_OR_RETURN(auto b_times_c,
                           MakeBinaryHlo(HloOpcode::kMultiply, b, c));
     ABSL_ASSIGN_OR_RETURN(auto new_divide,
@@ -2787,7 +2802,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
 
   // A / (B / C) => (A*C) / B
   if (ShouldReassociateDivide() &&
-      Match(divide, m::Divide(m::Op(&a), m::Divide(m::Op(&b), m::Op(&c))))) {
+      Match(divide, m::Divide(m::Op(&a), m::Divide(m::Op(&b), m::Op(&c)))) &&
+      !disallows_excess_precision(divide) &&
+      !disallows_excess_precision(divide->operand(1))) {
     ABSL_ASSIGN_OR_RETURN(auto a_times_c,
                           MakeBinaryHlo(HloOpcode::kMultiply, a, c));
     ABSL_ASSIGN_OR_RETURN(auto new_divide,
