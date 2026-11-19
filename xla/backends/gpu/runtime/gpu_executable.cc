@@ -1086,6 +1086,7 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
         persistent_alloc_indices,
         &command_buffer_requests,
         &ffi_kernel_registry};
+    initialize_params.locality_domain_streams = locality_domain_streams;
 
     tsl::profiler::TraceMe trace_initialize("Thunks::Initialize");
     ABSL_RETURN_IF_ERROR(thunk_executor.Initialize(initialize_params));
