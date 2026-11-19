@@ -124,7 +124,7 @@ ENTRY entry (arg: f32[46592]) -> f32[46592] {
 // CHECK-NEXT:  [[reduce_window_2_7:%[^ ]+]] = f32[365]{0} reduce-window([[reshape_1_6]], [[constant_2]]), window={size=364 pad=364_0}, to_apply=[[add_float_4]]
 // CHECK-NEXT:  [[slice_1_8:%[^ ]+]] = f32[364]{0} slice([[reduce_window_2_7]]), slice={[0:364]}
 // CHECK-NEXT:  [[broadcast_9:%[^ ]+]] = f32[364,128]{1,0} broadcast([[slice_1_8]]), dimensions={0}
-// CHECK-NEXT:  [[map_10:%[^ ]+]] = f32[364,128]{1,0} map([[reduce_window_1_3]], [[broadcast_9]]), dimensions={0,1}, to_apply=[[add_float_4]]
+// CHECK-NEXT:  [[map_10:%[^ ]+]] = f32[364,128]{1,0} map([[broadcast_9]], [[reduce_window_1_3]]), dimensions={0,1}, to_apply=[[add_float_4]]
 // CHECK-NEXT:  ROOT [[reshape_2_11:%[^ ]+]] = f32[46592]{0} reshape([[map_10]])
 // CHECK-NEXT:}
 )");
@@ -162,8 +162,6 @@ ENTRY entry (arg_0: f32[46592], arg_1: f32[46592]) -> (f32[46592], f32[46592]) {
 // CHECK-NEXT:   [[init_ninf_4:%[^ ]+]] = f32[] constant(-inf)
 // CHECK-NEXT:   [[init_inf_5:%[^ ]+]] = f32[] constant(inf)
 // CHECK-NEXT:   [[reduce_window_1_6:%[^ ]+]] = (f32[364,128]{1,0}, f32[364,128]{1,0}) reduce-window([[reshape_1]], [[reshape_1_3]], [[init_ninf_4]], [[init_inf_5]]), window={size=1x128 pad=0_0x127_0}, to_apply=[[MaxMin_7:%[^ ]+]]
-// CHECK-NEXT:   [[get_tuple_element_4_8:%[^ ]+]] = f32[364,128]{1,0} get-tuple-element([[reduce_window_1_6]]), index=0
-// CHECK-NEXT:   [[get_tuple_element_5_9:%[^ ]+]] = f32[364,128]{1,0} get-tuple-element([[reduce_window_1_6]]), index=1
 // CHECK-NEXT:   [[get_tuple_element_10:%[^ ]+]] = f32[364,128]{1,0} get-tuple-element([[reduce_window_1_6]]), index=0
 // CHECK-NEXT:   [[slice_11:%[^ ]+]] = f32[364,1]{1,0} slice([[get_tuple_element_10]]), slice={[0:364], [127:128]}
 // CHECK-NEXT:   [[reshape_2_12:%[^ ]+]] = f32[364]{0} reshape([[slice_11]])
@@ -177,9 +175,11 @@ ENTRY entry (arg_0: f32[46592], arg_1: f32[46592]) -> (f32[46592], f32[46592]) {
 // CHECK-NEXT:   [[get_tuple_element_3_20:%[^ ]+]] = f32[365]{0} get-tuple-element([[reduce_window_2_16]]), index=1
 // CHECK-NEXT:   [[slice_3_21:%[^ ]+]] = f32[364]{0} slice([[get_tuple_element_3_20]]), slice={[0:364]}
 // CHECK-NEXT:   [[broadcast_1_22:%[^ ]+]] = f32[364,128]{1,0} broadcast([[slice_3_21]]), dimensions={0}
-// CHECK-NEXT:   [[map_23:%[^ ]+]] = f32[364,128]{1,0} map([[get_tuple_element_4_8]], [[get_tuple_element_5_9]], [[broadcast_19]], [[broadcast_1_22]]), dimensions={0,1}, to_apply=[[MaxMin_7]].clone
+// CHECK-NEXT:   [[get_tuple_element_4_8:%[^ ]+]] = f32[364,128]{1,0} get-tuple-element([[reduce_window_1_6]]), index=0
+// CHECK-NEXT:   [[get_tuple_element_5_9:%[^ ]+]] = f32[364,128]{1,0} get-tuple-element([[reduce_window_1_6]]), index=1
+// CHECK-NEXT:   [[map_23:%[^ ]+]] = f32[364,128]{1,0} map([[broadcast_19]], [[broadcast_1_22]], [[get_tuple_element_4_8]], [[get_tuple_element_5_9]]), dimensions={0,1}, to_apply=[[MaxMin_7]].clone
 // CHECK-NEXT:   [[reshape_4_24:%[^ ]+]] = f32[46592]{0} reshape([[map_23]])
-// CHECK-NEXT:   [[map_1_25:%[^ ]+]] = f32[364,128]{1,0} map([[get_tuple_element_4_8]], [[get_tuple_element_5_9]], [[broadcast_19]], [[broadcast_1_22]]), dimensions={0,1}, to_apply=[[MaxMin_7]].clone.1
+// CHECK-NEXT:   [[map_1_25:%[^ ]+]] = f32[364,128]{1,0} map([[broadcast_19]], [[broadcast_1_22]], [[get_tuple_element_4_8]], [[get_tuple_element_5_9]]), dimensions={0,1}, to_apply=[[MaxMin_7]].clone.1
 // CHECK-NEXT:   [[reshape_5_26:%[^ ]+]] = f32[46592]{0} reshape([[map_1_25]])
 // CHECK-NEXT:   ROOT [[tuple_27:%[^ ]+]] = (f32[46592]{0}, f32[46592]{0}) tuple([[reshape_4_24]], [[reshape_5_26]])
 // CHECK-NEXT: }
@@ -221,7 +221,7 @@ ENTRY entry (arg: f32[46592]) -> f32[46592] {
 // CHECK-NEXT:   %reduce-window.1 = f32[365]{0} reduce-window(%reshape.1, %constant), window={size=364 pad=364_0}, to_apply=%add_float_rw_wrapper
 // CHECK-NEXT:   %slice.1 = f32[364]{0} slice(%reduce-window.1), slice={[0:364]}
 // CHECK-NEXT:   %broadcast = f32[364,128]{1,0} broadcast(%slice.1), dimensions={0}
-// CHECK-NEXT:   %map = f32[364,128]{1,0} map(%reduce-window, %broadcast), dimensions={0,1}, to_apply=%add_float_rw_wrapper
+// CHECK-NEXT:   %map = f32[364,128]{1,0} map(%broadcast, %reduce-window), dimensions={0,1}, to_apply=%add_float_rw_wrapper
 // CHECK-NEXT:   %reshape.2 = f32[46592]{0} reshape(%map)
 // CHECK-NEXT:   %tuple.1 = (f32[46592]{0}, f32[]) tuple(%reshape.2, %constant)
 // CHECK-NEXT:   ROOT %result = f32[46592]{0} get-tuple-element(%tuple.1), index=0
@@ -266,7 +266,7 @@ ENTRY entry (arg: f32[46592, 128]) -> f32[46592, 128] {
 // CHECK-NEXT:   [[reduce_window_1:%[^ ]+]] = f32[128,365]{0,1} reduce-window([[reshape_1]], [[constant]]), window={size=1x364 pad=0_0x364_0}, to_apply=%add_float_scalarized_rw_wrapper
 // CHECK-NEXT:   [[slice_1:%[^ ]+]] = f32[128,364]{0,1} slice([[reduce_window_1]]), slice={[0:128], [0:364]}
 // CHECK-NEXT:   [[broadcast:%[^ ]+]] = f32[128,364,128]{0,2,1} broadcast([[slice_1]]), dimensions={0,1}
-// CHECK-NEXT:   [[map:%[^ ]+]] = f32[128,364,128]{0,2,1} map([[reduce_window]], [[broadcast]]), dimensions={0,1,2}, to_apply=%add_float_scalarized_rw_wrapper
+// CHECK-NEXT:   [[map:%[^ ]+]] = f32[128,364,128]{0,2,1} map([[broadcast]], [[reduce_window]]), dimensions={0,1,2}, to_apply=%add_float_scalarized_rw_wrapper
 // CHECK-NEXT:   [[reshape_2:%[^ ]+]] = f32[128,46592]{0,1} reshape([[map]])
 // CHECK-NEXT:   [[transpose_1:%[^ ]+]] = f32[46592,128]{1,0} transpose([[reshape_2]]), dimensions={1,0}
 // CHECK-NEXT:   [[init:%[^ ]+]] = f32[128]{0} broadcast([[constant]]), dimensions={}
@@ -768,6 +768,66 @@ ENTRY entry {
 // CHECK: window={size=1x128 pad=0_0x127_0}
 // CHECK-LABEL: %cumsum_b
 // CHECK: window={size=1x128 pad=0_0x127_0}
+)");
+}
+
+TEST_F(ReduceWindowRewriterTest, ForwardAndReverseTreeScanAffineOperandOrder) {
+  CheckReduceWindowRewrite(R"hlo(
+HloModule affine_rw
+
+affine_pair {
+  a_l = s32[] parameter(0)
+  b_l = s32[] parameter(1)
+  a_r = s32[] parameter(2)
+  b_r = s32[] parameter(3)
+  a_out = s32[] multiply(a_l, a_r)
+  scaled = s32[] multiply(a_r, b_l)
+  b_out = s32[] add(scaled, b_r)
+  ROOT out = (s32[], s32[]) tuple(a_out, b_out)
+}
+
+ENTRY main {
+  a = s32[256]{0} parameter(0)
+  b = s32[256]{0} parameter(1)
+  one = s32[] constant(1)
+  zero = s32[] constant(0)
+  fwd_inc = (s32[256]{0}, s32[256]{0}) reduce-window(a, b, one, zero),
+      window={size=256 pad=255_0}, to_apply=affine_pair
+  fwd_exc = (s32[257]{0}, s32[257]{0}) reduce-window(a, b, one, zero),
+      window={size=256 pad=256_0}, to_apply=affine_pair
+  rev_inc = (s32[256]{0}, s32[256]{0}) reduce-window(a, b, one, zero),
+      window={size=256 pad=0_255}, to_apply=affine_pair
+  ROOT r = ((s32[256]{0}, s32[256]{0}), (s32[257]{0}, s32[257]{0}),
+            (s32[256]{0}, s32[256]{0})) tuple(fwd_inc, fwd_exc, rev_inc)
+})hlo",
+                           R"(
+// CHECK-LABEL: ENTRY %main
+// CHECK: [[outer_fi:%[^ ]+]] = (s32[2,128]{1,0}, s32[2,128]{1,0}) reduce-window({{.*}}), window={size=1x128 pad=0_0x127_0}, to_apply=%affine_pair
+// CHECK: [[inner_fi:%[^ ]+]] = (s32[3]{0}, s32[3]{0}) reduce-window({{.*}}), window={size=2 pad=2_0}, to_apply=%affine_pair
+// CHECK: [[in_fi_0:%[^ ]+]] = s32[2,128]{1,0} broadcast({{.*}}), dimensions={0}
+// CHECK: [[in_fi_1:%[^ ]+]] = s32[2,128]{1,0} broadcast({{.*}}), dimensions={0}
+// CHECK: [[out_fi_0:%[^ ]+]] = s32[2,128]{1,0} get-tuple-element([[outer_fi]]), index=0
+// CHECK: [[out_fi_1:%[^ ]+]] = s32[2,128]{1,0} get-tuple-element([[outer_fi]]), index=1
+// CHECK: map([[in_fi_0]], [[in_fi_1]], [[out_fi_0]], [[out_fi_1]]), dimensions={0,1}
+// CHECK: map([[in_fi_0]], [[in_fi_1]], [[out_fi_0]], [[out_fi_1]]), dimensions={0,1}
+// CHECK: [[outer_fe:%[^ ]+]] = (s32[2,128]{1,0}, s32[2,128]{1,0}) reduce-window({{.*}}), window={size=1x128 pad=0_0x127_0}, to_apply=%affine_pair
+// CHECK: [[inner_fe:%[^ ]+]] = (s32[3]{0}, s32[3]{0}) reduce-window({{.*}}), window={size=2 pad=2_0}, to_apply=%affine_pair
+// CHECK: [[in_fe_0:%[^ ]+]] = s32[2,128]{1,0} broadcast({{.*}}), dimensions={0}
+// CHECK: [[in_fe_1:%[^ ]+]] = s32[2,128]{1,0} broadcast({{.*}}), dimensions={0}
+// CHECK: [[out_fe_0:%[^ ]+]] = s32[2,128]{1,0} get-tuple-element([[outer_fe]]), index=0
+// CHECK: [[out_fe_1:%[^ ]+]] = s32[2,128]{1,0} get-tuple-element([[outer_fe]]), index=1
+// CHECK: map([[in_fe_0]], [[in_fe_1]], [[out_fe_0]], [[out_fe_1]]), dimensions={0,1}
+// CHECK: pad({{.*}}), padding=1_0
+// CHECK: map([[in_fe_0]], [[in_fe_1]], [[out_fe_0]], [[out_fe_1]]), dimensions={0,1}
+// CHECK: pad({{.*}}), padding=1_0
+// CHECK: [[outer_ri:%[^ ]+]] = (s32[2,128]{1,0}, s32[2,128]{1,0}) reduce-window({{.*}}), window={size=1x128 pad=0_0x0_127}, to_apply=%affine_pair
+// CHECK: [[out_ri_0:%[^ ]+]] = s32[2,128]{1,0} get-tuple-element([[outer_ri]]), index=0
+// CHECK: [[out_ri_1:%[^ ]+]] = s32[2,128]{1,0} get-tuple-element([[outer_ri]]), index=1
+// CHECK: [[inner_ri:%[^ ]+]] = (s32[3]{0}, s32[3]{0}) reduce-window({{.*}}), window={size=2 pad=0_2}, to_apply=%affine_pair
+// CHECK: [[in_ri_0:%[^ ]+]] = s32[2,128]{1,0} broadcast({{.*}}), dimensions={0}
+// CHECK: [[in_ri_1:%[^ ]+]] = s32[2,128]{1,0} broadcast({{.*}}), dimensions={0}
+// CHECK: map([[out_ri_0]], [[out_ri_1]], [[in_ri_0]], [[in_ri_1]]), dimensions={0,1}
+// CHECK: map([[out_ri_0]], [[out_ri_1]], [[in_ri_0]], [[in_ri_1]]), dimensions={0,1}
 )");
 }
 
