@@ -34,6 +34,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/frontend_attributes.h"
@@ -639,6 +640,67 @@ bool HasAsyncConsumer(const HloInstruction* root, const ShapeIndex& idx) {
   return false;
 }
 
+// Returns true for single operand memory space coloring marker custom calls
+// that forward their operand buffer without performing computation.
+bool IsColoringCustomCall(const HloInstruction* hlo) {
+  return hlo->opcode() == HloOpcode::kCustomCall && hlo->operand_count() == 1 &&
+         hlo->called_computations().empty() && !hlo->HasSideEffect() &&
+         ShapeUtil::Equal(hlo->shape(), hlo->operand(0)->shape()) &&
+         (absl::StartsWith(hlo->custom_call_target(), "xla_color_") ||
+          hlo->has_frontend_attribute("xla_coloring_hint"));
+}
+
+// Returns true when `use` reads the loop carried async output buffer of a
+// disjoint, layout preserving pipelined async start whose state flows to a
+// copy disabled while body root.
+bool IsPipelinedAsyncStateUseInDisabledWhile(const HloValue& value,
+                                             const HloUse& use,
+                                             const ShapeIndex& position_index,
+                                             const CallGraph& call_graph) {
+  const HloInstruction* op = use.instruction;
+  if (!HloDataflowAnalysis::IsAsynchronousOperationStart(op->opcode()) ||
+      !frontend::HasDisjointReadWriteRegionsAttr(op) ||
+      op->operand_count() != 1 || use.operand_number != 0 ||
+      !ShapeUtil::Equal(
+          ShapeUtil::GetSubshape(op->operand(0)->shape(), use.operand_index),
+          ShapeUtil::GetSubshape(op->shape(), position_index))) {
+    return false;
+  }
+  HloInstruction* param = value.defining_instruction();
+  const ShapeIndex& def_idx = value.defining_index();
+  if (param->opcode() != HloOpcode::kParameter ||
+      param->parameter_number() != 0 || param->parent() == nullptr ||
+      def_idx.size() < position_index.size() ||
+      ShapeIndex(def_idx.end() - position_index.size(), def_idx.end()) !=
+          position_index) {
+    return false;
+  }
+  HloComputation* while_body = param->parent();
+  if (absl::c_none_of(call_graph.GetNode(while_body).caller_callsites(),
+                      [while_body](const CallSite& cs) {
+                        const HloInstruction* caller = cs.instruction();
+                        return caller != nullptr &&
+                               caller->opcode() == HloOpcode::kWhile &&
+                               caller->while_body() == while_body &&
+                               frontend::HasDisableWhileLoopCopiesAttr(caller);
+                      })) {
+    return false;
+  }
+  ShapeIndex root_idx(def_idx.begin(), def_idx.end() - position_index.size());
+  for (const HloInstruction* def :
+       CollectAsyncProducers(while_body->root_instruction(), root_idx,
+                             /*skip_body=*/nullptr)) {
+    while (def != nullptr) {
+      if (def == op) {
+        return true;
+      }
+      def =
+          def->opcode() == HloOpcode::kAsyncUpdate ? def->operand(0) : nullptr;
+    }
+  }
+  return false;
+}
+
 bool IsDisjointInPlaceWhileTupleIndex(const HloInstruction* while_instr,
                                       const ShapeIndex& index) {
   if (!frontend::HasDisableWhileLoopCopiesAttr(while_instr) || index.empty()) {
@@ -667,9 +729,7 @@ bool IsDisjointInPlaceWhileTupleIndex(const HloInstruction* while_instr,
     return instr->opcode() == HloOpcode::kBitcast ||
            instr->opcode() == HloOpcode::kBitcastConvert ||
            instr->opcode() == HloOpcode::kReshape ||
-           instr->opcode() == HloOpcode::kCopy ||
-           (instr->opcode() == HloOpcode::kCustomCall &&
-            instr->operand_count() == 1);
+           instr->opcode() == HloOpcode::kCopy || IsColoringCustomCall(instr);
   };
 
   // Ensure param_gte has no competing readers inside the loop body unless the
@@ -2070,9 +2130,14 @@ CopyInsertion::ComputeSpecialCaseCopies(
       HloPosition position = value2->defining_position();
       for (const HloUse& use : value->GetUses()) {
         // We already handle the copy of pin custom-call operands and shouldn't
-        // add another copy here.
+        // add another copy here. Coloring markers and pipelined async state
+        // definitions in copy disabled while loops also share buffers by
+        // design.
         if (!use.instruction->IsCustomCall(kPinCustomCallTarget) &&
-            use.instruction == position.instruction) {
+            use.instruction == position.instruction &&
+            !IsColoringCustomCall(use.instruction) &&
+            !IsPipelinedAsyncStateUseInDisabledWhile(
+                *value, use, position.index, call_graph)) {
           VLOG(3) << "Same instruction: " << position.instruction->ToString();
           if ((use.instruction->opcode() == HloOpcode::kAsyncUpdate ||
                use.instruction->opcode() == HloOpcode::kAsyncDone) &&
@@ -2092,7 +2157,7 @@ CopyInsertion::ComputeSpecialCaseCopies(
                     << position.index;
             add_index_to_copy(
                 use.instruction->mutable_operand(use.operand_number),
-                use.operand_index);
+                use.operand_index, /*allow_in_disabled_while=*/true);
           }
         }
       }

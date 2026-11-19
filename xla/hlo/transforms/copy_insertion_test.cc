@@ -7999,5 +7999,299 @@ ENTRY main {
             FindInstruction(module.get(), "c1"));
 }
 
+TEST_F(WhileCopyInsertionTest,
+       DisableWhileLoopCopiesNonAliasingCustomCallRetainsCopies) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule NonAliasingCustomCallWhile
+
+%Body {
+  %state = (s32[], f32[16], bf16[16], s32[16]) parameter(0)
+  %i = s32[] get-tuple-element(%state), index=0
+  %next_i = s32[] add(%i, s32[] constant(1))
+  %v1 = f32[16] get-tuple-element(%state), index=1
+  %cc1 = f32[16] custom-call(%v1), custom_call_target="OpaqueKernel"
+  %v2 = bf16[16] get-tuple-element(%state), index=2
+  %aux = bf16[4] broadcast(bf16[] constant(1.0)), dimensions={}
+  %cc2 = bf16[16] custom-call(%v2, %aux), custom_call_target="TwoInputKernel"
+  %v3 = s32[16] get-tuple-element(%state), index=3
+  %upd = s32[4] broadcast(s32[] constant(5)), dimensions={}
+  %dus = s32[16] dynamic-update-slice(%v3, %upd, %i),
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+  %cc3 = s32[16] custom-call(%dus), custom_call_target="OpaqueKernel"
+  ROOT %t = (s32[], f32[16], bf16[16], s32[16]) tuple(%next_i, %cc1, %cc2, %cc3)
+}
+
+%Cond {
+  %state = (s32[], f32[16], bf16[16], s32[16]) parameter(0)
+  %i = s32[] get-tuple-element(%state), index=0
+  ROOT %cmp = pred[] compare(%i, s32[] constant(2)), direction=LT
+}
+
+ENTRY %Main {
+  %i0 = s32[] negate(s32[] constant(0))
+  %b1 = f32[16] broadcast(f32[] constant(42.0)), dimensions={}
+  %b2 = bf16[16] broadcast(bf16[] constant(42.0)), dimensions={}
+  %b3 = s32[16] broadcast(s32[] constant(42)), dimensions={}
+  %init = (s32[], f32[16], bf16[16], s32[16]) tuple(%i0, %b1, %b2, %b3)
+  %w = (s32[], f32[16], bf16[16], s32[16]) while(%init),
+      condition=%Cond, body=%Body,
+      frontend_attributes={xla_disable_while_loop_copies="true"}
+  ROOT %out = ((s32[], f32[16], bf16[16], s32[16]), f32[16], s32[16])
+      tuple(%w, %b1, %b3)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  InsertCopies(module.get());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  const HloInstruction* cc1 = FindInstruction(module.get(), "cc1");
+  const HloInstruction* cc2 = FindInstruction(module.get(), "cc2");
+  const HloInstruction* cc3 = FindInstruction(module.get(), "cc3");
+  const HloInstruction* dus = FindInstruction(module.get(), "dus");
+  const HloInstruction* b1 = FindInstruction(module.get(), "b1");
+  const HloInstruction* b3 = FindInstruction(module.get(), "b3");
+  const HloInstruction* w = FindInstruction(module.get(), "w");
+  ASSERT_TRUE(cc1 && cc2 && cc3 && dus && b1 && b3 && w);
+  EXPECT_NE(&alias->GetUniqueBufferAt(cc1->operand(0)),
+            &alias->GetUniqueBufferAt(cc1));
+  EXPECT_NE(&alias->GetUniqueBufferAt(cc2->operand(0)),
+            &alias->GetUniqueBufferAt(cc2));
+  EXPECT_NE(&alias->GetUniqueBufferAt(cc3->operand(0)),
+            &alias->GetUniqueBufferAt(cc3));
+  EXPECT_NE(&alias->GetUniqueBufferAt(b1), &alias->GetUniqueBufferAt(w, {1}));
+  EXPECT_NE(&alias->GetUniqueBufferAt(b3), &alias->GetUniqueBufferAt(dus));
+}
+
+TEST_F(WhileCopyInsertionTest,
+       DisableWhileLoopCopiesColoringAndWrapperOnlyBehavior) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule ColoringAndWrapperOnlyWhile
+
+%Body {
+  %state = (s32[], f32[16], f32[16]) parameter(0)
+  %i = s32[] get-tuple-element(%state), index=0
+  %next_i = s32[] add(%i, s32[] constant(1))
+  %acc = f32[16] get-tuple-element(%state), index=1
+  %acc_in = f32[16] custom-call(%acc),
+      custom_call_target="xla_color_next_input_vmem"
+  %upd = f32[4] broadcast(f32[] constant(5.0)), dimensions={}
+  %dus = f32[16] dynamic-update-slice(%acc_in, %upd, %i),
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+  %acc_out = f32[16] custom-call(%dus),
+      custom_call_target="xla_color_prev_output_hbm"
+  %v2 = f32[16] get-tuple-element(%state), index=2
+  %r1 = f32[4,4] reshape(%v2)
+  %r2 = f32[16] reshape(%r1)
+  ROOT %t = (s32[], f32[16], f32[16]) tuple(%next_i, %acc_out, %r2)
+}
+
+%Cond {
+  %state = (s32[], f32[16], f32[16]) parameter(0)
+  %i = s32[] get-tuple-element(%state), index=0
+  ROOT %cmp = pred[] compare(%i, s32[] constant(2)), direction=LT
+}
+
+ENTRY %Main {
+  %i0 = s32[] negate(s32[] constant(0))
+  %b1 = f32[16] broadcast(f32[] constant(0.0)), dimensions={}
+  %b2 = f32[16] broadcast(f32[] constant(42.0)), dimensions={}
+  %init = (s32[], f32[16], f32[16]) tuple(%i0, %b1, %b2)
+  %w = (s32[], f32[16], f32[16]) while(%init),
+      condition=%Cond, body=%Body,
+      frontend_attributes={xla_disable_while_loop_copies="true"}
+  ROOT %out = ((s32[], f32[16], f32[16]), f32[16]) tuple(%w, %b2)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  InsertCopies(module.get());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  const HloInstruction* dus = FindInstruction(module.get(), "dus");
+  const HloInstruction* acc_out = FindInstruction(module.get(), "acc_out");
+  const HloInstruction* r2 = FindInstruction(module.get(), "r2");
+  const HloInstruction* b2 = FindInstruction(module.get(), "b2");
+  const HloInstruction* w = FindInstruction(module.get(), "w");
+  ASSERT_TRUE(dus && acc_out && r2 && b2 && w);
+  EXPECT_NE(dus->operand(0)->opcode(), HloOpcode::kCopy);
+  EXPECT_NE(acc_out->operand(0)->opcode(), HloOpcode::kCopy);
+  EXPECT_NE(&alias->GetUniqueBufferAt(r2->operand(0)),
+            &alias->GetUniqueBufferAt(r2));
+  EXPECT_NE(&alias->GetUniqueBufferAt(b2), &alias->GetUniqueBufferAt(w, {2}));
+}
+
+TEST_F(WhileCopyInsertionTest,
+       DisableWhileLoopCopiesNonPipelinedAsyncRetainsRepairCopy) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule NonPipelinedInplaceCollectivePermuteInDisabledWhile
+
+%Body {
+  %state = (s32[], f32[16]) parameter(0)
+  %i = s32[] get-tuple-element(%state), index=0
+  %next_i = s32[] add(%i, s32[] constant(1))
+  %v = f32[16] get-tuple-element(%state), index=1
+  %v_src = f32[16] bitcast(%v)
+  %upd = f32[4] broadcast(f32[] constant(5.0)), dimensions={}
+  %dus = f32[16] dynamic-update-slice(%v, %upd, %i),
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+  %c0 = (s32[]) tuple(s32[] constant(0))
+  %cp_start = (f32[16], f32[16], (s32[]), (s32[]))
+      collective-permute-start(%v_src, %dus, %c0, %c0),
+      source_target_pairs={{0,1}}, slice_sizes={{16}}
+  %cp_done = f32[16] collective-permute-done(%cp_start)
+  ROOT %t = (s32[], f32[16]) tuple(%next_i, %cp_done)
+}
+
+%Cond {
+  %state = (s32[], f32[16]) parameter(0)
+  %i = s32[] get-tuple-element(%state), index=0
+  ROOT %cmp = pred[] compare(%i, s32[] constant(2)), direction=LT
+}
+
+ENTRY %Main {
+  %i0 = s32[] negate(s32[] constant(0))
+  %b0 = f32[16] broadcast(f32[] constant(1.0)), dimensions={}
+  %init = (s32[], f32[16]) tuple(%i0, %b0)
+  ROOT %w = (s32[], f32[16]) while(%init), condition=%Cond, body=%Body,
+      frontend_attributes={xla_disable_while_loop_copies="true",
+                           xla_disjoint_read_write_regions="true"}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  InsertCopies(module.get());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  const HloInstruction* cp_start = FindInstruction(module.get(), "cp_start");
+  ASSERT_NE(cp_start, nullptr);
+  EXPECT_NE(&alias->GetUniqueBufferAt(cp_start->operand(0)),
+            &alias->GetUniqueBufferAt(cp_start, {1}));
+}
+
+TEST_F(WhileCopyInsertionTest,
+       DisableWhileLoopCopiesAsyncAndColoringHintGuardChecks) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule AsyncAndColoringHintGuardChecks
+
+%IdCallee {
+  ROOT %p = f32[2,4]{1,0} parameter(0)
+}
+
+%Body {
+  %state = (s32[], (f32[8], f32[8]), (f32[2,4]{1,0}, f32[2,4]{0,1}),
+            f32[2,4]{1,0}, f32[2,4]{1,0}, f32[2,4]{1,0}) parameter(0)
+  %i = s32[] get-tuple-element(%state), index=0
+  %next_i = s32[] add(%i, s32[] constant(1))
+  %tok_cp = (f32[8], f32[8]) get-tuple-element(%state), index=1
+  %done_cp = f32[8] collective-permute-done(%tok_cp)
+  %next_cp = (f32[8], f32[8]) collective-permute-start(%done_cp),
+      source_target_pairs={{0,1}}
+  %tok_cp_layout = (f32[2,4]{1,0}, f32[2,4]{0,1}) get-tuple-element(%state),
+      index=2
+  %done_cp_layout = f32[2,4]{0,1} collective-permute-done(%tok_cp_layout)
+  %bc_cp_layout = f32[2,4]{1,0} bitcast(%done_cp_layout)
+  %next_cp_layout = (f32[2,4]{1,0}, f32[2,4]{0,1})
+      collective-permute-start(%bc_cp_layout), source_target_pairs={{0,1}},
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+  %upd = f32[1,4]{1,0} broadcast(f32[] constant(3.0)), dimensions={}
+  %c0 = s32[] constant(0)
+  %m_layout = f32[2,4]{1,0} get-tuple-element(%state), index=3
+  %dus_layout = f32[2,4]{1,0} dynamic-update-slice(%m_layout, %upd, %i, %c0),
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+  %layout_hint = f32[2,4]{0,1} custom-call(%dus_layout),
+      custom_call_target="xla_color_vmem",
+      frontend_attributes={xla_coloring_hint="true"}
+  %layout_back = f32[2,4]{1,0} bitcast(%layout_hint)
+  %m_se = f32[2,4]{1,0} get-tuple-element(%state), index=4
+  %dus_se = f32[2,4]{1,0} dynamic-update-slice(%m_se, %upd, %i, %c0),
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+  %se_hint = f32[2,4]{1,0} custom-call(%dus_se),
+      custom_call_target="xla_color_vmem",
+      custom_call_has_side_effect=true,
+      frontend_attributes={xla_coloring_hint="true"}
+  %m_callee = f32[2,4]{1,0} get-tuple-element(%state), index=5
+  %dus_callee = f32[2,4]{1,0} dynamic-update-slice(%m_callee, %upd, %i, %c0),
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+  %callee_hint = f32[2,4]{1,0} custom-call(%dus_callee),
+      custom_call_target="xla_color_vmem",
+      to_apply=%IdCallee,
+      frontend_attributes={xla_coloring_hint="true"}
+  ROOT %t = (s32[], (f32[8], f32[8]), (f32[2,4]{1,0}, f32[2,4]{0,1}),
+             f32[2,4]{1,0}, f32[2,4]{1,0}, f32[2,4]{1,0})
+      tuple(%next_i, %next_cp, %next_cp_layout, %layout_back, %se_hint,
+            %callee_hint)
+}
+
+%Cond {
+  %state = (s32[], (f32[8], f32[8]), (f32[2,4]{1,0}, f32[2,4]{0,1}),
+            f32[2,4]{1,0}, f32[2,4]{1,0}, f32[2,4]{1,0}) parameter(0)
+  %i = s32[] get-tuple-element(%state), index=0
+  ROOT %cmp = pred[] compare(%i, s32[] constant(2)), direction=LT
+}
+
+ENTRY %Main {
+  %i0 = s32[] negate(s32[] constant(0))
+  %b0 = f32[8] broadcast(f32[] constant(1.0)), dimensions={}
+  %pro_cp = (f32[8], f32[8]) collective-permute-start(%b0),
+      source_target_pairs={{0,1}}
+  %cp_layout0 = f32[2,4]{1,0} broadcast(f32[] constant(1.5)), dimensions={}
+  %pro_cp_layout = (f32[2,4]{1,0}, f32[2,4]{0,1})
+      collective-permute-start(%cp_layout0), source_target_pairs={{0,1}},
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+  %bar_cp_layout = (f32[2,4]{1,0}, f32[2,4]{0,1}) opt-barrier(%pro_cp_layout)
+  %m_layout0 = f32[2,4]{1,0} broadcast(f32[] constant(2.0)), dimensions={}
+  %m_se0 = f32[2,4]{1,0} broadcast(f32[] constant(3.0)), dimensions={}
+  %m_callee0 = f32[2,4]{1,0} broadcast(f32[] constant(4.0)), dimensions={}
+  %init = (s32[], (f32[8], f32[8]), (f32[2,4]{1,0}, f32[2,4]{0,1}),
+           f32[2,4]{1,0}, f32[2,4]{1,0}, f32[2,4]{1,0})
+      tuple(%i0, %pro_cp, %bar_cp_layout, %m_layout0, %m_se0, %m_callee0)
+  %w = (s32[], (f32[8], f32[8]), (f32[2,4]{1,0}, f32[2,4]{0,1}),
+        f32[2,4]{1,0}, f32[2,4]{1,0}, f32[2,4]{1,0}) while(%init),
+      condition=%Cond, body=%Body,
+      frontend_attributes={xla_disable_while_loop_copies="true"}
+  ROOT %out = ((s32[], (f32[8], f32[8]), (f32[2,4]{1,0}, f32[2,4]{0,1}),
+                f32[2,4]{1,0}, f32[2,4]{1,0}, f32[2,4]{1,0}),
+               f32[2,4]{1,0}, f32[2,4]{1,0}, f32[2,4]{1,0})
+      tuple(%w, %m_layout0, %m_se0, %m_callee0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  InsertCopies(module.get());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  const HloInstruction* next_cp = FindInstruction(module.get(), "next_cp");
+  const HloInstruction* next_cp_layout =
+      FindInstruction(module.get(), "next_cp_layout");
+  const HloInstruction* layout_hint =
+      FindInstruction(module.get(), "layout_hint");
+  const HloInstruction* se_hint = FindInstruction(module.get(), "se_hint");
+  const HloInstruction* callee_hint =
+      FindInstruction(module.get(), "callee_hint");
+  const HloInstruction* m_layout0 = FindInstruction(module.get(), "m_layout0");
+  const HloInstruction* m_se0 = FindInstruction(module.get(), "m_se0");
+  const HloInstruction* m_callee0 = FindInstruction(module.get(), "m_callee0");
+  const HloInstruction* w = FindInstruction(module.get(), "w");
+  ASSERT_TRUE(next_cp && next_cp_layout && layout_hint && se_hint &&
+              callee_hint && m_layout0 && m_se0 && m_callee0 && w);
+  EXPECT_NE(&alias->GetUniqueBufferAt(next_cp->operand(0)),
+            &alias->GetUniqueBufferAt(next_cp, {1}));
+  EXPECT_NE(&alias->GetUniqueBufferAt(next_cp_layout->operand(0)),
+            &alias->GetUniqueBufferAt(next_cp_layout, {1}));
+  EXPECT_NE(&alias->GetUniqueBufferAt(layout_hint->operand(0)),
+            &alias->GetUniqueBufferAt(layout_hint));
+  EXPECT_NE(&alias->GetUniqueBufferAt(m_layout0),
+            &alias->GetUniqueBufferAt(w, {3}));
+  EXPECT_NE(&alias->GetUniqueBufferAt(se_hint->operand(0)),
+            &alias->GetUniqueBufferAt(se_hint));
+  EXPECT_NE(&alias->GetUniqueBufferAt(m_se0),
+            &alias->GetUniqueBufferAt(w, {4}));
+  EXPECT_NE(&alias->GetUniqueBufferAt(callee_hint->operand(0)),
+            &alias->GetUniqueBufferAt(callee_hint));
+  EXPECT_NE(&alias->GetUniqueBufferAt(m_callee0),
+            &alias->GetUniqueBufferAt(w, {5}));
+}
+
 }  // namespace
 }  // namespace xla
