@@ -6292,6 +6292,7 @@ CommonPjRtBufferImpl::DonateWithControlDependency(Future<> dependency) {
 
 Future<> CommonPjRtBufferImpl::GetReadyFuture() {
   absl::MutexLock lock(mu_);
+  WaitForOutstandingDonationHold();
   if (!device_buffer()) {
     return Future<>(InvalidArgument(
         "GetReadyFuture() called on deleted or donated buffer"));
