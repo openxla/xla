@@ -378,5 +378,32 @@ TEST_F(HloQueryTest, IsScaledAndIsSparseConvolution) {
   EXPECT_FALSE(hlo_query::IsSparseConvolution(get("tuple")));
 }
 
+TEST_F(HloQueryTest, IsChangeTilingCopyFusionBitPlanes) {
+  constexpr absl::string_view kHloString = R"(
+  HloModule test
+
+  inner_copy {
+    p = f6e3m2fn[16,128]{1,0:T(16,128)} parameter(0)
+    ROOT c = f6e3m2fn[16,128]{1,0:T(16,128)BP(4:(8,1))(2:(16,1))} copy(p)
+  }
+
+  outer_fusion {
+    p = f6e3m2fn[16,128]{1,0:T(16,128)} parameter(0)
+    ROOT inner = f6e3m2fn[16,128]{1,0:T(16,128)BP(4:(8,1))(2:(16,1))} fusion(p),
+      kind=kLoop, calls=inner_copy
+  }
+
+  ENTRY entry {
+    p = f6e3m2fn[16,128]{1,0:T(16,128)} parameter(0)
+    ROOT outer = f6e3m2fn[16,128]{1,0:T(16,128)BP(4:(8,1))(2:(16,1))} fusion(p),
+      kind=kLoop, calls=outer_fusion
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHloString));
+  const HloInstruction* outer = module->entry_computation()->root_instruction();
+  const HloInstruction* inner = outer->fused_expression_root();
+  EXPECT_TRUE(hlo_query::IsChangeTilingCopyFusion(inner));
+}
+
 }  // namespace
 }  // namespace xla

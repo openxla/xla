@@ -30,6 +30,7 @@ class CpuGpuShapeVerifier : public ShapeVerifier {
       : ShapeVerifier(opts) {}
 
   absl::Status Preprocess(HloInstruction* hlo) override;
+  absl::Status VerifyEntryComputationLayout(const HloModule& module) override;
 };
 
 // A verifier metadata class that uses the CpuGpuShapeVerifier.
