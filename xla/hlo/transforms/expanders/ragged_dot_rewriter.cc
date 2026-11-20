@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -39,6 +40,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/literal_util.h"
+#include "xla/primitive_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
@@ -118,6 +120,25 @@ HloInstruction* RaggedToDense(HloInstruction* ragged_operand,
                               absl::Span<const int64_t> prefix_dims,
                               int new_dim_index, int ragged_dim) {
   auto computation = ragged_operand->parent();
+  // Widen narrow or unsigned integer group_sizes so the cumulative sum and
+  // row index iota do not wrap.
+  PrimitiveType group_type = group_sizes->shape().element_type();
+  if (primitive_util::IsIntegralType(group_type) && group_type != S64 &&
+      group_type != U64) {
+    const int bits = primitive_util::BitWidth(group_type);
+    constexpr int64_t kMaxS32 = std::numeric_limits<int32_t>::max();
+    const bool needs_s64 =
+        group_type == U32 ||
+        ragged_operand->shape().dimensions(ragged_dim) > kMaxS32 ||
+        (bits < 32 &&
+         group_sizes->shape().dimensions().back() > (kMaxS32 >> bits));
+    if (needs_s64 || bits < 32) {
+      group_type = needs_s64 ? S64 : S32;
+      group_sizes = computation->AddInstruction(HloInstruction::CreateConvert(
+          ShapeUtil::ChangeElementType(group_sizes->shape(), group_type),
+          group_sizes));
+    }
+  }
   HloInstruction* cumulative_sum =
       computation->AddInstruction(CreateCumulativeSum(group_sizes));
   // Group dimension is always the last dimension.
@@ -141,7 +162,6 @@ HloInstruction* RaggedToDense(HloInstruction* ragged_operand,
   // many elements to zero out on top for the first group (zero)).
   auto zero_slice_shape = slice_shape;
   zero_slice_shape.set_dimensions(group_dim, 1);
-  auto group_type = group_sizes->shape().element_type();
   auto zero_group_type = computation->AddInstruction(Zero(group_type));
   auto zero_arr = computation->AddInstruction(
       HloInstruction::CreateBroadcast(zero_slice_shape, zero_group_type, {}));
