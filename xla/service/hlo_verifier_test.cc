@@ -8349,5 +8349,18 @@ TEST_F(HloVerifierTest, ScatterSlotPrecisionMismatchRejected) {
                                  "parameter and operand 2")));
 }
 
+TEST_F(HloVerifierTestLayoutSensitive,
+       BitcastConvertBetweenPackedAndBitPlanesAllowed) {
+  constexpr absl::string_view kHlo = R"(
+  HloModule bitcast_convert_bit_planes
+
+  ENTRY main {
+    p = f6e3m2fn[16,128]{1,0:T(16,128)BP(4:(8,1))(2:(16,1))} parameter(0)
+    ROOT b = f6e2m3fn[16,128]{1,0:T(16,128)E(6)} bitcast-convert(p)
+  })";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(kHlo));
+  EXPECT_OK(verifier().Run(module.get()).status());
+}
+
 }  // namespace
 }  // namespace xla
