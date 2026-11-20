@@ -2021,6 +2021,93 @@ ENTRY main {
   EXPECT_FALSE(x_slice.OverlapsWith(temp_slice));
 }
 
+// `a` and `b` are heap-simulated arrays; `t0` (16B) and `t1` (24B) are
+// non-empty temp tuples; `empty` (0B) is an empty temp tuple inside `t1`.
+constexpr absl::string_view kTempTuplesHlo = R"hlo(
+HloModule test, is_scheduled=true
+
+ENTRY main {
+  p0 = f32[3]{0} parameter(0)
+  a = f32[3]{0} negate(p0)
+  empty = () tuple()
+  t0 = (f32[3]{0}, f32[3]{0}) tuple(a, p0)
+  e0 = f32[3]{0} get-tuple-element(t0), index=0
+  b = f32[3]{0} exponential(e0)
+  t1 = (f32[3]{0}, f32[3]{0}, ()) tuple(b, a, empty)
+  e1 = f32[3]{0} get-tuple-element(t1), index=0
+  sum = f32[3]{0} add(e1, e0)
+  ROOT out = f32[1]{0} slice(sum), slice={[0:1]}
+}
+)hlo";
+
+// Assigns buffers with a color alignment of 64.
+absl::StatusOr<std::unique_ptr<BufferAssignment>> AssignWithTempTupleAlignment(
+    HloModule* module, const AliasInfo* alias_info,
+    std::optional<int64_t> temp_tuple_alignment) {
+  BufferAssigner::Options opts;
+  opts.temp_tuple_alignment = temp_tuple_alignment;
+  return BufferAssigner::Run(
+      module, std::make_unique<SequentialHloOrdering>(module->schedule()),
+      &BufferSizeBytes, alias_info,
+      /*color_alignment=*/[](LogicalBuffer::Color) { return 64; },
+      std::move(opts));
+}
+
+TEST_F(BufferAssignmentTest, TempTuplesUseColorAlignmentByDefault) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kTempTuplesHlo));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> buffers,
+      AssignWithTempTupleAlignment(module.get(), &alias_info_, std::nullopt));
+  ASSERT_OK_AND_ASSIGN(
+      BufferAllocation::Slice t0,
+      buffers->GetUniqueSlice(FindInstruction(module.get(), "t0"), {}));
+  ASSERT_OK_AND_ASSIGN(
+      BufferAllocation::Slice t1,
+      buffers->GetUniqueSlice(FindInstruction(module.get(), "t1"), {}));
+
+  EXPECT_EQ(t0.index(), t1.index());
+  EXPECT_NE(t0.offset(), t1.offset());
+  EXPECT_EQ(t0.offset() % 64, 0);
+  EXPECT_EQ(t1.offset() % 64, 0);
+}
+
+TEST_F(BufferAssignmentTest, TempTupleAlignmentPacksNonEmptyTempTuples) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kTempTuplesHlo));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> buffers,
+      AssignWithTempTupleAlignment(module.get(), &alias_info_, 8));
+  ASSERT_OK_AND_ASSIGN(
+      BufferAllocation::Slice a,
+      buffers->GetUniqueSlice(FindInstruction(module.get(), "a"), {}));
+  ASSERT_OK_AND_ASSIGN(
+      BufferAllocation::Slice empty,
+      buffers->GetUniqueSlice(FindInstruction(module.get(), "empty"), {}));
+  ASSERT_OK_AND_ASSIGN(
+      BufferAllocation::Slice t0,
+      buffers->GetUniqueSlice(FindInstruction(module.get(), "t0"), {}));
+  ASSERT_OK_AND_ASSIGN(
+      BufferAllocation::Slice t1,
+      buffers->GetUniqueSlice(FindInstruction(module.get(), "t1"), {}));
+  const BufferAllocation::Slice& first = t0.offset() < t1.offset() ? t0 : t1;
+  const BufferAllocation::Slice& second = t0.offset() < t1.offset() ? t1 : t0;
+
+  // Empty tuples keep the color alignment (64B) ahead of the packed pointer
+  // tables, while non-empty tuples follow the heap-simulated buffers and each
+  // other at 8B alignment.
+  EXPECT_EQ(a.index(), empty.index());
+  EXPECT_FALSE(a.allocation()->is_tuple());
+  EXPECT_EQ(empty.offset() % 64, 0);
+  EXPECT_EQ(a.index(), first.index());
+  EXPECT_EQ(a.index(), second.index());
+  EXPECT_GT(first.offset(), a.offset());
+  EXPECT_GE(first.offset(), empty.offset());
+  EXPECT_EQ(first.offset() % 8, 0);
+  EXPECT_EQ(second.offset(), first.offset() + first.size());
+  EXPECT_EQ(second.allocation()->size(), second.offset() + second.size());
+}
+
 TEST_F(BufferAssignmentTest, ValuePassedTwiceAsOperandIsNotReusedForOutput) {
   // The fusion reads `x` through two distinct operand slots of the same shape:
   // `p0` is read elementwise, while `p1` is read in reversed order.
