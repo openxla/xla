@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -27,6 +28,9 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "llvm/Support/Error.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/raw_ostream.h"
 #include "xla/comparison_util.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -38,6 +42,7 @@ limitations under the License.
 #include "xla/service/hlo_creation_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/side_effect_util.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -103,10 +108,40 @@ bool ConvolutionVisitor::Run(
     std::function<bool(HloInstruction*)> should_expand,
     std::function<bool(HloInstruction*)> is_cost_viable,
     bool convert_batch_groups_only, bool filter_expansion) {
+  const int32_t min_id = computation->next_unique_instruction_internal_id();
   ConvolutionVisitor visitor(computation, should_expand, is_cost_viable,
                              convert_batch_groups_only, filter_expansion);
   CHECK_OK(computation->Accept(&visitor));
-  return visitor.changed_;
+  if (!visitor.changed_) {
+    return false;
+  }
+  // Strip shape coupled window bounds and window_config from rewritten ops.
+  for (HloInstruction* h : computation->instructions()) {
+    if (h->local_id() < min_id) {
+      continue;
+    }
+    h->erase_frontend_attribute(kOutputWindowBoundsAttr);
+    h->erase_frontend_attribute(kKernelWindowBoundsAttr);
+    if (!h->has_backend_config()) {
+      continue;
+    }
+    llvm::Expected<llvm::json::Value> parsed =
+        llvm::json::parse(h->raw_backend_config_string());
+    if (!parsed) {
+      llvm::consumeError(parsed.takeError());
+      continue;
+    }
+    if (llvm::json::Object* obj = parsed->getAsObject();
+        obj != nullptr &&
+        (obj->erase("window_config") + obj->erase("windowConfig") > 0)) {
+      std::string serialized;
+      if (!obj->empty()) {
+        llvm::raw_string_ostream(serialized) << *parsed;
+      }
+      h->set_raw_backend_config_string(std::move(serialized));
+    }
+  }
+  return true;
 }
 
 Shape ExpandedFilterShape(const Shape& shape, int64_t group_count,

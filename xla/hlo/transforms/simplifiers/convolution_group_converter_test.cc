@@ -187,6 +187,139 @@ ENTRY %FunctionChangedResetIncorrectly (input: f32[1,2,4], filter: f32[1,2,2], f
 }
 
 TEST_F(ConvolutionGroupConverterTest,
+       ClearsStaleWindowBoundsOnRewrittenConvolutions) {
+  constexpr char kHlo[] = R"hlo(HloModule ConvGroupStaleWindowBounds
+
+ENTRY main {
+  %in0 = s8[4,8,64]{2,1,0} parameter(0)
+  %f0 = s8[1,1,128]{2,1,0} parameter(1)
+  %conv_expand = s32[4,8,128]{2,1,0} convolution(%in0, %f0),
+      window={size=1}, dim_labels=0bf_0io->0bf, feature_group_count=64,
+      frontend_attributes={kernel_window_bounds="1,1,1",output_window_bounds="2,1,1",buffering_level="2",allow_excess_precision="false"},
+      metadata={op_name="scope/conv_expand"},
+      backend_config={"device_type":"DEVICE_TYPE_TENSORCORE","window_config":{"kernel_window_bounds":["1","1","1"],"output_window_bounds":["2","1","1"]}}
+  %in1 = f32[1,2,4]{2,1,0} parameter(2)
+  %f1 = f32[1,2,2]{2,1,0} parameter(3)
+  %conv_spatial = f32[1,2,2]{2,1,0} convolution(%in1, %f1),
+      window={size=1}, dim_labels=b0f_0io->b0f, feature_group_count=2,
+      frontend_attributes={kernel_window_bounds="1,1,1",output_window_bounds="1,1,1",allow_excess_precision="false"},
+      backend_config={"device_type":"DEVICE_TYPE_TENSORCORE","window_config":{"output_window_bounds":["1","1","1"]}}
+  %conv_spatial2 = f32[1,2,2]{2,1,0} convolution(%in1, %f1),
+      window={size=1}, dim_labels=b0f_0io->b0f, feature_group_count=2,
+      frontend_attributes={output_window_bounds="1,1,1"},
+      backend_config={"window_config":{"output_window_bounds":["1","1","1"]},"windowConfig":{"output_window_bounds":["1","1","1"]}}
+  %conv_spatial_camel = f32[1,2,2]{2,1,0} convolution(%in1, %f1),
+      window={size=1}, dim_labels=b0f_0io->b0f, feature_group_count=2,
+      frontend_attributes={output_window_bounds="1,1,1"},
+      backend_config={"device_type":"DEVICE_TYPE_TENSORCORE","windowConfig":{"output_window_bounds":["1","1","1"]}}
+  %u_in = f32[1,2,2]{2,1,0} parameter(4)
+  %u_f = f32[1,2,2]{2,1,0} parameter(5)
+  %untouched = f32[1,2,2]{2,1,0} convolution(%u_in, %u_f),
+      window={size=1}, dim_labels=b0f_0io->b0f, feature_group_count=1,
+      frontend_attributes={output_window_bounds="1,1,1"},
+      backend_config={"window_config":{"output_window_bounds":["1","1","1"]}}
+  ROOT %out = (s32[4,8,128]{2,1,0}, f32[1,2,2]{2,1,0}, f32[1,2,2]{2,1,0}, f32[1,2,2]{2,1,0}, f32[1,2,2]{2,1,0})
+      tuple(%conv_expand, %conv_spatial, %conv_spatial2, %conv_spatial_camel, %untouched)
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  std::unique_ptr<HloModule> dw_module = module->Clone();
+  ConvolutionGroupConverter converter(
+      /*should_expand=*/[](HloInstruction* /*conv*/) { return true; },
+      /*is_cost_viable=*/[](HloInstruction* /*conv*/) { return false; },
+      /*convert_batch_groups_only=*/false,
+      /*filter_expansion=*/true);
+  ASSERT_OK_AND_ASSIGN(bool changed, converter.Run(module.get()));
+  ASSERT_TRUE(changed);
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* expanded = root->operand(0);
+  EXPECT_EQ(expanded->opcode(), HloOpcode::kConvolution);
+  EXPECT_EQ(expanded->feature_group_count(), 1);
+  EXPECT_FALSE(expanded->has_frontend_attribute("output_window_bounds"));
+  EXPECT_FALSE(expanded->has_frontend_attribute("kernel_window_bounds"));
+  EXPECT_EQ(expanded->get_frontend_attribute("buffering_level"), "2");
+  EXPECT_EQ(expanded->get_frontend_attribute("allow_excess_precision"),
+            "false");
+  EXPECT_EQ(expanded->metadata().op_name(), "scope/conv_expand");
+  EXPECT_FALSE(expanded->has_backend_config());
+
+  ConvolutionGroupConverter dw_converter(
+      /*should_expand=*/[](HloInstruction* /*conv*/) { return true; },
+      /*is_cost_viable=*/[](HloInstruction* /*conv*/) { return true; },
+      /*convert_batch_groups_only=*/false, /*filter_expansion=*/false);
+  ASSERT_OK_AND_ASSIGN(bool dw_changed, dw_converter.Run(dw_module.get()));
+  ASSERT_TRUE(dw_changed);
+  const HloInstruction* dw_outer =
+      dw_module->entry_computation()->root_instruction()->operand(0);
+  ASSERT_EQ(dw_outer->opcode(), HloOpcode::kReshape);
+  EXPECT_FALSE(dw_outer->has_frontend_attribute("output_window_bounds"));
+  EXPECT_FALSE(dw_outer->has_frontend_attribute("kernel_window_bounds"));
+  EXPECT_EQ(dw_outer->get_frontend_attribute("buffering_level"), "2");
+
+  const HloInstruction* outer_reshape = root->operand(1);
+  ASSERT_EQ(outer_reshape->opcode(), HloOpcode::kReshape);
+  const HloInstruction* inner_conv = outer_reshape->operand(0);
+  ASSERT_EQ(inner_conv->opcode(), HloOpcode::kConvolution);
+  EXPECT_EQ(inner_conv->feature_group_count(), 1);
+  for (const HloInstruction* h : {outer_reshape, inner_conv}) {
+    EXPECT_FALSE(h->has_frontend_attribute("kernel_window_bounds"));
+    EXPECT_FALSE(h->has_frontend_attribute("output_window_bounds"));
+    EXPECT_EQ(h->get_frontend_attribute("allow_excess_precision"), "false");
+    EXPECT_EQ(h->raw_backend_config_string().find("window_config"),
+              std::string::npos);
+  }
+  EXPECT_FALSE(outer_reshape->has_backend_config());
+  EXPECT_EQ(inner_conv->raw_backend_config_string(),
+            R"({"device_type":"DEVICE_TYPE_TENSORCORE"})");
+
+  const HloInstruction* outer_reshape2 = root->operand(2);
+  ASSERT_EQ(outer_reshape2->opcode(), HloOpcode::kReshape);
+  EXPECT_FALSE(outer_reshape2->has_frontend_attribute("output_window_bounds"));
+  EXPECT_FALSE(outer_reshape2->operand(0)->has_backend_config());
+
+  const HloInstruction* outer_camel = root->operand(3);
+  ASSERT_EQ(outer_camel->opcode(), HloOpcode::kReshape);
+  EXPECT_FALSE(outer_camel->has_frontend_attribute("output_window_bounds"));
+  EXPECT_EQ(outer_camel->operand(0)->raw_backend_config_string(),
+            R"({"device_type":"DEVICE_TYPE_TENSORCORE"})");
+
+  const HloInstruction* untouched = root->operand(4);
+  EXPECT_EQ(untouched->get_frontend_attribute("output_window_bounds"), "1,1,1");
+  EXPECT_NE(untouched->raw_backend_config_string().find("window_config"),
+            std::string::npos);
+
+  constexpr char kBatchGroupHlo[] = R"hlo(HloModule BatchGroupStaleWindowBounds
+ENTRY main {
+  %in0 = f32[1,1,1,4]{3,2,1,0} parameter(0)
+  %f0 = f32[1,1,1,2]{3,2,1,0} parameter(1)
+  %bg_spatial = f32[1,1,2,2]{3,2,1,0} convolution(%in0, %f0), window={size=1x1}, dim_labels=f01b_i01o->01fb, batch_group_count=2, frontend_attributes={kernel_window_bounds="1,1,1,1",output_window_bounds="1,1,1,1",allow_excess_precision="false"}, backend_config={"device_type":"DEVICE_TYPE_TENSORCORE","window_config":{"output_window_bounds":["1","1","1","1"]}}
+  %in1 = f32[1,1,1,2]{3,2,1,0} parameter(2)
+  %bg_reduce = f32[1,1,2,1]{3,2,1,0} convolution(%in1, %f0), window={size=1x1}, dim_labels=f01b_i01o->01fb, batch_group_count=2, frontend_attributes={kernel_window_bounds="1,1,1,1",output_window_bounds="1,1,1,1",allow_excess_precision="false"}
+  ROOT %out = (f32[1,1,2,2]{3,2,1,0}, f32[1,1,2,1]{3,2,1,0}) tuple(%bg_spatial, %bg_reduce)
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> bg_module,
+                       ParseAndReturnVerifiedModule(kBatchGroupHlo));
+  ConvolutionGroupConverter bg_converter(
+      /*should_expand=*/[](HloInstruction* /*conv*/) { return true; },
+      /*is_cost_viable=*/[](HloInstruction* /*conv*/) { return false; },
+      /*convert_batch_groups_only=*/true, /*filter_expansion=*/true);
+  ASSERT_OK_AND_ASSIGN(bool bg_changed, bg_converter.Run(bg_module.get()));
+  ASSERT_TRUE(bg_changed);
+  const HloInstruction* bg_root =
+      bg_module->entry_computation()->root_instruction();
+  for (const HloInstruction* h :
+       {bg_root->operand(0), bg_root->operand(0)->operand(0),
+        bg_root->operand(1)}) {
+    EXPECT_FALSE(h->has_frontend_attribute("kernel_window_bounds"));
+    EXPECT_FALSE(h->has_frontend_attribute("output_window_bounds"));
+    EXPECT_EQ(h->get_frontend_attribute("allow_excess_precision"), "false");
+    EXPECT_EQ(h->raw_backend_config_string().find("window_config"),
+              std::string::npos);
+  }
+}
+
+TEST_F(ConvolutionGroupConverterTest,
        LargeGroupDimensionsWithoutFilterExpansion) {
   std::string hlo_string = R"(HloModule LargeGroupDimensions
 ENTRY main {
