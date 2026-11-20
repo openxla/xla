@@ -216,14 +216,16 @@ class HloDataflowAnalysis {
                                const HloInstruction* user) const;
 
   // Returns true if 'user' (at 'user_index') can share a buffer with its
-  // operand 'operand' (at 'operand_index'). Returns false otherwise.
+  // operand 'operand' (at 'operand_index'). When 'replacing_copy' is non-null,
+  // evaluates sharing as if all uses of 'replacing_copy' were replaced with
+  // 'replacing_copy->operand(0)'.
   //
   // REQUIRES: 'operand' is an operand of 'user'.
-  bool CanShareOperandBufferWithUser(HloInstruction* operand,
-                                     const ShapeIndex& operand_index,
-                                     HloInstruction* user,
-                                     const ShapeIndex& user_index,
-                                     const AliasInfo* alias_info) const;
+  bool CanShareOperandBufferWithUser(
+      HloInstruction* operand, const ShapeIndex& operand_index,
+      HloInstruction* user, const ShapeIndex& user_index,
+      const AliasInfo* alias_info,
+      const HloInstruction* replacing_copy = nullptr) const;
 
   // Returns true if 'user' (at 'user_index') can share the buffer of
   // 'operand_value'. The user may read the value through several positions

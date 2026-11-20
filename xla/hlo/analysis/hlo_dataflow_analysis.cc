@@ -2397,24 +2397,128 @@ HloDataflowAnalysis::GetInPlaceInputOutputPairs(
 bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
     HloInstruction* operand, const ShapeIndex& operand_index,
     HloInstruction* user, const ShapeIndex& user_index,
-    const AliasInfo* alias_info) const {
+    const AliasInfo* alias_info, const HloInstruction* replacing_copy) const {
   CHECK(user->IsUserOf(operand))
       << "user: " << user->ToString() << " operand: " << operand->ToString();
-  // Unwrap configured passthrough wrappers so shape, constant, and multi
-  // operand checks reflect the underlying producer once wrappers are removed.
-  const HloInstruction* unwrapped_operand = operand;
-  bool single_user_along_passthrough_chain = operand->users().size() == 1;
-  while (IsPassthrough(unwrapped_operand)) {
-    unwrapped_operand = unwrapped_operand->operand(0);
-    single_user_along_passthrough_chain &=
-        unwrapped_operand->users().size() == 1;
-  }
+  // Unwrap configured passthrough wrappers (and non-value-defining forwarding
+  // chains across `replacing_copy` when checking copy elision) so shape,
+  // constant, single-user, and multi-operand checks reflect the underlying
+  // producer after `replacing_copy` is replaced with its operand.
+  struct UnwrappedOperand {
+    const HloInstruction* instruction;
+    ShapeIndex index;
+    const HloInstruction* shape_instruction;
+    ShapeIndex shape_index;
+    std::optional<ShapeIndex> replaced_copy_index;
+    bool single_user;
+  };
+  auto has_single_use_at_index = [](const HloInstruction* target,
+                                    const ShapeIndex& target_idx) {
+    if (target_idx.empty()) {
+      return target->users().size() == 1 &&
+             target->users().front()->OperandIndices(target).size() == 1;
+    }
+    const int64_t tuple_idx = target_idx.front();
+    int64_t count = 0;
+    for (const HloInstruction* u : target->users()) {
+      if (u->opcode() != HloOpcode::kGetTupleElement) {
+        count += u->OperandIndices(target).size();
+      } else if (u->tuple_index() == tuple_idx) {
+        ++count;
+      }
+      if (count > 1) {
+        return false;
+      }
+    }
+    return count == 1;
+  };
+  const bool can_unwrap_copy =
+      replacing_copy != nullptr &&
+      ShapeUtil::Equal(replacing_copy->shape(),
+                       replacing_copy->operand(0)->shape());
+  auto unwrap_operand = [&](const HloInstruction* inst,
+                            ShapeIndex idx) -> UnwrappedOperand {
+    const HloInstruction* cur = inst;
+    const HloInstruction* shape_inst = inst;
+    ShapeIndex shape_idx = idx;
+    std::optional<ShapeIndex> copy_idx;
+    bool single_user = has_single_use_at_index(cur, idx);
+    bool crossed_bitcast = false;
+    auto advance = [&](const HloInstruction* next) {
+      cur = next;
+      single_user &= has_single_use_at_index(cur, idx);
+      if (!crossed_bitcast) {
+        shape_inst = cur;
+        shape_idx = idx;
+      }
+    };
+    while (cur != nullptr) {
+      if (can_unwrap_copy && cur == replacing_copy) {
+        if (!copy_idx.has_value()) {
+          copy_idx = idx;
+        }
+        advance(cur->operand(0));
+        continue;
+      }
+      if (IsPassthrough(cur)) {
+        advance(cur->operand(0));
+        continue;
+      }
+      if (!can_unwrap_copy) {
+        break;
+      }
+      if (!bitcast_defines_value_ && cur->opcode() == HloOpcode::kBitcast &&
+          idx.empty()) {
+        crossed_bitcast = true;
+        advance(cur->operand(0));
+        continue;
+      }
+      if (cur->opcode() == HloOpcode::kOptimizationBarrier ||
+          cur->opcode() == HloOpcode::kAddDependency) {
+        advance(cur->operand(0));
+        continue;
+      }
+      if (propagate_through_calls_ && cur->opcode() == HloOpcode::kCall) {
+        advance(cur->to_apply()->root_instruction());
+        continue;
+      }
+      if (propagate_through_calls_ && cur->opcode() == HloOpcode::kParameter) {
+        const auto callers = cur->parent()->caller_instructions();
+        if (callers.size() == 1 && callers[0]->opcode() == HloOpcode::kCall) {
+          advance(callers[0]->operand(cur->parameter_number()));
+          continue;
+        }
+      }
+      if (cur->opcode() == HloOpcode::kGetTupleElement) {
+        idx.push_front(cur->tuple_index());
+        advance(cur->operand(0));
+        continue;
+      }
+      if (cur->opcode() == HloOpcode::kTuple && !idx.empty() &&
+          idx.front() >= 0 && idx.front() < cur->operand_count()) {
+        const int64_t tuple_idx = idx.front();
+        idx.erase(idx.begin());
+        advance(cur->operand(tuple_idx));
+        continue;
+      }
+      break;
+    }
+    return {cur,
+            std::move(idx),
+            shape_inst,
+            std::move(shape_idx),
+            std::move(copy_idx),
+            single_user};
+  };
+  const UnwrappedOperand unwrapped = unwrap_operand(operand, operand_index);
+  const HloInstruction* unwrapped_operand = unwrapped.instruction;
+  const bool single_user_along_passthrough_chain = unwrapped.single_user;
   if (unwrapped_operand->opcode() == HloOpcode::kConstant) {
     return false;
   }
 
-  const Shape& operand_subshape =
-      ShapeUtil::GetSubshape(unwrapped_operand->shape(), operand_index);
+  const Shape& operand_subshape = ShapeUtil::GetSubshape(
+      unwrapped.shape_instruction->shape(), unwrapped.shape_index);
   const Shape& user_subshape =
       ShapeUtil::GetSubshape(user->shape(), user_index);
 
@@ -2429,38 +2533,74 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
     return true;
   }
 
-  // Collect all operand positions of `user` that read from `unwrapped_operand`,
-  // whether directly or through distinct passthrough wrappers.
-  auto shared_operand_indices = [&]() {
-    if (passthrough_instructions_.empty()) {
-      return user->OperandIndices(operand);
-    }
-    decltype(user->OperandIndices(operand)) indices;
-    for (int64_t i = 0; i < user->operand_count(); ++i) {
-      if (UnwrapPassthrough(user->operand(i)) == unwrapped_operand) {
-        indices.push_back(i);
+  const bool has_wrappers =
+      !passthrough_instructions_.empty() || can_unwrap_copy;
+  auto matches_unwrapped = [&](const HloInstruction* inst,
+                               const ShapeIndex& idx) {
+    const UnwrappedOperand other = unwrap_operand(inst, idx);
+    return other.instruction == unwrapped_operand &&
+           other.index == unwrapped.index;
+  };
+
+  // Collect all `(operand_number, operand_index)` slots of `user` that read
+  // from `(unwrapped_operand, unwrapped.index)`, including across mixed tuple
+  // nesting depths when unwrapping through `replacing_copy`.
+  auto shared_operand_slots = [&]() {
+    absl::InlinedVector<HloOperandIndex, 2> slots;
+    if (!has_wrappers) {
+      for (int64_t i : user->OperandIndices(operand)) {
+        slots.push_back(HloOperandIndex{i, operand_index});
       }
+      return slots;
     }
-    return indices;
+    const bool target_is_tuple =
+        ShapeUtil::GetSubshape(unwrapped_operand->shape(), unwrapped.index)
+            .IsTuple();
+    for (int64_t i = 0; i < user->operand_count(); ++i) {
+      const HloInstruction* op_i = user->operand(i);
+      const Shape& op_shape = op_i->shape();
+      if (!op_shape.IsTuple()) {
+        if (!target_is_tuple && matches_unwrapped(op_i, {})) {
+          slots.push_back(HloOperandIndex{i, {}});
+        }
+        continue;
+      }
+      if (!can_unwrap_copy) {
+        if (ShapeUtil::IndexIsValid(op_shape, operand_index) &&
+            matches_unwrapped(op_i, operand_index)) {
+          slots.push_back(HloOperandIndex{i, operand_index});
+        }
+        continue;
+      }
+      ShapeUtil::ForEachSubshape(
+          op_shape, [&](const Shape& subshape, const ShapeIndex& sub_idx) {
+            if (subshape.IsTuple() == target_is_tuple &&
+                matches_unwrapped(op_i, sub_idx)) {
+              slots.push_back(HloOperandIndex{i, sub_idx});
+            }
+          });
+    }
+    return slots;
   };
 
   // Queries `alias_info->MayAlias` while accounting for multiple operand slots
-  // of `user` that unwrap to `unwrapped_operand`.
+  // of `user` that unwrap to `(unwrapped_operand, unwrapped.index)`.
   auto query_may_alias = [&]() -> std::optional<bool> {
-    if (passthrough_instructions_.empty()) {
+    if (!has_wrappers) {
       return alias_info->MayAlias(operand, operand_index, user, user_index);
     }
-    const auto operand_indices = shared_operand_indices();
-    if (operand_indices.size() <= 1) {
+    const auto operand_slots = shared_operand_slots();
+    if (operand_slots.size() <= 1) {
       return alias_info->MayAlias(operand, operand_index, user, user_index);
     }
     // Tracks whether every shared operand slot returned an explicit `true`
     // hint from `MayAlias` (rather than `std::nullopt`), while continuing to
     // check remaining slots so any explicit `false` hint still vetoes sharing.
     bool all_true = true;
-    for (int64_t op_num : operand_indices) {
-      std::optional<bool> hint = alias_info->MayAlias(
-          user->operand(op_num), operand_index, user, user_index);
+    for (const HloOperandIndex& slot : operand_slots) {
+      std::optional<bool> hint =
+          alias_info->MayAlias(user->operand(slot.operand_number),
+                               slot.operand_index, user, user_index);
       if (!hint.has_value()) {
         all_true = false;
         continue;
@@ -2510,12 +2650,12 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
         if (in_place_operand.operand_index != operand_index) {
           continue;
         }
-        if (UnwrapPassthrough(user->operand(in_place_operand.operand_number)) ==
-            unwrapped_operand) {
+        if (matches_unwrapped(user->operand(in_place_operand.operand_number),
+                              in_place_operand.operand_index)) {
           if (HasDisjointReadWriteRegions(user)) {
             return true;
           }
-          if (shared_operand_indices().size() != 1) {
+          if (shared_operand_slots().size() != 1) {
             return query_may_alias().value_or(false);
           }
           if (fusion == nullptr || HasExplicitFusionOutputToOperandAliasing(
@@ -2540,23 +2680,24 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
 
   if (user->opcode() == HloOpcode::kFusion) {
     if (user->IsLoopFusion() || user->IsInputFusion()) {
-      return absl::c_all_of(shared_operand_indices(),
-                            [&](int64_t operand_number) {
+      return absl::c_all_of(shared_operand_slots(),
+                            [&](const HloOperandIndex& slot) {
                               return AreTransitiveUsesElementwiseOrTuple(
-                                  user->fused_parameter(operand_number));
+                                  user->fused_parameter(slot.operand_number));
                             });
     }
 
     if (user->IsOutputFusion() &&
         user->fused_expression_root()->opcode() == HloOpcode::kAdd) {
       // Output fusion with kAdd fused root.
-      const auto operand_indices = shared_operand_indices();
-      if (operand_indices.size() != 1) {
+      const auto operand_slots = shared_operand_slots();
+      if (operand_slots.size() != 1) {
         return false;
       }
-      HloInstruction* fusion_param = user->fused_parameter(operand_indices[0]);
+      HloInstruction* fusion_param =
+          user->fused_parameter(operand_slots[0].operand_number);
       const HloValue& fusion_param_value =
-          GetValueDefinedAt(fusion_param, operand_index);
+          GetValueDefinedAt(fusion_param, operand_slots[0].operand_index);
 
       // Check if one operand of kAdd fused root is kDot or kConvolution.
       auto* add = user->fused_expression_root();
@@ -2602,7 +2743,7 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
       user->opcode() == HloOpcode::kSetDimensionSize) {
     // We eliminated other users in HloOrdering::LiveRangeStrictlyBefore
     // so here we just need to check that the use is at the right operand index.
-    const auto operand_indices = shared_operand_indices();
+    const auto operand_slots = shared_operand_slots();
     int64_t operand_no = 0;
     if (user->opcode() == HloOpcode::kTriangularSolve) {
       operand_no = 1;
@@ -2612,7 +2753,9 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
                Cast<HloScatterInstruction>(user)->scatter_operand_count());
       operand_no = user_index[0];
     }
-    return operand_indices.size() == 1 && operand_indices[0] == operand_no;
+    return operand_slots.size() == 1 &&
+           operand_slots[0].operand_number == operand_no &&
+           operand_slots[0].operand_index == operand_index;
   }
   if (user->opcode() == HloOpcode::kSort) {
     // Only valid if there are no other users.
@@ -2626,8 +2769,10 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
     }
     CHECK(!user_index.empty());
     // Only share with the right tuple element buffer.
-    const auto operand_indices = shared_operand_indices();
-    return operand_indices.size() == 1 && user_index[0] == operand_indices[0];
+    const auto operand_slots = shared_operand_slots();
+    return operand_slots.size() == 1 &&
+           user_index[0] == operand_slots[0].operand_number &&
+           operand_slots[0].operand_index == operand_index;
   }
   if (user->opcode() == HloOpcode::kCall) {
     // Iterate over all values in the value set since pipelining or loop
@@ -2636,6 +2781,17 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
     for (const HloValue* value : GetValueSet(operand, operand_index).values()) {
       for (const HloUse& use : value->GetUses()) {
         uses.push_back(use);
+      }
+    }
+    if (unwrapped.replaced_copy_index.has_value()) {
+      for (const HloValue* value : GetValueSet(replacing_copy->operand(0),
+                                               *unwrapped.replaced_copy_index)
+                                       .values()) {
+        for (const HloUse& use : value->GetUses()) {
+          if (use.instruction != replacing_copy) {
+            uses.push_back(use);
+          }
+        }
       }
     }
     // Return true iff:
@@ -2662,9 +2818,10 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
 
   // Loop fusions that contain transposing copies won't reach here as they have
   // different layouts, which fails the check in the beginning of this function.
-  return absl::c_all_of(shared_operand_indices(), [&](int64_t operand_number) {
-    return user->IsElementwiseOnOperand(operand_number);
-  });
+  return absl::c_all_of(
+      shared_operand_slots(), [&](const HloOperandIndex& slot) {
+        return user->IsElementwiseOnOperand(slot.operand_number);
+      });
 }
 
 bool HloDataflowAnalysis::CanShareOperandValueBufferWithUser(
