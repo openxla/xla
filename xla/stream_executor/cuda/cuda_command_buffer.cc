@@ -39,9 +39,11 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "tsl/platform/path.h"
+#include "xla/status_macros.h"
 #include "xla/stream_executor/bit_pattern.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/cuda/command_buffer_kernels.h"
@@ -1123,15 +1125,18 @@ absl::Status CudaCommandBuffer::Trace(
 absl::Status CudaCommandBuffer::LaunchGraph(Stream* stream) {
   VLOG(3) << "Launch command buffer executable graph " << graph_exec()
           << " on a stream: " << stream;
+  CudaStream* cuda_stream = dynamic_cast<CudaStream*>(stream);
+  TF_RET_CHECK(cuda_stream != nullptr)
+      << "Expected CudaStream in CudaCommandBuffer::LaunchGraph";
+  CUgraphExec exec = graph_exec();
+  CUstream cu_stream = cuda_stream->stream_handle();
+  absl::MutexLock lock(cuda_stream->wait_and_launch_mutex());
   // [GPU] Memory leak in Collective Ops when using Command Buffer github #36487
   // https://github.com/openxla/xla/issues/36487
   // Disable the leak check temporarily.
   absl::LeakCheckDisabler disabler;
-  return cuda::ToStatus(
-      cuGraphLaunch(
-          graph_exec(),
-          absl::bit_cast<CUstream>(stream->platform_specific_handle().stream)),
-      "Failed to launch CUDA graph");
+  return cuda::ToStatus(cuGraphLaunch(exec, cu_stream),
+                        "Failed to launch CUDA graph");
 }
 
 absl::StatusOr<size_t> CudaCommandBuffer::GetNodeCount() const {
