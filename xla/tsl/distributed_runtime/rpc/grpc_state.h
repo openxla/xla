@@ -55,41 +55,23 @@ class RPCState : public GrpcClientCQTag {
           [](::grpc::ByteBuffer* src, Response* dst) {
             return tsl::GrpcMaybeParseProto(src, dst);
           })
-      : RPCState(
-            stub, cq, method, request, response, std::move(done), call_opts,
-            threadpool,
-            // 1) If GRPC_FAIL_FAST is set to 'true' or 'false',
-            // fail_fast=$GRPC_FAIL_FAST. See b/141948186.
-            // 2) Otherwise if GRPC_FAIL_FAST is set to 'use_caller', use the
-            // fail_fast from the caller. See b/140260119.
-            //
-            // Current default: use caller's fail_fast argument.
-            //
-            // NOTE: Callers mostly set fail_fast=true to prevent job hanging
-            // on worker task failures, except a few cases such as GetStatus
-            // in cluster initialization and collective param resolution.
-            [fail_fast, &done]() -> bool {
-              std::string fail_fast_env;
-              CHECK_OK(ReadStringFromEnvVar("GRPC_FAIL_FAST", "use_caller",
-                                            &fail_fast_env));
-              std::string fail_fast_env_lower =
-                  absl::AsciiStrToLower(fail_fast_env);
-              if (fail_fast_env_lower == "true") {
-                return true;
-              } else if (fail_fast_env_lower == "use_caller") {
-                return fail_fast;
-              } else if (fail_fast_env_lower == "false") {
-                return false;
-              } else {
-                std::string error_message = absl::StrCat(
-                    "Invalid GRPC_FAIL_FAST config: ", fail_fast_env);
-                LOG(WARNING) << error_message;
-                done(absl::InvalidArgumentError(error_message));
-                return false;
-              }
-            }(),
-            (call_opts != nullptr ? call_opts->GetTimeout() : 0), max_retries,
-            target, parse_proto_fn) {}
+      : RPCState(EnvFailFastTag{}, stub, cq, method, request, response,
+                 std::move(done), call_opts, threadpool, fail_fast, max_retries,
+                 target, std::move(parse_proto_fn)) {}
+
+  RPCState(
+      ::grpc::GenericStub* stub, ::grpc::CompletionQueue* cq,
+      const ::grpc::string& method, const ::grpc::ByteBuffer& request,
+      Response* response, StatusCallback done, CallOptions* call_opts,
+      thread::ThreadPool* threadpool, int32_t max_retries = 0,
+      bool fail_fast = true, const std::string* target = nullptr,
+      std::function<bool(::grpc::ByteBuffer*, Response*)> parse_proto_fn =
+          [](::grpc::ByteBuffer* src, Response* dst) {
+            return tsl::GrpcMaybeParseProto(src, dst);
+          })
+      : RPCState(EnvFailFastTag{}, stub, cq, method, request, response,
+                 std::move(done), call_opts, threadpool, fail_fast, max_retries,
+                 target, std::move(parse_proto_fn)) {}
 
   template <typename Request>
   RPCState(
@@ -114,16 +96,7 @@ class RPCState : public GrpcClientCQTag {
         target_(target),
         parse_proto_fn_(std::move(parse_proto_fn)) {
     response_ = response;
-    ::grpc::Status s = GrpcMaybeUnparseProto(request, &request_buf_);
-    if (!s.ok()) {
-      LOG(ERROR) << "GrpcMaybeUnparseProto returned with non-ok status: "
-                 << s.error_message();
-      // Skip retry logic if we fail to parse our request.
-      done_(FromGrpcStatus(s));
-      delete this;
-      return;
-    }
-    StartCall();
+    Init(request);
   }
 
   void StartCall() {
@@ -217,6 +190,81 @@ class RPCState : public GrpcClientCQTag {
   }
 
  private:
+  struct EnvFailFastTag {};
+
+  // Resolves `fail_fast` with the `GRPC_FAIL_FAST` environment variable:
+  // 1) If GRPC_FAIL_FAST is set to 'true' or 'false', use that value
+  //    (see b/141948186).
+  // 2) If GRPC_FAIL_FAST is set to 'use_caller' (default), use `fail_fast`
+  //    (see b/140260119). Callers mostly set fail_fast=true to prevent job
+  //    hanging on worker task failures, except a few cases such as GetStatus in
+  //    cluster initialization and collective param resolution.
+  template <typename Request>
+  RPCState(EnvFailFastTag, ::grpc::GenericStub* stub,
+           ::grpc::CompletionQueue* cq, const ::grpc::string& method,
+           const Request& request, Response* response, StatusCallback done,
+           CallOptions* call_opts, thread::ThreadPool* threadpool,
+           bool fail_fast, int32_t max_retries, const std::string* target,
+           std::function<bool(::grpc::ByteBuffer*, Response*)> parse_proto_fn)
+      : call_opts_(call_opts),
+        threadpool_(threadpool),
+        response_(response),
+        done_(std::move(done)),
+        timeout_in_ms_(call_opts != nullptr ? call_opts->GetTimeout() : 0),
+        max_retries_(max_retries),
+        cq_(cq),
+        stub_(stub),
+        method_(method),
+        fail_fast_(fail_fast),
+        target_(target),
+        parse_proto_fn_(std::move(parse_proto_fn)) {
+    absl::Status fail_fast_status = ResolveFailFast(fail_fast, &fail_fast_);
+    if (!fail_fast_status.ok()) {
+      done_(fail_fast_status);
+      delete this;
+      return;
+    }
+    Init(request);
+  }
+
+  template <typename Request>
+  void Init(const Request& request) {
+    ::grpc::Status s = GrpcMaybeUnparseProto(request, &request_buf_);
+    if (!s.ok()) {
+      LOG(ERROR) << "GrpcMaybeUnparseProto returned with non-ok status: "
+                 << s.error_message();
+      // Skip retry logic if we fail to parse our request.
+      done_(FromGrpcStatus(s));
+      delete this;
+      return;
+    }
+    StartCall();
+  }
+
+  static absl::Status ResolveFailFast(bool default_fail_fast,
+                                      bool* resolved_fail_fast) {
+    std::string fail_fast_env;
+    CHECK_OK(
+        ReadStringFromEnvVar("GRPC_FAIL_FAST", "use_caller", &fail_fast_env));
+    std::string fail_fast_env_lower = absl::AsciiStrToLower(fail_fast_env);
+    if (fail_fast_env_lower == "true") {
+      *resolved_fail_fast = true;
+      return absl::OkStatus();
+    }
+    if (fail_fast_env_lower == "use_caller") {
+      *resolved_fail_fast = default_fail_fast;
+      return absl::OkStatus();
+    }
+    if (fail_fast_env_lower == "false") {
+      *resolved_fail_fast = false;
+      return absl::OkStatus();
+    }
+    std::string error_message =
+        absl::StrCat("Invalid GRPC_FAIL_FAST config: ", fail_fast_env);
+    LOG(WARNING) << error_message;
+    return absl::InvalidArgumentError(error_message);
+  }
+
   void ComputeRetryBackoffMs(int min_backoff_ms, int max_backoff_ms) {
     constexpr float kBackoffBase = 1.3;
     if (retry_backoff_ms_ < 0) {

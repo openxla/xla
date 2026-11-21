@@ -73,8 +73,10 @@ tsl_cc_test(
         "no_mac",
     ],
     deps = [
+        ":grpc_state",
         ":grpc_util",
         ":test_request_proto_cc_impl",
+        "//xla/tsl/platform:env",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:test",
         "//xla/tsl/platform:test_benchmark",
