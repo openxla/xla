@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -43,9 +44,12 @@ limitations under the License.
 
 namespace xla {
 
+class CommonPjRtBuffer;
 class CommonPjRtClient;
 
 class AbstractTrackedDeviceBuffer {
+  friend class CommonPjRtBuffer;
+
  public:
   ~AbstractTrackedDeviceBuffer() = default;
   AbstractTrackedDeviceBuffer(
@@ -140,6 +144,11 @@ class AbstractTrackedDeviceBuffer {
   }
 
  private:
+  // Replaces all prior definition and usage events with non-null
+  // `definition_event`, which must causally dominate all events previously
+  // returned by `GetAsyncValueDefinitionAndUsageDeviceEvents()`. Only callable
+  // by `CommonPjRtBuffer::ScopedInPlaceWrite::Commit` under an exclusive hold.
+  void ReplaceDefinitionEvent(PjRtDeviceEventRef definition_event);
   PjRtRawBufferRef raw_buffer_;
   absl::InlinedVector<PjRtDeviceEventRef, 2> definition_events_;
   absl::InlinedVector<PjRtDeviceEventRef, 4> usage_events_;
@@ -323,6 +332,70 @@ class CommonPjRtBuffer : public PjRtBuffer {
       const char* caller_name = "GetRawBufferForUsage");
 
   ScopedHold GetBufferWithHold(ScopedHold::Type type);
+
+  // Non-blocking variant of `GetBufferWithHold` for deadlock-free multi-buffer
+  // hold acquisition: returns `std::nullopt` without blocking when a
+  // conflicting donation/in-place-write hold (or usage hold for `kDonation`) is
+  // active.
+  std::optional<ScopedHold> TryGetBufferWithHold(ScopedHold::Type type);
+
+  // Exclusive in-place write hold that keeps `device_buffer_` alive at its
+  // existing device address (permitting outstanding external references) while
+  // serializing against concurrent usage, donation, and readiness queries so an
+  // in-place execution (e.g., `PJRT_ExecutionGraph`) can safely replace the
+  // buffer's definition event.
+  class ScopedInPlaceWrite {
+   public:
+    ScopedInPlaceWrite() = default;
+    ~ScopedInPlaceWrite();
+    ScopedInPlaceWrite(ScopedInPlaceWrite&& other) noexcept;
+    ScopedInPlaceWrite& operator=(ScopedInPlaceWrite&& other) noexcept;
+    ScopedInPlaceWrite(const ScopedInPlaceWrite&) = delete;
+    ScopedInPlaceWrite& operator=(const ScopedInPlaceWrite&) = delete;
+
+    bool ok() const { return buffer_ != nullptr; }
+    absl::Status status() const {
+      if (buffer_ != nullptr) {
+        return absl::OkStatus();
+      }
+      return status_.ok()
+                 ? absl::InvalidArgumentError("In-place write hold is inactive")
+                 : status_;
+    }
+    AbstractTrackedDeviceBuffer* buffer() const {
+      CHECK(buffer_ != nullptr);
+      return buffer_;
+    }
+    CommonPjRtBuffer* parent() const { return parent_; }
+
+    // Commits non-null `definition_event` onto the tracked buffer (clearing its
+    // cached ready future) and releases the exclusive write hold.
+    void Commit(PjRtDeviceEventRef definition_event);
+
+   private:
+    friend class CommonPjRtBuffer;
+    ScopedInPlaceWrite(CommonPjRtBuffer* parent,
+                       AbstractTrackedDeviceBuffer* buffer, absl::Status status)
+        : parent_(parent), buffer_(buffer), status_(std::move(status)) {}
+    void ReleaseIfActive();
+
+    CommonPjRtBuffer* parent_ = nullptr;
+    AbstractTrackedDeviceBuffer* buffer_ = nullptr;
+    absl::Status status_;
+  };
+
+  ScopedInPlaceWrite GetBufferForInPlaceWrite();
+
+  // Non-blocking variant of `GetBufferForInPlaceWrite`: returns `std::nullopt`
+  // immediately without modifying `holds_` if any donation or usage hold is
+  // currently active on this buffer.
+  std::optional<ScopedInPlaceWrite> TryGetBufferForInPlaceWrite();
+
+  // Blocks until `TryGetBufferWithHold` (`for_in_place_write == false`) or
+  // `TryGetBufferForInPlaceWrite` (`for_in_place_write == true`) can make
+  // progress, without acquiring or retaining any hold. Callers acquiring
+  // multiple buffer holds should release all held buffers before calling this.
+  void WaitUntilHoldAcquirable(bool for_in_place_write);
 
  protected:
   CommonPjRtBuffer(std::unique_ptr<AbstractTrackedDeviceBuffer> device_buffer,
