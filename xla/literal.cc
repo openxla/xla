@@ -146,8 +146,9 @@ const Shape* TryInternShape(const Shape& shape) {
   if (shape.IsTuple() && shape.tuple_shapes().size() == 0) {
     return &NilShape();
   }
-  if (shape.IsArray() && shape.dimensions().size() == 0 && shape.is_static() &&
-      shape.has_layout() && shape.layout().tiles().size() == 0 &&
+  if (shape.IsArray() && shape.dimensions().empty() && shape.is_static() &&
+      shape.has_layout() && shape.layout().tiles().empty() &&
+      shape.layout().bit_planes().empty() &&
       shape.layout().memory_space() == 0 &&
       shape.layout().element_size_in_bits() == 0) {
     return &ScalarShape(shape.element_type());
@@ -267,9 +268,13 @@ void Literal::SetShape(const Shape& shape) {
         if (!subshape->has_layout()) {
           LayoutUtil::SetToDefaultLayout(subshape);
         }
-        if (subshape->IsArray() &&
-            LayoutUtil::HasCustomElementSizeInBits(*subshape)) {
-          subshape->mutable_layout()->set_element_size_in_bits(0);
+        if (subshape->IsArray()) {
+          if (LayoutUtil::HasCustomElementSizeInBits(*subshape)) {
+            subshape->mutable_layout()->set_element_size_in_bits(0);
+          }
+          if (!subshape->layout().bit_planes().empty()) {
+            subshape->mutable_layout()->clear_bit_planes();
+          }
         }
       });
 
@@ -452,7 +457,8 @@ absl::Span<const NativeT> RawData(const HolderT& holder) {
   }();
   DCHECK(shape.IsArray()) << __func__
                           << " is only supported for dense arrays: " << shape;
-  DCHECK(!shape.has_layout() || shape.layout().element_size_in_bits() == 0)
+  DCHECK(!shape.has_layout() || (shape.layout().element_size_in_bits() == 0 &&
+                                 shape.layout().bit_planes().empty()))
       << __func__
       << " is not supported for layouts with custom bit size: " << shape;
   DCHECK_EQ(primitive_util::ByteWidth(shape.element_type()), sizeof(NativeT))
@@ -475,7 +481,8 @@ absl::Span<NativeT> RawData(HolderT& holder) {
   }();
   DCHECK(shape.IsArray()) << __func__
                           << " is only supported for dense arrays: " << shape;
-  DCHECK(!shape.has_layout() || shape.layout().element_size_in_bits() == 0)
+  DCHECK(!shape.has_layout() || (shape.layout().element_size_in_bits() == 0 &&
+                                 shape.layout().bit_planes().empty()))
       << __func__
       << " is not supported for layouts with custom bit size: " << shape;
   DCHECK_EQ(primitive_util::ByteWidth(shape.element_type()), sizeof(NativeT))
@@ -1112,6 +1119,9 @@ Literal LiteralBase::Relayout(const Layout& new_layout,
     subshape->mutable_layout()->set_element_size_in_bits(0);
   }
   // LINT.ThenChange(//tensorflow/compiler/xla/types.h)
+  if (!subshape->layout().bit_planes().empty()) {
+    subshape->mutable_layout()->clear_bit_planes();
+  }
   Literal result(new_shape);
   CHECK_OK(result.CopyFrom(*this));
   return result;
@@ -3223,6 +3233,9 @@ MutableBorrowingLiteral::MutableBorrowingLiteral(const char* src_buf_ptr,
   shape_ = std::make_unique<Shape>(shape);
   CHECK(LayoutUtil::HasLayout(*shape_));
   CHECK(!shape_->IsTuple());
+  CHECK(shape_->layout().bit_planes().empty())
+      << "Bit-plane layouts are not supported by MutableBorrowingLiteral: "
+      << shape_->ToString(/*print_layout=*/true);
 
   root_piece_ = new Piece();
   root_piece_->set_subshape(shape_.get());
@@ -3234,6 +3247,9 @@ MutableBorrowingLiteral::MutableBorrowingLiteral(absl::Span<char*> src_buf_ptrs,
   shape_ = std::make_unique<Shape>(shape);
   if (!shape_->IsTuple()) {
     CHECK_EQ(src_buf_ptrs.size(), 1);
+    CHECK(!shape_->has_layout() || shape_->layout().bit_planes().empty())
+        << "Bit-plane layouts are not supported by MutableBorrowingLiteral: "
+        << shape_->ToString(/*print_layout=*/true);
     root_piece_ = new Piece();
     root_piece_->set_subshape(shape_.get());
     root_piece_->set_buffer(const_cast<char*>(src_buf_ptrs[0]));
@@ -3247,6 +3263,9 @@ MutableBorrowingLiteral::MutableBorrowingLiteral(absl::Span<char*> src_buf_ptrs,
       Piece child_piece;
       const auto& src_shape = shape_->tuple_shapes(i);
       CHECK(src_shape.IsArray());
+      CHECK(!src_shape.has_layout() || src_shape.layout().bit_planes().empty())
+          << "Bit-plane layouts are not supported by MutableBorrowingLiteral: "
+          << src_shape.ToString(/*print_layout=*/true);
       child_piece.set_subshape(&src_shape);
       child_piece.set_buffer(src_buf_ptrs[i]);
       root_piece_->emplace_back(std::move(child_piece));
@@ -3264,11 +3283,16 @@ MutableBorrowingLiteral::MutableBorrowingLiteral(
 
   root_piece_->ForEachMutableSubpiece(
       [&](const ShapeIndex& index, Piece* piece) {
-        if (ShapeUtil::GetSubshape(*shape_, index).IsTuple()) {
+        const Shape& subshape = ShapeUtil::GetSubshape(*shape_, index);
+        if (subshape.IsTuple()) {
           DCHECK_EQ(src_buf_ptrs.element(index), nullptr)
               << "Tuples should not have buffer pointers";
           return;
         }
+        CHECK(!subshape.has_layout() || subshape.layout().bit_planes().empty())
+            << "Bit-plane layouts are not supported by "
+               "MutableBorrowingLiteral: "
+            << subshape.ToString(/*print_layout=*/true);
         piece->set_buffer(const_cast<char*>(src_buf_ptrs.element(index)));
       });
 }
@@ -3290,6 +3314,9 @@ BorrowingLiteral::BorrowingLiteral(const char* src_buf_ptr, const Shape& shape)
     : shape_(std::make_unique<Shape>(shape)) {
   CHECK(shape_->IsArray());
   CHECK(LayoutUtil::HasLayout(*shape_));
+  CHECK(shape_->layout().bit_planes().empty())
+      << "Bit-plane layouts are not supported by BorrowingLiteral: "
+      << shape_->ToString(/*print_layout=*/true);
 
   root_piece_ = Piece();
   root_piece_.set_subshape(shape_.get());
@@ -3309,6 +3336,9 @@ BorrowingLiteral::BorrowingLiteral(absl::Span<const char* const> src_buf_ptrs,
   for (int i = 0, end = src_buf_ptrs.size(); i < end; ++i) {
     const auto& src_shape = shape_->tuple_shapes(i);
     CHECK(src_shape.IsArray());
+    CHECK(!src_shape.has_layout() || src_shape.layout().bit_planes().empty())
+        << "Bit-plane layouts are not supported by BorrowingLiteral: "
+        << src_shape.ToString(/*print_layout=*/true);
     root_piece_.child(i).set_buffer(const_cast<char*>(src_buf_ptrs[i]));
   }
 }
@@ -3321,11 +3351,15 @@ BorrowingLiteral::BorrowingLiteral(ShapeTree<const char*> src_buf_ptrs)
 
   root_piece_.ForEachMutableSubpiece(
       [&](const ShapeIndex& index, Piece* piece) {
-        if (ShapeUtil::GetSubshape(*shape_, index).IsTuple()) {
+        const Shape& subshape = ShapeUtil::GetSubshape(*shape_, index);
+        if (subshape.IsTuple()) {
           DCHECK_EQ(src_buf_ptrs.element(index), nullptr)
               << "Tuples should not have buffer pointers";
           return;
         }
+        CHECK(!subshape.has_layout() || subshape.layout().bit_planes().empty())
+            << "Bit-plane layouts are not supported by BorrowingLiteral: "
+            << subshape.ToString(/*print_layout=*/true);
         piece->set_buffer(const_cast<char*>(src_buf_ptrs.element(index)));
       });
 }
