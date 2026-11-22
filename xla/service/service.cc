@@ -467,7 +467,8 @@ absl::StatusOr<std::vector<std::unique_ptr<GlobalData>>> Service::ExecuteGraph(
     for (auto& arg : args) {
       auto update_shape_with_empty_tiles =
           [this](Shape* subshape, const xla::ShapeIndex& index) {
-            if (subshape->IsArray() && subshape->layout().tiles().empty()) {
+            if (subshape->IsArray() && subshape->layout().tiles().empty() &&
+                subshape->layout().bit_planes().empty()) {
               *subshape =
                   execute_backend_->transfer_manager()->HostShapeToDeviceShape(
                       *subshape);
@@ -774,19 +775,32 @@ absl::StatusOr<Literal> Service::TransferToClient(
     if (!LayoutUtil::HasLayout(return_shape)) {
       return InvalidArgument("shape_with_layout must have layout if present.");
     }
-    if (return_shape.has_layout() &&
-        return_shape.layout().element_size_in_bits() != 0) {
-      return InvalidArgument(
-          "shape_with_layout cannot have layout's element_size_in_bits field "
-          "set");
-    }
+    ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachSubshapeWithStatus(
+        return_shape,
+        [](const Shape& subshape, const ShapeIndex&) -> absl::Status {
+          if (subshape.IsArray() && subshape.has_layout() &&
+              (subshape.layout().element_size_in_bits() != 0 ||
+               !subshape.layout().bit_planes().empty())) {
+            return InvalidArgument(
+                "shape_with_layout cannot have layout's element_size_in_bits "
+                "or bit_planes field set");
+          }
+          return absl::OkStatus();
+        }));
   } else {
     return_shape = Shape(shaped_buffer->on_device_shape());
-    if (return_shape.has_layout() &&
-        return_shape.layout().element_size_in_bits() != 0) {
-      // Literals do not support element_size_in_bits
-      return_shape.mutable_layout()->set_element_size_in_bits(0);
-    }
+    ShapeUtil::ForEachMutableSubshape(
+        &return_shape, [](Shape* subshape, const ShapeIndex&) {
+          if (subshape->IsArray() && subshape->has_layout()) {
+            // Literals do not support element_size_in_bits or bit_planes.
+            if (subshape->layout().element_size_in_bits() != 0) {
+              subshape->mutable_layout()->set_element_size_in_bits(0);
+            }
+            if (!subshape->layout().bit_planes().empty()) {
+              subshape->mutable_layout()->clear_bit_planes();
+            }
+          }
+        });
   }
 
   ABSL_ASSIGN_OR_RETURN(
