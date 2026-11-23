@@ -234,6 +234,192 @@ TEST_F(CollectiveQuantizerTest, AllGatherQuantizeUnary) {
   EXPECT_THAT(slice->shape().element_type(), F8E4M3FN);
 }
 
+TEST_F(CollectiveQuantizerTest, AllGatherQuantizeUnaryWithAbsMaxReduction) {
+  // The copy is used by the quantization and by the reduction to the maximum
+  // absolute value. The reduction is replaced with a reduction of the operand
+  // of the all-gather followed by an all-reduce, so the quantization can be
+  // moved ahead of the all-gather.
+  absl::string_view hlo_string = R"(
+  HloModule module, num_partitions=8
+  max {
+    a = bf16[] parameter(0)
+    b = bf16[] parameter(1)
+    ROOT r = bf16[] maximum(a, b)
+  }
+  ENTRY entry {
+    param = bf16[8,4,8,128] parameter(0)
+    all-gather = bf16[8,32,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
+    reshape = bf16[8,32,1024] reshape(all-gather)
+    copy = bf16[8,32,1024] copy(reshape)
+    scale = bf16[] parameter(1), sharding={replicated}
+    scale_bcast = bf16[8,32,1024] broadcast(scale), dimensions={}
+    divide = bf16[8,32,1024] divide(copy, scale_bcast)
+    clamp_lower = bf16[] constant(-448.0)
+    clamp_lower_bcast = bf16[8,32,1024] broadcast(clamp_lower), dimensions={}
+    clamp_upper = bf16[] constant(448.0)
+    clamp_upper_bcast = bf16[8,32,1024] broadcast(clamp_upper), dimensions={}
+    clamp = bf16[8,32,1024] clamp(clamp_lower_bcast, divide, clamp_upper_bcast)
+    convert = f8e4m3fn[8,32,1024] convert(clamp)
+    abs = bf16[8,32,1024] abs(copy)
+    init = bf16[] constant(-inf)
+    amax = bf16[] reduce(abs, init), dimensions={0,1,2}, to_apply=max
+    ROOT tuple = (f8e4m3fn[8,32,1024], bf16[]) tuple(convert, amax)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCollectiveQuantizer(module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      op::Tuple(
+          op::Copy(op::Reshape(op::AllGather(op::Convert(op::Clamp(
+              op::Broadcast(), op::Divide(op::Parameter(0), op::Broadcast()),
+              op::Broadcast()))))),
+          op::AllReduce(
+              op::Reduce(op::Abs(op::Parameter(0)), op::Constant()))));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_EQ(root->operand(0)->shape().element_type(), F8E4M3FN);
+  const HloInstruction* all_reduce = root->operand(1);
+  const HloInstruction* all_gather = root->operand(0)->operand(0)->operand(0);
+  ASSERT_EQ(all_reduce->replica_groups().size(), 1);
+  EXPECT_THAT(all_reduce->replica_groups()[0].replica_ids(),
+              ::testing::ElementsAreArray(
+                  all_gather->replica_groups()[0].replica_ids()));
+  ASSERT_TRUE(all_reduce->channel_id().has_value());
+  EXPECT_NE(all_reduce->channel_id(), all_gather->channel_id());
+  EXPECT_OK(HloVerifier(/*layout_sensitive=*/false,
+                        /*allow_mixed_precision=*/true)
+                .Run(module.get())
+                .status());
+}
+
+TEST_F(CollectiveQuantizerTest, AllGatherConvertWithMinReduction) {
+  absl::string_view hlo_string = R"(
+  HloModule module, num_partitions=8
+  min {
+    a = bf16[] parameter(0)
+    b = bf16[] parameter(1)
+    ROOT r = bf16[] minimum(a, b)
+  }
+  ENTRY entry {
+    param = bf16[8,4,8,128] parameter(0)
+    all-gather = bf16[8,32,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
+    convert = f8e4m3fn[8,32,8,128] convert(all-gather)
+    init = bf16[] constant(inf)
+    amin = bf16[] reduce(all-gather, init), dimensions={0,1,2,3}, to_apply=min
+    ROOT tuple = (f8e4m3fn[8,32,8,128], bf16[]) tuple(convert, amin)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCollectiveQuantizer(module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      op::Tuple(op::AllGather(op::Convert(op::Parameter(0))),
+                op::AllReduce(op::Reduce(op::Parameter(0), op::Constant()))));
+}
+
+TEST_F(CollectiveQuantizerTest, AllGatherConvertWithSumReduction) {
+  // A sum of the elements is not replaced, since reassociating it changes the
+  // result.
+  absl::string_view hlo_string = R"(
+  HloModule module, num_partitions=8
+  sum {
+    a = bf16[] parameter(0)
+    b = bf16[] parameter(1)
+    ROOT r = bf16[] add(a, b)
+  }
+  ENTRY entry {
+    param = bf16[8,4,8,128] parameter(0)
+    all-gather = bf16[8,32,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
+    convert = f8e4m3fn[8,32,8,128] convert(all-gather)
+    init = bf16[] constant(0)
+    total = bf16[] reduce(all-gather, init), dimensions={0,1,2,3}, to_apply=sum
+    ROOT tuple = (f8e4m3fn[8,32,8,128], bf16[]) tuple(convert, total)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCollectiveQuantizer(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CollectiveQuantizerTest, AllGatherConvertWithPartialMaxReduction) {
+  // The reduction does not cover the all-gather dimension.
+  absl::string_view hlo_string = R"(
+  HloModule module, num_partitions=8
+  max {
+    a = bf16[] parameter(0)
+    b = bf16[] parameter(1)
+    ROOT r = bf16[] maximum(a, b)
+  }
+  ENTRY entry {
+    param = bf16[8,4,8,128] parameter(0)
+    all-gather = bf16[8,32,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
+    convert = f8e4m3fn[8,32,8,128] convert(all-gather)
+    init = bf16[] constant(-inf)
+    amax = bf16[8,32] reduce(all-gather, init), dimensions={2,3}, to_apply=max
+    ROOT tuple = (f8e4m3fn[8,32,8,128], bf16[8,32]) tuple(convert, amax)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCollectiveQuantizer(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CollectiveQuantizerTest, AllGatherSliceConvertWithMaxReduction) {
+  // The reduction uses a slice of the all-gather output, whose maximum is not
+  // the maximum across the operands of the all-gather.
+  absl::string_view hlo_string = R"(
+  HloModule module, num_partitions=8
+  max {
+    a = bf16[] parameter(0)
+    b = bf16[] parameter(1)
+    ROOT r = bf16[] maximum(a, b)
+  }
+  ENTRY entry {
+    param = bf16[8,4,8,128] parameter(0)
+    all-gather = bf16[8,32,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
+    slice = bf16[8,16,8,128] slice(all-gather), slice={[0:8], [0:16], [0:8], [0:128]}
+    convert = f8e4m3fn[8,16,8,128] convert(slice)
+    init = bf16[] constant(-inf)
+    amax = bf16[] reduce(slice, init), dimensions={0,1,2,3}, to_apply=max
+    ROOT tuple = (f8e4m3fn[8,16,8,128], bf16[]) tuple(convert, amax)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCollectiveQuantizer(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CollectiveQuantizerTest, AllToAllConvertWithMaxReduction) {
+  // Only the output of an all-gather holds the elements of all operands.
+  absl::string_view hlo_string = R"(
+  HloModule module, num_partitions=8
+  max {
+    a = bf16[] parameter(0)
+    b = bf16[] parameter(1)
+    ROOT r = bf16[] maximum(a, b)
+  }
+  ENTRY entry {
+    param = bf16[8,4,8,128] parameter(0)
+    all-to-all = bf16[8,4,8,128] all-to-all(param), dimensions={1}, replica_groups={{0,1,2,3},{4,5,6,7}}, channel_id=1
+    convert = f8e4m3fn[8,4,8,128] convert(all-to-all)
+    init = bf16[] constant(-inf)
+    amax = bf16[] reduce(all-to-all, init), dimensions={0,1,2,3}, to_apply=max
+    ROOT tuple = (f8e4m3fn[8,4,8,128], bf16[]) tuple(convert, amax)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCollectiveQuantizer(module.get()));
+  EXPECT_FALSE(changed);
+}
+
 TEST_F(CollectiveQuantizerTest, AllGatherQuantizeMultiUser) {
   absl::string_view hlo_string = R"(
   HloModule module, num_partitions=8
