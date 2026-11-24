@@ -613,6 +613,8 @@ absl::Status FloatNormalizationVisitor::DefaultAction(HloInstruction* hlo) {
       hlo->opcode() == HloOpcode::kBitcast ||          //
       hlo->opcode() == HloOpcode::kAsyncStart ||       //
       hlo->opcode() == HloOpcode::kAsyncDone ||        //
+      (hlo->opcode() == HloOpcode::kConvolution &&
+       !hlo->called_computations().empty()) ||  //
       hlo->HasSideEffectNoRecurse()) {
     return absl::OkStatus();
   }

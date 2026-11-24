@@ -909,9 +909,18 @@ message SparsityConfig {
 
 // Describes the block scaling configuration for a convolution's operands.
 message BlockScalingConfig {
+  message BlockQuantizationConfig {
+    // Element type of the quantized scales.
+    PrimitiveType scales_type = 1;
+    // Element type of the quantized values.
+    PrimitiveType values_type = 2;
+    // Index into the instruction's called_computations for the scalar scale
+    // computation.
+    optional int32 computation_idx = 3;
+  }
   message TensorBlockScalingConfig {
     // The operand index for the scale argument.
-    int32 scale_idx = 1;
+    optional int32 scale_idx = 1;
     // The operand index for the zero point argument.
     optional int32 zero_idx = 2;
     // The strides for the block scaling.
@@ -922,6 +931,9 @@ message BlockScalingConfig {
     // is implied by operand_dim / scale_dim. When set, it has one positive
     // entry per operand dimension; 1 means one scale per index.
     repeated int64 block_sizes = 5;
+    // On the fly block quantization config for this operand. Mutually
+    // exclusive with scale_idx and zero_idx.
+    BlockQuantizationConfig quantization_config = 6;
   }
   // Block scaling config for the LHS operand.
   TensorBlockScalingConfig lhs = 1;
