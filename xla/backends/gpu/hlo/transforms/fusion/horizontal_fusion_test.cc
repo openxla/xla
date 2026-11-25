@@ -1027,5 +1027,131 @@ ENTRY main {
   EXPECT_THAT(cc2->control_predecessors(), ::testing::ElementsAre(new_tuple));
 }
 
+// ROCm coverage. The nested emitters pick different launch dimensions on AMD
+// than on NVIDIA (a `f32[1024]` loop fusion is 256 threads on MI300 versus 128
+// on H100), so these pin that batching still works there, including when the
+// batch mixes widths. The thread counts quoted below are what the emitters
+// actually pick for these shapes.
+
+TEST_F(HorizontalFusionTest, FusesLoopFusionsOfDifferentWidthsOnRocm) {
+  // 256-thread and 64-thread loop fusions. Neither emits a barrier, so the AMD
+  // uniform-width rule must not kick in and both should still batch together.
+  constexpr absl::string_view kHlo = R"(
+HloModule m, is_scheduled=true
+
+fused_neg {
+  p0 = f32[1024]{0} parameter(0)
+  ROOT neg = f32[1024]{0} negate(p0)
+}
+
+fused_exp {
+  p0 = f32[64]{0} parameter(0)
+  ROOT exp = f32[64]{0} exponential(p0)
+}
+
+ENTRY main {
+  p0 = f32[1024]{0} parameter(0)
+  p1 = f32[64]{0} parameter(1)
+  f0 = f32[1024]{0} fusion(p0), kind=kLoop, calls=fused_neg
+  f1 = f32[64]{0} fusion(p1), kind=kLoop, calls=fused_exp
+  ROOT out = (f32[1024]{0}, f32[64]{0}) tuple(f0, f1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HorizontalFusion pass(TestGpuDeviceInfo::AMDMI300DeviceInfo());
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_OK(module->schedule().Verify());
+}
+
+TEST_F(HorizontalFusionTest, FusesEqualWidthBarrierFusionOnRocm) {
+  // On MI300 the row reduction and the loop fusion are both 256 threads wide,
+  // so the reduction's barrier covers the whole launcher block and they batch.
+  constexpr absl::string_view kHlo = R"(
+HloModule m, is_scheduled=true
+
+add {
+  x = f32[] parameter(0)
+  y = f32[] parameter(1)
+  ROOT s = f32[] add(x, y)
+}
+
+fused_reduce {
+  p0 = f32[4,1024]{1,0} parameter(0)
+  c = f32[] constant(0)
+  ROOT r = f32[4]{0} reduce(p0, c), dimensions={1}, to_apply=add
+}
+
+fused_neg {
+  p0 = f32[1024]{0} parameter(0)
+  ROOT neg = f32[1024]{0} negate(p0)
+}
+
+ENTRY main {
+  p0 = f32[4,1024]{1,0} parameter(0)
+  p1 = f32[1024]{0} parameter(1)
+  f0 = f32[4]{0} fusion(p0), kind=kInput, calls=fused_reduce
+  f1 = f32[1024]{0} fusion(p1), kind=kLoop, calls=fused_neg
+  ROOT out = (f32[4]{0}, f32[1024]{0}) tuple(f0, f1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HorizontalFusion pass(TestGpuDeviceInfo::AMDMI300DeviceInfo());
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_OK(module->schedule().Verify());
+}
+
+TEST_F(HorizontalFusionTest, FusesNarrowerBarrierFusionOnRocm) {
+  // On MI300 the row reduction is 128 threads and the loop fusion is 256, so
+  // the reduction's `s_barrier` covers only half the launcher block. That is
+  // still fine on AMD: the launcher guards the reduction with `tid < 128`, so
+  // the surplus waves have no work left, terminate, and the hardware drops
+  // them from the barrier. NVIDIA instead narrows the barrier to
+  // `bar.sync 0, 128`. Either way the two fuse.
+  constexpr absl::string_view kHlo = R"(
+HloModule m, is_scheduled=true
+
+add {
+  x = f32[] parameter(0)
+  y = f32[] parameter(1)
+  ROOT s = f32[] add(x, y)
+}
+
+fused_reduce {
+  p0 = f32[4,32]{1,0} parameter(0)
+  c = f32[] constant(0)
+  ROOT r = f32[4]{0} reduce(p0, c), dimensions={1}, to_apply=add
+}
+
+fused_neg {
+  p0 = f32[1024]{0} parameter(0)
+  ROOT neg = f32[1024]{0} negate(p0)
+}
+
+ENTRY main {
+  p0 = f32[4,32]{1,0} parameter(0)
+  p1 = f32[1024]{0} parameter(1)
+  f0 = f32[4]{0} fusion(p0), kind=kInput, calls=fused_reduce
+  f1 = f32[1024]{0} fusion(p1), kind=kLoop, calls=fused_neg
+  ROOT out = (f32[4]{0}, f32[1024]{0}) tuple(f0, f1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> rocm_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HorizontalFusion rocm_pass(TestGpuDeviceInfo::AMDMI300DeviceInfo());
+  EXPECT_THAT(rocm_pass.Run(rocm_module.get()), IsOkAndHolds(true));
+  EXPECT_OK(rocm_module->schedule().Verify());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> cuda_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HorizontalFusion cuda_pass(TestGpuDeviceInfo::H100SXMDeviceInfo());
+  EXPECT_THAT(cuda_pass.Run(cuda_module.get()), IsOkAndHolds(true));
+  EXPECT_OK(cuda_module->schedule().Verify());
+}
+
 }  // namespace
 }  // namespace xla::gpu

@@ -117,6 +117,14 @@ HloPassPipeline FusionPipeline(
   fusion.AddPass<ConfigAwareCSE>(mlir_context);
   fusion.AddPass<HloDCE>();
 
+  // MultiPhaseFusion is CUDA Hopper+ only. It sizes phases up to
+  // `kMaxBlocksPerCluster` blocks and relies on thread-block cluster barriers
+  // (`nvvm.cluster.arrive` / `nvvm.cluster.wait`) to separate them, which
+  // pre-Hopper NVIDIA GPUs and AMD GPUs do not have.
+  // `ThreadBlockSpecializedFusion` can lower single-block phase chains on AMD
+  // (separated by a plain workgroup barrier), but this pass does not yet cap
+  // phases at one block, so it stays off there. `HorizontalFusion` has no such
+  // dependency and does run on AMD.
   const se::CudaComputeCapability* cuda_cc =
       gpu_device_info.gpu_compute_capability().cuda_compute_capability();
   if (debug_options.xla_gpu_experimental_multi_phase_fusion() &&
