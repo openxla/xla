@@ -6988,7 +6988,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleReshape(
   }
 
   // Merge reshapes.
-  if (HloOpcode::kReshape == operand->opcode()) {
+  if (HloOpcode::kReshape == operand->opcode() &&
+      CanMergeReshapes(reshape, operand)) {
     return ReplaceWithNewInstruction(
         reshape,
         HloInstruction::CreateReshape(reshape->shape(),
