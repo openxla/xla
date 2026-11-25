@@ -44,6 +44,12 @@ namespace xla::gpu {
 //     `kConcatenate`) fitting within one thread-block cluster.
 //   * Only dependency-ordered chains (no concurrent stages within a phase)
 //     until spatial partitioning is supported.
+//   * CUDA Hopper+ only (see `FusionPipeline`): multi-block phases need
+//     thread-block cluster barriers, which AMD GPUs do not have.
+//     `ThreadBlockSpecializedFusion` already lowers single-block phase chains
+//     on AMD, so enabling this there needs the pass to cap phases at one block
+//     rather than at `kMaxBlocksPerCluster`. `HorizontalFusion` runs on AMD
+//     today.
 class MultiPhaseFusion : public HloModulePass {
  public:
   explicit MultiPhaseFusion(const se::DeviceDescription& device_info)
