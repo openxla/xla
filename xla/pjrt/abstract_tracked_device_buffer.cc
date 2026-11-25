@@ -15,8 +15,10 @@ limitations under the License.
 
 #include "xla/pjrt/abstract_tracked_device_buffer.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <tuple>
 #include <utility>
 
@@ -548,45 +550,83 @@ void AbstractTrackedDeviceBuffer::AddUsageEvent(PjRtDeviceEventRef event) {
   }
   CHECK(!usage_events_locked_);
 
-  if (use_stream_based_compaction_) {
-    if (event.state() == PJRT_DeviceEvent_State_Error) {
-      return;
-    }
+  if (event.state() != PJRT_DeviceEvent_State_Unavailable) {
+    return;
+  }
 
-    auto def_info = event.ptr().GetDefinitionStream();
+  if (use_stream_based_compaction_) {
+    std::optional<PjRtDeviceEventPtr::DefinitionStreamInfo> def_info =
+        event.ptr().GetDefinitionStream();
     if (def_info.has_value()) {
-      for (auto& existing : usage_events_) {
-        auto existing_def_info = existing.ptr().GetDefinitionStream();
+      for (PjRtDeviceEventRef& existing : usage_events_) {
+        std::optional<PjRtDeviceEventPtr::DefinitionStreamInfo>
+            existing_def_info = existing.ptr().GetDefinitionStream();
         if (!existing_def_info.has_value()) {
           continue;
         }
 
         if (existing_def_info->stream == def_info->stream) {
           if (existing_def_info->sequence_id < def_info->sequence_id) {
-            existing = event;
+            existing = std::move(event);
           }
           return;
         }
       }
     }
-    usage_events_.push_back(event);
-    return;
   }
 
   // Trim ready events in order to avoid dynamic allocation as much as possible.
   // The cost will be amortized because a typical vector implementation grows
   // the capacity superlinearly.
   if (usage_events_.size() + 1 > usage_events_.capacity()) {
-    int i = 0;
+    size_t i = 0;
     while (i < usage_events_.size()) {
-      auto& ev = usage_events_.at(i);
-      if (ev.async_value()->IsAvailable()) {
+      PjRtDeviceEventRef& ev = usage_events_.at(i);
+      if (ev.state() != PJRT_DeviceEvent_State_Unavailable) {
         using std::swap;
         swap(ev, usage_events_.back());
         usage_events_.pop_back();
         continue;
       }
       ++i;
+    }
+
+    // Events that lacked stream info when initially enqueued (e.g., under async
+    // dispatch) may have since resolved their definition stream. Compact any
+    // duplicates on the same stream so only the latest event per stream is
+    // retained.
+    if (use_stream_based_compaction_ && usage_events_.size() > 1) {
+      absl::InlinedVector<
+          std::pair<PjRtDeviceEventPtr::DefinitionStreamInfo, size_t>, 4>
+          kept_streams;
+      size_t write_idx = 0;
+      for (size_t read_idx = 0; read_idx < usage_events_.size(); ++read_idx) {
+        std::optional<PjRtDeviceEventPtr::DefinitionStreamInfo> read_info =
+            usage_events_[read_idx].ptr().GetDefinitionStream();
+        bool merged = false;
+        if (read_info.has_value()) {
+          for (auto& [kept_info, kept_idx] : kept_streams) {
+            if (kept_info.stream == read_info->stream) {
+              if (kept_info.sequence_id < read_info->sequence_id) {
+                usage_events_[kept_idx] = std::move(usage_events_[read_idx]);
+                kept_info.sequence_id = read_info->sequence_id;
+              }
+              merged = true;
+              break;
+            }
+          }
+        }
+        if (!merged) {
+          if (write_idx != read_idx) {
+            usage_events_[write_idx] = std::move(usage_events_[read_idx]);
+          }
+          if (read_info.has_value()) {
+            kept_streams.push_back({*read_info, write_idx});
+          }
+          ++write_idx;
+        }
+      }
+      usage_events_.resize(write_idx);
     }
   }
   usage_events_.push_back(std::move(event));
