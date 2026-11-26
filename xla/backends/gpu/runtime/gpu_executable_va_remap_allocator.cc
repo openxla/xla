@@ -527,6 +527,14 @@ absl::Status GpuExecutableVaRemapAllocator::VaRemapExecutionScope::
         owner_->module_name(), owner_->va_remapped_alloc_indices_.size());
   }
 
+  // SKIP_TEMP allocates temporaries directly at their reservation addresses,
+  // so the owning table already contains the execution addresses. Only I/O
+  // remappings need a separate table to preserve caller-owned addresses.
+  if (!profiled_mode && !owner_->has_io_remappings_) {
+    return execute(owning_buffer_allocations,
+                   absl::MakeConstSpan(owner_->persistent_alloc_indices()));
+  }
+
   absl::StatusOr<BufferAllocations> execution_allocations =
       GetRemappedBufferAllocations(owning_buffer_allocations);
   if (!execution_allocations.ok()) {
@@ -591,7 +599,7 @@ GpuExecutableVaRemapAllocator::GpuExecutableVaRemapAllocator(
         if ((update_mode_ == DebugOptions::SKIP_TEMP ||
              update_mode_ == DebugOptions::SKIP_PROFILED) &&
             allocation.IsPreallocatedTempBuffer()) {
-          va_remapped_alloc_indices_.insert(index);
+          AddVaRemappedAllocation(index);
         } else if (update_mode_ == DebugOptions::SKIP_PROFILED &&
                    !allocation.is_thread_local()) {
           profile_candidate_alloc_indices_.insert(index);
@@ -615,9 +623,15 @@ GpuExecutableVaRemapAllocator::GpuExecutableVaRemapAllocator(
           << this->module_name();
 }
 
-void GpuExecutableVaRemapAllocator::AddVaRemappedAllocationForTesting(
+void GpuExecutableVaRemapAllocator::AddVaRemappedAllocation(
     BufferAllocation::Index index) {
   va_remapped_alloc_indices_.insert(index);
+  has_io_remappings_ |= allocations()[index]->IsInputOrOutput();
+}
+
+void GpuExecutableVaRemapAllocator::AddVaRemappedAllocationForTesting(
+    BufferAllocation::Index index) {
+  AddVaRemappedAllocation(index);
   AllocationIndexSet persistent(fixed_alloc_indices().begin(),
                                 fixed_alloc_indices().end());
   persistent.insert(va_remapped_alloc_indices_.begin(),

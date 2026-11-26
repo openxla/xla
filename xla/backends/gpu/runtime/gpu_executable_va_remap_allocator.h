@@ -156,6 +156,8 @@ class GpuExecutableVaRemapAllocator : public GpuExecutableBufferAllocator {
   // The VA-remapping ExecutionScope, defined in the .cc file.
   class VaRemapExecutionScope;
 
+  void AddVaRemappedAllocation(BufferAllocation::Index index);
+
   // Runs the SKIP_PROFILED transition for one executor: combines automatic
   // temp buffers with profiled candidates whose addresses stayed stable,
   // filters parameter allocations that cannot be Map()ed (not backed by
@@ -170,6 +172,10 @@ class GpuExecutableVaRemapAllocator : public GpuExecutableBufferAllocator {
   // SKIP_TEMP and SKIP_PROFILED: indices of command-buffer-referenced
   // preallocated temp buffers selected for VMM remapping.
   AllocationIndexSet va_remapped_alloc_indices_;
+
+  // Whether statically selected remappings require an execution-only I/O
+  // alias table. Profiled I/O remappings are selected separately per executor.
+  bool has_io_remappings_ = false;
 
   // SKIP_PROFILED: command-buffer-referenced non-constant, non-temp
   // allocations whose address stability is profiled during the first
