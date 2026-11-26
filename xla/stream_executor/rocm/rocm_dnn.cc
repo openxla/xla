@@ -23,6 +23,7 @@ limitations under the License.
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -30,7 +31,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "Eigen/Core"
 #include "absl/algorithm/container.h"
 #include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
@@ -41,9 +41,9 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "Eigen/Core"
 #include "rocm/include/miopen/miopen.h"
 #include "rocm/rocm_config.h"
-#include "tsl/platform/hash.h"
 #include "xla/stream_executor/activate_context.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_allocator.h"
@@ -62,6 +62,7 @@ limitations under the License.
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/util/determinism.h"
 #include "xla/tsl/util/env_var.h"
+#include "tsl/platform/hash.h"
 
 namespace {
 
@@ -228,7 +229,7 @@ class MIOpenHandle {
  public:
   // Takes ownership of the executor context and the lock to access MIOpen
   // using handle.
-  MIOpenHandle(StreamExecutor* executor, std::unique_ptr<absl::MutexLock> lock,
+  MIOpenHandle(StreamExecutor* executor, std::unique_lock<absl::Mutex> lock,
                miopenHandle_t handle)
       : context_(executor->Activate()),
         lock_(std::move(lock)),
@@ -240,7 +241,7 @@ class MIOpenHandle {
 
  private:
   std::unique_ptr<ActivateContext> context_;
-  std::unique_ptr<absl::MutexLock> lock_;
+  std::unique_lock<absl::Mutex> lock_;
   miopenHandle_t handle_;  // Not owned.
 };
 
@@ -425,7 +426,7 @@ class MIOpenAccess {
   // therefore a bad idea (performance wise) to call any MIOpen APIs that
   // enqueue work in the stream.
   MIOpenHandle GetHandle(StreamExecutor* executor, Stream* stream) {
-    auto lock = std::make_unique<absl::MutexLock>(&mutex_);
+    std::unique_lock<absl::Mutex> lock(mutex_);
     mutex_.AssertHeld();
     hipStream_t hip_stream =
         stream ? static_cast<hipStream_t>(
