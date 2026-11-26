@@ -140,8 +140,11 @@ class CommandBufferThunk : public Thunk {
         absl::Span<const BufferAllocation::Index> persistent_alloc_indices)
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex);
 
-    // Refreshes the dynamic index list when the persistent policy changes.
-    void UpdateAllocationIndices(
+    // Returns the sorted allocation indices referenced by `commands` that are
+    // not persistent. Computed on the first call and cached afterwards:
+    // persistent allocation indices never change once they are present (see
+    // `Thunk::ExecuteParams::persistent_alloc_indices`).
+    absl::Span<const BufferAllocation::Index> DynamicAllocIndices(
         const CommandExecutor& commands,
         absl::Span<const BufferAllocation::Index> persistent_alloc_indices)
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex);
@@ -168,12 +171,9 @@ class CommandBufferThunk : public Thunk {
     // change.
     std::vector<se::DeviceAddressBase> recorded_allocs ABSL_GUARDED_BY(mutex);
 
-    // Own the policy snapshot: its backing storage can change or be mutated
-    // in place, including at the SKIP_PROFILED transition. An absent snapshot
-    // distinguishes an uninitialized cache from an empty persistent policy.
-    std::optional<std::vector<BufferAllocation::Index>> persistent_alloc_indices
-        ABSL_GUARDED_BY(mutex);
-    std::vector<BufferAllocation::Index> dynamic_alloc_indices
+    // Cached result of `DynamicAllocIndices`. Unset until the first call, which
+    // distinguishes a cache that was not computed yet from an empty list.
+    std::optional<std::vector<BufferAllocation::Index>> dynamic_alloc_indices
         ABSL_GUARDED_BY(mutex);
 
     // Scratch storage is moved into RecordParams and reclaimed after Record.

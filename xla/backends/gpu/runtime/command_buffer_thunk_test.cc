@@ -15,9 +15,6 @@ limitations under the License.
 
 #include "xla/backends/gpu/runtime/command_buffer_thunk.h"
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <cstdint>
 #include <functional>
@@ -29,13 +26,14 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
 #include "absl/types/span.h"
-#include "tsl/profiler/lib/profiler_lock.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/runtime/annotation.h"
@@ -82,6 +80,7 @@ limitations under the License.
 #include "xla/stream_executor/stream_executor_address_allocator.h"
 #include "xla/stream_executor/stream_executor_memory_allocator.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/profiler/lib/profiler_lock.h"
 
 namespace xla::gpu {
 using ::testing::ElementsAre;
@@ -349,9 +348,7 @@ TEST(CommandBufferThunkTest, UpdatePolicyIgnoresVaRemappedAllocations) {
   ASSERT_EQ(dst, std::vector<int32_t>(4, 7));
 }
 
-namespace {
-
-TEST(CommandBufferThunkTest, CachedAllocationIndicesFollowPolicyChanges) {
+TEST(CommandBufferThunkTest, CachedDynamicAllocationsTrackAddressChanges) {
   se::StreamExecutor* stream_executor = GpuExecutor();
   ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
   constexpr int64_t kLength = 4;
@@ -360,7 +357,6 @@ TEST(CommandBufferThunkTest, CachedAllocationIndicesFollowPolicyChanges) {
   auto a = stream_executor->AllocateArray<int32_t>(kLength, 0);
   auto b = stream_executor->AllocateArray<int32_t>(kLength, 0);
   auto c = stream_executor->AllocateArray<int32_t>(kLength, 0);
-  auto d = stream_executor->AllocateArray<int32_t>(kLength, 0);
   ASSERT_OK(stream->Memset32(&a, 42, kBytes));
   ASSERT_OK(stream->Memset32(&c, 7, kBytes));
 
@@ -375,59 +371,46 @@ TEST(CommandBufferThunkTest, CachedAllocationIndicesFollowPolicyChanges) {
       kBytes, &record_count);
   ASSERT_OK_AND_ASSIGN(CommandExecutor executor,
                        CommandExecutor::Create(std::move(commands), serialize));
-  CommandBufferThunk thunk(std::move(executor), Thunk::ThunkInfo(), 1);
+  CommandBufferThunk thunk(std::move(executor), Thunk::ThunkInfo(),
+                           /*devices_in_process=*/1);
   se::StreamExecutorAddressAllocator allocator(stream_executor);
   BufferAllocations ab({a, b}, 0, &allocator);
   BufferAllocations cb({c, b}, 0, &allocator);
-  BufferAllocations ad({a, d}, 0, &allocator);
-  std::vector<BufferAllocation::Index> policy = {0};
+
+  // The destination is persistent and the source is dynamic. The persistent
+  // allocation indices stay the same for the lifetime of the thunk.
   TestThunkParams params(stream_executor, &ab, stream.get());
-  params.WithCommandBufferTraceStream(stream.get());
+  params.WithCommandBufferTraceStream(stream.get())
+      .WithPersistentAllocIndices({1});
   auto execute = [&](BufferAllocations& allocations) {
-    return thunk.ExecuteOnStream(params.WithBufferAllocations(&allocations)
-                                     .WithPersistentAllocIndices(policy)
-                                     .ExecuteParams());
+    return thunk.ExecuteOnStream(
+        params.WithBufferAllocations(&allocations).ExecuteParams());
   };
   std::vector<int32_t> result(kLength);
 
+  // Unchanged addresses replay without recording.
   ASSERT_OK(execute(ab));
   ASSERT_OK(execute(ab));
-  EXPECT_EQ(record_count, 1);  // Unchanged addresses replay without recording.
+  ASSERT_OK(stream->BlockHostUntilDone());
+  ASSERT_OK(stream->Memcpy(result.data(), b, kBytes));
+  EXPECT_THAT(result, ElementsAre(42, 42, 42, 42));
+  EXPECT_EQ(record_count, 1);
 
-  // Change policy contents without changing its size or backing storage.
-  policy[0] = 1;
+  // The cached dynamic allocation indices must still be checked for address
+  // changes on every execution.
   ASSERT_OK(execute(cb));
+  ASSERT_OK(stream->BlockHostUntilDone());
   ASSERT_OK(stream->Memcpy(result.data(), b, kBytes));
   EXPECT_THAT(result, ElementsAre(7, 7, 7, 7));
   EXPECT_EQ(record_count, 2);
 
-  // A cache hit must still check the dynamic source address.
   ASSERT_OK(execute(ab));
   ASSERT_OK(execute(ab));
+  ASSERT_OK(stream->BlockHostUntilDone());
   ASSERT_OK(stream->Memcpy(result.data(), b, kBytes));
   EXPECT_THAT(result, ElementsAre(42, 42, 42, 42));
   EXPECT_EQ(record_count, 3);
-
-  // Shrink to an empty policy: destination changes must become visible again.
-  policy.clear();
-  ASSERT_OK(execute(ad));
-  ASSERT_OK(stream->Memcpy(result.data(), d, kBytes));
-  EXPECT_THAT(result, ElementsAre(42, 42, 42, 42));
-  EXPECT_EQ(record_count, 4);
-
-  // Grow to an all-persistent policy, as at a profiling transition.
-  policy = {0, 1};
-  ASSERT_OK(execute(ad));
-  EXPECT_EQ(record_count, 4);
-  policy.clear();
-  ASSERT_OK(execute(cb));
-  ASSERT_OK(stream->Memcpy(result.data(), b, kBytes));
-  EXPECT_THAT(result, ElementsAre(7, 7, 7, 7));
-  EXPECT_EQ(record_count, 5);
-  ASSERT_OK(stream->BlockHostUntilDone());
 }
-
-}  // namespace
 
 TEST(CommandBufferThunkTest, AbsentPersistentAllocIndicesFallsBackToThunks) {
   se::StreamExecutor* stream_executor = GpuExecutor();
