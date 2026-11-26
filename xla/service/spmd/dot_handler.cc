@@ -3863,12 +3863,28 @@ absl::StatusOr<std::optional<HloInstruction*>> PartitionConv(
       (original_hlo->opcode() == HloOpcode::kConvolution &&
        (original_hlo->batch_group_count() > 1 ||
         original_hlo->feature_group_count() > 1))) {
-    // Partition with kernel_input_feature_dim > 1 and feature_group_count >
-    // 1 is not supported.
+    // Partitioning feature dimensions with kernel_input_feature_dim > 1 and
+    // feature_group_count > 1 is not supported.
     const auto& dnums = original_hlo->convolution_dimension_numbers();
     if (original_hlo->feature_group_count() > 1 &&
         rhs.hlo()->shape().dimensions(dnums.kernel_input_feature_dimension()) >
             1) {
+      // If no group-relevant feature dimension is partitioned, the grouping
+      // is transparent to the generic dot partitioning, e.g. plain batch
+      // sharding. Fall through to it instead of giving up. Returning
+      // std::nullopt here skips PartitionConvolution (spatial sharding / halo
+      // exchange), preserving existing behavior for purely spatially sharded
+      // grouped convolutions.
+      if (ShardCountAtDim(lhs.sharding(), dnums.input_feature_dimension()) ==
+              1 &&
+          ShardCountAtDim(rhs.sharding(),
+                          dnums.kernel_input_feature_dimension()) == 1 &&
+          ShardCountAtDim(rhs.sharding(),
+                          dnums.kernel_output_feature_dimension()) == 1 &&
+          ShardCountAtDim(output_sharding, dnums.output_feature_dimension()) ==
+              1) {
+        return std::nullopt;
+      }
       return nullptr;
     }
 
