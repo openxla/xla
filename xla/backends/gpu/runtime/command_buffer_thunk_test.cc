@@ -349,6 +349,86 @@ TEST(CommandBufferThunkTest, UpdatePolicyIgnoresVaRemappedAllocations) {
   ASSERT_EQ(dst, std::vector<int32_t>(4, 7));
 }
 
+namespace {
+
+TEST(CommandBufferThunkTest, CachedAllocationIndicesFollowPolicyChanges) {
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+  constexpr int64_t kLength = 4;
+  constexpr int64_t kBytes = sizeof(int32_t) * kLength;
+  Shape shape = ShapeUtil::MakeShape(S32, {kLength});
+  auto a = stream_executor->AllocateArray<int32_t>(kLength, 0);
+  auto b = stream_executor->AllocateArray<int32_t>(kLength, 0);
+  auto c = stream_executor->AllocateArray<int32_t>(kLength, 0);
+  auto d = stream_executor->AllocateArray<int32_t>(kLength, 0);
+  ASSERT_OK(stream->Memset32(&a, 42, kBytes));
+  ASSERT_OK(stream->Memset32(&c, 7, kBytes));
+
+  BufferAllocation source(0, kBytes, 0);
+  BufferAllocation destination(1, kBytes, 0);
+  int record_count = 0;
+  CommandSequence commands;
+  commands.Emplace<CountingDeviceToDeviceCopyThunk>(
+      Thunk::ThunkInfo(),
+      ShapedSlice{BufferAllocation::Slice(&source, 0, kBytes), shape},
+      ShapedSlice{BufferAllocation::Slice(&destination, 0, kBytes), shape},
+      kBytes, &record_count);
+  ASSERT_OK_AND_ASSIGN(CommandExecutor executor,
+                       CommandExecutor::Create(std::move(commands), serialize));
+  CommandBufferThunk thunk(std::move(executor), Thunk::ThunkInfo(), 1);
+  se::StreamExecutorAddressAllocator allocator(stream_executor);
+  BufferAllocations ab({a, b}, 0, &allocator);
+  BufferAllocations cb({c, b}, 0, &allocator);
+  BufferAllocations ad({a, d}, 0, &allocator);
+  std::vector<BufferAllocation::Index> policy = {0};
+  TestThunkParams params(stream_executor, &ab, stream.get());
+  params.WithCommandBufferTraceStream(stream.get());
+  auto execute = [&](BufferAllocations& allocations) {
+    return thunk.ExecuteOnStream(params.WithBufferAllocations(&allocations)
+                                     .WithPersistentAllocIndices(policy)
+                                     .ExecuteParams());
+  };
+  std::vector<int32_t> result(kLength);
+
+  ASSERT_OK(execute(ab));
+  ASSERT_OK(execute(ab));
+  EXPECT_EQ(record_count, 1);  // Unchanged addresses replay without recording.
+
+  // Change policy contents without changing its size or backing storage.
+  policy[0] = 1;
+  ASSERT_OK(execute(cb));
+  ASSERT_OK(stream->Memcpy(result.data(), b, kBytes));
+  EXPECT_THAT(result, ElementsAre(7, 7, 7, 7));
+  EXPECT_EQ(record_count, 2);
+
+  // A cache hit must still check the dynamic source address.
+  ASSERT_OK(execute(ab));
+  ASSERT_OK(execute(ab));
+  ASSERT_OK(stream->Memcpy(result.data(), b, kBytes));
+  EXPECT_THAT(result, ElementsAre(42, 42, 42, 42));
+  EXPECT_EQ(record_count, 3);
+
+  // Shrink to an empty policy: destination changes must become visible again.
+  policy.clear();
+  ASSERT_OK(execute(ad));
+  ASSERT_OK(stream->Memcpy(result.data(), d, kBytes));
+  EXPECT_THAT(result, ElementsAre(42, 42, 42, 42));
+  EXPECT_EQ(record_count, 4);
+
+  // Grow to an all-persistent policy, as at a profiling transition.
+  policy = {0, 1};
+  ASSERT_OK(execute(ad));
+  EXPECT_EQ(record_count, 4);
+  policy.clear();
+  ASSERT_OK(execute(cb));
+  ASSERT_OK(stream->Memcpy(result.data(), b, kBytes));
+  EXPECT_THAT(result, ElementsAre(7, 7, 7, 7));
+  EXPECT_EQ(record_count, 5);
+  ASSERT_OK(stream->BlockHostUntilDone());
+}
+
+}  // namespace
+
 TEST(CommandBufferThunkTest, AbsentPersistentAllocIndicesFallsBackToThunks) {
   se::StreamExecutor* stream_executor = GpuExecutor();
   ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());

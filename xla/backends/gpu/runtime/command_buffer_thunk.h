@@ -126,7 +126,9 @@ class CommandBufferThunk : public Thunk {
     // buffer allocations passed in `params`. Returns buffer allocations that
     // changed since the last update. Returned buffer allocations are sorted by
     // the buffer allocation index. `persistent_alloc_indices` must be sorted.
-    std::vector<BufferAllocation::Index> UpdateBufferAllocations(
+    // The returned view is valid until recording consumes the scratch vector
+    // or the next call to this method; callers must keep mutex held.
+    absl::Span<const BufferAllocation::Index> UpdateBufferAllocations(
         const CommandExecutor& commands, const Thunk::ExecuteParams& params,
         absl::Span<const BufferAllocation::Index> persistent_alloc_indices)
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex);
@@ -134,6 +136,12 @@ class CommandBufferThunk : public Thunk {
     // Returns true if `commands` references any allocation whose address is not
     // persistent under the current allocation address policy.
     bool HasDynamicAllocations(
+        const CommandExecutor& commands,
+        absl::Span<const BufferAllocation::Index> persistent_alloc_indices)
+        ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex);
+
+    // Refreshes the dynamic index list when the persistent policy changes.
+    void UpdateAllocationIndices(
         const CommandExecutor& commands,
         absl::Span<const BufferAllocation::Index> persistent_alloc_indices)
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex);
@@ -159,6 +167,19 @@ class CommandBufferThunk : public Thunk {
     // and block sizes) captured by commands at construction time and do not
     // change.
     std::vector<se::DeviceAddressBase> recorded_allocs ABSL_GUARDED_BY(mutex);
+
+    // Own the policy snapshot: its backing storage can change or be mutated
+    // in place, including at the SKIP_PROFILED transition. An absent snapshot
+    // distinguishes an uninitialized cache from an empty persistent policy.
+    std::optional<std::vector<BufferAllocation::Index>> persistent_alloc_indices
+        ABSL_GUARDED_BY(mutex);
+    std::vector<BufferAllocation::Index> dynamic_alloc_indices
+        ABSL_GUARDED_BY(mutex);
+
+    // Scratch storage is moved into RecordParams and reclaimed after Record.
+    // UpdateBufferAllocations returns a view valid until that move or the next
+    // update, with mutex held throughout.
+    std::vector<BufferAllocation::Index> updated_allocs ABSL_GUARDED_BY(mutex);
 
     // Number of command buffer executions since last update.
     int64_t num_executions ABSL_GUARDED_BY(mutex) = 0;

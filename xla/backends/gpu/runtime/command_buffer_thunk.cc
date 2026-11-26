@@ -86,7 +86,8 @@ bool CommandBufferThunk::ExecutorCommandBuffer::HasDynamicAllocations(
     const CommandExecutor& commands,
     absl::Span<const BufferAllocation::Index> persistent_alloc_indices) {
   DCHECK(absl::c_is_sorted(persistent_alloc_indices));
-  return !absl::c_includes(persistent_alloc_indices, commands.allocs_indices());
+  UpdateAllocationIndices(commands, persistent_alloc_indices);
+  return !dynamic_alloc_indices.empty();
 }
 
 bool CommandBufferThunk::ShouldRecordTelemetry(
@@ -142,33 +143,41 @@ CommandBufferThunk::CommandBufferThunk(CommandExecutor commands,
   TrackCommandBuffers(state_);
 }
 
-std::vector<BufferAllocation::Index>
+void CommandBufferThunk::ExecutorCommandBuffer::UpdateAllocationIndices(
+    const CommandExecutor& commands,
+    absl::Span<const BufferAllocation::Index> indices) {
+  DCHECK(absl::c_is_sorted(indices));
+  if (persistent_alloc_indices &&
+      absl::c_equal(*persistent_alloc_indices, indices)) {
+    return;
+  }
+  persistent_alloc_indices.emplace(indices.begin(), indices.end());
+  dynamic_alloc_indices.clear();
+  absl::c_set_difference(commands.allocs_indices(), indices,
+                         std::back_inserter(dynamic_alloc_indices));
+}
+
+absl::Span<const BufferAllocation::Index>
 CommandBufferThunk::ExecutorCommandBuffer::UpdateBufferAllocations(
     const CommandExecutor& commands, const Thunk::ExecuteParams& params,
     absl::Span<const BufferAllocation::Index> persistent_alloc_indices) {
-  std::vector<BufferAllocation::Index> updated_allocs;
+  UpdateAllocationIndices(commands, persistent_alloc_indices);
+  updated_allocs.clear();
   const BufferAllocations* allocs = params.buffer_allocations;
-  std::vector<BufferAllocation::Index> dynamic_alloc_indices;
 
-  absl::c_set_difference(commands.allocs_indices(), persistent_alloc_indices,
-                         std::back_inserter(dynamic_alloc_indices));
-
-  // We check only allocations referenced by commands in a cmd sequence, and
-  // leave every other entry default initialized (nullptr device memory).
+  // Cache only index membership. Dynamic addresses must still be checked on
+  // every invocation, even when the persistent policy has not changed.
   for (BufferAllocation::Index index : dynamic_alloc_indices) {
     se::DeviceAddressBase alloc = allocs->GetDeviceAddress(index);
-
-    if (recorded_allocs.size() <= index) {
+    bool first_record = recorded_allocs.size() <= index;
+    if (first_record) {
       recorded_allocs.resize(index + 1);
-      updated_allocs.push_back(index);
     }
-
-    if (!recorded_allocs[index].IsSameAs(alloc)) {
+    if (first_record || !recorded_allocs[index].IsSameAs(alloc)) {
       recorded_allocs[index] = alloc;
       updated_allocs.push_back(index);
     }
   }
-
   return updated_allocs;
 }
 
@@ -292,13 +301,12 @@ absl::Status CommandBufferThunk::Initialize(const InitializeParams& params) {
     uint64_t start_micros = tsl::Env::Default()->NowMicros();
 
     // Update recorded buffer allocations.
-    std::optional<std::vector<BufferAllocation::Index>> updated_allocs =
-        cmd_buffer->UpdateBufferAllocations(commands_, execute_params,
-                                            *params.persistent_alloc_indices);
+    cmd_buffer->UpdateBufferAllocations(commands_, execute_params,
+                                        *params.persistent_alloc_indices);
 
-    Command::RecordParams record_params = {cmd_buffer->state,
-                                           std::move(updated_allocs),
-                                           /*is_initialization=*/true};
+    Command::RecordParams record_params = {
+        cmd_buffer->state, std::move(cmd_buffer->updated_allocs),
+        /*is_initialization=*/true};
     // The root spans `Record`, including `Finalize`, so stream_executor sees
     // recording on for the whole recording when telemetry is enabled.
     auto telemetry_root = se::ScopedCommandBufferAnnotation::Root(
@@ -369,10 +377,9 @@ absl::Status CommandBufferThunk::ExecuteOnStream(const ExecuteParams& params) {
   bool is_first_record =
       cmd_buffer->command_buffer->state() == se::CommandBuffer::State::kCreate;
 
-  bool has_dynamic_allocations = cmd_buffer->HasDynamicAllocations(
-      commands_, *params.persistent_alloc_indices);
   auto updated_allocs = cmd_buffer->UpdateBufferAllocations(
       commands_, params, *params.persistent_alloc_indices);
+  bool has_dynamic_allocations = !cmd_buffer->dynamic_alloc_indices.empty();
 
   // TODO(ezhulenev): Commands captured into the command buffer can't depend on
   // `params.custom_options` as they can change between executions without
@@ -402,7 +409,7 @@ absl::Status CommandBufferThunk::ExecuteOnStream(const ExecuteParams& params) {
     uint64_t start_micros = tsl::Env::Default()->NowMicros();
 
     Command::RecordParams record_params = {
-        cmd_buffer->state, std::move(updated_allocs),
+        cmd_buffer->state, std::move(cmd_buffer->updated_allocs),
         /*is_initialization=*/is_first_record && !has_dynamic_allocations};
     // The root spans `Record`, including `Finalize`, so stream_executor sees
     // recording on for the whole recording when telemetry is enabled.
@@ -442,8 +449,14 @@ absl::Status CommandBufferThunk::RecordCommands(
     se::StreamExecutor* executor, const Thunk::ExecuteParams& execute_params,
     Command::RecordParams record_params, ExecutorCommandBuffer* cmd_buffer,
     const CollectiveMemory* collective_memory) {
-  ABSL_RETURN_IF_ERROR(commands_.Record(execute_params, record_params,
-                                        cmd_buffer->command_buffer.get()));
+  absl::Status status = commands_.Record(execute_params, record_params,
+                                         cmd_buffer->command_buffer.get());
+  // Record consumes the indices synchronously. Reclaim their capacity on both
+  // success and failure instead of allocating scratch storage on every update.
+  if (record_params.updated_allocs) {
+    cmd_buffer->updated_allocs = std::move(*record_params.updated_allocs);
+  }
+  ABSL_RETURN_IF_ERROR(status);
   SetRecordedSymmetricMemoryIds(executor, cmd_buffer, collective_memory);
   return absl::OkStatus();
 }
