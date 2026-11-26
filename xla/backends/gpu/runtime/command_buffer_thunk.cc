@@ -72,17 +72,6 @@ absl::string_view ModuleTopLevelAnnotation() {
                         : absl::string_view();
 }
 
-// Returns the sorted allocation indices referenced by `commands` that are not
-// in the sorted `persistent_alloc_indices`.
-std::vector<BufferAllocation::Index> ComputeDynamicAllocIndices(
-    const CommandExecutor& commands,
-    absl::Span<const BufferAllocation::Index> persistent_alloc_indices) {
-  std::vector<BufferAllocation::Index> dynamic_alloc_indices;
-  absl::c_set_difference(commands.allocs_indices(), persistent_alloc_indices,
-                         std::back_inserter(dynamic_alloc_indices));
-  return dynamic_alloc_indices;
-}
-
 }  // namespace
 
 //===----------------------------------------------------------------------===//
@@ -161,12 +150,10 @@ CommandBufferThunk::ExecutorCommandBuffer::DynamicAllocIndices(
   // `Thunk::ExecuteParams::persistent_alloc_indices`), so the dynamic
   // allocation indices are computed once and reused for every later call.
   if (!dynamic_alloc_indices.has_value()) {
-    dynamic_alloc_indices =
-        ComputeDynamicAllocIndices(commands, persistent_alloc_indices);
+    dynamic_alloc_indices.emplace();
+    absl::c_set_difference(commands.allocs_indices(), persistent_alloc_indices,
+                           std::back_inserter(*dynamic_alloc_indices));
   }
-  DCHECK(*dynamic_alloc_indices ==
-         ComputeDynamicAllocIndices(commands, persistent_alloc_indices))
-      << "Persistent allocation indices changed after they became available";
   return *dynamic_alloc_indices;
 }
 
