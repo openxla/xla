@@ -3265,6 +3265,75 @@ ENTRY entry {
   EXPECT_EQ(all_gather->shape().element_type(), BF16);
 }
 
+TEST_F(CollectiveOpsTestE2E, AllGatherQuantizeWithAbsMaxReduction) {
+  // The output of the all-gather is quantized with a scale derived from its
+  // maximum absolute value. The reduction is replaced with an all-reduce and
+  // the narrow type is gathered.
+  absl::string_view kModuleReplicatedStr = R"(
+HloModule module, entry_computation_layout={()->(bf16[4], f32[])}, num_partitions=2
+max {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT max = f32[] maximum(a, b)
+}
+
+ENTRY entry {
+  partition_id = u32[] partition-id()
+  partition_id_f32 = f32[] convert(partition_id)
+  partition_id_bcast = f32[2] broadcast(partition_id_f32), dimensions={}
+  base = f32[2] constant({1., -2.})
+  step = f32[2] constant({3., -6.})
+  offset = f32[2] multiply(step, partition_id_bcast)
+  shard = f32[2] add(base, offset)
+  all-gather = f32[4] all-gather(shard), dimensions={0}, replica_groups={{0,1}}, channel_id=1, use_global_device_ids=true
+  abs = f32[4] abs(all-gather)
+  init = f32[] constant(-inf)
+  amax = f32[] reduce(abs, init), dimensions={0}, to_apply=max
+  scale_bcast = f32[4] broadcast(amax), dimensions={}
+  divide = f32[4] divide(all-gather, scale_bcast)
+  clamp_lower = f32[] constant(-448.0)
+  clamp_lower_bcast = f32[4] broadcast(clamp_lower), dimensions={}
+  clamp_upper = f32[] constant(448.0)
+  clamp_upper_bcast = f32[4] broadcast(clamp_upper), dimensions={}
+  clamp = f32[4] clamp(clamp_lower_bcast, divide, clamp_upper_bcast)
+  convert = bf16[4] convert(clamp)
+  ROOT tuple = (bf16[4], f32[]) tuple(convert, amax)
+}
+)";
+
+  const int64_t kNumReplicas = 1;
+  const int64_t kNumPartitions = 2;
+  if (device_count() < kNumReplicas * kNumPartitions) {
+    GTEST_SKIP() << "Test requires at least " << kNumReplicas * kNumPartitions
+                 << " devices (" << device_count() << " available)";
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(kModuleReplicatedStr,
+                                                kNumReplicas, kNumPartitions));
+  ASSERT_OK_AND_ASSIGN(ExecutionResult execution_result,
+                       ExecuteReplicated(std::move(module)));
+
+  const HloModule* hlo_module = execution_result.optimized_module;
+  const HloInstruction* all_gather =
+      FindInstruction(hlo_module, HloOpcode::kAllGather);
+  ASSERT_THAT(all_gather, NotNull());
+  EXPECT_EQ(all_gather->operand(0)->shape().element_type(), BF16);
+  EXPECT_THAT(FindInstruction(hlo_module, HloOpcode::kAllReduce), NotNull());
+
+  // The shards are {1, -2} and {4, -8}, so the maximum absolute value is 8.
+  std::vector<Literal>& results = execution_result.results;
+  ASSERT_EQ(results.size(), kNumPartitions);
+  for (Literal& result : results) {
+    std::vector<Literal> tuple_results = result.DecomposeTuple();
+    LiteralTestUtil::ExpectR1Equal<bfloat16>(
+        {static_cast<bfloat16>(0.125), static_cast<bfloat16>(-0.25),
+         static_cast<bfloat16>(0.5), static_cast<bfloat16>(-1.)},
+        tuple_results[0]);
+    LiteralTestUtil::ExpectR0Equal<float>(8., tuple_results[1]);
+  }
+}
+
 TEST_F(CollectiveOpsTestE2E, NoErrorOnDuplicateChannelId) {
   absl::string_view kModuleReplicatedStr = R"(
 HloModule pjit__unnamed_wrapped_function_, entry_computation_layout={(f32[4,32,128]{2,1,0})->(f32[4,32,128]{2,1,0}, f32[4,32,128]{2,1,0})}, num_partitions=4

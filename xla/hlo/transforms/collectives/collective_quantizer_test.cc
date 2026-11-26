@@ -262,7 +262,7 @@ TEST_F(CollectiveQuantizerTest, AllGatherQuantizeUnaryWithAbsMaxReduction) {
     convert = f8e4m3fn[8,32,1024] convert(clamp)
     abs = bf16[8,32,1024] abs(copy)
     init = bf16[] constant(-inf)
-    amax = bf16[] reduce(abs, init), dimensions={0,1,2}, to_apply=max
+    amax = bf16[] reduce(abs, init), dimensions={0,1,2}, to_apply=max, metadata={op_name="amax"}
     ROOT tuple = (f8e4m3fn[8,32,1024], bf16[]) tuple(convert, amax)
     }
   )";
@@ -288,6 +288,9 @@ TEST_F(CollectiveQuantizerTest, AllGatherQuantizeUnaryWithAbsMaxReduction) {
                   all_gather->replica_groups()[0].replica_ids()));
   ASSERT_TRUE(all_reduce->channel_id().has_value());
   EXPECT_NE(all_reduce->channel_id(), all_gather->channel_id());
+  // The metadata of the reduction is retained.
+  EXPECT_EQ(all_reduce->metadata().op_name(), "amax");
+  EXPECT_EQ(all_reduce->operand(0)->metadata().op_name(), "amax");
   EXPECT_OK(HloVerifier(/*layout_sensitive=*/false,
                         /*allow_mixed_precision=*/true)
                 .Run(module.get())
@@ -319,6 +322,111 @@ TEST_F(CollectiveQuantizerTest, AllGatherConvertWithMinReduction) {
       module->entry_computation()->root_instruction(),
       op::Tuple(op::AllGather(op::Convert(op::Parameter(0))),
                 op::AllReduce(op::Reduce(op::Parameter(0), op::Constant()))));
+}
+
+TEST_F(CollectiveQuantizerTest, AllGatherQuantizeScaleFromAbsMaxReduction) {
+  // The scale of the quantization is derived from the maximum absolute value of
+  // the output of the all-gather. After the reduction is replaced, the scale is
+  // derived from the all-reduce and the quantization precedes the all-gather.
+  absl::string_view hlo_string = R"(
+  HloModule module, num_partitions=8
+  max {
+    a = bf16[] parameter(0)
+    b = bf16[] parameter(1)
+    ROOT r = bf16[] maximum(a, b)
+  }
+  ENTRY entry {
+    param = bf16[8,4,8,128] parameter(0)
+    all-gather = bf16[8,32,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
+    abs = bf16[8,32,8,128] abs(all-gather)
+    init = bf16[] constant(-inf)
+    amax = bf16[] reduce(abs, init), dimensions={0,1,2,3}, to_apply=max
+    bound = bf16[] constant(448.0)
+    scale = bf16[] divide(amax, bound)
+    scale_bcast = bf16[8,32,8,128] broadcast(scale), dimensions={}
+    divide = bf16[8,32,8,128] divide(all-gather, scale_bcast)
+    clamp_lower = bf16[] constant(-448.0)
+    clamp_lower_bcast = bf16[8,32,8,128] broadcast(clamp_lower), dimensions={}
+    clamp_upper = bf16[] constant(448.0)
+    clamp_upper_bcast = bf16[8,32,8,128] broadcast(clamp_upper), dimensions={}
+    clamp = bf16[8,32,8,128] clamp(clamp_lower_bcast, divide, clamp_upper_bcast)
+    ROOT convert = f8e4m3fn[8,32,8,128] convert(clamp)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCollectiveQuantizer(module.get()));
+  EXPECT_TRUE(changed);
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(
+      root, op::AllGather(op::Convert(op::Clamp(
+                op::Broadcast(),
+                op::Divide(op::Parameter(0),
+                           op::Broadcast(op::Divide(
+                               op::AllReduce(op::Reduce(
+                                   op::Abs(op::Parameter(0)), op::Constant())),
+                               op::Constant()))),
+                op::Broadcast()))));
+  EXPECT_EQ(root->shape().element_type(), F8E4M3FN);
+  EXPECT_OK(HloVerifier(/*layout_sensitive=*/false,
+                        /*allow_mixed_precision=*/true)
+                .Run(module.get())
+                .status());
+}
+
+TEST_F(CollectiveQuantizerTest, AllGatherConvertWithMaxReductionNoChannelId) {
+  // The all-reduce replacing the reduction has no channel id when the
+  // all-gather has none.
+  absl::string_view hlo_string = R"(
+  HloModule module, replica_count=8
+  max {
+    a = bf16[] parameter(0)
+    b = bf16[] parameter(1)
+    ROOT r = bf16[] maximum(a, b)
+  }
+  ENTRY entry {
+    param = bf16[8,4,8,128] parameter(0)
+    all-gather = bf16[8,32,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}
+    convert = f8e4m3fn[8,32,8,128] convert(all-gather)
+    init = bf16[] constant(-inf)
+    amax = bf16[] reduce(all-gather, init), dimensions={0,1,2,3}, to_apply=max
+    ROOT tuple = (f8e4m3fn[8,32,8,128], bf16[]) tuple(convert, amax)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCollectiveQuantizer(module.get()));
+  EXPECT_TRUE(changed);
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(
+      root,
+      op::Tuple(op::AllGather(op::Convert(op::Parameter(0))),
+                op::AllReduce(op::Reduce(op::Parameter(0), op::Constant()))));
+  EXPECT_FALSE(root->operand(1)->channel_id().has_value());
+}
+
+TEST_F(CollectiveQuantizerTest, AllGatherConvertWithMaxReductionControlDeps) {
+  // A reduction with control dependencies is not replaced.
+  absl::string_view hlo_string = R"(
+  HloModule module, num_partitions=8
+  max {
+    a = bf16[] parameter(0)
+    b = bf16[] parameter(1)
+    ROOT r = bf16[] maximum(a, b)
+  }
+  ENTRY entry {
+    param = bf16[8,4,8,128] parameter(0)
+    all-gather = bf16[8,32,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
+    convert = f8e4m3fn[8,32,8,128] convert(all-gather)
+    init = bf16[] constant(-inf)
+    amax = bf16[] reduce(all-gather, init), dimensions={0,1,2,3}, to_apply=max, control-predecessors={convert}
+    ROOT tuple = (f8e4m3fn[8,32,8,128], bf16[]) tuple(convert, amax)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCollectiveQuantizer(module.get()));
+  EXPECT_FALSE(changed);
 }
 
 TEST_F(CollectiveQuantizerTest, AllGatherConvertWithSumReduction) {

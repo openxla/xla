@@ -86,6 +86,9 @@ struct ConversionSubgraph {
     for (int k = 0; k < unaries.size(); ++k) {
       oss << ", unary" << k << ": " << short_string(unaries[k]);
     }
+    for (int k = 0; k < reductions.size(); ++k) {
+      oss << ", reduction" << k << ": " << short_string(reductions[k].reduce);
+    }
     return oss.str();
   }
 };
@@ -277,6 +280,12 @@ std::optional<ExtremumReduction> MatchExtremumReduction(
   std::optional<ReductionKind> kind =
       MatchReductionComputation(reduce->to_apply());
   if (kind != ReductionKind::MAX && kind != ReductionKind::MIN) {
+    return std::nullopt;
+  }
+  // Control dependencies would neither be transferred to the replacement nor
+  // allow the replaced instructions to be removed.
+  if (reduce->HasControlDependencies() ||
+      (reduction.abs != nullptr && reduction.abs->HasControlDependencies())) {
     return std::nullopt;
   }
   reduction.reduce = reduce;
@@ -475,7 +484,14 @@ absl::StatusOr<bool> MatchQuantization(HloInstruction* instr) {
   // maximum across the participating devices of the minima or maxima of the
   // operands. Reductions of this kind which use the output of the all-gather
   // next to the quantization are therefore replaced with an all-reduce and do
-  // not require the unquantized all-gather to be retained.
+  // not require the unquantized all-gather to be retained. The results are
+  // identical unless the operand of the all-gather contains NaNs, which the
+  // all-reduce is not guaranteed to propagate.
+  //
+  // Each replaced reduction adds an all-reduce of a single element. This is
+  // not subject to a profitability check, since the reductions are only
+  // replaced together with the narrowing of the all-gather which they would
+  // otherwise prevent.
   const bool is_all_gather = instr->opcode() == HloOpcode::kAllGather;
   std::optional<ConversionSubgraph> subgraph;
   std::vector<ExtremumReduction> reductions;
@@ -572,6 +588,7 @@ absl::StatusOr<bool> MatchQuantization(HloInstruction* instr) {
           instr->AddInstruction(HloInstruction::CreateReduce(
               reduce->shape(), reduce_operand, reduce->mutable_operand(1),
               all_dims, reduce->to_apply()));
+      reduce->SetupDerivedInstruction(local_reduce);
       std::optional<int64_t> channel_id;
       if (all_gather->channel_id().has_value()) {
         channel_id = next_channel_id++;
@@ -582,6 +599,7 @@ absl::StatusOr<bool> MatchQuantization(HloInstruction* instr) {
               module->AddEmbeddedComputation(reduce->to_apply()->Clone()),
               all_gather->device_list(), /*constrain_layout=*/false, channel_id,
               all_gather->use_global_device_ids()));
+      reduce->SetupDerivedInstruction(all_reduce);
       ABSL_RETURN_IF_ERROR(reduce->ReplaceAllUsesWith(all_reduce));
     }
   }
