@@ -34,9 +34,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
-#include "tsl/profiler/lib/profiler_lock.h"
-#include "tsl/profiler/lib/traceme.h"
-#include "tsl/profiler/lib/traceme_encode.h"
 #include "xla/backends/gpu/runtime/annotation.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
@@ -56,6 +53,9 @@ limitations under the License.
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/util.h"
+#include "tsl/profiler/lib/profiler_lock.h"
+#include "tsl/profiler/lib/traceme.h"
+#include "tsl/profiler/lib/traceme_encode.h"
 
 namespace xla::gpu {
 
@@ -73,6 +73,17 @@ absl::string_view ModuleTopLevelAnnotation() {
                         : absl::string_view();
 }
 
+// Returns the sorted allocation indices referenced by `commands` that are not
+// in the sorted `persistent_alloc_indices`.
+std::vector<BufferAllocation::Index> ComputeDynamicAllocIndices(
+    const CommandExecutor& commands,
+    absl::Span<const BufferAllocation::Index> persistent_alloc_indices) {
+  std::vector<BufferAllocation::Index> dynamic_alloc_indices;
+  absl::c_set_difference(commands.allocs_indices(), persistent_alloc_indices,
+                         std::back_inserter(dynamic_alloc_indices));
+  return dynamic_alloc_indices;
+}
+
 }  // namespace
 
 //===----------------------------------------------------------------------===//
@@ -86,9 +97,7 @@ CommandBufferThunk::ExecutorCommandBuffer::ExecutorCommandBuffer(
 bool CommandBufferThunk::ExecutorCommandBuffer::HasDynamicAllocations(
     const CommandExecutor& commands,
     absl::Span<const BufferAllocation::Index> persistent_alloc_indices) {
-  DCHECK(absl::c_is_sorted(persistent_alloc_indices));
-  UpdateAllocationIndices(commands, persistent_alloc_indices);
-  return !dynamic_alloc_indices.empty();
+  return !DynamicAllocIndices(commands, persistent_alloc_indices).empty();
 }
 
 bool CommandBufferThunk::ShouldRecordTelemetry(
@@ -144,31 +153,37 @@ CommandBufferThunk::CommandBufferThunk(CommandExecutor commands,
   TrackCommandBuffers(state_);
 }
 
-void CommandBufferThunk::ExecutorCommandBuffer::UpdateAllocationIndices(
+absl::Span<const BufferAllocation::Index>
+CommandBufferThunk::ExecutorCommandBuffer::DynamicAllocIndices(
     const CommandExecutor& commands,
-    absl::Span<const BufferAllocation::Index> indices) {
-  DCHECK(absl::c_is_sorted(indices));
-  if (persistent_alloc_indices &&
-      absl::c_equal(*persistent_alloc_indices, indices)) {
-    return;
+    absl::Span<const BufferAllocation::Index> persistent_alloc_indices) {
+  DCHECK(absl::c_is_sorted(persistent_alloc_indices));
+  // Persistent allocation indices never change once they are present (see
+  // `Thunk::ExecuteParams::persistent_alloc_indices`), so the dynamic
+  // allocation indices are computed once and reused for every later call.
+  if (!dynamic_alloc_indices.has_value()) {
+    dynamic_alloc_indices =
+        ComputeDynamicAllocIndices(commands, persistent_alloc_indices);
   }
-  persistent_alloc_indices.emplace(indices.begin(), indices.end());
-  dynamic_alloc_indices.clear();
-  absl::c_set_difference(commands.allocs_indices(), indices,
-                         std::back_inserter(dynamic_alloc_indices));
+  DCHECK(*dynamic_alloc_indices ==
+         ComputeDynamicAllocIndices(commands, persistent_alloc_indices))
+      << "Persistent allocation indices changed after they became available";
+  return *dynamic_alloc_indices;
 }
 
 absl::Span<const BufferAllocation::Index>
 CommandBufferThunk::ExecutorCommandBuffer::UpdateBufferAllocations(
     const CommandExecutor& commands, const Thunk::ExecuteParams& params,
     absl::Span<const BufferAllocation::Index> persistent_alloc_indices) {
-  UpdateAllocationIndices(commands, persistent_alloc_indices);
   updated_allocs.clear();
   const BufferAllocations* allocs = params.buffer_allocations;
 
-  // Cache only index membership. Dynamic addresses must still be checked on
-  // every invocation, even when the persistent policy has not changed.
-  for (BufferAllocation::Index index : dynamic_alloc_indices) {
+  // We check only dynamic allocations referenced by commands in a cmd
+  // sequence, and leave every other entry default initialized (nullptr device
+  // memory). Only index membership is cached: dynamic addresses are compared
+  // on every invocation.
+  for (BufferAllocation::Index index :
+       DynamicAllocIndices(commands, persistent_alloc_indices)) {
     se::DeviceAddressBase alloc = allocs->GetDeviceAddress(index);
     bool first_record = recorded_allocs.size() <= index;
     if (first_record) {
@@ -378,9 +393,10 @@ absl::Status CommandBufferThunk::ExecuteOnStream(const ExecuteParams& params) {
   bool is_first_record =
       cmd_buffer->command_buffer->state() == se::CommandBuffer::State::kCreate;
 
+  bool has_dynamic_allocations = cmd_buffer->HasDynamicAllocations(
+      commands_, *params.persistent_alloc_indices);
   auto updated_allocs = cmd_buffer->UpdateBufferAllocations(
       commands_, params, *params.persistent_alloc_indices);
-  bool has_dynamic_allocations = !cmd_buffer->dynamic_alloc_indices.empty();
 
   // TODO(ezhulenev): Commands captured into the command buffer can't depend on
   // `params.custom_options` as they can change between executions without
