@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+load("//xla:xla.default.bzl", "xla_cc_test")
 load("//xla/tests:build_defs.bzl", "xla_test")
 load("//xla/tsl:tsl.bzl", "internal_visibility", "tsl_copts")
 load("//xla/tsl/mkl:build_defs.bzl", "if_graph_api", "if_onednn")
@@ -115,6 +116,7 @@ cc_library(
         "//xla/backends/cpu/runtime:all_reduce_thunk",
         "//xla/backends/cpu/runtime:all_to_all_thunk",
         "//xla/backends/cpu/runtime:call_thunk",
+        "//xla/backends/cpu/runtime:collective_broadcast_thunk",
         "//xla/backends/cpu/runtime:collective_permute_thunk",
         "//xla/backends/cpu/runtime:collective_thunk",
         "//xla/backends/cpu/runtime:conditional_thunk",
@@ -123,6 +125,7 @@ cc_library(
         "//xla/backends/cpu/runtime:custom_call_thunk",
         "//xla/backends/cpu/runtime:dot_thunk",
         "//xla/backends/cpu/runtime:fft_thunk",
+        "//xla/backends/cpu/runtime:host_execution_abi",
         "//xla/backends/cpu/runtime:infeed_thunk",
         "//xla/backends/cpu/runtime:kernel_thunk",
         "//xla/backends/cpu/runtime:logical_id_thunk",
@@ -185,4 +188,32 @@ cc_library(
     ] + if_onednn([
         "//xla/backends/cpu/runtime/onednn:onednn_op_thunk",
     ]),
+)
+
+xla_cc_test(
+    name = "thunk_emitter_test",
+    srcs = ["thunk_emitter_test.cc"],
+    deps = [
+        ":thunk_emitter",
+        "//xla/backends/cpu/codegen:target_machine_features",
+        "//xla/backends/cpu/codegen:target_machine_test_base",
+        "//xla/backends/cpu/runtime:collective_thunk",
+        "//xla/backends/cpu/runtime:host_execution_abi",
+        "//xla/backends/cpu/runtime:thunk",
+        "//xla/hlo/analysis:alias_info",
+        "//xla/hlo/analysis:hlo_ordering",
+        "//xla/hlo/ir:hlo",
+        "//xla/service:buffer_assignment",
+        "//xla/service:buffer_value",
+        "//xla/service:logical_buffer",
+        "//xla/service/cpu:cpu_executable",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/base",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
 )

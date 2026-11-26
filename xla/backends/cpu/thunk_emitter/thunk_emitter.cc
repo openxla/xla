@@ -58,6 +58,7 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/all_reduce_thunk.h"
 #include "xla/backends/cpu/runtime/all_to_all_thunk.h"
 #include "xla/backends/cpu/runtime/call_thunk.h"
+#include "xla/backends/cpu/runtime/collective_broadcast_thunk.h"
 #include "xla/backends/cpu/runtime/collective_permute_thunk.h"
 #include "xla/backends/cpu/runtime/collective_thunk.h"
 #include "xla/backends/cpu/runtime/conditional_thunk.h"
@@ -66,6 +67,7 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/custom_call_thunk.h"
 #include "xla/backends/cpu/runtime/dot_thunk.h"
 #include "xla/backends/cpu/runtime/fft_thunk.h"
+#include "xla/backends/cpu/runtime/host_execution_abi.h"
 #include "xla/backends/cpu/runtime/infeed_thunk.h"
 #include "xla/backends/cpu/runtime/kernel_thunk.h"
 #include "xla/backends/cpu/runtime/logical_id_thunk.h"
@@ -570,6 +572,8 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitHloInstruction(
       return EmitReduceScatterThunk(instruction);
     case HloOpcode::kAllToAll:
       return EmitAllToAllThunk(instruction);
+    case HloOpcode::kCollectiveBroadcast:
+      return EmitCollectiveBroadcastThunk(instruction);
     case HloOpcode::kCollectivePermute:
       return EmitCollectivePermuteThunk(instruction);
 
@@ -666,11 +670,11 @@ static absl::StatusOr<CollectiveThunk::OpParams> GetCollectiveOpParams(
   };
 }
 
-// TODO(ezhulenev): Figure out why AllToAll instruction does not have
-// `use_global_device_ids` field and how to unify it with every other collective
-// operation.
-static absl::StatusOr<CollectiveThunk::OpParams> GetCollectiveOpParams(
-    const HloAllToAllInstruction* instruction) {
+// TODO(ezhulenev): Figure out why AllToAll and CollectiveBroadcast instructions
+// do not have `use_global_device_ids` field and how to unify them with every
+// other collective operation.
+static CollectiveThunk::OpParams GetCollectiveOpParamsWithoutGlobalDeviceIds(
+    const HloCollectiveInstruction* instruction) {
   return CollectiveThunk::OpParams{
       /*op_id=*/instruction->unique_id(),
       /*has_channel_id=*/instruction->channel_id().has_value(),
@@ -739,6 +743,33 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitAllGatherThunk(
       std::move(op_resources));
 }
 
+absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCollectiveBroadcastThunk(
+    const HloInstruction* instruction) {
+  if (options_.host_execution_abi_version <=
+      kLastAbiBeforeCollectiveBroadcast) {
+    return Unimplemented(
+        "collective-broadcast requires a host execution ABI version newer than "
+        "%d, got %d",
+        kLastAbiBeforeCollectiveBroadcast, options_.host_execution_abi_version);
+  }
+
+  auto* broadcast = Cast<HloCollectiveBroadcastInstruction>(instruction);
+  if (broadcast->has_dynamic_root()) {
+    return Unimplemented(
+        "collective-broadcast with a dynamic root is not supported on CPU");
+  }
+
+  CollectiveBroadcastThunk::OpParams op_params =
+      GetCollectiveOpParamsWithoutGlobalDeviceIds(broadcast);
+  ABSL_ASSIGN_OR_RETURN(CollectiveBroadcastThunk::OpBuffers op_buffers,
+                        GetCollectiveOpBuffers(broadcast, buffer_assignment_));
+  CollectiveBroadcastThunk::OpResources op_resources = {communicator_resource_};
+
+  return ThunkSequence::Of<CollectiveBroadcastThunk>(
+      ThunkInfo(broadcast), std::move(op_params), std::move(op_buffers),
+      std::move(op_resources));
+}
+
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitAllReduceThunk(
     const HloInstruction* instruction) {
   auto* all_reduce = Cast<HloAllReduceInstruction>(instruction);
@@ -763,8 +794,8 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitAllToAllThunk(
     const HloInstruction* instruction) {
   auto* all_to_all = Cast<HloAllToAllInstruction>(instruction);
 
-  ABSL_ASSIGN_OR_RETURN(AllToAllThunk::OpParams op_params,
-                        GetCollectiveOpParams(all_to_all));
+  AllToAllThunk::OpParams op_params =
+      GetCollectiveOpParamsWithoutGlobalDeviceIds(all_to_all);
   ABSL_ASSIGN_OR_RETURN(AllToAllThunk::OpBuffers op_buffers,
                         GetCollectiveOpBuffers(all_to_all, buffer_assignment_));
   AllToAllThunk::OpResources op_resources = {communicator_resource_};
