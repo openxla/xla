@@ -34,6 +34,9 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
+#include "tsl/profiler/lib/profiler_lock.h"
+#include "tsl/profiler/lib/traceme.h"
+#include "tsl/profiler/lib/traceme_encode.h"
 #include "xla/backends/gpu/runtime/annotation.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
@@ -53,9 +56,6 @@ limitations under the License.
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/util.h"
-#include "tsl/profiler/lib/profiler_lock.h"
-#include "tsl/profiler/lib/traceme.h"
-#include "tsl/profiler/lib/traceme_encode.h"
 
 namespace xla::gpu {
 
@@ -171,11 +171,11 @@ CommandBufferThunk::ExecutorCommandBuffer::DynamicAllocIndices(
   return *dynamic_alloc_indices;
 }
 
-absl::Span<const BufferAllocation::Index>
+std::vector<BufferAllocation::Index>
 CommandBufferThunk::ExecutorCommandBuffer::UpdateBufferAllocations(
     const CommandExecutor& commands, const Thunk::ExecuteParams& params,
     absl::Span<const BufferAllocation::Index> persistent_alloc_indices) {
-  updated_allocs.clear();
+  std::vector<BufferAllocation::Index> updated_allocs;
   const BufferAllocations* allocs = params.buffer_allocations;
 
   // We check only dynamic allocations referenced by commands in a cmd
@@ -317,12 +317,13 @@ absl::Status CommandBufferThunk::Initialize(const InitializeParams& params) {
     uint64_t start_micros = tsl::Env::Default()->NowMicros();
 
     // Update recorded buffer allocations.
-    cmd_buffer->UpdateBufferAllocations(commands_, execute_params,
-                                        *params.persistent_alloc_indices);
+    std::optional<std::vector<BufferAllocation::Index>> updated_allocs =
+        cmd_buffer->UpdateBufferAllocations(commands_, execute_params,
+                                            *params.persistent_alloc_indices);
 
-    Command::RecordParams record_params = {
-        cmd_buffer->state, std::move(cmd_buffer->updated_allocs),
-        /*is_initialization=*/true};
+    Command::RecordParams record_params = {cmd_buffer->state,
+                                           std::move(updated_allocs),
+                                           /*is_initialization=*/true};
     // The root spans `Record`, including `Finalize`, so stream_executor sees
     // recording on for the whole recording when telemetry is enabled.
     auto telemetry_root = se::ScopedCommandBufferAnnotation::Root(
@@ -426,7 +427,7 @@ absl::Status CommandBufferThunk::ExecuteOnStream(const ExecuteParams& params) {
     uint64_t start_micros = tsl::Env::Default()->NowMicros();
 
     Command::RecordParams record_params = {
-        cmd_buffer->state, std::move(cmd_buffer->updated_allocs),
+        cmd_buffer->state, std::move(updated_allocs),
         /*is_initialization=*/is_first_record && !has_dynamic_allocations};
     // The root spans `Record`, including `Finalize`, so stream_executor sees
     // recording on for the whole recording when telemetry is enabled.
@@ -466,14 +467,8 @@ absl::Status CommandBufferThunk::RecordCommands(
     se::StreamExecutor* executor, const Thunk::ExecuteParams& execute_params,
     Command::RecordParams record_params, ExecutorCommandBuffer* cmd_buffer,
     const CollectiveMemory* collective_memory) {
-  absl::Status status = commands_.Record(execute_params, record_params,
-                                         cmd_buffer->command_buffer.get());
-  // Record consumes the indices synchronously. Reclaim their capacity on both
-  // success and failure instead of allocating scratch storage on every update.
-  if (record_params.updated_allocs) {
-    cmd_buffer->updated_allocs = std::move(*record_params.updated_allocs);
-  }
-  ABSL_RETURN_IF_ERROR(status);
+  ABSL_RETURN_IF_ERROR(commands_.Record(execute_params, record_params,
+                                        cmd_buffer->command_buffer.get()));
   SetRecordedSymmetricMemoryIds(executor, cmd_buffer, collective_memory);
   return absl::OkStatus();
 }

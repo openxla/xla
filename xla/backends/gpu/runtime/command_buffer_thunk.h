@@ -126,9 +126,7 @@ class CommandBufferThunk : public Thunk {
     // buffer allocations passed in `params`. Returns buffer allocations that
     // changed since the last update. Returned buffer allocations are sorted by
     // the buffer allocation index. `persistent_alloc_indices` must be sorted.
-    // The returned view is valid until recording consumes the scratch vector
-    // or the next call to this method; callers must keep mutex held.
-    absl::Span<const BufferAllocation::Index> UpdateBufferAllocations(
+    std::vector<BufferAllocation::Index> UpdateBufferAllocations(
         const CommandExecutor& commands, const Thunk::ExecuteParams& params,
         absl::Span<const BufferAllocation::Index> persistent_alloc_indices)
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex);
@@ -175,11 +173,6 @@ class CommandBufferThunk : public Thunk {
     // distinguishes a cache that was not computed yet from an empty list.
     std::optional<std::vector<BufferAllocation::Index>> dynamic_alloc_indices
         ABSL_GUARDED_BY(mutex);
-
-    // Scratch storage is moved into RecordParams and reclaimed after Record.
-    // UpdateBufferAllocations returns a view valid until that move or the next
-    // update, with mutex held throughout.
-    std::vector<BufferAllocation::Index> updated_allocs ABSL_GUARDED_BY(mutex);
 
     // Number of command buffer executions since last update.
     int64_t num_executions ABSL_GUARDED_BY(mutex) = 0;
