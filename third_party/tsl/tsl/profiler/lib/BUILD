@@ -1,3 +1,4 @@
+load("@local_config_sycl//sycl:build_defs.bzl", "if_sycl_build_is_configured")
 load("@xla//xla/tsl:tsl.bzl", "if_not_android", "internal_visibility", "nvtx_headers")
 load("@xla//xla/tsl:tsl.default.bzl", "filegroup", "get_compatible_with_portable")
 load("@xla//xla/tsl/platform:build_config.bzl", "tsl_cc_test")
@@ -375,14 +376,47 @@ cc_library(
 )
 
 cc_library(
+    name = "nvtx_utils_itt",
+    srcs = ["nvtx_utils_itt.cc"],
+    hdrs = ["nvtx_utils.h"],
+    deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@ittapi//:ittnotify",
+    ],
+)
+
+tsl_cc_test(
+    name = "nvtx_utils_itt_test",
+    size = "small",
+    srcs = ["nvtx_utils_itt_test.cc"],
+    deps = [
+        ":nvtx_utils_itt",
+        "@com_google_googletest//:gtest_main",
+        "@ittapi//:ittnotify",
+    ],
+)
+
+cc_library(
     name = "nvtx_utils_impl",
     srcs = if_cuda_is_configured(
         ["nvtx_utils.cc"],
-        ["nvtx_utils_stub.cc"],
+        if_sycl_build_is_configured(
+            [],
+            ["nvtx_utils_stub.cc"],
+        ),
     ),
     hdrs = ["nvtx_utils.h"],
     visibility = ["//visibility:public"],
-    deps = if_cuda_is_configured(nvtx_headers()),
+    deps = if_cuda_is_configured(
+        nvtx_headers(),
+        if_sycl_build_is_configured(
+            [":nvtx_utils_itt"],
+            [],
+        ),
+    ),
 )
 
 cc_library(
