@@ -334,18 +334,20 @@ std::optional<ConversionSubgraph> IsSupportedQuantization(
     HloInstruction* instr, bool allow_extremum_reductions) {
   ConversionSubgraph subgraph;
   std::vector<HloInstruction*> ops;
-  // Whether all ops collected so far retain all elements of their operand.
-  bool retains_elements = allow_extremum_reductions;
+  // Whether reductions may branch off the ops collected so far. The ops must
+  // retain all elements of their operand. They must also be free of control
+  // dependencies, as the replacement of a reduction bypasses them.
+  bool allows_reductions = allow_extremum_reductions;
   while (true) {
-    retains_elements =
-        retains_elements &&
+    allows_reductions =
+        allows_reductions && !instr->HasControlDependencies() &&
         Match(instr, m::AnyOf<HloInstruction>(BitcastPreservesElementType(),
                                               m::Copy(), m::Reshape()));
     HloInstruction* user = nullptr;
     if (instr->user_count() == 1) {
       user = instr->users()[0];
     } else if (instr->user_count() > 1) {
-      if (retains_elements) {
+      if (allows_reductions) {
         user = SplitUsers(instr, &subgraph.reductions);
       }
       if (user == nullptr) {
@@ -492,19 +494,21 @@ absl::StatusOr<bool> MatchQuantization(HloInstruction* instr) {
   // next to the quantization are therefore replaced with an all-reduce and do
   // not require the unquantized all-gather to be retained. The results are
   // identical unless the operand of the all-gather contains NaNs, which the
-  // all-reduce is not guaranteed to propagate.
-  const bool is_all_gather = instr->opcode() == HloOpcode::kAllGather;
+  // all-reduce is not guaranteed to propagate. An all-gather with control
+  // dependencies is excluded, as the replacement of a reduction bypasses it.
+  const bool allow_extremum_reductions =
+      instr->opcode() == HloOpcode::kAllGather &&
+      !instr->HasControlDependencies();
   std::optional<ConversionSubgraph> subgraph;
   std::vector<ExtremumReduction> reductions;
   HloInstruction* user = nullptr;
   if (instr->user_count() == 1) {
     user = instr->users()[0];
-  } else if (is_all_gather && instr->user_count() > 1) {
+  } else if (allow_extremum_reductions && instr->user_count() > 1) {
     user = SplitUsers(instr, &reductions);
   }
   if (user != nullptr) {
-    subgraph = IsSupportedQuantization(
-        user, /*allow_extremum_reductions=*/is_all_gather);
+    subgraph = IsSupportedQuantization(user, allow_extremum_reductions);
   }
 
   if (!subgraph.has_value()) {

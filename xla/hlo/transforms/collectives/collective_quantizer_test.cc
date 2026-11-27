@@ -490,6 +490,34 @@ TEST_F(CollectiveQuantizerTest, AllGatherConvertWithMaxReductionSmall) {
   EXPECT_FALSE(changed);
 }
 
+TEST_F(CollectiveQuantizerTest, AllGatherCopyControlDepsWithMaxReduction) {
+  // The reduction is not replaced, as its replacement would bypass the copy and
+  // the control dependency of the copy.
+  absl::string_view hlo_string = R"(
+  HloModule module, num_partitions=8
+  max {
+    a = bf16[] parameter(0)
+    b = bf16[] parameter(1)
+    ROOT r = bf16[] maximum(a, b)
+  }
+  ENTRY entry {
+    param = bf16[64,64,8,128] parameter(0)
+    other = bf16[] parameter(1)
+    negate = bf16[] negate(other)
+    all-gather = bf16[64,512,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
+    copy = bf16[64,512,8,128] copy(all-gather), control-predecessors={negate}
+    convert = f8e4m3fn[64,512,8,128] convert(copy)
+    init = bf16[] constant(-inf)
+    amax = bf16[] reduce(copy, init), dimensions={0,1,2,3}, to_apply=max
+    ROOT tuple = (f8e4m3fn[64,512,8,128], bf16[], bf16[]) tuple(convert, amax, negate)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCollectiveQuantizer(module.get()));
+  EXPECT_FALSE(changed);
+}
+
 TEST_F(CollectiveQuantizerTest, AllGatherConvertWithSumReduction) {
   // A sum of the elements is not replaced, since reassociating it changes the
   // result.
