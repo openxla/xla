@@ -49,6 +49,12 @@ namespace {
 
 namespace m = match;
 
+// The minimum number of bytes by which the output of an all-gather must shrink
+// for each reduction of its output that is replaced with an all-reduce. The
+// all-reduce is an additional collective whose latency does not depend on its
+// size, so narrowing a small all-gather does not make up for it.
+constexpr int64_t kMinBytesSavedPerReplacedReduction = int64_t{16} << 20;
+
 // A reduction of all elements of an instruction, or of their absolute values,
 // to their minimum or maximum.
 struct ExtremumReduction {
@@ -487,11 +493,6 @@ absl::StatusOr<bool> MatchQuantization(HloInstruction* instr) {
   // not require the unquantized all-gather to be retained. The results are
   // identical unless the operand of the all-gather contains NaNs, which the
   // all-reduce is not guaranteed to propagate.
-  //
-  // Each replaced reduction adds an all-reduce of a single element. This is
-  // not subject to a profitability check, since the reductions are only
-  // replaced together with the narrowing of the all-gather which they would
-  // otherwise prevent.
   const bool is_all_gather = instr->opcode() == HloOpcode::kAllGather;
   std::optional<ConversionSubgraph> subgraph;
   std::vector<ExtremumReduction> reductions;
@@ -511,6 +512,23 @@ absl::StatusOr<bool> MatchQuantization(HloInstruction* instr) {
   }
   reductions.insert(reductions.end(), subgraph->reductions.begin(),
                     subgraph->reductions.end());
+
+  // Each replaced reduction adds an all-reduce of a single element. Only
+  // replace the reductions when the narrowing of the all-gather saves enough
+  // bytes to make up for the additional collectives.
+  if (!reductions.empty()) {
+    const int64_t bytes_saved =
+        ShapeUtil::ByteSizeOfElements(instr->shape()) -
+        ShapeUtil::ByteSizeOfElements(ShapeUtil::ChangeElementType(
+            instr->shape(), subgraph->convert->shape().element_type()));
+    if (bytes_saved < kMinBytesSavedPerReplacedReduction *
+                          static_cast<int64_t>(reductions.size())) {
+      VLOG(5) << "Narrowing the all-gather saves " << bytes_saved
+              << " bytes, which does not make up for replacing "
+              << reductions.size() << " reductions with all-reduces.";
+      return false;
+    }
+  }
 
   if (subgraph->scale_bcast) {
     // The scale must be replicated across the sets of replica groups
@@ -580,9 +598,13 @@ absl::StatusOr<bool> MatchQuantization(HloInstruction* instr) {
       HloInstruction* reduce = reduction.reduce;
       HloInstruction* reduce_operand = coll_operand;
       if (reduction.abs != nullptr) {
+        // The absolute value of a complex type is of the component type.
         reduce_operand =
             instr->AddInstruction(reduction.abs->CloneWithNewOperands(
-                coll_operand->shape(), {coll_operand}));
+                ShapeUtil::ChangeElementType(
+                    coll_operand->shape(),
+                    reduction.abs->shape().element_type()),
+                {coll_operand}));
       }
       HloInstruction* local_reduce =
           instr->AddInstruction(HloInstruction::CreateReduce(

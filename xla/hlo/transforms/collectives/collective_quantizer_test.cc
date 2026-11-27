@@ -247,23 +247,23 @@ TEST_F(CollectiveQuantizerTest, AllGatherQuantizeUnaryWithAbsMaxReduction) {
     ROOT r = bf16[] maximum(a, b)
   }
   ENTRY entry {
-    param = bf16[8,4,8,128] parameter(0)
-    all-gather = bf16[8,32,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
-    reshape = bf16[8,32,1024] reshape(all-gather)
-    copy = bf16[8,32,1024] copy(reshape)
+    param = bf16[64,64,8,128] parameter(0)
+    all-gather = bf16[64,512,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
+    reshape = bf16[64,512,1024] reshape(all-gather)
+    copy = bf16[64,512,1024] copy(reshape)
     scale = bf16[] parameter(1), sharding={replicated}
-    scale_bcast = bf16[8,32,1024] broadcast(scale), dimensions={}
-    divide = bf16[8,32,1024] divide(copy, scale_bcast)
+    scale_bcast = bf16[64,512,1024] broadcast(scale), dimensions={}
+    divide = bf16[64,512,1024] divide(copy, scale_bcast)
     clamp_lower = bf16[] constant(-448.0)
-    clamp_lower_bcast = bf16[8,32,1024] broadcast(clamp_lower), dimensions={}
+    clamp_lower_bcast = bf16[64,512,1024] broadcast(clamp_lower), dimensions={}
     clamp_upper = bf16[] constant(448.0)
-    clamp_upper_bcast = bf16[8,32,1024] broadcast(clamp_upper), dimensions={}
-    clamp = bf16[8,32,1024] clamp(clamp_lower_bcast, divide, clamp_upper_bcast)
-    convert = f8e4m3fn[8,32,1024] convert(clamp)
-    abs = bf16[8,32,1024] abs(copy)
+    clamp_upper_bcast = bf16[64,512,1024] broadcast(clamp_upper), dimensions={}
+    clamp = bf16[64,512,1024] clamp(clamp_lower_bcast, divide, clamp_upper_bcast)
+    convert = f8e4m3fn[64,512,1024] convert(clamp)
+    abs = bf16[64,512,1024] abs(copy)
     init = bf16[] constant(-inf)
     amax = bf16[] reduce(abs, init), dimensions={0,1,2}, to_apply=max, metadata={op_name="amax"}
-    ROOT tuple = (f8e4m3fn[8,32,1024], bf16[]) tuple(convert, amax)
+    ROOT tuple = (f8e4m3fn[64,512,1024], bf16[]) tuple(convert, amax)
     }
   )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
@@ -306,12 +306,12 @@ TEST_F(CollectiveQuantizerTest, AllGatherConvertWithMinReduction) {
     ROOT r = bf16[] minimum(a, b)
   }
   ENTRY entry {
-    param = bf16[8,4,8,128] parameter(0)
-    all-gather = bf16[8,32,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
-    convert = f8e4m3fn[8,32,8,128] convert(all-gather)
+    param = bf16[64,64,8,128] parameter(0)
+    all-gather = bf16[64,512,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
+    convert = f8e4m3fn[64,512,8,128] convert(all-gather)
     init = bf16[] constant(inf)
     amin = bf16[] reduce(all-gather, init), dimensions={0,1,2,3}, to_apply=min
-    ROOT tuple = (f8e4m3fn[8,32,8,128], bf16[]) tuple(convert, amin)
+    ROOT tuple = (f8e4m3fn[64,512,8,128], bf16[]) tuple(convert, amin)
     }
   )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
@@ -336,21 +336,21 @@ TEST_F(CollectiveQuantizerTest, AllGatherQuantizeScaleFromAbsMaxReduction) {
     ROOT r = bf16[] maximum(a, b)
   }
   ENTRY entry {
-    param = bf16[8,4,8,128] parameter(0)
-    all-gather = bf16[8,32,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
-    abs = bf16[8,32,8,128] abs(all-gather)
+    param = bf16[64,64,8,128] parameter(0)
+    all-gather = bf16[64,512,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
+    abs = bf16[64,512,8,128] abs(all-gather)
     init = bf16[] constant(-inf)
     amax = bf16[] reduce(abs, init), dimensions={0,1,2,3}, to_apply=max
     bound = bf16[] constant(448.0)
     scale = bf16[] divide(amax, bound)
-    scale_bcast = bf16[8,32,8,128] broadcast(scale), dimensions={}
-    divide = bf16[8,32,8,128] divide(all-gather, scale_bcast)
+    scale_bcast = bf16[64,512,8,128] broadcast(scale), dimensions={}
+    divide = bf16[64,512,8,128] divide(all-gather, scale_bcast)
     clamp_lower = bf16[] constant(-448.0)
-    clamp_lower_bcast = bf16[8,32,8,128] broadcast(clamp_lower), dimensions={}
+    clamp_lower_bcast = bf16[64,512,8,128] broadcast(clamp_lower), dimensions={}
     clamp_upper = bf16[] constant(448.0)
-    clamp_upper_bcast = bf16[8,32,8,128] broadcast(clamp_upper), dimensions={}
-    clamp = bf16[8,32,8,128] clamp(clamp_lower_bcast, divide, clamp_upper_bcast)
-    ROOT convert = f8e4m3fn[8,32,8,128] convert(clamp)
+    clamp_upper_bcast = bf16[64,512,8,128] broadcast(clamp_upper), dimensions={}
+    clamp = bf16[64,512,8,128] clamp(clamp_lower_bcast, divide, clamp_upper_bcast)
+    ROOT convert = f8e4m3fn[64,512,8,128] convert(clamp)
     }
   )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
@@ -385,12 +385,12 @@ TEST_F(CollectiveQuantizerTest, AllGatherConvertWithMaxReductionNoChannelId) {
     ROOT r = bf16[] maximum(a, b)
   }
   ENTRY entry {
-    param = bf16[8,4,8,128] parameter(0)
-    all-gather = bf16[8,32,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}
-    convert = f8e4m3fn[8,32,8,128] convert(all-gather)
+    param = bf16[64,64,8,128] parameter(0)
+    all-gather = bf16[64,512,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}
+    convert = f8e4m3fn[64,512,8,128] convert(all-gather)
     init = bf16[] constant(-inf)
     amax = bf16[] reduce(all-gather, init), dimensions={0,1,2,3}, to_apply=max
-    ROOT tuple = (f8e4m3fn[8,32,8,128], bf16[]) tuple(convert, amax)
+    ROOT tuple = (f8e4m3fn[64,512,8,128], bf16[]) tuple(convert, amax)
     }
   )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
@@ -415,11 +415,72 @@ TEST_F(CollectiveQuantizerTest, AllGatherConvertWithMaxReductionControlDeps) {
     ROOT r = bf16[] maximum(a, b)
   }
   ENTRY entry {
+    param = bf16[64,64,8,128] parameter(0)
+    all-gather = bf16[64,512,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
+    convert = f8e4m3fn[64,512,8,128] convert(all-gather)
+    init = bf16[] constant(-inf)
+    amax = bf16[] reduce(all-gather, init), dimensions={0,1,2,3}, to_apply=max, control-predecessors={convert}
+    ROOT tuple = (f8e4m3fn[64,512,8,128], bf16[]) tuple(convert, amax)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCollectiveQuantizer(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CollectiveQuantizerTest, AllGatherConvertComplexWithAbsMaxReduction) {
+  // The absolute value of a complex type is of the component type.
+  absl::string_view hlo_string = R"(
+  HloModule module, num_partitions=8
+  max {
+    a = f64[] parameter(0)
+    b = f64[] parameter(1)
+    ROOT r = f64[] maximum(a, b)
+  }
+  ENTRY entry {
+    param = c128[64,64,8,128] parameter(0)
+    all-gather = c128[64,512,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
+    convert = c64[64,512,8,128] convert(all-gather)
+    abs = f64[64,512,8,128] abs(all-gather)
+    init = f64[] constant(-inf)
+    amax = f64[] reduce(abs, init), dimensions={0,1,2,3}, to_apply=max
+    ROOT tuple = (c64[64,512,8,128], f64[]) tuple(convert, amax)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunCollectiveQuantizer(module.get()));
+  EXPECT_TRUE(changed);
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, op::Tuple(op::AllGather(op::Convert(op::Parameter(0))),
+                              op::AllReduce(op::Reduce(
+                                  op::Abs(op::Parameter(0)), op::Constant()))));
+  const HloInstruction* abs = root->operand(1)->operand(0)->operand(0);
+  EXPECT_EQ(abs->shape().element_type(), F64);
+  EXPECT_EQ(abs->operand(0)->shape().element_type(), C128);
+  EXPECT_OK(HloVerifier(/*layout_sensitive=*/false,
+                        /*allow_mixed_precision=*/true)
+                .Run(module.get())
+                .status());
+}
+
+TEST_F(CollectiveQuantizerTest, AllGatherConvertWithMaxReductionSmall) {
+  // The all-gather is too small for its narrowing to make up for the all-reduce
+  // replacing the reduction.
+  absl::string_view hlo_string = R"(
+  HloModule module, num_partitions=8
+  max {
+    a = bf16[] parameter(0)
+    b = bf16[] parameter(1)
+    ROOT r = bf16[] maximum(a, b)
+  }
+  ENTRY entry {
     param = bf16[8,4,8,128] parameter(0)
     all-gather = bf16[8,32,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
     convert = f8e4m3fn[8,32,8,128] convert(all-gather)
     init = bf16[] constant(-inf)
-    amax = bf16[] reduce(all-gather, init), dimensions={0,1,2,3}, to_apply=max, control-predecessors={convert}
+    amax = bf16[] reduce(all-gather, init), dimensions={0,1,2,3}, to_apply=max
     ROOT tuple = (f8e4m3fn[8,32,8,128], bf16[]) tuple(convert, amax)
     }
   )";
@@ -440,12 +501,12 @@ TEST_F(CollectiveQuantizerTest, AllGatherConvertWithSumReduction) {
     ROOT r = bf16[] add(a, b)
   }
   ENTRY entry {
-    param = bf16[8,4,8,128] parameter(0)
-    all-gather = bf16[8,32,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
-    convert = f8e4m3fn[8,32,8,128] convert(all-gather)
+    param = bf16[64,64,8,128] parameter(0)
+    all-gather = bf16[64,512,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
+    convert = f8e4m3fn[64,512,8,128] convert(all-gather)
     init = bf16[] constant(0)
     total = bf16[] reduce(all-gather, init), dimensions={0,1,2,3}, to_apply=sum
-    ROOT tuple = (f8e4m3fn[8,32,8,128], bf16[]) tuple(convert, total)
+    ROOT tuple = (f8e4m3fn[64,512,8,128], bf16[]) tuple(convert, total)
     }
   )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
@@ -464,12 +525,12 @@ TEST_F(CollectiveQuantizerTest, AllGatherConvertWithPartialMaxReduction) {
     ROOT r = bf16[] maximum(a, b)
   }
   ENTRY entry {
-    param = bf16[8,4,8,128] parameter(0)
-    all-gather = bf16[8,32,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
-    convert = f8e4m3fn[8,32,8,128] convert(all-gather)
+    param = bf16[64,64,8,128] parameter(0)
+    all-gather = bf16[64,512,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
+    convert = f8e4m3fn[64,512,8,128] convert(all-gather)
     init = bf16[] constant(-inf)
-    amax = bf16[8,32] reduce(all-gather, init), dimensions={2,3}, to_apply=max
-    ROOT tuple = (f8e4m3fn[8,32,8,128], bf16[8,32]) tuple(convert, amax)
+    amax = bf16[64,512] reduce(all-gather, init), dimensions={2,3}, to_apply=max
+    ROOT tuple = (f8e4m3fn[64,512,8,128], bf16[64,512]) tuple(convert, amax)
     }
   )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
@@ -489,13 +550,13 @@ TEST_F(CollectiveQuantizerTest, AllGatherSliceConvertWithMaxReduction) {
     ROOT r = bf16[] maximum(a, b)
   }
   ENTRY entry {
-    param = bf16[8,4,8,128] parameter(0)
-    all-gather = bf16[8,32,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
-    slice = bf16[8,16,8,128] slice(all-gather), slice={[0:8], [0:16], [0:8], [0:128]}
-    convert = f8e4m3fn[8,16,8,128] convert(slice)
+    param = bf16[64,64,8,128] parameter(0)
+    all-gather = bf16[64,512,8,128] all-gather(param), dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true
+    slice = bf16[64,256,8,128] slice(all-gather), slice={[0:64], [0:256], [0:8], [0:128]}
+    convert = f8e4m3fn[64,256,8,128] convert(slice)
     init = bf16[] constant(-inf)
     amax = bf16[] reduce(slice, init), dimensions={0,1,2,3}, to_apply=max
-    ROOT tuple = (f8e4m3fn[8,16,8,128], bf16[]) tuple(convert, amax)
+    ROOT tuple = (f8e4m3fn[64,256,8,128], bf16[]) tuple(convert, amax)
     }
   )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
@@ -514,12 +575,12 @@ TEST_F(CollectiveQuantizerTest, AllToAllConvertWithMaxReduction) {
     ROOT r = bf16[] maximum(a, b)
   }
   ENTRY entry {
-    param = bf16[8,4,8,128] parameter(0)
-    all-to-all = bf16[8,4,8,128] all-to-all(param), dimensions={1}, replica_groups={{0,1,2,3},{4,5,6,7}}, channel_id=1
-    convert = f8e4m3fn[8,4,8,128] convert(all-to-all)
+    param = bf16[64,64,8,128] parameter(0)
+    all-to-all = bf16[64,64,8,128] all-to-all(param), dimensions={1}, replica_groups={{0,1,2,3},{4,5,6,7}}, channel_id=1
+    convert = f8e4m3fn[64,64,8,128] convert(all-to-all)
     init = bf16[] constant(-inf)
     amax = bf16[] reduce(all-to-all, init), dimensions={0,1,2,3}, to_apply=max
-    ROOT tuple = (f8e4m3fn[8,4,8,128], bf16[]) tuple(convert, amax)
+    ROOT tuple = (f8e4m3fn[64,64,8,128], bf16[]) tuple(convert, amax)
     }
   )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
