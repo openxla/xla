@@ -163,6 +163,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/scatter_determinism_expander.h"
 #include "xla/backends/gpu/hlo/transforms/scatter_expander.h"
 #include "xla/backends/gpu/hlo/transforms/scatter_slice_simplifier.h"
+#include "xla/backends/gpu/hlo/transforms/sharded_weight_gradient.h"
 #include "xla/backends/gpu/hlo/transforms/softmax_rewriter_triton.h"
 #include "xla/backends/gpu/hlo/transforms/sol_gpu_cost_model_stats_collection.h"
 #include "xla/backends/gpu/hlo/transforms/sort_rewriter.h"
@@ -1384,6 +1385,9 @@ absl::Status RunCollectiveOptimizationPasses(
       layout_insensitive_algsimp_opts, gpu_version);
 
   collectives_pipeline.AddPass<ReduceScatterCreator>();
+  if (debug_options.xla_gpu_experimental_sharded_weight_gradient()) {
+    collectives_pipeline.AddPass<ShardedWeightGradient>();
+  }
 
   collectives_pipeline.AddPass<AllGatherBroadcastReorder>();
   collectives_pipeline.AddPass<AllGatherRemoveDegenerateDims>();

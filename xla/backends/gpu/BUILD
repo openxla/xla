@@ -153,6 +153,7 @@ cc_library(
         "//xla/backends/gpu/hlo/transforms:scatter_determinism_expander",
         "//xla/backends/gpu/hlo/transforms:scatter_expander",
         "//xla/backends/gpu/hlo/transforms:scatter_slice_simplifier",
+        "//xla/backends/gpu/hlo/transforms:sharded_weight_gradient",
         "//xla/backends/gpu/hlo/transforms:softmax_rewriter_triton",
         "//xla/backends/gpu/hlo/transforms:sol_gpu_cost_model_stats_collection",
         "//xla/backends/gpu/hlo/transforms:sort_rewriter",

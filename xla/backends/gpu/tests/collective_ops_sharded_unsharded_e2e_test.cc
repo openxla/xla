@@ -26,10 +26,13 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "absl/types/span.h"
 #include "tsl/platform/regexp.h"
+#include "xla/backends/gpu/hlo/transforms/sharded_weight_gradient.h"
 #include "xla/backends/gpu/tests/collective_ops_e2e_test_base.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/ir/hlo_sharding.h"
@@ -38,9 +41,11 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/hlo_module_config.h"
+#include "xla/shape_util.h"
 #include "xla/tests/literal_test_util.h"
 #include "xla/tests/test_utils.h"
 #include "xla/tsl/platform/test.h"
+#include "xla/types.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -244,6 +249,71 @@ class CollectiveOpsTestE2EShardedUnsharded : public CollectiveOpsE2ETestBase {
     }
   }
 };
+
+TEST_F(CollectiveOpsTestE2EShardedUnsharded, ShardedWeightGradient) {
+  if (device_count() < 2) GTEST_SKIP() << "Test requires two GPUs";
+  constexpr absl::string_view hlo = R"(
+HloModule gradients, num_partitions=2
+
+sum {
+  a = bf16[] parameter(0)
+  b = bf16[] parameter(1)
+  ROOT c = bf16[] add(a, b)
+}
+ENTRY main {
+  x = bf16[2,2,8] parameter(0)
+  g = bf16[2,2,8] parameter(1)
+  product = bf16[2,8,8] dot(x, g), lhs_batch_dims={0}, rhs_batch_dims={0}, lhs_contracting_dims={1}, rhs_contracting_dims={1}
+  ROOT shard = bf16[$0] reduce-scatter(product), dimensions={$1}, replica_groups={{0,1}}, channel_id=1, use_global_device_ids=true, to_apply=sum
+})";
+
+  // Rank- and feature-dependent integers keep both accumulation orders exact
+  // and make incorrect shard or sender ordering observable.
+  std::vector<std::vector<Literal>> inputs(2);
+  std::vector<std::vector<Literal*>> args(2);
+  for (int rank = 0; rank < 2; ++rank) {
+    for (int operand = 0; operand < 2; ++operand) {
+      Literal input =
+          Literal::CreateFromShape(ShapeUtil::MakeShape(BF16, {2, 2, 8}));
+      for (int e = 0; e < 2; ++e) {
+        for (int t = 0; t < 2; ++t) {
+          for (int f = 0; f < 8; ++f) {
+            int value =
+                (11 * rank + 3 * e + 5 * t + f * (1 + rank + operand)) % 7 - 3;
+            input.Set<bfloat16>({e, t, f}, bfloat16(value));
+          }
+        }
+      }
+      inputs[rank].push_back(std::move(input));
+    }
+    for (Literal& input : inputs[rank]) args[rank].push_back(&input);
+  }
+
+  auto config =
+      GetModuleConfigForTest(/*replica_count=*/1, /*num_partitions=*/2);
+  for (int axis : {1, 2}) {
+    SCOPED_TRACE(axis);
+    std::string text =
+        absl::Substitute(hlo, axis == 1 ? "2,4,8" : "2,8,4", axis);
+    ASSERT_OK_AND_ASSIGN(auto original,
+                         ParseAndReturnVerifiedModule(text, config));
+    ASSERT_OK_AND_ASSIGN(auto rewritten,
+                         ParseAndReturnVerifiedModule(text, config));
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         gpu::ShardedWeightGradient().Run(rewritten.get()));
+    ASSERT_TRUE(changed);
+    ASSERT_OK_AND_ASSIGN(auto expected,
+                         ExecuteReplicated(std::move(original), args));
+    ASSERT_OK_AND_ASSIGN(auto actual,
+                         ExecuteReplicated(std::move(rewritten), args));
+    ASSERT_EQ(expected.results.size(), 2);
+    ASSERT_EQ(actual.results.size(), 2);
+    for (int rank = 0; rank < 2; ++rank) {
+      EXPECT_TRUE(
+          LiteralTestUtil::Equal(expected.results[rank], actual.results[rank]));
+    }
+  }
+}
 
 TEST_F(CollectiveOpsTestE2EShardedUnsharded, DotBatchAndBatch) {
   const std::string hlo_text = R"(
