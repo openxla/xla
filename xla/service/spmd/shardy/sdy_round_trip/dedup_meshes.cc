@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <iterator>
 #include <memory>  // IWYU pragma: keep
+#include <optional>
 #include <utility>
 
 #include "absl/log/check.h"
@@ -28,6 +29,7 @@ limitations under the License.
 #include "llvm/ADT/DenseMapInfo.h"
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/LogicalResult.h"
 #include "mlir/IR/Attributes.h"
@@ -196,29 +198,24 @@ struct MainMeshInfo {
 };
 using MeshToAxisMap = SmallDenseMap<StringRef, MainMeshInfo>;
 
-void addOrMergeFullAxis(StringRef oldAxisName, AxisRefVector& newAxisRefs,
-                        const MeshAttr& mainMesh, const AxisMap& axisMap) {
-  if (auto it = axisMap.find(oldAxisName); it != axisMap.end()) {
-    for (AxisRefAttr mainAxisRef : it->second) {
-      sdy::addAxisOrMerge(newAxisRefs, mainAxisRef, mainMesh);
-    }
-  }
-}
-
-// Takes an old axis ref, find the mapped new (sub-)axes, add them to the new
-// axis ref list and merge consecutive sub-axes.
-void addOrMergeNewAxisRefAttr(AxisRefAttr oldAxisRef,
-                              AxisRefVector& newAxisRefs, MLIRContext* context,
-                              const MeshAttr& mainMesh,
-                              const AxisMap& axisMap) {
-  if (!oldAxisRef.getSubAxisInfo()) {
-    addOrMergeFullAxis(oldAxisRef.getName(), newAxisRefs, mainMesh, axisMap);
-    return;
-  }
+// Maps `oldAxisRef` to the corresponding (sub-)axes in `mainMesh` according to
+// `axisMap`, invoking `onMappedAxis` for each mapped piece. Returns false if
+// `oldAxisRef` is a sub-axis whose boundaries do not align with `mainMesh`.
+bool mapAxisRef(AxisRefAttr oldAxisRef, MLIRContext* context,
+                const MeshAttr& mainMesh, const AxisMap& axisMap,
+                llvm::function_ref<void(AxisRefAttr)> onMappedAxis) {
   auto it = axisMap.find(oldAxisRef.getName());
+  if (!oldAxisRef.getSubAxisInfo()) {
+    if (it != axisMap.end()) {
+      for (AxisRefAttr mainAxisRef : it->second) {
+        onMappedAxis(mainAxisRef);
+      }
+    }
+    return true;
+  }
   if (it == axisMap.end()) {
     // The old axis is of size 1, skip it.
-    return;
+    return true;
   }
   ArrayRef<AxisRefAttr> mainAxisRefs = it->second;
   // TODO(zenong): We can iterate the list once for sub-axes of a target axis.
@@ -230,12 +227,16 @@ void addOrMergeNewAxisRefAttr(AxisRefAttr oldAxisRef,
     // Find the correct (sub-)axis to start from.
     if (remainingOldPreSize >= mainAxisSize) {
       // Cases like "[a":6] -> ["x":2, "y":3] then "a":(3)2 are not supported.
-      CHECK_EQ(remainingOldPreSize % mainAxisSize, 0);
+      if (remainingOldPreSize % mainAxisSize != 0) {
+        return false;
+      }
       remainingOldPreSize /= mainAxisSize;
       continue;
     }
     // Cases like "[a":6] -> ["x":3, "y":2] then "a":(2)3 are not supported.
-    CHECK_EQ(mainAxisSize % remainingOldPreSize, 0);
+    if (mainAxisSize % remainingOldPreSize != 0) {
+      return false;
+    }
     const int64_t consumableMainAxisSize = mainAxisSize / remainingOldPreSize;
     const int64_t consumedSize =
         std::min(remainingOldSize, consumableMainAxisSize);
@@ -246,15 +247,30 @@ void addOrMergeNewAxisRefAttr(AxisRefAttr oldAxisRef,
                   context, mainAxisRef.getName(),
                   remainingOldPreSize * mainAxisRef.getSubAxisPreSize(),
                   consumedSize);
-    sdy::addAxisOrMerge(newAxisRefs, newAxisRef, mainMesh);
+    onMappedAxis(newAxisRef);
     // Cases like "[a":6] -> ["x":2, "y":3] then "a":(1)3 are not supported.
-    CHECK_EQ(remainingOldSize % consumedSize, 0);
+    if (remainingOldSize % consumedSize != 0) {
+      return false;
+    }
     remainingOldPreSize = 1;
     remainingOldSize /= consumedSize;
     if (remainingOldSize == 1) {
-      break;
+      return true;
     }
   }
+  return remainingOldSize == 1;
+}
+
+// Takes an old axis ref, find the mapped new (sub-)axes, add them to the new
+// axis ref list and merge consecutive sub-axes.
+void addOrMergeNewAxisRefAttr(AxisRefAttr oldAxisRef,
+                              AxisRefVector& newAxisRefs, MLIRContext* context,
+                              const MeshAttr& mainMesh,
+                              const AxisMap& axisMap) {
+  CHECK(mapAxisRef(oldAxisRef, context, mainMesh, axisMap,
+                   [&](AxisRefAttr newAxisRef) {
+                     sdy::addAxisOrMerge(newAxisRefs, newAxisRef, mainMesh);
+                   }));
 }
 
 int64_t countNonSizeOneAxes(MeshOp mesh) {
@@ -274,6 +290,224 @@ bool isBetterMainMesh(MeshOp candidate, MeshOp current) {
   return countNonSizeOneAxes(candidate) > countNonSizeOneAxes(current);
 }
 
+// Extracts the mesh symbol name from `rgv3`, or returns an empty StringRef if
+// the mesh attribute is neither a FlatSymbolRefAttr nor a StringAttr.
+StringRef getMeshName(mlir::stablehlo::ReplicaGroupMeshAxesAttr rgv3) {
+  Attribute meshAttr = rgv3.getMesh();
+  if (auto symbolRef = mlir::dyn_cast<mlir::FlatSymbolRefAttr>(meshAttr)) {
+    return symbolRef.getValue();
+  }
+  if (auto stringAttr = mlir::dyn_cast<mlir::StringAttr>(meshAttr)) {
+    return stringAttr.getValue();
+  }
+  return {};
+}
+
+// Converts a StableHLO AxisRefAttr to the equivalent SDY AxisRefAttr.
+AxisRefAttr toSdyAxisRefAttr(mlir::stablehlo::AxisRefAttr axisRef,
+                             MLIRContext* context) {
+  SubAxisInfoAttr sdySubAxisInfo;
+  if (auto subAxisInfo = axisRef.getSubAxisInfo()) {
+    sdySubAxisInfo = SubAxisInfoAttr::get(context, subAxisInfo.getPreSize(),
+                                          subAxisInfo.getSize());
+  }
+  return AxisRefAttr::get(context, axisRef.getName(), sdySubAxisInfo);
+}
+
+// Returns true if any target axis in `axisMap` splits across multiple main
+// (sub-)axes. When no target axis splits, every valid sub-axis maps cleanly
+// without inspecting module-wide sub-axis uses.
+bool hasSplitAxis(const AxisMap& axisMap) {
+  return llvm::any_of(
+      axisMap, [](const auto& entry) { return entry.second.size() > 1; });
+}
+
+struct MeshSubAxisConstraints {
+  // Referenced sub-axes per mesh symbol name (inlined MeshAttrs are skipped).
+  SmallDenseMap<StringRef, SmallVector<AxisRefAttr>> subAxesByMesh;
+  // Equivalence classes of mesh symbols with identical MeshAttrs that co-occur
+  // in a ManualComputationOp, mapped from mesh name to all members in its
+  // group.
+  SmallDenseMap<StringRef, SmallVector<StringRef>> manualComputationGroups;
+};
+
+// Collects all sub-axes referenced per mesh symbol across shardings,
+// `ManualComputationOp` manual axes, and `replica_groups` attributes, and
+// groups mesh symbols that share a `ManualComputationOp` with the same
+// `MeshAttr`. Inlined `MeshAttr` shardings are skipped because this pass only
+// rewrites symbol-referenced meshes.
+MeshSubAxisConstraints collectMeshSubAxisConstraints(
+    ModuleOp moduleOp,
+    const SmallDenseMap<StringRef, MeshAttr>& meshAttrsByName) {
+  MeshSubAxisConstraints constraints;
+  auto collectSubAxes = [&](StringRef meshName, ArrayRef<AxisRefAttr> axes) {
+    for (AxisRefAttr axis : axes) {
+      if (axis.getSubAxisInfo()) {
+        constraints.subAxesByMesh[meshName].push_back(axis);
+      }
+    }
+  };
+
+  // Union-find over mesh symbol names that co-occur on a ManualComputationOp
+  // with identical MeshAttrs so they stay on a common MeshAttr.
+  SmallDenseMap<StringRef, StringRef> parent;
+  auto findRoot = [&](StringRef name) -> StringRef {
+    StringRef root = name;
+    while (true) {
+      auto it = parent.find(root);
+      if (it == parent.end() || it->second == root) {
+        break;
+      }
+      root = it->second;
+    }
+    while (true) {
+      auto it = parent.find(name);
+      if (it == parent.end() || it->second == root) {
+        break;
+      }
+      StringRef next = it->second;
+      it->second = root;
+      name = next;
+    }
+    return root;
+  };
+  auto unionMeshes = [&](StringRef a, StringRef b) {
+    parent.try_emplace(a, a);
+    parent.try_emplace(b, b);
+    StringRef rootA = findRoot(a);
+    StringRef rootB = findRoot(b);
+    if (rootA != rootB) {
+      parent[rootB] = rootA;
+    }
+  };
+
+  MLIRContext* context = moduleOp.getContext();
+  sdy::walkShardings(
+      moduleOp,
+      [&](TensorShardingAttr sharding) {
+        if (mlir::isa<MeshAttr>(sharding.getMeshOrRef())) {
+          return;
+        }
+        StringRef meshName = sharding.getMeshName();
+        for (DimensionShardingAttr dimSharding : sharding.getDimShardings()) {
+          collectSubAxes(meshName, dimSharding.getAxes());
+        }
+        collectSubAxes(meshName, sharding.getReplicatedAxes());
+        collectSubAxes(meshName, sharding.getUnreducedAxes());
+      },
+      [&](Operation* op) {
+        if (auto manualComputation =
+                mlir::dyn_cast<sdy::ManualComputationOp>(op)) {
+          SmallDenseMap<MeshAttr, StringRef> firstMeshByAttr;
+          auto recordMeshSymbol = [&](StringRef meshName) {
+            MeshAttr meshAttr = meshAttrsByName.lookup(meshName);
+            if (!meshAttr || meshAttr.empty()) {
+              return;
+            }
+            auto [attrIt, inserted] =
+                firstMeshByAttr.try_emplace(meshAttr, meshName);
+            if (!inserted) {
+              unionMeshes(attrIt->second, meshName);
+            }
+          };
+
+          ArrayRef<AxisRefAttr> manualAxes = manualComputation.getManualAxes();
+          auto recordInOutSharding = [&](TensorShardingAttr sharding) {
+            if (mlir::isa<MeshAttr>(sharding.getMeshOrRef())) {
+              return;
+            }
+            StringRef meshName = sharding.getMeshName();
+            MeshAttr meshAttr = meshAttrsByName.lookup(meshName);
+            if (!meshAttr || meshAttr.empty()) {
+              return;
+            }
+            if (!manualAxes.empty()) {
+              collectSubAxes(meshName, manualAxes);
+            }
+            recordMeshSymbol(meshName);
+          };
+          for (TensorShardingAttr sharding :
+               manualComputation.getInShardings().getShardings()) {
+            recordInOutSharding(sharding);
+          }
+          for (TensorShardingAttr sharding :
+               manualComputation.getOutShardings().getShardings()) {
+            recordInOutSharding(sharding);
+          }
+          // Include mesh symbols referenced inside the body so body ops sharing
+          // the same MeshAttr stay aligned with the op's in/out meshes.
+          sdy::walkShardings(
+              manualComputation,
+              [&](TensorShardingAttr sharding) {
+                if (!mlir::isa<MeshAttr>(sharding.getMeshOrRef())) {
+                  recordMeshSymbol(sharding.getMeshName());
+                }
+              },
+              [&](Operation* bodyOp) {
+                if (auto rgv3 = bodyOp->getAttrOfType<
+                                mlir::stablehlo::ReplicaGroupMeshAxesAttr>(
+                        "replica_groups")) {
+                  StringRef meshName = getMeshName(rgv3);
+                  if (!meshName.empty()) {
+                    recordMeshSymbol(meshName);
+                  }
+                }
+              });
+          return;
+        }
+        if (auto rgv3 =
+                op->getAttrOfType<mlir::stablehlo::ReplicaGroupMeshAxesAttr>(
+                    "replica_groups")) {
+          StringRef meshName = getMeshName(rgv3);
+          if (meshName.empty()) {
+            return;
+          }
+          for (Attribute axis : rgv3.getAxes()) {
+            auto axisRef = mlir::cast<mlir::stablehlo::AxisRefAttr>(axis);
+            if (axisRef.getSubAxisInfo()) {
+              constraints.subAxesByMesh[meshName].push_back(
+                  toSdyAxisRefAttr(axisRef, context));
+            }
+          }
+        }
+      });
+
+  SmallDenseMap<StringRef, SmallVector<StringRef>> groupsByRoot;
+  for (const auto& [meshName, _] : parent) {
+    groupsByRoot[findRoot(meshName)].push_back(meshName);
+  }
+  for (const auto& [_, members] : groupsByRoot) {
+    for (StringRef member : members) {
+      constraints.manualComputationGroups[member] = members;
+    }
+  }
+  return constraints;
+}
+
+// Returns true if every sub-axis referenced on `meshName` (and on any mesh
+// grouped with `meshName` via a shared `ManualComputationOp`) can be
+// represented on `mainMesh` using `axisMap`.
+bool areSubAxesCompatible(StringRef meshName,
+                          const MeshSubAxisConstraints& constraints,
+                          MLIRContext* context, const MeshAttr& mainMesh,
+                          const AxisMap& axisMap) {
+  auto isMeshCompatible = [&](StringRef name) {
+    auto it = constraints.subAxesByMesh.find(name);
+    if (it == constraints.subAxesByMesh.end()) {
+      return true;
+    }
+    return llvm::all_of(it->second, [&](AxisRefAttr subAxis) {
+      return mapAxisRef(subAxis, context, mainMesh, axisMap,
+                        [](AxisRefAttr) {});
+    });
+  };
+  if (auto groupIt = constraints.manualComputationGroups.find(meshName);
+      groupIt != constraints.manualComputationGroups.end()) {
+    return llvm::all_of(groupIt->second, isMeshCompatible);
+  }
+  return isMeshCompatible(meshName);
+}
+
 // Builds a map of meshes to the main mesh that will be used (which has the
 // same total number of devices and device_ids), the final MeshAttr of that main
 // mesh (aligned to the canonical mesh for that total device count when
@@ -283,9 +517,11 @@ bool isBetterMainMesh(MeshOp candidate, MeshOp current) {
 // A main mesh whose axes are already canonical will not be saved as a key in
 // the map, since it won't need to be updated or replaced.
 MeshToAxisMap buildDuplicateMeshesToAxisMap(ModuleOp moduleOp) {
+  SmallDenseMap<StringRef, MeshAttr> meshAttrsByName;
   MeshIdentifierToMainMeshesMap meshIdentifierToMainMeshesMap;
   SmallDenseMap<int64_t, MeshOp, 4> totalDeviceCountToMainMeshMap;
   for (MeshOp meshOp : moduleOp.getOps<MeshOp>()) {
+    meshAttrsByName.try_emplace(meshOp.getSymName(), meshOp.getMesh());
     MeshDeviceIdentifier id{meshOp.getMesh()};
     if (auto [it, inserted] =
             meshIdentifierToMainMeshesMap.try_emplace(id, meshOp);
@@ -299,6 +535,16 @@ MeshToAxisMap buildDuplicateMeshesToAxisMap(ModuleOp moduleOp) {
     }
   }
 
+  // Lazily walk shardings only when a candidate mapping splits a target axis
+  // across multiple main axes.
+  std::optional<MeshSubAxisConstraints> constraints;
+  auto ensureConstraints = [&]() -> const MeshSubAxisConstraints& {
+    if (!constraints) {
+      constraints = collectMeshSubAxisConstraints(moduleOp, meshAttrsByName);
+    }
+    return *constraints;
+  };
+
   MLIRContext* context = moduleOp.getContext();
   MeshToAxisMap duplicateMeshesToAxisMap;
   for (auto [id, deviceMainMesh] : meshIdentifierToMainMeshesMap) {
@@ -309,11 +555,14 @@ MeshToAxisMap buildDuplicateMeshesToAxisMap(ModuleOp moduleOp) {
       continue;
     }
     AxisMap targetToMainAxisMap;
+    MeshAttr newMeshAttr =
+        MeshAttr::get(context, sizeMainMesh.getMesh().getAxes(),
+                      deviceMainMesh.getMesh().getDeviceIds());
     if (mapTargetAxesToMainAxes(deviceMainMesh, sizeMainMesh,
-                                targetToMainAxisMap, context)) {
-      MeshAttr newMeshAttr =
-          MeshAttr::get(context, sizeMainMesh.getMesh().getAxes(),
-                        deviceMainMesh.getMesh().getDeviceIds());
+                                targetToMainAxisMap, context) &&
+        (!hasSplitAxis(targetToMainAxisMap) ||
+         areSubAxesCompatible(deviceMainMesh.getSymName(), ensureConstraints(),
+                              context, newMeshAttr, targetToMainAxisMap))) {
       duplicateMeshesToAxisMap.try_emplace(
           deviceMainMesh.getSymName(),
           MainMeshInfo{deviceMainMesh.getSymName(), newMeshAttr,
@@ -341,7 +590,10 @@ MeshToAxisMap buildDuplicateMeshesToAxisMap(ModuleOp moduleOp) {
 
     AxisMap targetToMainAxisMap;
     if (mapTargetAxesToMainAxes(targetMesh, axisMainMesh, targetToMainAxisMap,
-                                context)) {
+                                context) &&
+        (!hasSplitAxis(targetToMainAxisMap) ||
+         areSubAxesCompatible(targetMesh.getSymName(), ensureConstraints(),
+                              context, mainMeshAttr, targetToMainAxisMap))) {
       duplicateMeshesToAxisMap.try_emplace(
           targetMesh.getSymName(),
           MainMeshInfo{deviceMainMesh.getSymName(), mainMeshAttr,
@@ -443,13 +695,7 @@ Attribute rewriteReplicaGroupsAttr(
   if (!rgv3) {
     return attr;
   }
-  Attribute meshAttr = rgv3.getMesh();
-  StringRef oldMeshName;
-  if (auto symbolRef = mlir::dyn_cast<mlir::FlatSymbolRefAttr>(meshAttr)) {
-    oldMeshName = symbolRef.getValue();
-  } else if (auto stringAttr = mlir::dyn_cast<mlir::StringAttr>(meshAttr)) {
-    oldMeshName = stringAttr.getValue();
-  }
+  StringRef oldMeshName = getMeshName(rgv3);
   if (oldMeshName.empty()) {
     return attr;
   }
@@ -463,14 +709,8 @@ Attribute rewriteReplicaGroupsAttr(
   AxisRefVector newSdyAxes;
   newSdyAxes.reserve(rgv3.getAxes().size());
   for (Attribute axis : rgv3.getAxes()) {
-    auto axisRef = mlir::cast<mlir::stablehlo::AxisRefAttr>(axis);
-    SubAxisInfoAttr sdySubAxisInfo;
-    if (auto subAxisInfo = axisRef.getSubAxisInfo()) {
-      sdySubAxisInfo = SubAxisInfoAttr::get(context, subAxisInfo.getPreSize(),
-                                            subAxisInfo.getSize());
-    }
-    auto oldSdyAxisRef =
-        AxisRefAttr::get(context, axisRef.getName(), sdySubAxisInfo);
+    AxisRefAttr oldSdyAxisRef = toSdyAxisRefAttr(
+        mlir::cast<mlir::stablehlo::AxisRefAttr>(axis), context);
     addOrMergeNewAxisRefAttr(oldSdyAxisRef, newSdyAxes, context, mainMesh,
                              axisMap);
   }
