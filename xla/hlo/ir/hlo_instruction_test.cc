@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/comparison_util.h"
 #include "xla/frontend_attributes.h"
@@ -1249,6 +1250,152 @@ ENTRY main {
   //    `small` with `small_done` and not get diverted into `w` along `{0, 0}`.
   EXPECT_EQ(small->async_chain_done(), small_done);
   EXPECT_EQ(small_done->async_chain_start(), small);
+}
+
+TEST_F(HloInstructionTest, AsyncChainStartMemoizesDeepWhileDiamond) {
+  // Each while loop branches to its operand twice during backward traversal:
+  // once through `body` root -> parameter -> while operand, and once directly
+  // through the while operand. Chaining `kDepth` loops without permanent
+  // `(instruction, ShapeIndex)` memoization explores 2^kDepth paths before
+  // reaching `start` on operand 0 of the rebuilt context tuple `ctx`.
+  constexpr int kDepth = 45;
+  std::string hlo = R"(
+HloModule test
+
+async_comp {
+  p0 = f32[] parameter(0)
+  ROOT r = f32[] copy(p0)
+}
+
+cond {
+  p = (s32[], f32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  n = s32[] constant(4)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+)";
+  for (int i = 0; i < kDepth; ++i) {
+    absl::StrAppend(&hlo, "\nbody_", i, R"( {
+  p = (s32[], f32[]) parameter(0)
+  idx = s32[] get-tuple-element(p), index=0
+  val = f32[] get-tuple-element(p), index=1
+  ROOT r = (s32[], f32[]) tuple(idx, val)
+}
+)");
+  }
+  absl::StrAppend(&hlo, R"(
+ENTRY main {
+  p0 = f32[] parameter(0)
+  zero = s32[] constant(0)
+  start = ((f32[]), f32[], s32[]) async-start(p0), calls=async_comp
+  start_ops = (f32[]) get-tuple-element(start), index=0
+  w_init = (s32[], f32[]) tuple(zero, p0)
+)");
+  for (int i = 0; i < kDepth; ++i) {
+    const std::string prev = (i == 0) ? "w_init" : absl::StrCat("w_", i - 1);
+    absl::StrAppend(&hlo, "  w_", i, " = (s32[], f32[]) while(", prev,
+                    "), condition=cond, body=body_", i, "\n");
+  }
+  absl::StrAppend(&hlo, "  dead_val = f32[] get-tuple-element(w_", kDepth - 1,
+                  R"(), index=1
+  ctx = ((f32[]), f32[], s32[]) tuple(start_ops, dead_val, zero)
+  done = f32[] async-done(ctx)
+  ROOT r = f32[] copy(done)
+}
+)");
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+  auto* start =
+      Cast<HloAsyncInstruction>(FindInstruction(module.get(), "start"));
+  auto* done = Cast<HloAsyncInstruction>(FindInstruction(module.get(), "done"));
+  EXPECT_EQ(done->async_chain_start(), start);
+  EXPECT_EQ(start->async_chain_done(), done);
+}
+
+TEST_F(HloInstructionTest, AsyncChainStartThroughLoopCarriedSlotShift) {
+  // The while body shifts async context slot {1} into slot {0} each iteration.
+  // Backward traversal from `done` visits `(p, {0})`, misses on `dummy` in
+  // `init{0}`, follows the body root backedge to `slot1`, and must re-enter
+  // `p` at `{1}` to resolve `init_start`.
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+async_comp {
+  p0 = f32[2,4] parameter(0)
+  ROOT r = f32[2,4] copy(p0)
+}
+
+body {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  slot0 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=0
+  slot1 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=1
+  i = s32[] get-tuple-element(p), index=2
+  done = f32[2,4] async-done(slot0)
+  next_start = ((f32[2,4]), f32[2,4], s32[]) async-start(done), calls=async_comp
+  one = s32[] constant(1)
+  next_i = s32[] add(i, one)
+  ROOT t = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(slot1, next_start, next_i)
+}
+
+cond {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=2
+  n = s32[] constant(4)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+ENTRY main {
+  buf = f32[2,4] parameter(0)
+  dummy = ((f32[2,4]), f32[2,4], s32[]) parameter(1)
+  zero = s32[] constant(0)
+  init_start = ((f32[2,4]), f32[2,4], s32[]) async-start(buf), calls=async_comp
+  init = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(dummy, init_start, zero)
+  w = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) while(init), condition=cond, body=body
+  epi_slot1 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(w), index=1
+  ROOT epi_done = f32[2,4] async-done(epi_slot1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* init_start =
+      Cast<HloAsyncInstruction>(FindInstruction(module.get(), "init_start"));
+  auto* next_start =
+      Cast<HloAsyncInstruction>(FindInstruction(module.get(), "next_start"));
+  auto* done = Cast<HloAsyncInstruction>(FindInstruction(module.get(), "done"));
+  auto* epi_done =
+      Cast<HloAsyncInstruction>(FindInstruction(module.get(), "epi_done"));
+  EXPECT_EQ(done->async_chain_start(), init_start);
+  EXPECT_EQ(epi_done->async_chain_start(), next_start);
+}
+
+TEST_F(HloInstructionTest, AsyncChainStartTerminatesOnMalformedCyclicWhile) {
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+body {
+  p = ((f32[])) parameter(0)
+  g = (f32[]) get-tuple-element(p), index=0
+  done = f32[] call-done(g)
+  ROOT r = (f32[]) get-tuple-element(p), index=0
+}
+
+cond {
+  p = ((f32[])) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+
+ENTRY main {
+  init = ((f32[])) parameter(0)
+  ROOT w = ((f32[])) while(init), condition=cond, body=body
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHlo));
+  auto* done = Cast<HloAsyncInstruction>(FindInstruction(module.get(), "done"));
+  EXPECT_EQ(done->async_chain_start(), nullptr);
 }
 
 TEST_F(HloInstructionTest, AsyncPredicates) {
