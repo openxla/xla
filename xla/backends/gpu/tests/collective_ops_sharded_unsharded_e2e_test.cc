@@ -250,8 +250,17 @@ class CollectiveOpsTestE2EShardedUnsharded : public CollectiveOpsE2ETestBase {
   }
 };
 
-TEST_F(CollectiveOpsTestE2EShardedUnsharded, ShardedWeightGradient) {
+class ShardedWeightGradientExecutionTest : public CollectiveOpsE2ETestBase {
+ protected:
+  // The baseline needs space for the 288 MiB gradient and its 144 MiB shard.
+  ShardedWeightGradientExecutionTest()
+      : CollectiveOpsE2ETestBase(/*memory_size=*/512 * kMB,
+                                 /*collectives_memory_size=*/0) {}
+};
+
+TEST_F(ShardedWeightGradientExecutionTest, BothScatterAxes) {
   if (device_count() < 2) GTEST_SKIP() << "Test requires two GPUs";
+  // Use a bandwidth-sized gradient and copy a sample of each shard to the host.
   constexpr absl::string_view hlo = R"(
 HloModule gradients, num_partitions=2
 
@@ -261,10 +270,11 @@ sum {
   ROOT c = bf16[] add(a, b)
 }
 ENTRY main {
-  x = bf16[2,2,8] parameter(0)
-  g = bf16[2,2,8] parameter(1)
-  product = bf16[2,8,8] dot(x, g), lhs_batch_dims={0}, rhs_batch_dims={0}, lhs_contracting_dims={1}, rhs_contracting_dims={1}
-  ROOT shard = bf16[$0] reduce-scatter(product), dimensions={$1}, replica_groups={{0,1}}, channel_id=1, use_global_device_ids=true, to_apply=sum
+  x = bf16[9,2,4096] parameter(0)
+  g = bf16[9,2,4096] parameter(1)
+  product = bf16[9,4096,4096] dot(x, g), lhs_batch_dims={0}, rhs_batch_dims={0}, lhs_contracting_dims={1}, rhs_contracting_dims={1}
+  shard = bf16[$0] reduce-scatter(product), dimensions={$1}, replica_groups={{0,1}}, channel_id=1, use_global_device_ids=true, to_apply=sum
+  ROOT sample = bf16[9,4,4] slice(shard), slice={[0:9], [0:1537:512], [0:1537:512]}
 })";
 
   // Rank- and feature-dependent integers keep both accumulation orders exact
@@ -274,10 +284,10 @@ ENTRY main {
   for (int rank = 0; rank < 2; ++rank) {
     for (int operand = 0; operand < 2; ++operand) {
       Literal input =
-          Literal::CreateFromShape(ShapeUtil::MakeShape(BF16, {2, 2, 8}));
-      for (int e = 0; e < 2; ++e) {
+          Literal::CreateFromShape(ShapeUtil::MakeShape(BF16, {9, 2, 4096}));
+      for (int e = 0; e < 9; ++e) {
         for (int t = 0; t < 2; ++t) {
-          for (int f = 0; f < 8; ++f) {
+          for (int f = 0; f < 4096; ++f) {
             int value =
                 (11 * rank + 3 * e + 5 * t + f * (1 + rank + operand)) % 7 - 3;
             input.Set<bfloat16>({e, t, f}, bfloat16(value));
@@ -294,7 +304,7 @@ ENTRY main {
   for (int axis : {1, 2}) {
     SCOPED_TRACE(axis);
     std::string text =
-        absl::Substitute(hlo, axis == 1 ? "2,4,8" : "2,8,4", axis);
+        absl::Substitute(hlo, axis == 1 ? "9,2048,4096" : "9,4096,2048", axis);
     ASSERT_OK_AND_ASSIGN(auto original,
                          ParseAndReturnVerifiedModule(text, config));
     ASSERT_OK_AND_ASSIGN(auto rewritten,

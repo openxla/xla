@@ -75,7 +75,7 @@ Hlo* Reshape(Hlo* input, std::initializer_list<int64_t> dims) {
 
 bool Eligible(const HloReduceScatterInstruction* rs,
               const HloDotInstruction* dot, int64_t partitions) {
-  if (!dot || partitions < 2 || rs->operand_count() != 1 ||
+  if (!dot || rs->operand_count() != 1 ||
       rs->shape().dimensions().size() != 3 ||
       rs->shape().element_type() != BF16 || rs->scatter_dimension() < 1 ||
       rs->scatter_dimension() > 2 || !rs->use_global_device_ids() ||
@@ -100,14 +100,37 @@ bool Eligible(const HloReduceScatterInstruction* rs,
   }
   return true;
 }
+
+// Model logical bytes sent per partition. A reduce-scatter sends one output
+// shard to each peer. In the rewrite each peer receives one slice of the split
+// operand and a full copy of the other operand. Charge both collectives even
+// if another gradient might reuse an exchange.
+bool IsProfitable(const HloDotInstruction& dot, int split, int64_t group_size) {
+  const double scatter_elements_per_peer =
+      ShapeUtil::ElementsIn(dot.shape()) / group_size;
+  const double split_elements_per_peer =
+      ShapeUtil::ElementsIn(dot.operand(split)->shape()) / group_size;
+  const double exchange_elements_per_peer =
+      split_elements_per_peer +
+      ShapeUtil::ElementsIn(dot.operand(1 - split)->shape());
+  const double bytes_saved =
+      (scatter_elements_per_peer - exchange_elements_per_peer) *
+      (group_size - 1) * ShapeUtil::ByteSizeOfPrimitiveType(BF16);
+  // Leave headroom for the second collective launch and operand repacking.
+  constexpr int64_t kMinBytesSavedPerPartition = 128 * 1024 * 1024;
+  constexpr double kMinFractionSaved = 0.125;
+  return bytes_saved >= kMinBytesSavedPerPartition &&
+         exchange_elements_per_peer <=
+             scatter_elements_per_peer * (1 - kMinFractionSaved);
+}
 }  // namespace
 
 absl::StatusOr<bool> ShardedWeightGradient::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   const int64_t groupsize = module->config().num_partitions();
-  if (module->config().replica_count() != 1) return false;
-  int64_t next_channel = hlo_query::NextChannelId(*module);
+  if (groupsize < 2 || module->config().replica_count() != 1) return false;
+  int64_t next_channel = 0;
   bool changed = false;
   for (auto* comp : module->MakeNonfusionComputations(execution_threads)) {
     // The pass only accepts the full, ordered partition group. Share exchanges
@@ -125,15 +148,15 @@ absl::StatusOr<bool> ShardedWeightGradient::RunImpl(
       const auto& shape = dot->shape();
       const int64_t e = shape.dimensions(0);
       const int64_t f[] = {shape.dimensions(1), shape.dimensions(2)};
-      if (f[split] % groupsize != 0) continue;
+      if (e == 1 || f[split] % groupsize != 0 ||
+          !IsProfitable(*dot, split, groupsize)) {
+        continue;
+      }
       const int64_t tokens =
           ShapeUtil::ElementsIn(dot->operand(0)->shape()) / e / f[0];
-      // Compare per-rank bytes sent: weight reduce-scatter vs activation
-      // all-to-all and all-gather. The common BF16 and ring factors cancel.
-      if (static_cast<double>(tokens) *
-              (f[split] + static_cast<double>(groupsize) * f[1 - split]) >=
-          static_cast<double>(f[0]) * f[1])
-        continue;
+      // Avoid scanning the module for channel IDs when every candidate is
+      // skipped.
+      if (!changed) next_channel = hlo_query::NextChannelId(*module);
       Hlo* operands[2];
       for (int i = 0; i < 2; ++i) {
         Hlo* input = dot->mutable_operand(i);
