@@ -24,6 +24,14 @@ limitations under the License.
 #include <cmath>
 #include <cstdint>  // IWYU pragma: keep
 #include <cstring>
+#include <limits>
+#include <type_traits>
+
+#if (defined(__SSE__) || defined(_M_X64) ||       \
+     (defined(_M_IX86_FP) && _M_IX86_FP >= 1)) && \
+    !defined(_M_ARM64EC)
+#include <xmmintrin.h>
+#endif
 
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
@@ -91,10 +99,59 @@ void sincosf(float x, float* sinv, float* cosv) {
 
 #endif  // _MSC_VER
 
+bool DenormalsAreZeroEnabled() {
+#if (defined(__SSE__) || defined(_M_X64) ||       \
+     (defined(_M_IX86_FP) && _M_IX86_FP >= 1)) && \
+    !defined(_M_ARM64EC)
+  constexpr unsigned int kMxcsrDazBit = 0x0040u;
+  return (_mm_getcsr() & kMxcsrDazBit) != 0;
+#elif defined(__aarch64__)
+  uint64_t fpcr = 0;
+  __asm__ __volatile__("mrs %[fpcr], fpcr" : [fpcr] "=r"(fpcr));
+  return (fpcr & (uint64_t{1} << 24)) != 0;
+#elif defined(__arm__) && defined(__ARM_FP) && (__ARM_FP > 0) && \
+    (!defined(__thumb__) || defined(__thumb2__))
+  uint32_t fpscr = 0;
+  __asm__ __volatile__("vmrs %[fpscr], fpscr" : [fpscr] "=r"(fpscr));
+  return (fpscr & (uint32_t{1} << 24)) != 0;
+#else
+  return false;
+#endif
+}
+
+// Flushes nonzero subnormals to signed zero when hardware DAZ is active so
+// libm functions that inspect raw exponent bits and rescale via floating-point
+// multiplies behave consistently with DAZ, while preserving subnormals when DAZ
+// is disabled (e.g. xla_cpu_ftz=false).
+template <typename Float>
+Float FlushSubnormalIfDaz(Float value) {
+  static_assert(std::is_same_v<Float, float> || std::is_same_v<Float, double>);
+  static_assert(std::numeric_limits<Float>::is_iec559 &&
+                (sizeof(Float) == 4 || sizeof(Float) == 8));
+  using Bits = std::conditional_t<sizeof(Float) == 4, uint32_t, uint64_t>;
+  constexpr Bits kSignMask = Bits{1} << (sizeof(Float) * 8 - 1);
+  constexpr Bits kMagnitudeMask = static_cast<Bits>(~kSignMask);
+  constexpr Bits kMinNormalBits = Bits{1}
+                                  << (std::numeric_limits<Float>::digits - 1);
+  Bits bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  const Bits magnitude = bits & kMagnitudeMask;
+  if (magnitude != 0 && magnitude < kMinNormalBits &&
+      DenormalsAreZeroEnabled()) {
+    const Bits signed_zero = bits & kSignMask;
+    std::memcpy(&value, &signed_zero, sizeof(value));
+  }
+  return value;
+}
+
 template <typename R, typename... Args>
 void* SymbolAddress(R (*func)(Args...)) {
   return reinterpret_cast<void*>(func);
 }
+
+template <typename Exp>
+Exp SecondArgType(float (*)(float, Exp));
+using ScalblnExp = decltype(SecondArgType(scalblnf));
 
 // Register both the f32 (float) and f64 (double) versions of a libm symbol.
 // Unfortunately the double versions are overloaded on some systems, e.g.
@@ -103,6 +160,31 @@ void* SymbolAddress(R (*func)(Args...)) {
 #define REGISTER_LIBM_SYMBOL(name, double_sig)  \
   registry[#name "f"] = SymbolAddress(name##f); \
   registry[#name] = SymbolAddress(static_cast<double_sig>(name));
+
+#define REGISTER_DAZ_SAFE_UNARY_LIBM_SYMBOL(name)                         \
+  registry[#name "f"] = SymbolAddress(                                    \
+      +[](float x) -> float { return name##f(FlushSubnormalIfDaz(x)); }); \
+  registry[#name] = SymbolAddress(+[](double x) -> double {               \
+    return static_cast<double (*)(double)>(name)(FlushSubnormalIfDaz(x)); \
+  });
+
+#define REGISTER_DAZ_SAFE_BINARY_LIBM_SYMBOL(name)                     \
+  registry[#name "f"] = SymbolAddress(+[](float x, float y) -> float { \
+    return name##f(FlushSubnormalIfDaz(x), FlushSubnormalIfDaz(y));    \
+  });                                                                  \
+  registry[#name] = SymbolAddress(+[](double x, double y) -> double {  \
+    return static_cast<double (*)(double, double)>(name)(              \
+        FlushSubnormalIfDaz(x), FlushSubnormalIfDaz(y));               \
+  });
+
+#define REGISTER_DAZ_SAFE_SCALE_LIBM_SYMBOL(name, exp_type)               \
+  registry[#name "f"] = SymbolAddress(+[](float x, exp_type n) -> float { \
+    return name##f(FlushSubnormalIfDaz(x), n);                            \
+  });                                                                     \
+  registry[#name] = SymbolAddress(+[](double x, exp_type n) -> double {   \
+    return static_cast<double (*)(double, exp_type)>(name)(               \
+        FlushSubnormalIfDaz(x), n);                                       \
+  });
 
 Registry CreateRegistry() {
   Registry registry;
@@ -131,13 +213,13 @@ Registry CreateRegistry() {
   REGISTER_LIBM_SYMBOL(acos, double (*)(double));
   REGISTER_LIBM_SYMBOL(acosh, double (*)(double));
   REGISTER_LIBM_SYMBOL(asin, double (*)(double));
-  REGISTER_LIBM_SYMBOL(asinh, double (*)(double));
-  REGISTER_LIBM_SYMBOL(atan, double (*)(double));
+  REGISTER_DAZ_SAFE_UNARY_LIBM_SYMBOL(asinh);
+  REGISTER_DAZ_SAFE_UNARY_LIBM_SYMBOL(atan);
   registry["atan2f"] = SymbolAddress(BuiltinAtan2f);
   registry["atan2"] = SymbolAddress(BuiltinAtan2);
   REGISTER_LIBM_SYMBOL(atanh, double (*)(double));
-  REGISTER_LIBM_SYMBOL(cbrt, double (*)(double));
-  REGISTER_LIBM_SYMBOL(ceil, double (*)(double));
+  REGISTER_DAZ_SAFE_UNARY_LIBM_SYMBOL(cbrt);
+  REGISTER_DAZ_SAFE_UNARY_LIBM_SYMBOL(ceil);
   REGISTER_LIBM_SYMBOL(copysign, double (*)(double, double));
   REGISTER_LIBM_SYMBOL(cos, double (*)(double));
   REGISTER_LIBM_SYMBOL(cosh, double (*)(double));
@@ -145,26 +227,36 @@ Registry CreateRegistry() {
   REGISTER_LIBM_SYMBOL(erfc, double (*)(double));
   REGISTER_LIBM_SYMBOL(exp, double (*)(double));
   REGISTER_LIBM_SYMBOL(exp2, double (*)(double));
-  REGISTER_LIBM_SYMBOL(expm1, double (*)(double));
+  REGISTER_DAZ_SAFE_UNARY_LIBM_SYMBOL(expm1);
   REGISTER_LIBM_SYMBOL(fabs, double (*)(double));
   REGISTER_LIBM_SYMBOL(fdim, double (*)(double, double));
-  REGISTER_LIBM_SYMBOL(floor, double (*)(double));
+  REGISTER_DAZ_SAFE_UNARY_LIBM_SYMBOL(floor);
   REGISTER_LIBM_SYMBOL(fma, double (*)(double, double, double));
   REGISTER_LIBM_SYMBOL(fmax, double (*)(double, double));
   REGISTER_LIBM_SYMBOL(fmin, double (*)(double, double));
   REGISTER_LIBM_SYMBOL(fmod, double (*)(double, double));
-  REGISTER_LIBM_SYMBOL(frexp, double (*)(double, int*));
+  registry["frexpf"] = SymbolAddress(+[](float x, int* exp) -> float {
+    return frexpf(FlushSubnormalIfDaz(x), exp);
+  });
+  registry["frexp"] = SymbolAddress(+[](double x, int* exp) -> double {
+    return static_cast<double (*)(double, int*)>(frexp)(FlushSubnormalIfDaz(x),
+                                                        exp);
+  });
   REGISTER_LIBM_SYMBOL(hypot, double (*)(double, double));
-  REGISTER_LIBM_SYMBOL(ilogb, int (*)(double));
-  REGISTER_LIBM_SYMBOL(ldexp, double (*)(double, int));
-  REGISTER_LIBM_SYMBOL(lgamma, double (*)(double));
+  registry["ilogbf"] = SymbolAddress(
+      +[](float x) -> int { return ilogbf(FlushSubnormalIfDaz(x)); });
+  registry["ilogb"] = SymbolAddress(+[](double x) -> int {
+    return static_cast<int (*)(double)>(ilogb)(FlushSubnormalIfDaz(x));
+  });
+  REGISTER_DAZ_SAFE_SCALE_LIBM_SYMBOL(ldexp, int);
+  REGISTER_DAZ_SAFE_UNARY_LIBM_SYMBOL(lgamma);
   REGISTER_LIBM_SYMBOL(llrint, long long (*)(double));   // NOLINT
   REGISTER_LIBM_SYMBOL(llround, long long (*)(double));  // NOLINT
-  REGISTER_LIBM_SYMBOL(log, double (*)(double));
-  REGISTER_LIBM_SYMBOL(log10, double (*)(double));
+  REGISTER_DAZ_SAFE_UNARY_LIBM_SYMBOL(log);
+  REGISTER_DAZ_SAFE_UNARY_LIBM_SYMBOL(log10);
   REGISTER_LIBM_SYMBOL(log1p, double (*)(double));
-  REGISTER_LIBM_SYMBOL(log2, double (*)(double));
-  REGISTER_LIBM_SYMBOL(logb, double (*)(double));
+  REGISTER_DAZ_SAFE_UNARY_LIBM_SYMBOL(log2);
+  REGISTER_DAZ_SAFE_UNARY_LIBM_SYMBOL(logb);
   REGISTER_LIBM_SYMBOL(lrint, long (*)(double));   // NOLINT
   REGISTER_LIBM_SYMBOL(lround, long (*)(double));  // NOLINT
   REGISTER_LIBM_SYMBOL(modf, double (*)(double, double*));
@@ -172,18 +264,25 @@ Registry CreateRegistry() {
   REGISTER_LIBM_SYMBOL(nearbyint, double (*)(double));
   REGISTER_LIBM_SYMBOL(nextafter, double (*)(double, double));
   REGISTER_LIBM_SYMBOL(nexttoward, double (*)(double, long double));
-  REGISTER_LIBM_SYMBOL(pow, double (*)(double, double));
-  REGISTER_LIBM_SYMBOL(remainder, double (*)(double, double));
-  REGISTER_LIBM_SYMBOL(remquo, double (*)(double, double, int*));
+  REGISTER_DAZ_SAFE_BINARY_LIBM_SYMBOL(pow);
+  REGISTER_DAZ_SAFE_BINARY_LIBM_SYMBOL(remainder);
+  registry["remquof"] = SymbolAddress(+[](float x, float y, int* quo) -> float {
+    return remquof(FlushSubnormalIfDaz(x), FlushSubnormalIfDaz(y), quo);
+  });
+  registry["remquo"] =
+      SymbolAddress(+[](double x, double y, int* quo) -> double {
+        return static_cast<double (*)(double, double, int*)>(remquo)(
+            FlushSubnormalIfDaz(x), FlushSubnormalIfDaz(y), quo);
+      });
   REGISTER_LIBM_SYMBOL(rint, double (*)(double));
   REGISTER_LIBM_SYMBOL(round, double (*)(double));
-  REGISTER_LIBM_SYMBOL(scalbln, double (*)(double, long));  // NOLINT
-  REGISTER_LIBM_SYMBOL(scalbn, double (*)(double, int));
+  REGISTER_DAZ_SAFE_SCALE_LIBM_SYMBOL(scalbln, ScalblnExp);
+  REGISTER_DAZ_SAFE_SCALE_LIBM_SYMBOL(scalbn, int);
   REGISTER_LIBM_SYMBOL(sin, double (*)(double));
   REGISTER_LIBM_SYMBOL(sinh, double (*)(double));
   REGISTER_LIBM_SYMBOL(sqrt, double (*)(double));
   REGISTER_LIBM_SYMBOL(tan, double (*)(double));
-  REGISTER_LIBM_SYMBOL(tanh, double (*)(double));
+  REGISTER_DAZ_SAFE_UNARY_LIBM_SYMBOL(tanh);
   REGISTER_LIBM_SYMBOL(tgamma, double (*)(double));
   REGISTER_LIBM_SYMBOL(trunc, double (*)(double));
 
@@ -195,6 +294,9 @@ Registry CreateRegistry() {
   REGISTER_LIBM_SYMBOL(sincos, void (*)(double, double*, double*));
 #endif
 
+#undef REGISTER_DAZ_SAFE_SCALE_LIBM_SYMBOL
+#undef REGISTER_DAZ_SAFE_BINARY_LIBM_SYMBOL
+#undef REGISTER_DAZ_SAFE_UNARY_LIBM_SYMBOL
 #undef REGISTER_LIBM_SYMBOL
 
 #if defined(__APPLE__) || defined(__s390x__)
