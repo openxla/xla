@@ -121,6 +121,72 @@ TEST_F(ConditionalSimplifierTest, BranchGetsInlined) {
                  op::Add(op::Parameter(0), op::Constant())));
 }
 
+TEST_F(ConditionalSimplifierTest,
+       DoesNotReplaceExpensiveElementwiseBranchesWithSelect) {
+  const absl::string_view hlo_string = R"(
+HloModule DoesNotReplaceExpensiveElementwiseBranchesWithSelect
+
+true_computation {
+  true_param = f32[8] parameter(0)
+  ROOT exp = f32[8] exponential(true_param)
+}
+
+false_computation {
+  false_param = f32[8] parameter(0)
+  ROOT neg = f32[8] negate(false_param)
+}
+
+ENTRY entry {
+  predicate = pred[] parameter(0)
+  true_operand = f32[8] parameter(1)
+  false_operand = f32[8] parameter(2)
+  ROOT conditional = f32[8] conditional(predicate, true_operand, false_operand),
+      true_computation=true_computation, false_computation=false_computation
+}
+)";
+
+  TF_ASSERT_OK_AND_ASSIGN(auto module,
+                          ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_FALSE(
+      ConditionalSimplifier(/*keep_expensive_elementwise_conditionals=*/true)
+          .Run(module.get())
+          .value());
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kConditional);
+}
+
+TEST_F(ConditionalSimplifierTest,
+       ReplacesExpensiveElementwiseBranchesWhenFlagIsFalse) {
+  const absl::string_view hlo_string = R"(
+HloModule ReplacesExpensiveElementwiseBranchesWhenFlagIsFalse
+
+true_computation {
+  true_param = f32[8] parameter(0)
+  ROOT exp = f32[8] exponential(true_param)
+}
+
+false_computation {
+  false_param = f32[8] parameter(0)
+  ROOT neg = f32[8] negate(false_param)
+}
+
+ENTRY entry {
+  predicate = pred[] parameter(0)
+  true_operand = f32[8] parameter(1)
+  false_operand = f32[8] parameter(2)
+  ROOT conditional = f32[8] conditional(predicate, true_operand, false_operand),
+      true_computation=true_computation, false_computation=false_computation
+}
+)";
+
+  TF_ASSERT_OK_AND_ASSIGN(auto module,
+                          ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_TRUE(
+      ConditionalSimplifier().Run(module.get()).value());
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kSelect);
+}
+
 TEST_F(ConditionalSimplifierTest, RespectsUninlineableAttribute) {
   absl::string_view hlo_string = R"(
 HloModule RespectsUninlineableAttribute
