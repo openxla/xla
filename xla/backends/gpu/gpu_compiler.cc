@@ -1022,7 +1022,8 @@ absl::Status RunOptimizationPasses(
     reshape_mover_options.reshape_of_1d_broadcast_is_cheap = true;
     pipeline.AddPass<ReshapeMover>(reshape_mover_options);
     pipeline.AddPass<HloConstantFolding>();
-    pipeline.AddPass<ConditionalSimplifier>();
+    pipeline.AddPass<ConditionalSimplifier>(
+        /*keep_expensive_elementwise_conditionals=*/false);
     pipeline.AddPass<GpuTransposeFolding>(gpu_version,
                                           /*fold_into_convolutions=*/true);
     pipeline.AddPass<HloCSE>(/*is_layout_sensitive=*/false);
