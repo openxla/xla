@@ -15,7 +15,7 @@
 
 # Tensorflow default + linux implementations of tensorflow/core/platform libraries.
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
-load("@local_config_rocm//rocm:build_defs.bzl", "if_rocm_is_configured")
+load("@local_config_rocm//rocm:build_defs.bzl", "if_rocm_is_configured", "rocm_toolkit_path_defines")
 load("//xla/backends/gpu/tests:helper.bzl", "get_canonical_repo_name")
 load(
     "//xla/tsl:tsl.bzl",
@@ -427,10 +427,12 @@ cc_library(
         "nobuilder",
         "rocm-only",
     ],
+    # The toolkit path is passed as a local define, not via rocm_config.h, so
+    # that the absolute path stays out of the cache keys of other targets.
+    local_defines = rocm_toolkit_path_defines(),
     deps = [
         "//xla/tsl/platform:logging",
         "//xla/tsl/platform:types",
-        "@local_config_rocm//rocm:rocm_config",
         "@tsl//tsl/platform:path",
     ],
 )
