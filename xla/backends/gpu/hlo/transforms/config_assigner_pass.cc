@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/config_assigner_pass.h"
 
-#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -35,18 +34,18 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/backends/autotuner/autotune_cache_store.h"
-#include "xla/backends/autotuner/autotuner.h"
-#include "xla/backends/autotuner/autotuner_cache_interface.h"
-#include "xla/backends/autotuner/codegen_backend.h"
-#include "xla/backends/autotuner/codegen_orchestrator.h"
-#include "xla/backends/autotuner/config_assigner.h"
-#include "xla/backends/autotuner/directory_store.h"
-#include "xla/backends/autotuner/hlo_extractor.h"
-#include "xla/backends/autotuner/in_memory_store.h"
-#include "xla/backends/autotuner/profiler.h"
-#include "xla/backends/autotuner/tiered_cache.h"
+#include "xla/backends/core/autotuner/autotune_cache_store.h"
+#include "xla/backends/core/autotuner/autotuner.h"
+#include "xla/backends/core/autotuner/autotuner_cache_interface.h"
 #include "xla/backends/core/autotuner/backends.pb.h"
+#include "xla/backends/core/autotuner/codegen_backend.h"
+#include "xla/backends/core/autotuner/codegen_orchestrator.h"
+#include "xla/backends/core/autotuner/config_assigner.h"
+#include "xla/backends/core/autotuner/directory_store.h"
+#include "xla/backends/core/autotuner/hlo_extractor.h"
+#include "xla/backends/core/autotuner/in_memory_store.h"
+#include "xla/backends/core/autotuner/profiler.h"
+#include "xla/backends/core/autotuner/tiered_cache.h"
 #include "xla/backends/gpu/autotuner/factory.h"
 #include "xla/backends/gpu/autotuner/gpu_default_backend_policy.h"
 #include "xla/backends/gpu/autotuner/gpu_profiler.h"
@@ -541,13 +540,9 @@ std::vector<autotuner::Backend> GetEnabledBackendTypes(
         autotuner::Backend::BLOCK_LEVEL_EMITTER);
   }
 
-  autotune_backends.erase(
-      std::remove_if(autotune_backends.begin(), autotune_backends.end(),
-                     [&](autotuner::Backend backend) {
-                       return absl::c_linear_search(disabled_autotune_backends,
-                                                    backend);
-                     }),
-      autotune_backends.end());
+  std::erase_if(autotune_backends, [&](autotuner::Backend backend) {
+    return absl::c_linear_search(disabled_autotune_backends, backend);
+  });
   return autotune_backends;
 }
 

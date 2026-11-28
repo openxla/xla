@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -40,6 +41,7 @@ limitations under the License.
 #include "xla/backends/gpu/cost_model/gpu_performance_model_base.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_pipeline.h"
+#include "xla/backends/gpu/hlo/transforms/fusion/fusion_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/reduction_dimension_grouper.h"
 #include "xla/backends/gpu/hlo/transforms/reduction_splitter.h"
 #include "xla/backends/gpu/hlo/transforms/tree_reduction_rewriter.h"
@@ -86,6 +88,13 @@ inline bool HasOneUse(const HloInstruction* instr) {
   return instr->user_count() == 1;
 }
 
+// A scalar constant is a splat without a broadcast. It appears where the other
+// operand is a scalar too.
+bool IsSplat(const HloInstruction& instr) {
+  return hlo_query::IsScalarConstant(&instr) ||
+         IsBroadcastOfScalarConstant(instr) || IsBroadcastOfParameter(instr);
+}
+
 // Chooses which operand to use for fusion processing. Taking in a unary or
 // binary instruction, returns the first non-splat operand. If none is
 // present, returns any operand.
@@ -93,9 +102,7 @@ HloInstruction* ChooseOperandForFusionProcessing(HloInstruction* instr) {
   CHECK_GT(instr->operand_count(), 0);
   CHECK_LE(instr->operand_count(), 2);
 
-  if (instr->operand_count() > 1 &&
-      (IsBroadcastOfScalarConstant(*instr->operand(0)) ||
-       IsBroadcastOfParameter(*instr->operand(0)))) {
+  if (instr->operand_count() > 1 && IsSplat(*instr->operand(0))) {
     return instr->mutable_operand(1);
   }
   return instr->mutable_operand(0);
@@ -137,10 +144,7 @@ bool IsTriviallyFusible(HloInstruction* instr,
 
     // For simplicity we only fuse elementwise binary ops with splat operands
     // if they contain one non-splat operand.
-    if ((IsBroadcastOfScalarConstant(*operand_0) ||
-         IsBroadcastOfParameter(*operand_0)) ^
-        (IsBroadcastOfScalarConstant(*operand_1) ||
-         IsBroadcastOfParameter(*operand_1))) {
+    if (IsSplat(*operand_0) ^ IsSplat(*operand_1)) {
       return static_cast<bool>(
           IsTritonSupportedInstruction(*instr, gpu_version));
     }
@@ -166,6 +170,23 @@ bool TrivialEdge(HloInstruction** producer, HloInstruction* consumer,
 
   *producer = consumer;
   return true;
+}
+
+// Returns the broadcast that an operand of `root` is trivially connected to,
+// and the other operand of `root`. Operand 1 is tried first, so that a root
+// with a broadcast on both sides keeps matching the one it matched before
+// operand 0 was considered.
+std::optional<std::pair<HloInstruction*, HloInstruction*>>
+MatchBroadcastOperand(HloInstruction* root,
+                      const se::GpuComputeCapability& gpu_version) {
+  for (int i : {1, 0}) {
+    HloInstruction* broadcast;
+    if (TrivialEdge(&broadcast, root->mutable_operand(i), HloOpcode::kBroadcast,
+                    gpu_version)) {
+      return std::make_pair(broadcast, root->mutable_operand(1 - i));
+    }
+  }
+  return std::nullopt;
 }
 
 bool IsTriviallyConnectedProducerOf(
@@ -284,11 +305,13 @@ absl::Status RunFusionPipeline(
 
   ABSL_RETURN_IF_ERROR(reduction_pipeline.Run(module).status());
 
-  return FusionPipeline(module->config().debug_options(), shape_size,
-                        alias_info, /*thread_pool=*/nullptr, device_info,
-                        mlir_context)
-      .Run(module)
-      .status();
+  HloPassPipeline fusion_pipeline =
+      FusionPipeline(module->config().debug_options(), shape_size, alias_info,
+                     /*thread_pool=*/nullptr, device_info, mlir_context);
+  // The main pipeline wraps the ops that are left unfused before scheduling.
+  // Do the same here, so that every kernel is a fusion.
+  fusion_pipeline.AddPass<FusionWrapper>(device_info);
+  return fusion_pipeline.Run(module).status();
 }
 
 // Returns a run time estimate for instructions in the `fusion` if they were
@@ -332,6 +355,10 @@ EstimateOptimizedHloRunTimeWithoutSoftMaxRewriterTriton(
     total_run_time += gpu_performance_model.Get()
                           .EstimateRunTimeForInstruction(instr, &cost_analysis)
                           .exec_time;
+    // RunFusionPipeline has wrapped every op that becomes a kernel in a fusion.
+    if (HloPredicateIsOp<HloOpcode::kFusion>(instr)) {
+      total_run_time += GpuPerformanceModelBase::kKernelLaunchOverhead;
+    }
   }
 
   return total_run_time;
@@ -381,14 +408,17 @@ DecideIfShouldFuseAndMaybeSetBlockLevelParameters(
             normalization_fusion, device_info, shape_size, alias_info,
             mlir_context));
 
+    const absl::Duration run_time_with_softmax_rewriter =
+        tiled_runtime_data.runtime_data.exec_time +
+        GpuPerformanceModelBase::kKernelLaunchOverhead;
+
     VLOG(2) << "run time estimate if normalization diamond fused together: "
-            << tiled_runtime_data.runtime_data.exec_time;
+            << run_time_with_softmax_rewriter;
     VLOG(2)
         << "run time estimate if normalization diamond is not fused together: "
         << run_time_without_softmax_rewriter;
 
-    if (run_time_without_softmax_rewriter <
-        tiled_runtime_data.runtime_data.exec_time) {
+    if (run_time_without_softmax_rewriter < run_time_with_softmax_rewriter) {
       return FusionDecision::Forbid(
           "Run time estimate for without applying the custom normalization "
           "rewrite is faster.");
@@ -518,14 +548,15 @@ DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamondImpl(
   }
 
   HloInstruction* producer;
-  HloInstruction* broadcast;
   HloInstruction* reduce;
 
-  if (!TrivialEdge(&broadcast, instr->mutable_operand(1), HloOpcode::kBroadcast,
-                   cc)) {
+  // The fusion clones the root, so the operand order is kept.
+  const auto broadcast_and_producer_operand = MatchBroadcastOperand(instr, cc);
+  if (!broadcast_and_producer_operand.has_value()) {
     return FusionDecision::Forbid(
         "Could not find a trivial connection from root to a broadcast.");
   }
+  const auto [broadcast, producer_operand] = *broadcast_and_producer_operand;
 
   if (!TrivialEdge(&reduce, broadcast->mutable_operand(0), HloOpcode::kReduce,
                    cc)) {
@@ -580,12 +611,11 @@ DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamondImpl(
     return FusionDecision::Forbid("Producer has non-default layout.");
   }
 
-  if (!IsTriviallyConnectedProducerOf(producer, instr->mutable_operand(0),
-                                      cc)) {
+  if (!IsTriviallyConnectedProducerOf(producer, producer_operand, cc)) {
     return FusionDecision::Forbid("Producer is not trivially connected.");
   }
 
-  if (producer != instr->operand(0) && instr->operand(0)->user_count() != 1) {
+  if (producer != producer_operand && producer_operand->user_count() != 1) {
     return FusionDecision::Forbid("Unsupported root-producer connection.");
   }
 

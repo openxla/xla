@@ -66,9 +66,9 @@ limitations under the License.
 #include "tsl/platform/protobuf.h"  // IWYU pragma: keep
 #include "tsl/profiler/lib/scoped_annotation.h"
 #include "tsl/profiler/lib/traceme.h"
-#include "xla/backends/autotuner/codegen_backend.h"
-#include "xla/backends/autotuner/in_memory_store.h"
 #include "xla/backends/core/autotuner/backends.pb.h"
+#include "xla/backends/core/autotuner/codegen_backend.h"
+#include "xla/backends/core/autotuner/in_memory_store.h"
 #include "xla/backends/cpu/nanort/nanort_client.h"
 #include "xla/backends/cpu/nanort/nanort_executable.h"
 #include "xla/backends/cpu/target_machine_options.h"
@@ -81,6 +81,7 @@ limitations under the License.
 #include "xla/backends/gpu/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/export_hlo.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/hlo/analysis/reduction_utils.h"
 #include "xla/backends/gpu/hlo/transforms/add_tracking_suffix_to_instruction_names.h"
 #include "xla/backends/gpu/hlo/transforms/algebraic_simplifier.h"
 #include "xla/backends/gpu/hlo/transforms/algorithm_checker.h"
@@ -301,7 +302,6 @@ limitations under the License.
 #include "xla/service/executable.h"
 #include "xla/service/float_support.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/compile_module_to_llvm_ir.h"
 #include "xla/service/gpu/conv_layout_normalization.h"
 #include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/gpu/cudnn_support_utils.h"
@@ -316,8 +316,8 @@ limitations under the License.
 #include "xla/service/gpu/kernel_reuse_cache.pb.h"
 #include "xla/service/gpu/metrics.h"
 #include "xla/service/gpu/pre_scheduling_copy_insertion_pipeline.h"
-#include "xla/service/gpu/reduction_utils.h"
 #include "xla/service/gpu/stream_executor_util.h"
+#include "xla/service/gpu/thunk_emitter.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_buffer.h"
@@ -2742,7 +2742,7 @@ GpuCompiler::CompileToBackendResult(
 
     ABSL_ASSIGN_OR_RETURN(
         compile_module_results,
-        CompileModuleToLlvmIr(
+        CompileModuleToThunks(
             module, llvm_context, target_triple_, data_layout_, PlatformId(),
             gpu_topology, alias_info.get(),
             std::move(buffer_size_bytes_function), llvm_options_lock,

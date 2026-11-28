@@ -33,6 +33,8 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/fusions.h"
 #include "xla/backends/gpu/codegen/thread_block_specialized.h"
+#include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_wrapper.h"
 #include "xla/codegen/ir_emission_utils.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
@@ -44,8 +46,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/gpu_fusible.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/shape.h"
@@ -149,14 +149,28 @@ bool IsEligibleStage(const HloInstruction* instr, FusionWrapper& fusion_wrapper,
 }
 
 // Adds `candidate` to `dag` if it is a new eligible stage that keeps the fused
-// kernel within `kMaxKernelArgs` and introduces no external dataflow cycles
-// once `dag` is collapsed into a single fusion.
+// kernel within `kMaxKernelArgs`, is a transitive producer or consumer of every
+// existing stage in `dag`, and introduces no external dataflow cycles once
+// `dag` is collapsed into a single fusion.
 bool TryAddStage(
     HloInstruction* candidate,
     const absl::flat_hash_map<int, HloInstruction*>& eligible_stages,
     const HloReachabilityMap& reachability, PhaseDag& dag) {
   if (!eligible_stages.contains(candidate->unique_id()) ||
       dag.stages.contains(candidate)) {
+    return false;
+  }
+
+  // Reject candidates that are independent of any existing stage (neither a
+  // transitive producer nor consumer), so independent ops are not serialized
+  // into sequential phases.
+  // TODO(480040242): Replace this strict-chain check with an ALAP
+  // (As-Late-As-Possible) list scheduler to spatially partition concurrent
+  // stages within a phase.
+  if (absl::c_any_of(dag.stages, [&](const HloInstruction* stage) {
+        return !reachability.IsReachable(stage, candidate) &&
+               !reachability.IsReachable(candidate, stage);
+      })) {
     return false;
   }
 
