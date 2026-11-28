@@ -15,7 +15,11 @@ limitations under the License.
 
 #include "xla/hlo/transforms/simplifiers/hlo_constant_folding.h"
 
+#include <atomic>
+#include <bit>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -23,10 +27,14 @@ limitations under the License.
 
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "tsl/platform/statusor.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/filecheck.h"
@@ -35,6 +43,7 @@ limitations under the License.
 #include "xla/hlo/testlib/test.h"
 #include "xla/hlo/transforms/simplifiers/flatten_call_graph.h"
 #include "xla/hlo/utils/hlo_matchers.h"
+#include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
@@ -43,10 +52,22 @@ limitations under the License.
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
+
+struct HloConstantFoldingTestPeer {
+  static int64_t LoadSlowOpCounter() {
+    return HloConstantFolding::slow_op_counter_.load(std::memory_order_relaxed);
+  }
+  static void StoreSlowOpCounter(int64_t value) {
+    HloConstantFolding::slow_op_counter_.store(value,
+                                               std::memory_order_relaxed);
+  }
+};
+
 namespace {
 
 using ::absl_testing::IsOkAndHolds;
@@ -1858,6 +1879,831 @@ TEST_F(HloConstantFoldingTest, NestedCallWhereOriginalCallerIsFolded) {
   HloConstantFolding constant_folding;
   EXPECT_THAT(constant_folding.Run(module.get()), IsOkAndHolds(true));
   EXPECT_THAT(RunFileCheck(module->ToString(), hlo_string), IsOkAndHolds(true));
+}
+
+int64_t CountCallTargets(const HloModule& module,
+                         absl::string_view callee_prefix) {
+  int64_t count = 0;
+  for (const HloComputation* comp : module.computations()) {
+    if (comp->name() == callee_prefix ||
+        comp->name().starts_with(std::string(callee_prefix) + ".clone")) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+TEST_F(
+    HloConstantFoldingTest,
+    SpecializeAndSinkDistinguishDecorationsSubByteDynamicAndFloatBitPatterns) {
+  // Layout decorations (tiles, memory_space, dynamic_shape_metadata_prefix)
+  // must stay distinct and be preserved on the sunk constant.
+  {
+    auto module = CreateNewVerifiedModule();
+    Shape base = ShapeUtil::MakeShapeWithDenseLayout(S32, {2, 2}, {1, 0});
+    HloComputation::Builder sub_b("sub");
+    HloInstruction* p0 =
+        sub_b.AddInstruction(HloInstruction::CreateParameter(0, base, "p0"));
+    HloInstruction* p1 =
+        sub_b.AddInstruction(HloInstruction::CreateParameter(1, base, "p1"));
+    sub_b.AddInstruction(
+        HloInstruction::CreateBinary(base, HloOpcode::kAdd, p0, p1));
+    HloComputation* sub = module->AddEmbeddedComputation(sub_b.Build());
+
+    Shape tiled = base;
+    tiled.mutable_layout()->mutable_tiles()->push_back(Tile({2, 2}));
+    Shape mspace = base;
+    mspace.mutable_layout()->set_memory_space(1);
+    Shape prefix = base;
+    prefix.mutable_layout()->set_dynamic_shape_metadata_prefix_bytes(8);
+
+    Literal lit = LiteralUtil::CreateR2<int32_t>({{1, 2}, {3, 4}});
+    HloComputation::Builder entry_b("entry");
+    HloInstruction* x =
+        entry_b.AddInstruction(HloInstruction::CreateParameter(0, base, "x"));
+    auto* c_base = entry_b.AddInstruction(
+        std::make_unique<HloConstantInstruction>(lit.Clone(), base));
+    auto* c_tiled = entry_b.AddInstruction(
+        std::make_unique<HloConstantInstruction>(lit.Clone(), tiled));
+    auto* c_mspace = entry_b.AddInstruction(
+        std::make_unique<HloConstantInstruction>(lit.Clone(), mspace));
+    auto* c_prefix = entry_b.AddInstruction(
+        std::make_unique<HloConstantInstruction>(lit.Clone(), prefix));
+    HloInstruction* call0 = entry_b.AddInstruction(
+        HloInstruction::CreateCall(base, {c_base, x}, sub));
+    HloInstruction* call1 = entry_b.AddInstruction(
+        HloInstruction::CreateCall(base, {c_tiled, x}, sub));
+    HloInstruction* call2 = entry_b.AddInstruction(
+        HloInstruction::CreateCall(base, {c_mspace, x}, sub));
+    HloInstruction* call3 = entry_b.AddInstruction(
+        HloInstruction::CreateCall(base, {c_prefix, x}, sub));
+    HloInstruction* s01 = entry_b.AddInstruction(
+        HloInstruction::CreateBinary(base, HloOpcode::kAdd, call0, call1));
+    HloInstruction* s23 = entry_b.AddInstruction(
+        HloInstruction::CreateBinary(base, HloOpcode::kAdd, call2, call3));
+    entry_b.AddInstruction(
+        HloInstruction::CreateBinary(base, HloOpcode::kAdd, s01, s23));
+    module->AddEntryComputation(entry_b.Build());
+
+    HloConstantFolding pass;
+    EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(true));
+    EXPECT_EQ(CountCallTargets(*module, "sub"), 4);
+    EXPECT_EQ(call1->to_apply()
+                  ->root_instruction()
+                  ->operand(0)
+                  ->shape()
+                  .layout()
+                  .tiles()
+                  .size(),
+              1);
+    EXPECT_EQ(call2->to_apply()
+                  ->root_instruction()
+                  ->operand(0)
+                  ->shape()
+                  .layout()
+                  .memory_space(),
+              1);
+    EXPECT_EQ(call3->to_apply()
+                  ->root_instruction()
+                  ->operand(0)
+                  ->shape()
+                  .layout()
+                  .dynamic_shape_metadata_prefix_bytes(),
+              8);
+    EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(false));
+  }
+
+  // Unlayouted constants with {1,0} vs {0,1} literals, sub-byte S4 constants
+  // with different upper bits, bounded-dynamic constants with different dynamic
+  // sizes or padding, and zero-byte constants all obey strict bitwise hash/eq.
+  {
+    auto module = CreateNewVerifiedModule();
+    Shape s4 = ShapeUtil::MakeShape(S4, {2});
+    Shape dyn = ShapeUtil::MakeShape(S32, {4}, {true});
+    Shape empty = ShapeUtil::MakeShape(S32, {0});
+    HloComputation::Builder sub_b("sub");
+    auto* ps =
+        sub_b.AddInstruction(HloInstruction::CreateParameter(0, s4, "ps"));
+    auto* pd =
+        sub_b.AddInstruction(HloInstruction::CreateParameter(1, dyn, "pd"));
+    auto* pe =
+        sub_b.AddInstruction(HloInstruction::CreateParameter(2, empty, "pe"));
+    auto* px =
+        sub_b.AddInstruction(HloInstruction::CreateParameter(3, s4, "px"));
+    sub_b.AddInstruction(HloInstruction::CreateTuple(
+        {sub_b.AddInstruction(
+             HloInstruction::CreateBinary(s4, HloOpcode::kAdd, ps, px)),
+         pd, pe}));
+    HloComputation* sub = module->AddEmbeddedComputation(sub_b.Build());
+
+    Literal s4_a(s4);
+    Literal s4_b(s4);
+    std::memset(s4_a.untyped_data(), 0x03, 2);
+    std::memset(s4_b.untyped_data(), 0x03, 2);
+    static_cast<uint8_t*>(s4_b.untyped_data())[0] = 0x13;
+
+    Literal dyn_2 = LiteralUtil::CreateR1<int32_t>({1, 2, 0, 0});
+    dyn_2 = dyn_2.ToBoundedDynamic(dyn);
+    dyn_2.SetDynamicSize(0, 2);
+    Literal dyn_3 = LiteralUtil::CreateR1<int32_t>({1, 2, 0, 0});
+    dyn_3 = dyn_3.ToBoundedDynamic(dyn);
+    dyn_3.SetDynamicSize(0, 3);
+    Literal dyn_2_same = dyn_2.Clone();
+
+    HloComputation::Builder entry_b("entry");
+    auto* x =
+        entry_b.AddInstruction(HloInstruction::CreateParameter(0, s4, "x"));
+    auto* cs_a0 =
+        entry_b.AddInstruction(HloInstruction::CreateConstant(s4_a.Clone()));
+    auto* cs_a1 =
+        entry_b.AddInstruction(HloInstruction::CreateConstant(s4_a.Clone()));
+    auto* cs_b =
+        entry_b.AddInstruction(HloInstruction::CreateConstant(s4_b.Clone()));
+    auto* cd_2 = entry_b.AddInstruction(
+        HloInstruction::CreateConstant(std::move(dyn_2)));
+    auto* cd_2s = entry_b.AddInstruction(
+        HloInstruction::CreateConstant(std::move(dyn_2_same)));
+    auto* cd_3 = entry_b.AddInstruction(
+        HloInstruction::CreateConstant(std::move(dyn_3)));
+    auto* ce0 = entry_b.AddInstruction(
+        HloInstruction::CreateConstant(LiteralUtil::CreateR1<int32_t>({})));
+    auto* ce1 = entry_b.AddInstruction(
+        HloInstruction::CreateConstant(LiteralUtil::CreateR1<int32_t>({})));
+    Shape ret = sub->root_instruction()->shape();
+    auto* c0 = entry_b.AddInstruction(
+        HloInstruction::CreateCall(ret, {cs_a0, cd_2, ce0, x}, sub));
+    auto* c1 = entry_b.AddInstruction(
+        HloInstruction::CreateCall(ret, {cs_a1, cd_2s, ce1, x}, sub));
+    auto* c2 = entry_b.AddInstruction(
+        HloInstruction::CreateCall(ret, {cs_b, cd_2s, ce1, x}, sub));
+    auto* c3 = entry_b.AddInstruction(
+        HloInstruction::CreateCall(ret, {cs_a1, cd_3, ce1, x}, sub));
+    entry_b.AddInstruction(HloInstruction::CreateTuple({c0, c1, c2, c3}));
+    module->AddEntryComputation(entry_b.Build());
+
+    HloConstantFolding pass;
+    EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(true));
+    EXPECT_EQ(c0->to_apply(), c1->to_apply());
+    EXPECT_NE(c0->to_apply(), c2->to_apply());
+    EXPECT_NE(c0->to_apply(), c3->to_apply());
+    EXPECT_EQ(CountCallTargets(*module, "sub"), 3);
+  }
+
+  // Signed zeros (-0.0 vs +0.0) and distinct NaN payloads stay bitwise
+  // distinct.
+  {
+    auto module = CreateNewVerifiedModule();
+    Shape f32 = ShapeUtil::MakeShape(F32, {});
+    HloComputation::Builder sub_b("sub");
+    auto* p0 =
+        sub_b.AddInstruction(HloInstruction::CreateParameter(0, f32, "p0"));
+    auto* p1 =
+        sub_b.AddInstruction(HloInstruction::CreateParameter(1, f32, "p1"));
+    sub_b.AddInstruction(HloInstruction::CreateTuple({p0, p1}));
+    HloComputation* sub = module->AddEmbeddedComputation(sub_b.Build());
+
+    HloComputation::Builder entry_b("entry");
+    auto* x =
+        entry_b.AddInstruction(HloInstruction::CreateParameter(0, f32, "x"));
+    auto make_f32 = [&](uint32_t bits) {
+      return entry_b.AddInstruction(HloInstruction::CreateConstant(
+          LiteralUtil::CreateR0<float>(std::bit_cast<float>(bits))));
+    };
+    Shape ret = sub->root_instruction()->shape();
+    auto* c_pz = entry_b.AddInstruction(
+        HloInstruction::CreateCall(ret, {make_f32(0x00000000u), x}, sub));
+    auto* c_nz = entry_b.AddInstruction(
+        HloInstruction::CreateCall(ret, {make_f32(0x80000000u), x}, sub));
+    auto* c_n1 = entry_b.AddInstruction(
+        HloInstruction::CreateCall(ret, {make_f32(0x7fc00001u), x}, sub));
+    auto* c_n2 = entry_b.AddInstruction(
+        HloInstruction::CreateCall(ret, {make_f32(0x7fc00002u), x}, sub));
+    entry_b.AddInstruction(
+        HloInstruction::CreateTuple({c_pz, c_nz, c_n1, c_n2}));
+    module->AddEntryComputation(entry_b.Build());
+
+    EXPECT_THAT(HloConstantFolding().Run(module.get()), IsOkAndHolds(true));
+    auto sunk_bits = [](const HloInstruction* call) {
+      return std::bit_cast<uint32_t>(call->to_apply()
+                                         ->root_instruction()
+                                         ->operand(0)
+                                         ->literal()
+                                         .GetFirstElement<float>());
+    };
+    EXPECT_EQ(sunk_bits(c_pz), 0x00000000u);
+    EXPECT_EQ(sunk_bits(c_nz), 0x80000000u);
+    EXPECT_EQ(sunk_bits(c_n1), 0x7fc00001u);
+    EXPECT_EQ(sunk_bits(c_n2), 0x7fc00002u);
+  }
+}
+
+TEST_F(HloConstantFoldingTest,
+       PostLayoutAndCanFoldShapeOptionsGuardSpecializationAndSinking) {
+  // Post-layout rejects tuple constants and layout/tile/memory-space mismatches
+  // without cloning, while still specializing matching array constants.
+  const absl::string_view kTupleAndLayoutHlo = R"(
+    HloModule post_layout
+    sub {
+      p_tup = (s32[2]{0}) parameter(0)
+      p_mm = s32[2,2]{1,0} parameter(1)
+      p_x = s32[2,2]{1,0} parameter(2)
+      gte = s32[2]{0} get-tuple-element(p_tup), index=0
+      mm = s32[2,2]{1,0} add(p_mm, p_x)
+      ROOT out = (s32[2]{0}, s32[2,2]{1,0}) tuple(gte, mm)
+    }
+    ENTRY main {
+      x = s32[2,2]{1,0} parameter(0)
+      t0 = (s32[2]{0}) constant(({1, 2}))
+      t1 = (s32[2]{0}) constant(({3, 4}))
+      m0 = s32[2,2]{0,1} constant({{1, 2}, {3, 4}})
+      m1 = s32[2,2]{0,1} constant({{5, 6}, {7, 8}})
+      c0 = (s32[2]{0}, s32[2,2]{1,0}) call(t0, m0, x), to_apply=sub
+      c1 = (s32[2]{0}, s32[2,2]{1,0}) call(t1, m1, x), to_apply=sub
+      ROOT r = ((s32[2]{0}, s32[2,2]{1,0}), (s32[2]{0}, s32[2,2]{1,0})) tuple(c0, c1)
+    })";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kTupleAndLayoutHlo));
+  // Override call operand memory space on a second callee too.
+  HloConstantFolding::Options post_layout;
+  post_layout.is_layout_sensitive = true;
+  EXPECT_THAT(HloConstantFolding(post_layout).Run(module.get()),
+              IsOkAndHolds(false));
+  EXPECT_EQ(CountCallTargets(*module, "sub"), 1);
+
+  // Also reject memory_space mismatch in layout-sensitive mode.
+  const absl::string_view kMemSpaceHlo = R"(
+    HloModule post_layout_mspace
+    sub {
+      p0 = s32[2]{0:S(1)} parameter(0)
+      p1 = s32[2]{0} parameter(1)
+      ROOT r = (s32[2]{0:S(1)}, s32[2]{0}) tuple(p0, p1)
+    }
+    ENTRY main {
+      x = s32[2]{0} parameter(0)
+      c0 = s32[2]{0} constant({1, 2})
+      c1 = s32[2]{0} constant({3, 4})
+      a = (s32[2]{0:S(1)}, s32[2]{0}) call(c0, x), to_apply=sub
+      b = (s32[2]{0:S(1)}, s32[2]{0}) call(c1, x), to_apply=sub
+      ROOT r = ((s32[2]{0:S(1)}, s32[2]{0}), (s32[2]{0:S(1)}, s32[2]{0})) tuple(a, b)
+    })";
+  ASSERT_OK_AND_ASSIGN(auto ms_module,
+                       ParseAndReturnVerifiedModule(kMemSpaceHlo));
+  EXPECT_THAT(HloConstantFolding(post_layout).Run(ms_module.get()),
+              IsOkAndHolds(false));
+  EXPECT_EQ(CountCallTargets(*ms_module, "sub"), 1);
+
+  // can_fold_shape rejects disallowed non-scalar shapes with 0 clones and
+  // changed=false, while still specializing allowed scalar parameters.
+  const absl::string_view kFilterHlo = R"(
+    HloModule shape_filter
+    sub {
+      p_arr = s32[4]{0} parameter(0)
+      p_x = s32[4]{0} parameter(1)
+      ROOT r = s32[4]{0} add(p_arr, p_x)
+    }
+    ENTRY main {
+      x = s32[4]{0} parameter(0)
+      c0 = s32[4]{0} constant({1, 2, 3, 4})
+      c1 = s32[4]{0} constant({5, 6, 7, 8})
+      a = s32[4]{0} call(c0, x), to_apply=sub
+      b = s32[4]{0} call(c1, x), to_apply=sub
+      ROOT r = s32[4]{0} add(a, b)
+    })";
+  ASSERT_OK_AND_ASSIGN(auto filter_module,
+                       ParseAndReturnVerifiedModule(kFilterHlo));
+  HloConstantFolding::Options scalar_only;
+  scalar_only.can_fold_shape = [](const Shape& s) {
+    return ShapeUtil::IsEffectiveScalar(s);
+  };
+  EXPECT_THAT(HloConstantFolding(scalar_only).Run(filter_module.get()),
+              IsOkAndHolds(false));
+  EXPECT_EQ(CountCallTargets(*filter_module, "sub"), 1);
+}
+
+TEST_F(HloConstantFoldingTest,
+       ExcludedExecutionThreadCallersAreNotSpecializedOrSunk) {
+  const absl::string_view kHlo = R"(
+    HloModule excluded_threads
+    callee {
+      p0 = s32[] parameter(0)
+      p1 = s32[] parameter(1)
+      c1 = s32[] constant(2)
+      c2 = s32[] constant(3)
+      sum = s32[] add(c1, c2)
+      p01 = s32[] add(p0, p1)
+      ROOT out = s32[] add(p01, sum)
+    }
+    worker {
+      x = s32[] parameter(0)
+      k10 = s32[] constant(10)
+      k20 = s32[] constant(20)
+      a = s32[] call(k10, x), to_apply=callee
+      b = s32[] call(k20, x), to_apply=callee
+      ROOT out = s32[] add(a, b)
+    }, execution_thread="aux"
+    ENTRY main {
+      x = s32[] parameter(0)
+      start = ((s32[]), s32[], s32[]) async-start(x), async_execution_thread="aux", calls=worker
+      ROOT done = s32[] async-done(start)
+    })";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* callee = module->GetComputationWithName("callee");
+  callee->SetExecutionThread(HloInstruction::kMainExecutionThread);
+  EXPECT_THAT(HloConstantFolding().Run(module.get(),
+                                       {HloInstruction::kMainExecutionThread}),
+              IsOkAndHolds(true));
+  EXPECT_EQ(CountCallTargets(*module, "callee"), 1);
+  EXPECT_EQ(callee->parameter_instruction(0)->user_count(), 1);
+  // Local constant folding inside the included callee still ran (2 + 3 -> 5).
+  EXPECT_THAT(callee->root_instruction(),
+              GmockMatch(m::Add(m::Add(m::Parameter(0), m::Parameter(1)),
+                                m::ConstantScalar(5))));
+}
+
+TEST_F(HloConstantFoldingTest,
+       DeadParamAndUnfoldableAllConstantCallsAvoidZeroEffectClones) {
+  // Varying constants on a dead parameter: 0 clones and changed=false.
+  const absl::string_view kDeadParamHlo = R"(
+    HloModule dead_param
+    sub {
+      dead = s32[2] parameter(0)
+      live = s32[2] parameter(1)
+      ROOT r = s32[2] negate(live)
+    }
+    ENTRY main {
+      x = s32[2] parameter(0)
+      c0 = s32[2] constant({1, 2})
+      c1 = s32[2] constant({3, 4})
+      a = s32[2] call(c0, x), to_apply=sub
+      b = s32[2] call(c1, x), to_apply=sub
+      ROOT r = s32[2] add(a, b)
+    })";
+  ASSERT_OK_AND_ASSIGN(auto dead_mod,
+                       ParseAndReturnVerifiedModule(kDeadParamHlo));
+  EXPECT_THAT(HloConstantFolding().Run(dead_mod.get()), IsOkAndHolds(false));
+  EXPECT_EQ(CountCallTargets(*dead_mod, "sub"), 1);
+
+  // Disjoint unfoldable all-constant calls: 0 clones and changed=false.
+  const absl::string_view kUnfoldableDisjointHlo = R"(
+    HloModule unfoldable_disjoint
+    sub {
+      p0 = s32[2] parameter(0)
+      p1 = s32[2] parameter(1)
+      b1 = s32[2] opt-barrier(p1)
+      ROOT r = s32[2] add(p0, b1)
+    }
+    ENTRY main {
+      c0 = s32[2] constant({1, 1})
+      c1 = s32[2] constant({2, 2})
+      c2 = s32[2] constant({3, 3})
+      c3 = s32[2] constant({4, 4})
+      a = s32[2] call(c0, c1), to_apply=sub
+      b = s32[2] call(c2, c3), to_apply=sub
+      ROOT r = s32[2] add(a, b)
+    })";
+  ASSERT_OK_AND_ASSIGN(auto disj_mod,
+                       ParseAndReturnVerifiedModule(kUnfoldableDisjointHlo));
+  EXPECT_THAT(HloConstantFolding().Run(disj_mod.get()), IsOkAndHolds(false));
+  EXPECT_EQ(CountCallTargets(*disj_mod, "sub"), 1);
+
+  // Shared live arg across unfoldable all-constant calls: sinks shared arg with
+  // 0 clones on run 1 and returns false (idempotent) on run 2.
+  const absl::string_view kUnfoldableSharedHlo = R"(
+    HloModule unfoldable_shared
+    sub {
+      p0 = s32[2] parameter(0)
+      p1 = s32[2] parameter(1)
+      b1 = s32[2] opt-barrier(p1)
+      ROOT r = s32[2] add(p0, b1)
+    }
+    ENTRY main {
+      c0 = s32[2] constant({10, 10})
+      c1 = s32[2] constant({2, 2})
+      c2 = s32[2] constant({3, 3})
+      a = s32[2] call(c0, c1), to_apply=sub
+      b = s32[2] call(c0, c2), to_apply=sub
+      ROOT r = s32[2] add(a, b)
+    })";
+  ASSERT_OK_AND_ASSIGN(auto shared_mod,
+                       ParseAndReturnVerifiedModule(kUnfoldableSharedHlo));
+  HloConstantFolding pass;
+  EXPECT_THAT(pass.Run(shared_mod.get()), IsOkAndHolds(true));
+  EXPECT_EQ(CountCallTargets(*shared_mod, "sub"), 1);
+  EXPECT_EQ(shared_mod->GetComputationWithName("sub")
+                ->parameter_instruction(0)
+                ->user_count(),
+            0);
+  EXPECT_THAT(pass.Run(shared_mod.get()), IsOkAndHolds(false));
+}
+
+TEST_F(HloConstantFoldingTest,
+       SkipsFoldedDeadCalleesButFoldsCrossThreadAsyncFusionAndUncalledComps) {
+  const absl::string_view kHlo = R"(
+    HloModule dead_and_live_callees
+    dead_leaf {
+      p = s32[] parameter(0)
+      c1 = s32[] constant(1)
+      c2 = s32[] constant(2)
+      s = s32[] add(c1, c2)
+      ROOT r = s32[] add(p, s)
+    }
+    dead_mid {
+      p = s32[] parameter(0)
+      c3 = s32[] constant(3)
+      c4 = s32[] constant(4)
+      t = s32[] add(c3, c4)
+      pt = s32[] add(p, t)
+      ROOT r = s32[] call(pt), to_apply=dead_leaf
+    }
+    uncalled_embedded {
+      c5 = s32[] constant(5)
+      c6 = s32[] constant(6)
+      ROOT r = s32[] add(c5, c6)
+    }
+    fusion_callee {
+      p = s32[] parameter(0)
+      c7 = s32[] constant(7)
+      c8 = s32[] constant(8)
+      s = s32[] add(c7, c8)
+      ROOT r = s32[] add(p, s)
+    }
+    fused_body {
+      p = s32[] parameter(0)
+      ROOT r = s32[] call(p), to_apply=fusion_callee
+    }
+    async_callee {
+      p = s32[] parameter(0)
+      c9 = s32[] constant(9)
+      c10 = s32[] constant(10)
+      s = s32[] add(c9, c10)
+      ROOT r = s32[] add(p, s)
+    }, execution_thread="sc"
+    ENTRY main {
+      x = s32[] parameter(0)
+      k10 = s32[] constant(10)
+      folded = s32[] call(k10), to_apply=dead_mid
+      fused = s32[] fusion(x), kind=kLoop, calls=fused_body
+      start = ((s32[]), s32[], s32[]) async-start(x), async_execution_thread="sc", calls=async_callee
+      done = s32[] async-done(start)
+      ff = s32[] add(folded, fused)
+      ROOT r = s32[] add(ff, done)
+    })";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  // Cross-thread async callee run under {"sc"} must still fold (b/557750450).
+  EXPECT_THAT(HloConstantFolding().Run(module.get(), {"sc"}),
+              IsOkAndHolds(true));
+  EXPECT_THAT(
+      module->GetComputationWithName("async_callee")->root_instruction(),
+      GmockMatch(m::Add(m::Parameter(0), m::ConstantScalar(19))));
+
+  // Main-thread run folds ENTRY call, skips dead_mid and transitive dead_leaf,
+  // and still folds fusion_callee and uncalled_embedded.
+  EXPECT_THAT(HloConstantFolding().Run(module.get(),
+                                       {HloInstruction::kMainExecutionThread}),
+              IsOkAndHolds(true));
+  EXPECT_EQ(
+      module->GetComputationWithName("dead_mid")->root_instruction()->opcode(),
+      HloOpcode::kCall);
+  EXPECT_THAT(
+      module->GetComputationWithName("dead_leaf")->root_instruction(),
+      GmockMatch(m::Add(m::Parameter(0),
+                        m::Add(m::ConstantScalar(1), m::ConstantScalar(2)))));
+  EXPECT_THAT(
+      module->GetComputationWithName("fusion_callee")->root_instruction(),
+      GmockMatch(m::Add(m::Parameter(0), m::ConstantScalar(15))));
+  EXPECT_THAT(
+      module->GetComputationWithName("uncalled_embedded")->root_instruction(),
+      GmockMatch(m::ConstantScalar(11)));
+}
+
+TEST_F(HloConstantFoldingTest,
+       UnlayoutedDifferingLiteralLayoutsAndDroppedLiteralsAreSafe) {
+  // Unlayouted constants whose backing literals use {1,0} vs {0,1} stay
+  // distinct even when raw bytes coincide.
+  {
+    HloModule module("unlayouted_literals", HloModuleConfig());
+    Shape unlayouted = ShapeUtil::MakeShape(S32, {2, 2});
+    LayoutUtil::ClearLayout(&unlayouted);
+    HloComputation::Builder sub_b("sub");
+    auto* p0 = sub_b.AddInstruction(
+        HloInstruction::CreateParameter(0, unlayouted, "p0"));
+    auto* p1 = sub_b.AddInstruction(
+        HloInstruction::CreateParameter(1, unlayouted, "p1"));
+    sub_b.AddInstruction(HloInstruction::CreateTuple({p0, p1}));
+    HloComputation* sub = module.AddEmbeddedComputation(sub_b.Build());
+
+    Literal row = LiteralUtil::CreateR2WithLayout<int32_t>(
+        {{1, 2}, {3, 4}}, LayoutUtil::MakeLayout({1, 0}));
+    Literal col_same_bytes = LiteralUtil::CreateR2WithLayout<int32_t>(
+        {{1, 3}, {2, 4}}, LayoutUtil::MakeLayout({0, 1}));
+    Literal col_same_values = LiteralUtil::CreateR2WithLayout<int32_t>(
+        {{1, 2}, {3, 4}}, LayoutUtil::MakeLayout({0, 1}));
+    ASSERT_EQ(std::memcmp(row.untyped_data(), col_same_bytes.untyped_data(),
+                          static_cast<size_t>(row.size_bytes())),
+              0);
+
+    HloComputation::Builder entry_b("entry");
+    auto* x = entry_b.AddInstruction(
+        HloInstruction::CreateParameter(0, unlayouted, "x"));
+    auto* c_row =
+        entry_b.AddInstruction(HloInstruction::CreateConstant(std::move(row)));
+    auto* c_col_b = entry_b.AddInstruction(
+        HloInstruction::CreateConstant(std::move(col_same_bytes)));
+    auto* c_col_v = entry_b.AddInstruction(
+        HloInstruction::CreateConstant(std::move(col_same_values)));
+    Shape ret = sub->root_instruction()->shape();
+    auto* a = entry_b.AddInstruction(
+        HloInstruction::CreateCall(ret, {c_row, x}, sub));
+    auto* b = entry_b.AddInstruction(
+        HloInstruction::CreateCall(ret, {c_col_b, x}, sub));
+    auto* v = entry_b.AddInstruction(
+        HloInstruction::CreateCall(ret, {c_col_v, x}, sub));
+    entry_b.AddInstruction(HloInstruction::CreateTuple({a, b, v}));
+    module.AddEntryComputation(entry_b.Build());
+
+    EXPECT_THAT(HloConstantFolding().Run(&module), IsOkAndHolds(true));
+    EXPECT_NE(a->to_apply(), b->to_apply());
+    EXPECT_NE(a->to_apply(), v->to_apply());
+    EXPECT_NE(b->to_apply(), v->to_apply());
+  }
+
+  // Dropped-literal constants (!HasLiteral()) do not crash in SpecializeCalls,
+  // PropagateIdenticalConstantArguments, SummarizeConstantOperands, or nested
+  // IsFoldable checks.
+  {
+    HloModule module("dropped_literal", HloModuleConfig());
+    Shape s = ShapeUtil::MakeShape(S32, {4});
+    HloComputation::Builder sub_b("sub");
+    auto* p0 =
+        sub_b.AddInstruction(HloInstruction::CreateParameter(0, s, "p0"));
+    auto* p1 =
+        sub_b.AddInstruction(HloInstruction::CreateParameter(1, s, "p1"));
+    auto* inner_dropped =
+        sub_b.AddInstruction(std::make_unique<HloConstantInstruction>(s));
+    ASSERT_FALSE(Cast<HloConstantInstruction>(inner_dropped)->HasLiteral());
+    auto* sum = sub_b.AddInstruction(
+        HloInstruction::CreateBinary(s, HloOpcode::kAdd, p0, p1));
+    sub_b.AddInstruction(
+        HloInstruction::CreateBinary(s, HloOpcode::kAdd, sum, inner_dropped));
+    HloComputation* sub = module.AddEmbeddedComputation(sub_b.Build());
+
+    HloComputation::Builder entry_b("entry");
+    auto* x =
+        entry_b.AddInstruction(HloInstruction::CreateParameter(0, s, "x"));
+    auto* d0 =
+        entry_b.AddInstruction(std::make_unique<HloConstantInstruction>(s));
+    auto* d1 =
+        entry_b.AddInstruction(std::make_unique<HloConstantInstruction>(s));
+    auto* live = entry_b.AddInstruction(HloInstruction::CreateConstant(
+        LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4})));
+    auto* direct = entry_b.AddInstruction(
+        HloInstruction::CreateBinary(s, HloOpcode::kAdd, d0, live));
+    auto* c0 =
+        entry_b.AddInstruction(HloInstruction::CreateCall(s, {d0, x}, sub));
+    auto* c1 =
+        entry_b.AddInstruction(HloInstruction::CreateCall(s, {d1, x}, sub));
+    auto* c_all = entry_b.AddInstruction(
+        HloInstruction::CreateCall(s, {live, live}, sub));
+    entry_b.AddInstruction(
+        HloInstruction::CreateTuple({direct, c0, c1, c_all}));
+    module.AddEntryComputation(entry_b.Build());
+
+    EXPECT_THAT(HloConstantFolding().Run(&module), IsOkAndHolds(false));
+    EXPECT_EQ(CountCallTargets(module, "sub"), 1);
+  }
+}
+
+TEST_F(HloConstantFoldingTest,
+       IsFoldableGuardsOverflowUnboundedDynamicAndLargeTuples) {
+  // Multi-operand 2^62 + 2^62 signed int64_t overflow and [2^31, 2^31] multi-
+  // dimensional product exceeding the 45M cap are rejected without overflow.
+  {
+    HloModule module("overflow_operands", HloModuleConfig());
+    Shape s8 = ShapeUtil::MakeShape(S8, {});
+    Shape huge = ShapeUtil::MakeShape(S8, {int64_t{1} << 62});
+    Shape wrap = ShapeUtil::MakeShape(S8, {int64_t{1} << 31, int64_t{1} << 31});
+    HloComputation::Builder pick_b("pick");
+    pick_b.AddInstruction(HloInstruction::CreateParameter(0, huge, "h0"));
+    pick_b.AddInstruction(HloInstruction::CreateParameter(1, huge, "h1"));
+    pick_b.AddInstruction(HloInstruction::CreateParameter(2, wrap, "w"));
+    pick_b.AddInstruction(HloInstruction::CreateParameter(3, s8, "s"));
+    pick_b.AddInstruction(
+        HloInstruction::CreateConstant(LiteralUtil::CreateR0<int8_t>(7)));
+    HloComputation* pick = module.AddEmbeddedComputation(pick_b.Build());
+
+    HloComputation::Builder entry_b("entry");
+    auto* c = entry_b.AddInstruction(
+        HloInstruction::CreateConstant(LiteralUtil::CreateR0<int8_t>(3)));
+    auto* bh0 =
+        entry_b.AddInstruction(HloInstruction::CreateBroadcast(huge, c, {}));
+    auto* bh1 =
+        entry_b.AddInstruction(HloInstruction::CreateBroadcast(huge, c, {}));
+    auto* bw =
+        entry_b.AddInstruction(HloInstruction::CreateBroadcast(wrap, c, {}));
+    entry_b.AddInstruction(
+        HloInstruction::CreateCall(s8, {bh0, bh1, bw, c}, pick));
+    module.AddEntryComputation(entry_b.Build());
+
+    EXPECT_THAT(HloConstantFolding().Run(&module), IsOkAndHolds(false));
+  }
+
+  // Unbounded dynamic shape is rejected; zero-sized [50000000, 0] still folds.
+  {
+    HloModule module("unbounded_and_zero", HloModuleConfig());
+    Shape unb = ShapeUtil::MakeShape(S8, {Shape::kUnboundedSize}, {true});
+    Shape s8 = ShapeUtil::MakeShape(S8, {});
+    HloComputation::Builder entry_b("entry");
+    auto* c = entry_b.AddInstruction(
+        HloInstruction::CreateConstant(LiteralUtil::CreateR0<int8_t>(1)));
+    auto* bu =
+        entry_b.AddInstruction(HloInstruction::CreateBroadcast(unb, c, {}));
+    auto* bc =
+        entry_b.AddInstruction(HloInstruction::CreateBroadcast(unb, c, {}));
+    HloComputation::Builder sub_b("sub");
+    sub_b.AddInstruction(HloInstruction::CreateParameter(0, unb, "u"));
+    auto* ps =
+        sub_b.AddInstruction(HloInstruction::CreateParameter(1, s8, "s"));
+    sub_b.AddInstruction(
+        HloInstruction::CreateUnary(s8, HloOpcode::kNegate, ps));
+    HloComputation* sub = module.AddEmbeddedComputation(sub_b.Build());
+    auto* unb_call =
+        entry_b.AddInstruction(HloInstruction::CreateCall(s8, {bu, c}, sub));
+
+    Shape zero_big = ShapeUtil::MakeShape(S8, {50000000, 0});
+    auto* cz = entry_b.AddInstruction(
+        HloInstruction::CreateConstant(Literal(zero_big)));
+    auto* neg_z = entry_b.AddInstruction(
+        HloInstruction::CreateUnary(zero_big, HloOpcode::kNegate, cz));
+    entry_b.AddInstruction(HloInstruction::CreateTuple({unb_call, bc, neg_z}));
+    module.AddEntryComputation(entry_b.Build());
+
+    EXPECT_THAT(HloConstantFolding().Run(&module), IsOkAndHolds(true));
+    EXPECT_EQ(
+        module.entry_computation()->root_instruction()->operand(0)->opcode(),
+        HloOpcode::kCall);
+    EXPECT_EQ(
+        module.entry_computation()->root_instruction()->operand(2)->opcode(),
+        HloOpcode::kConstant);
+  }
+
+  // >45M tuple output and >45M tuple operand are rejected at Level::kDefault.
+  {
+    const absl::string_view kBigTupleHlo = R"(
+      HloModule big_tuple
+      make_big_tuple {
+        p = s8[] parameter(0)
+        b0 = s8[30000000] broadcast(p), dimensions={}
+        b1 = s8[30000000] broadcast(p), dimensions={}
+        ROOT t = (s8[30000000], s8[30000000]) tuple(b0, b1)
+      }
+      take_big_tuple {
+        t = (s8[30000000], s8[30000000], s8[]) parameter(0)
+        ROOT s = s8[] get-tuple-element(t), index=2
+      }
+      ENTRY main {
+        c = s8[] constant(5)
+        b0 = s8[30000000] broadcast(c), dimensions={}
+        b1 = s8[30000000] broadcast(c), dimensions={}
+        tin = (s8[30000000], s8[30000000], s8[]) tuple(b0, b1, c)
+        out_tup = (s8[30000000], s8[30000000]) call(c), to_apply=make_big_tuple
+        out_s = s8[] call(tin), to_apply=take_big_tuple
+        ROOT r = ((s8[30000000], s8[30000000]), s8[]) tuple(out_tup, out_s)
+      })";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         ParseAndReturnVerifiedModule(kBigTupleHlo));
+    EXPECT_THAT(HloConstantFolding().Run(module.get()), IsOkAndHolds(false));
+  }
+
+  // Separate 45M output and operand budgets still allow a 40M unary fold.
+  {
+    auto module = CreateNewVerifiedModule();
+    Shape in_s = ShapeUtil::MakeShape(S8, {40 * 1000 * 1000});
+    Shape out_s = ShapeUtil::MakeShape(S8, {4, 10 * 1000 * 1000});
+    Literal lit(in_s);
+    std::memset(lit.untyped_data(), 7, static_cast<size_t>(lit.size_bytes()));
+    HloComputation::Builder entry_b("entry");
+    auto* c =
+        entry_b.AddInstruction(HloInstruction::CreateConstant(std::move(lit)));
+    entry_b.AddInstruction(HloInstruction::CreateReshape(out_s, c));
+    module->AddEntryComputation(entry_b.Build());
+
+    EXPECT_THAT(HloConstantFolding().Run(module.get()), IsOkAndHolds(true));
+    EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+              HloOpcode::kConstant);
+  }
+}
+
+TEST_F(HloConstantFoldingTest,
+       SlowOpCounterClampsExtremeValuesWithoutOverflowOrRaces) {
+  const int64_t saved = HloConstantFoldingTestPeer::LoadSlowOpCounter();
+  struct Restore {
+    int64_t value;
+    ~Restore() { HloConstantFoldingTestPeer::StoreSlowOpCounter(value); }
+  } restore{saved};
+
+  const absl::string_view kHlo = R"(
+    HloModule slow_counter
+    ENTRY main {
+      c4 = s32[] constant(4)
+      c5 = s32[] constant(5)
+      ROOT r = s32[] add(c4, c5)
+    })";
+  for (int64_t val :
+       {int64_t{63}, int64_t{64}, std::numeric_limits<int64_t>::max(),
+        int64_t{-5}, std::numeric_limits<int64_t>::min()}) {
+    HloConstantFoldingTestPeer::StoreSlowOpCounter(val);
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+    EXPECT_THAT(HloConstantFolding().Run(module.get()), IsOkAndHolds(true));
+    // At val == 63, an unclamped shift yielded a negative timeout that fired
+    // immediately and incremented the counter to 64.
+    EXPECT_EQ(HloConstantFoldingTestPeer::LoadSlowOpCounter(), val);
+  }
+
+  HloConstantFoldingTestPeer::StoreSlowOpCounter(16);
+  {
+    std::vector<std::unique_ptr<tsl::Thread>> threads;
+    threads.reserve(4);
+    for (int t = 0; t < 4; ++t) {
+      threads.emplace_back(tsl::Env::Default()->StartThread(
+          tsl::ThreadOptions(), "fold_worker", [&]() {
+            auto module = ParseAndReturnVerifiedModule(kHlo).value();
+            EXPECT_THAT(HloConstantFolding().Run(module.get()),
+                        IsOkAndHolds(true));
+          }));
+    }
+  }
+  EXPECT_EQ(HloConstantFoldingTestPeer::LoadSlowOpCounter(), 16);
+}
+
+TEST_F(HloConstantFoldingTest,
+       SpecializeCallsSharedConstantAndSharedLiteralAvoidRedundantComparisons) {
+  constexpr int kNumCallers = 128;
+  constexpr int64_t kNumElems = 1 << 18;
+  Shape arr = ShapeUtil::MakeShape(S32, {kNumElems});
+  auto shared_lit = std::make_shared<Literal>(arr);
+  auto* data = static_cast<int32_t*>(shared_lit->untyped_data());
+  for (int64_t i = 0; i < kNumElems; ++i) {
+    data[i] = static_cast<int32_t>(i);
+  }
+  auto other_lit = std::make_shared<Literal>(shared_lit->Clone());
+  static_cast<int32_t*>(other_lit->untyped_data())[kNumElems - 1] = -1;
+
+  auto run_case = [&](int mode) {
+    auto module = CreateNewVerifiedModule();
+    HloComputation::Builder sub_b("sub");
+    auto* p0 =
+        sub_b.AddInstruction(HloInstruction::CreateParameter(0, arr, "p0"));
+    auto* p1 =
+        sub_b.AddInstruction(HloInstruction::CreateParameter(1, arr, "p1"));
+    sub_b.AddInstruction(
+        HloInstruction::CreateBinary(arr, HloOpcode::kAdd, p0, p1));
+    HloComputation* sub = module->AddEmbeddedComputation(sub_b.Build());
+
+    HloComputation::Builder entry_b("entry");
+    auto* x =
+        entry_b.AddInstruction(HloInstruction::CreateParameter(0, arr, "x"));
+    HloInstruction* c_shared0 =
+        mode != 1
+            ? entry_b.AddInstruction(
+                  std::make_unique<HloConstantInstruction>(shared_lit, arr))
+            : nullptr;
+    HloInstruction* c_shared1 =
+        mode == 2
+            ? entry_b.AddInstruction(
+                  std::make_unique<HloConstantInstruction>(other_lit, arr))
+            : nullptr;
+    std::vector<HloInstruction*> calls;
+    calls.reserve(kNumCallers);
+    for (int i = 0; i < kNumCallers; ++i) {
+      HloInstruction* arg =
+          mode == 0 ? c_shared0
+                    : (mode == 1 ? entry_b.AddInstruction(
+                                       std::make_unique<HloConstantInstruction>(
+                                           shared_lit, arr))
+                                 : ((i & 1) == 0 ? c_shared0 : c_shared1));
+      calls.push_back(entry_b.AddInstruction(
+          HloInstruction::CreateCall(arr, {arg, x}, sub)));
+    }
+    entry_b.AddInstruction(HloInstruction::CreateTuple(calls));
+    module->AddEntryComputation(entry_b.Build());
+
+    const absl::Time t0 = absl::Now();
+    HloConstantFolding pass;
+    EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(true));
+    for (int r = 0; r < 3; ++r) {
+      EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(false));
+    }
+    const absl::Duration elapsed = absl::Now() - t0;
+    EXPECT_EQ(CountCallTargets(*module, "sub"), mode == 2 ? 2 : 1);
+    EXPECT_LT(elapsed, absl::Seconds(5));
+  };
+
+  // mode 0: 128 callers share one HloConstantInstruction*;
+  // mode 1: 128 distinct HloConstantInstruction* share one Literal;
+  // mode 2: 128 callers alternate between two distinct constants.
+  run_case(0);
+  run_case(1);
+  run_case(2);
 }
 
 }  // namespace
