@@ -18,8 +18,10 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -937,6 +939,375 @@ TEST_F(ReshapeMoverTest, SinkReshapeOfSliceAcrossWideningConvert) {
   EXPECT_THAT(
       module->entry_computation()->root_instruction(),
       GmockMatch(m::Negate(m::Reshape(m::Convert(m::Slice(m::Parameter(0)))))));
+}
+
+TEST_F(ReshapeMoverTest,
+       RelaysCandidateControlDepsAndSkipsControlDependentRearranges) {
+  // Candidate with both control predecessor and control successor converges in
+  // one HloPassFix iteration without leaking dead ops or tripping DCHECK.
+  const std::string kCandidateCtrlHlo = R"hlo(
+    HloModule candidate_ctrl
+    ENTRY main {
+      p0 = f32[2,4] parameter(0)
+      tok = token[] after-all()
+      r0 = f32[8] reshape(p0)
+      neg = f32[8] negate(r0), control-predecessors={tok}
+      succ = token[] after-all(), control-predecessors={neg}
+      ROOT out = (f32[8], token[]) tuple(neg, succ)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kCandidateCtrlHlo));
+  HloPassFix<ReshapeMover> pass;
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(false));
+  const HloInstruction* new_reshape =
+      module->entry_computation()->root_instruction()->operand(0);
+  const HloInstruction* succ =
+      module->entry_computation()->root_instruction()->operand(1);
+  const HloInstruction* tok =
+      module->entry_computation()->GetInstructionWithName("tok");
+  ASSERT_EQ(new_reshape->opcode(), HloOpcode::kReshape);
+  const HloInstruction* new_neg = new_reshape->operand(0);
+  EXPECT_EQ(new_neg->opcode(), HloOpcode::kNegate);
+  EXPECT_THAT(new_neg->control_predecessors(), ::testing::ElementsAre(tok));
+  EXPECT_THAT(succ->control_predecessors(),
+              ::testing::ElementsAre(new_reshape));
+  EXPECT_EQ(module->entry_computation()->instruction_count(), 6);
+
+  // Two surviving candidates with c1 -> c2 preserve c1_rearrange -> c2_elem.
+  const std::string kChainCtrlHlo = R"hlo(
+    HloModule chain_ctrl
+    ENTRY main {
+      p0 = f32[2,4] parameter(0)
+      p1 = f32[2,4] parameter(1)
+      r0 = f32[8] reshape(p0)
+      r1 = f32[8] reshape(p1)
+      c1 = f32[8] negate(r0)
+      c2 = f32[8] exponential(r1), control-predecessors={c1}
+      ROOT out = f32[8] add(c1, c2)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto chain_mod,
+                       ParseAndReturnVerifiedModule(kChainCtrlHlo));
+  EXPECT_THAT(ReshapeMover().Run(chain_mod.get()), IsOkAndHolds(true));
+  const HloInstruction* root =
+      chain_mod->entry_computation()->root_instruction();
+  ASSERT_EQ(root->operand(0)->opcode(), HloOpcode::kReshape);
+  ASSERT_EQ(root->operand(1)->opcode(), HloOpcode::kReshape);
+  EXPECT_THAT(root->operand(1)->operand(0)->control_predecessors(),
+              ::testing::ElementsAre(root->operand(0)));
+
+  // Control-dependent rearrange is not sunk and cascades across shared r0.
+  const std::string kRearrangeCtrlHlo = R"hlo(
+    HloModule rearrange_ctrl
+    ENTRY main {
+      p0 = f32[2,4] parameter(0)
+      p1 = f32[2,4] parameter(1)
+      tok = token[] after-all()
+      r0 = f32[8] reshape(p0)
+      r1 = f32[8] reshape(p1), control-predecessors={tok}
+      c1 = f32[8] negate(r0)
+      c2 = f32[8] add(r0, r1)
+      ROOT out = (f32[8], f32[8]) tuple(c1, c2)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto rctrl_mod,
+                       ParseAndReturnVerifiedModule(kRearrangeCtrlHlo));
+  EXPECT_THAT(ReshapeMover().Run(rctrl_mod.get()), IsOkAndHolds(false));
+}
+
+TEST_F(ReshapeMoverTest, HandlesImplicitScalarClampAndSelectOperands) {
+  // Scalar clamp bounds on both transpose and reshape operands.
+  const std::string kClampHlo = R"hlo(
+    HloModule scalar_clamp
+    ENTRY main {
+      p0 = f32[2,4] parameter(0)
+      p1 = f32[2,4] parameter(1)
+      lo = f32[] constant(-1.0)
+      hi = f32[] constant(1.0)
+      t0 = f32[4,2] transpose(p0), dimensions={1,0}
+      r1 = f32[8] reshape(p1)
+      ct = f32[4,2] clamp(lo, t0, hi)
+      cr = f32[8] clamp(lo, r1, hi)
+      ROOT out = (f32[4,2], f32[8]) tuple(ct, cr)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto clamp_mod, ParseAndReturnVerifiedModule(kClampHlo));
+  EXPECT_THAT(ReshapeMover().Run(clamp_mod.get()), IsOkAndHolds(true));
+  EXPECT_THAT(
+      clamp_mod->entry_computation()->root_instruction(),
+      GmockMatch(m::Tuple(
+          m::Transpose(m::Clamp(m::Constant(),
+                                m::Transpose(m::Transpose(m::Parameter(0))),
+                                m::Constant())),
+          m::Reshape(
+              m::Clamp(m::Constant(), m::Parameter(1), m::Constant())))));
+
+  // Scalar select predicate (including rank-0 sink) and scalar-only rearrange.
+  const std::string kSelectHlo = R"hlo(
+    HloModule scalar_select
+    ENTRY main {
+      cond = pred[] parameter(0)
+      a = f32[2,4] parameter(1)
+      b = f32[2,4] parameter(2)
+      sa = f32[] parameter(3)
+      sb = f32[] parameter(4)
+      ra = f32[8] reshape(a)
+      rb = f32[8] reshape(b)
+      rsa = f32[1] reshape(sa)
+      rsb = f32[1] reshape(sb)
+      sel = f32[8] select(cond, ra, rb)
+      sel0 = f32[1] select(cond, rsa, rsb)
+      ROOT out = (f32[8], f32[1]) tuple(sel, sel0)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto sel_mod, ParseAndReturnVerifiedModule(kSelectHlo));
+  ReshapeMover pass;
+  EXPECT_THAT(pass.Run(sel_mod.get()), IsOkAndHolds(true));
+  EXPECT_THAT(pass.Run(sel_mod.get()), IsOkAndHolds(false));
+  EXPECT_THAT(
+      sel_mod->entry_computation()->root_instruction(),
+      GmockMatch(m::Tuple(m::Reshape(m::Select(m::Parameter(0), m::Parameter(1),
+                                               m::Parameter(2))),
+                          m::Reshape(m::Select(m::Parameter(0), m::Parameter(3),
+                                               m::Parameter(4))))));
+
+  // Rearrange on scalar clamp bound alone is not a candidate; when shared with
+  // a scalar negate, negate is pruned while clamp still sinks its array arg.
+  const std::string kSharedScalarHlo = R"hlo(
+    HloModule shared_scalar
+    ENTRY main {
+      ps = f32[1] parameter(0)
+      pa = f32[2,4] parameter(1)
+      c0 = f32[8] constant({0, 1, 2, 3, 4, 5, 6, 7})
+      hi = f32[] constant(5.0)
+      rs = f32[] reshape(ps)
+      only_scalar = f32[8] clamp(rs, c0, c0)
+      ra = f32[8] reshape(pa)
+      mixed = f32[8] clamp(rs, ra, hi)
+      neg_s = f32[] negate(rs)
+      ROOT out = (f32[8], f32[8], f32[]) tuple(only_scalar, mixed, neg_s)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto shared_mod,
+                       ParseAndReturnVerifiedModule(kSharedScalarHlo));
+  EXPECT_THAT(pass.Run(shared_mod.get()), IsOkAndHolds(true));
+  EXPECT_THAT(pass.Run(shared_mod.get()), IsOkAndHolds(false));
+  const HloInstruction* sroot =
+      shared_mod->entry_computation()->root_instruction();
+  EXPECT_EQ(sroot->operand(0)->opcode(), HloOpcode::kClamp);
+  EXPECT_THAT(sroot->operand(1),
+              GmockMatch(m::Reshape(m::Clamp(m::Reshape(m::Parameter(0)),
+                                             m::Parameter(1), m::Constant()))));
+  EXPECT_THAT(sroot->operand(2),
+              GmockMatch(m::Negate(m::Reshape(m::Parameter(0)))));
+}
+
+TEST_F(ReshapeMoverTest, GuardsUnboundedAndBoundedDynamicRearranges) {
+  // Unbounded dynamic reshape is skipped without crashing or failing verifier.
+  const std::string kUnboundedHlo = R"hlo(
+    HloModule unbounded
+    ENTRY main {
+      p0 = f32[?,4] parameter(0)
+      p1 = f32[3,4] parameter(1)
+      r0 = f32[4,?] reshape(p0)
+      r1 = f32[4,3] reshape(p1)
+      ROOT sum = f32[4,3] add(r0, r1)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto unb_mod,
+                       ParseAndReturnUnverifiedModule(kUnboundedHlo));
+  EXPECT_THAT(ReshapeMover().Run(unb_mod.get()), IsOkAndHolds(false));
+
+  // Mixed static/dynamic, dynamic+constant, distinct >1-dyn input, and 0-sized
+  // dynamic reshapes are all skipped; matching single-dyn non-empty sinks.
+  const std::string kBoundedCleanHlo = R"hlo(
+    HloModule bounded_clean
+    ENTRY main {
+      ts = f32[2,4] parameter(0)
+      td = f32[<=2,4] parameter(1)
+      rd2 = f32[2,<=4] parameter(2)
+      m0 = f32[<=2,<=4] parameter(3)
+      m1 = f32[<=2,<=4] parameter(4)
+      d0 = f32[<=2,4] parameter(5)
+      d1 = f32[<=2,4] parameter(6)
+      z0 = f32[<=2,0] parameter(7)
+      z1 = f32[<=2,0] parameter(8)
+      c8 = f32[8] constant({0, 1, 2, 3, 4, 5, 6, 7})
+      t_s = f32[4,2] transpose(ts), dimensions={1,0}
+      t_d = f32[4,<=2] transpose(td), dimensions={1,0}
+      mix_t = f32[4,<=2] add(t_s, t_d)
+      r_d2 = f32[<=8] reshape(rd2)
+      dyn_c = f32[<=8] add(r_d2, c8)
+      rm0 = f32[<=8] reshape(m0)
+      rm1 = f32[<=8] reshape(m1)
+      multi_d = f32[<=8] add(rm0, rm1)
+      rz0 = f32[0] reshape(z0)
+      rz1 = f32[0] reshape(z1)
+      zero_d = f32[0] add(rz0, rz1)
+      rd0 = f32[<=8] reshape(d0)
+      rd1 = f32[<=8] reshape(d1)
+      ok_d = f32[<=8] add(rd0, rd1)
+      ROOT out = (f32[4,<=2], f32[<=8], f32[<=8], f32[0], f32[<=8])
+          tuple(mix_t, dyn_c, multi_d, zero_d, ok_d)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto dyn_mod,
+                       ParseAndReturnVerifiedModule(kBoundedCleanHlo));
+  EXPECT_THAT(ReshapeMover().Run(dyn_mod.get()), IsOkAndHolds(true));
+  const HloInstruction* droot =
+      dyn_mod->entry_computation()->root_instruction();
+  EXPECT_EQ(droot->operand(0)->opcode(), HloOpcode::kAdd);
+  EXPECT_EQ(droot->operand(1)->opcode(), HloOpcode::kAdd);
+  EXPECT_EQ(droot->operand(2)->opcode(), HloOpcode::kAdd);
+  EXPECT_EQ(droot->operand(3)->opcode(), HloOpcode::kAdd);
+  ASSERT_EQ(droot->operand(4)->opcode(), HloOpcode::kReshape);
+  EXPECT_TRUE(droot->operand(4)->operand(0)->shape().is_dynamic_dimension(0));
+}
+
+TEST_F(ReshapeMoverTest,
+       DeduplicatesRepeatedOperandsClearsSquareOriginAndPreservesMemorySpace) {
+  // Repeated single-user kRng stays single-user and folds under algsimp.
+  const std::string kRngHlo = R"hlo(
+    HloModule repeated_rng
+    ENTRY main {
+      p = pred[8] parameter(0)
+      rp = pred[2,4] reshape(p)
+      lo = f32[] constant(0.0)
+      hi = f32[] constant(1.0)
+      rng = f32[2,4] rng(lo, hi), distribution=rng_uniform
+      ROOT sel = f32[2,4] select(rp, rng, rng)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto rng_mod, ParseAndReturnVerifiedModule(kRngHlo));
+  EXPECT_THAT(ReshapeMover().Run(rng_mod.get()), IsOkAndHolds(true));
+  const HloInstruction* sel =
+      rng_mod->entry_computation()->root_instruction()->operand(0);
+  ASSERT_EQ(sel->opcode(), HloOpcode::kSelect);
+  EXPECT_EQ(sel->operand(1), sel->operand(2));
+  EXPECT_EQ(
+      rng_mod->entry_computation()->GetInstructionWithName("rng")->user_count(),
+      1);
+  EXPECT_THAT(
+      AlgebraicSimplifier(AlgebraicSimplifierOptions()).Run(rng_mod.get()),
+      IsOkAndHolds(true));
+  EXPECT_EQ(rng_mod->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kRng);
+
+  // Square f32[4,4] transpose clears original_value on new_elementwise,
+  // preserves it on the replacement transpose, and reuses one inverse transpose
+  // across repeated operands.
+  const std::string kOriginHlo = R"hlo(
+    HloModule square_origin
+    ENTRY main {
+      p = f32[4,4] parameter(0)
+      t = f32[4,4] transpose(p), dimensions={1,0}
+      ROOT sum = f32[4,4] add(t, t), origin={{"sum"}}
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto orig_mod, ParseAndReturnVerifiedModule(kOriginHlo));
+  EXPECT_THAT(ReshapeMover().Run(orig_mod.get()), IsOkAndHolds(true));
+  const HloInstruction* oroot =
+      orig_mod->entry_computation()->root_instruction();
+  ASSERT_EQ(oroot->opcode(), HloOpcode::kTranspose);
+  EXPECT_NE(oroot->original_value(), nullptr);
+  EXPECT_EQ(oroot->operand(0)->original_value(), nullptr);
+  EXPECT_EQ(oroot->operand(0)->operand(0), oroot->operand(0)->operand(1));
+
+  // Memory space: preserves S(1) and operand[0] minor_to_major on cross-space
+  // kCopy, preserves S(1) on mixed-space select operand, and skips cross-space
+  // reshape operands.
+  const std::string kMemSpaceHlo = R"hlo(
+    HloModule mem_space
+    ENTRY main {
+      p0 = f32[2,4]{0,1} parameter(0)
+      p1 = f32[2,4]{0,1} parameter(1)
+      pp = pred[2,4]{1,0} parameter(2)
+      pa = f32[2,4]{1,0} parameter(3)
+      px = f32[2,4]{1,0} parameter(4)
+      r0 = f32[8]{0} reshape(p0)
+      cp_r = f32[8]{0:S(1)} copy(r0)
+      t1 = f32[4,2]{1,0} transpose(p1), dimensions={1,0}
+      cp_t = f32[4,2]{1,0:S(1)} copy(t1)
+      rp = pred[8]{0} reshape(pp)
+      ra = f32[8]{0} reshape(pa)
+      cb = f32[8]{0:S(1)} constant({0, 1, 2, 3, 4, 5, 6, 7})
+      sel = f32[8]{0} select(rp, ra, cb)
+      rx = f32[8]{0:S(1)} reshape(px)
+      neg_x = f32[8]{0:S(1)} negate(rx)
+      ROOT out = (f32[8]{0:S(1)}, f32[4,2]{1,0:S(1)}, f32[8]{0}, f32[8]{0:S(1)})
+          tuple(cp_r, cp_t, sel, neg_x)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto ms_mod, ParseAndReturnVerifiedModule(kMemSpaceHlo));
+  ReshapeMover pass;
+  EXPECT_THAT(pass.Run(ms_mod.get()), IsOkAndHolds(true));
+  const HloInstruction* mroot = ms_mod->entry_computation()->root_instruction();
+  // cp_r -> S(1) reshape of S(1) copy with {0,1} matching p0.
+  ASSERT_EQ(mroot->operand(0)->opcode(), HloOpcode::kReshape);
+  EXPECT_EQ(mroot->operand(0)->shape().layout().memory_space(), 1);
+  const HloInstruction* new_cp_r = mroot->operand(0)->operand(0);
+  EXPECT_EQ(new_cp_r->shape().layout().memory_space(), 1);
+  EXPECT_EQ(new_cp_r->shape().layout().minor_to_major(),
+            new_cp_r->operand(0)->shape().layout().minor_to_major());
+  // cp_t -> S(1) transpose of S(1) copy with minor_to_major matching inv t1.
+  ASSERT_EQ(mroot->operand(1)->opcode(), HloOpcode::kTranspose);
+  const HloInstruction* new_cp_t = mroot->operand(1)->operand(0);
+  EXPECT_EQ(new_cp_t->shape().layout().memory_space(), 1);
+  EXPECT_EQ(new_cp_t->shape().layout().minor_to_major(),
+            new_cp_t->operand(0)->shape().layout().minor_to_major());
+  // sel -> S(0) reshape of S(0) select whose inverse-reshaped cb stays in S(1).
+  ASSERT_EQ(mroot->operand(2)->opcode(), HloOpcode::kReshape);
+  const HloInstruction* new_sel = mroot->operand(2)->operand(0);
+  EXPECT_EQ(new_sel->shape().layout().memory_space(), 0);
+  EXPECT_EQ(new_sel->operand(2)->shape().layout().memory_space(), 1);
+  // Cross-space reshape rx was not sunk.
+  EXPECT_EQ(mroot->operand(3)->opcode(), HloOpcode::kNegate);
+}
+
+TEST_F(ReshapeMoverTest, CascadingSharedRearrangeChainPrunesAndSinksLinearly) {
+  constexpr int kNumCandidates = 4000;
+  Shape in_shape = ShapeUtil::MakeShape(F32, {2, 4});
+  Shape out_shape = ShapeUtil::MakeShape(F32, {8});
+
+  auto build_chain = [&](bool block_tail) {
+    auto module = CreateNewVerifiedModule();
+    HloComputation::Builder b("entry");
+    HloInstruction* p =
+        b.AddInstruction(HloInstruction::CreateParameter(0, in_shape, "p"));
+    std::vector<HloInstruction*> rearranges;
+    rearranges.reserve(kNumCandidates + 1);
+    for (int i = 0; i <= kNumCandidates; ++i) {
+      rearranges.push_back(
+          b.AddInstruction(HloInstruction::CreateReshape(out_shape, p)));
+    }
+    std::vector<HloInstruction*> outputs;
+    outputs.reserve(kNumCandidates + 1);
+    for (int i = 0; i < kNumCandidates; ++i) {
+      outputs.push_back(b.AddInstruction(HloInstruction::CreateBinary(
+          out_shape, HloOpcode::kAdd, rearranges[i], rearranges[i + 1])));
+    }
+    if (block_tail) {
+      // Non-elementwise user on the final rearrange cascades to all candidates.
+      outputs.push_back(b.AddInstruction(HloInstruction::CreateSlice(
+          ShapeUtil::MakeShape(F32, {4}), rearranges.back(), {0}, {4}, {1})));
+    }
+    b.AddInstruction(HloInstruction::CreateTuple(outputs));
+    module->AddEntryComputation(b.Build());
+    return module;
+  };
+
+  auto blocked = build_chain(/*block_tail=*/true);
+  EXPECT_THAT(ReshapeMover().Run(blocked.get()), IsOkAndHolds(false));
+
+  auto unblocked = build_chain(/*block_tail=*/false);
+  ReshapeMover pass;
+  EXPECT_THAT(pass.Run(unblocked.get()), IsOkAndHolds(true));
+  EXPECT_THAT(pass.Run(unblocked.get()), IsOkAndHolds(false));
+  EXPECT_EQ(
+      unblocked->entry_computation()->root_instruction()->operand(0)->opcode(),
+      HloOpcode::kReshape);
 }
 
 }  // namespace
