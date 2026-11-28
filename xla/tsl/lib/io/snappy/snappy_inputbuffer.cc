@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -33,6 +34,11 @@ limitations under the License.
 
 namespace tsl {
 namespace io {
+namespace {
+constexpr size_t kMaxChunkBytes = 8 * 1024 * 1024;
+constexpr size_t kMaxTStringSize = std::numeric_limits<size_t>::max() >> 2;
+}  // namespace
+
 SnappyInputBuffer::SnappyInputBuffer(
     RandomAccessFile* file,
     size_t input_buffer_bytes,  // size of input_buffer_
@@ -44,6 +50,7 @@ SnappyInputBuffer::SnappyInputBuffer(
       input_buffer_(new char[input_buffer_capacity_]),
       output_buffer_(new char[output_buffer_capacity_]),
       next_in_(input_buffer_.get()),
+      next_out_(output_buffer_.get()),
       bytes_read_(0) {}
 
 absl::Status SnappyInputBuffer::ReadNBytes(int64_t bytes_to_read,
@@ -52,29 +59,42 @@ absl::Status SnappyInputBuffer::ReadNBytes(int64_t bytes_to_read,
     return absl::InvalidArgumentError(
         absl::StrCat("Can't read a negative number of bytes: ", bytes_to_read));
   }
+  if (result == nullptr) {
+    return absl::InvalidArgumentError("ReadNBytes() result is null.");
+  }
   result->clear();
-  result->resize_uninitialized(bytes_to_read);
-
-  char* result_ptr = result->mdata();
-
-  // Read as many bytes as possible from cache.
-  size_t bytes_read = ReadBytesFromCache(bytes_to_read, result_ptr);
-  bytes_to_read -= bytes_read;
-  result_ptr += bytes_read;
-
-  while (bytes_to_read > 0) {
-    // At this point we can be sure that cache has been emptied.
-    DCHECK_EQ(avail_out_, 0);
-
-    // Now that the cache is empty we need to inflate more data.
-    ABSL_RETURN_IF_ERROR(Inflate());
-
-    bytes_read = ReadBytesFromCache(bytes_to_read, result_ptr);
-    bytes_to_read -= bytes_read;
-    result_ptr += bytes_read;
+  if (file_ == nullptr) {
+    return absl::InvalidArgumentError("File is null.");
   }
 
-  return absl::OkStatus();
+  const uint64_t target = static_cast<uint64_t>(bytes_to_read);
+  const size_t cap =
+      static_cast<size_t>(std::min<uint64_t>(target, kMaxTStringSize));
+  size_t total = 0;
+  absl::Status s;
+  while (bytes_to_read > 0 && s.ok()) {
+    if (avail_out_ == 0) {
+      s = Inflate();
+      continue;
+    }
+    const size_t n =
+        static_cast<size_t>(std::min<uint64_t>(bytes_to_read, avail_out_));
+    if (n > kMaxTStringSize - total) {
+      s = absl::ResourceExhaustedError("Read exceeds maximum string size.");
+      break;
+    }
+    if (const size_t cur = result->size(); total + n > cur) {
+      result->resize_uninitialized(
+          target <= kMaxChunkBytes
+              ? cap
+              : std::max(total + n, cur <= cap / 2 ? cur * 2 : cap));
+    }
+    const size_t copied = ReadBytesFromCache(n, result->mdata() + total);
+    bytes_to_read -= static_cast<int64_t>(copied);
+    total += copied;
+  }
+  result->resize(total);
+  return s;
 }
 
 int64_t SnappyInputBuffer::Tell() const { return bytes_read_; }
@@ -84,6 +104,7 @@ absl::Status SnappyInputBuffer::Reset() {
   avail_in_ = 0;
   avail_out_ = 0;
   next_in_ = input_buffer_.get();
+  next_out_ = output_buffer_.get();
   bytes_read_ = 0;
   return absl::OkStatus();
 }
@@ -96,33 +117,38 @@ size_t SnappyInputBuffer::ReadBytesFromCache(size_t bytes_to_read,
     next_out_ += can_read_bytes;
     avail_out_ -= can_read_bytes;
   }
-  bytes_read_ += can_read_bytes;
+  const uint64_t room = std::numeric_limits<int64_t>::max() - bytes_read_;
+  bytes_read_ = can_read_bytes <= room
+                    ? bytes_read_ + static_cast<int64_t>(can_read_bytes)
+                    : std::numeric_limits<int64_t>::max();
   return can_read_bytes;
 }
 
 absl::Status SnappyInputBuffer::Inflate() {
   // Read length of compressed block.
-  uint32_t compressed_block_length;
+  uint32_t compressed_block_length = 0;
   ABSL_RETURN_IF_ERROR(ReadCompressedBlockLength(&compressed_block_length));
+  if (compressed_block_length == 0) {
+    return absl::DataLossError("Invalid zero-length compressed block.");
+  }
+  if (compressed_block_length > input_buffer_capacity_) {
+    return absl::ResourceExhaustedError(
+        absl::StrCat("Input buffer(size: ", input_buffer_capacity_,
+                     " bytes) too small. Should be larger than ",
+                     compressed_block_length, " bytes."));
+  }
 
   // If the entire block is not in cache do a read from file.
   if (avail_in_ < compressed_block_length) {
     ABSL_RETURN_IF_ERROR(ReadFromFile());
     if (avail_in_ < compressed_block_length) {
-      if (compressed_block_length > input_buffer_capacity_) {
-        return absl::ResourceExhaustedError(
-            absl::StrCat("Input buffer(size: ", input_buffer_capacity_,
-                         " bytes) too small. Should be larger than ",
-                         compressed_block_length, " bytes."));
-      } else {
-        return absl::DataLossError(
-            absl::StrCat("Failed to read ", compressed_block_length,
-                         " bytes from file. Possible data corruption."));
-      }
+      return absl::DataLossError(
+          absl::StrCat("Failed to read ", compressed_block_length,
+                       " bytes from file. Possible data corruption."));
     }
   }
 
-  size_t uncompressed_length;
+  size_t uncompressed_length = 0;
   if (!port::Snappy_GetUncompressedLength(next_in_, compressed_block_length,
                                           &uncompressed_length)) {
     return absl::DataLossError("Parsing error in Snappy_GetUncompressedLength");
@@ -153,10 +179,20 @@ absl::Status SnappyInputBuffer::Inflate() {
 
 absl::Status SnappyInputBuffer::ReadCompressedBlockLength(uint32_t* length) {
   *length = 0;
+  if (input_buffer_capacity_ == 0) {
+    return absl::ResourceExhaustedError(
+        "Input buffer(size: 0 bytes) too small.");
+  }
   size_t bytes_to_read = 4;
   while (bytes_to_read > 0) {
     if (avail_in_ == 0) {
-      ABSL_RETURN_IF_ERROR(ReadFromFile());
+      absl::Status s = ReadFromFile();
+      if (bytes_to_read < 4 && absl::IsOutOfRange(s)) {
+        return absl::DataLossError(
+            "Failed to read compressed block length. Possible data "
+            "corruption.");
+      }
+      ABSL_RETURN_IF_ERROR(s);
     }
     size_t readable = std::min(bytes_to_read, avail_in_);
 
@@ -174,8 +210,13 @@ absl::Status SnappyInputBuffer::ReadCompressedBlockLength(uint32_t* length) {
 }
 
 absl::Status SnappyInputBuffer::ReadFromFile() {
-  int bytes_to_read = input_buffer_capacity_;
-  char* read_location = reinterpret_cast<char*>(input_buffer_.get());
+  if (file_ == nullptr || avail_in_ >= input_buffer_capacity_) {
+    return file_ == nullptr ? absl::InvalidArgumentError("File is null.")
+                            : absl::ResourceExhaustedError(
+                                  "Input buffer has no free space.");
+  }
+  size_t bytes_to_read = input_buffer_capacity_;
+  char* read_location = input_buffer_.get();
 
   // If there are unread bytes in the input stream we move them to the head
   // of the stream to maximize the space available to read new data into.
@@ -191,21 +232,29 @@ absl::Status SnappyInputBuffer::ReadFromFile() {
     bytes_to_read -= avail_in_;
     read_location += avail_in_;
   }
+  next_in_ = input_buffer_.get();
+  const uint64_t room = std::numeric_limits<int64_t>::max() - file_pos_;
+  if (room == 0) {
+    return absl::OutOfRangeError("EOF reached");
+  }
+  bytes_to_read = static_cast<size_t>(std::min<uint64_t>(bytes_to_read, room));
   absl::string_view data;
   // Try to read enough data to fill up input_buffer_.
   absl::Status s = file_->Read(file_pos_, data,
                                absl::MakeSpan(read_location, bytes_to_read));
-  if (data.data() != read_location) {
+  if (data.size() > bytes_to_read ||
+      (!data.empty() && data.data() == nullptr)) {
+    return (!s.ok() && !absl::IsOutOfRange(s))
+               ? s
+               : absl::InternalError("Invalid RandomAccessFile::Read slice.");
+  }
+  if (!data.empty() && data.data() != read_location) {
     memmove(read_location, data.data(), data.size());
   }
 
-  // Since we moved unread data to the head of the input stream we can point
-  // next_in to the head of the input stream.
-  next_in_ = input_buffer_.get();
-
   // Note: data.size() could be different from bytes_to_read.
   avail_in_ += data.size();
-  file_pos_ += data.size();
+  file_pos_ += static_cast<int64_t>(data.size());
 
   if (!s.ok() && !absl::IsOutOfRange(s)) {
     return s;
