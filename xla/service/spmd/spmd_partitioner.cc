@@ -86,6 +86,7 @@ limitations under the License.
 #include "xla/service/computation_layout.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
+#include "xla/service/pattern_matcher.h"
 #include "xla/service/shape_inference.h"
 #include "xla/service/spmd/custom_call_handler.h"
 #include "xla/service/spmd/shardy/constants.h"
@@ -6557,7 +6558,10 @@ absl::Status SpmdPartitioningVisitor::HandleReduce(HloInstruction* hlo) {
         absl::c_any_of(hlo->dimensions(), [&](int64_t i) {
           return inputs[0].sharding().dimension(i) > 1;
         });
-    if (reduce_sharded_dimension) {
+    const bool use_shard_local_while_condition =
+        hlo == hlo->parent()->root_instruction() &&
+        partitioner_->IsShardLocalWhileCondition(hlo->parent());
+    if (reduce_sharded_dimension && !use_shard_local_while_condition) {
       if (inputs[0].sharding().HasPartialReplication()) {
         preserved_dims.push_back(inputs[0].base_shape().dimensions().size());
       }
@@ -6601,6 +6605,8 @@ absl::Status SpmdPartitioningVisitor::HandleReduce(HloInstruction* hlo) {
             inputs[0].sharding(), hlo->dimensions()),
         hlo->dimensions());
     if (local_reduce->shape().IsArray()) {
+      // Keep replicated sharding so DoPartition's root reshard does not add
+      // the all-reduce back.
       reduce->set_sharding(sharding);
     } else {
       reduce->set_sharding(HloSharding::Tuple(
@@ -7872,9 +7878,161 @@ int64_t SpmdPartitioner::CommunicationCostInBytes(HloInstruction* hlo) {
   module->set_spmd_output_sharding(entry_root->sharding());
 }
 
+namespace {
+
+// Returns true if a partition with a false predicate can stop without changing
+// its state.
+bool CanUseShardLocalWhileCondition(const HloInstruction* while_op) {
+  if (!while_op->shape().IsTuple() || !while_op->has_sharding() ||
+      !while_op->sharding().IsTuple()) {
+    return false;
+  }
+
+  const HloComputation* condition = while_op->while_condition();
+  const HloComputation* body = while_op->while_body();
+  const HloInstruction* reduce = condition->root_instruction();
+  if (reduce->opcode() != HloOpcode::kReduce ||
+      !reduce->operand(1)->IsConstant() ||
+      !reduce->operand(1)->literal().IsAll(false) ||
+      !Match(reduce->to_apply()->root_instruction(),
+             match::OrAnyOrder(match::Parameter(0), match::Parameter(1)))) {
+    return false;
+  }
+
+  const HloInstruction* body_root = body->root_instruction();
+  if (body_root->opcode() != HloOpcode::kTuple) {
+    return false;
+  }
+
+  const Shape& state_shape = while_op->shape();
+  const int64_t state_size = state_shape.tuple_shapes().size();
+  const HloInstruction* condition_state = condition->parameter_instruction(0);
+  const HloInstruction* body_state = body->parameter_instruction(0);
+  const HloInstruction* condition_predicate = reduce->operand(0);
+
+  auto is_state_leaf = [](const HloInstruction* instruction,
+                          const HloInstruction* state, int64_t index) {
+    return instruction->opcode() == HloOpcode::kGetTupleElement &&
+           instruction->operand(0) == state &&
+           instruction->tuple_index() == index;
+  };
+
+  // Each tuple element must pass through or use select(predicate, next, old).
+  std::function<bool(const HloInstruction*, const HloInstruction*)>
+      identical_predicate =
+          [&](const HloInstruction* lhs, const HloInstruction* rhs) {
+            if (lhs->opcode() == HloOpcode::kGetTupleElement ||
+                rhs->opcode() == HloOpcode::kGetTupleElement) {
+              return lhs->opcode() == HloOpcode::kGetTupleElement &&
+                     rhs->opcode() == HloOpcode::kGetTupleElement &&
+                     ShapeUtil::Equal(lhs->shape(), rhs->shape()) &&
+                     lhs->tuple_index() == rhs->tuple_index() &&
+                     lhs->operand(0) == condition_state &&
+                     rhs->operand(0) == body_state;
+            }
+            return lhs == rhs || lhs->Identical(*rhs, identical_predicate);
+          };
+
+  for (int64_t i = 0; i < state_size; ++i) {
+    const HloInstruction* update = body_root->operand(i);
+    if (!state_shape.tuple_shapes(i).IsArray()) {
+      return false;
+    }
+    if (is_state_leaf(update, body_state, i)) {
+      continue;
+    }
+    if (update->opcode() != HloOpcode::kSelect ||
+        !identical_predicate(condition_predicate, update->operand(0)) ||
+        !is_state_leaf(update->operand(2), body_state, i)) {
+      return false;
+    }
+  }
+
+  // All arrays must have the same tiled sharding so no resharding is needed.
+  const auto& state_shardings = while_op->sharding().tuple_elements();
+  if (state_shardings.empty() || state_shardings.size() != state_size) {
+    return false;
+  }
+  const HloSharding& state_sharding = state_shardings.front();
+  if (!state_sharding.IsTiled() || state_sharding.IsManualSubgroup() ||
+      state_sharding.HasPartialReplication()) {
+    return false;
+  }
+
+  auto has_tuple_sharding = [&](const HloInstruction* instruction) {
+    return instruction->has_sharding() && instruction->sharding().IsTuple() &&
+           instruction->sharding().tuple_elements().size() == state_size &&
+           absl::c_all_of(instruction->sharding().tuple_elements(),
+                          [&](const HloSharding& sharding) {
+                            return sharding == state_sharding;
+                          });
+  };
+  if (!has_tuple_sharding(condition_state) || !has_tuple_sharding(body_state) ||
+      !has_tuple_sharding(body_root)) {
+    return false;
+  }
+  for (int64_t i = 0; i < state_size; ++i) {
+    if (state_shardings[i] != state_sharding) {
+      return false;
+    }
+  }
+
+  auto has_local_computation = [&](const HloComputation* computation,
+                                   bool is_condition) {
+    auto has_array_sharding = [&](const HloInstruction* instruction) {
+      return instruction->shape().IsArray() && instruction->has_sharding() &&
+             instruction->sharding() == state_sharding;
+    };
+    for (const HloInstruction* instruction : computation->instructions()) {
+      if (!instruction->called_computations().empty() &&
+          !(is_condition && instruction == reduce)) {
+        return false;
+      }
+
+      if (is_condition && instruction == reduce) {
+        continue;
+      }
+      if (instruction->opcode() == HloOpcode::kParameter) {
+        continue;
+      } else if (instruction->opcode() == HloOpcode::kTuple) {
+        if (instruction != body_root) {
+          return false;
+        }
+      } else if (instruction->opcode() == HloOpcode::kConstant) {
+        if (!ShapeUtil::IsScalar(instruction->shape())) {
+          return false;
+        }
+      } else if (instruction->opcode() == HloOpcode::kGetTupleElement) {
+        if (instruction->operand(0) != computation->parameter_instruction(0) ||
+            !has_array_sharding(instruction)) {
+          return false;
+        }
+      } else if (instruction->opcode() == HloOpcode::kBroadcast) {
+        if (!ShapeUtil::IsScalar(instruction->operand(0)->shape()) ||
+            !has_array_sharding(instruction)) {
+          return false;
+        }
+      } else if (instruction->IsElementwise()) {
+        if (!has_array_sharding(instruction)) {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  return has_local_computation(condition, /*is_condition=*/true) &&
+         has_local_computation(body, /*is_condition=*/false);
+}
+
+}  // namespace
+
 absl::StatusOr<bool> SpmdPartitioner::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
+  shard_local_while_conditions_.clear();
   enable_rgv3_ =
       module->config().debug_options().xla_enable_rgv3_materialization();
   set_execution_threads(execution_threads);
@@ -7890,11 +8048,24 @@ absl::StatusOr<bool> SpmdPartitioner::RunImpl(
   // that unreduced sharding can be recovered at the end of this pass.
   ABSL_RETURN_IF_ERROR(ConvertUnreducedSharding(module, execution_threads));
 
+  std::unique_ptr<CallGraph> call_graph = CallGraph::Build(module);
+  for (HloComputation* computation : module->computations(execution_threads)) {
+    for (HloInstruction* instruction : computation->instructions()) {
+      // The cached result is per condition, so require a single caller.
+      if (instruction->opcode() == HloOpcode::kWhile &&
+          call_graph->GetNode(instruction->while_condition())
+                  .caller_callsites()
+                  .size() == 1 &&
+          CanUseShardLocalWhileCondition(instruction)) {
+        shard_local_while_conditions_.insert(instruction->while_condition());
+      }
+    }
+  }
+
   SpmdLogger logger(options_.report_instruction_count,
                     /*disabled=*/!VLOG_IS_ON(1));
   auto program_shape = module->entry_computation()->ComputeProgramShape();
   int64_t next_channel_id = hlo_query::NextChannelId(*module);
-  std::unique_ptr<CallGraph> call_graph = CallGraph::Build(module);
   ABSL_RETURN_IF_ERROR(
       call_graph->VisitNodes([&](const CallGraphNode& node) -> absl::Status {
         HloComputation* computation = node.computation();

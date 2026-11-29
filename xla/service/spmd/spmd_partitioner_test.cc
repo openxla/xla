@@ -38,6 +38,7 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -85,6 +86,73 @@ using ::testing::Property;
 using ::testing::UnorderedElementsAre;
 using ::xla::test_only::ShardingFormatPicker;
 namespace op = xla::testing::opcode_matchers;
+
+std::string MakeWhileShardLocalConditionHlo(
+    absl::string_view body_update, absl::string_view body_mask_direction = "LT",
+    absl::string_view extra_body_instruction = "") {
+  return absl::StrReplaceAll(
+      R"(
+HloModule while_shard_local_condition
+
+or_reduction {
+  lhs = pred[] parameter(0)
+  rhs = pred[] parameter(1)
+  ROOT result = pred[] or(lhs, rhs)
+}
+
+while_body {
+  state = (s32[4], s32[4]) parameter(0),
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}}
+  value = s32[4] get-tuple-element(state), index=0,
+    sharding={devices=[2]<=[2]}
+  limit = s32[4] get-tuple-element(state), index=1,
+    sharding={devices=[2]<=[2]}
+  active = pred[4] compare(value, limit), direction=$body_mask_direction,
+    sharding={devices=[2]<=[2]}
+  one = s32[] constant(1)
+  ones = s32[4] broadcast(one), dimensions={},
+    sharding={devices=[2]<=[2]}
+  incremented = s32[4] add(value, ones),
+    sharding={devices=[2]<=[2]}
+  $extra_body_instruction
+  new_value = s32[4] $body_update,
+    sharding={devices=[2]<=[2]}
+  ROOT result = (s32[4], s32[4]) tuple(new_value, limit),
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}}
+}
+
+while_condition {
+  state = (s32[4], s32[4]) parameter(0),
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}}
+  value = s32[4] get-tuple-element(state), index=0,
+    sharding={devices=[2]<=[2]}
+  limit = s32[4] get-tuple-element(state), index=1,
+    sharding={devices=[2]<=[2]}
+  active = pred[4] compare(value, limit), direction=LT,
+    sharding={devices=[2]<=[2]}
+  false_value = pred[] constant(false)
+  ROOT continue = pred[] reduce(active, false_value),
+    dimensions={0}, to_apply=or_reduction
+}
+
+ENTRY main {
+  zero = s32[] constant(0)
+  initial = s32[4] broadcast(zero), dimensions={},
+    sharding={devices=[2]<=[2]}
+  limit = s32[4] parameter(0), sharding={devices=[2]<=[2]}
+  state = (s32[4], s32[4]) tuple(initial, limit),
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}}
+  loop = (s32[4], s32[4]) while(state),
+    condition=while_condition, body=while_body,
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}}
+  ROOT result = s32[4] get-tuple-element(loop), index=0,
+    sharding={devices=[2]<=[2]}
+}
+)",
+      {{"$body_update", body_update},
+       {"$body_mask_direction", body_mask_direction},
+       {"$extra_body_instruction", extra_body_instruction}});
+}
 
 std::vector<std::vector<int64_t>> ReplicaGroupsToVecOfVec(
     const std::vector<ReplicaGroup>& replica_groups) {
@@ -7138,6 +7206,237 @@ ENTRY entry {
   auto zero = AllOf(op::Parameter(0), op::Shape("s32[]"));
   const auto root = module->entry_computation()->root_instruction();
   EXPECT_THAT(root, AllOf(op::While(zero), op::Shape("s32[]")));
+}
+
+TEST_P(SpmdPartitioningTest, WhileShardLocalCondition) {
+  const std::string hlo_string = MakeWhileShardLocalConditionHlo(
+      "select(active, incremented, value)", "LT");
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+
+  HloInstruction* while_instruction =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(while_instruction, nullptr);
+  EXPECT_THAT(while_instruction->while_condition()->root_instruction(),
+              op::Reduce());
+}
+
+TEST_P(SpmdPartitioningTest, WhileShardLocalConditionSharedCondition) {
+  absl::string_view hlo_string = R"(
+HloModule batched_whiles_sharing_condition
+
+or_reduction {
+  lhs = pred[] parameter(0)
+  rhs = pred[] parameter(1)
+  ROOT result = pred[] or(lhs, rhs)
+}
+
+masked_body {
+  state = (s32[4], s32[4]) parameter(0),
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}}
+  value = s32[4] get-tuple-element(state), index=0,
+    sharding={devices=[2]<=[2]}
+  limit = s32[4] get-tuple-element(state), index=1,
+    sharding={devices=[2]<=[2]}
+  active = pred[4] compare(value, limit), direction=LT,
+    sharding={devices=[2]<=[2]}
+  one = s32[] constant(1)
+  ones = s32[4] broadcast(one), dimensions={},
+    sharding={devices=[2]<=[2]}
+  incremented = s32[4] add(value, ones),
+    sharding={devices=[2]<=[2]}
+  new_value = s32[4] select(active, incremented, value),
+    sharding={devices=[2]<=[2]}
+  ROOT result = (s32[4], s32[4]) tuple(new_value, limit),
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}}
+}
+
+unmasked_body {
+  state = (s32[4], s32[4]) parameter(0),
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}}
+  value = s32[4] get-tuple-element(state), index=0,
+    sharding={devices=[2]<=[2]}
+  limit = s32[4] get-tuple-element(state), index=1,
+    sharding={devices=[2]<=[2]}
+  one = s32[] constant(1)
+  ones = s32[4] broadcast(one), dimensions={},
+    sharding={devices=[2]<=[2]}
+  new_value = s32[4] add(value, ones),
+    sharding={devices=[2]<=[2]}
+  ROOT result = (s32[4], s32[4]) tuple(new_value, limit),
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}}
+}
+
+shared_condition {
+  state = (s32[4], s32[4]) parameter(0),
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}}
+  value = s32[4] get-tuple-element(state), index=0,
+    sharding={devices=[2]<=[2]}
+  limit = s32[4] get-tuple-element(state), index=1,
+    sharding={devices=[2]<=[2]}
+  active = pred[4] compare(value, limit), direction=LT,
+    sharding={devices=[2]<=[2]}
+  false_value = pred[] constant(false)
+  ROOT continue = pred[] reduce(active, false_value),
+    dimensions={0}, to_apply=or_reduction
+}
+
+ENTRY main {
+  zero = s32[] constant(0)
+  initial = s32[4] broadcast(zero), dimensions={},
+    sharding={devices=[2]<=[2]}
+  limit = s32[4] parameter(0), sharding={devices=[2]<=[2]}
+  state = (s32[4], s32[4]) tuple(initial, limit),
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}}
+  masked_loop = (s32[4], s32[4]) while(state),
+    condition=shared_condition, body=masked_body,
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}}
+  unmasked_loop = (s32[4], s32[4]) while(state),
+    condition=shared_condition, body=unmasked_body,
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}}
+  ROOT result = ((s32[4], s32[4]), (s32[4], s32[4])) tuple(
+      masked_loop, unmasked_loop),
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]},
+              {devices=[2]<=[2]}, {devices=[2]<=[2]}}
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kWhile), 2);
+  for (HloComputation* computation : module->computations()) {
+    for (HloInstruction* instruction : computation->instructions()) {
+      if (instruction->opcode() != HloOpcode::kWhile) {
+        continue;
+      }
+      EXPECT_THAT(instruction->while_condition()->root_instruction(),
+                  op::AllReduce(op::Reduce()));
+    }
+  }
+}
+
+// Unsupported body operations keep the global condition.
+TEST_P(SpmdPartitioningTest, WhileShardLocalConditionUnsupportedOp) {
+  const std::string hlo_string = MakeWhileShardLocalConditionHlo(
+      "select(active, incremented, value)", "LT",
+      R"(unsupported_call = () custom-call(value),
+      custom_call_target="test.unsupported_while_op",
+      custom_call_has_side_effect=false, sharding={maximal device=0})");
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+
+  HloInstruction* while_instruction =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(while_instruction, nullptr);
+  EXPECT_THAT(while_instruction->while_condition()->root_instruction(),
+              op::AllReduce(op::Reduce()));
+}
+
+TEST_P(SpmdPartitioningTest, WhileShardLocalConditionMismatchedMask) {
+  const std::string hlo_string = MakeWhileShardLocalConditionHlo(
+      "select(active, incremented, value)", "LE");
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+
+  HloInstruction* while_instruction =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(while_instruction, nullptr);
+  EXPECT_THAT(while_instruction->while_condition()->root_instruction(),
+              op::AllReduce(op::Reduce()));
+}
+
+TEST_P(SpmdPartitioningTest, WhileShardLocalConditionUnmaskedUpdate) {
+  const std::string hlo_string =
+      MakeWhileShardLocalConditionHlo("copy(incremented)", "LT");
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+
+  HloInstruction* while_instruction =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(while_instruction, nullptr);
+  EXPECT_THAT(while_instruction->while_condition()->root_instruction(),
+              op::AllReduce(op::Reduce()));
+}
+
+TEST_P(SpmdPartitioningTest, WhileShardLocalConditionUnmaskedCounter) {
+  // The unmasked replicated counter keeps the loop condition global.
+  absl::string_view hlo_string = R"(
+HloModule batched_while_replicated_state
+
+or_reduction {
+  lhs = pred[] parameter(0)
+  rhs = pred[] parameter(1)
+  ROOT result = pred[] or(lhs, rhs)
+}
+
+while_body {
+  state = (s32[4], s32[4], s32[]) parameter(0),
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}, {replicated}}
+  value = s32[4] get-tuple-element(state), index=0,
+    sharding={devices=[2]<=[2]}
+  limit = s32[4] get-tuple-element(state), index=1,
+    sharding={devices=[2]<=[2]}
+  count = s32[] get-tuple-element(state), index=2,
+    sharding={replicated}
+  active = pred[4] compare(value, limit), direction=LT,
+    sharding={devices=[2]<=[2]}
+  one = s32[] constant(1)
+  ones = s32[4] broadcast(one), dimensions={},
+    sharding={devices=[2]<=[2]}
+  incremented = s32[4] add(value, ones),
+    sharding={devices=[2]<=[2]}
+  new_value = s32[4] select(active, incremented, value),
+    sharding={devices=[2]<=[2]}
+  new_count = s32[] add(count, one),
+    sharding={replicated}
+  ROOT result = (s32[4], s32[4], s32[]) tuple(
+      new_value, limit, new_count),
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}, {replicated}}
+}
+
+while_condition {
+  state = (s32[4], s32[4], s32[]) parameter(0),
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}, {replicated}}
+  value = s32[4] get-tuple-element(state), index=0,
+    sharding={devices=[2]<=[2]}
+  limit = s32[4] get-tuple-element(state), index=1,
+    sharding={devices=[2]<=[2]}
+  active = pred[4] compare(value, limit), direction=LT,
+    sharding={devices=[2]<=[2]}
+  false_value = pred[] constant(false)
+  ROOT continue = pred[] reduce(active, false_value),
+    dimensions={0}, to_apply=or_reduction
+}
+
+ENTRY main {
+  zero = s32[] constant(0)
+  initial = s32[4] broadcast(zero), dimensions={},
+    sharding={devices=[2]<=[2]}
+  limit = s32[4] parameter(0),
+    sharding={devices=[2]<=[2]}
+  state = (s32[4], s32[4], s32[]) tuple(initial, limit, zero),
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}, {replicated}}
+  loop = (s32[4], s32[4], s32[]) while(state),
+    condition=while_condition,
+    body=while_body,
+    sharding={{devices=[2]<=[2]}, {devices=[2]<=[2]}, {replicated}}
+  ROOT result = (s32[4], s32[]) tuple(loop#0, loop#2),
+    sharding={{devices=[2]<=[2]}, {replicated}}
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+
+  HloInstruction* while_instruction =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(while_instruction, nullptr);
+  EXPECT_THAT(while_instruction->while_condition()->root_instruction(),
+              op::AllReduce(op::Reduce()));
 }
 
 TEST_P(SpmdPartitioningTest, ReshardManualSubgroupToReplicated) {
