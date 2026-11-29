@@ -17,14 +17,18 @@ limitations under the License.
 #define XLA_HLO_TRANSLATE_HLO_TO_MHLO_HLO_FUNCTION_IMPORTER_H_
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -34,6 +38,7 @@ limitations under the License.
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Location.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Region.h"
@@ -45,6 +50,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
+#include "xla/mlir_hlo/utils/unregistered_attributes.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/xla_data.pb.h"
 
@@ -136,7 +142,13 @@ class HloFunctionImporter {
         symbol_table_(symbol_table),
         builder_(builder),
         function_map_(function_map),
-        flatten_computation_args_result_(flatten_computation_args_result) {
+        flatten_computation_args_result_(flatten_computation_args_result),
+        sharding_attr_(builder_->getStringAttr(kMhloSharding)),
+        frontend_attr_(builder_->getStringAttr(kMhloFrontendAttributes)),
+        orig_val_attr_(builder_->getStringAttr(kMhloOriginalValueAttr)),
+        call_target_attr_(builder_->getStringAttr("call_target_name")),
+        side_effect_attr_(builder_->getStringAttr("has_side_effect")),
+        api_version_attr_(builder_->getStringAttr("api_version")) {
     context_->loadDialect<mlir::arith::ArithDialect>();
     context_->loadDialect<mlir::func::FuncDialect>();
     context_->loadDialect<mlir::mhlo::MhloDialect>();
@@ -231,6 +243,11 @@ class HloFunctionImporter {
   // padding low and padding high for each of the spatial dimensions.
   mlir::NamedAttribute ConvertPadding(llvm::ArrayRef<int64_t> padding);
 
+  mlir::Location GetInstructionLocation(const HloInstruction* instruction);
+  mlir::Attribute ConvertCachedSharding(
+      const HloSharding& sharding,
+      const std::shared_ptr<const HloSharding>& owner);
+
   mlir::MLIRContext* context_;
 
   // SymbolTable to which new functions should be inserted.
@@ -241,15 +258,26 @@ class HloFunctionImporter {
   // Mapping from HloComputation to the created MLIR function.
   std::unordered_map<const HloComputation*, mlir::func::FuncOp>* function_map_;
 
-  // Mapping from HloInstructions to the associative MLIR values.
-  std::unordered_map<const HloInstruction*, mlir::Value> instruction_value_map_;
+  // Computation-scoped mapping from HloInstructions to their MLIR values.
+  llvm::DenseMap<const HloInstruction*, mlir::Value> instruction_value_map_;
 
   bool flatten_computation_args_result_;
+
+  mlir::StringAttr sharding_attr_, frontend_attr_, orig_val_attr_;
+  mlir::StringAttr call_target_attr_, side_effect_attr_, api_version_attr_;
 
   // Memo of the stack frame locations built for the imported instructions,
   // indexed by frame id (see GetLocationFromFrameIndex). One importer imports
   // computations of one module, whose frame table the memo mirrors.
   llvm::SmallVector<mlir::LocationAttr> frame_locations_;
+  llvm::StringMap<mlir::StringAttr> string_attr_cache_;
+  llvm::DenseMap<std::pair<mlir::StringAttr, mlir::LocationAttr>,
+                 mlir::LocationAttr>
+      name_loc_cache_;
+  llvm::DenseMap<const HloSharding*,
+                 std::pair<std::shared_ptr<const HloSharding>, mlir::Attribute>>
+      sharding_ptr_cache_;
+  llvm::StringMap<mlir::Attribute> sharding_key_cache_;
 };
 
 // Returns a StringAttr that carries a prettyprinted representation of the

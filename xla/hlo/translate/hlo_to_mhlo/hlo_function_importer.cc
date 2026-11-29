@@ -20,8 +20,10 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -34,8 +36,13 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -58,10 +65,10 @@ limitations under the License.
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/LLVM.h"
 #include "stablehlo/dialect/Base.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "xla/array.h"
 #include "xla/comparison_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -71,6 +78,9 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_original_value.h"
 #include "xla/hlo/ir/hlo_sharding.h"
+#include "xla/hlo/ir/mesh_and_axis.h"
+#include "xla/hlo/ir/named_sharding.h"
+#include "xla/hlo/ir/tile_assignment.h"
 #include "xla/hlo/translate/hlo_to_mhlo/async_importer.h"
 #include "xla/hlo/translate/hlo_to_mhlo/attribute_importer.h"
 #include "xla/hlo/translate/hlo_to_mhlo/custom_call_importer.h"
@@ -83,6 +93,7 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/protobuf_util.h"
 #include "xla/service/hlo.pb.h"
+#include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/util.h"
@@ -158,27 +169,106 @@ bool FoldGetTupleElementOfTuple(mlir::stablehlo::GetTupleElementOp op) {
   return false;
 }
 
-// Clean up the GetTupleElementOp, created during the flattening of
-// tuple arguments and return values, if eligible for folding. Removal of
-// get-tuple-element can transitively make the defining TupleOp dead to be
-// removed subsequently.
-void CleanUpTupleOps(mlir::Block* block, mlir::OpBuilder* builder) {
-  bool changed = true;
-  llvm::SmallVector<Value> folded_results;
-
-  while (changed) {
-    changed = false;
-    for (Operation& op : llvm::make_early_inc_range(block->getOperations())) {
-      if (auto get_tuple_op =
-              llvm::dyn_cast<mlir::stablehlo::GetTupleElementOp>(op)) {
-        changed = FoldGetTupleElementOfTuple(get_tuple_op);
-      } else if (llvm::isa<mlir::stablehlo::TupleOp>(op) &&
-                 mlir::isOpTriviallyDead(&op)) {
-        op.erase();
-        changed = true;
-      }
+// Folds GetTupleElementOp(TupleOp) chains in one forward pass and erases dead
+// pure TupleOps (including empty tuples) in reverse topological order.
+void CleanUpTupleOps(mlir::Block* block) {
+  llvm::SmallVector<mlir::stablehlo::TupleOp> tuple_ops;
+  for (Operation& op : llvm::make_early_inc_range(block->getOperations())) {
+    if (auto gte = llvm::dyn_cast<mlir::stablehlo::GetTupleElementOp>(op)) {
+      FoldGetTupleElementOfTuple(gte);
+    } else if (auto tuple_op = llvm::dyn_cast<mlir::stablehlo::TupleOp>(op)) {
+      tuple_ops.push_back(tuple_op);
     }
   }
+  for (mlir::stablehlo::TupleOp op : llvm::reverse(tuple_ops)) {
+    if (op->use_empty()) op.erase();
+  }
+}
+
+// Encodes all syntactic fields of a metadata-free non-tuple leaf sharding
+// without materializing lazy tile arrays; returns false to use `ToString`.
+bool EncodeShardingCacheKey(const HloSharding& s,
+                            llvm::SmallVectorImpl<char>& key) {
+  if (s.IsTuple() || !s.metadata().empty()) return false;
+  auto put = [&](auto v) {
+    static_assert(std::is_integral_v<decltype(v)>);
+    const char* p = reinterpret_cast<const char*>(&v);
+    key.append(p, p + sizeof(v));
+  };
+  auto put_span = [&](auto sp) {
+    put(static_cast<uint64_t>(sp.size()));
+    if (!sp.empty()) {
+      const char* p = reinterpret_cast<const char*>(sp.data());
+      key.append(p, p + sp.size() * sizeof(sp[0]));
+    }
+  };
+  auto put_tile = [&](const TileAssignment& ta) {
+    if (const auto& iota = ta.iota()) {
+      put(uint8_t{1});
+      put_span(iota->dims());
+      put_span(iota->reshape_dims());
+      put_span(iota->transpose_perm());
+      return true;
+    }
+    const Array<int64_t>* arr = ta.array_ptr();
+    if (arr == nullptr || arr->num_elements() > 1024) return false;
+    put(uint8_t{0});
+    put_span(arr->dimensions());
+    const size_t n = static_cast<size_t>(arr->num_elements());
+    put_span(absl::MakeConstSpan(n > 0 ? arr->data() : nullptr, n));
+    return true;
+  };
+  if (s.UseNamedShardingLeaf()) {
+    const NamedSharding& ns = s.named_sharding();
+    if (!ns.metadata().empty()) return false;
+    auto put_axes = [&](absl::Span<const AxisRef> axes) {
+      put(static_cast<uint64_t>(axes.size()));
+      for (const AxisRef& ax : axes) {
+        put(ax.mesh_axis_index());
+        auto sub = ax.sub_axis_info();
+        put(uint8_t{sub.has_value()});
+        if (sub) {
+          put(sub->pre_size);
+          put(sub->size);
+        }
+      }
+    };
+    const Mesh& mesh = ns.mesh();
+    put(uint8_t{3});
+    put(static_cast<uint8_t>(ns.reduction_op()));
+    if (!put_tile(mesh.device_assignment())) return false;
+    put(static_cast<uint64_t>(mesh.axis_names().size()));
+    for (const std::string& name : mesh.axis_names()) {
+      put_span(absl::MakeConstSpan(name.data(), name.size()));
+    }
+    put(static_cast<uint64_t>(ns.dim_shardings().size()));
+    for (const auto& ds : ns.dim_shardings()) {
+      put(uint8_t{ds.is_closed()});
+      put_axes(ds.axes());
+    }
+    put_axes(ns.replicated_axes());
+    put_axes(ns.unreduced_axes());
+    put_axes(ns.manual_axes());
+    return true;
+  }
+  const HloSharding::ShardGroup& sg = s.GetShardGroup();
+  const uint8_t sg_kind = sg.shard_as ? 1 : (sg.shard_like ? 2 : 0);
+  put(uint8_t{2});
+  put(static_cast<uint8_t>(s.reduction_op()));
+  put(static_cast<uint8_t>(
+      s.IsReplicatedLeaf() | (s.IsManualLeaf() << 1) |
+      (s.IsUnknownLeaf() << 2) | (s.IsUnreducedLeaf() << 3) |
+      (s.IsSingleDeviceLeaf() << 4) | (s.ReplicateOnLastTileDim() << 5)));
+  put(sg_kind);
+  if (sg_kind != 0) put(sg.shard_group_id);
+  put(static_cast<uint64_t>(s.subgroup_types().size()));
+  for (OpSharding::Type t : s.subgroup_types()) put(static_cast<int32_t>(t));
+  if (s.IsTiledLeaf()) return put_tile(s.tile_assignment());
+  if (s.IsSingleDeviceLeaf() && !s.IsReplicatedLeaf() && !s.IsManualLeaf() &&
+      !s.IsUnknownLeaf() && !s.IsUnreducedLeaf()) {
+    put(s.tile_assignment().first());
+  }
+  return true;
 }
 
 llvm::ArrayRef<int64_t> ToArrayRef(absl::Span<const int64_t> span) {
@@ -437,16 +527,18 @@ absl::StatusOr<FuncOp> HloFunctionImporter::ImportAsFunc(
     HloParameterInstruction* parameter =
         Cast<HloParameterInstruction>(instruction);
     mlir::Attribute frontend_attributes =
-        parameter->frontend_attributes().map_size() > 0
+        parameter->has_frontend_attributes()
             ? GetFrontendAttributes(*builder_, parameter->frontend_attributes())
             : mlir::Attribute();
+    const mlir::Location param_loc = GetInstructionLocation(instruction);
 
     if (flatten_computation_args_result_) {
       int64_t leaf_count = ShapeUtil::GetLeafCount(parameter->shape());
+      std::shared_ptr<const HloSharding> param_sharding =
+          parameter->has_sharding() ? parameter->sharding_ptr() : nullptr;
       ArrayRef<HloSharding> flattened_shardings =
-          parameter->has_sharding()
-              ? FlattenTupleSharding(parameter->sharding())
-              : ArrayRef<HloSharding>();
+          param_sharding ? FlattenTupleSharding(*param_sharding)
+                         : ArrayRef<HloSharding>();
       if (!flattened_shardings.empty() &&
           leaf_count != flattened_shardings.size()) {
         return Internal("Expected %d leaf parameters but got %d",
@@ -464,11 +556,12 @@ absl::StatusOr<FuncOp> HloFunctionImporter::ImportAsFunc(
           [&](const Shape& subshape, const ShapeIndex& index) {
             mlir::NamedAttrList argAttrs(function.getArgAttrDict(arg_index));
             if (!flattened_shardings.empty()) {
-              argAttrs.set(xla::kMhloSharding,
-                           ConvertSharding(flattened_shardings[i], builder_));
+              argAttrs.set(sharding_attr_,
+                           ConvertCachedSharding(flattened_shardings[i],
+                                                 param_sharding));
             }
             if (frontend_attributes) {
-              argAttrs.set(xla::kMhloFrontendAttributes, frontend_attributes);
+              argAttrs.set(frontend_attr_, frontend_attributes);
             }
             if (parameter->parameter_replicated_at_leaf_buffers() &&
                 parameter->parameter_replicated_at_leaf_buffers()->at(i)) {
@@ -484,33 +577,30 @@ absl::StatusOr<FuncOp> HloFunctionImporter::ImportAsFunc(
               if (orig_array.has_value()) {
                 OriginalValue leaf_ov(subshape);
                 *leaf_ov.mutable_original_array({}) = *orig_array;
-                argAttrs.set(xla::kMhloOriginalValueAttr,
+                argAttrs.set(orig_val_attr_,
                              ConvertOriginalValue(leaf_ov, builder_));
               }
             }
             // NOTE: since we are flattening args, all arguments will share the
             // same location as the tuple parameter instruction.
-            function.getArgument(arg_index).setLoc(
-                mlir::hlo::GenerateInstructionLocation(instruction, context_,
-                                                       &frame_locations_));
+            function.getArgument(arg_index).setLoc(param_loc);
             funcArgAttrs[arg_index++] = argAttrs.getDictionary(context_);
             ++i;
           });
     } else {
       mlir::NamedAttrList argAttrs(function.getArgAttrDict(arg_index));
       if (parameter->has_sharding()) {
-        argAttrs.set(xla::kMhloSharding,
-                     ConvertSharding(parameter->sharding(), builder_));
+        argAttrs.set(sharding_attr_,
+                     ConvertCachedSharding(parameter->sharding(),
+                                           parameter->sharding_ptr()));
       }
       if (parameter->original_value()) {
         argAttrs.set(
-            xla::kMhloOriginalValueAttr,
+            orig_val_attr_,
             ConvertOriginalValue(*parameter->original_value(), builder_));
       }
       if (frontend_attributes) {
-        argAttrs.set(
-            xla::kMhloFrontendAttributes,
-            GetFrontendAttributes(*builder_, parameter->frontend_attributes()));
+        argAttrs.set(frontend_attr_, frontend_attributes);
       }
       if (parameter->parameter_replicated_at_leaf_buffers().has_value()) {
         bool nontrival = false;
@@ -525,9 +615,7 @@ absl::StatusOr<FuncOp> HloFunctionImporter::ImportAsFunc(
                        builder_->getBoolArrayAttr(replicated_at_leaf_buffers));
         }
       }
-      function.getArgument(arg_index).setLoc(
-          mlir::hlo::GenerateInstructionLocation(instruction, context_,
-                                                 &frame_locations_));
+      function.getArgument(arg_index).setLoc(param_loc);
       funcArgAttrs[arg_index++] = argAttrs.getDictionary(context_);
     }
   }
@@ -537,13 +625,15 @@ absl::StatusOr<FuncOp> HloFunctionImporter::ImportAsFunc(
   // multiple sharding values for a single token output.
   bool is_token = computation.root_instruction()->shape().IsToken();
   if (is_token && computation.root_instruction()->has_sharding()) {
+    const HloInstruction* root = computation.root_instruction();
     function.setResultAttr(
-        0, xla::kMhloSharding,
-        ConvertSharding(computation.root_instruction()->sharding(), builder_));
+        0, sharding_attr_,
+        ConvertCachedSharding(root->sharding(), root->sharding_ptr()));
   }
   if (!is_token && computation.root_instruction()->has_sharding()) {
-    ArrayRef<HloSharding> ret_shardings =
-        computation.root_instruction()->sharding();
+    std::shared_ptr<const HloSharding> root_sharding =
+        computation.root_instruction()->sharding_ptr();
+    ArrayRef<HloSharding> ret_shardings = *root_sharding;
     if (flatten_computation_args_result_) {
       ret_shardings = FlattenTupleSharding(ret_shardings.front());
     }
@@ -560,7 +650,8 @@ absl::StatusOr<FuncOp> HloFunctionImporter::ImportAsFunc(
     for (const auto& [ret_index, ret_sharding] :
          llvm::enumerate(ret_shardings)) {
       mlir::NamedAttrList attrs(funcResultAttrs[ret_index]);
-      attrs.set(xla::kMhloSharding, ConvertSharding(ret_sharding, builder_));
+      attrs.set(sharding_attr_,
+                ConvertCachedSharding(ret_sharding, root_sharding));
       funcResultAttrs[ret_index] = attrs.getDictionary(function.getContext());
       anyChanged = true;
     }
@@ -617,6 +708,12 @@ absl::Status HloFunctionImporter::ImportAsRegion(
 absl::StatusOr<Value> HloFunctionImporter::ImportInstructionsImpl(
     const HloComputation& computation,
     const llvm::SmallVectorImpl<Value>& arguments, mlir::OpBuilder* builder) {
+  llvm::DenseMap<const HloInstruction*, Value> saved_value_map;
+  std::swap(instruction_value_map_, saved_value_map);
+  llvm::scope_exit restore_value_map(
+      [&] { std::swap(instruction_value_map_, saved_value_map); });
+  instruction_value_map_.reserve(computation.instruction_count());
+
   // Setup the input parameters.
   const int num_parameters = computation.num_parameters();
 
@@ -626,6 +723,9 @@ absl::StatusOr<Value> HloFunctionImporter::ImportInstructionsImpl(
   }
 
   for (auto instruction : computation.MakeInstructionPostOrder()) {
+    if (instruction->opcode() == HloOpcode::kParameter) {
+      continue;
+    }
     ABSL_ASSIGN_OR_RETURN(auto operands, GetOperands(instruction));
     ABSL_ASSIGN_OR_RETURN(
         auto new_operation,
@@ -715,7 +815,7 @@ absl::Status HloFunctionImporter::ImportInstructions(
     CreateReturnOp(builder, loc, result, block->getParentOp()->getDialect());
   }
 
-  CleanUpTupleOps(block, &builder);
+  CleanUpTupleOps(block);
 
   return absl::OkStatus();
 }
@@ -752,45 +852,109 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstruction(
   return importer.ImportInstructionWithLayout(instr, operands, builder, mode);
 }
 
+mlir::Location HloFunctionImporter::GetInstructionLocation(
+    const HloInstruction* instruction) {
+  if (instruction->has_metadata()) {
+    const OpMetadata& md = instruction->metadata();
+    if (!md.op_name().empty()) {
+      const int32_t id = md.stack_frame_id();
+      mlir::LocationAttr frame_loc = mlir::UnknownLoc::get(context_);
+      if ((id != 0 &&
+           !(id > 0 && static_cast<size_t>(id) < frame_locations_.size() &&
+             (frame_loc = frame_locations_[id]))) ||
+          (id == 0 && !md.source_file().empty())) {
+        return mlir::hlo::GenerateInstructionLocation(instruction, context_,
+                                                      &frame_locations_);
+      }
+      auto intern = [&](llvm::StringRef s) {
+        auto [it, ins] = string_attr_cache_.try_emplace(s);
+        if (ins) it->second = mlir::StringAttr::get(context_, s);
+        return it->second;
+      };
+      auto name_loc = [&](mlir::StringAttr name, mlir::LocationAttr child) {
+        auto [it, ins] = name_loc_cache_.try_emplace({name, child});
+        if (ins) it->second = mlir::NameLoc::get(name, child);
+        return it->second;
+      };
+      mlir::LocationAttr loc =
+          name_loc(intern(ToStringRef(md.op_name())), frame_loc);
+      if (!md.op_type().empty()) {
+        llvm::SmallString<64> key(ToStringRef(md.op_type()));
+        key.push_back(':');
+        loc = name_loc(intern(key), loc);
+      }
+      return loc;
+    }
+  }
+  return mlir::NameLoc::get(
+      mlir::StringAttr::get(context_, ToStringRef(instruction->name())));
+}
+
+mlir::Attribute HloFunctionImporter::ConvertCachedSharding(
+    const HloSharding& sharding,
+    const std::shared_ptr<const HloSharding>& owner) {
+  const bool pin = owner && owner.get() == &sharding && owner.use_count() > 2;
+  if (pin) {
+    if (auto it = sharding_ptr_cache_.find(&sharding);
+        it != sharding_ptr_cache_.end()) {
+      return it->second.second;
+    }
+  }
+  llvm::SmallString<128> key;
+  mlir::Attribute attr;
+  if (EncodeShardingCacheKey(sharding, key)) {
+    auto [it, ins] = sharding_key_cache_.try_emplace(key);
+    if (ins) it->second = ConvertSharding(sharding, builder_);
+    attr = it->second;
+  } else {
+    attr = ConvertSharding(sharding, builder_);
+  }
+  if (pin) sharding_ptr_cache_.try_emplace(&sharding, owner, attr);
+  return attr;
+}
+
 absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
     const HloInstruction* instruction,
     const llvm::SmallVectorImpl<mlir::Value>& operands,
     mlir::OpBuilder* func_builder, DynamicShapeHandlingMode mode) {
   const Shape& instruction_shape = instruction->shape();
-  const Shape& shape = mode == DynamicShapeHandlingMode::kConvertToStatic
-                           ? ShapeUtil::MakeStaticShape(instruction_shape)
-                           : instruction_shape;
+  std::optional<Shape> static_shape;
+  if (mode == DynamicShapeHandlingMode::kConvertToStatic &&
+      !instruction_shape.is_static()) {
+    static_shape = ShapeUtil::MakeStaticShape(instruction_shape);
+  }
+  const Shape& shape = static_shape ? *static_shape : instruction_shape;
   ABSL_ASSIGN_OR_RETURN(auto result_type,
                         ConvertShapeToType<RankedTensorType>(shape, *builder_));
-  mlir::Location loc = mlir::hlo::GenerateInstructionLocation(
-      instruction, func_builder->getContext(), &frame_locations_);
+  mlir::Location loc = GetInstructionLocation(instruction);
 
   llvm::SmallVector<NamedAttribute, 10> attributes;
   if (instruction->has_sharding()) {
-    attributes.push_back(builder_->getNamedAttr(
-        xla::kMhloSharding,
-        ConvertSharding(instruction->sharding(), builder_)));
+    attributes.emplace_back(sharding_attr_,
+                            ConvertCachedSharding(instruction->sharding(),
+                                                  instruction->sharding_ptr()));
   }
 
   if (instruction->opcode() != HloOpcode::kParameter &&
       instruction->original_value()) {
-    attributes.push_back(builder_->getNamedAttr(
-        kMhloOriginalValueAttr,
-        ConvertOriginalValue(*instruction->original_value(), builder_)));
+    attributes.emplace_back(
+        orig_val_attr_,
+        ConvertOriginalValue(*instruction->original_value(), builder_));
   }
 
   llvm::SmallVector<NamedAttribute, 4> frontend_attributes;
-  for (const auto& [k, v] : instruction->frontend_attributes().map()) {
-    frontend_attributes.push_back(
-        builder_->getNamedAttr(k, builder_->getStringAttr(v)));
+  if (instruction->has_frontend_attributes()) {
+    for (const auto& [k, v] : instruction->frontend_attributes().map()) {
+      frontend_attributes.push_back(
+          builder_->getNamedAttr(k, builder_->getStringAttr(v)));
+    }
   }
 
   int frontend_attributes_index = 0;
   if (!frontend_attributes.empty()) {
     frontend_attributes_index = attributes.size();
-    attributes.push_back(builder_->getNamedAttr(
-        xla::kMhloFrontendAttributes,
-        builder_->getDictionaryAttr(frontend_attributes)));
+    attributes.emplace_back(frontend_attr_,
+                            builder_->getDictionaryAttr(frontend_attributes));
   }
 
   switch (instruction->opcode()) {
@@ -1264,12 +1428,12 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
         }
       }
 
-      attributes.push_back(builder_->getNamedAttr(
-          "call_target_name",
-          builder_->getStringAttr(custom_call->custom_call_target())));
-      attributes.push_back(builder_->getNamedAttr(
-          "has_side_effect",
-          builder_->getBoolAttr(custom_call->custom_call_has_side_effect())));
+      attributes.emplace_back(
+          call_target_attr_,
+          builder_->getStringAttr(custom_call->custom_call_target()));
+      attributes.emplace_back(
+          side_effect_attr_,
+          builder_->getBoolAttr(custom_call->custom_call_has_side_effect()));
 
       // For typed FFI API version we need to parse raw backend config string
       // into a dictionary attribute.
@@ -1313,9 +1477,9 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
         ABSL_ASSIGN_OR_RETURN(
             auto mlir_api_version,
             ConvertCustomCallApiVersion(custom_call->api_version()));
-        attributes.push_back(builder_->getNamedAttr(
-            "api_version", mlir::mhlo::CustomCallApiVersionAttr::get(
-                               builder_->getContext(), mlir_api_version)));
+        attributes.emplace_back(api_version_attr_,
+                                mlir::mhlo::CustomCallApiVersionAttr::get(
+                                    builder_->getContext(), mlir_api_version));
         // We consider the output operand alias associated with Pin and Unpin
         // an XLA/HLO implementation detail, such as to tell copy insertion that
         // if there is a needed we can copy the operand of Pin and the result of
@@ -1343,9 +1507,9 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
       ABSL_ASSIGN_OR_RETURN(
           auto mlir_api_version,
           stablehlo::ConvertCustomCallApiVersion(custom_call->api_version()));
-      attributes.push_back(builder_->getNamedAttr(
-          "api_version", mlir::stablehlo::CustomCallApiVersionAttr::get(
-                             builder_->getContext(), mlir_api_version)));
+      attributes.emplace_back(api_version_attr_,
+                              mlir::stablehlo::CustomCallApiVersionAttr::get(
+                                  builder_->getContext(), mlir_api_version));
       if (!custom_call->IsCustomCall(kPinCustomCallTarget) &&
           !custom_call->IsCustomCall(kUnpinCustomCallTarget) &&
           !custom_call->IsCustomCall(kFanOutCustomCallTarget) &&
