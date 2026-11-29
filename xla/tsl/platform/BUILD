@@ -803,6 +803,7 @@ tsl_cc_test(
         ":env",
         ":env_impl",  # buildcleaner: keep
         ":test",
+        ":threadpool_interface",
         "//xla/tsl/concurrency:executor",
         "@com_google_absl//absl/synchronization",
         "@com_google_googletest//:gtest_main",
