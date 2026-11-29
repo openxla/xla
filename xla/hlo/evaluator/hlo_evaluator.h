@@ -128,6 +128,14 @@ class HloEvaluator : public ConstDfsHloVisitorWithDefault,
   // evaluated.
   virtual void OnEvaluateComputation(const HloComputation& computation) {}
 
+  // Returns true if `HandleSort`, `HandleReduce`, `HandleReduceWindow`, and
+  // `HandleMap` may evaluate a compiled scalar computation directly without
+  // creating an embedded evaluator. Subclasses whose `Preprocess`/`Postprocess`
+  // hooks modify operand or result values should override this to return false.
+  virtual bool CanUseCompiledScalarComputation() const {
+    return eval_literal_handler_ == nullptr;
+  }
+
   // Evaluates an HLO module and an array of pointers to literals.  Returns the
   // evaluated result as a literal if successful.
   //
