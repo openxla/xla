@@ -16,8 +16,10 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/hlo_rewrite_utils.h"
 
 #include <cstdint>
+#include <numeric>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -25,13 +27,18 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/hlo_sharding.h"
+#include "xla/layout.h"
+#include "xla/layout_util.h"
 #include "xla/service/hlo_creation_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -39,6 +46,62 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace xla {
+namespace {
+HloInstruction* Unwrap(absl::StatusOr<HloInstruction*> v) {
+  CHECK_OK(v.status());
+  return *v;
+}
+bool IsStatic(const Shape& s) { return s.IsArray() && s.is_static(); }
+bool AllStatic(absl::Span<const HloInstruction* const> ops) {
+  return absl::c_all_of(ops, [](auto* o) { return IsStatic(o->shape()); });
+}
+bool SameStaticSize(const Shape& a, const Shape& b) {
+  return IsStatic(a) && IsStatic(b) &&
+         ShapeUtil::ElementsIn(a) == ShapeUtil::ElementsIn(b);
+}
+std::pair<int64_t, int64_t> LayoutAttrs(const Shape& s) {
+  return s.has_layout() ? std::pair{s.layout().memory_space(),
+                                    s.layout().element_size_in_bits()}
+                        : std::pair<int64_t, int64_t>{0, 0};
+}
+bool SameLayoutAttrs(const Shape& a, const Shape& b) {
+  return LayoutAttrs(a) == LayoutAttrs(b);
+}
+void CopyLayoutAttrs(const Shape& src, Shape* dst) {
+  auto [ms, eb] = LayoutAttrs(src);
+  if (!dst->has_layout() && (ms != 0 || eb != 0)) {
+    LayoutUtil::SetToDefaultLayout(dst);
+  }
+  if (dst->has_layout()) {
+    dst->mutable_layout()->set_memory_space(ms);
+    dst->mutable_layout()->set_element_size_in_bits(eb);
+  }
+}
+Shape ShapeLike(const Shape& dims, const Shape& attrs) {
+  Shape out = dims;
+  if (out.element_type() != attrs.element_type()) {
+    out.set_element_type(attrs.element_type());
+    if (out.has_layout()) {
+      out.mutable_layout()->clear_tiles();
+    }
+  }
+  CopyLayoutAttrs(attrs, &out);
+  return out;
+}
+void ClearInvalidSharding(HloInstruction* i) {
+  if (i->has_sharding() && !i->sharding().Validate(i->shape()).ok()) {
+    i->clear_sharding();
+  }
+}
+void SetupDerived(const HloInstruction& src, HloInstruction* dst,
+                  const Shape* attrs = nullptr) {
+  if (attrs != nullptr) {
+    CopyLayoutAttrs(*attrs, dst->mutable_shape());
+  }
+  src.SetupDerivedInstruction(dst);
+  ClearInvalidSharding(dst);
+}
+}  // namespace
 
 // All not fusion, constant and copy hlos are trivial to transform to different
 // shapes.
@@ -46,7 +109,8 @@ bool IsTrivialElementwise(const HloInstruction& hlo) {
   if (hlo.opcode() == HloOpcode::kFusion || hlo.opcode() == HloOpcode::kRng ||
       hlo.opcode() == HloOpcode::kCopy ||
       hlo.opcode() == HloOpcode::kConstant ||
-      hlo.opcode() == HloOpcode::kIota) {
+      hlo.opcode() == HloOpcode::kIota ||
+      (hlo.opcode() == HloOpcode::kMap && hlo.HasSideEffect())) {
     return false;
   }
   return hlo.IsElementwise();
@@ -55,19 +119,21 @@ bool IsTrivialElementwise(const HloInstruction& hlo) {
 // Is this an iota that cannot be transformed by algebraic simplifier.
 bool IsNonTrivialIota(const Shape& target_shape, const HloInstruction* hlo) {
   if (const auto* iota = DynCast<HloIotaInstruction>(hlo)) {
-    auto opt_dims = ShapeUtil::ReshapeLeavesDimensionsUnmodified(
-        iota->shape(), target_shape, {iota->iota_dimension()});
-    if (!opt_dims.has_value()) {
-      return true;
-    }
+    return SameStaticSize(iota->shape(), target_shape) &&
+           !ShapeUtil::ReshapeLeavesDimensionsUnmodified(
+               iota->shape(), target_shape, {iota->iota_dimension()});
   }
   return false;
 }
 
 HloInstruction* TransformConcat(const Shape& shape, HloInstruction* concat,
                                 bool transform_trivial) {
-  Shape new_concat_shape = shape;
-  new_concat_shape.set_element_type(concat->shape().element_type());
+  if (concat->opcode() != HloOpcode::kConcatenate ||
+      !SameStaticSize(shape, concat->shape()) ||
+      !AllStatic(concat->operands())) {
+    return nullptr;
+  }
+  Shape new_concat_shape = ShapeLike(shape, concat->shape());
   if (auto maybe_dim = ShapeUtil::ReshapeLeavesDimensionsUnmodified(
           concat->shape(), new_concat_shape,
           {concat->concatenate_dimension()})) {
@@ -77,24 +143,25 @@ HloInstruction* TransformConcat(const Shape& shape, HloInstruction* concat,
     std::vector<HloInstruction*> new_operands;
     new_operands.reserve(concat->operand_count());
     for (HloInstruction* operand : concat->operands()) {
-      Shape operand_shape = new_concat_shape;
+      Shape operand_shape = ShapeLike(new_concat_shape, operand->shape());
       operand_shape.set_dimensions(
           new_dim,
           operand->shape().dimensions(concat->concatenate_dimension()));
       new_operands.push_back(MakeReshapeHlo(operand_shape, operand).value());
-      concat->SetupDerivedInstruction(new_operands.back());
+      SetupDerived(*concat, new_operands.back());
     }
     HloInstruction* new_concat = MakeConcatHlo(new_operands, new_dim).value();
-    concat->SetupDerivedInstruction(new_concat);
+    SetupDerived(*concat, new_concat, &concat->shape());
     return new_concat;
   }
 
+  const int64_t rank = concat->shape().dimensions().size();
   bool do_leading_dimension_transform = true;
-  if (concat->shape().dimensions().size() - 1 ==
-          concat->concatenate_dimension() &&
+  if (concat->operand_count() > 0 && shape.dimensions().size() >= rank &&
+      rank - 1 == concat->concatenate_dimension() &&
       !(shape.dimensions().size() == 2 &&
         shape.dimensions(0) == concat->operand_count())) {
-    for (int64_t i = 0; i < concat->shape().dimensions().size() - 1; ++i) {
+    for (int64_t i = 0; i < rank - 1; ++i) {
       if (concat->shape().dimensions(i) != shape.dimensions(i)) {
         VLOG(3) << "INVALID LEADING SHAPE " << shape.ToString() << " "
                 << concat->ToString();
@@ -125,20 +192,20 @@ HloInstruction* TransformConcat(const Shape& shape, HloInstruction* concat,
             concat->operand_count());
     std::vector<HloInstruction*> new_operands;
     new_operands.reserve(concat->operand_count());
-    for (HloInstruction* operand : concat->operands()) {
-      new_operands.push_back(
-          MakeReshapeHlo(new_operand_shape, operand).value());
-      concat->SetupDerivedInstruction(new_operands.back());
+    for (HloInstruction* op : concat->operands()) {
+      Shape op_shape = ShapeLike(new_operand_shape, op->shape());
+      new_operands.push_back(Unwrap(MakeReshapeHlo(op_shape, op)));
+      SetupDerived(*concat, new_operands.back());
     }
     HloInstruction* new_concat =
         MakeConcatHlo(new_operands, concat->concatenate_dimension()).value();
-    concat->SetupDerivedInstruction(new_concat);
+    SetupDerived(*concat, new_concat, &concat->shape());
     return new_concat;
   }
 
   if (transform_trivial) {
     HloInstruction* reshape = MakeReshapeHlo(new_concat_shape, concat).value();
-    concat->SetupDerivedInstruction(reshape);
+    SetupDerived(*concat, reshape);
     return reshape;
   }
   VLOG(3) << "INVALID CONCAT " << concat->ToString();
@@ -147,14 +214,17 @@ HloInstruction* TransformConcat(const Shape& shape, HloInstruction* concat,
 
 HloInstruction* TransformSlice(const Shape& shape, HloInstruction* slice,
                                bool transform_trivial) {
-  Shape new_slice_shape = shape;
-  new_slice_shape.set_element_type(slice->shape().element_type());
+  if (slice->opcode() != HloOpcode::kSlice || !AllStatic(slice->operands()) ||
+      !SameStaticSize(shape, slice->shape())) {
+    return nullptr;
+  }
+  Shape new_slice_shape = ShapeLike(shape, slice->shape());
   auto early_return = [&]() -> HloInstruction* {
     VLOG(3) << "XXXX NOT transform slice " << slice->ToString() << "->"
             << new_slice_shape.ToString();
     if (transform_trivial) {
       HloInstruction* reshape = MakeReshapeHlo(new_slice_shape, slice).value();
-      slice->SetupDerivedInstruction(reshape);
+      SetupDerived(*slice, reshape);
       return reshape;
     }
     return nullptr;
@@ -192,6 +262,10 @@ HloInstruction* TransformSlice(const Shape& shape, HloInstruction* slice,
     }
     break;
   }
+  if (slice_leading_dim >= slice->shape().dimensions().size() ||
+      leading_dim >= shape.dimensions().size()) {
+    return early_return();
+  }
 
   int64_t slice_start = slice->slice_starts(slice_leading_dim);
   int64_t slice_limit = slice->slice_limits(slice_leading_dim);
@@ -202,8 +276,9 @@ HloInstruction* TransformSlice(const Shape& shape, HloInstruction* slice,
   int64_t minor_size = 1;
   for (; i > leading_dim; --i) {
     const int64_t dim_size = shape.dimensions(i);
-    if (operand_elements % dim_size != 0 || sliced_elements % dim_size != 0 ||
-        slice_start % dim_size != 0 || slice_limit % dim_size != 0) {
+    if (dim_size <= 0 || operand_elements % dim_size != 0 ||
+        sliced_elements % dim_size != 0 || slice_start % dim_size != 0 ||
+        slice_limit % dim_size != 0) {
       break;
     }
     slice_start /= dim_size;
@@ -214,18 +289,21 @@ HloInstruction* TransformSlice(const Shape& shape, HloInstruction* slice,
   }
   // The most major non one-sized dimension is the only transformation currently
   // supported.
-  if (i > leading_dim && (sliced_elements > shape.dimensions(i) ||
-                          operand_elements > shape.dimensions(i))) {
+  auto dims = shape.dimensions().subspan(leading_dim, i - leading_dim);
+  Shape new_slice_operand_shape =
+      ShapeLike(new_slice_shape, slice->operand(0)->shape());
+  new_slice_operand_shape.set_dimensions(i, operand_elements);
+  if (sliced_elements != shape.dimensions(i) ||
+      absl::c_any_of(dims, [](int64_t d) { return d != 1; }) ||
+      !SameStaticSize(new_slice_operand_shape, slice->operand(0)->shape())) {
     return early_return();
   }
   VLOG(3) << "***** Transform slice " << slice->ToString() << "->"
           << new_slice_shape.ToString();
-  Shape new_slice_operand_shape = new_slice_shape;
-  new_slice_operand_shape.set_dimensions(i, operand_elements);
   HloInstruction* reshaped_operand =
       MakeReshapeHlo(new_slice_operand_shape, slice->mutable_operand(0))
           .value();
-  slice->SetupDerivedInstruction(reshaped_operand);
+  SetupDerived(*slice, reshaped_operand);
   DimensionVector new_slice_starts(new_slice_shape.dimensions().size(), 0);
   CHECK_EQ(slice->slice_starts(slice_leading_dim) % minor_size, 0)
       << slice->ToString() << " " << new_slice_shape.ToString();
@@ -233,14 +311,14 @@ HloInstruction* TransformSlice(const Shape& shape, HloInstruction* slice,
   DimensionVector new_slice_strides(new_slice_shape.dimensions().size(), 1);
   DimensionVector new_slice_limits(new_slice_shape.dimensions().begin(),
                                    new_slice_shape.dimensions().end());
-  CHECK_EQ(slice->slice_limits(0) % minor_size, 0)
+  CHECK_EQ(slice->slice_limits(slice_leading_dim) % minor_size, 0)
       << slice->ToString() << " " << new_slice_shape.ToString();
   new_slice_limits[i] = slice->slice_limits(slice_leading_dim) / minor_size;
 
   HloInstruction* new_slice = MakeSliceHlo(reshaped_operand, new_slice_starts,
                                            new_slice_limits, new_slice_strides)
                                   .value();
-  slice->SetupDerivedInstruction(new_slice);
+  SetupDerived(*slice, new_slice, &slice->shape());
   return new_slice;
 }
 
@@ -248,7 +326,10 @@ HloInstruction* FindReshapeUserWithShape(HloInstruction* hlo,
                                          const Shape& target_shape) {
   for (HloInstruction* user : hlo->users()) {
     if (user->opcode() == HloOpcode::kReshape &&
-        ShapeUtil::SameDimensions(user->shape(), target_shape)) {
+        !user->HasControlDependencies() && IsStatic(hlo->shape()) &&
+        IsStatic(user->shape()) && IsStatic(target_shape) &&
+        ShapeUtil::SameDimensions(user->shape(), target_shape) &&
+        SameLayoutAttrs(user->shape(), hlo->shape())) {
       return user;
     }
   }
@@ -260,10 +341,12 @@ FindElementwiseSubgraphSurroundedByReshapesAndBroadcastsWithLimit(
     HloInstruction* root, std::optional<Shape const*> target_shape,
     absl::flat_hash_set<HloInstruction*>* finds, HloOpcode opc, int d) {
   // Avoid stack overflows on borg.
-  if (d > 128) {
+  if (d > 128 || !IsStatic(root->shape()) ||
+      (d > 0 && root->HasControlDependencies())) {
     return nullptr;
   }
-  if (target_shape && *target_shape == nullptr) {
+  if (target_shape && (*target_shape == nullptr ||
+                       !SameStaticSize(root->shape(), **target_shape))) {
     return nullptr;
   }
   if (!finds->insert(root).second) {
@@ -273,20 +356,30 @@ FindElementwiseSubgraphSurroundedByReshapesAndBroadcastsWithLimit(
   auto indent = [d] { return std::string(d, ' '); };
   std::vector<HloInstruction*> to_recurse;
   for (HloInstruction* operand : root->operands()) {
-    if (operand->opcode() == HloOpcode::kBroadcast ||
-        operand->opcode() == HloOpcode::kGather ||
-        operand->opcode() == HloOpcode::kReduce ||
-        operand->opcode() == HloOpcode::kReduceWindow ||
-        operand->opcode() == HloOpcode::kSelectAndScatter ||
-        operand->opcode() == HloOpcode::kConstant ||
-        (operand->opcode() == HloOpcode::kConcatenate &&
-         opc == HloOpcode::kReshape) ||
-        operand->opcode() == HloOpcode::kIota ||
-        (operand->opcode() == HloOpcode::kSlice &&
+    const HloOpcode op = operand->opcode();
+    if (!IsStatic(operand->shape())) {
+      return nullptr;
+    }
+    if (opc == HloOpcode::kReshape && ShapeUtil::IsScalar(operand->shape()) &&
+        !ShapeUtil::IsScalar(root->shape())) {
+      continue;
+    }
+    const bool free = !operand->HasControlDependencies();
+    if ((op == HloOpcode::kBroadcast && free &&
+         IsStatic(operand->operand(0)->shape())) ||
+        op == HloOpcode::kGather || op == HloOpcode::kReduce ||
+        op == HloOpcode::kReduceWindow || op == HloOpcode::kSelectAndScatter ||
+        (op == HloOpcode::kConstant && free &&
+         Cast<HloConstantInstruction>(operand)->HasLiteral()) ||
+        (op == HloOpcode::kConcatenate && opc == HloOpcode::kReshape && free &&
+         AllStatic(operand->operands())) ||
+        (op == HloOpcode::kIota && free) ||
+        (op == HloOpcode::kSlice && free &&
+         IsStatic(operand->operand(0)->shape()) &&
          operand->shape().dimensions().size() == 1 &&
          operand->slice_strides(0) == 1 && target_shape && *target_shape &&
          ShapeUtil::TrueNumDimensions(**target_shape) != 1) ||
-        operand->opcode() == HloOpcode::kRng) {
+        op == HloOpcode::kRng) {
       VLOG(3) << indent() << " " << operand->ToString();
       continue;
     }
@@ -310,7 +403,7 @@ FindElementwiseSubgraphSurroundedByReshapesAndBroadcastsWithLimit(
       continue;
     }
 
-    if (operand->opcode() == opc) {
+    if (op == opc && free && IsStatic(operand->operand(0)->shape())) {
       if (!target_shape) {
         VLOG(3) << indent() << " " << "EUREKA "
                 << operand->operand(0)->ToString();
@@ -371,8 +464,10 @@ std::optional<Shape> FindElementwiseSubgraphSurroundedByReshapesAndBroadcasts(
     HloInstruction* root, std::optional<Shape> target_shape,
     absl::flat_hash_set<HloInstruction*>* finds, HloOpcode opc) {
   // Don't bother recursing down scalars.
-  if (ShapeUtil::IsEffectiveScalar(root->shape()) ||
-      (target_shape && ShapeUtil::IsEffectiveScalar(*target_shape))) {
+  auto bad = [](const Shape& s) {
+    return !IsStatic(s) || ShapeUtil::IsEffectiveScalar(s);
+  };
+  if (bad(root->shape()) || (target_shape && bad(*target_shape))) {
     return std::nullopt;
   }
   std::optional<Shape const*> result;
@@ -401,6 +496,9 @@ HloInstruction* TransformBroadcast(const Shape& shape,
                                    HloInstruction* broadcast,
                                    HloComputation* computation,
                                    bool transform_trivial) {
+  if (!SameStaticSize(shape, broadcast->shape())) {
+    return nullptr;
+  }
   // An iota with a dimension modified by a reshape can be split into a single
   // iota dimension and a rank 1 broadcast that can then be transformed by this
   // function.
@@ -411,9 +509,11 @@ HloInstruction* TransformBroadcast(const Shape& shape,
                 [&](int64_t dim) { return dim == iota->iota_dimension(); },
                 iota->shape()),
             0));
+    SetupDerived(*broadcast, new_iota);
     HloInstruction* new_broadcast =
         broadcast->AddInstruction(HloInstruction::CreateBroadcast(
             iota->shape(), new_iota, {iota->iota_dimension()}));
+    SetupDerived(*broadcast, new_broadcast);
     HloInstruction* replacement = TransformBroadcast(
         shape, new_broadcast, computation, transform_trivial);
     if (replacement != nullptr) {
@@ -423,15 +523,49 @@ HloInstruction* TransformBroadcast(const Shape& shape,
     CHECK_OK(computation->RemoveInstructionAndUnusedOperands(new_broadcast));
     return nullptr;
   }
+  if (broadcast->opcode() != HloOpcode::kBroadcast ||
+      !AllStatic(broadcast->operands())) {
+    return nullptr;
+  }
 
-  Shape final_shape =
-      ShapeUtil::ChangeElementType(shape, broadcast->shape().element_type());
+  Shape final_shape = ShapeLike(shape, broadcast->shape());
   HloInstruction* operand = broadcast->mutable_operand(0);
+  auto to_final = [&](HloInstruction* src) -> HloInstruction* {
+    if (ShapeUtil::Equal(final_shape, src->shape())) {
+      return src;
+    }
+    HloInstruction* r = Unwrap(MakeReshapeHlo(final_shape, src));
+    SetupDerived(*broadcast, r);
+    return r;
+  };
+  if (ShapeUtil::IsZeroElementArray(final_shape)) {
+    return ShapeUtil::IsZeroElementArray(operand->shape())
+               ? to_final(operand)
+               : (transform_trivial ? to_final(broadcast) : nullptr);
+  }
+  DimensionVector bcast_dims(broadcast->dimensions().begin(),
+                             broadcast->dimensions().end());
+  HloInstruction* transposed = nullptr;
+  if (!absl::c_is_sorted(bcast_dims)) {
+    DimensionVector perm(bcast_dims.size());
+    std::iota(perm.begin(), perm.end(), 0);
+    absl::c_sort(perm, [&](int64_t a, int64_t b) {
+      return bcast_dims[a] < bcast_dims[b];
+    });
+    absl::c_sort(bcast_dims);
+    if (absl::c_adjacent_find(bcast_dims) == bcast_dims.end()) {
+      transposed = Unwrap(MakeTransposeHlo(operand, perm));
+      LayoutUtil::SetToDefaultLayout(transposed->mutable_shape());
+      SetupDerived(*broadcast, transposed, &operand->shape());
+      operand = transposed;
+    }
+  }
+  if (absl::c_adjacent_find(bcast_dims) != bcast_dims.end()) {
+    return transform_trivial ? to_final(broadcast) : nullptr;
+  }
   if (ShapeUtil::ElementsIn(final_shape) ==
       ShapeUtil::ElementsIn(operand->shape())) {
-    auto trivial_reshape = MakeReshapeHlo(final_shape, operand).value();
-    broadcast->SetupDerivedInstruction(trivial_reshape);
-    return trivial_reshape;
+    return to_final(operand);
   }
 
   if (ShapeUtil::TrueNumDimensions(final_shape) >= 2 &&
@@ -501,7 +635,7 @@ HloInstruction* TransformBroadcast(const Shape& shape,
       HloInstruction* partial_operand;
       if (partial_sizes.size() > 1) {
         partial_operand = MakeReshapeHlo(partial_sizes, operand).value();
-        broadcast->SetupDerivedInstruction(partial_operand);
+        SetupDerived(*broadcast, partial_operand, &operand->shape());
       } else {
         if (!transform_trivial &&
             absl::c_equal(broadcast_sizes, broadcast->shape().dimensions())) {
@@ -514,11 +648,11 @@ HloInstruction* TransformBroadcast(const Shape& shape,
       CHECK_EQ(partial_operand->shape().dimensions().size(),
                new_dimensions.size())
           << shape.ToString() << ": " << broadcast->ToString();
-      broadcast->SetupDerivedInstruction(partial_broadcast);
+      SetupDerived(*broadcast, partial_broadcast, &final_shape);
       HloInstruction* reshape =
           MakeReshapeHlo(reshape_after_broadcast_sizes, partial_broadcast)
               .value();
-      reshape->SetupDerivedInstruction(partial_broadcast);
+      SetupDerived(*broadcast, reshape, &final_shape);
       if (reshape_after_broadcast_sizes.size() ==
           final_shape.dimensions().size()) {
         return reshape;
@@ -527,7 +661,7 @@ HloInstruction* TransformBroadcast(const Shape& shape,
           MakeBroadcastHlo(reshape, second_dimensions, final_shape);
       CHECK_EQ(reshape->shape().dimensions().size(), second_dimensions.size())
           << shape.ToString() << ": " << broadcast->ToString();
-      reshape->SetupDerivedInstruction(final_broadcast);
+      SetupDerived(*broadcast, final_broadcast);
       return final_broadcast;
     }
   }
@@ -574,12 +708,15 @@ HloInstruction* TransformBroadcast(const Shape& shape,
     if (!transform_trivial &&
         ShapeUtil::SameDimensions(unmodified_broadcast_shape,
                                   broadcast->shape())) {
+      if (transposed != nullptr) {
+        CHECK_OK(transposed->parent()->RemoveInstruction(transposed));
+      }
       return nullptr;
     }
     operand =
         MakeBroadcastHlo(operand, broadcast_dims, unmodified_broadcast_shape);
 
-    broadcast->SetupDerivedInstruction(operand);
+    SetupDerived(*broadcast, operand);
     if (ShapeUtil::SameDimensions(operand->shape(), shape)) {
       return operand;
     }
@@ -591,7 +728,7 @@ HloInstruction* TransformBroadcast(const Shape& shape,
     absl::StatusOr<HloInstruction*> reshape =
         MakeReshapeHlo(intermediate_shape, operand);
     CHECK_OK(reshape);
-    broadcast->SetupDerivedInstruction(*reshape);
+    SetupDerived(*broadcast, *reshape);
     if (ShapeUtil::SameDimensions((*reshape)->shape(), shape)) {
       return *reshape;
     }
@@ -601,7 +738,7 @@ HloInstruction* TransformBroadcast(const Shape& shape,
                                           final_shape.dimensions().size());
   CHECK_EQ(broadcast_dims.size(), operand->shape().dimensions().size());
   operand = MakeBroadcastHlo(operand, broadcast_dims, final_shape);
-  broadcast->SetupDerivedInstruction(operand);
+  SetupDerived(*broadcast, operand);
   return operand;
 }
 
@@ -614,13 +751,19 @@ HloInstruction* ReplaceElementwiseGroupSurroundedByReshapesAndBroadcasts(
   }
   std::vector<HloInstruction*> new_operands;
   for (HloInstruction* operand : root->operands()) {
+    if (ShapeUtil::IsScalar(operand->shape()) &&
+        !ShapeUtil::IsScalar(root->shape())) {
+      new_operands.push_back(operand);
+      continue;
+    }
     if (operand->opcode() == HloOpcode::kBroadcast ||
         IsNonTrivialIota(shape, operand)) {
       new_operands.push_back(TransformBroadcast(shape, operand, computation));
       continue;
     }
     if (operand->opcode() == HloOpcode::kReshape) {
-      if (ShapeUtil::SameDimensions(operand->operand(0)->shape(), shape)) {
+      if (ShapeUtil::SameDimensions(operand->operand(0)->shape(), shape) &&
+          SameLayoutAttrs(operand->operand(0)->shape(), operand->shape())) {
         new_operands.push_back(operand->mutable_operand(0));
         continue;
       }
@@ -628,9 +771,7 @@ HloInstruction* ReplaceElementwiseGroupSurroundedByReshapesAndBroadcasts(
       CHECK(inserted || it->second);
       if (inserted || !it->second) {
         it->second = operand->AddInstruction(HloInstruction::CreateReshape(
-            ShapeUtil::ChangeElementType(
-                shape, operand->mutable_operand(0)->shape().element_type()),
-            operand->mutable_operand(0)));
+            ShapeLike(shape, operand->shape()), operand->mutable_operand(0)));
       }
       new_operands.push_back(it->second);
       continue;
@@ -665,9 +806,7 @@ HloInstruction* ReplaceElementwiseGroupSurroundedByReshapesAndBroadcasts(
       CHECK(inserted || it->second);
       if (inserted || !it->second) {
         it->second = operand->AddInstruction(HloInstruction::CreateReshape(
-            ShapeUtil::ChangeElementType(shape,
-                                         operand->shape().element_type()),
-            operand));
+            ShapeLike(shape, operand->shape()), operand));
       }
       new_operands.push_back(it->second);
       continue;
@@ -676,12 +815,13 @@ HloInstruction* ReplaceElementwiseGroupSurroundedByReshapesAndBroadcasts(
       auto [it, inserted] = replacements->try_emplace(operand);
       CHECK(inserted || it->second);
       if (inserted || !it->second) {
-        if (ShapeUtil::ElementsIn(operand->shape()) !=
-            ShapeUtil::ElementsIn(shape)) {
+        if (!Cast<HloConstantInstruction>(operand)->HasLiteral() ||
+            !SameStaticSize(operand->shape(), shape)) {
           it->second = operand;
         } else {
           it->second = operand->AddInstruction(HloInstruction::CreateConstant(
               operand->literal().Reshape(shape.dimensions()).value()));
+          SetupDerived(*operand, it->second, &operand->shape());
         }
       }
       new_operands.push_back(it->second);
@@ -700,8 +840,8 @@ HloInstruction* ReplaceElementwiseGroupSurroundedByReshapesAndBroadcasts(
             shape, operand, computation, replacements));
   }
   HloInstruction* replacement = root->AddInstruction(root->CloneWithNewOperands(
-      ShapeUtil::ChangeElementType(shape, root->shape().element_type()),
-      new_operands));
+      ShapeLike(shape, root->shape()), new_operands));
+  ClearInvalidSharding(replacement);
   CHECK(replacements->try_emplace(root, replacement).second);
   return replacement;
 }
