@@ -222,6 +222,7 @@ cc_library(
     srcs = ["ynn_support.cc"],
     hdrs = ["ynn_support.h"],
     deps = [
+        "//xla:literal",
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
