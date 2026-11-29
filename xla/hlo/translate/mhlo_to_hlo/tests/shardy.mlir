@@ -165,3 +165,18 @@ module @non_main_func_frontend_attributes attributes {mhlo.frontend_attributes =
         return %0 : tensor<8x8xf32>
       }
     }
+
+// -----
+
+// Missing module `xla.sdy.meshes` (OpenXLA #39824 and #47343) leaves the
+// parameter and result unsharded while preserving `xla.sdy.sharding`.
+// CHECK-LABEL: HloModule jit_matmul
+module @jit_matmul attributes {mhlo.cross_program_prefetches = [], mhlo.input_output_alias = [], mhlo.is_dynamic = false, mhlo.num_partitions = 2 : i32, mhlo.use_auto_spmd_partitioning = false} {
+  func.func @main(%arg0: tensor<8x3xf64> {mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding<@mesh, [{\22x\22}, {}]>"}}, %arg1: tensor<f64>) -> tensor<8x3xf64> {
+    // CHECK: %Arg_0.1 = f64[8,3] parameter(0)
+    // CHECK-NOT: sharding={
+    // CHECK-SAME: frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"x\"}, {}]>"}
+    %0 = stablehlo.dot_general %arg1, %arg0, contracting_dims = [] x [], precision = [DEFAULT, DEFAULT] : (tensor<f64>, tensor<8x3xf64>) -> tensor<8x3xf64>
+    return %0 : tensor<8x3xf64>
+  }
+}

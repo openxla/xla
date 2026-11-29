@@ -16,7 +16,6 @@ limitations under the License.
 #include "xla/hlo/translate/mhlo_to_hlo/attribute_exporter.h"
 
 #include <cstdint>
-#include <functional>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -25,26 +24,29 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
-#include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "llvm/Support/ErrorHandling.h"
+#include "llvm/ADT/APInt.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/LogicalResult.h"
 #include "mlir/AsmParser/AsmParser.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/IR/Types.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Support/LLVM.h"
 #include "shardy/dialect/sdy/ir/dialect.h"
-#include "shardy/dialect/sdy/ir/utils.h"
 #include "stablehlo/dialect/Base.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "xla/array.h"
@@ -57,6 +59,7 @@ limitations under the License.
 #include "xla/hlo/translate/mhlo_to_hlo/type_to_shape.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
 #include "xla/mlir_hlo/utils/unregistered_attributes.h"
+#include "xla/overflow_util.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/spmd/shardy/constants.h"
 #include "xla/service/spmd/shardy/stablehlo_round_trip/export_shardings.h"
@@ -71,125 +74,103 @@ namespace {
 
 using ::mlir::sdy::MeshAttr;
 
-MeshAttr getSdyMeshAttr(mlir::sdy::TensorShardingAttr sharding,
-                        std::optional<mlir::DictionaryAttr> sdy_meshes) {
-  mlir::Attribute mesh_or_ref = sharding.getMeshOrRef();
-  if (auto mesh = mlir::dyn_cast<MeshAttr>(mesh_or_ref); mesh != nullptr) {
-    return mesh;
+template <typename AttrTy>
+AttrTy TryParseFrontendAttr(mlir::DictionaryAttr dict_attr,
+                            llvm::StringRef attr_name) {
+  auto str_attr =
+      dict_attr
+          ? mlir::dyn_cast_or_null<mlir::StringAttr>(dict_attr.get(attr_name))
+          : nullptr;
+  std::string unescaped;
+  std::string error;
+  if (!str_attr ||
+      !absl::CUnescape(absl::string_view(str_attr.getValue().data(),
+                                         str_attr.getValue().size()),
+                       &unescaped, &error)) {
+    return nullptr;
   }
-  if (sdy_meshes.has_value()) {
-    auto mesh_ref = mlir::cast<mlir::FlatSymbolRefAttr>(mesh_or_ref);
-    return mlir::cast<MeshAttr>(sdy_meshes->get(mesh_ref.getValue()));
-  }
-
-  CHECK(false) << "Mesh not found with name: "
-               << mlir::sdy::attributeToString(mesh_or_ref);
+  mlir::ScopedDiagnosticHandler silent(
+      str_attr.getContext(), [](mlir::Diagnostic&) { return mlir::success(); });
+  return mlir::dyn_cast_or_null<AttrTy>(
+      mlir::parseAttribute(unescaped, str_attr.getContext()));
 }
 
-OpSharding CreateOpShardingFromSdySharding(
-    mlir::sdy::TensorShardingAttr sdy_sharding,
-    std::optional<mlir::DictionaryAttr> sdy_meshes,
-    mlir::DictionaryAttr frontend_attrs) {
-  std::function<MeshAttr(mlir::sdy::TensorShardingAttr)> get_mesh_attr =
-      [&](mlir::sdy::TensorShardingAttr sharding) {
-        return getSdyMeshAttr(sharding, sdy_meshes);
-      };
-
-  return xla::sdy::convertToHloSharding(sdy_sharding, get_mesh_attr).ToProto();
+MeshAttr getSdyMeshAttr(mlir::sdy::TensorShardingAttr sharding,
+                        std::optional<mlir::DictionaryAttr> sdy_meshes) {
+  mlir::Attribute mesh_or_ref = sharding ? sharding.getMeshOrRef() : nullptr;
+  if (auto mesh = mlir::dyn_cast_or_null<MeshAttr>(mesh_or_ref)) {
+    return mesh;
+  }
+  if (sdy_meshes.has_value() && *sdy_meshes) {
+    if (auto ref =
+            mlir::dyn_cast_or_null<mlir::FlatSymbolRefAttr>(mesh_or_ref)) {
+      return mlir::dyn_cast_or_null<MeshAttr>(sdy_meshes->get(ref.getValue()));
+    }
+  }
+  return nullptr;
 }
 
 // Looks up a mesh in the module's frontend attributes.
 absl::StatusOr<mlir::sdy::MeshAttr> FindMeshInFrontendAttributes(
     mlir::ModuleOp module_op, absl::string_view failed_lookup_name) {
-  auto frontend_attrs = module_op->getAttrOfType<mlir::DictionaryAttr>(
-      "mhlo.frontend_attributes");
-  if (!frontend_attrs) {
-    return InvalidArgument("Could not find mesh symbol: %s",
-                           failed_lookup_name);
-  }
-  auto meshes_str_attr = mlir::dyn_cast_or_null<mlir::StringAttr>(
-      frontend_attrs.get("xla.sdy.meshes"));
-  if (!meshes_str_attr) {
-    return InvalidArgument("Could not find mesh symbol: %s",
-                           failed_lookup_name);
-  }
-
-  std::string unescaped_value;
-  std::string error;
-  if (!absl::CUnescape(meshes_str_attr.getValue().str(), &unescaped_value,
-                       &error)) {
-    return InvalidArgument("Could not find mesh symbol: %s",
-                           failed_lookup_name);
-  }
-
-  auto parsed_attr =
-      mlir::parseAttribute(unescaped_value, module_op->getContext());
-  if (!parsed_attr) {
-    return InvalidArgument("Could not find mesh symbol: %s",
-                           failed_lookup_name);
-  }
-
-  auto parsed_dict = mlir::dyn_cast<mlir::DictionaryAttr>(parsed_attr);
+  auto parsed_dict = TryParseFrontendAttr<mlir::DictionaryAttr>(
+      module_op->getAttrOfType<mlir::DictionaryAttr>(
+          "mhlo.frontend_attributes"),
+      "xla.sdy.meshes");
   if (!parsed_dict) {
     return InvalidArgument("Could not find mesh symbol: %s",
                            failed_lookup_name);
   }
-
   mlir::sdy::MeshAttr mesh_attr;
   if (auto mesh_val = parsed_dict.get(llvm::StringRef(
           failed_lookup_name.data(), failed_lookup_name.size()))) {
-    mesh_attr = mlir::cast<mlir::sdy::MeshAttr>(mesh_val);
+    mesh_attr = mlir::dyn_cast<mlir::sdy::MeshAttr>(mesh_val);
   } else if (parsed_dict.size() == 1) {
     mesh_attr =
-        mlir::cast<mlir::sdy::MeshAttr>(parsed_dict.begin()->getValue());
+        mlir::dyn_cast<mlir::sdy::MeshAttr>(parsed_dict.begin()->getValue());
   }
-
   if (!mesh_attr) {
     return InvalidArgument("Could not find mesh symbol: %s",
                            failed_lookup_name);
   }
-
   return mesh_attr;
+}
+
+std::string ExtractMeshSymbolName(mlir::Attribute mesh_ref) {
+  if (auto flat = mlir::dyn_cast_or_null<mlir::FlatSymbolRefAttr>(mesh_ref)) {
+    return flat.getValue().str();
+  }
+  if (auto str = mlir::dyn_cast_or_null<mlir::StringAttr>(mesh_ref)) {
+    return str.getValue().str();
+  }
+  return "";
 }
 
 // Finds the SDY mesh attribute referenced by the MHLO attribute.
 absl::StatusOr<mlir::sdy::MeshAttr> FindSdyMeshAttribute(
     mlir::mhlo::ReplicaGroupMeshAxesAttr attr, mlir::Operation* op) {
-  mlir::Operation* mesh_op = nullptr;
-  std::string failed_lookup_name;
-
-  std::string mesh_name;
-  if (auto flat_ref = mlir::dyn_cast<mlir::FlatSymbolRefAttr>(attr.getMesh())) {
-    mesh_name = flat_ref.getValue().str();
-  } else if (auto str_attr = mlir::dyn_cast<mlir::StringAttr>(attr.getMesh())) {
-    mesh_name = str_attr.getValue().str();
-  }
-
-  if (!mesh_name.empty()) {
-    mesh_op = mlir::SymbolTable::lookupNearestSymbolFrom<mlir::sdy::MeshOp>(
-        op, mlir::StringAttr::get(op->getContext(), mesh_name));
-    if (!mesh_op) {
-      failed_lookup_name = mesh_name;
-    }
-  } else if (auto inline_mesh =
-                 mlir::dyn_cast<mlir::sdy::MeshAttr>(attr.getMesh())) {
+  mlir::Attribute mesh_ref = attr ? attr.getMesh() : nullptr;
+  if (auto inline_mesh =
+          mlir::dyn_cast_or_null<mlir::sdy::MeshAttr>(mesh_ref)) {
     return inline_mesh;
-  } else {
+  }
+  std::string mesh_name = ExtractMeshSymbolName(mesh_ref);
+  if (mesh_name.empty()) {
     return InvalidArgument("Expected mesh symbol or inlined mesh attribute");
   }
-
-  if (mesh_op) {
-    return mlir::cast<mlir::sdy::MeshOp>(mesh_op).getMesh();
+  if (op == nullptr) {
+    return InvalidArgument("Could not find mesh symbol: %s", mesh_name);
   }
-
-  // Look in module frontend attributes for meshes.
+  if (auto mesh_op =
+          mlir::SymbolTable::lookupNearestSymbolFrom<mlir::sdy::MeshOp>(
+              op, mlir::StringAttr::get(op->getContext(), mesh_name))) {
+    return mesh_op.getMesh();
+  }
   auto module_op = op->getParentOfType<mlir::ModuleOp>();
   if (!module_op) {
-    return InvalidArgument("Could not find mesh symbol: %s",
-                           failed_lookup_name);
+    return InvalidArgument("Could not find mesh symbol: %s", mesh_name);
   }
-
-  return FindMeshInFrontendAttributes(module_op, failed_lookup_name);
+  return FindMeshInFrontendAttributes(module_op, mesh_name);
 }
 
 mlir::stablehlo::MeshAttr ConvertSdyMeshToStablehloMesh(
@@ -214,37 +195,26 @@ mlir::stablehlo::MeshAttr ConvertSdyMeshToStablehloMesh(
 // Finds the StableHLO mesh attribute referenced by the StableHLO attribute.
 absl::StatusOr<mlir::stablehlo::MeshAttr> FindStablehloMeshAttribute(
     mlir::stablehlo::ReplicaGroupMeshAxesAttr attr, mlir::Operation* op) {
-  auto mesh_ref = attr.getMesh();
-  if (auto inline_mesh = mlir::dyn_cast<mlir::stablehlo::MeshAttr>(mesh_ref)) {
+  mlir::Attribute mesh_ref = attr ? attr.getMesh() : nullptr;
+  if (auto inline_mesh =
+          mlir::dyn_cast_or_null<mlir::stablehlo::MeshAttr>(mesh_ref)) {
     return inline_mesh;
   }
-
-  std::string mesh_name;
-  if (auto flat_ref = mlir::dyn_cast<mlir::FlatSymbolRefAttr>(mesh_ref)) {
-    mesh_name = flat_ref.getValue().str();
-  } else if (auto str_attr = mlir::dyn_cast<mlir::StringAttr>(mesh_ref)) {
-    mesh_name = str_attr.getValue().str();
+  std::string mesh_name = ExtractMeshSymbolName(mesh_ref);
+  if (mesh_name.empty() || op == nullptr) {
+    return InvalidArgument("Expected mesh symbol or inlined mesh attribute");
   }
-
-  if (!mesh_name.empty()) {
-    auto mesh_op =
-        mlir::SymbolTable::lookupNearestSymbolFrom<mlir::sdy::MeshOp>(
-            op, mlir::StringAttr::get(op->getContext(), mesh_name));
-    if (mesh_op) {
-      return ConvertSdyMeshToStablehloMesh(mesh_op.getMesh(), op->getContext());
-    }
+  if (auto mesh_op =
+          mlir::SymbolTable::lookupNearestSymbolFrom<mlir::sdy::MeshOp>(
+              op, mlir::StringAttr::get(op->getContext(), mesh_name))) {
+    return ConvertSdyMeshToStablehloMesh(mesh_op.getMesh(), op->getContext());
   }
-
-  // Look in module frontend attributes for meshes.
-  auto module_op = op->getParentOfType<mlir::ModuleOp>();
-  if (module_op) {
+  if (auto module_op = op->getParentOfType<mlir::ModuleOp>()) {
     auto sdy_mesh_or = FindMeshInFrontendAttributes(module_op, mesh_name);
     if (sdy_mesh_or.ok()) {
-      return ConvertSdyMeshToStablehloMesh(sdy_mesh_or.value(),
-                                           op->getContext());
+      return ConvertSdyMeshToStablehloMesh(*sdy_mesh_or, op->getContext());
     }
   }
-
   return InvalidArgument("Expected mesh symbol or inlined mesh attribute");
 }
 
@@ -252,97 +222,175 @@ struct MeshInfo {
   std::vector<std::string> axes_names;
   std::vector<int64_t> axes_sizes;
   std::vector<int64_t> device_ids;
+  bool has_device_ids = false;
 };
 
-// Extracts mesh info from SDY mesh attribute.
 MeshInfo ExtractSdyMeshInfo(mlir::sdy::MeshAttr mesh_attr) {
   MeshInfo info;
+  info.axes_names.reserve(mesh_attr.getAxes().size());
+  info.axes_sizes.reserve(mesh_attr.getAxes().size());
   for (auto axis : mesh_attr.getAxes()) {
     info.axes_names.push_back(axis.getName().str());
     info.axes_sizes.push_back(axis.getSize());
   }
   if (!mesh_attr.getDeviceIds().empty()) {
-    info.device_ids = std::vector<int64_t>(mesh_attr.getDeviceIds().begin(),
-                                           mesh_attr.getDeviceIds().end());
-  }
-  if (info.device_ids.empty()) {
-    int64_t total_size = 1;
-    for (const auto& size : info.axes_sizes) {
-      total_size *= size;
-    }
-    info.device_ids.resize(total_size);
-    absl::c_iota(info.device_ids, 0);
+    info.has_device_ids = true;
+    info.device_ids.assign(mesh_attr.getDeviceIds().begin(),
+                           mesh_attr.getDeviceIds().end());
   }
   return info;
 }
 
-// Extracts mesh info from StableHLO mesh attribute.
-MeshInfo ExtractStablehloMeshInfo(
+absl::StatusOr<MeshInfo> ExtractStablehloMeshInfo(
     mlir::stablehlo::MeshAttr stablehlo_mesh_attr) {
   MeshInfo info;
+  info.axes_names.reserve(stablehlo_mesh_attr.getAxes().size());
+  info.axes_sizes.reserve(stablehlo_mesh_attr.getAxes().size());
   for (auto axis_attr : stablehlo_mesh_attr.getAxes()) {
-    auto axis = mlir::cast<mlir::stablehlo::MeshAxisAttr>(axis_attr);
+    auto axis =
+        mlir::dyn_cast_or_null<mlir::stablehlo::MeshAxisAttr>(axis_attr);
+    if (!axis) {
+      return InvalidArgument("Expected MeshAxisAttr in mesh axes");
+    }
     info.axes_names.push_back(axis.getName().str());
     info.axes_sizes.push_back(axis.getSize());
   }
-  if (stablehlo_mesh_attr.getDeviceIds()) {
-    info.device_ids = std::vector<int64_t>(
-        stablehlo_mesh_attr.getDeviceIds().getValues<int64_t>().begin(),
-        stablehlo_mesh_attr.getDeviceIds().getValues<int64_t>().end());
-  }
-  if (info.device_ids.empty()) {
-    int64_t total_size = 1;
-    for (const auto& size : info.axes_sizes) {
-      total_size *= size;
+  if (mlir::DenseIntElementsAttr ids = stablehlo_mesh_attr.getDeviceIds()) {
+    auto type = mlir::dyn_cast<mlir::RankedTensorType>(ids.getType());
+    if (!type || !type.hasStaticShape() || type.getRank() != 1 ||
+        !type.getElementType().isSignlessInteger(64)) {
+      return InvalidArgument("Expected rank-1 signless i64 mesh device_ids");
     }
-    info.device_ids.resize(total_size);
-    absl::c_iota(info.device_ids, 0);
+    info.has_device_ids = true;
+    info.device_ids.assign(ids.getValues<int64_t>().begin(),
+                           ids.getValues<int64_t>().end());
   }
   return info;
 }
 
-// Builds an XLA Mesh from extracted mesh info.
-xla::Mesh BuildXlaMesh(const MeshInfo& info) {
+absl::StatusOr<xla::Mesh> BuildXlaMesh(const MeshInfo& info) {
+  if (info.axes_names.empty()) {
+    if (!info.has_device_ids || info.device_ids.empty()) {
+      return xla::Mesh();
+    }
+    if (info.device_ids.size() == 1 && info.device_ids[0] >= 0) {
+      return xla::Mesh(info.device_ids[0]);
+    }
+    return InvalidArgument("Invalid device_ids for empty-axes mesh");
+  }
+  int64_t total_size = 1;
   std::vector<absl::string_view> axes_names_sv;
   axes_names_sv.reserve(info.axes_names.size());
-  for (const auto& name : info.axes_names) {
-    axes_names_sv.push_back(name);
+  for (int64_t i = 0; i < static_cast<int64_t>(info.axes_sizes.size()); ++i) {
+    auto [product, overflow] =
+        OverflowSafeMultiply(total_size, info.axes_sizes[i]);
+    if (info.axes_sizes[i] <= 0 || overflow) {
+      return InvalidArgument("Invalid or overflowing mesh axis size");
+    }
+    total_size = product;
+    axes_names_sv.push_back(info.axes_names[i]);
   }
-
-  std::vector<int64_t> iota_ids(info.device_ids.size());
-  absl::c_iota(iota_ids, 0);
-  if (info.device_ids == iota_ids) {
-    return xla::Mesh(info.axes_sizes, axes_names_sv);
+  bool is_iota = true;
+  if (info.has_device_ids) {
+    if (static_cast<int64_t>(info.device_ids.size()) != total_size) {
+      return InvalidArgument("Mesh device_ids count does not match axes");
+    }
+    for (int64_t i = 0; i < total_size; ++i) {
+      if (info.device_ids[i] != i) {
+        is_iota = false;
+        break;
+      }
+    }
   }
-  xla::Array<int64_t> device_assignment(info.axes_sizes);
-  device_assignment.SetValues(info.device_ids);
-  return xla::Mesh(device_assignment, axes_names_sv);
+  if (is_iota) {
+    ABSL_ASSIGN_OR_RETURN(IotaTileAssignment iota,
+                          IotaTileAssignment::TryCreate(info.axes_sizes));
+    return xla::Mesh::TryCreate(TileAssignment(std::move(iota)), axes_names_sv);
+  }
+  auto device_assignment =
+      std::make_shared<xla::Array<int64_t>>(info.axes_sizes);
+  device_assignment->SetValues(info.device_ids);
+  return xla::Mesh::TryCreate(TileAssignment(std::move(device_assignment)),
+                              axes_names_sv);
 }
 
-// Builds a list of AxisRefs from an MHLO ReplicaGroupMeshAxesAttr.
+template <typename AxisRefAttrTy>
+absl::StatusOr<xla::AxisRef> ConvertAxisRef(
+    AxisRefAttrTy axis_ref, const std::vector<std::string>& axes_names) {
+  absl::string_view name(axis_ref.getName().data(), axis_ref.getName().size());
+  auto it = absl::c_find(axes_names, name);
+  if (it == axes_names.end()) {
+    return InvalidArgument("Unknown axis %s", name);
+  }
+  int64_t index = std::distance(axes_names.begin(), it);
+  if (auto sub = axis_ref.getSubAxisInfo()) {
+    ABSL_RETURN_IF_ERROR(
+        xla::AxisRef::ValidateSubAxis(sub.getPreSize(), sub.getSize()));
+    return xla::AxisRef(index, {sub.getPreSize(), sub.getSize()});
+  }
+  return xla::AxisRef(index);
+}
+
+std::optional<OpSharding> CreateOpShardingFromSdySharding(
+    mlir::sdy::TensorShardingAttr sdy_sharding,
+    std::optional<mlir::DictionaryAttr> sdy_meshes) {
+  MeshAttr mesh = getSdyMeshAttr(sdy_sharding, sdy_meshes);
+  if (!mesh) {
+    return std::nullopt;
+  }
+  MeshInfo info = ExtractSdyMeshInfo(mesh);
+  absl::StatusOr<xla::Mesh> xla_mesh = BuildXlaMesh(info);
+  if (!xla_mesh.ok()) {
+    return std::nullopt;
+  }
+  std::vector<xla::AxisRef> all_axes;
+  auto add_axes = [&](llvm::ArrayRef<mlir::sdy::AxisRefAttr> axes) {
+    for (mlir::sdy::AxisRefAttr axis : axes) {
+      if (!axis) {
+        return false;
+      }
+      absl::StatusOr<xla::AxisRef> ref = ConvertAxisRef(axis, info.axes_names);
+      if (!ref.ok()) {
+        return false;
+      }
+      all_axes.push_back(*ref);
+    }
+    return true;
+  };
+  for (mlir::sdy::DimensionShardingAttr dim : sdy_sharding.getDimShardings()) {
+    if (!add_axes(dim.getAxes())) {
+      return std::nullopt;
+    }
+  }
+  if (!add_axes(sdy_sharding.getReplicatedAxes()) ||
+      !add_axes(sdy_sharding.getUnreducedAxes()) ||
+      !xla::ValidateSpanOfAxes(all_axes, *xla_mesh,
+                               /*allow_mergeable_neighbors=*/true)
+           .ok()) {
+    return std::nullopt;
+  }
+  return xla::sdy::convertToHloSharding(
+             sdy_sharding,
+             [mesh](mlir::sdy::TensorShardingAttr) { return mesh; })
+      .ToProto();
+}
+
 // Builds a list of AxisRefs from a ReplicaGroupMeshAxesAttr.
 template <typename AttrTy, typename AxisRefAttrTy>
 absl::StatusOr<std::vector<xla::AxisRef>> BuildAxisRefs(
     AttrTy attr, const std::vector<std::string>& axes_names) {
+  if (!attr || !attr.getAxes()) {
+    return InvalidArgument("Missing axes in replica_group_mesh_axes");
+  }
   std::vector<xla::AxisRef> group_axes;
-  for (auto axis_ref_attr : attr.getAxes()) {
-    auto axis_ref = mlir::cast<AxisRefAttrTy>(axis_ref_attr);
-    std::string name = axis_ref.getName().str();
-
-    auto it = absl::c_find(axes_names, name);
-    if (it == axes_names.end()) {
-      return InvalidArgument("Unknown axis %s", name.c_str());
+  for (mlir::Attribute axis_ref_attr : attr.getAxes()) {
+    auto axis_ref = mlir::dyn_cast_or_null<AxisRefAttrTy>(axis_ref_attr);
+    if (!axis_ref) {
+      return InvalidArgument("Expected AxisRefAttr in replica_group_mesh_axes");
     }
-    int64_t index = std::distance(axes_names.begin(), it);
-
-    if (auto sub = axis_ref.getSubAxisInfo()) {
-      ABSL_RETURN_IF_ERROR(
-          xla::AxisRef::ValidateSubAxis(sub.getPreSize(), sub.getSize()));
-      group_axes.push_back(
-          xla::AxisRef(index, {sub.getPreSize(), sub.getSize()}));
-    } else {
-      group_axes.push_back(xla::AxisRef(index));
-    }
+    ABSL_ASSIGN_OR_RETURN(xla::AxisRef converted,
+                          ConvertAxisRef(axis_ref, axes_names));
+    group_axes.push_back(converted);
   }
   return group_axes;
 }
@@ -352,13 +400,16 @@ absl::StatusOr<std::unique_ptr<xla::CollectiveDeviceListBase>>
 ConvertMhloMeshAxes(mlir::mhlo::ReplicaGroupMeshAxesAttr attr,
                     mlir::Operation* op) {
   ABSL_ASSIGN_OR_RETURN(auto mesh_attr, FindSdyMeshAttribute(attr, op));
-  auto info = ExtractSdyMeshInfo(mesh_attr);
-  auto xla_mesh = BuildXlaMesh(info);
+  MeshInfo info = ExtractSdyMeshInfo(mesh_attr);
+  ABSL_ASSIGN_OR_RETURN(xla::Mesh xla_mesh, BuildXlaMesh(info));
   ABSL_ASSIGN_OR_RETURN(
       auto group_axes,
       (BuildAxisRefs<mlir::mhlo::ReplicaGroupMeshAxesAttr,
                      mlir::mhlo::AxisRefAttr>(attr, info.axes_names)));
-  return std::make_unique<xla::MeshAxesReplicaGroupList>(xla_mesh, group_axes);
+  ABSL_ASSIGN_OR_RETURN(xla::MeshAxesReplicaGroupList list,
+                        xla::MeshAxesReplicaGroupList::TryCreate(
+                            std::move(xla_mesh), std::move(group_axes)));
+  return std::make_unique<xla::MeshAxesReplicaGroupList>(std::move(list));
 }
 
 // Converts a StableHLO mesh axes replica group attribute to XLA.
@@ -366,13 +417,16 @@ absl::StatusOr<std::unique_ptr<xla::CollectiveDeviceListBase>>
 ConvertStablehloMeshAxes(mlir::stablehlo::ReplicaGroupMeshAxesAttr attr,
                          mlir::Operation* op) {
   ABSL_ASSIGN_OR_RETURN(auto mesh_attr, FindStablehloMeshAttribute(attr, op));
-  auto info = ExtractStablehloMeshInfo(mesh_attr);
-  auto xla_mesh = BuildXlaMesh(info);
+  ABSL_ASSIGN_OR_RETURN(MeshInfo info, ExtractStablehloMeshInfo(mesh_attr));
+  ABSL_ASSIGN_OR_RETURN(xla::Mesh xla_mesh, BuildXlaMesh(info));
   ABSL_ASSIGN_OR_RETURN(
       auto group_axes,
       (BuildAxisRefs<mlir::stablehlo::ReplicaGroupMeshAxesAttr,
                      mlir::stablehlo::AxisRefAttr>(attr, info.axes_names)));
-  return std::make_unique<xla::MeshAxesReplicaGroupList>(xla_mesh, group_axes);
+  ABSL_ASSIGN_OR_RETURN(xla::MeshAxesReplicaGroupList list,
+                        xla::MeshAxesReplicaGroupList::TryCreate(
+                            std::move(xla_mesh), std::move(group_axes)));
+  return std::make_unique<xla::MeshAxesReplicaGroupList>(std::move(list));
 }
 
 }  // namespace
@@ -563,22 +617,31 @@ ConvertReplicaGroups(mlir::Attribute replica_groups, mlir::Operation* op) {
 absl::StatusOr<std::vector<ReplicaGroup>> ConvertReplicaGroups(
     mlir::DenseIntElementsAttr input) {
   mlir::RankedTensorType type =
-      mlir::dyn_cast<mlir::RankedTensorType>(input.getType());
-  if (!type || type.getRank() != 2 ||
+      input ? mlir::dyn_cast<mlir::RankedTensorType>(input.getType()) : nullptr;
+  if (!type || !type.hasStaticShape() || type.getRank() != 2 ||
       !type.getElementType().isInteger(/*width=*/64)) {
-    return Internal("Execpted replica group to be a rank 2 tensor of i64");
+    return Internal("Expected replica group to be a rank 2 tensor of i64");
   }
+  const bool is_unsigned = type.getElementType().isUnsignedInteger();
   // rank 0 is num_groups, rank 1 is group size.
-  auto replica_group_values_it = input.getValues<uint64_t>().begin();
+  auto replica_group_values_it = input.getValues<llvm::APInt>().begin();
   std::vector<ReplicaGroup> replica_groups(type.getDimSize(0));
   for (ReplicaGroup& group : replica_groups) {
+    bool saw_padding = false;
     for (int64_t element_idx = 0; element_idx < type.getDimSize(1);
          ++element_idx, ++replica_group_values_it) {
-      // For replica group attribute, -1 indicates padding added by
-      // HloFunctionImporter::ConvertReplicaGroups. This should always be at the
-      // end and can be dropped when converting back to XLA HLO ReplicaGroups.
-      if (*replica_group_values_it != -1) {
-        group.add_replica_ids(*replica_group_values_it);
+      const int64_t id = (*replica_group_values_it).getSExtValue();
+      if ((is_unsigned && id < 0) || id < -1) {
+        return InvalidArgument("Invalid replica id in replica_groups");
+      }
+      // For replica group attribute, -1 indicates trailing padding added by
+      // HloFunctionImporter::ConvertReplicaGroups and is dropped on export.
+      if (id == -1) {
+        saw_padding = true;
+      } else if (saw_padding) {
+        return InvalidArgument("Non-trailing -1 padding in replica_groups");
+      } else {
+        group.add_replica_ids(id);
       }
     }
   }
@@ -604,8 +667,10 @@ absl::StatusOr<std::vector<std::pair<int64_t, int64_t>>> ConvertNx2Attribute(
     return std::vector<std::pair<int64_t, int64_t>>{};
   }
   mlir::DenseIntElementsAttr attr = *optional_attr;
-  auto type = mlir::dyn_cast<mlir::RankedTensorType>(attr.getType());
-  if (!type || type.getRank() != 2 || type.getShape()[1] != 2) {
+  auto type =
+      attr ? mlir::dyn_cast<mlir::RankedTensorType>(attr.getType()) : nullptr;
+  if (!type || !type.hasStaticShape() || type.getRank() != 2 ||
+      type.getShape()[1] != 2 || !type.getElementType().isSignlessInteger(64)) {
     return Internal("expected Nx2 attribute to be a tensor of shape Nx2");
   }
   auto it = attr.getValues<int64_t>().begin();
@@ -766,25 +831,35 @@ std::optional<xla::HloInputOutputAliasProto> ConvertInputOutputAlias(
   }
 
   xla::HloInputOutputAliasProto input_output_alias_proto;
-  for (auto attr : aliasing) {
-    auto entry_attr = mlir::cast<mlir::DictionaryAttr>(attr);
-    auto alias_attr = mlir::cast<mlir::DictionaryAttr>(entry_attr.get("alias"));
-    mlir::ArrayRef<int64_t> output_index =
-        mlir::cast<mlir::DenseI64ArrayAttr>(entry_attr.get("output_index"))
-            .asArrayRef();
-    mlir::ArrayRef<int64_t> parameter_index =
-        mlir::cast<mlir::DenseI64ArrayAttr>(alias_attr.get("parameter_index"))
-            .asArrayRef();
+  for (mlir::Attribute attr : aliasing) {
+    auto entry_attr = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(attr);
+    auto alias_attr =
+        entry_attr ? entry_attr.getAs<mlir::DictionaryAttr>("alias") : nullptr;
+    auto output_attr =
+        entry_attr ? entry_attr.getAs<mlir::DenseI64ArrayAttr>("output_index")
+                   : nullptr;
+    if (!alias_attr || !output_attr) {
+      return std::nullopt;
+    }
+    auto param_index_attr =
+        alias_attr.getAs<mlir::DenseI64ArrayAttr>("parameter_index");
+    auto pnum = alias_attr.getAs<mlir::IntegerAttr>("parameter_number");
+    auto kind_attr = alias_attr.getAs<mlir::StringAttr>("kind");
+    if (!param_index_attr || !pnum || !kind_attr ||
+        !pnum.getType().isSignlessInteger() ||
+        pnum.getValue().getBitWidth() < 1 ||
+        pnum.getValue().getBitWidth() > 64) {
+      return std::nullopt;
+    }
+    mlir::ArrayRef<int64_t> output_index = output_attr.asArrayRef();
+    mlir::ArrayRef<int64_t> parameter_index = param_index_attr.asArrayRef();
     HloInputOutputAliasProto::AliasEntryProto entry;
     entry.mutable_output_shape_index()->Add(output_index.begin(),
                                             output_index.end());
-    entry.set_parameter_number(
-        mlir::cast<mlir::IntegerAttr>(alias_attr.get("parameter_number"))
-            .getInt());
+    entry.set_parameter_number(pnum.getInt());
     entry.mutable_parameter_shape_index()->Add(parameter_index.begin(),
                                                parameter_index.end());
-    mlir::StringRef kind =
-        mlir::cast<mlir::StringAttr>(alias_attr.get("kind")).getValue();
+    mlir::StringRef kind = kind_attr.getValue();
     if (kind == "may_alias") {
       entry.set_kind(xla::Kind::MAY_ALIAS);
     } else if (kind == "must_alias") {
@@ -861,67 +936,106 @@ absl::StatusOr<std::vector<int64_t>> ConvertMlirArrayAttrToInt64Array(
 std::optional<xla::OpSharding> ExtractShardyArgShardingFromFrontendAttrs(
     mlir::func::FuncOp function, int64_t arg_num,
     std::optional<mlir::DictionaryAttr> sdy_meshes) {
-  if (mlir::DictionaryAttr arg_frontend_attrs =
-          xla::sdy::getFuncArgFrontendAttrs(function, arg_num);
-      arg_frontend_attrs != nullptr) {
-    auto sdy_sharding =
-        xla::sdy::parseStringAttr<mlir::sdy::TensorShardingAttr>(
-            arg_frontend_attrs,
-            xla::ToStringRef(HloSharding::kShardingFrontendAttrName));
-    if (sdy_sharding != nullptr) {
-      return CreateOpShardingFromSdySharding(sdy_sharding, sdy_meshes,
-                                             arg_frontend_attrs);
-    }
+  if (!function || arg_num < 0 || arg_num >= function.getNumArguments()) {
+    return std::nullopt;
   }
-
+  if (auto sdy_sharding = TryParseFrontendAttr<mlir::sdy::TensorShardingAttr>(
+          xla::sdy::getFuncArgFrontendAttrs(function, arg_num),
+          xla::ToStringRef(HloSharding::kShardingFrontendAttrName))) {
+    return CreateOpShardingFromSdySharding(sdy_sharding, sdy_meshes);
+  }
   return std::nullopt;
 }
 
 std::optional<xla::OpSharding> ExtractShardyResultShardingFromFrontendAttrs(
     mlir::func::FuncOp function, int64_t res_num,
     std::optional<mlir::DictionaryAttr> sdy_meshes) {
-  // If the result has a sharding, then the result will come from a custom call
-  // that has the sharding attached.
-  mlir::Operation* defining_op =
-      mlir::sdy::getBodyTerminatorOperand(function, res_num).getDefiningOp();
-  auto custom_call_op =
-      mlir::dyn_cast_or_null<mlir::stablehlo::CustomCallOp>(defining_op);
-
-  if (custom_call_op == nullptr ||
-      custom_call_op.getCallTargetName() !=
-          xla::sdy::kFuncResultShardingTargetName) {
+  if (!function || res_num < 0 || !llvm::hasSingleElement(function.getBody()) ||
+      !function.getBody().front().mightHaveTerminator()) {
     return std::nullopt;
   }
-
-  mlir::DictionaryAttr op_frontend_attrs =
-      xla::sdy::getFrontendAttrs(custom_call_op);
-  CHECK(op_frontend_attrs != nullptr)
-      << "xla.sdy.FuncResultSharding custom call should have frontend attrs";
+  mlir::Operation* terminator = function.getBody().front().getTerminator();
+  if (res_num >= terminator->getNumOperands()) {
+    return std::nullopt;
+  }
+  auto custom_call_op = mlir::dyn_cast_or_null<mlir::stablehlo::CustomCallOp>(
+      terminator->getOperand(res_num).getDefiningOp());
+  if (!custom_call_op || custom_call_op.getCallTargetName() !=
+                             xla::sdy::kFuncResultShardingTargetName) {
+    return std::nullopt;
+  }
   auto sharding_per_value_attr =
-      xla::sdy::parseStringAttr<mlir::sdy::TensorShardingPerValueAttr>(
-          op_frontend_attrs,
+      TryParseFrontendAttr<mlir::sdy::TensorShardingPerValueAttr>(
+          xla::sdy::getFrontendAttrs(custom_call_op),
           xla::ToStringRef(HloSharding::kShardingFrontendAttrName));
-  CHECK(sharding_per_value_attr != nullptr)
-      << "Failed to parse sharding from frontend attrs";
-  CHECK_EQ(sharding_per_value_attr.size(), 1)
-      << "Expected exactly one sharding per FuncResultSharding";
+  if (!sharding_per_value_attr || sharding_per_value_attr.size() != 1) {
+    return std::nullopt;
+  }
   return CreateOpShardingFromSdySharding(sharding_per_value_attr.getSharding(0),
-                                         sdy_meshes, op_frontend_attrs);
+                                         sdy_meshes);
 }
+
+namespace {
+
+std::optional<xla::Shape> ConvertTypeToValidatedShape(mlir::Type type);
+
+std::optional<xla::Shape> ConvertTupleTypesToValidatedShape(
+    llvm::ArrayRef<mlir::Type> types) {
+  std::vector<xla::Shape> elements;
+  elements.reserve(types.size());
+  for (mlir::Type sub_type : types) {
+    std::optional<xla::Shape> sub_shape = ConvertTypeToValidatedShape(sub_type);
+    if (!sub_shape.has_value()) {
+      return std::nullopt;
+    }
+    elements.push_back(*std::move(sub_shape));
+  }
+  return xla::ShapeUtil::MakeTupleShape(elements);
+}
+
+std::optional<xla::Shape> ConvertTypeToValidatedShape(mlir::Type type) {
+  if (auto tuple_type = mlir::dyn_cast<mlir::TupleType>(type)) {
+    return ConvertTupleTypesToValidatedShape(tuple_type.getTypes());
+  }
+  if (auto bundle_type = mlir::dyn_cast<mlir::mhlo::AsyncBundleType>(type)) {
+    return ConvertTupleTypesToValidatedShape(bundle_type.getTypes());
+  }
+  xla::Shape shape = xla::TypeToShape(type);
+  bool invalid = false;
+  xla::ShapeUtil::ForEachSubshape(
+      shape, [&](const xla::Shape& s, const xla::ShapeIndex&) {
+        if (s.element_type() == xla::PRIMITIVE_TYPE_INVALID) {
+          invalid = true;
+        }
+      });
+  if (invalid) {
+    return std::nullopt;
+  }
+  return shape;
+}
+
+}  // namespace
 
 mlir::FailureOr<xla::Shape> ExtractXlaShape(mlir::Operation* op) {
   if (auto attr = op->getAttrOfType<mlir::StringAttr>(xla::kXlaShape)) {
-    return *xla::ParseShape(
+    absl::StatusOr<xla::Shape> shape = xla::ParseShape(
         absl::string_view(attr.getValue().data(), attr.getValue().size()));
+    if (!shape.ok()) {
+      return op->emitError() << "invalid xla_shape attribute";
+    }
+    return *std::move(shape);
   }
   std::vector<xla::Shape> subshapes;
+  subshapes.reserve(op->getNumResults());
   for (auto [index, result] : llvm::enumerate(op->getResults())) {
-    subshapes.push_back(xla::TypeToShape(result.getType()));
-    if (subshapes.back().element_type() == xla::PRIMITIVE_TYPE_INVALID) {
+    std::optional<xla::Shape> subshape =
+        ConvertTypeToValidatedShape(result.getType());
+    if (!subshape.has_value()) {
       return op->emitError() << "result #" << index << " type is not supported";
     }
+    subshapes.push_back(*std::move(subshape));
   }
-  if (subshapes.size() > 1) {
+  if (subshapes.size() != 1) {
     return xla::ShapeUtil::MakeTupleShape(subshapes);
   }
   return subshapes[0];
