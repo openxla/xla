@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/pjrt/se/local_device_state.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -24,12 +25,14 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/casts.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -38,6 +41,7 @@ limitations under the License.
 #include "xla/client/local_client.h"
 #include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/se/buffer_sequencing_event.h"
+#include "xla/pjrt/se/event_pool.h"
 #include "xla/pjrt/worker_thread.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/platform.h"
@@ -52,6 +56,58 @@ limitations under the License.
 #include "xla/util.h"
 
 namespace xla {
+namespace {
+
+se::Stream* SelectNextStream(
+    const std::vector<std::unique_ptr<se::Stream>>& streams,
+    std::atomic<size_t>& next) {
+  CHECK(!streams.empty());
+  return streams[next.fetch_add(1, std::memory_order_relaxed) % streams.size()]
+      .get();
+}
+
+// Prevents duplicate or pre-rollback SetError on ThenExecuteCallback errors.
+class CallbackErrorState {
+ public:
+  void OnError(const BufferSequencingEventRef& event, absl::Status status) {
+    {
+      absl::MutexLock lock(mu_);
+      if (done_ || defer_) {
+        if (!done_ && !deferred_.has_value()) {
+          deferred_ = std::move(status);
+        }
+        return;
+      }
+      done_ = true;
+    }
+    event.SetError(event->AppendErrorContext(std::move(status)));
+  }
+
+  void Finish(const BufferSequencingEventRef& event,
+              const absl::Status& status) {
+    std::optional<absl::Status> error;
+    {
+      absl::MutexLock lock(mu_);
+      defer_ = false;
+      if (!done_) {
+        error = status.ok() ? std::exchange(deferred_, std::nullopt)
+                            : std::optional<absl::Status>(status);
+        done_ = error.has_value();
+      }
+    }
+    if (error.has_value()) {
+      event.SetError(event->AppendErrorContext(std::move(*error)));
+    }
+  }
+
+ private:
+  absl::Mutex mu_;
+  bool defer_ ABSL_GUARDED_BY(mu_) = true;
+  bool done_ ABSL_GUARDED_BY(mu_) = false;
+  std::optional<absl::Status> deferred_ ABSL_GUARDED_BY(mu_);
+};
+
+}  // namespace
 
 LocalDeviceState::LocalDeviceState(se::StreamExecutor* executor,
                                    LocalClient* client,
@@ -311,36 +367,22 @@ absl::Status LocalDeviceState::ThenExecuteCallback(
 }
 
 se::Stream* LocalDeviceState::GetDeviceToHostStream() {
-  absl::MutexLock lock(mu_);
-  int i = next_device_to_host_stream_;
-  next_device_to_host_stream_ =
-      (next_device_to_host_stream_ + 1) % device_to_host_streams_.size();
-  return device_to_host_streams_.at(i).get();
+  return SelectNextStream(device_to_host_streams_, next_device_to_host_stream_);
 }
 
 se::Stream* LocalDeviceState::GetDeviceToDeviceStream() {
-  absl::MutexLock lock(mu_);
-  int i = next_device_to_device_stream_;
-  next_device_to_device_stream_ =
-      (next_device_to_device_stream_ + 1) % device_to_device_streams_.size();
-  return device_to_device_streams_.at(i).get();
+  return SelectNextStream(device_to_device_streams_,
+                          next_device_to_device_stream_);
 }
 
 se::Stream* LocalDeviceState::GetFixedSizePoolUsageStream() {
-  absl::MutexLock lock(mu_);
-  int i = next_fixed_size_pool_usage_stream_;
-  next_fixed_size_pool_usage_stream_ =
-      (next_fixed_size_pool_usage_stream_ + 1) %
-      fixed_size_pool_usage_streams_.size();
-  return fixed_size_pool_usage_streams_.at(i).get();
+  return SelectNextStream(fixed_size_pool_usage_streams_,
+                          next_fixed_size_pool_usage_stream_);
 }
 
 se::Stream* LocalDeviceState::GetExternalReadyEventStream() {
-  absl::MutexLock lock(mu_);
-  int i = next_external_ready_event_stream_;
-  next_external_ready_event_stream_ = (next_external_ready_event_stream_ + 1) %
-                                      external_ready_event_streams_.size();
-  return external_ready_event_streams_.at(i).get();
+  return SelectNextStream(external_ready_event_streams_,
+                          next_external_ready_event_stream_);
 }
 
 absl::StatusOr<se::Stream*> LocalDeviceState::GetStreamFromExternalStream(
@@ -360,7 +402,6 @@ absl::StatusOr<se::Stream*> LocalDeviceState::GetStreamFromExternalStream(
 }
 
 std::vector<se::Stream*> LocalDeviceState::GetDeviceToDeviceStreams() {
-  absl::MutexLock lock(mu_);
   std::vector<se::Stream*> result;
   result.reserve(device_to_device_streams_.size());
   for (const auto& stream : device_to_device_streams_) {
@@ -405,6 +446,7 @@ void LocalDeviceState::ReturnStreamToPool(std::unique_ptr<se::Stream> stream) {
 absl::Status LocalDeviceState::AllocateAndRecordEvent(
     BufferSequencingEventRef event, se::Stream* stream, absl::string_view tag,
     absl::AnyInvocable<void() &&> cleanup) {
+  auto error_state = std::make_shared<CallbackErrorState>();
   auto status = [&]() {
     ABSL_ASSIGN_OR_RETURN(EventPool::Handle device_event,
                           event_pool().AllocateEvent(stream->parent()));
@@ -419,14 +461,12 @@ absl::Status LocalDeviceState::AllocateAndRecordEvent(
           }
           event.SetStateConcrete();
         },
-        [event](absl::Status status) {
-          event.SetError(event->AppendErrorContext(status));
+        [event, error_state](absl::Status s) {
+          error_state->OnError(event, std::move(s));
         },
         tag);
   }();
-  if (!status.ok()) {
-    event.SetError(event->AppendErrorContext(status));
-  }
+  error_state->Finish(event, status);
   return status;
 }
 
@@ -434,37 +474,83 @@ absl::StatusOr<BufferSequencingEventRef>
 LocalDeviceState::GetEventForComputeStreamSyncPoint(
     size_t sync_point, AsyncWorkRunner* async_work_runner,
     bool nullptr_if_past) {
-  mu_.lock();
-  size_t cur_sync_point = next_compute_stream_sync_point_.load();
-  if (sync_point < base_compute_event_sequence_id_ + compute_events_.size()) {
-    BufferSequencingEventRef event;
-    if (sync_point < base_compute_event_sequence_id_) {
-      if (!nullptr_if_past) {
-        DCHECK_GT(compute_events_.size(), 0);
-        event = compute_events_.front();
-      }
-    } else {
-      event = compute_events_[sync_point - base_compute_event_sequence_id_];
+  auto lookup =
+      [&](BufferSequencingEventRef& out)
+          ABSL_EXCLUSIVE_LOCKS_REQUIRED(compute_events_mu_) {
+            if (sync_point >=
+                base_compute_event_sequence_id_ + compute_events_.size()) {
+              return false;
+            }
+            if (sync_point >= base_compute_event_sequence_id_) {
+              out =
+                  compute_events_[sync_point - base_compute_event_sequence_id_];
+            } else if (!nullptr_if_past) {
+              DCHECK(!compute_events_.empty());
+              out = compute_events_.front();
+            }
+            return true;
+          };
+  {
+    absl::MutexLock lock(compute_events_mu_);
+    if (BufferSequencingEventRef cached; lookup(cached)) {
+      return cached;
     }
-    mu_.unlock();
-    return event;
   }
-  next_compute_stream_sync_point_.store(cur_sync_point + 1);
-  auto event = BufferSequencingEvent::Create(async_work_runner);
-  auto status = AllocateAndRecordEvent(event, compute_stream(),
-                                       "GetEventForComputeStreamSyncPoint");
+  ABSL_ASSIGN_OR_RETURN(EventPool::Handle device_event,
+                        event_pool().AllocateEvent(compute_stream()->parent()));
+  size_t cur_sync_point = 0;
+  BufferSequencingEventRef event;
+  {
+    absl::MutexLock lock(compute_events_mu_);
+    if (lookup(event)) {
+      return event;
+    }
+    cur_sync_point =
+        next_compute_stream_sync_point_.load(std::memory_order_relaxed);
+    next_compute_stream_sync_point_.store(cur_sync_point + 1,
+                                          std::memory_order_release);
+    event = BufferSequencingEvent::Create(async_work_runner);
+    event_pool().ThenRecordEvent(compute_stream(), device_event);
+    event->SetSequencingEvent(std::move(device_event), compute_stream());
+    while (base_compute_event_sequence_id_ + compute_events_.size() <=
+           cur_sync_point) {
+      compute_events_.push_back(event);
+    }
+  }
+  auto error_state = std::make_shared<CallbackErrorState>();
+  absl::Status status = ThenExecuteCallback(
+      compute_stream(), [event]() { event.SetStateConcrete(); },
+      [event, error_state](absl::Status s) {
+        error_state->OnError(event, std::move(s));
+      },
+      "GetEventForComputeStreamSyncPoint");
   if (!status.ok()) {
-    mu_.unlock();
+    {
+      absl::MutexLock lock(compute_events_mu_);
+      BufferSequencingEventRef replacement;
+      for (size_t i = compute_events_.size(); i > 0; --i) {
+        if (compute_events_[i - 1] == event) {
+          if (replacement) {
+            compute_events_[i - 1] = replacement;
+          } else {
+            compute_events_.pop_back();
+          }
+        } else {
+          replacement = compute_events_[i - 1];
+        }
+      }
+    }
+    if (allocation_model_ == kSynchronous &&
+        (!event.IsUnique() || event.HasWaiter())) {
+      compute_stream()->BlockHostUntilDone().IgnoreError();
+    }
+  }
+  error_state->Finish(event, status);
+  if (!status.ok()) {
     return status;
   }
-  while (!(cur_sync_point - base_compute_event_sequence_id_ <
-           compute_events_.size())) {
-    // Pad for any failed event allocations.
-    compute_events_.push_back(event);
-  }
-  mu_.unlock();
   event.AndThen([this, cur_sync_point]() {
-    absl::MutexLock l(mu_);
+    absl::MutexLock lock(compute_events_mu_);
     while (base_compute_event_sequence_id_ < cur_sync_point) {
       compute_events_.pop_front();
       ++base_compute_event_sequence_id_;
