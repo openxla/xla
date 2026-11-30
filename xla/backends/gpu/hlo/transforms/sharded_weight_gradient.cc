@@ -40,8 +40,6 @@ limitations under the License.
 
 namespace xla::gpu {
 namespace {
-using Hlo = HloInstruction;
-
 // Put the batch, all contracting dimensions in dot order, and one free
 // dimension into [experts, tokens, features].
 std::vector<int64_t> OperandOrder(const HloDotInstruction* dot, int operand) {
@@ -64,16 +62,18 @@ std::vector<int64_t> OperandOrder(const HloDotInstruction* dot, int operand) {
   }
   return order;
 }
-Hlo* Transpose(Hlo* input, const std::vector<int64_t>& perm) {
+HloInstruction* Transpose(HloInstruction* input,
+                          const std::vector<int64_t>& perm) {
   if (std::is_sorted(perm.begin(), perm.end())) {
     return input;
   }
-  return input->parent()->AddInstruction(Hlo::CreateTranspose(
+  return input->parent()->AddInstruction(HloInstruction::CreateTranspose(
       ShapeUtil::PermuteDimensions(perm, input->shape()), input, perm));
 }
-Hlo* Reshape(Hlo* input, std::initializer_list<int64_t> dims) {
+HloInstruction* Reshape(HloInstruction* input,
+                        std::initializer_list<int64_t> dims) {
   return input->parent()->AddInstruction(
-      Hlo::CreateReshape(ShapeUtil::MakeShape(BF16, dims), input));
+      HloInstruction::CreateReshape(ShapeUtil::MakeShape(BF16, dims), input));
 }
 
 bool Eligible(const HloReduceScatterInstruction* rs,
@@ -146,7 +146,8 @@ absl::StatusOr<bool> ShardedWeightGradient::RunImpl(
   for (auto* comp : module->MakeNonfusionComputations(execution_threads)) {
     // The pass only accepts the full, ordered partition group. Share exchanges
     // of an identical operand with identical logical axes in this computation.
-    std::map<std::pair<int64_t, std::vector<int64_t>>, Hlo*> exchanges;
+    std::map<std::pair<int64_t, std::vector<int64_t>>, HloInstruction*>
+        exchanges;
     for (auto* inst : comp->MakeInstructionPostOrder()) {
       auto* rs = DynCast<HloReduceScatterInstruction>(inst);
       if (!rs) {
@@ -165,8 +166,7 @@ absl::StatusOr<bool> ShardedWeightGradient::RunImpl(
       const auto& shape = dot->shape();
       const int64_t e = shape.dimensions(0);
       const int64_t f[] = {shape.dimensions(1), shape.dimensions(2)};
-      if (e == 1 || f[split] % groupsize != 0 ||
-          !IsProfitable(*dot, split, groupsize)) {
+      if (f[split] % groupsize != 0 || !IsProfitable(*dot, split, groupsize)) {
         continue;
       }
       const int64_t tokens =
@@ -176,9 +176,9 @@ absl::StatusOr<bool> ShardedWeightGradient::RunImpl(
       if (!changed) {
         next_channel = hlo_query::NextChannelId(*module);
       }
-      Hlo* operands[2];
+      HloInstruction* operands[2];
       for (int i = 0; i < 2; ++i) {
-        Hlo* input = dot->mutable_operand(i);
+        HloInstruction* input = dot->mutable_operand(i);
         auto key = std::make_pair(input->unique_id(), order[i]);
         bool is_split = i == split;
         key.second.push_back(is_split ? -1 : -2);
@@ -194,15 +194,20 @@ absl::StatusOr<bool> ShardedWeightGradient::RunImpl(
           // sender after all-to-all. Pack senders into the dot's token axis.
           auto* packed = Transpose(Reshape(x, {e, tokens, groupsize, shard}),
                                    {2, 0, 1, 3});
-          auto* received = comp->AddInstruction(
-              Hlo::CreateAllToAll(packed->shape(), {packed}, rs->device_list(),
-                                  false, next_channel++, 0));
+          HloInstruction* received =
+              comp->AddInstruction(HloInstruction::CreateAllToAll(
+                  packed->shape(), {packed}, rs->device_list(), false,
+                  next_channel++, 0));
+          received->set_metadata(rs->metadata());
           operands[i] = Reshape(Transpose(received, {1, 0, 2, 3}),
                                 {e, groupsize * tokens, shard});
         } else {
-          operands[i] = comp->AddInstruction(Hlo::CreateAllGather(
-              ShapeUtil::MakeShape(BF16, {e, groupsize * tokens, f[i]}), {x}, 1,
-              rs->device_list(), false, next_channel++, true));
+          HloInstruction* gathered =
+              comp->AddInstruction(HloInstruction::CreateAllGather(
+                  ShapeUtil::MakeShape(BF16, {e, groupsize * tokens, f[i]}),
+                  {x}, 1, rs->device_list(), false, next_channel++, true));
+          gathered->set_metadata(rs->metadata());
+          operands[i] = gathered;
         }
         exchanges.emplace(std::move(key), operands[i]);
       }
@@ -212,8 +217,8 @@ absl::StatusOr<bool> ShardedWeightGradient::RunImpl(
       dims.add_lhs_contracting_dimensions(1);
       dims.add_rhs_contracting_dimensions(1);
       auto* result = comp->AddInstruction(
-          Hlo::CreateDot(rs->shape(), operands[0], operands[1], dims,
-                         dot->precision_config()));
+          HloInstruction::CreateDot(rs->shape(), operands[0], operands[1], dims,
+                                    dot->precision_config()));
       result->set_metadata(dot->metadata());
       ABSL_RETURN_IF_ERROR(comp->ReplaceInstruction(rs, result));
       changed = true;

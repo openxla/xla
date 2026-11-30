@@ -22,11 +22,16 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 
-namespace xla {
-namespace gpu {
+namespace xla::gpu {
 
 // Exchanges dot operands to compute an output shard directly. This reassociates
 // the local BF16 dot with the inter-partition sum and is explicitly opt-in.
+//
+// Supported patterns: a BF16 dot with exactly one batch dimension and one free
+// dimension per operand, whose only user is a BF16 sum reduce-scatter over the
+// full, ordered partition group (a single replica group {0, ..., N-1} with
+// global device ids, replica_count == 1). The rewrite is applied only when the
+// estimated communication savings pass the profitability thresholds.
 class ShardedWeightGradient : public HloModulePass {
  public:
   ShardedWeightGradient() = default;
@@ -38,7 +43,6 @@ class ShardedWeightGradient : public HloModulePass {
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 };
 
-}  // namespace gpu
-}  // namespace xla
+}  // namespace xla::gpu
 
 #endif  // XLA_BACKENDS_GPU_HLO_TRANSFORMS_SHARDED_WEIGHT_GRADIENT_H_
