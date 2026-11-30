@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/codegen/fusion_emitter.h"
+#include "xla/codegen/xtile/staged_kernel_plan.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -134,6 +135,26 @@ XTileTestBase::CreateXTileIrAndFileCheck(
     return absl::InternalError("FileCheck failed.");
   }
   return std::move(xtile_dialect_module);
+}
+
+absl::Status XTileTestBase::CreateStagedXTileIrAndFileCheck(
+    const HloFusionInstruction& fusion, const xtile::StagedKernelPlan& plan,
+    const xtile::CollectiveEntrySpec& collective_spec,
+    absl::string_view filecheck_pattern) {
+  LoadMlirDialectsForTriton(*mlir_context());
+  ABSL_ASSIGN_OR_RETURN(mlir::OwningOpRef<mlir::ModuleOp> xtile_dialect_module,
+                        xtile::EmitStagedXTileModule(
+                            "xtile_dialect_fn", fusion, plan, *mlir_context(),
+                            collective_spec, /*gpu_cc=*/std::nullopt,
+                            /*is_cpu=*/false));
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  xtile_dialect_module->print(os);
+  ABSL_ASSIGN_OR_RETURN(bool succeeded, RunFileCheck(out, filecheck_pattern));
+  if (!succeeded) {
+    return absl::InternalError("FileCheck failed.");
+  }
+  return absl::OkStatus();
 }
 
 absl::Status XTileTestBase::LowerXTileIrToTritonAndFileCheck(

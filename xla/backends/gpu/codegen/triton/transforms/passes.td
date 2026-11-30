@@ -192,8 +192,10 @@ def TritonXLALowerXTilePass :
   let dependentDialects = [
     "mlir::func::FuncDialect",
     "mlir::memref::MemRefDialect",
+    "mlir::scf::SCFDialect",
     "mlir::triton::xla::XlaTritonDialect",
     "triton::TritonDialect",
+    "triton::gpu::TritonGPUDialect",
   ];
 
 }

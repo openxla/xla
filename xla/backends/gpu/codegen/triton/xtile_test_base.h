@@ -26,6 +26,8 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/codegen/xtile/codegen/emitter_helpers.h"
+#include "xla/codegen/xtile/staged_kernel_plan.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -56,6 +58,14 @@ class XTileTestBase {
   absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> CreateXTileIrAndFileCheck(
       const HloComputation& computation,
       const xla::xtile::BlockLevelParameters& block_level_parameters,
+      absl::string_view filecheck_pattern);
+
+  // Emits a staged XTile module for `fusion` and `plan` and checks it against
+  // `filecheck_pattern`.
+  absl::Status CreateStagedXTileIrAndFileCheck(
+      const HloFusionInstruction& fusion,
+      const xla::xtile::StagedKernelPlan& plan,
+      const xla::xtile::CollectiveEntrySpec& collective_spec,
       absl::string_view filecheck_pattern);
 
   // Lowers the given shared dialect IR to Triton IR and checks the result

@@ -645,8 +645,36 @@ absl::StatusOr<Schedule> GetSchedule(
   return schedule;
 }
 
+absl::StatusOr<Schedule> GetScheduleForNumPids(
+    const TiledHloComputation& tiled_computation, int64_t num_pids) {
+  if (num_pids <= 0) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("num_pids must be positive, got %d.", num_pids));
+  }
+  // Schedule once to get the tile count. For index-wise variadic roots it is
+  // not the product of the parallel dimensions.
+  ABSL_ASSIGN_OR_RETURN(Schedule schedule, GetSchedule(tiled_computation, 1));
+  const int64_t num_tiles_per_pid = CeilOfRatio(schedule.num_tiles, num_pids);
+  if (num_tiles_per_pid > 1) {
+    ABSL_ASSIGN_OR_RETURN(schedule,
+                          GetSchedule(tiled_computation, num_tiles_per_pid));
+  }
+  // Keep all `num_pids` programs, also the ones past the last tile.
+  schedule.num_pids = num_pids;
+  return schedule;
+}
+
 int64_t Schedule::GetNumTilesPerPid() const {
   return CeilOfRatio(num_tiles, num_pids);
+}
+
+SymbolicExpr Schedule::GetNumTilesForPidExpr(mlir::MLIRContext* ctx) const {
+  const int64_t num_tiles_per_pid = GetNumTilesPerPid();
+  SymbolicExpr local_pid = CreateDimExpr(0, ctx);
+  SymbolicExpr num_tiles_left =
+      CreateSymbolicConstant(num_tiles, ctx) - local_pid * num_tiles_per_pid;
+  // `max(0)` gives the programs past the last tile an empty loop.
+  return num_tiles_left.min(num_tiles_per_pid).max(0);
 }
 
 }  // namespace xla::gpu
