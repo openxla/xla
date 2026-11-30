@@ -30,6 +30,7 @@ limitations under the License.
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
+#include "xla/codegen/xtile/staged_kernel_plan.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -55,6 +56,15 @@ absl::StatusOr<xla::xtile::BlockLevelFusionConfig>
 GetCollectiveBlockLevelFusionConfig(
     const GpuTopology& gpu_topology, const HloFusionInstruction* fusion_instr,
     const DeviceAssignment* device_assignment = nullptr);
+
+// Builds the staged plan of a one-shot all-gather fusion: push each output on
+// its own pids, barrier on those pids, read on the same pids and tiling. While
+// the pids do not fit in `max_num_pids`, the group with the most pids (then
+// tiles, then lowest index) doubles its tiles per pid, as long as a pid's tiles
+// stay on one peer.
+absl::StatusOr<xtile::StagedKernelPlan> BuildOneShotAllGatherPlan(
+    const HloFusionInstruction& fusion,
+    const xtile::BlockLevelFusionConfig& config, int64_t max_num_pids);
 
 // Sets the BlockLevelFusionConfig for a collective op inside the
 // GpuBackendConfig for the fusion instruction.

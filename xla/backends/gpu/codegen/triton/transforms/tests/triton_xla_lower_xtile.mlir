@@ -240,3 +240,58 @@ func.func @unlegalized_i1_insert_fails(%output: memref<32xi1>, %off: index, %til
   xtile.insert %tile into %output[%off][4][1] : tensor<4xi1> -> memref<32xi1>
   return
 }
+
+// -----
+
+!memref_type = memref<32xf64, #nvvm.memory_space<global>>
+// CHECK-LABEL: func.func @kernel_epoch_lowers_to_volatile_counter_load(
+// CHECK-SAME: %[[INPUT:.*]]: !tt.ptr<f64>, %{{.*}}: !tt.ptr<f64>, %[[SIG:.*]]: !tt.ptr<i64>, %[[RANK:.*]]: i32) {
+xtile.entry_func @kernel_epoch_lowers_to_volatile_counter_load(
+    %input: !memref_type,
+    %output: !memref_type,
+    %signal_buffers: memref<2xi64>,
+    %rank: index,
+    %tile_id: index) attributes {has_rank, has_signal_buffer} {
+  // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : i32
+  // CHECK-DAG: %[[C2:.*]] = arith.constant 2 : i32
+  // CHECK-DAG: %[[PID:.*]] = tt.get_program_id x : i32
+  // CHECK: %[[TABLE_SLOT:.*]] = tt.addptr %[[SIG]], %[[RANK]] : !tt.ptr<i64>, i32
+  // CHECK: %[[LOCAL_ADDR:.*]] = tt.load %[[TABLE_SLOT]] : !tt.ptr<i64>
+  // CHECK: %[[LOCAL_PTR:.*]] = tt.int_to_ptr %[[LOCAL_ADDR]] : i64 -> !tt.ptr<i32>
+  // CHECK: %[[MUL:.*]] = arith.muli %[[PID]], %[[C2]] : i32
+  // CHECK: %[[IDX:.*]] = arith.addi %[[MUL]], %[[RANK]] : i32
+  // CHECK: %[[COUNTER_PTR:.*]] = tt.addptr %[[LOCAL_PTR]], %[[IDX]] : !tt.ptr<i32>, i32
+  // CHECK: %[[COUNTER:.*]] = tt.load %[[COUNTER_PTR]] {isVolatile = true} : !tt.ptr<i32>
+  // CHECK: %[[EPOCH_I32:.*]] = arith.addi %[[COUNTER]], %[[C1]] : i32
+  // CHECK: %[[EPOCH:.*]] = arith.index_cast %[[EPOCH_I32]] : i32 to index
+  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id : memref<2xi64>
+  // CHECK: triton_xla.extract from %[[INPUT]] as memref<32xf64, #xtile.layout<[0]>> [%[[EPOCH]]] [1] [1] : tensor<1xf64>
+  %tile = xtile.extract %input[%epoch][1][1] : !memref_type -> tensor<1xf64>
+  xtile.insert %tile into %output[%tile_id][1][1] : tensor<1xf64> -> !memref_type
+  xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: func.func @barrier_lowers_to_block_barrier(
+// CHECK-SAME:    %[[SIG:[^:]+]]: !tt.ptr<i64>, %[[RANK:[^:]+]]: i32) {
+xtile.entry_func @barrier_lowers_to_block_barrier(
+    %signal_buffers: memref<2xi64>, %rank: index, %tile_id: index)
+    attributes {has_rank, has_signal_buffer} {
+  // CHECK-DAG:  %[[C1:.*]] = arith.constant 1 : i32
+  // CHECK:      %[[EPOCH:.*]] = arith.addi %{{.*}}, %[[C1]] : i32
+  // CHECK:      ttg.barrier local
+  // CHECK-NEXT: triton_xla.block_barrier %[[SIG]], %[[RANK]], %[[EPOCH]] <world_size = 2> : (!tt.ptr<i64>, i32, i32) -> ()
+  // CHECK:      %[[SIGNAL:.*]] = arith.addi %[[EPOCH]], %[[C1]] : i32
+  // CHECK:      %[[SLOT:.*]] = arith.index_cast %{{.*}} : index to i32
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: triton_xla.block_barrier %[[SIG]], %[[RANK]], %[[SIGNAL]], %[[SLOT]] <world_size = 2, signal_stride = 4, barrier_mode = pairwise_symmetric> : (!tt.ptr<i64>, i32, i32, i32) -> ()
+  // CHECK-NOT:  xtile.barrier
+  %c4 = arith.constant 4 : index
+  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id : memref<2xi64>
+  xtile.barrier %signal_buffers, %rank, %epoch <barrier_mode = symmetric, barrier_index = 0> : memref<2xi64>
+  // The slot is the phase-local pid divided by the stride.
+  %slot = arith.divui %tile_id, %c4 : index
+  xtile.barrier %signal_buffers, %rank, %epoch, %slot <barrier_mode = pairwise_symmetric, signal_stride = 4, barrier_index = 1> : memref<2xi64>
+  xtile.return
+}
