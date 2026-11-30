@@ -5023,6 +5023,54 @@ TEST_F(GpuCompilerTest, StreamAnnotatedLoopWithDynamicUpdateSliceIsCorrect) {
   EXPECT_TRUE(RunAndCompare(kStreamAnnotatedDusLoopHlo, ErrorSpec{0, 0}));
 }
 
+constexpr absl::string_view kStreamAnnotatedOptimizationBarrierHlo = R"(
+HloModule m
+
+f {
+  p = f32[8] parameter(0)
+  t = (f32[8]) tuple(p)
+  b = (f32[8]) opt-barrier(t)
+  g = f32[8] get-tuple-element(b), index=0
+  ROOT r = f32[8] add(g, g)
+}
+
+ENTRY main {
+  p = f32[8] parameter(0)
+  ROOT call = f32[8] call(p), to_apply=f,
+    frontend_attributes={_xla_stream_annotation="1",inlineable="false"}
+}
+)";
+
+TEST_F(GpuCompilerTest, OptimizationBarrierInStreamAnnotatedCallIsExpanded) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module_and_executable,
+      GetOptimizedModuleForExecutable(kStreamAnnotatedOptimizationBarrierHlo,
+                                      GetModuleConfigForTest()));
+  const HloModule* module = module_and_executable.first;
+
+  // The annotated computation must live on the parallel thread, otherwise
+  // this test does not cover the intended path.
+  EXPECT_TRUE(
+      absl::c_any_of(module->computations(), [](const HloComputation* c) {
+        return c->execution_thread() ==
+               HloInstruction::kParallelExecutionThread;
+      }));
+
+  // OptimizationBarrierExpander must have run on every computation.
+  for (const HloComputation* computation : module->computations()) {
+    for (const HloInstruction* instruction : computation->instructions()) {
+      EXPECT_NE(instruction->opcode(), HloOpcode::kOptimizationBarrier)
+          << computation->ToString();
+    }
+  }
+}
+
+TEST_F(GpuCompilerTest,
+       StreamAnnotatedCallWithOptimizationBarrierIsCorrect) {
+  EXPECT_TRUE(RunAndCompare(kStreamAnnotatedOptimizationBarrierHlo,
+                            ErrorSpec{0, 0}));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla
