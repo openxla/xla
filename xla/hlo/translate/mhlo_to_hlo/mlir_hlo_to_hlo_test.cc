@@ -19,22 +19,38 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "absl/log/check.h"
+#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "benchmark/benchmark.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/Support/Casting.h"
+#include "llvm/Support/Error.h"
+#include "llvm/Support/JSON.h"
+#include "mlir/IR/Attributes.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Location.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/Operation.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Parser/Parser.h"
+#include "xla/hlo/builder/xla_builder.h"
+#include "xla/hlo/builder/xla_computation.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
@@ -56,6 +72,7 @@ namespace mlir {
 namespace {
 
 using ::absl_testing::IsOk;
+using ::absl_testing::StatusIs;
 using testing::_;
 using testing::AllOf;
 using testing::HasSubstr;
@@ -682,6 +699,459 @@ BENCHMARK(BM_ExportWithManyFunctionsAndCalls)
     ->Arg(2000)
     ->Arg(8000)
     ->Unit(benchmark::kMillisecond);
+
+constexpr llvm::StringRef kCcConfigKey = "custom_call_config";
+constexpr llvm::StringRef kCcConfigCamelKey = "customCallConfig";
+constexpr absl::string_view kSingleTpuCustomCallMlir = R"mlir(
+func.func @main(%arg0: tensor<8xf32>) -> tensor<8xf32> {
+  %0 = stablehlo.custom_call @tpu_custom_call(%arg0) {backend_config = "{\"custom_call_config\":{\"body\":\"Ym9keQ==\"}}"} : (tensor<8xf32>) -> tensor<8xf32>
+  return %0 : tensor<8xf32>
+})mlir";
+
+// Parses `mlir_source` into a `ModuleOp` with MLIR-to-HLO dialects registered.
+mlir::OwningOpRef<mlir::ModuleOp> ParseMlirForTest(
+    absl::string_view mlir_source, mlir::MLIRContext& context) {
+  mlir::DialectRegistry registry;
+  xla::RegisterMlirToHloDependentDialects(registry);
+  context.appendDialectRegistry(registry);
+  mlir::BaseScopedDiagnosticHandler handler(&context);
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      mlir::parseSourceString<mlir::ModuleOp>(
+          llvm::StringRef(mlir_source.data(), mlir_source.size()), &context);
+  EXPECT_THAT(handler.ConsumeStatus(), IsOk());
+  return module;
+}
+
+// Constructs a `FusedLoc` attaching `xla.debug_locations = attr_value`.
+mlir::Location MakeDebugLocationsLoc(mlir::MLIRContext& context,
+                                     mlir::Attribute attr_value) {
+  mlir::NamedAttribute attr(
+      mlir::StringAttr::get(&context, "xla.debug_locations"), attr_value);
+  return mlir::FusedLoc::get(&context, {mlir::UnknownLoc::get(&context)},
+                             mlir::DictionaryAttr::get(&context, {attr}));
+}
+
+// Constructs a `FusedLoc` attaching string `xla.debug_locations`.
+mlir::Location MakeDebugLocationsLoc(mlir::MLIRContext& context,
+                                     absl::string_view debug_locations) {
+  return MakeDebugLocationsLoc(
+      context,
+      mlir::StringAttr::get(&context, llvm::StringRef(debug_locations.data(),
+                                                      debug_locations.size())));
+}
+
+// Returns the first `stablehlo.custom_call` op in `module`, or `nullptr`.
+mlir::Operation* FindFirstCustomCallOp(mlir::ModuleOp module) {
+  mlir::Operation* found = nullptr;
+  module.walk([&](mlir::Operation* op) {
+    if (found == nullptr &&
+        op->getName().getStringRef() == "stablehlo.custom_call") {
+      found = op;
+    }
+  });
+  return found;
+}
+
+// Parses `json` and returns a copy of its `config_key` object.
+llvm::json::Object ExtractConfigObject(absl::string_view json,
+                                       llvm::StringRef config_key) {
+  llvm::Expected<llvm::json::Value> parsed =
+      llvm::json::parse(llvm::StringRef(json.data(), json.size()));
+  if (!parsed) {
+    ADD_FAILURE() << llvm::toString(parsed.takeError());
+    return {};
+  }
+  const llvm::json::Object* root = parsed->getAsObject();
+  const llvm::json::Object* obj =
+      root != nullptr ? root->getObject(config_key) : nullptr;
+  EXPECT_NE(obj, nullptr);
+  return obj != nullptr ? *obj : llvm::json::Object();
+}
+
+// Collects entry `kCustomCall` instructions in post-order.
+std::vector<const xla::HloCustomCallInstruction*> CollectEntryCustomCalls(
+    const xla::HloModule& hlo_module) {
+  std::vector<const xla::HloCustomCallInstruction*> calls;
+  for (const xla::HloInstruction* inst :
+       hlo_module.entry_computation()->MakeInstructionPostOrder()) {
+    if (inst->opcode() == xla::HloOpcode::kCustomCall) {
+      calls.push_back(xla::Cast<xla::HloCustomCallInstruction>(inst));
+    }
+  }
+  return calls;
+}
+
+// Converts a single-`custom_call` `module` and returns its `backend_config`.
+absl::StatusOr<std::string> ConvertSingleCustomCall(mlir::ModuleOp module) {
+  absl::StatusOr<std::unique_ptr<xla::HloModule>> hlo =
+      ConvertMlirHloToHloModule(module);
+  if (!hlo.ok()) {
+    return hlo.status();
+  }
+  std::vector<const xla::HloCustomCallInstruction*> calls =
+      CollectEntryCustomCalls(**hlo);
+  EXPECT_EQ(calls.size(), 1);
+  return calls.empty() ? "" : calls[0]->raw_backend_config_string();
+}
+
+// Converts a single `tpu_custom_call` op with optional `raw_backend_config`
+// and `xla.debug_locations` metadata, returning its emitted `backend_config`.
+absl::StatusOr<std::string> ConvertTpuCustomCallWithBackendConfig(
+    std::optional<absl::string_view> raw_backend_config,
+    absl::string_view debug_locations) {
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      ParseMlirForTest(kSingleTpuCustomCallMlir, context);
+  mlir::Operation* op = module ? FindFirstCustomCallOp(*module) : nullptr;
+  CHECK_NE(op, nullptr);
+  if (raw_backend_config.has_value()) {
+    op->setAttr("backend_config",
+                mlir::StringAttr::get(
+                    &context, llvm::StringRef(raw_backend_config->data(),
+                                              raw_backend_config->size())));
+  } else {
+    op->removeAttr("backend_config");
+  }
+  op->setLoc(MakeDebugLocationsLoc(context, debug_locations));
+  return ConvertSingleCustomCall(*module);
+}
+
+TEST(ConvertMlirHloToHloModuleTest,
+     ReinjectsMosaicDebugLocationsAcrossDialectsLocationsAndAliases) {
+  constexpr absl::string_view kMlir = R"mlir(
+func.func @main(%arg0: tensor<8xf32>) -> tensor<8xf32> {
+  %0 = stablehlo.custom_call @tpu_custom_call(%arg0) {backend_config = "{\"custom_call_config\":{\"body\":\"Ym9keV9h\"},\"sparse_core_config\":{\"tiling\":1}}"} : (tensor<8xf32>) -> tensor<8xf32> loc("pallas_call:"("jit(f)/k"(fused<{xla.debug_locations = "bG9jc19h"}>["a.py":1:1])))
+  %1 = "mhlo.custom_call"(%0) {call_target_name = "tpu_custom_call", backend_config = "{\"custom_call_config\":{\"body\":\"Ym9keV9i\"}}", custom_call_schedule = #mhlo<custom_call_schedule LATEST>} : (tensor<8xf32>) -> tensor<8xf32> loc(fused<{xla.debug_locations = "bG9jc19i"}>["b.py":2:1])
+  %2 = stablehlo.custom_call @other_target(%1) {backend_config = "opaque_other_config"} : (tensor<8xf32>) -> tensor<8xf32> loc(fused<{xla.debug_locations = "aWdub3JlZA=="}>["c.py":3:1])
+  %3 = stablehlo.custom_call @tpu_custom_call(%2) {backend_config = "{\"custom_call_config\":{\"body\":\"Ym9keV9j\"}}"} : (tensor<8xf32>) -> tensor<8xf32> loc(fused<{xla.debug_locations = ""}>["outer.py":4:1, fused<{xla.debug_locations = "bmVzdGVk"}>["inner.py":5:1]])
+  %4 = stablehlo.custom_call @tpu_custom_call(%3) {backend_config = "{\"custom_call_config\":{\"body\":\"Ym9keV9k\"}}"} : (tensor<8xf32>) -> tensor<8xf32> loc(callsite(fused<{xla.debug_locations = "Y2FsbGVl"}>["callee.py":6:1] at "caller.py":1:1))
+  %5 = stablehlo.custom_call @tpu_custom_call(%4) {backend_config = "{\"custom_call_config\":{\"body\":\"Ym9keV9l\"}}"} : (tensor<8xf32>) -> tensor<8xf32> loc(callsite("callee.py":7:1 at fused<{xla.debug_locations = "Y2FsbGVy"}>["caller.py":1:1]))
+  %6 = stablehlo.custom_call @tpu_custom_call(%5) {backend_config = "{\"customCallConfig\":{}}"} : (tensor<8xf32>) -> tensor<8xf32> loc(fused<{xla.debug_locations = "bG9jc19m"}>["f.py":1:1])
+  %7 = stablehlo.custom_call @tpu_custom_call(%6) {backend_config = "{\"customCallConfig\":{\"body\":\"Ym9keV9n\",\"debugLocations\":\"ZXhpc3Rpbmc=\"}}"} : (tensor<8xf32>) -> tensor<8xf32> loc(fused<{xla.debug_locations = "b3ZlcndyaXRlX21l"}>["g.py":2:1])
+  %8 = stablehlo.custom_call @tpu_custom_call(%7) {backend_config = "{\"customCallConfig\":{\"body\":\"Ym9keV9o\",\"debugLocations\":\"\"}}"} : (tensor<8xf32>) -> tensor<8xf32> loc(fused<{xla.debug_locations = "bG9jc19o"}>["h.py":3:1])
+  %9 = stablehlo.custom_call @tpu_custom_call(%8) {backend_config = "{\"custom_call_config\":{\"body\":\"Ym9keV9p\",\"debug_locations\":\"\"}}"} : (tensor<8xf32>) -> tensor<8xf32> loc(fused<{xla.debug_locations = "bG9jc19p"}>["i.py":4:1])
+  %10 = stablehlo.custom_call @tpu_custom_call(%9) {backend_config = "{\"custom_call_config\":{\"body\":\"Ym9keV9q\",\"debug_locations\":\"ZXhpc3Rpbmc=\"}}"} : (tensor<8xf32>) -> tensor<8xf32> loc(fused<{xla.debug_locations = "b3ZlcndyaXRlX21l"}>["j.py":5:1])
+  return %10 : tensor<8xf32>
+})mlir";
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> module = ParseMlirForTest(kMlir, context);
+  ASSERT_TRUE(module);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::HloModule> hlo,
+                       ConvertMlirHloToHloModule(*module));
+  std::vector<const xla::HloCustomCallInstruction*> calls =
+      CollectEntryCustomCalls(*hlo);
+  ASSERT_EQ(calls.size(), 11);
+  auto obj = [&](int idx, llvm::StringRef key) {
+    return ExtractConfigObject(calls[idx]->raw_backend_config_string(), key);
+  };
+
+  struct ExpectedLocs {
+    int idx;
+    llvm::StringRef key;
+    std::optional<llvm::StringRef> debug_locs;
+  };
+  const ExpectedLocs kExpected[] = {
+      {0, kCcConfigKey, "bG9jc19h"},        {1, kCcConfigKey, "bG9jc19i"},
+      {3, kCcConfigKey, "bmVzdGVk"},        {4, kCcConfigKey, "Y2FsbGVl"},
+      {5, kCcConfigKey, std::nullopt},      {6, kCcConfigCamelKey, "bG9jc19m"},
+      {7, kCcConfigCamelKey, std::nullopt}, {8, kCcConfigCamelKey, "bG9jc19o"},
+      {9, kCcConfigKey, "bG9jc19p"},        {10, kCcConfigKey, "ZXhpc3Rpbmc="},
+  };
+  for (const ExpectedLocs& exp : kExpected) {
+    EXPECT_EQ(obj(exp.idx, exp.key).getString("debug_locations"),
+              exp.debug_locs);
+  }
+  EXPECT_EQ(obj(0, kCcConfigKey).getString("body"), "Ym9keV9h");
+  EXPECT_EQ(obj(0, "sparse_core_config").getInteger("tiling"), 1);
+  EXPECT_EQ(calls[1]->custom_call_schedule(), xla::SCHEDULE_LATEST);
+  EXPECT_EQ(obj(1, kCcConfigKey).getString("body"), "Ym9keV9i");
+  EXPECT_EQ(calls[2]->raw_backend_config_string(), "opaque_other_config");
+  EXPECT_EQ(obj(7, kCcConfigCamelKey).getString("debugLocations"),
+            "ZXhpc3Rpbmc=");
+  EXPECT_EQ(obj(8, kCcConfigCamelKey).get("debugLocations"), nullptr);
+}
+
+TEST(ConvertMlirHloToHloModuleTest,
+     ReinjectsMosaicDebugLocationsHandlesSharedNodeFusedLocDag) {
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      ParseMlirForTest(kSingleTpuCustomCallMlir, context);
+  mlir::Operation* op = module ? FindFirstCustomCallOp(*module) : nullptr;
+  ASSERT_NE(op, nullptr);
+
+  // Build a 40-level shared-node diamond DAG (2^40 paths without memoization).
+  constexpr int kDagDepth = 40;
+  mlir::Location plain_leaf = mlir::UnknownLoc::get(&context);
+  mlir::Location annotated_leaf =
+      MakeDebugLocationsLoc(context, "ZGFnX2xvY3M=");
+  mlir::Location dag_without_locs = plain_leaf;
+  for (int i = 0; i < kDagDepth; ++i) {
+    dag_without_locs = mlir::FusedLoc::get(
+        &context, {mlir::NameLoc::get(mlir::StringAttr::get(&context, "l"),
+                                      dag_without_locs),
+                   mlir::NameLoc::get(mlir::StringAttr::get(&context, "r"),
+                                      dag_without_locs)});
+  }
+
+  // Confirm `FusedLoc::get` retained all shared diamond levels.
+  mlir::Location level = dag_without_locs;
+  for (int i = 0; i < kDagDepth; ++i) {
+    mlir::FusedLoc fused = llvm::dyn_cast<mlir::FusedLoc>(level);
+    ASSERT_TRUE(fused && fused.getLocations().size() == 2);
+    mlir::NameLoc l = llvm::dyn_cast<mlir::NameLoc>(fused.getLocations()[0]);
+    mlir::NameLoc r = llvm::dyn_cast<mlir::NameLoc>(fused.getLocations()[1]);
+    ASSERT_TRUE(l && r && l != r && l.getChildLoc() == r.getChildLoc());
+    level = l.getChildLoc();
+  }
+  ASSERT_EQ(level, plain_leaf);
+  mlir::Location dag_with_locs =
+      mlir::FusedLoc::get(&context, {dag_without_locs, annotated_leaf});
+  mlir::FusedLoc root_with_locs = llvm::dyn_cast<mlir::FusedLoc>(dag_with_locs);
+  ASSERT_TRUE(root_with_locs && root_with_locs.getLocations().size() == 3 &&
+              root_with_locs.getLocations()[2] == annotated_leaf);
+
+  op->setLoc(dag_with_locs);
+  ASSERT_OK_AND_ASSIGN(std::string cfg_with, ConvertSingleCustomCall(*module));
+  EXPECT_EQ(
+      ExtractConfigObject(cfg_with, kCcConfigKey).getString("debug_locations"),
+      "ZGFnX2xvY3M=");
+  op->setLoc(dag_without_locs);
+  ASSERT_OK_AND_ASSIGN(std::string cfg_without,
+                       ConvertSingleCustomCall(*module));
+  EXPECT_EQ(
+      ExtractConfigObject(cfg_without, kCcConfigKey).get("debug_locations"),
+      nullptr);
+}
+
+TEST(ConvertMlirHloToHloModuleTest,
+     ReinjectsMosaicDebugLocationsWithoutMutatingInputMlir) {
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      ParseMlirForTest(kSingleTpuCustomCallMlir, context);
+  mlir::Operation* op = module ? FindFirstCustomCallOp(*module) : nullptr;
+  ASSERT_NE(op, nullptr);
+  mlir::StringAttr orig_attr =
+      op->getAttrOfType<mlir::StringAttr>("backend_config");
+  ASSERT_TRUE(orig_attr);
+
+  for (absl::string_view expected_locs : {"bG9jc18x", "bG9jc18y"}) {
+    op->setLoc(MakeDebugLocationsLoc(context, expected_locs));
+    ASSERT_OK_AND_ASSIGN(std::string emitted, ConvertSingleCustomCall(*module));
+    EXPECT_EQ(op->getAttrOfType<mlir::StringAttr>("backend_config"), orig_attr);
+    EXPECT_EQ(
+        ExtractConfigObject(emitted, kCcConfigKey).getString("debug_locations"),
+        llvm::StringRef(expected_locs.data(), expected_locs.size()));
+  }
+}
+
+TEST(ConvertMlirHloToHloModuleTest,
+     BuildHloFromMlirHloReinjectsAndValidatesMosaicDebugLocations) {
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      ParseMlirForTest(kSingleTpuCustomCallMlir, context);
+  mlir::Operation* op = module ? FindFirstCustomCallOp(*module) : nullptr;
+  ASSERT_NE(op, nullptr);
+  auto build_hlo = [&]() -> absl::StatusOr<xla::XlaComputation> {
+    xla::XlaBuilder builder("main");
+    xla::XlaOp param =
+        xla::Parameter(&builder, /*parameter_number=*/0,
+                       xla::ShapeUtil::MakeShape(xla::F32, {8}), "arg0");
+    std::vector<xla::XlaOp> returns;
+    mlir::ModuleOp module_op = *module;
+    absl::Status status =
+        BuildHloFromMlirHlo(module_op, builder, {param}, returns);
+    return status.ok() ? builder.Build(returns[0]) : status;
+  };
+
+  op->setLoc(MakeDebugLocationsLoc(context, "YnVpbGRlcl9sb2Nz"));
+  ASSERT_OK_AND_ASSIGN(xla::XlaComputation comp, build_hlo());
+  bool found = false;
+  for (const xla::HloInstructionProto& instr :
+       comp.proto().computations(0).instructions()) {
+    if (instr.opcode() == "custom-call") {
+      found = true;
+      EXPECT_EQ(ExtractConfigObject(instr.backend_config(), kCcConfigKey)
+                    .getString("debug_locations"),
+                "YnVpbGRlcl9sb2Nz");
+    }
+  }
+  EXPECT_TRUE(found);
+
+  op->setLoc(MakeDebugLocationsLoc(context, "ML\xefR"));
+  EXPECT_THAT(build_hlo(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid UTF-8 in xla.debug_locations")));
+}
+
+TEST(ConvertMlirHloToHloModuleTest,
+     ReinjectsMosaicDebugLocationsHandlesTypedFfiCustomCalls) {
+  constexpr absl::string_view kMlir = R"mlir(
+func.func @main(%arg0: tensor<8xf32>) -> tensor<8xf32> {
+  %0 = stablehlo.custom_call @tpu_custom_call(%arg0) {api_version = 4 : i32, backend_config = {foo = 1 : i64}} : (tensor<8xf32>) -> tensor<8xf32>
+  %1 = stablehlo.custom_call @other_target(%0) {api_version = 4 : i32, backend_config = {bar = 2 : i64}} : (tensor<8xf32>) -> tensor<8xf32> loc(fused<{xla.debug_locations = "aWdub3JlZA=="}>["a.py":1:1])
+  return %1 : tensor<8xf32>
+})mlir";
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> module = ParseMlirForTest(kMlir, context);
+  ASSERT_TRUE(module);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::HloModule> hlo,
+                       ConvertMlirHloToHloModule(*module));
+  std::vector<const xla::HloCustomCallInstruction*> calls =
+      CollectEntryCustomCalls(*hlo);
+  ASSERT_EQ(calls.size(), 2);
+  EXPECT_EQ(calls[0]->api_version(), xla::API_VERSION_TYPED_FFI);
+  EXPECT_EQ(calls[0]->raw_backend_config_string(), "{foo = 1 : i64}");
+  EXPECT_EQ(calls[1]->api_version(), xla::API_VERSION_TYPED_FFI);
+  EXPECT_EQ(calls[1]->raw_backend_config_string(), "{bar = 2 : i64}");
+
+  mlir::Operation* tpu_op = FindFirstCustomCallOp(*module);
+  ASSERT_NE(tpu_op, nullptr);
+  tpu_op->setLoc(MakeDebugLocationsLoc(context, "bG9jcw=="));
+  EXPECT_THAT(
+      ConvertMlirHloToHloModule(*module),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("xla.debug_locations metadata is not supported on "
+                         "typed-FFI tpu_custom_call")));
+  tpu_op->setLoc(MakeDebugLocationsLoc(
+      context, mlir::BoolAttr::get(&context, /*value=*/true)));
+  EXPECT_THAT(
+      ConvertMlirHloToHloModule(*module),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Expected string attribute for xla.debug_locations")));
+}
+
+TEST(ConvertMlirHloToHloModuleTest,
+     ReinjectsMosaicDebugLocationsRejectsInvalidInputs) {
+  struct ErrorCase {
+    std::optional<absl::string_view> json;
+    absl::string_view substr;
+  };
+  const ErrorCase kCases[] = {
+      {std::nullopt, "Missing or empty backend_config"},
+      {"", "Missing or empty backend_config"},
+      {"not_valid_json", "Failed to parse tpu_custom_call backend_config JSON"},
+      {"[1, 2, 3]", "Expected JSON object in tpu_custom_call backend_config"},
+      {"{}", "Missing custom_call_config object"},
+      {R"json({"custom_call_config":123,"customCallConfig":{}})json",
+       "Expected JSON object for custom_call_config"},
+      {R"json({"customCallConfig":"not_an_object"})json",
+       "Expected JSON object for customCallConfig"},
+      {R"json({"custom_call_config":{},"customCallConfig":{}})json",
+       "Duplicate custom_call_config and customCallConfig"},
+      {R"json({"custom_call_config":{"debug_locations":123}})json",
+       "Expected JSON string for debug_locations"},
+      {R"json({"custom_call_config":{"debugLocations":true}})json",
+       "Expected JSON string for debugLocations"},
+  };
+  for (const ErrorCase& test_case : kCases) {
+    SCOPED_TRACE(test_case.substr);
+    EXPECT_THAT(
+        ConvertTpuCustomCallWithBackendConfig(test_case.json, "bG9jcw=="),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr(test_case.substr)));
+  }
+
+  EXPECT_THAT(
+      ConvertTpuCustomCallWithBackendConfig(
+          R"json({"custom_call_config":{"body":"Ym9keQ=="}})json", "ML\xefR"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Invalid UTF-8 in xla.debug_locations")));
+
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      ParseMlirForTest(kSingleTpuCustomCallMlir, context);
+  mlir::Operation* op = module ? FindFirstCustomCallOp(*module) : nullptr;
+  ASSERT_NE(op, nullptr);
+  op->setLoc(MakeDebugLocationsLoc(
+      context, mlir::BoolAttr::get(&context, /*value=*/true)));
+  EXPECT_THAT(
+      ConvertMlirHloToHloModule(*module),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Expected string attribute for xla.debug_locations")));
+}
+
+TEST(ConvertMlirHloToHloModuleTest,
+     ReinjectsMosaicDebugLocationsFlushesLargePayload) {
+  // Exceed the 4096-byte `llvm::raw_string_ostream` buffer by >3x.
+  constexpr size_t kLargeBodyBytes = 10000;
+  constexpr size_t kLargeDebugLocsBytes = 5000;
+  std::string large_body(kLargeBodyBytes, 'A');
+  for (size_t i = 0; i < kLargeBodyBytes; ++i) {
+    large_body[i] = static_cast<char>('A' + (i % 26));
+  }
+  const std::string large_locs =
+      absl::StrCat("locs_", large_body.substr(0, kLargeDebugLocsBytes - 5));
+  ASSERT_OK_AND_ASSIGN(
+      std::string emitted,
+      ConvertTpuCustomCallWithBackendConfig(
+          absl::StrCat(R"json({"custom_call_config":{"body":")json", large_body,
+                       R"json(","debugLocations":""}})json"),
+          large_locs));
+  EXPECT_GT(emitted.size(), kLargeBodyBytes + kLargeDebugLocsBytes);
+  llvm::json::Object cc = ExtractConfigObject(emitted, kCcConfigKey);
+  EXPECT_EQ(cc.get("debugLocations"), nullptr);
+  EXPECT_EQ(cc.getString("body"), llvm::StringRef(large_body));
+  EXPECT_EQ(cc.getString("debug_locations"), llvm::StringRef(large_locs));
+}
+
+TEST(ConvertMlirHloToHloModuleTest,
+     ReinjectsMosaicDebugLocationsEnforcesJsonNestingDepthLimit) {
+  constexpr size_t kMaxDepth = 128;
+  constexpr size_t kBaseObjDepth = 2;
+  constexpr size_t kAtLimitExtra = kMaxDepth - kBaseObjDepth;
+  constexpr size_t kExcessExtra = kAtLimitExtra + 1;
+  constexpr size_t kStringBracesCount = 200;
+  constexpr char kDebugLocs[] = "bG9jcw==";
+  constexpr absl::string_view kPrefix =
+      R"json({"custom_call_config":{"body":"Ym9keQ==","nested":)json";
+  std::string objs(kPrefix);
+  for (size_t i = 0; i < kAtLimitExtra; ++i) {
+    absl::StrAppend(&objs, R"json({"a":)json");
+  }
+  const std::string close_objs =
+      absl::StrCat(std::string(kAtLimitExtra, '}'), "}}");
+
+  const std::string kTooDeep[] = {
+      absl::StrCat(kPrefix, std::string(kExcessExtra, '['), "1",
+                   std::string(kExcessExtra, ']'), "}}"),
+      absl::StrCat(objs, R"json({"a":1})json", close_objs),
+      absl::StrCat(R"json({"custom_call_config":{"a":["\\",)json",
+                   std::string(kAtLimitExtra, '['), "1",
+                   std::string(kAtLimitExtra, ']'), "]}}"),
+      absl::StrCat("}}}", std::string(kMaxDepth + 1, '{')),
+  };
+  for (const std::string& too_deep : kTooDeep) {
+    EXPECT_THAT(ConvertTpuCustomCallWithBackendConfig(too_deep, kDebugLocs),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("JSON nesting depth exceeds limit")));
+  }
+
+  // Exact-cap (128) nesting and >128 `{`/`[` inside escaped strings succeed.
+  const std::string braces(kStringBracesCount, '{');
+  const std::string brackets(kStringBracesCount, '[');
+  struct OkCase {
+    std::string json;
+    std::string expected_body;
+  };
+  const OkCase kOkCases[] = {
+      {absl::StrCat(kPrefix, std::string(kAtLimitExtra, '['), "1",
+                    std::string(kAtLimitExtra, ']'), "}}"),
+       "Ym9keQ=="},
+      {absl::StrCat(objs, "1", close_objs), "Ym9keQ=="},
+      {absl::StrCat(R"json({"custom_call_config":{"body":"\")json", braces,
+                    R"json(\"\\)json", brackets,
+                    R"json(\\","extra":[1,2]}})json"),
+       absl::StrCat("\"", braces, "\"\\", brackets, "\\")},
+  };
+  for (const OkCase& ok_case : kOkCases) {
+    ASSERT_OK_AND_ASSIGN(
+        std::string emitted,
+        ConvertTpuCustomCallWithBackendConfig(ok_case.json, kDebugLocs));
+    llvm::json::Object cc = ExtractConfigObject(emitted, kCcConfigKey);
+    EXPECT_EQ(cc.getString("body"), llvm::StringRef(ok_case.expected_body));
+    EXPECT_EQ(cc.getString("debug_locations"), kDebugLocs);
+  }
+}
 
 }  // namespace
 }  // namespace mlir
