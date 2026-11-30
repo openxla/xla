@@ -532,7 +532,7 @@ absl::Status GpuExecutableVaRemapAllocator::VaRemapExecutionScope::
   // the execution addresses. Only SKIP_PROFILED can select input/output
   // allocations, which need an execution-only table to preserve caller-owned
   // addresses.
-  if (!profiled_mode) {
+  if (owner_->update_mode_ == DebugOptions::SKIP_TEMP) {
     return execute(owning_buffer_allocations,
                    absl::MakeConstSpan(owner_->persistent_alloc_indices()));
   }
