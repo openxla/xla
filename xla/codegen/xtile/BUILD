@@ -109,3 +109,21 @@ xla_cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+cc_library(
+    name = "staged_kernel_plan",
+    hdrs = ["staged_kernel_plan.h"],
+    compatible_with = get_compatible_with_portable(),
+)
+
+xla_cc_test(
+    name = "staged_kernel_plan_test",
+    srcs = ["staged_kernel_plan_test.cc"],
+    deps = [
+        ":staged_kernel_plan",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "@com_google_googletest//:gtest_main",
+    ],
+)

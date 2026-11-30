@@ -279,6 +279,137 @@ def SelectBufferOp : XTile_Op<"select_buffer", [Pure]> {
   let hasVerifier = 1;
 }
 
+def KernelEpochOp : XTile_Op<"kernel_epoch", [
+    HasParent<"EntryFuncOp">, MemoryEffects<[MemRead]>]> {
+  let summary = "Returns the launch epoch of this program (starts at 1).";
+  let description = [{
+    Reads this program's barrier counter and returns the next signal value,
+    i.e. `counter + 1`. The counter lives in this rank's signal buffer at
+    `signal_buffers[rank][pid * world_size + rank]`, where `world_size` is
+    the size of `signal_buffers`. Barriers bump the counter on every launch,
+    so the first launch sees 1 and later launches see larger values.
+
+    Emitted once in the kernel prologue, so it must sit directly in the
+    entry function and use that function's signal buffer and rank.
+
+    The op only reads memory, but the value changes between launches and
+    after every barrier, so it is not `Pure`. The read loads a pointer from
+    `signal_buffers` and then reads the counter it points to, so the read
+    effect is put on the op rather than on the operand.
+
+    Example (2 GPUs):
+
+    ```mlir
+    %epoch = xtile.kernel_epoch %signal, %rank, %pid : memref<2xi64>
+    ```
+  }];
+  let arguments = (ins
+    MemRefRankOf<[I64], [1]>:$signal_buffers,
+    Index:$rank,
+    Index:$pid
+  );
+  let results = (outs Index:$epoch);
+  let assemblyFormat = [{
+    $signal_buffers `,` $rank `,` $pid attr-dict `:` type($signal_buffers)
+  }];
+  let hasVerifier = 1;
+}
+
+def BarrierOp : XTile_Op<"barrier"> {
+  let summary = "Syncs this program with the matching programs on peer GPUs.";
+  let description = [{
+    Signals the matching programs on peer GPUs and waits for their signals,
+    so writes made before the barrier are visible to the peers after it.
+    Mirrors `triton_xla.block_barrier`; it may later also lower to a
+    grid-wide or producer/consumer sync on one GPU.
+
+    The signal value is `epoch + barrier_index`, where `epoch` comes from
+    `xtile.kernel_epoch`. Each barrier a program runs takes the next index
+    (0, 1, ...) so its signal values keep growing. `world_size` is the size of
+    `signal_buffers`.
+
+    `barrier_mode` picks the peers (full rules on `triton_xla.block_barrier`):
+    - `symmetric`: program `pid` syncs with `pid` on every GPU. Needs no
+      `signal_slot` and `signal_stride = 0`.
+    - `consumer_symmetric`, `producer_symmetric`, `pairwise_symmetric`:
+      programs `signal_stride` apart share a tile, and `signal_slot` (in
+      `[0, world_size)`, from the phase-local program id) says which one
+      this is. Needs `signal_stride > 0` and `signal_slot`.
+
+    May sit in nested regions but must use the entry function's signal
+    buffer and rank. It declares no memory effects, so MLIR assumes unknown
+    effects: no load or store is moved across it, and it is never erased.
+
+    Example (2 GPUs):
+
+    ```mlir
+    xtile.barrier %signal, %rank, %epoch, %slot <barrier_mode =
+        pairwise_symmetric, signal_stride = 8, barrier_index = 0>
+        : memref<2xi64>
+    ```
+  }];
+  let arguments = (ins
+    MemRefRankOf<[I64], [1]>:$signal_buffers,
+    Index:$rank,
+    Index:$epoch,
+    Optional<Index>:$signal_slot,
+    XTile_BarrierModeAttr:$barrier_mode,
+    DefaultValuedOptionalAttr<ConfinedAttr<I64Attr, [IntNonNegative]>, "0">:
+        $signal_stride,
+    ConfinedAttr<I64Attr, [IntNonNegative]>:$barrier_index
+  );
+  let results = (outs);
+  let assemblyFormat = [{
+    $signal_buffers `,` $rank `,` $epoch (`,` $signal_slot^)? prop-dict
+    attr-dict `:` type($signal_buffers)
+  }];
+  let hasVerifier = 1;
+}
+
+def PhaseOp : XTile_Op<"phase", [
+    HasParent<"EntryFuncOp">, NoTerminator, RecursiveMemoryEffects,
+    SingleBlock]> {
+  let summary = "One phase of a kernel that runs in stages.";
+  let description = [{
+    Holds the ops of one phase of a staged kernel. Phases pass data to each
+    other only through memory. An `xtile.barrier` goes between two phases when
+    the later one reads what the earlier one wrote on a peer GPU.
+
+    Only programs with a pid in `[pid_offset, pid_offset + num_pids)` run the
+    body. The block argument is the phase-local pid, `pid - pid_offset`. For
+    example, with `pid_offset = 8` and `num_pids = 4`, program 10 runs the
+    body with local pid 2, and programs 0-7 and 12+ skip it.
+
+    The body may use values defined above it (buffers, rank, epoch), but it
+    should use the block argument instead of the entry function's pid. Phases
+    sit directly in the entry function, so they never nest. Lowering always
+    inlines the body.
+
+    `output_tiles` (one tile per root) and `num_tiles_per_pid` record how the
+    phase is tiled. They are for debugging only and no lowering reads them.
+
+    Example:
+
+    ```mlir
+    xtile.phase <pid_offset = 0, num_pids = 4, num_tiles_per_pid = 2> {
+    ^bb0(%local_pid: index):
+      ...
+    }
+    ```
+  }];
+  let arguments = (ins
+    ConfinedAttr<I64Attr, [IntNonNegative]>:$pid_offset,
+    ConfinedAttr<I64Attr, [IntPositive]>:$num_pids,
+    OptionalAttr<TypedArrayAttrBase<DenseI64ArrayAttr,
+        "list of tile sizes, one per root">>:$output_tiles,
+    OptionalAttr<ConfinedAttr<I64Attr, [IntPositive]>>:$num_tiles_per_pid
+  );
+  let results = (outs);
+  let regions = (region SizedRegion<1>:$region);
+  let assemblyFormat = "prop-dict $region attr-dict";
+  let hasVerifier = 1;
+}
+
 def MemRefBitcastOp : XTile_Op<"memref_bitcast",
                                [Pure, SameOperandsAndResultShape]> {
   let summary = "Reinterprets the element type of a memref.";
