@@ -34,9 +34,11 @@ class AliasInfo {
 
   // Returns whether the buffer assigned to `operand` at ShapeIndex
   // `operand_index` needs to share the buffer assigned to `user` at ShapeIndex
-  // `user_index`. This is a wrapper around GetInPlaceInputOutputPairs() that
-  // checks whether the given operand and user appear as part of what
-  // GetInPlaceInputOutputPairs() returns.
+  // `user_index`. This checks GetInPlaceInputOutputPairs() and, for
+  // kCustomCall tuple indices, also matches intact tuple subshape pairs whose
+  // recursive structure and leaf kinds match with no overridden or skipped
+  // descendant (whereas GetInPlaceInputOutputPairs() and HloAliasAnalysis
+  // operate on expanded leaf pairs).
   bool MustAlias(const HloInstruction* operand, const ShapeIndex& operand_index,
                  const HloInstruction* user,
                  const ShapeIndex& user_index) const;
@@ -89,6 +91,17 @@ class AliasInfo {
   }
 
  private:
+  friend class HloDataflowAnalysis;
+
+  // Like GetInPlaceInputOutputPairs, except that when `include_tuple_pairs` is
+  // true, kCustomCall tuple aliasing entries also emit intact tuple subshape
+  // pairs (matching recursive arity/structure with no overridden or skipped
+  // descendant) so MustAlias and CanShareOperandBufferWithUser preserve tuple
+  // table buffer sharing.
+  std::vector<std::pair<HloOperandIndex, ShapeIndex>>
+  GetInPlaceInputOutputPairsImpl(const HloInstruction* user,
+                                 bool include_tuple_pairs) const;
+
   // Returns in-place pairs for an output source instruction while analyzing a
   // fusion body. Nested fusion annotations are not inherited here; only aliases
   // discovered from the nested fusion body are visible.

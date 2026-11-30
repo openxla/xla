@@ -1665,9 +1665,10 @@ CopyInsertion::ComputeSpecialCaseCopies(
     if (IsWhileLoopCopyDisabled(instruction, call_graph)) {
       return;
     }
-    // Buffers are non-copyable and needed copies are added to transition
-    // in and out non-copyable values.
-    if (ShapeUtil::GetSubshape(instruction->shape(), index).IsBuffer()) {
+    // Buffers and opaque values are non-copyable; needed copies for buffers are
+    // added to transition in and out of non-copyable values.
+    const Shape& subshape = ShapeUtil::GetSubshape(instruction->shape(), index);
+    if (subshape.IsBuffer() || subshape.IsOpaque()) {
       return;
     }
     // Copies for async computations are determined by the async start/done

@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -26,6 +27,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
@@ -181,37 +183,179 @@ void ComputeConditionalAliasedValues(const HloValue& value,
   }
 }
 
+struct OperandIndexView {
+  int64_t operand_number;
+  ShapeIndexView operand_index;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const OperandIndexView& view) {
+    return H::combine(std::move(h), view.operand_number, view.operand_index);
+  }
+
+  friend bool operator==(const OperandIndexView& a, const OperandIndexView& b) {
+    return a.operand_number == b.operand_number &&
+           a.operand_index == b.operand_index;
+  }
+};
+
+// Cached in place pairs per instruction for a single CreateBuffers run. For
+// instructions with many pairs (such as K leaf tuple aliased custom calls),
+// secondary lookup maps keep per value lookups O(1) instead of O(K). Keys in
+// `index` are views into `pairs`, which is never mutated after construction;
+// move only keeps vector storage addresses stable across map rehashes.
+struct CachedInPlacePairs {
+  struct IndexMaps {
+    absl::flat_hash_map<ShapeIndexView, absl::InlinedVector<size_t, 1>>
+        by_output;
+    absl::flat_hash_map<OperandIndexView, absl::InlinedVector<size_t, 1>>
+        by_operand;
+  };
+
+  CachedInPlacePairs() = default;
+  CachedInPlacePairs(const CachedInPlacePairs&) = delete;
+  CachedInPlacePairs& operator=(const CachedInPlacePairs&) = delete;
+  CachedInPlacePairs(CachedInPlacePairs&&) noexcept = default;
+  CachedInPlacePairs& operator=(CachedInPlacePairs&&) noexcept = default;
+
+  std::vector<std::pair<HloOperandIndex, ShapeIndex>> pairs;
+  std::unique_ptr<IndexMaps> index;
+};
+
+struct InPlacePairsCache {
+  absl::flat_hash_map<const HloInstruction*, CachedInPlacePairs> non_empty;
+  absl::flat_hash_set<const HloInstruction*> empty_expensive;
+};
+
+// Returns true for opcodes whose GetInPlaceInputOutputPairs computation can
+// traverse tuple shapes or fusion bodies, so caching an empty result avoids
+// repeated work. Cheap opcodes are not cached when empty to avoid bloating the
+// cache across large modules.
+bool ShouldCacheEmptyInPlacePairs(const HloInstruction* inst) {
+  switch (inst->opcode()) {
+    case HloOpcode::kFusion:
+    case HloOpcode::kCustomCall:
+    case HloOpcode::kCall:
+    case HloOpcode::kAsyncStart:
+    case HloOpcode::kAsyncUpdate:
+    case HloOpcode::kAsyncDone:
+    case HloOpcode::kCollectivePermute:
+    case HloOpcode::kCollectivePermuteStart:
+      return true;
+    default:
+      return false;
+  }
+}
+
+const CachedInPlacePairs* GetCachedInPlacePairs(const HloInstruction* inst,
+                                                const AliasInfo* alias_info,
+                                                InPlacePairsCache& cache) {
+  const bool cache_empty = ShouldCacheEmptyInPlacePairs(inst);
+  if (cache_empty && cache.empty_expensive.contains(inst)) {
+    return nullptr;
+  }
+  if (auto it = cache.non_empty.find(inst); it != cache.non_empty.end()) {
+    return &it->second;
+  }
+
+  std::vector<std::pair<HloOperandIndex, ShapeIndex>> pairs =
+      alias_info->GetInPlaceInputOutputPairs(inst);
+  if (pairs.empty()) {
+    if (cache_empty) {
+      cache.empty_expensive.insert(inst);
+    }
+    return nullptr;
+  }
+
+  auto [it, inserted] = cache.non_empty.try_emplace(inst);
+  CHECK(inserted);
+  CachedInPlacePairs& entry = it->second;
+  entry.pairs = std::move(pairs);
+  constexpr size_t kLinearScanThreshold = 8;
+  if (entry.pairs.size() > kLinearScanThreshold) {
+    entry.index = std::make_unique<CachedInPlacePairs::IndexMaps>();
+    entry.index->by_output.reserve(entry.pairs.size());
+    entry.index->by_operand.reserve(entry.pairs.size());
+    for (size_t i = 0; i < entry.pairs.size(); ++i) {
+      entry.index->by_output[entry.pairs[i].second].push_back(i);
+      entry.index
+          ->by_operand[OperandIndexView{entry.pairs[i].first.operand_number,
+                                        entry.pairs[i].first.operand_index}]
+          .push_back(i);
+    }
+  }
+  return &entry;
+}
+
 void ComputeInPlaceOperationAliasedValues(const HloValue& value,
                                           const HloDataflowAnalysis& dataflow,
                                           const AliasInfo* alias_info,
+                                          InPlacePairsCache& in_place_cache,
                                           FlatValueSet& aliased_values) {
   VLOG(3) << "Compute aliases for in-place operations (e.g. "
              "kDynamicUpdateSlice and kScatter)";
+  auto add_operand_aliases = [&](const HloInstruction* instruction,
+                                 const HloOperandIndex& operand_index) {
+    for (const HloValue* operand_value :
+         dataflow
+             .GetValueSet(instruction->operand(operand_index.operand_number),
+                          operand_index.operand_index)
+             .values()) {
+      VLOG(3) << " operand value " << *operand_value << " aliases.";
+      aliased_values.insert(operand_value);
+    }
+  };
   for (const HloPosition& position : value.positions()) {
     HloInstruction* instruction = position.instruction;
-    for (const auto& operand_and_output_index :
-         alias_info->GetInPlaceInputOutputPairs(instruction)) {
-      if (position.index == operand_and_output_index.second) {
-        const HloOperandIndex& operand_index = operand_and_output_index.first;
-        const HloValue& operand_value = dataflow.GetUniqueValueAt(
-            instruction->operand(operand_index.operand_number),
-            operand_index.operand_index);
-        VLOG(3) << " operand value " << operand_value << " aliases.";
-        aliased_values.insert(&operand_value);
+    const CachedInPlacePairs* cached =
+        GetCachedInPlacePairs(instruction, alias_info, in_place_cache);
+    if (cached == nullptr) {
+      continue;
+    }
+    if (cached->index != nullptr) {
+      auto it = cached->index->by_output.find(ShapeIndexView(position.index));
+      if (it != cached->index->by_output.end()) {
+        for (size_t idx : it->second) {
+          add_operand_aliases(instruction, cached->pairs[idx].first);
+        }
+      }
+    } else {
+      for (const auto& operand_and_output_index : cached->pairs) {
+        if (position.index == operand_and_output_index.second) {
+          add_operand_aliases(instruction, operand_and_output_index.first);
+        }
       }
     }
   }
 
+  auto add_use_aliases = [&](const HloInstruction* instruction,
+                             const ShapeIndex& output_index) {
+    for (const HloValue* use_value :
+         dataflow.GetValueSet(instruction, output_index).values()) {
+      VLOG(3) << " use value " << *use_value << " aliases.";
+      aliased_values.insert(use_value);
+    }
+  };
   for (const HloUse& use : value.GetUses()) {
-    for (const auto& operand_and_output_index :
-         alias_info->GetInPlaceInputOutputPairs(use.instruction)) {
-      const HloOperandIndex& operand_index = operand_and_output_index.first;
-      if (use.operand_number == operand_index.operand_number &&
-          use.operand_index == operand_index.operand_index) {
-        const HloValue& use_value = dataflow.GetUniqueValueAt(
-            use.instruction, operand_and_output_index.second);
-        VLOG(3) << " use value " << use_value << " aliases.";
-        aliased_values.insert(&use_value);
+    const CachedInPlacePairs* cached =
+        GetCachedInPlacePairs(use.instruction, alias_info, in_place_cache);
+    if (cached == nullptr) {
+      continue;
+    }
+    if (cached->index != nullptr) {
+      auto it = cached->index->by_operand.find(
+          OperandIndexView{use.operand_number, use.operand_index});
+      if (it != cached->index->by_operand.end()) {
+        for (size_t idx : it->second) {
+          add_use_aliases(use.instruction, cached->pairs[idx].second);
+        }
+      }
+    } else {
+      for (const auto& operand_and_output_index : cached->pairs) {
+        const HloOperandIndex& operand_index = operand_and_output_index.first;
+        if (use.operand_number == operand_index.operand_number &&
+            use.operand_index == operand_index.operand_index) {
+          add_use_aliases(use.instruction, operand_and_output_index.second);
+        }
       }
     }
   }
@@ -221,7 +365,8 @@ void ComputeInPlaceOperationAliasedValues(const HloValue& value,
 // with due to HLO aliasing rules (including the value itself).
 FlatValueSet ComputeAliasedValues(const HloValue& value,
                                   const HloDataflowAnalysis& dataflow,
-                                  const AliasInfo* alias_info) {
+                                  const AliasInfo* alias_info,
+                                  InPlacePairsCache& in_place_cache) {
   if (VLOG_IS_ON(2)) {
     for (const HloUse& use : value.GetUses()) {
       VLOG(2) << "Use of value " << value << ": " << use;
@@ -233,7 +378,7 @@ FlatValueSet ComputeAliasedValues(const HloValue& value,
   ComputeWhileAliasedValues(value, dataflow, aliased_values);
   ComputeConditionalAliasedValues(value, dataflow, aliased_values);
   ComputeInPlaceOperationAliasedValues(value, dataflow, alias_info,
-                                       aliased_values);
+                                       in_place_cache, aliased_values);
   return aliased_values;
 }
 
@@ -246,6 +391,7 @@ std::vector<HloBuffer> CreateBuffers(const HloDataflowAnalysis& dataflow,
   // Maps values to the set of values with which they are aliased.
   absl::flat_hash_map<const HloValue*, FlatValueSet*> value_to_set;
   value_to_set.reserve(values.size());
+  InPlacePairsCache in_place_cache;
 
   for (size_t i = 0; i < values.size(); ++i) {
     buffer_values[i].insert(values[i]);
@@ -258,7 +404,7 @@ std::vector<HloBuffer> CreateBuffers(const HloDataflowAnalysis& dataflow,
     VLOG(3) << "Merging colocated values, value: " << *value;
 
     FlatValueSet aliased_values =
-        ComputeAliasedValues(*value, dataflow, alias_info);
+        ComputeAliasedValues(*value, dataflow, alias_info, in_place_cache);
     if (aliased_values.size() < 2) {
       continue;  // Fast path.
     }
