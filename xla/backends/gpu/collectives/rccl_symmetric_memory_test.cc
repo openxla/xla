@@ -18,14 +18,21 @@ limitations under the License.
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "rocm/include/hip/hip_runtime.h"
 #include "rocm/include/rccl/rccl.h"
+#include "xla/backends/gpu/collectives/cancellation_token.h"
+#include "xla/backends/gpu/collectives/rccl_communicator.h"
+#include "xla/backends/gpu/collectives/rccl_types.h"
+#include "xla/core/collectives/rank_id.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/tsl/concurrency/executor.h"
 
 namespace xla::gpu {
 namespace {
@@ -39,22 +46,26 @@ using ::testing::HasSubstr;
 // genuinely symmetric / load/store accessible (LSA): on ROCm/RCCL >= 10.0 it
 // probes the window with ncclGetPeerDevicePointer and returns
 // FailedPrecondition (after deregistering the window) when the
-// device/communicator does not support symmetric memory for this clique. A
-// single-rank communicator may or may not back an LSA window depending on the
-// device/runtime, so the tests below skip (via SKIP_IF_SYMMETRIC_MEMORY_
-// UNAVAILABLE) when Create() reports FailedPrecondition rather than failing.
-// When Create() does succeed, the window is guaranteed to be non-null (a null
-// or non-LSA window would have failed the probe), so there is no separate
-// null-window case to handle.
-//
+// device/communicator does not support symmetric memory for this clique; on
+// older ROCm it returns Unimplemented. A single-rank communicator may or may
+// not back an LSA window depending on the device/runtime, so the tests below
+// skip (via SKIP_IF_SYMMETRIC_MEMORY_UNAVAILABLE) in both cases rather than
+// failing. When Create() does succeed, the window is guaranteed to be non-null
+// (a null or non-LSA window would have failed the probe), so there is no
+// separate null-window case to handle.
+bool SymmetricMemoryUnavailable(const absl::Status& status) {
+  return status.code() == absl::StatusCode::kFailedPrecondition ||
+         status.code() == absl::StatusCode::kUnimplemented;
+}
+
 // A macro is used so that the GTEST_SKIP()'s `return` exits the enclosing
 // test body.
 #define SKIP_IF_SYMMETRIC_MEMORY_UNAVAILABLE(status)                      \
   do {                                                                    \
     const absl::Status& _s = (status);                                    \
-    if (_s.code() == absl::StatusCode::kFailedPrecondition) {             \
-      GTEST_SKIP() << "Symmetric (LSA) memory is not supported for this " \
-                      "single-rank communicator: "                        \
+    if (SymmetricMemoryUnavailable(_s)) {                                 \
+      GTEST_SKIP() << "Symmetric (LSA) memory is not available for this " \
+                      "communicator: "                                    \
                    << _s;                                                 \
     }                                                                     \
   } while (0)
@@ -64,12 +75,6 @@ using ::testing::HasSubstr;
 class RcclSymmetricMemoryTest : public ::testing::Test {
  protected:
   void SetUp() override {
-#if (TF_ROCM_VERSION < 100000)
-    // RcclSymmetricMemory::Create requires ncclCommWindowRegister (ROCm/RCCL
-    // >= 10.0) and now returns UnimplementedError on older toolkits, so there
-    // is nothing meaningful to exercise here.
-    GTEST_SKIP() << "RCCL symmetric memory requires ROCm/RCCL >= 10.0";
-#endif  // TF_ROCM_VERSION < 100000
     // Skip if no ROCm/HIP GPU is present.
     int device_count = 0;
     if (hipGetDeviceCount(&device_count) != hipSuccess || device_count < 1) {
@@ -86,6 +91,7 @@ class RcclSymmetricMemoryTest : public ::testing::Test {
       GTEST_SKIP() << "RCCL communicator initialisation failed: "
                    << ncclGetErrorString(nccl_err);
     }
+    comm_state_ = std::make_shared<RcclCommState>(comm_);
 
     // Allocate a 4 KiB symmetric memory buffer via RCCL. ncclMemAlloc ensures
     // the buffer is mapped at the same virtual address on all ranks, which is
@@ -108,9 +114,28 @@ class RcclSymmetricMemoryTest : public ::testing::Test {
       ncclCommDestroy(comm_);
       comm_ = nullptr;
     }
+    if (comm_state_ != nullptr) {
+      comm_state_->comm = nullptr;
+    }
+  }
+
+  // Hands the communicator over to the caller; the fixture no longer owns it.
+  ncclComm_t ReleaseComm() {
+    comm_state_->comm = nullptr;
+    return std::exchange(comm_, nullptr);
+  }
+
+  absl::StatusOr<std::unique_ptr<RcclSymmetricMemory>> CreateSymmetricMemory(
+      se::DeviceAddressBase addr,
+      std::shared_ptr<tsl::Executor> executor = nullptr,
+      bool symmetric_window = false) {
+    return RcclSymmetricMemory::Create(comm_state_, addr, std::move(executor),
+                                       cancel_, symmetric_window);
   }
 
   ncclComm_t comm_ = nullptr;
+  std::shared_ptr<RcclCommState> comm_state_;
+  CancellationToken cancel_;
   void* buf_ptr_ = nullptr;
   size_t buf_size_ = 0;
 };
@@ -121,7 +146,7 @@ class RcclSymmetricMemoryTest : public ::testing::Test {
 // and the test is skipped.
 TEST_F(RcclSymmetricMemoryTest, CreateSucceeds) {
   se::DeviceAddressBase addr(buf_ptr_, buf_size_);
-  auto result = RcclSymmetricMemory::Create(comm_, addr, /*executor=*/nullptr);
+  auto result = CreateSymmetricMemory(addr);
   SKIP_IF_SYMMETRIC_MEMORY_UNAVAILABLE(result.status());
   ASSERT_OK_AND_ASSIGN(auto symm_mem, std::move(result));
   ASSERT_NE(symm_mem, nullptr);
@@ -134,7 +159,7 @@ TEST_F(RcclSymmetricMemoryTest, CreateSucceeds) {
 // registered. Skipped when symmetric memory is unavailable for this comm.
 TEST_F(RcclSymmetricMemoryTest, AddrMatchesRegisteredBuffer) {
   se::DeviceAddressBase addr(buf_ptr_, buf_size_);
-  auto result = RcclSymmetricMemory::Create(comm_, addr, /*executor=*/nullptr);
+  auto result = CreateSymmetricMemory(addr);
   SKIP_IF_SYMMETRIC_MEMORY_UNAVAILABLE(result.status());
   ASSERT_OK_AND_ASSIGN(auto symm_mem, std::move(result));
   EXPECT_EQ(symm_mem->addr().opaque(), buf_ptr_);
@@ -145,7 +170,7 @@ TEST_F(RcclSymmetricMemoryTest, AddrMatchesRegisteredBuffer) {
 // symmetric memory is unavailable for this comm.
 TEST_F(RcclSymmetricMemoryTest, ToStringContainsExpectedFields) {
   se::DeviceAddressBase addr(buf_ptr_, buf_size_);
-  auto result = RcclSymmetricMemory::Create(comm_, addr, /*executor=*/nullptr);
+  auto result = CreateSymmetricMemory(addr);
   SKIP_IF_SYMMETRIC_MEMORY_UNAVAILABLE(result.status());
   ASSERT_OK_AND_ASSIGN(auto symm_mem, std::move(result));
   const std::string str = symm_mem->ToString();
@@ -164,7 +189,7 @@ TEST_F(RcclSymmetricMemoryTest, ToStringContainsExpectedFields) {
 // Create() returns FailedPrecondition and the test is skipped.
 TEST_F(RcclSymmetricMemoryTest, PackKernelArgReturnsValidWindowHandle) {
   se::DeviceAddressBase addr(buf_ptr_, buf_size_);
-  auto result = RcclSymmetricMemory::Create(comm_, addr, /*executor=*/nullptr);
+  auto result = CreateSymmetricMemory(addr);
   SKIP_IF_SYMMETRIC_MEMORY_UNAVAILABLE(result.status());
   ASSERT_OK_AND_ASSIGN(auto symm_mem, std::move(result));
   // PackKernelArg() returns a void* (PackedKernelArg) wrapping the window.
@@ -181,8 +206,7 @@ TEST_F(RcclSymmetricMemoryTest, PackKernelArgReturnsValidWindowHandle) {
 // multimem_addr(); the base class returns Unimplemented.
 TEST_F(RcclSymmetricMemoryTest, MultimemAddrIsUnimplemented) {
   se::DeviceAddressBase addr(buf_ptr_, buf_size_);
-  auto create_result =
-      RcclSymmetricMemory::Create(comm_, addr, /*executor=*/nullptr);
+  auto create_result = CreateSymmetricMemory(addr);
   SKIP_IF_SYMMETRIC_MEMORY_UNAVAILABLE(create_result.status());
   ASSERT_OK_AND_ASSIGN(auto symm_mem, std::move(create_result));
   EXPECT_THAT(symm_mem->multimem_addr(),
@@ -199,15 +223,13 @@ TEST_F(RcclSymmetricMemoryTest, TwoWindowsHaveDistinctHandles) {
   se::DeviceAddressBase addr1(buf_ptr_, buf_size_);
   se::DeviceAddressBase addr2(buf2_ptr, buf_size_);
 
-  auto result1 =
-      RcclSymmetricMemory::Create(comm_, addr1, /*executor=*/nullptr);
-  auto result2 =
-      RcclSymmetricMemory::Create(comm_, addr2, /*executor=*/nullptr);
-  if (result1.status().code() == absl::StatusCode::kFailedPrecondition ||
-      result2.status().code() == absl::StatusCode::kFailedPrecondition) {
+  auto result1 = CreateSymmetricMemory(addr1);
+  auto result2 = CreateSymmetricMemory(addr2);
+  if (SymmetricMemoryUnavailable(result1.status()) ||
+      SymmetricMemoryUnavailable(result2.status())) {
     (void)ncclMemFree(buf2_ptr);
-    GTEST_SKIP() << "Symmetric (LSA) memory is not supported for this "
-                    "single-rank communicator; skipping distinctness check.";
+    GTEST_SKIP() << "Symmetric (LSA) memory is not available for this "
+                    "communicator; skipping distinctness check.";
   }
   ASSERT_OK_AND_ASSIGN(auto symm1, std::move(result1));
   ASSERT_OK_AND_ASSIGN(auto symm2, std::move(result2));
@@ -219,6 +241,75 @@ TEST_F(RcclSymmetricMemoryTest, TwoWindowsHaveDistinctHandles) {
   EXPECT_EQ(symm2->addr().opaque(), buf2_ptr);
 
   (void)ncclMemFree(buf2_ptr);
+}
+
+// Verifies that peer_addr() resolves this rank's own address: a successful
+// Create() guarantees the window is load/store accessible from this rank.
+TEST_F(RcclSymmetricMemoryTest, PeerAddrResolvesSelfRank) {
+  se::DeviceAddressBase addr(buf_ptr_, buf_size_);
+  auto result = CreateSymmetricMemory(addr);
+  SKIP_IF_SYMMETRIC_MEMORY_UNAVAILABLE(result.status());
+  ASSERT_OK_AND_ASSIGN(auto symm_mem, std::move(result));
+
+  ASSERT_OK_AND_ASSIGN(se::DeviceAddressBase peer,
+                       symm_mem->peer_addr(RankId(0)));
+  EXPECT_NE(peer.opaque(), nullptr);
+  EXPECT_EQ(peer.size(), buf_size_);
+}
+
+// Verifies the NCCL_WIN_COLL_SYMMETRIC registration path.
+TEST_F(RcclSymmetricMemoryTest, CreateWithSymmetricWindowSucceeds) {
+  se::DeviceAddressBase addr(buf_ptr_, buf_size_);
+  auto result = CreateSymmetricMemory(addr, /*executor=*/nullptr,
+                                      /*symmetric_window=*/true);
+  SKIP_IF_SYMMETRIC_MEMORY_UNAVAILABLE(result.status());
+  ASSERT_OK_AND_ASSIGN(auto symm_mem, std::move(result));
+  EXPECT_NE(symm_mem->win(), nullptr);
+}
+
+// Verifies that a non-null executor is used for the window deregistration. The
+// inline executor runs the task on the calling thread, which keeps all RCCL
+// calls on the thread that created the communicator.
+TEST_F(RcclSymmetricMemoryTest, CreateWithExecutorDeregistersOnExecutor) {
+  std::shared_ptr<tsl::Executor> executor(&tsl::InlineExecutor::Instance(),
+                                          [](tsl::Executor*) {});
+  se::DeviceAddressBase addr(buf_ptr_, buf_size_);
+  auto result = CreateSymmetricMemory(addr, executor);
+  SKIP_IF_SYMMETRIC_MEMORY_UNAVAILABLE(result.status());
+  ASSERT_OK_AND_ASSIGN(auto symm_mem, std::move(result));
+  EXPECT_NE(symm_mem->win(), nullptr);
+  symm_mem.reset();
+}
+
+// Verifies that Create() rejects a communicator that has already been aborted
+// or destroyed, instead of calling into a freed ncclComm_t.
+TEST_F(RcclSymmetricMemoryTest, CreateOnDestroyedCommunicatorFails) {
+  auto comm_state = std::make_shared<RcclCommState>(nullptr);
+  se::DeviceAddressBase addr(buf_ptr_, buf_size_);
+  EXPECT_THAT(RcclSymmetricMemory::Create(comm_state, addr,
+                                          /*executor=*/nullptr, cancel_),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+// Destroying a window after its communicator has been aborted must not
+// deregister it: RcclCommunicator::Abort() frees the ncclComm_t.
+TEST_F(RcclSymmetricMemoryTest, DestroyAfterCommunicatorAbort) {
+  // RCCL rejects a second communicator on the same device, so the fixture's
+  // communicator is handed over instead. It must stay on the thread that
+  // created it, hence a blocking (executor-less) RcclCommunicator.
+  ncclComm_t raw_comm = ReleaseComm();
+  auto cancel = std::make_shared<CancellationToken>();
+  ASSERT_OK_AND_ASSIGN(auto comm,
+                       RcclCommunicator::Create([raw_comm] { return raw_comm; },
+                                                cancel, /*is_async=*/false));
+
+  se::DeviceAddressBase addr(buf_ptr_, buf_size_);
+  auto result = comm->CreateSymmetricMemory(addr, /*symmetric_window=*/true);
+  SKIP_IF_SYMMETRIC_MEMORY_UNAVAILABLE(result.status());
+  ASSERT_OK_AND_ASSIGN(auto symm_mem, std::move(result));
+
+  ASSERT_OK(comm->Abort());
+  symm_mem.reset();
 }
 
 }  // namespace

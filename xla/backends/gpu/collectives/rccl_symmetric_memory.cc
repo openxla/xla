@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/collectives/rccl_symmetric_memory.h"
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
@@ -23,12 +24,15 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "rocm/rocm_config.h"  // defines TF_ROCM_VERSION
+#include "xla/backends/gpu/collectives/cancellation_token.h"
 #include "xla/backends/gpu/collectives/rccl_errors.h"
+#include "xla/backends/gpu/collectives/rccl_types.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/future.h"
 #include "xla/stream_executor/device_address.h"
@@ -89,15 +93,29 @@ constexpr absl::string_view kSymmetricMemoryAllocatorHint =
 }  // namespace
 
 RcclSymmetricMemory::RcclSymmetricMemory(
-    ncclComm_t comm, ncclWindow_t win, stream_executor::DeviceAddressBase addr,
+    std::shared_ptr<RcclCommState> comm_state, ncclWindow_t win,
+    stream_executor::DeviceAddressBase addr,
     std::shared_ptr<tsl::Executor> executor)
-    : comm_(comm), win_(win), addr_(addr), executor_(std::move(executor)) {}
+    : comm_state_(std::move(comm_state)),
+      win_(win),
+      addr_(addr),
+      executor_(std::move(executor)) {}
 
 absl::StatusOr<std::unique_ptr<RcclSymmetricMemory>>
-RcclSymmetricMemory::Create(ncclComm_t comm,
+RcclSymmetricMemory::Create(std::shared_ptr<RcclCommState> comm_state,
                             stream_executor::DeviceAddressBase addr,
                             std::shared_ptr<tsl::Executor> executor,
+                            const CancellationToken& cancel,
                             bool symmetric_window) {
+  if (comm_state == nullptr) {
+    return absl::InvalidArgumentError("RCCL comm state is null.");
+  }
+  ncclComm_t comm = comm_state->comm;
+  if (comm == nullptr) {
+    return absl::FailedPreconditionError(
+        "RCCL communicator has been aborted or destroyed.");
+  }
+
   VLOG(3) << absl::StrFormat(
       "Create RCCL symmetric memory on comm=%p from: ptr=%p; size=%ld; "
       "symmetric_window=%v",
@@ -129,6 +147,20 @@ RcclSymmetricMemory::Create(ncclComm_t comm,
     return annotated;
   }
 
+  // On a non-blocking communicator the registration is asynchronous
+  // (XLA_RCCL_STATUS maps ncclInProgress to OK) and `win` is only populated
+  // once the communicator reports done.
+  ABSL_RETURN_IF_ERROR(PollUntilDone(comm, cancel));
+
+  // RCCL returns ncclSuccess with a null window when the communicator does not
+  // support symmetric memory at all.
+  if (win == nullptr) {
+    return absl::FailedPreconditionError(absl::StrFormat(
+        "ncclCommWindowRegister returned a null window on comm=%p (ptr=%p, "
+        "size=%ld): this communicator does not support symmetric memory.",
+        comm, addr.opaque(), addr.size()));
+  }
+
   // Validate that the window is genuinely symmetric / load-store accessible.
   //
   // ncclCommWindowRegister(NCCL_WIN_COLL_SYMMETRIC) can return ncclSuccess even
@@ -138,9 +170,16 @@ RcclSymmetricMemory::Create(ncclComm_t comm,
   // "Symmetric memory is not supported"). In that case the window is NOT usable
   // with ncclGetPeerDevicePointer, and the collective kernel would later crash
   // deep inside RCCL ("Could not find communicator matching window").
+  int self_rank = 0;
+  if (absl::Status status = XLA_RCCL_STATUS(ncclCommUserRank(comm, &self_rank));
+      !status.ok()) {
+    XLA_RCCL_LOG_IF_ERROR(ncclCommWindowDeregister(comm, win));
+    return status;
+  }
+
   void* self_peer_addr = nullptr;
   ncclResult_t probe_status =
-      ncclGetPeerDevicePointer(win, 0, /*peer=*/0, &self_peer_addr);
+      ncclGetPeerDevicePointer(win, 0, self_rank, &self_peer_addr);
   if (probe_status != ncclSuccess || self_peer_addr == nullptr) {
     // The window is not a usable symmetric/LSA window. Deregister it and fail
     // cleanly rather than leaking the window or crashing later.
@@ -160,8 +199,8 @@ RcclSymmetricMemory::Create(ncclComm_t comm,
         comm, addr.opaque(), addr.size(), rccl_err));
   }
 
-  return absl::WrapUnique(
-      new RcclSymmetricMemory(comm, win, addr, std::move(executor)));
+  return absl::WrapUnique(new RcclSymmetricMemory(std::move(comm_state), win,
+                                                  addr, std::move(executor)));
 #else
   // Symmetric-memory windows require ncclCommWindowRegister (ROCm/RCCL
   // >= 10.0).
@@ -174,12 +213,9 @@ RcclSymmetricMemory::Create(ncclComm_t comm,
 RcclSymmetricMemory::~RcclSymmetricMemory() {
 #if (TF_ROCM_VERSION >= 100000)
   // ncclCommWindowDeregister is available in ROCm/RCCL 10.0+.
-  //
-  // comm_ is a non-owning ncclComm_t. If this window outlived its
-  // RcclCommunicator (whose destructor calls ncclCommDestroy), the
-  // ncclCommWindowDeregister() below would be a use-after-free. Callers (the
-  // collective clique) must destroy all windows before destroying the
-  // communicator.
+  if (win_ == nullptr) {
+    return;
+  }
 
   // The deregistration below is posted to executor_ and awaited. If this
   // destructor ran on executor_'s thread (e.g. released inside another Execute
@@ -189,16 +225,20 @@ RcclSymmetricMemory::~RcclSymmetricMemory() {
       "deregistration on executor)",
       *this, addr_.opaque(), addr_.size(), executor_.get());
 
-  absl::Status status =
-      Execute(
-          [&] {
-            if (win_ != nullptr) {
-              XLA_RCCL_LOG_IF_ERROR(ncclCommWindowDeregister(comm_, win_));
-            }
-            return absl::OkStatus();
-          },
-          executor_)
-          .Await();
+  // The communicator may have been aborted or destroyed while this window was
+  // still alive (e.g. when a clique is aborted), which resets comm_state_->comm
+  // to nullptr; deregistering on the freed ncclComm_t would be a
+  // use-after-free.
+  absl::Status status = Execute(
+                            [&] {
+                              if (comm_state_->comm != nullptr) {
+                                XLA_RCCL_LOG_IF_ERROR(ncclCommWindowDeregister(
+                                    comm_state_->comm, win_));
+                              }
+                              return absl::OkStatus();
+                            },
+                            executor_)
+                            .Await();
   if (!status.ok()) {
     LOG(ERROR) << "Failed to destroy RCCL symmetric memory: " << status;
   }
@@ -213,6 +253,10 @@ absl::StatusOr<stream_executor::DeviceAddressBase>
 RcclSymmetricMemory::peer_addr(RankId peer) const {
 #if (TF_ROCM_VERSION >= 100000)
   // ncclGetPeerDevicePointer is available in ROCm/RCCL 10.0+.
+  if (win_ == nullptr) {
+    return absl::FailedPreconditionError(
+        "Cannot get peer address from null RCCL window.");
+  }
   void* peer_addr = nullptr;
   XLA_RCCL_RETURN_IF_ERROR(
       ncclGetPeerDevicePointer(win_, 0, peer.value(), &peer_addr));
@@ -230,8 +274,8 @@ RcclSymmetricMemory::peer_addr(RankId peer) const {
 
 std::string RcclSymmetricMemory::ToString() const {
   return absl::StrFormat(
-      "RcclSymmetricMemory(comm=%p, win=%p, ptr=%p, size=%ld)", comm_, win_,
-      addr_.opaque(), addr_.size());
+      "RcclSymmetricMemory(comm=%p, win=%p, ptr=%p, size=%ld)",
+      comm_state_->comm, win_, addr_.opaque(), addr_.size());
 }
 
 RcclSymmetricMemory::PackedKernelArg RcclSymmetricMemory::PackKernelArg()

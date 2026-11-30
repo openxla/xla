@@ -21,6 +21,8 @@ limitations under the License.
 
 #include "absl/status/statusor.h"
 #include "rocm/include/rccl/rccl.h"
+#include "xla/backends/gpu/collectives/cancellation_token.h"
+#include "xla/backends/gpu/collectives/rccl_types.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/symmetric_memory.h"
 #include "xla/stream_executor/device_address.h"
@@ -48,9 +50,18 @@ class RcclSymmetricMemory final : public SymmetricMemory {
   //
   // `symmetric_window` selects the window registration flags: when true the
   // window is registered with NCCL_WIN_COLL_SYMMETRIC.
+  //
+  // `cancel` aborts the wait for a non-blocking communicator to complete the
+  // registration.
+  //
+  // `comm_state` is shared with the communicator so that the destructor can
+  // tell whether the communicator has been aborted or destroyed in the
+  // meantime.
   static absl::StatusOr<std::unique_ptr<RcclSymmetricMemory>> Create(
-      ncclComm_t comm, stream_executor::DeviceAddressBase addr,
-      std::shared_ptr<tsl::Executor> executor, bool symmetric_window = false);
+      std::shared_ptr<RcclCommState> comm_state,
+      stream_executor::DeviceAddressBase addr,
+      std::shared_ptr<tsl::Executor> executor, const CancellationToken& cancel,
+      bool symmetric_window = false);
 
   stream_executor::DeviceAddressBase addr() const final;
 
@@ -70,11 +81,11 @@ class RcclSymmetricMemory final : public SymmetricMemory {
   PackedKernelArg PackKernelArg() const final;
 
  private:
-  RcclSymmetricMemory(ncclComm_t comm, ncclWindow_t win,
-                      stream_executor::DeviceAddressBase addr,
+  RcclSymmetricMemory(std::shared_ptr<RcclCommState> comm_state,
+                      ncclWindow_t win, stream_executor::DeviceAddressBase addr,
                       std::shared_ptr<tsl::Executor> executor);
 
-  ncclComm_t comm_;
+  std::shared_ptr<RcclCommState> comm_state_;
   ncclWindow_t win_;
   stream_executor::DeviceAddressBase addr_;
   std::shared_ptr<tsl::Executor> executor_;
