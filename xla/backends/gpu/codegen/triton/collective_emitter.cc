@@ -76,6 +76,7 @@ limitations under the License.
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
+#include "xla/codegen/xtile/staged_kernel_plan.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -2153,6 +2154,113 @@ absl::StatusOr<BlockLevelFusionConfig> GetCollectiveBlockLevelFusionConfig(
   return absl::UnimplementedError(
       absl::StrFormat("Unsupported collective opcode for Triton codegen: %s",
                       HloOpcodeString(instr->opcode())));
+}
+
+absl::StatusOr<xtile::StagedKernelPlan> BuildOneShotAllGatherPlan(
+    const HloFusionInstruction& fusion,
+    const xtile::BlockLevelFusionConfig& config, int64_t max_num_pids) {
+  const HloInstruction* hero =
+      GetCollectiveHero(fusion.fused_instructions_computation());
+  if (hero == nullptr || hero->opcode() != HloOpcode::kAllGather ||
+      !hero->device_list() ||
+      hero->device_list()->num_devices_per_group() <= 0) {
+    return absl::InvalidArgumentError("Expected an all-gather fusion.");
+  }
+  const int64_t gather_dim =
+      Cast<HloAllGatherInstruction>(hero)->all_gather_dimension();
+  const int64_t world_size = hero->device_list()->num_devices_per_group();
+  const HloInstruction* root = fusion.fused_expression_root();
+  std::vector<const HloInstruction*> roots;
+  if (root->opcode() == HloOpcode::kTuple) {
+    roots.assign(root->operands().begin(), root->operands().end());
+  } else {
+    roots.push_back(root);
+  }
+  const int64_t num_groups = roots.size();
+  if (num_groups == 0 || config.output_tiles_size() != num_groups) {
+    return absl::InvalidArgumentError("Expected one output tile per root.");
+  }
+  // Per group: output tile, tiles per pid (k), pids, and pids per peer
+  // (`stride`). A pid's k tiles stay on one peer while k divides its tiles.
+  std::vector<std::vector<int64_t>> tiles;
+  std::vector<int64_t> k(num_groups, 1);
+  std::vector<int64_t> num_pids(num_groups, 1);
+  std::vector<int64_t> stride(num_groups, 1);
+  for (int64_t i = 0; i < num_groups; ++i) {
+    const Shape& shape = roots[i]->shape();
+    const std::vector<int64_t>& tile =
+        tiles.emplace_back(config.output_tiles(i).sizes().begin(),
+                           config.output_tiles(i).sizes().end());
+    const int64_t rank = tile.size();
+    auto is_not_positive = [](int64_t size) { return size <= 0; };
+    // Each peer's part of the gather dim must split into whole tiles.
+    if (!shape.IsArray() || tile.size() != shape.dimensions().size() ||
+        gather_dim < 0 || gather_dim >= rank ||
+        absl::c_any_of(shape.dimensions(), is_not_positive) ||
+        absl::c_any_of(tile, is_not_positive) ||
+        shape.dimensions(gather_dim) % (world_size * tile[gather_dim]) != 0) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Bad output tile for ", roots[i]->name()));
+    }
+    stride[i] = shape.dimensions(gather_dim) / world_size / tile[gather_dim];
+    int64_t outer_tiles = 1;
+    for (int64_t d = 0; d < rank; ++d) {
+      const int64_t dim_tiles = CeilOfRatio(shape.dimensions(d), tile[d]);
+      if (d < gather_dim) {
+        outer_tiles *= dim_tiles;
+      } else if (d > gather_dim) {
+        stride[i] *= dim_tiles;
+      }
+    }
+    num_pids[i] = outer_tiles * world_size * stride[i];
+  }
+
+  while (std::accumulate(num_pids.begin(), num_pids.end(), int64_t{0}) >
+         max_num_pids) {
+    int64_t best = -1;
+    for (int64_t i = 0; i < num_groups; ++i) {
+      if (stride[i] % 2 == 0 &&
+          (best < 0 ||
+           std::make_pair(num_pids[i], num_pids[i] * k[i]) >
+               std::make_pair(num_pids[best], num_pids[best] * k[best]))) {
+        best = i;
+      }
+    }
+    if (best < 0) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Cannot fit the all-gather in %d pids.", max_num_pids));
+    }
+    k[best] *= 2;
+    num_pids[best] /= 2;
+    stride[best] /= 2;
+  }
+
+  xtile::StagedKernelPlan plan;
+  plan.steps.resize(3);
+  int64_t pid_offset = 0;
+  for (int64_t i = 0; i < num_groups; ++i) {
+    xtile::StagedKernelPhase phase;
+    phase.name = absl::StrCat("push_", i);
+    phase.pid_offset = pid_offset;
+    phase.num_pids = num_pids[i];
+    phase.roots = {roots[i]};
+    phase.tile_sizes = {tiles[i]};
+    phase.num_tiles = num_pids[i] * k[i];
+    pid_offset += phase.num_pids;
+    plan.steps[0].phases.push_back(phase);
+    // Pids that are `stride` apart handle the same tile for different peers.
+    plan.steps[1].phases.push_back({absl::StrCat("barrier_", i),
+                                    phase.pid_offset,
+                                    phase.num_pids,
+                                    {},
+                                    {},
+                                    0,
+                                    xtile::StagedKernelPhase::Kind::kBarrier,
+                                    stride[i]});
+    phase.name = absl::StrCat("read_", i);
+    plan.steps[2].phases.push_back(std::move(phase));
+  }
+  return plan;
 }
 
 absl::Status TrySetGpuBackendConfigForCollective(

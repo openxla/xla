@@ -109,3 +109,33 @@ xla_cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+tf_proto_library(
+    name = "staged_kernel_plan_proto",
+    srcs = ["staged_kernel_plan.proto"],
+    make_default_target_header_only = True,
+)
+
+cc_library(
+    name = "staged_kernel_plan",
+    srcs = ["staged_kernel_plan.cc"],
+    hdrs = ["staged_kernel_plan.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [
+        ":staged_kernel_plan_proto_cc",
+        "//xla/hlo/ir:hlo",
+    ],
+)
+
+xla_cc_test(
+    name = "staged_kernel_plan_test",
+    srcs = ["staged_kernel_plan_test.cc"],
+    deps = [
+        ":staged_kernel_plan",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/tsl/util/proto:proto_matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
