@@ -1870,9 +1870,9 @@ absl::StatusOr<HloInstruction*> HloComputation::DeepCopyHelper(
     }
     return AddInstruction(HloInstruction::CreateTuple(elements));
   }
-  if (instruction->shape().IsToken()) {
-    // Tokens have no on-device representation and cannot be copied. Pass
-    // through transparently.
+  if (instruction->shape().IsToken() || instruction->shape().IsOpaque()) {
+    // Tokens and opaque values have no copyable representation. Pass through
+    // transparently.
     return instruction;
   }
 
