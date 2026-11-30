@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/thunk_emitter.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -143,6 +143,10 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/triangular_solve_thunk.h"
 #include "xla/backends/gpu/runtime/while_thunk.h"
 #include "xla/backends/gpu/target_config/cudnn_device_props_json.h"
+#include "xla/backends/gpu/thunk_emitter/execution_stream_assignment.h"
+#include "xla/backends/gpu/thunk_emitter/ptx_custom_kernel_emitter.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
+#include "xla/backends/gpu/thunk_emitter/triton_call.h"
 #include "xla/codegen/emitters/computation_fingerprint.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/kernel_definition.h"
@@ -178,13 +182,10 @@ limitations under the License.
 #include "xla/service/dump.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/custom_kernel_emitter.h"
 #include "xla/service/gpu/dense_data_intermediate.h"
-#include "xla/service/gpu/execution_stream_assignment.h"
 #include "xla/service/gpu/gpu_conv_runner.h"
 #include "xla/service/gpu/gpu_memory_space_assignment.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/ir_emitter_context.h"
 #include "xla/service/gpu/kernel_reuse_cache.h"
 #include "xla/service/gpu/kernel_reuse_cache.pb.h"
 #include "xla/service/gpu/launch_dimensions.h"
@@ -192,7 +193,6 @@ limitations under the License.
 #include "xla/service/gpu/metrics.h"
 #include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/gpu/stream_executor_util.h"
-#include "xla/service/gpu/triton_call.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/llvm_ir/buffer_assignment_util.h"
@@ -575,10 +575,10 @@ ThunkEmitter::RegisterAsyncExecution(const HloInstruction* async_start) {
   // resolved concurrently, so the corresponding async-done may be emitted
   // while the nested-emission future is still pending.
   Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      async_start, ir_emitter_context_->GetNextThunkId());
+      async_start, thunk_emitter_context_->GetNextThunkId());
   auto execution = std::make_shared<AsyncExecution>(
       std::move(info),
-      ir_emitter_context_->gpu_topology().num_devices_per_host());
+      thunk_emitter_context_->gpu_topology().num_devices_per_host());
   auto [_, inserted] = hlo_async_executions_.emplace(async_start, execution);
   if (!inserted) {
     return Internal("Async execution already exists for instruction %s",
@@ -628,16 +628,16 @@ absl::StatusOr<std::string> CanonicalGemmHlo(
 }
 
 ThunkEmitter::ThunkEmitter(
-    IrEmitterContext* absl_nonnull ir_emitter_context,
+    ThunkEmitterContext* absl_nonnull thunk_emitter_context,
     llvm_ir::LLVMCommandLineOptionsReleasableLock* absl_nonnull
         llvm_options_lock)
-    : ir_emitter_context_(ir_emitter_context),
+    : thunk_emitter_context_(thunk_emitter_context),
       send_recv_events_(std::make_shared<HostSendRecvAsyncEvents>(
-          ir_emitter_context_->gpu_topology().num_devices_per_host())),
-      call_graph_(CallGraph::Build(&ir_emitter_context->hlo_module())),
+          thunk_emitter_context_->gpu_topology().num_devices_per_host())),
+      call_graph_(CallGraph::Build(&thunk_emitter_context->hlo_module())),
       constants_module_context_(std::make_unique<llvm::LLVMContext>()),
-      constants_module_(ir_emitter_context_->CreateLLVMModule(
-          absl::StrCat(ir_emitter_context_->hlo_module().name(), "_consts"),
+      constants_module_(thunk_emitter_context_->CreateLLVMModule(
+          absl::StrCat(thunk_emitter_context_->hlo_module().name(), "_consts"),
           *constants_module_context_)),
       llvm_options_lock_(llvm_options_lock) {}
 
@@ -671,7 +671,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitConstant(
     info.content = content;
   }
 
-  ir_emitter_context_->constants().push_back(std::move(info));
+  thunk_emitter_context_->constants().push_back(std::move(info));
   return ThunkSequence::Empty();
 }
 
@@ -686,12 +686,12 @@ Future<ThunkSequence> ThunkEmitter::EmitConditional(
   }
 
   Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, ir_emitter_context_->GetNextThunkId());
+      instr, thunk_emitter_context_->GetNextThunkId());
   ShapedSlice shaped_slice{slice, instr->operand(0)->shape()};
   return tsl::JoinFutures(absl::MakeSpan(branch_thunks))
       .Map([info = std::move(info), shaped_slice = std::move(shaped_slice),
             devices_per_host =
-                ir_emitter_context_->gpu_topology().num_devices_per_host()](
+                thunk_emitter_context_->gpu_topology().num_devices_per_host()](
                std::vector<ThunkSequence> branch_thunks) mutable {
         return ThunkSequence::Of<ConditionalThunk>(
             std::move(info), std::move(shaped_slice), std::move(branch_thunks),
@@ -703,14 +703,14 @@ Future<ThunkSequence> ThunkEmitter::EmitConditional(
 // Output = {static array, dynamic_dim0, dynamic_dim1}
 Future<ThunkSequence> ThunkEmitter::EmitPadToStatic(
     const HloCustomCallInstruction* instr) {
-  return gpu::EmitPadToStatic(instr, ir_emitter_context_);
+  return gpu::EmitPadToStatic(instr, thunk_emitter_context_);
 }
 
 // Input = {static array, dynamic_dim0, dynamic_dim1}
 // Output = {dynamic array (with dynamic dimension meta data at the end)}
 Future<ThunkSequence> ThunkEmitter::EmitSliceToDynamic(
     const HloCustomCallInstruction* instr) {
-  return gpu::EmitSliceToDynamic(instr, ir_emitter_context_);
+  return gpu::EmitSliceToDynamic(instr, thunk_emitter_context_);
 }
 
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitConvolution(
@@ -755,10 +755,10 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitConvolution(
       auto thunk,
       ConvolutionThunk::Create(
           Thunk::ThunkInfo::WithProfileAnnotation(
-              instr, ir_emitter_context_->GetNextThunkId()),
+              instr, thunk_emitter_context_->GetNextThunkId()),
           std::move(descriptor), std::move(operand_slices),
           std::move(result_slices), scratch_slice,
-          ir_emitter_context_->gpu_topology().num_devices_per_host()));
+          thunk_emitter_context_->gpu_topology().num_devices_per_host()));
   return ThunkSequence::Of(std::move(thunk));
 }
 
@@ -819,7 +819,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtMatmul(
 
   ABSL_ASSIGN_OR_RETURN(
       auto gemm_config,
-      GemmConfig::For(instr, ir_emitter_context_->gpu_compute_capability()));
+      GemmConfig::For(instr, thunk_emitter_context_->gpu_compute_capability()));
 
   // Use the first algorithm by default (i.e. fastest according to
   // heuristics).
@@ -837,7 +837,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtMatmul(
   ABSL_ASSIGN_OR_RETURN(se::gpu::BlasLt::Epilogue blas_lt_epilogue,
                         gpublas_lt::AsBlasLtEpilogue(epilogue));
   Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, ir_emitter_context_->GetNextThunkId());
+      instr, thunk_emitter_context_->GetNextThunkId());
 
   ABSL_ASSIGN_OR_RETURN(std::string canonical_hlo, CanonicalGemmHlo(instr));
   return ThunkSequence::Of<CublasLtMatmulThunk>(
@@ -847,7 +847,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtMatmul(
       /*b_scale=*/std::nullopt, /*c_scale=*/std::nullopt,
       /*d_scale=*/std::nullopt, /*d_amax=*/std::nullopt, workspace_buffer,
       std::move(blas_lt_algorithm),
-      ir_emitter_context_->debug_options()
+      thunk_emitter_context_->debug_options()
           .xla_gpu_require_exact_blas_lt_algorithm());
 }
 
@@ -888,8 +888,8 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtMatmulF8(
       ShapedSlice b_scale,
       GetShapedSliceForHlo(instr->operand(a_scale_index + 1)));
 
-  bool is_cuda = ir_emitter_context_->gpu_compute_capability().IsCuda();
-  bool is_rocm = ir_emitter_context_->gpu_compute_capability().IsRocm();
+  bool is_cuda = thunk_emitter_context_->gpu_compute_capability().IsCuda();
+  bool is_rocm = thunk_emitter_context_->gpu_compute_capability().IsRocm();
   bool is_fp8 = instr->shape().tuple_shapes(0).element_type() == F8E4M3FN ||
                 instr->shape().tuple_shapes(0).element_type() == F8E5M2;
   // cublasLT requires c_scale/d_scale to be null when C/D is not
@@ -923,7 +923,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtMatmulF8(
 
   ABSL_ASSIGN_OR_RETURN(
       auto gemm_config,
-      GemmConfig::For(instr, ir_emitter_context_->gpu_compute_capability()));
+      GemmConfig::For(instr, thunk_emitter_context_->gpu_compute_capability()));
 
   // Use the first algorithm by default (i.e. fastest according to
   // heuristics).
@@ -951,7 +951,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtMatmulF8(
   ABSL_ASSIGN_OR_RETURN(se::gpu::BlasLt::Epilogue blas_lt_epilogue,
                         gpublas_lt::AsBlasLtEpilogue(epilogue));
   Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, ir_emitter_context_->GetNextThunkId());
+      instr, thunk_emitter_context_->GetNextThunkId());
   ABSL_ASSIGN_OR_RETURN(std::string canonical_hlo, CanonicalGemmHlo(instr));
   return ThunkSequence::Of<CublasLtMatmulThunk>(
       std::move(info), std::move(canonical_hlo), std::move(gemm_config),
@@ -959,7 +959,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtMatmulF8(
       /*group_sizes=*/std::nullopt, bias, /*aux=*/std::nullopt, a_scale,
       b_scale, /*c_scale=*/std::nullopt, d_scale, d_amax, workspace_buffer,
       std::move(blas_lt_algorithm),
-      ir_emitter_context_->debug_options()
+      thunk_emitter_context_->debug_options()
           .xla_gpu_require_exact_blas_lt_algorithm());
 }
 
@@ -1015,7 +1015,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtGroupedMatmul(
   ABSL_ASSIGN_OR_RETURN(
       auto gemm_config,
       GroupedGemmConfig::For(static_cast<const HloInstruction*>(instr),
-                             ir_emitter_context_->gpu_compute_capability()));
+                             thunk_emitter_context_->gpu_compute_capability()));
 
   // Use the first algorithm by default (i.e. fastest according to
   // heuristics).
@@ -1035,7 +1035,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtGroupedMatmul(
                         gpublas_lt::AsBlasLtEpilogue(epilogue));
 
   Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, ir_emitter_context_->GetNextThunkId());
+      instr, thunk_emitter_context_->GetNextThunkId());
   ABSL_ASSIGN_OR_RETURN(std::string canonical_hlo, CanonicalGemmHlo(instr));
 
   return ThunkSequence::Of<CublasLtMatmulThunk>(
@@ -1045,7 +1045,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtGroupedMatmul(
       /*a_scale=*/std::nullopt, /*b_scale=*/std::nullopt,
       /*c_scale=*/std::nullopt, /*d_scale=*/std::nullopt,
       /*d_amax=*/std::nullopt, workspace_buffer, std::move(blas_lt_algorithm),
-      ir_emitter_context_->debug_options()
+      thunk_emitter_context_->debug_options()
           .xla_gpu_require_exact_blas_lt_algorithm());
 }
 
@@ -1074,7 +1074,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtMatmulMx(
 
   ABSL_ASSIGN_OR_RETURN(
       auto gemm_config,
-      GemmConfig::For(instr, ir_emitter_context_->gpu_compute_capability()));
+      GemmConfig::For(instr, thunk_emitter_context_->gpu_compute_capability()));
 
   int64_t algorithm =
       config.algorithm_case() == GemmBackendConfig::kSelectedAlgorithm
@@ -1099,7 +1099,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtMatmulMx(
   ABSL_ASSIGN_OR_RETURN(se::gpu::BlasLt::Epilogue blas_lt_epilogue,
                         gpublas_lt::AsBlasLtEpilogue(epilogue));
   Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, ir_emitter_context_->GetNextThunkId());
+      instr, thunk_emitter_context_->GetNextThunkId());
   ABSL_ASSIGN_OR_RETURN(std::string canonical_hlo, CanonicalGemmHlo(instr));
   return ThunkSequence::Of<CublasLtMatmulThunk>(
       std::move(info), std::move(canonical_hlo), std::move(gemm_config),
@@ -1108,7 +1108,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtMatmulMx(
       /*bias=*/std::nullopt, /*aux=*/std::nullopt, a_scale, b_scale,
       /*c_scale=*/std::nullopt, /*d_scale=*/std::nullopt,
       /*d_amax=*/std::nullopt, workspace_buffer, std::move(blas_lt_algorithm),
-      ir_emitter_context_->debug_options()
+      thunk_emitter_context_->debug_options()
           .xla_gpu_require_exact_blas_lt_algorithm());
 }
 
@@ -1133,11 +1133,11 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitConvolutionReorder(
     ABSL_ASSIGN_OR_RETURN(filter_output, GetShapedSliceForHlo(instr));
   }
 
-  ABSL_ASSIGN_OR_RETURN(auto thunk,
-                        ConvolutionReorderThunk::Create(
-                            Thunk::ThunkInfo::WithProfileAnnotation(
-                                instr, ir_emitter_context_->GetNextThunkId()),
-                            filter_input, filter_output, biases));
+  ABSL_ASSIGN_OR_RETURN(
+      auto thunk, ConvolutionReorderThunk::Create(
+                      Thunk::ThunkInfo::WithProfileAnnotation(
+                          instr, thunk_emitter_context_->GetNextThunkId()),
+                      filter_input, filter_output, biases));
   return ThunkSequence::Of(std::move(thunk));
 }
 
@@ -1215,11 +1215,11 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitNorm(
       std::unique_ptr<NormThunk> thunk,
       NormThunk::Create(
           Thunk::ThunkInfo::WithProfileAnnotation(
-              instr, ir_emitter_context_->GetNextThunkId()),
+              instr, thunk_emitter_context_->GetNextThunkId()),
           std::move(descriptor), x_slice, scale_slice, y_or_dx_slice,
           bias_slice, expectation_slice, norm_factor_slice, dy_slice,
           dscale_slice, dbias_slice, scratch_slice.slice,
-          ir_emitter_context_->gpu_topology().num_devices_per_host()));
+          thunk_emitter_context_->gpu_topology().num_devices_per_host()));
   return ThunkSequence::Of(std::move(thunk));
 }
 
@@ -1227,7 +1227,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCuDnn(
     const HloCustomCallInstruction* instr) {
   ABSL_ASSIGN_OR_RETURN(auto kernel_arguments,
                         emitters::KernelArguments::Create(
-                            ir_emitter_context_->buffer_assignment(),
+                            thunk_emitter_context_->buffer_assignment(),
                             GetDefaultBufferAlignment(), instr));
   ABSL_ASSIGN_OR_RETURN(const std::string fingerprint,
                         FingerprintWithBackendConfig<GpuBackendConfig>(*instr));
@@ -1241,17 +1241,17 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCuDnn(
   return ThunkSequence::Of<CuDnnThunk>(
       fingerprint,
       Thunk::ThunkInfo::WithProfileAnnotation(
-          instr, ir_emitter_context_->GetNextThunkId()),
+          instr, thunk_emitter_context_->GetNextThunkId()),
       kernel_arguments.GetArgumentShapedSlices(),
       kernel_arguments.GetArgumentOutputFlags(),
       /*should_memzero=*/IsCustomCallTofMHA(*instr), dropout_seed,
-      GetCudnnGraphTargetDevice(ir_emitter_context_->gpu_device_info()));
+      GetCudnnGraphTargetDevice(thunk_emitter_context_->gpu_device_info()));
 }
 
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitPtxCustomCall(
     const HloCustomCallInstruction* instr) {
-  ABSL_ASSIGN_OR_RETURN(auto thunk,
-                        EmitPtxCustomKernelThunk(instr, ir_emitter_context_));
+  ABSL_ASSIGN_OR_RETURN(
+      auto thunk, EmitPtxCustomKernelThunk(instr, thunk_emitter_context_));
   return ThunkSequence::Of(std::move(thunk));
 }
 
@@ -1277,7 +1277,8 @@ absl::StatusOr<BufferAllocation::Slice> ThunkEmitter::GetAllocationSlice(
     return *slice;
   }
 
-  return ir_emitter_context_->buffer_assignment().GetUniqueSlice(instr, index);
+  return thunk_emitter_context_->buffer_assignment().GetUniqueSlice(instr,
+                                                                    index);
 }
 
 absl::StatusOr<ShapedSlice> ThunkEmitter::GetShapedSliceForHlo(
@@ -1291,8 +1292,8 @@ absl::StatusOr<ShapedSlice> ThunkEmitter::GetShapedSliceForHlo(
                         GetAllocationSlice(instr, index));
   ABSL_ASSIGN_OR_RETURN(
       Shape shape,
-      ir_emitter_context_->buffer_assignment().GetShapeForUniqueSlice(instr,
-                                                                      index));
+      thunk_emitter_context_->buffer_assignment().GetShapeForUniqueSlice(
+          instr, index));
   return ShapedSlice{slice, shape};
 }
 
@@ -1304,21 +1305,21 @@ class NativeCustomCallEmitterContextImpl
       : emitter_(*emitter), instr_(*instr) {}
 
   const GpuTopology& GetTargetTopology() const override {
-    return emitter_.ir_emitter_context_->gpu_topology();
+    return emitter_.thunk_emitter_context_->gpu_topology();
   }
 
   const stream_executor::DeviceDescription& GetDeviceDescription()
       const override {
-    return emitter_.ir_emitter_context_->gpu_device_info();
+    return emitter_.thunk_emitter_context_->gpu_device_info();
   }
 
   const DebugOptions& GetDebugOptions() const override {
-    return emitter_.ir_emitter_context_->debug_options();
+    return emitter_.thunk_emitter_context_->debug_options();
   }
 
   Thunk::ThunkInfo GenerateThunkInfo() const override {
     return Thunk::ThunkInfo::WithProfileAnnotation(
-        &instr_, emitter_.ir_emitter_context_->GetNextThunkId());
+        &instr_, emitter_.thunk_emitter_context_->GetNextThunkId());
   }
 
   absl::StatusOr<BufferAllocation::Slice> GetResultAllocationSlice(
@@ -1361,7 +1362,7 @@ class NativeCustomCallEmitterContextImpl
 
   absl::StatusOr<xla::ffi::Attributes> GetFfiAttributes() const override {
     return FfiAttributesFromBackendConfig(
-        instr_, *emitter_.ir_emitter_context_->mlir_context());
+        instr_, *emitter_.thunk_emitter_context_->mlir_context());
   }
 
  private:
@@ -1444,7 +1445,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitGenericCustomCall(
     // CustomCallThunk; legacy custom calls and custom kernels are unaffected.
     // XLA-internal FFI targets are always permitted.
     const auto& custom_call_allowlist =
-        ir_emitter_context_->debug_options()
+        thunk_emitter_context_->debug_options()
             .xla_gpu_hlo_custom_call_allowlist();
     if (!custom_call_allowlist.empty() &&
         !IsInternalAotAllowlistedCustomCall(call_target_name) &&
@@ -1461,7 +1462,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitGenericCustomCall(
             : instr->raw_backend_config_string();
     if (!backend_config_str.empty()) {
       mlir::Attribute attr = mlir::parseAttribute(
-          backend_config_str, ir_emitter_context_->mlir_context());
+          backend_config_str, thunk_emitter_context_->mlir_context());
       auto dict = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(attr);
       if (dict == nullptr) {
         return absl::InternalError(
@@ -1472,19 +1473,19 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitGenericCustomCall(
       ABSL_ASSIGN_OR_RETURN(attributes, xla::ffi::BuildAttributesMap(dict));
     }
     const bool enable_pdl =
-        IsPdlEnabled(ir_emitter_context_->debug_options(),
-                     ir_emitter_context_->gpu_compute_capability());
+        IsPdlEnabled(thunk_emitter_context_->debug_options(),
+                     thunk_emitter_context_->gpu_compute_capability());
     auto released_lock_keeper = llvm_options_lock_->TemporarilyReleaseLock();
     return CustomCallThunk::Create(
         Thunk::ThunkInfo::WithProfileAnnotation(
-            instr, ir_emitter_context_->GetNextThunkId()),
+            instr, thunk_emitter_context_->GetNextThunkId()),
         call_target_name, std::move(operands), std::move(results),
         std::move(attributes),
         called_computations.empty() ? nullptr : called_computations[0],
-        ir_emitter_context_->platform_name(),
-        ir_emitter_context_->gpu_compute_capability(),
+        thunk_emitter_context_->platform_name(),
+        thunk_emitter_context_->gpu_compute_capability(),
         /*execution_state=*/nullptr,
-        ir_emitter_context_->cpu_target_machine_options(), enable_pdl);
+        thunk_emitter_context_->cpu_target_machine_options(), enable_pdl);
   };
 
   auto legacy_thunk = [&]() -> absl::StatusOr<std::unique_ptr<Thunk>> {
@@ -1494,10 +1495,10 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitGenericCustomCall(
             : instr->raw_backend_config_string();
     return LegacyCustomCallThunk::Create(
         Thunk::ThunkInfo::WithProfileAnnotation(
-            instr, ir_emitter_context_->GetNextThunkId()),
+            instr, thunk_emitter_context_->GetNextThunkId()),
         call_target_name, std::move(operands), std::move(results),
         std::move(opaque), instr->api_version(),
-        ir_emitter_context_->platform_name());
+        thunk_emitter_context_->platform_name());
   };
 
   absl::StatusOr<std::unique_ptr<Thunk>> custom_call_thunk =
@@ -1507,7 +1508,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitGenericCustomCall(
   if (custom_call_thunk.ok()) {
     thunks.push_back(std::move(custom_call_thunk.value()));
   }
-  if (ir_emitter_context_->debug_options().xla_gpu_mock_custom_calls()) {
+  if (thunk_emitter_context_->debug_options().xla_gpu_mock_custom_calls()) {
     // xla_gpu_mock_custom_calls=true means we won't emit thunks for all custom
     // call targets that couldn't be found.
     return thunks;
@@ -1526,13 +1527,13 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitFft(
                         GetAllocationSlice(instr));
   return ThunkSequence::Of<FftThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          instr, ir_emitter_context_->GetNextThunkId()),
+          instr, thunk_emitter_context_->GetNextThunkId()),
       instr->fft_type(), instr->fft_length(),
       /*input_buffer=*/arg_slice,
       /*output_buffer=*/dest_slice,
       /*input_shape=*/instr->operand(0)->shape(),
       /*output_shape=*/instr->shape(),
-      ir_emitter_context_->gpu_topology().num_devices_per_host());
+      thunk_emitter_context_->gpu_topology().num_devices_per_host());
 }
 
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitTriangularSolveCustomCall(
@@ -1576,7 +1577,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitTriangularSolveCustomCall(
   if (b_slice.slice != result_slice.slice) {
     thunks.Emplace<DeviceToDeviceCopyThunk>(
         Thunk::ThunkInfo::WithProfileAnnotation(
-            instr, ir_emitter_context_->GetNextThunkId()),
+            instr, thunk_emitter_context_->GetNextThunkId()),
         /*source_buffer=*/b_slice,
         /*destination_buffer=*/result_slice,
         /*mem_size=*/ShapeUtil::ByteSizeOf(b_slice.shape));
@@ -1584,7 +1585,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitTriangularSolveCustomCall(
 
   thunks.Emplace<TriangularSolveThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          instr, ir_emitter_context_->GetNextThunkId()),
+          instr, thunk_emitter_context_->GetNextThunkId()),
       backend_config, a_slice, result_slice, temp_slice);
 
   // Elide the sequential thunk if there's no copy.
@@ -1592,7 +1593,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitTriangularSolveCustomCall(
     return thunks;
   }
   auto info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, ir_emitter_context_->GetNextThunkId());
+      instr, thunk_emitter_context_->GetNextThunkId());
   // Don't repeat the annotation from inside thunks
   info.profile_annotation = {};
   return ThunkSequence::Of<SequentialThunk>(info, std::move(thunks));
@@ -1628,7 +1629,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitTopKCustomCall(
                 1, data_shape.dimensions(0), top_elements_shape.dimensions(0)};
 
   auto dtype = data_shape.element_type();
-  bool is_cuda = ir_emitter_context_->gpu_compute_capability().IsCuda();
+  bool is_cuda = thunk_emitter_context_->gpu_compute_capability().IsCuda();
 
   // Enable RAFT if TopK is_stable = false.
   bool use_raft = !hlo_instruction_utils::IsTopKStable(instr);
@@ -1659,11 +1660,11 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitTopKCustomCall(
   // Prepare kernel arguments.
   ABSL_ASSIGN_OR_RETURN(auto kernel_arguments,
                         emitters::KernelArguments::Create(
-                            ir_emitter_context_->buffer_assignment(),
+                            thunk_emitter_context_->buffer_assignment(),
                             GetDefaultBufferAlignment(), instr));
 
   auto wavefront_size =
-      ir_emitter_context_->gpu_device_info().threads_per_warp();
+      thunk_emitter_context_->gpu_device_info().threads_per_warp();
 
   TF_RET_CHECK(k <= 16) << "CustomCall TopK requires k <= 16";
   ComparisonOrder comparison_order = hlo_instruction_utils::GetTopKOrder(instr);
@@ -1680,16 +1681,16 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitTopKCustomCall(
                                   platform_name(), wavefront_size, order));
 
   Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, ir_emitter_context_->GetNextThunkId());
+      instr, thunk_emitter_context_->GetNextThunkId());
   return ThunkSequence::Of<CustomKernelThunk>(
       std::move(info), std::move(kernel), kernel_arguments,
-      ir_emitter_context_->gpu_topology().num_devices_per_process());
+      thunk_emitter_context_->gpu_topology().num_devices_per_process());
 }
 
 Future<ThunkSequence> ThunkEmitter::EmitTritonCustomCall(
     const HloCustomCallInstruction* instr) {
   BorrowedMlirContext borrowed_context =
-      ir_emitter_context_->BorrowMlirContext();
+      thunk_emitter_context_->BorrowMlirContext();
   LoadMlirDialectsForTriton(**borrowed_context);
   TritonCall call = TritonCall::Parse(instr->raw_backend_config_string(),
                                       borrowed_context->get());
@@ -1697,7 +1698,7 @@ Future<ThunkSequence> ThunkEmitter::EmitTritonCustomCall(
 
   ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments kernel_arguments,
                         emitters::KernelArguments::Create(
-                            ir_emitter_context_->buffer_assignment(),
+                            thunk_emitter_context_->buffer_assignment(),
                             GetDefaultBufferAlignment(), instr));
   std::string fingerprint = absl::StrCat(
       "(", emitters::GetArgumentFingerprint(kernel_arguments.args()), ")",
@@ -1709,7 +1710,7 @@ Future<ThunkSequence> ThunkEmitter::EmitTritonCustomCall(
        call =
            std::move(call)]() mutable -> xla::Future<KernelReuseCache::Entry> {
     std::string kernel_name =
-        ir_emitter_context_->GetSanitizedUniqueName(call.name);
+        thunk_emitter_context_->GetSanitizedUniqueName(call.name);
 
     ABSL_ASSIGN_OR_RETURN(
         TritonKernelSource triton_source,
@@ -1726,19 +1727,19 @@ Future<ThunkSequence> ThunkEmitter::EmitTritonCustomCall(
     block_level_parameters.is_tma_allowed = call.is_tma_allowed;
     block_level_parameters.waves_per_eu = call.waves_per_eu;
 
-    return ir_emitter_context_->kernel_compiler()
+    return thunk_emitter_context_->kernel_compiler()
         ->CompileTritonToLlvm(
-            kernel_name, *hlo_module, ir_emitter_context_->gpu_device_info(),
-            block_level_parameters, ir_emitter_context_->target_triple(),
-            ir_emitter_context_->data_layout(), std::move(triton_source),
+            kernel_name, *hlo_module, thunk_emitter_context_->gpu_device_info(),
+            block_level_parameters, thunk_emitter_context_->target_triple(),
+            thunk_emitter_context_->data_layout(), std::move(triton_source),
             std::move(borrowed_context), /*is_xla_fusion=*/false)
         .Map([kernel_name,
-              kernel_impl_name = ir_emitter_context_->GetSanitizedUniqueName(
+              kernel_impl_name = thunk_emitter_context_->GetSanitizedUniqueName(
                   kernel_name + "_impl"),
               instr, call = std::move(call), kernel_arguments,
-              kernel_compiler = ir_emitter_context_->kernel_compiler(),
-              buffer_assignment = &ir_emitter_context_->buffer_assignment(),
-              &gpu_device_info = ir_emitter_context_->gpu_device_info(),
+              kernel_compiler = thunk_emitter_context_->kernel_compiler(),
+              buffer_assignment = &thunk_emitter_context_->buffer_assignment(),
+              &gpu_device_info = thunk_emitter_context_->gpu_device_info(),
               fingerprint](TritonWrapperResult result) mutable
                  -> xla::Future<KernelReuseCache::Entry> {
           auto local_module =
@@ -1781,16 +1782,16 @@ Future<ThunkSequence> ThunkEmitter::EmitTritonCustomCall(
   };
 
   auto [status_or_entry, was_cached] =
-      ir_emitter_context_->kernel_cache().GetWithStatus(
+      thunk_emitter_context_->kernel_cache().GetWithStatus(
           fingerprint, kernel_arguments, generate);
 
   Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, ir_emitter_context_->GetNextThunkId());
+      instr, thunk_emitter_context_->GetNextThunkId());
   return status_or_entry.Map(
       [info = std::move(info),
        call_zeroed_outputs = std::move(call_zeroed_outputs),
        devices_in_process =
-           ir_emitter_context_->gpu_topology().num_devices_per_process()](
+           thunk_emitter_context_->gpu_topology().num_devices_per_process()](
           const KernelReuseCache::Kernel& entry) mutable
           -> absl::StatusOr<ThunkSequence> {
         ABSL_ASSIGN_OR_RETURN(
@@ -1832,7 +1833,7 @@ Future<ThunkSequence> ThunkEmitter::EmitDynamicSliceCopyFusion(
 
   ThunkSequence embedded_thunks = ThunkSequence::Of<DeviceToDeviceCopyThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          instr, ir_emitter_context_->GetNextThunkId()),
+          instr, thunk_emitter_context_->GetNextThunkId()),
       ShapedSlice{src_slice, copy_shape},
       ShapedSlice{dst_slice, copy.results[0].update_shape}, byte_size);
 
@@ -1856,9 +1857,9 @@ Future<ThunkSequence> ThunkEmitter::EmitDynamicSliceCopyFusion(
       copy.results, parameter_buffers, result_buffers));
 
   Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, ir_emitter_context_->GetNextThunkId());
+      instr, thunk_emitter_context_->GetNextThunkId());
   bool verify_offsets =
-      ir_emitter_context_->debug_options()
+      thunk_emitter_context_->debug_options()
           .xla_gpu_experimental_dynamic_slice_fusion_verify_offsets();
 
   return ThunkSequence::Of<DynamicSliceFusionV2Thunk>(
@@ -1889,7 +1890,7 @@ Future<ThunkSequence> ThunkEmitter::EmitStaticSliceCopyFusion(
 
   return ThunkSequence::Of<DeviceToDeviceCopyThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          instr, ir_emitter_context_->GetNextThunkId()),
+          instr, thunk_emitter_context_->GetNextThunkId()),
       ShapedSlice{src_slice, copy.slice_shape},
       ShapedSlice{dst_slice, instr->shape()}, byte_size);
 }
@@ -1902,7 +1903,8 @@ Future<ThunkSequence> ThunkEmitter::EmitFusion(
     return EmitStaticSliceCopyFusion(instr, *static_copy);
   }
 
-  if (SupportsDynamicSliceCopyThunks(ir_emitter_context_->gpu_device_info())) {
+  if (SupportsDynamicSliceCopyThunks(
+          thunk_emitter_context_->gpu_device_info())) {
     ABSL_ASSIGN_OR_RETURN(std::optional<DynamicSliceCopyFusion> dynamic_copy,
                           AnalyzeDynamicSliceCopyFusion(instr));
     if (dynamic_copy.has_value()) {
@@ -1912,7 +1914,7 @@ Future<ThunkSequence> ThunkEmitter::EmitFusion(
 
   analysis_garbage_collector_.push_back(
       std::make_unique<HloFusionAnalysis>(HloFusionAnalysis::Create(
-          *instr, ir_emitter_context_->gpu_device_info())));
+          *instr, thunk_emitter_context_->gpu_device_info())));
   const HloFusionAnalysis& fusion_analysis =
       *analysis_garbage_collector_.back();
 
@@ -1926,10 +1928,10 @@ Future<ThunkSequence> ThunkEmitter::EmitFusion(
     }
   }
 
-  std::unique_ptr<FusionInterface> emitter = GetFusionEmitter(
-      HloFusionInfo(fusion_analysis, instr,
-                    &ir_emitter_context_->buffer_assignment(), *call_graph_));
-  return emitter->Emit(*ir_emitter_context_, *instr);
+  std::unique_ptr<FusionInterface> emitter = GetFusionEmitter(HloFusionInfo(
+      fusion_analysis, instr, &thunk_emitter_context_->buffer_assignment(),
+      *call_graph_));
+  return emitter->Emit(*thunk_emitter_context_, *instr);
 }
 
 Future<ThunkSequence> ThunkEmitter::EmitDynamicSliceFusionV2(
@@ -2029,7 +2031,7 @@ Future<ThunkSequence> ThunkEmitter::EmitDynamicSliceFusionV2(
           result_buffers[results[leaf_idx].result_number]) {
         copy_thunks.Emplace<DeviceToDeviceCopyThunk>(
             Thunk::ThunkInfo::WithProfileAnnotation(
-                instr, ir_emitter_context_->GetNextThunkId()),
+                instr, thunk_emitter_context_->GetNextThunkId()),
             /*source_buffer=*/
             ShapedSlice{src_slice, hero->operand(op_idx)->shape()},
             /*destination_buffer=*/
@@ -2052,9 +2054,9 @@ Future<ThunkSequence> ThunkEmitter::EmitDynamicSliceFusionV2(
   auto overrides_cleanup = InstallAllocationOverrides(std::move(overrides));
 
   Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, ir_emitter_context_->GetNextThunkId());
+      instr, thunk_emitter_context_->GetNextThunkId());
   bool verify_offsets =
-      ir_emitter_context_->debug_options()
+      thunk_emitter_context_->debug_options()
           .xla_gpu_experimental_dynamic_slice_fusion_verify_offsets();
 
   return EmitHloInstruction(hero).Map(
@@ -2089,7 +2091,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCopy(
                         GetAllocationSlice(instr));
   return ThunkSequence::Of<DeviceToDeviceCopyThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          instr, ir_emitter_context_->GetNextThunkId()),
+          instr, thunk_emitter_context_->GetNextThunkId()),
       /*source_buffer=*/ShapedSlice{src_buffer, instr->operand(0)->shape()},
       /*destination_buffer=*/ShapedSlice{dst_buffer, instr->shape()},
       /*mem_size=*/src_buffer.size());
@@ -2097,7 +2099,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCopy(
 
 absl::Status ThunkEmitter::AssertNonDeterminismIsOkay(
     const std::string& op_name) {
-  if (RequireDeterminism(ir_emitter_context_->hlo_module().config())) {
+  if (RequireDeterminism(thunk_emitter_context_->hlo_module().config())) {
     return Unimplemented(
         "HLO instruction %s does not have a deterministic "
         "implementation, "
@@ -2123,13 +2125,13 @@ Future<ThunkSequence> ThunkEmitter::EmitWhile(const HloInstruction* instr) {
   ABSL_ASSIGN_OR_RETURN(BufferAllocation::Slice pred,
                         GetAllocationSlice(condition->root_instruction(), {}));
   Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, ir_emitter_context_->GetNextThunkId());
+      instr, thunk_emitter_context_->GetNextThunkId());
 
   return std::move(tsl::JoinFutures(EmitHloComputation(condition),
                                     EmitHloComputation(body)))
       .Map([info = std::move(info), pred = pred, trip_count = trip_count,
             devices_per_host =
-                ir_emitter_context_->gpu_topology().num_devices_per_host()](
+                thunk_emitter_context_->gpu_topology().num_devices_per_host()](
                std::tuple<ThunkSequence, ThunkSequence> tuple) mutable {
         auto [cond_thunks, body_thunks] = std::move(tuple);
         return ThunkSequence::Of<WhileThunk>(
@@ -2147,7 +2149,7 @@ Future<ThunkSequence> ThunkEmitter::EmitCall(const HloInstruction* instr) {
 
 Future<ThunkSequence> ThunkEmitter::EmitRngGetAndUpdateState(
     const HloRngGetAndUpdateStateInstruction* instr) {
-  return gpu::EmitRngGetAndUpdateState(instr, ir_emitter_context_);
+  return gpu::EmitRngGetAndUpdateState(instr, thunk_emitter_context_);
 }
 
 Future<ThunkSequence> ThunkEmitter::EmitSort(const HloSortInstruction* sort) {
@@ -2186,7 +2188,7 @@ Future<ThunkSequence> ThunkEmitter::EmitSort(const HloSortInstruction* sort) {
       VLOG(2) << op_name << " requires initial D2D copy for operand " << i;
       thunks.Emplace<DeviceToDeviceCopyThunk>(
           Thunk::ThunkInfo::WithProfileAnnotation(
-              sort, ir_emitter_context_->GetNextThunkId()),
+              sort, thunk_emitter_context_->GetNextThunkId()),
           /*source_buffer=*/
           ShapedSlice{source_address, sort->operand(i)->shape()},
           /*destination_buffer=*/
@@ -2195,7 +2197,7 @@ Future<ThunkSequence> ThunkEmitter::EmitSort(const HloSortInstruction* sort) {
     }
   }
 
-  return EmitBitonicSort(sort, ir_emitter_context_)
+  return EmitBitonicSort(sort, thunk_emitter_context_)
       .Map([thunks = std::move(thunks)](ThunkSequence sort_thunks) mutable {
         AppendThunkSequence(thunks, sort_thunks);
         return std::move(thunks);
@@ -2209,7 +2211,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitReplicaOrPartitionId(
                         GetAllocationSlice(instr, {}));
   return ThunkSequence::Of<ThunkType>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          instr, ir_emitter_context_->GetNextThunkId()),
+          instr, thunk_emitter_context_->GetNextThunkId()),
       result_slice);
 }
 
@@ -2219,7 +2221,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitRngSeed(
                         GetAllocationSlice(instr, {}));
   return ThunkSequence::Of<RngSeedThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          instr, ir_emitter_context_->GetNextThunkId()),
+          instr, thunk_emitter_context_->GetNextThunkId()),
       result_slice);
 }
 
@@ -2271,7 +2273,7 @@ Future<ThunkSequence> ThunkEmitter::EmitCollective(
           Cast<HloCollectiveBroadcastInstruction>(collective), std::nullopt);
 
     case HloOpcode::kCollectiveReduce: {
-      if (!ir_emitter_context_->debug_options()
+      if (!thunk_emitter_context_->debug_options()
                .xla_gpu_experimental_emit_collective_reduce()) {
         return Internal(
             "Unsupported collective instruction: %s. Set "
@@ -2296,7 +2298,7 @@ Future<ThunkSequence> ThunkEmitter::EmitCollective(
 Future<ThunkSequence> ThunkEmitter::EmitCollectiveGroup(
     const HloInstruction* instr) {
   Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, ir_emitter_context_->GetNextThunkId());
+      instr, thunk_emitter_context_->GetNextThunkId());
   return EmitHloComputation(instr->async_wrapped_computation())
       .Map([info = std::move(info)](ThunkSequence thunks) mutable {
         return ThunkSequence::Of<CollectiveGroupThunk>(
@@ -2308,7 +2310,7 @@ template <typename CollectiveThunkType, typename HloInstType>
 Future<ThunkSequence> ThunkEmitter::EmitCollective(
     Thunk::Kind kind, const HloInstType* inst,
     std::optional<bool> use_global_device_ids) {
-  const auto& hlo_config = ir_emitter_context_->hlo_module().config();
+  const auto& hlo_config = thunk_emitter_context_->hlo_module().config();
   int64_t replica_count = hlo_config.replica_count();
   int64_t partition_count = hlo_config.num_partitions();
   int64_t operand_count = inst->operand_count();
@@ -2338,8 +2340,8 @@ Future<ThunkSequence> ThunkEmitter::EmitCollective(
   // we may not generate a CollectiveThunk.
   ABSL_ASSIGN_OR_RETURN(
       std::vector<CollectiveThunk::Buffer> buffers,
-      GetCollectiveBuffers(ir_emitter_context_->buffer_assignment(), inst, kind,
-                           has_dynamic_root));
+      GetCollectiveBuffers(thunk_emitter_context_->buffer_assignment(), inst,
+                           kind, has_dynamic_root));
 
   // A collective permute with no source-target pairs receives no data on any
   // participant, which the collective runtimes implement by zeroing the
@@ -2353,7 +2355,7 @@ Future<ThunkSequence> ThunkEmitter::EmitCollective(
       for (int64_t i = 0; i < buffers.size(); ++i) {
         thunks.Emplace<MemzeroThunk>(
             Thunk::ThunkInfo::WithProfileAnnotation(
-                inst, ir_emitter_context_->GetNextThunkId()),
+                inst, thunk_emitter_context_->GetNextThunkId()),
             ShapedSlice{buffers[i].destination_buffer.slice,
                         inst->operand(i)->shape()});
       }
@@ -2393,7 +2395,7 @@ Future<ThunkSequence> ThunkEmitter::EmitCollective(
   }
 
   auto info = Thunk::ThunkInfo::WithProfileAnnotation(
-      inst, ir_emitter_context_->GetNextThunkId());
+      inst, thunk_emitter_context_->GetNextThunkId());
   Future<ThunkSequence> thunks;
   // For AllGather the strategy is now determined by the annotation written
   // by CollectiveKernelStrategyAnnotator.
@@ -2402,8 +2404,9 @@ Future<ThunkSequence> ThunkEmitter::EmitCollective(
   if constexpr (is_collective_permute) {
     thunks = ThunkSequence::Of<CollectivePermuteThunk>(
         info, inst, replica_count, partition_count, std::move(buffers),
-        ir_emitter_context_->debug_options().xla_gpu_collective_permute_mode(),
-        ir_emitter_context_->debug_options()
+        thunk_emitter_context_->debug_options()
+            .xla_gpu_collective_permute_mode(),
+        thunk_emitter_context_->debug_options()
             .xla_gpu_collective_permute_connected_components());
   } else if constexpr (std::is_same_v<CollectiveThunkType,
                                       CollectiveBroadcastThunk>) {
@@ -2411,8 +2414,8 @@ Future<ThunkSequence> ThunkEmitter::EmitCollective(
     // the trailing root-rank buffer specially at run time.
     thunks = ThunkSequence::Of<CollectiveThunkType>(
         info, inst, /*buffers=*/std::move(buffers),
-        ir_emitter_context_->gpu_topology().num_devices_per_host(),
-        ir_emitter_context_->debug_options().xla_gpu_use_memcpy_local_p2p(),
+        thunk_emitter_context_->gpu_topology().num_devices_per_host(),
+        thunk_emitter_context_->debug_options().xla_gpu_use_memcpy_local_p2p(),
         has_dynamic_root);
   } else if constexpr (std::is_same_v<CollectiveThunkType,
                                       CollectiveReduceThunk>) {
@@ -2420,8 +2423,8 @@ Future<ThunkSequence> ThunkEmitter::EmitCollective(
     // trailing root-rank buffer specially at run time.
     thunks = ThunkSequence::Of<CollectiveThunkType>(
         info, inst, /*buffers=*/std::move(buffers),
-        ir_emitter_context_->gpu_topology().num_devices_per_host(),
-        ir_emitter_context_->debug_options().xla_gpu_use_memcpy_local_p2p(),
+        thunk_emitter_context_->gpu_topology().num_devices_per_host(),
+        thunk_emitter_context_->debug_options().xla_gpu_use_memcpy_local_p2p(),
         has_dynamic_root);
   } else if constexpr (std::is_constructible_v<
                            CollectiveThunkType, Thunk::ThunkInfo,
@@ -2432,8 +2435,8 @@ Future<ThunkSequence> ThunkEmitter::EmitCollective(
   } else {
     thunks = ThunkSequence::Of<CollectiveThunkType>(
         info, inst, /*buffers=*/std::move(buffers),
-        ir_emitter_context_->debug_options().xla_gpu_use_memcpy_local_p2p(),
-        ir_emitter_context_->gpu_topology().num_devices_per_host());
+        thunk_emitter_context_->debug_options().xla_gpu_use_memcpy_local_p2p(),
+        thunk_emitter_context_->gpu_topology().num_devices_per_host());
   }
   return thunks;
 }
@@ -2448,7 +2451,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitDegeneratedCollective(
     const Shape shape = inst->operand(i)->shape();
     thunks.Emplace<DeviceToDeviceCopyThunk>(
         Thunk::ThunkInfo::WithProfileAnnotation(
-            inst, ir_emitter_context_->GetNextThunkId()),
+            inst, thunk_emitter_context_->GetNextThunkId()),
         ShapedSlice{buffers[i].source_buffer.slice, shape},
         ShapedSlice{buffers[i].destination_buffer.slice, shape},
         ShapeUtil::ByteSizeOf(shape));
@@ -2479,7 +2482,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitInfeed(
 
   return ThunkSequence::Of<InfeedThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          instr, ir_emitter_context_->GetNextThunkId()),
+          instr, thunk_emitter_context_->GetNextThunkId()),
       std::move(shaped_slices));
 }
 
@@ -2506,7 +2509,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitOutfeed(
 
   return ThunkSequence::Of<OutfeedThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          instr, ir_emitter_context_->GetNextThunkId()),
+          instr, thunk_emitter_context_->GetNextThunkId()),
       std::move(shaped_slices));
 }
 
@@ -2566,7 +2569,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCopyStart(
 
   // Create the copy thunk with ThunkInfo derived from copy-start.
   Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      copy_start_instr, ir_emitter_context_->GetNextThunkId());
+      copy_start_instr, thunk_emitter_context_->GetNextThunkId());
 
   std::unique_ptr<Thunk> copy_thunk;
   if (!is_dst_host_memory && !is_src_host_memory) {
@@ -2597,7 +2600,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCopyStart(
   }
 
   const ExecutionStreamAssignment& stream_assignment =
-      ir_emitter_context_->execution_stream_assignment();
+      thunk_emitter_context_->execution_stream_assignment();
   auto execution_stream_id =
       stream_assignment.GetExecutionStreamId(copy_start_instr);
 
@@ -2612,9 +2615,9 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCopyStart(
 
   auto start_thunk = std::make_unique<AsyncStartThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          copy_start_instr, ir_emitter_context_->GetNextThunkId()),
+          copy_start_instr, thunk_emitter_context_->GetNextThunkId()),
       *execution_stream_id, std::move(nested_thunks),
-      ir_emitter_context_->gpu_topology().num_devices_per_host());
+      thunk_emitter_context_->gpu_topology().num_devices_per_host());
 
   auto [it, inserted] = hlo_async_executions_.emplace(
       copy_start_instr, start_thunk->async_execution());
@@ -2636,7 +2639,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCopyDone(
   if (it != hlo_async_executions_.end()) {
     return ThunkSequence::Of<AsyncDoneThunk>(
         Thunk::ThunkInfo::WithProfileAnnotation(
-            instr, ir_emitter_context_->GetNextThunkId()),
+            instr, thunk_emitter_context_->GetNextThunkId()),
         it->second);
   }
 
@@ -2651,7 +2654,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitSend(
   const HloInstruction* src = instr->operand(0);
   ABSL_ASSIGN_OR_RETURN(ShapedSlice slice, GetShapedSliceForHlo(src, {}));
 
-  const auto& hlo_config = ir_emitter_context_->hlo_module().config();
+  const auto& hlo_config = thunk_emitter_context_->hlo_module().config();
   const int64_t replica_count = hlo_config.replica_count();
   const int64_t partition_count = hlo_config.num_partitions();
   const int64_t memory_space =
@@ -2667,7 +2670,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitSend(
       /*destination_memory_space=*/memory_space};
   return ThunkSequence::Of<SendThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          instr, ir_emitter_context_->GetNextThunkId()),
+          instr, thunk_emitter_context_->GetNextThunkId()),
       instr, replica_count, partition_count, buffer);
 }
 
@@ -2678,7 +2681,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitRecv(
 
   ABSL_ASSIGN_OR_RETURN(ShapedSlice slice, GetShapedSliceForHlo(instr, {0}));
 
-  const auto& hlo_config = ir_emitter_context_->hlo_module().config();
+  const auto& hlo_config = thunk_emitter_context_->hlo_module().config();
   const int64_t replica_count = hlo_config.replica_count();
   const int64_t partition_count = hlo_config.num_partitions();
   const int64_t memory_space =
@@ -2692,7 +2695,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitRecv(
       /*destination_memory_space=*/memory_space};
   return ThunkSequence::Of<RecvThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          instr, ir_emitter_context_->GetNextThunkId()),
+          instr, thunk_emitter_context_->GetNextThunkId()),
       instr, replica_count, partition_count, buffer);
 }
 
@@ -2722,7 +2725,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitHostSend(
 
   return ThunkSequence::Of<HostSendThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          instr, ir_emitter_context_->GetNextThunkId()),
+          instr, thunk_emitter_context_->GetNextThunkId()),
       slice, *instr->channel_id(), send_recv_events_,
       ConvertFrontendAttributes(instr->frontend_attributes()),
       DeviceConstraint(instr));
@@ -2742,7 +2745,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitHostRecv(
 
   return ThunkSequence::Of<HostRecvThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          instr, ir_emitter_context_->GetNextThunkId()),
+          instr, thunk_emitter_context_->GetNextThunkId()),
       instr->shape().tuple_shapes()[0], slice.slice, *instr->channel_id(),
       send_recv_events_,
       ConvertFrontendAttributes(instr->frontend_attributes()),
@@ -2762,7 +2765,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitHostSendDone(
 
   return ThunkSequence::Of<HostSendDoneThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          done, ir_emitter_context_->GetNextThunkId()),
+          done, thunk_emitter_context_->GetNextThunkId()),
       slice, *host_transfer->channel_id(), send_recv_events_,
       DeviceConstraint(host_transfer));
 }
@@ -2780,7 +2783,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitHostRecvDone(
 
   return ThunkSequence::Of<HostRecvDoneThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          done, ir_emitter_context_->GetNextThunkId()),
+          done, thunk_emitter_context_->GetNextThunkId()),
       slice, *host_transfer->channel_id(), send_recv_events_,
       DeviceConstraint(host_transfer));
 }
@@ -2804,8 +2807,9 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitHostExecuteStart(
   for (HloInstruction* operand : host_execute->operands()) {
     for (auto& indexed : ShapeUtil::GetLeafShapes(operand->shape())) {
       ABSL_ASSIGN_OR_RETURN(
-          auto slice, ir_emitter_context_->buffer_assignment().GetUniqueSlice(
-                          operand, indexed.index));
+          auto slice,
+          thunk_emitter_context_->buffer_assignment().GetUniqueSlice(
+              operand, indexed.index));
       operand_slices.push_back({slice, indexed.shape});
     }
   }
@@ -2813,7 +2817,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitHostExecuteStart(
   absl::InlinedVector<ShapedSlice, 4> result_slices;
   for (auto& indexed : ShapeUtil::GetLeafShapes(host_execute->shape())) {
     ABSL_ASSIGN_OR_RETURN(
-        auto slice, ir_emitter_context_->buffer_assignment().GetUniqueSlice(
+        auto slice, thunk_emitter_context_->buffer_assignment().GetUniqueSlice(
                         host_execute, indexed.index));
     result_slices.push_back({slice, indexed.shape});
   }
@@ -2828,10 +2832,10 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitHostExecuteStart(
       auto thunk,
       HostExecuteStartThunk::Create(
           Thunk::ThunkInfo::WithProfileAnnotation(
-              async_start, ir_emitter_context_->GetNextThunkId()),
+              async_start, thunk_emitter_context_->GetNextThunkId()),
           std::move(host_offloading_executable_proto),
           std::move(operand_slices), std::move(result_slices),
-          ir_emitter_context_->gpu_topology().num_devices_per_host()));
+          thunk_emitter_context_->gpu_topology().num_devices_per_host()));
 
   auto [it, inserted] = GetInstructionToHostExecuteAsyncEvents().emplace(
       host_execute, thunk->async_events());
@@ -2855,14 +2859,14 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitHostExecuteDone(
   absl::InlinedVector<ShapedSlice, 4> result_slices;
   for (auto& indexed : ShapeUtil::GetLeafShapes(host_execute->shape())) {
     ABSL_ASSIGN_OR_RETURN(
-        auto slice, ir_emitter_context_->buffer_assignment().GetUniqueSlice(
+        auto slice, thunk_emitter_context_->buffer_assignment().GetUniqueSlice(
                         host_execute, indexed.index));
     result_slices.push_back({slice, indexed.shape});
   }
 
   return ThunkSequence::Of<HostExecuteDoneThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          async_done, ir_emitter_context_->GetNextThunkId()),
+          async_done, thunk_emitter_context_->GetNextThunkId()),
       it->second, std::move(result_slices));
 }
 
@@ -2886,7 +2890,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitAsyncStart(
     std::shared_ptr<AsyncExecution> execution,
     const HloInstruction* async_start, ThunkSequence thunks) {
   const ExecutionStreamAssignment& streams =
-      ir_emitter_context_->execution_stream_assignment();
+      thunk_emitter_context_->execution_stream_assignment();
   ABSL_ASSIGN_OR_RETURN(ExecutionStreamId stream_id,
                         streams.GetExecutionStreamId(async_start));
 
@@ -2904,24 +2908,24 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitAsyncSendRecvStart(
   const HloInstruction* owner = FindCanonicalSendRecvStartOp(async_start);
 
   const ExecutionStreamAssignment& streams =
-      ir_emitter_context_->execution_stream_assignment();
+      thunk_emitter_context_->execution_stream_assignment();
   ABSL_ASSIGN_OR_RETURN(ExecutionStreamId stream_id,
                         streams.GetExecutionStreamId(owner));
 
   if (auto it = hlo_async_executions_.find(owner);
       it != hlo_async_executions_.end()) {
     Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-        async_start, ir_emitter_context_->GetNextThunkId());
+        async_start, thunk_emitter_context_->GetNextThunkId());
     return ThunkSequence::Of<AsyncStartThunk>(std::move(info), stream_id,
                                               std::move(thunks), it->second);
   }
 
   Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      async_start, ir_emitter_context_->GetNextThunkId());
+      async_start, thunk_emitter_context_->GetNextThunkId());
   auto [it, inserted] = hlo_async_executions_.emplace(
       owner,
       std::make_shared<AsyncExecution>(
-          info, ir_emitter_context_->gpu_topology().num_devices_per_host()));
+          info, thunk_emitter_context_->gpu_topology().num_devices_per_host()));
   if (!inserted) {
     return Internal("Async execution already exists for instruction %s",
                     owner->ToString());
@@ -2938,7 +2942,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitAsyncDone(
       << "could not find async execution for start operation";
   return ThunkSequence::Of<AsyncDoneThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
-          done, ir_emitter_context_->GetNextThunkId()),
+          done, thunk_emitter_context_->GetNextThunkId()),
       it->second);
 }
 
@@ -3146,7 +3150,7 @@ bool IsGpuAllocatorPreallocationEnabled() {
 
 }  // namespace
 
-absl::Status LoadCache(IrEmitterContext& ir_emitter_context,
+absl::Status LoadCache(ThunkEmitterContext& thunk_emitter_context,
                        absl::string_view cache_file_path) {
   tsl::profiler::TraceMe traceme("LoadCache");
   CHECK(!cache_file_path.empty());
@@ -3163,10 +3167,10 @@ absl::Status LoadCache(IrEmitterContext& ir_emitter_context,
     // naming conflicts.
     // NOLINTNEXTLINE
     for (const auto& [name, _] : proto.entries()) {
-      TF_RET_CHECK(ir_emitter_context.GetSanitizedUniqueName(name) == name)
+      TF_RET_CHECK(thunk_emitter_context.GetSanitizedUniqueName(name) == name)
           << "Failed registering " << name << "in NameUniquer.";
     }
-    ABSL_RETURN_IF_ERROR(ir_emitter_context.kernel_cache().Load(proto));
+    ABSL_RETURN_IF_ERROR(thunk_emitter_context.kernel_cache().Load(proto));
   } else {
     VLOG(1) << "Compilation cache file does not exist: " << resolved_path;
   }
@@ -3269,13 +3273,13 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
 
   ABSL_ASSIGN_OR_RETURN(BorrowedMlirContext borrowed_context,
                         mlir_context_pool->GetOrCreate());
-  IrEmitterContext ir_emitter_context(
+  ThunkEmitterContext thunk_emitter_context(
       hlo_module, results.buffer_assignment.get(),
       results.execution_stream_assignment.get(), platform_id->ToName(),
       gpu_topology, borrowed_context->get(), llvm::Triple(target_triple),
       data_layout, compiler, std::move(cpu_target_machine_options),
       mlir_context_pool);
-  ThunkEmitter thunk_emitter(&ir_emitter_context, &llvm_options_lock);
+  ThunkEmitter thunk_emitter(&thunk_emitter_context, &llvm_options_lock);
 
   const DebugOptions& options = hlo_module->config().debug_options();
   ScopedAnnotation annotation(Phase("XlaEmitLlvmIr", hlo_module));
@@ -3283,7 +3287,7 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
 
   if (use_cache) {
     ABSL_RETURN_IF_ERROR(
-        LoadCache(ir_emitter_context, options.xla_gpu_kernel_cache_file()));
+        LoadCache(thunk_emitter_context, options.xla_gpu_kernel_cache_file()));
   }
   XLA_SCOPED_LOGGING_TIMER(absl::StrCat(
       "GpuCompiler::RunBackend - IR emission for ", hlo_module->name()));
@@ -3317,10 +3321,10 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
   uint64_t end_usecs = tsl::Env::Default()->NowMicros();
   RecordHloToLlvmDuration(end_usecs - start_usecs);
 
-  results.constants = std::move(ir_emitter_context.constants());
+  results.constants = std::move(thunk_emitter_context.constants());
   if (use_cache) {
     results.kernel_compilation_cache =
-        ir_emitter_context.kernel_cache().Export();
+        thunk_emitter_context.kernel_cache().Export();
   }
 
   return results;

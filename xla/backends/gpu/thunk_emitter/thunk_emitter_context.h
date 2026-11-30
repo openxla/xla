@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_GPU_IR_EMITTER_CONTEXT_H_
-#define XLA_SERVICE_GPU_IR_EMITTER_CONTEXT_H_
+#ifndef XLA_BACKENDS_GPU_THUNK_EMITTER_THUNK_EMITTER_CONTEXT_H_
+#define XLA_BACKENDS_GPU_THUNK_EMITTER_THUNK_EMITTER_CONTEXT_H_
 
 #include <memory>
 #include <string>
@@ -35,11 +35,11 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/host_execute_thunk.h"
 #include "xla/backends/gpu/runtime/thunk_id.h"
+#include "xla/backends/gpu/thunk_emitter/execution_stream_assignment.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/transforms/call_inliner.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/execution_stream_assignment.h"
 #include "xla/service/gpu/kernel_reuse_cache.h"
 #include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/gpu_topology.h"
@@ -54,20 +54,19 @@ using InstructionToHostExecuteAsyncEvents =
     absl::flat_hash_map<const HloInstruction*,
                         std::shared_ptr<HostExecuteAsyncEvents>>;
 
-// IrEmitterContext encapsulates common (mutable and immutable) data structures
-// used by both IrEmitterNested and IrEmitterUnnested, such as the buffer
-// assignment and the name uniquer.
-class IrEmitterContext {
+// ThunkEmitterContext encapsulates common (mutable and immutable) data
+// structures used during thunk emission, such as the buffer assignment and the
+// name uniquer.
+class ThunkEmitterContext {
  public:
-  IrEmitterContext(const HloModule* hlo_module,
-                   const BufferAssignment* buffer_assignment,
-                   const ExecutionStreamAssignment* execution_stream_assignment,
-                   absl::string_view platform_name,
-                   const GpuTopology& gpu_topology,
-                   mlir::MLIRContext* mlir_context, llvm::Triple target_triple,
-                   std::string data_layout, KernelCompiler* compiler,
-                   xla::cpu::TargetMachineOptions cpu_target_machine_options,
-                   MlirContextPool* pool)
+  ThunkEmitterContext(
+      const HloModule* hlo_module, const BufferAssignment* buffer_assignment,
+      const ExecutionStreamAssignment* execution_stream_assignment,
+      absl::string_view platform_name, const GpuTopology& gpu_topology,
+      mlir::MLIRContext* mlir_context, llvm::Triple target_triple,
+      std::string data_layout, KernelCompiler* compiler,
+      xla::cpu::TargetMachineOptions cpu_target_machine_options,
+      MlirContextPool* pool)
       : hlo_module_(hlo_module),
         buffer_assignment_(buffer_assignment),
         execution_stream_assignment_(execution_stream_assignment),
@@ -85,8 +84,8 @@ class IrEmitterContext {
   }
 
   // Disallow copy and assign.
-  IrEmitterContext(const IrEmitterContext&) = delete;
-  IrEmitterContext& operator=(const IrEmitterContext&) = delete;
+  ThunkEmitterContext(const ThunkEmitterContext&) = delete;
+  ThunkEmitterContext& operator=(const ThunkEmitterContext&) = delete;
 
   // Simple accessors.
   const HloModule& hlo_module() const { return *hlo_module_; }
@@ -191,4 +190,4 @@ class IrEmitterContext {
 
 }  // namespace xla::gpu
 
-#endif  // XLA_SERVICE_GPU_IR_EMITTER_CONTEXT_H_
+#endif  // XLA_BACKENDS_GPU_THUNK_EMITTER_THUNK_EMITTER_CONTEXT_H_

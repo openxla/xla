@@ -177,6 +177,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/backends/gpu/target_config/target_config.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter.h"
 #include "xla/core/host_offloading/hlo_host_device_type_call_wrapper.h"
 #include "xla/core/host_offloading/host_compute_asyncifier.h"
 #include "xla/core/host_offloading/host_offloading_executable.h"
@@ -317,7 +318,6 @@ limitations under the License.
 #include "xla/service/gpu/metrics.h"
 #include "xla/service/gpu/pre_scheduling_copy_insertion_pipeline.h"
 #include "xla/service/gpu/stream_executor_util.h"
-#include "xla/service/gpu/thunk_emitter.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_buffer.h"
@@ -3130,7 +3130,8 @@ HloCostAnalysis::Options CreateHloAnalysisOpts(
 
 HloRematerialization::Options CreateRematOpts(
     const HloModule& module, const se::DeviceDescription& gpu_device_info,
-    HloCostAnalysis& hlo_cost_analysis, int64_t scheduler_mem_limit) {
+    HloCostAnalysis& hlo_cost_analysis, int64_t scheduler_mem_limit,
+    const AliasInfo* alias_info) {
   tsl::profiler::TraceMe traceme("CreateRematOpts");
   bool enable_offloading =
       module.config().debug_options().xla_gpu_enable_host_memory_offloading();
@@ -3157,6 +3158,8 @@ HloRematerialization::Options CreateRematOpts(
       /*block_size_limit=*/1, /*block_rematerialization_factor=*/1,
       /*min_remat_size=*/0, /*compact_shape_function=*/nullptr,
       /*host_memory_offload_config=*/offloading_config);
+  // Runs after copy insertion, so values may share storage.
+  options.alias_info = alias_info;
   return options;
 }
 
@@ -3200,7 +3203,7 @@ absl::Status GpuCompiler::RunPostSchedulingPipelines(
         remat_mem_limit += ShapeSizeBytesFunction()(subshape);
       });
   HloRematerialization::Options remat_opts = CreateRematOpts(
-      *module, gpu_device_info, hlo_cost_analysis, remat_mem_limit);
+      *module, gpu_device_info, hlo_cost_analysis, remat_mem_limit, alias_info);
   {
     HloPassPipeline& pipeline =
         main_pipeline.AddPass<HloPassPipeline>("remat-pipeline");
