@@ -273,6 +273,8 @@ xla_cc_test(
         "//xla/backends/cpu/collectives:cpu_collectives",
         "//xla/service:device_assignment",
         "//xla/service/cpu:cpu_executable_run_options",
+        "//xla/stream_executor:mock_stream",
+        "//xla/stream_executor:mock_stream_executor",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/status",

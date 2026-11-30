@@ -24,6 +24,8 @@ limitations under the License.
 #include "xla/executable_run_options.h"
 #include "xla/service/cpu/cpu_executable_run_options.h"
 #include "xla/service/device_assignment.h"
+#include "xla/stream_executor/mock_stream.h"
+#include "xla/stream_executor/mock_stream_executor.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/test.h"
 
@@ -141,11 +143,32 @@ TEST(ThunkTest, LogicalDeviceIdUsesCurrentPlacement) {
   EXPECT_THAT(params.device_placement.GetCoordinates(),
               IsOkAndHolds(FieldsAre(1, 1, 2, 2)));
 
+  run_options.set_device_assignment(&assignment,
+                                    DeviceAssignment::LogicalID{1, 1});
+  run_options.set_device_ordinal(7);
+  EXPECT_TRUE(run_options.logical_device_id().has_value());
   run_options.set_device_ordinal(4);
   ASSERT_OK_AND_ASSIGN(params,
                        Thunk::CollectiveExecuteParams::Create(&run_options));
   EXPECT_THAT(params.device_placement.GetCoordinates(),
               IsOkAndHolds(FieldsAre(0, 0, 2, 2)));
+}
+
+TEST(ThunkTest, LogicalDeviceIdUsesStreamOrdinal) {
+  stream_executor::MockStreamExecutor executor;
+  stream_executor::MockStream stream;
+  EXPECT_CALL(stream, parent()).WillOnce(::testing::Return(&executor));
+  EXPECT_CALL(executor, device_ordinal()).WillOnce(::testing::Return(7));
+
+  DeviceAssignment assignment(/*replica_count=*/1, /*computation_count=*/1);
+  assignment(0, 0) = 7;
+  ExecutableRunOptions run_options;
+  run_options.set_stream(&stream);
+  run_options.set_device_assignment(&assignment);
+  ASSERT_OK_AND_ASSIGN(auto params,
+                       Thunk::CollectiveExecuteParams::Create(&run_options));
+  EXPECT_THAT(params.device_placement.GetCoordinates(),
+              IsOkAndHolds(FieldsAre(0, 0, 1, 1)));
 }
 
 TEST(ThunkTest, LogicalDeviceIdErrorsDoNotPreventExecutionSetup) {
@@ -161,8 +184,17 @@ TEST(ThunkTest, LogicalDeviceIdErrorsDoNotPreventExecutionSetup) {
   run_options.set_device_assignment(&assignment);
   ASSERT_OK_AND_ASSIGN(params,
                        Thunk::CollectiveExecuteParams::Create(&run_options));
+  auto placement = params.device_placement;
   EXPECT_THAT(params.device_placement.GetCoordinates(),
               StatusIs(absl::StatusCode::kInternal));
+
+  assignment(0, 0) = 7;
+  EXPECT_THAT(placement.GetCoordinates(),
+              StatusIs(absl::StatusCode::kInternal));
+  ASSERT_OK_AND_ASSIGN(params,
+                       Thunk::CollectiveExecuteParams::Create(&run_options));
+  EXPECT_THAT(params.device_placement.GetCoordinates(),
+              IsOkAndHolds(FieldsAre(0, 0, 1, 1)));
 }
 
 }  // namespace

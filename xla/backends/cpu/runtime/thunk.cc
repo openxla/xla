@@ -122,7 +122,7 @@ Thunk::CollectiveExecuteParams::Create(
           ? cpu_run_options->collectives()
           : in_process_collectives;
 
-  GlobalDeviceId device_id(run_options->device_ordinal());
+  GlobalDeviceId device_id(device_ordinal);
   if (!placement && run_options->logical_device_id()) {
     placement = DevicePlacement::ForExecution(run_options->device_assignment(),
                                               device_id,

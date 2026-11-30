@@ -40,6 +40,9 @@ int64_t RunId::ToInt() const { return data_; }
 
 ExecutableRunOptions& ExecutableRunOptions::set_device_ordinal(
     int device_ordinal) {
+  if (device_ordinal != device_ordinal_) {
+    logical_device_id_.reset();
+  }
   device_ordinal_ = device_ordinal;
   return *this;
 }

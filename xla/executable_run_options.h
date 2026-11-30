@@ -196,8 +196,8 @@ class ExecutableRunOptions {
   ExecutableRunOptions& set_execution_profile(ExecutionProfile* profile);
 
   // A loaded executable can supply the current device's resolved coordinates.
-  // If omitted, the runtime resolves them from the assignment for this
-  // execution.
+  // Changing the device ordinal clears these coordinates. Without them, the
+  // runtime resolves the coordinates from the assignment for this execution.
   ExecutableRunOptions& set_device_assignment(
       const DeviceAssignment* device_assignment,
       std::optional<LogicalDeviceId> logical_device_id = std::nullopt);
