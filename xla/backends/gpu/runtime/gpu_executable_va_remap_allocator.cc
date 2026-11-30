@@ -527,10 +527,12 @@ absl::Status GpuExecutableVaRemapAllocator::VaRemapExecutionScope::
         owner_->module_name(), owner_->va_remapped_alloc_indices_.size());
   }
 
-  // SKIP_TEMP allocates temporaries directly at their reservation addresses,
-  // so the owning table already contains the execution addresses. Only I/O
-  // remappings need a separate table to preserve caller-owned addresses.
-  if (!profiled_mode && !owner_->has_io_remappings_) {
+  // SKIP_TEMP remaps only preallocated temporaries, which are allocated
+  // directly at their reservation addresses, so the owning table already holds
+  // the execution addresses. Only SKIP_PROFILED can select input/output
+  // allocations, which need an execution-only table to preserve caller-owned
+  // addresses.
+  if (!profiled_mode) {
     return execute(owning_buffer_allocations,
                    absl::MakeConstSpan(owner_->persistent_alloc_indices()));
   }
@@ -599,7 +601,7 @@ GpuExecutableVaRemapAllocator::GpuExecutableVaRemapAllocator(
         if ((update_mode_ == DebugOptions::SKIP_TEMP ||
              update_mode_ == DebugOptions::SKIP_PROFILED) &&
             allocation.IsPreallocatedTempBuffer()) {
-          AddVaRemappedAllocation(index);
+          va_remapped_alloc_indices_.insert(index);
         } else if (update_mode_ == DebugOptions::SKIP_PROFILED &&
                    !allocation.is_thread_local()) {
           profile_candidate_alloc_indices_.insert(index);
@@ -623,15 +625,9 @@ GpuExecutableVaRemapAllocator::GpuExecutableVaRemapAllocator(
           << this->module_name();
 }
 
-void GpuExecutableVaRemapAllocator::AddVaRemappedAllocation(
-    BufferAllocation::Index index) {
-  va_remapped_alloc_indices_.insert(index);
-  has_io_remappings_ |= allocations()[index]->IsInputOrOutput();
-}
-
 void GpuExecutableVaRemapAllocator::AddVaRemappedAllocationForTesting(
     BufferAllocation::Index index) {
-  AddVaRemappedAllocation(index);
+  va_remapped_alloc_indices_.insert(index);
   AllocationIndexSet persistent(fixed_alloc_indices().begin(),
                                 fixed_alloc_indices().end());
   persistent.insert(va_remapped_alloc_indices_.begin(),
