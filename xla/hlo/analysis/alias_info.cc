@@ -217,13 +217,77 @@ AliasInfo::GetInPlaceInputOutputPairs(const HloInstruction* user) const {
     const auto& aliasing_pairs = callable->output_to_operand_aliasing();
     std::vector<std::pair<HloOperandIndex, ShapeIndex>> in_place_pairs;
     in_place_pairs.reserve(aliasing_pairs.size());
-    for (const auto& pair : aliasing_pairs) {
-      ShapeIndex output_shape_index = pair.first;
+    for (int64_t i = 0; i < aliasing_pairs.size(); ++i) {
+      const auto& pair = aliasing_pairs[i];
+      // Skip duplicate entries so neither explicit nor expanded leaf pairs are
+      // emitted more than once.
+      bool is_duplicate = false;
+      for (int64_t j = 0; j < i; ++j) {
+        if (aliasing_pairs[j] == pair) {
+          is_duplicate = true;
+          break;
+        }
+      }
+      if (is_duplicate) {
+        continue;
+      }
+      const ShapeIndex& output_shape_index = pair.first;
       int64_t operand_index = pair.second.first;
-      ShapeIndex operand_shape_index = pair.second.second;
+      const ShapeIndex& operand_shape_index = pair.second.second;
       in_place_pairs.push_back(
-          {HloOperandIndex{operand_index, {operand_shape_index}},
+          {HloOperandIndex{operand_index, operand_shape_index},
            output_shape_index});
+      if (!ShapeUtil::IndexIsValid(user->shape(), output_shape_index) ||
+          operand_index < 0 || operand_index >= user->operand_count() ||
+          !ShapeUtil::IndexIsValid(user->operand(operand_index)->shape(),
+                                   operand_shape_index)) {
+        continue;
+      }
+      const Shape& operand_root_shape = user->operand(operand_index)->shape();
+      const Shape& output_subshape =
+          ShapeUtil::GetSubshape(user->shape(), output_shape_index);
+      const Shape& operand_subshape =
+          ShapeUtil::GetSubshape(operand_root_shape, operand_shape_index);
+      // Tuple aliasing in output_to_operand_aliasing covers every matching leaf
+      // pair unless overridden by a more specific explicit entry (including a
+      // nested subtuple override).
+      if (output_subshape.IsTuple() && operand_subshape.IsTuple()) {
+        ShapeUtil::ForEachLeafShape(
+            output_subshape,
+            [&](const Shape& leaf_shape, const ShapeIndex& local_idx) {
+              ShapeIndex leaf_output_index = output_shape_index;
+              leaf_output_index.insert(leaf_output_index.end(),
+                                       local_idx.begin(), local_idx.end());
+              const bool overridden = absl::c_any_of(
+                  aliasing_pairs, [&](const auto& explicit_pair) {
+                    const ShapeIndex& explicit_out = explicit_pair.first;
+                    return explicit_out.size() > output_shape_index.size() &&
+                           explicit_out.size() <= leaf_output_index.size() &&
+                           std::equal(explicit_out.begin(), explicit_out.end(),
+                                      leaf_output_index.begin());
+                  });
+              if (overridden) {
+                return;
+              }
+              ShapeIndex leaf_operand_index = operand_shape_index;
+              leaf_operand_index.insert(leaf_operand_index.end(),
+                                        local_idx.begin(), local_idx.end());
+              if (!ShapeUtil::IndexIsValid(operand_root_shape,
+                                           leaf_operand_index)) {
+                return;
+              }
+              const Shape& leaf_operand_shape = ShapeUtil::GetSubshape(
+                  operand_root_shape, leaf_operand_index);
+              if (leaf_operand_shape.IsTuple() ||
+                  leaf_operand_shape.IsToken() != leaf_shape.IsToken()) {
+                return;
+              }
+              in_place_pairs.push_back(
+                  {HloOperandIndex{operand_index,
+                                   std::move(leaf_operand_index)},
+                   std::move(leaf_output_index)});
+            });
+      }
     }
     return in_place_pairs;
   }
