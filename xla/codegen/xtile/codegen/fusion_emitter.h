@@ -18,6 +18,8 @@ limitations under the License.
 
 #include <optional>
 
+#include "absl/functional/function_ref.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -26,6 +28,7 @@ limitations under the License.
 #include "xla/autotuning.pb.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
+#include "xla/codegen/xtile/staged_kernel_plan.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/stream_executor/device_description.h"
 
@@ -46,6 +49,22 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
     mlir::MLIRContext& mlir_context, const CollectiveEntrySpec& collective_spec,
     const std::optional<stream_executor::GpuComputeCapability>& gpu_cc,
     int num_tiles_per_pid, bool is_cpu = false);
+
+// Emits an xtile module with plan.GridSize() pids that runs the steps of `plan`
+// in order. Each compute phase is tiled on its own and becomes an xtile.phase
+// over its local pids that writes the fusion outputs of its roots. Each barrier
+// phase becomes an xtile.phase around one xtile.barrier, which needs the signal
+// buffer and rank of `collective_spec`.
+// `validate_phase` checks each compute phase right after it is tiled, so a
+// backend can reject tiles it cannot compile (e.g. tiles that are too big).
+absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitStagedXTileModule(
+    absl::string_view fn_name, const HloFusionInstruction& fusion,
+    const StagedKernelPlan& plan,
+    absl::FunctionRef<absl::Status(const ::xla::gpu::TiledHloComputation&)>
+        validate_phase,
+    mlir::MLIRContext& mlir_context, const CollectiveEntrySpec& collective_spec,
+    const std::optional<stream_executor::GpuComputeCapability>& gpu_cc,
+    bool is_cpu);
 
 }  // namespace xla::xtile
 

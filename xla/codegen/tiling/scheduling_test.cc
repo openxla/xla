@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -45,6 +46,7 @@ namespace {
 using absl_testing::IsOkAndHolds;
 using absl_testing::StatusIs;
 using mlir::MLIRContext;
+using testing::ElementsAreArray;
 using testing::HasSubstr;
 
 }  // namespace
@@ -818,6 +820,73 @@ TEST_F(SchedulingTest,
                                 "d2 -> pid mod 4, d3 -> (pid mod 4) * 2, "
                                 "d4 -> pid / 4, d5 -> pid / 4, "
                                 "num_pids=8, num_tiles=8")));
+}
+
+struct NumPidsCase {
+  int64_t num_pids;
+  std::vector<int64_t> num_tiles_for_pid;
+};
+
+class ScheduleForNumPidsTest : public SchedulingTest,
+                               public testing::WithParamInterface<NumPidsCase> {
+};
+
+// f32[3,96] with 1x32 tiles has 9 tiles.
+constexpr absl::string_view kNineTiles = R"(
+    fusion {
+      p0 = f32[3,96]{1,0} parameter(0)
+      ROOT negate = f32[3,96]{1,0} negate(p0)
+    }
+    ENTRY main {
+      p0 = f32[3,96]{1,0} parameter(0)
+      ROOT fusion = f32[3,96]{1,0} fusion(p0), kind=kLoop, calls=fusion
+    })";
+
+TEST_P(ScheduleForNumPidsTest, SplitsTilesOverAllPids) {
+  const NumPidsCase& test_case = GetParam();
+  ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
+                       ParseAndTile(kNineTiles, {1, 32}));
+  ASSERT_OK_AND_ASSIGN(
+      const Schedule schedule,
+      GetScheduleForNumPids(tiled_computation, test_case.num_pids));
+  EXPECT_EQ(schedule.num_pids, test_case.num_pids);
+  EXPECT_EQ(schedule.num_tiles, 9);
+  SymbolicExpr expr = schedule.GetNumTilesForPidExpr(&mlir_context_);
+  SymbolicExpr row = schedule.GetPidExpr(0);
+  SymbolicExpr col = schedule.GetPidExpr(1);
+  std::vector<int64_t> num_tiles_for_pid;
+  // Every tile (row, col) must be visited exactly once, in row-major order.
+  std::vector<std::pair<int64_t, int64_t>> visited_tiles;
+  for (int64_t pid = 0; pid < schedule.num_pids; ++pid) {
+    num_tiles_for_pid.push_back(expr.Evaluate({pid}));
+    for (int64_t tid = 0; tid < num_tiles_for_pid.back(); ++tid) {
+      visited_tiles.emplace_back(row.Evaluate({pid, tid}),
+                                 col.Evaluate({pid, tid}));
+    }
+  }
+  std::vector<std::pair<int64_t, int64_t>> all_tiles;
+  for (int64_t r = 0; r < 3; ++r) {
+    for (int64_t c = 0; c < 3; ++c) {
+      all_tiles.emplace_back(r, c);
+    }
+  }
+  EXPECT_THAT(num_tiles_for_pid, ElementsAreArray(test_case.num_tiles_for_pid));
+  EXPECT_THAT(visited_tiles, ElementsAreArray(all_tiles));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ScheduleForNumPidsTests, ScheduleForNumPidsTest,
+    testing::Values(NumPidsCase{1, {9}}, NumPidsCase{4, {3, 3, 3, 0}},
+                    NumPidsCase{8, {2, 2, 2, 2, 1, 0, 0, 0}},
+                    NumPidsCase{9, {1, 1, 1, 1, 1, 1, 1, 1, 1}},
+                    NumPidsCase{11, {1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0}}));
+
+TEST_F(SchedulingTest, ScheduleForNumPidsRejectsNonPositiveNumPids) {
+  ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
+                       ParseAndTile(kNineTiles, {1, 32}));
+  EXPECT_THAT(GetScheduleForNumPids(tiled_computation, 0),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("num_pids must be positive")));
 }
 
 }  // namespace xla::gpu

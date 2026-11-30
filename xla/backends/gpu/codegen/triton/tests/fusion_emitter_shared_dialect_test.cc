@@ -19,9 +19,15 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/codegen/triton/xtile_test_base.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/codegen/xtile/codegen/emitter_helpers.h"
+#include "xla/codegen/xtile/staged_kernel_plan.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
@@ -31,6 +37,7 @@ namespace xla {
 namespace gpu {
 namespace {
 
+using ::testing::HasSubstr;
 using ::xla::xtile::BlockLevelParameters;
 
 // *****************************************************************************
@@ -1009,6 +1016,132 @@ ENTRY e {
     CHECK: %[[AND:.*]] = stablehlo.and %[[T0]], %[[T1]] : tensor<4xi1>
     CHECK: xtile.insert %[[AND]] into %[[OUT]][%{{.*}}] [4] [1] : tensor<4xi1> -> memref<16xi1>
   )"));
+}
+
+constexpr absl::string_view kTwoRootsHlo = R"(
+HloModule t
+
+fusion {
+  p0 = f32[64] parameter(0)
+  p1 = f32[16] parameter(1)
+  neg = f32[64] negate(p0)
+  abs = f32[16] abs(p1)
+  ROOT tuple = (f32[64], f32[16]) tuple(neg, abs)
+}
+
+ENTRY e {
+  p0 = f32[64] parameter(0)
+  p1 = f32[16] parameter(1)
+  ROOT fusion = (f32[64], f32[16]) fusion(p0, p1), kind=kLoop, calls=fusion
+})";
+
+// Phases on pids [0, 2) and [2, 5). `neg`: 4 tiles on 2 pids, so 2 tiles per
+// pid. `abs`: 2 tiles on 3 pids, so its loop bound is 0 for local pid 2.
+TEST_F(XTileDialectTest, StagedModuleEmitsOnePhasePerComputePhase) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kTwoRootsHlo));
+  const auto* fusion = Cast<HloFusionInstruction>(
+      module->entry_computation()->root_instruction());
+  const HloInstruction* root = fusion->fused_expression_root();
+  xtile::StagedKernelPlan plan;
+  plan.steps.push_back({{{"neg", 0, 2, {root->operand(0)}, {{16}}, 4},
+                         {"abs", 2, 3, {root->operand(1)}, {{8}}, 2}}});
+
+  EXPECT_OK(CreateStagedXTileIrAndFileCheck(*fusion, plan,
+                                            xtile::CollectiveEntrySpec(), R"(
+    CHECK: #[[UB1_MAP:.*]] = #xla.indexing_map<"(pid) -> (max(min(-pid + 2, 1), 0))
+    CHECK: xtile.entry_func @xtile_dialect_fn({{.*}}, %[[OUT0:[^:]+]]: memref<64xf32>, %[[OUT1:[^:]+]]: memref<16xf32>, %{{[^:]+}}: index {xla.range = [0 : index, 4 : index]})
+    CHECK: xtile.phase <pid_offset = 0, num_pids = 2, output_tiles = [array<i64: 16>], num_tiles_per_pid = 2> {
+    CHECK-NEXT: ^bb0(%[[PID0:[^:]+]]: index):
+    CHECK: %[[UB0:.*]] = xla.apply_indexing {{.*}}(%[[PID0]])
+    CHECK: scf.for %{{.*}} = %{{.*}} to %[[UB0]] step
+    CHECK: stablehlo.negate
+    CHECK: xtile.insert {{.*}} into %[[OUT0]]
+    CHECK: xtile.phase <pid_offset = 2, num_pids = 3, output_tiles = [array<i64: 8>], num_tiles_per_pid = 1> {
+    CHECK-NEXT: ^bb0(%[[PID1:[^:]+]]: index):
+    CHECK: %[[UB1:.*]] = xla.apply_indexing #[[UB1_MAP]](%[[PID1]])
+    CHECK: scf.for %{{.*}} = %{{.*}} to %[[UB1]] step
+    CHECK: xla.apply_indexing #{{.*}}(%[[PID1]], %[[PID1]])
+    CHECK: stablehlo.abs
+    CHECK: xtile.insert {{.*}} into %[[OUT1]]
+  )"));
+}
+
+// neg, then barriers on [0, 4) (pairs 2 pids apart) and [4, 5) (symmetric),
+// then abs, then a second barrier step. Mixing kinds in one step is an error.
+TEST_F(XTileDialectTest, StagedModuleEmitsBarrierPhases) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kTwoRootsHlo));
+  const auto* fusion = Cast<HloFusionInstruction>(
+      module->entry_computation()->root_instruction());
+  const HloInstruction* root = fusion->fused_expression_root();
+  constexpr auto kBarrier = xtile::StagedKernelPhase::Kind::kBarrier;
+  // {name, pid_offset, num_pids, roots, tile_sizes, num_tiles, kind, stride}
+  xtile::StagedKernelPlan plan;
+  plan.steps.push_back({{{"neg", 0, 4, {root->operand(0)}, {{16}}, 4}}});
+  plan.steps.push_back({{{"b0", 0, 4, {}, {}, 0, kBarrier, 2},
+                         {"b1", 4, 1, {}, {}, 0, kBarrier, 0}}});
+  plan.steps.push_back({{{"abs", 0, 2, {root->operand(1)}, {{8}}, 2}}});
+  plan.steps.push_back({{{"b2", 4, 1, {}, {}, 0, kBarrier, 0}}});
+  xtile::CollectiveEntrySpec collective_spec;
+  collective_spec.has_signal_and_rank = true;
+  collective_spec.world_size = 2;
+
+  EXPECT_OK(CreateStagedXTileIrAndFileCheck(*fusion, plan, collective_spec, R"(
+    CHECK: xtile.entry_func {{.*}}%[[SIGNAL:[^:]+]]: memref<2xi64>, %[[RANK:[^:]+]]: index {{.*}}, %[[PID:[^:]+]]: index {xla.range = [0 : index, 4 : index]})
+    CHECK: %[[EPOCH:.*]] = xtile.kernel_epoch %[[SIGNAL]], %[[RANK]], %[[PID]]
+    CHECK: stablehlo.negate
+    CHECK: xtile.phase <pid_offset = 0, num_pids = 4> {
+    CHECK-NEXT: ^bb0(%[[LOCAL:[^:]+]]: index):
+    CHECK: %[[STRIDE:.*]] = arith.constant 2 : index
+    CHECK: %[[DIV:.*]] = arith.divui %[[LOCAL]], %[[STRIDE]] : index
+    CHECK: %[[PEERS:.*]] = arith.constant 2 : index
+    CHECK: %[[SLOT:.*]] = arith.remui %[[DIV]], %[[PEERS]] : index
+    CHECK: xtile.barrier %[[SIGNAL]], %[[RANK]], %[[EPOCH]], %[[SLOT]] <barrier_mode = pairwise_symmetric, signal_stride = 2, barrier_index = 0>
+    CHECK: xtile.phase <pid_offset = 4, num_pids = 1> {
+    CHECK: xtile.barrier %[[SIGNAL]], %[[RANK]], %[[EPOCH]] <barrier_mode = symmetric, barrier_index = 0>
+    CHECK: stablehlo.abs
+    CHECK: xtile.barrier {{.*}} <barrier_mode = symmetric, barrier_index = 1>
+  )"));
+
+  plan.steps[0].phases.push_back({"b3", 4, 1, {}, {}, 0, kBarrier, 0});
+  absl::Status mixed_step =
+      CreateStagedXTileIrAndFileCheck(*fusion, plan, collective_spec, "");
+  EXPECT_TRUE(absl::IsInvalidArgument(mixed_step)) << mixed_step;
+}
+
+constexpr absl::string_view kBigNegateHlo = R"(
+HloModule t
+
+fusion {
+  p0 = f32[2097152] parameter(0)
+  ROOT neg = f32[2097152] negate(p0)
+}
+
+ENTRY e {
+  p0 = f32[2097152] parameter(0)
+  ROOT fusion = f32[2097152] fusion(p0), kind=kLoop, calls=fusion
+})";
+
+// Triton tensors hold at most 2^20 elements. A phase tile of 2^20 elements is
+// fine, a phase tile of 2^21 elements must be rejected.
+TEST_F(XTileDialectTest, StagedModuleChecksEachPhaseAgainstTritonLimits) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kBigNegateHlo));
+  const auto* fusion = Cast<HloFusionInstruction>(
+      module->entry_computation()->root_instruction());
+  const HloInstruction* root = fusion->fused_expression_root();
+  xtile::StagedKernelPlan plan;
+  plan.steps.push_back({{{"neg", 0, 2, {root}, {{1048576}}, 2}}});
+  EXPECT_OK(CreateStagedXTileIrAndFileCheck(
+      *fusion, plan, xtile::CollectiveEntrySpec(), "CHECK: stablehlo.negate"));
+
+  // The first phase is fine; the check must also run on the second one.
+  plan.steps.push_back({{{"neg_big", 0, 1, {root}, {{2097152}}, 1}}});
+  absl::Status too_big = CreateStagedXTileIrAndFileCheck(
+      *fusion, plan, xtile::CollectiveEntrySpec(), "CHECK: stablehlo.negate");
+  EXPECT_TRUE(absl::IsInvalidArgument(too_big)) << too_big;
+  EXPECT_THAT(too_big.message(), HasSubstr("maximum allowed tensor size"));
 }
 
 }  // namespace
