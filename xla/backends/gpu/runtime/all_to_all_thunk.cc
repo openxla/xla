@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/runtime/all_to_all_thunk.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -76,6 +77,27 @@ struct BufferRendezvousValue {
   uint64_t buffer;
   se::Event* event;
 };
+
+// Matches NcclCommunicator::LaunchAllToAll, which only attaches the launch
+// event to ncclAllToAll when send and receive buffers are each contiguous.
+bool AreDeviceBuffersContiguous(absl::Span<const DeviceBufferPair> buffers) {
+  if (buffers.empty()) {
+    return false;
+  }
+  for (size_t i = 1; i < buffers.size(); ++i) {
+    se::DeviceAddress<uint8_t> prev_src(buffers[i - 1].source_buffer);
+    se::DeviceAddress<uint8_t> curr_src(buffers[i].source_buffer);
+    if (prev_src.base() + prev_src.size() != curr_src.base()) {
+      return false;
+    }
+    se::DeviceAddress<uint8_t> prev_dst(buffers[i - 1].destination_buffer);
+    se::DeviceAddress<uint8_t> curr_dst(buffers[i].destination_buffer);
+    if (prev_dst.base() + prev_dst.size() != curr_dst.base()) {
+      return false;
+    }
+  }
+  return true;
+}
 
 }  // namespace
 
@@ -242,8 +264,12 @@ absl::Status AllToAllThunk::RunCollective(const ExecuteParams& params,
                                        receive_pointer_map, clique_key, *rank,
                                        state->event.get(), state->events);
   }
+  se::Event* launch_event = nullptr;
+  if (AreDeviceBuffersContiguous(device_buffers)) {
+    ABSL_ASSIGN_OR_RETURN(launch_event, params.TakeLaunchEvent(this, &stream));
+  }
   return xla::gpu::RunAllToAll(config_.has_split_dimension, device_buffers,
-                               stream, comm);
+                               stream, comm, launch_event);
 }
 
 absl::StatusOr<std::unique_ptr<AllToAllThunk>> AllToAllThunk::FromProto(
@@ -288,7 +314,8 @@ absl::StatusOr<ThunkProto> AllToAllThunk::ToProto() const {
 
 absl::Status RunAllToAll(bool has_split_dimension,
                          std::vector<DeviceBufferPair>& buffers,
-                         se::Stream& stream, Communicator& comm) {
+                         se::Stream& stream, Communicator& comm,
+                         se::Event* launch_event) {
   int device_ordinal = stream.parent()->device_ordinal();
   XLA_VLOG_DEVICE(3, device_ordinal)
       << "Performing all-to-all, has_split_dimension: " << has_split_dimension;
@@ -340,7 +367,8 @@ absl::Status RunAllToAll(bool has_split_dimension,
     auto future = gpu_comm->GroupExecute([&]() -> absl::Status {
       return gpu_comm->LaunchAllToAll(
           std::move(send_buffers), std::move(recv_buffers), element_type,
-          chunk_element_count, GpuCollectives::On(stream), is_rma);
+          chunk_element_count, GpuCollectives::On(stream, launch_event),
+          is_rma);
     });
     ABSL_RETURN_IF_ERROR(future.Await());
   } else {
@@ -352,7 +380,7 @@ absl::Status RunAllToAll(bool has_split_dimension,
     auto future = gpu_comm->GroupExecute([&]() -> absl::Status {
       return gpu_comm->LaunchAllToAll(
           std::move(send_buffers), std::move(recv_buffers), element_type,
-          element_count, GpuCollectives::On(stream), is_rma);
+          element_count, GpuCollectives::On(stream, launch_event), is_rma);
     });
     ABSL_RETURN_IF_ERROR(future.Await());
   }

@@ -27,25 +27,38 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/casts.h"
 #include "absl/container/btree_map.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
+#include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/collectives/cancellation_token.h"
 #include "xla/backends/gpu/collectives/gpu_clique.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/collectives/gpu_cliques.h"
+#include "xla/backends/gpu/collectives/gpu_collectives.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
+#include "xla/backends/gpu/collectives/mock_gpu_collectives.h"
+#include "xla/backends/gpu/collectives/mock_gpu_communicator.h"
+#include "xla/backends/gpu/runtime/all_gather_thunk.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_execution.h"
+#include "xla/backends/gpu/runtime/collective_group_thunk.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_state.h"
+#include "xla/backends/gpu/runtime/launch_ordering.h"
+#include "xla/backends/gpu/runtime/p2p_thunk_common.h"
+#include "xla/backends/gpu/runtime/recv_thunk.h"
+#include "xla/backends/gpu/runtime/send_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_test_utils.h"
@@ -518,6 +531,253 @@ TEST(AllToAllThunkTest, RunAllToAllSetsIsRmaFromBufferMemorySpace) {
   EXPECT_OK(RunAllToAll(/*has_split_dimension=*/false, collective_space_buffers,
                         *stream, comm));
   EXPECT_EQ(comm.last_is_rma(), true);
+}
+
+// With launch ordering the largest collective that is not a send or a receive
+// launches alone after the group of the others, and it alone has the event.
+struct LaunchOrderingTestContext {
+  LaunchOrderingTestContext() { device_assignment(0, 0) = 0; }
+  LaunchOrderingTestContext(const LaunchOrderingTestContext&) = delete;
+  LaunchOrderingTestContext& operator=(const LaunchOrderingTestContext&) =
+      delete;
+
+  static absl::StatusOr<std::unique_ptr<LaunchOrderingTestContext>> Create(
+      int num_communicators = 2) {
+    using ::testing::_;
+    auto ctx = std::make_unique<LaunchOrderingTestContext>();
+    ctx->executor = GpuExecutor();
+    ABSL_ASSIGN_OR_RETURN(ctx->stream, ctx->executor->CreateStream());
+    ctx->run_options.mutable_run_options()->set_stream(ctx->stream.get());
+    ctx->run_options.mutable_run_options()->set_local_device_count(1);
+    ctx->run_options.mutable_run_options()->set_device_assignment(
+        &ctx->device_assignment);
+    ABSL_ASSIGN_OR_RETURN(
+        ctx->collective_params,
+        CollectiveParams::Create(ctx->run_options, /*async_streams=*/{},
+                                 LocalDeviceId(0)));
+    ON_CALL(ctx->collectives, GroupLaunch(_, _))
+        .WillByDefault(
+            [ctx_ptr = ctx.get()](absl::Span<const GpuCommunicator* const>,
+                                  absl::FunctionRef<absl::Status()> calls) {
+              return ctx_ptr->InGroup(calls);
+            });
+    ctx->collective_params->collectives = &ctx->collectives;
+
+    ReplicaGroup replica_group;
+    replica_group.add_replica_ids(0);
+    ctx->p2p_config.config.operand_element_type = {F32};
+    ctx->p2p_config.config.replica_groups = {replica_group};
+    ctx->p2p_config.config.group_mode = COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA;
+    ctx->p2p_config.id_to_source_target[0] = {.source = 0, .target = 0};
+
+    AcquiredCliquesMap cliques_map;
+    for (int id = 0; id < num_communicators; ++id) {
+      auto communicator =
+          std::make_unique<::testing::NiceMock<MockGpuCommunicator>>();
+      ON_CALL(*communicator, NumRanks())
+          .WillByDefault(::testing::Return(size_t{2}));
+      ON_CALL(*communicator, GroupExecute(_))
+          .WillByDefault(
+              [ctx_ptr = ctx.get()](
+                  absl::AnyInvocable<absl::Status() &&> calls) -> Future<> {
+                return ctx_ptr->InGroup([&] { return std::move(calls)(); });
+              });
+      ON_CALL(*communicator, Send(_, _, _, _, _))
+          .WillByDefault([ctx_ptr = ctx.get()]() -> Future<> {
+            ctx_ptr->launches.push_back("send");
+            return absl::OkStatus();
+          });
+      ON_CALL(*communicator, Recv(_, _, _, _, _))
+          .WillByDefault([ctx_ptr = ctx.get()]() -> Future<> {
+            ctx_ptr->launches.push_back("recv");
+            return absl::OkStatus();
+          });
+      ON_CALL(*communicator, LaunchAllGather(_, _, _, _, _, _))
+          .WillByDefault([ctx_ptr = ctx.get()](
+                             se::DeviceAddressBase, se::DeviceAddressBase,
+                             PrimitiveType, size_t count,
+                             const Communicator::Executor& on, bool) {
+            bool event = absl::down_cast<const GpuCollectives::Executor&>(on)
+                             .launch_event() != nullptr;
+            ctx_ptr->launches.push_back(
+                absl::StrCat("all-gather ", count, event ? " with event" : ""));
+            return absl::OkStatus();
+          });
+      ON_CALL(*communicator, LaunchAllToAll(_, _, _, _, _, _))
+          .WillByDefault([ctx_ptr = ctx.get()](
+                             absl::InlinedVector<se::DeviceAddressBase, 4>,
+                             absl::InlinedVector<se::DeviceAddressBase, 4>,
+                             PrimitiveType, size_t,
+                             const Communicator::Executor& on, bool) {
+            ctx_ptr->all_to_all_with_event.push_back(
+                absl::down_cast<const GpuCollectives::Executor&>(on)
+                    .launch_event() != nullptr);
+            return absl::OkStatus();
+          });
+      ABSL_ASSIGN_OR_RETURN(
+          GpuCliqueKey clique_key,
+          GetGpuCliqueKey(
+              *ctx->collective_params, ctx->p2p_config.config.replica_groups,
+              ctx->p2p_config.config.group_mode, CommunicationId(id)));
+      absl::btree_map<RankId, std::unique_ptr<Communicator>> communicators;
+      communicators.emplace(RankId(0), std::move(communicator));
+      ctx->cliques.push_back(std::make_shared<LockableGpuClique>(
+          clique_key, std::nullopt, std::move(communicators),
+          /*peer_access_enabled=*/true, std::make_shared<CancellationToken>()));
+      cliques_map.emplace(clique_key, std::make_shared<LockableGpuClique::Lock>(
+                                          ctx->cliques.back()->Acquire()));
+    }
+    ctx->collective_cliques =
+        std::make_unique<CollectiveCliques>(std::move(cliques_map));
+    ctx->memory = ctx->executor->AllocateArray<float>(16, 0);
+    ctx->allocator =
+        std::make_unique<se::StreamExecutorAddressAllocator>(ctx->executor);
+    ctx->allocations = std::make_unique<BufferAllocations>(
+        std::vector<se::DeviceAddressBase>{ctx->memory}, 0,
+        ctx->allocator.get());
+    ctx->ordering = std::make_unique<LaunchOrdering>(
+        ctx->executor->GetOrConstructResource<LaunchEventPool>(ctx->executor));
+    return ctx;
+  }
+
+  absl::Status InGroup(absl::FunctionRef<absl::Status()> calls) {
+    if (depth++ == 0) {
+      launches.push_back("group");
+    }
+    absl::Status status = calls();
+    if (--depth == 0) {
+      launches.push_back("end");
+    }
+    return status;
+  }
+
+  Thunk::ExecuteParams MakeParams() {
+    Thunk::ExecuteParams params = Thunk::ExecuteParams::Create(
+        run_options, *allocations, stream.get(),
+        /*command_buffer_trace_stream=*/stream.get(), &*collective_params,
+        collective_cliques.get(), /*collective_memory=*/nullptr);
+    params.launch_ordering = ordering.get();
+    return params;
+  }
+
+  CollectiveThunk::Buffer MakeBuffer(int64_t elements,
+                                     int64_t src_offset_elements = 0,
+                                     int64_t dst_offset_elements = 0) {
+    ShapedSlice src_slice{BufferAllocation::Slice(
+                              &allocation, src_offset_elements * sizeof(float),
+                              elements * sizeof(float)),
+                          ShapeUtil::MakeShape(F32, {elements})};
+    ShapedSlice dst_slice{BufferAllocation::Slice(
+                              &allocation, dst_offset_elements * sizeof(float),
+                              elements * sizeof(float)),
+                          ShapeUtil::MakeShape(F32, {elements})};
+    return CollectiveThunk::Buffer{.element_count = elements,
+                                   .source_buffer = src_slice,
+                                   .destination_buffer = dst_slice,
+                                   .source_memory_space = 0,
+                                   .destination_memory_space = 0};
+  }
+
+  se::StreamExecutor* executor = nullptr;
+  std::unique_ptr<se::Stream> stream;
+  DeviceAssignment device_assignment{/*replica_count=*/1,
+                                     /*computation_count=*/1};
+  ServiceExecutableRunOptions run_options;
+  std::optional<CollectiveParams> collective_params;
+  ::testing::NiceMock<MockGpuCollectives> collectives;
+  P2PConfig p2p_config;
+  std::vector<std::shared_ptr<LockableGpuClique>> cliques;
+  std::unique_ptr<CollectiveCliques> collective_cliques;
+  BufferAllocation allocation{/*index=*/0, 16 * sizeof(float), /*color=*/0};
+  se::DeviceAddress<float> memory;
+  std::unique_ptr<se::StreamExecutorAddressAllocator> allocator;
+  std::unique_ptr<BufferAllocations> allocations;
+  std::unique_ptr<LaunchOrdering> ordering;
+  int depth = 0;
+  std::vector<std::string> launches;
+  std::vector<bool> all_to_all_with_event;
+};
+
+TEST(CollectiveGroupThunkTest, LaunchOrderingLaunchesLargestCollectiveAlone) {
+  using ::testing::ElementsAre;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LaunchOrderingTestContext> ctx,
+                       LaunchOrderingTestContext::Create());
+
+  // The send and the receive hold the largest buffers of the group.
+  ThunkSequence thunks;
+  thunks.Emplace<AllGatherThunk>(
+      Thunk::ThunkInfo(), ctx->p2p_config.config,
+      std::vector<CollectiveThunk::Buffer>{ctx->MakeBuffer(8)});
+  thunks.Emplace<SendThunk>(Thunk::ThunkInfo(), ctx->p2p_config,
+                            ctx->MakeBuffer(16), "send");
+  thunks.Emplace<RecvThunk>(Thunk::ThunkInfo(), ctx->p2p_config,
+                            ctx->MakeBuffer(16), "recv");
+  thunks.Emplace<AllGatherThunk>(
+      Thunk::ThunkInfo(), ctx->p2p_config.config,
+      std::vector<CollectiveThunk::Buffer>{ctx->MakeBuffer(4)});
+  CollectiveGroupThunk group(Thunk::ThunkInfo(), Thunk::kGroup,
+                             std::move(thunks));
+
+  Thunk::ExecuteParams params = ctx->MakeParams();
+  ASSERT_OK(group.ExecuteOnStream(params));
+  EXPECT_THAT(ctx->launches,
+              ElementsAre("group", "send", "recv", "all-gather 4", "end",
+                          "group", "all-gather 8 with event", "end"));
+}
+
+TEST(CollectiveGroupThunkTest,
+     LaunchOrderingSplitsMultiBufferAloneCollectiveIntoTwoGroups) {
+  using ::testing::ElementsAre;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<LaunchOrderingTestContext> ctx,
+                       LaunchOrderingTestContext::Create());
+
+  CollectiveConfig multi_buffer_config = ctx->p2p_config.config;
+  multi_buffer_config.operand_element_type = {F32, F32};
+
+  ThunkSequence thunks;
+  thunks.Emplace<SendThunk>(Thunk::ThunkInfo(), ctx->p2p_config,
+                            ctx->MakeBuffer(16), "send");
+  thunks.Emplace<RecvThunk>(Thunk::ThunkInfo(), ctx->p2p_config,
+                            ctx->MakeBuffer(16), "recv");
+  thunks.Emplace<AllGatherThunk>(Thunk::ThunkInfo(), multi_buffer_config,
+                                 std::vector<CollectiveThunk::Buffer>{
+                                     ctx->MakeBuffer(4), ctx->MakeBuffer(8)});
+  CollectiveGroupThunk group(Thunk::ThunkInfo(), Thunk::kGroup,
+                             std::move(thunks));
+
+  Thunk::ExecuteParams params = ctx->MakeParams();
+  ASSERT_OK(group.ExecuteOnStream(params));
+  EXPECT_THAT(
+      ctx->launches,
+      ElementsAre("group", "send", "recv", "end", "group", "all-gather 4",
+                  "end", "group", "all-gather 8 with event", "end"));
+}
+
+TEST(AllToAllThunkTest, NonContiguousAllToAllSkipsLaunchEvent) {
+  using ::testing::ElementsAre;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<LaunchOrderingTestContext> ctx,
+      LaunchOrderingTestContext::Create(/*num_communicators=*/1));
+
+  AllToAllConfig config;
+  config.config = ctx->p2p_config.config;
+  config.config.operand_element_type = {F32, F32};
+  config.has_split_dimension = false;
+
+  CollectiveThunk::Buffer buf0 = ctx->MakeBuffer(4, 0, 0);
+  CollectiveThunk::Buffer buf1_non_contiguous = ctx->MakeBuffer(4, 8, 8);
+  CollectiveThunk::Buffer buf1_dst_non_contiguous = ctx->MakeBuffer(4, 4, 8);
+  CollectiveThunk::Buffer buf1_contiguous = ctx->MakeBuffer(4, 4, 4);
+
+  Thunk::ExecuteParams params = ctx->MakeParams();
+  for (const CollectiveThunk::Buffer& second_buffer :
+       {buf1_non_contiguous, buf1_dst_non_contiguous, buf1_contiguous}) {
+    AllToAllThunk thunk(Thunk::ThunkInfo(), config, {buf0, second_buffer},
+                        /*p2p_memcpy_enabled=*/false, /*devices_per_host=*/1);
+    ASSERT_OK(thunk.ExecuteOnStream(params));
+  }
+
+  EXPECT_THAT(ctx->all_to_all_with_event, ElementsAre(false, false, true));
 }
 
 }  // namespace
