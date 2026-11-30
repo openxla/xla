@@ -3134,7 +3134,7 @@ cc_library(
         "//xla/core/collectives",
         "//xla/core/collectives:collectives_registry",
         "//xla/runtime:device_id",
-        "//xla/service:computation_placer",
+        "//xla/service:device_assignment",
         "//xla/service:executable",
         "//xla/stream_executor:stream",
         "//xla/stream_executor:stream_executor_h",
@@ -3145,7 +3145,6 @@ cc_library(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
-        "@tsl//tsl/platform:casts",
     ],
 )
 
