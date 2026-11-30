@@ -636,14 +636,16 @@ TEST(CollectiveGroupThunkTest, LaunchOrderingLaunchesLargestCollectiveAlone) {
                                    .destination_memory_space = 0};
   };
   ThunkSequence thunks;
+  CollectiveConfig two_operands = config.config;
+  two_operands.operand_element_type = {F32, F32};
   thunks.Emplace<AllGatherThunk>(
-      Thunk::ThunkInfo(), config.config,
-      std::vector<CollectiveThunk::Buffer>{buffer(8)});
+      Thunk::ThunkInfo(), two_operands,
+      std::vector<CollectiveThunk::Buffer>{buffer(4), buffer(8)});
   thunks.Emplace<SendThunk>(Thunk::ThunkInfo(), config, buffer(16), "send");
   thunks.Emplace<RecvThunk>(Thunk::ThunkInfo(), config, buffer(16), "recv");
   thunks.Emplace<AllGatherThunk>(
       Thunk::ThunkInfo(), config.config,
-      std::vector<CollectiveThunk::Buffer>{buffer(4)});
+      std::vector<CollectiveThunk::Buffer>{buffer(2)});
   CollectiveGroupThunk group(Thunk::ThunkInfo(), Thunk::kGroup,
                              std::move(thunks));
 
@@ -659,9 +661,9 @@ TEST(CollectiveGroupThunkTest, LaunchOrderingLaunchesLargestCollectiveAlone) {
   params.launch_ordering = &ordering;
 
   ASSERT_OK(group.ExecuteOnStream(params));
-  EXPECT_THAT(launches,
-              ElementsAre("group", "send", "recv", "all-gather 4", "end",
-                          "group", "all-gather 8 with event", "end"));
+  EXPECT_THAT(launches, ElementsAre("group", "send", "recv", "all-gather 2",
+                                    "end", "group", "all-gather 4", "end",
+                                    "group", "all-gather 8 with event", "end"));
 }
 
 }  // namespace

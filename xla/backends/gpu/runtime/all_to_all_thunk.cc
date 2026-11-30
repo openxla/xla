@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_format.h"
@@ -242,10 +243,9 @@ absl::Status AllToAllThunk::RunCollective(const ExecuteParams& params,
                                        receive_pointer_map, clique_key, *rank,
                                        state->event.get(), state->events);
   }
-  ABSL_ASSIGN_OR_RETURN(se::Event * launch_event,
-                        params.TakeLaunchEvent(this, &stream));
-  return xla::gpu::RunAllToAll(config_.has_split_dimension, device_buffers,
-                               stream, comm, launch_event);
+  return xla::gpu::RunAllToAll(
+      config_.has_split_dimension, device_buffers, stream, comm,
+      [&] { return params.TakeLaunchEvent(this, &stream); });
 }
 
 absl::StatusOr<std::unique_ptr<AllToAllThunk>> AllToAllThunk::FromProto(
@@ -288,10 +288,10 @@ absl::StatusOr<ThunkProto> AllToAllThunk::ToProto() const {
   return proto;
 }
 
-absl::Status RunAllToAll(bool has_split_dimension,
-                         std::vector<DeviceBufferPair>& buffers,
-                         se::Stream& stream, Communicator& comm,
-                         se::Event* launch_event) {
+absl::Status RunAllToAll(
+    bool has_split_dimension, std::vector<DeviceBufferPair>& buffers,
+    se::Stream& stream, Communicator& comm,
+    absl::FunctionRef<absl::StatusOr<se::Event*>()> take_launch_event) {
   int device_ordinal = stream.parent()->device_ordinal();
   XLA_VLOG_DEVICE(3, device_ordinal)
       << "Performing all-to-all, has_split_dimension: " << has_split_dimension;
@@ -323,6 +323,14 @@ absl::Status RunAllToAll(bool has_split_dimension,
       buffers, [](const DeviceBufferPair& buffer) { return buffer.IsRMA(); });
 
   auto* gpu_comm = absl::down_cast<GpuCommunicator*>(&comm);
+  // An event without a launch that records it must not be taken.
+  auto take_event = [&]() -> absl::StatusOr<se::Event*> {
+    if (!gpu_comm->AllToAllSupportsLaunchCompletion(send_buffers,
+                                                    recv_buffers)) {
+      return nullptr;
+    }
+    return take_launch_event();
+  };
   if (has_split_dimension) {
     TF_RET_CHECK(element_count % num_ranks == 0)
         << "Buffer element count must be an exact multiple of the number of "
@@ -340,6 +348,7 @@ absl::Status RunAllToAll(bool has_split_dimension,
       }
     }
 
+    ABSL_ASSIGN_OR_RETURN(se::Event * launch_event, take_event());
     auto future = gpu_comm->GroupExecute([&]() -> absl::Status {
       return gpu_comm->LaunchAllToAll(
           std::move(send_buffers), std::move(recv_buffers), element_type,
@@ -353,6 +362,7 @@ absl::Status RunAllToAll(bool has_split_dimension,
       recv_buffers.push_back(buffer.destination_buffer);
     }
 
+    ABSL_ASSIGN_OR_RETURN(se::Event * launch_event, take_event());
     auto future = gpu_comm->GroupExecute([&]() -> absl::Status {
       return gpu_comm->LaunchAllToAll(
           std::move(send_buffers), std::move(recv_buffers), element_type,
