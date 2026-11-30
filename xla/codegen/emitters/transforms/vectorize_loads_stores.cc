@@ -12,22 +12,27 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
 #include "absl/numeric/bits.h"
 #include "google/protobuf/text_format.h"
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -53,7 +58,9 @@ limitations under the License.
 #include "xla/codegen/emitters/transforms/atomic_rmw_utils.h"
 #include "xla/codegen/emitters/transforms/lower_tensors_common.h"
 #include "xla/codegen/emitters/transforms/passes.h"
+#include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
 
@@ -71,66 +78,184 @@ namespace arith = ::mlir::arith;
 namespace scf = mlir::scf;
 namespace se = stream_executor;
 
-// Tries to find the stride of a symbol or dimension in an affine expression.
-// Returns std::nullopt if the stride could not be determined.
-//
-// Note: this function only attempts to handle the cases where the stride is
-// known to be 0 or 1.
-//
-// Example: the stride of `d0` in `(d0 + d1)` is 1.
-// Example: the stride of `d0` in `d0 * 2` is unknown (nullopt).
-std::optional<int> GetStride(SymbolicExpr expr, SymbolicExpr dim_or_sym) {
-  if (expr.IsBinaryOp()) {
-    auto lhs_stride = GetStride(expr.GetLHS(), dim_or_sym);
-    auto rhs_stride = GetStride(expr.GetRHS(), dim_or_sym);
+uint64_t SafeAbs(int64_t v) {
+  return v < 0 ? -static_cast<uint64_t>(v) : static_cast<uint64_t>(v);
+}
+int64_t PosConst(SymbolicExpr e) {
+  return e.GetType() == SymbolicExprType::kConstant && e.GetValue() > 0
+             ? e.GetValue()
+             : 0;
+}
+int64_t PosRhs(SymbolicExpr e, SymbolicExprType ty) {
+  return e.GetType() == ty ? PosConst(e.GetRHS()) : 0;
+}
+bool IsDivMod(SymbolicExprType ty) {
+  return ty == SymbolicExprType::kMod || ty == SymbolicExprType::kFloorDiv ||
+         ty == SymbolicExprType::kCeilDiv;
+}
+void FlattenAdd(SymbolicExpr e, llvm::SmallVectorImpl<SymbolicExpr>& out) {
+  if (e.GetType() != SymbolicExprType::kAdd) {
+    out.push_back(e);
+    return;
+  }
+  FlattenAdd(e.GetLHS(), out);
+  FlattenAdd(e.GetRHS(), out);
+}
+bool CanScale(SymbolicExpr e, int64_t s) {
+  int64_t p = 0;
+  SymbolicExprType ty = e.GetType();
+  if (ty == SymbolicExprType::kConstant) {
+    return e.GetValue() > std::numeric_limits<int64_t>::min() &&
+           !llvm::MulOverflow(s, e.GetValue(), p);
+  }
+  if (ty == SymbolicExprType::kMul &&
+      e.GetRHS().GetType() == SymbolicExprType::kConstant) {
+    return e.GetRHS().GetValue() > std::numeric_limits<int64_t>::min() &&
+           !llvm::MulOverflow(s, e.GetRHS().GetValue(), p) &&
+           CanScale(e.GetLHS(), p);
+  }
+  const int64_t cs = ty == SymbolicExprType::kAdd ? s : 1;
+  return !e.IsBinaryOp() ||
+         ((!IsDivMod(ty) ||
+           e.GetRHS().GetType() != SymbolicExprType::kConstant ||
+           e.GetRHS().GetValue() != 0) &&
+          CanScale(e.GetLHS(), cs) && CanScale(e.GetRHS(), cs));
+}
+uint64_t GetAlignmentOfRemainder(SymbolicExpr expr, SymbolicExpr dim_or_sym);
 
-    if (expr.GetType() == SymbolicExprType::kAdd) {
-      if (lhs_stride && rhs_stride) {
-        return *lhs_stride + *rhs_stride;
-      }
+std::optional<int64_t> GetStride(SymbolicExpr expr, SymbolicExpr dim_or_sym,
+                                 int64_t v) {
+  if (expr.IsBinaryOp()) {
+    auto lhs_stride = GetStride(expr.GetLHS(), dim_or_sym, v);
+    auto rhs_stride = GetStride(expr.GetRHS(), dim_or_sym, v);
+    SymbolicExprType ty = expr.GetType();
+    int64_t s = 0, d = PosConst(expr.GetRHS());
+    if (ty == SymbolicExprType::kAdd) {
+      return lhs_stride && rhs_stride &&
+                     !llvm::AddOverflow(*lhs_stride, *rhs_stride, s)
+                 ? std::optional<int64_t>(s)
+                 : std::nullopt;
+    }
+    if (IsDivMod(ty) &&
+        expr.GetRHS().IsFunctionOfVariable(dim_or_sym.GetValue())) {
       return std::nullopt;
     }
-    // Just return 0 if the expression doesn't occur on either side.
     if (lhs_stride == 0 && rhs_stride == 0) {
       return 0;
     }
-    // Otherwise, we don't know the stride.
-    return std::nullopt;
+    return (ty == SymbolicExprType::kMod ||
+            ty == SymbolicExprType::kFloorDiv) &&
+                   d > 0 && d % v == 0 && lhs_stride == 1 &&
+                   GetAlignmentOfRemainder(expr.GetLHS(), dim_or_sym) % v == 0
+               ? std::optional<int64_t>(ty == SymbolicExprType::kMod ? 1 : 0)
+               : std::nullopt;
   }
   return expr == dim_or_sym ? 1 : 0;
 }
 
-int64_t GetAlignmentOfRemainder(SymbolicExpr expr, SymbolicExpr dim_or_sym) {
+uint64_t GetAlignmentOfRemainder(SymbolicExpr expr, SymbolicExpr dim_or_sym) {
+  if (expr == dim_or_sym) {
+    return 0;
+  }
+  if (expr.GetType() == SymbolicExprType::kAdd) {
+    llvm::SmallVector<SymbolicExpr, 8> ts;
+    FlattenAdd(expr, ts);
+    uint64_t a = 0;
+    int64_t c = 0, n = 0;
+    for (SymbolicExpr t : ts) {
+      if (t.GetType() != SymbolicExprType::kConstant) {
+        a = std::gcd(a, GetAlignmentOfRemainder(t, dim_or_sym));
+      } else if (!llvm::AddOverflow(c, t.GetValue(), n)) {
+        c = n;
+      } else {
+        a = std::gcd(
+            a, std::gcd(SafeAbs(std::exchange(c, 0)), SafeAbs(t.GetValue())));
+      }
+    }
+    return c ? std::gcd(a, SafeAbs(c)) : a;
+  }
   if (expr.IsBinaryOp()) {
     auto lhs_align = GetAlignmentOfRemainder(expr.GetLHS(), dim_or_sym);
     auto rhs_align = GetAlignmentOfRemainder(expr.GetRHS(), dim_or_sym);
-
-    std::optional<int64_t> rhs_cst = std::nullopt;
-    if (expr.GetRHS().GetType() == SymbolicExprType::kConstant) {
-      rhs_cst = expr.GetRHS().GetValue();
+    SymbolicExprType ty = expr.GetType();
+    if (ty == SymbolicExprType::kMul) {
+      int tz = absl::countr_zero(lhs_align) + absl::countr_zero(rhs_align);
+      return !lhs_align || !rhs_align
+                 ? 0
+                 : (lhs_align <=
+                            std::numeric_limits<uint64_t>::max() / rhs_align
+                        ? lhs_align * rhs_align
+                        : uint64_t{1} << std::min(63, tz));
     }
-
-    switch (expr.GetType()) {
-      case SymbolicExprType::kAdd:
-        if (expr.GetLHS() == dim_or_sym) return rhs_align;
-        if (expr.GetRHS() == dim_or_sym) return lhs_align;
-        return std::gcd(lhs_align, rhs_align);
-      case SymbolicExprType::kMul:
-        return lhs_align * rhs_align;
-      case SymbolicExprType::kFloorDiv:
-      case SymbolicExprType::kCeilDiv:
-        return 1;
-      case SymbolicExprType::kMod:
-        // (a * c) % (b * c) = (a % b) * c.
-        return std::gcd(lhs_align, rhs_align);
-      default:
-        llvm_unreachable("expr is none of the binary expressions");
+    return ty == SymbolicExprType::kMin || ty == SymbolicExprType::kMax ||
+                   PosRhs(expr, SymbolicExprType::kMod)
+               ? std::gcd(lhs_align, rhs_align)
+               : 1;
+  }
+  return expr.GetType() == SymbolicExprType::kConstant
+             ? SafeAbs(expr.GetValue())
+             : 1;
+}
+bool MatchesQuot(SymbolicExpr q, SymbolicExpr x, int64_t c1, SymbolicExpr iv,
+                 int64_t v) {
+  int64_t d = PosRhs(q, SymbolicExprType::kFloorDiv);
+  if (!d || c1 % d) {
+    return false;
+  }
+  SymbolicExpr n = q.GetLHS(), c0 = CreateSymbolicConstant(0, x.GetContext());
+  if (d == c1) {
+    return n == x || (CanScale(n, 1) && CanScale(x, 1) &&
+                      n.Canonicalize() == x.Canonicalize());
+  }
+  SymbolicExpr n0 = n.Replace(iv, c0);
+  return v > 1 && c1 / d >= v && CanScale(x, 1) && CanScale(n0, c1 / d) &&
+         GetStride(n, iv, v) == 0 && GetStride(x, iv, v) == 1 &&
+         (n0 * (c1 / d)).Canonicalize() == x.Replace(iv, c0).Canonicalize();
+}
+SymbolicExpr FoldMixedRadix(SymbolicExpr e, SymbolicExpr iv, int64_t v) {
+  if (!e.IsBinaryOp()) {
+    return e;
+  }
+  if (e.GetType() != SymbolicExprType::kAdd) {
+    SymbolicExpr l = FoldMixedRadix(e.GetLHS(), iv, v),
+                 r = FoldMixedRadix(e.GetRHS(), iv, v);
+    return l == e.GetLHS() && r == e.GetRHS()
+               ? e
+               : CreateSymbolicBinaryOp(e.GetType(), l, r, e.GetContext());
+  }
+  llvm::SmallVector<SymbolicExpr, 8> ts;
+  FlattenAdd(e, ts);
+  bool dirty = false, step = true;
+  for (SymbolicExpr& t : ts) {
+    SymbolicExpr f = FoldMixedRadix(t, iv, v);
+    dirty |= f != t;
+    t = f;
+  }
+  while (step) {
+    step = false;
+    for (size_t i = 0; i < ts.size() && !step; ++i) {
+      int64_t c1 = PosRhs(ts[i], SymbolicExprType::kMod);
+      for (size_t j = 0; c1 && j < ts.size() && !step; ++j) {
+        if (i == j || PosRhs(ts[j], SymbolicExprType::kMul) != c1) {
+          continue;
+        }
+        SymbolicExpr x = ts[i].GetLHS(), q = ts[j].GetLHS();
+        int64_t p = 0, c2 = PosRhs(q, SymbolicExprType::kMod);
+        bool r1 = MatchesQuot(q, x, c1, iv, v);
+        if (!r1 && (!c2 || llvm::MulOverflow(c1, c2, p) ||
+                    !MatchesQuot(q.GetLHS(), x, c1, iv, v))) {
+          continue;
+        }
+        ts[i] = r1 ? x : x % p;
+        ts.erase(ts.begin() + j);
+        step = dirty = true;
+      }
     }
   }
-  if (expr.GetType() == SymbolicExprType::kConstant) {
-    return expr.GetValue();
+  for (size_t i = 1; dirty && i < ts.size(); ++i) {
+    ts[0] = ts[0] + ts[i];
   }
-  return 1;
+  return dirty ? ts[0] : e;
 }
 
 // Attempts to extract the vector type for the given loop. This means:
@@ -213,55 +338,94 @@ std::optional<Value> GetVectorBaseIndices(Value index, scf::ForOp loop,
   if (index == induction_var) {
     return arith::ConstantIndexOp::create(b, 0);
   }
-
   auto apply_indexing =
       mlir::dyn_cast_or_null<ApplyIndexingOp>(index.getDefiningOp());
   if (!apply_indexing) {
     return std::nullopt;
   }
-
-  // We don't generate these, but they are allowed in theory.
-  if (apply_indexing->getNumResults() != 1) {
-    return std::nullopt;
-  }
-  auto map = apply_indexing.getSymbolicMap();
-
-  int induction_var_operand_index;
-  SymbolicExpr induction_var_expr;
-  for (auto [index, operand] : llvm::enumerate(apply_indexing.getOperands())) {
-    if (operand == induction_var) {
-      if (induction_var_expr) {
-        // The induction variable should be used only once.
+  mlir::MLIRContext* ctx = b.getContext();
+  int64_t v = vector_type.getNumElements();
+  SymbolicExpr iv = CreateDimExpr(0, ctx);
+  llvm::SmallVector<Value, 8> leaves;
+  std::vector<IndexingMap::Variable> vars;
+  llvm::DenseMap<Value, unsigned> ids;
+  llvm::DenseMap<Value, std::pair<SymbolicExpr, bool>> memo;
+  bool inloop = false, ok = true;
+  auto out = [&](Value x) {
+    return x.getParentRegion()->isProperAncestor(&loop.getBodyRegion());
+  };
+  using Comp = std::optional<std::pair<SymbolicExpr, bool>>;
+  std::function<Comp(Value, int)> comp = [&](Value val, int d) -> Comp {
+    if (auto it = memo.find(val); it != memo.end()) {
+      return it->second;
+    }
+    auto res = mlir::cast<mlir::OpResult>(val);
+    IndexingMap m =
+        mlir::cast<ApplyIndexingOp>(res.getOwner()).getIndexingMap();
+    ok &= !m.GetRTVarsCount() && !m.IsUndefined() && !m.IsKnownEmpty();
+    int64_t nd = m.GetDimensionCount();
+    llvm::SmallVector<SymbolicExpr, 8> subs;
+    bool has_iv = false;
+    for (auto [i, a] : llvm::enumerate(res.getOwner()->getOperands())) {
+      auto p = a.getDefiningOp<ApplyIndexingOp>();
+      if (a == induction_var) {
+        subs.push_back(iv);
+        has_iv = true;
+      } else if (p && d < 8 &&
+                 (!out(a) || !p.getIndexingMap().GetRTVarsCount())) {
+        auto sub = comp(a, d + 1);
+        if (!sub) {
+          return std::nullopt;
+        }
+        subs.push_back(sub->first);
+        has_iv |= sub->second;
+        inloop |= !out(a);
+      } else if (out(a)) {
+        int64_t k = static_cast<int64_t>(i);
+        const auto& bnd =
+            k < nd ? m.GetDimensionBound(k) : m.GetSymbolBound(k - nd);
+        auto [it, ins] = ids.try_emplace(a, leaves.size());
+        if (ins) {
+          leaves.push_back(a);
+          vars.emplace_back(bnd);
+        }
+        vars[it->second].bounds = vars[it->second].bounds.Intersect(bnd);
+        ok &= vars[it->second].bounds.IsFeasible();
+        subs.push_back(CreateDimExpr(it->second + 1, ctx));
+      } else {
         return std::nullopt;
       }
-      induction_var_operand_index = index;
-      induction_var_expr = CreateSymbolicVariable(index, b.getContext());
-    } else if (!operand.getParentRegion()->isProperAncestor(
-                   &loop.getBodyRegion())) {
-      // If the operand is defined inside the loop, we can't hoist the
-      // apply_indexing outside the loop.
-      return std::nullopt;
     }
-  }
-  if (!induction_var_expr) {
+    SymbolicExpr r = m.GetSymbolicMap().GetResult(res.getResultNumber());
+    return !out(val) && !has_iv
+               ? Comp{}
+               : Comp(memo[val] = {r.ReplaceVariables(subs), has_iv});
+  };
+  auto c = comp(index, 0);
+  SymbolicExpr f = c && c->second ? FoldMixedRadix(c->first, iv, v) : iv;
+  if (!c || !c->second || GetStride(f, iv, v) != 1 ||
+      GetAlignmentOfRemainder(f, iv) % v) {
     return std::nullopt;
   }
-
-  if (GetStride(map.GetResult(0), induction_var_expr) != 1) {
-    // The indexing map is not contiguous in the vectorized dimension.
+  if (f == c->first && !inloop && apply_indexing->getNumResults() == 1) {
+    auto ops = llvm::to_vector(apply_indexing.getOperands());
+    absl::c_replace(ops, induction_var,
+                    Value{arith::ConstantIndexOp::create(b, 0)});
+    return ApplyIndexingOp::create(b, ops, apply_indexing.getIndexingMap())
+        ->getResult(0);
+  }
+  llvm::SmallVector<SymbolicExpr, 8> bsubs{CreateSymbolicConstant(0, ctx)};
+  for (size_t i = 0; i < leaves.size(); ++i) {
+    bsubs.push_back(CreateDimExpr(i, ctx));
+  }
+  SymbolicExpr base = f.ReplaceVariables(bsubs);
+  if (!ok || !CanScale(base, 1)) {
     return std::nullopt;
   }
-
-  if (GetAlignmentOfRemainder(map.GetResult(0), induction_var_expr) %
-      vector_type.getNumElements()) {
-    return std::nullopt;
-  }
-
-  auto operands = llvm::to_vector(apply_indexing.getOperands());
-  operands[induction_var_operand_index] = arith::ConstantIndexOp::create(b, 0);
-
-  return ApplyIndexingOp::create(b, operands, apply_indexing.getIndexingMap())
-      ->getResult(0);
+  IndexingMap bmap(SymbolicMap::Get(ctx, leaves.size(), 0, {base}),
+                   std::move(vars), {}, {});
+  bmap.Simplify();
+  return ApplyIndexingOp::create(b, leaves, bmap)->getResult(0);
 }
 
 bool IsSubByteIntOrFloatType(mlir::Type type) {

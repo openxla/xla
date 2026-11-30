@@ -152,9 +152,15 @@ func.func @read_with_non_simplified_indexing_map(%arg0: tensor<48xi8>) -> (i8) {
   }
   return %outer : i8
 }
-// Currently we are not able to vectorize this!
+// CHECK: #[[$MAP:.*]] = #xla.indexing_map<"(d0) -> ((d0 mod 12) * 4), domain: d0 in [0, 15]">
 // CHECK-LABEL: @read_with_non_simplified_indexing_map
-// CHECK-NOT: vector.transfer_read
+// CHECK-SAME:     (%[[ARG0:.*]]: tensor<48xi8>)
+// CHECK-DAG:   %[[C0:.*]] = arith.constant 0 : index
+// CHECK:       scf.for %[[I:[^ ]+]] = %[[C0]]
+// CHECK:         %[[BASE:.*]] = xla.apply_indexing #[[$MAP]](%[[I]])
+// CHECK-NEXT:    %[[V:.*]] = vector.transfer_read %[[ARG0]][%[[BASE]]], {{.*}} : tensor<48xi8>, vector<4xi8>
+// CHECK-NEXT:    scf.for %[[J:[^ ]+]] = %[[C0]]
+// CHECK-NEXT:      vector.extract %[[V]][%[[J]]] : i8 from vector<4xi8>
 
 // -----
 
@@ -993,3 +999,205 @@ func.func @no_fold_mismatched_vector_size(
 // CHECK: scf.for {{.*}} -> (vector<2xf32>)
 // CHECK: vector.transfer_write {{.*}} : vector<2xf32>, tensor<16xf32>
 // CHECK-NOT: vector.transfer_write {{.*}} : vector<4xf32>
+
+// -----
+
+// 3D 320x800x3 mixed-radix expression with pre-simplified floordiv-600 quotient
+// (b/476977631): folds to zero-division aligned base d0 * 4 + d1 * 512.
+#map_3d = #xla.indexing_map<
+  "(d0, d1)[s0] -> ((((d0 * 4 + d1 * 512 + s0) floordiv 3) mod 800) * 3 +"
+  " (((d1 * 128 + d0) floordiv 600) mod 320) * 2400 +"
+  " (d0 * 4 + d1 * 512 + s0) mod 3),"
+  "domain: d0 in [0, 127], d1 in [0, 1499], s0 in [0, 3]">
+func.func @mixed_radix_3d_presimplified(
+    %arg0: tensor<768000xi8>, %d0: index, %d1: index) -> i8 {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %init = arith.constant 0 : i8
+  %res = scf.for %j = %c0 to %c4 step %c1 iter_args(%acc = %init) -> i8 {
+    %idx = xla.apply_indexing #map_3d(%d0, %d1)[%j]
+    %val = tensor.extract %arg0[%idx] : tensor<768000xi8>
+    %sum = arith.addi %acc, %val : i8
+    scf.yield %sum : i8
+  }
+  return %res : i8
+}
+// CHECK: #[[$MAP3D:.*]] = #xla.indexing_map<"(d0, d1) -> (d0 * 4 + d1 * 512), domain: d0 in [0, 127], d1 in [0, 1499]">
+// CHECK-LABEL: @mixed_radix_3d_presimplified
+// CHECK-SAME:     (%[[ARG0:.*]]: tensor<768000xi8>, %[[D0:.*]]: index, %[[D1:.*]]: index)
+// CHECK:       %[[BASE:.*]] = xla.apply_indexing #[[$MAP3D]](%[[D0]], %[[D1]])
+// CHECK-NEXT:  vector.transfer_read %[[ARG0]][%[[BASE]]], {{.*}} : tensor<768000xi8>, vector<4xi8>
+
+// -----
+
+// 3D 10x8x3 mixed-radix expression with pre-simplified scale = 8 > V = 4.
+#map_scale8 = #xla.indexing_map<
+  "(d0)[s0] -> ((((d0 * 8 + s0) floordiv 3) mod 8) * 3 +"
+  " ((d0 floordiv 3) mod 10) * 24 + (d0 * 8 + s0) mod 3),"
+  "domain: d0 in [0, 29], s0 in [0, 3]">
+func.func @mixed_radix_presimplified_wider_scale(
+    %arg0: tensor<240xi8>, %d0: index) -> i8 {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %init = arith.constant 0 : i8
+  %res = scf.for %j = %c0 to %c4 step %c1 iter_args(%acc = %init) -> i8 {
+    %idx = xla.apply_indexing #map_scale8(%d0)[%j]
+    %val = tensor.extract %arg0[%idx] : tensor<240xi8>
+    %sum = arith.addi %acc, %val : i8
+    scf.yield %sum : i8
+  }
+  return %res : i8
+}
+// CHECK: #[[$MAPS8:.*]] = #xla.indexing_map<"(d0) -> (d0 * 8), domain: d0 in [0, 29]">
+// CHECK-LABEL: @mixed_radix_presimplified_wider_scale
+// CHECK:       %[[BASE:.*]] = xla.apply_indexing #[[$MAPS8]]
+// CHECK-NEXT:  vector.transfer_read {{.*}}[%[[BASE]]], {{.*}} : tensor<240xi8>, vector<4xi8>
+
+// -----
+
+// Unfolded multi-result, multi-use ApplyIndexingOp chain for s8[240000,3]
+// negate (b/476977631): vectorizes both read and write with one 4-aligned base.
+#delin = #xla.indexing_map<
+  "(d0, d1)[s0] -> (((d0 * 4 + d1 * 512 + s0) floordiv 3) mod 240000,"
+  " (d0 * 4 + d1 * 512 + s0) mod 3),"
+  "domain: d0 in [0, 127], d1 in [0, 1406], s0 in [0, 3]">
+#lin = #xla.indexing_map<
+  "(d0, d1) -> (d0 * 3 + d1), domain: d0 in [0, 239999], d1 in [0, 2]">
+func.func @unfolded_chain_s8_240000x3_negate(
+    %in: tensor<720000xi8>, %out: tensor<720000xi8>,
+    %d0: index, %d1: index) -> tensor<720000xi8> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %zero = arith.constant 0 : i8
+  %res = scf.for %j = %c0 to %c4 step %c1
+      iter_args(%iter = %out) -> tensor<720000xi8> {
+    %coords:2 = xla.apply_indexing #delin(%d0, %d1)[%j]
+    %ridx = xla.apply_indexing #lin(%coords#0, %coords#1)
+    %val = tensor.extract %in[%ridx] : tensor<720000xi8>
+    %neg = arith.subi %zero, %val : i8
+    %widx = xla.apply_indexing #lin(%coords#0, %coords#1)
+    %ins = tensor.insert %neg into %iter[%widx] : tensor<720000xi8>
+    scf.yield %ins : tensor<720000xi8>
+  }
+  return %res : tensor<720000xi8>
+}
+// CHECK: #[[$MAP240K:.*]] = #xla.indexing_map<"(d0, d1) -> (((d1 * 128 + d0) mod 180000) * 4), domain: d0 in [0, 127], d1 in [0, 1406]">
+// CHECK-LABEL: @unfolded_chain_s8_240000x3_negate
+// CHECK-SAME:     (%[[IN:.*]]: tensor<720000xi8>, %[[OUT:.*]]: tensor<720000xi8>, %[[D0:.*]]: index, %[[D1:.*]]: index)
+// CHECK:       %[[BASE:.*]] = xla.apply_indexing #[[$MAP240K]](%[[D0]], %[[D1]])
+// CHECK:       vector.transfer_read %[[IN]][%[[BASE]]], {{.*}} : tensor<720000xi8>, vector<4xi8>
+// CHECK-NOT:   xla.apply_indexing
+// CHECK:       vector.transfer_write {{.*}}, %[[OUT]][%[[BASE]]]{{.*}} : vector<4xi8>, tensor<720000xi8>
+
+// -----
+
+// Wrapping 17x3 = 51 is not divisible by 4: must not vectorize even in a
+// 4-aligned backing buffer.
+#map_wrap51 = #xla.indexing_map<
+  "(d0)[s0] -> ((((d0 * 4 + s0) floordiv 3) mod 17) * 3 + (d0 * 4 + s0) mod 3),"
+  "domain: d0 in [0, 15], s0 in [0, 3]">
+func.func @no_vectorize_wrapping_mixed_radix(
+    %arg0: tensor<64xi8>, %d0: index) -> i8 {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %init = arith.constant 0 : i8
+  %res = scf.for %j = %c0 to %c4 step %c1 iter_args(%acc = %init) -> i8 {
+    %idx = xla.apply_indexing #map_wrap51(%d0)[%j]
+    %val = tensor.extract %arg0[%idx] : tensor<64xi8>
+    %sum = arith.addi %acc, %val : i8
+    scf.yield %sum : i8
+  }
+  return %res : i8
+}
+// CHECK-LABEL: @no_vectorize_wrapping_mixed_radix
+// CHECK-NOT:   vector.transfer_read
+
+// -----
+
+// Split additive constants across a parent ApplyIndexingOp plus kMin/kMax
+// remainder alignment.
+#split_outer = #xla.indexing_map<"(d0) -> (d0 * 4 + 2), domain: d0 in [0, 14]">
+#split_inner = #xla.indexing_map<
+  "(d0, d1)[s0] -> (d0 + min(d1 * 4, 8) + max(d1 * 8, 4) + s0 + 2),"
+  "domain: d0 in [0, 62], d1 in [0, 3], s0 in [0, 3]">
+func.func @split_constant_and_minmax_alignment(
+    %arg0: tensor<128xi8>, %d0: index, %d1: index) -> i8 {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %init = arith.constant 0 : i8
+  %off = xla.apply_indexing #split_outer(%d0)
+  %res = scf.for %j = %c0 to %c4 step %c1 iter_args(%acc = %init) -> i8 {
+    %idx = xla.apply_indexing #split_inner(%off, %d1)[%j]
+    %val = tensor.extract %arg0[%idx] : tensor<128xi8>
+    %sum = arith.addi %acc, %val : i8
+    scf.yield %sum : i8
+  }
+  return %res : i8
+}
+// CHECK-LABEL: @split_constant_and_minmax_alignment
+// CHECK:       vector.transfer_read {{.*}} : tensor<128xi8>, vector<4xi8>
+
+// -----
+
+// Overflow-safe alignment on >UINT64_MAX stride products and INT64_MIN offsets,
+// and rejection of odd >UINT64_MAX products, iv-dependent divisors, and
+// overflowing CanScale constants.
+#huge_aligned = #xla.indexing_map<
+  "(d0, d1, d2, d3)[s0] -> ("
+  "min(d0 * 1099511627776, d1 * 1099511627776) * "
+  "min(d2 * 1099511627776, d3 * 1099511627776) + s0),"
+  "domain: d0 in [0, 1], d1 in [0, 1], d2 in [0, 1], d3 in [0, 1], s0 in [0, 3]">
+#huge_odd = #xla.indexing_map<
+  "(d0, d1, d2, d3)[s0] -> ("
+  "min(d0 * 1099511627777, d1 * 1099511627777) * "
+  "min(d2 * 1099511627777, d3 * 1099511627777) + s0),"
+  "domain: d0 in [0, 1], d1 in [0, 1], d2 in [0, 1], d3 in [0, 1], s0 in [0, 3]">
+#i64_min = #xla.indexing_map<
+  "(d0)[s0] -> (d0 * 4 + s0 - 9223372036854775804),"
+  "domain: d0 in [0, 3], s0 in [0, 3]">
+#canscale_ovf = #xla.indexing_map<
+  "(d0)[s0] -> (((d0 * 4 + s0) mod 15) + ((d0 * 4611686018427387904) floordiv 3) * 15),"
+  "domain: d0 in [0, 3], s0 in [0, 3]">
+#iv_div = #xla.indexing_map<
+  "(d0)[s0] -> (d0 * 4 + s0 + (8 mod (s0 floordiv 4)) * 4),"
+  "domain: d0 in [0, 3], s0 in [0, 3]">
+func.func @overflow_and_zero_divisor_safety(
+    %a: tensor<64xi8>, %b: tensor<64xi8>, %c: tensor<64xi8>, %d: tensor<64xi8>,
+    %e: tensor<64xi8>, %d0: index, %d1: index, %d2: index, %d3: index) -> i8 {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %init = arith.constant 0 : i8
+  %r = scf.for %j = %c0 to %c4 step %c1 iter_args(%acc = %init) -> i8 {
+    %i0 = xla.apply_indexing #huge_aligned(%d0, %d1, %d2, %d3)[%j]
+    %i1 = xla.apply_indexing #huge_odd(%d0, %d1, %d2, %d3)[%j]
+    %i2 = xla.apply_indexing #i64_min(%d0)[%j]
+    %i3 = xla.apply_indexing #iv_div(%d0)[%j]
+    %i4 = xla.apply_indexing #canscale_ovf(%d0)[%j]
+    %v0 = tensor.extract %a[%i0] : tensor<64xi8>
+    %v1 = tensor.extract %b[%i1] : tensor<64xi8>
+    %v2 = tensor.extract %c[%i2] : tensor<64xi8>
+    %v3 = tensor.extract %d[%i3] : tensor<64xi8>
+    %v4 = tensor.extract %e[%i4] : tensor<64xi8>
+    %s0 = arith.addi %acc, %v0 : i8
+    %s1 = arith.addi %s0, %v1 : i8
+    %s2 = arith.addi %s1, %v2 : i8
+    %s3 = arith.addi %s2, %v3 : i8
+    %s4 = arith.addi %s3, %v4 : i8
+    scf.yield %s4 : i8
+  }
+  return %r : i8
+}
+// CHECK-LABEL: @overflow_and_zero_divisor_safety
+// CHECK-SAME:     (%[[A:.*]]: tensor<64xi8>, %[[B:.*]]: tensor<64xi8>, %[[C:.*]]: tensor<64xi8>, %[[D:.*]]: tensor<64xi8>, %[[E:.*]]: tensor<64xi8>,
+// CHECK-DAG:   vector.transfer_read %[[A]]{{.*}} : tensor<64xi8>, vector<4xi8>
+// CHECK-DAG:   vector.transfer_read %[[C]]{{.*}} : tensor<64xi8>, vector<4xi8>
+// CHECK-NOT:   vector.transfer_read
+// CHECK-DAG:   tensor.extract %[[B]]
+// CHECK-DAG:   tensor.extract %[[D]]
+// CHECK-DAG:   tensor.extract %[[E]]
