@@ -20,8 +20,8 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
-#include <variant>
 
+#include "absl/base/call_once.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/status/statusor.h"
@@ -100,17 +100,19 @@ class DevicePlacement {
   };
 
   // Borrows the assignment for this execution. Without a supplied logical ID,
-  // the first query resolves the coordinates for all copies of this placement.
+  // the first query caches the coordinates or the lookup error.
   DevicePlacement(const DeviceAssignment* assignment, GlobalDeviceId device_id,
                   std::optional<LogicalDeviceId> logical_id = std::nullopt);
+  DevicePlacement(DevicePlacement&& other) noexcept;
+  DevicePlacement& operator=(DevicePlacement&& other) noexcept;
 
   absl::StatusOr<Coordinates> GetCoordinates() const;
 
  private:
-  struct LookupCache;
-
-  // A null cache represents an execution without a device assignment.
-  std::variant<std::shared_ptr<LookupCache>, Coordinates> placement_;
+  const DeviceAssignment* assignment_ = nullptr;
+  GlobalDeviceId device_id_;
+  mutable std::optional<absl::StatusOr<Coordinates>> coordinates_;
+  mutable std::optional<absl::once_flag> lookup_once_;
 };
 
 }  // namespace xla

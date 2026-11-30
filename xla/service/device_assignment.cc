@@ -20,7 +20,6 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <utility>
-#include <variant>
 
 #include "absl/base/call_once.h"
 #include "absl/container/flat_hash_map.h"
@@ -42,46 +41,54 @@ static DevicePlacement::Coordinates CoordinatesFor(
           assignment.computation_count()};
 }
 
-struct DevicePlacement::LookupCache {
-  LookupCache(const DeviceAssignment& assignment, GlobalDeviceId device_id)
-      : assignment(assignment), device_id(device_id) {}
-
-  const DeviceAssignment& assignment;
-  GlobalDeviceId device_id;
-  absl::once_flag once;
-  absl::StatusOr<Coordinates> coordinates;
-};
-
 DevicePlacement::DevicePlacement(const DeviceAssignment* assignment,
                                  GlobalDeviceId device_id,
-                                 std::optional<LogicalDeviceId> logical_id) {
-  if (assignment == nullptr) return;
-  if (logical_id) {
-    placement_ = CoordinatesFor(*assignment, *logical_id);
+                                 std::optional<LogicalDeviceId> logical_id)
+    : assignment_(assignment), device_id_(device_id) {
+  if (assignment != nullptr && logical_id) {
+    coordinates_.emplace(CoordinatesFor(*assignment, *logical_id));
   } else {
-    placement_ = std::make_shared<LookupCache>(*assignment, device_id);
+    lookup_once_.emplace();
   }
+}
+
+DevicePlacement::DevicePlacement(DevicePlacement&& other) noexcept {
+  *this = std::move(other);
+}
+
+DevicePlacement& DevicePlacement::operator=(DevicePlacement&& other) noexcept {
+  if (this == &other) return *this;
+  assignment_ = other.assignment_;
+  device_id_ = other.device_id_;
+  coordinates_ = std::move(other.coordinates_);
+  // A once_flag cannot move. Only an unresolved placement needs a fresh flag.
+  if (coordinates_) {
+    lookup_once_.reset();
+  } else {
+    lookup_once_.emplace();
+  }
+  return *this;
 }
 
 absl::StatusOr<DevicePlacement::Coordinates> DevicePlacement::GetCoordinates()
     const {
-  if (const auto* resolved = std::get_if<Coordinates>(&placement_)) {
-    return *resolved;
+  if (lookup_once_) {
+    absl::call_once(*lookup_once_, [this] {
+      if (assignment_ == nullptr) {
+        coordinates_.emplace(
+            FailedPrecondition("Logical device information requires an "
+                               "execution device assignment"));
+        return;
+      }
+      auto id = assignment_->LogicalIdForDevice(device_id_);
+      if (!id.ok()) {
+        coordinates_.emplace(id.status());
+        return;
+      }
+      coordinates_.emplace(CoordinatesFor(*assignment_, *id));
+    });
   }
-  const auto& cache = std::get<std::shared_ptr<LookupCache>>(placement_);
-  if (!cache) {
-    return FailedPrecondition(
-        "Logical device information requires an execution device assignment");
-  }
-  absl::call_once(cache->once, [&] {
-    auto id = cache->assignment.LogicalIdForDevice(cache->device_id);
-    if (!id.ok()) {
-      cache->coordinates = id.status();
-      return;
-    }
-    cache->coordinates = CoordinatesFor(cache->assignment, *id);
-  });
-  return cache->coordinates;
+  return *coordinates_;
 }
 
 absl::StatusOr<DeviceAssignment::LogicalID>

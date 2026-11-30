@@ -184,17 +184,19 @@ TEST(ThunkTest, LogicalDeviceIdErrorsDoNotPreventExecutionSetup) {
   run_options.set_device_assignment(&assignment);
   ASSERT_OK_AND_ASSIGN(params,
                        Thunk::CollectiveExecuteParams::Create(&run_options));
-  auto placement = params.device_placement;
   EXPECT_THAT(params.device_placement.GetCoordinates(),
               StatusIs(absl::StatusCode::kInternal));
 
   assignment(0, 0) = 7;
+  EXPECT_THAT(params.device_placement.GetCoordinates(),
+              StatusIs(absl::StatusCode::kInternal));
+  auto placement = std::move(params.device_placement);
   EXPECT_THAT(placement.GetCoordinates(),
               StatusIs(absl::StatusCode::kInternal));
   ASSERT_OK_AND_ASSIGN(params,
                        Thunk::CollectiveExecuteParams::Create(&run_options));
-  EXPECT_THAT(params.device_placement.GetCoordinates(),
-              IsOkAndHolds(FieldsAre(0, 0, 1, 1)));
+  placement = std::move(params.device_placement);
+  EXPECT_THAT(placement.GetCoordinates(), IsOkAndHolds(FieldsAre(0, 0, 1, 1)));
 }
 
 }  // namespace
