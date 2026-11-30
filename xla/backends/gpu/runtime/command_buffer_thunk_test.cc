@@ -380,9 +380,12 @@ TEST(CommandBufferThunkTest, CachedDynamicAllocationsTrackAddressChanges) {
 
   // The destination is persistent and the source is dynamic. The persistent
   // allocation indices stay the same for the lifetime of the thunk.
+  // The indices are kept in a named vector because the params only hold a span
+  // over them, which must outlive every execution below.
+  std::vector<BufferAllocation::Index> persistent_alloc_indices = {1};
   TestThunkParams params(stream_executor, &ab, stream.get());
   params.WithCommandBufferTraceStream(stream.get())
-      .WithPersistentAllocIndices({1});
+      .WithPersistentAllocIndices(persistent_alloc_indices);
   auto execute = [&](BufferAllocations& allocations) {
     return thunk.ExecuteOnStream(
         params.WithBufferAllocations(&allocations).ExecuteParams());
