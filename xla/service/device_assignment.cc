@@ -65,28 +65,20 @@ struct DevicePlacement::DeferredLookup {
   absl::StatusOr<Coordinates> coordinates;
 };
 
-DevicePlacement::DevicePlacement(const DeviceAssignment& assignment,
-                                 GlobalDeviceId device_id)
-    : placement_(LookupCoordinates(assignment, device_id)) {}
-
-DevicePlacement DevicePlacement::ForExecution(
-    const DeviceAssignment* assignment, GlobalDeviceId device_id,
-    std::optional<LogicalDeviceId> logical_id) {
-  DevicePlacement placement;
-  if (assignment == nullptr) return placement;
+DevicePlacement::DevicePlacement(const DeviceAssignment* assignment,
+                                 GlobalDeviceId device_id,
+                                 std::optional<LogicalDeviceId> logical_id) {
+  if (assignment == nullptr) return;
   if (logical_id) {
-    placement.placement_ = CoordinatesFor(*assignment, *logical_id);
+    placement_ = CoordinatesFor(*assignment, *logical_id);
   } else {
-    placement.placement_ =
-        std::make_shared<DeferredLookup>(*assignment, device_id);
+    placement_ = std::make_shared<DeferredLookup>(*assignment, device_id);
   }
-  return placement;
 }
 
 absl::StatusOr<DevicePlacement::Coordinates> DevicePlacement::GetCoordinates()
     const {
-  if (const auto* resolved =
-          std::get_if<absl::StatusOr<Coordinates>>(&placement_)) {
+  if (const auto* resolved = std::get_if<Coordinates>(&placement_)) {
     return *resolved;
   }
   const auto& lookup = std::get<std::shared_ptr<DeferredLookup>>(placement_);

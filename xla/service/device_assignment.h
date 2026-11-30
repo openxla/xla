@@ -32,8 +32,6 @@ limitations under the License.
 
 namespace xla {
 
-class DevicePlacement;
-
 // Class that represents the device assignment for a set of XLA replicated
 // computations. Rows are replicas and columns are computations.
 // For R replicas and C computations, R * C devices are required
@@ -52,7 +50,6 @@ class DeviceAssignment : public Array2D<int64_t> {
   int computation_count() const { return width(); }
 
   using LogicalID = LogicalDeviceId;
-  using Placement = DevicePlacement;
 
   int64_t DeviceId(int replica, int computation) const {
     return (*this)(replica, computation);
@@ -102,24 +99,18 @@ class DevicePlacement {
     int partition_count;
   };
 
-  // Resolves a snapshot immediately. It can outlive the assignment.
-  DevicePlacement(const DeviceAssignment& assignment, GlobalDeviceId device_id);
-
   // Borrows the assignment for this execution. Without a supplied logical ID,
   // the first query resolves the coordinates for all copies of this placement.
-  static DevicePlacement ForExecution(
-      const DeviceAssignment* assignment, GlobalDeviceId device_id,
-      std::optional<LogicalDeviceId> logical_id = std::nullopt);
+  DevicePlacement(const DeviceAssignment* assignment, GlobalDeviceId device_id,
+                  std::optional<LogicalDeviceId> logical_id = std::nullopt);
 
   absl::StatusOr<Coordinates> GetCoordinates() const;
 
  private:
-  DevicePlacement() = default;
   struct DeferredLookup;
 
   // A null lookup represents an execution without a device assignment.
-  std::variant<std::shared_ptr<DeferredLookup>, absl::StatusOr<Coordinates>>
-      placement_;
+  std::variant<std::shared_ptr<DeferredLookup>, Coordinates> placement_;
 };
 
 }  // namespace xla

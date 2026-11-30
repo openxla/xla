@@ -82,7 +82,7 @@ struct CollectiveParams {
   // `xla_gpu_experimental_cache_nccl_window_in_communicator`).
   bool cache_nccl_window_in_communicator = false;
 
-  DeviceAssignment::Placement device_placement;
+  DevicePlacement device_placement;
 
  private:
   CollectiveParams(

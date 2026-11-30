@@ -221,8 +221,7 @@ class Thunk {
   // of XLA executables (multiple partitions and replicas).
   struct CollectiveExecuteParams {
     static absl::StatusOr<CollectiveExecuteParams> Create(
-        const ExecutableRunOptions* run_options,
-        std::optional<DeviceAssignment::Placement> placement = std::nullopt);
+        const ExecutableRunOptions* run_options);
 
     RunId run_id;
 
@@ -231,13 +230,13 @@ class Thunk {
 
     const DeviceAssignment* device_assignment = nullptr;
     CpuCollectives* collectives = nullptr;
-    DeviceAssignment::Placement device_placement;
+    DevicePlacement device_placement;
 
     CollectiveExecuteParams(
         RunId run_id, int64_t local_device_ordinal,
         GlobalDeviceId global_device_id,
         const DeviceAssignment* device_assignment, CpuCollectives* collectives,
-        std::optional<DeviceAssignment::Placement> placement = std::nullopt);
+        std::optional<DeviceAssignment::LogicalID> logical_id = std::nullopt);
   };
 
   //===--------------------------------------------------------------------===//
