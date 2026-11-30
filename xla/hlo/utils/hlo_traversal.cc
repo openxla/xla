@@ -280,6 +280,115 @@ class HloComputationFusion : public HloFusionInstructionAdaptor {
   const HloFusionAdaptor* parent_;
 };
 
+// See `HloFusionAdaptor::ForSubgraph`.
+class HloSubgraphFusion : public HloFusionInstructionAdaptor {
+ public:
+  HloSubgraphFusion(absl::Span<const HloInstruction* const> roots,
+                    absl::Span<const HloInstruction* const> boundary,
+                    const HloFusionAdaptor* parent)
+      : parent_(parent) {
+    CHECK(!roots.empty()) << "Subgraph has no roots";
+    computation_ = roots.front()->parent();
+    CHECK(computation_->IsFusionComputation())
+        << "Subgraph roots must be in a fusion computation";
+    absl::flat_hash_set<const HloInstruction*> boundary_set(boundary.begin(),
+                                                            boundary.end());
+    std::vector<const HloInstruction*> worklist;
+    for (const HloInstruction* root : roots) {
+      CHECK_EQ(root->parent(), computation_)
+          << "Roots must be in the same computation";
+      CHECK_NE(root->opcode(), HloOpcode::kTuple) << "Roots must not be tuples";
+      roots_.emplace_back(*root, parent_);
+      worklist.push_back(root);
+    }
+    // Reached parameters are contained so that they resolve to the fusion
+    // operands, but the walk does not go past them.
+    while (!worklist.empty()) {
+      const HloInstruction* instr = worklist.back();
+      worklist.pop_back();
+      if (boundary_set.contains(instr) || !contained_.insert(instr).second ||
+          instr->opcode() == HloOpcode::kParameter) {
+        continue;
+      }
+      worklist.insert(worklist.end(), instr->operands().begin(),
+                      instr->operands().end());
+    }
+    // The computation's post order, filtered to the subgraph, is a post order
+    // of the subgraph. Parameters are hidden, like in HloComputationFusion.
+    for (const HloInstruction* instr :
+         computation_->MakeInstructionPostOrder()) {
+      if (instr->opcode() != HloOpcode::kParameter &&
+          contained_.contains(instr)) {
+        post_order_.emplace_back(*instr, parent_);
+      }
+    }
+  }
+
+  bool ContainsInstruction(const HloInstruction* instruction) const override {
+    return contained_.contains(instruction);
+  }
+
+  absl::InlinedVector<HloInstructionAdaptor, 2> GetRoots() const override {
+    return roots_;
+  }
+
+  // Returns the leaves (fusion operands of reached parameters, and boundary
+  // instructions) once each, in order of first use.
+  absl::InlinedVector<const HloInstruction*, 2> GetParameters() const override {
+    absl::InlinedVector<const HloInstruction*, 2> leaves;
+    absl::flat_hash_set<const HloInstruction*> seen;
+    auto add_leaf = [&](const HloInstruction* instr) {
+      if (instr->opcode() != HloOpcode::kParameter &&
+          ContainsInstruction(instr)) {
+        return;
+      }
+      const HloInstruction* leaf = ResolveOperand(instr, *parent_);
+      if (seen.insert(leaf).second) {
+        leaves.push_back(leaf);
+      }
+    };
+    for (const HloInstructionAdaptor& instr : post_order_) {
+      absl::c_for_each(instr.instruction().operands(), add_leaf);
+    }
+    for (const HloInstructionAdaptor& root : roots_) {
+      add_leaf(&root.instruction());
+    }
+    return leaves;
+  }
+
+  const HloInstruction& FusionInstruction() const override {
+    return *computation_->FusionInstruction();
+  }
+
+  absl::InlinedVector<HloInstructionAdaptor, 2> MakeInstructionPostOrder()
+      const override {
+    return post_order_;
+  }
+
+  void ForEach(
+      const std::function<void(HloInstructionAdaptor)>& fn) const override {
+    absl::c_for_each(post_order_, fn);
+  }
+
+  std::string ToString() const override {
+    std::ostringstream ss;
+    // One line per instruction, without a trailing newline (like the other
+    // adaptors).
+    for (int64_t i = 0; i < post_order_.size(); ++i) {
+      ss << (i > 0 ? "\n" : "") << post_order_[i].ToString();
+    }
+    return ss.str();
+  }
+
+ private:
+  const HloComputation* computation_;
+  const HloFusionAdaptor* parent_;
+  absl::InlinedVector<HloInstructionAdaptor, 2> roots_;
+  // The subgraph's instructions plus the parameters it reaches.
+  absl::flat_hash_set<const HloInstruction*> contained_;
+  absl::InlinedVector<HloInstructionAdaptor, 2> post_order_;
+};
+
 }  // namespace
 
 HloFusionAdaptor::~HloFusionAdaptor() = default;
@@ -315,6 +424,17 @@ std::unique_ptr<HloFusionAdaptor> HloFusionAdaptor::ForComputation(
     const HloComputation* computation) {
   auto fusion_adaptor = absl::WrapUnique(new HloFusionAdaptor);
   fusion_adaptor->AddComputation(computation);
+  return fusion_adaptor;
+}
+
+/*static*/
+std::unique_ptr<HloFusionAdaptor> HloFusionAdaptor::ForSubgraph(
+    absl::Span<const HloInstruction* const> roots,
+    absl::Span<const HloInstruction* const> boundary) {
+  auto fusion_adaptor = absl::WrapUnique(new HloFusionAdaptor);
+  fusion_adaptor->fusion_instructions_.push_back(
+      std::make_unique<HloSubgraphFusion>(roots, boundary,
+                                          fusion_adaptor.get()));
   return fusion_adaptor;
 }
 
