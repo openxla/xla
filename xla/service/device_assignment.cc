@@ -42,22 +42,9 @@ static DevicePlacement::Coordinates CoordinatesFor(
           assignment.computation_count()};
 }
 
-static absl::StatusOr<DevicePlacement::Coordinates> LookupCoordinates(
-    const DeviceAssignment& assignment, GlobalDeviceId device_id) {
-  ABSL_ASSIGN_OR_RETURN(auto id, assignment.LogicalIdForDevice(device_id));
-  return CoordinatesFor(assignment, id);
-}
-
-struct DevicePlacement::DeferredLookup {
-  DeferredLookup(const DeviceAssignment& assignment, GlobalDeviceId device_id)
+struct DevicePlacement::LookupCache {
+  LookupCache(const DeviceAssignment& assignment, GlobalDeviceId device_id)
       : assignment(assignment), device_id(device_id) {}
-
-  absl::StatusOr<Coordinates> Get() {
-    absl::call_once(once, [this] {
-      coordinates = LookupCoordinates(assignment, device_id);
-    });
-    return coordinates;
-  }
 
   const DeviceAssignment& assignment;
   GlobalDeviceId device_id;
@@ -72,7 +59,7 @@ DevicePlacement::DevicePlacement(const DeviceAssignment* assignment,
   if (logical_id) {
     placement_ = CoordinatesFor(*assignment, *logical_id);
   } else {
-    placement_ = std::make_shared<DeferredLookup>(*assignment, device_id);
+    placement_ = std::make_shared<LookupCache>(*assignment, device_id);
   }
 }
 
@@ -81,10 +68,20 @@ absl::StatusOr<DevicePlacement::Coordinates> DevicePlacement::GetCoordinates()
   if (const auto* resolved = std::get_if<Coordinates>(&placement_)) {
     return *resolved;
   }
-  const auto& lookup = std::get<std::shared_ptr<DeferredLookup>>(placement_);
-  if (lookup) return lookup->Get();
-  return FailedPrecondition(
-      "Logical device information requires an execution device assignment");
+  const auto& cache = std::get<std::shared_ptr<LookupCache>>(placement_);
+  if (!cache) {
+    return FailedPrecondition(
+        "Logical device information requires an execution device assignment");
+  }
+  absl::call_once(cache->once, [&] {
+    auto id = cache->assignment.LogicalIdForDevice(cache->device_id);
+    if (!id.ok()) {
+      cache->coordinates = id.status();
+      return;
+    }
+    cache->coordinates = CoordinatesFor(cache->assignment, *id);
+  });
+  return cache->coordinates;
 }
 
 absl::StatusOr<DeviceAssignment::LogicalID>

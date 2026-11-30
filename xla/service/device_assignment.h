@@ -107,10 +107,10 @@ class DevicePlacement {
   absl::StatusOr<Coordinates> GetCoordinates() const;
 
  private:
-  struct DeferredLookup;
+  struct LookupCache;
 
-  // A null lookup represents an execution without a device assignment.
-  std::variant<std::shared_ptr<DeferredLookup>, Coordinates> placement_;
+  // A null cache represents an execution without a device assignment.
+  std::variant<std::shared_ptr<LookupCache>, Coordinates> placement_;
 };
 
 }  // namespace xla
