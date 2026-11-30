@@ -13,8 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <gmock/gmock.h>
-
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -22,6 +20,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -31,7 +30,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "absl/types/span.h"
-#include "tsl/platform/regexp.h"
 #include "xla/backends/gpu/hlo/transforms/sharded_weight_gradient.h"
 #include "xla/backends/gpu/tests/collective_ops_e2e_test_base.h"
 #include "xla/error_spec.h"
@@ -47,6 +45,7 @@ limitations under the License.
 #include "xla/tsl/platform/test.h"
 #include "xla/types.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/regexp.h"
 
 namespace xla {
 namespace {
@@ -259,7 +258,9 @@ class ShardedWeightGradientExecutionTest : public CollectiveOpsE2ETestBase {
 };
 
 TEST_F(ShardedWeightGradientExecutionTest, BothScatterAxes) {
-  if (device_count() < 2) GTEST_SKIP() << "Test requires two GPUs";
+  if (device_count() < 2) {
+    GTEST_SKIP() << "Test requires two GPUs";
+  }
   // Use a bandwidth-sized gradient and copy a sample of each shard to the host.
   constexpr absl::string_view hlo = R"(
 HloModule gradients, num_partitions=2
@@ -296,7 +297,9 @@ ENTRY main {
       }
       inputs[rank].push_back(std::move(input));
     }
-    for (Literal& input : inputs[rank]) args[rank].push_back(&input);
+    for (Literal& input : inputs[rank]) {
+      args[rank].push_back(&input);
+    }
   }
 
   auto config =

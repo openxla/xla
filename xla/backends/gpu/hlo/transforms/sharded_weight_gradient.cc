@@ -51,8 +51,9 @@ std::vector<int64_t> OperandOrder(const HloDotInstruction* dot, int operand) {
   const auto& k = operand == 0 ? d.lhs_contracting_dimensions()
                                : d.rhs_contracting_dimensions();
   const auto& shape = dot->operand(operand)->shape();
-  if (b.size() != 1 || k.empty() || shape.dimensions().size() != 2 + k.size())
+  if (b.size() != 1 || k.empty() || shape.dimensions().size() != 2 + k.size()) {
     return {};
+  }
   std::vector<int64_t> order{b[0]};
   order.insert(order.end(), k.begin(), k.end());
   for (int64_t i = 0; i < shape.dimensions().size(); ++i) {
@@ -64,7 +65,9 @@ std::vector<int64_t> OperandOrder(const HloDotInstruction* dot, int operand) {
   return order;
 }
 Hlo* Transpose(Hlo* input, const std::vector<int64_t>& perm) {
-  if (std::is_sorted(perm.begin(), perm.end())) return input;
+  if (std::is_sorted(perm.begin(), perm.end())) {
+    return input;
+  }
   return input->parent()->AddInstruction(Hlo::CreateTranspose(
       ShapeUtil::PermuteDimensions(perm, input->shape()), input, perm));
 }
@@ -85,18 +88,24 @@ bool Eligible(const HloReduceScatterInstruction* rs,
       dot->precision_config().algorithm() != PrecisionConfig::ALG_UNSET ||
       dot->sparsity_config().ByteSizeLong() ||
       dot->block_scaling_config().ByteSizeLong() ||
-      MatchReductionComputation(rs->to_apply()) != ReductionKind::SUM)
+      MatchReductionComputation(rs->to_apply()) != ReductionKind::SUM) {
     return false;
+  }
   const auto& groups = rs->replica_groups();
-  if (groups.size() != 1 || groups.front().replica_ids_size() != partitions)
+  if (groups.size() != 1 || groups.front().replica_ids_size() != partitions) {
     return false;
-  for (int i = 0; i < partitions; ++i)
-    if (groups.front().replica_ids(i) != i) return false;
+  }
+  for (int i = 0; i < partitions; ++i) {
+    if (groups.front().replica_ids(i) != i) {
+      return false;
+    }
+  }
   for (auto* operand : dot->operands()) {
     if (!operand->shape().is_static() ||
         operand->shape().element_type() != BF16 ||
-        ShapeUtil::ElementsIn(operand->shape()) == 0)
+        ShapeUtil::ElementsIn(operand->shape()) == 0) {
       return false;
+    }
   }
   return true;
 }
@@ -129,7 +138,9 @@ absl::StatusOr<bool> ShardedWeightGradient::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   const int64_t groupsize = module->config().num_partitions();
-  if (groupsize < 2 || module->config().replica_count() != 1) return false;
+  if (groupsize < 2 || module->config().replica_count() != 1) {
+    return false;
+  }
   int64_t next_channel = 0;
   bool changed = false;
   for (auto* comp : module->MakeNonfusionComputations(execution_threads)) {
@@ -138,12 +149,18 @@ absl::StatusOr<bool> ShardedWeightGradient::RunImpl(
     std::map<std::pair<int64_t, std::vector<int64_t>>, Hlo*> exchanges;
     for (auto* inst : comp->MakeInstructionPostOrder()) {
       auto* rs = DynCast<HloReduceScatterInstruction>(inst);
-      if (!rs) continue;
+      if (!rs) {
+        continue;
+      }
       auto* dot = DynCast<HloDotInstruction>(rs->mutable_operand(0));
-      if (!Eligible(rs, dot, groupsize)) continue;
+      if (!Eligible(rs, dot, groupsize)) {
+        continue;
+      }
       std::vector<int64_t> order[2] = {OperandOrder(dot, 0),
                                        OperandOrder(dot, 1)};
-      if (order[0].empty() || order[1].empty()) continue;
+      if (order[0].empty() || order[1].empty()) {
+        continue;
+      }
       const int split = rs->scatter_dimension() - 1;
       const auto& shape = dot->shape();
       const int64_t e = shape.dimensions(0);
@@ -156,7 +173,9 @@ absl::StatusOr<bool> ShardedWeightGradient::RunImpl(
           ShapeUtil::ElementsIn(dot->operand(0)->shape()) / e / f[0];
       // Avoid scanning the module for channel IDs when every candidate is
       // skipped.
-      if (!changed) next_channel = hlo_query::NextChannelId(*module);
+      if (!changed) {
+        next_channel = hlo_query::NextChannelId(*module);
+      }
       Hlo* operands[2];
       for (int i = 0; i < 2; ++i) {
         Hlo* input = dot->mutable_operand(i);
