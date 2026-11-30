@@ -118,6 +118,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/dot_bf16_demotion.h"
 #include "xla/backends/gpu/hlo/transforms/dot_operand_converter.h"
+#include "xla/backends/gpu/hlo/transforms/dot_reduce_scatter_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/dot_strength_reduction.h"
 #include "xla/backends/gpu/hlo/transforms/double_buffer_loop_unrolling.h"
 #include "xla/backends/gpu/hlo/transforms/dus_accumulator_zero_init_elimination.h"
@@ -163,7 +164,6 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/scatter_determinism_expander.h"
 #include "xla/backends/gpu/hlo/transforms/scatter_expander.h"
 #include "xla/backends/gpu/hlo/transforms/scatter_slice_simplifier.h"
-#include "xla/backends/gpu/hlo/transforms/sharded_weight_gradient.h"
 #include "xla/backends/gpu/hlo/transforms/softmax_rewriter_triton.h"
 #include "xla/backends/gpu/hlo/transforms/sol_gpu_cost_model_stats_collection.h"
 #include "xla/backends/gpu/hlo/transforms/sort_rewriter.h"
@@ -1385,8 +1385,8 @@ absl::Status RunCollectiveOptimizationPasses(
       layout_insensitive_algsimp_opts, gpu_version);
 
   collectives_pipeline.AddPass<ReduceScatterCreator>();
-  if (debug_options.xla_gpu_experimental_sharded_weight_gradient()) {
-    collectives_pipeline.AddPass<ShardedWeightGradient>();
+  if (debug_options.xla_gpu_experimental_dot_reduce_scatter_rewrite()) {
+    collectives_pipeline.AddPass<DotReduceScatterRewriter>();
   }
 
   collectives_pipeline.AddPass<AllGatherBroadcastReorder>();

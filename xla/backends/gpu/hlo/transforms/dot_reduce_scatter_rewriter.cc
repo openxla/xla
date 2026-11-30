@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/backends/gpu/hlo/transforms/sharded_weight_gradient.h"
+#include "xla/backends/gpu/hlo/transforms/dot_reduce_scatter_rewriter.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -134,7 +134,7 @@ bool IsProfitable(const HloDotInstruction& dot, int split, int64_t group_size) {
 }
 }  // namespace
 
-absl::StatusOr<bool> ShardedWeightGradient::RunImpl(
+absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   const int64_t groupsize = module->config().num_partitions();

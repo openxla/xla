@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/backends/gpu/hlo/transforms/sharded_weight_gradient.h"
+#include "xla/backends/gpu/hlo/transforms/dot_reduce_scatter_rewriter.h"
 
 #include <initializer_list>
 
@@ -29,7 +29,7 @@ limitations under the License.
 
 namespace xla::gpu {
 namespace {
-using ShardedWeightGradientTest = HloHardwareIndependentTestBase;
+using DotReduceScatterRewriterTest = HloHardwareIndependentTestBase;
 
 // Two different gradients use the same activations. Each rank owns half the
 // input-feature rows in both output tensors.
@@ -52,10 +52,10 @@ ENTRY main {
   ROOT output = (bf16[32,2048,2048],bf16[32,2048,2048]) tuple(r0,r1)
 })";
 
-TEST_F(ShardedWeightGradientTest, SharesActivationExchangeAcrossGradients) {
+TEST_F(DotReduceScatterRewriterTest, SharesActivationExchangeAcrossGradients) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kGradients));
   ASSERT_OK_AND_ASSIGN(bool changed,
-                       RunHloPass(ShardedWeightGradient(), module.get()));
+                       RunHloPass(DotReduceScatterRewriter(), module.get()));
   EXPECT_TRUE(changed);
   const HloInstruction* root = module->entry_computation()->root_instruction();
   ASSERT_EQ(root->operand(0)->opcode(), HloOpcode::kDot);
@@ -72,7 +72,7 @@ TEST_F(ShardedWeightGradientTest, SharesActivationExchangeAcrossGradients) {
   EXPECT_EQ(exchanges, 1);
 }
 
-TEST_F(ShardedWeightGradientTest,
+TEST_F(DotReduceScatterRewriterTest,
        SkipsUnsupportedCollectivesAndCostlyExchanges) {
   for (const auto& hlo :
        {absl::StrReplaceAll(kGradients, {{"add(a,b)", "maximum(a,b)"}}),
@@ -80,11 +80,11 @@ TEST_F(ShardedWeightGradientTest,
         absl::StrReplaceAll(kGradients, {{"32,1,5,", "32,1,2048,"}})}) {
     ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
     ASSERT_OK_AND_ASSIGN(bool changed,
-                         RunHloPass(ShardedWeightGradient(), module.get()));
+                         RunHloPass(DotReduceScatterRewriter(), module.get()));
     EXPECT_FALSE(changed);
   }
 }
-TEST_F(ShardedWeightGradientTest, RequiresBandwidthSizedBatchedGradient) {
+TEST_F(DotReduceScatterRewriterTest, RequiresBandwidthSizedBatchedGradient) {
   constexpr char kProduct[] = R"(
 HloModule product, num_partitions=2
 
@@ -125,13 +125,13 @@ ENTRY main {
     SCOPED_TRACE(hlo);
     ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
     ASSERT_OK_AND_ASSIGN(bool changed,
-                         RunHloPass(ShardedWeightGradient(), module.get()));
+                         RunHloPass(DotReduceScatterRewriter(), module.get()));
     EXPECT_EQ(changed, test.should_rewrite);
   }
 }
 
 // A dense feed-forward weight gradient has no expert batch dimension.
-TEST_F(ShardedWeightGradientTest, SkipsDenseWeightGradient) {
+TEST_F(DotReduceScatterRewriterTest, SkipsDenseWeightGradient) {
   constexpr char kDense[] = R"(
 HloModule dense, num_partitions=4
 
@@ -148,7 +148,7 @@ ENTRY main {
 })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kDense));
   ASSERT_OK_AND_ASSIGN(bool changed,
-                       RunHloPass(ShardedWeightGradient(), module.get()));
+                       RunHloPass(DotReduceScatterRewriter(), module.get()));
   EXPECT_FALSE(changed);
 }
 

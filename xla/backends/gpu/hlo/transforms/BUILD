@@ -2828,9 +2828,9 @@ xla_test(
 )
 
 cc_library(
-    name = "sharded_weight_gradient",
-    srcs = ["sharded_weight_gradient.cc"],
-    hdrs = ["sharded_weight_gradient.h"],
+    name = "dot_reduce_scatter_rewriter",
+    srcs = ["dot_reduce_scatter_rewriter.cc"],
+    hdrs = ["dot_reduce_scatter_rewriter.h"],
     deps = [
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
@@ -2848,10 +2848,10 @@ cc_library(
 )
 
 xla_cc_test(
-    name = "sharded_weight_gradient_test",
-    srcs = ["sharded_weight_gradient_test.cc"],
+    name = "dot_reduce_scatter_rewriter_test",
+    srcs = ["dot_reduce_scatter_rewriter_test.cc"],
     deps = [
-        ":sharded_weight_gradient",
+        ":dot_reduce_scatter_rewriter",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "@com_google_absl//absl/status:status_matchers",

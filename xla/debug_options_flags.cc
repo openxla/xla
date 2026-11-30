@@ -4431,10 +4431,10 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "described by BlasLtMatmulAlgorithmProto rather than falling back to "
         "the heuristic algorithm index."));
     flag_list->push_back(tsl::Flag(
-        "xla_gpu_experimental_sharded_weight_gradient",
+        "xla_gpu_experimental_dot_reduce_scatter_rewrite",
         bool_setter_for(
-            &DebugOptions::set_xla_gpu_experimental_sharded_weight_gradient),
-        debug_options->xla_gpu_experimental_sharded_weight_gradient(),
+            &DebugOptions::set_xla_gpu_experimental_dot_reduce_scatter_rewrite),
+        debug_options->xla_gpu_experimental_dot_reduce_scatter_rewrite(),
         "Exchange BF16 batched-dot operands to produce a gradient shard "
         "directly. Allows reassociating the dot and collective sum."));
     flag_list->push_back(tsl::Flag(

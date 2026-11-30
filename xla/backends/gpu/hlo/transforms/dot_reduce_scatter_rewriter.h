@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_SHARDED_WEIGHT_GRADIENT_H_
-#define XLA_BACKENDS_GPU_HLO_TRANSFORMS_SHARDED_WEIGHT_GRADIENT_H_
+#ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_DOT_REDUCE_SCATTER_REWRITER_H_
+#define XLA_BACKENDS_GPU_HLO_TRANSFORMS_DOT_REDUCE_SCATTER_REWRITER_H_
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
@@ -24,8 +24,11 @@ limitations under the License.
 
 namespace xla::gpu {
 
-// Exchanges dot operands to compute an output shard directly. This reassociates
-// the local BF16 dot with the inter-partition sum and is explicitly opt-in.
+// Replaces a batched dot followed by a sum reduce-scatter with an all-to-all
+// and an all-gather of the dot operands followed by a local dot that produces
+// the output shard directly. This reassociates the local BF16 dot with the
+// inter-partition sum and is explicitly opt-in. The target is the FSDP / ZeRO-3
+// backward pass on MoE expert weights with few tokens per expert per GPU.
 //
 // Supported patterns: a BF16 dot with exactly one batch dimension (larger than
 // one) and one free dimension per operand, whose only user is a BF16 sum
@@ -33,10 +36,12 @@ namespace xla::gpu {
 // {0, ..., N-1} with global device ids, replica_count == 1). The rewrite is
 // applied only when the estimated communication savings pass the profitability
 // thresholds.
-class ShardedWeightGradient : public HloModulePass {
+class DotReduceScatterRewriter : public HloModulePass {
  public:
-  ShardedWeightGradient() = default;
-  absl::string_view name() const override { return "sharded-weight-gradient"; }
+  DotReduceScatterRewriter() = default;
+  absl::string_view name() const override {
+    return "dot-reduce-scatter-rewriter";
+  }
 
  protected:
   absl::StatusOr<bool> RunImpl(
@@ -46,4 +51,4 @@ class ShardedWeightGradient : public HloModulePass {
 
 }  // namespace xla::gpu
 
-#endif  // XLA_BACKENDS_GPU_HLO_TRANSFORMS_SHARDED_WEIGHT_GRADIENT_H_
+#endif  // XLA_BACKENDS_GPU_HLO_TRANSFORMS_DOT_REDUCE_SCATTER_REWRITER_H_

@@ -286,20 +286,20 @@ absl::StatusOr<Literal> MakeGradientInput(absl::Span<const int64_t> dims,
   return input;
 }
 
-class ShardedWeightGradientExecutionTest : public CollectiveOpsE2ETestBase {
+class DotReduceScatterRewriterExecutionTest : public CollectiveOpsE2ETestBase {
  protected:
   // The baseline needs space for the 288 MiB gradient and its 144 MiB shard.
-  ShardedWeightGradientExecutionTest()
+  DotReduceScatterRewriterExecutionTest()
       : CollectiveOpsE2ETestBase(/*memory_size=*/512 * kMB,
                                  /*collectives_memory_size=*/0) {}
 };
 
 // Runs the gradient with and without
-// `xla_gpu_experimental_sharded_weight_gradient` and expects identical shards.
+// `xla_gpu_experimental_dot_reduce_scatter_rewrite` and expects identical shards.
 // The operand layouts cover a batch or contracting dimension that is not
 // leading, a free dimension before the contracting dimensions, and several
 // contracting dimensions whose order differs between the operands.
-TEST_F(ShardedWeightGradientExecutionTest, MatchesReduceScatter) {
+TEST_F(DotReduceScatterRewriterExecutionTest, MatchesReduceScatter) {
   if (device_count() < 2) {
     GTEST_SKIP() << "Test requires two GPUs";
   }
@@ -347,7 +347,7 @@ ENTRY main {
       GetModuleConfigForTest(/*replica_count=*/1, /*num_partitions=*/2);
   HloModuleConfig rewritten_config = baseline_config;
   rewritten_config.mutable_debug_options()
-      .set_xla_gpu_experimental_sharded_weight_gradient(true);
+      .set_xla_gpu_experimental_dot_reduce_scatter_rewrite(true);
 
   for (const Case& test_case : cases) {
     // Inputs differ per rank so that sender ordering is observable.

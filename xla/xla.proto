@@ -2162,7 +2162,7 @@ message DebugOptions {
   optional TempBufferMode xla_gpu_experimental_temp_buffer_mode = 593;
 
   // Permit moving a BF16 sum-scatter into a batched dot. Changes rounding.
-  optional bool xla_gpu_experimental_sharded_weight_gradient = 597;
+  optional bool xla_gpu_experimental_dot_reduce_scatter_rewrite = 597;
 
   // Kernels issued after a collective wait until the collective kernel is
   // dispatched, so no device runs compute ahead of a collective its peers wait
