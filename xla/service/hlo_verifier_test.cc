@@ -5022,6 +5022,85 @@ ENTRY entry {
   EXPECT_THAT(status.message(), HasSubstr("should be compatible"));
 }
 
+TEST_F(HloVerifierTestLayoutSensitive, WhileInitLayoutMismatchReported) {
+  constexpr absl::string_view kHlo = R"(
+HloModule module
+
+cond {
+  p = f32[8,128]{1,0:T(8,128)} parameter(0)
+  ROOT c = pred[] constant(false)
+}
+
+body {
+  p = f32[8,128]{1,0:T(8,128)} parameter(0)
+  ROOT r = f32[8,128]{0,1:T(8,128)} copy(p)
+}
+
+ENTRY entry {
+  init = f32[8,128]{1,0:T(8,128)} parameter(0)
+  ROOT w = f32[8,128]{0,1:T(8,128)} while(init), condition=cond, body=body
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHlo));
+  absl::Status status = verifier().Run(module.get()).status();
+  EXPECT_FALSE(status.ok());
+  EXPECT_THAT(status.message(),
+              HasSubstr("Expected instruction to have shape"));
+  HloVerifier layout_insensitive(/*layout_sensitive=*/false,
+                                 /*allow_mixed_precision=*/false);
+  EXPECT_OK(layout_insensitive.Run(module.get()));
+}
+
+TEST_F(HloVerifierTestLayoutSensitive, WhileInitTileAndMemorySpaceMismatch) {
+  constexpr absl::string_view kTileMismatchHlo = R"(
+HloModule module
+
+cond {
+  p = (f32[8,128]{1,0:T(8,128)}) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+
+body {
+  p = (f32[8,128]{1,0:T(8,128)}) parameter(0)
+  gte = f32[8,128]{1,0:T(8,128)} get-tuple-element(p), index=0
+  cp = f32[8,128]{1,0:T(d,128)} copy(gte)
+  ROOT r = (f32[8,128]{1,0:T(d,128)}) tuple(cp)
+}
+
+ENTRY entry {
+  p0 = f32[8,128]{1,0:T(8,128)} parameter(0)
+  init = (f32[8,128]{1,0:T(8,128)}) tuple(p0)
+  ROOT w = (f32[8,128]{1,0:T(d,128)}) while(init), condition=cond, body=body
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> tile_module,
+                       ParseAndReturnUnverifiedModule(kTileMismatchHlo));
+  EXPECT_FALSE(verifier().Run(tile_module.get()).ok());
+
+  constexpr absl::string_view kMemorySpaceMismatchHlo = R"(
+HloModule module
+
+cond {
+  p = f32[8,128]{1,0:T(8,128)} parameter(0)
+  ROOT c = pred[] constant(false)
+}
+
+body {
+  p = f32[8,128]{1,0:T(8,128)} parameter(0)
+  ROOT r = f32[8,128]{1,0:T(8,128)S(1)} copy(p)
+}
+
+ENTRY entry {
+  init = f32[8,128]{1,0:T(8,128)} parameter(0)
+  ROOT w = f32[8,128]{1,0:T(8,128)S(1)} while(init), condition=cond, body=body
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> mem_module,
+                       ParseAndReturnUnverifiedModule(kMemorySpaceMismatchHlo));
+  EXPECT_FALSE(verifier().Run(mem_module.get()).ok());
+}
+
 TEST_F(HloVerifierTest, OutputLayoutMismatchIgnored) {
   constexpr absl::string_view kHlo = R"(
 HloModule module, entry_computation_layout={(f32[10,10]{1,0},f32[10,10]{1,0})->f32[10,10]{1,0}}
@@ -6137,20 +6216,18 @@ TEST_F(HloVerifierTestForCollectiveDeadlocks,
     send1 = (f32[], u32[], token[]) send(c0, after_all), channel_id=1, frontend_attributes={
             _xla_send_recv_source_target_pairs="{{3,0}}"}
     send1-done = token[] send-done(send1), channel_id=1
-    params = (f32[10], bf16[10]) parameter(0)
+    params = (f32[10], bf16[10], token[]) parameter(0)
     p0 = f32[10] get-tuple-element(params), index=0
     p1 = bf16[10] get-tuple-element(params), index=1
     ag = (f32[20], bf16[20]) all-gather(p0, p1), dimensions={0}
     recv1 = (f32[], u32[], token[]) recv(after_all), channel_id=1
     recv1-done = (f32[], token[]) recv-done(recv1), channel_id=1
-    ag_first_result = f32[20] get-tuple-element(ag), index=0
-    recv1_result = f32[] get-tuple-element(recv1-done), index=0
     recv1_token = token[] get-tuple-element(recv1-done), index=1
-    ROOT result = (f32[20], f32[], token[]) tuple(ag_first_result, recv1_result, recv1_token)
+    ROOT result = (f32[10], bf16[10], token[]) tuple(p0, p1, recv1_token)
   }
 
   while_condition {
-    param = (f32[10], bf16[10]) parameter(0)
+    param = (f32[10], bf16[10], token[]) parameter(0)
     ROOT infinite_loop = pred[] constant(true)
   }
 
@@ -6161,8 +6238,8 @@ TEST_F(HloVerifierTestForCollectiveDeadlocks,
     recv_done = (f32[], token[]) recv-done(recv), channel_id=1
     p0 = f32[10] parameter(0)
     p1 = bf16[10] parameter(1)
-    init = (f32[10], bf16[10]) tuple(p0, p1)
-    while = (f32[20], f32[], token[]) while(init),
+    init = (f32[10], bf16[10], token[]) tuple(p0, p1, after_all)
+    while = (f32[10], bf16[10], token[]) while(init),
         condition=while_condition, body=while_body
     another_recv_token = token[] get-tuple-element(while), index=2
     another_recv = (f32[], u32[], token[]) recv(another_recv_token), channel_id=2

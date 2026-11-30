@@ -374,9 +374,9 @@ TEST_F(WhileLoopConstantSinkingTest, DontCreateDeadConstant) {
 HloModule ModuleWithWhile
 
 body {
-  p_body = (f32[2],f32[2]) parameter(0)
-  p_body.0 = f32[2] get-tuple-element((f32[2],f32[2]) p_body), index=0
-  p_body.1 = f32[2] get-tuple-element((f32[2],f32[2]) p_body), index=1
+  p_body = (f32[2],f32[2],f32[2]) parameter(0)
+  p_body.0 = f32[2] get-tuple-element((f32[2],f32[2],f32[2]) p_body), index=0
+  p_body.1 = f32[2] get-tuple-element((f32[2],f32[2],f32[2]) p_body), index=1
 
   token0 = token[] after-all()
   outfeed = token[] outfeed(p_body.0, token0)
@@ -384,14 +384,14 @@ body {
 }
 
 condition {
-  p_cond = (f32[2],f32[2]) parameter(0)
+  p_cond = (f32[2],f32[2],f32[2]) parameter(0)
   ROOT result = pred[] constant(true)
 }
 
 ENTRY entry {
   const_0 = f32[2] constant({1, 2})
   const_1 = f32[2] constant({2, 1})
-  while_init = (f32[2],f32[2]) tuple(const_0, const_1)
+  while_init = (f32[2],f32[2],f32[2]) tuple(const_0, const_1, const_1)
   ROOT while = (f32[2],f32[2],f32[2]) while(while_init), condition=condition,
                                       body=body
 }
