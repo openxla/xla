@@ -1015,15 +1015,42 @@ struct OpVerifiers : private DialectBindings {
     return success();
   }
 
+  template <typename Op>
+  static LogicalResult verifyVectorLoadStoreStrides(Op op, MemRefType ref_ty,
+                                                    VectorType value_ty,
+                                                    StringRef vector_name,
+                                                    int64_t min_stride) {
+    const ArrayRef<int32_t> strides = op.getStrides();
+    if (strides.empty()) {
+      return success();
+    }
+    if (llvm::size(strides) != ref_ty.getRank()) {
+      return op.emitOpError("Expected ") << ref_ty.getRank() << " strides.";
+    }
+    if (value_ty.getRank() != ref_ty.getRank()) {
+      return op.emitOpError("Expected base and ")
+             << vector_name << " rank to match when strides are specified: "
+             << ref_ty.getRank() << " vs " << value_ty.getRank() << ".";
+    }
+    for (int64_t i = 0; i < ref_ty.getRank(); ++i) {
+      if (strides[i] < min_stride) {
+        return op.emitOpError("Strides[")
+               << i << "]=" << strides[i] << " must be >= " << min_stride;
+      }
+    }
+    return success();
+  }
+
   template <typename VectorStoreOpT>
   static LogicalResult verifyVectorStoreOp(VectorStoreOpT op) {
-    if (!op.getStrides().empty()) {
-      return op.emitError(
-          "Not implemented: general vector store with strides.");
-    }
     MemRefType ref_ty = op.getBase().getType();
     if (llvm::size(op.getIndices()) != ref_ty.getRank()) {
       return op.emitOpError("Expected ") << ref_ty.getRank() << " indices.";
+    }
+    if (failed(verifyVectorLoadStoreStrides(
+            op, ref_ty, op.getValueToStore().getType(),
+            /*vector_name=*/"valueToStore", /*min_stride=*/1))) {
+      return failure();
     }
     return verifyStoreOp(op);
   }
@@ -1183,11 +1210,10 @@ struct OpVerifiers : private DialectBindings {
     if (llvm::size(op.getIndices()) != ref_ty.getRank()) {
       return op.emitOpError("Expected ") << ref_ty.getRank() << " indices.";
     }
-    if (!op.getStrides().empty()) {
-      if (llvm::size(op.getStrides()) != ref_ty.getRank()) {
-        return op.emitOpError("Expected ") << ref_ty.getRank() << " strides.";
-      }
-      return op.emitError("Not implemented: general vector load with strides.");
+    if (failed(verifyVectorLoadStoreStrides(
+            op, ref_ty, op.getResult().getType(),
+            /*vector_name=*/"result", /*min_stride=*/0))) {
+      return failure();
     }
     return verifyLoadOp(op);
   }
