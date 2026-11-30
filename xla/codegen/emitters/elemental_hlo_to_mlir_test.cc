@@ -49,7 +49,6 @@ limitations under the License.
 #include "mlir/Transforms/Passes.h"
 #include "tsl/platform/errors.h"
 #include "tsl/platform/statusor.h"
-#include "xla/backends/gpu/codegen/emitters/ir/xla_gpu_ops.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/emitters/ir/xla_dialect.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
@@ -80,7 +79,7 @@ class ElementalHloToMlirTest : public HloHardwareIndependentTestBase {
         mlir::tensor::TensorDialect, mlir::func::FuncDialect,
         mlir::arith::ArithDialect, mlir::math::MathDialect,
         mlir::scf::SCFDialect, mlir::mhlo::MhloDialect, mlir::LLVM::LLVMDialect,
-        mlir::DLTIDialect, xla::XlaDialect, xla::gpu::XlaGpuDialect>();
+        mlir::DLTIDialect, xla::XlaDialect>();
     RegisterSymbolicExprStorage(&mlir_context_);
   }
 
