@@ -1068,6 +1068,13 @@ static std::optional<se::DeviceAddressBase> IsContiguous(
   return se::DeviceAddressBase(buffers[0].opaque(), total_size);
 }
 
+bool NcclCommunicator::AllToAllSupportsLaunchCompletion(
+    absl::Span<const se::DeviceAddressBase> send_buffers,
+    absl::Span<const se::DeviceAddressBase> recv_buffers) const {
+  return SupportsLaunchCompletion() && IsContiguous(send_buffers) &&
+         IsContiguous(recv_buffers);
+}
+
 absl::Status NcclCommunicator::LaunchAllToAll(
     absl::InlinedVector<se::DeviceAddressBase, 4> send_buffers,
     absl::InlinedVector<se::DeviceAddressBase, 4> recv_buffers,
@@ -1138,13 +1145,6 @@ absl::Status NcclCommunicator::LaunchAllToAll(
       ABSL_RETURN_IF_ERROR(PollUntilDone());
     }
     return absl::OkStatus();
-  }
-
-  // ncclSend and ncclRecv take no config, so record the edge here instead.
-  if (se::Event* launch_event =
-          absl::down_cast<const GpuCollectives::Executor&>(executor)
-              .launch_event()) {
-    ABSL_RETURN_IF_ERROR(stream->RecordEvent(launch_event));
   }
 
   auto group = [&] {

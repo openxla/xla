@@ -20,6 +20,7 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -111,10 +112,12 @@ class AllToAllThunk : public CollectiveThunk {
   PerDeviceState<DeviceState> per_device_states_;
 };
 
-absl::Status RunAllToAll(bool has_split_dimension,
-                         std::vector<DeviceBufferPair>& buffers,
-                         se::Stream& stream, Communicator& comm,
-                         se::Event* launch_event = nullptr);
+// Takes the launch event only if the launch records it.
+absl::Status RunAllToAll(
+    bool has_split_dimension, std::vector<DeviceBufferPair>& buffers,
+    se::Stream& stream, Communicator& comm,
+    absl::FunctionRef<absl::StatusOr<se::Event*>()> take_launch_event =
+        []() -> absl::StatusOr<se::Event*> { return nullptr; });
 
 absl::Status RunMemCpyAllToAll(bool has_split_dimension,
                                std::vector<DeviceBufferPair>& buffers,

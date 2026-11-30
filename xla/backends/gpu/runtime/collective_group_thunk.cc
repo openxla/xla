@@ -113,9 +113,9 @@ absl::Status CollectiveGroupThunk::ExecuteOnStream(
   Thunk::ExecuteParams no_event = params;
   no_event.launch_ordering = nullptr;
   ABSL_RETURN_IF_ERROR(ExecuteGroup(no_event, others));
-  // The largest launches last, so its event fires after the others launch.
-  return ExecuteGroup(params,
-                      [&](const Thunk& thunk) { return &thunk == alone; });
+  // The largest launches last, and no outer group merges the groups it makes.
+  return executor_.ExecuteOnStream(
+      params, [&](const Thunk& thunk) { return &thunk == alone; });
 }
 
 absl::Status CollectiveGroupThunk::ExecuteGroup(
