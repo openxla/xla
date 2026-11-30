@@ -46,16 +46,43 @@ cc_library(
     hdrs = ["builtin_definition_generator.h"],
     copts = tsl_copts(),
     deps = [
-        ":builtin_atan2",
-        ":builtin_fp16",
-        ":builtin_pow",
-        "@com_google_absl//absl/base:no_destructor",
-        "@com_google_absl//absl/container:flat_hash_map",
+        ":builtin_symbols",
+        "@com_google_absl//absl/strings:string_view",
         "@llvm-project//llvm:Core",
         "@llvm-project//llvm:OrcJIT",
         "@llvm-project//llvm:OrcShared",
         "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:mlir_c_runner_utils",
+    ],
+)
+
+cc_library(
+    name = "builtin_symbols",
+    srcs = ["builtin_symbols.cc"],
+    hdrs = ["builtin_symbols.h"],
+    copts = tsl_copts(),
+    deps = [
+        ":builtin_atan2",
+        ":builtin_fp16",
+        ":builtin_pow",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/strings:string_view",
+        # Weak fallbacks for __truncsfbf2 and __truncdfbf2. Unlike
+        # mlir_c_runner_utils, it doesn't depend on LLVM.
+        "@llvm-project//mlir:mlir_float16_utils",  # buildcleaner: keep
+        "//xla/backends/cpu/runtime:msan_emulated_tls",
+    ],
+)
+
+xla_cc_test(
+    name = "builtin_symbols_test",
+    srcs = ["builtin_symbols_test.cc"],
+    linkstatic = True,
+    deps = [
+        ":builtin_symbols",
+        "//xla/backends/cpu/runtime:msan_emulated_tls",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -216,6 +243,7 @@ xla_cc_test(
         "//xla:debug_options_flags",
         "//xla:util",
         "//xla/backends/cpu:target_machine_options",
+        "//xla/codegen/intrinsic/cpp:_cpp_gen_intrinsics",
         "//xla/service/cpu:backend_config_proto_cc",
         "//xla/service/cpu:test_header_helper",
         "//xla/service/llvm_ir:llvm_util",
@@ -254,6 +282,7 @@ cc_library(
         "//xla/backends/cpu/codegen/emitters/ir:xla_cpu",
         "//xla/backends/cpu/codegen/emitters/transforms:passes",
         "//xla/backends/cpu/codegen/tiled/transforms:passes",
+        "//xla/codegen:device_spec",
         "//xla/codegen:ir_printing",
         "//xla/codegen:llvm_kernel_source",
         "//xla/codegen:mlir_kernel_source",
@@ -437,12 +466,15 @@ cc_library(
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/backends/cpu:alignment",
+        "//xla/codegen:device_spec",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings",
         "@llvm-project//llvm:Analysis",
+        "@llvm-project//llvm:MC",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:Target",
+        "@llvm-project//llvm:TargetParser",
         "@llvm-project//llvm:ir_headers",
     ],
 )
@@ -457,6 +489,7 @@ cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/strings:string_view",
+        "@llvm-project//llvm:AArch64CodeGen",  # fixdeps: keep
         "@llvm-project//llvm:ARMCodeGen",  # fixdeps: keep
         "@llvm-project//llvm:ExecutionEngine",
         "@llvm-project//llvm:MC",
@@ -472,7 +505,7 @@ xla_cc_test(
     deps = [
         ":target_machine_features",
         ":target_machine_test_base",
-        "@com_google_absl//absl/strings:string_view",
+        "//xla/codegen:device_spec",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -870,6 +903,7 @@ cc_library(
         "//xla/backends/cpu:alignment",
         "//xla/backends/cpu/codegen/emitters:cpu_fusion_emitters",
         "//xla/backends/cpu/codegen/tiled:tiled_fusion_emitter",
+        "//xla/codegen:device_spec",
         "//xla/codegen:hlo_fusion_spec",
         "//xla/codegen:ir_emission_utils",
         "//xla/codegen:kernel_definition",

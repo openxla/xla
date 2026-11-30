@@ -27,6 +27,9 @@ load(
 )
 load(
     "//xla/tests:build_defs.bzl",
+    "AMD_GPU_DEFAULT_BACKENDS",
+    "GPU_DEFAULT_BACKENDS",
+    "NVIDIA_GPU_ANY_BACKEND",
     "xla_test",
 )
 load(
@@ -229,9 +232,16 @@ cc_library(
 )
 
 cc_library(
+    name = "dma_buf",
+    srcs = ["dma_buf.cc"],
+    hdrs = ["dma_buf.h"],
+)
+
+cc_library(
     name = "gpu_executor_header",
     hdrs = ["gpu_executor.h"],
     deps = [
+        ":dma_buf",
         ":multicast_memory",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:platform",
@@ -358,12 +368,12 @@ cc_library(
 xla_test(
     name = "gpu_hsaco_bundle_test",
     srcs = ["gpu_hsaco_bundle_test.cc"],
-    backends = ["gpu"],
+    backends = AMD_GPU_DEFAULT_BACKENDS,
     tags = ["rocm-only"],
     deps = [
         ":asm_compiler",
         "//xla:debug_options_flags",
-        "//xla/service/gpu/llvm_gpu_backend:amdgpu_backend",
+        "//xla/backends/gpu/target_lowering:amdgpu_backend",
         "//xla/stream_executor:platform",
         "//xla/stream_executor:platform_manager",
         "//xla/stream_executor:stream_executor_h",
@@ -428,7 +438,7 @@ cc_library(
 xla_test(
     name = "redzone_allocator_test",
     srcs = ["redzone_allocator_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     # TODO(intel-tf): Implement redzone allocator for oneAPI and enable this test.
     tags = ["no-oneapi"],
     deps = [
@@ -481,7 +491,7 @@ cc_library(
 xla_test(
     name = "gpu_cudamallocasync_allocator_test",
     srcs = ["gpu_cudamallocasync_allocator_test.cc"],
-    backends = ["nvgpu_any"],
+    backends = [NVIDIA_GPU_ANY_BACKEND],
     tags = ["cuda-only"],
     deps = [
         ":gpu_cudamallocasync_allocator",
@@ -517,7 +527,6 @@ cc_library(
     deps = [
         ":blas_lt_matmul_algorithm_proto_cc",
         "//xla/stream_executor/cuda:cublas_lt_matmul_algorithm",
-        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
     ],
@@ -531,9 +540,9 @@ xla_cc_test(
         ":blas_lt_matmul_algorithm_proto_cc",
         "//xla/stream_executor/cuda:cublas_lt_matmul_algorithm",
         "//xla/tsl/util/proto:proto_matchers",
-        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_googletest//:gtest_main",
+        "@com_google_protobuf//:protobuf",
     ],
 )
 
@@ -682,7 +691,7 @@ xla_cc_test(
 xla_test(
     name = "gpu_kernel_test",
     srcs = ["gpu_kernel_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     # TODO(intel-tf): Enable this test once oneAPI fatbin is supported for :gpu_test_kernels.
     tags = ["no-oneapi"],
     deps = [
@@ -720,7 +729,7 @@ xla_test(
 xla_test(
     name = "gpu_command_buffer_test",
     srcs = ["gpu_command_buffer_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     # TODO(intel-tf): Implement gpu command buffer for oneAPI and enable this test.
     tags = ["no-oneapi"],
     deps = [
@@ -758,7 +767,7 @@ xla_test(
 xla_test(
     name = "memcpy_test",
     srcs = ["memcpy_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla/service:platform_util",
         "//xla/stream_executor:device_address",
@@ -778,7 +787,7 @@ xla_test(
     name = "stream_search_test",
     size = "small",
     srcs = ["stream_search_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla/service:platform_util",
         "//xla/stream_executor:platform",
@@ -798,7 +807,7 @@ xla_test(
     name = "gpu_executor_test",
     size = "small",
     srcs = ["gpu_executor_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_executor_header",
         "//xla/service:platform_util",
@@ -1009,7 +1018,7 @@ cc_library(
 xla_test(
     name = "repeat_buffer_kernel_test",
     srcs = ["repeat_buffer_kernel_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     disabled_backends = [],
     # TODO(intel-tf): Implement repeat buffer kernel for oneAPI and enable this test.
     tags = ["no-oneapi"],
@@ -1080,7 +1089,7 @@ cc_library(
 xla_test(
     name = "buffer_debug_log_test",
     srcs = ["buffer_debug_log_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     # TODO(intel-tf): Implement buffer debug log for oneAPI and enable this test.
     tags = ["no-oneapi"],
     deps = [
@@ -1116,7 +1125,7 @@ cc_library(
 xla_test(
     name = "buffer_debug_xor_checksum_kernel_test",
     srcs = ["buffer_debug_xor_checksum_kernel_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     tags = ["no-oneapi"],
     deps = [
         ":buffer_debug_log",
@@ -1162,7 +1171,7 @@ cc_library(
 xla_test(
     name = "buffer_debug_float_check_kernel_test",
     srcs = ["buffer_debug_float_check_kernel_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     tags = ["no-oneapi"],
     deps = [
         ":buffer_debug_float_check_kernel",

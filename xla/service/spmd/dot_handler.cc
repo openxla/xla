@@ -49,12 +49,12 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/ir/replica_group.h"
+#include "xla/hlo/transforms/sharding_propagation.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/literal_util.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/dot_as_convolution_util.h"
 #include "xla/service/shape_inference.h"
-#include "xla/service/sharding_propagation.h"
 #include "xla/service/spmd/convolution_handler.h"
 #include "xla/service/spmd/custom_call_handler.h"
 #include "xla/service/spmd/shardy/constants.h"
@@ -161,7 +161,7 @@ class CreateShardedDotFunctor final
     HloInstruction* sharded_dot = b->AddInstruction(HloInstruction::CreateDot(
         sharded_dot_shape, l, r, dot_->dot_dimension_numbers(),
         dot_->precision_config()));
-    if (dot_->frontend_attributes().map().contains(sdy::kHasUnreducedAxes)) {
+    if (dot_->has_frontend_attribute(sdy::kHasUnreducedAxes)) {
       sharded_dot->add_frontend_attribute(sdy::kHasUnreducedAxes, "true");
     }
     return sharded_dot;
@@ -225,7 +225,7 @@ absl::Status SpmdPartitioningVisitor::HandleDotWithoutConflicts(
   Shape pshape = MakePartitionedShape(hlo->shape(), hlo->sharding());
   HloInstruction* phlo = b_.AddInstruction(HloInstruction::CreateDot(
       pshape, lhs.hlo(), rhs.hlo(), dot_dnums, hlo->precision_config()));
-  if (hlo->frontend_attributes().map().contains(sdy::kHasUnreducedAxes)) {
+  if (hlo->has_frontend_attribute(sdy::kHasUnreducedAxes)) {
     phlo->add_frontend_attribute(sdy::kHasUnreducedAxes, "true");
   }
 
@@ -1961,10 +1961,9 @@ absl::StatusOr<HloInstruction*> PartitionBaseCaseBeforePartialMatch(
            partitioned_hlo_maybe_mx.hlo()->opcode() == HloOpcode::kBitcast ||
            partitioned_hlo_maybe_mx.hlo()->opcode() == HloOpcode::kTranspose;
   };
-  const auto& attrs = original_hlo->frontend_attributes().map();
   bool should_skip_windowed_einsum =
-      attrs.contains(kXlaCollectiveMatmulAttr) &&
-      attrs.at(kXlaCollectiveMatmulAttr) == kXlaCollectiveMatmulNone;
+      original_hlo->get_frontend_attribute(kXlaCollectiveMatmulAttr) ==
+      kXlaCollectiveMatmulNone;
   if (!should_skip_windowed_einsum &&
       options.disable_ag_rewrite_for_multiple_consumers) {
     auto lhs_operand =
@@ -2752,15 +2751,20 @@ GetDotGroupPartitionContractingOutputShardings(
                  output_sharding, lhs_grouped.device_groups)) {
     output_slice_dims = std::move(*found_dims);
     if (!output_slice_dims.empty()) {
-      // FindMatchingPartitionedDimsForGrouping already makes sure the groups
-      // are compatible with LHS/RHS. We avoid AlignGroupsWith/UngroupSharding
-      // because that could change the group order causing a reshard with
-      // collective-permute, which is unnecessary since these groups will be
-      // all-reduced upon anyway for contracting-dim sharding.
+      // Align within group device order to lhs_grouped while preserving group
+      // order when all groups share a single within group permutation.
       auto grouped = hlo_sharding_util::GroupShardingOnDims(output_sharding,
                                                             output_slice_dims);
-      inner_output_sharding = grouped.sharding;
-      outer_output_tmp_sharding = output_sharding;
+      if (auto aligned = AlignGroupsWithIfCompatible(
+              grouped, lhs_grouped, /*ignore_group_order=*/true)) {
+        inner_output_sharding = std::move(aligned->sharding);
+        outer_output_tmp_sharding = output_sharding;
+      } else {
+        grouped = AlignGroupsWith(std::move(grouped), lhs_grouped,
+                                  /*ignore_group_order=*/true);
+        outer_output_tmp_sharding = UngroupSharding(grouped);
+        inner_output_sharding = std::move(grouped.sharding);
+      }
     }
   } else if (!output_sharding.IsReplicated()) {
     if (output_lhs_non_contracting_partitions == group_count) {
@@ -2792,12 +2796,9 @@ GetDotGroupPartitionContractingOutputShardings(
   if (output_slice_dims_out) {
     if (output_sharding.ReplicateOnLastTileDim()) {
       // Remove the replication group dim.
-      output_slice_dims.erase(
-          std::remove_if(output_slice_dims.begin(), output_slice_dims.end(),
-                         [&](int64_t dim) {
-                           return dim == output_base_shape.dimensions().size();
-                         }),
-          output_slice_dims.end());
+      std::erase_if(output_slice_dims, [&](int64_t dim) {
+        return dim == output_base_shape.dimensions().size();
+      });
     }
     (*output_slice_dims_out) = std::move(output_slice_dims);
   }

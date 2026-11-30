@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
@@ -74,6 +75,7 @@ namespace {
 namespace m = ::xla::match;
 
 using ::absl::string_view;
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::tsl::proto_testing::EqualsProto;
@@ -5011,6 +5013,23 @@ TEST_F(HloParserTest, ParseNamedShardingSubAxesOpenDims) {
   EXPECT_EQ(sharding.ToString(/*include_metadata=*/true), original);
 }
 
+TEST_F(HloParserTest, ParseNamedShardingInvalidSubAxis) {
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=8], [{'a':(4611686018427387904)4}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("sub-axis pre_size * size overflows int64_t")));
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=4], [{'a':(6148914691236517206)3}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("sub-axis pre_size * size overflows int64_t")));
+  EXPECT_THAT(ParseSharding("{mesh['a'=4], [{'a':(0)2}]}"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("sub-axis pre-size must be >= 1")));
+  EXPECT_THAT(ParseSharding("{mesh['a'=4], [{'a':(1)1}]}"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("sub-axis size must be > 1")));
+}
+
 TEST_F(HloParserTest, ParseNamedShardingNonIotaMesh) {
   const std::string original =
       "{mesh['a'=2,'b'=4,'c'=4,'d'=2], device_ids=([4,16]T(1,0)), "
@@ -5024,6 +5043,54 @@ TEST_F(HloParserTest, ParseNamedShardingNonIotaMeshDeviceList) {
       "{mesh['x'=2,'y'=2], device_ids=(0,2,1,3), [{'x'}]}";
   ASSERT_OK_AND_ASSIGN(HloSharding sharding, ParseSharding(original));
   EXPECT_EQ(sharding.ToString(/*include_metadata=*/true), original);
+}
+
+TEST_F(HloParserTest, ParseNamedShardingInvalidMesh) {
+  // Iota device_ids with duplicate axis names.
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=2,'a'=2], device_ids=([2,2]T(1,0)), [{'a'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Mesh has duplicate axis names")));
+  // Iota device_ids with invalid permutation.
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=2,'b'=2], device_ids=([2,2]T(0,0)), [{'a'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("not unique")));
+  // Iota device_ids with mismatched reshape size.
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=2,'b'=2], device_ids=([2,3]T(1,0)), [{'a'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("must match expected")));
+  // Iota device_ids with negative axis sizes.
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=-2,'b'=-2], device_ids=([2,2]T(1,0)), [{'a'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("nonnegative")));
+  // Non-iota device_ids with invalid permutation, identity list, duplicate axis
+  // names, or zero-sized axis with overflowing trailing dims.
+  EXPECT_THAT(
+      ParseSharding("{mesh['x'=2,'y'=2], device_ids=(0,1,2,4), [{'x'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Device ids must be a permutation of")));
+  EXPECT_THAT(
+      ParseSharding("{mesh['x'=2,'y'=2], device_ids=(0,1,2,3), [{'x'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-iota device assignment has iota device id "
+                         "list")));
+  EXPECT_THAT(
+      ParseSharding("{mesh['x'=2,'x'=2], device_ids=(0,2,1,3), [{'x'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Mesh has duplicate axis names")));
+  EXPECT_THAT(ParseSharding(
+                  "{mesh['a'=0,'b'=4000000000,'c'=4000000000], device_ids=(), "
+                  "[{'a'}]}"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Mesh axis size must be positive")));
+  // Simple iota mesh with duplicate axis names or non-positive axis size.
+  EXPECT_THAT(ParseSharding("{mesh['a'=2,'a'=2], [{'a'}]}"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Mesh has duplicate axis names")));
+  EXPECT_THAT(ParseSharding("{mesh['a'=0,'b'=2], [{'a'}]}"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Mesh axis size must be positive")));
 }
 
 TEST_F(HloParserTest, ParseNamedShardingEmptyMeshReplicated) {

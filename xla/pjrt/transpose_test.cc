@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -34,6 +35,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
 #include "absl/base/optimization.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/flags/flag.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -45,6 +47,7 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/types/span.h"
+#include "hwy/per_target.h"
 #include "hwy/targets.h"
 #include "unsupported/Eigen/CXX11/Tensor"
 #include "xla/array.h"
@@ -52,6 +55,8 @@ limitations under the License.
 #include "xla/hlo/testlib/test.h"
 #include "xla/permutation_util.h"
 #include "xla/pjrt/transpose_kernels.h"
+#include "xla/pjrt/transpose_ops.h"
+#include "xla/pjrt/transpose_plan.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
@@ -74,293 +79,161 @@ constexpr int BenchmarkOuterBlockSize() {
   return std::max<int>(1, kMaxOuterBlockSizeBytes / (bs * sizeof(T)));
 }
 
-// Checks that `kernel(a, lda, b, ldb)` transposes an n x n matrix of T, where
-// n = outer_bs * bs.
-template <typename T, int bs, typename Kernel>
-void CheckTransposeKernel(int outer_bs, Kernel kernel) {
-  // Test both tightly-packed rows (0 padding) and rows with 64 bytes of
-  // padding (which exercises wide-stride / rectangular kernels).
-  static_assert(64 % sizeof(T) == 0);
-  const int n = outer_bs * bs;
-
-  for (int input_stride : {n, n + static_cast<int>(64 / sizeof(T))}) {
-    for (int output_stride : {n, n + static_cast<int>(64 / sizeof(T))}) {
-      std::vector<T> input(n * input_stride);
-      std::vector<T> expected_output(n * output_stride);
-      std::vector<T> actual_output(n * output_stride);
-
-      // Initialize input
-      for (int i = 0; i < n * input_stride; ++i) {
-        input[i] = static_cast<T>(static_cast<float>(i % 100));
-      }
-
-      // Compute reference
-      for (int row = 0; row < n; ++row) {
-        for (int col = 0; col < n; ++col) {
-          expected_output[col * output_stride + row] =
-              input[row * input_stride + col];
-        }
-      }
-
-      const int64_t lda = input_stride * sizeof(T);
-      const int64_t ldb = output_stride * sizeof(T);
-      kernel(reinterpret_cast<const char*>(input.data()), lda,
-             reinterpret_cast<char*>(actual_output.data()), ldb);
-
-      EXPECT_EQ(
-          0, std::memcmp(expected_output.data(), actual_output.data(), n * ldb))
-          << "Mismatch for sizeof(T)=" << sizeof(T) << " bs=" << bs
-          << " outer_bs=" << outer_bs << " lda=" << lda << " ldb=" << ldb;
-    }
-  }
-}
-
-template <typename T, int bs>
-void TestMicroKernelEquivalence() {
-  CheckTransposeKernel<T, bs>(
-      /*outer_bs=*/1, [](const char* a, int64_t lda, char* b, int64_t ldb) {
-        TransposeMicroKernelDispatch<T, bs>(a, lda, b, ldb);
-      });
-}
-
-template <typename T, int bs>
-void TestMacroKernelEquivalence() {
-  constexpr int kOuterBs = BenchmarkOuterBlockSize<T, bs>();
-  CheckTransposeKernel<T, bs>(
-      kOuterBs, [](const char* a, int64_t lda, char* b, int64_t ldb) {
-        TransposeMacroKernelDispatch<T, bs>(a, lda, kOuterBs, b, ldb, kOuterBs);
-      });
-}
-
-TEST(TransposeMicroKernelTest, ExactEquivalence) {
-  for (int64_t target : hwy::SupportedAndGeneratedTargets()) {
-    hwy::SetSupportedTargetsForTest(target);
-
-    // TransposeMicroKernel256Square is triggered when a logical row of the tile
-    // (bs * sizeof(T)) is 256 bits (32 bytes).
-    TestMicroKernelEquivalence<int8_t, 32>();
-    TestMicroKernelEquivalence<int16_t, 16>();
-    TestMicroKernelEquivalence<float, 8>();
-    TestMicroKernelEquivalence<int64_t, 4>();
-    TestMicroKernelEquivalence<absl::uint128, 2>();
-
-    // TransposeMicroKernel128 or TransposeMicroKernel256Rect is triggered when
-    // a logical row of the tile (bs * sizeof(T)) is 128 bits (16 bytes).
-    // TransposeMicroKernel128 operates on 128-bit blocks when gathering from
-    // memory (lda >= ldb && lda <= 64B) while TransposeMicroKernel256Rect packs
-    // two rows into 256-bit vectors when scattering to memory (ldb > lda) or
-    // for large strides.
-    TestMicroKernelEquivalence<int8_t, 16>();
-    TestMicroKernelEquivalence<int16_t, 8>();
-    TestMicroKernelEquivalence<bfloat16, 8>();
-    TestMicroKernelEquivalence<float, 4>();
-    TestMicroKernelEquivalence<int64_t, 2>();
-
-    // Smaller or larger cases fall back to TransposeMicroKernel128 or scalar
-    // loop.
-    TestMicroKernelEquivalence<int8_t, 8>();
-    TestMicroKernelEquivalence<int16_t, 4>();
-    TestMicroKernelEquivalence<bfloat16, 4>();
-    TestMicroKernelEquivalence<float, 2>();
-    TestMicroKernelEquivalence<int8_t, 4>();
-    TestMicroKernelEquivalence<int16_t, 2>();
-    TestMicroKernelEquivalence<int8_t, 2>();
-    TestMicroKernelEquivalence<int8_t, 64>();
-  }
-  hwy::SetSupportedTargetsForTest(0);
-}
-
-// Same tile shapes as above, but transposing a macroblock of
-// BenchmarkOuterBlockSize() x BenchmarkOuterBlockSize() tiles.
-TEST(TransposeMacroKernelTest, ExactEquivalence) {
-  for (int64_t target : hwy::SupportedAndGeneratedTargets()) {
-    hwy::SetSupportedTargetsForTest(target);
-
-    TestMacroKernelEquivalence<int8_t, 32>();
-    TestMacroKernelEquivalence<int16_t, 16>();
-    TestMacroKernelEquivalence<float, 8>();
-    TestMacroKernelEquivalence<int64_t, 4>();
-    TestMacroKernelEquivalence<absl::uint128, 2>();
-
-    TestMacroKernelEquivalence<int8_t, 16>();
-    TestMacroKernelEquivalence<int16_t, 8>();
-    TestMacroKernelEquivalence<bfloat16, 8>();
-    TestMacroKernelEquivalence<float, 4>();
-    TestMacroKernelEquivalence<int64_t, 2>();
-
-    TestMacroKernelEquivalence<int8_t, 8>();
-    TestMacroKernelEquivalence<int16_t, 4>();
-    TestMacroKernelEquivalence<bfloat16, 4>();
-    TestMacroKernelEquivalence<float, 2>();
-    TestMacroKernelEquivalence<int8_t, 4>();
-    TestMacroKernelEquivalence<int16_t, 2>();
-    TestMacroKernelEquivalence<int8_t, 2>();
-    TestMacroKernelEquivalence<int8_t, 64>();
-  }
-  hwy::SetSupportedTargetsForTest(0);
-}
-
-class TestTransposePlan : public TransposePlan {
- public:
-  using Loop = TransposePlan::Loop;
-  using TransposePlan::ChooseLoopOrder;
-  using TransposePlan::CoalesceLoops;
-  using TransposePlan::RemoveTrivialLoops;
-  using TransposePlan::set_inner_kernel_is_memcpy;
-};
-
 TEST(TransposeTest, ChooseLoopOrderInterleaving) {
-  using Loop = TestTransposePlan::Loop;
+  using Loop = transpose_internal::Loop;
   std::vector<Loop> loops;
-  loops.push_back(Loop{/*dim_in_a=*/0, /*tile_interior=*/false,
-                       /*dim_size=*/100,
-                       /*tile_size=*/10, /*lda=*/1000, /*ldb=*/1000});
-  loops.push_back(Loop{/*dim_in_a=*/0, /*tile_interior=*/true, /*dim_size=*/100,
-                       /*tile_size=*/10, /*lda=*/10, /*ldb=*/10});
-  loops.push_back(Loop{/*dim_in_a=*/1, /*tile_interior=*/false,
-                       /*dim_size=*/100,
-                       /*tile_size=*/10, /*lda=*/500, /*ldb=*/500});
-  loops.push_back(Loop{/*dim_in_a=*/1, /*tile_interior=*/true, /*dim_size=*/100,
-                       /*tile_size=*/10, /*lda=*/5, /*ldb=*/5});
+  loops.push_back(Loop{/*dim_in_a=*/0, /*tile_level=*/0, /*dim_size=*/100,
+                       /*unit_size=*/10, /*full_extent=*/10, /*lda=*/1000,
+                       /*ldb=*/1000});
+  loops.push_back(Loop{/*dim_in_a=*/0, /*tile_level=*/1, /*dim_size=*/100,
+                       /*unit_size=*/1, /*full_extent=*/10, /*lda=*/10,
+                       /*ldb=*/10});
+  loops.push_back(Loop{/*dim_in_a=*/1, /*tile_level=*/0, /*dim_size=*/100,
+                       /*unit_size=*/10, /*full_extent=*/10, /*lda=*/500,
+                       /*ldb=*/500});
+  loops.push_back(Loop{/*dim_in_a=*/1, /*tile_level=*/1, /*dim_size=*/100,
+                       /*unit_size=*/1, /*full_extent=*/10, /*lda=*/5,
+                       /*ldb=*/5});
 
-  TestTransposePlan plan;
-  plan.set_inner_kernel_is_memcpy(false);
-  plan.ChooseLoopOrder(loops);
+  transpose_internal::ChooseLoopOrder(loops, /*is_memcpy=*/false);
 
   // The test verifies that we order tile interiors after tile exteriors.
   ASSERT_EQ(loops.size(), 4);
   EXPECT_EQ(loops[0].dim_in_a, 0);
-  EXPECT_EQ(loops[0].tile_interior, false);
+  EXPECT_EQ(loops[0].tile_level, 0);
   EXPECT_EQ(loops[1].dim_in_a, 1);
-  EXPECT_EQ(loops[1].tile_interior, false);
+  EXPECT_EQ(loops[1].tile_level, 0);
   EXPECT_EQ(loops[2].dim_in_a, 0);
-  EXPECT_EQ(loops[2].tile_interior, true);
+  EXPECT_EQ(loops[2].tile_level, 1);
   EXPECT_EQ(loops[3].dim_in_a, 1);
-  EXPECT_EQ(loops[3].tile_interior, true);
+  EXPECT_EQ(loops[3].tile_level, 1);
 }
 
 TEST(TransposeTest, ChooseLoopOrderHardConstraints) {
-  using Loop = TestTransposePlan::Loop;
+  using Loop = transpose_internal::Loop;
   std::vector<Loop> loops;
   // Dim 0: Exterior
-  loops.push_back(Loop{/*dim_in_a=*/0, /*tile_interior=*/false,
-                       /*dim_size=*/100,
-                       /*tile_size=*/10, /*lda=*/10, /*ldb=*/10});
+  loops.push_back(Loop{/*dim_in_a=*/0, /*tile_level=*/0, /*dim_size=*/100,
+                       /*unit_size=*/10, /*full_extent=*/10, /*lda=*/10,
+                       /*ldb=*/10});
   // Dim 0: Interior (but with very small stride, so it wants to be outer)
-  loops.push_back(Loop{/*dim_in_a=*/0, /*tile_interior=*/true, /*dim_size=*/100,
-                       /*tile_size=*/10, /*lda=*/1000, /*ldb=*/1000});
+  loops.push_back(Loop{/*dim_in_a=*/0, /*tile_level=*/1, /*dim_size=*/100,
+                       /*unit_size=*/1, /*full_extent=*/10, /*lda=*/1000,
+                       /*ldb=*/1000});
 
   // Dim 1: Memcpy inner dim (must be last)
-  loops.push_back(Loop{/*dim_in_a=*/1, /*tile_interior=*/false,
-                       /*dim_size=*/100,
-                       /*tile_size=*/100, /*lda=*/1, /*ldb=*/1,
-                       /*is_inner_dim_in_a=*/true});
+  loops.push_back(Loop{/*dim_in_a=*/1, /*tile_level=*/0, /*dim_size=*/100,
+                       /*unit_size=*/1, /*full_extent=*/100, /*lda=*/1,
+                       /*ldb=*/1, /*is_inner_dim_in_a=*/true});
 
   // Dim 2: Regular loop
-  loops.push_back(Loop{/*dim_in_a=*/2, /*tile_interior=*/false,
-                       /*dim_size=*/100,
-                       /*tile_size=*/100, /*lda=*/50, /*ldb=*/50});
+  loops.push_back(Loop{/*dim_in_a=*/2, /*tile_level=*/0, /*dim_size=*/100,
+                       /*unit_size=*/1, /*full_extent=*/100, /*lda=*/50,
+                       /*ldb=*/50});
 
-  TestTransposePlan plan;
-  plan.set_inner_kernel_is_memcpy(true);
-  plan.ChooseLoopOrder(loops);
+  transpose_internal::ChooseLoopOrder(loops, /*is_memcpy=*/true);
 
   ASSERT_EQ(loops.size(), 4);
 
   EXPECT_EQ(loops[0].dim_in_a, 2);
 
   EXPECT_EQ(loops[1].dim_in_a, 0);
-  EXPECT_EQ(loops[1].tile_interior, false);
+  EXPECT_EQ(loops[1].tile_level, 0);
 
   EXPECT_EQ(loops[2].dim_in_a, 0);
-  EXPECT_EQ(loops[2].tile_interior, true);
+  EXPECT_EQ(loops[2].tile_level, 1);
 
   EXPECT_EQ(loops[3].dim_in_a, 1);
   EXPECT_EQ(loops[3].is_inner_dim_in_a, true);
 }
 
 TEST(TransposeTest, RemoveTrivialLoops) {
-  using Loop = TestTransposePlan::Loop;
+  using Loop = transpose_internal::Loop;
   std::vector<Loop> loops;
   // Exterior loop, trivial (size 1)
-  loops.push_back(Loop{/*dim_in_a=*/0, /*tile_interior=*/false, /*dim_size=*/1,
-                       /*tile_size=*/1});
-  // Exterior loop, trivial (dim_size == tile_size, 1 tile)
-  loops.push_back(Loop{/*dim_in_a=*/1, /*tile_interior=*/false, /*dim_size=*/10,
-                       /*tile_size=*/10});
+  loops.push_back(Loop{/*dim_in_a=*/0, /*tile_level=*/0, /*dim_size=*/1,
+                       /*unit_size=*/1, /*full_extent=*/1});
+  // Exterior loop, trivial (dim_size == unit_size, 1 tile)
+  loops.push_back(Loop{/*dim_in_a=*/1, /*tile_level=*/0, /*dim_size=*/10,
+                       /*unit_size=*/10, /*full_extent=*/1});
   // Exterior loop, non-trivial
-  loops.push_back(Loop{/*dim_in_a=*/2, /*tile_interior=*/false, /*dim_size=*/10,
-                       /*tile_size=*/2});
+  loops.push_back(Loop{/*dim_in_a=*/2, /*tile_level=*/0, /*dim_size=*/10,
+                       /*unit_size=*/2, /*full_extent=*/5});
   // Interior loop, trivial (size 1)
-  loops.push_back(Loop{/*dim_in_a=*/3, /*tile_interior=*/true, /*dim_size=*/10,
-                       /*tile_size=*/1});
+  loops.push_back(Loop{/*dim_in_a=*/3, /*tile_level=*/1, /*dim_size=*/10,
+                       /*unit_size=*/10, /*full_extent=*/1});
   // Interior loop, non-trivial
-  loops.push_back(Loop{/*dim_in_a=*/4, /*tile_interior=*/true, /*dim_size=*/10,
-                       /*tile_size=*/10});
+  loops.push_back(Loop{/*dim_in_a=*/4, /*tile_level=*/1, /*dim_size=*/10,
+                       /*unit_size=*/1, /*full_extent=*/10});
   // Trivial loop (size 1) but preserved because it is inner dim
-  loops.push_back(Loop{/*dim_in_a=*/5, /*tile_interior=*/false, /*dim_size=*/1,
-                       /*tile_size=*/1, /*lda=*/1, /*ldb=*/1,
-                       /*is_inner_dim_in_a=*/true,
+  loops.push_back(Loop{/*dim_in_a=*/5, /*tile_level=*/0, /*dim_size=*/1,
+                       /*unit_size=*/1, /*full_extent=*/1, /*lda=*/1,
+                       /*ldb=*/1, /*is_inner_dim_in_a=*/true,
                        /*is_inner_dim_in_b=*/false});
 
-  TestTransposePlan::RemoveTrivialLoops(loops);
+  transpose_internal::RemoveTrivialLoops(loops);
 
   ASSERT_EQ(loops.size(), 3);
   // Expect loop 2 (Exterior non-trivial)
   EXPECT_EQ(loops[0].dim_in_a, 2);
-  EXPECT_EQ(loops[0].tile_interior, false);
+  EXPECT_EQ(loops[0].tile_level, 0);
   // Expect loop 4 (Interior non-trivial)
   EXPECT_EQ(loops[1].dim_in_a, 4);
-  EXPECT_EQ(loops[1].tile_interior, true);
+  EXPECT_EQ(loops[1].tile_level, 1);
   // Expect loop 5 (Trivial but preserved)
   EXPECT_EQ(loops[2].dim_in_a, 5);
   EXPECT_EQ(loops[2].is_inner_dim_in_a, true);
 }
 
 TEST(TransposeTest, CoalesceLoops) {
-  using Loop = TestTransposePlan::Loop;
+  using Loop = transpose_internal::Loop;
   std::vector<Loop> loops;
 
   // Case 1: Compatible untiled loops
   // Outer: size 4, stride 20 (inner size 5 * inner stride 4)
-  loops.push_back(Loop{/*dim_in_a=*/0, /*tile_interior=*/false, /*dim_size=*/4,
-                       /*tile_size=*/1, /*lda=*/20, /*ldb=*/400});
+  loops.push_back(Loop{/*dim_in_a=*/0, /*tile_level=*/0, /*dim_size=*/4,
+                       /*unit_size=*/1, /*full_extent=*/4, /*lda=*/20,
+                       /*ldb=*/400});
   // Inner: size 5, stride 4
-  loops.push_back(Loop{/*dim_in_a=*/1, /*tile_interior=*/false, /*dim_size=*/5,
-                       /*tile_size=*/1, /*lda=*/4, /*ldb=*/80});
+  loops.push_back(Loop{/*dim_in_a=*/1, /*tile_level=*/0, /*dim_size=*/5,
+                       /*unit_size=*/1, /*full_extent=*/5, /*lda=*/4,
+                       /*ldb=*/80});
 
-  TestTransposePlan::CoalesceLoops(loops);
+  transpose_internal::CoalesceLoops(loops);
 
   ASSERT_EQ(loops.size(), 1);
-  EXPECT_EQ(loops[0].dim_size, 20);
-  EXPECT_EQ(loops[0].tile_size, 1);
+  EXPECT_EQ(loops[0].full_extent, 20);
+  EXPECT_EQ(loops[0].unit_size, 1);
   EXPECT_EQ(loops[0].lda, 4);
   EXPECT_EQ(loops[0].ldb, 80);
 
   // Case 2: Incompatible strides
   loops.clear();
-  loops.push_back(Loop{/*dim_in_a=*/0, /*tile_interior=*/false, /*dim_size=*/4,
-                       /*tile_size=*/1, /*lda=*/21,
+  loops.push_back(Loop{/*dim_in_a=*/0, /*tile_level=*/0, /*dim_size=*/4,
+                       /*unit_size=*/1, /*full_extent=*/4, /*lda=*/21,
                        /*ldb=*/400});  // lda mismatch
-  loops.push_back(Loop{/*dim_in_a=*/1, /*tile_interior=*/false, /*dim_size=*/5,
-                       /*tile_size=*/1, /*lda=*/4, /*ldb=*/80});
+  loops.push_back(Loop{/*dim_in_a=*/1, /*tile_level=*/0, /*dim_size=*/5,
+                       /*unit_size=*/1, /*full_extent=*/5, /*lda=*/4,
+                       /*ldb=*/80});
 
-  TestTransposePlan::CoalesceLoops(loops);
+  transpose_internal::CoalesceLoops(loops);
   EXPECT_EQ(loops.size(), 2);
 
   // Case 3: Compatible tiled interior
   loops.clear();
-  // Outer interior: tile_size 4, lda 16
-  loops.push_back(Loop{/*dim_in_a=*/0, /*tile_interior=*/true, /*dim_size=*/100,
-                       /*tile_size=*/4, /*lda=*/16, /*ldb=*/320});
-  // Inner interior: tile_size 4, lda 4
-  loops.push_back(Loop{/*dim_in_a=*/1, /*tile_interior=*/true, /*dim_size=*/100,
-                       /*tile_size=*/4, /*lda=*/4, /*ldb=*/80});
+  // Outer interior: full_extent 4, lda 16
+  loops.push_back(Loop{/*dim_in_a=*/0, /*tile_level=*/1, /*dim_size=*/100,
+                       /*unit_size=*/1, /*full_extent=*/4, /*lda=*/16,
+                       /*ldb=*/320});
+  // Inner interior: full_extent 4, lda 4
+  loops.push_back(Loop{/*dim_in_a=*/1, /*tile_level=*/1, /*dim_size=*/100,
+                       /*unit_size=*/1, /*full_extent=*/4, /*lda=*/4,
+                       /*ldb=*/80});
 
-  TestTransposePlan::CoalesceLoops(loops);
+  transpose_internal::CoalesceLoops(loops);
   ASSERT_EQ(loops.size(), 1);
-  EXPECT_EQ(loops[0].tile_size, 16);
-  EXPECT_EQ(loops[0].tile_interior, true);
+  EXPECT_EQ(loops[0].full_extent, 16);
+  EXPECT_EQ(loops[0].tile_level, 1);
 }
 
 TEST(TransposeTest, InvalidTilings) {
@@ -372,8 +245,8 @@ TEST(TransposeTest, InvalidTilings) {
   options.permutation = perm;
   std::vector<int64_t> input_tiling = {8, 128};
   std::vector<int64_t> output_tiling = {4};
-  options.input_tiling = TransposePlan::Tiling{input_tiling};
-  options.output_tiling = TransposePlan::Tiling{output_tiling};
+  options.input_tiling = {TransposePlan::Tiling{input_tiling}};
+  options.output_tiling = {TransposePlan::Tiling{output_tiling}};
   auto plan = TransposePlan::Create(options);
   EXPECT_EQ(plan.status().code(), tsl::error::UNIMPLEMENTED);
   EXPECT_THAT(
@@ -419,6 +292,17 @@ std::vector<int64_t> PadTiling(absl::Span<int64_t const> shape,
   return full_tiling;
 }
 
+std::vector<std::vector<int64_t>> PadTilings(
+    absl::Span<int64_t const> shape,
+    absl::Span<const std::vector<int64_t>> tilings) {
+  std::vector<std::vector<int64_t>> full_tilings;
+  full_tilings.reserve(tilings.size());
+  for (const auto& t : tilings) {
+    full_tilings.push_back(PadTiling(shape, t));
+  }
+  return full_tilings;
+}
+
 std::vector<int64_t> ComputeDefaultStrides(
     absl::Span<int64_t const> shape, absl::Span<int64_t const> full_tiling,
     int elem_size_bytes) {
@@ -437,29 +321,36 @@ std::vector<int64_t> ComputeDefaultStrides(
 }
 
 // Converts a multidimensional index `indices` into an array with `shape` and
-// tiling `tiling` into a byte offset into a buffer.
-// `striding` is the stride between tiles in bytes.
+// multi-level tiling `full_tilings` (outermost to innermost, each level padded
+// to rank `shape.size()`) into a byte offset into a buffer.
+// `striding` is the stride between outermost tiles in bytes.
 int64_t IndexToByteOffset(absl::Span<int64_t const> shape,
-                          absl::Span<int64_t const> full_tiling,
+                          absl::Span<const std::vector<int64_t>> full_tilings,
                           absl::Span<int64_t const> indices,
                           absl::Span<int64_t const> striding,
                           int elem_size_bytes) {
-  CHECK_EQ(full_tiling.size(), shape.size());
   CHECK_EQ(shape.size(), indices.size());
   CHECK_EQ(shape.size(), striding.size());
-
-  int64_t intra_tile_stride = elem_size_bytes;
+  const int ndim = static_cast<int>(shape.size());
+  const int num_levels = static_cast<int>(full_tilings.size());
   int64_t offset = 0;
 
-  // Strides within a tiling are always the default strides.
-  for (int i = shape.size() - 1; i >= 0; --i) {
-    offset += (indices[i] % full_tiling[i]) * intra_tile_stride;
-    intra_tile_stride *= full_tiling[i];
+  // Strides within a tiling level are always the default major-to-minor strides
+  // from innermost level to outermost level.
+  int64_t intra_tile_stride = elem_size_bytes;
+  for (int l = num_levels - 1; l >= 0; --l) {
+    CHECK_EQ(full_tilings[l].size(), shape.size());
+    for (int d = ndim - 1; d >= 0; --d) {
+      const int64_t next_t = (l + 1 < num_levels) ? full_tilings[l + 1][d] : 1;
+      offset +=
+          ((indices[d] % full_tilings[l][d]) / next_t) * intra_tile_stride;
+      intra_tile_stride *= full_tilings[l][d] / next_t;
+    }
   }
-  // Strides outside a tiling are the input strides.
-  for (size_t i = 0; i < shape.size(); ++i) {
-    int64_t outer_idx = indices[i] / full_tiling[i];
-    offset += outer_idx * striding[i];
+  // Strides outside the outermost tiling are the input/outer strides.
+  for (int d = 0; d < ndim; ++d) {
+    const int64_t t0 = (num_levels > 0) ? full_tilings[0][d] : 1;
+    offset += (indices[d] / t0) * striding[d];
   }
   return offset;
 }
@@ -577,9 +468,9 @@ void FillRandom(absl::Span<T> input) {
 template <typename T>
 void ReferenceTranspose(absl::Span<int64_t const> dims,
                         absl::Span<int64_t const> permutation,
-                        absl::Span<int64_t const> input_tiling,
+                        absl::Span<const std::vector<int64_t>> input_tilings,
                         absl::Span<int64_t const> input_striding,
-                        absl::Span<int64_t const> output_tiling,
+                        absl::Span<const std::vector<int64_t>> output_tilings,
                         absl::Span<int64_t const> output_striding,
                         absl::Span<const T> input, absl::Span<T> output,
                         int64_t input_base_offset_bytes = 0) {
@@ -595,7 +486,7 @@ void ReferenceTranspose(absl::Span<int64_t const> dims,
   char* output_base = reinterpret_cast<char*>(output.data());
 
   do {
-    int64_t input_byte_offset = IndexToByteOffset(dims, input_tiling, indices,
+    int64_t input_byte_offset = IndexToByteOffset(dims, input_tilings, indices,
                                                   input_striding, sizeof(T));
     T val;
     std::memcpy(&val, input_base + input_byte_offset, sizeof(T));
@@ -603,8 +494,9 @@ void ReferenceTranspose(absl::Span<int64_t const> dims,
     for (size_t i = 0; i < dims.size(); ++i) {
       output_indices[i] = indices[permutation[i]];
     }
-    int64_t output_byte_offset = IndexToByteOffset(
-        output_dims, output_tiling, output_indices, output_striding, sizeof(T));
+    int64_t output_byte_offset =
+        IndexToByteOffset(output_dims, output_tilings, output_indices,
+                          output_striding, sizeof(T));
     std::memcpy(output_base + output_byte_offset, &val, sizeof(T));
   } while (BumpIndices(dims, absl::MakeSpan(indices)));
 }
@@ -617,23 +509,46 @@ struct TransposeTestCase {
                     std::optional<uint8_t> tile_padding = std::nullopt)
       : dims(std::move(dims)),
         permutation(std::move(permutation)),
-        input_tiling(std::move(input_tiling)),
         input_striding(std::move(input_striding)),
-        output_tiling(std::move(output_tiling)),
-        tile_padding(tile_padding) {}
+        tile_padding(tile_padding) {
+    if (!input_tiling.empty()) {
+      input_tilings.push_back(std::move(input_tiling));
+    }
+    if (!output_tiling.empty()) {
+      output_tilings.push_back(std::move(output_tiling));
+    }
+  }
+
+  static TransposeTestCase MultiLevel(
+      std::vector<int64_t> dims, std::vector<int64_t> permutation,
+      std::vector<std::vector<int64_t>> input_tilings,
+      std::vector<std::vector<int64_t>> output_tilings,
+      std::vector<int64_t> input_striding = {},
+      std::optional<uint8_t> tile_padding = std::nullopt) {
+    TransposeTestCase tc(std::move(dims), std::move(permutation), {}, {},
+                         std::move(input_striding), tile_padding);
+    tc.input_tilings = std::move(input_tilings);
+    tc.output_tilings = std::move(output_tilings);
+    return tc;
+  }
 
   std::vector<int64_t> dims;
   std::vector<int64_t> permutation;
-  std::vector<int64_t> input_tiling;
+  std::vector<std::vector<int64_t>> input_tilings;
   std::vector<int64_t> input_striding;
-  std::vector<int64_t> output_tiling;
+  std::vector<std::vector<int64_t>> output_tilings;
   std::optional<uint8_t> tile_padding;
 
   std::string ToString() const {
+    auto format_tilings = [](const std::vector<std::vector<int64_t>>& ts) {
+      return absl::StrJoin(ts, "", [](std::string* out, const auto& t) {
+        absl::StrAppend(out, "(", absl::StrJoin(t, ","), ")");
+      });
+    };
     return absl::StrFormat(
         "[%s],perm=[%s],tiling=[%s]/[%s],striding=[%s]%s",
         absl::StrJoin(dims, ","), absl::StrJoin(permutation, ","),
-        absl::StrJoin(input_tiling, ","), absl::StrJoin(output_tiling, ","),
+        format_tilings(input_tilings), format_tilings(output_tilings),
         input_striding.empty() ? "none" : absl::StrJoin(input_striding, ","),
         tile_padding ? absl::StrFormat(",pad=0x%02x", *tile_padding) : "");
   }
@@ -830,7 +745,52 @@ std::vector<TransposeTestCase> GetTransposeTestCases() {
                         /*tile_padding=*/uint8_t{0xff}),
       TransposeTestCase(/*dims=*/{1, 131072}, /*permutation=*/{0, 1},
                         /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
-                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0x00})};
+                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0x00}),
+      // Batched, transposed, and non-power-of-two partial output tile padding
+      // (including outer non-partial small-`ldb` dims outside partial tiles).
+      TransposeTestCase(/*dims=*/{3, 11, 130}, /*permutation=*/{0, 1, 2},
+                        /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
+                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0xab}),
+      TransposeTestCase(/*dims=*/{3, 130, 11}, /*permutation=*/{0, 2, 1},
+                        /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
+                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0xcd}),
+      TransposeTestCase(/*dims=*/{11, 5, 130}, /*permutation=*/{1, 2, 0},
+                        /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
+                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0x5a}),
+      TransposeTestCase(/*dims=*/{130, 11, 5}, /*permutation=*/{1, 0, 2},
+                        /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
+                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0xa5}),
+      TransposeTestCase(/*dims=*/{19, 23, 17}, /*permutation=*/{2, 0, 1},
+                        /*input_tiling=*/{}, /*output_tiling=*/{4, 7, 11},
+                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0x42}),
+      // Sub-element input stride where an outer partial tile loop's scaled
+      // stride (`2 * 2 = 4`) equals a 4-byte element size.
+      TransposeTestCase(/*dims=*/{5, 3}, /*permutation=*/{0, 1},
+                        /*input_tiling=*/{}, /*output_tiling=*/{2, 4},
+                        /*input_striding=*/{2, 16}),
+      TransposeTestCase(/*dims=*/{5, 3}, /*permutation=*/{0, 1},
+                        /*input_tiling=*/{}, /*output_tiling=*/{2, 4},
+                        /*input_striding=*/{2, 16},
+                        /*tile_padding=*/uint8_t{0xaa}),
+      // Software cache-blocking splits combined with partial output tile
+      // padding: coalesced row tile-exterior + tile-interior ([8200, 100]),
+      // split dimension with its own partial top-level tile ([8203, 100],
+      // [100, 8203]), and multi-dimensional coalesced splits.
+      TransposeTestCase(/*dims=*/{8200, 100}, /*permutation=*/{0, 1},
+                        /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
+                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0xAB}),
+      TransposeTestCase(/*dims=*/{8203, 100}, /*permutation=*/{0, 1},
+                        /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
+                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0xAB}),
+      TransposeTestCase(/*dims=*/{100, 8203}, /*permutation=*/{1, 0},
+                        /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
+                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0xAB}),
+      TransposeTestCase(/*dims=*/{1, 7, 256}, /*permutation=*/{1, 2, 0},
+                        /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
+                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0xFF}),
+      TransposeTestCase(/*dims=*/{7, 256, 9, 2}, /*permutation=*/{2, 0, 1, 3},
+                        /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
+                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0xFF})};
   return cases;
 }
 
@@ -881,16 +841,26 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
        ++i) {
     bool valid = false;
     for (int retry = 0; retry < 10 && !valid; ++retry) {
-      int rank = absl::Uniform<int>(bitgen, 1, 7);
+      // Sample a mix of compact high-rank shapes and lower-rank large shapes
+      // (> 256 KiB) that trigger post-chunking cache-blocking splits.
+      const bool large_shape = absl::Bernoulli(bitgen, 0.35);
+      int rank = large_shape ? absl::Uniform<int>(bitgen, 1, 5)
+                             : absl::Uniform<int>(bitgen, 1, 7);
       int elem_size = 1 << absl::Uniform<int>(bitgen, 0, 5);  // 1, 2, 4, 8, 16
 
-      // Total size capped at 100MB per array.
-      int64_t max_bytes = 100LL << 20;
+      // Cap large-shape mode at 8 MiB so reference execution stays fast under
+      // sanitizers while still exercising multi-block cache splits.
+      int64_t max_bytes = large_shape ? (8LL << 20) : (100LL << 20);
       int64_t max_elems = max_bytes / elem_size;
       std::vector<int64_t> dims(rank);
+      int big_dim = large_shape ? absl::Uniform<int>(bitgen, 0, rank) : -1;
       int64_t total_elems = 1;
       for (int j = 0; j < rank; ++j) {
-        dims[j] = absl::Uniform<int>(bitgen, 1, 100);
+        if (j == big_dim) {
+          dims[j] = absl::Uniform<int>(bitgen, 256, 16385);
+        } else {
+          dims[j] = absl::Uniform<int>(bitgen, 1, large_shape ? 130 : 100);
+        }
         if (total_elems * dims[j] > max_elems) {
           dims[j] = 1;
         }
@@ -899,24 +869,68 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
 
       std::vector<int64_t> permutation(rank);
       std::iota(permutation.begin(), permutation.end(), 0);
-      absl::c_shuffle(permutation, bitgen);
+      if (!large_shape || !absl::Bernoulli(bitgen, 0.25)) {
+        absl::c_shuffle(permutation, bitgen);
+      }
 
-      std::vector<int64_t> input_tiling;
-      std::vector<int64_t> output_tiling;
+      std::vector<std::vector<int64_t>> input_tilings;
+      std::vector<std::vector<int64_t>> output_tilings;
+      auto sample_tilings = [&](std::vector<std::vector<int64_t>>& levels) {
+        int num_tiled = absl::Uniform<int>(bitgen, 1, std::min(rank, 3) + 1);
+        std::vector<int64_t> outer(num_tiled);
+        for (int j = 0; j < num_tiled; ++j) {
+          if (large_shape && absl::Bernoulli(bitgen, 0.5)) {
+            outer[j] = 1 << absl::Uniform<int>(bitgen, 0, 8);  // 1..128
+          } else {
+            outer[j] = absl::Uniform<int>(bitgen, 1, large_shape ? 129 : 17);
+          }
+        }
+        levels.push_back(std::move(outer));
+        int extra_levels = absl::Bernoulli(bitgen, 0.35)
+                               ? absl::Uniform<int>(bitgen, 1, 3)
+                               : 0;
+        for (int l = 0; l < extra_levels; ++l) {
+          std::vector<int64_t> sub(num_tiled, 1);
+          for (int j = 0; j < num_tiled; ++j) {
+            int64_t parent = levels.back()[j];
+            std::vector<int64_t> divisors;
+            for (int64_t d = 1; d <= parent; ++d) {
+              if (parent % d == 0) {
+                divisors.push_back(d);
+              }
+            }
+            sub[j] =
+                divisors[absl::Uniform<size_t>(bitgen, 0, divisors.size())];
+          }
+          levels.push_back(std::move(sub));
+        }
+      };
       int tiling_mode = absl::Uniform<int>(bitgen, 0, 3);
       if (tiling_mode == 1) {
-        int num_tiled = absl::Uniform<int>(bitgen, 1, std::min(rank, 3) + 1);
-        input_tiling.resize(num_tiled);
-        for (int j = 0; j < num_tiled; ++j) {
-          input_tiling[j] = absl::Uniform<int>(bitgen, 1, 17);
-        }
+        sample_tilings(input_tilings);
       } else if (tiling_mode == 2) {
-        int num_tiled = absl::Uniform<int>(bitgen, 1, std::min(rank, 3) + 1);
-        output_tiling.resize(num_tiled);
-        for (int j = 0; j < num_tiled; ++j) {
-          output_tiling[j] = absl::Uniform<int>(bitgen, 1, 17);
-        }
+        sample_tilings(output_tilings);
       }
+      // Occasionally snap tiled dimensions to an exact multiple of their outer
+      // tile size so coalesced tile-exterior + tile-interior loops are tested
+      // alongside partial sibling dimensions.
+      auto maybe_snap_to_tile =
+          [&](const std::vector<std::vector<int64_t>>& levels, bool is_output) {
+            if (levels.empty()) {
+              return;
+            }
+            const auto& outer = levels[0];
+            const int offset = rank - static_cast<int>(outer.size());
+            for (int j = 0; j < static_cast<int>(outer.size()); ++j) {
+              if (outer[j] > 1 && absl::Bernoulli(bitgen, 0.5)) {
+                const int d =
+                    is_output ? permutation[offset + j] : (offset + j);
+                dims[d] = CeilOfRatio(dims[d], outer[j]) * outer[j];
+              }
+            }
+          };
+      maybe_snap_to_tile(input_tilings, /*is_output=*/false);
+      maybe_snap_to_tile(output_tilings, /*is_output=*/true);
 
       std::vector<int64_t> striding;
       if (absl::Bernoulli(bitgen, 0.2)) {
@@ -936,19 +950,27 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
       }
 
       // Check input/output sizes with tiling and striding.
-      std::vector<int64_t> full_input_tiling = PadTiling(dims, input_tiling);
+      absl::Span<int64_t const> outer_input_tiling =
+          input_tilings.empty() ? absl::Span<int64_t const>{}
+                                : absl::MakeConstSpan(input_tilings[0]);
+      std::vector<int64_t> full_input_tiling =
+          PadTiling(dims, outer_input_tiling);
       std::vector<int64_t> input_striding = striding;
       if (input_striding.empty()) {
         input_striding =
             ComputeDefaultStrides(dims, full_input_tiling, elem_size);
       }
-      if (SizeOfTiledArray(dims, input_tiling, input_striding, elem_size) >
-          max_bytes) {
+      if (SizeOfTiledArray(dims, outer_input_tiling, input_striding,
+                           elem_size) > max_bytes) {
         continue;
       }
 
       std::vector<int64_t> output_dims = Permute(dims, permutation);
-      if (SizeOfTiledArray(output_dims, output_tiling, elem_size) > max_bytes) {
+      absl::Span<int64_t const> outer_output_tiling =
+          output_tilings.empty() ? absl::Span<int64_t const>{}
+                                 : absl::MakeConstSpan(output_tilings[0]);
+      if (SizeOfTiledArray(output_dims, outer_output_tiling, elem_size) >
+          max_bytes) {
         continue;
       }
 
@@ -962,8 +984,8 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
       }
 
       cases.push_back(RandomTransposeTestCase(
-          TransposeTestCase(dims, permutation, input_tiling, output_tiling,
-                            striding, tile_padding),
+          TransposeTestCase::MultiLevel(dims, permutation, input_tilings,
+                                        output_tilings, striding, tile_padding),
           elem_size, parallelism, TransposePlan::Transformation::kNone,
           chunk_contiguity, use_execute_chunk));
       valid = true;
@@ -987,44 +1009,73 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
   if (!test.input_striding.empty()) {
     options.input_striding = TransposePlan::Striding{test.input_striding};
   }
-  if (!test.input_tiling.empty()) {
-    options.input_tiling = TransposePlan::Tiling{test.input_tiling};
+  for (const auto& t : test.input_tilings) {
+    options.input_tiling.push_back(TransposePlan::Tiling{t});
   }
-  if (!test.output_tiling.empty()) {
-    options.output_tiling = TransposePlan::Tiling{test.output_tiling};
+  for (const auto& t : test.output_tilings) {
+    options.output_tiling.push_back(TransposePlan::Tiling{t});
   }
   options.transformation = transformation;
   options.num_threads = parallelism;
   options.chunk_contiguity = chunk_contiguity;
   options.tile_padding = test.tile_padding;
   TF_ASSERT_OK_AND_ASSIGN(auto plan, TransposePlan::Create(options));
-  VLOG(1) << plan->ToString();
 
+  absl::Span<int64_t const> outer_input_tiling =
+      test.input_tilings.empty() ? absl::Span<int64_t const>{}
+                                 : absl::MakeConstSpan(test.input_tilings[0]);
+  absl::Span<int64_t const> outer_output_tiling =
+      test.output_tilings.empty() ? absl::Span<int64_t const>{}
+                                  : absl::MakeConstSpan(test.output_tilings[0]);
   int64_t output_size_bytes =
-      SizeOfTiledArray(plan->OutputDims(), test.output_tiling, sizeof(T));
+      SizeOfTiledArray(plan->OutputDims(), outer_output_tiling, sizeof(T));
   int64_t output_size = CeilOfRatio<int64_t>(output_size_bytes, sizeof(T));
   const uint8_t pad_byte = test.tile_padding.value_or(0xFF);
   const uint8_t init_byte = test.tile_padding
                                 ? static_cast<uint8_t>(~*test.tile_padding)
                                 : uint8_t{0xFF};
-  std::vector<T> output(output_size);
+  const uint8_t guard_byte = static_cast<uint8_t>(init_byte ^ 0x5A);
+  const int64_t guard_elems =
+      std::max<int64_t>(4, CeilOfRatio<int64_t>(64, sizeof(T)));
+  const int64_t guard_bytes = guard_elems * static_cast<int64_t>(sizeof(T));
+  std::vector<T> guarded_output(output_size + 2 * guard_elems);
+  std::memset(guarded_output.data(), guard_byte,
+              guarded_output.size() * sizeof(T));
+  T* output_ptr = guarded_output.data() + guard_elems;
   if (output_size_bytes > 0) {
-    std::memset(output.data(), init_byte, output_size_bytes);
+    std::memset(output_ptr, init_byte, output_size_bytes);
   }
+  auto check_guard_bytes = [](const char* buf, int64_t len, uint8_t expected) {
+    for (int64_t i = 0; i < len; ++i) {
+      if (static_cast<uint8_t>(buf[i]) != expected) {
+        ADD_FAILURE() << "Guard byte corrupted at offset " << i << ": expected "
+                      << static_cast<int>(expected) << ", got "
+                      << static_cast<int>(static_cast<uint8_t>(buf[i]));
+        return;
+      }
+    }
+  };
 
   std::vector<int64_t> input_striding = test.input_striding;
-  std::vector<int64_t> input_tiling = PadTiling(test.dims, test.input_tiling);
+  std::vector<int64_t> full_outer_input_tiling =
+      PadTiling(test.dims, outer_input_tiling);
   if (input_striding.empty()) {
-    input_striding = ComputeDefaultStrides(test.dims, input_tiling, sizeof(T));
+    input_striding =
+        ComputeDefaultStrides(test.dims, full_outer_input_tiling, sizeof(T));
   }
-  std::vector<int64_t> output_tiling =
-      PadTiling(output_dims, test.output_tiling);
+  std::vector<int64_t> full_outer_output_tiling =
+      PadTiling(output_dims, outer_output_tiling);
   std::vector<int64_t> output_striding =
-      ComputeDefaultStrides(output_dims, output_tiling, sizeof(T));
+      ComputeDefaultStrides(output_dims, full_outer_output_tiling, sizeof(T));
+  std::vector<std::vector<int64_t>> input_tilings =
+      PadTilings(test.dims, test.input_tilings);
+  std::vector<std::vector<int64_t>> output_tilings =
+      PadTilings(output_dims, test.output_tilings);
 
   int64_t min_offset_bytes;
-  int64_t input_size_bytes = SizeOfTiledArray(
-      test.dims, input_tiling, input_striding, sizeof(T), &min_offset_bytes);
+  int64_t input_size_bytes =
+      SizeOfTiledArray(test.dims, full_outer_input_tiling, input_striding,
+                       sizeof(T), &min_offset_bytes);
   int64_t input_size = CeilOfRatio<int64_t>(input_size_bytes, sizeof(T));
   std::vector<T> input(input_size);
   FillRandom<T>(absl::MakeSpan(input));
@@ -1034,8 +1085,8 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
   }
 
   int64_t input_base_offset_bytes = -min_offset_bytes;
-  ReferenceTranspose<T>(test.dims, test.permutation, input_tiling,
-                        input_striding, output_tiling, output_striding, input,
+  ReferenceTranspose<T>(test.dims, test.permutation, input_tilings,
+                        input_striding, output_tilings, output_striding, input,
                         absl::MakeSpan(expected_output),
                         input_base_offset_bytes);
 
@@ -1064,6 +1115,7 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
 
     int64_t max_input_chunk_bytes = 0;
     int64_t max_output_chunk_bytes = 0;
+    constexpr int64_t kChunkGuardBytes = 64;
     for (int chunk = 0; chunk < num_chunks; ++chunk) {
       int64_t input_offset = plan->InputChunkOffsetBytes(chunk);
       int64_t input_bytes = plan->InputChunkSizeBytes(chunk);
@@ -1079,15 +1131,21 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
                   input_bytes);
 
       if (chunk_contiguity == TransposePlan::ChunkContiguity::kOutput) {
-        std::vector<char> output_temp(output_bytes,
-                                      static_cast<char>(init_byte));
-        plan->ExecuteChunk(chunk, input_temp.data(), output_temp.data(),
+        std::vector<char> output_temp(output_bytes + 2 * kChunkGuardBytes,
+                                      static_cast<char>(guard_byte));
+        std::memset(output_temp.data() + kChunkGuardBytes, init_byte,
+                    output_bytes);
+        plan->ExecuteChunk(chunk, input_temp.data(),
+                           output_temp.data() + kChunkGuardBytes,
                            /*input_is_global=*/false,
                            /*output_is_global=*/false);
-        std::memcpy(reinterpret_cast<char*>(output.data()) + output_offset,
-                    output_temp.data(), output_bytes);
+        check_guard_bytes(output_temp.data(), kChunkGuardBytes, guard_byte);
+        check_guard_bytes(output_temp.data() + kChunkGuardBytes + output_bytes,
+                          kChunkGuardBytes, guard_byte);
+        std::memcpy(reinterpret_cast<char*>(output_ptr) + output_offset,
+                    output_temp.data() + kChunkGuardBytes, output_bytes);
       } else {
-        plan->ExecuteChunk(chunk, input_temp.data(), output.data(),
+        plan->ExecuteChunk(chunk, input_temp.data(), output_ptr,
                            /*input_is_global=*/false,
                            /*output_is_global=*/true);
       }
@@ -1097,11 +1155,17 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
   } else {
     plan->Execute(
         reinterpret_cast<const char*>(input.data()) + input_base_offset_bytes,
-        output.data(),
+        output_ptr,
         [&](std::function<void()> fn) { threadpool.Schedule(std::move(fn)); });
   }
 
-  EXPECT_EQ(output, expected_output);
+  check_guard_bytes(reinterpret_cast<const char*>(guarded_output.data()),
+                    guard_bytes, guard_byte);
+  check_guard_bytes(reinterpret_cast<const char*>(output_ptr + output_size),
+                    guard_bytes, guard_byte);
+  EXPECT_EQ(
+      absl::MakeConstSpan(guarded_output).subspan(guard_elems, output_size),
+      absl::MakeConstSpan(expected_output));
 }
 
 void ExecuteTest(const TransposeTestCase& test, int elem_size, int parallelism,
@@ -1246,7 +1310,7 @@ TEST(TransposePlanValidationTest, ValidTiling) {
   std::vector<int64_t> permutation = {0, 1, 2};
   options.permutation = permutation;
   std::vector<int64_t> output_tiling = {1, 4};
-  options.output_tiling = TransposePlan::Tiling{output_tiling};
+  options.output_tiling = {TransposePlan::Tiling{output_tiling}};
   auto status_or_plan = TransposePlan::Create(options);
   EXPECT_TRUE(status_or_plan.ok());
 }
@@ -1289,6 +1353,40 @@ static std::vector<TransposeTestCase> BenchmarkCases() {
                         /*permutation=*/{1, 2, 0}),
       TransposeTestCase(/*dims=*/{256, 256, 3},
                         /*permutation=*/{2, 0, 1}),
+      // Output tile-padded cases.
+      TransposeTestCase(/*dims=*/{4096, 130}, /*permutation=*/{0, 1},
+                        /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
+                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0}),
+      TransposeTestCase(/*dims=*/{513, 513}, /*permutation=*/{0, 1},
+                        /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
+                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0}),
+      TransposeTestCase(/*dims=*/{513, 513}, /*permutation=*/{1, 0},
+                        /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
+                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0}),
+      TransposeTestCase(/*dims=*/{64, 513, 513}, /*permutation=*/{0, 1, 2},
+                        /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
+                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0}),
+      TransposeTestCase(/*dims=*/{64, 513, 513}, /*permutation=*/{0, 2, 1},
+                        /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
+                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0}),
+      TransposeTestCase(/*dims=*/{64, 130, 130}, /*permutation=*/{1, 2, 0},
+                        /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
+                        /*input_striding=*/{}, /*tile_padding=*/uint8_t{0}),
+      // Multi-level tiled cases (exact-multiple and partial trailing strip).
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{512, 512}, /*permutation=*/{0, 1}, /*input_tilings=*/{},
+          /*output_tilings=*/{{8, 128}, {4, 1}}, /*input_striding=*/{},
+          /*tile_padding=*/uint8_t{0}),
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{513, 512}, /*permutation=*/{0, 1}, /*input_tilings=*/{},
+          /*output_tilings=*/{{8, 128}, {4, 1}}, /*input_striding=*/{},
+          /*tile_padding=*/uint8_t{0}),
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{512, 512}, /*permutation=*/{0, 1},
+          /*input_tilings=*/{{8, 128}, {4, 1}}, /*output_tilings=*/{}),
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{513, 512}, /*permutation=*/{0, 1},
+          /*input_tilings=*/{{8, 128}, {4, 1}}, /*output_tilings=*/{}),
   };
 }
 
@@ -1322,15 +1420,23 @@ void BM_Transpose(const TransposeTestCase& bm, int parallelism,
   options.elem_size_in_bytes = sizeof(T);
   options.dims = bm.dims;
   options.permutation = bm.permutation;
+  for (const auto& t : bm.input_tilings) {
+    options.input_tiling.push_back(TransposePlan::Tiling{t});
+  }
+  for (const auto& t : bm.output_tilings) {
+    options.output_tiling.push_back(TransposePlan::Tiling{t});
+  }
+  options.tile_padding = bm.tile_padding;
   options.transformation = TransposePlan::Transformation::kNone;
 
   options.num_threads = parallelism;
 
   TF_ASSERT_OK_AND_ASSIGN(auto plan, TransposePlan::Create(options));
-  Array<T> input(bm.dims);
-  input.FillIota(0);
-  std::vector<int64_t> output_dims = Permute(bm.dims, bm.permutation);
-  Array<T> output(output_dims);
+  std::vector<T> input(plan->InputNumElems());
+  for (size_t i = 0; i < input.size(); ++i) {
+    input[i] = static_cast<T>(i);
+  }
+  std::vector<T> output(plan->OutputNumElems());
   tsl::thread::ThreadPool threadpool(tsl::Env::Default(), "Transpose",
                                      parallelism);
   for (auto s : state) {
@@ -1356,6 +1462,10 @@ void BM_TransposePack(const TransposeTestCase& bm, int parallelism,
   options.elem_size_in_bytes = 1;
   options.dims = bm.dims;
   options.permutation = bm.permutation;
+  for (const auto& t : bm.output_tilings) {
+    options.output_tiling.push_back(TransposePlan::Tiling{t});
+  }
+  options.tile_padding = bm.tile_padding;
   options.dest_bits_per_element = bits_per_element;
   options.num_threads = parallelism;
 
@@ -1369,7 +1479,8 @@ void BM_TransposePack(const TransposeTestCase& bm, int parallelism,
   }
 
   int elements_per_byte = 8 / bits_per_element;
-  int64_t packed_size = CeilOfRatio<int64_t>(num_elems, elements_per_byte);
+  int64_t packed_size =
+      CeilOfRatio<int64_t>(plan->OutputNumElems(), elements_per_byte);
   std::vector<char> output(packed_size);
 
   tsl::thread::ThreadPool threadpool(tsl::Env::Default(), "Transpose",
@@ -1382,76 +1493,80 @@ void BM_TransposePack(const TransposeTestCase& bm, int parallelism,
   }
 }
 
-template <int bits_per_element>
-void BM_TransposeUnfusedPack(const TransposeTestCase& bm, int parallelism,
-                             ::testing::benchmark::State& state) {
-  TransposePlan::Options options;
-  options.elem_size_in_bytes = 1;
-  options.dims = bm.dims;
-  options.permutation = bm.permutation;
-  options.num_threads = parallelism;
-
-  TF_ASSERT_OK_AND_ASSIGN(auto plan, TransposePlan::Create(options));
-  int64_t num_elems = plan->InputNumElems();
-  std::vector<int8_t> input(num_elems);
-  absl::BitGen bitgen;
-  int max_val = (1 << bits_per_element) - 1;
-  for (int64_t i = 0; i < num_elems; ++i) {
-    input[i] = absl::Uniform<int>(bitgen, 0, max_val + 1);
-  }
-
-  int elements_per_byte = 8 / bits_per_element;
-  int64_t packed_size = CeilOfRatio<int64_t>(num_elems, elements_per_byte);
-  std::vector<char> output(packed_size);
-
-  tsl::thread::ThreadPool threadpool(tsl::Env::Default(), "Transpose",
-                                     parallelism);
-  for (auto s : state) {
-    auto temp_buf = std::make_unique<char[]>(num_elems);
-    plan->Execute(
-        reinterpret_cast<const char*>(input.data()), temp_buf.get(),
-        [&](std::function<void()> fn) { threadpool.Schedule(std::move(fn)); });
-    PackIntN(bits_per_element, absl::MakeConstSpan(temp_buf.get(), num_elems),
-             absl::MakeSpan(output));
-    tsl::testing::DoNotOptimize(output);
-  }
-}
-
 static void BM_Transpose_Pack4(const TransposeTestCase& bm, int parallelism,
                                ::testing::benchmark::State& state) {
   BM_TransposePack<4>(bm, parallelism, state);
 }
 
-static void BM_Transpose_UnfusedPack4(const TransposeTestCase& bm,
-                                      int parallelism,
-                                      ::testing::benchmark::State& state) {
-  BM_TransposeUnfusedPack<4>(bm, parallelism, state);
-}
-
 static void* benchmarks = []() {
   using BenchmarkFn =
       void (*)(const TransposeTestCase&, int, testing::benchmark::State&);
-  std::vector<std::tuple<std::string, BenchmarkFn, std::vector<int>>> variants =
-      {
-          {"BM_Eigen_uint8", BM_Eigen_uint8, {1}},
-          {"BM_Transpose_uint8", BM_Transpose_uint8, {1, 4, 8}},  //
-          {"BM_Eigen_float", BM_Eigen_float, {1}},
-          {"BM_Transpose_float", BM_Transpose_float, {1, 4, 8}},  //
-          {"BM_Transpose_Pack4", BM_Transpose_Pack4, {1, 4, 8}},
-          //          {"BM_Transpose_Pack4", BM_Transpose_UnfusedPack4, {1, 4,
-          //          8}},
-      };
+  struct Variant {
+    std::string name;
+    BenchmarkFn fn;
+    std::vector<int> threads;
+    bool supports_input_tiling;
+    bool supports_output_tiling;
+  };
+  const std::vector<Variant> variants = {
+      {"BM_Eigen_uint8",
+       BM_Eigen_uint8,
+       {1},
+       /*supports_input_tiling=*/false,
+       /*supports_output_tiling=*/false},
+      {"BM_Transpose_uint8",
+       BM_Transpose_uint8,
+       {1, 4, 8},
+       /*supports_input_tiling=*/true,
+       /*supports_output_tiling=*/true},
+      {"BM_Eigen_float",
+       BM_Eigen_float,
+       {1},
+       /*supports_input_tiling=*/false,
+       /*supports_output_tiling=*/false},
+      {"BM_Transpose_float",
+       BM_Transpose_float,
+       {1, 4, 8},
+       /*supports_input_tiling=*/true,
+       /*supports_output_tiling=*/true},
+      {"BM_Transpose_Pack4",
+       BM_Transpose_Pack4,
+       {1, 4, 8},
+       /*supports_input_tiling=*/false,
+       /*supports_output_tiling=*/true},
+  };
   auto benchmark_cases = BenchmarkCases();
   for (const auto& benchmark_case : benchmark_cases) {
-    for (const auto& variant : variants) {
-      for (int num_threads : std::get<2>(variant)) {
+    for (const Variant& variant : variants) {
+      if ((!benchmark_case.input_tilings.empty() &&
+           !variant.supports_input_tiling) ||
+          (!benchmark_case.output_tilings.empty() &&
+           !variant.supports_output_tiling)) {
+        continue;
+      }
+      for (int num_threads : variant.threads) {
         std::string name =
-            absl::StrCat(std::get<0>(variant), "_threads_", num_threads, "_",
+            absl::StrCat(variant.name, "_threads_", num_threads, "_",
                          absl::StrJoin(benchmark_case.dims, "_"), "_perm_",
                          absl::StrJoin(benchmark_case.permutation, "_"));
+        if (!benchmark_case.input_tilings.empty()) {
+          absl::StrAppend(&name, "_intile");
+          for (const auto& t : benchmark_case.input_tilings) {
+            absl::StrAppend(&name, "_", absl::StrJoin(t, "_"));
+          }
+        }
+        if (!benchmark_case.output_tilings.empty()) {
+          absl::StrAppend(&name, "_tile");
+          for (const auto& t : benchmark_case.output_tilings) {
+            absl::StrAppend(&name, "_", absl::StrJoin(t, "_"));
+          }
+          if (benchmark_case.tile_padding.has_value()) {
+            absl::StrAppend(&name, "_pad");
+          }
+        }
 
         TransposeTestCase testcase = benchmark_case;
-        BenchmarkFn fn = std::get<1>(variant);
+        BenchmarkFn fn = variant.fn;
         benchmark::RegisterBenchmark(
             name.c_str(), [fn, num_threads, testcase](benchmark::State& state) {
               fn(testcase, num_threads, state);
@@ -1492,8 +1607,21 @@ static void* small_dim_benchmarks = []() {
                    TransposeTestCase(/*dims=*/{256, 4, 3},
                                      /*permutation=*/{2, 0, 1})});
   cases.push_back(
+      {"CHW_2x256x4_interleave", TransposeTestCase(/*dims=*/{2, 256, 4},
+                                                   /*permutation=*/{1, 2, 0})});
+  cases.push_back(
       {"CHW_3x256x4_interleave", TransposeTestCase(/*dims=*/{3, 256, 4},
                                                    /*permutation=*/{1, 2, 0})});
+  // Uncoalesced short rows (outer loop over 4096 slices).
+  cases.push_back({"Short_4096x8x4_deinterleave",
+                   TransposeTestCase(/*dims=*/{4096, 8, 4},
+                                     /*permutation=*/{0, 2, 1})});
+  cases.push_back({"Short_4096x12x3_deinterleave",
+                   TransposeTestCase(/*dims=*/{4096, 12, 3},
+                                     /*permutation=*/{0, 2, 1})});
+  cases.push_back({"Short_4096x24x4_deinterleave",
+                   TransposeTestCase(/*dims=*/{4096, 24, 4},
+                                     /*permutation=*/{0, 2, 1})});
   for (const auto& [type_name, fn] : variants) {
     for (const auto& [suffix, testcase] : cases) {
       const std::string name =
@@ -1530,18 +1658,40 @@ void BM_TransposeMicroKernel(::testing::benchmark::State& state) {
   int64_t lda = kLda;
   int64_t ldb = kLdb;
   int outer_bs = kOuterBs;
+  const TransposeOp::Fn fn = GetTransposeMacroKernelOp(sizeof(T), bs);
   for (auto _ : state) {
     benchmark::DoNotOptimize(a);
     benchmark::DoNotOptimize(b);
     benchmark::DoNotOptimize(lda);
     benchmark::DoNotOptimize(ldb);
     benchmark::DoNotOptimize(outer_bs);
-    TransposeMacroKernelDispatch<T, bs>(a, lda, outer_bs, b, ldb, outer_bs);
+    TransposeOp op;
+    op.count = 1;
+    op.lda = lda;
+    op.ldb = ldb;
+    op.a_elems = static_cast<uint16_t>(outer_bs * bs);
+    op.b_elems = static_cast<uint16_t>(outer_bs * bs);
+    fn(&op, a, b, /*scratch=*/nullptr);
     benchmark::ClobberMemory();
   }
   state.SetBytesProcessed(state.iterations() * kOuterBs * kOuterBs * bs * bs *
                           sizeof(T));
 }
+
+#define BENCHMARK_MICROKERNEL_ALL_STRIDES(T, bs)      \
+  BENCHMARK_TEMPLATE(BM_TransposeMicroKernel, T, bs); \
+  BENCHMARK_TEMPLATE(BM_TransposeMicroKernel, T, bs,  \
+                     StrideMode::kWideSymmetric);     \
+  BENCHMARK_TEMPLATE(BM_TransposeMicroKernel, T, bs, StrideMode::kWideScatter)
+
+// 512 bit (64 byte) rows:
+BENCHMARK_MICROKERNEL_ALL_STRIDES(int8_t, 64);
+BENCHMARK_MICROKERNEL_ALL_STRIDES(int16_t, 32);
+BENCHMARK_MICROKERNEL_ALL_STRIDES(float, 16);
+BENCHMARK_MICROKERNEL_ALL_STRIDES(int64_t, 8);
+BENCHMARK_MICROKERNEL_ALL_STRIDES(absl::uint128, 4);
+
+#undef BENCHMARK_MICROKERNEL_ALL_STRIDES
 
 // 256-bit (32-byte) rows:
 BENCHMARK_TEMPLATE(BM_TransposeMicroKernel, int8_t, 32);
@@ -1638,7 +1788,7 @@ TEST(TransposeTest, F64ToEf57Execution) {
   const std::vector<int64_t> tiling = {8, 128};
   options.dims = tiled_dims;
   options.permutation = tiled_perm;
-  options.output_tiling = TransposePlan::Tiling{tiling};
+  options.output_tiling = {TransposePlan::Tiling{tiling}};
   TF_ASSERT_OK_AND_ASSIGN(auto ref_plan, TransposePlan::Create(options));
   options.tile_padding = uint8_t{0xff};
   TF_ASSERT_OK_AND_ASSIGN(auto pad_plan, TransposePlan::Create(options));
@@ -1758,10 +1908,10 @@ void TestPackIntN(
   options.dims = dims;
   options.permutation = permutation;
   if (!input_tiling.empty()) {
-    options.input_tiling = TransposePlan::Tiling{input_tiling};
+    options.input_tiling = {TransposePlan::Tiling{input_tiling}};
   }
   if (!output_tiling.empty()) {
-    options.output_tiling = TransposePlan::Tiling{output_tiling};
+    options.output_tiling = {TransposePlan::Tiling{output_tiling}};
   }
   if (!input_striding.empty()) {
     options.input_striding = TransposePlan::Striding{input_striding};
@@ -1789,8 +1939,8 @@ void TestPackIntN(
 
   std::vector<int8_t> expected_unpacked_transposed(padded_elems, pad_byte);
   ReferenceTranspose<int8_t>(
-      dims, permutation, full_input_tiling, full_input_strides,
-      full_output_tiling, full_output_strides, input,
+      dims, permutation, {full_input_tiling}, full_input_strides,
+      {full_output_tiling}, full_output_strides, input,
       absl::MakeSpan(expected_unpacked_transposed).first(output_num_elems),
       input_base_offset_bytes);
 
@@ -1803,13 +1953,25 @@ void TestPackIntN(
 
   const char* input_base =
       reinterpret_cast<const char*>(input.data()) + input_base_offset_bytes;
-  std::vector<char> output(output_size_bytes, init_byte);
+  constexpr int64_t kPackGuardBytes = 64;
+  const char guard_byte = static_cast<char>(init_byte ^ 0x5A);
+  std::vector<char> guarded_output(output_size_bytes + 2 * kPackGuardBytes,
+                                   guard_byte);
+  std::memset(guarded_output.data() + kPackGuardBytes, init_byte,
+              output_size_bytes);
   tsl::thread::ThreadPool threadpool(tsl::Env::Default(), "Transpose",
                                      std::max(1, num_threads));
-  plan->Execute(input_base, output.data(), [&](std::function<void()> fn) {
-    threadpool.Schedule(std::move(fn));
-  });
-  EXPECT_EQ(output, expected_output);
+  plan->Execute(
+      input_base, guarded_output.data() + kPackGuardBytes,
+      [&](std::function<void()> fn) { threadpool.Schedule(std::move(fn)); });
+  for (int64_t i = 0; i < kPackGuardBytes; ++i) {
+    EXPECT_EQ(guarded_output[i], guard_byte);
+    EXPECT_EQ(guarded_output[kPackGuardBytes + output_size_bytes + i],
+              guard_byte);
+  }
+  EXPECT_EQ(absl::MakeConstSpan(guarded_output)
+                .subspan(kPackGuardBytes, output_size_bytes),
+            absl::MakeConstSpan(expected_output));
 
   if (chunk_contiguity == TransposePlan::ChunkContiguity::kOutput) {
     std::vector<char> global_chunked_output(output_size_bytes, init_byte);
@@ -1981,6 +2143,8 @@ TEST(TransposeTest, PackInt4_Unaligned) {
                /*output_tiling=*/{8, 15}, /*input_striding=*/{},
                /*num_threads=*/4, TransposePlan::ChunkContiguity::kNone,
                std::nullopt, std::nullopt, /*tile_padding=*/uint8_t{0x0a});
+  // Coalesced identity layout: odd trailing dim, byte-aligned flattened run.
+  TestPackIntN(4, /*dims=*/{2, 3}, /*permutation=*/{0, 1});
 }
 
 TEST(TransposeTest, PackInt2_Unaligned) {
@@ -1994,6 +2158,7 @@ TEST(TransposeTest, PackInt2_Unaligned) {
                /*output_tiling=*/{8, 16}, /*input_striding=*/{},
                /*num_threads=*/4, TransposePlan::ChunkContiguity::kOutput,
                std::nullopt, std::nullopt, /*tile_padding=*/uint8_t{0x01});
+  TestPackIntN(2, /*dims=*/{4, 3}, /*permutation=*/{0, 1});
 }
 
 TEST(TransposeTest, PackInt1_Unaligned) {
@@ -2007,6 +2172,7 @@ TEST(TransposeTest, PackInt1_Unaligned) {
                /*output_tiling=*/{8, 16}, /*input_striding=*/{},
                /*num_threads=*/4, TransposePlan::ChunkContiguity::kNone,
                std::nullopt, std::nullopt, /*tile_padding=*/uint8_t{0xff});
+  TestPackIntN(1, /*dims=*/{8, 3}, /*permutation=*/{0, 1});
 }
 
 TEST(TransposeTest, Sub64MiBContiguousChunking) {
@@ -2027,7 +2193,7 @@ TEST(TransposeTest, Sub64MiBContiguousChunking) {
   h2d_options.elem_size_in_bytes = sizeof(int32_t);
   h2d_options.dims = dims;
   h2d_options.permutation = permutation;
-  h2d_options.output_tiling = TransposePlan::Tiling{tiling};
+  h2d_options.output_tiling = {TransposePlan::Tiling{tiling}};
   h2d_options.num_threads = 8;
   h2d_options.chunk_contiguity = TransposePlan::ChunkContiguity::kOutput;
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<TransposePlan> h2d_plan,
@@ -2055,7 +2221,7 @@ TEST(TransposeTest, Sub64MiBContiguousChunking) {
   d2h_options.elem_size_in_bytes = sizeof(int32_t);
   d2h_options.dims = dims;
   d2h_options.permutation = permutation;
-  d2h_options.input_tiling = TransposePlan::Tiling{tiling};
+  d2h_options.input_tiling = {TransposePlan::Tiling{tiling}};
   d2h_options.num_threads = 8;
   d2h_options.chunk_contiguity = TransposePlan::ChunkContiguity::kInput;
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<TransposePlan> d2h_plan,
@@ -2135,7 +2301,7 @@ TEST(TransposeTest, MemcpyParallelizationThreshold) {
     options.elem_size_in_bytes = sizeof(int32_t);
     options.dims = dims;
     options.permutation = perm_2d;
-    options.output_tiling = TransposePlan::Tiling{tiling};
+    options.output_tiling = {TransposePlan::Tiling{tiling}};
     options.num_threads = 8;
     options.chunk_contiguity = TransposePlan::ChunkContiguity::kNone;
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<TransposePlan> unchunked_plan,
@@ -2152,108 +2318,132 @@ TEST(TransposeTest, MemcpyParallelizationThreshold) {
 }
 
 TEST(TransposeTest, InterleaveAndDeinterleaveSelection) {
+  using Kind = transpose_internal::InnerKernelKind;
   struct SelectionCase {
     std::vector<int64_t> dims;
     std::vector<int64_t> permutation;
     size_t elem_size = 4;
     std::vector<int64_t> input_striding;
-    std::vector<int64_t> input_tiling;
-    std::vector<int64_t> output_tiling;
-    std::string expected_kernel;
+    std::vector<std::vector<int64_t>> input_tiling;
+    std::vector<std::vector<int64_t>> output_tiling;
+    Kind expected_kind;
+    int expected_k = 0;
   };
   const SelectionCase cases[] = {
-      {{3, 8}, {1, 0}, 1, {}, {}, {}, "inner_kernel=interleave(3)"},
-      {{3, 8}, {1, 0}, 2, {}, {}, {}, "inner_kernel=interleave(3)"},
-      {{3, 8}, {1, 0}, 4, {}, {}, {}, "inner_kernel=interleave(3)"},
-      {{3, 8}, {1, 0}, 8, {}, {}, {}, "inner_kernel=interleave(3)"},
-      {{3, 8}, {1, 0}, 16, {}, {}, {}, "inner_kernel=interleave(3)"},
-      {{3, 7}, {1, 0}, 4, {}, {}, {}, "inner_kernel=default"},
-      {{8, 3}, {1, 0}, 1, {}, {}, {}, "inner_kernel=deinterleave(3)"},
-      {{8, 3}, {1, 0}, 2, {}, {}, {}, "inner_kernel=deinterleave(3)"},
-      {{8, 3}, {1, 0}, 4, {}, {}, {}, "inner_kernel=deinterleave(3)"},
-      {{8, 3}, {1, 0}, 8, {}, {}, {}, "inner_kernel=deinterleave(3)"},
-      {{8, 3}, {1, 0}, 16, {}, {}, {}, "inner_kernel=default"},
-      {{7, 3}, {1, 0}, 4, {}, {}, {}, "inner_kernel=default"},
-      {{2, 8}, {1, 0}, 4, {}, {}, {}, "inner_kernel=interleave(2)"},
-      {{5, 8}, {1, 0}, 4, {}, {}, {}, "inner_kernel=interleave(5)"},
-      {{6, 8}, {1, 0}, 4, {}, {}, {}, "inner_kernel=interleave(6)"},
-      {{7, 8}, {1, 0}, 4, {}, {}, {}, "inner_kernel=interleave(7)"},
-      {{7, 8}, {1, 0}, 16, {}, {}, {}, "inner_kernel=interleave(7)"},
-      {{4, 8}, {1, 0}, 1, {}, {}, {}, "inner_kernel=interleave(4)"},
-      {{4, 8}, {1, 0}, 2, {}, {}, {}, "inner_kernel=interleave(4)"},
-      {{4, 8}, {1, 0}, 4, {}, {}, {}, "inner_kernel=default"},
-      {{8, 16}, {1, 0}, 4, {}, {}, {}, "inner_kernel=default"},
-      {{8, 2}, {1, 0}, 4, {}, {}, {}, "inner_kernel=deinterleave(2)"},
-      {{8, 2}, {1, 0}, 16, {}, {}, {}, "inner_kernel=default"},
-      {{8, 5}, {1, 0}, 4, {}, {}, {}, "inner_kernel=deinterleave(5)"},
-      {{8, 6}, {1, 0}, 2, {}, {}, {}, "inner_kernel=deinterleave(6)"},
-      {{8, 6}, {1, 0}, 4, {}, {}, {}, "inner_kernel=default"},
-      {{8, 7}, {1, 0}, 2, {}, {}, {}, "inner_kernel=deinterleave(7)"},
-      {{8, 7}, {1, 0}, 4, {}, {}, {}, "inner_kernel=default"},
-      {{8, 4}, {1, 0}, 1, {}, {}, {}, "inner_kernel=default"},
-      {{8, 4}, {1, 0}, 4, {}, {}, {}, "inner_kernel=default"},
-      {{16, 8}, {1, 0}, 4, {}, {}, {}, "inner_kernel=default"},
-      {{2, 3, 8}, {2, 0, 1}, 4, {}, {}, {}, "inner_kernel=interleave(6)"},
-      {{8, 2, 3}, {1, 2, 0}, 2, {}, {}, {}, "inner_kernel=deinterleave(6)"},
-      {{2, 2, 8}, {2, 0, 1}, 1, {}, {}, {}, "inner_kernel=interleave(4)"},
-      {{2, 2, 8}, {2, 0, 1}, 4, {}, {}, {}, "inner_kernel=default"},
-      {{2, 4, 8}, {2, 0, 1}, 4, {}, {}, {}, "inner_kernel=default"},
-      {{3, 2, 4}, {1, 2, 0}, 4, {}, {}, {}, "inner_kernel=interleave(3)"},
-      {{3, 256, 4}, {1, 2, 0}, 4, {}, {}, {}, "inner_kernel=interleave(3)"},
-      {{256, 4, 3}, {2, 0, 1}, 4, {}, {}, {}, "inner_kernel=deinterleave(3)"},
-      {{3, 4, 16}, {2, 1, 0}, 4, {}, {}, {}, "inner_kernel=default"},
-      {{16, 4, 3}, {2, 1, 0}, 4, {}, {}, {}, "inner_kernel=default"},
-      {{3, 8}, {1, 0}, 4, {32, 4}, {}, {}, "inner_kernel=interleave(3)"},
-      {{3, 8}, {1, 0}, 4, {-32, 4}, {}, {}, "inner_kernel=interleave(3)"},
-      {{8, 3}, {1, 0}, 4, {12, 4}, {}, {}, "inner_kernel=deinterleave(3)"},
-      {{2, 8, 3},
-       {0, 2, 1},
-       4,
-       {-128, 12, 4},
-       {},
-       {},
-       "inner_kernel=deinterleave(3)"},
-      {{8, 3}, {1, 0}, 4, {32, 4}, {}, {}, "inner_kernel=default"},
-      {{8, 3}, {1, 0}, 4, {-32, 4}, {}, {}, "inner_kernel=default"},
+      {{3, 8}, {1, 0}, 1, {}, {}, {}, Kind::kInterleave, 3},
+      {{3, 8}, {1, 0}, 2, {}, {}, {}, Kind::kInterleave, 3},
+      {{3, 8}, {1, 0}, 4, {}, {}, {}, Kind::kInterleave, 3},
+      {{3, 8}, {1, 0}, 8, {}, {}, {}, Kind::kInterleave, 3},
+      {{3, 8}, {1, 0}, 16, {}, {}, {}, Kind::kInterleave, 3},
+      {{3, 7}, {1, 0}, 4, {}, {}, {}, Kind::kDefault, 0},
+      {{8, 3}, {1, 0}, 1, {}, {}, {}, Kind::kDeinterleave, 3},
+      {{8, 3}, {1, 0}, 2, {}, {}, {}, Kind::kDeinterleave, 3},
+      {{8, 3}, {1, 0}, 4, {}, {}, {}, Kind::kDeinterleave, 3},
+      {{8, 3}, {1, 0}, 8, {}, {}, {}, Kind::kDeinterleave, 3},
+      {{8, 3}, {1, 0}, 16, {}, {}, {}, Kind::kDefault, 0},
+      {{7, 3}, {1, 0}, 4, {}, {}, {}, Kind::kDefault, 0},
+      {{2, 8}, {1, 0}, 4, {}, {}, {}, Kind::kInterleave, 2},
+      {{5, 8}, {1, 0}, 4, {}, {}, {}, Kind::kInterleave, 5},
+      {{6, 8}, {1, 0}, 4, {}, {}, {}, Kind::kInterleave, 6},
+      {{7, 8}, {1, 0}, 4, {}, {}, {}, Kind::kInterleave, 7},
+      {{7, 8}, {1, 0}, 16, {}, {}, {}, Kind::kInterleave, 7},
+      {{4, 8}, {1, 0}, 1, {}, {}, {}, Kind::kInterleave, 4},
+      {{4, 8}, {1, 0}, 2, {}, {}, {}, Kind::kInterleave, 4},
+      {{4, 8}, {1, 0}, 4, {}, {}, {}, Kind::kInterleave, 4},
+      {{4, 8}, {1, 0}, 8, {}, {}, {}, Kind::kInterleave, 4},
+      {{4, 8}, {1, 0}, 16, {}, {}, {}, Kind::kDefault, 0},
+      {{8, 16}, {1, 0}, 4, {}, {}, {}, Kind::kDefault, 0},
+      {{8, 2}, {1, 0}, 4, {}, {}, {}, Kind::kDeinterleave, 2},
+      {{8, 2}, {1, 0}, 16, {}, {}, {}, Kind::kDefault, 0},
+      {{8, 5}, {1, 0}, 4, {}, {}, {}, Kind::kDeinterleave, 5},
+      {{8, 6}, {1, 0}, 2, {}, {}, {}, Kind::kDeinterleave, 6},
+      {{8, 6}, {1, 0}, 4, {}, {}, {}, Kind::kDefault, 0},
+      {{8, 7}, {1, 0}, 2, {}, {}, {}, Kind::kDeinterleave, 7},
+      {{8, 7}, {1, 0}, 4, {}, {}, {}, Kind::kDefault, 0},
+      {{8, 4}, {1, 0}, 1, {}, {}, {}, Kind::kDeinterleave, 4},
+      {{8, 4}, {1, 0}, 2, {}, {}, {}, Kind::kDeinterleave, 4},
+      {{8, 4}, {1, 0}, 4, {}, {}, {}, Kind::kDeinterleave, 4},
+      {{8, 4}, {1, 0}, 8, {}, {}, {}, Kind::kDeinterleave, 4},
+      {{8, 4}, {1, 0}, 16, {}, {}, {}, Kind::kDefault, 0},
+      {{8, (int64_t{1} << 32) + 3}, {1, 0}, 1, {}, {}, {}, Kind::kDefault, 0},
+      {{16, 8}, {1, 0}, 4, {}, {}, {}, Kind::kDefault, 0},
+      {{2, 3, 8}, {2, 0, 1}, 4, {}, {}, {}, Kind::kInterleave, 6},
+      {{8, 2, 3}, {1, 2, 0}, 2, {}, {}, {}, Kind::kDeinterleave, 6},
+      {{2, 2, 8}, {2, 0, 1}, 1, {}, {}, {}, Kind::kInterleave, 4},
+      {{2, 2, 8}, {2, 0, 1}, 4, {}, {}, {}, Kind::kInterleave, 4},
+      {{2, 2, 8}, {2, 0, 1}, 16, {}, {}, {}, Kind::kDefault, 0},
+      {{2, 4, 8}, {2, 0, 1}, 4, {}, {}, {}, Kind::kDefault, 0},
+      {{3, 2, 4}, {1, 2, 0}, 4, {}, {}, {}, Kind::kInterleave, 3},
+      {{3, 256, 4}, {1, 2, 0}, 4, {}, {}, {}, Kind::kInterleave, 3},
+      {{256, 4, 3}, {2, 0, 1}, 4, {}, {}, {}, Kind::kDeinterleave, 3},
+      {{3, 4, 16}, {2, 1, 0}, 4, {}, {}, {}, Kind::kDefault, 0},
+      {{16, 4, 3}, {2, 1, 0}, 4, {}, {}, {}, Kind::kDefault, 0},
+      {{3, 8}, {1, 0}, 4, {32, 4}, {}, {}, Kind::kInterleave, 3},
+      {{3, 8}, {1, 0}, 4, {-32, 4}, {}, {}, Kind::kInterleave, 3},
+      {{8, 3}, {1, 0}, 4, {12, 4}, {}, {}, Kind::kDeinterleave, 3},
+      {{2, 8, 3}, {0, 2, 1}, 4, {-128, 12, 4}, {}, {}, Kind::kDeinterleave, 3},
+      {{8, 3}, {1, 0}, 4, {32, 4}, {}, {}, Kind::kDefault, 0},
+      {{8, 3}, {1, 0}, 4, {-32, 4}, {}, {}, Kind::kDefault, 0},
       {{32, 224, 224, 3},
        {0, 3, 1, 2},
        4,
        {},
        {},
-       {8, 128},
-       "inner_kernel=deinterleave(3)"},
+       {{8, 128}},
+       Kind::kDeinterleave,
+       3},
       {{32, 3, 224, 224},
        {0, 2, 3, 1},
        4,
        {},
-       {8, 128},
+       {{8, 128}},
        {},
-       "inner_kernel=interleave(3)"},
-      {{6, 8}, {1, 0}, 4, {}, {}, {3}, "inner_kernel=interleave(6)"},
-      {{8, 6}, {1, 0}, 2, {}, {3}, {}, "inner_kernel=deinterleave(6)"},
-      {{7, 8}, {1, 0}, 4, {}, {}, {3}, "inner_kernel=default"},
-      {{8, 7}, {1, 0}, 4, {}, {3}, {}, "inner_kernel=default"},
+       Kind::kInterleave,
+       3},
+      {{6, 8}, {1, 0}, 4, {}, {}, {{3}}, Kind::kInterleave, 6},
+      {{8, 6}, {1, 0}, 2, {}, {{3}}, {}, Kind::kDeinterleave, 6},
+      {{7, 8}, {1, 0}, 4, {}, {}, {{3}}, Kind::kDefault, 0},
+      {{8, 7}, {1, 0}, 4, {}, {{3}}, {}, Kind::kDefault, 0},
+      // Partial multi-level tiled edge blocks still select interleave and
+      // deinterleave kernels.
+      {{5, 70}, {0, 1}, 2, {}, {}, {{8, 128}, {2, 1}}, Kind::kInterleave, 2},
+      {{5, 70}, {0, 1}, 2, {}, {{8, 128}, {2, 1}}, {}, Kind::kDeinterleave, 2},
+      {{7, 70}, {0, 1}, 1, {}, {}, {{8, 128}, {4, 1}}, Kind::kInterleave, 4},
+      {{7, 70}, {0, 1}, 1, {}, {{8, 128}, {4, 1}}, {}, Kind::kDeinterleave, 4},
+      {{5, 600}, {0, 1}, 2, {}, {}, {{8, 1024}, {2, 1}}, Kind::kInterleave, 2},
+      {{5, 600},
+       {0, 1},
+       2,
+       {},
+       {{8, 1024}, {2, 1}},
+       {},
+       Kind::kDeinterleave,
+       2},
+      // Single-row partial strip still picks interleave/deinterleave across
+      // the 768-element axis instead of a 1-element `memcpy` loop.
+      {{1, 768}, {0, 1}, 2, {}, {}, {{2, 128}, {2, 1}}, Kind::kInterleave, 2},
+      {{1, 768}, {1, 0}, 2, {}, {{2, 128}, {2, 1}}, {}, Kind::kDeinterleave, 2},
   };
   for (const auto& tc : cases) {
-    TransposePlan::Options o;
+    transpose_internal::PlanOptions o;
     o.elem_size_in_bytes = tc.elem_size;
     o.dims = tc.dims;
     o.permutation = tc.permutation;
     if (!tc.input_striding.empty()) {
-      o.input_striding = TransposePlan::Striding{tc.input_striding};
+      o.input_striding = tc.input_striding;
     }
-    if (!tc.input_tiling.empty()) {
-      o.input_tiling = TransposePlan::Tiling{tc.input_tiling};
+    for (const auto& t : tc.input_tiling) {
+      o.input_tiling.push_back(t);
     }
-    if (!tc.output_tiling.empty()) {
-      o.output_tiling = TransposePlan::Tiling{tc.output_tiling};
+    for (const auto& t : tc.output_tiling) {
+      o.output_tiling.push_back(t);
     }
-    auto status_or_plan = TransposePlan::Create(o);
-    if (!status_or_plan.ok()) {
-      FAIL() << status_or_plan.status();
+    ASSERT_OK_AND_ASSIGN(transpose_internal::FlattenedPlan plan,
+                         transpose_internal::BuildTransposePlan(o));
+    EXPECT_EQ(plan.inner_kernel_kind, tc.expected_kind);
+    if (tc.expected_k != 0) {
+      EXPECT_EQ(plan.interleave_size, tc.expected_k);
     }
-    EXPECT_THAT((*status_or_plan)->ToString(),
-                testing::HasSubstr(tc.expected_kernel));
   }
 }
 
@@ -2293,6 +2483,667 @@ TEST(TransposeTest, InterleaveAndDeinterleaveAllSizes) {
                   /*use_execute_chunk=*/false);
     }
   }
+}
+
+TEST(TransposeTest, PartialTilePaddingWithSplitInnerLoop) {
+  // Regression test for partial-tile output padding when an inner output loop
+  // (smaller `ldb`, no partial tile of its own) is partitioned across chunks.
+  for (int64_t cols : {9, 10}) {
+    TransposeTestCase tc(/*dims=*/{128, cols}, /*permutation=*/{1, 0},
+                         /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
+                         /*input_striding=*/{},
+                         /*tile_padding=*/uint8_t{0xAB});
+    for (int threads : {2, 4}) {
+      for (auto contiguity : {TransposePlan::ChunkContiguity::kInput,
+                              TransposePlan::ChunkContiguity::kOutput}) {
+        for (bool use_chunk : {false, true}) {
+          SCOPED_TRACE(absl::StrFormat(
+              "cols=%d,threads=%d,contiguity=%d,chunk=%d", cols, threads,
+              static_cast<int>(contiguity), use_chunk));
+          ExecuteTest(tc, /*elem_size=*/4, /*parallelism=*/threads,
+                      TransposePlan::Transformation::kNone, contiguity,
+                      use_chunk);
+        }
+      }
+
+      // Also verify `output_is_global=false` against exact
+      // `OutputChunkSizeBytes(chunk)` buffers under `ChunkContiguity::kInput`.
+      TransposePlan::Options opts;
+      opts.elem_size_in_bytes = 4;
+      opts.dims = tc.dims;
+      opts.permutation = tc.permutation;
+      for (const auto& t : tc.output_tilings) {
+        opts.output_tiling.push_back(TransposePlan::Tiling{t});
+      }
+      opts.tile_padding = uint8_t{0xAB};
+      opts.num_threads = threads;
+      opts.chunk_contiguity = TransposePlan::ChunkContiguity::kInput;
+      ASSERT_OK_AND_ASSIGN(std::unique_ptr<TransposePlan> plan,
+                           TransposePlan::Create(opts));
+      EXPECT_GT(plan->Parallelism(), 1);
+      std::vector<int32_t> input(128 * cols, 7);
+      constexpr int64_t kGuard = 64;
+      for (int c = 0; c < plan->Parallelism(); ++c) {
+        const int64_t out_bytes = plan->OutputChunkSizeBytes(c);
+        std::vector<uint8_t> local_out(out_bytes + 2 * kGuard, 0x55);
+        plan->ExecuteChunk(c, input.data(), local_out.data() + kGuard,
+                           /*input_is_global=*/true,
+                           /*output_is_global=*/false);
+        for (int64_t i = 0; i < kGuard; ++i) {
+          EXPECT_EQ(local_out[i], 0x55);
+          EXPECT_EQ(local_out[kGuard + out_bytes + i], 0x55);
+        }
+      }
+    }
+  }
+
+  // Sub-byte packing with split inner output loop and partial-tile padding.
+  TestPackIntN(/*bits_per_element=*/4, /*dims=*/{128, 10},
+               /*permutation=*/{1, 0}, /*input_tiling=*/{},
+               /*output_tiling=*/{8, 128}, /*input_striding=*/{},
+               /*num_threads=*/4, TransposePlan::ChunkContiguity::kInput,
+               /*expected_parallelism=*/2,
+               /*expected_inner_kernel_is_memcpy=*/false,
+               /*tile_padding=*/uint8_t{0xAB});
+
+  // `ChunkContiguity::kNone` above the 64 MiB parallelization threshold where
+  // the inner output loop is split across threads.
+  TransposeTestCase large_tc(/*dims=*/{128, 262145}, /*permutation=*/{1, 0},
+                             /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
+                             /*input_striding=*/{},
+                             /*tile_padding=*/uint8_t{0xAB});
+  ExecuteTest(large_tc, /*elem_size=*/4, /*parallelism=*/8,
+              TransposePlan::Transformation::kNone,
+              TransposePlan::ChunkContiguity::kNone,
+              /*use_execute_chunk=*/false);
+}
+
+namespace {
+
+using OpTreeMatcher = std::function<std::optional<size_t>(
+    absl::Span<const TransposeOp> ops, size_t offset,
+    testing::MatchResultListener* listener)>;
+
+template <typename T>
+bool MatchOpField(const char* name, const T& actual,
+                  const testing::Matcher<std::type_identity_t<T>>& matcher,
+                  size_t offset, testing::MatchResultListener* listener) {
+  if (matcher.Matches(actual)) {
+    return true;
+  }
+  if (listener->IsInterested()) {
+    *listener << "at op[" << offset << "]." << name << " (actual "
+              << testing::PrintToString(actual) << ", expected ";
+    matcher.DescribeTo(listener->stream());
+    *listener << ")";
+  }
+  return false;
+}
+
+OpTreeMatcher LoopOp(testing::Matcher<int64_t> count,
+                     testing::Matcher<int64_t> da, testing::Matcher<int64_t> db,
+                     OpTreeMatcher body) {
+  return [count = std::move(count), da = std::move(da), db = std::move(db),
+          body = std::move(body)](
+             absl::Span<const TransposeOp> ops, size_t offset,
+             testing::MatchResultListener* listener) -> std::optional<size_t> {
+    if (ops.empty()) {
+      *listener << "at op[" << offset << "]: expected OpLoop, got end of plan";
+      return std::nullopt;
+    }
+    const TransposeOp& op = ops.front();
+    if (!MatchOpField("fn", op.fn, &transpose_internal::OpLoop, offset,
+                      listener) ||
+        !MatchOpField("count", op.count, count, offset, listener) ||
+        !MatchOpField("da", op.da, da, offset, listener) ||
+        !MatchOpField("db", op.db, db, offset, listener) ||
+        !MatchOpField("lda", op.lda, 0, offset, listener) ||
+        !MatchOpField("ldb", op.ldb, 0, offset, listener) ||
+        !MatchOpField("a_elems", op.a_elems, 0, offset, listener) ||
+        !MatchOpField("b_elems", op.b_elems, 0, offset, listener) ||
+        !MatchOpField("right_off", op.right_off, 0, offset, listener)) {
+      return std::nullopt;
+    }
+    std::optional<size_t> body_size =
+        body(ops.subspan(1), offset + 1, listener);
+    if (!body_size.has_value()) {
+      return std::nullopt;
+    }
+    return 1 + *body_size;
+  };
+}
+
+OpTreeMatcher Transpose2DOp(
+    testing::Matcher<TransposeOp::Fn> fn, testing::Matcher<int64_t> count,
+    testing::Matcher<int64_t> da, testing::Matcher<int64_t> db,
+    testing::Matcher<int64_t> lda, testing::Matcher<int64_t> ldb,
+    testing::Matcher<uint16_t> a_elems, testing::Matcher<uint16_t> b_elems) {
+  return [fn = std::move(fn), count = std::move(count), da = std::move(da),
+          db = std::move(db), lda = std::move(lda), ldb = std::move(ldb),
+          a_elems = std::move(a_elems), b_elems = std::move(b_elems)](
+             absl::Span<const TransposeOp> ops, size_t offset,
+             testing::MatchResultListener* listener) -> std::optional<size_t> {
+    if (ops.empty()) {
+      *listener << "at op[" << offset
+                << "]: expected Transpose2D, got end of plan";
+      return std::nullopt;
+    }
+    const TransposeOp& op = ops.front();
+    if (!MatchOpField("fn", op.fn, fn, offset, listener) ||
+        !MatchOpField("count", op.count, count, offset, listener) ||
+        !MatchOpField("da", op.da, da, offset, listener) ||
+        !MatchOpField("db", op.db, db, offset, listener) ||
+        !MatchOpField("lda", op.lda, lda, offset, listener) ||
+        !MatchOpField("ldb", op.ldb, ldb, offset, listener) ||
+        !MatchOpField("a_elems", op.a_elems, a_elems, offset, listener) ||
+        !MatchOpField("b_elems", op.b_elems, b_elems, offset, listener) ||
+        !MatchOpField("right_off", op.right_off, 0, offset, listener)) {
+      return std::nullopt;
+    }
+    return size_t{1};
+  };
+}
+
+MATCHER_P(MatchesPlan, root, "matches flattened TransposeOp tree") {
+  absl::Span<const TransposeOp> ops(arg);
+  std::optional<size_t> consumed = root(ops, /*offset=*/0, result_listener);
+  if (!consumed.has_value()) {
+    return false;
+  }
+  if (*consumed != ops.size()) {
+    *result_listener << "consumed " << *consumed << " of " << ops.size()
+                     << " ops";
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+TEST(TransposeTest, PostChunkingCacheBlockingPlan) {
+  // `float[64, 224, 224, 3]` perm `{1, 2, 3, 0}` coalesces the trailing dims
+  // into 150,528 columns, then splits them into 147 panels of 1,024 columns
+  // (256 KiB of output) interleaved around the 64-row dimension.
+  constexpr int64_t kRows = 64;
+  constexpr int64_t kCols = 224 * 224 * 3;
+  constexpr int64_t kElemBytes = 4;
+  constexpr int64_t kRowBytesA = kCols * kElemBytes;
+  constexpr int64_t kColBytesB = kRows * kElemBytes;
+  constexpr int64_t kBlock = kMaxOuterBlockSizeBytes / kElemBytes;
+  const int64_t inner_block = std::min<int64_t>(
+      kBlock, GetMaxTransposeInnerBlockSizeBytes(kElemBytes) / kElemBytes);
+  constexpr int64_t kPanelCols = (256 * 1024 / (kBlock * kColBytesB)) * kBlock;
+  static_assert(kCols % kPanelCols == 0);
+  static_assert(kRows % kBlock == 0);
+
+  const int64_t dims[] = {kRows, 224, 224, 3};
+  const int64_t perm[] = {1, 2, 3, 0};
+  transpose_internal::PlanOptions o;
+  o.elem_size_in_bytes = kElemBytes;
+  o.dims = dims;
+  o.permutation = perm;
+  o.num_threads = 1;
+  ASSERT_OK_AND_ASSIGN(transpose_internal::FlattenedPlan plan,
+                       transpose_internal::BuildTransposePlan(o));
+  EXPECT_EQ(plan.scratch_size, 0);
+  ASSERT_EQ(plan.chunk_ops.size(), 1);
+  EXPECT_THAT(plan.chunk_ops[0],
+              MatchesPlan(LoopOp(
+                  kCols / kPanelCols, /*da=*/kPanelCols * kElemBytes,
+                  /*db=*/kPanelCols * kColBytesB,
+                  LoopOp(kRows / kBlock, /*da=*/kBlock * kRowBytesA,
+                         /*db=*/kBlock * kElemBytes,
+                         Transpose2DOp(
+                             GetTransposeMacroKernelOp(kElemBytes, inner_block),
+                             /*count=*/kPanelCols / kBlock,
+                             /*da=*/kBlock * kElemBytes,
+                             /*db=*/kBlock * kColBytesB, /*lda=*/kRowBytesA,
+                             /*ldb=*/kColBytesB,
+                             /*a_elems=*/static_cast<uint16_t>(kBlock),
+                             /*b_elems=*/static_cast<uint16_t>(kBlock))))));
+}
+
+TEST(TransposeTest, OpCopy2DFusionEdgeCases) {
+  // Exercises `OpCopy2D` across aligned 2D copies (`tail_bytes == 0`), partial
+  // tiles with `full_count >= 2` and `full_count == 1`, standalone `Seq`
+  // (`n0 == 1`), multi-threaded chunking (`loop.start > 0`), and negative
+  // strides.
+  const std::vector<std::pair<TransposeTestCase, int>> cases = {
+      // Aligned 2D tiled copy (tail_bytes == 0).
+      {TransposeTestCase({16, 256}, {0, 1}, /*input_tiling=*/{4, 64},
+                         /*output_tiling=*/{}),
+       1},
+      // Partial tile with full_count >= 2 (289 = 2 * 128 + 33).
+      {TransposeTestCase({3, 4, 289}, {0, 1, 2}, /*input_tiling=*/{4, 128},
+                         /*output_tiling=*/{}),
+       1},
+      // Partial tile with full_count == 1 (160 = 1 * 128 + 32).
+      {TransposeTestCase({5, 160}, {0, 1}, /*input_tiling=*/{4, 128},
+                         /*output_tiling=*/{}),
+       1},
+      // Standalone Seq (n0 == 1): 1 row of 300 with tile 128 -> 2*128 + 44.
+      {TransposeTestCase({1, 300}, {0, 1}, /*input_tiling=*/{1, 128},
+                         /*output_tiling=*/{}),
+       4},
+      // Output tiling with partial tiles and padding.
+      {TransposeTestCase({3, 289}, {0, 1}, /*input_tiling=*/{},
+                         /*output_tiling=*/{4, 128}, /*input_striding=*/{},
+                         /*tile_padding=*/uint8_t{0xCD}),
+       1},
+  };
+  for (const auto& [tc, elem_size] : cases) {
+    for (int threads : {1, 4}) {
+      SCOPED_TRACE(absl::StrFormat("%s,elem=%d,threads=%d", tc.ToString(),
+                                   elem_size, threads));
+      ExecuteTest(tc, elem_size, /*parallelism=*/threads,
+                  TransposePlan::Transformation::kNone,
+                  TransposePlan::ChunkContiguity::kNone,
+                  /*use_execute_chunk=*/false);
+    }
+  }
+
+  // Negative strides with 2D memcpy (exercises `OpCopy2D` with negative
+  // `da0` / `da1` without pointer arithmetic past buffer bounds).
+  {
+    constexpr int64_t kD0 = 5;
+    constexpr int64_t kD1 = 7;
+    constexpr int64_t kD2 = 16;
+    std::vector<int32_t> input(kD0 * kD1 * kD2);
+    std::iota(input.begin(), input.end(), 1);
+    std::vector<int32_t> output(kD0 * kD1 * kD2, 0);
+
+    const std::array<int64_t, 3> dims = {kD0, kD1, kD2};
+    const std::array<int64_t, 3> perm = {0, 1, 2};
+    const std::array<int64_t, 3> strides = {
+        -kD1 * kD2 * static_cast<int64_t>(sizeof(int32_t)),
+        -kD2 * static_cast<int64_t>(sizeof(int32_t)),
+        static_cast<int64_t>(sizeof(int32_t)),
+    };
+    TransposePlan::Options opts;
+    opts.elem_size_in_bytes = sizeof(int32_t);
+    opts.dims = dims;
+    opts.permutation = perm;
+    opts.input_striding = TransposePlan::Striding{strides};
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TransposePlan> plan,
+                         TransposePlan::Create(opts));
+    const int32_t* start =
+        input.data() + (kD0 - 1) * kD1 * kD2 + (kD1 - 1) * kD2;
+    plan->Execute(start, output.data());
+    for (int64_t i = 0; i < kD0; ++i) {
+      for (int64_t j = 0; j < kD1; ++j) {
+        for (int64_t k = 0; k < kD2; ++k) {
+          const int32_t expected =
+              input[((kD0 - 1 - i) * kD1 + (kD1 - 1 - j)) * kD2 + k];
+          EXPECT_EQ(output[(i * kD1 + j) * kD2 + k], expected);
+        }
+      }
+    }
+  }
+}
+
+TEST(TransposeTest, F64ToEf57StridedDoubles1SpecialValues) {
+  // Exercises `OpConvertEf57` `doubles == 1` inline fast path inside a fused
+  // `OpPipe` loop, matching the layout of `Linearize_F64_3_3_123_120`, with
+  // special floating-point values (NaN, +/-Inf, +/-0, subnormals, extreme
+  // exponents).
+  constexpr int64_t kRows = 27;  // non-multiple of tile size 16 -> partial tile
+  constexpr int64_t kCols = 11;
+  std::vector<double> input(kRows * kCols);
+  const std::array<double, 10> specials = {
+      0.0,
+      -0.0,
+      1.0,
+      -1.0,
+      3.14159265358979323846,
+      std::numeric_limits<double>::infinity(),
+      -std::numeric_limits<double>::infinity(),
+      std::numeric_limits<double>::quiet_NaN(),
+      std::numeric_limits<double>::denorm_min(),
+      std::numeric_limits<double>::max(),
+  };
+  for (int64_t i = 0; i < kRows * kCols; ++i) {
+    input[i] = (i < static_cast<int64_t>(specials.size()))
+                   ? specials[i]
+                   : (static_cast<double>(i) * 1.0000001234567 - 50.25);
+  }
+
+  // Viewed as [kRows, kCols, 2] of float, transposed to [kCols, kRows, 2] with
+  // permutation {2, 1, 0} -> [2, kCols, kRows] so the inner dim of A (size 2)
+  // is not adjacent to B's inner dim (kRows) -> `doubles == 1` strided loop.
+  const std::array<int64_t, 3> dims = {kRows, kCols, 2};
+  const std::array<int64_t, 3> perm = {2, 1, 0};
+  TransposePlan::Options opts;
+  opts.elem_size_in_bytes = sizeof(float);
+  opts.dims = dims;
+  opts.permutation = perm;
+  opts.transformation = TransposePlan::Transformation::kF64ToEf57;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TransposePlan> plan,
+                       TransposePlan::Create(opts));
+
+  std::vector<float> output(kRows * kCols * 2, -1.0f);
+  plan->Execute(input.data(), output.data());
+
+  for (int64_t r = 0; r < kRows; ++r) {
+    for (int64_t c = 0; c < kCols; ++c) {
+      std::array<float, 2> expected_pair = {0.0f, 0.0f};
+      ConvertF64ToEf57(absl::MakeConstSpan(input).subspan(r * kCols + c, 1),
+                       absl::MakeSpan(expected_pair));
+      const float got_hi = output[0 * (kCols * kRows) + c * kRows + r];
+      const float got_lo = output[1 * (kCols * kRows) + c * kRows + r];
+      EXPECT_EQ(std::memcmp(&got_hi, &expected_pair[0], sizeof(float)), 0)
+          << "hi mismatch at r=" << r << ", c=" << c;
+      EXPECT_EQ(std::memcmp(&got_lo, &expected_pair[1], sizeof(float)), 0)
+          << "lo mismatch at r=" << r << ", c=" << c;
+    }
+  }
+}
+
+TEST(TransposeTest, AllSupportedHighwayTargets) {
+  const std::vector<TransposeTestCase> cases = {
+      // Full 64 byte blocks and power of two SIMD remainder decompositions.
+      TransposeTestCase({64, 64}, {1, 0}),
+      TransposeTestCase({96, 112}, {1, 0}),
+      TransposeTestCase({65, 115}, {1, 0}),
+      TransposeTestCase({28, 30}, {1, 0}),
+      TransposeTestCase({12, 15}, {1, 0}),
+      // 3D transposes covering gather, scatter, and symmetric strides.
+      TransposeTestCase({3, 68, 76}, {2, 0, 1}),
+      TransposeTestCase({3, 68, 76}, {1, 2, 0}),
+      TransposeTestCase({3, 68, 76}, {0, 2, 1}),
+      // Output tiling with partial tile padding.
+      TransposeTestCase({35, 70}, {1, 0}, /*input_tiling=*/{},
+                        /*output_tiling=*/{8, 64}, /*input_striding=*/{},
+                        /*tile_padding=*/uint8_t{0xA5}),
+  };
+
+  const absl::Cleanup reset_targets = [] {
+    hwy::SetSupportedTargetsForTest(0);
+  };
+  for (int64_t target : hwy::SupportedAndGeneratedTargets()) {
+    hwy::SetSupportedTargetsForTest(target);
+    SCOPED_TRACE(hwy::TargetName(target));
+
+    const int max_bytes = GetMaxTransposeInnerBlockSizeBytes(1);
+    EXPECT_TRUE(max_bytes == 16 || max_bytes == 32 || max_bytes == 64);
+    for (int elem_size : {2, 4, 8}) {
+      EXPECT_EQ(GetMaxTransposeInnerBlockSizeBytes(elem_size), max_bytes);
+    }
+    EXPECT_EQ(GetMaxTransposeInnerBlockSizeBytes(16), 16);
+    const int expected_cap =
+        static_cast<int>(std::clamp<size_t>(hwy::VectorBytes(), 16, 64));
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+    defined(_M_IX86)
+    EXPECT_EQ(max_bytes, expected_cap);
+#else
+    EXPECT_LE(max_bytes, expected_cap);
+#endif
+
+    for (int elem_size : {1, 2, 4, 8, 16}) {
+      for (const TransposeTestCase& tc : cases) {
+        SCOPED_TRACE(absl::StrFormat("%s,elem=%d", tc.ToString(), elem_size));
+        ExecuteTest(tc, elem_size, /*parallelism=*/1,
+                    TransposePlan::Transformation::kNone,
+                    TransposePlan::ChunkContiguity::kNone,
+                    /*use_execute_chunk=*/false);
+      }
+      // Negative (reversed) and zero (broadcast) input row strides across 64
+      // byte blocks and halved remainder strips.
+      for (int64_t row_stride : {int64_t{-96} * elem_size, int64_t{0}}) {
+        TransposeTestCase strided_tc(
+            {68, 96}, {1, 0}, /*input_tiling=*/{},
+            /*output_tiling=*/{},
+            /*input_striding=*/{row_stride, elem_size});
+        SCOPED_TRACE(
+            absl::StrFormat("%s,elem=%d", strided_tc.ToString(), elem_size));
+        ExecuteTest(strided_tc, elem_size, /*parallelism=*/1,
+                    TransposePlan::Transformation::kNone,
+                    TransposePlan::ChunkContiguity::kNone,
+                    /*use_execute_chunk=*/false);
+      }
+    }
+
+    // Subbyte packing with 64 byte block and 32 byte remainder.
+    TestPackIntN(/*bits_per_element=*/4, /*dims=*/{68, 96},
+                 /*permutation=*/{1, 0}, /*input_tiling=*/{},
+                 /*output_tiling=*/{}, /*input_striding=*/{},
+                 /*num_threads=*/2, TransposePlan::ChunkContiguity::kNone,
+                 /*expected_parallelism=*/1,
+                 /*expected_inner_kernel_is_memcpy=*/false,
+                 /*tile_padding=*/std::nullopt);
+
+    // Ef57 conversion followed by 64 byte float transpose with remainders.
+    constexpr int64_t kRows = 19;
+    constexpr int64_t kCols = 18;
+    std::vector<double> ef57_in(kRows * kCols);
+    for (int64_t i = 0; i < kRows * kCols; ++i) {
+      ef57_in[i] = static_cast<double>(i) * 1.0000001234567 - 25.5;
+    }
+    const std::array<int64_t, 3> ef57_dims = {kRows, kCols, 2};
+    const std::array<int64_t, 3> ef57_perm = {1, 2, 0};
+    TransposePlan::Options ef57_opts;
+    ef57_opts.elem_size_in_bytes = sizeof(float);
+    ef57_opts.dims = ef57_dims;
+    ef57_opts.permutation = ef57_perm;
+    ef57_opts.transformation = TransposePlan::Transformation::kF64ToEf57;
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<TransposePlan> ef57_plan,
+                         TransposePlan::Create(ef57_opts));
+    std::vector<float> ef57_out(kRows * kCols * 2, -1.0f);
+    ef57_plan->Execute(ef57_in.data(), ef57_out.data());
+    for (int64_t r = 0; r < kRows; ++r) {
+      for (int64_t c = 0; c < kCols; ++c) {
+        std::array<float, 2> expected_pair = {0.0f, 0.0f};
+        ConvertF64ToEf57(absl::MakeConstSpan(ef57_in).subspan(r * kCols + c, 1),
+                         absl::MakeSpan(expected_pair));
+        EXPECT_EQ(ef57_out[(c * 2 + 0) * kRows + r], expected_pair[0]);
+        EXPECT_EQ(ef57_out[(c * 2 + 1) * kRows + r], expected_pair[1]);
+      }
+    }
+  }
+}
+
+TEST(TransposeTest, MultiLevelTiling2DAllPackingFactors) {
+  struct Spec {
+    int elem_size;
+    int64_t pf;
+    int64_t t0;
+  };
+  for (const Spec& spec : {Spec{2, 2, 8}, Spec{1, 4, 8}}) {
+    const std::vector<std::vector<int64_t>> tilings = {{spec.t0, 128},
+                                                       {spec.pf, 1}};
+    for (int64_t m : {int64_t{1}, int64_t{3}, spec.pf, spec.pf + 1, spec.t0,
+                      spec.t0 + 3, 2 * spec.t0 + 1}) {
+      for (int64_t n : {int64_t{1}, int64_t{70}, int64_t{128}, int64_t{129}}) {
+        for (std::optional<uint8_t> pad :
+             {std::optional<uint8_t>(std::nullopt),
+              std::optional<uint8_t>(uint8_t{0x00}),
+              std::optional<uint8_t>(uint8_t{0xaa})}) {
+          for (bool chunked : {false, true}) {
+            // Untiled [M, N] -> tiled [M, N] (interleave)
+            ExecuteTest(TransposeTestCase::MultiLevel({m, n}, {0, 1}, {},
+                                                      tilings, {}, pad),
+                        spec.elem_size, /*parallelism=*/2,
+                        TransposePlan::Transformation::kNone,
+                        TransposePlan::ChunkContiguity::kOutput, chunked);
+            // Untiled [N, M] -> tiled [M, N] (2D transpose of grouped elements)
+            ExecuteTest(TransposeTestCase::MultiLevel({n, m}, {1, 0}, {},
+                                                      tilings, {}, pad),
+                        spec.elem_size, /*parallelism=*/2,
+                        TransposePlan::Transformation::kNone,
+                        TransposePlan::ChunkContiguity::kOutput, chunked);
+          }
+        }
+        for (bool chunked : {false, true}) {
+          // Tiled [M, N] -> untiled [M, N] (deinterleave)
+          ExecuteTest(
+              TransposeTestCase::MultiLevel({m, n}, {0, 1}, tilings, {}),
+              spec.elem_size, /*parallelism=*/2,
+              TransposePlan::Transformation::kNone,
+              TransposePlan::ChunkContiguity::kInput, chunked);
+          // Tiled [M, N] -> untiled [N, M] (2D transpose of grouped elements)
+          ExecuteTest(
+              TransposeTestCase::MultiLevel({m, n}, {1, 0}, tilings, {}),
+              spec.elem_size, /*parallelism=*/2,
+              TransposePlan::Transformation::kNone,
+              TransposePlan::ChunkContiguity::kInput, chunked);
+        }
+      }
+    }
+
+    // Wide partial edge blocks exceeding the 2048-byte `Pipe` scratch cap
+    // (`max_a = 2048 / (pf * elem_size) = 512 < 600`), forcing multi-block
+    // partial interleave/deinterleave execution.
+    const std::vector<std::vector<int64_t>> wide_tilings = {{spec.t0, 1024},
+                                                            {spec.pf, 1}};
+    const int64_t m_partial = spec.t0 + spec.pf - 1;
+    for (std::optional<uint8_t> pad : {std::optional<uint8_t>(std::nullopt),
+                                       std::optional<uint8_t>(uint8_t{0xaa})}) {
+      for (bool chunked : {false, true}) {
+        ExecuteTest(TransposeTestCase::MultiLevel({m_partial, 600}, {0, 1}, {},
+                                                  wide_tilings, {}, pad),
+                    spec.elem_size, /*parallelism=*/2,
+                    TransposePlan::Transformation::kNone,
+                    TransposePlan::ChunkContiguity::kOutput, chunked);
+      }
+    }
+    for (bool chunked : {false, true}) {
+      ExecuteTest(TransposeTestCase::MultiLevel({m_partial, 600}, {0, 1},
+                                                wide_tilings, {}),
+                  spec.elem_size, /*parallelism=*/2,
+                  TransposePlan::Transformation::kNone,
+                  TransposePlan::ChunkContiguity::kInput, chunked);
+    }
+  }
+}
+
+TEST(TransposeTest, ThreeLevelTilingAndCompactTiles) {
+  // 3-level tiling (64, 128)(8, 128)(2, 1) on bf16, including partial
+  // dimensions at every level.
+  const std::vector<std::vector<int64_t>> bf16_3lvl = {
+      {64, 128}, {8, 128}, {2, 1}};
+  for (int64_t m : {5, 16, 17, 64, 69}) {
+    for (int64_t n : {13, 128, 130}) {
+      for (bool chunked : {false, true}) {
+        ExecuteTest(TransposeTestCase::MultiLevel({m, n}, {0, 1}, {}, bf16_3lvl,
+                                                  {}, uint8_t{0x55}),
+                    /*elem_size=*/2, /*parallelism=*/2,
+                    TransposePlan::Transformation::kNone,
+                    TransposePlan::ChunkContiguity::kOutput, chunked);
+        ExecuteTest(TransposeTestCase::MultiLevel({n, m}, {1, 0}, {}, bf16_3lvl,
+                                                  {}, uint8_t{0x55}),
+                    /*elem_size=*/2, /*parallelism=*/2,
+                    TransposePlan::Transformation::kNone,
+                    TransposePlan::ChunkContiguity::kOutput, chunked);
+        ExecuteTest(
+            TransposeTestCase::MultiLevel({m, n}, {1, 0}, bf16_3lvl, {}),
+            /*elem_size=*/2, /*parallelism=*/2,
+            TransposePlan::Transformation::kNone,
+            TransposePlan::ChunkContiguity::kInput, chunked);
+      }
+    }
+  }
+
+  // Compact T0 == pf tiles: (2, 128)(2, 1) bf16 and (4, 128)(4, 1) s8.
+  for (bool chunked : {false, true}) {
+    ExecuteTest(TransposeTestCase::MultiLevel(
+                    {5, 70}, {1, 0}, {}, {{2, 128}, {2, 1}}, {}, uint8_t{0xff}),
+                /*elem_size=*/2, /*parallelism=*/2,
+                TransposePlan::Transformation::kNone,
+                TransposePlan::ChunkContiguity::kOutput, chunked);
+    ExecuteTest(TransposeTestCase::MultiLevel(
+                    {7, 70}, {1, 0}, {}, {{4, 128}, {4, 1}}, {}, uint8_t{0xff}),
+                /*elem_size=*/1, /*parallelism=*/2,
+                TransposePlan::Transformation::kNone,
+                TransposePlan::ChunkContiguity::kOutput, chunked);
+  }
+}
+
+TEST(TransposeTest, MultiLevelNegativeAndZeroInputStrides) {
+  const std::vector<std::vector<int64_t>> bf16_tilings = {{8, 128}, {2, 1}};
+  // Negative outer stride with positive inner stride.
+  for (bool chunked : {false, true}) {
+    ExecuteTest(
+        TransposeTestCase::MultiLevel({11, 70}, {0, 1}, {}, bf16_tilings,
+                                      {-140, 2}, uint8_t{0x00}),
+        /*elem_size=*/2, /*parallelism=*/2,
+        TransposePlan::Transformation::kNone,
+        TransposePlan::ChunkContiguity::kOutput, chunked);
+    ExecuteTest(
+        TransposeTestCase::MultiLevel({70, 11}, {1, 0}, {}, bf16_tilings,
+                                      {-22, 2}, uint8_t{0x00}),
+        /*elem_size=*/2, /*parallelism=*/2,
+        TransposePlan::Transformation::kNone,
+        TransposePlan::ChunkContiguity::kOutput, chunked);
+  }
+  // Zero (broadcast) stride on one dimension.
+  ExecuteTest(TransposeTestCase::MultiLevel({11, 70}, {0, 1}, {}, bf16_tilings,
+                                            {0, 2}, uint8_t{0xff}),
+              /*elem_size=*/2, /*parallelism=*/1,
+              TransposePlan::Transformation::kNone,
+              TransposePlan::ChunkContiguity::kNone,
+              /*use_execute_chunk=*/false);
+  ExecuteTest(TransposeTestCase::MultiLevel({11, 70}, {0, 1}, {}, bf16_tilings,
+                                            {2, 0}, uint8_t{0xff}),
+              /*elem_size=*/2, /*parallelism=*/1,
+              TransposePlan::Transformation::kNone,
+              TransposePlan::ChunkContiguity::kNone,
+              /*use_execute_chunk=*/false);
+}
+
+TEST(TransposeTest, OuterStrideTieBreaking) {
+  // Single-tile [5, 7] with input_tiling (8, 128)(2, 1): both dimensions have
+  // the same outer-tile stride (2048 bytes), so dimension sorting must break
+  // the tie using the inner-tile stride rather than collapsing to `memcpy`.
+  const int64_t dims[] = {5, 7};
+  const int64_t perm[] = {0, 1};
+  const int64_t t0[] = {8, 128};
+  const int64_t t1[] = {2, 1};
+  TransposePlan::Options o;
+  o.elem_size_in_bytes = 2;
+  o.dims = dims;
+  o.permutation = perm;
+  o.input_tiling = {TransposePlan::Tiling{t0}, TransposePlan::Tiling{t1}};
+  ASSERT_OK_AND_ASSIGN(auto plan, TransposePlan::Create(o));
+  EXPECT_FALSE(plan->inner_kernel_is_memcpy());
+  ExecuteTest(
+      TransposeTestCase::MultiLevel({5, 7}, {0, 1}, {{8, 128}, {2, 1}}, {}),
+      /*elem_size=*/2, /*parallelism=*/1, TransposePlan::Transformation::kNone,
+      TransposePlan::ChunkContiguity::kNone, /*use_execute_chunk=*/false);
+}
+
+TEST(TransposeTest, MultiLevelValidationAndCacheKey) {
+  const int64_t dims[] = {16, 128};
+  const int64_t perm[] = {0, 1};
+  const int64_t t0[] = {8, 128};
+  const int64_t bad_sub[] = {3, 1};
+  const int64_t sub2[] = {2, 1};
+  const int64_t sub4[] = {4, 1};
+
+  // Subtiling not dividing enclosing tiling -> InvalidArgument.
+  {
+    TransposePlan::Options o;
+    o.elem_size_in_bytes = 2;
+    o.dims = dims;
+    o.permutation = perm;
+    o.output_tiling = {TransposePlan::Tiling{t0},
+                       TransposePlan::Tiling{bad_sub}};
+    EXPECT_EQ(TransposePlan::Create(o).status().code(),
+              absl::StatusCode::kInvalidArgument);
+  }
+
+  // TransposePlanCache distinguishes different multi-level tilings.
+  TransposePlanCache cache(8);
+  TransposePlan::Options o1;
+  o1.elem_size_in_bytes = 1;
+  o1.dims = dims;
+  o1.permutation = perm;
+  o1.output_tiling = {TransposePlan::Tiling{t0}, TransposePlan::Tiling{sub2}};
+  TransposePlan::Options o2 = o1;
+  o2.output_tiling = {TransposePlan::Tiling{t0}, TransposePlan::Tiling{sub4}};
+  ASSERT_OK_AND_ASSIGN(auto p1, cache.GetOrCreate(o1));
+  ASSERT_OK_AND_ASSIGN(auto p2, cache.GetOrCreate(o2));
+  ASSERT_OK_AND_ASSIGN(auto p1_hit, cache.GetOrCreate(o1));
+  EXPECT_NE(p1, p2);
+  EXPECT_EQ(p1, p1_hit);
 }
 
 }  // namespace xla

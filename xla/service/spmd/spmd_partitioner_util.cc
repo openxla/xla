@@ -2353,10 +2353,7 @@ GetReshardAllToAllSourceTargetDims(const HloSharding& source,
   std::vector<std::pair<int64_t, int64_t>> result;
   auto remove_entry = [](int64_t size, int64_t dim,
                          std::map<int64_t, std::vector<int64_t>>& size_to_dim) {
-    size_to_dim[size].erase(
-        std::remove_if(size_to_dim[size].begin(), size_to_dim[size].end(),
-                       [dim](int64_t a) { return a == dim; }),
-        size_to_dim[size].end());
+    std::erase(size_to_dim[size], dim);
     if (size_to_dim[size].empty()) {
       size_to_dim.erase(size);
     }
@@ -2532,10 +2529,11 @@ GroupedSharding AlignGroupsWith(GroupedSharding grouped_sharding,
 }
 
 std::optional<GroupedSharding> AlignGroupsWithIfCompatible(
-    GroupedSharding grouped_sharding, const GroupedSharding& reference) {
+    GroupedSharding grouped_sharding, const GroupedSharding& reference,
+    bool ignore_group_order) {
   return AlignGroupsWithInternal(std::move(grouped_sharding), reference,
                                  /*requires_compatibility=*/true,
-                                 /*ignore_group_order=*/false);
+                                 ignore_group_order);
 }
 
 HloSharding AlignShardingOnDims(const HloSharding& sharding,

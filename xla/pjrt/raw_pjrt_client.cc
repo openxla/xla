@@ -37,11 +37,13 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
+#include "xla/pjrt/c/pjrt_c_api_device_event.h"
+#include "xla/pjrt/c/pjrt_c_api_helpers.h"
+#include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_client.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/pjrt/distributed/coordination/coordination_service.pb.h"
-#include "xla/pjrt/distributed/key_value_store_interface.h"
 #include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_common.h"
@@ -55,6 +57,148 @@ limitations under the License.
 #include "xla/tsl/framework/allocator.h"
 
 namespace xla {
+
+namespace {
+
+PjRtRawBufferRef RawBufferFromC(PJRT_RawBuffer* c_buffer) {
+  if (c_buffer == nullptr) {
+    return PjRtRawBufferRef();
+  }
+  return tsl::TakeRef(static_cast<PjRtRawBufferInterface*>(c_buffer));
+}
+
+}  // namespace
+
+void PjRtOnceCallbackDeleter::operator()(PjRtOnceCallbackInterface* cb) const {
+  if (cb != nullptr) {
+    cb->vtable->destroy(cb);
+  }
+}
+
+PjRtOnceCallbackRef MakeOnceCallback(absl::AnyInvocable<void() &&> cb) {
+  if (!cb) {
+    return nullptr;
+  }
+  struct Holder : PjRtOnceCallbackInterface {
+    explicit Holder(absl::AnyInvocable<void() &&> fn) : fn(std::move(fn)) {}
+    absl::AnyInvocable<void() &&> fn;
+  };
+  static constexpr PJRT_OnceCallback_FunctionTable kVtable = {
+      /*struct_size=*/PJRT_OnceCallback_FunctionTable_STRUCT_SIZE,
+      /*instance_size=*/sizeof(Holder),
+      /*extension_start=*/nullptr,
+      /*invoke=*/
+      +[](PJRT_OnceCallback* callback) {
+        std::unique_ptr<Holder> holder(static_cast<Holder*>(callback));
+        std::move(holder->fn)();
+      },
+      /*destroy=*/
+      +[](PJRT_OnceCallback* callback) {
+        delete static_cast<Holder*>(callback);
+      },
+  };
+  auto holder = std::make_unique<Holder>(std::move(cb));
+  holder->vtable = &kVtable;
+  return holder;
+}
+
+void PjRtOnceCallbackInterface::Invoke(PjRtOnceCallbackRef cb) {
+  if (PJRT_OnceCallback* raw = cb.release()) {
+    raw->vtable->invoke(raw);
+  }
+}
+
+absl::AnyInvocable<void() &&> ToAnyInvocable(PjRtOnceCallbackRef cb) {
+  if (!cb) {
+    return nullptr;
+  }
+  return [cb = std::move(cb)]() mutable {
+    PjRtOnceCallbackInterface::Invoke(std::move(cb));
+  };
+}
+
+void PjRtFulfillAliasRawBufferCallbackDeleter::operator()(
+    PjRtFulfillAliasRawBufferCallbackInterface* cb) const {
+  if (cb != nullptr) {
+    cb->vtable->destroy(cb);
+  }
+}
+
+PjRtFulfillAliasRawBufferCallbackRef MakeFulfillAliasRawBufferCallback(
+    absl::AnyInvocable<absl::Status(absl::StatusOr<PjRtRawBufferRef>) &&> cb) {
+  if (!cb) {
+    return nullptr;
+  }
+  struct Holder : PjRtFulfillAliasRawBufferCallbackInterface {
+    explicit Holder(
+        absl::AnyInvocable<absl::Status(absl::StatusOr<PjRtRawBufferRef>) &&>
+            fn)
+        : fn(std::move(fn)) {}
+    absl::AnyInvocable<absl::Status(absl::StatusOr<PjRtRawBufferRef>) &&> fn;
+  };
+  static constexpr PJRT_FulfillAliasRawBufferCallback_FunctionTable kVtable = {
+      /*struct_size=*/
+      PJRT_FulfillAliasRawBufferCallback_FunctionTable_STRUCT_SIZE,
+      /*instance_size=*/sizeof(Holder),
+      /*extension_start=*/nullptr,
+      /*fulfill_buffer=*/
+      +[](PJRT_FulfillAliasRawBufferCallback* callback,
+          PJRT_RawBuffer* buffer) -> PJRT_Error* {
+        std::unique_ptr<Holder> holder(static_cast<Holder*>(callback));
+        if (buffer == nullptr) {
+          absl::Status status = absl::InvalidArgumentError(
+              "Raw buffer passed to fulfill_buffer is null");
+          std::move(holder->fn)(status).IgnoreError();
+          return pjrt::StatusToPjRtError(status);
+        }
+        return pjrt::StatusToPjRtError(
+            std::move(holder->fn)(RawBufferFromC(buffer)));
+      },
+      /*fulfill_error=*/
+      +[](PJRT_FulfillAliasRawBufferCallback* callback, PJRT_Error* error) {
+        std::unique_ptr<Holder> holder(static_cast<Holder*>(callback));
+        absl::Status status = pjrt::PjrtErrorToStatus(error);
+        if (status.ok()) {
+          status =
+              absl::InternalError("fulfill_error called with null PJRT_Error");
+        }
+        std::move(holder->fn)(std::move(status)).IgnoreError();
+      },
+      /*destroy=*/
+      +[](PJRT_FulfillAliasRawBufferCallback* callback) {
+        delete static_cast<Holder*>(callback);
+      },
+  };
+  auto holder = std::make_unique<Holder>(std::move(cb));
+  holder->vtable = &kVtable;
+  return holder;
+}
+
+absl::Status PjRtFulfillAliasRawBufferCallbackInterface::FulfillBuffer(
+    PjRtFulfillAliasRawBufferCallbackRef cb, PjRtRawBufferRef buffer) {
+  PJRT_FulfillAliasRawBufferCallback* raw = cb.release();
+  if (raw == nullptr) {
+    return absl::InternalError("FulfillAliasRawBufferCallback is null");
+  }
+  if (buffer == nullptr) {
+    auto status = absl::InvalidArgumentError(
+        "Raw buffer passed to FulfillBuffer is null");
+    raw->vtable->fulfill_error(raw, pjrt::StatusToPjRtError(status));
+    return status;
+  }
+  return pjrt::PjrtErrorToStatus(
+      raw->vtable->fulfill_buffer(raw, std::move(buffer).release()));
+}
+
+void PjRtFulfillAliasRawBufferCallbackInterface::FulfillError(
+    PjRtFulfillAliasRawBufferCallbackRef cb, absl::Status error) {
+  if (PJRT_FulfillAliasRawBufferCallback* raw = cb.release()) {
+    if (error.ok()) {
+      error = absl::InternalError("FulfillError called with OK status");
+    }
+    raw->vtable->fulfill_error(raw, pjrt::StatusToPjRtError(error));
+  }
+}
 
 void PjRtRawClientDeleter::operator()(PjRtRawClientInterface* client) const {
   if (client != nullptr) {
@@ -152,6 +296,173 @@ const PJRT_RawClient_FunctionTable PjRtRawClient::kRawClientVtable = {
           static_cast<PjRtRawClient*>(client)->ClearMemoryStats(
               LocalDeviceId(local_device_id)));
     },
+    /*allocate_raw_buffer_for_execute=*/
+    +[](PJRT_RawClient* client, PJRT_Memory* memory_space,
+        size_t on_device_bytes_count, bool retry_on_oom,
+        PJRT_RawBuffer** out_buffer) -> PJRT_Error* {
+      auto result =
+          static_cast<PjRtRawClient*>(client)->AllocateRawBufferForExecute(
+              memory_space, on_device_bytes_count, retry_on_oom);
+      if (!result.ok()) {
+        return pjrt::StatusToPjRtError(result.status());
+      }
+      *out_buffer = std::move(*result).release();
+      return nullptr;
+    },
+    /*allocate_raw_buffers_for_execute=*/
+    +[](PJRT_RawClient* client, PJRT_Memory* memory_space,
+        const size_t* on_device_bytes_counts, size_t num_buffers,
+        bool retry_on_oom, PJRT_RawBuffer** out_buffers) -> PJRT_Error* {
+      auto result =
+          static_cast<PjRtRawClient*>(client)->AllocateRawBuffersForExecute(
+              memory_space,
+              absl::MakeConstSpan(on_device_bytes_counts, num_buffers),
+              retry_on_oom);
+      if (!result.ok()) {
+        return pjrt::StatusToPjRtError(result.status());
+      }
+      for (size_t i = 0; i < result->size(); ++i) {
+        out_buffers[i] = std::move((*result)[i]).release();
+      }
+      return nullptr;
+    },
+    /*create_linked_event_promise=*/
+    +[](PJRT_RawClient* client, int32_t local_device_id, int memory_kind_id,
+        const char* debug_info, size_t debug_info_size,
+        PJRT_DeviceEventPromise** out_promise,
+        PJRT_DeviceEvent* out_event) -> PJRT_Error* {
+      auto result =
+          static_cast<PjRtRawClient*>(client)->CreateLinkedEventPromise(
+              LocalDeviceId(local_device_id), memory_kind_id,
+              absl::string_view(debug_info, debug_info_size));
+      if (!result.ok()) {
+        return pjrt::StatusToPjRtError(result.status());
+      }
+      *out_promise = std::move(result->first).release();
+      *out_event = std::move(result->second).release().ToC();
+      return nullptr;
+    },
+    /*create_device_event_for_stream=*/
+    +[](PJRT_RawClient* client, int32_t local_device_id, intptr_t stream,
+        PJRT_DeviceEvent* out_event) -> PJRT_Error* {
+      auto result =
+          static_cast<PjRtRawClient*>(client)->CreateDeviceEventForStream(
+              LocalDeviceId(local_device_id), stream);
+      if (!result.ok()) {
+        return pjrt::StatusToPjRtError(result.status());
+      }
+      *out_event = std::move(*result).release().ToC();
+      return nullptr;
+    },
+    /*update_global_process_info=*/
+    +[](PJRT_RawClient* client, const PJRT_ProcessInfo* process_infos,
+        size_t num_process_infos) {
+      std::vector<xla::coordination::TaskInfo> infos;
+      infos.reserve(num_process_infos);
+      for (size_t i = 0; i < num_process_infos; ++i) {
+        const PJRT_ProcessInfo& p = process_infos[i];
+        xla::coordination::TaskInfo info;
+        info.set_task_id(p.task_id);
+        info.set_incarnation(p.incarnation_id);
+        info.set_state(pjrt::PjRtProcessStateToTaskState(p.state));
+        info.set_error_code(p.error_code);
+        if (p.error_message != nullptr && p.error_message_size > 0) {
+          info.set_error_message(
+              absl::string_view(p.error_message, p.error_message_size));
+        }
+        infos.push_back(std::move(info));
+      }
+      static_cast<PjRtRawClient*>(client)->UpdateGlobalProcessInfo(
+          absl::MakeSpan(infos));
+    },
+    /*poison_execution=*/
+    +[](PJRT_RawClient* client, int32_t local_device_id, int32_t launch_id,
+        PJRT_Error* error, bool* out_poisoned) -> PJRT_Error* {
+      auto result = static_cast<PjRtRawClient*>(client)->PoisonExecution(
+          LocalDeviceId(local_device_id), launch_id,
+          pjrt::PjrtErrorToStatus(error));
+      if (!result.ok()) {
+        return pjrt::StatusToPjRtError(result.status());
+      }
+      *out_poisoned = *result;
+      return nullptr;
+    },
+    /*can_recover_donation=*/
+    +[](const PJRT_RawClient* client, PJRT_Error* error) -> bool {
+      return static_cast<const PjRtRawClient*>(client)->CanRecoverDonation(
+          pjrt::PjrtErrorToStatus(error));
+    },
+    /*wait_on_stream=*/
+    +[](PJRT_RawClient* client, int32_t local_device_id, PJRT_DeviceEvent event,
+        intptr_t stream) -> PJRT_Error* {
+      return pjrt::StatusToPjRtError(
+          static_cast<PjRtRawClient*>(client)->WaitOnStream(
+              LocalDeviceId(local_device_id),
+              PjRtDeviceEventRef::TakeRef(PjRtDeviceEventPtr(event)), stream));
+    },
+    /*get_allocator_stats=*/
+    +[](const PJRT_RawClient* client, int32_t local_device_id,
+        PJRT_Device_MemoryStats_Args* out_stats) -> PJRT_Error* {
+      auto result =
+          static_cast<const PjRtRawClient*>(client)->GetAllocatorStats(
+              LocalDeviceId(local_device_id));
+      if (!result.ok()) {
+        return pjrt::StatusToPjRtError(result.status());
+      }
+      pjrt::PopulatePjRtDeviceMemoryStats(*result, out_stats);
+      return nullptr;
+    },
+    /*import_foreign_memory=*/
+    +[](PJRT_RawClient* client, PJRT_Memory* memory_space, void* device_ptr,
+        size_t size, PJRT_OnceCallback* on_delete_callback, bool is_mutable,
+        PJRT_RawBuffer** out_buffer) -> PJRT_Error* {
+      auto result = static_cast<PjRtRawClient*>(client)->ImportForeignMemory(
+          memory_space, device_ptr, size,
+          PjRtOnceCallbackRef(
+              static_cast<PjRtOnceCallbackInterface*>(on_delete_callback)),
+          is_mutable);
+      if (!result.ok()) {
+        return pjrt::StatusToPjRtError(result.status());
+      }
+      *out_buffer = std::move(*result).release();
+      return nullptr;
+    },
+    /*allocate_raw_buffer=*/
+    +[](PJRT_RawClient* client, PJRT_Memory* memory_space,
+        size_t on_device_bytes_count, bool retry_on_oom,
+        PJRT_DeviceEvent allocate_after,
+        PJRT_RawBuffer** out_buffer) -> PJRT_Error* {
+      auto result = static_cast<PjRtRawClient*>(client)->AllocateRawBuffer(
+          memory_space, on_device_bytes_count, retry_on_oom,
+          PjRtDeviceEventRef::TakeRef(PjRtDeviceEventPtr(allocate_after)));
+      if (!result.ok()) {
+        return pjrt::StatusToPjRtError(result.status());
+      }
+      *out_buffer = std::move(*result).release();
+      return nullptr;
+    },
+    /*launch_on_device=*/
+    +[](const PJRT_RawClient* client, int32_t local_device_id,
+        PJRT_OnceCallback* execute_fn) {
+      static_cast<const PjRtRawClient*>(client)->LaunchOnDevice(
+          LocalDeviceId(local_device_id),
+          PjRtOnceCallbackRef(
+              static_cast<PjRtOnceCallbackInterface*>(execute_fn)));
+    },
+    /*create_raw_buffer_channel=*/
+    +[](PJRT_RawClient* client, PJRT_Memory* memory_space,
+        size_t on_device_bytes_count, PJRT_RawBuffer** out_buffer,
+        PJRT_FulfillAliasRawBufferCallback** out_fulfill_callback)
+        -> PJRT_Error* {
+      auto result = static_cast<PjRtRawClient*>(client)->CreateRawBufferChannel(
+          memory_space, on_device_bytes_count);
+      if (!result.ok()) {
+        return pjrt::StatusToPjRtError(result.status());
+      }
+      *out_buffer = std::move(result->first).release();
+      *out_fulfill_callback = result->second.release();
+      return nullptr;
+    },
 };
 
 PjRtRawClient::PjRtRawClient() { vtable = &kRawClientVtable; }
@@ -217,58 +528,84 @@ bool PjRtRawClientInterface::ShouldCreateAsyncAllocationEvent(
 
 absl::StatusOr<PjRtRawBufferRef> PjRtRawClientInterface::AllocateRawBuffer(
     PJRT_Memory* memory_space, size_t on_device_bytes_count, bool retry_on_oom,
-    tsl::AsyncValueRef<bool> allocate_after) {
-  if (auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->AllocateRawBuffer(memory_space, on_device_bytes_count,
-                                  retry_on_oom, std::move(allocate_after));
+    PjRtDeviceEventRef allocate_after) {
+  PJRT_RawBuffer* out_buffer = nullptr;
+  PJRT_Error* error = vtable->allocate_raw_buffer(
+      this, memory_space, on_device_bytes_count, retry_on_oom,
+      std::move(allocate_after).release().ToC(), &out_buffer);
+  if (error != nullptr) {
+    return pjrt::PjrtErrorToStatus(error);
   }
-  return absl::UnimplementedError("AllocateRawBuffer is not supported.");
+  return RawBufferFromC(out_buffer);
 }
 
 absl::StatusOr<PjRtRawBufferRef>
 PjRtRawClientInterface::AllocateRawBufferForExecute(
     PJRT_Memory* memory_space, size_t on_device_bytes_count,
     bool retry_on_oom) {
-  if (auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->AllocateRawBufferForExecute(memory_space, on_device_bytes_count,
-                                            retry_on_oom);
+  PJRT_RawBuffer* out_buffer = nullptr;
+  PJRT_Error* error = vtable->allocate_raw_buffer_for_execute(
+      this, memory_space, on_device_bytes_count, retry_on_oom, &out_buffer);
+  if (error != nullptr) {
+    return pjrt::PjrtErrorToStatus(error);
   }
-  return absl::UnimplementedError(
-      "AllocateRawBufferForExecute is not supported.");
+  return RawBufferFromC(out_buffer);
 }
 
 absl::StatusOr<absl::InlinedVector<PjRtRawBufferRef, 4>>
 PjRtRawClientInterface::AllocateRawBuffersForExecute(
     PJRT_Memory* memory_space, absl::Span<const size_t> on_device_bytes_counts,
     bool retry_on_oom) {
-  if (auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->AllocateRawBuffersForExecute(
-        memory_space, on_device_bytes_counts, retry_on_oom);
+  absl::InlinedVector<PJRT_RawBuffer*, 4> c_buffers(
+      on_device_bytes_counts.size(), nullptr);
+  PJRT_Error* error = vtable->allocate_raw_buffers_for_execute(
+      this, memory_space, on_device_bytes_counts.data(),
+      on_device_bytes_counts.size(), retry_on_oom, c_buffers.data());
+  if (error != nullptr) {
+    return pjrt::PjrtErrorToStatus(error);
   }
-  return absl::UnimplementedError(
-      "AllocateRawBuffersForExecute is not supported.");
+  absl::InlinedVector<PjRtRawBufferRef, 4> buffers;
+  buffers.reserve(c_buffers.size());
+  for (PJRT_RawBuffer* c_buf : c_buffers) {
+    buffers.push_back(RawBufferFromC(c_buf));
+  }
+  return buffers;
 }
 
 absl::StatusOr<
-    std::pair<PjRtRawBufferRef,
-              PjRtRawClientInterface::PjRtFulfillAliasRawBufferCallback>>
+    std::pair<PjRtRawBufferRef, PjRtFulfillAliasRawBufferCallbackRef>>
 PjRtRawClientInterface::CreateRawBufferChannel(PJRT_Memory* memory_space,
                                                size_t on_device_bytes_count) {
-  if (auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->CreateRawBufferChannel(memory_space, on_device_bytes_count);
+  PJRT_RawBuffer* out_buffer = nullptr;
+  PJRT_FulfillAliasRawBufferCallback* out_fulfill_callback = nullptr;
+  PJRT_Error* error = vtable->create_raw_buffer_channel(
+      this, memory_space, on_device_bytes_count, &out_buffer,
+      &out_fulfill_callback);
+  if (error != nullptr) {
+    return pjrt::PjrtErrorToStatus(error);
   }
-  return absl::UnimplementedError("CreateRawBufferChannel is not supported");
+  return std::make_pair(
+      RawBufferFromC(out_buffer),
+      PjRtFulfillAliasRawBufferCallbackRef(
+          static_cast<PjRtFulfillAliasRawBufferCallbackInterface*>(
+              out_fulfill_callback)));
 }
 
 absl::StatusOr<std::pair<PjRtDeviceEventPromiseRef, PjRtDeviceEventRef>>
 PjRtRawClientInterface::CreateLinkedEventPromise(LocalDeviceId local_device_id,
                                                  int memory_kind_id,
                                                  absl::string_view debug_info) {
-  if (auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->CreateLinkedEventPromise(local_device_id, memory_kind_id,
-                                         debug_info);
+  PJRT_DeviceEventPromise* out_promise = nullptr;
+  PJRT_DeviceEvent out_event = {nullptr, nullptr};
+  PJRT_Error* error = vtable->create_linked_event_promise(
+      this, local_device_id.value(), memory_kind_id, debug_info.data(),
+      debug_info.size(), &out_promise, &out_event);
+  if (error != nullptr) {
+    return pjrt::PjrtErrorToStatus(error);
   }
-  return absl::UnimplementedError("CreateLinkedEventPromise is not supported");
+  return std::make_pair(
+      PjRtDeviceEventPromiseRef::TakeRef(out_promise),
+      PjRtDeviceEventRef::TakeRef(PjRtDeviceEventPtr(out_event)));
 }
 
 absl::StatusOr<PjRtDeviceEventRef> PjRtRawClientInterface::CreateDeviceEvent(
@@ -283,19 +620,13 @@ absl::StatusOr<PjRtDeviceEventRef> PjRtRawClientInterface::CreateDeviceEvent(
 absl::StatusOr<PjRtDeviceEventRef>
 PjRtRawClientInterface::CreateDeviceEventForStream(
     LocalDeviceId local_device_id, std::intptr_t stream) {
-  if (auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->CreateDeviceEventForStream(local_device_id, stream);
+  PJRT_DeviceEvent out_event = {nullptr, nullptr};
+  PJRT_Error* error = vtable->create_device_event_for_stream(
+      this, local_device_id.value(), stream, &out_event);
+  if (error != nullptr) {
+    return pjrt::PjrtErrorToStatus(error);
   }
-  return absl::UnimplementedError(
-      "CreateDeviceEventForStream is not supported");
-}
-
-std::optional<std::shared_ptr<KeyValueStoreInterface>>
-PjRtRawClientInterface::key_value_store() const {
-  if (const auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->key_value_store();
-  }
-  return std::nullopt;
+  return PjRtDeviceEventRef::TakeRef(PjRtDeviceEventPtr(out_event));
 }
 
 absl::Status PjRtRawClientInterface::DmaMap(void* data, size_t size) {
@@ -345,14 +676,8 @@ std::optional<size_t> PjRtRawClientInterface::GetDmaSizeAlignment() const {
 }
 
 void PjRtRawClientInterface::LaunchOnDevice(
-    LocalDeviceId device_id, absl::AnyInvocable<void()> execute_fn) const {
-  if (const auto* cpp = down_cast<PjRtRawClient>()) {
-    cpp->LaunchOnDevice(device_id, std::move(execute_fn));
-    return;
-  }
-  if (AsyncWorkRunner* runner = async_work_runner()) {
-    runner->Execute(std::move(execute_fn));
-  }
+    LocalDeviceId device_id, PjRtOnceCallbackRef execute_fn) const {
+  vtable->launch_on_device(this, device_id.value(), execute_fn.release());
 }
 
 void PjRtRawClientInterface::CallOomHandlers() const {
@@ -371,11 +696,20 @@ bool PjRtRawClientInterface::ShouldRetryOnOom(
 
 void PjRtRawClientInterface::UpdateGlobalProcessInfo(
     absl::Span<xla::coordination::TaskInfo> infos) {
-  if (auto* cpp = down_cast<PjRtRawClient>()) {
-    cpp->UpdateGlobalProcessInfo(infos);
-    return;
+  std::vector<PJRT_ProcessInfo> c_infos;
+  c_infos.reserve(infos.size());
+  for (const xla::coordination::TaskInfo& info : infos) {
+    PJRT_ProcessInfo p{};
+    p.struct_size = PJRT_ProcessInfo_STRUCT_SIZE;
+    p.task_id = info.task_id();
+    p.incarnation_id = info.incarnation();
+    p.state = pjrt::TaskStateToPjRtProcessState(info.state());
+    p.error_code = info.error_code();
+    p.error_message = info.error_message().data();
+    p.error_message_size = info.error_message().size();
+    c_infos.push_back(p);
   }
-  LOG(WARNING) << "UpdateGlobalProcessInfo is not supported.";
+  vtable->update_global_process_info(this, c_infos.data(), c_infos.size());
 }
 
 void PjRtRawClientInterface::RecordMemoryStats() {
@@ -388,12 +722,15 @@ void PjRtRawClientInterface::RecordLinearizeBytes(bool is_h2d, size_t bytes) {
 
 absl::StatusOr<PjRtRawBufferRef> PjRtRawClientInterface::ImportForeignMemory(
     PJRT_Memory* memory_space, void* device_ptr, size_t size,
-    absl::AnyInvocable<void() &&> on_delete_callback, bool is_mutable) {
-  if (auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->ImportForeignMemory(memory_space, device_ptr, size,
-                                    std::move(on_delete_callback), is_mutable);
+    PjRtOnceCallbackRef on_delete_callback, bool is_mutable) {
+  PJRT_RawBuffer* out_buffer = nullptr;
+  PJRT_Error* error = vtable->import_foreign_memory(
+      this, memory_space, device_ptr, size, on_delete_callback.release(),
+      is_mutable, &out_buffer);
+  if (error != nullptr) {
+    return pjrt::PjrtErrorToStatus(error);
   }
-  return absl::UnimplementedError("ImportForeignMemory is not supported.");
+  return RawBufferFromC(out_buffer);
 }
 
 absl::StatusOr<std::unique_ptr<PjRtRuntimeAbiVersion>>
@@ -455,18 +792,19 @@ PjRtRawClientInterface::CreateAsyncTrackingEvent(
 
 absl::StatusOr<bool> PjRtRawClientInterface::PoisonExecution(
     LocalDeviceId local_device_id, int32_t launch_id, absl::Status error) {
-  if (auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->PoisonExecution(local_device_id, launch_id, std::move(error));
+  bool poisoned = false;
+  PJRT_Error* c_err = vtable->poison_execution(
+      this, local_device_id.value(), launch_id,
+      pjrt::StatusToPjRtError(std::move(error)), &poisoned);
+  if (c_err != nullptr) {
+    return pjrt::PjrtErrorToStatus(c_err);
   }
-  return absl::UnimplementedError("PoisonExecution is not supported");
+  return poisoned;
 }
 
 bool PjRtRawClientInterface::CanRecoverDonation(
     const absl::Status& status) const {
-  if (const auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->CanRecoverDonation(status);
-  }
-  return false;
+  return vtable->can_recover_donation(this, pjrt::StatusToPjRtError(status));
 }
 
 absl::Status PjRtRawClientInterface::TransferToInfeed(
@@ -488,11 +826,8 @@ absl::Status PjRtRawClientInterface::TransferFromOutfeed(
 absl::Status PjRtRawClientInterface::WaitOnStream(LocalDeviceId local_device_id,
                                                   PjRtDeviceEventRef event,
                                                   std::intptr_t stream) {
-  if (auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->WaitOnStream(local_device_id, std::move(event), stream);
-  }
-  return absl::UnimplementedError(
-      "WaitUntilBufferReadyOnStream is only implemented for GPU.");
+  return pjrt::PjrtErrorToStatus(vtable->wait_on_stream(
+      this, local_device_id.value(), std::move(event).release().ToC(), stream));
 }
 
 absl::StatusOr<std::intptr_t>
@@ -509,10 +844,14 @@ PjRtRawClientInterface::GetStreamForExternalReadyEvents(
 
 absl::StatusOr<tsl::AllocatorStats> PjRtRawClientInterface::GetAllocatorStats(
     LocalDeviceId local_device_id) const {
-  if (const auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->GetAllocatorStats(local_device_id);
+  PJRT_Device_MemoryStats_Args args{};
+  args.struct_size = PJRT_Device_MemoryStats_Args_STRUCT_SIZE;
+  PJRT_Error* error =
+      vtable->get_allocator_stats(this, local_device_id.value(), &args);
+  if (error != nullptr) {
+    return pjrt::PjrtErrorToStatus(error);
   }
-  return absl::UnimplementedError("GetAllocatorStats is not supported.");
+  return pjrt::ConvertFromPjRtDeviceMemoryStats(args);
 }
 
 absl::Status PjRtRawClientInterface::ClearMemoryStats(

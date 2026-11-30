@@ -30,6 +30,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/tests/gpu_pjrt_codegen_test.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/error_spec.h"
@@ -38,7 +39,6 @@ limitations under the License.
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
@@ -1638,9 +1638,9 @@ TEST_F(ThreadBlockSpecializedFusionTest,
   // Without small-input vectorization (`A100SXMDeviceInfo`), `s8[1024]` uses 8
   // blocks x 128 threads (`unroll_factor = 1`). On Hopper
   // (`H100SXMDeviceInfo`), 4x unrolling shrinks it to a 2-block cluster with
-  // `vector<4xi8>` accesses; on Blackwell (`B200SXMDeviceInfo`), 16x unrolling
-  // shrinks it to a single 64-thread block
-  // (`launch_dimensions().cluster_dims() == nullopt`) with `vector<16xi8>`
+  // `vector<4xi8>` accesses; on Blackwell (`B200SXMDeviceInfo`), 8x unrolling
+  // shrinks it to a single 128-thread block
+  // (`launch_dimensions().cluster_dims() == nullopt`) with `vector<8xi8>`
   // accesses synchronized by a block barrier.
   constexpr absl::string_view kPhasedHlo = R"hlo(
 phase_0 { ROOT neg = s8[1024] negate(s8[1024] parameter(0)) }
@@ -1714,7 +1714,7 @@ ENTRY main {
   ThreadBlockSpecializedFusion b200_emitter(
       HloFusionAnalysis::Create(*fusion, b200));
   EXPECT_EQ(b200_emitter.launch_dimensions().num_blocks(), 1);
-  EXPECT_EQ(b200_emitter.launch_dimensions().num_threads_per_block(), 64);
+  EXPECT_EQ(b200_emitter.launch_dimensions().num_threads_per_block(), 128);
   EXPECT_EQ(b200_emitter.launch_dimensions().cluster_dims(), std::nullopt);
   ASSERT_OK_AND_ASSIGN(
       mlir::OwningOpRef<mlir::ModuleOp> b200_mlir_module,
@@ -1731,9 +1731,9 @@ ENTRY main {
     // CHECK:         nvvm.barrier
     // CHECK:         llvm.call @fusion_nested_1(
     // CHECK-LABEL: llvm.func internal @fusion_nested_0(
-    // CHECK:         vector<16xi8>
+    // CHECK:         vector<8xi8>
     // CHECK-LABEL: llvm.func internal @fusion_nested_1(
-    // CHECK:         vector<16xi8>
+    // CHECK:         vector<8xi8>
   )"));
   EXPECT_TRUE(b200_check) << b200_mlir_str;
 
@@ -2276,6 +2276,57 @@ ENTRY main {
   if (HasHopperClusterSupport()) {
     EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-4, 1e-4}));
   }
+}
+
+TEST_F(ThreadBlockSpecializedFusionTest,
+       PhasedBlockClusterWithChainedNestedDusDoesNotAliasOutputs) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+
+phase_0 {
+  p0 = f32[8]{0} parameter(0)
+  slice_0 = f32[1]{0} slice(p0), slice={[0:1]}
+  c1 = f32[1]{0} constant({10.0})
+  update_0 = f32[1]{0} add(slice_0, c1)
+  idx0 = s32[] constant(0)
+  ROOT dus0 = f32[8]{0} dynamic-update-slice(p0, update_0, idx0)
+}
+
+phase_1 {
+  p0 = f32[8]{0} parameter(0)
+  slice_1 = f32[1]{0} slice(p0), slice={[0:1]}
+  c2 = f32[1]{0} constant({20.0})
+  update_1 = f32[1]{0} add(slice_1, c2)
+  idx1 = s32[] constant(1)
+  ROOT dus1 = f32[8]{0} dynamic-update-slice(p0, update_1, idx1)
+}
+
+phased_comp {
+  p0 = f32[8]{0} parameter(0)
+  f0 = f32[8]{0} fusion(p0), kind=kLoop, calls=phase_0
+  f1 = f32[8]{0} fusion(f0), kind=kLoop, calls=phase_1
+  ROOT t = (f32[8]{0}, f32[8]{0}) tuple(f0, f1)
+}
+
+sub_comp {
+  lhs = f32[8]{0} parameter(0)
+  rhs = f32[8]{0} parameter(1)
+  ROOT diff = f32[8]{0} subtract(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = f32[8]{0} parameter(0)
+  init = f32[8]{0} copy(p0)
+  phased = (f32[8]{0}, f32[8]{0}) fusion(init), kind=kCustom,
+    calls=phased_comp,
+    backend_config={"fusion_backend_config":{"kind":"__phased_block_cluster"}}
+  gte0 = f32[8]{0} get-tuple-element(phased), index=0
+  gte1 = f32[8]{0} get-tuple-element(phased), index=1
+  ROOT diff = f32[8]{0} fusion(gte0, gte1), kind=kLoop, calls=sub_comp
+}
+)hlo";
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-5, 1e-5}));
 }
 
 }  // namespace

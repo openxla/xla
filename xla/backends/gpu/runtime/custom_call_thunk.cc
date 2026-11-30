@@ -41,7 +41,8 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/cpu/target_machine_options.h"
-#include "xla/backends/gpu/ffi_collectives.h"
+#include "xla/backends/gpu/ffi/ffi_collectives.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
@@ -69,7 +70,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/primitive_util.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/status_macros.h"
@@ -547,7 +547,7 @@ absl::Status CustomCallThunk::Prepare(const PrepareParams& params) {
   TF_RET_CHECK(params.ffi_kernel_registry != nullptr);
   TF_RET_CHECK(params.executor != nullptr);
   KernelRegistrationExtension registration_ext(params.ffi_kernel_registry,
-                                               params.executor);
+                                               params.executor, use_pdl_);
 
   if (c_bundle && c_bundle->prepare) {
     return ExecuteFfiHandler(
@@ -613,7 +613,7 @@ absl::Status CustomCallThunk::Initialize(const InitializeParams& params) {
   TF_RET_CHECK(params.ffi_kernel_registry != nullptr);
   TF_RET_CHECK(executor != nullptr);
   KernelRegistrationExtension registration_ext(params.ffi_kernel_registry,
-                                               executor);
+                                               executor, use_pdl_);
 
   if (c_bundle && c_bundle->initialize) {
     return ExecuteFfiHandler(

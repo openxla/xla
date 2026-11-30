@@ -26,7 +26,7 @@ load(
     "//xla/stream_executor:build_defs.bzl",
     "stream_executor_friends",
 )
-load("//xla/tests:build_defs.bzl", "xla_test")
+load("//xla/tests:build_defs.bzl", "INTEL_GPU_DEFAULT_BACKENDS", "xla_test")
 load("//xla/tsl:tsl.bzl", "if_oss", "internal_visibility", "tsl_copts")
 load("//xla/tsl/platform:build_config.bzl", "tf_proto_library")
 load("//xla/tsl/platform:build_config_root.bzl", "if_static")
@@ -81,7 +81,7 @@ sycl_library(
 xla_test(
     name = "sycl_platform_test",
     srcs = ["sycl_platform_test.cc"],
-    backends = ["gpu"],
+    backends = INTEL_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "oneapi-only",
@@ -107,6 +107,7 @@ cc_library(
         ":sycl_platform",
         ":sycl_blas_lt_plugin",
         ":sycl_dnn",
+        ":sycl_fft",
     ]),
     alwayslink = 1,
 )
@@ -159,7 +160,7 @@ cc_library(
 xla_test(
     name = "oneapi_compute_capability_test",
     srcs = ["oneapi_compute_capability_test.cc"],
-    backends = ["gpu"],
+    backends = INTEL_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "oneapi-only",
@@ -210,7 +211,7 @@ sycl_library(
 xla_test(
     name = "sycl_stream_test",
     srcs = ["sycl_stream_test.cc"],
-    backends = ["gpu"],
+    backends = INTEL_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "oneapi-only",
@@ -221,11 +222,11 @@ xla_test(
         ":sycl_platform_id",
         ":sycl_stream",
         "//xla/backends/gpu/runtime:custom_kernel_thunk",
+        "//xla/backends/gpu/runtime:gpu_executable",
         "//xla/backends/gpu/runtime:thunk_executor",
         "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
         "//xla/hlo/parser:hlo_parser",
         "//xla/service:compiler",
-        "//xla/service/gpu:gpu_executable",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:kernel_spec",
         "//xla/stream_executor:platform_manager",
@@ -302,6 +303,7 @@ sycl_library(
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:device_memory",
         "//xla/stream_executor:dnn",
+        "//xla/stream_executor:fft",
         "//xla/stream_executor:generic_memory_allocation",
         "//xla/stream_executor:generic_memory_allocator",
         "//xla/stream_executor:kernel",
@@ -335,7 +337,7 @@ sycl_library(
 xla_test(
     name = "sycl_executor_test",
     srcs = ["sycl_executor_test.cc"],
-    backends = ["gpu"],
+    backends = INTEL_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "oneapi-only",
@@ -344,14 +346,14 @@ xla_test(
         ":sycl_executor",
         ":sycl_platform_id",
         "//xla:debug_options_flags",
+        "//xla/backends/gpu:intel_gpu_compiler",
         "//xla/backends/gpu/runtime:custom_kernel_thunk",
+        "//xla/backends/gpu/runtime:gpu_executable",
         "//xla/backends/gpu/runtime:thunk_executor",
         "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
         "//xla/hlo/parser:hlo_parser",
         "//xla/service:compiler",
         "//xla/service:executable",
-        "//xla/service/gpu:gpu_executable",
-        "//xla/service/gpu:intel_gpu_compiler",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:kernel_spec",
         "//xla/stream_executor:platform_manager",
@@ -382,7 +384,7 @@ sycl_library(
 xla_test(
     name = "sycl_event_test",
     srcs = ["sycl_event_test.cc"],
-    backends = ["gpu"],
+    backends = INTEL_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "oneapi-only",
@@ -418,7 +420,7 @@ sycl_library(
 xla_test(
     name = "sycl_timer_test",
     srcs = ["sycl_timer_test.cc"],
-    backends = ["gpu"],
+    backends = INTEL_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "oneapi-only",
@@ -428,11 +430,11 @@ xla_test(
         ":sycl_platform_id",
         ":sycl_timer",
         "//xla/backends/gpu/runtime:custom_kernel_thunk",
+        "//xla/backends/gpu/runtime:gpu_executable",
         "//xla/backends/gpu/runtime:thunk_executor",
         "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
         "//xla/hlo/parser:hlo_parser",
         "//xla/service:compiler",
-        "//xla/service/gpu:gpu_executable",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:kernel_spec",
         "//xla/stream_executor:platform_manager",
@@ -467,7 +469,7 @@ sycl_library(
 xla_test(
     name = "sycl_gpu_runtime_test",
     srcs = ["sycl_gpu_runtime_test.cc"],
-    backends = ["gpu"],
+    backends = INTEL_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "oneapi-only",
@@ -502,7 +504,7 @@ sycl_library(
 xla_test(
     name = "sycl_context_test",
     srcs = ["sycl_context_test.cc"],
-    backends = ["gpu"],
+    backends = INTEL_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "oneapi-only",
@@ -545,7 +547,7 @@ sycl_library(
 xla_test(
     name = "sycl_device_description_test",
     srcs = ["sycl_device_description_test.cc"],
-    backends = ["gpu"],
+    backends = INTEL_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "oneapi-only",
@@ -611,7 +613,7 @@ sycl_library(
 xla_test(
     name = "sycl_blas_test",
     srcs = ["sycl_blas_test.cc"],
-    backends = ["gpu"],
+    backends = INTEL_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "oneapi-only",
@@ -665,7 +667,7 @@ sycl_library(
 xla_test(
     name = "onemkl_util_test",
     srcs = ["onemkl_util_test.cc"],
-    backends = ["gpu"],
+    backends = INTEL_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "oneapi-only",
@@ -733,6 +735,35 @@ sycl_library(
 )
 
 sycl_library(
+    name = "sycl_fft",
+    srcs = ["sycl_fft.cc"],
+    hdrs = ["sycl_fft.h"],
+    tags = [
+        "gpu",
+        "oneapi-only",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":onemkl_util_headers",
+        ":sycl_platform_id",
+        "//xla/stream_executor:device_address",
+        "//xla/stream_executor:fft",
+        "//xla/stream_executor:plugin_registry",
+        "//xla/stream_executor:scratch_allocator",
+        "//xla/stream_executor:stream",
+        "//xla/stream_executor:stream_executor_h",
+        "//xla/stream_executor/gpu:gpu_helpers_header",
+        "//xla/stream_executor/platform:initialize",
+        "@com_google_absl//absl/base",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+    ],
+    alwayslink = True,
+)
+
+sycl_library(
     name = "sycl_matmul_utils",
     srcs = ["sycl_matmul_utils.cc"],
     hdrs = ["sycl_matmul_utils.h"],
@@ -754,7 +785,7 @@ sycl_library(
 xla_test(
     name = "gemm_sycl_test",
     srcs = ["gemm_sycl_test.cc"],
-    backends = ["gpu"],
+    backends = INTEL_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "oneapi-only",
@@ -842,7 +873,7 @@ sycl_library(
         ":cub_sort_kernel_sycl_impl",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu:ffi",
+        "//xla/backends/gpu/ffi",
         "//xla/ffi",
         "//xla/ffi:ffi_api",
         "//xla/service/gpu:cublas_cudnn",
@@ -857,7 +888,7 @@ sycl_library(
 xla_test(
     name = "conv_sycl_test",
     srcs = ["conv_sycl_test.cc"],
-    backends = ["gpu"],
+    backends = INTEL_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "oneapi-only",

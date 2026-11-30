@@ -28,12 +28,12 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/traced_command.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
 #include "xla/service/gpu/matmul_utils.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/stream_executor/device_address.h"
@@ -168,7 +168,7 @@ CublasLtMatmulThunk::GetCachedMatmulPlan(const ExecuteParams& params) {
   } else if (require_exact_algorithm_) {
     return absl::FailedPreconditionError(
         "Exact BlasLt algorithm is required, but no algorithm descriptor "
-        "proto was provided.");
+        "this build supports was provided.");
   }
 
   // Always request the full algorithm list: plans are shared across thunks by

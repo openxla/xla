@@ -151,7 +151,8 @@ absl::StatusOr<std::string> GetFusionFingerprint(
                                                    buffer_alignment, &fusion));
 
   return emitters::GetComputationFingerprint(
-      fusion.fused_instructions_computation(), args.args());
+      fusion.fused_instructions_computation(), args.args(),
+      fusion.raw_backend_config_string());
 }
 
 }  // namespace
@@ -165,7 +166,8 @@ static FusionCompiler::Options FusionCompilerOptions(
       debug_options.xla_cpu_emitter_verification_level(),
       debug_options.xla_cpu_enable_fast_min_max(),
       llvm_ir::GetCpuFastMathFlags(config),
-      target_machine_features.get_target_feature_string()};
+      target_machine_features.get_target_feature_string(),
+      target_machine_features.cpu_device_spec()};
 }
 
 static FusionCompiler FusionCompilerFactory(
@@ -1553,7 +1555,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitYnnFusionThunk(
   captured_arguments_ids.reserve(computation->num_parameters());
   for (const HloInstruction* param : computation->parameter_instructions()) {
     const HloInstruction* operand = fusion->operand(param->parameter_number());
-    if (IsConstant(operand)) {
+    if (IsConstant(operand) || IsConstant(param)) {
       captured_arguments_ids.push_back(param->parameter_number());
     }
   }

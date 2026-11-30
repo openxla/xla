@@ -699,29 +699,42 @@ TEST_P(LoadedExecutableImplTest, CompileAndExecutePortable) {
 
   TF_ASSERT_OK_AND_ASSIGN(DeviceListRef device_list,
                           client->MakeDeviceList({device}));
-  ExecuteOptions execute_options;
-  execute_options.fill_status = true;
-  LoadedExecutable::ExecuteResult result;
-  {
-    UserContextScope user_context_scope(test_util::MakeUserContext(100));
-    TF_ASSERT_OK_AND_ASSIGN(
-        result,
-        loaded_executable->Execute(absl::MakeSpan(&array, 1), execute_options,
-                                   /*devices=*/std::move(device_list)));
+  for (bool fill_recovery_future : {false, true}) {
+    ExecuteOptions execute_options;
+    execute_options.fill_status = true;
+    execute_options.fill_recovery_future = fill_recovery_future;
+    absl::StatusOr<LoadedExecutable::ExecuteResult> result_or;
+    {
+      UserContextScope user_context_scope(test_util::MakeUserContext(100));
+      result_or = loaded_executable->Execute(
+          absl::MakeSpan(&array, 1), execute_options, /*devices=*/device_list);
+    }
+    if (fill_recovery_future && absl::IsUnimplemented(result_or.status())) {
+      continue;
+    }
+    TF_ASSERT_OK_AND_ASSIGN(LoadedExecutable::ExecuteResult result,
+                            std::move(result_or));
+    TF_ASSERT_OK(result.status.Await());
+    ASSERT_THAT(result.outputs, SizeIs(1));
+    EXPECT_EQ(result.outputs[0]->user_context()->Id(), UserContextId(100));
+    if (fill_recovery_future) {
+      ASSERT_TRUE(result.recovery_future.IsValid());
+      TF_ASSERT_OK_AND_ASSIGN(auto rec_arrays, result.recovery_future.Await());
+      EXPECT_TRUE(rec_arrays.empty());
+    } else {
+      EXPECT_FALSE(result.recovery_future.IsValid());
+    }
+
+    std::vector<float> out_data(6);
+    auto future = result.outputs[0]->CopyToHostBuffer(
+        out_data.data(), /*byte_strides=*/std::nullopt,
+        ArrayCopySemantics::kAlwaysCopy);
+    TF_ASSERT_OK(future.Await());
+
+    std::vector<float> expected_out_data(6);
+    absl::c_iota(expected_out_data, 1);
+    EXPECT_THAT(out_data, ElementsAreArray(expected_out_data));
   }
-  TF_ASSERT_OK(result.status.Await());
-  ASSERT_THAT(result.outputs, SizeIs(1));
-  EXPECT_EQ(result.outputs[0]->user_context()->Id(), UserContextId(100));
-
-  std::vector<float> out_data(6);
-  auto future = result.outputs[0]->CopyToHostBuffer(
-      out_data.data(), /*byte_strides=*/std::nullopt,
-      ArrayCopySemantics::kAlwaysCopy);
-  TF_ASSERT_OK(future.Await());
-
-  std::vector<float> expected_out_data(6);
-  absl::c_iota(expected_out_data, 1);
-  EXPECT_THAT(out_data, ElementsAreArray(expected_out_data));
 }
 
 TEST_P(LoadedExecutableImplTest, ExecuteWithNonPjRtCompatibleArrayArg) {
@@ -995,6 +1008,65 @@ module @add_sub {
   }
 }
 
+TEST_P(LoadedExecutableImplTest, DonationDeletesUnaliasedBufferDonor) {
+  static constexpr absl::string_view kModule = R"mlir(
+module @add_three {
+  func.func @main(
+    %arg0: tensor<2x3xi32> {jax.buffer_donor = true},
+    %arg1: tensor<2x3xi32> {jax.buffer_donor = true},
+    %arg2: tensor<2x3xi32> {jax.buffer_donor = true}
+  ) -> tensor<2x3xi32> {
+    %0 = stablehlo.add %arg0, %arg1 : tensor<2x3xi32>
+    %1 = stablehlo.add %0, %arg2 : tensor<2x3xi32>
+    return %1 : tensor<2x3xi32>
+  }
+})mlir";
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  Compiler* const compiler = client->GetDefaultCompiler();
+  Device* const device = client->addressable_devices().front();
+  ASSERT_OK_AND_ASSIGN(
+      LoadedExecutableRef executable,
+      CompileOnDevices(client.get(), compiler, kModule, {device},
+                       /*replicated=*/false, /*serialize=*/GetParam()));
+
+  ShardingRef sharding = SingleDeviceSharding::Create(device, MemoryKind());
+  std::vector<ArrayRef> arrays;
+  for (int i = 0; i < 3; ++i) {
+    std::vector<int32_t> data(6);
+    absl::c_iota(data, 0);
+    ASSERT_OK_AND_ASSIGN(
+        arrays.emplace_back(),
+        client->MakeArrayFromHostBuffer(
+            data.data(), DType(DType::kS32), Shape({2, 3}),
+            /*byte_strides=*/std::nullopt, sharding, /*layout=*/nullptr,
+            Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+            /*host_buffer_hold=*/nullptr));
+  }
+
+  LoadedExecutable::ExecuteOptions execute_options;
+  execute_options.non_donatable_input_indices.insert(2);
+  execute_options.fill_status = true;
+  ASSERT_OK_AND_ASSIGN(
+      LoadedExecutable::ExecuteResult result,
+      executable->Execute(absl::MakeSpan(arrays), execute_options,
+                          /*devices=*/std::nullopt));
+
+  EXPECT_TRUE(arrays[0]->IsDeleted());
+  EXPECT_TRUE(arrays[1]->IsDeleted());
+  EXPECT_FALSE(arrays[2]->IsDeleted());
+  EXPECT_OK(arrays[2]->GetReadyFuture().Await());
+
+  ASSERT_OK(result.status.Await());
+  ASSERT_THAT(result.outputs, SizeIs(1));
+  std::vector<int32_t> output(6);
+  ASSERT_OK(result.outputs[0]
+                ->CopyToHostBuffer(output.data(),
+                                   /*byte_strides=*/std::nullopt,
+                                   ArrayCopySemantics::kAlwaysCopy)
+                .Await());
+  EXPECT_THAT(output, ElementsAre(0, 3, 6, 9, 12, 15));
+}
+
 TEST_P(LoadedExecutableImplTest, DonationOfNonFirstShardMarksArrayDeleted) {
   bool serialize = GetParam();
 
@@ -1204,6 +1276,40 @@ TEST_P(LoadedExecutableImplTest,
           client->addressable_devices().at(0),
           /*serialize=*/GetParam(), /*outputs_bundle_slice_sizes=*/{-1, 4}),
       StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_P(LoadedExecutableImplTest,
+       CompileAndExecuteBundleWithZeroOutputSliceSizeFails) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+
+  EXPECT_THAT(
+      CompileAndExecuteBundleWithOutputSliceSizes(
+          client.get(), client->GetDefaultCompiler(),
+          client->addressable_devices().at(0),
+          /*serialize=*/GetParam(), /*outputs_bundle_slice_sizes=*/{0, 3}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_P(LoadedExecutableImplTest,
+       CompileAndExecuteBundleWithZeroOutputsWithoutSliceSizesFails) {
+  static constexpr absl::string_view kModule = R"mlir(
+module @nop {
+  func.func @main() {
+    return
+  }
+})mlir";
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  Compiler* const compiler = client->GetDefaultCompiler();
+  Device* const device = client->addressable_devices().front();
+  ASSERT_OK_AND_ASSIGN(
+      LoadedExecutableRef executable,
+      CompileOnDevices(client.get(), compiler, kModule, {device},
+                       /*replicated=*/false, /*serialize=*/GetParam()));
+  ExecuteOptions execute_options;
+  execute_options.fill_status = true;
+
+  EXPECT_THAT(executable->ExecuteBundle({}, execute_options),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST_P(LoadedExecutableImplTest, CompileAndExecuteBundleDoNotFillStatus) {

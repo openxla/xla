@@ -1,1446 +1,784 @@
 Auto generated patch. Do not edit or delete it, even if empty.
-diff -ruN --strip-trailing-cr a/clang/lib/Interpreter/DeviceOffload.cpp b/clang/lib/Interpreter/DeviceOffload.cpp
---- a/clang/lib/Interpreter/DeviceOffload.cpp
-+++ b/clang/lib/Interpreter/DeviceOffload.cpp
-@@ -64,6 +64,7 @@
-   auto &PTU = PTUs.back();
+diff -ruN --strip-trailing-cr a/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h b/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h
+--- a/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h
++++ b/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h
+@@ -69,30 +69,9 @@
+     function_ref<void(Operation *, Region *)> moveOutOfRegion);
  
-   CodeGenOptions CodeGenOptsForObj = DeviceCI.getCodeGenOpts();
-+  CodeGenOptsForObj.DisableLLVMPasses = true;
+ /// Move side-effect free loop invariant code out of a loop-like op using
+-/// methods provided by the interface. This includes code in control-flow
+-/// regions nested in the loop body, see
+-/// `moveLoopInvariantCodeFromNestedRegions`.
++/// methods provided by the interface.
+ size_t moveLoopInvariantCode(LoopLikeOpInterface loopLike);
  
-   ObjectContent.clear();
-   auto ObjOS = std::make_unique<llvm::raw_svector_ostream>(ObjectContent);
-diff -ruN --strip-trailing-cr a/clang/lib/Interpreter/Interpreter.cpp b/clang/lib/Interpreter/Interpreter.cpp
---- a/clang/lib/Interpreter/Interpreter.cpp
-+++ b/clang/lib/Interpreter/Interpreter.cpp
-@@ -406,11 +406,9 @@
-         "Detecting the device vendor is not supported yet.",
-         llvm::inconvertibleErrorCode());
+-/// Move loop invariant code out of the control-flow regions nested in the body
+-/// of a loop-like op, e.g., out of an `scf.if` that stays in the loop:
+-///
+-/// ```mlir
+-/// scf.for %i = %lb to %ub step %step {
+-///   scf.if %cond {
+-///     %v = arith.muli %a, %b : i32  // Moved before the loop.
+-///     memref.store %v, %m[%i] : memref<?xi32>
+-///   }
+-/// }
+-/// ```
+-///
+-/// Only regions of `RegionBranchOpInterface` ops are inspected, and nested
+-/// loops are skipped. A nested region is not guaranteed to execute, so only
+-/// speculatable ops without memory effects are moved.
+-///
+-/// Returns the number of operations moved.
+-size_t moveLoopInvariantCodeFromNestedRegions(LoopLikeOpInterface loopLike);
+-
+ /// Hoist loop-invariant tensor subsets (subset extraction and subset insertion
+ /// ops) from loop-like ops. Extraction ops are moved before the loop. Insertion
+ /// ops are moved after the loop. The loop body operates on newly added region
+diff -ruN --strip-trailing-cr a/mlir/lib/Dialect/Affine/Transforms/AffineLoopInvariantCodeMotion.cpp b/mlir/lib/Dialect/Affine/Transforms/AffineLoopInvariantCodeMotion.cpp
+--- a/mlir/lib/Dialect/Affine/Transforms/AffineLoopInvariantCodeMotion.cpp
++++ b/mlir/lib/Dialect/Affine/Transforms/AffineLoopInvariantCodeMotion.cpp
+@@ -16,7 +16,6 @@
+ #include "mlir/Dialect/Affine/Analysis/Utils.h"
+ #include "mlir/Dialect/Func/IR/FuncOps.h"
+ #include "mlir/Interfaces/SideEffectInterfaces.h"
+-#include "mlir/Transforms/LoopInvariantCodeMotionUtils.h"
  
--  constexpr size_t NumDriverArgs = 6;
--
-   const bool HipEnabled = Type == OffloadType::HIP;
-   std::vector<const char *> Argv;
--  Argv.reserve(NumDriverArgs + UserArgs.size());
-+  Argv.reserve(5 + 4 + UserArgs.size());
-   Argv.push_back(HipEnabled ? "-xhip" : "-xcuda");
-   Argv.push_back(device ? "--cuda-device-only" : "--cuda-host-only");
- 
-@@ -432,11 +430,6 @@
-   std::string CUIDArg = "-cuid=" + OffloadCUID;
-   Argv.push_back(CUIDArg.c_str());
- 
--  // Unoptimized HIP kernels request hostcall support, which needs PCIe atomics
--  // and fails to dispatch without them. A -O in UserArgs comes later and wins.
--  if (device && HipEnabled)
--    Argv.push_back("-O3");
--
-   llvm::append_range(Argv, UserArgs);
- 
-   std::string TT = TargetTriple ? *TargetTriple : llvm::sys::getProcessTriple();
-diff -ruN --strip-trailing-cr a/clang/unittests/Interpreter/DeviceOffloadTest.cpp b/clang/unittests/Interpreter/DeviceOffloadTest.cpp
---- a/clang/unittests/Interpreter/DeviceOffloadTest.cpp
-+++ b/clang/unittests/Interpreter/DeviceOffloadTest.cpp
-@@ -142,26 +142,6 @@
-       llvm::FailedWithMessage("Multiple device architectures are not "
-                               "supported. Pass a single --offload-arch"));
- }
--
--TEST(DeviceOffloadBuilderTest, HIPDeviceDefaultsToO3) {
--  IncrementalCompilerBuilder CB;
--  CB.SetCompilerArgs({"--offload-arch=gfx1100", "-nogpulib", "-nogpuinc"});
--  auto DeviceCI = CB.CreateDevice(OffloadType::HIP);
--  ASSERT_THAT_EXPECTED(DeviceCI, llvm::Succeeded());
--  EXPECT_EQ((*DeviceCI)->getCodeGenOpts().OptimizationLevel, 3u);
--  auto HostCI = CB.CreateHost(OffloadType::HIP);
--  ASSERT_THAT_EXPECTED(HostCI, llvm::Succeeded());
--  EXPECT_EQ((*HostCI)->getCodeGenOpts().OptimizationLevel, 0u);
--}
--
--TEST(DeviceOffloadBuilderTest, UserOptLevelOverridesHIPDeviceDefault) {
--  IncrementalCompilerBuilder CB;
--  CB.SetCompilerArgs(
--      {"--offload-arch=gfx1100", "-nogpulib", "-nogpuinc", "-O1"});
--  auto DeviceCI = CB.CreateDevice(OffloadType::HIP);
--  ASSERT_THAT_EXPECTED(DeviceCI, llvm::Succeeded());
--  EXPECT_EQ((*DeviceCI)->getCodeGenOpts().OptimizationLevel, 1u);
--}
- 
- TEST_F(DeviceOffloadHIPTest, DeviceObjectIsGenerated) {
-   IncrementalCompilerBuilder CB;
-diff -ruN --strip-trailing-cr a/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp b/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
---- a/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
-+++ b/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
-@@ -28023,85 +28023,6 @@
- 
- static SDValue performLegalizedInterleavedStoreCombine(
-     StoreSDNode *ST, TargetLowering::DAGCombinerInfo &DCI, SelectionDAG &DAG);
--
--// At each Index look for insert_vector_elt(vec, elt, Index) and recurse into
--// vec. At Index 0 look for a scalar_to_vector. Generate a store for each elt if
--// all items match.
--static SDValue replaceStoreOfVectorInsertAt(StoreSDNode *ST, SDValue Val,
--                                            unsigned Index, SelectionDAG &DAG) {
--  SDValue Elt;
--  SDValue Chain;
--
--  if (!Val.hasOneUse())
--    return SDValue();
--
--  if (Index == 0) {
--    if (Val.getOpcode() != ISD::SCALAR_TO_VECTOR)
--      return SDValue();
--    Elt = Val.getOperand(0);
--    Chain = ST->getChain();
--  } else {
--    if (Val.getOpcode() != ISD::INSERT_VECTOR_ELT ||
--        !isa<ConstantSDNode>(Val.getOperand(2)) ||
--        Val.getConstantOperandVal(2) != Index)
--      return SDValue();
--
--    Elt = Val.getOperand(1);
--    Chain = replaceStoreOfVectorInsertAt(ST, Val.getOperand(0), Index - 1, DAG);
--    if (!Chain)
--      return SDValue();
--  }
--
--  if (!Elt.getValueType().isInteger() ||
--      Elt.getOpcode() == ISD::EXTRACT_VECTOR_ELT)
--    return SDValue();
--
--  // Generate the new store of the element
--  SDLoc DL(ST);
--  EVT EltVT = ST->getValue().getValueType().getScalarType();
--  SDValue Base = ST->getBasePtr();
--  if (ST->getAddressingMode() == ISD::PRE_INC)
--    Base =
--        DAG.getNode(ISD::ADD, ST, Base.getValueType(), Base, ST->getOffset());
--  else if (ST->getAddressingMode() == ISD::PRE_DEC)
--    Base =
--        DAG.getNode(ISD::SUB, ST, Base.getValueType(), Base, ST->getOffset());
--
--  uint64_t Offset = Index * EltVT.getStoreSize().getFixedValue();
--  SDValue NewPtr =
--      DAG.getMemBasePlusOffset(Base, TypeSize::getFixed(Offset), DL);
--  MachinePointerInfo PointerInfo = ST->getPointerInfo().getWithOffset(Offset);
--  Align NewAlign = commonAlignment(ST->getAlign(), Offset);
--  return DAG.getTruncStore(Chain, DL, Elt, NewPtr, PointerInfo, EltVT, NewAlign,
--                           ST->getMemOperand()->getFlags(),
--                           ST->getMMOMetadataForSubAccess());
--}
--
--// Replace store (insert(insert(insert(...))) with separate stores per element.
--static SDValue replaceStoreOfVectorInsert(StoreSDNode *ST, SelectionDAG &DAG) {
--  SDValue Val = ST->getValue();
--  EVT VT = Val.getValueType();
--
--  if (ST->isTruncatingStore() || !ST->isSimple() || !VT.isFixedLengthVector())
--    return SDValue();
--
--  SDValue NewChain =
--      replaceStoreOfVectorInsertAt(ST, Val, VT.getVectorNumElements() - 1, DAG);
--  if (!NewChain)
--    return SDValue();
--
--  SDLoc DL(ST);
--  if (ST->isIndexed()) {
--    unsigned Opc = (ST->getAddressingMode() == ISD::PRE_INC ||
--                    ST->getAddressingMode() == ISD::POST_INC)
--                       ? ISD::ADD
--                       : ISD::SUB;
--    SDValue Add = DAG.getNode(Opc, DL, ST->getBasePtr().getValueType(),
--                              ST->getBasePtr(), ST->getOffset());
--    return DAG.getMergeValues({Add, NewChain}, DL);
--  }
--  return NewChain;
--}
- 
- static SDValue performSTORECombine(SDNode *N,
-                                    TargetLowering::DAGCombinerInfo &DCI,
-@@ -28268,10 +28189,6 @@
-     return DAG.getStore(ST->getChain(), DL, FPSubreg, ST->getBasePtr(),
-                         ST->getMemOperand());
+ namespace mlir {
+ namespace affine {
+@@ -205,9 +204,6 @@
+   for (auto *op : opsToMove) {
+     op->moveBefore(forOp);
    }
 -
--  if (DCI.isAfterLegalizeDAG())
--    if (SDValue R = replaceStoreOfVectorInsert(ST, DAG))
--      return R;
+-  // Hoist invariant ops nested in control-flow ops that stay in the loop.
+-  moveLoopInvariantCodeFromNestedRegions(forOp);
+ }
  
-   return SDValue();
+ void LoopInvariantCodeMotion::runOnOperation() {
+diff -ruN --strip-trailing-cr a/mlir/lib/Transforms/Utils/LoopInvariantCodeMotionUtils.cpp b/mlir/lib/Transforms/Utils/LoopInvariantCodeMotionUtils.cpp
+--- a/mlir/lib/Transforms/Utils/LoopInvariantCodeMotionUtils.cpp
++++ b/mlir/lib/Transforms/Utils/LoopInvariantCodeMotionUtils.cpp
+@@ -15,12 +15,9 @@
+ #include "mlir/IR/Operation.h"
+ #include "mlir/IR/OperationSupport.h"
+ #include "mlir/IR/PatternMatch.h"
+-#include "mlir/IR/RegionGraphTraits.h"
+-#include "mlir/Interfaces/ControlFlowInterfaces.h"
+ #include "mlir/Interfaces/LoopLikeInterface.h"
+ #include "mlir/Interfaces/SideEffectInterfaces.h"
+ #include "mlir/Interfaces/SubsetOpInterface.h"
+-#include "llvm/ADT/DepthFirstIterator.h"
+ #include "llvm/Support/Debug.h"
+ #include "llvm/Support/DebugLog.h"
+ #include <queue>
+@@ -112,57 +109,13 @@
  }
-diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AArch64/arm64-dagcombiner-load-slicing.ll b/llvm/test/CodeGen/AArch64/arm64-dagcombiner-load-slicing.ll
---- a/llvm/test/CodeGen/AArch64/arm64-dagcombiner-load-slicing.ll
-+++ b/llvm/test/CodeGen/AArch64/arm64-dagcombiner-load-slicing.ll
-@@ -42,11 +42,13 @@
- ; CHECK-LABEL: test_int:
- ; CHECK:       ; %bb.0: ; %entry
- ; CHECK-NEXT:    add x8, x0, x1, lsl #3
--; CHECK-NEXT:    ldp w12, w9, [x8]
--; CHECK-NEXT:    ldp w11, w10, [x8, #64]
--; CHECK-NEXT:    add w9, w10, w9
--; CHECK-NEXT:    add w10, w11, w12
--; CHECK-NEXT:    stp w10, w9, [x8]
-+; CHECK-NEXT:    ldp w9, w12, [x8, #64]
-+; CHECK-NEXT:    ldp w10, w11, [x8]
-+; CHECK-NEXT:    add w9, w9, w10
-+; CHECK-NEXT:    fmov s0, w9
-+; CHECK-NEXT:    add w9, w12, w11
-+; CHECK-NEXT:    mov.s v0[1], w9
-+; CHECK-NEXT:    str d0, [x8]
- ; CHECK-NEXT:    ret
- entry:
-   %arrayidx = getelementptr inbounds %class.Complex_int, ptr %out, i64 %out_start
-@@ -73,11 +75,13 @@
- ; CHECK-LABEL: test_long:
- ; CHECK:       ; %bb.0: ; %entry
- ; CHECK-NEXT:    add x8, x0, x1, lsl #4
--; CHECK-NEXT:    ldp x12, x9, [x8]
--; CHECK-NEXT:    ldp x11, x10, [x8, #128]
--; CHECK-NEXT:    add x9, x10, x9
--; CHECK-NEXT:    add x10, x11, x12
--; CHECK-NEXT:    stp x10, x9, [x8]
-+; CHECK-NEXT:    ldp x9, x12, [x8, #128]
-+; CHECK-NEXT:    ldp x10, x11, [x8]
-+; CHECK-NEXT:    add x9, x9, x10
-+; CHECK-NEXT:    fmov d0, x9
-+; CHECK-NEXT:    add x9, x12, x11
-+; CHECK-NEXT:    mov.d v0[1], x9
-+; CHECK-NEXT:    str q0, [x8]
- ; CHECK-NEXT:    ret
- entry:
-   %arrayidx = getelementptr inbounds %class.Complex_long, ptr %out, i64 %out_start
-diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AArch64/div-rem-pair-recomposition-signed.ll b/llvm/test/CodeGen/AArch64/div-rem-pair-recomposition-signed.ll
---- a/llvm/test/CodeGen/AArch64/div-rem-pair-recomposition-signed.ll
-+++ b/llvm/test/CodeGen/AArch64/div-rem-pair-recomposition-signed.ll
-@@ -228,9 +228,11 @@
- ; ALL-NEXT:    sdiv x9, x9, x8
- ; ALL-NEXT:    sdiv x11, x11, x10
- ; ALL-NEXT:    mul x8, x9, x8
-+; ALL-NEXT:    fmov d2, x9
- ; ALL-NEXT:    fmov d1, x8
- ; ALL-NEXT:    mul x10, x11, x10
--; ALL-NEXT:    stp x9, x11, [x0]
-+; ALL-NEXT:    mov v2.d[1], x11
-+; ALL-NEXT:    str q2, [x0]
- ; ALL-NEXT:    mov v1.d[1], x10
- ; ALL-NEXT:    sub v0.2d, v0.2d, v1.2d
- ; ALL-NEXT:    ret
-diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AArch64/div-rem-pair-recomposition-unsigned.ll b/llvm/test/CodeGen/AArch64/div-rem-pair-recomposition-unsigned.ll
---- a/llvm/test/CodeGen/AArch64/div-rem-pair-recomposition-unsigned.ll
-+++ b/llvm/test/CodeGen/AArch64/div-rem-pair-recomposition-unsigned.ll
-@@ -228,9 +228,11 @@
- ; ALL-NEXT:    udiv x9, x9, x8
- ; ALL-NEXT:    udiv x11, x11, x10
- ; ALL-NEXT:    mul x8, x9, x8
-+; ALL-NEXT:    fmov d2, x9
- ; ALL-NEXT:    fmov d1, x8
- ; ALL-NEXT:    mul x10, x11, x10
--; ALL-NEXT:    stp x9, x11, [x0]
-+; ALL-NEXT:    mov v2.d[1], x11
-+; ALL-NEXT:    str q2, [x0]
- ; ALL-NEXT:    mov v1.d[1], x10
- ; ALL-NEXT:    sub v0.2d, v0.2d, v1.2d
- ; ALL-NEXT:    ret
-diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AArch64/fold-vector-lane-flags.ll b/llvm/test/CodeGen/AArch64/fold-vector-lane-flags.ll
---- a/llvm/test/CodeGen/AArch64/fold-vector-lane-flags.ll
-+++ b/llvm/test/CodeGen/AArch64/fold-vector-lane-flags.ll
-@@ -61,13 +61,14 @@
- define i32 @sdiv(i32 %a, i32 %b, i32 %c, i32 %d, ptr %p) {
- ; CHECK-LABEL: sdiv:
- ; CHECK:       // %bb.0:
--; CHECK-NEXT:    mov w8, w0
--; CHECK-NEXT:    orr w10, w1, #0x1
-+; CHECK-NEXT:    lsl w8, w0, #4
-+; CHECK-NEXT:    orr w9, w1, #0x1
-+; CHECK-NEXT:    mov w0, wzr
-+; CHECK-NEXT:    sdiv w8, w8, w9
- ; CHECK-NEXT:    sdiv w9, w2, w3
--; CHECK-NEXT:    lsl w8, w8, #4
--; CHECK-NEXT:    mov w0, wzr
--; CHECK-NEXT:    sdiv w8, w8, w10
--; CHECK-NEXT:    stp w8, w9, [x4]
-+; CHECK-NEXT:    fmov s0, w8
-+; CHECK-NEXT:    mov v0.s[1], w9
-+; CHECK-NEXT:    str d0, [x4]
- ; CHECK-NEXT:    ret
-   %x = shl i32 %a, 4
-   %y = or i32 %b, 1
-diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AArch64/scalarized-store.ll b/llvm/test/CodeGen/AArch64/scalarized-store.ll
---- a/llvm/test/CodeGen/AArch64/scalarized-store.ll
-+++ b/llvm/test/CodeGen/AArch64/scalarized-store.ll
-@@ -7,68 +7,69 @@
- ; CHECK-SD:       // %bb.0:
- ; CHECK-SD-NEXT:    ldrb w8, [x0, #1]
- ; CHECK-SD-NEXT:    ldrb w9, [x1, #1]
--; CHECK-SD-NEXT:    ldrb w10, [x1, #2]
--; CHECK-SD-NEXT:    ldrb w11, [x1, #3]
--; CHECK-SD-NEXT:    ldrb w12, [x1, #4]
--; CHECK-SD-NEXT:    ldrb w13, [x1, #5]
-+; CHECK-SD-NEXT:    ldrb w10, [x1]
-+; CHECK-SD-NEXT:    ldrb w11, [x1, #2]
-+; CHECK-SD-NEXT:    ldrb w12, [x1, #3]
-+; CHECK-SD-NEXT:    ldrb w13, [x1, #4]
- ; CHECK-SD-NEXT:    udiv w8, w8, w9
--; CHECK-SD-NEXT:    ldrb w9, [x0, #2]
--; CHECK-SD-NEXT:    ldrb w14, [x1, #6]
--; CHECK-SD-NEXT:    ldrb w15, [x1, #7]
--; CHECK-SD-NEXT:    ldrb w16, [x1, #9]
--; CHECK-SD-NEXT:    ldrb w17, [x1, #10]
--; CHECK-SD-NEXT:    ldrb w18, [x1, #11]
--; CHECK-SD-NEXT:    ldrb w2, [x1, #12]
--; CHECK-SD-NEXT:    ldrb w3, [x1, #13]
--; CHECK-SD-NEXT:    ldrb w4, [x1, #14]
--; CHECK-SD-NEXT:    ldrb w5, [x1, #15]
--; CHECK-SD-NEXT:    ldrb w6, [x1, #8]
--; CHECK-SD-NEXT:    ldrb w1, [x1]
-+; CHECK-SD-NEXT:    ldrb w9, [x0]
-+; CHECK-SD-NEXT:    ldrb w14, [x1, #5]
-+; CHECK-SD-NEXT:    ldrb w15, [x1, #6]
-+; CHECK-SD-NEXT:    ldrb w16, [x1, #7]
-+; CHECK-SD-NEXT:    ldrb w17, [x1, #8]
-+; CHECK-SD-NEXT:    ldrb w18, [x1, #9]
- ; CHECK-SD-NEXT:    udiv w9, w9, w10
--; CHECK-SD-NEXT:    ldrb w10, [x0, #3]
--; CHECK-SD-NEXT:    strb w8, [x0, #1]
-+; CHECK-SD-NEXT:    ldrb w10, [x0, #2]
- ; CHECK-SD-NEXT:    udiv w10, w10, w11
--; CHECK-SD-NEXT:    ldrb w11, [x0, #4]
--; CHECK-SD-NEXT:    strb w9, [x0, #2]
-+; CHECK-SD-NEXT:    fmov s0, w9
-+; CHECK-SD-NEXT:    ldrb w11, [x0, #3]
-+; CHECK-SD-NEXT:    ldrb w9, [x0, #10]
-+; CHECK-SD-NEXT:    mov v0.b[1], w8
- ; CHECK-SD-NEXT:    udiv w11, w11, w12
--; CHECK-SD-NEXT:    ldrb w12, [x0, #5]
--; CHECK-SD-NEXT:    strb w10, [x0, #3]
-+; CHECK-SD-NEXT:    ldrb w12, [x0, #4]
-+; CHECK-SD-NEXT:    mov v0.b[2], w10
-+; CHECK-SD-NEXT:    ldrb w10, [x1, #10]
- ; CHECK-SD-NEXT:    udiv w12, w12, w13
--; CHECK-SD-NEXT:    ldrb w13, [x0, #6]
--; CHECK-SD-NEXT:    strb w11, [x0, #4]
-+; CHECK-SD-NEXT:    ldrb w13, [x0, #5]
-+; CHECK-SD-NEXT:    mov v0.b[3], w11
-+; CHECK-SD-NEXT:    ldrb w11, [x1, #11]
- ; CHECK-SD-NEXT:    udiv w13, w13, w14
--; CHECK-SD-NEXT:    ldrb w14, [x0, #7]
--; CHECK-SD-NEXT:    strb w12, [x0, #5]
-+; CHECK-SD-NEXT:    ldrb w14, [x0, #6]
-+; CHECK-SD-NEXT:    mov v0.b[4], w12
-+; CHECK-SD-NEXT:    ldrb w12, [x1, #12]
- ; CHECK-SD-NEXT:    udiv w14, w14, w15
--; CHECK-SD-NEXT:    ldrb w15, [x0, #9]
--; CHECK-SD-NEXT:    strb w13, [x0, #6]
-+; CHECK-SD-NEXT:    ldrb w15, [x0, #7]
-+; CHECK-SD-NEXT:    mov v0.b[5], w13
-+; CHECK-SD-NEXT:    ldrb w13, [x1, #13]
- ; CHECK-SD-NEXT:    udiv w15, w15, w16
--; CHECK-SD-NEXT:    ldrb w16, [x0, #10]
--; CHECK-SD-NEXT:    strb w14, [x0, #7]
-+; CHECK-SD-NEXT:    ldrb w16, [x0, #8]
-+; CHECK-SD-NEXT:    mov v0.b[6], w14
- ; CHECK-SD-NEXT:    udiv w16, w16, w17
--; CHECK-SD-NEXT:    ldrb w17, [x0, #11]
--; CHECK-SD-NEXT:    strb w15, [x0, #9]
--; CHECK-SD-NEXT:    udiv w17, w17, w18
--; CHECK-SD-NEXT:    ldrb w18, [x0, #12]
--; CHECK-SD-NEXT:    strb w16, [x0, #10]
--; CHECK-SD-NEXT:    ldrb w16, [x0]
--; CHECK-SD-NEXT:    udiv w18, w18, w2
--; CHECK-SD-NEXT:    ldrb w2, [x0, #13]
--; CHECK-SD-NEXT:    strb w17, [x0, #11]
--; CHECK-SD-NEXT:    udiv w2, w2, w3
--; CHECK-SD-NEXT:    ldrb w3, [x0, #14]
--; CHECK-SD-NEXT:    strb w18, [x0, #12]
--; CHECK-SD-NEXT:    udiv w3, w3, w4
--; CHECK-SD-NEXT:    ldrb w4, [x0, #15]
--; CHECK-SD-NEXT:    strb w2, [x0, #13]
--; CHECK-SD-NEXT:    udiv w4, w4, w5
--; CHECK-SD-NEXT:    ldrb w5, [x0, #8]
--; CHECK-SD-NEXT:    strb w3, [x0, #14]
--; CHECK-SD-NEXT:    udiv w5, w5, w6
--; CHECK-SD-NEXT:    strb w4, [x0, #15]
--; CHECK-SD-NEXT:    udiv w15, w16, w1
--; CHECK-SD-NEXT:    strb w5, [x0, #8]
--; CHECK-SD-NEXT:    strb w15, [x0]
-+; CHECK-SD-NEXT:    ldrb w17, [x0, #9]
-+; CHECK-SD-NEXT:    mov v0.b[7], w15
-+; CHECK-SD-NEXT:    udiv w8, w17, w18
-+; CHECK-SD-NEXT:    mov v0.b[8], w16
-+; CHECK-SD-NEXT:    udiv w9, w9, w10
-+; CHECK-SD-NEXT:    ldrb w10, [x0, #11]
-+; CHECK-SD-NEXT:    mov v0.b[9], w8
-+; CHECK-SD-NEXT:    udiv w10, w10, w11
-+; CHECK-SD-NEXT:    ldrb w11, [x0, #12]
-+; CHECK-SD-NEXT:    mov v0.b[10], w9
-+; CHECK-SD-NEXT:    ldrb w9, [x0, #14]
-+; CHECK-SD-NEXT:    udiv w11, w11, w12
-+; CHECK-SD-NEXT:    ldrb w12, [x0, #13]
-+; CHECK-SD-NEXT:    mov v0.b[11], w10
-+; CHECK-SD-NEXT:    ldrb w10, [x0, #15]
-+; CHECK-SD-NEXT:    udiv w8, w12, w13
-+; CHECK-SD-NEXT:    ldrb w12, [x1, #14]
-+; CHECK-SD-NEXT:    mov v0.b[12], w11
-+; CHECK-SD-NEXT:    ldrb w11, [x1, #15]
-+; CHECK-SD-NEXT:    udiv w9, w9, w12
-+; CHECK-SD-NEXT:    mov v0.b[13], w8
-+; CHECK-SD-NEXT:    udiv w8, w10, w11
-+; CHECK-SD-NEXT:    mov v0.b[14], w9
-+; CHECK-SD-NEXT:    mov v0.b[15], w8
-+; CHECK-SD-NEXT:    str q0, [x0]
- ; CHECK-SD-NEXT:    ret
- ;
- ; CHECK-GI-LABEL: div_v16i8:
-@@ -151,38 +152,39 @@
- define void @div_v8i16(ptr %p, ptr %q) {
- ; CHECK-SD-LABEL: div_v8i16:
- ; CHECK-SD:       // %bb.0:
--; CHECK-SD-NEXT:    ldrh w8, [x0]
--; CHECK-SD-NEXT:    ldrh w9, [x1]
--; CHECK-SD-NEXT:    ldrh w10, [x1, #4]
--; CHECK-SD-NEXT:    ldrh w11, [x1, #6]
--; CHECK-SD-NEXT:    ldrh w12, [x1, #8]
--; CHECK-SD-NEXT:    ldrh w13, [x1, #10]
-+; CHECK-SD-NEXT:    ldrh w8, [x0, #2]
-+; CHECK-SD-NEXT:    ldrh w9, [x1, #2]
-+; CHECK-SD-NEXT:    ldrh w10, [x1]
-+; CHECK-SD-NEXT:    ldrh w11, [x1, #4]
-+; CHECK-SD-NEXT:    ldrh w12, [x1, #6]
-+; CHECK-SD-NEXT:    ldrh w13, [x1, #8]
- ; CHECK-SD-NEXT:    udiv w8, w8, w9
--; CHECK-SD-NEXT:    ldrh w9, [x0, #4]
--; CHECK-SD-NEXT:    ldrh w14, [x1, #12]
--; CHECK-SD-NEXT:    ldrh w15, [x1, #14]
--; CHECK-SD-NEXT:    ldrh w16, [x1, #2]
-+; CHECK-SD-NEXT:    ldrh w9, [x0]
-+; CHECK-SD-NEXT:    ldrh w14, [x1, #10]
- ; CHECK-SD-NEXT:    udiv w9, w9, w10
--; CHECK-SD-NEXT:    ldrh w10, [x0, #6]
--; CHECK-SD-NEXT:    strh w8, [x0]
-+; CHECK-SD-NEXT:    ldrh w10, [x0, #4]
- ; CHECK-SD-NEXT:    udiv w10, w10, w11
--; CHECK-SD-NEXT:    ldrh w11, [x0, #8]
--; CHECK-SD-NEXT:    strh w9, [x0, #4]
-+; CHECK-SD-NEXT:    fmov s0, w9
-+; CHECK-SD-NEXT:    ldrh w11, [x0, #6]
-+; CHECK-SD-NEXT:    ldrh w9, [x0, #12]
-+; CHECK-SD-NEXT:    mov v0.h[1], w8
- ; CHECK-SD-NEXT:    udiv w11, w11, w12
--; CHECK-SD-NEXT:    ldrh w12, [x0, #10]
--; CHECK-SD-NEXT:    strh w10, [x0, #6]
-+; CHECK-SD-NEXT:    ldrh w12, [x0, #8]
-+; CHECK-SD-NEXT:    mov v0.h[2], w10
-+; CHECK-SD-NEXT:    ldrh w10, [x1, #12]
- ; CHECK-SD-NEXT:    udiv w12, w12, w13
--; CHECK-SD-NEXT:    ldrh w13, [x0, #12]
--; CHECK-SD-NEXT:    strh w11, [x0, #8]
--; CHECK-SD-NEXT:    udiv w13, w13, w14
--; CHECK-SD-NEXT:    ldrh w14, [x0, #14]
--; CHECK-SD-NEXT:    strh w12, [x0, #10]
--; CHECK-SD-NEXT:    udiv w14, w14, w15
--; CHECK-SD-NEXT:    ldrh w15, [x0, #2]
--; CHECK-SD-NEXT:    strh w13, [x0, #12]
--; CHECK-SD-NEXT:    udiv w15, w15, w16
--; CHECK-SD-NEXT:    strh w14, [x0, #14]
--; CHECK-SD-NEXT:    strh w15, [x0, #2]
-+; CHECK-SD-NEXT:    ldrh w13, [x0, #10]
-+; CHECK-SD-NEXT:    mov v0.h[3], w11
-+; CHECK-SD-NEXT:    ldrh w11, [x1, #14]
-+; CHECK-SD-NEXT:    udiv w8, w13, w14
-+; CHECK-SD-NEXT:    mov v0.h[4], w12
-+; CHECK-SD-NEXT:    udiv w9, w9, w10
-+; CHECK-SD-NEXT:    ldrh w10, [x0, #14]
-+; CHECK-SD-NEXT:    mov v0.h[5], w8
-+; CHECK-SD-NEXT:    udiv w8, w10, w11
-+; CHECK-SD-NEXT:    mov v0.h[6], w9
-+; CHECK-SD-NEXT:    mov v0.h[7], w8
-+; CHECK-SD-NEXT:    str q0, [x0]
- ; CHECK-SD-NEXT:    ret
- ;
- ; CHECK-GI-LABEL: div_v8i16:
-@@ -233,16 +235,20 @@
- define void @div_v4i32(ptr %p, ptr %q) {
- ; CHECK-SD-LABEL: div_v4i32:
- ; CHECK-SD:       // %bb.0:
--; CHECK-SD-NEXT:    ldp w8, w11, [x1]
--; CHECK-SD-NEXT:    ldp w9, w10, [x0]
--; CHECK-SD-NEXT:    ldp w12, w13, [x1, #8]
--; CHECK-SD-NEXT:    udiv w8, w9, w8
--; CHECK-SD-NEXT:    ldp w9, w14, [x0, #8]
--; CHECK-SD-NEXT:    udiv w9, w9, w12
--; CHECK-SD-NEXT:    udiv w12, w14, w13
-+; CHECK-SD-NEXT:    ldp w10, w9, [x1]
-+; CHECK-SD-NEXT:    ldr w8, [x0, #4]
-+; CHECK-SD-NEXT:    ldp w11, w12, [x1, #8]
-+; CHECK-SD-NEXT:    udiv w8, w8, w9
-+; CHECK-SD-NEXT:    ldr w9, [x0]
-+; CHECK-SD-NEXT:    udiv w9, w9, w10
-+; CHECK-SD-NEXT:    ldp w10, w13, [x0, #8]
- ; CHECK-SD-NEXT:    udiv w10, w10, w11
--; CHECK-SD-NEXT:    stp w9, w12, [x0, #8]
--; CHECK-SD-NEXT:    stp w8, w10, [x0]
-+; CHECK-SD-NEXT:    fmov s0, w9
-+; CHECK-SD-NEXT:    mov v0.s[1], w8
-+; CHECK-SD-NEXT:    udiv w8, w13, w12
-+; CHECK-SD-NEXT:    mov v0.s[2], w10
-+; CHECK-SD-NEXT:    mov v0.s[3], w8
-+; CHECK-SD-NEXT:    str q0, [x0]
- ; CHECK-SD-NEXT:    ret
- ;
- ; CHECK-GI-LABEL: div_v4i32:
-@@ -281,7 +287,9 @@
- ; CHECK-SD-NEXT:    ldp x9, x10, [x1]
- ; CHECK-SD-NEXT:    udiv x8, x8, x9
- ; CHECK-SD-NEXT:    udiv x9, x11, x10
--; CHECK-SD-NEXT:    stp x8, x9, [x0]
-+; CHECK-SD-NEXT:    fmov d0, x8
-+; CHECK-SD-NEXT:    mov v0.d[1], x9
-+; CHECK-SD-NEXT:    str q0, [x0]
- ; CHECK-SD-NEXT:    ret
- ;
- ; CHECK-GI-LABEL: div_v2i64:
-@@ -696,17 +704,20 @@
- define ptr @div_v4i32_preinc(ptr %p, ptr %q) {
- ; CHECK-SD-LABEL: div_v4i32_preinc:
- ; CHECK-SD:       // %bb.0:
--; CHECK-SD-NEXT:    ldp w8, w11, [x0, #8]
--; CHECK-SD-NEXT:    ldp w9, w10, [x1, #8]
-+; CHECK-SD-NEXT:    ldp w10, w9, [x1]
-+; CHECK-SD-NEXT:    ldr w8, [x0, #4]
-+; CHECK-SD-NEXT:    ldp w11, w12, [x1, #8]
- ; CHECK-SD-NEXT:    udiv w8, w8, w9
--; CHECK-SD-NEXT:    udiv w9, w11, w10
--; CHECK-SD-NEXT:    ldp w10, w13, [x1]
--; CHECK-SD-NEXT:    ldp w11, w12, [x0]
--; CHECK-SD-NEXT:    udiv w10, w11, w10
--; CHECK-SD-NEXT:    udiv w11, w12, w13
--; CHECK-SD-NEXT:    str w10, [x0, #16]!
--; CHECK-SD-NEXT:    stp w8, w9, [x0, #8]
--; CHECK-SD-NEXT:    str w11, [x0, #4]
-+; CHECK-SD-NEXT:    ldr w9, [x0]
-+; CHECK-SD-NEXT:    udiv w9, w9, w10
-+; CHECK-SD-NEXT:    ldp w10, w13, [x0, #8]
-+; CHECK-SD-NEXT:    udiv w10, w10, w11
-+; CHECK-SD-NEXT:    fmov s0, w9
-+; CHECK-SD-NEXT:    mov v0.s[1], w8
-+; CHECK-SD-NEXT:    udiv w8, w13, w12
-+; CHECK-SD-NEXT:    mov v0.s[2], w10
-+; CHECK-SD-NEXT:    mov v0.s[3], w8
-+; CHECK-SD-NEXT:    str q0, [x0, #16]!
- ; CHECK-SD-NEXT:    ret
- ;
- ; CHECK-GI-LABEL: div_v4i32_preinc:
-@@ -742,17 +753,20 @@
- define ptr @div_v4i32_predec(ptr %p, ptr %q) {
- ; CHECK-SD-LABEL: div_v4i32_predec:
- ; CHECK-SD:       // %bb.0:
--; CHECK-SD-NEXT:    ldp w8, w11, [x0, #8]
--; CHECK-SD-NEXT:    ldp w9, w10, [x1, #8]
-+; CHECK-SD-NEXT:    ldp w10, w9, [x1]
-+; CHECK-SD-NEXT:    ldr w8, [x0, #4]
-+; CHECK-SD-NEXT:    ldp w11, w12, [x1, #8]
- ; CHECK-SD-NEXT:    udiv w8, w8, w9
--; CHECK-SD-NEXT:    udiv w9, w11, w10
--; CHECK-SD-NEXT:    ldp w10, w13, [x1]
--; CHECK-SD-NEXT:    ldp w11, w12, [x0]
--; CHECK-SD-NEXT:    udiv w10, w11, w10
--; CHECK-SD-NEXT:    udiv w11, w12, w13
--; CHECK-SD-NEXT:    str w10, [x0, #-16]!
--; CHECK-SD-NEXT:    stp w8, w9, [x0, #8]
--; CHECK-SD-NEXT:    str w11, [x0, #4]
-+; CHECK-SD-NEXT:    ldr w9, [x0]
-+; CHECK-SD-NEXT:    udiv w9, w9, w10
-+; CHECK-SD-NEXT:    ldp w10, w13, [x0, #8]
-+; CHECK-SD-NEXT:    udiv w10, w10, w11
-+; CHECK-SD-NEXT:    fmov s0, w9
-+; CHECK-SD-NEXT:    mov v0.s[1], w8
-+; CHECK-SD-NEXT:    udiv w8, w13, w12
-+; CHECK-SD-NEXT:    mov v0.s[2], w10
-+; CHECK-SD-NEXT:    mov v0.s[3], w8
-+; CHECK-SD-NEXT:    str q0, [x0, #-16]!
- ; CHECK-SD-NEXT:    ret
- ;
- ; CHECK-GI-LABEL: div_v4i32_predec:
-@@ -788,18 +802,20 @@
- define ptr @div_v4i32_postinc(ptr %p, ptr %q) {
- ; CHECK-SD-LABEL: div_v4i32_postinc:
- ; CHECK-SD:       // %bb.0:
--; CHECK-SD-NEXT:    ldp w10, w14, [x1]
--; CHECK-SD-NEXT:    ldr w9, [x0]
--; CHECK-SD-NEXT:    mov x8, x0
-+; CHECK-SD-NEXT:    ldp w10, w9, [x1]
-+; CHECK-SD-NEXT:    ldr w8, [x0, #4]
- ; CHECK-SD-NEXT:    ldp w11, w12, [x1, #8]
-+; CHECK-SD-NEXT:    udiv w8, w8, w9
-+; CHECK-SD-NEXT:    ldr w9, [x0]
- ; CHECK-SD-NEXT:    udiv w9, w9, w10
- ; CHECK-SD-NEXT:    ldp w10, w13, [x0, #8]
- ; CHECK-SD-NEXT:    udiv w10, w10, w11
--; CHECK-SD-NEXT:    ldr w11, [x0, #4]
--; CHECK-SD-NEXT:    udiv w11, w11, w14
--; CHECK-SD-NEXT:    udiv w12, w13, w12
--; CHECK-SD-NEXT:    stp w9, w11, [x0], #16
--; CHECK-SD-NEXT:    stp w10, w12, [x8, #8]
-+; CHECK-SD-NEXT:    fmov s0, w9
-+; CHECK-SD-NEXT:    mov v0.s[1], w8
-+; CHECK-SD-NEXT:    udiv w8, w13, w12
-+; CHECK-SD-NEXT:    mov v0.s[2], w10
-+; CHECK-SD-NEXT:    mov v0.s[3], w8
-+; CHECK-SD-NEXT:    str q0, [x0], #16
- ; CHECK-SD-NEXT:    ret
- ;
- ; CHECK-GI-LABEL: div_v4i32_postinc:
-@@ -835,20 +851,20 @@
- define ptr @div_v4i32_postdec(ptr %p, ptr %q) {
- ; CHECK-SD-LABEL: div_v4i32_postdec:
- ; CHECK-SD:       // %bb.0:
--; CHECK-SD-NEXT:    ldp w10, w14, [x1]
--; CHECK-SD-NEXT:    ldr w9, [x0]
--; CHECK-SD-NEXT:    mov x8, x0
-+; CHECK-SD-NEXT:    ldp w10, w9, [x1]
-+; CHECK-SD-NEXT:    ldr w8, [x0, #4]
- ; CHECK-SD-NEXT:    ldp w11, w12, [x1, #8]
-+; CHECK-SD-NEXT:    udiv w8, w8, w9
-+; CHECK-SD-NEXT:    ldr w9, [x0]
- ; CHECK-SD-NEXT:    udiv w9, w9, w10
- ; CHECK-SD-NEXT:    ldp w10, w13, [x0, #8]
- ; CHECK-SD-NEXT:    udiv w10, w10, w11
--; CHECK-SD-NEXT:    ldr w11, [x0, #4]
--; CHECK-SD-NEXT:    udiv w11, w11, w14
--; CHECK-SD-NEXT:    str w10, [x0, #8]
--; CHECK-SD-NEXT:    sub x0, x0, #16
--; CHECK-SD-NEXT:    udiv w12, w13, w12
--; CHECK-SD-NEXT:    stp w9, w11, [x8]
--; CHECK-SD-NEXT:    str w12, [x8, #12]
-+; CHECK-SD-NEXT:    fmov s0, w9
-+; CHECK-SD-NEXT:    mov v0.s[1], w8
-+; CHECK-SD-NEXT:    udiv w8, w13, w12
-+; CHECK-SD-NEXT:    mov v0.s[2], w10
-+; CHECK-SD-NEXT:    mov v0.s[3], w8
-+; CHECK-SD-NEXT:    str q0, [x0], #-16
- ; CHECK-SD-NEXT:    ret
- ;
- ; CHECK-GI-LABEL: div_v4i32_postdec:
-diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AArch64/sve-fixed-length-functions.ll b/llvm/test/CodeGen/AArch64/sve-fixed-length-functions.ll
---- a/llvm/test/CodeGen/AArch64/sve-fixed-length-functions.ll
-+++ b/llvm/test/CodeGen/AArch64/sve-fixed-length-functions.ll
-@@ -109,24 +109,24 @@
- define <9 x i16> @test_v9i16(<9 x i16> %unused, <9 x i16> %a) #0 {
- ; CHECK-LABEL: test_v9i16:
- ; CHECK:       // %bb.0:
--; CHECK-NEXT:    ldrh w9, [sp, #64]
--; CHECK-NEXT:    ldrh w10, [sp, #56]
--; CHECK-NEXT:    ldrh w11, [sp, #48]
--; CHECK-NEXT:    strh w9, [x8, #14]
--; CHECK-NEXT:    ldrh w9, [sp, #40]
--; CHECK-NEXT:    strh w10, [x8, #12]
--; CHECK-NEXT:    ldrh w10, [sp, #32]
--; CHECK-NEXT:    strh w11, [x8, #10]
--; CHECK-NEXT:    ldrh w11, [sp, #24]
--; CHECK-NEXT:    strh w9, [x8, #8]
--; CHECK-NEXT:    ldrh w9, [sp, #16]
--; CHECK-NEXT:    strh w10, [x8, #6]
--; CHECK-NEXT:    ldrh w10, [sp, #8]
--; CHECK-NEXT:    strh w11, [x8, #4]
--; CHECK-NEXT:    ldrh w11, [sp, #72]
--; CHECK-NEXT:    strh w9, [x8, #2]
--; CHECK-NEXT:    strh w10, [x8]
--; CHECK-NEXT:    strh w11, [x8, #16]
-+; CHECK-NEXT:    ldr h0, [sp, #8]
-+; CHECK-NEXT:    add x9, sp, #16
-+; CHECK-NEXT:    ld1 { v0.h }[1], [x9]
-+; CHECK-NEXT:    add x9, sp, #24
-+; CHECK-NEXT:    ld1 { v0.h }[2], [x9]
-+; CHECK-NEXT:    add x9, sp, #32
-+; CHECK-NEXT:    ld1 { v0.h }[3], [x9]
-+; CHECK-NEXT:    add x9, sp, #40
-+; CHECK-NEXT:    ld1 { v0.h }[4], [x9]
-+; CHECK-NEXT:    add x9, sp, #48
-+; CHECK-NEXT:    ld1 { v0.h }[5], [x9]
-+; CHECK-NEXT:    add x9, sp, #56
-+; CHECK-NEXT:    ld1 { v0.h }[6], [x9]
-+; CHECK-NEXT:    add x9, sp, #64
-+; CHECK-NEXT:    ld1 { v0.h }[7], [x9]
-+; CHECK-NEXT:    ldrh w9, [sp, #72]
-+; CHECK-NEXT:    strh w9, [x8, #16]
-+; CHECK-NEXT:    str q0, [x8]
- ; CHECK-NEXT:    ret
-   ret <9 x i16> %a
+ 
+ size_t mlir::moveLoopInvariantCode(LoopLikeOpInterface loopLike) {
+-  size_t numMoved = moveLoopInvariantCode(
++  return moveLoopInvariantCode(
+       loopLike.getLoopRegions(),
+       [&](Value value, Region *) {
+         return loopLike.isDefinedOutsideOfLoop(value);
+       },
+       [&](Operation *op, Region *) { return isPure(op); },
+       [&](Operation *op, Region *) { loopLike.moveOutOfLoop(op); });
+-  return numMoved + moveLoopInvariantCodeFromNestedRegions(loopLike);
+-}
+-
+-/// Hoists pure loop-invariant ops out of the control-flow regions nested in
+-/// `region`, which is part of the body of `loopLike`. Ops directly in `region`
+-/// are hoisted only if `isNested` is set, i.e., if `region` is not a region of
+-/// the loop itself. Returns the number of ops moved.
+-static size_t hoistFromNestedRegions(Region &region,
+-                                     LoopLikeOpInterface loopLike,
+-                                     bool isNested) {
+-  if (region.empty())
+-    return 0;
+-  size_t numMoved = 0;
+-  auto definedOutside = [&](Value value) {
+-    return loopLike.isDefinedOutsideOfLoop(value);
+-  };
+-  // Unreachable blocks are skipped: dominance is not verified there. Reachable
+-  // blocks are visited in an order in which definitions precede their uses.
+-  for (Block *block : llvm::depth_first(&region.front())) {
+-    for (Operation &op : llvm::make_early_inc_range(*block)) {
+-      if (isNested && isPure(&op) && canBeHoisted(&op, definedOutside)) {
+-        LDBG() << "Moving loop-invariant op: "
+-               << OpWithFlags(&op, OpPrintingFlags().skipRegions());
+-        loopLike.moveOutOfLoop(&op);
+-        ++numMoved;
+-        continue;
+-      }
+-      // Descend into control-flow ops only: ops in other regions may depend on
+-      // the enclosing op, and nested loops are processed on their own.
+-      if (!isa<RegionBranchOpInterface>(op) || isa<LoopLikeOpInterface>(op))
+-        continue;
+-      for (Region &nested : op.getRegions())
+-        numMoved += hoistFromNestedRegions(nested, loopLike, /*isNested=*/true);
+-    }
+-  }
+-  return numMoved;
+-}
+-
+-size_t
+-mlir::moveLoopInvariantCodeFromNestedRegions(LoopLikeOpInterface loopLike) {
+-  size_t numMoved = 0;
+-  for (Region *region : loopLike.getLoopRegions())
+-    numMoved += hoistFromNestedRegions(*region, loopLike, /*isNested=*/false);
+-  return numMoved;
  }
-diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AArch64/vec_umulo.ll b/llvm/test/CodeGen/AArch64/vec_umulo.ll
---- a/llvm/test/CodeGen/AArch64/vec_umulo.ll
-+++ b/llvm/test/CodeGen/AArch64/vec_umulo.ll
-@@ -231,16 +231,18 @@
- ; CHECK-NEXT:    fmov x12, d0
- ; CHECK-NEXT:    umulh x10, x9, x8
- ; CHECK-NEXT:    umulh x13, x12, x11
--; CHECK-NEXT:    mul x8, x9, x8
-+; CHECK-NEXT:    mul x11, x12, x11
- ; CHECK-NEXT:    cmp xzr, x10
- ; CHECK-NEXT:    csetm x10, ne
--; CHECK-NEXT:    mul x9, x12, x11
-+; CHECK-NEXT:    mul x8, x9, x8
- ; CHECK-NEXT:    cmp xzr, x13
- ; CHECK-NEXT:    csetm x13, ne
- ; CHECK-NEXT:    fmov d0, x13
--; CHECK-NEXT:    stp x9, x8, [x0]
-+; CHECK-NEXT:    fmov d1, x11
- ; CHECK-NEXT:    mov v0.d[1], x10
-+; CHECK-NEXT:    mov v1.d[1], x8
- ; CHECK-NEXT:    xtn v0.2s, v0.2d
-+; CHECK-NEXT:    str q1, [x0]
- ; CHECK-NEXT:    ret
-   %t = call {<2 x i64>, <2 x i1>} @llvm.umul.with.overflow.v2i64(<2 x i64> %a0, <2 x i64> %a1)
-   %val = extractvalue {<2 x i64>, <2 x i1>} %t, 0
-diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AArch64/vector-interleave-store.ll b/llvm/test/CodeGen/AArch64/vector-interleave-store.ll
---- a/llvm/test/CodeGen/AArch64/vector-interleave-store.ll
-+++ b/llvm/test/CodeGen/AArch64/vector-interleave-store.ll
-@@ -244,33 +244,35 @@
- define void @wide_vector_interleave_st3_i32_dreg(ptr %output, <6 x i32> %v0, <6 x i32> %v1, <6 x i32> %v2) {
- ; CHECK-LABEL: wide_vector_interleave_st3_i32_dreg:
- ; CHECK:       // %bb.0:
--; CHECK-NEXT:    ldr w8, [sp, #40]
--; CHECK-NEXT:    ldr s0, [sp, #32]
-+; CHECK-NEXT:    fmov s1, w5
-+; CHECK-NEXT:    fmov s3, w1
-+; CHECK-NEXT:    ldr s0, [sp, #56]
-+; CHECK-NEXT:    add x8, sp, #24
-+; CHECK-NEXT:    ldr s2, [sp]
-+; CHECK-NEXT:    add x9, sp, #16
-+; CHECK-NEXT:    mov v0.s[1], w4
-+; CHECK-NEXT:    ldr s4, [sp, #32]
-+; CHECK-NEXT:    ld1 { v1.s }[1], [x8]
-+; CHECK-NEXT:    add x8, sp, #48
-+; CHECK-NEXT:    mov v3.s[1], w7
-+; CHECK-NEXT:    ld1 { v2.s }[1], [x8]
-+; CHECK-NEXT:    add x8, sp, #72
-+; CHECK-NEXT:    ld1 { v1.s }[2], [x8]
-+; CHECK-NEXT:    add x8, sp, #40
-+; CHECK-NEXT:    ld1 { v0.s }[2], [x9]
-+; CHECK-NEXT:    mov v2.s[2], w3
-+; CHECK-NEXT:    ld1 { v3.s }[2], [x8]
-+; CHECK-NEXT:    add x8, sp, #64
- ; CHECK-NEXT:    add x9, sp, #80
--; CHECK-NEXT:    ldr w10, [sp, #24]
--; CHECK-NEXT:    ldr w11, [sp, #64]
--; CHECK-NEXT:    stp w1, w7, [x0]
--; CHECK-NEXT:    stp w8, w2, [x0, #8]
--; CHECK-NEXT:    ldr w8, [sp, #48]
--; CHECK-NEXT:    ld1 { v0.s }[1], [x9]
--; CHECK-NEXT:    str w10, [x0, #52]
--; CHECK-NEXT:    mov x10, x0
--; CHECK-NEXT:    ldr w9, [sp, #8]
--; CHECK-NEXT:    str w8, [x0, #20]
--; CHECK-NEXT:    ldr w8, [sp]
--; CHECK-NEXT:    str w4, [x0, #36]
--; CHECK-NEXT:    str w8, [x10, #16]!
--; CHECK-NEXT:    ldr w8, [sp, #56]
--; CHECK-NEXT:    str w9, [x10, #12]
--; CHECK-NEXT:    mov x9, x0
--; CHECK-NEXT:    str w3, [x10, #8]
--; CHECK-NEXT:    ldr w10, [sp, #16]
--; CHECK-NEXT:    str w8, [x9, #32]!
--; CHECK-NEXT:    ldr w8, [sp, #72]
--; CHECK-NEXT:    str d0, [x0, #64]
--; CHECK-NEXT:    stp w10, w11, [x9, #8]
--; CHECK-NEXT:    str w5, [x0, #48]!
--; CHECK-NEXT:    stp w8, w6, [x0, #8]
-+; CHECK-NEXT:    mov v1.s[3], w6
-+; CHECK-NEXT:    ld1 { v0.s }[3], [x8]
-+; CHECK-NEXT:    add x8, sp, #8
-+; CHECK-NEXT:    mov v3.s[3], w2
-+; CHECK-NEXT:    ld1 { v4.s }[1], [x9]
-+; CHECK-NEXT:    ld1 { v2.s }[3], [x8]
-+; CHECK-NEXT:    str d4, [x0, #64]
-+; CHECK-NEXT:    stp q3, q2, [x0]
-+; CHECK-NEXT:    stp q0, q1, [x0, #32]
- ; CHECK-NEXT:    ret
-   %interleave = call <18 x i32> @llvm.vector.interleave3.v18i32(<6 x i32> %v0, <6 x i32> %v1, <6 x i32> %v2)
-   store <18 x i32> %interleave, ptr %output, align 4
-@@ -280,49 +282,51 @@
- define void @wide_vector_interleave_st4_i32_dreg(ptr %output, <6 x i32> %v0, <6 x i32> %v1, <6 x i32> %v2, <6 x i32> %v3) {
- ; CHECK-LABEL: wide_vector_interleave_st4_i32_dreg:
- ; CHECK:       // %bb.0:
--; CHECK-NEXT:    ldr w8, [sp, #88]
--; CHECK-NEXT:    ldr w9, [sp, #40]
--; CHECK-NEXT:    ldr w10, [sp, #16]
--; CHECK-NEXT:    str w7, [x0, #4]
--; CHECK-NEXT:    stp w9, w8, [x0, #8]
--; CHECK-NEXT:    ldr w8, [sp]
--; CHECK-NEXT:    ldr w9, [sp, #8]
--; CHECK-NEXT:    str w10, [x0, #52]
--; CHECK-NEXT:    ldr w10, [sp, #48]
--; CHECK-NEXT:    str w8, [x0, #20]
--; CHECK-NEXT:    ldr w8, [sp, #24]
--; CHECK-NEXT:    str w9, [x0, #36]
--; CHECK-NEXT:    ldr w9, [sp, #32]
--; CHECK-NEXT:    str w8, [x0, #68]
--; CHECK-NEXT:    ldr w8, [sp, #96]
--; CHECK-NEXT:    str w9, [x0, #84]
--; CHECK-NEXT:    mov x9, x0
--; CHECK-NEXT:    str w2, [x9, #16]!
--; CHECK-NEXT:    str w8, [x9, #12]
--; CHECK-NEXT:    ldr w8, [sp, #104]
--; CHECK-NEXT:    str w10, [x9, #8]
--; CHECK-NEXT:    mov x9, x0
--; CHECK-NEXT:    ldr w10, [sp, #56]
--; CHECK-NEXT:    str w3, [x9, #32]!
--; CHECK-NEXT:    str w8, [x9, #12]
--; CHECK-NEXT:    ldr w8, [sp, #112]
--; CHECK-NEXT:    str w10, [x9, #8]
--; CHECK-NEXT:    mov x9, x0
--; CHECK-NEXT:    ldr w10, [sp, #64]
--; CHECK-NEXT:    str w4, [x9, #48]!
--; CHECK-NEXT:    str w8, [x9, #12]
--; CHECK-NEXT:    ldr w8, [sp, #120]
--; CHECK-NEXT:    str w10, [x9, #8]
--; CHECK-NEXT:    mov x9, x0
--; CHECK-NEXT:    ldr w10, [sp, #72]
--; CHECK-NEXT:    str w5, [x9, #64]!
--; CHECK-NEXT:    str w8, [x9, #12]
--; CHECK-NEXT:    ldr w8, [sp, #128]
--; CHECK-NEXT:    str w10, [x9, #8]
--; CHECK-NEXT:    ldr w9, [sp, #80]
--; CHECK-NEXT:    str w1, [x0]
--; CHECK-NEXT:    str w6, [x0, #80]!
--; CHECK-NEXT:    stp w9, w8, [x0, #8]
-+; CHECK-NEXT:    fmov s5, w6
-+; CHECK-NEXT:    fmov s4, w5
-+; CHECK-NEXT:    add x9, sp, #32
-+; CHECK-NEXT:    fmov s1, w2
-+; CHECK-NEXT:    fmov s3, w4
-+; CHECK-NEXT:    mov x10, sp
-+; CHECK-NEXT:    fmov s2, w3
-+; CHECK-NEXT:    fmov s0, w1
-+; CHECK-NEXT:    add x11, sp, #24
-+; CHECK-NEXT:    ld1 { v5.s }[1], [x9]
-+; CHECK-NEXT:    add x9, sp, #16
-+; CHECK-NEXT:    ld1 { v4.s }[1], [x11]
-+; CHECK-NEXT:    ld1 { v1.s }[1], [x10]
-+; CHECK-NEXT:    add x10, sp, #8
-+; CHECK-NEXT:    ld1 { v3.s }[1], [x9]
-+; CHECK-NEXT:    mov v0.s[1], w7
-+; CHECK-NEXT:    ld1 { v2.s }[1], [x10]
-+; CHECK-NEXT:    add x10, sp, #72
-+; CHECK-NEXT:    add x9, sp, #80
-+; CHECK-NEXT:    add x11, sp, #64
-+; CHECK-NEXT:    ld1 { v4.s }[2], [x10]
-+; CHECK-NEXT:    add x10, sp, #56
-+; CHECK-NEXT:    add x8, sp, #40
-+; CHECK-NEXT:    ld1 { v5.s }[2], [x9]
-+; CHECK-NEXT:    add x9, sp, #48
-+; CHECK-NEXT:    ld1 { v3.s }[2], [x11]
-+; CHECK-NEXT:    ld1 { v2.s }[2], [x10]
-+; CHECK-NEXT:    ld1 { v1.s }[2], [x9]
-+; CHECK-NEXT:    ld1 { v0.s }[2], [x8]
-+; CHECK-NEXT:    add x9, sp, #112
-+; CHECK-NEXT:    add x8, sp, #104
-+; CHECK-NEXT:    add x11, sp, #128
-+; CHECK-NEXT:    add x10, sp, #120
-+; CHECK-NEXT:    ld1 { v3.s }[3], [x9]
-+; CHECK-NEXT:    add x9, sp, #96
-+; CHECK-NEXT:    ld1 { v2.s }[3], [x8]
-+; CHECK-NEXT:    add x8, sp, #88
-+; CHECK-NEXT:    ld1 { v5.s }[3], [x11]
-+; CHECK-NEXT:    ld1 { v4.s }[3], [x10]
-+; CHECK-NEXT:    ld1 { v1.s }[3], [x9]
-+; CHECK-NEXT:    ld1 { v0.s }[3], [x8]
-+; CHECK-NEXT:    stp q2, q3, [x0, #32]
-+; CHECK-NEXT:    str q5, [x0, #80]
-+; CHECK-NEXT:    str q4, [x0, #64]
-+; CHECK-NEXT:    stp q0, q1, [x0]
- ; CHECK-NEXT:    ret
-   %interleave = call <24 x i32> @llvm.vector.interleave4.v24i32(<6 x i32> %v0, <6 x i32> %v1, <6 x i32> %v2, <6 x i32> %v3)
-   store <24 x i32> %interleave, ptr %output, align 4
-diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AArch64/vector-llrint.ll b/llvm/test/CodeGen/AArch64/vector-llrint.ll
---- a/llvm/test/CodeGen/AArch64/vector-llrint.ll
-+++ b/llvm/test/CodeGen/AArch64/vector-llrint.ll
-@@ -279,146 +279,170 @@
- define <32 x i64> @llrint_v32i64_v32f16(<32 x half> %x) nounwind {
- ; CHECK-SD-LABEL: llrint_v32i64_v32f16:
- ; CHECK-SD:       // %bb.0:
--; CHECK-SD-NEXT:    mov h5, v0.h[1]
- ; CHECK-SD-NEXT:    mov d4, v1.d[1]
--; CHECK-SD-NEXT:    mov h6, v1.h[1]
--; CHECK-SD-NEXT:    mov h7, v0.h[3]
--; CHECK-SD-NEXT:    mov h16, v0.h[2]
--; CHECK-SD-NEXT:    fcvt s17, h0
--; CHECK-SD-NEXT:    mov h19, v1.h[3]
--; CHECK-SD-NEXT:    mov h20, v1.h[2]
--; CHECK-SD-NEXT:    fcvt s1, h1
--; CHECK-SD-NEXT:    mov d0, v0.d[1]
--; CHECK-SD-NEXT:    fcvt s5, h5
--; CHECK-SD-NEXT:    mov h18, v4.h[3]
--; CHECK-SD-NEXT:    fcvt s6, h6
--; CHECK-SD-NEXT:    fcvt s7, h7
-+; CHECK-SD-NEXT:    mov d5, v2.d[1]
-+; CHECK-SD-NEXT:    mov d6, v3.d[1]
-+; CHECK-SD-NEXT:    mov d7, v0.d[1]
-+; CHECK-SD-NEXT:    mov h19, v0.h[1]
-+; CHECK-SD-NEXT:    fcvt s21, h0
-+; CHECK-SD-NEXT:    mov h23, v1.h[2]
-+; CHECK-SD-NEXT:    fcvt s22, h1
-+; CHECK-SD-NEXT:    fcvt s26, h2
-+; CHECK-SD-NEXT:    mov h27, v2.h[1]
-+; CHECK-SD-NEXT:    mov h28, v2.h[2]
-+; CHECK-SD-NEXT:    mov h16, v4.h[2]
-+; CHECK-SD-NEXT:    fcvt s17, h5
-+; CHECK-SD-NEXT:    mov h18, v5.h[2]
-+; CHECK-SD-NEXT:    mov h20, v6.h[2]
-+; CHECK-SD-NEXT:    fcvt s24, h7
-+; CHECK-SD-NEXT:    fcvt s25, h6
-+; CHECK-SD-NEXT:    fcvt s19, h19
-+; CHECK-SD-NEXT:    frintx s22, s22
- ; CHECK-SD-NEXT:    fcvt s16, h16
- ; CHECK-SD-NEXT:    frintx s17, s17
--; CHECK-SD-NEXT:    frintx s1, s1
--; CHECK-SD-NEXT:    frintx s5, s5
- ; CHECK-SD-NEXT:    fcvt s18, h18
--; CHECK-SD-NEXT:    frintx s6, s6
--; CHECK-SD-NEXT:    frintx s7, s7
-+; CHECK-SD-NEXT:    fcvt s20, h20
- ; CHECK-SD-NEXT:    frintx s16, s16
--; CHECK-SD-NEXT:    fcvtzs x10, s17
--; CHECK-SD-NEXT:    fcvt s17, h19
--; CHECK-SD-NEXT:    fcvtzs x9, s5
--; CHECK-SD-NEXT:    mov h5, v2.h[1]
--; CHECK-SD-NEXT:    fcvtzs x11, s6
--; CHECK-SD-NEXT:    frintx s6, s18
--; CHECK-SD-NEXT:    fcvt s18, h20
--; CHECK-SD-NEXT:    fcvtzs x12, s7
--; CHECK-SD-NEXT:    mov h7, v2.h[3]
--; CHECK-SD-NEXT:    fcvtzs x13, s16
--; CHECK-SD-NEXT:    mov h16, v2.h[2]
--; CHECK-SD-NEXT:    frintx s17, s17
--; CHECK-SD-NEXT:    stp x10, x9, [x8]
--; CHECK-SD-NEXT:    fcvt s5, h5
--; CHECK-SD-NEXT:    fcvtzs x10, s1
--; CHECK-SD-NEXT:    fcvtzs x9, s6
--; CHECK-SD-NEXT:    fcvt s6, h2
--; CHECK-SD-NEXT:    frintx s18, s18
--; CHECK-SD-NEXT:    stp x13, x12, [x8, #16]
--; CHECK-SD-NEXT:    mov h1, v3.h[1]
--; CHECK-SD-NEXT:    fcvt s7, h7
--; CHECK-SD-NEXT:    fcvt s16, h16
- ; CHECK-SD-NEXT:    fcvtzs x12, s17
--; CHECK-SD-NEXT:    mov h17, v3.h[3]
--; CHECK-SD-NEXT:    stp x10, x11, [x8, #64]
--; CHECK-SD-NEXT:    frintx s5, s5
--; CHECK-SD-NEXT:    mov d2, v2.d[1]
--; CHECK-SD-NEXT:    frintx s6, s6
-+; CHECK-SD-NEXT:    frintx s17, s18
-+; CHECK-SD-NEXT:    frintx s18, s21
-+; CHECK-SD-NEXT:    fcvt s21, h23
-+; CHECK-SD-NEXT:    frintx s23, s24
-+; CHECK-SD-NEXT:    frintx s24, s25
-+; CHECK-SD-NEXT:    frintx s25, s19
-+; CHECK-SD-NEXT:    mov h19, v7.h[1]
-+; CHECK-SD-NEXT:    fcvtzs x13, s16
-+; CHECK-SD-NEXT:    frintx s16, s20
-+; CHECK-SD-NEXT:    frintx s20, s26
-+; CHECK-SD-NEXT:    fcvtzs x9, s23
-+; CHECK-SD-NEXT:    mov h23, v3.h[2]
-+; CHECK-SD-NEXT:    fcvt s26, h27
-+; CHECK-SD-NEXT:    fcvtzs x15, s24
-+; CHECK-SD-NEXT:    fcvtzs x10, s25
-+; CHECK-SD-NEXT:    fcvt s24, h28
-+; CHECK-SD-NEXT:    mov h25, v3.h[3]
-+; CHECK-SD-NEXT:    fcvtzs x14, s17
-+; CHECK-SD-NEXT:    frintx s21, s21
-+; CHECK-SD-NEXT:    fmov d17, x12
-+; CHECK-SD-NEXT:    fcvtzs x12, s16
-+; CHECK-SD-NEXT:    fmov d16, x13
-+; CHECK-SD-NEXT:    fcvtzs x13, s22
-+; CHECK-SD-NEXT:    fcvt s22, h3
-+; CHECK-SD-NEXT:    mov h3, v3.h[1]
-+; CHECK-SD-NEXT:    mov h27, v0.h[2]
-+; CHECK-SD-NEXT:    mov h28, v2.h[3]
-+; CHECK-SD-NEXT:    fcvt s23, h23
-+; CHECK-SD-NEXT:    frintx s26, s26
-+; CHECK-SD-NEXT:    fcvtzs x16, s20
-+; CHECK-SD-NEXT:    frintx s20, s24
-+; CHECK-SD-NEXT:    fcvt s24, h25
- ; CHECK-SD-NEXT:    fcvtzs x11, s18
--; CHECK-SD-NEXT:    mov h18, v3.h[2]
-+; CHECK-SD-NEXT:    fmov d18, x14
-+; CHECK-SD-NEXT:    fcvtzs x14, s21
-+; CHECK-SD-NEXT:    frintx s22, s22
-+; CHECK-SD-NEXT:    fcvt s3, h3
-+; CHECK-SD-NEXT:    fcvt s25, h27
-+; CHECK-SD-NEXT:    fcvt s27, h28
-+; CHECK-SD-NEXT:    frintx s23, s23
-+; CHECK-SD-NEXT:    mov h21, v1.h[3]
-+; CHECK-SD-NEXT:    fmov d2, x15
-+; CHECK-SD-NEXT:    fcvtzs x15, s26
-+; CHECK-SD-NEXT:    fmov d26, x13
-+; CHECK-SD-NEXT:    mov h1, v1.h[1]
-+; CHECK-SD-NEXT:    fcvtzs x13, s20
-+; CHECK-SD-NEXT:    frintx s20, s24
-+; CHECK-SD-NEXT:    fmov d24, x14
-+; CHECK-SD-NEXT:    fcvtzs x14, s22
-+; CHECK-SD-NEXT:    frintx s3, s3
-+; CHECK-SD-NEXT:    fmov d22, x16
-+; CHECK-SD-NEXT:    frintx s27, s27
-+; CHECK-SD-NEXT:    fcvtzs x16, s23
-+; CHECK-SD-NEXT:    fcvt s21, h21
-+; CHECK-SD-NEXT:    frintx s25, s25
- ; CHECK-SD-NEXT:    fcvt s1, h1
--; CHECK-SD-NEXT:    frintx s7, s7
--; CHECK-SD-NEXT:    frintx s16, s16
--; CHECK-SD-NEXT:    fcvt s17, h17
--; CHECK-SD-NEXT:    fcvtzs x10, s5
--; CHECK-SD-NEXT:    fcvt s5, h3
--; CHECK-SD-NEXT:    mov d3, v3.d[1]
--; CHECK-SD-NEXT:    stp x11, x12, [x8, #80]
--; CHECK-SD-NEXT:    fcvtzs x12, s6
--; CHECK-SD-NEXT:    mov h6, v0.h[1]
--; CHECK-SD-NEXT:    frintx s1, s1
--; CHECK-SD-NEXT:    fcvtzs x11, s7
--; CHECK-SD-NEXT:    mov h7, v0.h[3]
--; CHECK-SD-NEXT:    fcvt s18, h18
--; CHECK-SD-NEXT:    frintx s17, s17
--; CHECK-SD-NEXT:    frintx s5, s5
--; CHECK-SD-NEXT:    stp x12, x10, [x8, #128]
--; CHECK-SD-NEXT:    fcvtzs x10, s16
--; CHECK-SD-NEXT:    mov h16, v4.h[1]
--; CHECK-SD-NEXT:    fcvt s6, h6
--; CHECK-SD-NEXT:    fcvtzs x12, s1
--; CHECK-SD-NEXT:    fcvt s1, h0
--; CHECK-SD-NEXT:    mov h0, v0.h[2]
--; CHECK-SD-NEXT:    frintx s18, s18
--; CHECK-SD-NEXT:    stp x10, x11, [x8, #144]
--; CHECK-SD-NEXT:    fcvtzs x11, s5
--; CHECK-SD-NEXT:    fcvt s5, h7
--; CHECK-SD-NEXT:    frintx s6, s6
--; CHECK-SD-NEXT:    fcvtzs x10, s17
--; CHECK-SD-NEXT:    fcvt s16, h16
-+; CHECK-SD-NEXT:    mov h0, v0.h[3]
-+; CHECK-SD-NEXT:    mov h23, v7.h[2]
-+; CHECK-SD-NEXT:    mov v22.d[1], x15
-+; CHECK-SD-NEXT:    fcvtzs x15, s20
-+; CHECK-SD-NEXT:    fmov d20, x13
-+; CHECK-SD-NEXT:    fcvtzs x13, s3
-+; CHECK-SD-NEXT:    fmov d3, x14
-+; CHECK-SD-NEXT:    fcvtzs x14, s27
-+; CHECK-SD-NEXT:    fmov d27, x16
-+; CHECK-SD-NEXT:    frintx s21, s21
-+; CHECK-SD-NEXT:    mov h7, v7.h[3]
- ; CHECK-SD-NEXT:    frintx s1, s1
- ; CHECK-SD-NEXT:    fcvt s0, h0
--; CHECK-SD-NEXT:    mov h17, v4.h[2]
--; CHECK-SD-NEXT:    fcvt s4, h4
--; CHECK-SD-NEXT:    mov h7, v3.h[1]
--; CHECK-SD-NEXT:    stp x11, x12, [x8, #192]
--; CHECK-SD-NEXT:    fcvtzs x12, s18
--; CHECK-SD-NEXT:    frintx s5, s5
--; CHECK-SD-NEXT:    fcvtzs x11, s6
--; CHECK-SD-NEXT:    mov h6, v2.h[1]
--; CHECK-SD-NEXT:    frintx s16, s16
-+; CHECK-SD-NEXT:    fcvt s23, h23
-+; CHECK-SD-NEXT:    fcvt s19, h19
-+; CHECK-SD-NEXT:    mov v27.d[1], x15
-+; CHECK-SD-NEXT:    fcvtzs x15, s25
-+; CHECK-SD-NEXT:    mov h25, v6.h[3]
-+; CHECK-SD-NEXT:    mov h6, v6.h[1]
-+; CHECK-SD-NEXT:    mov v3.d[1], x13
-+; CHECK-SD-NEXT:    fcvtzs x13, s21
-+; CHECK-SD-NEXT:    mov h21, v5.h[1]
-+; CHECK-SD-NEXT:    mov h5, v5.h[3]
-+; CHECK-SD-NEXT:    mov v20.d[1], x14
-+; CHECK-SD-NEXT:    fcvtzs x14, s1
-+; CHECK-SD-NEXT:    mov h1, v4.h[1]
- ; CHECK-SD-NEXT:    frintx s0, s0
--; CHECK-SD-NEXT:    fcvt s17, h17
--; CHECK-SD-NEXT:    frintx s4, s4
-+; CHECK-SD-NEXT:    fcvt s25, h25
- ; CHECK-SD-NEXT:    fcvt s7, h7
--; CHECK-SD-NEXT:    stp x12, x10, [x8, #208]
--; CHECK-SD-NEXT:    fcvtzs x10, s1
--; CHECK-SD-NEXT:    mov h1, v2.h[3]
--; CHECK-SD-NEXT:    fcvtzs x12, s5
--; CHECK-SD-NEXT:    mov h5, v2.h[2]
--; CHECK-SD-NEXT:    fcvt s2, h2
-+; CHECK-SD-NEXT:    stp q3, q27, [x8, #192]
- ; CHECK-SD-NEXT:    fcvt s6, h6
--; CHECK-SD-NEXT:    frintx s17, s17
--; CHECK-SD-NEXT:    stp x10, x11, [x8, #32]
--; CHECK-SD-NEXT:    fcvtzs x10, s16
--; CHECK-SD-NEXT:    mov h16, v3.h[3]
--; CHECK-SD-NEXT:    fcvt s1, h1
--; CHECK-SD-NEXT:    fcvtzs x11, s0
--; CHECK-SD-NEXT:    mov h0, v3.h[2]
-+; CHECK-SD-NEXT:    mov h3, v4.h[3]
-+; CHECK-SD-NEXT:    stp q22, q20, [x8, #128]
-+; CHECK-SD-NEXT:    fcvt s21, h21
- ; CHECK-SD-NEXT:    fcvt s5, h5
-+; CHECK-SD-NEXT:    mov v24.d[1], x13
-+; CHECK-SD-NEXT:    mov v26.d[1], x14
-+; CHECK-SD-NEXT:    fcvt s4, h4
-+; CHECK-SD-NEXT:    frintx s22, s25
-+; CHECK-SD-NEXT:    fmov d20, x12
-+; CHECK-SD-NEXT:    fcvt s1, h1
- ; CHECK-SD-NEXT:    frintx s6, s6
- ; CHECK-SD-NEXT:    fcvt s3, h3
--; CHECK-SD-NEXT:    frintx s2, s2
--; CHECK-SD-NEXT:    stp x11, x12, [x8, #48]
--; CHECK-SD-NEXT:    fcvtzs x12, s4
--; CHECK-SD-NEXT:    fcvt s4, h16
--; CHECK-SD-NEXT:    frintx s1, s1
--; CHECK-SD-NEXT:    fcvtzs x11, s17
--; CHECK-SD-NEXT:    fcvt s0, h0
-+; CHECK-SD-NEXT:    fcvtzs x12, s0
- ; CHECK-SD-NEXT:    frintx s5, s5
--; CHECK-SD-NEXT:    stp x12, x10, [x8, #96]
--; CHECK-SD-NEXT:    fcvtzs x10, s6
-+; CHECK-SD-NEXT:    frintx s21, s21
-+; CHECK-SD-NEXT:    fmov d0, x11
-+; CHECK-SD-NEXT:    stp q26, q24, [x8, #64]
-+; CHECK-SD-NEXT:    fmov d24, x15
-+; CHECK-SD-NEXT:    frintx s4, s4
-+; CHECK-SD-NEXT:    fcvtzs x11, s22
-+; CHECK-SD-NEXT:    frintx s22, s23
-+; CHECK-SD-NEXT:    frintx s1, s1
-+; CHECK-SD-NEXT:    fcvtzs x13, s6
-+; CHECK-SD-NEXT:    frintx s3, s3
- ; CHECK-SD-NEXT:    frintx s6, s7
--; CHECK-SD-NEXT:    stp x11, x9, [x8, #112]
--; CHECK-SD-NEXT:    fcvtzs x12, s2
--; CHECK-SD-NEXT:    frintx s2, s3
--; CHECK-SD-NEXT:    frintx s3, s4
--; CHECK-SD-NEXT:    fcvtzs x9, s1
--; CHECK-SD-NEXT:    frintx s0, s0
--; CHECK-SD-NEXT:    fcvtzs x11, s5
--; CHECK-SD-NEXT:    stp x12, x10, [x8, #160]
--; CHECK-SD-NEXT:    fcvtzs x10, s6
--; CHECK-SD-NEXT:    fcvtzs x12, s2
--; CHECK-SD-NEXT:    stp x11, x9, [x8, #176]
--; CHECK-SD-NEXT:    fcvtzs x9, s3
--; CHECK-SD-NEXT:    fcvtzs x11, s0
--; CHECK-SD-NEXT:    stp x12, x10, [x8, #224]
--; CHECK-SD-NEXT:    stp x11, x9, [x8, #240]
-+; CHECK-SD-NEXT:    fcvtzs x14, s5
-+; CHECK-SD-NEXT:    mov v24.d[1], x12
-+; CHECK-SD-NEXT:    frintx s5, s19
-+; CHECK-SD-NEXT:    fcvtzs x12, s21
-+; CHECK-SD-NEXT:    mov v0.d[1], x10
-+; CHECK-SD-NEXT:    fcvtzs x10, s4
-+; CHECK-SD-NEXT:    mov v20.d[1], x11
-+; CHECK-SD-NEXT:    fcvtzs x11, s22
-+; CHECK-SD-NEXT:    mov v2.d[1], x13
-+; CHECK-SD-NEXT:    fcvtzs x15, s3
-+; CHECK-SD-NEXT:    fcvtzs x13, s1
-+; CHECK-SD-NEXT:    mov v18.d[1], x14
-+; CHECK-SD-NEXT:    fcvtzs x14, s6
-+; CHECK-SD-NEXT:    stp q0, q24, [x8]
-+; CHECK-SD-NEXT:    mov v17.d[1], x12
-+; CHECK-SD-NEXT:    fcvtzs x12, s5
-+; CHECK-SD-NEXT:    fmov d0, x10
-+; CHECK-SD-NEXT:    fmov d1, x11
-+; CHECK-SD-NEXT:    stp q2, q20, [x8, #224]
-+; CHECK-SD-NEXT:    fmov d2, x9
-+; CHECK-SD-NEXT:    mov v16.d[1], x15
-+; CHECK-SD-NEXT:    stp q17, q18, [x8, #160]
-+; CHECK-SD-NEXT:    mov v0.d[1], x13
-+; CHECK-SD-NEXT:    mov v1.d[1], x14
-+; CHECK-SD-NEXT:    mov v2.d[1], x12
-+; CHECK-SD-NEXT:    stp q0, q16, [x8, #96]
-+; CHECK-SD-NEXT:    stp q2, q1, [x8, #32]
- ; CHECK-SD-NEXT:    ret
- ;
- ; CHECK-GI-LABEL: llrint_v32i64_v32f16:
-diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AArch64/vector-lrint.ll b/llvm/test/CodeGen/AArch64/vector-lrint.ll
---- a/llvm/test/CodeGen/AArch64/vector-lrint.ll
-+++ b/llvm/test/CodeGen/AArch64/vector-lrint.ll
-@@ -658,146 +658,170 @@
- ;
- ; CHECK-i64-SD-LABEL: lrint_v32f16:
- ; CHECK-i64-SD:       // %bb.0:
--; CHECK-i64-SD-NEXT:    mov h5, v0.h[1]
- ; CHECK-i64-SD-NEXT:    mov d4, v1.d[1]
--; CHECK-i64-SD-NEXT:    mov h6, v1.h[1]
--; CHECK-i64-SD-NEXT:    mov h7, v0.h[3]
--; CHECK-i64-SD-NEXT:    mov h16, v0.h[2]
--; CHECK-i64-SD-NEXT:    fcvt s17, h0
--; CHECK-i64-SD-NEXT:    mov h19, v1.h[3]
--; CHECK-i64-SD-NEXT:    mov h20, v1.h[2]
--; CHECK-i64-SD-NEXT:    fcvt s1, h1
--; CHECK-i64-SD-NEXT:    mov d0, v0.d[1]
--; CHECK-i64-SD-NEXT:    fcvt s5, h5
--; CHECK-i64-SD-NEXT:    mov h18, v4.h[3]
--; CHECK-i64-SD-NEXT:    fcvt s6, h6
--; CHECK-i64-SD-NEXT:    fcvt s7, h7
-+; CHECK-i64-SD-NEXT:    mov d5, v2.d[1]
-+; CHECK-i64-SD-NEXT:    mov d6, v3.d[1]
-+; CHECK-i64-SD-NEXT:    mov d7, v0.d[1]
-+; CHECK-i64-SD-NEXT:    mov h19, v0.h[1]
-+; CHECK-i64-SD-NEXT:    fcvt s21, h0
-+; CHECK-i64-SD-NEXT:    mov h23, v1.h[2]
-+; CHECK-i64-SD-NEXT:    fcvt s22, h1
-+; CHECK-i64-SD-NEXT:    fcvt s26, h2
-+; CHECK-i64-SD-NEXT:    mov h27, v2.h[1]
-+; CHECK-i64-SD-NEXT:    mov h28, v2.h[2]
-+; CHECK-i64-SD-NEXT:    mov h16, v4.h[2]
-+; CHECK-i64-SD-NEXT:    fcvt s17, h5
-+; CHECK-i64-SD-NEXT:    mov h18, v5.h[2]
-+; CHECK-i64-SD-NEXT:    mov h20, v6.h[2]
-+; CHECK-i64-SD-NEXT:    fcvt s24, h7
-+; CHECK-i64-SD-NEXT:    fcvt s25, h6
-+; CHECK-i64-SD-NEXT:    fcvt s19, h19
-+; CHECK-i64-SD-NEXT:    frintx s22, s22
- ; CHECK-i64-SD-NEXT:    fcvt s16, h16
- ; CHECK-i64-SD-NEXT:    frintx s17, s17
--; CHECK-i64-SD-NEXT:    frintx s1, s1
--; CHECK-i64-SD-NEXT:    frintx s5, s5
- ; CHECK-i64-SD-NEXT:    fcvt s18, h18
--; CHECK-i64-SD-NEXT:    frintx s6, s6
--; CHECK-i64-SD-NEXT:    frintx s7, s7
-+; CHECK-i64-SD-NEXT:    fcvt s20, h20
- ; CHECK-i64-SD-NEXT:    frintx s16, s16
--; CHECK-i64-SD-NEXT:    fcvtzs x10, s17
--; CHECK-i64-SD-NEXT:    fcvt s17, h19
--; CHECK-i64-SD-NEXT:    fcvtzs x9, s5
--; CHECK-i64-SD-NEXT:    mov h5, v2.h[1]
--; CHECK-i64-SD-NEXT:    fcvtzs x11, s6
--; CHECK-i64-SD-NEXT:    frintx s6, s18
--; CHECK-i64-SD-NEXT:    fcvt s18, h20
--; CHECK-i64-SD-NEXT:    fcvtzs x12, s7
--; CHECK-i64-SD-NEXT:    mov h7, v2.h[3]
--; CHECK-i64-SD-NEXT:    fcvtzs x13, s16
--; CHECK-i64-SD-NEXT:    mov h16, v2.h[2]
--; CHECK-i64-SD-NEXT:    frintx s17, s17
--; CHECK-i64-SD-NEXT:    stp x10, x9, [x8]
--; CHECK-i64-SD-NEXT:    fcvt s5, h5
--; CHECK-i64-SD-NEXT:    fcvtzs x10, s1
--; CHECK-i64-SD-NEXT:    fcvtzs x9, s6
--; CHECK-i64-SD-NEXT:    fcvt s6, h2
--; CHECK-i64-SD-NEXT:    frintx s18, s18
--; CHECK-i64-SD-NEXT:    stp x13, x12, [x8, #16]
--; CHECK-i64-SD-NEXT:    mov h1, v3.h[1]
--; CHECK-i64-SD-NEXT:    fcvt s7, h7
--; CHECK-i64-SD-NEXT:    fcvt s16, h16
- ; CHECK-i64-SD-NEXT:    fcvtzs x12, s17
--; CHECK-i64-SD-NEXT:    mov h17, v3.h[3]
--; CHECK-i64-SD-NEXT:    stp x10, x11, [x8, #64]
--; CHECK-i64-SD-NEXT:    frintx s5, s5
--; CHECK-i64-SD-NEXT:    mov d2, v2.d[1]
--; CHECK-i64-SD-NEXT:    frintx s6, s6
-+; CHECK-i64-SD-NEXT:    frintx s17, s18
-+; CHECK-i64-SD-NEXT:    frintx s18, s21
-+; CHECK-i64-SD-NEXT:    fcvt s21, h23
-+; CHECK-i64-SD-NEXT:    frintx s23, s24
-+; CHECK-i64-SD-NEXT:    frintx s24, s25
-+; CHECK-i64-SD-NEXT:    frintx s25, s19
-+; CHECK-i64-SD-NEXT:    mov h19, v7.h[1]
-+; CHECK-i64-SD-NEXT:    fcvtzs x13, s16
-+; CHECK-i64-SD-NEXT:    frintx s16, s20
-+; CHECK-i64-SD-NEXT:    frintx s20, s26
-+; CHECK-i64-SD-NEXT:    fcvtzs x9, s23
-+; CHECK-i64-SD-NEXT:    mov h23, v3.h[2]
-+; CHECK-i64-SD-NEXT:    fcvt s26, h27
-+; CHECK-i64-SD-NEXT:    fcvtzs x15, s24
-+; CHECK-i64-SD-NEXT:    fcvtzs x10, s25
-+; CHECK-i64-SD-NEXT:    fcvt s24, h28
-+; CHECK-i64-SD-NEXT:    mov h25, v3.h[3]
-+; CHECK-i64-SD-NEXT:    fcvtzs x14, s17
-+; CHECK-i64-SD-NEXT:    frintx s21, s21
-+; CHECK-i64-SD-NEXT:    fmov d17, x12
-+; CHECK-i64-SD-NEXT:    fcvtzs x12, s16
-+; CHECK-i64-SD-NEXT:    fmov d16, x13
-+; CHECK-i64-SD-NEXT:    fcvtzs x13, s22
-+; CHECK-i64-SD-NEXT:    fcvt s22, h3
-+; CHECK-i64-SD-NEXT:    mov h3, v3.h[1]
-+; CHECK-i64-SD-NEXT:    mov h27, v0.h[2]
-+; CHECK-i64-SD-NEXT:    mov h28, v2.h[3]
-+; CHECK-i64-SD-NEXT:    fcvt s23, h23
-+; CHECK-i64-SD-NEXT:    frintx s26, s26
-+; CHECK-i64-SD-NEXT:    fcvtzs x16, s20
-+; CHECK-i64-SD-NEXT:    frintx s20, s24
-+; CHECK-i64-SD-NEXT:    fcvt s24, h25
- ; CHECK-i64-SD-NEXT:    fcvtzs x11, s18
--; CHECK-i64-SD-NEXT:    mov h18, v3.h[2]
-+; CHECK-i64-SD-NEXT:    fmov d18, x14
-+; CHECK-i64-SD-NEXT:    fcvtzs x14, s21
-+; CHECK-i64-SD-NEXT:    frintx s22, s22
-+; CHECK-i64-SD-NEXT:    fcvt s3, h3
-+; CHECK-i64-SD-NEXT:    fcvt s25, h27
-+; CHECK-i64-SD-NEXT:    fcvt s27, h28
-+; CHECK-i64-SD-NEXT:    frintx s23, s23
-+; CHECK-i64-SD-NEXT:    mov h21, v1.h[3]
-+; CHECK-i64-SD-NEXT:    fmov d2, x15
-+; CHECK-i64-SD-NEXT:    fcvtzs x15, s26
-+; CHECK-i64-SD-NEXT:    fmov d26, x13
-+; CHECK-i64-SD-NEXT:    mov h1, v1.h[1]
-+; CHECK-i64-SD-NEXT:    fcvtzs x13, s20
-+; CHECK-i64-SD-NEXT:    frintx s20, s24
-+; CHECK-i64-SD-NEXT:    fmov d24, x14
-+; CHECK-i64-SD-NEXT:    fcvtzs x14, s22
-+; CHECK-i64-SD-NEXT:    frintx s3, s3
-+; CHECK-i64-SD-NEXT:    fmov d22, x16
-+; CHECK-i64-SD-NEXT:    frintx s27, s27
-+; CHECK-i64-SD-NEXT:    fcvtzs x16, s23
-+; CHECK-i64-SD-NEXT:    fcvt s21, h21
-+; CHECK-i64-SD-NEXT:    frintx s25, s25
- ; CHECK-i64-SD-NEXT:    fcvt s1, h1
--; CHECK-i64-SD-NEXT:    frintx s7, s7
--; CHECK-i64-SD-NEXT:    frintx s16, s16
--; CHECK-i64-SD-NEXT:    fcvt s17, h17
--; CHECK-i64-SD-NEXT:    fcvtzs x10, s5
--; CHECK-i64-SD-NEXT:    fcvt s5, h3
--; CHECK-i64-SD-NEXT:    mov d3, v3.d[1]
--; CHECK-i64-SD-NEXT:    stp x11, x12, [x8, #80]
--; CHECK-i64-SD-NEXT:    fcvtzs x12, s6
--; CHECK-i64-SD-NEXT:    mov h6, v0.h[1]
--; CHECK-i64-SD-NEXT:    frintx s1, s1
--; CHECK-i64-SD-NEXT:    fcvtzs x11, s7
--; CHECK-i64-SD-NEXT:    mov h7, v0.h[3]
--; CHECK-i64-SD-NEXT:    fcvt s18, h18
--; CHECK-i64-SD-NEXT:    frintx s17, s17
--; CHECK-i64-SD-NEXT:    frintx s5, s5
--; CHECK-i64-SD-NEXT:    stp x12, x10, [x8, #128]
--; CHECK-i64-SD-NEXT:    fcvtzs x10, s16
--; CHECK-i64-SD-NEXT:    mov h16, v4.h[1]
--; CHECK-i64-SD-NEXT:    fcvt s6, h6
--; CHECK-i64-SD-NEXT:    fcvtzs x12, s1
--; CHECK-i64-SD-NEXT:    fcvt s1, h0
--; CHECK-i64-SD-NEXT:    mov h0, v0.h[2]
--; CHECK-i64-SD-NEXT:    frintx s18, s18
--; CHECK-i64-SD-NEXT:    stp x10, x11, [x8, #144]
--; CHECK-i64-SD-NEXT:    fcvtzs x11, s5
--; CHECK-i64-SD-NEXT:    fcvt s5, h7
--; CHECK-i64-SD-NEXT:    frintx s6, s6
--; CHECK-i64-SD-NEXT:    fcvtzs x10, s17
--; CHECK-i64-SD-NEXT:    fcvt s16, h16
-+; CHECK-i64-SD-NEXT:    mov h0, v0.h[3]
-+; CHECK-i64-SD-NEXT:    mov h23, v7.h[2]
-+; CHECK-i64-SD-NEXT:    mov v22.d[1], x15
-+; CHECK-i64-SD-NEXT:    fcvtzs x15, s20
-+; CHECK-i64-SD-NEXT:    fmov d20, x13
-+; CHECK-i64-SD-NEXT:    fcvtzs x13, s3
-+; CHECK-i64-SD-NEXT:    fmov d3, x14
-+; CHECK-i64-SD-NEXT:    fcvtzs x14, s27
-+; CHECK-i64-SD-NEXT:    fmov d27, x16
-+; CHECK-i64-SD-NEXT:    frintx s21, s21
-+; CHECK-i64-SD-NEXT:    mov h7, v7.h[3]
- ; CHECK-i64-SD-NEXT:    frintx s1, s1
- ; CHECK-i64-SD-NEXT:    fcvt s0, h0
--; CHECK-i64-SD-NEXT:    mov h17, v4.h[2]
--; CHECK-i64-SD-NEXT:    fcvt s4, h4
--; CHECK-i64-SD-NEXT:    mov h7, v3.h[1]
--; CHECK-i64-SD-NEXT:    stp x11, x12, [x8, #192]
--; CHECK-i64-SD-NEXT:    fcvtzs x12, s18
--; CHECK-i64-SD-NEXT:    frintx s5, s5
--; CHECK-i64-SD-NEXT:    fcvtzs x11, s6
--; CHECK-i64-SD-NEXT:    mov h6, v2.h[1]
--; CHECK-i64-SD-NEXT:    frintx s16, s16
-+; CHECK-i64-SD-NEXT:    fcvt s23, h23
-+; CHECK-i64-SD-NEXT:    fcvt s19, h19
-+; CHECK-i64-SD-NEXT:    mov v27.d[1], x15
-+; CHECK-i64-SD-NEXT:    fcvtzs x15, s25
-+; CHECK-i64-SD-NEXT:    mov h25, v6.h[3]
-+; CHECK-i64-SD-NEXT:    mov h6, v6.h[1]
-+; CHECK-i64-SD-NEXT:    mov v3.d[1], x13
-+; CHECK-i64-SD-NEXT:    fcvtzs x13, s21
-+; CHECK-i64-SD-NEXT:    mov h21, v5.h[1]
-+; CHECK-i64-SD-NEXT:    mov h5, v5.h[3]
-+; CHECK-i64-SD-NEXT:    mov v20.d[1], x14
-+; CHECK-i64-SD-NEXT:    fcvtzs x14, s1
-+; CHECK-i64-SD-NEXT:    mov h1, v4.h[1]
- ; CHECK-i64-SD-NEXT:    frintx s0, s0
--; CHECK-i64-SD-NEXT:    fcvt s17, h17
--; CHECK-i64-SD-NEXT:    frintx s4, s4
-+; CHECK-i64-SD-NEXT:    fcvt s25, h25
- ; CHECK-i64-SD-NEXT:    fcvt s7, h7
--; CHECK-i64-SD-NEXT:    stp x12, x10, [x8, #208]
--; CHECK-i64-SD-NEXT:    fcvtzs x10, s1
--; CHECK-i64-SD-NEXT:    mov h1, v2.h[3]
--; CHECK-i64-SD-NEXT:    fcvtzs x12, s5
--; CHECK-i64-SD-NEXT:    mov h5, v2.h[2]
--; CHECK-i64-SD-NEXT:    fcvt s2, h2
-+; CHECK-i64-SD-NEXT:    stp q3, q27, [x8, #192]
- ; CHECK-i64-SD-NEXT:    fcvt s6, h6
--; CHECK-i64-SD-NEXT:    frintx s17, s17
--; CHECK-i64-SD-NEXT:    stp x10, x11, [x8, #32]
--; CHECK-i64-SD-NEXT:    fcvtzs x10, s16
--; CHECK-i64-SD-NEXT:    mov h16, v3.h[3]
--; CHECK-i64-SD-NEXT:    fcvt s1, h1
--; CHECK-i64-SD-NEXT:    fcvtzs x11, s0
--; CHECK-i64-SD-NEXT:    mov h0, v3.h[2]
-+; CHECK-i64-SD-NEXT:    mov h3, v4.h[3]
-+; CHECK-i64-SD-NEXT:    stp q22, q20, [x8, #128]
-+; CHECK-i64-SD-NEXT:    fcvt s21, h21
- ; CHECK-i64-SD-NEXT:    fcvt s5, h5
-+; CHECK-i64-SD-NEXT:    mov v24.d[1], x13
-+; CHECK-i64-SD-NEXT:    mov v26.d[1], x14
-+; CHECK-i64-SD-NEXT:    fcvt s4, h4
-+; CHECK-i64-SD-NEXT:    frintx s22, s25
-+; CHECK-i64-SD-NEXT:    fmov d20, x12
-+; CHECK-i64-SD-NEXT:    fcvt s1, h1
- ; CHECK-i64-SD-NEXT:    frintx s6, s6
- ; CHECK-i64-SD-NEXT:    fcvt s3, h3
--; CHECK-i64-SD-NEXT:    frintx s2, s2
--; CHECK-i64-SD-NEXT:    stp x11, x12, [x8, #48]
--; CHECK-i64-SD-NEXT:    fcvtzs x12, s4
--; CHECK-i64-SD-NEXT:    fcvt s4, h16
--; CHECK-i64-SD-NEXT:    frintx s1, s1
--; CHECK-i64-SD-NEXT:    fcvtzs x11, s17
--; CHECK-i64-SD-NEXT:    fcvt s0, h0
-+; CHECK-i64-SD-NEXT:    fcvtzs x12, s0
- ; CHECK-i64-SD-NEXT:    frintx s5, s5
--; CHECK-i64-SD-NEXT:    stp x12, x10, [x8, #96]
--; CHECK-i64-SD-NEXT:    fcvtzs x10, s6
-+; CHECK-i64-SD-NEXT:    frintx s21, s21
-+; CHECK-i64-SD-NEXT:    fmov d0, x11
-+; CHECK-i64-SD-NEXT:    stp q26, q24, [x8, #64]
-+; CHECK-i64-SD-NEXT:    fmov d24, x15
-+; CHECK-i64-SD-NEXT:    frintx s4, s4
-+; CHECK-i64-SD-NEXT:    fcvtzs x11, s22
-+; CHECK-i64-SD-NEXT:    frintx s22, s23
-+; CHECK-i64-SD-NEXT:    frintx s1, s1
-+; CHECK-i64-SD-NEXT:    fcvtzs x13, s6
-+; CHECK-i64-SD-NEXT:    frintx s3, s3
- ; CHECK-i64-SD-NEXT:    frintx s6, s7
--; CHECK-i64-SD-NEXT:    stp x11, x9, [x8, #112]
--; CHECK-i64-SD-NEXT:    fcvtzs x12, s2
--; CHECK-i64-SD-NEXT:    frintx s2, s3
--; CHECK-i64-SD-NEXT:    frintx s3, s4
--; CHECK-i64-SD-NEXT:    fcvtzs x9, s1
--; CHECK-i64-SD-NEXT:    frintx s0, s0
--; CHECK-i64-SD-NEXT:    fcvtzs x11, s5
--; CHECK-i64-SD-NEXT:    stp x12, x10, [x8, #160]
--; CHECK-i64-SD-NEXT:    fcvtzs x10, s6
--; CHECK-i64-SD-NEXT:    fcvtzs x12, s2
--; CHECK-i64-SD-NEXT:    stp x11, x9, [x8, #176]
--; CHECK-i64-SD-NEXT:    fcvtzs x9, s3
--; CHECK-i64-SD-NEXT:    fcvtzs x11, s0
--; CHECK-i64-SD-NEXT:    stp x12, x10, [x8, #224]
--; CHECK-i64-SD-NEXT:    stp x11, x9, [x8, #240]
-+; CHECK-i64-SD-NEXT:    fcvtzs x14, s5
-+; CHECK-i64-SD-NEXT:    mov v24.d[1], x12
-+; CHECK-i64-SD-NEXT:    frintx s5, s19
-+; CHECK-i64-SD-NEXT:    fcvtzs x12, s21
-+; CHECK-i64-SD-NEXT:    mov v0.d[1], x10
-+; CHECK-i64-SD-NEXT:    fcvtzs x10, s4
-+; CHECK-i64-SD-NEXT:    mov v20.d[1], x11
-+; CHECK-i64-SD-NEXT:    fcvtzs x11, s22
-+; CHECK-i64-SD-NEXT:    mov v2.d[1], x13
-+; CHECK-i64-SD-NEXT:    fcvtzs x15, s3
-+; CHECK-i64-SD-NEXT:    fcvtzs x13, s1
-+; CHECK-i64-SD-NEXT:    mov v18.d[1], x14
-+; CHECK-i64-SD-NEXT:    fcvtzs x14, s6
-+; CHECK-i64-SD-NEXT:    stp q0, q24, [x8]
-+; CHECK-i64-SD-NEXT:    mov v17.d[1], x12
-+; CHECK-i64-SD-NEXT:    fcvtzs x12, s5
-+; CHECK-i64-SD-NEXT:    fmov d0, x10
-+; CHECK-i64-SD-NEXT:    fmov d1, x11
-+; CHECK-i64-SD-NEXT:    stp q2, q20, [x8, #224]
-+; CHECK-i64-SD-NEXT:    fmov d2, x9
-+; CHECK-i64-SD-NEXT:    mov v16.d[1], x15
-+; CHECK-i64-SD-NEXT:    stp q17, q18, [x8, #160]
-+; CHECK-i64-SD-NEXT:    mov v0.d[1], x13
-+; CHECK-i64-SD-NEXT:    mov v1.d[1], x14
-+; CHECK-i64-SD-NEXT:    mov v2.d[1], x12
-+; CHECK-i64-SD-NEXT:    stp q0, q16, [x8, #96]
-+; CHECK-i64-SD-NEXT:    stp q2, q1, [x8, #32]
- ; CHECK-i64-SD-NEXT:    ret
- ;
- ; CHECK-i32-GI-LABEL: lrint_v32f16:
+ 
+ namespace {
+diff -ruN --strip-trailing-cr a/mlir/test/Dialect/Affine/affine-loop-invariant-code-motion.mlir b/mlir/test/Dialect/Affine/affine-loop-invariant-code-motion.mlir
+--- a/mlir/test/Dialect/Affine/affine-loop-invariant-code-motion.mlir
++++ b/mlir/test/Dialect/Affine/affine-loop-invariant-code-motion.mlir
+@@ -134,11 +134,11 @@
+ 
+   // CHECK: memref.alloc() : memref<10xf32>
+   // CHECK-NEXT: %[[cst:.*]] = arith.constant 8.000000e+00 : f32
+-  // CHECK-NEXT: %[[add:.*]] = arith.addf %[[cst]], %[[cst]] : f32
+   // CHECK-NEXT: affine.for %{{.*}} = 0 to 10 {
+   // CHECK-NEXT: affine.apply #map{{[0-9]*}}(%arg0)
+   // CHECK-NEXT: affine.if
+-  // CHECK-NEXT: affine.store %[[add]]
++  // CHECK-NEXT: arith.addf %[[cst]], %[[cst]] : f32
++  // CHECK-NEXT: affine.store
+   // CHECK-NEXT: }
+ 
+ 
+@@ -283,10 +283,10 @@
+   // CHECK-NEXT: %[[cst:.*]] = arith.constant 8.000000e+00 : f32
+   // CHECK-NEXT: affine.for %{{.*}} = 0 to 10 {
+   // CHECK-NEXT: }
+-  // CHECK-NEXT: %[[add:.*]] = arith.addf %[[cst]], %[[cst]] : f32
+   // CHECK-NEXT: affine.for %{{.*}} = 0 to 10 {
+   // CHECK-NEXT: affine.if
+-  // CHECK-NEXT: affine.store %[[add]]
++  // CHECK-NEXT: arith.addf %[[cst]], %[[cst]] : f32
++  // CHECK-NEXT: affine.store
+   // CHECK-NEXT: }
+ 
+ 
+@@ -310,11 +310,11 @@
+ 
+   // CHECK: memref.alloc() : memref<10xf32>
+   // CHECK-NEXT: %[[cst:.*]] = arith.constant 8.000000e+00 : f32
+-  // CHECK-NEXT: %[[add:.*]] = arith.addf %[[cst]], %[[cst]] : f32
+   // CHECK-NEXT: affine.for %{{.*}} = 0 to 10 {
+   // CHECK-NEXT: affine.for %{{.*}} = 0 to 10 {
+   // CHECK-NEXT: affine.if
+-  // CHECK-NEXT:   affine.store %[[add]]
++  // CHECK-NEXT:   arith.addf %[[cst]], %[[cst]] : f32
++  // CHECK-NEXT:   affine.store
+   // CHECK-NEXT: }
+   // CHECK-NEXT: }
+ 
+@@ -341,13 +341,13 @@
+ 
+   // CHECK: memref.alloc() : memref<10xf32>
+   // CHECK-NEXT: %[[cst:.*]] = arith.constant 8.000000e+00 : f32
+-  // CHECK-NEXT: %[[add:.*]] = arith.addf %[[cst]], %[[cst]] : f32
+   // CHECK-NEXT: affine.for %[[arg0:.*]] = 0 to 10 {
+   // CHECK-NEXT: affine.for %[[arg1:.*]] = 0 to 10 {
+   // CHECK-NEXT: affine.if
+-  // CHECK-NEXT: affine.store %[[add]], %{{.*}}[%[[arg0]]] : memref<10xf32>
++  // CHECK-NEXT: arith.addf %[[cst]], %[[cst]] : f32
++  // CHECK-NEXT: affine.store {{.*}}[%[[arg0]]] : memref<10xf32>
+   // CHECK-NEXT: affine.if
+-  // CHECK-NEXT: affine.store %[[add]], %{{.*}}[%[[arg1]]] : memref<10xf32>
++  // CHECK-NEXT: affine.store {{.*}}[%[[arg1]]] : memref<10xf32>
+   // CHECK-NEXT: }
+   // CHECK-NEXT: }
+   // CHECK-NEXT: }
+@@ -377,15 +377,15 @@
+ 
+   // CHECK: memref.alloc() : memref<10xf32>
+   // CHECK-NEXT: %[[cst:.*]] = arith.constant 8.000000e+00 : f32
+-  // CHECK-NEXT: %[[add:.*]] = arith.addf %[[cst]], %[[cst]] : f32
+   // CHECK-NEXT: affine.for %[[arg0:.*]] = 0 to 10 {
+   // CHECK-NEXT: affine.for %[[arg1:.*]] = 0 to 10 {
+   // CHECK-NEXT: affine.if
+-  // CHECK-NEXT: affine.store %[[add]], %{{.*}}[%[[arg0]]] : memref<10xf32>
++  // CHECK-NEXT: arith.addf %[[cst]], %[[cst]] : f32
++  // CHECK-NEXT: affine.store {{.*}}[%[[arg0]]] : memref<10xf32>
+   // CHECK-NEXT: affine.if
+-  // CHECK-NEXT: affine.store %[[add]], %{{.*}}[%[[arg0]]] : memref<10xf32>
++  // CHECK-NEXT: affine.store {{.*}}[%[[arg0]]] : memref<10xf32>
+   // CHECK-NEXT: } else {
+-  // CHECK-NEXT: affine.store %[[add]], %{{.*}}[%[[arg1]]] : memref<10xf32>
++  // CHECK-NEXT: affine.store {{.*}}[%[[arg1]]] : memref<10xf32>
+   // CHECK-NEXT: }
+   // CHECK-NEXT: }
+   // CHECK-NEXT: }
+@@ -419,12 +419,12 @@
+   // CHECK-NEXT: %[[cst:.*]] = arith.constant 8.000000e+00 : f32
+   // CHECK-NEXT: affine.for %[[arg0:.*]] = 0 to 10 {
+   // CHECK-NEXT: }
+-  // CHECK-NEXT: %[[add:.*]] = arith.addf %[[cst]], %[[cst]] : f32
+   // CHECK-NEXT: affine.for %{{.*}} = 0 to 10 {
+   // CHECK-NEXT: affine.if
++  // CHECK-NEXT: arith.addf %[[cst]], %[[cst]] : f32
+   // CHECK-NEXT: affine.load {{.*}}[%[[arg0]]] : memref<10xf32>
+   // CHECK-NEXT: affine.if
+-  // CHECK-NEXT: affine.store %[[add]], %{{.*}}[%[[arg0]]] : memref<10xf32>
++  // CHECK-NEXT: affine.store {{.*}}[%[[arg0]]] : memref<10xf32>
+   // CHECK-NEXT: } else {
+   // CHECK-NEXT: affine.load {{.*}}[%[[arg0]]] : memref<10xf32>
+   // CHECK-NEXT: }
+@@ -455,9 +455,9 @@
+   // CHECK-NEXT: %[[cst:.*]] = arith.constant 8.000000e+00 : f32
+   // CHECK-NEXT: affine.for %{{.*}} = 0 to 10 {
+   // CHECK-NEXT: }
+-  // CHECK-NEXT: %[[add:.*]] = arith.addf %[[cst]], %[[cst]] : f32
+   // CHECK-NEXT: affine.for %[[arg0:.*]] = 0 to 10 {
+   // CHECK-NEXT: affine.if
++  // CHECK-NEXT: arith.addf %[[cst]], %[[cst]] : f32
+   // CHECK-NEXT: affine.load {{.*}}[%[[arg0]]] : memref<10xf32>
+   // CHECK-NEXT: affine.if
+   // CHECK-NEXT: affine.load {{.*}}[%[[arg0]]] : memref<10xf32>
+@@ -487,13 +487,13 @@
+ 
+   // CHECK: memref.alloc() : memref<10xf32>
+   // CHECK-NEXT: %[[cst:.*]] = arith.constant 8.000000e+00 : f32
+-  // CHECK-NEXT: %[[add:.*]] = arith.addf %[[cst]], %[[cst]] : f32
+   // CHECK-NEXT: affine.for %[[arg0:.*]] = 0 to 10 {
+   // CHECK-NEXT: affine.for %[[arg1:.*]] = 0 to 10 {
+   // CHECK-NEXT: affine.if
+-  // CHECK-NEXT: affine.store %[[add]], %{{.*}}[%[[arg0]]] : memref<10xf32>
++  // CHECK-NEXT: arith.addf %[[cst]], %[[cst]] : f32
++  // CHECK-NEXT: affine.store {{.*}}[%[[arg0]]] : memref<10xf32>
+   // CHECK-NEXT: affine.for %[[arg2:.*]] = 0 to 10 {
+-  // CHECK-NEXT: affine.store %[[add]], %{{.*}}[%[[arg2]]] : memref<10xf32>
++  // CHECK-NEXT: affine.store {{.*}}[%[[arg2]]] : memref<10xf32>
+   // CHECK-NEXT: }
+   // CHECK-NEXT: }
+   // CHECK-NEXT: }
+@@ -1011,86 +1011,6 @@
+   return %r : i32
+ }
+ 
+-// -----
+-
+-// Pure loop-invariant ops are hoisted out of an affine.if that itself stays in
+-// the loop.
+-
+-#set = affine_set<(d0) : (d0 - 4 >= 0)>
+-
+-// CHECK-LABEL: func @hoist_invariant_op_from_affine_if
+-func.func @hoist_invariant_op_from_affine_if(%arg0: i32, %arg1: i32, %m: memref<16xi32>) {
+-  // CHECK: %[[MUL:.*]] = arith.muli %arg0, %arg1
+-  // CHECK: affine.for
+-  // CHECK:   affine.if
+-  // CHECK:     affine.store %[[MUL]]
+-  affine.for %i = 0 to 16 {
+-    affine.if #set(%i) {
+-      %0 = arith.muli %arg0, %arg1 : i32
+-      affine.store %0, %m[%i] : memref<16xi32>
+-    }
+-  }
+-  return
+-}
+-
+-// -----
+-
+-// Chains of invariant ops are hoisted from nested affine.if ops and else
+-// regions, while ops depending on the loop IV stay in place.
+-
+-#set = affine_set<(d0) : (d0 - 4 >= 0)>
+-
+-// CHECK-LABEL: func @hoist_invariant_chain_from_nested_affine_if
+-func.func @hoist_invariant_chain_from_nested_affine_if(%arg0: i32, %arg1: i32, %m: memref<16xi32>) {
+-  // CHECK: %[[MUL:.*]] = arith.muli %arg0, %arg1
+-  // CHECK: %[[ADD:.*]] = arith.addi %[[MUL]], %arg0
+-  // CHECK: %[[SUB:.*]] = arith.subi %[[ADD]], %arg1
+-  // CHECK: %[[XOR:.*]] = arith.xori %arg0, %arg1
+-  // CHECK: affine.for %[[IV:.*]] = 0 to 16
+-  // CHECK:   affine.store %[[SUB]]
+-  // CHECK:   %[[CAST:.*]] = arith.index_cast %[[IV]]
+-  // CHECK:   %[[VAR:.*]] = arith.addi %[[ADD]], %[[CAST]]
+-  // CHECK:   affine.store %[[VAR]]
+-  // CHECK:   affine.store %[[XOR]]
+-  affine.for %i = 0 to 16 {
+-    affine.if #set(%i) {
+-      %0 = arith.muli %arg0, %arg1 : i32
+-      %1 = arith.addi %0, %arg0 : i32
+-      affine.if #set(%i) {
+-        %2 = arith.subi %1, %arg1 : i32
+-        affine.store %2, %m[%i] : memref<16xi32>
+-      }
+-      %3 = arith.index_cast %i : index to i32
+-      %4 = arith.addi %1, %3 : i32
+-      affine.store %4, %m[%i] : memref<16xi32>
+-    } else {
+-      %5 = arith.xori %arg0, %arg1 : i32
+-      affine.store %5, %m[%i] : memref<16xi32>
+-    }
+-  }
+-  return
+-}
+-
+-// -----
+-
+-// Non-speculatable ops must not be hoisted out of an affine.if, since the
+-// condition may guard against undefined behavior (e.g. division by zero).
+-
+-#set = affine_set<(d0) : (d0 - 4 >= 0)>
+-
+-// CHECK-LABEL: func @no_hoist_non_speculatable_op_from_affine_if
+-func.func @no_hoist_non_speculatable_op_from_affine_if(%arg0: i32, %arg1: i32, %m: memref<16xi32>) {
+-  // CHECK: affine.for
+-  // CHECK:   affine.if
+-  // CHECK:     arith.divsi
+-  affine.for %i = 0 to 16 {
+-    affine.if #set(%i) {
+-      %0 = arith.divsi %arg0, %arg1 : i32
+-      affine.store %0, %m[%i] : memref<16xi32>
+-    }
+-  }
+-  return
+-}
+ 
+ // -----
+ 
+@@ -1127,52 +1047,3 @@
+ // CHECK:      affine.for
+ // CHECK-NEXT:   affine.store
+ // CHECK-NEXT:   func.call @use
+-
+-// -----
+-
+-// The yields of a hoisted value stay in place.
+-
+-#set = affine_set<(d0) : (d0 - 4 >= 0)>
+-
+-// CHECK-LABEL: func @hoist_yielded_invariant_op_from_affine_if
+-func.func @hoist_yielded_invariant_op_from_affine_if(%arg0: i32, %arg1: i32, %arg2: memref<16xi32>) -> i32 {
+-  // CHECK: %[[INIT:.*]] = arith.muli %arg0, %arg1
+-  // CHECK: %[[MUL:.*]] = arith.muli %arg0, %[[INIT]]
+-  // CHECK: affine.for
+-  // CHECK:   affine.if
+-  // CHECK:     affine.yield %[[MUL]]
+-  %0 = arith.muli %arg0, %arg1 : i32
+-  %res = affine.for %i = 0 to 16 iter_args(%acc = %0) -> (i32) {
+-    %next = affine.if #set(%i) -> i32 {
+-      %1 = arith.muli %arg0, %0 : i32
+-      affine.store %1, %arg2[%i] : memref<16xi32>
+-      affine.yield %1 : i32
+-    } else {
+-      affine.yield %acc : i32
+-    }
+-    affine.yield %next : i32
+-  }
+-  return %res : i32
+-}
+-
+-// -----
+-
+-// Pure loop-invariant ops are hoisted out of any control-flow region nested in
+-// the loop, not only out of affine.if.
+-
+-// CHECK-LABEL: func @hoist_invariant_op_from_scf_if
+-func.func @hoist_invariant_op_from_scf_if(%arg0: i32, %arg1: i32, %m: memref<16xi32>) {
+-  // CHECK: %[[MUL:.*]] = arith.muli %arg0, %arg1
+-  // CHECK: affine.for
+-  // CHECK:   scf.if
+-  // CHECK:     affine.store %[[MUL]]
+-  affine.for %i = 0 to 16 {
+-    %t = arith.index_cast %i : index to i32
+-    %c = arith.cmpi sgt, %t, %arg0 : i32
+-    scf.if %c {
+-      %0 = arith.muli %arg0, %arg1 : i32
+-      affine.store %0, %m[%i] : memref<16xi32>
+-    }
+-  }
+-  return
+-}
+diff -ruN --strip-trailing-cr a/mlir/test/Dialect/SparseTensor/sparse_kernels_to_iterator.mlir b/mlir/test/Dialect/SparseTensor/sparse_kernels_to_iterator.mlir
+--- a/mlir/test/Dialect/SparseTensor/sparse_kernels_to_iterator.mlir
++++ b/mlir/test/Dialect/SparseTensor/sparse_kernels_to_iterator.mlir
+@@ -95,8 +95,6 @@
+ // CHECK:           %[[VAL_12:.*]] = sparse_tensor.coordinates %[[VAL_1]] level = 0 : tensor<10xi32, #sparse{{.*}}> to memref<?xindex>
+ // CHECK:           %[[VAL_13:.*]] = memref.load %[[VAL_11]]{{\[}}%[[VAL_3]]] : memref<?xindex>
+ // CHECK:           %[[VAL_14:.*]] = memref.load %[[VAL_11]]{{\[}}%[[VAL_2]]] : memref<?xindex>
+-// CHECK:           %[[VAL_29:.*]] = sparse_tensor.values %[[VAL_0]] : tensor<10xi32, #sparse{{.*}}> to memref<?xi32>
+-// CHECK:           %[[VAL_31:.*]] = sparse_tensor.values %[[VAL_1]] : tensor<10xi32, #sparse{{.*}}> to memref<?xi32>
+ // CHECK:           %[[VAL_15:.*]]:2 = scf.while (%[[VAL_16:.*]] = %[[VAL_9]], %[[VAL_17:.*]] = %[[VAL_13]]) : (index, index) -> (index, index) {
+ // CHECK:             %[[VAL_18:.*]] = arith.cmpi ult, %[[VAL_16]], %[[VAL_10]] : index
+ // CHECK:             %[[VAL_19:.*]] = arith.cmpi ult, %[[VAL_17]], %[[VAL_14]] : index
+@@ -111,17 +109,21 @@
+ // CHECK:             %[[VAL_27:.*]] = arith.cmpi eq, %[[VAL_24]], %[[VAL_25]] : index
+ // CHECK:             %[[VAL_28:.*]] = arith.andi %[[VAL_26]], %[[VAL_27]] : i1
+ // CHECK:             scf.if %[[VAL_28]] {
++// CHECK:               %[[VAL_29:.*]] = sparse_tensor.values %[[VAL_0]] : tensor<10xi32, #sparse{{.*}}> to memref<?xi32>
+ // CHECK:               %[[VAL_30:.*]] = memref.load %[[VAL_29]]{{\[}}%[[VAL_21]]] : memref<?xi32>
++// CHECK:               %[[VAL_31:.*]] = sparse_tensor.values %[[VAL_1]] : tensor<10xi32, #sparse{{.*}}> to memref<?xi32>
+ // CHECK:               %[[VAL_32:.*]] = memref.load %[[VAL_31]]{{\[}}%[[VAL_22]]] : memref<?xi32>
+ // CHECK:               %[[VAL_33:.*]] = arith.addi %[[VAL_30]], %[[VAL_32]] : i32
+ // CHECK:               memref.store %[[VAL_33]], %[[VAL_6]]{{\[}}%[[VAL_25]]] : memref<10xi32>
+ // CHECK:             } else {
+ // CHECK:               scf.if %[[VAL_26]] {
+-// CHECK:                 %[[VAL_35:.*]] = memref.load %[[VAL_29]]{{\[}}%[[VAL_21]]] : memref<?xi32>
++// CHECK:                 %[[VAL_34:.*]] = sparse_tensor.values %[[VAL_0]] : tensor<10xi32, #sparse{{.*}}> to memref<?xi32>
++// CHECK:                 %[[VAL_35:.*]] = memref.load %[[VAL_34]]{{\[}}%[[VAL_21]]] : memref<?xi32>
+ // CHECK:                 memref.store %[[VAL_35]], %[[VAL_6]]{{\[}}%[[VAL_25]]] : memref<10xi32>
+ // CHECK:               } else {
+ // CHECK:                 scf.if %[[VAL_27]] {
+-// CHECK:                   %[[VAL_37:.*]] = memref.load %[[VAL_31]]{{\[}}%[[VAL_22]]] : memref<?xi32>
++// CHECK:                   %[[VAL_36:.*]] = sparse_tensor.values %[[VAL_1]] : tensor<10xi32, #sparse{{.*}}> to memref<?xi32>
++// CHECK:                   %[[VAL_37:.*]] = memref.load %[[VAL_36]]{{\[}}%[[VAL_22]]] : memref<?xi32>
+ // CHECK:                   memref.store %[[VAL_37]], %[[VAL_6]]{{\[}}%[[VAL_25]]] : memref<10xi32>
+ // CHECK:                 }
+ // CHECK:               }
+@@ -132,14 +134,16 @@
+ // CHECK:             %[[VAL_41:.*]] = arith.select %[[VAL_27]], %[[VAL_40]], %[[VAL_22]] : index
+ // CHECK:             scf.yield %[[VAL_39]], %[[VAL_41]] : index, index
+ // CHECK:           }
++// CHECK:           %[[VAL_42:.*]] = sparse_tensor.values %[[VAL_0]] : tensor<10xi32, #sparse{{.*}}> to memref<?xi32>
+ // CHECK:           scf.for %[[VAL_43:.*]] = %[[VAL_44:.*]]#0 to %[[VAL_10]] step %[[VAL_2]] {
+ // CHECK:             %[[VAL_45:.*]] = memref.load %[[VAL_8]]{{\[}}%[[VAL_43]]] : memref<?xindex>
+-// CHECK:             %[[VAL_46:.*]] = memref.load %[[VAL_29]]{{\[}}%[[VAL_43]]] : memref<?xi32>
++// CHECK:             %[[VAL_46:.*]] = memref.load %[[VAL_42]]{{\[}}%[[VAL_43]]] : memref<?xi32>
+ // CHECK:             memref.store %[[VAL_46]], %[[VAL_6]]{{\[}}%[[VAL_45]]] : memref<10xi32>
+ // CHECK:           }
++// CHECK:           %[[VAL_47:.*]] = sparse_tensor.values %[[VAL_1]] : tensor<10xi32, #sparse{{.*}}> to memref<?xi32>
+ // CHECK:           scf.for %[[VAL_48:.*]] = %[[VAL_49:.*]]#1 to %[[VAL_14]] step %[[VAL_2]] {
+ // CHECK:             %[[VAL_50:.*]] = memref.load %[[VAL_12]]{{\[}}%[[VAL_48]]] : memref<?xindex>
+-// CHECK:             %[[VAL_51:.*]] = memref.load %[[VAL_31]]{{\[}}%[[VAL_48]]] : memref<?xi32>
++// CHECK:             %[[VAL_51:.*]] = memref.load %[[VAL_47]]{{\[}}%[[VAL_48]]] : memref<?xi32>
+ // CHECK:             memref.store %[[VAL_51]], %[[VAL_6]]{{\[}}%[[VAL_50]]] : memref<10xi32>
+ // CHECK:           }
+ // CHECK:           %[[VAL_52:.*]] = bufferization.to_tensor %[[VAL_6]] : memref<10xi32>
+diff -ruN --strip-trailing-cr a/mlir/test/Transforms/loop-invariant-code-motion.mlir b/mlir/test/Transforms/loop-invariant-code-motion.mlir
+--- a/mlir/test/Transforms/loop-invariant-code-motion.mlir
++++ b/mlir/test/Transforms/loop-invariant-code-motion.mlir
+@@ -85,12 +85,12 @@
+   }
+ 
+   // CHECK: memref.alloc() : memref<10xf32>
+-  // CHECK-NEXT: %[[CST:.*]] = arith.constant 8.000000e+00 : f32
+-  // CHECK-NEXT: %[[ADD:.*]] = arith.addf %[[CST]], %[[CST]] : f32
++  // CHECK-NEXT: arith.constant 8.000000e+00 : f32
+   // CHECK-NEXT: affine.for
+   // CHECK-NEXT: affine.apply
+   // CHECK-NEXT: affine.if
+-  // CHECK-NEXT: affine.store %[[ADD]]
++  // CHECK-NEXT: arith.addf
++  // CHECK-NEXT: affine.store
+   // CHECK-NEXT: }
+ 
+ 
+@@ -114,9 +114,9 @@
+   // CHECK-NEXT: %[[CST:.*]] = arith.constant 8.000000e+00 : f32
+   // CHECK-NEXT: affine.for %[[ARG:.*]] = 0 to 20 {
+   // CHECK-NEXT: }
+-  // CHECK-NEXT: arith.addf %[[CST]], %[[CST]] : f32
+   // CHECK-NEXT: affine.for %[[ARG:.*]] = 0 to 10 {
+   // CHECK-NEXT: affine.if #set(%[[ARG]], %[[ARG]]) {
++  // CHECK-NEXT: arith.addf %[[CST]], %[[CST]] : f32
+   // CHECK-NEXT: }
+ 
+   return
+@@ -173,13 +173,8 @@
+   // CHECK-NEXT: arith.constant 0 : i32
+   // CHECK-NEXT: %[[CST:.*]] = arith.constant 42 : i32
+   // CHECK-NEXT: arith.constant 7 : index
+-  // CHECK-NEXT: %[[ADD:.*]] = arith.addi %[[CST]], %[[CST]] : i32
+-  // CHECK-NEXT: %[[POISON:.*]] = ub.poison : i32
+   // CHECK-NEXT: affine.for
+   // CHECK-NEXT: %[[IF:.*]] = affine.if
+-  // CHECK-NEXT: affine.yield %[[ADD]]
+-  // CHECK-NEXT: } else {
+-  // CHECK-NEXT: affine.yield %[[POISON]]
+   // CHECK: arith.addi %{{.*}}, %[[IF]]
+ 
+   return %sum_result : i32
+@@ -290,11 +285,11 @@
+ 
+   // CHECK: memref.alloc
+   // CHECK-NEXT: arith.constant
+-  // CHECK-NEXT: %[[ADD:.*]] = arith.addf
+   // CHECK-NEXT: affine.for
+   // CHECK-NEXT: affine.for
+   // CHECK-NEXT: affine.if
+-  // CHECK-NEXT: affine.store %[[ADD]]
++  // CHECK-NEXT: arith.addf
++  // CHECK-NEXT: affine.store
+   // CHECK-NEXT: }
+   // CHECK-NEXT: }
+ 
+@@ -321,11 +316,11 @@
+   // CHECK-NEXT: arith.constant
+   // CHECK-NEXT: affine.for
+   // CHECK-NEXT: }
+-  // CHECK-NEXT: %[[ADD:.*]] = arith.addf
+-  // CHECK-NEXT: arith.addf %[[ADD]], %[[ADD]]
+   // CHECK-NEXT: affine.for
+   // CHECK-NEXT: affine.if
++  // CHECK-NEXT: arith.addf
+   // CHECK-NEXT: affine.if
++  // CHECK-NEXT: arith.addf
+   // CHECK-NEXT: }
+   // CHECK-NEXT: }
+ 
+@@ -354,15 +349,15 @@
+ 
+   // CHECK: memref.alloc
+   // CHECK-NEXT: arith.constant
+-  // CHECK-NEXT: %[[ADD:.*]] = arith.addf
+-  // CHECK-NEXT: arith.addf %[[ADD]], %[[ADD]]
+   // CHECK-NEXT: affine.for
+   // CHECK-NEXT: affine.for
+   // CHECK-NEXT: affine.if
+-  // CHECK-NEXT: affine.store %[[ADD]]
++  // CHECK-NEXT: arith.addf
++  // CHECK-NEXT: affine.store
+   // CHECK-NEXT: affine.if
++  // CHECK-NEXT: arith.addf
+   // CHECK-NEXT: } else {
+-  // CHECK-NEXT: affine.store %[[ADD]]
++  // CHECK-NEXT: affine.store
+   // CHECK-NEXT: }
+   // CHECK-NEXT: }
+   // CHECK-NEXT: }
+@@ -498,14 +493,10 @@
+   // CHECK-NEXT: arith.constant 0 : i32
+   // CHECK-NEXT: %[[CST_42:.*]] = arith.constant 42 : i32
+   // CHECK-NEXT: %[[CST_7:.*]] = arith.constant 7 : index
+-  // CHECK-NEXT: %[[ADD:.*]] = arith.addi %[[CST_42]], %[[CST_42]] : i32
+-  // CHECK-NEXT: %[[POISON:.*]] = ub.poison : i32
+   // CHECK-NEXT: scf.for %[[IV:.*]] = %{{.*}} to %{{.*}}
+   // CHECK-NEXT: %[[CMP:.*]] = arith.cmpi ult, %[[IV]], %[[CST_7]]
+   // CHECK-NEXT: %[[IF:.*]] = scf.if %[[CMP]]
+-  // CHECK-NEXT: scf.yield %[[ADD]]
+-  // CHECK-NEXT: } else {
+-  // CHECK-NEXT: scf.yield %[[POISON]]
++  // CHECK-NEXT: arith.addi %[[CST_42]], %[[CST_42]] : i32
+   // CHECK: arith.addi %{{.*}}, %[[IF]]
+ 
+   return %sum_result : i32
+@@ -1591,224 +1582,6 @@
+   }
+   func.return %final : vector<4x4xf32>
+ }
+-
+-// -----
+-
+-// Invariant ops are hoisted out of regions of ops that stay in the loop.
+-
+-// CHECK-LABEL: func @hoist_from_scf_if(
+-//  CHECK-SAME:     %[[A:.*]]: i32, %[[B:.*]]: i32,
+-//       CHECK:   %[[MUL:.*]] = arith.muli %[[A]], %[[B]]
+-//       CHECK:   scf.for
+-//       CHECK:     scf.if
+-//       CHECK:       memref.store %[[MUL]]
+-func.func @hoist_from_scf_if(%a: i32, %b: i32, %buf: memref<?xi32>,
+-                             %lb: index, %ub: index, %step: index) {
+-  scf.for %i = %lb to %ub step %step {
+-    %cond = arith.cmpi sgt, %i, %lb : index
+-    scf.if %cond {
+-      %m = arith.muli %a, %b : i32
+-      memref.store %m, %buf[%i] : memref<?xi32>
+-    }
+-  }
+-  return
+-}
+-
+-// -----
+-
+-// CHECK-LABEL: func @hoist_from_execute_region(
+-//  CHECK-SAME:     %[[A:.*]]: i32, %[[B:.*]]: i32,
+-//       CHECK:   %[[MUL:.*]] = arith.muli %[[A]], %[[B]]
+-//       CHECK:   scf.for
+-//       CHECK:     scf.execute_region
+-//       CHECK:       memref.store %[[MUL]]
+-func.func @hoist_from_execute_region(%a: i32, %b: i32, %buf: memref<?xi32>,
+-                                     %lb: index, %ub: index, %step: index) {
+-  scf.for %i = %lb to %ub step %step {
+-    scf.execute_region {
+-      %m = arith.muli %a, %b : i32
+-      memref.store %m, %buf[%i] : memref<?xi32>
+-      scf.yield
+-    }
+-  }
+-  return
+-}
+-
+-// -----
+-
+-// The enclosing loop can be any loop-like op.
+-
+-// CHECK-LABEL: func @hoist_from_scf_if_in_parallel(
+-//  CHECK-SAME:     %[[A:.*]]: i32, %[[B:.*]]: i32,
+-//       CHECK:   %[[ADD:.*]] = arith.addi %[[A]], %[[B]]
+-//       CHECK:   scf.parallel
+-//       CHECK:     scf.if
+-//       CHECK:       memref.store %[[ADD]]
+-func.func @hoist_from_scf_if_in_parallel(%a: i32, %b: i32,
+-                                         %buf: memref<?xi32>, %lb: index,
+-                                         %ub: index, %step: index) {
+-  scf.parallel (%i) = (%lb) to (%ub) step (%step) {
+-    %cond = arith.cmpi eq, %i, %lb : index
+-    scf.if %cond {
+-      %add = arith.addi %a, %b : i32
+-      memref.store %add, %buf[%i] : memref<?xi32>
+-    }
+-  }
+-  return
+-}
+-
+-// -----
+-
+-// Invariant ops are hoisted out of the whole loop nest.
+-
+-// CHECK-LABEL: func @hoist_from_affine_if_in_loop_nest(
+-//  CHECK-SAME:     %[[A:.*]]: f32,
+-//       CHECK:   %[[ADD:.*]] = arith.addf %[[A]], %[[A]]
+-//       CHECK:   affine.for
+-//       CHECK:     affine.for
+-//       CHECK:       affine.if
+-//       CHECK:         affine.store %[[ADD]]
+-func.func @hoist_from_affine_if_in_loop_nest(%a: f32, %buf: memref<10xf32>) {
+-  affine.for %i = 0 to 10 {
+-    affine.for %j = 0 to 10 {
+-      affine.if affine_set<(d0, d1) : (d1 - d0 >= 0)>(%i, %i) {
+-        %add = arith.addf %a, %a : f32
+-        affine.store %add, %buf[%i] : memref<10xf32>
+-      }
+-    }
+-  }
+-  return
+-}
+-
+-// -----
+-
+-// Chains of invariant ops are hoisted across nesting levels.
+-
+-// CHECK-LABEL: func @hoist_chain_across_nested_ifs(
+-//  CHECK-SAME:     %[[A:.*]]: i32, %[[B:.*]]: i32,
+-//       CHECK:   %[[MUL:.*]] = arith.muli %[[A]], %[[B]]
+-//       CHECK:   %[[ADD:.*]] = arith.addi %[[MUL]], %[[A]]
+-//       CHECK:   %[[SUB:.*]] = arith.subi %[[ADD]], %[[B]]
+-//       CHECK:   scf.for %[[I:.*]] =
+-//       CHECK:     scf.if
+-//       CHECK:       scf.if
+-//       CHECK:         memref.store %[[SUB]]
+-//       CHECK:       %[[CAST:.*]] = arith.index_cast %[[I]]
+-//       CHECK:       %[[VAR:.*]] = arith.addi %[[ADD]], %[[CAST]]
+-//       CHECK:       memref.store %[[VAR]]
+-func.func @hoist_chain_across_nested_ifs(%a: i32, %b: i32, %buf: memref<?xi32>,
+-                                         %lb: index, %ub: index, %step: index) {
+-  scf.for %i = %lb to %ub step %step {
+-    %cond = arith.cmpi sgt, %i, %lb : index
+-    scf.if %cond {
+-      %m = arith.muli %a, %b : i32
+-      %s = arith.addi %m, %a : i32
+-      scf.if %cond {
+-        %t = arith.subi %s, %b : i32
+-        memref.store %t, %buf[%i] : memref<?xi32>
+-      }
+-      %iv = arith.index_cast %i : index to i32
+-      %v = arith.addi %s, %iv : i32
+-      memref.store %v, %buf[%i] : memref<?xi32>
+-    }
+-  }
+-  return
+-}
+-
+-// -----
+-
+-// A pure op with regions is hoisted as a whole.
+-
+-// CHECK-LABEL: func @hoist_pure_if_as_unit(
+-//  CHECK-SAME:     %[[A:.*]]: i32, %[[B:.*]]: i32, %[[C:.*]]: i1,
+-//       CHECK:   %[[X:.*]] = scf.if %[[C]]
+-//       CHECK:     arith.muli %[[A]], %[[B]]
+-//       CHECK:   scf.for
+-//       CHECK:     scf.if
+-//       CHECK:       memref.store %[[X]]
+-func.func @hoist_pure_if_as_unit(%a: i32, %b: i32, %c: i1,
+-                                 %buf: memref<?xi32>, %lb: index, %ub: index,
+-                                 %step: index) {
+-  scf.for %i = %lb to %ub step %step {
+-    %cond = arith.cmpi sgt, %i, %lb : index
+-    scf.if %cond {
+-      %x = scf.if %c -> (i32) {
+-        %m = arith.muli %a, %b : i32
+-        scf.yield %m : i32
+-      } else {
+-        scf.yield %a : i32
+-      }
+-      memref.store %x, %buf[%i] : memref<?xi32>
+-    }
+-  }
+-  return
+-}
+-
+-// -----
+-
+-// Non-speculatable ops stay under the condition that guards them.
+-
+-// CHECK-LABEL: func @do_not_hoist_divsi_from_scf_if(
+-//       CHECK:   scf.for
+-//       CHECK:     scf.if
+-//       CHECK:       arith.divsi
+-func.func @do_not_hoist_divsi_from_scf_if(%a: i32, %b: i32,
+-                                          %buf: memref<?xi32>, %lb: index,
+-                                          %ub: index, %step: index) {
+-  scf.for %i = %lb to %ub step %step {
+-    %cond = arith.cmpi sgt, %i, %lb : index
+-    scf.if %cond {
+-      %d = arith.divsi %a, %b : i32
+-      memref.store %d, %buf[%i] : memref<?xi32>
+-    }
+-  }
+-  return
+-}
+-
+-// -----
+-
+-// linalg.index depends on the enclosing linalg.generic and must stay in it.
+-
+-// CHECK-LABEL: func @do_not_hoist_linalg_index(
+-//       CHECK:   scf.for
+-//       CHECK:     linalg.generic
+-//       CHECK:       linalg.index
+-func.func @do_not_hoist_linalg_index(%buf: memref<?xindex>, %lb: index,
+-                                     %ub: index, %step: index) {
+-  scf.for %i = %lb to %ub step %step {
+-    linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>],
+-                    iterator_types = ["parallel"]}
+-        outs(%buf : memref<?xindex>) {
+-    ^bb0(%out: index):
+-      %idx = linalg.index 0 : index
+-      linalg.yield %idx : index
+-    }
+-  }
+-  return
+-}
+-
+-// -----
+-
+-// Ops in unreachable blocks may use values defined after the loop.
+-
+-// CHECK-LABEL: func @do_not_hoist_from_unreachable_block(
+-//       CHECK:   scf.for
+-//       CHECK:     scf.execute_region
+-//       CHECK:       arith.muli
+-func.func @do_not_hoist_from_unreachable_block(%a: i32, %lb: index,
+-                                               %ub: index,
+-                                               %step: index) -> i32 {
+-  scf.for %i = %lb to %ub step %step {
+-    scf.execute_region {
+-      scf.yield
+-    ^dead:
+-      %x = arith.muli %late, %a : i32
+-      scf.yield
+-    }
+-  }
+-  %late = arith.addi %a, %a : i32
+-  return %late : i32
+-}
+ 
+ // -----
+ 

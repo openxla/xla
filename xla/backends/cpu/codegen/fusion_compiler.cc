@@ -95,6 +95,7 @@ limitations under the License.
 #include "xla/backends/cpu/codegen/emitters/transforms/passes.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/tiled/transforms/passes.h"
+#include "xla/codegen/device_spec.h"
 #include "xla/codegen/emitters/ir/xla_attrs.h.inc"
 #include "xla/codegen/emitters/ir/xla_dialect.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
@@ -210,11 +211,6 @@ void AddScalarOptimizationPasses(mlir::OpPassManager& pm,
   // opportunities for LICM. This would not be necessary if LICM also moved
   // instructions over ifs.
   pm.addPass(mlir::createLoopInvariantCodeMotionPass());
-  // TODO(willfroom): Re-enable vectorization once b/431961172 is fixed.
-  // emitters::VectorizeLoadsAndStoresPassOptions vectorize_options;
-  // vectorize_options.target_type_ = "cpu";
-  // pm.addNestedPass<mlir::func::FuncOp>(
-  //     emitters::createVectorizeLoadsAndStoresPass(vectorize_options));
   pm.addPass(mlir::createCanonicalizerPass());
   pm.addPass(mlir::createCSEPass());
   pm.addNestedPass<mlir::func::FuncOp>(cpu::createAddLoopUnrollFlagsPass());
@@ -263,14 +259,13 @@ void AddGenericLoweringPasses(mlir::OpPassManager& pm, bool fast_min_max,
 // The resulting IR can then be translated to native LLVM.
 static void AddScalarLoweringPasses(mlir::OpPassManager& pm,
                                     int32_t vector_width, bool fast_min_max,
-                                    absl::string_view cpu_features) {
+                                    absl::string_view cpu_features,
+                                    const CpuDeviceSpec& cpu_device_spec) {
   pm.addNestedPass<mlir::func::FuncOp>(
       emitters::createConvertPureCallOpsPass());
   pm.addPass(cpu::createLowerToLLVMPass(
       cpu::LowerToLLVMPassOptions{/*prefer_vector_width =*/vector_width}));
-  emitters::LowerTensorsPassOptions lower_tensors_options;
-  lower_tensors_options.target_type_ = "cpu";
-  pm.addPass(emitters::createLowerTensorsPass(lower_tensors_options));
+  pm.addPass(cpu::createLowerTensorsPass(cpu_device_spec));
   pm.addPass(mlir::createConvertComplexToStandardPass());
   pm.addPass(emitters::createMergePointersToSameSlicePass());
 
@@ -343,6 +338,9 @@ void AddXtileToVectorPasses(mlir::OpPassManager& pm, int32_t vector_width) {
 void AddVectorToLLVMPasses(mlir::OpPassManager& pm, bool fast_min_max,
                            int32_t vector_width,
                            absl::string_view cpu_features) {
+  pm.addPass(cpu::createNormalizeVectorContractPass());
+  pm.addNestedPass<mlir::func::FuncOp>(cpu::createHoistGemvReductionPass(
+      cpu::HoistGemvReductionPassOptions{/*vector_width=*/vector_width}));
   pm.addNestedPass<mlir::func::FuncOp>(
       mlir::vector::createLowerVectorMultiReductionPass(
           mlir::vector::VectorMultiReductionLowering::InnerParallel));
@@ -357,6 +355,8 @@ void AddVectorToLLVMPasses(mlir::OpPassManager& pm, bool fast_min_max,
   pm.addPass(cpu::createUnrollVectorsPass());
   // Get rid of unit dimensions.
   pm.addPass(cpu::createDropVectorUnitDimsPass());
+  pm.addNestedPass<mlir::func::FuncOp>(
+      cpu::createInterchangeReductionLoopPass());
   pm.addPass(mlir::createConvertVectorToSCFPass(
       mlir::VectorTransferToSCFOptions().enableFullUnroll(true)));
   pm.addPass(mlir::createCanonicalizerPass());
@@ -402,7 +402,8 @@ FusionCompiler::FusionCompiler(mlir::MLIRContext* context, Options options,
         std::make_unique<ModuleCallbackPass>(hlo_module_, "post-optimization"));
   }
   AddScalarLoweringPasses(scalar_pass_manager_, options_.vector_width,
-                          options_.fast_min_max, options_.cpu_features);
+                          options_.fast_min_max, options_.cpu_features,
+                          options_.cpu_device_spec);
   scalar_pass_manager_.addInstrumentation(
       std::make_unique<TraceInstrumentation>());
 

@@ -104,12 +104,23 @@ tf_proto_library(
 )
 
 cc_library(
+    name = "xla_sharding_serdes_util",
+    hdrs = ["xla_sharding_serdes_util.h"],
+    compatible_with = get_compatible_with_portable(),
+    visibility = ["//visibility:private"],
+    deps = [
+        "//xla:xla_data_proto_cc",
+    ],
+)
+
+cc_library(
     name = "xla_sharding_serdes",
     srcs = ["xla_sharding_serdes.cc"],
     compatible_with = get_compatible_with_portable(),
     deps = [
         ":xla_ifrt",
         ":xla_sharding_proto_cc",
+        ":xla_sharding_serdes_util",
         "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/python/ifrt",
@@ -132,12 +143,13 @@ cc_library(
     compatible_with = get_compatible_with_portable(),
     deps = [
         ":xla_ifrt",
+        ":xla_sharding_serdes_util",
         ":xla_sharding_spec_proto_cc",
+        "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/python/ifrt:rtti",
         "//xla/python/ifrt:serdes",
         "//xla/python/ifrt:serdes_version",
-        "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
@@ -356,6 +368,7 @@ cc_library(
         "//xla/pjrt:pjrt_executable",
         "//xla/python/ifrt",
         "//xla/python/ifrt:basic_device_list",
+        "//xla/python/ifrt:custom_options_util",
         "//xla/python/ifrt:serdes",
         "//xla/python/ifrt:serdes_proto_cc",
         "//xla/python/ifrt:serdes_test_util",
@@ -373,6 +386,7 @@ cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:cord",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
@@ -395,6 +409,7 @@ xla_cc_test(
     deps = [
         ":pjrt_cpu_client_multi_process_test_lib",
         ":xla_ifrt",
+        "//xla:array",
         "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/ir:tile_assignment",
@@ -404,6 +419,7 @@ xla_cc_test(
         "//xla/python/ifrt:tuple_impl_test_lib",
         "//xla/tsl/platform:errors",
         "@com_google_absl//absl/hash:hash_testing",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
@@ -419,6 +435,8 @@ xla_cc_test(
         "//xla:array",
         "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/ir:mesh_and_axis",
+        "//xla/hlo/ir:named_sharding",
         "//xla/hlo/ir:tile_assignment",
         "//xla/python/ifrt",
         "//xla/python/ifrt:device_test_util",
@@ -574,6 +592,7 @@ cc_library(
         ":gpu_xla_executable_abi_version_serdes",
         ":pjrt_attribute_map_util",
         ":pjrt_buffer_hash_util",
+        ":pjrt_custom_options",
         ":pjrt_dtype",
         ":pjrt_layout",
         ":pjrt_layout_serdes",
@@ -623,6 +642,7 @@ cc_library(
         "//xla/python/ifrt:basic_device_list",
         "//xla/python/ifrt:buffer_hash_util",
         "//xla/python/ifrt:client_impl_util",
+        "//xla/python/ifrt:custom_options_util",
         "//xla/python/ifrt:serdes_version",
         "//xla/python/ifrt:serdes_week_4_old_version_accessor",
         "//xla/python/ifrt:sharding_serdes",
@@ -750,6 +770,18 @@ xla_cc_test(
         ":pjrt_cpu_client_multi_process_test_lib",
         "//xla/tsl/platform:test_main",
     ],
+)
+
+cc_library(
+    name = "pjrt_custom_options",
+    srcs = ["pjrt_custom_options.cc"],
+    hdrs = ["pjrt_custom_options.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [
+        "//xla/python/ifrt:custom_options_util",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+    alwayslink = True,
 )
 
 cc_library(
@@ -893,6 +925,7 @@ cc_library(
         "//xla/tsl/concurrency:ref_count",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -912,6 +945,7 @@ xla_cc_test(
         ":basic_string_array",
         ":pjrt_cpu_client_multi_process_test_lib",
         "//xla:future",
+        "//xla/pjrt:host_memory_spaces",
         "//xla/python/ifrt",
         "//xla/python/ifrt:cleanup",
         "//xla/python/ifrt:test_util",

@@ -88,8 +88,8 @@ class MockArray : public RTTIExtends<MockArray, Array> {
   MOCK_METHOD(const Shape&, shape, (), (const, final));
   MOCK_METHOD(const Sharding&, sharding, (), (const, final));
   MOCK_METHOD(ShardingRef, shared_ptr_sharding, (), (const, final));
-  MOCK_METHOD(absl::StatusOr<std::shared_ptr<const xla::PjRtLayout>>,
-              pjrt_layout, (), (const, final));
+  MOCK_METHOD(absl_nullable std::shared_ptr<const xla::PjRtLayout>, pjrt_layout,
+              (), (const, final));
   MOCK_METHOD(LayoutRef, layout, (), (const, final));
   MOCK_METHOD(UserContextRef, user_context, (), (const, final));
   MOCK_METHOD(absl::StatusOr<std::optional<int64_t>>, ByteSize, (),
@@ -166,9 +166,6 @@ class MockClient : public RTTIExtends<MockClient, Client> {
                HostBufferSemantics semantics,
                std::shared_ptr<const void> host_buffer_hold),
               (final));
-  // Expose the base class's `MakeArrayFromHostBuffer` overloads.
-  using xla::ifrt::Client::MakeArrayFromHostBuffer;
-
   MOCK_METHOD(absl::StatusOr<std::vector<ArrayRef>>,
               MakeArraysFromHostBufferShards,
               (absl::Span<MakeArraysFromHostBufferShardsSpec> specs,
@@ -404,6 +401,8 @@ class MockExecutable : public RTTIExtends<MockExecutable, Executable> {
       GetOutputLayouts, (), (const, final));
   MOCK_METHOD(absl::StatusOr<std::vector<std::shared_ptr<HloModule>>>,
               GetHloModules, (), (const, final));
+  MOCK_METHOD(absl::StatusOr<std::vector<std::vector<absl::string_view>>>,
+              GetOutputMemoryKinds, (), (const, final));
   MOCK_METHOD(absl::StatusOr<xla::ifrt::AttributeMap>, GetCostAnalysis, (),
               (const, final));
 

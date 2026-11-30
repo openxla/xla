@@ -33,6 +33,7 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/log/vlog_is_on.h"
+#include "absl/numeric/bits.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -52,6 +53,7 @@ limitations under the License.
 #include "xla/backends/gpu/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/cost_model/gpu_performance_model_base.h"
 #include "xla/backends/gpu/cost_model/triton_emitter_constraints.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/tiling/tile.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/tiling/tiling_space.h"
@@ -64,15 +66,15 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_print_options.h"
+#include "xla/hlo/transforms/instruction_fusion.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/layout_util.h"
 #include "xla/primitive_util.h"
+#include "xla/service/collective_ops_utils.h"
 #include "xla/service/decision.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/hlo_cost_analysis.h"
-#include "xla/service/instruction_fusion.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
@@ -90,7 +92,7 @@ using ::xla::xtile::GetTilingSpaceConcreteSizes;
 
 namespace {
 
-namespace dot_model = ::xla::gpu::gpu_dot_fusion_cost_model::detail;
+namespace dot_model = ::xla::gpu::gpu_dot_fusion_cost_model;
 
 // Information about an operand read.
 struct OperandReadInfo {
@@ -237,6 +239,15 @@ llvm::SmallVector<int64_t> GetTilingSpaceVariableValues(
 // the future.
 constexpr double kFractionOfRegistersEstimatedForBoundaryAndIotaTiles = 0.4;
 
+// Number of 32-bit registers needed to store 1 element of the tile. 64-bit
+// types use two registers per element. Sub-32-bit types are unpacked to one
+// value per register.
+int64_t NumRegistersPerElement(const TiledHloInstruction& tiled_hlo) {
+  return CeilOfRatio(
+      primitive_util::BitWidth(GetFirstShape(tiled_hlo.hlo()).element_type()),
+      32);
+}
+
 // Checks if the tile is too large to fit in registers and would result in
 // spilling.
 //
@@ -260,13 +271,6 @@ bool DoesTileFitInRegisters(int64_t tile_size,
           ? kFractionOfRegistersEstimatedForBoundaryAndIotaTiles
           : 1.0;
 
-  // Number of 32-bit registers needed to store 1 element of the tile. 64-bit
-  // types use two registers per element. Sub-32-bit types are unpacked to one
-  // value per register.
-  int64_t num_registers_per_element = CeilOfRatio(
-      primitive_util::BitWidth(GetFirstShape(tiled_hlo.hlo()).element_type()),
-      32);
-
   // Register allocation happens at PTX->SASS level, so we can't know the exact
   // number of registers used by a kernel. We make a few assumptions about the
   // kernel we will generate (this may not hold in the future):
@@ -280,7 +284,7 @@ bool DoesTileFitInRegisters(int64_t tile_size,
   // TODO(b/363194951): Check how many registers we need for scratch memory
   // for indexing computation and expensive instructions like exponential or
   // cosine.
-  return num_registers_per_element * tile_size <=
+  return NumRegistersPerElement(tiled_hlo) * tile_size <=
          fraction_of_registers_available *
              device_info.registers_per_block_limit();
 }
@@ -582,6 +586,15 @@ int64_t EstimateSharedMemoryUsagePerBlockImpl(
   return std::max(transpose_shmem_per_block, reduce_shmem_per_block);
 }
 
+// Returns the number of dimensions that the reductions of the fusion reduce.
+int64_t NumReductionDimensions(const TilingSpace& tiling_space) {
+  return absl::c_count_if(
+      tiling_space.dimensions(), [](const TilingSpace::DimensionInfo& dim) {
+        return dim.type == TilingSpace::DimensionSemantics::kSequential &&
+               dim.hlo->opcode() == HloOpcode::kReduce;
+      });
+}
+
 }  // namespace
 
 namespace internal {
@@ -714,6 +727,63 @@ int64_t GetConcatLoopCopies(const TiledHloRegion& region) {
   return copies;
 }
 
+// Estimates the shared-memory bank-conflict serialization factor for one tile
+// of a pipelined dot operand.
+int64_t GetSmemBankConflictMultiplier(const Shape& shape,
+                                      absl::Span<const int64_t> tile_sizes,
+                                      absl::Span<const int64_t> tile_strides,
+                                      int64_t padded_elements,
+                                      int64_t num_threads) {
+  const int64_t bit_width = primitive_util::BitWidth(shape.element_type());
+  // Shared-memory transpose bank conflicts only affect 2D+ tiles loaded via
+  // `cp.async` (which requires >= 4-byte elements).
+  if (shape.dimensions().size() < 2 || bit_width < 32) {
+    return 1;
+  }
+  const int64_t minor_dim = shape.layout().minor_to_major().front();
+  const int64_t padded_minor = llvm::PowerOf2Ceil(tile_sizes[minor_dim]);
+  // Vector loads require contiguous elements and an even minor dimension so
+  // every minor-dimension slice starts at a 2-element-aligned address.
+  const bool can_vectorize =
+      tile_strides[minor_dim] == 1 && shape.dimensions(minor_dim) % 2 == 0;
+  // Holding multiple minor-dimension elements per thread keeps the minor
+  // dimension contiguous in shared memory, avoiding bank conflicts:
+  // https://github.com/triton-lang/triton/blob/f8cddb947b471d6902a39f62d0894d1e552e5e75/include/triton/Dialect/TritonGPU/IR/TritonGPUAttrDefs.td#L886-L887
+  if (can_vectorize || padded_minor > num_threads) {
+    return 1;
+  }
+  // In the transposed shared-memory tile, consecutive threads along the minor
+  // dimension write one major row apart, colliding on the same bank.
+  const int64_t padded_major = padded_elements / padded_minor;
+  const int64_t stride_banks = (padded_major * bit_width) / kBankBitwidth;
+  return std::min({kNumShmemBanks, padded_minor, stride_banks});
+}
+
+// Estimates shared-memory traffic (1 write + 1 read) for one tile of a
+// pipelined dot operand.
+int64_t GetPipelinedLeafSmemBytesPerTile(const Shape& shape,
+                                         absl::Span<const int64_t> tile_sizes,
+                                         absl::Span<const int64_t> tile_strides,
+                                         int64_t num_threads) {
+  const int64_t bit_width = primitive_util::BitWidth(shape.element_type());
+  const int64_t padded_elements = GetPaddedTileSize(tile_sizes);
+  const int64_t tile_bytes =
+      CeilOfRatio<int64_t>(padded_elements * bit_width, 8);
+  const int64_t bank_conflict_multiplier = GetSmemBankConflictMultiplier(
+      shape, tile_sizes, tile_strides, padded_elements, num_threads);
+  return 2 * bank_conflict_multiplier * tile_bytes;
+}
+
+// Estimates shared-memory transfer time at peak bank bandwidth across all SMs.
+absl::Duration EstimateSmemTime(int64_t smem_bytes,
+                                const se::DeviceDescription& device_info) {
+  constexpr int64_t kBytesPerClockPerSm = kNumShmemBanks * (kBankBitwidth / 8);
+  double clock_hz = device_info.clock_rate_ghz() * 1e9;
+  double smem_bytes_per_sec =
+      device_info.core_count() * kBytesPerClockPerSm * clock_hz;
+  return absl::Seconds(smem_bytes / smem_bytes_per_sec);
+}
+
 // Computes block launch resource footprints and dot runtime estimates.
 absl::StatusOr<DotEstimates> BuildDotEstimates(
     const TiledHloInstruction* tiled_hlo, int64_t num_launched_blocks,
@@ -832,6 +902,44 @@ int64_t EstimateL2BytesRead(int64_t logical_bytes_read, double dram_utilization,
              : logical_bytes_read;
 }
 
+// Returns the number of blocks that are resident on a core at the same time,
+// limited by the threads, registers and shared memory of the core. A block is
+// assumed to need the registers that hold its largest tile.
+double ResidentBlocksPerCore(const TiledHloComputation& tiled_hlo_computation,
+                             const BlockLevelParameters& block_level_parameters,
+                             int64_t shared_memory_per_block,
+                             int64_t num_blocks,
+                             const se::DeviceDescription& device_info) {
+  int64_t largest_tile_registers = 1;
+  ForEachInstructionInTiledHloComputation(
+      tiled_hlo_computation, /*num_blocks_at_root=*/0,
+      [&](const TiledHloInstruction* tiled_hlo,
+          const RegionExecutionInfo& /*info_cur_hlo*/, bool /*in_dot_region*/) {
+        largest_tile_registers = std::max(
+            largest_tile_registers, NumRegistersPerElement(*tiled_hlo) *
+                                        GetStaticPaddedTileSize(*tiled_hlo));
+      });
+
+  // Reuse the occupancy calculation of the dot cost model. It only depends on
+  // the threads, registers and shared memory of a block and on the limits of
+  // the core, not on what the block computes.
+  dot_model::LaunchConfig launch_config;
+  launch_config.num_warps = block_level_parameters.num_warps;
+  launch_config.shared_memory_per_block_bytes = shared_memory_per_block;
+  launch_config.registers_per_thread =
+      CeilOfRatio(largest_tile_registers,
+                  block_level_parameters.num_warps * WarpSize(device_info));
+  const int64_t max_resident_blocks =
+      dot_model::CalculateSmOccupancy(launch_config, device_info)
+          .active_blocks_per_sm;
+  // The blocks are spread over all the cores, so a kernel with few blocks
+  // leaves a core with fewer blocks than it can hold. A busy core has at least
+  // one.
+  return std::clamp<double>(
+      static_cast<double>(num_blocks) / device_info.core_count(), 1.0,
+      max_resident_blocks);
+}
+
 absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
     const HloFusionAdaptor& fusion_adaptor,
     const TiledHloComputation& tiled_hlo_computation,
@@ -849,7 +957,10 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
   int64_t flops = 0;
   int64_t bytes_read = 0;
   int64_t dot_l2_bytes_read = 0;
+  int64_t dot_smem_bytes = 0;
   int64_t num_blocks = tiled_hlo_computation.num_output_tiles();
+  const int64_t num_threads =
+      block_level_parameters.num_warps * WarpSize(device_info);
 
   DotEstimates dot_estimates;
 
@@ -945,6 +1056,13 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
         if (in_dot_region) {
           dot_l2_bytes_read += EstimateL2BytesRead(
               tile_bytes_read, dram_utilization, device_info);
+          absl::StatusOr<llvm::SmallVector<int64_t>> tile_strides =
+              tiled_hlo->tile(0).GetStaticTileStrides();
+          CHECK_OK(tile_strides);
+          dot_smem_bytes +=
+              num_blocks_cur_hlo *
+              GetPipelinedLeafSmemBytesPerTile(hlo->shape(), *tile_sizes,
+                                               *tile_strides, num_threads);
         }
         RecordOperandRead(hlo, tile_bytes_read, dram_utilization,
                           n_bytes_total_map);
@@ -961,9 +1079,8 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
   }
 
   absl::Duration compute_time =
-      GpuPerformanceModelBase::ComputeTime(
-          device_info, flops, num_blocks,
-          block_level_parameters.num_warps * WarpSize(device_info)) +
+      GpuPerformanceModelBase::ComputeTime(device_info, flops, num_blocks,
+                                           num_threads) +
       dot_estimates.compute_time;
 
   absl::Duration read_time;
@@ -972,6 +1089,10 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
   double compute_utilization = 0.0;
   double memory_utilization = 0.0;
   const bool has_dot = dot_estimates.k_loop_iterations > 0;
+  const int64_t estimated_shared_memory_per_block =
+      has_dot ? dot_estimates.shared_memory_per_block_bytes
+              : internal::EstimateSharedMemoryUsagePerBlock(
+                    tiled_hlo_computation, device_info);
   if (has_dot) {
     // Triton fails to compile kernels whose shared memory exceeds the per-block
     // opt-in limit.
@@ -1016,9 +1137,7 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
     const int64_t blocks_per_sm =
         std::min(occupancy.active_blocks_per_sm,
                  CeilOfRatio<int64_t>(num_blocks, device_info.core_count()));
-    const int64_t active_threads_per_sm = blocks_per_sm *
-                                          block_level_parameters.num_warps *
-                                          WarpSize(device_info);
+    const int64_t active_threads_per_sm = blocks_per_sm * num_threads;
     // TODO(b/581767811): Replace with a throughput-based SIMT compute model.
     constexpr int64_t kEmpiricalSimtComputeDivisor = 8;
     absl::Duration prologue_compute_time =
@@ -1039,6 +1158,13 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
             launch_config, mainloop_compute_time,
             dot_model::HbmEstimates{dot_dram_read_time, absl::ZeroDuration()},
             device_info);
+    // Only multi-stage, multi-iteration K-loops are software-pipelined through
+    // shared memory (single-iteration loops are unrolled).
+    if (block_level_parameters.num_stages > 1 &&
+        dot_estimates.k_loop_iterations > 1) {
+      mainloop_time = std::max(mainloop_time,
+                               EstimateSmemTime(dot_smem_bytes, device_info));
+    }
     // The epilogue (operand reads and output writes) runs after the K loop and
     // doesn't overlap with it.
     absl::Duration pipelined_loop_time = mainloop_time + post_mainloop_time;
@@ -1069,12 +1195,19 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
     write_time = ComputeOutputWriteTime(roots, device_info, shape_size);
     exec_time = GpuPerformanceModelBase::CombineComputeAndMemoryAccessTime(
         compute_time, read_time + write_time);
+    // Occupancy is only estimated for fusions with reductions. We should
+    // consider expanding this to other fusions.
+    if (NumReductionDimensions(tiled_hlo_computation.tiling_space()) > 0) {
+      // Blocks are not pipelined, so the compute of a block only overlaps with
+      // the memory accesses of the other blocks resident on the same core.
+      const absl::Duration overlap =
+          compute_time + read_time + write_time - exec_time;
+      exec_time += overlap / ResidentBlocksPerCore(
+                                 tiled_hlo_computation, block_level_parameters,
+                                 estimated_shared_memory_per_block, num_blocks,
+                                 device_info);
+    }
   }
-
-  const int64_t estimated_shared_memory_per_block =
-      has_dot ? dot_estimates.shared_memory_per_block_bytes
-              : internal::EstimateSharedMemoryUsagePerBlock(
-                    tiled_hlo_computation, device_info);
 
   return EstimateRunTimeData{
       /*flops=*/flops + dot_flops,
@@ -1091,15 +1224,6 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
       /*memory_utilization=*/memory_utilization};
 }
 
-// TODO(b/534676634): Support multi-reduction and multi-dimension reduction
-// fusions. When supporting multi-reduction fusions, `sequential_tile_sizes`
-// must be ordered in the reverse post-order that the merged fusion computation
-// will have after `MergeFusionInstruction` (e.g., via a post-order DFS from
-// `fusion_adaptor.GetRoots()` following
-// `HloInstructionAdaptor::GetOperands()`), because
-// `HloFusionAdaptor::MakeInstructionPostOrder()` on a producer-consumer adaptor
-// concatenates the producer's post-order before the consumer's post-order,
-// which can differ from the post-order of the merged computation.
 std::vector<int64_t> GetSequentialTileSizes(
     const TiledHloComputation& tiled_hlo_computation) {
   const TilingSpace& tiling_space = tiled_hlo_computation.tiling_space();
@@ -1116,7 +1240,7 @@ std::vector<int64_t> GetSequentialTileSizes(
   // An empty result means that the sequential dimensions are not tiled. Keep it
   // empty when every sequential dimension is covered by a single tile, so that
   // the config of such tilings is the same as before reduction tiling.
-  if (all_dimensions_untiled || sequential_tile_sizes.size() != 1) {
+  if (all_dimensions_untiled) {
     return {};
   }
   return sequential_tile_sizes;
@@ -1192,45 +1316,44 @@ absl::StatusOr<std::optional<TiledRunTimeData>> EstimateTiledRunTimeDataImpl(
   return TiledRunTimeData{estimate_run_time_data, block_level_parameters};
 }
 
-// Returns the candidate tile sizes for a single-dimension reduction `dim`,
-// pruning sequential tile sizes that are unlikely to be profitable to reduce
-// search time. This is an empirical heuristic rather than a strict
-// guarantee—the pruned tilings are not deterministically worse in all cases,
-// but the underlying intuition holds well across current benchmarks and model
-// workloads.
-absl::StatusOr<std::vector<int64_t>> PruneUnprofitableReductionTileSizes(
+// Returns the tile sizes to consider for the reduction dimension `dim`: its
+// full size (untiled), plus one smaller size if tiling is expected to pay off.
+std::vector<int64_t> SelectReductionTileSizes(
     const TilingSpace::DimensionInfo& dim) {
   const Shape& operand_shape = dim.hlo->operand(0)->shape();
   const int64_t reduction_size = dim.dimension_size;
-  const int64_t minor_dim = LayoutUtil::Minor(operand_shape.layout(), 0);
-  const bool is_contiguous = dim.hlo->dimensions(0) == minor_dim;
-
-  if (is_contiguous) {
-    // For a contiguous reduction, small power-of-two dimensions (<= 256)
-    // already have coalesced reads and no power-of-two padding waste when
-    // untiled. Non-power-of-two dimensions in (128, 256) pad to 256 when
-    // untiled (wasting up to nearly half the tile), so tiling them remains
-    // worthwhile. When tiled, tiles < 16 under-utilize a warp and add loop
-    // overhead without improving coalescing.
-    if (reduction_size > 256 ||
-        (reduction_size > 128 &&
-         !llvm::isPowerOf2_64(static_cast<uint64_t>(reduction_size)))) {
-      return GetPowerOf2TileSizesInRange(reduction_size,
-                                         /*min_tile_size=*/16);
+  int64_t minor_parallel_elements = 1;
+  for (int64_t phys_dim : LayoutUtil::MinorToMajor(operand_shape)) {
+    if (phys_dim == dim.hlo->dimensions(0)) {
+      break;
     }
-  } else {
-    // For a strided reduction, tiling the reduction dimension lowers register
-    // pressure so the minor (parallel) dimension can use a larger tile for
-    // coalesced reads. Keep reduction tilings only when the reduction
-    // dimension is large enough to constrain registers and the minor
-    // dimension is large enough to benefit from a wider tile.
-    const int64_t minor_dim_size = operand_shape.dimensions(minor_dim);
-    if (reduction_size > 256 ||
-        (reduction_size >= 64 && minor_dim_size >= 128)) {
-      return GetPowerOf2TileSizesInRange(reduction_size);
+    minor_parallel_elements *= operand_shape.dimensions(phys_dim);
+  }
+  // Strided reductions can trade a smaller sequential reduction tile for a
+  // wider coalesced parallel tile; contiguous reductions remain untiled. The
+  // `> 64` and `>= 32` cut-offs are empirical heuristics.
+  if (reduction_size <= 64 || minor_parallel_elements < 32) {
+    return {reduction_size};
+  }
+  // Tiled reduction loops accumulate across iterations in the output element
+  // type, which below 32 bits is only exact for min/max. Other reducers produce
+  // wrong results: e.g. a bf16 sum stops growing once the accumulator is much
+  // larger than the partial sum of one iteration.
+  const PrimitiveType type = dim.hlo->shape().element_type();
+  if (primitive_util::IsFloatingPointType(type) &&
+      primitive_util::BitWidth(type) <= 16) {
+    const std::optional<ReductionKind> kind =
+        MatchReductionComputation(dim.hlo->to_apply());
+    if (kind != ReductionKind::MIN && kind != ReductionKind::MAX) {
+      return {reduction_size};
     }
   }
-  return std::vector<int64_t>{reduction_size};
+  // A loop of 16 to 31 iterations for any dimension size: the tile that has to
+  // fit in registers is at least 16 times smaller than the untiled one, so the
+  // parallel tile can be that much wider. 16 is an empirical heuristic.
+  const int64_t tiled_size =
+      absl::bit_floor(static_cast<uint64_t>(reduction_size / 16));
+  return {reduction_size, tiled_size};
 }
 
 // Whether the tiling search for `fusion_adaptor` should enumerate tile sizes
@@ -1301,15 +1424,7 @@ FilterAndSortCandidates(
 
   absl::c_stable_sort(
       candidates, [](const TiledRunTimeData& a, const TiledRunTimeData& b) {
-        if (a.runtime_data.exec_time != b.runtime_data.exec_time) {
-          return a.runtime_data.exec_time < b.runtime_data.exec_time;
-        }
-        // Break exact ties towards larger contracting dimension tiles
-        // (currently reductions and scans), if they exist, i.e. fewer
-        // iterations of the sequential loop, whose per-iteration overhead the
-        // model does not charge.
-        return Product(a.block_level_parameters.sequential_tile_sizes) >
-               Product(b.block_level_parameters.sequential_tile_sizes);
+        return a.runtime_data.exec_time < b.runtime_data.exec_time;
       });
   if (VLOG_IS_ON(2)) {
     const std::string fusion_name = GetFusionRootName(fusion_adaptor);
@@ -1428,16 +1543,18 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
       base->tiling_space,
       TilingSpace::Create(fusion_adaptor, base->context.get()));
 
-  // TODO(b/534676634): Lift `num_reduction_dims == 1` once multi-reduction and
-  // multi-dimension reduction fusions are supported.
-  const int64_t num_reduction_dims = absl::c_count_if(
-      base->tiling_space->dimensions(),
-      [](const TilingSpace::DimensionInfo& dim) {
-        return dim.type == TilingSpace::DimensionSemantics::kSequential &&
-               dim.hlo->opcode() == HloOpcode::kReduce;
-      });
+  // `sequential_tile_sizes` has one entry per sequential dimension, and
+  // `SelectReductionTileSizes` only handles reductions over one dimension.
+  // TODO(b/534676634): Support multi-dimension reductions.
   const bool tile_reduction_dims =
-      ShouldTileReductionDimensions(fusion_adaptor) && num_reduction_dims == 1;
+      ShouldTileReductionDimensions(fusion_adaptor) &&
+      absl::c_all_of(
+          base->tiling_space->dimensions(),
+          [](const TilingSpace::DimensionInfo& dim) {
+            return dim.type != TilingSpace::DimensionSemantics::kSequential ||
+                   (dim.hlo->opcode() == HloOpcode::kReduce &&
+                    dim.hlo->dimensions().size() == 1);
+          });
   ABSL_ASSIGN_OR_RETURN(
       auto tilings,
       base->tiling_space->GetValidTilings(
@@ -1448,7 +1565,7 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
                 if (!tile_reduction_dims) {
                   return std::vector<int64_t>{dim.dimension_size};
                 }
-                return PruneUnprofitableReductionTileSizes(dim);
+                return SelectReductionTileSizes(dim);
               }
               if (dim.hlo->opcode() == HloOpcode::kScan &&
                   dim.dimension_size <= kMaxRowLocalScanDimSize) {

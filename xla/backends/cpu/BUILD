@@ -36,6 +36,19 @@ package_group(
     ],
 )
 
+cc_library(
+    name = "alias_info",
+    hdrs = ["alias_info.h"],
+    deps = [
+        ":custom_fusion_configs",
+        "//xla:shape_util",
+        "//xla/hlo/analysis:alias_info",
+        "//xla/hlo/ir:hlo",
+        "//xla/service/cpu:backend_config_proto_cc",
+        "@com_google_absl//absl/status:statusor",
+    ],
+)
+
 filegroup(
     name = "xla_cpu_runtime_hdrs",
     srcs = [
@@ -79,6 +92,17 @@ cc_library(
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_library(
+    name = "export_hlo",
+    hdrs = ["export_hlo.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [
+        "//xla/hlo/ir:hlo",
+        "//xla/service/cpu:executable_proto_cc",
+        "@com_google_absl//absl/strings:string_view",
     ],
 )
 

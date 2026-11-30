@@ -124,6 +124,38 @@ def LowerXlaSharedPass :
   ];
 }
 
+def LowerTensorsPass : Pass<"xla-gpu-lower-tensors", "mlir::ModuleOp"> {
+  let summary = "Lowers tensors to LLVM pointers and loads/stores for GPU.";
+
+  let description = [{
+    Lowers tensors and GPU-specific tensor operations to LLVM for XLA:GPU. We
+    cannot use the memref lowerings because they are not compatible with XLA's
+    ABI.
+  }];
+
+  let dependentDialects = [
+    "mlir::LLVM::LLVMDialect",
+    "mlir::NVVM::NVVMDialect",
+    "mlir::ROCDL::ROCDLDialect",
+    "mlir::arith::ArithDialect",
+    "mlir::complex::ComplexDialect",
+    "mlir::func::FuncDialect",
+    "mlir::gpu::GPUDialect",
+    "mlir::scf::SCFDialect",
+    "mlir::tensor::TensorDialect",
+    "mlir::vector::VectorDialect",
+    "xla::XlaDialect",
+  ];
+
+  let options = [
+    Option<"gpu_compute_capability_", "gpu_compute_capability", "std::string",
+           /*default=*/"",
+           "Serialized stream_executor::GpuComputeCapabilityProto.">,
+    Option<"l2_cache_size_", "l2_cache_size", "int64_t", /*default=*/"0",
+           "L2 cache size in bytes.">,
+  ];
+}
+
 def InsertPDLPass : Pass<"xla-gpu-insert-pdl", "mlir::ModuleOp"> {
   let summary = "Inserts programmatic dependent launch (PDL) ops.";
   let description = [{
@@ -134,6 +166,14 @@ def InsertPDLPass : Pass<"xla-gpu-insert-pdl", "mlir::ModuleOp"> {
     "mlir::func::FuncDialect",
     "mlir::scf::SCFDialect",
     "mlir::cf::ControlFlowDialect",
+  ];
+}
+
+def LowerPdlWaitPass : Pass<"xla-gpu-lower-pdl-wait", "mlir::ModuleOp"> {
+  let summary = "Lowers xla_gpu.pdl_wait to NVVM griddepcontrol.";
+  let dependentDialects = [
+    "xla::gpu::XlaGpuDialect",
+    "mlir::NVVM::NVVMDialect",
   ];
 }
 
@@ -218,6 +258,28 @@ def VirtualizeSubKernelPass
            "Outer horizontal kernel thread count per block.">,
     Option<"warp_size_", "warp_size", "int64_t", /*default=*/"32",
            "Hardware warp size.">,
+  ];
+}
+
+def VectorizeLoadsAndStoresPass
+    : Pass<"xla-gpu-vectorize-loads-stores", "mlir::func::FuncOp"> {
+  let summary = "Vectorizes loads and stores.";
+
+  let description = [{
+    Rewrites tensor.extract and tensor.insert ops inside loops to their vector
+    equivalents (vector.transfer_read and vector.transfer_write + vector.extract
+    and vector.insert).
+  }];
+
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::vector::VectorDialect",
+  ];
+
+  let options = [
+    Option<"gpu_compute_capability_", "gpu_compute_capability", "std::string",
+           /*default=*/"",
+           "Serialized stream_executor::GpuComputeCapabilityProto.">,
   ];
 }
 

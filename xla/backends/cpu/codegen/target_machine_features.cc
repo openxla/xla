@@ -23,13 +23,49 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/IR/Function.h"
+#include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Target/TargetMachine.h"
+#include "llvm/TargetParser/Triple.h"
 #include "xla/backends/cpu/alignment.h"
+#include "xla/codegen/device_spec.h"
 #include "xla/primitive_util.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::cpu {
+
+CpuDeviceSpec CpuDeviceSpecFromTargetMachine(
+    const llvm::TargetMachine& target_machine) {
+  const llvm::Triple& triple = target_machine.getTargetTriple();
+  const llvm::MCSubtargetInfo& subtarget = target_machine.getMCSubtargetInfo();
+
+  if (triple.isX86_64()) {
+    // 128 bit atomics require +cx16 (otherwise LLVM emits __atomic_*_16
+    // libcalls not provided by the JIT), plus +avx without soft float for
+    // single instruction vmovdqa stores.
+    const bool has_cx16 = subtarget.checkFeatures("+cx16");
+    const bool has_direct_128 =
+        has_cx16 && subtarget.checkFeatures("+avx,-soft-float");
+    return CpuDeviceSpec{
+        /*max_atomic_store_bit_width=*/has_direct_128 ? 128 : 64,
+        /*max_atomic_rmw_bit_width=*/has_cx16 ? 128 : 64,
+    };
+  }
+
+  if (triple.isAArch64()) {
+    // +lse2 enables single copy atomic 128 bit stp; +outline-atomics without
+    // +lse emits __aarch64_cas*/ld* calls that the JIT does not resolve.
+    const bool has_inline_rmw = subtarget.checkFeatures("+lse") ||
+                                !subtarget.checkFeatures("+outline-atomics");
+    return CpuDeviceSpec{
+        /*max_atomic_store_bit_width=*/subtarget.checkFeatures("+lse2") ? 128
+                                                                        : 64,
+        /*max_atomic_rmw_bit_width=*/has_inline_rmw ? 128 : 0,
+    };
+  }
+
+  return {};
+}
 
 TargetMachineFeatures::TargetMachineFeatures(
     llvm::TargetMachine* target_machine)
@@ -43,6 +79,7 @@ TargetMachineFeatures::TargetMachineFeatures(
     has_avx512fp16_ = absl::StrContains(feature_string, "+avx512fp16");
     has_amx_fp16_ = absl::StrContains(feature_string, "+amx-fp16");
     has_amx_fp8_ = absl::StrContains(feature_string, "+amx-fp8");
+    cpu_device_spec_ = CpuDeviceSpecFromTargetMachine(*target_machine_);
   }
 }
 

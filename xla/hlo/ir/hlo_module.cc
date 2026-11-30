@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/hlo/ir/hlo_module.h"
 
-#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -1375,6 +1374,55 @@ absl::StatusOr<std::unique_ptr<HloModule>> HloModule::CreateFromProtoWithConfig(
       std::move(comp_envs), preserve_instruction_ids, buffer_assignment_proto);
 }
 
+absl::Status HloModule::UpdateFromProto(const HloModuleProto& proto) {
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> temp_module,
+                        CreateFromProto(proto, config()));
+  // MoveComputationsFrom assigns fresh computation unique_ids, whereas
+  // HloSchedule keys sequences by computation unique_id.
+  absl::flat_hash_map<const HloComputation*, int64_t> old_comp_ids;
+  if (temp_module->has_schedule()) {
+    for (const HloComputation* comp : temp_module->computations()) {
+      old_comp_ids[comp] = comp->unique_id();
+    }
+  }
+
+  clear_schedule();
+  HloComputation* new_entry = temp_module->entry_computation();
+  MoveComputationsFrom(temp_module.get());
+  ReplaceEntryComputation(new_entry);
+  mutable_config().SetComputationLayoutIfExists(
+      new_entry->ComputeProgramShape());
+  set_input_output_alias_config(temp_module->input_output_alias_config());
+  set_buffer_donor_config(temp_module->buffer_donor_config());
+  stack_frames_ = std::move(temp_module->stack_frames_);
+  is_dynamic_ = temp_module->is_dynamic_;
+  frontend_attributes_ = std::move(temp_module->frontend_attributes_);
+  backend_config_ = std::move(temp_module->backend_config_);
+  spmd_output_sharding_ = std::move(temp_module->spmd_output_sharding_);
+  spmd_parameters_shardings_ =
+      std::move(temp_module->spmd_parameters_shardings_);
+  use_auto_spmd_partitioning_ = temp_module->use_auto_spmd_partitioning_;
+  cross_program_prefetches_ = std::move(temp_module->cross_program_prefetches_);
+  profile_info_list_ = std::move(temp_module->profile_info_list_);
+  original_value_recovery_table_ =
+      std::move(temp_module->original_value_recovery_table_);
+  debug_attributes_ = std::move(temp_module->debug_attributes_);
+  ABSL_RETURN_IF_ERROR(RemoveUnusedComputations());
+
+  if (temp_module->has_schedule()) {
+    HloSchedule new_schedule(this);
+    const auto& old_sequences = temp_module->schedule().sequences();
+    for (const HloComputation* comp : computations()) {
+      if (auto it = old_sequences.find(old_comp_ids.at(comp));
+          it != old_sequences.end()) {
+        new_schedule.set_sequence(comp, it->second.instructions());
+      }
+    }
+    ABSL_RETURN_IF_ERROR(set_schedule(std::move(new_schedule)));
+  }
+  return absl::OkStatus();
+}
+
 namespace {
 // Returns whether `hlo` is used outside the given subcomputation.
 // `instructions_in_subcomputation` is the instruction set of the given
@@ -1393,12 +1441,9 @@ void HloModule::CleanupComputations() {
     return;
   }
   std::vector<int> old_to_new(computations_.size(), -1);
-  computations_.erase(
-      std::remove_if(computations_.begin(), computations_.end(),
-                     [](const std::unique_ptr<HloComputation>& comp) {
-                       return comp == nullptr;
-                     }),
-      computations_.end());
+  std::erase_if(computations_, [](const std::unique_ptr<HloComputation>& comp) {
+    return comp == nullptr;
+  });
   for (size_t i = 0; i < computations_.size(); ++i) {
     old_to_new[computations_[i]->index_in_module_] = i;
     computations_[i]->index_in_module_ = i;
@@ -1555,11 +1600,9 @@ std::vector<HloComputation*> HloModule::MakeComputationPostOrder(
   std::vector<HloComputation*> post_order =
       this->MakeComputationPostOrder(execution_threads, dfs_postorder);
 
-  post_order.erase(std::remove_if(post_order.begin(), post_order.end(),
-                                  [&allow_list](HloComputation* computation) {
-                                    return !allow_list.contains(computation);
-                                  }),
-                   post_order.end());
+  std::erase_if(post_order, [&allow_list](HloComputation* computation) {
+    return !allow_list.contains(computation);
+  });
 
   return post_order;
 }
@@ -1631,12 +1674,9 @@ std::vector<HloComputation*> HloModule::MakeComputationPostOrder(
                  << " num_computations=" << num_computations;
     }
     if (!execution_threads.empty()) {
-      post_order.erase(std::remove_if(post_order.begin(), post_order.end(),
-                                      [&](HloComputation* computation) {
-                                        return !execution_threads.contains(
-                                            computation->execution_thread());
-                                      }),
-                       post_order.end());
+      std::erase_if(post_order, [&](HloComputation* computation) {
+        return !execution_threads.contains(computation->execution_thread());
+      });
     }
     return post_order;
   }  // The topological sort is a reverse post-order, reverse it so we get a
@@ -1728,10 +1768,8 @@ std::vector<HloComputation*> HloModule::MakeNonfusionComputations(
     const absl::flat_hash_set<absl::string_view>& execution_threads) const {
   std::vector<HloComputation*> result =
       MakeComputationPostOrder(execution_threads);
-  result.erase(std::remove_if(
-                   result.begin(), result.end(),
-                   [](HloComputation* c) { return c->IsFusionComputation(); }),
-               result.end());
+  std::erase_if(result,
+                [](HloComputation* c) { return c->IsFusionComputation(); });
   return result;
 }
 

@@ -78,13 +78,7 @@ struct Assembly {
 struct Ptx {
   std::string ptx;
 
-  friend bool operator==(const Ptx& lhs, const Ptx& rhs) {
-    return lhs.ptx == rhs.ptx;
-  }
-
-  friend bool operator!=(const Ptx& lhs, const Ptx& rhs) {
-    return lhs.ptx != rhs.ptx;
-  }
+  friend bool operator==(const Ptx&, const Ptx&) = default;
 };
 
 // Provides PTX compilation and linking facilities
@@ -113,6 +107,13 @@ class CompilationProvider {
   virtual absl::StatusOr<Assembly> Compile(
       const CudaComputeCapability& cc, absl::string_view ptx,
       const CompilationOptions& options) const = 0;
+
+  virtual absl::StatusOr<Assembly> Compile(
+      const CudaComputeCapability& cc, absl::string_view ptx,
+      absl::string_view kernel_fingerprint,
+      const CompilationOptions& options) const {
+    return Compile(cc, ptx, options);
+  }
 
   // Compiles the given PTX string into relocatable CUBIN for the given
   // architecture `cc`. This method is not supported by all compilation

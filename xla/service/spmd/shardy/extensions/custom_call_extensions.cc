@@ -29,7 +29,6 @@ limitations under the License.
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/Threading.h"
-#include "mlir/IR/Attributes.h"
 #include "mlir/IR/Block.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
@@ -50,8 +49,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/mlir_hlo/utils/unregistered_attributes.h"
 #include "xla/service/custom_call_sharding_helper.h"
+#include "xla/service/spmd/shardy/extensions/custom_spmd_partitioning.h"
 #include "xla/service/spmd/shardy/extensions/partial_reduce_custom_call.h"
-#include "xla/service/spmd/shardy/stablehlo_round_trip/export_shardings.h"
 
 namespace xla {
 namespace sdy {
@@ -59,44 +58,6 @@ namespace sdy {
 namespace {
 
 constexpr char kInspectShardingTargetName[] = "InspectSharding";
-
-// Converts `value`'s Shardy tensor sharding into an `xla::HloSharding`
-// (defaulting to replicated when unannotated), or emits an error on `op` and
-// returns `std::nullopt` if the referenced mesh symbol does not exist.
-std::optional<xla::HloSharding> convertValueShardingToHloSharding(
-    mlir::Operation* op, mlir::Value value,
-    const mlir::SymbolTable& symbolTable) {
-  auto blockArg = llvm::dyn_cast<mlir::BlockArgument>(value);
-  mlir::sdy::TensorShardingAttr sdySharding =
-      (blockArg &&
-       (!blockArg.getOwner() || !blockArg.getOwner()->getParentOp()))
-          ? nullptr
-          : mlir::sdy::getSharding(value);
-  if (!sdySharding) {
-    return xla::HloSharding::Replicate();
-  }
-  mlir::sdy::MeshAttr mesh = sdySharding.getMesh(symbolTable);
-  if (!mesh) {
-    op->emitOpError("unknown mesh: ") << sdySharding.getMeshOrRef();
-    return std::nullopt;
-  }
-  return xla::sdy::convertToHloSharding(
-      sdySharding, [&](mlir::sdy::TensorShardingAttr) { return mesh; });
-}
-
-// Extracts the raw `backend_config` byte slice from `customCall` without
-// null-terminated C-string conversion, or returns an empty view if absent.
-absl::string_view getRawBackendConfig(
-    mlir::stablehlo::CustomCallOp customCall) {
-  if (std::optional<mlir::Attribute> backendConfigAttr =
-          customCall.getBackendConfig()) {
-    if (auto strAttr = llvm::dyn_cast<mlir::StringAttr>(*backendConfigAttr)) {
-      llvm::StringRef ref = strAttr.getValue();
-      return absl::string_view(ref.data(), ref.size());
-    }
-  }
-  return {};
-}
 
 // Resolves the input sharding of an `@InspectSharding` custom call and converts
 // it to an `xla::HloSharding`. If `operand(0)` is a `BlockArgument` whose
@@ -169,7 +130,7 @@ struct CustomCallShardingRuleOpInterface
   mlir::sdy::OpShardingRuleAttr getShardingRule(mlir::Operation* op) const {
     auto customCall = llvm::cast<mlir::stablehlo::CustomCallOp>(op);
     llvm::StringRef callTargetName = customCall.getCallTargetName();
-    if (callTargetName == "compute-on-done" ||
+    if (callTargetName == "compute-on-done" || callTargetName == "X64Combine" ||
         callTargetName == "X64SplitHigh" || callTargetName == "X64SplitLow" ||
         callTargetName == "_SPMDInternalOp_MultiPad" ||
         callTargetName == "_SPMDInternalOp_RotateRight" ||
@@ -397,23 +358,15 @@ struct CustomCallShardingRuleOpInterface
     if (callTargetName == kPartialReduceTargetName) {
       return createPartialReduceShardingRule(customCall);
     }
-    if (callTargetName == "X64Combine") {
-      // Replicate and block propagation when `X64Combine` feeds
-      // `RngBitGeneratorOp`, whose 1D `ui64` initial state must stay replicated
-      // and cannot be resharded.
-      if (llvm::any_of(customCall->getUsers(), [](mlir::Operation* user) {
-            return llvm::isa<mlir::stablehlo::RngBitGeneratorOp>(user);
-          })) {
-        mlir::sdy::OpShardingRuleBuilder builder(customCall);
-        llvm::ArrayRef<int64_t> shape =
-            mlir::sdy::getTensorShape(customCall.getResult(0));
-        assert(shape.size() == 1);
-        builder.addFactor(0, shape.front(),
-                          mlir::sdy::FactorType::kNeedReplication,
-                          /*isBlocked=*/true);
-        return builder.build();
-      }
-      return mlir::sdy::OpShardingRuleBuilder::buildPointwise(customCall);
+    const xla::CustomCallPartitioner* partitioner =
+        xla::GetCustomCallPartitioner(
+            absl::string_view(callTargetName.data(), callTargetName.size()));
+    if (callTargetName == kCustomSPMDPartitioningTargetName ||
+        (partitioner != nullptr && partitioner->SupportsMlirPartitioning())) {
+      // Return no static rule without warning: JAX attaches
+      // `sdy.sharding_rule` directly when provided, and MLIR-capable custom
+      // call partitioners lower during export.
+      return mlir::sdy::OpShardingRuleAttr();
     }
     // TODO(b/327191011): output unregistered op stats instead.
     static llvm::once_flag onceFlag;
@@ -431,21 +384,22 @@ using ConvertGlobalToLocalHandler = mlir::LogicalResult (*)(
     mlir::stablehlo::CustomCallOp, mlir::ValueRange,
     mlir::ConversionPatternRewriter&, const mlir::SymbolTable&);
 
-// Dispatches `stablehlo.custom_call` global-to-local lowering by
-// `call_target_name`, returning `std::nullopt` for unhandled targets so Shardy
-// falls back to generic op localization.
+// Dispatches `stablehlo.custom_call` custom partitioning and global-to-local
+// conversion by `call_target_name`.
 struct CustomCallPartitioningOpInterface
     : public mlir::sdy::PartitioningOpInterface::ExternalModel<
           CustomCallPartitioningOpInterface, mlir::stablehlo::CustomCallOp> {
   std::optional<mlir::LogicalResult> resolvePermutationFactors(
       mlir::Operation* op, mlir::sdy::OpShardingRuleAttr shardingRule,
-      mlir::IRRewriter& rewriter, const mlir::SymbolTable& symbolTable) const {
+      mlir::IRRewriter& rewriter, mlir::SymbolTable& symbolTable,
+      int64_t& nextChannelId) const {
     auto customCall = llvm::cast<mlir::stablehlo::CustomCallOp>(op);
     if (customCall.getCallTargetName() == kPartialReduceTargetName) {
       return resolvePartialReduce(customCall, shardingRule, rewriter,
                                   symbolTable);
     }
-    return std::nullopt;
+    return resolveCustomCallPartitioning(customCall, rewriter, symbolTable,
+                                         nextChannelId);
   }
 
   std::optional<mlir::LogicalResult> convertGlobalToLocal(
@@ -479,6 +433,7 @@ struct CustomCallPartitioningOpInterface
 }  // namespace
 
 void registerCustomCallExtensions(mlir::DialectRegistry& registry) {
+  registerCustomSPMDPartitioningDialects(registry);
   registry.addExtension(+[](mlir::MLIRContext* ctx,
                             mlir::stablehlo::StablehloDialect*) {
     mlir::stablehlo::CustomCallOp::attachInterface<

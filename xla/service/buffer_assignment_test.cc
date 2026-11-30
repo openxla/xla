@@ -54,6 +54,7 @@ limitations under the License.
 #include "xla/hlo/testlib/test.h"
 #include "xla/hlo/testlib/test_helpers.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
+#include "xla/hlo/transforms/copy_insertion.h"
 #include "xla/hlo/transforms/simplifiers/flatten_call_graph.h"
 #include "xla/hlo/transforms/simplifiers/hlo_memory_scheduler.h"
 #include "xla/layout.h"
@@ -62,7 +63,6 @@ limitations under the License.
 #include "xla/service/buffer_assignment.pb.h"
 #include "xla/service/buffer_value.h"
 #include "xla/service/call_graph.h"
-#include "xla/service/copy_insertion.h"
 #include "xla/service/heap_simulator/heap_simulator.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_buffer.h"
@@ -743,47 +743,6 @@ TEST_F(BufferAssignmentTest, Basic) {
   GetAssignedOutputAllocation(*buffers, sub);
 }
 
-TEST_F(BufferAssignmentTest, TakeAllocations) {
-  auto builder = HloComputation::Builder(TestName());
-  auto param0 = builder.AddInstruction(
-      HloInstruction::CreateParameter(0, f32vec100_, "p1"));
-  auto param1 = builder.AddInstruction(
-      HloInstruction::CreateParameter(1, f32vec100_, "p2"));
-  builder.AddInstruction(HloInstruction::CreateBinary(
-      f32vec100_, HloOpcode::kAdd, param0, param1));
-  auto module = CreateNewVerifiedModule();
-  module->AddEntryComputation(builder.Build());
-
-  auto buffers = RunBufferAssignment(module.get());
-
-  // Verify that we have some allocations and they have assigned buffers and
-  // peak memory logical buffers.
-  ASSERT_FALSE(buffers->Allocations().empty());
-  bool has_assigned_buffers = false;
-  bool has_peak_buffers = false;
-  for (const auto& allocation : buffers->Allocations()) {
-    if (!allocation.assigned_buffers().empty()) {
-      has_assigned_buffers = true;
-    }
-    if (!allocation.PeakMemoryLogicalBuffers().empty()) {
-      has_peak_buffers = true;
-    }
-  }
-  EXPECT_TRUE(has_assigned_buffers);
-  EXPECT_TRUE(has_peak_buffers);
-
-  // Consume the buffer assignment.
-  std::vector<BufferAllocation> allocations =
-      std::move(*buffers).TakeAllocations();
-
-  // Verify that the moved allocations have their buffer collections cleared.
-  for (const auto& allocation : allocations) {
-    EXPECT_TRUE(allocation.assigned_buffers().empty());
-    EXPECT_TRUE(allocation.PeakMemoryLogicalBuffers().empty());
-    EXPECT_TRUE(allocation.CrossColorBuffers().empty());
-  }
-}
-
 // Verifies the fallback mechanism for FAST_MERGE on potential OOM.
 // Constructs a graph with sequentially growing buffers.
 // FAST_MERGE allocates sequentially by time, resulting in more fragmentation.
@@ -1366,9 +1325,22 @@ TEST_F(BufferAssignmentTest, RestoreStateForColorsOnlyReplacesGivenColors) {
        index < assignment->Allocations().size(); ++index) {
     const BufferAllocation& allocation = assignment->GetAllocation(index);
     EXPECT_EQ(allocation.index(), index);
-    // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
-    for (const auto& [value, offset_size] : allocation.assigned_buffers()) {
+    for (const auto& [value, offset_size] :
+         // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+         assignment->assigned_buffers(allocation)) {
       EXPECT_EQ(assignment->GetAssignedAllocation(*value).index(), index);
+    }
+  }
+  // The heap traces point at the new index of the allocation holding their
+  // buffers.
+  const BufferAssignmentProto proto = assignment->ToProto();
+  EXPECT_GT(proto.heap_simulator_traces_size(), 1);
+  for (const HeapSimulatorTrace& trace : proto.heap_simulator_traces()) {
+    for (const HeapSimulatorTrace::Event& event : trace.events()) {
+      const HloValue& value =
+          assignment->dataflow_analysis().GetValue(event.buffer_id());
+      EXPECT_EQ(assignment->GetAssignedAllocation(value).index(),
+                trace.buffer_allocation_index());
     }
   }
 }
@@ -1527,9 +1499,10 @@ TEST_F(BufferAssignmentTest, BasicToFromProto) {
       EXPECT_EQ(alloc_orig.index(), alloc_from_proto.index());
 
       // Ensure peak buffers survived the round-trip.
-      auto& peak_buffers_orig = alloc_orig.PeakMemoryLogicalBuffers();
+      auto& peak_buffers_orig =
+          buffers_orig->PeakMemoryLogicalBuffers(alloc_orig);
       auto& peak_buffers_from_proto =
-          alloc_from_proto.PeakMemoryLogicalBuffers();
+          buffers_from_proto->PeakMemoryLogicalBuffers(alloc_from_proto);
       EXPECT_THAT(peak_buffers_from_proto,
                   Pointwise(IdEq(), peak_buffers_orig));
     }
@@ -1810,7 +1783,7 @@ ENTRY main {
       EXPECT_NE(p0_buffer.index(), neg1_buffer.index());
       EXPECT_NE(p0_buffer.index(), temp_p1_buffer.index());
       EXPECT_NE(p0_buffer.index(), sum_buffer.index());
-      EXPECT_EQ(p0_buffer.assigned_buffers().size(), 2);
+      EXPECT_EQ(buffers->assigned_buffers(p0_buffer).size(), 2);
       EXPECT_TRUE(neg1_buffer.IsPreallocatedTempBuffer());
     }
   }
@@ -2363,13 +2336,14 @@ ENTRY main {
   EXPECT_EQ(neg0_allocation.color(), 1);
   EXPECT_TRUE(neg0_allocation.IsPreallocatedTempBuffer());
   EXPECT_EQ(neg0_allocation.size(), BufferSizeBytes(neg0_value));
-  EXPECT_TRUE(neg0_allocation.assigned_buffers().contains(&neg1_value));
+  EXPECT_TRUE(
+      assignment->assigned_buffers(neg0_allocation).contains(&neg1_value));
 
   // The S(0) buffer is reported as a cross-color reuse on the S(1) allocation
   // (informational only); the allocation's own S(1) buffer is not.
-  EXPECT_THAT(neg0_allocation.CrossColorBuffers(),
+  EXPECT_THAT(assignment->CrossColorBuffers(neg0_allocation),
               ::testing::Contains(&neg1_value));
-  EXPECT_THAT(neg0_allocation.CrossColorBuffers(),
+  EXPECT_THAT(assignment->CrossColorBuffers(neg0_allocation),
               ::testing::Not(::testing::Contains(&neg0_value)));
 }
 
@@ -2459,9 +2433,9 @@ ENTRY main {
   EXPECT_EQ(a_slice.size(), 4096);
   EXPECT_EQ(b_slice.size(), 4096);
   EXPECT_FALSE(a_slice.OverlapsWith(b_slice));
-  EXPECT_THAT(d_slice.allocation()->CrossColorBuffers(),
+  EXPECT_THAT(assignment->CrossColorBuffers(*d_slice.allocation()),
               ::testing::Contains(&a_value));
-  EXPECT_THAT(d_slice.allocation()->CrossColorBuffers(),
+  EXPECT_THAT(assignment->CrossColorBuffers(*d_slice.allocation()),
               ::testing::Contains(&b_value));
 }
 
@@ -2778,8 +2752,10 @@ TEST_F(BufferAssignmentTest, PresetAssignments) {
   EXPECT_NE(mul_buffer.index(), param0_buffer.index());
   EXPECT_EQ(mul_buffer.color(), LogicalBuffer::Color(1));
 
-  EXPECT_EQ(mul_buffer.assigned_buffers().size(), 2);
-  for (const auto& value_and_offsetsize : mul_buffer.assigned_buffers()) {
+  EXPECT_EQ(buffers->assigned_buffers(mul_buffer).size(), 2);
+  for (const auto& value_and_offsetsize :
+       // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+       buffers->assigned_buffers(mul_buffer)) {
     if (value_and_offsetsize.first->instruction() == mul) {
       EXPECT_EQ(value_and_offsetsize.second.offset, 100);
       EXPECT_EQ(value_and_offsetsize.second.size, 400);
@@ -2874,8 +2850,10 @@ TEST_F(BufferAssignmentTest, PresetAssignmentsWhile) {
   // All assigned buffers are aliased so they should have the same offset and
   // size.
   const BufferAllocation& data_buffer = GetTopLevelAllocation(*buffers, negate);
-  EXPECT_EQ(data_buffer.assigned_buffers().size(), 5);
-  for (const auto& value_and_offsetsize : data_buffer.assigned_buffers()) {
+  EXPECT_EQ(buffers->assigned_buffers(data_buffer).size(), 5);
+  for (const auto& value_and_offsetsize :
+       // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+       buffers->assigned_buffers(data_buffer)) {
     EXPECT_EQ(value_and_offsetsize.second.offset, 100);
     EXPECT_EQ(value_and_offsetsize.second.size, 40);
     EXPECT_EQ(value_and_offsetsize.first->color(), LogicalBuffer::Color(1));
@@ -4575,7 +4553,7 @@ TEST_F(BufferAssignmentTest, TrivialPeakBuffers) {
 
   const BufferAllocation& mul_buffer = GetTopLevelAllocation(*buffers, mul);
   const std::vector<const HloValue*>& peak_buffers =
-      mul_buffer.PeakMemoryLogicalBuffers();
+      buffers->PeakMemoryLogicalBuffers(mul_buffer);
   ASSERT_EQ(peak_buffers.size(), 1);
   EXPECT_EQ(peak_buffers[0]->instruction(), sub);
 }
@@ -4652,16 +4630,18 @@ TEST_F(BufferAssignmentTest, PeakBuffers) {
     const BufferAllocation& buffer = GetTopLevelAllocation(*assignment, concat);
     EXPECT_FALSE(buffer.IsInputOrOutput());
     EXPECT_TRUE(buffer.IsPreallocatedTempBuffer());
-    ASSERT_EQ(buffer.assigned_buffers().size(), 4);
+    ASSERT_EQ(assignment->assigned_buffers(buffer).size(), 4);
 
     if (algorithm ==
         buffer_assignment::BufferAssignmentAlgorithmProto::TEMPORAL) {
-      EXPECT_EQ(buffer.MemoryUsageReport(""), kExpectedTemporalReport);
+      EXPECT_EQ(assignment->MemoryUsageReport(buffer, ""),
+                kExpectedTemporalReport);
     } else {
-      EXPECT_EQ(buffer.MemoryUsageReport(""), kExpectedSpatialReport);
+      EXPECT_EQ(assignment->MemoryUsageReport(buffer, ""),
+                kExpectedSpatialReport);
     }
     const std::vector<const HloValue*>& peak_buffers =
-        buffer.PeakMemoryLogicalBuffers();
+        assignment->PeakMemoryLogicalBuffers(buffer);
 
     // The peak live set should be concat and its inputs.
     ASSERT_EQ(peak_buffers.size(), 3);
@@ -4789,7 +4769,7 @@ ENTRY test_module {
   const BufferAllocation& buffer =
       GetTopLevelAllocation(*assignment, FindInstruction(module.get(), "copy"));
   const std::vector<const HloValue*>& peak_buffers =
-      buffer.PeakMemoryLogicalBuffers();
+      assignment->PeakMemoryLogicalBuffers(buffer);
 
   // Since the same aliased buffer (copy) is passed into while, we expect the
   // number of peak array buffers to be one.
@@ -4878,7 +4858,8 @@ ENTRY main {
         GetTopLevelAllocation(*buffers, constant_1);
     EXPECT_TRUE(allocation_for_const_1.is_constant());
     for (const auto& buffer_offset_pair :
-         allocation_for_const_1.assigned_buffers()) {
+         // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+         buffers->assigned_buffers(allocation_for_const_1)) {
       EXPECT_NE(buffer_offset_pair.first->instruction()->opcode(),
                 HloOpcode::kCopy);
       EXPECT_NE(buffer_offset_pair.first->instruction()->opcode(),
@@ -4891,7 +4872,8 @@ ENTRY main {
         GetTopLevelAllocation(*buffers, constant_2);
     EXPECT_TRUE(allocation_for_const_2.is_constant());
     for (const auto& buffer_offset_pair :
-         allocation_for_const_2.assigned_buffers()) {
+         // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+         buffers->assigned_buffers(allocation_for_const_2)) {
       EXPECT_NE(buffer_offset_pair.first->instruction()->opcode(),
                 HloOpcode::kCopy);
       EXPECT_NE(buffer_offset_pair.first->instruction()->opcode(),
@@ -5701,7 +5683,8 @@ ENTRY %test_module {
             nonisolation_assignment->Allocations().end());
   LOG(INFO) << "Non-isolation buffers";
   for (const auto& [value, offset_size] :
-       nonisolation_allocation->assigned_buffers()) {
+       // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+       nonisolation_assignment->assigned_buffers(*nonisolation_allocation)) {
     LOG(INFO) << value->ToShortString() << ": off: " << offset_size.offset
               << ", size: " << offset_size.size;
   }
@@ -5726,7 +5709,9 @@ ENTRY %test_module {
   // The buffer isolation uses the provided comparison function to sort the
   // values. Create these values in this order.
   std::vector<const HloValue*> ordered_values;
-  for (const auto& [value, _] : isolation_allocation->assigned_buffers()) {
+  for (const auto& [value, _] :
+       // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+       isolation_assignment->assigned_buffers(*isolation_allocation)) {
     ordered_values.push_back(value);
   }
   absl::c_sort(ordered_values, isolation_options.hlo_value_compare);
@@ -5743,7 +5728,8 @@ ENTRY %test_module {
   // isolated are determined by the fuel.
   for (i = 0; i < isolation_options.config.isolation_fuel(); ++i) {
     const HloValue* value = ordered_values[i];
-    auto offset_size = isolation_allocation->assigned_buffers().at(value);
+    auto offset_size =
+        isolation_assignment->assigned_buffers(*isolation_allocation).at(value);
     LOG(INFO) << value->ToShortString() << ": off: " << offset_size.offset
               << ", size: " << offset_size.size;
     EXPECT_EQ(offset_size.offset, expected_offset);
@@ -5757,15 +5743,17 @@ ENTRY %test_module {
   // use the old heap-packed offsets plus the isolation base offset.
   for (; i < ordered_values.size(); ++i) {
     const HloValue* value = ordered_values[i];
-    auto offset_size = isolation_allocation->assigned_buffers().at(value);
+    auto offset_size =
+        isolation_assignment->assigned_buffers(*isolation_allocation).at(value);
     // We can't simply look up the HloValue in the nonisolation buffers because
     // those are different HloValue objects.
-    auto nonisolation_offset_size = absl::c_find_if(
-        nonisolation_allocation->assigned_buffers(), [&](const auto& pair) {
+    const auto& noniso_assigned =
+        nonisolation_assignment->assigned_buffers(*nonisolation_allocation);
+    auto nonisolation_offset_size =
+        absl::c_find_if(noniso_assigned, [&](const auto& pair) {
           return pair.first->defining_position() == value->defining_position();
         });
-    ASSERT_NE(nonisolation_offset_size,
-              nonisolation_allocation->assigned_buffers().end());
+    ASSERT_NE(nonisolation_offset_size, noniso_assigned.end());
     LOG(INFO) << value->ToShortString() << ": off: " << offset_size.offset
               << ", size: " << offset_size.size;
     EXPECT_EQ(offset_size.offset,
@@ -7593,6 +7581,262 @@ TEST_F(BufferAssignmentTest, MultiPage) {
               UnorderedElementsAre(Pair(0, 2800), Pair(1, 400)));
 }
 
+TEST_F(BufferAssignmentTest, MultiPageSkipsNonDefaultColors) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule MultiPageSkipsNonDefaultColors, is_scheduled=true
+
+ENTRY main {
+  p0 = f32[150]{0:S(0)} parameter(0)
+  p1 = f32[400]{0:S(0)} parameter(1)
+  hbm_a = f32[150]{0:S(0)} negate(p0)
+  hbm_b = f32[150]{0:S(0)} exponential(p0)
+  vmem_big = f32[400]{0:S(1)} negate(p1)
+  vmem_first = f32[150]{0:S(1)} copy(hbm_a)
+  vmem_second = f32[150]{0:S(1)} copy(hbm_b)
+  vmem_sum = f32[150]{0:S(1)} add(vmem_first, vmem_second)
+  vmem_big_slice = f32[150]{0:S(1)} slice(vmem_big), slice={[0:150]}
+  vmem_out = f32[150]{0:S(1)} add(vmem_sum, vmem_big_slice)
+  vmem_small = f32[4]{0:S(1)} slice(vmem_out), slice={[0:4]}
+  ROOT out = f32[4]{0:S(0)} copy(vmem_small)
+}
+)hlo";
+
+  // 1 KiB pages: `hbm_a` and `hbm_b` (600B each, live together) split
+  // across two Color(0) pages, while `vmem_big` (1600B > 1024B) is in
+  // Color(1) and must neither fail the page size check nor drop custom
+  // buffer ordering.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  module->mutable_config().set_page_size_kib(1);
+
+  BufferAssigner::Options opts;
+  opts.allocate_buffers_for_constants = true;
+  opts.colorer = BufferAssigner::DefaultColorer();
+  opts.heap_buffer_interval_compare =
+      [](const GlobalDecreasingSizeBestFitHeap<HloValue>::BufferInterval& lhs,
+         const GlobalDecreasingSizeBestFitHeap<HloValue>::BufferInterval& rhs) {
+        const bool lhs_pri =
+            lhs.buffer->defining_instruction()->name() == "vmem_second";
+        const bool rhs_pri =
+            rhs.buffer->defining_instruction()->name() == "vmem_second";
+        if (lhs_pri != rhs_pri) {
+          return lhs_pri > rhs_pri;
+        }
+        return lhs.buffer->id() < rhs.buffer->id();
+      };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> assignment,
+      BufferAssigner::Run(
+          module.get(),
+          std::make_unique<SequentialHloOrdering>(module->schedule()),
+          &BufferSizeBytes, &alias_info_,
+          [](LogicalBuffer::Color) { return 1; }, std::move(opts)));
+
+  std::vector<std::pair<int64_t, int64_t>> color0_pages;
+  std::vector<std::pair<int64_t, int64_t>> color1_pages;
+  for (const BufferAllocation& alloc : assignment->Allocations()) {
+    if (!alloc.IsPreallocatedTempBuffer()) {
+      continue;
+    }
+    if (alloc.color() == BufferAssignment::kPagingColor) {
+      color0_pages.push_back({alloc.page_id(), alloc.size()});
+    } else if (alloc.color() == LogicalBuffer::Color(1)) {
+      color1_pages.push_back({alloc.page_id(), alloc.size()});
+    }
+  }
+  EXPECT_THAT(color0_pages, UnorderedElementsAre(Pair(0, 600), Pair(1, 600)));
+  EXPECT_THAT(color1_pages, UnorderedElementsAre(Pair(0, 2800)));
+
+  ASSERT_OK_AND_ASSIGN(
+      BufferAllocation::Slice vmem_second_slice,
+      assignment->GetUniqueTopLevelSlice(
+          module->entry_computation()->GetInstructionWithName("vmem_second")));
+  EXPECT_EQ(vmem_second_slice.offset(), 0);
+}
+
+TEST_F(BufferAssignmentTest, MultiPageCombineTempAllocationsRespectsPageSize) {
+  Shape f32vec700 = ShapeUtil::MakeShape(F32, {700});  // 2800 bytes
+  Shape f32vec100 = ShapeUtil::MakeShape(F32, {100});  // 400 bytes
+  auto builder = HloComputation::Builder(TestName());
+  auto param0 = builder.AddInstruction(
+      HloInstruction::CreateParameter(0, f32vec700, "p0"));
+  auto param1 = builder.AddInstruction(
+      HloInstruction::CreateParameter(1, f32vec100, "p1"));
+  auto a = builder.AddInstruction(
+      HloInstruction::CreateUnary(f32vec700, HloOpcode::kNegate, param0));
+  auto b = builder.AddInstruction(
+      HloInstruction::CreateUnary(f32vec100, HloOpcode::kExp, param1));
+  // `a` (2800 bytes, page 0) and `b` (400 bytes, page 1) live concurrently and
+  // cannot fit in a single 3 KiB (3072 byte) page. `tup` (16 bytes, default
+  // page_id=0) does not fit in page 0 (2800 + 16 > 3072 when aligned to 512),
+  // so CombineTempAllocations packs `tup` into page 1 at disjoint offset 512
+  // (total size 528 <= 3072) without allocating a third page.
+  auto tup = builder.AddInstruction(HloInstruction::CreateTuple({a, b}));
+  auto gte0 = builder.AddInstruction(
+      HloInstruction::CreateGetTupleElement(f32vec700, tup, 0));
+  auto gte1 = builder.AddInstruction(
+      HloInstruction::CreateGetTupleElement(f32vec100, tup, 1));
+  auto slice0 = builder.AddInstruction(
+      HloInstruction::CreateSlice(f32vec4_, gte0, {0}, {4}, {1}));
+  auto slice1 = builder.AddInstruction(
+      HloInstruction::CreateSlice(f32vec4_, gte1, {0}, {4}, {1}));
+  auto out = builder.AddInstruction(
+      HloInstruction::CreateBinary(f32vec4_, HloOpcode::kAdd, slice0, slice1));
+
+  auto module = CreateNewVerifiedModule();
+  auto computation = module->AddEntryComputation(builder.Build());
+  module->mutable_config().set_page_size_kib(3);  // 3072 bytes
+
+  HloSchedule schedule(module.get());
+  schedule.set_sequence(computation, {param0, param1, a, b, tup, gte0, gte1,
+                                      slice0, slice1, out});
+  CHECK_OK(module->set_schedule(std::move(schedule)));
+
+  BufferAssigner::Options opts;
+  opts.allocate_buffers_for_constants = true;
+  opts.colorer = BufferAssigner::DefaultColorer();
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::BufferAssignment> buffers,
+      BufferAssigner::Run(
+          module.get(),
+          std::make_unique<SequentialHloOrdering>(module->schedule()),
+          &BufferSizeBytes, &alias_info_,
+          [](LogicalBuffer::Color) { return 512; }, std::move(opts)));
+
+  std::vector<std::pair<int64_t, int64_t>> pages_and_sizes;
+  for (const BufferAllocation& alloc : buffers->Allocations()) {
+    if (alloc.IsPreallocatedTempBuffer()) {
+      EXPECT_LE(alloc.size(), 3 * 1024);
+      pages_and_sizes.push_back({alloc.page_id(), alloc.size()});
+    }
+  }
+  EXPECT_THAT(pages_and_sizes,
+              UnorderedElementsAre(Pair(0, 2800), Pair(1, 528)));
+  ASSERT_OK_AND_ASSIGN(BufferAllocation::Slice tup_slice,
+                       buffers->GetUniqueTopLevelSlice(tup));
+  EXPECT_EQ(tup_slice.allocation()->page_id(), 1);
+  EXPECT_EQ(tup_slice.offset(), 512);
+}
+
+TEST_F(BufferAssignmentTest,
+       MultiPageCombineTempAllocationsSplitsWhenNoExistingPageFits) {
+  Shape f32vec700 = ShapeUtil::MakeShape(F32, {700});  // 2800 bytes
+  auto builder = HloComputation::Builder(TestName());
+  auto param0 = builder.AddInstruction(
+      HloInstruction::CreateParameter(0, f32vec700, "p"));
+  auto a = builder.AddInstruction(
+      HloInstruction::CreateUnary(f32vec700, HloOpcode::kNegate, param0));
+  // Only page 0 (2800 bytes) exists from the heap simulator. With alignment=512
+  // and page_size=3072, `tup` (16 bytes) cannot fit in page 0 (3072 + 16 >
+  // 3072), so it is assigned a new page_id (1).
+  auto tup = builder.AddInstruction(HloInstruction::CreateTuple({a, param0}));
+  auto gte = builder.AddInstruction(
+      HloInstruction::CreateGetTupleElement(f32vec700, tup, 0));
+  auto out = builder.AddInstruction(
+      HloInstruction::CreateSlice(f32vec4_, gte, {0}, {4}, {1}));
+
+  auto module = CreateNewVerifiedModule();
+  auto computation = module->AddEntryComputation(builder.Build());
+  module->mutable_config().set_page_size_kib(3);  // 3072 bytes
+
+  HloSchedule schedule(module.get());
+  schedule.set_sequence(computation, {param0, a, tup, gte, out});
+  CHECK_OK(module->set_schedule(std::move(schedule)));
+
+  BufferAssigner::Options opts;
+  opts.allocate_buffers_for_constants = true;
+  opts.colorer = BufferAssigner::DefaultColorer();
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::BufferAssignment> buffers,
+      BufferAssigner::Run(
+          module.get(),
+          std::make_unique<SequentialHloOrdering>(module->schedule()),
+          &BufferSizeBytes, &alias_info_,
+          [](LogicalBuffer::Color) { return 512; }, std::move(opts)));
+
+  std::vector<std::pair<int64_t, int64_t>> pages_and_sizes;
+  for (const BufferAllocation& alloc : buffers->Allocations()) {
+    if (alloc.IsPreallocatedTempBuffer()) {
+      EXPECT_LE(alloc.size(), 3 * 1024);
+      pages_and_sizes.push_back({alloc.page_id(), alloc.size()});
+    }
+  }
+  EXPECT_THAT(pages_and_sizes,
+              UnorderedElementsAre(Pair(0, 2800), Pair(1, 16)));
+  ASSERT_OK_AND_ASSIGN(BufferAllocation::Slice tup_slice,
+                       buffers->GetUniqueTopLevelSlice(tup));
+  EXPECT_EQ(tup_slice.allocation()->page_id(), 1);
+  EXPECT_EQ(tup_slice.offset(), 0);
+}
+
+TEST_F(BufferAssignmentTest,
+       MultiPageCombineTempAllocationsAssignsUniquePageIdForFixedOffset) {
+  Shape f32vec700 = ShapeUtil::MakeShape(F32, {700});  // 2800 bytes
+  Shape f32vec100 = ShapeUtil::MakeShape(F32, {100});  // 400 bytes
+  auto builder = HloComputation::Builder(TestName());
+  auto param0 = builder.AddInstruction(
+      HloInstruction::CreateParameter(0, f32vec700, "p0"));
+  auto param1 = builder.AddInstruction(
+      HloInstruction::CreateParameter(1, f32vec100, "p1"));
+  auto a = builder.AddInstruction(
+      HloInstruction::CreateUnary(f32vec700, HloOpcode::kNegate, param0));
+  auto b = builder.AddInstruction(
+      HloInstruction::CreateUnary(f32vec100, HloOpcode::kExp, param1));
+  auto slice0 = builder.AddInstruction(
+      HloInstruction::CreateSlice(f32vec4_, a, {0}, {4}, {1}));
+  auto slice1 = builder.AddInstruction(
+      HloInstruction::CreateSlice(f32vec4_, b, {0}, {4}, {1}));
+  auto out = builder.AddInstruction(
+      HloInstruction::CreateBinary(f32vec4_, HloOpcode::kAdd, slice0, slice1));
+
+  auto module = CreateNewVerifiedModule();
+  auto computation = module->AddEntryComputation(builder.Build());
+  module->mutable_config().set_page_size_kib(3);  // 3072 bytes
+
+  HloSchedule schedule(module.get());
+  schedule.set_sequence(computation,
+                        {param0, param1, a, b, slice0, slice1, out});
+  CHECK_OK(module->set_schedule(std::move(schedule)));
+
+  BufferAssigner::Options opts;
+  opts.allocate_buffers_for_constants = true;
+  opts.colorer = BufferAssigner::DefaultColorer();
+  // `b` requires fixed offset 512, so it bypasses the heap simulator with
+  // default page_id 0 and must not keep page_id 0 alongside `a`.
+  opts.fixed_offset = [b](const HloAliasAnalysis&, const HloInstruction* inst,
+                          const ShapeIndex& index) -> std::optional<int64_t> {
+    if (inst == b && index.empty()) {
+      return 512;
+    }
+    return std::nullopt;
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::BufferAssignment> buffers,
+      BufferAssigner::Run(
+          module.get(),
+          std::make_unique<SequentialHloOrdering>(module->schedule()),
+          &BufferSizeBytes, &alias_info_,
+          [](LogicalBuffer::Color) { return 512; }, std::move(opts)));
+
+  std::vector<std::pair<int64_t, int64_t>> pages_and_sizes;
+  for (const BufferAllocation& alloc : buffers->Allocations()) {
+    if (alloc.IsPreallocatedTempBuffer()) {
+      EXPECT_LE(alloc.size(), 3 * 1024);
+      pages_and_sizes.push_back({alloc.page_id(), alloc.size()});
+    }
+  }
+  EXPECT_THAT(pages_and_sizes,
+              UnorderedElementsAre(Pair(0, 2800), Pair(1, 912)));
+  ASSERT_OK_AND_ASSIGN(BufferAllocation::Slice b_slice,
+                       buffers->GetUniqueTopLevelSlice(b));
+  EXPECT_EQ(b_slice.allocation()->page_id(), 1);
+  EXPECT_EQ(b_slice.offset(), 512);
+}
+
 // Verifies that BufferAssignment builds successfully when using a dependency
 // ordering, which triggers
 // DefaultBufferAllocationsManagerForComputationsWithoutOrdering.
@@ -7798,7 +8042,8 @@ void BM_MaybeAssignBufferStress(::testing::benchmark::State& state) {
             assigner.MaybeAssignBuffer(alloc, *buffer, base_assignment.get());
         if (status_or.ok() && status_or.value()) {
           assigned = true;
-          if (alloc->assigned_buffers().size() >= kMaxAssignedPerAlloc) {
+          if (base_assignment->assigned_buffers(*alloc).size() >=
+              kMaxAssignedPerAlloc) {
             BufferAllocation* new_alloc = base_assignment->NewEmptyAllocation(
                 ((i + k) % 2 == 0) ? 64 : 128, LogicalBuffer::Color(0));
             if (((i + k) % kWindowSize) < kWindowSize / 2) {

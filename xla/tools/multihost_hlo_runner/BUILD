@@ -17,8 +17,17 @@ load("@bazel_skylib//rules:build_test.bzl", "build_test")
 load("@local_config_cuda//cuda:build_defs.bzl", "if_cuda")
 load("@local_config_rocm//rocm:build_defs.bzl", "if_rocm")
 load("//xla:xla.default.bzl", "xla_cc_binary")
-load("//xla/tests:build_defs.bzl", "xla_py_test", "xla_test")
-load("//xla/tsl:tsl.bzl", "if_cuda_or_rocm", "if_google")
+load(
+    "//xla/tests:build_defs.bzl",
+    "AMD_GPU_ANY_BACKEND",
+    "GPU_BACKENDS",
+    "GPU_DEFAULT_BACKENDS",
+    "NVIDIA_GPU_ANY_BACKEND",
+    "NVIDIA_GPU_BACKENDS",
+    "xla_py_test",
+    "xla_test",
+)
+load("//xla/tsl:tsl.bzl", "if_cuda_or_rocm", "if_google", "if_oss")
 load("//xla/tsl:tsl.default.bzl", "tsl_pybind_extension")
 load("//xla/tsl/platform:build_config_root.bzl", "tf_exec_properties", "tf_gpu_tests_tags")
 load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
@@ -269,26 +278,26 @@ filegroup(
 xla_test(
     name = "functional_hlo_runner_test",
     srcs = ["functional_hlo_runner_test.cc"],
-    backend_tags = {
+    backend_tags = {gpu: [
+        "multi_gpu",
+        "nomsan",
+    ] for gpu in GPU_BACKENDS} | {
         "h100": [
             "full",
             "multi_gpu",
             "no_oss",
             "nomsan",
         ],
-        "gpu": [
-            "multi_gpu",
-            "nomsan",
-        ],
-        "nvgpu_any": [
-            "broken",
-            "no_oss",
-        ],
-    },
-    backends = [
-        "cpu",
-        "gpu",
-    ],
+    } | if_oss(
+        {
+            NVIDIA_GPU_ANY_BACKEND: [
+                "broken",
+                "no_oss",
+            ],
+        },
+        {},
+    ),
+    backends = ["cpu"] + GPU_DEFAULT_BACKENDS,
     data = [":hlo_files"],
     shard_count = 4,
     tags = ["no_mac"],
@@ -387,30 +396,27 @@ xla_test(
     name = "multipass_functional_hlo_runner_test",
     srcs = ["multipass_functional_hlo_runner_test.cc"],
     backend_args = if_google(
+        {gpu: ["--heap_check="] for gpu in NVIDIA_GPU_BACKENDS},
+        {},
+    ),
+    backend_tags = {gpu: [
+        "nomsan",
+        "requires-gpu-sm80-only",
+    ] for gpu in NVIDIA_GPU_BACKENDS} | {
+        AMD_GPU_ANY_BACKEND: [
+            "broken",
+            "no_oss",
+        ],
+    } | if_oss(
         {
-            "gpu": ["--heap_check="],
-            "a100": ["--heap_check="],
+            NVIDIA_GPU_ANY_BACKEND: [
+                "broken",
+                "no_oss",
+            ],
         },
         {},
     ),
-    backend_tags = {
-        "gpu": [
-            "nomsan",
-            "requires-gpu-sm80-only",
-        ],
-        "nvgpu_any": [
-            "broken",
-            "no_oss",
-        ],
-        "amdgpu_any": [
-            "broken",
-            "no_oss",
-        ],
-    },
-    backends = [
-        "cpu",
-        "gpu",
-    ],
+    backends = ["cpu"] + GPU_DEFAULT_BACKENDS,
     data = [":hlo_files"],
     tags = [
         "no_mac",
@@ -536,6 +542,6 @@ xla_py_test(
     env = {"XLA_FLAGS": "--xla_gpu_graph_min_graph_size=1 --xla_gpu_enable_command_buffer=CUSTOM_CALL"},
     exec_properties = tf_exec_properties({"tags": tf_gpu_tests_tags()}),
     main = "python_hlo_runner_ffi_test.py",
-    tags = ["cuda-only"] + tf_gpu_tests_tags(),
+    tags = ["no-oneapi"] + tf_gpu_tests_tags(),
     deps = _FFI_TEST_DEPS,
 )

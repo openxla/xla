@@ -73,13 +73,13 @@ namespace xla {
 namespace gpu {
 namespace {
 
-namespace dot_model = ::xla::gpu::gpu_dot_fusion_cost_model::detail;
+namespace dot_model = ::xla::gpu::gpu_dot_fusion_cost_model;
 
+using ::testing::AnyOf;
 using ::testing::Contains;
 using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::Field;
-using ::testing::Ge;
 using ::testing::IsEmpty;
 using ::testing::Not;
 using ::xla::xtile::BlockLevelParameters;
@@ -125,6 +125,17 @@ class GpuIndexingPerformanceModelTest : public HloHardwareIndependentTestBase {
         TiledHloComputation::Tile(fusion_adaptor, std::move(tiling_space)));
     return GpuPerformanceModelWithIndexingAnalysis::EstimateNumWarps(
         fusion_adaptor, tiled_hlo_computation);
+  }
+
+  absl::StatusOr<EstimateRunTimeData> EstimateRunTimeOnH100(
+      const HloFusionAdaptor& fusion_adaptor,
+      const BlockLevelParameters& params) {
+    se::DeviceDescription h100_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
+    HloFusionAnalysisCache cache(h100_info);
+    GpuPerformanceModelWithIndexingAnalysis h100_model(
+        &h100_info, &cache, HloCostAnalysis::DefaultShapeSize, &mlir_context_,
+        /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_pool_);
+    return h100_model.EstimateRunTimeForTiledFusion(fusion_adaptor, params);
   }
 };
 
@@ -213,11 +224,9 @@ ENTRY e {
 
   ASSERT_OK_AND_ASSIGN(
       const auto expected_compute_and_flops,
-      gpu_dot_fusion_cost_model::detail::
-          CalculateComputeTimeWithTileAndWaveQuantization(
-              gpu_dot_fusion_cost_model::detail::DotProblemInfo(*dot_instr),
-              gpu_dot_fusion_cost_model::detail::DotTileSize{128, 128},
-              device_info_));
+      dot_model::CalculateComputeTimeWithTileAndWaveQuantization(
+          dot_model::DotProblemInfo(*dot_instr),
+          dot_model::DotTileSize{128, 128}, device_info_));
 
   // For num_stages=1, exec_time is sequentially added: compute + mem + write.
   // We expect it to be significantly larger than just compute_time.
@@ -259,15 +268,12 @@ ENTRY e {
 
   ASSERT_OK_AND_ASSIGN(
       const auto expected_compute_and_flops,
-      gpu_dot_fusion_cost_model::detail::
-          CalculateComputeTimeWithTileAndWaveQuantization(
-              gpu_dot_fusion_cost_model::detail::DotProblemInfo(*dot_instr),
-              gpu_dot_fusion_cost_model::detail::DotTileSize{128, 128},
-              device_info_));
+      dot_model::CalculateComputeTimeWithTileAndWaveQuantization(
+          dot_model::DotProblemInfo(*dot_instr),
+          dot_model::DotTileSize{128, 128}, device_info_));
 
   const absl::Duration expected_time =
-      expected_compute_and_flops.compute_time +
-      gpu_dot_fusion_cost_model::detail::kLoopLatencyTax;
+      expected_compute_and_flops.compute_time + dot_model::kLoopLatencyTax;
   // For pipelined loops, execution time is bounded by the dominant cost
   // (compute in this case). We allow up to 10% overhead.
   EXPECT_GE(runtime.exec_time, expected_time);
@@ -303,17 +309,151 @@ ENTRY e {
 
   const int64_t approx_total_bytes = 2 /*BF16*/ * (4096 + 4 * 2) * 4096;
   const float approx_hbm_bandwidth =
-      gpu_dot_fusion_cost_model::detail::GetEffectiveHbmBandwidth(
-          approx_total_bytes, device_info_);
+      dot_model::GetEffectiveHbmBandwidth(approx_total_bytes, device_info_);
   const absl::Duration approx_hbm_time =
       absl::Seconds(1.0f * approx_total_bytes / approx_hbm_bandwidth) +
-      gpu_dot_fusion_cost_model::detail::kLoopLatencyTax;
+      dot_model::kLoopLatencyTax;
 
   // For pipelined loops, execution time is bounded by the dominant cost (memory
   // in this case), but imperfect overlap or pipeline setup/teardown costs may
   // slightly increase it. We allow up to 10% overhead.
   EXPECT_GE(runtime.exec_time, approx_hbm_time);
   EXPECT_LE(runtime.exec_time, approx_hbm_time * 1.1);
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       TritonGemmDifferentContractingDimsHaveSameRuntime) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+dot_1_0 {
+  p0 = bf16[8192,1024] parameter(0)
+  p1 = bf16[1024,4096] parameter(1)
+  ROOT r = bf16[8192,4096] dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    algorithm=dot_bf16_bf16_bf16, backend_config={"sizes":["32"]}
+}
+dot_0_1 {
+  p0 = bf16[1024,8192]{0,1} parameter(0)
+  p1 = bf16[4096,1024]{0,1} parameter(1)
+  ROOT r = bf16[8192,4096] dot(p0, p1),
+    lhs_contracting_dims={0}, rhs_contracting_dims={1},
+    algorithm=dot_bf16_bf16_bf16, backend_config={"sizes":["32"]}
+}
+ENTRY main {
+  p0 = bf16[8192,1024] parameter(0)
+  p1 = bf16[1024,4096] parameter(1)
+  p2 = bf16[1024,8192]{0,1} parameter(2)
+  p3 = bf16[4096,1024]{0,1} parameter(3)
+  f0 = bf16[8192,4096] fusion(p0, p1), kind=kCustom, calls=dot_1_0
+  ROOT f1 = bf16[8192,4096] fusion(p2, p3), kind=kCustom, calls=dot_0_1
+})"));
+  BlockLevelParameters block_params{/*output_tile_sizes=*/{{128, 128}},
+                                    /*num_warps=*/4,
+                                    /*num_ctas=*/1,
+                                    /*num_stages=*/1};
+  ASSERT_OK_AND_ASSIGN(EstimateRunTimeData runtime_1_0,
+                       indexing_cost_model_.EstimateRunTimeForTiledFusion(
+                           *HloFusionAdaptor::ForComputation(
+                               module->GetComputationWithName("dot_1_0")),
+                           block_params));
+  ASSERT_OK_AND_ASSIGN(EstimateRunTimeData runtime_0_1,
+                       indexing_cost_model_.EstimateRunTimeForTiledFusion(
+                           *HloFusionAdaptor::ForComputation(
+                               module->GetComputationWithName("dot_0_1")),
+                           block_params));
+  EXPECT_FALSE(runtime_1_0.IsInfinite());
+  EXPECT_GT(runtime_1_0.exec_time, absl::ZeroDuration());
+  EXPECT_EQ(runtime_1_0.exec_time, runtime_0_1.exec_time);
+}
+
+TEST_F(GpuIndexingPerformanceModelTest, TritonGemm3DAnd4DIsSupported) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+dot_3d {
+  p0 = bf16[16,1024,2048] parameter(0)
+  p1 = bf16[16,2048,1024] parameter(1)
+  ROOT r = bf16[16,1024,1024] dot(p0, p1),
+    lhs_batch_dims={0}, rhs_batch_dims={0},
+    lhs_contracting_dims={2}, rhs_contracting_dims={1},
+    algorithm=dot_bf16_bf16_bf16, backend_config={"sizes":["32"]}
+}
+dot_4d {
+  p0 = bf16[2,8,1024,2048] parameter(0)
+  p1 = bf16[2,8,2048,1024] parameter(1)
+  ROOT r = bf16[2,8,1024,1024] dot(p0, p1),
+    lhs_batch_dims={0,1}, rhs_batch_dims={0,1},
+    lhs_contracting_dims={3}, rhs_contracting_dims={2},
+    algorithm=dot_bf16_bf16_bf16, backend_config={"sizes":["32"]}
+}
+ENTRY main {
+  p0 = bf16[16,1024,2048] parameter(0)
+  p1 = bf16[16,2048,1024] parameter(1)
+  p2 = bf16[2,8,1024,2048] parameter(2)
+  p3 = bf16[2,8,2048,1024] parameter(3)
+  f0 = bf16[16,1024,1024] fusion(p0, p1), kind=kCustom, calls=dot_3d
+  ROOT f1 = bf16[2,8,1024,1024] fusion(p2, p3), kind=kCustom, calls=dot_4d
+})"));
+  ASSERT_OK_AND_ASSIGN(
+      EstimateRunTimeData runtime_3d,
+      indexing_cost_model_.EstimateRunTimeForTiledFusion(
+          *HloFusionAdaptor::ForComputation(
+              module->GetComputationWithName("dot_3d")),
+          BlockLevelParameters{/*output_tile_sizes=*/{{1, 128, 128}},
+                               /*num_warps=*/4,
+                               /*num_ctas=*/1,
+                               /*num_stages=*/1}));
+  ASSERT_OK_AND_ASSIGN(
+      EstimateRunTimeData runtime_4d,
+      indexing_cost_model_.EstimateRunTimeForTiledFusion(
+          *HloFusionAdaptor::ForComputation(
+              module->GetComputationWithName("dot_4d")),
+          BlockLevelParameters{/*output_tile_sizes=*/{{1, 1, 128, 128}},
+                               /*num_warps=*/4,
+                               /*num_ctas=*/1,
+                               /*num_stages=*/1}));
+  EXPECT_FALSE(runtime_3d.IsInfinite());
+  EXPECT_GT(runtime_3d.exec_time, absl::ZeroDuration());
+  EXPECT_EQ(runtime_3d.exec_time, runtime_4d.exec_time);
+}
+
+TEST_F(GpuIndexingPerformanceModelTest, TritonGemmComputeBoundA100Bf16) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+triton_dot {
+  p0 = bf16[8192,8192] parameter(0)
+  p1 = bf16[8192,8192] parameter(1)
+  ROOT dot = bf16[8192,8192] dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    algorithm=dot_bf16_bf16_bf16, backend_config={"sizes":["32"]}
+}
+ENTRY e {
+  p0 = bf16[8192,8192] parameter(0)
+  p1 = bf16[8192,8192] parameter(1)
+  ROOT _ = bf16[8192,8192] fusion(p0, p1), kind=kCustom, calls=triton_dot,
+    backend_config={"fusion_backend_config": {"kind": "__triton_nested_gemm_fusion", "block_level_fusion_config":{"output_tiles":[{"sizes":["128", "128"]}],"num_warps":"4","num_stages":"3","num_ctas":"1"}}}
+})"));
+  se::DeviceDescription dda100 = TestGpuDeviceInfo::A100SXMDeviceInfo();
+  HloFusionAnalysisCache a100_cache(dda100);
+  GpuPerformanceModelWithIndexingAnalysis a100_model(
+      &dda100, &a100_cache, HloCostAnalysis::DefaultShapeSize, &mlir_context_,
+      /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_pool_);
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(EstimateRunTimeData runtime_a100,
+                       a100_model.EstimateRunTimeForTriton(root, nullptr));
+  const auto* dot_instr =
+      Cast<HloDotInstruction>(root->fused_expression_root());
+  ASSERT_OK_AND_ASSIGN(
+      dot_model::ComputeAndFlops expected_compute_and_flops_a100,
+      dot_model::CalculateComputeTimeWithTileAndWaveQuantization(
+          dot_model::DotProblemInfo(*dot_instr),
+          dot_model::DotTileSize{128, 128}, dda100));
+  absl::Duration expected_time =
+      expected_compute_and_flops_a100.compute_time + dot_model::kLoopLatencyTax;
+  EXPECT_EQ(runtime_a100.compute_time,
+            expected_compute_and_flops_a100.compute_time);
+  EXPECT_GE(runtime_a100.exec_time, expected_time);
+  EXPECT_LE(runtime_a100.exec_time, expected_time * 1.25);
 }
 
 TEST_F(GpuIndexingPerformanceModelTest,
@@ -616,16 +756,16 @@ ENTRY main {
   constexpr int64_t kParam1SizeBytes = 911 * 4;
   constexpr int64_t kOutputSizeBytes = 512 * 911 * 4;
 
-  // Launch grid consists of 128 blocks. Each block reads 1 tile of shape [4,
+  // Launch grid consists of 256 blocks. Each block reads 1 tile of shape [2,
   // 911] from param_0 and full param_1. In total param_0 is read once and
-  // param_1 is read 128 times.
+  // param_1 is read 256 times.
   constexpr int64_t kExpectedBytesRead =
-      kParam0SizeBytes + 128 * kParam1SizeBytes;
+      kParam0SizeBytes + 256 * kParam1SizeBytes;
 
   EXPECT_EQ(tiled_runtime_data.block_level_parameters.output_tile_sizes.size(),
             1);
   EXPECT_THAT(tiled_runtime_data.block_level_parameters.output_tile_sizes[0],
-              ElementsAre(4, 1024));
+              ElementsAre(2, 1024));
   EXPECT_EQ(tiled_runtime_data.block_level_parameters.num_warps, 4);
 
   EXPECT_EQ(tiled_runtime_data.runtime_data.bytes_read, kExpectedBytesRead);
@@ -672,7 +812,7 @@ ENTRY main {
 
   EXPECT_NEAR(absl::ToDoubleSeconds(runtime_data.read_time), 2932, 2);
   EXPECT_NEAR(absl::ToDoubleSeconds(runtime_data.compute_time), 14, 1);
-  EXPECT_NEAR(absl::ToDoubleSeconds(runtime_data.exec_time), 2932, 2);
+  EXPECT_NEAR(absl::ToDoubleSeconds(runtime_data.exec_time), 2936, 2);
 }
 
 TEST_F(GpuIndexingPerformanceModelTest,
@@ -713,6 +853,72 @@ ENTRY main {
             4 * 128 * (96 * 64 / 96)        // ==> %p1
                 + 4 * 128 * (96 * 32 / 96)  // ==> %p0
   );
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       EstimateRunTimeForTiledFusion_SingleReduceOverlapScalesWithOccupancy) {
+  // Returns the fraction of the compute/memory overlap that the estimate does
+  // not credit for a softmax over `num_rows` rows, which is one over the number
+  // of resident blocks per core.
+  auto lost_overlap_fraction =
+      [&](int64_t num_rows,
+          const BlockLevelParameters& block_level_parameters) {
+        auto module = ParseAndReturnVerifiedModule(absl::Substitute(
+            R"(
+HloModule softmax
+
+max_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT maximum = f32[] maximum(arg_0, arg_1)
+}
+
+softmax {
+  param_0 = f32[$0,2048]{1,0} parameter(0)
+  constant_neg_inf = f32[] constant(-inf)
+  reduce = f32[$0]{0} reduce(param_0, constant_neg_inf), dimensions={1}, to_apply=max_computation
+  broadcast = f32[$0,2048]{1,0} broadcast(reduce), dimensions={0}
+  ROOT subtract = f32[$0,2048]{1,0} subtract(param_0, broadcast)
+}
+
+ENTRY main {
+  param_0 = f32[$0,2048]{1,0} parameter(0)
+  ROOT fusion = f32[$0,2048]{1,0} fusion(param_0), kind=kCustom, calls=softmax
+})",
+            num_rows));
+        CHECK_OK(module);
+        auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+            module.value()->entry_computation()->root_instruction());
+        auto data = indexing_cost_model_.EstimateRunTimeForTiledFusion(
+            *fusion_adaptor, block_level_parameters);
+        CHECK_OK(data);
+        const absl::Duration memory_time = data->read_time + data->write_time;
+        const absl::Duration fully_overlapped =
+            GpuPerformanceModelBase::CombineComputeAndMemoryAccessTime(
+                data->compute_time, memory_time);
+        return absl::FDivDuration(
+            data->exec_time - fully_overlapped,
+            data->compute_time + memory_time - fully_overlapped);
+      };
+
+  // The 16384 registers of the largest tile limit a core to 4 blocks.
+  EXPECT_NEAR(lost_overlap_fraction(
+                  65536, BlockLevelParameters{/*output_tile_sizes=*/{{8, 2048}},
+                                              /*num_warps=*/8}),
+              1.0 / 4, 1e-4);
+
+  // The 64 threads of a block limit a core to 24 blocks.
+  EXPECT_NEAR(lost_overlap_fraction(
+                  65536, BlockLevelParameters{/*output_tile_sizes=*/{{1, 2048}},
+                                              /*num_warps=*/2}),
+              1.0 / 24, 1e-4);
+
+  // A core could hold 24 blocks, but the 168 blocks of the kernel are spread
+  // over 84 cores, which leaves 2 blocks per core.
+  EXPECT_NEAR(lost_overlap_fraction(
+                  168, BlockLevelParameters{/*output_tile_sizes=*/{{1, 2048}},
+                                            /*num_warps=*/2}),
+              1.0 / 2, 1e-4);
 }
 
 TEST_F(GpuIndexingPerformanceModelTest,
@@ -1532,6 +1738,74 @@ TEST_F(GpuIndexingPerformanceModelTest,
 }
 
 TEST_F(GpuIndexingPerformanceModelTest,
+       EstimateRunTimeForTiledFusion_PipelinedOddMinorDotOperand) {
+  auto estimate = [&](int64_t block_k) -> absl::StatusOr<EstimateRunTimeData> {
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<VerifiedHloModule> module,
+        ParseAndReturnVerifiedModule(absl::Substitute(R"hlo(
+HloModule m
+ENTRY main {
+  p0 = f32[2051, 256]{1,0} parameter(0)
+  p1 = f32[4096, 2051]{1,0} parameter(1)
+  ROOT d = f32[256, 4096]{1,0} dot(p0, p1), lhs_contracting_dims={0},
+    rhs_contracting_dims={1}, backend_config={sizes:[$0]}
+})hlo",
+                                                      block_k)));
+    return EstimateRunTimeOnH100(
+        *HloFusionAdaptor::ForInstruction(
+            module->entry_computation()->root_instruction()),
+        BlockLevelParameters{/*output_tile_sizes=*/{{16, 32}},
+                             /*num_warps=*/2,
+                             /*num_ctas=*/1,
+                             /*num_stages=*/3});
+  };
+
+  // When the contiguous tile dimension fits within the thread count, the odd
+  // dimension extent forces scalar loads that cause shared-memory bank
+  // conflicts.
+  ASSERT_OK_AND_ASSIGN(EstimateRunTimeData block_k_128,
+                       estimate(/*block_k=*/128));
+  ASSERT_OK_AND_ASSIGN(EstimateRunTimeData block_k_64,
+                       estimate(/*block_k=*/64));
+  EXPECT_GT(block_k_64.exec_time, 5 * block_k_128.exec_time);
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       EstimateRunTimeForTiledFusion_PipelinedStridedDotOperand) {
+  // A stride-2 slice along K cannot vectorize `cp.async`, causing shared-memory
+  // bank conflicts when pipelined.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> strided_module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+fused_dot {
+  p0 = f32[2048, 256]{1,0} parameter(0)
+  p1 = f32[4096, 4096]{1,0} parameter(1)
+  sliced_p1 = f32[4096, 2048]{1,0} slice(p1), slice={[0:4096:1], [0:4096:2]}
+  ROOT d = f32[256, 4096]{1,0} dot(p0, sliced_p1), lhs_contracting_dims={0},
+    rhs_contracting_dims={1}, backend_config={sizes:[64]}
+}
+ENTRY main {
+  p0 = f32[2048, 256]{1,0} parameter(0)
+  p1 = f32[4096, 4096]{1,0} parameter(1)
+  ROOT f = f32[256, 4096]{1,0} fusion(p0, p1), kind=kCustom, calls=fused_dot
+})hlo"));
+  auto estimate = [&](int num_stages) -> absl::StatusOr<EstimateRunTimeData> {
+    return EstimateRunTimeOnH100(
+        *HloFusionAdaptor::ForInstruction(
+            strided_module->entry_computation()->root_instruction()),
+        BlockLevelParameters{/*output_tile_sizes=*/{{16, 32}},
+                             /*num_warps=*/2,
+                             /*num_ctas=*/1,
+                             /*num_stages=*/num_stages});
+  };
+  ASSERT_OK_AND_ASSIGN(EstimateRunTimeData s1_strided,
+                       estimate(/*num_stages=*/1));
+  ASSERT_OK_AND_ASSIGN(EstimateRunTimeData s3_strided,
+                       estimate(/*num_stages=*/3));
+  EXPECT_GT(s3_strided.exec_time, 1.3 * s1_strided.exec_time);
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
        EstimateRunTimeForTiledFusion_Softmax_RegisterSpill_ReturnsInfinite) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
 HloModule m
@@ -1656,7 +1930,7 @@ ENTRY main {
       indexing_cost_model_.EstimateRunTimeForTiledFusion(
           *fusion_adaptor, BlockLevelParameters{/*output_tile_sizes=*/{{4, 4}},
                                                 /*num_warps=*/8}));
-  EXPECT_NEAR(absl::ToDoubleMicroseconds(res1.exec_time), 147, 1);
+  EXPECT_NEAR(absl::ToDoubleMicroseconds(res1.exec_time), 160, 1);
 
   ASSERT_OK_AND_ASSIGN(
       auto res2,
@@ -2651,9 +2925,46 @@ TEST_F(GpuIndexingPerformanceModelTest,
     CHECK_OK(result);
     return std::get<absl::InlinedVector<TiledRunTimeData, 4>>(*result);
   };
-  auto get_top_k = [&](int64_t d0, int64_t d1, int64_t reduce_dim) {
+  auto get_top_k = [&](int64_t d0, int64_t d1, int64_t reduce_dim,
+                       absl::string_view type = "f32",
+                       absl::string_view reducer = "add") {
     return get_top_k_for_hlo(absl::Substitute(
         R"(
+HloModule m
+reducer {
+  p0 = $4[] parameter(0)
+  p1 = $4[] parameter(1)
+  ROOT r = $4[] $5(p0, p1)
+}
+fused {
+  p0 = $4[$0,$1]{1,0} parameter(0)
+  c0 = $4[] constant(0)
+  ROOT reduce = $4[$2]{0} reduce(p0, c0), dimensions={$3}, to_apply=reducer
+}
+ENTRY main {
+  p0 = $4[$0,$1]{1,0} parameter(0)
+  ROOT fusion = $4[$2]{0} fusion(p0), kind=kCustom, calls=fused
+})",
+        d0, d1, reduce_dim == 0 ? d1 : d0, reduce_dim, type, reducer));
+  };
+  auto seq_tiles_are = [](auto matcher) {
+    return Field(&TiledRunTimeData::block_level_parameters,
+                 Field(&BlockLevelParameters::sequential_tile_sizes, matcher));
+  };
+
+  // Contiguous reductions are kept untiled.
+  EXPECT_THAT(get_top_k(128, 256, /*reduce_dim=*/1),
+              Each(seq_tiles_are(IsEmpty())));
+  EXPECT_THAT(get_top_k(128, 192, /*reduce_dim=*/1),
+              Each(seq_tiles_are(IsEmpty())));
+  EXPECT_THAT(get_top_k(16, 65536, /*reduce_dim=*/1),
+              Each(seq_tiles_are(IsEmpty())));
+
+  // Strided reduction with reduction_size > 64 and minor_parallel >= 32 is
+  // tiled at 1/16 of the reduction size or left untiled. All the dimensions
+  // that are more minor than the reduction dimension count towards
+  // minor_parallel.
+  auto strided = get_top_k_for_hlo(R"(
 HloModule m
 add {
   p0 = f32[] parameter(0)
@@ -2661,49 +2972,38 @@ add {
   ROOT add = f32[] add(p0, p1)
 }
 fused {
-  p0 = f32[$0,$1]{1,0} parameter(0)
+  p0 = f32[1024,16,16]{2,1,0} parameter(0)
   c0 = f32[] constant(0)
-  ROOT reduce = f32[$2]{0} reduce(p0, c0), dimensions={$3}, to_apply=add
+  ROOT reduce = f32[16,16]{1,0} reduce(p0, c0), dimensions={0}, to_apply=add
 }
 ENTRY main {
-  p0 = f32[$0,$1]{1,0} parameter(0)
-  ROOT fusion = f32[$2]{0} fusion(p0), kind=kCustom, calls=fused
-})",
-        d0, d1, reduce_dim == 0 ? d1 : d0, reduce_dim));
-  };
-  auto seq_tiles_are = [](auto matcher) {
-    return Field(&TiledRunTimeData::block_level_parameters,
-                 Field(&BlockLevelParameters::sequential_tile_sizes, matcher));
-  };
+  p0 = f32[1024,16,16]{2,1,0} parameter(0)
+  ROOT fusion = f32[16,16]{1,0} fusion(p0), kind=kCustom, calls=fused
+})");
+  EXPECT_THAT(strided, Contains(seq_tiles_are(ElementsAre(64))));
+  EXPECT_THAT(strided, Each(seq_tiles_are(AnyOf(IsEmpty(), ElementsAre(64)))));
 
-  // Power-of-two contiguous reduction <= 256 is kept untiled.
-  EXPECT_THAT(get_top_k(128, 256, /*reduce_dim=*/1),
+  // Tiled loops accumulate in the output type, so sub-32-bit float reductions
+  // are only tiled for exact reducers such as `maximum`. Other reducers produce
+  // wrong results: e.g. a bf16 sum stops growing once the accumulator is much
+  // larger than the partial sum of one iteration.
+  EXPECT_THAT(get_top_k(128, 256, /*reduce_dim=*/0, "bf16", "add"),
               Each(seq_tiles_are(IsEmpty())));
+  EXPECT_THAT(get_top_k(128, 256, /*reduce_dim=*/0, "bf16", "maximum"),
+              Contains(seq_tiles_are(ElementsAre(8))));
 
-  // Non-power-of-two contiguous reduction in (128, 256) is tiled, with
-  // sequential tile sizes < 16 pruned.
-  auto non_pow2 = get_top_k(128, 192, /*reduce_dim=*/1);
-  EXPECT_THAT(non_pow2, Contains(seq_tiles_are(Not(IsEmpty()))));
-  EXPECT_THAT(non_pow2, Each(seq_tiles_are(Each(Ge(16)))));
-
-  // Strided reduction with reduction_size >= 64 and minor_dim_size >= 128
-  // is tiled and retains small sequential tile sizes (< 16).
-  EXPECT_THAT(get_top_k(128, 256, /*reduce_dim=*/0),
-              Contains(seq_tiles_are(ElementsAre(2))));
-
-  // Strided reductions with reduction_size < 64 or (reduction_size <= 256 and
-  // minor_dim_size < 128) are kept untiled.
-  EXPECT_THAT(get_top_k(32, 256, /*reduce_dim=*/0),
+  // Strided reductions with reduction_size <= 64 or minor_parallel < 32 are
+  // kept untiled.
+  EXPECT_THAT(get_top_k(64, 256, /*reduce_dim=*/0),
               Each(seq_tiles_are(IsEmpty())));
-  EXPECT_THAT(get_top_k(128, 64, /*reduce_dim=*/0),
+  EXPECT_THAT(get_top_k(128, 16, /*reduce_dim=*/0),
               Each(seq_tiles_are(IsEmpty())));
 
   // Zero-sized reduction dimension is kept untiled without error.
   EXPECT_THAT(get_top_k(128, 0, /*reduce_dim=*/1),
               Each(seq_tiles_are(IsEmpty())));
 
-  // Multi-dimension reductions and fusions with multiple reductions keep all
-  // reduction dimensions untiled.
+  // Multi-dimension reductions are kept untiled.
   EXPECT_THAT(get_top_k_for_hlo(R"(
 HloModule m
 add {
@@ -2722,7 +3022,10 @@ ENTRY main {
 })"),
               Each(seq_tiles_are(IsEmpty())));
 
-  EXPECT_THAT(get_top_k_for_hlo(R"(
+  // Each strided reduction of a fusion is tiled at its own size or left
+  // untiled, independently of the others. Contiguous reductions are kept
+  // untiled.
+  auto multiple = get_top_k_for_hlo(R"(
 HloModule m
 add {
   p0 = f32[] parameter(0)
@@ -2730,16 +3033,26 @@ add {
   ROOT add = f32[] add(p0, p1)
 }
 fused {
-  p0 = f32[8,16,512]{2,1,0} parameter(0)
+  p0 = f32[128,256]{1,0} parameter(0)
+  p1 = f32[256,256]{1,0} parameter(1)
+  p2 = f32[256,128]{1,0} parameter(2)
   c0 = f32[] constant(0)
-  r0 = f32[8,16]{1,0} reduce(p0, c0), dimensions={2}, to_apply=add
-  ROOT r1 = f32[8]{0} reduce(r0, c0), dimensions={1}, to_apply=add
+  r0 = f32[256]{0} reduce(p0, c0), dimensions={0}, to_apply=add
+  r1 = f32[256]{0} reduce(p1, c0), dimensions={0}, to_apply=add
+  r2 = f32[256]{0} reduce(p2, c0), dimensions={1}, to_apply=add
+  sum = f32[256]{0} add(r0, r1)
+  ROOT root = f32[256]{0} add(sum, r2)
 }
 ENTRY main {
-  p0 = f32[8,16,512]{2,1,0} parameter(0)
-  ROOT fusion = f32[8]{0} fusion(p0), kind=kCustom, calls=fused
-})"),
-              Each(seq_tiles_are(IsEmpty())));
+  p0 = f32[128,256]{1,0} parameter(0)
+  p1 = f32[256,256]{1,0} parameter(1)
+  p2 = f32[256,128]{1,0} parameter(2)
+  ROOT fusion = f32[256]{0} fusion(p0, p1, p2), kind=kCustom, calls=fused
+})");
+  EXPECT_THAT(multiple, Contains(seq_tiles_are(ElementsAre(128, 16, 8))));
+  EXPECT_THAT(multiple, Contains(seq_tiles_are(ElementsAre(128, 16, 128))));
+  EXPECT_THAT(multiple, Contains(seq_tiles_are(ElementsAre(128, 256, 8))));
+  EXPECT_THAT(multiple, Contains(seq_tiles_are(IsEmpty())));
 }
 
 TEST_F(GpuIndexingPerformanceModelTest,

@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_COLLECTIVES_GPU_COMMUNICATOR_H_
 #define XLA_BACKENDS_GPU_COLLECTIVES_GPU_COMMUNICATOR_H_
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -111,37 +112,7 @@ class GpuDeviceCommunicator {
                    reqs.cft_barrier_count);
     }
 
-    bool operator==(const Requirements& other) const {
-      return other.barrier_count == barrier_count &&
-             other.lsa_barrier_count == lsa_barrier_count &&
-             other.rail_gin_barrier_count == rail_gin_barrier_count &&
-             other.gin_signal_count == gin_signal_count &&
-             other.gin_connection_full == gin_connection_full &&
-             other.cft_caps == cft_caps &&
-             other.cft_barrier_count == cft_barrier_count;
-    }
-
-    bool operator<(const Requirements& other) const {
-      if (barrier_count != other.barrier_count) {
-        return barrier_count < other.barrier_count;
-      }
-      if (lsa_barrier_count != other.lsa_barrier_count) {
-        return lsa_barrier_count < other.lsa_barrier_count;
-      }
-      if (rail_gin_barrier_count != other.rail_gin_barrier_count) {
-        return rail_gin_barrier_count < other.rail_gin_barrier_count;
-      }
-      if (gin_signal_count != other.gin_signal_count) {
-        return gin_signal_count < other.gin_signal_count;
-      }
-      if (gin_connection_full != other.gin_connection_full) {
-        return gin_connection_full < other.gin_connection_full;
-      }
-      if (cft_caps != other.cft_caps) {
-        return cft_caps < other.cft_caps;
-      }
-      return cft_barrier_count < other.cft_barrier_count;
-    }
+    std::strong_ordering operator<=>(const Requirements& other) const = default;
 
     int32_t barrier_count = 0;
     // The number of barriers to allocate for load/store accessible
@@ -240,9 +211,10 @@ class GpuCommunicator : public Communicator {
     return Unimplemented("Registered memory is not implemented");
   }
 
-  // Creates a symmetric memory from the existing device address range. This is
-  // a collective operation, and all ranks in a clique must call this operation
-  // in order to make a progress.
+  // Creates a symmetric memory from the existing device address range. The
+  // registration is not cached: destroying the returned handle deregisters
+  // `addr`. This is a collective operation, and all ranks in a clique must call
+  // this operation in order to make progress.
   virtual absl::StatusOr<std::unique_ptr<SymmetricMemory>>
   CreateSymmetricMemory(se::DeviceAddressBase addr, bool symmetric_window) {
     return Unimplemented("Symmetric memory is not implemented");
@@ -252,6 +224,26 @@ class GpuCommunicator : public Communicator {
       se::DeviceAddressBase addr) {
     return CreateSymmetricMemory(addr, /*symmetric_window=*/false);
   }
+
+  // Like `CreateSymmetricMemory`, but the registration is cached on this
+  // communicator, keyed by `addr.opaque()`, until `ReleaseSymmetricMemory` is
+  // called for that address or the communicator is destroyed or aborted. A
+  // cached registration with a different size or `symmetric_window` at the
+  // same address is replaced; that fails if the old one is still held outside
+  // the cache, so callers should not keep the returned handle beyond its use
+  // (keep a `std::weak_ptr` instead). The default implementation does not
+  // cache. This is a collective operation, and all ranks in a clique must call
+  // this operation in order to make progress. Concurrent calls on the same
+  // communicator are not supported, though `ReleaseSymmetricMemory` and
+  // `Abort` may run concurrently.
+  virtual absl::StatusOr<std::shared_ptr<SymmetricMemory>>
+  AcquireSymmetricMemory(se::DeviceAddressBase addr, bool symmetric_window) {
+    return CreateSymmetricMemory(addr, symmetric_window);
+  }
+
+  // Drops the cached symmetric memory for `addr.opaque()`, if any, regardless
+  // of its size. It is deregistered once no one else holds it.
+  virtual void ReleaseSymmetricMemory(se::DeviceAddressBase addr) {}
 
   //===--------------------------------------------------------------------===//
   // Host-side collective communication APIs
