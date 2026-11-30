@@ -19,14 +19,19 @@ limitations under the License.
 #include <cstdint>
 #include <utility>
 
+#include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
+#include "xla/codegen/tiling/tile.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -78,6 +83,29 @@ llvm::SmallVector<const TiledHloInstruction*> CollectAllInstructions(
   return all_instructions;
 }
 
+// Hash and equality functors that compare tiles solely by their symbolic
+// dimension sizes (`dim_tiles()[i].size`). `Tile::GetStaticTileSizes()` depends
+// only on those expressions, so tiles with identical size expressions produce
+// identical static tile sizes.
+struct TileSizesHash {
+  size_t operator()(const Tile* tile) const {
+    llvm::ArrayRef<DimTile> dim_tiles = tile->dim_tiles();
+    llvm::hash_code hash = llvm::hash_value(dim_tiles.size());
+    for (const DimTile& dim_tile : dim_tiles) {
+      hash = llvm::hash_combine(hash, dim_tile.size);
+    }
+    return static_cast<size_t>(hash);
+  }
+};
+
+struct TileSizesEqual {
+  bool operator()(const Tile* lhs, const Tile* rhs) const {
+    return absl::c_equal(
+        lhs->dim_tiles(), rhs->dim_tiles(),
+        [](const DimTile& a, const DimTile& b) { return a.size == b.size; });
+  }
+};
+
 }  // namespace
 
 Decision VerifyTritonConstraints(const TiledHloComputation& tiled_computation,
@@ -89,7 +117,13 @@ Decision VerifyTritonConstraints(const TiledHloComputation& tiled_computation,
   // Triton's validate_block_shape (triton/python/triton/_utils.py) enforces
   // that the total number of elements in a padded block (product of tile sizes
   // padded to power of 2) does not exceed TRITON_MAX_TENSOR_NUMEL = 1048576.
+  // Many instructions in elementwise fusions share identical symbolic tile
+  // sizes; deduplicate before canonicalizing and checking the product.
+  absl::flat_hash_set<const Tile*, TileSizesHash, TileSizesEqual> checked_tiles;
   for (const TiledHloInstruction* inst : all_instructions) {
+    if (!checked_tiles.insert(&inst->tile()).second) {
+      continue;
+    }
     auto static_tile_sizes_or = inst->tile().GetStaticTileSizes();
     if (!static_tile_sizes_or.ok()) {
       return Decision(static_tile_sizes_or.status());
