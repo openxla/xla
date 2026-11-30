@@ -311,8 +311,8 @@ llvm::Value* GenerateVF32Exp(llvm::IRBuilderBase* b, llvm::Value* input,
   llvm::Value* pos_inf =
       vb.SplatFloat(llvm::APFloat::getInf(llvm::APFloat::IEEEsingle()));
   return b->CreateSelect(
-      b->CreateFCmpOGE(orig_input, overflow_threshold, "exp_overflow"),
-      pos_inf, result);
+      b->CreateFCmpOGE(orig_input, overflow_threshold, "exp_overflow"), pos_inf,
+      result);
 }
 
 // Generates an IR for computing output value via upcasting to F32:
