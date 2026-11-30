@@ -937,5 +937,60 @@ TEST_F(HloTraversalTest, DoNotResolveIntoNestedFusions) {
               ElementsAre(InstructionAdaptorName("fusion.2")));
 }
 
+TEST_F(HloTraversalTest, ForSubgraph) {
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    computation {
+      p0 = f32[8] parameter(0)
+      p1 = f32[8] parameter(1)
+      neg = f32[8] negate(p0)
+      add = f32[8] add(neg, p1)
+      exp = f32[8] exponential(add)
+      ROOT mul = f32[8] multiply(exp, neg)
+    }
+    ENTRY entry {
+      a = f32[8] parameter(0)
+      b = f32[8] parameter(1)
+      ROOT fusion = f32[8] fusion(a, b), kind=kLoop, calls=computation
+    })"));
+  auto* computation = module->GetComputationWithName("computation");
+  auto get = [&](absl::string_view name) -> const HloInstruction* {
+    return computation->GetInstructionWithName(name);
+  };
+  const HloInstruction* a = computation->FusionInstruction()->operand(0);
+
+  // The walk stops at the boundary `add`, so `p1` is not reached.
+  auto subgraph = HloFusionAdaptor::ForSubgraph({get("mul")}, {get("add")});
+  EXPECT_FALSE(subgraph->ContainsInstruction(get("add")));
+  EXPECT_FALSE(subgraph->ContainsInstruction(get("p1")));
+  EXPECT_THAT(subgraph->GetRoots(), ElementsAre(InstructionAdaptorName("mul")));
+  EXPECT_THAT(
+      PostOrderOpcodes(*subgraph),
+      ElementsAre(HloOpcode::kNegate, HloOpcode::kExp, HloOpcode::kMultiply));
+  EXPECT_THAT(subgraph->GetParameters(), ElementsAre(a, get("add")));
+  EXPECT_THAT(subgraph->GetInstruction(get("neg")).GetUsers(),
+              ElementsAre(InstructionAdaptorName("mul")));
+  EXPECT_THAT(subgraph->GetInstruction(get("exp")).GetOperands(),
+              ElementsAre(InstructionAdaptorName("add")));
+  std::vector<std::string> visited;
+  HloBfsConsumersFirstTraversal(subgraph->GetRoots(), *subgraph,
+                                [&](HloInstructionAdaptor node) {
+                                  visited.push_back(std::string(node.name()));
+                                  return TraversalResult::kAdvance;
+                                });
+  EXPECT_THAT(visited, ElementsAre("mul", "exp", "neg"));
+
+  // A boundary root: the subgraph is empty and the root is its only leaf.
+  auto leaf_root = HloFusionAdaptor::ForSubgraph({get("add")}, {get("add")});
+  EXPECT_THAT(leaf_root->GetRoots(),
+              ElementsAre(InstructionAdaptorName("add")));
+  EXPECT_THAT(leaf_root->MakeInstructionPostOrder(), IsEmpty());
+  EXPECT_THAT(leaf_root->GetParameters(), ElementsAre(get("add")));
+
+  // A parameter root resolves to the fusion operand.
+  auto param_root = HloFusionAdaptor::ForSubgraph({get("p0")}, /*boundary=*/{});
+  EXPECT_THAT(param_root->MakeInstructionPostOrder(), IsEmpty());
+  EXPECT_THAT(param_root->GetParameters(), ElementsAre(a));
+}
+
 }  // namespace
 }  // namespace xla

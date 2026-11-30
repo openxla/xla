@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -29,6 +30,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -45,6 +47,7 @@ limitations under the License.
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Attributes.h"
+#include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -67,11 +70,14 @@ limitations under the License.
 #include "xla/codegen/tiling/tile.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/tiling/tiling_space.h"
+#include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/codegen/dot_algorithms.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/ir/transforms/passes.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
+#include "xla/codegen/xtile/staged_kernel_plan.h"
+#include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/indexing_map_serialization.h"  // IWYU pragma: keep
@@ -85,6 +91,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/hlo/translate/hlo_to_mhlo/attribute_importer.h"
+#include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/permutation_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
@@ -3090,29 +3097,23 @@ absl::StatusOr<RootInsertTarget> EmitRootInsertTarget(
   return RootInsertTarget{dest_buffer, std::move(offsets)};
 }
 
-absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
-                         const HloFusionInstruction& fusion,
-                         const gpu::TiledHloComputation& tiled_computation,
-                         const gpu::Schedule& schedule, xtile::EntryFuncOp fn,
-                         MLIRContext* mlir_context, bool is_cpu) {
-  if (VLOG_IS_ON(6)) {
-    VLOG(6) << "Emitting XTile IR for fusion\n"
-            << ExtractInstructionIntoNewModule(fusion)->ToString();
-    VLOG(6) << "Tiled computation: \n" << tiled_computation.ToString();
-  }
-  b.setInsertionPointToStart(&fn.front());
-  Value program_id = fn.getProgramId();
+// Emits the tiles of one program id: computes the tile offsets from
+// `schedule`, emits the fused computation and inserts the root tiles into
+// `output_buffers`. When a program id handles several tiles, the body goes into
+// an scf.for over them. Leaves the insertion point inside the emitted code.
+// `in_phase`: `program_id` is the local pid of an xtile.phase. Then the loop is
+// always emitted, bounded by Schedule::GetNumTilesForPidExpr (0 past the end).
+absl::Status EmitTilesForProgramId(
+    ImplicitLocOpBuilder& b, const HloFusionInstruction& fusion,
+    const gpu::TiledHloComputation& tiled_computation,
+    const gpu::Schedule& schedule, xtile::EntryFuncOp fn,
+    ValueRange output_buffers, Value program_id, MLIRContext* mlir_context,
+    bool is_cpu, bool in_phase) {
   Value tile_id = program_id;
-  // Record the bounds of the program id on the function argument. Otherwise
-  // they only live in the domains of the apply_indexing ops using it, and get
-  // lost when identity apply_indexing ops are folded.
-  fn.setArgAttr(mlir::cast<mlir::BlockArgument>(program_id).getArgNumber(),
-                "xla.range", b.getIndexArrayAttr({0, schedule.num_pids - 1}));
-
   // If there are more than one tile per pid, we need to add a scf.for loop to
   // iterate through the tiles.
   int64_t num_tiles_per_pid = schedule.GetNumTilesPerPid();
-  if (num_tiles_per_pid > 1) {
+  if (num_tiles_per_pid > 1 || in_phase) {
     Value zero = arith::ConstantIndexOp::create(b, 0);
     Value one = arith::ConstantIndexOp::create(b, 1);
     SymbolicExpr pid_dim = CreateDimExpr(0, mlir_context);
@@ -3120,6 +3121,9 @@ absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
         CreateSymbolicConstant(schedule.num_tiles, mlir_context);
     SymbolicExpr upper_bound_expr =
         (num_tiles_expr - pid_dim * num_tiles_per_pid).min(num_tiles_per_pid);
+    if (in_phase) {
+      upper_bound_expr = schedule.GetNumTilesForPidExpr(mlir_context);
+    }
     SymbolicMap symbolic_map =
         SymbolicMap::Get(mlir_context, /*num_dimensions=*/1, /*num_symbols=*/0,
                          {upper_bound_expr});
@@ -3131,7 +3135,10 @@ absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
             .getResult(0);
     auto for_op = mlir::scf::ForOp::create(b, zero, upper_bound, one);
 
-    tile_id = for_op.getInductionVar();
+    // With one tile per pid the loop only skips pids past the last tile.
+    if (num_tiles_per_pid > 1) {
+      tile_id = for_op.getInductionVar();
+    }
     b.setInsertionPointToStart(for_op.getBody());
   }
   // Apply GROUP_SIZE L2 tile reordering for kRaggedNonContracting and
@@ -3165,11 +3172,9 @@ absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
       auto results,
       EmitTiledComputation(emitter_ctx, tiled_computation.tiled_root_region(),
                            tiled_computation.roots()));
-  const HloComputation* computation = fusion.fused_instructions_computation();
+  TF_RET_CHECK(output_buffers.size() == tiled_computation.roots().size());
   for (const auto& [root, result, arg] :
-       llvm::zip(tiled_computation.roots(), results,
-                 fn.getInputOutputBuffers().drop_front(
-                     computation->num_parameters()))) {
+       llvm::zip(tiled_computation.roots(), results, output_buffers)) {
     ABSL_ASSIGN_OR_RETURN(auto tile_info,
                           TileInfo::Construct(emitter_ctx, *root));
     ABSL_ASSIGN_OR_RETURN(
@@ -3185,27 +3190,135 @@ absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
     mlir::scf::YieldOp::create(b, emitter_ctx.open_scan_carries());
     emitter_ctx.ResetOpenScanLoop();
   }
+  return absl::OkStatus();
+}
+
+absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
+                         const HloFusionInstruction& fusion,
+                         const gpu::TiledHloComputation& tiled_computation,
+                         const gpu::Schedule& schedule, xtile::EntryFuncOp fn,
+                         MLIRContext* mlir_context, bool is_cpu) {
+  if (VLOG_IS_ON(6)) {
+    VLOG(6) << "Emitting XTile IR for fusion\n"
+            << ExtractInstructionIntoNewModule(fusion)->ToString();
+    VLOG(6) << "Tiled computation: \n" << tiled_computation.ToString();
+  }
+  b.setInsertionPointToStart(&fn.front());
+  Value program_id = fn.getProgramId();
+  // Record the bounds of the program id on the function argument. Otherwise
+  // they only live in the domains of the apply_indexing ops using it, and get
+  // lost when identity apply_indexing ops are folded.
+  fn.setArgAttr(mlir::cast<mlir::BlockArgument>(program_id).getArgNumber(),
+                "xla.range", b.getIndexArrayAttr({0, schedule.num_pids - 1}));
+
+  const HloComputation* computation = fusion.fused_instructions_computation();
+  ABSL_RETURN_IF_ERROR(EmitTilesForProgramId(
+      b, fusion, tiled_computation, schedule, fn,
+      fn.getInputOutputBuffers().drop_front(computation->num_parameters()),
+      program_id, mlir_context, is_cpu, /*in_phase=*/false));
   b.setInsertionPointToEnd(&fn.front());
   b.create<xtile::EntryFuncReturnOp>();
   return absl::OkStatus();
 }
 
-}  // namespace
+// Tiles the compute `phase` on its own and emits it as an xtile.phase that
+// writes the `output_buffers` of its roots (`outputs` are the fusion outputs).
+absl::Status EmitComputePhase(ImplicitLocOpBuilder& b,
+                              const HloFusionInstruction& fusion,
+                              const StagedKernelPhase& phase,
+                              absl::Span<const HloInstruction* const> outputs,
+                              ValueRange output_buffers, xtile::EntryFuncOp fn,
+                              MLIRContext* mlir_context, bool is_cpu) {
+  std::unique_ptr<HloFusionAdaptor> adaptor =
+      HloFusionAdaptor::ForSubgraph(phase.roots, /*boundary=*/{});
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<gpu::TilingSpace> tiling_space,
+                        gpu::TilingSpace::Create(*adaptor, mlir_context));
+  BlockLevelParameters block_level_parameters;
+  block_level_parameters.output_tile_sizes = phase.tile_sizes;
+  ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> tile_sizes,
+                        GetTilingSpaceConcreteSizes(
+                            *tiling_space, block_level_parameters,
+                            /*enable_same_shape_multi_output_fusion=*/false));
+  ABSL_RETURN_IF_ERROR(
+      tiling_space->AssignTileSizes(GetPaddedTileSizes(tile_sizes)));
+  ABSL_ASSIGN_OR_RETURN(
+      gpu::TiledHloComputation tiled,
+      gpu::TiledHloComputation::Tile(*adaptor, std::move(tiling_space)));
+  tiled.Simplify();
+  tiled.SortInstructionsPostOrder();
+  ABSL_ASSIGN_OR_RETURN(gpu::Schedule schedule,
+                        GetScheduleForNumPids(tiled, phase.num_pids));
+  TF_RET_CHECK(schedule.num_tiles == phase.num_tiles);
+  SmallVector<Value> phase_outputs;
+  for (const gpu::TiledHloInstruction* root : tiled.roots()) {
+    auto it = absl::c_find(outputs, root->hlo());
+    TF_RET_CHECK(it != outputs.end());
+    phase_outputs.push_back(output_buffers[it - outputs.begin()]);
+  }
+  SmallVector<mlir::Attribute> tiles;
+  for (const std::vector<int64_t>& tile : phase.tile_sizes) {
+    tiles.push_back(b.getDenseI64ArrayAttr(tile));
+  }
+  auto phase_op = xtile::PhaseOp::create(
+      b, phase.pid_offset, phase.num_pids, b.getArrayAttr(tiles),
+      b.getI64IntegerAttr(schedule.GetNumTilesPerPid()));
+  mlir::OpBuilder::InsertionGuard guard(b);
+  mlir::Block* body = b.createBlock(&phase_op.getRegion(), {},
+                                    {b.getIndexType()}, {b.getLoc()});
+  return EmitTilesForProgramId(b, fusion, tiled, schedule, fn, phase_outputs,
+                               body->getArgument(0), mlir_context, is_cpu,
+                               /*in_phase=*/true);
+}
+
+// Emits the barrier `phase` as an xtile.phase around one xtile.barrier. With a
+// signal stride, local pids that far apart pair up, one per peer, and the slot
+// is (local_pid / stride) % world_size. E.g. stride 4 on 2 GPUs: local pids
+// 4..7 use slot 1 and local pids 8..11 use slot 0 again.
+absl::Status EmitBarrierPhase(ImplicitLocOpBuilder& b,
+                              const StagedKernelPhase& phase,
+                              xtile::EntryFuncOp fn, Value epoch,
+                              int64_t barrier_index, int64_t world_size) {
+  TF_RET_CHECK(phase.signal_stride >= 0);
+  // Each pid must find its partner on every peer inside the phase.
+  TF_RET_CHECK(phase.signal_stride == 0 ||
+               phase.num_pids % (world_size * phase.signal_stride) == 0);
+  auto phase_op =
+      xtile::PhaseOp::create(b, phase.pid_offset, phase.num_pids,
+                             mlir::ArrayAttr(), mlir::IntegerAttr());
+  mlir::OpBuilder::InsertionGuard guard(b);
+  mlir::Block* body = b.createBlock(&phase_op.getRegion(), {},
+                                    {b.getIndexType()}, {b.getLoc()});
+  Value signal_slot;
+  BarrierMode mode = BarrierMode::kSymmetric;
+  if (phase.signal_stride > 0) {
+    Value stride = arith::ConstantIndexOp::create(b, phase.signal_stride);
+    Value group = arith::DivUIOp::create(b, body->getArgument(0), stride);
+    Value peers = arith::ConstantIndexOp::create(b, world_size);
+    signal_slot = arith::RemUIOp::create(b, group, peers);
+    mode = BarrierMode::kPairwiseSymmetric;
+  }
+  xtile::BarrierOp::create(b, fn.getSignalBuffer(), fn.getRank(), epoch,
+                           signal_slot, mode, phase.signal_stride,
+                           barrier_index);
+  return absl::OkStatus();
+}
 
 // TODO(b/447133106): Contrary to the name, this function still does a lot of
 // triton specific things. It should be migrated to use non-triton specific
 // utilities.
-absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
+//
+// Creates the module and its entry function, lets `emit_body` fill in the
+// function, and checks that only shared XTile ops were emitted.
+absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModuleWithBody(
     absl::string_view fn_name, const HloFusionInstruction& fusion,
-    const ::xla::gpu::TiledHloComputation& tiled_computation,
     MLIRContext& mlir_context, const CollectiveEntrySpec& collective_spec,
-    const std::optional<GpuComputeCapability>& gpu_cc, int num_tiles_per_pid,
-    bool is_cpu) {
+    const std::optional<GpuComputeCapability>& gpu_cc,
+    absl::FunctionRef<absl::Status(ImplicitLocOpBuilder&, xtile::EntryFuncOp)>
+        emit_body) {
   const HloComputation* hlo_computation =
       fusion.fused_instructions_computation();
   VLOG(8) << "EmitXTileModule for  fusion " << fusion.ToString();
   VLOG(8) << "with computation " << hlo_computation->ToString();
-  VLOG(8) << "num_tiles_per_pid: " << num_tiles_per_pid;
 
   Location loc = mlir::NameLoc::get(
       mlir::StringAttr::get(&mlir_context, hlo_computation->name()));
@@ -3236,10 +3349,7 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
                   b.getIndexArrayAttr({0, collective_spec.world_size - 1}));
   }
 
-  ABSL_ASSIGN_OR_RETURN(auto schedule,
-                        GetSchedule(tiled_computation, num_tiles_per_pid));
-  ABSL_RETURN_IF_ERROR(EmitGeneric(b, fusion, tiled_computation, schedule, fn,
-                                   &mlir_context, is_cpu));
+  ABSL_RETURN_IF_ERROR(emit_body(b, fn));
   if (VLOG_IS_ON(8)) {
     std::string s;
     llvm::raw_string_ostream os(s);
@@ -3257,6 +3367,88 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
         diagnostic_handler.consumeStatus(pm.run(*xtile_module)));
   }
   return xtile_module;
+}
+
+}  // namespace
+
+absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
+    absl::string_view fn_name, const HloFusionInstruction& fusion,
+    const ::xla::gpu::TiledHloComputation& tiled_computation,
+    MLIRContext& mlir_context, const CollectiveEntrySpec& collective_spec,
+    const std::optional<GpuComputeCapability>& gpu_cc, int num_tiles_per_pid,
+    bool is_cpu) {
+  VLOG(8) << "num_tiles_per_pid: " << num_tiles_per_pid;
+  return EmitXTileModuleWithBody(
+      fn_name, fusion, mlir_context, collective_spec, gpu_cc,
+      [&](ImplicitLocOpBuilder& b, xtile::EntryFuncOp fn) -> absl::Status {
+        ABSL_ASSIGN_OR_RETURN(
+            auto schedule, GetSchedule(tiled_computation, num_tiles_per_pid));
+        return EmitGeneric(b, fusion, tiled_computation, schedule, fn,
+                           &mlir_context, is_cpu);
+      });
+}
+
+absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitStagedXTileModule(
+    absl::string_view fn_name, const HloFusionInstruction& fusion,
+    const StagedKernelPlan& plan, MLIRContext& mlir_context,
+    const CollectiveEntrySpec& collective_spec,
+    const std::optional<GpuComputeCapability>& gpu_cc, bool is_cpu) {
+  const HloInstruction* root = fusion.fused_expression_root();
+  std::vector<const HloInstruction*> outputs = {root};
+  if (root->opcode() == HloOpcode::kTuple) {
+    outputs.assign(root->operands().begin(), root->operands().end());
+  }
+  auto emit_steps = [&](ImplicitLocOpBuilder& b,
+                        xtile::EntryFuncOp fn) -> absl::Status {
+    TF_RET_CHECK(plan.GridSize() > 0);
+    b.setInsertionPointToStart(&fn.front());
+    Value program_id = fn.getProgramId();
+    fn.setArgAttr(mlir::cast<mlir::BlockArgument>(program_id).getArgNumber(),
+                  "xla.range", b.getIndexArrayAttr({0, plan.GridSize() - 1}));
+    ValueRange output_buffers = fn.getInputOutputBuffers().drop_front(
+        fusion.fused_instructions_computation()->num_parameters());
+    // A step holds either compute or barrier phases. All barriers use the
+    // epoch read once here, and barrier step i signals `epoch + i`.
+    auto is_barrier = [](const StagedKernelPhase& phase) {
+      return phase.kind == StagedKernelPhase::Kind::kBarrier;
+    };
+    Value epoch;
+    for (const StagedKernelStep& step : plan.steps) {
+      const int64_t num_barriers = absl::c_count_if(step.phases, is_barrier);
+      if (num_barriers != 0 &&
+          num_barriers != static_cast<int64_t>(step.phases.size())) {
+        return absl::InvalidArgumentError(
+            "A step mixes compute and barrier phases.");
+      }
+      if (num_barriers > 0 && !epoch) {
+        TF_RET_CHECK(collective_spec.has_signal_and_rank);
+        epoch = xtile::KernelEpochOp::create(b, fn.getSignalBuffer(),
+                                             fn.getRank(), program_id)
+                    .getEpoch();
+      }
+    }
+    int64_t barrier_index = 0;
+    for (const StagedKernelStep& step : plan.steps) {
+      for (const StagedKernelPhase& phase : step.phases) {
+        if (is_barrier(phase)) {
+          ABSL_RETURN_IF_ERROR(EmitBarrierPhase(
+              b, phase, fn, epoch, barrier_index, collective_spec.world_size));
+          continue;
+        }
+        TF_RET_CHECK(!phase.roots.empty());
+        ABSL_RETURN_IF_ERROR(EmitComputePhase(b, fusion, phase, outputs,
+                                              output_buffers, fn, &mlir_context,
+                                              is_cpu));
+      }
+      if (!step.phases.empty() && is_barrier(step.phases.front())) {
+        ++barrier_index;
+      }
+    }
+    xtile::EntryFuncReturnOp::create(b);
+    return absl::OkStatus();
+  };
+  return EmitXTileModuleWithBody(fn_name, fusion, mlir_context, collective_spec,
+                                 gpu_cc, emit_steps);
 }
 
 }  // namespace xla::xtile

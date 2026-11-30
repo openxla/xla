@@ -64,6 +64,8 @@ limitations under the License.
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
+#include "xla/codegen/xtile/staged_kernel_plan.h"
+#include "xla/codegen/xtile/staged_kernel_plan.pb.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -98,6 +100,7 @@ using ::absl_testing::StatusIs;
 using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
+using ::testing::HasSubstr;
 using ::tsl::proto_testing::EqualsProto;
 using ::xla::xtile::BlockLevelFusionConfig;
 
@@ -1299,6 +1302,71 @@ TEST_F(CollectiveBlockLevelConfigTest,
   EXPECT_EQ(launch_config->launch_dimensions.num_blocks(), 16);
 }
 
+// Checks compute phase i runs root i; returns the proto minus root names.
+xtile::StagedKernelPlanProto CheckRootsAndStrip(
+    const xtile::StagedKernelPlan& plan, const HloFusionInstruction& fusion) {
+  for (const xtile::StagedKernelStep& step : plan.steps) {
+    int64_t i = 0;
+    for (const xtile::StagedKernelPhase& phase : step.phases) {
+      if (phase.kind != xtile::StagedKernelPhase::Kind::kBarrier) {
+        EXPECT_THAT(phase.roots,
+                    ElementsAre(fusion.fused_expression_root()->operand(i++)));
+      }
+    }
+  }
+  xtile::StagedKernelPlanProto proto = plan.ToProto();
+  for (xtile::StagedKernelStepProto& step : *proto.mutable_steps()) {
+    for (xtile::StagedKernelPhaseProto& phase : *step.mutable_phases()) {
+      phase.clear_roots();
+    }
+  }
+  return proto;
+}
+
+// Same all-gather as above: f32[8,4096] has 16 tiles of 1x2048 (8 per peer)
+// and pred[4] has 4 tiles of 1 (2 per peer).
+TEST_F(CollectiveBlockLevelConfigTest, VariadicAllGatherStagedPlan) {
+  ASSERT_OK_AND_ASSIGN(
+      ModuleWithFusion module_with_fusion,
+      BuildModuleWithFusion(kVariadicAllGatherTwoDevicesHloStr));
+  const HloFusionInstruction* fusion = module_with_fusion.FusionInstr();
+  ASSERT_OK_AND_ASSIGN(
+      BlockLevelFusionConfig config,
+      GetCollectiveBlockLevelFusionConfig(*gpu_topology_, fusion));
+
+  // 16 + 4 pids do not fit in 16, so the f32 phases run 2 tiles per pid.
+  constexpr char kExpected[] = R"(
+    steps {
+      phases { name: "push_0" num_pids: 8 tile_sizes { sizes: 1 sizes: 2048 }
+               num_tiles: 16 }
+      phases { name: "push_1" pid_offset: 8 num_pids: 4 tile_sizes { sizes: 1 }
+               num_tiles: 4 }
+    }
+    steps {
+      phases { name: "barrier_0" num_pids: 8 kind: KIND_BARRIER
+               signal_stride: 4 }
+      phases { name: "barrier_1" pid_offset: 8 num_pids: 4 kind: KIND_BARRIER
+               signal_stride: 2 }
+    }
+    steps {
+      phases { name: "read_0" num_pids: 8 tile_sizes { sizes: 1 sizes: 2048 }
+               num_tiles: 16 }
+      phases { name: "read_1" pid_offset: 8 num_pids: 4 tile_sizes { sizes: 1 }
+               num_tiles: 4 }
+    })";
+  ASSERT_OK_AND_ASSIGN(xtile::StagedKernelPlan plan,
+                       BuildOneShotAllGatherPlan(*fusion, config, 16));
+  EXPECT_THAT(CheckRootsAndStrip(plan, *fusion), EqualsProto(kExpected));
+
+  ASSERT_OK_AND_ASSIGN(plan, BuildOneShotAllGatherPlan(*fusion, config, 128));
+  EXPECT_EQ(plan.GridSize(), 20);  // One tile per pid: 16 + 4.
+
+  // Each group needs at least one pid per peer: 2 + 2 > 3.
+  EXPECT_THAT(BuildOneShotAllGatherPlan(*fusion, config, 3),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Cannot fit the all-gather in 3 pids")));
+}
+
 // Shape from `all-gather.170` on 16 ranks.
 // Total output is ~10.5 MB -> 128 blocks (8 blocks per peer).
 // Each output is tiled independently:
@@ -1351,6 +1419,17 @@ TEST_F(CollectiveBlockLevelConfigTest,
   ASSERT_TRUE(launch_config.has_value());
   EXPECT_EQ(launch_config->launch_dimensions.num_blocks(), 128);
   EXPECT_EQ(launch_config->launch_dimensions.num_threads_per_block(), 512);
+
+  // In 128 pids the big outputs run 8 tiles per pid, the pred[32] ones 1.
+  ASSERT_OK_AND_ASSIGN(
+      xtile::StagedKernelPlan plan,
+      BuildOneShotAllGatherPlan(*fusion, block_level_config, 128));
+  CheckRootsAndStrip(plan, *fusion);
+  std::vector<int64_t> num_pids;
+  for (const xtile::StagedKernelPhase& phase : plan.steps[2].phases) {
+    num_pids.push_back(phase.num_pids);
+  }
+  EXPECT_THAT(num_pids, ElementsAre(16, 16, 16, 32, 32, 16));
 }
 
 llvm::Function* CreateAnnotatedDummyKernel(
