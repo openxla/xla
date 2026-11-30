@@ -166,7 +166,11 @@ absl::StatusOr<bool> ShardedWeightGradient::RunImpl(
       const auto& shape = dot->shape();
       const int64_t e = shape.dimensions(0);
       const int64_t f[] = {shape.dimensions(1), shape.dimensions(2)};
-      if (f[split] % groupsize != 0 || !IsProfitable(*dot, split, groupsize)) {
+      // The target is expert weight gradients: many small per-expert matmuls
+      // whose few tokens make the operand exchange cheaper than the
+      // reduce-scatter. Unit-batch gradients were not evaluated.
+      if (e == 1 || f[split] % groupsize != 0 ||
+          !IsProfitable(*dot, split, groupsize)) {
         continue;
       }
       const int64_t tokens =

@@ -108,10 +108,8 @@ ENTRY main {
     bool should_rewrite;
   };
   for (const Case test : {
-           // A singleton batch is decided by profitability alone.
-           Case{1, 4, 32768, 32768, 1, true},
-           Case{1, 4, 4096, 4096, 1, false},
-           Case{8, 4, 4096, 4096, 1, false},  // Just below 128 MiB saved.
+           Case{1, 4, 32768, 32768, 1, false},  // Singleton batch.
+           Case{8, 4, 4096, 4096, 1, false},    // Just below 128 MiB saved.
            Case{9, 4, 4096, 4096, 1, true},
            Case{128, 896, 3072, 3072, 1, true},  // Exactly 12.5% less traffic.
            Case{128, 897, 3072, 3072, 1, false},
