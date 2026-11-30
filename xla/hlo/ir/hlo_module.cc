@@ -33,6 +33,7 @@ limitations under the License.
 #include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/functional/overload.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
@@ -340,12 +341,31 @@ struct OriginalArrayComparator {
 
 void HloModule::ReplaceComputations(
     const absl::flat_hash_map<HloComputation*, HloComputation*>& replacements) {
-  // Replace all uses of non-canonical computations with their
-  // representatives.
-  for (const auto iter : replacements) {
-    HloComputation* old_computation = iter.first;
-    HloComputation* new_computation = iter.second;
-    for (auto* caller_instruction : old_computation->caller_instructions()) {
+  // Replace all uses of non-canonical computations with their representatives.
+  // Sort both the replacement entries and each computation's callers by
+  // unique_id so that edge additions into `topological_sort_` happen in a
+  // deterministic order.
+  std::vector<std::pair<HloComputation*, HloComputation*>> sorted_replacements(
+      replacements.begin(), replacements.end());
+  absl::c_sort(sorted_replacements, [](const auto& lhs, const auto& rhs) {
+    return lhs.first->unique_id() < rhs.first->unique_id();
+  });
+  for (const auto& [old_computation, new_computation] : sorted_replacements) {
+    absl::InlinedVector<HloInstruction*, 1> callers =
+        old_computation->caller_instructions();
+    absl::c_sort(callers,
+                 [](const HloInstruction* lhs, const HloInstruction* rhs) {
+                   return lhs->unique_id() < rhs->unique_id();
+                 });
+    for (HloInstruction* caller_instruction : callers) {
+      // Skip callers whose parent computation is itself being replaced and
+      // removed below; updating its callees would only add transient edges to
+      // `topological_sort_`.
+      HloComputation* caller_parent = caller_instruction->parent();
+      if (caller_parent != nullptr && caller_parent->parent() == this &&
+          replacements.contains(caller_parent)) {
+        continue;
+      }
       caller_instruction->ReplaceCalledComputations(
           [&](HloComputation* callee) {
             if (callee == old_computation) {
@@ -1749,7 +1769,10 @@ void SortComputationsByContent(std::vector<HloComputation*>* computations) {
     return fingerprint_map.GetFingerprint(a) <
            fingerprint_map.GetFingerprint(b);
   };
-  absl::c_sort(*computations, cmp);
+  // Use a stable sort so computations with identical instruction counts and
+  // fingerprints preserve their relative post-order instead of depending on
+  // unstable pivot selection.
+  absl::c_stable_sort(*computations, cmp);
 }
 
 }  // anonymous namespace
