@@ -6447,7 +6447,36 @@ absl::Status SpmdPartitioningVisitor::HandleInfeed(HloInstruction* hlo) {
   return absl::OkStatus();
 }
 
+// Returns true if no element of the operand lands inside the pad result, so the
+// result consists only of the padding value.
+static bool PadResultIsOnlyPadding(const HloInstruction* pad) {
+  const Shape& operand_shape = pad->operand(0)->shape();
+  for (int64_t i = 0; i < operand_shape.dimensions().size(); ++i) {
+    const PaddingConfig::PaddingConfigDimension& dim =
+        pad->padding_config().dimensions(i);
+    int64_t operand_size = operand_shape.dimensions(i);
+    // Operand element k is at edge_padding_low + k * (interior_padding + 1).
+    int64_t first = dim.edge_padding_low();
+    int64_t last = first + (operand_size - 1) * (dim.interior_padding() + 1);
+    if (operand_size == 0 || last < 0 || first >= pad->shape().dimensions(i)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 absl::Status SpmdPartitioningVisitor::HandlePad(HloInstruction* hlo) {
+  if (!hlo->sharding().IsReplicatedOrSingleDevice() &&
+      PadResultIsOnlyPadding(hlo)) {
+    // Resharding the operand as a windowed input has nothing to work with, so
+    // broadcast the pad value to the shard shape directly.
+    SetPartitionedHlo(hlo, [&] {
+      return b_.AddInstruction(HloInstruction::CreateBroadcast(
+          MakePartitionedShape(hlo->shape(), hlo->sharding()),
+          GetPartitionedHlo(hlo->operand(1)).Replicate().hlo(), {}));
+    });
+    return absl::OkStatus();
+  }
   auto result = PadHelper(*this, GetPartitionedHlo(hlo->operand(0)),
                           GetPartitionedHlo(hlo->operand(1)).Replicate().hlo(),
                           hlo->padding_config(), hlo->shape(), hlo->sharding());
