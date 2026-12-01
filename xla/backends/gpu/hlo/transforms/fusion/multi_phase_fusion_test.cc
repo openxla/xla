@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -32,7 +33,6 @@ limitations under the License.
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
@@ -352,84 +352,6 @@ ENTRY main {
   EXPECT_THAT(RunHloPass(&pass, module.get()), IsOkAndHolds(false));
 }
 
-TEST_F(MultiPhaseFusionTest,
-       VectorizesSmallF32LoopStagesOnHopperAndBlackwellOnly) {
-  // Without small-input vectorization, `f32[4096]` requires 32 blocks,
-  // exceeding the 8-block cluster limit on pre-Hopper (`A100SXMDeviceInfo`). On
-  // Hopper (`H100SXMDeviceInfo`) and Blackwell (`B200SXMDeviceInfo`), 4x
-  // unrolling shrinks `f32[4096]` to 8 blocks.
-  constexpr absl::string_view kF32ChainHlo = R"hlo(
-phase_0 { ROOT neg = f32[4096] negate(f32[4096] parameter(0)) }
-phase_1 { ROOT exp = f32[4096] exponential(f32[4096] parameter(0)) }
-
-ENTRY main {
-  p0 = f32[4096] parameter(0)
-  f0 = f32[4096] fusion(p0), kind=kLoop, calls=phase_0
-  ROOT f1 = f32[4096] fusion(f0), kind=kLoop, calls=phase_1
-}
-)hlo";
-  MultiPhaseFusion a100_pass(TestGpuDeviceInfo::A100SXMDeviceInfo());
-  MultiPhaseFusion h100_pass(TestGpuDeviceInfo::H100SXMDeviceInfo());
-  MultiPhaseFusion b200_pass(TestGpuDeviceInfo::B200SXMDeviceInfo());
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> f32_a100_module,
-                       ParseAndReturnVerifiedModule(kF32ChainHlo));
-  EXPECT_THAT(RunHloPass(&a100_pass, f32_a100_module.get()),
-              IsOkAndHolds(false));
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> f32_h100_module,
-                       ParseAndReturnVerifiedModule(kF32ChainHlo));
-  EXPECT_THAT(RunHloPass(&h100_pass, f32_h100_module.get()),
-              IsOkAndHolds(true));
-  EXPECT_THAT(
-      f32_h100_module->entry_computation()->root_instruction(),
-      GmockMatch(m::GetTupleElement(
-          m::Fusion().WithPredicate(IsPhasedBlockClusterFusion).WithOneUse(),
-          1)));
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> f32_b200_module,
-                       ParseAndReturnVerifiedModule(kF32ChainHlo));
-  EXPECT_THAT(RunHloPass(&b200_pass, f32_b200_module.get()),
-              IsOkAndHolds(true));
-  EXPECT_THAT(
-      f32_b200_module->entry_computation()->root_instruction(),
-      GmockMatch(m::GetTupleElement(
-          m::Fusion().WithPredicate(IsPhasedBlockClusterFusion).WithOneUse(),
-          1)));
-}
-
-TEST_F(MultiPhaseFusionTest, VectorizesSmallS8LoopStagesOnBlackwellOnly) {
-  // On Blackwell (`B200SXMDeviceInfo`), narrow-type unrolling
-  // (`unroll_factor = 16`) shrinks `s8[16384]` to 8 blocks, whereas Hopper
-  // (`H100SXMDeviceInfo`, `unroll_factor = 4`) still requires 32 blocks.
-  constexpr absl::string_view kS8ChainHlo = R"hlo(
-phase_0 { ROOT neg = s8[16384] negate(s8[16384] parameter(0)) }
-phase_1 { ROOT add = s8[16384] add(s8[16384] parameter(0), s8[16384] parameter(1)) }
-
-ENTRY main {
-  p0 = s8[16384] parameter(0)
-  f0 = s8[16384] fusion(p0), kind=kLoop, calls=phase_0
-  ROOT f1 = s8[16384] fusion(f0, p0), kind=kLoop, calls=phase_1
-}
-)hlo";
-  MultiPhaseFusion h100_pass(TestGpuDeviceInfo::H100SXMDeviceInfo());
-  MultiPhaseFusion b200_pass(TestGpuDeviceInfo::B200SXMDeviceInfo());
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> s8_h100_module,
-                       ParseAndReturnVerifiedModule(kS8ChainHlo));
-  EXPECT_THAT(RunHloPass(&h100_pass, s8_h100_module.get()),
-              IsOkAndHolds(false));
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> s8_b200_module,
-                       ParseAndReturnVerifiedModule(kS8ChainHlo));
-  EXPECT_THAT(RunHloPass(&b200_pass, s8_b200_module.get()), IsOkAndHolds(true));
-  EXPECT_THAT(
-      s8_b200_module->entry_computation()->root_instruction(),
-      GmockMatch(m::GetTupleElement(
-          m::Fusion().WithPredicate(IsPhasedBlockClusterFusion).WithOneUse(),
-          1)));
-}
-
 TEST_F(MultiPhaseFusionTest, FusesInputTransposeReductionAndLoopChain) {
   constexpr absl::string_view kHlo = R"hlo(
 add_f32 {
@@ -690,10 +612,11 @@ ENTRY main {
               GmockMatch(m::Tuple(p0_nested, p1_nested, p2_nested)));
 }
 
-TEST_F(MultiPhaseFusionTest, FusesDiamondAndMultiBranchDag) {
-  // Tuple producer `f0` fans out to two branches `f1` and `f2`, which join at
-  // `f3` while `f1` is also returned externally. All 4 stages fuse into one
-  // `__phased_block_cluster` fusion in topological order.
+TEST_F(MultiPhaseFusionTest, SplitsDiamondDagIntoDependencyOrderedChains) {
+  // Tuple producer `f0` fans out to independent branches `f1` and `f2`, which
+  // join at `f3` while `f1` is also returned externally. Rather than
+  // serializing `f1` and `f2` into one fusion, the pass splits the diamond into
+  // two dependency-ordered chains: `{f0, f1}` and `{f2, f3}`.
   constexpr absl::string_view kHlo = R"hlo(
 mof_0 {
   p0 = f32[256]{0} parameter(0)
@@ -720,20 +643,27 @@ ENTRY main {
   MultiPhaseFusion pass(device_info_);
   EXPECT_THAT(RunHloPass(&pass, module.get()), IsOkAndHolds(true));
 
-  const HloInstruction* multi_phase_fusion = nullptr;
-  const HloInstruction* multi_phase_fusion_dup = nullptr;
+  const HloInstruction* first_fusion = nullptr;
+  const HloInstruction* second_fusion = nullptr;
   ASSERT_THAT(
       module->entry_computation()->root_instruction(),
       GmockMatch(m::Tuple(
-          m::GetTupleElement(m::Fusion(&multi_phase_fusion, m::Parameter(0))
+          m::GetTupleElement(m::Fusion(&first_fusion, m::Parameter(0))
                                  .WithPredicate(IsPhasedBlockClusterFusion),
                              2),
-          m::GetTupleElement(m::Fusion(&multi_phase_fusion_dup), 4))));
-  EXPECT_EQ(multi_phase_fusion, multi_phase_fusion_dup);
-  EXPECT_EQ(multi_phase_fusion->fused_expression_root()->operand_count(), 5);
+          m::GetTupleElement(
+              m::Fusion(&second_fusion, m::GetTupleElement(m::Fusion(), 1),
+                        m::GetTupleElement(m::Fusion(), 2))
+                  .WithPredicate(IsPhasedBlockClusterFusion)
+                  .WithOneUse(),
+              1))));
+  EXPECT_EQ(first_fusion->fused_expression_root()->operand_count(), 3);
+  EXPECT_EQ(second_fusion->fused_expression_root()->operand_count(), 2);
+  EXPECT_EQ(second_fusion->operand(0)->operand(0), first_fusion);
+  EXPECT_EQ(second_fusion->operand(1)->operand(0), first_fusion);
 }
 
-TEST_F(MultiPhaseFusionTest, FusesMultiRootJoinDag) {
+TEST_F(MultiPhaseFusionTest, DoesNotSerializeIndependentProducersInJoinDag) {
   constexpr absl::string_view kJoinHlo = R"hlo(
 root_0 { ROOT neg = f32[256]{0} negate(f32[256]{0} parameter(0)) }
 root_1 { ROOT exp = f32[256]{0} exponential(f32[256]{0} parameter(0)) }
@@ -752,12 +682,52 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(kJoinHlo));
   MultiPhaseFusion pass(device_info_);
   EXPECT_THAT(RunHloPass(&pass, module.get()), IsOkAndHolds(true));
-  EXPECT_THAT(module->entry_computation()->root_instruction(),
+  auto f1_unfused = m::Fusion(m::Parameter(1))
+                        .WithFusionKind(HloInstruction::FusionKind::kLoop);
+  const HloInstruction* multi_phase_fusion = nullptr;
+  ASSERT_THAT(module->entry_computation()->root_instruction(),
               GmockMatch(m::GetTupleElement(
-                  m::Fusion(m::Parameter(0), m::Parameter(1))
+                  m::Fusion(&multi_phase_fusion, m::Parameter(0), f1_unfused)
                       .WithPredicate(IsPhasedBlockClusterFusion)
                       .WithOneUse(),
-                  2)));
+                  1)));
+  EXPECT_EQ(multi_phase_fusion->fused_expression_root()->operand_count(), 2);
+}
+
+TEST_F(MultiPhaseFusionTest, DoesNotSerializeIndependentSiblingsInFanOut) {
+  constexpr absl::string_view kFanOutHlo = R"hlo(
+root_0 { ROOT neg = f32[256]{0} negate(f32[256]{0} parameter(0)) }
+branch_1 { ROOT exp = f32[256]{0} exponential(f32[256]{0} parameter(0)) }
+branch_2 { ROOT sn = f32[256]{0} sine(f32[256]{0} parameter(0)) }
+
+ENTRY main {
+  p0 = f32[256]{0} parameter(0)
+  f0 = f32[256]{0} fusion(p0), kind=kLoop, calls=root_0
+  f1 = f32[256]{0} fusion(f0), kind=kLoop, calls=branch_1
+  f2 = f32[256]{0} fusion(f0), kind=kLoop, calls=branch_2
+  ROOT out = (f32[256]{0}, f32[256]{0}) tuple(f1, f2)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kFanOutHlo));
+  MultiPhaseFusion pass(device_info_);
+  EXPECT_THAT(RunHloPass(&pass, module.get()), IsOkAndHolds(true));
+
+  const HloInstruction* multi_phase_fusion = nullptr;
+  const HloInstruction* multi_phase_fusion_dup = nullptr;
+  ASSERT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Tuple(
+          m::GetTupleElement(m::Fusion(&multi_phase_fusion, m::Parameter(0))
+                                 .WithPredicate(IsPhasedBlockClusterFusion),
+                             1),
+          // Matches the unfused sibling branch (`f2`, `kLoop`), which now reads
+          // `f0`'s output from the newly formed multi-phase fusion.
+          m::Fusion(m::GetTupleElement(m::Fusion(&multi_phase_fusion_dup), 0))
+              .WithFusionKind(HloInstruction::FusionKind::kLoop))));
+  EXPECT_EQ(multi_phase_fusion, multi_phase_fusion_dup);
+  EXPECT_EQ(multi_phase_fusion->fused_expression_root()->operand_count(), 2);
 }
 
 TEST_F(MultiPhaseFusionTest, AvoidsProducerCycleInJoinDag) {

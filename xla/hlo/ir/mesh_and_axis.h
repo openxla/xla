@@ -76,11 +76,8 @@ class Mesh {
                  std::move(device_assignment))),
              axes_names) {}
 
-  explicit Mesh(TileAssignment device_assignment,
-                absl::Span<const absl::string_view> axes_names);
-
-  // Same as the constructor above, but returns an error instead of crashing if
-  // the mesh is invalid.
+  // Constructs a mesh with the given `device_assignment` and `axes_names`,
+  // returning an error if the mesh is invalid.
   static absl::StatusOr<Mesh> TryCreate(
       TileAssignment device_assignment,
       absl::Span<const absl::string_view> axes_names);
@@ -92,12 +89,7 @@ class Mesh {
     return axes_names_.empty() && device_assignment_.num_elements() == 1;
   }
 
-  bool operator==(const Mesh& other) const {
-    return device_assignment_ == other.device_assignment_ &&
-           axes_names_ == other.axes_names_;
-  }
-
-  bool operator!=(const Mesh& other) const { return !(*this == other); }
+  bool operator==(const Mesh& other) const = default;
 
   bool DeviceAssignmentEquals(const Mesh& other) const {
     return device_assignment_ == other.device_assignment_;
@@ -125,6 +117,9 @@ class Mesh {
   bool ContainsAllMeshAxesInOrder(absl::Span<const AxisRef> axes) const;
 
  private:
+  explicit Mesh(TileAssignment device_assignment,
+                absl::Span<const absl::string_view> axes_names);
+
   absl::Status Validate();
   // Dimensions of the `device_assignment_` array correspond to the axes of the
   // mesh.
@@ -143,6 +138,8 @@ class AxisRef {
     int64_t pre_size;
     int64_t size;
     int64_t next_pre_size() const { return pre_size * size; }
+
+    bool operator==(const SubAxis& other) const = default;
 
     template <typename H>
     friend H AbslHashValue(H h, const SubAxis& s) {
@@ -164,21 +161,7 @@ class AxisRef {
     return sub_axis_info_.has_value() ? sub_axis_info_->pre_size : 1;
   }
 
-  bool operator==(const xla::AxisRef& other) const {
-    if (mesh_axis_index_ != other.mesh_axis_index_) {
-      return false;
-    }
-    if (sub_axis_info_.has_value() != other.sub_axis_info_.has_value()) {
-      return false;
-    }
-    if (sub_axis_info_.has_value()) {
-      return sub_axis_info_->pre_size == other.sub_axis_info_->pre_size &&
-             sub_axis_info_->size == other.sub_axis_info_->size;
-    }
-    return true;
-  }
-
-  bool operator!=(const xla::AxisRef& other) const { return !(*this == other); }
+  bool operator==(const xla::AxisRef& other) const = default;
 
   bool operator<(const AxisRef& other) const {
     if (mesh_axis_index_ != other.mesh_axis_index_) {

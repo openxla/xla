@@ -38,6 +38,8 @@ package_group(
         "//xla:native_custom_call_handler_allowlist",
     ],
     packages = [
+        # Embedded CUDA CUB radix sort native custom-call handler.
+        "//xla/backends/gpu/libraries/cub:__pkg__",
         # Demonstrator / test-only handler.
         "//xla/backends/gpu/libraries/native_custom_call_thunks/...",
     ],
@@ -48,7 +50,7 @@ cc_library(
     hdrs = ["native_custom_call_emitter_context.h"],
     visibility = internal_visibility([
         ":handler_allowlist",
-        "//xla/service/gpu:__pkg__",
+        "//xla/backends/gpu/thunk_emitter:__pkg__",
     ]),
     deps = [
         "//xla:shape_util",

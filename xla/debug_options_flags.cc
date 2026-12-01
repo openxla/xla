@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/debug_options_flags.h"
 
-#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -590,7 +589,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback(false);
   opts.set_xla_gpu_experimental_use_ragged_dot_grouped_gemm(true);
   opts.set_xla_gpu_native_emitter_tune_unroll_factor_for_loops(false);
-  opts.set_xla_gpu_experimental_use_ragged_dot_fusion(false);
+  opts.set_xla_gpu_experimental_use_ragged_dot_fusion(true);
 
 #if defined(ABSL_HAVE_ADDRESS_SANITIZER) ||   \
     defined(ABSL_HAVE_HWADDRESS_SANITIZER) || \
@@ -624,6 +623,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_experimental_enable_reduction_dimension_tiling(true);
   opts.set_xla_gpu_experimental_multi_phase_fusion(false);
   opts.set_xla_gpu_enable_nontemporal_hints(false);
+  opts.set_xla_gpu_disable_layout_normalization(false);
   opts.set_xla_gpu_async_copy_min_bytes(-1);
 
   // Disable float checks.
@@ -908,10 +908,8 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
           }
 
           std::string op_name = absl::AsciiStrToUpper(parts[0]);
-          op_name.erase(std::remove(op_name.begin(), op_name.end(), '-'),
-                        op_name.end());
-          op_name.erase(std::remove(op_name.begin(), op_name.end(), '_'),
-                        op_name.end());
+          std::erase(op_name, '-');
+          std::erase(op_name, '_');
           if (op_name == "ALL") {
             op_name = "ALLCOLLECTIVES";
           }
@@ -3020,8 +3018,12 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "xla_gpu_collect_cost_model_stats",
         bool_setter_for(&DebugOptions::set_xla_gpu_collect_cost_model_stats),
         debug_options->xla_gpu_collect_cost_model_stats(),
-        "If true, each fusion instruction will have a cost model runtime "
-        "estimate in backend config after compilation."));
+        "If true, each fusion instruction will have cost model runtime "
+        "estimates in its backend config after compilation, and each "
+        "instruction scheduled by the latency hiding scheduler will have the "
+        "cost estimate that the scheduler used, and the estimator that "
+        "produced it, in the `scheduler_cost_us` and `scheduler_cost_source` "
+        "fields of its metadata."));
 
     flag_list->push_back(tsl::Flag("xla_gpu_enable_nccl_clique_optimization",
                                    noop_flag_setter<bool>, false,
@@ -4418,7 +4420,17 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "xla_gpu_enable_nontemporal_hints",
         bool_setter_for(&DebugOptions::set_xla_gpu_enable_nontemporal_hints),
         debug_options->xla_gpu_enable_nontemporal_hints(),
-        "Non-temporal cache hints for MLIR kernels on gfx942 (MI300)."));
+        "Non-temporal cache hints for MLIR kernels on gfx942 (MI300) and "
+        "gfx950 (MI350)."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_disable_layout_normalization",
+        bool_setter_for(
+            &DebugOptions::set_xla_gpu_disable_layout_normalization),
+        debug_options->xla_gpu_disable_layout_normalization(),
+        "Do not run the LayoutNormalization pass, and the passes that only "
+        "prepare for it or clean up after it, in the GPU compilation "
+        "pipeline. This is experimental: compilation may fail or produce "
+        "slower code."));
   }();
 }  // NOLINT(readability/fn_size)
 

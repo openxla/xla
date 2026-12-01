@@ -35,6 +35,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/fusions.h"
 #include "xla/backends/gpu/codegen/thread_block_specialized.h"
 #include "xla/backends/gpu/codegen/triton/fusion.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/ir_emission_utils.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -45,7 +46,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/tuple_util.h"
@@ -120,10 +120,8 @@ std::optional<LaunchDimensions> GetLaunchDimensions(
     }
     launch_dims = launch_config->launch_dimensions;
   } else if (std::unique_ptr<MlirKernelEmitter> emitter =
-                 // TODO(b/480040242): Consider unrolling small fusions in
-                 // grid-bound horizontal fusions as well.
-             ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(
-                 analysis, /*unroll_small_fusions=*/false)) {
+                 ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(
+                     analysis)) {
     launch_dims = emitter->launch_dimensions();
   } else {
     return std::nullopt;

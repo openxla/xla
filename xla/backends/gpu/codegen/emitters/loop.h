@@ -24,11 +24,11 @@ limitations under the License.
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
+#include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/gpu/gpu_fusible.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/service/gpu/launch_dimensions.h"
 
 namespace xla {
@@ -37,11 +37,12 @@ namespace gpu {
 // Generic loop fusion.
 class LoopFusion final : public MlirKernelEmitter {
  public:
-  explicit LoopFusion(const HloFusionAnalysis& analysis,
-                      bool unroll_small_inputs = false)
+  explicit LoopFusion(
+      const HloFusionAnalysis& analysis,
+      std::optional<int64_t> max_threads_per_block = std::nullopt)
       : analysis_(analysis),
-        unroll_factor_(ComputeLoopFusionConfig(analysis, unroll_small_inputs)) {
-  }
+        unroll_factor_(ComputeLoopFusionConfig(analysis)),
+        max_threads_per_block_(max_threads_per_block) {}
   LaunchDimensions launch_dimensions() const override;
   int unroll_factor() const override { return unroll_factor_; }
   bool WritesOutputsContiguously() const override { return true; }
@@ -72,6 +73,7 @@ class LoopFusion final : public MlirKernelEmitter {
  private:
   const HloFusionAnalysis& analysis_;
   int unroll_factor_;
+  std::optional<int64_t> max_threads_per_block_;
 };
 
 }  // namespace gpu

@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -39,7 +40,6 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/algorithm_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/shape_util.h"
@@ -122,6 +122,7 @@ CodegenDecision IsTritonSupportedDataTypeForOpcode(
       case HloOpcode::kPad:
       case HloOpcode::kParameter:
       case HloOpcode::kReshape:
+      case HloOpcode::kReverse:
       case HloOpcode::kSelect:
       case HloOpcode::kSlice:
       case HloOpcode::kTranspose:
@@ -162,6 +163,10 @@ absl::flat_hash_set<HloOpcode> TritonSupportedUnaryElementwiseOps(
     ret.insert(HloOpcode::kNot);
   }
 
+  if (primitive_util::IsSignedIntegralType(element_type)) {
+    ret.insert(HloOpcode::kSign);
+  }
+
   if (element_type == PrimitiveType::BF16 ||
       element_type == PrimitiveType::F16 ||
       element_type == PrimitiveType::F32 ||
@@ -182,10 +187,12 @@ absl::flat_hash_set<HloOpcode> TritonSupportedUnaryElementwiseOps(
         HloOpcode::kExp,
         HloOpcode::kExpm1,
         HloOpcode::kFloor,
+        HloOpcode::kIsFinite,
         HloOpcode::kLog,
         HloOpcode::kLog1p,
         HloOpcode::kRoundNearestEven,
         HloOpcode::kRsqrt,
+        HloOpcode::kSign,
         HloOpcode::kSin,
         HloOpcode::kSinh,
         HloOpcode::kSqrt,
@@ -308,6 +315,9 @@ absl::flat_hash_set<HloOpcode> TritonSupportedBinaryElementwiseOps(
     ret.insert(HloOpcode::kOr);
     ret.insert(HloOpcode::kXor);
     ret.insert(HloOpcode::kRemainder);
+    ret.insert(HloOpcode::kShiftLeft);
+    ret.insert(HloOpcode::kShiftRightArithmetic);
+    ret.insert(HloOpcode::kShiftRightLogical);
   }
 
   if (element_type == PrimitiveType::F32 ||
@@ -1042,6 +1052,7 @@ CodegenDecision IsTritonSupportedInstructionImpl(
       }
     case HloOpcode::kBroadcast:
     case HloOpcode::kReshape:
+    case HloOpcode::kReverse:
     case HloOpcode::kSlice:
     case HloOpcode::kTranspose:
       return CodegenDecision(instr.shape().element_type() != S4,

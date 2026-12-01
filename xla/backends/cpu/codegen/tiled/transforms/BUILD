@@ -64,11 +64,13 @@ cc_library(
     srcs = [
         "drop_vector_unit_dims_pass.cc",
         "hoist_alloca.cc",
+        "hoist_gemv_reduction.cc",
         "interchange_reduction_loop.cc",
         "legalize_narrow_float_storage.cc",
         "lower_memref_bitcast.cc",
         "lower_vector_contract.cc",
         "lower_xtile_entry.cc",
+        "normalize_vector_contract.cc",
         "unpack_sub_byte_vector_write_pass.cc",
         "unroll_vectors_pass.cc",
         "vector_to_scalar_pass.cc",

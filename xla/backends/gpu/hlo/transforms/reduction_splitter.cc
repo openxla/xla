@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/reduction_splitter.h"
 
-#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -29,11 +28,11 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/hlo/analysis/reduction_utils.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/layout_util.h"
-#include "xla/service/gpu/reduction_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
@@ -111,10 +110,7 @@ class ReductionSplitterVisitor : public DfsHloRewriteVisitor {
 
     std::vector<int64_t> final_reduce_dims(reduce->dimensions().begin(),
                                            reduce->dimensions().end());
-    final_reduce_dims.erase(
-        std::remove(final_reduce_dims.begin(), final_reduce_dims.end(),
-                    max_reduce_dim),
-        final_reduce_dims.end());
+    std::erase(final_reduce_dims, max_reduce_dim);
     for (int64_t i = 0; i < final_reduce_dims.size(); ++i) {
       if (final_reduce_dims[i] > max_reduce_dim) {
         final_reduce_dims[i]--;

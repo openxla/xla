@@ -33,7 +33,6 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
-#include "absl/types/span.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -43,6 +42,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
+#include "xla/backends/cpu/codegen/tiled/tiled_fusion_support.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_api_builder.h"
@@ -55,21 +55,17 @@ limitations under the License.
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/codegen/fusion_emitter.h"
-#include "xla/codegen/xtile/ir/xtile_attrs.h"
-#include "xla/codegen/xtile/ir/xtile_ops.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
-#include "xla/hlo/transforms/instruction_fusion.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/primitive_util.h"
 #include "xla/runtime/work_dimensions.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/cpu/cpu_options.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/util.h"
@@ -182,160 +178,6 @@ int64_t EvaluateSymbolicCost(
   return per_tile_cost * num_output_tiles;
 }
 
-bool IsSupportedShape(const Shape& shape) {
-  bool is_supported = true;
-  ShapeUtil::ForEachSubshape(
-      shape, [&](const Shape& subshape, const ShapeIndex& index) {
-        if (subshape.IsArray()) {
-          if (!IsSupportedTilingType(subshape.element_type())) {
-            is_supported = false;
-          }
-        }
-      });
-
-  return is_supported;
-}
-
-bool HasComplexType(const HloInstruction& inst) {
-  if (primitive_util::IsComplexType(inst.shape().element_type())) {
-    return true;
-  }
-  for (const HloInstruction* operand : inst.operands()) {
-    if (primitive_util::IsComplexType(operand->shape().element_type())) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool IsSupportedInstruction(const HloInstruction& inst) {
-  HloOpcode opcode = inst.opcode();
-  switch (opcode) {
-    case HloOpcode::kConvert: {
-      PrimitiveType operand_type = inst.operand(0)->shape().element_type();
-      PrimitiveType result_type = inst.shape().element_type();
-      // TODO(b/480995909): Remove this once JAX does not rely on convert from
-      // PRED to U8 not clamping the value to the [0, 1] range. This lowering
-      // would actually do (correct) clamping, but JAX has a test that
-      // essentially checks that PRED storage is 8 bit, and it uses (broken)
-      // Convert semantics instead of BitcastConvert, because BitcastConvert
-      // with PRED types (assuming 8 bit storage for PRED) is not completely
-      // supported on all backends yet.
-      if (operand_type == PRED && result_type == U8) {
-        return false;
-      }
-      return true;
-    }
-    case HloOpcode::kBitcast: {
-      if (ShapeUtil::ElementsIn(inst.operand(0)->shape()) !=
-          ShapeUtil::ElementsIn(inst.shape())) {
-        return false;
-      }
-      PrimitiveType operand_type = inst.operand(0)->shape().element_type();
-      PrimitiveType result_type = inst.shape().element_type();
-      // TiledFusionEmitter uses i1 type for PRED, whereas the BitcastConvert
-      // semantics for PRED types require 8 bit storage.
-      if (result_type != operand_type &&
-          (result_type == PRED || operand_type == PRED)) {
-        return false;
-      }
-      return true;
-    }
-    case HloOpcode::kIota:
-    case HloOpcode::kReshape:
-    case HloOpcode::kTranspose:
-    case HloOpcode::kParameter:
-      return true;
-    case HloOpcode::kConstant:
-      return ShapeUtil::IsEffectiveScalar(inst.shape());
-    case HloOpcode::kBroadcast:
-    case HloOpcode::kDot:
-    case HloOpcode::kReduce:
-    case HloOpcode::kBitcastConvert:
-    case HloOpcode::kMap:
-    case HloOpcode::kPopulationCount:
-    case HloOpcode::kSign:
-    case HloOpcode::kRoundNearestAfz:
-    case HloOpcode::kRoundNearestEven:
-    case HloOpcode::kShiftLeft:
-    case HloOpcode::kShiftRightArithmetic:
-    case HloOpcode::kShiftRightLogical:
-    case HloOpcode::kClz:
-    case HloOpcode::kMulhi:
-      return false;
-      break;
-    default:
-      if (inst.IsElementwise()) {
-        if (HasComplexType(inst)) {
-          switch (opcode) {
-            case HloOpcode::kAdd:
-            case HloOpcode::kComplex:
-            case HloOpcode::kImag:
-            case HloOpcode::kReal:
-            case HloOpcode::kSubtract:
-            case HloOpcode::kMultiply:
-            case HloOpcode::kDivide:
-            case HloOpcode::kPower:
-            case HloOpcode::kAbs:
-            case HloOpcode::kNegate:
-            case HloOpcode::kSelect:
-            case HloOpcode::kCompare:
-              return true;
-            default:
-              return false;
-          }
-        }
-        return true;
-      }
-      return false;
-  }
-}
-
-absl::Status VerifyTensorRanks(const HloFusionInstruction& fusion) {
-  constexpr int kMaxRank = 8;
-  for (const xla::HloInstruction* instruction : fusion.fused_instructions()) {
-    if (instruction->shape().dimensions().size() > kMaxRank) {
-      return Internal(
-          "Unsupported fusion in EmitGeneric: tensor rank too large");
-    }
-    for (const xla::HloInstruction* operand : instruction->operands()) {
-      if (operand->shape().dimensions().size() > kMaxRank) {
-        return Internal(
-            "Unsupported fusion in EmitGeneric: tensor rank too large");
-      }
-    }
-  }
-  return absl::OkStatus();
-}
-
-absl::Status IsSupportedTiledFusion(const HloFusionInstruction& fusion) {
-  // TODO(willfroom): Support multi-output fusions.
-  if (!fusion.shape().IsArray()) {
-    return Internal(
-        "Multi-output fusions are not supported by the tiled CPU emitter.");
-  }
-  for (const HloInstruction* operand : fusion.operands()) {
-    if (!operand->shape().IsArray()) {
-      return Internal(
-          "Non-array operands are not supported by the tiled CPU emitter.");
-    }
-  }
-  for (const HloInstruction* inst : fusion.fused_instructions()) {
-    if (!IsSupportedShape(inst->shape())) {
-      return Internal(
-          "Instruction %s has a type, which is not supported by the "
-          "tiled CPU emitter.",
-          inst->ToString());
-    }
-    if (!IsSupportedInstruction(*inst)) {
-      return Internal(
-          "Instruction %s is not supported by the tiled CPU emitter.",
-          inst->ToString());
-    }
-  }
-  return absl::OkStatus();
-}
-
 absl::StatusOr<KernelDefinition<MlirKernelSource>> CreateTiledKernelDefinition(
     mlir::MLIRContext& context, const HloFusionInstruction& fusion,
     const BufferAssignment* buffer_assignment, absl::string_view name,
@@ -357,6 +199,123 @@ absl::StatusOr<KernelDefinition<MlirKernelSource>> CreateTiledKernelDefinition(
       std::move(kernel_spec), MlirKernelSource(std::move(module)));
 }
 
+int64_t GetVectorWidthBits(const DebugOptions& debug_options) {
+  TargetMachineOptions target_machine_options(debug_options);
+  bool has_avx512 = absl::c_any_of(
+      target_machine_options.enabled_features(), [](absl::string_view feature) {
+        return absl::StrContains(feature, "avx512");
+      });
+  int64_t prefer_vector_width = debug_options.xla_cpu_prefer_vector_width();
+  if (prefer_vector_width <= 0) {
+    prefer_vector_width = 256;
+  }
+  return std::min<int64_t>(prefer_vector_width, has_avx512 ? 512 : 256);
+}
+
+const HloInstruction* FindSingleTiledDot(const HloFusionInstruction& fusion) {
+  const HloInstruction* dot = nullptr;
+  for (const HloInstruction* inst : fusion.fused_instructions()) {
+    if (inst->opcode() == HloOpcode::kDot) {
+      if (dot != nullptr || !IsSupportedTiledDot(*inst)) {
+        return nullptr;
+      }
+      dot = inst;
+    }
+  }
+  return dot;
+}
+
+int64_t ComputeFreeDimSize(const Shape& shape,
+                           absl::Span<const int64_t> batch_dims,
+                           absl::Span<const int64_t> contracting_dims) {
+  int64_t free_size = 1;
+  for (int64_t dim : GetNonContractingDims(shape.dimensions().size(),
+                                           contracting_dims, batch_dims)) {
+    free_size *= shape.dimensions(dim);
+  }
+  return free_size;
+}
+
+// Ports the GEMV and GEMM tile-size heuristics from `DotOpEmitter`:
+//  - GEMV: `tile_b = 1`, swapping `(8, V_acc)` vs `(V_acc, 8)` by matrix minor
+//    layout.
+//  - GEMM: `tile_b = 1`, `[8, V_acc]` output tiles reducing over `tile_k = 8`
+//    (rounding `DotOpEmitter`'s `(11, 9, 1 vector)` down to powers of two).
+SmallVector<int64_t, 4> GetDotTileSizes(const HloFusionInstruction& fusion,
+                                        const HloInstruction& dot,
+                                        const ge::TilingSpace& tiling_space,
+                                        int64_t vector_width_bits) {
+  const Shape& lhs_shape = dot.operand(0)->shape();
+  const Shape& rhs_shape = dot.operand(1)->shape();
+  const DotDimensionNumbers& dnums = dot.dot_dimension_numbers();
+  int64_t num_batch = dnums.lhs_batch_dimensions_size();
+
+  int64_t lhs_free_size =
+      ComputeFreeDimSize(lhs_shape, dnums.lhs_batch_dimensions(),
+                         dnums.lhs_contracting_dimensions());
+  int64_t rhs_free_size =
+      ComputeFreeDimSize(rhs_shape, dnums.rhs_batch_dimensions(),
+                         dnums.rhs_contracting_dimensions());
+
+  const HloInstruction* root = fusion.fused_expression_root();
+  const bool root_matches_dot =
+      root == &dot || (root->IsElementwise() &&
+                       root->shape().dimensions() == dot.shape().dimensions());
+  PrimitiveType dtype = dot.shape().element_type();
+  int64_t bit_width = primitive_util::BitWidth(dtype);
+  // Size tiles by the accumulator bit width (`BF16`/`F16` accumulate in `F32`)
+  // so accumulator rows fit in a single SIMD register and K-minor GEMVs stay
+  // within `HoistGemvReductionPass`'s 8-register cap. Cap at 16 so
+  // `8x16`/`16x8` transposes stay on `LowerVector2DTransposeOp`.
+  int64_t acc_bit_width = primitive_util::IsFloatingPointType(dtype)
+                              ? std::max<int64_t>(bit_width, 32)
+                              : bit_width;
+  int64_t vector_width_elems =
+      std::clamp<int64_t>(vector_width_bits / acc_bit_width, 1, 16);
+
+  int64_t tile_m;
+  int64_t tile_n;
+  int64_t tile_k;
+  if (lhs_free_size == 1 || rhs_free_size == 1) {
+    bool is_lhs_vector = lhs_free_size == 1 && rhs_free_size > 1;
+    const Shape& matrix_shape = is_lhs_vector ? rhs_shape : lhs_shape;
+    int64_t matrix_contracting_dim = is_lhs_vector
+                                         ? dnums.rhs_contracting_dimensions(0)
+                                         : dnums.lhs_contracting_dimensions(0);
+    bool is_k_minor =
+        LayoutUtil::Minor(matrix_shape.layout(), 0) == matrix_contracting_dim;
+    constexpr int64_t kGemvTilingFactor = 8;
+    int64_t tile_free = is_k_minor ? kGemvTilingFactor : vector_width_elems;
+    tile_m = tile_free;
+    tile_n = tile_free;
+    tile_k = is_k_minor ? vector_width_elems : kGemvTilingFactor;
+  } else {
+    constexpr int64_t kGemmTileM = 8;
+    constexpr int64_t kGemmTileK = 8;
+    tile_m = kGemmTileM;
+    tile_n = vector_width_elems;
+    tile_k = kGemmTileK;
+  }
+
+  SmallVector<int64_t, 4> tile_sizes;
+  tile_sizes.reserve(tiling_space.num_dimensions());
+  for (const auto& dim : tiling_space.dimensions()) {
+    int64_t dim_pow2 =
+        std::max<int64_t>(1, llvm::PowerOf2Ceil(dim.dimension_size));
+    if (dim.type == ge::TilingSpace::DimensionSemantics::kSequential) {
+      tile_sizes.push_back(std::min<int64_t>(tile_k, dim_pow2));
+    } else if (dim.dimension_size == 1 ||
+               (root_matches_dot && dim.dim_position < num_batch)) {
+      tile_sizes.push_back(1);
+    } else if (root_matches_dot && dim.dim_position == num_batch) {
+      tile_sizes.push_back(std::min<int64_t>(tile_m, dim_pow2));
+    } else {
+      tile_sizes.push_back(std::min<int64_t>(tile_n, dim_pow2));
+    }
+  }
+  return tile_sizes;
+}
+
 absl::StatusOr<ge::TiledHloComputation> GetTiledHloComputation(
     mlir::MLIRContext& context, const HloFusionInstruction& fusion,
     std::optional<BlockLevelParameters> block_level_parameters) {
@@ -369,11 +328,16 @@ absl::StatusOr<ge::TiledHloComputation> GetTiledHloComputation(
   using ValidTilings = std::vector<SmallVector<int64_t, 4>>;
   ValidTilings candidates;
 
+  const DebugOptions& debug_options =
+      fusion.GetModule()->config().debug_options();
+  int64_t vector_width = GetVectorWidthBits(debug_options);
+
   const bool enable_same_shape_multi_output_fusion =
-      fusion.GetModule()
-          ->config()
-          .debug_options()
+      debug_options
           .xla_gpu_experimental_enable_same_shape_multi_output_fusion();
+  const HloInstruction* tiled_dot = FindSingleTiledDot(fusion);
+  const bool bypass_tile_filter =
+      block_level_parameters.has_value() || tiled_dot != nullptr;
   if (block_level_parameters.has_value()) {
     ABSL_ASSIGN_OR_RETURN(llvm::SmallVector<int64_t> tile_sizes,
                           xtile::GetTilingSpaceConcreteSizes(
@@ -381,6 +345,12 @@ absl::StatusOr<ge::TiledHloComputation> GetTiledHloComputation(
                               enable_same_shape_multi_output_fusion));
     candidates.push_back(
         SmallVector<int64_t, 4>(tile_sizes.begin(), tile_sizes.end()));
+  } else if (tiled_dot != nullptr) {
+    // Intentionally try only the dot-specific register tile sizes (falling back
+    // to the loop emitter if fused ops reject them) rather than enumerating
+    // generic `GetValidTilings()` candidates whose cost model is dot-unaware.
+    candidates.push_back(
+        GetDotTileSizes(fusion, *tiled_dot, *tiling_space, vector_width));
   } else {
     ABSL_ASSIGN_OR_RETURN(candidates, tiling_space->GetValidTilings());
   }
@@ -396,19 +366,6 @@ absl::StatusOr<ge::TiledHloComputation> GetTiledHloComputation(
 
   // 2. Evaluate all candidates by substituting concrete tile sizes into the
   // symbolic tiles of roots and operands.
-  const DebugOptions& debug_options =
-      fusion.GetModule()->config().debug_options();
-  TargetMachineOptions target_machine_options(debug_options);
-  bool has_avx512 = absl::c_any_of(
-      target_machine_options.enabled_features(), [](absl::string_view feature) {
-        return absl::StrContains(feature, "avx512");
-      });
-  int64_t prefer_vector_width = debug_options.xla_cpu_prefer_vector_width();
-  if (prefer_vector_width <= 0) {
-    prefer_vector_width = 256;
-  }
-  int64_t vector_width =
-      std::min<int64_t>(prefer_vector_width, has_avx512 ? 512 : 256);
   int64_t max_vector_tile_size = vector_width / 32;
 
   struct Candidate {
@@ -420,7 +377,7 @@ absl::StatusOr<ge::TiledHloComputation> GetTiledHloComputation(
   for (const auto& tile_sizes : candidates) {
     auto padded_tile_sizes = xla::xtile::GetPaddedTileSizes(tile_sizes);
     // Skip large tiles, because we tile to the vector level.
-    if (!block_level_parameters.has_value() &&
+    if (!bypass_tile_filter &&
         (Product(padded_tile_sizes) > 512 ||
          llvm::any_of(padded_tile_sizes, [max_vector_tile_size](int64_t size) {
            return size > max_vector_tile_size;
@@ -483,40 +440,26 @@ absl::StatusOr<KernelDefinition<MlirKernelSource>> EmitTiledFusionKernelImpl(
       num_parallel_tiles *= CeilOfRatio(dim.dimension_size, *dim.tile_size);
     }
   }
+  num_work_groups = std::max<int64_t>(num_work_groups, 1);
+  int64_t num_tiles_per_pid =
+      std::max<int64_t>(1, CeilOfRatio(num_parallel_tiles, num_work_groups));
+  int64_t num_used_work_groups =
+      std::max<int64_t>(1, CeilOfRatio(num_parallel_tiles, num_tiles_per_pid));
   VLOG(2) << "num_parallel_tiles: " << num_parallel_tiles;
   VLOG(2) << "num_work_groups: " << num_work_groups;
+  VLOG(2) << "num_used_work_groups: " << num_used_work_groups;
   ABSL_ASSIGN_OR_RETURN(
       mlir::OwningOpRef<mlir::ModuleOp> module,
       xtile::EmitXTileModule(name, fusion, tiled_computation, context,
                              /*collective_spec=*/{},
                              /*gpu_cc=*/std::nullopt,
-                             /*num_tiles_per_pid=*/
-                             CeilOfRatio(num_parallel_tiles, num_work_groups),
+                             /*num_tiles_per_pid=*/num_tiles_per_pid,
                              /*is_cpu=*/true));
   return CreateTiledKernelDefinition(context, fusion, buffer_assignment, name,
-                                     num_work_groups, std::move(module));
+                                     num_used_work_groups, std::move(module));
 }
 
 }  // namespace
-
-// We don't currently support sub-byte types in the tiled CPU emitter.
-bool IsSupportedTilingType(PrimitiveType type) {
-  if (type == PRED) {
-    return true;
-  }
-
-  if (primitive_util::BitWidth(type) < 8) {
-    return false;
-  }
-
-  // Some f8 types are not supported by the emitter, just don't support any of
-  // them for now.
-  if (primitive_util::IsF8Type(type) || primitive_util::IsF6Type(type) ||
-      primitive_util::IsMXType(type)) {
-    return false;
-  }
-  return true;
-}
 
 TiledEmissionResult EmitTiledFusionKernel(
     mlir::MLIRContext& context, const HloFusionInstruction& fusion,
@@ -527,8 +470,8 @@ TiledEmissionResult EmitTiledFusionKernel(
   // If the block level params are set, we assume that the caller has already
   // verified that the fusion is supported by the tiled emitter.
   if (!block_level_parameters.has_value()) {
-    auto supported_status = IsSupportedTiledFusion(fusion);
-    VLOG(2) << "  IsSupportedTiledFusion: " << supported_status;
+    absl::Status supported_status = CheckTiledFusionSupported(fusion);
+    VLOG(2) << "  CheckTiledFusionSupported: " << supported_status;
     if (!supported_status.ok()) {
       return {absl::UnimplementedError(
                   "Fusion is not supported by the tiled CPU emitter."),

@@ -16,7 +16,6 @@ limitations under the License.
 #ifndef TENSORFLOW_COMPILER_XLA_BACKENDS_GPU_AUTOTUNER_CUDA_FACTORY_H_
 #define TENSORFLOW_COMPILER_XLA_BACKENDS_GPU_AUTOTUNER_CUDA_FACTORY_H_
 
-#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -25,6 +24,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/core/autotuner/block_level_emitter.h"
 #include "xla/backends/gpu/core/autotuner/cublaslt.h"
 #include "xla/backends/gpu/core/autotuner/cudnn.h"
@@ -41,7 +41,6 @@ limitations under the License.
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/service/compiler.h"
-#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/stream_executor/cuda/cuda_platform_id.h"
 #include "xla/stream_executor/device_address_allocator.h"
@@ -126,16 +125,13 @@ std::vector<std::unique_ptr<CodegenBackend>> GetCodegenBackendsForCuda(
                                                        target_config));
 
   if (!backend_allowlist.empty()) {
-    backends.erase(
-        std::remove_if(backends.begin(), backends.end(),
-                       [&](const std::unique_ptr<CodegenBackend>& backend) {
-                         return !absl::c_any_of(
-                             backend_allowlist,
-                             [&](autotuner::Backend backend_id) {
-                               return backend->backend() == backend_id;
-                             });
-                       }),
-        backends.end());
+    std::erase_if(backends,
+                  [&](const std::unique_ptr<CodegenBackend>& backend) {
+                    return !absl::c_any_of(
+                        backend_allowlist, [&](autotuner::Backend backend_id) {
+                          return backend->backend() == backend_id;
+                        });
+                  });
   }
   return backends;
 }

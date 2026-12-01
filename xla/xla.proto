@@ -671,8 +671,14 @@ message DebugOptions {
   // Default: 0 (use library default).
   optional int64 xla_gpu_blas_max_algorithms = 523;
 
-  // If true, each fusion instruction will have a cost model runtime estimate in
-  // backend config after compilation.
+  // If true, record cost model estimates in the compiled HLO:
+  // - each fusion instruction gets cost model runtime estimates in the
+  //   `reification_cost` field of its backend config;
+  // - each instruction scheduled by the latency hiding scheduler gets the cost
+  //   estimate that the scheduler used, and the estimator that produced it, in
+  //   the `scheduler_cost_us` and `scheduler_cost_source` fields of its
+  //   metadata (which, unlike the backend config, every instruction has and
+  //   fingerprints ignore).
   optional bool xla_gpu_collect_cost_model_stats = 240;
 
   // Maximum number of instructions to be combined in collective combiners.
@@ -790,6 +796,10 @@ message DebugOptions {
 
   // If set to true XLA:GPU invokes `ptxas` with -O0 (default is -O3).
   optional bool xla_gpu_disable_gpuasm_optimizations = 103;
+
+  // Layout normalization is being removed from XLA:GPU. This flag is for
+  // development only: XLA may fail or produce suboptimal code when it is set.
+  optional bool xla_gpu_disable_layout_normalization = 592;
 
   // DotMerger pass threshold size to be used in MB.
   // This pass merges dots that are too small to achieve good occupancy with
@@ -2108,10 +2118,11 @@ message DebugOptions {
 
   optional string xla_gpu_compileiq_db_path = 588;
 
-  // Non-temporal cache hints for MLIR kernels on gfx942 (MI300). Default false.
+  // Non-temporal cache hints for MLIR kernels on gfx942 (MI300) and gfx950
+  // (MI350). Default false.
   optional bool xla_gpu_enable_nontemporal_hints = 591;
 
-  // Next id: 592
+  // Next id: 593
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.
