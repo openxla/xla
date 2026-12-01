@@ -164,7 +164,7 @@ ParseMakeArraysFromHostBufferShardsSpecHostBufferProto(
                                 /*timeout=*/absl::InfiniteDuration()));
   const void* data;
   std::shared_ptr<const void> host_buffer_hold;
-  if (dtype.kind() == DType::kString) {
+  if (dtype.kind() == DType::kString || dtype.kind() == DType::kBytes) {
     ABSL_ASSIGN_OR_RETURN(std::vector<absl::Cord> string_host_buffer,
                           DeserializeStringHostBufferFromString(*host_buffer));
     const int64_t num_elements = shape.num_elements();
@@ -924,7 +924,7 @@ IfrtBackend::HandleMakeArrayFromHostBufferRequest(
   std::move(cleanup).Invoke();
 
   IfrtArrayRef array;
-  if (dtype.kind() == DType::kString) {
+  if (dtype.kind() == DType::kString || dtype.kind() == DType::kBytes) {
     ABSL_ASSIGN_OR_RETURN(
         array, MakeStringArrayFromHostBuffer(
                    client_.get(), std::move(host_buffer), dtype, shape,
@@ -1247,7 +1247,8 @@ IfrtBackend::HandleCopyToHostBufferRequest(
     return tsl::Future<Response>(array.status());
   }
 
-  if ((*array)->dtype().kind() == DType::kString) {
+  if ((*array)->dtype().kind() == DType::kString ||
+      (*array)->dtype().kind() == DType::kBytes) {
     return HandleCopyToStringHostBufferRequest(std::move(request));
   }
 
