@@ -99,33 +99,27 @@ class DevicePlacement {
     int partition_count;
   };
 
-  // Borrows the assignment for this execution. With an assignment, the first
-  // query uses the supplied logical ID or looks it up and caches the result.
-  // Without an assignment, GetCoordinates() returns a failed precondition.
-  DevicePlacement(const DeviceAssignment* assignment, GlobalDeviceId device_id,
-                  std::optional<LogicalDeviceId> logical_id = std::nullopt);
+  // The assignment must outlive this placement.
+  DevicePlacement(const DeviceAssignment& assignment, GlobalDeviceId device_id,
+                  std::optional<LogicalDeviceId> logical_id = std::nullopt)
+      : assignment_(assignment),
+        device_id_(device_id),
+        logical_id_(logical_id) {}
 
+  static std::unique_ptr<DevicePlacement> CreateIfAssigned(
+      const DeviceAssignment* assignment, GlobalDeviceId device_id,
+      std::optional<LogicalDeviceId> logical_id);
+
+  // The first query uses the supplied logical ID or looks it up, then caches
+  // the coordinates or the lookup error.
   absl::StatusOr<Coordinates> GetCoordinates() const;
 
  private:
-  struct LazyCoordinateLookup {
-    LazyCoordinateLookup(const DeviceAssignment& assignment,
-                         GlobalDeviceId device_id,
-                         std::optional<LogicalDeviceId> logical_id)
-        : assignment(assignment),
-          device_id(device_id),
-          logical_id(logical_id) {}
-
-    absl::StatusOr<Coordinates> GetCoordinates();
-
-    const DeviceAssignment& assignment;
-    GlobalDeviceId device_id;
-    std::optional<LogicalDeviceId> logical_id;
-    absl::once_flag once;
-    absl::StatusOr<Coordinates> result;
-  };
-
-  std::unique_ptr<LazyCoordinateLookup> lookup_;
+  const DeviceAssignment& assignment_;
+  GlobalDeviceId device_id_;
+  std::optional<LogicalDeviceId> logical_id_;
+  mutable absl::once_flag once_;
+  mutable absl::StatusOr<Coordinates> coordinates_;
 };
 
 }  // namespace xla

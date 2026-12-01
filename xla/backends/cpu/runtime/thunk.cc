@@ -138,7 +138,8 @@ Thunk::CollectiveExecuteParams::CollectiveExecuteParams(
       global_device_id(global_device_id),
       device_assignment(device_assignment),
       collectives(collectives),
-      device_placement(device_assignment, global_device_id, logical_id) {}
+      device_placement(DevicePlacement::CreateIfAssigned(
+          device_assignment, global_device_id, logical_id)) {}
 
 absl::StatusOr<Thunk::CustomCallExecuteParams>
 Thunk::CustomCallExecuteParams::Create(

@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_RUNTIME_COLLECTIVE_PARAMS_H_
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -82,7 +83,7 @@ struct CollectiveParams {
   // `xla_gpu_experimental_cache_nccl_window_in_communicator`).
   bool cache_nccl_window_in_communicator = false;
 
-  DevicePlacement device_placement;
+  std::unique_ptr<DevicePlacement> device_placement;
 
  private:
   CollectiveParams(

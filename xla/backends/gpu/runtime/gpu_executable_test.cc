@@ -2051,9 +2051,11 @@ class RecordCollectiveParamsThunk : public Thunk {
       *global_device_id_ = params.collective_params->global_device_id;
     }
     if (coordinates_ != nullptr) {
-      ABSL_ASSIGN_OR_RETURN(
-          *coordinates_,
-          params.collective_params->device_placement.GetCoordinates());
+      const auto& placement = params.collective_params->device_placement;
+      if (placement == nullptr) {
+        return absl::FailedPreconditionError("Missing device placement");
+      }
+      ABSL_ASSIGN_OR_RETURN(*coordinates_, placement->GetCoordinates());
     }
     if (cache_nccl_window_in_communicator_ != nullptr) {
       *cache_nccl_window_in_communicator_ =

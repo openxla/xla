@@ -230,7 +230,7 @@ class Thunk {
 
     const DeviceAssignment* device_assignment = nullptr;
     CpuCollectives* collectives = nullptr;
-    DevicePlacement device_placement;
+    std::unique_ptr<DevicePlacement> device_placement;
 
     CollectiveExecuteParams(
         RunId run_id, int64_t local_device_ordinal,

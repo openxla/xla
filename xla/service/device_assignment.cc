@@ -35,38 +35,29 @@ using absl::StrAppend;
 
 namespace xla {
 
-DevicePlacement::DevicePlacement(const DeviceAssignment* assignment,
-                                 GlobalDeviceId device_id,
-                                 std::optional<LogicalDeviceId> logical_id) {
-  if (assignment != nullptr) {
-    lookup_ = std::make_unique<LazyCoordinateLookup>(*assignment, device_id,
-                                                     logical_id);
+std::unique_ptr<DevicePlacement> DevicePlacement::CreateIfAssigned(
+    const DeviceAssignment* assignment, GlobalDeviceId device_id,
+    std::optional<LogicalDeviceId> logical_id) {
+  if (assignment == nullptr) {
+    return nullptr;
   }
-}
-
-absl::StatusOr<DevicePlacement::Coordinates>
-DevicePlacement::LazyCoordinateLookup::GetCoordinates() {
-  absl::call_once(once, [this] {
-    absl::StatusOr<LogicalDeviceId> id =
-        logical_id ? *logical_id : assignment.LogicalIdForDevice(device_id);
-    if (!id.ok()) {
-      result = id.status();
-      return;
-    }
-    result =
-        Coordinates{id->replica_id, id->computation_id,
-                    assignment.replica_count(), assignment.computation_count()};
-  });
-  return result;
+  return std::make_unique<DevicePlacement>(*assignment, device_id, logical_id);
 }
 
 absl::StatusOr<DevicePlacement::Coordinates> DevicePlacement::GetCoordinates()
     const {
-  if (!lookup_) {
-    return FailedPrecondition(
-        "Logical device information requires an execution device assignment");
-  }
-  return lookup_->GetCoordinates();
+  absl::call_once(once_, [this] {
+    absl::StatusOr<LogicalDeviceId> id =
+        logical_id_ ? *logical_id_ : assignment_.LogicalIdForDevice(device_id_);
+    if (!id.ok()) {
+      coordinates_ = id.status();
+      return;
+    }
+    coordinates_ = Coordinates{id->replica_id, id->computation_id,
+                               assignment_.replica_count(),
+                               assignment_.computation_count()};
+  });
+  return coordinates_;
 }
 
 absl::StatusOr<DeviceAssignment::LogicalID>
