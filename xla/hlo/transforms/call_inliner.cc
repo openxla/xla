@@ -416,6 +416,8 @@ absl::StatusOr<bool> CallInliner::InlineAndLegalize(
     absl::Span<HloInstruction* const> instruction_sequence,
     std::optional<InlinedInstructionMap*> inline_map) {
   HloModule* module = computation->parent();
+  const bool update_schedule =
+      module->has_schedule() && !computation->IsFusionComputation();
   bool did_node_mutate = false;
   std::vector<HloInstruction*> inlined_instructions;
   for (HloInstruction* instruction : instruction_sequence) {
@@ -429,7 +431,7 @@ absl::StatusOr<bool> CallInliner::InlineAndLegalize(
       HloComputation* callee = instruction->to_apply();
       ABSL_ASSIGN_OR_RETURN(InlinedInstructionMap inline_map_cur_call,
                             Inline(instruction, propagate_metadata_));
-      if (module->has_schedule()) {
+      if (update_schedule) {
         for (HloInstruction* inlined_instruction :
              module->schedule().sequence(callee).instructions()) {
           // Parameters were already added to sequence as operands to the
@@ -445,11 +447,11 @@ absl::StatusOr<bool> CallInliner::InlineAndLegalize(
                                    inline_map_cur_call.end());
       }
       did_node_mutate = true;
-    } else if (module->has_schedule()) {
+    } else if (update_schedule) {
       inlined_instructions.push_back(instruction);
     }
   }
-  if (did_node_mutate && module->has_schedule()) {
+  if (did_node_mutate && update_schedule) {
     module->schedule().GetOrCreateSequence(computation) =
         HloInstructionSequence(inlined_instructions);
   }
@@ -475,7 +477,8 @@ absl::StatusOr<bool> CallInliner::RunWithInlineMap(
             if (node.computation()->IsAsyncComputation()) {
               return false;
             }
-            if (module->has_schedule()) {
+            if (module->has_schedule() &&
+                !node.computation()->IsFusionComputation()) {
               HloInstructionSequence& sequence =
                   module->schedule().GetOrCreateSequence(node.computation());
               return InlineAndLegalize(*call_graph, node.computation(),
