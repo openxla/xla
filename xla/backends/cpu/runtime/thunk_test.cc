@@ -174,6 +174,8 @@ TEST(ThunkTest, LogicalDeviceIdUsesStreamOrdinal) {
 TEST(ThunkTest, LogicalDeviceIdErrorsDoNotPreventExecutionSetup) {
   ExecutableRunOptions run_options;
   run_options.set_device_ordinal(7);
+  // The logical ID alone cannot supply the replica and partition counts.
+  run_options.set_device_assignment(nullptr, DeviceAssignment::LogicalID{0, 0});
   ASSERT_OK_AND_ASSIGN(auto params,
                        Thunk::CollectiveExecuteParams::Create(&run_options));
   EXPECT_THAT(params.device_placement.GetCoordinates(),

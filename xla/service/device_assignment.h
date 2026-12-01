@@ -99,8 +99,9 @@ class DevicePlacement {
     int partition_count;
   };
 
-  // Borrows the assignment for this execution. Without a supplied logical ID,
-  // the first query caches the coordinates or the lookup error.
+  // Borrows the assignment for this execution. With an assignment, the first
+  // query uses the supplied logical ID or looks it up and caches the result.
+  // Without an assignment, GetCoordinates() returns a failed precondition.
   DevicePlacement(const DeviceAssignment* assignment, GlobalDeviceId device_id,
                   std::optional<LogicalDeviceId> logical_id = std::nullopt);
 
@@ -109,18 +110,21 @@ class DevicePlacement {
  private:
   struct LazyCoordinateLookup {
     LazyCoordinateLookup(const DeviceAssignment& assignment,
-                         GlobalDeviceId device_id)
-        : assignment(assignment), device_id(device_id) {}
+                         GlobalDeviceId device_id,
+                         std::optional<LogicalDeviceId> logical_id)
+        : assignment(assignment),
+          device_id(device_id),
+          logical_id(logical_id) {}
 
     absl::StatusOr<Coordinates> GetCoordinates();
 
     const DeviceAssignment& assignment;
     GlobalDeviceId device_id;
+    std::optional<LogicalDeviceId> logical_id;
     absl::once_flag once;
     absl::StatusOr<Coordinates> result;
   };
 
-  std::optional<Coordinates> coordinates_;
   std::unique_ptr<LazyCoordinateLookup> lookup_;
 };
 

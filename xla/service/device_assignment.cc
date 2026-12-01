@@ -35,43 +35,33 @@ using absl::StrAppend;
 
 namespace xla {
 
-static DevicePlacement::Coordinates CoordinatesFor(
-    const DeviceAssignment& assignment, DeviceAssignment::LogicalID id) {
-  return {id.replica_id, id.computation_id, assignment.replica_count(),
-          assignment.computation_count()};
-}
-
 DevicePlacement::DevicePlacement(const DeviceAssignment* assignment,
                                  GlobalDeviceId device_id,
                                  std::optional<LogicalDeviceId> logical_id) {
-  if (assignment == nullptr) {
-    return;
-  }
-  if (logical_id) {
-    coordinates_ = CoordinatesFor(*assignment, *logical_id);
-  } else {
-    lookup_ = std::make_unique<LazyCoordinateLookup>(*assignment, device_id);
+  if (assignment != nullptr) {
+    lookup_ = std::make_unique<LazyCoordinateLookup>(*assignment, device_id,
+                                                     logical_id);
   }
 }
 
 absl::StatusOr<DevicePlacement::Coordinates>
 DevicePlacement::LazyCoordinateLookup::GetCoordinates() {
   absl::call_once(once, [this] {
-    auto id = assignment.LogicalIdForDevice(device_id);
+    absl::StatusOr<LogicalDeviceId> id =
+        logical_id ? *logical_id : assignment.LogicalIdForDevice(device_id);
     if (!id.ok()) {
       result = id.status();
       return;
     }
-    result = CoordinatesFor(assignment, *id);
+    result =
+        Coordinates{id->replica_id, id->computation_id,
+                    assignment.replica_count(), assignment.computation_count()};
   });
   return result;
 }
 
 absl::StatusOr<DevicePlacement::Coordinates> DevicePlacement::GetCoordinates()
     const {
-  if (coordinates_) {
-    return *coordinates_;
-  }
   if (!lookup_) {
     return FailedPrecondition(
         "Logical device information requires an execution device assignment");
