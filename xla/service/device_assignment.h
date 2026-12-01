@@ -112,6 +112,8 @@ class DevicePlacement {
                          GlobalDeviceId device_id)
         : assignment(assignment), device_id(device_id) {}
 
+    absl::StatusOr<Coordinates> GetCoordinates();
+
     const DeviceAssignment& assignment;
     GlobalDeviceId device_id;
     absl::once_flag once;

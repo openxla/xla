@@ -54,6 +54,19 @@ DevicePlacement::DevicePlacement(const DeviceAssignment* assignment,
   }
 }
 
+absl::StatusOr<DevicePlacement::Coordinates>
+DevicePlacement::LazyCoordinateLookup::GetCoordinates() {
+  absl::call_once(once, [this] {
+    auto id = assignment.LogicalIdForDevice(device_id);
+    if (!id.ok()) {
+      result = id.status();
+      return;
+    }
+    result = CoordinatesFor(assignment, *id);
+  });
+  return result;
+}
+
 absl::StatusOr<DevicePlacement::Coordinates> DevicePlacement::GetCoordinates()
     const {
   if (coordinates_) {
@@ -63,15 +76,7 @@ absl::StatusOr<DevicePlacement::Coordinates> DevicePlacement::GetCoordinates()
     return FailedPrecondition(
         "Logical device information requires an execution device assignment");
   }
-  absl::call_once(lookup_->once, [this] {
-    auto id = lookup_->assignment.LogicalIdForDevice(lookup_->device_id);
-    if (!id.ok()) {
-      lookup_->result = id.status();
-      return;
-    }
-    lookup_->result = CoordinatesFor(lookup_->assignment, *id);
-  });
-  return lookup_->result;
+  return lookup_->GetCoordinates();
 }
 
 absl::StatusOr<DeviceAssignment::LogicalID>
