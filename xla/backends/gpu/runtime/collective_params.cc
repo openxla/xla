@@ -64,8 +64,8 @@ absl::StatusOr<CollectiveParams> CollectiveParams::Create(
     const ServiceExecutableRunOptions& run_options,
     absl::Span<se::Stream* const> async_streams, LocalDeviceId local_device_id,
     int64_t collective_max_nchannels, int64_t p2p_max_nchannels,
-    bool collective_use_minimal_resource, bool nccl_window_symmetric,
-    bool uses_symmetric_memory) {
+    bool collective_use_minimal_resource,
+    std::optional<bool> nccl_window_symmetric, bool uses_symmetric_memory) {
   const GpuExecutableRunOptions* gpu_options =
       run_options.run_options().gpu_executable_run_options();
 
@@ -77,10 +77,10 @@ absl::StatusOr<CollectiveParams> CollectiveParams::Create(
   if (collectives == nullptr) {
     collectives = GpuCollectives::Resolve(platform_name);
   }
-  // NCCL has known issues related to symmetric memory below 2.32.
-  nccl_window_symmetric |= uses_symmetric_memory &&
-                           collectives->LinkedVersion() >= 23200 &&
-                           collectives->CompilerVersion() >= 23200;
+  // NCCL has known issues related to symmetric memory below 2.32.6.
+  bool window_symmetric = nccl_window_symmetric.value_or(
+      uses_symmetric_memory && collectives->LinkedVersion() >= 23206 &&
+      collectives->CompilerVersion() >= 23206);
 
   auto* device_id_map = gpu_options && gpu_options->gpu_global_device_ids()
                             ? &*gpu_options->gpu_global_device_ids()
@@ -103,7 +103,7 @@ absl::StatusOr<CollectiveParams> CollectiveParams::Create(
       global_device_id, run_options.run_options().device_assignment(),
       device_id_map, clique_id_callback, incarnations, collective_max_nchannels,
       p2p_max_nchannels, run_options.run_options().local_device_count(),
-      collective_use_minimal_resource, nccl_window_symmetric);
+      collective_use_minimal_resource, window_symmetric);
 }
 
 CollectiveParams::CollectiveParams(

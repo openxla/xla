@@ -359,7 +359,6 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_enable_allocator_spatial_partitioning(true);
   opts.set_xla_gpu_memory_fraction_policy("");
   opts.set_xla_gpu_experimental_enable_nccl_symmetric_buffers(false);
-  opts.set_xla_gpu_experimental_nccl_window_symmetric(false);
   opts.set_xla_gpu_experimental_cache_nccl_window_in_communicator(true);
   opts.set_xla_gpu_experimental_vmm_disabled(false);
   opts.set_xla_gpu_experimental_emit_collective_reduce(false);
@@ -2558,9 +2557,10 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "Collectives that run on NCCL symmetric memory, as "
         "Kind[:max_result_bytes[:operand_type]] or all. Their buffers are "
         "placed in collective memory, registered as NCCL windows and passed to "
-        "NCCL. With NCCL 2.32 or later the windows have the symmetric type, "
-        "which lets NCCL select its symmetric kernels. An older NCCL needs "
-        "--xla_gpu_experimental_nccl_window_symmetric for that."));
+        "NCCL. With NCCL 2.32.6 or later the windows have the symmetric type, "
+        "which lets NCCL select its symmetric kernels. An explicit value of "
+        "--xla_gpu_experimental_nccl_window_symmetric selects the window type "
+        "for each NCCL version."));
 
     flag_list->push_back(tsl::Flag(
         "xla_gpu_temp_buffer_use_separate_color",

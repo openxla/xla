@@ -821,8 +821,11 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
   int64_t p2p_max_nchannels = debug_options.xla_gpu_nccl_p2p_max_nchannels();
   bool use_highest_priority_for_async_stream =
       debug_options.xla_gpu_enable_highest_priority_async_stream();
-  bool nccl_window_symmetric =
-      debug_options.xla_gpu_experimental_nccl_window_symmetric();
+  std::optional<bool> nccl_window_symmetric;
+  if (debug_options.has_xla_gpu_experimental_nccl_window_symmetric()) {
+    nccl_window_symmetric =
+        debug_options.xla_gpu_experimental_nccl_window_symmetric();
+  }
   bool uses_symmetric_memory =
       // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
       debug_options.xla_gpu_experimental_enable_nccl_symmetric_buffers() ||
@@ -1864,8 +1867,10 @@ GpuExecutable::ModuleConfigMetadataFromProto(
     metadata.debug_options.set_xla_dump_to(
         load_time_debug_options.xla_dump_to());
   }
-  if (load_time_debug_options.xla_gpu_experimental_nccl_window_symmetric()) {
-    metadata.debug_options.set_xla_gpu_experimental_nccl_window_symmetric(true);
+  if (load_time_debug_options
+          .has_xla_gpu_experimental_nccl_window_symmetric()) {
+    metadata.debug_options.set_xla_gpu_experimental_nccl_window_symmetric(
+        load_time_debug_options.xla_gpu_experimental_nccl_window_symmetric());
   }
 
   metadata.slice_size = config.partition_size();
@@ -1926,10 +1931,12 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
           .mutable_debug_options()
           .set_xla_dump_to(params.debug_options.xla_dump_to());
     }
-    if (params.debug_options.xla_gpu_experimental_nccl_window_symmetric()) {
+    if (params.debug_options.has_xla_gpu_experimental_nccl_window_symmetric()) {
       params.debug_module->mutable_config()
           .mutable_debug_options()
-          .set_xla_gpu_experimental_nccl_window_symmetric(true);
+          .set_xla_gpu_experimental_nccl_window_symmetric(
+              params.debug_options
+                  .xla_gpu_experimental_nccl_window_symmetric());
     }
   }
 

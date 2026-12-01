@@ -2249,7 +2249,7 @@ class WindowTypeThunk : public Thunk {
 };
 
 TEST_F(GpuExecutableTest,
-       SymmetricMemoryOptionsGiveSymmetricWindowsFromNccl232) {
+       SymmetricMemoryOptionsGiveSymmetricWindowsFromNccl2326) {
   ASSERT_OK_AND_ASSIGN(
       se::Platform * platform,
       se::PlatformManager::PlatformWithId(stream_executor_platform_id()));
@@ -2270,23 +2270,28 @@ TEST_F(GpuExecutableTest,
       ->set_collective(DebugOptions::ALLGATHER);
   list.add_xla_gpu_use_symmetric_memory_for_collectives()->set_collective(
       DebugOptions::ALLGATHER);
+  DebugOptions list_window_flag_false = list, list_window_flag_true = list;
+  list_window_flag_false.set_xla_gpu_experimental_nccl_window_symmetric(false);
+  list_window_flag_true.set_xla_gpu_experimental_nccl_window_symmetric(true);
   struct Case {
     DebugOptions options;
     int linked_version;
     int compiler_version;
     bool symmetric_windows;
   };
-  const Case cases[] = {{DebugOptions(), 23200, 23200, false},
+  const Case cases[] = {{DebugOptions(), 23206, 23206, false},
                         {window_flag, 0, 0, true},
-                        {global_flag, 23107, 23107, false},
-                        {global_flag, 23200, 23200, true},
-                        {deprecated_list, 23200, 23200, true},
+                        {global_flag, 23205, 23205, false},
+                        {global_flag, 23206, 23206, true},
+                        {deprecated_list, 23206, 23206, true},
                         {list, 0, 0, false},
-                        {list, 23107, 23107, false},
-                        {list, 23200, 23107, false},
-                        {list, 23107, 23200, false},
-                        {list, 23200, 23200, true},
-                        {list, 23203, 23203, true}};
+                        {list, 23205, 23205, false},
+                        {list, 23206, 23205, false},
+                        {list, 23205, 23206, false},
+                        {list, 23206, 23206, true},
+                        {list, 23300, 23300, true},
+                        {list_window_flag_false, 23206, 23206, false},
+                        {list_window_flag_true, 23205, 23205, true}};
   for (const Case& c : cases) {
     SCOPED_TRACE(absl::StrCat(c.options.ShortDebugString(), " with versions ",
                               c.linked_version, " and ", c.compiler_version));
