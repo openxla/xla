@@ -100,17 +100,17 @@ class TritonRaggedDotRewriteTest : public HloHardwareIndependentTestBase {
 TEST_F(TritonRaggedDotRewriteTest, NonContractingDefaultTiles) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseWithTritonRaggedDot(R"(
-HloModule m
+      HloModule m
 
-ENTRY entry {
-  lhs = bf16[64,9] parameter(0)
-  rhs = bf16[2,9,8] parameter(1)
-  gs = s64[2] parameter(2)
-  ROOT rd = bf16[64,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)"));
+      ENTRY entry {
+        lhs = bf16[64,9] parameter(0)
+        rhs = bf16[2,9,8] parameter(1)
+        gs = s64[2] parameter(2)
+        ROOT rd = bf16[64,8] ragged-dot(lhs, rhs, gs),
+            lhs_contracting_dims={1}, rhs_contracting_dims={1},
+            lhs_ragged_dims={0}, rhs_group_dims={0}
+      }
+    )"));
   ASSERT_OK_AND_ASSIGN(
       bool changed,
       RunGemmRewriter(module.get(), se::CudaComputeCapability::Ampere()));
@@ -137,17 +137,17 @@ ENTRY entry {
 TEST_F(TritonRaggedDotRewriteTest, ContractingDefaultTiles) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseWithTritonRaggedDot(R"(
-HloModule m
+      HloModule m
 
-ENTRY entry {
-  lhs = bf16[64,9] parameter(0)
-  rhs = bf16[64,8] parameter(1)
-  gs = s64[2] parameter(2)
-  ROOT rd = bf16[2,9,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={0}, rhs_contracting_dims={0},
-      lhs_ragged_dims={0}
-}
-)"));
+      ENTRY entry {
+        lhs = bf16[64,9] parameter(0)
+        rhs = bf16[64,8] parameter(1)
+        gs = s64[2] parameter(2)
+        ROOT rd = bf16[2,9,8] ragged-dot(lhs, rhs, gs),
+            lhs_contracting_dims={0}, rhs_contracting_dims={0},
+            lhs_ragged_dims={0}
+      }
+    )"));
   ASSERT_OK_AND_ASSIGN(
       bool changed,
       RunGemmRewriter(module.get(), se::CudaComputeCapability::Ampere()));
@@ -168,18 +168,18 @@ ENTRY entry {
 TEST_F(TritonRaggedDotRewriteTest, BatchDefaultTiles) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseWithTritonRaggedDot(R"(
-HloModule m
+      HloModule m
 
-ENTRY entry {
-  lhs = bf16[2,64,9] parameter(0)
-  rhs = bf16[2,9,8] parameter(1)
-  gs = s64[2] parameter(2)
-  ROOT rd = bf16[2,64,8] ragged-dot(lhs, rhs, gs),
-      lhs_batch_dims={0}, rhs_batch_dims={0},
-      lhs_contracting_dims={2}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}
-}
-)"));
+      ENTRY entry {
+        lhs = bf16[2,64,9] parameter(0)
+        rhs = bf16[2,9,8] parameter(1)
+        gs = s64[2] parameter(2)
+        ROOT rd = bf16[2,64,8] ragged-dot(lhs, rhs, gs),
+            lhs_batch_dims={0}, rhs_batch_dims={0},
+            lhs_contracting_dims={2}, rhs_contracting_dims={1},
+            lhs_ragged_dims={0}
+      }
+    )"));
   ASSERT_OK_AND_ASSIGN(
       bool changed,
       RunGemmRewriter(module.get(), se::CudaComputeCapability::Ampere()));
@@ -202,17 +202,17 @@ TEST_F(TritonRaggedDotRewriteTest, UnsupportedElementTypeIsNotRewritten) {
   // ragged-dot and GemmRewriter leaves it for RaggedDotRewriter to expand.
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseWithTritonRaggedDot(R"(
-HloModule m
+      HloModule m
 
-ENTRY entry {
-  lhs = s8[64,9] parameter(0)
-  rhs = s8[2,9,8] parameter(1)
-  gs = s64[2] parameter(2)
-  ROOT rd = s8[64,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)"));
+      ENTRY entry {
+        lhs = s8[64,9] parameter(0)
+        rhs = s8[2,9,8] parameter(1)
+        gs = s64[2] parameter(2)
+        ROOT rd = s8[64,8] ragged-dot(lhs, rhs, gs),
+            lhs_contracting_dims={1}, rhs_contracting_dims={1},
+            lhs_ragged_dims={0}, rhs_group_dims={0}
+      }
+    )"));
   ASSERT_OK_AND_ASSIGN(
       bool changed,
       RunGemmRewriter(module.get(), se::CudaComputeCapability::Ampere()));
@@ -224,17 +224,17 @@ ENTRY entry {
 TEST_F(TritonRaggedDotRewriteTest, PreAmpereIsNotRewritten) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseWithTritonRaggedDot(R"(
-HloModule m
+      HloModule m
 
-ENTRY entry {
-  lhs = bf16[64,9] parameter(0)
-  rhs = bf16[2,9,8] parameter(1)
-  gs = s64[2] parameter(2)
-  ROOT rd = bf16[64,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)"));
+      ENTRY entry {
+        lhs = bf16[64,9] parameter(0)
+        rhs = bf16[2,9,8] parameter(1)
+        gs = s64[2] parameter(2)
+        ROOT rd = bf16[64,8] ragged-dot(lhs, rhs, gs),
+            lhs_contracting_dims={1}, rhs_contracting_dims={1},
+            lhs_ragged_dims={0}, rhs_group_dims={0}
+      }
+    )"));
   ASSERT_OK_AND_ASSIGN(
       bool changed,
       RunGemmRewriter(module.get(), se::CudaComputeCapability::Volta()));
@@ -246,17 +246,17 @@ ENTRY entry {
 TEST_F(TritonRaggedDotRewriteTest, DisabledFlagIsNotRewritten) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseWithTritonRaggedDot(R"(
-HloModule m
+      HloModule m
 
-ENTRY entry {
-  lhs = bf16[64,9] parameter(0)
-  rhs = bf16[2,9,8] parameter(1)
-  gs = s64[2] parameter(2)
-  ROOT rd = bf16[64,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)"));
+      ENTRY entry {
+        lhs = bf16[64,9] parameter(0)
+        rhs = bf16[2,9,8] parameter(1)
+        gs = s64[2] parameter(2)
+        ROOT rd = bf16[64,8] ragged-dot(lhs, rhs, gs),
+            lhs_contracting_dims={1}, rhs_contracting_dims={1},
+            lhs_ragged_dims={0}, rhs_group_dims={0}
+      }
+    )"));
   module->mutable_config()
       .mutable_debug_options()
       .set_xla_gpu_experimental_triton_ragged_dot(false);
@@ -302,17 +302,17 @@ class RaggedDotBackendSelectionTest : public HloHardwareIndependentTestBase {
   // hipBLASLt on gfx942 and by Triton everywhere.
   static absl::string_view Bf16NonContractingHlo() {
     return R"(
-HloModule m
+      HloModule m
 
-ENTRY entry {
-  lhs = bf16[64,9] parameter(0)
-  rhs = bf16[2,9,8] parameter(1)
-  gs = s64[2] parameter(2)
-  ROOT rd = bf16[64,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)";
+      ENTRY entry {
+        lhs = bf16[64,9] parameter(0)
+        rhs = bf16[2,9,8] parameter(1)
+        gs = s64[2] parameter(2)
+        ROOT rd = bf16[64,8] ragged-dot(lhs, rhs, gs),
+            lhs_contracting_dims={1}, rhs_contracting_dims={1},
+            lhs_ragged_dims={0}, rhs_group_dims={0}
+      }
+    )";
   }
 };
 
@@ -358,17 +358,17 @@ TEST_F(RaggedDotBackendSelectionTest, NoBackendClaimsUnsupportedElementType) {
   // emitter, so RaggedDotRewriter expands the ragged-dot instead.
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseWithAllBackends(R"(
-HloModule m
+      HloModule m
 
-ENTRY entry {
-  lhs = s8[64,9] parameter(0)
-  rhs = s8[2,9,8] parameter(1)
-  gs = s64[2] parameter(2)
-  ROOT rd = s8[64,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)"));
+      ENTRY entry {
+        lhs = s8[64,9] parameter(0)
+        rhs = s8[2,9,8] parameter(1)
+        gs = s64[2] parameter(2)
+        ROOT rd = s8[64,8] ragged-dot(lhs, rhs, gs),
+            lhs_contracting_dims={1}, rhs_contracting_dims={1},
+            lhs_ragged_dims={0}, rhs_group_dims={0}
+      }
+    )"));
   EXPECT_THAT(Backends(*module, se::GpuComputeCapability(
                                     se::RocmComputeCapability("gfx942"))),
               IsEmpty());
@@ -403,8 +403,8 @@ TEST_F(RaggedDotBackendSelectionTest, CuDnnRefusalFallsBackToTriton) {
       [](const HloInstruction*) { return Decision::Forbid("no plan"); });
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_TRUE(changed);
-  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
-            HloOpcode::kFusion);
+  EXPECT_TRUE(IsRaggedDotTritonFusion(
+      *module->entry_computation()->root_instruction()));
 }
 
 }  // namespace

@@ -225,156 +225,156 @@ INSTANTIATE_TEST_SUITE_P(
         // pattern changes the MFMA summation order on gfx942, costing ~0.1%
         // relative error from tf32 rounding, hence 1e-2.
         {"LargeNonContracting", R"(
-HloModule TritonRaggedDotLarge
+          HloModule TritonRaggedDotLarge
 
-ENTRY main {
-  lhs = f32[256,128] parameter(0)
-  rhs = f32[8,128,64] parameter(1)
-  gs  = s32[8] constant({24, 40, 28, 36, 32, 38, 30, 28})
-  ROOT rd = f32[256,64] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[256,128] parameter(0)
+            rhs = f32[8,128,64] parameter(1)
+            gs  = s32[8] constant({24, 40, 28, 36, 32, 38, 30, 28})
+            ROOT rd = f32[256,64] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-2, 1e-2}},
         {"ConstantGroupSizes", R"(
-HloModule TritonRaggedDotConstGS
+          HloModule TritonRaggedDotConstGS
 
-ENTRY main {
-  lhs = f32[64,9] parameter(0)
-  rhs = f32[2,9,8] parameter(1)
-  gs  = s32[2] constant({16, 48})
-  ROOT rd = f32[64,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[64,9] parameter(0)
+            rhs = f32[2,9,8] parameter(1)
+            gs  = s32[2] constant({16, 48})
+            ROOT rd = f32[64,8] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-4, 1e-4}},
         // All groups the same size.
         {"BalancedGroups", R"(
-HloModule TritonRaggedDotBalanced
+          HloModule TritonRaggedDotBalanced
 
-ENTRY main {
-  lhs = f32[128,32] parameter(0)
-  rhs = f32[4,32,16] parameter(1)
-  gs  = s32[4] constant({32, 32, 32, 32})
-  ROOT rd = f32[128,16] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[128,32] parameter(0)
+            rhs = f32[4,32,16] parameter(1)
+            gs  = s32[4] constant({32, 32, 32, 32})
+            ROOT rd = f32[128,16] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // Highly skewed group sizes exercise the G-loop.
         {"UnbalancedGroups", R"(
-HloModule TritonRaggedDotUnbalanced
+          HloModule TritonRaggedDotUnbalanced
 
-ENTRY main {
-  lhs = f32[64,16] parameter(0)
-  rhs = f32[2,16,8] parameter(1)
-  gs  = s32[2] constant({4, 60})
-  ROOT rd = f32[64,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[64,16] parameter(0)
+            rhs = f32[2,16,8] parameter(1)
+            gs  = s32[2] constant({4, 60})
+            ROOT rd = f32[64,8] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // Group sizes that are not multiples of BLOCK_M=32 — exercises
         // M-boundary masking.
         {"NonMultipleBlockSize", R"(
-HloModule TritonRaggedDotNonMultiple
+          HloModule TritonRaggedDotNonMultiple
 
-ENTRY main {
-  lhs = f32[96,32] parameter(0)
-  rhs = f32[3,32,8] parameter(1)
-  gs  = s32[3] constant({10, 30, 56})
-  ROOT rd = f32[96,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[96,32] parameter(0)
+            rhs = f32[3,32,8] parameter(1)
+            gs  = s32[3] constant({10, 30, 56})
+            ROOT rd = f32[96,8] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         {"FourGroupsLargerK", R"(
-HloModule TritonRaggedDotFourGroups
+          HloModule TritonRaggedDotFourGroups
 
-ENTRY main {
-  lhs = f32[128,64] parameter(0)
-  rhs = f32[4,64,32] parameter(1)
-  gs  = s32[4] constant({8, 40, 48, 32})
-  ROOT rd = f32[128,32] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[128,64] parameter(0)
+            rhs = f32[4,64,32] parameter(1)
+            gs  = s32[4] constant({8, 40, 48, 32})
+            ROOT rd = f32[128,32] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // The rhs group dimension is not the leading one.
         {"NonLeadingRhsGroupDim", R"(
-HloModule TritonRaggedDotNonLeadingRhsGroupDim
+          HloModule TritonRaggedDotNonLeadingRhsGroupDim
 
-ENTRY main {
-  lhs = f32[64,16] parameter(0)
-  rhs = f32[16,2,8] parameter(1)
-  gs  = s32[2] constant({32, 32})
-  ROOT rd = f32[64,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={0},
-      lhs_ragged_dims={0}, rhs_group_dims={1}
-}
-)",
+          ENTRY main {
+            lhs = f32[64,16] parameter(0)
+            rhs = f32[16,2,8] parameter(1)
+            gs  = s32[2] constant({32, 32})
+            ROOT rd = f32[64,8] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={0},
+                lhs_ragged_dims={0}, rhs_group_dims={1}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // A single group covering the whole ragged dimension.
         {"SingleGroup", R"(
-HloModule TritonRaggedDotSingleGroup
+          HloModule TritonRaggedDotSingleGroup
 
-ENTRY main {
-  lhs = f32[64,16] parameter(0)
-  rhs = f32[1,16,8] parameter(1)
-  gs  = s32[1] constant({64})
-  ROOT rd = f32[64,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[64,16] parameter(0)
+            rhs = f32[1,16,8] parameter(1)
+            gs  = s32[1] constant({64})
+            ROOT rd = f32[64,8] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // An empty leading group: the first tile is fully masked out.
         {"EmptyLeadingGroup", R"(
-HloModule TritonRaggedDotEmptyLeadingGroup
+          HloModule TritonRaggedDotEmptyLeadingGroup
 
-ENTRY main {
-  lhs = f32[64,16] parameter(0)
-  rhs = f32[3,16,8] parameter(1)
-  gs  = s32[3] constant({0, 32, 32})
-  ROOT rd = f32[64,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[64,16] parameter(0)
+            rhs = f32[3,16,8] parameter(1)
+            gs  = s32[3] constant({0, 32, 32})
+            ROOT rd = f32[64,8] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         {"EmptyTrailingGroup", R"(
-HloModule TritonRaggedDotEmptyTrailingGroup
+          HloModule TritonRaggedDotEmptyTrailingGroup
 
-ENTRY main {
-  lhs = f32[64,16] parameter(0)
-  rhs = f32[3,16,8] parameter(1)
-  gs  = s32[3] constant({32, 32, 0})
-  ROOT rd = f32[64,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[64,16] parameter(0)
+            rhs = f32[3,16,8] parameter(1)
+            gs  = s32[3] constant({32, 32, 0})
+            ROOT rd = f32[64,8] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // sum(gs)=50 < M=64: the trailing 14 rows belong to no group, so the
         // matching output rows have to come out zeroed.
         {"PartialGroupCoverage", R"(
-HloModule TritonRaggedDotPartialCoverage
+          HloModule TritonRaggedDotPartialCoverage
 
-ENTRY main {
-  lhs = f32[64,16] parameter(0)
-  rhs = f32[2,16,8] parameter(1)
-  gs  = s32[2] constant({20, 30})
-  ROOT rd = f32[64,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[64,16] parameter(0)
+            rhs = f32[2,16,8] parameter(1)
+            gs  = s32[2] constant({20, 30})
+            ROOT rd = f32[64,8] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // GpuLayoutAssignment forces the default layout on the operands and
         // the output before GemmRewriter runs, so a non-default layout turns
@@ -382,17 +382,17 @@ ENTRY main {
         // accesses in the emitter.  One smoke test that this still reaches
         // Triton and stays correct.  s64 group_sizes covers the 64-bit path.
         {"NonDefaultOperandAndOutputLayouts", R"(
-HloModule TritonRaggedDotNonDefaultLayouts
+          HloModule TritonRaggedDotNonDefaultLayouts
 
-ENTRY main {
-  lhs = f16[128,32]{0,1} parameter(0)
-  rhs = f16[4,32,16]{1,0,2} parameter(1)
-  gs  = s64[4] constant({16, 8, 72, 32})
-  ROOT rd = f16[128,16]{0,1} ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f16[128,32]{0,1} parameter(0)
+            rhs = f16[4,32,16]{1,0,2} parameter(1)
+            gs  = s64[4] constant({16, 8, 72, 32})
+            ROOT rd = f16[128,16]{0,1} ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-2, 1e-2}},
     }),
     CaseName);
@@ -410,51 +410,51 @@ INSTANTIATE_TEST_SUITE_P(
         // B=2, M=48, K=16, G=3, N=8.  Equal groups force identical gs rows;
         // the rows differ in BatchedUnbalancedGroups below.
         {"BatchedBalancedGroups", R"(
-HloModule TritonRaggedDotBatchedBalanced
+          HloModule TritonRaggedDotBatchedBalanced
 
-ENTRY main {
-  lhs = f32[2,48,16] parameter(0)
-  rhs = f32[2,3,16,8] parameter(1)
-  gs  = s32[2,3] constant({{16, 16, 16}, {16, 16, 16}})
-  ROOT rd = f32[2,48,8] ragged-dot(lhs, rhs, gs),
-      lhs_batch_dims={0}, rhs_batch_dims={0},
-      lhs_contracting_dims={2}, rhs_contracting_dims={2},
-      lhs_ragged_dims={1}, rhs_group_dims={1}
-}
-)",
+          ENTRY main {
+            lhs = f32[2,48,16] parameter(0)
+            rhs = f32[2,3,16,8] parameter(1)
+            gs  = s32[2,3] constant({{16, 16, 16}, {16, 16, 16}})
+            ROOT rd = f32[2,48,8] ragged-dot(lhs, rhs, gs),
+                lhs_batch_dims={0}, rhs_batch_dims={0},
+                lhs_contracting_dims={2}, rhs_contracting_dims={2},
+                lhs_ragged_dims={1}, rhs_group_dims={1}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // B=3, M=40, K=24, G=4, N=8, a different partition of M per batch
         // element.
         {"BatchedUnbalancedGroups", R"(
-HloModule TritonRaggedDotBatchedUnbalanced
+          HloModule TritonRaggedDotBatchedUnbalanced
 
-ENTRY main {
-  lhs = f32[3,40,24] parameter(0)
-  rhs = f32[3,4,24,8] parameter(1)
-  gs  = s32[3,4] constant({{4, 10, 20, 6}, {16, 8, 6, 10}, {2, 30, 5, 3}})
-  ROOT rd = f32[3,40,8] ragged-dot(lhs, rhs, gs),
-      lhs_batch_dims={0}, rhs_batch_dims={0},
-      lhs_contracting_dims={2}, rhs_contracting_dims={2},
-      lhs_ragged_dims={1}, rhs_group_dims={1}
-}
-)",
+          ENTRY main {
+            lhs = f32[3,40,24] parameter(0)
+            rhs = f32[3,4,24,8] parameter(1)
+            gs  = s32[3,4] constant({{4, 10, 20, 6}, {16, 8, 6, 10}, {2, 30, 5, 3}})
+            ROOT rd = f32[3,40,8] ragged-dot(lhs, rhs, gs),
+                lhs_batch_dims={0}, rhs_batch_dims={0},
+                lhs_contracting_dims={2}, rhs_contracting_dims={2},
+                lhs_ragged_dims={1}, rhs_group_dims={1}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // Two batch dimensions: B=[2,3], M=24, K=16, G=4, N=8, with a
         // different partition of M per (b0, b1) pair.
         {"TwoBatchDims", R"(
-HloModule TritonRaggedDotTwoBatchDims
+          HloModule TritonRaggedDotTwoBatchDims
 
-ENTRY main {
-  lhs = f32[2,3,24,16] parameter(0)
-  rhs = f32[2,3,4,16,8] parameter(1)
-  gs  = s32[2,3,4] constant({{{6,6,6,6},{1,2,3,18},{10,5,8,1}},
-                             {{2,20,1,1},{7,7,7,3},{0,12,4,8}}})
-  ROOT rd = f32[2,3,24,8] ragged-dot(lhs, rhs, gs),
-      lhs_batch_dims={0,1}, rhs_batch_dims={0,1},
-      lhs_contracting_dims={3}, rhs_contracting_dims={3},
-      lhs_ragged_dims={2}, rhs_group_dims={2}
-}
-)",
+          ENTRY main {
+            lhs = f32[2,3,24,16] parameter(0)
+            rhs = f32[2,3,4,16,8] parameter(1)
+            gs  = s32[2,3,4] constant({{{6,6,6,6},{1,2,3,18},{10,5,8,1}},
+                                       {{2,20,1,1},{7,7,7,3},{0,12,4,8}}})
+            ROOT rd = f32[2,3,24,8] ragged-dot(lhs, rhs, gs),
+                lhs_batch_dims={0,1}, rhs_batch_dims={0,1},
+                lhs_contracting_dims={3}, rhs_contracting_dims={3},
+                lhs_ragged_dims={2}, rhs_group_dims={2}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
     }),
     CaseName);
@@ -466,56 +466,56 @@ ENTRY main {
 INSTANTIATE_TEST_SUITE_P(Dtypes, TritonRaggedDotCaseTest,
                          ::testing::ValuesIn<RaggedDotCase>({
                              {"Fp16BalancedGroups", R"(
-HloModule TritonRaggedDotFp16Balanced
+          HloModule TritonRaggedDotFp16Balanced
 
-ENTRY main {
-  lhs = f16[128,32] parameter(0)
-  rhs = f16[4,32,16] parameter(1)
-  gs  = s32[4] constant({32, 32, 32, 32})
-  ROOT rd = f16[128,16] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f16[128,32] parameter(0)
+            rhs = f16[4,32,16] parameter(1)
+            gs  = s32[4] constant({32, 32, 32, 32})
+            ROOT rd = f16[128,16] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
                               ErrorSpec{1e-2, 1e-2}},
                              {"Fp16UnbalancedGroups", R"(
-HloModule TritonRaggedDotFp16Unbalanced
+          HloModule TritonRaggedDotFp16Unbalanced
 
-ENTRY main {
-  lhs = f16[64,16] parameter(0)
-  rhs = f16[2,16,8] parameter(1)
-  gs  = s32[2] constant({4, 60})
-  ROOT rd = f16[64,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f16[64,16] parameter(0)
+            rhs = f16[2,16,8] parameter(1)
+            gs  = s32[2] constant({4, 60})
+            ROOT rd = f16[64,8] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
                               ErrorSpec{1e-2, 1e-2}},
                              {"Bf16BalancedGroups", R"(
-HloModule TritonRaggedDotBf16Balanced
+          HloModule TritonRaggedDotBf16Balanced
 
-ENTRY main {
-  lhs = bf16[128,32] parameter(0)
-  rhs = bf16[4,32,16] parameter(1)
-  gs  = s32[4] constant({32, 32, 32, 32})
-  ROOT rd = bf16[128,16] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = bf16[128,32] parameter(0)
+            rhs = bf16[4,32,16] parameter(1)
+            gs  = s32[4] constant({32, 32, 32, 32})
+            ROOT rd = bf16[128,16] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
                               ErrorSpec{1e-2, 1e-2}},
                              {"Bf16UnbalancedGroups", R"(
-HloModule TritonRaggedDotBf16Unbalanced
+          HloModule TritonRaggedDotBf16Unbalanced
 
-ENTRY main {
-  lhs = bf16[96,32] parameter(0)
-  rhs = bf16[3,32,8] parameter(1)
-  gs  = s32[3] constant({10, 30, 56})
-  ROOT rd = bf16[96,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = bf16[96,32] parameter(0)
+            rhs = bf16[3,32,8] parameter(1)
+            gs  = s32[3] constant({10, 30, 56})
+            ROOT rd = bf16[96,8] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
                               ErrorSpec{1e-2, 1e-2}},
                          }),
                          CaseName);
@@ -530,143 +530,143 @@ INSTANTIATE_TEST_SUITE_P(
     RaggedContracting, TritonRaggedDotCaseTest,
     ::testing::ValuesIn<RaggedDotCase>({
         {"ContractingBalancedGroups", R"(
-HloModule TritonRaggedDotContractingBalanced
+          HloModule TritonRaggedDotContractingBalanced
 
-ENTRY main {
-  lhs = f32[128,32] parameter(0)
-  rhs = f32[128,16] parameter(1)
-  gs  = s32[4] constant({32, 32, 32, 32})
-  ROOT rd = f32[4,32,16] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={0}, rhs_contracting_dims={0},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[128,32] parameter(0)
+            rhs = f32[128,16] parameter(1)
+            gs  = s32[4] constant({32, 32, 32, 32})
+            ROOT rd = f32[4,32,16] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={0}, rhs_contracting_dims={0},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         {"ContractingUnbalancedGroups", R"(
-HloModule TritonRaggedDotContractingUnbalanced
+          HloModule TritonRaggedDotContractingUnbalanced
 
-ENTRY main {
-  lhs = f32[96,32] parameter(0)
-  rhs = f32[96,8] parameter(1)
-  gs  = s32[3] constant({10, 30, 56})
-  ROOT rd = f32[3,32,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={0}, rhs_contracting_dims={0},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[96,32] parameter(0)
+            rhs = f32[96,8] parameter(1)
+            gs  = s32[3] constant({10, 30, 56})
+            ROOT rd = f32[3,32,8] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={0}, rhs_contracting_dims={0},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // Groups that are not multiples of BLOCK_M — M-boundary masking in
         // the accumulation loop.
         {"ContractingNonMultipleBlock", R"(
-HloModule TritonRaggedDotContractingNonMultiple
+          HloModule TritonRaggedDotContractingNonMultiple
 
-ENTRY main {
-  lhs = f32[96,32] parameter(0)
-  rhs = f32[96,16] parameter(1)
-  gs  = s32[3] constant({10, 30, 56})
-  ROOT rd = f32[3,32,16] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={0}, rhs_contracting_dims={0},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[96,32] parameter(0)
+            rhs = f32[96,16] parameter(1)
+            gs  = s32[3] constant({10, 30, 56})
+            ROOT rd = f32[3,32,16] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={0}, rhs_contracting_dims={0},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // The ragged dimension is the minor logical LHS dimension: the LHS is
         // [K, M_total] with lhs_contracting_dims={1}.
         {"ContractingLhsTransposed", R"(
-HloModule TritonRaggedDotContractingTransposed
+          HloModule TritonRaggedDotContractingTransposed
 
-ENTRY main {
-  lhs = f32[64,96] parameter(0)
-  rhs = f32[96,32] parameter(1)
-  gs  = s32[3] constant({32, 32, 32})
-  ROOT rd = f32[3,64,32] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={0},
-      lhs_ragged_dims={1}
-}
-)",
+          ENTRY main {
+            lhs = f32[64,96] parameter(0)
+            rhs = f32[96,32] parameter(1)
+            gs  = s32[3] constant({32, 32, 32})
+            ROOT rd = f32[3,64,32] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={0},
+                lhs_ragged_dims={1}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         {"ContractingFp16", R"(
-HloModule TritonRaggedDotContractingFp16
+          HloModule TritonRaggedDotContractingFp16
 
-ENTRY main {
-  lhs = f16[64,32] parameter(0)
-  rhs = f16[64,16] parameter(1)
-  gs  = s32[4] constant({16, 16, 16, 16})
-  ROOT rd = f16[4,32,16] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={0}, rhs_contracting_dims={0},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f16[64,32] parameter(0)
+            rhs = f16[64,16] parameter(1)
+            gs  = s32[4] constant({16, 16, 16, 16})
+            ROOT rd = f16[4,32,16] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={0}, rhs_contracting_dims={0},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-2, 1e-2}},
         {"ContractingBf16Balanced", R"(
-HloModule TritonRaggedDotContractingBf16Balanced
+          HloModule TritonRaggedDotContractingBf16Balanced
 
-ENTRY main {
-  lhs = bf16[128,32] parameter(0)
-  rhs = bf16[128,16] parameter(1)
-  gs  = s32[4] constant({32, 32, 32, 32})
-  ROOT rd = bf16[4,32,16] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={0}, rhs_contracting_dims={0},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = bf16[128,32] parameter(0)
+            rhs = bf16[128,16] parameter(1)
+            gs  = s32[4] constant({32, 32, 32, 32})
+            ROOT rd = bf16[4,32,16] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={0}, rhs_contracting_dims={0},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-2, 1e-2}},
         {"ContractingBf16Unbalanced", R"(
-HloModule TritonRaggedDotContractingBf16Unbalanced
+          HloModule TritonRaggedDotContractingBf16Unbalanced
 
-ENTRY main {
-  lhs = bf16[96,32] parameter(0)
-  rhs = bf16[96,8] parameter(1)
-  gs  = s32[3] constant({10, 30, 56})
-  ROOT rd = bf16[3,32,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={0}, rhs_contracting_dims={0},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = bf16[96,32] parameter(0)
+            rhs = bf16[96,8] parameter(1)
+            gs  = s32[3] constant({10, 30, 56})
+            ROOT rd = bf16[3,32,8] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={0}, rhs_contracting_dims={0},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-2, 1e-2}},
         // s64 group_sizes — the 64-bit index path.
         {"ContractingS64GroupSizes", R"(
-HloModule TritonRaggedDotContractingS64
+          HloModule TritonRaggedDotContractingS64
 
-ENTRY main {
-  lhs = f32[128,32] parameter(0)
-  rhs = f32[128,16] parameter(1)
-  gs  = s64[4] constant({32, 32, 32, 32})
-  ROOT rd = f32[4,32,16] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={0}, rhs_contracting_dims={0},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[128,32] parameter(0)
+            rhs = f32[128,16] parameter(1)
+            gs  = s64[4] constant({32, 32, 32, 32})
+            ROOT rd = f32[4,32,16] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={0}, rhs_contracting_dims={0},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // An empty group: the prefix sum must still land on the right M
         // offset for the groups that follow.
         {"ContractingEmptyGroup", R"(
-HloModule TritonRaggedDotContractingEmptyGroup
+          HloModule TritonRaggedDotContractingEmptyGroup
 
-ENTRY main {
-  lhs = f32[64,9] parameter(0)
-  rhs = f32[64,8] parameter(1)
-  gs  = s32[3] constant({0, 32, 32})
-  ROOT rd = f32[3,9,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={0}, rhs_contracting_dims={0},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[64,9] parameter(0)
+            rhs = f32[64,8] parameter(1)
+            gs  = s32[3] constant({0, 32, 32})
+            ROOT rd = f32[3,9,8] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={0}, rhs_contracting_dims={0},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // sum(gs)=35 < M_total=64: the trailing 29 rows belong to no group
         // and must not contribute to any output group.
         {"ContractingPartialGroupCoverage", R"(
-HloModule TritonRaggedDotContractingPartialCoverage
+          HloModule TritonRaggedDotContractingPartialCoverage
 
-ENTRY main {
-  lhs = f32[64,9] parameter(0)
-  rhs = f32[64,8] parameter(1)
-  gs  = s32[3] constant({10, 20, 5})
-  ROOT rd = f32[3,9,8] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={0}, rhs_contracting_dims={0},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[64,9] parameter(0)
+            rhs = f32[64,8] parameter(1)
+            gs  = s32[3] constant({10, 20, 5})
+            ROOT rd = f32[3,9,8] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={0}, rhs_contracting_dims={0},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
     }),
     CaseName);
@@ -684,91 +684,91 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::ValuesIn<RaggedDotCase>({
         // B_total=8, M=16, K=32, N=8, G=2.
         {"BatchBalancedGroups", R"(
-HloModule TritonRaggedDotBatch
+          HloModule TritonRaggedDotBatch
 
-ENTRY main {
-  lhs = f32[8,16,32] parameter(0)
-  rhs = f32[8,32,8] parameter(1)
-  gs  = s32[2] constant({4, 4})
-  ROOT rd = f32[8,16,8] ragged-dot(lhs, rhs, gs),
-      lhs_batch_dims={0}, rhs_batch_dims={0},
-      lhs_contracting_dims={2}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[8,16,32] parameter(0)
+            rhs = f32[8,32,8] parameter(1)
+            gs  = s32[2] constant({4, 4})
+            ROOT rd = f32[8,16,8] ragged-dot(lhs, rhs, gs),
+                lhs_batch_dims={0}, rhs_batch_dims={0},
+                lhs_contracting_dims={2}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         {"BatchFp16", R"(
-HloModule TritonRaggedDotBatchFp16
+          HloModule TritonRaggedDotBatchFp16
 
-ENTRY main {
-  lhs = f16[16,64,9] parameter(0)
-  rhs = f16[16,9,8] parameter(1)
-  gs  = s64[4] constant({4, 2, 6, 4})
-  ROOT rd = f16[16,64,8] ragged-dot(lhs, rhs, gs),
-      lhs_batch_dims={0}, rhs_batch_dims={0},
-      lhs_contracting_dims={2}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f16[16,64,9] parameter(0)
+            rhs = f16[16,9,8] parameter(1)
+            gs  = s64[4] constant({4, 2, 6, 4})
+            ROOT rd = f16[16,64,8] ragged-dot(lhs, rhs, gs),
+                lhs_batch_dims={0}, rhs_batch_dims={0},
+                lhs_contracting_dims={2}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-2, 1e-2}},
         {"BatchBf16", R"(
-HloModule TritonRaggedDotBatchBf16
+          HloModule TritonRaggedDotBatchBf16
 
-ENTRY main {
-  lhs = bf16[8,16,32] parameter(0)
-  rhs = bf16[8,32,8] parameter(1)
-  gs  = s32[2] constant({4, 4})
-  ROOT rd = bf16[8,16,8] ragged-dot(lhs, rhs, gs),
-      lhs_batch_dims={0}, rhs_batch_dims={0},
-      lhs_contracting_dims={2}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = bf16[8,16,32] parameter(0)
+            rhs = bf16[8,32,8] parameter(1)
+            gs  = s32[2] constant({4, 4})
+            ROOT rd = bf16[8,16,8] ragged-dot(lhs, rhs, gs),
+                lhs_batch_dims={0}, rhs_batch_dims={0},
+                lhs_contracting_dims={2}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-2, 1e-2}},
         // Logical LHS [B, K, M]: the contracting dimension comes before the
         // non-contracting one.
         {"BatchLhsContractingDimFirst", R"(
-HloModule TritonRaggedDotBatchLhsContractingFirst
+          HloModule TritonRaggedDotBatchLhsContractingFirst
 
-ENTRY main {
-  lhs = f16[8,32,16] parameter(0)
-  rhs = f16[8,32,8] parameter(1)
-  gs  = s32[2] constant({4, 4})
-  ROOT rd = f16[8,16,8] ragged-dot(lhs, rhs, gs),
-      lhs_batch_dims={0}, rhs_batch_dims={0},
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f16[8,32,16] parameter(0)
+            rhs = f16[8,32,8] parameter(1)
+            gs  = s32[2] constant({4, 4})
+            ROOT rd = f16[8,16,8] ragged-dot(lhs, rhs, gs),
+                lhs_batch_dims={0}, rhs_batch_dims={0},
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-2, 1e-2}},
         // Logical RHS [B, N, K]: the contracting dimension is the minor one.
         {"BatchRhsContractingDimLast", R"(
-HloModule TritonRaggedDotBatchRhsContractingLast
+          HloModule TritonRaggedDotBatchRhsContractingLast
 
-ENTRY main {
-  lhs = f16[8,16,32] parameter(0)
-  rhs = f16[8,8,32] parameter(1)
-  gs  = s32[2] constant({4, 4})
-  ROOT rd = f16[8,16,8] ragged-dot(lhs, rhs, gs),
-      lhs_batch_dims={0}, rhs_batch_dims={0},
-      lhs_contracting_dims={2}, rhs_contracting_dims={2},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f16[8,16,32] parameter(0)
+            rhs = f16[8,8,32] parameter(1)
+            gs  = s32[2] constant({4, 4})
+            ROOT rd = f16[8,16,8] ragged-dot(lhs, rhs, gs),
+                lhs_batch_dims={0}, rhs_batch_dims={0},
+                lhs_contracting_dims={2}, rhs_contracting_dims={2},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-2, 1e-2}},
         {"BatchTwoBatchDims", R"(
-HloModule TritonRaggedDotBatchTwoBatchDims
+          HloModule TritonRaggedDotBatchTwoBatchDims
 
-ENTRY main {
-  lhs = f32[2,3,16,9] parameter(0)
-  rhs = f32[2,3,9,8] parameter(1)
-  gs  = s32[2] constant({1, 1})
-  ROOT rd = f32[2,3,16,8] ragged-dot(lhs, rhs, gs),
-      lhs_batch_dims={0,1}, rhs_batch_dims={0,1},
-      lhs_contracting_dims={3}, rhs_contracting_dims={2},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[2,3,16,9] parameter(0)
+            rhs = f32[2,3,9,8] parameter(1)
+            gs  = s32[2] constant({1, 1})
+            ROOT rd = f32[2,3,16,8] ragged-dot(lhs, rhs, gs),
+                lhs_batch_dims={0,1}, rhs_batch_dims={0,1},
+                lhs_contracting_dims={3}, rhs_contracting_dims={2},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
     }),
     CaseName);
@@ -804,44 +804,44 @@ INSTANTIATE_TEST_SUITE_P(
     Fp8, TritonRaggedDotFp8Test,
     ::testing::ValuesIn<RaggedDotFp8Case>({
         {"NonContracting", R"(
-HloModule TritonRaggedDotFp8Balanced
+          HloModule TritonRaggedDotFp8Balanced
 
-ENTRY main {
-  lhs = $0[64,32] parameter(0)
-  rhs = $0[4,32,16] parameter(1)
-  gs  = s32[4] constant({16, 16, 16, 16})
-  ROOT rd = f32[64,16] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = $0[64,32] parameter(0)
+            rhs = $0[4,32,16] parameter(1)
+            gs  = s32[4] constant({16, 16, 16, 16})
+            ROOT rd = f32[64,16] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-1, 1e-1}},
         {"Contracting", R"(
-HloModule TritonRaggedDotContractingFp8
+          HloModule TritonRaggedDotContractingFp8
 
-ENTRY main {
-  lhs = $0[64,32] parameter(0)
-  rhs = $0[64,16] parameter(1)
-  gs  = s32[4] constant({16, 16, 16, 16})
-  ROOT rd = f32[4,32,16] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={0}, rhs_contracting_dims={0},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = $0[64,32] parameter(0)
+            rhs = $0[64,16] parameter(1)
+            gs  = s32[4] constant({16, 16, 16, 16})
+            ROOT rd = f32[4,32,16] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={0}, rhs_contracting_dims={0},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-1, 1e-1}},
         {"Batch", R"(
-HloModule TritonRaggedDotBatchFp8
+          HloModule TritonRaggedDotBatchFp8
 
-ENTRY main {
-  lhs = $0[8,16,32] parameter(0)
-  rhs = $0[8,32,8] parameter(1)
-  gs  = s32[2] constant({4, 4})
-  ROOT rd = f32[8,16,8] ragged-dot(lhs, rhs, gs),
-      lhs_batch_dims={0}, rhs_batch_dims={0},
-      lhs_contracting_dims={2}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = $0[8,16,32] parameter(0)
+            rhs = $0[8,32,8] parameter(1)
+            gs  = s32[2] constant({4, 4})
+            ROOT rd = f32[8,16,8] ragged-dot(lhs, rhs, gs),
+                lhs_batch_dims={0}, rhs_batch_dims={0},
+                lhs_contracting_dims={2}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-1, 1e-1}},
     }),
     [](const ::testing::TestParamInfo<RaggedDotFp8Case>& info) {
@@ -897,91 +897,91 @@ INSTANTIATE_TEST_SUITE_P(
         // s32 is covered by the two Large cases below, so these cover the
         // remaining three.  M=1016 keeps every group within the s8 range.
         {"S8GroupSizes", R"(
-HloModule TritonRaggedDotAutotunedS8GroupSizes
+          HloModule TritonRaggedDotAutotunedS8GroupSizes
 
-ENTRY main {
-  lhs = f32[1016,256] parameter(0)
-  rhs = f32[8,256,128] parameter(1)
-  gs  = s8[8] constant({127, 127, 127, 127, 127, 127, 127, 127})
-  ROOT rd = f32[1016,128] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[1016,256] parameter(0)
+            rhs = f32[8,256,128] parameter(1)
+            gs  = s8[8] constant({127, 127, 127, 127, 127, 127, 127, 127})
+            ROOT rd = f32[1016,128] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         {"S16GroupSizes", R"(
-HloModule TritonRaggedDotAutotunedS16GroupSizes
+          HloModule TritonRaggedDotAutotunedS16GroupSizes
 
-ENTRY main {
-  lhs = f32[1024,256] parameter(0)
-  rhs = f32[8,256,128] parameter(1)
-  gs  = s16[8] constant({128, 128, 128, 128, 128, 128, 128, 128})
-  ROOT rd = f32[1024,128] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[1024,256] parameter(0)
+            rhs = f32[8,256,128] parameter(1)
+            gs  = s16[8] constant({128, 128, 128, 128, 128, 128, 128, 128})
+            ROOT rd = f32[1024,128] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         {"S64GroupSizes", R"(
-HloModule TritonRaggedDotAutotunedS64GroupSizes
+          HloModule TritonRaggedDotAutotunedS64GroupSizes
 
-ENTRY main {
-  lhs = f32[1024,256] parameter(0)
-  rhs = f32[8,256,128] parameter(1)
-  gs  = s64[8] constant({128, 128, 128, 128, 128, 128, 128, 128})
-  ROOT rd = f32[1024,128] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[1024,256] parameter(0)
+            rhs = f32[8,256,128] parameter(1)
+            gs  = s64[8] constant({128, 128, 128, 128, 128, 128, 128, 128})
+            ROOT rd = f32[1024,128] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // The same, in the contracting mode: M_total=1016 and G=8 give
         // q_min=127, which leaves both block_m=32 and block_m=64 standing.
         {"ContractingS8GroupSizes", R"(
-HloModule TritonRaggedDotAutotunedContractingS8GroupSizes
+          HloModule TritonRaggedDotAutotunedContractingS8GroupSizes
 
-ENTRY main {
-  lhs = f32[1016,128] parameter(0)
-  rhs = f32[1016,256] parameter(1)
-  gs  = s8[8] constant({127, 127, 127, 127, 127, 127, 127, 127})
-  ROOT rd = f32[8,128,256] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={0}, rhs_contracting_dims={0},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[1016,128] parameter(0)
+            rhs = f32[1016,256] parameter(1)
+            gs  = s8[8] constant({127, 127, 127, 127, 127, 127, 127, 127})
+            ROOT rd = f32[8,128,256] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={0}, rhs_contracting_dims={0},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
-        // M=1024, K=256, N=128, G=8: all 5 representative configs satisfy the
-        // block_m<=M_total and block_n<=N_dim pruning filters, so the
-        // autotuner compiles and profiles all 5 and picks by real GPU timing.
+        // M=1024, K=256, N=128, G=8.  Of the 32 default configs the seven
+        // with block_n=256 exceed N and are pruned; the autotuner compiles
+        // and profiles the remaining 25 and picks by real GPU timing.
         {"LargeNonContracting", R"(
-HloModule TritonRaggedDotAutotunedLargeNonContracting
+          HloModule TritonRaggedDotAutotunedLargeNonContracting
 
-ENTRY main {
-  lhs = f32[1024,256] parameter(0)
-  rhs = f32[8,256,128] parameter(1)
-  gs  = s32[8] constant({128, 128, 128, 128, 128, 128, 128, 128})
-  ROOT rd = f32[1024,128] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[1024,256] parameter(0)
+            rhs = f32[8,256,128] parameter(1)
+            gs  = s32[8] constant({128, 128, 128, 128, 128, 128, 128, 128})
+            ROOT rd = f32[1024,128] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
-        // Weight-gradient shapes (dW = X^T @ dY).  M=8192, G=8 → q_min=1024,
-        // large enough for block_m 32 and 64 to clear the pruning filter; the
-        // MFMA filter removes {bm=64,bn=64} and {bm=128,bn=64} for
-        // kRaggedContracting on gfx950.
+        // Weight-gradient shapes (dW = X^T @ dY).  M=8192 over G=8 groups
+        // gives min_group_size=1024, so neither the block_m*num_stages nor
+        // the group_size filter prunes anything and all 32 default configs
+        // are profiled.
         {"LargeContracting", R"(
-HloModule TritonRaggedDotAutotunedLargeContracting
+          HloModule TritonRaggedDotAutotunedLargeContracting
 
-ENTRY main {
-  lhs = f32[8192,128] parameter(0)
-  rhs = f32[8192,256] parameter(1)
-  gs  = s32[8] constant({1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024})
-  ROOT rd = f32[8,128,256] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={0}, rhs_contracting_dims={0},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[8192,128] parameter(0)
+            rhs = f32[8192,256] parameter(1)
+            gs  = s32[8] constant({1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024})
+            ROOT rd = f32[8,128,256] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={0}, rhs_contracting_dims={0},
+                lhs_ragged_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
     }),
     CaseName);
@@ -1007,30 +1007,30 @@ TEST_P(TritonRaggedDotExhaustiveTest, AppliesConfigAndMatchesReference) {
 INSTANTIATE_TEST_SUITE_P(Exhaustive, TritonRaggedDotExhaustiveTest,
                          ::testing::ValuesIn<RaggedDotCase>({
                              {"NonContractingSmall", R"(
-HloModule TritonRaggedDotExhaustiveNC
+          HloModule TritonRaggedDotExhaustiveNC
 
-ENTRY main {
-  lhs = f32[128,32] parameter(0)
-  rhs = f32[4,32,32] parameter(1)
-  gs  = s32[4] constant({32, 32, 32, 32})
-  ROOT rd = f32[128,32] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[128,32] parameter(0)
+            rhs = f32[4,32,32] parameter(1)
+            gs  = s32[4] constant({32, 32, 32, 32})
+            ROOT rd = f32[128,32] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
                               ErrorSpec{1e-3, 1e-3}},
                              {"ContractingSmall", R"(
-HloModule TritonRaggedDotExhaustiveC
+          HloModule TritonRaggedDotExhaustiveC
 
-ENTRY main {
-  lhs = f32[256,32] parameter(0)
-  rhs = f32[256,64] parameter(1)
-  gs  = s32[4] constant({64, 64, 64, 64})
-  ROOT rd = f32[4,32,64] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={0}, rhs_contracting_dims={0},
-      lhs_ragged_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[256,32] parameter(0)
+            rhs = f32[256,64] parameter(1)
+            gs  = s32[4] constant({64, 64, 64, 64})
+            ROOT rd = f32[4,32,64] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={0}, rhs_contracting_dims={0},
+                lhs_ragged_dims={0}
+          }
+        )",
                               ErrorSpec{1e-3, 1e-3}},
                          }),
                          CaseName);
@@ -1077,17 +1077,17 @@ TEST_F(TritonRaggedDotConfigInjectionTest, NonContractingConfigApplication) {
     GTEST_SKIP() << "Triton not available.";
   }
   const absl::string_view hlo_text = R"(
-HloModule TritonRaggedDotNonContractingConfigInjection
+          HloModule TritonRaggedDotNonContractingConfigInjection
 
-ENTRY main {
-  lhs = f32[192,32] parameter(0)
-  rhs = f32[4,32,48] parameter(1)
-  gs  = s32[4] constant({48, 48, 48, 48})
-  ROOT rd = f32[192,48] ragged-dot(lhs, rhs, gs),
-      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-      lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)";
+          ENTRY main {
+            lhs = f32[192,32] parameter(0)
+            rhs = f32[4,32,48] parameter(1)
+            gs  = s32[4] constant({48, 48, 48, 48})
+            ROOT rd = f32[192,48] ragged-dot(lhs, rhs, gs),
+                lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )";
   std::optional<TritonFusionConfig> config = CompileToTritonFusion(hlo_text);
   ASSERT_TRUE(config.has_value());
   // [64, 16] proves block_m=64, block_n=16 were applied by ApplyConfig, not
@@ -1129,78 +1129,78 @@ INSTANTIATE_TEST_SUITE_P(
         // kRaggedContracting with a batch dimension: the emitter's prefix sum
         // over the groups cannot index a batch prefix.
         {"BatchedContracting", R"(
-HloModule batched_ragged_contracting
+          HloModule batched_ragged_contracting
 
-ENTRY main {
-  lhs = f32[2,11,5] parameter(0)
-  rhs = f32[2,5,7] parameter(1)
-  gs = s32[3] constant({2, 2, 1})
-  ROOT rd = f32[3,2,11,7] ragged-dot(lhs, rhs, gs),
-    lhs_contracting_dims={2}, rhs_contracting_dims={1},
-    lhs_batch_dims={0}, rhs_batch_dims={0},
-    lhs_ragged_dims={2}
-}
-)",
+          ENTRY main {
+            lhs = f32[2,11,5] parameter(0)
+            rhs = f32[2,5,7] parameter(1)
+            gs = s32[3] constant({2, 2, 1})
+            ROOT rd = f32[3,2,11,7] ragged-dot(lhs, rhs, gs),
+              lhs_contracting_dims={2}, rhs_contracting_dims={1},
+              lhs_batch_dims={0}, rhs_batch_dims={0},
+              lhs_ragged_dims={2}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // The batch dimension is not the leading one.
         {"NonLeadingBatchDim", R"(
-HloModule non_leading_batch_dim
+          HloModule non_leading_batch_dim
 
-ENTRY main {
-  lhs = f32[64,2,16] parameter(0)
-  rhs = f32[3,2,16,8] parameter(1)
-  gs = s32[2,3] constant({{20, 20, 24}, {32, 16, 16}})
-  ROOT rd = f32[2,64,8] ragged-dot(lhs, rhs, gs),
-    lhs_contracting_dims={2}, rhs_contracting_dims={2},
-    lhs_batch_dims={1}, rhs_batch_dims={1},
-    lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[64,2,16] parameter(0)
+            rhs = f32[3,2,16,8] parameter(1)
+            gs = s32[2,3] constant({{20, 20, 24}, {32, 16, 16}})
+            ROOT rd = f32[2,64,8] ragged-dot(lhs, rhs, gs),
+              lhs_contracting_dims={2}, rhs_contracting_dims={2},
+              lhs_batch_dims={1}, rhs_batch_dims={1},
+              lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // Batched kRaggedNonContracting whose group_sizes lack the per-batch
         // row the emitter indexes.
         {"BatchedWith1DGroupSizes", R"(
-HloModule batched_1d_group_sizes
+          HloModule batched_1d_group_sizes
 
-ENTRY main {
-  lhs = f32[3,64,16] parameter(0)
-  rhs = f32[3,2,16,8] parameter(1)
-  gs = s32[2] constant({32, 32})
-  ROOT rd = f32[3,64,8] ragged-dot(lhs, rhs, gs),
-    lhs_contracting_dims={2}, rhs_contracting_dims={2},
-    lhs_batch_dims={0}, rhs_batch_dims={0},
-    lhs_ragged_dims={1}, rhs_group_dims={1}
-}
-)",
+          ENTRY main {
+            lhs = f32[3,64,16] parameter(0)
+            rhs = f32[3,2,16,8] parameter(1)
+            gs = s32[2] constant({32, 32})
+            ROOT rd = f32[3,64,8] ragged-dot(lhs, rhs, gs),
+              lhs_contracting_dims={2}, rhs_contracting_dims={2},
+              lhs_batch_dims={0}, rhs_batch_dims={0},
+              lhs_ragged_dims={1}, rhs_group_dims={1}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // More than one non-contracting dimension on the rhs: the emitter
         // builds a single [M, N] output tile.
         {"MultipleRhsNonContractingDims", R"(
-HloModule multi_rhs_non_contracting_dims
+          HloModule multi_rhs_non_contracting_dims
 
-ENTRY main {
-  lhs = f32[64,16] parameter(0)
-  rhs = f32[2,16,4,8] parameter(1)
-  gs = s32[2] constant({32, 32})
-  ROOT rd = f32[64,4,8] ragged-dot(lhs, rhs, gs),
-    lhs_contracting_dims={1}, rhs_contracting_dims={1},
-    lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[64,16] parameter(0)
+            rhs = f32[2,16,4,8] parameter(1)
+            gs = s32[2] constant({32, 32})
+            ROOT rd = f32[64,4,8] ragged-dot(lhs, rhs, gs),
+              lhs_contracting_dims={1}, rhs_contracting_dims={1},
+              lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
         // The same, on the lhs.
         {"MultipleLhsNonContractingDims", R"(
-HloModule multi_lhs_non_contracting_dims
+          HloModule multi_lhs_non_contracting_dims
 
-ENTRY main {
-  lhs = f32[64,4,16] parameter(0)
-  rhs = f32[2,16,8] parameter(1)
-  gs = s32[2] constant({32, 32})
-  ROOT rd = f32[64,4,8] ragged-dot(lhs, rhs, gs),
-    lhs_contracting_dims={2}, rhs_contracting_dims={1},
-    lhs_ragged_dims={0}, rhs_group_dims={0}
-}
-)",
+          ENTRY main {
+            lhs = f32[64,4,16] parameter(0)
+            rhs = f32[2,16,8] parameter(1)
+            gs = s32[2] constant({32, 32})
+            ROOT rd = f32[64,4,8] ragged-dot(lhs, rhs, gs),
+              lhs_contracting_dims={2}, rhs_contracting_dims={1},
+              lhs_ragged_dims={0}, rhs_group_dims={0}
+          }
+        )",
          ErrorSpec{1e-3, 1e-3}},
     }),
     CaseName);
