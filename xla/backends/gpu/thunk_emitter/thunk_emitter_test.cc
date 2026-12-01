@@ -122,6 +122,39 @@ ENTRY main {
 }
 )hlo";
 
+// Compiles `module` to thunks for an H100 topology, using `llvm_compiler` to
+// compile the emitted LLVM modules. The module's debug options are read at the
+// time of the call.
+absl::StatusOr<CompileModuleResults> CompileToThunks(
+    HloModule* module, LlvmIrCompiler llvm_compiler) {
+  ABSL_ASSIGN_OR_RETURN(
+      GpuTopology gpu_topology,
+      GetGpuTopologyForPlatform("nvidia_h100", /*num_partitions=*/1,
+                                /*num_hosts_per_partition=*/1,
+                                /*num_devices_per_host=*/1));
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "compile", 2);
+  CubinCustomKernelCompiler kernel_compiler(
+      std::move(llvm_compiler),
+      gpu_topology.gpu_target_config().device_description,
+      module->config().debug_options(), gpu_topology,
+      llvm::Triple(nvptx::TargetTriple()), nvptx::DataLayout(), &thread_pool);
+
+  llvm::LLVMContext llvm_context;
+  GpuAliasInfo alias_info(gpu_topology.gpu_target_config().device_description);
+  BufferValue::SizeFunction buffer_size_bytes_function =
+      [](const BufferValue& buffer_value) {
+        return ShapeUtil::ByteSizeOf(buffer_value.shape(), /*pointer_size=*/8);
+      };
+  llvm_ir::LLVMCommandLineOptionsReleasableLock llvm_options_lock({});
+  MlirContextPool mlir_context_pool([]() { return CreateMlirContext(); });
+
+  return CompileModuleToThunks(
+      module, &llvm_context, nvptx::TargetTriple(), nvptx::DataLayout(),
+      se::cuda::kCudaPlatformId, gpu_topology, &alias_info,
+      std::move(buffer_size_bytes_function), llvm_options_lock,
+      &kernel_compiler, xla::cpu::TargetMachineOptions{}, &mlir_context_pool);
+}
+
 using CompileModuleToLlvmIrTest = HloHardwareIndependentTestBase;
 
 TEST_F(CompileModuleToLlvmIrTest,
@@ -129,11 +162,6 @@ TEST_F(CompileModuleToLlvmIrTest,
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<VerifiedHloModule> module,
       ParseAndReturnVerifiedModule(kScheduledHloWithConstantAndFusion));
-  ASSERT_OK_AND_ASSIGN(
-      GpuTopology gpu_topology,
-      GetGpuTopologyForPlatform("nvidia_h100", /*num_partitions=*/1,
-                                /*num_hosts_per_partition=*/1,
-                                /*num_devices_per_host=*/1));
 
   absl::Notification constants_compile_started;
   std::atomic<bool> fusion_compile_finished = false;
@@ -152,28 +180,7 @@ TEST_F(CompileModuleToLlvmIrTest,
     return std::vector<uint8_t>{1};
   };
 
-  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "compile", 2);
-  CubinCustomKernelCompiler kernel_compiler(
-      std::move(llvm_compiler),
-      gpu_topology.gpu_target_config().device_description,
-      module->config().debug_options(), gpu_topology,
-      llvm::Triple(nvptx::TargetTriple()), nvptx::DataLayout(), &thread_pool);
-
-  llvm::LLVMContext llvm_context;
-  GpuAliasInfo alias_info(gpu_topology.gpu_target_config().device_description);
-  BufferValue::SizeFunction buffer_size_bytes_function =
-      [](const BufferValue& buffer_value) {
-        return ShapeUtil::ByteSizeOf(buffer_value.shape(), /*pointer_size=*/8);
-      };
-  llvm_ir::LLVMCommandLineOptionsReleasableLock llvm_options_lock({});
-  MlirContextPool mlir_context_pool([]() { return CreateMlirContext(); });
-
-  EXPECT_THAT(CompileModuleToThunks(
-                  module.get(), &llvm_context, nvptx::TargetTriple(),
-                  nvptx::DataLayout(), se::cuda::kCudaPlatformId, gpu_topology,
-                  &alias_info, std::move(buffer_size_bytes_function),
-                  llvm_options_lock, &kernel_compiler,
-                  xla::cpu::TargetMachineOptions{}, &mlir_context_pool),
+  EXPECT_THAT(CompileToThunks(module.get(), std::move(llvm_compiler)),
               StatusIs(absl::StatusCode::kInternal,
                        HasSubstr("Failed to compile constants module")));
   EXPECT_TRUE(fusion_compile_finished.load(std::memory_order_seq_cst));
@@ -184,11 +191,6 @@ TEST_F(CompileModuleToLlvmIrTest,
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<VerifiedHloModule> module,
       ParseAndReturnVerifiedModule(kScheduledHloWithConstantAndFusion));
-  ASSERT_OK_AND_ASSIGN(
-      GpuTopology gpu_topology,
-      GetGpuTopologyForPlatform("nvidia_h100", /*num_partitions=*/1,
-                                /*num_hosts_per_partition=*/1,
-                                /*num_devices_per_host=*/1));
 
   absl::Notification fusion_compile_started;
   std::atomic<bool> constants_compile_finished = false;
@@ -207,28 +209,7 @@ TEST_F(CompileModuleToLlvmIrTest,
     return absl::InternalError("Failed to compile fusion module");
   };
 
-  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "compile", 2);
-  CubinCustomKernelCompiler kernel_compiler(
-      std::move(llvm_compiler),
-      gpu_topology.gpu_target_config().device_description,
-      module->config().debug_options(), gpu_topology,
-      llvm::Triple(nvptx::TargetTriple()), nvptx::DataLayout(), &thread_pool);
-
-  llvm::LLVMContext llvm_context;
-  GpuAliasInfo alias_info(gpu_topology.gpu_target_config().device_description);
-  BufferValue::SizeFunction buffer_size_bytes_function =
-      [](const BufferValue& buffer_value) {
-        return ShapeUtil::ByteSizeOf(buffer_value.shape(), /*pointer_size=*/8);
-      };
-  llvm_ir::LLVMCommandLineOptionsReleasableLock llvm_options_lock({});
-  MlirContextPool mlir_context_pool([]() { return CreateMlirContext(); });
-
-  EXPECT_THAT(CompileModuleToThunks(
-                  module.get(), &llvm_context, nvptx::TargetTriple(),
-                  nvptx::DataLayout(), se::cuda::kCudaPlatformId, gpu_topology,
-                  &alias_info, std::move(buffer_size_bytes_function),
-                  llvm_options_lock, &kernel_compiler,
-                  xla::cpu::TargetMachineOptions{}, &mlir_context_pool),
+  EXPECT_THAT(CompileToThunks(module.get(), std::move(llvm_compiler)),
               StatusIs(absl::StatusCode::kInternal,
                        HasSubstr("Failed to compile fusion module")));
   EXPECT_TRUE(constants_compile_finished.load(std::memory_order_seq_cst));
@@ -261,75 +242,38 @@ class CommandBufferSchedulingModeTest : public HloHardwareIndependentTestBase {
     module->mutable_config().set_debug_options(debug_options);
 
     ABSL_ASSIGN_OR_RETURN(
-        GpuTopology gpu_topology,
-        GetGpuTopologyForPlatform("nvidia_h100", /*num_partitions=*/1,
-                                  /*num_hosts_per_partition=*/1,
-                                  /*num_devices_per_host=*/1));
-    auto llvm_compiler =
-        [](llvm::Module& llvm_module,
-           absl::optional_ref<const GpuKernelSpec> spec,
-           absl::string_view kernel_fingerprint,
-           const se::DeviceDescription& descr,
-           const DebugOptions& opts) -> absl::StatusOr<std::vector<uint8_t>> {
-      return std::vector<uint8_t>{1};
-    };
-    tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "compile", 2);
-    CubinCustomKernelCompiler kernel_compiler(
-        std::move(llvm_compiler),
-        gpu_topology.gpu_target_config().device_description,
-        module->config().debug_options(), gpu_topology,
-        llvm::Triple(nvptx::TargetTriple()), nvptx::DataLayout(), &thread_pool);
-
-    llvm::LLVMContext llvm_context;
-    GpuAliasInfo alias_info(
-        gpu_topology.gpu_target_config().device_description);
-    BufferValue::SizeFunction buffer_size_bytes_function =
-        [](const BufferValue& buffer_value) {
-          return ShapeUtil::ByteSizeOf(buffer_value.shape(),
-                                       /*pointer_size=*/8);
-        };
-    llvm_ir::LLVMCommandLineOptionsReleasableLock llvm_options_lock({});
-    MlirContextPool mlir_context_pool([]() { return CreateMlirContext(); });
-
-    ABSL_ASSIGN_OR_RETURN(
         CompileModuleResults results,
-        CompileModuleToThunks(
-            module.get(), &llvm_context, nvptx::TargetTriple(),
-            nvptx::DataLayout(), se::cuda::kCudaPlatformId, gpu_topology,
-            &alias_info, std::move(buffer_size_bytes_function),
-            llvm_options_lock, &kernel_compiler,
-            xla::cpu::TargetMachineOptions{}, &mlir_context_pool));
-    CompileStats stats;
-    stats.temp_size = results.buffer_assignment->temp_allocation_total_size();
-    stats.num_thunks_with_region_id = 0;
+        CompileToThunks(
+            module.get(),
+            [](llvm::Module& llvm_module,
+               absl::optional_ref<const GpuKernelSpec> spec,
+               absl::string_view kernel_fingerprint,
+               const se::DeviceDescription& descr, const DebugOptions& opts)
+                -> absl::StatusOr<std::vector<uint8_t>> {
+              return std::vector<uint8_t>{1};
+            }));
+    int64_t num_thunks_with_region_id = 0;
     for (const std::unique_ptr<Thunk>& thunk : results.executable->thunks()) {
       if (thunk->concurrent_region_id().has_value()) {
-        ++stats.num_thunks_with_region_id;
+        ++num_thunks_with_region_id;
       }
     }
-    return stats;
-  }
-
-  absl::StatusOr<int64_t> CompileAndGetTempSize(
-      DebugOptions::CommandBufferSchedulingMode scheduling_mode,
-      absl::Span<const DebugOptions::CommandBufferCmdType> command_types) {
-    ABSL_ASSIGN_OR_RETURN(CompileStats stats,
-                          Compile(scheduling_mode, command_types));
-    return stats.temp_size;
+    return CompileStats{results.buffer_assignment->temp_allocation_total_size(),
+                        num_thunks_with_region_id};
   }
 };
 
 TEST_F(CommandBufferSchedulingModeTest,
        SchedulingModeIsIgnoredWhenCommandBuffersAreDisabled) {
+  ASSERT_OK_AND_ASSIGN(CompileStats sequential,
+                       Compile(DebugOptions::LHS, /*command_types=*/{}));
+  ASSERT_OK_AND_ASSIGN(CompileStats concurrent,
+                       Compile(DebugOptions::CONCURRENT, /*command_types=*/{}));
   ASSERT_OK_AND_ASSIGN(
-      int64_t sequential_size,
-      CompileAndGetTempSize(DebugOptions::LHS, /*command_types=*/{}));
-  EXPECT_THAT(CompileAndGetTempSize(DebugOptions::CONCURRENT,
-                                    /*command_types=*/{}),
-              IsOkAndHolds(sequential_size));
-  EXPECT_THAT(CompileAndGetTempSize(DebugOptions::CONCURRENT_REGIONS,
-                                    /*command_types=*/{}),
-              IsOkAndHolds(sequential_size));
+      CompileStats concurrent_regions,
+      Compile(DebugOptions::CONCURRENT_REGIONS, /*command_types=*/{}));
+  EXPECT_EQ(concurrent.temp_size, sequential.temp_size);
+  EXPECT_EQ(concurrent_regions.temp_size, sequential.temp_size);
 }
 
 TEST_F(CommandBufferSchedulingModeTest,
@@ -350,13 +294,12 @@ TEST_F(CommandBufferSchedulingModeTest,
 
 TEST_F(CommandBufferSchedulingModeTest,
        ConcurrentSchedulingModeIsHonoredWhenCommandBuffersAreEnabled) {
+  ASSERT_OK_AND_ASSIGN(CompileStats sequential,
+                       Compile(DebugOptions::LHS, {DebugOptions::FUSION}));
   ASSERT_OK_AND_ASSIGN(
-      int64_t sequential_size,
-      CompileAndGetTempSize(DebugOptions::LHS, {DebugOptions::FUSION}));
-  ASSERT_OK_AND_ASSIGN(
-      int64_t concurrent_size,
-      CompileAndGetTempSize(DebugOptions::CONCURRENT, {DebugOptions::FUSION}));
-  EXPECT_GT(concurrent_size, sequential_size);
+      CompileStats concurrent,
+      Compile(DebugOptions::CONCURRENT, {DebugOptions::FUSION}));
+  EXPECT_GT(concurrent.temp_size, sequential.temp_size);
 }
 
 }  // namespace
