@@ -89,14 +89,14 @@ STREAM_EXECUTOR_SYCL_FFT_TRAITS(std::complex<float>, std::complex<float>,
                                 SINGLE, COMPLEX, kFromPlan);
 STREAM_EXECUTOR_SYCL_FFT_TRAITS(std::complex<double>, std::complex<double>,
                                 DOUBLE, COMPLEX, kFromPlan);
-STREAM_EXECUTOR_SYCL_FFT_TRAITS(float, std::complex<float>,
-                                SINGLE, REAL, kForward);
-STREAM_EXECUTOR_SYCL_FFT_TRAITS(double, std::complex<double>,
-                                DOUBLE, REAL, kForward);
-STREAM_EXECUTOR_SYCL_FFT_TRAITS(std::complex<float>, float,
-                                SINGLE, REAL, kBackward);
-STREAM_EXECUTOR_SYCL_FFT_TRAITS(std::complex<double>, double,
-                                DOUBLE, REAL, kBackward);
+STREAM_EXECUTOR_SYCL_FFT_TRAITS(float, std::complex<float>, SINGLE, REAL,
+                                kForward);
+STREAM_EXECUTOR_SYCL_FFT_TRAITS(double, std::complex<double>, DOUBLE, REAL,
+                                kForward);
+STREAM_EXECUTOR_SYCL_FFT_TRAITS(std::complex<float>, float, SINGLE, REAL,
+                                kBackward);
+STREAM_EXECUTOR_SYCL_FFT_TRAITS(std::complex<double>, double, DOUBLE, REAL,
+                                kBackward);
 
 #undef STREAM_EXECUTOR_SYCL_FFT_TRAITS
 
@@ -536,10 +536,10 @@ std::unique_ptr<fft::Plan> SyclFft::CreateBatchedPlanWithScratchAllocator(
   // oneMKL manages the work area of a descriptor itself, so the allocator is
   // only used for the input copy of a complex -> real transform.
   fft_plan->set_scratch_allocator(scratch_allocator);
-  absl::Status status = fft_plan->Initialize(
-      stream, rank, elem_count, input_embed, input_stride, input_distance,
-      output_embed, output_stride, output_distance, type, in_place_fft,
-      batch_count);
+  absl::Status status =
+      fft_plan->Initialize(stream, rank, elem_count, input_embed, input_stride,
+                           input_distance, output_embed, output_stride,
+                           output_distance, type, in_place_fft, batch_count);
   if (!status.ok()) {
     LOG(ERROR) << "Failed to initialize batched oneMKL DFT plan: "
                << status.message() << ". Initialize params: rank: " << rank
