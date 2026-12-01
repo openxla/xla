@@ -979,6 +979,50 @@ TEST_F(TpuOpsVerificationTest, UnpackSubelementsInvalidIndex) {
           _, HasSubstr("Index must be between 0 and the packing factor (2)")));
 }
 
+TEST_F(TpuOpsVerificationTest, UnpackSubelementsContiguousPairing) {
+  Float8E4M3FNType f8_ty = Float8E4M3FNType::get(builder().getContext());
+  VectorType v32f8_ty = VectorType::get({32}, f8_ty);
+  VectorType v16i16_ty = VectorType::get({16}, builder().getI16Type());
+  VectorType v16bf16_ty = VectorType::get({16}, builder().getBF16Type());
+  VectorType v8i32_ty = VectorType::get({8}, i32());
+  Value src_i8 = ConstantI8Vector({32}, {0});
+  Value src_f8 = Create<arith::ConstantOp>(
+      v32f8_ty,
+      DenseElementsAttr::get(v32f8_ty, builder().getFloatAttr(f8_ty, 0.0)));
+  Value src_i16 = Create<arith::ConstantOp>(
+      v16i16_ty, DenseElementsAttr::get(v16i16_ty, static_cast<int16_t>(0)));
+
+  auto verify_contiguous = [&](VectorType result_ty, Value src,
+                               PackFormat format, bool integer_extended) {
+    return VerifyOp(
+        Create<UnpackSubelementsOp>(result_ty, src, 0, format, integer_extended,
+                                    false, SubelementPairing::kContiguous));
+  };
+
+  EXPECT_THAT(
+      verify_contiguous(v16i16_ty, src_i8, PackFormat::kInterleaved, true),
+      absl_testing::IsOk());
+  EXPECT_THAT(
+      verify_contiguous(v16bf16_ty, src_f8, PackFormat::kInterleaved, true),
+      absl_testing::IsOk());
+  EXPECT_THAT(
+      verify_contiguous(v16i16_ty, src_i8, PackFormat::kCompressed, true),
+      StatusIs(_,
+               HasSubstr("contiguous subelement_pairing is only supported")));
+  EXPECT_THAT(
+      verify_contiguous(v8i32_ty, src_i8, PackFormat::kInterleaved, true),
+      StatusIs(_,
+               HasSubstr("contiguous subelement_pairing is only supported")));
+  EXPECT_THAT(
+      verify_contiguous(v8i32_ty, src_i16, PackFormat::kInterleaved, true),
+      StatusIs(_,
+               HasSubstr("contiguous subelement_pairing is only supported")));
+  EXPECT_THAT(
+      verify_contiguous(v16i16_ty, src_i8, PackFormat::kInterleaved, false),
+      StatusIs(_,
+               HasSubstr("contiguous subelement_pairing is only supported")));
+}
+
 TEST_F(TpuOpsVerificationTest, VectorLoadIdxVerificationWorks) {
   Value memref = AllocaI32({8}, MemorySpace::kVmem);
   Value indices = ConstantI32Vector(/*shape=*/{8},
