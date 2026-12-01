@@ -143,6 +143,8 @@ IntrinsicFunctionLib::IntrinsicFunctionLib(const IntrinsicOptions& options)
   intrinsic_functions_.push_back(
       std::make_unique<IntrinsicAdapter<intrinsics::Exp>>());
   intrinsic_functions_.push_back(
+      std::make_unique<IntrinsicAdapter<intrinsics::Exp2>>());
+  intrinsic_functions_.push_back(
       std::make_unique<IntrinsicAdapter<intrinsics::Expm1>>());
   intrinsic_functions_.push_back(
       std::make_unique<IntrinsicAdapter<intrinsics::FpTrunc>>());
@@ -238,7 +240,7 @@ std::vector<llvm::VecDesc> IntrinsicFunctionLib::Vectorizations() {
             math_func->GenerateVectorizedFunctionName(target_types));
         absl::string_view vec_name = intrinsic::StringInterner::Get().Intern(
             math_func->GenerateVectorizedFunctionName(vector_types));
-        CHECK(targets_.find(vec_name) == targets_.end())
+        CHECK(!targets_.contains(vec_name))
             << "Duplicate implementations for " << vec_name;
         targets_[vec_name] = math_func->FunctionName();
         if (target_name == vec_name) {

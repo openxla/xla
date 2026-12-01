@@ -24,6 +24,7 @@ limitations under the License.
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -728,9 +729,68 @@ absl::Status CommonPjRtClient::Linearize(
     absl::Span<uint8_t> dest, const void* data,
     absl::Span<const int64_t> byte_strides, const Shape& device_shape,
     absl::Span<const uint32_t> dynamic_sizes, PjRtMemorySpace* memory_space) {
-  if (tiled_linearizer_options_.has_value() && IsTpuId(platform_id()) &&
+  PjRtDynamicShapeKind layout_kind =
+      memory_space != nullptr ? GetDynamicShapeKind(memory_space->kind_id())
+                              : GetPjRtDynamicShapeKind(device_shape);
+  auto requirements =
+      PjRtShapeAndMetadataTransferRequirements::Get(device_shape, layout_kind);
+
+  const bool use_tiled_linearizer =
+      tiled_linearizer_options_.has_value() && IsTpuId(platform_id()) &&
       (memory_space == nullptr ||
-       memory_space->kind_id() != UnpinnedHostMemorySpace::kKindId)) {
+       memory_space->kind_id() != UnpinnedHostMemorySpace::kKindId);
+
+  absl::Span<const int64_t> dims = device_shape.dimensions();
+  // TiledLinearizer treats an empty `dynamic_sizes` with no `memory_space`
+  // (e.g. `ToDeviceLayout`) as array-only linearization without prefix bytes.
+  const bool expect_metadata =
+      requirements.metadata_size > 0 &&
+      !(use_tiled_linearizer && memory_space == nullptr &&
+        dynamic_sizes.empty());
+
+  if (expect_metadata) {
+    if (dynamic_sizes.size() != dims.size()) {
+      return absl::InvalidArgumentError(
+          absl::StrFormat("dynamic_sizes size (%d) must match device_shape "
+                          "dimensions size (%d) "
+                          "when metadata is required",
+                          dynamic_sizes.size(), dims.size()));
+    }
+    if (static_cast<size_t>(requirements.metadata_size) <
+        dynamic_sizes.size() * sizeof(int32_t)) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Metadata size (%d) is too small for %d dynamic dimension sizes",
+          requirements.metadata_size, dynamic_sizes.size()));
+    }
+    for (int i = 0; i < dims.size(); ++i) {
+      if (!device_shape.is_dynamic_dimension(i)) {
+        if (dynamic_sizes[i] != dims[i]) {
+          return absl::InvalidArgumentError(absl::StrFormat(
+              "Dynamic size %u of static dimension %d does not match its "
+              "dimension size %d",
+              dynamic_sizes[i], i, dims[i]));
+        }
+      } else if (dynamic_sizes[i] > dims[i]) {
+        // A size above the bound would make the transpose below write out of
+        // bounds of the array region.
+        return absl::InvalidArgumentError(
+            absl::StrFormat("Dynamic size %u of dimension %d exceeds its "
+                            "bound %d",
+                            dynamic_sizes[i], i, dims[i]));
+      }
+      if (dynamic_sizes[i] >
+          static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+        return absl::InvalidArgumentError(
+            absl::StrFormat("Dynamic size %u of dimension %d exceeds INT32_MAX",
+                            dynamic_sizes[i], i));
+      }
+    }
+  } else if (!dynamic_sizes.empty()) {
+    return absl::InvalidArgumentError(
+        "dynamic_sizes must be empty when metadata is not required");
+  }
+
+  if (use_tiled_linearizer) {
     tsl::profiler::TraceMe traceme("XlaLinearize");
     Shape host_shape = ShapeUtil::MakeShape(device_shape.element_type(),
                                             device_shape.dimensions());
@@ -749,12 +809,6 @@ absl::Status CommonPjRtClient::Linearize(
     return absl::OkStatus();
   }
 
-  PjRtDynamicShapeKind layout_kind =
-      memory_space != nullptr ? GetDynamicShapeKind(memory_space->kind_id())
-                              : GetPjRtDynamicShapeKind(device_shape);
-  auto requirements =
-      PjRtShapeAndMetadataTransferRequirements::Get(device_shape, layout_kind);
-
   if (dest.size() < requirements.size) {
     return absl::InvalidArgumentError(
         absl::StrFormat("Destination buffer size (%d) is too small for "
@@ -763,16 +817,7 @@ absl::Status CommonPjRtClient::Linearize(
   }
 
   absl::InlinedVector<int64_t, 4> converted_dynamic_sizes;
-  absl::Span<const int64_t> dims = device_shape.dimensions();
-
   if (requirements.metadata_size > 0) {
-    if (dynamic_sizes.size() != dims.size()) {
-      return absl::InvalidArgumentError(
-          absl::StrFormat("dynamic_sizes size (%d) must match device_shape "
-                          "dimensions size (%d) "
-                          "when metadata is required",
-                          dynamic_sizes.size(), dims.size()));
-    }
     converted_dynamic_sizes.assign(dynamic_sizes.begin(), dynamic_sizes.end());
     dims = converted_dynamic_sizes;
 
@@ -781,11 +826,6 @@ absl::Status CommonPjRtClient::Linearize(
       int32_t dynamic_size = static_cast<int32_t>(dynamic_sizes[i]);
       std::memcpy(metadata_dest + i * sizeof(int32_t), &dynamic_size,
                   sizeof(dynamic_size));
-    }
-  } else {
-    if (!dynamic_sizes.empty()) {
-      return absl::InvalidArgumentError(
-          "dynamic_sizes must be empty when metadata is not required");
     }
   }
 
@@ -1907,7 +1947,7 @@ absl::StatusOr<
 CommonPjRtClient::CreateAliasBuffer(const Shape& shape,
                                     PjRtMemorySpace* memory_space) {
   PjRtRawBufferRef raw_buffer;
-  PjRtFulfillAliasRawBufferCallback buffer_promise;
+  PjRtFulfillAliasRawBufferCallbackRef buffer_promise;
 
   auto shared_shape = std::make_shared<const Shape>(shape);
   ABSL_ASSIGN_OR_RETURN(int64_t on_device_bytes_count,
@@ -1930,7 +1970,8 @@ CommonPjRtClient::CreateAliasBuffer(const Shape& shape,
        shared_shape](absl::StatusOr<xla::PjRtBuffer*> buffer_or) mutable {
         if (!buffer_or.ok()) {
           definition_event_promise.SetError(buffer_or.status());
-          std::move(buffer_promise)(buffer_or.status()).IgnoreError();
+          PjRtFulfillAliasRawBufferCallbackInterface::FulfillError(
+              std::move(buffer_promise), buffer_or.status());
           return buffer_or.status();
         }
         xla::PjRtBuffer* buffer = buffer_or.value();
@@ -1940,7 +1981,8 @@ CommonPjRtClient::CreateAliasBuffer(const Shape& shape,
               "got %s",
               shared_shape->ToString(), buffer->on_device_shape().ToString()));
           definition_event_promise.SetError(status);
-          std::move(buffer_promise)(status).IgnoreError();
+          PjRtFulfillAliasRawBufferCallbackInterface::FulfillError(
+              std::move(buffer_promise), status);
           return status;
         }
         xla::CommonPjRtBuffer* common_buffer =
@@ -1949,7 +1991,8 @@ CommonPjRtClient::CreateAliasBuffer(const Shape& shape,
           auto status =
               absl::InternalError("Failed to cast to CommonPjRtBuffer");
           definition_event_promise.SetError(status);
-          std::move(buffer_promise)(status).IgnoreError();
+          PjRtFulfillAliasRawBufferCallbackInterface::FulfillError(
+              std::move(buffer_promise), status);
           return status;
         }
         xla::CommonPjRtBuffer::ScopedHold hold =
@@ -1959,10 +2002,12 @@ CommonPjRtClient::CreateAliasBuffer(const Shape& shape,
         if (!device_event_or.ok()) {
           auto status = device_event_or.status();
           definition_event_promise.SetError(status);
-          std::move(buffer_promise)(status).IgnoreError();
+          PjRtFulfillAliasRawBufferCallbackInterface::FulfillError(
+              std::move(buffer_promise), status);
           return status;
         }
-        auto status = std::move(buffer_promise)(hold.buffer()->raw_buffer());
+        auto status = PjRtFulfillAliasRawBufferCallbackInterface::FulfillBuffer(
+            std::move(buffer_promise), hold.buffer()->raw_buffer());
         if (!status.ok()) {
           definition_event_promise.SetError(status);
           return status;
@@ -2153,18 +2198,21 @@ absl::StatusOr<std::unique_ptr<PjRtBuffer>>
 CommonPjRtClient::CreateViewOfDeviceBuffer(
     void* device_ptr, const Shape& shape, PjRtMemorySpace* memory_space,
     std::function<void()> on_delete_callback,
-    std::optional<std::intptr_t> stream) {
+    std::optional<std::intptr_t> stream, bool is_mutable) {
   ABSL_ASSIGN_OR_RETURN(
       Shape device_shape,
       MakeDefaultShapeForMemorySpace(
           memory_space, shape, shape.has_layout() ? &shape.layout() : nullptr));
   ABSL_ASSIGN_OR_RETURN(int64_t on_device_bytes_count,
                         GetOnDeviceBytesCount(memory_space, device_shape));
+  absl::AnyInvocable<void() &&> delete_callback = nullptr;
+  if (on_delete_callback != nullptr) {
+    delete_callback = std::move(on_delete_callback);
+  }
   ABSL_ASSIGN_OR_RETURN(
       auto raw_buffer,
-      ImportForeignMemory(device_ptr, std::move(on_delete_callback),
-                          on_device_bytes_count, memory_space,
-                          /*is_mutable=*/false));
+      ImportForeignMemory(device_ptr, std::move(delete_callback),
+                          on_device_bytes_count, memory_space, is_mutable));
 
   absl::InlinedVector<PjRtDeviceEventRef, 2> definition_events;
   if (stream.has_value()) {
@@ -4792,10 +4840,11 @@ static absl::Status CommonCopyToMemorySpace(
             dst_raw_buffer->GetOnDeviceSizeInBytes(), on_device_bytes_count);
       }
     } else {
-      ABSL_ASSIGN_OR_RETURN(dst_raw_buffer,
-                            dst_client->AllocateRawBuffer(
-                                dst_memory_space, on_device_bytes_count,
-                                /*retry_on_oom=*/true, allocation_event));
+      ABSL_ASSIGN_OR_RETURN(
+          dst_raw_buffer,
+          dst_client->AllocateRawBuffer(dst_memory_space, on_device_bytes_count,
+                                        /*retry_on_oom=*/true,
+                                        PjRtDeviceEventRef(allocation_event)));
     }
     ABSL_ASSIGN_OR_RETURN(
         dst_buffer,

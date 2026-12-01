@@ -159,11 +159,6 @@ class HloInstructionIteratorBase {
     return a.current_ == b.current_;
   }
 
-  friend bool operator!=(const HloInstructionIteratorBase& a,
-                         const HloInstructionIteratorBase& b) {
-    return !(a == b);
-  }
-
  private:
   UnderlyingList* list_;
   int current_;
@@ -197,14 +192,8 @@ class HloInstructionUnwrappingIteratorBase {
   }
 
   friend bool operator==(const HloInstructionUnwrappingIteratorBase& a,
-                         const HloInstructionUnwrappingIteratorBase& b) {
-    return a.iter_ == b.iter_;
-  }
-
-  friend bool operator!=(const HloInstructionUnwrappingIteratorBase& a,
-                         const HloInstructionUnwrappingIteratorBase& b) {
-    return !(a == b);
-  }
+                         const HloInstructionUnwrappingIteratorBase& b) =
+      default;
 
  private:
   WrappedIter iter_;
@@ -2084,10 +2073,6 @@ class HloInstruction {
 
   const StatisticsViz& statistics_viz() const { return rare()->statistics_viz; }
 
-  template <typename T>
-  using EnableIfProto = typename std::enable_if_t<
-      std::is_base_of<tsl::protobuf::Message, T>::value>;
-
   // Returns the backend-specific configuration for how a backend should compile
   // this HLO. The meaning of the field is backend specific. Not for use before
   // or during general HLO optimization, since HLO optimizations do not preserve
@@ -2096,7 +2081,8 @@ class HloInstruction {
   // general HLO optimization needs to interpret it.
   //
   // ConfigProto should be a protobuf Message type.
-  template <typename ConfigProto, EnableIfProto<ConfigProto>* = nullptr>
+  template <typename ConfigProto>
+    requires IsProtoMessage<ConfigProto>
   absl::StatusOr<ConfigProto> backend_config() const {
     ConfigProto proto;
     ABSL_RETURN_IF_ERROR(backend_config_->GetProto(&proto));
@@ -2107,7 +2093,8 @@ class HloInstruction {
   // function receives a mutable pointer to a proto of type `ConfigProto`.
   //
   // If the proto is not already parsed, it will return an error.
-  template <typename ConfigProto, EnableIfProto<ConfigProto>* = nullptr>
+  template <typename ConfigProto>
+    requires IsProtoMessage<ConfigProto>
   absl::Status MutateBackendConfig(
       const std::function<absl::Status(ConfigProto*)>& fn) {
     if (backend_config_.use_count() > 1) {

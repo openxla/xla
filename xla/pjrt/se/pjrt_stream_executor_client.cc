@@ -384,8 +384,8 @@ void StallStreamOnError(LocalDeviceState* local_device, se::Stream* stream) {
 
 absl::StatusOr<PjRtRawBufferRef> PjRtStreamExecutorRawClient::AllocateRawBuffer(
     PJRT_Memory* memory_space, size_t on_device_bytes_count, bool retry_on_oom,
-    tsl::AsyncValueRef<bool> allocate_after) {
-  CHECK(allocate_after == nullptr)
+    PjRtDeviceEventRef allocate_after) {
+  CHECK(!allocate_after)
       << "allocate_after is not supported for PjRtStreamExecutorClient.";
   if (memory_space->memory_kind_id == UnpinnedHostMemorySpace::kKindId) {
     return xla::CpuRawBuffer::Allocate(memory_space, on_device_bytes_count,
@@ -455,8 +455,8 @@ PjRtStreamExecutorRawClient::AllocateRawBufferForExecute(
       this, memory_space, local_device, std::move(mem), on_device_bytes_count);
 }
 
-absl::StatusOr<std::pair<PjRtRawBufferRef,
-                         CommonPjRtClient::PjRtFulfillAliasRawBufferCallback>>
+absl::StatusOr<
+    std::pair<PjRtRawBufferRef, PjRtFulfillAliasRawBufferCallbackRef>>
 PjRtStreamExecutorRawClient::CreateRawBufferChannel(
     PJRT_Memory* memory_space, size_t on_device_bytes_count) {
   auto buffer_promise = tsl::MakeIndirectAsyncValue();
@@ -493,7 +493,9 @@ PjRtStreamExecutorRawClient::CreateRawBufferChannel(
     return absl::OkStatus();
   };
 
-  return std::make_pair(std::move(raw_buffer), std::move(buffer_promise_cb));
+  return std::make_pair(
+      std::move(raw_buffer),
+      MakeFulfillAliasRawBufferCallback(std::move(buffer_promise_cb)));
 }
 
 absl::Status PjRtStreamExecutorRawClient::WaitForAllocation(
@@ -632,18 +634,19 @@ absl::Status PjRtStreamExecutorRawClient::DmaUnmap(void* data) {
 absl::StatusOr<PjRtRawBufferRef>
 PjRtStreamExecutorRawClient::ImportForeignMemory(
     PJRT_Memory* memory_space, void* device_ptr, size_t size,
-    absl::AnyInvocable<void() &&> on_delete_callback, bool is_mutable) {
+    PjRtOnceCallbackRef on_delete_callback, bool is_mutable) {
   if (memory_space->memory_kind_id == UnpinnedHostMemorySpace::kKindId) {
     return CpuRawBuffer::ImportForeignMemory(
-        device_ptr, std::move(on_delete_callback), size, memory_space,
-        is_mutable, async_work_runner());
+        device_ptr, ToAnyInvocable(std::move(on_delete_callback)), size,
+        memory_space, is_mutable, async_work_runner());
   }
   ABSL_ASSIGN_OR_RETURN(
       LocalDeviceState * local_device,
       GetLocalDeviceState(LocalDeviceId(memory_space->local_device_id)));
 
   auto buffer = RawSEDeviceMemory::CreateForeign(
-      se::DeviceAddressBase(device_ptr, size), std::move(on_delete_callback));
+      se::DeviceAddressBase(device_ptr, size),
+      ToAnyInvocable(std::move(on_delete_callback)));
 
   return tsl::MakeRef<PjRtStreamExecutorRawBuffer>(
       this, memory_space, local_device, std::move(buffer), size);
@@ -703,8 +706,9 @@ PjRtStreamExecutorExecutableLoadState::LoadRawExecutable(
         std::make_shared<DeviceAssignment>(std::move(default_da));
   }
   return std::make_unique<PjRtStreamExecutorRawLoadedExecutable>(
-      replica, partition, run_id, local_device_id, std::move(device_assignment),
-      std::move(local_exec), std::move(se_executable), raw_client());
+      replica, partition, host_callback_idx, run_id, local_device_id,
+      std::move(device_assignment), std::move(local_exec),
+      std::move(se_executable), raw_client());
 }
 
 absl::Status PjRtStreamExecutorRawClient::TransferToInfeed(
@@ -826,23 +830,25 @@ using tsl::MakeConstructedAsyncValueRef;
 // The returned function is not thread-safe: it is only called from the thread
 // that launches the executable.
 static SendDeviceMemoryFunction ConvertSendCallbacksToSendFunction(
-    int replica, absl::Span<const std::vector<SendCallback>> send_callbacks,
+    size_t host_callback_idx,
+    absl::Span<const std::vector<SendCallback>> send_callbacks,
     AsyncWorkRunner* async_work_runner,
     std::vector<AsyncValueRef<std::unique_ptr<se::Event>>>* send_events) {
-  // Check if we have callbacks registered for the given replica.
-  if (replica >= send_callbacks.size()) {
-    return [replica](int64_t channel_id, se::Stream*, const Shape&,
-                     const se::DeviceAddressBase&,
-                     const absl::flat_hash_map<std::string, std::string>&) {
+  // Check if we have callbacks registered for the given device.
+  if (host_callback_idx >= send_callbacks.size()) {
+    return [host_callback_idx](
+               int64_t channel_id, se::Stream*, const Shape&,
+               const se::DeviceAddressBase&,
+               const absl::flat_hash_map<std::string, std::string>&) {
       return Internal(
           "Don't send a buffer to the channel_id=%d, there was no send "
-          "callbacks registered for the replica=%d",
-          channel_id, replica);
+          "callbacks registered for the device at index %d",
+          channel_id, host_callback_idx);
     };
   }
 
-  // SendCallbacks registered for a device ordinal. Can be empty.
-  absl::Span<const SendCallback> callbacks = send_callbacks[replica];
+  // SendCallbacks registered for the device. Can be empty.
+  absl::Span<const SendCallback> callbacks = send_callbacks[host_callback_idx];
 
   static constexpr size_t kMinPruneThreshold = 16;
   return [callbacks, async_work_runner, send_events,
@@ -873,14 +879,10 @@ static SendDeviceMemoryFunction ConvertSendCallbacksToSendFunction(
     // Drop completed sends, so `send_events` does not grow in loops. Pruning
     // only after the list has doubled keeps this amortized O(1).
     if (send_events->size() >= prune_threshold) {
-      // Use erase-remove idiom for C++ 17 compatibility.
-      send_events->erase(
-          std::remove_if(
-              send_events->begin(), send_events->end(),
-              [](const AsyncValueRef<std::unique_ptr<se::Event>>& e) {
-                return e.IsAvailable();
-              }),
-          send_events->end());
+      std::erase_if(*send_events,
+                    [](const AsyncValueRef<std::unique_ptr<se::Event>>& e) {
+                      return e.IsAvailable();
+                    });
       prune_threshold = std::max(kMinPruneThreshold, 2 * send_events->size());
     }
     send_events->push_back(done_event);
@@ -1021,21 +1023,23 @@ class StreamExecutorCopyToDeviceStream : public CopyToDeviceStream {
 }  // namespace
 
 static RecvDeviceMemoryFunction ConvertRecvCallbacksToRecvFunction(
-    int replica, absl::Span<const std::vector<RecvCallback>> recv_callbacks) {
-  // Check if we have callbacks registered for the given replica.
-  if (replica >= recv_callbacks.size()) {
-    return [replica](int64_t channel_id, se::Stream*, const Shape&,
-                     se::DeviceAddressBase*,
-                     const absl::flat_hash_map<std::string, std::string>&) {
+    size_t host_callback_idx,
+    absl::Span<const std::vector<RecvCallback>> recv_callbacks) {
+  // Check if we have callbacks registered for the given device.
+  if (host_callback_idx >= recv_callbacks.size()) {
+    return [host_callback_idx](
+               int64_t channel_id, se::Stream*, const Shape&,
+               se::DeviceAddressBase*,
+               const absl::flat_hash_map<std::string, std::string>&) {
       return InvalidArgument(
           "Failed to receive a buffer from the channel_id=%d, there was no "
-          "recv callbacks registered for the replica=%d",
-          channel_id, replica);
+          "recv callbacks registered for the device at index %d",
+          channel_id, host_callback_idx);
     };
   }
 
-  // RecvCallbacks registered for a device ordinal. Can be empty.
-  absl::Span<const RecvCallback> callbacks = recv_callbacks[replica];
+  // RecvCallbacks registered for the device. Can be empty.
+  absl::Span<const RecvCallback> callbacks = recv_callbacks[host_callback_idx];
 
   return [callbacks](int64_t channel_id, se::Stream* stream, const Shape& shape,
                      se::DeviceAddressBase* dst,
@@ -1453,6 +1457,7 @@ PjRtStreamExecutorRawLoadedExecutable::Execute(
        parameter_is_tupled_arguments =
            compile_options.parameter_is_tupled_arguments,
        replica = replica_, partition = partition_,
+       host_callback_idx = host_callback_idx_,
        extra_deps = std::move(extra_deps),
        result_definition_event_promises =
            std::move(result_definition_event_promises),
@@ -1463,11 +1468,11 @@ PjRtStreamExecutorRawLoadedExecutable::Execute(
     // adaptor records their completion events directly in `send_events`.
     std::vector<AsyncValueRef<std::unique_ptr<se::Event>>> send_events;
     SendDeviceMemoryFunction send_device_memory =
-        ConvertSendCallbacksToSendFunction(replica, send_callbacks,
+        ConvertSendCallbacksToSendFunction(host_callback_idx, send_callbacks,
                                            raw_client->async_work_runner(),
                                            &send_events);
     RecvDeviceMemoryFunction recv_device_memory =
-        ConvertRecvCallbacksToRecvFunction(replica, recv_callbacks);
+        ConvertRecvCallbacksToRecvFunction(host_callback_idx, recv_callbacks);
 
     ExecutableRunOptions run_options;
     run_options.set_stream(device_state->compute_stream());
@@ -1795,9 +1800,9 @@ void PjRtStreamExecutorRawClient::RecordMemoryStats() {
 }
 
 void PjRtStreamExecutorRawClient::LaunchOnDevice(
-    LocalDeviceId device_id, absl::AnyInvocable<void()> execute_fn) const {
+    LocalDeviceId device_id, PjRtOnceCallbackRef execute_fn) const {
   device_state(device_id)->execute_thread()->Schedule(
-      tsl::WithCurrentContext(std::move(execute_fn)));
+      tsl::WithCurrentContext(ToAnyInvocable(std::move(execute_fn))));
 }
 
 namespace {
@@ -2091,6 +2096,11 @@ PjRtStreamExecutorRawClient::CrossCompile(
       /*return_tuple=*/false, &exec_build_options, chlo_opts));
   xla_computation.mutable_proto()->set_pjrt_id(module_id);
 
+  ABSL_ASSIGN_OR_RETURN(std::vector<MemorySpaceColor> arg_memory_spaces,
+                        GetArgMemoryKinds(module.mlir_module()));
+  ABSL_ASSIGN_OR_RETURN(std::vector<MemorySpaceColor> out_memory_spaces,
+                        GetOutputMemoryKinds(module.mlir_module()));
+
   // If the compile options specify argument layout, then let's
   // fall back to using the options to determine layouts.
   if (options.argument_layouts) {
@@ -2102,10 +2112,6 @@ PjRtStreamExecutorRawClient::CrossCompile(
                         GetArgLayoutModes(module.mlir_module()));
   ABSL_ASSIGN_OR_RETURN(std::vector<LayoutMode> out_layout_modes,
                         GetOutputLayoutModes(module.mlir_module()));
-  ABSL_ASSIGN_OR_RETURN(std::vector<MemorySpaceColor> arg_memory_spaces,
-                        GetArgMemoryKinds(module.mlir_module()));
-  ABSL_ASSIGN_OR_RETURN(std::vector<MemorySpaceColor> out_memory_spaces,
-                        GetOutputMemoryKinds(module.mlir_module()));
 
   // MLIR module no longer required - release any memory if owned.
   module = MaybeOwningMlirModule();

@@ -26,8 +26,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "llvm/IR/BasicBlock.h"
-#include "llvm/IR/GlobalValue.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
@@ -39,9 +38,8 @@ limitations under the License.
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/OwningOpRef.h"
-#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/service/hlo_module_config.h"
-#include "xla/shape.h"
 #include "xla/xla_data.pb.h"
 
 namespace llvm {
@@ -67,19 +65,6 @@ inline std::string DumpToString(const T& entity) {
   ostream << entity;
   return s;
 }
-
-// Constructs a human-friendly name from the given inputs.  The result is
-// suitable for use as an llvm::Value's name.
-//
-// This is equivalent to
-//
-//   - changing the HloInstruction* to its name() (if we called that overload),
-//   - joining all of the nonempty inputs by '.', and then
-//   - removing all '%'s.
-//
-std::string IrName(absl::string_view a);
-std::string IrName(absl::string_view a, absl::string_view b);
-std::string IrName(const HloInstruction* a, absl::string_view b = "");
 
 // Construct a module from the given location with an optional name.
 //
@@ -125,10 +110,6 @@ llvm::Type* PrimitiveTypeToIrType(PrimitiveType element_type,
 PrimitiveType PrimitiveTypeFromIrType(
     llvm::Type* type, bool default_to_signed_for_integers = true);
 
-// Returns the LLVM type which represents the given XLA shape. For example,
-// if "shape" is [5 x [10 x f32]], the function returns [5 x [10 x float]].
-llvm::Type* ShapeToIrType(const Shape& shape, llvm::LLVMContext& context);
-
 // Copies `module` into `context` through a bitcode round trip, naming the copy
 // `module_id`. Types, constants and metadata belong to one context, so linking
 // or JIT compiling modules together requires them to share it, and LLVM has no
@@ -136,65 +117,6 @@ llvm::Type* ShapeToIrType(const Shape& shape, llvm::LLVMContext& context);
 absl::StatusOr<std::unique_ptr<llvm::Module>> CloneModuleToContext(
     const llvm::Module& module, llvm::LLVMContext& context,
     absl::string_view module_id);
-
-// Inserts an allocate of the requested type at the entry point of the
-// function that the builder is currently building. The insert point
-// of the builder is set to the same place after calling this function
-// as before.
-//
-// This can be useful to avoid e.g. executing an alloca every time
-// through a loop.
-llvm::AllocaInst* EmitAllocaAtFunctionEntry(llvm::Type* type,
-                                            absl::string_view name,
-                                            llvm::IRBuilderBase* b,
-                                            int alignment = 0);
-
-// As EmitAllocaAtFunctionEntry, but allocates element_count entries
-// instead of a single element.
-llvm::AllocaInst* EmitAllocaAtFunctionEntryWithCount(llvm::Type* type,
-                                                     llvm::Value* element_count,
-                                                     absl::string_view name,
-                                                     llvm::IRBuilderBase* b,
-                                                     int alignment = 0);
-
-// Creates a basic block with the same context and function as for the
-// builder. Inserts at the end of the function if insert_before is
-// null.
-llvm::BasicBlock* CreateBasicBlock(llvm::BasicBlock* insert_before,
-                                   absl::string_view name,
-                                   llvm::IRBuilderBase* b);
-
-// Struct with data on a conditional branch in a diamond shape created
-// via EmitIfThenElse.
-struct LlvmIfData {
-  // The block that has the conditional branch.
-  llvm::BasicBlock* if_block;
-
-  // The block that is executed if the condition is true.
-  llvm::BasicBlock* true_block;
-
-  // The block that is executed if the condition is false.
-  llvm::BasicBlock* false_block;
-
-  // The block that follows after both the true_block and the
-  // false_block.
-  llvm::BasicBlock* after_block;
-};
-
-// Inserts a diamond-shaped if-then-else construct at the current
-// insertion point of the builder. This involves splitting the current
-// block into two blocks, at the insertion point, and introducing a
-// true-block and a false-block that connect the two split pieces. The
-// true-block is executed if the condition parameter evaluates to true
-// and otherwise the false-block is executed. If `emit_else` is false,
-// it jumps to the after-block rather than the false-block if the
-// condition is false, and the returned `false_block` is null.
-//
-// Currently the insertion point of the builder must be a well-formed
-// block with a terminator. If you need to use this for a
-// non-terminated block, just make the function able to do that too.
-LlvmIfData EmitIfThenElse(llvm::Value* condition, absl::string_view name,
-                          llvm::IRBuilderBase* b, bool emit_else = true);
 
 // Adds alignment metadata to a load instruction using the given alignment.
 // The alignment refers to the result of the load, not the load itself.
@@ -211,27 +133,37 @@ llvm::Instruction* AddRangeMetadata(int32_t lower, int32_t upper,
                                     llvm::Instruction* inst,
                                     llvm::Module* module);
 
-void SetToFirstInsertPoint(llvm::BasicBlock* blk, llvm::IRBuilderBase* builder);
-
-void SetToLastInsertPoint(llvm::BasicBlock* blk, llvm::IRBuilderBase* builder);
-
 // Gets an llvm::FastMathFlags that reflects the settings in the given
 // module config.
 llvm::FastMathFlags GetCpuFastMathFlags(const HloModuleConfig& module_config);
 
+// Function attribute marking bitcode functions (such as CppGen / YNNPACK
+// intrinsics) whose explicit FMA / non-FMA rounding boundaries must not be
+// altered by `SetAllowContractOnFpArithmetic`.
+inline constexpr llvm::StringLiteral kNoFpContractAttr = "xla_no_fp_contract";
+
 // Sets the `contract` fast-math flag on every floating-point add, subtract and
-// multiply in `module`.
+// multiply in `module`, skipping functions carrying `kNoFpContractAttr`.
 //
 // Upstream LLVM is removing `TargetOptions::AllowFPOpFusion` as a global gate
 // on FMA formation, and XLA:CPU depends on that gate for all of its
 // contraction; the per-instruction flag is the replacement.
 //
-// Callers must run this as the last IR mutation before machine-code emission,
-// because middle-end passes read `contract` and change what they do when it is
-// set: InstCombine folds `tan(x) * cos(x)` to `sin(x)` for a contractable fmul
-// (InstCombineMulDivRem.cpp:1116), and Reassociate keeps a contractable
-// fadd/fmul pair together as a leaf instead of linearizing it into the
-// surrounding expression tree (Reassociate.cpp:191).
+// Long term, XLA:CPU emitters and handwritten intrinsics should emit explicit
+// `@llvm.fma` (or opt into `contract` when emitting IR) so that
+// `SetAllowContractOnFpArithmetic` and `kNoFpContractAttr` can be removed; see
+// b/560320144.
+//
+// Callers must run this after the main optimization pipeline (because
+// middle-end passes read `contract` and change what they do when it is set:
+// InstCombine folds `tan(x) * cos(x)` to `sin(x)` for a contractable fmul at
+// InstCombineMulDivRem.cpp:1127, and Reassociate keeps a contractable
+// fadd/fmul pair together as a leaf instead of linearizing it at
+// Reassociate.cpp:191) and before inlining functions tagged with
+// `kNoFpContractAttr`. Post-inline cleanup passes (`InstCombine`, `EarlyCSE`)
+// in `RunInlineAndOptPasses` do see `contract` on caller instructions; this is
+// accepted because `EarlyCSE` intersects flags and inner tagged-callee
+// expressions carry no `contract` flag.
 void SetAllowContractOnFpArithmetic(llvm::Module& module);
 
 // Moves every single-use `fmul contract` to immediately before its
@@ -259,11 +191,6 @@ void SinkContractableFMulToFAddFSub(llvm::Module& module);
 void DumpIrIfEnabled(const HloModule& hlo_module,
                      const llvm::Module& llvm_module, bool optimized,
                      absl::string_view filename_suffix = "");
-
-llvm::Function* CreateCpuFunction(llvm::FunctionType* function_type,
-                                  llvm::GlobalValue::LinkageTypes linkage,
-                                  const HloModuleConfig& module_config,
-                                  absl::string_view name, llvm::Module* module);
 
 absl::StatusOr<llvm::Value*> EmitReducePrecisionIR(
     PrimitiveType src_ty, llvm::Value* x, int64_t dest_exponent_bits,

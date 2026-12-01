@@ -26,6 +26,7 @@ limitations under the License.
 #include "llvm/Support/Casting.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/Operation.h"
@@ -67,6 +68,15 @@ llvm::SmallVector<IoAlias, 4> GetIoAliases(mlir::ArrayAttr io_aliases);
 
 namespace detail {
 
+// Verifies invariants shared by `IfrtPairwiseArrayOpInterface` operations
+// (`!getInputs().empty()` and `getInputs().size() == getOutputs().size()`).
+mlir::LogicalResult VerifyPairwiseArrayOp(mlir::Operation* op);
+
+// Verifies invariants shared by `IfrtCallOpInterface` operations
+// (`arg_attrs`/`res_attrs` arity and `io_aliases`/`donated_input_indices`
+// compatibility; see `IfrtCallOpInterface` in `ifrt_interfaces.td`).
+mlir::LogicalResult VerifyCallOp(mlir::Operation* op);
+
 template <typename OpT>
 IfrtPairwiseArrayOpInterface ClonePairwiseArrayOpWithNewInputsAndOutputs(
     OpT op, mlir::RewriterBase& rewriter, mlir::Location loc,
@@ -93,7 +103,8 @@ namespace ifrt {
 
 namespace impl {
 
-// Verifies `op` used in a FuncOp with `ifrt.function` attr.
+// Verifies that `op` is directly nested in a `FuncOp` with `ifrt.function` or
+// `ifrt.reshard_function` attr.
 LogicalResult verifyNestedInIfrtFunc(Operation* op);
 
 }  // namespace impl
@@ -113,27 +124,31 @@ class IfrtCallLikeTrait {
   template <typename ConcreteType>
   class Impl : public TraitBase<ConcreteType, Impl> {
    public:
-    // Verifies getCallee() is a valid SymbolRefAttr to CalleeOpType.
-    static LogicalResult verifyTrait(Operation* op) {
-      mlir::SymbolTableCollection symbol_table;
-      ConcreteType concrete = llvm::cast<ConcreteType>(op);
-      CalleeOpType callee = concrete.getCalleeOp(symbol_table);
+    // Resolves `callee` as `CalleeOpType` using `symbol_table`, returning
+    // `nullptr` if not found or not of `CalleeOpType`.
+    CalleeOpType getCalleeOp(mlir::SymbolTableCollection& symbol_table) {
+      SymbolRefAttr callee_attr = static_cast<ConcreteType*>(this)->getCallee();
+      return symbol_table.lookupNearestSymbolFrom<CalleeOpType>(
+          this->getOperation(), callee_attr);
+    }
+
+    // Verifies `callee` references a valid `CalleeOpType` without the
+    // `ifrt.function` attribute, returning the resolved callee on success.
+    FailureOr<CalleeOpType> verifyCalleeSymbol(
+        mlir::SymbolTableCollection& symbol_table) {
+      Operation* op = this->getOperation();
+      CalleeOpType callee = this->getCalleeOp(symbol_table);
       if (callee == nullptr) {
-        return op->emitOpError() << "requires '" << concrete.getCallee()
-                                 << "' to reference a valid `"
-                                 << CalleeOpType::getOperationName() << "`";
+        return op->emitOpError()
+               << "requires '" << static_cast<ConcreteType*>(this)->getCallee()
+               << "' to reference a valid `" << CalleeOpType::getOperationName()
+               << "`";
       }
       if (callee->hasAttr(::xla::ifrt::kIfrtFunctionAttrName)) {
         return op->emitOpError() << "requires callee not with attr `"
                                  << ::xla::ifrt::kIfrtFunctionAttrName << "`";
       }
-      return success();
-    }
-
-    CalleeOpType getCalleeOp(mlir::SymbolTableCollection& symbol_table) {
-      SymbolRefAttr callee_attr = static_cast<ConcreteType*>(this)->getCallee();
-      return symbol_table.lookupNearestSymbolFrom<CalleeOpType>(
-          this->getOperation(), callee_attr);
+      return callee;
     }
   };
 };
@@ -222,8 +237,7 @@ bool IsDonatedOperand(mlir::OpOperand& operand);
 // Returns true if `operand` is an array input paired with an output via
 // `io_aliases` (on `IfrtCallOpInterface`, which consumes the input buffer) or
 // aliased without donation via `reuse = true` (`CopyArraysOp`) or
-// `donated = false` (`BitcastArraysOp`, `RemapArraysOp`, `AssembleOp`,
-// `DisassembleOp`).
+// `donated = false` (`RemapArraysOp`, `AssembleOp`, `DisassembleOp`).
 bool IsAliasedOperand(mlir::OpOperand& operand);
 
 // Returns true if `operand` is donated or aliased to its owner IFRT operation.

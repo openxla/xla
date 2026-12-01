@@ -63,7 +63,6 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/hlo_rematerialization_data_structures.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/layout_util.h"
-#include "xla/map_util.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/hlo_buffer.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -905,7 +904,7 @@ MemoryUsageTracker::MemoryUsageTracker(
                                           dataflow_analysis))) {
           buffer->has_indirect_uses = true;
         }
-        buffer->live_out = buffer->live_out || ContainsKey(live_out_set, value);
+        buffer->live_out = buffer->live_out || live_out_set.contains(value);
 
         // Add users of passthrough instruction to Buffer users.
         for (HloRematItemUse& user_item : passthrough_users) {
@@ -921,7 +920,7 @@ MemoryUsageTracker::MemoryUsageTracker(
         }
       } else {
         buffer = &CreateBufferFromValue(value, dataflow_analysis,
-                                        ContainsKey(live_out_set, value));
+                                        live_out_set.contains(value));
         item->buffers_defined.push_back(buffer->id);
         for (HloRematItemUse& user : buffer->users) {
           if (!absl::c_linear_search(user.user->buffers_used, buffer->id)) {
@@ -2424,7 +2423,7 @@ absl::StatusOr<int64_t> RematerializeInstructions(
     // required).
     if (UsesEmpty(best)) {
       VLOG(2) << best->name() << " is now dead";
-      if (ContainsKey(*remat_move_instructions, best)) {
+      if (remat_move_instructions->contains(best)) {
         // Previously, 'best' was a rematerialization which killed the
         // instruction it was a copying of. Now 'remat' is a rematerialization
         // of 'best' and kills 'best'. Stop rematerializing this instruction
@@ -3106,7 +3105,7 @@ HloRematerialization::RematerializeCalledComputationsPeakPriority(
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   bool module_changed_in_this_pass = false;
   for (HloComputation* called_computation : callsite->called_computations()) {
-    if (!ContainsKey(rematerialized_computations_, called_computation) &&
+    if (!rematerialized_computations_.contains(called_computation) &&
         HloInstruction::IsThreadIncluded(called_computation->execution_thread(),
                                          execution_threads)) {
       // Memory limit for the subcomputation is the memory limit less the
@@ -3346,7 +3345,6 @@ HloRematerialization::PeakPrioritySubPass(
   // Update peak memory used by computation.
   computation_peak_memory_[computation] = peak_memory_during_remat;
   RematSubpassResult remat_subpass_result{
-      // NOLINTNEXTLINE (-Wpre-c++20-compat-pedantic)
       .status = RematSubpassStatus::kUnchanged,
       .peak_memory_during_remat = peak_memory_during_remat,
       .peak_memory_instruction = peak_memory_instruction,
@@ -3393,7 +3391,7 @@ absl::StatusOr<bool> HloRematerialization::RematerializeComputationPeakPriority(
           << " with limit " << HumanReadableNumBytes(memory_limit_bytes);
   VLOG(1) << "peak memory usage is "
           << HumanReadableNumBytes(peak_memory_during_remat);
-  CHECK(!ContainsKey(rematerialized_computations_, computation));
+  CHECK(!rematerialized_computations_.contains(computation));
 
   // If the rematerialization makes the source instruction dead, then the
   // rematerialization is added to 'remat_move_instructions' (the
@@ -3502,7 +3500,7 @@ absl::StatusOr<bool> HloRematerialization::RematerializeComputation(
           << " with limit " << HumanReadableNumBytes(memory_limit_bytes);
   VLOG(1) << "peak memory usage is "
           << HumanReadableNumBytes(peak_memory_usage);
-  CHECK(!ContainsKey(rematerialized_computations_, computation));
+  CHECK(!rematerialized_computations_.contains(computation));
 
   ABSL_RETURN_IF_ERROR(ComputeValueOverwriters(computation->parent()));
   HloRematInstructionList instruction_list(schedule->sequence(computation));
@@ -3634,7 +3632,7 @@ absl::StatusOr<bool> HloRematerialization::RematerializeComputation(
       // in the callee computations.
       for (HloComputation* called_computation :
            callsite->called_computations()) {
-        if (!ContainsKey(rematerialized_computations_, called_computation) &&
+        if (!rematerialized_computations_.contains(called_computation) &&
             HloInstruction::IsThreadIncluded(
                 called_computation->execution_thread(), execution_threads)) {
           // Memory limit for the subcomputation is the memory limit less the

@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_CODEGEN_DEVICE_SPEC_H_
 #define XLA_CODEGEN_DEVICE_SPEC_H_
 
+#include <cstdint>
 #include <variant>
 
 #include "xla/stream_executor/device_description.h"
@@ -23,7 +24,16 @@ limitations under the License.
 
 namespace xla {
 
-struct CpuDeviceSpec {};
+struct CpuDeviceSpec {
+  // Maximum bit width (0, 32, 64, or 128) for which the target CPU lowers a
+  // naturally aligned monotonic atomic load and store directly without a
+  // cmpxchg loop or runtime helper call.
+  int64_t max_atomic_store_bit_width = 0;
+  // Maximum bit width (0, 32, 64, or 128) for which the target CPU lowers
+  // naturally aligned atomicrmw and cmpxchg inline without runtime helper calls
+  // (0 for example on AArch64 when outline atomics are enabled without LSE).
+  int64_t max_atomic_rmw_bit_width = 0;
+};
 using DeviceSpecType =
     std::variant<stream_executor::DeviceDescription, CpuDeviceSpec>;
 
@@ -39,6 +49,11 @@ class DeviceSpec {
 
   const DeviceSpecType& type() const { return type_; }
   DeviceSpecType* mutable_type() { return &type_; }
+
+  const CpuDeviceSpec& cpu() const {
+    CHECK(IsCpu());
+    return std::get<CpuDeviceSpec>(type_);
+  }
 
   const stream_executor::DeviceDescription& gpu() const {
     CHECK(IsGpu());

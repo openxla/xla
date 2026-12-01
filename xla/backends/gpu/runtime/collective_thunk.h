@@ -31,6 +31,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/collective_thunk.pb.h"
@@ -42,7 +43,6 @@ limitations under the License.
 #include "xla/layout.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/service/rendezvous.h"
 #include "xla/service/shaped_slice.h"
@@ -83,9 +83,7 @@ struct FirstCallRendezvousKey {
     return H::combine(std::move(h), key.clique_key);
   }
   friend bool operator==(const FirstCallRendezvousKey& a,
-                         const FirstCallRendezvousKey& b) {
-    return a.clique_key == b.clique_key;
-  }
+                         const FirstCallRendezvousKey& b) = default;
 };
 
 //===----------------------------------------------------------------------===//

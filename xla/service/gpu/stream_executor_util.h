@@ -36,7 +36,7 @@ limitations under the License.
 #include "xla/stream_executor/dnn.h"
 #include "xla/stream_executor/event.h"
 #include "xla/stream_executor/kernel.h"
-#include "xla/stream_executor/launch_dim.h"
+#include "xla/stream_executor/kernel_args.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/protobuf/dnn.pb.h"
@@ -106,8 +106,7 @@ absl::StatusOr<std::unique_ptr<se::Kernel>> CreateKernel(
 // Runs loaded kernel on the stream with the provided arguments.
 absl::Status ExecuteKernelOnStream(
     se::Kernel& kernel, absl::Span<const se::KernelArg> args,
-    const LaunchDimensions& dims,
-    const std::optional<se::ClusterDim>& cluster_dim, se::Stream* stream,
+    const LaunchDimensions& dims, se::Stream* stream,
     se::Event* launch_completion_event = nullptr);
 
 // Initializes `buffer` with random data on `stream`.
@@ -126,9 +125,6 @@ se::dnn::ConvolutionKind CudnnConvKindToProto(CudnnConvKind kind);
 // Converts the proto enum `ConvolutionKind`, to the C++ enum `CudnnConvKind`.
 absl::StatusOr<CudnnConvKind> CudnnConvKindFromProto(
     se::dnn::ConvolutionKind kind);
-
-absl::StatusOr<se::dnn::NormKind> GetDNNNormKindFromCudnnNormKind(
-    CudnnNormKind kind);
 
 absl::StatusOr<se::dnn::FMHAMaskKind> GetDNNFmhaMaskKindFromCudnnFmhaMaskKind(
     CudnnfMHAMaskKind kind);

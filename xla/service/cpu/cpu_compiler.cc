@@ -71,6 +71,7 @@ limitations under the License.
 #include "tsl/platform/logging.h"  // IWYU pragma: keep
 #include "tsl/profiler/lib/traceme.h"
 #include "tsl/profiler/lib/traceme_encode.h"
+#include "xla/backends/cpu/alias_info.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/backends/cpu/codegen/builtin_definition_generator.h"
 #include "xla/backends/cpu/codegen/emitters/cpu_fusion_emitter_config.h"
@@ -80,6 +81,7 @@ limitations under the License.
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/backends/cpu/constant_allocation.h"
+#include "xla/backends/cpu/custom_fusion_configs.h"
 #include "xla/backends/cpu/export_hlo.h"
 #include "xla/backends/cpu/runtime/function_library.h"
 #include "xla/backends/cpu/runtime/thunk.h"
@@ -91,7 +93,6 @@ limitations under the License.
 #include "xla/backends/cpu/transforms/small_while_loop_hoisting_pass.h"
 #include "xla/backends/cpu/ynn_support.h"
 #include "xla/comparison_util.h"
-#include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -102,6 +103,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/pass/hlo_pass_fix.h"
+#include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/hlo/transforms/call_inliner.h"
 #include "xla/hlo/transforms/change_op_data_type.h"
@@ -138,7 +140,6 @@ limitations under the License.
 #include "xla/hlo/transforms/expanders/select_and_scatter_expander.h"
 #include "xla/hlo/transforms/expanders/stochastic_convert_decomposer.h"
 #include "xla/hlo/transforms/expanders/triangular_solve_expander.h"
-#include "xla/hlo/transforms/instruction_fusion.h"
 #include "xla/hlo/transforms/layout_assignment.h"
 #include "xla/hlo/transforms/literal_canonicalizer.h"
 #include "xla/hlo/transforms/nullary_function_wrap_inliner.h"
@@ -189,6 +190,7 @@ limitations under the License.
 #include "xla/service/call_graph.h"
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
+#include "xla/service/cpu/backend_config.pb.h"
 #include "xla/service/cpu/conv_canonicalization.h"
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
 #include "xla/service/cpu/cpu_aot_loader.h"
@@ -200,7 +202,9 @@ limitations under the License.
 #include "xla/service/cpu/cpu_options.h"
 #include "xla/service/cpu/dot_op_emitter.h"
 #include "xla/service/cpu/executable.pb.h"
+#include "xla/service/cpu/function_library_loader.h"
 #include "xla/service/cpu/metrics.h"
+#include "xla/service/cpu/orc_function_library_loader.h"
 #include "xla/service/cpu/parallel_task_assignment.h"
 #include "xla/service/cpu/thunk_emitter.h"
 #include "xla/service/cpu_gpu_shape_verifier.h"
@@ -454,6 +458,44 @@ auto LibrarySupportsDot(HloModule* module,
   };
 }
 
+// Rewrites BF16-emulated F32 dot algorithms to standard F32 dots on CPU, where
+// native F32 arithmetic is at least as accurate and supported by all CPU
+// emitters.
+class CpuDotAlgorithmRewriter : public HloModulePass {
+ public:
+  absl::string_view name() const override {
+    return "cpu-dot-algorithm-rewriter";
+  }
+
+ protected:
+  absl::StatusOr<bool> RunImpl(HloModule* module,
+                               const absl::flat_hash_set<absl::string_view>&
+                                   execution_threads) override {
+    bool changed = false;
+    for (HloComputation* computation :
+         module->computations(execution_threads)) {
+      for (HloInstruction* instr : computation->instructions()) {
+        if (instr->opcode() != HloOpcode::kDot) {
+          continue;
+        }
+        auto* dot = Cast<HloDotInstruction>(instr);
+        switch (dot->precision_config().algorithm()) {
+          case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X3:
+          case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X6:
+          case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X9:
+            dot->mutable_precision_config()->set_algorithm(
+                PrecisionConfig::ALG_UNSET);
+            changed = true;
+            break;
+          default:
+            break;
+        }
+      }
+    }
+    return changed;
+  }
+};
+
 }  // namespace
 
 absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
@@ -602,6 +644,7 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
   // xla::cpu::GetDotImplementationStrategy (used by
   // call_library_for_instruction) relies on the canonical form of dots.
   pipeline.AddPass<DotDecomposer>();
+  pipeline.AddPass<CpuDotAlgorithmRewriter>();
   pipeline.AddPass<OperandUpcaster>(upcaster_filter);
 
   // Expand random number generation.
@@ -838,10 +881,7 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
     auto& embedded_pipeline = pipeline.AddPass<HloPassFix<HloPassPipeline>>(
         "embedded_scatter_expansion");
     embedded_pipeline.AddPass<ScatterExpander>(
-        ScatterExpander::kEliminateAllScatters,
-        [](const HloInstruction* instr) {
-          return InstructionFusion::IsEmbeddedComputation(instr->parent());
-        });
+        ScatterExpander::kEliminateEmbeddedScatters);
     embedded_pipeline.AddPass<EmbeddedWhileLoopUnroller>();
   } else {
     pipeline.AddPass<ScatterExpander>(ScatterExpander::kEliminateAllScatters);
@@ -979,7 +1019,7 @@ absl::Status CpuCompiler::RunHloPassesAfterLayoutAssn(
     ABSL_RETURN_IF_ERROR(lib_pipeline.Run(module).status());
   }
 
-  AliasInfo alias_info;
+  CpuAliasInfo alias_info;
   bool use_multi_output_fusion =
       options::UseMultiOutputFusion(module->config());
   pipeline.AddPass<CpuInstructionFusion>(
@@ -1070,7 +1110,24 @@ absl::Status CpuCompiler::RunHloPassesAfterLayoutAssn(
   pipeline.AddPass<ApplyXlaTransforms>(
       HloXlaTransform::PipelineStage::kPreScheduler);
   pipeline.AddPass<HloDCE>();
-  return pipeline.Run(module).status();
+  ABSL_RETURN_IF_ERROR(pipeline.Run(module).status());
+
+  if (use_ynnpack) {
+    for (HloComputation* computation : module->MakeNonfusionComputations()) {
+      for (HloInstruction* instr : computation->instructions()) {
+        if (!instr->IsCustomFusion()) {
+          continue;
+        }
+        absl::StatusOr<BackendConfig> backend_config =
+            instr->backend_config<BackendConfig>();
+        if (backend_config.ok() &&
+            backend_config->fusion_config().kind() == kYnnFusionKind) {
+          MarkConstantYnnFusionOperands(Cast<HloFusionInstruction>(instr));
+        }
+      }
+    }
+  }
+  return absl::OkStatus();
 }
 
 absl::Status CpuCompiler::RunHloPasses(HloModule* module, bool is_aot_compile,
@@ -1728,6 +1785,9 @@ CpuCompiler::CompileAheadOfTime(std::unique_ptr<HloModule> hlo_module,
   }
   const CpuAotCompilationOptions& options =
       static_cast<const CpuAotCompilationOptions&>(aot_options);
+  // Like the JIT path, let callers cross-compile without initializing the LLVM
+  // targets themselves.
+  IrCompiler::InitializeTargets();
   llvm::Triple triple(llvm::Triple::normalize(options.triple()));
   std::string error;
   const llvm::Target* target =
@@ -1914,12 +1974,9 @@ absl::StatusOr<std::unique_ptr<CompiledModule>> CpuCompiler::Export(
   ABSL_ASSIGN_OR_RETURN(auto compiled_symbols,
                         GetCompiledSymbolsFromProto(compiled_symbols_proto));
 
-  ABSL_ASSIGN_OR_RETURN(
-      auto function_library,
-      LoadFunctionLibrary(compiled_symbols, obj_files,
-                          &cpu_executable->module(),
-                          cpu_executable->target_machine_options(),
-                          cpu_executable->data_layout()));
+  ABSL_ASSIGN_OR_RETURN(auto function_library,
+                        LoadObjectFilesWithOrc(compiled_symbols, obj_files,
+                                               cpu_executable->data_layout()));
 
   return CpuAotCompilationResult::Create(
       &cpu_executable->module(), &cpu_executable->buffer_assignment(),
@@ -1933,12 +1990,13 @@ absl::StatusOr<std::unique_ptr<CompiledModule>> CpuCompiler::Export(
 absl::StatusOr<std::unique_ptr<CompiledModule>>
 CpuCompiler::LoadAotCompilationResult(
     const std::string& serialized_aot_result) {
-  return CpuAotLoader::LoadAotCompilationResult(serialized_aot_result);
+  return CpuAotLoader::LoadAotCompilationResult(serialized_aot_result,
+                                                LoadFunctionLibraryWithOrc);
 }
 
 absl::StatusOr<HloSchedule> CpuCompiler::CreateHloSchedule(
     HloModule& hlo_module) const {
-  AliasInfo alias_info;
+  CpuAliasInfo alias_info;
   auto scheduler =
       hlo_module.config().debug_options().xla_cpu_scheduler_type() ==
               DebugOptions::CPU_SCHEDULER_TYPE_MEMORY_OPTIMIZED
@@ -1956,7 +2014,7 @@ absl::StatusOr<HloSchedule> CpuCompiler::CreateHloSchedule(
 absl::StatusOr<std::unique_ptr<BufferAssignment>>
 CpuCompiler::CreateBufferAssignment(const HloModule& module) const {
   // Run buffer allocation on the HLO graph.
-  AliasInfo alias_info;
+  CpuAliasInfo alias_info;
   BufferAssigner::Options opts;
   opts.allocate_buffers_for_constants = true;
   return BufferAssigner::Run(

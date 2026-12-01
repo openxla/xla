@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_PJRT_COMMON_PJRT_CLIENT_H_
 
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -247,9 +248,9 @@ class CommonPjRtClient : public PjRtClient {
   PjRtDynamicShapeKind GetDynamicShapeKind(int memory_space_kind_id) const;
 
   void LaunchOnDevice(PjRtDevice* device,
-                      absl::AnyInvocable<void()> execute_fn) const {
+                      absl::AnyInvocable<void() &&> execute_fn) const {
     raw_client()->LaunchOnDevice(device->local_device_id(),
-                                 std::move(execute_fn));
+                                 MakeOnceCallback(std::move(execute_fn)));
   }
 
   bool ShouldRetryOnOom(int attempts, PjRtDevice* device,
@@ -287,7 +288,7 @@ class CommonPjRtClient : public PjRtClient {
   // can be controlled via retry_on_oom.
   absl::StatusOr<PjRtRawBufferRef> AllocateRawBuffer(
       PjRtMemorySpace* memory_space, size_t on_device_bytes_count,
-      bool retry_on_oom, tsl::AsyncValueRef<bool> allocate_after) {
+      bool retry_on_oom, PjRtDeviceEventRef allocate_after) {
     return raw_client()->AllocateRawBuffer(memory_space->ToCApiPtr(),
                                            on_device_bytes_count, retry_on_oom,
                                            std::move(allocate_after));
@@ -317,7 +318,7 @@ class CommonPjRtClient : public PjRtClient {
       bool is_mutable) {
     return raw_client()->ImportForeignMemory(
         memory_space->ToCApiPtr(), device_ptr, on_device_bytes_count,
-        std::move(on_delete_callback), is_mutable);
+        MakeOnceCallback(std::move(on_delete_callback)), is_mutable);
   }
 
   // Linearizes a literal into a raw buffer and returns a DeviceEvent
@@ -424,7 +425,8 @@ class CommonPjRtClient : public PjRtClient {
       PjRtMemorySpace* memory_space, const char* callee_type,
       const char* callee_method, absl::string_view debug_info);
 
-  template <typename T, std::enable_if_t<std::is_invocable_v<T>, bool> = true>
+  template <typename T>
+    requires std::invocable<T>
   absl::StatusOr<std::pair<PjRtDeviceEventPromiseRef, PjRtDeviceEventRef>>
   CreateLinkedEventPromise(PjRtMemorySpace* memory_space, T&& debug_info_cb) {
     if (event_tracking_enabled()) {
@@ -515,10 +517,9 @@ class CommonPjRtClient : public PjRtClient {
   // Creates a raw buffer channel. Returns a tuple containing:
   // 1.  A PjRtRawBufferRef which is an alias for a future
   //     raw buffer.
-  // 3.  A PjRtFulfillAliasRawBufferCallback to fulfill the alias.
-  using PjRtFulfillAliasRawBufferCallback =
-      absl::AnyInvocable<absl::Status(absl::StatusOr<PjRtRawBufferRef>) &&>;
-  absl::StatusOr<std::pair<PjRtRawBufferRef, PjRtFulfillAliasRawBufferCallback>>
+  // 2.  A PjRtFulfillAliasRawBufferCallbackRef to fulfill the alias.
+  absl::StatusOr<
+      std::pair<PjRtRawBufferRef, PjRtFulfillAliasRawBufferCallbackRef>>
   CreateRawBufferChannel(PjRtMemorySpace* memory_space,
                          size_t on_device_bytes_count) {
     return raw_client()->CreateRawBufferChannel(memory_space->ToCApiPtr(),
@@ -528,10 +529,11 @@ class CommonPjRtClient : public PjRtClient {
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> CreateUninitializedBuffer(
       const Shape& shape, PjRtMemorySpace* memory_space) override;
 
+  using PjRtClient::CreateViewOfDeviceBuffer;
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> CreateViewOfDeviceBuffer(
       void* device_ptr, const Shape& shape, PjRtMemorySpace* memory_space,
       std::function<void()> on_delete_callback,
-      std::optional<std::intptr_t> stream) override;
+      std::optional<std::intptr_t> stream, bool is_mutable) override;
 
   // Applies memory-space normalization logic on top of
   // GetTopologyDescription()->GetDefaultLayout() to select the default
@@ -1022,7 +1024,7 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
   }
 
   absl::StatusOr<std::unique_ptr<PjRtExecutableAbiVersion>> GetAbiVersion()
-      const {
+      const override {
     return GetExecutable()->GetAbiVersion();
   }
 

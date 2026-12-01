@@ -1,6 +1,17 @@
-Disables 256-bit global load/store vectorization on Blackwell (sm_100+) to support older ptxas versions (such as PTXAS 8.7 in CUDA 12.8).
+Workarounds for older ptxas versions (such as PTXAS 8.7 in CUDA 12.8):
 
-On Blackwell architectures with PTX 8.8+, upstream Triton generates 256-bit global memory load and store instructions (e.g. ld.global.v8.b32, st.global.v8.b32, ld.global.v4.b64). Older ptxas toolchains fail to compile these 256-bit vector memory instructions. Capping maxVecBits at 128 bits avoids ptxas compilation failures and allows compilation with older toolchains.
+1. Disables 256-bit global load/store vectorization on Blackwell (sm_100+): on
+   Blackwell architectures with PTX 8.8+, upstream Triton generates 256-bit
+   global memory load and store instructions (e.g. ld.global.v8.b32,
+   st.global.v8.b32, ld.global.v4.b64) which older ptxas toolchains fail to
+   compile. Capping maxVecBits at 128 bits avoids ptxas compilation failures.
+2. Uses inline PTX for FP4-to-FP16 conversion on Blackwell and skips sm_103
+   compile-only tests unsupported by CUDA 12.8 ptxas.
+3. Passes `--opt-level 1` in `test_dot3d` for the float64 8x32x32x32 2-warp
+   case on sm_80 when ptxas < 12.9: ptxas 12.8 miscompiles this kernel at
+   -O2/-O3 by collapsing to 32 registers and clobbering a shared-memory offset
+   register before `IMAD.SHL`, producing misaligned `LDS.64` addresses (fixed
+   in ptxas >= 12.9).
 
 --- a/python/test/unit/language/test_compile_only.py
 +++ b/python/test/unit/language/test_compile_only.py
@@ -13,6 +24,32 @@ On Blackwell architectures with PTX 8.8+, upstream Triton generates 256-bit glob
  @pytest.mark.parametrize("rows", [2, 4096])
  def test_tensor_descriptor_template_compile_only(arch, rows):
  
+
+--- a/python/test/unit/language/test_core.py
++++ b/python/test/unit/language/test_core.py
+@@ -5435,6 +5435,14 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
+         triton.cdiv(M, BLOCK_M),
+         triton.cdiv(N, BLOCK_N),
+     )
++    extra_kwargs = {}
++    if (is_cuda() and not is_interpreter() and torch.cuda.get_device_capability() == (8, 0)
++            and tuple(map(int, triton.knobs.nvidia.ptxas.version.split("."))) < (12, 9) and B == 8 and num_warps == 2
++            and M == 32 and N == 32 and K == 32 and BLOCK_M == 32 and BLOCK_N == 32 and in_dtype_str == 'float64'):
++        # ptxas 12.8 on sm_80 miscompiles this kernel at -O2/-O3 by spilling to
++        # 32 registers and clobbering a shared-memory offset register before
++        # IMAD.SHL, causing cudaErrorMisalignedAddress; fixed in ptxas >= 12.9.
++        extra_kwargs["ptx_options"] = "--opt-level 1"
+     kernel[grid](
+         x_tri,
+         y_tri,
+@@ -5455,6 +5463,7 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
+         INPUT_PRECISION=input_precision,
+         out_dtype=out_dtype,
+         num_warps=num_warps,
++        **extra_kwargs,
+     )
+     if is_compile_warmup():
+         return
 
 --- a/test/Conversion/tritongpu_to_llvm_blackwell_256bit.mlir
 +++ b/test/Conversion/tritongpu_to_llvm_blackwell_256bit.mlir
@@ -110,7 +147,7 @@ On Blackwell architectures with PTX 8.8+, upstream Triton generates 256-bit glob
 
 --- a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/LoadStoreOpToLLVM.cpp
 +++ b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/LoadStoreOpToLLVM.cpp
-@@ -189,12 +189,9 @@ struct LoadStoreConversionBase {
+@@ -190,12 +190,9 @@ struct LoadStoreConversionBase {
      auto pointeeBitWidth = triton::getPointeeBitWidth(tensorTy);
      LDBG("getVectorSize contiguity = " << contiguity << " pointeeBitWidth = "
                                         << pointeeBitWidth);

@@ -15,9 +15,9 @@ limitations under the License.
 
 #include "xla/backends/gpu/runtime/record_ffi.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -37,11 +37,11 @@ limitations under the License.
 #include "xla/ffi/ffi.h"
 #include "xla/ffi/ffi_interop.h"
 #include "xla/service/gpu/launch_dimensions.h"
+#include "xla/stream_executor/bit_pattern.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/kernel.h"
 #include "xla/stream_executor/kernel_args.h"
-#include "xla/stream_executor/launch_dim.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/util.h"
 
@@ -70,9 +70,32 @@ const XLA_FFI_Command* AsXlaFfiCommand(
       const_cast<se::CommandBuffer::Command*>(command));
 }
 
+// Returns `ctx->dependencies` when `num_dependencies == 0`, or validates and
+// converts the caller-specified `dependencies` otherwise.
+absl::StatusOr<std::vector<const se::CommandBuffer::Command*>>
+ResolveDependencies(const XLA_FFI_RecordContext* ctx,
+                    const XLA_FFI_Command* const* dependencies,
+                    uint32_t num_dependencies) {
+  if (num_dependencies == 0) {
+    return ctx->dependencies;
+  }
+  if (dependencies == nullptr) {
+    return absl::InvalidArgumentError(
+        "dependencies must not be null when num_dependencies > 0");
+  }
+  std::vector<const se::CommandBuffer::Command*> deps;
+  deps.reserve(num_dependencies);
+  for (uint32_t i = 0; i < num_dependencies; ++i) {
+    if (dependencies[i] == nullptr) {
+      return absl::InvalidArgumentError("dependency command must not be null");
+    }
+    deps.push_back(AsStreamExecutorCommand(dependencies[i]));
+  }
+  return deps;
+}
+
 struct FfiLaunchParams {
   LaunchDimensions launch_dimensions;
-  std::optional<stream_executor::ClusterDim> cluster_dims;
 
   std::variant<se::Kernel*, se::NativeKernel> kernel;
   uint32_t shared_mem_bytes;
@@ -96,11 +119,10 @@ struct FfiLaunchParams {
 template <typename Sink>
 void AbslStringify(Sink& sink, const FfiLaunchParams& params) {
   absl::Format(&sink,
-               "FfiLaunchParams(launch_dimensions=%s, cluster_dims=%s, "
-               "kernel=%s, shared_mem_bytes=%u)",
-               params.launch_dimensions.ToString(),
-               params.cluster_dims.value_or(se::ClusterDim{0, 0, 0}).ToString(),
-               params.kernel_name(), params.shared_mem_bytes);
+               "FfiLaunchParams(launch_dimensions=%s, kernel=%s, "
+               "shared_mem_bytes=%u)",
+               params.launch_dimensions.ToString(), params.kernel_name(),
+               params.shared_mem_bytes);
 }
 
 class FfiKernelCache : public se::CommandBuffer::Resource {
@@ -139,15 +161,17 @@ XLA_FFI_Error* RecordKernelLaunch(
     const XLA_FFI_KernelLaunchParams* launch_params,
     const XLA_FFI_Command* const* dependencies, uint32_t num_dependencies,
     const XLA_FFI_Command** out_command) {
-  if (num_dependencies > 0 && dependencies == nullptr) {
-    return xla::ffi::CreateError(absl::InvalidArgumentError(
-        "dependencies must not be null when num_dependencies > 0"));
+  absl::StatusOr<std::vector<const se::CommandBuffer::Command*>> deps =
+      ResolveDependencies(ctx, dependencies, num_dependencies);
+  if (!deps.ok()) {
+    return xla::ffi::CreateError(deps.status());
   }
+  const std::vector<const se::CommandBuffer::Command*>& resolved_deps = *deps;
   const uint32_t shared_mem_bytes = launch_params->shared_mem_bytes;
-  absl::StatusOr<FfiLaunchDims> dims =
+  absl::StatusOr<LaunchDimensions> launch_dimensions =
       ConvertFfiLaunchDims(launch_params->launch_dims);
-  if (!dims.ok()) {
-    return xla::ffi::CreateError(dims.status());
+  if (!launch_dimensions.ok()) {
+    return xla::ffi::CreateError(launch_dimensions.status());
   }
   absl::StatusOr<std::unique_ptr<se::KernelArgsPackedArray>> packed_args =
       PackKernelArgs(launch_params->args, shared_mem_bytes);
@@ -157,48 +181,35 @@ XLA_FFI_Error* RecordKernelLaunch(
 
   se::CommandBuffer* cmd_buffer = ctx->command_buffer;
   auto* cache = cmd_buffer->GetOrConstructResource<FfiKernelCache>();
-  // Map dependencies
-  std::vector<const se::CommandBuffer::Command*> deps;
-  deps.reserve(num_dependencies + ctx->dependencies.size());
-  for (const se::CommandBuffer::Command* dep : ctx->dependencies) {
-    deps.push_back(dep);
-  }
-  for (uint32_t i = 0; i < num_dependencies; ++i) {
-    if (dependencies[i] == nullptr) {
-      return xla::ffi::CreateError(
-          absl::InvalidArgumentError("dependency command must not be null"));
-    }
-    deps.push_back(AsStreamExecutorCommand(dependencies[i]));
-  }
-
-  const se::ThreadDim& threads = dims->threads;
-  const se::BlockDim& blocks = dims->blocks;
-  const std::optional<se::ClusterDim>& cluster_dims = dims->cluster;
 
   FfiLaunchParams params{
-      /*.launch_dimensions = */ LaunchDimensions(blocks, threads),
-      /*.cluster_dims =*/cluster_dims,
-      /*.kernel =*/std::move(kernel_target),
-      /*.shared_mem_bytes = */ shared_mem_bytes,
+      /*.launch_dimensions=*/*launch_dimensions,
+      /*.kernel=*/std::move(kernel_target),
+      /*.shared_mem_bytes=*/shared_mem_bytes,
   };
   XLA_VLOG_DEVICE(3, ctx->executor->device_ordinal())
       << "FfiCreateLaunch for kernel: " << params.kernel_name()
       << ", use_pdl: " << params.use_pdl()
       << ", num_dependencies passed: " << num_dependencies
-      << ", resolved deps size: " << deps.size()
+      << ", resolved deps size: " << resolved_deps.size()
       << ", launch_params: " << params;
 
   const se::KernelArgsPackedArray& kernel_args = **packed_args;
-  auto status_or_cmd = std::visit(
-      absl::Overload{
-          [&](se::Kernel* k) {
-            return cmd_buffer->CreateLaunch(threads, blocks, cluster_dims, *k,
-                                            kernel_args, deps);
-          },
-          [&](const se::NativeKernel& nk) {
-            return cmd_buffer->CreateLaunch(threads, blocks, cluster_dims, nk,
-                                            kernel_args, deps);
-          }},
+  absl::StatusOr<const se::CommandBuffer::Command*> status_or_cmd = std::visit(
+      absl::Overload{[&](se::Kernel* k) {
+                       return cmd_buffer->CreateLaunch(
+                           params.launch_dimensions.thread_counts_per_block(),
+                           params.launch_dimensions.block_counts(),
+                           params.launch_dimensions.cluster_dims(), *k,
+                           kernel_args, resolved_deps);
+                     },
+                     [&](const se::NativeKernel& nk) {
+                       return cmd_buffer->CreateLaunch(
+                           params.launch_dimensions.thread_counts_per_block(),
+                           params.launch_dimensions.block_counts(),
+                           params.launch_dimensions.cluster_dims(), nk,
+                           kernel_args, resolved_deps);
+                     }},
       params.kernel);
 
   if (!status_or_cmd.ok()) {
@@ -305,14 +316,14 @@ XLA_FFI_Error* FfiUpdateLaunch(XLA_FFI_RecordContext* ctx,
           [&](se::Kernel* k) {
             return cmd_buffer->UpdateLaunch(
                 cmd, params->launch_dimensions.thread_counts_per_block(),
-                params->launch_dimensions.block_counts(), params->cluster_dims,
-                *k, kernel_args);
+                params->launch_dimensions.block_counts(),
+                params->launch_dimensions.cluster_dims(), *k, kernel_args);
           },
           [&](const se::NativeKernel& nk) {
             return cmd_buffer->UpdateLaunch(
                 cmd, params->launch_dimensions.thread_counts_per_block(),
-                params->launch_dimensions.block_counts(), params->cluster_dims,
-                nk, kernel_args);
+                params->launch_dimensions.block_counts(),
+                params->launch_dimensions.cluster_dims(), nk, kernel_args);
           }},
       params->kernel);
   if (!status.ok()) {
@@ -327,25 +338,27 @@ XLA_FFI_Error* FfiCreateMemcpyD2D(XLA_FFI_RecordContext* ctx, void* dst,
                                   const XLA_FFI_Command* const* dependencies,
                                   uint32_t num_dependencies,
                                   const XLA_FFI_Command** out_command) {
-  se::CommandBuffer* cmd_buffer = ctx->command_buffer;
-
-  std::vector<const se::CommandBuffer::Command*> deps;
-  deps.reserve(num_dependencies);
-  for (uint32_t i = 0; i < num_dependencies; ++i) {
-    deps.push_back(
-        reinterpret_cast<const se::CommandBuffer::Command*>(dependencies[i]));
+  if (ctx == nullptr || out_command == nullptr) {
+    return xla::ffi::CreateError(
+        absl::InvalidArgumentError("ctx and out_command must not be null"));
+  }
+  absl::StatusOr<std::vector<const se::CommandBuffer::Command*>> deps =
+      ResolveDependencies(ctx, dependencies, num_dependencies);
+  if (!deps.ok()) {
+    return xla::ffi::CreateError(deps.status());
   }
 
+  se::CommandBuffer* cmd_buffer = ctx->command_buffer;
   se::DeviceAddressBase dst_addr(dst, size);
   se::DeviceAddressBase src_addr(src, size);
-  auto status_or_cmd =
-      cmd_buffer->CreateMemcpyD2D(&dst_addr, src_addr, size, deps);
+  absl::StatusOr<const se::CommandBuffer::Command*> status_or_cmd =
+      cmd_buffer->CreateMemcpyD2D(&dst_addr, src_addr, size, *deps);
 
   if (!status_or_cmd.ok()) {
     return xla::ffi::CreateError(status_or_cmd.status());
   }
 
-  *out_command = reinterpret_cast<const XLA_FFI_Command*>(*status_or_cmd);
+  *out_command = AsXlaFfiCommand(*status_or_cmd);
   return nullptr;
 }
 
@@ -353,7 +366,7 @@ XLA_FFI_Error* FfiUpdateMemcpyD2D(XLA_FFI_RecordContext* ctx,
                                   const XLA_FFI_Command* command, void* dst,
                                   void* src, int64_t size) {
   se::CommandBuffer* cmd_buffer = ctx->command_buffer;
-  auto* cmd = reinterpret_cast<const se::CommandBuffer::Command*>(command);
+  se::CommandBuffer::Command* cmd = AsStreamExecutorCommand(command);
 
   se::DeviceAddressBase dst_addr(dst, size);
   se::DeviceAddressBase src_addr(src, size);
@@ -374,17 +387,127 @@ XLA_FFI_Error* FfiCreateEmptyCommand(XLA_FFI_RecordContext* ctx,
                                      const XLA_FFI_Command* const* dependencies,
                                      uint32_t num_dependencies,
                                      const XLA_FFI_Command** out_command) {
-  se::CommandBuffer* cmd_buffer = ctx->command_buffer;
-  std::vector<const se::CommandBuffer::Command*> deps;
-  deps.reserve(num_dependencies);
-  for (uint32_t i = 0; i < num_dependencies; ++i) {
-    deps.push_back(AsStreamExecutorCommand(dependencies[i]));
+  if (ctx == nullptr || out_command == nullptr) {
+    return xla::ffi::CreateError(
+        absl::InvalidArgumentError("ctx and out_command must not be null"));
   }
-  auto status_or_cmd = cmd_buffer->CreateEmptyCmd(deps);
+  absl::StatusOr<std::vector<const se::CommandBuffer::Command*>> deps =
+      ResolveDependencies(ctx, dependencies, num_dependencies);
+  if (!deps.ok()) {
+    return xla::ffi::CreateError(deps.status());
+  }
+
+  se::CommandBuffer* cmd_buffer = ctx->command_buffer;
+  absl::StatusOr<const se::CommandBuffer::Command*> status_or_cmd =
+      cmd_buffer->CreateEmptyCmd(*deps);
   if (!status_or_cmd.ok()) {
     return xla::ffi::CreateError(status_or_cmd.status());
   }
   *out_command = AsXlaFfiCommand(*status_or_cmd);
+  return nullptr;
+}
+
+struct MemsetParams {
+  se::DeviceAddressBase dst;
+  se::BitPattern bit_pattern;
+  size_t num_elements;
+};
+
+absl::StatusOr<MemsetParams> ValidateAndBuildMemsetParams(
+    void* dst, uint32_t bit_pattern, uint32_t element_size_in_bytes,
+    int64_t size_in_bytes) {
+  if (dst == nullptr) {
+    return absl::InvalidArgumentError("dst must not be null");
+  }
+  se::BitPattern pattern;
+  switch (element_size_in_bytes) {
+    case 1:
+      pattern = static_cast<uint8_t>(bit_pattern);
+      break;
+    case 2:
+      pattern = static_cast<uint16_t>(bit_pattern);
+      break;
+    case 4:
+      pattern = bit_pattern;
+      break;
+    default:
+      return absl::InvalidArgumentError(
+          absl::StrFormat("element_size_in_bytes must be 1, 2, or 4, got %u",
+                          element_size_in_bytes));
+  }
+  if (reinterpret_cast<uintptr_t>(dst) % element_size_in_bytes != 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "dst (%p) must be %u-byte aligned", dst, element_size_in_bytes));
+  }
+  if (size_in_bytes <= 0) {
+    return absl::InvalidArgumentError("size_in_bytes must be greater than 0");
+  }
+  if (size_in_bytes % element_size_in_bytes != 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "size_in_bytes (%d) must be a multiple of element_size_in_bytes (%u)",
+        size_in_bytes, element_size_in_bytes));
+  }
+  return MemsetParams{
+      se::DeviceAddressBase(dst, size_in_bytes),
+      pattern,
+      static_cast<size_t>(size_in_bytes / element_size_in_bytes),
+  };
+}
+
+XLA_FFI_Error* FfiCreateMemset(XLA_FFI_RecordContext* ctx, void* dst,
+                               uint32_t bit_pattern,
+                               uint32_t element_size_in_bytes,
+                               int64_t size_in_bytes,
+                               const XLA_FFI_Command* const* dependencies,
+                               uint32_t num_dependencies,
+                               const XLA_FFI_Command** out_command) {
+  if (ctx == nullptr || out_command == nullptr) {
+    return xla::ffi::CreateError(
+        absl::InvalidArgumentError("ctx and out_command must not be null"));
+  }
+  absl::StatusOr<MemsetParams> params = ValidateAndBuildMemsetParams(
+      dst, bit_pattern, element_size_in_bytes, size_in_bytes);
+  if (!params.ok()) {
+    return xla::ffi::CreateError(params.status());
+  }
+  absl::StatusOr<std::vector<const se::CommandBuffer::Command*>> deps =
+      ResolveDependencies(ctx, dependencies, num_dependencies);
+  if (!deps.ok()) {
+    return xla::ffi::CreateError(deps.status());
+  }
+
+  absl::StatusOr<const se::CommandBuffer::Command*> cmd =
+      ctx->command_buffer->CreateMemset(&params->dst, params->bit_pattern,
+                                        params->num_elements, *deps);
+  if (!cmd.ok()) {
+    return xla::ffi::CreateError(cmd.status());
+  }
+
+  *out_command = AsXlaFfiCommand(*cmd);
+  return nullptr;
+}
+
+XLA_FFI_Error* FfiUpdateMemset(XLA_FFI_RecordContext* ctx,
+                               const XLA_FFI_Command* command, void* dst,
+                               uint32_t bit_pattern,
+                               uint32_t element_size_in_bytes,
+                               int64_t size_in_bytes) {
+  if (ctx == nullptr || command == nullptr) {
+    return xla::ffi::CreateError(
+        absl::InvalidArgumentError("ctx and command must not be null"));
+  }
+  absl::StatusOr<MemsetParams> params = ValidateAndBuildMemsetParams(
+      dst, bit_pattern, element_size_in_bytes, size_in_bytes);
+  if (!params.ok()) {
+    return xla::ffi::CreateError(params.status());
+  }
+
+  absl::Status status = ctx->command_buffer->UpdateMemset(
+      AsStreamExecutorCommand(command), &params->dst, params->bit_pattern,
+      params->num_elements);
+  if (!status.ok()) {
+    return xla::ffi::CreateError(status);
+  }
   return nullptr;
 }
 
@@ -398,6 +521,8 @@ const XLA_FFI_RecordApi* GetXlaFfiRecordApi() {
       /*.update_memcpy_d2d =*/FfiUpdateMemcpyD2D,
       /*.request_stream_capture =*/FfiRequestStreamCapture,
       /*.create_empty_command =*/FfiCreateEmptyCommand,
+      /*.create_memset =*/FfiCreateMemset,
+      /*.update_memset =*/FfiUpdateMemset,
   };
   return &ffi_record_api;
 }

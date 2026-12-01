@@ -29,7 +29,7 @@ load(
     "//xla/stream_executor:build_defs.bzl",
     "stream_executor_friends",
 )
-load("//xla/tests:build_defs.bzl", "xla_test")
+load("//xla/tests:build_defs.bzl", "AMD_GPU_DEFAULT_BACKENDS", "xla_test")
 load(
     "//xla/tsl:tsl.bzl",
     "internal_visibility",
@@ -143,7 +143,7 @@ cc_library(
 xla_test(
     name = "rocm_event_test",
     srcs = ["rocm_event_test.cc"],
-    backends = ["gpu"],
+    backends = AMD_GPU_DEFAULT_BACKENDS,
     tags = ["rocm-only"],
     deps = [
         ":rocm_event",
@@ -242,7 +242,7 @@ cc_library(
 xla_test(
     name = "rocm_executor_test",
     srcs = ["rocm_executor_test.cc"],
-    backends = ["gpu"],
+    backends = AMD_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "rocm-only",
@@ -303,7 +303,7 @@ cc_library(
 xla_test(
     name = "rocm_kernel_test",
     srcs = ["rocm_kernel_test.cc"],
-    backends = ["gpu"],
+    backends = AMD_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "rocm-only",
@@ -367,7 +367,7 @@ cc_library(
 xla_test(
     name = "rocm_platform_test",
     srcs = ["rocm_platform_test.cc"],
-    backends = ["gpu"],
+    backends = AMD_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "rocm-only",
@@ -820,6 +820,7 @@ cc_library(
         "//xla/stream_executor/gpu:gpu_helpers_header",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:statusor",
+        "//xla/tsl/util:env_var",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/log",
@@ -837,7 +838,7 @@ cc_library(
 xla_test(
     name = "rocm_blas_lt_test",
     srcs = ["rocm_blas_lt_test.cc"],
-    backends = ["gpu"],
+    backends = AMD_GPU_DEFAULT_BACKENDS,
     tags = ["rocm-only"],
     deps = [
         ":amdhipblaslt_plugin",  # buildcleaner: keep
@@ -853,7 +854,11 @@ xla_test(
         "//xla/stream_executor:stream",
         "//xla/stream_executor:stream_executor_h",
         "//xla/stream_executor/gpu:gpu_blas_lt",
+        "//xla/tsl/platform:env",
         "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_googletest//:gtest_main",  # buildcleaner: keep
     ],
 )
@@ -1061,7 +1066,7 @@ cc_library(
 xla_test(
     name = "rocm_diagnostics_test",
     srcs = ["rocm_diagnostics_test.cc"],
-    backends = ["gpu"],
+    backends = AMD_GPU_DEFAULT_BACKENDS,
     tags = ["rocm-only"],
     deps = [
         ":rocm_diagnostics",
@@ -1118,7 +1123,7 @@ cc_library(
 xla_test(
     name = "rocm_stream_test",
     srcs = ["rocm_stream_test.cc"],
-    backends = ["gpu"],
+    backends = AMD_GPU_DEFAULT_BACKENDS,
     tags = ["rocm-only"],
     deps = [
         ":rocm_event",
@@ -1173,7 +1178,7 @@ rocm_library(
 xla_test(
     name = "delay_kernel_test",
     srcs = ["delay_kernel_test.cc"],
-    backends = ["gpu"],
+    backends = AMD_GPU_DEFAULT_BACKENDS,
     tags = ["rocm-only"],
     deps = [
         ":delay_kernel_rocm",  # buildcleaner: keep
@@ -1225,7 +1230,7 @@ cc_library(
 xla_test(
     name = "rocm_timer_test",
     srcs = ["rocm_timer_test.cc"],
-    backends = ["gpu"],
+    backends = AMD_GPU_DEFAULT_BACKENDS,
     tags = ["rocm-only"],
     deps = [
         ":rocm_executor",
@@ -1441,7 +1446,7 @@ cc_library(
         ":rocm_status",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu:ffi",
+        "//xla/backends/gpu/ffi",
         "//xla/ffi",
         "//xla/ffi:ffi_api",
         "//xla/service/gpu:cublas_cudnn",
@@ -1493,7 +1498,7 @@ cc_library(
     deps = [
         ":cub_scan_kernel_rocm_impl",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu:ffi",
+        "//xla/backends/gpu/ffi",
         "//xla/ffi",
         "//xla/service/gpu:cublas_cudnn",
         "@com_google_absl//absl/status",
@@ -1507,7 +1512,7 @@ cc_library(
 xla_test(
     name = "cub_scan_kernel_rocm_test",
     srcs = ["cub_scan_kernel_rocm_test.cc"],
-    backends = ["gpu"],
+    backends = AMD_GPU_DEFAULT_BACKENDS,
     # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
     tags = ["rocm-only"],
     deps = [
@@ -1754,7 +1759,7 @@ cc_library(
 xla_test(
     name = "rocm_raw_memory_allocation_test",
     srcs = ["rocm_raw_memory_allocation_test.cc"],
-    backends = ["gpu"],
+    backends = AMD_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "rocm-only",
@@ -1805,7 +1810,7 @@ cc_library(
 xla_test(
     name = "rocm_memory_reservation_test",
     srcs = ["rocm_memory_reservation_test.cc"],
-    backends = ["gpu"],
+    backends = AMD_GPU_DEFAULT_BACKENDS,
     tags = [
         "gpu",
         "rocm-only",

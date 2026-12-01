@@ -22,10 +22,12 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/base/casts.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
@@ -41,10 +43,15 @@ limitations under the License.
 #include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/pjrt/c/pjrt_c_api.h"
+#include "xla/pjrt/c/pjrt_c_api_raw_client.h"
+#include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
+#include "xla/pjrt/raw_buffer.h"
+#include "xla/pjrt/raw_pjrt_client.h"
 #include "xla/primitive_util.h"
 #include "xla/runtime/device_id.h"
 #include "xla/shape.h"
@@ -483,6 +490,143 @@ void BM_DelinearizeInt4(benchmark::State& state) {
 
 BENCHMARK(BM_DelinearizeInt4)->Arg(4096)->Arg(1 << 20)->Arg(64 << 20);
 // NOLINTEND(misc-include-cleaner)
+
+TEST(PjRtOnceCallbackTest, InvokesAndDestroysAcrossCApi) {
+  int invoked_count = 0;
+  auto token = std::make_shared<int>(42);
+  std::weak_ptr<int> weak_token = token;
+
+  PjRtOnceCallbackRef cb =
+      MakeOnceCallback([&invoked_count, token = std::move(token)]() {
+        EXPECT_EQ(*token, 42);
+        ++invoked_count;
+      });
+  ASSERT_NE(cb, nullptr);
+
+  PJRT_OnceCallback* raw = cb.release();
+  EXPECT_EQ(cb, nullptr);
+  ASSERT_NE(raw, nullptr);
+  EXPECT_FALSE(weak_token.expired());
+
+  PjRtOnceCallbackRef restored(static_cast<PjRtOnceCallbackInterface*>(raw));
+  PjRtOnceCallbackInterface::Invoke(std::move(restored));
+  EXPECT_EQ(restored, nullptr);
+  EXPECT_EQ(invoked_count, 1);
+  EXPECT_TRUE(weak_token.expired());
+}
+
+TEST(PjRtOnceCallbackTest, DestroysWithoutInvokingWhenDropped) {
+  bool invoked = false;
+  auto token = std::make_shared<int>(7);
+  std::weak_ptr<int> weak_token = token;
+
+  {
+    PjRtOnceCallbackRef cb = MakeOnceCallback(
+        [&invoked, token = std::move(token)]() { invoked = true; });
+    PJRT_OnceCallback* raw = cb.release();
+    PjRtOnceCallbackRef restored(static_cast<PjRtOnceCallbackInterface*>(raw));
+    EXPECT_FALSE(weak_token.expired());
+  }
+
+  EXPECT_FALSE(invoked);
+  EXPECT_TRUE(weak_token.expired());
+}
+
+TEST(PjRtOnceCallbackTest, EmptyCallablesProduceNullHandle) {
+  void (*null_fn)() = nullptr;
+  EXPECT_EQ(MakeOnceCallback(nullptr), nullptr);
+  EXPECT_EQ(MakeOnceCallback(absl::AnyInvocable<void() &&>{}), nullptr);
+  EXPECT_EQ(MakeOnceCallback(null_fn), nullptr);
+}
+
+TEST(PjRtFulfillAliasRawBufferCallbackTest,
+     FulfillsErrorAndDestroysAcrossCApi) {
+  absl::Status received_status;
+  auto token = std::make_shared<int>(99);
+  std::weak_ptr<int> weak_token = token;
+
+  PjRtFulfillAliasRawBufferCallbackRef cb = MakeFulfillAliasRawBufferCallback(
+      [&received_status, token = std::move(token)](
+          absl::StatusOr<PjRtRawBufferRef> buf_or) -> absl::Status {
+        EXPECT_EQ(*token, 99);
+        EXPECT_FALSE(buf_or.ok());
+        received_status = buf_or.status();
+        return received_status;
+      });
+  ASSERT_NE(cb, nullptr);
+
+  PJRT_FulfillAliasRawBufferCallback* raw = cb.release();
+  ASSERT_NE(raw, nullptr);
+  EXPECT_FALSE(weak_token.expired());
+
+  PjRtFulfillAliasRawBufferCallbackRef restored(
+      static_cast<PjRtFulfillAliasRawBufferCallbackInterface*>(raw));
+  PjRtFulfillAliasRawBufferCallbackInterface::FulfillError(
+      std::move(restored), absl::AbortedError("channel cancelled"));
+  EXPECT_THAT(received_status,
+              StatusIs(absl::StatusCode::kAborted, "channel cancelled"));
+  EXPECT_TRUE(weak_token.expired());
+}
+
+TEST(PjRtFulfillAliasRawBufferCallbackTest, NullCApiInputsProduceErrors) {
+  absl::Status buf_cb_status;
+  PjRtFulfillAliasRawBufferCallbackRef buf_cb =
+      MakeFulfillAliasRawBufferCallback(
+          [&buf_cb_status](
+              absl::StatusOr<PjRtRawBufferRef> buf_or) -> absl::Status {
+            buf_cb_status = buf_or.status();
+            return buf_cb_status;
+          });
+  PJRT_FulfillAliasRawBufferCallback* raw_buf_cb = buf_cb.release();
+  PJRT_Error* c_err =
+      raw_buf_cb->vtable->fulfill_buffer(raw_buf_cb, /*buffer=*/nullptr);
+  EXPECT_THAT(pjrt::PjrtErrorToStatus(c_err),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(buf_cb_status, StatusIs(absl::StatusCode::kInvalidArgument));
+
+  absl::Status err_cb_status;
+  PjRtFulfillAliasRawBufferCallbackRef err_cb =
+      MakeFulfillAliasRawBufferCallback(
+          [&err_cb_status](
+              absl::StatusOr<PjRtRawBufferRef> buf_or) -> absl::Status {
+            err_cb_status = buf_or.status();
+            return err_cb_status;
+          });
+  PJRT_FulfillAliasRawBufferCallback* raw_err_cb = err_cb.release();
+  raw_err_cb->vtable->fulfill_error(raw_err_cb, /*error=*/nullptr);
+  EXPECT_THAT(err_cb_status, StatusIs(absl::StatusCode::kInternal));
+}
+
+TEST(PjRtFulfillAliasRawBufferCallbackTest,
+     DestroysWithoutFulfillingWhenDropped) {
+  bool invoked = false;
+  auto token = std::make_shared<int>(11);
+  std::weak_ptr<int> weak_token = token;
+
+  {
+    PjRtFulfillAliasRawBufferCallbackRef cb = MakeFulfillAliasRawBufferCallback(
+        [&invoked, token = std::move(token)](
+            absl::StatusOr<PjRtRawBufferRef>) -> absl::Status {
+          invoked = true;
+          return absl::OkStatus();
+        });
+    PJRT_FulfillAliasRawBufferCallback* raw = cb.release();
+    PjRtFulfillAliasRawBufferCallbackRef restored(
+        static_cast<PjRtFulfillAliasRawBufferCallbackInterface*>(raw));
+    EXPECT_FALSE(weak_token.expired());
+  }
+
+  EXPECT_FALSE(invoked);
+  EXPECT_TRUE(weak_token.expired());
+}
+
+TEST(PjRtFulfillAliasRawBufferCallbackTest, EmptyCallableProducesNullHandle) {
+  EXPECT_EQ(MakeFulfillAliasRawBufferCallback(nullptr), nullptr);
+  EXPECT_EQ(MakeFulfillAliasRawBufferCallback(
+                absl::AnyInvocable<absl::Status(
+                    absl::StatusOr<PjRtRawBufferRef>) &&>{}),
+            nullptr);
+}
 
 }  // namespace
 }  // namespace xla

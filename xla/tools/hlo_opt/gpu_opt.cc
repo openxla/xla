@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -23,6 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/casts.h"
+#include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -30,23 +32,29 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
+#include "llvm/Linker/Linker.h"
+#include "xla/backends/gpu/gpu_compiler.h"
+#include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/hlo/analysis/nvptx_alias_info.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/all_gather_optimizer.h"
+#include "xla/backends/gpu/hlo/transforms/cudnn_custom_call_converter.h"
+#include "xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/dot_dimension_sorter.h"
+#include "xla/backends/gpu/hlo/transforms/dot_normalizer.h"
+#include "xla/backends/gpu/hlo/transforms/dot_operand_converter.h"
+#include "xla/backends/gpu/hlo/transforms/fusion/gemm_fusion.h"
+#include "xla/backends/gpu/hlo/transforms/gemm_broadcast_folding_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/reduce_scatter_creator.h"
+#include "xla/backends/gpu/hlo/transforms/reduction_degenerate_dim_remover.h"
+#include "xla/backends/gpu/hlo/transforms/reduction_dimension_grouper.h"
+#include "xla/backends/gpu/hlo/transforms/reduction_layout_normalizer.h"
+#include "xla/backends/gpu/hlo/transforms/sanitize_constant_names.h"
+#include "xla/backends/gpu/hlo/transforms/topk_specializer.h"
+#include "xla/backends/gpu/hlo/transforms/topk_splitter.h"
+#include "xla/backends/gpu/hlo/transforms/windowed_einsum_handler.h"
+#include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/target_config/target_config.h"
-#include "xla/backends/gpu/transforms/collectives/all_gather_optimizer.h"
-#include "xla/backends/gpu/transforms/cudnn_custom_call_converter.h"
-#include "xla/backends/gpu/transforms/dot_algorithm_rewriter.h"
-#include "xla/backends/gpu/transforms/dot_dimension_sorter.h"
-#include "xla/backends/gpu/transforms/dot_normalizer.h"
-#include "xla/backends/gpu/transforms/dot_operand_converter.h"
-#include "xla/backends/gpu/transforms/gemm_broadcast_folding_rewriter.h"
-#include "xla/backends/gpu/transforms/gemm_fusion.h"
-#include "xla/backends/gpu/transforms/reduce_scatter_creator.h"
-#include "xla/backends/gpu/transforms/reduction_degenerate_dim_remover.h"
-#include "xla/backends/gpu/transforms/reduction_dimension_grouper.h"
-#include "xla/backends/gpu/transforms/reduction_layout_normalizer.h"
-#include "xla/backends/gpu/transforms/sanitize_constant_names.h"
-#include "xla/backends/gpu/transforms/topk_specializer.h"
-#include "xla/backends/gpu/transforms/topk_splitter.h"
-#include "xla/backends/gpu/transforms/windowed_einsum_handler.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/tools/hlo_opt/opt_lib.h"
 #include "xla/hlo/transforms/copy_insertion.h"
@@ -58,12 +66,7 @@ limitations under the License.
 #include "xla/service/compiler.h"
 #include "xla/service/dump.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/alias_info.h"
-#include "xla/service/gpu/compile_module_to_llvm_ir.h"
-#include "xla/service/gpu/gpu_compiler.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
-#include "xla/service/gpu/gpu_executable.h"
-#include "xla/service/gpu/nvptx_alias_info.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/llvm_compiler.h"
 #include "xla/service/llvm_ir/llvm_util.h"
@@ -90,6 +93,18 @@ std::string GetAlphaSmallestFunctionName(const llvm::Module& module) {
     }
   }
   return name;
+}
+
+void LinkLlvmModulesInPlace(
+    std::vector<std::unique_ptr<llvm::Module>>& llvm_modules) {
+  CHECK(!llvm_modules.empty());
+
+  llvm::Linker linker(*llvm_modules[0]);
+  for (size_t i = 1; i < llvm_modules.size(); ++i) {
+    CHECK(!linker.linkInModule(std::move(llvm_modules[i]),
+                               llvm::Linker::Flags::OverrideFromSrc));
+  }
+  llvm_modules.resize(1);
 }
 
 class GpuOptProvider : public CompiledOptProvider {
@@ -276,7 +291,7 @@ class GpuOptProvider : public CompiledOptProvider {
                        GetAlphaSmallestFunctionName(*m2);
               });
 
-    gpu::LinkLlvmModulesInPlace(modules);
+    LinkLlvmModulesInPlace(modules);
 
     return llvm_ir::DumpToString(modules[0].get());
   }
