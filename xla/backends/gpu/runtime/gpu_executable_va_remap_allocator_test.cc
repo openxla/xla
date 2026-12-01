@@ -507,6 +507,79 @@ TEST_F(GpuExecutableVaRemapAllocatorTest,
 }
 
 TEST_F(GpuExecutableVaRemapAllocatorTest,
+       SkipProfiledExecuteFailureAfterAliasInstallReleasesAlias) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TestVmmAllocator> vmm_allocator,
+                       CreateAllocator());
+
+  constexpr int64_t kBufferSize = 1024;
+  BufferAllocation param_alloc =
+      MakeParameterAllocation(/*index=*/0, kBufferSize, /*parameter_number=*/0);
+  std::vector<const BufferAllocation*> allocations = {&param_alloc};
+
+  ThunkExecutor thunk_executor{ThunkSequence{}};
+  DebugOptions debug_options;
+  debug_options.set_xla_gpu_command_buffer_update_mode(
+      DebugOptions::SKIP_PROFILED);
+  GpuExecutableVaRemapAllocator allocator(
+      "test", allocations, ShapeUtil::MakeShape(F32, {256}), &debug_options,
+      &thunk_executor, /*num_devices=*/1);
+  allocator.AddProfileCandidateAllocationForTesting(0);
+
+  ASSERT_OK_AND_ASSIGN(
+      se::ScopedDeviceAddress<uint8_t> param_buffer,
+      vmm_allocator->Allocate(/*device_ordinal=*/0, kBufferSize,
+                              /*retry_on_failure=*/true, /*memory_space=*/0));
+  auto get_parameter_buffer = [&](const BufferAllocation& allocation)
+      -> absl::StatusOr<GpuExecutableBufferAllocator::ParameterBuffer> {
+    return GpuExecutableBufferAllocator::ParameterBuffer{
+        param_buffer.cref(), allocation.parameter_number()};
+  };
+
+  // Complete profiling so that the next execution installs an alias.
+  for (int run = 0; run < 3; ++run) {
+    ASSERT_OK_AND_ASSIGN(
+        ExecutionResult result,
+        RunExecution(allocator, vmm_allocator.get(), get_parameter_buffer));
+    EXPECT_FALSE(result.persistent.has_value()) << "run " << run;
+  }
+
+  GpuExecutableBufferAllocator::BufferAllocToDeviceMemoryMap globals;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutableBufferAllocator::ExecutionScope> scope,
+      allocator.CreateExecutionScope(&service_run_options_, vmm_allocator.get(),
+                                     /*device_ordinal=*/0));
+  ASSERT_OK_AND_ASSIGN(BufferAllocations buffer_allocations,
+                       scope->GenerateBufferAllocations(
+                           &service_run_options_, get_parameter_buffer,
+                           &globals, vmm_allocator.get()));
+  const void* reservation_address = nullptr;
+  absl::Status status = scope->ExecuteWithBufferAllocations(
+      buffer_allocations,
+      [&](const BufferAllocations& execution_buffers,
+          std::optional<absl::Span<const BufferAllocation::Index>>
+              persistent_alloc_indices) {
+        // The alias is installed by the time `execute` runs.
+        EXPECT_THAT(persistent_alloc_indices, Optional(ElementsAre(0)));
+        reservation_address = execution_buffers.GetDeviceAddress(0).opaque();
+        EXPECT_NE(reservation_address, param_buffer.cref().opaque());
+        return absl::InternalError("execution failed");
+      });
+  EXPECT_THAT(status, StatusIs(absl::StatusCode::kInternal,
+                               HasSubstr("execution failed")));
+  // The owning table is unchanged by the failed execution.
+  EXPECT_EQ(buffer_allocations.GetDeviceAddress(0).opaque(),
+            param_buffer.cref().opaque());
+  scope.reset();
+
+  ASSERT_NE(reservation_address, nullptr);
+  ASSERT_OK(vmm_allocator->SynchronizePendingOperations(/*device_ordinal=*/0));
+  TestMemoryReservation* va_reservation =
+      vmm_allocator->FindReservationContaining(reservation_address);
+  ASSERT_NE(va_reservation, nullptr);
+  EXPECT_EQ(va_reservation->active_mapping_count(), 0);
+}
+
+TEST_F(GpuExecutableVaRemapAllocatorTest,
        SkipProfiledMappingFailureReleasesPreviouslyInstalledAliases) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<TestVmmAllocator> vmm_allocator,
                        CreateAllocator());
