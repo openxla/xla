@@ -30,14 +30,14 @@ on:
   workflow_call:
     inputs:
       rocm_xla_branch:
-        description: 'Branch name to fetch ROCm XLA scripts from'
+        description: "Branch name to fetch ROCm XLA scripts from"
         required: false
-        default: 'rocm-dev-infra'
+        default: "rocm-dev-infra"
         type: string
       runner_label:
-        description: 'Runner label for GPU jobs'
+        description: "Runner label for GPU jobs"
         required: false
-        default: 'amd-do-linux-xla-gpu-gfx950-dpx-1'
+        default: "amd-do-linux-xla-gpu-gfx950-dpx-1"
         type: string
 
 concurrency:
@@ -104,7 +104,7 @@ jobs:
     name: JAX Linux x86 AMD Instinct GPU
     runs-on: ${{ needs.rocm-config.outputs.skip-jax == 'true' && 'ubuntu-latest' || inputs.runner_label || 'amd-do-linux-xla-gpu-gfx950-dpx-1' }}
     timeout-minutes: 55
-    container: ${{ needs.rocm-config.outputs.skip-jax != 'true' && needs.rocm-config.outputs.docker-image || null }}  # zizmor: ignore[unpinned-images]
+    container: ${{ needs.rocm-config.outputs.skip-jax != 'true' && needs.rocm-config.outputs.docker-image || null }} # zizmor: ignore[unpinned-images]
     env:
       DOCKER_IMAGE: ${{ needs.rocm-config.outputs.docker-image }}
     defaults:
@@ -181,7 +181,7 @@ jobs:
     name: XLA Linux x86 AMD Instinct GPU
     runs-on: ${{ needs.rocm-config.outputs.skip-xla == 'true' && 'ubuntu-latest' || inputs.runner_label || 'amd-do-linux-xla-gpu-gfx950-dpx-1' }}
     timeout-minutes: 50
-    container: ${{ needs.rocm-config.outputs.skip-xla != 'true' && needs.rocm-config.outputs.docker-image || null }}  # zizmor: ignore[unpinned-images]
+    container: ${{ needs.rocm-config.outputs.skip-xla != 'true' && needs.rocm-config.outputs.docker-image || null }} # zizmor: ignore[unpinned-images]
     env:
       DOCKER_IMAGE: ${{ needs.rocm-config.outputs.docker-image }}
       # Bazel flags shared by every XLA invocation below: bazel-diff and both
@@ -227,6 +227,18 @@ jobs:
             --target_pattern="//xla/..." \
             --output_target_pattern_file="${RUNNER_TEMP:-/tmp}/rocm_impacted_targets.txt"
 
+      - name: Prepare Target Pattern File
+        id: target_pattern_file
+        if: ${{ needs.rocm-config.outputs.skip-xla != 'true' && steps.bazel_diff.outputs.should_skip != 'true' }}
+        env:
+          TARGET_PATTERN_FILE: ${{ steps.bazel_diff.outputs.target_pattern_file }}
+        run: |
+          FILE="${TARGET_PATTERN_FILE:-${RUNNER_TEMP:-/tmp}/rocm_target_pattern_file.txt}"
+          if [[ ! -s "$FILE" ]]; then
+            echo "//xla/..." > "$FILE"
+          fi
+          echo "file=$FILE" >> "$GITHUB_OUTPUT"
+
       - name: CPU Info
         if: ${{ needs.rocm-config.outputs.skip-xla != 'true' && steps.bazel_diff.outputs.should_skip != 'true' }}
         run: lscpu
@@ -234,8 +246,6 @@ jobs:
       - name: Test XLA [single_gpu]
         if: ${{ needs.rocm-config.outputs.skip-xla != 'true' && steps.bazel_diff.outputs.should_skip != 'true' }}
         timeout-minutes: 45
-        env:
-          XLA_ROCM_TARGET_PATTERN_FILE: ${{ steps.bazel_diff.outputs.target_pattern_file }}
         run: |
           build_tools/rocm/run_xla_ci_build.sh \
             --config=ci_single_gpu \
@@ -247,14 +257,13 @@ jobs:
             --bes_keywords=pull_request \
             --build_event_json_file=xla_single_gpu_build_events.json \
             ${{ env.ROCM_COMMON_BAZEL_ARGS }} \
-            -- \
-            //xla/...
+            --skip_incompatible_explicit_targets \
+            --build_tests_only \
+            --target_pattern_file="${{ steps.target_pattern_file.outputs.file }}"
 
       - name: Test XLA [rocm_cpu]
         if: ${{ needs.rocm-config.outputs.skip-xla != 'true' && steps.bazel_diff.outputs.should_skip != 'true' }}
         timeout-minutes: 30
-        env:
-          XLA_ROCM_TARGET_PATTERN_FILE: ${{ steps.bazel_diff.outputs.target_pattern_file }}
         run: |
           build_tools/rocm/run_xla_ci_build.sh \
             --config=ci_rocm_cpu \
@@ -266,8 +275,9 @@ jobs:
             --bes_keywords=pull_request \
             --build_event_json_file=xla_rocm_cpu_build_events.json \
             ${{ env.ROCM_COMMON_BAZEL_ARGS }} \
-            -- \
-            //xla/...
+            --skip_incompatible_explicit_targets \
+            --build_tests_only \
+            --target_pattern_file="${{ steps.target_pattern_file.outputs.file }}"
 
       - name: Annotate XLA BEP Failures
         if: ${{ (failure() || cancelled()) && needs.rocm-config.outputs.skip-xla != 'true' && steps.bazel_diff.outputs.should_skip != 'true' }}

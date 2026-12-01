@@ -96,17 +96,25 @@ suite runs for any PR plus `workflow_dispatch`.
 `timeout-minutes: 45` (XLA single-GPU, JAX) or 30 (XLA CPU suite) on each test
 step. On pull requests, `rocm-config` runs `change_detector.py` to skip
 unaffected `jax`/`xla` jobs before allocating GPU runners, and `bazel_diff.py`
-restricts the XLA test steps to impacted targets via `--target_pattern_file`.
+computes the targets impacted by the diff. A "Prepare Target Pattern File"
+step then guarantees a populated file either way — bazel-diff's output if it
+narrowed the target set, or a file containing `//xla/...` otherwise (no PR
+diff, `bazel_diff.py` failing open to a full run, or an unexpectedly empty
+result) — so both XLA test steps always run through `--target_pattern_file`
+rather than a bare target list.
 
 ## XLA CI job
 
 ### Step sequence
 
 1.  Check out `openxla/xla` at the PR head.
-2.  Download the AMD-maintained driver script (`execute_ci_build_upstream.sh`)
-    from the `ROCm/xla` fork.
-3.  Print CPU (`lscpu`) and GPU (`rocminfo`) information for debuggability.
-4.  Run the test phases (Single-GPU and CPU) using the downloaded script.
+2.  Compute impacted targets with `bazel_diff.py` (pull requests only).
+3.  Prepare the target pattern file: reuse bazel-diff's output if it produced
+    one, otherwise write a file containing `//xla/...`.
+4.  Print CPU info (`lscpu`) for debuggability.
+5.  Run the Single-GPU and CPU test phases via
+    `build_tools/rocm/run_xla_ci_build.sh`, each passing
+    `--target_pattern_file=<the file from step 3>`.
 
 ### What `--config=ci_single_gpu` and `--config=ci_rocm_cpu` mean
 
@@ -125,8 +133,7 @@ build:ci_rocm_cpu --strategy=TestRunner=local
 ```
 
 A third config, `ci_multi_gpu`, exists in the bazelrc but is not currently
-triggered from `rocm_ci.yml` — it is used by the standalone helper
-`run_xla_multi_gpu.sh` on hosts with ≥4 GPUs.
+triggered from `rocm_ci.yml`.
 
 ### Tag filtering
 
@@ -138,7 +145,7 @@ in-tree wrapper `build_tools/rocm/run_xla_ci_build.sh` shows the same pattern:
 TAG_FILTERS=$($SCRIPT_DIR/rocm_tag_filters.sh)
 for arg in "$@"; do
     if [[ "$arg" == "--config=ci_multi_gpu" ]]; then
-        TAG_FILTERS="${TAG_FILTERS},requires-gpu-rocm,requires-gpu-amd,multi_gpu"
+        TAG_FILTERS="${TAG_FILTERS},multi_gpu"
     fi
     if [[ "$arg" == "--config=ci_single_gpu" ]]; then
         TAG_FILTERS="${TAG_FILTERS},requires-gpu-rocm,requires-gpu-amd,-multi_gpu"
@@ -175,6 +182,7 @@ attempt":
 -no_oss
 -oss_excluded
 -oss_serial
+-manual
 ```
 
 The per-config additions then narrow the set:
