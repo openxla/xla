@@ -55,6 +55,9 @@ namespace op = xla::testing::opcode_matchers;
 namespace xla {
 namespace {
 
+using ::absl_testing::IsOk;
+using ::absl_testing::IsOkAndHolds;
+
 // Tests for call inlining that are most tractable at the HLO level (vs
 // ComputationBuilder API in call_test.cc).
 using CallInlinerTest = HloHardwareIndependentTestBase;
@@ -1710,6 +1713,46 @@ ENTRY %main (p0: f32[], p1: f32[]) -> f32[] {
   auto* root = module->entry_computation()->root_instruction();
   EXPECT_EQ(root->opcode(), HloOpcode::kAdd);
   EXPECT_EQ(root->frontend_attributes().map().at("_xla_compute_type"), "host");
+}
+
+TEST_F(CallInlinerTest,
+       ScheduledModuleDoesNotCreateSequenceForFusionComputation) {
+  constexpr absl::string_view kHlo = R"(
+HloModule scheduled_fusion, is_scheduled=true
+
+%callee (p0: f32[8]) -> f32[8] {
+  %p0 = f32[8]{0} parameter(0)
+  ROOT %neg = f32[8]{0} negate(%p0)
+}
+
+%fused_comp (p0: f32[8]) -> f32[8] {
+  %p0 = f32[8]{0} parameter(0)
+  ROOT %call = f32[8]{0} call(%p0), to_apply=%callee
+}
+
+ENTRY %main (x: f32[8]) -> f32[8] {
+  %x = f32[8]{0} parameter(0)
+  ROOT %fusion = f32[8]{0} fusion(%x), kind=kCustom, calls=%fused_comp
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* fused_comp = module->GetComputationWithName("fused_comp");
+  ASSERT_NE(fused_comp, nullptr);
+  ASSERT_FALSE(module->schedule().is_computation_scheduled(fused_comp));
+
+  // First run inlines %callee inside %fused_comp without creating a schedule
+  // sequence for %fused_comp.
+  EXPECT_THAT(CallInliner().Run(module.get()), IsOkAndHolds(true));
+  EXPECT_FALSE(module->schedule().is_computation_scheduled(fused_comp));
+  EXPECT_EQ(fused_comp->root_instruction()->opcode(), HloOpcode::kNegate);
+  EXPECT_THAT(module->schedule().Verify(), IsOk());
+
+  // Second run makes no mutations and still does not create an empty schedule
+  // sequence for %fused_comp.
+  EXPECT_THAT(CallInliner().Run(module.get()), IsOkAndHolds(false));
+  EXPECT_FALSE(module->schedule().is_computation_scheduled(fused_comp));
+  EXPECT_THAT(module->schedule().Verify(), IsOk());
 }
 
 }  // namespace

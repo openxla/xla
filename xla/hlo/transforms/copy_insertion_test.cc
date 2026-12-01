@@ -83,6 +83,7 @@ class CopyInsertionTestPeer {
 
 namespace {
 
+using ::absl_testing::IsOk;
 using ::testing::IsEmpty;
 using ::testing::NotNull;
 using ::testing::UnorderedElementsAre;
@@ -7351,6 +7352,116 @@ ENTRY main {
   EXPECT_TRUE(copy_remover.TryElideCopy(c_root));
   ASSERT_OK(c_root->ReplaceAllUsesWith(c_root->mutable_operand(0)));
   EXPECT_FALSE(copy_remover.TryElideCopy(FindInstruction(module.get(), "c2")));
+}
+
+TEST_F(CopyInsertionTest, ElidesCopyInsideNestedAsyncCallInCustomFusion) {
+  constexpr absl::string_view kHlo = R"(
+HloModule nested_async_in_fusion
+
+%sc_comp (p0: f32[8], p1: f32[8]) -> f32[8] {
+  %p0 = f32[8]{0} parameter(0)
+  %p1 = f32[8]{0} parameter(1)
+  ROOT %sc_cc = f32[8]{0} custom-call(%p0, %p1),
+    custom_call_target="sc_kernel",
+    output_to_operand_aliasing={{}: (1, {})}
+}, execution_thread="sparsecore"
+
+%fused_comp (p0: f32[8], p1: f32[8]) -> f32[8] {
+  %p0 = f32[8]{0} parameter(0)
+  %p1 = f32[8]{0} parameter(1)
+  %call_start = ((f32[8]{0}, f32[8]{0}), f32[8]{0}) call-start(%p0, %p1),
+    to_apply=%sc_comp, async_execution_thread="sparsecore"
+  %call_done = f32[8]{0} call-done(%call_start)
+  ROOT %tc_cc = f32[8]{0} custom-call(%p0, %call_done),
+    custom_call_target="tc_kernel",
+    output_to_operand_aliasing={{}: (1, {})}
+}
+
+%async_fusion_comp (p0: f32[8], p1: f32[8]) -> f32[8] {
+  %p0 = f32[8]{0} parameter(0)
+  %p1 = f32[8]{0} parameter(1)
+  ROOT %fusion = f32[8]{0} fusion(%p0, %p1),
+    kind=kCustom, calls=%fused_comp,
+    output_to_operand_aliasing={{}: (1, {})}
+}
+
+ENTRY %main (x: f32[8]) -> f32[8] {
+  %x = f32[8]{0} parameter(0)
+  %alloc = f32[8]{0} custom-call(), custom_call_target="AllocateBuffer"
+  %fusion_start = ((f32[8]{0}, f32[8]{0}), f32[8]{0}) async-start(%x, %alloc),
+    calls=%async_fusion_comp,
+    output_to_operand_aliasing={{1}: (1, {})}
+  %fusion_update = ((f32[8]{0}, f32[8]{0}), f32[8]{0}) async-update(%fusion_start)
+  ROOT %fusion_done = f32[8]{0} async-done(%fusion_update)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  CopyInsertion copy_insertion(&alias_info_);
+  ASSERT_THAT(
+      copy_insertion.Run(module.get(),
+                         {HloInstruction::kMainExecutionThread, "sparsecore"}),
+      IsOk());
+  EXPECT_EQ(CountCopies(*module), 0);
+}
+
+TEST_F(CopyInsertionTest,
+       RemoveUnnecessaryCopiesScheduledNestedAsyncCallInCustomFusion) {
+  constexpr absl::string_view kHlo = R"(
+HloModule scheduled_nested_async_in_fusion, is_scheduled=true
+
+%sc_comp (p0: f32[8], p1: f32[8]) -> f32[8] {
+  %p0 = f32[8]{0} parameter(0)
+  %p1 = f32[8]{0} parameter(1)
+  ROOT %sc_cc = f32[8]{0} custom-call(%p0, %p1),
+    custom_call_target="sc_kernel",
+    output_to_operand_aliasing={{}: (1, {})}
+}, execution_thread="sparsecore"
+
+%fused_comp (p0: f32[8], p1: f32[8]) -> f32[8] {
+  %p0 = f32[8]{0} parameter(0)
+  %p1 = f32[8]{0} parameter(1)
+  %call_start = ((f32[8]{0}, f32[8]{0}), f32[8]{0}) call-start(%p0, %p1),
+    to_apply=%sc_comp, async_execution_thread="sparsecore"
+  %call_done = f32[8]{0} call-done(%call_start)
+  ROOT %tc_cc = f32[8]{0} custom-call(%p0, %call_done),
+    custom_call_target="tc_kernel",
+    output_to_operand_aliasing={{}: (1, {})}
+}
+
+%async_fusion_comp (p0: f32[8], p1: f32[8]) -> f32[8] {
+  %p0 = f32[8]{0} parameter(0)
+  %p1 = f32[8]{0} parameter(1)
+  ROOT %fusion = f32[8]{0} fusion(%p0, %p1),
+    kind=kCustom, calls=%fused_comp,
+    output_to_operand_aliasing={{}: (1, {})}
+}
+
+ENTRY %main (x: f32[8]) -> f32[8] {
+  %x = f32[8]{0} parameter(0)
+  %alloc = f32[8]{0} custom-call(), custom_call_target="AllocateBuffer"
+  %alloc_copy = f32[8]{0} copy(%alloc)
+  %fusion_start = ((f32[8]{0}, f32[8]{0}), f32[8]{0}) async-start(%x, %alloc_copy),
+    calls=%async_fusion_comp,
+    output_to_operand_aliasing={{1}: (1, {})}
+  %fusion_update = ((f32[8]{0}, f32[8]{0}), f32[8]{0}) async-update(%fusion_start)
+  %fusion_done = f32[8]{0} async-done(%fusion_update)
+  ROOT %out_copy = f32[8]{0} copy(%fusion_done)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  CopyInsertion copy_insertion(&alias_info_);
+  ASSERT_THAT(
+      copy_insertion.RemoveUnnecessaryCopies(
+          module.get(), {HloInstruction::kMainExecutionThread, "sparsecore"}),
+      IsOk());
+  const HloInstruction* fusion_start =
+      FindInstruction(module.get(), "fusion_start");
+  ASSERT_NE(fusion_start, nullptr);
+  EXPECT_EQ(fusion_start->operand(1)->name(), "alloc");
+  EXPECT_EQ(module->entry_computation()->root_instruction()->name(),
+            "fusion_done");
 }
 
 }  // namespace
