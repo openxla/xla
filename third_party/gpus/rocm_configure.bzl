@@ -340,6 +340,41 @@ def _remove_root_dir(path, root_dir):
         return path[len(root_dir) + 1:]
     return path
 
+def _merge_prefix(repository_ctx, prefix, dest_subdir, created_symlinks):
+    """Symlinks every regular file under prefix into the ROCm distribution.
+
+    Args:
+      repository_ctx: the repository_ctx object.
+      prefix: host directory whose files are merged. Must not end with "/".
+      dest_subdir: directory under _DISTRIBUTION_PATH to merge into, e.g. ""
+        or "/lib/rocm_sysdeps". Must start with "/" or be empty.
+      created_symlinks: dict of destination paths already symlinked, shared
+        across prefixes so collisions are reported.
+    """
+    if not prefix:
+        return
+
+    # Follow symlinks and list files only. Empty output is ok.
+    result = execute(
+        repository_ctx,
+        ["find", "-L", prefix, "-type", "f"],
+        allow_failure = True,
+    )
+    if result.return_code != 0:
+        fail("Failed to list {}: {}".format(prefix, result.stderr.strip()))
+    result_files = result.stdout.strip().split("\n") if result.stdout.strip() else []
+    for file_path in result_files:
+        relative_path = file_path[len(prefix):]
+
+        # Skip hidden files and directories, e.g. Spack's .spack/ metadata.
+        if any([p.startswith(".") for p in relative_path.split("/")]):
+            continue
+        symlink_path = _DISTRIBUTION_PATH + dest_subdir + relative_path
+        if symlink_path in created_symlinks:
+            fail("File already present: " + relative_path)
+        repository_ctx.symlink(file_path, symlink_path)
+        created_symlinks[symlink_path] = True
+
 def _setup_rocm_distro_dir(repository_ctx):
     """Sets up the rocm hermetic installation directory to be used in hermetic build"""
     bash_bin = get_bash_bin(repository_ctx)
@@ -368,29 +403,7 @@ def _setup_rocm_distro_dir(repository_ctx):
             if p.strip()
         ]
         for rocm_custom_path in paths_list:
-            if not rocm_custom_path:
-                continue
-
-            # Follow symlinks and list files only. Empty output is ok.
-            result = execute(
-                repository_ctx,
-                ["find", "-L", rocm_custom_path, "-type", "f"],
-                allow_failure = True,
-            )
-            if result.return_code != 0:
-                fail("Failed to list {}: {}".format(rocm_custom_path, result.stderr.strip()))
-            result_files = result.stdout.strip().split("\n") if result.stdout.strip() else []
-            for file_path in result_files:
-                relative_path = file_path[len(rocm_custom_path):]
-
-                # Skip hidden files and directories
-                if any([p.startswith(".") for p in relative_path.split("/")]):
-                    continue
-                symlink_path = _DISTRIBUTION_PATH + relative_path
-                if symlink_path in created_symlinks:
-                    fail("File already present: " + relative_path)
-                repository_ctx.symlink(file_path, symlink_path)
-                created_symlinks[symlink_path] = True
+            _merge_prefix(repository_ctx, rocm_custom_path, "", created_symlinks)
         llvm_path = repository_ctx.os.environ.get(_LLVM_PATH)
         if llvm_path:
             repository_ctx.symlink(llvm_path, _DISTRIBUTION_PATH + "/llvm")
@@ -407,29 +420,7 @@ def _setup_rocm_distro_dir(repository_ctx):
                 if p.strip()
             ]
             for sysdeps_path in sysdeps_path_list:
-                if not sysdeps_path:
-                    continue
-
-                # Follow symlinks and list files only. Empty output is ok.
-                result = execute(
-                    repository_ctx,
-                    ["find", "-L", sysdeps_path, "-type", "f"],
-                    allow_failure = True,
-                )
-                if result.return_code != 0:
-                    fail("Failed to list {}: {}".format(sysdeps_path, result.stderr.strip()))
-                result_files = result.stdout.strip().split("\n") if result.stdout.strip() else []
-                for file_path in result_files:
-                    relative_path = file_path[len(sysdeps_path):]
-
-                    # Skip hidden files and directories, e.g. Spack's .spack/ metadata.
-                    if any([p.startswith(".") for p in relative_path.split("/")]):
-                        continue
-                    symlink_path = _DISTRIBUTION_PATH + "/lib/rocm_sysdeps" + relative_path
-                    if symlink_path in created_symlinks:
-                        fail("File already present: " + relative_path)
-                    repository_ctx.symlink(file_path, symlink_path)
-                    created_symlinks[symlink_path] = True
+                _merge_prefix(repository_ctx, sysdeps_path, "/lib/rocm_sysdeps", created_symlinks)
         repository_ctx.report_progress("Using ROCm from multiple paths: {}".format(multiple_paths))
         return _get_rocm_config(repository_ctx, bash_bin, _DISTRIBUTION_PATH, _DISTRIBUTION_PATH)
 
