@@ -40,6 +40,8 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/runtime/sequential_thunk.h"
+#include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/service/buffer_value.h"
@@ -233,11 +235,19 @@ TEST_F(CompileModuleToLlvmIrTest,
   EXPECT_TRUE(constants_compile_finished.load(std::memory_order_seq_cst));
 }
 
-// Compiles `kScheduledHloWithIndependentChains` with the given command buffer
-// options and returns the total size of the temp allocations.
+// Observable results of compiling `kScheduledHloWithIndependentChains`.
+struct CompileStats {
+  // Total size of the temp allocations.
+  int64_t temp_size;
+  // Number of emitted thunks that carry a concurrent region id.
+  int64_t num_thunks_with_region_id;
+};
+
 class CommandBufferSchedulingModeTest : public HloHardwareIndependentTestBase {
  protected:
-  absl::StatusOr<int64_t> CompileAndGetTempSize(
+  // Compiles `kScheduledHloWithIndependentChains` with the given command
+  // buffer scheduling mode and enabled command types.
+  absl::StatusOr<CompileStats> Compile(
       DebugOptions::CommandBufferSchedulingMode scheduling_mode,
       absl::Span<const DebugOptions::CommandBufferCmdType> command_types) {
     ABSL_ASSIGN_OR_RETURN(
@@ -290,7 +300,23 @@ class CommandBufferSchedulingModeTest : public HloHardwareIndependentTestBase {
             &alias_info, std::move(buffer_size_bytes_function),
             llvm_options_lock, &kernel_compiler,
             xla::cpu::TargetMachineOptions{}, &mlir_context_pool));
-    return results.buffer_assignment->temp_allocation_total_size();
+    CompileStats stats;
+    stats.temp_size = results.buffer_assignment->temp_allocation_total_size();
+    stats.num_thunks_with_region_id = 0;
+    for (const std::unique_ptr<Thunk>& thunk : results.executable->thunks()) {
+      if (thunk->concurrent_region_id().has_value()) {
+        ++stats.num_thunks_with_region_id;
+      }
+    }
+    return stats;
+  }
+
+  absl::StatusOr<int64_t> CompileAndGetTempSize(
+      DebugOptions::CommandBufferSchedulingMode scheduling_mode,
+      absl::Span<const DebugOptions::CommandBufferCmdType> command_types) {
+    ABSL_ASSIGN_OR_RETURN(CompileStats stats,
+                          Compile(scheduling_mode, command_types));
+    return stats.temp_size;
   }
 };
 
@@ -305,6 +331,22 @@ TEST_F(CommandBufferSchedulingModeTest,
   EXPECT_THAT(CompileAndGetTempSize(DebugOptions::CONCURRENT_REGIONS,
                                     /*command_types=*/{}),
               IsOkAndHolds(sequential_size));
+}
+
+TEST_F(CommandBufferSchedulingModeTest,
+       NoConcurrentRegionIdsWhenCommandBuffersAreDisabled) {
+  ASSERT_OK_AND_ASSIGN(
+      CompileStats stats,
+      Compile(DebugOptions::CONCURRENT_REGIONS, /*command_types=*/{}));
+  EXPECT_EQ(stats.num_thunks_with_region_id, 0);
+}
+
+TEST_F(CommandBufferSchedulingModeTest,
+       ConcurrentRegionIdsAreSetWhenCommandBuffersAreEnabled) {
+  ASSERT_OK_AND_ASSIGN(
+      CompileStats stats,
+      Compile(DebugOptions::CONCURRENT_REGIONS, {DebugOptions::FUSION}));
+  EXPECT_GT(stats.num_thunks_with_region_id, 0);
 }
 
 TEST_F(CommandBufferSchedulingModeTest,
