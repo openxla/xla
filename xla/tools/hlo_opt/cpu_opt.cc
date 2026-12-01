@@ -161,10 +161,8 @@ class CpuOptProvider : public CompiledOptProvider {
     RegisterPass<ChangeOpDataType>(
         F16, F32, HloPredicateIsOp<HloOpcode::kDot, HloOpcode::kConvolution>);
     RegisterPass<TransposeFolding>(
-        [&](const HloInstruction& dot,
-            int64_t operand) -> absl::StatusOr<bool> {
-          if (DotImplementationCanHandleTranspose(
-                  dot, target_machine_features, /*allow_runtime_calls=*/true)) {
+        [](const HloInstruction& dot, int64_t operand) -> absl::StatusOr<bool> {
+          if (cpu::DotImplementationCanHandleTranspose(dot)) {
             return TransposeFolding::IsRowColumnTransposeDotOperand(dot,
                                                                     operand);
           }

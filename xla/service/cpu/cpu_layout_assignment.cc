@@ -99,8 +99,7 @@ static bool OperandsAndResultMustHaveRowMajorLayout(
                                                     target_machine_features);
   }
   if (instr.opcode() == HloOpcode::kDot) {
-    return DotOperandsAndResultMustHaveRowMajorLayout(
-        instr, target_machine_features, /*allow_runtime_calls=*/true);
+    return DotOperandsAndResultMustHaveRowMajorLayout(instr);
   }
   if (instr.opcode() == HloOpcode::kCustomCall) {
     return instr.custom_call_target() == "TopK";

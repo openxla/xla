@@ -530,9 +530,7 @@ xla_cc_test(
     srcs = ["dot_op_emitter_test.cc"],
     deps = [
         ":dot_op_emitter",
-        ":target_machine_features_stub",
         "//xla:xla_proto_cc",
-        "//xla/backends/cpu:alignment",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/service:hlo_module_config",
@@ -674,7 +672,6 @@ cc_library(
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
-        "//xla/backends/cpu/codegen:target_machine_features",
         "//xla/hlo/ir:hlo",
         "//xla/service:hlo_module_config",
         "@com_google_absl//absl/algorithm:container",

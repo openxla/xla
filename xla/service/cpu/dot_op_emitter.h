@@ -19,92 +19,43 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 
-#include "absl/log/check.h"
-#include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/hlo/ir/hlo_instruction.h"
-#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/hlo_module_config.h"
-#include "xla/shape.h"
-#include "xla/xla_data.pb.h"
 
 namespace xla::cpu {
 
 // Dictates how a dot operation is implemented.
 enum class DotImplementationStrategy {
-  // The dot operation is lowered into LLVM IR that implements a naive nested
-  // loop that computes the result one element at a time.  This is our
-  // "fallback"; we don't really want this to kick in for any non-trivial dot
-  // operation.
+  // The dot operation is wrapped into a fusion and emitted via the fusion
+  // emitter (used for small dots, GEMVs, and fallback cases). Inputs and output
+  // do not need to be row major, and transposes can be folded into inputs.
   kNaiveLlvmIr,
 
-  // The dot operation is lowered into LLVM IR that implements a tiled
-  // Matrix*Vector operation.  This strategy also allows fusing in a bias add
-  // into the dot.  The matrix can be row major or column major, both are
-  // supported.
-  kTiledLlvmIrGemv,
-
-  // The dot operation is lowered into LLVM IR that implements a tiled
-  // Matrix*Matrix operation.  No fusions are supported.  The two inputs
-  // and the output have to be row major.
+  // The dot operation is a small canonical Matrix*Matrix operation wrapped into
+  // a fusion and emitted via the fusion emitter. The two inputs and the output
+  // have to be row major, and transposes cannot be folded into inputs.
   kTiledLlvmIrGemm,
 
-  // The dot operation is lowered into a call into an Eigen routine.  No fusions
-  // are supported today.  The two inputs and the output have to be row major.
-  // However, we do allow transposing either the LHS or the RHS as part of the
-  // GEMM -- we expose this flexibility as flexibility in the contraction
-  // dimensions, but we can also see this as flexibility in the input layouts.
+  // The dot operation is lowered into a call into an Eigen (or library)
+  // routine. The two inputs and the output have to be row major. However, we do
+  // allow transposing either the LHS or the RHS as part of the GEMM -- we
+  // expose this flexibility as flexibility in the contraction dimensions, but
+  // we can also see this as flexibility in the input layouts.
   kEigen,
 };
 
-// Represents a dot operation.  We use this in lieu of an `HloInstruction`
-// because we want to be able to create this for the "inner" dot operation in a
-// batch dot, for which there is no separate HLO instruction.
-struct DotInfo {
-  Shape lhs_shape;
-  Shape rhs_shape;
-  Shape result_shape;
-  DotDimensionNumbers dim_nums;
-
-  DotInfo() = default;
-
-  explicit DotInfo(const HloInstruction& instr) {
-    CHECK_EQ(instr.opcode(), HloOpcode::kDot);
-    lhs_shape = instr.operand(0)->shape();
-    rhs_shape = instr.operand(1)->shape();
-    result_shape = instr.shape();
-    dim_nums = instr.dot_dimension_numbers();
-  }
-};
-
-// Returns true if `instr` is a batch dot.
-bool IsBatchDot(const HloInstruction& instr);
-
-// Returns true if `dot_info` is a batch dot.
-bool IsBatchDot(const DotInfo& dot_info);
-
-// Returns `DotInfo` for the inner dot operation of the `batch_dot`.
-DotInfo InnerDotInfo(const DotInfo& batch_dot);
-
-// Returns the implementation strategy for a dot with the configuration
-// `dot_info`.
+// Returns the implementation strategy for the dot instruction `instr`.
 DotImplementationStrategy GetDotImplementationStrategy(
-    const HloModuleConfig& config, const HloInstruction& instr,
-    const TargetMachineFeatures& target_machine_features,
-    bool allow_runtime_calls);
+    const HloModuleConfig& config, const HloInstruction& instr);
 
 // Returns true if the two operands and the output of `dot_instr` must have row
 // major layout.
 bool DotOperandsAndResultMustHaveRowMajorLayout(
-    const HloInstruction& dot_instr,
-    const TargetMachineFeatures& target_machine_features,
-    bool allow_runtime_calls);
+    const HloInstruction& dot_instr);
 
-// Returns true our lowering strategy for `dot_instr` can fold in transposes to
-// the either of the inputs.
-bool DotImplementationCanHandleTranspose(
-    const HloInstruction& dot_instr,
-    const TargetMachineFeatures& target_machine_features,
-    bool allow_runtime_calls);
+// Returns true if our lowering strategy for `dot_instr` can fold in transposes
+// to either of the inputs.
+bool DotImplementationCanHandleTranspose(const HloInstruction& dot_instr);
 
 // Returns the index for an operand to `hlo` that should ideally be column
 // major.  Returns nullopt if there is no such operand or if `hlo` is not a dot

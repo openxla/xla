@@ -365,7 +365,8 @@ TEST_P(YnnDotTest, SingleDotM1) {
 TEST_P(YnnDotTest, SmallUniformDotM1NotFused) {
   DotTestConfig config = GetParam();
   if (config.lhs_dtype != config.out_dtype) {
-    GTEST_SKIP() << "Mixed-precision dots do not use kTiledLlvmIrGemv.";
+    GTEST_SKIP() << "Mixed-precision dots bypass the uniform-precision GEMV "
+                    "strategy.";
   }
   constexpr absl::string_view kHloTemplate = R"hlo(
   HloModule small_dot_m1

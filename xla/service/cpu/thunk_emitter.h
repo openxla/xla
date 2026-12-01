@@ -288,8 +288,6 @@ class ThunkEmitter {
   ParallelFusionEmitter parallel_fusion_emitter_;
 };
 
-bool FusionRoutesToMlirEmitter(const HloFusionInstruction* fusion);
-
 }  // namespace xla::cpu
 
 #endif  // XLA_SERVICE_CPU_THUNK_EMITTER_H_

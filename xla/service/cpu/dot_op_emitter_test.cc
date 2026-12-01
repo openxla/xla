@@ -15,19 +15,15 @@ limitations under the License.
 
 #include "xla/service/cpu/dot_op_emitter.h"
 
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <cstdint>
 #include <memory>
 #include <string>
 
 #include "absl/strings/string_view.h"
-#include "xla/backends/cpu/alignment.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
-#include "xla/service/cpu/target_machine_features_stub.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/xla.pb.h"
 
@@ -51,32 +47,27 @@ TEST_F(DotOpEmitterTest, LargeM1DotStrategyDependsOnYnnDotEnabled) {
                        ParseAndReturnUnverifiedModule(kHloText));
   const HloInstruction* dot = FindInstruction(module.get(), "dot");
   ASSERT_NE(dot, nullptr);
-  TargetMachineFeaturesStub target_machine_features(
-      [](int64_t size) { return MinAlign(); });
 
   HloModuleConfig& config = module->mutable_config();
   config.mutable_debug_options().clear_xla_cpu_experimental_ynn_fusion_type();
   config.mutable_debug_options().add_xla_cpu_experimental_ynn_fusion_type(
       DebugOptions::LIBRARY_FUSION_TYPE_INDIVIDUAL_DOT);
-  EXPECT_EQ(GetDotImplementationStrategy(config, *dot, target_machine_features,
-                                         /*allow_runtime_calls=*/true),
+  EXPECT_EQ(GetDotImplementationStrategy(config, *dot),
             DotImplementationStrategy::kEigen);
 
   config.mutable_debug_options().clear_xla_cpu_experimental_ynn_fusion_type();
-  EXPECT_EQ(GetDotImplementationStrategy(config, *dot, target_machine_features,
-                                         /*allow_runtime_calls=*/true),
-            DotImplementationStrategy::kTiledLlvmIrGemv);
+  EXPECT_EQ(GetDotImplementationStrategy(config, *dot),
+            DotImplementationStrategy::kNaiveLlvmIr);
 
   config.mutable_debug_options().add_xla_cpu_experimental_ynn_fusion_type(
       DebugOptions::LIBRARY_FUSION_TYPE_INDIVIDUAL_DOT);
   (*config.mutable_debug_options()
         .mutable_xla_backend_extra_options())["xla_is_host_offload"] = "true";
-  EXPECT_EQ(GetDotImplementationStrategy(config, *dot, target_machine_features,
-                                         /*allow_runtime_calls=*/true),
-            DotImplementationStrategy::kTiledLlvmIrGemv);
+  EXPECT_EQ(GetDotImplementationStrategy(config, *dot),
+            DotImplementationStrategy::kNaiveLlvmIr);
 }
 
-TEST_F(DotOpEmitterTest, LargeM1UnsupportedYnnTypeUsesTiledGemv) {
+TEST_F(DotOpEmitterTest, LargeM1UnsupportedYnnTypeUsesNaiveLlvmIr) {
   constexpr absl::string_view kHloText = R"hlo(
     HloModule large_m1_s32_dot
 
@@ -91,8 +82,6 @@ TEST_F(DotOpEmitterTest, LargeM1UnsupportedYnnTypeUsesTiledGemv) {
                        ParseAndReturnUnverifiedModule(kHloText));
   const HloInstruction* dot = FindInstruction(module.get(), "dot");
   ASSERT_NE(dot, nullptr);
-  TargetMachineFeaturesStub target_machine_features(
-      [](int64_t size) { return MinAlign(); });
 
   HloModuleConfig ynn_enabled_config = module->config();
   ynn_enabled_config.mutable_debug_options()
@@ -100,10 +89,8 @@ TEST_F(DotOpEmitterTest, LargeM1UnsupportedYnnTypeUsesTiledGemv) {
   ynn_enabled_config.mutable_debug_options()
       .add_xla_cpu_experimental_ynn_fusion_type(
           DebugOptions::LIBRARY_FUSION_TYPE_INDIVIDUAL_DOT);
-  EXPECT_EQ(GetDotImplementationStrategy(ynn_enabled_config, *dot,
-                                         target_machine_features,
-                                         /*allow_runtime_calls=*/true),
-            DotImplementationStrategy::kTiledLlvmIrGemv);
+  EXPECT_EQ(GetDotImplementationStrategy(ynn_enabled_config, *dot),
+            DotImplementationStrategy::kNaiveLlvmIr);
 }
 
 struct VerySmallGemmStrategyTestCase {
@@ -118,8 +105,6 @@ class VerySmallGemmStrategyTest
 
 TEST_P(VerySmallGemmStrategyTest, UsesExpectedStrategyWithMultiThreadedEigen) {
   const VerySmallGemmStrategyTestCase& test_case = GetParam();
-  TargetMachineFeaturesStub target_machine_features(
-      [](int64_t size) { return MinAlign(); });
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnUnverifiedModule(test_case.hlo));
@@ -127,8 +112,7 @@ TEST_P(VerySmallGemmStrategyTest, UsesExpectedStrategyWithMultiThreadedEigen) {
   ASSERT_NE(dot, nullptr);
   HloModuleConfig& config = module->mutable_config();
   config.mutable_debug_options().set_xla_cpu_multi_thread_eigen(true);
-  EXPECT_EQ(GetDotImplementationStrategy(config, *dot, target_machine_features,
-                                         /*allow_runtime_calls=*/true),
+  EXPECT_EQ(GetDotImplementationStrategy(config, *dot),
             test_case.expected_strategy);
 }
 

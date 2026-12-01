@@ -27,7 +27,6 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/backends/cpu/transforms/library_matcher.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -242,21 +241,17 @@ absl::Status PeelTrailingCopies(HloFusionInstruction* fusion) {
   return absl::OkStatus();
 }
 
-// Dots with a non-kEigen implementation strategy (e.g. kTiledLlvmIrGemv,
-// kTiledLlvmIrGemm, kNaiveLlvmIr) are lowered directly to LLVM IR rather than
-// calling a library, matching `call_library_for_instruction` in CpuCompiler.
-bool ShouldCallLibraryForDot(
-    const HloInstruction* instr,
-    const TargetMachineFeatures* target_machine_features) {
-  if (instr->opcode() != HloOpcode::kDot ||
-      target_machine_features == nullptr) {
+// Dots with a non-kEigen implementation strategy (e.g. kTiledLlvmIrGemm,
+// kNaiveLlvmIr) are emitted by the fusion emitter rather than calling a
+// library, matching `call_library_for_instruction` in CpuCompiler.
+bool ShouldCallLibraryForDot(const HloInstruction* instr) {
+  if (instr->opcode() != HloOpcode::kDot) {
     return true;
   }
   const HloModuleConfig& config = instr->GetModule() != nullptr
                                       ? instr->GetModule()->config()
                                       : HloModuleConfig();
-  return GetDotImplementationStrategy(config, *instr, *target_machine_features,
-                                      /*allow_runtime_calls=*/true) ==
+  return GetDotImplementationStrategy(config, *instr) ==
          DotImplementationStrategy::kEigen;
 }
 
@@ -264,7 +259,7 @@ bool ShouldCallLibraryForDot(
 
 absl::StatusOr<LibraryMatcher*> LibraryRewriter::ChooseLibrary(
     HloInstruction* instr) {
-  if (!ShouldCallLibraryForDot(instr, target_machine_features_)) {
+  if (!ShouldCallLibraryForDot(instr)) {
     return nullptr;
   }
   for (std::unique_ptr<LibraryMatcher>& lib : libs_) {
@@ -381,8 +376,7 @@ absl::StatusOr<bool> LibraryRewriter::FuseNeighbors(
       continue;
     }
 
-    if (!ShouldCallLibraryForDot(instr, target_machine_features_) ||
-        !lib->ShouldFuse(fusion, instr)) {
+    if (!ShouldCallLibraryForDot(instr) || !lib->ShouldFuse(fusion, instr)) {
       VLOG(4) << "  Skipping unsupported instruction: " << instr->ToString();
       continue;
     }
