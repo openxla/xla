@@ -112,46 +112,44 @@ TEST(ThunkTest, CollectiveExecuteParams) {
 }
 
 TEST(ThunkTest, LogicalDeviceIdUsesCurrentPlacement) {
-  DeviceAssignment assignment(/*replica_count=*/2, /*computation_count=*/2);
-  assignment(0, 0) = 4;
-  assignment(0, 1) = 6;
-  assignment(1, 0) = 9;
-  assignment(1, 1) = 7;
+  // Leave the assignment empty so a scan cannot produce the supplied ID.
+  DeviceAssignment assignment(/*replica_count=*/2, /*computation_count=*/3);
   ExecutableRunOptions run_options;
   run_options.set_device_ordinal(7);
   run_options.set_device_assignment(&assignment,
-                                    DeviceAssignment::LogicalID{1, 1});
+                                    DeviceAssignment::LogicalID{1, 2});
   ASSERT_OK_AND_ASSIGN(auto params,
                        Thunk::CollectiveExecuteParams::Create(&run_options));
   EXPECT_THAT(params.device_placement.GetCoordinates(),
-              IsOkAndHolds(FieldsAre(1, 1, 2, 2)));
+              IsOkAndHolds(FieldsAre(1, 2, 2, 3)));
 
+  assignment.SetValues({4, 5, 6, 8, 9, 7});
   run_options.set_device_assignment(&assignment);
   ASSERT_OK_AND_ASSIGN(params,
                        Thunk::CollectiveExecuteParams::Create(&run_options));
   // Moving the device makes a fresh lookup observable at each query.
-  std::swap(assignment(0, 0), assignment(1, 1));
+  std::swap(assignment(0, 0), assignment(1, 2));
   EXPECT_THAT(params.device_placement.GetCoordinates(),
-              IsOkAndHolds(FieldsAre(0, 0, 2, 2)));
+              IsOkAndHolds(FieldsAre(0, 0, 2, 3)));
 
-  std::swap(assignment(0, 0), assignment(1, 1));
+  std::swap(assignment(0, 0), assignment(1, 2));
   EXPECT_THAT(params.device_placement.GetCoordinates(),
-              IsOkAndHolds(FieldsAre(0, 0, 2, 2)));
+              IsOkAndHolds(FieldsAre(0, 0, 2, 3)));
 
   ASSERT_OK_AND_ASSIGN(params,
                        Thunk::CollectiveExecuteParams::Create(&run_options));
   EXPECT_THAT(params.device_placement.GetCoordinates(),
-              IsOkAndHolds(FieldsAre(1, 1, 2, 2)));
+              IsOkAndHolds(FieldsAre(1, 2, 2, 3)));
 
   run_options.set_device_assignment(&assignment,
-                                    DeviceAssignment::LogicalID{1, 1});
+                                    DeviceAssignment::LogicalID{1, 2});
   run_options.set_device_ordinal(7);
   EXPECT_TRUE(run_options.logical_device_id().has_value());
   run_options.set_device_ordinal(4);
   ASSERT_OK_AND_ASSIGN(params,
                        Thunk::CollectiveExecuteParams::Create(&run_options));
   EXPECT_THAT(params.device_placement.GetCoordinates(),
-              IsOkAndHolds(FieldsAre(0, 0, 2, 2)));
+              IsOkAndHolds(FieldsAre(0, 0, 2, 3)));
 }
 
 TEST(ThunkTest, LogicalDeviceIdUsesStreamOrdinal) {
