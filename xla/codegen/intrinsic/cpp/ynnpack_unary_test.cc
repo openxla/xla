@@ -41,9 +41,10 @@ TEST(YnnpackUnaryTest, BitcodeIsTargetIndependentAndVectorized) {
   llvm::raw_string_ostream stream(ir);
   module->print(stream, nullptr);
 
-  EXPECT_THAT(ir, HasSubstr("xla.log.v16f32"));
-  EXPECT_THAT(ir, HasSubstr("xla.log.v8f64"));
-  EXPECT_THAT(ir, HasSubstr("xla.log1p.v8f64"));
+  EXPECT_THAT(ir, HasSubstr("xla.log.v4f32"));
+  EXPECT_THAT(ir, HasSubstr("xla.log.v2f64"));
+  EXPECT_THAT(ir, HasSubstr("xla.log1p.v4f32"));
+  EXPECT_THAT(ir, HasSubstr("xla.log1p.v2f64"));
   EXPECT_THAT(ir, Not(HasSubstr("llvm.x86")));
   EXPECT_THAT(ir, Not(HasSubstr("llvm.aarch64")));
 }
