@@ -25,11 +25,13 @@ limitations under the License.
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "absl/types/optional_ref.h"
+#include "absl/types/span.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/TargetParser/Triple.h"
@@ -55,6 +57,7 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::HasSubstr;
 
@@ -71,6 +74,50 @@ ENTRY main {
   p0 = f32[4] parameter(0)
   c = f32[4] constant({1, 2, 3, 4})
   ROOT fusion = f32[4] fusion(p0, c), kind=kLoop, calls=fused_computation
+}
+)hlo";
+
+// Two independent chains of fusions. The fusions change the buffer size, so
+// they cannot share buffers with their operands in place. A sequential ordering
+// lets the second chain reuse the temp buffer of the first one, whereas a
+// dependency-only ordering cannot, because the chains are unordered with
+// respect to each other.
+constexpr absl::string_view kScheduledHloWithIndependentChains = R"hlo(
+HloModule test, is_scheduled=true
+
+negate_a {
+  p0 = f32[1024] parameter(0)
+  ROOT negate = f32[1024] negate(p0)
+}
+
+slice_b {
+  p0 = f32[1024] parameter(0)
+  ROOT slice = f32[512] slice(p0), slice={[0:512]}
+}
+
+negate_c {
+  p0 = f32[1024] parameter(0)
+  ROOT negate = f32[1024] negate(p0)
+}
+
+slice_d {
+  p0 = f32[1024] parameter(0)
+  ROOT slice = f32[512] slice(p0), slice={[0:512]}
+}
+
+add_computation {
+  p0 = f32[512] parameter(0)
+  p1 = f32[512] parameter(1)
+  ROOT add = f32[512] add(p0, p1)
+}
+
+ENTRY main {
+  p0 = f32[1024] parameter(0)
+  a = f32[1024] fusion(p0), kind=kLoop, calls=negate_a
+  b = f32[512] fusion(a), kind=kLoop, calls=slice_b
+  c = f32[1024] fusion(p0), kind=kLoop, calls=negate_c
+  d = f32[512] fusion(c), kind=kLoop, calls=slice_d
+  ROOT r = f32[512] fusion(b, d), kind=kLoop, calls=add_computation
 }
 )hlo";
 
@@ -184,6 +231,91 @@ TEST_F(CompileModuleToLlvmIrTest,
               StatusIs(absl::StatusCode::kInternal,
                        HasSubstr("Failed to compile fusion module")));
   EXPECT_TRUE(constants_compile_finished.load(std::memory_order_seq_cst));
+}
+
+// Compiles `kScheduledHloWithIndependentChains` with the given command buffer
+// options and returns the total size of the temp allocations.
+class CommandBufferSchedulingModeTest : public HloHardwareIndependentTestBase {
+ protected:
+  absl::StatusOr<int64_t> CompileAndGetTempSize(
+      DebugOptions::CommandBufferSchedulingMode scheduling_mode,
+      absl::Span<const DebugOptions::CommandBufferCmdType> command_types) {
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<VerifiedHloModule> module,
+        ParseAndReturnVerifiedModule(kScheduledHloWithIndependentChains));
+    DebugOptions debug_options = module->config().debug_options();
+    debug_options.set_xla_gpu_command_buffer_scheduling_mode(scheduling_mode);
+    debug_options.clear_xla_gpu_enable_command_buffer();
+    for (DebugOptions::CommandBufferCmdType type : command_types) {
+      debug_options.add_xla_gpu_enable_command_buffer(type);
+    }
+    module->mutable_config().set_debug_options(debug_options);
+
+    ABSL_ASSIGN_OR_RETURN(
+        GpuTopology gpu_topology,
+        GetGpuTopologyForPlatform("nvidia_h100", /*num_partitions=*/1,
+                                  /*num_hosts_per_partition=*/1,
+                                  /*num_devices_per_host=*/1));
+    auto llvm_compiler =
+        [](llvm::Module& llvm_module,
+           absl::optional_ref<const GpuKernelSpec> spec,
+           absl::string_view kernel_fingerprint,
+           const se::DeviceDescription& descr,
+           const DebugOptions& opts) -> absl::StatusOr<std::vector<uint8_t>> {
+      return std::vector<uint8_t>{1};
+    };
+    tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "compile", 2);
+    CubinCustomKernelCompiler kernel_compiler(
+        std::move(llvm_compiler),
+        gpu_topology.gpu_target_config().device_description,
+        module->config().debug_options(), gpu_topology,
+        llvm::Triple(nvptx::TargetTriple()), nvptx::DataLayout(), &thread_pool);
+
+    llvm::LLVMContext llvm_context;
+    GpuAliasInfo alias_info(
+        gpu_topology.gpu_target_config().device_description);
+    BufferValue::SizeFunction buffer_size_bytes_function =
+        [](const BufferValue& buffer_value) {
+          return ShapeUtil::ByteSizeOf(buffer_value.shape(),
+                                       /*pointer_size=*/8);
+        };
+    llvm_ir::LLVMCommandLineOptionsReleasableLock llvm_options_lock({});
+    MlirContextPool mlir_context_pool([]() { return CreateMlirContext(); });
+
+    ABSL_ASSIGN_OR_RETURN(
+        CompileModuleResults results,
+        CompileModuleToThunks(
+            module.get(), &llvm_context, nvptx::TargetTriple(),
+            nvptx::DataLayout(), se::cuda::kCudaPlatformId, gpu_topology,
+            &alias_info, std::move(buffer_size_bytes_function),
+            llvm_options_lock, &kernel_compiler,
+            xla::cpu::TargetMachineOptions{}, &mlir_context_pool));
+    return results.buffer_assignment->temp_allocation_total_size();
+  }
+};
+
+TEST_F(CommandBufferSchedulingModeTest,
+       SchedulingModeIsIgnoredWhenCommandBuffersAreDisabled) {
+  ASSERT_OK_AND_ASSIGN(
+      int64_t sequential_size,
+      CompileAndGetTempSize(DebugOptions::LHS, /*command_types=*/{}));
+  EXPECT_THAT(CompileAndGetTempSize(DebugOptions::CONCURRENT,
+                                    /*command_types=*/{}),
+              IsOkAndHolds(sequential_size));
+  EXPECT_THAT(CompileAndGetTempSize(DebugOptions::CONCURRENT_REGIONS,
+                                    /*command_types=*/{}),
+              IsOkAndHolds(sequential_size));
+}
+
+TEST_F(CommandBufferSchedulingModeTest,
+       ConcurrentSchedulingModeIsHonoredWhenCommandBuffersAreEnabled) {
+  ASSERT_OK_AND_ASSIGN(
+      int64_t sequential_size,
+      CompileAndGetTempSize(DebugOptions::LHS, {DebugOptions::FUSION}));
+  ASSERT_OK_AND_ASSIGN(
+      int64_t concurrent_size,
+      CompileAndGetTempSize(DebugOptions::CONCURRENT, {DebugOptions::FUSION}));
+  EXPECT_GT(concurrent_size, sequential_size);
 }
 
 }  // namespace
