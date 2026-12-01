@@ -1,22 +1,55 @@
 // RUN: xla-opt %s --legalize-stablehlo-to-tensor-ir --split-input-file | FileCheck %s
 
-// CHECK-LABEL: nv_tensor_ir.graph @matmul
+// CHECK-LABEL: nv_tensor_ir.graph @matmul_without_precision
 // CHECK-SAME: (%[[LHS:.*]]: tensor<8x16xf32>, %[[RHS:.*]]: tensor<16x32xf32>) -> tensor<8x32xf32>
 // CHECK-NEXT: %[[RES:.*]] = matmul(%[[LHS]], %[[RHS]]) input_precision = <tf32> : (tensor<8x16xf32>, tensor<16x32xf32>) -> tensor<8x32xf32>
 // CHECK-NEXT: results %[[RES]] : tensor<8x32xf32>
-func.func @matmul(%arg0: tensor<8x16xf32>, %arg1: tensor<16x32xf32>) -> tensor<8x32xf32> {
+func.func @matmul_without_precision(%arg0: tensor<8x16xf32>, %arg1: tensor<16x32xf32>) -> tensor<8x32xf32> {
   %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0] : (tensor<8x16xf32>, tensor<16x32xf32>) -> tensor<8x32xf32>
   return %0 : tensor<8x32xf32>
 }
 
 // -----
 
-// CHECK-LABEL: nv_tensor_ir.graph @matmul
+// CHECK-LABEL: nv_tensor_ir.graph @matmul_default_precision
+// CHECK-SAME: (%[[LHS:.*]]: tensor<8x16xf32>, %[[RHS:.*]]: tensor<16x32xf32>) -> tensor<8x32xf32>
+// CHECK-NEXT: %[[RES:.*]] = matmul(%[[LHS]], %[[RHS]]) input_precision = <tf32> : (tensor<8x16xf32>, tensor<16x32xf32>) -> tensor<8x32xf32>
+// CHECK-NEXT: results %[[RES]] : tensor<8x32xf32>
+func.func @matmul_default_precision(%arg0: tensor<8x16xf32>, %arg1: tensor<16x32xf32>) -> tensor<8x32xf32> {
+  %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] : (tensor<8x16xf32>, tensor<16x32xf32>) -> tensor<8x32xf32>
+  return %0 : tensor<8x32xf32>
+}
+
+// -----
+
+// CHECK-LABEL: nv_tensor_ir.graph @matmul_highest_precision
 // CHECK-SAME: (%[[LHS:.*]]: tensor<8x16xf32>, %[[RHS:.*]]: tensor<16x32xf32>) -> tensor<8x32xf32>
 // CHECK-NEXT: %[[RES:.*]] = matmul(%[[LHS]], %[[RHS]]) : (tensor<8x16xf32>, tensor<16x32xf32>) -> tensor<8x32xf32>
 // CHECK-NEXT: results %[[RES]] : tensor<8x32xf32>
-func.func @matmul(%arg0: tensor<8x16xf32>, %arg1: tensor<16x32xf32>) -> tensor<8x32xf32> {
+func.func @matmul_highest_precision(%arg0: tensor<8x16xf32>, %arg1: tensor<16x32xf32>) -> tensor<8x32xf32> {
   %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0], precision = [HIGHEST, HIGHEST] : (tensor<8x16xf32>, tensor<16x32xf32>) -> tensor<8x32xf32>
+  return %0 : tensor<8x32xf32>
+}
+
+// -----
+
+// CHECK-LABEL: nv_tensor_ir.graph @matmul_mixed_precision_ieee_f32
+// CHECK-SAME: (%[[LHS:.*]]: tensor<8x16xf32>, %[[RHS:.*]]: tensor<16x32xf32>) -> tensor<8x32xf32>
+// CHECK-NEXT: %[[RES:.*]] = matmul(%[[LHS]], %[[RHS]]) : (tensor<8x16xf32>, tensor<16x32xf32>) -> tensor<8x32xf32>
+// CHECK-NEXT: results %[[RES]] : tensor<8x32xf32>
+func.func @matmul_mixed_precision_ieee_f32(%arg0: tensor<8x16xf32>, %arg1: tensor<16x32xf32>) -> tensor<8x32xf32> {
+  %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0], precision = [DEFAULT, HIGHEST] : (tensor<8x16xf32>, tensor<16x32xf32>) -> tensor<8x32xf32>
+  return %0 : tensor<8x32xf32>
+}
+
+// -----
+
+// CHECK-LABEL: nv_tensor_ir.graph @matmul_mixed_precision_tf32_f32
+// CHECK-SAME: (%[[LHS:.*]]: tensor<8x16xf32>, %[[RHS:.*]]: tensor<16x32xf32>) -> tensor<8x32xf32>
+// CHECK-NEXT: %[[RES:.*]] = matmul(%[[LHS]], %[[RHS]]) input_precision = <tf32> : (tensor<8x16xf32>, tensor<16x32xf32>) -> tensor<8x32xf32>
+// CHECK-NEXT: results %[[RES]] : tensor<8x32xf32>
+func.func @matmul_mixed_precision_tf32_f32(%arg0: tensor<8x16xf32>, %arg1: tensor<16x32xf32>) -> tensor<8x32xf32> {
+  %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0], precision = [DEFAULT, HIGH] : (tensor<8x16xf32>, tensor<16x32xf32>) -> tensor<8x32xf32>
   return %0 : tensor<8x32xf32>
 }
 
@@ -236,17 +269,4 @@ func.func @matmul_multiple_contracting_dims(%arg0: tensor<4x8x16xf32>, %arg1: te
 func.func @matmul_trailing_batch_dim(%arg0: tensor<4x8x16xf32>, %arg1: tensor<16x8x32xf32>) -> tensor<8x4x32xf32> {
   %0 = stablehlo.dot_general %arg0, %arg1, batching_dims = [1] x [1], contracting_dims = [2] x [0] : (tensor<4x8x16xf32>, tensor<16x8x32xf32>) -> tensor<8x4x32xf32>
   return %0 : tensor<8x4x32xf32>
-}
-
-// -----
-
-// An all-DEFAULT precision_config asks for nothing in particular, so it is
-// accepted and dropped. Anything else is rejected, see the invalid tests.
-// CHECK-LABEL: nv_tensor_ir.graph @matmul_default_precision
-// CHECK-SAME: (%[[LHS:.*]]: tensor<8x16xf32>, %[[RHS:.*]]: tensor<16x32xf32>) -> tensor<8x32xf32>
-// CHECK-NEXT: %[[RES:.*]] = matmul(%[[LHS]], %[[RHS]]) input_precision = <tf32> : (tensor<8x16xf32>, tensor<16x32xf32>) -> tensor<8x32xf32>
-// CHECK-NEXT: results %[[RES]] : tensor<8x32xf32>
-func.func @matmul_default_precision(%arg0: tensor<8x16xf32>, %arg1: tensor<16x32xf32>) -> tensor<8x32xf32> {
-  %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] : (tensor<8x16xf32>, tensor<16x32xf32>) -> tensor<8x32xf32>
-  return %0 : tensor<8x32xf32>
 }

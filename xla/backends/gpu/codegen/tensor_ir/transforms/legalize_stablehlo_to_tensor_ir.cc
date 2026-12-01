@@ -1244,7 +1244,7 @@ mlir::Value MaybeReshape(mlir::ConversionPatternRewriter& rewriter,
 //
 // Returns failure if `precision_config` has more than two entries.
 llvm::FailureOr<llvm::SmallVector<mlir::stablehlo::Precision>>
-extractPrecisionsFromDotOp(std::optional<mlir::ArrayAttr> precision_config) {
+ExtractPrecisionsFromDotOp(std::optional<mlir::ArrayAttr> precision_config) {
   const unsigned expectedNumberAttrs = 2;
 
   llvm::SmallVector<mlir::stablehlo::Precision> precisions(
@@ -1268,7 +1268,7 @@ extractPrecisionsFromDotOp(std::optional<mlir::ArrayAttr> precision_config) {
 // Returns the input precision attribute for nv_tensor_ir.matmul.
 //
 // `lhs_type`, `rhs_type` and `result_type` are element types. `precisions`
-// holds the operand precisions from `extractPrecisionsFromDotOp`.
+// holds the operand precisions from `ExtractPrecisionsFromDotOp`.
 //
 // Returns TF32 when all of these conditions are true:
 //   - `lhs_type`, `rhs_type` and `result_type` are f32.
@@ -1276,19 +1276,20 @@ extractPrecisionsFromDotOp(std::optional<mlir::ArrayAttr> precision_config) {
 //   - tf32 support was enabled
 //
 // Otherwise, returns a null attribute.
-mlir::nv_tensor_ir::InputPrecisionAttr getTensorMatmulPrecisionAttr(
-    MLIRContext* ctx, Type lhs_type, Type rhs_type, Type result_type,
+mlir::nv_tensor_ir::InputPrecisionAttr GetTensorMatmulPrecisionAttr(
+    mlir::MLIRContext* ctx, mlir::Type lhs_type, mlir::Type rhs_type,
+    mlir::Type result_type,
     llvm::ArrayRef<mlir::stablehlo::Precision> precisions) {
   if (lhs_type.isF32() && (lhs_type == rhs_type)) {
     if (result_type.isF32()) {
-      auto isHighestPrecision =
-          llvm::any_of(precisions, [](mlir::stablehlo::Precision p) {
-            return p == mlir::stablehlo::Precision::HIGHEST;
+      auto allBelowHighest =
+          llvm::all_of(precisions, [](mlir::stablehlo::Precision p) {
+            return p <= mlir::stablehlo::Precision::HIGH;
           });
       bool isTF32enabled = tsl::tensor_float_32_execution_enabled();
       // Every f32 dot now gets TF32 inputs unless the precision is HIGHEST
       // and tf32 was enabled
-      if (!isHighestPrecision && isTF32enabled) {
+      if (allBelowHighest && isTF32enabled) {
         return mlir::nv_tensor_ir::InputPrecisionAttr::get(
             ctx, mlir::nv_tensor_ir::InputPrecision::TF32);
       }
@@ -1410,7 +1411,7 @@ mlir::LogicalResult LowerDotToMatmul(
   matmul_shape.push_back(lhs_free_size);
   matmul_shape.push_back(rhs_free_size);
 
-  auto precisionAttr = getTensorMatmulPrecisionAttr(
+  auto precisionAttr = GetTensorMatmulPrecisionAttr(
       op->getContext(), lhs_type.getElementType(), rhs_type.getElementType(),
       result_type.getElementType(), precisions);
 
@@ -1445,7 +1446,7 @@ struct DotGeneralOpConversion
     // Note that if the algorithm fields are set, precision_config must be
     // `DEFAULT`. However, we currently reject DotGeneralOps with the algorithm
     // being set
-    auto precisions = extractPrecisionsFromDotOp(op.getPrecisionConfig());
+    auto precisions = ExtractPrecisionsFromDotOp(op.getPrecisionConfig());
     if (mlir::failed(precisions)) {
       return rewriter.notifyMatchFailure(
           op, "failed to extract expected number of precision attributes");
@@ -1479,10 +1480,10 @@ struct DotOpConversion
       return rewriter.notifyMatchFailure(op, "failed to convert result type");
     }
 
-    auto precisions = extractPrecisionsFromDotOp(op.getPrecisionConfig());
+    auto precisions = ExtractPrecisionsFromDotOp(op.getPrecisionConfig());
     if (mlir::failed(precisions)) {
       return rewriter.notifyMatchFailure(
-          op, "failed to extract expected numnber of precision attributes");
+          op, "failed to extract expected number of precision attributes");
     }
     auto lhs_type =
         mlir::dyn_cast<mlir::RankedTensorType>(adaptor.getLhs().getType());
