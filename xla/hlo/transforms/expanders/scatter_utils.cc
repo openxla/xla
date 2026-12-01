@@ -16,11 +16,13 @@ limitations under the License.
 #include "xla/hlo/transforms/expanders/scatter_utils.h"
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <vector>
 
 #include "absl/algorithm/container.h"
-#include "absl/log/check.h"
+#include "absl/container/flat_hash_set.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -34,8 +36,6 @@ limitations under the License.
 #include "xla/service/hlo_creation_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
-#include "xla/tsl/platform/errors.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -161,14 +161,50 @@ absl::StatusOr<HloComputation*> CallAndGetOutput(HloComputation* original,
 
 absl::StatusOr<HloComputation*> CallComputationAndGetIthOutputWithBinaryParams(
     HloComputation* original, int output_index) {
+  if (original == nullptr || original->root_instruction() == nullptr) {
+    return absl::InvalidArgumentError("Null scatter combiner.");
+  }
   HloInstruction* original_root = original->root_instruction();
+  int64_t num_params = original->num_parameters();
   if (!original_root->shape().IsTuple()) {
+    if (output_index != 0 || num_params != 2) {
+      return absl::InvalidArgumentError("Invalid scalar scatter combiner.");
+    }
     return original;
   }
-  int64_t num_params = original->num_parameters();
   int64_t num_outputs = original_root->shape().tuple_shapes().size();
-
-  CHECK_EQ(num_params / 2, num_outputs);
+  if (original->parent() == nullptr || output_index < 0 ||
+      output_index >= num_outputs || num_params % 2 != 0 ||
+      num_params / 2 != num_outputs) {
+    return absl::InvalidArgumentError("Invalid variadic scatter combiner.");
+  }
+  const int64_t rhs_index = output_index + num_outputs;
+  const HloInstruction* out = original_root->opcode() == HloOpcode::kTuple
+                                  ? original_root->operand(output_index)
+                                  : original_root;
+  std::vector<const HloInstruction*> stack = {out};
+  absl::flat_hash_set<const HloInstruction*> seen = {out};
+  while (!stack.empty()) {
+    const HloInstruction* h = stack.back();
+    stack.pop_back();
+    if (h->opcode() == HloOpcode::kParameter &&
+        h->parameter_number() != output_index &&
+        h->parameter_number() != rhs_index) {
+      return absl::InvalidArgumentError("Cross-coupled scatter combiner.");
+    }
+    for (const HloInstruction* op : h->operands()) {
+      if (seen.insert(op).second) {
+        stack.push_back(op);
+      }
+    }
+  }
+  for (int64_t i = 0; i < num_params; ++i) {
+    const Shape& s = original->parameter_instruction(i)->shape();
+    if (i != output_index && i != rhs_index &&
+        (!s.IsArray() || s.is_unbounded_dynamic())) {
+      return absl::InvalidArgumentError("Invalid unused combiner parameter.");
+    }
+  }
   HloComputation* new_comp = [&] {
     HloComputation::Builder builder(
         absl::StrCat(original->name(), ".dup.", output_index));
@@ -177,18 +213,23 @@ absl::StatusOr<HloComputation*> CallComputationAndGetIthOutputWithBinaryParams(
     builder.AddInstruction(HloInstruction::CreateParameter(
         0, original_param_lhs->shape(), original_param_lhs->name()));
     HloInstruction* original_param_rhs =
-        original->parameter_instruction(output_index + num_outputs);
+        original->parameter_instruction(rhs_index);
     builder.AddInstruction(HloInstruction::CreateParameter(
         1, original_param_rhs->shape(), original_param_rhs->name()));
-    return original->parent()->AddEmbeddedComputation(builder.Build());
+    HloComputation* c =
+        original->parent()->AddEmbeddedComputation(builder.Build());
+    c->SetExecutionThread(original->execution_thread());
+    return c;
   }();
   std::vector<HloInstruction*> operands;
   operands.reserve(num_params);
-  for (int i = 0; i < num_outputs; ++i) {
-    operands.push_back(new_comp->parameter_instruction(0));
-  }
-  for (int i = 0; i < num_outputs; ++i) {
-    operands.push_back(new_comp->parameter_instruction(1));
+  for (int64_t i = 0; i < num_params; ++i) {
+    const Shape& s = original->parameter_instruction(i)->shape();
+    operands.push_back(
+        i == output_index ? new_comp->parameter_instruction(0)
+        : i == rhs_index
+            ? new_comp->parameter_instruction(1)
+            : BroadcastZeros(new_comp, ShapeUtil::MakeStaticShape(s)));
   }
 
   HloInstruction* call_original = new_comp->AddInstruction(
@@ -201,6 +242,23 @@ absl::StatusOr<HloComputation*> CallComputationAndGetIthOutputWithBinaryParams(
           HloInstruction::CreateGetTupleElement(call_original, output_index)),
       /*accept_different_shape=*/true);
   ABSL_RETURN_IF_ERROR(CallInliner::Inline(call_original).status());
+  HloInstruction* r = new_comp->root_instruction();
+  if (r->opcode() == HloOpcode::kGetTupleElement &&
+      r->operand(0)->opcode() == HloOpcode::kTuple &&
+      !r->HasControlDependencies() &&
+      !r->operand(0)->HasControlDependencies()) {
+    new_comp->set_root_instruction(
+        r->mutable_operand(0)->mutable_operand(output_index),
+        /*accept_different_shape=*/true);
+  }
+  for (auto post = new_comp->MakeInstructionPostOrder(); !post.empty();
+       post.pop_back()) {
+    HloInstruction* h = post.back();
+    if (h->user_count() == 0 && h != new_comp->root_instruction() &&
+        !h->HasSideEffect() && new_comp->IsSafelyRemovable(h)) {
+      ABSL_RETURN_IF_ERROR(new_comp->RemoveInstruction(h));
+    }
+  }
   return new_comp;
 }
 
@@ -211,21 +269,41 @@ int64_t ScatterIndicesCount(const HloScatterInstruction* scatter) {
   const ScatterDimensionNumbers& dim_numbers =
       scatter->scatter_dimension_numbers();
   int64_t scatter_loop_trip_count = 1;
+  bool overflow = false;
   for (int64_t i = 0, e = scatter_indices_shape.dimensions().size(); i < e;
        i++) {
     if (i != dim_numbers.index_vector_dim()) {
-      scatter_loop_trip_count *= scatter_indices_shape.dimensions(i);
+      const int64_t dim = scatter_indices_shape.dimensions(i);
+      if (dim == 0) {
+        return 0;
+      }
+      if (dim < 0 ||
+          scatter_loop_trip_count > std::numeric_limits<int64_t>::max() / dim) {
+        overflow = true;
+      } else if (!overflow) {
+        scatter_loop_trip_count *= dim;
+      }
     }
   }
-  return scatter_loop_trip_count;
+  return overflow ? std::numeric_limits<int64_t>::max()
+                  : scatter_loop_trip_count;
 }
 
 bool IsScatterCombinerAssociative(const HloComputation* combiner) {
   // Consider simple binary combiner functions only.
-  if (combiner->instruction_count() != 3) {
+  if (combiner == nullptr || combiner->instruction_count() != 3 ||
+      combiner->num_parameters() != 2) {
     return false;
   }
-  switch (combiner->root_instruction()->opcode()) {
+  const HloInstruction* root = combiner->root_instruction();
+  const HloInstruction* p0 = combiner->parameter_instruction(0);
+  const HloInstruction* p1 = combiner->parameter_instruction(1);
+  if (!root->shape().IsArray() || root->operand_count() != 2 ||
+      !((root->operand(0) == p0 && root->operand(1) == p1) ||
+        (root->operand(0) == p1 && root->operand(1) == p0))) {
+    return false;
+  }
+  switch (root->opcode()) {
     // Minimum and Maximum are common associative combiners.
     case HloOpcode::kMinimum:
     case HloOpcode::kMaximum:
@@ -233,9 +311,12 @@ bool IsScatterCombinerAssociative(const HloComputation* combiner) {
     // Other common combiners are associative at least for integer arithmetic.
     case HloOpcode::kAdd:
     case HloOpcode::kMultiply:
+      return root->shape().AreAllLeavesIntegers();
+    case HloOpcode::kAnd:
     case HloOpcode::kOr:
     case HloOpcode::kXor:
-      return combiner->root_instruction()->shape().AreAllLeavesIntegers();
+      return root->shape().AreAllLeavesIntegers() ||
+             root->shape().element_type() == PRED;
     default:
       return false;
   }
@@ -248,7 +329,7 @@ bool IsScatterDeterministic(const HloScatterInstruction* scatter) {
   if (IsScatterCombinerAssociative(scatter->to_apply())) {
     return true;
   }
-  if (ScatterIndicesCount(scatter) == 1) {
+  if (ScatterIndicesCount(scatter) <= 1) {
     return true;
   }
   return false;
