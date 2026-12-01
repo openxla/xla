@@ -31,10 +31,9 @@ void ImportCrossProgramPrefetches(const HloModule& hlo_module,
                                   bool flatten_computation_args_result,
                                   mlir::Builder builder);
 
-void ImportEntryComputationLayoutAndTiles(const HloModule& hlo_module,
-                                          mlir::ModuleOp module,
-                                          bool flatten_computation_args_result,
-                                          mlir::Builder builder);
+absl::Status ImportEntryComputationLayoutAndTiles(
+    const HloModule& hlo_module, mlir::ModuleOp module,
+    bool flatten_computation_args_result, mlir::Builder builder);
 
 void ImportFrontendAttributes(const HloModule& hlo_module,
                               mlir::ModuleOp module, mlir::Builder builder);

@@ -51,6 +51,26 @@ cc_library(
     ],
 )
 
+xla_cc_test(
+    name = "attribute_importer_test",
+    srcs = ["attribute_importer_test.cc"],
+    deps = [
+        ":attribute_importer",
+        ":hlo_to_mlir_hlo",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/parser:hlo_parser",
+        "//xla/service/llvm_ir:llvm_util",
+        "//xla/tsl/platform:test_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest",
+        "@llvm-project//mlir:IR",
+    ],
+)
+
 cc_library(
     name = "async_importer",
     srcs = ["async_importer.cc"],

@@ -676,6 +676,10 @@ absl::StatusOr<mlir::ArrayAttr> ExtractLayoutsFromShapes(
     }
 
     const xla::Layout& xla_layout = shape_and_layout.layout();
+    if (!xla_layout.bit_planes().empty()) {
+      return Unimplemented(
+          "Bit-plane layout support in MHLO is not implemented.");
+    }
 
     llvm::SmallVector<int64_t> layout;
     for (int64_t dim_index : xla_layout.minor_to_major()) {
@@ -711,6 +715,10 @@ absl::StatusOr<mlir::ArrayAttr> ExtractTilingsFromShapes(
     }
 
     const xla::Layout& xla_layout = shape_and_layout.layout();
+    if (!xla_layout.bit_planes().empty()) {
+      return Unimplemented(
+          "Bit-plane layout support in MHLO is not implemented.");
+    }
     std::vector<mlir::Attribute> tiles;
     tiles.reserve(xla_layout.tiles().size());
     for (const auto& tile : xla_layout.tiles()) {
