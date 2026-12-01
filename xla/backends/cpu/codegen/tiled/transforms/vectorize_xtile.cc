@@ -86,67 +86,211 @@ std::vector<xla::IndexingMap::Variable> GetVars(ValueRange values) {
   return vars;
 }
 
-xla::SymbolicMap GetBoundsCheckSymbolicMap(mlir::MLIRContext* ctx,
-                                           llvm::ArrayRef<int64_t> memref_shape,
-                                           llvm::ArrayRef<int64_t> tile_shape) {
-  int64_t rank = memref_shape.size();
-  llvm::SmallVector<SymbolicExpr> results;
-  results.reserve(rank);
-  for (auto [index, memref_and_tile_size] :
-       llvm::enumerate(llvm::zip(memref_shape, tile_shape))) {
-    auto [memref_dim, tile_dim] = memref_and_tile_size;
-    results.push_back(-xla::CreateDimExpr(index, ctx) + memref_dim - tile_dim);
+struct DimBounds {
+  // True if all tile accesses along this dimension are statically in bounds.
+  bool in_bounds = false;
+  // True if the starting offset along this dimension is statically >= 0.
+  bool non_negative = false;
+  // True if a full unmasked tile along this dimension is statically possible.
+  bool can_be_full_tile = true;
+};
+
+llvm::SmallVector<DimBounds> AnalyzeTileBounds(
+    ValueRange offsets, llvm::ArrayRef<int64_t> memref_shape,
+    llvm::ArrayRef<int64_t> full_tile_shape, llvm::ArrayRef<int64_t> strides) {
+  int64_t rank = full_tile_shape.size();
+  llvm::SmallVector<DimBounds> bounds(rank);
+  for (int64_t d = 0; d < rank; ++d) {
+    std::optional<Interval> range = GetRange(offsets[d]);
+    bool has_range = range.has_value() && range->IsFeasible();
+    bounds[d].non_negative = has_range && range->lower >= 0;
+    if (d >= memref_shape.size() ||
+        mlir::ShapedType::isDynamic(memref_shape[d])) {
+      continue;
+    }
+    int64_t mem_dim = memref_shape[d];
+    int64_t steps = full_tile_shape[d] - 1;
+    if (mem_dim <= 0 ||
+        (steps > 0 && strides[d] > 0 && steps > (mem_dim - 1) / strides[d])) {
+      bounds[d].can_be_full_tile = false;
+      continue;
+    }
+    if (has_range) {
+      int64_t max_full_offset = mem_dim - 1 - steps * strides[d];
+      bounds[d].in_bounds =
+          range->lower >= 0 && range->upper <= max_full_offset;
+      bounds[d].can_be_full_tile =
+          range->upper >= 0 && range->lower <= max_full_offset;
+    }
   }
-  return xla::SymbolicMap::Get(ctx, rank, 0, results);
+  return bounds;
 }
 
+bool HasNonUnitActiveStride(llvm::ArrayRef<int64_t> full_tile_shape,
+                            llvm::ArrayRef<int64_t> strides) {
+  for (auto [tile_dim, stride] : llvm::zip(full_tile_shape, strides)) {
+    if (tile_dim > 1 && stride != 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasStaticallyOutOfBoundsUnitDim(llvm::ArrayRef<int64_t> full_tile_shape,
+                                     llvm::ArrayRef<DimBounds> bounds) {
+  for (auto [tile_dim, dim_bounds] : llvm::zip(full_tile_shape, bounds)) {
+    if (tile_dim == 1 && !dim_bounds.can_be_full_tile) {
+      return true;
+    }
+  }
+  return false;
+}
+
+Value AndCond(mlir::OpBuilder& builder, mlir::Location loc, Value lhs,
+              Value rhs) {
+  return lhs != nullptr ? Value(ma::AndIOp::create(builder, loc, lhs, rhs))
+                        : rhs;
+}
+
+Value GetDimSizeValue(mlir::OpBuilder& builder, mlir::Location loc,
+                      Value memref, llvm::ArrayRef<int64_t> memref_shape,
+                      int64_t dim) {
+  if (!mlir::ShapedType::isDynamic(memref_shape[dim])) {
+    return ma::ConstantIndexOp::create(builder, loc, memref_shape[dim]);
+  }
+  return mlir::memref::DimOp::create(builder, loc, memref, dim);
+}
+
+// Emits a conjunction checking `0 <= offsets[d] < memref_shape[d]` for every
+// unit-tile dimension not already proven in bounds. Returns nullptr when all
+// unit-tile dimensions are statically in bounds.
+Value GetUnitDimsInBoundsCondition(mlir::OpBuilder& builder, mlir::Location loc,
+                                   ValueRange offsets, Value memref,
+                                   llvm::ArrayRef<int64_t> full_tile_shape,
+                                   llvm::ArrayRef<DimBounds> bounds) {
+  auto memref_shape = mlir::cast<mlir::MemRefType>(memref.getType()).getShape();
+  Value cond = nullptr;
+  Value zero = nullptr;
+  auto get_zero = [&]() {
+    if (zero == nullptr) {
+      zero = ma::ConstantIndexOp::create(builder, loc, 0);
+    }
+    return zero;
+  };
+  for (int64_t d = 0, rank = full_tile_shape.size(); d < rank; ++d) {
+    if (full_tile_shape[d] != 1 || bounds[d].in_bounds) {
+      continue;
+    }
+    if (!bounds[d].non_negative) {
+      Value ge_zero = ma::CmpIOp::create(builder, loc, ma::CmpIPredicate::sge,
+                                         offsets[d], get_zero());
+      cond = AndCond(builder, loc, cond, ge_zero);
+    }
+    Value dim_size = GetDimSizeValue(builder, loc, memref, memref_shape, d);
+    Value lt_dim = ma::CmpIOp::create(builder, loc, ma::CmpIPredicate::slt,
+                                      offsets[d], dim_size);
+    cond = AndCond(builder, loc, cond, lt_dim);
+  }
+  return cond;
+}
+
+// Emits a conjunction checking that a full unmasked tile fits in `memref`,
+// skipping dimensions already proven statically in bounds.
 Value GetIsInBoundsCondition(mlir::OpBuilder& builder, mlir::Location loc,
                              ValueRange offsets, Value memref,
-                             llvm::ArrayRef<int64_t> tile_shape) {
+                             llvm::ArrayRef<int64_t> full_tile_shape,
+                             llvm::ArrayRef<DimBounds> bounds) {
   auto memref_shape = mlir::cast<mlir::MemRefType>(memref.getType()).getShape();
+  mlir::MLIRContext* ctx = builder.getContext();
 
-  xla::SymbolicMap symbolic_map =
-      GetBoundsCheckSymbolicMap(builder.getContext(), memref_shape, tile_shape);
-
-  xla::IndexingMap indexing_map(symbolic_map,
-                                /*dimensions=*/GetVars(offsets),
-                                /*range_vars=*/{}, /*rt_vars=*/{});
-
-  auto apply_indexing =
-      xla::ApplyIndexingOp::create(builder, loc, offsets, indexing_map);
+  llvm::SmallVector<Value> checked_offsets;
+  llvm::SmallVector<SymbolicExpr> results;
+  for (int64_t d = 0, rank = full_tile_shape.size(); d < rank; ++d) {
+    if (bounds[d].in_bounds || mlir::ShapedType::isDynamic(memref_shape[d])) {
+      continue;
+    }
+    int64_t input_idx = checked_offsets.size();
+    checked_offsets.push_back(offsets[d]);
+    results.push_back(-xla::CreateDimExpr(input_idx, ctx) +
+                      (memref_shape[d] - full_tile_shape[d]));
+  }
 
   Value is_in_bounds = nullptr;
   Value zero = ma::ConstantIndexOp::create(builder, loc, 0);
-  for (Value val : apply_indexing.getResults()) {
-    Value cmp =
-        ma::CmpIOp::create(builder, loc, ma::CmpIPredicate::sge, val, zero);
-    is_in_bounds = is_in_bounds != nullptr
-                       ? ma::AndIOp::create(builder, loc, is_in_bounds, cmp)
-                       : cmp;
+  if (!checked_offsets.empty()) {
+    xla::SymbolicMap symbolic_map =
+        xla::SymbolicMap::Get(ctx, checked_offsets.size(), 0, results);
+    xla::IndexingMap indexing_map(symbolic_map,
+                                  /*dimensions=*/GetVars(checked_offsets),
+                                  /*range_vars=*/{}, /*rt_vars=*/{});
+    auto apply_indexing = xla::ApplyIndexingOp::create(
+        builder, loc, checked_offsets, indexing_map);
+    for (Value val : apply_indexing.getResults()) {
+      Value cmp =
+          ma::CmpIOp::create(builder, loc, ma::CmpIPredicate::sge, val, zero);
+      is_in_bounds = AndCond(builder, loc, is_in_bounds, cmp);
+    }
+  }
+
+  for (int64_t d = 0, rank = full_tile_shape.size(); d < rank; ++d) {
+    if (bounds[d].in_bounds) {
+      continue;
+    }
+    if (!bounds[d].non_negative) {
+      Value ge_zero = ma::CmpIOp::create(builder, loc, ma::CmpIPredicate::sge,
+                                         offsets[d], zero);
+      is_in_bounds = AndCond(builder, loc, is_in_bounds, ge_zero);
+    }
+    if (mlir::ShapedType::isDynamic(memref_shape[d])) {
+      Value dim_size = mlir::memref::DimOp::create(builder, loc, memref, d);
+      Value tile_size =
+          ma::ConstantIndexOp::create(builder, loc, full_tile_shape[d]);
+      Value rem = ma::SubIOp::create(builder, loc, dim_size, tile_size);
+      Value fits = ma::CmpIOp::create(builder, loc, ma::CmpIPredicate::sle,
+                                      offsets[d], rem);
+      is_in_bounds = AndCond(builder, loc, is_in_bounds, fits);
+    }
   }
   return is_in_bounds;
 }
 
+// Emits a mask for a partial tile whose unchecked unit dimensions have already
+// been guarded by `GetUnitDimsInBoundsCondition`.
 Value GetMask(mlir::OpBuilder& builder, mlir::Location loc, ValueRange offsets,
-              Value memref, mlir::VectorType vector_type) {
+              Value memref, llvm::ArrayRef<int64_t> full_tile_shape,
+              llvm::ArrayRef<DimBounds> bounds) {
   auto memref_shape = mlir::cast<mlir::MemRefType>(memref.getType()).getShape();
-  auto tile_shape = vector_type.getShape();
-  int64_t rank = memref_shape.size();
+  int64_t rank = full_tile_shape.size();
 
   llvm::SmallVector<Value> mask_dims;
   mask_dims.reserve(rank);
-  Value zero = ma::ConstantIndexOp::create(builder, loc, 0);
-  for (auto [memref_dim, tile_dim, offset] :
-       llvm::zip(memref_shape, tile_shape, offsets)) {
+  Value zero = nullptr;
+  for (int64_t d = 0; d < rank; ++d) {
+    int64_t tile_dim = full_tile_shape[d];
     Value tile_size = ma::ConstantIndexOp::create(builder, loc, tile_dim);
-    Value dim_size = ma::ConstantIndexOp::create(builder, loc, memref_dim);
-    Value rem = ma::SubIOp::create(builder, loc, dim_size, offset);
+    if (bounds[d].in_bounds || tile_dim == 1) {
+      mask_dims.push_back(tile_size);
+      continue;
+    }
+    if (zero == nullptr) {
+      zero = ma::ConstantIndexOp::create(builder, loc, 0);
+    }
+    Value dim_size = GetDimSizeValue(builder, loc, memref, memref_shape, d);
+    Value effective_offset = offsets[d];
+    if (!bounds[d].non_negative) {
+      // Clamp negative offsets so `dim_size - effective_offset` cannot overflow
+      // while preserving upper-bound masking (negative lanes are rejected by
+      // `in_bounds = false`).
+      Value min_offset = ma::SubIOp::create(builder, loc, dim_size, tile_size);
+      effective_offset =
+          ma::MaxSIOp::create(builder, loc, effective_offset, min_offset);
+    }
+    Value rem = ma::SubIOp::create(builder, loc, dim_size, effective_offset);
     Value min_val = ma::MinSIOp::create(builder, loc, tile_size, rem);
     Value max_val = ma::MaxSIOp::create(builder, loc, zero, min_val);
     mask_dims.push_back(max_val);
   }
-  auto mask_type =
-      mlir::VectorType::get(vector_type.getShape(), builder.getI1Type());
+  auto mask_type = mlir::VectorType::get(full_tile_shape, builder.getI1Type());
   return mv::CreateMaskOp::create(builder, loc, mask_type, mask_dims);
 }
 
@@ -155,82 +299,107 @@ mlir::ArrayAttr GetInBoundsAttr(mlir::OpBuilder& builder, int64_t rank,
   return builder.getBoolArrayAttr(llvm::SmallVector<bool>(rank, in_bounds));
 }
 
+mlir::ArrayAttr GetPartialInBoundsAttr(mlir::OpBuilder& builder,
+                                       llvm::ArrayRef<int64_t> full_tile_shape,
+                                       llvm::ArrayRef<DimBounds> bounds) {
+  llvm::SmallVector<bool> flags;
+  flags.reserve(full_tile_shape.size());
+  for (auto [tile_dim, dim_bounds] : llvm::zip(full_tile_shape, bounds)) {
+    flags.push_back(dim_bounds.in_bounds || tile_dim == 1);
+  }
+  return builder.getBoolArrayAttr(flags);
+}
+
+Value ShapeCastIfNeeded(mlir::OpBuilder& builder, mlir::Location loc,
+                        Value vector, mlir::VectorType target_type) {
+  if (vector.getType() == target_type) {
+    return vector;
+  }
+  return mv::ShapeCastOp::create(builder, loc, target_type, vector);
+}
+
 struct EmitElementsResult {
   ms::LoopNest loop_nest;
   llvm::SmallVector<Value> ubs;
 };
 
+// Emits a tight loop nest over non-unit dimensions (`active_dims`), leaving
+// unit-tile dimensions fixed at their base `offsets` (assumed already checked).
 template <typename BodyFn>
 EmitElementsResult EmitElements(mlir::OpBuilder& builder, mlir::Location loc,
-                                llvm::ArrayRef<int64_t> shape,
+                                llvm::ArrayRef<int64_t> active_dims,
+                                llvm::ArrayRef<int64_t> full_tile_shape,
                                 ValueRange offsets,
                                 llvm::ArrayRef<int64_t> strides,
                                 llvm::ArrayRef<int64_t> memref_shape,
                                 ValueRange iter_args, BodyFn&& body_fn) {
-  int64_t rank = shape.size();
+  int64_t active_rank = active_dims.size();
   mlir::MLIRContext* ctx = builder.getContext();
 
-  // Compute lbs and ubs via apply_indexing.
-  // lb_d = max(0, ceil_div(-offset_d, stride_d))
-  // ub_d = min(shape_d, max(0, ceil_div(memref_shape_d - offset_d, stride_d)))
+  llvm::SmallVector<Value> active_offsets;
+  active_offsets.reserve(active_rank);
+  for (int64_t d : active_dims) {
+    active_offsets.push_back(offsets[d]);
+  }
+
+  // Compute lbs and ubs via apply_indexing over active dimensions only.
+  // lb_j = max(0, ceil_div(-offset_d, stride_d))
+  // ub_j = min(shape_d, max(0, ceil_div(memref_shape_d - offset_d, stride_d)))
   llvm::SmallVector<SymbolicExpr> bound_exprs;
-  bound_exprs.reserve(2 * rank);
-  for (int64_t d = 0; d < rank; ++d) {
-    SymbolicExpr offset_expr = xla::CreateDimExpr(d, ctx);
+  bound_exprs.reserve(2 * active_rank);
+  for (auto [j, d] : llvm::enumerate(active_dims)) {
+    SymbolicExpr offset_expr = xla::CreateDimExpr(j, ctx);
     SymbolicExpr lb = (-offset_expr).ceilDiv(strides[d]).max(0);
-    SymbolicExpr ub = xla::CreateSymbolicConstant(shape[d], ctx);
+    SymbolicExpr ub = xla::CreateSymbolicConstant(full_tile_shape[d], ctx);
     if (d < memref_shape.size() &&
         !mlir::ShapedType::isDynamic(memref_shape[d])) {
       SymbolicExpr rem = -offset_expr + memref_shape[d];
-      ub = rem.ceilDiv(strides[d]).max(0).min(shape[d]);
+      ub = rem.ceilDiv(strides[d]).max(0).min(full_tile_shape[d]);
     }
     bound_exprs.push_back(lb);
     bound_exprs.push_back(ub);
   }
 
   xla::SymbolicMap bounds_map =
-      xla::SymbolicMap::Get(ctx, rank, 0, bound_exprs);
+      xla::SymbolicMap::Get(ctx, active_rank, 0, bound_exprs);
   xla::IndexingMap bounds_indexing_map(bounds_map,
-                                       /*dimensions=*/GetVars(offsets),
+                                       /*dimensions=*/GetVars(active_offsets),
                                        /*range_vars=*/{}, /*rt_vars=*/{});
-  auto bounds_indexing_op =
-      xla::ApplyIndexingOp::create(builder, loc, offsets, bounds_indexing_map);
+  auto bounds_indexing_op = xla::ApplyIndexingOp::create(
+      builder, loc, active_offsets, bounds_indexing_map);
 
   llvm::SmallVector<Value> lbs;
   llvm::SmallVector<Value> ubs;
   llvm::SmallVector<Value> steps;
-  lbs.reserve(rank);
-  ubs.reserve(rank);
-  steps.reserve(rank);
+  lbs.reserve(active_rank);
+  ubs.reserve(active_rank);
+  steps.reserve(active_rank);
 
   Value one = ma::ConstantIndexOp::create(builder, loc, 1);
-  for (int64_t d = 0; d < rank; ++d) {
-    lbs.push_back(bounds_indexing_op.getResult(2 * d));
-    ubs.push_back(bounds_indexing_op.getResult(2 * d + 1));
+  for (int64_t j = 0; j < active_rank; ++j) {
+    lbs.push_back(bounds_indexing_op.getResult(2 * j));
+    ubs.push_back(bounds_indexing_op.getResult(2 * j + 1));
     steps.push_back(one);
   }
 
-  // memref_coords indexing map: (offsets, ivs) -> offsets + ivs * strides
-  // First rank dims are offsets, next rank dims are ivs.
+  // Active memref coordinates: (active_offsets, ivs) -> offset + iv * stride.
   llvm::SmallVector<SymbolicExpr> coord_exprs;
-  coord_exprs.reserve(rank);
-  for (int64_t d = 0; d < rank; ++d) {
-    SymbolicExpr offset_expr = xla::CreateDimExpr(d, ctx);
-    SymbolicExpr iv_expr = xla::CreateDimExpr(rank + d, ctx);
+  coord_exprs.reserve(active_rank);
+  for (auto [j, d] : llvm::enumerate(active_dims)) {
+    SymbolicExpr offset_expr = xla::CreateDimExpr(j, ctx);
+    SymbolicExpr iv_expr = xla::CreateDimExpr(active_rank + j, ctx);
     coord_exprs.push_back(offset_expr + iv_expr * strides[d]);
   }
   xla::SymbolicMap coords_map =
-      xla::SymbolicMap::Get(ctx, 2 * rank, 0, coord_exprs);
-
-  llvm::SmallVector<Value> operands;
-  operands.reserve(2 * rank);
-  operands.append(offsets.begin(), offsets.end());
+      xla::SymbolicMap::Get(ctx, 2 * active_rank, 0, coord_exprs);
 
   ms::LoopNest loop_nest = ms::buildLoopNest(
       builder, loc, lbs, ubs, steps, iter_args,
       [&](mlir::OpBuilder& b, mlir::Location loc, ValueRange ivs,
           ValueRange loop_iter_args) -> ms::ValueVector {
-        llvm::SmallVector<Value> all_operands = operands;
+        llvm::SmallVector<Value> all_operands;
+        all_operands.reserve(2 * active_rank);
+        all_operands.append(active_offsets.begin(), active_offsets.end());
         all_operands.append(ivs.begin(), ivs.end());
         xla::IndexingMap coords_indexing_map(
             coords_map,
@@ -238,7 +407,11 @@ EmitElementsResult EmitElements(mlir::OpBuilder& builder, mlir::Location loc,
             /*range_vars=*/{}, /*rt_vars=*/{});
         auto coords_op = xla::ApplyIndexingOp::create(b, loc, all_operands,
                                                       coords_indexing_map);
-        return body_fn(b, loc, ivs, coords_op.getResults(), loop_iter_args);
+        llvm::SmallVector<Value> memref_coords(offsets.begin(), offsets.end());
+        for (auto [j, d] : llvm::enumerate(active_dims)) {
+          memref_coords[d] = coords_op.getResult(j);
+        }
+        return body_fn(b, loc, ivs, memref_coords, loop_iter_args);
       });
   return {loop_nest, ubs};
 }
@@ -253,104 +426,228 @@ struct ConvertExtractTile
     mlir::Location loc = op.getLoc();
     mlir::VectorType result_vector_type = mlir::cast<mlir::VectorType>(
         this->getTypeConverter()->convertType(op.getType()));
+    mlir::Type element_type = result_vector_type.getElementType();
 
     ValueRange offsets = adaptor.getOffsets();
     Value source_memref = adaptor.getSource();
     auto source_memref_type =
         mlir::cast<mlir::MemRefType>(source_memref.getType());
+    llvm::ArrayRef<int64_t> full_tile_shape = op.getFullTileShape();
+    llvm::ArrayRef<int64_t> strides = op.getStrides();
+    llvm::SmallVector<DimBounds> bounds = AnalyzeTileBounds(
+        offsets, source_memref_type.getShape(), full_tile_shape, strides);
 
-    Value pad = ma::ConstantOp::create(
-        rewriter, loc, result_vector_type.getElementType(),
-        rewriter.getZeroAttr(result_vector_type.getElementType()));
-
-    if (llvm::any_of(op.getStrides(), llvm::not_equal_to<int64_t>(1))) {
-      auto buffer_type = mlir::MemRefType::get(
-          result_vector_type.getShape(), result_vector_type.getElementType());
-      Value buffer = mlir::memref::AllocaOp::create(rewriter, loc, buffer_type);
-
-      EmitElementsResult emit_result = EmitElements(
-          rewriter, loc, result_vector_type.getShape(), offsets,
-          op.getStrides(), source_memref_type.getShape(), ValueRange{},
-          [&](mlir::OpBuilder& b, mlir::Location loc, ValueRange ivs,
-              ValueRange memref_coords,
-              ValueRange loop_iter_args) -> ms::ValueVector {
-            Value elem = mlir::memref::LoadOp::create(b, loc, source_memref,
-                                                      memref_coords);
-            mlir::memref::StoreOp::create(b, loc, elem, buffer, ivs);
-            return {};
-          });
-
-      llvm::SmallVector<Value> zero_indices(
-          result_vector_type.getRank(),
-          ma::ConstantIndexOp::create(rewriter, loc, 0));
-      mlir::AffineMap permutation_map =
-          mv::getTransferMinorIdentityMap(buffer_type, result_vector_type);
-      auto permutation_map_attr = mlir::AffineMapAttr::get(permutation_map);
-      mlir::ArrayAttr out_of_bounds_attr =
-          GetInBoundsAttr(rewriter, result_vector_type.getRank(), false);
-
-      auto mask_type = mlir::VectorType::get(result_vector_type.getShape(),
-                                             rewriter.getI1Type());
-      Value mask =
-          mv::CreateMaskOp::create(rewriter, loc, mask_type, emit_result.ubs);
-
-      Value result_vec = mv::TransferReadOp::create(
-          rewriter, loc, result_vector_type, buffer, zero_indices,
-          permutation_map_attr, pad, mask, out_of_bounds_attr);
-
-      rewriter.replaceOp(op, result_vec);
+    if (HasStaticallyOutOfBoundsUnitDim(full_tile_shape, bounds)) {
+      rewriter.replaceOpWithNewOp<ma::ConstantOp>(
+          op, result_vector_type, rewriter.getZeroAttr(result_vector_type));
       return mlir::success();
     }
 
-    if (result_vector_type.getRank() == 0) {
-      mlir::AffineMap permutation_map =
-          mlir::vector::getTransferMinorIdentityMap(
-              mlir::cast<mlir::ShapedType>(source_memref.getType()),
-              result_vector_type);
-      mlir::AffineMapAttr permutation_map_attr =
-          mlir::AffineMapAttr::get(permutation_map);
+    Value pad = ma::ConstantOp::create(rewriter, loc, element_type,
+                                       rewriter.getZeroAttr(element_type));
+
+    if (HasNonUnitActiveStride(full_tile_shape, strides)) {
+      llvm::SmallVector<int64_t> active_dims;
+      llvm::SmallVector<int64_t> active_shape;
+      bool all_active_non_negative = true;
+      for (int64_t d = 0, rank = full_tile_shape.size(); d < rank; ++d) {
+        if (full_tile_shape[d] > 1) {
+          active_dims.push_back(d);
+          active_shape.push_back(full_tile_shape[d]);
+          all_active_non_negative &= bounds[d].non_negative;
+        }
+      }
+      auto active_vector_type =
+          mlir::VectorType::get(active_shape, element_type);
+
+      auto emit_strided_read = [&](mlir::OpBuilder& b,
+                                   mlir::Location loc) -> Value {
+        auto buffer_type = mlir::MemRefType::get(active_shape, element_type);
+        Value buffer = mlir::memref::AllocaOp::create(b, loc, buffer_type);
+        Value zero = ma::ConstantIndexOp::create(b, loc, 0);
+        if (!all_active_non_negative) {
+          int64_t num_elements = active_vector_type.getNumElements();
+          Value flat_buffer = buffer;
+          if (active_shape.size() > 1) {
+            flat_buffer = mlir::memref::ReinterpretCastOp::create(
+                b, loc, buffer, b.getIndexAttr(0),
+                llvm::ArrayRef<mlir::OpFoldResult>{
+                    b.getIndexAttr(num_elements)},
+                llvm::ArrayRef<mlir::OpFoldResult>{b.getIndexAttr(1)});
+          }
+          Value one = ma::ConstantIndexOp::create(b, loc, 1);
+          Value total = ma::ConstantIndexOp::create(b, loc, num_elements);
+          ms::ForOp::create(b, loc, zero, total, one, ValueRange{},
+                            [&](mlir::OpBuilder& fb, mlir::Location floc,
+                                Value iv, ValueRange) {
+                              mlir::memref::StoreOp::create(
+                                  fb, floc, pad, flat_buffer, ValueRange{iv});
+                              ms::YieldOp::create(fb, floc);
+                            });
+        }
+
+        EmitElementsResult emit_result = EmitElements(
+            b, loc, active_dims, full_tile_shape, offsets, strides,
+            source_memref_type.getShape(), ValueRange{},
+            [&](mlir::OpBuilder& lb, mlir::Location lloc, ValueRange ivs,
+                ValueRange memref_coords, ValueRange) -> ms::ValueVector {
+              Value elem = mlir::memref::LoadOp::create(lb, lloc, source_memref,
+                                                        memref_coords);
+              mlir::memref::StoreOp::create(lb, lloc, elem, buffer, ivs);
+              return {};
+            });
+
+        llvm::SmallVector<Value> zero_indices(active_vector_type.getRank(),
+                                              zero);
+        auto permutation_map_attr = mlir::AffineMapAttr::get(
+            mv::getTransferMinorIdentityMap(buffer_type, active_vector_type));
+        mlir::ArrayAttr in_bounds_attr =
+            GetInBoundsAttr(b, active_vector_type.getRank(), true);
+        Value mask = nullptr;
+        if (all_active_non_negative) {
+          auto mask_type = mlir::VectorType::get(active_shape, b.getI1Type());
+          mask = mv::CreateMaskOp::create(b, loc, mask_type, emit_result.ubs);
+        }
+        return mv::TransferReadOp::create(b, loc, active_vector_type, buffer,
+                                          zero_indices, permutation_map_attr,
+                                          pad, mask, in_bounds_attr);
+      };
+
+      Value unit_cond = GetUnitDimsInBoundsCondition(
+          rewriter, loc, offsets, source_memref, full_tile_shape, bounds);
+      Value active_vec;
+      if (unit_cond == nullptr) {
+        active_vec = emit_strided_read(rewriter, loc);
+      } else {
+        active_vec =
+            ms::IfOp::create(
+                rewriter, loc, unit_cond,
+                [&](mlir::OpBuilder& b, mlir::Location loc) {
+                  ms::YieldOp::create(b, loc, emit_strided_read(b, loc));
+                },
+                [&](mlir::OpBuilder& b, mlir::Location loc) {
+                  Value zero_vec =
+                      ma::ConstantOp::create(b, loc, active_vector_type,
+                                             b.getZeroAttr(active_vector_type));
+                  ms::YieldOp::create(b, loc, zero_vec);
+                })
+                .getResult(0);
+      }
+      rewriter.replaceOp(
+          op, ShapeCastIfNeeded(rewriter, loc, active_vec, result_vector_type));
+      return mlir::success();
+    }
+
+    bool all_unit_dims =
+        llvm::all_of(full_tile_shape, [](int64_t dim) { return dim == 1; });
+    if (result_vector_type.getRank() == 0 || all_unit_dims) {
+      mlir::VectorType read_type =
+          result_vector_type.getRank() == 0
+              ? result_vector_type
+              : mlir::VectorType::get(full_tile_shape, element_type);
+      auto permutation_map_attr = mlir::AffineMapAttr::get(
+          mv::getTransferMinorIdentityMap(source_memref_type, read_type));
+      auto emit_unit_read = [&](mlir::OpBuilder& b,
+                                mlir::Location loc) -> Value {
+        mlir::ArrayAttr in_bounds_attr =
+            GetInBoundsAttr(b, read_type.getRank(), true);
+        return mv::TransferReadOp::create(b, loc, read_type, source_memref,
+                                          offsets, permutation_map_attr, pad,
+                                          /*mask=*/Value(), in_bounds_attr);
+      };
+      Value unit_cond = GetUnitDimsInBoundsCondition(
+          rewriter, loc, offsets, source_memref, full_tile_shape, bounds);
+      Value read_vec;
+      if (unit_cond == nullptr) {
+        read_vec = emit_unit_read(rewriter, loc);
+      } else {
+        read_vec = ms::IfOp::create(
+                       rewriter, loc, unit_cond,
+                       [&](mlir::OpBuilder& b, mlir::Location loc) {
+                         ms::YieldOp::create(b, loc, emit_unit_read(b, loc));
+                       },
+                       [&](mlir::OpBuilder& b, mlir::Location loc) {
+                         Value zero_vec = ma::ConstantOp::create(
+                             b, loc, read_type, b.getZeroAttr(read_type));
+                         ms::YieldOp::create(b, loc, zero_vec);
+                       })
+                       .getResult(0);
+      }
+      rewriter.replaceOp(
+          op, ShapeCastIfNeeded(rewriter, loc, read_vec, result_vector_type));
+      return mlir::success();
+    }
+
+    auto full_vector_type =
+        mlir::VectorType::get(full_tile_shape, element_type);
+    auto permutation_map_attr = mlir::AffineMapAttr::get(
+        mv::getTransferMinorIdentityMap(source_memref_type, full_vector_type));
+
+    auto emit_full_read = [&](mlir::OpBuilder& b, mlir::Location loc) -> Value {
       mlir::ArrayAttr in_bounds_attr =
-          GetInBoundsAttr(rewriter, result_vector_type.getRank(), true);
-      rewriter.replaceOpWithNewOp<mv::TransferReadOp>(
-          op, result_vector_type, source_memref, offsets, permutation_map_attr,
-          pad, /*mask=*/Value(), in_bounds_attr);
-      return mlir::success();
+          GetInBoundsAttr(b, full_vector_type.getRank(), true);
+      return mv::TransferReadOp::create(b, loc, full_vector_type, source_memref,
+                                        offsets, permutation_map_attr, pad,
+                                        /*mask=*/Value(), in_bounds_attr);
+    };
+
+    auto emit_partial_read = [&](mlir::OpBuilder& b,
+                                 mlir::Location loc) -> Value {
+      auto emit_masked = [&](mlir::OpBuilder& mb,
+                             mlir::Location mloc) -> Value {
+        Value mask =
+            GetMask(mb, mloc, offsets, source_memref, full_tile_shape, bounds);
+        mlir::ArrayAttr partial_in_bounds =
+            GetPartialInBoundsAttr(mb, full_tile_shape, bounds);
+        return mv::TransferReadOp::create(
+            mb, mloc, full_vector_type, source_memref, offsets,
+            permutation_map_attr, pad, mask, partial_in_bounds);
+      };
+      Value unit_cond = GetUnitDimsInBoundsCondition(
+          b, loc, offsets, source_memref, full_tile_shape, bounds);
+      if (unit_cond == nullptr) {
+        return emit_masked(b, loc);
+      }
+      return ms::IfOp::create(
+                 b, loc, unit_cond,
+                 [&](mlir::OpBuilder& tb, mlir::Location tloc) {
+                   ms::YieldOp::create(tb, tloc, emit_masked(tb, tloc));
+                 },
+                 [&](mlir::OpBuilder& eb, mlir::Location eloc) {
+                   Value zero_vec =
+                       ma::ConstantOp::create(eb, eloc, full_vector_type,
+                                              eb.getZeroAttr(full_vector_type));
+                   ms::YieldOp::create(eb, eloc, zero_vec);
+                 })
+          .getResult(0);
+    };
+
+    bool all_in_bounds =
+        llvm::all_of(bounds, [](const DimBounds& b) { return b.in_bounds; });
+    bool full_tile_possible = llvm::all_of(
+        bounds, [](const DimBounds& b) { return b.can_be_full_tile; });
+
+    Value result_vec;
+    if (all_in_bounds) {
+      result_vec = emit_full_read(rewriter, loc);
+    } else if (!full_tile_possible) {
+      result_vec = emit_partial_read(rewriter, loc);
+    } else {
+      Value is_in_bounds = GetIsInBoundsCondition(
+          rewriter, loc, offsets, source_memref, full_tile_shape, bounds);
+      result_vec = ms::IfOp::create(
+                       rewriter, loc, is_in_bounds,
+                       [&](mlir::OpBuilder& b, mlir::Location loc) {
+                         ms::YieldOp::create(b, loc, emit_full_read(b, loc));
+                       },
+                       [&](mlir::OpBuilder& b, mlir::Location loc) {
+                         ms::YieldOp::create(b, loc, emit_partial_read(b, loc));
+                       })
+                       .getResult(0);
     }
 
-    // Check if in bounds
-    Value is_in_bounds = GetIsInBoundsCondition(
-        rewriter, loc, offsets, source_memref, result_vector_type.getShape());
-
-    mlir::AffineMap permutation_map = mlir::vector::getTransferMinorIdentityMap(
-        mlir::cast<mlir::ShapedType>(source_memref.getType()),
-        result_vector_type);
-    mlir::AffineMapAttr permutation_map_attr =
-        mlir::AffineMapAttr::get(permutation_map);
-
-    ms::IfOp if_op = ms::IfOp::create(
-        rewriter, loc, is_in_bounds,
-        /*thenBuilder=*/
-        [&](mlir::OpBuilder& b, mlir::Location loc) {
-          mlir::ArrayAttr in_bounds_attr =
-              GetInBoundsAttr(b, result_vector_type.getRank(), true);
-          Value in_bounds_read = mv::TransferReadOp::create(
-              b, loc, result_vector_type, source_memref, offsets,
-              permutation_map_attr, pad, /*mask=*/Value(), in_bounds_attr);
-          ms::YieldOp::create(b, loc, in_bounds_read);
-        },
-        /*elseBuilder=*/
-        [&](mlir::OpBuilder& b, mlir::Location loc) {
-          Value mask =
-              GetMask(b, loc, offsets, source_memref, result_vector_type);
-          mlir::ArrayAttr out_of_bounds_attr =
-              GetInBoundsAttr(b, result_vector_type.getRank(), false);
-          Value masked_read = mlir::vector::TransferReadOp::create(
-              b, loc, result_vector_type, source_memref, offsets,
-              permutation_map_attr, pad, mask, out_of_bounds_attr);
-          ms::YieldOp::create(b, loc, masked_read);
-        });
-
-    rewriter.replaceOp(op, if_op.getResult(0));
+    rewriter.replaceOp(
+        op, ShapeCastIfNeeded(rewriter, loc, result_vec, result_vector_type));
     return mlir::success();
   }
 };
@@ -366,74 +663,160 @@ struct ConvertInsertTile
     Value source_vector = adaptor.getSource();
     mlir::VectorType source_vector_type =
         mlir::cast<mlir::VectorType>(source_vector.getType());
+    mlir::Type element_type = source_vector_type.getElementType();
 
     ValueRange offsets = adaptor.getOffsets();
     Value dest_memref = adaptor.getDestination();
     auto dest_memref_type = mlir::cast<mlir::MemRefType>(dest_memref.getType());
+    llvm::ArrayRef<int64_t> full_tile_shape = op.getFullTileShape();
+    llvm::ArrayRef<int64_t> strides = op.getStrides();
+    llvm::SmallVector<DimBounds> bounds = AnalyzeTileBounds(
+        offsets, dest_memref_type.getShape(), full_tile_shape, strides);
 
-    if (llvm::any_of(op.getStrides(), llvm::not_equal_to<int64_t>(1))) {
-      EmitElements(rewriter, loc, source_vector_type.getShape(), offsets,
-                   op.getStrides(), dest_memref_type.getShape(), ValueRange{},
-                   [&](mlir::OpBuilder& b, mlir::Location loc, ValueRange ivs,
-                       ValueRange memref_coords,
-                       ValueRange loop_iter_args) -> ms::ValueVector {
-                     llvm::SmallVector<mlir::OpFoldResult> position(ivs.begin(),
-                                                                    ivs.end());
-                     mlir::Value elem =
-                         mv::ExtractOp::create(b, loc, source_vector, position);
-                     mlir::memref::StoreOp::create(b, loc, elem, dest_memref,
-                                                   memref_coords);
-                     return {};
-                   });
+    if (HasStaticallyOutOfBoundsUnitDim(full_tile_shape, bounds)) {
       rewriter.eraseOp(op);
       return mlir::success();
     }
 
-    if (source_vector_type.getRank() == 0) {
-      mlir::AffineMap permutation_map = mv::getTransferMinorIdentityMap(
-          mlir::cast<mlir::ShapedType>(dest_memref.getType()),
-          source_vector_type);
-      auto permutation_map_attr = mlir::AffineMapAttr::get(permutation_map);
-      mlir::ArrayAttr in_bounds_attr =
-          GetInBoundsAttr(rewriter, source_vector_type.getRank(), true);
+    if (HasNonUnitActiveStride(full_tile_shape, strides)) {
+      llvm::SmallVector<int64_t> active_dims;
+      llvm::SmallVector<int64_t> active_shape;
+      for (int64_t d = 0, rank = full_tile_shape.size(); d < rank; ++d) {
+        if (full_tile_shape[d] > 1) {
+          active_dims.push_back(d);
+          active_shape.push_back(full_tile_shape[d]);
+        }
+      }
+      auto active_vector_type =
+          mlir::VectorType::get(active_shape, element_type);
+      Value active_vector =
+          ShapeCastIfNeeded(rewriter, loc, source_vector, active_vector_type);
 
-      rewriter.replaceOpWithNewOp<mv::TransferWriteOp>(
-          op, source_vector, dest_memref, offsets, permutation_map_attr,
-          /*mask=*/Value(), in_bounds_attr);
+      auto emit_strided_write = [&](mlir::OpBuilder& b, mlir::Location loc) {
+        EmitElements(
+            b, loc, active_dims, full_tile_shape, offsets, strides,
+            dest_memref_type.getShape(), ValueRange{},
+            [&](mlir::OpBuilder& lb, mlir::Location lloc, ValueRange ivs,
+                ValueRange memref_coords, ValueRange) -> ms::ValueVector {
+              llvm::SmallVector<mlir::OpFoldResult> position(ivs.begin(),
+                                                             ivs.end());
+              Value elem =
+                  mv::ExtractOp::create(lb, lloc, active_vector, position);
+              mlir::memref::StoreOp::create(lb, lloc, elem, dest_memref,
+                                            memref_coords);
+              return {};
+            });
+      };
+
+      Value unit_cond = GetUnitDimsInBoundsCondition(
+          rewriter, loc, offsets, dest_memref, full_tile_shape, bounds);
+      if (unit_cond == nullptr) {
+        emit_strided_write(rewriter, loc);
+      } else {
+        ms::IfOp::create(rewriter, loc, unit_cond,
+                         [&](mlir::OpBuilder& b, mlir::Location loc) {
+                           emit_strided_write(b, loc);
+                           ms::YieldOp::create(b, loc);
+                         });
+      }
+      rewriter.eraseOp(op);
       return mlir::success();
     }
 
-    // Check if in bounds
-    Value is_in_bounds = GetIsInBoundsCondition(
-        rewriter, loc, offsets, dest_memref, source_vector_type.getShape());
+    bool all_unit_dims =
+        llvm::all_of(full_tile_shape, [](int64_t dim) { return dim == 1; });
+    if (source_vector_type.getRank() == 0 || all_unit_dims) {
+      mlir::VectorType write_type =
+          source_vector_type.getRank() == 0
+              ? source_vector_type
+              : mlir::VectorType::get(full_tile_shape, element_type);
+      Value write_vector =
+          ShapeCastIfNeeded(rewriter, loc, source_vector, write_type);
+      auto permutation_map_attr = mlir::AffineMapAttr::get(
+          mv::getTransferMinorIdentityMap(dest_memref_type, write_type));
+      auto emit_unit_write = [&](mlir::OpBuilder& b, mlir::Location loc) {
+        mlir::ArrayAttr in_bounds_attr =
+            GetInBoundsAttr(b, write_type.getRank(), true);
+        mv::TransferWriteOp::create(b, loc, write_vector, dest_memref, offsets,
+                                    permutation_map_attr, /*mask=*/Value(),
+                                    in_bounds_attr);
+      };
+      Value unit_cond = GetUnitDimsInBoundsCondition(
+          rewriter, loc, offsets, dest_memref, full_tile_shape, bounds);
+      if (unit_cond == nullptr) {
+        emit_unit_write(rewriter, loc);
+      } else {
+        ms::IfOp::create(rewriter, loc, unit_cond,
+                         [&](mlir::OpBuilder& b, mlir::Location loc) {
+                           emit_unit_write(b, loc);
+                           ms::YieldOp::create(b, loc);
+                         });
+      }
+      rewriter.eraseOp(op);
+      return mlir::success();
+    }
 
-    mlir::AffineMap permutation_map = mv::getTransferMinorIdentityMap(
-        mlir::cast<mlir::ShapedType>(dest_memref.getType()),
-        source_vector_type);
-    auto permutation_map_attr = mlir::AffineMapAttr::get(permutation_map);
+    auto full_vector_type =
+        mlir::VectorType::get(full_tile_shape, element_type);
+    Value full_source =
+        ShapeCastIfNeeded(rewriter, loc, source_vector, full_vector_type);
+    auto permutation_map_attr = mlir::AffineMapAttr::get(
+        mv::getTransferMinorIdentityMap(dest_memref_type, full_vector_type));
 
-    ms::IfOp::create(
-        rewriter, loc, is_in_bounds,
-        /*thenBuilder=*/
-        [&](mlir::OpBuilder& b, mlir::Location loc) {
-          mlir::ArrayAttr in_bounds_attr =
-              GetInBoundsAttr(b, source_vector_type.getRank(), true);
-          mv::TransferWriteOp::create(b, loc, source_vector, dest_memref,
-                                      offsets, permutation_map_attr,
-                                      /*mask=*/Value(), in_bounds_attr);
-          ms::YieldOp::create(b, loc);
-        },
-        /*elseBuilder=*/
-        [&](mlir::OpBuilder& b, mlir::Location loc) {
-          Value mask =
-              GetMask(b, loc, offsets, dest_memref, source_vector_type);
-          mlir::ArrayAttr out_of_bounds_attr =
-              GetInBoundsAttr(b, source_vector_type.getRank(), false);
-          mlir::vector::TransferWriteOp::create(
-              b, loc, source_vector, dest_memref, offsets, permutation_map_attr,
-              mask, out_of_bounds_attr);
-          ms::YieldOp::create(b, loc);
-        });
+    auto emit_full_write = [&](mlir::OpBuilder& b, mlir::Location loc) {
+      mlir::ArrayAttr in_bounds_attr =
+          GetInBoundsAttr(b, full_vector_type.getRank(), true);
+      mv::TransferWriteOp::create(b, loc, full_source, dest_memref, offsets,
+                                  permutation_map_attr, /*mask=*/Value(),
+                                  in_bounds_attr);
+    };
+
+    auto emit_partial_write = [&](mlir::OpBuilder& b, mlir::Location loc) {
+      auto emit_masked = [&](mlir::OpBuilder& mb, mlir::Location mloc) {
+        Value mask =
+            GetMask(mb, mloc, offsets, dest_memref, full_tile_shape, bounds);
+        mlir::ArrayAttr partial_in_bounds =
+            GetPartialInBoundsAttr(mb, full_tile_shape, bounds);
+        mv::TransferWriteOp::create(mb, mloc, full_source, dest_memref, offsets,
+                                    permutation_map_attr, mask,
+                                    partial_in_bounds);
+      };
+      Value unit_cond = GetUnitDimsInBoundsCondition(
+          b, loc, offsets, dest_memref, full_tile_shape, bounds);
+      if (unit_cond == nullptr) {
+        emit_masked(b, loc);
+        return;
+      }
+      ms::IfOp::create(b, loc, unit_cond,
+                       [&](mlir::OpBuilder& tb, mlir::Location tloc) {
+                         emit_masked(tb, tloc);
+                         ms::YieldOp::create(tb, tloc);
+                       });
+    };
+
+    bool all_in_bounds =
+        llvm::all_of(bounds, [](const DimBounds& b) { return b.in_bounds; });
+    bool full_tile_possible = llvm::all_of(
+        bounds, [](const DimBounds& b) { return b.can_be_full_tile; });
+
+    if (all_in_bounds) {
+      emit_full_write(rewriter, loc);
+    } else if (!full_tile_possible) {
+      emit_partial_write(rewriter, loc);
+    } else {
+      Value is_in_bounds = GetIsInBoundsCondition(
+          rewriter, loc, offsets, dest_memref, full_tile_shape, bounds);
+      ms::IfOp::create(
+          rewriter, loc, is_in_bounds,
+          [&](mlir::OpBuilder& b, mlir::Location loc) {
+            emit_full_write(b, loc);
+            ms::YieldOp::create(b, loc);
+          },
+          [&](mlir::OpBuilder& b, mlir::Location loc) {
+            emit_partial_write(b, loc);
+            ms::YieldOp::create(b, loc);
+          });
+    }
 
     rewriter.eraseOp(op);
     return mlir::success();

@@ -30,10 +30,10 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/codegen/tiling/constraint_expression.h"
 #include "xla/codegen/tiling/tile.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
@@ -63,7 +63,7 @@ inline constexpr int64_t kMaxRowLocalScanDimSize = 128;
 // TilePropagation.
 class TilingSpace {
  public:
-  TilingSpace() : constraint_(ConstraintExpression::GetAlwaysSatisfied()) {}
+  TilingSpace() = default;
 
   // Disable copy constructor and assignment to prevent dangling pointers
   // inside hlo_to_dimension_.
@@ -271,19 +271,115 @@ class TilingSpace {
       const llvm::SmallVector<SymbolicExpr>& expressions,
       llvm::ArrayRef<std::pair<SymbolicExpr, Interval>> constraints = {}) const;
 
+  // Returns the unconstrained domain map over the assigned tile sizes and
+  // runtime variable bounds. Requires `!IsSymbolic()`.
+  const IndexingMap& domain_map() const {
+    CHECK(!is_symbolic_);
+    return domain_map_;
+  }
+
+  // Computes the interval of values each expression can take over the concrete
+  // tiling space under `constraints`, or infeasible intervals if the domain is
+  // known to be empty. Requires `!IsSymbolic()`.
+  llvm::SmallVector<Interval> ComputeExpressionRanges(
+      llvm::ArrayRef<SymbolicExpr> expressions,
+      llvm::ArrayRef<std::pair<SymbolicExpr, Interval>> constraints = {}) const;
+
+  // Flat (conjunctive) structural constraints recorded during symbolic reshape
+  // propagation. Kept as compact per-dimension and per-reshape predicates (no
+  // DNF expansion) so storage is O(|F| + R) and prefix pruning stays linear.
+  struct ExpandConstraint {
+    int64_t dim_id = -1;
+    // Suffix products `prod_{l > k} target_dims[l]` for k = 0..n-1 (ends in 1).
+    llvm::SmallVector<int64_t, 4> suffix_strides;
+
+    bool IsSatisfiedBy(int64_t tile_size) const;
+  };
+
+  struct ExpandTarget {
+    int64_t total_dim = 1;
+    llvm::SmallVector<int64_t, 4> suffix_strides;
+
+    // `outer_step` is the linearized stride of dimensions strictly outer to the
+    // first tiled slot (`0` when the outermost slot itself is tiled).
+    bool IsSatisfiedByCollapsed(int64_t collapsed_size,
+                                int64_t collapsed_stride,
+                                int64_t outer_step) const;
+  };
+
+  struct CollapseSlot {
+    // TilingSpace dimension id, or -1 if the slot has a fixed constant size.
+    int64_t dim_id = -1;
+    int64_t fixed_size = 1;
+    int64_t dim_size = 1;
+    int64_t stride = 1;
+  };
+
+  struct CollapseConstraint {
+    llvm::SmallVector<CollapseSlot, 4> slots;
+    // Downstream expand reshapes directly consuming this collapsed dimension.
+    llvm::SmallVector<ExpandTarget, 1> expand_targets;
+  };
+
+  struct FlatTileConstraints {
+    bool unsatisfiable = false;
+    llvm::SmallVector<int64_t, 2> unit_only_dims;
+    llvm::SmallVector<ExpandConstraint, 2> expand_constraints;
+    llvm::SmallVector<CollapseConstraint, 2> collapse_constraints;
+
+    bool empty() const {
+      return !unsatisfiable && unit_only_dims.empty() &&
+             expand_constraints.empty() && collapse_constraints.empty();
+    }
+
+    // Checks whether `tile_sizes` (one per non-replica dimension) satisfies all
+    // recorded constraints. If `pad_to_power_of_two` is true, tile sizes are
+    // rounded up to powers of two before checking.
+    bool IsSatisfiedBy(const TilingSpace& space,
+                       llvm::ArrayRef<int64_t> tile_sizes,
+                       bool pad_to_power_of_two = false) const;
+  };
+
+  const FlatTileConstraints& tile_constraints() const {
+    return tile_constraints_;
+  }
+  FlatTileConstraints& mutable_tile_constraints() { return tile_constraints_; }
+
+  struct TilingSearchOptions {
+    // Upper bound on the product of power-of-two padded tile sizes (across all
+    // non-replica dimensions, or parallel dimensions only when
+    // `bound_parallel_only` is true). Prunes branches before expansion.
+    std::optional<int64_t> max_padded_tile_elements;
+    bool bound_parallel_only = false;
+    // Optional structural constraints to filter domains and prune prefixes.
+    const FlatTileConstraints* constraints = nullptr;
+    // If true, checks `constraints` against power-of-two padded tile sizes.
+    bool pad_to_power_of_two = false;
+    // Optional hard cap on emitted tilings.
+    std::optional<int64_t> max_candidates;
+  };
+
   using TileSizesForDimFn =
       absl::FunctionRef<absl::StatusOr<std::vector<int64_t>>(
           const DimensionInfo&)>;
+
+  // Streams valid tilings via pruned depth-first search without materializing
+  // the full Cartesian product. Returning `false` from `on_tiling` stops early.
+  absl::Status ForEachValidTiling(
+      TileSizesForDimFn get_valid_tile_sizes_for_dim,
+      const TilingSearchOptions& options,
+      absl::FunctionRef<bool(llvm::ArrayRef<int64_t>)> on_tiling) const;
 
   // Returns the list of valid tilings for the tiling space, using
   // `get_valid_tile_sizes_for_dim` to obtain the candidate tile sizes for each
   // dimension.
   absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>> GetValidTilings(
-      TileSizesForDimFn get_valid_tile_sizes_for_dim);
+      TileSizesForDimFn get_valid_tile_sizes_for_dim) const;
 
   // Overload of `GetValidTilings` that enumerates all power-of-two tile sizes
   // up to the dimension size for each dimension.
-  absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>> GetValidTilings();
+  absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>> GetValidTilings()
+      const;
 
  private:
   absl::Status InitializeDimensions(
@@ -339,8 +435,8 @@ class TilingSpace {
   // there will be only one symbolic tile.
   llvm::SmallVector<Tile, 2> tiled_roots_;
 
-  // Constraint for tile sizes.
-  ConstraintExpression constraint_;
+  // Flat structural tile-size constraints populated by symbolic propagation.
+  FlatTileConstraints tile_constraints_;
 
   // Special divisibility constraints.
   llvm::SmallVector<DivisibilityConstraint, 2> divisibility_constraints_;
@@ -350,11 +446,9 @@ class TilingSpace {
   // Whether the tiling space is symbolic.
   bool is_symbolic_ = true;
 
-  // Cached variables for building actual indexing maps during simplification.
-  // These are populated by AssignTileSizes.
-  std::vector<IndexingMap::Variable> dim_vars_indexing_;
-  std::vector<IndexingMap::Variable> range_vars_indexing_;
-  std::vector<IndexingMap::Variable> rt_vars_indexing_;
+  // Cached unconstrained domain map built from assigned tile sizes and runtime
+  // variable bounds by `AssignTileSizes`.
+  IndexingMap domain_map_ = IndexingMap::GetUndefined();
 };
 
 // If the shape is a tuple, return the shape at the given index.

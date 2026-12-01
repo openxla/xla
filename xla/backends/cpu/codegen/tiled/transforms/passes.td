@@ -49,7 +49,35 @@ def VectorToScalarPass : Pass<"xtile-cpu-vector-to-scalar"> {
 
 def DropVectorUnitDimsPass : Pass<"xtile-cpu-drop-vector-unit-dims"> {
   let summary = "Drop unit dimensions from vector operations.";
-  let dependentDialects = ["::mlir::vector::VectorDialect"];
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::memref::MemRefDialect",
+    "::mlir::scf::SCFDialect",
+    "::mlir::vector::VectorDialect",
+  ];
+}
+
+def LowerMultiDimVectorTransfersPass
+    : Pass<"xtile-cpu-lower-multi-dim-vector-transfers"> {
+  let summary = "Lowers large multi-dimensional vector transfers to SCF loops.";
+  let dependentDialects = [
+    "::mlir::affine::AffineDialect",
+    "::mlir::arith::ArithDialect",
+    "::mlir::memref::MemRefDialect",
+    "::mlir::scf::SCFDialect",
+    "::mlir::vector::VectorDialect",
+  ];
+  let options = [
+    Option<"max_unrolled_outer_slices_", "max_unrolled_outer_slices", "int64_t",
+           /*default=*/"16",
+           "Maximum product of outer vector dimensions left for unrolled "
+           "vector-to-scf lowering when vector rank is at least 4.">,
+    Option<"max_low_rank_unrolled_outer_slices_",
+           "max_low_rank_unrolled_outer_slices", "int64_t",
+           /*default=*/"128",
+           "Maximum product of outer vector dimensions left for unrolled "
+           "vector-to-scf lowering when vector rank is 2 or 3.">,
+  ];
 }
 
 def UnrollVectorsPass : Pass<"xtile-cpu-unroll-vectors"> {

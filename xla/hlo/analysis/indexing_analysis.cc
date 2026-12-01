@@ -995,16 +995,46 @@ llvm::SmallVector<SymbolicExpr, 4> DelinearizeIndex(
     MLIRContext* mlir_context) {
   llvm::SmallVector<SymbolicExpr, 4> multi_index;
   multi_index.reserve(dims.size());
+  if (dims.empty()) {
+    return multi_index;
+  }
 
-  SymbolicExpr remainder = linear_index;
-  for (int64_t stride : ComputeStrides(dims)) {
-    multi_index.push_back(remainder.floorDiv(stride));
-    remainder = remainder % stride;
+  std::vector<int64_t> strides = ComputeStrides(dims);
+  SymbolicExpr zero = CreateSymbolicConstant(0, mlir_context);
+  // By Euclidean division, `((x mod s_0) ... mod s_{i-1}) floordiv s_i` equals
+  // `(x floordiv s_i) mod dims[i]` for every integer x when dims[i] > 0, and is
+  // identically 0 when dims[i] == 1. Emitting the flat form keeps depth O(1)
+  // and shares `linear_index` directly instead of building a depth-R mod chain.
+  multi_index.push_back(linear_index.floorDiv(strides[0]));
+  for (size_t i = 1; i < dims.size(); ++i) {
+    if (dims[i] == 1) {
+      multi_index.push_back(zero);
+    } else {
+      multi_index.push_back(linear_index.floorDiv(strides[i]) % dims[i]);
+    }
   }
   return multi_index;
 }
 
 namespace {
+
+// Linearizes dimension variables whose domains are [0, output_dims[i] - 1],
+// omitting unit dimensions that always evaluate to 0.
+SymbolicExpr LinearizeBoundedDims(
+    absl::Span<const int64_t> output_dims,
+    absl::Span<const SymbolicExpr> output_dims_exprs,
+    MLIRContext* mlir_context) {
+  SymbolicExpr linear_index = CreateSymbolicConstant(0, mlir_context);
+  std::vector<int64_t> strides = ComputeStrides(output_dims);
+  for (auto [dim, stride, expr] :
+       llvm::zip(output_dims, strides, output_dims_exprs)) {
+    if (dim == 1) {
+      continue;
+    }
+    linear_index = linear_index + expr * stride;
+  }
+  return linear_index;
+}
 
 // Computes indexing for "minimal" reshapes, i.e. reshapes that cannot be
 // represented by a series of composed reshapes, i.e. when there are no
@@ -1033,7 +1063,7 @@ void ComputeMinimalReshapeIndexing(
   // Expand shape.
   if (input_dims.size() == 1) {
     exprs->push_back(
-        LinearizeShape(output_dims, output_dims_exprs, mlir_context));
+        LinearizeBoundedDims(output_dims, output_dims_exprs, mlir_context));
     return;
   }
   // Collapse shape.
@@ -1045,7 +1075,7 @@ void ComputeMinimalReshapeIndexing(
   }
   // Generic case.
   SymbolicExpr linear_index =
-      LinearizeShape(output_dims, output_dims_exprs, mlir_context);
+      LinearizeBoundedDims(output_dims, output_dims_exprs, mlir_context);
   auto multi_index = DelinearizeIndex(input_dims, linear_index, mlir_context);
   absl::c_copy(multi_index, std::back_inserter(*exprs));
 }

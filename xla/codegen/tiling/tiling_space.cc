@@ -42,7 +42,6 @@ limitations under the License.
 #include "llvm/Support/MathExtras.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/LLVM.h"
-#include "xla/codegen/tiling/constraint_expression.h"
 #include "xla/codegen/tiling/tile.h"
 #include "xla/codegen/tiling/tiling_util.h"
 #include "xla/hlo/analysis/indexing_map.h"
@@ -509,9 +508,6 @@ std::string TilingSpace::ToString() const {
     ss << index << " root tile: " << tile.ToString(/*print_variables=*/false)
        << "\n";
   }
-  if (!constraint_.IsAlwaysSatisfied()) {
-    ss << "Constraints:\n" << constraint_.ToString() << "\n";
-  }
   if (!divisibility_constraints_.empty()) {
     ss << "Divisibility constraints:\n";
     for (const auto& c : divisibility_constraints_) {
@@ -578,12 +574,6 @@ absl::Status TilingSpace::AssignTileSizes(
 
   llvm::DenseMap<SymbolicExpr, SymbolicExpr> replacement_map =
       GetTileSizeReplacementMap(*this);
-
-  if (!constraint_.IsSatisfiedBy(tile_sizes)) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "Tile sizes %s do not satisfy constraint %s",
-        absl::StrJoin(tile_sizes, ","), constraint_.ToString()));
-  }
 
   for (const auto& c : divisibility_constraints_) {
     SymbolicExpr replaced_size = c.tile_size.Replace(replacement_map);
@@ -751,7 +741,7 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
     // must be trivial.
     CHECK(is_symbolic_) << "Cloning into another MLIRContext is only "
                            "supported for a symbolic TilingSpace.";
-    CHECK(divisibility_constraints_.empty() && constraint_.IsAlwaysSatisfied())
+    CHECK(divisibility_constraints_.empty())
         << "Cloning a TilingSpace with constraints into another MLIRContext is "
            "not supported.";
     RegisterSymbolicExprStorage(target_context);
@@ -760,7 +750,7 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
   auto cloned = std::make_unique<TilingSpace>();
   cloned->mlir_context_ = rebind ? target_context : mlir_context_;
   cloned->is_symbolic_ = is_symbolic_;
-  cloned->constraint_ = constraint_;
+  cloned->tile_constraints_ = tile_constraints_;
   cloned->divisibility_constraints_ = divisibility_constraints_;
 
   cloned->dimensions_ = dimensions_;
@@ -800,9 +790,7 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
     cloned->tiled_roots_.push_back(Tile{*cloned, std::move(dim_tiles)});
   }
 
-  cloned->dim_vars_indexing_ = dim_vars_indexing_;
-  cloned->range_vars_indexing_ = range_vars_indexing_;
-  cloned->rt_vars_indexing_ = rt_vars_indexing_;
+  cloned->domain_map_ = domain_map_;
 
   return cloned;
 }
@@ -855,14 +843,14 @@ int64_t TilingSpace::num_sequential_dimensions() const {
 void TilingSpace::InitSimplificationIndexing() {
   CHECK(!is_symbolic_) << "Tile sizes must be assigned before initializing "
                           "cached indexing map variables.";
-  CHECK(dim_vars_indexing_.empty())
+  CHECK(domain_map_.IsUndefined())
       << "InitSimplificationIndexing must be called once";
-  CHECK(range_vars_indexing_.empty());
-  CHECK(rt_vars_indexing_.empty());
 
   const bool has_per_output_tiles = HasPerOutputTiles();
-  dim_vars_indexing_.reserve(dimensions_.size());
-  range_vars_indexing_.reserve(dimensions_.size());
+  std::vector<IndexingMap::Variable> dim_vars;
+  std::vector<IndexingMap::Variable> range_vars;
+  dim_vars.reserve(dimensions_.size());
+  range_vars.reserve(dimensions_.size());
   for (const DimensionInfo& dim_info : dimensions_) {
     int64_t tile_size = dim_info.tile_size.value();
     CHECK_GT(tile_size, 0);
@@ -872,15 +860,20 @@ void TilingSpace::InitSimplificationIndexing() {
     int64_t upper_bound = is_variadic_peer_buffer_dim
                               ? std::numeric_limits<int32_t>::max()
                               : GetNumTiles(dim_info);
-    dim_vars_indexing_.push_back(IndexingMap::Variable{0, upper_bound - 1});
+    dim_vars.push_back(IndexingMap::Variable{0, upper_bound - 1});
     // Even though ts_X must already be replaced with constants right now, we
     // initialize their bounds to [tile_size, tile_size] for completeness.
-    range_vars_indexing_.push_back(IndexingMap::Variable{tile_size, tile_size});
+    range_vars.push_back(IndexingMap::Variable{tile_size, tile_size});
   }
-  rt_vars_indexing_.reserve(rt_vars_.size());
+  std::vector<IndexingMap::Variable> rt_vars;
+  rt_vars.reserve(rt_vars_.size());
   for (const RTVarInfo& rt_var : rt_vars_) {
-    rt_vars_indexing_.push_back(IndexingMap::Variable{rt_var.bounds});
+    rt_vars.push_back(IndexingMap::Variable{rt_var.bounds});
   }
+  domain_map_ = IndexingMap(
+      SymbolicMap::Get(mlir_context(), dimensions_.size(),
+                       dimensions_.size() + rt_vars.size(), {}),
+      std::move(dim_vars), std::move(range_vars), std::move(rt_vars));
 }
 
 TilingSpace::SimplificationResult TilingSpace::SimplifyExpressions(
@@ -889,21 +882,32 @@ TilingSpace::SimplificationResult TilingSpace::SimplifyExpressions(
   SimplificationResult result;
   if (is_symbolic_) {
     result.expressions.reserve(expressions.size());
+    llvm::DenseMap<SymbolicExpr, SymbolicExpr> cache;
     for (const auto& expr : expressions) {
-      result.expressions.push_back(expr.Canonicalize());
+      result.expressions.push_back(expr.Canonicalize(cache));
     }
     return result;
   }
-  CHECK_EQ(dimensions_.size(), dim_vars_indexing_.size());
-  CHECK_EQ(dimensions_.size(), range_vars_indexing_.size());
-  CHECK_EQ(rt_vars_indexing_.size(), rt_vars_.size());
+  CHECK(!domain_map_.IsUndefined());
+  if (domain_map_.IsKnownEmpty()) {
+    result.expressions = expressions;
+    result.is_known_empty = true;
+    return result;
+  }
+  if (constraints.empty() && absl::c_all_of(expressions, [](SymbolicExpr expr) {
+        return expr.GetType() == SymbolicExprType::kConstant;
+      })) {
+    result.expressions = expressions;
+    return result;
+  }
   // TODO(b/565301234): add constraints from tiling space? They don't seem to
   // be used in the current implementation.
   SymbolicMap map =
       SymbolicMap::Get(mlir_context(), dimensions_.size(),
                        dimensions_.size() + rt_vars_.size(), expressions);
   IndexingMap indexing_map(
-      map, dim_vars_indexing_, range_vars_indexing_, rt_vars_indexing_,
+      map, domain_map_.GetDimVars(), domain_map_.GetRangeVars(),
+      domain_map_.GetRTVars(),
       absl::MakeConstSpan(constraints.data(), constraints.size()));
   VLOG(2) << "SimplifyExpressions original map: " << indexing_map;
   bool simplified =
@@ -925,6 +929,32 @@ TilingSpace::SimplificationResult TilingSpace::SimplifyExpressions(
   }
   result.expressions = std::move(indexing_map).GetSymbolicMap().GetResults();
   return result;
+}
+
+llvm::SmallVector<Interval> TilingSpace::ComputeExpressionRanges(
+    llvm::ArrayRef<SymbolicExpr> expressions,
+    llvm::ArrayRef<std::pair<SymbolicExpr, Interval>> constraints) const {
+  CHECK(!is_symbolic_)
+      << "Tile sizes must be assigned before computing expression ranges.";
+  CHECK(!domain_map_.IsUndefined());
+  if (expressions.empty()) {
+    return {};
+  }
+  if (domain_map_.IsKnownEmpty()) {
+    return llvm::SmallVector<Interval>(expressions.size(), Interval{0, -1});
+  }
+  SymbolicMap map = SymbolicMap::Get(
+      mlir_context(), dimensions_.size(), dimensions_.size() + rt_vars_.size(),
+      llvm::SmallVector<SymbolicExpr>(expressions.begin(), expressions.end()));
+  IndexingMap indexing_map(
+      map, domain_map_.GetDimVars(), domain_map_.GetRangeVars(),
+      domain_map_.GetRTVars(),
+      absl::MakeConstSpan(constraints.data(), constraints.size()));
+  indexing_map.Simplify();
+  if (indexing_map.IsKnownEmpty()) {
+    return llvm::SmallVector<Interval>(expressions.size(), Interval{0, -1});
+  }
+  return indexing_map.ComputeResultRanges();
 }
 
 absl::StatusOr<std::vector<int64_t>> GetPowerOf2TileSizesInRange(
@@ -949,33 +979,611 @@ absl::StatusOr<std::vector<int64_t>> GetPowerOf2TileSizesInRange(
   return result;
 }
 
-absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>>
-TilingSpace::GetValidTilings(TileSizesForDimFn get_valid_tile_sizes_for_dim) {
-  // TODO: b/511080616 - returned tilings should be valid. Right now we return
-  // all possible tilings and rely on the downstream to check the validity.
-  std::vector<llvm::SmallVector<int64_t, 4>> valid_tilings = {{}};
+namespace {
+
+int64_t TilePowerOf2Ceil(int64_t x) {
+  return x <= 1 ? 1
+                : static_cast<int64_t>(
+                      llvm::PowerOf2Ceil(static_cast<uint64_t>(x)));
+}
+
+bool CheckExpandBracket(int64_t tile_size,
+                        llvm::ArrayRef<int64_t> suffix_strides) {
+  if (tile_size <= 1 || suffix_strides.empty()) {
+    return true;
+  }
+  if (tile_size > suffix_strides[0]) {
+    return tile_size % suffix_strides[0] == 0;
+  }
+  for (size_t k = 1; k < suffix_strides.size(); ++k) {
+    if (tile_size > suffix_strides[k]) {
+      return (tile_size % suffix_strides[k] == 0) &&
+             (suffix_strides[k - 1] % tile_size == 0);
+    }
+  }
+  return true;
+}
+
+enum class SlotClass : uint8_t {
+  kUnassigned,
+  kOne,
+  kOneOrFull,
+  kPartial,
+  kFull,
+};
+
+SlotClass ClassifyCollapseSlot(const TilingSpace::CollapseSlot& slot,
+                               int64_t tile_size) {
+  bool is_one = (tile_size == 1);
+  bool is_full = (tile_size == slot.dim_size) ||
+                 (tile_size * slot.stride == slot.dim_size);
+  if (is_one && is_full) {
+    return SlotClass::kOneOrFull;
+  }
+  if (is_one) {
+    return SlotClass::kOne;
+  }
+  if (is_full) {
+    return SlotClass::kFull;
+  }
+  return SlotClass::kPartial;
+}
+
+bool SatisfiesAllExpandTargets(
+    llvm::ArrayRef<TilingSpace::ExpandTarget> targets, int64_t collapsed_size,
+    int64_t collapsed_stride, int64_t outer_step) {
+  for (const TilingSpace::ExpandTarget& target : targets) {
+    if (!target.IsSatisfiedByCollapsed(collapsed_size, collapsed_stride,
+                                       outer_step)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Incremental backtracking checker for `CollapseConstraint`s under arbitrary
+// dimension assignment orders (including across transposes).
+class CollapseConstraintTracker {
+ public:
+  CollapseConstraintTracker(
+      llvm::ArrayRef<TilingSpace::CollapseConstraint> constraints,
+      llvm::ArrayRef<int> dim_id_to_search_idx,
+      llvm::MutableArrayRef<std::vector<int64_t>> domains,
+      bool pad_to_power_of_two)
+      : pad_to_power_of_two_(pad_to_power_of_two), dim_refs_(domains.size()) {
+    states_.reserve(constraints.size());
+    for (int ci = 0; ci < static_cast<int>(constraints.size()); ++ci) {
+      const auto& c = constraints[ci];
+      int n = static_cast<int>(c.slots.size());
+      if (n == 0) {
+        continue;
+      }
+      State st;
+      st.constraint = &c;
+      st.slot_class.assign(n, SlotClass::kUnassigned);
+      st.assigned_size.assign(n, 1);
+      st.can_be_full.assign(n, false);
+      st.can_be_one.assign(n, false);
+      st.suffix_products.assign(n, 1);
+      for (int k = n - 2; k >= 0; --k) {
+        st.suffix_products[k] =
+            st.suffix_products[k + 1] * c.slots[k + 1].dim_size;
+      }
+
+      for (int k = 0; k < n; ++k) {
+        const auto& slot = c.slots[k];
+        if (slot.dim_id < 0) {
+          SlotClass cls = ClassifyCollapseSlot(slot, slot.fixed_size);
+          st.slot_class[k] = cls;
+          st.assigned_size[k] = slot.fixed_size;
+          st.can_be_full[k] =
+              (cls == SlotClass::kFull || cls == SlotClass::kOneOrFull);
+          st.can_be_one[k] =
+              (cls == SlotClass::kOne || cls == SlotClass::kOneOrFull);
+          ++st.assigned_count;
+          continue;
+        }
+        if (slot.dim_id >= static_cast<int64_t>(dim_id_to_search_idx.size()) ||
+            dim_id_to_search_idx[slot.dim_id] < 0) {
+          // Conservative: ignore constraint if a slot isn't a search dimension.
+          st.ignored = true;
+          break;
+        }
+        int idx = dim_id_to_search_idx[slot.dim_id];
+        for (int64_t raw_ts : domains[idx]) {
+          int64_t ts = Effective(raw_ts);
+          SlotClass cls = ClassifyCollapseSlot(slot, ts);
+          if (cls == SlotClass::kFull || cls == SlotClass::kOneOrFull) {
+            st.can_be_full[k] = true;
+          }
+          if (cls == SlotClass::kOne || cls == SlotClass::kOneOrFull) {
+            st.can_be_one[k] = true;
+          }
+        }
+      }
+      if (st.ignored) {
+        continue;
+      }
+
+      // Pre-filter domains against chained collapse->expand targets: drop any
+      // tile size > 1 that cannot participate in any valid contiguous run
+      // [p,q].
+      if (!c.expand_targets.empty()) {
+        llvm::SmallVector<bool, 8> useful_as_interior_full(n, false);
+        auto run_valid = [&](int p, int q, int64_t lead_ts) {
+          for (int m = p + 1; m <= q; ++m) {
+            if (!st.can_be_full[m]) {
+              return false;
+            }
+          }
+          for (int m = 0; m < p; ++m) {
+            if (!st.can_be_one[m]) {
+              return false;
+            }
+          }
+          for (int m = q + 1; m < n; ++m) {
+            if (!st.can_be_one[m]) {
+              return false;
+            }
+          }
+          int64_t collapsed_size =
+              lead_ts * (st.suffix_products[p] / st.suffix_products[q]);
+          int64_t outer_step = p > 0 ? st.suffix_products[p - 1] : 0;
+          return SatisfiesAllExpandTargets(c.expand_targets, collapsed_size,
+                                           st.suffix_products[q], outer_step);
+        };
+
+        bool any_lead_valid = false;
+        llvm::SmallVector<llvm::SmallVector<bool, 8>, 8> keep_as_lead(n);
+        for (int p = 0; p < n; ++p) {
+          if (c.slots[p].dim_id < 0) {
+            SlotClass cls = st.slot_class[p];
+            if (cls != SlotClass::kOne && cls != SlotClass::kOneOrFull) {
+              for (int q = p; q < n; ++q) {
+                if (run_valid(p, q, st.assigned_size[p])) {
+                  any_lead_valid = true;
+                  for (int m = p + 1; m <= q; ++m) {
+                    useful_as_interior_full[m] = true;
+                  }
+                }
+              }
+            }
+            continue;
+          }
+          int idx = dim_id_to_search_idx[c.slots[p].dim_id];
+          keep_as_lead[p].assign(domains[idx].size(), false);
+          for (size_t vi = 0; vi < domains[idx].size(); ++vi) {
+            int64_t ts = Effective(domains[idx][vi]);
+            SlotClass cls = ClassifyCollapseSlot(c.slots[p], ts);
+            if (cls == SlotClass::kOne || cls == SlotClass::kOneOrFull) {
+              continue;
+            }
+            for (int q = p; q < n; ++q) {
+              if (run_valid(p, q, ts)) {
+                keep_as_lead[p][vi] = true;
+                any_lead_valid = true;
+                for (int m = p + 1; m <= q; ++m) {
+                  useful_as_interior_full[m] = true;
+                }
+              }
+            }
+          }
+        }
+
+        bool all_ones_valid = true;
+        for (int k = 0; k < n; ++k) {
+          if (!st.can_be_one[k]) {
+            all_ones_valid = false;
+            break;
+          }
+        }
+
+        for (int p = 0; p < n; ++p) {
+          if (c.slots[p].dim_id < 0) {
+            continue;
+          }
+          int idx = dim_id_to_search_idx[c.slots[p].dim_id];
+          std::vector<int64_t> filtered;
+          filtered.reserve(domains[idx].size());
+          st.can_be_full[p] = false;
+          st.can_be_one[p] = false;
+          for (size_t vi = 0; vi < domains[idx].size(); ++vi) {
+            int64_t raw_ts = domains[idx][vi];
+            int64_t ts = Effective(raw_ts);
+            SlotClass cls = ClassifyCollapseSlot(c.slots[p], ts);
+            bool keep = false;
+            if (cls == SlotClass::kOne || cls == SlotClass::kOneOrFull) {
+              keep = all_ones_valid || any_lead_valid;
+            } else if (keep_as_lead[p][vi]) {
+              keep = true;
+            } else if (cls == SlotClass::kFull && useful_as_interior_full[p]) {
+              keep = true;
+            }
+            if (keep) {
+              filtered.push_back(raw_ts);
+              if (cls == SlotClass::kFull || cls == SlotClass::kOneOrFull) {
+                st.can_be_full[p] = true;
+              }
+              if (cls == SlotClass::kOne || cls == SlotClass::kOneOrFull) {
+                st.can_be_one[p] = true;
+              }
+            }
+          }
+          domains[idx] = std::move(filtered);
+          if (domains[idx].empty()) {
+            feasible_ = false;
+            return;
+          }
+        }
+      }
+
+      for (int k = 0; k < n; ++k) {
+        if (!st.can_be_one[k]) {
+          if (st.first_forced_active < 0) {
+            st.first_forced_active = k;
+          }
+          st.last_forced_active = k;
+        }
+      }
+
+      int state_idx = static_cast<int>(states_.size());
+      for (int k = 0; k < n; ++k) {
+        if (c.slots[k].dim_id >= 0) {
+          int idx = dim_id_to_search_idx[c.slots[k].dim_id];
+          dim_refs_[idx].push_back({state_idx, k});
+        }
+      }
+      states_.push_back(std::move(st));
+      if (!IsStateFeasible(states_.back())) {
+        feasible_ = false;
+        return;
+      }
+    }
+  }
+
+  bool is_feasible() const { return feasible_; }
+  bool empty() const { return states_.empty(); }
+
+  bool TryAssign(int search_idx, int64_t raw_tile_size) {
+    const auto& refs = dim_refs_[search_idx];
+    if (refs.empty()) {
+      return true;
+    }
+    int64_t ts = Effective(raw_tile_size);
+    int applied = 0;
+    for (const auto& [state_idx, slot_idx] : refs) {
+      State& st = states_[state_idx];
+      st.slot_class[slot_idx] =
+          ClassifyCollapseSlot(st.constraint->slots[slot_idx], ts);
+      st.assigned_size[slot_idx] = ts;
+      ++st.assigned_count;
+      ++applied;
+      if (!IsStateFeasible(st)) {
+        for (int r = 0; r < applied; ++r) {
+          auto [si, ki] = refs[r];
+          states_[si].slot_class[ki] = SlotClass::kUnassigned;
+          states_[si].assigned_size[ki] = 1;
+          --states_[si].assigned_count;
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void Unassign(int search_idx) {
+    for (const auto& [state_idx, slot_idx] : dim_refs_[search_idx]) {
+      State& st = states_[state_idx];
+      st.slot_class[slot_idx] = SlotClass::kUnassigned;
+      st.assigned_size[slot_idx] = 1;
+      --st.assigned_count;
+    }
+  }
+
+ private:
+  struct State {
+    const TilingSpace::CollapseConstraint* constraint = nullptr;
+    llvm::SmallVector<SlotClass, 8> slot_class;
+    llvm::SmallVector<int64_t, 8> assigned_size;
+    llvm::SmallVector<bool, 8> can_be_full;
+    llvm::SmallVector<bool, 8> can_be_one;
+    llvm::SmallVector<int64_t, 8> suffix_products;
+    int first_forced_active = -1;
+    int last_forced_active = -1;
+    int assigned_count = 0;
+    bool ignored = false;
+  };
+
+  int64_t Effective(int64_t raw_ts) const {
+    return pad_to_power_of_two_ ? TilePowerOf2Ceil(raw_ts) : raw_ts;
+  }
+
+  static bool IsStateFeasible(const State& st) {
+    int n = static_cast<int>(st.slot_class.size());
+    int first = st.first_forced_active;
+    int last = st.last_forced_active;
+    for (int k = 0; k < n; ++k) {
+      SlotClass cls = st.slot_class[k];
+      if (cls == SlotClass::kPartial || cls == SlotClass::kFull) {
+        first = (first < 0) ? k : std::min(first, k);
+        last = std::max(last, k);
+      }
+    }
+    if (first >= 0) {
+      for (int k = first + 1; k <= last; ++k) {
+        SlotClass cls = st.slot_class[k];
+        if (cls == SlotClass::kFull) {
+          continue;
+        }
+        if (cls == SlotClass::kUnassigned && st.can_be_full[k]) {
+          continue;
+        }
+        return false;
+      }
+    }
+    if (!st.constraint->expand_targets.empty() && st.assigned_count == n &&
+        first >= 0) {
+      int64_t collapsed_size =
+          st.assigned_size[first] *
+          (st.suffix_products[first] / st.suffix_products[last]);
+      int64_t outer_step = first > 0 ? st.suffix_products[first - 1] : 0;
+      return SatisfiesAllExpandTargets(st.constraint->expand_targets,
+                                       collapsed_size, st.suffix_products[last],
+                                       outer_step);
+    }
+    return true;
+  }
+
+  bool pad_to_power_of_two_ = false;
+  bool feasible_ = true;
+  llvm::SmallVector<State, 4> states_;
+  std::vector<llvm::SmallVector<std::pair<int, int>, 2>> dim_refs_;
+};
+
+}  // namespace
+
+bool TilingSpace::ExpandConstraint::IsSatisfiedBy(int64_t tile_size) const {
+  return CheckExpandBracket(tile_size, suffix_strides);
+}
+
+bool TilingSpace::ExpandTarget::IsSatisfiedByCollapsed(
+    int64_t collapsed_size, int64_t collapsed_stride,
+    int64_t outer_step) const {
+  if (collapsed_size <= 1 || suffix_strides.empty()) {
+    return true;
+  }
+  if (collapsed_stride == 1) {
+    if (!CheckExpandBracket(collapsed_size, suffix_strides)) {
+      return false;
+    }
+    if (outer_step > 0) {
+      int64_t align = collapsed_size > suffix_strides[0] ? suffix_strides[0]
+                                                         : collapsed_size;
+      if (outer_step % align != 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+  for (size_t i = 0; i + 1 < suffix_strides.size(); ++i) {
+    if (suffix_strides[i] == collapsed_stride) {
+      if (i == 0) {
+        return true;
+      }
+      int64_t target_dim = suffix_strides[i - 1] / suffix_strides[i];
+      if (target_dim % collapsed_size != 0) {
+        return false;
+      }
+      if (outer_step > 0 &&
+          (outer_step % collapsed_stride != 0 ||
+           (outer_step / collapsed_stride) % collapsed_size != 0)) {
+        return false;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+bool TilingSpace::FlatTileConstraints::IsSatisfiedBy(
+    const TilingSpace& space, llvm::ArrayRef<int64_t> tile_sizes,
+    bool pad_to_power_of_two) const {
+  if (unsatisfiable) {
+    return false;
+  }
+  llvm::SmallVector<int, 16> dim_id_to_idx(space.num_dimensions(), -1);
+  int idx = 0;
+  for (const DimensionInfo& dim : space.dimensions_) {
+    if (dim.type != DimensionSemantics::kReplica) {
+      dim_id_to_idx[dim.id.value()] = idx++;
+    }
+  }
+  if (static_cast<size_t>(idx) != tile_sizes.size()) {
+    return false;
+  }
+  auto get_eff = [&](int64_t dim_id) -> std::optional<int64_t> {
+    if (dim_id < 0 || dim_id >= static_cast<int64_t>(dim_id_to_idx.size()) ||
+        dim_id_to_idx[dim_id] < 0) {
+      return std::nullopt;
+    }
+    int64_t raw = tile_sizes[dim_id_to_idx[dim_id]];
+    return pad_to_power_of_two ? TilePowerOf2Ceil(raw) : raw;
+  };
+  for (int64_t dim_id : unit_only_dims) {
+    if (auto ts = get_eff(dim_id); ts.has_value() && *ts != 1) {
+      return false;
+    }
+  }
+  for (const ExpandConstraint& ec : expand_constraints) {
+    if (auto ts = get_eff(ec.dim_id);
+        ts.has_value() && !ec.IsSatisfiedBy(*ts)) {
+      return false;
+    }
+  }
+  std::vector<std::vector<int64_t>> singleton_domains;
+  singleton_domains.reserve(tile_sizes.size());
+  for (int64_t raw : tile_sizes) {
+    singleton_domains.push_back({raw});
+  }
+  CollapseConstraintTracker tracker(collapse_constraints, dim_id_to_idx,
+                                    singleton_domains, pad_to_power_of_two);
+  if (!tracker.is_feasible()) {
+    return false;
+  }
+  for (int i = 0; i < static_cast<int>(tile_sizes.size()); ++i) {
+    if (!tracker.TryAssign(i, tile_sizes[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+absl::Status TilingSpace::ForEachValidTiling(
+    TileSizesForDimFn get_valid_tile_sizes_for_dim,
+    const TilingSearchOptions& options,
+    absl::FunctionRef<bool(llvm::ArrayRef<int64_t>)> on_tiling) const {
+  if (options.constraints != nullptr && options.constraints->unsatisfiable) {
+    return absl::OkStatus();
+  }
+  if (options.max_candidates.has_value() && *options.max_candidates <= 0) {
+    return absl::OkStatus();
+  }
+
+  llvm::SmallVector<int, 16> dim_id_to_idx(dimensions_.size(), -1);
+  llvm::SmallVector<bool, 16> counts_toward_product;
+  std::vector<std::vector<int64_t>> domains;
+  domains.reserve(dimensions_.size());
+
+  llvm::SmallVector<bool, 16> is_unit_only(dimensions_.size(), false);
+  llvm::SmallVector<llvm::SmallVector<const ExpandConstraint*, 1>, 16>
+      expand_by_dim(dimensions_.size());
+  if (options.constraints != nullptr) {
+    for (int64_t dim_id : options.constraints->unit_only_dims) {
+      if (dim_id >= 0 && dim_id < static_cast<int64_t>(is_unit_only.size())) {
+        is_unit_only[dim_id] = true;
+      }
+    }
+    for (const ExpandConstraint& ec : options.constraints->expand_constraints) {
+      if (ec.dim_id >= 0 &&
+          ec.dim_id < static_cast<int64_t>(expand_by_dim.size())) {
+        expand_by_dim[ec.dim_id].push_back(&ec);
+      }
+    }
+  }
+
   for (const DimensionInfo& dim : dimensions_) {
     if (dim.type == DimensionSemantics::kReplica) {
       continue;
     }
-    ABSL_ASSIGN_OR_RETURN(std::vector<int64_t> possible_tile_sizes,
+    int64_t dim_id = dim.id.value();
+    bool check_prod = options.max_padded_tile_elements.has_value() &&
+                      (!options.bound_parallel_only ||
+                       dim.type == DimensionSemantics::kParallel);
+    ABSL_ASSIGN_OR_RETURN(std::vector<int64_t> candidates,
                           get_valid_tile_sizes_for_dim(dim));
-    std::vector<llvm::SmallVector<int64_t, 4>> extended_tilings;
-    extended_tilings.reserve(valid_tilings.size() * possible_tile_sizes.size());
-    for (const auto& tiling : valid_tilings) {
-      for (int64_t tile_size : possible_tile_sizes) {
-        llvm::SmallVector<int64_t, 4> extended_tiling = tiling;
-        extended_tiling.push_back(tile_size);
-        extended_tilings.push_back(std::move(extended_tiling));
+    std::vector<int64_t> filtered;
+    filtered.reserve(candidates.size());
+    for (int64_t raw_ts : candidates) {
+      int64_t padded = TilePowerOf2Ceil(raw_ts);
+      if (check_prod && padded > *options.max_padded_tile_elements) {
+        continue;
+      }
+      int64_t eff = options.pad_to_power_of_two ? padded : raw_ts;
+      if (is_unit_only[dim_id] && eff != 1) {
+        continue;
+      }
+      bool expand_ok = true;
+      for (const ExpandConstraint* ec : expand_by_dim[dim_id]) {
+        if (!ec->IsSatisfiedBy(eff)) {
+          expand_ok = false;
+          break;
+        }
+      }
+      if (expand_ok) {
+        filtered.push_back(raw_ts);
       }
     }
-    valid_tilings = std::move(extended_tilings);
+    if (filtered.empty()) {
+      return absl::OkStatus();
+    }
+    dim_id_to_idx[dim_id] = static_cast<int>(domains.size());
+    counts_toward_product.push_back(check_prod);
+    domains.push_back(std::move(filtered));
   }
+
+  std::optional<CollapseConstraintTracker> tracker;
+  if (options.constraints != nullptr &&
+      !options.constraints->collapse_constraints.empty()) {
+    tracker.emplace(options.constraints->collapse_constraints, dim_id_to_idx,
+                    domains, options.pad_to_power_of_two);
+    if (!tracker->is_feasible()) {
+      return absl::OkStatus();
+    }
+  }
+
+  const int num_dims = static_cast<int>(domains.size());
+  llvm::SmallVector<int64_t, 8> current(num_dims, 1);
+  int64_t emitted = 0;
+  bool stop = false;
+
+  auto dfs = [&](auto& self, int idx, int64_t running_product) -> void {
+    if (stop) {
+      return;
+    }
+    if (idx == num_dims) {
+      ++emitted;
+      if (!on_tiling(current) || (options.max_candidates.has_value() &&
+                                  emitted >= *options.max_candidates)) {
+        stop = true;
+      }
+      return;
+    }
+    const bool check_prod = counts_toward_product[idx];
+    for (int64_t raw_ts : domains[idx]) {
+      int64_t next_product = running_product;
+      if (check_prod) {
+        int64_t padded = TilePowerOf2Ceil(raw_ts);
+        if (padded > *options.max_padded_tile_elements / running_product) {
+          continue;
+        }
+        next_product = running_product * padded;
+      }
+      if (tracker.has_value() && !tracker->TryAssign(idx, raw_ts)) {
+        continue;
+      }
+      current[idx] = raw_ts;
+      self(self, idx + 1, next_product);
+      if (tracker.has_value()) {
+        tracker->Unassign(idx);
+      }
+      if (stop) {
+        return;
+      }
+    }
+  };
+  dfs(dfs, 0, 1);
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>>
+TilingSpace::GetValidTilings(
+    TileSizesForDimFn get_valid_tile_sizes_for_dim) const {
+  TilingSearchOptions options;
+  if (!tile_constraints_.empty()) {
+    options.constraints = &tile_constraints_;
+  }
+  std::vector<llvm::SmallVector<int64_t, 4>> valid_tilings;
+  ABSL_RETURN_IF_ERROR(ForEachValidTiling(get_valid_tile_sizes_for_dim, options,
+                                          [&](llvm::ArrayRef<int64_t> tiling) {
+                                            valid_tilings.emplace_back(
+                                                tiling.begin(), tiling.end());
+                                            return true;
+                                          }));
   return valid_tilings;
 }
 
 absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>>
-TilingSpace::GetValidTilings() {
+TilingSpace::GetValidTilings() const {
   return GetValidTilings([](const DimensionInfo& dim) {
     return GetPowerOf2TileSizesInRange(dim.dimension_size);
   });
