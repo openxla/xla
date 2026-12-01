@@ -112,6 +112,32 @@ cc_library(
 )
 
 cc_library(
+    name = "bytes_dtype",
+    srcs = ["bytes_dtype.cc"],
+    hdrs = ["bytes_dtype.h"],
+    compatible_with = [],
+    copts = [
+        "-fexceptions",
+        "-fno-strict-aliasing",
+    ],
+    features = ["-use_header_modules"],
+    visibility = internal_visibility([":friends"]),
+    deps = [
+        ":nb_numpy",
+        ":safe_static_init",
+        "//third_party/py/numpy:headers",
+        "//xla/tsl/python/lib/core:numpy",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings:cord",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@nanobind",
+        "@rules_python//python/cc:current_py_cc_headers",  # buildcleaner: keep
+    ],
+)
+
+cc_library(
     name = "types",
     srcs = ["types.cc"],
     hdrs = [
@@ -126,6 +152,7 @@ cc_library(
     features = ["-use_header_modules"],
     visibility = internal_visibility([":friends"]),
     deps = [
+        ":bytes_dtype",
         ":nb_numpy",
         ":safe_static_init",
         ":strides",
