@@ -53,6 +53,14 @@ namespace m = match;
 // for each reduction of its output that is replaced with an all-reduce. The
 // all-reduce is an additional collective whose latency does not depend on its
 // size, so narrowing a small all-gather does not make up for it.
+//
+// The value is an estimate, not a measured crossover: it was chosen so that the
+// bytes saved on the wire clearly outweigh the latency of one extra
+// single-element all-reduce (tens of microseconds) on NVLink or network
+// bandwidths of hundreds of GB/s, with a wide margin. It is independent of the
+// device type and has not been tuned by benchmarking. If a workload shows the
+// rewrite is skipped when it would pay off, or applied when it does not, this
+// is the value to adjust.
 constexpr int64_t kMinBytesSavedPerReplacedReduction = int64_t{16} << 20;
 
 // A reduction of all elements of an instruction, or of their absolute values,
@@ -626,6 +634,7 @@ absl::StatusOr<bool> MatchQuantization(HloInstruction* instr) {
               all_gather->device_list(), /*constrain_layout=*/false, channel_id,
               all_gather->use_global_device_ids()));
       reduce->SetupDerivedInstruction(all_reduce);
+      all_reduce->CopyOriginalValue(reduce, /*clone=*/false);
       ABSL_RETURN_IF_ERROR(reduce->ReplaceAllUsesWith(all_reduce));
     }
   }
