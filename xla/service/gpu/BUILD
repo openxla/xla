@@ -6,10 +6,6 @@ load(
     "@local_config_rocm//rocm:build_defs.bzl",
     "if_rocm_is_configured",
 )
-load(
-    "@local_config_sycl//sycl:build_defs.bzl",
-    "if_sycl_is_configured",
-)
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//xla:xla.default.bzl", "xla_cc_test")
 load(
@@ -83,27 +79,6 @@ xla_cc_test(
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest",
-    ],
-)
-
-cc_library(
-    name = "gpu_executable_run_options",
-    hdrs = ["gpu_executable_run_options.h"],
-    compatible_with = get_compatible_with_portable(),
-    tags = if_google(["avoid_dep"]),
-    visibility = ["//visibility:public"],
-    deps = [
-        "//xla/backends/gpu/runtime:gpu_executable_run_options",
-    ],
-)
-
-cc_library(
-    name = "gpu_constants",
-    hdrs = ["gpu_constants.h"],
-    # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/runtime:gpu_constants",
     ],
 )
 
@@ -209,7 +184,10 @@ xla_cc_test(
     deps = [
         ":launch_dimensions",
         ":launch_dimensions_proto_cc",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
         "//xla/runtime:work_cluster",
+        "//xla/stream_executor:device_description",
         "//xla/stream_executor:launch_dim",
         "//xla/tsl/util/proto:proto_matchers",
         "@com_google_absl//absl/status:status_matchers",
@@ -232,7 +210,7 @@ xla_test(
         "//xla:literal_util",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu:ffi",
+        "//xla/backends/gpu/ffi",
         "//xla/ffi",
         "//xla/ffi:execution_context",
         "//xla/ffi:ffi_api",
@@ -341,362 +319,9 @@ cc_library(
     ],
 )
 
-cc_library(
-    name = "ptx_custom_kernel_emitter_cuda",
-    srcs = ["custom_kernel_emitter_cuda.cc"],
-    hdrs = ["custom_kernel_emitter.h"],
-    tags = [
-        "cuda-only",
-        "gpu",
-    ],
-    deps = [
-        ":ir_emitter_context",
-        ":kernel_call",
-        ":launch_dimensions",
-        "//xla/backends/gpu/codegen:gpu_kernel_spec",
-        "//xla/backends/gpu/codegen/kernels:custom_kernel",
-        "//xla/backends/gpu/codegen/kernels:ptx_custom_kernel",
-        "//xla/backends/gpu/runtime:custom_kernel_thunk",
-        "//xla/backends/gpu/runtime:gpu_constants",
-        "//xla/codegen/emitters:kernel_arguments",
-        "//xla/hlo/ir:hlo",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-    ],
-)
-
-cc_library(
-    name = "ptx_custom_kernel_emitter_rocm",
-    srcs = ["custom_kernel_emitter_rocm.cc"],
-    hdrs = ["custom_kernel_emitter.h"],
-    tags = [
-        "gpu",
-        "rocm-only",
-    ],
-    deps = [
-        ":ir_emitter_context",
-        "//xla/hlo/ir:hlo",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-    ],
-)
-
-cc_library(
-    name = "ptx_custom_kernel_emitter_sycl",
-    srcs = ["custom_kernel_emitter_sycl_stub.cc"],
-    hdrs = ["custom_kernel_emitter.h"],
-    tags = [
-        "gpu",
-        "oneapi-only",
-    ],
-    deps = [
-        ":ir_emitter_context",
-        "//xla/hlo/ir:hlo",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-    ],
-)
-
-cc_library(
-    name = "ptx_custom_kernel_emitter",
-    hdrs = ["custom_kernel_emitter.h"],
-    tags = ["gpu"],
-    deps = if_cuda_is_configured([
-        ":ptx_custom_kernel_emitter_cuda",
-    ]) + if_rocm_is_configured([
-        ":ptx_custom_kernel_emitter_rocm",
-    ]) + if_sycl_is_configured([
-        ":ptx_custom_kernel_emitter_sycl",
-    ]) + ["@com_google_absl//absl/status:statusor"],
-)
-
-cc_library(
-    name = "ir_emitter_context",
-    hdrs = ["ir_emitter_context.h"],
-    deps = [
-        ":execution_stream_assignment",
-        ":kernel_reuse_cache",
-        ":mlir_context_pool",
-        "//xla/backends/cpu:target_machine_options",
-        "//xla/backends/gpu/codegen:kernel_compiler",
-        "//xla/backends/gpu/runtime:gpu_executable",
-        "//xla/backends/gpu/runtime:host_execute_thunk",
-        "//xla/backends/gpu/runtime:thunk_id",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/transforms:call_inliner",
-        "//xla/service:buffer_assignment",
-        "//xla/service:gpu_topology",
-        "//xla/service:name_uniquer",
-        "//xla/service/llvm_ir:llvm_util",
-        "//xla/stream_executor:device_description",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:string_view",
-        "@llvm-project//llvm:TargetParser",
-        "@llvm-project//llvm:ir_headers",
-        "@llvm-project//mlir:IR",
-    ],
-)
-
-cc_library(
-    name = "thunk_emitter",
-    srcs = ["thunk_emitter.cc"],
-    hdrs = ["thunk_emitter.h"],
-    tags = ["gpu"],
-    deps = [
-        ":backend_configs_cc",
-        ":cublas_cudnn",
-        ":dense_data_intermediate",
-        ":execution_stream_assignment",
-        ":gpu_conv_runner",
-        ":gpu_hlo_ordering",
-        ":gpu_norm_runner",
-        ":hlo_fusion_analysis",
-        ":ir_emission_utils",
-        ":ir_emitter_context",
-        ":kernel_reuse_cache",
-        ":launch_dimensions",
-        ":matmul_utils",
-        ":ptx_custom_kernel_emitter",
-        ":stream_executor_util",
-        ":triton_call",
-        "//xla:comparison_util",
-        "//xla:future",
-        "//xla:literal",
-        "//xla:shape_util",
-        "//xla:side_effect_util",
-        "//xla:status_macros",
-        "//xla:util",
-        "//xla:xla_data_proto_cc",
-        "//xla:xla_proto_cc",
-        "//xla/backends/gpu/codegen:fusion_emitter",
-        "//xla/backends/gpu/codegen:fusions",
-        "//xla/backends/gpu/codegen:gpu_kernel_spec",
-        "//xla/backends/gpu/codegen:kernel_compiler",
-        "//xla/backends/gpu/codegen:pad_to_static",
-        "//xla/backends/gpu/codegen:rng_get_and_update_state",
-        "//xla/backends/gpu/codegen:slice_to_dynamic",
-        "//xla/backends/gpu/codegen:sort",
-        "//xla/backends/gpu/codegen/kernels:custom_kernel",
-        "//xla/backends/gpu/codegen/kernels:ptx_custom_kernel",
-        "//xla/backends/gpu/codegen/triton:triton_kernel_source",
-        "//xla/backends/gpu/codegen/triton:triton_wrapper_result",
-        "//xla/backends/gpu/codegen/triton:xtile_compiler",
-        "//xla/backends/gpu/ffi:ffi_attributes_from_backend_config",
-        "//xla/backends/gpu/hlo/transforms:dynamic_slice_copy",
-        "//xla/backends/gpu/hlo/transforms:dynamic_slice_fusion",
-        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_emitter_context",
-        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_handler_registry",
-        "//xla/backends/gpu/runtime:all_gather_thunk",
-        "//xla/backends/gpu/runtime:all_reduce_thunk",
-        "//xla/backends/gpu/runtime:all_to_all_thunk",
-        "//xla/backends/gpu/runtime:async_execution",
-        "//xla/backends/gpu/runtime:async_thunk",
-        "//xla/backends/gpu/runtime:collective_broadcast_thunk",
-        "//xla/backends/gpu/runtime:collective_group_thunk",
-        "//xla/backends/gpu/runtime:collective_permute_thunk",
-        "//xla/backends/gpu/runtime:collective_reduce_thunk",
-        "//xla/backends/gpu/runtime:collective_thunk",
-        "//xla/backends/gpu/runtime:conditional_thunk",
-        "//xla/backends/gpu/runtime:convolution_reorder_thunk",
-        "//xla/backends/gpu/runtime:convolution_thunk",
-        "//xla/backends/gpu/runtime:cudnn_thunk",
-        "//xla/backends/gpu/runtime:custom_call_thunk",
-        "//xla/backends/gpu/runtime:custom_kernel_thunk",
-        "//xla/backends/gpu/runtime:device_to_device_copy_thunk",
-        "//xla/backends/gpu/runtime:device_to_host_copy_thunk",
-        "//xla/backends/gpu/runtime:dynamic_slice_fusion_v2_thunk",
-        "//xla/backends/gpu/runtime:execution_stream_id",
-        "//xla/backends/gpu/runtime:fft_thunk",
-        "//xla/backends/gpu/runtime:gpu_constants",
-        "//xla/backends/gpu/runtime:gpu_executable",
-        "//xla/backends/gpu/runtime:gpublas_lt_matmul_thunk",
-        "//xla/backends/gpu/runtime:host_execute_thunk",
-        "//xla/backends/gpu/runtime:host_send_recv_thunk",
-        "//xla/backends/gpu/runtime:host_to_device_copy_thunk",
-        "//xla/backends/gpu/runtime:infeed_thunk",
-        "//xla/backends/gpu/runtime:legacy_custom_call_thunk",
-        "//xla/backends/gpu/runtime:memset_thunk",
-        "//xla/backends/gpu/runtime:norm_thunk",
-        "//xla/backends/gpu/runtime:outfeed_thunk",
-        "//xla/backends/gpu/runtime:ragged_all_to_all_thunk",
-        "//xla/backends/gpu/runtime:recv_thunk",
-        "//xla/backends/gpu/runtime:replica_id_thunk",
-        "//xla/backends/gpu/runtime:rng_seed_thunk",
-        "//xla/backends/gpu/runtime:select_k_exec_ffi",
-        "//xla/backends/gpu/runtime:send_thunk",
-        "//xla/backends/gpu/runtime:sequential_thunk",
-        "//xla/backends/gpu/runtime:thunk",
-        "//xla/backends/gpu/runtime:topk",
-        "//xla/backends/gpu/runtime:triangular_solve_thunk",
-        "//xla/backends/gpu/runtime:while_thunk",
-        "//xla/backends/gpu/target_config:cudnn_device_props_json",
-        "//xla/codegen:kernel_definition",
-        "//xla/codegen:kernel_spec",
-        "//xla/codegen:llvm_kernel_source",
-        "//xla/codegen/emitters:computation_fingerprint",
-        "//xla/codegen/emitters:kernel_arguments",
-        "//xla/codegen/xtile:block_level_parameters",
-        "//xla/core/host_offloading:host_offloading_executable_proto_cc",
-        "//xla/ffi:attribute_map",
-        "//xla/ffi:attributes",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/ir:hlo_instruction_utils",
-        "//xla/mlir/utils:error_util",
-        "//xla/mlir_hlo:transforms_gpu_passes",
-        "//xla/runtime:device_id",
-        "//xla/service:buffer_assignment",
-        "//xla/service:call_graph",
-        "//xla/service:collective_opt_utils",
-        "//xla/service:gpu_topology",
-        "//xla/service:hlo_proto_cc",
-        "//xla/service:shaped_slice",
-        "//xla/service/llvm_ir:buffer_assignment_util",
-        "//xla/service/llvm_ir:llvm_command_line_options",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor:launch_dim",
-        "//xla/stream_executor:memory_space",
-        "//xla/stream_executor/gpu:blas_lt_matmul_algorithm",
-        "//xla/stream_executor/gpu:gpu_blas_lt",
-        "//xla/tools:hlo_decomposer_lib",
-        "//xla/tsl/concurrency:future",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/base:nullability",
-        "@com_google_absl//absl/cleanup",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/container:inlined_vector",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:span",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:TargetParser",
-        "@llvm-project//llvm:ir_headers",
-        "@llvm-project//mlir:AsmParser",
-        "@llvm-project//mlir:BuiltinToLLVMIRTranslation",
-        "@llvm-project//mlir:IR",
-        "@llvm-project//mlir:LLVMToLLVMIRTranslation",
-        "@llvm-project//mlir:MemRefTransforms",
-        "@llvm-project//mlir:NVVMToLLVMIRTranslation",
-        "@llvm-project//mlir:Parser",
-        "@llvm-project//mlir:ROCDLToLLVMIRTranslation",
-        "@llvm-project//mlir:Support",
-        "@triton//:TritonDialects",
-        "@tsl//tsl/platform:human_readable_json",
-    ],
-)
-
-cc_library(
-    name = "kernel_call",
-    srcs = ["kernel_call.cc"],
-    hdrs = ["kernel_call.h"],
-    deps = [
-        "//xla/stream_executor:launch_dim",
-        "//xla/tsl/platform:logging",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:string_view",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:AsmParser",
-        "@llvm-project//mlir:IR",
-        "@llvm-project//mlir:Parser",
-        "@llvm-project//mlir:Support",
-    ],
-)
-
-xla_cc_test(
-    name = "kernel_call_test",
-    srcs = ["kernel_call_test.cc"],
-    deps = [
-        ":kernel_call",
-        "//xla/tests:xla_internal_test_main",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_googletest//:gtest",
-        "@llvm-project//mlir:IR",
-    ],
-)
-
-cc_library(
-    name = "triton_call",
-    srcs = ["triton_call.cc"],
-    hdrs = ["triton_call.h"],
-    deps = [
-        "@com_google_absl//absl/strings:string_view",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:AsmParser",
-        "@llvm-project//mlir:IR",
-        "@llvm-project//mlir:Parser",
-        "@llvm-project//mlir:Support",
-    ],
-)
-
-xla_cc_test(
-    name = "triton_call_test",
-    srcs = ["triton_call_test.cc"],
-    deps = [
-        ":triton_call",
-        "//xla/tests:xla_internal_test_main",
-        "@com_google_googletest//:gtest",
-        "@llvm-project//mlir:IR",
-    ],
-)
-
-cc_library(
-    name = "buffer_allocations",
-    hdrs = ["buffer_allocations.h"],
-    # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/runtime:buffer_allocations",
-    ],
-)
-
 bool_flag(
     name = "enable_xlir",
     build_setting_default = if_google(True, False),
-)
-
-cc_library(
-    name = "gpu_executable_buffer_allocator",
-    hdrs = [
-        "gpu_executable_buffer_allocator.h",
-        "gpu_executable_va_remap_allocator.h",
-    ],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/runtime:gpu_executable_buffer_allocator",
-    ],
-)
-
-cc_library(
-    name = "gpu_module_globals",
-    hdrs = ["gpu_module_globals.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/runtime:gpu_module_globals",
-    ],
-)
-
-cc_library(
-    name = "gpu_executable",
-    hdrs = ["gpu_executable.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/runtime:gpu_executable",
-    ],
 )
 
 tf_proto_library(
@@ -811,40 +436,6 @@ xla_cc_test(
         "//xla/tsl/protobuf:dnn_proto_cc",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/strings",
-        "@com_google_googletest//:gtest",
-    ],
-)
-
-cc_library(
-    name = "reduction_utils",
-    srcs = ["reduction_utils.cc"],
-    hdrs = ["reduction_utils.h"],
-    compatible_with = get_compatible_with_portable(),
-    deps = [
-        ":ir_emission_utils",
-        "//xla:shape_util",
-        "//xla:util",
-        "//xla/hlo/ir:hlo",
-        "//xla/stream_executor:device_description",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/container:inlined_vector",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
-        "@tsl//tsl/platform:logging",
-    ],
-)
-
-xla_cc_test(
-    name = "reduction_utils_test",
-    srcs = ["reduction_utils_test.cc"],
-    deps = [
-        ":reduction_utils",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/parser:hlo_parser",
-        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
-        "//xla/tests:xla_internal_test_main",  # fixdeps: keep
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest",
     ],
@@ -1009,62 +600,6 @@ xla_cc_test(
 )
 
 cc_library(
-    name = "gpu_norm_runner",
-    srcs = ["gpu_norm_runner.cc"],
-    hdrs = ["gpu_norm_runner.h"],
-    deps = [
-        ":backend_configs_cc",
-        ":cublas_cudnn",
-        ":gpu_norm_runner_proto_cc",
-        ":stream_executor_util",
-        "//xla:shape_util",
-        "//xla:util",
-        "//xla:xla_data_proto_cc",
-        "//xla/stream_executor:device_address",
-        "//xla/stream_executor:dnn",
-        "//xla/stream_executor:lazy_op_runner",
-        "//xla/stream_executor:stream",
-        "//xla/tsl/platform:statusor",
-        "//xla/tsl/protobuf:dnn_proto_cc",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-    ],
-)
-
-xla_cc_test(
-    name = "gpu_norm_runner_test",
-    srcs = ["gpu_norm_runner_test.cc"],
-    deps = [
-        ":gpu_norm_runner",
-        ":gpu_norm_runner_proto_cc",
-        "//xla/tsl/platform:statusor",
-        "//xla/tsl/platform:test",
-        "//xla/tsl/util/proto:parse_text_proto",
-        "//xla/tsl/util/proto:proto_matchers",
-        "@com_google_googletest//:gtest_main",
-    ],
-)
-
-tf_proto_library(
-    name = "gpu_norm_runner_proto",
-    srcs = ["gpu_norm_runner.proto"],
-    deps = [
-        ":backend_configs",
-        "//xla:xla_data_proto",
-    ],
-)
-
-cc_library(
-    name = "fusion_process_dump",
-    hdrs = ["fusion_process_dump.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/hlo/transforms/fusion:fusion_process_dump",
-    ],
-)
-
-cc_library(
     name = "cudnn_support_utils",
     srcs = ["cudnn_support_utils.cc"],
     hdrs = ["cudnn_support_utils.h"],
@@ -1192,134 +727,6 @@ cc_library(
 )
 
 cc_library(
-    name = "compile_module_to_llvm_ir",
-    srcs = [
-        "compile_module_to_llvm_ir.cc",
-    ],
-    hdrs = [
-        "compile_module_to_llvm_ir.h",
-    ],
-    tags = ["gpu"],
-    deps = [
-        ":execution_stream_assignment",
-        ":gpu_hlo_ordering",
-        ":gpu_memory_space_assignment",
-        ":ir_emitter_context",
-        ":kernel_reuse_cache_proto_cc",
-        ":metrics",
-        ":mlir_context_pool",
-        ":thunk_emitter",
-        "//xla:future",
-        "//xla:shape_util",
-        "//xla:status_macros",
-        "//xla:util",
-        "//xla:xla_data_proto_cc",
-        "//xla:xla_proto_cc",
-        "//xla/backends/cpu:target_machine_options",
-        "//xla/backends/gpu/codegen:kernel_compiler",
-        "//xla/backends/gpu/hlo/analysis:alias_info",
-        "//xla/backends/gpu/runtime:execution_stream_id",
-        "//xla/backends/gpu/runtime:gpu_constants",
-        "//xla/backends/gpu/runtime:gpu_executable",
-        "//xla/backends/gpu/runtime:runtime_intrinsics",
-        "//xla/backends/gpu/runtime:sequential_thunk",
-        "//xla/backends/gpu/runtime:thunk",
-        "//xla/codegen:llvm_kernel_source",
-        "//xla/hlo/analysis:hlo_ordering",
-        "//xla/hlo/ir:hlo",
-        "//xla/service:buffer_assignment",
-        "//xla/service:buffer_value",
-        "//xla/service:dump",
-        "//xla/service:gpu_topology",
-        "//xla/service:hlo_proto_cc",
-        "//xla/service:logical_buffer",
-        "//xla/service/llvm_ir:llvm_command_line_options",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor:platform",
-        "//xla/stream_executor/cuda:cuda_compute_capability",
-        "//xla/tsl/platform:env",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/strings:string_view",
-        "@llvm-project//llvm:AsmParser",
-        "@llvm-project//llvm:Linker",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:TargetParser",
-        "@llvm-project//llvm:TransformUtils",
-        "@llvm-project//llvm:ir_headers",
-        "@llvm-project//mlir:Pass",
-        "@llvm-project//mlir:Support",
-        "@tsl//tsl/platform:path",
-        "@tsl//tsl/profiler/lib:scoped_annotation",
-        "@tsl//tsl/profiler/lib:traceme",
-    ],
-)
-
-xla_cc_test(
-    name = "compile_module_to_llvm_ir_test",
-    srcs = ["compile_module_to_llvm_ir_test.cc"],
-    tags = ["gpu"],
-    deps = [
-        ":compile_module_to_llvm_ir",
-        ":mlir_context_pool",
-        ":target_constants",
-        "//xla:shape_util",
-        "//xla:xla_proto_cc",
-        "//xla/backends/cpu:target_machine_options",
-        "//xla/backends/gpu/codegen:cubin_custom_kernel_compiler",
-        "//xla/backends/gpu/codegen:gpu_kernel_spec",
-        "//xla/backends/gpu/codegen/emitters:mlir_kernel_emitter",
-        "//xla/backends/gpu/hlo/analysis:alias_info",
-        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
-        "//xla/hlo/testlib:verified_hlo_module",
-        "//xla/service:buffer_value",
-        "//xla/service:gpu_topology",
-        "//xla/service/llvm_ir:llvm_command_line_options",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor/cuda:cuda_platform_id",
-        "//xla/tsl/platform:env",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/types:optional_ref",
-        "@com_google_googletest//:gtest_main",
-        "@llvm-project//llvm:TargetParser",
-        "@llvm-project//llvm:ir_headers",
-    ],
-)
-
-cc_library(
-    name = "pre_scheduling_copy_insertion_pipeline",
-    srcs = ["pre_scheduling_copy_insertion_pipeline.cc"],
-    hdrs = ["pre_scheduling_copy_insertion_pipeline.h"],
-    deps = [
-        "//xla/backends/gpu/hlo/analysis:alias_info",
-        "//xla/backends/gpu/hlo/transforms:alias_passthrough_params",
-        "//xla/backends/gpu/hlo/transforms:constant_fill_copy_rewriter",
-        "//xla/backends/gpu/hlo/transforms:copy_fusion",
-        "//xla/backends/gpu/hlo/transforms:sanitize_constant_names",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/pass:hlo_pass_pipeline",
-        "//xla/hlo/transforms:copy_insertion",
-        "//xla/hlo/transforms:layout_assignment",
-        "//xla/hlo/transforms:loop_schedule_linearizer",
-        "//xla/hlo/transforms/simplifiers:hlo_dce",
-        "//xla/service:cpu_gpu_shape_verifier",
-        "//xla/service:hlo_module_config",
-        "//xla/service:hlo_verifier",
-        "//xla/stream_executor:device_description",
-    ],
-)
-
-cc_library(
     name = "gpu_pipeline",
     srcs = ["gpu_pipeline.cc"],
     hdrs = ["gpu_pipeline.h"],
@@ -1415,33 +822,6 @@ xla_cc_test(
     ],
 )
 
-cc_library(
-    name = "gpu_compiler",
-    hdrs = ["gpu_compiler.h"],
-    tags = ["gpu"] + if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu:gpu_compiler",
-    ],
-)
-
-cc_library(
-    name = "early_exit_compilation_result",
-    hdrs = ["early_exit_compilation_result.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/runtime:early_exit_compilation_result",
-    ],
-)
-
-cc_library(
-    name = "gpu_aot_compilation_result",
-    hdrs = ["gpu_aot_compilation_result.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/runtime:gpu_aot_compilation_result",
-    ],
-)
-
 xla_test(
     name = "gpu_offloading_test",
     srcs = ["gpu_offloading_test.cc"],
@@ -1474,31 +854,6 @@ xla_test(
     ],
 )
 
-cc_library(
-    name = "nvptx_compiler",
-    tags = [
-        "cuda-only",
-        "gpu",
-        "manual",
-    ] + if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu:nvptx_compiler",
-    ],
-)
-
-cc_library(
-    name = "nvptx_compiler_impl",
-    hdrs = ["nvptx_compiler.h"],
-    tags = [
-        "cuda-only",
-        "gpu",
-        "manual",
-    ] + if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu:nvptx_compiler_impl",
-    ],
-)
-
 xla_test(
     name = "ptx_compilation_test",
     srcs = [
@@ -1517,8 +872,8 @@ xla_test(
     ],
     use_legacy_runtime = True,
     deps = [
-        ":nvptx_compiler_impl",
         "//xla:xla_proto_cc",
+        "//xla/backends/gpu:nvptx_compiler_impl",
         "//xla/backends/gpu/runtime:gpu_executable",
         "//xla/hlo/ir:hlo",
         "//xla/service:executable",
@@ -1558,10 +913,10 @@ xla_test(
         "nomsan",  # Pulls in precompiled NVIDIA libraries which cause false positives in msan.
     ],
     deps = if_cuda_is_configured([
-        ":nvptx_compiler_impl",
+        "//xla/backends/gpu:nvptx_compiler_impl",
         "//xla/stream_executor:cuda_platform",
     ]) + if_rocm_is_configured([
-        ":amdgpu_compiler_impl",
+        "//xla/backends/gpu:amdgpu_compiler_impl",
     ]) + [
         ":gpu_transfer_manager",
         "//xla:literal",
@@ -1598,8 +953,8 @@ xla_test(
     deps = [
         ":gpu_executable_proto_cc",
         "//xla:xla_proto_cc",
-        "//xla/backends/autotuner:in_memory_store",
-        "//xla/backends/gpu/autotuner:autotuner_cache",
+        "//xla/backends/core/autotuner:in_memory_store",
+        "//xla/backends/gpu/core/autotuner:autotuner_cache",
         "//xla/backends/gpu/target_config",
         "//xla/hlo/ir:hlo",
         "//xla/service:compiled_module",
@@ -1617,29 +972,6 @@ xla_test(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest",
-    ],
-)
-
-cc_library(
-    name = "amdgpu_compiler",
-    tags = [
-        "gpu",
-        "rocm-only",
-    ] + if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu:amdgpu_compiler",
-    ],
-)
-
-cc_library(
-    name = "amdgpu_compiler_impl",
-    hdrs = ["amdgpu_compiler.h"],
-    tags = [
-        "gpu",
-        "rocm-only",
-    ] + if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu:amdgpu_compiler_impl",
     ],
 )
 
@@ -1681,15 +1013,6 @@ cc_library(
         "@tsl//tsl/platform:logging",
         "@tsl//tsl/platform:notification",
         "@tsl//tsl/platform:statusor",
-    ],
-)
-
-cc_library(
-    name = "gpu_hlo_schedule",
-    hdrs = ["gpu_hlo_schedule.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/hlo/transforms/hlo_scheduling:gpu_hlo_schedule",
     ],
 )
 
@@ -1784,152 +1107,6 @@ xla_cc_test(
     ],
 )
 
-cc_library(
-    name = "gpu_asm_opts_util",
-    srcs = ["gpu_asm_opts_util.cc"],
-    hdrs = ["gpu_asm_opts_util.h"],
-    compatible_with = get_compatible_with_portable(),
-    deps = [
-        "//xla:xla_proto_cc",
-        "//xla/stream_executor/gpu:gpu_asm_opts",
-    ],
-)
-
-xla_cc_test(
-    name = "gpu_asm_opts_util_test",
-    srcs = ["gpu_asm_opts_util_test.cc"],
-    deps = [
-        ":gpu_asm_opts_util",
-        "//xla:xla_proto_cc",
-        "//xla/tests:xla_internal_test_main",
-        "@com_google_googletest//:gtest",
-        "@tsl//tsl/platform:test",
-    ],
-)
-
-cc_library(
-    name = "hlo_fusion_analysis",
-    srcs = ["hlo_fusion_analysis.cc"],
-    hdrs = ["hlo_fusion_analysis.h"],
-    compatible_with = get_compatible_with_portable(),
-    deps = [
-        ":backend_configs_cc",
-        ":ir_emission_utils",
-        ":reduction_utils",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/codegen:hlo_fusion_spec",
-        "//xla/codegen:ir_emission_utils",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/utils:hlo_traversal",
-        "//xla/service:decision",
-        "//xla/stream_executor:device_description",
-        "@com_google_absl//absl/container:inlined_vector",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:span",
-        "@llvm-project//llvm:Support",
-    ],
-)
-
-xla_cc_test(
-    name = "hlo_fusion_analysis_test",
-    srcs = ["hlo_fusion_analysis_test.cc"],
-    deps = [
-        ":backend_configs_cc",
-        ":gpu_device_info_for_tests",
-        ":hlo_fusion_analysis",
-        ":ir_emission_utils",
-        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
-        "//xla/hlo/utils:hlo_traversal",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor:device_description_proto_cc",
-        "//xla/tests:xla_internal_test_main",
-        "//xla/tsl/util/proto:proto_matchers",
-        "@com_google_googletest//:gtest",
-    ],
-)
-
-cc_library(
-    name = "alias_info",
-    hdrs = ["alias_info.h"],
-    compatible_with = get_compatible_with_portable(),
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/hlo/analysis:alias_info",
-    ],
-)
-
-cc_library(
-    name = "gpu_fusible",
-    srcs = ["gpu_fusible.cc"],
-    hdrs = ["gpu_fusible.h"],
-    compatible_with = get_compatible_with_portable(),
-    deps = [
-        ":backend_configs_cc",
-        ":hlo_fusion_analysis",
-        ":ir_emission_utils",
-        ":launch_dimensions",
-        ":reduction_utils",
-        "//xla:permutation_util",
-        "//xla:shape_util",
-        "//xla:side_effect_util",
-        "//xla:util",
-        "//xla:xla_proto_cc",
-        "//xla/backends/gpu/hlo/analysis:alias_info",
-        "//xla/hlo/analysis:hlo_dataflow_analysis",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/ir:hlo_instruction_utils",
-        "//xla/hlo/transforms:instruction_fusion",
-        "//xla/hlo/utils:hlo_traversal",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor:semantic_version",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/base:nullability",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/container:inlined_vector",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/numeric:bits",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/synchronization",
-    ],
-)
-
-xla_cc_test(
-    name = "gpu_fusible_test",
-    srcs = ["gpu_fusible_test.cc"],
-    tags = [
-        "nomsan",
-    ],
-    deps = [
-        ":gpu_device_info_for_tests",
-        ":gpu_fusible",
-        ":hlo_fusion_analysis",
-        "//xla:debug_options_flags",
-        "//xla:xla_proto_cc",
-        "//xla/backends/gpu/hlo/analysis:alias_info",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/parser:hlo_parser",
-        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
-        "//xla/hlo/testlib:verified_hlo_module",
-        "//xla/hlo/transforms:instruction_fusion",
-        "//xla/hlo/utils:hlo_traversal",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor:device_description_proto_cc",
-        "//xla/tests:xla_internal_test_main",
-        "//xla/tsl/platform:statusor",
-        "//xla/tsl/platform:test",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-    ],
-)
-
 xla_test(
     name = "float_support_test",
     srcs = ["float_support_test.cc"],
@@ -1949,18 +1126,6 @@ xla_test(
         "//xla/tests:xla_internal_test_main",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest",
-    ],
-)
-
-xla_test(
-    name = "conv_layout_normalization_test",
-    srcs = ["conv_layout_normalization_test.cc"],
-    backends = GPU_DEFAULT_BACKENDS,
-    deps = [
-        "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor/cuda:cuda_compute_capability",
-        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -2035,25 +1200,6 @@ xla_cc_test(
         "//xla/tests:xla_internal_test_main",
         "@com_google_absl//absl/log:check",
         "@com_google_googletest//:gtest",
-    ],
-)
-
-cc_library(
-    name = "conv_layout_normalization",
-    srcs = ["conv_layout_normalization.cc"],
-    hdrs = ["conv_layout_normalization.h"],
-    deps = [
-        ":cublas_cudnn",
-        "//xla:shape_util",
-        "//xla:status_macros",
-        "//xla:util",
-        "//xla:xla_data_proto_cc",
-        "//xla/hlo/ir:hlo",
-        "//xla/service:hlo_creation_utils",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@tsl//tsl/platform:protobuf",
-        "@tsl//tsl/platform:statusor",
     ],
 )
 
@@ -2144,8 +1290,8 @@ xla_test(
     deps = [
         "//xla:literal",
         "//xla:xla_proto_cc",
-        "//xla/backends/autotuner:backends_proto_cc",
-        "//xla/backends/gpu/autotuner:autotuner_cache",
+        "//xla/backends/core/autotuner:backends_proto_cc",
+        "//xla/backends/gpu/core/autotuner:autotuner_cache",
         "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:filecheck",
@@ -2174,59 +1320,6 @@ cc_library(
         "//xla:autotune_results_proto_cc",
         "//xla:xla_proto_cc",
         "//xla/service:symbol_repository",
-    ],
-)
-
-cc_library(
-    name = "execution_stream_assignment",
-    srcs = ["execution_stream_assignment.cc"],
-    hdrs = ["execution_stream_assignment.h"],
-    deps = [
-        "//xla:shape_util",
-        "//xla:side_effect_util",
-        "//xla/backends/gpu/hlo/transforms:dynamic_slice_copy",
-        "//xla/backends/gpu/hlo/transforms/collectives:collective_domain",
-        "//xla/backends/gpu/hlo/transforms/hlo_scheduling:gpu_latency_hiding_scheduler",
-        "//xla/backends/gpu/runtime:execution_stream_id",
-        "//xla/hlo/ir:hlo",
-        "//xla/service:collective_ops_utils",
-        "//xla/service:collective_opt_utils",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
-    ],
-)
-
-xla_cc_test(
-    name = "execution_stream_assignment_test",
-    srcs = ["execution_stream_assignment_test.cc"],
-    deps = [
-        ":backend_configs_cc",
-        ":execution_stream_assignment",
-        "//xla:side_effect_util",
-        "//xla/backends/gpu/hlo/transforms/collectives:collective_domain",
-        "//xla/backends/gpu/runtime:execution_stream_id",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_googletest//:gtest_main",  # fixdeps: keep
-    ],
-)
-
-cc_library(
-    name = "gpu_latency_hiding_scheduler",
-    hdrs = ["gpu_latency_hiding_scheduler.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/hlo/transforms/hlo_scheduling:gpu_latency_hiding_scheduler",
     ],
 )
 
@@ -2277,107 +1370,5 @@ xla_cc_test(
         "//xla/hlo/transforms/simplifiers:hlo_dce",
         "//xla/service:hlo_module_config",
         "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_library(
-    name = "intel_gpu_compiler",
-    tags = [
-        "gpu",
-        "oneapi-only",
-    ] + if_google([
-        "avoid_dep",
-        # TODO(b/456585142): Currently we don't support building the SYCL backend.
-        "notap",
-        "nobuilder",
-        "manual",
-    ]),
-    deps = [
-        "//xla/backends/gpu:intel_gpu_compiler",
-    ],
-)
-
-cc_library(
-    name = "intel_gpu_compiler_impl",
-    hdrs = ["intel_gpu_compiler.h"],
-    tags = [
-        "gpu",
-        "oneapi-only",
-    ] + if_google([
-        "avoid_dep",
-        # TODO(b/456585142): Currently we don't support building the SYCL backend.
-        "notap",
-        "nobuilder",
-        "manual",
-    ]),
-    deps = [
-        "//xla/backends/gpu:intel_gpu_compiler_impl",
-    ],
-)
-
-cc_library(
-    name = "gpu_hlo_ordering",
-    srcs = ["gpu_hlo_ordering.cc"],
-    hdrs = ["gpu_hlo_ordering.h"],
-    deps = [
-        "//xla:shape_util",
-        "//xla/ffi:ffi_registry",
-        "//xla/hlo/analysis:hlo_ordering",
-        "//xla/hlo/analysis:hlo_reachability",
-        "//xla/hlo/ir:hlo",
-        "//xla/service:hlo_proto_cc",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-    ],
-)
-
-xla_cc_test(
-    name = "gpu_hlo_ordering_test",
-    size = "small",
-    srcs = ["gpu_hlo_ordering_test.cc"],
-    deps = [
-        ":gpu_hlo_ordering",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/ffi",
-        "//xla/ffi:ffi_api",  # buildcleaner: keep
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
-        "//xla/service:hlo_proto_cc",
-        "//xla/tsl/lib/core:status_test_util",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_library(
-    name = "mlir_context_pool",
-    srcs = ["mlir_context_pool.cc"],
-    hdrs = ["mlir_context_pool.h"],
-    deps = [
-        "//xla/runtime:object_pool",
-        "@com_google_absl//absl/base:nullability",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@llvm-project//mlir:IR",
-    ],
-)
-
-xla_cc_test(
-    name = "mlir_context_pool_test",
-    srcs = ["mlir_context_pool_test.cc"],
-    deps = [
-        ":mlir_context_pool",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_googletest//:gtest_main",
-        "@llvm-project//mlir:IR",
     ],
 )

@@ -21,7 +21,6 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
-#include <tuple>
 #include <variant>
 #include <vector>
 
@@ -57,6 +56,7 @@ limitations under the License.
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
+#include "xla/service/hlo_module_executable.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/service/shaped_buffer.h"
 #include "xla/service/stream_pool.h"
@@ -80,7 +80,7 @@ namespace gpu {
 // Launches the given GPU kernel via the StreamExecutor.
 //
 // This is an immutable data type after initialization, and thus thread safe.
-class GpuExecutable : public Executable {
+class GpuExecutable : public HloModuleExecutable {
  public:
   struct NumAdditionalStreams {
     int compute = 0;
@@ -109,15 +109,8 @@ class GpuExecutable : public Executable {
     static absl::StatusOr<OutputInfo> FromProto(
         const GpuExecutableProto::OutputInfoProto& proto);
 
-    friend bool operator==(const OutputInfo& lhs, const OutputInfo& rhs) {
-      return std::tie(lhs.allocation_index, lhs.passthrough,
-                      lhs.alias_config) ==
-             std::tie(rhs.allocation_index, rhs.passthrough, rhs.alias_config);
-    }
-
-    friend bool operator!=(const OutputInfo& lhs, const OutputInfo& rhs) {
-      return !(lhs == rhs);
-    }
+    friend bool operator==(const OutputInfo& lhs,
+                           const OutputInfo& rhs) = default;
   };
 
   struct Params {

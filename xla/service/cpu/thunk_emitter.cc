@@ -45,7 +45,6 @@ limitations under the License.
 #include "tsl/profiler/lib/traceme.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/backends/cpu/codegen/computation_kernel_arguments.h"
-#include "xla/backends/cpu/codegen/dot/dot_kernel_emitter.h"
 #include "xla/backends/cpu/codegen/emitters/pad_to_static_kernel_emitter.h"
 #include "xla/backends/cpu/codegen/emitters/slice_to_dynamic_kernel_emitter.h"
 #include "xla/backends/cpu/codegen/fusion_compiler.h"
@@ -151,7 +150,8 @@ absl::StatusOr<std::string> GetFusionFingerprint(
                                                    buffer_alignment, &fusion));
 
   return emitters::GetComputationFingerprint(
-      fusion.fused_instructions_computation(), args.args());
+      fusion.fused_instructions_computation(), args.args(),
+      fusion.raw_backend_config_string());
 }
 
 }  // namespace
@@ -165,7 +165,9 @@ static FusionCompiler::Options FusionCompilerOptions(
       debug_options.xla_cpu_emitter_verification_level(),
       debug_options.xla_cpu_enable_fast_min_max(),
       llvm_ir::GetCpuFastMathFlags(config),
-      target_machine_features.get_target_feature_string()};
+      target_machine_features.get_target_feature_string(),
+      target_machine_features.cpu_device_spec(),
+      options::IsMsanEnabled(config)};
 }
 
 static FusionCompiler FusionCompilerFactory(
@@ -834,18 +836,6 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitFusionKernelThunk(
                                    /*min_alignment=*/MinAlign());
   }
 
-  if (fusion->fusion_kind() == HloInstruction::FusionKind::kOutput) {
-    DotKernelEmitter emitter(instruction, &buffer_assignment_,
-                             &target_machine_features_);
-    ABSL_ASSIGN_OR_RETURN(KernelDefinition kernel_definition,
-                          emitter.EmitKernelDefinition());
-    KernelSpec kernel_spec = kernel_definition.spec();
-    AddKernel(kernel_spec.name(),
-              std::move(kernel_definition).TakeSource().thread_safe_module());
-    return MakeKernelThunkSequence(instruction, std::move(kernel_spec),
-                                   /*min_alignment=*/MinAlign());
-  }
-
   return Unimplemented("Unsupported fusion instruction: %s",
                        fusion->ToString());
 }
@@ -854,7 +844,10 @@ bool FusionRoutesToMlirEmitter(const HloFusionInstruction* fusion) {
   if (fusion->fused_expression_root()->opcode() == HloOpcode::kScatter) {
     return true;
   }
-  return fusion->fusion_kind() == HloFusionInstruction::FusionKind::kLoop;
+  // Output fusions are add(dot, addend) fusions created by
+  // CpuInstructionFusion. They are emitted like loop fusions.
+  return fusion->fusion_kind() == HloFusionInstruction::FusionKind::kLoop ||
+         fusion->fusion_kind() == HloFusionInstruction::FusionKind::kOutput;
 }
 
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitRngThunk(
@@ -1008,24 +1001,14 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitDotThunk(
       /*allow_runtime_calls=*/true);
 
   switch (strategy) {
-    // Emit host kernel implementing dot instruction.
+    // Code-generated dots must be wrapped into fusions by FusionWrapper.
     case DotImplementationStrategy::kNaiveLlvmIr:
     case DotImplementationStrategy::kTiledLlvmIrGemm:
-    case DotImplementationStrategy::kTiledLlvmIrGemv: {
-      DotKernelEmitter emitter(instruction, &buffer_assignment_,
-                               &target_machine_features_);
-      ABSL_ASSIGN_OR_RETURN(KernelDefinition kernel_definition,
-                            emitter.EmitKernelDefinition());
-
-      auto kernel_spec = kernel_definition.spec();
-      auto kernel_source = std::move(kernel_definition).TakeSource();
-
-      AddKernel(kernel_spec.name(),
-                std::move(kernel_source).thread_safe_module());
-
-      return MakeKernelThunkSequence(instruction, std::move(kernel_spec),
-                                     /*min_alignment=*/MinAlign());
-    }
+    case DotImplementationStrategy::kTiledLlvmIrGemv:
+      return Internal(
+          "Dot %s must be wrapped into a fusion by FusionWrapper to be "
+          "emitted by the fusion emitter.",
+          instruction->name());
 
     // Emit DotThunk implementing dot instruction as a library call.
     case DotImplementationStrategy::kEigen: {

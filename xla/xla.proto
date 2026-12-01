@@ -18,7 +18,7 @@ syntax = "proto3";
 package xla;
 
 import "google/protobuf/any.proto";
-import "xla/backends/autotuner/backends.proto";
+import "xla/backends/core/autotuner/backends.proto";
 import "xla/service/hlo.proto";
 import "xla/xla_data.proto";
 
@@ -573,7 +573,7 @@ message DebugOptions {
   // Enable NCCL symmetric buffers for specific collectives and sizes.
   // Example:
   // --xla_gpu_use_symmetric_memory_for_collectives=allreduce:1024:0,alltoall:1024,allgather
-  repeated CollectiveFilter xla_gpu_use_symmetric_memory_for_collectives = 592;
+  repeated CollectiveFilter xla_gpu_use_symmetric_memory_for_collectives = 593;
 
   // Preferred autotuner backend. If set and the preferred backend generates
   // valid configs for an instruction, the autotuner will pick a config from
@@ -674,8 +674,14 @@ message DebugOptions {
   // Default: 0 (use library default).
   optional int64 xla_gpu_blas_max_algorithms = 523;
 
-  // If true, each fusion instruction will have a cost model runtime estimate in
-  // backend config after compilation.
+  // If true, record cost model estimates in the compiled HLO:
+  // - each fusion instruction gets cost model runtime estimates in the
+  //   `reification_cost` field of its backend config;
+  // - each instruction scheduled by the latency hiding scheduler gets the cost
+  //   estimate that the scheduler used, and the estimator that produced it, in
+  //   the `scheduler_cost_us` and `scheduler_cost_source` fields of its
+  //   metadata (which, unlike the backend config, every instruction has and
+  //   fingerprints ignore).
   optional bool xla_gpu_collect_cost_model_stats = 240;
 
   // Maximum number of instructions to be combined in collective combiners.
@@ -793,6 +799,10 @@ message DebugOptions {
 
   // If set to true XLA:GPU invokes `ptxas` with -O0 (default is -O3).
   optional bool xla_gpu_disable_gpuasm_optimizations = 103;
+
+  // Layout normalization is being removed from XLA:GPU. This flag is for
+  // development only: XLA may fail or produce suboptimal code when it is set.
+  optional bool xla_gpu_disable_layout_normalization = 592;
 
   // DotMerger pass threshold size to be used in MB.
   // This pass merges dots that are too small to achieve good occupancy with
@@ -1158,10 +1168,6 @@ message DebugOptions {
   // Force a specific split_k. Zero (default) means do not force split_k and use
   // the heuristic.
   optional int32 xla_gpu_experimental_force_split_k = 472;
-
-  // Enable GEMM fusion v2 pass for building Triton fusions.
-  // TODO(b/487920266): Remove this flag entirely.
-  optional bool xla_gpu_experimental_gemm_fusion_v2 = 475 [deprecated = true];
 
   // Controls max unroll factor on Blackwell architectures. This is also
   // guarded with a heuristic, but the heuristic is not perfect, so changing
@@ -2116,10 +2122,11 @@ message DebugOptions {
 
   optional string xla_gpu_compileiq_db_path = 588;
 
-  // Non-temporal cache hints for MLIR kernels on gfx942 (MI300). Default false.
+  // Non-temporal cache hints for MLIR kernels on gfx942 (MI300) and gfx950
+  // (MI350). Default false.
   optional bool xla_gpu_enable_nontemporal_hints = 591;
 
-  // Next id: 593
+  // Next id: 594
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.
@@ -2259,6 +2266,7 @@ message DebugOptions {
   reserved "xla_gpu_gemm_autotuner_override_file";
   reserved "xla_gpu_override_gemm_autotuner";
   reserved "xla_gpu_experimental_enable_fusion_block_level_rewriter";
+  reserved "xla_gpu_experimental_gemm_fusion_v2";
 
   reserved 5, 63, 80, 93, 94, 98, 117, 130, 133, 134, 139, 141, 143, 152, 156,
       158, 160, 161, 162, 165, 167, 168, 169, 171, 172, 173, 176, 177, 178, 179,
@@ -2268,7 +2276,7 @@ message DebugOptions {
       278, 279, 281, 282, 286, 292, 295, 298, 299, 300, 302, 303, 309, 313, 314,
       316, 319, 320, 325, 326, 332, 334, 346, 352, 354, 355, 358, 361, 367, 369,
       371, 376, 385, 388, 389, 394, 396, 398, 402, 413, 420, 423, 430, 434, 435,
-      442, 443, 445, 446, 450, 456, 458, 464, 477, 480;
+      442, 443, 445, 446, 450, 456, 458, 464, 475, 477, 480;
 }
 
 // Contains flags which affects the GPU compilation result.

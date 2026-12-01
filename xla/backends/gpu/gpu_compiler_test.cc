@@ -50,11 +50,11 @@ limitations under the License.
 #include "tsl/platform/regexp.h"
 #include "xla/autotune_cache.pb.h"
 #include "xla/autotune_results.pb.h"
-#include "xla/backends/autotuner/backends.pb.h"
-#include "xla/backends/autotuner/in_memory_store.h"
-#include "xla/backends/gpu/autotuner/autotuner_cache.h"
+#include "xla/backends/core/autotuner/backends.pb.h"
+#include "xla/backends/core/autotuner/in_memory_store.h"
+#include "xla/backends/gpu/core/autotuner/autotuner_cache.h"
 #include "xla/backends/gpu/export_hlo.h"
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/host_execute_thunk.h"
@@ -103,6 +103,7 @@ limitations under the License.
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
@@ -1542,6 +1543,12 @@ class PassOrderTest : public GpuCompilerTest {
     CompileModule(config);
   }
 
+  bool IsLayoutNormalizationEnabled() {
+    return !GetModuleConfigForTest()
+                .debug_options()
+                .xla_gpu_disable_layout_normalization();
+  }
+
   // Fails if any of the passes matching `other_pass_regex` runs before
   // the first occurrence of the pass matching `first_pass_regex`.
   void VerifyPassRunsAtLeastOnceBefore(absl::string_view first_pass_regex,
@@ -1644,16 +1651,21 @@ class PassOrderTest : public GpuCompilerTest {
 TEST_F(PassOrderTest, PassesAreRunInCorrectOrder) {
   VerifyPassOrder(/*first_pass_regex=*/"layout-assignment",
                   /*last_pass_regex=*/"priority-fusion");
-  VerifyPassOrder(/*first_pass_regex=*/"layout-assignment",
-                  /*last_pass_regex=*/"layout_normalization");
+  if (IsLayoutNormalizationEnabled()) {
+    VerifyPassOrder(/*first_pass_regex=*/"layout-assignment",
+                    /*last_pass_regex=*/"layout_normalization");
+  }
 }
 
 TEST_F(PassOrderTest, OffloadingPassesAreRunInCorrectOrder) {
   // HostOffloadLegalize must run before LayoutNormalization to prevent
   // the creation of invalid transpose/bitcast operations within
   // host memory offloading segments.
-  VerifyPassRunsAtLeastOnceBefore(/*first_pass_regex=*/"host-offload-legalize",
-                                  /*other_pass_regex=*/"layout_normalization");
+  if (IsLayoutNormalizationEnabled()) {
+    VerifyPassRunsAtLeastOnceBefore(
+        /*first_pass_regex=*/"host-offload-legalize",
+        /*other_pass_regex=*/"layout_normalization");
+  }
 }
 
 TEST_F(PassOrderTest,
@@ -1725,6 +1737,34 @@ TEST_F(PassOrderTest, LHSRunsIfProfileDataIsAvailable) {
   CompileModule(config);
 
   EXPECT_THAT(optimized_module_, HasExpectedPasses(kExpectedPasses));
+}
+
+TEST_F(PassOrderTest, LayoutNormalizationRunsUnlessDisabled) {
+  const std::vector<std::string> layout_normalization_passes = {
+      "layout_normalization",
+  };
+  HloModuleConfig config = GetModuleConfigForTest();
+
+  // The default configuration must follow the default value of the flag.
+  CompileModule(config);
+  if (IsLayoutNormalizationEnabled()) {
+    EXPECT_THAT(optimized_module_,
+                HasExpectedPasses(layout_normalization_passes));
+  } else {
+    EXPECT_THAT(optimized_module_,
+                Not(HasExpectedPasses(layout_normalization_passes)));
+  }
+
+  config.mutable_debug_options().set_xla_gpu_disable_layout_normalization(
+      false);
+  CompileModule(config);
+  EXPECT_THAT(optimized_module_,
+              HasExpectedPasses(layout_normalization_passes));
+
+  config.mutable_debug_options().set_xla_gpu_disable_layout_normalization(true);
+  CompileModule(config);
+  EXPECT_THAT(optimized_module_,
+              Not(HasExpectedPasses(layout_normalization_passes)));
 }
 
 TEST_F(PassOrderTest, ConfigAssignerRunsAfterGemmFusion) {
@@ -5020,6 +5060,65 @@ TEST_F(GpuCompilerTest,
       true);
   ExpectTempBufferColor(config, /*num_devices_per_host=*/2,
                         Layout::kCollectiveMemorySpace);
+}
+
+constexpr absl::string_view kStreamAnnotatedDusLoopHlo = R"(
+HloModule m
+
+cond {
+  p = (s32[], s32[8,4]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  n = s32[] constant(8)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+body {
+  p = (s32[], s32[8,4]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  out = s32[8,4] get-tuple-element(p), index=1
+  row = s32[1,4] broadcast(i), dimensions={}
+  zero = s32[] constant(0)
+  dus = s32[8,4] dynamic-update-slice(out, row, i, zero)
+  one = s32[] constant(1)
+  next = s32[] add(i, one)
+  ROOT r = (s32[], s32[8,4]) tuple(next, dus)
+}
+
+f {
+  zero = s32[] constant(0)
+  init_out = s32[8,4] broadcast(zero), dimensions={}
+  init = (s32[], s32[8,4]) tuple(zero, init_out)
+  loop = (s32[], s32[8,4]) while(init), condition=cond, body=body
+  ROOT res = s32[8,4] get-tuple-element(loop), index=1
+}
+
+ENTRY main {
+  ROOT call = s32[8,4] call(), to_apply=f,
+    frontend_attributes={_xla_stream_annotation="1",inlineable="false"}
+}
+)";
+
+TEST_F(GpuCompilerTest,
+       CopyInsertionOrdersLoopCounterUpdateInParallelExecutionThread) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module_and_executable,
+      GetOptimizedModuleForExecutable(kStreamAnnotatedDusLoopHlo,
+                                      GetModuleConfigForTest()));
+  const HloComputation* body =
+      module_and_executable.first->GetComputationWithName("body");
+  ASSERT_NE(body, nullptr);
+  EXPECT_EQ(body->execution_thread(), HloInstruction::kParallelExecutionThread);
+
+  // The counter increment (tuple operand 0) updates its buffer in place, so it
+  // must be ordered after the dynamic-update-slice that reads the old value.
+  const HloInstruction* root = body->root_instruction();
+  EXPECT_THAT(root->operand(0)->control_predecessors(),
+              Contains(root->operand(1)))
+      << body->ToString();
+}
+
+TEST_F(GpuCompilerTest, StreamAnnotatedLoopWithDynamicUpdateSliceIsCorrect) {
+  EXPECT_TRUE(RunAndCompare(kStreamAnnotatedDusLoopHlo, ErrorSpec{0, 0}));
 }
 
 }  // namespace

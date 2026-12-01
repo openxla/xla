@@ -15,8 +15,10 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/softmax_rewriter_triton.h"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -40,6 +42,7 @@ limitations under the License.
 #include "xla/backends/gpu/cost_model/gpu_performance_model_base.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_pipeline.h"
+#include "xla/backends/gpu/hlo/transforms/fusion/fusion_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/reduction_dimension_grouper.h"
 #include "xla/backends/gpu/hlo/transforms/reduction_splitter.h"
 #include "xla/backends/gpu/hlo/transforms/tree_reduction_rewriter.h"
@@ -62,6 +65,7 @@ limitations under the License.
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/tools/hlo_decomposer.h"
 #include "xla/tsl/platform/threadpool.h"
@@ -86,6 +90,13 @@ inline bool HasOneUse(const HloInstruction* instr) {
   return instr->user_count() == 1;
 }
 
+// A scalar constant is a splat without a broadcast. It appears where the other
+// operand is a scalar too.
+bool IsSplat(const HloInstruction& instr) {
+  return hlo_query::IsScalarConstant(&instr) ||
+         IsBroadcastOfScalarConstant(instr) || IsBroadcastOfParameter(instr);
+}
+
 // Chooses which operand to use for fusion processing. Taking in a unary or
 // binary instruction, returns the first non-splat operand. If none is
 // present, returns any operand.
@@ -93,9 +104,7 @@ HloInstruction* ChooseOperandForFusionProcessing(HloInstruction* instr) {
   CHECK_GT(instr->operand_count(), 0);
   CHECK_LE(instr->operand_count(), 2);
 
-  if (instr->operand_count() > 1 &&
-      (IsBroadcastOfScalarConstant(*instr->operand(0)) ||
-       IsBroadcastOfParameter(*instr->operand(0)))) {
+  if (instr->operand_count() > 1 && IsSplat(*instr->operand(0))) {
     return instr->mutable_operand(1);
   }
   return instr->mutable_operand(0);
@@ -137,10 +146,7 @@ bool IsTriviallyFusible(HloInstruction* instr,
 
     // For simplicity we only fuse elementwise binary ops with splat operands
     // if they contain one non-splat operand.
-    if ((IsBroadcastOfScalarConstant(*operand_0) ||
-         IsBroadcastOfParameter(*operand_0)) ^
-        (IsBroadcastOfScalarConstant(*operand_1) ||
-         IsBroadcastOfParameter(*operand_1))) {
+    if (IsSplat(*operand_0) ^ IsSplat(*operand_1)) {
       return static_cast<bool>(
           IsTritonSupportedInstruction(*instr, gpu_version));
     }
@@ -166,6 +172,23 @@ bool TrivialEdge(HloInstruction** producer, HloInstruction* consumer,
 
   *producer = consumer;
   return true;
+}
+
+// Returns the broadcast that an operand of `root` is trivially connected to,
+// and the other operand of `root`. Operand 1 is tried first, so that a root
+// with a broadcast on both sides keeps matching the one it matched before
+// operand 0 was considered.
+std::optional<std::pair<HloInstruction*, HloInstruction*>>
+MatchBroadcastOperand(HloInstruction* root,
+                      const se::GpuComputeCapability& gpu_version) {
+  for (int i : {1, 0}) {
+    HloInstruction* broadcast;
+    if (TrivialEdge(&broadcast, root->mutable_operand(i), HloOpcode::kBroadcast,
+                    gpu_version)) {
+      return std::make_pair(broadcast, root->mutable_operand(1 - i));
+    }
+  }
+  return std::nullopt;
 }
 
 bool IsTriviallyConnectedProducerOf(
@@ -284,11 +307,13 @@ absl::Status RunFusionPipeline(
 
   ABSL_RETURN_IF_ERROR(reduction_pipeline.Run(module).status());
 
-  return FusionPipeline(module->config().debug_options(), shape_size,
-                        alias_info, /*thread_pool=*/nullptr, device_info,
-                        mlir_context)
-      .Run(module)
-      .status();
+  HloPassPipeline fusion_pipeline =
+      FusionPipeline(module->config().debug_options(), shape_size, alias_info,
+                     /*thread_pool=*/nullptr, device_info, mlir_context);
+  // The main pipeline wraps the ops that are left unfused before scheduling.
+  // Do the same here, so that every kernel is a fusion.
+  fusion_pipeline.AddPass<FusionWrapper>(device_info);
+  return fusion_pipeline.Run(module).status();
 }
 
 // Returns a run time estimate for instructions in the `fusion` if they were
@@ -332,6 +357,10 @@ EstimateOptimizedHloRunTimeWithoutSoftMaxRewriterTriton(
     total_run_time += gpu_performance_model.Get()
                           .EstimateRunTimeForInstruction(instr, &cost_analysis)
                           .exec_time;
+    // RunFusionPipeline has wrapped every op that becomes a kernel in a fusion.
+    if (HloPredicateIsOp<HloOpcode::kFusion>(instr)) {
+      total_run_time += GpuPerformanceModelBase::kKernelLaunchOverhead;
+    }
   }
 
   return total_run_time;
@@ -381,14 +410,17 @@ DecideIfShouldFuseAndMaybeSetBlockLevelParameters(
             normalization_fusion, device_info, shape_size, alias_info,
             mlir_context));
 
+    const absl::Duration run_time_with_softmax_rewriter =
+        tiled_runtime_data.runtime_data.exec_time +
+        GpuPerformanceModelBase::kKernelLaunchOverhead;
+
     VLOG(2) << "run time estimate if normalization diamond fused together: "
-            << tiled_runtime_data.runtime_data.exec_time;
+            << run_time_with_softmax_rewriter;
     VLOG(2)
         << "run time estimate if normalization diamond is not fused together: "
         << run_time_without_softmax_rewriter;
 
-    if (run_time_without_softmax_rewriter <
-        tiled_runtime_data.runtime_data.exec_time) {
+    if (run_time_without_softmax_rewriter < run_time_with_softmax_rewriter) {
       return FusionDecision::Forbid(
           "Run time estimate for without applying the custom normalization "
           "rewrite is faster.");
@@ -474,6 +506,55 @@ absl::StatusOr<bool> CanTileDiamond(const DiamondDescriptor& diamond) {
   return can_tile;
 }
 
+// Whether `broadcast` expands the result of `reduce` along exactly the
+// dimension that `reduce` reduces.
+bool BroadcastsAlongReducedDimension(const HloInstruction& broadcast,
+                                     const HloInstruction& reduce) {
+  const Shape& reduce_operand_shape = reduce.operand(0)->shape();
+  const int64_t reduced_dimension = reduce.dimensions(0);
+  if (ShapeUtil::SameDimensions(broadcast.shape(), reduce_operand_shape)) {
+    return !absl::c_linear_search(broadcast.dimensions(), reduced_dimension);
+  }
+
+  // Bitcasts on the way changed the shape, e.g. the reduce operand is
+  // [8,16,32] and the broadcast is [1,8,16,32]. The reduced dimension then has
+  // another index in the broadcast, or is split into several dimensions.
+  // Bitcasts do not move data, so it is found by the number of elements before
+  // it and by its size. In the example, 8 elements come before the dimension
+  // of size 16 in both shapes.
+  //
+  // The loop finds the dimensions that the broadcast expands. They have to be
+  // adjacent, and the number of elements before them and their total size have
+  // to match the reduced dimension. Dimensions of size 1 hold no data and are
+  // skipped.
+  const int64_t elements_before_reduced =
+      Product(reduce_operand_shape.dimensions().subspan(0, reduced_dimension));
+  const int64_t reduced_size =
+      reduce_operand_shape.dimensions(reduced_dimension);
+
+  int64_t elements_before_expanded = 1;
+  int64_t expanded_size = 1;
+  bool is_after_expanded = false;
+  for (int64_t i = 0; i < broadcast.shape().dimensions().size(); ++i) {
+    const int64_t size = broadcast.shape().dimensions(i);
+    if (size == 1) {
+      continue;
+    }
+    if (!absl::c_linear_search(broadcast.dimensions(), i)) {
+      if (is_after_expanded) {
+        return false;
+      }
+      expanded_size *= size;
+    } else if (expanded_size == 1) {
+      elements_before_expanded *= size;
+    } else {
+      is_after_expanded = true;
+    }
+  }
+  return elements_before_expanded == elements_before_reduced &&
+         expanded_size == reduced_size;
+}
+
 FusionDecision ShouldFuseReduction(const HloInstruction& reduce,
                                    const se::GpuComputeCapability& cc) {
   if (CodegenDecision is_supported = IsTritonSupportedInstruction(reduce, cc);
@@ -481,12 +562,9 @@ FusionDecision ShouldFuseReduction(const HloInstruction& reduce,
     return FusionDecision::Forbid(is_supported.Explain());
   }
 
-  if (reduce.dimensions().size() != 1 ||
-      reduce.dimensions(0) !=
-          reduce.operand(0)->shape().dimensions().size() - 1) {
+  if (reduce.dimensions().size() != 1) {
     return FusionDecision::Forbid(
-        "The reductions in the diamond must reduce 1 dimension and that "
-        "dimension must be the last dimension of the operand.");
+        "The reductions in the diamond must reduce 1 dimension.");
   }
 
   // Ensure that the reduction's identity is either a constant or a supported
@@ -518,14 +596,15 @@ DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamondImpl(
   }
 
   HloInstruction* producer;
-  HloInstruction* broadcast;
   HloInstruction* reduce;
 
-  if (!TrivialEdge(&broadcast, instr->mutable_operand(1), HloOpcode::kBroadcast,
-                   cc)) {
+  // The fusion clones the root, so the operand order is kept.
+  const auto broadcast_and_producer_operand = MatchBroadcastOperand(instr, cc);
+  if (!broadcast_and_producer_operand.has_value()) {
     return FusionDecision::Forbid(
         "Could not find a trivial connection from root to a broadcast.");
   }
+  const auto [broadcast, producer_operand] = *broadcast_and_producer_operand;
 
   if (!TrivialEdge(&reduce, broadcast->mutable_operand(0), HloOpcode::kReduce,
                    cc)) {
@@ -566,8 +645,7 @@ DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamondImpl(
 
   producer = reduce->mutable_operand(0);
 
-  if (absl::c_linear_search(broadcast->dimensions(),
-                            broadcast->shape().dimensions().size() - 1)) {
+  if (!BroadcastsAlongReducedDimension(*broadcast, *reduce)) {
     return FusionDecision::Forbid(
         "Broadcast is not along the reduction dimension.");
   }
@@ -580,12 +658,11 @@ DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamondImpl(
     return FusionDecision::Forbid("Producer has non-default layout.");
   }
 
-  if (!IsTriviallyConnectedProducerOf(producer, instr->mutable_operand(0),
-                                      cc)) {
+  if (!IsTriviallyConnectedProducerOf(producer, producer_operand, cc)) {
     return FusionDecision::Forbid("Producer is not trivially connected.");
   }
 
-  if (producer != instr->operand(0) && instr->operand(0)->user_count() != 1) {
+  if (producer != producer_operand && producer_operand->user_count() != 1) {
     return FusionDecision::Forbid("Unsupported root-producer connection.");
   }
 

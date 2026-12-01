@@ -577,14 +577,8 @@ ENTRY triton_computation {
           hlo_text, data_type_in,  // The type provided here is irrelevant.
           HloOpcode::kConvert));
 
-  // The two variables below are only needed prior to C++20 as capturing
-  // structured bindings is not supported.
-  // TODO(b/328238952): remove this indirection after XLA moves to C++20.
-  PrimitiveType captured_in = data_type_in;
-  PrimitiveType captured_out = data_type_out;
-
   auto any_is = [=](PrimitiveType compare) {
-    return captured_in == compare || captured_out == compare;
+    return data_type_in == compare || data_type_out == compare;
   };
 
   bool crashes_on_failure = false;
@@ -657,14 +651,6 @@ ENTRY triton_computation {
          data_type == PrimitiveType::F8E4M3FN)) {
       fail_mode = ExpectedFailMode::kCrash;
     }
-  } else {
-    if (((opcode == HloOpcode::kMaximum || opcode == HloOpcode::kMinimum) &&
-         (data_type == PrimitiveType::F8E5M2 ||
-          data_type == PrimitiveType::F8E4M3FN ||
-          data_type == PrimitiveType::F8E5M2FNUZ ||
-          data_type == PrimitiveType::F8E4M3FNUZ))) {
-      fail_mode = ExpectedFailMode::kCrash;
-    }
   }
 
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 32}, cc, fail_mode);
@@ -698,14 +684,6 @@ ENTRY triton_computation {
         (data_type == PrimitiveType::BF16 || data_type == PrimitiveType::F16 ||
          data_type == PrimitiveType::F8E5M2 ||
          data_type == PrimitiveType::F8E4M3FN)) {
-      fail_mode = ExpectedFailMode::kCrash;
-    }
-  } else {
-    if (((opcode == HloOpcode::kMaximum || opcode == HloOpcode::kMinimum) &&
-         (data_type == PrimitiveType::F8E5M2 ||
-          data_type == PrimitiveType::F8E4M3FN ||
-          data_type == PrimitiveType::F8E5M2FNUZ ||
-          data_type == PrimitiveType::F8E4M3FNUZ))) {
       fail_mode = ExpectedFailMode::kCrash;
     }
   }
@@ -761,19 +739,7 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(TestedInstruction ti, ParseTemplateAndGetInstruction(
                                                  hlo_text, data_type, opcode));
 
-  bool skip_failure_branch_to_avoid_crash = false;
-  if (cc.IsRocm()) {
-    skip_failure_branch_to_avoid_crash =
-        (opcode == HloOpcode::kClamp || opcode == HloOpcode::kSelect) &&
-        (data_type == PrimitiveType::F8E5M2 ||
-         data_type == PrimitiveType::F8E4M3FN ||
-         data_type == PrimitiveType::F8E5M2FNUZ ||
-         data_type == PrimitiveType::F8E4M3FNUZ);
-  }
-
-  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 32}, cc,
-                 skip_failure_branch_to_avoid_crash ? ExpectedFailMode::kCrash
-                                                    : ExpectedFailMode::kFail);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 32}, cc);
 }
 
 constexpr std::array kTestedOpsTernaryElementwise = {
@@ -1157,15 +1123,29 @@ TEST_F(ScanSupportTest, ScanMustReturnTuple) {
   })");
 }
 
-TEST_F(ScanSupportTest, ReverseScanNotSupported) {
-  ExpectScanNotSupported("Reverse scan is not supported in Triton.", R"(
-  ENTRY main {
+TEST_F(ScanSupportTest, ReverseScanSupported) {
+  constexpr absl::string_view kHloText = R"(
+  add {
+    Arg_0 = f32[] parameter(0)
+    Arg_1 = f32[] parameter(1)
+    add = f32[] add(Arg_0, Arg_1)
+    ROOT t = (f32[], f32[]) tuple(add, add)
+  }
+
+  ENTRY triton_computation {
     param = f32[10] parameter(0)
     init = f32[] constant(0)
     scan = (f32[10], f32[]) scan(param, init), dimensions={0}, to_apply=add,
       num_carries=1, is_associative=true, is_reverse=true
     ROOT gte = f32[10] get-tuple-element(scan), index=0
-  })");
+  })";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(
+                           kHloText, PRIMITIVE_TYPE_INVALID, HloOpcode::kScan));
+  EXPECT_TRUE(IsTritonSupportedInstruction(
+      ti.Instruction(), se::CudaComputeCapability::Hopper()));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{},
+                 se::CudaComputeCapability::Hopper());
 }
 
 TEST_F(ScanSupportTest, MultiInputScanNotSupported) {

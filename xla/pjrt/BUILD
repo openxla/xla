@@ -1412,6 +1412,7 @@ xla_cc_test(
     deps = [
         ":transpose",
         ":transpose_kernels",
+        ":transpose_ops",
         ":transpose_plan",
         "//xla:array",
         "//xla:ef57",
@@ -1453,6 +1454,7 @@ cc_library(
     deps = [
         ":transpose",
         "//xla:util",
+        "//xla/pjrt/proto:strided_gather_proto_cc",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:nullability",
@@ -1471,12 +1473,14 @@ xla_cc_test(
     deps = [
         ":strided_gather",
         ":transpose",
+        "//xla/pjrt/proto:strided_gather_proto_cc",
         "@com_google_absl//absl/hash:hash_testing",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_googletest//:gtest_main",
+        "@tsl//tsl/platform:protobuf",
     ],
 )
 

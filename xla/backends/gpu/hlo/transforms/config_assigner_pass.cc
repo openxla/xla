@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/config_assigner_pass.h"
 
-#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -35,23 +34,24 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/backends/autotuner/autotune_cache_store.h"
-#include "xla/backends/autotuner/autotuner.h"
-#include "xla/backends/autotuner/autotuner_cache_interface.h"
-#include "xla/backends/autotuner/backends.pb.h"
-#include "xla/backends/autotuner/codegen_backend.h"
-#include "xla/backends/autotuner/codegen_orchestrator.h"
-#include "xla/backends/autotuner/config_assigner.h"
-#include "xla/backends/autotuner/directory_store.h"
-#include "xla/backends/autotuner/hlo_extractor.h"
-#include "xla/backends/autotuner/in_memory_store.h"
-#include "xla/backends/autotuner/profiler.h"
-#include "xla/backends/autotuner/tiered_cache.h"
-#include "xla/backends/gpu/autotuner/factory.h"
-#include "xla/backends/gpu/autotuner/gpu_default_backend_policy.h"
-#include "xla/backends/gpu/autotuner/gpu_profiler.h"
-#include "xla/backends/gpu/autotuner/legacy_cache.h"
+#include "xla/backends/core/autotuner/autotune_cache_store.h"
+#include "xla/backends/core/autotuner/autotuner.h"
+#include "xla/backends/core/autotuner/autotuner_cache_interface.h"
+#include "xla/backends/core/autotuner/backends.pb.h"
+#include "xla/backends/core/autotuner/codegen_backend.h"
+#include "xla/backends/core/autotuner/codegen_orchestrator.h"
+#include "xla/backends/core/autotuner/config_assigner.h"
+#include "xla/backends/core/autotuner/directory_store.h"
+#include "xla/backends/core/autotuner/hlo_extractor.h"
+#include "xla/backends/core/autotuner/in_memory_store.h"
+#include "xla/backends/core/autotuner/profiler.h"
+#include "xla/backends/core/autotuner/tiered_cache.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
+#include "xla/backends/gpu/core/autotuner/factory.h"
+#include "xla/backends/gpu/core/autotuner/gpu_default_backend_policy.h"
+#include "xla/backends/gpu/core/autotuner/gpu_profiler.h"
+#include "xla/backends/gpu/core/autotuner/legacy_cache.h"
 #include "xla/backends/gpu/cost_model/gpu_indexing_performance_model.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -64,7 +64,6 @@ limitations under the License.
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/device_description.h"
@@ -186,6 +185,9 @@ AutotuneDecision ShouldAssignConfigToGemmFusion(
     }
     return AutotuneDecision::Allow();
   }
+  if (IsRaggedDotTritonFusion(instruction)) {
+    return AutotuneDecision::Allow();
+  }
   return AutotuneDecision::Forbid(
       "Fusion kind is not supported for GEMM autotuning");
 }
@@ -219,6 +221,13 @@ AutotuneDecision ShouldAssignConfigToGenericFusion(
   if (fusion->fusion_kind() == HloInstruction::FusionKind::kCustom) {
     return AutotuneDecision::Forbid(
         "Custom fusions are not supported for generic fusion autotuning");
+  }
+  // Skip constant-only fusions (operand_count == 0): these are trivial
+  // computations (e.g. broadcast-of-constant group-sizes tensors created by
+  // priority_fusion) that no backend can tune and that need no profiling.
+  if (fusion->operand_count() == 0) {
+    return AutotuneDecision::Forbid(
+        "Constant fusion (no operands) needs no autotuning");
   }
   if (absl::c_any_of(fusion->fused_instructions_computation()->instructions(),
                      HloPredicateIsOp<HloOpcode::kScatter>)) {
@@ -258,6 +267,16 @@ AutotuneDecision ShouldAssignConfigToInstruction(
     }
     const FusionBackendConfig& backend_config =
         gpu_config->fusion_backend_config();
+    // Ragged-dot XTile fusions are tuned by the Triton backend only;
+    // BlockLevelEmitterBackend rejects them. With Triton disabled no backend
+    // supports them, so leave them the default BlockLevelFusionConfig that
+    // GemmRewriter assigned rather than failing to find any config.
+    if (IsRaggedDotTritonFusion(instruction)) {
+      if (!enabled_backends.contains(autotuner::Backend::TRITON)) {
+        return AutotuneDecision::Forbid("Triton backend is disabled");
+      }
+      return ShouldAssignConfigToGemmFusion(instruction);
+    }
     if (backend_config.kind() == kTritonGemmFusionKind ||
         backend_config.kind() == kCuDnnFusionKind ||
         backend_config.kind() == kCustomFusionKind) {
@@ -521,13 +540,9 @@ std::vector<autotuner::Backend> GetEnabledBackendTypes(
         autotuner::Backend::BLOCK_LEVEL_EMITTER);
   }
 
-  autotune_backends.erase(
-      std::remove_if(autotune_backends.begin(), autotune_backends.end(),
-                     [&](autotuner::Backend backend) {
-                       return absl::c_linear_search(disabled_autotune_backends,
-                                                    backend);
-                     }),
-      autotune_backends.end());
+  std::erase_if(autotune_backends, [&](autotuner::Backend backend) {
+    return absl::c_linear_search(disabled_autotune_backends, backend);
+  });
   return autotune_backends;
 }
 

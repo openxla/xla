@@ -1073,16 +1073,16 @@ cc_library(
     deps = [
     ] + if_gpu_is_configured([
         ":service",
-        "//xla/service/gpu:gpu_compiler",
+        "//xla/backends/gpu:gpu_compiler",
         "//xla/service/gpu:gpu_transfer_manager",
     ]) + if_cuda_is_configured([
-        "//xla/service/gpu:nvptx_compiler",
+        "//xla/backends/gpu:nvptx_compiler",
         "//xla/stream_executor/cuda:stream_executor_cuda",
     ]) + if_rocm_is_configured([
-        "//xla/service/gpu:amdgpu_compiler",
+        "//xla/backends/gpu:amdgpu_compiler",
         "//xla/stream_executor/rocm:stream_executor_rocm",
     ]) + if_sycl_is_configured([
-        "//xla/service/gpu:intel_gpu_compiler",
+        "//xla/backends/gpu:intel_gpu_compiler",
     ]),
 )
 
@@ -1216,12 +1216,29 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "hlo_module_executable",
+    srcs = ["hlo_module_executable.cc"],
+    hdrs = ["hlo_module_executable.h"],
+    deps = [
+        ":computation_layout",
+        ":executable",
+        ":hlo_module_config",
+        "//xla:shape_util",
+        "//xla/hlo/ir:hlo",
+        "//xla/stream_executor:kernel_stats",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
 xla_cc_test(
     name = "executable_test",
     srcs = ["executable_test.cc"],
     deps = [
         ":executable",
         ":hlo_execution_profile",
+        ":hlo_module_executable",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "@com_google_absl//absl/status",
@@ -2281,6 +2298,7 @@ cc_library(
         "//xla/hlo/ir:hlo",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -2317,8 +2335,10 @@ xla_cc_test(
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
+        "@com_google_benchmark//:benchmark",
         "@com_google_googletest//:gtest",
     ],
 )
@@ -3849,15 +3869,6 @@ xla_cc_test(
 )
 
 cc_library(
-    name = "layout_normalization",
-    hdrs = ["layout_normalization.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/hlo/transforms/simplifiers:layout_normalization",
-    ],
-)
-
-cc_library(
     name = "gather_scatter_utils",
     srcs = ["gather_scatter_utils.cc"],
     hdrs = ["gather_scatter_utils.h"],
@@ -3919,18 +3930,18 @@ xla_cc_binary(
     ] + if_cuda_or_rocm_is_configured([
         # keep sorted
         ":gpu_plugin",
-        "//xla/service/gpu:gpu_compiler",
+        "//xla/backends/gpu:gpu_compiler",
         "//xla/stream_executor/gpu:gpu_init",
     ]) + if_cuda_is_configured([
         # keep sorted
-        "//xla/service/gpu:nvptx_compiler",
-        "//xla/service/gpu:nvptx_compiler_impl",
+        "//xla/backends/gpu:nvptx_compiler",
+        "//xla/backends/gpu:nvptx_compiler_impl",
         "//xla/stream_executor/cuda:all_runtime",
         "//xla/stream_executor/cuda:cuda_platform",
     ]) + if_rocm_is_configured([
         # keep sorted
-        "//xla/service/gpu:amdgpu_compiler",
-        "//xla/service/gpu:amdgpu_compiler_impl",
+        "//xla/backends/gpu:amdgpu_compiler",
+        "//xla/backends/gpu:amdgpu_compiler_impl",
         "//xla/stream_executor/rocm:all_runtime",
         "//xla/stream_executor/rocm:rocm_platform",
     ]) + xla_internal(["tools:xsymbol_repository"]) + if_google([
@@ -4456,6 +4467,7 @@ cc_library(
         ":__subpackages__",
         "//xla/tools:__subpackages__",
         "//xla/backends/gpu:__subpackages__",
+        "//xla/python:__pkg__",
     ]),
     deps = [
         ":gpu_topology_proto_cc",

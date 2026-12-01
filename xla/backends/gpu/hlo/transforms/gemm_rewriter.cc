@@ -28,7 +28,6 @@ limitations under the License.
 #include <limits>
 #include <memory>
 #include <optional>
-#include <string>
 #include <tuple>
 #include <unordered_set>
 #include <utility>
@@ -46,6 +45,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "tsl/platform/ml_dtypes.h"
+#include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
@@ -63,7 +63,6 @@ limitations under the License.
 #include "xla/service/decision.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/gpu_fusible.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu/matmul_utils.h"
 #include "xla/service/hlo_creation_utils.h"
@@ -1591,7 +1590,7 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     if (gpu_version_.IsCuda()) {
       supported_d_types.insert(F8E4M3FN);
       supported_d_types.insert(F8E5M2);
-      if (supported_d_types.find(d_type) == supported_d_types.end()) {
+      if (!supported_d_types.contains(d_type)) {
         VLOG(1) << "Failed to rewrite " << instr->ToShortString()
                 << " into FP8 Custom Call. Output type must be "
                    "F8E4M3FN, F8E5M2, BF16, F16 or F32, but got "
@@ -1605,7 +1604,7 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
       if (rocm_compute_capability.has_ocp_fp8_support()) {
         supported_d_types.insert(F8E4M3FN);
         supported_d_types.insert(F8E5M2);
-        if (supported_d_types.find(d_type) == supported_d_types.end()) {
+        if (!supported_d_types.contains(d_type)) {
           VLOG(1) << "Failed to rewrite " << instr->ToShortString()
                   << " into FP8 Custom Call. For "
                   << rocm_compute_capability.gfx_version()
@@ -1618,7 +1617,7 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
       if (rocm_compute_capability.has_nanoo_fp8_support()) {
         supported_d_types.insert(F8E4M3FNUZ);
         supported_d_types.insert(F8E5M2FNUZ);
-        if (supported_d_types.find(d_type) == supported_d_types.end()) {
+        if (!supported_d_types.contains(d_type)) {
           VLOG(1) << "Failed to rewrite " << instr->ToShortString()
                   << " into FP8 Custom Call. For "
                   << rocm_compute_capability.gfx_version()

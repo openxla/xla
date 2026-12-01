@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -39,8 +40,8 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/algorithm_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/service/gpu/ir_emission_utils.h"
+#include "xla/service/hlo.pb.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
@@ -121,6 +122,7 @@ CodegenDecision IsTritonSupportedDataTypeForOpcode(
       case HloOpcode::kPad:
       case HloOpcode::kParameter:
       case HloOpcode::kReshape:
+      case HloOpcode::kReverse:
       case HloOpcode::kSelect:
       case HloOpcode::kSlice:
       case HloOpcode::kTranspose:
@@ -161,6 +163,10 @@ absl::flat_hash_set<HloOpcode> TritonSupportedUnaryElementwiseOps(
     ret.insert(HloOpcode::kNot);
   }
 
+  if (primitive_util::IsSignedIntegralType(element_type)) {
+    ret.insert(HloOpcode::kSign);
+  }
+
   if (element_type == PrimitiveType::BF16 ||
       element_type == PrimitiveType::F16 ||
       element_type == PrimitiveType::F32 ||
@@ -181,10 +187,12 @@ absl::flat_hash_set<HloOpcode> TritonSupportedUnaryElementwiseOps(
         HloOpcode::kExp,
         HloOpcode::kExpm1,
         HloOpcode::kFloor,
+        HloOpcode::kIsFinite,
         HloOpcode::kLog,
         HloOpcode::kLog1p,
         HloOpcode::kRoundNearestEven,
         HloOpcode::kRsqrt,
+        HloOpcode::kSign,
         HloOpcode::kSin,
         HloOpcode::kSinh,
         HloOpcode::kSqrt,
@@ -307,6 +315,9 @@ absl::flat_hash_set<HloOpcode> TritonSupportedBinaryElementwiseOps(
     ret.insert(HloOpcode::kOr);
     ret.insert(HloOpcode::kXor);
     ret.insert(HloOpcode::kRemainder);
+    ret.insert(HloOpcode::kShiftLeft);
+    ret.insert(HloOpcode::kShiftRightArithmetic);
+    ret.insert(HloOpcode::kShiftRightLogical);
   }
 
   if (element_type == PrimitiveType::F32 ||
@@ -383,9 +394,6 @@ CodegenDecision CanTritonHandleScan(
 
   if (!scan.shape().IsTuple()) {
     return CodegenDecision::Forbid("Scan must return a tuple.");
-  }
-  if (scan.is_reverse()) {
-    return CodegenDecision::Forbid("Reverse scan is not supported in Triton.");
   }
   if (scan.inputs().size() != 1 || scan.num_carries() != 1) {
     return CodegenDecision::Forbid(
@@ -572,11 +580,7 @@ CodegenDecision IsSupportedDotAlgorithm(
     case PrecisionConfig::ALG_DOT_TF32_TF32_F32:
     case PrecisionConfig::ALG_DOT_TF32_TF32_F32_X3:
     case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X9:
-      return CodegenDecision::Allow();
     case PrecisionConfig::ALG_DOT_F64_F64_F64:
-      if (gpu_version.IsRocm()) {
-        break;
-      }
       return CodegenDecision::Allow();
     case PrecisionConfig::ALG_DOT_BF16_BF16_BF16:
       if (gpu_version.IsRocm()) {
@@ -610,15 +614,11 @@ CodegenDecision AreTypesSupportedByAlgUnsetDot(
     }
   }
 
-  std::vector<PrimitiveType> supported_float_types = {BF16, F16, F32, F8E4M3FN,
-                                                      F8E5M2};
+  std::vector<PrimitiveType> supported_float_types = {BF16, F16,      F32,
+                                                      F64,  F8E4M3FN, F8E5M2};
   if (gpu_version.IsRocm()) {
-    // The F64 type for dot operations in Triton is not currently supported
-    // on ROCm so it is excluded.
     supported_float_types.insert(supported_float_types.end(),
                                  {F8E4M3FNUZ, F8E5M2FNUZ});
-  } else {
-    supported_float_types.push_back(F64);
   }
 
   if (absl::c_linear_search(supported_float_types, input_type)) {
@@ -1052,6 +1052,7 @@ CodegenDecision IsTritonSupportedInstructionImpl(
       }
     case HloOpcode::kBroadcast:
     case HloOpcode::kReshape:
+    case HloOpcode::kReverse:
     case HloOpcode::kSlice:
     case HloOpcode::kTranspose:
       return CodegenDecision(instr.shape().element_type() != S4,

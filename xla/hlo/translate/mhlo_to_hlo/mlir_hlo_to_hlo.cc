@@ -63,6 +63,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/Operation.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/UseDefLists.h"
 #include "mlir/IR/Value.h"
@@ -1140,14 +1141,17 @@ class ConvertToHloModule {
   explicit ConvertToHloModule(mlir::ModuleOp module,
                               xla::XlaBuilder& module_builder,
                               MlirToHloConversionOptions options)
-      : module_(module), module_builder_(module_builder), options_(options) {}
+      : module_(module),
+        symbol_table_(module),
+        module_builder_(module_builder),
+        options_(options) {}
 
   // Perform the lowering to XLA. This function returns failure if an error was
   // encountered.
   //
   // TODO(hinsu): Check for dynamic shapes and exit instead of crashing.
   LogicalResult Run() {
-    auto main = module_.lookupSymbol<mlir::func::FuncOp>(kMain);
+    mlir::func::FuncOp main = LookUpSymbol(kMain);
     if (!main) {
       return module_.emitError(
           "conversion requires module with `main` function");
@@ -1168,7 +1172,7 @@ class ConvertToHloModule {
   LogicalResult RunOnFunction(mlir::func::FuncOp f);
 
   absl::StatusOr<::xla::HloModuleProto> ConsumeMainProto() {
-    auto main = module_.lookupSymbol<mlir::func::FuncOp>(kMain);
+    mlir::func::FuncOp main = LookUpSymbol(kMain);
     // This is an invariant check as Run returns failure if there is no main
     // function and so the main proto shouldn't be consumed in that case.
     TF_RET_CHECK(main) << "requires module to have main function";
@@ -1203,6 +1207,19 @@ class ConvertToHloModule {
       llvm::ArrayRef<std::optional<xla::OpSharding>> ret_shardings = {},
       llvm::ArrayRef<std::optional<xla::OriginalValueProto>>
           arg_original_value_protos = {});
+
+  // Sets the execution thread of `computation` to that of `func`.
+  LogicalResult SetExecutionThreadFromFunction(
+      mlir::func::FuncOp func, xla::XlaComputationId computation) {
+    auto thread = func->getAttrOfType<mlir::StringAttr>(xla::kExecutionThread);
+    // An empty execution thread is the main thread.
+    absl::Status status = xla::internal::XlaBuilderFriend::SetExecutionThread(
+        &module_builder_, computation, thread ? thread.str() : "");
+    if (!status.ok()) {
+      return func.emitError(xla::ToStringRef(status.message()));
+    }
+    return success();
+  }
 
   std::optional<xla::OriginalValueProto> GetOriginalValue(mlir::Value value);
 
@@ -1269,8 +1286,11 @@ class ConvertToHloModule {
 
   // Look up a symbol with the specified name, returning null if no such name
   // exists.
+  func::FuncOp LookUpSymbol(llvm::StringRef name) {
+    return symbol_table_.lookup<mlir::func::FuncOp>(name);
+  }
   func::FuncOp LookUpSymbol(FlatSymbolRefAttr symbol) {
-    return module_.lookupSymbol<mlir::func::FuncOp>(symbol);
+    return LookUpSymbol(symbol.getValue());
   }
 
   // Get Reference to lowered XLA computation for a function.
@@ -1304,8 +1324,9 @@ class ConvertToHloModule {
       llvm::ArrayRef<std::optional<xla::OpSharding>> arg_shardings,
       llvm::SmallVectorImpl<xla::Shape>* arg_shapes);
 
-  // The module being lowered.
+  // The module being lowered and its cached symbol table.
   mlir::ModuleOp module_;
+  mlir::SymbolTable symbol_table_;
 
   // The top-level XlaBuilder.
   xla::XlaBuilder& module_builder_;
@@ -3857,6 +3878,12 @@ LogicalResult ExportXlaOp(AsyncStartOp op, OpLoweringContext ctx) {
     return success();
   }
 
+  // Runs on the thread of the enclosing function, like the wrapped computation.
+  auto thread = op->getParentOfType<mlir::func::FuncOp>()
+                    ->getAttrOfType<mlir::StringAttr>(xla::kExecutionThread);
+  std::string execution_thread =
+      thread ? thread.str() : xla::HloInstruction::kMainExecutionThread;
+
   // AllToAll
   if (auto all_to_all = dyn_cast<AllToAllOp>(collective)) {
     xla::XlaComputationId computation;
@@ -3872,8 +3899,7 @@ LogicalResult ExportXlaOp(AsyncStartOp op, OpLoweringContext ctx) {
         xla::ShapeUtil::MakeTupleShape({input_shape, output_shape});
     (*ctx.values)[op.getResult()] =
         xla::internal::XlaBuilderFriend::BuildAsyncStart(
-            ctx.builder, {operand}, xla::HloInstruction::kMainExecutionThread,
-            computation, start_shape);
+            ctx.builder, {operand}, execution_thread, computation, start_shape);
     return success();
   }
 
@@ -3892,8 +3918,7 @@ LogicalResult ExportXlaOp(AsyncStartOp op, OpLoweringContext ctx) {
         xla::ShapeUtil::MakeTupleShape({input_shape, output_shape});
     (*ctx.values)[op.getResult()] =
         xla::internal::XlaBuilderFriend::BuildAsyncStart(
-            ctx.builder, {operand}, xla::HloInstruction::kMainExecutionThread,
-            computation, start_shape);
+            ctx.builder, {operand}, execution_thread, computation, start_shape);
     return success();
   }
 
@@ -3912,8 +3937,7 @@ LogicalResult ExportXlaOp(AsyncStartOp op, OpLoweringContext ctx) {
         xla::ShapeUtil::MakeTupleShape({input_shape, output_shape});
     (*ctx.values)[op.getResult()] =
         xla::internal::XlaBuilderFriend::BuildAsyncStart(
-            ctx.builder, {operand}, xla::HloInstruction::kMainExecutionThread,
-            computation, start_shape);
+            ctx.builder, {operand}, execution_thread, computation, start_shape);
     return success();
   }
 
@@ -4124,6 +4148,11 @@ LogicalResult ExportXlaOp(mhlo::AsyncStartOp op, OpLoweringContext ctx) {
     xla::XlaComputationId computation;
     if (failed(ctx.converter->LowerRegionAsComputation(
             &all_reduce_op.getComputation(), computation))) {
+      return failure();
+    }
+    // The all-reduce-start is emitted in the caller, so its reducer runs there.
+    if (failed(ctx.converter->SetExecutionThreadFromFunction(
+            op->getParentOfType<mlir::func::FuncOp>(), computation))) {
       return failure();
     }
     if (operands.size() != 1) {
@@ -5392,6 +5421,12 @@ LogicalResult ConvertToHloModule::LowerStablehloCompositeCall(
           /*implicit_operands=*/{}))) {
     return failure();
   }
+  if (failed(SetExecutionThreadFromFunction(
+          module_.lookupSymbol<mlir::func::FuncOp>(
+              composite_op.getDecomposition()),
+          computation))) {
+    return failure();
+  }
 
   std::string composite_attributes;
   llvm::raw_string_ostream(composite_attributes)
@@ -5454,6 +5489,10 @@ LogicalResult ConvertToHloModule::LowerCompositeCall(
           /*arg_original_value_protos=*/{}, /*ret_shardings=*/{},
           /*computation=*/computation,
           /*implicit_operands=*/{}))) {
+    return failure();
+  }
+  if (failed(SetExecutionThreadFromFunction(
+          cast<mlir::func::FuncOp>(block.getParentOp()), computation))) {
     return failure();
   }
 
@@ -5763,8 +5802,7 @@ LogicalResult ConvertToHloModule::LowerFunctionCall(
       builder, CreateOpShardingFromAttribute(call_op, this));
 
   auto& value_map = *value_lowering;
-  mlir::func::FuncOp callee =
-      module_.lookupSymbol<mlir::func::FuncOp>(call_op.getCallee());
+  mlir::func::FuncOp callee = LookUpSymbol(call_op.getCallee());
   if (failed(RunOnFunction(callee))) {
     return failure();
   }
@@ -5821,7 +5859,7 @@ LogicalResult ConvertToHloModule::LowerFunctionCall(
 }
 
 LogicalResult ConvertToHloModule::RunOnFunction(mlir::func::FuncOp f) {
-  if (lowered_computation_.count(f)) {
+  if (lowered_computation_.contains(f)) {
     return success();
   }
   if (!llvm::hasSingleElement(f)) {
@@ -6335,7 +6373,9 @@ LogicalResult ConvertToHloModule::LowerRegionAsComputation(
           implicit_operands, implicit_results))) {
     return failure();
   }
-  return success();
+  // Nested computations run on the execution thread of their caller.
+  return SetExecutionThreadFromFunction(
+      region->getParentOfType<mlir::func::FuncOp>(), func);
 }
 
 // Runs the PrepareForExport pass on the ModuleOp.

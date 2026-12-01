@@ -45,6 +45,15 @@ def LowerTensorsPass : Pass<"xla-cpu-lower-tensors", "mlir::ModuleOp"> {
     because they are not compatible with XLA's ABI.
   }];
 
+  let options = [
+    Option<"max_atomic_store_bit_width_", "max_atomic_store_bit_width",
+           "int64_t", "0",
+           "Maximum bit width (0, 32, 64, or 128) for inline direct monotonic atomic stores.">,
+    Option<"max_atomic_rmw_bit_width_", "max_atomic_rmw_bit_width",
+           "int64_t", "0",
+           "Maximum bit width (0, 32, 64, or 128) for inline atomicrmw and cmpxchg operations.">,
+  ];
+
   let dependentDialects = [
     "mlir::LLVM::LLVMDialect",
     "mlir::arith::ArithDialect",
