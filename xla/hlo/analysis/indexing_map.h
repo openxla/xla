@@ -78,10 +78,15 @@ class RangeEvaluator {
   // Return MLIR context.
   mlir::MLIRContext* GetMLIRContext() const { return mlir_context_; }
 
+  // Invalidates cached subexpression ranges after the underlying map's domain
+  // or constraints mutate.
+  void ClearCache() { cache_.clear(); }
+
  private:
   mlir::MLIRContext* mlir_context_;
   const IndexingMap& indexing_map_;
   bool use_constraints_;
+  llvm::DenseMap<SymbolicExpr, Interval> cache_;
 };
 
 // Contains an symbolic map with N dimension expressions and M + K symbols:
@@ -219,6 +224,7 @@ class IndexingMap {
   void AddConstraint(SymbolicExpr expr, Interval range);
   void ClearConstraints() { constraints_.clear(); }
   void EraseConstraint(SymbolicExpr expr);
+  void EraseConstraints(const llvm::DenseSet<SymbolicExpr>& to_remove);
 
   // Evaluates the constraints at a given point and returns `true` if all
   // constraints are satisfied.

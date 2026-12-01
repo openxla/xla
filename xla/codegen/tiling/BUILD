@@ -16,36 +16,6 @@ package_group(
 )
 
 cc_library(
-    name = "constraint_expression",
-    srcs = ["constraint_expression.cc"],
-    hdrs = ["constraint_expression.h"],
-    deps = [
-        "//xla/hlo/analysis:interval",
-        "//xla/hlo/analysis:symbolic_map",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
-        "@llvm-project//llvm:Support",
-    ],
-)
-
-xla_cc_test(
-    name = "constraint_expression_test",
-    srcs = ["constraint_expression_test.cc"],
-    deps = [
-        ":constraint_expression",
-        "//xla/hlo/analysis:indexing_test_utils",
-        "//xla/hlo/analysis:symbolic_map",
-        "//xla/tests:xla_internal_test_main",
-        "@com_google_absl//absl/types:span",
-        "@com_google_googletest//:gtest",
-    ],
-)
-
-cc_library(
     name = "tiling_util",
     srcs = ["tiling_util.cc"],
     hdrs = ["tiling_util.h"],
@@ -82,7 +52,6 @@ cc_library(
         "tiling_space.h",
     ],
     deps = [
-        ":constraint_expression",
         ":tiling_util",
         "//xla:shape_util",
         "//xla:status_macros",
