@@ -105,5 +105,18 @@ TEST(BlockLevelParametersTest,
               IsEmpty());
 }
 
+TEST(BlockLevelParametersTest, LargeNumTilesPerPidRoundTripsWithoutTruncation) {
+  constexpr int64_t kLargeTilesPerPid = int64_t{5} << 30;
+  BlockLevelParameters params;
+  params.output_tile_sizes = {{1, 8}};
+  params.num_tiles_per_pid = kLargeTilesPerPid;
+
+  BlockLevelFusionConfig config = params.ToBlockLevelFusionConfig();
+  EXPECT_EQ(config.num_tiles_per_pid(), kLargeTilesPerPid);
+  EXPECT_EQ(BlockLevelParameters::FromBlockLevelFusionConfig(config)
+                .num_tiles_per_pid,
+            kLargeTilesPerPid);
+}
+
 }  // namespace
 }  // namespace xla::xtile

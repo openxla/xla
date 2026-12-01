@@ -45,7 +45,7 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
     const ::xla::gpu::TiledHloComputation& tiled_computation,
     mlir::MLIRContext& mlir_context, const CollectiveEntrySpec& collective_spec,
     const std::optional<stream_executor::GpuComputeCapability>& gpu_cc,
-    int num_tiles_per_pid, bool is_cpu = false);
+    int64_t num_tiles_per_pid, bool is_cpu = false);
 
 }  // namespace xla::xtile
 
