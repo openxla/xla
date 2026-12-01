@@ -103,16 +103,23 @@ class DevicePlacement {
   // the first query caches the coordinates or the lookup error.
   DevicePlacement(const DeviceAssignment* assignment, GlobalDeviceId device_id,
                   std::optional<LogicalDeviceId> logical_id = std::nullopt);
-  DevicePlacement(DevicePlacement&& other) noexcept;
-  DevicePlacement& operator=(DevicePlacement&& other) noexcept;
 
   absl::StatusOr<Coordinates> GetCoordinates() const;
 
  private:
-  const DeviceAssignment* assignment_ = nullptr;
-  GlobalDeviceId device_id_;
-  mutable std::optional<absl::StatusOr<Coordinates>> coordinates_;
-  mutable absl::once_flag lookup_once_;
+  struct LazyCoordinateLookup {
+    LazyCoordinateLookup(const DeviceAssignment& assignment,
+                         GlobalDeviceId device_id)
+        : assignment(assignment), device_id(device_id) {}
+
+    const DeviceAssignment& assignment;
+    GlobalDeviceId device_id;
+    absl::once_flag once;
+    absl::StatusOr<Coordinates> result;
+  };
+
+  std::optional<Coordinates> coordinates_;
+  std::unique_ptr<LazyCoordinateLookup> lookup_;
 };
 
 }  // namespace xla

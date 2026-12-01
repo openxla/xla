@@ -43,50 +43,35 @@ static DevicePlacement::Coordinates CoordinatesFor(
 
 DevicePlacement::DevicePlacement(const DeviceAssignment* assignment,
                                  GlobalDeviceId device_id,
-                                 std::optional<LogicalDeviceId> logical_id)
-    : assignment_(assignment), device_id_(device_id) {
-  if (assignment != nullptr && logical_id) {
-    coordinates_.emplace(CoordinatesFor(*assignment, *logical_id));
+                                 std::optional<LogicalDeviceId> logical_id) {
+  if (assignment == nullptr) {
+    return;
   }
-}
-
-DevicePlacement::DevicePlacement(DevicePlacement&& other) noexcept {
-  *this = std::move(other);
-}
-
-DevicePlacement& DevicePlacement::operator=(DevicePlacement&& other) noexcept {
-  if (this == &other) {
-    return *this;
+  if (logical_id) {
+    coordinates_ = CoordinatesFor(*assignment, *logical_id);
+  } else {
+    lookup_ = std::make_unique<LazyCoordinateLookup>(*assignment, device_id);
   }
-  assignment_ = other.assignment_;
-  device_id_ = other.device_id_;
-  coordinates_ = std::move(other.coordinates_);
-  // A previous lookup may have fired this flag for a different placement.
-  std::destroy_at(&lookup_once_);
-  std::construct_at(&lookup_once_);
-  return *this;
 }
 
 absl::StatusOr<DevicePlacement::Coordinates> DevicePlacement::GetCoordinates()
     const {
-  absl::call_once(lookup_once_, [this] {
-    if (coordinates_.has_value()) {
-      return;
-    }
-    if (assignment_ == nullptr) {
-      coordinates_.emplace(
-          FailedPrecondition("Logical device information requires an execution "
-                             "device assignment"));
-      return;
-    }
-    auto id = assignment_->LogicalIdForDevice(device_id_);
+  if (coordinates_) {
+    return *coordinates_;
+  }
+  if (!lookup_) {
+    return FailedPrecondition(
+        "Logical device information requires an execution device assignment");
+  }
+  absl::call_once(lookup_->once, [this] {
+    auto id = lookup_->assignment.LogicalIdForDevice(lookup_->device_id);
     if (!id.ok()) {
-      coordinates_.emplace(id.status());
+      lookup_->result = id.status();
       return;
     }
-    coordinates_.emplace(CoordinatesFor(*assignment_, *id));
+    lookup_->result = CoordinatesFor(lookup_->assignment, *id);
   });
-  return *coordinates_;
+  return lookup_->result;
 }
 
 absl::StatusOr<DeviceAssignment::LogicalID>
