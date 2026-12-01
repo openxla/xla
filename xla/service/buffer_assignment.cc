@@ -42,6 +42,7 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/functional/bind_front.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
@@ -58,6 +59,7 @@ limitations under the License.
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_op_metadata.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -107,6 +109,30 @@ BufferLiveRange GetHloBufferLiveRange(const HloBuffer* hlo_buffer,
     }
   }
   return result;
+}
+
+bool BufferHasCustomInterference(
+    const HloBuffer& buffer,
+    const BufferAssignment::LiveRangeInterferenceOptions* options,
+    const HloAliasAnalysis& alias_analysis) {
+  return options != nullptr &&
+         absl::c_any_of(buffer.values(), [&](const HloValue* value) {
+           return options->has_custom_interference(alias_analysis, *value);
+         });
+}
+
+bool BufferHasCustomInterference(
+    const HloBuffer& buffer,
+    const std::optional<BufferAssignment::LiveRangeInterferenceOptions>&
+        options,
+    const HloAliasAnalysis& alias_analysis) {
+  return BufferHasCustomInterference(
+      buffer, options.has_value() ? &*options : nullptr, alias_analysis);
+}
+
+bool IsEntryComputationParameter(const HloInstruction* instruction) {
+  return instruction->opcode() == HloOpcode::kParameter &&
+         instruction->parent()->IsEntryComputation();
 }
 
 std::vector<LogicalBuffer::Color> GetColors(
@@ -186,48 +212,79 @@ class DefaultBufferAllocationsManagerForComputationsWithoutOrdering
 // Efficiency:
 // Instead of the default O(N * M) naive allocation scan (where N is the number
 // of buffers and M is the number of allocations, leading to O(N^2) worst-case),
-// this algorithm achieves O(N log M) time complexity for allocation reuse.
+// this algorithm achieves O(N log M) time complexity for regular allocation
+// reuse.
 //
 // Key features:
 // 1. For each `HloBuffer`, we merge the live ranges of its constituent
 //    colocated `HloValue`s (hence the name "FastMerge") to get a unified
-//    `min_start` and `max_end` (via `GetHloBufferLiveRange`). Incoming buffers
+//    `min_start` and `max_end` (via `GetHloBufferLiveRange`). Regular buffers
 //    are processed in increasing order of their merged live range start times
-//    (BufferOrder::kLiveRangeStart). It tracks active allocations in a min-heap
-//    (`active_allocations_`) ordered by their maximum live range end time.
-// 2. Before assigning a new buffer, it advances the sweep-line
-//    (`UpdateLiveness`), moving any active allocations that have fully expired
-//    (max_end_time <= new_buffer.min_start) into a free pool. By this,
-//    allocations in the free pool are guaranteed to have no live range
-//    conflicts with the incoming buffer.
-// 3. The free pool (`free_pool_`) indexes available allocations by color and
-//    size using balanced trees (absl::btree_set of std::pair). Finding the
-//    smallest fitting reusable allocation takes O(log M) time via
-//    `lower_bound`, avoiding linear scans over all existing allocations.
+//    (BufferOrder::kLiveRangeStart). Active allocations are tracked in a
+//    min heap (`active_allocations_`) ordered by their maximum live range end
+//    time.
+// 2. Before assigning a regular buffer, `UpdateLiveness` advances the sweep
+//    line: activating any future reservations that have started and moving
+//    expired active allocations (max_end_time <= new_buffer.min_start) into
+//    `free_pool_`.
+// 3. `free_pool_` indexes available allocations by color and size using
+//    balanced trees (`absl::btree_set`), so best fit lookup takes O(log M) via
+//    `lower_bound`.
+// 4. When `live_range_interference_options_` is non null, custom interference
+//    buffers must arrive ahead of regular buffers (after aliased entry
+//    parameters) in descending size order. They bypass `UpdateLiveness`, search
+//    color indexed sorted sets partitioned by `maybe_live_out()` in best fit
+//    `(size, index)` order (skipping live out allocations when
+//    `must_not_live_out` holds), and queue their occupied intervals in
+//    `pending_reservations_` so regular buffers can reuse dead gaps. Once the
+//    first regular buffer arrives, the custom candidate index is cleared.
 class FastMergeBufferAllocationsManagerForComputationsWithoutOrdering
     : public BufferAllocationsManagerForComputationsWithoutOrdering {
  public:
+  // `assignment`, `assigner`, and (when non null)
+  // `live_range_interference_options` and `must_not_live_out` must outlive this
+  // manager.
   FastMergeBufferAllocationsManagerForComputationsWithoutOrdering(
       BufferAssignment* assignment, BufferAssigner* assigner,
-      std::optional<BufferAssignment::LiveRangeInterferenceOptions>
-          live_range_interference_options = std::nullopt)
+      const BufferAssignment::LiveRangeInterferenceOptions*
+          live_range_interference_options = nullptr,
+      const BufferAssigner::MustNotLiveOut* must_not_live_out = nullptr)
       : assignment_(assignment),
         assigner_(assigner),
-        live_range_interference_options_(
-            std::move(live_range_interference_options)) {}
+        live_range_interference_options_(live_range_interference_options),
+        must_not_live_out_(must_not_live_out) {}
 
   void RegisterAliasedEntryParameterAllocation(
       BufferAllocation::Index index) override {
-    allocation_indices_.push_back(index);
+    if (live_range_interference_options_ == nullptr) {
+      return;
+    }
+    CHECK(!regular_sweep_started_)
+        << "Aliased entry parameters must be registered before regular buffers";
+    custom_candidates_.Add(assignment_->GetAllocation(index));
   }
 
   // Attempts to assign the given buffer to an existing active allocation.
   absl::StatusOr<bool> TryAssignToExistingAllocation(
       const HloBuffer* hlo_buffer, int64_t required_size) override {
     BufferLiveRange live_range = GetBufferLiveRange(hlo_buffer);
+    ABSL_ASSIGN_OR_RETURN(BufferValue::Color buffer_color, hlo_buffer->color());
+
+    if (BufferHasCustomInterference(*hlo_buffer,
+                                    live_range_interference_options_,
+                                    assignment_->alias_analysis())) {
+      TF_RET_CHECK(!regular_sweep_started_)
+          << "Custom interference buffers must precede regular buffers";
+      // Custom interference buffers are assigned in descending size order ahead
+      // of regular buffers, so we must not advance the monotonic
+      // `UpdateLiveness` sweep line here.
+      return TryAssignCustomInterferenceBuffer(hlo_buffer, buffer_color,
+                                               required_size, live_range);
+    }
+
+    BeginRegularSweep();
     UpdateLiveness(live_range.min_start);
 
-    ABSL_ASSIGN_OR_RETURN(BufferValue::Color buffer_color, hlo_buffer->color());
     auto& pool = free_pool_[buffer_color];
     // Finds the smallest buffer in the free pool that is at least
     // `required_size`.
@@ -247,7 +304,7 @@ class FastMergeBufferAllocationsManagerForComputationsWithoutOrdering
           bool success,
           assigner_->MaybeAssignBuffer(allocation, *hlo_buffer, assignment_));
       if (success) {
-        RecordAllocationUse(allocation, live_range.max_end);
+        RecordAllocationUse(*allocation, live_range.max_end);
         VLOG(3) << "Reusing allocation #" << allocation->index()
                 << " via "
                    "FastMergeBufferAllocationsManagerForComputationsWithout"
@@ -259,70 +316,206 @@ class FastMergeBufferAllocationsManagerForComputationsWithoutOrdering
       ++it;
     }
 
-    if (live_range_interference_options_.has_value()) {
-      bool has_custom_interference =
-          absl::c_any_of(hlo_buffer->values(), [&](const HloValue* hlo_value) {
-            return live_range_interference_options_->has_custom_interference(
-                assignment_->alias_analysis(), *hlo_value);
-          });
-      if (has_custom_interference) {
-        // Collect active allocations that are of the same color, have
-        // sufficient size, and are not in the free pool (which was already
-        // searched above). When custom interference rules are present, active
-        // allocations may be safely reusable if custom interference returns
-        // false.
-        std::vector<BufferAllocation*> candidates;
-        for (BufferAllocation::Index index : allocation_indices_) {
-          BufferAllocation* allocation =
-              assignment_->GetMutableAllocation(index);
-          if (allocation->color() == buffer_color &&
-              allocation->size() >= required_size &&
-              !pool.contains({allocation->size(), index})) {
-            candidates.push_back(allocation);
-          }
-        }
-        // Sort candidates by size (best-fit) to preserve larger allocations for
-        // future large buffers.
-        absl::c_sort(candidates,
-                     [](const BufferAllocation* a, const BufferAllocation* b) {
-                       if (a->size() != b->size()) {
-                         return a->size() < b->size();
-                       }
-                       return a->index() < b->index();
-                     });
-        for (BufferAllocation* allocation : candidates) {
-          ABSL_ASSIGN_OR_RETURN(bool success,
-                                assigner_->MaybeAssignBuffer(
-                                    allocation, *hlo_buffer, assignment_));
-          if (success) {
-            RecordAllocationUse(allocation, live_range.max_end);
-            return true;
-          }
-        }
-      }
-    }
-
     return false;
   }
 
   // Registers a new standalone allocation to be tracked.
   void RegisterNewAllocation(const HloBuffer* hlo_buffer,
                              BufferAllocation::Index index) override {
-    allocation_indices_.push_back(index);
     BufferLiveRange live_range = GetBufferLiveRange(hlo_buffer);
+    if (BufferHasCustomInterference(*hlo_buffer,
+                                    live_range_interference_options_,
+                                    assignment_->alias_analysis())) {
+      CHECK(!regular_sweep_started_)
+          << "Custom interference buffers must precede regular buffers";
+      const BufferAllocation& allocation = assignment_->GetAllocation(index);
+      custom_candidates_.Add(allocation);
+      // Custom interference buffers are assigned ahead of the sweep line. Keep
+      // the allocation available in `free_pool_` before and between its
+      // occupied intervals so regular buffers can reuse dead gaps.
+      allocation_max_end_time_[index] = kUninitializedStartTime;
+      free_pool_[allocation.color()].emplace(allocation.size(), index);
+      ReserveAllocationInterval(allocation, live_range);
+      return;
+    }
+    BeginRegularSweep();
     allocation_max_end_time_[index] = live_range.max_end;
-    active_allocations_.emplace(ActiveAllocation({live_range.max_end, index}));
+    active_allocations_.push({live_range.max_end, index});
   }
 
  private:
-  void RecordAllocationUse(BufferAllocation* allocation, int64_t max_end_time) {
-    BufferAllocation::Index index = allocation->index();
-    size_t erased =
-        free_pool_[allocation->color()].erase({allocation->size(), index});
-    int64_t& current_max_end = allocation_max_end_time_[index];
-    if (erased > 0 || max_end_time > current_max_end) {
-      current_max_end = std::max(current_max_end, max_end_time);
-      active_allocations_.emplace(ActiveAllocation({current_max_end, index}));
+  using SizeIndexSet =
+      absl::btree_set<std::pair<int64_t, BufferAllocation::Index>>;
+
+  // Color indexed sorted lookup of allocations available to custom interference
+  // buffers, partitioned by `allocation.maybe_live_out()`.
+  class CustomInterferenceCandidateIndex {
+   public:
+    void Add(const BufferAllocation& allocation) {
+      auto& target = allocation.maybe_live_out() ? live_out_ : non_live_out_;
+      target[allocation.color()].emplace(allocation.size(), allocation.index());
+    }
+
+    void MarkLiveOut(const BufferAllocation& allocation) {
+      auto it = non_live_out_.find(allocation.color());
+      if (it != non_live_out_.end() &&
+          it->second.erase({allocation.size(), allocation.index()}) > 0) {
+        live_out_[allocation.color()].emplace(allocation.size(),
+                                              allocation.index());
+      }
+    }
+
+    void Clear() {
+      non_live_out_.clear();
+      live_out_.clear();
+    }
+
+    // Invokes `try_assign(index)` in ascending `(size, index)` order for all
+    // same color allocations of size at least `required_size`, skipping
+    // `live_out_` when `skip_live_out` is true. Returns the first index for
+    // which `try_assign` returns `true`, or `std::nullopt`.
+    absl::StatusOr<std::optional<BufferAllocation::Index>> FindBestFit(
+        LogicalBuffer::Color color, int64_t required_size, bool skip_live_out,
+        absl::FunctionRef<absl::StatusOr<bool>(BufferAllocation::Index)>
+            try_assign) const {
+      const SizeIndexSet* non_live_out = FindSet(non_live_out_, color);
+      const SizeIndexSet* live_out =
+          skip_live_out ? nullptr : FindSet(live_out_, color);
+      const std::pair<int64_t, BufferAllocation::Index> lower_key = {
+          required_size, std::numeric_limits<BufferAllocation::Index>::min()};
+
+      if (non_live_out == nullptr && live_out == nullptr) {
+        return std::nullopt;
+      }
+      if (non_live_out == nullptr || live_out == nullptr) {
+        const SizeIndexSet& only =
+            non_live_out != nullptr ? *non_live_out : *live_out;
+        for (auto it = only.lower_bound(lower_key), end = only.end(); it != end;
+             ++it) {
+          ABSL_ASSIGN_OR_RETURN(bool assigned, try_assign(it->second));
+          if (assigned) {
+            return it->second;
+          }
+        }
+        return std::nullopt;
+      }
+
+      auto non_live_out_it = non_live_out->lower_bound(lower_key);
+      const auto non_live_out_end = non_live_out->end();
+      auto live_out_it = live_out->lower_bound(lower_key);
+      const auto live_out_end = live_out->end();
+      while (non_live_out_it != non_live_out_end ||
+             live_out_it != live_out_end) {
+        BufferAllocation::Index index;
+        if (live_out_it == live_out_end ||
+            (non_live_out_it != non_live_out_end &&
+             *non_live_out_it < *live_out_it)) {
+          index = non_live_out_it->second;
+          ++non_live_out_it;
+        } else {
+          index = live_out_it->second;
+          ++live_out_it;
+        }
+        ABSL_ASSIGN_OR_RETURN(bool assigned, try_assign(index));
+        if (assigned) {
+          return index;
+        }
+      }
+      return std::nullopt;
+    }
+
+   private:
+    static const SizeIndexSet* FindSet(
+        const absl::flat_hash_map<LogicalBuffer::Color, SizeIndexSet>& map,
+        LogicalBuffer::Color color) {
+      auto it = map.find(color);
+      return it != map.end() ? &it->second : nullptr;
+    }
+
+    absl::flat_hash_map<LogicalBuffer::Color, SizeIndexSet> non_live_out_;
+    absl::flat_hash_map<LogicalBuffer::Color, SizeIndexSet> live_out_;
+  };
+
+  void BeginRegularSweep() {
+    if (!regular_sweep_started_) {
+      regular_sweep_started_ = true;
+      custom_candidates_.Clear();
+    }
+  }
+
+  bool IsSweepLineTracked(BufferAllocation::Index index) const {
+    return allocation_max_end_time_.contains(index);
+  }
+
+  absl::StatusOr<bool> TryAssignCustomInterferenceBuffer(
+      const HloBuffer* hlo_buffer, BufferValue::Color buffer_color,
+      int64_t required_size, BufferLiveRange live_range) {
+    const bool skip_live_out =
+        must_not_live_out_ != nullptr &&
+        assignment_->BufferMustNotLiveOut(*hlo_buffer, *must_not_live_out_);
+
+    bool became_live_out = false;
+    ABSL_ASSIGN_OR_RETURN(
+        std::optional<BufferAllocation::Index> assigned_index,
+        custom_candidates_.FindBestFit(
+            buffer_color, required_size, skip_live_out,
+            [&](BufferAllocation::Index index) -> absl::StatusOr<bool> {
+              BufferAllocation* allocation =
+                  assignment_->GetMutableAllocation(index);
+              const bool was_live_out = allocation->maybe_live_out();
+              ABSL_ASSIGN_OR_RETURN(bool success,
+                                    assigner_->MaybeAssignBuffer(
+                                        allocation, *hlo_buffer, assignment_));
+              if (success) {
+                became_live_out = !was_live_out && allocation->maybe_live_out();
+              }
+              return success;
+            }));
+    if (!assigned_index.has_value()) {
+      return false;
+    }
+    const BufferAllocation& allocation =
+        assignment_->GetAllocation(*assigned_index);
+    if (became_live_out) {
+      custom_candidates_.MarkLiveOut(allocation);
+    }
+    ReserveAllocationInterval(allocation, live_range);
+    VLOG(3) << "Reusing allocation #" << allocation.index()
+            << " via "
+               "FastMergeBufferAllocationsManagerForComputationsWithout"
+               "Ordering (custom interference) for: "
+            << *hlo_buffer;
+    return true;
+  }
+
+  void ReserveAllocationInterval(const BufferAllocation& allocation,
+                                 BufferLiveRange live_range) {
+    if (live_range.max_end < live_range.min_start ||
+        !IsSweepLineTracked(allocation.index())) {
+      return;
+    }
+    DCHECK_GT(live_range.min_start, prev_start_time_);
+    pending_reservations_.push(
+        {live_range.min_start, live_range.max_end, allocation.index()});
+  }
+
+  void RecordAllocationUse(const BufferAllocation& allocation,
+                           int64_t max_end_time) {
+    BufferAllocation::Index index = allocation.index();
+    auto it = allocation_max_end_time_.find(index);
+    if (it == allocation_max_end_time_.end()) {
+      // Allocations not tracked by the sweep line (such as aliased entry
+      // parameters) must not enter `active_allocations_` or `free_pool_`.
+      return;
+    }
+    size_t erased = 0;
+    if (auto pool_it = free_pool_.find(allocation.color());
+        pool_it != free_pool_.end()) {
+      erased = pool_it->second.erase({allocation.size(), index});
+    }
+    if (erased > 0 || max_end_time > it->second) {
+      it->second = std::max(it->second, max_end_time);
+      active_allocations_.push({it->second, index});
     }
   }
 
@@ -330,24 +523,47 @@ class FastMergeBufferAllocationsManagerForComputationsWithoutOrdering
     return GetHloBufferLiveRange(hlo_buffer, *assignment_);
   }
 
-  // Advances the sweep-line state to the current start time, moving expired
-  // active allocations to the free lookup pool.
+  // Advances the sweep line state to the current start time, activating any
+  // future reservations that have started and moving expired active allocations
+  // to the free lookup pool.
   void UpdateLiveness(int64_t current_start_time) {
     CHECK_GE(current_start_time, prev_start_time_);
     prev_start_time_ = current_start_time;
+    while (!pending_reservations_.empty() &&
+           pending_reservations_.top().start_time <= current_start_time) {
+      PendingReservation reservation = pending_reservations_.top();
+      pending_reservations_.pop();
+      if (reservation.max_end_time <= current_start_time) {
+        continue;
+      }
+      RecordAllocationUse(assignment_->GetAllocation(reservation.index),
+                          reservation.max_end_time);
+    }
     while (!active_allocations_.empty() &&
            active_allocations_.top().max_end_time <= current_start_time) {
-      auto top = active_allocations_.top();
+      ActiveAllocation top = active_allocations_.top();
       active_allocations_.pop();
       auto it = allocation_max_end_time_.find(top.index);
       if (it != allocation_max_end_time_.end() &&
           top.max_end_time < it->second) {
         continue;
       }
-      BufferAllocation* alloc = assignment_->GetMutableAllocation(top.index);
-      free_pool_[alloc->color()].emplace(alloc->size(), top.index);
+      const BufferAllocation& alloc = assignment_->GetAllocation(top.index);
+      free_pool_[alloc.color()].emplace(alloc.size(), top.index);
     }
   }
+
+  // Represents a future occupied interval assigned ahead of the sweep line.
+  struct PendingReservation {
+    int64_t start_time;
+    int64_t max_end_time;
+    BufferAllocation::Index index;
+    bool operator>(const PendingReservation& other) const {
+      return std::forward_as_tuple(start_time, max_end_time, index) >
+             std::forward_as_tuple(other.start_time, other.max_end_time,
+                                   other.index);
+    }
+  };
 
   // Represents a currently in-use buffer allocation and its expiration time
   // (maximum live range end time), used to order the sweep-line min-heap.
@@ -362,19 +578,23 @@ class FastMergeBufferAllocationsManagerForComputationsWithoutOrdering
 
   BufferAssignment* const assignment_;
   BufferAssigner* const assigner_;
-  std::optional<BufferAssignment::LiveRangeInterferenceOptions>
+  const BufferAssignment::LiveRangeInterferenceOptions* const
       live_range_interference_options_;
-  int64_t prev_start_time_ = 0;
+  const BufferAssigner::MustNotLiveOut* const must_not_live_out_;
+  bool regular_sweep_started_ = false;
+  int64_t prev_start_time_ = kUninitializedStartTime;
+  std::priority_queue<PendingReservation, std::vector<PendingReservation>,
+                      std::greater<>>
+      pending_reservations_;
   std::priority_queue<ActiveAllocation, std::vector<ActiveAllocation>,
-                      std::greater<ActiveAllocation>>
+                      std::greater<>>
       active_allocations_;
   absl::flat_hash_map<BufferAllocation::Index, int64_t>
       allocation_max_end_time_;
-  absl::flat_hash_map<
-      LogicalBuffer::Color,
-      absl::btree_set<std::pair<int64_t, BufferAllocation::Index>>>
-      free_pool_;
-  std::vector<BufferAllocation::Index> allocation_indices_;
+  absl::flat_hash_map<LogicalBuffer::Color, SizeIndexSet> free_pool_;
+  // Populated only before `regular_sweep_started_` when
+  // `live_range_interference_options_` is non null.
+  CustomInterferenceCandidateIndex custom_candidates_;
 };
 
 std::unique_ptr<BufferAllocationsManagerForComputationsWithoutOrdering>
@@ -382,7 +602,13 @@ BufferAssigner::CreateFastMergeManagerForTest(BufferAssignment* assignment,
                                               BufferAssigner* assigner) {
   return std::make_unique<
       FastMergeBufferAllocationsManagerForComputationsWithoutOrdering>(
-      assignment, assigner, assigner->opts_.live_range_interference_options);
+      assignment, assigner,
+      assigner->opts_.live_range_interference_options.has_value()
+          ? &*assigner->opts_.live_range_interference_options
+          : nullptr,
+      assigner->opts_.must_not_live_out.has_value()
+          ? &*assigner->opts_.must_not_live_out
+          : nullptr);
 }
 
 namespace {
@@ -394,11 +620,13 @@ using absl::StrAppendFormat;
 using memory_space_assignment::PresetAssignments;
 using ::tsl::strings::HumanReadableNumBytes;
 
-std::optional<bool> CompareSize(
-    absl::AnyInvocable<int64_t(const HloBuffer&)> size_of, const HloBuffer* a,
-    const HloBuffer* b) {
-  const int64_t a_size = size_of(*a);
-  const int64_t b_size = size_of(*b);
+using BufferComparator = absl::AnyInvocable<std::optional<bool>(
+    const HloBuffer* a, const HloBuffer* b) const>;
+
+std::optional<bool> CompareSize(BufferAssignment* assignment,
+                                const HloBuffer* a, const HloBuffer* b) {
+  const int64_t a_size = assignment->HloBufferSize(*a);
+  const int64_t b_size = assignment->HloBufferSize(*b);
   if (a_size != b_size) {
     // Unbounded size is considered larger than any bounded size.
     if (a_size == Shape::kUnboundedSize) {
@@ -410,7 +638,88 @@ std::optional<bool> CompareSize(
     return a_size > b_size;  // use ">" for decreasing size.
   }
   return std::nullopt;
+}
+
+struct CustomInterferenceTiering {
+  std::optional<BufferComparator> comparator;
+  bool has_fast_manager_custom_interference = false;
 };
+
+// Builds a three tier comparator (entry parameters, custom interference
+// buffers by descending size, then remaining buffers) so aliased entry
+// parameters register before custom interference buffers probe for reuse and
+// larger custom interference buffers allocate before smaller ones. Tracks
+// `has_fast_manager_custom_interference` separately for mixed color modules
+// where only some colors route to `fast_manager`.
+absl::StatusOr<CustomInterferenceTiering> BuildCustomInterferenceTiering(
+    absl::Span<const HloBuffer* const> sorted_buffers,
+    BufferAssignment* assignment,
+    const BufferAssignment::LiveRangeInterferenceOptions& interference_options,
+    const HloAliasAnalysis& alias_analysis,
+    absl::FunctionRef<bool(const HloBuffer*)> has_fixed_offset,
+    absl::FunctionRef<bool(const HloBuffer*, LogicalBuffer::Color)>
+        uses_fast_manager) {
+  enum class BufferTier : uint8_t {
+    kEntryParameter = 0,
+    kCustomInterference = 1,
+    kRegular = 2,
+  };
+  CustomInterferenceTiering result;
+  std::vector<BufferTier> buffer_tier;
+  for (const HloBuffer* buffer : sorted_buffers) {
+    if (absl::c_any_of(buffer->values(), [](const HloValue* val) {
+          return IsEntryComputationParameter(val->instruction());
+        })) {
+      continue;
+    }
+    if (!BufferHasCustomInterference(*buffer, &interference_options,
+                                     alias_analysis) ||
+        has_fixed_offset(buffer)) {
+      continue;
+    }
+    if (buffer_tier.empty()) {
+      buffer_tier.assign(assignment->num_buffer_ids(), BufferTier::kRegular);
+    }
+    TF_RET_CHECK(buffer->id() >= 0 &&
+                 static_cast<size_t>(buffer->id()) < buffer_tier.size());
+    buffer_tier[buffer->id()] = BufferTier::kCustomInterference;
+    if (!result.has_fast_manager_custom_interference) {
+      ABSL_ASSIGN_OR_RETURN(BufferValue::Color color, buffer->color());
+      if (uses_fast_manager(buffer, color)) {
+        result.has_fast_manager_custom_interference = true;
+      }
+    }
+  }
+  if (buffer_tier.empty()) {
+    return result;
+  }
+  for (const HloBuffer* buffer : sorted_buffers) {
+    if (absl::c_any_of(buffer->values(), [](const HloValue* val) {
+          return IsEntryComputationParameter(val->instruction());
+        })) {
+      TF_RET_CHECK(buffer->id() >= 0 &&
+                   static_cast<size_t>(buffer->id()) < buffer_tier.size());
+      buffer_tier[buffer->id()] = BufferTier::kEntryParameter;
+    }
+  }
+  result.comparator = [buffer_tier = std::move(buffer_tier), assignment](
+                          const HloBuffer* a,
+                          const HloBuffer* b) -> std::optional<bool> {
+    DCHECK_GE(a->id(), 0);
+    DCHECK_LT(static_cast<size_t>(a->id()), buffer_tier.size());
+    DCHECK_GE(b->id(), 0);
+    DCHECK_LT(static_cast<size_t>(b->id()), buffer_tier.size());
+    BufferTier tier_a = buffer_tier[a->id()];
+    BufferTier tier_b = buffer_tier[b->id()];
+    if (tier_a != tier_b) {
+      return tier_a < tier_b;
+    }
+    return tier_a == BufferTier::kCustomInterference
+               ? CompareSize(assignment, a, b)
+               : std::nullopt;
+  };
+  return result;
+}
 
 std::optional<bool> CompareLiveOut(const BufferAssignment* assignment,
                                    const HloBuffer* a, const HloBuffer* b) {
@@ -803,8 +1112,7 @@ static const HloInstruction* GetEntryParameterInstruction(
   for (const auto& p : assignment.assigned_buffers(alloc)) {
     const HloValue* value = p.first;
     const HloInstruction* instr = value->instruction();
-    if (instr->opcode() == HloOpcode::kParameter &&
-        instr->parent() == instr->GetModule()->entry_computation()) {
+    if (IsEntryComputationParameter(instr)) {
       return instr;
     }
   }
@@ -1886,8 +2194,7 @@ std::string BufferAssignment::ToVerboseString(
       buf_strs.push_back(absl::StrCat(
           "\n\t\tOperator: ", xla::OpMetadataToString(instr->metadata())));
     }
-    if (instr->opcode() == HloOpcode::kParameter &&
-        (instr->parent() == instr->GetModule()->entry_computation())) {
+    if (IsEntryComputationParameter(instr)) {
       // Special case on entry parameters as they sometimes have hundreds of
       // indices in their shapes, and overwhelm the output.
       buf_strs.push_back(absl::StrCat(
@@ -2687,11 +2994,7 @@ absl::StatusOr<bool> BufferAssigner::AssignSpecialHloBuffer(
 
   for (const HloValue* value : hlo_buffer->values()) {
     const HloInstruction* instruction = value->instruction();
-    const bool is_entry_parameter =
-        instruction->opcode() == HloOpcode::kParameter &&
-        instruction->parent() == instruction->GetModule()->entry_computation();
-
-    if (is_entry_parameter) {
+    if (IsEntryComputationParameter(instruction)) {
       bool parameter_has_alias =
           assignment->module().input_output_alias_config().ParameterHasAlias(
               instruction->parameter_number(), value->index());
@@ -2750,11 +3053,9 @@ bool BufferAssigner::DelayTemporaryBufferAssignment(
   // simply falls back to standard sequential assignment, where exact pairwise
   // interference is checked before any reuse and downstream buffers can still
   // reuse this allocation.
-  if (opts_.live_range_interference_options.has_value() &&
-      absl::c_any_of(hlo_buffer->values(), [&](const HloValue* hlo_value) {
-        return opts_.live_range_interference_options->has_custom_interference(
-            assignment->alias_analysis(), *hlo_value);
-      })) {
+  if (BufferHasCustomInterference(*hlo_buffer,
+                                  opts_.live_range_interference_options,
+                                  assignment->alias_analysis())) {
     return false;
   }
 
@@ -2990,16 +3291,14 @@ absl::Status BufferAssigner::AssignBuffersForGlobalComputations(
     }
   }
 
-  using Comparator = absl::AnyInvocable<std::optional<bool>(
-      const HloBuffer* a, const HloBuffer* b)>;
-  auto size_of = absl::bind_front(&BufferAssignment::HloBufferSize, assignment);
-  Comparator compare_size = absl::bind_front(CompareSize, size_of);
-  Comparator compare_live_out = absl::bind_front(CompareLiveOut, assignment);
-  Comparator compare_position =
+  BufferComparator compare_size = absl::bind_front(CompareSize, assignment);
+  BufferComparator compare_live_out =
+      absl::bind_front(CompareLiveOut, assignment);
+  BufferComparator compare_position =
       absl::bind_front(ComparePosition, &post_order_position);
   std::vector<int64_t> min_start_cache(assignment->num_buffer_ids(),
                                        kUninitializedStartTime);
-  Comparator compare_live_range_start =
+  BufferComparator compare_live_range_start =
       absl::bind_front(CompareLiveRangeStart, assignment, &min_start_cache);
   BufferOrder buffer_order = opts_.buffer_order;
   if (algorithm ==
@@ -3019,7 +3318,17 @@ absl::Status BufferAssigner::AssignBuffersForGlobalComputations(
     });
   };
 
-  std::vector<Comparator> comparators;
+  auto uses_fast_manager = [&](const HloBuffer* buffer,
+                               LogicalBuffer::Color color) {
+    return algorithm ==
+               buffer_assignment::
+                   AssignmentAlgorithmForComputationsWithoutOrderingProto::
+                       FAST_MERGE &&
+           opts_.supports_fast_buffer_assignment(color) &&
+           !has_fixed_offset(buffer);
+  };
+
+  std::vector<BufferComparator> comparators;
   if (opts_.fixed_offset.has_value()) {
     comparators.push_back(
         [&](const HloBuffer* a, const HloBuffer* b) -> std::optional<bool> {
@@ -3029,10 +3338,24 @@ absl::Status BufferAssigner::AssignBuffersForGlobalComputations(
             return a_fixed > b_fixed;
           }
           if (a_fixed) {
-            return CompareSize(size_of, a, b);
+            return CompareSize(assignment, a, b);
           }
           return std::nullopt;
         });
+  }
+  bool has_fast_manager_custom_interference = false;
+  if (opts_.live_range_interference_options.has_value() &&
+      buffer_order != BufferOrder::kBiggestFirst) {
+    ABSL_ASSIGN_OR_RETURN(
+        CustomInterferenceTiering tiering,
+        BuildCustomInterferenceTiering(
+            sorted_buffers, assignment, *opts_.live_range_interference_options,
+            alias_analysis, has_fixed_offset, uses_fast_manager));
+    if (tiering.comparator.has_value()) {
+      comparators.push_back(std::move(*tiering.comparator));
+    }
+    has_fast_manager_custom_interference =
+        tiering.has_fast_manager_custom_interference;
   }
   switch (buffer_order) {
     case BufferOrder::kBiggestFirst:
@@ -3054,7 +3377,7 @@ absl::Status BufferAssigner::AssignBuffersForGlobalComputations(
 
   absl::c_sort(sorted_buffers,
                [&comparators](const HloBuffer* a, const HloBuffer* b) {
-                 for (Comparator& c : comparators) {
+                 for (const BufferComparator& c : comparators) {
                    if (std::optional<bool> lt = c(a, b); lt.has_value()) {
                      return *lt;
                    }
@@ -3063,22 +3386,19 @@ absl::Status BufferAssigner::AssignBuffersForGlobalComputations(
                });
 
   FastMergeBufferAllocationsManagerForComputationsWithoutOrdering fast_manager(
-      assignment, this, opts_.live_range_interference_options);
+      assignment, this,
+      has_fast_manager_custom_interference
+          ? &*opts_.live_range_interference_options
+          : nullptr,
+      opts_.must_not_live_out.has_value() ? &*opts_.must_not_live_out
+                                          : nullptr);
   DefaultBufferAllocationsManagerForComputationsWithoutOrdering default_manager(
       assignment, this);
 
   auto get_manager = [&](const HloBuffer* buffer, LogicalBuffer::Color color)
       -> BufferAllocationsManagerForComputationsWithoutOrdering* {
-    if (has_fixed_offset(buffer)) {
-      return &default_manager;
-    }
-    if (algorithm ==
-        buffer_assignment::
-            AssignmentAlgorithmForComputationsWithoutOrderingProto::
-                FAST_MERGE) {
-      if (opts_.supports_fast_buffer_assignment(color)) {
-        return &fast_manager;
-      }
+    if (uses_fast_manager(buffer, color)) {
+      return &fast_manager;
     }
     return &default_manager;
   };
