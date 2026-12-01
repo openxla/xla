@@ -47,8 +47,6 @@ DevicePlacement::DevicePlacement(const DeviceAssignment* assignment,
     : assignment_(assignment), device_id_(device_id) {
   if (assignment != nullptr && logical_id) {
     coordinates_.emplace(CoordinatesFor(*assignment, *logical_id));
-  } else {
-    lookup_once_.emplace();
   }
 }
 
@@ -57,37 +55,37 @@ DevicePlacement::DevicePlacement(DevicePlacement&& other) noexcept {
 }
 
 DevicePlacement& DevicePlacement::operator=(DevicePlacement&& other) noexcept {
-  if (this == &other) return *this;
+  if (this == &other) {
+    return *this;
+  }
   assignment_ = other.assignment_;
   device_id_ = other.device_id_;
   coordinates_ = std::move(other.coordinates_);
-  // A once_flag cannot move. Only an unresolved placement needs a fresh flag.
-  if (coordinates_) {
-    lookup_once_.reset();
-  } else {
-    lookup_once_.emplace();
-  }
+  // A previous lookup may have fired this flag for a different placement.
+  std::destroy_at(&lookup_once_);
+  std::construct_at(&lookup_once_);
   return *this;
 }
 
 absl::StatusOr<DevicePlacement::Coordinates> DevicePlacement::GetCoordinates()
     const {
-  if (lookup_once_) {
-    absl::call_once(*lookup_once_, [this] {
-      if (assignment_ == nullptr) {
-        coordinates_.emplace(
-            FailedPrecondition("Logical device information requires an "
-                               "execution device assignment"));
-        return;
-      }
-      auto id = assignment_->LogicalIdForDevice(device_id_);
-      if (!id.ok()) {
-        coordinates_.emplace(id.status());
-        return;
-      }
-      coordinates_.emplace(CoordinatesFor(*assignment_, *id));
-    });
-  }
+  absl::call_once(lookup_once_, [this] {
+    if (coordinates_.has_value()) {
+      return;
+    }
+    if (assignment_ == nullptr) {
+      coordinates_.emplace(
+          FailedPrecondition("Logical device information requires an execution "
+                             "device assignment"));
+      return;
+    }
+    auto id = assignment_->LogicalIdForDevice(device_id_);
+    if (!id.ok()) {
+      coordinates_.emplace(id.status());
+      return;
+    }
+    coordinates_.emplace(CoordinatesFor(*assignment_, *id));
+  });
   return *coordinates_;
 }
 

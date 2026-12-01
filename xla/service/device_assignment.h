@@ -112,7 +112,7 @@ class DevicePlacement {
   const DeviceAssignment* assignment_ = nullptr;
   GlobalDeviceId device_id_;
   mutable std::optional<absl::StatusOr<Coordinates>> coordinates_;
-  mutable std::optional<absl::once_flag> lookup_once_;
+  mutable absl::once_flag lookup_once_;
 };
 
 }  // namespace xla
