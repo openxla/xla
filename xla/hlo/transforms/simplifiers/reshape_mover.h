@@ -16,6 +16,8 @@ limitations under the License.
 #ifndef XLA_HLO_TRANSFORMS_SIMPLIFIERS_RESHAPE_MOVER_H_
 #define XLA_HLO_TRANSFORMS_SIMPLIFIERS_RESHAPE_MOVER_H_
 
+#include <cstdint>
+
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -65,14 +67,21 @@ class ReshapeMover : public HloModulePass {
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
  private:
+  struct Candidate {
+    HloInstruction* instruction;
+    const HloInstruction* rearrange;
+  };
+
   absl::StatusOr<bool> TryReshapeMoveOnCandidates(
-      HloInstructionSet* candidates);
-  absl::StatusOr<bool> SinkRearrangeOperands(HloInstruction* instruction);
+      absl::Span<const Candidate> candidates);
+  absl::StatusOr<bool> SinkRearrangeOperands(HloInstruction* instruction,
+                                             const HloInstruction* rearrange);
   absl::StatusOr<HloInstruction*> ApplyInverseRearrange(
-      const HloInstruction* rearrange, HloInstruction* operand);
-  bool IsReshapeMoveCandidate(HloInstruction* instruction);
+      const HloInstruction* rearrange, HloInstruction* operand,
+      absl::Span<const int64_t> inverse_permutation);
+  const HloInstruction* FindReshapeMoveRearrange(HloInstruction* instruction);
   const HloInstruction* FirstNontrivialRearrange(
-      absl::Span<const HloInstruction* const> instrs);
+      const HloInstruction* instruction);
   bool CanTriviallyRearrange(const HloInstruction* instr,
                              const HloInstruction* rearrange);
 

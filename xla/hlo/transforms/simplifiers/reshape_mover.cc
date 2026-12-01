@@ -39,6 +39,8 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/hlo/pass/hlo_pass_options.h"
 #include "xla/hlo/pass/hlo_pass_registry.h"
+#include "xla/layout.h"
+#include "xla/layout_util.h"
 #include "xla/permutation_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/hlo_creation_utils.h"
@@ -57,52 +59,74 @@ bool IsRearrange(const HloInstruction* instruction) {
          instruction->opcode() == HloOpcode::kTranspose;
 }
 
-// Returns whether `a` and `b` are equivalent reshapes/transposes.
+int64_t GetMemorySpace(const Shape& shape) {
+  return shape.has_layout() ? shape.layout().memory_space()
+                            : Layout::kDefaultMemorySpace;
+}
+
+void CopyMemorySpace(const Shape& src, Shape* dst) {
+  const int64_t space = GetMemorySpace(src);
+  if (dst->has_layout()) {
+    dst->mutable_layout()->set_memory_space(space);
+  } else if (space != Layout::kDefaultMemorySpace) {
+    LayoutUtil::SetToDefaultLayout(dst);
+    dst->mutable_layout()->set_memory_space(space);
+  }
+}
+
+bool IsSinkableRearrange(const HloInstruction* instruction) {
+  if (!IsRearrange(instruction)) {
+    return false;
+  }
+  const Shape& out = instruction->shape();
+  const Shape& in = instruction->operand(0)->shape();
+  return !out.is_unbounded_dynamic() && !in.is_unbounded_dynamic() &&
+         GetMemorySpace(out) == GetMemorySpace(in);
+}
+
+bool SameDimensionsAndBounds(const Shape& a, const Shape& b) {
+  return a.dimensions() == b.dimensions() &&
+         a.dynamic_dimensions() == b.dynamic_dimensions();
+}
+
+// True for rank-0 operands of non-scalar elementwise ops (e.g. scalar predicate
+// of kSelect or scalar min/max of kClamp), which pass through un-rearranged.
+bool IsImplicitScalar(const HloInstruction* instruction,
+                      const HloInstruction* operand) {
+  return !ShapeUtil::IsScalar(instruction->shape()) &&
+         ShapeUtil::IsScalar(operand->shape());
+}
+
+// Returns whether `a` and `b` are equivalent sinkable reshapes/transposes.
 bool AreEquivalentRearranges(const HloInstruction* a, const HloInstruction* b) {
-  if (a->opcode() != b->opcode() ||
-      !ShapeUtil::SameDimensions(a->shape(), b->shape())) {
+  if (a == b) {
+    return true;
+  }
+  if (!IsSinkableRearrange(a) || !IsSinkableRearrange(b) ||
+      a->opcode() != b->opcode() ||
+      !SameDimensionsAndBounds(a->shape(), b->shape())) {
     return false;
   }
   switch (a->opcode()) {
     case HloOpcode::kTranspose:
-      return a->dimensions() == b->dimensions();
-    case HloOpcode::kReshape:
-      return ShapeUtil::SameDimensions(a->operand(0)->shape(),
-                                       b->operand(0)->shape());
+      return a->dimensions() == b->dimensions() &&
+             SameDimensionsAndBounds(a->operand(0)->shape(),
+                                     b->operand(0)->shape());
+    case HloOpcode::kReshape: {
+      const Shape& a_in = a->operand(0)->shape();
+      if (!SameDimensionsAndBounds(a_in, b->operand(0)->shape())) {
+        return false;
+      }
+      if (a->operand(0) == b->operand(0)) {
+        return true;
+      }
+      const int64_t dyn_dims = absl::c_count(a_in.dynamic_dimensions(), true);
+      return dyn_dims == 0 ||
+             (dyn_dims == 1 && !ShapeUtil::IsZeroElementArray(a_in));
+    }
     default:
       return false;
   }
-}
-
-// Computes where broadcast dims end up after a transpose.
-//
-// Consider a simple case:
-//
-//  bcast = f32[1,2,3,4] broadcast(f32[2,4] x), dimensions={1,3}
-//  trans = f32[2,3,1,4] transpose(f32[1,2,3,4] bcast), dimensions={1,2,0,3}.
-//
-// We want to transform this into
-//
-//  bcast' = f32[2,3,1,4] broadcast(f32[2,4] x), dimensions={0,3}.
-//
-// The algorithm is:
-//
-//  * Invert the permutation {1,2,0,3} to give us p' = {2,0,1,3}.
-//
-//  * Compute where each broadcast dim ends up after the transpose.  p'[1] = 0,
-//    meaning that broadcast dim 1 (size 2) ends up at index 0 after the
-//    transpose.  Similarly, p'[3] = 3.
-//
-// Thus the new broadcast's dims are [p'[dim] for dim in bcast.dimensions()].
-absl::InlinedVector<int64_t, 4> TransposedBcastDims(
-    absl::Span<const int64_t> bcast_dims,
-    absl::Span<const int64_t> transpose_dims) {
-  auto inv_perm = InversePermutation(transpose_dims);
-  absl::InlinedVector<int64_t, 4> new_bcast_dims;
-  for (int64_t dim : bcast_dims) {
-    new_bcast_dims.push_back(inv_perm[dim]);
-  }
-  return new_bcast_dims;
 }
 
 bool OnlyInsertsDeletesOrPermutes1SizedDims(const HloInstruction* rearrange) {
@@ -159,12 +183,21 @@ bool ReshapeMover::CanTriviallyRearrange(const HloInstruction* instr,
   // sometimes they appear anyway, e.g. because algsimp does not run to a fixed
   // point before this pass runs.
   if (rearrange->opcode() == HloOpcode::kReshape &&
+      rearrange->shape().dimensions() ==
+          rearrange->operand(0)->shape().dimensions() &&
       ShapeUtil::Equal(rearrange->shape(), rearrange->operand(0)->shape())) {
     return true;
   }
   if (rearrange->opcode() == HloOpcode::kTranspose &&
-      IsIdentityPermutation(rearrange->dimensions())) {
+      IsIdentityPermutation(rearrange->dimensions()) &&
+      SameDimensionsAndBounds(rearrange->shape(),
+                              rearrange->operand(0)->shape())) {
     return true;
+  }
+  if (rearrange->shape().is_dynamic() ||
+      rearrange->operand(0)->shape().is_dynamic() ||
+      instr->shape().is_dynamic()) {
+    return false;
   }
 
   // NOTE: Technically a sequence of rearrange(rearrange(constant)) is also
@@ -232,8 +265,15 @@ bool ReshapeMover::CanTriviallyRearrange(const HloInstruction* instr,
     // because the inverse permutation leaves the relative order of the dims
     // unchanged iff the non-inverse permutation leaves them unchanged.)
     if (rearrange->opcode() == HloOpcode::kTranspose) {
-      return absl::c_is_sorted(TransposedBcastDims(
-          instr->dimensions(), InversePermutation(rearrange->dimensions())));
+      const absl::Span<const int64_t> perm = rearrange->dimensions();
+      int64_t prev = -1;
+      for (int64_t dim : instr->dimensions()) {
+        if (perm[dim] < prev) {
+          return false;
+        }
+        prev = perm[dim];
+      }
+      return true;
     }
   }
 
@@ -241,36 +281,41 @@ bool ReshapeMover::CanTriviallyRearrange(const HloInstruction* instr,
 }
 
 const HloInstruction* ReshapeMover::FirstNontrivialRearrange(
-    absl::Span<const HloInstruction* const> instrs) {
-  auto rearrange_it = absl::c_find_if(instrs, [&](const HloInstruction* instr) {
-    return IsRearrange(instr) &&
-           !CanTriviallyRearrange(instr->operand(0), instr);
-  });
-  if (rearrange_it == instrs.end()) {
-    return nullptr;
+    const HloInstruction* instruction) {
+  for (const HloInstruction* operand : instruction->operands()) {
+    if (!IsImplicitScalar(instruction, operand) &&
+        IsSinkableRearrange(operand) &&
+        !CanTriviallyRearrange(operand->operand(0), operand)) {
+      return operand;
+    }
   }
-  return *rearrange_it;
+  return nullptr;
 }
 
-// Returns true if the instruction is a reshape-move candidate:
+// Returns the defining rearrange if `instruction` is a reshape-move candidate:
 //
-//   * at least one operand is a rearrange, and
-//   * all rearrange operands are equivalent (if there's more than one), and
-//   * we can trivially apply the inverse rearrange to all other operands.
-bool ReshapeMover::IsReshapeMoveCandidate(HloInstruction* instruction) {
-  auto print_no_metadata = HloPrintOptions().set_print_metadata(false);
-  VLOG(5) << "** Checking instruction: "
-          << instruction->ToString(print_no_metadata);
-
-  // Only perform reshape-move for elementwise instructions.
-  if (!instruction->IsElementwise()) {
-    return false;
+//   * at least one non-scalar-broadcast operand is a nontrivial sinkable
+//     rearrange, and
+//   * all other rearrange operands are equivalent, and
+//   * we can trivially apply the inverse rearrange to all remaining operands.
+const HloInstruction* ReshapeMover::FindReshapeMoveRearrange(
+    HloInstruction* instruction) {
+  if (VLOG_IS_ON(5)) {
+    VLOG(5) << "** Checking instruction: "
+            << instruction->ToString(
+                   HloPrintOptions().set_print_metadata(false));
   }
 
-  const HloInstruction* rearrange =
-      FirstNontrivialRearrange(instruction->operands());
+  // Only perform reshape-move for elementwise instructions with static or
+  // bounded-dynamic shapes.
+  if (!instruction->IsElementwise() || instruction->operand_count() == 0 ||
+      instruction->shape().is_unbounded_dynamic()) {
+    return nullptr;
+  }
+
+  const HloInstruction* rearrange = FirstNontrivialRearrange(instruction);
   if (rearrange == nullptr) {
-    return false;
+    return nullptr;
   }
   // Do not sink data reordering reshapes or transposes across widening
   // converts unless the source comes from a contraction (so sinking exposes the
@@ -293,15 +338,18 @@ bool ReshapeMover::IsReshapeMoveCandidate(HloInstruction* instruction) {
       !HloPredicateIsOp<HloOpcode::kSlice>(rearrange->operand(0)) &&
       !AllUsersAreRearranges(instruction) &&
       !AllUsersAreCustomCalls(instruction)) {
-    return false;
+    return nullptr;
   }
-  return absl::c_all_of(
-      instruction->operands(), [&](const HloInstruction* operand) {
-        return (IsRearrange(operand) &&
-                AreEquivalentRearranges(operand, rearrange)) ||
-               (!IsRearrange(operand) &&
-                CanTriviallyRearrange(operand, rearrange));
-      });
+  for (const HloInstruction* operand : instruction->operands()) {
+    if (operand == rearrange || IsImplicitScalar(instruction, operand)) {
+      continue;
+    }
+    if (IsRearrange(operand) ? !AreEquivalentRearranges(operand, rearrange)
+                             : !CanTriviallyRearrange(operand, rearrange)) {
+      return nullptr;
+    }
+  }
+  return rearrange;
 }
 
 // Returns a reshape/transpose of `operand` according to the inverse of
@@ -311,7 +359,8 @@ bool ReshapeMover::IsReshapeMoveCandidate(HloInstruction* instruction) {
 // by algsimp.  For example, if we have an operand transpose(x), this will
 // produce transpose'(transpose(x)), which can be simplified to x.
 absl::StatusOr<HloInstruction*> ReshapeMover::ApplyInverseRearrange(
-    const HloInstruction* rearrange, HloInstruction* operand) {
+    const HloInstruction* rearrange, HloInstruction* operand,
+    absl::Span<const int64_t> inverse_permutation) {
   switch (rearrange->opcode()) {
     case HloOpcode::kReshape: {
       // To make algsimp's life a little easier, don't create a nop reshape, or
@@ -319,23 +368,25 @@ absl::StatusOr<HloInstruction*> ReshapeMover::ApplyInverseRearrange(
       Shape new_shape = ShapeUtil::ChangeElementType(
           rearrange->operand(0)->shape(), operand->shape().element_type());
       UpdateLayout(&new_shape);
+      CopyMemorySpace(operand->shape(), &new_shape);
       if (operand->shape() == new_shape) {
         return operand;
       }
       if (operand->opcode() == HloOpcode::kReshape &&
+          !operand->HasControlDependencies() &&
           ShapeUtil::Equal(new_shape, operand->operand(0)->shape())) {
         return operand->mutable_operand(0);
       }
       return MakeReshapeHlo(new_shape, operand);
     }
     case HloOpcode::kTranspose: {
-      // To make algsimp's life a little easier, don't insert a nop transpose.
-      if (!IsIdentityPermutation(rearrange->dimensions())) {
-        return MakeTransposeHlo(operand,
-                                InversePermutation(rearrange->dimensions()));
-      } else {
+      if (inverse_permutation.empty()) {
         return operand;
       }
+      ABSL_ASSIGN_OR_RETURN(HloInstruction * inv,
+                            MakeTransposeHlo(operand, inverse_permutation));
+      CopyMemorySpace(operand->shape(), inv->mutable_shape());
+      return inv;
     }
     default:
       LOG(FATAL) << "Invalid rearrange op: " << rearrange->ToString();
@@ -345,44 +396,78 @@ absl::StatusOr<HloInstruction*> ReshapeMover::ApplyInverseRearrange(
 // Actually performs the reshape-move transformation -- that is, sinks the
 // reshape or transpose operands of `instruction` across it.
 absl::StatusOr<bool> ReshapeMover::SinkRearrangeOperands(
-    HloInstruction* instruction) {
-  auto print_no_metadata = HloPrintOptions().set_print_metadata(false);
-
+    HloInstruction* instruction, const HloInstruction* rearrange) {
   HloComputation* computation = instruction->parent();
-
-  const HloInstruction* rearrange =
-      FirstNontrivialRearrange(instruction->operands());
   CHECK(rearrange != nullptr);
 
   Shape new_operand_shape = rearrange->operand(0)->shape();
-  VLOG(3) << "** Sinking reshape or transpose: "
-          << instruction->ToString(print_no_metadata)
-          << "\n\tfirst rearrange operand: "
-          << rearrange->ToString(print_no_metadata)  //
-          << "\n\tnew operand shape: "
-          << ShapeUtil::HumanStringWithLayout(new_operand_shape);
+  if (VLOG_IS_ON(3)) {
+    auto print_no_metadata = HloPrintOptions().set_print_metadata(false);
+    VLOG(3) << "** Sinking reshape or transpose: "
+            << instruction->ToString(print_no_metadata)
+            << "\n\tfirst rearrange operand: "
+            << rearrange->ToString(print_no_metadata)
+            << "\n\tnew operand shape: "
+            << ShapeUtil::HumanStringWithLayout(new_operand_shape);
+  }
 
-  auto operands = instruction->operands();
+  absl::InlinedVector<int64_t, 4> inverse_perm;
+  if (rearrange->opcode() == HloOpcode::kTranspose &&
+      !IsIdentityPermutation(rearrange->dimensions())) {
+    inverse_perm = InversePermutation<absl::InlinedVector<int64_t, 4>>(
+        rearrange->dimensions());
+  }
+
+  const auto& orig_operands = instruction->operands();
+  absl::InlinedVector<HloInstruction*, 3> operands(orig_operands.begin(),
+                                                   orig_operands.end());
   for (size_t i = 0; i < operands.size(); ++i) {
-    VLOG(3) << "Updating operand #" << i << ": "
-            << operands[i]->ToString(print_no_metadata);
-    ABSL_ASSIGN_OR_RETURN(operands[i],
-                          ApplyInverseRearrange(rearrange, operands[i]));
-    VLOG(3) << "Updated operand #" << i
-            << " to: " << operands[i]->ToString(print_no_metadata);
+    if (IsImplicitScalar(instruction, operands[i])) {
+      continue;
+    }
+    bool reused = false;
+    for (size_t j = 0; j < i; ++j) {
+      if (orig_operands[j] == orig_operands[i]) {
+        operands[i] = operands[j];
+        reused = true;
+        break;
+      }
+    }
+    if (!reused) {
+      ABSL_ASSIGN_OR_RETURN(
+          operands[i],
+          ApplyInverseRearrange(rearrange, operands[i], inverse_perm));
+    }
   }
 
   new_operand_shape = ShapeUtil::ChangeElementType(
       new_operand_shape, instruction->shape().element_type());
   UpdateLayout(&new_operand_shape);
+  CopyMemorySpace(instruction->shape(), &new_operand_shape);
+  if (instruction->opcode() == HloOpcode::kCopy &&
+      new_operand_shape.has_layout() && operands[0]->shape().has_layout() &&
+      GetMemorySpace(instruction->shape()) !=
+          GetMemorySpace(operands[0]->shape()) &&
+      new_operand_shape.layout().minor_to_major() !=
+          operands[0]->shape().layout().minor_to_major()) {
+    const absl::Span<const int64_t> src_minor_to_major =
+        operands[0]->shape().layout().minor_to_major();
+    new_operand_shape.mutable_layout()->mutable_minor_to_major()->assign(
+        src_minor_to_major.begin(), src_minor_to_major.end());
+    new_operand_shape.mutable_layout()->clear_tiles();
+  }
   HloInstruction* new_elementwise = computation->AddInstruction(
       instruction->CloneWithNewOperands(new_operand_shape, operands));
+  new_elementwise->set_original_value(nullptr);
+  // Sinking the rearrange ops can change the shape of the elementwise op and
+  // leave existing sharding annotations out of sync, so clear sharding here.
+  if (instruction->has_sharding()) {
+    new_elementwise->clear_sharding();
+  }
 
   std::unique_ptr<HloInstruction> new_rearrange;
   switch (rearrange->opcode()) {
     case HloOpcode::kReshape:
-      VLOG(3) << "Creating new reshape for new elementwise op: "
-              << new_elementwise->ToString(print_no_metadata);
       new_rearrange =
           HloInstruction::CreateReshape(instruction->shape(), new_elementwise);
       break;
@@ -394,92 +479,135 @@ absl::StatusOr<bool> ReshapeMover::SinkRearrangeOperands(
       LOG(FATAL) << "Bad opcode";
   }
 
-  // Sinking the rearrange ops can change the shape of the elementwise op. This
-  // may make any sharding annotations (which, as of now, can only be present if
-  // auto-sharding is turned on) on the instruction out of sync. We therefore
-  // drop any shardings here.
-  if (instruction->has_sharding()) {
-    new_elementwise->clear_sharding();
+  HloInstruction* replacement =
+      computation->AddInstruction(std::move(new_rearrange));
+  if (instruction->HasControlDependencies()) {
+    ABSL_RETURN_IF_ERROR(
+        instruction->CopyAllControlDepsTo(new_elementwise, replacement));
+    ABSL_RETURN_IF_ERROR(instruction->DropAllControlDeps());
   }
-
-  ABSL_RETURN_IF_ERROR(computation->ReplaceWithNewInstruction(
-      instruction, std::move(new_rearrange)));
+  ABSL_RETURN_IF_ERROR(
+      computation->ReplaceInstruction(instruction, replacement));
   return true;
 }
 
-// Reshape-moves all qualifying instructions in candidates.  Returns true if it
-// makes changes.
-//
-// `candidates` is a set of HloInstructions with rearrange operands, and a
-// instruction in the set can be reshape-moved iff all the users of its
-// rearrange operands can also be reshaped-moved.
-//
-// The algorithm here iteratively finds the rearrange operands with users that
-// are outside the set of `candidates`, and removes their users from
-// `candidates`, until either `candidates` becomes empty or none of the
-// remaining rearrange operands have users outside `candidates`.  In the later
-// case, all the remaining instructions in `candidates` are reshape-moved and
-// the routine returns true.
+// Reshape-moves all qualifying instructions in `candidates`: a candidate can be
+// moved iff every sunk rearrange operand has no control dependencies and every
+// user of that rearrange also sinks it as a surviving candidate.
 absl::StatusOr<bool> ReshapeMover::TryReshapeMoveOnCandidates(
-    HloInstructionSet* candidates) {
-  bool removed = true;
-  while (!candidates->empty() && removed) {
-    if (VLOG_IS_ON(5)) {
-      for (const HloInstruction* instruction : *candidates) {
-        VLOG(5) << "candidate " << instruction->ToString();
-      }
-    }
-    ConstHloInstructionSet rearrange_operands;
-    for (const HloInstruction* instruction : *candidates) {
-      for (const auto* operand : instruction->operands()) {
-        if (IsRearrange(operand)) {
-          rearrange_operands.insert(operand);
-        }
-      }
-    }
-
-    removed = false;
-    for (auto operand : rearrange_operands) {
-      if (absl::c_any_of(operand->users(), [&](HloInstruction* user) {
-            return !candidates->count(user);
-          })) {
-        for (auto* user : operand->users()) {
-          removed |= candidates->erase(user) > 0;
-        }
-      }
-    }
-  }
-
-  if (candidates->empty()) {
+    absl::Span<const Candidate> candidates) {
+  if (candidates.empty()) {
     return false;
   }
-  for (HloInstruction* instruction : *candidates) {
+  auto sinks_operand = [](const HloInstruction* user,
+                          const HloInstruction* operand) {
+    return IsRearrange(operand) && !IsImplicitScalar(user, operand);
+  };
+
+  absl::flat_hash_set<const HloInstruction*> live_candidates;
+  absl::flat_hash_set<const HloInstruction*> checked_rearranges;
+  absl::flat_hash_set<const HloInstruction*> invalid_set;
+  std::vector<const HloInstruction*> worklist;
+  bool materialized = false;
+
+  for (const Candidate& c : candidates) {
+    if (VLOG_IS_ON(5)) {
+      VLOG(5) << "candidate " << c.instruction->ToString();
+    }
+    for (const HloInstruction* operand : c.instruction->operands()) {
+      if (!sinks_operand(c.instruction, operand)) {
+        continue;
+      }
+      const bool has_ctrl = operand->HasControlDependencies();
+      if (!has_ctrl && operand->user_count() == 1) {
+        continue;
+      }
+      if (!materialized) {
+        materialized = true;
+        live_candidates.reserve(candidates.size());
+        for (const Candidate& item : candidates) {
+          live_candidates.insert(item.instruction);
+        }
+      }
+      if (checked_rearranges.insert(operand).second &&
+          (has_ctrl ||
+           absl::c_any_of(operand->users(), [&](const HloInstruction* user) {
+             return !live_candidates.contains(user) ||
+                    !sinks_operand(user, operand);
+           }))) {
+        invalid_set.insert(operand);
+        worklist.push_back(operand);
+      }
+    }
+  }
+
+  while (!worklist.empty()) {
+    const HloInstruction* bad = worklist.back();
+    worklist.pop_back();
+    for (const HloInstruction* user : bad->users()) {
+      if (!sinks_operand(user, bad) || !live_candidates.erase(user)) {
+        continue;
+      }
+      for (const HloInstruction* other : user->operands()) {
+        if (other != bad && sinks_operand(user, other) &&
+            other->user_count() > 1 && invalid_set.insert(other).second) {
+          worklist.push_back(other);
+        }
+      }
+    }
+  }
+
+  std::vector<Candidate> survivors;
+  survivors.reserve(materialized ? live_candidates.size() : candidates.size());
+  for (const Candidate& c : candidates) {
+    if (!materialized || live_candidates.contains(c.instruction)) {
+      survivors.push_back(c);
+    }
+  }
+  if (survivors.empty()) {
+    return false;
+  }
+  absl::c_sort(survivors, [](const Candidate& a, const Candidate& b) {
+    return a.instruction->unique_id() < b.instruction->unique_id();
+  });
+
+  bool changed = false;
+  for (const Candidate& c : survivors) {
     if (!ConsumeFuel("reshape-mover", [&] {
-          return absl::StrCat("instruction: ", instruction->ToString(),
+          return absl::StrCat("instruction: ", c.instruction->ToString(),
                               "\nFull module:\n",
-                              instruction->GetModule()->ToString());
+                              c.instruction->GetModule()->ToString());
         })) {
       break;
     }
-    ABSL_ASSIGN_OR_RETURN(bool did_change, SinkRearrangeOperands(instruction));
+    ABSL_ASSIGN_OR_RETURN(bool did_change,
+                          SinkRearrangeOperands(c.instruction, c.rearrange));
     CHECK(did_change);
+    changed = true;
   }
-  return true;
+  return changed;
 }
 
 absl::StatusOr<bool> ReshapeMover::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   bool changed = false;
-  for (auto* comp : module->MakeNonfusionComputations(execution_threads)) {
-    HloInstructionSet candidates;
-    for (HloInstruction* instruction : comp->instructions()) {
-      if (IsReshapeMoveCandidate(instruction)) {
-        candidates.insert(instruction);
+  std::vector<Candidate> candidates;
+  for (HloComputation* comp :
+       module->MakeNonfusionComputations(execution_threads)) {
+    candidates.clear();
+    for (HloInstructionInfo info : comp->instructions_with_info()) {
+      if (!HloInstruction::IsOpElementwise(info.opcode())) {
+        continue;
+      }
+      HloInstruction* instruction = info.inst();
+      if (const HloInstruction* rearrange =
+              FindReshapeMoveRearrange(instruction)) {
+        candidates.push_back(Candidate{instruction, rearrange});
       }
     }
     ABSL_ASSIGN_OR_RETURN(bool did_change,
-                          TryReshapeMoveOnCandidates(&candidates));
+                          TryReshapeMoveOnCandidates(candidates));
     changed |= did_change;
   }
   return changed;
