@@ -1074,6 +1074,20 @@ class PjRtClient {
         "DmaMap not supported on platform %s", platform_name()));
   }
 
+  // Experimental: Maps memory backed by `backing_fd` (from offset 0, covering
+  // `size` bytes via a `MAP_SHARED` mapping) for fast transfers, allowing
+  // out-of-process implementations to share physical pages zero-copy. The
+  // caller retains ownership of `backing_fd` and must keep it open until
+  // `DmaMapFd` returns. Defaults to validating `backing_fd >= 0` and delegating
+  // to `DmaMap(data, size)`.
+  virtual absl::Status DmaMapFd(void* data, size_t size, int backing_fd) {
+    if (backing_fd < 0) {
+      return absl::InvalidArgumentError(
+          "DmaMapFd backing_fd must be non-negative.");
+    }
+    return DmaMap(data, size);
+  }
+
   // Experimental: Unmaps memory for fast transfers. Caller is responsible to
   // ensure that all data transfers are complete before calling DmaUnmap.
   virtual absl::Status DmaUnmap(void* data) {
