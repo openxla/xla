@@ -1350,8 +1350,7 @@ class DefaultCostModel final : public ParallelCostModel {
         /*fusion=*/&fusion,
         /*concat_hero=*/FindCpuConcatenateFusionHero(fusion),
         /*is_tiled_fusion=*/enable_tiled_emitter_ &&
-            CheckTiledFusionSupported(fusion).ok() &&
-            VerifyTensorRanks(fusion).ok(),
+            CheckTiledFusionSupported(fusion).ok(),
     };
 
     const HloComputation* comp = fusion.fused_instructions_computation();

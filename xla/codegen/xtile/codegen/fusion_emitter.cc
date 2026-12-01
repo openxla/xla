@@ -3219,8 +3219,8 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
     absl::string_view fn_name, const HloFusionInstruction& fusion,
     const ::xla::gpu::TiledHloComputation& tiled_computation,
     MLIRContext& mlir_context, const CollectiveEntrySpec& collective_spec,
-    const std::optional<GpuComputeCapability>& gpu_cc, int num_tiles_per_pid,
-    bool is_cpu) {
+    const std::optional<GpuComputeCapability>& gpu_cc,
+    int64_t num_tiles_per_pid, bool is_cpu) {
   const HloComputation* hlo_computation =
       fusion.fused_instructions_computation();
   VLOG(8) << "EmitXTileModule for  fusion " << fusion.ToString();

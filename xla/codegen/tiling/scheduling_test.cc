@@ -194,9 +194,9 @@ TEST_F(SchedulingTest, GetDotPermutationMultipleBatchDims) {
   // d0, d1 are batch. d2 is m, d3 is n.
   EXPECT_THAT(
       GetSchedule(tiled_computation),
-      IsOkAndHolds(MatchSchedule("d0 -> pid / 384, d1 -> (pid mod 384) / 128, "
-                                 "d2 -> pid mod 384 mod 128 mod 2, "
-                                 "d3 -> (pid mod 384 mod 128) / 2, "
+      IsOkAndHolds(MatchSchedule("d0 -> pid / 384, d1 -> (pid / 128) mod 3, "
+                                 "d2 -> pid mod 2, "
+                                 "d3 -> (pid / 2) mod 64, "
                                  "num_pids=768, num_tiles=768")));
 }
 
@@ -685,10 +685,10 @@ TEST_F(SchedulingTest, TwoShotAllGatherSchedulesReplicaDimension) {
       ROOT fusion = f32[6,8] fusion(arg0), kind=kCustom, calls=f
     })",
                                     {2, 1}));
-  EXPECT_THAT(GetSchedule(tiled_computation),
-              IsOkAndHolds(
-                  MatchSchedule("d0 -> (pid mod 6) / 2, d1 -> pid mod 6 mod 2, "
-                                "d2 -> pid / 6, num_pids=24, num_tiles=24")));
+  EXPECT_THAT(
+      GetSchedule(tiled_computation),
+      IsOkAndHolds(MatchSchedule("d0 -> (pid / 2) mod 3, d1 -> pid mod 2, "
+                                 "d2 -> pid / 6, num_pids=24, num_tiles=24")));
 }
 
 TEST_F(SchedulingTest, SingleOperandReduceScatterReplicaDimension) {
@@ -711,10 +711,10 @@ TEST_F(SchedulingTest, SingleOperandReduceScatterReplicaDimension) {
       ROOT fusion = f32[4,64] fusion(arg0), kind=kCustom, calls=f
     })",
                                     {1, 32}));
-  EXPECT_THAT(GetSchedule(tiled_computation),
-              IsOkAndHolds(
-                  MatchSchedule("d0 -> (pid mod 4) / 2, d1 -> pid mod 4 mod 2, "
-                                "d2 -> pid / 4, num_pids=8, num_tiles=8")));
+  EXPECT_THAT(
+      GetSchedule(tiled_computation),
+      IsOkAndHolds(MatchSchedule("d0 -> (pid / 2) mod 2, d1 -> pid mod 2, "
+                                 "d2 -> pid / 4, num_pids=8, num_tiles=8")));
 }
 
 // Output 1 (`f32[1,4]`, tile `[1, 1]`) has 2 tiles/peer along scatter dim 1;
