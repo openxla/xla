@@ -373,6 +373,31 @@ TEST(IntrinsicLibTest, AsinAndAcosVectorizations) {
                            "xla.acos.f32:xla.acos.v8f32:8:_ZGV_LLVM_N8v",
                            "xla.acos.f32:xla.acos.v16f32:16:_ZGV_LLVM_N16v"));
 }
+
+TEST(IntrinsicLibTest, PowVectorizations) {
+  if (!AreCppGenIntrinsicsAvailable()) {
+    GTEST_SKIP();
+  }
+  IntrinsicOptions options;
+  auto lib = IntrinsicFunctionLib(options);
+  std::vector<std::string> vec_descs_str;
+  for (const auto& vec_desc : lib.Vectorizations()) {
+    if (vec_desc.getScalarFnName().starts_with("xla.pow.")) {
+      vec_descs_str.push_back(ToString(vec_desc));
+    }
+  }
+
+  EXPECT_THAT(vec_descs_str,
+              UnorderedElementsAre(
+                  "xla.pow.f32.f32:xla.pow.v2f32.v2f32:2:_ZGV_LLVM_N2vv",
+                  "xla.pow.f32.f32:xla.pow.v4f32.v4f32:4:_ZGV_LLVM_N4vv",
+                  "xla.pow.f32.f32:xla.pow.v8f32.v8f32:8:_ZGV_LLVM_N8vv",
+                  "xla.pow.f32.f32:xla.pow.v16f32.v16f32:16:_ZGV_LLVM_N16vv",
+                  "xla.pow.f64.f64:xla.pow.v2f64.v2f64:2:_ZGV_LLVM_N2vv",
+                  "xla.pow.f64.f64:xla.pow.v4f64.v4f64:4:_ZGV_LLVM_N4vv",
+                  "xla.pow.f64.f64:xla.pow.v8f64.v8f64:8:_ZGV_LLVM_N8vv"));
+}
+
 TEST(IntrinsicLibTest, CppGenIntrinsicLibraryPreservesNoInline) {
   llvm::LLVMContext context;
   llvm::Module dst_module("dst_module", context);

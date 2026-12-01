@@ -629,3 +629,61 @@ module {
 // CHECK-NOT: math.exp2
 // CHECK: %[[CALL:.*]] = call @xla.exp2.v4f64(%arg0) : (vector<4xf64>) -> vector<4xf64>
 // CHECK: return %[[CALL]] : vector<4xf64>
+
+// -----
+
+module {
+  func.func @pow_f32(%lhs: f32, %rhs: f32) -> f32 {
+    %ret = math.powf %lhs, %rhs : f32
+    return %ret : f32
+  }
+}
+
+// CHECK-LABEL: @pow_f32
+// CHECK-NOT: math.powf
+// CHECK: %[[POW_CALL:.*]] = call @xla.pow.f32.f32(%arg0, %arg1) : (f32, f32) -> f32
+// CHECK: return %[[POW_CALL]] : f32
+
+// -----
+
+module {
+  func.func @pow_f64_vector(%lhs: vector<8xf64>, %rhs: vector<8xf64>) -> vector<8xf64> {
+    %ret = math.powf %lhs, %rhs : vector<8xf64>
+    return %ret : vector<8xf64>
+  }
+}
+
+// CHECK-LABEL: @pow_f64_vector
+// CHECK-NOT: math.powf
+// CHECK: %[[POW_CALL:.*]] = call @xla.pow.v8f64.v8f64(%arg0, %arg1) : (vector<8xf64>, vector<8xf64>) -> vector<8xf64>
+// CHECK: return %[[POW_CALL]] : vector<8xf64>
+
+// -----
+
+module {
+  func.func @pow_bf16_vector(%lhs: vector<4xbf16>, %rhs: vector<4xbf16>) -> vector<4xbf16> {
+    %ret = math.powf %lhs, %rhs : vector<4xbf16>
+    return %ret : vector<4xbf16>
+  }
+}
+
+// CHECK-LABEL: @pow_bf16_vector
+// CHECK-NOT: math.powf
+// CHECK: %[[EXT0:.*]] = arith.extf %arg0 : vector<4xbf16> to vector<4xf32>
+// CHECK: %[[EXT1:.*]] = arith.extf %arg1 : vector<4xbf16> to vector<4xf32>
+// CHECK: %[[POW_CALL:.*]] = call @xla.pow.v4f32.v4f32(%[[EXT0]], %[[EXT1]]) : (vector<4xf32>, vector<4xf32>) -> vector<4xf32>
+// CHECK: %[[TRUNC:.*]] = call @xla.fptrunc.v4f32.to.v4bf16(%[[POW_CALL]])
+// CHECK: return %[[TRUNC]] : vector<4xbf16>
+
+// -----
+
+module {
+  func.func @pow_f32_vector_32(%lhs: vector<32xf32>, %rhs: vector<32xf32>) -> vector<32xf32> {
+    %ret = math.powf %lhs, %rhs : vector<32xf32>
+    return %ret : vector<32xf32>
+  }
+}
+
+// CHECK-LABEL: @pow_f32_vector_32
+// CHECK-NOT: math.powf
+// CHECK-COUNT-2: call @xla.pow.v16f32.v16f32
