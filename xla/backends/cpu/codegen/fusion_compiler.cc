@@ -366,12 +366,17 @@ void AddVectorToLLVMPasses(mlir::OpPassManager& pm, bool fast_min_max,
 
   // Get rid of 0d vectors.
   pm.addPass(cpu::createVectorToScalarPass());
+  // Drop unit dimensions before unrolling so unrolling and transfer lowering
+  // operate on the active non-unit vector rank instead of the full tensor rank.
+  pm.addPass(cpu::createDropVectorUnitDimsPass());
+  pm.addPass(mlir::createCanonicalizerPass());
   // Get rid of multi-dimensional vectors.
   pm.addPass(cpu::createUnrollVectorsPass());
-  // Get rid of unit dimensions.
+  // Get rid of leading unit dimensions introduced by unrolling.
   pm.addPass(cpu::createDropVectorUnitDimsPass());
   pm.addNestedPass<mlir::func::FuncOp>(
       cpu::createInterchangeReductionLoopPass());
+  pm.addPass(cpu::createLowerMultiDimVectorTransfersPass());
   pm.addPass(mlir::createConvertVectorToSCFPass(
       mlir::VectorTransferToSCFOptions().enableFullUnroll(true)));
   pm.addPass(mlir::createCanonicalizerPass());

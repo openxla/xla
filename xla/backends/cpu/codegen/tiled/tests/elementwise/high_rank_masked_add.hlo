@@ -1,0 +1,31 @@
+// RUN: fusion_to_xtile %s | FileCheck %s
+// RUN: fusion_to_xtile %s | fusion_compiler_opt \
+// RUN:   --xtile-cpu-xtile-to-vector --xtile-cpu-vector-to-llvm \
+// RUN:   | FileCheck %s --check-prefix=CHECK-LLVM
+// RUN: test_correctness %s
+
+// Rank-14 masked elementwise add with explicit [2^9, 1^5] tiling, exercising
+// unit-dim elimination and rolled multi-dimensional masked transfer lowering.
+fusion {
+  p0 = f32[3,2,2,2,2,2,2,2,2,1,1,1,1,1] parameter(0)
+  p1 = f32[3,2,2,2,2,2,2,2,2,1,1,1,1,1] parameter(1)
+  ROOT add = f32[3,2,2,2,2,2,2,2,2,1,1,1,1,1] add(p0, p1)
+}
+
+ENTRY main {
+  p0 = f32[3,2,2,2,2,2,2,2,2,1,1,1,1,1] parameter(0)
+  p1 = f32[3,2,2,2,2,2,2,2,2,1,1,1,1,1] parameter(1)
+  ROOT fusion = f32[3,2,2,2,2,2,2,2,2,1,1,1,1,1] fusion(p0, p1), kind=kLoop,
+    calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["2","2","2","2","2","2","2","2","2","1","1","1","1","1"]}],
+          "num_ctas":"2"
+        }
+      }
+    }
+}
+
+// CHECK: xtile.entry_func @wrapped_fusion
+// CHECK-LLVM-LABEL: llvm.func internal @wrapped_fusion_impl

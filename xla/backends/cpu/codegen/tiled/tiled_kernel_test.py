@@ -816,6 +816,128 @@ class OpsWithUnsignedIntegersTest(parameterized.TestCase):
         lambda: np.full((150,), 1.5 + 2.5j, dtype=np.complex64),
     )
 
+  def test_high_rank_masked_add_with_trailing_unit_dims(self):
+    # Exercises both full-tile (pid=0) and rolled masked (pid=1) execution on a
+    # rank-14 tensor with 9 non-unit tile dimensions and 5 trailing unit dims.
+    shape = (3,) + (2,) * 8 + (1,) * 5
+    memref_dims = "x".join(str(d) for d in shape)
+    tile_dims = ([2] * 9) + ([1] * 5)
+    tile_str = ", ".join(str(d) for d in tile_dims)
+    tensor_dims = "x".join(str(d) for d in tile_dims)
+    strides_str = ", ".join(["1"] * len(shape))
+    offsets_str = ", ".join(["%o0"] + ["%c0"] * (len(shape) - 1))
+    ir = f"""
+      #map = #xla.indexing_map<"(pid) -> (pid * 2), domain: pid in [0, 1]">
+      module {{
+        xtile.entry_func @high_rank_masked_add(
+            %lhs: memref<{memref_dims}xf32>,
+            %rhs: memref<{memref_dims}xf32>,
+            %out: memref<{memref_dims}xf32>,
+            %pid: index {{xla.range = [0 : index, 1 : index]}}) {{
+          %c0 = arith.constant 0 : index
+          %o0 = xla.apply_indexing #map(%pid)
+          %a = xtile.extract %lhs[{offsets_str}] [{tile_str}] [{strides_str}]
+              : memref<{memref_dims}xf32> -> tensor<{tensor_dims}xf32>
+          %b = xtile.extract %rhs[{offsets_str}] [{tile_str}] [{strides_str}]
+              : memref<{memref_dims}xf32> -> tensor<{tensor_dims}xf32>
+          %sum = arith.addf %a, %b : tensor<{tensor_dims}xf32>
+          xtile.insert %sum into %out[{offsets_str}] [{tile_str}] [{strides_str}]
+              : tensor<{tensor_dims}xf32> -> memref<{memref_dims}xf32>
+          xtile.return
+        }}
+      }}
+    """
+    compare_kernel(
+        ir,
+        "high_rank_masked_add",
+        2,
+        [InputSpec(shape), InputSpec(shape)],
+        shape,
+        np.float32,
+        lambda a, b: a + b,
+    )
+
+  def test_high_rank_all_axes_masked_add(self):
+    # All 6 active axes have extent 3 tiled by 2 (64 tiles covering every
+    # combination of full and overhanging axes), plus 6 trailing unit axes.
+    shape = (3,) * 6 + (1,) * 6
+    memref_dims = "x".join(str(d) for d in shape)
+    tile_dims = ([2] * 6) + ([1] * 6)
+    tile_str = ", ".join(str(d) for d in tile_dims)
+    tensor_dims = "x".join(str(d) for d in tile_dims)
+    strides_str = ", ".join(["1"] * len(shape))
+    maps = "\n".join(
+        f'#map{i} = #xla.indexing_map<"(pid) -> (((pid floordiv {1 << (5 - i)})'
+        ' mod 2) * 2), domain: pid in [0, 63]">'
+        for i in range(6)
+    )
+    apply_ops = "\n          ".join(
+        f"%o{i} = xla.apply_indexing #map{i}(%pid)" for i in range(6)
+    )
+    offsets_str = ", ".join([f"%o{i}" for i in range(6)] + ["%c0"] * 6)
+    ir = f"""
+      {maps}
+      module {{
+        xtile.entry_func @high_rank_all_axes_masked(
+            %lhs: memref<{memref_dims}xf32>,
+            %rhs: memref<{memref_dims}xf32>,
+            %out: memref<{memref_dims}xf32>,
+            %pid: index {{xla.range = [0 : index, 63 : index]}}) {{
+          %c0 = arith.constant 0 : index
+          {apply_ops}
+          %a = xtile.extract %lhs[{offsets_str}] [{tile_str}] [{strides_str}]
+              : memref<{memref_dims}xf32> -> tensor<{tensor_dims}xf32>
+          %b = xtile.extract %rhs[{offsets_str}] [{tile_str}] [{strides_str}]
+              : memref<{memref_dims}xf32> -> tensor<{tensor_dims}xf32>
+          %sum = arith.addf %a, %b : tensor<{tensor_dims}xf32>
+          xtile.insert %sum into %out[{offsets_str}] [{tile_str}] [{strides_str}]
+              : tensor<{tensor_dims}xf32> -> memref<{memref_dims}xf32>
+          xtile.return
+        }}
+      }}
+    """
+    compare_kernel(
+        ir,
+        "high_rank_all_axes_masked",
+        64,
+        [InputSpec(shape), InputSpec(shape)],
+        shape,
+        np.float32,
+        lambda a, b: a + b,
+    )
+
+  def test_rank_reduced_non_minor_masked_extract_and_insert(self):
+    # Extracts and inserts column tiles [4, 1] reduced to tensor<4xf32> from a
+    # 5x4 buffer across both in-bounds (row=0) and overhanging (row=4) rows.
+    ir = """
+      #row_map = #xla.indexing_map<"(pid) -> ((pid floordiv 4) * 4), domain: pid in [0, 7]">
+      #col_map = #xla.indexing_map<"(pid) -> (pid mod 4), domain: pid in [0, 7]">
+      module {
+        xtile.entry_func @rank_reduced_col(
+            %in: memref<5x4xf32>,
+            %out: memref<5x4xf32>,
+            %pid: index {xla.range = [0 : index, 7 : index]}) {
+          %r = xla.apply_indexing #row_map(%pid)
+          %c = xla.apply_indexing #col_map(%pid)
+          %tile = xtile.extract %in[%r, %c] [4, 1] [1, 1]
+              : memref<5x4xf32> -> tensor<4xf32>
+          %doubled = arith.addf %tile, %tile : tensor<4xf32>
+          xtile.insert %doubled into %out[%r, %c] [4, 1] [1, 1]
+              : tensor<4xf32> -> memref<5x4xf32>
+          xtile.return
+        }
+      }
+    """
+    compare_kernel(
+        ir,
+        "rank_reduced_col",
+        8,
+        [InputSpec((5, 4))],
+        (5, 4),
+        np.float32,
+        lambda x: x + x,
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

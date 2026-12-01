@@ -32,6 +32,10 @@ namespace gpu {
 // in the Triton codebase.)
 inline constexpr int64_t kMaxTensorNumElements = 1048576;
 
+// Upper bound on dot contracting and free dimension tile sizes to comply with
+// hardware MMA layout constraints and avoid excessive register pressure.
+inline constexpr int64_t kMaxMMADimSize = 256;
+
 // Evaluates a subset of Triton hardware and emitter constraints on candidate
 // tile sizes without requiring construction of concrete tiled HLO instructions.
 // This allows us to prune invalid tiling candidates early, but doesn't replace

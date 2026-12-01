@@ -25,6 +25,7 @@ limitations under the License.
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Support/LLVM.h"
@@ -123,6 +124,27 @@ mlir::LogicalResult GetFusedAddUnit(mlir::Operation* op,
                     ? add_op->getOperand(1)
                     : add_op->getOperand(0);
   return mlir::success();
+}
+
+bool ShouldRollMultiDimTransfer(mlir::VectorType vec_type,
+                                int64_t max_unrolled_outer_slices,
+                                int64_t max_low_rank_unrolled_outer_slices) {
+  if (!vec_type || vec_type.getRank() < 2 || vec_type.isScalable()) {
+    return false;
+  }
+  int64_t limit = vec_type.getRank() >= 4 ? max_unrolled_outer_slices
+                                          : max_low_rank_unrolled_outer_slices;
+  int64_t outer_slices = 1;
+  for (int64_t d : vec_type.getShape().drop_back()) {
+    if (d <= 0) {
+      return false;
+    }
+    if (limit < 0 || d > limit / outer_slices) {
+      return true;
+    }
+    outer_slices *= d;
+  }
+  return outer_slices > limit;
 }
 
 }  // namespace xla::cpu

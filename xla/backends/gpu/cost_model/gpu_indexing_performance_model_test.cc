@@ -31,6 +31,7 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
@@ -63,6 +64,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/threadpool.h"
@@ -3350,6 +3352,397 @@ ENTRY main {
   for (const TiledRunTimeData& candidate : candidates) {
     EXPECT_LE(candidate.runtime_data.shared_memory_per_block_bytes, 4096);
   }
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       TryFindBestTiling_HighRankElementwiseIsCoalescedAndDeterministic) {
+  // Rank 24 f32[2,...,2] has 2^24 = 16,777,216 raw tiling candidates.
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+fused_computation {
+  p0 = f32[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2] parameter(0)
+  p1 = f32[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2] parameter(1)
+  ROOT out = f32[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2] add(p0, p1)
+}
+
+ENTRY main {
+  p0 = f32[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2] parameter(0)
+  p1 = f32[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2] parameter(1)
+  ROOT fusion = f32[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2]
+      fusion(p0, p1), kind=kCustom, calls=fused_computation
+}
+)hlo"));
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+
+  ASSERT_OK_AND_ASSIGN(
+      TopKTiledRunTimeDataOrError seq_result,
+      indexing_cost_model_
+          .TryFindTopKBestTilingsForFusionAsync(*fusion_adaptor, /*top_k=*/5)
+          .Await());
+  ASSERT_TRUE((std::holds_alternative<absl::InlinedVector<TiledRunTimeData, 4>>(
+      seq_result)));
+  const auto& seq_candidates =
+      std::get<absl::InlinedVector<TiledRunTimeData, 4>>(seq_result);
+  ASSERT_FALSE(seq_candidates.empty());
+
+  const std::vector<int64_t>& best_tiles =
+      seq_candidates.front().block_level_parameters.output_tile_sizes.front();
+  ASSERT_EQ(best_tiles.size(), 24);
+  // Full DRAM->L2 coalescing requires at least one full transaction of
+  // contiguous f32 elements across the minor-most dimensions.
+  const int64_t full_tx_f32_elems =
+      device_info_.dram_to_l2_transaction_size_bytes() / 4;
+  int64_t minor_contiguous = 1;
+  for (int i = 23; i >= 0 && best_tiles[i] == 2; --i) {
+    minor_contiguous *= 2;
+  }
+  EXPECT_GE(minor_contiguous, full_tx_f32_elems)
+      << absl::StrJoin(best_tiles, ",");
+
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test", 4);
+  ASSERT_OK_AND_ASSIGN(
+      TopKTiledRunTimeDataOrError par_result,
+      indexing_cost_model_
+          .TryFindTopKBestTilingsForFusionAsync(*fusion_adaptor, /*top_k=*/5,
+                                                thread_pool.AsExecutor())
+          .Await());
+  ASSERT_TRUE((std::holds_alternative<absl::InlinedVector<TiledRunTimeData, 4>>(
+      par_result)));
+  const auto& par_candidates =
+      std::get<absl::InlinedVector<TiledRunTimeData, 4>>(par_result);
+  ASSERT_EQ(par_candidates.size(), seq_candidates.size());
+  for (size_t i = 0; i < seq_candidates.size(); ++i) {
+    EXPECT_EQ(par_candidates[i].block_level_parameters.output_tile_sizes,
+              seq_candidates[i].block_level_parameters.output_tile_sizes);
+    EXPECT_EQ(par_candidates[i].runtime_data.exec_time,
+              seq_candidates[i].runtime_data.exec_time);
+  }
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       TryFindBestTiling_HighRankReverseTransposeCoalescesBothEnds) {
+  // Reversing all 24 dimensions of s8[2,...,2] requires tiling >= 6 minor-most
+  // dimensions of both the output and the operand (64B on RTX A6000, 128B with
+  // 128B transactions) to coalesce reads and writes simultaneously, exercising
+  // both coalescing-tier selection and two-sided monotone suffix generation.
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+fused_computation {
+  p0 = s8[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2] parameter(0)
+  ROOT t = s8[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2] transpose(p0),
+      dimensions={23,22,21,20,19,18,17,16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0}
+}
+
+ENTRY main {
+  p0 = s8[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2] parameter(0)
+  ROOT fusion = s8[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2]
+      fusion(p0), kind=kCustom, calls=fused_computation
+}
+)hlo"));
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+
+  ASSERT_OK_AND_ASSIGN(
+      TiledRunTimeDataOrError result,
+      indexing_cost_model_.TryFindBestTilingForFusionAsync(*fusion_adaptor)
+          .Await());
+  ASSERT_TRUE(std::holds_alternative<TiledRunTimeData>(result));
+  const std::vector<int64_t>& tiles =
+      std::get<TiledRunTimeData>(result)
+          .block_level_parameters.output_tile_sizes.front();
+  ASSERT_EQ(tiles.size(), 24);
+
+  const int64_t tx_s8_elems = device_info_.dram_to_l2_transaction_size_bytes();
+  int64_t operand_minor_contiguous = 1;
+  for (int i = 0; i < 24 && tiles[i] == 2; ++i) {
+    operand_minor_contiguous *= 2;
+  }
+  int64_t root_minor_contiguous = 1;
+  for (int i = 23; i >= 0 && tiles[i] == 2; --i) {
+    root_minor_contiguous *= 2;
+  }
+  EXPECT_GE(operand_minor_contiguous, tx_s8_elems) << absl::StrJoin(tiles, ",");
+  EXPECT_GE(root_minor_contiguous, tx_s8_elems) << absl::StrJoin(tiles, ",");
+  EXPECT_LE(Product(tiles), 26214);
+
+  // Also test a 128 B DRAM->L2 transaction size (MI300), which requires 7
+  // minor-most dimensions on each end (128 x 128 = 16,384 s8 elements).
+  se::DeviceDescription mi300_info = TestGpuDeviceInfo::AMDMI210DeviceInfo();
+  mi300_info.set_gpu_compute_capability(
+      se::GpuComputeCapability{se::RocmComputeCapability{"gfx942"}});
+  ASSERT_EQ(mi300_info.dram_to_l2_transaction_size_bytes(), 128);
+  HloFusionAnalysisCache mi300_cache(mi300_info);
+  GpuPerformanceModelWithIndexingAnalysis mi300_model(
+      &mi300_info, &mi300_cache, HloCostAnalysis::DefaultShapeSize,
+      &mlir_context_, /*enable_same_shape_multi_output_fusion=*/false,
+      &mlir_context_pool_);
+  ASSERT_OK_AND_ASSIGN(
+      TiledRunTimeDataOrError mi300_result,
+      mi300_model.TryFindBestTilingForFusionAsync(*fusion_adaptor).Await());
+  ASSERT_TRUE(std::holds_alternative<TiledRunTimeData>(mi300_result));
+  const std::vector<int64_t>& mi300_tiles =
+      std::get<TiledRunTimeData>(mi300_result)
+          .block_level_parameters.output_tile_sizes.front();
+  int64_t mi300_op_contig = 1;
+  for (int i = 0; i < 24 && mi300_tiles[i] == 2; ++i) {
+    mi300_op_contig *= 2;
+  }
+  int64_t mi300_root_contig = 1;
+  for (int i = 23; i >= 0 && mi300_tiles[i] == 2; --i) {
+    mi300_root_contig *= 2;
+  }
+  EXPECT_GE(mi300_op_contig, 128) << absl::StrJoin(mi300_tiles, ",");
+  EXPECT_GE(mi300_root_contig, 128) << absl::StrJoin(mi300_tiles, ",");
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       TryFindBestTiling_HighRankBroadcastCoalescesBothOperands) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+fused_computation {
+  p0 = f32[2,2,2,2,2,2,2,2,2,2] parameter(0)
+  p1 = f32[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2] parameter(1)
+  b0 = f32[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2] broadcast(p0),
+      dimensions={0,1,2,3,4,5,6,7,8,9}
+  ROOT out = f32[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2] add(b0, p1)
+}
+
+ENTRY main {
+  p0 = f32[2,2,2,2,2,2,2,2,2,2] parameter(0)
+  p1 = f32[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2] parameter(1)
+  ROOT fusion = f32[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2] fusion(p0, p1),
+      kind=kCustom, calls=fused_computation
+}
+)hlo"));
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+  ASSERT_OK_AND_ASSIGN(
+      TiledRunTimeDataOrError result,
+      indexing_cost_model_.TryFindBestTilingForFusionAsync(*fusion_adaptor)
+          .Await());
+  ASSERT_TRUE(std::holds_alternative<TiledRunTimeData>(result));
+  const std::vector<int64_t>& tiles =
+      std::get<TiledRunTimeData>(result)
+          .block_level_parameters.output_tile_sizes.front();
+  ASSERT_EQ(tiles.size(), 20);
+  const int64_t tx_f32_elems =
+      device_info_.dram_to_l2_transaction_size_bytes() / 4;
+  int64_t p0_contig = 1;
+  for (int i = 9; i >= 0 && tiles[i] == 2; --i) {
+    p0_contig *= 2;
+  }
+  int64_t root_contig = 1;
+  for (int i = 19; i >= 10 && tiles[i] == 2; --i) {
+    root_contig *= 2;
+  }
+  EXPECT_GE(p0_contig, tx_f32_elems) << absl::StrJoin(tiles, ",");
+  EXPECT_GE(root_contig, tx_f32_elems) << absl::StrJoin(tiles, ",");
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       TryFindBestTiling_HighRankLargeDimTransposes) {
+  // bf16[16^8] has 2^32 elements (requiring tile product >= 4 to satisfy grid X
+  // limits), 5^8 = 390,625 raw candidates, and needs 32 contiguous bf16
+  // elements (64 B = 16 * 2) at both ends for full DRAM->L2 coalescing.
+  ASSERT_OK_AND_ASSIGN(auto module_16, ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+fused_computation {
+  p0 = bf16[16,16,16,16,16,16,16,16] parameter(0)
+  ROOT t = bf16[16,16,16,16,16,16,16,16] transpose(p0),
+      dimensions={7,6,5,4,3,2,1,0}
+}
+
+ENTRY main {
+  p0 = bf16[16,16,16,16,16,16,16,16] parameter(0)
+  ROOT fusion = bf16[16,16,16,16,16,16,16,16] fusion(p0),
+      kind=kCustom, calls=fused_computation
+}
+)hlo"));
+  auto adaptor_16 = HloFusionAdaptor::ForInstruction(
+      module_16->entry_computation()->root_instruction());
+  ASSERT_OK_AND_ASSIGN(
+      TiledRunTimeDataOrError res_16,
+      indexing_cost_model_.TryFindBestTilingForFusionAsync(*adaptor_16)
+          .Await());
+  ASSERT_TRUE(std::holds_alternative<TiledRunTimeData>(res_16));
+  const std::vector<int64_t>& tiles_16 =
+      std::get<TiledRunTimeData>(res_16)
+          .block_level_parameters.output_tile_sizes.front();
+  ASSERT_EQ(tiles_16.size(), 8);
+  EXPECT_EQ(tiles_16[0], 16);
+  EXPECT_GE(tiles_16[1], 2);
+  EXPECT_GE(tiles_16[6], 2);
+  EXPECT_EQ(tiles_16[7], 16);
+
+  // f32[128^8] has 8^8 = 16,777,216 raw candidates and 2^56 elements, exceeding
+  // grid X limits for every valid Triton tile; search must finish quickly
+  // without materializing the Cartesian product.
+  ASSERT_OK_AND_ASSIGN(auto module_128, ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+fused_computation {
+  p0 = f32[128,128,128,128,128,128,128,128] parameter(0)
+  ROOT t = f32[128,128,128,128,128,128,128,128] transpose(p0),
+      dimensions={7,6,5,4,3,2,1,0}
+}
+
+ENTRY main {
+  p0 = f32[128,128,128,128,128,128,128,128] parameter(0)
+  ROOT fusion = f32[128,128,128,128,128,128,128,128] fusion(p0),
+      kind=kCustom, calls=fused_computation
+}
+)hlo"));
+  auto adaptor_128 = HloFusionAdaptor::ForInstruction(
+      module_128->entry_computation()->root_instruction());
+  ASSERT_OK_AND_ASSIGN(
+      TopKTiledRunTimeDataOrError res_128,
+      indexing_cost_model_
+          .TryFindTopKBestTilingsForFusionAsync(*adaptor_128, /*top_k=*/5)
+          .Await());
+  ASSERT_TRUE((std::holds_alternative<absl::InlinedVector<TiledRunTimeData, 4>>(
+      res_128)));
+  EXPECT_THAT((std::get<absl::InlinedVector<TiledRunTimeData, 4>>(res_128)),
+              IsEmpty());
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       TryFindBestTiling_HighRankConflictingReshapes) {
+  // Rank 20 [(2,3)^10] reshaped from [(3,2)^10] has 6^10 = 60,466,176 raw
+  // candidates, with only the unit tile satisfying all power-of-two reshape
+  // constraints.
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+fused_computation {
+  p0 = f32[2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3] parameter(0)
+  p1 = f32[3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2] parameter(1)
+  r1 = f32[6,6,6,6,6,6,6,6,6,6] reshape(p1)
+  r2 = f32[2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3] reshape(r1)
+  ROOT out = f32[2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3] add(p0, r2)
+}
+
+ENTRY main {
+  p0 = f32[2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3] parameter(0)
+  p1 = f32[3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2] parameter(1)
+  ROOT fusion = f32[2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3] fusion(p0, p1),
+      kind=kCustom, calls=fused_computation
+}
+)hlo"));
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+
+  ASSERT_OK_AND_ASSIGN(
+      TiledRunTimeDataOrError result,
+      indexing_cost_model_.TryFindBestTilingForFusionAsync(*fusion_adaptor)
+          .Await());
+  ASSERT_TRUE(std::holds_alternative<TiledRunTimeData>(result));
+  EXPECT_THAT(std::get<TiledRunTimeData>(result)
+                  .block_level_parameters.output_tile_sizes.front(),
+              Each(1));
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       TryFindBestTiling_HighRankStridedReductionWithReductionTiling) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+add {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT s = f32[] add(a, b)
+}
+
+fused_computation {
+  p0 = f32[128,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2] parameter(0)
+  c0 = f32[] constant(0)
+  ROOT r = f32[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2] reduce(p0, c0),
+      dimensions={0}, to_apply=add
+}
+
+ENTRY main {
+  p0 = f32[128,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2] parameter(0)
+  ROOT fusion = f32[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2] fusion(p0),
+      kind=kCustom, calls=fused_computation
+}
+)hlo"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_reduction_dimension_tiling(true);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+
+  ASSERT_OK_AND_ASSIGN(
+      TiledRunTimeDataOrError result,
+      indexing_cost_model_.TryFindBestTilingForFusionAsync(*fusion_adaptor)
+          .Await());
+  ASSERT_TRUE(std::holds_alternative<TiledRunTimeData>(result));
+  const std::vector<int64_t>& tiles =
+      std::get<TiledRunTimeData>(result)
+          .block_level_parameters.output_tile_sizes.front();
+  ASSERT_EQ(tiles.size(), 16);
+  const int64_t full_tx_f32_elems =
+      device_info_.dram_to_l2_transaction_size_bytes() / 4;
+  int64_t minor_contiguous = 1;
+  for (int i = 15; i >= 0 && tiles[i] == 2; --i) {
+    minor_contiguous *= 2;
+  }
+  EXPECT_GE(minor_contiguous, full_tx_f32_elems) << absl::StrJoin(tiles, ",");
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       TryFindBestTiling_HighRankManyDistinctTransposesStaysBounded) {
+  // 14 parameters each place a different dimension as their minor axis, pushing
+  // even tier-0 active dimensions past `kMaxPrunedTierCandidates`.
+  std::string params;
+  std::string entry_params;
+  std::string entry_args;
+  std::string body;
+  const std::string shape = "f32[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2]";
+  for (int k = 0; k < 14; ++k) {
+    absl::StrAppend(&params, "  p", k, " = ", shape, " parameter(", k, ")\n");
+    absl::StrAppend(&entry_params, "  p", k, " = ", shape, " parameter(", k,
+                    ")\n");
+    if (k > 0) {
+      absl::StrAppend(&entry_args, ", ");
+    }
+    absl::StrAppend(&entry_args, "p", k);
+    std::vector<int> perm(20);
+    for (int d = 0; d < 20; ++d) {
+      perm[d] = (d + k) % 20;
+    }
+    absl::StrAppend(&body, "  t", k, " = ", shape, " transpose(p", k,
+                    "), dimensions={", absl::StrJoin(perm, ","), "}\n");
+    if (k == 1) {
+      absl::StrAppend(&body, "  sum1 = ", shape, " add(t0, t1)\n");
+    } else if (k > 1) {
+      absl::StrAppend(&body, k == 13 ? "  ROOT sum" : "  sum", k, " = ", shape,
+                      " add(sum", k - 1, ", t", k, ")\n");
+    }
+  }
+  const std::string hlo = absl::StrCat(
+      "HloModule m\n\nfused_computation {\n", params, body,
+      "}\n\nENTRY main {\n", entry_params, "  ROOT fusion = ", shape,
+      " fusion(", entry_args, "), kind=kCustom, calls=fused_computation\n}\n");
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+
+  ASSERT_OK_AND_ASSIGN(
+      TiledRunTimeDataOrError result,
+      indexing_cost_model_.TryFindBestTilingForFusionAsync(*fusion_adaptor)
+          .Await());
+  ASSERT_TRUE(std::holds_alternative<TiledRunTimeData>(result));
+  const std::vector<int64_t>& tiles =
+      std::get<TiledRunTimeData>(result)
+          .block_level_parameters.output_tile_sizes.front();
+  ASSERT_EQ(tiles.size(), 20);
+  EXPECT_GT(Product(tiles), 1);
+  EXPECT_LE(Product(tiles), 26214);
 }
 
 }  // namespace
