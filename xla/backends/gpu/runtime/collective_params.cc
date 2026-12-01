@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/collective_params.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -126,8 +127,11 @@ CollectiveParams::CollectiveParams(
       p2p_max_nchannels(p2p_max_nchannels),
       local_device_count(local_device_count),
       collective_use_minimal_resource(collective_use_minimal_resource),
-      nccl_window_symmetric(nccl_window_symmetric),
-      device_placement(DevicePlacement::CreateIfAssigned(
-          device_assn, global_device_id, logical_id)) {}
+      nccl_window_symmetric(nccl_window_symmetric) {
+  if (device_assn != nullptr) {
+    device_placement = std::make_unique<DevicePlacement>(
+        *device_assn, global_device_id, logical_id);
+  }
+}
 
 }  // namespace xla::gpu

@@ -35,15 +35,6 @@ using absl::StrAppend;
 
 namespace xla {
 
-std::unique_ptr<DevicePlacement> DevicePlacement::CreateIfAssigned(
-    const DeviceAssignment* assignment, GlobalDeviceId device_id,
-    std::optional<LogicalDeviceId> logical_id) {
-  if (assignment == nullptr) {
-    return nullptr;
-  }
-  return std::make_unique<DevicePlacement>(*assignment, device_id, logical_id);
-}
-
 absl::StatusOr<DevicePlacement::Coordinates> DevicePlacement::GetCoordinates()
     const {
   absl::call_once(once_, [this] {

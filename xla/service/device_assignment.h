@@ -106,10 +106,6 @@ class DevicePlacement {
         device_id_(device_id),
         logical_id_(logical_id) {}
 
-  static std::unique_ptr<DevicePlacement> CreateIfAssigned(
-      const DeviceAssignment* assignment, GlobalDeviceId device_id,
-      std::optional<LogicalDeviceId> logical_id);
-
   // The first query uses the supplied logical ID or looks it up, then caches
   // the coordinates or the lookup error.
   absl::StatusOr<Coordinates> GetCoordinates() const;
