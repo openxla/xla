@@ -120,8 +120,8 @@ absl::Status HloModuleImporter::Import(const HloModule& hlo_module) {
             .status());
   }
 
-  ImportEntryComputationLayoutAndTiles(
-      hlo_module, module, flatten_computation_args_result_, builder_);
+  ABSL_RETURN_IF_ERROR(ImportEntryComputationLayoutAndTiles(
+      hlo_module, module, flatten_computation_args_result_, builder_));
   ABSL_RETURN_IF_ERROR(ImportLayoutModes(
       hlo_module, module, flatten_computation_args_result_, builder_));
 
