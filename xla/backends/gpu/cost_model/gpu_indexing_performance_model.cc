@@ -1316,25 +1316,13 @@ absl::StatusOr<std::optional<TiledRunTimeData>> EstimateTiledRunTimeDataImpl(
   return TiledRunTimeData{estimate_run_time_data, block_level_parameters};
 }
 
-// Returns the tile sizes to consider for the reduction dimension `dim`: its
-// full size (untiled), plus one smaller size if tiling is expected to pay off.
+// Returns the tile sizes to consider for the reduction dimension `dim`: the
+// largest size that is valid (its full size, i.e. untiled, unless the tiling
+// space limits it), plus one smaller size if tiling is expected to pay off.
 std::vector<int64_t> SelectReductionTileSizes(
     const TilingSpace::DimensionInfo& dim) {
   const Shape& operand_shape = dim.hlo->operand(0)->shape();
   const int64_t reduction_size = dim.dimension_size;
-  int64_t minor_parallel_elements = 1;
-  for (int64_t phys_dim : LayoutUtil::MinorToMajor(operand_shape)) {
-    if (phys_dim == dim.hlo->dimensions(0)) {
-      break;
-    }
-    minor_parallel_elements *= operand_shape.dimensions(phys_dim);
-  }
-  // Strided reductions can trade a smaller sequential reduction tile for a
-  // wider coalesced parallel tile; contiguous reductions remain untiled. The
-  // `> 64` and `>= 32` cut-offs are empirical heuristics.
-  if (reduction_size <= 64 || minor_parallel_elements < 32) {
-    return {reduction_size};
-  }
   // Tiled reduction loops accumulate across iterations in the output element
   // type, which below 32 bits is only exact for min/max. Other reducers produce
   // wrong results: e.g. a bf16 sum stops growing once the accumulator is much
@@ -1348,12 +1336,35 @@ std::vector<int64_t> SelectReductionTileSizes(
       return {reduction_size};
     }
   }
+  // If the tiling space limits the tile sizes to divisors of an alignment, the
+  // largest power of two among them takes the place of the untiled reduction.
+  const int64_t largest_size =
+      dim.tile_size_alignment.has_value()
+          ? int64_t{1} << absl::countr_zero(
+                static_cast<uint64_t>(*dim.tile_size_alignment))
+          : reduction_size;
+  int64_t minor_parallel_elements = 1;
+  for (int64_t phys_dim : LayoutUtil::MinorToMajor(operand_shape)) {
+    if (phys_dim == dim.hlo->dimensions(0)) {
+      break;
+    }
+    minor_parallel_elements *= operand_shape.dimensions(phys_dim);
+  }
+  // Strided reductions can trade a smaller sequential reduction tile for a
+  // wider coalesced parallel tile; contiguous reductions remain untiled. The
+  // `> 64` and `>= 32` cut-offs are empirical heuristics.
+  if (reduction_size <= 64 || minor_parallel_elements < 32) {
+    return {largest_size};
+  }
   // A loop of 16 to 31 iterations for any dimension size: the tile that has to
   // fit in registers is at least 16 times smaller than the untiled one, so the
   // parallel tile can be that much wider. 16 is an empirical heuristic.
   const int64_t tiled_size =
       absl::bit_floor(static_cast<uint64_t>(reduction_size / 16));
-  return {reduction_size, tiled_size};
+  if (tiled_size >= largest_size) {
+    return {largest_size};
+  }
+  return {largest_size, tiled_size};
 }
 
 // Whether the tiling search for `fusion_adaptor` should enumerate tile sizes

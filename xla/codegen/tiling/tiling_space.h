@@ -115,6 +115,9 @@ class TilingSpace {
     // dimension and how peers index into the root.
     std::optional<PeerDimInfo> peer_dim;
 
+    // If set, only tile sizes that divide this value are valid.
+    std::optional<int64_t> tile_size_alignment;
+
     std::string ToString() const;
   };
 
@@ -277,7 +280,8 @@ class TilingSpace {
 
   // Returns the list of valid tilings for the tiling space, using
   // `get_valid_tile_sizes_for_dim` to obtain the candidate tile sizes for each
-  // dimension.
+  // dimension. Candidates that do not divide the `tile_size_alignment` of
+  // their dimension are dropped.
   absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>> GetValidTilings(
       TileSizesForDimFn get_valid_tile_sizes_for_dim);
 
@@ -290,6 +294,7 @@ class TilingSpace {
       absl::Span<const HloInstructionAdaptor> roots);
   absl::Status InitializeDimensionsForSameShapeMultiOutputFusion(
       absl::Span<const HloInstructionAdaptor> roots);
+  void InitializeTileSizeAlignments(const HloFusionAdaptor& fusion);
 
   void ProcessDotLike(const HloInstruction& hlo);
   void ProcessReduce(const HloInstruction& hlo);
