@@ -2428,6 +2428,49 @@ lit_test_suite(
 )
 
 cc_library(
+    name = "layout_normalization",
+    srcs = ["layout_normalization.cc"],
+    hdrs = ["layout_normalization.h"],
+    deps = [
+        "//xla:literal",
+        "//xla:permutation_util",
+        "//xla:shape_util",
+        "//xla:status_macros",
+        "//xla:util",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:dfs_hlo_visitor_with_default",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass",
+        "//xla/service:hlo_creation_utils",
+        "//xla/service:shape_inference",
+        "//xla/service/gpu:cublas_cudnn",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@tsl//tsl/platform:protobuf",
+    ],
+)
+
+xla_cc_test(
+    name = "layout_normalization_test",
+    srcs = ["layout_normalization_test.cc"],
+    deps = [
+        ":layout_normalization",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/transforms/expanders:scatter_simplifier",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "move_copy_to_users",
     srcs = ["move_copy_to_users.cc"],
     hdrs = ["move_copy_to_users.h"],
@@ -3186,6 +3229,7 @@ xla_cc_test(
     srcs = ["softmax_rewriter_triton_test.cc"],
     deps = [
         ":softmax_rewriter_triton",
+        "//xla/backends/core:mlir_context_pool",
         "//xla/backends/gpu/codegen/emitters:mlir_kernel_emitter",
         "//xla/backends/gpu/codegen/triton:support",
         "//xla/backends/gpu/hlo/analysis:alias_info",
@@ -3199,7 +3243,6 @@ xla_cc_test(
         "//xla/service:pattern_matcher",
         "//xla/service/gpu:backend_configs_cc",
         "//xla/service/gpu:gpu_device_info_for_tests",
-        "//xla/service/gpu:mlir_context_pool",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/tsl/platform:env",
@@ -4334,6 +4377,7 @@ cc_library(
     deps = [
         "//xla:util",
         "//xla:xla_proto_cc",
+        "//xla/backends/core:mlir_context_pool",
         "//xla/backends/core/autotuner",
         "//xla/backends/core/autotuner:autotune_cache_store",
         "//xla/backends/core/autotuner:autotuner_cache_interface",
@@ -4361,7 +4405,6 @@ cc_library(
         "//xla/service/gpu:backend_configs_cc",
         "//xla/service/gpu:cublas_cudnn",
         "//xla/service/gpu:ir_emission_utils",
-        "//xla/service/gpu:mlir_context_pool",
         "//xla/stream_executor:device_address_allocator",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:platform_id",
@@ -4398,6 +4441,7 @@ xla_test(
         ":config_assigner_pass",
         "//xla:shape_util",
         "//xla:xla_proto_cc",
+        "//xla/backends/core:mlir_context_pool",
         "//xla/backends/core/autotuner:backends_proto_cc",
         "//xla/backends/core/autotuner:codegen_backend",
         "//xla/backends/core/autotuner:config_assigner",
@@ -4419,7 +4463,6 @@ xla_test(
         "//xla/service:platform_util",
         "//xla/service/gpu:backend_configs_cc",
         "//xla/service/gpu:ir_emission_utils",
-        "//xla/service/gpu:mlir_context_pool",
         "//xla/stream_executor:device_address_allocator",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:platform_manager",

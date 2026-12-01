@@ -316,78 +316,6 @@ cc_library(
     ],
 )
 
-cc_library(
-    name = "ptx_custom_kernel_emitter_cuda",
-    hdrs = ["custom_kernel_emitter.h"],
-    tags = [
-        "cuda-only",
-        "gpu",
-    ] + if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/thunk_emitter:ptx_custom_kernel_emitter_cuda",
-    ],
-)
-
-cc_library(
-    name = "ptx_custom_kernel_emitter_rocm",
-    hdrs = ["custom_kernel_emitter.h"],
-    tags = [
-        "gpu",
-        "rocm-only",
-    ] + if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/thunk_emitter:ptx_custom_kernel_emitter_rocm",
-    ],
-)
-
-cc_library(
-    name = "ptx_custom_kernel_emitter_sycl",
-    hdrs = ["custom_kernel_emitter.h"],
-    tags = [
-        "gpu",
-        "oneapi-only",
-    ] + if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/thunk_emitter:ptx_custom_kernel_emitter_sycl",
-    ],
-)
-
-cc_library(
-    name = "ptx_custom_kernel_emitter",
-    hdrs = ["custom_kernel_emitter.h"],
-    tags = ["gpu"] + if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/thunk_emitter:ptx_custom_kernel_emitter",
-    ],
-)
-
-cc_library(
-    name = "thunk_emitter",
-    hdrs = ["thunk_emitter.h"],
-    tags = ["gpu"] + if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/thunk_emitter",
-    ],
-)
-
-cc_library(
-    name = "kernel_call",
-    hdrs = ["kernel_call.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/thunk_emitter:kernel_call",
-    ],
-)
-
-cc_library(
-    name = "triton_call",
-    hdrs = ["triton_call.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/thunk_emitter:triton_call",
-    ],
-)
-
 bool_flag(
     name = "enable_xlir",
     build_setting_default = if_google(True, False),
@@ -507,16 +435,6 @@ xla_cc_test(
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest",
-    ],
-)
-
-cc_library(
-    name = "reduction_utils",
-    hdrs = ["reduction_utils.h"],
-    compatible_with = get_compatible_with_portable(),
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/hlo/analysis:reduction_utils",
     ],
 )
 
@@ -933,31 +851,6 @@ xla_test(
     ],
 )
 
-cc_library(
-    name = "nvptx_compiler",
-    tags = [
-        "cuda-only",
-        "gpu",
-        "manual",
-    ] + if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu:nvptx_compiler",
-    ],
-)
-
-cc_library(
-    name = "nvptx_compiler_impl",
-    hdrs = ["nvptx_compiler.h"],
-    tags = [
-        "cuda-only",
-        "gpu",
-        "manual",
-    ] + if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu:nvptx_compiler_impl",
-    ],
-)
-
 xla_test(
     name = "ptx_compilation_test",
     srcs = [
@@ -1211,49 +1104,6 @@ xla_cc_test(
     ],
 )
 
-cc_library(
-    name = "gpu_asm_opts_util",
-    srcs = ["gpu_asm_opts_util.cc"],
-    hdrs = ["gpu_asm_opts_util.h"],
-    compatible_with = get_compatible_with_portable(),
-    deps = [
-        "//xla:xla_proto_cc",
-        "//xla/stream_executor/gpu:gpu_asm_opts",
-    ],
-)
-
-xla_cc_test(
-    name = "gpu_asm_opts_util_test",
-    srcs = ["gpu_asm_opts_util_test.cc"],
-    deps = [
-        ":gpu_asm_opts_util",
-        "//xla:xla_proto_cc",
-        "//xla/tests:xla_internal_test_main",
-        "@com_google_googletest//:gtest",
-        "@tsl//tsl/platform:test",
-    ],
-)
-
-cc_library(
-    name = "hlo_fusion_analysis",
-    hdrs = ["hlo_fusion_analysis.h"],
-    compatible_with = get_compatible_with_portable(),
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
-    ],
-)
-
-cc_library(
-    name = "gpu_fusible",
-    hdrs = ["gpu_fusible.h"],
-    compatible_with = get_compatible_with_portable(),
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/hlo/analysis:gpu_fusible",
-    ],
-)
-
 xla_test(
     name = "float_support_test",
     srcs = ["float_support_test.cc"],
@@ -1273,18 +1123,6 @@ xla_test(
         "//xla/tests:xla_internal_test_main",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest",
-    ],
-)
-
-xla_test(
-    name = "conv_layout_normalization_test",
-    srcs = ["conv_layout_normalization_test.cc"],
-    backends = GPU_DEFAULT_BACKENDS,
-    deps = [
-        "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor/cuda:cuda_compute_capability",
-        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -1359,25 +1197,6 @@ xla_cc_test(
         "//xla/tests:xla_internal_test_main",
         "@com_google_absl//absl/log:check",
         "@com_google_googletest//:gtest",
-    ],
-)
-
-cc_library(
-    name = "conv_layout_normalization",
-    srcs = ["conv_layout_normalization.cc"],
-    hdrs = ["conv_layout_normalization.h"],
-    deps = [
-        ":cublas_cudnn",
-        "//xla:shape_util",
-        "//xla:status_macros",
-        "//xla:util",
-        "//xla:xla_data_proto_cc",
-        "//xla/hlo/ir:hlo",
-        "//xla/service:hlo_creation_utils",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@tsl//tsl/platform:protobuf",
-        "@tsl//tsl/platform:statusor",
     ],
 )
 
@@ -1502,15 +1321,6 @@ cc_library(
 )
 
 cc_library(
-    name = "execution_stream_assignment",
-    hdrs = ["execution_stream_assignment.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/thunk_emitter:execution_stream_assignment",
-    ],
-)
-
-cc_library(
     name = "ptx_compile_options_from_debug_options",
     srcs = ["ptx_compile_options_from_debug_options.cc"],
     hdrs = ["ptx_compile_options_from_debug_options.h"],
@@ -1557,40 +1367,5 @@ xla_cc_test(
         "//xla/hlo/transforms/simplifiers:hlo_dce",
         "//xla/service:hlo_module_config",
         "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_library(
-    name = "gpu_hlo_ordering",
-    hdrs = ["gpu_hlo_ordering.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/hlo/analysis:gpu_hlo_ordering",
-    ],
-)
-
-cc_library(
-    name = "mlir_context_pool",
-    srcs = ["mlir_context_pool.cc"],
-    hdrs = ["mlir_context_pool.h"],
-    deps = [
-        "//xla/runtime:object_pool",
-        "@com_google_absl//absl/base:nullability",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@llvm-project//mlir:IR",
-    ],
-)
-
-xla_cc_test(
-    name = "mlir_context_pool_test",
-    srcs = ["mlir_context_pool_test.cc"],
-    deps = [
-        ":mlir_context_pool",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_googletest//:gtest_main",
-        "@llvm-project//mlir:IR",
     ],
 )

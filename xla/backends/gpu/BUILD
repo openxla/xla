@@ -60,14 +60,6 @@ cc_library(
 )
 
 cc_library(
-    name = "ffi_collectives",
-    hdrs = ["ffi_collectives.h"],
-    tags = if_google(["avoid_dep"]),
-    visibility = ["//visibility:public"],
-    deps = ["//xla/backends/gpu/ffi:ffi_collectives"],
-)
-
-cc_library(
     name = "gpu_compiler",
     srcs = ["gpu_compiler.cc"],
     hdrs = ["gpu_compiler.h"],
@@ -80,6 +72,7 @@ cc_library(
         "//xla:util",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
+        "//xla/backends/core:mlir_context_pool",
         "//xla/backends/core/autotuner:backends_proto_cc",
         "//xla/backends/core/autotuner:codegen_backend",
         "//xla/backends/core/autotuner:in_memory_store",
@@ -129,6 +122,7 @@ cc_library(
         "//xla/backends/gpu/hlo/transforms:gpu_transpose_folding",
         "//xla/backends/gpu/hlo/transforms:group_collectives_by_key",
         "//xla/backends/gpu/hlo/transforms:layout_assignment",
+        "//xla/backends/gpu/hlo/transforms:layout_normalization",
         "//xla/backends/gpu/hlo/transforms:matmul_ptable_stats_collection",
         "//xla/backends/gpu/hlo/transforms:move_copy_to_users",
         "//xla/backends/gpu/hlo/transforms:pdl_launch_annotation",
@@ -282,7 +276,6 @@ cc_library(
         "//xla/hlo/transforms/simplifiers:hlo_dce",
         "//xla/hlo/transforms/simplifiers:hlo_rematerialization",
         "//xla/hlo/transforms/simplifiers:host_memory_transfer_asyncifier",
-        "//xla/hlo/transforms/simplifiers:layout_normalization",
         "//xla/hlo/transforms/simplifiers:optimize_input_output_buffer_alias",
         "//xla/hlo/transforms/simplifiers:reduce_window_resizer",
         "//xla/hlo/transforms/simplifiers:reduce_window_rewriter",
@@ -327,7 +320,6 @@ cc_library(
         "//xla/service/cpu:executable_proto_cc",
         "//xla/service/debug:unstable_reduction_detector",
         "//xla/service/gpu:backend_configs_cc",
-        "//xla/service/gpu:conv_layout_normalization",
         "//xla/service/gpu:cublas_cudnn",
         "//xla/service/gpu:cudnn_support_utils",
         "//xla/service/gpu:dense_data_intermediate",
@@ -341,7 +333,6 @@ cc_library(
         "//xla/service/gpu:kernel_reuse_cache",
         "//xla/service/gpu:kernel_reuse_cache_proto_cc",
         "//xla/service/gpu:metrics",
-        "//xla/service/gpu:mlir_context_pool",
         "//xla/service/gpu:stream_executor_util",
         "//xla/service/llvm_ir:error_handler",
         "//xla/service/llvm_ir:llvm_command_line_options",
