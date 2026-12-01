@@ -246,6 +246,8 @@ jobs:
       - name: Test XLA [single_gpu]
         if: ${{ needs.rocm-config.outputs.skip-xla != 'true' && steps.bazel_diff.outputs.should_skip != 'true' }}
         timeout-minutes: 45
+        env:
+          XLA_ROCM_TARGET_PATTERN_FILE: ${{ steps.target_pattern_file.outputs.file }}
         run: |
           build_tools/rocm/run_xla_ci_build.sh \
             --config=ci_single_gpu \
@@ -259,11 +261,13 @@ jobs:
             ${{ env.ROCM_COMMON_BAZEL_ARGS }} \
             --skip_incompatible_explicit_targets \
             --build_tests_only \
-            --target_pattern_file="${{ steps.target_pattern_file.outputs.file }}"
+            --target_pattern_file="$XLA_ROCM_TARGET_PATTERN_FILE"
 
       - name: Test XLA [rocm_cpu]
         if: ${{ needs.rocm-config.outputs.skip-xla != 'true' && steps.bazel_diff.outputs.should_skip != 'true' }}
         timeout-minutes: 30
+        env:
+          XLA_ROCM_TARGET_PATTERN_FILE: ${{ steps.target_pattern_file.outputs.file }}
         run: |
           build_tools/rocm/run_xla_ci_build.sh \
             --config=ci_rocm_cpu \
@@ -277,7 +281,7 @@ jobs:
             ${{ env.ROCM_COMMON_BAZEL_ARGS }} \
             --skip_incompatible_explicit_targets \
             --build_tests_only \
-            --target_pattern_file="${{ steps.target_pattern_file.outputs.file }}"
+            --target_pattern_file="$XLA_ROCM_TARGET_PATTERN_FILE"
 
       - name: Annotate XLA BEP Failures
         if: ${{ (failure() || cancelled()) && needs.rocm-config.outputs.skip-xla != 'true' && steps.bazel_diff.outputs.should_skip != 'true' }}

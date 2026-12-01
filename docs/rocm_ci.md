@@ -350,26 +350,10 @@ the affected test actions to re-run.
 
 ## Standalone helpers
 
-Three scripts in `build_tools/rocm/` are designed to be run by hand against a
-local AMD machine and follow the same conventions as CI:
-
--   **`run_xla.sh`** — single-GPU XLA test sweep. Detects GPU count via
-    `rocm-smi`, computes `N_TEST_JOBS = TF_GPU_COUNT * TF_TESTS_PER_GPU`, pulls
-    `gfx*` ID from `rocminfo` to set `TF_ROCM_AMDGPU_TARGETS`, and invokes
-    `bazel test --config=rocm_ci --config=xla_sgpu …` with a similar tag filter
-    recipe as CI (though they differ slightly in implementation details). Uses
-    `--run_under=//build_tools/ci:parallel_gpu_execute` (the CUDA-style
-    wrapper).
--   **`run_xla_multi_gpu.sh`** — multi-GPU XLA test sweep. Requires
-    `TF_GPU_COUNT ≥ 4`, otherwise it exits silently. Uses `--config=xla_mgpu`,
-    sets `NCCL_MAX_NCHANNELS=1`, and notably does *not* pass
-    `--run_under=//build_tools/ci:parallel_gpu_execute` — collective tests need
-    to see all the GPUs at once, so per-test GPU pinning would break them.
 -   **`run_xla_ci_build.sh`** — the in-tree legacy version of what the CI now
     fetches from `ROCm/xla`. Useful as documentation for how `--config=…`
-    arguments map to tag filters.
-
-These three exist for AMD developers reproducing CI behaviour locally.
+    arguments map to tag filters, and runnable by hand for AMD developers
+    reproducing CI behaviour locally.
 
 ## Compile-only ROCm CI
 
