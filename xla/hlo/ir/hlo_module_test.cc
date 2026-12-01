@@ -2705,5 +2705,285 @@ TEST(HloModuleTest, UpdateFromProtoPreservesAndClearsSchedule) {
   EXPECT_FALSE(module->has_schedule());
 }
 
+TEST(HloModuleTest, ReplaceComputationsSkipsReplacedParentsAndIsDeterministic) {
+  const Shape shape = ShapeUtil::MakeShape(F32, {});
+  constexpr int kNumOuterCallers = 24;
+
+  auto run_once = [&]() -> std::vector<std::string> {
+    auto module = std::make_unique<HloModule>("test_module", HloModuleConfig());
+
+    auto make_leaf = [&](absl::string_view name, HloOpcode op) {
+      HloComputation::Builder builder(name);
+      HloInstruction* p0 = builder.AddInstruction(
+          HloInstruction::CreateParameter(0, shape, "p0"));
+      builder.AddInstruction(HloInstruction::CreateUnary(shape, op, p0));
+      return module->AddEmbeddedComputation(builder.Build());
+    };
+
+    HloComputation* first_leaf = make_leaf("first_leaf", HloOpcode::kNegate);
+    HloComputation* shared_leaf = make_leaf("shared_leaf", HloOpcode::kAbs);
+
+    // Give `mid` enough predecessors (> delta_ in TopologicalSort) so that a
+    // transient AddEdge(mid, new_shared_leaf) would trigger SearchBackwards's
+    // delta_ limit and spuriously bump `new_shared_leaf` to level 1 (ahead of
+    // `new_first_leaf` in MakeComputationPostOrder()).
+    HloComputation* mid = nullptr;
+    {
+      HloComputation::Builder builder("mid");
+      HloInstruction* p0 = builder.AddInstruction(
+          HloInstruction::CreateParameter(0, shape, "p0"));
+      builder.AddInstruction(
+          HloInstruction::CreateCall(shape, {p0}, shared_leaf));
+      mid = module->AddEmbeddedComputation(builder.Build());
+    }
+
+    std::vector<HloComputation*> outer_comps;
+    outer_comps.reserve(kNumOuterCallers);
+    for (int i = 0; i < kNumOuterCallers; ++i) {
+      HloComputation::Builder builder(absl::StrCat("outer_", i));
+      HloInstruction* p0 = builder.AddInstruction(
+          HloInstruction::CreateParameter(0, shape, "p0"));
+      builder.AddInstruction(HloInstruction::CreateCall(shape, {p0}, mid));
+      outer_comps.push_back(module->AddEmbeddedComputation(builder.Build()));
+    }
+
+    HloComputation::Builder entry_builder("entry");
+    HloInstruction* p0 = entry_builder.AddInstruction(
+        HloInstruction::CreateParameter(0, shape, "p0"));
+    HloInstruction* acc = entry_builder.AddInstruction(
+        HloInstruction::CreateCall(shape, {p0}, first_leaf));
+    for (HloComputation* outer : outer_comps) {
+      HloInstruction* call = entry_builder.AddInstruction(
+          HloInstruction::CreateCall(shape, {p0}, outer));
+      acc = entry_builder.AddInstruction(
+          HloInstruction::CreateBinary(shape, HloOpcode::kAdd, acc, call));
+    }
+    module->AddEntryComputation(entry_builder.Build(acc));
+
+    // Rewrite every computation in post-order (mirroring whole-module rewriters
+    // such as XPrecisionRewriter) and pass all old -> new mappings to
+    // ReplaceComputations.
+    absl::flat_hash_map<HloComputation*, HloComputation*> replacements;
+    std::vector<HloComputation*> post_order =
+        module->MakeComputationPostOrder();
+    for (HloComputation* old_comp : post_order) {
+      HloComputation::Builder builder(absl::StrCat("new_", old_comp->name()));
+      HloInstruction* new_p0 = builder.AddInstruction(
+          HloInstruction::CreateParameter(0, shape, "p0"));
+      if (old_comp == first_leaf) {
+        builder.AddInstruction(
+            HloInstruction::CreateUnary(shape, HloOpcode::kNegate, new_p0));
+      } else if (old_comp == shared_leaf) {
+        builder.AddInstruction(
+            HloInstruction::CreateUnary(shape, HloOpcode::kAbs, new_p0));
+      } else if (old_comp == mid) {
+        builder.AddInstruction(HloInstruction::CreateCall(
+            shape, {new_p0}, replacements[shared_leaf]));
+      } else if (old_comp == module->entry_computation()) {
+        HloInstruction* new_acc =
+            builder.AddInstruction(HloInstruction::CreateCall(
+                shape, {new_p0}, replacements[first_leaf]));
+        for (HloComputation* outer : outer_comps) {
+          HloInstruction* call = builder.AddInstruction(
+              HloInstruction::CreateCall(shape, {new_p0}, replacements[outer]));
+          new_acc = builder.AddInstruction(HloInstruction::CreateBinary(
+              shape, HloOpcode::kAdd, new_acc, call));
+        }
+        replacements[old_comp] =
+            module->AddEmbeddedComputation(builder.Build(new_acc));
+        continue;
+      } else {
+        builder.AddInstruction(
+            HloInstruction::CreateCall(shape, {new_p0}, replacements[mid]));
+      }
+      replacements[old_comp] = module->AddEmbeddedComputation(builder.Build());
+    }
+
+    module->ReplaceComputations(replacements);
+    module->CleanupComputations();
+
+    EXPECT_EQ(module->computation_count(), kNumOuterCallers + 4);
+    EXPECT_EQ(module->entry_computation(), replacements[post_order.back()]);
+
+    std::vector<std::string> names;
+    for (HloComputation* comp : module->MakeComputationPostOrder()) {
+      names.push_back(std::string(comp->name()));
+    }
+    return names;
+  };
+
+  std::vector<std::string> baseline = run_once();
+  ASSERT_FALSE(baseline.empty());
+  // `new_first_leaf` must remain first in post-order without `new_shared_leaf`
+  // being bumped ahead of it by transient edges from replaced callers.
+  EXPECT_EQ(baseline.front(), "new_first_leaf");
+  for (int iter = 0; iter < 10; ++iter) {
+    EXPECT_EQ(run_once(), baseline);
+  }
+}
+
+TEST(HloModuleTest, ReplaceComputationsDeterministicForSurvivingCallers) {
+  const Shape shape = ShapeUtil::MakeShape(F32, {});
+  constexpr int kNumOuterCallers = 24;
+
+  auto run_once = [&](bool reverse_insert) -> std::vector<std::string> {
+    auto module = std::make_unique<HloModule>("test_module", HloModuleConfig());
+
+    auto make_leaf = [&](absl::string_view name, HloOpcode op) {
+      HloComputation::Builder builder(name);
+      HloInstruction* p0 = builder.AddInstruction(
+          HloInstruction::CreateParameter(0, shape, "p0"));
+      builder.AddInstruction(HloInstruction::CreateUnary(shape, op, p0));
+      return module->AddEmbeddedComputation(builder.Build());
+    };
+
+    HloComputation* old_a = make_leaf("old_a", HloOpcode::kNegate);
+    HloComputation* old_b = make_leaf("old_b", HloOpcode::kAbs);
+
+    // Give surviving `mid` > delta_ predecessors so replacing both `old_a` and
+    // `old_b` bumps both `new_a` and `new_b` to level 1; their relative order
+    // in MakeComputationPostOrder() then depends directly on the iteration
+    // order over `replacements`.
+    HloComputation* mid = nullptr;
+    {
+      HloComputation::Builder builder("mid");
+      HloInstruction* p0 = builder.AddInstruction(
+          HloInstruction::CreateParameter(0, shape, "p0"));
+      HloInstruction* ca = builder.AddInstruction(
+          HloInstruction::CreateCall(shape, {p0}, old_a));
+      HloInstruction* cb = builder.AddInstruction(
+          HloInstruction::CreateCall(shape, {p0}, old_b));
+      builder.AddInstruction(
+          HloInstruction::CreateBinary(shape, HloOpcode::kAdd, ca, cb));
+      mid = module->AddEmbeddedComputation(builder.Build());
+    }
+
+    std::vector<HloComputation*> outer_comps;
+    outer_comps.reserve(kNumOuterCallers);
+    for (int i = 0; i < kNumOuterCallers; ++i) {
+      HloComputation::Builder builder(absl::StrCat("outer_", i));
+      HloInstruction* p0 = builder.AddInstruction(
+          HloInstruction::CreateParameter(0, shape, "p0"));
+      builder.AddInstruction(HloInstruction::CreateCall(shape, {p0}, mid));
+      outer_comps.push_back(module->AddEmbeddedComputation(builder.Build()));
+    }
+
+    HloComputation::Builder entry_builder("entry");
+    HloInstruction* p0 = entry_builder.AddInstruction(
+        HloInstruction::CreateParameter(0, shape, "p0"));
+    HloInstruction* acc = p0;
+    for (HloComputation* outer : outer_comps) {
+      HloInstruction* call = entry_builder.AddInstruction(
+          HloInstruction::CreateCall(shape, {p0}, outer));
+      acc = entry_builder.AddInstruction(
+          HloInstruction::CreateBinary(shape, HloOpcode::kAdd, acc, call));
+    }
+    module->AddEntryComputation(entry_builder.Build(acc));
+
+    HloComputation* new_a = make_leaf("new_a", HloOpcode::kNegate);
+    HloComputation* new_b = make_leaf("new_b", HloOpcode::kAbs);
+
+    absl::flat_hash_map<HloComputation*, HloComputation*> replacements;
+    if (reverse_insert) {
+      replacements[old_b] = new_b;
+      replacements[old_a] = new_a;
+    } else {
+      replacements[old_a] = new_a;
+      replacements[old_b] = new_b;
+    }
+
+    module->ReplaceComputations(replacements);
+    module->CleanupComputations();
+
+    EXPECT_EQ(module->computation_count(), kNumOuterCallers + 4);
+    EXPECT_THAT(mid->MakeEmbeddedComputationsList(), ElementsAre(new_a, new_b));
+
+    std::vector<std::string> names;
+    for (HloComputation* comp : module->MakeComputationPostOrder()) {
+      names.push_back(std::string(comp->name()));
+    }
+    return names;
+  };
+
+  std::vector<std::string> baseline = run_once(/*reverse_insert=*/false);
+  ASSERT_GE(baseline.size(), 2);
+  // `old_a` has a lower unique_id than `old_b`, so `new_a` is always bumped to
+  // level 1 before `new_b` (giving `new_a` a higher index and placing it first
+  // in reverse topological order).
+  EXPECT_EQ(baseline[0], "new_a");
+  EXPECT_EQ(baseline[1], "new_b");
+  for (int iter = 0; iter < 10; ++iter) {
+    EXPECT_EQ(run_once(/*reverse_insert=*/iter % 2 == 1), baseline);
+  }
+}
+
+TEST(HloModuleTest, MakeComputationSortedPreservesPostOrderForEqualContent) {
+  const Shape shape = ShapeUtil::MakeShape(F32, {});
+  HloModuleConfig config;
+  config.set_content_aware_computation_sorting(true);
+  auto module = std::make_unique<HloModule>("test_module", config);
+
+  auto add_comp_with_insts = [&](absl::string_view name, int num_ops) {
+    HloComputation::Builder builder(name);
+    HloInstruction* cur =
+        builder.AddInstruction(HloInstruction::CreateParameter(0, shape, "p0"));
+    for (int i = 0; i < num_ops; ++i) {
+      cur = builder.AddInstruction(
+          HloInstruction::CreateUnary(shape, HloOpcode::kNegate, cur));
+    }
+    return module->AddEmbeddedComputation(builder.Build(cur));
+  };
+
+  // Interleave 24 identical-content computations (3 instructions each) with
+  // smaller (1 instruction) and larger (5 instructions) computations so that
+  // an unstable sort would permute equal-fingerprint entries during
+  // partitioning.
+  std::vector<HloComputation*> dup_comps;
+  std::vector<HloComputation*> all_callees;
+  for (int i = 0; i < 24; ++i) {
+    if (i % 3 == 0) {
+      all_callees.push_back(
+          add_comp_with_insts(absl::StrCat("small_", i), /*num_ops=*/0));
+    }
+    HloComputation* dup =
+        add_comp_with_insts(absl::StrCat("dup_", i), /*num_ops=*/2);
+    dup_comps.push_back(dup);
+    all_callees.push_back(dup);
+    if (i % 3 == 1) {
+      all_callees.push_back(
+          add_comp_with_insts(absl::StrCat("large_", i), /*num_ops=*/4));
+    }
+  }
+
+  HloComputation::Builder entry_builder("entry");
+  HloInstruction* p0 = entry_builder.AddInstruction(
+      HloInstruction::CreateParameter(0, shape, "p0"));
+  HloInstruction* acc = p0;
+  for (HloComputation* callee : all_callees) {
+    HloInstruction* call = entry_builder.AddInstruction(
+        HloInstruction::CreateCall(shape, {p0}, callee));
+    acc = entry_builder.AddInstruction(
+        HloInstruction::CreateBinary(shape, HloOpcode::kAdd, acc, call));
+  }
+  module->AddEntryComputation(entry_builder.Build(acc));
+
+  auto extract_dups = [](const std::vector<HloComputation*>& comps) {
+    std::vector<std::string> dups;
+    for (const HloComputation* comp : comps) {
+      if (absl::StartsWith(comp->name(), "dup_")) {
+        dups.push_back(std::string(comp->name()));
+      }
+    }
+    return dups;
+  };
+
+  std::vector<std::string> expected_dups =
+      extract_dups(module->MakeComputationPostOrder());
+  ASSERT_EQ(expected_dups.size(), dup_comps.size());
+  EXPECT_EQ(extract_dups(module->MakeComputationSorted()), expected_dups);
+  EXPECT_EQ(extract_dups(module->MakeNonfusionComputationsSorted()),
+            expected_dups);
+}
+
 }  // namespace
 }  // namespace xla
