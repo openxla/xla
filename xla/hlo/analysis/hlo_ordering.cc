@@ -21,6 +21,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/strings/str_cat.h"
@@ -518,15 +519,19 @@ std::string PredecessorHloOrdering::ToStringHelper(
     const std::string& name) const {
   std::vector<std::string> pieces;
   pieces.push_back(name);
-  for (auto* computation : module_->MakeNonfusionComputations()) {
+  for (const HloComputation* computation :
+       module_->MakeComputationPostOrder()) {
+    auto it = predecessors_.find(computation);
+    if (it == predecessors_.end()) {
+      continue;
+    }
     pieces.push_back(absl::StrFormat("computation %s:", computation->name()));
     const auto all = computation->MakeInstructionPostOrder();
     for (auto instruction : all) {
       pieces.push_back(
           absl::StrFormat("  %s predecessors:", instruction->name()));
       for (auto predecessor : all) {
-        if (predecessors_.at(computation)
-                ->IsReachable(predecessor, instruction)) {
+        if (it->second->IsReachable(predecessor, instruction)) {
           pieces.push_back(absl::StrFormat("    %s", predecessor->name()));
         }
       }
@@ -542,6 +547,15 @@ DependencyHloOrdering::DependencyHloOrdering(const HloModule* module)
   // exists a path in the HLO computation graph from 'a' to 'b'.
   for (auto* computation : module->MakeNonfusionComputations()) {
     predecessors_.emplace(computation, HloReachabilityMap::Build(computation));
+  }
+  // Fusion computations are opaque, except for those launching asynchronous
+  // computations: cross-computation queries resolve through call sites inside
+  // such a fusion, so it needs a reachability map too.
+  for (const HloComputation* computation : module->computations()) {
+    if (IsFusionLaunchingAsyncComputation(computation)) {
+      predecessors_.emplace(computation,
+                            HloReachabilityMap::Build(computation));
+    }
   }
 }
 
@@ -568,14 +582,27 @@ void SequentialHloOrdering::Initialize() {
       InsertOrDie(&order_position_, order[i], i);
     }
   }
+  for (const HloComputation* computation : module_->computations()) {
+    if (IsFusionLaunchingAsyncComputation(computation)) {
+      fusion_predecessors_.emplace(computation,
+                                   HloReachabilityMap::Build(computation));
+    }
+  }
 }
 
 bool SequentialHloOrdering::ExecutesBeforeInSameComputation(
     const HloInstruction* a, const HloInstruction* b) const {
   CHECK_EQ(a->parent(), b->parent());
-  // If either instruction is not in the order, then 'a' and 'b' are unordered.
+  // If either instruction is not in the order, then 'a' and 'b' are unordered,
+  // unless they are inside a fusion computation launching an asynchronous
+  // computation, in which case fall back to dependency reachability.
   if (!order_position_.contains(a) || !order_position_.contains(b)) {
-    return false;
+    auto it = fusion_predecessors_.find(a->parent());
+    if (it == fusion_predecessors_.end() || a == b ||
+        a->parent()->root_instruction() == a) {
+      return false;
+    }
+    return it->second->IsReachable(a, b);
   }
   if (a->parent()->root_instruction() == a) {
     // 'a' is the root instruction of the computation, which lives out. So
@@ -594,6 +621,37 @@ const HloInstructionSequence* SequentialHloOrdering::SequentialOrder(
 
 std::string SequentialHloOrdering::ToString() const {
   return absl::StrCat("SequentialHloOrdering\n", schedule_.ToString());
+}
+
+namespace {
+
+bool ComputationOrCalleeHasAsyncStart(
+    const HloComputation* computation,
+    absl::flat_hash_set<const HloComputation*>& visited) {
+  if (!visited.insert(computation).second) {
+    return false;
+  }
+  for (const HloInstruction* instruction : computation->instructions()) {
+    if (instruction->opcode() == HloOpcode::kAsyncStart) {
+      return true;
+    }
+    for (const HloComputation* callee : instruction->called_computations()) {
+      if (ComputationOrCalleeHasAsyncStart(callee, visited)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool IsFusionLaunchingAsyncComputation(const HloComputation* computation) {
+  if (!computation->IsFusionComputation()) {
+    return false;
+  }
+  absl::flat_hash_set<const HloComputation*> visited;
+  return ComputationOrCalleeHasAsyncStart(computation, visited);
 }
 
 }  // namespace xla
