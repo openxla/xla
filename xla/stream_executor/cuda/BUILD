@@ -3389,6 +3389,7 @@ xla_test(
     deps = [
         ":cuda_platform_id",
         ":multi_gpu_barrier_kernel_cuda",
+        "//xla/backends/gpu/collectives:cancellation_token",
         "//xla/backends/gpu/collectives:nccl_symmetric_memory",
         "//xla/core/collectives:symmetric_memory",
         "//xla/stream_executor:device_address",

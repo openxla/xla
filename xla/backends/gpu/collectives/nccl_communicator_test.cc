@@ -12,9 +12,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
+#include "xla/backends/gpu/collectives/nccl_communicator.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -26,6 +26,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/base/log_severity.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/functional/function_ref.h"
@@ -46,9 +48,11 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "third_party/nccl/nccl.h"
+#include "xla/backends/gpu/collectives/cancellation_token.h"
 #include "xla/backends/gpu/collectives/collectives_test_util.h"
 #include "xla/backends/gpu/collectives/gpu_collectives.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
+#include "xla/backends/gpu/collectives/nccl_symmetric_memory.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/core/collectives/registered_memory.h"
@@ -252,6 +256,98 @@ TEST(NcclCommunicatorTest, LargeBufferRegistration) {
   }
 }
 
+class NcclCommunicatorRegistrationTest : public ::testing::TestWithParam<bool> {
+};
+
+// Register memory on a single GPU and verify data through its NCCL mapping
+// with both blocking and nonblocking communicators.
+TEST_P(NcclCommunicatorRegistrationTest, CreateSymmetricMemorySingleGpu) {
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       se::PlatformManager::PlatformWithName("CUDA"));
+  if (platform->VisibleDeviceCount() < 1) {
+    GTEST_SKIP() << "Test requires at least 1 GPU";
+  }
+  ASSERT_OK_AND_ASSIGN(auto executors, CreateExecutors(platform, 1));
+  ASSERT_OK_AND_ASSIGN(
+      auto comms,
+      CreateCommunicators(executors, {kD0}, /*blocking=*/GetParam()));
+  if (!comms[0]->SupportsDeviceComm()) {
+    GTEST_SKIP() << "GPU communicator does not support symmetric memory";
+  }
+  ASSERT_OK_AND_ASSIGN(auto allocators, CreateMemoryAllocators(executors));
+  ASSERT_OK_AND_ASSIGN(auto allocs, Allocate(allocators, 1024));
+  constexpr uint32_t kPattern = 0x12345678;
+  auto allocation = allocs[0]->address();
+  ASSERT_OK_AND_ASSIGN(auto stream, executors[0]->CreateStream());
+  ASSERT_OK(stream->Memset32(&allocation, kPattern, allocation.size()));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  ASSERT_OK_AND_ASSIGN(auto memory,
+                       comms[0]->CreateSymmetricMemory(allocation));
+  EXPECT_NE(memory->PackKernelArg(), nullptr);
+  ASSERT_OK_AND_ASSIGN(auto address, memory->peer_addr(RankId(0)));
+  std::vector<uint32_t> actual(allocation.size() / sizeof(uint32_t));
+  ASSERT_OK(stream->Memcpy(actual.data(), address, allocation.size()));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  EXPECT_THAT(actual, Each(kPattern));
+  // Verify communicator health before and after deregistering the window.
+  EXPECT_OK(comms[0]->HealthCheck());
+  memory.reset();
+  EXPECT_OK(comms[0]->HealthCheck());
+}
+
+// Verify that the low-level registration rejects a pre-cancelled token
+// without changing the health of the live communicator in either mode.
+TEST_P(NcclCommunicatorRegistrationTest,
+       CreateSymmetricMemoryWithCancelledTokenFails) {
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       se::PlatformManager::PlatformWithName("CUDA"));
+  if (platform->VisibleDeviceCount() < 1) {
+    GTEST_SKIP() << "Test requires at least 1 GPU";
+  }
+  ASSERT_OK_AND_ASSIGN(auto executors, CreateExecutors(platform, 1));
+  ASSERT_OK_AND_ASSIGN(
+      auto comms,
+      CreateCommunicators(executors, {kD0}, /*blocking=*/GetParam()));
+  ASSERT_OK_AND_ASSIGN(auto allocators, CreateMemoryAllocators(executors));
+  ASSERT_OK_AND_ASSIGN(auto allocs, Allocate(allocators, 1024));
+  auto* comm = dynamic_cast<NcclCommunicator*>(comms[0].get());
+  ASSERT_NE(comm, nullptr);
+  CancellationToken cancel;
+  cancel.Cancel();
+  EXPECT_THAT(
+      NcclSymmetricMemory::Create(comm->comm_state(), allocs[0]->address(),
+                                  /*executor=*/nullptr, executors[0], cancel),
+      StatusIs(absl::StatusCode::kCancelled,
+               HasSubstr("NCCL window registration cancelled")));
+  // Pre-cancellation returns before calling NCCL, leaving the communicator
+  // healthy.
+  EXPECT_OK(comms[0]->HealthCheck());
+}
+
+// Verify that registration fails on already-aborted communicators in both
+// blocking and nonblocking modes.
+TEST_P(NcclCommunicatorRegistrationTest,
+       CreateSymmetricMemoryOnAbortedCommunicatorFails) {
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       se::PlatformManager::PlatformWithName("CUDA"));
+  if (platform->VisibleDeviceCount() < 2) {
+    GTEST_SKIP() << "Test requires at least 2 GPUs";
+  }
+  ASSERT_OK_AND_ASSIGN(auto executors, CreateExecutors(platform, 2));
+  ASSERT_OK_AND_ASSIGN(auto comms,
+                       CreateCommunicators(executors, {kD0, kD1},
+                                           /*blocking=*/GetParam()));
+  ASSERT_OK_AND_ASSIGN(auto allocators, CreateMemoryAllocators(executors));
+  ASSERT_OK_AND_ASSIGN(auto allocs, Allocate(allocators, 1024));
+  ASSERT_OK(comms[0]->Abort());
+  ASSERT_OK(comms[1]->Abort());
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_THAT(comms[i]->CreateSymmetricMemory(allocs[i]->address()),
+                StatusIs(absl::StatusCode::kFailedPrecondition,
+                         HasSubstr("NcclCommunicator aborted")));
+  }
+}
+
 // Test checks that there are no deadlocks when NCCL API is used concurrently
 // from multiple threads.
 // Test launches two parallel threads which should use the same NCCL
@@ -259,7 +355,7 @@ TEST(NcclCommunicatorTest, LargeBufferRegistration) {
 // registration and the second thread should perform AllReduce.
 // Memory registration operations should wait for the AllReduce to complete
 // using a barrier.
-TEST(NcclCommunicatorTest, AsyncApiCalls) {
+TEST_P(NcclCommunicatorRegistrationTest, AsyncApiCalls) {
   ASSERT_OK_AND_ASSIGN(se::Platform * platform,
                        se::PlatformManager::PlatformWithName("CUDA"));
 
@@ -278,8 +374,13 @@ TEST(NcclCommunicatorTest, AsyncApiCalls) {
     GTEST_SKIP() << "Test requires at least Hopper architecture";
   }
 
-  ASSERT_OK_AND_ASSIGN(auto comms, CreateCommunicators(executors, {kD0, kD1},
-                                                       /*blocking=*/true));
+  ASSERT_OK_AND_ASSIGN(auto comms,
+                       CreateCommunicators(executors, {kD0, kD1},
+                                           /*blocking=*/GetParam()));
+
+  if (!comms[0]->SupportsDeviceComm() || !comms[1]->SupportsDeviceComm()) {
+    GTEST_SKIP() << "GPU communicators do not support symmetric memory";
+  }
 
   ASSERT_OK_AND_ASSIGN(auto allocators, CreateMemoryAllocators(executors));
   ASSERT_OK_AND_ASSIGN(auto sym_allocs, Allocate(allocators, 1024));
@@ -305,18 +406,38 @@ TEST(NcclCommunicatorTest, AsyncApiCalls) {
 
   // Register memory, synchronize with barrier, unregister memory
   // asynchronously.
+  std::atomic<bool> failed{false};
+  auto abort_on_error = [&](const absl::Status& status) {
+    if (!status.ok() && !failed.exchange(true)) {
+      for (auto& comm : comms) {
+        EXPECT_OK(comm->Abort());
+      }
+    }
+  };
+
   std::function<absl::Status(int)> memory_registration_fn =
       [&](int rank) -> absl::Status {
+    absl::Status status;
     for (int i = 0; i < kNumIterations; ++i) {
       if (i > 0) {
         all_reduce_barriers[i - 1]->Block();
       }
-      ABSL_ASSIGN_OR_RETURN(auto sym_mem, comms[rank]->CreateSymmetricMemory(
-                                              sym_allocs[rank]->address()));
+      std::unique_ptr<SymmetricMemory> sym_mem;
+      if (!failed.load()) {
+        auto memory =
+            comms[rank]->CreateSymmetricMemory(sym_allocs[rank]->address());
+        if (memory.ok()) {
+          sym_mem = std::move(*memory);
+        } else {
+          status = memory.status();
+          abort_on_error(status);
+        }
+      }
+      // After an error, skip NCCL calls but still release every barrier peer.
       registration_barriers[i]->Block();
     }
     all_reduce_barriers[kNumIterations - 1]->Block();
-    return absl::OkStatus();
+    return status;
   };
 
   // Perform AllReduce.
@@ -324,16 +445,20 @@ TEST(NcclCommunicatorTest, AsyncApiCalls) {
       [&](int rank) -> absl::Status {
     se::Stream* stream = rank == 0 ? stream0.get() : stream1.get();
     GpuCollectives::Executor gpu_exec(stream);
+    absl::Status status;
     for (int i = 0; i < kNumIterations; ++i) {
       registration_barriers[i]->Block();
-      ABSL_RETURN_IF_ERROR(comms[rank]
-                               ->AllReduce(send_allocs[rank]->address(),
-                                           recv_allocs[rank]->address(), F32,
-                                           256, ReductionKind::SUM, gpu_exec)
-                               .Await());
+      if (!failed.load()) {
+        status = comms[rank]
+                     ->AllReduce(send_allocs[rank]->address(),
+                                 recv_allocs[rank]->address(), F32, 256,
+                                 ReductionKind::SUM, gpu_exec)
+                     .Await();
+        abort_on_error(status);
+      }
       all_reduce_barriers[i]->Block();
     }
-    return absl::OkStatus();
+    return status;
   };
 
   tsl::Executor& exec = *pool.AsExecutor();
@@ -350,6 +475,11 @@ TEST(NcclCommunicatorTest, AsyncApiCalls) {
     EXPECT_OK(f.Await());
   }
 }
+
+// Run every TEST_P in this suite with blocking=false and blocking=true.
+// Each test accesses its blocking mode through GetParam().
+INSTANTIATE_TEST_SUITE_P(BlockingAndNonblocking,
+                         NcclCommunicatorRegistrationTest, ::testing::Bool());
 
 TEST(NcclCommunicatorTest, CliqueSemaphore) {
   ASSERT_OK_AND_ASSIGN(se::Platform * platform,

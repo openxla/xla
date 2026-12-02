@@ -98,10 +98,12 @@ class NcclCommunicator : public GpuCommunicator {
   // If is_async is true, all collective methods (e.g., AllReduce) are performed
   // asynchronously on a separate thread. Otherwise, they are performed
   // synchronously on the calling thread.
+  // If blocking is false, make_comm creates a nonblocking NCCL
+  // communicator; otherwise, it creates a blocking communicator.
   static absl::StatusOr<std::unique_ptr<NcclCommunicator>> Create(
       se::StreamExecutor* stream_executor,
       absl::AnyInvocable<absl::StatusOr<ncclComm_t>()> make_comm,
-      std::shared_ptr<CancellationToken> cancel, bool is_async = false,
+      std::shared_ptr<CancellationToken> cancel, bool is_async, bool blocking,
       tsl::Env& env = *tsl::Env::Default());
 
   ~NcclCommunicator() override;

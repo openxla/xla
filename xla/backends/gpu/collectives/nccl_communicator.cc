@@ -369,8 +369,18 @@ NcclCommunicator::CreateSymmetricMemory(se::DeviceAddressBase addr,
           return FailedPrecondition("NcclCommunicator aborted");
         }
 
-        return NcclSymmetricMemory::Create(comm_, addr, executor_,
-                                           stream_executor_, symmetric_window);
+        auto memory = NcclSymmetricMemory::Create(comm_, addr, executor_,
+                                                  stream_executor_, *cancel_,
+                                                  symmetric_window);
+        if (!memory.ok()) {
+          absl::MutexLock lock(comm_->mutex);
+          if (comm_->comm == nullptr) {
+            // Registration aborted an uncertain operation. Prevent queued
+            // operations from using the aborted communicator.
+            cancel_->Cancel();
+          }
+        }
+        return memory;
       });
 }
 
@@ -440,7 +450,8 @@ void NcclCommunicator::ClearCachedSymmetricMemories() {
 absl::StatusOr<std::unique_ptr<NcclCommunicator>> NcclCommunicator::Create(
     se::StreamExecutor* stream_executor,
     absl::AnyInvocable<absl::StatusOr<ncclComm_t>()> make_comm,
-    std::shared_ptr<CancellationToken> cancel, bool is_async, tsl::Env& env) {
+    std::shared_ptr<CancellationToken> cancel, bool is_async, bool blocking,
+    tsl::Env& env) {
   if (cancel == nullptr) {
     cancel = std::make_shared<CancellationToken>();
   }
@@ -462,7 +473,7 @@ absl::StatusOr<std::unique_ptr<NcclCommunicator>> NcclCommunicator::Create(
     // If this NcclCommunicator is synchronous, construct ncclComm_t in the
     // calling thread.
     ABSL_ASSIGN_OR_RETURN(ncclComm_t comm, f());
-    auto comm_state = std::make_shared<NcclCommState>(comm);
+    auto comm_state = std::make_shared<NcclCommState>(comm, blocking);
     return absl::WrapUnique(new NcclCommunicator(stream_executor, comm_state,
                                                  nullptr, std::move(cancel)));
   }
@@ -473,7 +484,7 @@ absl::StatusOr<std::unique_ptr<NcclCommunicator>> NcclCommunicator::Create(
   auto executor = std::make_unique<SingleThreadedExecutor>(env);
   ABSL_ASSIGN_OR_RETURN(ncclComm_t comm,
                         MakeFutureOn<ncclComm_t>(*executor, f).Await());
-  auto comm_state = std::make_shared<NcclCommState>(comm);
+  auto comm_state = std::make_shared<NcclCommState>(comm, blocking);
   return absl::WrapUnique(new NcclCommunicator(
       stream_executor, comm_state, std::move(executor), std::move(cancel)));
 }
@@ -596,6 +607,9 @@ absl::Status NcclCommunicator::Abort() {
     absl::MutexLock lock(comm_->mutex);
     ncclComm_t comm = std::exchange(comm_->comm, nullptr);
     comm_->num_symmetric_windows = 0;
+    if (comm == nullptr) {
+      return absl::OkStatus();
+    }
     return XLA_NCCL_STATUS(ncclCommAbort(comm));
   });
 

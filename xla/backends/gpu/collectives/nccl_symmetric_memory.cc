@@ -82,15 +82,19 @@ NcclSymmetricMemory::Create(std::shared_ptr<NcclCommState> comm_state,
                             stream_executor::DeviceAddressBase addr,
                             const std::shared_ptr<tsl::Executor> executor,
                             stream_executor::StreamExecutor* stream_executor,
+                            const CancellationToken& cancel,
                             bool symmetric_window) {
   if (comm_state == nullptr) {
     return absl::InvalidArgumentError("NCCL comm_state is null.");
   }
 
   ncclWindow_t win = nullptr;
-  ncclResult_t nccl_status;
+  absl::Status status;
   {
     absl::MutexLock lock(comm_state->mutex);
+    if (cancel.IsCancelled()) {
+      return absl::CancelledError("NCCL window registration cancelled");
+    }
     ncclComm_t comm = comm_state->comm;
     if (comm == nullptr) {
       return absl::InvalidArgumentError("NCCL comm is null.");
@@ -110,16 +114,46 @@ NcclSymmetricMemory::Create(std::shared_ptr<NcclCommState> comm_state,
         "Create NCCL symmetric memory on comm=%p from: ptr=%p; size=%ld; "
         "win_flags=%d",
         comm, addr.opaque(), addr.size(), win_flags);
-    nccl_status = ncclCommWindowRegister(comm, addr.opaque(), addr.size(), &win,
-                                         win_flags);
-    if (nccl_status == ncclSuccess && win != nullptr && symmetric_window) {
+    if (comm_state->blocking) {
+      status = XLA_NCCL_STATUS(ncclCommWindowRegister(
+          comm, addr.opaque(), addr.size(), &win, win_flags));
+    } else {
+      // Nonblocking registration can publish the window after returning.
+      // Keep the output valid if cancellation interrupts the completion wait.
+      auto window = std::make_unique<ncclWindow_t>(nullptr);
+      status = XLA_NCCL_STATUS(ncclCommWindowRegister(
+          comm, addr.opaque(), addr.size(), window.get(), win_flags));
+      if (status.ok()) {
+        // Abort cancels this wait before acquiring the communicator mutex.
+        status = PollUntilDone(comm, cancel);
+      }
+      if (!status.ok()) {
+        // On error, completion is uncertain and NCCL may still write here,
+        // even if subsequent communicator teardown fails.
+        LOG(WARNING) << "Leaking NCCL window output storage after failed "
+                        "registration: "
+                     << status;
+        (void)window.release();
+        // Clear the shared handle to prevent reuse, and abort using the old
+        // handle while holding the mutex.
+        // Log any abort failure, but return the original registration error.
+        comm_state->num_symmetric_windows = 0;
+        XLA_NCCL_LOG_IF_ERROR(
+            ncclCommAbort(std::exchange(comm_state->comm, nullptr)));
+      } else {
+        win = *window;
+      }
+    }
+    if (status.ok() && win != nullptr && symmetric_window) {
       ++comm_state->num_symmetric_windows;
     }
   }
 
-  if (nccl_status != ncclSuccess) {
-    LogInterconnectStatus(stream_executor);
-    return XLA_NCCL_STATUS(nccl_status);
+  if (!status.ok()) {
+    if (!absl::IsCancelled(status)) {
+      LogInterconnectStatus(stream_executor);
+    }
+    return status;
   }
 
   if (win == nullptr) {

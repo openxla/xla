@@ -530,10 +530,13 @@ xla_test(
         "multi_gpu",
     ],
     deps = [
+        ":cancellation_token",
         ":collectives_test_util",
         ":gpu_collectives",
         ":gpu_communicator",
+        ":nccl_communicator",
         ":nccl_or_rccl_collectives",  # buildcleaner: keep
+        ":nccl_symmetric_memory",
         "//xla:debug_options_flags",
         "//xla:future",
         "//xla:xla_data_proto_cc",
@@ -897,6 +900,7 @@ cc_library(
         "//xla/stream_executor/cuda:__subpackages__",
     ],
     deps = [
+        ":cancellation_token",
         ":nccl_errors",
         ":nccl_types",
         "//xla:future",

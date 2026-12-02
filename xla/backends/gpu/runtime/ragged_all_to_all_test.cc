@@ -15,9 +15,6 @@ limitations under the License.
 
 #include "xla/backends/gpu/runtime/ragged_all_to_all.h"
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -25,12 +22,15 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "third_party/nccl/nccl.h"
+#include "xla/backends/gpu/collectives/cancellation_token.h"
 #include "xla/backends/gpu/collectives/nccl_symmetric_memory.h"
 #include "xla/backends/gpu/collectives/nccl_types.h"
 #include "xla/core/collectives/symmetric_memory.h"
@@ -146,9 +146,10 @@ CreateSymmetricMemory(
   for (int i = 0; i < num_devices; ++i) {
     symmetric_memory_futures[i] = tsl::MakeFutureOn(*exec, [&, exec, i]() {
       std::shared_ptr<NcclCommState> comm_state =
-          std::make_shared<NcclCommState>(comms[i]);
+          std::make_shared<NcclCommState>(comms[i], /*blocking=*/true);
       return NcclSymmetricMemory::Create(comm_state, buffers[i]->address(),
-                                         exec, executors[i]);
+                                         exec, executors[i],
+                                         CancellationToken());
     });
   }
 

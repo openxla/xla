@@ -29,13 +29,17 @@ limitations under the License.
 namespace xla::gpu {
 
 struct NcclCommState {
-  explicit NcclCommState(ncclComm_t comm) : comm(comm) {}
+  explicit NcclCommState(ncclComm_t comm, bool blocking)
+      : comm(comm), blocking(blocking) {}
 
   bool has_symmetric_window() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
     return num_symmetric_windows > 0;
   }
 
   ncclComm_t comm ABSL_GUARDED_BY(mutex);
+
+  // The blocking mode used when creating this NCCL communicator.
+  const bool blocking;
 
   // Number of active NCCL_WIN_COLL_SYMMETRIC windows registered on `comm`.
   // Neither symmetric kernels (`symk`) nor Copy Engine collectives can activate

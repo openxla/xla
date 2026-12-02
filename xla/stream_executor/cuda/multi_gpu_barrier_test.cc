@@ -13,9 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -23,9 +20,12 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "xla/backends/gpu/collectives/cancellation_token.h"
 #include "xla/backends/gpu/collectives/nccl_symmetric_memory.h"
 #include "xla/core/collectives/symmetric_memory.h"
 #include "xla/stream_executor/cuda/cuda_platform_id.h"
@@ -129,9 +129,11 @@ CreateSymmetricMemory(
   for (int i = 0; i < num_devices; ++i) {
     symmetric_memory_futures[i] = tsl::MakeFutureOn(*exec, [&, exec, i]() {
       std::shared_ptr<xla::gpu::NcclCommState> comm_state =
-          std::make_shared<xla::gpu::NcclCommState>(comms[i]);
+          std::make_shared<xla::gpu::NcclCommState>(comms[i],
+                                                    /*blocking=*/true);
       return xla::gpu::NcclSymmetricMemory::Create(
-          comm_state, buffers[i]->address(), exec, executors[i]);
+          comm_state, buffers[i]->address(), exec, executors[i],
+          xla::gpu::CancellationToken());
     });
   }
 

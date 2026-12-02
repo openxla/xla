@@ -21,6 +21,7 @@ limitations under the License.
 
 #include "absl/status/statusor.h"
 #include "third_party/nccl/nccl.h"
+#include "xla/backends/gpu/collectives/cancellation_token.h"
 #include "xla/backends/gpu/collectives/nccl_types.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/symmetric_memory.h"
@@ -36,12 +37,15 @@ class NcclSymmetricMemory final : public SymmetricMemory {
  public:
   ~NcclSymmetricMemory() final;
 
+  // An uncertain nonblocking registration failure aborts the communicator.
+  // If registration is already cancelled, return before calling NCCL and
+  // leave the communicator unchanged.
   static absl::StatusOr<std::unique_ptr<NcclSymmetricMemory>> Create(
       std::shared_ptr<NcclCommState> comm_state,
       stream_executor::DeviceAddressBase addr,
       std::shared_ptr<tsl::Executor> executor,
       stream_executor::StreamExecutor* stream_executor,
-      bool symmetric_window = false);
+      const CancellationToken& cancel, bool symmetric_window = false);
 
   stream_executor::DeviceAddressBase addr() const final;
   absl::StatusOr<stream_executor::DeviceAddressBase> multimem_addr()
