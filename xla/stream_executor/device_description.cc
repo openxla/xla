@@ -453,6 +453,92 @@ absl::StatusOr<GpuComputeCapability> GpuComputeCapability::FromProto(
       "The serialized GpuComputeCapability has no compute capability set.");
 }
 
+TargetGpuComputeCapability TargetGpuComputeCapability::FromLegacy(
+    const GpuComputeCapability& cc) {
+  if (const CudaComputeCapability* ptr = cc.cuda_compute_capability()) {
+    return TargetGpuComputeCapability(
+        TargetCudaComputeCapability::FromLegacy(*ptr));
+  }
+  if (const OneAPIComputeCapability* ptr = cc.oneapi_compute_capability()) {
+    return TargetGpuComputeCapability(*ptr);
+  }
+  return TargetGpuComputeCapability(*cc.rocm_compute_capability());
+}
+
+GpuComputeCapability TargetGpuComputeCapability::ToLegacy() const {
+  if (const TargetCudaComputeCapability* ptr = cuda_compute_capability()) {
+    return GpuComputeCapability(ptr->ToLegacy());
+  }
+  if (const OneAPIComputeCapability* ptr = oneapi_compute_capability()) {
+    return GpuComputeCapability(*ptr);
+  }
+  return GpuComputeCapability(*rocm_compute_capability());
+}
+
+TargetGpuComputeCapability TargetGpuComputeCapability::DefaultForDevice(
+    const DeviceGpuComputeCapability& device_cc) {
+  if (const DeviceCudaComputeCapability* ptr =
+          device_cc.cuda_compute_capability()) {
+    return TargetGpuComputeCapability(
+        TargetCudaComputeCapability::DefaultForDevice(*ptr));
+  }
+  if (const OneAPIComputeCapability* ptr =
+          device_cc.oneapi_compute_capability()) {
+    return TargetGpuComputeCapability(*ptr);
+  }
+  return TargetGpuComputeCapability(*device_cc.rocm_compute_capability());
+}
+
+DeviceGpuComputeCapability TargetGpuComputeCapability::device_capability()
+    const {
+  if (const TargetCudaComputeCapability* ptr = cuda_compute_capability()) {
+    return DeviceGpuComputeCapability(ptr->device_capability());
+  }
+  if (const OneAPIComputeCapability* ptr = oneapi_compute_capability()) {
+    return DeviceGpuComputeCapability(*ptr);
+  }
+  return DeviceGpuComputeCapability(*rocm_compute_capability());
+}
+
+GpuComputeCapabilityProto TargetGpuComputeCapability::ToProto() const {
+  GpuComputeCapabilityProto proto;
+  if (IsCuda()) {
+    *proto.mutable_cuda_compute_capability() =
+        cuda_compute_capability()->ToProto();
+  } else if (IsOneAPI()) {
+    *proto.mutable_oneapi_compute_capability() =
+        oneapi_compute_capability()->ToProto();
+  } else {
+    *proto.mutable_rocm_compute_capability() =
+        rocm_compute_capability()->ToProto();
+  }
+  return proto;
+}
+
+absl::StatusOr<TargetGpuComputeCapability>
+TargetGpuComputeCapability::FromProto(const GpuComputeCapabilityProto& proto) {
+  if (proto.has_cuda_compute_capability()) {
+    ABSL_ASSIGN_OR_RETURN(TargetCudaComputeCapability cuda_compute_capability,
+                          TargetCudaComputeCapability::FromProto(
+                              proto.cuda_compute_capability()));
+    return TargetGpuComputeCapability(cuda_compute_capability);
+  }
+
+  if (proto.has_rocm_compute_capability()) {
+    return TargetGpuComputeCapability(
+        RocmComputeCapability::FromProto(proto.rocm_compute_capability()));
+  }
+
+  if (proto.has_oneapi_compute_capability()) {
+    return TargetGpuComputeCapability(
+        OneAPIComputeCapability::FromProto(proto.oneapi_compute_capability()));
+  }
+
+  return absl::InvalidArgumentError(
+      "The serialized TargetGpuComputeCapability has no compute capability "
+      "set.");
+}
+
 std::string MakeComputeCapabilityAttributeString(
     const DeviceDescription& desc) {
   GpuComputeCapability cc = desc.gpu_compute_capability();
