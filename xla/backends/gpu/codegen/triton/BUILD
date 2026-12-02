@@ -919,7 +919,6 @@ cc_library(
         "//xla:util",
         "//xla/service/llvm_ir:llvm_util",
         "@com_google_absl//absl/numeric:bits",
-        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
