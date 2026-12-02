@@ -50,21 +50,19 @@ class DeviceAssignment : public Array2D<int64_t> {
   int replica_count() const { return height(); }
   int computation_count() const { return width(); }
 
-  // Retained for callers using the original nested type name.
-  using LogicalID = LogicalDeviceId;
-
   int64_t DeviceId(int replica, int computation) const {
     return (*this)(replica, computation);
   }
   // Finds the (replica ID, computation ID) pair for the given device.
-  absl::StatusOr<LogicalID> LogicalIdForDevice(GlobalDeviceId device_id) const;
+  absl::StatusOr<LogicalDeviceId> LogicalIdForDevice(
+      GlobalDeviceId device_id) const;
   // Finds the replica ID for the given device.
   absl::StatusOr<int> ReplicaIdForDevice(GlobalDeviceId device_id) const;
   // Finds the partition ID for the given device.
   absl::StatusOr<int> PartitionIdForDevice(GlobalDeviceId device_id) const;
   // Returns a map from device ID to logical ID. Querying this map is much more
   // efficient than `LogicalIdForDevice` if queried repeatedly.
-  absl::flat_hash_map<GlobalDeviceId, LogicalID> GetDeviceToLogicalIdMap()
+  absl::flat_hash_map<GlobalDeviceId, LogicalDeviceId> GetDeviceToLogicalIdMap()
       const;
 
   // Returns true if the device assignment is iota.

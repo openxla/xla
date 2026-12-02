@@ -35,7 +35,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "tsl/profiler/lib/scoped_annotation.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/runtime/annotation.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
@@ -54,9 +53,10 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/collective_ops_utils.h"
-#include "xla/service/computation_placer.h"
+#include "xla/service/device_assignment.h"
 #include "xla/service/rendezvous.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
@@ -70,6 +70,7 @@ limitations under the License.
 #include "xla/util.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/profiler/lib/scoped_annotation.h"
 
 namespace xla::gpu {
 namespace {
@@ -551,7 +552,7 @@ absl::StatusOr<GpuCliqueKey> CollectiveThunk::GetCliqueKey(
 std::string CollectiveThunk::GetDeviceString(
     const CollectiveParams& collective_params) {
   GlobalDeviceId global_device_id = collective_params.global_device_id;
-  DeviceAssignment::LogicalID logical_id =
+  LogicalDeviceId logical_id =
       collective_params.device_assn->LogicalIdForDevice(global_device_id)
           .value();
   return absl::StrFormat("(r%d, p%d) : GlobalID %d, ord %d",

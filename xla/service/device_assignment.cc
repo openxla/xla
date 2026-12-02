@@ -75,9 +75,9 @@ DevicePlacement::ResolveCoordinates() const {
   return Coordinates{id->replica_id, id->computation_id, replicas, partitions};
 }
 
-absl::StatusOr<DeviceAssignment::LogicalID>
-DeviceAssignment::LogicalIdForDevice(GlobalDeviceId device_id) const {
-  std::optional<LogicalID> res;
+absl::StatusOr<LogicalDeviceId> DeviceAssignment::LogicalIdForDevice(
+    GlobalDeviceId device_id) const {
+  std::optional<LogicalDeviceId> res;
   int64_t id = device_id.value();
   for (int r = 0; r < replica_count(); ++r) {
     for (int c = 0; c < computation_count(); ++c) {
@@ -85,7 +85,7 @@ DeviceAssignment::LogicalIdForDevice(GlobalDeviceId device_id) const {
         if (res.has_value()) {
           return Internal("Device %d not unique in %v", id, *this);
         }
-        res = LogicalID{r, c};
+        res = LogicalDeviceId{r, c};
       }
     }
   }
@@ -97,26 +97,25 @@ DeviceAssignment::LogicalIdForDevice(GlobalDeviceId device_id) const {
 
 absl::StatusOr<int> DeviceAssignment::ReplicaIdForDevice(
     GlobalDeviceId device_id) const {
-  ABSL_ASSIGN_OR_RETURN(const LogicalID logical_id,
+  ABSL_ASSIGN_OR_RETURN(const LogicalDeviceId logical_id,
                         LogicalIdForDevice(device_id));
   return logical_id.replica_id;
 }
 
 absl::StatusOr<int> DeviceAssignment::PartitionIdForDevice(
     GlobalDeviceId device_id) const {
-  ABSL_ASSIGN_OR_RETURN(const LogicalID logical_id,
+  ABSL_ASSIGN_OR_RETURN(const LogicalDeviceId logical_id,
                         LogicalIdForDevice(device_id));
   return logical_id.computation_id;
 }
 
-absl::flat_hash_map<GlobalDeviceId, DeviceAssignment::LogicalID>
+absl::flat_hash_map<GlobalDeviceId, LogicalDeviceId>
 DeviceAssignment::GetDeviceToLogicalIdMap() const {
-  absl::flat_hash_map<GlobalDeviceId, DeviceAssignment::LogicalID>
-      device_to_logical_id;
+  absl::flat_hash_map<GlobalDeviceId, LogicalDeviceId> device_to_logical_id;
   for (int r = 0; r < replica_count(); ++r) {
     for (int c = 0; c < computation_count(); ++c) {
       GlobalDeviceId device_id((*this)(r, c));
-      device_to_logical_id[device_id] = DeviceAssignment::LogicalID{r, c};
+      device_to_logical_id[device_id] = LogicalDeviceId{r, c};
     }
   }
   return device_to_logical_id;

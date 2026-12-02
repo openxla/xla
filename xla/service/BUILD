@@ -3583,6 +3583,7 @@ cc_library(
         "//xla/hlo/ir:hlo",
         "//xla/hlo/transforms/collectives:collective_permute_cycle",
         "//xla/runtime:device_id",
+        "//xla/runtime:logical_device_id",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/log",
