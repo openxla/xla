@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -178,6 +179,63 @@ TEST_F(TilingSpaceTest, SingleOutputReductionDim) {
            offsets [tid_0 * ts_0, tid_1 * ts_1] sizes [ts_0, ts_1]
            strides [1, 1] upper bounds [150, 10]
   )"));
+}
+
+TEST_F(TilingSpaceTest, ReductionAlongConcatenateSetsTileSizeAlignment) {
+  auto root = ParseAndGetRoot(R"(
+    HloModule m
+    add {
+      p0 = f32[] parameter(0)
+      p1 = f32[] parameter(1)
+      ROOT add = f32[] add(p0, p1)
+    }
+    f {
+      p0 = f32[16,24] parameter(0)
+      p1 = f32[16,40] parameter(1)
+      p2 = f32[16,4] parameter(2)
+      concat = f32[16,68] concatenate(p0, p1, p2), dimensions={1}
+      abs = f32[16,68] abs(concat)
+      c = f32[] constant(0)
+      ROOT reduce = f32[16] reduce(abs, c), dimensions={1}, to_apply=add
+    }
+    ENTRY e {
+      p0 = f32[16,24] parameter(0)
+      p1 = f32[16,40] parameter(1)
+      p2 = f32[16,4] parameter(2)
+      ROOT fusion = f32[16] fusion(p0, p1, p2), kind=kCustom, calls=f
+    }
+  )");
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  const HloInstruction& reduce = *root->fused_expression_root();
+  EXPECT_EQ(tiling_space->GetDimensionInfo(reduce, 0).tile_size_alignment,
+            std::nullopt);
+  // The last operand may end in a partial tile, so only 24 and 40 count.
+  EXPECT_EQ(tiling_space->GetDimensionInfo(reduce, 1).tile_size_alignment, 8);
+}
+
+TEST_F(TilingSpaceTest, ConcatenateOutsideFusionDoesNotSetTileSizeAlignment) {
+  auto root = ParseAndGetRoot(R"(
+    HloModule m
+    add {
+      p0 = f32[] parameter(0)
+      p1 = f32[] parameter(1)
+      ROOT add = f32[] add(p0, p1)
+    }
+    ENTRY e {
+      p0 = f32[16,24] parameter(0)
+      p1 = f32[16,40] parameter(1)
+      concat = f32[16,64] concatenate(p0, p1), dimensions={1}
+      c = f32[] constant(0)
+      ROOT reduce = f32[16] reduce(concat, c), dimensions={1}, to_apply=add
+    }
+  )");
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  EXPECT_EQ(tiling_space->GetDimensionInfo(*root, 1).tile_size_alignment,
+            std::nullopt);
 }
 
 TEST_F(TilingSpaceTest, SingleOutputScanDim) {
@@ -1239,6 +1297,38 @@ TEST_F(TilingSpaceTest, GetValidTilings) {
   EXPECT_THAT(filtered_valid_tilings,
               ElementsAre(ElementsAre(1, 2), ElementsAre(1, 4),
                           ElementsAre(2, 2), ElementsAre(2, 4)));
+}
+
+TEST_F(TilingSpaceTest, GetValidTilingsRespectsTileSizeAlignment) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+      HloModule m
+      add {
+        p0 = f32[] parameter(0)
+        p1 = f32[] parameter(1)
+        ROOT res = f32[] add(p0, p1)
+      }
+      f {
+        p0 = f32[2,4] parameter(0)
+        p1 = f32[2,8] parameter(1)
+        concat = f32[2,12] concatenate(p0, p1), dimensions={1}
+        c0 = f32[] constant(0)
+        ROOT r = f32[2] reduce(concat, c0), dimensions={1}, to_apply=add
+      }
+      ENTRY e {
+        p0 = f32[2,4] parameter(0)
+        p1 = f32[2,8] parameter(1)
+        ROOT fusion = f32[2] fusion(p0, p1), kind=kCustom, calls=f
+      }
+  )");
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  // The reduction dimension has 12 elements, but tiles of 8 or more elements
+  // would cover both concatenate operands.
+  ASSERT_OK_AND_ASSIGN(auto valid_tilings, tiling_space->GetValidTilings());
+  EXPECT_THAT(valid_tilings, ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2),
+                                         ElementsAre(1, 4), ElementsAre(2, 1),
+                                         ElementsAre(2, 2), ElementsAre(2, 4)));
 }
 
 TEST_F(TilingSpaceTest, ScanWithElementwiseEpiloguePropagatesDimensions) {

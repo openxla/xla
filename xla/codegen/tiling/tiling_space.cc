@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -25,6 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -82,6 +84,64 @@ bool IsTwoShotCollective(const HloInstruction& hlo) {
   return gpu_config.ok() &&
          gpu_config->collective_backend_config().kernel_strategy() ==
              CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_TWO_SHOT;
+}
+
+// Walks from `hlo` towards the inputs of `fusion`, following dimension `dim`,
+// and looks for concatenates that build this dimension. Returns the value that
+// a tile size along `dim` has to divide so that no tile covers elements of two
+// concatenate operands: the greatest common divisor of the sizes of the
+// operands of the concatenates found, without the last operand of each. Returns
+// 0 if no such concatenate is found.
+//
+// The walk goes through elementwise instructions, broadcasts and concatenates,
+// and stops at every other instruction.
+int64_t GetConcatenateOperandAlignment(
+    const HloFusionAdaptor& fusion, const HloInstruction& hlo, int64_t dim,
+    absl::flat_hash_set<std::pair<const HloInstruction*, int64_t>>& visited) {
+  // Stop at the fusion boundary, and visit every (instruction, dimension) pair
+  // once.
+  if (!fusion.ContainsInstruction(&hlo) ||
+      !visited.insert({&hlo, dim}).second) {
+    return 0;
+  }
+  int64_t alignment = 0;
+  if (hlo.opcode() == HloOpcode::kBroadcast) {
+    // A broadcast renumbers dimensions: continue with the operand dimension
+    // that `dim` comes from. If the broadcast adds `dim`, there is no
+    // concatenate behind it.
+    const absl::Span<const int64_t> dimensions = hlo.dimensions();
+    const auto it = absl::c_find(dimensions, dim);
+    if (it != dimensions.end()) {
+      alignment = GetConcatenateOperandAlignment(
+          fusion, *hlo.operand(0), it - dimensions.begin(), visited);
+    }
+    return alignment;
+  }
+  if (hlo.opcode() == HloOpcode::kConcatenate) {
+    if (hlo.concatenate_dimension() == dim) {
+      // A tile has to end where an operand ends, so its size has to divide the
+      // size of every operand. The last operand is exempt, because a tile may
+      // extend past its end.
+      for (const HloInstruction* operand : llvm::drop_end(hlo.operands())) {
+        alignment = std::gcd(alignment, operand->shape().dimensions(dim));
+      }
+    }
+  } else if (!hlo.IsElementwise()) {
+    // Any other instruction (e.g. reshape, slice, transpose) may renumber or
+    // shift `dim`, so the walk stops.
+    return 0;
+  }
+  // Concatenates and elementwise instructions keep `dim` in place: continue
+  // with the operands of the same rank. Other operands, such as scalars, have
+  // no dimension `dim`.
+  for (const HloInstruction* operand : hlo.operands()) {
+    if (operand->shape().dimensions().size() ==
+        hlo.shape().dimensions().size()) {
+      alignment = std::gcd(alignment, GetConcatenateOperandAlignment(
+                                          fusion, *operand, dim, visited));
+    }
+  }
+  return alignment;
 }
 
 }  // namespace
@@ -677,6 +737,31 @@ absl::Status TilingSpace::InitializeDimensionsForSameShapeMultiOutputFusion(
   return absl::OkStatus();
 }
 
+void TilingSpace::InitializeTileSizeAlignments(const HloFusionAdaptor& fusion) {
+  // Currently only handles reductions along a concatenated dimension. Other
+  // cases can be added here.
+  for (DimensionInfo& dim : dimensions_) {
+    if (dim.type != DimensionSemantics::kSequential ||
+        dim.hlo->opcode() != HloOpcode::kReduce) {
+      continue;
+    }
+    const auto* reduce = Cast<HloReduceInstruction>(dim.hlo);
+    const int64_t reduced_dim =
+        reduce->dimensions()[dim.dim_position -
+                             GetFirstShape(reduce).dimensions().size()];
+    int64_t alignment = 0;
+    for (const HloInstruction* input : reduce->inputs()) {
+      absl::flat_hash_set<std::pair<const HloInstruction*, int64_t>> visited;
+      alignment = std::gcd(
+          alignment,
+          GetConcatenateOperandAlignment(fusion, *input, reduced_dim, visited));
+    }
+    if (alignment != 0) {
+      dim.tile_size_alignment = alignment;
+    }
+  }
+}
+
 absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
     const HloFusionAdaptor& fusion, mlir::MLIRContext* ctx) {
   RegisterSymbolicExprStorage(ctx);
@@ -714,6 +799,8 @@ absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
       tiling_space->ProcessElementwise(*it);
     }
   }
+
+  tiling_space->InitializeTileSizeAlignments(fusion);
 
   // Second pass: Create the root tiles now that
   // `tiling_space->num_dimensions()` is known.
@@ -960,6 +1047,11 @@ TilingSpace::GetValidTilings(TileSizesForDimFn get_valid_tile_sizes_for_dim) {
     }
     ABSL_ASSIGN_OR_RETURN(std::vector<int64_t> possible_tile_sizes,
                           get_valid_tile_sizes_for_dim(dim));
+    if (dim.tile_size_alignment.has_value()) {
+      llvm::erase_if(possible_tile_sizes, [&](int64_t tile_size) {
+        return *dim.tile_size_alignment % tile_size != 0;
+      });
+    }
     std::vector<llvm::SmallVector<int64_t, 4>> extended_tilings;
     extended_tilings.reserve(valid_tilings.size() * possible_tile_sizes.size());
     for (const auto& tiling : valid_tilings) {
