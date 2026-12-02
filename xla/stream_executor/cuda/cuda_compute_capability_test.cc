@@ -18,6 +18,8 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <type_traits>
+
 #include "absl/hash/hash_testing.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"  // IWYU pragma: keep
@@ -375,6 +377,316 @@ TEST(CudaComputeCapabilityTest, WithoutAnyFeatureExtension) {
           CudaComputeCapability::FeatureExtension::kFamilyCompatibleFeatures)
           .WithoutAnyFeatureExtension(),
       CudaComputeCapability(100, 52));
+}
+
+template <typename T>
+constexpr bool kHasLessThan = requires(T a, T b) { a < b; };
+
+// Device identity and compilation targets must not convert implicitly:
+// Device -> Target must name an extension policy (for example DefaultForDevice
+// or an explicit FeatureExtension), and Target -> Device would silently drop
+// feature_extension instead of calling device_capability().
+static_assert(!std::is_convertible_v<DeviceCudaComputeCapability,
+                                     TargetCudaComputeCapability>);
+static_assert(!std::is_convertible_v<TargetCudaComputeCapability,
+                                     DeviceCudaComputeCapability>);
+
+// Relational ordering operators (such as operator<) are intentionally omitted:
+// TargetCudaComputeCapability is not totally ordered due to 'a'/'f' feature
+// extensions, and DeviceCudaComputeCapability avoids ambiguous ordering
+// comparisons (higher SM versions are not strict feature supersets, for
+// example SM 12.0 vs. SM 10.0 tcgen05) in favor of explicit IsAtLeast() or
+// CanRunPtxOn()/CanRunSassOn() checks.
+static_assert(!kHasLessThan<DeviceCudaComputeCapability>);
+static_assert(!kHasLessThan<TargetCudaComputeCapability>);
+
+TEST(TargetCudaComputeCapabilityTest, ToStringAndFromString) {
+  using FeatureExtension = TargetCudaComputeCapability::FeatureExtension;
+
+  EXPECT_EQ(TargetCudaComputeCapability(8, 6).ToString(), "8.6");
+  EXPECT_EQ(
+      TargetCudaComputeCapability(9, 0, FeatureExtension::kAcceleratedFeatures)
+          .ToString(),
+      "9.0a");
+  EXPECT_EQ(TargetCudaComputeCapability(
+                10, 0, FeatureExtension::kFamilyCompatibleFeatures)
+                .ToString(),
+            "10.0f");
+
+  EXPECT_THAT(TargetCudaComputeCapability::FromString("100.52"),
+              IsOkAndHolds(TargetCudaComputeCapability(100, 52)));
+  EXPECT_THAT(TargetCudaComputeCapability::FromString("100.52a"),
+              IsOkAndHolds(TargetCudaComputeCapability(
+                  100, 52, FeatureExtension::kAcceleratedFeatures)));
+  EXPECT_THAT(TargetCudaComputeCapability::FromString("100.52A"),
+              IsOkAndHolds(TargetCudaComputeCapability(
+                  100, 52, FeatureExtension::kAcceleratedFeatures)));
+  EXPECT_THAT(TargetCudaComputeCapability::FromString("100.52f"),
+              IsOkAndHolds(TargetCudaComputeCapability(
+                  100, 52, FeatureExtension::kFamilyCompatibleFeatures)));
+  EXPECT_THAT(TargetCudaComputeCapability::FromString("100.52F"),
+              IsOkAndHolds(TargetCudaComputeCapability(
+                  100, 52, FeatureExtension::kFamilyCompatibleFeatures)));
+
+  // Reject malformed strings and double feature-extension suffixes.
+  EXPECT_THAT(TargetCudaComputeCapability::FromString("9.0fa"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(TargetCudaComputeCapability::FromString("9.0af"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(TargetCudaComputeCapability::FromString("9.0aa"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(TargetCudaComputeCapability::FromString("9.0ff"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(TargetCudaComputeCapability::FromString("12"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(TargetCudaComputeCapability::FromString("1.x"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(TargetCudaComputeCapabilityTest, ProtoRoundTripAndUnspecifiedFallback) {
+  using FeatureExtension = TargetCudaComputeCapability::FeatureExtension;
+
+  CudaComputeCapabilityProto proto =
+      TargetCudaComputeCapability(10, 3,
+                                  FeatureExtension::kFamilyCompatibleFeatures)
+          .ToProto();
+  EXPECT_EQ(proto.major(), 10);
+  EXPECT_EQ(proto.minor(), 3);
+  EXPECT_EQ(proto.feature_extension(),
+            CudaComputeCapabilityProto::FAMILY_COMPATIBLE_FEATURES);
+  EXPECT_THAT(TargetCudaComputeCapability::FromProto(proto),
+              IsOkAndHolds(TargetCudaComputeCapability(
+                  10, 3, FeatureExtension::kFamilyCompatibleFeatures)));
+
+  // Legacy UNSPECIFIED fallback: major 9 and 10 default to accelerated
+  // features, while pre-Hopper and SM 12 default to kNone.
+  CudaComputeCapabilityProto unspecified;
+  unspecified.set_major(9);
+  unspecified.set_minor(0);
+  EXPECT_THAT(TargetCudaComputeCapability::FromProto(unspecified),
+              IsOkAndHolds(TargetCudaComputeCapability::H100Accelerated()));
+
+  unspecified.set_major(10);
+  unspecified.set_minor(3);
+  EXPECT_THAT(TargetCudaComputeCapability::FromProto(unspecified),
+              IsOkAndHolds(TargetCudaComputeCapability(
+                  10, 3, FeatureExtension::kAcceleratedFeatures)));
+
+  unspecified.set_major(12);
+  unspecified.set_minor(0);
+  EXPECT_THAT(TargetCudaComputeCapability::FromProto(unspecified),
+              IsOkAndHolds(TargetCudaComputeCapability(12, 0)));
+
+  CudaComputeCapabilityProto invalid;
+  invalid.set_major(9);
+  invalid.set_minor(0);
+  invalid.set_feature_extension(
+      static_cast<CudaComputeCapabilityProto::FeatureExtension>(99));
+  EXPECT_THAT(TargetCudaComputeCapability::FromProto(invalid),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(TargetCudaComputeCapabilityTest, DefaultForDevice) {
+  using FeatureExtension = TargetCudaComputeCapability::FeatureExtension;
+
+  EXPECT_EQ(TargetCudaComputeCapability::DefaultForDevice({8, 0}),
+            TargetCudaComputeCapability(8, 0, FeatureExtension::kNone));
+  EXPECT_EQ(TargetCudaComputeCapability::DefaultForDevice({8, 9}),
+            TargetCudaComputeCapability(8, 9, FeatureExtension::kNone));
+  EXPECT_EQ(TargetCudaComputeCapability::DefaultForDevice({9, 0}),
+            TargetCudaComputeCapability(
+                9, 0, FeatureExtension::kAcceleratedFeatures));
+  EXPECT_EQ(TargetCudaComputeCapability::DefaultForDevice({10, 0}),
+            TargetCudaComputeCapability(
+                10, 0, FeatureExtension::kAcceleratedFeatures));
+  EXPECT_EQ(TargetCudaComputeCapability::DefaultForDevice({10, 3}),
+            TargetCudaComputeCapability(
+                10, 3, FeatureExtension::kAcceleratedFeatures));
+  EXPECT_EQ(TargetCudaComputeCapability::DefaultForDevice({10, 7}),
+            TargetCudaComputeCapability(
+                10, 7, FeatureExtension::kAcceleratedFeatures));
+  // SM 11.0 (Thor) supports tcgen05 and requires accelerated features.
+  EXPECT_EQ(TargetCudaComputeCapability::DefaultForDevice({11, 0}),
+            TargetCudaComputeCapability(
+                11, 0, FeatureExtension::kAcceleratedFeatures));
+  // SM 12.0 / 12.1 align with rtx6000pro.txtpb and FromProto (kNone).
+  EXPECT_EQ(TargetCudaComputeCapability::DefaultForDevice({12, 0}),
+            TargetCudaComputeCapability(12, 0, FeatureExtension::kNone));
+  EXPECT_EQ(TargetCudaComputeCapability::DefaultForDevice({12, 1}),
+            TargetCudaComputeCapability(12, 1, FeatureExtension::kNone));
+}
+
+TEST(TargetCudaComputeCapabilityTest, CanRunPtxAndSassOnTruthTable) {
+  using FeatureExtension = TargetCudaComputeCapability::FeatureExtension;
+
+  const TargetCudaComputeCapability sm_100{10, 0, FeatureExtension::kNone};
+  const TargetCudaComputeCapability sm_100a{
+      10, 0, FeatureExtension::kAcceleratedFeatures};
+  const TargetCudaComputeCapability sm_100f{
+      10, 0, FeatureExtension::kFamilyCompatibleFeatures};
+
+  const DeviceCudaComputeCapability dev_90{9, 0};
+  const DeviceCudaComputeCapability dev_100{10, 0};
+  // Verify Phase 1-2 alias safety: a legacy device carrying
+  // kAcceleratedFeatures must still match (10, 0) cleanly.
+  const DeviceCudaComputeCapability dev_100_legacy_accel{
+      10, 0, FeatureExtension::kAcceleratedFeatures};
+  const DeviceCudaComputeCapability dev_103{10, 3};
+  const DeviceCudaComputeCapability dev_120{12, 0};
+
+  // PTX: kNone is cross-major compatible, kFamilyCompatibleFeatures is
+  // same-major >= minor, kAcceleratedFeatures is exact (major, minor).
+  EXPECT_FALSE(sm_100.CanRunPtxOn(dev_90));
+  EXPECT_TRUE(sm_100.CanRunPtxOn(dev_100));
+  EXPECT_TRUE(sm_100.CanRunPtxOn(dev_100_legacy_accel));
+  EXPECT_TRUE(sm_100.CanRunPtxOn(dev_103));
+  EXPECT_TRUE(sm_100.CanRunPtxOn(dev_120));
+
+  EXPECT_FALSE(sm_100a.CanRunPtxOn(dev_90));
+  EXPECT_TRUE(sm_100a.CanRunPtxOn(dev_100));
+  EXPECT_TRUE(sm_100a.CanRunPtxOn(dev_100_legacy_accel));
+  EXPECT_FALSE(sm_100a.CanRunPtxOn(dev_103));
+  EXPECT_FALSE(sm_100a.CanRunPtxOn(dev_120));
+
+  EXPECT_FALSE(sm_100f.CanRunPtxOn(dev_90));
+  EXPECT_TRUE(sm_100f.CanRunPtxOn(dev_100));
+  EXPECT_TRUE(sm_100f.CanRunPtxOn(dev_100_legacy_accel));
+  EXPECT_TRUE(sm_100f.CanRunPtxOn(dev_103));
+  EXPECT_FALSE(sm_100f.CanRunPtxOn(dev_120));
+
+  // Native SASS: never cross-major compatible, even for kNone.
+  EXPECT_FALSE(sm_100.CanRunSassOn(dev_90));
+  EXPECT_TRUE(sm_100.CanRunSassOn(dev_100));
+  EXPECT_TRUE(sm_100.CanRunSassOn(dev_100_legacy_accel));
+  EXPECT_TRUE(sm_100.CanRunSassOn(dev_103));
+  EXPECT_FALSE(sm_100.CanRunSassOn(dev_120));
+
+  EXPECT_FALSE(sm_100a.CanRunSassOn(dev_90));
+  EXPECT_TRUE(sm_100a.CanRunSassOn(dev_100));
+  EXPECT_TRUE(sm_100a.CanRunSassOn(dev_100_legacy_accel));
+  EXPECT_FALSE(sm_100a.CanRunSassOn(dev_103));
+  EXPECT_FALSE(sm_100a.CanRunSassOn(dev_120));
+
+  EXPECT_FALSE(sm_100f.CanRunSassOn(dev_90));
+  EXPECT_TRUE(sm_100f.CanRunSassOn(dev_100));
+  EXPECT_TRUE(sm_100f.CanRunSassOn(dev_100_legacy_accel));
+  EXPECT_TRUE(sm_100f.CanRunSassOn(dev_103));
+  EXPECT_FALSE(sm_100f.CanRunSassOn(dev_120));
+
+  // Verify symmetric Device::CanRunPtx / CanRunSass helpers.
+  EXPECT_TRUE(dev_103.CanRunSass(sm_100f));
+  EXPECT_FALSE(dev_103.CanRunSass(sm_100a));
+  EXPECT_TRUE(dev_120.CanRunPtx(sm_100));
+  EXPECT_FALSE(dev_120.CanRunSass(sm_100));
+}
+
+TEST(TargetCudaComputeCapabilityTest, IsSassCompatibleWithTarget) {
+  using FeatureExtension = TargetCudaComputeCapability::FeatureExtension;
+
+  const TargetCudaComputeCapability sm_100{10, 0, FeatureExtension::kNone};
+  const TargetCudaComputeCapability sm_100a{
+      10, 0, FeatureExtension::kAcceleratedFeatures};
+  const TargetCudaComputeCapability sm_100f{
+      10, 0, FeatureExtension::kFamilyCompatibleFeatures};
+  const TargetCudaComputeCapability sm_103{10, 3, FeatureExtension::kNone};
+  const TargetCudaComputeCapability sm_103a{
+      10, 3, FeatureExtension::kAcceleratedFeatures};
+  const TargetCudaComputeCapability sm_103f{
+      10, 3, FeatureExtension::kFamilyCompatibleFeatures};
+  const TargetCudaComputeCapability sm_120{12, 0, FeatureExtension::kNone};
+
+  // Exhaustive 9-cell matrix at the same (10, 0).
+  EXPECT_TRUE(sm_100.IsSassCompatibleWithTarget(sm_100));
+  EXPECT_TRUE(sm_100.IsSassCompatibleWithTarget(sm_100a));
+  EXPECT_TRUE(sm_100.IsSassCompatibleWithTarget(sm_100f));
+
+  EXPECT_FALSE(sm_100a.IsSassCompatibleWithTarget(sm_100));
+  EXPECT_TRUE(sm_100a.IsSassCompatibleWithTarget(sm_100a));
+  EXPECT_FALSE(sm_100a.IsSassCompatibleWithTarget(sm_100f));
+
+  EXPECT_TRUE(sm_100f.IsSassCompatibleWithTarget(sm_100));
+  EXPECT_TRUE(sm_100f.IsSassCompatibleWithTarget(sm_100a));
+  EXPECT_TRUE(sm_100f.IsSassCompatibleWithTarget(sm_100f));
+
+  // Same major, different minor.
+  EXPECT_TRUE(sm_100.IsSassCompatibleWithTarget(sm_103));
+  EXPECT_TRUE(sm_100.IsSassCompatibleWithTarget(sm_103a));
+  EXPECT_TRUE(sm_100.IsSassCompatibleWithTarget(sm_103f));
+  EXPECT_TRUE(sm_100f.IsSassCompatibleWithTarget(sm_103));
+  EXPECT_TRUE(sm_100f.IsSassCompatibleWithTarget(sm_103a));
+  EXPECT_TRUE(sm_100f.IsSassCompatibleWithTarget(sm_103f));
+  EXPECT_FALSE(sm_100a.IsSassCompatibleWithTarget(sm_103));
+  EXPECT_FALSE(sm_100a.IsSassCompatibleWithTarget(sm_103a));
+  EXPECT_FALSE(sm_100a.IsSassCompatibleWithTarget(sm_103f));
+
+  EXPECT_FALSE(sm_103.IsSassCompatibleWithTarget(sm_100));
+  EXPECT_FALSE(sm_103.IsSassCompatibleWithTarget(sm_100a));
+  EXPECT_FALSE(sm_103.IsSassCompatibleWithTarget(sm_100f));
+  EXPECT_FALSE(sm_103f.IsSassCompatibleWithTarget(sm_100f));
+  EXPECT_FALSE(sm_103a.IsSassCompatibleWithTarget(sm_100a));
+
+  // Cross-major is never SASS-compatible.
+  EXPECT_FALSE(sm_100.IsSassCompatibleWithTarget(sm_120));
+  EXPECT_FALSE(sm_120.IsSassCompatibleWithTarget(sm_100));
+}
+
+TEST(TargetCudaComputeCapabilityTest, GetPtxAsTargetNameAndHelpers) {
+  using CompileMode = TargetCudaComputeCapability::CompileMode;
+  using FeatureExtension = TargetCudaComputeCapability::FeatureExtension;
+
+  EXPECT_EQ(TargetCudaComputeCapability::Ampere().GetPtxAsTargetName(
+                CompileMode::kPtx),
+            "compute_80");
+  EXPECT_EQ(TargetCudaComputeCapability::Ampere().GetPtxAsTargetName(
+                CompileMode::kLto),
+            "lto_80");
+  EXPECT_EQ(TargetCudaComputeCapability::Ampere().GetPtxAsTargetName(
+                CompileMode::kSass),
+            "sm_80");
+  EXPECT_EQ(TargetCudaComputeCapability::H100Accelerated().GetPtxAsTargetName(),
+            "sm_90a");
+  EXPECT_EQ(TargetCudaComputeCapability::BlackwellFamily().GetPtxAsTargetName(),
+            "sm_100f");
+  EXPECT_EQ(TargetCudaComputeCapability::B200Accelerated().device_capability(),
+            DeviceCudaComputeCapability(10, 0));
+  EXPECT_EQ(
+      TargetCudaComputeCapability::H100Accelerated().WithoutFeatureExtension(),
+      TargetCudaComputeCapability::Hopper());
+  EXPECT_EQ(TargetCudaComputeCapability::Rubin().GetPtxAsTargetName(),
+            "sm_107");
+
+  const CudaComputeCapability legacy(10, 0,
+                                     FeatureExtension::kAcceleratedFeatures);
+  EXPECT_EQ(TargetCudaComputeCapability::FromLegacy(legacy),
+            TargetCudaComputeCapability::B200Accelerated());
+  EXPECT_EQ(TargetCudaComputeCapability::B200Accelerated().ToLegacy(), legacy);
+  EXPECT_TRUE(DeviceCudaComputeCapability(9, 0).IsAtLeast(
+      DeviceCudaComputeCapability::Hopper()));
+  EXPECT_FALSE(DeviceCudaComputeCapability(8, 9).IsAtLeast(
+      DeviceCudaComputeCapability::Hopper()));
+}
+
+TEST(TargetCudaComputeCapabilityTest, Hash) {
+  using FeatureExtension = TargetCudaComputeCapability::FeatureExtension;
+
+  EXPECT_TRUE(absl::VerifyTypeImplementsAbslHashCorrectly({
+      TargetCudaComputeCapability(0, 0),
+      TargetCudaComputeCapability(0, 0, FeatureExtension::kAcceleratedFeatures),
+      TargetCudaComputeCapability(0, 0,
+                                  FeatureExtension::kFamilyCompatibleFeatures),
+      TargetCudaComputeCapability(0, 1),
+      TargetCudaComputeCapability(0, 1, FeatureExtension::kAcceleratedFeatures),
+      TargetCudaComputeCapability(0, 1,
+                                  FeatureExtension::kFamilyCompatibleFeatures),
+      TargetCudaComputeCapability(1, 0),
+      TargetCudaComputeCapability(1, 0, FeatureExtension::kAcceleratedFeatures),
+      TargetCudaComputeCapability(1, 0,
+                                  FeatureExtension::kFamilyCompatibleFeatures),
+      TargetCudaComputeCapability(1, 1),
+      TargetCudaComputeCapability(1, 1, FeatureExtension::kAcceleratedFeatures),
+      TargetCudaComputeCapability(1, 1,
+                                  FeatureExtension::kFamilyCompatibleFeatures),
+  }));
 }
 
 }  // namespace
