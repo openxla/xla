@@ -15,11 +15,13 @@ limitations under the License.
 
 #include "xla/hlo/analysis/hlo_ordering.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <memory>
 #include <optional>
 
+#include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
@@ -39,6 +41,10 @@ limitations under the License.
 
 namespace xla {
 namespace {
+
+using ::absl_testing::IsOk;
+using ::testing::HasSubstr;
+using ::testing::Not;
 
 class HloOrderingTest : public HloHardwareIndependentTestBase {
  protected:
@@ -936,5 +942,145 @@ ENTRY %main {
       {&cond_true_use, &cond_false_use, &fb_use}, tb_value, *dataflow,
       &alias_info_));
 }
+
+TEST_F(HloOrderingTest, NestedAsyncCallInsideCustomFusion) {
+  constexpr absl::string_view kHlo = R"(
+HloModule nested_async_in_fusion
+
+%sc_comp (p0: f32[8]) -> f32[8] {
+  %p0 = f32[8]{0} parameter(0)
+  ROOT %sc_cc = f32[8]{0} custom-call(%p0), custom_call_target="sc_kernel"
+}, execution_thread="sparsecore"
+
+%fused_comp (p0: f32[8]) -> f32[8] {
+  %p0 = f32[8]{0} parameter(0)
+  %call_start = ((f32[8]{0}), f32[8]{0}) call-start(%p0),
+    to_apply=%sc_comp, async_execution_thread="sparsecore"
+  %call_done = f32[8]{0} call-done(%call_start)
+  ROOT %tc_cc = f32[8]{0} custom-call(%call_done), custom_call_target="tc_kernel"
+}
+
+ENTRY %main (x: f32[8]) -> f32[8] {
+  %x = f32[8]{0} parameter(0)
+  ROOT %fusion = f32[8]{0} fusion(%x), kind=kCustom, calls=%fused_comp
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* sc_cc = FindInstruction(module.get(), "sc_cc");
+  const HloInstruction* tc_cc = FindInstruction(module.get(), "tc_cc");
+  ASSERT_NE(sc_cc, nullptr);
+  ASSERT_NE(tc_cc, nullptr);
+
+  DependencyHloOrdering dep_ordering(module.get());
+  EXPECT_TRUE(dep_ordering.ExecutesBefore(sc_cc, tc_cc));
+  EXPECT_FALSE(dep_ordering.ExecutesBefore(tc_cc, sc_cc));
+
+  HloSchedule schedule(module.get());
+  for (HloComputation* comp : module->MakeNonfusionComputations()) {
+    schedule.set_sequence(comp, comp->MakeInstructionPostOrder());
+  }
+  ASSERT_THAT(schedule.Verify(), IsOk());
+  SequentialHloOrdering seq_ordering(schedule);
+  EXPECT_TRUE(seq_ordering.ExecutesBefore(sc_cc, tc_cc));
+  EXPECT_FALSE(seq_ordering.ExecutesBefore(tc_cc, sc_cc));
+
+  HloComputation* fused_comp = module->GetComputationWithName("fused_comp");
+  ASSERT_NE(fused_comp, nullptr);
+  EXPECT_TRUE(IsFusionLaunchingAsyncComputation(fused_comp));
+  EXPECT_FALSE(IsFusionLaunchingAsyncComputation(
+      module->GetComputationWithName("sc_comp")));
+  EXPECT_FALSE(IsFusionLaunchingAsyncComputation(module->entry_computation()));
+}
+
+TEST_F(HloOrderingTest, NestedFusionLaunchingAsyncComputation) {
+  constexpr absl::string_view kHlo = R"(
+HloModule nested_fusion_async
+
+%sc_comp (p0: f32[8]) -> f32[8] {
+  %p0 = f32[8]{0} parameter(0)
+  ROOT %sc_cc = f32[8]{0} custom-call(%p0), custom_call_target="sc_kernel"
+}, execution_thread="sparsecore"
+
+%inner_fused (p0: f32[8]) -> f32[8] {
+  %p0 = f32[8]{0} parameter(0)
+  %call_start = ((f32[8]{0}), f32[8]{0}) call-start(%p0),
+    to_apply=%sc_comp, async_execution_thread="sparsecore"
+  ROOT %call_done = f32[8]{0} call-done(%call_start)
+}
+
+%outer_fused (p0: f32[8]) -> f32[8] {
+  %p0 = f32[8]{0} parameter(0)
+  %inner = f32[8]{0} fusion(%p0), kind=kCustom, calls=%inner_fused
+  ROOT %tc_cc = f32[8]{0} custom-call(%inner), custom_call_target="tc_kernel"
+}
+
+ENTRY %main (x: f32[8]) -> f32[8] {
+  %x = f32[8]{0} parameter(0)
+  ROOT %fusion = f32[8]{0} fusion(%x), kind=kCustom, calls=%outer_fused
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* sc_cc = FindInstruction(module.get(), "sc_cc");
+  const HloInstruction* tc_cc = FindInstruction(module.get(), "tc_cc");
+  ASSERT_NE(sc_cc, nullptr);
+  ASSERT_NE(tc_cc, nullptr);
+
+  DependencyHloOrdering dep_ordering(module.get());
+  EXPECT_TRUE(dep_ordering.ExecutesBefore(sc_cc, tc_cc));
+  EXPECT_FALSE(dep_ordering.ExecutesBefore(tc_cc, sc_cc));
+
+  HloSchedule schedule(module.get());
+  for (HloComputation* comp : module->MakeNonfusionComputations()) {
+    schedule.set_sequence(comp, comp->MakeInstructionPostOrder());
+  }
+  ASSERT_THAT(schedule.Verify(), IsOk());
+  SequentialHloOrdering seq_ordering(schedule);
+  EXPECT_TRUE(seq_ordering.ExecutesBefore(sc_cc, tc_cc));
+  EXPECT_FALSE(seq_ordering.ExecutesBefore(tc_cc, sc_cc));
+
+  HloComputation* inner_fused = module->GetComputationWithName("inner_fused");
+  HloComputation* outer_fused = module->GetComputationWithName("outer_fused");
+  ASSERT_NE(inner_fused, nullptr);
+  ASSERT_NE(outer_fused, nullptr);
+  EXPECT_TRUE(IsFusionLaunchingAsyncComputation(inner_fused));
+  EXPECT_TRUE(IsFusionLaunchingAsyncComputation(outer_fused));
+}
+
+TEST_F(HloOrderingTest, OrdinaryFusionWithCalleeIsNotOrderable) {
+  // A fusion whose only callee is an embedded computation (a reducer) is
+  // opaque to HloOrdering: it gets no reachability map.
+  constexpr absl::string_view kHlo = R"(
+HloModule reduce_fusion
+
+%add (a: f32[], b: f32[]) -> f32[] {
+  %a = f32[] parameter(0)
+  %b = f32[] parameter(1)
+  ROOT %add = f32[] add(%a, %b)
+}
+
+%fused_comp (p0: f32[8]) -> f32[] {
+  %p0 = f32[8]{0} parameter(0)
+  %c = f32[] constant(0)
+  ROOT %reduce = f32[] reduce(%p0, %c), dimensions={0}, to_apply=%add
+}
+
+ENTRY %main (x: f32[8]) -> f32[] {
+  %x = f32[8]{0} parameter(0)
+  ROOT %fusion = f32[] fusion(%x), kind=kInput, calls=%fused_comp
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* fused_comp = module->GetComputationWithName("fused_comp");
+  ASSERT_NE(fused_comp, nullptr);
+  EXPECT_FALSE(IsFusionLaunchingAsyncComputation(fused_comp));
+
+  DependencyHloOrdering dep_ordering(module.get());
+  EXPECT_THAT(dep_ordering.ToString(),
+              Not(HasSubstr("computation fused_comp")));
+}
+
 }  // namespace
 }  // namespace xla
