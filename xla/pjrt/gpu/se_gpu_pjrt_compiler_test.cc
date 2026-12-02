@@ -167,7 +167,7 @@ TEST(StreamExecutorGpuCompilerTest, TopologyNotSameXla) {
               IsOkAndHolds(PjRtDeviceDimensions{1, 3, 1}));
 
   TF_ASSERT_OK_AND_ASSIGN(auto computation, GetXlaComputation(kProgram));
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtExecutable> executable,
+  ASSERT_OK_AND_ASSIGN(xla::PjRtExecutableRef executable,
                        compiler.Compile(xla::CompileOptions(), computation,
                                         target_topology, client.get()));
 
@@ -256,7 +256,7 @@ TEST(StreamExecutorGpuCompilerTest, TopologyNotSameMlir) {
               IsOkAndHolds(PjRtDeviceDimensions{1, 3, 1}));
 
   ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<xla::PjRtExecutable> executable,
+      xla::PjRtExecutableRef executable,
       compiler.Compile(
           xla::CompileOptions(),
           MaybeOwningMlirModule(std::move(context), std::move(mlir_module)),
@@ -322,7 +322,7 @@ TEST(StreamExecutorGpuCompilerTest, SuccessMlirCanBeSerialized) {
       GetGpuTopology(kFakeDeviceName, 1, 1, 2, 10));
 
   TF_ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<xla::PjRtExecutable> executable,
+      xla::PjRtExecutableRef executable,
       compiler.Compile(
           xla::CompileOptions(),
           MaybeOwningMlirModule(std::move(context), std::move(mlir_module)),
@@ -423,7 +423,7 @@ TEST(StreamExecutorGpuCompilerTest, DevicelessCompilation) {
 
   ASSERT_OK_AND_ASSIGN(XlaComputation computation, GetXlaComputation(kProgram));
   ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtExecutable> executable,
+      PjRtExecutableRef executable,
       pjrt_compiler.Compile(CompileOptions(), computation, topology_description,
                             /*client=*/nullptr));
   EXPECT_THAT(executable->GetHloModules(),
@@ -484,7 +484,7 @@ TEST(StreamExecutorGpuCompilerTest, CrossCompilation) {
 
   ASSERT_OK_AND_ASSIGN(XlaComputation computation, GetXlaComputation(kProgram));
   ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtExecutable> executable,
+      PjRtExecutableRef executable,
       pjrt_compiler.Compile(CompileOptions(), computation, topology_description,
                             client.get()));
   EXPECT_THAT(executable->GetHloModules(),
@@ -538,7 +538,7 @@ TEST(StreamExecutorGpuCompilerTest, AutoLayoutIsPropagatedInCrossCompilation) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
                        GetStreamExecutorGpuClient(GpuClientOptions()));
   ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtExecutable> executable,
+      PjRtExecutableRef executable,
       pjrt_compiler.Compile(CompileOptions(), GetMlirModuleWithAutoLayout(),
                             topology_description, client.get()));
   ASSERT_NE(hlo_module, nullptr);
@@ -575,7 +575,7 @@ TEST(StreamExecutorGpuCompilerTest,
       });
 
   ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtExecutable> executable,
+      PjRtExecutableRef executable,
       pjrt_compiler.Compile(CompileOptions(), GetMlirModuleWithAutoLayout(),
                             topology_description, nullptr));
   ASSERT_NE(hlo_module, nullptr);
@@ -616,7 +616,7 @@ TEST(StreamExecutorGpuCompilerTest,
       ->set_xla_early_exit_with_layouts(true);
 
   ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtExecutable> executable,
+      PjRtExecutableRef executable,
       pjrt_compiler.Compile(options, GetMlirModuleWithAutoLayout(),
                             topology_description, nullptr));
   ASSERT_NE(hlo_module, nullptr);
@@ -760,7 +760,7 @@ TEST(StreamExecutorGpuCompilerTest,
           DebugOptions::EARLY_EXIT_POINT_AFTER_CONFIG_ASSIGNMENT);
 
   ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtExecutable> executable,
+      PjRtExecutableRef executable,
       pjrt_compiler.Compile(options, GetMlirModuleWithAutoLayout(),
                             topology_description, nullptr));
   ASSERT_NE(hlo_module, nullptr);
