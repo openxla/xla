@@ -6244,5 +6244,78 @@ ENTRY main {
                           Pair(HloOperandIndex{0, {1, 1}}, ShapeIndex{1})));
 }
 
+TEST_F(HloDataflowAnalysisTest, ValueOrderIndependentOfOnlineTopSortOrder) {
+  const Shape shape = ShapeUtil::MakeShape(F32, {});
+
+  auto populate_module = [&](HloModule& module, bool add_b_first) {
+    auto make_leaf = [&](absl::string_view name) {
+      HloComputation::Builder builder(name);
+      HloInstruction* p0 = builder.AddInstruction(
+          HloInstruction::CreateParameter(0, shape, "p0"));
+      builder.AddInstruction(
+          HloInstruction::CreateUnary(shape, HloOpcode::kNegate, p0));
+      return module.AddEmbeddedComputation(builder.Build());
+    };
+
+    HloComputation* leaf_a = nullptr;
+    HloComputation* leaf_b = nullptr;
+    if (add_b_first) {
+      leaf_b = make_leaf("leaf_b");
+      leaf_a = make_leaf("leaf_a");
+    } else {
+      leaf_a = make_leaf("leaf_a");
+      leaf_b = make_leaf("leaf_b");
+    }
+
+    HloComputation::Builder entry_builder("entry");
+    HloInstruction* p0 = entry_builder.AddInstruction(
+        HloInstruction::CreateParameter(0, shape, "p0"));
+    HloInstruction* ca = entry_builder.AddInstruction(
+        HloInstruction::CreateCall(shape, {p0}, leaf_a));
+    HloInstruction* cb = entry_builder.AddInstruction(
+        HloInstruction::CreateCall(shape, {p0}, leaf_b));
+    HloInstruction* sum = entry_builder.AddInstruction(
+        HloInstruction::CreateBinary(shape, HloOpcode::kAdd, ca, cb));
+    module.AddEntryComputation(entry_builder.Build(sum));
+  };
+
+  HloModule m1("test_module", HloModuleConfig());
+  HloModule m2("test_module", HloModuleConfig());
+  populate_module(m1, /*add_b_first=*/false);
+  populate_module(m2, /*add_b_first=*/true);
+
+  auto comp_names = [](const std::vector<HloComputation*>& comps) {
+    std::vector<std::string> names;
+    names.reserve(comps.size());
+    for (const HloComputation* comp : comps) {
+      names.push_back(std::string(comp->name()));
+    }
+    return names;
+  };
+  EXPECT_THAT(comp_names(m1.MakeComputationPostOrder(/*dfs_postorder=*/false)),
+              ElementsAre("leaf_a", "leaf_b", "entry"));
+  EXPECT_THAT(comp_names(m2.MakeComputationPostOrder(/*dfs_postorder=*/false)),
+              ElementsAre("leaf_b", "leaf_a", "entry"));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloDataflowAnalysis> a1,
+                       HloDataflowAnalysis::Run(m1));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloDataflowAnalysis> a2,
+                       HloDataflowAnalysis::Run(m2));
+
+  auto value_keys = [](const HloDataflowAnalysis& analysis) {
+    std::vector<std::string> keys;
+    keys.reserve(analysis.values().size());
+    for (const HloValue* val : analysis.values()) {
+      const HloInstruction* inst = val->instruction();
+      keys.push_back(absl::StrCat(inst->parent()->name(), ":",
+                                  HloOpcodeString(inst->opcode())));
+    }
+    return keys;
+  };
+  EXPECT_THAT(value_keys(*a1), ElementsAre("leaf_a:negate", "leaf_b:negate",
+                                           "entry:parameter", "entry:add"));
+  EXPECT_EQ(value_keys(*a1), value_keys(*a2));
+}
+
 }  // namespace
 }  // namespace xla

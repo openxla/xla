@@ -2705,5 +2705,106 @@ TEST(HloModuleTest, UpdateFromProtoPreservesAndClearsSchedule) {
   EXPECT_FALSE(module->has_schedule());
 }
 
+TEST(HloModuleTest, DfsPostOrderDeterministicAcrossTopSortOrders) {
+  const Shape shape = ShapeUtil::MakeShape(F32, {});
+
+  auto populate_module = [&](HloModule& module, bool add_b_first) {
+    auto make_leaf = [&](absl::string_view name) {
+      HloComputation::Builder builder(name);
+      HloInstruction* p0 = builder.AddInstruction(
+          HloInstruction::CreateParameter(0, shape, "p0"));
+      builder.AddInstruction(
+          HloInstruction::CreateUnary(shape, HloOpcode::kNegate, p0));
+      return module.AddEmbeddedComputation(builder.Build());
+    };
+
+    // Give `leaf_a` and `leaf_b` identical content so SortComputationsByContent
+    // ties on them, and add them in opposite order so `topological_sort_`
+    // orders them differently while the call graph and DFS post-order match.
+    HloComputation* leaf_a = nullptr;
+    HloComputation* leaf_b = nullptr;
+    if (add_b_first) {
+      leaf_b = make_leaf("leaf_b");
+      leaf_a = make_leaf("leaf_a");
+    } else {
+      leaf_a = make_leaf("leaf_a");
+      leaf_b = make_leaf("leaf_b");
+    }
+
+    HloComputation::Builder entry_builder("entry");
+    HloInstruction* p0 = entry_builder.AddInstruction(
+        HloInstruction::CreateParameter(0, shape, "p0"));
+    HloInstruction* ca = entry_builder.AddInstruction(
+        HloInstruction::CreateCall(shape, {p0}, leaf_a));
+    HloInstruction* cb = entry_builder.AddInstruction(
+        HloInstruction::CreateCall(shape, {p0}, leaf_b));
+    HloInstruction* sum = entry_builder.AddInstruction(
+        HloInstruction::CreateBinary(shape, HloOpcode::kAdd, ca, cb));
+    module.AddEntryComputation(entry_builder.Build(sum));
+  };
+
+  auto names_of = [](const std::vector<HloComputation*>& comps) {
+    std::vector<std::string> names;
+    names.reserve(comps.size());
+    for (const HloComputation* comp : comps) {
+      names.push_back(std::string(comp->name()));
+    }
+    return names;
+  };
+
+  auto proto_names_of = [](const HloModuleProto& proto) {
+    std::vector<std::string> names;
+    names.reserve(proto.computations_size());
+    for (const HloComputationProto& comp : proto.computations()) {
+      names.push_back(comp.name());
+    }
+    return names;
+  };
+
+  for (bool content_aware_sorting : {false, true}) {
+    SCOPED_TRACE(absl::StrCat("content_aware_sorting=", content_aware_sorting));
+    HloModuleConfig config;
+    config.set_content_aware_computation_sorting(content_aware_sorting);
+    HloModule m1("test_module", config);
+    HloModule m2("test_module", config);
+    populate_module(m1, /*add_b_first=*/false);
+    populate_module(m2, /*add_b_first=*/true);
+
+    // Sanity check that online topological sort produced distinct non-DFS
+    // orders for the two modules.
+    EXPECT_THAT(names_of(m1.MakeComputationPostOrder(/*dfs_postorder=*/false)),
+                ElementsAre("leaf_a", "leaf_b", "entry"));
+    EXPECT_THAT(names_of(m2.MakeComputationPostOrder(/*dfs_postorder=*/false)),
+                ElementsAre("leaf_b", "leaf_a", "entry"));
+
+    EXPECT_THAT(proto_names_of(m1.ToProto()),
+                ElementsAre("leaf_a", "leaf_b", "entry"));
+    EXPECT_THAT(proto_names_of(m2.ToProto()),
+                ElementsAre("leaf_a", "leaf_b", "entry"));
+
+    EXPECT_THAT(names_of(m1.MakeComputationSorted()),
+                ElementsAre("leaf_a", "leaf_b", "entry"));
+    EXPECT_THAT(names_of(m2.MakeComputationSorted()),
+                ElementsAre("leaf_a", "leaf_b", "entry"));
+    EXPECT_THAT(names_of(m1.MakeNonfusionComputationsSorted()),
+                ElementsAre("leaf_a", "leaf_b", "entry"));
+    EXPECT_THAT(names_of(m2.MakeNonfusionComputationsSorted()),
+                ElementsAre("leaf_a", "leaf_b", "entry"));
+
+    ASSERT_OK(m1.ReorderComputationsToPostOrder());
+    ASSERT_OK(m2.ReorderComputationsToPostOrder());
+    std::vector<std::string> m1_reordered;
+    for (const HloComputation* comp : m1.computations()) {
+      m1_reordered.push_back(std::string(comp->name()));
+    }
+    std::vector<std::string> m2_reordered;
+    for (const HloComputation* comp : m2.computations()) {
+      m2_reordered.push_back(std::string(comp->name()));
+    }
+    EXPECT_THAT(m1_reordered, ElementsAre("leaf_a", "leaf_b", "entry"));
+    EXPECT_THAT(m2_reordered, ElementsAre("leaf_a", "leaf_b", "entry"));
+  }
+}
+
 }  // namespace
 }  // namespace xla
