@@ -272,6 +272,8 @@ class PjRtRawClientInterface : public PJRT_RawClient {
 
   absl::Status DmaMap(void* data, size_t size);
 
+  absl::Status DmaMapFd(void* data, size_t size, int backing_fd);
+
   absl::Status DmaUnmap(void* data);
 
   bool IsDmaMapped(const void* data, int64_t transfer_size) const;
@@ -460,6 +462,19 @@ class PjRtRawClient : public PjRtRawClientInterface {
   // alignment requirements (most backends will require at least a page).
   virtual absl::Status DmaMap(void* data, size_t size) {
     return absl::UnimplementedError("DmaMap is not supported.");
+  }
+
+  // Experimental: Maps memory backed by `backing_fd` (from offset 0, covering
+  // `size` bytes via a `MAP_SHARED` mapping) for fast transfers. The caller
+  // retains ownership of `backing_fd` and must keep it open until `DmaMapFd`
+  // returns. Defaults to validating `backing_fd >= 0` and delegating to
+  // `DmaMap(data, size)`.
+  virtual absl::Status DmaMapFd(void* data, size_t size, int backing_fd) {
+    if (backing_fd < 0) {
+      return absl::InvalidArgumentError(
+          "DmaMapFd backing_fd must be non-negative.");
+    }
+    return DmaMap(data, size);
   }
 
   // Experimental: Unmaps memory for fast transfers. Caller is responsible to

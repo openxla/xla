@@ -191,14 +191,20 @@ typedef struct PJRT_RawClient_FunctionTable {
       PJRT_RawClient* client, PJRT_Memory* memory_space,
       size_t on_device_bytes_count, PJRT_RawBuffer** out_buffer,
       PJRT_FulfillAliasRawBufferCallback** out_fulfill_callback);
+  // Experimental: Maps memory backed by `backing_fd` (from offset 0, covering
+  // `size` bytes via a `MAP_SHARED` mapping) for fast transfers. The caller
+  // retains ownership of `backing_fd` (borrowed synchronously until
+  // `dma_map_fd` returns). May be absent (`struct_size` check) or `nullptr`
+  // on older implementations, in which case callers fall back to `dma_map`.
+  PJRT_NO_DISCARD PJRT_Error* (*dma_map_fd)(PJRT_RawClient* client, void* data,
+                                            size_t size, int backing_fd);
 } PJRT_RawClient_FunctionTable;
 
 struct PJRT_RawClient {
   const PJRT_RawClient_FunctionTable* vtable;
 };
 
-PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawClient_FunctionTable,
-                          create_raw_buffer_channel);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawClient_FunctionTable, dma_map_fd);
 PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawClient, vtable);
 
 #ifdef __cplusplus
