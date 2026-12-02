@@ -42,7 +42,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/optional_ref.h"
-#include "google/protobuf/text_format.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/DataLayout.h"
@@ -56,15 +55,9 @@ limitations under the License.
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/LLVM.h"
+#include "google/protobuf/text_format.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
-#include "tsl/platform/cpu_info.h"
-#include "tsl/platform/numbers.h"
-#include "tsl/platform/path.h"
-#include "tsl/platform/platform.h"
-#include "tsl/platform/protobuf.h"  // IWYU pragma: keep
-#include "tsl/profiler/lib/scoped_annotation.h"
-#include "tsl/profiler/lib/traceme.h"
 #include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
 #include "xla/backends/core/autotuner/in_memory_store.h"
@@ -295,6 +288,7 @@ limitations under the License.
 #include "xla/pjrt/distributed/key_value_store_interface.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
+#include "xla/service/collective_ops_utils.h"
 #include "xla/service/collective_utils.h"
 #include "xla/service/compilation_stats.h"
 #include "xla/service/compiled_module.h"
@@ -358,6 +352,13 @@ limitations under the License.
 #include "xla/util/split_proto/split_proto_reader.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/cpu_info.h"
+#include "tsl/platform/numbers.h"
+#include "tsl/platform/path.h"
+#include "tsl/platform/platform.h"
+#include "tsl/platform/protobuf.h"  // IWYU pragma: keep
+#include "tsl/profiler/lib/scoped_annotation.h"
+#include "tsl/profiler/lib/traceme.h"
 
 namespace xla {
 namespace gpu {
@@ -1105,7 +1106,9 @@ absl::Status RunCollectiveOptimizationPasses(
   collectives_pipeline.AddPass<LegalizeCollectiveDomain>();
   collectives_pipeline.AddPass<RaggedAllToAllCanonicalizer>();
 
-  if (debug_options.xla_gpu_unsupported_enable_ragged_all_to_all_decomposer()) {
+  const RaggedAllToAllImplSelection ragged_impl =
+      ResolveRaggedAllToAllImpl(debug_options);
+  if (ragged_impl.reference_decomposer) {
     collectives_pipeline.AddPass<RaggedAllToAllDecomposer>();
   }
 
@@ -1121,9 +1124,7 @@ absl::Status RunCollectiveOptimizationPasses(
   // `fast_interconnect_slice_size` can be 0 if the slice size is 0 and the
   // override flag is not set. In this case, we should not run the
   // RaggedAllToAllMultiHostDecomposer.
-  if (debug_options
-          .xla_gpu_unsupported_enable_ragged_all_to_all_multi_host_decomposer() &&  // NOLINT
-      fast_interconnect_slice_size > 0) {
+  if (ragged_impl.multi_host_decomposer && fast_interconnect_slice_size > 0) {
     collectives_pipeline.AddPass<RaggedAllToAllMultiHostDecomposer>(
         fast_interconnect_slice_size);
   }

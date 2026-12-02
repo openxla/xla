@@ -17,14 +17,13 @@ limitations under the License.
 
 #include "xla/debug_options_parsers.h"
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <cstdint>
 #include <limits>
 #include <string>
 #include <vector>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
@@ -744,6 +743,46 @@ TEST(PreferredBackendParsingTest, CaseInsensitive) {
   ParseFlagsFromEnvAndDieIfUnknown("XLA_FLAGS", flag_objects);
   EXPECT_EQ(debug_options.xla_autotuner_preferred_backend(),
             autotuner::Backend::UNSPECIFIED_BACKEND);
+}
+
+TEST(RaggedAllToAllImplParsingTest, CaseInsensitive) {
+  DebugOptions debug_options = DefaultDebugOptionsIgnoringFlags();
+  std::vector<tsl::Flag> flag_objects;
+  MakeDebugOptionsFlags(&flag_objects, &debug_options);
+
+  EXPECT_EQ(debug_options.xla_gpu_ragged_all_to_all_impl(),
+            DebugOptions::RAGGED_ALL_TO_ALL_IMPL_ONE_SHOT);
+
+  SetXlaFlagsEnvVar("--xla_gpu_ragged_all_to_all_impl=device_kernel");
+  ParseFlagsFromEnvAndDieIfUnknown("XLA_FLAGS", flag_objects);
+  EXPECT_EQ(debug_options.xla_gpu_ragged_all_to_all_impl(),
+            DebugOptions::RAGGED_ALL_TO_ALL_IMPL_DEVICE_KERNEL);
+
+  SetXlaFlagsEnvVar("--xla_gpu_ragged_all_to_all_impl=NCCL_FALLBACK");
+  ParseFlagsFromEnvAndDieIfUnknown("XLA_FLAGS", flag_objects);
+  EXPECT_EQ(debug_options.xla_gpu_ragged_all_to_all_impl(),
+            DebugOptions::RAGGED_ALL_TO_ALL_IMPL_NCCL_FALLBACK);
+
+  SetXlaFlagsEnvVar(
+      "--xla_gpu_ragged_all_to_all_impl=RAGGED_ALL_TO_ALL_IMPL_REFERENCE_"
+      "DECOMPOSER");
+  ParseFlagsFromEnvAndDieIfUnknown("XLA_FLAGS", flag_objects);
+  EXPECT_EQ(debug_options.xla_gpu_ragged_all_to_all_impl(),
+            DebugOptions::RAGGED_ALL_TO_ALL_IMPL_REFERENCE_DECOMPOSER);
+
+  SetXlaFlagsEnvVar("--xla_gpu_ragged_all_to_all_impl=gxl");
+  ParseFlagsFromEnvAndDieIfUnknown("XLA_FLAGS", flag_objects);
+  EXPECT_EQ(debug_options.xla_gpu_ragged_all_to_all_impl(),
+            DebugOptions::RAGGED_ALL_TO_ALL_IMPL_GXL);
+
+  SetXlaFlagsEnvVar("--xla_gpu_ragged_all_to_all_impl=one_shot");
+  ParseFlagsFromEnvAndDieIfUnknown("XLA_FLAGS", flag_objects);
+  EXPECT_EQ(debug_options.xla_gpu_ragged_all_to_all_impl(),
+            DebugOptions::RAGGED_ALL_TO_ALL_IMPL_ONE_SHOT);
+
+  const std::string usage = tsl::Flags::Usage("", flag_objects);
+  EXPECT_THAT(usage,
+              HasSubstr("--xla_gpu_ragged_all_to_all_impl=\"one_shot\""));
 }
 
 TEST(CollectivesModeParsingTest, CaseInsensitive) {
