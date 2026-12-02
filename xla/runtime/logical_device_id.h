@@ -18,7 +18,9 @@ limitations under the License.
 
 namespace xla {
 
-// A device's (replica ID, computation ID) pair in a device assignment.
+// Row and column in a DeviceAssignment. replica_id selects a copy of the
+// program. computation_id selects the SPMD partition within that replica.
+// For example, {1, 2} selects the third partition of the second replica.
 struct LogicalDeviceId {
   int replica_id;
   int computation_id;

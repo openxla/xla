@@ -79,6 +79,7 @@ limitations under the License.
 #include "xla/pjrt/proto/compile_options.pb.h"
 #include "xla/runtime/device_id.h"
 #include "xla/runtime/hang_watchdog.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
 #include "xla/service/device_assignment.h"
@@ -2052,7 +2053,7 @@ class RecordCollectiveParamsThunk : public Thunk {
     }
     if (coordinates_ != nullptr) {
       const auto& placement = params.collective_params->device_placement;
-      if (placement == nullptr) {
+      if (!placement.has_value()) {
         return absl::FailedPreconditionError("Missing device placement");
       }
       ABSL_ASSIGN_OR_RETURN(*coordinates_, placement->GetCoordinates());
@@ -2152,16 +2153,15 @@ TEST_F(GpuExecutableTest, CollectiveParamsUsesRunOptionsDeviceOrdinal) {
     exec_run_options.set_run_id(RunId(1));
     exec_run_options.set_device_ordinal(3);
     exec_run_options.set_physical_device_ordinal(0);
-    exec_run_options.set_device_assignment(&device_assn,
-                                           DeviceAssignment::LogicalID{1, 2});
-    // A scan would now return (0, 1), making use of the supplied ID observable.
+    exec_run_options.set_device_assignment(&device_assn, LogicalDeviceId{1, 2});
+    // The supplied hint still names the old coordinates for global device 42.
     std::swap(device_assn(1, 2), device_assn(0, 1));
     ServiceExecutableRunOptions run_opts(exec_run_options);
     ASSERT_OK(
         exec->ExecuteAsyncOnStream(&run_opts, std::vector<ExecutionInput>{}));
     EXPECT_THAT(recorded_local_device_id, Optional(LocalDeviceId(3)));
     EXPECT_THAT(recorded_global_device_id, Optional(GlobalDeviceId(42)));
-    EXPECT_THAT(recorded_coordinates, Optional(FieldsAre(1, 2, 2, 3)));
+    EXPECT_THAT(recorded_coordinates, Optional(FieldsAre(0, 1, 2, 3)));
   }
 
   // When `run_options.device_ordinal()` is unset (-1), `CollectiveParams`

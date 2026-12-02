@@ -154,6 +154,7 @@ limitations under the License.
 #include "xla/pjrt/utils.h"
 #include "xla/primitive_util.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/runtime/process_id.h"
 #include "xla/service/compiler.h"
 #include "xla/service/computation_layout.h"
@@ -1520,9 +1521,8 @@ PjRtStreamExecutorRawLoadedExecutable::Execute(
                   ->backend()
                   .eigen_intra_op_thread_pool_device()
             : nullptr);
-    run_options.set_device_assignment(
-        device_assignment.get(),
-        DeviceAssignment::LogicalID{replica, partition});
+    run_options.set_device_assignment(device_assignment.get(),
+                                      LogicalDeviceId{replica, partition});
     run_options.set_run_id(run_id);
     run_options.set_rng_seed(seed);
     run_options.set_gpu_executable_run_options(std::move(gpu_run_options));

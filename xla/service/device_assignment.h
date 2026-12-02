@@ -49,6 +49,7 @@ class DeviceAssignment : public Array2D<int64_t> {
   int replica_count() const { return height(); }
   int computation_count() const { return width(); }
 
+  // Retained for callers using the original nested type name.
   using LogicalID = LogicalDeviceId;
 
   int64_t DeviceId(int replica, int computation) const {
@@ -90,6 +91,8 @@ class DeviceAssignment : public Array2D<int64_t> {
 };
 
 // The executing device's position within the executable's device assignment.
+// For example, in the assignment [[9, 4, 8], [3, 6, 7]], device 7 is in
+// replica 1, partition 2, out of 2 replicas and 3 partitions.
 class DevicePlacement {
  public:
   struct Coordinates {
@@ -102,20 +105,26 @@ class DevicePlacement {
   // The assignment must outlive this placement.
   DevicePlacement(const DeviceAssignment& assignment, GlobalDeviceId device_id,
                   std::optional<LogicalDeviceId> logical_id = std::nullopt)
-      : assignment_(assignment),
+      : assignment_(&assignment),
         device_id_(device_id),
         logical_id_(logical_id) {}
 
-  // The first query uses the supplied logical ID or looks it up, then caches
-  // the coordinates or the lookup error.
-  absl::StatusOr<Coordinates> GetCoordinates() const;
+  DevicePlacement(DevicePlacement&& other) noexcept;
+  DevicePlacement& operator=(DevicePlacement&& other) noexcept;
+
+  // Uses the supplied logical ID if it identifies this device in the
+  // assignment. Otherwise looks up the device and caches the result.
+  const absl::StatusOr<Coordinates>& GetCoordinates() const;
 
  private:
-  const DeviceAssignment& assignment_;
+  absl::StatusOr<Coordinates> ResolveCoordinates() const;
+
+  const DeviceAssignment* assignment_;
   GlobalDeviceId device_id_;
   std::optional<LogicalDeviceId> logical_id_;
-  mutable absl::once_flag once_;
-  mutable absl::StatusOr<Coordinates> coordinates_;
+  // Moving preserves a completed lookup. The once_flag itself must be reset.
+  mutable std::optional<absl::once_flag> once_{std::in_place};
+  mutable std::optional<absl::StatusOr<Coordinates>> coordinates_;
 };
 
 }  // namespace xla

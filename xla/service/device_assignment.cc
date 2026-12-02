@@ -36,20 +36,43 @@ using absl::StrAppend;
 
 namespace xla {
 
-absl::StatusOr<DevicePlacement::Coordinates> DevicePlacement::GetCoordinates()
-    const {
-  absl::call_once(once_, [this] {
-    absl::StatusOr<LogicalDeviceId> id =
-        logical_id_ ? *logical_id_ : assignment_.LogicalIdForDevice(device_id_);
-    if (!id.ok()) {
-      coordinates_ = id.status();
-      return;
+DevicePlacement::DevicePlacement(DevicePlacement&& other) noexcept {
+  *this = std::move(other);
+}
+
+DevicePlacement& DevicePlacement::operator=(DevicePlacement&& other) noexcept {
+  if (this != &other) {
+    assignment_ = other.assignment_;
+    device_id_ = other.device_id_;
+    logical_id_ = other.logical_id_;
+    coordinates_ = std::move(other.coordinates_);
+    once_.emplace();
+  }
+  return *this;
+}
+
+const absl::StatusOr<DevicePlacement::Coordinates>&
+DevicePlacement::GetCoordinates() const {
+  absl::call_once(*once_, [this] {
+    if (!coordinates_.has_value()) {
+      coordinates_ = ResolveCoordinates();
     }
-    coordinates_ = Coordinates{id->replica_id, id->computation_id,
-                               assignment_.replica_count(),
-                               assignment_.computation_count()};
   });
-  return coordinates_;
+  return *coordinates_;
+}
+
+absl::StatusOr<DevicePlacement::Coordinates>
+DevicePlacement::ResolveCoordinates() const {
+  const int replicas = assignment_->replica_count();
+  const int partitions = assignment_->computation_count();
+  auto id = logical_id_;
+  if (!id || id->replica_id < 0 || id->replica_id >= replicas ||
+      id->computation_id < 0 || id->computation_id >= partitions ||
+      assignment_->DeviceId(id->replica_id, id->computation_id) !=
+          device_id_.value()) {
+    ABSL_ASSIGN_OR_RETURN(id, assignment_->LogicalIdForDevice(device_id_));
+  }
+  return Coordinates{id->replica_id, id->computation_id, replicas, partitions};
 }
 
 absl::StatusOr<DeviceAssignment::LogicalID>

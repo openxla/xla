@@ -16,7 +16,6 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/collective_params.h"
 
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <string>
 
@@ -31,6 +30,7 @@ limitations under the License.
 #include "xla/core/collectives/collectives_registry.h"
 #include "xla/executable_run_options.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/stream_executor/stream.h"
@@ -111,8 +111,7 @@ CollectiveParams::CollectiveParams(
     const absl::flat_hash_map<GlobalDeviceId, IncarnationId>* incarnations,
     int64_t collective_max_nchannels, int64_t p2p_max_nchannels,
     int local_device_count, bool collective_use_minimal_resource,
-    bool nccl_window_symmetric,
-    std::optional<DeviceAssignment::LogicalID> logical_id)
+    bool nccl_window_symmetric, std::optional<LogicalDeviceId> logical_id)
     : collectives(collectives),
       executor(executor),
       run_id(run_id),
@@ -129,8 +128,7 @@ CollectiveParams::CollectiveParams(
       collective_use_minimal_resource(collective_use_minimal_resource),
       nccl_window_symmetric(nccl_window_symmetric) {
   if (device_assn != nullptr) {
-    device_placement = std::make_unique<DevicePlacement>(
-        *device_assn, global_device_id, logical_id);
+    device_placement.emplace(*device_assn, global_device_id, logical_id);
   }
 }
 

@@ -32,6 +32,7 @@ limitations under the License.
 #include "xla/backends/cpu/collectives/in_process_collectives.h"
 #include "xla/executable_run_options.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/cpu/cpu_executable_run_options.h"
 #include "xla/service/device_assignment.h"
 #include "xla/stream_executor/stream.h"
@@ -132,15 +133,14 @@ Thunk::CollectiveExecuteParams::Create(
 Thunk::CollectiveExecuteParams::CollectiveExecuteParams(
     RunId run_id, int64_t local_device_ordinal, GlobalDeviceId global_device_id,
     const DeviceAssignment* device_assignment, CpuCollectives* collectives,
-    std::optional<DeviceAssignment::LogicalID> logical_id)
+    std::optional<LogicalDeviceId> logical_id)
     : run_id(run_id),
       local_device_ordinal(local_device_ordinal),
       global_device_id(global_device_id),
       device_assignment(device_assignment),
       collectives(collectives) {
   if (device_assignment != nullptr) {
-    device_placement = std::make_unique<DevicePlacement>(
-        *device_assignment, global_device_id, logical_id);
+    device_placement.emplace(*device_assignment, global_device_id, logical_id);
   }
 }
 

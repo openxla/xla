@@ -65,6 +65,7 @@ limitations under the License.
 #include "xla/pjrt/semaphore.h"
 #include "xla/pjrt/thread_pool_async_work_runner.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/compiler.h"
 #include "xla/service/cpu/cpu_executable.h"
@@ -341,7 +342,7 @@ class CpuPjRtRawLoadedExecutable : public PjRtRawLoadedExecutable {
 
   const PjRtCpuExecutable* executable_;
   std::shared_ptr<const DeviceAssignment> device_assignment_;
-  DeviceAssignment::LogicalID logical_device_id_;
+  LogicalDeviceId logical_device_id_;
   size_t num_addressable_devices_;
   LocalDeviceId local_device_id_;
   GlobalDeviceId global_device_id_;

@@ -1630,12 +1630,16 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
   } else {
     run_options.set_device_ordinal(global_device_id_.value());
   }
-  const bool use_loaded_id =
-      run_options.device_ordinal() == global_device_id_.value() ||
-      executable_->compile_options().compile_portable_executable;
-  run_options.set_device_assignment(
-      device_assignment_.get(),
-      use_loaded_id ? std::optional(logical_device_id_) : std::nullopt);
+  if (run_options.device_ordinal() != global_device_id_.value() &&
+      executable_->compile_options().compile_portable_executable) {
+    // A portable executable's singleton assignment follows the execution's
+    // process-index override.
+    auto assignment = std::make_shared<DeviceAssignment>(1, 1);
+    (*assignment)(0, 0) = run_options.device_ordinal();
+    device_assignment_ = std::move(assignment);
+  }
+  run_options.set_device_assignment(device_assignment_.get(),
+                                    logical_device_id_);
   if (cpu_execute_context != nullptr &&
       cpu_execute_context->collectives() != nullptr) {
     cpu_run_options->set_collectives(cpu_execute_context->collectives());

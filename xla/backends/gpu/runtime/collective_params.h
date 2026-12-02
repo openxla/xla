@@ -17,7 +17,6 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_RUNTIME_COLLECTIVE_PARAMS_H_
 
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -30,6 +29,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/executable_run_options.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/stream_executor/stream.h"
@@ -83,7 +83,7 @@ struct CollectiveParams {
   // `xla_gpu_experimental_cache_nccl_window_in_communicator`).
   bool cache_nccl_window_in_communicator = false;
 
-  std::unique_ptr<DevicePlacement> device_placement;
+  std::optional<DevicePlacement> device_placement;
 
  private:
   CollectiveParams(
@@ -96,8 +96,7 @@ struct CollectiveParams {
       const absl::flat_hash_map<GlobalDeviceId, IncarnationId>* incarnations,
       int64_t collective_max_nchannels, int64_t p2p_max_nchannels,
       int local_device_count, bool collective_use_minimal_resource,
-      bool nccl_window_symmetric = false,
-      std::optional<DeviceAssignment::LogicalID> logical_id = std::nullopt);
+      bool nccl_window_symmetric, std::optional<LogicalDeviceId> logical_id);
 };
 
 // The type of a kernel argument used by a collective kernel.
