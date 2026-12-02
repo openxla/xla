@@ -44,7 +44,7 @@ fi
 # same token authorizes cas/exec/bes on that cluster.
 cat >/dev/null
 
-token_url="${BB_RBE_TOKEN_URL:-https://token.bb-rbe.amd.com/v1/token}"
+token_url="${BB_RBE_TOKEN_URL:-https://token.bb-rbe.amd.com/token}"
 
 response=$(curl -fsS "$token_url")
 token=$(printf '%s' "$response" \
