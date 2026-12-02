@@ -2901,8 +2901,11 @@ TEST_F(AlgebraicSimplifierTest, DivOfPower) {
 }
 
 // Test that an integer A/pow(B,C) is kept: pow(B,-C) is not a reciprocal for
-// integers.
-TEST_F(AlgebraicSimplifierTest, IntegerDivOfPower) {
+// integers. The parameter is whether fast math is enabled.
+class IntegerDivOfPowerTest : public AlgebraicSimplifierTest,
+                              public ::testing::WithParamInterface<bool> {};
+
+TEST_P(IntegerDivOfPowerTest, IsKept) {
   const char* kModuleStr = R"hlo(
     HloModule m
     test {
@@ -2913,19 +2916,21 @@ TEST_F(AlgebraicSimplifierTest, IntegerDivOfPower) {
       ROOT d = s32[] divide(a, p)
     }
   )hlo";
-  for (bool fast_math : {false, true}) {
-    SCOPED_TRACE(fast_math);
-    ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
-    AlgebraicSimplifierOptions options = default_options_;
-    options.set_enable_fast_math(fast_math);
-    ASSERT_THAT(RunHloPass(AlgebraicSimplifier(options), m.get()),
-                absl_testing::IsOkAndHolds(false));
-    EXPECT_THAT(
-        m->entry_computation()->root_instruction(),
-        GmockMatch(m::Divide(m::Parameter(0),
-                             m::Power(m::Parameter(1), m::Parameter(2)))));
-  }
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
+  AlgebraicSimplifierOptions options = default_options_;
+  options.set_enable_fast_math(GetParam());
+  ASSERT_THAT(RunHloPass(AlgebraicSimplifier(options), m.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(
+      m->entry_computation()->root_instruction(),
+      GmockMatch(m::Divide(m::Parameter(0),
+                           m::Power(m::Parameter(1), m::Parameter(2)))));
 }
+
+INSTANTIATE_TEST_SUITE_P(All, IntegerDivOfPowerTest, ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "FastMath" : "NoFastMath";
+                         });
 
 // Test that broadcasting is done on the right step when simplifying A/pow(B,C)
 // to A*pow(B,-C).
@@ -11927,30 +11932,38 @@ TEST_F(AlgebraicSimplifierTest, CompareIota) {
                                   m::Broadcast(m::ConstantScalar(false)))));
 }
 
-TEST_F(AlgebraicSimplifierTest, CompareNonNegativeFloatWithZero) {
-  for (const char* opcode : {"abs", "exponential"}) {
-    SCOPED_TRACE(opcode);
-    const std::string hlo = absl::StrFormat(R"hlo(
-      HloModule m
-      ENTRY test {
-        p = f32[5] parameter(0)
-        nonnegative = f32[5] %s(p)
-        zero = f32[] constant(0)
-        broad = f32[5] broadcast(zero), dimensions={}
-        ge = pred[5] compare(nonnegative, broad), direction=GE
-        le = pred[5] compare(broad, nonnegative), direction=LE
-        lt = pred[5] compare(nonnegative, broad), direction=LT
-        gt = pred[5] compare(broad, nonnegative), direction=GT
-        ROOT result = (pred[5], pred[5], pred[5], pred[5]) tuple(ge, le, lt, gt)
-      })hlo",
-                                            opcode);
-    ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo));
-    ASSERT_THAT(RunHloPass(AlgebraicSimplifier(default_options_), m.get()),
-                absl_testing::IsOkAndHolds(false));
-    EXPECT_THAT(m->entry_computation()->root_instruction(),
-                GmockMatch(m::Tuple(m::Ge(), m::Le(), m::Lt(), m::Gt())));
-  }
+// The parameter is the opcode of the non-negative operand.
+class CompareNonNegativeFloatWithZeroTest
+    : public AlgebraicSimplifierTest,
+      public ::testing::WithParamInterface<const char*> {};
+
+TEST_P(CompareNonNegativeFloatWithZeroTest, IsKept) {
+  const std::string hlo = absl::StrFormat(R"hlo(
+    HloModule m
+    ENTRY test {
+      p = f32[5] parameter(0)
+      nonnegative = f32[5] %s(p)
+      zero = f32[] constant(0)
+      broad = f32[5] broadcast(zero), dimensions={}
+      ge = pred[5] compare(nonnegative, broad), direction=GE
+      le = pred[5] compare(broad, nonnegative), direction=LE
+      lt = pred[5] compare(nonnegative, broad), direction=LT
+      gt = pred[5] compare(broad, nonnegative), direction=GT
+      ROOT result = (pred[5], pred[5], pred[5], pred[5]) tuple(ge, le, lt, gt)
+    })hlo",
+                                          GetParam());
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo));
+  ASSERT_THAT(RunHloPass(AlgebraicSimplifier(default_options_), m.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(m->entry_computation()->root_instruction(),
+              GmockMatch(m::Tuple(m::Ge(), m::Le(), m::Lt(), m::Gt())));
 }
+
+INSTANTIATE_TEST_SUITE_P(All, CompareNonNegativeFloatWithZeroTest,
+                         ::testing::Values("abs", "exponential"),
+                         [](const ::testing::TestParamInfo<const char*>& info) {
+                           return std::string(info.param);
+                         });
 
 TEST_F(AlgebraicSimplifierTest, DoesNotFoldSignedIntegerAbsLtZero) {
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(R"(
