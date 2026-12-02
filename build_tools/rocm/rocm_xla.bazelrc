@@ -34,7 +34,8 @@ build:rocm_rbe --strategy=CppLink=local
 
 # Buildbarn (bb-rbe.amd.com) RBE backend. Shared by rocm_rbe_dev (mTLS
 # client certs) and rocm_rbe_internal (JWS bearer tokens); do not put
-# auth flags here.
+# auth flags here. Only reachable from the AMD internal network -- these
+# configs cannot be used outside of it.
 build:rocm_rbe_bb --config=rocm_rbe_base
 build:rocm_rbe_bb --remote_cache="grpcs://cas.bb-rbe.amd.com"
 build:rocm_rbe_bb --remote_executor="grpcs://exec.bb-rbe.amd.com"
@@ -53,9 +54,13 @@ build:rocm_rbe_dev --tls_certificate="/data/bb-rbe-ca.crt"
 
 # Buildbarn backend, authenticated via short-lived JWS bearer tokens from the
 # internal token.bb-rbe.amd.com service instead of mTLS client certs. No
-# local cert files required.
+# local cert files required. Bazel's default credential cache (30 min) is
+# well within the tokens' own validity window, so no
+# --credential_helper_cache_duration override is needed; the credential
+# helper forwards the token response's own "expires" field when present,
+# which takes precedence over the default anyway.
 build:rocm_rbe_internal --config=rocm_rbe_bb
-build:rocm_rbe_internal --credential_helper=*.bb-rbe.amd.com=%workspace%/build_tools/rocm/bb_rbe_credential_helper.sh
+build:rocm_rbe_internal --credential_helper=*.bb-rbe.amd.com=%workspace%/build_tools/rocm/bb_rbe_credential_helper.py
 
 # Dynamic execution config for ROCm RBE - races remote vs local with remote head start
 build:rocm_rbe_dynamic --jobs=50
