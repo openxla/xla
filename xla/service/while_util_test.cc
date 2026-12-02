@@ -754,5 +754,35 @@ ENTRY entry {
       ::testing::Optional(::testing::Eq(OriginalArray{"p2"})));
 }
 
+TEST_F(WhileUtilTest, MakeInstructionsLiveInPreservesWhileAttributes) {
+  const char* const hlo_string = R"(
+HloModule MakeInstructionsLiveInAttrs
+body {
+  ROOT p_body = (s32[]) parameter(0)
+}
+cond {
+  p_cond = (s32[]) parameter(0)
+  ROOT result = pred[] constant(true)
+}
+ENTRY entry {
+  p0 = s32[] parameter(0)
+  c = s32[] constant(1)
+  init = (s32[]) tuple(p0)
+  ROOT while = (s32[]) while(init), condition=cond, body=body, metadata={op_name="my_while"}, frontend_attributes={_xla_disable_while_loop_copies="true"}, backend_config={"known_trip_count":{"n":"4"}}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
+  HloInstruction* while_instr = m->entry_computation()->root_instruction();
+  HloInstruction* c = m->entry_computation()->GetInstructionWithName("c");
+  ASSERT_OK_AND_ASSIGN(auto result,
+                       WhileUtil::MakeInstructionsLiveIn(while_instr, {c}));
+  EXPECT_EQ(result.new_while_instr->metadata().op_name(), "my_while");
+  EXPECT_EQ(result.new_while_instr->frontend_attributes().map().at(
+                "_xla_disable_while_loop_copies"),
+            "true");
+  EXPECT_EQ(result.new_while_instr->raw_backend_config_string(),
+            while_instr->raw_backend_config_string());
+}
+
 }  // namespace
 }  // namespace xla

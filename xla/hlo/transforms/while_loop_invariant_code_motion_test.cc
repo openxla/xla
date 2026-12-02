@@ -1070,8 +1070,7 @@ ENTRY entry {
   EXPECT_EQ(hoisted_add->original_value()->ToString(), "{\"while.5#*/add.1\"}");
   ASSERT_NE(transformed_while->original_value(), nullptr);
   EXPECT_EQ(transformed_while->original_value()->ToString(),
-            "({\"while.5\" {0}}, {\"while.5\" {1}}, {\"while.5#*/c.1\"}, "
-            "{\"while.5#*/add.1\"})");
+            "({\"while.5\" {0}}, {\"while.5\" {1}}, {\"while.5#*/add.1\"})");
 }
 
 TEST_F(WhileLoopInvariantCodeMotionTest,
@@ -1131,7 +1130,7 @@ ENTRY entry {
             "{\"w1#*/add.1\"},[\"w1#*/inner#$\"]");
   ASSERT_NE(transformed_while->original_value(), nullptr);
   EXPECT_EQ(transformed_while->original_value()->ToString(),
-            "({\"while.5\" {0}}, {\"while.5\" {1}}, {\"w1#*/c.1\"}, "
+            "({\"while.5\" {0}}, {\"while.5\" {1}}, "
             "{\"w1#*/add.1\"}),[\"w1#$\"]");
 }
 
@@ -1310,5 +1309,465 @@ ENTRY entry {
               absl_testing::IsOkAndHolds(true));
 }
 
+TEST_F(WhileLoopInvariantCodeMotionTest,
+       OnlyHoistedValuesWithBodyUsersBecomeLiveIn) {
+  const char* const hlo_string = R"(
+HloModule OnlyHoistedWithBodyUsers
+body {
+  p = (s32[2], s32[2]) parameter(0)
+  gte0 = s32[2] get-tuple-element(p), index=0
+  c = s32[2] constant({1, 1})
+  add1 = s32[2] add(gte0, c)
+  add2 = s32[2] add(add1, c)
+  ROOT tuple = (s32[2], s32[2]) tuple(gte0, add2)
+}
+cond {
+  p = (s32[2], s32[2]) parameter(0)
+  ROOT result = pred[] constant(true)
+}
+ENTRY entry {
+  p0 = s32[2] parameter(0)
+  init = (s32[2], s32[2]) tuple(p0, p0)
+  ROOT w = (s32[2], s32[2]) while(init), condition=cond, body=body
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(
+      (WhileLoopInvariantCodeMotion{/*hoist_constants=*/true}.Run(m.get())),
+      absl_testing::IsOkAndHolds(true));
+  HloInstruction* w;
+  FindOnlyWhileInstruction(m->entry_computation(), &w);
+  // Only add2 feeds ROOT; c and add1 must not become extra live-in slots.
+  EXPECT_EQ(w->shape().tuple_shapes().size(), 3);
+}
+
+TEST_F(WhileLoopInvariantCodeMotionTest, HoistsPartitionIdAndDuplicateGte) {
+  const char* const hlo_string = R"(
+HloModule PartitionIdAndDupGte
+body {
+  p = (u32[4], u32[]) parameter(0)
+  gte0_a = u32[4] get-tuple-element(p), index=0
+  gte0_b = u32[4] get-tuple-element(p), index=0
+  pid = u32[] partition-id()
+  rid = u32[] replica-id()
+  idx = u32[] add(pid, rid)
+  ds = u32[1] dynamic-slice(gte0_b, idx), dynamic_slice_sizes={1}
+  bc = u32[] bitcast(ds)
+  ROOT tuple = (u32[4], u32[]) tuple(gte0_a, bc)
+}
+cond {
+  p = (u32[4], u32[]) parameter(0)
+  ROOT result = pred[] constant(true)
+}
+ENTRY entry {
+  t = u32[4] parameter(0)
+  z = u32[] constant(0)
+  init = (u32[4], u32[]) tuple(t, z)
+  ROOT w = (u32[4], u32[]) while(init), condition=cond, body=body
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
+  // With a size inflation ratio set (as in pre-fusion TPU passes), partition-id
+  // and replica-id are not exempted so collective pattern matchers (e.g.
+  // MatchReduceScatter) can still see them inside the loop.
+  EXPECT_THAT((WhileLoopInvariantCodeMotion{
+                   /*hoist_constants=*/false, /*hoist_reshapes=*/false,
+                   /*hoist_other=*/true, /*hoist_size_inflation_ratio=*/1.0f})
+                  .Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT((WhileLoopInvariantCodeMotion{/*hoist_constants=*/false,
+                                            /*hoist_reshapes=*/false,
+                                            /*hoist_other=*/true})
+                  .Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(m->entry_computation()->instructions(),
+              ::testing::Contains(op::DynamicSlice()));
+}
+
+TEST_F(WhileLoopInvariantCodeMotionTest, RespectsZeroAnalysisAllowance) {
+  const char* const hlo_string = R"(
+HloModule ZeroAllowance
+body {
+  p = (s32[2], s32[2]) parameter(0)
+  gte0 = s32[2] get-tuple-element(p), index=0
+  c = s32[2] constant({1, 1})
+  add = s32[2] add(gte0, c)
+  ROOT tuple = (s32[2], s32[2]) tuple(gte0, add)
+}
+cond {
+  p = (s32[2], s32[2]) parameter(0)
+  ROOT result = pred[] constant(true)
+}
+ENTRY entry {
+  p0 = s32[2] parameter(0)
+  init = (s32[2], s32[2]) tuple(p0, p0)
+  ROOT w = (s32[2], s32[2]) while(init), condition=cond, body=body
+}
+)";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.SetAnalysisAllowance("while-loop-invariant-code-motion", 0);
+  ASSERT_OK_AND_ASSIGN(auto m,
+                       ParseAndReturnVerifiedModule(hlo_string, config));
+  EXPECT_THAT(
+      (WhileLoopInvariantCodeMotion{/*hoist_constants=*/true}.Run(m.get())),
+      absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(WhileLoopInvariantCodeMotionTest, UpdatesScheduleWhenPresent) {
+  const char* const hlo_string = R"(
+HloModule ScheduledLicm, is_scheduled=true
+body {
+  p = (s32[2], s32[2]) parameter(0)
+  gte0 = s32[2] get-tuple-element(p), index=0
+  c = s32[2] constant({1, 1})
+  add = s32[2] add(gte0, c)
+  ROOT tuple = (s32[2], s32[2]) tuple(gte0, add)
+}
+cond {
+  p = (s32[2], s32[2]) parameter(0)
+  ROOT result = pred[] constant(true)
+}
+ENTRY entry {
+  p0 = s32[2] parameter(0)
+  init = (s32[2], s32[2]) tuple(p0, p0)
+  ROOT w = (s32[2], s32[2]) while(init), condition=cond, body=body
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_TRUE(m->has_schedule());
+  EXPECT_THAT(
+      (WhileLoopInvariantCodeMotion{/*hoist_constants=*/true}.Run(m.get())),
+      absl_testing::IsOkAndHolds(true));
+  EXPECT_TRUE(m->has_schedule());
+}
+
+TEST_F(WhileLoopInvariantCodeMotionTest,
+       PreserveFootprintHoistsMultiOpSubgraphWithBroadcast) {
+  const char* const hlo_string = R"(
+HloModule PreserveFootprintMultiOp
+max_fn {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT mx = f32[] maximum(a, b)
+}
+fused_sub_exp {
+  p0 = f32[4,8]{1,0} parameter(0)
+  p1 = f32[8]{0} parameter(1)
+  bcast = f32[4,8]{1,0} broadcast(p1), dimensions={1}
+  sub = f32[4,8]{1,0} subtract(p0, bcast)
+  ROOT exp = f32[4,8]{1,0} exponential(sub)
+}
+body {
+  p = (f32[4,8]{1,0}, f32[4,8]{1,0}) parameter(0)
+  inv = f32[4,8]{1,0} get-tuple-element(p), index=0
+  acc = f32[4,8]{1,0} get-tuple-element(p), index=1
+  neg_inf = f32[]{:T(128)} constant(-inf)
+  red = f32[8]{0} reduce(inv, neg_inf), dimensions={0}, to_apply=max_fn
+  fus = f32[4,8]{1,0} fusion(inv, red), kind=kLoop, calls=fused_sub_exp
+  other_red = f32[8]{0} reduce(acc, neg_inf), dimensions={0}, to_apply=max_fn
+  b_other = f32[4,8]{1,0} broadcast(other_red), dimensions={1}
+  next = f32[4,8]{1,0} add(fus, b_other)
+  ROOT tuple = (f32[4,8]{1,0}, f32[4,8]{1,0}) tuple(inv, next)
+}
+cond {
+  p = (f32[4,8]{1,0}, f32[4,8]{1,0}) parameter(0)
+  ROOT result = pred[] constant(true)
+}
+ENTRY entry {
+  p0 = f32[4,8]{1,0} parameter(0)
+  p1 = f32[4,8]{1,0} parameter(1)
+  init = (f32[4,8]{1,0}, f32[4,8]{1,0}) tuple(p0, p1)
+  w = (f32[4,8]{1,0}, f32[4,8]{1,0}) while(init), condition=cond, body=body
+  ROOT out = f32[4,8]{1,0} get-tuple-element(w), index=1
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT((WhileLoopInvariantCodeMotion{
+                   /*hoist_constants=*/false, /*hoist_reshapes=*/false,
+                   /*hoist_other=*/true,
+                   /*hoist_size_inflation_ratio=*/std::nullopt,
+                   ShapeUtil::ByteSizeOfElements, /*preserve_footprint=*/true})
+                  .Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
+  HloInstruction* w;
+  FindOnlyWhileInstruction(m->entry_computation(), &w);
+  EXPECT_THAT(w->while_body()->instructions(),
+              ::testing::Not(::testing::Contains(op::Fusion())));
+  EXPECT_THAT(m->entry_computation()->instructions(),
+              ::testing::Contains(op::Fusion()));
+}
+
+TEST_F(WhileLoopInvariantCodeMotionTest,
+       PreserveFootprintSkipsUnprofitableSplitTail) {
+  const char* const hlo_string = R"(
+HloModule PreserveFootprintSplitTail
+body {
+  p = (s32[4]{0}, s32[]{:T(128)}) parameter(0)
+  tbl = s32[4]{0} get-tuple-element(p), index=0
+  acc = s32[]{:T(128)} get-tuple-element(p), index=1
+  pid = u32[] partition-id()
+  ds = s32[1]{0} dynamic-slice(tbl, pid), dynamic_slice_sizes={1}
+  neg = s32[1]{0} negate(ds)
+  one = s32[1]{0} constant({1})
+  plus1 = s32[1]{0} add(neg, one)
+  neg_s = s32[]{:T(128)} bitcast(neg)
+  plus1_s = s32[]{:T(128)} bitcast(plus1)
+  tmp = s32[]{:T(128)} multiply(neg_s, acc)
+  next = s32[]{:T(128)} add(tmp, plus1_s)
+  ROOT tuple = (s32[4]{0}, s32[]{:T(128)}) tuple(tbl, next)
+}
+cond {
+  p = (s32[4]{0}, s32[]{:T(128)}) parameter(0)
+  ROOT result = pred[] constant(true)
+}
+ENTRY entry {
+  t = s32[4]{0} parameter(0)
+  z = s32[]{:T(128)} constant(0)
+  init = (s32[4]{0}, s32[]{:T(128)}) tuple(t, z)
+  w = (s32[4]{0}, s32[]{:T(128)}) while(init), condition=cond, body=body
+  ROOT out = s32[]{:T(128)} get-tuple-element(w), index=1
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT((WhileLoopInvariantCodeMotion{
+                   /*hoist_constants=*/false, /*hoist_reshapes=*/false,
+                   /*hoist_other=*/true,
+                   /*hoist_size_inflation_ratio=*/std::nullopt,
+                   ShapeUtil::ByteSizeOfElements, /*preserve_footprint=*/true})
+                  .Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(WhileLoopInvariantCodeMotionTest,
+       PreserveFootprintRejectsMultiOutputAndUnfreedFusions) {
+  const char* const hlo_string = R"(
+HloModule PreserveFootprintRejects
+fused_split {
+  p0 = f32[4,8]{1,0} parameter(0)
+  sl0 = f32[2,8]{1,0} slice(p0), slice={[0:2], [0:8]}
+  sl1 = f32[2,8]{1,0} slice(p0), slice={[2:4], [0:8]}
+  ROOT t = (f32[2,8]{1,0}, f32[2,8]{1,0}) tuple(sl0, sl1)
+}
+fused_cmp {
+  p0 = f32[2,8]{1,0} parameter(0)
+  c = f32[] constant(0)
+  b = f32[2,8]{1,0} broadcast(c), dimensions={}
+  ROOT cmp = pred[2,8]{1,0} compare(p0, b), direction=GT
+}
+body {
+  p = (f32[4,8]{1,0}, f32[2,8]{1,0}, f32[2,8]{1,0}) parameter(0)
+  split_in = f32[4,8]{1,0} get-tuple-element(p), index=0
+  shared_in = f32[2,8]{1,0} get-tuple-element(p), index=1
+  acc = f32[2,8]{1,0} get-tuple-element(p), index=2
+  split = (f32[2,8]{1,0}, f32[2,8]{1,0}) fusion(split_in), kind=kLoop, calls=fused_split
+  g0 = f32[2,8]{1,0} get-tuple-element(split), index=0
+  g1 = f32[2,8]{1,0} get-tuple-element(split), index=1
+  cmp = pred[2,8]{1,0} fusion(shared_in), kind=kLoop, calls=fused_cmp
+  var_sum = f32[2,8]{1,0} add(shared_in, acc)
+  t0 = f32[2,8]{1,0} add(g0, var_sum)
+  t1 = f32[2,8]{1,0} select(cmp, g1, t0)
+  ROOT tuple = (f32[4,8]{1,0}, f32[2,8]{1,0}, f32[2,8]{1,0}) tuple(split_in, shared_in, t1)
+}
+cond {
+  p = (f32[4,8]{1,0}, f32[2,8]{1,0}, f32[2,8]{1,0}) parameter(0)
+  ROOT result = pred[] constant(true)
+}
+ENTRY entry {
+  p0 = f32[4,8]{1,0} parameter(0)
+  p1 = f32[2,8]{1,0} parameter(1)
+  init = (f32[4,8]{1,0}, f32[2,8]{1,0}, f32[2,8]{1,0}) tuple(p0, p1, p1)
+  w = (f32[4,8]{1,0}, f32[2,8]{1,0}, f32[2,8]{1,0}) while(init), condition=cond, body=body
+  ROOT out = f32[2,8]{1,0} get-tuple-element(w), index=2
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT((WhileLoopInvariantCodeMotion{
+                   /*hoist_constants=*/false, /*hoist_reshapes=*/false,
+                   /*hoist_other=*/true,
+                   /*hoist_size_inflation_ratio=*/std::nullopt,
+                   ShapeUtil::ByteSizeOfElements, /*preserve_footprint=*/true})
+                  .Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(WhileLoopInvariantCodeMotionTest,
+       PreserveFootprintSkipsOptimizationBarrier) {
+  const char* const hlo_string = R"(
+HloModule PreserveFootprintOptBarrier
+body {
+  p = (f32[4]{0}, f32[4]{0}) parameter(0)
+  inv = f32[4]{0} get-tuple-element(p), index=0
+  acc = f32[4]{0} get-tuple-element(p), index=1
+  barrier = f32[4]{0} opt-barrier(inv)
+  next = f32[4]{0} add(barrier, acc)
+  ROOT tuple = (f32[4]{0}, f32[4]{0}) tuple(inv, next)
+}
+cond {
+  p = (f32[4]{0}, f32[4]{0}) parameter(0)
+  ROOT result = pred[] constant(true)
+}
+ENTRY entry {
+  p0 = f32[4]{0} parameter(0)
+  init = (f32[4]{0}, f32[4]{0}) tuple(p0, p0)
+  w = (f32[4]{0}, f32[4]{0}) while(init), condition=cond, body=body
+  ROOT out = f32[4]{0} get-tuple-element(w), index=1
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT((WhileLoopInvariantCodeMotion{
+                   /*hoist_constants=*/false, /*hoist_reshapes=*/false,
+                   /*hoist_other=*/true,
+                   /*hoist_size_inflation_ratio=*/std::nullopt,
+                   ShapeUtil::ByteSizeOfElements, /*preserve_footprint=*/true})
+                  .Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(WhileLoopInvariantCodeMotionTest, PreserveFootprintSkipsRootWhile) {
+  const char* const hlo_string = R"(
+HloModule PreserveFootprintRootWhile
+body {
+  p = (f32[4]{0}, f32[4]{0}) parameter(0)
+  inv = f32[4]{0} get-tuple-element(p), index=0
+  acc = f32[4]{0} get-tuple-element(p), index=1
+  inv_neg = f32[4]{0} negate(inv)
+  next = f32[4]{0} add(inv_neg, acc)
+  ROOT tuple = (f32[4]{0}, f32[4]{0}) tuple(inv, next)
+}
+cond {
+  p = (f32[4]{0}, f32[4]{0}) parameter(0)
+  ROOT result = pred[] constant(true)
+}
+ENTRY entry {
+  p0 = f32[4]{0} parameter(0)
+  init = (f32[4]{0}, f32[4]{0}) tuple(p0, p0)
+  ROOT w = (f32[4]{0}, f32[4]{0}) while(init), condition=cond, body=body
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT((WhileLoopInvariantCodeMotion{
+                   /*hoist_constants=*/false, /*hoist_reshapes=*/false,
+                   /*hoist_other=*/true,
+                   /*hoist_size_inflation_ratio=*/std::nullopt,
+                   ShapeUtil::ByteSizeOfElements, /*preserve_footprint=*/true})
+                  .Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(WhileLoopInvariantCodeMotionTest,
+       PreserveFootprintSkipsCopyDisabledWhile) {
+  const char* const hlo_string = R"(
+HloModule PreserveFootprintCopyDisabled
+body {
+  p = (f32[4]{0}, f32[4]{0}) parameter(0)
+  inv = f32[4]{0} get-tuple-element(p), index=0
+  acc = f32[4]{0} get-tuple-element(p), index=1
+  inv_neg = f32[4]{0} negate(inv)
+  next = f32[4]{0} add(inv_neg, acc)
+  ROOT tuple = (f32[4]{0}, f32[4]{0}) tuple(inv, next)
+}
+cond {
+  p = (f32[4]{0}, f32[4]{0}) parameter(0)
+  ROOT result = pred[] constant(true)
+}
+ENTRY entry {
+  p0 = f32[4]{0} parameter(0)
+  init = (f32[4]{0}, f32[4]{0}) tuple(p0, p0)
+  w = (f32[4]{0}, f32[4]{0}) while(init), condition=cond, body=body, frontend_attributes={xla_disable_while_loop_copies="true"}
+  ROOT out = f32[4]{0} get-tuple-element(w), index=1
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT((WhileLoopInvariantCodeMotion{
+                   /*hoist_constants=*/false, /*hoist_reshapes=*/false,
+                   /*hoist_other=*/true,
+                   /*hoist_size_inflation_ratio=*/std::nullopt,
+                   ShapeUtil::ByteSizeOfElements, /*preserve_footprint=*/true})
+                  .Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(WhileLoopInvariantCodeMotionTest,
+       PreserveFootprintRejectsByteInflation) {
+  const char* const hlo_string = R"(
+HloModule PreserveFootprintByteInflation
+body {
+  p = (bf16[4]{0}, f32[4]{0}) parameter(0)
+  inv = bf16[4]{0} get-tuple-element(p), index=0
+  acc = f32[4]{0} get-tuple-element(p), index=1
+  widened = f32[4]{0} convert(inv)
+  next = f32[4]{0} add(widened, acc)
+  ROOT tuple = (bf16[4]{0}, f32[4]{0}) tuple(inv, next)
+}
+cond {
+  p = (bf16[4]{0}, f32[4]{0}) parameter(0)
+  ROOT result = pred[] constant(true)
+}
+ENTRY entry {
+  p0 = bf16[4]{0} parameter(0)
+  p1 = f32[4]{0} parameter(1)
+  init = (bf16[4]{0}, f32[4]{0}) tuple(p0, p1)
+  w = (bf16[4]{0}, f32[4]{0}) while(init), condition=cond, body=body
+  ROOT out = f32[4]{0} get-tuple-element(w), index=1
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT((WhileLoopInvariantCodeMotion{
+                   /*hoist_constants=*/false, /*hoist_reshapes=*/false,
+                   /*hoist_other=*/true,
+                   /*hoist_size_inflation_ratio=*/std::nullopt,
+                   ShapeUtil::ByteSizeOfElements, /*preserve_footprint=*/true})
+                  .Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(WhileLoopInvariantCodeMotionTest,
+       PreserveFootprintHoistsTupleLoopFusionWhenConsumedInternally) {
+  const char* const hlo_string = R"(
+HloModule PreserveFootprintTupleFusion
+fused_split {
+  p0 = f32[4,8]{1,0} parameter(0)
+  sl0 = f32[2,8]{1,0} slice(p0), slice={[0:2], [0:8]}
+  sl1 = f32[2,8]{1,0} slice(p0), slice={[2:4], [0:8]}
+  ROOT t = (f32[2,8]{1,0}, f32[2,8]{1,0}) tuple(sl0, sl1)
+}
+body {
+  p = (f32[4,8]{1,0}, f32[2,8]{1,0}) parameter(0)
+  inv = f32[4,8]{1,0} get-tuple-element(p), index=0
+  acc = f32[2,8]{1,0} get-tuple-element(p), index=1
+  split = (f32[2,8]{1,0}, f32[2,8]{1,0}) fusion(inv), kind=kLoop, calls=fused_split
+  g0 = f32[2,8]{1,0} get-tuple-element(split), index=0
+  g1 = f32[2,8]{1,0} get-tuple-element(split), index=1
+  combined = f32[2,8]{1,0} add(g0, g1)
+  next = f32[2,8]{1,0} add(combined, acc)
+  ROOT tuple = (f32[4,8]{1,0}, f32[2,8]{1,0}) tuple(inv, next)
+}
+cond {
+  p = (f32[4,8]{1,0}, f32[2,8]{1,0}) parameter(0)
+  ROOT result = pred[] constant(true)
+}
+ENTRY entry {
+  p0 = f32[4,8]{1,0} parameter(0)
+  p1 = f32[2,8]{1,0} parameter(1)
+  init = (f32[4,8]{1,0}, f32[2,8]{1,0}) tuple(p0, p1)
+  w = (f32[4,8]{1,0}, f32[2,8]{1,0}) while(init), condition=cond, body=body
+  ROOT out = f32[2,8]{1,0} get-tuple-element(w), index=1
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT((WhileLoopInvariantCodeMotion{
+                   /*hoist_constants=*/false, /*hoist_reshapes=*/false,
+                   /*hoist_other=*/true,
+                   /*hoist_size_inflation_ratio=*/std::nullopt,
+                   ShapeUtil::ByteSizeOfElements, /*preserve_footprint=*/true})
+                  .Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
+  HloInstruction* w;
+  FindOnlyWhileInstruction(m->entry_computation(), &w);
+  EXPECT_THAT(w->while_body()->instructions(),
+              ::testing::Not(::testing::Contains(op::Fusion())));
+  EXPECT_THAT(m->entry_computation()->instructions(),
+              ::testing::Contains(op::Fusion()));
+}
 }  // namespace
 }  // namespace xla
