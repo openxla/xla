@@ -43,6 +43,14 @@ class HostMemoryAllocator {
     absl::AnyInvocable<absl::Status(std::optional<LocalDeviceId>, void*,
                                     size_t)>
         map_fn;
+    // Optional fd-backed mapping function for zero-copy cross-process sharing.
+    // `backing_fd` must be non-negative and back the entire buffer from offset
+    // 0 via a `MAP_SHARED` mapping. The caller retains ownership of
+    // `backing_fd` and must keep it open until `map_fd_fn` returns. Callers
+    // fall back to `map_fn` when unset or when no backing fd exists.
+    absl::AnyInvocable<absl::Status(std::optional<LocalDeviceId>, void*, size_t,
+                                    int /*backing_fd*/)>
+        map_fd_fn;
     absl::AnyInvocable<absl::Status(std::optional<LocalDeviceId>, void*)>
         unmap_fn;
   };
