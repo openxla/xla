@@ -1390,6 +1390,7 @@ xla_test(
         "//xla:autotune_results_proto_cc",
         "//xla/stream_executor:device_description_proto_cc",
         "//xla/stream_executor:stream_executor_h",
+        "//xla/stream_executor:target_gpu_compute_capability",
         "//xla/stream_executor/gpu:gpu_init",
         "//xla/tests:xla_internal_test_main",  # fixdeps: keep
         "//xla/tests:xla_test_backend_predicates",
