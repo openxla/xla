@@ -92,6 +92,7 @@ limitations under the License.
 #include "xla/pjrt/raw_pjrt_client.h"
 #include "xla/pjrt/staging_buffer.h"
 #include "xla/pjrt/strided_gather.h"
+#include "xla/pjrt/swap_raw_buffer.h"
 #include "xla/pjrt/tiled_linearizer.h"
 #include "xla/pjrt/transpose.h"
 #include "xla/pjrt/undonatable_common_pjrt_buffer.h"
@@ -872,7 +873,7 @@ absl::StatusOr<DeviceAssignment> CommonPjRtClient::GetDefaultDeviceAssignment(
       multi_slice_config);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> CommonPjRtClient::Compile(
+absl::StatusOr<PjRtExecutableRef> CommonPjRtClient::Compile(
     const XlaComputation& computation, CompileOptions options) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                         GetTopologyDescription());
@@ -884,12 +885,12 @@ CommonPjRtClient::CompileAndLoad(const XlaComputation& computation,
                                  CompileOptions options) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                         GetTopologyDescription());
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtExecutable> executable,
+  ABSL_ASSIGN_OR_RETURN(PjRtExecutableRef executable,
                         PjRtCompile(options, computation, *topology, this));
   return Load(std::move(executable), LoadOptions());
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> CommonPjRtClient::Compile(
+absl::StatusOr<PjRtExecutableRef> CommonPjRtClient::Compile(
     MaybeOwningMlirModule module, CompileOptions options) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                         GetTopologyDescription());
@@ -907,7 +908,7 @@ CommonPjRtClient::CompileAndLoad(MaybeOwningMlirModule module,
   }
   if (!is_async_compile) {
     ABSL_ASSIGN_OR_RETURN(
-        std::unique_ptr<PjRtExecutable> executable,
+        PjRtExecutableRef executable,
         PjRtCompile(options, std::move(module), *topology, this));
     return Load(std::move(executable), LoadOptions());
   }
@@ -990,7 +991,7 @@ CommonPjRtClient::CompileAndLoad(MaybeOwningMlirModule module,
   return std::unique_ptr<PjRtLoadedExecutable>(std::move(loaded_executable));
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
+absl::StatusOr<PjRtExecutableRef>
 CommonPjRtClient::DeserializeExecutableInternal(
     riegeli::Any<riegeli::Reader*> reader,
     std::optional<CompileOptions> options, bool for_load) {
@@ -1010,16 +1011,14 @@ CommonPjRtClient::DeserializeExecutableInternal(
                                    std::move(options), deserialize_options);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-CommonPjRtClient::DeserializeExecutable(absl::string_view serialized,
-                                        std::optional<CompileOptions> options) {
+absl::StatusOr<PjRtExecutableRef> CommonPjRtClient::DeserializeExecutable(
+    absl::string_view serialized, std::optional<CompileOptions> options) {
   return DeserializeExecutableInternal(
       std::make_unique<riegeli::StringReader<>>(serialized), std::move(options),
       /*for_load=*/false);
 }
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-CommonPjRtClient::DeserializeExecutable(const absl::Cord& serialized,
-                                        std::optional<CompileOptions> options) {
+absl::StatusOr<PjRtExecutableRef> CommonPjRtClient::DeserializeExecutable(
+    const absl::Cord& serialized, std::optional<CompileOptions> options) {
   return DeserializeExecutableInternal(
       std::make_unique<riegeli::CordReader<>>(&serialized), std::move(options),
       /*for_load=*/false);
@@ -2300,6 +2299,14 @@ void CommonPjRtRawBufferImpl::ScheduleCopyTo(
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
+  if (auto* dst_swap = dst_raw_buffer->down_cast<SwapRawBuffer>();
+      dst_swap != nullptr) {
+    dst_swap->ScheduleCopyFrom(
+        std::move(transfer_dependency_events), tsl::FormRef(this),
+        std::move(definition_event_promise), std::move(src_usage_event_promise),
+        std::move(allocation_event));
+    return;
+  }
   PjRtDeviceEventSpan events_span(transfer_dependency_events);
   CommonPjRtClient* client =
       absl::down_cast<CommonPjRtClient*>(memory_space()->client());
