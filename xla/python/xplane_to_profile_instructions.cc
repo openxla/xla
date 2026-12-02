@@ -28,9 +28,8 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
-#include "tsl/platform/protobuf.h"
-#include "tsl/profiler/protobuf/profiled_instructions.pb.h"
-#include "tsl/profiler/protobuf/xplane.pb.h"
+#include "xla/backends/profiler/gpu/gpu_kernel_launch.pb.h"
+#include "xla/backends/profiler/gpu/kernel_details_parser.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_profiling_utils.h"
 #include "xla/tsl/platform/env.h"
@@ -42,6 +41,9 @@ limitations under the License.
 #include "xla/tsl/profiler/utils/xplane_utils.h"
 #include "xla/tsl/profiler/utils/xplane_visitor.h"
 #include "xla/xla.pb.h"
+#include "tsl/platform/protobuf.h"
+#include "tsl/profiler/protobuf/profiled_instructions.pb.h"
+#include "tsl/profiler/protobuf/xplane.pb.h"
 
 namespace xla {
 
@@ -64,9 +66,13 @@ using tsl::profiler::XEventVisitor;
 using tsl::profiler::XLineVisitor;
 using tsl::profiler::XPlaneVisitor;
 using tsl::profiler::XStatVisitor;
+using xla::profiler::GpuKernelLaunchProto;
+using xla::profiler::MergeKernelLaunch;
+using xla::profiler::ParseKernelDetails;
 
 struct HloLatencySpan {
   int64_t start_ps, end_ps;
+  std::optional<GpuKernelLaunchProto> kernel_launch;
 };
 
 struct HloOpInstance {
@@ -95,6 +101,7 @@ struct HloModuleInfo {
 struct SumAndTotal {
   double sum = 0.0;
   int64_t total = 0;
+  std::optional<GpuKernelLaunchProto> kernel_launch;
 };
 
 // Records the latency of each HLO instruction in `hlo_latency_info`, and the
@@ -121,6 +128,7 @@ void GetXPlaneLatencyInfo(
           std::optional<std::string> hlo_module_name = std::nullopt;
           std::optional<int64_t> program_id = std::nullopt;
           std::optional<int64_t> scope_range_id = std::nullopt;
+          std::optional<GpuKernelLaunchProto> kernel_launch = std::nullopt;
 
           auto for_each_stat = [&](const XStatVisitor& stat) {
             if (stat.ValueCase() == tsl::profiler::XStat::VALUE_NOT_SET) return;
@@ -136,6 +144,9 @@ void GetXPlaneLatencyInfo(
             }
             if (stat.Name() == GetStatTypeStr(StatType::kScopeRangeId)) {
               scope_range_id = stat.IntValue();
+            }
+            if (stat.Name() == GetStatTypeStr(StatType::kKernelDetails)) {
+              kernel_launch = ParseKernelDetails(stat.StrOrRefValue());
             }
           };
           xevent.Metadata().ForEachStat(for_each_stat);
@@ -180,6 +191,9 @@ void GetXPlaneLatencyInfo(
                 std::min(it->second.start_ps, xevent.TimestampPs());
             it->second.end_ps =
                 std::max(it->second.end_ps, xevent.EndTimestampPs());
+          }
+          if (kernel_launch.has_value()) {
+            MergeKernelLaunch(*kernel_launch, &it->second.kernel_launch);
           }
         });
   });
@@ -289,6 +303,9 @@ absl::Status ConvertXplaneToProfiledInstructionsProto(
       SumAndTotal& stats = duration_stats[key.name_and_fingerprint];
       stats.sum += static_cast<double>(span.end_ps - span.start_ps) / 1e6;
       ++stats.total;
+      if (span.kernel_launch.has_value()) {
+        MergeKernelLaunch(*span.kernel_launch, &stats.kernel_launch);
+      }
     }
   }
 
@@ -304,6 +321,9 @@ absl::Status ConvertXplaneToProfiledInstructionsProto(
     auto* cost = profiled_instructions_proto->add_costs();
     cost->set_name(name);
     cost->set_cost_us(stats.sum / stats.total);
+    if (stats.kernel_launch.has_value()) {
+      cost->mutable_platform_specific_info()->PackFrom(*stats.kernel_launch);
+    }
   }
 
   return absl::OkStatus();

@@ -16,15 +16,41 @@ limitations under the License.
 #include "xla/python/aggregate_profile.h"
 
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/types/span.h"
-#include "tsl/profiler/protobuf/profiled_instructions.pb.h"
+#include "google/protobuf/any.pb.h"
+#include "xla/backends/profiler/gpu/gpu_kernel_launch.pb.h"
+#include "xla/backends/profiler/gpu/kernel_details_parser.h"
 #include "xla/python/xplane_to_profile_instructions.h"
+#include "tsl/profiler/protobuf/profiled_instructions.pb.h"
 
 namespace xla {
+namespace {
+
+// Merge the platform-specific info of op's profile's cost. GPU
+// kernel launches keep the widest launch, as within a single profile; info of
+// any other type keeps the first value seen.
+void MergePlatformSpecificInfo(const google::protobuf::Any& info,
+                               std::optional<google::protobuf::Any>* merged) {
+  if (!merged->has_value()) {
+    *merged = info;
+    return;
+  }
+  profiler::GpuKernelLaunchProto launch;
+  profiler::GpuKernelLaunchProto merged_launch;
+  if (!info.UnpackTo(&launch) || !(*merged)->UnpackTo(&merged_launch)) {
+    return;
+  }
+  std::optional<profiler::GpuKernelLaunchProto> widest = merged_launch;
+  profiler::MergeKernelLaunch(launch, &widest);
+  (*merged)->PackFrom(*widest);
+}
+
+}  // namespace
 
 void AggregateProfiledInstructionsProto(
     absl::Span<const tensorflow::profiler::ProfiledInstructionsProto> profiles,
@@ -35,10 +61,16 @@ void AggregateProfiledInstructionsProto(
   }
 
   absl::flat_hash_map<std::string, HloLatencyInfo> hlo_latency_info;
+  absl::flat_hash_map<std::string, std::optional<google::protobuf::Any>>
+      platform_specific_info;
   // Store costs information from each profile to the hash map.
   for (const auto& profile : profiles) {
     for (const auto& cost : profile.costs()) {
       hlo_latency_info[cost.name()].durations.emplace_back(cost.cost_us());
+      if (cost.has_platform_specific_info()) {
+        MergePlatformSpecificInfo(cost.platform_specific_info(),
+                                  &platform_specific_info[cost.name()]);
+      }
     }
   }
   for (const auto& iter : hlo_latency_info) {
@@ -52,6 +84,10 @@ void AggregateProfiledInstructionsProto(
 
     cost->set_cost_us(durations[index]);
     cost->set_name(iter.first);
+    if (auto it = platform_specific_info.find(iter.first);
+        it != platform_specific_info.end() && it->second.has_value()) {
+      *cost->mutable_platform_specific_info() = *it->second;
+    }
   }
 }
 

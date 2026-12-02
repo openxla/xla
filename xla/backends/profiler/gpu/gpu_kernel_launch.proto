@@ -1,0 +1,42 @@
+/* Copyright 2026 The OpenXLA Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+syntax = "proto3";
+
+package xla.profiler;
+
+// Launch configuration of a GPU kernel as recorded
+// by the profiler. Carried in the `platform_specific_info` of a
+// ProfiledInstructionsProto.InstructionCost. When the
+// instruction launched several kernels, this describes the one with the most
+// thread blocks, i.e. the one with the largest resource utilization.
+// Next ID: 6
+message GpuKernelLaunchProto {
+  // Thread blocks (CTAs) in the launch: grid_x * grid_y * grid_z.
+  //
+  // The SM count of the device is not recorded: consumers take it from the
+  // compilation target (`se::DeviceDescription::core_count()`). The SMs the
+  // kernel occupies are min(num_blocks, core_count). A launch with more blocks
+  // than SMs runs in waves and occupies every SM.
+  int64 num_blocks = 1;
+  // Threads per block: block_x * block_y * block_z.
+  int64 threads_per_block = 2;
+  int64 registers_per_thread = 3;
+  // Static plus dynamic shared memory per block.
+  int64 shared_memory_bytes = 4;
+  // Theoretical occupancy of one SM, in percent, as computed by the profiler
+  // from the launch configuration.
+  double theoretical_occupancy_pct = 5;
+}

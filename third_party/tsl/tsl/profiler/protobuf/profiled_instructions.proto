@@ -17,11 +17,17 @@ syntax = "proto3";
 
 package tensorflow.profiler;
 
+import "google/protobuf/any.proto";
+
 // Next ID: 3
 message ProfiledInstructionsProto {
+  // Next ID: 4
   message InstructionCost {
     string name = 1;
     double cost_us = 2;
+    // Records any info related to how an instruction in
+    // run on a specific platform.
+    google.protobuf.Any platform_specific_info = 3;
   }
   message Latency {
     string source = 1;
