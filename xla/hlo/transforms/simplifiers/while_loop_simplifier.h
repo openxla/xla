@@ -64,8 +64,13 @@ absl::StatusOr<bool> TryRemoveDeadWhileParams(HloInstruction* while_op);
 //
 class WhileLoopSimplifier : public HloModulePass {
  public:
-  explicit WhileLoopSimplifier(bool simplify_compare_instrs = false)
-      : simplify_compare_instrs_(simplify_compare_instrs) {}
+  // If `remove_dead_params_only` is true, only dead while-param removal runs
+  // (safe after layout assignment) and other simplifications (including
+  // `simplify_compare_instrs`) are skipped.
+  explicit WhileLoopSimplifier(bool simplify_compare_instrs = false,
+                               bool remove_dead_params_only = false)
+      : simplify_compare_instrs_(simplify_compare_instrs),
+        remove_dead_params_only_(remove_dead_params_only) {}
 
   ~WhileLoopSimplifier() override = default;
   static constexpr absl::string_view kName = "simplify-while-loops";
@@ -79,6 +84,9 @@ class WhileLoopSimplifier : public HloModulePass {
  private:
   // Whether to remove trivial compare instructions inside while loops.
   const bool simplify_compare_instrs_;
+  // Whether to only run dead while-param removal (safe after layout
+  // assignment).
+  const bool remove_dead_params_only_;
 };
 
 }  // namespace xla

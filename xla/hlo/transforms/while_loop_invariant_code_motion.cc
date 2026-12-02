@@ -72,6 +72,8 @@ bool WhileLoopInvariantCodeMotion::NotWorthHoistingIndividually(
     case HloOpcode::kBitcast:
     case HloOpcode::kBroadcast:
     case HloOpcode::kIota:
+    case HloOpcode::kPartitionId:
+    case HloOpcode::kReplicaId:
     case HloOpcode::kReverse:
     case HloOpcode::kSlice:
     case HloOpcode::kTranspose:
@@ -118,6 +120,7 @@ WhileLoopInvariantCodeMotion::TryHoistingInvariantInstructionsFromWhileBody(
   // Maps instructions in the while body to instructions hoisted outside the
   // while that compute the same value.
   flat_hash_map<HloInstruction*, HloInstruction*> hoisted_instructions;
+  flat_hash_set<HloInstruction*> hoisted_candidates;
 
   // Contains instructions that can be legally hoisted, but were deemed to be
   // unprofitable to be hoisted alone by NotWorthHoistingIndividually.  When we
@@ -128,12 +131,20 @@ WhileLoopInvariantCodeMotion::TryHoistingInvariantInstructionsFromWhileBody(
   // Invariant GTE's axiomatically satisfy the constraints for
   // unhoisted_invariant_instructions -- they can be legally hoisted, but there
   // is no benefit to hoisting them unless something that uses it is also
-  // hoisted.
+  // hoisted. Seed all GTEs matching invariant tuple indices so duplicate GTEs
+  // on the same slot are recognized.
+  flat_hash_set<int64_t> invariant_gte_indices;
   for (auto* instr : WhileUtil::GetInvariantGTEsForWhileBody(*while_body)) {
     if (instr->shape().IsArray()) {
+      invariant_gte_indices.insert(instr->tuple_index());
+    }
+  }
+  for (HloInstruction* user : while_body->parameter_instruction(0)->users()) {
+    if (user->opcode() == HloOpcode::kGetTupleElement &&
+        invariant_gte_indices.contains(user->tuple_index())) {
       // TODO(b/79147885): We should try to generalize this to tuples for
       // uniformity's sake, if nothing else.
-      InsertOrDie(&unhoisted_invariant_instructions, instr);
+      InsertOrDie(&unhoisted_invariant_instructions, user);
     }
   }
 
@@ -165,18 +176,19 @@ WhileLoopInvariantCodeMotion::TryHoistingInvariantInstructionsFromWhileBody(
     }
   }
 
-  // instructions_to_replace[i] is hoisted into a loop invariant instruction
-  // replacement_instructions[i].
+  // instructions_to_replace[i] is a hoisted candidate that may become live-in
+  // if it keeps any remaining users inside the while body.
   std::vector<HloInstruction*> instructions_to_replace;
-  std::vector<HloInstruction*> replacement_instructions;
 
   const auto is_invariant = [&](HloInstruction* op) {
     return op->opcode() == HloOpcode::kConstant ||
-           hoisted_instructions.contains(op) ||
+           hoisted_candidates.contains(op) ||
            unhoisted_invariant_instructions.contains(op);
   };
 
-  for (auto* instruction : while_body->MakeInstructionPostOrder()) {
+  const std::vector<HloInstruction*> post_order =
+      while_body->MakeInstructionPostOrder();
+  for (auto* instruction : post_order) {
     allowance->DeductCost(1);
     if (!allowance->ContinueAnalysis()) {
       return false;
@@ -202,7 +214,9 @@ WhileLoopInvariantCodeMotion::TryHoistingInvariantInstructionsFromWhileBody(
     }
 
     // Constants don't inflate, so size inflation check doesn't make sense for
-    // constants.
+    // constants. Do not exempt kPartitionId/kReplicaId here: hoisting
+    // f(partition-id) out of while bodies before collective fusion breaks
+    // MatchReduceScatter and similar collective pattern matchers.
     if (hoist_size_inflation_ratio_ &&
         instruction->opcode() != HloOpcode::kConstant) {
       // Check that hoisting the instruction doesn't cause a significant memory
@@ -249,51 +263,84 @@ WhileLoopInvariantCodeMotion::TryHoistingInvariantInstructionsFromWhileBody(
     }
 
     VLOG(2) << "Hoisting " << instruction->ToString(print_no_metadata);
-
-    HloInstruction* to_hoist = instruction;
-    auto is_hoisted = [&](HloInstruction* instr) {
-      return hoisted_instructions.count(instr);
-    };
-    auto get_hoisted = [&](HloInstruction* instr) {
-      return FindOrDie(hoisted_instructions, instr);
-    };
-    auto set_hoisted = [&](HloInstruction* old_instr,
-                           HloInstruction* new_instr) {
-      InsertOrDie(&hoisted_instructions, old_instr, new_instr);
-      CHECK_EQ(
-          unhoisted_invariant_instructions.erase(old_instr),
-          to_hoist != old_instr && old_instr->opcode() != HloOpcode::kConstant);
-    };
-    WhileUtil::CreateLoopInvariantCopy(to_hoist, while_instr, is_hoisted,
-                                       get_hoisted, set_hoisted);
-
+    hoisted_candidates.insert(instruction);
     instructions_to_replace.push_back(instruction);
-    replacement_instructions.push_back(
-        FindOrDie(hoisted_instructions, instruction));
   }
 
   if (instructions_to_replace.empty()) {
     return false;
   }
 
+  // Only hoisted instructions that still have a user remaining in the loop body
+  // (or are the root or dead) need a live-in while-tuple slot. Unhoisted
+  // instructions (e.g. constants or broadcasts) whose only users are removed
+  // will also be cleaned up by DCE, so walk in reverse post-order to find the
+  // full removed closure.
+  flat_hash_set<HloInstruction*> removed(instructions_to_replace.begin(),
+                                         instructions_to_replace.end());
+  auto only_feeds_removed = [&](const HloInstruction* instruction) {
+    return !instruction->IsDead() && !instruction->IsRoot() &&
+           !instruction->HasSideEffect() &&
+           instruction->opcode() != HloOpcode::kParameter &&
+           !instruction->HasControlDependencies() &&
+           absl::c_all_of(instruction->users(), [&](HloInstruction* user) {
+             return removed.contains(user);
+           });
+  };
+  for (auto it = post_order.rbegin(); it != post_order.rend(); ++it) {
+    if (only_feeds_removed(*it)) {
+      removed.insert(*it);
+    }
+  }
+
+  std::vector<HloInstruction*> live_in_instructions;
+  for (HloInstruction* instruction : instructions_to_replace) {
+    if (instruction->IsRoot() || instruction->IsDead() ||
+        absl::c_any_of(instruction->users(), [&](HloInstruction* user) {
+          return !removed.contains(user);
+        })) {
+      live_in_instructions.push_back(instruction);
+    }
+  }
+  if (live_in_instructions.empty()) {
+    return false;
+  }
+
+  auto is_hoisted = [&](HloInstruction* instr) {
+    return hoisted_instructions.contains(instr);
+  };
+  auto get_hoisted = [&](HloInstruction* instr) {
+    return FindOrDie(hoisted_instructions, instr);
+  };
+  auto set_hoisted = [&](HloInstruction* old_instr, HloInstruction* new_instr) {
+    InsertOrDie(&hoisted_instructions, old_instr, new_instr);
+  };
+  std::vector<HloInstruction*> live_in_replacements;
+  live_in_replacements.reserve(live_in_instructions.size());
+  for (HloInstruction* to_hoist : live_in_instructions) {
+    WhileUtil::CreateLoopInvariantCopy(to_hoist, while_instr, is_hoisted,
+                                       get_hoisted, set_hoisted);
+    live_in_replacements.push_back(FindOrDie(hoisted_instructions, to_hoist));
+  }
+
   ABSL_ASSIGN_OR_RETURN(
       WhileUtil::MakeInstructionsLiveInResult live_in_instructions_result,
-      WhileUtil::MakeInstructionsLiveIn(while_instr, replacement_instructions));
+      WhileUtil::MakeInstructionsLiveIn(while_instr, live_in_replacements));
 
   HloComputation* new_while_body =
       live_in_instructions_result.new_while_instr->while_body();
 
-  for (int i = 0; i < instructions_to_replace.size(); i++) {
+  for (int i = 0; i < live_in_instructions.size(); i++) {
     HloInstruction* instruction_to_replace_in_new_while =
         FindOrDie(live_in_instructions_result.while_body_instruction_map,
-                  instructions_to_replace[i]);
+                  live_in_instructions[i]);
     ABSL_RETURN_IF_ERROR(new_while_body->ReplaceInstruction(
         instruction_to_replace_in_new_while,
         live_in_instructions_result.while_body_live_in_values[i]));
   }
 
-  VLOG(1) << "Hoisted " << instructions_to_replace.size()
-          << " instructions from " << while_instr_name;
+  VLOG(1) << "Hoisted " << live_in_instructions.size() << " instructions from "
+          << while_instr_name;
 
   return true;
 }
@@ -301,6 +348,9 @@ WhileLoopInvariantCodeMotion::TryHoistingInvariantInstructionsFromWhileBody(
 absl::StatusOr<bool> WhileLoopInvariantCodeMotion::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
+  if (module->config().GetAnalysisAllowance(name()) == 0) {
+    return false;
+  }
   VLOG(3) << "HLO module before WhileLoopInvariantCodeMotion:";
   XLA_VLOG_LINES(3, module->ToString());
 
@@ -352,15 +402,19 @@ absl::StatusOr<bool> WhileLoopInvariantCodeMotion::RunImpl(
   }
 
   if (changed) {
+    if (module->has_schedule()) {
+      ABSL_RETURN_IF_ERROR(module->schedule().Update(execution_threads));
+    }
     // Run DCE if changed. This pass may create new while loops with new
     // computations and if we don't delete the old ones, we can have spurious
     // verification failures (e.g., the verifier may see multiple channel
     // instructions that have the same channel ids).
     HloDCE dce;
-    ABSL_RETURN_IF_ERROR(dce.Run(module).status());
+    ABSL_RETURN_IF_ERROR(dce.Run(module, execution_threads).status());
     // Simplify while loops after narrowing / widening.
     TupleSimplifier tuple_simplifier;
-    ABSL_RETURN_IF_ERROR(tuple_simplifier.Run(module).status());
+    ABSL_RETURN_IF_ERROR(
+        tuple_simplifier.Run(module, execution_threads).status());
   }
 
   if (changed) {

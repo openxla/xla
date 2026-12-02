@@ -1822,6 +1822,12 @@ absl::StatusOr<bool> WhileLoopSimplifier::RunImpl(
     // These optimizations should be fine even with send/recv nodes within the
     // loop.
 
+    if (remove_dead_params_only_) {
+      ABSL_ASSIGN_OR_RETURN(bool result, TryRemoveDeadWhileParams(while_op));
+      changed |= result;
+      continue;
+    }
+
     ABSL_ASSIGN_OR_RETURN(bool result,
                           TryRemoveRepeatedWhileTupleIndices(while_op));
     changed |= result;
@@ -1900,8 +1906,11 @@ absl::StatusOr<bool> WhileLoopSimplifier::RunImpl(
     }
   }
   if (changed) {
+    if (module->has_schedule()) {
+      ABSL_RETURN_IF_ERROR(module->schedule().Update(execution_threads));
+    }
     HloDCE dce;
-    ABSL_RETURN_IF_ERROR(dce.Run(module).status());
+    ABSL_RETURN_IF_ERROR(dce.Run(module, execution_threads).status());
   }
   XLA_VLOG_LINES(
       3, "WhileLoopSimplifier::RunImpl(), after:\n" + module->ToString());
