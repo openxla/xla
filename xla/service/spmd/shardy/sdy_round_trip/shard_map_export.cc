@@ -15,8 +15,11 @@ limitations under the License.
 
 #include "xla/service/spmd/shardy/sdy_round_trip/shard_map_export.h"
 
+#include <cstddef>
 #include <memory>
 
+#include "absl/container/flat_hash_map.h"
+#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -28,13 +31,17 @@ limitations under the License.
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Operation.h"
+#include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/Region.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/TypeRange.h"
+#include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/Pass/Pass.h"
@@ -47,6 +54,7 @@ limitations under the License.
 #include "shardy/dialect/sdy/ir/dialect.h"
 #include "shardy/dialect/sdy/ir/utils.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "xla/hlo/parallel/hlo_parallel_utils.h"
 #include "xla/service/spmd/shardy/constants.h"
 #include "xla/service/spmd/shardy/utils.h"
 
@@ -81,6 +89,20 @@ sdy::TensorShardingPerValueAttr localizeShardings(
   return sdy::TensorShardingPerValueAttr::get(context, localShardings);
 }
 
+// Computes a location-agnostic structural hash of an exported manual
+// computation body and its function type.
+size_t hashManualCompBody(mlir::Region& region, mlir::FunctionType funcType) {
+  llvm::hash_code hash = mlir::hash_value(funcType);
+  region.walk([&](mlir::Operation* op) {
+    hash = llvm::hash_combine(
+        hash, mlir::OperationEquivalence::computeHash(
+                  op, mlir::OperationEquivalence::ignoreHashValue,
+                  mlir::OperationEquivalence::ignoreHashValue,
+                  mlir::OperationEquivalence::Flags::IgnoreLocations));
+  });
+  return static_cast<size_t>(hash);
+}
+
 class SdyRoundTripShardMapExportPass
     : public mlir::PassWrapper<SdyRoundTripShardMapExportPass,
                                mlir::OperationPass<ModuleOp>> {
@@ -109,18 +131,37 @@ class SdyRoundTripShardMapExportPass
     mlir::SymbolTable& symbolTable =
         symbolTableCollection.getSymbolTable(moduleOp);
     auto rewriter = mlir::IRRewriter(moduleOp.getContext());
+    absl::flat_hash_map<size_t, llvm::SmallVector<FuncOp>> exportedBodies;
     moduleOp->walk([&](sdy::ManualComputationOp manualComputation) {
       rewriter.setInsertionPointToEnd(&moduleOp.getRegion().front());
       mlir::Location loc = manualComputation.getLoc();
       mlir::Region& manualCompBody = manualComputation.getBody();
-      mlir::TypeRange manualCompBodyArgTypes =
-          manualCompBody.getArgumentTypes();
-      mlir::TypeRange localResultTypes =
-          sdy::getBodyTerminatorOpOperandTypes(manualComputation);
-      auto funcOp = FuncOp::create(
-          rewriter, loc, kManualComputationFuncName,
-          rewriter.getFunctionType(manualCompBodyArgTypes, localResultTypes));
-      mlir::StringAttr funcName = symbolTable.insert(funcOp);
+      mlir::FunctionType funcType = rewriter.getFunctionType(
+          manualCompBody.getArgumentTypes(),
+          sdy::getBodyTerminatorOpOperandTypes(manualComputation));
+      auto funcOp =
+          FuncOp::create(rewriter, loc, kManualComputationFuncName, funcType);
+      sdy::inlineRegionAndConvertTerminatorOp<mlir::func::ReturnOp>(
+          manualCompBody, funcOp.getBody());
+
+      mlir::StringAttr funcName;
+      size_t bodyHash = hashManualCompBody(funcOp.getBody(), funcType);
+      llvm::SmallVector<FuncOp>& candidates = exportedBodies[bodyHash];
+      for (FuncOp existing : candidates) {
+        if (existing.getFunctionType() == funcType &&
+            mlir::OperationEquivalence::isRegionEquivalentTo(
+                &existing.getBody(), &funcOp.getBody(),
+                mlir::OperationEquivalence::Flags::IgnoreLocations)) {
+          funcName = existing.getSymNameAttr();
+          break;
+        }
+      }
+      if (funcName) {
+        rewriter.eraseOp(funcOp);
+      } else {
+        funcName = symbolTable.insert(funcOp);
+        candidates.push_back(funcOp);
+      }
 
       rewriter.setInsertionPoint(manualComputation);
       mlir::ValueRange operands = manualComputation->getOperands();
@@ -158,7 +199,7 @@ class SdyRoundTripShardMapExportPass
           }
         }
         auto globalToLocalShape = stablehlo::CustomCallOp::create(
-            rewriter, loc, manualCompBodyArgTypes, globalOperands);
+            rewriter, loc, funcType.getInputs(), globalOperands);
         globalToLocalShape.setCallTargetName(kGlobalToLocalShapeCallTargetName);
         // We mark `xla.sdy.GlobalToLocalShape` as side-effecting to avoid
         // CSE deduping it with another taking the same operands, as it would
@@ -186,10 +227,11 @@ class SdyRoundTripShardMapExportPass
         outShardings = sdy::inlineMesh(symbolTable, outShardings);
       }
 
-      auto callOp =
-          CallOp::create(rewriter, loc, localResultTypes, funcName, operands);
-      setFrontendAttribute(callOp, kXlaInlineableAttr,
-                           rewriter.getStringAttr("xla_late"));
+      auto callOp = CallOp::create(rewriter, loc, funcType.getResults(),
+                                   funcName, operands);
+      setFrontendAttribute(
+          callOp, parallel::kInlineableAttr,
+          rewriter.getStringAttr(parallel::kXlaLateInlinePolicy));
       if (enableHloShardingV3 && !outShardings.getShardings().empty()) {
         // The call op produces the local tensors, so it carries the local view
         // of the out shardings together with the manual axes. This is also the
@@ -220,8 +262,6 @@ class SdyRoundTripShardMapExportPass
         }
         results = localToGlobalShape->getResults();
       }
-      sdy::inlineRegionAndConvertTerminatorOp<mlir::func::ReturnOp>(
-          manualCompBody, funcOp.getBody());
       rewriter.replaceOp(manualComputation, results);
     });
   }
