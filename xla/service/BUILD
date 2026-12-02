@@ -1216,12 +1216,29 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "hlo_module_executable",
+    srcs = ["hlo_module_executable.cc"],
+    hdrs = ["hlo_module_executable.h"],
+    deps = [
+        ":computation_layout",
+        ":executable",
+        ":hlo_module_config",
+        "//xla:shape_util",
+        "//xla/hlo/ir:hlo",
+        "//xla/stream_executor:kernel_stats",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
 xla_cc_test(
     name = "executable_test",
     srcs = ["executable_test.cc"],
     deps = [
         ":executable",
         ":hlo_execution_profile",
+        ":hlo_module_executable",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "@com_google_absl//absl/status",
@@ -3847,15 +3864,6 @@ xla_cc_test(
         "//xla:xla_proto_cc",
         "//xla/hlo/testlib:test",
         "//xla/tests:xla_internal_test_main",
-    ],
-)
-
-cc_library(
-    name = "layout_normalization",
-    hdrs = ["layout_normalization.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/hlo/transforms/simplifiers:layout_normalization",
     ],
 )
 

@@ -144,18 +144,11 @@ struct OneProvider {
 };
 
 template <typename T>
-struct IsReal {
-  static constexpr bool value = std::numeric_limits<T>::is_specialized;
-};
-
-template <typename T>
-struct IsValidScalarType {
-  static constexpr bool value = IsReal<T>::value || is_complex_v<T>;
-};
+concept IsReal = std::numeric_limits<T>::is_specialized;
 
 template <typename NativeT>
 NativeT GetMaxImpl() {
-  if constexpr (IsReal<NativeT>::value) {
+  if constexpr (IsReal<NativeT>) {
     if constexpr (std::numeric_limits<NativeT>::has_infinity) {
       return std::numeric_limits<NativeT>::infinity();
     }
@@ -166,7 +159,7 @@ NativeT GetMaxImpl() {
 
 template <typename NativeT>
 NativeT GetMaxFiniteImpl() {
-  if constexpr (IsReal<NativeT>::value) {
+  if constexpr (IsReal<NativeT>) {
     return std::numeric_limits<NativeT>::max();
   }
   LOG(FATAL) << "No finite max value for given type.";
@@ -174,7 +167,7 @@ NativeT GetMaxFiniteImpl() {
 
 template <typename NativeT>
 NativeT GetMinImpl() {
-  if constexpr (IsReal<NativeT>::value) {
+  if constexpr (IsReal<NativeT>) {
     if constexpr (std::numeric_limits<NativeT>::has_infinity) {
       return -std::numeric_limits<NativeT>::infinity();
     }
@@ -201,15 +194,15 @@ struct MinProvider {
 };
 
 template <typename NativeT>
-std::enable_if_t<IsReal<NativeT>::value, NativeT> GetMaxElementImpl(
-    const LiteralBase& literal) {
+  requires IsReal<NativeT>
+NativeT GetMaxElementImpl(const LiteralBase& literal) {
   auto view = literal.data<NativeT>();
   return *absl::c_max_element(view);
 }
 
 template <typename NativeT>
-std::enable_if_t<!IsReal<NativeT>::value, NativeT> GetMaxElementImpl(
-    const LiteralBase& literal) {
+  requires(!IsReal<NativeT>)
+NativeT GetMaxElementImpl(const LiteralBase& literal) {
   LOG(FATAL) << "Unsupported type.";
 }
 
@@ -1332,8 +1325,41 @@ absl::StatusOr<Literal> MakeFakeLiteral(
     }
     return LiteralUtil::MakeTupleOwned(std::move(elements));
   }
+  if (shape.IsArray()) {
+    for (int64_t i = 0; i < shape.dimensions().size(); ++i) {
+      if (!shape.is_dynamic_dimension(i)) {
+        continue;
+      }
+      const int64_t bound = shape.dimensions(i);
+      if (bound == Shape::kUnboundedSize) {
+        return absl::InvalidArgumentError(
+            StrCat("Cannot make fake literal for shape ", shape.ToString(),
+                   " with unbounded dynamic dimension ", i));
+      }
+      if (bound > std::numeric_limits<int32_t>::max()) {
+        return absl::InvalidArgumentError(
+            StrCat("Dynamic dimension ", i, " bound ", bound, " in shape ",
+                   shape.ToString(), " exceeds INT32_MAX"));
+      }
+    }
+  }
+  // Literal construction leaves dynamic dimension sizes uninitialized;
+  // default them to their bounds so generated literals are well-formed.
+  auto set_dynamic_sizes_to_bounds = [](Literal& literal) {
+    if (!literal.shape().IsArray()) {
+      return;
+    }
+    const int64_t rank = literal.shape().dimensions().size();
+    for (int64_t i = 0; i < rank; ++i) {
+      if (literal.shape().is_dynamic_dimension(i)) {
+        literal.SetDynamicSize(i, literal.shape().dimensions(i));
+      }
+    }
+  };
   if (engine == nullptr) {
-    return Literal::CreateFromShape(shape);
+    Literal literal = Literal::CreateFromShape(shape);
+    set_dynamic_sizes_to_bounds(literal);
+    return literal;
   }
   // Clear tiles/element size in shape's layout before using it for creating
   // literal. Ensure a default layout is present first before mutating layout
@@ -1346,6 +1372,7 @@ absl::StatusOr<Literal> MakeFakeLiteral(
   new_shape.mutable_layout()->set_tail_padding_alignment_in_elements(1);
   new_shape.mutable_layout()->set_element_size_in_bits(0);
   Literal literal(new_shape);
+  set_dynamic_sizes_to_bounds(literal);
 
   ABSL_RETURN_IF_ERROR(primitive_util::PrimitiveTypeSwitch<absl::Status>(
       [&](auto primitive_type_constant) -> absl::Status {

@@ -51,7 +51,6 @@ cc_library(
         "spmd_partitioner_util_internal.h",
     ],
     deps = [
-        ":spmd_partitioner_util_internal",
         "//xla:array",
         "//xla:comparison_util",
         "//xla:literal",
@@ -264,10 +263,12 @@ cc_library(
     hdrs = ["schedule_aware_collective_ops_cse.h"],
     deps = [
         "//xla:shape_util",
+        "//xla:side_effect_util",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/pass:hlo_pass",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:statusor",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log",

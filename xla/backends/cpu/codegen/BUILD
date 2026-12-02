@@ -444,8 +444,6 @@ cc_library(
     srcs = ["polynomial_approximations.cc"],
     hdrs = ["polynomial_approximations.h"],
     deps = [
-        ":vector_ir_builder",
-        "//xla:xla_data_proto_cc",
         "//xla/codegen/intrinsic:string_interner",
         "//xla/codegen/intrinsic:vec_name_mangler",
         "//xla/service/llvm_ir:llvm_util",
@@ -463,19 +461,13 @@ cc_library(
     srcs = ["target_machine_features.cc"],
     hdrs = ["target_machine_features.h"],
     deps = [
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
         "//xla/backends/cpu:alignment",
         "//xla/codegen:device_spec",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings",
-        "@llvm-project//llvm:Analysis",
         "@llvm-project//llvm:MC",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:Target",
         "@llvm-project//llvm:TargetParser",
-        "@llvm-project//llvm:ir_headers",
     ],
 )
 
@@ -511,24 +503,6 @@ xla_cc_test(
 )
 
 cc_library(
-    name = "vector_ir_builder",
-    srcs = ["vector_ir_builder.cc"],
-    hdrs = ["vector_ir_builder.h"],
-    deps = [
-        ":target_machine_features",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/service/llvm_ir:llvm_util",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/types:span",
-        "@llvm-project//llvm:Core",
-        "@llvm-project//llvm:Support",
-    ],
-)
-
-cc_library(
     name = "kernel_api_ir_builder",
     srcs = ["kernel_api_ir_builder.cc"],
     hdrs = ["kernel_api_ir_builder.h"],
@@ -541,20 +515,14 @@ cc_library(
         "//xla/hlo/ir:hlo",
         "//xla/service:buffer_assignment",
         "//xla/service:hlo_module_config",
-        "//xla/service/llvm_ir:ir_array",
         "//xla/service/llvm_ir:llvm_util",
-        "//xla/tsl/platform:errors",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:ir_headers",
@@ -569,20 +537,11 @@ xla_cc_test(
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/backends/cpu:alignment",
-        "//xla/hlo/analysis:alias_info",
-        "//xla/hlo/analysis:hlo_ordering",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/parser:hlo_parser",
         "//xla/hlo/testlib:filecheck",
-        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/service:buffer_assignment",
-        "//xla/service:buffer_value",
-        "//xla/service:hlo_module_config",
-        "//xla/service:logical_buffer",
-        "//xla/service/cpu:cpu_executable",
-        "//xla/service/llvm_ir:ir_array",
         "//xla/service/llvm_ir:llvm_util",
-        "//xla/tsl/platform:statusor",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
@@ -955,6 +914,22 @@ xla_cc_test(
         ":symbol_name_util",
         "//xla/tsl/platform:statusor",
         "@com_google_googletest//:gtest_main",
+    ],
+)
+
+py_test(
+    name = "dot_fusion_test",
+    srcs = ["dot_fusion_test.py"],
+    strict_deps = True,
+    tags = [
+        "no_oss",
+    ],
+    deps = [
+        "//third_party/py/numpy",
+        "//xla/backends/cpu/testlib",
+        "//xla/codegen/testlib",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
     ],
 )
 

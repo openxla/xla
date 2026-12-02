@@ -2051,7 +2051,6 @@ cc_library(
     srcs = ["collective_kernel_thunk.cc"],
     hdrs = ["collective_kernel_thunk.h"],
     deps = [
-        ":all_reduce",
         ":annotation",
         ":buffer_allocations",
         ":collective_cliques",
@@ -2094,6 +2093,7 @@ cc_library(
         "//xla/stream_executor:stream",
         "//xla/stream_executor:stream_executor_h",
         "//xla/stream_executor:trace_command_buffer_factory",
+        "//xla/stream_executor/gpu:all_reduce_kernel",
         "//xla/stream_executor/gpu:collective_kernel_metadata",
         "//xla/tsl/util:safe_reinterpret_cast",
         "//xla/tsl/util:sorted_range",
@@ -3311,10 +3311,13 @@ xla_cc_test(
         ":collective_thunk",
         ":thunk",
         ":thunk_proto_cc",
+        "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/util/proto:parse_text_proto",
         "//xla/tsl/util/proto:proto_matchers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -4033,15 +4036,6 @@ xla_test(
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_library(
-    name = "shaped_slice",
-    hdrs = ["shaped_slice.h"],
-    # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
-    deps = [
-        "//xla/service:shaped_slice",
     ],
 )
 
@@ -5121,6 +5115,8 @@ xla_cc_test(
     deps = [
         ":async_thunk",
         ":collective_kernel_thunk",
+        ":collective_kernel_thunk_proto_cc",
+        ":collective_thunk_proto_cc",
         ":conditional_thunk",
         ":copy_thunk",
         ":custom_call_thunk",
@@ -5156,6 +5152,7 @@ xla_cc_test(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",  # fixdeps: keep
@@ -6596,6 +6593,7 @@ cc_library(
         "//xla/service:executable",
         "//xla/service:gpu_topology",
         "//xla/service:hlo_module_config",
+        "//xla/service:hlo_module_executable",
         "//xla/service:hlo_proto_cc",
         "//xla/service:hlo_value",
         "//xla/service:maybe_owning_device_address",

@@ -1773,6 +1773,97 @@ TEST_P(ShardyXLATest, ComputeOnStartDoneReshardAg) {
       op::Sharding("{devices=[2,1,2]<=[2,2]T(1,0) last_tile_dim_replicate}"));
 }
 
+constexpr char kNestedComputationsOnSparseCoreHlo[] = R"(
+    HloModule module
+
+    %branch_0 (arg: f32[8]) -> f32[8] {
+      %arg = f32[8] parameter(0)
+      ROOT %negate = f32[8] negate(%arg)
+    }, execution_thread="sparsecore"
+
+    %branch_1 (arg: f32[8]) -> f32[8] {
+      ROOT %arg = f32[8] parameter(0)
+    }, execution_thread="sparsecore"
+
+    %condition (arg: (s32[], f32[8])) -> pred[] {
+      %arg = (s32[], f32[8]) parameter(0)
+      %i = s32[] get-tuple-element(%arg), index=0
+      %limit = s32[] constant(4)
+      ROOT %lt = pred[] compare(%i, %limit), direction=LT
+    }, execution_thread="sparsecore"
+
+    %body (arg: (s32[], f32[8])) -> (s32[], f32[8]) {
+      %arg = (s32[], f32[8]) parameter(0)
+      %i = s32[] get-tuple-element(%arg), index=0
+      %one = s32[] constant(1)
+      %next = s32[] add(%i, %one)
+      %x = f32[8] get-tuple-element(%arg), index=1
+      %double = f32[8] add(%x, %x)
+      ROOT %tuple = (s32[], f32[8]) tuple(%next, %double)
+    }, execution_thread="sparsecore"
+
+    %sparsecore (flag: pred[], x: f32[8]) -> f32[8] {
+      %flag = pred[] parameter(0)
+      %x = f32[8] parameter(1)
+      %conditional = f32[8] conditional(%flag, %x, %x), true_computation=%branch_0, false_computation=%branch_1
+      %zero = s32[] constant(0)
+      %init = (s32[], f32[8]) tuple(%zero, %conditional)
+      %while = (s32[], f32[8]) while(%init), condition=%condition, body=%body
+      ROOT %result = f32[8] get-tuple-element(%while), index=1
+    }, execution_thread="sparsecore"
+
+    ENTRY %main (flag: pred[], x: f32[8]) -> f32[8] {
+      %flag = pred[] parameter(0)
+      %x = f32[8] parameter(1), sharding={devices=[2]<=[2]}
+      ROOT %call = f32[8] call(%flag, %x), to_apply=%sparsecore
+    })";
+
+// Computations nested in a non-main thread stay there after the round trip.
+TEST_P(ShardyXLATest, NestedComputationsKeepExecutionThread) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> module,
+      ParseAndReturnVerifiedModule(kNestedComputationsOnSparseCoreHlo));
+  runShardyWithStablehloImport(module.get());
+
+  const HloInstruction* conditional =
+      FindInstruction(module.get(), HloOpcode::kConditional);
+  ASSERT_NE(conditional, nullptr);
+  EXPECT_EQ(conditional->parent()->execution_thread(), "sparsecore");
+  for (const HloComputation* branch : conditional->branch_computations()) {
+    EXPECT_EQ(branch->execution_thread(), "sparsecore") << branch->name();
+  }
+  const HloInstruction* xlaWhile =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(xlaWhile, nullptr);
+  EXPECT_EQ(xlaWhile->parent()->execution_thread(), "sparsecore");
+  EXPECT_EQ(xlaWhile->while_condition()->execution_thread(), "sparsecore");
+  EXPECT_EQ(xlaWhile->while_body()->execution_thread(), "sparsecore");
+}
+
+// Without propagation, tuple args still trigger the MLIR round trip.
+TEST_P(ShardyXLATest, NestedComputationsKeepExecutionThreadWithoutPropagation) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> module,
+      ParseAndReturnVerifiedModule(kNestedComputationsOnSparseCoreHlo));
+  module->add_frontend_attribute(std::string(kUseTupleArgs), "t");
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/false);
+
+  const HloInstruction* conditional =
+      FindInstruction(module.get(), HloOpcode::kConditional);
+  ASSERT_NE(conditional, nullptr);
+  EXPECT_EQ(conditional->parent()->execution_thread(), "sparsecore");
+  for (const HloComputation* branch : conditional->branch_computations()) {
+    EXPECT_EQ(branch->execution_thread(), "sparsecore") << branch->name();
+  }
+  const HloInstruction* xlaWhile =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(xlaWhile, nullptr);
+  EXPECT_EQ(xlaWhile->parent()->execution_thread(), "sparsecore");
+  EXPECT_EQ(xlaWhile->while_condition()->execution_thread(), "sparsecore");
+  EXPECT_EQ(xlaWhile->while_body()->execution_thread(), "sparsecore");
+}
+
 struct RecordedInspectSharding {
   int callCount = 0;
   std::optional<HloSharding> sharding;
@@ -3215,6 +3306,35 @@ TEST_P(ShardyXLATest, CustomSPMDPartitioningCallbackErrorPropagated) {
       ShardyXLA(/*runSdyShardingPropagation=*/true, propagationOptions)
           .Run(manualModule.get()),
       StatusIs(absl::StatusCode::kUnknown, HasSubstr("already manual")));
+}
+
+TEST_P(ShardyXLATest, ConvertGlobalToLocalComplexReduceScatterAndPredConvert) {
+  const char* const hloString = R"(
+    HloModule complex_spmd, num_partitions=4
+
+    ENTRY %main {
+      %lhs = c64[8,16] parameter(0), sharding={devices=[1,4]<=[4]}
+      %rhs = c64[16,8] parameter(1), sharding={devices=[4,1]<=[4]}
+      %dot = c64[8,8] dot(%lhs, %rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={devices=[4,1]<=[4]}
+      %c128_in = c128[8,8] parameter(2), sharding={devices=[4,1]<=[4]}
+      %mask = pred[8,8] convert(%c128_in), sharding={devices=[4,1]<=[4]}
+      ROOT %out = (c64[8,8], pred[8,8]) tuple(%dot, %mask)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardy(module.get(), /*stablehloImport=*/true,
+            /*runSdyShardingPropagation=*/true, /*expectChanged=*/true,
+            propagationOptions);
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_TRUE(root->shape().IsTuple());
+  EXPECT_EQ(root->shape().tuple_shapes(0), ShapeUtil::MakeShape(C64, {2, 8}));
+  EXPECT_EQ(root->shape().tuple_shapes(1), ShapeUtil::MakeShape(PRED, {2, 8}));
+  EXPECT_THAT(root->operand(0), op::ReduceScatter());
+  EXPECT_THAT(root->operand(1), op::Compare());
 }
 
 // NOLINTEND(misc-override-with-different-visibility)
