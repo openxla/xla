@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_clone_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -416,8 +417,25 @@ absl::StatusOr<bool> CallOutliner::OutlineComputation(
   // externally defined value and is captured as a parameter to the outlined
   // computation. Post-order ensures that all internal dependencies are mapped
   // before their users are processed.
-  std::vector<HloInstruction*> instructions =
-      computation->MakeInstructionPostOrder();
+  //
+  // The traversal is rooted at the `_after` markers so that each block, i.e.
+  // everything its `_after` marker depends on that was not visited earlier, is
+  // contiguous in the order. Rooting it at arbitrary instructions without users
+  // (as `MakeInstructionPostOrder` does) could visit the `_before` markers of
+  // sibling blocks before either of their `_after` markers.
+  std::vector<HloInstruction*> instructions;
+  instructions.reserve(computation->instruction_count());
+  FunctionVisitor collector([&](HloInstruction* instruction) {
+    instructions.push_back(instruction);
+    return absl::OkStatus();
+  });
+  for (HloInstruction* instruction : computation->instructions()) {
+    if (IsAfterMarker(instruction)) {
+      ABSL_RETURN_IF_ERROR(
+          instruction->Accept(&collector, /*call_finish_visit=*/false));
+    }
+  }
+  ABSL_RETURN_IF_ERROR(computation->Accept(&collector));
 
   bool mutated = false;
   for (HloInstruction* instruction : instructions) {
