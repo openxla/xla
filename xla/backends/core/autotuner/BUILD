@@ -220,6 +220,7 @@ cc_library(
     srcs = ["config_assigner.cc"],
     hdrs = ["config_assigner.h"],
     deps = [
+        ":autotune_fingerprint",
         ":autotuner",
         ":autotuner_cache_interface",
         ":backends_proto_cc",
@@ -261,6 +262,7 @@ xla_cc_test(
     name = "config_assigner_test",
     srcs = ["config_assigner_test.cc"],
     deps = [
+        ":autotune_fingerprint",
         ":autotuner",
         ":autotuner_cache_interface",
         ":backends_proto_cc",
@@ -314,6 +316,7 @@ xla_cc_test(
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/service:executable",
+        "//xla/service:hlo_module_executable",
         "//xla/service:shaped_buffer",
         "//xla/stream_executor:device_description",
         "//xla/tsl/platform:env",
@@ -552,6 +555,7 @@ xla_cc_test(
         "//xla:shape_util",
         "//xla/hlo/ir:hlo",
         "//xla/service:executable",
+        "//xla/service:hlo_module_executable",
         "//xla/service:service_executable_run_options",
         "//xla/service:shaped_buffer",
         "//xla/tsl/platform:env",

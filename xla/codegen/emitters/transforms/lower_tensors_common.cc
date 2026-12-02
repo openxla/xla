@@ -963,6 +963,82 @@ struct RewriteTransferRead : OpRewritePattern<vector::TransferReadOp> {
   }
 };
 
+void CopyAliasAttrs(Operation* src, ml::StoreOp dst) {
+  if (auto alias_scope_attr = src->getAttrOfType<mlir::ArrayAttr>(
+          ml::LLVMDialect::getAliasScopesAttrName())) {
+    dst.setAliasScopesAttr(alias_scope_attr);
+  }
+  if (auto no_alias_attr = src->getAttrOfType<mlir::ArrayAttr>(
+          ml::LLVMDialect::getNoAliasAttrName())) {
+    dst.setNoaliasScopesAttr(no_alias_attr);
+  }
+}
+
+void EmitDirectScalarStore(Operation* op,
+                           TypedValue<mlir::RankedTensorType> tensor_dest,
+                           Value linear_index, Value scalar_value,
+                           mlir::ImplicitLocOpBuilder& b) {
+  ml::GEPOp gep = CreateGep(tensor_dest, linear_index, b);
+  mlir::LLVMTypeConverter converter(op->getContext());
+  Type llvm_type = converter.convertType(scalar_value.getType());
+  scalar_value =
+      scalar_value.getType().isIntOrFloat()
+          ? arith::BitcastOp::create(b, llvm_type, scalar_value)
+          : UnrealizedConversionCastOp::create(b, llvm_type, scalar_value)
+                .getResult(0);
+  auto store_op = ml::StoreOp::create(b, scalar_value, gep);
+  CopyAliasAttrs(op, store_op);
+}
+
+struct SubByteStoreParams {
+  Value byte_index;
+  Value inverse_mask;
+  Value shifted_value;
+};
+
+SubByteStoreParams PrepareSubByteStore(Value linear_index, Value scalar_value,
+                                       int sub_byte_width,
+                                       mlir::ImplicitLocOpBuilder& b) {
+  auto [byte_index, sub_byte_shift] =
+      GetSubByteIndex(linear_index, sub_byte_width, b);
+
+  Type ty = b.getI8Type();
+  if (scalar_value.getType() != b.getIntegerType(sub_byte_width)) {
+    scalar_value = arith::BitcastOp::create(b, b.getIntegerType(sub_byte_width),
+                                            scalar_value);
+  }
+  scalar_value = mlir::arith::ExtUIOp::create(b, ty, scalar_value);
+
+  // Mask of 1s in the sub-byte position & 0s elsewhere.
+  Value mask = mlir::arith::ShLIOp::create(
+      b, mlir::arith::ConstantIntOp::create(b, ty, (1 << sub_byte_width) - 1),
+      sub_byte_shift);
+  // Mask of 0s in the sub-byte position & 1s elsewhere.
+  Value inverse_mask = mlir::arith::XOrIOp::create(
+      b, mlir::arith::ConstantIntOp::create(b, ty, 0xff), mask);
+  Value shifted_value =
+      mlir::arith::ShLIOp::create(b, scalar_value, sub_byte_shift);
+  return {byte_index, inverse_mask, shifted_value};
+}
+
+void EmitSubByteNonAtomicStore(Operation* op,
+                               TypedValue<mlir::RankedTensorType> tensor_dest,
+                               Value linear_index, Value scalar_value,
+                               int sub_byte_width,
+                               mlir::ImplicitLocOpBuilder& b) {
+  SubByteStoreParams params =
+      PrepareSubByteStore(linear_index, scalar_value, sub_byte_width, b);
+
+  ml::GEPOp gep = CreateGep(tensor_dest, params.byte_index, b);
+  Value current_value = ml::LoadOp::create(b, b.getI8Type(), gep);
+  Value masked_out_current_value =
+      mlir::arith::AndIOp::create(b, current_value, params.inverse_mask);
+  Value new_value = mlir::arith::OrIOp::create(b, masked_out_current_value,
+                                               params.shifted_value);
+  auto store_op = ml::StoreOp::create(b, new_value, gep);
+  CopyAliasAttrs(op, store_op);
+}
+
 class RewriteTensorInsert : public OpRewritePattern<mlir::tensor::InsertOp> {
  public:
   RewriteTensorInsert(mlir::MLIRContext* context, bool atomic_sub_byte_inserts)
@@ -986,49 +1062,15 @@ class RewriteTensorInsert : public OpRewritePattern<mlir::tensor::InsertOp> {
     Type element_type = tensor_dest.getType().getElementType();
     std::optional<int> sub_byte_width = GetSubByteBitWidth(element_type);
     if (sub_byte_width) {
-      Value sub_byte_shift = nullptr;
-      std::tie(linear_index, sub_byte_shift) =
-          GetSubByteIndex(linear_index, *sub_byte_width, b);
-
-      Type ty = b.getI8Type();
-      if (scalar_value.getType() != b.getIntegerType(*sub_byte_width)) {
-        scalar_value = arith::BitcastOp::create(
-            b, b.getIntegerType(*sub_byte_width), scalar_value);
-      }
-      scalar_value = mlir::arith::ExtUIOp::create(b, ty, scalar_value);
-
-      // Mask of 1s in the sub-byte position & 0s elsewhere.
-      Value mask = mlir::arith::ShLIOp::create(
-          b,
-          mlir::arith::ConstantIntOp::create(b, ty, (1 << *sub_byte_width) - 1),
-          sub_byte_shift);
-      // Mask of 0s in the sub-byte position & 1s elsewhere.
-      Value inverse_mask = mlir::arith::XOrIOp::create(
-          b, mlir::arith::ConstantIntOp::create(b, ty, 0xff), mask);
-
-      Value shifted_value =
-          mlir::arith::ShLIOp::create(b, scalar_value, sub_byte_shift);
-
       if (!atomic_sub_byte_inserts_) {
         // On CPU, workgroup tiles are byte-aligned (see `GetWorkDimensions`),
         // so distinct threads never access the same byte.
-        auto gep = CreateGep(tensor_dest, linear_index, b);
-        Value current_value = ml::LoadOp::create(b, ty, gep);
-        Value masked_out_current_value =
-            mlir::arith::AndIOp::create(b, current_value, inverse_mask);
-        Value new_value = mlir::arith::OrIOp::create(
-            b, masked_out_current_value, shifted_value);
-        auto store_op = ml::StoreOp::create(b, new_value, gep);
-        if (auto alias_scope_attr = op->getAttrOfType<mlir::ArrayAttr>(
-                ml::LLVMDialect::getAliasScopesAttrName())) {
-          store_op.setAliasScopesAttr(alias_scope_attr);
-        }
-        if (auto no_alias_attr = op->getAttrOfType<mlir::ArrayAttr>(
-                ml::LLVMDialect::getNoAliasAttrName())) {
-          store_op.setNoaliasScopesAttr(no_alias_attr);
-        }
+        EmitSubByteNonAtomicStore(op, tensor_dest, linear_index, scalar_value,
+                                  *sub_byte_width, b);
         op.replaceAllUsesWith(op.getDest());
       } else {
+        SubByteStoreParams params =
+            PrepareSubByteStore(linear_index, scalar_value, *sub_byte_width, b);
         // We need to use directly op.getDest() as input, otherwise the
         // following rewrite might remove the only user of it.
         tensor_dest = op.getDest();
@@ -1037,7 +1079,7 @@ class RewriteTensorInsert : public OpRewritePattern<mlir::tensor::InsertOp> {
         // use the element type. Indexing is done by linear index, and GEP ops
         // don't care about the number of elements. The tensor types will
         // disappear completely after the LowerTensors pass.
-        Type tensor_ty = tensor_dest.getType().clone(ty);
+        Type tensor_ty = tensor_dest.getType().clone(b.getI8Type());
         auto tensor_dest_i8 =
             UnrealizedConversionCastOp::create(b, tensor_ty, tensor_dest)
                 .getResult(0);
@@ -1046,17 +1088,17 @@ class RewriteTensorInsert : public OpRewritePattern<mlir::tensor::InsertOp> {
         // to access the same memory location.
         SmallVector<Value, 1> rmw_indices;
         if (tensor_dest.getType().getRank() > 0) {
-          rmw_indices.push_back(
-              arith::IndexCastUIOp::create(b, b.getIndexType(), linear_index));
+          rmw_indices.push_back(arith::IndexCastUIOp::create(
+              b, b.getIndexType(), params.byte_index));
         }
         auto atomic_rmw = AtomicRMWOp::create(b, tensor_dest_i8, rmw_indices);
         mlir::ImplicitLocOpBuilder body_builder(atomic_rmw.getLoc(),
                                                 atomic_rmw.getBodyBuilder());
         Value current_value = atomic_rmw.getCurrentValue();
         Value masked_out_current_value = mlir::arith::AndIOp::create(
-            body_builder, current_value, inverse_mask);
+            body_builder, current_value, params.inverse_mask);
         Value new_value = mlir::arith::OrIOp::create(
-            body_builder, masked_out_current_value, shifted_value);
+            body_builder, masked_out_current_value, params.shifted_value);
         xla::YieldOp::create(body_builder, new_value);
         Value casted_result =
             UnrealizedConversionCastOp::create(b, tensor_dest.getType(),
@@ -1065,23 +1107,7 @@ class RewriteTensorInsert : public OpRewritePattern<mlir::tensor::InsertOp> {
         op.replaceAllUsesWith(casted_result);
       }
     } else {
-      auto gep = CreateGep(tensor_dest, linear_index, b);
-      mlir::LLVMTypeConverter converter(getContext());
-      auto llvm_type = converter.convertType(scalar_value.getType());
-      scalar_value =
-          scalar_value.getType().isIntOrFloat()
-              ? arith::BitcastOp::create(b, llvm_type, scalar_value)
-              : UnrealizedConversionCastOp::create(b, llvm_type, scalar_value)
-                    .getResult(0);
-      auto store_op = ml::StoreOp::create(b, scalar_value, gep);
-      if (auto alias_scope_attr = op->getAttrOfType<mlir::ArrayAttr>(
-              ml::LLVMDialect::getAliasScopesAttrName())) {
-        store_op.setAliasScopesAttr(alias_scope_attr);
-      }
-      if (auto no_alias_attr = op->getAttrOfType<mlir::ArrayAttr>(
-              ml::LLVMDialect::getNoAliasAttrName())) {
-        store_op.setNoaliasScopesAttr(no_alias_attr);
-      }
+      EmitDirectScalarStore(op, tensor_dest, linear_index, scalar_value, b);
       op.replaceAllUsesWith(op.getDest());
     }
 
@@ -1438,6 +1464,8 @@ std::optional<ml::AtomicBinOp> GetIntegralAtomicBinOp(AtomicRMWKind kind) {
   llvm_unreachable("unhandled AtomicRMWKind");
 }
 
+namespace {
+
 Value CreateBitcast(mlir::ImplicitLocOpBuilder& b, Value value, Type ty) {
   Type src_ty = value.getType();
   if (src_ty == ty) {
@@ -1490,13 +1518,16 @@ Value CreateBitcast(mlir::ImplicitLocOpBuilder& b, Value value, Type ty) {
   return ml::BitcastOp::create(b, ty, value);
 }
 
-namespace {
-
 int64_t GetAtomicTypeBitWidth(Type ty) {
   if (auto complex_ty = mlir::dyn_cast<mlir::ComplexType>(ty)) {
-    return static_cast<int64_t>(
-               complex_ty.getElementType().getIntOrFloatBitWidth()) *
-           2;
+    const int64_t component_bits =
+        complex_ty.getElementType().getIntOrFloatBitWidth();
+    // Sub byte fields are byte padded in `!llvm.struct<(T, T)>`, so only byte
+    // aligned power of two components pack contiguously into an atomic word.
+    if (component_bits < 8 || !llvm::isPowerOf2_64(component_bits)) {
+      return 0;
+    }
+    return component_bits * 2;
   }
   if (auto vec_ty = mlir::dyn_cast<mlir::VectorType>(ty)) {
     return vec_ty.getNumElements() *
@@ -1629,29 +1660,72 @@ AtomicWordAccess PrepareAtomicWordAccess(
                           addr,      shift,       mask};
 }
 
-bool CanLowerScalarOrComplexAsAtomicCAS(Operation* op,
-                                        TypedValue<mlir::RankedTensorType> dest,
-                                        ValueRange indices, Type result_ty,
+bool CanLowerScalarOrComplexAsAtomicCAS(Type result_ty,
                                         const LowerTensorsConfig& config) {
   if (mlir::isa<mlir::VectorType>(result_ty)) {
     return false;
   }
   int64_t result_size = GetAtomicTypeBitWidth(result_ty);
-  if (result_size <= 0 ||
+  if (result_size <= 0 || result_size > 128 ||
       (result_size != 6 && !llvm::isPowerOf2_64(result_size))) {
     return false;
   }
-  if (result_size <= 64) {
-    // A complex element only has the ABI alignment of its component type, but
-    // the atomic word that holds it must be aligned to the size of the word.
-    return !mlir::isa<mlir::ComplexType>(result_ty) ||
-           GetGuaranteedByteAlignment(dest, indices, op) >= result_size / 8;
+  return std::max(result_size, config.min_atomic_bit_width) <=
+         config.max_cas_bit_width;
+}
+
+void EmitAtomicCasStore(Operation* op, TypedValue<mlir::RankedTensorType> dest,
+                        ValueRange indices, Value value,
+                        const LowerTensorsConfig& config,
+                        mlir::PatternRewriter& rewriter) {
+  Location loc = op->getLoc();
+  Type element_type = value.getType();
+  AtomicWordAccess access = PrepareAtomicWordAccess(
+      op, dest, indices, element_type, config.min_atomic_bit_width, rewriter);
+  mlir::ImplicitLocOpBuilder b(loc, rewriter);
+  Value shifted_value;
+  Value direct_new_value;
+  if (access.small_type) {
+    Value cast_value = ml::ZExtOp::create(
+        b, access.atomic_ty,
+        CreateBitcast(b, value,
+                      rewriter.getIntegerType(
+                          static_cast<unsigned>(access.result_size))));
+    shifted_value = ml::ShlOp::create(b, cast_value, access.shift);
+  } else {
+    direct_new_value = CreateBitcast(b, value, access.atomic_ty);
   }
-  if (result_size == 128) {
-    return config.max_cas_bit_width >= 128 &&
-           GetGuaranteedByteAlignment(dest, indices, op) >= 16;
-  }
-  return false;
+
+  Value initial = CreateAtomicLoad(rewriter, loc, access.atomic_ty, access.addr,
+                                   config.atomic_load_store_ordering,
+                                   config.atomic_sync_scope);
+  scf::WhileOp::create(
+      rewriter, loc, TypeRange{access.atomic_ty}, ValueRange{initial},
+      [&](mlir::OpBuilder& builder, Location loop_loc, ValueRange values) {
+        mlir::ImplicitLocOpBuilder loop_b(loop_loc, builder);
+        Value old_value = values[0];
+        Value new_value =
+            access.small_type
+                ? ml::OrOp::create(
+                      loop_b, ml::AndOp::create(loop_b, old_value, access.mask),
+                      shifted_value)
+                      .getResult()
+                : direct_new_value;
+        Value cmpxchg = ml::AtomicCmpXchgOp::create(
+            loop_b, loop_loc, access.addr, old_value, new_value,
+            /*success_ordering=*/ml::AtomicOrdering::monotonic,
+            /*failure_ordering=*/ml::AtomicOrdering::monotonic,
+            config.atomic_sync_scope);
+        Value next = ml::ExtractValueOp::create(loop_b, cmpxchg, 0);
+        Value ok = ml::ExtractValueOp::create(loop_b, cmpxchg, 1);
+        Value low_bit = ml::ConstantOp::create(
+            loop_b, loop_b.getOneAttr(loop_b.getI1Type()));
+        Value not_ok = ml::XOrOp::create(loop_b, ok, low_bit);
+        scf::ConditionOp::create(loop_b, not_ok, ValueRange{next});
+      },
+      [](mlir::OpBuilder& builder, Location loop_loc, ValueRange values) {
+        scf::YieldOp::create(builder, loop_loc, values);
+      });
 }
 
 class RewriteAtomicStore : public OpRewritePattern<AtomicStoreOp> {
@@ -1674,105 +1748,42 @@ class RewriteAtomicStore : public OpRewritePattern<AtomicStoreOp> {
     Value value = op.getValue();
     Type element_type = value.getType();
 
-    if (config_.direct_scalar_atomics) {
-      if (auto complex_ty = mlir::dyn_cast<mlir::ComplexType>(element_type)) {
-        // The 64-bit store needs 8-byte alignment, but complex<f32> only has
-        // the 4-byte ABI alignment of f32.
-        if (complex_ty.getElementType().isF32() &&
-            GetGuaranteedByteAlignment(op.getDest(), op.getIndices(), op) >=
-                8) {
-          mlir::ImplicitLocOpBuilder b(loc, rewriter);
-          Value addr = CreateAtomicGep(op.getDest(), op.getIndices(), b);
-          Value store_value = CreateBitcast(b, value, b.getI64Type());
-          ml::StoreOp::create(rewriter, loc, store_value, addr,
-                              /*alignment=*/8,
-                              /*isVolatile=*/false, /*isNonTemporal=*/false,
-                              /*isInvariantGroup=*/false,
-                              config_.atomic_load_store_ordering,
-                              config_.atomic_sync_scope);
-          rewriter.replaceOp(op, op.getDest());
-          return success();
-        }
-      } else if (element_type.isIntOrFloat()) {
-        unsigned bit_width = element_type.getIntOrFloatBitWidth();
-        if (bit_width == 8 || bit_width == 16 || bit_width == 32 ||
-            bit_width == 64) {
-          mlir::ImplicitLocOpBuilder b(loc, rewriter);
-          Value addr = CreateAtomicGep(op.getDest(), op.getIndices(), b);
-          Value store_value = value;
-          bool is_llvm_atomic_type =
-              element_type.isSignlessInteger(bit_width) ||
-              element_type.isF16() || element_type.isBF16() ||
-              element_type.isF32() || element_type.isF64();
-          if (!is_llvm_atomic_type) {
-            store_value = arith::BitcastOp::create(
-                b, b.getIntegerType(bit_width), store_value);
-          }
-          ml::StoreOp::create(rewriter, loc, store_value, addr,
-                              /*alignment=*/bit_width / 8,
-                              /*isVolatile=*/false, /*isNonTemporal=*/false,
-                              /*isInvariantGroup=*/false,
-                              config_.atomic_load_store_ordering,
-                              config_.atomic_sync_scope);
-          rewriter.replaceOp(op, op.getDest());
-          return success();
+    const int64_t bit_width = GetAtomicTypeBitWidth(element_type);
+    const int64_t store_bits = bit_width == 1 ? 8 : bit_width;
+    if (store_bits >= config_.min_atomic_bit_width &&
+        store_bits <= config_.max_direct_atomic_store_bit_width &&
+        llvm::isPowerOf2_64(store_bits)) {
+      mlir::ImplicitLocOpBuilder b(loc, rewriter);
+      Value addr = CreateAtomicGep(op.getDest(), op.getIndices(), b);
+      Value store_value = value;
+      if (bit_width == 1) {
+        store_value = arith::ExtUIOp::create(b, b.getI8Type(), value);
+      } else {
+        const bool is_llvm_atomic_type =
+            element_type.isSignlessInteger(store_bits) ||
+            element_type.isF16() || element_type.isBF16() ||
+            element_type.isF32() ||
+            (element_type.isF64() && !config_.bitcast_fp64_atomic_store);
+        if (!is_llvm_atomic_type) {
+          store_value = CreateBitcast(b, value, b.getIntegerType(store_bits));
         }
       }
+      ml::StoreOp::create(rewriter, loc, store_value, addr,
+                          /*alignment=*/static_cast<unsigned>(store_bits / 8),
+                          /*isVolatile=*/false, /*isNonTemporal=*/false,
+                          /*isInvariantGroup=*/false,
+                          config_.atomic_load_store_ordering,
+                          config_.atomic_sync_scope);
+      rewriter.replaceOp(op, op.getDest());
+      return success();
     }
 
-    if (!CanLowerScalarOrComplexAsAtomicCAS(op, op.getDest(), op.getIndices(),
-                                            element_type, config_)) {
+    if (!CanLowerScalarOrComplexAsAtomicCAS(element_type, config_)) {
       return rewriter.notifyMatchFailure(
           op, "unsupported atomic word size for target atomicCAS");
     }
-    AtomicWordAccess access =
-        PrepareAtomicWordAccess(op, op.getDest(), op.getIndices(), element_type,
-                                config_.min_atomic_bit_width, rewriter);
-    mlir::ImplicitLocOpBuilder b(loc, rewriter);
-    Value shifted_value;
-    Value direct_new_value;
-    if (access.small_type) {
-      Value cast_value = ml::ZExtOp::create(
-          b, access.atomic_ty,
-          CreateBitcast(b, value,
-                        rewriter.getIntegerType(
-                            static_cast<unsigned>(access.result_size))));
-      shifted_value = ml::ShlOp::create(b, cast_value, access.shift);
-    } else {
-      direct_new_value = CreateBitcast(b, value, access.atomic_ty);
-    }
-
-    Value initial = CreateAtomicLoad(
-        rewriter, loc, access.atomic_ty, access.addr,
-        config_.atomic_load_store_ordering, config_.atomic_sync_scope);
-    scf::WhileOp::create(
-        rewriter, loc, TypeRange{access.atomic_ty}, ValueRange{initial},
-        [&](mlir::OpBuilder& builder, Location loop_loc, ValueRange values) {
-          mlir::ImplicitLocOpBuilder loop_b(loop_loc, builder);
-          Value old_value = values[0];
-          Value new_value =
-              access.small_type
-                  ? ml::OrOp::create(
-                        loop_b,
-                        ml::AndOp::create(loop_b, old_value, access.mask),
-                        shifted_value)
-                        .getResult()
-                  : direct_new_value;
-          Value cmpxchg = ml::AtomicCmpXchgOp::create(
-              loop_b, loop_loc, access.addr, old_value, new_value,
-              /*success_ordering=*/ml::AtomicOrdering::monotonic,
-              /*failure_ordering=*/ml::AtomicOrdering::monotonic,
-              config_.atomic_sync_scope);
-          Value next = ml::ExtractValueOp::create(loop_b, cmpxchg, 0);
-          Value ok = ml::ExtractValueOp::create(loop_b, cmpxchg, 1);
-          Value low_bit = ml::ConstantOp::create(
-              loop_b, loop_b.getOneAttr(loop_b.getI1Type()));
-          Value not_ok = ml::XOrOp::create(loop_b, ok, low_bit);
-          scf::ConditionOp::create(loop_b, not_ok, ValueRange{next});
-        },
-        [](mlir::OpBuilder& builder, Location loop_loc, ValueRange values) {
-          scf::YieldOp::create(builder, loop_loc, values);
-        });
+    EmitAtomicCasStore(op, op.getDest(), op.getIndices(), value, config_,
+                       rewriter);
     rewriter.replaceOp(op, op.getDest());
     return success();
   }
@@ -1796,8 +1807,9 @@ bool CanLowerVectorAsAtomicCAS(AtomicRMWOp op, mlir::VectorType vector_type,
   }
   int64_t total_bits = vector_type.getNumElements() * elem_bits;
   bool valid_word_size =
-      total_bits == 32 || total_bits == 64 ||
-      (config.min_atomic_bit_width <= 16 && total_bits == 16);
+      total_bits <= config.max_cas_bit_width &&
+      (total_bits == 32 || total_bits == 64 ||
+       (config.min_atomic_bit_width <= 16 && total_bits == 16));
   if (!valid_word_size) {
     return false;
   }
@@ -1842,7 +1854,6 @@ class RewriteAtomicRMW : public OpRewritePattern<AtomicRMWOp> {
             op, "cannot lower cross lane vector atomic_rmw via atomicCAS");
       }
     } else if (!CanLowerScalarOrComplexAsAtomicCAS(
-                   op, op.getInput(), op.getIndices(),
                    op.getCurrentValue().getType(), config_)) {
       return rewriter.notifyMatchFailure(
           op, "unsupported atomic word size for target atomicCAS");
@@ -1991,7 +2002,7 @@ class RewriteAtomicRMW : public OpRewritePattern<AtomicRMWOp> {
   LogicalResult rewriteAsDirectIntAtomicRMW(
       AtomicRMWOp op, const AtomicModifierParameters& modifier_parameters,
       mlir::PatternRewriter& rewriter) const {
-    if (!config_.direct_scalar_atomics) {
+    if (config_.max_direct_atomic_rmw_bit_width < 8) {
       return failure();
     }
     Type element_type = op.getCurrentValue().getType();
@@ -1999,8 +2010,10 @@ class RewriteAtomicRMW : public OpRewritePattern<AtomicRMWOp> {
       return failure();
     }
     unsigned bit_width = element_type.getIntOrFloatBitWidth();
-    if (bit_width != 8 && bit_width != 16 && bit_width != 32 &&
-        bit_width != 64) {
+    if ((bit_width != 8 && bit_width != 16 && bit_width != 32 &&
+         bit_width != 64) ||
+        static_cast<int64_t>(bit_width) >
+            config_.max_direct_atomic_rmw_bit_width) {
       return failure();
     }
     std::optional<ml::AtomicBinOp> atomic_bin_op =
@@ -2250,6 +2263,25 @@ LogicalResult LowerTensors(mlir::ModuleOp module,
     return failure();
   }
   return success();
+}
+
+void EmitTensorElementStore(Operation* op,
+                            TypedValue<mlir::RankedTensorType> dest,
+                            ValueRange indices, Value value,
+                            const LowerTensorsConfig& config,
+                            mlir::PatternRewriter& rewriter) {
+  mlir::ImplicitLocOpBuilder b(op->getLoc(), rewriter);
+  Type element_type = dest.getType().getElementType();
+  if (std::optional<int> sub_byte_width = GetSubByteBitWidth(element_type)) {
+    if (config.atomic_sub_byte_inserts) {
+      EmitAtomicCasStore(op, dest, indices, value, config, rewriter);
+    } else {
+      EmitSubByteNonAtomicStore(op, dest, GetLinearIndex(indices, b), value,
+                                *sub_byte_width, b);
+    }
+    return;
+  }
+  EmitDirectScalarStore(op, dest, GetLinearIndex(indices, b), value, b);
 }
 
 }  // namespace emitters

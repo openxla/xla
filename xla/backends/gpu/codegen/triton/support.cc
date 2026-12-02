@@ -122,6 +122,7 @@ CodegenDecision IsTritonSupportedDataTypeForOpcode(
       case HloOpcode::kPad:
       case HloOpcode::kParameter:
       case HloOpcode::kReshape:
+      case HloOpcode::kReverse:
       case HloOpcode::kSelect:
       case HloOpcode::kSlice:
       case HloOpcode::kTranspose:
@@ -314,6 +315,9 @@ absl::flat_hash_set<HloOpcode> TritonSupportedBinaryElementwiseOps(
     ret.insert(HloOpcode::kOr);
     ret.insert(HloOpcode::kXor);
     ret.insert(HloOpcode::kRemainder);
+    ret.insert(HloOpcode::kShiftLeft);
+    ret.insert(HloOpcode::kShiftRightArithmetic);
+    ret.insert(HloOpcode::kShiftRightLogical);
   }
 
   if (element_type == PrimitiveType::F32 ||
@@ -1048,6 +1052,7 @@ CodegenDecision IsTritonSupportedInstructionImpl(
       }
     case HloOpcode::kBroadcast:
     case HloOpcode::kReshape:
+    case HloOpcode::kReverse:
     case HloOpcode::kSlice:
     case HloOpcode::kTranspose:
       return CodegenDecision(instr.shape().element_type() != S4,

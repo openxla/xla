@@ -22,13 +22,13 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
-#include "absl/algorithm/container.h"
 #include "absl/log/check.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/nvptx_compiler.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
@@ -38,7 +38,6 @@ limitations under the License.
 #include "xla/service/executable.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/platform_util.h"
 #include "xla/stream_executor/platform.h"
@@ -386,12 +385,8 @@ TEST_F(TritonBlockLevelFusionEmitterBackendTest,
   ASSERT_OK_AND_ASSIGN(auto configs,
                        backend_.GetSupportedConfigs(
                            *module->entry_computation()->root_instruction()));
-  // TMA variants of some configs may be added, depending on the GPU.
-  EXPECT_EQ(absl::c_count_if(configs,
-                             [](const std::unique_ptr<BackendConfig>& config) {
-                               return !config->block_level().is_tma_allowed();
-                             }),
-            4);
+  EXPECT_EQ(configs.size(), 4);
+  EXPECT_FALSE(AnyTmaAllowed(configs));
 }
 
 TEST_F(TritonBlockLevelFusionEmitterBackendTest,

@@ -6044,8 +6044,7 @@ bool HloParserImpl::ParseSubAttributes(
   // Check that all required attrs were seen.
   // Check that all required attrs were seen.
   for (const auto& attr_it : attrs) {
-    if (attr_it.second.required &&
-        seen_attrs.find(attr_it.first) == seen_attrs.end()) {
+    if (attr_it.second.required && !seen_attrs.contains(attr_it.first)) {
       return Error(loc, StrFormat("sub-attribute %s is expected but not seen",
                                   attr_it.first));
     }
@@ -6069,8 +6068,7 @@ bool HloParserImpl::ParseAttributes(
 
   // Check that all required attrs were seen.
   for (const auto& attr_it : attrs) {
-    if (attr_it.second.required &&
-        seen_attrs.find(attr_it.first) == seen_attrs.end()) {
+    if (attr_it.second.required && !seen_attrs.contains(attr_it.first)) {
       return Error(loc, StrFormat("attribute %s is expected but not seen",
                                   attr_it.first));
     }
@@ -6155,8 +6153,10 @@ bool HloParserImpl::ParseAttributeHelper(
         if (!ParseDouble(&result)) {
           return false;
         }
-        if (result > std::numeric_limits<float>::max() ||
-            result < std::numeric_limits<float>::lowest()) {
+        // Infinities are valid floats; finite values must fit.
+        if (std::isfinite(result) &&
+            (result > std::numeric_limits<float>::max() ||
+             result < std::numeric_limits<float>::lowest())) {
           return Error(attr_loc, "value out of range for float");
         }
         static_cast<optional<float>*>(attr_out_ptr)
@@ -6614,7 +6614,7 @@ bool HloParserImpl::CopyAttributeToProtoMessage(
 
   for (const auto& p : attrs) {
     const std::string& name = p.first;
-    if (non_proto_attrs.find(name) != non_proto_attrs.end()) {
+    if (non_proto_attrs.contains(name)) {
       continue;
     }
     const tsl::protobuf::FieldDescriptor* fd =
@@ -6711,7 +6711,7 @@ bool HloParserImpl::ParseAttributesAsProtoMessage(
     // If an attribute is both specified within 'non_proto_attrs' and an
     // attribute of the proto message, we prefer the attribute of the proto
     // message.
-    if (attrs.find(attr_name) == attrs.end()) {
+    if (!attrs.contains(attr_name)) {
       non_proto_attrs_names.insert(attr_name);
       attrs[attr_name] = p.second;
     }
@@ -8289,6 +8289,8 @@ bool HloParserImpl::ParseMetadata(OpMetadata& metadata) {
   optional<std::string> deduplicated_name;
   optional<std::string> scheduling_name;
   optional<std::string> metadata_payload;
+  optional<float> scheduler_cost_us;
+  optional<std::string> scheduler_cost_source;
   attrs["op_type"] = {/*required=*/false, AttrTy::kString, &op_type};
   attrs["op_name"] = {/*required=*/false, AttrTy::kString, &op_name};
   attrs["source_file"] = {/*required=*/false, AttrTy::kString, &source_file};
@@ -8308,6 +8310,10 @@ bool HloParserImpl::ParseMetadata(OpMetadata& metadata) {
                              &stack_frame_id};
   attrs["metadata_payload"] = {/*required=*/false, AttrTy::kString,
                                &metadata_payload};
+  attrs["scheduler_cost_us"] = {/*required=*/false, AttrTy::kFloat,
+                                &scheduler_cost_us};
+  attrs["scheduler_cost_source"] = {/*required=*/false, AttrTy::kString,
+                                    &scheduler_cost_source};
   if (!ParseSubAttributes(attrs)) {
     return false;
   }
@@ -8348,6 +8354,12 @@ bool HloParserImpl::ParseMetadata(OpMetadata& metadata) {
   }
   if (stack_frame_id) {
     metadata.set_stack_frame_id(*stack_frame_id);
+  }
+  if (scheduler_cost_us) {
+    metadata.set_scheduler_cost_us(*scheduler_cost_us);
+  }
+  if (scheduler_cost_source) {
+    metadata.set_scheduler_cost_source(*scheduler_cost_source);
   }
   if (metadata_payload) {
     metadata.mutable_metadata_payload()->set_value(*metadata_payload);

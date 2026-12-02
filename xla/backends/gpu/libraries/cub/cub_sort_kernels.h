@@ -23,10 +23,31 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
+#include "xla/stream_executor/cuda/cuda_elf_utils.h"
 #include "xla/stream_executor/kernel_spec.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
+
+// Embedded KernelLoaderSpecs and optional static histogram attributes required
+// to emit a multi-tile 1D Onesweep radix sort.
+struct CubSortOnesweepKernelSpecs {
+  stream_executor::KernelLoaderSpec histogram;
+  // Statically extracted from the matched CUBIN ELF when present; nullopt when
+  // falling back to PTX JIT (callers should use a conservative occupancy
+  // fallback).
+  std::optional<stream_executor::cuda::CudaKernelFuncAttributes>
+      histogram_attrs;
+  stream_executor::KernelLoaderSpec exclusive_sum;
+  stream_executor::KernelLoaderSpec onesweep;
+};
+
+// Embedded KernelLoaderSpecs required to emit a multi-pass uniform segmented
+// radix sort (primary and alternate radix bit widths).
+struct CubSortSegmentedKernelSpecs {
+  stream_executor::KernelLoaderSpec primary;
+  stream_executor::KernelLoaderSpec alt;
+};
 
 // Returns the embedded KernelLoaderSpec for the unified SingleTile radix sort
 // kernel (handling both unbatched and batched segments whose segment size fits
@@ -52,6 +73,87 @@ namespace xla::gpu {
 // buffers must be non-aliasing (`__restrict__`).
 absl::StatusOr<stream_executor::KernelLoaderSpec>
 GetCubSortSingleTileKernelSpec(
+    PrimitiveType key_type, std::optional<PrimitiveType> value_type,
+    bool descending,
+    const stream_executor::CudaComputeCapability& compute_capability);
+
+// Returns the embedded KernelLoaderSpecs (plus optional statically parsed
+// histogram function attributes for occupancy calculation) for a multi-tile
+// unbatched Onesweep radix sort.
+//
+// Prefers the single-architecture CUBIN ELF matching `compute_capability`,
+// falling back to the fatbinary under the same PTX policy-tier validation as
+// `GetCubSortSingleTileKernelSpec`.
+//
+// Kernel ABIs (all pointer arguments must be non-aliasing, `__restrict__`):
+// - `histogram` (arity 5):
+//     `(CubGlobalOffset* d_bins_out, const Key* d_keys_in,
+//       CubGlobalOffset num_items, int32_t begin_bit, int32_t end_bit)`
+//     Launch geometry: `ThreadDim(policy.histogram.block_threads)`,
+//     `BlockDim(histogram_grid)` bounded by SM occupancy and
+//     `ceil(num_items / policy.histogram.tile_items())`. `d_bins_out`
+//     (`num_passes * kCubSortOnesweepRadixDigits` elements) must be zeroed
+//     before launch.
+// - `exclusive_sum` (arity 4):
+//     `(const CubGlobalOffset* d_bins_in, CubGlobalOffset* d_bins_out,
+//       int32_t* d_ctrs_out, int32_t num_portions)`
+//     Launch geometry: `BlockDim(num_passes)`,
+//     `ThreadDim(kCubSortExclusiveSumBlockThreads)`. Computes out-of-place
+//     exclusive prefix sums over each pass's 256 bins and zeroes all
+//     `num_portions * num_passes` 256-byte-strided counter slots in
+//     `d_ctrs_out`.
+// - `onesweep`:
+//   - Keys-only (arity 10):
+//       `(int32_t* d_lookback, int32_t* d_ctrs, CubGlobalOffset* d_bins_out,
+//         const CubGlobalOffset* d_bins_in, Key* d_keys_out,
+//         const Key* d_keys_in, int64_t portion_item_offset,
+//         int32_t portion_num_items, int32_t current_bit, int32_t num_bits)`
+//   - Pairs (arity 12):
+//       `(int32_t* d_lookback, int32_t* d_ctrs, CubGlobalOffset* d_bins_out,
+//         const CubGlobalOffset* d_bins_in, Key* d_keys_out,
+//         const Key* d_keys_in, Value* d_values_out, const Value* d_values_in,
+//         int64_t portion_item_offset, int32_t portion_num_items,
+//         int32_t current_bit, int32_t num_bits)`
+//   Launch geometry per `(pass, portion)`:
+//   `BlockDim(ceil(portion_num_items / policy.onesweep.tile_items()))`,
+//   `ThreadDim(policy.onesweep.block_threads)`. `d_lookback` must be zeroed
+//   before each portion launch; `d_bins_out` is `nullptr` on the final portion
+//   of each pass; every non-final `portion_num_items` must be an exact multiple
+//   of `policy.onesweep.tile_items()`.
+absl::StatusOr<CubSortOnesweepKernelSpecs> GetCubSortOnesweepKernelSpecs(
+    PrimitiveType key_type, std::optional<PrimitiveType> value_type,
+    bool descending,
+    const stream_executor::CudaComputeCapability& compute_capability);
+
+// Returns the embedded KernelLoaderSpecs (`primary` and `alt` radix bit-width
+// policies) for a multi-pass uniform-segment batched radix sort.
+//
+// Prefers the single-architecture CUBIN ELF matching `compute_capability`,
+// falling back to the fatbinary under the same PTX policy-tier validation as
+// `GetCubSortSingleTileKernelSpec`.
+//
+// Kernel ABI (shared by `primary` and `alt`):
+// - Keys-only (arity 5): `(const Key* __restrict__ keys_in,
+//                          Key* __restrict__ keys_out,
+//                          int32_t segment_size,
+//                          int32_t current_bit,
+//                          int32_t pass_bits)`
+// - Pairs (arity 7):     `(const Key* __restrict__ keys_in,
+//                          Key* __restrict__ keys_out,
+//                          const Value* __restrict__ values_in,
+//                          Value* __restrict__ values_out,
+//                          int32_t segment_size,
+//                          int32_t current_bit,
+//                          int32_t pass_bits)`
+// Launch geometry per pass: `BlockDim(num_segments)`,
+// `ThreadDim(policy.segmented.block_threads)` for `primary`
+// (`1 <= pass_bits <= policy.segmented.radix_bits`) or
+// `ThreadDim(policy.alt_segmented.block_threads)` for `alt`
+// (`1 <= pass_bits <= policy.alt_segmented.radix_bits`). Each thread block
+// sorts segment `blockIdx.x` at element offset `blockIdx.x * segment_size`
+// (with `segment_size <= MaxCudaCubSortSegmentedSegmentSize(...)`). Input and
+// output buffers must be non-aliasing (`__restrict__`).
+absl::StatusOr<CubSortSegmentedKernelSpecs> GetCubSortSegmentedKernelSpecs(
     PrimitiveType key_type, std::optional<PrimitiveType> value_type,
     bool descending,
     const stream_executor::CudaComputeCapability& compute_capability);

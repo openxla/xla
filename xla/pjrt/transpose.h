@@ -140,10 +140,12 @@ class TransposePlan {
 
     ChunkContiguity chunk_contiguity = ChunkContiguity::kNone;
 
-    // If set, sets the padding bytes in the tiled output buffer to this value.
-    // When `dest_bits_per_element` is set, the low `dest_bits_per_element` bits
-    // are repeated for each padded sub-byte element and any unused high bits in
-    // the final byte. Zero-element transposes remain a no-op.
+    // If set, fills every padding byte in the tiled output buffer with this
+    // value. When `dest_bits_per_element` is set, the low
+    // `dest_bits_per_element` bits are repeated for each padded sub-byte
+    // element and any unused high bits in the final byte. If unset, padding
+    // bytes are left untouched (except with `dest_bits_per_element`, where
+    // padding may be zeroed). Zero-element transposes remain a no-op.
     std::optional<uint8_t> tile_padding = std::nullopt;
   };
 
@@ -209,6 +211,7 @@ class TransposePlan {
   int Parallelism() const { return chunk_ops_.size(); }
 
   bool inner_kernel_is_memcpy() const { return inner_kernel_is_memcpy_; }
+  bool use_fallback_pack() const { return use_fallback_pack_; }
 
  private:
   TransposePlan() = default;

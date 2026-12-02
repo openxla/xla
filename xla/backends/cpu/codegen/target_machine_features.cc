@@ -19,18 +19,13 @@ limitations under the License.
 #include <cstdint>
 #include <string>
 
-#include "absl/log/check.h"
 #include "absl/strings/match.h"
-#include "llvm/Analysis/TargetTransformInfo.h"
-#include "llvm/IR/Function.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Triple.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/codegen/device_spec.h"
-#include "xla/primitive_util.h"
-#include "xla/xla_data.pb.h"
 
 namespace xla::cpu {
 
@@ -39,34 +34,28 @@ CpuDeviceSpec CpuDeviceSpecFromTargetMachine(
   const llvm::Triple& triple = target_machine.getTargetTriple();
   const llvm::MCSubtargetInfo& subtarget = target_machine.getMCSubtargetInfo();
 
-  if (triple.isX86_64() && triple.getEnvironment() != llvm::Triple::GNUX32) {
-    // X86 sets MaxAtomicSizeInBitsSupported to 128 only on 64 bit targets with
-    // +cx16 (lock cmpxchg16b); without +cx16, LLVM emits __atomic_*_16 libcalls
-    // that the XLA:CPU JIT does not provide. With both +cx16 and +avx (and
-    // without soft float), LLVM lowers 16 byte aligned monotonic 128 bit atomic
-    // loads and stores directly to single vector moves (vmovdqa).
-    if (!subtarget.checkFeatures("+64bit-mode,+cx16")) {
-      return {};
-    }
+  if (triple.isX86_64()) {
+    // 128 bit atomics require +cx16 (otherwise LLVM emits __atomic_*_16
+    // libcalls not provided by the JIT), plus +avx without soft float for
+    // single instruction vmovdqa stores.
+    const bool has_cx16 = subtarget.checkFeatures("+cx16");
+    const bool has_direct_128 =
+        has_cx16 && subtarget.checkFeatures("+avx,-soft-float");
     return CpuDeviceSpec{
-        /*has_atomic_cmpxchg_128=*/true,
-        /*has_atomic_load_store_128=*/
-        subtarget.checkFeatures("+avx,-soft-float"),
+        /*max_atomic_store_bit_width=*/has_direct_128 ? 128 : 64,
+        /*max_atomic_rmw_bit_width=*/has_cx16 ? 128 : 64,
     };
   }
 
-  if (triple.getArch() == llvm::Triple::aarch64 &&
-      triple.isAArch64(/*PointerWidth=*/64)) {
-    // AArch64 lowers 128 bit cmpxchg natively via casp when +lse is enabled or
-    // via ldxp/stxp when +outline-atomics is disabled. When +outline-atomics is
-    // enabled without +lse, LLVM emits __aarch64_cas16_* calls that the XLA:CPU
-    // JIT does not resolve. With +lse2, 16 byte aligned monotonic 128 bit
-    // atomic loads and stores lower directly to single copy atomic ldp/stp.
-    const bool has_lse = subtarget.checkFeatures("+lse");
-    const bool outline_atomics = subtarget.checkFeatures("+outline-atomics");
+  if (triple.isAArch64()) {
+    // +lse2 enables single copy atomic 128 bit stp; +outline-atomics without
+    // +lse emits __aarch64_cas*/ld* calls that the JIT does not resolve.
+    const bool has_inline_rmw = subtarget.checkFeatures("+lse") ||
+                                !subtarget.checkFeatures("+outline-atomics");
     return CpuDeviceSpec{
-        /*has_atomic_cmpxchg_128=*/has_lse || !outline_atomics,
-        /*has_atomic_load_store_128=*/subtarget.checkFeatures("+lse2"),
+        /*max_atomic_store_bit_width=*/subtarget.checkFeatures("+lse2") ? 128
+                                                                        : 64,
+        /*max_atomic_rmw_bit_width=*/has_inline_rmw ? 128 : 0,
     };
   }
 
@@ -91,46 +80,6 @@ TargetMachineFeatures::TargetMachineFeatures(
 
 const llvm::TargetMachine* TargetMachineFeatures::target_machine() const {
   return target_machine_;
-}
-
-int32_t TargetMachineFeatures::vectorization_factor_in_bytes() const {
-  // Ideally this should be a function of the cache line size (which we can
-  // get from llvm::TargetTransformInfo::getCacheLineSize) of the target
-  // machine.  Guess a value of 128 bytes for now.
-  return 128;
-}
-
-int32_t TargetMachineFeatures::vector_register_byte_size(
-    const llvm::Function& fn) const {
-  llvm::TargetTransformInfo* tti = GetTargetTransformInfoFor(fn);
-  return tti->getRegisterBitWidth(
-             llvm::TargetTransformInfo::RGK_FixedWidthVector) /
-         8;
-}
-
-int32_t TargetMachineFeatures::vector_register_num_elements(
-    const llvm::Function& fn, PrimitiveType type) const {
-  return vector_register_byte_size(fn) / (primitive_util::BitWidth(type) / 8);
-}
-
-int32_t TargetMachineFeatures::vector_register_count(
-    const llvm::Function& fn) const {
-  llvm::TargetTransformInfo* tti = GetTargetTransformInfoFor(fn);
-  return static_cast<int32_t>(
-      tti->getNumberOfRegisters(tti->getRegisterClassForType(/*Vector=*/true)));
-}
-
-llvm::TargetTransformInfo* TargetMachineFeatures::GetTargetTransformInfoFor(
-    const llvm::Function& fn) const {
-  auto it = target_transform_info_.find(&fn);
-  if (it == target_transform_info_.end()) {
-    auto emplace_result = target_transform_info_.emplace(
-        &fn, target_machine_->getTargetTransformInfo(fn));
-    CHECK(emplace_result.second);
-    it = emplace_result.first;
-  }
-
-  return &it->second;
 }
 
 int64_t TargetMachineFeatures::minimum_alignment_for_allocation(
