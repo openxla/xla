@@ -99,11 +99,6 @@ limitations under the License.
 #include "riegeli/bytes/cord_reader.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
-#include "tsl/platform/casts.h"
-#include "tsl/platform/context.h"
-#include "tsl/platform/fingerprint.h"
-#include "tsl/platform/mem.h"
-#include "tsl/profiler/lib/traceme.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/client/local_client.h"
 #include "xla/executable_run_options.h"
@@ -184,6 +179,11 @@ limitations under the License.
 #include "xla/util/split_proto/split_executable_and_options_writer.h"
 #include "xla/util/split_proto/split_proto_reader.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/casts.h"
+#include "tsl/platform/context.h"
+#include "tsl/platform/fingerprint.h"
+#include "tsl/platform/mem.h"
+#include "tsl/profiler/lib/traceme.h"
 
 namespace xla {
 
