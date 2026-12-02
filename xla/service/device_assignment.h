@@ -20,6 +20,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "absl/base/call_once.h"
 #include "absl/container/flat_hash_map.h"
