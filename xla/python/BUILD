@@ -682,7 +682,8 @@ cc_library(
     srcs = ["xplane_to_profile_instructions.cc"],
     hdrs = ["xplane_to_profile_instructions.h"],
     deps = [
-        "//xla:xla_proto_cc",
+        "//xla/backends/profiler/gpu:gpu_kernel_launch_proto_cc",
+        "//xla/backends/profiler/gpu:kernel_details_parser",
         "//xla/service:hlo_profiling_utils",
         "//xla/service:hlo_proto_cc",
         "//xla/tsl/platform:env",
@@ -693,6 +694,7 @@ cc_library(
         "//xla/tsl/profiler/utils:xplane_schema",
         "//xla/tsl/profiler/utils:xplane_utils",
         "//xla/tsl/profiler/utils:xplane_visitor",
+        "//xla:xla_proto_cc",
         "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
@@ -709,6 +711,7 @@ xla_cc_test(
     srcs = ["xplane_to_profile_instructions_test.cc"],
     deps = [
         ":xplane_to_profile_instructions",
+        "//xla/backends/profiler/gpu:gpu_kernel_launch_proto_cc",
         "//xla/hlo/testlib:verified_hlo_module",
         "//xla/service:hlo_profiling_utils",
         "//xla/service:hlo_proto_cc",
@@ -719,6 +722,7 @@ xla_cc_test(
         "//xla/tsl/profiler/utils:file_system_utils",
         "//xla/tsl/profiler/utils:xplane_builder",
         "//xla/tsl/profiler/utils:xplane_schema",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:status_matchers",
@@ -835,8 +839,11 @@ cc_library(
     hdrs = ["aggregate_profile.h"],
     deps = [
         ":xplane_to_profile_instructions",
+        "//xla/backends/profiler/gpu:gpu_kernel_launch_proto_cc",
+        "//xla/backends/profiler/gpu:kernel_details_parser",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/types:span",
+        "@com_google_protobuf//:protobuf",
         "@tsl//tsl/profiler/protobuf:profiled_instructions_proto_cc",
     ],
 )
@@ -846,9 +853,12 @@ xla_cc_test(
     srcs = ["aggregate_profile_test.cc"],
     deps = [
         ":aggregate_profile",
+        "//xla/backends/profiler/gpu:gpu_kernel_launch_proto_cc",
         "//xla/tsl/platform:test",
         "//xla/tsl/platform:test_main",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
+        "@com_google_protobuf//:protobuf",
         "@tsl//tsl/profiler/protobuf:profiled_instructions_proto_cc",
         "@tsl//tsl/profiler/protobuf:profiled_instructions_proto_cc_impl",
     ],
