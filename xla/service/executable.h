@@ -393,7 +393,9 @@ class Executable {
     return hlo_proto_.get();
   }
 
-  const BufferAssignmentProto* buffer_assignment_proto() const {
+  // Returns the proto form of the buffer assignment this executable was
+  // compiled with, or nullptr if the executable doesn't expose one.
+  virtual const BufferAssignmentProto* buffer_assignment_proto() const {
     absl::MutexLock lock(hlo_proto_mutex_);
     return hlo_proto_ != nullptr && hlo_proto_->has_buffer_assignment()
                ? &hlo_proto_->buffer_assignment()
@@ -449,6 +451,17 @@ class Executable {
   std::unique_ptr<HloProto> hlo_proto_ ABSL_GUARDED_BY(hlo_proto_mutex_);
   mutable absl::Mutex hlo_proto_mutex_;
 };
+
+// Returns whether HLO snapshots should be dumped when running `executable`,
+// i.e. whether it has an HloModule whose debug options enable
+// `xla_dump_hlo_snapshots`.
+bool DumpingHloSnapshots(const Executable& executable);
+
+// Returns the HLO part of an HloSnapshot for `executable`: its (optimized)
+// HloModule plus its buffer assignment, if it exposes one. Use this if whoever
+// created the executable didn't keep the HLO before optimizations.
+// CHECK-fails if the executable has no HloModule.
+HloProto MakeHloProtoForSnapshot(const Executable& executable);
 
 }  // namespace xla
 

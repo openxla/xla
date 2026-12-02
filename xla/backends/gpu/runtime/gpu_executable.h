@@ -133,6 +133,9 @@ class GpuExecutable : public HloModuleExecutable {
     BufferAssignmentProto buffer_assignment_proto;
     std::string buffer_allocations_debug_summary;
     std::optional<GpuTopology> gpu_topology;
+    // Whether `buffer_assignment_proto()` returns `buffer_assignment_proto`.
+    // The compiler sets this if it embeds debug info and keeps the HloModule.
+    bool expose_buffer_assignment_proto = false;
   };
 
   static absl::StatusOr<std::unique_ptr<GpuExecutable>> Create(Params params);
@@ -196,8 +199,10 @@ class GpuExecutable : public HloModuleExecutable {
     return buffer_allocations_debug_summary_;
   }
 
-  // Returns the stored buffer assignment proto.
-  const BufferAssignmentProto& buffer_assignment_proto() const;
+  // Returns the buffer assignment proto the executable was compiled with if the
+  // compiler asked to expose it (see `Params::expose_buffer_assignment_proto`),
+  // nullptr otherwise.
+  const BufferAssignmentProto* buffer_assignment_proto() const override;
 
   const GpuAliasInfo* alias_info() const { return alias_info_.get(); }
 
@@ -340,6 +345,7 @@ class GpuExecutable : public HloModuleExecutable {
       se::ExecutableAbiVersion executable_abi_version,
       std::optional<xla::cpu::TargetMachineOptions> cpu_target_machine_options,
       BufferAssignmentProto buffer_assignment_proto,
+      bool expose_buffer_assignment_proto,
       std::string buffer_allocations_debug_summary,
       bool collective_use_minimal_resource,
       std::optional<GpuTopology> gpu_topology,
@@ -432,6 +438,9 @@ class GpuExecutable : public HloModuleExecutable {
   // this executable. The actual BufferAssignment is only available during
   // compilation.
   BufferAssignmentProto buffer_assignment_proto_;
+
+  // Whether `buffer_assignment_proto()` exposes `buffer_assignment_proto_`.
+  bool expose_buffer_assignment_proto_;
 
   // Extra allocations added by thunk passes outside of the normal buffer
   // assignment process.
