@@ -560,6 +560,11 @@ absl::Status CommonPjRtClient::DmaMap(void* data, size_t buffer_size) {
   return raw_client()->DmaMap(data, buffer_size);
 }
 
+absl::Status CommonPjRtClient::DmaMapFd(void* data, size_t buffer_size,
+                                        int backing_fd) {
+  return raw_client()->DmaMapFd(data, buffer_size, backing_fd);
+}
+
 absl::Status CommonPjRtClient::DmaUnmap(void* data) {
   return raw_client()->DmaUnmap(data);
 }

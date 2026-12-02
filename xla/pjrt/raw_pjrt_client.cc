@@ -463,6 +463,13 @@ const PJRT_RawClient_FunctionTable PjRtRawClient::kRawClientVtable = {
       *out_fulfill_callback = result->second.release();
       return nullptr;
     },
+    /*dma_map_fd=*/
+    +[](PJRT_RawClient* client, void* data, size_t size,
+        int backing_fd) -> PJRT_Error* {
+      return pjrt::StatusToPjRtError(
+          static_cast<PjRtRawClient*>(client)->DmaMapFd(data, size,
+                                                        backing_fd));
+    },
 };
 
 PjRtRawClient::PjRtRawClient() { vtable = &kRawClientVtable; }
@@ -631,6 +638,21 @@ PjRtRawClientInterface::CreateDeviceEventForStream(
 
 absl::Status PjRtRawClientInterface::DmaMap(void* data, size_t size) {
   return pjrt::PjrtErrorToStatus(vtable->dma_map(this, data, size));
+}
+
+absl::Status PjRtRawClientInterface::DmaMapFd(void* data, size_t size,
+                                              int backing_fd) {
+  if (backing_fd < 0) {
+    return absl::InvalidArgumentError(
+        "DmaMapFd backing_fd must be non-negative.");
+  }
+  if (vtable->struct_size <
+          PJRT_STRUCT_SIZE(PJRT_RawClient_FunctionTable, dma_map_fd) ||
+      vtable->dma_map_fd == nullptr) {
+    return DmaMap(data, size);
+  }
+  return pjrt::PjrtErrorToStatus(
+      vtable->dma_map_fd(this, data, size, backing_fd));
 }
 
 absl::Status PjRtRawClientInterface::DmaUnmap(void* data) {
