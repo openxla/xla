@@ -41,6 +41,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/tsl/concurrency/executor.h"
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/xla.pb.h"
 
@@ -98,6 +99,10 @@ class CubinCustomKernelCompiler final : public KernelCompiler {
       const llvm::Triple& target_triple, const std::string& data_layout,
       TritonKernelSource triton_source, BorrowedMlirContext borrowed_context,
       bool is_xla_fusion) override;
+
+  tsl::Executor* executor() const override {
+    return thread_pool_ != nullptr ? thread_pool_->AsExecutor() : nullptr;
+  }
 
  private:
   absl::StatusOr<std::vector<uint8_t>> CompileToCubinImpl(
