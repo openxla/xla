@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 
 #include "absl/container/flat_hash_set.h"
@@ -25,13 +24,13 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/convert_async_collectives_to_sync.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/gpu_collective_combiner_utils.h"
 #include "xla/backends/gpu/hlo/transforms/hlo_scheduling/gpu_hlo_schedule.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -47,9 +46,6 @@ namespace xla::gpu {
 namespace {
 
 constexpr const char kCollectiveIdAttr[] = "collective_id";
-constexpr const char kCollectiveSyncAttr[] = "sync_collective";
-constexpr const char kSuggestedCombinerThresholdAttr[] =
-    "suggested_combiner_threshold";
 
 std::string CollectiveId(const HloInstruction* instr) {
   return absl::StrCat(instr->unique_id());
@@ -150,46 +146,11 @@ absl::StatusOr<bool> CollectiveCombinerAnnotator::RunImpl(
       if (!metadata.sync_collective_ids.contains(CollectiveId(instr))) {
         continue;
       }
-      instr->add_frontend_attribute(kCollectiveSyncAttr, "true");
+      AnnotateAsCombinableSyncCollective(instr);
     }
   }
 
   return true;
-}
-
-bool IsCombinableSyncCollective(const HloInstruction& instr) {
-  return instr.get_frontend_attribute(kCollectiveSyncAttr).value_or("false") ==
-         "true";
-}
-
-bool ContainsCombinableSyncCollective(const HloModule& module) {
-  for (const HloComputation* computation : module.computations()) {
-    for (const HloInstruction* instr : computation->instructions()) {
-      if (IsCombinableSyncCollective(*instr)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-std::optional<int64_t> SuggestedCombinerThreshold(const HloModule& module) {
-  auto it =
-      module.frontend_attributes().map().find(kSuggestedCombinerThresholdAttr);
-  if (it == module.frontend_attributes().map().end()) {
-    return std::nullopt;
-  }
-  int64_t combiner_threshold;
-  if (!absl::SimpleAtoi(it->second, &combiner_threshold)) {
-    return std::nullopt;
-  }
-  return combiner_threshold;
-}
-
-void AnnotateWithSuggestedCombinerThreshold(HloModule* module,
-                                            int64_t combiner_threshold) {
-  module->add_frontend_attribute(kSuggestedCombinerThresholdAttr,
-                                 absl::StrCat(combiner_threshold));
 }
 
 }  // namespace xla::gpu

@@ -17,7 +17,6 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_HLO_TRANSFORMS_COLLECTIVES_COLLECTIVE_COMBINER_ANNOTATOR_H_
 
 #include <cstdint>
-#include <optional>
 #include <utility>
 
 #include "absl/container/flat_hash_set.h"
@@ -25,7 +24,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
-#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/stream_executor/device_description.h"
@@ -60,20 +58,6 @@ class CollectiveCombinerAnnotator : public HloModulePass {
   const int64_t pointer_size_;
   mlir::MLIRContext* mlir_context_;
 };
-
-// Returns true if `instr` is a combinable sync collective. False otherwise.
-bool IsCombinableSyncCollective(const HloInstruction& instr);
-
-// Returns true if module contains any combinable sync collective. False
-// otherwise.
-bool ContainsCombinableSyncCollective(const HloModule& module);
-
-// Annotates the module with the suggested combiner threshold.
-void AnnotateWithSuggestedCombinerThreshold(HloModule* module,
-                                            int64_t combiner_threshold);
-
-// Returns the suggested combiner threshold for the module.
-std::optional<int64_t> SuggestedCombinerThreshold(const HloModule& module);
 
 }  // namespace xla::gpu
 
