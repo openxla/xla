@@ -621,7 +621,8 @@ absl::Status GatherComputationsByAllocationType(
   }
 
   // Add the computations to the vectors in post order.
-  for (auto* computation : module->MakeComputationPostOrder()) {
+  for (auto* computation :
+       module->MakeComputationPostOrder(/*dfs_postorder=*/true)) {
     if (thread_local_set.contains(computation)) {
       thread_local_computations->push_back(computation);
     } else if (global_set.contains(computation)) {

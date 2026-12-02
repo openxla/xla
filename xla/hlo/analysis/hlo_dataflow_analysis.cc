@@ -1871,7 +1871,8 @@ bool IsRegularCallComputation(const CallGraphNode& node) {
 
 absl::Status HloDataflowAnalysis::InitializeInstructionValueSets(
     const PassthroughPredicate& is_passthrough) {
-  for (const HloComputation* computation : module_.MakeComputationPostOrder()) {
+  for (const HloComputation* computation :
+       module_.MakeComputationPostOrder(/*dfs_postorder=*/true)) {
     if (!HloInstruction::IsThreadIncluded(computation->execution_thread(),
                                           execution_threads_)) {
       continue;

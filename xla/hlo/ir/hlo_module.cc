@@ -652,7 +652,8 @@ void HloModule::ToProto(HloModuleProto* proto, HloProtoOptions options) const {
     options.payload_deduplicator = &*payload_deduplicator;
   }
 
-  const std::vector<HloComputation*> post_order = MakeComputationPostOrder();
+  const std::vector<HloComputation*> post_order =
+      MakeComputationPostOrder(/*dfs_postorder=*/true);
   proto->mutable_computations()->Reserve(proto->computations_size() +
                                          post_order.size());
   for (const HloComputation* computation : post_order) {
@@ -1465,7 +1466,8 @@ void HloModule::CanonicalizeComputationLocalIds() {
 }
 
 absl::Status HloModule::ReorderComputationsToPostOrder() {
-  std::vector<HloComputation*> post_order = MakeComputationPostOrder();
+  std::vector<HloComputation*> post_order =
+      MakeComputationPostOrder(/*dfs_postorder=*/true);
   // Reorder computations_ in place based on post_order.
   // We move the computations into a temporary map keyed by their raw pointers,
   // and then move unique_ptrs back into computations_ in the post-order.
@@ -1757,7 +1759,7 @@ void SortComputationsByContent(std::vector<HloComputation*>* computations) {
 std::vector<HloComputation*> HloModule::MakeComputationSorted(
     const absl::flat_hash_set<absl::string_view>& execution_threads) const {
   std::vector<HloComputation*> result =
-      MakeComputationPostOrder(execution_threads);
+      MakeComputationPostOrder(execution_threads, /*dfs_postorder=*/true);
   if (config().content_aware_computation_sorting()) {
     SortComputationsByContent(&result);
   }
@@ -1776,7 +1778,9 @@ std::vector<HloComputation*> HloModule::MakeNonfusionComputations(
 std::vector<HloComputation*> HloModule::MakeNonfusionComputationsSorted(
     const absl::flat_hash_set<absl::string_view>& execution_threads) const {
   std::vector<HloComputation*> result =
-      MakeNonfusionComputations(execution_threads);
+      MakeComputationPostOrder(execution_threads, /*dfs_postorder=*/true);
+  std::erase_if(result,
+                [](HloComputation* c) { return c->IsFusionComputation(); });
   if (config().content_aware_computation_sorting()) {
     SortComputationsByContent(&result);
   }
