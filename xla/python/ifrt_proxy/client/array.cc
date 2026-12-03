@@ -75,21 +75,34 @@ namespace {
 using HostBufferSemantics = ::xla::ifrt::Client::HostBufferSemantics;
 
 // Makes a host buffer on the server.
+absl::Status CheckBytesDTypeVersion(DType dtype, int protocol_version) {
+  if (dtype.kind() == DType::kBytes &&
+      protocol_version < protocol_version::kBytesDType) {
+    return absl::UnimplementedError(
+        absl::StrCat("DType::kBytes requires protocol version ",
+                     protocol_version::kBytesDType, ", but the server has ",
+                     protocol_version));
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<uint64_t> MakeHostBuffer(
     xla::ifrt::Client* client, std::shared_ptr<RpcHelper> rpc_helper,
     const void* data, DType dtype, Shape shape,
     std::optional<absl::Span<const int64_t>> byte_strides,
     HostBufferSemantics semantics,
     std::shared_ptr<const void> host_buffer_hold) {
+  ABSL_RETURN_IF_ERROR(
+      CheckBytesDTypeVersion(dtype, rpc_helper->protocol_version()));
   absl::string_view mem_region;
-  if (dtype.kind() != DType::kString) {
+  if (dtype.kind() != DType::kString && dtype.kind() != DType::kBytes) {
     ABSL_ASSIGN_OR_RETURN(
         auto array_mem_region,
         ArrayMemRegion::FromZerothElementPointer(
             /*zeroth_element=*/data, dtype, shape, byte_strides));
     mem_region = array_mem_region.mem_region();
   } else {
-    // DType::kString
+    // DType::kString or DType::kBytes
     tsl::profiler::TraceMe traceme("IfrtProxySerializeStringHostBuffer");
     ABSL_ASSIGN_OR_RETURN(
         std::shared_ptr<std::string> owned_data,
@@ -253,6 +266,8 @@ Array::MakeArraysFromHostBufferShards(
   for (int spec_idx = 0; spec_idx < specs.size(); ++spec_idx) {
     const xla::ifrt::Client::MakeArraysFromHostBufferShardsSpec& spec =
         specs[spec_idx];
+    ABSL_RETURN_IF_ERROR(CheckBytesDTypeVersion(
+        spec.array_spec.dtype, rpc_helper->protocol_version()));
     MakeArraysFromHostBufferShardsRequest::MakeArraysFromHostBufferShardsSpec*
         spec_proto = req->add_specs();
     spec_proto->mutable_host_buffers()->Reserve(spec.buffers.size());
@@ -761,7 +776,8 @@ tsl::Future<> Array::CopyToStringHostBuffer(
 tsl::Future<> Array::CopyToHostBuffer(
     void* data, std::optional<absl::Span<const int64_t>> byte_strides,
     ArrayCopySemantics semantics) {
-  if (array_spec_.dtype.kind() == DType::kString) {
+  if (array_spec_.dtype.kind() == DType::kString ||
+      array_spec_.dtype.kind() == DType::kBytes) {
     return CopyToStringHostBuffer(data, byte_strides, semantics);
   }
   tsl::profiler::TraceMe traceme("IfrtProxyEntrypointCopyToHostBuffer");

@@ -25,6 +25,7 @@
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/cord.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
@@ -394,6 +395,38 @@ TEST_F(ArrayTest, BitcastArraysSuccess) {
       result.value().at(0)->pjrt_layout();
   ASSERT_NE(new_layout, nullptr);
   EXPECT_EQ(*new_layout, *kLayout2);
+}
+
+TEST_F(ArrayTest, MakeBytesArrayRequiresProtocolVersion) {
+  std::vector<absl::Cord> data = {
+      absl::Cord(absl::string_view("\x00\xff", 2)),
+  };
+
+  IfrtProxyVersion old_version = Version();
+  old_version.set_protocol_version(protocol_version::kBytesDType - 1);
+  auto old_rpc_helper = std::make_shared<RpcHelper>(old_version, session_);
+  old_rpc_helper->set_host_buffer_store(host_buffer_store_);
+
+  EXPECT_THAT(
+      Array::MakeArrayFromHostBuffer(
+          mock_client_.get(), old_rpc_helper, data.data(),
+          DType(DType::Kind::kBytes), Shape({1}),
+          /*byte_strides=*/std::nullopt, sharding_, /*layout=*/nullptr,
+          xla::ifrt::Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr),
+      absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+
+  EXPECT_CALL(*host_buffer_store_, Store(_, testing::An<absl::string_view>()))
+      .WillOnce(Return(tsl::Future<>(absl::OkStatus())));
+  TF_ASSERT_OK_AND_ASSIGN(
+      ArrayRef array,
+      Array::MakeArrayFromHostBuffer(
+          mock_client_.get(), rpc_helper_, data.data(),
+          DType(DType::Kind::kBytes), Shape({1}),
+          /*byte_strides=*/std::nullopt, sharding_, /*layout=*/nullptr,
+          xla::ifrt::Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr));
+  EXPECT_EQ(array->dtype(), DType(DType::Kind::kBytes));
 }
 
 }  // namespace
