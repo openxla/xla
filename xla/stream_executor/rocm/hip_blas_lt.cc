@@ -386,9 +386,10 @@ absl::Status BlasLt::Init() {
 
   int32_t bias_flag =
       static_cast<int32_t>(epilogue) & static_cast<int32_t>(Epilogue::kBias);
+  const bool aux_epilogue = gpu::BlasLt::IsAuxEpilogue(epilogue);
   // Wrap hipblas handle immediately, so it is cleaned up if an error occurs.
   BlasLt::MatmulDesc desc(hip_desc, hip_compute_type, hip_scale_type,
-                          bias_flag != 0, scale_mode);
+                          bias_flag != 0, aux_epilogue, scale_mode);
   if (pointer_mode != PointerMode::kHost) {
     return absl::InternalError("hipblaslt does not support device pointers");
   }
@@ -436,6 +437,15 @@ auto BlasLt::RegularMatmulPlan::GetAlgorithms(size_t max_algorithm_count,
     static int64_t dummy_pointer = 0xACEBALL;
     ABSL_RETURN_IF_ERROR(SetAttr(
         op_desc_.get(), HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &dummy_pointer));
+  }
+
+  // Likewise, no algorithms are found for "aux epilogues" unless the aux
+  // pointer is set.
+  if (op_desc_.has_aux_epilogue()) {
+    static int64_t dummy_pointer = 0xACEBALL;
+    ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
+                                 HIPBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER,
+                                 &dummy_pointer));
   }
 
   // hipBlasLt requires setting the a/b scale pointer (even a dummy one),
@@ -596,6 +606,19 @@ absl::StatusOr<BlasLt::MatmulPlanPtr> BlasLt::GetHipBlasLtMatmulPlan(
             op_desc.get(), HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, HIP_R_16BF));
       }
     }
+  }
+
+  // The aux output has the shape, layout and type of the output.
+  if (op_desc.has_aux_epilogue()) {
+    ABSL_RETURN_IF_ERROR(
+        SetAttr(op_desc.get(), HIPBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD,
+                static_cast<int64_t>(output_layout.leading_dim_stride)));
+    ABSL_RETURN_IF_ERROR(
+        SetAttr(op_desc.get(), HIPBLASLT_MATMUL_DESC_EPILOGUE_AUX_BATCH_STRIDE,
+                static_cast<int64_t>(output_layout.batch_stride)));
+    ABSL_RETURN_IF_ERROR(SetAttr(op_desc.get(),
+                                 HIPBLASLT_MATMUL_DESC_EPILOGUE_AUX_DATA_TYPE,
+                                 static_cast<int32_t>(d_desc.type())));
   }
 
   std::tuple operand_types{a_desc.type(), b_desc.type(), c_desc.type(),
@@ -963,9 +986,17 @@ absl::Status BlasLt::RegularMatmulPlan::ExecuteOnStream(
     if (args.d_amax != nullptr) {
       return absl::InternalError("hipblaslt does not support amax");
     }
-    if (args.aux != nullptr) {
+    if (op_desc_.has_aux_epilogue()) {
+      if (args.aux == nullptr) {
+        return absl::InternalError(
+            "hipblaslt aux epilogue requires an auxiliary output buffer");
+      }
+      ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
+                                   HIPBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER,
+                                   args.aux.opaque()));
+    } else if (args.aux != nullptr) {
       return absl::InternalError(
-          "hipblaslt does not support auxiliary inputs / outputs");
+          "hipblaslt auxiliary output requires a GELU aux epilogue");
     }
 
     std::unique_ptr<ActivateContext> activation =
