@@ -17,15 +17,17 @@ limitations under the License.
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
-#include <optional>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/hash/hash.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -35,6 +37,7 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "tsl/platform/platform.h"
 #include "xla/hlo/evaluator/hlo_evaluator.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_computation_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -82,45 +85,46 @@ static bool IsOrContainsIllegalInstr(const HloInstruction* instr) {
   return false;
 }
 
-// Checks if  any of the operands of the instruction are constants.
-// Any tuples are recursively checked.
-bool AnyOperandsConstant(const HloInstruction* instr) {
-  for (const HloInstruction* operand : instr->operands()) {
-    HloOpcode opcode = operand->opcode();
+struct OperandConstantSummary {
+  bool any_constant = false;
+  bool all_constant_or_broadcast = true;
+};
 
-    if (opcode == HloOpcode::kTuple) {
-      if (AnyOperandsConstant(operand)) {
-        return true;
+// Summarizes in one pass whether `instr` has at least one constant operand and
+// whether all operands are constants (with present literals), broadcasts of
+// such constants, or iotas, recursing through kTuple operands.
+static OperandConstantSummary SummarizeConstantOperands(
+    const HloInstruction* instr) {
+  OperandConstantSummary summary;
+  for (const HloInstruction* operand : instr->operands()) {
+    switch (operand->opcode()) {
+      case HloOpcode::kTuple: {
+        OperandConstantSummary sub = SummarizeConstantOperands(operand);
+        if (!sub.all_constant_or_broadcast) {
+          return {false, false};
+        }
+        summary.any_constant |= sub.any_constant;
+        break;
       }
-    } else if (opcode == HloOpcode::kConstant) {
-      return true;
+      case HloOpcode::kConstant:
+        if (!Cast<HloConstantInstruction>(operand)->HasLiteral()) {
+          return {false, false};
+        }
+        summary.any_constant = true;
+        break;
+      case HloOpcode::kBroadcast:
+        if (operand->operand(0)->opcode() != HloOpcode::kConstant ||
+            !Cast<HloConstantInstruction>(operand->operand(0))->HasLiteral()) {
+          return {false, false};
+        }
+        break;
+      case HloOpcode::kIota:
+        break;
+      default:
+        return {false, false};
     }
   }
-
-  return false;
-}
-
-// Checks if all of the operands of the instruction are constants or broadcasts
-// of constants (iota is a broadcast of a constant from the standpoint of
-// constant folding).
-// Any tuples are recursively checked.
-bool AllOperandsConstantOrBroadcastConstant(const HloInstruction* instr) {
-  for (const HloInstruction* operand : instr->operands()) {
-    HloOpcode opcode = operand->opcode();
-
-    if (opcode == HloOpcode::kTuple) {
-      if (!AllOperandsConstantOrBroadcastConstant(operand)) {
-        return false;
-      }
-    } else if (opcode != HloOpcode::kConstant &&
-               !(opcode == HloOpcode::kBroadcast &&
-                 operand->operand(0)->opcode() == HloOpcode::kConstant) &&
-               opcode != HloOpcode::kIota) {
-      return false;
-    }
-  }
-
-  return true;
+  return summary;
 }
 
 /*static*/ std::atomic<int64_t> HloConstantFolding::slow_op_counter_{0};
@@ -226,7 +230,9 @@ bool IsFoldable(
   }
 
   // Do not fold FFT. Evaluating it may significantly increase compile time.
-  if (instruction->opcode() == HloOpcode::kFft) {
+  if (instruction->opcode() == HloOpcode::kFft ||
+      (instruction->opcode() == HloOpcode::kConstant &&
+       !Cast<HloConstantInstruction>(instruction)->HasLiteral())) {
     return false;
   }
 
@@ -347,23 +353,46 @@ bool IsFoldable(
   }
 
   // Don't constant fold unless output and operand sizes are small.
-  if (level == HloConstantFolding::Level::kDefault &&
-      instruction->shape().IsArray()) {
-    int64_t elements_in_operands = 0;
-    for (HloInstruction* operand : instruction->operands()) {
-      if (operand->shape().IsArray()) {
-        elements_in_operands += ShapeUtil::ElementsIn(operand->shape());
-      }
-    }
-    int64_t elements_in_constant = ShapeUtil::ElementsIn(instruction->shape());
-
-    static const int64_t kMaximumConstantSizeElements = 45 * 1000 * 1000;
-    if (std::max(elements_in_constant, elements_in_operands) >
-        kMaximumConstantSizeElements) {
-      VLOG(2) << "Ignore constant folding: result shape size is "
-              << elements_in_constant << " total size of arguments is "
-              << elements_in_operands;
+  if (level == HloConstantFolding::Level::kDefault) {
+    static constexpr int64_t kMaximumConstantSizeElements = 45 * 1000 * 1000;
+    auto add_elements = [](const Shape& shape, int64_t& total) {
+      bool ok = true;
+      ShapeUtil::ForEachSubshape(
+          shape, [&](const Shape& sub, const ShapeIndex&) {
+            if (!ok || !sub.IsArray()) {
+              return;
+            }
+            int64_t n = 1;
+            for (int64_t dim : sub.dimensions()) {
+              if (dim < 0) {
+                ok = false;
+                return;
+              }
+              if (dim == 0) {
+                n = 0;
+              } else if (n > 0) {
+                n = n > kMaximumConstantSizeElements / dim
+                        ? kMaximumConstantSizeElements + 1
+                        : n * dim;
+              }
+            }
+            if (n > kMaximumConstantSizeElements - total) {
+              ok = false;
+              return;
+            }
+            total += n;
+          });
+      return ok;
+    };
+    int64_t out_elements = 0;
+    int64_t operand_elements = 0;
+    if (!add_elements(instruction->shape(), out_elements)) {
       return false;
+    }
+    for (const HloInstruction* operand : instruction->operands()) {
+      if (!add_elements(operand->shape(), operand_elements)) {
+        return false;
+      }
     }
   }
   return true;
@@ -401,112 +430,304 @@ bool CanRewriteTupleUsers(const HloInstruction* instruction) {
   return true;
 }
 
+bool AllCallersAreIncludedCalls(
+    const HloComputation* comp,
+    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+  auto callers = comp->caller_instructions();
+  const int64_t num_params = comp->num_parameters();
+  return !callers.empty() &&
+         absl::c_all_of(callers, [&](const HloInstruction* instr) {
+           return instr->opcode() == HloOpcode::kCall &&
+                  instr->operand_count() == num_params &&
+                  instr->parent() != nullptr &&
+                  HloInstruction::IsThreadIncluded(
+                      instr->parent()->execution_thread(), execution_threads);
+         });
+}
+
+bool ShapesFullyEqual(const Shape& a, const Shape& b) {
+  if (!Shape::Equal()(a, b)) {
+    return false;
+  }
+  bool ok = true;
+  ShapeUtil::ForEachSubshape(
+      a, [&](const Shape& sub_a, const ShapeIndex& index) {
+        if (ok && sub_a.IsArray() && sub_a.has_layout()) {
+          const Layout& la = sub_a.layout();
+          const Layout& lb = ShapeUtil::GetSubshape(b, index).layout();
+          ok = la.dynamic_shape_metadata_prefix_bytes() ==
+                   lb.dynamic_shape_metadata_prefix_bytes() &&
+               (!la.has_physical_shape() ||
+                ShapesFullyEqual(la.physical_shape(), lb.physical_shape()));
+        }
+      });
+  return ok;
+}
+
+size_t HashMetadataPrefix(const Shape& shape) {
+  size_t h = 0;
+  ShapeUtil::ForEachSubshape(shape, [&](const Shape& sub, const ShapeIndex&) {
+    if (sub.IsArray() && sub.has_layout()) {
+      const Layout& l = sub.layout();
+      h = absl::HashOf(h, l.dynamic_shape_metadata_prefix_bytes(),
+                       l.has_physical_shape()
+                           ? HashMetadataPrefix(l.physical_shape())
+                           : size_t{0});
+    }
+  });
+  return h;
+}
+
+const HloConstantInstruction* SinkableConstantArg(
+    const HloInstruction* caller, int64_t p, const HloComputation* comp,
+    const HloConstantFolding::Options& options) {
+  const HloInstruction* op = caller->operand(p);
+  if (op->opcode() != HloOpcode::kConstant) {
+    return nullptr;
+  }
+  const auto* constant = Cast<HloConstantInstruction>(op);
+  if (!constant->HasLiteral() ||
+      (options.can_fold_shape != nullptr &&
+       !options.can_fold_shape(op->shape())) ||
+      (options.is_layout_sensitive &&
+       (!op->shape().IsArray() ||
+        !ShapesFullyEqual(op->shape(),
+                          comp->parameter_instruction(p)->shape())))) {
+    return nullptr;
+  }
+  return constant;
+}
+
+bool ConstantsBitwiseEqual(const HloConstantInstruction* a,
+                           const HloConstantInstruction* b) {
+  if (a == b) {
+    return true;
+  }
+  if (!ShapesFullyEqual(a->shape(), b->shape())) {
+    return false;
+  }
+  const Literal& la = a->literal();
+  const Literal& lb = b->literal();
+  if (&la == &lb) {
+    return true;
+  }
+  if (!Shape::Equal().MinorToMajorOnlyInLayout()(la.shape(), lb.shape())) {
+    return false;
+  }
+  bool equal = true;
+  ShapeUtil::ForEachSubshape(
+      la.shape(), [&](const Shape& sub, const ShapeIndex& index) {
+        if (!equal || !sub.IsArray()) {
+          return;
+        }
+        for (int64_t d = 0; d < sub.dimensions().size(); ++d) {
+          if (sub.is_dynamic_dimension(d) &&
+              la.GetDynamicSize(d, index) != lb.GetDynamicSize(d, index)) {
+            equal = false;
+            return;
+          }
+        }
+        const int64_t bytes = la.size_bytes(index);
+        if (bytes != lb.size_bytes(index) ||
+            (bytes > 0 &&
+             std::memcmp(la.untyped_data(index), lb.untyped_data(index),
+                         static_cast<size_t>(bytes)) != 0)) {
+          equal = false;
+        }
+      });
+  return equal;
+}
+
+size_t HashLiteralBitwise(const Literal& lit) {
+  size_t h = 0;
+  ShapeUtil::ForEachSubshape(
+      lit.shape(), [&](const Shape& sub, const ShapeIndex& index) {
+        if (!sub.IsArray()) {
+          return;
+        }
+        if (sub.has_layout()) {
+          h = absl::HashOf(h, sub.layout().minor_to_major());
+        }
+        for (int64_t d = 0; d < sub.dimensions().size(); ++d) {
+          if (sub.is_dynamic_dimension(d)) {
+            h = absl::HashOf(h, lit.GetDynamicSize(d, index));
+          }
+        }
+        const int64_t bytes = lit.size_bytes(index);
+        h = absl::HashOf(
+            h, bytes,
+            bytes > 0 ? absl::string_view(
+                            static_cast<const char*>(lit.untyped_data(index)),
+                            static_cast<size_t>(bytes))
+                      : absl::string_view());
+      });
+  return h;
+}
+
+std::vector<HloInstruction*> SortedCallers(const HloComputation* computation) {
+  auto span = computation->caller_instructions();
+  std::vector<HloInstruction*> callers(span.begin(), span.end());
+  if (callers.size() > 1) {
+    absl::c_sort(callers, [](const HloInstruction* a, const HloInstruction* b) {
+      return a->unique_id() < b->unique_id();
+    });
+  }
+  return callers;
+}
+
 absl::StatusOr<bool> PropagateIdenticalConstantArguments(
-    HloComputation* computation) {
-  // For each parameter, figure out if all the arguments passed to that
-  // parameter in the various call sites are identical constants.
-  std::vector<bool> identical_constant_parameters(computation->num_parameters(),
-                                                  true);
-  for (int i = 0; i < computation->num_parameters(); ++i) {
-    for (HloInstruction* call_site : computation->caller_instructions()) {
-      if (call_site->operand(i)->opcode() != HloOpcode::kConstant ||
-          (call_site->operand(i)->literal() !=
-           computation->caller_instructions()[0]->operand(i)->literal())) {
-        identical_constant_parameters[i] = false;
+    HloComputation* computation, const HloConstantFolding::Options& options) {
+  const int64_t num_params = computation->num_parameters();
+  if (num_params == 0) {
+    return false;
+  }
+  std::vector<HloInstruction*> callers = SortedCallers(computation);
+  auto identical_arg = [&](int64_t p) -> const HloConstantInstruction* {
+    const HloConstantInstruction* first =
+        SinkableConstantArg(callers[0], p, computation, options);
+    for (size_t c = 1; first != nullptr && c < callers.size(); ++c) {
+      const HloConstantInstruction* cur =
+          SinkableConstantArg(callers[c], p, computation, options);
+      if (cur == nullptr || !ConstantsBitwiseEqual(first, cur)) {
+        return nullptr;
+      }
+    }
+    return first;
+  };
+
+  std::vector<const HloConstantInstruction*> to_sink(num_params, nullptr);
+  bool any_live_to_sink = false;
+  bool all_live_identical = true;
+  for (int64_t p = 0; p < num_params; ++p) {
+    if (!computation->parameter_instruction(p)->IsDead()) {
+      to_sink[p] = identical_arg(p);
+      any_live_to_sink |= to_sink[p] != nullptr;
+      all_live_identical &= to_sink[p] != nullptr;
+    }
+  }
+  if (!any_live_to_sink) {
+    return false;
+  }
+  // Leave fully identical constant calls to the call-site folding path.
+  if (all_live_identical) {
+    int64_t p = 0;
+    while (p < num_params &&
+           (!computation->parameter_instruction(p)->IsDead() ||
+            identical_arg(p) != nullptr)) {
+      ++p;
+    }
+    if (p == num_params) {
+      return false;
+    }
+  }
+  for (int64_t p = 0; p < num_params; ++p) {
+    if (to_sink[p] != nullptr) {
+      ABSL_RETURN_IF_ERROR(
+          computation->parameter_instruction(p)->ReplaceAllUsesWith(
+              computation->AddInstruction(to_sink[p]->Clone())));
+    }
+  }
+  return true;
+}
+
+struct CallArg {
+  const HloConstantInstruction* constant = nullptr;
+  size_t hash = 0;
+
+  bool operator==(const CallArg& other) const {
+    return constant == other.constant ||
+           (constant != nullptr && other.constant != nullptr &&
+            hash == other.hash &&
+            ConstantsBitwiseEqual(constant, other.constant));
+  }
+
+  template <typename H>
+  friend H AbslHashValue(H h, const CallArg& arg) {
+    return H::combine(std::move(h), arg.constant != nullptr, arg.hash);
+  }
+};
+
+absl::StatusOr<bool> SpecializeCalls(
+    HloComputation* computation, const HloConstantFolding::Options& options,
+    const absl::flat_hash_set<absl::string_view>& execution_threads,
+    std::vector<HloComputation*>& computation_versions) {
+  const int64_t num_params = computation->num_parameters();
+  if (computation->caller_instructions().size() <= 1 || num_params == 0 ||
+      !AllCallersAreIncludedCalls(computation, execution_threads)) {
+    return false;
+  }
+  std::vector<HloInstruction*> callers = SortedCallers(computation);
+  std::vector<bool> all_const(callers.size(), true);
+  for (size_t c = 0; c < callers.size(); ++c) {
+    for (int64_t p = 0; p < num_params; ++p) {
+      if (SinkableConstantArg(callers[c], p, computation, options) == nullptr) {
+        all_const[c] = false;
         break;
       }
     }
   }
-  // If *all* parameters are identical constants, we can let the regular
-  // constant-folding path handle it.
-  if (absl::c_all_of(identical_constant_parameters, [](bool b) { return b; })) {
+  auto effective_arg = [&](size_t c, int64_t p) {
+    return all_const[c]
+               ? nullptr
+               : SinkableConstantArg(callers[c], p, computation, options);
+  };
+  std::vector<int64_t> active_params;
+  for (int64_t p = 0; p < num_params; ++p) {
+    if (computation->parameter_instruction(p)->IsDead()) {
+      continue;
+    }
+    const HloConstantInstruction* first = effective_arg(0, p);
+    for (size_t c = 1; c < callers.size(); ++c) {
+      if (effective_arg(c, p) != first) {
+        active_params.push_back(p);
+        break;
+      }
+    }
+  }
+  if (active_params.empty()) {
     return false;
   }
 
+  absl::flat_hash_map<const Literal*, size_t> literal_hashes;
+  absl::flat_hash_map<const HloConstantInstruction*, size_t> constant_hashes;
+  auto hash_constant = [&](const HloConstantInstruction* c) -> size_t {
+    auto [it, inserted] = constant_hashes.try_emplace(c, 0);
+    if (inserted) {
+      const Literal& lit = c->literal();
+      auto [lit_it, lit_inserted] = literal_hashes.try_emplace(&lit, 0);
+      if (lit_inserted) {
+        lit_it->second = HashLiteralBitwise(lit);
+      }
+      it->second = absl::HashOf(c->shape(), HashMetadataPrefix(c->shape()),
+                                lit_it->second);
+    }
+    return it->second;
+  };
+
+  absl::flat_hash_map<std::vector<CallArg>, HloComputation*> specializations;
+  specializations.reserve(callers.size());
   bool changed = false;
-  for (int i = 0; i < computation->num_parameters(); ++i) {
-    if (identical_constant_parameters[i]) {
-      HloInstruction* parameter = computation->parameter_instruction(i);
-      if (parameter->IsDead()) {
-        continue;
-      }
-      auto caller_instructions = computation->caller_instructions();
-      if (caller_instructions.size() > 1) {
-        // Sort the caller instructions by their unique id to make the
-        // compilation deterministic.
-        absl::c_sort(caller_instructions,
-                     [](const HloInstruction* a, const HloInstruction* b) {
-                       return a->unique_id() < b->unique_id();
-                     });
-      }
-      const HloInstruction* constant = caller_instructions[0]->operand(i);
-      ABSL_RETURN_IF_ERROR(parameter->ReplaceAllUsesWith(
-          computation->AddInstruction(constant->Clone())));
-      changed = true;
-    }
-  }
-
-  return changed;
-}
-
-using SpecializationKey = HloConstantFolding::SpecializationKey;
-
-absl::StatusOr<bool> SpecializeCalls(
-    HloComputation* computation,
-    absl::flat_hash_map<SpecializationKey, HloComputation*>&
-        specialization_cache,
-    std::vector<HloComputation*>& computation_versions) {
-  auto caller_instructions = computation->caller_instructions();
-  if (caller_instructions.empty()) {
-    return false;
-  }
-  if (!absl::c_all_of(caller_instructions, [](const HloInstruction* instr) {
-        return instr->opcode() == HloOpcode::kCall;
-      })) {
-    return false;
-  }
-
-  if (caller_instructions.size() > 1) {
-    // Sort the caller instructions by their unique id to make the compilation
-    // deterministic.
-    absl::c_sort(caller_instructions,
-                 [](const HloInstruction* a, const HloInstruction* b) {
-                   return a->unique_id() < b->unique_id();
-                 });
-  }
-
-  bool changed = false;
-  bool original_computation_used = false;
-  for (HloInstruction* caller : caller_instructions) {
-    std::vector<std::optional<LiteralSlice>> arguments;
-    arguments.reserve(caller->operand_count());
-    for (const HloInstruction* operand : caller->operands()) {
-      if (operand->opcode() == HloOpcode::kConstant) {
-        arguments.push_back(LiteralSlice(operand->literal()));
-      } else {
-        arguments.push_back(std::nullopt);
+  bool original_used = false;
+  for (size_t c = 0; c < callers.size(); ++c) {
+    std::vector<CallArg> key(active_params.size());
+    if (!all_const[c]) {
+      for (size_t i = 0; i < active_params.size(); ++i) {
+        if (const HloConstantInstruction* arg =
+                effective_arg(c, active_params[i])) {
+          key[i] = CallArg{arg, hash_constant(arg)};
+        }
       }
     }
-    SpecializationKey key{computation, std::move(arguments)};
-    auto it = specialization_cache.find(key);
-    HloComputation* target_comp = nullptr;
-    if (it != specialization_cache.end()) {
-      target_comp = it->second;
-    } else {
-      if (!original_computation_used) {
-        // The first argument combination for this computation uses the original
-        // computation.
-        target_comp = computation;
-        original_computation_used = true;
-      } else {
-        target_comp = hlo_computation_utils::CloneComputation(computation);
-        computation_versions.push_back(target_comp);
-      }
-      specialization_cache.emplace(key, target_comp);
+    auto [it, inserted] = specializations.try_emplace(std::move(key), nullptr);
+    if (inserted) {
+      it->second =
+          original_used
+              ? computation_versions.emplace_back(
+                    hlo_computation_utils::CloneComputation(computation))
+              : (original_used = true, computation);
     }
-
-    if (caller->to_apply() != target_comp) {
-      caller->set_to_apply(target_comp);
+    if (callers[c]->to_apply() != it->second) {
+      callers[c]->set_to_apply(it->second);
       changed = true;
     }
   }
@@ -521,6 +742,7 @@ const HloPassFactory* const kHloConstantFoldingRegistration =
 
 absl::StatusOr<bool> HloConstantFolding::RunOnComputation(
     HloComputation* computation, HloEvaluator* evaluator,
+    const absl::flat_hash_set<absl::string_view>& execution_threads,
     absl::flat_hash_map<HloComputation*, bool>& is_foldable_computation) {
   bool changed = false;
 
@@ -529,12 +751,9 @@ absl::StatusOr<bool> HloConstantFolding::RunOnComputation(
   // call-sites is always the same constant. In that case, we can sink the
   // parameter into the computation before we perform constant folding on its
   // body.
-  if (absl::c_all_of(computation->caller_instructions(),
-                     [](HloInstruction* instruction) {
-                       return instruction->opcode() == HloOpcode::kCall;
-                     })) {
-    ABSL_ASSIGN_OR_RETURN(bool did_change,
-                          PropagateIdenticalConstantArguments(computation));
+  if (AllCallersAreIncludedCalls(computation, execution_threads)) {
+    ABSL_ASSIGN_OR_RETURN(bool did_change, PropagateIdenticalConstantArguments(
+                                               computation, options_));
     changed |= did_change;
   }
   // Instructions removed while folding earlier entries of the snapshot
@@ -552,10 +771,20 @@ absl::StatusOr<bool> HloConstantFolding::RunOnComputation(
       continue;
     }
 
+    // Don't fold Constant, Parameter, and Tuple instructions (tuple constants
+    // are not directly supported by backends), nor Broadcast, Iota, or Fft.
+    // Subcomputations containing structural instructions may still fold.
+    const HloOpcode opcode = instruction->opcode();
+    if (opcode == HloOpcode::kParameter || opcode == HloOpcode::kConstant ||
+        opcode == HloOpcode::kTuple || opcode == HloOpcode::kBroadcast ||
+        opcode == HloOpcode::kIota || opcode == HloOpcode::kFft) {
+      continue;
+    }
+
     // We only handle instructions where
     //
-    //  - at least one operand is a constant, and
-    //  - all other operands are either constants or broadcast(constant).
+    //  - at least one operand is a constant (in kDefault mode), and
+    //  - all other operands are either constants or broadcast(constant)/iota.
     //
     // Why this particular set of rules around broadcasts?
     //
@@ -570,24 +799,10 @@ absl::StatusOr<bool> HloConstantFolding::RunOnComputation(
     //
     //  - So the only remaining case is where some but not all operands are
     //    broadcasts of constants, e.g. op(constant, broadcast(constant)).
-    //
-    if (options_.level == HloConstantFolding::Level::kDefault &&
-        !AnyOperandsConstant(instruction)) {
-      continue;
-    }
-    if (!AllOperandsConstantOrBroadcastConstant(instruction)) {
-      continue;
-    }
-
-    // Don't fold Constant, Parameter, and Tuple instructions.  Tuple
-    // constants are not directly supported by any backends, hence folding
-    // Tuple is not useful and would in fact be expanded back into kTuple by
-    // Algebraic Simplifier.
-    //
-    // (We do allow folding subcomputations that contain these instructions.)
-    if (instruction->opcode() == HloOpcode::kParameter ||
-        instruction->opcode() == HloOpcode::kConstant ||
-        instruction->opcode() == HloOpcode::kTuple) {
+    const OperandConstantSummary operands =
+        SummarizeConstantOperands(instruction);
+    if (!operands.all_constant_or_broadcast ||
+        (options_.level == Level::kDefault && !operands.any_constant)) {
       continue;
     }
 
@@ -605,8 +820,10 @@ absl::StatusOr<bool> HloConstantFolding::RunOnComputation(
     }
     VLOG(5) << "Constant folding: " << instruction->ToString();
 
-    absl::Duration slow_timeout =
-        absl::Seconds(uint64_t{1} << slow_op_counter_.load());
+    static constexpr int64_t kMaxSlowOpShift = 16;
+    const int64_t shift = std::clamp<int64_t>(
+        slow_op_counter_.load(std::memory_order_relaxed), 0, kMaxSlowOpShift);
+    absl::Duration slow_timeout = absl::Seconds(int64_t{1} << shift);
     SlowOperationAlarm slow_alarm(slow_timeout, [instruction, slow_timeout] {
       absl::string_view explanation_msg;
       if constexpr (tsl::kIsDebugBuild) {
@@ -644,7 +861,11 @@ absl::StatusOr<bool> HloConstantFolding::RunOnComputation(
 
     slow_alarm.cancel();
     if (slow_alarm.fired()) {
-      slow_op_counter_++;
+      int64_t cur = slow_op_counter_.load(std::memory_order_relaxed);
+      while (cur < kMaxSlowOpShift && !slow_op_counter_.compare_exchange_weak(
+                                          cur, std::max<int64_t>(cur, 0) + 1,
+                                          std::memory_order_relaxed)) {
+      }
     }
 
     VLOG(4) << "Constant folded: " << instruction->ToString();
@@ -677,7 +898,6 @@ absl::StatusOr<bool> HloConstantFolding::RunOnComputation(
 absl::StatusOr<bool> HloConstantFolding::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  specialization_cache_.clear();
   // Limit the constant folding to 0 iterations to skip folding loops in the
   // default case. This retains the behavior from before while loop support in
   // HloEvaluator and may be revised.
@@ -694,25 +914,40 @@ absl::StatusOr<bool> HloConstantFolding::RunImpl(
 
   std::vector<HloComputation*> computations =
       module->MakeNonfusionComputations(execution_threads);
+  absl::flat_hash_set<const HloComputation*> had_callers;
+  for (const HloComputation* computation : computations) {
+    if (!computation->IsEntryComputation() &&
+        !computation->caller_instructions().empty()) {
+      had_callers.insert(computation);
+    }
+  }
+  absl::flat_hash_set<const HloComputation*> folded_away;
 
   // Visit computations in reverse post-order, so that we can propagate constant
   // arguments from callers to callees.
   for (auto it = computations.rbegin(); it != computations.rend(); ++it) {
     HloComputation* computation = *it;
-    // TODO(b/260601110): Early exit the computation if all callers are already
-    // constant folded.
-    std::vector<HloComputation*> computation_versions;
-    computation_versions.push_back(computation);
-    ABSL_ASSIGN_OR_RETURN(bool did_specialize,
-                          SpecializeCalls(computation, specialization_cache_,
-                                          computation_versions));
+    if (had_callers.contains(computation) &&
+        absl::c_all_of(computation->caller_instructions(),
+                       [&](const HloInstruction* caller) {
+                         return caller->parent() != nullptr &&
+                                folded_away.contains(caller->parent());
+                       })) {
+      folded_away.insert(computation);
+      continue;
+    }
+    std::vector<HloComputation*> computation_versions = {computation};
+    ABSL_ASSIGN_OR_RETURN(
+        bool did_specialize,
+        SpecializeCalls(computation, options_, execution_threads,
+                        computation_versions));
     changed |= did_specialize;
 
     for (HloComputation* computation_version : computation_versions) {
       ABSL_ASSIGN_OR_RETURN(
           bool version_changed,
           RunOnComputation(computation_version, evaluator.get(),
-                           is_foldable_computation));
+                           execution_threads, is_foldable_computation));
       changed |= version_changed;
     }
   }
