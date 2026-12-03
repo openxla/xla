@@ -39,6 +39,8 @@ limitations under the License.
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/utils/hlo_matchers.h"
 #include "xla/service/pattern_matcher.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
@@ -1293,12 +1295,14 @@ TEST_F(AllReduceSimplifierTest,
   std::vector<HloInstruction*> adds;
   int param_number = 0;
   for (int i = 0; i < kNumPromotions; ++i) {
+    const int p0_number = param_number++;
+    const int p1_number = param_number++;
     HloInstruction* p0 = main_builder.AddInstruction(
-        HloInstruction::CreateParameter(param_number++, bf16_shape,
-                                         absl::StrCat("p", param_number - 1)));
+        HloInstruction::CreateParameter(p0_number, bf16_shape,
+                                         absl::StrCat("p", p0_number)));
     HloInstruction* p1 = main_builder.AddInstruction(
-        HloInstruction::CreateParameter(param_number++, bf16_shape,
-                                         absl::StrCat("p", param_number - 1)));
+        HloInstruction::CreateParameter(p1_number, bf16_shape,
+                                         absl::StrCat("p", p1_number)));
     HloInstruction* ar0 =
         main_builder.AddInstruction(HloInstruction::CreateAllReduce(
             bf16_shape, {p0}, add_computation, /*replica_groups=*/{},
