@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -37,6 +38,7 @@ limitations under the License.
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -539,6 +541,98 @@ TEST_F(CudnnFusionCompilerConstTest, ReusesGraphsFromCache) {
   EXPECT_EQ(first_results, second_results);
   EXPECT_EQ(first_module->entry_computation()->ToString(),
             second_module->entry_computation()->ToString());
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       GetAvailablePlanIdsCapsRuntimeCompiledPlansWhenFlagDisabled) {
+  // F32 conv with scale + bias + residual + tanh epilogue requires cuDNN
+  // runtime-compiled engines.
+  constexpr absl::string_view kHlo = R"(
+  fusion_runtime {
+    p0 = f32[4,48,48,64] parameter(0)
+    p1 = f32[64,3,3,64] parameter(1)
+    scale = f32[64] parameter(2)
+    bias = f32[64] parameter(3)
+    residual = f32[4,48,48,64] parameter(4)
+    conv = f32[4,48,48,64] convolution(p0, p1),
+      window={size=3x3 pad=1_1x1_1},
+      dim_labels=b01f_o01i->b01f,
+      convolution_kind=fprop
+    scale_b = f32[4,48,48,64] broadcast(scale), dimensions={3}
+    bias_b = f32[4,48,48,64] broadcast(bias), dimensions={3}
+    scaled = f32[4,48,48,64] multiply(conv, scale_b)
+    biased = f32[4,48,48,64] add(scaled, bias_b)
+    added = f32[4,48,48,64] add(biased, residual)
+    ROOT act = f32[4,48,48,64] tanh(added)
+  }
+
+  ENTRY e {
+    p0 = f32[4,48,48,64] parameter(0)
+    p1 = f32[64,3,3,64] parameter(1)
+    p2 = f32[64] parameter(2)
+    p3 = f32[64] parameter(3)
+    p4 = f32[4,48,48,64] parameter(4)
+    ROOT _ = f32[4,48,48,64] fusion(p0, p1, p2, p3, p4),
+      kind=kCustom, calls=fusion_runtime,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+
+  DebugOptions debug_options = hlo_module->config().debug_options();
+  debug_options.set_xla_gpu_cudnn_gemm_max_plans(5);
+  debug_options.set_xla_gpu_use_runtime_fusion(true);
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<int> all_plan_ids,
+      CuDnnFusionCompiler::GetAvailablePlanIds(
+          stream_executor()->AsDnn(), stream_executor()->GetDeviceDescription(),
+          *fusion, debug_options));
+  ASSERT_GT(all_plan_ids.size(), 1);
+
+  debug_options.set_xla_gpu_use_runtime_fusion(false);
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<int> capped_plan_ids,
+      CuDnnFusionCompiler::GetAvailablePlanIds(
+          stream_executor()->AsDnn(), stream_executor()->GetDeviceDescription(),
+          *fusion, debug_options));
+  EXPECT_THAT(capped_plan_ids, ::testing::ElementsAre(all_plan_ids.front()));
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       GetAvailablePlanIdsKeepsMultiplePrecompiledPlansWhenFlagDisabled) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_precompiled {
+    p0 = f32[4,48,48,64] parameter(0)
+    p1 = f32[64,3,3,64] parameter(1)
+    ROOT conv = f32[4,48,48,64] convolution(p0, p1),
+      window={size=3x3 pad=1_1x1_1},
+      dim_labels=b01f_o01i->b01f,
+      convolution_kind=fprop
+  }
+
+  ENTRY e {
+    p0 = f32[4,48,48,64] parameter(0)
+    p1 = f32[64,3,3,64] parameter(1)
+    ROOT _ = f32[4,48,48,64] fusion(p0, p1),
+      kind=kCustom, calls=fusion_precompiled,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+
+  DebugOptions debug_options = hlo_module->config().debug_options();
+  debug_options.set_xla_gpu_cudnn_gemm_max_plans(5);
+  debug_options.set_xla_gpu_use_runtime_fusion(false);
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<int> plan_ids,
+      CuDnnFusionCompiler::GetAvailablePlanIds(
+          stream_executor()->AsDnn(), stream_executor()->GetDeviceDescription(),
+          *fusion, debug_options));
+  EXPECT_GT(plan_ids.size(), 1);
 }
 
 }  // namespace
