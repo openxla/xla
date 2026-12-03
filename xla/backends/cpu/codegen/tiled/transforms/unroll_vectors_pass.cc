@@ -33,6 +33,7 @@ limitations under the License.
 #include "mlir/Interfaces/VectorInterfaces.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "xla/backends/cpu/codegen/tiled/transforms/lowering_utils.h"
 #include "xla/backends/cpu/codegen/tiled/transforms/passes.h"  // IWYU pragma: keep
 
 namespace xla::cpu {
@@ -55,6 +56,43 @@ llvm::SmallVector<int64_t> GetTransposeTargetShape(
   return target_shape;
 }
 
+bool IsLargeOutOfBoundsTransfer(mlir::Operation* op) {
+  if (auto read_op = mlir::dyn_cast<mlir::vector::TransferReadOp>(op)) {
+    return read_op.hasOutOfBoundsDim() &&
+           mlir::isa<mlir::MemRefType>(read_op.getShapedType()) &&
+           ShouldRollMultiDimTransfer(read_op.getVectorType());
+  }
+  if (auto write_op = mlir::dyn_cast<mlir::vector::TransferWriteOp>(op)) {
+    return write_op.hasOutOfBoundsDim() &&
+           mlir::isa<mlir::MemRefType>(write_op.getShapedType()) &&
+           ShouldRollMultiDimTransfer(write_op.getVectorType());
+  }
+  return false;
+}
+
+// Keep separable box masks (`create_mask` / `constant_mask`) intact when they
+// feed only rolled multi-dimensional transfers so transfer lowering can read
+// their per-dimension bounds directly instead of expanding all slices.
+bool IsOnlyUsedAsRolledTransferMask(mlir::Operation* mask_op) {
+  if (mask_op->use_empty()) {
+    return false;
+  }
+  return llvm::all_of(mask_op->getUses(), [](mlir::OpOperand& use) {
+    mlir::Operation* owner = use.getOwner();
+    if (auto read_op = mlir::dyn_cast<mlir::vector::TransferReadOp>(owner)) {
+      return read_op.getMask() == use.get() &&
+             mlir::isa<mlir::MemRefType>(read_op.getShapedType()) &&
+             ShouldRollMultiDimTransfer(read_op.getVectorType());
+    }
+    if (auto write_op = mlir::dyn_cast<mlir::vector::TransferWriteOp>(owner)) {
+      return write_op.getMask() == use.get() &&
+             mlir::isa<mlir::MemRefType>(write_op.getShapedType()) &&
+             ShouldRollMultiDimTransfer(write_op.getVectorType());
+    }
+    return false;
+  });
+}
+
 // Returns the target 1D unroll shape for a vector operation by keeping the
 // innermost dimension and reducing all leading dimensions to 1.
 static std::optional<llvm::SmallVector<int64_t>> GetNativeShape(
@@ -65,6 +103,13 @@ static std::optional<llvm::SmallVector<int64_t>> GetNativeShape(
   }
   auto shape = unrollable.getIterationShapeToUnroll();
   if (!shape || shape->size() <= 1) {
+    return std::nullopt;
+  }
+  if (IsLargeOutOfBoundsTransfer(op)) {
+    return std::nullopt;
+  }
+  if (mlir::isa<mlir::vector::CreateMaskOp, mlir::vector::ConstantMaskOp>(op) &&
+      IsOnlyUsedAsRolledTransferMask(op)) {
     return std::nullopt;
   }
   if (auto transpose_op = mlir::dyn_cast<mlir::vector::TransposeOp>(op)) {

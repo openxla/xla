@@ -35,7 +35,7 @@ fusion {
 // CHECK-VECTOR:         vector.transfer_read %[[IN0]]{{.*}}, %[[PAD]] {in_bounds = [true, true]} : memref<100x100xi16>, vector<1x16xi16>
 // CHECK-VECTOR:       } else {
 // CHECK-VECTOR:         %[[MASK:.*]] = vector.create_mask {{.*}} : vector<1x16xi1>
-// CHECK-VECTOR:         vector.transfer_read %[[IN0]]{{.*}}, %[[PAD]], %[[MASK]] : memref<100x100xi16>, vector<1x16xi16>
+// CHECK-VECTOR:         vector.transfer_read %[[IN0]]{{.*}}, %[[PAD]], %[[MASK]] {in_bounds = [true, false]} : memref<100x100xi16>, vector<1x16xi16>
 // CHECK-VECTOR:       }
 // CHECK-VECTOR:       %[[R0_BF16:.*]] = arith.bitcast %[[R0]] : vector<1x16xi16> to vector<1x16xbf16>
 // CHECK-VECTOR:       arith.extf %[[R0_BF16]] : vector<1x16xbf16> to vector<1x16xf32>
@@ -45,8 +45,8 @@ fusion {
 
 // CHECK-LLVM-LABEL: llvm.func internal @wrapped_fusion_impl
 // CHECK-LLVM-NOT:     xtile.memref_bitcast
-// CHECK-LLVM:         ^bb{{[0-9]+}}(%{{.*}}: !llvm.array<1 x vector<16xi16>>)
-// CHECK-LLVM:         ^bb{{[0-9]+}}(%{{.*}}: !llvm.array<1 x vector<16xi16>>)
+// CHECK-LLVM:         ^bb{{[0-9]+}}(%{{.*}}: vector<16xi16>)
+// CHECK-LLVM:         ^bb{{[0-9]+}}(%{{.*}}: vector<16xi16>)
 // CHECK-LLVM-NOT:     llvm.intr.masked.{{.*}}vector<16xbf16>
 // CHECK-LLVM:         llvm.intr.masked.store{{.*}}vector<16xi16>
 // CHECK-LLVM-NOT:     llvm.intr.masked.{{.*}}vector<16xbf16>

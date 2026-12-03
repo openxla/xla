@@ -18,16 +18,28 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
+#include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/OwningOpRef.h"
+#include "mlir/Parser/Parser.h"
 #include "xla/backends/cpu/codegen/fusion_compiler.h"
 #include "xla/codegen/tiling/tiling_space.h"
+#include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -703,6 +715,246 @@ TEST_F(TiledFusionEmitterTest, StackAllocaModulesDisableMemcpyBuiltins) {
                          compiler.Compile(std::move(kernel_def).TakeSource()));
     EXPECT_THAT(llvm_source.ToString(), Not(HasSubstr("no-builtin-memcpy")));
   }
+}
+
+TEST_F(TiledFusionEmitterTest, LargeNumTilesPerPidDoesNotTruncateToInt32) {
+  // 2^32 tiles per pid previously narrowed to int32 0 (hitting SIGFPE in
+  // GetSchedule), and 5 * 2^30 narrowed to 2^30 (truncating the tile loop).
+  for (int64_t major : {int64_t{1} << 32, int64_t{5} << 30}) {
+    const std::string hlo = absl::StrCat(
+        "HloModule m\n"
+        "fused_computation {\n"
+        "  p0 = f32[",
+        major,
+        ",8] parameter(0)\n"
+        "  ROOT neg = f32[",
+        major,
+        ",8] negate(p0)\n"
+        "}\n"
+        "ENTRY main {\n"
+        "  p0 = f32[",
+        major,
+        ",8] parameter(0)\n"
+        "  ROOT fusion = f32[",
+        major,
+        ",8] fusion(p0), kind=kLoop, calls=fused_computation\n"
+        "}\n");
+    ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseAndReturnVerifiedModule(hlo));
+    const auto* fusion = Cast<HloFusionInstruction>(
+        hlo_module->entry_computation()->root_instruction());
+    auto mlir_context = FusionCompiler::CreateContext();
+    xtile::BlockLevelParameters params;
+    params.output_tile_sizes = {{1, 8}};
+    TiledEmissionResult result = EmitTiledFusionKernel(
+        *mlir_context, *fusion, /*buffer_assignment=*/nullptr, "large_tiles",
+        /*num_work_groups=*/1, params);
+    EXPECT_TRUE(result.tiling_succeeded);
+    ASSERT_OK(result.kernel.status());
+    EXPECT_THAT(result.kernel->source().ToString(),
+                HasSubstr(absl::StrCat("+ ", major, ", ", major, "))")));
+  }
+}
+
+TEST_F(TiledFusionEmitterTest,
+       PrunedActiveAxisSearchHandlesLargeRank8TransposeAndConflictingReshape) {
+  // Rank-8 f32[1024^8] previously attempted to materialize 11^8 = 214M tilings;
+  // only the two physical minor axes (dims 0 and 7) are active.
+  constexpr absl::string_view kRank8Transpose = R"hlo(
+    HloModule m
+    fused_computation {
+      p0 = f32[64,64,64,64,64,64,64,64] parameter(0)
+      ROOT t = f32[64,64,64,64,64,64,64,64] transpose(p0),
+        dimensions={7,6,5,4,3,2,1,0}
+    }
+    ENTRY main {
+      p0 = f32[64,64,64,64,64,64,64,64] parameter(0)
+      ROOT fusion = f32[64,64,64,64,64,64,64,64] fusion(p0), kind=kLoop,
+        calls=fused_computation
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto transpose_mod,
+                       ParseAndReturnVerifiedModule(kRank8Transpose));
+  auto mlir_context = FusionCompiler::CreateContext();
+  TiledEmissionResult transpose_res = EmitTiledFusionKernel(
+      *mlir_context,
+      *Cast<HloFusionInstruction>(
+          transpose_mod->entry_computation()->root_instruction()),
+      /*buffer_assignment=*/nullptr, "rank8_transpose", /*num_work_groups=*/64);
+  EXPECT_TRUE(transpose_res.tiling_succeeded);
+  ASSERT_OK(transpose_res.kernel.status());
+  EXPECT_THAT(transpose_res.kernel->source().ToString(),
+              HasSubstr("tensor<8x1x1x1x1x1x1x8xf32>"));
+
+  // Rank-8 non-power-of-two collapse->expand prunes directly to [1,...,1]
+  // without retrying thousands of invalid candidates.
+  constexpr absl::string_view kRank8Reshape = R"hlo(
+    HloModule m
+    fused_computation {
+      p0 = f32[3,5,3,5,3,5,3,5] parameter(0)
+      r0 = f32[15,15,15,15] reshape(p0)
+      n0 = f32[15,15,15,15] negate(r0)
+      ROOT r1 = f32[5,3,5,3,5,3,5,3] reshape(n0)
+    }
+    ENTRY main {
+      p0 = f32[3,5,3,5,3,5,3,5] parameter(0)
+      ROOT fusion = f32[5,3,5,3,5,3,5,3] fusion(p0), kind=kLoop,
+        calls=fused_computation
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto reshape_mod,
+                       ParseAndReturnVerifiedModule(kRank8Reshape));
+  TiledEmissionResult reshape_res = EmitTiledFusionKernel(
+      *mlir_context,
+      *Cast<HloFusionInstruction>(
+          reshape_mod->entry_computation()->root_instruction()),
+      /*buffer_assignment=*/nullptr, "rank8_reshape", /*num_work_groups=*/8);
+  EXPECT_TRUE(reshape_res.tiling_succeeded);
+  ASSERT_OK(reshape_res.kernel.status());
+  EXPECT_THAT(reshape_res.kernel->source().ToString(),
+              HasSubstr("tensor<1x1x1x1x1x1x1x1xf32>"));
+}
+
+TEST_F(TiledFusionEmitterTest,
+       BatchedDotWithTransposeEpilogueKeepsBatchDimensionsUnitTiled) {
+  constexpr absl::string_view kDotTranspose = R"hlo(
+    HloModule m
+    dot_comp {
+      p0 = f32[2,2,2,2,16,32] parameter(0)
+      p1 = f32[2,2,2,2,32,64] parameter(1)
+      dot = f32[2,2,2,2,16,64] dot(p0, p1),
+        lhs_batch_dims={0,1,2,3}, rhs_batch_dims={0,1,2,3},
+        lhs_contracting_dims={5}, rhs_contracting_dims={4}
+      ROOT t = f32[64,2,2,2,2,16] transpose(dot), dimensions={5,0,1,2,3,4}
+    }
+    ENTRY main {
+      p0 = f32[2,2,2,2,16,32] parameter(0)
+      p1 = f32[2,2,2,2,32,64] parameter(1)
+      ROOT fusion = f32[64,2,2,2,2,16] fusion(p0, p1), kind=kLoop,
+        calls=dot_comp
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto mod, ParseAndReturnVerifiedModule(kDotTranspose));
+  auto mlir_context = FusionCompiler::CreateContext();
+  // Use 256-bit vectors so tile_m = 8 and tile_n = 4 (f64) or 8 (f32).
+  mod->mutable_config().mutable_debug_options().set_xla_cpu_prefer_vector_width(
+      256);
+  TiledEmissionResult res = EmitTiledFusionKernel(
+      *mlir_context,
+      *Cast<HloFusionInstruction>(mod->entry_computation()->root_instruction()),
+      /*buffer_assignment=*/nullptr, "dot_transpose", /*num_work_groups=*/1);
+  EXPECT_TRUE(res.tiling_succeeded);
+  ASSERT_OK(res.kernel.status());
+  EXPECT_THAT(res.kernel->source().ToString(),
+              HasSubstr("tensor<8x1x1x1x1x8xf32>"));
+}
+
+TEST_F(TiledFusionEmitterTest,
+       HighRankMaskedXTileCompilationProducesRankInvariantCompactLlvmIr) {
+  auto compile_and_count_instructions =
+      [](int64_t rank, bool mask_all_active_axes) -> absl::StatusOr<int64_t> {
+    std::vector<int64_t> memref_shape;
+    std::vector<int64_t> tile_shape;
+    std::vector<int64_t> strides(rank, 1);
+    std::vector<std::string> offsets;
+    memref_shape.reserve(rank);
+    tile_shape.reserve(rank);
+    offsets.reserve(rank);
+    std::string maps;
+    std::string apply_ops;
+    int64_t num_active_masked = mask_all_active_axes ? 9 : 1;
+    int64_t num_tiles = int64_t{1} << num_active_masked;
+    for (int64_t d = 0; d < rank; ++d) {
+      if (d < 9) {
+        bool masked = d < num_active_masked;
+        memref_shape.push_back(masked ? 3 : 2);
+        tile_shape.push_back(2);
+        if (masked) {
+          int64_t div = int64_t{1} << (num_active_masked - 1 - d);
+          absl::StrAppend(&maps, "#map", d,
+                          " = #xla.indexing_map<\"(pid) -> (((pid floordiv ",
+                          div, ") mod 2) * 2), domain: pid in [0, ",
+                          num_tiles - 1, "]\">\n");
+          absl::StrAppend(&apply_ops, "  %o", d, " = xla.apply_indexing #map",
+                          d, "(%pid)\n");
+          offsets.push_back(absl::StrCat("%o", d));
+        } else {
+          offsets.push_back("%c0");
+        }
+      } else {
+        memref_shape.push_back(1);
+        tile_shape.push_back(1);
+        offsets.push_back("%c0");
+      }
+    }
+    std::string memref_ty =
+        absl::StrCat("memref<", absl::StrJoin(memref_shape, "x"), "xf32>");
+    std::string tensor_ty =
+        absl::StrCat("tensor<", absl::StrJoin(tile_shape, "x"), "xf32>");
+    std::string tile_attr =
+        absl::StrCat("[", absl::StrJoin(tile_shape, ", "), "]");
+    std::string stride_attr =
+        absl::StrCat("[", absl::StrJoin(strides, ", "), "]");
+    std::string offset_list = absl::StrJoin(offsets, ", ");
+    std::string ir = absl::Substitute(
+        R"mlir(
+$0
+module @masked_rank_test {
+  xtile.entry_func @kernel(%lhs: $1, %rhs: $1, %out: $1,
+      %pid: index {xla.range = [0 : index, $2 : index]}) {
+    %c0 = arith.constant 0 : index
+$3
+    %a = xtile.extract %lhs[$4] $5 $6 : $1 -> $7
+    %b = xtile.extract %rhs[$4] $5 $6 : $1 -> $7
+    %c = arith.addf %a, %b : $7
+    xtile.insert %c into %out[$4] $5 $6 : $7 -> $1
+    xtile.return
+  }
+}
+)mlir",
+        maps, memref_ty, num_tiles - 1, apply_ops, offset_list, tile_attr,
+        stride_attr, tensor_ty);
+
+    auto mlir_context = FusionCompiler::CreateContext();
+    mlir::OwningOpRef<mlir::ModuleOp> module =
+        mlir::parseSourceString<mlir::ModuleOp>(ir, mlir_context.get());
+    if (!module) {
+      return absl::InternalError("Failed to parse XTile module");
+    }
+    FusionCompiler::Options options;
+    options.vector_width = 256;
+    options.verification_level = 1;
+    options.fast_min_max = false;
+    FusionCompiler compiler(mlir_context.get(), std::move(options));
+    llvm::LLVMContext llvm_context;
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<llvm::Module> llvm_module,
+                          compiler.Compile(llvm_context, *module));
+    return static_cast<int64_t>(llvm_module->getInstructionCount());
+  };
+
+  // Trailing unit dimensions collapse before unrolling and large masked
+  // fallbacks stay rolled, so rank 9, rank 14, and rank 24 emit the same
+  // compact kernel body (down from 25,926 instructions at rank 14).
+  ASSERT_OK_AND_ASSIGN(int64_t single_masked_r9,
+                       compile_and_count_instructions(9, false));
+  ASSERT_OK_AND_ASSIGN(int64_t single_masked_r14,
+                       compile_and_count_instructions(14, false));
+  ASSERT_OK_AND_ASSIGN(int64_t single_masked_r24,
+                       compile_and_count_instructions(24, false));
+  EXPECT_LT(single_masked_r14, 5500);
+  // Only the entry call-frame memref descriptor unpacking scales with rank
+  // (3 buffers * (2 * extra_dims) instructions); the kernel body is invariant.
+  EXPECT_LE(single_masked_r14 - single_masked_r9, 60);
+  EXPECT_LE(single_masked_r24 - single_masked_r14, 100);
+
+  // Rolling large multi-dimensional masked transfers keeps IR compact even when
+  // all 9 active dimensions require masking, adding only O(active_rank) loop
+  // and bounds instructions over the single-masked case.
+  ASSERT_OK_AND_ASSIGN(int64_t all_masked_r14,
+                       compile_and_count_instructions(14, true));
+  ASSERT_OK_AND_ASSIGN(int64_t all_masked_r24,
+                       compile_and_count_instructions(24, true));
+  EXPECT_LT(all_masked_r14 - single_masked_r14, 500);
+  EXPECT_LE(all_masked_r24 - all_masked_r14, 100);
 }
 
 }  // namespace

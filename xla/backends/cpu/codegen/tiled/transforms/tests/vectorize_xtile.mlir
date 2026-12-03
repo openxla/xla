@@ -626,28 +626,30 @@ func.func @test_extract_aligned(%arg0: memref<128xf32>, %arg1: index) -> tensor<
   %0 = xtile.extract %arg0[%c0] [8] [1] : memref<128xf32> -> tensor<8xf32>
   return %0 : tensor<8xf32>
 }
-// CHECK: #indexing_map = #xla.indexing_map<"(d0) -> (-d0 + 128 - 8), domain: d0 in [0, 0]">
 // CHECK-LABEL: @test_extract_aligned
-// CHECK-DAG: %[[PAD:.*]] = arith.constant 0.000000e+00 : f32
-// CHECK-DAG: %[[INDEXING:[^:]+]] = xla.apply_indexing #indexing_map(%{{.*}})
-// CHECK: %[[COND:.*]] = arith.cmpi sge, %[[INDEXING]], %{{.*}} : index
-// CHECK: %[[RES:.*]] = scf.if %[[COND]] -> (vector<8xf32>) {
-// CHECK:   %[[READ:.*]] = vector.transfer_read %{{.*}}[%{{.*}}], %[[PAD]] {in_bounds = [true]} : memref<128xf32>, vector<8xf32>
-// CHECK:   scf.yield %[[READ]] : vector<8xf32>
-// CHECK: } else {
-// CHECK:   %[[MASK:.*]] = vector.create_mask %{{.*}} : vector<8xi1>
-// CHECK:   %[[MASKED_READ:.*]] = vector.transfer_read %{{.*}}[%{{.*}}], %[[PAD]], %[[MASK]] : memref<128xf32>, vector<8xf32>
-// CHECK:   scf.yield %[[MASKED_READ]] : vector<8xf32>
-// CHECK: }
+// CHECK-NOT: scf.if
+// CHECK: %[[PAD:.*]] = arith.constant 0.000000e+00 : f32
+// CHECK: vector.transfer_read %{{.*}}[%{{.*}}], %[[PAD]] {in_bounds = [true]} : memref<128xf32>, vector<8xf32>
+
+// -----
+
+func.func @test_extract_in_bounds_range(%arg0: memref<128xf32>,
+    %arg1: index {xla.range = [0 : index, 120 : index]}) -> tensor<8xf32> {
+  %0 = xtile.extract %arg0[%arg1] [8] [1] : memref<128xf32> -> tensor<8xf32>
+  return %0 : tensor<8xf32>
+}
+// CHECK-LABEL: @test_extract_in_bounds_range
+// CHECK-NOT: scf.if
+// CHECK: vector.transfer_read %{{.*}}[%{{.*}}], %{{.*}} {in_bounds = [true]} : memref<128xf32>, vector<8xf32>
 
 // -----
 
 func.func @test_extract_unaligned(%arg0: memref<128xf32>,
-    %arg1: index {xla.range = [0 : index, 12 : index]}) -> tensor<8xf32> {
+    %arg1: index {xla.range = [0 : index, 124 : index]}) -> tensor<8xf32> {
   %0 = xtile.extract %arg0[%arg1] [8] [1] : memref<128xf32> -> tensor<8xf32>
   return %0 : tensor<8xf32>
 }
-// CHECK: #indexing_map = #xla.indexing_map<"(d0) -> (-d0 + 128 - 8), domain: d0 in [0, 12]">
+// CHECK: #indexing_map = #xla.indexing_map<"(d0) -> (-d0 + 120), domain: d0 in [0, 124]">
 // CHECK-LABEL: @test_extract_unaligned
 // CHECK-DAG: %[[PAD:.*]] = arith.constant 0.000000e+00 : f32
 // CHECK-DAG: %[[INDEXING:[^:]+]] = xla.apply_indexing #indexing_map(%{{.*}})
@@ -663,30 +665,58 @@ func.func @test_extract_unaligned(%arg0: memref<128xf32>,
 
 // -----
 
+func.func @test_extract_partial_in_bounds(%arg0: memref<3x8x1xf32>,
+    %arg1: index {xla.range = [0 : index, 2 : index]}) -> tensor<2x8x1xf32> {
+  %c0 = arith.constant 0 : index
+  %0 = xtile.extract %arg0[%arg1, %c0, %c0] [2, 8, 1] [1, 1, 1] : memref<3x8x1xf32> -> tensor<2x8x1xf32>
+  return %0 : tensor<2x8x1xf32>
+}
+// CHECK: #indexing_map = #xla.indexing_map<"(d0) -> (-d0 + 1), domain: d0 in [0, 2]">
+// CHECK-LABEL: @test_extract_partial_in_bounds
+// CHECK: %[[INDEXING:[^:]+]] = xla.apply_indexing #indexing_map(%{{.*}})
+// CHECK: %[[COND:.*]] = arith.cmpi sge, %[[INDEXING]], %{{.*}} : index
+// CHECK-NOT: arith.andi
+// CHECK: scf.if %[[COND]] -> (vector<2x8x1xf32>) {
+// CHECK:   vector.transfer_read %{{.*}} {in_bounds = [true, true, true]} : memref<3x8x1xf32>, vector<2x8x1xf32>
+// CHECK: } else {
+// CHECK:   %[[C8:.*]] = arith.constant 8 : index
+// CHECK:   %[[C1:.*]] = arith.constant 1 : index
+// CHECK:   %[[MASK:.*]] = vector.create_mask %{{.*}}, %[[C8]], %[[C1]] : vector<2x8x1xi1>
+// CHECK:   vector.transfer_read %{{.*}}, %{{.*}}, %[[MASK]] {in_bounds = [false, true, true]} : memref<3x8x1xf32>, vector<2x8x1xf32>
+// CHECK: }
+
+// -----
+
+func.func @test_extract_rank_reduced(%arg0: memref<8x4xf32>,
+    %i0: index {xla.range = [0 : index, 4 : index]},
+    %i1: index {xla.range = [0 : index, 3 : index]}) -> tensor<4xf32> {
+  %0 = xtile.extract %arg0[%i0, %i1] [4, 1] [1, 1] : memref<8x4xf32> -> tensor<4xf32>
+  return %0 : tensor<4xf32>
+}
+// CHECK-LABEL: @test_extract_rank_reduced
+// CHECK-NOT: scf.if
+// CHECK: %[[READ:.*]] = vector.transfer_read %{{.*}} {in_bounds = [true, true]} : memref<8x4xf32>, vector<4x1xf32>
+// CHECK: vector.shape_cast %[[READ]] : vector<4x1xf32> to vector<4xf32>
+
+// -----
+
 func.func @test_insert_aligned(%arg0: tensor<8xf32>, %arg1: memref<128xf32>) {
   %c0 = arith.constant 0 : index
   xtile.insert %arg0 into %arg1[%c0] [8] [1] : tensor<8xf32> -> memref<128xf32>
   return
 }
-// CHECK: #indexing_map = #xla.indexing_map<"(d0) -> (-d0 + 128 - 8), domain: d0 in [0, 0]">
 // CHECK-LABEL: @test_insert_aligned
-// CHECK: %[[INDEXING:[^:]+]] = xla.apply_indexing #indexing_map(%{{.*}})
-// CHECK: %[[COND:.*]] = arith.cmpi sge, %[[INDEXING]], %{{.*}} : index
-// CHECK: scf.if %[[COND]] {
-// CHECK:   vector.transfer_write %{{.*}}, %{{.*}}[%{{.*}}] {in_bounds = [true]} : vector<8xf32>, memref<128xf32>
-// CHECK: } else {
-// CHECK:   %[[MASK:.*]] = vector.create_mask %{{.*}} : vector<8xi1>
-// CHECK:   vector.transfer_write %{{.*}}, %{{.*}}[%{{.*}}], %[[MASK]] : vector<8xf32>, memref<128xf32>
-// CHECK: }
+// CHECK-NOT: scf.if
+// CHECK: vector.transfer_write %{{.*}}, %{{.*}}[%{{.*}}] {in_bounds = [true]} : vector<8xf32>, memref<128xf32>
 
 // -----
 
 func.func @test_insert_unaligned(%arg0: tensor<8xf32>, %arg1: memref<128xf32>,
-    %arg2: index {xla.range = [0 : index, 42 : index]}) {
+    %arg2: index {xla.range = [0 : index, 124 : index]}) {
   xtile.insert %arg0 into %arg1[%arg2] [8] [1] : tensor<8xf32> -> memref<128xf32>
   return
 }
-// CHECK: #indexing_map = #xla.indexing_map<"(d0) -> (-d0 + 128 - 8), domain: d0 in [0, 42]">
+// CHECK: #indexing_map = #xla.indexing_map<"(d0) -> (-d0 + 120), domain: d0 in [0, 124]">
 // CHECK-LABEL: @test_insert_unaligned
 // CHECK: %[[INDEXING:[^:]+]] = xla.apply_indexing #indexing_map(%{{.*}})
 // CHECK: %[[COND:.*]] = arith.cmpi sge, %[[INDEXING]], %{{.*}} : index
@@ -705,14 +735,15 @@ func.func @test_extract_strided(%arg0: memref<12x1xf64>, %arg1: index) -> tensor
   return %0 : tensor<2x1xf64>
 }
 // CHECK-LABEL: @test_extract_strided
-// CHECK: memref.alloca
+// CHECK: memref.alloca() : memref<2xf64>
 // CHECK: xla.apply_indexing
 // CHECK: scf.for
-// CHECK:   scf.for
-// CHECK:     xla.apply_indexing
-// CHECK:     memref.load
-// CHECK:     memref.store
-// CHECK: vector.transfer_read
+// CHECK-NOT: scf.for
+// CHECK:   xla.apply_indexing
+// CHECK:   memref.load
+// CHECK:   memref.store
+// CHECK: vector.transfer_read %{{.*}} {in_bounds = [true]} : memref<2xf64>, vector<2xf64>
+// CHECK: vector.shape_cast %{{.*}} : vector<2xf64> to vector<2x1xf64>
 // CHECK: builtin.unrealized_conversion_cast
 // CHECK: return
 
@@ -725,12 +756,13 @@ func.func @test_insert_strided(%arg0: tensor<2x1xf64>, %arg1: memref<12x1xf64>, 
 }
 // CHECK-LABEL: @test_insert_strided
 // CHECK: builtin.unrealized_conversion_cast
+// CHECK: vector.shape_cast %{{.*}} : vector<2x1xf64> to vector<2xf64>
 // CHECK: xla.apply_indexing
 // CHECK: scf.for
-// CHECK:   scf.for
-// CHECK:     xla.apply_indexing
-// CHECK:     vector.extract
-// CHECK:     memref.store
+// CHECK-NOT: scf.for
+// CHECK:   xla.apply_indexing
+// CHECK:   vector.extract
+// CHECK:   memref.store
 // CHECK: return
 
 // -----

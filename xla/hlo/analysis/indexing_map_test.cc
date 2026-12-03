@@ -18,6 +18,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -30,6 +31,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing_map_serialization.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
@@ -2054,6 +2056,89 @@ TEST_F(IndexingMapTest, ComputeResultRanges) {
   indexing_map.ClearConstraints();
   EXPECT_THAT(indexing_map.ComputeResultRanges(),
               ElementsAre(Interval{0, 16}, Interval{0, 63}));
+}
+
+TEST_F(IndexingMapTest, HighRankMixedRadixAndSuffixGcdSimplify) {
+  constexpr int kRank = 48;
+  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
+  // `(d0 // 2^47) * 2^47 + sum_{k=0..46} ((d0 // 2^k) % 2) * 2^k` == d0.
+  SymbolicExpr sum =
+      d0.floorDiv(int64_t{1} << (kRank - 1)) * (int64_t{1} << (kRank - 1));
+  for (int k = kRank - 2; k >= 0; --k) {
+    int64_t stride = int64_t{1} << k;
+    sum = sum + (d0.floorDiv(stride) % 2) * stride;
+  }
+  IndexingMap radix_map = IndexingMap::FromTensorSizes(
+      SymbolicMap::Get(&mlir_context_, 1, 0, {sum}),
+      /*dim_upper_bounds=*/{int64_t{1} << kRank}, /*symbol_upper_bounds=*/{});
+  EXPECT_TRUE(radix_map.Simplify());
+  EXPECT_EQ(radix_map.GetSymbolicMap().GetResult(0), d0);
+
+  // `(d0 * 2^47 + d1 * 2^46 + ... + d47) // (3 * 2^45)` peels all 45 trailing
+  // dimensions in one step to `(d0 * 4 + d1 * 2 + d2) // 3`.
+  std::vector<int64_t> dim_sizes(kRank, 2);
+  dim_sizes[0] = 3;
+  SymbolicExpr linear = CreateSymbolicConstant(0, &mlir_context_);
+  for (int i = 0; i < kRank; ++i) {
+    linear = linear +
+             CreateDimExpr(i, &mlir_context_) * (int64_t{1} << (kRank - 1 - i));
+  }
+  constexpr int64_t kDiv = int64_t{3} * (int64_t{1} << (kRank - 3));
+  IndexingMap suffix_map = IndexingMap::FromTensorSizes(
+      SymbolicMap::Get(&mlir_context_, kRank, 0,
+                       {linear.floorDiv(kDiv), linear % 24}),
+      /*dim_upper_bounds=*/dim_sizes, /*symbol_upper_bounds=*/{});
+  EXPECT_TRUE(suffix_map.Simplify());
+  SymbolicExpr expected_div =
+      (CreateDimExpr(0, &mlir_context_) * 4 +
+       CreateDimExpr(1, &mlir_context_) * 2 + CreateDimExpr(2, &mlir_context_))
+          .floorDiv(3);
+  EXPECT_EQ(suffix_map.GetSymbolicMap().GetResult(0), expected_div);
+
+  std::vector<int64_t> sample(kRank, 1);
+  sample[0] = 2;
+  EXPECT_EQ(suffix_map.GetSymbolicMap().Evaluate(sample, {}),
+            (llvm::SmallVector<int64_t>{3, 23}));
+}
+
+TEST_F(IndexingMapTest,
+       RescaleSymbolsSkipsRTVarsAndGetUsedParametersSharesDag) {
+  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr s0 = CreateSymbolExpr(0, /*num_dims=*/1, &mlir_context_);
+  SymbolicExpr rt0 = CreateSymbolExpr(1, /*num_dims=*/1, &mlir_context_);
+  IndexingMap map(SymbolicMap::Get(&mlir_context_, 1, 2, {d0 + s0 + rt0}),
+                  {IndexingMap::Variable{0, 7}}, {IndexingMap::Variable{0, 8}},
+                  {IndexingMap::Variable{0, 8}},
+                  {{s0 % 4, Interval{0, 0}}, {rt0 % 4, Interval{0, 0}}});
+  EXPECT_TRUE(map.RescaleSymbols());
+  EXPECT_EQ(map.GetSymbolBound(0), (Interval{0, 2}));
+  EXPECT_EQ(map.GetSymbolBound(1), (Interval{0, 8}));
+  EXPECT_EQ(map.GetConstraintsCount(), 1);
+
+  SymbolicExpr dag = d0 + s0;
+  for (int i = 0; i < 50; ++i) {
+    dag = dag + dag;
+  }
+  UsedParameters used = GetUsedParameters({dag}, /*num_dims=*/1);
+  EXPECT_THAT(used.dimension_ids, ElementsAre(0));
+  EXPECT_THAT(used.symbol_ids, ElementsAre(0));
+}
+
+TEST_F(IndexingMapTest, NegativeModulusIsNotCollapsedWithFloorDiv) {
+  // SymbolicExpr `%` is non-negative (`5 % -3 == 2`) while `floorDiv` rounds
+  // toward -inf (`5 // -3 == -2`), so `(d0 % -3) + (d0 // -3) * -3 != d0`.
+  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr expr = (d0 % -3) + d0.floorDiv(-3) * -3;
+  IndexingMap raw(SymbolicMap::Get(&mlir_context_, 1, 0, {expr}),
+                  {IndexingMap::Variable{-7, 7}}, /*range_vars=*/{},
+                  /*rt_vars=*/{});
+  IndexingMap simplified = raw;
+  simplified.Simplify();
+  for (int64_t v : {-5, -3, 0, 5, 6}) {
+    EXPECT_EQ(simplified.GetSymbolicMap().Evaluate({v}, {}),
+              raw.GetSymbolicMap().Evaluate({v}, {}))
+        << "d0=" << v;
+  }
 }
 
 }  // namespace
