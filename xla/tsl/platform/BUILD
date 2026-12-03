@@ -937,7 +937,7 @@ cc_library(
         "rocm-only",
     ],
     textual_hdrs = ["rocm_rocdl_path.h"],
-    deps = tf_platform_deps("rocm_rocdl_path") + [":types"],
+    deps = tf_platform_deps("rocm_rocdl_path"),
 )
 
 cc_library(

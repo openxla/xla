@@ -417,7 +417,6 @@ cc_library(
 
 cc_library(
     name = "rocm_rocdl_path",
-    srcs = ["rocm_rocdl_path.cc"],
     hdrs = ["//xla/tsl/platform:rocm_rocdl_path.h"],
     compatible_with = [],
     # The toolkit path is passed as a local define, not via rocm_config.h, so
