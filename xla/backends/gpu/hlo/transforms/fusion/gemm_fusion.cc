@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/fusion/gemm_fusion.h"
 
-#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
