@@ -2121,21 +2121,49 @@ TYPED_TEST(ConvertTestF16, ConvertF4e2m1fnF16RoundtripExhaustive4) {
 }
 
 // ----- F6E2M3FN, F6E3M2FN
-TYPED_TEST(ConvertTestF6, ConvertF6ToWiderFloatExhaustive) {
-  // Convert every FP6 bit pattern to a wider floating point type. The input is
-  // passed as a parameter, because FP6 constants cannot be serialized yet.
+TYPED_TEST(ConvertTestF6, ConvertF6ToF16Exhaustive) {
+  // Convert every FP6 bit pattern to F16. The input is passed as a parameter,
+  // because FP6 constants cannot be serialized yet.
   using From = TypeParam;
   std::vector<From> all_f6;
   for (int i = 0; i < 64; i++) {
     all_f6.push_back(Eigen::numext::bit_cast<From>(static_cast<uint8_t>(i)));
   }
   Literal arg_literal = LiteralUtil::CreateR1<From>(all_f6);
-  for (PrimitiveType dst_type : {F16, BF16, F32}) {
-    XlaBuilder builder(this->TestName());
-    auto arg_param = Parameter(&builder, 0, arg_literal.shape(), "arg_param");
-    ConvertElementType(arg_param, dst_type);
-    this->ComputeAndCompare(&builder, {&arg_literal}, ErrorSpec(0.));
+  XlaBuilder builder(this->TestName());
+  auto arg_param = Parameter(&builder, 0, arg_literal.shape(), "arg_param");
+  ConvertElementType(arg_param, F16);
+  this->ComputeAndCompare(&builder, {&arg_literal}, ErrorSpec(0.));
+}
+
+TYPED_TEST(ConvertTestF6, ConvertF6ToBF16Exhaustive) {
+  // Convert every FP6 bit pattern to BF16. The input is passed as a parameter,
+  // because FP6 constants cannot be serialized yet.
+  using From = TypeParam;
+  std::vector<From> all_f6;
+  for (int i = 0; i < 64; i++) {
+    all_f6.push_back(Eigen::numext::bit_cast<From>(static_cast<uint8_t>(i)));
   }
+  Literal arg_literal = LiteralUtil::CreateR1<From>(all_f6);
+  XlaBuilder builder(this->TestName());
+  auto arg_param = Parameter(&builder, 0, arg_literal.shape(), "arg_param");
+  ConvertElementType(arg_param, BF16);
+  this->ComputeAndCompare(&builder, {&arg_literal}, ErrorSpec(0.));
+}
+
+TYPED_TEST(ConvertTestF6, ConvertF6ToF32Exhaustive) {
+  // Convert every FP6 bit pattern to F32. The input is passed as a parameter,
+  // because FP6 constants cannot be serialized yet.
+  using From = TypeParam;
+  std::vector<From> all_f6;
+  for (int i = 0; i < 64; i++) {
+    all_f6.push_back(Eigen::numext::bit_cast<From>(static_cast<uint8_t>(i)));
+  }
+  Literal arg_literal = LiteralUtil::CreateR1<From>(all_f6);
+  XlaBuilder builder(this->TestName());
+  auto arg_param = Parameter(&builder, 0, arg_literal.shape(), "arg_param");
+  ConvertElementType(arg_param, F32);
+  this->ComputeAndCompare(&builder, {&arg_literal}, ErrorSpec(0.));
 }
 
 // ----- F8E8M0FNU
