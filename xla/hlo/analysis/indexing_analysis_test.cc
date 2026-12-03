@@ -3587,6 +3587,120 @@ TEST_P(IndexingAnalysisTest, AllGatherDotFusion_GatherContractingDim) {
   )")));
 }
 
+TEST_P(IndexingAnalysisTest, HighRankGenericReshapeAndChainedFusion) {
+  // Rank-128 12-element generic reshape previously hit O(R^4 log R) work.
+  constexpr int kSparseRank = 128;
+  std::vector<int64_t> in_dims(kSparseRank, 1);
+  std::vector<int64_t> out_dims(kSparseRank, 1);
+  in_dims[0] = 3;
+  in_dims[1] = 2;
+  in_dims[kSparseRank - 1] = 2;
+  out_dims[0] = 2;
+  out_dims[kSparseRank - 2] = 2;
+  out_dims[kSparseRank - 1] = 3;
+  auto* sparse_root = ParseAndGetRoot(absl::StrFormat(
+      R"hlo(
+        HloModule m
+        ENTRY e {
+          p0 = f32[%s] parameter(0)
+          ROOT r = f32[%s] reshape(p0)
+        }
+      )hlo",
+      absl::StrJoin(in_dims, ","), absl::StrJoin(out_dims, ",")));
+  HloInstructionIndexing sparse_idx = GetOutputToInputIndexing(sparse_root);
+  const IndexingMap& sparse_map = sparse_idx.indexing_maps[0].begin()->map();
+  for (int flat = 0; flat < 12; ++flat) {
+    std::vector<int64_t> out_coord(kSparseRank, 0);
+    out_coord[0] = flat / 6;
+    out_coord[kSparseRank - 2] = (flat / 3) % 2;
+    out_coord[kSparseRank - 1] = flat % 3;
+    auto in_coord = sparse_map.GetSymbolicMap().Evaluate(out_coord, {});
+    ASSERT_EQ(in_coord.size(), kSparseRank);
+    int64_t roundtrip =
+        in_coord[0] * 4 + in_coord[1] * 2 + in_coord[kSparseRank - 1];
+    EXPECT_EQ(roundtrip, flat);
+  }
+
+  // Chain of 5 non-unit rank-16 reshape + reverse-transpose stages shares a
+  // compact DAG whose unfolded tree has > 10^5 nodes.
+  constexpr int kChainRank = 16;
+  constexpr int kStages = 5;
+  std::vector<int64_t> shape_a(kChainRank, 2);
+  std::vector<int64_t> shape_b(kChainRank, 2);
+  shape_a[0] = 3;
+  shape_b[kChainRank - 1] = 3;
+  std::vector<int64_t> perm_b(kChainRank);
+  std::vector<int64_t> perm_a(kChainRank);
+  for (int i = 0; i < kChainRank; ++i) {
+    perm_b[i] = (i < kChainRank - 1) ? (kChainRank - 2 - i) : (kChainRank - 1);
+    perm_a[i] = (i == 0) ? 0 : (kChainRank - i);
+  }
+  std::string sa = absl::StrJoin(shape_a, ",");
+  std::string sb = absl::StrJoin(shape_b, ",");
+  std::string body = absl::StrFormat("  x0 = f32[%s] parameter(0)\n", sa);
+  std::string prev = "x0";
+  std::string final_shape = sa;
+  for (int step = 0; step < kStages; ++step) {
+    bool to_b = (step % 2 == 0);
+    std::string sh = to_b ? sb : sa;
+    std::string pm = absl::StrJoin(to_b ? perm_b : perm_a, ",");
+    absl::StrAppendFormat(&body, "  r%d = f32[%s] reshape(%s)\n", step, sh,
+                          prev);
+    absl::StrAppendFormat(
+        &body, "  %st%d = f32[%s] transpose(r%d), dimensions={%s}\n",
+        (step == kStages - 1 ? "ROOT " : ""), step, sh, step, pm);
+    prev = absl::StrFormat("t%d", step);
+    final_shape = sh;
+  }
+  auto* chain_root = ParseAndGetRoot(absl::StrFormat(
+      "HloModule m\nfused {\n%s}\nENTRY e {\n  p0 = f32[%s] parameter(0)\n"
+      "  ROOT f = f32[%s] fusion(p0), kind=kLoop, calls=fused\n}\n",
+      body, sa, final_shape));
+  HloInstructionIndexing chain_idx = GetOutputToInputIndexing(chain_root);
+  const IndexingMap& chain_map = chain_idx.indexing_maps[0].begin()->map();
+  // Verify on a non-trivial output coordinate against step-by-step reference.
+  std::vector<int64_t> out_pt(kChainRank, 0);
+  out_pt[0] = 1;
+  out_pt[3] = 1;
+  out_pt[kChainRank - 2] = 1;
+  out_pt[kChainRank - 1] = 2;
+  std::vector<int64_t> ref = out_pt;
+  for (int step = kStages - 1; step >= 0; --step) {
+    bool to_b = (step % 2 == 0);
+    const auto& pm = to_b ? perm_b : perm_a;
+    const auto& dst_sh = to_b ? shape_b : shape_a;
+    const auto& src_sh = to_b ? shape_a : shape_b;
+    std::vector<int64_t> unperm(kChainRank);
+    for (int i = 0; i < kChainRank; ++i) {
+      unperm[pm[i]] = ref[i];
+    }
+    int64_t lin = 0;
+    for (int i = 0; i < kChainRank; ++i) {
+      lin = lin * dst_sh[i] + unperm[i];
+    }
+    for (int i = kChainRank - 1; i >= 0; --i) {
+      ref[i] = lin % src_sh[i];
+      lin /= src_sh[i];
+    }
+  }
+  auto got = chain_map.GetSymbolicMap().Evaluate(out_pt, {});
+  EXPECT_EQ(std::vector<int64_t>(got.begin(), got.end()), ref);
+
+  // DelinearizeIndex handles positive, zero, and negative linear indices with
+  // embedded unit dimensions.
+  SymbolicExpr x = CreateDimExpr(0, &mlir_context_);
+  auto delin = DelinearizeIndex({1, 4, 1, 2}, x, &mlir_context_);
+  SymbolicMap delin_map = SymbolicMap::Get(
+      &mlir_context_, 1, 0,
+      llvm::SmallVector<SymbolicExpr>(delin.begin(), delin.end()));
+  EXPECT_EQ(delin_map.Evaluate({0}, {}),
+            (llvm::SmallVector<int64_t>{0, 0, 0, 0}));
+  EXPECT_EQ(delin_map.Evaluate({5}, {}),
+            (llvm::SmallVector<int64_t>{0, 2, 0, 1}));
+  EXPECT_EQ(delin_map.Evaluate({-3}, {}),
+            (llvm::SmallVector<int64_t>{-1, 2, 0, 1}));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla
