@@ -32,6 +32,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/xla_data.pb.h"
 
@@ -93,13 +94,35 @@ inline HloInstructionT* GetHloOperand(HloInstructionT* instr, int64_t i) {
   }
 }
 
+// Checks that `index` (stored innermost-first as a LIFO stack during backward
+// traversal) addresses a valid subshape of `shape`. Guards against unbounded
+// index growth on unverified cyclic while bodies with mismatched tuple depths.
+inline bool IsValidReverseShapeIndex(const Shape& shape,
+                                     const ShapeIndex& index) {
+  const Shape* current = &shape;
+  for (auto it = index.rbegin(); it != index.rend(); ++it) {
+    if (!current->IsTuple() || *it < 0 ||
+        *it >= static_cast<int64_t>(current->tuple_shapes().size())) {
+      return false;
+    }
+    current = &current->tuple_shapes(*it);
+  }
+  return true;
+}
+
+// Traces backward through allowed async intermediaries. `visited` is keyed by
+// `(instr, index)` and never erased on backtrack: every transition depends only
+// on `(instr, index)`, so failed states cannot reach a target along any later
+// path, while distinct tuple slots on the same instruction (such as
+// loop-carried slot shifts) remain independently reachable.
 template <typename HloInstructionT>
 HloInstructionT* TraceAsyncDataflowImpl(
     HloInstructionT* instr,
     absl::FunctionRef<bool(const HloInstruction*)> is_target, ShapeIndex index,
-    absl::flat_hash_set<const HloInstruction*>& visited,
+    absl::flat_hash_set<std::pair<const HloInstruction*, ShapeIndex>>& visited,
     std::vector<AsyncTraceStepT<HloInstructionT>>* backward_steps) {
-  if (instr == nullptr || !visited.insert(instr).second) {
+  if (instr == nullptr || !IsValidReverseShapeIndex(instr->shape(), index) ||
+      !visited.emplace(instr, index).second) {
     return nullptr;
   }
 
@@ -119,7 +142,6 @@ HloInstructionT* TraceAsyncDataflowImpl(
     if (backward_steps != nullptr) {
       backward_steps->resize(steps_size);
     }
-    visited.erase(instr);
   };
 
   switch (instr->opcode()) {
@@ -280,7 +302,7 @@ HloInstructionT* TraceAsyncDataflow(
     absl::FunctionRef<bool(const HloInstruction*)> is_target,
     std::vector<AsyncTraceStepT<HloInstructionT>>* backward_steps = nullptr) {
   ShapeIndex index;
-  absl::flat_hash_set<const HloInstruction*> visited;
+  absl::flat_hash_set<std::pair<const HloInstruction*, ShapeIndex>> visited;
   return async_detail::TraceAsyncDataflowImpl(instr, is_target, index, visited,
                                               backward_steps);
 }
