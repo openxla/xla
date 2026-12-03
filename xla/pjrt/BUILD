@@ -310,6 +310,21 @@ cc_library(
 )
 
 xla_cc_test(
+    name = "abstract_tracked_device_buffer_test",
+    srcs = ["abstract_tracked_device_buffer_test.cc"],
+    deps = [
+        ":common_pjrt_client",
+        ":device_event",
+        ":raw_buffer",
+        "//xla/pjrt/c:pjrt_c_api_device_event_hdrs",
+        "//xla/pjrt/c:pjrt_c_api_hdrs",
+        "//xla/tsl/concurrency:async_value",
+        "//xla/tsl/concurrency:ref_count",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+xla_cc_test(
     name = "common_pjrt_client_test",
     srcs = ["common_pjrt_client_test.cc"],
     deps = [
