@@ -1447,7 +1447,7 @@ message DebugOptions {
   optional bool xla_gpu_require_exclusive_lock = 347;
 
   // Maximum number of trace events for ROCm GPU profiling. Limits memory
-  // usage during profiling on AMD GPUs.
+  // usage during profiling on ROCm GPUs.
   optional int64 xla_gpu_rocm_max_trace_events = 449;
 
   optional ShapeChecks xla_gpu_shape_checks = 170;
@@ -2057,7 +2057,7 @@ message DebugOptions {
 
   // List of backends to enable for config assignment / autotuning. If empty,
   // all backends are enabled. Backends not relevant to the platform will be
-  // ignored, e.g. cuDNN on AMD.
+  // ignored, e.g. cuDNN on ROCm.
   // If xla_gpu_experimental_disable_binary_libraries is set, all binary
   // libraries (CUBLAS, CUBLASLT, CUDNN, with fission) are disabled.
   // xla_gpu_enable_cublaslt controls if cuBLASLT or cuBLAS is enabled.
@@ -2144,7 +2144,11 @@ message DebugOptions {
   }
   optional TempBufferLiveOutMode xla_gpu_experimental_temp_buffer_mode = 593;
 
-  // Next id: 594
+  // On ROCm GPUs with packed 16-bit atomics, vectorizes f16/bf16 atomic adds so
+  // that each packed atomic updates two elements instead of one. Default true.
+  optional bool xla_gpu_enable_rocm_atomic_pairing = 594;
+
+  // Next id: 595
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

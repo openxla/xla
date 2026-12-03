@@ -56,6 +56,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 
 namespace xla {
 namespace gpu {
@@ -176,40 +177,75 @@ mlir::VectorType GetVectorType(mlir::RankedTensorType tensor_type,
   return mlir::VectorType::get({*vector_size}, tensor_type.getElementType());
 }
 
-// Support 2xf32 and 4xf32 vectors as described in
+// The result of matching an atomic_rmw loop for vectorization: the loop's
+// `accumulator` (vector<N>) is added to memory with N / `atom_width` atomics.
+// `atom_width` is N on CUDA and 2 on ROCm (packed 16-bit atomics).
+struct AtomicVectorization {
+  mlir::VectorType accumulator;
+  int atom_width;
+};
+
+bool TypeHasPackedAtomics(mlir::Type elem,
+                          const se::RocmComputeCapability& rocm_cc) {
+  return (elem.isF16() && rocm_cc.has_packed_fp16_atomics_support()) ||
+         (elem.isBF16() && rocm_cc.has_packed_bf16_atomics_support());
+}
+
+// Support 2xf32 and 4xf32 vectors on CUDA (Hopper+) as described in
 // https://docs.nvidia.com/cuda/parallel-thread-execution/#parallel-synchronization-and-communication-instructions-atom
-// Support for more vector types and architectures can be added here if needed.
-mlir::VectorType GetVectorTypeForAtomicRMW(mlir::RankedTensorType tensor_type,
-                                           scf::ForOp loop) {
+// and 2x/4x/8x f16/bf16 on ROCm GPUs with packed 16-bit atomics (paired into
+// `vector<2>` atomics). Support for more vector types can be added here.
+std::optional<AtomicVectorization> GetVectorTypeForAtomicRMW(
+    mlir::RankedTensorType tensor_type, scf::ForOp loop,
+    const se::GpuComputeCapability& gpu_cc) {
   if (tensor_type.getEncoding()) {
-    return nullptr;
+    return std::nullopt;
   }
   if (tensor_type.getRank() != 1) {
-    return nullptr;
+    return std::nullopt;
   }
-
-  if (tensor_type.getElementType() !=
-      mlir::Float32Type::get(loop.getContext())) {
-    return nullptr;
-  }
-
   if (mlir::getConstantIntValue(loop.getStep()) != 1 ||
       mlir::getConstantIntValue(loop.getLowerBound()) != 0) {
-    return nullptr;
+    return std::nullopt;
   }
 
+  mlir::Type elem = tensor_type.getElementType();
   std::optional<int> vector_size =
       mlir::getConstantIntValue(loop.getUpperBound());
-  if (vector_size != 2 && vector_size != 4) {
-    return nullptr;
+
+  int atom_width = 0;
+  if (const auto* cuda_cc = gpu_cc.cuda_compute_capability();
+      cuda_cc != nullptr) {
+    // CUDA: 2xf32 and 4xf32, a single vectorized atomic.
+    if (elem != mlir::Float32Type::get(loop.getContext())) {
+      return std::nullopt;
+    }
+    if (vector_size != 2 && vector_size != 4) {
+      return std::nullopt;
+    }
+    atom_width = *vector_size;
+  } else if (const auto* rocm_cc = gpu_cc.rocm_compute_capability();
+             rocm_cc != nullptr) {
+    // ROCm: 2x/4x/8x f16/bf16 where the arch has packed 16-bit atomics, paired
+    // into `vector<2>` atomics.
+    if (!TypeHasPackedAtomics(elem, *rocm_cc)) {
+      return std::nullopt;
+    }
+    if (vector_size != 2 && vector_size != 4 && vector_size != 8) {
+      return std::nullopt;
+    }
+    atom_width = 2;
+  } else {
+    return std::nullopt;
   }
 
   // Misaligned start indices.
   if (tensor_type.getShape().back() < *vector_size ||
       tensor_type.getShape().back() % *vector_size) {
-    return nullptr;
+    return std::nullopt;
   }
-  return mlir::VectorType::get({*vector_size}, tensor_type.getElementType());
+  return AtomicVectorization{mlir::VectorType::get({*vector_size}, elem),
+                             atom_width};
 }
 
 std::optional<Value> GetVectorBaseIndices(Value index, scf::ForOp loop,
@@ -373,17 +409,27 @@ bool IsSharedMemoryTensor(Value tensor) {
 class VectorizeAtomicRMW : public mlir::OpRewritePattern<AtomicRMWOp> {
  public:
   VectorizeAtomicRMW(mlir::MLIRContext* context,
-                     const se::GpuComputeCapability& gpu_cc)
-      : OpRewritePattern<AtomicRMWOp>(context), gpu_cc_(gpu_cc) {}
+                     const se::GpuComputeCapability& gpu_cc,
+                     bool enable_rocm_atomic_pairing)
+      : OpRewritePattern<AtomicRMWOp>(context),
+        gpu_cc_(gpu_cc),
+        enable_rocm_atomic_pairing_(enable_rocm_atomic_pairing) {}
 
   mlir::LogicalResult matchAndRewrite(
       AtomicRMWOp op, mlir::PatternRewriter& rewriter) const override {
+    if (gpu_cc_.IsRocm() && !enable_rocm_atomic_pairing_) {
+      return rewriter.notifyMatchFailure(op, "ROCm atomic pairing is disabled");
+    }
     const se::CudaComputeCapability* cuda_cc =
         gpu_cc_.cuda_compute_capability();
-    if (cuda_cc == nullptr || !cuda_cc->IsAtLeastHopper()) {
+    const bool cuda_ok = cuda_cc != nullptr && cuda_cc->IsAtLeastHopper();
+    // On ROCm, the element type and the packed-atomic support are checked in
+    // GetVectorTypeForAtomicRMW.
+    if (!cuda_ok && !gpu_cc_.IsRocm()) {
       return rewriter.notifyMatchFailure(
           op,
-          "atomic vectorization currently only supported on Hopper or later");
+          "atomic vectorization is only supported on CUDA Hopper+ (f32) or "
+          "ROCm GPUs with packed 16-bit atomics");
     }
     if (op.getCurrentValue().getType() != op.getType().getElementType() ||
         op.getIndices().size() != 1) {
@@ -402,10 +448,12 @@ class VectorizeAtomicRMW : public mlir::OpRewritePattern<AtomicRMWOp> {
       return rewriter.notifyMatchFailure(op, "write may be read back by loop");
     }
 
-    auto vector_type = GetVectorTypeForAtomicRMW(op.getType(), loop);
-    if (!vector_type) {
+    auto vectorization = GetVectorTypeForAtomicRMW(op.getType(), loop, gpu_cc_);
+    if (!vectorization) {
       return rewriter.notifyMatchFailure(op, "loop is not vectorizable");
     }
+    mlir::VectorType vector_type = vectorization->accumulator;
+    const int atom_width = vectorization->atom_width;
 
     mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
     b.setInsertionPoint(loop);
@@ -451,23 +499,46 @@ class VectorizeAtomicRMW : public mlir::OpRewritePattern<AtomicRMWOp> {
     b.setInsertionPointAfter(new_for);
     rewriter.replaceOp(op, op->getOpOperand(0).get());
 
-    auto filled_vector = new_for->getResults().back();
-    auto new_atomic_rmw = AtomicRMWOp::create(
-        b, new_for.getInits()[result_index], *vector_index, vector_type);
-    mlir::ImplicitLocOpBuilder body_builder(new_atomic_rmw.getLoc(),
-                                            new_atomic_rmw.getBodyBuilder());
-    auto addf_op =
-        arith::AddFOp::create(body_builder, body_builder.getLoc(), vector_type,
-                              new_atomic_rmw.getCurrentValue(), filled_vector);
-    xla::YieldOp::create(body_builder, addf_op.getResult());
-    new_for->getResult(result_index)
-        .replaceAllUsesWith(new_atomic_rmw.getResult());
+    Value filled_vector = new_for->getResults().back();
+    mlir::Type elem_type = vector_type.getElementType();
+    const int num_elements = vector_type.getNumElements();
+    auto atom_type = mlir::VectorType::get({atom_width}, elem_type);
+
+    // Emit N / atom_width chained atomics: a single one on CUDA, and N / 2
+    // `vector<2>` packed atomics on ROCm. GetVectorBaseIndices proved that the
+    // base index is a multiple of N, so every chunk starts on an atom_width
+    // boundary.
+    Value cur_tensor = new_for.getInits()[result_index];
+    for (int offset = 0; offset < num_elements; offset += atom_width) {
+      Value idx = *vector_index;
+      if (offset != 0) {
+        idx = arith::AddIOp::create(b, idx,
+                                    arith::ConstantIndexOp::create(b, offset));
+      }
+      Value modifier_chunk = filled_vector;
+      if (atom_width != num_elements) {
+        modifier_chunk = mlir::vector::ExtractStridedSliceOp::create(
+            b, filled_vector, /*offsets=*/llvm::SmallVector<int64_t>{offset},
+            /*sizes=*/llvm::SmallVector<int64_t>{atom_width},
+            /*strides=*/llvm::SmallVector<int64_t>{1});
+      }
+      auto atom = AtomicRMWOp::create(b, cur_tensor, idx, atom_type);
+      mlir::ImplicitLocOpBuilder body_builder(atom.getLoc(),
+                                              atom.getBodyBuilder());
+      auto addf_op =
+          arith::AddFOp::create(body_builder, body_builder.getLoc(), atom_type,
+                                atom.getCurrentValue(), modifier_chunk);
+      xla::YieldOp::create(body_builder, addf_op.getResult());
+      cur_tensor = atom.getResult();
+    }
+    new_for->getResult(result_index).replaceAllUsesWith(cur_tensor);
 
     return mlir::success();
   }
 
  private:
   const se::GpuComputeCapability& gpu_cc_;
+  bool enable_rocm_atomic_pairing_;
 };
 
 class VectorizeStore : public mlir::OpRewritePattern<mlir::tensor::InsertOp> {
@@ -647,8 +718,11 @@ class VectorizeLoadsAndStoresPass
  public:
   using VectorizeLoadsAndStoresPassBase::VectorizeLoadsAndStoresPassBase;
 
-  explicit VectorizeLoadsAndStoresPass(const se::GpuComputeCapability& gpu_cc)
-      : gpu_cc_(gpu_cc) {}
+  explicit VectorizeLoadsAndStoresPass(const se::GpuComputeCapability& gpu_cc,
+                                       bool enable_rocm_atomic_pairing)
+      : gpu_cc_(gpu_cc) {
+    enable_rocm_atomic_pairing_ = enable_rocm_atomic_pairing;
+  }
 
   void runOnOperation() override {
     if (!gpu_compute_capability_.empty()) {
@@ -664,7 +738,8 @@ class VectorizeLoadsAndStoresPass
     mlir::RewritePatternSet patterns(mlir_context);
     patterns.add<VectorizeLoad, VectorizeStore>(mlir_context, gpu_cc_);
     patterns.add<FoldVectorInsertExtractPairs>(mlir_context);
-    patterns.add<VectorizeAtomicRMW>(mlir_context, gpu_cc_);
+    patterns.add<VectorizeAtomicRMW>(mlir_context, gpu_cc_,
+                                     enable_rocm_atomic_pairing_);
     AtomicRMWOp::getCanonicalizationPatterns(patterns, mlir_context);
     if (mlir::failed(
             mlir::applyPatternsGreedily(getOperation(), std::move(patterns)))) {
@@ -679,8 +754,9 @@ class VectorizeLoadsAndStoresPass
 }  // namespace
 
 std::unique_ptr<mlir::Pass> createVectorizeLoadsAndStoresPass(
-    const se::GpuComputeCapability& gpu_cc) {
-  return std::make_unique<VectorizeLoadsAndStoresPass>(gpu_cc);
+    const se::GpuComputeCapability& gpu_cc, bool enable_rocm_atomic_pairing) {
+  return std::make_unique<VectorizeLoadsAndStoresPass>(
+      gpu_cc, enable_rocm_atomic_pairing);
 }
 
 }  // namespace gpu
