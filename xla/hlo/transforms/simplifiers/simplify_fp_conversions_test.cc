@@ -123,12 +123,17 @@ TEST_F(SimplifyFPConversionsTest, PreservesF8E4M3FNQuantizationRoundTrips) {
   }
 }
 
-TEST_F(SimplifyFPConversionsTest, PreservesF8AndSubByteConversions) {
-  for (absl::string_view src_type : {"f32", "bf16", "f16"}) {
-    for (absl::string_view mid_type : {"f8e4m3fn", "f8e5m2", "f4e2m1fn"}) {
-      for (absl::string_view dst_type : {"f16", "bf16", "f32"}) {
-        const std::string module_str = absl::StrFormat(
-            R"(
+class SimplifyFPConversionsF8AndSubByteTest
+    : public SimplifyFPConversionsTest,
+      public ::testing::WithParamInterface<
+          std::tuple<absl::string_view, absl::string_view, absl::string_view>> {
+};
+
+TEST_P(SimplifyFPConversionsF8AndSubByteTest,
+       PreservesF8AndSubByteConversions) {
+  auto [src_type, mid_type, dst_type] = GetParam();
+  const std::string module_str = absl::StrFormat(
+      R"(
     HloModule test
     ENTRY entry {
       p0 = %s[2,3] parameter(0)
@@ -136,17 +141,22 @@ TEST_F(SimplifyFPConversionsTest, PreservesF8AndSubByteConversions) {
       c1 = %s[2,3] convert(c0)
       ROOT ret = (%s[2,3]) tuple(c1)
     })",
-            src_type, mid_type, dst_type, dst_type);
-        ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                             ParseAndReturnVerifiedModule(module_str));
-        SimplifyFPConversions simplifier;
-        EXPECT_THAT(simplifier.Run(module.get()),
-                    absl_testing::IsOkAndHolds(false))
-            << module_str;
-      }
-    }
-  }
+      src_type, mid_type, dst_type, dst_type);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(module_str));
+  SimplifyFPConversions simplifier;
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(false))
+      << module_str;
 }
-    
+INSTANTIATE_TEST_SUITE_P(
+    F8AndSubByteConversions, SimplifyFPConversionsF8AndSubByteTest,
+    ::testing::Combine(::testing::Values("f32", "bf16", "f16"),
+                       ::testing::Values("f8e4m3fn", "f8e5m2", "f4e2m1fn"),
+                       ::testing::Values("f16", "bf16", "f32")),
+    [](const auto& info) {
+      return absl::StrCat(std::get<0>(info.param), "_to_",
+                          std::get<1>(info.param), "_to_",
+                          std::get<2>(info.param));
+    });
 }  // namespace
 }  // namespace xla
