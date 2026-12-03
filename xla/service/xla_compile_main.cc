@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -59,6 +60,7 @@ const char kUsageHeader[] =
 // AotCompilationResult or Executable to the output file.
 int main(int argc, char* argv[]) {
   xla::XlaCompileOptions options;
+  int32_t num_devices_per_host = 0;
   std::vector<tsl::Flag> flag_list = {
       tsl::Flag("module_file", &options.module_path,
                 "The path to the HLO, MHLO or StableHLO file"),
@@ -133,12 +135,11 @@ int main(int argc, char* argv[]) {
                 "The number of partitions."),
       tsl::Flag("num_replicas", &options.num_replicas,
                 "The number of replicas."),
-      tsl::Flag("num_devices_per_host",
-                &options.gpu_options.num_devices_per_host,
+      tsl::Flag("num_devices_per_host", &num_devices_per_host,
                 "The number of GPUs on each host, for GPU compilation without "
                 "an attached device. Decides which collectives count as "
-                "local to a host. 0 (default) assumes all partitions and "
-                "replicas are on one host."),
+                "local to a host. Must be positive if set; 0 (default) "
+                "assumes all partitions and replicas are on one host."),
       tsl::Flag(
           "target_platform_version",
           &options.gpu_options.target_platform_version,
@@ -160,6 +161,12 @@ int main(int argc, char* argv[]) {
   QCHECK(parsed_flags_ok) << "\n" << usage;
 
   tsl::port::InitMain(usage.c_str(), &argc, &argv);
+
+  // tsl::Flag has no optional type, so the flag's default of 0 stands for
+  // "not passed". Any other value is forwarded and validated by the compile.
+  if (num_devices_per_host != 0) {
+    options.gpu_options.num_devices_per_host = num_devices_per_host;
+  }
 
   if (options.output_file == "sponge") {
     options.output_file =
