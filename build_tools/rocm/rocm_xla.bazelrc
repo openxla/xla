@@ -50,7 +50,6 @@ build:rocm_rbe_bb --action_env=RBE_DOCKER_IMAGE="ghcr.io/rocm/jax-build-ubu24.ro
 build:rocm_rbe_dev --config=rocm_rbe_bb
 build:rocm_rbe_dev --tls_client_certificate="/data/bb-rbe-client.crt"
 build:rocm_rbe_dev --tls_client_key="/data/bb-rbe-client.key"
-build:rocm_rbe_dev --tls_certificate="/data/bb-rbe-ca.crt"
 
 # Buildbarn backend, authenticated via short-lived JWS bearer tokens from the
 # internal token.bb-rbe.amd.com service instead of mTLS client certs. No
