@@ -242,11 +242,13 @@ absl::StatusOr<HloInstruction*> BuildUnpackU64ToF32(HloInstruction* u64_values,
 
 // Decision-tree heuristics for routing TopK to RAFT select_k vs Sort+Slice on
 // H100 (also used for pre-H100 GPUs) and B200 (also used for Vera Rubin until
-// dedicated heuristics are derived) GPU families across 4 pairs:
+// dedicated heuristics are derived) GPU families across 6 pairs:
 //   1. select_k<F32>  vs unstable sort<F32>
 //   2. select_k<BF16> vs unstable sort<BF16>
 //   3. select_k<U64>  vs stable sort<F32>
 //   4. select_k<U64>  vs stable sort<BF16>
+//   5. select_k<U32>  vs sort<S32>
+//   6. select_k<BF16> vs sort<S32>
 // The heuristic generation process is described in b/409009349.
 // TODO(b/409009349): Derive dedicated heuristics for Vera Rubin (SM 10.7+) once
 // hardware is more widely available to experiment with.
@@ -420,6 +422,96 @@ bool ShouldUseRaftSelectKU64ForBF16OnB200(size_t batch, size_t n, size_t k) {
     return batch > 6;
   }
   return true;
+}
+
+// 5. select_k<U32> vs sort<S32>
+bool ShouldUseRaftSelectKU32VsSortS32OnH100(size_t batch, size_t n, size_t k) {
+  if (k > 1024) {
+    return false;
+  }
+  if (k <= 96) {
+    return true;
+  }
+  if (batch <= 24) {
+    return false;
+  }
+  if (n <= 768) {
+    return false;
+  }
+  if (n <= 3072) {
+    return batch > 384 && k <= 192;
+  }
+  if (n <= 6144) {
+    return (batch > 384 && k <= 192) || (batch > 768 && k <= 384);
+  }
+  return (batch > 384 && k <= 192) || batch > 768 || k > 384;
+}
+
+bool ShouldUseRaftSelectKU32VsSortS32OnB200(size_t batch, size_t n, size_t k) {
+  if (k > 1024) {
+    return false;
+  }
+  if (k <= 96) {
+    return true;
+  }
+  if (batch <= 24) {
+    return false;
+  }
+  if (n <= 768) {
+    return false;
+  }
+  if (n <= 3072) {
+    return batch > 192 && k <= 192;
+  }
+  if (n <= 6144) {
+    return (batch > 192 && k <= 192) || (batch > 768 && k <= 384);
+  }
+  return (batch > 192 && k <= 192) || batch > 768 || k > 384;
+}
+
+// 6. select_k<BF16> vs sort<S32>
+bool ShouldUseRaftSelectKBF16VsSortS32OnH100(size_t batch, size_t n, size_t k) {
+  if (k > 1024) {
+    return false;
+  }
+  if (k <= 96) {
+    return true;
+  }
+  if (n <= 1536) {
+    return false;
+  }
+  if (n <= 6144) {
+    return batch > 768 && k <= 192;
+  }
+  if (n <= 24576) {
+    return batch > 48;
+  }
+  if (n <= 40960) {
+    return (batch > 24 && k > 192) || batch > 48;
+  }
+  return batch > 48 || k > 192;
+}
+
+bool ShouldUseRaftSelectKBF16VsSortS32OnB200(size_t batch, size_t n, size_t k) {
+  if (k > 1024) {
+    return false;
+  }
+  if (k <= 96) {
+    return true;
+  }
+  if (n <= 768) {
+    return false;
+  }
+  if (n <= 6144) {
+    return batch > 1536 && k <= 192;
+  }
+  if (n <= 40960) {
+    return batch > 48;
+  }
+  if (n <= 57343) {
+    return (batch > 24 && k > 192) || batch > 48;
+  }
+  return batch > 48 || k > 192;
 }
 
 bool ShouldUseRaftSelectK(const se::CudaComputeCapability& cuda_cc,
