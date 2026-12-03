@@ -29,6 +29,8 @@ package_group(
     ],
 )
 
+exports_files(["logical_device_id.h"])
+
 cc_library(
     name = "buffer_use",
     srcs = ["buffer_use.cc"],
@@ -220,6 +222,7 @@ cc_library(
 cc_library(
     name = "logical_device_id",
     hdrs = ["logical_device_id.h"],
+    visibility = ["//visibility:public"],
 )
 
 cc_library(

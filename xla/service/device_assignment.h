@@ -103,7 +103,7 @@ class DevicePlacement {
 
   // The assignment must outlive this placement.
   DevicePlacement(const DeviceAssignment& assignment, GlobalDeviceId device_id,
-                  std::optional<LogicalDeviceId> logical_id = std::nullopt)
+                  std::optional<LogicalDeviceId> logical_id)
       : assignment_(&assignment),
         device_id_(device_id),
         logical_id_(logical_id) {}
@@ -111,8 +111,8 @@ class DevicePlacement {
   DevicePlacement(DevicePlacement&& other) noexcept;
   DevicePlacement& operator=(DevicePlacement&& other) noexcept;
 
-  // Uses the supplied logical ID if it identifies this device in the
-  // assignment. Otherwise looks up the device and caches the result.
+  // The cache is thread-safe and is initialized once, on the first call.
+  // It stores coordinates or an error. A matching logical ID skips the scan.
   const absl::StatusOr<Coordinates>& GetCoordinates() const;
 
  private:

@@ -2161,6 +2161,13 @@ TEST_F(GpuExecutableTest, CollectiveParamsUsesRunOptionsDeviceOrdinal) {
     EXPECT_THAT(recorded_local_device_id, Optional(LocalDeviceId(3)));
     EXPECT_THAT(recorded_global_device_id, Optional(GlobalDeviceId(42)));
     EXPECT_THAT(recorded_coordinates, Optional(FieldsAre(0, 1, 2, 3)));
+
+    // Both entries now contain device 42. A scan would reject the duplicate.
+    device_assn(1, 2) = 42;
+    run_opts.mutable_run_options()->set_run_id(RunId(2));
+    ASSERT_OK(
+        exec->ExecuteAsyncOnStream(&run_opts, std::vector<ExecutionInput>{}));
+    EXPECT_THAT(recorded_coordinates, Optional(FieldsAre(1, 2, 2, 3)));
   }
 
   // When `run_options.device_ordinal()` is unset (-1), `CollectiveParams`
@@ -2175,7 +2182,7 @@ TEST_F(GpuExecutableTest, CollectiveParamsUsesRunOptionsDeviceOrdinal) {
     exec_run_options.set_allocator(&allocator);
     exec_run_options.set_device_assignment(&device_assn);
     exec_run_options.set_gpu_executable_run_options(&gpu_opts);
-    exec_run_options.set_run_id(RunId(2));
+    exec_run_options.set_run_id(RunId(3));
     ServiceExecutableRunOptions run_opts(exec_run_options);
     ASSERT_OK(
         exec->ExecuteAsyncOnStream(&run_opts, std::vector<ExecutionInput>{}));

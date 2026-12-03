@@ -58,6 +58,7 @@ filegroup(
     srcs = [
         "executable_run_options.h",
         "types.h",
+        "//xla/runtime:logical_device_id.h",
     ],
     visibility = internal_visibility([":friends"]),
 )

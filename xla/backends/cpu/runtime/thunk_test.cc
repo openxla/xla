@@ -130,7 +130,6 @@ TEST(ThunkTest, LogicalDeviceIdUsesCurrentPlacement) {
   run_options.set_device_assignment(&assignment);
   ASSERT_OK_AND_ASSIGN(params,
                        Thunk::CollectiveExecuteParams::Create(&run_options));
-  // Moving the device makes a fresh lookup observable at each query.
   std::swap(assignment(0, 0), assignment(1, 2));
   ASSERT_TRUE(params.device_placement.has_value());
   EXPECT_THAT(params.device_placement->GetCoordinates(),
