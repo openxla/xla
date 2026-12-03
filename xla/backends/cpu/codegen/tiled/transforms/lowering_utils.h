@@ -16,6 +16,8 @@ limitations under the License.
 #ifndef XLA_BACKENDS_CPU_CODEGEN_TILED_TRANSFORMS_LOWERING_UTILS_H_
 #define XLA_BACKENDS_CPU_CODEGEN_TILED_TRANSFORMS_LOWERING_UTILS_H_
 
+#include <cstdint>
+
 #include "llvm/ADT/ArrayRef.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
@@ -48,6 +50,20 @@ mlir::LogicalResult GetFusedAddUnit(mlir::Operation* op,
                                     mlir::PatternRewriter& rewriter,
                                     mlir::Operation*& add_op,
                                     mlir::Value& accumulator);
+
+// Default outer-slice thresholds above which multi-dimensional masked/OOB
+// transfers are lowered to rolled SCF loops instead of fully unrolled. 2D/3D
+// tiles use a higher limit so standard 2D/3D masked tiles stay register-only
+// without stack allocas, while rank >= 4 tiles roll aggressively to avoid
+// nested conditional and aggregate explosions.
+inline constexpr int64_t kDefaultMaxUnrolledOuterSlices = 16;
+inline constexpr int64_t kDefaultMaxLowRankUnrolledOuterSlices = 128;
+
+bool ShouldRollMultiDimTransfer(
+    mlir::VectorType vec_type,
+    int64_t max_unrolled_outer_slices = kDefaultMaxUnrolledOuterSlices,
+    int64_t max_low_rank_unrolled_outer_slices =
+        kDefaultMaxLowRankUnrolledOuterSlices);
 
 }  // namespace xla::cpu
 

@@ -31,10 +31,6 @@ bool IsSupportedTilingType(PrimitiveType type);
 // emitter.
 bool IsSupportedTiledDot(const HloInstruction& dot);
 
-// Verifies that every array subshape in `fusion` fits within the tiled CPU
-// emitter's maximum supported tensor rank.
-absl::Status VerifyTensorRanks(const HloFusionInstruction& fusion);
-
 // Verifies that `fusion` satisfies the pure HLO shape, type, and opcode
 // constraints of the tiled CPU emitter.
 absl::Status CheckTiledFusionSupported(const HloFusionInstruction& fusion);

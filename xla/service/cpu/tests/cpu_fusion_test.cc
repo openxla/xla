@@ -55,6 +55,7 @@ limitations under the License.
 #include "xla/service/executable.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_pjrt_test_base.h"
 #include "xla/tests/literal_test_util.h"
 #include "xla/tsl/platform/test.h"
@@ -1517,6 +1518,42 @@ TEST_F(CpuScatterMultiWorkgroupTest,
   }
 }
 
+using CpuHighRankFusionTest = HloPjRtInterpreterReferenceMixin<HloPjRtTestBase>;
+
+TEST_F(CpuHighRankFusionTest, HighRankContractionChainRunsWithTiledEmitter) {
+  // End-to-end rank-12 tensor contraction chain (JAX #35646 / #35958) through
+  // the full CPU HLO optimization and default tiled fusion emission pipeline.
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule rank12_contraction_chain
+    ENTRY main {
+      a = f64[2,2,2,2,2,2,2,2,2,2,2,2] parameter(0)
+      b = f64[2,2,2,2,2,2,2,2,2,2,2,2] parameter(1)
+      c = f64[2,2,2,2,2,2,2,2,2,2,2,2] parameter(2)
+      d0 = f64[2,2,2,2,2,2,2,2,2,2,2,2] dot(a, b),
+        lhs_contracting_dims={1,3,5,7,9,11},
+        rhs_contracting_dims={0,2,4,6,8,10}
+      ROOT d1 = f64[2,2,2,2,2,2,2,2,2,2,2,2] dot(d0, c),
+        lhs_contracting_dims={0,3,5,6,9,11},
+        rhs_contracting_dims={1,2,4,7,8,10}
+    }
+  )hlo";
+  EXPECT_TRUE(RunAndCompare(kHlo, ErrorSpec{1e-7, 1e-7}));
+}
+
+TEST_F(CpuHighRankFusionTest, HighRankBatchedGemvRunsWithTiledEmitter) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule rank12_batched_gemv
+    ENTRY main {
+      lhs = f32[2,1,2,1,1,1,1,1,1,2,13,19] parameter(0)
+      rhs = f32[2,1,2,1,1,1,1,1,1,2,19] parameter(1)
+      ROOT dot = f32[2,1,2,1,1,1,1,1,1,2,13] dot(lhs, rhs),
+        lhs_batch_dims={0,1,2,3,4,5,6,7,8,9},
+        rhs_batch_dims={0,1,2,3,4,5,6,7,8,9},
+        lhs_contracting_dims={11}, rhs_contracting_dims={10}
+    }
+  )hlo";
+  EXPECT_TRUE(RunAndCompare(kHlo, ErrorSpec{1e-4, 1e-4}));
+}
 }  // namespace
 }  // namespace cpu
 }  // namespace xla

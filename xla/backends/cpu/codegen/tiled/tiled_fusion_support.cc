@@ -19,7 +19,6 @@ limitations under the License.
 
 #include "absl/log/check.h"
 #include "absl/status/status.h"
-#include "absl/status/status_macros.h"
 #include "absl/types/span.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -32,8 +31,6 @@ limitations under the License.
 
 namespace xla::cpu {
 namespace {
-
-constexpr int kMaxRank = 8;
 
 int64_t ComputeFreeDimSize(const Shape& shape,
                            absl::Span<const int64_t> batch_dims,
@@ -180,12 +177,6 @@ bool IsSupportedTiledDot(const HloInstruction& dot) {
     return false;
   }
 
-  if (out_shape.dimensions().size() > kMaxRank ||
-      lhs_shape.dimensions().size() > kMaxRank ||
-      rhs_shape.dimensions().size() > kMaxRank) {
-    return false;
-  }
-
   PrimitiveType dtype = out_shape.element_type();
   if (lhs_shape.element_type() != dtype || rhs_shape.element_type() != dtype ||
       dtype == PRED || primitive_util::IsComplexType(dtype) ||
@@ -250,21 +241,6 @@ bool IsSupportedTiledDot(const HloInstruction& dot) {
   return alg == PrecisionConfig::ALG_UNSET ||
          (alg == PrecisionConfig::ALG_DOT_F32_F32_F32 && dtype == F32) ||
          (alg == PrecisionConfig::ALG_DOT_F64_F64_F64 && dtype == F64);
-}
-
-absl::Status VerifyTensorRanks(const HloFusionInstruction& fusion) {
-  for (const HloInstruction* instruction : fusion.fused_instructions()) {
-    ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachSubshapeWithStatus(
-        instruction->shape(),
-        [](const Shape& subshape, const ShapeIndex& /*index*/) -> absl::Status {
-          if (subshape.IsArray() && subshape.dimensions().size() > kMaxRank) {
-            return Internal(
-                "Unsupported fusion in EmitGeneric: tensor rank too large");
-          }
-          return absl::OkStatus();
-        }));
-  }
-  return absl::OkStatus();
 }
 
 absl::Status CheckTiledFusionSupported(const HloFusionInstruction& fusion) {

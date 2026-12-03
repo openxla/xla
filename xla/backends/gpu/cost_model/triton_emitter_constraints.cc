@@ -41,11 +41,6 @@ namespace gpu {
 
 namespace {
 
-// For dot operations we don't want to tile the contracting dimension to a size
-// larger than this as that leads to a large number of registers being used.
-// Also for MMA instruction we don't want tiles greater than 256.
-constexpr int64_t kMaxMMADimSize = 256;
-
 // Returns a conservative estimate (in bytes) of the memory required to stage a
 // tile whose sizes are `tile_sizes` for an instruction whose element type
 // occupies `element_byte_size` bytes.
@@ -242,7 +237,8 @@ Decision VerifyTritonConstraints(const TiledHloComputation& tiled_computation,
       uint64_t tile_size = static_cast<uint64_t>(root_tile_sizes[i]);
       uint64_t dim_size = static_cast<uint64_t>(dim_sizes[i]);
       uint64_t blocks_in_dim = CeilOfRatio(dim_size, tile_size);
-      if (blocks_in_dim > limit || (num_blocks > limit / blocks_in_dim)) {
+      if (blocks_in_dim > limit ||
+          (blocks_in_dim > 0 && num_blocks > limit / blocks_in_dim)) {
         return Decision::Forbid(
             absl::StrCat("Number of blocks ", num_blocks, "*", blocks_in_dim,
                          " exceeds the device grid X limit of ", limit, "."));
@@ -259,50 +255,61 @@ Decision VerifySubsetOfTritonConstraints(
     const TilingSpace& tiling_space, const se::DeviceDescription& device_info) {
   auto dimensions = tiling_space.dimensions();
 
+  // `padded_tile_sizes` omits `kReplica` dimensions (matching
+  // `TilingSpace::AssignTileSizes`).
+  struct RootDimEntry {
+    size_t dim_idx;
+    size_t tile_size_idx;
+  };
+  llvm::SmallVector<llvm::SmallVector<RootDimEntry, 4>, 2> root_dim_groups;
+  const HloInstruction* current_root = nullptr;
+  size_t tile_size_idx = 0;
+
   // Hardware MMA limits for Dot / ScaledDot / RaggedDot instructions.
   // TODO(b/393299275): There is also a lower bound limit for Triton on what
   // is accepted for dimension size (both contracting and free).
   for (const auto& [idx, dim] : llvm::enumerate(dimensions)) {
+    if (dim.type == TilingSpace::DimensionSemantics::kReplica) {
+      continue;
+    }
+    CHECK_LT(tile_size_idx, padded_tile_sizes.size());
+    const int64_t tile_size = padded_tile_sizes[tile_size_idx];
     // A ragged-dot's group dimension is always tiled at 1, so no dimension
     // needs to be excluded here.
     if (dim.hlo != nullptr && (dim.hlo->opcode() == HloOpcode::kDot ||
                                dim.hlo->opcode() == HloOpcode::kScaledDot ||
                                dim.hlo->opcode() == HloOpcode::kRaggedDot)) {
-      if (padded_tile_sizes[idx] > kMaxMMADimSize) {
+      if (tile_size > kMaxMMADimSize) {
         return Decision::Forbid(absl::StrCat(
-            "Tile size ", padded_tile_sizes[idx], " for dimension ", idx,
-            " of ", dim.hlo->name(), " exceeds the maximum MMA dimension size ",
+            "Tile size ", tile_size, " for dimension ", idx, " of ",
+            dim.hlo->name(), " exceeds the maximum MMA dimension size ",
             kMaxMMADimSize, "."));
       }
     }
-  }
-
-  // Group parallel dimensions by root instruction to evaluate constraints per
-  // tiled root (supporting multi-output fusion).
-  llvm::SmallVector<llvm::SmallVector<size_t, 4>, 2> root_dim_groups;
-  const HloInstruction* current_root = nullptr;
-  for (const auto& [idx, dim] : llvm::enumerate(dimensions)) {
+    // Group parallel dimensions by root instruction to evaluate constraints per
+    // tiled root (supporting multi-output fusion).
     if (dim.type == TilingSpace::DimensionSemantics::kParallel) {
       if (root_dim_groups.empty() || dim.hlo != current_root) {
         root_dim_groups.push_back({});
         current_root = dim.hlo;
       }
-      root_dim_groups.back().push_back(idx);
+      root_dim_groups.back().push_back({idx, tile_size_idx});
     }
+    ++tile_size_idx;
   }
 
   const uint64_t grid_limit = device_info.block_dim_limit().x;
 
-  for (const auto& dim_indices : root_dim_groups) {
+  for (const auto& dim_entries : root_dim_groups) {
     int64_t root_product = 1;
     uint64_t num_blocks = 1;
 
-    for (size_t idx : dim_indices) {
-      const auto& dim = dimensions[idx];
-      int64_t tile_size = padded_tile_sizes[idx];
+    for (const RootDimEntry& entry : dim_entries) {
+      const auto& dim = dimensions[entry.dim_idx];
+      int64_t tile_size = padded_tile_sizes[entry.tile_size_idx];
 
       // Overflow check on cumulative root product.
-      if (tile_size > kMaxTensorNumElements / root_product) {
+      if (tile_size <= 0 || tile_size > kMaxTensorNumElements / root_product) {
         return Decision::Forbid(absl::StrCat(
             "Padded tile size product exceeds the maximum number of elements "
             "of a Triton tensor (",

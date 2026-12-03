@@ -492,6 +492,40 @@ TEST_F(VerifySubsetOfTritonConstraintsTest, MultiOutputFusionEvaluatedPerRoot) {
   EXPECT_TRUE(decision.IsAllowed()) << decision.Explain();
 }
 
+TEST_F(VerifySubsetOfTritonConstraintsTest, SkipsReplicaDimensions) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+add {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT s = f32[] add(a, b)
+}
+
+ENTRY e {
+  p0 = f32[32,16] parameter(0)
+  ROOT rs = f32[8,16] reduce-scatter(p0),
+      replica_groups={{0,1,2,3}}, dimensions={0}, to_apply=add
+}
+)hlo"));
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+  ASSERT_OK_AND_ASSIGN(auto space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_GT(space->num_dimensions(), 2);
+
+  // `padded_tile_sizes` covers only the two non-replica parallel dimensions.
+  Decision allowed =
+      VerifySubsetOfTritonConstraints({8, 16}, *space, device_description_);
+  EXPECT_TRUE(allowed.IsAllowed()) << allowed.Explain();
+
+  Decision forbidden = VerifySubsetOfTritonConstraints({1024, 2048}, *space,
+                                                       device_description_);
+  EXPECT_TRUE(forbidden.IsForbidden());
+  EXPECT_THAT(forbidden.Explain(),
+              HasSubstr("Padded tile size product exceeds the maximum"));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

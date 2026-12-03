@@ -1,0 +1,29 @@
+// RUN: fusion_to_xtile %s | FileCheck %s
+// RUN: fusion_to_xtile %s | fusion_compiler_opt \
+// RUN:   --xtile-cpu-xtile-to-vector --xtile-cpu-vector-to-llvm \
+// RUN:   | FileCheck %s --check-prefix=CHECK-LLVM
+// RUN: test_correctness %s --abs_error_bound=1e-4 --rel_error_bound=1e-4
+
+// Rank-12 batched dot with unaligned M/K/N and transposed epilogue, exercising
+// symbolic M/N tile selection and high-rank masked dot execution.
+fusion {
+  p0 = f32[2,1,1,2,1,1,1,1,1,1,13,19] parameter(0)
+  p1 = f32[2,1,1,2,1,1,1,1,1,1,19,11] parameter(1)
+  dot = f32[2,1,1,2,1,1,1,1,1,1,13,11] dot(p0, p1),
+    lhs_batch_dims={0,1,2,3,4,5,6,7,8,9},
+    rhs_batch_dims={0,1,2,3,4,5,6,7,8,9},
+    lhs_contracting_dims={11}, rhs_contracting_dims={10}
+  ROOT t = f32[11,2,1,1,2,1,1,1,1,1,1,13] transpose(dot),
+    dimensions={11,0,1,2,3,4,5,6,7,8,9,10}
+}
+
+ENTRY main {
+  p0 = f32[2,1,1,2,1,1,1,1,1,1,13,19] parameter(0)
+  p1 = f32[2,1,1,2,1,1,1,1,1,1,19,11] parameter(1)
+  ROOT fusion = f32[11,2,1,1,2,1,1,1,1,1,1,13] fusion(p0, p1), kind=kLoop,
+    calls=fusion
+}
+
+// CHECK: xtile.entry_func @wrapped_fusion
+// CHECK: stablehlo.dot_general
+// CHECK-LLVM-LABEL: llvm.func internal @wrapped_fusion_impl
