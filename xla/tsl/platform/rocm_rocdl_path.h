@@ -16,16 +16,15 @@ limitations under the License.
 #ifndef XLA_TSL_PLATFORM_ROCM_ROCDL_PATH_H_
 #define XLA_TSL_PLATFORM_ROCM_ROCDL_PATH_H_
 
-#include "xla/tsl/platform/types.h"
+#include <string>
 
 namespace tsl {
 
-// Returns the root directory of the ROCM SDK, which contains sub-folders such
-// as bin, lib, and rocdl.
-std::string RocmRoot();
-
-// Returns the directory that contains ROCm-Device-Libs files in the ROCm SDK.
-std::string RocdlRoot();
+// Nothing in XLA resolves the ROCm SDK root through these anymore (see
+// stream_executor::BundleGpuAsm, which now links clang's OffloadBundler
+// in-process instead of locating clang-offload-bundler on disk).
+inline std::string RocmRoot() { return ""; }
+inline std::string RocdlRoot() { return ""; }
 
 }  // namespace tsl
 

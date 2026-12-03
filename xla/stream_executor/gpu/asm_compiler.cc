@@ -15,9 +15,7 @@ limitations under the License.
 
 #include "xla/stream_executor/gpu/asm_compiler.h"
 
-#include <cassert>
 #include <cstdint>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -25,47 +23,26 @@ limitations under the License.
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
-#include "absl/log/vlog_is_on.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/str_cat.h"
-#include "absl/strings/str_format.h"
-#include "absl/strings/str_join.h"
-#include "absl/strings/string_view.h"
-#include "tsl/platform/path.h"
+#include "llvm/Support/Error.h"
+#include "clang/Driver/OffloadBundler.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
-#include "xla/tsl/platform/subprocess.h"
 
 namespace stream_executor {
 
-static std::string findRocmExecutable(const std::string& binary_relative_path,
-                                      const std::string& rocm_root_dir) {
-  auto env = tsl::Env::Default();
-  std::string binary_path =
-      tsl::io::JoinPath(rocm_root_dir, binary_relative_path);
-  VLOG(2) << "Looking for " << binary_relative_path << " at " << rocm_root_dir;
-  if (!env->FileExists(binary_path).ok()) {
-    binary_path = absl::StrCat("<", binary_path, " - NOT FOUND>");
-  }
-  return binary_path;
-}
-
 absl::StatusOr<std::vector<uint8_t>> BundleGpuAsm(
-    std::vector<HsacoImage> images, const std::string rocm_root_dir) {
-  std::string clang_offload_bundler_path =
-      findRocmExecutable("llvm/bin/clang-offload-bundler", rocm_root_dir);
+    std::vector<HsacoImage> images) {
+  clang::OffloadBundlerConfig config;
+  config.FilesType = "o";
 
-  // Initialise the "--inputs" / "--targets" arguments for the
-  // clang-offload-bundler with a dummy file / host target ID.
+  // Initialise the input / target lists with a dummy file / host target ID.
   // clang-offload-bundler requires exactly one host target ID.
   // Each ID is '<kind>-<arch>-<vendor>-<os>-<env>[-<target id>]'.
-  std::ostringstream inputs_list;
-  std::ostringstream targets_list;
-
-  inputs_list << "/dev/null";
-  targets_list << "host-x86_64-unknown-linux-gnu";
+  config.InputFileNames.push_back("/dev/null");
+  std::vector<std::string> raw_targets = {"host-x86_64-unknown-linux-gnu"};
 
   // Write images to temporary files.
   std::vector<std::string> image_paths;
@@ -79,9 +56,9 @@ absl::StatusOr<std::vector<uint8_t>> BundleGpuAsm(
     ABSL_RETURN_IF_ERROR(tsl::WriteStringToFile(
         env, img_path, std::string(img.bytes.begin(), img.bytes.end())));
     VLOG(2) << "image written to " << img_path;
-    inputs_list << "," << img_path;
+    config.InputFileNames.push_back(img_path);
     // Empty <env> is the extra '-' before gfx (hip-amdgcn-amd-amdhsa--gfx...).
-    targets_list << ",hip-amdgcn-amd-amdhsa--" << img.gfx_arch;
+    raw_targets.push_back("hip-amdgcn-amd-amdhsa--" + img.gfx_arch);
     image_paths.push_back(std::move(img_path));
   }
   absl::Cleanup image_files_cleaner = [&image_paths] {
@@ -89,6 +66,15 @@ absl::StatusOr<std::vector<uint8_t>> BundleGpuAsm(
       CHECK_OK(tsl::Env::Default()->DeleteFile(path));
     }
   };
+
+  // Standardize the target names the same way the clang-offload-bundler CLI
+  // does before bundling (fills in the implicit empty <env> field etc).
+  for (const std::string& target : raw_targets) {
+    config.TargetNames.push_back(
+        clang::OffloadTargetInfo(target, config).str());
+  }
+  // The host target is always the first input/target above.
+  config.HostInputIndex = 0;
 
   // Prepare temorary result file.
   std::string result_path;
@@ -101,33 +87,10 @@ absl::StatusOr<std::vector<uint8_t>> BundleGpuAsm(
     // propagate to TF.
     tsl::Env::Default()->DeleteFile(result_path).IgnoreError();
   };
+  config.OutputFileNames.push_back(result_path);
 
-  // Invoke clang_offload_bundler and collect its output.
-  tsl::SubProcess clang_offload_bundler;
-  std::vector<std::string> clang_offload_bundler_args = {
-      clang_offload_bundler_path, absl::StrCat("--inputs=", inputs_list.str()),
-      absl::StrCat("--targets=", targets_list.str()), "--type=o",
-      absl::StrCat("--outputs=", result_path)};
-  if (VLOG_IS_ON(3)) {
-    VLOG(3) << absl::StrJoin(clang_offload_bundler_args, " ");
-  }
-  clang_offload_bundler.SetProgram(clang_offload_bundler_path,
-                                   clang_offload_bundler_args);
-  clang_offload_bundler.SetChannelAction(tsl::CHAN_STDERR, tsl::ACTION_PIPE);
-  if (!clang_offload_bundler.Start()) {
-    return absl::InternalError("Failed to launch clang_offload_bundler.");
-  }
-  std::string stderr_output;
-  int exit_status = clang_offload_bundler.Communicate(
-      /*stdin_input=*/nullptr, /*stdout_output=*/nullptr, &stderr_output);
-  if (exit_status != 0) {
-    return absl::InternalError(
-        absl::StrFormat("clang_offload_bundler exited with non-zero error "
-                        "code %d, output: %s",
-                        exit_status, stderr_output));
-  }
-  if (!stderr_output.empty()) {
-    VLOG(2) << stderr_output;
+  if (llvm::Error err = clang::OffloadBundler(config).BundleFiles()) {
+    return absl::InternalError(llvm::toString(std::move(err)));
   }
 
   // Read in the result and return it as a byte vector.

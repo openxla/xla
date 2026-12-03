@@ -277,7 +277,6 @@ def _create_dummy_repository(repository_ctx):
             # There is no ROCm installation to point at; the globs in rocm/BUILD
             # match nothing and none of the targets are meant to be built.
             "%{rocm_root}": _remove_root_dir(_DISTRIBUTION_PATH, "rocm"),
-            "%{rocm_toolkit_path}": "/opt/rocm",
             "%{rocm_lib_paths}": "",
             "%{rocm_rbe_docker_image}": repository_ctx.os.environ.get(_TF_ROCM_RBE_DOCKER_IMAGE, _DEFAULT_TF_ROCM_RBE_DOCKER_IMAGE),
             "%{rocm_rbe_pool}": repository_ctx.os.environ.get(_TF_ROCM_RBE_POOL, _DEFAULT_TF_ROCM_RBE_POOL),
@@ -294,9 +293,7 @@ def _create_dummy_repository(repository_ctx):
     _tpl(
         repository_ctx,
         "rocm:rocm_config.h",
-        {
-            "%{rocm_toolkit_path}": "/opt/rocm",
-        },
+        {},
         "rocm/rocm_config/rocm_config.h",
     )
 
@@ -485,7 +482,6 @@ def _create_local_rocm_repository(repository_ctx):
             "%{rocm_gpu_architectures}": str(rocm_config.amdgpu_targets),
             "%{rocm_version_number}": str(rocm_version_number),
             "%{rocm_root}": rocm_toolkit_path,
-            "%{rocm_toolkit_path}": str(repository_ctx.path(rocm_config.rocm_toolkit_path)),
             "%{rocm_lib_paths}": _rocm_lib_paths(repository_ctx),
             "%{rocm_rbe_docker_image}": repository_ctx.os.environ.get(_TF_ROCM_RBE_DOCKER_IMAGE, _DEFAULT_TF_ROCM_RBE_DOCKER_IMAGE),
             "%{rocm_rbe_pool}": repository_ctx.os.environ.get(_TF_ROCM_RBE_POOL, _DEFAULT_TF_ROCM_RBE_POOL),
@@ -536,7 +532,6 @@ def _create_local_rocm_repository(repository_ctx):
         "rocm/rocm_config/rocm_config.h",
         tpl_paths["rocm:rocm_config.h"],
         {
-            "%{rocm_toolkit_path}": rocm_config.install_path,
             "%{rocm_version_number}": rocm_config.rocm_version_number,
             "%{miopen_version_number}": rocm_config.miopen_version_number,
             "%{hipruntime_version_number}": rocm_config.hipruntime_version_number,
@@ -549,7 +544,6 @@ def _create_local_rocm_repository(repository_ctx):
         "rocm/rocm_config_hermetic/rocm_config.h",
         tpl_paths["rocm:rocm_config.h"],
         {
-            "%{rocm_toolkit_path}": str(repository_ctx.path(rocm_config.rocm_toolkit_path)),
             "%{rocm_version_number}": rocm_config.rocm_version_number,
             "%{miopen_version_number}": rocm_config.miopen_version_number,
             "%{hipruntime_version_number}": rocm_config.hipruntime_version_number,
