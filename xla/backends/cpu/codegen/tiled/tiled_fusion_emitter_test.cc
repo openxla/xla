@@ -705,6 +705,44 @@ TEST_F(TiledFusionEmitterTest, StackAllocaModulesDisableMemcpyBuiltins) {
   }
 }
 
+TEST_F(TiledFusionEmitterTest, LargeNumTilesPerPidDoesNotTruncateToInt32) {
+  // 2^32 tiles per pid previously narrowed to int32 0 (hitting SIGFPE in
+  // GetSchedule), and 5 * 2^30 narrowed to 2^30 (truncating the tile loop).
+  for (int64_t major : {int64_t{1} << 32, int64_t{5} << 30}) {
+    const std::string hlo = absl::StrCat(
+        "HloModule m\n"
+        "fused_computation {\n"
+        "  p0 = f32[",
+        major,
+        ",8] parameter(0)\n"
+        "  ROOT neg = f32[",
+        major,
+        ",8] negate(p0)\n"
+        "}\n"
+        "ENTRY main {\n"
+        "  p0 = f32[",
+        major,
+        ",8] parameter(0)\n"
+        "  ROOT fusion = f32[",
+        major,
+        ",8] fusion(p0), kind=kLoop, calls=fused_computation\n"
+        "}\n");
+    ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseAndReturnVerifiedModule(hlo));
+    const auto* fusion = Cast<HloFusionInstruction>(
+        hlo_module->entry_computation()->root_instruction());
+    auto mlir_context = FusionCompiler::CreateContext();
+    xtile::BlockLevelParameters params;
+    params.output_tile_sizes = {{1, 8}};
+    TiledEmissionResult result = EmitTiledFusionKernel(
+        *mlir_context, *fusion, /*buffer_assignment=*/nullptr, "large_tiles",
+        /*num_work_groups=*/1, params);
+    EXPECT_TRUE(result.tiling_succeeded);
+    ASSERT_OK(result.kernel.status());
+    EXPECT_THAT(result.kernel->source().ToString(),
+                HasSubstr(absl::StrCat("+ ", major, ", ", major, "))")));
+  }
+}
+
 }  // namespace
 }  // namespace cpu
 }  // namespace xla

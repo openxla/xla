@@ -37,7 +37,7 @@ struct BlockLevelParameters {
   int64_t global_scratch_memory_size = 0;
   bool is_tma_allowed = false;
   bool is_warp_specialization_allowed = false;
-  int num_tiles_per_pid = 1;
+  int64_t num_tiles_per_pid = 1;
   int waves_per_eu = 0;
   int mfma_size = 0;
 
@@ -55,7 +55,7 @@ struct BlockLevelParameters {
     result.is_tma_allowed = config.is_tma_allowed();
     result.is_warp_specialization_allowed =
         config.is_warp_specialization_allowed();
-    result.num_tiles_per_pid = std::max(1, config.num_tiles_per_pid());
+    result.num_tiles_per_pid = std::max<int64_t>(1, config.num_tiles_per_pid());
     result.waves_per_eu = config.waves_per_eu();
     result.mfma_size = config.mfma_size();
     result.output_tile_sizes.reserve(config.output_tiles_size());
