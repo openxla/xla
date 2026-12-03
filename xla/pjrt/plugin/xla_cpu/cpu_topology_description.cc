@@ -113,6 +113,9 @@ absl::StatusOr<absl::string_view> CpuTopologyDescription::KindIdToKind(
   if (kind == CpuDeviceMemorySpace::kKindId) {
     return CpuDeviceMemorySpace::kKind;
   }
+  if (kind == SwapMemorySpace::kKindId) {
+    return SwapMemorySpace::kKind;
+  }
   return absl::InvalidArgumentError(
       absl::StrCat("Unknown memory kind ID: ", kind));
 }
@@ -120,8 +123,15 @@ absl::StatusOr<absl::string_view> CpuTopologyDescription::KindIdToKind(
 absl::Span<const int> CpuTopologyDescription::GetMemorySpaceKindIds() const {
   static const int kCpuMemorySpaceKindIds[] = {
       CpuDeviceMemorySpace::kKindId, PinnedHostMemorySpace::kKindId,
-      UnpinnedHostMemorySpace::kKindId};
+      UnpinnedHostMemorySpace::kKindId, SwapMemorySpace::kKindId};
   return absl::MakeConstSpan(kCpuMemorySpaceKindIds);
+}
+
+bool CpuTopologyDescription::IsMemorySpaceOnCpu(
+    int memory_space_kind_id) const {
+  // Swap buffers are transfer-only and do not expose a contiguous host pointer
+  // for `PjRtBuffer::IsOnCpu()` zero-copy / direct host-access paths.
+  return memory_space_kind_id != SwapMemorySpace::kKindId;
 }
 
 absl::StatusOr<xla::Shape>
