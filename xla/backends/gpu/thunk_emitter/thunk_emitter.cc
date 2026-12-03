@@ -73,11 +73,6 @@ limitations under the License.
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.h"
-#include "triton/Dialect/Triton/IR/Dialect.h"
-#include "tsl/platform/human_readable_json.h"
-#include "tsl/platform/path.h"
-#include "tsl/profiler/lib/scoped_annotation.h"
-#include "tsl/profiler/lib/traceme.h"
 #include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
@@ -90,6 +85,8 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/rng_get_and_update_state.h"
 #include "xla/backends/gpu/codegen/slice_to_dynamic.h"
 #include "xla/backends/gpu/codegen/sort.h"
+#include "xla/backends/gpu/codegen/triton/topk_config.h"
+#include "xla/backends/gpu/codegen/triton/topk_kernel.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
@@ -216,6 +213,11 @@ limitations under the License.
 #include "xla/util.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/human_readable_json.h"
+#include "tsl/platform/path.h"
+#include "tsl/profiler/lib/scoped_annotation.h"
+#include "tsl/profiler/lib/traceme.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 
 namespace xla::gpu {
 namespace {
@@ -509,6 +511,9 @@ Future<ThunkSequence> ThunkEmitter::DispatchCustomCall(
   }
   if (IsCustomCallToPtxKernel(*hlo)) {
     return EmitPtxCustomCall(custom_call);
+  }
+  if (IsCustomCallToTopK(*hlo) && IsTritonTopK(*custom_call)) {
+    return EmitTritonTopK(custom_call);
   }
   if (IsCustomCallToTopK(*hlo)) {
     return EmitTopKCustomCall(custom_call);
@@ -1685,6 +1690,154 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitTopKCustomCall(
   return ThunkSequence::Of<CustomKernelThunk>(
       std::move(info), std::move(kernel), kernel_arguments,
       thunk_emitter_context_->gpu_topology().num_devices_per_process());
+}
+
+Future<ThunkSequence> ThunkEmitter::EmitTritonTopK(
+    const HloCustomCallInstruction* instr) {
+  const se::DeviceDescription& gpu_device_info =
+      thunk_emitter_context_->gpu_device_info();
+  ABSL_ASSIGN_OR_RETURN(TopKKernelSpec spec, GetTopKKernelSpec(*instr));
+  ABSL_RETURN_IF_ERROR(CheckTopKKernelLimits(spec));
+  std::optional<TopKKernelConfig> config =
+      GetTopKKernelConfig(spec, gpu_device_info);
+  if (!config.has_value()) {
+    return absl::InternalError(absl::StrCat(
+        "No Triton TopK kernel config for ", spec.ToString(), " on ",
+        gpu_device_info.name(), "; TopkSpecializer should not have routed ",
+        instr->name(), " to Triton."));
+  }
+  VLOG(1) << "Emitting Triton TopK for " << instr->name() << ": "
+          << spec.ToString() << ", " << config->ToString();
+
+  if (instr->shape().tuple_shapes().size() != 2) {
+    return absl::InternalError(absl::StrCat(
+        "Triton TopK ", instr->name(), " must have two outputs, but has shape ",
+        instr->shape().ToString()));
+  }
+
+  ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments kernel_arguments,
+                        emitters::KernelArguments::Create(
+                            thunk_emitter_context_->buffer_assignment(),
+                            GetDefaultBufferAlignment(), instr));
+  return EmitTritonTopKKernel(instr, spec, *config,
+                              std::move(kernel_arguments));
+}
+
+Future<ThunkSequence> ThunkEmitter::EmitTritonTopKKernel(
+    const HloCustomCallInstruction* instr, const TopKKernelSpec& spec,
+    const TopKKernelConfig& config,
+    emitters::KernelArguments kernel_arguments) {
+  std::string fingerprint = absl::StrCat(
+      "triton_topk(", emitters::GetArgumentFingerprint(kernel_arguments.args()),
+      ") ", spec.ToString(), " ", config.ToString());
+  auto generate = [this, instr, spec, config, &kernel_arguments,
+                   &fingerprint]() -> Future<KernelReuseCache::Entry> {
+    std::string kernel_name =
+        thunk_emitter_context_->GetSanitizedUniqueName("triton_topk");
+    VLOG(3) << "Generating " << kernel_name << " for " << spec.ToString()
+            << " with " << config.ToString();
+
+    BorrowedMlirContext borrowed_context =
+        thunk_emitter_context_->BorrowMlirContext();
+    LoadMlirDialectsForTriton(**borrowed_context);
+    ABSL_ASSIGN_OR_RETURN(
+        mlir::OwningOpRef<mlir::ModuleOp> module,
+        BuildTopKKernel(spec, config, kernel_name, **borrowed_context));
+
+    BlockLevelParameters block_level_parameters;
+    block_level_parameters.num_stages = 1;
+    block_level_parameters.num_warps = config.num_warps;
+    block_level_parameters.num_ctas = 1;
+
+    return thunk_emitter_context_->kernel_compiler()
+        ->CompileTritonToLlvm(
+            kernel_name, *instr->GetModule(),
+            thunk_emitter_context_->gpu_device_info(), block_level_parameters,
+            thunk_emitter_context_->target_triple(),
+            thunk_emitter_context_->data_layout(),
+            TritonKernelSource(std::move(module)), std::move(borrowed_context),
+            /*is_xla_fusion=*/false)
+        .Map([kernel_name,
+              kernel_impl_name = thunk_emitter_context_->GetSanitizedUniqueName(
+                  kernel_name + "_impl"),
+              config, kernel_arguments, fingerprint,
+              kernel_compiler = thunk_emitter_context_->kernel_compiler(),
+              &gpu_device_info = thunk_emitter_context_->gpu_device_info()](
+                 TritonWrapperResult result) mutable
+             -> Future<KernelReuseCache::Entry> {
+          if (result.global_scratch_memory_size > 0) {
+            return absl::InternalError(
+                absl::StrCat("Triton TopK kernel ", kernel_name, " asks for ",
+                             result.global_scratch_memory_size,
+                             " bytes of global scratch memory"));
+          }
+          if (result.shmem_bytes > gpu_device_info.shared_memory_per_block()) {
+            return absl::InternalError(absl::StrCat(
+                "Triton TopK kernel ", kernel_name, " needs ",
+                result.shmem_bytes, " bytes of shared memory; the device has ",
+                gpu_device_info.shared_memory_per_block()));
+          }
+          auto local_module =
+              std::move(result.kernel_source).thread_safe_module();
+
+          auto launch_dimensions = LaunchDimensions(
+              se::BlockDim(config.num_programs),
+              se::ThreadDim(config.num_warps *
+                            gpu_device_info.threads_per_warp()));
+
+          ABSL_ASSIGN_OR_RETURN(
+              llvm::Function * kernel,
+              RemoveUnusedTritonAbiArguments(local_module.getModuleUnlocked(),
+                                             kernel_name, kernel_impl_name,
+                                             /*keep_scratch=*/false));
+
+          AnnotateAttrsIfUnset(kernel_arguments, *kernel);
+          ABSL_RETURN_IF_ERROR(AnnotateKernelLaunchDimensions(
+              gpu_device_info, launch_dimensions, kernel,
+              local_module.getModuleUnlocked()));
+
+          GpuKernelSpec kernel_spec{
+              std::move(kernel_name), std::move(launch_dimensions),
+              kernel_arguments,       result.shmem_bytes,
+              result.use_pdl,         result.tma_metadata};
+          return kernel_compiler
+              ->CompileToTargetBinary(LlvmKernelSource{std::move(local_module)},
+                                      fingerprint, kernel_spec)
+              .Map([kernel_spec = std::move(kernel_spec)](
+                       const std::vector<uint8_t>& binary) mutable {
+                return KernelReuseCache::Entry{
+                    std::string{kernel_spec.name()},
+                    kernel_spec.launch_dimensions(),
+                    static_cast<int64_t>(*kernel_spec.scratch_bytes()),
+                    std::make_shared<const std::vector<uint8_t>>(binary),
+                    kernel_spec.tma_metadata(),
+                    kernel_spec.use_pdl()};
+              });
+        });
+  };
+
+  auto [status_or_entry, was_cached] =
+      thunk_emitter_context_->kernel_cache().GetWithStatus(
+          fingerprint, kernel_arguments, generate);
+
+  Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
+      instr, thunk_emitter_context_->GetNextThunkId());
+  return status_or_entry.Map(
+      [info = std::move(info), name = instr->name(), was_cached = was_cached,
+       devices_in_process =
+           thunk_emitter_context_->gpu_topology().num_devices_per_process()](
+          const KernelReuseCache::Kernel& entry) mutable
+      -> absl::StatusOr<ThunkSequence> {
+        VLOG(1) << "Triton TopK " << name << " runs kernel "
+                << entry.spec.name() << (was_cached ? " (cached)" : "");
+        ABSL_ASSIGN_OR_RETURN(
+            CustomKernel custom_kernel,
+            kernel::CreateSharedCubinCustomKernel(entry.spec, entry.binary));
+        return ThunkSequence::Of<CustomKernelThunk>(
+            std::move(info), std::move(custom_kernel),
+            entry.spec.kernel_arguments(), devices_in_process,
+            entry.spec.use_pdl());
+      });
 }
 
 Future<ThunkSequence> ThunkEmitter::EmitTritonCustomCall(

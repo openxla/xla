@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
+#include "xla/backends/gpu/codegen/triton/topk_config.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_hlo_ordering.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
@@ -46,6 +47,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/thunk_emitter/execution_stream_assignment.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
+#include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/future.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -342,6 +344,16 @@ class ThunkEmitter {
 
   Future<ThunkSequence> EmitTritonCustomCall(
       const HloCustomCallInstruction* instr);
+
+  // Emits a __gpu$TopK custom call marked by TopkSpecializer for the Triton
+  // TopK kernels.
+  Future<ThunkSequence> EmitTritonTopK(const HloCustomCallInstruction* instr);
+  // Emits the Triton TopK kernel of `instr` with the custom call's buffers
+  // `kernel_arguments`.
+  Future<ThunkSequence> EmitTritonTopKKernel(
+      const HloCustomCallInstruction* instr, const TopKKernelSpec& spec,
+      const TopKKernelConfig& config,
+      emitters::KernelArguments kernel_arguments);
 
   Future<ThunkSequence> EmitWhile(const HloInstruction* instr);
 
