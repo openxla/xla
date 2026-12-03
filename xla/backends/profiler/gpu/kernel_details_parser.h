@@ -16,9 +16,17 @@ limitations under the License.
 #ifndef XLA_BACKENDS_PROFILER_GPU_KERNEL_DETAILS_PARSER_H_
 #define XLA_BACKENDS_PROFILER_GPU_KERNEL_DETAILS_PARSER_H_
 
+#include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <string>
+#include <tuple>
+#include <vector>
 
+#include "absl/container/flat_hash_map.h"
+#include "absl/functional/function_ref.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "xla/backends/profiler/gpu/gpu_kernel_launch.pb.h"
 
 namespace xla::profiler {
@@ -31,11 +39,32 @@ namespace xla::profiler {
 std::optional<GpuKernelLaunchProto> ParseKernelDetails(
     absl::string_view details);
 
-// Merge launch configs, keeping the launch with the most thread
-// blocks. An instruction's SM footprint is set by its widest kernel, so this is
-// the rule both for kernels within one instruction and across profiles.
-void MergeKernelLaunch(const GpuKernelLaunchProto& launch,
-                       std::optional<GpuKernelLaunchProto>* merged);
+// Collects the GPU kernels that one instruction launched, over any number of
+// its executions or profiles. Launches of the same kernel with the same launch
+// configuration share one entry; entries keep the order in which they were
+// first added.
+class GpuKernelCollector {
+ public:
+  // Records `launch`, whose `duration_us` is the time of that launch alone.
+  void Add(const GpuKernelLaunchProto& launch);
+
+  bool empty() const { return kernels_.empty(); }
+
+  // Returns the collected kernels. The `duration_us` of each is applied
+  // `reduce` to all the durations recorded for it.
+  GpuInstructionKernelsProto Build(
+      absl::FunctionRef<double(absl::Span<const double>)> reduce) const;
+
+ private:
+  struct Kernel {
+    GpuKernelLaunchProto launch;
+    std::vector<double> durations_us;
+  };
+  using Key = std::tuple<std::string, int64_t, int64_t, int64_t, int64_t>;
+
+  std::vector<Kernel> kernels_;
+  absl::flat_hash_map<Key, size_t> index_;
+};
 
 }  // namespace xla::profiler
 

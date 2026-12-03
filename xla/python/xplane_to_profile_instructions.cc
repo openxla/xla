@@ -21,6 +21,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
@@ -28,6 +29,7 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "absl/types/span.h"
 #include "xla/backends/profiler/gpu/gpu_kernel_launch.pb.h"
 #include "xla/backends/profiler/gpu/kernel_details_parser.h"
 #include "xla/service/hlo.pb.h"
@@ -66,13 +68,14 @@ using tsl::profiler::XEventVisitor;
 using tsl::profiler::XLineVisitor;
 using tsl::profiler::XPlaneVisitor;
 using tsl::profiler::XStatVisitor;
+using xla::profiler::GpuKernelCollector;
 using xla::profiler::GpuKernelLaunchProto;
-using xla::profiler::MergeKernelLaunch;
 using xla::profiler::ParseKernelDetails;
 
 struct HloLatencySpan {
   int64_t start_ps, end_ps;
-  std::optional<GpuKernelLaunchProto> kernel_launch;
+  // The GPU kernels launched in the span, with their start times.
+  std::vector<std::pair<int64_t, GpuKernelLaunchProto>> kernel_launches;
 };
 
 struct HloOpInstance {
@@ -101,7 +104,7 @@ struct HloModuleInfo {
 struct SumAndTotal {
   double sum = 0.0;
   int64_t total = 0;
-  std::optional<GpuKernelLaunchProto> kernel_launch;
+  GpuKernelCollector kernels;
 };
 
 // Records the latency of each HLO instruction in `hlo_latency_info`, and the
@@ -193,7 +196,11 @@ void GetXPlaneLatencyInfo(
                 std::max(it->second.end_ps, xevent.EndTimestampPs());
           }
           if (kernel_launch.has_value()) {
-            MergeKernelLaunch(*kernel_launch, &it->second.kernel_launch);
+            kernel_launch->set_kernel_name(xevent.Name());
+            kernel_launch->set_duration_us(
+                static_cast<double>(xevent.DurationPs()) / 1e6);
+            it->second.kernel_launches.emplace_back(xevent.TimestampPs(),
+                                                    *std::move(kernel_launch));
           }
         });
   });
@@ -299,12 +306,17 @@ absl::Status ConvertXplaneToProfiledInstructionsProto(
       GetXPlaneLatencyInfo(xplane, hlo_module_info, &hlo_latency_info,
                            &modules_without_fingerprint);
     }
-    for (const auto& [key, span] : hlo_latency_info) {
+    for (auto& [key, span] : hlo_latency_info) {
       SumAndTotal& stats = duration_stats[key.name_and_fingerprint];
       stats.sum += static_cast<double>(span.end_ps - span.start_ps) / 1e6;
       ++stats.total;
-      if (span.kernel_launch.has_value()) {
-        MergeKernelLaunch(*span.kernel_launch, &stats.kernel_launch);
+      // Kernels on different streams are visited line by line; add them in
+      // launch order.
+      absl::c_stable_sort(
+          span.kernel_launches,
+          [](const auto& a, const auto& b) { return a.first < b.first; });
+      for (const auto& [start_ps, launch] : span.kernel_launches) {
+        stats.kernels.Add(launch);
       }
     }
   }
@@ -321,8 +333,13 @@ absl::Status ConvertXplaneToProfiledInstructionsProto(
     auto* cost = profiled_instructions_proto->add_costs();
     cost->set_name(name);
     cost->set_cost_us(stats.sum / stats.total);
-    if (stats.kernel_launch.has_value()) {
-      cost->mutable_platform_specific_info()->PackFrom(*stats.kernel_launch);
+    if (!stats.kernels.empty()) {
+      // Each kernel's time per execution of the instruction, averaged over
+      // all of its executions.
+      cost->mutable_platform_specific_info()->PackFrom(
+          stats.kernels.Build([&](absl::Span<const double> durations_us) {
+            return absl::c_accumulate(durations_us, 0.0) / stats.total;
+          }));
     }
   }
 

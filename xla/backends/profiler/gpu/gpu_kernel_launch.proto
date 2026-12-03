@@ -17,26 +17,38 @@ syntax = "proto3";
 
 package xla.profiler;
 
-// Launch configuration of a GPU kernel as recorded
-// by the profiler. Carried in the `platform_specific_info` of a
-// ProfiledInstructionsProto.InstructionCost. When the
-// instruction launched several kernels, this describes the one with the most
-// thread blocks, i.e. the one with the largest resource utilization.
-// Next ID: 6
+// The GPU kernels that one HLO instruction launched, as recorded by the
+// profiler. Carried in the `platform_specific_info` of a
+// ProfiledInstructionsProto.InstructionCost.
+// Next ID: 2
+message GpuInstructionKernelsProto {
+  // One entry per distinct kernel and launch configuration, in the order the
+  // kernels were first launched.
+  repeated GpuKernelLaunchProto kernels = 1;
+}
+
+// A GPU kernel that an instruction launched, and its launch configuration.
+// Next ID: 8
 message GpuKernelLaunchProto {
+  // Name of the kernel as reported by the profiler.
+  string kernel_name = 1;
+  // Device time spent in this kernel per execution of the instruction, in
+  // microseconds, summed over its launches in that execution: the mean over
+  // the executions in a profile, or a percentile of it across profiles.
+  double duration_us = 2;
   // Thread blocks (CTAs) in the launch: grid_x * grid_y * grid_z.
   //
   // The SM count of the device is not recorded: consumers take it from the
   // compilation target (`se::DeviceDescription::core_count()`). The SMs the
   // kernel occupies are min(num_blocks, core_count). A launch with more blocks
   // than SMs runs in waves and occupies every SM.
-  int64 num_blocks = 1;
+  int64 num_blocks = 3;
   // Threads per block: block_x * block_y * block_z.
-  int64 threads_per_block = 2;
-  int64 registers_per_thread = 3;
+  int64 threads_per_block = 4;
+  int64 registers_per_thread = 5;
   // Static plus dynamic shared memory per block.
-  int64 shared_memory_bytes = 4;
+  int64 shared_memory_bytes = 6;
   // Theoretical occupancy of one SM, in percent, as computed by the profiler
   // from the launch configuration.
-  double theoretical_occupancy_pct = 5;
+  double theoretical_occupancy_pct = 7;
 }

@@ -15,9 +15,12 @@ limitations under the License.
 
 #include "xla/backends/profiler/gpu/kernel_details_parser.h"
 
+#include <cstdint>
 #include <optional>
 
 #include <gtest/gtest.h>
+#include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "xla/backends/profiler/gpu/gpu_kernel_launch.pb.h"
 
 namespace xla::profiler {
@@ -61,20 +64,55 @@ TEST(KernelDetailsParserTest, RejectsMissingOrMalformedDims) {
   EXPECT_FALSE(ParseKernelDetails("").has_value());
 }
 
-TEST(KernelDetailsParserTest, MergeKeepsWidestLaunch) {
-  GpuKernelLaunchProto narrow;
-  narrow.set_num_blocks(1);
-  GpuKernelLaunchProto wide;
-  wide.set_num_blocks(4096);
+GpuKernelLaunchProto Launch(absl::string_view name, int64_t num_blocks,
+                            double duration_us) {
+  GpuKernelLaunchProto launch;
+  launch.set_kernel_name(name);
+  launch.set_num_blocks(num_blocks);
+  launch.set_duration_us(duration_us);
+  return launch;
+}
 
-  std::optional<GpuKernelLaunchProto> merged;
-  MergeKernelLaunch(narrow, &merged);
-  ASSERT_TRUE(merged.has_value());
-  EXPECT_EQ(merged->num_blocks(), 1);
-  MergeKernelLaunch(wide, &merged);
-  EXPECT_EQ(merged->num_blocks(), 4096);
-  MergeKernelLaunch(narrow, &merged);
-  EXPECT_EQ(merged->num_blocks(), 4096);
+double Sum(absl::Span<const double> values) {
+  double sum = 0;
+  for (double value : values) {
+    sum += value;
+  }
+  return sum;
+}
+
+TEST(GpuKernelCollectorTest, MergesLaunchesOfTheSameKernelAndConfig) {
+  GpuKernelCollector collector;
+  EXPECT_TRUE(collector.empty());
+  collector.Add(Launch("gemm", 128, 10));
+  collector.Add(Launch("reduce", 4, 2));
+  collector.Add(Launch("gemm", 128, 12));
+  // The same kernel with another launch configuration is a separate entry.
+  collector.Add(Launch("gemm", 256, 20));
+  EXPECT_FALSE(collector.empty());
+
+  GpuInstructionKernelsProto kernels = collector.Build(Sum);
+  ASSERT_EQ(kernels.kernels_size(), 3);
+  EXPECT_EQ(kernels.kernels(0).kernel_name(), "gemm");
+  EXPECT_EQ(kernels.kernels(0).num_blocks(), 128);
+  EXPECT_EQ(kernels.kernels(0).duration_us(), 22);
+  EXPECT_EQ(kernels.kernels(1).kernel_name(), "reduce");
+  EXPECT_EQ(kernels.kernels(1).duration_us(), 2);
+  EXPECT_EQ(kernels.kernels(2).kernel_name(), "gemm");
+  EXPECT_EQ(kernels.kernels(2).num_blocks(), 256);
+  EXPECT_EQ(kernels.kernels(2).duration_us(), 20);
+}
+
+TEST(GpuKernelCollectorTest, ReducesDurations) {
+  GpuKernelCollector collector;
+  collector.Add(Launch("gemm", 128, 10));
+  collector.Add(Launch("gemm", 128, 30));
+  GpuInstructionKernelsProto kernels =
+      collector.Build([](absl::Span<const double> durations) {
+        return Sum(durations) / durations.size();
+      });
+  ASSERT_EQ(kernels.kernels_size(), 1);
+  EXPECT_EQ(kernels.kernels(0).duration_us(), 20);
 }
 
 }  // namespace
