@@ -247,11 +247,11 @@ TEST_P(DevicesPerHostCompileTest, CompilesMultiHostAllReduceWithoutDevice) {
 }
 
 TEST(DevicesPerHostCompileErrorTest, RejectsNonPositiveDevicesPerHost) {
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<HloModule> module,
       ParseAndReturnUnverifiedModule(kAllReduceAcross16Partitions));
-  TF_ASSERT_OK_AND_ASSIGN(gpu::GpuTargetConfig target_config,
-                          GetGpuTargetConfig());
+  ASSERT_OK_AND_ASSIGN(gpu::GpuTargetConfig target_config,
+                       GetGpuTargetConfig());
 
   CompilationResult result;
   EXPECT_THAT(
