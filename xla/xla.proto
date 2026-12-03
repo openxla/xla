@@ -2124,7 +2124,15 @@ message DebugOptions {
   // (MI350). Default false.
   optional bool xla_gpu_enable_nontemporal_hints = 591;
 
-  // Next id: 593
+  // If true, on ROCm, TopkSpecializer routes the TopKs forced with
+  // xla_gpu_experimental_force_triton_topk to the Triton TopK kernels.
+  optional bool xla_gpu_experimental_enable_triton_topk = 593;
+
+  // Test only. With xla_gpu_experimental_enable_triton_topk, routes every TopK
+  // that the Triton TopK kernels support, faster or not.
+  optional bool xla_gpu_experimental_force_triton_topk = 594;
+
+  // Next id: 595
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.
