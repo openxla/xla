@@ -19,9 +19,11 @@ limitations under the License.
 #include <optional>
 #include <utility>
 
+#include "absl/functional/function_ref.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "xla/backends/profiler/gpu/gpu_kernel_launch.pb.h"
 
 namespace xla::profiler {
@@ -75,11 +77,25 @@ std::optional<GpuKernelLaunchProto> ParseKernelDetails(
   return launch;
 }
 
-void MergeKernelLaunch(const GpuKernelLaunchProto& launch,
-                       std::optional<GpuKernelLaunchProto>* merged) {
-  if (!merged->has_value() || launch.num_blocks() > (*merged)->num_blocks()) {
-    *merged = launch;
+void GpuKernelCollector::Add(const GpuKernelLaunchProto& launch) {
+  Key key{launch.kernel_name(), launch.num_blocks(), launch.threads_per_block(),
+          launch.registers_per_thread(), launch.shared_memory_bytes()};
+  auto [it, inserted] = index_.try_emplace(std::move(key), kernels_.size());
+  if (inserted) {
+    kernels_.push_back(Kernel{launch, {}});
   }
+  kernels_[it->second].durations_us.push_back(launch.duration_us());
+}
+
+GpuInstructionKernelsProto GpuKernelCollector::Build(
+    absl::FunctionRef<double(absl::Span<const double>)> reduce) const {
+  GpuInstructionKernelsProto result;
+  for (const Kernel& kernel : kernels_) {
+    GpuKernelLaunchProto* launch = result.add_kernels();
+    *launch = kernel.launch;
+    launch->set_duration_us(reduce(kernel.durations_us));
+  }
+  return result;
 }
 
 }  // namespace xla::profiler

@@ -1113,8 +1113,11 @@ cc_library(
     hdrs = ["kernel_details_parser.h"],
     deps = [
         ":gpu_kernel_launch_proto_cc",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -1124,6 +1127,8 @@ xla_cc_test(
     deps = [
         ":gpu_kernel_launch_proto_cc",
         ":kernel_details_parser",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
 )
