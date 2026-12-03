@@ -639,6 +639,32 @@ TEST_F(HostOffloadUtilsTest,
   EXPECT_THAT(pred_cc, ElementsAre(InstructionAndShapeIndex(host_param, {})));
 }
 
+TEST_F(HostOffloadUtilsTest, SliceLeadsToMoveToDeviceChecksSlicedOperandOnly) {
+  absl::string_view hlo_string = R"hlo(
+    HloModule m
+    ENTRY main {
+      host_idx = s32[4] parameter(0)
+      data = f32[8] parameter(1)
+      c0 = s32[] constant(0)
+      idx_slice = s32[1] dynamic-slice(host_idx, c0), dynamic_slice_sizes={1}
+      idx = s32[] bitcast(idx_slice)
+      data_slice = f32[2] dynamic-slice(data, idx), dynamic_slice_sizes={2}
+      ROOT mtd = f32[2] custom-call(data_slice), custom_call_target="MoveToDevice"
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  std::unique_ptr<CallGraph> call_graph = CallGraph::Build(module.get());
+  HloInstruction* idx_slice = FindInstruction(module.get(), "idx_slice");
+  HloInstruction* data_slice = FindInstruction(module.get(), "data_slice");
+
+  ASSERT_OK_AND_ASSIGN(bool idx_leads, SliceLeadsToMoveToDeviceCustomCall(
+                                           idx_slice, *call_graph));
+  EXPECT_FALSE(idx_leads);
+  ASSERT_OK_AND_ASSIGN(bool data_leads, SliceLeadsToMoveToDeviceCustomCall(
+                                            data_slice, *call_graph));
+  EXPECT_TRUE(data_leads);
+}
+
 }  // namespace
 }  // namespace host_offload_utils
 }  // namespace xla
