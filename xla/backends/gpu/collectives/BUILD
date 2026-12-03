@@ -1535,6 +1535,7 @@ xla_cc_test(
     deps = [
         ":single_threaded_executor",
         "//xla/tsl/platform:env",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/synchronization",
         "@com_google_googletest//:gtest_main",
     ],
