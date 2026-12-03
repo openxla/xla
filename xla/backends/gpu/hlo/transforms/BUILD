@@ -2215,6 +2215,7 @@ cc_library(
         "//xla/stream_executor:device_description",
         "//xla/stream_executor/sycl:sycl_conv_utils",
         "//xla/stream_executor/sycl:sycl_matmul_utils",
+        "//xla/tsl/mkl:onednn",
         "//xla/tsl/protobuf:dnn_proto_cc",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log",

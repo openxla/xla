@@ -22,6 +22,7 @@ limitations under the License.
 // clang-format on
 
 #include "absl/base/const_init.h"
+#include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -53,8 +54,8 @@ dnnl::memory::dims ComputeRowMajorStrides(
 }
 
 dnnl::engine FindOrCreateEngine(::sycl::queue* stream) {
-  static auto* stream_engine_map =
-      new absl::flat_hash_map<::sycl::queue*, dnnl::engine>;
+  static absl::NoDestructor<absl::flat_hash_map<::sycl::queue*, dnnl::engine>>
+      stream_engine_map;
 
   {
     absl::ReaderMutexLock lock(&engine_map_mutex);
@@ -73,7 +74,8 @@ dnnl::engine FindOrCreateEngine(::sycl::queue* stream) {
 
 absl::StatusOr<dnnl::engine> GetEngineForDevice(int device_ordinal) {
   static absl::Mutex mutex(absl::kConstInit);
-  static auto* device_engine_map = new absl::flat_hash_map<int, dnnl::engine>;
+  static absl::NoDestructor<absl::flat_hash_map<int, dnnl::engine>>
+      device_engine_map;
 
   absl::MutexLock lock(mutex);
   if (auto it = device_engine_map->find(device_ordinal);

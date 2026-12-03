@@ -28,6 +28,7 @@ limitations under the License.
 #include "xla/service/gpu/matmul_utils.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/sycl/sycl_platform_id.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace gpu {
@@ -247,6 +248,35 @@ TEST_F(IntelGpuCompilerTest, ConvWorkspaceResizeKeepsControlDependencies) {
   ASSERT_THAT(after->control_predecessors(), ::testing::SizeIs(1));
   EXPECT_EQ(after->control_predecessors()[0]->opcode(), HloOpcode::kTuple);
   EXPECT_EQ(after->control_predecessors()[0]->operand(0)->operand(0), new_conv);
+}
+
+// Only u8[0] convolution workspaces are resized. A workspace of any other size
+// that does not match the oneDNN size is left untouched.
+TEST_F(IntelGpuCompilerTest, SkipsResizeOfNonEmptyConvWorkspace) {
+  const char* hlo_text = R"hlo(
+    HloModule conv_with_workspace
+
+    ENTRY main {
+      input = f32[1,56,56,64]{3,2,1,0} parameter(0)
+      filter = f32[64,3,3,64]{3,2,1,0} parameter(1)
+      conv = (f32[1,56,56,64]{3,2,1,0}, u8[16]{0}) custom-call(input, filter),
+        window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_o01i->b01f,
+        custom_call_target="__cudnn$convForward",
+        backend_config={"cudnn_conv_backend_config":{"conv_result_scale":1}}
+      ROOT result = f32[1,56,56,64]{3,2,1,0} get-tuple-element(conv), index=0
+    }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  OneDnnWorkspacePass pass(device_description().gpu_compute_capability(),
+                           /*device_ordinal=*/0);
+  EXPECT_THAT(pass.Run(module.get()), absl_testing::IsOkAndHolds(false));
+
+  const HloInstruction* conv = FindInstruction(module.get(), "conv");
+  ASSERT_NE(conv, nullptr);
+  EXPECT_TRUE(ShapeUtil::Equal(conv->shape().tuple_shapes(1),
+                               ShapeUtil::MakeShape(U8, {16})));
 }
 
 }  // namespace

@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
@@ -25,6 +26,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "dnnl.hpp"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -58,11 +60,12 @@ absl::StatusOr<size_t> ComputeMatmulWorkspaceSize(
                         matmul_instr->backend_config<GpuBackendConfig>());
   const GemmBackendConfig& config = gpu_config.gemm_backend_config();
   ABSL_ASSIGN_OR_RETURN(
-      auto sycl_epilogue,
+      stream_executor::sycl::sycl_gemm::GemmBackendEpilogue sycl_epilogue,
       stream_executor::sycl::sycl_gemm::AsSYCLEpilogue(config.epilogue()));
   ABSL_ASSIGN_OR_RETURN(
-      auto prim_desc, stream_executor::sycl::CreateMatMulPrimDescFromGemmConfig(
-                          gemm_config, sycl_epilogue, device_ordinal));
+      std::unique_ptr<dnnl::matmul::primitive_desc> prim_desc,
+      stream_executor::sycl::CreateMatMulPrimDescFromGemmConfig(
+          gemm_config, sycl_epilogue, device_ordinal));
   return prim_desc->scratchpad_desc().get_size();
 }
 

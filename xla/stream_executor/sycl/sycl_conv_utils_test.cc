@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "xla/stream_executor/device_address.h"
@@ -100,6 +101,7 @@ TEST_F(SyclConvUtilsTest, RejectsEmptyWorkspace) {
 TEST_F(SyclConvUtilsTest, RejectsUndersizedWorkspace) {
   DeviceAddressBase workspace =
       executor_->AllocateArray<uint8_t>(pd_.workspace.total_size);
+  absl::Cleanup cleanup = [&] { executor_->Deallocate(&workspace); };
   ASSERT_FALSE(workspace.is_null());
 
   EXPECT_THAT(
@@ -108,7 +110,6 @@ TEST_F(SyclConvUtilsTest, RejectsUndersizedWorkspace) {
           DeviceAddressBase(workspace.opaque(), pd_.workspace.total_size - 1)),
       absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
                              HasSubstr("needs a workspace of")));
-  executor_->Deallocate(&workspace);
 }
 
 TEST_F(SyclConvUtilsTest, RejectsNullWorkspace) {
@@ -128,6 +129,13 @@ TEST_F(SyclConvUtilsTest, AcceptsWorkspaceOfRequiredSize) {
       executor_->AllocateArray<uint8_t>(pd_.dst_md.get_size());
   DeviceAddressBase workspace =
       executor_->AllocateArray<uint8_t>(pd_.workspace.total_size);
+  // Deallocate skips null addresses, so this is safe if some allocations fail.
+  absl::Cleanup cleanup = [&] {
+    executor_->Deallocate(&input);
+    executor_->Deallocate(&filter);
+    executor_->Deallocate(&output);
+    executor_->Deallocate(&workspace);
+  };
   ASSERT_FALSE(input.is_null() || filter.is_null() || output.is_null() ||
                workspace.is_null());
 
@@ -137,11 +145,6 @@ TEST_F(SyclConvUtilsTest, AcceptsWorkspaceOfRequiredSize) {
                                            output.opaque()},
                   workspace),
               absl_testing::IsOk());
-
-  executor_->Deallocate(&input);
-  executor_->Deallocate(&filter);
-  executor_->Deallocate(&output);
-  executor_->Deallocate(&workspace);
 }
 
 }  // namespace

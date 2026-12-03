@@ -944,6 +944,7 @@ xla_test(
     deps = [
         ":intel_gpu_compiler",
         "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
         "//xla/backends/gpu/hlo/transforms:onednn_workspace_pass",
         "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
         "//xla/hlo/ir:hlo",
