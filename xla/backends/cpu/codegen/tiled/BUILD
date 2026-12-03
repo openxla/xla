@@ -115,6 +115,7 @@ xla_cc_test(
         ":tiled_fusion_emitter",
         "//xla/backends/cpu/codegen:fusion_compiler",
         "//xla/codegen/tiling:tile",
+        "//xla/codegen/xtile:block_level_parameters",
         "//xla/hlo/analysis:alias_info",
         "//xla/hlo/analysis:hlo_ordering",
         "//xla/hlo/ir:hlo",
