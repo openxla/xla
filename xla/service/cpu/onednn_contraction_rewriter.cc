@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -1522,21 +1523,26 @@ class OneDnnPostRewriteVisitor : public DfsHloRewriteVisitor {
 
   template <BackendConfigOneofCase config>
   absl::Status HandleCustomCallInternal(HloInstruction* custom_call) {
-    absl::StatusOr<HloInstruction*> scratch_add =
-        AddScratch<config>(custom_call);
-    if (scratch_add.ok()) {
-      custom_call = *scratch_add;
-      auto aliases = custom_call->output_operand_aliasing();
-      if (!aliases.empty()) {
-        custom_call->set_output_to_operand_aliasing({{{0}, aliases[0].second}});
-      }
-    } else {
-      VLOG(2) << scratch_add.status();
+    // A call with user scratch is already finalized. Keep its weights and
+    // scratch together if the pass is run again.
+    if (GetUserScratch(custom_call) && custom_call->shape().IsTuple()) {
+      return absl::OkStatus();
     }
-    absl::StatusOr<HloInstruction*> weights_prepack =
+    std::optional<std::size_t> scratch_bytes;
+    absl::StatusOr<std::size_t> weights_prepack =
         PrepackWeights<config>(custom_call);
-    if (!weights_prepack.ok()) {
+    if (weights_prepack.ok()) {
+      scratch_bytes = *weights_prepack;
+    } else if (absl::IsCancelled(weights_prepack.status())) {
       VLOG(2) << weights_prepack.status();
+    } else {
+      return weights_prepack.status();
+    }
+    ABSL_ASSIGN_OR_RETURN(custom_call,
+                          AddScratch<config>(custom_call, scratch_bytes));
+    auto aliases = custom_call->output_operand_aliasing();
+    if (!aliases.empty()) {
+      custom_call->set_output_to_operand_aliasing({{{0}, aliases[0].second}});
     }
     return absl::OkStatus();
   }
@@ -1552,14 +1558,21 @@ class OneDnnPostRewriteVisitor : public DfsHloRewriteVisitor {
   // Add scratch for matmul and convolution by changing the result of
   // custom-call to tuple(result, scratch)
   template <BackendConfigOneofCase config>
-  absl::StatusOr<HloInstruction*> AddScratch(HloInstruction* custom_call) {
-    if (GetUserScratch(custom_call)) {
-      return custom_call;
-    }
+  absl::StatusOr<HloInstruction*> AddScratch(
+      HloInstruction* custom_call, std::optional<std::size_t> scratch_bytes) {
     ABSL_RETURN_IF_ERROR(SetUserScratch(custom_call, true));
-    auto prim_desc = CreateOneDnnPrimDesc<config>(custom_call);
-    int64_t scratch_size = prim_desc->scratchpad_desc().get_size();
-    Shape scratch_shape = ShapeUtil::MakeShape(U8, {scratch_size});
+    auto raw_scratch_bytes = scratch_bytes.value_or(0);
+    if (!scratch_bytes.has_value()) {
+      auto prim_desc = CreateOneDnnPrimDesc<config>(custom_call);
+      raw_scratch_bytes = prim_desc->scratchpad_desc().get_size();
+    }
+    if (raw_scratch_bytes >
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return absl::OutOfRangeError(
+          "oneDNN scratchpad exceeds the maximum XLA shape dimension.");
+    }
+    Shape scratch_shape = ShapeUtil::MakeShape(
+        U8, {static_cast<int64_t>(raw_scratch_bytes)});
     Shape tuple_shape =
         ShapeUtil::MakeTupleShape({custom_call->shape(), scratch_shape});
     auto new_custom_call = custom_call->AddInstruction(
@@ -1567,18 +1580,14 @@ class OneDnnPostRewriteVisitor : public DfsHloRewriteVisitor {
     HloInstruction* gte =
         new_custom_call->AddInstruction(HloInstruction::CreateGetTupleElement(
             custom_call->shape(), new_custom_call, 0));
-    auto status = ReplaceInstruction(custom_call, gte);
-    if (!status.ok()) {
-      ABSL_RETURN_IF_ERROR(SetUserScratch(custom_call, false));
-      return absl::CancelledError("Adding scratch is unsuccessful.");
-    }
+    ABSL_RETURN_IF_ERROR(ReplaceInstruction(custom_call, gte));
     return new_custom_call;
   }
 
   template <BackendConfigOneofCase config>
-  absl::StatusOr<HloInstruction*> PrepackWeights(HloInstruction* custom_call) {
+  absl::StatusOr<std::size_t> PrepackWeights(HloInstruction* custom_call) {
     if (GetWeightsPrepack(custom_call)) {
-      return custom_call;
+      return absl::CancelledError("Weights are already prepacked.");
     }
     auto weights = custom_call->operand(1);
     auto weights_shape = weights->shape();
@@ -1588,10 +1597,12 @@ class OneDnnPostRewriteVisitor : public DfsHloRewriteVisitor {
       return absl::CancelledError(
           "Cannot prepack weights. Non-conformable primitive.");
     }
+    ABSL_RETURN_IF_ERROR(SetUserScratch(custom_call, true));
+    ABSL_RETURN_IF_ERROR(SetWeightsPrepack(custom_call, true));
     dnnl::memory::desc plain_weights_md =
         GetSrcWeightMemDesc<config>(custom_call, weights_shape);
-    ABSL_RETURN_IF_ERROR(SetWeightsPrepack(custom_call, true));
     auto prim_desc = CreateOneDnnPrimDesc<config>(custom_call);
+    auto raw_scratch_bytes = prim_desc->scratchpad_desc().get_size();
     auto packed_weights_md = prim_desc->weights_desc();
     auto packed_weights_shape = MemDescToXlaShapeFlattened(packed_weights_md);
     auto packed_weights_literal = Literal(packed_weights_shape);
@@ -1606,7 +1617,7 @@ class OneDnnPostRewriteVisitor : public DfsHloRewriteVisitor {
       return absl::CancelledError(
           "Cannot replace plain weights with prepacked weights.");
     } else {
-      return custom_call;
+      return raw_scratch_bytes;
     }
   }
 

@@ -16,11 +16,23 @@ limitations under the License.
 #include <string>
 
 #include "absl/strings/str_replace.h"
+#include "oneapi/dnnl/dnnl.hpp"
 #include "xla/error_spec.h"
+#include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/test.h"
+#include "xla/hlo/utils/hlo_query.h"
+#include "xla/service/cpu/backend_config.pb.h"
+#include "xla/service/cpu/onednn_contraction_rewriter.h"
+#include "xla/service/cpu/onednn_memory_util.h"
 #include "xla/service/cpu/onednn_util.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/tests/hlo_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_test_base.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace cpu {
@@ -1227,6 +1239,151 @@ TEST_F(MatmulTest, TestF32ConstantWeights) {
   ; CHECK:     custom-call(%{{[a-z,A-Z,0-9,\.]*}}, %constant{{[a-z,A-Z,0-9,\.]*}}), custom_call_target="__onednn$matmul",
   )");
 }
+
+namespace {
+
+// Re-running the pass must not prepack weights while retaining scratch sized
+// for the original implementation.
+TEST_F(MatmulTest, ExistingUserScratchIsPreserved) {
+  const char* hlo = R"hlo(
+    ENTRY main {
+      lhs = f32[512,512]{1,0} parameter(0)
+      rhs = f32[512,256]{1,0} constant(1)
+      call = (f32[512,256]{1,0}, u8[0]{0}) custom-call(lhs, rhs),
+        custom_call_target="__onednn$matmul",
+        backend_config={"onednn_matmul_config":{"optimization_config":{"user_scratchpad":true}}}
+      ROOT result = f32[512,256]{1,0} get-tuple-element(call), index=0
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  auto* call = hlo_query::FindInstruction(module->entry_computation(),
+                                          HloOpcode::kCustomCall);
+  ASSERT_NE(call, nullptr);
+  const auto pd = CreateOneDnnPrimDesc<kOnednnMatmulConfig>(call);
+  call->mutable_shape()->mutable_tuple_shapes(1)->set_dimensions(
+      0, pd->scratchpad_desc().get_size());
+  const Shape original_shape = call->shape();
+  const HloInstruction* original_weights = call->operand(1);
+
+  OneDnnContractionRewriter rewriter(0, nullptr, false);
+  ASSERT_OK(rewriter.Run(module.get()).status());
+  call = hlo_query::FindInstruction(module->entry_computation(),
+                                    HloOpcode::kCustomCall);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(ShapeUtil::Equal(call->shape(), original_shape));
+  EXPECT_EQ(call->operand(1), original_weights);
+  ASSERT_OK_AND_ASSIGN(auto config, call->backend_config<BackendConfig>());
+  EXPECT_TRUE(
+      config.onednn_matmul_config().optimization_config().user_scratchpad());
+  EXPECT_FALSE(
+      config.onednn_matmul_config().optimization_config().weights_prepacked());
+}
+
+struct MatmulScratchTestCase {
+  const char* name;
+  const char* hlo;
+  bool weights_prepacked;
+};
+
+class MatmulScratchTest
+    : public MatmulTest,
+      public ::testing::WithParamInterface<MatmulScratchTestCase> {};
+
+TEST_P(MatmulScratchTest, HasEnoughScratch) {
+  const auto& test = GetParam();
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(test.hlo));
+  const HloInstruction* dot = module->entry_computation()->root_instruction();
+  if (!IsSupportedType(dot->shape().element_type())) {
+    GTEST_SKIP() << "CPU does not support the matmul element type.";
+  }
+
+  // These cases are unfused, row-major dots without transposed operands.
+  // Query oneDNN independently of XLA's scratch sizing, before weights flatten.
+  auto weights_md = ShapeToMemDesc(dot->operand(1)->shape());
+  if (test.weights_prepacked) {
+    weights_md =
+        dnnl::memory::desc(weights_md.get_dims(), weights_md.get_data_type(),
+                           dnnl::memory::format_tag::any);
+  }
+  dnnl::primitive_attr attrs;
+  attrs.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+  const dnnl::matmul::primitive_desc pd(
+      dnnl::engine(dnnl::engine::kind::cpu, 0),
+      ShapeToMemDesc(dot->operand(0)->shape()), weights_md,
+      dnnl::memory::desc{}, ShapeToMemDesc(dot->shape()), attrs);
+
+  ASSERT_OK_AND_ASSIGN(auto optimized, GetOptimizedModule(test.hlo));
+  const HloInstruction* matmul = hlo_query::FindInstruction(
+      optimized->entry_computation(), HloOpcode::kCustomCall);
+  ASSERT_NE(matmul, nullptr);
+  ASSERT_EQ(matmul->custom_call_target(), "__onednn$matmul");
+  ASSERT_TRUE(matmul->shape().IsTuple());
+  ASSERT_EQ(matmul->shape().tuple_shapes().size(), 2);
+  const Shape& scratch = matmul->shape().tuple_shapes(1);
+  ASSERT_EQ(scratch.element_type(), U8);
+  ASSERT_EQ(scratch.dimensions().size(), 1);
+  ASSERT_OK_AND_ASSIGN(auto config, matmul->backend_config<BackendConfig>());
+  const auto& opts = config.onednn_matmul_config().optimization_config();
+  ASSERT_EQ(opts.weights_prepacked(), test.weights_prepacked);
+  ASSERT_TRUE(opts.user_scratchpad());
+  // Check capacity before execution; zero is valid when oneDNN requires zero.
+  ASSERT_GE(scratch.dimensions(0), pd.scratchpad_desc().get_size());
+  EXPECT_TRUE(RunAndCompare(test.hlo, ErrorSpec{1e-2, 1e-2}));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Scratch, MatmulScratchTest,
+    ::testing::Values(
+        // Preserve the dimensions that exposed undersized packed scratch.
+        MatmulScratchTestCase{"BF16Rank2ConstantWeights", R"hlo(
+          ENTRY main {
+            lhs = bf16[512,512] parameter(0)
+            rhs = bf16[512,256] constant(1)
+            ROOT dot = bf16[512,256] dot(lhs, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+          })hlo",
+                              true},
+        MatmulScratchTestCase{"BF16Rank2RuntimeWeights", R"hlo(
+          ENTRY main {
+            lhs = bf16[512,512] parameter(0)
+            rhs = bf16[512,256] parameter(1)
+            ROOT dot = bf16[512,256] dot(lhs, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+          })hlo",
+                              false},
+        // Exercise padding/tails in the packed layout.
+        MatmulScratchTestCase{"BF16Rank2ConstantWeightsTail", R"hlo(
+          ENTRY main {
+            lhs = bf16[513,511] parameter(0)
+            rhs = bf16[511,257] constant(1)
+            ROOT dot = bf16[513,257] dot(lhs, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+          })hlo",
+                              true},
+        // Constant values alone do not make higher-rank weights packable.
+        MatmulScratchTestCase{"BF16Rank4ConstantWeights", R"hlo(
+          ENTRY main {
+            lhs = bf16[2,2,128,64] parameter(0)
+            rhs = bf16[2,2,64,128] constant(1)
+            ROOT dot = bf16[2,2,128,128] dot(lhs, rhs), lhs_batch_dims={0,1}, rhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_contracting_dims={2}
+          })hlo",
+                              false},
+        MatmulScratchTestCase{"BF16Rank4RuntimeWeights", R"hlo(
+          ENTRY main {
+            lhs = bf16[2,2,128,64] parameter(0)
+            rhs = bf16[2,2,64,128] parameter(1)
+            ROOT dot = bf16[2,2,128,128] dot(lhs, rhs), lhs_batch_dims={0,1}, rhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_contracting_dims={2}
+          })hlo",
+                              false},
+        // Also check a fallback implementation that needs nonzero scratch.
+        MatmulScratchTestCase{"F32Rank2RuntimeWeights", R"hlo(
+          ENTRY main {
+            lhs = f32[16384,16] parameter(0)
+            rhs = f32[16,32] parameter(1)
+            ROOT dot = f32[16384,32] dot(lhs, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+          })hlo",
+                              false}),
+    [](const ::testing::TestParamInfo<MatmulScratchTestCase>& info) {
+      return info.param.name;
+    });
+
+}  // namespace
 
 // MM + BiasAdd + Elu : FP32
 TEST_F(MatmulTest, BiasAddELUFusion_F32) {
