@@ -5398,10 +5398,6 @@ CommonPjRtBufferImpl::DirectCopyToMemorySpace(PjRtBuffer* donated_dst) {
 absl::StatusOr<std::unique_ptr<PjRtBuffer>> CommonPjRtBufferImpl::CopySlice(
     const StridedGather& gather, const xla::Shape& dst_shape) {
   tsl::profiler::TraceMe traceme("CommonPjRtBufferImpl::CopySlice");
-  if (IsSwapMemorySpace(memory_space())) {
-    return absl::UnimplementedError(
-        "CopySlice is not supported for swap memory space.");
-  }
   ABSL_ASSIGN_OR_RETURN(const size_t src_bytes, GetOnDeviceSizeInBytes());
   ABSL_RETURN_IF_ERROR(gather.ValidateBounds(static_cast<int64_t>(src_bytes)));
   ABSL_ASSIGN_OR_RETURN(
@@ -5446,11 +5442,6 @@ absl::StatusOr<std::unique_ptr<PjRtBuffer>> CommonPjRtBufferImpl::UpdateSlice(
   tsl::profiler::TraceMe traceme("CommonPjRtBufferImpl::UpdateSlice");
   if (slice == nullptr) {
     return absl::InvalidArgumentError("slice cannot be null");
-  }
-  if (IsSwapMemorySpace(memory_space()) ||
-      IsSwapMemorySpace(slice->memory_space())) {
-    return absl::UnimplementedError(
-        "UpdateSlice is not supported for swap memory space.");
   }
   if (slice == this) {
     return absl::InvalidArgumentError(
