@@ -1262,33 +1262,12 @@ ENTRY main {
   EXPECT_EQ(AllReduceCount(module), 2);
 }
 
-// Regression test for a heap-use-after-free in RunImpl's outer loop.
-//
-// RunImpl iterates lazily over module->computations(execution_threads),
-// which is a live view directly over HloModule::computations_ (a plain
-// std::vector<std::unique_ptr<HloComputation>>, with no reserve() call
-// anywhere that would pre-size it), not a snapshot. When an all-reduce's
-// to_apply computation must be promoted to a wider type (the
-// should_promote_ar path exercised by `ChainWithConvert` above), RunImpl
-// calls HloModule::AddEmbeddedComputation, which push_backs onto
-// computations_. Enough promotions in a row are certain to force that
-// vector to reallocate at least once while the outer loop still holds an
-// iterator into the old backing array, so the next ++/dereference of that
-// iterator reads freed memory.
-//
-// A smaller, fixed-size version of this module (4 promotions, 3 starting
-// computations) did not reproduce the crash -- whatever std::vector's
-// growth sequence happens to be here, those numbers stayed inside a safe
-// capacity margin. Rather than guess the exact doubling boundary, this
-// test generates kNumPromotions (60) independent promotions, which is
-// large enough to cross any plausible number of capacity-doubling
-// reallocations for a vector of this element count. `tail_computation` is
-// declared after `main` in the generated text so the outer loop still has
-// something to advance into (and dereference) once computations_ has
-// reallocated out from under it, instead of merely reaching a stale
-// `end()` with nothing left to read.
+// Regression test for a use-after-free when promoting all-reduce reductions.
+// RunImpl used to loop directly over HloModule::computations_, so adding new
+// computations could grow the vector and leave the loop reading freed memory
+// under ASan (when another computation like `tail_computation` follows `main`).
 TEST_F(AllReduceSimplifierTest,
-      MultiplePromotedConvertChainsForceComputationsReallocation) {
+       MultiplePromotedConvertsDoNotInvalidateComputationIteration) {
   constexpr int kNumPromotions = 60;
   std::string hlo_string = R"(
 HloModule m
@@ -1346,7 +1325,7 @@ tail_computation {
   // HloModule::computations_ reallocated mid-iteration, this would crash
   // (or be flagged by ASAN as a heap-use-after-free) before reaching these
   // assertions.
-  EXPECT_NE(module->GetComputationWithName("tail_computation"), nullptr);
+  EXPECT_EQ(module->computation_count(), 3 + kNumPromotions);
   EXPECT_EQ(AllReduceCount(module), kNumPromotions);
 }
 
