@@ -80,6 +80,7 @@ namespace {
 
 using ::testing::AllOf;
 using ::testing::ElementsAre;
+using ::testing::UnorderedElementsAre;
 namespace m = match;
 namespace op = xla::testing::opcode_matchers;
 
@@ -17270,6 +17271,135 @@ TEST_F(AlgebraicSimplifierTest,
   EXPECT_FALSE(rhs_broadcast->has_frontend_attributes());
   EXPECT_FALSE(rhs_broadcast->has_sharding());
   EXPECT_THAT(zero1, op::Metadata(OpMetadata{}));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       RelayControlDependenciesOnReplaceWithNewInstruction) {
+  constexpr absl::string_view kModuleStr = R"(
+    HloModule m
+    ENTRY test {
+      p0 = u32[4] parameter(0)
+      c4 = u32[] constant(4)
+      bcast_c4 = u32[4] broadcast(c4), dimensions={}
+      ctrl_pred = u32[] constant(1)
+      bcast = u32[1,4] broadcast(p0), dimensions={1}, control-predecessors={ctrl_pred}
+      rem = u32[4] remainder(p0, bcast_c4), control-predecessors={ctrl_pred}
+      div = u32[4] divide(p0, bcast_c4), control-predecessors={ctrl_pred}
+      ctrl_succ = u32[] constant(2), control-predecessors={bcast, rem, div}
+      ROOT root = (u32[1,4], u32[4], u32[4], u32[]) tuple(bcast, rem, div, ctrl_succ)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
+  ASSERT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* ctrl_pred = FindInstruction(m.get(), "ctrl_pred");
+  const HloInstruction* ctrl_succ = FindInstruction(m.get(), "ctrl_succ");
+  ASSERT_NE(ctrl_pred, nullptr);
+  ASSERT_NE(ctrl_succ, nullptr);
+
+  const HloInstruction* root = m->entry_computation()->root_instruction();
+  const HloInstruction* new_bcast = root->operand(0);
+  const HloInstruction* new_rem = root->operand(1);
+  const HloInstruction* new_div = root->operand(2);
+
+  EXPECT_EQ(new_bcast->opcode(), HloOpcode::kReshape);
+  EXPECT_EQ(new_rem->opcode(), HloOpcode::kAnd);
+  EXPECT_EQ(new_div->opcode(), HloOpcode::kShiftRightLogical);
+
+  for (const HloInstruction* inst : {new_bcast, new_rem, new_div}) {
+    EXPECT_THAT(inst->control_predecessors(), ElementsAre(ctrl_pred));
+    EXPECT_THAT(inst->control_successors(), ElementsAre(ctrl_succ));
+  }
+  EXPECT_THAT(ctrl_pred->control_successors(),
+              UnorderedElementsAre(new_bcast, new_rem, new_div));
+  EXPECT_THAT(ctrl_succ->control_predecessors(),
+              UnorderedElementsAre(new_bcast, new_rem, new_div));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       DoNotReplaceReduceMinMaxWithArgMinMaxWithControlDep) {
+  constexpr absl::string_view kModuleStr = R"(
+    HloModule m
+
+    argmax_comp (p0: bf16[], p1: s32[], p2: bf16[], p3: s32[]) -> (bf16[], s32[]) {
+      p0 = bf16[] parameter(0)
+      p1 = s32[] parameter(1)
+      p2 = bf16[] parameter(2)
+      p3 = s32[] parameter(3)
+      gt = pred[] compare(p0, p2), direction=GT
+      nan = pred[] compare(p0, p0), direction=NE
+      val_pred = pred[] or(gt, nan)
+      val = bf16[] select(val_pred, p0, p2)
+      eq = pred[] compare(p0, p2), direction=EQ
+      idx_lt = pred[] compare(p1, p3), direction=LT
+      tie = pred[] and(eq, idx_lt)
+      idx_pred = pred[] or(val_pred, tie)
+      idx = s32[] select(idx_pred, p1, p3)
+      ROOT tuple = (bf16[], s32[]) tuple(val, idx)
+    }
+
+    argmin_comp (p0: bf16[], p1: s32[], p2: bf16[], p3: s32[]) -> (bf16[], s32[]) {
+      p0 = bf16[] parameter(0)
+      p1 = s32[] parameter(1)
+      p2 = bf16[] parameter(2)
+      p3 = s32[] parameter(3)
+      lt = pred[] compare(p0, p2), direction=LT
+      nan = pred[] compare(p0, p0), direction=NE
+      val_pred = pred[] or(lt, nan)
+      val = bf16[] select(val_pred, p0, p2)
+      eq = pred[] compare(p0, p2), direction=EQ
+      idx_lt = pred[] compare(p1, p3), direction=LT
+      tie = pred[] and(eq, idx_lt)
+      idx_pred = pred[] or(val_pred, tie)
+      idx = s32[] select(idx_pred, p1, p3)
+      ROOT tuple = (bf16[], s32[]) tuple(val, idx)
+    }
+
+    max_comp (p0: bf16[], p1: bf16[]) -> bf16[] {
+      p0 = bf16[] parameter(0)
+      p1 = bf16[] parameter(1)
+      ROOT max = bf16[] maximum(p0, p1)
+    }
+
+    min_comp (p0: bf16[], p1: bf16[]) -> bf16[] {
+      p0 = bf16[] parameter(0)
+      p1 = bf16[] parameter(1)
+      ROOT min = bf16[] minimum(p0, p1)
+    }
+
+    ENTRY main {
+      p0 = bf16[4,8] parameter(0)
+      iota = s32[4,8] iota(), iota_dimension=1
+      neg_inf = bf16[] constant(-inf)
+      pos_inf = bf16[] constant(inf)
+      zero = s32[] constant(0)
+      reduce_max = bf16[4] reduce(p0, neg_inf), dimensions={1}, to_apply=max_comp
+      reduce_argmax = (bf16[4], s32[4]) reduce(p0, iota, neg_inf, zero), dimensions={1}, to_apply=argmax_comp, control-predecessors={reduce_max}
+      argmax_idx = s32[4] get-tuple-element(reduce_argmax), index=1
+      reduce_min = bf16[4] reduce(p0, pos_inf), dimensions={1}, to_apply=min_comp
+      reduce_argmin = (bf16[4], s32[4]) reduce(p0, iota, pos_inf, zero), dimensions={1}, to_apply=argmin_comp, control-predecessors={reduce_min}
+      argmin_idx = s32[4] get-tuple-element(reduce_argmin), index=1
+      ROOT root = (bf16[4], s32[4], bf16[4], s32[4]) tuple(reduce_max, argmax_idx, reduce_min, argmin_idx)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
+  EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+              absl_testing::IsOkAndHolds(false));
+  const HloInstruction* reduce_max = FindInstruction(m.get(), "reduce_max");
+  const HloInstruction* reduce_argmax =
+      FindInstruction(m.get(), "reduce_argmax");
+  const HloInstruction* reduce_min = FindInstruction(m.get(), "reduce_min");
+  const HloInstruction* reduce_argmin =
+      FindInstruction(m.get(), "reduce_argmin");
+  ASSERT_NE(reduce_max, nullptr);
+  ASSERT_NE(reduce_argmax, nullptr);
+  ASSERT_NE(reduce_min, nullptr);
+  ASSERT_NE(reduce_argmin, nullptr);
+  EXPECT_THAT(reduce_max->control_successors(), ElementsAre(reduce_argmax));
+  EXPECT_THAT(reduce_argmax->control_predecessors(), ElementsAre(reduce_max));
+  EXPECT_THAT(reduce_min->control_successors(), ElementsAre(reduce_argmin));
+  EXPECT_THAT(reduce_argmin->control_predecessors(), ElementsAre(reduce_min));
 }
 
 }  // namespace
