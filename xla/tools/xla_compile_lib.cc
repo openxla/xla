@@ -34,14 +34,13 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
-#include "google/protobuf/duration.pb.h"
-#include "google/protobuf/text_format.h"
-#include "llvm-c/Target.h"
 #include "llvm/TargetParser/Host.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
-#include "tsl/platform/path.h"
+#include "google/protobuf/duration.pb.h"
+#include "google/protobuf/text_format.h"
+#include "llvm-c/Target.h"
 #include "xla/backends/cpu/export_hlo.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/gpu/core/autotuner/autotuner_cache.h"
@@ -85,6 +84,7 @@ limitations under the License.
 #include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 #include "xla/xla.pb.h"
+#include "tsl/platform/path.h"
 
 namespace xla {
 
@@ -99,19 +99,25 @@ static absl::StatusOr<stream_executor::StreamExecutor*> GetStreamExecutor(
   return executor_or;
 }
 
-DevicelessGpuTopologySizes GetDevicelessGpuTopologySizes(
-    int32_t num_partitions, int32_t num_replicas, int32_t devices_per_host) {
+absl::StatusOr<DevicelessGpuTopologySizes> GetDevicelessGpuTopologySizes(
+    int32_t num_partitions, int32_t num_replicas,
+    std::optional<int32_t> devices_per_host) {
   num_partitions = std::max(num_partitions, 1);
   num_replicas = std::max(num_replicas, 1);
-  if (devices_per_host <= 0) {
-    return {/*num_hosts_per_partition=*/1,
-            /*num_devices_per_host=*/num_partitions * num_replicas};
+  if (!devices_per_host.has_value()) {
+    return DevicelessGpuTopologySizes{
+        /*num_hosts_per_partition=*/1,
+        /*num_devices_per_host=*/num_partitions * num_replicas};
+  }
+  if (*devices_per_host <= 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "devices_per_host must be positive, got ", *devices_per_host));
   }
   // Matches InferGpuTopology: replica_count is the number of devices per
   // partition.
-  return {
-      /*num_hosts_per_partition=*/CeilOfRatio(num_replicas, devices_per_host),
-      /*num_devices_per_host=*/devices_per_host};
+  return DevicelessGpuTopologySizes{
+      /*num_hosts_per_partition=*/CeilOfRatio(num_replicas, *devices_per_host),
+      /*num_devices_per_host=*/*devices_per_host};
 }
 
 static absl::StatusOr<std::string> CompileGpuExecutable(
@@ -119,7 +125,7 @@ static absl::StatusOr<std::string> CompileGpuExecutable(
     std::optional<Compiler::GpuTargetConfig> target_config,
     CompilationResult& result, int32_t num_partitions, int32_t num_replicas,
     absl::string_view target_platform_version, bool use_attached_device,
-    int32_t devices_per_host) {
+    std::optional<int32_t> devices_per_host) {
   ABSL_ASSIGN_OR_RETURN(std::string platform_name,
                         xla::PlatformUtil::CanonicalPlatformName("gpu"));
   platform_name = absl::AsciiStrToUpper(platform_name);
@@ -150,9 +156,10 @@ static absl::StatusOr<std::string> CompileGpuExecutable(
     std::optional<GpuTopology> topology;
     // Without an attached device the topology is the only source of the device
     // count, and it decides which collectives count as local to a host.
-    const auto [num_hosts_per_partition, num_devices_per_host] =
-        GetDevicelessGpuTopologySizes(num_partitions, num_replicas,
-                                      devices_per_host);
+    ABSL_ASSIGN_OR_RETURN(const DevicelessGpuTopologySizes sizes,
+                          GetDevicelessGpuTopologySizes(
+                              num_partitions, num_replicas, devices_per_host));
+    const auto [num_hosts_per_partition, num_devices_per_host] = sizes;
 
     // TODO(aliia): remove target_config from the arguments of xla_compile_lib
     // altogether and use the GetGpuTopologyForPlatform constructor by
@@ -268,7 +275,7 @@ absl::StatusOr<std::string> CompileExecutable(
     std::optional<Compiler::CpuTargetConfig> cpu_target_config,
     int32_t num_partitions, int32_t num_replicas, CompilationResult& result,
     absl::string_view target_platform_version, bool use_attached_device,
-    int32_t devices_per_host) {
+    std::optional<int32_t> devices_per_host) {
   if (backend == BackendType::kCpu) {
     if (num_replicas > 1) {
       hlo_module->mutable_config().set_replica_count(num_replicas);

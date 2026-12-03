@@ -13,28 +13,27 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
-#include "tsl/platform/path.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/parser/hlo_parser.h"
-#include "xla/service/hlo.pb.h"
 #include "xla/service/compiler.h"
+#include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/symbol_repository.h"
@@ -47,6 +46,7 @@ limitations under the License.
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/xla.pb.h"
+#include "tsl/platform/path.h"
 
 namespace xla {
 namespace {
@@ -160,28 +160,32 @@ TEST_F(XlaDevicelessCompileLibTest, CompilesWithModuleConfig) {
   EXPECT_EQ(root->opcode(), HloOpcode::kCopy);
 }
 
-void ExpectSizes(const DevicelessGpuTopologySizes& sizes,
+void ExpectSizes(const absl::StatusOr<DevicelessGpuTopologySizes>& sizes,
                  int32_t num_hosts_per_partition,
                  int32_t num_devices_per_host) {
-  EXPECT_EQ(sizes.num_hosts_per_partition, num_hosts_per_partition);
-  EXPECT_EQ(sizes.num_devices_per_host, num_devices_per_host);
+  ASSERT_THAT(sizes, absl_testing::IsOk());
+  EXPECT_EQ(sizes->num_hosts_per_partition, num_hosts_per_partition);
+  EXPECT_EQ(sizes->num_devices_per_host, num_devices_per_host);
 }
 
-TEST(DevicelessGpuTopologySizesTest, DefaultPutsAllDevicesOnOneHost) {
+TEST(DevicelessGpuTopologySizesTest, UnsetPutsAllDevicesOnOneHost) {
   ExpectSizes(GetDevicelessGpuTopologySizes(/*num_partitions=*/16,
                                             /*num_replicas=*/1,
-                                            /*devices_per_host=*/0),
+                                            /*devices_per_host=*/std::nullopt),
               /*num_hosts_per_partition=*/1, /*num_devices_per_host=*/16);
-  ExpectSizes(GetDevicelessGpuTopologySizes(2, 4, 0), 1, 8);
+  ExpectSizes(GetDevicelessGpuTopologySizes(2, 4, std::nullopt), 1, 8);
 }
 
 TEST(DevicelessGpuTopologySizesTest, NonPositiveCountsAreTreatedAsOne) {
-  ExpectSizes(GetDevicelessGpuTopologySizes(0, 0, 0), 1, 1);
-  ExpectSizes(GetDevicelessGpuTopologySizes(-1, 4, 0), 1, 4);
+  ExpectSizes(GetDevicelessGpuTopologySizes(0, 0, std::nullopt), 1, 1);
+  ExpectSizes(GetDevicelessGpuTopologySizes(-1, 4, std::nullopt), 1, 4);
 }
 
-TEST(DevicelessGpuTopologySizesTest, NegativeDevicesPerHostUsesDefault) {
-  ExpectSizes(GetDevicelessGpuTopologySizes(16, 1, -8), 1, 16);
+TEST(DevicelessGpuTopologySizesTest, NonPositiveDevicesPerHostIsAnError) {
+  EXPECT_THAT(GetDevicelessGpuTopologySizes(16, 1, 0),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(GetDevicelessGpuTopologySizes(16, 1, -8),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(DevicelessGpuTopologySizesTest, SpmdPartitionsUseGivenDevicesPerHost) {
@@ -212,7 +216,8 @@ constexpr absl::string_view kAllReduceAcross16Partitions = R"hlo(
         use_global_device_ids=true, to_apply=add
     })hlo";
 
-class DevicesPerHostCompileTest : public testing::TestWithParam<int32_t> {};
+class DevicesPerHostCompileTest
+    : public testing::TestWithParam<std::optional<int32_t>> {};
 
 TEST_P(DevicesPerHostCompileTest, CompilesMultiHostAllReduceWithoutDevice) {
   TF_ASSERT_OK_AND_ASSIGN(
@@ -241,8 +246,26 @@ TEST_P(DevicesPerHostCompileTest, CompilesMultiHostAllReduceWithoutDevice) {
   EXPECT_TRUE(has_all_reduce) << result.hlo_module().DebugString();
 }
 
+TEST(DevicesPerHostCompileErrorTest, RejectsNonPositiveDevicesPerHost) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnUnverifiedModule(kAllReduceAcross16Partitions));
+  TF_ASSERT_OK_AND_ASSIGN(gpu::GpuTargetConfig target_config,
+                          GetGpuTargetConfig());
+
+  CompilationResult result;
+  EXPECT_THAT(
+      CompileExecutable(std::move(module), BackendType::kGpu, target_config,
+                        /*cpu_target_config=*/std::nullopt,
+                        /*num_partitions=*/16, /*num_replicas=*/1, result,
+                        /*target_platform_version=*/"",
+                        /*use_attached_device=*/false,
+                        /*devices_per_host=*/0),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 INSTANTIATE_TEST_SUITE_P(DevicesPerHost, DevicesPerHostCompileTest,
-                         testing::Values(0, 4, 8, 16));
+                         testing::Values(std::nullopt, 4, 8, 16));
 
 TEST(XlaCompileMainDevicesPerHostTest, PassesFlagThroughToCompile) {
   std::string tmp_dir = tsl::testing::TmpDir();

@@ -48,7 +48,8 @@ absl::StatusOr<std::string> CompileExecutable(
     std::optional<Compiler::CpuTargetConfig> cpu_target_config,
     int32_t num_partitions, int32_t num_replicas, CompilationResult& result,
     absl::string_view target_platform_version = "",
-    bool use_attached_device = false, int32_t devices_per_host = 0);
+    bool use_attached_device = false,
+    std::optional<int32_t> devices_per_host = std::nullopt);
 
 // Host layout of the GPU topology used for deviceless AOT compilation.
 struct DevicelessGpuTopologySizes {
@@ -57,10 +58,13 @@ struct DevicelessGpuTopologySizes {
 };
 
 // Returns the host layout for a deviceless GPU compile. With
-// `devices_per_host` > 0, the layout is derived the way JIT compilation infers
-// it from the attached devices.
-DevicelessGpuTopologySizes GetDevicelessGpuTopologySizes(
-    int32_t num_partitions, int32_t num_replicas, int32_t devices_per_host);
+// `devices_per_host` set, the layout is derived the way JIT compilation infers
+// it from the attached devices; otherwise all partitions and replicas are
+// assumed to be on one host. Returns an error if `devices_per_host` is set but
+// not positive.
+absl::StatusOr<DevicelessGpuTopologySizes> GetDevicelessGpuTopologySizes(
+    int32_t num_partitions, int32_t num_replicas,
+    std::optional<int32_t> devices_per_host);
 
 // Merges the measured duration into compilation_result and writes
 // compilation_result to result_output_file in the wire format.
@@ -99,9 +103,9 @@ struct XlaCompileOptions {
     std::string autotune_results_path;
     std::string target_platform_version;
     // Number of GPUs on each host, for deviceless AOT compilation. Decides
-    // which collectives count as local to a host. 0 assumes all partitions and
-    // replicas are on one host.
-    int32_t num_devices_per_host = 0;
+    // which collectives count as local to a host. Unset assumes all partitions
+    // and replicas are on one host.
+    std::optional<int32_t> num_devices_per_host;
   };
 
   // CPU-specific options.
