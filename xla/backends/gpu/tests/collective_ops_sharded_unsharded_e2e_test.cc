@@ -13,8 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <gmock/gmock.h>
-
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -22,6 +20,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -33,7 +32,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "absl/types/span.h"
-#include "tsl/platform/regexp.h"
 #include "xla/backends/gpu/tests/collective_ops_e2e_test_base.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -52,6 +50,7 @@ limitations under the License.
 #include "xla/tsl/platform/test.h"
 #include "xla/types.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/regexp.h"
 
 namespace xla {
 namespace {
@@ -295,9 +294,9 @@ class DotReduceScatterRewriterExecutionTest : public CollectiveOpsE2ETestBase {
 };
 
 // Runs the gradient with and without
-// `xla_gpu_experimental_dot_reduce_scatter_rewrite` and expects identical shards.
-// The operand layouts cover a batch or contracting dimension that is not
-// leading, a free dimension before the contracting dimensions, and several
+// `xla_gpu_experimental_dot_reduce_scatter_rewrite` and expects identical
+// shards. The operand layouts cover a batch or contracting dimension that is
+// not leading, a free dimension before the contracting dimensions, and several
 // contracting dimensions whose order differs between the operands.
 TEST_F(DotReduceScatterRewriterExecutionTest, MatchesReduceScatter) {
   if (device_count() < 2) {
@@ -345,6 +344,9 @@ ENTRY main {
 
   HloModuleConfig baseline_config =
       GetModuleConfigForTest(/*replica_count=*/1, /*num_partitions=*/2);
+  // Keep the baseline independent of XLA_FLAGS, which may enable the rewrite.
+  baseline_config.mutable_debug_options()
+      .set_xla_gpu_experimental_dot_reduce_scatter_rewrite(false);
   HloModuleConfig rewritten_config = baseline_config;
   rewritten_config.mutable_debug_options()
       .set_xla_gpu_experimental_dot_reduce_scatter_rewrite(true);
