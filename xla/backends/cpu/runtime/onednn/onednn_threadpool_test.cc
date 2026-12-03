@@ -60,7 +60,7 @@ TEST(OneDnnThreadPoolTest, Binary) {
 #ifdef ENABLE_ONEDNN_ASYNC
   OneDnnThreadPool threadpool(threads.AsEigenThreadPool(), /*is_async=*/true);
 #else
-  OneDnnThreadPool threadpool(threads.AsEigenThreadPool());
+  OneDnnThreadPool threadpool(threads.AsEigenThreadPool(), /*is_async=*/false);
 #endif  // ENABLE_ONEDNN_ASYNC
 
   int64_t d0 = 100;
@@ -157,6 +157,10 @@ TEST(OneDnnThreadPoolTest, FallbackThreadPool) {
   dnnl::graph::tensor dst(dst_tensor, engine, dst_data.data());
 
   compiled_partitions[0].execute(stream, {src}, {dst});
+
+  // The thread pool is async by default, so wait for the scheduled work to
+  // complete before checking the results.
+  tsl::BlockUntilReady(threadpool.done_event());
 
   for (int i = 0; i < num_elements; ++i) {
     EXPECT_NEAR(dst_data[i], std::exp(1.0f), 1e-5);

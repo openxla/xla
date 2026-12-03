@@ -67,8 +67,7 @@ struct OneDnnFusionThunk::OneDnnRuntime {
 OneDnnFusionThunk::OneDnnRuntime::OneDnnRuntime(
     OneDnnFusion fusion, Eigen::ThreadPoolInterface* thread_pool)
     : fusion(std::move(fusion)),
-      threadpool(
-          std::make_unique<OneDnnThreadPool>(thread_pool, /*is_async=*/true)),
+      threadpool(std::make_unique<OneDnnThreadPool>(thread_pool)),
       engine(dnnl::engine::kind::cpu, 0),
       stream(dnnl::threadpool_interop::make_stream(engine, threadpool.get())) {}
 
