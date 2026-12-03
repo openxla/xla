@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/gpu_transfer_manager.h"
+#include "xla/backends/gpu/runtime/transfer_manager/gpu_transfer_manager.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -38,11 +38,11 @@ limitations under the License.
 #include "tsl/platform/logging.h"
 #include "tsl/platform/numbers.h"
 #include "tsl/platform/statusor.h"
+#include "xla/backends/gpu/runtime/transfer_manager/infeed_manager.h"
+#include "xla/backends/gpu/runtime/transfer_manager/outfeed_manager.h"
 #include "xla/literal.h"
 #include "xla/service/compiler.h"
 #include "xla/service/generic_transfer_manager.h"
-#include "xla/service/gpu/infeed_manager.h"
-#include "xla/service/gpu/outfeed_manager.h"
 #include "xla/service/gpu/target_constants.h"
 #include "xla/service/shaped_buffer.h"
 #include "xla/service/transfer_manager.h"
