@@ -19,6 +19,7 @@ limitations under the License.
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <numeric>
 #include <optional>
 #include <ostream>
@@ -109,7 +110,21 @@ class SymbolicExprSimplifier {
   // Returns true if simplification was performed.
   bool SimplifyConstraintRanges(IndexingMap& map);
 
+  // Invalidates domain-dependent caches after constraint or bound updates.
+  void ClearCaches() {
+    range_evaluator_->ClearCache();
+    simplify_once_cache_.clear();
+    simplify_cache_.clear();
+  }
+
  private:
+  struct DivisorSplit {
+    SymbolicExpr scaled_head;
+    int64_t factor = 1;
+    SymbolicExpr tail;
+    Interval tail_range;
+  };
+
   std::optional<int64_t> GetConstantRhs(SymbolicExpr expr,
                                         SymbolicExprType type);
   std::pair<SymbolicExpr, int64_t> ExtractMultiplier(SymbolicExpr expr) {
@@ -118,6 +133,12 @@ class SymbolicExprSimplifier {
     }
     return {expr, 1};
   }
+
+  // Finds the largest factor `h > 1` dividing `divisor` such that all summands
+  // of `sum` not divisible by `h` (`tail`) lie in `[0, h - 1]`, allowing the
+  // entire non-divisible suffix to be peeled in a single step.
+  std::optional<DivisorSplit> SplitSumForDivisor(SymbolicExpr sum,
+                                                 int64_t divisor);
 
   // Simplifier for mod.
   // - Rewrites (a * 100 + ...) % 100 to (...) % 100
@@ -165,7 +186,91 @@ class SymbolicExprSimplifier {
   IndexingMap::SimplifyPointDimensions simplify_point_dimensions_;
   // Auxiliary constraints generated while simplifying a constraint in place.
   SmallVector<std::pair<SymbolicExpr, Interval>, 2> pending_constraints_;
+  llvm::DenseMap<SymbolicExpr, SymbolicExpr> canonicalize_cache_;
+  llvm::DenseMap<SymbolicExpr, SymbolicExpr> simplify_once_cache_;
+  llvm::DenseMap<SymbolicExpr, SymbolicExpr> simplify_cache_;
 };
+
+std::optional<SymbolicExprSimplifier::DivisorSplit>
+SymbolicExprSimplifier::SplitSumForDivisor(SymbolicExpr sum, int64_t divisor) {
+  if (divisor <= 1 || sum.GetType() != SymbolicExprType::kAdd) {
+    return std::nullopt;
+  }
+
+  struct SummandInfo {
+    SymbolicExpr expr;
+    SymbolicExpr base;
+    int64_t mult;
+    Interval range;
+  };
+  SmallVector<SummandInfo, 16> summands;
+  SmallVector<int64_t, 16> candidate_factors;
+  int64_t all_mult_gcd = 0;
+
+  VisitSummands(sum, [&](SymbolicExpr expr) {
+    auto [base, mult] = ExtractMultiplier(expr);
+    if (mult == 0) {
+      return;
+    }
+    Interval range = range_evaluator_->ComputeExpressionRange(expr);
+    summands.push_back({expr, base, mult, range});
+    uint64_t abs_mult =
+        mult < 0 ? -static_cast<uint64_t>(mult) : static_cast<uint64_t>(mult);
+    if (abs_mult > 1) {
+      int64_t g = static_cast<int64_t>(
+          std::gcd(abs_mult, static_cast<uint64_t>(divisor)));
+      if (g > 1) {
+        candidate_factors.push_back(g);
+      }
+      all_mult_gcd = static_cast<int64_t>(
+          std::gcd(static_cast<uint64_t>(all_mult_gcd),
+                   std::gcd(abs_mult, static_cast<uint64_t>(divisor))));
+    }
+  });
+  if (all_mult_gcd > 1) {
+    candidate_factors.push_back(all_mult_gcd);
+  }
+  if (candidate_factors.empty()) {
+    return std::nullopt;
+  }
+
+  // Test candidate factors from largest to smallest so a nested-stride sum
+  // peels all trailing non-divisible axes on the first check.
+  llvm::sort(candidate_factors, std::greater<int64_t>());
+  candidate_factors.erase(llvm::unique(candidate_factors),
+                          candidate_factors.end());
+
+  for (int64_t h : candidate_factors) {
+    Interval tail_range{0, 0};
+    bool has_head = false;
+    bool valid = true;
+    for (const SummandInfo& s : summands) {
+      if (s.mult % h == 0) {
+        has_head = true;
+      } else {
+        tail_range = tail_range + s.range;
+        if (tail_range.lower < 0 || tail_range.upper >= h) {
+          valid = false;
+          break;
+        }
+      }
+    }
+    if (!valid || !has_head) {
+      continue;
+    }
+    SymbolicExpr scaled_head = zero_;
+    SymbolicExpr tail = zero_;
+    for (const SummandInfo& s : summands) {
+      if (s.mult % h == 0) {
+        scaled_head = scaled_head + s.base * (s.mult / h);
+      } else {
+        tail = tail + s.expr;
+      }
+    }
+    return DivisorSplit{scaled_head, h, tail, tail_range};
+  }
+  return std::nullopt;
+}
 
 SymbolicExpr SymbolicExprSimplifier::RewriteMod(SymbolicExpr mod) {
   auto rhs = range_evaluator_->ComputeExpressionRange(mod.GetRHS());
@@ -220,31 +325,16 @@ SymbolicExpr SymbolicExprSimplifier::RewriteMod(SymbolicExpr mod) {
     new_lhs = new_lhs + rem;
   }
 
-  // Split the sum into `multiplied * multiplier_gcd + not_multiplied`.
-  auto [multiplied, multiplier_gcd, not_multiplied] = SplitSumByGcd(new_lhs);
-  if (multiplier_gcd != 1 && m % multiplier_gcd == 0) {
-    auto not_multiplied_range =
-        range_evaluator_->ComputeExpressionRange(not_multiplied);
-    if (not_multiplied_range == Interval{0, 0}) {
-      // If b is zero, we can extract the gcd of `multiplier_gcd` and the
-      // modulus from the mod.
-      int64_t multiplier_mod_gcd = std::gcd(multiplier_gcd, m);
-      if (multiplier_mod_gcd == multiplier_gcd) {
-        // Special case of the next branch where the multiplications are all
-        // * 1.
-        new_lhs = multiplied;
-      } else if (multiplier_mod_gcd > 1) {
-        new_lhs = MapSummands(multiplied, [&, multiplier_gcd = multiplier_gcd](
-                                              SymbolicExpr expr) {
-          return expr * (multiplier_gcd / multiplier_mod_gcd);
-        });
+  // Peel the largest factor `h | m` whose non-divisible tail lies in [0, h-1]:
+  // `(scaled_head * h + tail) % m == ((scaled_head % (m / h)) * h) + tail`.
+  if (m > 1) {
+    if (auto split = SplitSumForDivisor(new_lhs, m)) {
+      SymbolicExpr head_mod =
+          (split->scaled_head % (m / split->factor)) * split->factor;
+      if (split->tail_range == Interval{0, 0}) {
+        return head_mod;
       }
-      return (new_lhs % (m / multiplier_mod_gcd)) * multiplier_mod_gcd;
-    }
-    if (Interval{0, multiplier_gcd - 1}.Contains(not_multiplied_range)) {
-      // Remove everything that doesn't have a multiplier.
-      new_lhs = multiplied * multiplier_gcd;
-      return new_lhs % mod.GetRHS() + not_multiplied;
+      return head_mod + split->tail;
     }
   }
 
@@ -299,27 +389,30 @@ SymbolicExpr SymbolicExprSimplifier::SimplifySumDiv(SymbolicExpr dividend,
     return expr;
   });
 
-  // Split `new_dividend` into `multiplied * multiplier_gcd + not_multiplied`.
-  auto [multiplied, multiplier_gcd, not_multiplied] =
-      SplitSumByGcd(new_dividend);
-  int64_t multiplier_divisor_gcd = std::gcd(divisor, multiplier_gcd);
-
-  // Consider an expression like: `(x * 6 + y) / 9`. if the range of `y` is at
-  // most `[0; 3)`, we can rewrite it to `(x * 2) / 3`, since `y` can't affect
-  // the result.
-  auto no_multiplier_range =
-      range_evaluator_->ComputeExpressionRange(not_multiplied);
-  if (multiplier_divisor_gcd != 1 &&
-      Interval{0, multiplier_divisor_gcd - 1}.Contains(no_multiplier_range)) {
-    new_dividend = multiplied * (multiplier_gcd / multiplier_divisor_gcd);
-    divisor /= multiplier_divisor_gcd;
-  } else if (no_multiplier_range.IsPoint() && no_multiplier_range.lower != 0) {
-    multiplier_divisor_gcd =
-        std::gcd(no_multiplier_range.lower, multiplier_divisor_gcd);
+  // Consider `(x * 6 + y) / 9`: if `y` lies in `[0, 3)`, rewrite directly to
+  // `(x * 2) / 3`. Picking the largest valid factor `h | divisor` peels an
+  // entire non-divisible stride suffix in one step instead of one axis per
+  // outer `Simplify` round.
+  if (auto split = SplitSumForDivisor(new_dividend, divisor)) {
+    new_dividend = split->scaled_head;
+    divisor /= split->factor;
+  } else {
+    auto [multiplied, multiplier_gcd, not_multiplied] =
+        SplitSumByGcd(new_dividend);
+    int64_t multiplier_divisor_gcd = std::gcd(divisor, multiplier_gcd);
     if (multiplier_divisor_gcd != 1) {
-      new_dividend = multiplied * (multiplier_gcd / multiplier_divisor_gcd) +
-                     (no_multiplier_range.lower / multiplier_divisor_gcd);
-      divisor /= multiplier_divisor_gcd;
+      Interval no_multiplier_range =
+          range_evaluator_->ComputeExpressionRange(not_multiplied);
+      if (no_multiplier_range.IsPoint() && no_multiplier_range.lower != 0) {
+        multiplier_divisor_gcd =
+            std::gcd(no_multiplier_range.lower, multiplier_divisor_gcd);
+        if (multiplier_divisor_gcd != 1) {
+          new_dividend =
+              multiplied * (multiplier_gcd / multiplier_divisor_gcd) +
+              (no_multiplier_range.lower / multiplier_divisor_gcd);
+          divisor /= multiplier_divisor_gcd;
+        }
+      }
     }
   }
 
@@ -443,49 +536,87 @@ SymbolicExpr SymbolicExprSimplifier::RewriteSum(SymbolicExpr sum) {
     }
   });
 
-  if (mods.size() * divs.size() >= 100) {
-    std::string s;
-    llvm::raw_string_ostream ss(s);
-    ss << sum;
-    LOG(WARNING) << "Unexpectedly large number of mods and divs in " << s
-                 << ". Please open an issue on GitHub at "
-                 << "https://github.com/openxla/xla.";
-  }
-
   if (!divs.empty()) {
-    for (int mod_i = 0; mod_i < mods.size(); ++mod_i) {
-      auto [mod, mod_mul] = mods[mod_i];
+    // Index divs by expression and collapse `(x % c) * d + (x // c) * (c * d)`
+    // to `x * d` via a worklist so multi-level mixed-radix sums telescope in a
+    // single linear pass.
+    llvm::DenseMap<SymbolicExpr, SmallVector<int, 1>> div_indices;
+    llvm::DenseMap<SymbolicExpr, SmallVector<int, 1>> waiting_mods;
+    SmallVector<SymbolicExpr, 16> mod_target_div;
+    SmallVector<int64_t, 16> mod_const;
+    SmallVector<int, 16> worklist;
+
+    for (int div_i = 0; div_i < static_cast<int>(divs.size()); ++div_i) {
+      div_indices[divs[div_i].first].push_back(div_i);
+    }
+    auto register_mod = [&](int mod_i) {
+      SymbolicExpr mod = mods[mod_i].first;
       auto mod_c = GetConstantRhs(mod, SymbolicExprType::kMod);
-      if (!mod_c) {
+      if (!mod_c || *mod_c <= 0) {
+        mod_target_div.push_back(SymbolicExpr());
+        mod_const.push_back(0);
+        return;
+      }
+      // Simplify `GetLhs(mod) // mod_c` so nested forms like
+      // `((x // c0) % c1) * d + (x // (c0 * c1)) * (c1 * d)` match even when
+      // `x` carries a multiplier simplified into `x // (c0 * c1)`.
+      SymbolicExpr target = Simplify(GetLhs(mod).floorDiv(*mod_c));
+      mod_target_div.push_back(target);
+      mod_const.push_back(*mod_c);
+      waiting_mods[target].push_back(mod_i);
+      if (div_indices.contains(target)) {
+        worklist.push_back(mod_i);
+      }
+    };
+    int initial_mods = static_cast<int>(mods.size());
+    mod_target_div.reserve(initial_mods);
+    mod_const.reserve(initial_mods);
+    for (int mod_i = 0; mod_i < initial_mods; ++mod_i) {
+      register_mod(mod_i);
+    }
+
+    for (size_t head = 0; head < worklist.size(); ++head) {
+      int mod_i = worklist[head];
+      auto [mod, mod_mul] = mods[mod_i];
+      if (!mod || mod_mul == 0) {
         continue;
       }
-
-      // In many cases, we could just compare the LHSes of the mod and the
-      // div, but if x is a floorDiv itself, we need to check a bit more
-      // carefully:
-      //    ((x // c0) % c1) * d + (x // (c0 * c1)) * (c1 * d)
-      // `x // (c0 * c1)` will be simplified, so we may not even have
-      // `c0 * c1` in the expression, if `x` contains a multiplier.
-      SymbolicExpr simplified_div = Simplify(GetLhs(mod).floorDiv(*mod_c));
-      for (int div_i = 0; div_i < divs.size(); ++div_i) {
+      SymbolicExpr target = mod_target_div[mod_i];
+      int64_t mc = mod_const[mod_i];
+      auto dit = div_indices.find(target);
+      if (dit == div_indices.end()) {
+        continue;
+      }
+      for (int div_i : dit->second) {
         auto [div, div_mul] = divs[div_i];
-        if (simplified_div != div) {
+        if (!div || (div_mul % mod_mul) != 0 || (div_mul / mod_mul) != mc) {
           continue;
         }
-        if ((div_mul % mod_mul) || (div_mul / mod_mul) != mod_c) {
-          continue;
-        }
-
-        summands[GetLhs(mod)] += mod_mul;
+        SymbolicExpr collapsed = GetLhs(mod);
         divs[div_i].first = nullptr;
         mods[mod_i].first = nullptr;
+        if (collapsed.GetType() == SymbolicExprType::kFloorDiv) {
+          int new_div_i = static_cast<int>(divs.size());
+          divs.push_back({collapsed, mod_mul});
+          div_indices[collapsed].push_back(new_div_i);
+          if (auto wit = waiting_mods.find(collapsed);
+              wit != waiting_mods.end()) {
+            worklist.append(wit->second.begin(), wit->second.end());
+          }
+        } else if (collapsed.GetType() == SymbolicExprType::kMod) {
+          int new_mod_i = static_cast<int>(mods.size());
+          mods.push_back({collapsed, mod_mul});
+          register_mod(new_mod_i);
+        } else {
+          summands[collapsed] += mod_mul;
+        }
         break;
       }
     }
 
     // (x - (x floordiv div_c) * div_c) * b = (x mod a) * b.
     // We do this even if there is no x in the sum.
-    for (int div_i = 0; div_i < divs.size(); ++div_i) {
+    for (int div_i = 0; div_i < static_cast<int>(divs.size()); ++div_i) {
       auto [div, div_mul] = divs[div_i];
       if (!div || div_mul > 0) {
         continue;
@@ -532,67 +663,97 @@ SymbolicExpr SymbolicExprSimplifier::SimplifyOnce(SymbolicExpr expr) {
   if (expr.GetType() == SymbolicExprType::kConstant) {
     return expr;
   }
+  if (auto it = simplify_once_cache_.find(expr);
+      it != simplify_once_cache_.end()) {
+    return it->second;
+  }
 
+  SymbolicExpr result = expr;
   if (simplify_point_dimensions_ ==
       IndexingMap::SimplifyPointDimensions::kReplace) {
-    auto bounds = range_evaluator_->ComputeExpressionRange(expr);
+    Interval bounds = range_evaluator_->ComputeExpressionRange(expr);
     if (bounds.IsPoint()) {
-      return CreateSymbolicConstant(bounds.lower,
-                                    range_evaluator_->GetMLIRContext());
+      result = CreateSymbolicConstant(bounds.lower,
+                                      range_evaluator_->GetMLIRContext());
+      simplify_once_cache_[expr] = result;
+      return result;
     }
   }
 
   switch (expr.GetType()) {
     case SymbolicExprType::kMin: {
+      if (expr.GetLHS() == expr.GetRHS()) {
+        result = expr.GetLHS();
+        break;
+      }
       auto lhs_range = range_evaluator_->ComputeExpressionRange(expr.GetLHS());
       auto rhs_range = range_evaluator_->ComputeExpressionRange(expr.GetRHS());
-      if (expr.GetLHS() == expr.GetRHS()) {
-        return expr.GetLHS();
-      }
       if (lhs_range.upper <= rhs_range.lower) {
-        return expr.GetLHS();
+        result = expr.GetLHS();
+      } else if (rhs_range.upper <= lhs_range.lower) {
+        result = expr.GetRHS();
       }
-      if (rhs_range.upper <= lhs_range.lower) {
-        return expr.GetRHS();
-      }
-      return expr;
+      break;
     }
     case SymbolicExprType::kMax: {
+      if (expr.GetLHS() == expr.GetRHS()) {
+        result = expr.GetLHS();
+        break;
+      }
       auto lhs_range = range_evaluator_->ComputeExpressionRange(expr.GetLHS());
       auto rhs_range = range_evaluator_->ComputeExpressionRange(expr.GetRHS());
       if (lhs_range.lower >= rhs_range.upper) {
-        return expr.GetLHS();
+        result = expr.GetLHS();
+      } else if (rhs_range.lower >= lhs_range.upper) {
+        result = expr.GetRHS();
       }
-      if (rhs_range.lower >= lhs_range.upper) {
-        return expr.GetRHS();
-      }
-      if (expr.GetLHS() == expr.GetRHS()) {
-        return expr.GetLHS();
-      }
-      return expr;
+      break;
     }
     case SymbolicExprType::kMul:
-      return RewriteMul(expr);
+      result = RewriteMul(expr);
+      break;
     case SymbolicExprType::kAdd:
-      return RewriteSum(expr);
+      result = RewriteSum(expr);
+      break;
     case SymbolicExprType::kMod:
-      return RewriteMod(expr);
+      result = RewriteMod(expr);
+      break;
     case SymbolicExprType::kFloorDiv:
-      return RewriteFloorDiv(expr);
+      result = RewriteFloorDiv(expr);
+      break;
     default:
-      return expr;
+      break;
   }
+  simplify_once_cache_[expr] = result;
+  return result;
 }
 
 SymbolicExpr SymbolicExprSimplifier::Simplify(SymbolicExpr expr) {
-  while (true) {
-    auto canonical = expr.Canonicalize();
-    auto simplified = SimplifyOnce(canonical);
-    if (simplified == canonical) {
-      return canonical;
-    }
-    expr = simplified;
+  if (auto it = simplify_cache_.find(expr); it != simplify_cache_.end()) {
+    return it->second;
   }
+  SmallVector<SymbolicExpr, 4> visited;
+  SymbolicExpr cur = expr;
+  while (true) {
+    SymbolicExpr canonical = cur.Canonicalize(canonicalize_cache_);
+    if (auto it = simplify_cache_.find(canonical);
+        it != simplify_cache_.end()) {
+      cur = it->second;
+      break;
+    }
+    visited.push_back(canonical);
+    SymbolicExpr simplified = SimplifyOnce(canonical);
+    if (simplified == canonical) {
+      cur = canonical;
+      break;
+    }
+    cur = simplified;
+  }
+  simplify_cache_[expr] = cur;
+  for (SymbolicExpr step : visited) {
+    simplify_cache_[step] = cur;
+  }
+  return cur;
 }
 
 SymbolicMap SymbolicExprSimplifier::Simplify(SymbolicMap symbolic_map) {
@@ -1047,6 +1208,15 @@ void IndexingMap::EraseConstraint(SymbolicExpr expr) {
   constraints_.erase(expr);
 }
 
+void IndexingMap::EraseConstraints(
+    const llvm::DenseSet<SymbolicExpr>& to_remove) {
+  if (to_remove.empty()) {
+    return;
+  }
+  constraints_.remove_if(
+      [&](const auto& entry) { return to_remove.contains(entry.first); });
+}
+
 bool IndexingMap::ConstraintsSatisfied(
     ArrayRef<SymbolicExpr> dim_const_exprs,
     ArrayRef<SymbolicExpr> symbol_const_exprs) const {
@@ -1078,16 +1248,10 @@ SmallVector<int64_t, 4> IndexingMap::Evaluate(
 }
 
 bool IndexingMap::IsSymbolConstrained(int64_t symbol_id) const {
-  int64_t num_dims = GetDimVarsCount();
+  int64_t var_id = GetDimVarsCount() + symbol_id;
+  llvm::DenseSet<SymbolicExpr> visited;
   for (const auto& [expr, _] : constraints_) {
-    bool result = false;
-    expr.Walk([&](SymbolicExpr leaf) {
-      if (IsSymbol(leaf, num_dims) &&
-          (GetSymbolIndex(leaf, num_dims) == symbol_id)) {
-        result = true;
-      }
-    });
-    if (result) {
+    if (expr.IsFunctionOfVariable(var_id, visited)) {
       return true;
     }
   }
@@ -1126,6 +1290,9 @@ Interval RangeEvaluator::ComputeExpressionRange(SymbolicExpr expr) {
     }
     default:
       break;
+  }
+  if (auto it = cache_.find(expr); it != cache_.end()) {
+    return it->second;
   }
   CHECK(expr.IsBinaryOp());
   auto lhs = ComputeExpressionRange(expr.GetLHS());
@@ -1171,12 +1338,13 @@ Interval RangeEvaluator::ComputeExpressionRange(SymbolicExpr expr) {
   }
 
   if (use_constraints_) {
-    auto constraints_map = indexing_map_.GetSymbolicConstraints();
+    const auto& constraints_map = indexing_map_.GetSymbolicConstraints();
     auto constraint = constraints_map.find(expr);
     if (constraint != constraints_map.end()) {
-      return result.Intersect(constraint->second);
+      result = result.Intersect(constraint->second);
     }
   }
+  cache_[expr] = result;
   return result;
 }
 
@@ -1289,7 +1457,7 @@ bool IndexingMap::Simplify(SimplifyPointDimensions simplify_point_dimensions) {
 
 bool SymbolicExprSimplifier::SimplifyConstraintExprs(IndexingMap& map) {
   // Simplify symbolic expression in the constraints_.
-  std::vector<SymbolicExpr> to_remove;
+  llvm::DenseSet<SymbolicExpr> to_remove;
   std::vector<std::pair<SymbolicExpr, Interval>> to_add;
   for (const auto& [expr, range] : map.GetSymbolicConstraints()) {
     SymbolicExpr simplified = Simplify(expr);
@@ -1299,48 +1467,59 @@ bool SymbolicExprSimplifier::SimplifyConstraintExprs(IndexingMap& map) {
         range_evaluator_->ComputeExpressionRange(simplified);
     if (!evaluated_range.Intersect(range).IsFeasible()) {
       map.ResetToKnownEmpty();
+      ClearCaches();
       return true;
     }
     if (evaluated_range.upper <= range.upper &&
         evaluated_range.lower >= range.lower) {
-      to_remove.push_back(expr);
+      to_remove.insert(expr);
       continue;
     }
     if (simplified == expr) {
       continue;
     }
     to_add.push_back({simplified, range});
-    to_remove.push_back(expr);
+    to_remove.insert(expr);
   }
-  for (const auto& expr : to_remove) {
-    map.EraseConstraint(expr);
-  }
+  map.EraseConstraints(to_remove);
+  bool bounds_may_have_changed = false;
   for (const auto& [expr, range] : to_add) {
+    if (expr.GetType() == SymbolicExprType::kVariable) {
+      bounds_may_have_changed = true;
+    }
     map.AddConstraint(expr, range);
+  }
+  if (bounds_may_have_changed || map.IsKnownEmpty()) {
+    ClearCaches();
   }
   return !to_add.empty();
 }
 
 bool SymbolicExprSimplifier::SimplifyConstraintRanges(IndexingMap& map) {
-  std::vector<SymbolicExpr> to_remove;
+  llvm::DenseSet<SymbolicExpr> to_remove;
   std::vector<std::pair<SymbolicExpr, Interval>> to_add;
   for (const auto& [expr, range] : map.GetSymbolicConstraints()) {
     SymbolicExpr simplified_expr = expr;
     Interval simplified_range = range;
     if (SimplifyConstraintRange(&simplified_expr, &simplified_range)) {
       to_add.push_back({simplified_expr, simplified_range});
-      to_remove.push_back(expr);
+      to_remove.insert(expr);
     }
   }
   for (const auto& [expr, range] : pending_constraints_) {
     to_add.push_back({expr, range});
   }
   pending_constraints_.clear();
-  for (const auto& expr : to_remove) {
-    map.EraseConstraint(expr);
-  }
+  map.EraseConstraints(to_remove);
+  bool bounds_may_have_changed = false;
   for (const auto& [expr, range] : to_add) {
+    if (expr.GetType() == SymbolicExprType::kVariable) {
+      bounds_may_have_changed = true;
+    }
     map.AddConstraint(expr, range);
+  }
+  if (bounds_may_have_changed || map.IsKnownEmpty()) {
+    ClearCaches();
   }
   return !to_add.empty();
 }
@@ -1468,36 +1647,26 @@ SmallBitVector ConcatenateBitVectors(const SmallBitVector& lhs,
   return concat;
 }
 
-void GetUsedParametersImpl(const SymbolicExpr& expr,
-                           SmallVector<int64_t>& dimension_ids,
-                           SmallVector<int64_t>& symbol_ids, int64_t num_dims) {
-  if (IsDimension(expr, num_dims)) {
-    dimension_ids.push_back(GetDimensionIndex(expr, num_dims));
-    return;
-  }
-  if (IsSymbol(expr, num_dims)) {
-    symbol_ids.push_back(GetSymbolIndex(expr, num_dims));
-    return;
-  }
-  if (expr.IsBinaryOp()) {
-    GetUsedParametersImpl(expr.GetLHS(), dimension_ids, symbol_ids, num_dims);
-    GetUsedParametersImpl(expr.GetRHS(), dimension_ids, symbol_ids, num_dims);
-  }
-}
-
 }  // namespace
 
 UsedParameters GetUsedParameters(absl::Span<const SymbolicExpr> exprs,
                                  int64_t num_dims) {
-  SmallVector<int64_t> dimension_ids, symbol_ids;
-  for (const auto& expr : exprs) {
-    GetUsedParametersImpl(expr, dimension_ids, symbol_ids, num_dims);
+  llvm::DenseSet<VariableID> used_vars;
+  llvm::DenseSet<SymbolicExpr> visited;
+  for (const SymbolicExpr& expr : exprs) {
+    expr.GetUsedVariables(used_vars, visited);
+  }
+  SmallVector<int64_t> dimension_ids;
+  SmallVector<int64_t> symbol_ids;
+  for (VariableID var_id : used_vars) {
+    if (var_id < num_dims) {
+      dimension_ids.push_back(var_id);
+    } else {
+      symbol_ids.push_back(var_id - num_dims);
+    }
   }
   llvm::sort(dimension_ids);
-  dimension_ids.erase(llvm::unique(dimension_ids), dimension_ids.end());
-
   llvm::sort(symbol_ids);
-  symbol_ids.erase(llvm::unique(symbol_ids), symbol_ids.end());
   return {std::move(dimension_ids), std::move(symbol_ids)};
 }
 
@@ -1557,21 +1726,21 @@ bool IndexingMap::CompressVars(const llvm::SmallBitVector& unused_dims,
     rt_vars_ = std::move(compressed_rt_vars);
   }
 
-  // Remove constraints.
-  std::vector<SymbolicExpr> to_remove;
+  // Update constraints in linear time.
+  llvm::DenseSet<SymbolicExpr> to_remove;
   std::vector<std::pair<SymbolicExpr, Interval>> to_add;
+  llvm::DenseMap<SymbolicExpr, SymbolicExpr> replace_cache;
   for (const auto& [expr, range] : constraints_) {
     SymbolicExpr updated_expr = expr.ReplaceDimsAndSymbols(
-        dim_replacements, symbol_replacements, num_dims_before, num_dims_after);
+        dim_replacements, symbol_replacements, num_dims_before, num_dims_after,
+        replace_cache);
     if (updated_expr == expr) {
       continue;
     }
     to_add.push_back({updated_expr, range});
-    to_remove.push_back(expr);
+    to_remove.insert(expr);
   }
-  for (const auto& expr : to_remove) {
-    constraints_.erase(expr);
-  }
+  EraseConstraints(to_remove);
   for (const auto& [expr, range] : to_add) {
     AddConstraint(expr, range);
   }
@@ -1584,8 +1753,11 @@ SmallBitVector IndexingMap::RemoveUnusedSymbols() {
   }
   UnusedVariables unused_vars = DetectUnusedVariables(
       *this, /*removing_dims=*/false, /*removing_symbols=*/true);
-  for (SymbolicExpr expr : unused_vars.constraints_with_unused_vars_only) {
-    constraints_.erase(expr);
+  if (!unused_vars.constraints_with_unused_vars_only.empty()) {
+    llvm::DenseSet<SymbolicExpr> to_remove(
+        unused_vars.constraints_with_unused_vars_only.begin(),
+        unused_vars.constraints_with_unused_vars_only.end());
+    EraseConstraints(to_remove);
   }
   if (!CompressVars(/*unused_dims=*/{}, unused_vars.unused_symbols)) {
     return {};
@@ -1631,8 +1803,11 @@ SmallBitVector IndexingMap::RemoveUnusedVars() {
 
   UnusedVariables unused_vars = DetectUnusedVariables(
       *this, /*removing_dims=*/true, /*removing_symbols=*/true);
-  for (SymbolicExpr expr : unused_vars.constraints_with_unused_vars_only) {
-    constraints_.erase(expr);
+  if (!unused_vars.constraints_with_unused_vars_only.empty()) {
+    llvm::DenseSet<SymbolicExpr> to_remove(
+        unused_vars.constraints_with_unused_vars_only.begin(),
+        unused_vars.constraints_with_unused_vars_only.end());
+    EraseConstraints(to_remove);
   }
   if (!CompressVars(unused_vars.unused_dims, unused_vars.unused_symbols)) {
     return {};
@@ -1687,9 +1862,8 @@ bool IndexingMap::MergeModConstraints() {
       }
       // Replace multiple constraints with a merged one.
       if (ops.size() > 1) {
-        for (const auto& op : ops) {
-          constraints_.erase(op);
-        }
+        llvm::DenseSet<SymbolicExpr> to_remove(ops.begin(), ops.end());
+        EraseConstraints(to_remove);
         constraints_[lhs % div] = Interval{res, res};
         did_simplify = true;
       }
@@ -1711,6 +1885,7 @@ bool IndexingMap::MergeModConstraints() {
         }
         *interval_to_update = Interval{lo, hi};
         if (*interval_to_update != old) {
+          range_evaluator.ClearCache();
           did_simplify = true;
         }
       }
@@ -1762,50 +1937,47 @@ IndexingMap ComposeIndexingMaps(const IndexingMap& first,
                                     std::move(combined_range_vars),
                                     std::move(combined_rt_vars));
 
-  // Add constraints that are already present in the producer_map. We have to
-  // compute consumer_map(producer_constraints). To keep all symbols and
-  // dimension IDs the same as in the `composed_indexing_map.symbolic_map`, we
-  // create an SymbolicMap
-  // (dims of producer_symbolic_map)[symbols_of_producer_symbolic_map] =
-  //   (constraint_1, ..., constraint_N) and then compose.
-  llvm::SmallVector<SymbolicExpr> constraints;
-  llvm::SmallVector<Interval> constraints_ranges;
-  for (const auto& [expr, range] : second.GetSymbolicConstraints()) {
-    constraints.push_back(expr);
-    constraints_ranges.push_back(range);
-  }
-  auto constraints_map =
-      SymbolicMap::Get(mlir_context, producer_symbolic_map.GetNumDims(),
-                       producer_symbolic_map.GetNumSymbols(), constraints);
-  auto remapped_constraints =
-      constraints_map.Compose(first.GetSymbolicMap())
-          .ReplaceDimsAndSymbols(/*dim_replacements=*/{}, symbol_replacements,
-                                 composed_indexing_map.GetDimensionCount(),
-                                 composed_indexing_map.GetSymbolCount());
-  for (const auto& [expr, range] :
-       llvm::zip(remapped_constraints.GetResults(), constraints_ranges)) {
-    composed_indexing_map.AddConstraint(expr, range);
+  // Add constraints that are already present in the producer_map.
+  if (!second.GetSymbolicConstraints().empty()) {
+    llvm::SmallVector<SymbolicExpr> constraints;
+    llvm::SmallVector<Interval> constraints_ranges;
+    constraints.reserve(second.GetSymbolicConstraints().size());
+    constraints_ranges.reserve(second.GetSymbolicConstraints().size());
+    for (const auto& [expr, range] : second.GetSymbolicConstraints()) {
+      constraints.push_back(expr);
+      constraints_ranges.push_back(range);
+    }
+    auto constraints_map =
+        SymbolicMap::Get(mlir_context, producer_symbolic_map.GetNumDims(),
+                         producer_symbolic_map.GetNumSymbols(), constraints);
+    auto remapped_constraints =
+        constraints_map.Compose(first.GetSymbolicMap())
+            .ReplaceDimsAndSymbols(/*dim_replacements=*/{}, symbol_replacements,
+                                   composed_indexing_map.GetDimensionCount(),
+                                   composed_indexing_map.GetSymbolCount());
+    for (const auto& [expr, range] :
+         llvm::zip(remapped_constraints.GetResults(), constraints_ranges)) {
+      composed_indexing_map.AddConstraint(expr, range);
+    }
   }
   // Remap symbol ids and add constraints that are already present in the
-  // consumer_map.
+  // consumer_map, plus codomain constraints w.r.t. producer's domain.
   SmallVector<SymbolicExpr, 4> first_map_symbols_to_composed_symbols =
       MapSymbolsToComposedSymbolsList(first, composed_indexing_map);
+  llvm::DenseMap<SymbolicExpr, SymbolicExpr> replace_cache;
   for (const auto& [expr, range] : first.GetSymbolicConstraints()) {
     composed_indexing_map.AddConstraint(
         expr.ReplaceDimsAndSymbols({}, first_map_symbols_to_composed_symbols,
-                                   composed_dims),
+                                   composed_dims, composed_dims, replace_cache),
         range);
   }
-  // Add constraints for consumer's codomain w.r.t. producer's domain.
-
   for (int64_t index = 0; index < first.GetSymbolicMap().GetNumResults();
        ++index) {
     auto expr = first.GetSymbolicMap().GetResult(index);
-    Interval producer_dim_range =
-        second.GetDimensionBound(static_cast<int64_t>(index));
+    Interval producer_dim_range = second.GetDimensionBound(index);
     composed_indexing_map.AddConstraint(
         expr.ReplaceDimsAndSymbols({}, first_map_symbols_to_composed_symbols,
-                                   composed_dims),
+                                   composed_dims, composed_dims, replace_cache),
         producer_dim_range);
   }
   return composed_indexing_map;
@@ -1839,7 +2011,8 @@ bool IndexingMap::RescaleSymbols() {
     }
     auto scaling_factor = constant_expr.GetValue();
 
-    if (!IsSymbol(mod_expr.GetLHS(), GetDimensionCount())) {
+    if (!IsSymbol(mod_expr.GetLHS(), GetDimensionCount()) ||
+        !IsRangeVarSymbol(mod_expr.GetLHS())) {
       continue;
     }
     SymbolicExpr symbol_expr = mod_expr.GetLHS();
@@ -1855,34 +2028,39 @@ bool IndexingMap::RescaleSymbols() {
     to_replace[symbol_expr] = constant_expr * symbol_expr + shift_value;
     to_delete.insert(expr);
 
-    symbolic_map_ = symbolic_map_.Replace(
-        symbol_expr, constant_expr * symbol_expr + shift_value);
     auto& symbol_range =
         range_vars_[GetSymbolIndex(symbol_expr, GetDimensionCount())].bounds;
     symbol_range.lower = (symbol_range.lower - shift_value) / scaling_factor;
     symbol_range.upper = (symbol_range.upper - shift_value) / scaling_factor;
   }
 
+  if (to_delete.empty()) {
+    return false;
+  }
+
+  symbolic_map_ = symbolic_map_.Replace(to_replace);
+
   llvm::MapVector<SymbolicExpr, Interval> new_constraints;
+  llvm::DenseMap<SymbolicExpr, SymbolicExpr> replace_cache;
   for (const auto& [expr, range] : constraints_) {
     if (!to_delete.contains(expr)) {
-      new_constraints[expr.Replace(to_replace)] = range;
+      new_constraints[expr.Replace(to_replace, replace_cache)] = range;
     }
   }
   constraints_ = std::move(new_constraints);
 
-  return !to_delete.empty();
+  return true;
 }
 
 bool IndexingMap::IsRangeVarSymbol(SymbolicExpr symbol) const {
   unsigned int position = GetSymbolIndex(symbol, GetDimensionCount());
-  CHECK_LE(position, GetSymbolCount());
+  CHECK_LT(position, GetSymbolCount());
   return position < range_vars_.size();
 }
 
 bool IndexingMap::IsRTVarSymbol(SymbolicExpr symbol) const {
   unsigned int position = GetSymbolIndex(symbol, GetDimensionCount());
-  CHECK_LE(position, GetSymbolCount());
+  CHECK_LT(position, GetSymbolCount());
   return position >= range_vars_.size();
 }
 

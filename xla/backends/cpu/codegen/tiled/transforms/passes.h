@@ -22,6 +22,7 @@ limitations under the License.
 #include "mlir/Dialect/Arith/IR/Arith.h"       // IWYU pragma: keep
 #include "mlir/Dialect/Func/IR/FuncOps.h"      // IWYU pragma: keep
 #include "mlir/Dialect/Math/IR/Math.h"         // IWYU pragma: keep
+#include "mlir/Dialect/MemRef/IR/MemRef.h"     // IWYU pragma: keep
 #include "mlir/Dialect/SCF/IR/SCF.h"           // IWYU pragma: keep
 #include "mlir/Dialect/Tensor/IR/Tensor.h"     // IWYU pragma: keep
 #include "mlir/Dialect/Vector/IR/VectorOps.h"  // IWYU pragma: keep

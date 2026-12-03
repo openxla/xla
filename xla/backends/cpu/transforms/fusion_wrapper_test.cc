@@ -426,6 +426,18 @@ TEST_F(FusionWrapperTest, MatrixVectorDotWrapped) {
             lhs_contracting_dims={1}, rhs_contracting_dims={0}
         }
       )hlo",
+      // High-rank batched GEMV (rank > 8).
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = f32[2,1,2,1,1,1,1,1,1,2,64,32] parameter(0)
+          p1 = f32[2,1,2,1,1,1,1,1,1,2,32] parameter(1)
+          ROOT dot = f32[2,1,2,1,1,1,1,1,1,2,64] dot(p0, p1),
+            lhs_batch_dims={0,1,2,3,4,5,6,7,8,9},
+            rhs_batch_dims={0,1,2,3,4,5,6,7,8,9},
+            lhs_contracting_dims={11}, rhs_contracting_dims={10}
+        }
+      )hlo",
   };
   for (absl::string_view hlo_string : kGemvCases) {
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
@@ -574,6 +586,18 @@ TEST_F(FusionWrapperTest, TiledGemmDotWrapped) {
           ROOT dot = f32[4,16,16] dot(p0, p1),
             lhs_batch_dims={0}, rhs_batch_dims={0},
             lhs_contracting_dims={2}, rhs_contracting_dims={1}
+        }
+      )hlo",
+      // High-rank batched GEMM (rank > 8).
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = f32[2,1,2,1,1,1,1,1,1,2,16,32] parameter(0)
+          p1 = f32[2,1,2,1,1,1,1,1,1,2,32,16] parameter(1)
+          ROOT dot = f32[2,1,2,1,1,1,1,1,1,2,16,16] dot(p0, p1),
+            lhs_batch_dims={0,1,2,3,4,5,6,7,8,9},
+            rhs_batch_dims={0,1,2,3,4,5,6,7,8,9},
+            lhs_contracting_dims={11}, rhs_contracting_dims={10}
         }
       )hlo",
   };

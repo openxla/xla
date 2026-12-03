@@ -42,9 +42,9 @@ namespace xla::cpu {
 class FusionCompiler {
  public:
   struct Options {
-    int32_t vector_width;
-    int32_t verification_level;
-    bool fast_min_max;
+    int32_t vector_width = 0;
+    int32_t verification_level = 0;
+    bool fast_min_max = false;
     llvm::FastMathFlags fast_math_flags;
     // LLVM target feature string of the target machine that will compile the
     // resulting LLVM module. Selects feature-gated xla.* intrinsic variants, so

@@ -47,14 +47,6 @@ class TiledFusionSupportTest : public HloHardwareIndependentTestBase {
         module->entry_computation()->root_instruction());
     return CheckTiledFusionSupported(*fusion);
   }
-
-  absl::Status CheckTensorRanks(absl::string_view hlo) {
-    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
-                          ParseAndReturnVerifiedModule(hlo));
-    const auto* fusion = Cast<HloFusionInstruction>(
-        module->entry_computation()->root_instruction());
-    return VerifyTensorRanks(*fusion);
-  }
 };
 
 TEST_F(TiledFusionSupportTest, SupportedTilingTypes) {
@@ -271,60 +263,38 @@ TEST_F(TiledFusionSupportTest, InstructionAndShapeConstraints) {
                        HasSubstr("has a type, which is not supported")));
 }
 
-TEST_F(TiledFusionSupportTest, VerifyTensorRanksBoundary) {
-  EXPECT_THAT(CheckTensorRanks(R"hlo(
-    HloModule rank8
+TEST_F(TiledFusionSupportTest, HighRankFusionsAndDotsSupported) {
+  EXPECT_THAT(CheckFusionSupported(R"hlo(
+    HloModule high_rank_elementwise
     fused {
-      p0 = f32[2,1,1,1,1,1,1,2] parameter(0)
-      ROOT out = f32[2,1,1,1,1,1,1,2] add(p0, p0)
+      p0 = f32[2,2,2,2,2,2,2,2,2,2,2,2] parameter(0)
+      ROOT out = f32[2,2,2,2,2,2,2,2,2,2,2,2] add(p0, p0)
     }
     ENTRY main {
-      p0 = f32[2,1,1,1,1,1,1,2] parameter(0)
-      ROOT f = f32[2,1,1,1,1,1,1,2] fusion(p0), kind=kLoop, calls=fused
+      p0 = f32[2,2,2,2,2,2,2,2,2,2,2,2] parameter(0)
+      ROOT f = f32[2,2,2,2,2,2,2,2,2,2,2,2] fusion(p0), kind=kLoop, calls=fused
     }
   )hlo"),
               IsOk());
 
-  EXPECT_THAT(CheckTensorRanks(R"hlo(
-    HloModule rank9
+  EXPECT_THAT(CheckFusionSupported(R"hlo(
+    HloModule high_rank_batched_gemm
     fused {
-      p0 = f32[2,1,1,1,1,1,1,1,2] parameter(0)
-      ROOT out = f32[2,1,1,1,1,1,1,1,2] add(p0, p0)
+      lhs = f32[2,2,2,2,2,2,2,2,2,2,16,32] parameter(0)
+      rhs = f32[2,2,2,2,2,2,2,2,2,2,32,16] parameter(1)
+      ROOT d = f32[2,2,2,2,2,2,2,2,2,2,16,16] dot(lhs, rhs),
+        lhs_batch_dims={0,1,2,3,4,5,6,7,8,9},
+        rhs_batch_dims={0,1,2,3,4,5,6,7,8,9},
+        lhs_contracting_dims={11}, rhs_contracting_dims={10}
     }
     ENTRY main {
-      p0 = f32[2,1,1,1,1,1,1,1,2] parameter(0)
-      ROOT f = f32[2,1,1,1,1,1,1,1,2] fusion(p0), kind=kLoop, calls=fused
-    }
-  )hlo"),
-              StatusIs(absl::StatusCode::kInternal,
-                       HasSubstr("tensor rank too large")));
-
-  EXPECT_THAT(CheckTensorRanks(R"hlo(
-    HloModule tuple_rank8
-    fused {
-      p0 = f32[16] parameter(0)
-      ROOT t = (f32[16], f32[16]) tuple(p0, p0)
-    }
-    ENTRY main {
-      p0 = f32[16] parameter(0)
-      ROOT f = (f32[16], f32[16]) fusion(p0), kind=kLoop, calls=fused
+      lhs = f32[2,2,2,2,2,2,2,2,2,2,16,32] parameter(0)
+      rhs = f32[2,2,2,2,2,2,2,2,2,2,32,16] parameter(1)
+      ROOT f = f32[2,2,2,2,2,2,2,2,2,2,16,16] fusion(lhs, rhs),
+        kind=kLoop, calls=fused
     }
   )hlo"),
               IsOk());
-
-  EXPECT_THAT(CheckTensorRanks(R"hlo(
-    HloModule tuple_rank9
-    fused {
-      p0 = (f32[2,1,1,1,1,1,1,1,2]) parameter(0)
-      ROOT gte = f32[2,1,1,1,1,1,1,1,2] get-tuple-element(p0), index=0
-    }
-    ENTRY main {
-      p0 = (f32[2,1,1,1,1,1,1,1,2]) parameter(0)
-      ROOT f = f32[2,1,1,1,1,1,1,1,2] fusion(p0), kind=kLoop, calls=fused
-    }
-  )hlo"),
-              StatusIs(absl::StatusCode::kInternal,
-                       HasSubstr("tensor rank too large")));
 }
 
 }  // namespace

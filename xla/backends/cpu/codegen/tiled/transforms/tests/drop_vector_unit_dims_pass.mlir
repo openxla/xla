@@ -77,5 +77,78 @@ func.func @transfer_read_non_identity_layout_unit_dim(
 // CHECK-LABEL: func.func @transfer_read_non_identity_layout_unit_dim(
 // CHECK-SAME:     %[[ARG0:.*]]: memref<2x1x2x1xf32, #xtile.layout<[3, 1, 0, 2]>>, %[[C0:.*]]: index) -> vector<2x1x2x1xf32> {
 // CHECK-NOT:  memref.subview
-// CHECK:      vector.transfer_read %[[ARG0]]
+// CHECK:      %[[VIEW:.*]] = memref.reinterpret_cast %[[ARG0]] to offset: [0], sizes: [2, 2], strides: [1, 2] : memref<2x1x2x1xf32, #xtile.layout<[3, 1, 0, 2]>> to memref<2x2xf32, strided<[1, 2]>>
+// CHECK:      %[[READ:.*]] = vector.transfer_read %[[VIEW]][%[[C0]], %[[C0]]], %{{.*}} {in_bounds = [true, true]} : memref<2x2xf32, strided<[1, 2]>>, vector<2x2xf32>
+// CHECK:      vector.shape_cast %[[READ]] : vector<2x2xf32> to vector<2x1x2x1xf32>
+
+// -----
+
+func.func @masked_transfer_and_scf_if_drop_trailing_unit_dims(
+    %src: memref<3x2x1x1xf32>, %dst: memref<3x2x1x1xf32>,
+    %cond: i1, %o0: index, %m0: index) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %pad = arith.constant 0.0 : f32
+  %val = scf.if %cond -> (vector<2x2x1x1xf32>) {
+    %r = vector.transfer_read %src[%o0, %c0, %c0, %c0], %pad
+        {in_bounds = [true, true, true, true]}
+        : memref<3x2x1x1xf32>, vector<2x2x1x1xf32>
+    scf.yield %r : vector<2x2x1x1xf32>
+  } else {
+    %mask = vector.create_mask %m0, %c2, %c1, %c1 : vector<2x2x1x1xi1>
+    %r = vector.transfer_read %src[%o0, %c0, %c0, %c0], %pad, %mask
+        {in_bounds = [false, true, true, true]}
+        : memref<3x2x1x1xf32>, vector<2x2x1x1xf32>
+    scf.yield %r : vector<2x2x1x1xf32>
+  }
+  %sum = arith.addf %val, %val : vector<2x2x1x1xf32>
+  %wmask = vector.create_mask %m0, %c2, %c1, %c1 : vector<2x2x1x1xi1>
+  vector.transfer_write %sum, %dst[%o0, %c0, %c0, %c0], %wmask
+      {in_bounds = [false, true, true, true]}
+      : vector<2x2x1x1xf32>, memref<3x2x1x1xf32>
+  return
+}
+// CHECK-LABEL: func.func @masked_transfer_and_scf_if_drop_trailing_unit_dims(
+// CHECK-NOT:   vector<2x2x1x1x
+// CHECK:       %[[IF:.*]] = scf.if %{{.*}} -> (vector<2x2xf32>) {
+// CHECK:         vector.transfer_read %{{.*}} {in_bounds = [true, true]} : memref<3x2xf32, strided<[2, 1]>>, vector<2x2xf32>
+// CHECK:       } else {
+// CHECK:         %[[RMASK:.*]] = vector.create_mask %{{.*}}, %{{.*}} : vector<2x2xi1>
+// CHECK:         vector.transfer_read %{{.*}}, %{{.*}}, %[[RMASK]] {in_bounds = [false, true]} : memref<3x2xf32, strided<[2, 1]>>, vector<2x2xf32>
+// CHECK:       }
+// CHECK:       %[[ADD:.*]] = arith.addf %[[IF]], %[[IF]] : vector<2x2xf32>
+// CHECK:       %[[WMASK:.*]] = vector.create_mask %{{.*}}, %{{.*}} : vector<2x2xi1>
+// CHECK:       vector.transfer_write %[[ADD]], %{{.*}}, %[[WMASK]] {in_bounds = [false, true]} : vector<2x2xf32>, memref<3x2xf32, strided<[2, 1]>>
+
+// -----
+
+func.func @transfer_read_dynamic_dropped_offsets(
+    %src: memref<4x8x2xf32>, %i0: index, %i1: index, %i2: index) -> vector<1x8x1xf32> {
+  %pad = arith.constant 0.0 : f32
+  %0 = vector.transfer_read %src[%i0, %i1, %i2], %pad
+      {in_bounds = [true, true, true]} : memref<4x8x2xf32>, vector<1x8x1xf32>
+  return %0 : vector<1x8x1xf32>
+}
+// CHECK-LABEL: func.func @transfer_read_dynamic_dropped_offsets(
+// CHECK-SAME:    %[[SRC:.*]]: memref<4x8x2xf32>, %[[I0:.*]]: index, %[[I1:.*]]: index, %[[I2:.*]]: index)
+// CHECK:       %[[C16:.*]] = arith.constant 16 : index
+// CHECK:       %[[MUL:.*]] = arith.muli %[[I0]], %[[C16]] : index
+// CHECK:       %[[OFF:.*]] = arith.addi %[[MUL]], %[[I2]] : index
+// CHECK:       %[[VIEW:.*]] = memref.reinterpret_cast %[[SRC]] to offset: [%[[OFF]]], sizes: [8], strides: [2] : memref<4x8x2xf32> to memref<8xf32, strided<[2], offset: ?>>
+// CHECK:       %[[READ:.*]] = vector.transfer_read %[[VIEW]][%[[I1]]], %{{.*}} {in_bounds = [true]} : memref<8xf32, strided<[2], offset: ?>>, vector<8xf32>
+// CHECK:       vector.shape_cast %[[READ]] : vector<8xf32> to vector<1x8x1xf32>
+
+// -----
+
+func.func @create_mask_unknown_unit_dim(%u: index, %m: index) -> vector<8x1xi1> {
+  %0 = vector.create_mask %m, %u : vector<8x1xi1>
+  return %0 : vector<8x1xi1>
+}
+// CHECK-LABEL: func.func @create_mask_unknown_unit_dim(
+// CHECK-SAME:    %[[U:.*]]: index, %[[M:.*]]: index)
+// CHECK:       %[[POS:.*]] = arith.cmpi sgt, %[[U]], %{{.*}} : index
+// CHECK:       %[[ADJ:.*]] = arith.select %[[POS]], %[[M]], %{{.*}} : index
+// CHECK:       %[[MASK:.*]] = vector.create_mask %[[ADJ]] : vector<8xi1>
+// CHECK:       vector.shape_cast %[[MASK]] : vector<8xi1> to vector<8x1xi1>
 

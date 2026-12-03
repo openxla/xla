@@ -1700,5 +1700,258 @@ TEST_P(TileAnalysisTest, ReduceWindowKeepsProducersInRootRegion) {
               IsOkAndHolds(true));
 }
 
+TEST_P(TileAnalysisTest,
+       ReshapeFlatTileConstraintsMatchConcreteTilingExhaustively) {
+  constexpr absl::string_view kCases[] = {
+      // Expand reshapes (including non-power-of-two inner/outer factors).
+      R"hlo(
+        HloModule m
+        f {
+          p0 = f32[2,3,4] parameter(0)
+          ROOT r = f32[24] reshape(p0)
+        }
+        ENTRY e {
+          p0 = f32[2,3,4] parameter(0)
+          ROOT fusion = f32[24] fusion(p0), kind=kLoop, calls=f
+        })hlo",
+      R"hlo(
+        HloModule m
+        f {
+          p0 = f32[3,2] parameter(0)
+          ROOT r = f32[6] reshape(p0)
+        }
+        ENTRY e {
+          p0 = f32[3,2] parameter(0)
+          ROOT fusion = f32[6] fusion(p0), kind=kLoop, calls=f
+        })hlo",
+      // Collapse with out-of-order transpose.
+      R"hlo(
+        HloModule m
+        f {
+          p0 = f32[24] parameter(0)
+          r = f32[4,3,2] reshape(p0)
+          ROOT t = f32[2,4,3] transpose(r), dimensions={2,0,1}
+        }
+        ENTRY e {
+          p0 = f32[24] parameter(0)
+          ROOT fusion = f32[2,4,3] fusion(p0), kind=kLoop, calls=f
+        })hlo",
+      // Conflicting dual collapses.
+      R"hlo(
+        HloModule m
+        f {
+          p0 = f32[16] parameter(0)
+          p1 = f32[16] parameter(1)
+          r0 = f32[2,2,2,2] reshape(p0)
+          r1 = f32[2,2,2,2] reshape(p1)
+          t1 = f32[2,2,2,2] transpose(r1), dimensions={3,2,1,0}
+          ROOT a = f32[2,2,2,2] add(r0, t1)
+        }
+        ENTRY e {
+          p0 = f32[16] parameter(0)
+          p1 = f32[16] parameter(1)
+          ROOT fusion = f32[2,2,2,2] fusion(p0, p1), kind=kLoop, calls=f
+        })hlo",
+      // Chained collapse -> elementwise -> expand (both non-pow2 and mixed).
+      R"hlo(
+        HloModule m
+        f {
+          p0 = f32[3,5] parameter(0)
+          r0 = f32[15] reshape(p0)
+          n0 = f32[15] negate(r0)
+          ROOT r1 = f32[5,3] reshape(n0)
+        }
+        ENTRY e {
+          p0 = f32[3,5] parameter(0)
+          ROOT fusion = f32[5,3] fusion(p0), kind=kLoop, calls=f
+        })hlo",
+      R"hlo(
+        HloModule m
+        f {
+          p0 = f32[2,6] parameter(0)
+          r0 = f32[12] reshape(p0)
+          ROOT r1 = f32[2,3,2] reshape(r0)
+        }
+        ENTRY e {
+          p0 = f32[2,6] parameter(0)
+          ROOT fusion = f32[2,3,2] fusion(p0), kind=kLoop, calls=f
+        })hlo",
+      R"hlo(
+        HloModule m
+        f {
+          p0 = f32[3,4] parameter(0)
+          r0 = f32[12] reshape(p0)
+          ROOT r1 = f32[2,2,3] reshape(r0)
+        }
+        ENTRY e {
+          p0 = f32[3,4] parameter(0)
+          ROOT fusion = f32[2,2,3] fusion(p0), kind=kLoop, calls=f
+        })hlo",
+      // Strided slice above collapse.
+      R"hlo(
+        HloModule m
+        f {
+          p0 = f32[64] parameter(0)
+          r0 = f32[4,4,4] reshape(p0)
+          ROOT s = f32[4,2,4] slice(r0), slice={[0:4:1],[0:4:2],[0:4:1]}
+        }
+        ENTRY e {
+          p0 = f32[64] parameter(0)
+          ROOT fusion = f32[4,2,4] fusion(p0), kind=kLoop, calls=f
+        })hlo",
+  };
+
+  for (absl::string_view hlo : kCases) {
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+    auto adaptor = HloFusionAdaptor::ForInstruction(
+        module->entry_computation()->root_instruction());
+    ASSERT_OK_AND_ASSIGN(auto base_space,
+                         TilingSpace::Create(*adaptor, &mlir_context_));
+    ASSERT_OK_AND_ASSIGN(auto all_candidates, base_space->GetValidTilings());
+    ASSERT_OK_AND_ASSIGN(
+        TiledHloComputation symbolic,
+        TiledHloComputation::Tile(*adaptor, base_space->Clone()));
+    const auto& constraints = symbolic.tiling_space().tile_constraints();
+
+    for (bool pad_pow2 : {false, true}) {
+      std::vector<llvm::SmallVector<int64_t, 4>> pruned;
+      TilingSpace::TilingSearchOptions opts;
+      opts.constraints = &constraints;
+      opts.pad_to_power_of_two = pad_pow2;
+      ASSERT_OK(base_space->ForEachValidTiling(
+          [](const TilingSpace::DimensionInfo& dim) {
+            return GetPowerOf2TileSizesInRange(dim.dimension_size);
+          },
+          opts,
+          [&](llvm::ArrayRef<int64_t> ts) {
+            pruned.emplace_back(ts.begin(), ts.end());
+            return true;
+          }));
+
+      std::vector<llvm::SmallVector<int64_t, 4>> concrete_valid;
+      for (const auto& cand : all_candidates) {
+        llvm::SmallVector<int64_t, 4> assigned;
+        assigned.reserve(cand.size());
+        for (int64_t v : cand) {
+          assigned.push_back(pad_pow2 ? static_cast<int64_t>(llvm::PowerOf2Ceil(
+                                            static_cast<uint64_t>(v)))
+                                      : v);
+        }
+        auto space_copy = base_space->Clone();
+        ASSERT_OK(space_copy->AssignTileSizes(assigned));
+        if (TiledHloComputation::Tile(*adaptor, std::move(space_copy)).ok()) {
+          concrete_valid.push_back(cand);
+        }
+      }
+      EXPECT_EQ(pruned, concrete_valid)
+          << "pad_pow2=" << pad_pow2 << " hlo=" << hlo;
+    }
+  }
+}
+
+TEST_P(TileAnalysisTest, HighRankPrunedTilingSearchAvoidsCartesianExplosion) {
+  // Rank-24 `[3,5]^12 -> [15^12] -> negate -> [5,3]^12` has 12^12 = 8.9e12 raw
+  // power-of-two candidates, but under power-of-two padding only the all-ones
+  // tile satisfies all 12 collapse->expand constraints.
+  std::vector<int64_t> in_d;
+  std::vector<int64_t> mid_d(12, 15);
+  std::vector<int64_t> out_d;
+  for (int i = 0; i < 12; ++i) {
+    in_d.push_back(3);
+    in_d.push_back(5);
+    out_d.push_back(5);
+    out_d.push_back(3);
+  }
+  const std::string hlo_5x3 = absl::StrFormat(
+      R"hlo(
+        HloModule m
+        f {
+          p0 = f32[%s] parameter(0)
+          r0 = f32[%s] reshape(p0)
+          n0 = f32[%s] negate(r0)
+          ROOT r1 = f32[%s] reshape(n0)
+        }
+        ENTRY e {
+          p0 = f32[%s] parameter(0)
+          ROOT fusion = f32[%s] fusion(p0), kind=kLoop, calls=f
+        })hlo",
+      absl::StrJoin(in_d, ","), absl::StrJoin(mid_d, ","),
+      absl::StrJoin(mid_d, ","), absl::StrJoin(out_d, ","),
+      absl::StrJoin(in_d, ","), absl::StrJoin(out_d, ","));
+  ASSERT_OK_AND_ASSIGN(auto mod_5x3, ParseAndReturnVerifiedModule(hlo_5x3));
+  auto adaptor_5x3 = HloFusionAdaptor::ForInstruction(
+      mod_5x3->entry_computation()->root_instruction());
+  ASSERT_OK_AND_ASSIGN(auto ts_5x3,
+                       TilingSpace::Create(*adaptor_5x3, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation sym_5x3,
+      TiledHloComputation::Tile(*adaptor_5x3, ts_5x3->Clone()));
+
+  TilingSpace::TilingSearchOptions opts;
+  opts.max_padded_tile_elements = 512;
+  opts.constraints = &sym_5x3.tiling_space().tile_constraints();
+  opts.pad_to_power_of_two = true;
+  int64_t count_5x3 = 0;
+  ASSERT_OK(sym_5x3.tiling_space().ForEachValidTiling(
+      [](const TilingSpace::DimensionInfo& dim) {
+        return GetPowerOf2TileSizesInRange(dim.dimension_size);
+      },
+      opts,
+      [&](llvm::ArrayRef<int64_t> ts) {
+        ++count_5x3;
+        EXPECT_TRUE(absl::c_all_of(ts, [](int64_t v) { return v == 1; }));
+        return true;
+      }));
+  EXPECT_EQ(count_5x3, 1);
+
+  // Rank-24 conflicting dual collapse on f32[2^24] prunes 2^24 = 16.7M
+  // candidates down to the exact 181 contiguous runs of length 0..9.
+  constexpr int kRank = 24;
+  std::vector<int64_t> twos(kRank, 2);
+  std::vector<int64_t> rev(kRank);
+  for (int i = 0; i < kRank; ++i) {
+    rev[i] = kRank - 1 - i;
+  }
+  constexpr int64_t kFlat = int64_t{1} << kRank;
+  const std::string s2 = absl::StrJoin(twos, ",");
+  const std::string hlo_conflict = absl::StrFormat(
+      R"hlo(
+        HloModule m
+        f {
+          p0 = f32[%d] parameter(0)
+          p1 = f32[%d] parameter(1)
+          r0 = f32[%s] reshape(p0)
+          r1 = f32[%s] reshape(p1)
+          t1 = f32[%s] transpose(r1), dimensions={%s}
+          ROOT a = f32[%s] add(r0, t1)
+        }
+        ENTRY e {
+          p0 = f32[%d] parameter(0)
+          p1 = f32[%d] parameter(1)
+          ROOT fusion = f32[%s] fusion(p0, p1), kind=kLoop, calls=f
+        })hlo",
+      kFlat, kFlat, s2, s2, s2, absl::StrJoin(rev, ","), s2, kFlat, kFlat, s2);
+  ASSERT_OK_AND_ASSIGN(auto mod_c, ParseAndReturnVerifiedModule(hlo_conflict));
+  auto adaptor_c = HloFusionAdaptor::ForInstruction(
+      mod_c->entry_computation()->root_instruction());
+  ASSERT_OK_AND_ASSIGN(auto ts_c,
+                       TilingSpace::Create(*adaptor_c, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(TiledHloComputation sym_c,
+                       TiledHloComputation::Tile(*adaptor_c, ts_c->Clone()));
+  opts.constraints = &sym_c.tiling_space().tile_constraints();
+  int64_t count_c = 0;
+  ASSERT_OK(sym_c.tiling_space().ForEachValidTiling(
+      [](const TilingSpace::DimensionInfo& dim) {
+        return GetPowerOf2TileSizesInRange(dim.dimension_size);
+      },
+      opts,
+      [&](llvm::ArrayRef<int64_t>) {
+        ++count_c;
+        return true;
+      }));
+  // 1 (empty) + sum_{len=1..9} (24 - len + 1) = 1 + 180 = 181.
+  EXPECT_EQ(count_c, 181);
+}
+
 }  // namespace
 }  // namespace xla::gpu
