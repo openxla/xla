@@ -89,6 +89,8 @@ bool IsSupportedFusionOpcode(HloOpcode opcode) {
     case HloOpcode::kPower:
     case HloOpcode::kRemainder:
     case HloOpcode::kSubtract:
+    case HloOpcode::kShiftRightLogical:
+    case HloOpcode::kShiftRightArithmetic:
     case HloOpcode::kAnd:
     case HloOpcode::kOr:
     case HloOpcode::kXor:
@@ -258,6 +260,19 @@ CodegenDecision IsInstructionSupportedForFusion(const HloInstruction& instr) {
       break;
     }
 
+    case HloOpcode::kShiftRightLogical:
+    case HloOpcode::kShiftRightArithmetic: {
+      // Logical/bitwise operations are not defined on floating point and
+      // complex types.
+      PrimitiveType element_type = instr.shape().element_type();
+      if (!primitive_util::IsIntegralType(element_type)) {
+        return CodegenDecision::Forbid(
+            absl::StrCat("Unsupported type for logical/arithmetic operation: ",
+                         instr.name()));
+      }
+      break;
+    }
+
     case HloOpcode::kNot: {
       // Verify that logical operations are used on boolean types.
       if (instr.shape().element_type() != PrimitiveType::PRED) {
@@ -266,6 +281,7 @@ CodegenDecision IsInstructionSupportedForFusion(const HloInstruction& instr) {
       }
       break;
     }
+
     case HloOpcode::kAnd:
     case HloOpcode::kOr:
     case HloOpcode::kXor: {
