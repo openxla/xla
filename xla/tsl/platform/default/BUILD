@@ -417,7 +417,6 @@ cc_library(
 
 cc_library(
     name = "rocm_rocdl_path",
-    srcs = ["rocm_rocdl_path.cc"],
     hdrs = ["//xla/tsl/platform:rocm_rocdl_path.h"],
     compatible_with = [],
     tags = [
@@ -426,12 +425,6 @@ cc_library(
         "no_oss",
         "nobuilder",
         "rocm-only",
-    ],
-    deps = [
-        "//xla/tsl/platform:logging",
-        "//xla/tsl/platform:types",
-        "@local_config_rocm//rocm:rocm_config",
-        "@tsl//tsl/platform:path",
     ],
 )
 
