@@ -2819,3 +2819,29 @@ ENTRY %main (lhs_s: s32[4], rhs_s: s32[4], lhs_u: u32[4], rhs_u: u32[4]) -> (s32
   %u = u32[4] mulhi(%lhs_u, %rhs_u)
   ROOT %t = (s32[4], u32[4]) tuple(%s, %u)
 }
+
+// -----
+
+// Verify dead non-empty and empty tuple chains are erased even when followed
+// by an unfoldable get_tuple_element on a tuple-returning custom_call.
+// CHECK-LABEL: module @cleanup_dead_tuples_after_unfoldable_gte attributes
+// CHECK:         func.func @main(%[[ARG0:.*]]: tensor<4xf32>) -> tensor<4xf32> {
+// CHECK-NOT:       stablehlo.tuple
+// CHECK:           %[[CC:.*]] = stablehlo.custom_call @opaque(%[[ARG0]]) {backend_config = "", xla_shape = "(f32[4]{0}, f32[4]{0})"} : (tensor<4xf32>) -> tuple<tensor<4xf32>, tensor<4xf32>>
+// CHECK:           %[[GTE:.*]] = stablehlo.get_tuple_element %[[CC]][1] : (tuple<tensor<4xf32>, tensor<4xf32>>) -> tensor<4xf32>
+// CHECK-NOT:       stablehlo.tuple
+// CHECK:           %[[ADD:.*]] = stablehlo.add %[[ARG0]], %[[GTE]] : tensor<4xf32>
+// CHECK:           return %[[ADD]] : tensor<4xf32>
+HloModule cleanup_dead_tuples_after_unfoldable_gte
+
+ENTRY %main (arg0: f32[4]) -> f32[4] {
+  %arg0 = f32[4] parameter(0)
+  %empty = () tuple()
+  %inner = (f32[4], ()) tuple(%arg0, %empty)
+  %outer = ((f32[4], ()), f32[4]) tuple(%inner, %arg0)
+  %folded_inner = (f32[4], ()) get-tuple-element(%outer), index=0
+  %folded_x = f32[4] get-tuple-element(%folded_inner), index=0
+  %cc = (f32[4], f32[4]) custom-call(%folded_x), custom_call_target="opaque"
+  %unfoldable = f32[4] get-tuple-element(%cc), index=1
+  ROOT %sum = f32[4] add(%folded_x, %unfoldable)
+}
