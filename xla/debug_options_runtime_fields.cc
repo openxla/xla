@@ -96,6 +96,7 @@ constexpr int kRuntimeFields[] = {
     DebugOptions::kXlaGpuDeviceExecutionWarnStuckTimeoutFieldNumber,      // 586
     DebugOptions::                                                        //
     kXlaGpuExperimentalCacheNcclWindowInCommunicatorFieldNumber,          // 590
+    DebugOptions::kXlaGpuExperimentalExplicitLaunchOrderingFieldNumber,   // 593
 };
 
 static_assert(
