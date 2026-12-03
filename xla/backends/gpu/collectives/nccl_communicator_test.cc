@@ -264,9 +264,6 @@ class NcclCommunicatorRegistrationTest : public ::testing::TestWithParam<bool> {
 TEST_P(NcclCommunicatorRegistrationTest, CreateSymmetricMemorySingleGpu) {
   ASSERT_OK_AND_ASSIGN(se::Platform * platform,
                        se::PlatformManager::PlatformWithName("CUDA"));
-  if (platform->VisibleDeviceCount() < 1) {
-    GTEST_SKIP() << "Test requires at least 1 GPU";
-  }
   ASSERT_OK_AND_ASSIGN(auto executors, CreateExecutors(platform, 1));
   ASSERT_OK_AND_ASSIGN(
       auto comms,
@@ -301,9 +298,6 @@ TEST_P(NcclCommunicatorRegistrationTest,
        CreateSymmetricMemoryWithCancelledTokenFails) {
   ASSERT_OK_AND_ASSIGN(se::Platform * platform,
                        se::PlatformManager::PlatformWithName("CUDA"));
-  if (platform->VisibleDeviceCount() < 1) {
-    GTEST_SKIP() << "Test requires at least 1 GPU";
-  }
   ASSERT_OK_AND_ASSIGN(auto executors, CreateExecutors(platform, 1));
   ASSERT_OK_AND_ASSIGN(
       auto comms,

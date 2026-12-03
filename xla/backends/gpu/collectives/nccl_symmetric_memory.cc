@@ -65,6 +65,43 @@ void LogInterconnectStatus(stream_executor::StreamExecutor* stream_executor) {
   LOG(ERROR) << "Interconnect Status: " << *interconnect_status_or;
 }
 
+// Its caller Create() holds the communicator mutex during registration,
+// completion polling, and abort to prevent concurrent NCCL calls on this
+// communicator.
+absl::StatusOr<ncclWindow_t> RegisterWindow(
+    NcclCommState& comm_state, stream_executor::DeviceAddressBase addr,
+    int win_flags, const CancellationToken& cancel)
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(comm_state.mutex) {
+  if (comm_state.blocking) {
+    ncclWindow_t window = nullptr;
+    XLA_NCCL_RETURN_IF_ERROR(ncclCommWindowRegister(
+        comm_state.comm, addr.opaque(), addr.size(), &window, win_flags));
+    return window;
+  }
+
+  auto window = std::make_unique<ncclWindow_t>(nullptr);
+  absl::Status status = XLA_NCCL_STATUS(ncclCommWindowRegister(
+      comm_state.comm, addr.opaque(), addr.size(), window.get(), win_flags));
+  if (status.ok()) {
+    status = PollUntilDone(comm_state.comm, cancel);
+  }
+  if (!status.ok()) {
+    // Abort joins the pending NCCL work before its output storage is freed.
+    // Clear the shared handle first to prevent reuse after a failed abort.
+    ncclComm_t comm = std::exchange(comm_state.comm, nullptr);
+    comm_state.num_symmetric_windows = 0;
+    ncclResult_t abort_status = ncclCommAbort(comm);
+    XLA_NCCL_LOG_IF_ERROR(abort_status);
+    if (abort_status != ncclSuccess) {
+      // Without completed teardown, NCCL may still write to this output.
+      LOG(WARNING) << "Leaking NCCL window output storage after failed abort";
+      (void)window.release();
+    }
+    return status;
+  }
+  return *window;
+}
+
 }  // namespace
 
 NcclSymmetricMemory::NcclSymmetricMemory(
@@ -88,75 +125,31 @@ NcclSymmetricMemory::Create(std::shared_ptr<NcclCommState> comm_state,
     return absl::InvalidArgumentError("NCCL comm_state is null.");
   }
 
-  ncclWindow_t win = nullptr;
-  absl::Status status;
-  {
-    absl::MutexLock lock(comm_state->mutex);
-    if (cancel.IsCancelled()) {
-      return absl::CancelledError("NCCL window registration cancelled");
-    }
-    ncclComm_t comm = comm_state->comm;
-    if (comm == nullptr) {
-      return absl::InvalidArgumentError("NCCL comm is null.");
-    }
-    // Difference between NCCL_WIN_COLL_SYMMETRIC and NCCL_WIN_DEFAULT is purely
-    // semantic.
-    // With NCCL_WIN_COLL_SYMMETRIC user should guarantee that logical memory
-    // under the window is symmetrical at all participants. This allows NCCL to
-    // run copy engine and RMA symmetrical kernels. We are using currently
-    // NCCL_WIN_DEFAULT by default to disable these kernels because XLA runtime
-    // might cache window handlers, which causes NCCL to incorrectly choose a
-    // symmetric kernel on a default non-symmetric memory, just because another
-    // executable cached a window handler.
-    int win_flags =
-        symmetric_window ? NCCL_WIN_COLL_SYMMETRIC : NCCL_WIN_DEFAULT;
-    VLOG(3) << absl::StrFormat(
-        "Create NCCL symmetric memory on comm=%p from: ptr=%p; size=%ld; "
-        "win_flags=%d",
-        comm, addr.opaque(), addr.size(), win_flags);
-    if (comm_state->blocking) {
-      status = XLA_NCCL_STATUS(ncclCommWindowRegister(
-          comm, addr.opaque(), addr.size(), &win, win_flags));
-    } else {
-      // Nonblocking registration can publish the window after returning.
-      // Keep the output valid if cancellation interrupts the completion wait.
-      auto window = std::make_unique<ncclWindow_t>(nullptr);
-      status = XLA_NCCL_STATUS(ncclCommWindowRegister(
-          comm, addr.opaque(), addr.size(), window.get(), win_flags));
-      if (status.ok()) {
-        // Abort cancels this wait before acquiring the communicator mutex.
-        status = PollUntilDone(comm, cancel);
-      }
-      if (!status.ok()) {
-        // On error, completion is uncertain and NCCL may still write here,
-        // even if subsequent communicator teardown fails.
-        LOG(WARNING) << "Leaking NCCL window output storage after failed "
-                        "registration: "
-                     << status;
-        (void)window.release();
-        // Clear the shared handle to prevent reuse, and abort using the old
-        // handle while holding the mutex.
-        // Log any abort failure, but return the original registration error.
-        comm_state->num_symmetric_windows = 0;
-        XLA_NCCL_LOG_IF_ERROR(
-            ncclCommAbort(std::exchange(comm_state->comm, nullptr)));
-      } else {
-        win = *window;
-      }
-    }
-    if (status.ok() && win != nullptr && symmetric_window) {
-      ++comm_state->num_symmetric_windows;
-    }
+  absl::MutexLock lock(comm_state->mutex);
+  if (cancel.IsCancelled()) {
+    return absl::CancelledError("NCCL window registration cancelled");
   }
-
-  if (!status.ok()) {
-    if (!absl::IsCancelled(status)) {
+  ncclComm_t comm = comm_state->comm;
+  if (comm == nullptr) {
+    return absl::InvalidArgumentError("NCCL comm is null.");
+  }
+  // Use NCCL_WIN_COLL_SYMMETRIC only when memory is symmetric across ranks.
+  // Default to NCCL_WIN_DEFAULT to keep cached windows from enabling symmetric
+  // kernels for non-symmetric allocations.
+  int win_flags = symmetric_window ? NCCL_WIN_COLL_SYMMETRIC : NCCL_WIN_DEFAULT;
+  VLOG(3) << absl::StrFormat(
+      "Create NCCL symmetric memory on comm=%p from: ptr=%p; size=%ld; "
+      "win_flags=%d",
+      comm, addr.opaque(), addr.size(), win_flags);
+  auto window = RegisterWindow(*comm_state, addr, win_flags, cancel);
+  if (!window.ok()) {
+    if (!absl::IsCancelled(window.status())) {
       LogInterconnectStatus(stream_executor);
     }
-    return status;
+    return window.status();
   }
 
-  if (win == nullptr) {
+  if (*window == nullptr) {
     LogInterconnectStatus(stream_executor);
     return absl::FailedPreconditionError(
         "ncclCommWindowRegister returned a null window because NCCL symmetric "
@@ -164,8 +157,11 @@ NcclSymmetricMemory::Create(std::shared_ptr<NcclCommState> comm_state,
         "CUMEM is unavailable on fractional/virtualized GPU slices).");
   }
 
+  if (symmetric_window) {
+    ++comm_state->num_symmetric_windows;
+  }
   return absl::WrapUnique(new NcclSymmetricMemory(
-      std::move(comm_state), win, addr, executor, symmetric_window));
+      std::move(comm_state), *window, addr, executor, symmetric_window));
 }
 
 NcclSymmetricMemory::~NcclSymmetricMemory() {

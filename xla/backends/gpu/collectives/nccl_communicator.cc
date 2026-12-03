@@ -373,10 +373,14 @@ NcclCommunicator::CreateSymmetricMemory(se::DeviceAddressBase addr,
                                                   stream_executor_, *cancel_,
                                                   symmetric_window);
         if (!memory.ok()) {
-          absl::MutexLock lock(comm_->mutex);
-          if (comm_->comm == nullptr) {
-            // Registration aborted an uncertain operation. Prevent queued
-            // operations from using the aborted communicator.
+          bool aborted = false;
+          {
+            absl::MutexLock lock(comm_->mutex);
+            aborted = comm_->comm == nullptr;
+          }
+          if (aborted) {
+            // Registration failed and the communicator can no longer be used.
+            // Cancel queued operations that would use it.
             cancel_->Cancel();
           }
         }

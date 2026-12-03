@@ -461,7 +461,8 @@ NcclCollectives::CreateCommunicatorsWithCancel(
       absl::StatusOr<std::unique_ptr<NcclCommunicator>> comm =
           NcclCommunicator::Create(
               stream_executors[i], [&make_comm, i] { return make_comm(i); },
-              cancel, gpu_config.async_execution);
+              cancel, /*is_async=*/gpu_config.async_execution,
+              /*blocking=*/gpu_config.blocking_communicators);
       if (!comm.ok()) {
         LOG(ERROR) << absl::StreamFormat(
             "[%d] [rank=%v] Failed to create NCCL communicator: %v",
@@ -563,7 +564,8 @@ NcclCollectives::SplitCommunicatorsWithCancel(
       absl::StatusOr<std::unique_ptr<NcclCommunicator>> comm =
           NcclCommunicator::Create(
               stream_executors[i], [&make_comm, i] { return make_comm(i); },
-              cancel, gpu_config.async_execution);
+              cancel, /*is_async=*/gpu_config.async_execution,
+              /*blocking=*/gpu_config.blocking_communicators);
       if (!comm.ok()) {
         LOG(ERROR) << absl::StreamFormat(
             "[%d] [rank=%v] Failed to split NCCL communicator: %v",
