@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/pjrt/se/event_pool.h"
 
+#include <atomic>
 #include <memory>
 #include <utility>
 
@@ -35,8 +36,7 @@ EventPool::Handle::~Handle() {
   }
 }
 
-EventPool::EventPool(bool allow_reuse)
-    : allow_reuse_(allow_reuse), next_sequence_number_(1) {}
+EventPool::EventPool(bool allow_reuse) : allow_reuse_(allow_reuse) {}
 
 absl::StatusOr<EventPool::Handle> EventPool::AllocateEvent(
     se::StreamExecutor* executor) {
@@ -58,9 +58,29 @@ absl::StatusOr<EventPool::Handle> EventPool::AllocateEvent(
 }
 
 void EventPool::ThenRecordEvent(se::Stream* stream, EventPool::Handle& handle) {
-  absl::MutexLock lock(mu_sequence_number_);
+  StreamRecordLock* stream_lock = nullptr;
+  {
+    absl::MutexLock lock(mu_stream_locks_);
+    StreamRecordLock& entry = stream_locks_[stream];
+    ++entry.active_recorders;
+    stream_lock = &entry;
+  }
+  struct StreamLockReleaser {
+    EventPool* pool;
+    se::Stream* stream;
+    ~StreamLockReleaser() {
+      absl::MutexLock lock(pool->mu_stream_locks_);
+      auto it = pool->stream_locks_.find(stream);
+      if (it != pool->stream_locks_.end() &&
+          --it->second.active_recorders == 0) {
+        pool->stream_locks_.erase(it);
+      }
+    }
+  } releaser{this, stream};
+  absl::MutexLock lock(stream_lock->mu);
   stream->RecordEvent(handle.event_.get()).IgnoreError();
-  handle.sequence_number_ = next_sequence_number_++;
+  handle.sequence_number_ =
+      next_sequence_number_.fetch_add(1, std::memory_order_relaxed);
 }
 
 absl::StatusOr<EventPool::Handle> EventPool::ThenAllocateAndRecordEvent(

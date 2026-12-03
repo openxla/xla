@@ -16,9 +16,12 @@ limitations under the License.
 #ifndef XLA_PJRT_SE_EVENT_POOL_H_
 #define XLA_PJRT_SE_EVENT_POOL_H_
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <stack>
+#include <unordered_map>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/status/statusor.h"
@@ -63,7 +66,7 @@ class EventPool {
 
     EventPool* pool_ = nullptr;
     std::unique_ptr<se::Event> event_;
-    uint64_t sequence_number_;
+    uint64_t sequence_number_ = 0;
   };
 
   // Initializes a new EventPool. If `allow_reuse` is true, then events will be
@@ -95,8 +98,15 @@ class EventPool {
   std::stack<std::unique_ptr<se::Event>> free_events_
       ABSL_GUARDED_BY(mu_free_events_);
 
-  absl::Mutex mu_sequence_number_;
-  uint64_t next_sequence_number_ ABSL_GUARDED_BY(mu_sequence_number_);
+  struct StreamRecordLock {
+    absl::Mutex mu;
+    size_t active_recorders = 0;
+  };
+
+  std::atomic<uint64_t> next_sequence_number_{1};
+  absl::Mutex mu_stream_locks_;
+  std::unordered_map<se::Stream*, StreamRecordLock> stream_locks_
+      ABSL_GUARDED_BY(mu_stream_locks_);
 };
 
 }  // namespace xla

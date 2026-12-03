@@ -16,6 +16,8 @@ limitations under the License.
 #ifndef XLA_PJRT_SE_LOCAL_DEVICE_STATE_H_
 #define XLA_PJRT_SE_LOCAL_DEVICE_STATE_H_
 
+#include <atomic>
+#include <cstddef>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -238,7 +240,7 @@ class LocalDeviceState {
       absl::AnyInvocable<void() &&> cleanup = {});
 
   size_t GetNextComputeStreamSyncPoint() {
-    return next_compute_stream_sync_point_.load();
+    return next_compute_stream_sync_point_.load(std::memory_order_acquire);
   }
 
   // Allows handing out very cheap event ids (GetNextComputeStreamSyncPoint())
@@ -279,11 +281,10 @@ class LocalDeviceState {
   static constexpr int kNumFixedSizePoolUsageStreams = 4;
   static constexpr int kNumExternalReadyEventStreams = 4;
 
-  absl::Mutex mu_;
-  int next_device_to_host_stream_ ABSL_GUARDED_BY(mu_) = 0;
-  int next_device_to_device_stream_ ABSL_GUARDED_BY(mu_) = 0;
-  int next_fixed_size_pool_usage_stream_ ABSL_GUARDED_BY(mu_) = 0;
-  int next_external_ready_event_stream_ ABSL_GUARDED_BY(mu_) = 0;
+  std::atomic<size_t> next_device_to_host_stream_{0};
+  std::atomic<size_t> next_device_to_device_stream_{0};
+  std::atomic<size_t> next_fixed_size_pool_usage_stream_{0};
+  std::atomic<size_t> next_external_ready_event_stream_{0};
 
   absl::Mutex stream_pool_mu_;
   std::stack<std::unique_ptr<se::Stream>> usage_stream_pool_
@@ -316,9 +317,12 @@ class LocalDeviceState {
   bool allow_delete_before_fulfill_ = true;
   bool host_wait_cross_device_copies_ = false;
 
+  absl::Mutex compute_events_mu_;
   std::atomic<size_t> next_compute_stream_sync_point_{0};
-  size_t base_compute_event_sequence_id_ ABSL_GUARDED_BY(mu_) = 0;
-  std::deque<BufferSequencingEventRef> compute_events_ ABSL_GUARDED_BY(mu_);
+  size_t base_compute_event_sequence_id_ ABSL_GUARDED_BY(compute_events_mu_) =
+      0;
+  std::deque<BufferSequencingEventRef> compute_events_
+      ABSL_GUARDED_BY(compute_events_mu_);
   const DeviceErrorCallback device_error_callback_;
 };
 
