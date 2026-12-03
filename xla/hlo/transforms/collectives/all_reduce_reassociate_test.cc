@@ -1269,58 +1269,74 @@ ENTRY main {
 TEST_F(AllReduceSimplifierTest,
        MultiplePromotedConvertsDoNotInvalidateComputationIteration) {
   constexpr int kNumPromotions = 60;
-  std::string hlo_string = R"(
-HloModule m
+  const Shape bf16_scalar = ShapeUtil::MakeShape(BF16, {});
+  const Shape bf16_shape = ShapeUtil::MakeShape(BF16, {8});
+  const Shape f32_shape = ShapeUtil::MakeShape(F32, {8});
+  const Shape f32_scalar = ShapeUtil::MakeShape(F32, {});
 
-add.1 {
-  x.0 = bf16[] parameter(0)
-  y.0 = bf16[] parameter(1)
-  ROOT add.0 = bf16[] add(x.0, y.0)
-}
+  auto module = std::make_unique<HloModule>("m", HloModuleConfig());
 
-ENTRY main {
-)";
-  std::vector<std::string> add_names;
+  // add.1: the bf16[] add used as the all-reduce's reduce computation.
+  HloComputation::Builder add_builder("add.1");
+  HloInstruction* x0 = add_builder.AddInstruction(
+      HloInstruction::CreateParameter(0, bf16_scalar, "x.0"));
+  HloInstruction* y0 = add_builder.AddInstruction(
+      HloInstruction::CreateParameter(1, bf16_scalar, "y.0"));
+  add_builder.AddInstruction(
+      HloInstruction::CreateBinary(bf16_scalar, HloOpcode::kAdd, x0, y0));
+  HloComputation* add_computation =
+      module->AddEmbeddedComputation(add_builder.Build());
+
+  // main: kNumPromotions independent {all-reduce, all-reduce, convert,
+  // convert, add} chains, matching the hand-written HLO text this replaces.
+  HloComputation::Builder main_builder("main");
+  std::vector<HloInstruction*> adds;
   int param_number = 0;
   for (int i = 0; i < kNumPromotions; ++i) {
-    const std::string p0 = absl::StrCat("p", param_number++);
-    const std::string p1 = absl::StrCat("p", param_number++);
-    const std::string ar0 = absl::StrCat("ar", i, "_0");
-    const std::string ar1 = absl::StrCat("ar", i, "_1");
-    const std::string c0 = absl::StrCat("c", i, "_0");
-    const std::string c1 = absl::StrCat("c", i, "_1");
-    const std::string add_name = absl::StrCat("add_", i);
-    add_names.push_back(add_name);
-    absl::StrAppend(
-        &hlo_string, "  ", p0, " = bf16[8] parameter(", param_number - 2,
-        ")\n  ", p1, " = bf16[8] parameter(", param_number - 1, ")\n  ", ar0,
-        " = bf16[8] all-reduce(", p0,
-        "), replica_groups={}, to_apply=add.1\n  ", ar1,
-        " = bf16[8] all-reduce(", p1,
-        "), replica_groups={}, to_apply=add.1\n  ", c0, " = f32[8] convert(",
-        ar0, ")\n  ", c1, " = f32[8] convert(", ar1, ")\n  ", add_name,
-        " = f32[8] add(", c0, ", ", c1, ")\n\n");
+    HloInstruction* p0 = main_builder.AddInstruction(
+        HloInstruction::CreateParameter(param_number++, bf16_shape,
+                                         absl::StrCat("p", param_number - 1)));
+    HloInstruction* p1 = main_builder.AddInstruction(
+        HloInstruction::CreateParameter(param_number++, bf16_shape,
+                                         absl::StrCat("p", param_number - 1)));
+    HloInstruction* ar0 =
+        main_builder.AddInstruction(HloInstruction::CreateAllReduce(
+            bf16_shape, {p0}, add_computation, /*replica_groups=*/{},
+            /*constrain_layout=*/false, /*channel_id=*/std::nullopt,
+            /*use_global_device_ids=*/false));
+    HloInstruction* ar1 =
+        main_builder.AddInstruction(HloInstruction::CreateAllReduce(
+            bf16_shape, {p1}, add_computation, /*replica_groups=*/{},
+            /*constrain_layout=*/false, /*channel_id=*/std::nullopt,
+            /*use_global_device_ids=*/false));
+    HloInstruction* c0 = main_builder.AddInstruction(
+        HloInstruction::CreateConvert(f32_shape, ar0));
+    HloInstruction* c1 = main_builder.AddInstruction(
+        HloInstruction::CreateConvert(f32_shape, ar1));
+    adds.push_back(main_builder.AddInstruction(
+        HloInstruction::CreateBinary(f32_shape, HloOpcode::kAdd, c0, c1)));
   }
-  absl::StrAppend(&hlo_string, "  ROOT result = (");
-  for (int i = 0; i < kNumPromotions; ++i) {
-    absl::StrAppend(&hlo_string, i == 0 ? "" : ", ", "f32[8]");
-  }
-  absl::StrAppend(&hlo_string, ") tuple(");
-  for (int i = 0; i < kNumPromotions; ++i) {
-    absl::StrAppend(&hlo_string, i == 0 ? "" : ", ", add_names[i]);
-  }
-  absl::StrAppend(&hlo_string, R"()
-}
+  main_builder.AddInstruction(HloInstruction::CreateTuple(adds));
+  module->AddEntryComputation(main_builder.Build());
 
-tail_computation {
-  t0 = f32[] parameter(0)
-  t1 = f32[] parameter(1)
-  ROOT tail_add = f32[] add(t0, t1)
-}
-)");
-  ASSERT_OK_AND_ASSIGN(auto module,
-                       RunPass(hlo_string, /*expect_change=*/true,
-                               /*reassociate_converted_ar=*/true));
+  // tail_computation: an unrelated computation added after `main`, so that
+  // the computation-count check below exercises the historical UAF (RunImpl
+  // used to loop directly over HloModule::computations_, so adding new
+  // computations could grow the vector and leave the loop reading freed
+  // memory under ASan, since `tail_computation` follows `main`).
+  HloComputation::Builder tail_builder("tail_computation");
+  HloInstruction* t0 = tail_builder.AddInstruction(
+      HloInstruction::CreateParameter(0, f32_scalar, "t0"));
+  HloInstruction* t1 = tail_builder.AddInstruction(
+      HloInstruction::CreateParameter(1, f32_scalar, "t1"));
+  tail_builder.AddInstruction(
+      HloInstruction::CreateBinary(f32_scalar, HloOpcode::kAdd, t0, t1));
+  module->AddEmbeddedComputation(tail_builder.Build());
+
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      AllReduceReassociate(/*reassociate_converted_ar=*/true).Run(module.get()));
+  ASSERT_TRUE(changed);
   // If RunImpl's outer loop dereferenced a dangling iterator after
   // HloModule::computations_ reallocated mid-iteration, this would crash
   // (or be flagged by ASAN as a heap-use-after-free) before reaching these
