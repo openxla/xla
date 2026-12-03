@@ -306,16 +306,26 @@ absl::Status ConvertXplaneToProfiledInstructionsProto(
       GetXPlaneLatencyInfo(xplane, hlo_module_info, &hlo_latency_info,
                            &modules_without_fingerprint);
     }
+    // Visit executions in time order so that each instruction's kernels are
+    // recorded in the order they were first launched.
+    std::vector<std::pair<const HloOpInstance*, HloLatencySpan*>> spans;
+    spans.reserve(hlo_latency_info.size());
     for (auto& [key, span] : hlo_latency_info) {
-      SumAndTotal& stats = duration_stats[key.name_and_fingerprint];
-      stats.sum += static_cast<double>(span.end_ps - span.start_ps) / 1e6;
+      spans.emplace_back(&key, &span);
+    }
+    absl::c_stable_sort(spans, [](const auto& a, const auto& b) {
+      return a.second->start_ps < b.second->start_ps;
+    });
+    for (auto& [key, span] : spans) {
+      SumAndTotal& stats = duration_stats[key->name_and_fingerprint];
+      stats.sum += static_cast<double>(span->end_ps - span->start_ps) / 1e6;
       ++stats.total;
       // Kernels on different streams are visited line by line; add them in
       // launch order.
       absl::c_stable_sort(
-          span.kernel_launches,
+          span->kernel_launches,
           [](const auto& a, const auto& b) { return a.first < b.first; });
-      for (const auto& [start_ps, launch] : span.kernel_launches) {
+      for (const auto& [start_ps, launch] : span->kernel_launches) {
         stats.kernels.Add(launch);
       }
     }

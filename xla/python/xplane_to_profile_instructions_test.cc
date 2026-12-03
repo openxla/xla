@@ -554,5 +554,42 @@ TEST(XplaneToProfiledInstructionsProtoTest, RecordsKernelLaunches) {
   EXPECT_FALSE(costs["broken"].has_platform_specific_info());
 }
 
+TEST(XplaneToProfiledInstructionsProtoTest,
+     KeepsKernelLaunchOrderAcrossExecutions) {
+  XSpace xspace;
+  XPlaneBuilder device_plane(xspace.add_planes());
+  device_plane.SetName(GpuPlaneName(0));
+  XLineBuilder stream = device_plane.GetOrCreateLine(30);
+  stream.SetName("gpu stream 1");
+
+  constexpr absl::string_view kDetails =
+      "regs:32 static_shared:0 dynamic_shared:0 grid:1,1,1 block:128,1,1 "
+      "occ_pct:100";
+  // The first execution launches "wide" and then "reduce"; later executions
+  // launch only "reduce". With many later executions, visiting them in hash
+  // map order would almost always record "reduce" first.
+  int64_t first_scope = GetUniqueId();
+  AddDeviceEvent(device_plane, stream, "fusion", "wide", first_scope, 100000,
+                 1000, kDetails);
+  AddDeviceEvent(device_plane, stream, "fusion", "reduce", first_scope, 102000,
+                 1000, kDetails);
+  for (int i = 1; i <= 16; ++i) {
+    AddDeviceEvent(device_plane, stream, "fusion", "reduce", GetUniqueId(),
+                   100000 + i * 10000, 1000, kDetails);
+  }
+
+  tensorflow::profiler::ProfiledInstructionsProto profile_proto;
+  ASSERT_THAT(
+      ConvertXplaneToProfiledInstructionsProto({xspace}, &profile_proto),
+      IsOk());
+  ASSERT_EQ(profile_proto.costs_size(), 1);
+  std::optional<GpuInstructionKernelsProto> fusion =
+      KernelsOf(profile_proto.costs(0));
+  ASSERT_TRUE(fusion.has_value());
+  ASSERT_EQ(fusion->kernels_size(), 2);
+  EXPECT_EQ(fusion->kernels(0).kernel_name(), "wide");
+  EXPECT_EQ(fusion->kernels(1).kernel_name(), "reduce");
+}
+
 }  // namespace
 }  // namespace xla
