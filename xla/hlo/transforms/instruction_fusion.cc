@@ -997,10 +997,16 @@ bool SharesArrayBuffer(const HloInstruction* op,
     const HloInstruction* in_place_operand = consumer->operand(operand_number);
     const HloInstruction* in_place_base =
         StripBitcasts(in_place_operand, pair.first.operand_index);
+    const bool producer_is_bitcast_of_in_place_operand =
+        pair.first.operand_index.empty() &&
+        producer->opcode() == HloOpcode::kBitcast &&
+        producer->operand(0) == in_place_operand;
     // Check if the consumer also has an additional operand that has the same
     // value as the in-place buffer. If so, it's unsafe to fuse.
     for (int i = 0; i < consumer->operand_count(); ++i) {
       if (i != operand_number &&
+          !(producer_is_bitcast_of_in_place_operand &&
+            consumer->operand(i) == producer) &&
           (in_place_operand == consumer->operand(i) ||
            (in_place_base != nullptr &&
             SharesArrayBuffer(consumer->operand(i), in_place_base)))) {
@@ -1010,6 +1016,7 @@ bool SharesArrayBuffer(const HloInstruction* op,
       }
     }
     if (in_place_base != nullptr && producer != in_place_operand &&
+        !producer_is_bitcast_of_in_place_operand &&
         (SharesArrayBuffer(producer, in_place_base) ||
          absl::c_any_of(producer->operands(), [&](const HloInstruction* op) {
            return op != in_place_operand &&
