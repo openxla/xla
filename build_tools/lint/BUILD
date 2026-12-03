@@ -13,39 +13,34 @@
 # limitations under the License.
 # ============================================================================
 
-load("@xla//third_party/rules_python/python:py_binary.bzl", "py_binary")
-load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
+load("//xla:pytype.bzl", "pytype_strict_binary", "pytype_strict_library")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     licenses = ["notice"],
 )
 
-py_library(
+pytype_strict_library(
     name = "check_contents",
     srcs = ["check_contents.py"],
-    type_checking = True,
     deps = [":diff_parser"],
 )
 
-py_library(
+pytype_strict_library(
     name = "check_header_guards",
     srcs = ["check_header_guards.py"],
-    type_checking = True,
 )
 
-py_library(
+pytype_strict_library(
     name = "diff_parser",
     srcs = ["diff_parser.py"],
-    type_checking = True,
     visibility = ["//visibility:public"],
 )
 
-py_library(
+pytype_strict_library(
     name = "generate_compile_commands",
     srcs = ["generate_compile_commands.py"],
-    type_checking = True,
 )
 
 py_test(
@@ -96,16 +91,14 @@ py_test(
     ],
 )
 
-py_binary(
+pytype_strict_binary(
     name = "tags",
     srcs = ["tags.py"],
-    type_checking = True,
 )
 
-py_library(
+pytype_strict_library(
     name = "check_dwyu",
     srcs = ["check_dwyu.py"],
-    type_checking = True,
 )
 
 py_test(
@@ -116,10 +109,9 @@ py_test(
     ],
 )
 
-py_library(
+pytype_strict_library(
     name = "run_dwyu",
     srcs = ["run_dwyu.py"],
-    type_checking = True,
 )
 
 py_test(
