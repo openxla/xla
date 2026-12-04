@@ -60,6 +60,7 @@ limitations under the License.
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/layout.h"
+#include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/pjrt/common_pjrt_client.h"
@@ -1628,6 +1629,175 @@ TEST_F(CrossDeviceCopyTest, PropagatesPeerDependencyError) {
   d1_event.SetError(absl::InternalError("peer error"));
   EXPECT_THAT(dst_->ToLiteral().Await(),
               StatusIs(absl::StatusCode::kInternal, HasSubstr("peer error")));
+}
+
+absl::StatusOr<CommonPjRtClient::CopySource> CreateCopySource(PjRtBuffer& buf) {
+  return absl::down_cast<CommonPjRtBufferImpl*>(&buf)->CreateCopySource();
+}
+
+TEST(StreamExecutorGpuClientMultiGpuTest, TwoPhaseCopyPendingSource) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtClient> client,
+      GetStreamExecutorGpuClient(GetTestGpuClientOptions(/*num_devices=*/2)));
+  ASSERT_GE(client->addressable_devices().size(), 2);
+  auto* const common_client = absl::down_cast<CommonPjRtClient*>(client.get());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * d0_mem,
+      client->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * d1_mem,
+      client->addressable_devices()[1]->default_memory_space());
+
+  const Literal literal =
+      LiteralUtil::CreateR2<int32_t>({{1, 2, 3}, {4, 5, 6}});
+  const PjRtClient::ShapeSpec shape_spec{literal.shape().element_type(),
+                                         DimensionVector{2, 3}};
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtClient::AsyncHostToDeviceTransferManager> h2d,
+      client->CreateBuffersForAsyncHostToDevice(
+          {shape_spec}, /*device_layouts=*/std::nullopt, d0_mem));
+  std::unique_ptr<PjRtBuffer> src_buf = h2d->RetrieveBuffer(0);
+  ASSERT_OK_AND_ASSIGN((auto [dst_buf, dst]),
+                       common_client->CreateCopyDestination(
+                           literal.shape(), d1_mem, /*layout=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource src,
+                       CreateCopySource(*src_buf));
+  std::move(src).CopyTo(std::move(dst));
+  src_buf.reset();
+  EXPECT_FALSE(dst_buf->GetReadyFuture().IsReady());
+
+  absl::Notification h2d_done;
+  ASSERT_OK(
+      h2d->TransferLiteralToBuffer(0, literal, [&] { h2d_done.Notify(); }));
+  h2d_done.WaitForNotification();
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> out,
+                       dst_buf->ToLiteral().Await());
+  EXPECT_EQ(*out, literal);
+}
+
+TEST(StreamExecutorGpuClientMultiGpuTest,
+     TwoPhaseCopyDroppedSourceAllowsDonation) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtClient> client,
+      GetStreamExecutorGpuClient(GetTestGpuClientOptions(/*num_devices=*/2)));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * d0_mem,
+      client->addressable_devices()[0]->default_memory_space());
+
+  const Literal literal =
+      LiteralUtil::CreateR2<int32_t>({{1, 2, 3}, {4, 5, 6}});
+  const Literal overwrite =
+      LiteralUtil::CreateR2<int32_t>({{7, 8, 9}, {10, 11, 12}});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> src_buf,
+                       client->BufferFromHostLiteral(literal, d0_mem));
+  {
+    ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource unused_src,
+                         CreateCopySource(*src_buf));
+  }
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> overwrite_buf,
+                       client->BufferFromHostLiteral(overwrite, d0_mem));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> reused_buf,
+      overwrite_buf->CopyToMemorySpace(/*donated_dst=*/src_buf.get()));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> reused_out,
+                       reused_buf->ToLiteral().Await());
+  EXPECT_EQ(*reused_out, overwrite);
+}
+
+TEST(StreamExecutorGpuClientMultiGpuTest,
+     TwoPhaseCopyUnpinnedHostPreservesLayout) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtClient> client,
+      GetStreamExecutorGpuClient(GetTestGpuClientOptions(/*num_devices=*/2)));
+  auto* const common_client = absl::down_cast<CommonPjRtClient*>(client.get());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * d0_mem,
+      client->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * d0_unpinned,
+      client->addressable_devices()[0]->memory_space_by_kind("unpinned_host"));
+
+  const Literal literal =
+      LiteralUtil::CreateR2<int32_t>({{1, 2, 3}, {4, 5, 6}});
+  const Layout ascending = LayoutUtil::MakeLayout({0, 1});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> unpinned_src_buf,
+      client->BufferFromHostLiteral(literal, d0_unpinned, &ascending));
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource h2d_src,
+                       CreateCopySource(*unpinned_src_buf));
+  ASSERT_OK_AND_ASSIGN((auto [dev_buf, h2d_dst]),
+                       common_client->CreateCopyDestination(
+                           literal.shape(), d0_mem, &ascending));
+  std::move(h2d_src).CopyTo(std::move(h2d_dst));
+  EXPECT_TRUE(Layout::Equal().IgnoreMemorySpace()(
+      dev_buf->on_device_shape().layout(), ascending));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> dev_out,
+                       dev_buf->ToLiteral().Await());
+  EXPECT_EQ(*dev_out, literal);
+
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource d2h_src,
+                       CreateCopySource(*dev_buf));
+  ASSERT_OK_AND_ASSIGN((auto [unpinned_dst_buf, d2h_dst]),
+                       common_client->CreateCopyDestination(
+                           literal.shape(), d0_unpinned, &ascending));
+  std::move(d2h_src).CopyTo(std::move(d2h_dst));
+  EXPECT_TRUE(Layout::Equal().IgnoreMemorySpace()(
+      unpinned_dst_buf->on_device_shape().layout(), ascending));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> unpinned_out,
+                       unpinned_dst_buf->ToLiteral().Await());
+  EXPECT_EQ(*unpinned_out, literal);
+}
+
+TEST(StreamExecutorGpuClientMultiGpuTest, TwoPhaseCopyDonatedDestination) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtClient> client,
+      GetStreamExecutorGpuClient(GetTestGpuClientOptions(/*num_devices=*/2)));
+  ASSERT_GE(client->addressable_devices().size(), 2);
+  CommonPjRtClient* const common_client =
+      absl::down_cast<CommonPjRtClient*>(client.get());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * d0_mem,
+      client->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * d1_mem,
+      client->addressable_devices()[1]->default_memory_space());
+
+  const Literal old_lit = LiteralUtil::CreateR2<int32_t>({{1, 2}, {3, 4}});
+  const Literal new_lit = LiteralUtil::CreateR2<int32_t>({{10, 20}, {30, 40}});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> src_buf,
+                       client->BufferFromHostLiteral(new_lit, d0_mem));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> donated_buf,
+                       client->BufferFromHostLiteral(old_lit, d1_mem));
+  ASSERT_THAT(donated_buf->GetReadyFuture().Await(), absl_testing::IsOk());
+  void* donated_ptr = nullptr;
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer::ExternalReference> ext_ref,
+                         donated_buf->AcquireExternalReference());
+    donated_ptr = ext_ref->OpaqueDeviceMemoryDataPointer();
+  }
+
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource prior_read,
+                       CreateCopySource(*donated_buf));
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource src,
+                       CreateCopySource(*src_buf));
+  ASSERT_OK_AND_ASSIGN((auto [dst_buf, dst]),
+                       common_client->CreateCopyDestination(donated_buf.get()));
+  EXPECT_TRUE(donated_buf->IsDeleted());
+  std::move(src).CopyTo(std::move(dst));
+
+  ASSERT_OK_AND_ASSIGN((auto [reader_buf, reader_dst]),
+                       common_client->CreateCopyDestination(
+                           old_lit.shape(), d0_mem, /*layout=*/nullptr));
+  std::move(prior_read).CopyTo(std::move(reader_dst));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> reader_out,
+                       reader_buf->ToLiteral().Await());
+  EXPECT_EQ(*reader_out, old_lit);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> dst_out,
+                       dst_buf->ToLiteral().Await());
+  EXPECT_EQ(*dst_out, new_lit);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer::ExternalReference> ext_ref,
+                       dst_buf->AcquireExternalReference());
+  EXPECT_EQ(ext_ref->OpaqueDeviceMemoryDataPointer(), donated_ptr);
 }
 
 }  // namespace

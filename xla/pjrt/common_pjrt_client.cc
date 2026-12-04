@@ -4910,63 +4910,48 @@ static absl::AnyInvocable<void(absl::Status) &&> ToAllocationCallback(
   };
 }
 
-static absl::Status CommonCopyToMemorySpace(
-    CommonPjRtBuffer* src_buffer, PjRtMemorySpace* dst_memory_space,
-    std::shared_ptr<const xla::Shape> dst_shape,
+static std::optional<std::string> GetCurrentCopyDebugInfo(
+    const CommonPjRtClient& client) {
+  if (!client.event_tracking_enabled()) {
+    return std::nullopt;
+  }
+  const tsl::profiler::MemoryDebugAnnotation& current_anno =
+      tsl::profiler::ScopedMemoryDebugAnnotation::CurrentAnnotation();
+  if (!current_anno.pending_op_name.empty() &&
+      !current_anno.pending_region_type.empty()) {
+    return absl::StrCat(current_anno.pending_op_name, " ",
+                        current_anno.pending_region_type);
+  }
+  return std::nullopt;
+}
+
+static std::string FormatCopyEventDescription(const CommonPjRtClient& client,
+                                              absl::string_view prefix) {
+  if (!client.event_tracking_enabled()) {
+    return std::string();
+  }
+  return absl::StrCat(prefix,
+                      " Op:", GetCurrentCopyDebugInfo(client).value_or(""));
+}
+
+// Allocates `dst_raw_buffer` if null, or validates its byte size when reusing a
+// donated destination buffer. Creates `definition_event_promise` and wraps
+// `dst_raw_buffer` in `dst_buffer`.
+static absl::Status AllocateCopyDestinationBuffer(
+    CommonPjRtClient* dst_client, PjRtMemorySpace* dst_memory_space,
+    const std::shared_ptr<const xla::Shape>& dst_shape,
+    absl::string_view event_desc,
+    const ::tsl::AsyncValueRef<bool>& allocation_event,
     PjRtDeviceEventPromiseRef& definition_event_promise,
-    PjRtDeviceEventPromiseRef& src_usage_event_promise,
-    PjRtRawBufferRef& src_raw_buffer, PjRtRawBufferRef& dst_raw_buffer,
-    std::unique_ptr<PjRtBuffer>& dst_buffer,
-    PjRtDeviceEventRefVector& definition_events,
-    ::tsl::AsyncValueRef<bool>& allocation_event) {
-  auto* src_memory_space = src_buffer->memory_space();
-  CommonPjRtClient* const src_client =
-      absl::down_cast<CommonPjRtClient*>(src_buffer->client());
-  CommonPjRtClient* const dst_client =
-      dynamic_cast<CommonPjRtClient*>(dst_memory_space->client());
-  if (!dst_client) {
-    return absl::InvalidArgumentError(
-        "CommonCopyToMemorySpace only supported across CommonPjRtClient "
-        "subclassed clients");
-  }
-  ABSL_ASSIGN_OR_RETURN(
-      const int64_t on_device_bytes_count,
-      dst_client->GetOnDeviceBytesCount(dst_memory_space, *dst_shape));
-
-  std::optional<std::string> debug_info = std::nullopt;
-  if (dst_client->event_tracking_enabled()) {
-    const auto& current_anno =
-        tsl::profiler::ScopedMemoryDebugAnnotation::CurrentAnnotation();
-    if (!current_anno.pending_op_name.empty() &&
-        !current_anno.pending_region_type.empty()) {
-      debug_info = std::make_optional<std::string>(absl::StrCat(
-          current_anno.pending_op_name, " ", current_anno.pending_region_type));
-    }
-  }
-
-  static std::atomic<uint64_t> start_transfer_id = []() {
-    absl::BitGen bits;
-    return absl::Uniform<uint64_t>(bits);
-  }();
-  uint64_t transfer_id = start_transfer_id.fetch_add(1);
-
-  allocation_event = dst_client->CreateAllocationEventForTransfers(
-      dst_memory_space, debug_info);
-  PjRtDeviceEventRef definition_event;
-  if (dst_client->event_tracking_enabled()) {
+    PjRtRawBufferRef& dst_raw_buffer, std::unique_ptr<PjRtBuffer>& dst_buffer) {
+  absl::Status status = [&]() -> absl::Status {
+    ABSL_ASSIGN_OR_RETURN(
+        const int64_t on_device_bytes_count,
+        dst_client->GetOnDeviceBytesCount(dst_memory_space, *dst_shape));
+    PjRtDeviceEventRef definition_event;
     ABSL_ASSIGN_OR_RETURN(
         std::tie(definition_event_promise, definition_event),
-        dst_client->CreateLinkedEventPromise(
-            dst_memory_space,
-            absl::StrCat("CopyToMemorySpace CrossDeviceSink: ", transfer_id,
-                         " Op:", debug_info.value_or(""))));
-  } else {
-    ABSL_ASSIGN_OR_RETURN(
-        std::tie(definition_event_promise, definition_event),
-        dst_client->CreateLinkedEventPromise(dst_memory_space, ""));
-  }
-
-  auto status = [&]() -> absl::Status {
+        dst_client->CreateLinkedEventPromise(dst_memory_space, event_desc));
     if (dst_raw_buffer) {
       if (dst_raw_buffer->GetOnDeviceSizeInBytes() != on_device_bytes_count) {
         return InvalidArgument(
@@ -4984,37 +4969,125 @@ static absl::Status CommonCopyToMemorySpace(
         dst_buffer,
         dst_client->DefineBuffer(dst_shape, dst_memory_space, dst_raw_buffer,
                                  {std::move(definition_event)}));
-    ABSL_RETURN_IF_ERROR(src_buffer->AcquireScopedRawBuffer(
-        [&](PjRtRawBufferRef buf_raw_buffer,
-            PjRtDeviceEventRefVector buf_definition_events)
-            -> absl::StatusOr<PjRtDeviceEventRef> {
-          src_raw_buffer = std::move(buf_raw_buffer);
-          PjRtDeviceEventRef usage_event;
-          if (definition_events.empty()) {
-            definition_events = std::move(buf_definition_events);
-          } else {
-            ConsumeEvents(std::move(buf_definition_events),
-                          [&](PjRtDeviceEventRef&& ev) {
-                            definition_events.push_back(std::move(ev));
-                          });
-          }
-          if (src_client->event_tracking_enabled()) {
-            ABSL_ASSIGN_OR_RETURN(
-                std::tie(src_usage_event_promise, usage_event),
-                dst_client->CreateLinkedEventPromise(
-                    src_memory_space,
-                    absl::StrCat(
-                        "CopyToMemorySpace CrossDeviceSrc: ", transfer_id,
-                        " Op:", debug_info.value_or(""))));
-          } else {
-            ABSL_ASSIGN_OR_RETURN(
-                std::tie(src_usage_event_promise, usage_event),
-                dst_client->CreateLinkedEventPromise(src_memory_space, ""));
-          }
-          return usage_event;
-        }));
     return absl::OkStatus();
   }();
+  if (!status.ok()) {
+    if (allocation_event) {
+      allocation_event.SetError(status);
+    }
+    if (definition_event_promise) {
+      definition_event_promise.SetError(status);
+    }
+  }
+  return status;
+}
+
+// Acquires a scoped raw-buffer read hold on `src_buffer`, appending its
+// definition events to `definition_events` and creating a linked usage event.
+static absl::Status AcquireCopySourceBuffer(
+    CommonPjRtBuffer* src_buffer, CommonPjRtClient* event_client,
+    absl::string_view event_desc, PjRtRawBufferRef& src_raw_buffer,
+    PjRtDeviceEventRefVector& definition_events,
+    PjRtDeviceEventPromiseRef& src_usage_event_promise) {
+  PjRtMemorySpace* const src_memory_space = src_buffer->memory_space();
+  return src_buffer->AcquireScopedRawBuffer(
+      [&](PjRtRawBufferRef buf_raw_buffer,
+          PjRtDeviceEventRefVector buf_definition_events)
+          -> absl::StatusOr<PjRtDeviceEventRef> {
+        src_raw_buffer = std::move(buf_raw_buffer);
+        if (definition_events.empty()) {
+          definition_events = std::move(buf_definition_events);
+        } else {
+          ConsumeEvents(std::move(buf_definition_events),
+                        [&](PjRtDeviceEventRef&& ev) {
+                          definition_events.push_back(std::move(ev));
+                        });
+        }
+        PjRtDeviceEventRef usage_event;
+        ABSL_ASSIGN_OR_RETURN(std::tie(src_usage_event_promise, usage_event),
+                              event_client->CreateLinkedEventPromise(
+                                  src_memory_space, event_desc));
+        return usage_event;
+      });
+}
+
+// Forwards a source definition error when the source has no backing raw buffer.
+static void PropagateNullSourceRawBufferError(
+    CommonPjRtClient* src_client, PjRtRawBufferRef dst_raw_buffer,
+    PjRtDeviceEventRefVector definition_events,
+    PjRtDeviceEventPromiseRef definition_event_promise,
+    PjRtDeviceEventPromiseRef src_usage_event_promise,
+    ::tsl::AsyncValueRef<bool> allocation_event) {
+  PjRtDeviceEventSpan deps_span(definition_events);
+  xla::ExecuteWhenReady(
+      deps_span, src_client->async_work_runner(),
+      [dst_raw_buffer = std::move(dst_raw_buffer),
+       definition_events = std::move(definition_events),
+       definition_event_promise = std::move(definition_event_promise),
+       src_usage_event_promise = std::move(src_usage_event_promise),
+       allocation_event = std::move(allocation_event)]() mutable {
+        auto set_error = [&](absl::Status status) {
+          if (allocation_event) {
+            allocation_event.SetError(status);
+          }
+          definition_event_promise.SetError(status);
+          src_usage_event_promise.SetError(status);
+        };
+        absl::Status status = xla::GetErrors(definition_events);
+        if (!status.ok()) {
+          set_error(status);
+          return;
+        }
+        set_error(
+            absl::InternalError("src_raw_buffer is nullptr for copy but no "
+                                "definition events were errors."));
+      });
+}
+
+static absl::Status CommonCopyToMemorySpace(
+    CommonPjRtBuffer* src_buffer, PjRtMemorySpace* dst_memory_space,
+    std::shared_ptr<const xla::Shape> dst_shape,
+    PjRtDeviceEventPromiseRef& definition_event_promise,
+    PjRtDeviceEventPromiseRef& src_usage_event_promise,
+    PjRtRawBufferRef& src_raw_buffer, PjRtRawBufferRef& dst_raw_buffer,
+    std::unique_ptr<PjRtBuffer>& dst_buffer,
+    PjRtDeviceEventRefVector& definition_events,
+    ::tsl::AsyncValueRef<bool>& allocation_event) {
+  CommonPjRtClient* const src_client =
+      absl::down_cast<CommonPjRtClient*>(src_buffer->client());
+  CommonPjRtClient* const dst_client =
+      dynamic_cast<CommonPjRtClient*>(dst_memory_space->client());
+  if (!dst_client) {
+    return absl::InvalidArgumentError(
+        "CommonCopyToMemorySpace only supported across CommonPjRtClient "
+        "subclassed clients");
+  }
+
+  const std::optional<std::string> debug_info =
+      GetCurrentCopyDebugInfo(*dst_client);
+  static std::atomic<uint64_t> start_transfer_id = []() {
+    absl::BitGen bits;
+    return absl::Uniform<uint64_t>(bits);
+  }();
+  const uint64_t transfer_id =
+      start_transfer_id.fetch_add(1, std::memory_order_relaxed);
+  allocation_event = dst_client->CreateAllocationEventForTransfers(
+      dst_memory_space, debug_info);
+  ABSL_RETURN_IF_ERROR(AllocateCopyDestinationBuffer(
+      dst_client, dst_memory_space, dst_shape,
+      dst_client->event_tracking_enabled()
+          ? absl::StrCat("CopyToMemorySpace CrossDeviceSink: ", transfer_id,
+                         " Op:", debug_info.value_or(""))
+          : std::string(),
+      allocation_event, definition_event_promise, dst_raw_buffer, dst_buffer));
+
+  absl::Status status = AcquireCopySourceBuffer(
+      src_buffer, dst_client,
+      src_client->event_tracking_enabled()
+          ? absl::StrCat("CopyToMemorySpace CrossDeviceSrc: ", transfer_id,
+                         " Op:", debug_info.value_or(""))
+          : std::string(),
+      src_raw_buffer, definition_events, src_usage_event_promise);
   if (!status.ok()) {
     if (allocation_event) {
       allocation_event.SetError(status);
@@ -5024,30 +5097,10 @@ static absl::Status CommonCopyToMemorySpace(
   }
 
   if (!src_raw_buffer) {
-    PjRtDeviceEventSpan deps_span(definition_events);
-    xla::ExecuteWhenReady(
-        deps_span, src_client->async_work_runner(),
-        [dst_raw_buffer = std::move(dst_raw_buffer),
-         definition_events = std::move(definition_events),
-         definition_event_promise = std::move(definition_event_promise),
-         src_usage_event_promise = std::move(src_usage_event_promise),
-         allocation_event = std::move(allocation_event)]() mutable {
-          auto set_error = [&](absl::Status status) {
-            if (allocation_event) {
-              allocation_event.SetError(status);
-            }
-            definition_event_promise.SetError(status);
-            src_usage_event_promise.SetError(status);
-          };
-          absl::Status status = xla::GetErrors(definition_events);
-          if (!status.ok()) {
-            set_error(status);
-            return;
-          }
-          set_error(
-              absl::InternalError("src_raw_buffer is nullptr for copy but no "
-                                  "definition events were errors."));
-        });
+    PropagateNullSourceRawBufferError(
+        src_client, std::move(dst_raw_buffer), std::move(definition_events),
+        std::move(definition_event_promise), std::move(src_usage_event_promise),
+        std::move(allocation_event));
   }
 
   return absl::OkStatus();
@@ -5360,6 +5413,209 @@ static void ScheduleOrBypassCopyTo(
         definition_event_promise.SetReady();
         src_usage_event_promise.SetReady();
       });
+}
+
+CommonPjRtClient::CopyDestination::~CopyDestination() {
+  if (definition_event_promise_) {
+    std::move(*this).SetError(
+        absl::CancelledError("CopyDestination destroyed before fulfillment"));
+  }
+}
+
+void CommonPjRtClient::CopyDestination::SetError(absl::Status error) && {
+  CHECK(definition_event_promise_);
+  CHECK(!error.ok());
+  PjRtDeviceEventPromiseRef promise = std::move(definition_event_promise_);
+  on_device_shape_.reset();
+  if (!dependency_events_.empty()) {
+    raw_buffer_.release()->DecrefAfter(std::move(dependency_events_));
+  } else {
+    raw_buffer_.reset();
+  }
+  promise.SetError(std::move(error));
+}
+
+CommonPjRtClient::CopySource::~CopySource() {
+  if (usage_event_promise_) {
+    // Mark the unconsumed usage event ready so subsequent donations of the
+    // source buffer do not inherit a cancellation or compatibility error.
+    PjRtDeviceEventPromiseRef promise = std::move(usage_event_promise_);
+    on_device_shape_.reset();
+    memory_space_ = nullptr;
+    raw_buffer_.reset();
+    definition_events_ = PjRtDeviceEventRefVector();
+    promise.SetReady();
+  }
+}
+
+// Appends `dst_events` to `definition_events`, skipping `self_usage_event`
+// when non-null so a source donated into its own `CopyDestination` does not
+// wait on itself.
+static void AppendDestinationEvents(PjRtDeviceEventRefVector& definition_events,
+                                    PjRtDeviceEventRefVector dst_events,
+                                    const void* self_usage_event) {
+  ConsumeEvents(std::move(dst_events), [&](PjRtDeviceEventRef&& ev) {
+    if (ev && ev.ptr().ToC().device_event != self_usage_event) {
+      definition_events.push_back(std::move(ev));
+    }
+  });
+}
+
+void CommonPjRtClient::CopySource::CopyTo(CopyDestination dst) && {
+  CHECK(usage_event_promise_);
+  CHECK(dst.definition_event_promise_);
+  absl::Status status = [&]() -> absl::Status {
+    CopySource src = std::move(*this);
+    PjRtMemorySpace* const dst_memory_space = dst.raw_buffer_->memory_space();
+    if (dst_memory_space->client() != src.memory_space_->client()) {
+      return InvalidArgument(
+          "CopySource::CopyTo requires source and destination on the same "
+          "CommonPjRtClient");
+    }
+    if (src.raw_buffer_ == nullptr) {
+      CommonPjRtClient* const src_client =
+          absl::down_cast<CommonPjRtClient*>(src.memory_space_->client());
+      AppendDestinationEvents(src.definition_events_,
+                              std::move(dst.dependency_events_),
+                              /*self_usage_event=*/nullptr);
+      dst.on_device_shape_.reset();
+      PropagateNullSourceRawBufferError(
+          src_client, std::move(dst.raw_buffer_),
+          std::move(src.definition_events_),
+          std::move(dst.definition_event_promise_),
+          std::move(src.usage_event_promise_), /*allocation_event=*/{});
+      return absl::OkStatus();
+    }
+    if (!Shape::Equal().IgnoreMemorySpaceInLayout()(*dst.on_device_shape_,
+                                                    *src.on_device_shape_)) {
+      // Note: error buffers may have a default layout that differs from `dst`.
+      ABSL_RETURN_IF_ERROR(
+          xla::GetErrors(PjRtDeviceEventSpan(src.definition_events_)));
+      return InvalidArgument(
+          "CopySource::CopyTo requires matching on-device shapes; source=%s, "
+          "destination=%s",
+          src.on_device_shape_->ToString(/*print_layout=*/true),
+          dst.on_device_shape_->ToString(/*print_layout=*/true));
+    }
+    if (src.raw_buffer_->GetOnDeviceSizeInBytes() !=
+        dst.raw_buffer_->GetOnDeviceSizeInBytes()) {
+      return InvalidArgument("CopySource::CopyTo byte size mismatch: %d vs %d",
+                             src.raw_buffer_->GetOnDeviceSizeInBytes(),
+                             dst.raw_buffer_->GetOnDeviceSizeInBytes());
+    }
+    if (!dst.dependency_events_.empty()) {
+      AppendDestinationEvents(
+          src.definition_events_, std::move(dst.dependency_events_),
+          src.usage_event_promise_.event().ToC().device_event);
+    }
+    dst.on_device_shape_.reset();
+    ScheduleOrBypassCopyTo(
+        std::move(src.raw_buffer_), std::move(dst.raw_buffer_),
+        dst_memory_space, std::move(src.definition_events_),
+        std::move(dst.definition_event_promise_),
+        std::move(src.usage_event_promise_), /*allocation_event=*/{});
+    return absl::OkStatus();
+  }();
+  if (!status.ok()) {
+    std::move(dst).SetError(std::move(status));
+  }
+}
+
+absl::StatusOr<
+    std::pair<std::unique_ptr<PjRtBuffer>, CommonPjRtClient::CopyDestination>>
+CommonPjRtClient::CreateCopyDestination(const Shape& shape,
+                                        PjRtMemorySpace* memory_space,
+                                        const Layout* layout) {
+  tsl::profiler::TraceMe traceme("CreateCopyDestination");
+  if (shape.IsTuple()) {
+    return InvalidArgument(
+        "Tuples are not supported in CommonPjRtClient::CreateCopyDestination");
+  }
+  if (memory_space == nullptr || memory_space->client() != this) {
+    return absl::InvalidArgumentError(
+        "Memory space is not attached to this client");
+  }
+  ABSL_ASSIGN_OR_RETURN(Shape device_shape, MakeDefaultShapeForMemorySpace(
+                                                memory_space, shape, layout));
+  std::shared_ptr<const Shape> shared_shape =
+      std::make_shared<const Shape>(std::move(device_shape));
+
+  // Pass an empty `allocation_event` so destination memory is allocated on the
+  // calling thread in caller dispatch order.
+  PjRtDeviceEventPromiseRef definition_event_promise;
+  PjRtRawBufferRef dst_raw_buffer;
+  std::unique_ptr<PjRtBuffer> dst_buffer;
+  ABSL_RETURN_IF_ERROR(AllocateCopyDestinationBuffer(
+      this, memory_space, shared_shape,
+      FormatCopyEventDescription(*this, "CreateCopyDestination"),
+      /*allocation_event=*/{}, definition_event_promise, dst_raw_buffer,
+      dst_buffer));
+  return std::make_pair(
+      std::move(dst_buffer),
+      CopyDestination(std::move(shared_shape), std::move(dst_raw_buffer),
+                      /*dependency_events=*/{},
+                      std::move(definition_event_promise)));
+}
+
+absl::StatusOr<
+    std::pair<std::unique_ptr<PjRtBuffer>, CommonPjRtClient::CopyDestination>>
+CommonPjRtClient::CreateCopyDestination(PjRtBuffer* donated_dst) {
+  tsl::profiler::TraceMe traceme("CreateCopyDestination_Donated");
+  CommonPjRtBufferImpl* const common_donated_dst =
+      dynamic_cast<CommonPjRtBufferImpl*>(donated_dst);
+  if (common_donated_dst == nullptr) {
+    return absl::InvalidArgumentError(
+        "CreateCopyDestination requires a donated buffer backed by "
+        "CommonPjRtBufferImpl");
+  }
+  PjRtMemorySpace* const memory_space = common_donated_dst->memory_space();
+  if (memory_space->client() != this) {
+    return absl::InvalidArgumentError(
+        "Donated buffer is not attached to this client");
+  }
+
+  CommonPjRtBuffer::ScopedHold hold = common_donated_dst->GetBufferWithHold(
+      CommonPjRtBuffer::ScopedHold::kDonation);
+  if (!hold.ok()) {
+    return InvalidArgument("Invalid buffer passed to CreateCopyDestination: %s",
+                           hold.status().ToString());
+  }
+  PjRtRawBufferRef dst_raw_buffer = hold.buffer()->raw_buffer();
+  if (dst_raw_buffer == nullptr) {
+    return InvalidArgument(
+        "Donated buffer passed to CreateCopyDestination has no backing raw "
+        "buffer");
+  }
+
+  PjRtDeviceEventPromiseRef definition_event_promise;
+  std::unique_ptr<PjRtBuffer> dst_buffer;
+  ABSL_RETURN_IF_ERROR(AllocateCopyDestinationBuffer(
+      this, memory_space, common_donated_dst->on_device_shape_,
+      FormatCopyEventDescription(*this, "CreateCopyDestination"),
+      /*allocation_event=*/{}, definition_event_promise, dst_raw_buffer,
+      dst_buffer));
+  PjRtDeviceEventRefVector dependency_events =
+      hold.buffer()->GetAsyncValueDefinitionAndUsageDeviceEvents();
+  hold.ConfirmDonation();
+  return std::make_pair(
+      std::move(dst_buffer),
+      CopyDestination(common_donated_dst->on_device_shape_,
+                      std::move(dst_raw_buffer), std::move(dependency_events),
+                      std::move(definition_event_promise)));
+}
+
+absl::StatusOr<CommonPjRtClient::CopySource>
+CommonPjRtBufferImpl::CreateCopySource() {
+  tsl::profiler::TraceMe traceme("CreateCopySource");
+  PjRtRawBufferRef src_raw_buffer;
+  PjRtDeviceEventRefVector definition_events;
+  PjRtDeviceEventPromiseRef src_usage_event_promise;
+  ABSL_RETURN_IF_ERROR(AcquireCopySourceBuffer(
+      this, client(), FormatCopyEventDescription(*client(), "CreateCopySource"),
+      src_raw_buffer, definition_events, src_usage_event_promise));
+  return CommonPjRtClient::CopySource(
+      on_device_shape_, memory_space(), std::move(src_raw_buffer),
+      std::move(definition_events), std::move(src_usage_event_promise));
 }
 
 absl::StatusOr<std::unique_ptr<PjRtBuffer>>
