@@ -267,6 +267,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
       DebugOptions::LIBRARY_FUSION_TYPE_REDUCE);
 
   opts.set_xla_cpu_parallel_codegen_split_count(32);
+  opts.set_xla_cpu_aot_emit_shared_object(false);
   opts.set_xla_cpu_scheduler_type(DebugOptions::CPU_SCHEDULER_TYPE_DEFAULT);
   opts.set_xla_cpu_prefer_vector_width(256);
   opts.set_xla_cpu_max_isa("");
@@ -368,6 +369,8 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
 
   opts.set_xla_gpu_temp_buffer_use_separate_color(false);
   opts.set_xla_gpu_temp_buffer_use_collective_color(true);
+  opts.set_xla_gpu_experimental_temp_buffer_mode(
+      DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
   opts.set_xla_gpu_require_exclusive_lock(false);
 
   opts.set_xla_gpu_redzone_padding_bytes(8 * 1024 * 1024);
@@ -617,11 +620,9 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_gxl_scratch_size_bytes(64 * 1024 * 1024);
   opts.set_xla_gpu_enable_persistent_symmetric_memory(false);
   opts.set_xla_gpu_experimental_enable_raft_for_stable_topk(true);
-  opts.set_xla_gpu_experimental_enable_raft_u64_radix(false);
   opts.set_xla_gpu_experimental_enable_tensor_ir(false);
-  opts.set_xla_gpu_experimental_enable_triton_scan(true);
   opts.set_xla_gpu_experimental_enable_reduction_dimension_tiling(true);
-  opts.set_xla_gpu_experimental_multi_phase_fusion(false);
+  opts.set_xla_gpu_experimental_multi_phase_fusion(true);
   opts.set_xla_gpu_enable_nontemporal_hints(false);
   opts.set_xla_gpu_disable_layout_normalization(false);
   opts.set_xla_gpu_async_copy_min_bytes(-1);
@@ -1014,6 +1015,19 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
           return false;
         }
         debug_options->set_xla_gpu_command_buffer_update_mode(mode);
+        return true;
+      };
+
+  // Custom "sub-parser" lambda for `xla_gpu_experimental_temp_buffer_mode`.
+  auto setter_for_xla_gpu_experimental_temp_buffer_mode =
+      [debug_options](const std::string& value) {
+        DebugOptions::TempBufferMode mode;
+        if (!DebugOptions::TempBufferMode_Parse(absl::AsciiStrToUpper(value),
+                                                &mode) ||
+            mode == DebugOptions::TEMP_BUFFER_MODE_UNSPECIFIED) {
+          return false;
+        }
+        debug_options->set_xla_gpu_experimental_temp_buffer_mode(mode);
         return true;
       };
 
@@ -1776,6 +1790,12 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         debug_options->xla_cpu_parallel_codegen_split_count(),
         "Split LLVM module into at most this many parts before codegen to "
         "enable parallel compilation for the CPU backend."));
+    flag_list->push_back(tsl::Flag(
+        "xla_cpu_aot_emit_shared_object",
+        bool_setter_for(&DebugOptions::set_xla_cpu_aot_emit_shared_object),
+        debug_options->xla_cpu_aot_emit_shared_object(),
+        "When true, XLA:CPU bundles all compiled kernels into a single shared "
+        "object."));
     flag_list->push_back(tsl::Flag("xla_cpu_copy_insertion_use_region_analysis",
                                    noop_flag_setter<bool>, false,
                                    "[Deprecated, do not use]."));
@@ -2084,7 +2104,7 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "xla_allow_excess_precision",
         bool_setter_for(&DebugOptions::set_xla_allow_excess_precision),
         debug_options->xla_allow_excess_precision(),
-        "Allow xla to increase the output precision of an instruction."));
+        "Allow xla to increase output precision for floating point only."));
     flag_list->push_back(
         tsl::Flag("xla_gpu_force_conv_nchw",
                   bool_setter_for(&DebugOptions::set_xla_gpu_force_conv_nchw),
@@ -3011,6 +3031,17 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "xla_gpu_enable_command_buffer and the update mode is SKIP_TEMP or "
         "SKIP_PROFILED, and disabled otherwise. An explicit value always "
         "takes priority in every configuration."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_experimental_temp_buffer_mode",
+        setter_for_xla_gpu_experimental_temp_buffer_mode,
+        DebugOptions::TempBufferMode_Name(
+            debug_options->xla_gpu_experimental_temp_buffer_mode()),
+        "Controls whether temporary buffers may share maybe_live_out output "
+        "allocations: TEMPS_MAY_SHARE_OUTPUTS, ISOLATE_TEMPS_FROM_ALL_OUTPUTS, "
+        "or ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS. Output buffers change "
+        "addresses across executions, so keeping temporaries in the temp heap "
+        "avoids unnecessary command buffer (CUDA graph) updates and "
+        "child-graph re-captures. May increase peak device memory usage."));
     flag_list->push_back(tsl::Flag("xla_gpu_copy_insertion_use_region_analysis",
                                    noop_flag_setter<bool>, false,
                                    "[Deprecated, do not use]."));
@@ -4049,13 +4080,9 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
                 set_xla_gpu_experimental_enable_raft_for_stable_topk),
         debug_options->xla_gpu_experimental_enable_raft_for_stable_topk(),
         "If true, enables RAFT for stable TopK."));
-    flag_list->push_back(tsl::Flag(
-        "xla_gpu_experimental_enable_raft_u64_radix",
-        bool_setter_for(
-            &DebugOptions::set_xla_gpu_experimental_enable_raft_u64_radix),
-        debug_options->xla_gpu_experimental_enable_raft_u64_radix(),
-        "If true, enables RAFT select_k Radix paths for U64-packed stable "
-        "TopK."));
+    flag_list->push_back(tsl::Flag("xla_gpu_experimental_enable_raft_u64_radix",
+                                   noop_flag_setter<bool>, true,
+                                   "Deprecated, do not use."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_enable_tensor_ir",
         bool_setter_for(
@@ -4064,13 +4091,9 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "If true, the GPU autotuner may assign fusions to the experimental "
         "TensorIR (CUDA Tile) emitter. Requires sm_90+ and CUDA 13.3+ "
         "(tileiras)."));
-    flag_list->push_back(tsl::Flag(
-        "xla_gpu_experimental_enable_triton_scan",
-        bool_setter_for(
-            &DebugOptions::set_xla_gpu_experimental_enable_triton_scan),
-        debug_options->xla_gpu_experimental_enable_triton_scan(),
-        "If true, lowers eligible associative kScan instructions to Triton "
-        "fusions (ScanRewriterTriton)."));
+    flag_list->push_back(tsl::Flag("xla_gpu_experimental_enable_triton_scan",
+                                   noop_flag_setter<bool>, true,
+                                   "Deprecated, do not use."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_multi_phase_fusion",
         bool_setter_for(
@@ -4255,9 +4278,6 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         debug_options->xla_gpu_rocm_max_trace_events(),
         "Maximum number of ROCm trace events (applies to callback/activity/"
         "annotation). Set as high as memory allows; up to 1e9."));
-    flag_list->push_back(
-        tsl::Flag("xla_gpu_experimental_enable_tiling_propagation",
-                  noop_flag_setter<bool>, true, "Deprecated, do not use."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_enable_reduction_dimension_tiling",
         bool_setter_for(

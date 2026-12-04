@@ -973,9 +973,15 @@ absl::StatusOr<SmallVector<Value, 1>> EmitConvert(
       return {{out}};
     }
   }
+  if (instr->operand(0)->shape().element_type() == PRED) {
+    Value i1 = mlir::arith::CmpIOp::create(
+        builder, mlir::arith::CmpIPredicate::ne, in,
+        mlir::arith::ConstantIntOp::create(builder, in.getType(), 0));
+    in = mlir::arith::ExtUIOp::create(builder, builder.getI8Type(), i1);
+  }
   auto out = mhlo::MhloOpToStdScalarOp::mapConvertOpToStdScalarOp(
       builder.getLoc(), result_type_with_sign, result_element_type, arg_types,
-      operands, /*attributes=*/{}, &builder);
+      {in}, /*attributes=*/{}, &builder);
   return {{out}};
 }
 
@@ -1521,9 +1527,7 @@ class SubgraphConverter {
         emit_source_locations_(IsLineInfoEnabled(
             computation.computation().parent()->config().debug_options())),
         provide_operand_fn_(
-            std::bind(std::mem_fn(&SubgraphConverter::ProvideOperand), this,
-                      std::placeholders::_1, std::placeholders::_2,
-                      std::placeholders::_3)) {}
+            std::bind_front(&SubgraphConverter::ProvideOperand, this)) {}
 
   absl::StatusOr<SmallVector<Value>> Convert();
   absl::StatusOr<SmallVector<Value>> ProvideOperand(const HloInstruction* instr,

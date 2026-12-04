@@ -252,7 +252,6 @@ class BufferAllocation {
       return index() == other.index() && offset_ == other.offset_ &&
              size_ == other.size_;
     }
-    bool operator!=(const Slice& other) const { return !(*this == other); }
     bool operator<(const Slice& other) const {
       if (index() != other.index()) {
         return index() < other.index();
@@ -339,9 +338,6 @@ class BufferAllocation {
 
   bool operator==(const BufferAllocation& other) const {
     return index_ == other.index_;
-  }
-  bool operator!=(const BufferAllocation& other) const {
-    return !(*this == other);
   }
   bool operator<(const BufferAllocation& other) const {
     return index() < other.index();
@@ -1147,6 +1143,10 @@ class BufferAssigner {
     // An optional function that returns true if the given instruction can't
     // live out of a computation.
     std::optional<MustNotLiveOut> must_not_live_out;
+
+    // If true, keeps non-live-out buffers out of non-parameter-aliased
+    // maybe_live_out allocations (and vice versa).
+    bool isolate_temps_from_non_donated_outputs = false;
 
     // Optional callbacks to override live-range interference analysis between
     // two buffer values (e.g. for target-specific concurrency or barriers).

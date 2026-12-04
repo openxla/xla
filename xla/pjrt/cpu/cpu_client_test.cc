@@ -142,9 +142,34 @@ TEST(PjRtCpuClientTest, MemorySpace) {
     TF_ASSERT_OK_AND_ASSIGN(
         auto unpinned_host_memory_space,
         device->memory_space_by_kind(UnpinnedHostMemorySpace::kKind));
+    EXPECT_THAT(device->memory_space_by_kind(SwapMemorySpace::kKind),
+                StatusIs(absl::StatusCode::kInternal));
     EXPECT_THAT(device->memory_spaces(),
                 ElementsAre(cpu_device_memory_space, pinned_host_memory_space,
                             unpinned_host_memory_space));
+  }
+
+  CpuClientOptions swap_options;
+  swap_options.enable_swap_memory_space = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> swap_client,
+                       GetPjRtCpuClient(std::move(swap_options)));
+  ASSERT_EQ(swap_client->memory_spaces().size(),
+            swap_client->addressable_devices().size() * 4);
+  for (PjRtDevice* device : swap_client->devices()) {
+    ASSERT_OK_AND_ASSIGN(
+        PjRtMemorySpace * cpu_device_memory_space,
+        device->memory_space_by_kind(CpuDeviceMemorySpace::kKind));
+    ASSERT_OK_AND_ASSIGN(
+        PjRtMemorySpace * pinned_host_memory_space,
+        device->memory_space_by_kind(PinnedHostMemorySpace::kKind));
+    ASSERT_OK_AND_ASSIGN(
+        PjRtMemorySpace * unpinned_host_memory_space,
+        device->memory_space_by_kind(UnpinnedHostMemorySpace::kKind));
+    ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * swap_memory_space,
+                         device->memory_space_by_kind(SwapMemorySpace::kKind));
+    EXPECT_THAT(device->memory_spaces(),
+                ElementsAre(cpu_device_memory_space, pinned_host_memory_space,
+                            unpinned_host_memory_space, swap_memory_space));
   }
 }
 
@@ -411,6 +436,7 @@ TEST(PjRtCpuClientTest, ArgumentMemorySpace) {
 
   CpuClientOptions cpu_options;
   cpu_options.cpu_device_count = 1;
+  cpu_options.enable_swap_memory_space = true;
   TF_ASSERT_OK_AND_ASSIGN(auto client,
                           GetPjRtCpuClient(std::move(cpu_options)));
   TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
@@ -429,6 +455,14 @@ TEST(PjRtCpuClientTest, ArgumentMemorySpace) {
                             client->BufferFromHostLiteral(arg0, memory_space));
     TF_ASSERT_OK_AND_ASSIGN(auto buffer2,
                             client->BufferFromHostLiteral(arg1, memory_space));
+
+    if (memory_space->kind_id() == SwapMemorySpace::kKindId) {
+      EXPECT_THAT(pjrt_executable->Execute(
+                      /*argument_handles=*/{{buffer1.get(), buffer2.get()}},
+                      /*options=*/{}),
+                  StatusIs(absl::StatusCode::kInvalidArgument));
+      continue;
+    }
 
     TF_ASSERT_OK_AND_ASSIGN(
         auto result, pjrt_executable->Execute(
@@ -2515,16 +2549,8 @@ TEST(PjRtCpuClientTest, CustomIntraOpThreadPoolInClientOptions) {
   static constexpr char kProgram[] = R"hlo(
 HloModule ParallelElementwise
 ENTRY main {
-  p0 = f32[65536] parameter(0)
-  m1 = f32[65536] multiply(p0, p0)
-  m2 = f32[65536] multiply(m1, p0)
-  m3 = f32[65536] multiply(m2, p0)
-  m4 = f32[65536] multiply(m3, p0)
-  m5 = f32[65536] multiply(m4, p0)
-  m6 = f32[65536] multiply(m5, p0)
-  m7 = f32[65536] multiply(m6, p0)
-  m8 = f32[65536] multiply(m7, p0)
-  ROOT m9 = f32[65536] add(m8, p0)
+  p0 = f32[524288] parameter(0)
+  ROOT out = f32[524288] add(p0, p0)
 }
 )hlo";
 
@@ -2548,8 +2574,8 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
                        client->CompileAndLoad(xla_computation, {}));
 
-  Shape shape = ShapeUtil::MakeShape(F32, {65536});
-  std::vector<float> input_data(65536, 1.0f);
+  Shape shape = ShapeUtil::MakeShape(F32, {524288});
+  std::vector<float> input_data(524288, 1.0f);
   ASSERT_OK_AND_ASSIGN(
       PjRtMemorySpace * memory_space,
       client->addressable_devices()[0]->default_memory_space());
@@ -2575,16 +2601,8 @@ TEST(PjRtCpuClientTest, CustomIntraOpThreadPoolInExecuteContext) {
   static constexpr char kProgram[] = R"hlo(
 HloModule ParallelElementwise
 ENTRY main {
-  p0 = f32[65536] parameter(0)
-  m1 = f32[65536] multiply(p0, p0)
-  m2 = f32[65536] multiply(m1, p0)
-  m3 = f32[65536] multiply(m2, p0)
-  m4 = f32[65536] multiply(m3, p0)
-  m5 = f32[65536] multiply(m4, p0)
-  m6 = f32[65536] multiply(m5, p0)
-  m7 = f32[65536] multiply(m6, p0)
-  m8 = f32[65536] multiply(m7, p0)
-  ROOT m9 = f32[65536] add(m8, p0)
+  p0 = f32[524288] parameter(0)
+  ROOT out = f32[524288] add(p0, p0)
 }
 )hlo";
 
@@ -2606,8 +2624,8 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
                        client->CompileAndLoad(xla_computation, {}));
 
-  Shape shape = ShapeUtil::MakeShape(F32, {65536});
-  std::vector<float> input_data(65536, 1.0f);
+  Shape shape = ShapeUtil::MakeShape(F32, {524288});
+  std::vector<float> input_data(524288, 1.0f);
   ASSERT_OK_AND_ASSIGN(
       PjRtMemorySpace * memory_space,
       client->addressable_devices()[0]->default_memory_space());

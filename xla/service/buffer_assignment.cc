@@ -41,7 +41,6 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
@@ -2502,6 +2501,20 @@ absl::StatusOr<bool> BufferAssigner::MaybeAssignBuffer(
     return false;
   }
 
+  // Keep non-live-out buffers separate from non-parameter-aliased live-out
+  // allocations. Because every non-parameter-aliased allocation is then purely
+  // live-out or purely non-live-out, checking both flags covers both
+  // directions.
+  if (opts_.isolate_temps_from_non_donated_outputs &&
+      !allocation->is_parameter_aliased_with_output() &&
+      buffer_lives_out != allocation->maybe_live_out()) {
+    VLOG(4) << "Can't assign: buffer " << hlo_buffer
+            << " (live_out=" << buffer_lives_out << ") into allocation #"
+            << allocation->index()
+            << " (maybe_live_out=" << allocation->maybe_live_out() << ")";
+    return false;
+  }
+
   if (opts_.must_not_live_out.has_value()) {
     if (allocation->maybe_live_out()) {
       // If a buffer maybe live out, the allocation cannot contain any node
@@ -2992,15 +3005,15 @@ absl::Status BufferAssigner::AssignBuffersForGlobalComputations(
 
   using Comparator = absl::AnyInvocable<std::optional<bool>(
       const HloBuffer* a, const HloBuffer* b)>;
-  auto size_of = absl::bind_front(&BufferAssignment::HloBufferSize, assignment);
-  Comparator compare_size = absl::bind_front(CompareSize, size_of);
-  Comparator compare_live_out = absl::bind_front(CompareLiveOut, assignment);
+  auto size_of = std::bind_front(&BufferAssignment::HloBufferSize, assignment);
+  Comparator compare_size = std::bind_front(CompareSize, size_of);
+  Comparator compare_live_out = std::bind_front(CompareLiveOut, assignment);
   Comparator compare_position =
-      absl::bind_front(ComparePosition, &post_order_position);
+      std::bind_front(ComparePosition, &post_order_position);
   std::vector<int64_t> min_start_cache(assignment->num_buffer_ids(),
                                        kUninitializedStartTime);
   Comparator compare_live_range_start =
-      absl::bind_front(CompareLiveRangeStart, assignment, &min_start_cache);
+      std::bind_front(CompareLiveRangeStart, assignment, &min_start_cache);
   BufferOrder buffer_order = opts_.buffer_order;
   if (algorithm ==
       buffer_assignment::
@@ -3907,7 +3920,7 @@ std::vector<const HloValue*> ComputePeakMemoryLogicalBuffers(
     if (delta > 0) {
       InsertOrDie(&live_values, value);
     } else if (delta < 0) {
-      CHECK(ContainsKey(live_values, value));
+      CHECK(live_values.contains(value));
       live_values.erase(value);
     }
     live_size += delta;
@@ -4097,16 +4110,7 @@ BufferAssigner::CreateAssignment(
   ABSL_RETURN_IF_ERROR(GatherComputationsByAllocationType(
       module, &thread_local_computations, &global_computations));
 
-  bool is_fallback_enabled = opts_.enable_fallback;
-  if (opts_.buffer_assignment_algorithm ==
-      buffer_assignment::BufferAssignmentAlgorithmProto::
-          FAST_MERGE_WITH_FALLBACK) {
-    is_fallback_enabled = true;
-    opts_.buffer_assignment_algorithm =
-        buffer_assignment::BufferAssignmentAlgorithmProto::FAST_MERGE;
-  }
-
-  if (!is_fallback_enabled) {
+  if (!opts_.enable_fallback) {
     ABSL_RETURN_IF_ERROR(RunAssignBuffers(
         module, global_computations, thread_local_computations,
         assignment.get(), opts_.buffer_assignment_algorithm,
@@ -4223,8 +4227,12 @@ absl::Status BufferAssigner::RunAssignBuffersWithFallback(
   // fits the limit for all colors, or the best per color if none fits.
   for (const BufferAssigner::AssignmentStrategy& strategy :
        assignment_strategies) {
-    LOG(INFO) << "Trying strategy: " << strategy.non_sequential_algorithm
-              << ", " << strategy.sequential_algorithm;
+    const std::string non_sequential_name(
+        NonSequentialAlgorithm::Value_Name(strategy.non_sequential_algorithm));
+    const std::string sequential_name(
+        SequentialAlgorithm::Value_Name(strategy.sequential_algorithm));
+    LOG(INFO) << "Trying strategy: " << non_sequential_name << ", "
+              << sequential_name;
     const absl::flat_hash_set<LogicalBuffer::Color>* colors_to_assign =
         active_colors.has_value() ? &*active_colors : nullptr;
 
@@ -4295,23 +4303,20 @@ absl::Status BufferAssigner::RunAssignBuffersWithFallback(
         if (total_allocated_bytes > adjusted_limit) {
           fallback_colors.insert(color);
           VLOG(1) << "BufferAssignment strategy (non_sequential: "
-                  << strategy.non_sequential_algorithm
-                  << ", sequential: " << strategy.sequential_algorithm
+                  << non_sequential_name << ", sequential: " << sequential_name
                   << ") exceeded memory limit for color " << color << " ("
                   << total_allocated_bytes << " bytes vs limit of "
                   << adjusted_limit << " bytes).";
         } else {
           VLOG(1) << "BufferAssignment strategy (non_sequential: "
-                  << strategy.non_sequential_algorithm
-                  << ", sequential: " << strategy.sequential_algorithm
+                  << non_sequential_name << ", sequential: " << sequential_name
                   << ") did not exceed memory limit for color " << color << " ("
                   << total_allocated_bytes << " bytes vs limit of "
                   << adjusted_limit << " bytes).";
         }
       } else {
         VLOG(1) << "BufferAssignment strategy (non_sequential: "
-                << strategy.non_sequential_algorithm
-                << ", sequential: " << strategy.sequential_algorithm
+                << non_sequential_name << ", sequential: " << sequential_name
                 << ") did not set memory limit for color " << color
                 << ". Fallback not triggered.";
       }

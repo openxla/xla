@@ -18,18 +18,23 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_set.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/IR/Function.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
@@ -389,6 +394,171 @@ TEST(IntrinsicLibTest, CppGenIntrinsicLibraryPreservesNoInline) {
   // A linked module containing noinline functions must remain valid after
   // LinkIntoModule and not have alwaysinline attached to them.
   EXPECT_FALSE(llvm::verifyModule(dst_module, &llvm::errs()));
+}
+
+TEST(IntrinsicLibTest, DefineIntrinsicFunctionsLinksCppGenOnDemand) {
+  if (!AreCppGenIntrinsicsAvailable()) {
+    GTEST_SKIP();
+  }
+  IntrinsicOptions options;
+  options.device_type = DeviceType::kIntelCpu;
+  auto define_single_call = [&](absl::string_view ir) {
+    llvm::LLVMContext context;
+    std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(context, ir);
+    IntrinsicFunctionLib lib(options);
+    lib.Vectorizations();
+    lib.DefineIntrinsicFunctions(*module);
+    EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+    std::vector<std::string> defined_names;
+    for (const llvm::Function& fn : *module) {
+      if (!fn.isDeclaration()) {
+        defined_names.push_back(fn.getName().str());
+      }
+    }
+    return defined_names;
+  };
+
+  // Non-CppGen intrinsic (`exp`, which uses `ldexp`) must not pull in any
+  // CppGen functions.
+  EXPECT_THAT(
+      define_single_call(R"(
+    declare <4 x double> @xla.exp.v4f64(<4 x double>)
+    define <4 x double> @kernel(<4 x double> %x) {
+      %r = call <4 x double> @xla.exp.v4f64(<4 x double> %x)
+      ret <4 x double> %r
+    }
+  )"),
+      UnorderedElementsAre("kernel", "xla.exp.v4f64", "xla.ldexp.v4f64.v4i32"));
+
+  // Every unary intrinsic exposed by `Vectorizations()` must be defined on
+  // demand without pulling in sibling widths or unrelated `xla.*` intrinsics
+  // (catches drift between `intrinsic_declarations.h` and
+  // `GetCppGenLibraries`).
+  IntrinsicFunctionLib lib(options);
+  absl::flat_hash_set<std::string> tested;
+  for (const llvm::VecDesc& desc : lib.Vectorizations()) {
+    std::string name = desc.getScalarFnName().str();
+    if (!tested.insert(name).second ||
+        std::count(name.begin(), name.end(), '.') != 2) {
+      continue;
+    }
+    absl::string_view ir_type;
+    if (absl::EndsWith(name, ".f32")) {
+      ir_type = "float";
+    } else if (absl::EndsWith(name, ".f64")) {
+      ir_type = "double";
+    } else {
+      continue;
+    }
+    SCOPED_TRACE(name);
+    std::string ir = absl::Substitute(
+        R"(
+          declare $0 @$1($0)
+          define $0 @kernel($0 %x) {
+            %r = call $0 @$1($0 %x)
+            ret $0 %r
+          }
+        )",
+        ir_type, name);
+    std::vector<std::string> defined = define_single_call(ir);
+    EXPECT_THAT(defined, Contains(name));
+    for (const std::string& fn_name : defined) {
+      if (fn_name == "kernel" || fn_name == name) {
+        continue;
+      }
+      if (absl::StartsWith(fn_name, "xla.")) {
+        EXPECT_TRUE(absl::StartsWith(name, "xla.exp.") &&
+                    absl::StartsWith(fn_name, "xla.ldexp."))
+            << "unexpected extra intrinsic " << fn_name << " pulled in by "
+            << name;
+      }
+    }
+  }
+  EXPECT_THAT(tested,
+              IsSupersetOf({"xla.atan.f32", "xla.exp2.f32", "xla.expm1.f32",
+                            "xla.sin.f32", "xla.sinh.f32", "xla.log.f32"}));
+}
+
+TEST(IntrinsicLibTest, FpTruncAndFpExtVectorizationsRespectMaxBitWidth) {
+  struct Case {
+    int prefer_vector_width;
+    absl::string_view scalar_name;
+    std::vector<size_t> expected_widths;
+  };
+  const Case kCases[] = {
+      {256, "xla.fpext.f8e4m3fn.to.f32", {2, 4, 8}},
+      {256, "xla.fpext.f8e4m3fn.to.f64", {2, 4}},
+      {256, "xla.fpext.f8e4m3fn.to.f16", {2, 4, 8, 16}},
+      {256, "xla.fptrunc.f32.to.f8e4m3fn", {2, 4, 8}},
+      {256, "xla.fptrunc.bf16.to.f8e8m0fnu", {2, 4, 8, 16}},
+      {512, "xla.fpext.f8e4m3fn.to.f32", {2, 4, 8, 16}},
+      {512, "xla.fpext.f8e4m3fn.to.f64", {2, 4, 8}},
+  };
+  for (const Case& c : kCases) {
+    IntrinsicOptions options;
+    options.prefer_vector_width = c.prefer_vector_width;
+    IntrinsicFunctionLib lib(options);
+    std::vector<size_t> widths;
+    for (const llvm::VecDesc& vec_desc : lib.Vectorizations()) {
+      if (vec_desc.getScalarFnName().str() == c.scalar_name) {
+        widths.push_back(vec_desc.getVectorizationFactor().getKnownMinValue());
+      }
+    }
+    EXPECT_THAT(widths, UnorderedElementsAreArray(c.expected_widths))
+        << "width=" << c.prefer_vector_width << " fn=" << c.scalar_name;
+  }
+}
+
+TEST(IntrinsicLibTest, VectorizationsFilteredByModule) {
+  llvm::LLVMContext context;
+  IntrinsicOptions options;
+  options.prefer_vector_width = 256;
+
+  // Empty module registers no VecDescs.
+  {
+    llvm::Module empty_module("empty", context);
+    IntrinsicFunctionLib lib(options);
+    EXPECT_THAT(lib.Vectorizations(empty_module), testing::IsEmpty());
+    EXPECT_THAT(lib.DefineIntrinsicFunctions(empty_module), testing::IsEmpty());
+  }
+
+  // Scalar declaration registers only VecDescs for that scalar function.
+  {
+    std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(context, R"(
+      declare float @xla.fpext.f8e4m3fn.to.f32(i8)
+      define float @kernel(i8 %x) {
+        %r = call float @xla.fpext.f8e4m3fn.to.f32(i8 %x)
+        ret float %r
+      }
+    )");
+    IntrinsicFunctionLib lib(options);
+    std::vector<std::string> descs;
+    for (const llvm::VecDesc& d : lib.Vectorizations(*module)) {
+      descs.push_back(ToString(d));
+    }
+    EXPECT_THAT(descs,
+                UnorderedElementsAre("xla.fpext.f8e4m3fn.to.f32:xla.fpext."
+                                     "v2f8e4m3fn.to.v2f32:2:_ZGV_LLVM_N2v",
+                                     "xla.fpext.f8e4m3fn.to.f32:xla.fpext."
+                                     "v4f8e4m3fn.to.v4f32:4:_ZGV_LLVM_N4v",
+                                     "xla.fpext.f8e4m3fn.to.f32:xla.fpext."
+                                     "v8f8e4m3fn.to.v8f32:8:_ZGV_LLVM_N8v"));
+  }
+
+  // Pre-vectorized declaration emits no VecDescs but still defines the symbol.
+  {
+    std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(context, R"(
+      declare <8 x i8> @xla.fptrunc.v8f32.to.v8f8e4m3fn(<8 x float>)
+      define <8 x i8> @kernel(<8 x float> %x) {
+        %r = call <8 x i8> @xla.fptrunc.v8f32.to.v8f8e4m3fn(<8 x float> %x)
+        ret <8 x i8> %r
+      }
+    )");
+    IntrinsicFunctionLib lib(options);
+    EXPECT_THAT(lib.Vectorizations(*module), testing::IsEmpty());
+    EXPECT_THAT(lib.DefineIntrinsicFunctions(*module),
+                UnorderedElementsAre("xla.fptrunc.v8f32.to.v8f8e4m3fn"));
+  }
 }
 
 }  // namespace

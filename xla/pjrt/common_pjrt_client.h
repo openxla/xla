@@ -34,6 +34,7 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -254,7 +255,7 @@ class CommonPjRtClient : public PjRtClient {
   }
 
   bool ShouldRetryOnOom(int attempts, PjRtDevice* device,
-                        PjRtExecutableLoadState* load_state,
+                        PjRtExecutableLoadStateInterface* load_state,
                         absl::Status prepare_status) {
     return raw_client()->ShouldRetryOnOom(attempts, device->local_device_id(),
                                           load_state,
@@ -529,6 +530,11 @@ class CommonPjRtClient : public PjRtClient {
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> CreateUninitializedBuffer(
       const Shape& shape, PjRtMemorySpace* memory_space) override;
 
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> CreateBufferFromExternalWrite(
+      const Shape& shape, PjRtMemorySpace* memory_space,
+      absl::FunctionRef<Future<>(PjRtRawBufferRef raw)> cb,
+      const Layout* device_layout = nullptr) override;
+
   using PjRtClient::CreateViewOfDeviceBuffer;
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> CreateViewOfDeviceBuffer(
       void* device_ptr, const Shape& shape, PjRtMemorySpace* memory_space,
@@ -701,19 +707,19 @@ class CommonPjRtClient : public PjRtClient {
       std::optional<absl::Span<const std::optional<Layout>>> device_layouts,
       PjRtMemorySpace* memory_space) override;
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
-      const XlaComputation& computation, CompileOptions options) override;
+  absl::StatusOr<PjRtExecutableRef> Compile(const XlaComputation& computation,
+                                            CompileOptions options) override;
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> CompileAndLoad(
       const XlaComputation& computation, CompileOptions options) override;
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
-      MaybeOwningMlirModule mlir_module, CompileOptions options) override;
+  absl::StatusOr<PjRtExecutableRef> Compile(MaybeOwningMlirModule mlir_module,
+                                            CompileOptions options) override;
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> CompileAndLoad(
       MaybeOwningMlirModule mlir_module, CompileOptions options) override;
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutable(
+  absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       absl::string_view serialized,
       std::optional<CompileOptions> options) override;
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutable(
+  absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       const absl::Cord& serialized,
       std::optional<CompileOptions> options) override;
 
@@ -770,7 +776,7 @@ class CommonPjRtClient : public PjRtClient {
 
  private:
   // Applies compiler_metadata_on_load() only if `for_load`.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutableInternal(
+  absl::StatusOr<PjRtExecutableRef> DeserializeExecutableInternal(
       riegeli::Any<riegeli::Reader*> reader,
       std::optional<CompileOptions> options, bool for_load);
 
@@ -829,9 +835,10 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
  public:
   using DispatchInfo = PjRtLoadedExecutableDispatchInfo;
 
-  CommonPjRtLoadedExecutable(
-      CommonPjRtClient* client, tsl::AsyncValueRef<PjRtExecutable> executable,
-      DispatchInfo info, tsl::RCReference<PjRtExecutableLoadState> load_state)
+  CommonPjRtLoadedExecutable(CommonPjRtClient* client,
+                             tsl::AsyncValueRef<PjRtExecutable> executable,
+                             DispatchInfo info,
+                             PjRtExecutableLoadStateRef load_state)
       : client_(client),
         parameter_device_shapes_(std::move(info.parameter_device_shapes)),
         parameters_that_may_be_donated_(
@@ -849,6 +856,7 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
         device_assignment_(std::move(info.device_assignment)),
         extras_(std::move(info.extras)),
         input_hlo_snapshot_bits_(std::move(info.input_hlo_snapshot_bits)),
+        dump_hlo_snapshots_(info.dump_hlo_snapshots),
         executable_(std::move(executable)),
         load_state_(std::move(load_state)) {}
 
@@ -884,9 +892,7 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
                                   : absl::OkStatus();
   }
 
-  const tsl::RCReference<PjRtExecutableLoadState>& load_state() const {
-    return load_state_;
-  }
+  const PjRtExecutableLoadStateRef& load_state() const { return load_state_; }
 
   const tsl::AsyncValueRef<PjRtExecutable>& executable() const {
     return executable_;
@@ -1169,9 +1175,10 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
   std::function<void(PjRtDevice*)> execute_launch_hook_;
 
   std::unique_ptr<DispatchInfo::InputHloSnapshotBits> input_hlo_snapshot_bits_;
+  bool dump_hlo_snapshots_ = false;
 
   tsl::AsyncValueRef<PjRtExecutable> executable_;
-  tsl::RCReference<PjRtExecutableLoadState> load_state_;
+  PjRtExecutableLoadStateRef load_state_;
 };
 
 class CommonPjRtRawBufferImpl : public PjRtRawBuffer {
@@ -1181,6 +1188,28 @@ class CommonPjRtRawBufferImpl : public PjRtRawBuffer {
 
   Future<> CopyRawDeviceToHost(void* dst, int64_t offset,
                                int64_t transfer_size) override;
+
+  // Copies sequential host `chunks` into this buffer starting at offset 0 after
+  // `dependencies` become ready, or returns `std::nullopt` if batched chunk
+  // copies are not supported. The caller must keep the memory referenced by
+  // `chunks` alive until the returned event completes.
+  virtual std::optional<absl::StatusOr<PjRtDeviceEventRef>>
+  CopyChunksFromHostToDeviceAndReturnEvent(
+      absl::Span<const absl::Span<const uint8_t>> chunks,
+      PjRtDeviceEventRefVector dependencies) {
+    return std::nullopt;
+  }
+
+  // Copies from this buffer starting at offset 0 into sequential host `chunks`
+  // after `dependencies` become ready, or returns `std::nullopt` if batched
+  // chunk copies are not supported. The caller must keep the memory referenced
+  // by `chunks` alive until the returned event completes.
+  virtual std::optional<absl::StatusOr<PjRtDeviceEventRef>>
+  CopyChunksFromDeviceToHostAndReturnEvent(
+      absl::Span<const absl::Span<uint8_t>> chunks,
+      PjRtDeviceEventRefVector dependencies) {
+    return std::nullopt;
+  }
 
   void ScheduleCopyTo(
       PjRtDeviceEventRefVector transfer_dependency_events,
@@ -1297,6 +1326,9 @@ class CommonPjRtBufferImpl : public CommonPjRtBuffer {
 
   Future<> CopyRawToHostFuture(Future<void*> dst, int64_t offset,
                                int64_t transfer_size) override;
+
+  absl::StatusOr<std::unique_ptr<RawBufferUsage>> AcquireRawBufferUsage()
+      override;
 
   void Delete() override;
 

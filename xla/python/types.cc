@@ -39,6 +39,7 @@ limitations under the License.
 #include "xla/layout.h"
 #include "xla/literal.h"
 #include "xla/pjrt/exceptions.h"
+#include "xla/python/bytes_dtype.h"
 #include "xla/python/ifrt/dtype.h"
 #include "xla/python/nb_numpy.h"
 #include "xla/python/pjrt_ifrt/pjrt_dtype.h"
@@ -122,6 +123,11 @@ const CustomDtypes& GetCustomDtypes() {
 }  // namespace
 
 absl::StatusOr<PrimitiveType> DtypeToPrimitiveType(const nb_dtype& np_type) {
+  if (!PyArray_ISNBO(np_type.byteorder())) {
+    return InvalidArgument(
+        "Non-native byte order for NumPy dtype %s (byteorder '%c')",
+        nb::cast<absl::string_view>(nb::repr(np_type)), np_type.byteorder());
+  }
   static auto& builtin_dtypes =
       *new absl::flat_hash_map<std::tuple<char, char, int>, PrimitiveType>({
           {{'?', 'b', 1}, PRED},
@@ -373,6 +379,8 @@ absl::StatusOr<nb_dtype> IfrtDtypeToNbDtype(ifrt::DType dtype) {
       // and is also consistent with TensorFlow's tensor -> ndarray conversion
       // logic (see `TF_DataType_to_PyArray_TYPE`).
       return to_nb_dtype(NPY_OBJECT);
+    case ifrt::DType::kBytes:
+      return BytesDType();
     default:
       break;
   }
@@ -380,9 +388,12 @@ absl::StatusOr<nb_dtype> IfrtDtypeToNbDtype(ifrt::DType dtype) {
 }
 
 absl::StatusOr<ifrt::DType> DtypeToIfRtDType(const nb_dtype& dtype) {
-  // String does not have a corresponding XLA primitive type.
+  // String and bytes do not have a corresponding XLA primitive type.
   if (dtype.kind() == 'T') {
     return ifrt::DType(ifrt::DType::kString);
+  }
+  if (IsBytesDType(dtype)) {
+    return ifrt::DType(ifrt::DType::kBytes);
   }
   ABSL_ASSIGN_OR_RETURN(auto primitive_type, DtypeToPrimitiveType(dtype));
   return ifrt::ToDType(primitive_type);

@@ -71,14 +71,16 @@ namespace {
 using absl_testing::IsOk;
 using absl_testing::IsOkAndHolds;
 using absl_testing::StatusIs;
+using ::testing::AllOf;
 using ::testing::Each;
+using ::testing::ElementsAre;
 using ::testing::Eq;
-using ::testing::Field;
 using ::testing::Gt;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
 using ::testing::Optional;
+using ::testing::SizeIs;
 
 // Returns the default platform.
 se::Platform* GetDefaultPlatform() {
@@ -367,7 +369,7 @@ TEST_P(FissionTest, GetSupportedConfigs) {
   EXPECT_THAT(configs, IsOkAndHolds(testing::SizeIs(testing::Ge(1))));
 }
 
-TEST_P(FissionTest, GetSupportedConfigsWithEstimates) {
+TEST_P(FissionTest, EstimateConfigs) {
   if (IsRocm(stream_executor_)) {
     GTEST_SKIP() << "HipblasLtBackend does not support config estimates.";
   }
@@ -375,14 +377,17 @@ TEST_P(FissionTest, GetSupportedConfigsWithEstimates) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(GetParam().hlo_string));
   HloInstruction* fusion = module->entry_computation()->root_instruction();
-  ASSERT_OK_AND_ASSIGN(
-      std::vector<CodegenBackend::EstimatedConfig> estimated_configs,
-      fission_backend_->GetSupportedConfigsWithEstimates(*fusion));
-  EXPECT_THAT(estimated_configs, Not(IsEmpty()));
-  for (const auto& config : estimated_configs) {
-    EXPECT_THAT(config.estimated_runtime,
-                testing::Optional(testing::Gt(absl::ZeroDuration())));
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+                       fission_backend_->GetSupportedConfigs(*fusion));
+  ASSERT_THAT(configs, Not(IsEmpty()));
+  std::vector<const BackendConfig*> config_ptrs;
+  config_ptrs.reserve(configs.size());
+  for (const auto& config : configs) {
+    config_ptrs.push_back(config.get());
   }
+  EXPECT_THAT(fission_backend_->EstimateConfigs(*fusion, config_ptrs),
+              IsOkAndHolds(AllOf(SizeIs(configs.size()),
+                                 Each(Optional(Gt(absl::ZeroDuration()))))));
 }
 
 TEST_P(FissionTest, GetSupportedConfigsUnsupportedFusion) {
@@ -549,13 +554,15 @@ class CublasFissionBackendTest : public HloHardwareIndependentTestBase {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
                           ParseAndReturnVerifiedModule(hlo_string));
     HloInstruction* root = module->entry_computation()->root_instruction();
+    BackendConfig gemm_config;
+    gemm_config.mutable_gemm()->set_algorithm(0);
     ABSL_ASSIGN_OR_RETURN(
-        std::vector<CodegenBackend::EstimatedConfig> configs,
-        fission_backend_->GetSupportedConfigsWithEstimates(*root));
-    if (configs.empty() || !configs[0].estimated_runtime.has_value()) {
+        std::vector<std::optional<absl::Duration>> estimates,
+        fission_backend_->EstimateConfigs(*root, {&gemm_config}));
+    if (estimates.empty() || !estimates[0].has_value()) {
       return absl::NotFoundError("No estimate returned");
     }
-    return *configs[0].estimated_runtime;
+    return *estimates[0];
   }
 };
 
@@ -975,7 +982,7 @@ TEST_F(CublasFissionBackendTest, HipblasLtConfigsForMixedFp8OutputFusion) {
 }
 
 TEST_F(CublasFissionBackendTest,
-       GetSupportedConfigsWithEstimatesComposesPrologueEpilogueAndGemm) {
+       EstimateConfigsComposesPrologueEpilogueAndGemm) {
   if (IsRocm(stream_executor_)) {
     GTEST_SKIP() << "HipblasLtBackend does not support config estimates.";
   }
@@ -992,7 +999,7 @@ TEST_F(CublasFissionBackendTest,
 }
 
 TEST_F(CublasFissionBackendTest,
-       GetSupportedConfigsWithEstimatesSupportsUntileableEpilogueFusion) {
+       EstimateConfigsSupportsUntileableEpilogueFusion) {
   if (IsRocm(stream_executor_)) {
     GTEST_SKIP() << "HipblasLtBackend does not support config estimates.";
   }
@@ -1020,18 +1027,14 @@ TEST_F(CublasFissionBackendTest,
                        ParseAndReturnVerifiedModule(kUntileableFusionHlo));
   HloInstruction* fusion = module->entry_computation()->root_instruction();
 
-  ASSERT_OK_AND_ASSIGN(
-      std::vector<CodegenBackend::EstimatedConfig> estimated_configs,
-      fission_backend_->GetSupportedConfigsWithEstimates(*fusion));
-  ASSERT_THAT(estimated_configs, Not(IsEmpty()));
-  EXPECT_THAT(estimated_configs,
-              Each(Field(&CodegenBackend::EstimatedConfig::estimated_runtime,
-                         Optional(Gt(absl::ZeroDuration())))));
+  BackendConfig gemm_config;
+  gemm_config.mutable_gemm()->set_algorithm(0);
+  EXPECT_THAT(fission_backend_->EstimateConfigs(*fusion, {&gemm_config}),
+              IsOkAndHolds(ElementsAre(Optional(Gt(absl::ZeroDuration())))));
 }
 
-TEST_F(
-    CublasFissionBackendTest,
-    GetSupportedConfigsWithEstimatesUsesTiledEstimateForSlowTransposePrologue) {
+TEST_F(CublasFissionBackendTest,
+       EstimateConfigsUsesTiledEstimateForSlowTransposePrologue) {
   if (IsRocm(stream_executor_)) {
     GTEST_SKIP() << "HipblasLtBackend does not support config estimates.";
   }
@@ -1098,6 +1101,57 @@ TEST_F(
   // transpose estimate.
   EXPECT_LT(2 * (tiled_transpose_time - pure_dot_time),
             loop_transpose_time - pure_dot_time);
+}
+
+TEST_F(CublasFissionBackendTest, EstimateConfigsWorksWithoutDevice) {
+  if (IsRocm(stream_executor_)) {
+    GTEST_SKIP() << "HipblasLtBackend does not support config estimates.";
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnVerifiedModule(kPrologueAndEpilogueFusionHlo));
+  const HloInstruction& fusion =
+      *module->entry_computation()->root_instruction();
+
+  BackendConfig gemm_config;
+  gemm_config.mutable_gemm()->set_algorithm(0);
+
+  FissionBackend deviceless_fission(
+      &debug_options_, compiler_.get(), &target_config_,
+      CreateCublasLtBackend(/*stream_executor=*/nullptr, &debug_options_,
+                            compiler_.get(), &target_config_, &mlir_context_),
+      GetCublasRewriterPipeline(device_description_), &alias_info_,
+      &mlir_context_pool_, /*stream_executor=*/nullptr);
+  EXPECT_THAT(deviceless_fission.EstimateConfigs(fusion, {&gemm_config}),
+              IsOkAndHolds(ElementsAre(Optional(Gt(absl::ZeroDuration())))));
+}
+
+TEST_F(CublasFissionBackendTest,
+       EstimateConfigsReturnsErrorForUnsupportedInputs) {
+  if (IsRocm(stream_executor_)) {
+    GTEST_SKIP() << "HipblasLtBackend does not support config estimates.";
+  }
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kPureDotFusionHlo));
+  const HloInstruction& fusion =
+      *module->entry_computation()->root_instruction();
+
+  BackendConfig gemm_config;
+  gemm_config.mutable_gemm()->set_algorithm(0);
+  BackendConfig wrong_kind;
+  wrong_kind.mutable_triton()->set_block_m(64);
+  EXPECT_THAT(
+      fission_backend_->EstimateConfigs(fusion, {&gemm_config, &wrong_kind}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> unsupported_module,
+                       ParseAndReturnVerifiedModule(kUnsupportedFusionHlo));
+  EXPECT_THAT(fission_backend_->EstimateConfigs(
+                  *unsupported_module->entry_computation()->root_instruction(),
+                  {&gemm_config}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

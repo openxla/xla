@@ -27,7 +27,6 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -189,7 +188,7 @@ class ProxyWithMockBackend {
     testing::Mock::AllowLeak(mock_backend_.get());
 
     ON_CALL(*mock_backend_, MakeArrayFromHostBuffer)
-        .WillByDefault(absl::bind_front(
+        .WillByDefault(std::bind_front(
             &ProxyWithMockBackend::MockBackendMakeArrayFromHostBuffer, this));
 
     ON_CALL(*mock_backend_, GetReadyFuture)
