@@ -269,8 +269,6 @@ void RamFileBlockCache::Prune() {
         // The oldest block is not yet expired. Come back later.
         break;
       }
-      // We need to make a copy of the filename here, since it could otherwise
-      // be used within RemoveFile_Locked after `it` is deleted.
       RemoveFile_Locked(it->first.first);
     }
   }
@@ -292,7 +290,9 @@ void RamFileBlockCache::RemoveFile(const std::string& filename) {
 void RamFileBlockCache::RemoveFile_Locked(const std::string& filename) {
   Key begin = std::make_pair(filename, 0);
   auto it = block_map_.lower_bound(begin);
-  while (it != block_map_.end() && it->first.first == filename) {
+  // Compare against `begin.first` (a local copy) rather than `filename`, since
+  // `filename` may alias a key in `block_map_` that gets erased by RemoveBlock.
+  while (it != block_map_.end() && it->first.first == begin.first) {
     auto next = std::next(it);
     RemoveBlock(it);
     it = next;
