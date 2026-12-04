@@ -16,10 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_CPU_CODEGEN_BUILTIN_DEFINITION_GENERATOR_H_
 #define XLA_BACKENDS_CPU_CODEGEN_BUILTIN_DEFINITION_GENERATOR_H_
 
-#include <memory>
-
 #include "llvm/ExecutionEngine/Orc/Core.h"
-#include "llvm/ExecutionEngine/Orc/ExecutionUtils.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/Support/Error.h"
 
@@ -47,9 +44,6 @@ class BuiltinDefinitionGenerator : public llvm::orc::DefinitionGenerator {
 
  private:
   llvm::DataLayout data_layout_;
-  // Resolves msan runtime symbols from the current process. Only set when the
-  // host is built with msan.
-  std::unique_ptr<llvm::orc::DynamicLibrarySearchGenerator> process_generator_;
 };
 
 }  // namespace xla::cpu

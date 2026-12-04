@@ -19,10 +19,17 @@ limitations under the License.
 
 #include <cmath>
 
+#include "absl/base/config.h"  // IWYU pragma: keep
 #include "xla/backends/cpu/runtime/msan_emulated_tls.h"
 
 namespace xla::cpu {
 namespace {
+
+#ifdef ABSL_HAVE_MEMORY_SANITIZER
+constexpr bool kHasMemorySanitizer = true;
+#else
+constexpr bool kHasMemorySanitizer = false;
+#endif  // ABSL_HAVE_MEMORY_SANITIZER
 
 TEST(BuiltinSymbolsTest, FindBuiltinSymbol) {
   EXPECT_EQ(FindBuiltinSymbol("expf"),
@@ -35,6 +42,15 @@ TEST(BuiltinSymbolsTest, FindBuiltinSymbol) {
             reinterpret_cast<void*>(__xla_cpu_runtime_emutls_get_address));
   EXPECT_EQ(FindBuiltinSymbol("_expf"), nullptr);
   EXPECT_EQ(FindBuiltinSymbol("not_a_builtin"), nullptr);
+}
+
+TEST(BuiltinSymbolsTest, FindMsanSymbol) {
+  if constexpr (kHasMemorySanitizer) {
+    EXPECT_NE(FindBuiltinSymbol("__msan_warning_noreturn"), nullptr);
+    EXPECT_EQ(FindBuiltinSymbol("__msan_not_a_real_symbol"), nullptr);
+  } else {
+    EXPECT_EQ(FindBuiltinSymbol("__msan_warning_noreturn"), nullptr);
+  }
 }
 
 }  // namespace

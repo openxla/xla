@@ -21,13 +21,18 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/casts.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/types/any_span.h"
+#include "xla/backends/cpu/codegen/shared_object_linker.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
+#include "xla/service/cpu/cpu_aot_compilation_result.h"
 #include "xla/service/cpu/cpu_compiler.h"
+#include "xla/service/cpu/executable.pb.h"
 #include "xla/service/executable.h"
 #include "xla/service/xla_compile_result.pb.h"
 
@@ -51,6 +56,22 @@ absl::StatusOr<std::string> AotCompileCpuExecutable(
   }
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<CompiledModule> aot_result,
                         cpu_compiler.Export(executables[0].get()));
+  if (executables[0]
+          ->module_config()
+          .debug_options()
+          .xla_cpu_aot_emit_shared_object()) {
+    auto* cpu_aot_result =
+        absl::down_cast<cpu::CpuAotCompilationResult*>(aot_result.get());
+    const cpu::CompilationResultProto& proto = cpu_aot_result->proto();
+    ABSL_ASSIGN_OR_RETURN(
+        cpu::SharedObjectProto shared_object,
+        cpu::LinkSharedObject(
+            proto.object_files(),
+            absl::AnySpan<const std::string>(proto.compiled_symbols(),
+                                             &cpu::SymbolProto::name),
+            proto.target_machine_options().triple()));
+    cpu_aot_result->set_shared_object(std::move(shared_object));
+  }
   return aot_result->SerializeAsString();
 }
 
