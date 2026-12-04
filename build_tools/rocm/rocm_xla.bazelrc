@@ -70,6 +70,15 @@ build:tsan --@rules_ml_toolchain//common:dynamic_sanitizer_runtime
 build:asan --run_under=//build_tools/rocm:sanitizer_wrapper
 build:asan --@rules_ml_toolchain//common:dynamic_sanitizer_runtime
 
+# Captures a coredump + backtrace of a test that looks hung, before Bazel/RBE
+# kills it for exceeding --test_timeout. Stack this last on the command line,
+# e.g. `--config=rocm_rbe --config=ci_rocm_cpu --config=debug_hang`, when
+# chasing a specific flaky hang -- not intended to be always-on.
+# NOTE: --run_under is single-valued; config:debug_hang will override any
+# run_under set by another stacked config (e.g. ci_single_gpu's
+# parallel_gpu_execute, or sanitizer_wrapper) rather than composing with it.
+build:debug_hang --run_under=//build_tools/rocm:coredump_wrapper
+
 build:ci_single_gpu --config=rocm_base
 
 build:ci_multi_gpu --config=rocm_base
