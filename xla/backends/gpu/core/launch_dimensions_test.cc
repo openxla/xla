@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/launch_dimensions.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -22,8 +22,8 @@ limitations under the License.
 
 #include "absl/status/status_matchers.h"
 #include "google/protobuf/text_format.h"
+#include "xla/backends/gpu/core/launch_dimensions.pb.h"
 #include "xla/runtime/work_cluster.h"
-#include "xla/service/gpu/launch_dimensions.pb.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/launch_dim.h"
