@@ -498,7 +498,7 @@ TEST(RaggedAllToAllThunkTest,
       .WithCollectiveCliques(&collective_cliques)
       .WithLocalDeviceCount(1);
 
-  ASSERT_OK(thunk.Initialize(thunk_params.InitializeParams()));
+  EXPECT_OK(thunk.Initialize(thunk_params.InitializeParams()));
 }
 
 // When enable_gxl is set and the clique's communicator exposes a GXL
@@ -588,7 +588,7 @@ TEST(RaggedAllToAllThunkTest, RecordDelegatesToGxlWhenGxlCommunicatorPresent) {
                        thunk.Record(execute_params, record_params,
                                     Command::RecordCreate{/*dependencies=*/{}},
                                     command_buffer.get()));
-  ASSERT_NE(command, nullptr);
+  EXPECT_NE(command, nullptr);
   EXPECT_EQ(gxl_comm.ragged_calls, 1);
 }
 

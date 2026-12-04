@@ -200,20 +200,6 @@ absl::Status MoriCommunicator::Barrier(const Executor& executor) {
   return se::gpu::ToStatus(facade_->RunBarrier(AsHipStream(stream)));
 }
 
-void MoriCommunicator::SetAsync(bool is_async) {
-  VLOG(3) << "SetAsync(" << is_async << "): " << ToString();
-  is_async_ = is_async;
-}
-
-absl::Status MoriCommunicator::AsyncDone(const Executor& executor) {
-  is_async_ = false;
-  VLOG(3) << "AsyncDone: " << ToString();
-  CHECK_CANCELLED()
-  ABSL_ASSIGN_OR_RETURN(se::Stream * stream, ToStream(executor));
-  VLOG(3) << "AsyncDone: stream=" << AsHipStream(stream);
-  return se::gpu::ToStatus(facade_->AsyncDone(AsHipStream(stream)));
-}
-
 absl::StatusOr<size_t> MoriCommunicator::NumRanks() const {
   CHECK_CANCELLED()
   return static_cast<size_t>(facade_->NumPes());
