@@ -1888,6 +1888,22 @@ TEST_F(HloShardingTest, FallibleTiledFactoriesEnforceInvariants) {
       HloSharding::TryPartialTile(TileAssignment(absl::Span<const int64_t>{})),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("at least one dimension")));
+  // Rank 0 is a scalar. Subgroup device orderings need at least one axis.
+  EXPECT_THAT(
+      HloSharding::TrySubgroup(TileAssignment(absl::Span<const int64_t>{}),
+                               absl::Span<const OpSharding::Type>{}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("at least one dimension")));
+  EXPECT_THAT(HloSharding::TrySubgroup(
+                  Array<int64_t>(absl::Span<const int64_t>{}, int64_t{3}),
+                  absl::Span<const OpSharding::Type>{}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("at least one dimension")));
+  EXPECT_THAT(HloSharding::TrySubgroup(
+                  Array<int64_t>(absl::Span<const int64_t>{}, int64_t{3}),
+                  {OpSharding::MANUAL}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("at least one dimension")));
   EXPECT_THAT(HloSharding::TryPartialTile(Array<int64_t>({2, 2}, {0, 1, 1, 3})),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("device 1 is not unique")));
