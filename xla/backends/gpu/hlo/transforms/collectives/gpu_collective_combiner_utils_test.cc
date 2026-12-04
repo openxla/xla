@@ -19,8 +19,15 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_domain.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -43,6 +50,12 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
+using ::testing::Eq;
+using ::testing::HasSubstr;
+using ::testing::Optional;
 using ::testing::Pair;
 using ::testing::UnorderedElementsAre;
 
@@ -906,6 +919,286 @@ TEST_F(CollectiveCombinerUtilsTest, MergeCollectiveDomain) {
                 ->collective_backend_config()
                 .communication_domain(),
             kScaleUpFabricCollectiveDomain);
+}
+
+struct FakeCombiner {
+  using GroupKey = std::string;
+
+  static std::string& GetGroupKeyExtraArgs(GroupKey& key) { return key; }
+
+  static std::optional<GroupKey> CombineKey(const HloInstruction* instruction,
+                                            bool allow_combine = true) {
+    if (!allow_combine) {
+      return std::nullopt;
+    }
+    return "base";
+  }
+};
+
+constexpr absl::string_view kSingleAllReduceHlo = R"hlo(
+  HloModule module
+
+  add {
+    lhs = bf16[] parameter(0)
+    rhs = bf16[] parameter(1)
+    ROOT add = bf16[] add(lhs, rhs)
+  }
+
+  ENTRY entry {
+    p0 = bf16[8] parameter(0)
+    ROOT ar = bf16[8] all-reduce(p0), to_apply=add
+  }
+)hlo";
+
+TEST_F(CollectiveCombinerUtilsTest, AnnotateAndCheckCombinableSyncCollective) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kSingleAllReduceHlo));
+  HloInstruction* ar = module->entry_computation()->root_instruction();
+  ASSERT_FALSE(IsCombinableSyncCollective(*ar));
+  ASSERT_FALSE(ContainsCombinableSyncCollective(*module));
+
+  AnnotateAsCombinableSyncCollective(ar);
+
+  EXPECT_TRUE(IsCombinableSyncCollective(*ar));
+  EXPECT_TRUE(ContainsCombinableSyncCollective(*module));
+}
+
+TEST_F(CollectiveCombinerUtilsTest, SuggestedCombinerThresholdMissing) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kSingleAllReduceHlo));
+
+  std::optional<int64_t> threshold = SuggestedCombinerThreshold(*module);
+
+  EXPECT_EQ(threshold, std::nullopt);
+}
+
+TEST_F(CollectiveCombinerUtilsTest, SuggestedCombinerThresholdNonNumeric) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kSingleAllReduceHlo));
+  module->add_frontend_attribute("suggested_combiner_threshold", "not_a_num");
+
+  std::optional<int64_t> threshold = SuggestedCombinerThreshold(*module);
+
+  EXPECT_EQ(threshold, std::nullopt);
+}
+
+TEST_F(CollectiveCombinerUtilsTest, SuggestedCombinerThresholdRoundTrip) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kSingleAllReduceHlo));
+
+  AnnotateWithSuggestedCombinerThreshold(module.get(), 4096);
+
+  EXPECT_THAT(SuggestedCombinerThreshold(*module), Optional(4096));
+}
+
+TEST_F(CollectiveCombinerUtilsTest, DefaultGpuCombinerKeyReturnsNullopt) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kSingleAllReduceHlo));
+  const HloInstruction* ar = module->entry_computation()->root_instruction();
+
+  std::optional<std::string> key =
+      DefaultGpuCombinerKey<FakeCombiner, bool>(ar, /*allow_combine=*/false);
+
+  EXPECT_EQ(key, std::nullopt);
+}
+
+TEST_F(CollectiveCombinerUtilsTest, DefaultGpuCombinerKeyPipelinedAndAttrs) {
+  constexpr absl::string_view kHloText = R"hlo(
+    HloModule module
+
+    add {
+      lhs = bf16[] parameter(0)
+      rhs = bf16[] parameter(1)
+      ROOT add = bf16[] add(lhs, rhs)
+    }
+
+    ENTRY entry {
+      p0 = bf16[8] parameter(0)
+      ROOT ar = bf16[8] all-reduce(p0), to_apply=add,
+        backend_config={"collective_backend_config": {"is_pipelined": true}},
+        frontend_attributes={combiner_key="grp"}
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  const HloInstruction* ar = module->entry_computation()->root_instruction();
+
+  std::optional<std::string> key = DefaultGpuCombinerKey<FakeCombiner>(ar);
+
+  EXPECT_THAT(
+      key, Optional(Eq("base pipelined=true frontend_attribute=12:combiner_key"
+                       "3:grp")));
+}
+
+TEST_F(CollectiveCombinerUtilsTest, CustomGpuCombinerKeySkipsRegularOp) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kSingleAllReduceHlo));
+  const HloInstruction* ar = module->entry_computation()->root_instruction();
+
+  std::optional<std::string> key = CustomGpuCombinerKey<FakeCombiner>(ar);
+
+  EXPECT_EQ(key, std::nullopt);
+}
+
+TEST_F(CollectiveCombinerUtilsTest, CustomGpuCombinerKeyReturnsNullopt) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kSingleAllReduceHlo));
+  HloInstruction* ar = module->entry_computation()->root_instruction();
+  AnnotateAsCombinableSyncCollective(ar);
+
+  std::optional<std::string> key =
+      CustomGpuCombinerKey<FakeCombiner, bool>(ar, /*allow_combine=*/false);
+
+  EXPECT_EQ(key, std::nullopt);
+}
+
+TEST_F(CollectiveCombinerUtilsTest, CustomGpuCombinerKeySyncCollective) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kSingleAllReduceHlo));
+  HloInstruction* ar = module->entry_computation()->root_instruction();
+  AnnotateAsCombinableSyncCollective(ar);
+
+  std::optional<std::string> key = CustomGpuCombinerKey<FakeCombiner>(ar);
+
+  EXPECT_THAT(key, Optional(Eq("base sync=true")));
+}
+
+TEST_F(CollectiveCombinerUtilsTest,
+       CustomGpuCombinerKeyPrefersPipelinedOverSync) {
+  constexpr absl::string_view kHloText = R"hlo(
+    HloModule module
+
+    add {
+      lhs = bf16[] parameter(0)
+      rhs = bf16[] parameter(1)
+      ROOT add = bf16[] add(lhs, rhs)
+    }
+
+    ENTRY entry {
+      p0 = bf16[8] parameter(0)
+      ROOT ar = bf16[8] all-reduce(p0), to_apply=add,
+        backend_config={"collective_backend_config": {"is_pipelined": true}},
+        frontend_attributes={sync_collective="true", combiner_key="k"}
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  const HloInstruction* ar = module->entry_computation()->root_instruction();
+
+  std::optional<std::string> key = CustomGpuCombinerKey<FakeCombiner>(ar);
+
+  EXPECT_THAT(key, Optional(Eq("base pipelined=true "
+                               "frontend_attribute=12:combiner_key1:k")));
+}
+
+TEST_F(CollectiveCombinerUtilsTest,
+       RunGpuCollectiveCombinerExplicitThresholdSkipsCustomPhase) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kSingleAllReduceHlo));
+  AnnotateWithSuggestedCombinerThreshold(module.get(), 8192);
+  int64_t threshold = 1024;
+  std::vector<std::pair<std::string, int64_t>> calls;
+
+  absl::StatusOr<bool> result = RunGpuCollectiveCombiner(
+      *module, &threshold, /*default_combine_threshold_in_bytes=*/2048,
+      [&]() -> absl::StatusOr<bool> {
+        calls.emplace_back("default", threshold);
+        return true;
+      },
+      [&]() -> absl::StatusOr<bool> {
+        calls.emplace_back("custom", threshold);
+        return true;
+      });
+
+  EXPECT_THAT(result, IsOkAndHolds(true));
+  EXPECT_EQ(threshold, 1024);
+  EXPECT_THAT(calls, ElementsAre(Pair("default", 1024)));
+}
+
+TEST_F(CollectiveCombinerUtilsTest,
+       RunGpuCollectiveCombinerTwoPhasesWithSuggestedThreshold) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kSingleAllReduceHlo));
+  AnnotateWithSuggestedCombinerThreshold(module.get(), 8192);
+  int64_t threshold = 2048;
+  std::vector<std::pair<std::string, int64_t>> calls;
+
+  absl::StatusOr<bool> result = RunGpuCollectiveCombiner(
+      *module, &threshold, /*default_combine_threshold_in_bytes=*/2048,
+      [&]() -> absl::StatusOr<bool> {
+        calls.emplace_back("default", threshold);
+        return false;
+      },
+      [&]() -> absl::StatusOr<bool> {
+        calls.emplace_back("custom", threshold);
+        return true;
+      });
+
+  EXPECT_THAT(result, IsOkAndHolds(true));
+  EXPECT_EQ(threshold, 2048);
+  EXPECT_THAT(calls, ElementsAre(Pair("custom", 8192), Pair("default", 2048)));
+}
+
+TEST_F(CollectiveCombinerUtilsTest,
+       RunGpuCollectiveCombinerDefaultThresholdWithoutSuggestion) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kSingleAllReduceHlo));
+  int64_t threshold = 2048;
+  std::vector<std::pair<std::string, int64_t>> calls;
+
+  absl::StatusOr<bool> result = RunGpuCollectiveCombiner(
+      *module, &threshold, /*default_combine_threshold_in_bytes=*/2048,
+      [&]() -> absl::StatusOr<bool> {
+        calls.emplace_back("default", threshold);
+        return false;
+      },
+      [&]() -> absl::StatusOr<bool> {
+        calls.emplace_back("custom", threshold);
+        return true;
+      });
+
+  EXPECT_THAT(result, IsOkAndHolds(false));
+  EXPECT_EQ(threshold, 2048);
+  EXPECT_THAT(calls, ElementsAre(Pair("default", 2048)));
+}
+
+TEST_F(CollectiveCombinerUtilsTest,
+       RunGpuCollectiveCombinerRestoresThresholdOnCustomError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kSingleAllReduceHlo));
+  AnnotateWithSuggestedCombinerThreshold(module.get(), 8192);
+  int64_t threshold = 2048;
+  bool default_called = false;
+
+  absl::StatusOr<bool> result = RunGpuCollectiveCombiner(
+      *module, &threshold, /*default_combine_threshold_in_bytes=*/2048,
+      [&]() -> absl::StatusOr<bool> {
+        default_called = true;
+        return false;
+      },
+      [&]() -> absl::StatusOr<bool> {
+        return absl::InternalError("custom combiner failed");
+      });
+
+  EXPECT_THAT(result, StatusIs(absl::StatusCode::kInternal,
+                               HasSubstr("custom combiner failed")));
+  EXPECT_EQ(threshold, 2048);
+  EXPECT_FALSE(default_called);
+}
+
+TEST_F(CollectiveCombinerUtilsTest,
+       RunGpuCollectiveCombinerRejectsNullThresholdPointer) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kSingleAllReduceHlo));
+
+  absl::StatusOr<bool> result = RunGpuCollectiveCombiner(
+      *module, /*combine_threshold_in_bytes=*/nullptr,
+      /*default_combine_threshold_in_bytes=*/2048,
+      []() -> absl::StatusOr<bool> { return false; },
+      []() -> absl::StatusOr<bool> { return false; });
+
+  EXPECT_THAT(result, StatusIs(absl::StatusCode::kInvalidArgument,
+                               HasSubstr("combine_threshold_in_bytes")));
 }
 
 }  // namespace
