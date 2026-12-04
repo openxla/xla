@@ -743,3 +743,18 @@ func.func @exp_in_if(%arg0: f64, %cond: i1) -> f64 {
 // CHECK: } else {
 // CHECK: call @xla.exp.f64
 // CHECK: scf.yield
+
+// -----
+
+// Intrinsic lowering must not also simplify nested region block arguments.
+// This extra region work is pathological on the reporter's large fusion.
+func.func @preserve_cfg_blocks(%arg0: f64) -> f64 {
+  cf.br ^next(%arg0 : f64)
+^next(%unused: f64):
+  %exp = math.exp %arg0 : f64
+  return %exp : f64
+}
+// CHECK-LABEL: @preserve_cfg_blocks
+// CHECK: cf.br ^[[NEXT:.*]](%arg0 : f64)
+// CHECK: ^[[NEXT]](%[[UNUSED:.*]]: f64):
+// CHECK: call @xla.exp.f64
