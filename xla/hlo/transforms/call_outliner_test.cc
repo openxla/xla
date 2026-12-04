@@ -1275,5 +1275,51 @@ TEST_F(CallOutlinerTest,
   EXPECT_TRUE(found_inner_side_effect);
 }
 
+TEST_F(CallOutlinerTest, OutlineSiblingCallsWithControlAnchoredSideEffects) {
+  const absl::string_view hlo_string = R"(
+  HloModule sibling
+
+  a {
+    p = f32[] parameter(0)
+    se = () custom-call(p), custom_call_target="tpu_custom_call", custom_call_has_side_effect=true
+    ROOT r = f32[] add(p, p), control-predecessors={se}
+  }
+
+  b {
+    p = f32[] parameter(0)
+    se = () custom-call(p), custom_call_target="tpu_custom_call", custom_call_has_side_effect=true
+    ROOT r = f32[] negate(p), control-predecessors={se}
+  }
+
+  ENTRY entry {
+    p = f32[] parameter(0)
+    ca = f32[] call(p), to_apply=a
+    cb = f32[] call(p), to_apply=b
+    ROOT out = f32[] add(ca, cb)
+  })";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  CallInliner call_inliner;
+  CallMarker call_marker(call_inliner);
+  ASSERT_OK(call_marker.Run(module.get()));
+  ASSERT_OK(call_inliner.Run(module.get()));
+
+  // Append a new root copy after the inlined bodies, as layout assignment does.
+  HloComputation* entry = module->entry_computation();
+  HloInstruction* old_root = entry->root_instruction();
+  entry->set_root_instruction(entry->AddInstruction(HloInstruction::CreateUnary(
+      old_root->shape(), HloOpcode::kCopy, old_root)));
+
+  CallOutliner call_outliner;
+  ASSERT_OK(call_outliner.Run(module.get()));
+
+  // Both calls are restored, each with its side effect back in the callee.
+  EXPECT_EQ(CountCalls(entry), 2);
+  for (const HloInstruction* inst : entry->instructions()) {
+    EXPECT_NE(inst->opcode(), HloOpcode::kCustomCall) << inst->ToString();
+  }
+}
+
 }  // namespace
 }  // namespace xla
