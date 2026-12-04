@@ -195,7 +195,9 @@ Decision VerifyTritonConstraints(const TiledHloComputation& tiled_computation,
   for (const TiledHloInstruction* root : tiled_computation.roots()) {
     VLOG(2) << "Root: " << root->hlo()->name()
             << ", shape: " << root->hlo()->shape().ToString();
-    if (!root->hlo()->shape().IsArray()) {
+    // The outputs of a variadic reduce share one tile.
+    if (!root->hlo()->shape().IsArray() &&
+        root->hlo()->opcode() != HloOpcode::kReduce) {
       return Decision::Forbid(absl::StrCat(
           "Root instruction ", root->hlo()->name(), " has a non-array shape."));
     }
@@ -207,7 +209,7 @@ Decision VerifyTritonConstraints(const TiledHloComputation& tiled_computation,
 
     VLOG(2) << "Root tile sizes: [" << absl::StrJoin(root_tile_sizes, ", ")
             << "]";
-    auto dim_sizes = root->hlo()->shape().dimensions();
+    auto dim_sizes = GetFirstShape(root->hlo()).dimensions();
     if (root_tile_sizes.size() != dim_sizes.size()) {
       return Decision::Forbid(absl::StrCat(
           "Root instruction ", root->hlo()->name(), " has ",
