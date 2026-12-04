@@ -86,7 +86,7 @@ namespace xla {
 
 class StreamExecutorCpuCompiler : public PjRtCompiler {
  public:
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, const XlaComputation& computation,
       const PjRtTopologyDescription& topology, PjRtClient* client) override {
     PjRtStreamExecutorRawClient* raw_client = nullptr;
@@ -105,7 +105,7 @@ class StreamExecutorCpuCompiler : public PjRtCompiler {
         client->key_value_store(), local_topology, topology);
   }
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, MaybeOwningMlirModule module,
       const PjRtTopologyDescription& topology, PjRtClient* client) override {
     PjRtStreamExecutorRawClient* raw_client = nullptr;
@@ -124,7 +124,7 @@ class StreamExecutorCpuCompiler : public PjRtCompiler {
         client->key_value_store(), local_topology, topology);
   }
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutable(
+  absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       const PjRtTopologyDescription& topology,
       riegeli::Any<riegeli::Reader*> reader,
       std::optional<CompileOptions>&& options,
@@ -932,11 +932,10 @@ TEST(PjRtStreamExecutorClientTest,
                                  std::make_unique<FailingHostMemoryAllocator>(),
                                  LinearizeThrottler::Options{}));
 
-  std::vector<int32_t> data(256, 1);
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<PjRtBuffer> src_buf,
-      src_client->BufferFromHostLiteral(LiteralUtil::CreateR1<int32_t>(data),
-                                        src_client->memory_spaces()[0]));
+      src_client->CreateUninitializedBuffer(ShapeUtil::MakeShape(S32, {256}),
+                                            src_client->memory_spaces()[0]));
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<PjRtBuffer> copied_buf,
       src_buf->CopyToMemorySpace(dst_client->memory_spaces()[0]));

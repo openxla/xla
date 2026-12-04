@@ -45,7 +45,7 @@ class Version {
   }
 
   /// Returns a Version representing the minimum supported IFRT IR version.
-  static Version getMinimumVersion() { return Version(0, 4, 0); }
+  static Version getMinimumVersion() { return Version(0, 3, 0); }
 
   // CompatibilityRequirement is used to get a viable target version to use for
   // `xla::ifrt::Serialize` given a compatibility requirement specified as a
@@ -80,9 +80,7 @@ class Version {
   bool operator<(const Version& other) const {
     return major_minor_patch_ < other.major_minor_patch_;
   }
-  bool operator==(const Version& other) const {
-    return major_minor_patch_ == other.major_minor_patch_;
-  }
+  bool operator==(const Version& other) const = default;
   bool operator<=(const Version& other) const {
     return major_minor_patch_ <= other.major_minor_patch_;
   }

@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -29,6 +30,7 @@ limitations under the License.
 #include <optional>
 #include <random>
 #include <string>
+#include <tuple>
 #include <type_traits>
 
 #include "absl/container/inlined_vector.h"
@@ -37,6 +39,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
+#include "xla/overflow_util.h"
 #include "xla/permutation_util.h"
 #include "xla/types.h"
 
@@ -44,14 +47,10 @@ namespace xla {
 
 namespace array_impl {
 
+// True if `T` is a floating-point type and `T2` is `float`.
 template <typename T, typename T2>
-using overload_for_float = std::enable_if_t<
-    is_specialized_floating_point_v<T> && std::is_same<T2, float>::value, bool>;
-
-// A type trait that is valid when all elements in a parameter pack are of
-// integral type. Not using an alias template to work around MSVC 14.00 bug.
-template <typename... Ts>
-struct pack_is_integral : std::conjunction<std::is_integral<Ts>...> {};
+concept OverloadForFloat =
+    is_specialized_floating_point_v<T> && std::same_as<T2, float>;
 
 // Compares three same-sized vectors elementwise. For each item in `values`,
 // returns false if any of values[i] is outside the half-open range [starts[i],
@@ -92,8 +91,10 @@ class Array {
   explicit Array(absl::Span<const int64_t> sizes)
       : sizes_(sizes.size()),
         values_(calculate_elements(sizes), default_init_t{}) {
-    std::memcpy(sizes_.data.get(), sizes.data(),
-                sizeof(int64_t) * sizes.size());
+    if (!sizes.empty()) {
+      std::memcpy(sizes_.data.get(), sizes.data(),
+                  sizeof(int64_t) * sizes.size());
+    }
   }
 
   // Creates a new array with the specified dimensions and specified value for
@@ -104,10 +105,12 @@ class Array {
   }
 
   // Creates a new array with the specified dimensions and initialize
-  // every cell with values from the list of flattened_values.
+  // every cell with values from the list of flattened_values. The number of
+  // values is checked against the dimensions before allocating the array.
   Array(absl::Span<const int64_t> sizes, absl::Span<const T> flattened_values)
-      : Array(sizes, no_default_init_t{}) {
-    CHECK_EQ(flattened_values.size(), num_elements());
+      : Array(sizes,
+              calculate_and_check_elements(sizes, flattened_values.size()),
+              no_default_init_t{}) {
     std::copy(flattened_values.begin(), flattened_values.end(), begin());
   }
 
@@ -128,7 +131,8 @@ class Array {
 
   // Creates a 1D array of a floating-point type (half, bfloat16, float,
   // or double) from an initializer list of float values.
-  template <typename T2, array_impl::overload_for_float<T, T2> = true>
+  template <typename T2>
+    requires array_impl::OverloadForFloat<T, T2>
   Array(std::initializer_list<T2> values)
       : Array(ToInt64Array(values), no_default_init_t{}) {
     int64_t idx = 0;
@@ -141,7 +145,8 @@ class Array {
 
   // Creates a 2D array of a floating-point type (float8, half, bfloat16, float,
   // or double) from an initializer list of float values.
-  template <typename T2, array_impl::overload_for_float<T, T2> = true>
+  template <typename T2>
+    requires array_impl::OverloadForFloat<T, T2>
   Array(std::initializer_list<std::initializer_list<T2>> values)
       : Array(ToInt64Array(values), no_default_init_t{}) {
     int64_t idx = 0;
@@ -172,7 +177,8 @@ class Array {
 
   // Creates a 3D array of a floating-point type (half, bfloat16, float,
   // or double) from an initializer list of float values.
-  template <typename T2, array_impl::overload_for_float<T, T2> = true>
+  template <typename T2>
+    requires array_impl::OverloadForFloat<T, T2>
   Array(std::initializer_list<std::initializer_list<std::initializer_list<T2>>>
             values)
       : Array(ToInt64Array(values), no_default_init_t{}) {
@@ -208,7 +214,8 @@ class Array {
 
   // Creates a 4D array of a floating-point type (half, bfloat16, float,
   // or double) from an initializer list of float values.
-  template <typename T2, array_impl::overload_for_float<T, T2> = true>
+  template <typename T2>
+    requires array_impl::OverloadForFloat<T, T2>
   Array(std::initializer_list<
         std::initializer_list<std::initializer_list<std::initializer_list<T2>>>>
             values)
@@ -388,9 +395,8 @@ class Array {
   // eagerly; a parameter pack can take zero or more elements, so we must
   // restrict this to only parameter packs that are all of integral type.
   template <typename... Dims>
-  typename std::enable_if<array_impl::pack_is_integral<Dims...>::value,
-                          const T&>::type
-  operator()(Dims... dims) const {
+    requires(std::integral<Dims> && ...)
+  const T& operator()(Dims... dims) const {
     DCHECK_EQ(sizeof...(dims), num_dimensions());
     // Check each index is within the bounds of the array.
     int64_t i = 0;
@@ -405,9 +411,8 @@ class Array {
   // Returns the value at the cell specified by the indexes. The number of
   // arguments have to match with the number of dimensions for the array.
   template <typename... Dims>
-  typename std::enable_if<array_impl::pack_is_integral<Dims...>::value,
-                          T&>::type
-  operator()(Dims... dims) {
+    requires(std::integral<Dims> && ...)
+  T& operator()(Dims... dims) {
     return const_cast<T&>(const_cast<const Array*>(this)->operator()(
         std::forward<Dims>(dims)...));
   }
@@ -469,8 +474,6 @@ class Array {
     }
     return true;
   }
-
-  bool operator!=(const Array<T>& other) const { return !(*this == other); }
 
   // Performs the equivalent of a slice operation on this array.
   // When `out_of_bounds_value` is specified, the out of bounds accesses are ok
@@ -537,16 +540,16 @@ class Array {
   // Performs an in-place reshape, modifying the dimensions but not the
   // underlying data.
   void Reshape(absl::Span<const int64_t> new_dimensions) {
-    const int64_t new_num_elements =
-        std::accumulate(new_dimensions.begin(), new_dimensions.end(), 1LL,
-                        std::multiplies<int64_t>());
+    const int64_t new_num_elements = calculate_elements(new_dimensions);
     CHECK_EQ(new_num_elements, num_elements());
     if (sizes_.size != new_dimensions.size()) {
       OwnedBuffer<int64_t> new_sizes(new_dimensions.size());
-      std::memcpy(new_sizes.data.get(), new_dimensions.data(),
-                  new_dimensions.size() * sizeof(int64_t));
+      if (!new_dimensions.empty()) {
+        std::memcpy(new_sizes.data.get(), new_dimensions.data(),
+                    new_dimensions.size() * sizeof(int64_t));
+      }
       sizes_ = std::move(new_sizes);
-    } else {
+    } else if (!new_dimensions.empty()) {
       std::memmove(sizes_.data.get(), new_dimensions.data(),
                    new_dimensions.size() * sizeof(int64_t));
     }
@@ -562,8 +565,8 @@ class Array {
   void TransposeDimensions(std::initializer_list<int> permutation) {
     return TransposeDimensionsImpl<int>(permutation);
   }
-  template <typename IntT,
-            std::enable_if_t<std::is_integral_v<IntT>>* = nullptr>
+  template <typename IntT>
+    requires std::integral<IntT>
   void TransposeDimensionsImpl(absl::Span<const IntT> permutation) {
     CHECK_EQ(sizes_.size, permutation.size());
     if (IsIdentityPermutation(permutation)) {
@@ -665,7 +668,9 @@ class Array {
 
     OwnedBuffer Clone() const {
       OwnedBuffer clone(size);
-      std::memcpy(clone.data.get(), data.get(), size * sizeof(D));
+      if (size > 0) {
+        std::memcpy(clone.data.get(), data.get(), size * sizeof(D));
+      }
       return clone;
     }
 
@@ -681,9 +686,15 @@ class Array {
   };
 
   explicit Array(absl::Span<const int64_t> sizes, no_default_init_t)
-      : sizes_(sizes.size()), values_(calculate_elements(sizes)) {
-    std::memcpy(sizes_.data.get(), sizes.data(),
-                sizeof(int64_t) * sizes.size());
+      : Array(sizes, calculate_elements(sizes), no_default_init_t{}) {}
+
+  // `num_elements` must be the product of `sizes`.
+  Array(absl::Span<const int64_t> sizes, size_t num_elements, no_default_init_t)
+      : sizes_(sizes.size()), values_(num_elements) {
+    if (!sizes.empty()) {
+      std::memcpy(sizes_.data.get(), sizes.data(),
+                  sizeof(int64_t) * sizes.size());
+    }
   }
 
   // Extracts the dimensions of an initializer_list to an array type int64_t.
@@ -748,8 +759,8 @@ class Array {
     return false;
   }
 
-  template <typename IntT,
-            std::enable_if_t<std::is_integral_v<IntT>>* = nullptr>
+  template <typename IntT>
+    requires std::integral<IntT>
   void TransposeDimensionsImpl2D(absl::Span<const IntT> permutation,
                                  Array<T>& permuted) {
     DCHECK_EQ(permutation[0], 1);
@@ -769,8 +780,8 @@ class Array {
     }
   }
 
-  template <typename IntT,
-            std::enable_if_t<std::is_integral_v<IntT>>* = nullptr>
+  template <typename IntT>
+    requires std::integral<IntT>
   void TransposeDimensionsImpl3DOrMore(absl::Span<const IntT> permutation,
                                        Array<T>& permuted) {
     const size_t num_array_elements = num_elements();
@@ -828,9 +839,42 @@ class Array {
     }
   }
 
+  // Returns the number of elements of an array with the given dimensions.
+  // CHECK-fails if any dimension is negative or if the product of the nonzero
+  // dimensions overflows, since a wrapped-around product would allocate a
+  // buffer smaller than the dimensions describe. As for iota tile assignments,
+  // zero dimensions are skipped so that the check does not depend on the order
+  // of the dimensions.
   static size_t calculate_elements(absl::Span<const int64_t> sizes) {
-    return std::accumulate(sizes.begin(), sizes.end(), 1LL,
-                           std::multiplies<int64_t>());
+    bool has_zero = false;
+    int64_t nonzero_product = 1;
+    for (const int64_t size : sizes) {
+      CHECK_GE(size, 0) << "Array dimensions must be non-negative.";
+      if (size == 0) {
+        has_zero = true;
+        continue;
+      }
+      bool overflow;
+      std::tie(nonzero_product, overflow) =
+          OverflowSafeMultiply(nonzero_product, size);
+      CHECK(!overflow) << "Product of array dimensions overflows.";
+    }
+    if constexpr (sizeof(size_t) < sizeof(int64_t)) {
+      CHECK_LE(static_cast<uint64_t>(nonzero_product),
+               std::numeric_limits<size_t>::max())
+          << "Product of array dimensions overflows.";
+    }
+    return has_zero ? 0 : static_cast<size_t>(nonzero_product);
+  }
+
+  // Returns the number of elements of an array with the given dimensions, and
+  // CHECK-fails if it differs from `expected_elements`.
+  static size_t calculate_and_check_elements(absl::Span<const int64_t> sizes,
+                                             size_t expected_elements) {
+    const size_t num_elements = calculate_elements(sizes);
+    CHECK_EQ(expected_elements, num_elements)
+        << "Number of elements must match the product of array dimensions.";
+    return num_elements;
   }
 
   OwnedBuffer<int64_t> sizes_;

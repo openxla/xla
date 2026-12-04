@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/python/ifrt/ir/program_interpreter.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -25,7 +26,6 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -34,6 +34,7 @@ limitations under the License.
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Casting.h"
@@ -352,7 +353,7 @@ ProgramInterpreter::BuildExecuteFn() {
         });
   }
 
-  return absl::bind_front(&ProgramInterpreterState::Run, std::move(state));
+  return std::bind_front(&ProgramInterpreterState::Run, std::move(state));
 }
 
 namespace {
@@ -362,7 +363,7 @@ struct CallLoadedExecutableOpState {
   std::string atom_program_name;
 
   std::vector<ArrayHandle> input_handles;
-  absl::flat_hash_set<int> donated_arg_idxs;
+  absl::flat_hash_set<int32_t> donated_arg_idxs;
   absl::flat_hash_set<ArrayHandle> dead_inputs;
 
   ExecuteOptions execute_options;
@@ -531,13 +532,11 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
       << "Could not find executable. " << state.pretty_print;
   state.executable = exec_it->second;
 
-  state.donated_arg_idxs.insert(call_loaded_op.getDonatedInputIndices().begin(),
-                                call_loaded_op.getDonatedInputIndices().end());
-  for (const auto& io_alias :
-       call_loaded_op.getIoAliases().getAsRange<mlir::DenseI32ArrayAttr>()) {
-    // Insert the aliased input to the set.
-    state.donated_arg_idxs.insert(io_alias.asArrayRef()[0]);
-  }
+  const llvm::SmallDenseSet<int32_t, 8> donated_arg_idxs =
+      GetDonatedOrAliasedInputIndices(call_loaded_op);
+  state.donated_arg_idxs.reserve(donated_arg_idxs.size());
+  state.donated_arg_idxs.insert(donated_arg_idxs.begin(),
+                                donated_arg_idxs.end());
   PopulateInputHandlesAndDeadInputs(call_loaded_op, liveness_,
                                     state.input_handles, state.dead_inputs);
 
@@ -563,7 +562,7 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
     }
   }
 
-  return absl::bind_front(&CallLoadedExecutableOpState::Run, std::move(state));
+  return std::bind_front(&CallLoadedExecutableOpState::Run, std::move(state));
 }
 
 namespace {
@@ -689,7 +688,7 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
 
   PopulateOutputHandles(remap_op, state.output_handles);
 
-  return absl::bind_front(&RemapArraysOpState::Run, std::move(state));
+  return std::bind_front(&RemapArraysOpState::Run, std::move(state));
 }
 
 namespace {
@@ -808,7 +807,7 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
     state.output_specs.push_back(std::move(spec));
   }
 
-  return absl::bind_front(&BitcastArraysOpState::Run, std::move(state));
+  return std::bind_front(&BitcastArraysOpState::Run, std::move(state));
 }
 
 namespace {
@@ -958,7 +957,7 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
 
   PopulateOutputHandles(copy_arrays_op, state.output_handles);
 
-  return absl::bind_front(&CopyArraysOpState::Run, std::move(state));
+  return std::bind_front(&CopyArraysOpState::Run, std::move(state));
 }
 
 namespace {
@@ -988,14 +987,12 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
   ReturnOpState state;
   state.pretty_print = PrettyPrint(return_op);
 
-  auto func_op = return_op->getParentOfType<mlir::func::FuncOp>();
-  CHECK_EQ(func_op.getSymName().str(), "main");
   state.output_handles.reserve(return_op->getNumOperands());
   for (const auto& [idx, result] : llvm::enumerate(return_op.getOperands())) {
     state.output_handles.push_back(ToArrayHandle(result));
   }
 
-  return absl::bind_front(&ReturnOpState::Run, std::move(state));
+  return std::bind_front(&ReturnOpState::Run, std::move(state));
 }
 
 std::string ProgramInterpreter::PrettyPrint(mlir::Operation* op) {

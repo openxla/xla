@@ -382,11 +382,9 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
                                     CalculateLocalId(id));
                               }))
       << proto.name() << " instruction contains invalid operand id(s)";
-  TF_RET_CHECK(absl::c_all_of(proto.called_computation_ids(),
-                              [&](int64_t id) {
-                                return computation_map.contains(
-                                    CalculateLocalId(id));
-                              }))
+  TF_RET_CHECK(
+      absl::c_all_of(proto.called_computation_ids(),
+                     [&](int64_t id) { return computation_map.contains(id); }))
       << proto.name() << " instruction references invalid computation id(s)";
 
   ABSL_ASSIGN_OR_RETURN(Shape shape, Shape::FromProto(proto.shape()));
@@ -443,6 +441,9 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
     case HloOpcode::kAsyncUpdate: {
       TF_RET_CHECK(proto.operand_ids_size() >= 1)
           << "Async update requires at least one operand";
+      TF_RET_CHECK(proto.called_computation_ids_size() <= 1)
+          << "Async update can have at most one called computation, got "
+          << proto.called_computation_ids_size();
       HloInstruction* prev_op = operands(0);
       HloInstruction* async_op = prev_op->IsAsynchronous()
                                      ? prev_op
@@ -457,20 +458,28 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
               << proto.async_execution_thread();
         }
         if (!proto.called_computation_ids().empty()) {
-          TF_RET_CHECK(computations(0) == async_op->async_wrapped_computation())
+          HloComputation* expected_comp = async_op->async_wrapped_computation();
+          TF_RET_CHECK(computations(0) == expected_comp)
               << "Async update should have "
-              << async_op->async_wrapped_computation()->name()
+              << (expected_comp != nullptr ? expected_comp->name() : "nullptr")
               << " async_wrapped_computation, but sees "
               << computations(0)->name();
         }
       }
-      instruction = CreateAsyncUpdate(shape, all_operands());
+      HloComputation* async_computation =
+          proto.called_computation_ids().empty() ? nullptr : computations(0);
+      instruction = CreateAsyncUpdate(shape, all_operands(),
+                                      /*async_wrapped_opcode=*/std::nullopt,
+                                      async_computation);
       instruction->set_output_to_operand_aliasing(output_to_operand_aliasing());
       break;
     }
     case HloOpcode::kAsyncDone: {
       TF_RET_CHECK(proto.operand_ids_size() == 1)
           << "Async done requires one singular operand";
+      TF_RET_CHECK(proto.called_computation_ids_size() <= 1)
+          << "Async done can have at most one called computation, got "
+          << proto.called_computation_ids_size();
       HloInstruction* prev_op = operands(0);
       HloInstruction* async_op = prev_op->IsAsynchronous()
                                      ? prev_op
@@ -484,14 +493,19 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
               << proto.async_execution_thread();
         }
         if (!proto.called_computation_ids().empty()) {
-          TF_RET_CHECK(computations(0) == async_op->async_wrapped_computation())
+          HloComputation* expected_comp = async_op->async_wrapped_computation();
+          TF_RET_CHECK(computations(0) == expected_comp)
               << "Async done should have "
-              << async_op->async_wrapped_computation()->name()
+              << (expected_comp != nullptr ? expected_comp->name() : "nullptr")
               << " async_wrapped_computation, but sees "
               << computations(0)->name();
         }
       }
-      instruction = CreateAsyncDone(shape, prev_op);
+      HloComputation* async_computation =
+          proto.called_computation_ids().empty() ? nullptr : computations(0);
+      instruction = CreateAsyncDone(shape, prev_op,
+                                    /*async_wrapped_opcode=*/std::nullopt,
+                                    async_computation);
       break;
     }
     case HloOpcode::kCopyStart: {
@@ -797,8 +811,9 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
       TF_RET_CHECK(proto.dimensions().size() == 1)
           << "AllGather cannot have more than 1 all-gather dimensions";
       int64_t all_gather_dimension = proto.dimensions(0);
-      std::unique_ptr<CollectiveDeviceListBase> device_list =
-          CollectiveDeviceListBase::DeviceListFromProto(proto);
+      ABSL_ASSIGN_OR_RETURN(
+          std::unique_ptr<CollectiveDeviceListBase> device_list,
+          CollectiveDeviceListBase::DeviceListFromProto(proto));
 
       if (opcode == HloOpcode::kAllGather) {
         instruction =
@@ -829,8 +844,9 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
       if (proto.all_reduce_id() > 0) {
         channel_id = proto.all_reduce_id();
       }
-      std::unique_ptr<CollectiveDeviceListBase> device_list =
-          CollectiveDeviceListBase::DeviceListFromProto(proto);
+      ABSL_ASSIGN_OR_RETURN(
+          std::unique_ptr<CollectiveDeviceListBase> device_list,
+          CollectiveDeviceListBase::DeviceListFromProto(proto));
       if (opcode == HloOpcode::kAllReduce) {
         instruction =
             CreateAllReduce(shape, all_operands(), computations(0),
@@ -867,8 +883,9 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
                "is specified";
         split_dimension = proto.dimensions(0);
       }
-      std::unique_ptr<CollectiveDeviceListBase> device_list =
-          CollectiveDeviceListBase::DeviceListFromProto(proto);
+      ABSL_ASSIGN_OR_RETURN(
+          std::unique_ptr<CollectiveDeviceListBase> device_list,
+          CollectiveDeviceListBase::DeviceListFromProto(proto));
       instruction =
           CreateAllToAll(shape, all_operands(), std::move(device_list),
                          proto.constrain_layout(), channel_id, split_dimension);
@@ -877,15 +894,17 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
     case HloOpcode::kRaggedAllToAll: {
       TF_RET_CHECK(all_operands().size() == 6)
           << "RaggedAllToAll must have 6 operands";
-      std::unique_ptr<CollectiveDeviceListBase> device_list =
-          CollectiveDeviceListBase::DeviceListFromProto(proto);
+      ABSL_ASSIGN_OR_RETURN(
+          std::unique_ptr<CollectiveDeviceListBase> device_list,
+          CollectiveDeviceListBase::DeviceListFromProto(proto));
       instruction = CreateRaggedAllToAll(shape, all_operands(),
                                          std::move(device_list), channel_id);
       break;
     }
     case HloOpcode::kCollectiveBroadcast: {
-      std::unique_ptr<CollectiveDeviceListBase> device_list =
-          CollectiveDeviceListBase::DeviceListFromProto(proto);
+      ABSL_ASSIGN_OR_RETURN(
+          std::unique_ptr<CollectiveDeviceListBase> device_list,
+          CollectiveDeviceListBase::DeviceListFromProto(proto));
       bool has_dynamic_root = proto.has_dynamic_root();
       instruction = CreateCollectiveBroadcast(shape, all_operands(),
                                               std::move(device_list), false,
@@ -4364,6 +4383,8 @@ void HloInstruction::PrintWithCanonicalNameMap(
         !metadata_->source_file().empty() ||
         !metadata_->scheduling_name().empty() ||
         metadata_->stack_frame_id() != 0 ||
+        metadata_->scheduler_cost_us() != 0 ||
+        !metadata_->scheduler_cost_source().empty() ||
         metadata_->has_metadata_payload()))) {
     printer->Append(", metadata={");
     if (options.print_inline_stack_frames() &&

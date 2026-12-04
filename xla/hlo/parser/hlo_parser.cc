@@ -4396,6 +4396,15 @@ bool HloParserImpl::ParseMesh(std::optional<Mesh>& mesh) {
 
   std::vector<absl::string_view> axis_names_views(axis_names_storage.begin(),
                                                   axis_names_storage.end());
+  auto set_mesh = [&](TileAssignment tile_assignment) {
+    absl::StatusOr<Mesh> parsed_mesh =
+        Mesh::TryCreate(std::move(tile_assignment), axis_names_views);
+    if (!parsed_mesh.ok()) {
+      return TokenError(parsed_mesh.status().message());
+    }
+    mesh = *std::move(parsed_mesh);
+    return true;
+  };
 
   // Optional device_ids=(...)
   std::string device_ids_str;
@@ -4440,16 +4449,12 @@ bool HloParserImpl::ParseMesh(std::optional<Mesh>& mesh) {
           !ParseToken(TokKind::kRparen, "expected ')' to end device_ids")) {
         return false;
       }
-      if (Product(axis_sizes) != Product(iota_reshape_dims)) {
-        return TokenError(absl::StrCat(
-            "mesh device_ids iota size ", Product(iota_reshape_dims),
-            " does not match the product of the mesh axis sizes ",
-            Product(axis_sizes)));
+      absl::StatusOr<IotaTileAssignment> iota = IotaTileAssignment::TryCreate(
+          axis_sizes, iota_reshape_dims, iota_transpose_perm);
+      if (!iota.ok()) {
+        return TokenError(iota.status().message());
       }
-      mesh.emplace(
-          TileAssignment(axis_sizes, iota_reshape_dims, iota_transpose_perm),
-          axis_names_views);
-      return true;
+      return set_mesh(TileAssignment(*std::move(iota)));
     }
 
     // Non-iota: d1,d2,d3...
@@ -4474,9 +4479,11 @@ bool HloParserImpl::ParseMesh(std::optional<Mesh>& mesh) {
     // device-id array (using an overflow-checked product of the axis sizes).
     int64_t num_elements = 1;
     for (int64_t axis_size : axis_sizes) {
-      if (axis_size < 0 ||
-          (axis_size != 0 &&
-           num_elements > std::numeric_limits<int64_t>::max() / axis_size)) {
+      if (axis_size <= 0) {
+        return TokenError(absl::StrCat(
+            "Mesh axis size must be positive. Axis size: ", axis_size));
+      }
+      if (num_elements > std::numeric_limits<int64_t>::max() / axis_size) {
         return TokenError("mesh size overflows int64");
       }
       num_elements *= axis_size;
@@ -4486,15 +4493,17 @@ bool HloParserImpl::ParseMesh(std::optional<Mesh>& mesh) {
           "Expected %d device_ids based on mesh axes, but got %d", num_elements,
           devices.size()));
     }
-    Array<int64_t> device_ids_array(axis_sizes);
-    absl::c_copy(devices, device_ids_array.begin());
-    mesh.emplace(device_ids_array, axis_names_views);
-    return true;
+    return set_mesh(
+        TileAssignment(std::make_shared<Array<int64_t>>(axis_sizes, devices)));
   }
 
   // Simple iota case
-  mesh.emplace(axis_sizes, axis_names_views);
-  return true;
+  absl::StatusOr<IotaTileAssignment> iota =
+      IotaTileAssignment::TryCreate(axis_sizes);
+  if (!iota.ok()) {
+    return TokenError(iota.status().message());
+  }
+  return set_mesh(TileAssignment(*std::move(iota)));
 }
 
 bool HloParserImpl::ParseAxisRef(
@@ -4543,6 +4552,10 @@ bool HloParserImpl::ParseAxisRef(
   int64_t size;
   if (!ParseInt64(&size)) {
     return false;
+  }
+  if (absl::Status status = AxisRef::ValidateSubAxis(pre_size, size);
+      !status.ok()) {
+    return TokenError(status.message());
   }
   axis = AxisRef(axis_index, {pre_size, size});
   return true;
@@ -6031,8 +6044,7 @@ bool HloParserImpl::ParseSubAttributes(
   // Check that all required attrs were seen.
   // Check that all required attrs were seen.
   for (const auto& attr_it : attrs) {
-    if (attr_it.second.required &&
-        seen_attrs.find(attr_it.first) == seen_attrs.end()) {
+    if (attr_it.second.required && !seen_attrs.contains(attr_it.first)) {
       return Error(loc, StrFormat("sub-attribute %s is expected but not seen",
                                   attr_it.first));
     }
@@ -6056,8 +6068,7 @@ bool HloParserImpl::ParseAttributes(
 
   // Check that all required attrs were seen.
   for (const auto& attr_it : attrs) {
-    if (attr_it.second.required &&
-        seen_attrs.find(attr_it.first) == seen_attrs.end()) {
+    if (attr_it.second.required && !seen_attrs.contains(attr_it.first)) {
       return Error(loc, StrFormat("attribute %s is expected but not seen",
                                   attr_it.first));
     }
@@ -6142,8 +6153,10 @@ bool HloParserImpl::ParseAttributeHelper(
         if (!ParseDouble(&result)) {
           return false;
         }
-        if (result > std::numeric_limits<float>::max() ||
-            result < std::numeric_limits<float>::lowest()) {
+        // Infinities are valid floats; finite values must fit.
+        if (std::isfinite(result) &&
+            (result > std::numeric_limits<float>::max() ||
+             result < std::numeric_limits<float>::lowest())) {
           return Error(attr_loc, "value out of range for float");
         }
         static_cast<optional<float>*>(attr_out_ptr)
@@ -6601,7 +6614,7 @@ bool HloParserImpl::CopyAttributeToProtoMessage(
 
   for (const auto& p : attrs) {
     const std::string& name = p.first;
-    if (non_proto_attrs.find(name) != non_proto_attrs.end()) {
+    if (non_proto_attrs.contains(name)) {
       continue;
     }
     const tsl::protobuf::FieldDescriptor* fd =
@@ -6698,7 +6711,7 @@ bool HloParserImpl::ParseAttributesAsProtoMessage(
     // If an attribute is both specified within 'non_proto_attrs' and an
     // attribute of the proto message, we prefer the attribute of the proto
     // message.
-    if (attrs.find(attr_name) == attrs.end()) {
+    if (!attrs.contains(attr_name)) {
       non_proto_attrs_names.insert(attr_name);
       attrs[attr_name] = p.second;
     }
@@ -8276,6 +8289,8 @@ bool HloParserImpl::ParseMetadata(OpMetadata& metadata) {
   optional<std::string> deduplicated_name;
   optional<std::string> scheduling_name;
   optional<std::string> metadata_payload;
+  optional<float> scheduler_cost_us;
+  optional<std::string> scheduler_cost_source;
   attrs["op_type"] = {/*required=*/false, AttrTy::kString, &op_type};
   attrs["op_name"] = {/*required=*/false, AttrTy::kString, &op_name};
   attrs["source_file"] = {/*required=*/false, AttrTy::kString, &source_file};
@@ -8295,6 +8310,10 @@ bool HloParserImpl::ParseMetadata(OpMetadata& metadata) {
                              &stack_frame_id};
   attrs["metadata_payload"] = {/*required=*/false, AttrTy::kString,
                                &metadata_payload};
+  attrs["scheduler_cost_us"] = {/*required=*/false, AttrTy::kFloat,
+                                &scheduler_cost_us};
+  attrs["scheduler_cost_source"] = {/*required=*/false, AttrTy::kString,
+                                    &scheduler_cost_source};
   if (!ParseSubAttributes(attrs)) {
     return false;
   }
@@ -8335,6 +8354,12 @@ bool HloParserImpl::ParseMetadata(OpMetadata& metadata) {
   }
   if (stack_frame_id) {
     metadata.set_stack_frame_id(*stack_frame_id);
+  }
+  if (scheduler_cost_us) {
+    metadata.set_scheduler_cost_us(*scheduler_cost_us);
+  }
+  if (scheduler_cost_source) {
+    metadata.set_scheduler_cost_source(*scheduler_cost_source);
   }
   if (metadata_payload) {
     metadata.mutable_metadata_payload()->set_value(*metadata_payload);

@@ -132,9 +132,7 @@ HWY_INLINE decltype(auto) GetFromPack(T&& t, Ts&&... ts) {
 template <class F, size_t... I, class... Ts>
 HWY_INLINE void ForEachIndexedImpl(F&& f, std::index_sequence<I...>,
                                    Ts&&... ts) {
-  (std::forward<F>(f)(std::integral_constant<int64_t, I>{},
-                      std::forward<Ts>(ts)),
-   ...);
+  (f(std::integral_constant<int64_t, I>{}, std::forward<Ts>(ts)), ...);
 }
 
 template <class F, class... Ts>
@@ -381,47 +379,47 @@ HWY_INLINE void WithGatheredParts(D d, const char* a, int64_t lda,
 }
 
 // Concatenates the even (0, 2, ...) or odd (1, 3, ...) 128 bit blocks of `lo`
-// (in the lower half) and `hi` (in the upper half), matching Highway's
-// `ConcatEven`/`ConcatOdd` parameter order.
+// (in the lower half) and `hi` (in the upper half) for a fixed size tag `D`
+// with a power of two block count, matching Highway's `ConcatEven`/`ConcatOdd`
+// parameter order.
 template <bool kOdd, class D>
 HWY_INLINE hn::VFromD<D> ConcatEvenOddBlocks(D d, hn::VFromD<D> hi,
                                              hn::VFromD<D> lo) {
-  if constexpr (d.MaxBytes() == 2 * kBlockBytes) {
+  constexpr size_t kBytes = d.MaxBytes();
+  static_assert(kBytes >= 2 * kBlockBytes && (kBytes & (kBytes - 1)) == 0);
+  // Require `Lanes(d) == MaxLanes(d)` so scalable tags whose runtime lane count
+  // can differ from `MaxLanes(d)` fail at compile time.
+  constexpr int kGroupPow2 =
+      std::min(d.Pow2(), (HWY_TARGET == HWY_RVV) ? HWY_MAX_POW2 : 0);
+  if constexpr (kGroupPow2 >= 0) {
+    static_assert((kBytes >> kGroupPow2) <= HWY_MIN_BYTES);
+  } else {
+    static_assert((kBytes << (-kGroupPow2)) <= HWY_MIN_BYTES);
+  }
+  if constexpr (kBytes == 2 * kBlockBytes) {
     if constexpr (kOdd) {
       return hn::ConcatUpperUpper(d, hi, lo);
     } else {
       return hn::ConcatLowerLower(d, hi, lo);
     }
   } else {
-    static_assert(d.MaxBytes() == 4 * kBlockBytes);
 #if HWY_MIN_BYTES >= 64 && HWY_ARCH_X86
-    // Emit vshufi32x4 directly: inside full kernels LLVM expands the Combine
-    // and ExtractBlock fallback into vpermt2q with live index vectors and
-    // triggers ZMM stack spills.
-    constexpr int kImm = kOdd ? 0xDD : 0x88;
-    return hn::VFromD<D>{_mm512_shuffle_i32x4(lo.raw, hi.raw, kImm)};
-#elif HWY_MIN_BYTES >= 64
-    constexpr int kBase = kOdd ? 1 : 0;
-    const hn::Half<D> d_half;
-    const auto lo_blocks = hn::Combine(d_half, hn::ExtractBlock<kBase + 2>(lo),
-                                       hn::ExtractBlock<kBase>(lo));
-    const auto hi_blocks = hn::Combine(d_half, hn::ExtractBlock<kBase + 2>(hi),
-                                       hn::ExtractBlock<kBase>(hi));
-    return hn::Combine(d, hi_blocks, lo_blocks);
+    if constexpr (kBytes == 4 * kBlockBytes) {
+      // Emit vshufi32x4 directly: LLVM expands the recursive Half fallback into
+      // extra vpermt2q, vextracti64x4, and vperm2i128 shuffles.
+      constexpr int kImm = kOdd ? 0xDD : 0x88;
+      return hn::VFromD<D>{_mm512_shuffle_i32x4(lo.raw, hi.raw, kImm)};
+    }
 #endif
+    const hn::Half<D> d_half;
+    const auto lo_lo = hn::LowerHalf(d_half, lo);
+    const auto lo_hi = hn::UpperHalf(d_half, lo);
+    const auto hi_lo = hn::LowerHalf(d_half, hi);
+    const auto hi_hi = hn::UpperHalf(d_half, hi);
+    const auto lo_blocks = ConcatEvenOddBlocks<kOdd>(d_half, lo_hi, lo_lo);
+    const auto hi_blocks = ConcatEvenOddBlocks<kOdd>(d_half, hi_hi, hi_lo);
+    return hn::Combine(d, hi_blocks, lo_blocks);
   }
-}
-
-template <class D>
-HWY_INLINE hn::VFromD<D> ConcatEvenBlocks(D d, hn::VFromD<D> hi,
-                                          hn::VFromD<D> lo) {
-  return ConcatEvenOddBlocks</*kOdd=*/false>(d, hi, lo);
-}
-
-template <class D>
-HWY_INLINE hn::VFromD<D> ConcatOddBlocks(D d, hn::VFromD<D> hi,
-                                         hn::VFromD<D> lo) {
-  return ConcatEvenOddBlocks</*kOdd=*/true>(d, hi, lo);
 }
 
 // Transposes a bs x bs block with `kVecBytes` byte rows (32 or 64) as vertical
@@ -462,8 +460,8 @@ HWY_FLATTEN void TransposeColStrips(const char* HWY_RESTRICT a, int64_t lda,
           d, a_s, lda, [&](auto... p0) HWY_ATTR {
             WithGatheredParts<kGroup, kStripBytes>(
                 d, a_s + kPairRows * lda, lda, [&](auto... p1) HWY_ATTR {
-                  finish(ConcatEvenBlocks(d, p1, p0)...,
-                         ConcatOddBlocks(d, p1, p0)...);
+                  finish(ConcatEvenOddBlocks</*kOdd=*/false>(d, p1, p0)...,
+                         ConcatEvenOddBlocks</*kOdd=*/true>(d, p1, p0)...);
                 });
           });
     }
@@ -632,10 +630,10 @@ HWY_FLATTEN void TransposeMicroKernel512Rect256(const char* HWY_RESTRICT a,
   WithGatheredParts<bs / 2, row_bytes>(d, a, lda, [&](auto... vecs) HWY_ATTR {
     if constexpr (bs == 2) {
       const hn::Half<D> d_half;
-      const auto row0 =
-          hn::LowerHalf(d_half, ConcatEvenBlocks(d, vecs..., vecs...));
-      const auto row1 =
-          hn::LowerHalf(d_half, ConcatOddBlocks(d, vecs..., vecs...));
+      const auto row0 = hn::LowerHalf(
+          d_half, ConcatEvenOddBlocks</*kOdd=*/false>(d, vecs..., vecs...));
+      const auto row1 = hn::LowerHalf(
+          d_half, ConcatEvenOddBlocks</*kOdd=*/true>(d, vecs..., vecs...));
       StoreRows(d_half, b, ldb, row0, row1);
     } else {
       using D64 = hn::Repartition<uint64_t, D>;
@@ -695,9 +693,11 @@ HWY_FLATTEN void TransposeMicroKernel512Square(const char* HWY_RESTRICT a,
             };
             WithIndices<kGroup>([&](auto... k) HWY_ATTR {
               StoreRows(d, b + row_base * ldb, ldb,
-                        ConcatEvenBlocks(d, pair23(k), pair01(k))...);
+                        ConcatEvenOddBlocks</*kOdd=*/false>(d, pair23(k),
+                                                            pair01(k))...);
               StoreRows(d, b + (row_base + kGroupRows) * ldb, ldb,
-                        ConcatOddBlocks(d, pair23(k), pair01(k))...);
+                        ConcatEvenOddBlocks</*kOdd=*/true>(d, pair23(k),
+                                                           pair01(k))...);
             });
           };
           auto concat_lo = [](auto tag, auto hi, auto lo) HWY_ATTR {
@@ -765,6 +765,125 @@ HWY_FLATTEN void TransposeMicroKernelScalar(const char* HWY_RESTRICT a,
   }
 }
 
+// Kernel selection for bs x bs blocks with 64, 32, and 16 byte rows. Each is
+// defined only for targets whose vectors are wide enough to call it. They are
+// HWY_FLATTEN so the kernels they call are inlined as if TransposeMicroKernel
+// called them directly.
+template <typename T, int bs>
+HWY_INLINE HWY_FLATTEN void TransposeRows64(const char* HWY_RESTRICT a,
+                                            int64_t lda, char* HWY_RESTRICT b,
+                                            int64_t ldb);
+template <typename T, int bs>
+HWY_INLINE HWY_FLATTEN void TransposeRows32(const char* HWY_RESTRICT a,
+                                            int64_t lda, char* HWY_RESTRICT b,
+                                            int64_t ldb);
+template <typename T, int bs>
+HWY_INLINE HWY_FLATTEN void TransposeRows16(const char* HWY_RESTRICT a,
+                                            int64_t lda, char* HWY_RESTRICT b,
+                                            int64_t ldb);
+
+#if HWY_MIN_BYTES >= 64
+constexpr bool kIsX86 = HWY_ARCH_X86 != 0;
+constexpr bool kIsZen4 = HWY_TARGET == HWY_AVX3_ZEN4;
+constexpr bool kIsSpr = HWY_TARGET == HWY_AVX3_SPR;
+
+// Returns whether 64 output rows `abs_ldb` bytes apart overflow 8 way and 12
+// way x86 L1D sets: `abs_ldb` a multiple of 1024, or of 512 outside Zen 4. A
+// 4096 byte aligned `abs_lda` aliases all 64 input rows into one L1D set, which
+// cancels the conflict except for multiples of 1024 outside Zen 4.
+HWY_INLINE bool HasX86L1dConflict512(int64_t abs_lda, int64_t abs_ldb) {
+  constexpr int64_t kSetMask = kIsZen4 ? 1023 : 511;
+  return kIsX86 && abs_ldb > 0 &&
+         ((!kIsZen4 && (abs_ldb & 1023) == 0) ||
+          ((abs_ldb & kSetMask) == 0 && (abs_lda & 4095) != 0));
+}
+
+template <typename T, int bs>
+HWY_INLINE HWY_FLATTEN void TransposeRows64(const char* HWY_RESTRICT a,
+                                            int64_t lda, char* HWY_RESTRICT b,
+                                            int64_t ldb) {
+  const int64_t abs_lda = std::abs(lda);
+  const int64_t abs_ldb = std::abs(ldb);
+  if constexpr (sizeof(T) == 1) {
+    // Emit full 64 byte output rows via ColStrips when scattering or when the
+    // output rows conflict in L1D.
+    const bool l1d_conflict = HasX86L1dConflict512(abs_lda, abs_ldb);
+    if (abs_ldb > abs_lda || l1d_conflict) {
+      TransposeColStrips<64, 16, T, bs>(a, lda, b, ldb);
+    } else {
+      TransposeMicroKernel512RowStrips<T, bs>(a, lda, b, ldb);
+    }
+  } else if constexpr (sizeof(T) == 2) {
+    TransposeColStrips<64, 32, T, bs>(a, lda, b, ldb);
+  } else if constexpr (sizeof(T) == 4 && kIsX86 && !kIsZen4) {
+    if (abs_lda <= kMaxOuterBlockSizeBytes &&
+        abs_ldb <= kMaxOuterBlockSizeBytes) {
+      TransposeColStrips<64, 32, T, bs>(a, lda, b, ldb);
+    } else {
+      TransposeMicroKernel512Square<T, bs>(a, lda, b, ldb);
+    }
+  } else {
+    TransposeMicroKernel512Square<T, bs>(a, lda, b, ldb);
+  }
+}
+#endif  // HWY_MIN_BYTES >= 64
+
+#if HWY_MIN_BYTES >= 32
+template <typename T, int bs>
+HWY_INLINE HWY_FLATTEN void TransposeRows32(const char* HWY_RESTRICT a,
+                                            int64_t lda, char* HWY_RESTRICT b,
+                                            int64_t ldb) {
+#if HWY_MIN_BYTES >= 64
+  // Zen 4 double pumps 512 bit cross block permutes, so narrow elements (and
+  // wide stride gathers on Zen 4 and SPR) run faster in 256 bit vectors across
+  // 32 EVEX YMM registers.
+  constexpr bool kAlways256 = kIsZen4 && sizeof(T) <= 2;
+  constexpr bool kGather256 = (kIsZen4 && sizeof(T) == 8) ||
+                              (kIsSpr && sizeof(T) >= 2 && sizeof(T) <= 8);
+  if (kAlways256 || (kGather256 && std::abs(lda) > std::abs(ldb))) {
+    constexpr size_t kStripBytes = sizeof(T) == 1 ? 16 : 32;
+    TransposeColStrips<32, kStripBytes, T, bs>(a, lda, b, ldb);
+  } else {
+    TransposeMicroKernel512Rect256<T, bs>(a, lda, b, ldb);
+  }
+#else
+  if constexpr (sizeof(T) == 1) {
+    TransposeMicroKernel256Strips<T, bs>(a, lda, b, ldb);
+  } else {
+    TransposeColStrips<32, 32, T, bs>(a, lda, b, ldb);
+  }
+#endif
+}
+
+template <typename T, int bs>
+HWY_INLINE HWY_FLATTEN void TransposeRows16(const char* HWY_RESTRICT a,
+                                            int64_t lda, char* HWY_RESTRICT b,
+                                            int64_t ldb) {
+  const int64_t abs_lda = std::abs(lda);
+  const int64_t abs_ldb = std::abs(ldb);
+  // The 128 bit square kernel is preferred over the 256 bit rectangular one
+  // when gathering (`abs_lda >= abs_ldb`) at a small input stride.
+  const bool prefer_square_128 =
+      abs_lda >= abs_ldb && abs_lda <= kMaxSquare128StrideBytes;
+#if HWY_MIN_BYTES >= 64
+  if constexpr (bs >= 4) {
+    if (!kIsZen4 &&
+        (HWY_TARGET != HWY_AVX3 || sizeof(T) <= 2 || prefer_square_128)) {
+      TransposeMicroKernel512Rect128<T, bs>(a, lda, b, ldb);
+    } else {
+      TransposeMicroKernel256Rect<T, bs>(a, lda, b, ldb);
+    }
+    return;
+  }
+#endif
+  if (prefer_square_128) {
+    TransposeMicroKernel128<T, bs>(a, lda, b, ldb);
+  } else {
+    TransposeMicroKernel256Rect<T, bs>(a, lda, b, ldb);
+  }
+}
+#endif  // HWY_MIN_BYTES >= 32
+
 // Transposes one bs x bs block of T, picking a microkernel based on the row
 // size, the target's vector width, and the stride magnitudes (`lda` and `ldb`
 // may be negative or zero via `TransposePlan` input striding).
@@ -774,89 +893,16 @@ HWY_FLATTEN void TransposeMicroKernel(const char* HWY_RESTRICT a, int64_t lda,
   constexpr size_t row_bytes = sizeof(T) * bs;
   if constexpr (bs % 2 != 0) {
     TransposeMicroKernelScalar<T, bs>(a, lda, b, ldb);
+  } else if constexpr (HWY_MIN_BYTES >= 64 && row_bytes == 4 * kBlockBytes) {
+    TransposeRows64<T, bs>(a, lda, b, ldb);
+  } else if constexpr (HWY_MIN_BYTES >= 32 && row_bytes == 2 * kBlockBytes) {
+    TransposeRows32<T, bs>(a, lda, b, ldb);
+  } else if constexpr (HWY_MIN_BYTES >= 32 && row_bytes == kBlockBytes) {
+    TransposeRows16<T, bs>(a, lda, b, ldb);
+  } else if constexpr (row_bytes <= kBlockBytes) {
+    TransposeMicroKernel128<T, bs>(a, lda, b, ldb);
   } else {
-#if HWY_MIN_BYTES >= 32
-    [[maybe_unused]] const int64_t abs_lda = std::abs(lda);
-    [[maybe_unused]] const int64_t abs_ldb = std::abs(ldb);
-#endif
-#if HWY_MIN_BYTES >= 64
-    constexpr bool kIsZen4 = HWY_TARGET == HWY_AVX3_ZEN4;
-    constexpr bool kIsSpr = HWY_TARGET <= HWY_AVX3_SPR;
-    if constexpr (row_bytes == 4 * kBlockBytes) {
-      if constexpr (sizeof(T) == 1) {
-        // Emit full 64 byte output rows via ColStrips when scattering or when
-        // 64 output rows overflow 8 way and 12 way L1D sets (|ldb| a multiple
-        // of 1024, or 512 on Intel), except when a 4096 byte aligned |lda|
-        // aliases all 64 input rows into one L1D set.
-        constexpr int64_t kSetMask = kIsZen4 ? 1023 : 511;
-        const bool l1d_conflict =
-            abs_ldb > 0 &&
-            ((!kIsZen4 && (abs_ldb & 1023) == 0) ||
-             ((abs_ldb & kSetMask) == 0 && (abs_lda & 4095) != 0));
-        if (abs_ldb > abs_lda || l1d_conflict) {
-          TransposeColStrips<64, 16, T, bs>(a, lda, b, ldb);
-        } else {
-          TransposeMicroKernel512RowStrips<T, bs>(a, lda, b, ldb);
-        }
-      } else if constexpr (sizeof(T) == 2) {
-        TransposeColStrips<64, 32, T, bs>(a, lda, b, ldb);
-      } else if constexpr (sizeof(T) == 4 && !kIsZen4) {
-        if (abs_lda <= kMaxOuterBlockSizeBytes &&
-            abs_ldb <= kMaxOuterBlockSizeBytes) {
-          TransposeColStrips<64, 32, T, bs>(a, lda, b, ldb);
-        } else {
-          TransposeMicroKernel512Square<T, bs>(a, lda, b, ldb);
-        }
-      } else {
-        TransposeMicroKernel512Square<T, bs>(a, lda, b, ldb);
-      }
-      return;
-    } else if constexpr (row_bytes == 2 * kBlockBytes) {
-      // Zen 4 double pumps 512 bit cross block permutes, so narrow elements
-      // (and wide stride gathers on Zen 4 and SPR) run faster in 256 bit
-      // vectors across 32 EVEX YMM registers.
-      constexpr bool kAlways256 = kIsZen4 && sizeof(T) <= 2;
-      constexpr bool kGather256 = (kIsZen4 && sizeof(T) == 8) ||
-                                  (kIsSpr && sizeof(T) >= 2 && sizeof(T) <= 8);
-      if (kAlways256 || (kGather256 && abs_lda > abs_ldb)) {
-        constexpr size_t kStripBytes = sizeof(T) == 1 ? 16 : 32;
-        TransposeColStrips<32, kStripBytes, T, bs>(a, lda, b, ldb);
-      } else {
-        TransposeMicroKernel512Rect256<T, bs>(a, lda, b, ldb);
-      }
-      return;
-    } else if constexpr (row_bytes == kBlockBytes && bs >= 4) {
-      if (!kIsZen4 &&
-          (HWY_TARGET != HWY_AVX3 || sizeof(T) <= 2 ||
-           (abs_lda >= abs_ldb && abs_lda <= kMaxSquare128StrideBytes))) {
-        TransposeMicroKernel512Rect128<T, bs>(a, lda, b, ldb);
-      } else {
-        TransposeMicroKernel256Rect<T, bs>(a, lda, b, ldb);
-      }
-      return;
-    }
-#endif
-#if HWY_MIN_BYTES >= 32
-    if constexpr (sizeof(T) == 1 && bs == 32) {
-      TransposeMicroKernel256Strips<T, bs>(a, lda, b, ldb);
-      return;
-    } else if constexpr (row_bytes == 2 * kBlockBytes) {
-      TransposeColStrips<32, 32, T, bs>(a, lda, b, ldb);
-      return;
-    } else if constexpr (row_bytes == kBlockBytes) {
-      if (abs_lda >= abs_ldb && abs_lda <= kMaxSquare128StrideBytes) {
-        TransposeMicroKernel128<T, bs>(a, lda, b, ldb);
-      } else {
-        TransposeMicroKernel256Rect<T, bs>(a, lda, b, ldb);
-      }
-      return;
-    }
-#endif
-    if constexpr (row_bytes <= kBlockBytes) {
-      TransposeMicroKernel128<T, bs>(a, lda, b, ldb);
-    } else {
-      TransposeMicroKernelScalar<T, bs>(a, lda, b, ldb);
-    }
+    TransposeMicroKernelScalar<T, bs>(a, lda, b, ldb);
   }
 }
 
@@ -919,6 +965,38 @@ HWY_FLATTEN
   }
 }
 
+// Contiguous (1D) pack and unpack for 1-, 2-, and 4-bit values (`kBits` in
+// {1, 2, 4}): packs/unpacks adjacent elements along a single contiguous row
+// with no transpose. Used for:
+//   - 1D / SparseCore TPU layouts (e.g., `s4[1000000]{0}:T(1024)E(4)`),
+//   - CPU/GPU untiled sub-byte layouts (e.g., `s4[512, 512]{1,0}:E(4)`), and
+//   - transposed 2D TPU layouts (e.g., `s4[512, 512]{1,0}` <->
+//     `{0,1}:T(8,128)(8,1)E(4)`), where the 8 values of each 32-bit word are
+//     adjacent along the host row and are packed before/after a 2D transpose.
+// See `InterleaveSubbyteImpl` in `transpose_kernels_interleave.cc` for
+// same-order 2D TPU layouts where packing runs vertically across rows.
+//
+// `OpPackSubbyteHwy` packs `n` bytes from `a` into `ceil(n * kBits / 8)` bytes
+// in `b`, putting earlier elements in the lower bits of each output byte:
+//   - `kBits == 4` (2 values per byte): `LoadInterleaved2` splits even input
+//     bytes (`v0`, bits 0..3) from odd input bytes (`v1`, shifted into bits
+//     4..7) and ORs them into `lanes` output bytes.
+//   - `kBits == 2` (4 values per byte): `LoadInterleaved4` splits groups of
+//     4 input bytes into `v0..v3`, shifts them to bits 0, 2, 4, and 6, and ORs
+//     them into `lanes` output bytes.
+//   - `kBits == 1` (8 values per byte): `TestBit` reads bit 0 of each input
+//     byte into a vector mask, and `StoreMaskBits` writes those mask bits out
+//     as `lanes / 8` bytes.
+// Any remaining elements (including an incomplete final byte) are packed one by
+// one at the end, leaving any unused top bits set to 0.
+//
+// `UnpackSubbyteImpl` does the reverse:
+//   - `kBits == 4`: splits each byte into `v & 0x0F` and `v >> 4`, then zips
+//     them back into order with `StoreInterleaved2`.
+//   - `kBits == 2`: shifts and masks each byte into four 2-bit values
+//     `b0..b3`, then zips them back into order with `StoreInterleaved4`.
+//   - `kBits == 1`: `LoadMaskBits` reads `lanes / 8` bytes into a vector mask,
+//     and `IfThenElseZero` turns each bit into a `0x01` or `0x00` byte.
 template <int kBits, class D>
 HWY_INLINE void PackSubbyteLoop(D d8, const uint8_t* HWY_RESTRICT in,
                                 uint8_t* HWY_RESTRICT out, int64_t& i,
@@ -1014,6 +1092,93 @@ int MaxTransposeInnerBlockSizeBytes(int elem_size_in_bytes) {
   return std::clamp(HWY_MIN_BYTES, 16, 64);
 }
 
+template <int kBits, class D>
+HWY_INLINE void UnpackSubbyteLoop(D d8, const uint8_t* HWY_RESTRICT in,
+                                  uint8_t* HWY_RESTRICT out, int64_t& i,
+                                  int64_t n) {
+  const int64_t lanes = static_cast<int64_t>(hn::Lanes(d8));
+  if constexpr (kBits == 4) {
+    const auto mask = hn::Set(d8, 0x0F);
+    const int64_t stride = 2 * lanes;
+    for (; i + stride <= n; i += stride) {
+      auto packed = hn::LoadU(d8, in + i / 2);
+      auto low = hn::And(packed, mask);
+      auto high = hn::ShiftRight<4>(packed);
+      hn::StoreInterleaved2(low, high, d8, out + i);
+    }
+  } else if constexpr (kBits == 2) {
+    const auto mask = hn::Set(d8, 0x03);
+    const int64_t stride = 4 * lanes;
+    for (; i + stride <= n; i += stride) {
+      auto packed = hn::LoadU(d8, in + i / 4);
+      auto b0 = hn::And(packed, mask);
+      auto b1 = hn::And(hn::ShiftRight<2>(packed), mask);
+      auto b2 = hn::And(hn::ShiftRight<4>(packed), mask);
+      auto b3 = hn::ShiftRight<6>(packed);
+      hn::StoreInterleaved4(b0, b1, b2, b3, d8, out + i);
+    }
+  } else {
+    static_assert(kBits == 1);
+    if (lanes >= 8 && lanes % 8 == 0) {
+      const auto one = hn::Set(d8, 0x01);
+      // `hn::LoadMaskBits` requires at least 8 readable bytes (64 bits).
+      const int64_t min_readable = std::max<int64_t>(lanes, 64);
+      for (; i + min_readable <= n; i += lanes) {
+        auto m = hn::LoadMaskBits(d8, in + i / 8);
+        hn::StoreU(hn::IfThenElseZero(m, one), d8, out + i);
+      }
+    }
+  }
+}
+
+template <int kBits>
+HWY_FLATTEN void UnpackSubbyteImpl(const char* HWY_RESTRICT a,
+                                   char* HWY_RESTRICT b, int64_t n) {
+  const auto* in = reinterpret_cast<const uint8_t*>(a);
+  auto* out = reinterpret_cast<uint8_t*>(b);
+  int64_t i = 0;
+  UnpackSubbyteLoop<kBits>(hn::ScalableTag<uint8_t>(), in, out, i, n);
+#if HWY_MIN_BYTES > 32
+  UnpackSubbyteLoop<kBits>(hn::FixedTag<uint8_t, 32>(), in, out, i, n);
+#endif
+#if HWY_MIN_BYTES > 16 || HWY_HAVE_SCALABLE
+  // On scalable targets (e.g. >= 256-bit SVE), `LoadMaskBits` can read a full
+  // `svbool_t` regardless of `d`, so skip the narrow 128-bit tail for 1-bit.
+  if constexpr (kBits != 1 || !HWY_HAVE_SCALABLE) {
+    UnpackSubbyteLoop<kBits>(hn::Full128<uint8_t>(), in, out, i, n);
+  }
+#endif
+  constexpr int kElemsPerByte = 8 / kBits;
+  constexpr uint8_t kMask = (1u << kBits) - 1u;
+  const int64_t full_bytes = n / kElemsPerByte;
+  for (int64_t byte_i = i / kElemsPerByte; byte_i < full_bytes; ++byte_i) {
+    const uint8_t byte = in[byte_i];
+    for (int j = 0; j < kElemsPerByte; ++j) {
+      out[byte_i * kElemsPerByte + j] = (byte >> (j * kBits)) & kMask;
+    }
+  }
+  if (const int64_t rem = n % kElemsPerByte; rem != 0) {
+    const uint8_t byte = in[full_bytes];
+    for (int64_t j = 0; j < rem; ++j) {
+      out[full_bytes * kElemsPerByte + j] = (byte >> (j * kBits)) & kMask;
+    }
+  }
+}
+
+template <int kBits>
+ABSL_ATTRIBUTE_FUNC_ALIGN(64)
+HWY_FLATTEN
+    void OpUnpackSubbyteHwy(const TransposeOp* HWY_RESTRICT op,
+                            const char* HWY_RESTRICT a, char* HWY_RESTRICT b,
+                            char* HWY_RESTRICT /*scratch*/) {
+  const int64_t count = op->count;
+  const int64_t da = op->da;
+  const int64_t db = op->db;
+  const int64_t elems = op->lda;
+  for (int64_t i = 0; i < count; ++i) {
+    UnpackSubbyteImpl<kBits>(a + i * da, b + i * db, elems);
+  }
+}
 }  // namespace HWY_NAMESPACE
 }  // namespace xla
 HWY_AFTER_NAMESPACE();
@@ -1080,5 +1245,15 @@ int GetMaxTransposeInnerBlockSizeBytes(int elem_size_in_bytes) {
       elem_size_in_bytes);
 }
 
+template <int kBits>
+TransposeOp::Fn GetUnpackSubbyteOp() {
+  EnsureHighwayTargetInitialized();
+  HWY_EXPORT_T(Table, OpUnpackSubbyteHwy<kBits>);
+  return HWY_DYNAMIC_POINTER_T(Table);
+}
+
+template TransposeOp::Fn GetUnpackSubbyteOp<1>();
+template TransposeOp::Fn GetUnpackSubbyteOp<2>();
+template TransposeOp::Fn GetUnpackSubbyteOp<4>();
 }  // namespace xla
 #endif

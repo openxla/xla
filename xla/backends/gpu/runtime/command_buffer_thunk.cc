@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/backends/gpu/runtime/command_buffer_thunk.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -38,6 +37,7 @@ limitations under the License.
 #include "tsl/profiler/lib/traceme.h"
 #include "tsl/profiler/lib/traceme_encode.h"
 #include "xla/backends/gpu/runtime/annotation.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_memory.h"
 #include "xla/backends/gpu/runtime/command.h"
@@ -47,7 +47,6 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
@@ -591,10 +590,8 @@ void CommandBufferThunk::EvictCommandBuffers() {
           << global_state->state.size();
 
   // Erase state for already destroyed thunks.
-  global_state->state.erase(
-      std::remove_if(global_state->state.begin(), global_state->state.end(),
-                     [](auto& weak_ptr) { return weak_ptr.expired(); }),
-      global_state->state.end());
+  std::erase_if(global_state->state,
+                [](auto& weak_ptr) { return weak_ptr.expired(); });
 
   // Evict command buffers for all tracked thunks.
   int64_t num_evicted = 0;

@@ -52,8 +52,9 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/test_utils.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
 #include "xla/backends/gpu/codegen/triton/xtile_test_base.h"
+#include "xla/backends/gpu/gpu_compiler.h"
+#include "xla/backends/gpu/hlo/transforms/composite_rewriter.h"
 #include "xla/backends/gpu/tests/gpu_pjrt_codegen_test.h"
-#include "xla/backends/gpu/transforms/composite_rewriter.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/error_spec.h"
@@ -72,7 +73,6 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/algorithm_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/gpu_compiler.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/service/gpu/target_constants.h"
 #include "xla/shape.h"
@@ -113,12 +113,8 @@ class TritonEmitterTest
       public XTileTestBase {
  public:
   DebugOptions GetDebugOptionsForTest() const override {
-    // TODO: b/509502550 - remove the flag and disable tests that use
-    // multi-output fusions when removing the feature.
     DebugOptions debug_options = HloInterpreterReferenceMixin<
         GpuPjRtCodegenTest>::GetDebugOptionsForTest();
-    debug_options.set_xla_gpu_unsupported_enable_triton_multi_output_fusion(
-        true);
     debug_options.set_xla_gpu_experimental_disable_binary_libraries(true);
     return debug_options;
   }
@@ -2461,12 +2457,6 @@ TEST_F(TritonEmitterTest, RocmWavesPerEuZeroOmitsAttribute) {
 
 class ScanTritonEmitterTest : public TritonEmitterTest {
  protected:
-  DebugOptions GetDebugOptionsForTest() const override {
-    DebugOptions debug_options = TritonEmitterTest::GetDebugOptionsForTest();
-    debug_options.set_xla_gpu_experimental_enable_triton_scan(true);
-    return debug_options;
-  }
-
   // Returns arguments for the entry computation of `module` filled with small
   // integers. All intermediate scan results are then exactly representable in
   // the parameter type, so that the results match the interpreter reference
@@ -2501,6 +2491,36 @@ class ScanTritonEmitterTest : public TritonEmitterTest {
                          MakeSmallIntegerArguments(*module));
     EXPECT_TRUE(RunAndCompareNoHloPasses(
         std::move(module), LiteralUtil::MakePointers(arguments), error_spec));
+  }
+
+  // Compiles `hlo_text` with the HLO passes, expects its scan to be emitted as
+  // a Triton fusion, and compares the result with the reference.
+  void RunAndCompareTritonScanWithHloPasses(absl::string_view hlo_text) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
+                         GetOptimizedModule(hlo_text));
+    bool has_triton_scan = false;
+    for (const HloInstruction* instr :
+         optimized_module->entry_computation()->instructions()) {
+      if (instr->opcode() == HloOpcode::kFusion &&
+          instr->fusion_kind() == HloInstruction::FusionKind::kCustom &&
+          hlo_query::ContainsInstrWithOpcode(
+              instr->fused_instructions_computation(), {HloOpcode::kScan})) {
+        ASSERT_OK_AND_ASSIGN(GpuBackendConfig gpu_config,
+                             instr->backend_config<GpuBackendConfig>());
+        if (gpu_config.fusion_backend_config().kind() == "__triton") {
+          has_triton_scan = true;
+          break;
+        }
+      }
+    }
+    EXPECT_TRUE(has_triton_scan) << optimized_module->ToString();
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_text));
+    ASSERT_OK_AND_ASSIGN(std::vector<Literal> arguments,
+                         MakeSmallIntegerArguments(*module));
+    EXPECT_TRUE(RunAndCompare(
+        std::move(module), LiteralUtil::MakePointers(arguments), kExactMatch));
   }
 };
 
@@ -2769,6 +2789,48 @@ ENTRY entry_computation {
   RunAndCompareScan(kHloText);
 }
 
+// The scan dimension size 30001 is not a multiple of the tile size, so the last
+// tile is partial. The reverse scan visits it first.
+TEST_F(ScanTritonEmitterTest, ReverseScanOverLastDimensionWithPartialTile) {
+  constexpr absl::string_view kHloText = R"(
+add_computation {
+  p0 = f32[8] parameter(0)
+  p1 = f32[8] parameter(1)
+  add = f32[8] add(p0, p1)
+  ROOT tuple = (f32[8], f32[8]) tuple(add, add)
+}
+
+ENTRY entry_computation {
+  p0 = f32[8,30001] parameter(0)
+  p1 = f32[8] parameter(1)
+  scan = (f32[8,30001], f32[8]) scan(p0, p1), dimensions={1}, is_reverse=true,
+    num_carries=1, is_associative=true, to_apply=add_computation
+  ROOT get-tuple-element = f32[8,30001] get-tuple-element(scan), index=0
+})";
+  RunAndCompareTritonScanWithHloPasses(kHloText);
+}
+
+// A scan dimension of at most `kMaxRowLocalScanDimSize` elements is covered by
+// a single tile, padded to 128 elements here.
+TEST_F(ScanTritonEmitterTest, ReverseScanOverLastDimensionWithSingleTile) {
+  constexpr absl::string_view kHloText = R"(
+add_computation {
+  p0 = f32[8] parameter(0)
+  p1 = f32[8] parameter(1)
+  add = f32[8] add(p0, p1)
+  ROOT tuple = (f32[8], f32[8]) tuple(add, add)
+}
+
+ENTRY entry_computation {
+  p0 = f32[8,100] parameter(0)
+  p1 = f32[8] parameter(1)
+  scan = (f32[8,100], f32[8]) scan(p0, p1), dimensions={1}, is_reverse=true,
+    num_carries=1, is_associative=true, to_apply=add_computation
+  ROOT get-tuple-element = f32[8,100] get-tuple-element(scan), index=0
+})";
+  RunAndCompareTritonScanWithHloPasses(kHloText);
+}
+
 TEST_F(ScanTritonEmitterTest, TopPMaskEndToEnd8x128) {
   constexpr absl::string_view kHloText = R"(
 HloModule top_p_mask_8x128
@@ -2957,6 +3019,31 @@ ENTRY entry_computation {
                             ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
 }
 
+// Scans over the minor-most dimension are emitted with Triton even if it is not
+// the last dimension. The scan dimension size 30001 is not a multiple of the
+// tile size, so the last tile is partial. Because 30001 is below
+// `kMinLongScanDimSize`, `ScanRewriterTriton` rewrites the scan even with only
+// 32 rows.
+TEST_F(ScanTritonEmitterTest, ScanOverMinorMiddleDimensionOfRank3Input) {
+  constexpr absl::string_view kHloText = R"(
+add_computation {
+  p0 = f32[4,8] parameter(0)
+  p1 = f32[4,8] parameter(1)
+  add = f32[4,8] add(p0, p1)
+  ROOT tuple = (f32[4,8], f32[4,8]) tuple(add, add)
+}
+
+ENTRY entry_computation {
+  p0 = f32[4,30001,8]{1,2,0} parameter(0)
+  p1 = f32[4,8] parameter(1)
+  scan = (f32[4,30001,8]{1,2,0}, f32[4,8]) scan(p0, p1), dimensions={1},
+    num_carries=1, is_associative=true, to_apply=add_computation
+  ROOT get-tuple-element = f32[4,30001,8]{1,2,0} get-tuple-element(scan),
+    index=0
+})";
+  RunAndCompareTritonScanWithHloPasses(kHloText);
+}
+
 TEST_F(ScanTritonEmitterTest, ScanOverMajorDimensionIsNotTritonFused) {
   constexpr absl::string_view kHloText = R"(
 add_computation {
@@ -3143,6 +3230,95 @@ ENTRY main {
                                                /*run_hlo_passes=*/false));
   EXPECT_EQ(result,
             LiteralUtil::CreateR1<float>(std::vector<float>(16, -1.0f)));
+}
+
+TEST_F(TritonEmitterTest, ShiftOperationsOutOfBoundsSemantics) {
+  constexpr absl::string_view kHloTemplate = R"hlo(
+HloModule m
+
+triton_computation {
+  p0 = $0[8]{0} parameter(0)
+  p1 = $0[8]{0} parameter(1)
+  ROOT res = $0[8]{0} $1(p0, p1)
+}
+
+ENTRY main {
+  p0 = $0[8]{0} parameter(0)
+  p1 = $0[8]{0} parameter(1)
+  ROOT triton_fusion = $0[8]{0} fusion(p0, p1), kind=kCustom,
+    calls=triton_computation, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["8"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+})hlo";
+
+  auto run_all_shifts = [&](absl::string_view type, const Literal& lhs,
+                            const Literal& rhs) {
+    for (absl::string_view op :
+         {"shift-left", "shift-right-logical", "shift-right-arithmetic"}) {
+      ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                           ParseAndReturnVerifiedModule(
+                               absl::Substitute(kHloTemplate, type, op)));
+      EXPECT_TRUE(RunAndCompareNoHloPasses(std::move(module), {&lhs, &rhs},
+                                           ErrorSpec{0, 0}));
+    }
+  };
+
+  // U8: covers narrow 8-bit shifts at and above bitwidth 8.
+  run_all_shifts(
+      "u8",
+      LiteralUtil::CreateR1<uint8_t>(
+          {0x81u, 0x7Fu, 0x80u, 1u, 0x81u, 0x7Fu, 0xFFu, 0x0Fu}),
+      LiteralUtil::CreateR1<uint8_t>({0u, 1u, 7u, 7u, 8u, 8u, 9u, 255u}));
+
+  // U64: covers 64-bit shifts at and above bitwidth 64.
+  run_all_shifts(
+      "u64",
+      LiteralUtil::CreateR1<uint64_t>(
+          {0x8000000000000001ull, 0x7FFFFFFFFFFFFFFFull, 0x8000000000000000ull,
+           1ull, 0x8000000000000001ull, 0x7FFFFFFFFFFFFFFFull,
+           0x8000000000000001ull, 0xFFFFFFFFFFFFFFFFull}),
+      LiteralUtil::CreateR1<uint64_t>({0ull, 1ull, 63ull, 63ull, 64ull, 64ull,
+                                       128ull, 0xFFFFFFFFFFFFFFFFull}));
+}
+
+TEST_F(TritonEmitterTest, ShiftRightLogicalFusedWithRowReduction) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule m
+
+add_u32 {
+  lhs = u32[] parameter(0)
+  rhs = u32[] parameter(1)
+  ROOT add = u32[] add(lhs, rhs)
+}
+
+triton_computation {
+  a = u32[64,256]{1,0} parameter(0)
+  bits = u32[64,256]{1,0} parameter(1)
+  shifted = u32[64,256]{1,0} shift-right-logical(a, bits)
+  zero = u32[] constant(0)
+  ROOT row_sum = u32[64]{0} reduce(shifted, zero), dimensions={1}, to_apply=add_u32
+}
+
+ENTRY main {
+  a = u32[64,256]{1,0} parameter(0)
+  bits = u32[64,256]{1,0} parameter(1)
+  ROOT triton_fusion = u32[64]{0} fusion(a, bits), kind=kCustom,
+    calls=triton_computation, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["1"]}],
+          "num_warps":"4",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+})hlo";
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kHloText, ErrorSpec{0, 0}));
 }
 }  // namespace
 }  // namespace gpu

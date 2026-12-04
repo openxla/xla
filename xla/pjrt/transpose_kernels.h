@@ -18,7 +18,6 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 #include "absl/base/optimization.h"
 
@@ -75,7 +74,7 @@ struct TransposeOp {
   // temporary buffer size in bytes (rounded up to a multiple of 64) for
   // `OpPipe`, or per-iteration element/byte count for 1D/2D leaf operations
   // (`OpCopy`, `OpCopy2D` payload, `OpFill`, `OpPackSubbyteHwy`,
-  // `OpConvertEf57`).
+  // `OpUnpackSubbyte`, `OpConvertEf57`).
   int64_t lda = 0;
   // Inner row stride `ldb` in bytes for 2D transpose/deinterleave operations,
   // or trailing copy byte count (`0` when absent) for `OpCopy2D`'s payload.
@@ -97,19 +96,42 @@ static_assert(sizeof(TransposeOp) == 56);
 // `elem_size_in_bytes` and `bs`.
 TransposeOp::Fn GetTransposeMacroKernelOp(int elem_size_in_bytes, int bs);
 
+// Returns the 1D sub-byte pack / unpack function for `kBits` in `{1, 2, 4}`
+// (defined in transpose_kernels.cc). Each op processes `op->count` slices
+// spaced by `op->da` / `op->db` bytes, packing `op->lda` 1-byte elements (low
+// `kBits` bits, earlier elements in lower bits) into
+// `ceil(op->lda * kBits / 8)` bytes (unused top bits zeroed) or unpacking the
+// reverse into zero-extended bytes.
 template <int kBits>
 TransposeOp::Fn GetPackSubbyteOp();
+template <int kBits>
+TransposeOp::Fn GetUnpackSubbyteOp();
 
 // Returns the maximum vectorized inner block row size in bytes (16, 32, or 64)
 // for `elem_size_in_bytes` on the active Highway target.
 int GetMaxTransposeInnerBlockSizeBytes(int elem_size_in_bytes);
 
-// Returns whether deinterleaving `k` rows of `elem_size`-byte elements is
-// faster than the default 2D transpose, based on the BM_TransposeSmallDim_*
-// benchmarks in transpose_test.cc across Arm and x86 CPUs:
+// Returns whether interleaving or deinterleaving `k` rows of `elem_size`-byte
+// elements is faster than the default 2D transpose, based on the
+// BM_TransposeSmallDim_* benchmarks in transpose_test.cc across Arm and x86
+// CPUs:
 // - k = 2, 3, and 4 are vectorized with Highway for 1- to 8-byte elements.
-// - Larger k up to the limits below use a plain loop; beyond those limits
-//   (and for all 16-byte elements), deinterleave is slower on at least one CPU.
+// - Larger k up to the limits below (and 16-byte interleave except k = 4) use a
+//   plain loop; beyond those limits, interleave/deinterleave is slower on at
+//   least one CPU.
+constexpr bool InterleaveKernelIsFaster(size_t elem_size, int64_t k) {
+  switch (elem_size) {
+    case 1:
+    case 2:
+    case 4:
+    case 8:
+      return k >= 2 && k <= 7;
+    case 16:
+      return k >= 2 && k <= 7 && k != 4;
+  }
+  return false;
+}
+
 constexpr bool DeinterleaveKernelIsFaster(size_t elem_size, int64_t k) {
   switch (elem_size) {
     case 1:
@@ -123,10 +145,14 @@ constexpr bool DeinterleaveKernelIsFaster(size_t elem_size, int64_t k) {
   return false;
 }
 
-// Returns the deinterleave function for `k` rows of `elem_size`-byte elements
-// (matching `DeinterleaveKernelIsFaster`), or nullptr if unsupported. Defined
-// in transpose_kernels_interleave.cc.
-TransposeOp::Fn GetDeinterleaveOp(size_t elem_size, int64_t k);
+// Returns the interleave / deinterleave function for `k` rows of
+// `elem_bits`-bit elements: sub-byte (`1`, `2`, `4` with `k = 32 / elem_bits`)
+// or byte-sized (`8`, `16`, `32`, `64`, `128`, matching
+// `InterleaveKernelIsFaster` and `DeinterleaveKernelIsFaster`), or nullptr if
+// unsupported. Defined in transpose_kernels_interleave.cc.
+TransposeOp::Fn GetInterleaveOp(size_t elem_bits, int64_t k);
+TransposeOp::Fn GetDeinterleaveOp(size_t elem_bits, int64_t k);
+
 template <typename T, int bs>
 void TransposeMacroKernelDispatch(const char* a, int64_t lda, int outer_bs_a,
                                   char* b, int64_t ldb, int outer_bs_b) {
@@ -146,19 +172,6 @@ void TransposeMicroKernelDispatch(const char* a, int64_t lda, char* b,
   TransposeMacroKernelDispatch<T, bs>(a, lda, /*outer_bs_a=*/1, b, ldb,
                                       /*outer_bs_b=*/1);
 }
-
-// Plain loop that zips (interleaves) `n` elements across `K` rows.
-template <typename T, int K>
-void InterleaveKernel(const char* __restrict a, int64_t lda, char* __restrict b,
-                      int64_t n) {
-  for (int64_t i = 0; i < n; ++i) {
-    for (int k = 0; k < K; ++k) {
-      std::memcpy(b + k * sizeof(T), a + k * lda + i * sizeof(T), sizeof(T));
-    }
-    b += K * sizeof(T);
-  }
-}
-
 }  // namespace xla
 
 #endif  // XLA_PJRT_TRANSPOSE_KERNELS_H_

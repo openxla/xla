@@ -176,6 +176,8 @@ class SpmdBuilder : public HloComputation::Builder {
     instructions_[hlo];
   }
 
+  const HloInstruction* visiting_hlo() const { return visiting_hlo_; }
+
   // Wrapper of queries to broadcast_dims_.
   std::optional<const absl::flat_hash_set<int64_t>*> BroadcastDimsForCreatedHlo(
       const HloInstruction* hlo) {
@@ -460,6 +462,7 @@ class PartitionedHlo {
       const HloInstruction* pad_value;
       bool mask_invalid_region;
       bool force_mask_in_compact;
+      absl::flat_hash_map<std::string, std::string> frontend_attributes;
       WindowedInputShardReturnValue result;
     };
     struct PerHloCache {
@@ -800,7 +803,7 @@ class SpmdPartitioningVisitor : public DfsHloVisitorWithDefault {
 
   // Returns the PartitionedHlo that corresponds to the original hlo.
   PartitionedHlo& GetPartitionedHlo(const HloInstruction* hlo) {
-    CHECK_EQ(partitioned_instructions_.count(hlo), 1);
+    CHECK(partitioned_instructions_.contains(hlo));
     return partitioned_instructions_.find(hlo)->second;
   }
 

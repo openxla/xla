@@ -192,6 +192,8 @@ def TritonXLALowerXTilePass :
   let dependentDialects = [
     "mlir::func::FuncDialect",
     "mlir::memref::MemRefDialect",
+    "mlir::scf::SCFDialect",
+    "mlir::triton::gpu::TritonGPUDialect",
     "mlir::triton::xla::XlaTritonDialect",
     "triton::TritonDialect",
   ];
@@ -232,8 +234,6 @@ def TritonXLAMathToLibdevicePass
     "triton::TritonDialect"
   ];
   let options = [
-    Option<"libdevice_path_", "libdevice_path", "std::string", "",
-           "Path to the libdevice library.">,
     Option<"triple_string_", "triple", "std::string", "",
            "Device triple string.">,
   ];
@@ -255,6 +255,7 @@ def ArithFP8ConversionToTritonPass
   let summary =
     "Converts arith extf and truncf operations to their Triton equivalent.";
   let dependentDialects = [
+    "::mlir::math::MathDialect",
     "::mlir::triton::TritonDialect",
   ];
 }
@@ -264,6 +265,7 @@ def UnsupportedElementwiseToTritonPass
     "Converts unsupported elementwise operations to their Triton equivalent.";
   let dependentDialects = [
     "::mlir::arith::ArithDialect",
+    "::mlir::math::MathDialect",
   ];
 }
 

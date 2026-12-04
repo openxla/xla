@@ -32,6 +32,8 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallBitVector.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
@@ -47,26 +49,27 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/collective_emitter.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/runtime/collective_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
+#include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/emitters/computation_fingerprint.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/frontend_attributes.h"
 #include "xla/future.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/gpu_constants.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/ir_emitter_context.h"
 #include "xla/service/gpu/kernel_reuse_cache.h"
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/shape.h"
@@ -84,7 +87,8 @@ using ::xla::xtile::BlockLevelParameters;
 
 absl::StatusOr<TritonFusion::EmitThunk> EmitCollectiveFusion(
     Thunk::ThunkInfo info, const HloFusionAnalysis& analysis,
-    IrEmitterContext& ir_emitter_context, const HloFusionInstruction& fusion) {
+    ThunkEmitterContext& thunk_emitter_context,
+    const HloFusionInstruction& fusion) {
   VLOG(5) << "EmitCollectiveFusion: " << info.profile_annotation;
   TF_RET_CHECK(analysis.fusion_heroes().size() == 1)
       << "EmitCollectiveFusion: Expected exactly one hero in a collective "
@@ -104,11 +108,11 @@ absl::StatusOr<TritonFusion::EmitThunk> EmitCollectiveFusion(
   std::vector<CollectiveThunk::Buffer> buffers;
   ABSL_ASSIGN_OR_RETURN(
       buffers,
-      GetCollectiveBuffers(ir_emitter_context.buffer_assignment(), fusion_instr,
-                           Thunk::Kind::kCollectiveKernel,
+      GetCollectiveBuffers(thunk_emitter_context.buffer_assignment(),
+                           fusion_instr, Thunk::Kind::kCollectiveKernel,
                            /*has_dynamic_root=*/false));
 
-  const GpuTopology& gpu_topology = ir_emitter_context.gpu_topology();
+  const GpuTopology& gpu_topology = thunk_emitter_context.gpu_topology();
   ABSL_ASSIGN_OR_RETURN(const SymmetricMemoryType symmetric_memory_type,
                         GetSymmetricMemoryType(gpu_topology, *fusion_instr));
   int devices_in_process = gpu_topology.num_devices_per_process();
@@ -195,21 +199,21 @@ xla::Future<TritonWrapperResult> TritonFusion::GenerateTritonKernelAndWrapper(
 };
 
 AsyncThunkSequence TritonFusion::Emit(
-    IrEmitterContext& ir_emitter_context,
+    ThunkEmitterContext& thunk_emitter_context,
     const HloFusionInstruction& fusion) const {
   Thunk::ThunkInfo thunk_info = Thunk::ThunkInfo::WithProfileAnnotation(
-      &fusion, ir_emitter_context.GetNextThunkId());
+      &fusion, thunk_emitter_context.GetNextThunkId());
   VLOG(5) << "TritonFusion::Emit: " << thunk_info.profile_annotation;
   EmitThunk emit_thunk;
   if (analysis_.fusion_backend_config().kind() == kTritonCollectiveFusionKind) {
     ABSL_ASSIGN_OR_RETURN(emit_thunk,
                           EmitCollectiveFusion(std::move(thunk_info), analysis_,
-                                               ir_emitter_context, fusion));
+                                               thunk_emitter_context, fusion));
   } else {
     emit_thunk =
         [thunk_info = std::move(thunk_info),
          devices_in_process =
-             ir_emitter_context.gpu_topology().num_devices_per_process()](
+             thunk_emitter_context.gpu_topology().num_devices_per_process()](
             KernelReuseCache::Kernel result) -> absl::StatusOr<ThunkSequence> {
       ABSL_ASSIGN_OR_RETURN(CustomKernel custom_kernel,
                             kernel::CreateSharedCubinCustomKernel(
@@ -220,11 +224,11 @@ AsyncThunkSequence TritonFusion::Emit(
           std::move(result.spec.tma_metadata()));
     };
   }
-  return EmitKernel(ir_emitter_context, fusion).Map(std::move(emit_thunk));
+  return EmitKernel(thunk_emitter_context, fusion).Map(std::move(emit_thunk));
 }
 
 xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
-    IrEmitterContext& ir_emitter_context,
+    ThunkEmitterContext& thunk_emitter_context,
     const HloFusionInstruction& fusion) const {
   std::string suggested_kernel_name = std::string(fusion.name());
   VLOG(3) << fusion.ToString();
@@ -232,10 +236,10 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
       emitters::KernelArguments kernel_arguments,
       analysis_.fusion_backend_config().kind() == kTritonCollectiveFusionKind
           ? CreateCollectiveKernelArguments(
-                ir_emitter_context.buffer_assignment(),
+                thunk_emitter_context.buffer_assignment(),
                 GetDefaultBufferAlignment(), fusion)
           : emitters::KernelArguments::Create(
-                ir_emitter_context.buffer_assignment(),
+                thunk_emitter_context.buffer_assignment(),
                 GetDefaultBufferAlignment(), &fusion));
 
   const HloComputation* hlo_computation =
@@ -249,21 +253,21 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
     VLOG(3) << "Generating: " << suggested_kernel_name;
 
     const std::string sanitized_kernel_name =
-        ir_emitter_context.GetSanitizedUniqueName(suggested_kernel_name);
+        thunk_emitter_context.GetSanitizedUniqueName(suggested_kernel_name);
 
     return GenerateTritonKernelAndWrapper(
                fusion, sanitized_kernel_name,
-               ir_emitter_context.gpu_device_info(),
-               ir_emitter_context.target_triple(),
-               ir_emitter_context.data_layout(),
-               ir_emitter_context.BorrowMlirContext(),
-               ir_emitter_context.kernel_compiler())
+               thunk_emitter_context.gpu_device_info(),
+               thunk_emitter_context.target_triple(),
+               thunk_emitter_context.data_layout(),
+               thunk_emitter_context.BorrowMlirContext(),
+               thunk_emitter_context.kernel_compiler())
         .Map([analysis = &analysis_,
-              kernel_compiler = ir_emitter_context.kernel_compiler(),
-              &gpu_device_info = ir_emitter_context.gpu_device_info(),
+              kernel_compiler = thunk_emitter_context.kernel_compiler(),
+              &gpu_device_info = thunk_emitter_context.gpu_device_info(),
               fusion = &fusion, sanitized_kernel_name,
               sanitized_kernel_impl_name =
-                  ir_emitter_context.GetSanitizedUniqueName(
+                  thunk_emitter_context.GetSanitizedUniqueName(
                       sanitized_kernel_name + "_impl"),
               fingerprint, kernel_arguments](
                  TritonWrapperResult triton_wrapper_result) mutable
@@ -347,16 +351,56 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
         });
   };
 
-  return ir_emitter_context.kernel_cache()
+  return thunk_emitter_context.kernel_cache()
       .GetWithStatus(fingerprint, kernel_arguments, generate)
       .first;
 }
 
 namespace {
-int64_t GetNumberOfTiles(absl::Span<const int64_t> dimensions,
+// Returns the scan dimensions for the fusion roots of shape `dimensions`.
+// `TilingSpace` tracks the same, but needs an MLIR context.
+llvm::SmallBitVector GetScanDimensions(const HloFusionAnalysis& analysis,
+                                       absl::Span<const int64_t> dimensions) {
+  llvm::SmallBitVector scan_dimensions(dimensions.size());
+  // Same-shape roots share their tiling, so collect the scans of all of them.
+  HloBfsConsumersFirstTraversal(
+      analysis.fusion_roots(), analysis.fusion(),
+      [&](HloInstructionAdaptor node) {
+        if (node.opcode() == HloOpcode::kScan) {
+          const auto* scan = Cast<HloScanInstruction>(&node.instruction());
+          if (scan->shape().IsTuple() &&
+              scan->shape().tuple_shapes(0).dimensions() == dimensions) {
+            scan_dimensions.set(scan->scan_dimension());
+          }
+          return TraversalResult::kSkip;
+        }
+        if ((node.opcode() == HloOpcode::kGetTupleElement ||
+             HloInstruction::IsOpElementwise(node.opcode())) &&
+            node.shape().IsArray() && node.shape().dimensions() == dimensions) {
+          return TraversalResult::kAdvance;
+        }
+        return TraversalResult::kSkip;
+      });
+  return scan_dimensions;
+}
+
+// Returns the number of tiles of a root with shape `dimensions`. Each block of
+// a scan fusion processes the whole scan dimension, so `tile_sizes` only cover
+// the other dimensions.
+int64_t GetNumberOfTiles(const HloFusionAnalysis& analysis,
+                         absl::Span<const int64_t> dimensions,
                          absl::Span<const int64_t> tile_sizes) {
+  llvm::SmallBitVector scan_dimensions =
+      GetScanDimensions(analysis, dimensions);
+  llvm::SmallVector<int64_t> parallel_dimensions;
+  for (auto [index, dim_size] : llvm::enumerate(dimensions)) {
+    if (!scan_dimensions.test(index)) {
+      parallel_dimensions.push_back(dim_size);
+    }
+  }
   int64_t num_tiles = 1;
-  for (auto [dim_size, dim_tile_size] : llvm::zip(dimensions, tile_sizes)) {
+  for (auto [dim_size, dim_tile_size] :
+       llvm::zip(parallel_dimensions, tile_sizes)) {
     num_tiles *= (dim_size + dim_tile_size - 1) / dim_tile_size;
   }
   return num_tiles;
@@ -377,12 +421,12 @@ std::optional<TritonFusion::LaunchConfig> TritonFusion::GetLaunchConfig(
   CHECK_EQ(analysis->fusion_root_count(),
            block_level_parameters.output_tile_sizes.size());
   int64_t num_tiles =
-      GetNumberOfTiles(analysis->fusion_root(0).shape().dimensions(),
+      GetNumberOfTiles(*analysis, analysis->fusion_root(0).shape().dimensions(),
                        block_level_parameters.output_tile_sizes[0]);
   for (int64_t i = 1; i < analysis->fusion_root_count(); ++i) {
-    int64_t root_tiles =
-        GetNumberOfTiles(analysis->fusion_root(i).shape().dimensions(),
-                         block_level_parameters.output_tile_sizes[i]);
+    int64_t root_tiles = GetNumberOfTiles(
+        *analysis, analysis->fusion_root(i).shape().dimensions(),
+        block_level_parameters.output_tile_sizes[i]);
     if (analysis->fusion_backend_config().kind() ==
         kTritonCollectiveFusionKind) {
       // Variadic collective fusion: each output has its own tile size, and

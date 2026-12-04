@@ -109,7 +109,6 @@ static void MakeTTGIR(mlir::OpPassManager* pm,
   pm->addPass(mlir::createCanonicalizerPass());
 
   // TODO(ROCm) Modify when corresponding run time flags are introduced.
-  std::string schedule_hint = "none";
 
   bool use_async_copy = is_async_copy_enabled(rocm_cc);
   bool use_block_pingpong =
@@ -132,8 +131,6 @@ static void MakeTTGIR(mlir::OpPassManager* pm,
         mlir::createTritonAMDGPUInThreadTranspose());
     pm->addPass(mt::gpu::createTritonGPURemoveLayoutConversions());
   }
-  pm->addNestedPass<mlir::triton::FuncOp>(
-      mlir::createTritonAMDGPUMoveUpPrologueLoads());
   if (use_block_pingpong && num_stages > 1) {
     pm->addPass(mlir::createTritonAMDGPUBlockPingpong({num_stages}));
   }

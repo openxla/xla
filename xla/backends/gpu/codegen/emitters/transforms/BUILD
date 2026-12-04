@@ -15,6 +15,8 @@
 
 load("@llvm-project//mlir:tblgen.bzl", "gentbl_cc_library")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//xla:xla.default.bzl", "xla_cc_test")
+load("//xla/tsl:tsl.default.bzl", "get_compatible_with_portable")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
@@ -42,41 +44,74 @@ gentbl_cc_library(
 )
 
 cc_library(
+    name = "nontemporal_hint_targets",
+    srcs = ["nontemporal_hint_targets.cc"],
+    hdrs = ["nontemporal_hint_targets.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor/rocm:rocm_compute_capability",
+    ],
+)
+
+xla_cc_test(
+    name = "nontemporal_hint_targets_test",
+    srcs = ["nontemporal_hint_targets_test.cc"],
+    deps = [
+        ":nontemporal_hint_targets",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor/rocm:rocm_compute_capability",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "passes",
     srcs = [
         "convert_float_amd.cc",
         "convert_float_nvidia.cc",
         "convert_index_type.cc",
         "insert_pdl_ops.cc",
+        "lower_pdl_ops.cc",
+        "lower_tensors.cc",
         "lower_xla_shared.cc",
         "optimize_loops.cc",
         "peel_loops.cc",
         "promote_shuffle_to_dpp.cc",
         "recover_exp2.cc",
+        "vectorize_loads_stores.cc",
         "virtualize_sub_kernel.cc",
     ],
     hdrs = ["passes.h"],
     deps = [
+        ":nontemporal_hint_targets",
         ":passes_inc_gen",
         "//xla:frontend_attributes",
         "//xla:util",
         "//xla/backends/gpu/codegen/emitters/ir:xla_gpu",
+        "//xla/backends/gpu/hlo/analysis:gpu_fusible",
         "//xla/codegen/emitters/ir:xla",
+        "//xla/codegen/emitters/transforms:atomic_rmw_utils",
+        "//xla/codegen/emitters/transforms:lower_tensors_common",
         "//xla/hlo/analysis:indexing_analysis",
-        "//xla/service/gpu:gpu_fusible",
+        "//xla/hlo/analysis:symbolic_map",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:device_description_proto_cc",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/stream_executor/rocm:rocm_compute_capability",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/numeric:bits",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_protobuf//:protobuf",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:AMDGPUDialect",
         "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:ComplexDialect",
         "@llvm-project//mlir:DataLayoutInterfaces",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:FunctionInterfaces",
@@ -87,6 +122,7 @@ cc_library(
         "@llvm-project//mlir:MathTransforms",
         "@llvm-project//mlir:NVVMDialect",
         "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:ROCDLDialect",
         "@llvm-project//mlir:SCFDialect",
         "@llvm-project//mlir:SCFUtils",
         "@llvm-project//mlir:Support",

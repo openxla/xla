@@ -27,11 +27,8 @@ limitations under the License.
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/xla_data.pb.h"
 
 namespace xla::cpu {
-
-bool IsSupportedTilingType(PrimitiveType type);
 
 struct TiledEmissionResult {
   absl::StatusOr<KernelDefinition<MlirKernelSource>> kernel;

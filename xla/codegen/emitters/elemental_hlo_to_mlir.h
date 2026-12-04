@@ -16,7 +16,6 @@ limitations under the License.
 #define XLA_CODEGEN_EMITTERS_ELEMENTAL_HLO_TO_MLIR_H_
 
 #include <cstdint>
-#include <functional>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -38,15 +37,10 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
-#include "xla/stream_executor/device_description.h"
 #include "xla/xla.pb.h"
 
 namespace xla {
 namespace emitters {
-
-using OperandProvider =
-    std::function<absl::StatusOr<llvm::SmallVector<mlir::Value, 1>>(
-        const HloInstruction* instr, int index, mlir::ValueRange indices)>;
 
 // Emits MLIR to produce the value of a parameter. The parameter must be located
 // outside the subgraph. By default, the caller subgraph will be determined by
@@ -117,7 +111,7 @@ mlir::ValueRange EmitLoopNest(
         create_body,
     bool vectorize = false);
 
-// Same as EmitLoopNest, but uses xla_gpu.loop.
+// Same as EmitLoopNest, but uses xla.loop.
 mlir::ValueRange EmitXlaLoopOp(
     mlir::ImplicitLocOpBuilder& b, mlir::ValueRange dim_values,
     mlir::ValueRange iter_args_inits, const IndexingMap& indexing_map,
@@ -126,16 +120,6 @@ mlir::ValueRange EmitXlaLoopOp(
         mlir::ValueRange map_results, mlir::ValueRange iter_args)>
         create_body,
     bool vectorize = false);
-
-// Same as EmitLoopNest, but the body building function can return an error
-// which gets returned from EmitLoopNestWithStatus.
-absl::StatusOr<mlir::ValueRange> EmitLoopNestWithStatus(
-    mlir::ImplicitLocOpBuilder& b, mlir::ValueRange dim_values,
-    mlir::ValueRange iter_args_inits, const IndexingMap& indexing_map,
-    mlir::function_ref<absl::StatusOr<llvm::SmallVector<mlir::Value>>(
-        mlir::ValueRange iter_args, mlir::ValueRange dim_values,
-        mlir::ValueRange symbol_values)>
-        create_body);
 
 // Clamps `index` to [0, high] boundaries.
 mlir::Value ClampIndex(mlir::Value index, bool is_unsigned, int64_t high,

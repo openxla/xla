@@ -182,7 +182,6 @@ cc_library(
         "//xla:util",
         "//xla:xla_proto_cc",
         "//xla/service/llvm_ir:llvm_command_line_options",
-        "//xla/service/llvm_ir:llvm_type_conversion_util",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:kernel_stats",
         "//xla/tsl/platform:env",
@@ -244,6 +243,10 @@ cc_library(
 cc_library(
     name = "nvptx_libdevice_path",
     hdrs = ["nvptx_libdevice_path.h"],
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
     deps = [
         "@com_google_absl//absl/strings:string_view",
     ] + if_google(
@@ -256,6 +259,10 @@ cc_library(
     name = "nvptx_utils",
     srcs = ["nvptx_utils.cc"],
     hdrs = ["nvptx_utils.h"],
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
     deps = [
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
@@ -374,6 +381,10 @@ xla_cc_test(
 xla_cc_test(
     name = "nvptx_utils_test",
     srcs = ["nvptx_utils_test.cc"],
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
     deps = [
         ":nvptx_utils",
         "//xla/tests:xla_internal_test_main",
@@ -414,7 +425,7 @@ cc_library(
     deps = [
         ":target_lowering",
         "//xla:xla_proto_cc",
-        "//xla/service/gpu:gpu_constants",
+        "//xla/backends/gpu/runtime:gpu_constants",
         "//xla/service/llvm_ir:llvm_command_line_options",
         "//xla/stream_executor:device_description",
         "//xla/tsl/platform:errors",

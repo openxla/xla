@@ -981,6 +981,11 @@ HloInstruction* PartitionedHlo::PadWithValueHlo(
     return hlo_;
   }
 
+  if (pad_value->shape().element_type() != shape.element_type()) {
+    pad_value = state_.b->AddInstruction(HloInstruction::CreateConvert(
+        ShapeUtil::ChangeElementType(pad_value->shape(), shape.element_type()),
+        pad_value));
+  }
   auto broadcast_pad_value = state_.b->AddInstruction(
       HloInstruction::CreateBroadcast(shape, pad_value, {}));
   return state_.b->AddInstruction(HloInstruction::CreateTernary(
@@ -1019,17 +1024,33 @@ PartitionedHlo::ReshardAsWindowedInput(const Window& window,
       raw_target.UseNamedShardingLeaf()
           ? HloSharding::V3ToV2Sharding(raw_target.named_sharding())
           : raw_target;
+  // Instructions added during windowed resharding inherit frontend_attributes
+  // from visiting_hlo() (except kXlaComputeTypeAttr), and callers may return
+  // sharded_input directly.
+  absl::flat_hash_map<std::string, std::string> frontend_attributes;
+  if (const HloInstruction* visiting =
+          state_.b != nullptr ? state_.b->visiting_hlo() : nullptr;
+      visiting != nullptr && visiting->has_frontend_attributes()) {
+    // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+    for (const auto& [key, value] : visiting->frontend_attributes().map()) {
+      if (key != kXlaComputeTypeAttr) {
+        frontend_attributes.emplace(key, value);
+      }
+    }
+  }
   for (auto& entry : cache) {
     if (entry.mask_invalid_region == mask_invalid_region &&
         entry.force_mask_in_compact == force_mask_in_compact &&
         entry.sharding == target && entry.pad_value->Identical(*pad_value) &&
+        entry.frontend_attributes == frontend_attributes &&
         protobuf_util::HaveSameSerialization(entry.window, window)) {
       return entry.result;
     }
   }
   auto update_cache = [&](WindowedInputShardReturnValue result) {
     cache.push_back({target, window, pad_value, mask_invalid_region,
-                     force_mask_in_compact, std::move(result)});
+                     force_mask_in_compact, std::move(frontend_attributes),
+                     std::move(result)});
     return cache.back().result;
   };
   VLOG(2) << "ReshardAsWindowedInput()\n"
@@ -1186,6 +1207,13 @@ PartitionedHlo::ReshardAsWindowedInput(const Window& window,
       int64_t middle_empty_shards =
           (-explicit_left_padding[i]) / input_shard_size - window_count;
       if (middle_empty_shards > 0) {
+        if (input_shard_size * shard_count > base_shape_.dimensions(i) &&
+            wd.padding_high() > 0 &&
+            !absl::c_linear_search(dims_needs_pre_masking, i)) {
+          // Overwriting halo_exchange_base_shape hides uneven tail padding in
+          // the last active shard, so mask it before halo exchange.
+          dims_needs_pre_masking.push_back(i);
+        }
         shard_count -= middle_empty_shards;
         CHECK_GT(shard_count, 1);
         trimmed_target_sharding_middle_range[i].first = window_count;
@@ -1203,9 +1231,11 @@ PartitionedHlo::ReshardAsWindowedInput(const Window& window,
             state_.b->AddInstruction(HloInstruction::CreateCompare(
                 ShapeUtil::ChangeElementType(ordinal->shape(), PRED), ordinal,
                 left_count, ComparisonDirection::kLt));
+        HloInstruction* middle_count = CreateR0WithType<int32_t>(
+            ordinal->shape().element_type(), middle_empty_shards, state_.b);
         HloInstruction* right_ordinal =
             state_.b->AddInstruction(HloInstruction::CreateBinary(
-                ordinal->shape(), HloOpcode::kSubtract, ordinal, left_count));
+                ordinal->shape(), HloOpcode::kSubtract, ordinal, middle_count));
         partition_ordinals[i] =
             state_.b->AddInstruction(HloInstruction::CreateTernary(
                 partition_ordinals[i]->shape(), HloOpcode::kSelect, on_left,
@@ -5700,9 +5730,7 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
       if (leaf->opcode() == HloOpcode::kReverse) {
         for (int64_t d : leaf->dimensions()) {
           if (absl::c_linear_search(reverse_dims, d)) {
-            reverse_dims.erase(
-                std::remove(reverse_dims.begin(), reverse_dims.end(), d),
-                reverse_dims.end());
+            std::erase(reverse_dims, d);
           } else {
             reverse_dims.push_back(d);
           }
@@ -8709,7 +8737,7 @@ absl::StatusOr<bool> SpmdPartitioner::PreprocessCallSites(
 
 void SpmdPartitioningVisitor::SetPartitionedHlo(
     const HloInstruction* hlo, PartitionedHlo&& partitioned_hlo) {
-  CHECK_EQ(partitioned_instructions_.count(hlo), 0);
+  CHECK(!partitioned_instructions_.contains(hlo));
   const HloSharding& sharding = partitioned_hlo.sharding();
   if (sharding.IsManual()) {
     // Skip manual sharding because our toolings currently don't support it.

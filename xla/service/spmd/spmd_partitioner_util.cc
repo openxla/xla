@@ -2353,10 +2353,7 @@ GetReshardAllToAllSourceTargetDims(const HloSharding& source,
   std::vector<std::pair<int64_t, int64_t>> result;
   auto remove_entry = [](int64_t size, int64_t dim,
                          std::map<int64_t, std::vector<int64_t>>& size_to_dim) {
-    size_to_dim[size].erase(
-        std::remove_if(size_to_dim[size].begin(), size_to_dim[size].end(),
-                       [dim](int64_t a) { return a == dim; }),
-        size_to_dim[size].end());
+    std::erase(size_to_dim[size], dim);
     if (size_to_dim[size].empty()) {
       size_to_dim.erase(size);
     }
@@ -2622,9 +2619,14 @@ HloInstruction* PerGroupSliceFromReplicated(
     for (int i = 0; i < perm_dims.size(); ++i) {
       perm_dim_map[perm_dims[i]] = i;
     }
-    absl::InlinedVector<int, 6> transpose_perm(group_dims.size());
+    // Map each sorted tensor dimension index back to its position in
+    // group_dims so IotaTileAssignment transposes group_dim_sizes into
+    // ascending tensor dimension order.
+    absl::InlinedVector<int, 6> transpose_perm(group_dims.size(), -1);
     for (int i = 0; i < group_dims.size(); ++i) {
-      transpose_perm[i] = perm_dim_map[group_dims[i]];
+      transpose_perm[perm_dim_map[group_dims[i]]] = i;
+    }
+    for (int i = 0; i < group_dims.size(); ++i) {
       CHECK_NE(transpose_perm[i], -1);
     }
     return TileAssignment(group_level_tile_dims, group_dim_sizes,

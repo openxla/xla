@@ -163,12 +163,12 @@ TEST(PjRtCompilerTest, CompilerRegistered) {
 
   class PjRtTestCompiler : public PjRtCompiler {
    public:
-    absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+    absl::StatusOr<PjRtExecutableRef> Compile(
         CompileOptions options, const XlaComputation& computation,
         const PjRtTopologyDescription& topology, PjRtClient* client) override {
       return absl::UnimplementedError("test compiler!");
     }
-    absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+    absl::StatusOr<PjRtExecutableRef> Compile(
         CompileOptions options, MaybeOwningMlirModule module,
         const PjRtTopologyDescription& topology, PjRtClient* client) override {
       return absl::UnimplementedError("test compiler!");
@@ -215,12 +215,12 @@ class PjRtDeserializeTopology : public PjRtTopologyDescription {
 
 class PjRtDeserializeCompiler : public PjRtCompiler {
  public:
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, const XlaComputation& computation,
       const PjRtTopologyDescription& topology, PjRtClient* client) override {
     return absl::UnimplementedError("test compiler!");
   }
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, MaybeOwningMlirModule module,
       const PjRtTopologyDescription& topology, PjRtClient* client) override {
     return absl::UnimplementedError("test compiler!");

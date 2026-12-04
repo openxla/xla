@@ -35,6 +35,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_memory.h"
@@ -52,7 +53,6 @@ limitations under the License.
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/resource_use.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/stream_executor/stream.h"
@@ -668,15 +668,15 @@ class ThunkSequence : public std::vector<std::unique_ptr<Thunk>> {
 
   // Constructs a new thunk in place, appends it to this sequence and returns a
   // pointer to it.
-  template <typename T, typename... Args,
-            std::enable_if_t<std::is_base_of_v<Thunk, T>>* = nullptr>
+  template <typename T, typename... Args>
+    requires std::is_base_of_v<Thunk, T>
   Thunk* Emplace(Args&&... args) {
     return Append(std::make_unique<T>(std::forward<Args>(args)...));
   }
 
   // Creates a thunk sequence by constructing a single thunk of type `T`.
-  template <typename T, typename... Args,
-            std::enable_if_t<std::is_base_of_v<Thunk, T>>* = nullptr>
+  template <typename T, typename... Args>
+    requires std::is_base_of_v<Thunk, T>
   static ThunkSequence Of(Args&&... args) {
     return ThunkSequence::Of(std::make_unique<T>(std::forward<Args>(args)...));
   }

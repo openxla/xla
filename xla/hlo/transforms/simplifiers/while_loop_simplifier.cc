@@ -989,7 +989,7 @@ static absl::StatusOr<bool> TryRemoveConstantParams(HloInstruction* while_op) {
   // them.
   std::vector<const Shape*> new_while_shape_elems;
   for (int i = 0; i < while_shape.tuple_shapes().size(); ++i) {
-    if (!constant_tuple_indices.count(i)) {
+    if (!constant_tuple_indices.contains(i)) {
       new_while_shape_elems.push_back(&while_shape.tuple_shapes(i));
     }
   }
@@ -1012,7 +1012,7 @@ static absl::StatusOr<bool> TryRemoveConstantParams(HloInstruction* while_op) {
 
     std::vector<HloInstruction*> tuple_elems;
     for (int i = 0; i < while_shape.tuple_shapes().size(); ++i) {
-      if (!constant_tuple_indices.count(i)) {
+      if (!constant_tuple_indices.contains(i)) {
         tuple_elems.push_back(
             add_new_instr(HloInstruction::CreateGetTupleElement(
                 while_shape.tuple_shapes(i), instr, i)));
@@ -1024,7 +1024,7 @@ static absl::StatusOr<bool> TryRemoveConstantParams(HloInstruction* while_op) {
       auto new_ov = std::make_shared<OriginalValue>(new_tuple->shape());
       int64_t new_i = 0;
       for (int i = 0; i < while_shape.tuple_shapes().size(); ++i) {
-        if (!constant_tuple_indices.count(i)) {
+        if (!constant_tuple_indices.contains(i)) {
           CHECK_OK(new_ov->mutable_tree()->CopyCompatibleSubtreeFrom(
               instr->original_value()->tree(), {i}, {new_i++}));
         }
@@ -1043,7 +1043,7 @@ static absl::StatusOr<bool> TryRemoveConstantParams(HloInstruction* while_op) {
     std::vector<HloInstruction*> tuple_elems;
     int64_t j = 0;
     for (int i = 0; i < while_shape.tuple_shapes().size(); ++i) {
-      if (constant_tuple_indices.count(i)) {
+      if (constant_tuple_indices.contains(i)) {
         tuple_elems.push_back(while_init->mutable_operand(i));
       } else {
         tuple_elems.push_back(
@@ -1109,7 +1109,7 @@ static absl::StatusOr<bool> TryRemoveConstantParams(HloInstruction* while_op) {
       add_new_instr(remove_constant_elems(while_init))));
   absl::flat_hash_map<int64_t, int64_t> old_to_new_tuple_idx;
   for (int64_t i = 0, new_i = 0; i < while_shape.tuple_shapes().size(); ++i) {
-    if (!constant_tuple_indices.count(i)) {
+    if (!constant_tuple_indices.contains(i)) {
       old_to_new_tuple_idx[i] = new_i++;
     }
   }
@@ -1639,7 +1639,7 @@ static absl::StatusOr<HloInstruction*> TryMergeInductionVariables(
     std::vector<HloInstruction*> tuple_elems;
     for (int i = 0; i < while_shape.tuple_shapes().size(); ++i) {
       const auto& elem_shape = while_shape.tuple_shapes(i);
-      if (!induction_vars.count(i)) {
+      if (!induction_vars.contains(i)) {
         tuple_elems.push_back(add_gte(instr, i));
         continue;
       }
@@ -1671,8 +1671,8 @@ static absl::StatusOr<HloInstruction*> TryMergeInductionVariables(
     // from the `root` tuple unmodified.
     tuple_elems.reserve(while_shape.tuple_shapes().size());
     for (int i = 0; i < while_shape.tuple_shapes().size(); ++i) {
-      tuple_elems.push_back(
-          add_gte((induction_vars.count(i) ? loop_body_param : old_root), i));
+      tuple_elems.push_back(add_gte(
+          (induction_vars.contains(i) ? loop_body_param : old_root), i));
     }
     // If we created a trip counter ourselves, add 1 to it in the next
     // iteration.

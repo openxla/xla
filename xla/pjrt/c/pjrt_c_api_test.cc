@@ -465,7 +465,8 @@ TEST_F(PjrtCApiTest, CompileXlaComputation) {
   device_assignment(0, 0) = 0;
   xla::DeviceAssignmentProto proto;
   device_assignment.Serialize(&proto);
-  std::string device_assignment_str = proto.SerializeAsString();
+  [[maybe_unused]] std::string device_assignment_str =
+      proto.SerializeAsString();
   std::string options_str = BuildSingleDeviceCompileOptionStr();
   args.compile_options = options_str.c_str();
   args.compile_options_size = options_str.size();
@@ -535,7 +536,8 @@ TEST_F(PjrtCApiTest, CompileInvalidProgramFormat) {
   device_assignment(0, 0) = 0;
   xla::DeviceAssignmentProto proto;
   device_assignment.Serialize(&proto);
-  std::string device_assignment_str = proto.SerializeAsString();
+  [[maybe_unused]] std::string device_assignment_str =
+      proto.SerializeAsString();
   std::string options_str = BuildSingleDeviceCompileOptionStr();
   args.compile_options = options_str.c_str();
   args.compile_options_size = options_str.size();

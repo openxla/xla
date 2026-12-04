@@ -47,6 +47,7 @@ limitations under the License.
 #include "riegeli/bytes/reader.h"
 #include "tsl/platform/casts.h"
 #include "tsl/platform/numa.h"
+#include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/client/local_client.h"
 #include "xla/executable_run_options.h"
@@ -88,7 +89,6 @@ limitations under the License.
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/computation_placer.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/gpu_executable_run_options.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
@@ -397,7 +397,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
       int process_index, const PjRtTopologyDescription& topology,
       CompileOptions* options, bool lookup_addressable_devices);
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> CompileInternal(
+  absl::StatusOr<PjRtExecutableRef> CompileInternal(
       const XlaComputation& computation,
       const std::vector<const Shape*>& argument_layout_pointers,
       LayoutCanonicalizationCallback layout_canonicalization_callback,
@@ -419,7 +419,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
   //   space) come from `target_topology`.
   // - Local device ordinals are only looked up when
   //   `topology == &target_topology`.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> CrossCompile(
+  absl::StatusOr<PjRtExecutableRef> CrossCompile(
       const XlaComputation& computation, CompileOptions options,
       int process_index,
       std::optional<std::shared_ptr<KeyValueStoreInterface>> key_value_store,
@@ -427,7 +427,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
       const PjRtTopologyDescription& target_topology);
 
   // Same as above, but compiles `mlir_module`.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> CrossCompile(
+  absl::StatusOr<PjRtExecutableRef> CrossCompile(
       MaybeOwningMlirModule mlir_module, CompileOptions options,
       int process_index,
       std::optional<std::shared_ptr<KeyValueStoreInterface>> key_value_store,
@@ -519,13 +519,15 @@ absl::StatusOr<DeviceAssignment> DevicesToDeviceAssignment(
 class PjRtStreamExecutorRawLoadedExecutable : public PjRtRawLoadedExecutable {
  public:
   PjRtStreamExecutorRawLoadedExecutable(
-      int replica, int partition, RunId run_id, LocalDeviceId local_device_id,
+      int replica, int partition, size_t host_callback_idx, RunId run_id,
+      LocalDeviceId local_device_id,
       std::shared_ptr<const DeviceAssignment> device_assignment,
       std::shared_ptr<LocalExecutable> executable,
       tsl::AsyncValueRef<StreamExecutorExecutable> se_executable,
       PjRtStreamExecutorRawClient* raw_client)
       : replica_(replica),
         partition_(partition),
+        host_callback_idx_(host_callback_idx),
         run_id_(run_id),
         local_device_id_(local_device_id),
         device_assignment_(std::move(device_assignment)),
@@ -543,6 +545,8 @@ class PjRtStreamExecutorRawLoadedExecutable : public PjRtRawLoadedExecutable {
  private:
   int replica_;
   int partition_;
+  // Index of this device in the send and recv callbacks of ExecuteOptions.
+  size_t host_callback_idx_;
   RunId run_id_;
   LocalDeviceId local_device_id_;
   std::shared_ptr<const DeviceAssignment> device_assignment_;

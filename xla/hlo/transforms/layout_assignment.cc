@@ -291,7 +291,7 @@ bool LayoutAssignment::AnyOperandBufferForwarded(
     std::swap(small, large);
   }
   return absl::c_any_of(*small,
-                        [&](const HloValue* b) { return large->count(b) > 0; });
+                        [&](const HloValue* b) { return large->contains(b); });
 }
 
 bool LayoutAssignment::AllOperandBuffersForwarded(
@@ -302,7 +302,7 @@ bool LayoutAssignment::AllOperandBuffersForwarded(
   BufferSet* operand_buffers = GetBufferSet(instruction->operand(operand_no));
   // Each buffer in operand_buffers should also occur in output_buffers.
   return absl::c_all_of(*operand_buffers, [&](const HloValue* b) {
-    return output_buffers->count(b) > 0;
+    return output_buffers->contains(b);
   });
 }
 
@@ -432,9 +432,7 @@ void LayoutAssignment::PushAddedConstraints(
     const LayoutConstraint* constraint) {
   // Remove any prior entry for this constraint before reinserting it.
   if (!added_constraints_set_.insert(constraint).second) {
-    added_constraints_.erase(std::remove(added_constraints_.begin(),
-                                         added_constraints_.end(), constraint),
-                             added_constraints_.end());
+    std::erase(added_constraints_, constraint);
   }
   if (!constraint->dfs()) {
     // Insert a new constraint to the first location where it's strictly greater
@@ -716,7 +714,7 @@ absl::Status LayoutAssignment::AddParameterConstraints(
   // there is one.
   if ((constraints->computation()->IsEntryComputation() &&
        entry_computation_layout_->AnyMinorToMajorInLayoutIsSet()) ||
-      (conditional_mismatch_.count(constraints->computation()) == 0 &&
+      (!conditional_mismatch_.contains(constraints->computation()) &&
        constraints->computation_constraint().parameter_layout_is_set())) {
     ShapeLayout parameter_layout =
         constraints->computation_layout().parameter_layout(
@@ -1034,7 +1032,7 @@ absl::Status LayoutAssignment::AddSubcomputationLayoutConstraints(
 
 absl::Status LayoutAssignment::AddComputationResultLayoutConstraints(
     LayoutConstraints* constraints) {
-  if (conditional_mismatch_.count(constraints->computation()) > 0) {
+  if (conditional_mismatch_.contains(constraints->computation())) {
     VLOG(5) << "Setting mismatching conditional result:"
             << constraints->computation()->name() << "\n";
     ABSL_RETURN_IF_ERROR(constraints->SetResultLayout(
@@ -2598,7 +2596,7 @@ absl::Status LayoutAssignment::PropagateAcrossEdge(
 
 bool LayoutAssignment::ShouldPropagateAcrossRootBoundary(
     const HloCallBoundary& boundary) const {
-  return conditional_mismatch_.count(boundary.callee) == 0;
+  return !conditional_mismatch_.contains(boundary.callee);
 }
 
 const HloComputation* LayoutAssignment::PreferredConditionalBranch(
@@ -2732,20 +2730,18 @@ absl::Status SetFusionLayouts(HloInstruction* fusion) {
   return absl::OkStatus();
 }
 
-// Copies current operand layouts to outputs that forward those operands.
-// TODO(asrao): Support other ops that forward inputs->outputs.
+// Copies operand layouts to the output subtrees that forward them, as
+// identified by GetForwardedInputOutputPairs.
 absl::Status SetForwardedOperandResultLayouts(HloInstruction* instruction) {
-  switch (instruction->opcode()) {
-    case HloOpcode::kAsyncStart:
-      for (int64_t i = 0; i < instruction->operand_count(); ++i) {
-        ABSL_RETURN_IF_ERROR(LayoutUtil::CopyLayoutBetweenShapes(
-            instruction->operand(i)->shape(),
-            ShapeUtil::GetMutableSubshape(instruction->mutable_shape(),
-                                          {0, i})));
-      }
-      break;
-    default:
-      break;
+  for (const auto& [operand, output_prefix] :
+       GetForwardedInputOutputPairs(instruction)) {
+    const Shape& operand_subtree = ShapeUtil::GetSubshape(
+        instruction->operand(operand.operand_number)->shape(),
+        operand.operand_index);
+    Shape* output_subtree = ShapeUtil::GetMutableSubshape(
+        instruction->mutable_shape(), output_prefix);
+    ABSL_RETURN_IF_ERROR(
+        LayoutUtil::CopyLayoutBetweenShapes(operand_subtree, output_subtree));
   }
   return absl::OkStatus();
 }
@@ -2813,9 +2809,9 @@ absl::Status LayoutAssignment::AssignLayouts(LayoutConstraints& constraints) {
     VLOG(3) << "Instruction after copies on operands:"
             << instruction->ToString() << "\n";
 
-    // Copy operand layouts to forwarded outputs of async-start. Read layouts
-    // from current operands because the dataflow analysis predates the copies
-    // inserted above.
+    // Copy operand layouts to forwarded outputs. Read layouts from current
+    // operands because the dataflow analysis predates the copies inserted
+    // above.
     ABSL_RETURN_IF_ERROR(SetForwardedOperandResultLayouts(instruction));
     VLOG(3) << "Instruction layout after forwarding:"
             << instruction->ToString();
@@ -2966,10 +2962,10 @@ absl::Status LayoutAssignment::CalculateComputationLayout(
     bool is_copy_disabled =
         copy_disabled_while_computations_.contains(callee->computation());
     if (callee_constraint->priority() < priority ||
-        conditional_mismatch_.count(callee->computation()) > 0 ||
+        conditional_mismatch_.contains(callee->computation()) ||
         is_copy_disabled || force_reset) {
       bool layout_updated = false;
-      if (conditional_mismatch_.count(callee->computation()) == 0 &&
+      if (!conditional_mismatch_.contains(callee->computation()) &&
           UpdateLayout(result, callee_layout.mutable_result_layout())) {
         VLOG(2) << "Setting result layout from : " << result->ToString()
                 << "\n";
@@ -3026,7 +3022,7 @@ absl::Status LayoutAssignment::CalculateComputationLayout(
   // Single-instruction async bodies need this on every call, in every round,
   // regardless of the existing layout's priority.
   if (is_single_instruction_async || current_priority_ == 0 ||
-      conditional_mismatch_.count(constraints->computation()) > 0 ||
+      conditional_mismatch_.contains(constraints->computation()) ||
       copy_disabled_while_computations_.contains(constraints->computation())) {
     ABSL_RETURN_IF_ERROR(SetCalleeLayout(
         constraints->computation()->root_instruction(),
@@ -3705,7 +3701,7 @@ absl::Status LayoutAssignment::ClearPreviousPassSideEffects(
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   VLOG(5) << "Clearing previous side effects";
   for (HloComputation* computation : module->computations(execution_threads)) {
-    if (computation_layouts_.find(computation) != computation_layouts_.end()) {
+    if (computation_layouts_.contains(computation)) {
       mutable_computation_constraints(computation)->ResetOperandConstraints();
     }
   }

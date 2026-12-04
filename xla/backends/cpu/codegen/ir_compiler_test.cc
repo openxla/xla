@@ -32,11 +32,13 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "llvm/AsmParser/Parser.h"
+#include "llvm/IR/Attributes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/CodeGen.h"
 #include "llvm/Support/Error.h"
@@ -50,6 +52,7 @@ limitations under the License.
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/object_buffer_identifier.h"
 #include "xla/backends/cpu/target_machine_options.h"
+#include "xla/codegen/intrinsic/cpp/cpp_gen_intrinsics.h"
 #include "xla/debug_options_flags.h"
 #include "xla/service/cpu/backend_config.pb.h"
 #include "xla/service/cpu/test_target_triple_helper.h"
@@ -287,6 +290,66 @@ TEST(IrCompilerTest, TargetMachineOptionsAreCorrectlySet) {
             "+foo-feature,-bar-feature");
 }
 
+TEST(IrCompilerTest, MemorySanitizerDisablesSve) {
+  absl::call_once(init_once, InitializeAllLLVMTargets);
+  TargetMachineOptions target_machine_options("aarch64-unknown-linux-gnu",
+                                              "neoverse-v2", "+sve2");
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<llvm::TargetMachine> target_machine,
+      IrCompiler::InferTargetMachine(
+          llvm::TargetOptions(), llvm::CodeGenOptLevel::Default,
+          target_machine_options, /*msan_enabled=*/false));
+  EXPECT_TRUE(target_machine->getMCSubtargetInfo().checkFeatures("+sve,+sve2"));
+
+  ASSERT_OK_AND_ASSIGN(
+      target_machine, IrCompiler::InferTargetMachine(
+                          llvm::TargetOptions(), llvm::CodeGenOptLevel::Default,
+                          target_machine_options, /*msan_enabled=*/true));
+  EXPECT_TRUE(target_machine->getMCSubtargetInfo().checkFeatures("-sve,-sve2"));
+}
+
+TEST(IrCompilerTest, MemorySanitizerDisablesAvx2WithoutAvx512bwAndVlx) {
+  absl::call_once(init_once, InitializeAllLLVMTargets);
+  TargetMachineOptions znver3("x86_64-unknown-linux-gnu", "znver3", "");
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<llvm::TargetMachine> target_machine,
+      IrCompiler::InferTargetMachine(llvm::TargetOptions(),
+                                     llvm::CodeGenOptLevel::Default, znver3,
+                                     /*msan_enabled=*/false));
+  EXPECT_TRUE(target_machine->getMCSubtargetInfo().checkFeatures("+avx2"));
+
+  ASSERT_OK_AND_ASSIGN(
+      target_machine,
+      IrCompiler::InferTargetMachine(llvm::TargetOptions(),
+                                     llvm::CodeGenOptLevel::Default, znver3,
+                                     /*msan_enabled=*/true));
+  EXPECT_TRUE(target_machine->getMCSubtargetInfo().checkFeatures("-avx2"));
+
+  TargetMachineOptions sapphirerapids("x86_64-unknown-linux-gnu",
+                                      "sapphirerapids", "");
+  ASSERT_OK_AND_ASSIGN(
+      target_machine, IrCompiler::InferTargetMachine(
+                          llvm::TargetOptions(), llvm::CodeGenOptLevel::Default,
+                          sapphirerapids, /*msan_enabled=*/true));
+  EXPECT_TRUE(target_machine->getMCSubtargetInfo().checkFeatures("+avx2"));
+
+  // AVX2 is disabled unless both AVX512BW and AVX512VL are available.
+  for (absl::string_view features :
+       {"+avx512bw,-avx512vl", "-avx512bw,+avx512vl"}) {
+    TargetMachineOptions haswell("x86_64-unknown-linux-gnu", "haswell",
+                                 features);
+    ASSERT_OK_AND_ASSIGN(
+        target_machine,
+        IrCompiler::InferTargetMachine(llvm::TargetOptions(),
+                                       llvm::CodeGenOptLevel::Default, haswell,
+                                       /*msan_enabled=*/true));
+    EXPECT_TRUE(target_machine->getMCSubtargetInfo().checkFeatures("-avx2"))
+        << features;
+  }
+}
+
 TEST(IrCompilerTest, InferTargetMachineWithEmptyTriple) {
   ASSERT_OK_AND_ASSIGN(
       TargetMachineOptions target_machine_options,
@@ -486,6 +549,83 @@ TEST(IrCompilerTest, MarksOnlyFpAddSubMulAsContractable) {
   EXPECT_GE(num_non_contractable, 1) << llvm_ir::DumpToString(ir_module.get());
 }
 
+TEST(IrCompilerTest, DoesNotContractCppGenIntrinsics) {
+  if (!codegen::AreCppGenIntrinsicsAvailable()) {
+    GTEST_SKIP() << "CppGen intrinsics are not available.";
+  }
+  constexpr absl::string_view kIr = R"(
+    declare <2 x double> @xla.exp.v2f64(<2 x double>)
+    declare <4 x float> @xla.log.v4f32(<4 x float>)
+
+    define <4 x float> @caller_fp(<4 x float> %a, <4 x float> %b, <4 x float> %c) {
+      %mul = fmul <4 x float> %a, %b
+      %add = fadd <4 x float> %mul, %c
+      ret <4 x float> %add
+    }
+
+    define <2 x double> @handwritten_intrinsic(<2 x double> %x) {
+      %r = call <2 x double> @xla.exp.v2f64(<2 x double> %x)
+      ret <2 x double> %r
+    }
+
+    define <4 x float> @cppgen_intrinsic(<4 x float> %x) {
+      %r = call <4 x float> @xla.log.v4f32(<4 x float> %x)
+      ret <4 x float> %r
+    }
+  )";
+
+  bool post_opt_called = false;
+  auto check_fp_contract = [](const llvm::Function& fn, bool expected_contract,
+                              int min_ops) {
+    int count = 0;
+    for (const llvm::Instruction& inst : llvm::instructions(fn)) {
+      const unsigned opcode = inst.getOpcode();
+      if (opcode == llvm::Instruction::FAdd ||
+          opcode == llvm::Instruction::FSub ||
+          opcode == llvm::Instruction::FMul) {
+        ++count;
+        EXPECT_EQ(inst.hasAllowContract(), expected_contract)
+            << fn.getName().str() << ": " << llvm_ir::DumpToString(&inst);
+      }
+    }
+    EXPECT_GE(count, min_ops) << llvm_ir::DumpToString(&fn);
+  };
+
+  IrCompiler::CompilationHooks hooks;
+  hooks.post_optimization = [&](const llvm::Module& module) {
+    post_opt_called = true;
+    const llvm::Function* caller = module.getFunction("caller_fp");
+    const llvm::Function* handwritten =
+        module.getFunction("handwritten_intrinsic");
+    const llvm::Function* cppgen = module.getFunction("cppgen_intrinsic");
+    ASSERT_NE(caller, nullptr);
+    ASSERT_NE(handwritten, nullptr);
+    ASSERT_NE(cppgen, nullptr);
+
+    check_fp_contract(*caller, /*expected_contract=*/true, /*min_ops=*/2);
+    check_fp_contract(*handwritten, /*expected_contract=*/true, /*min_ops=*/1);
+    check_fp_contract(*cppgen, /*expected_contract=*/false, /*min_ops=*/1);
+    EXPECT_FALSE(cppgen->hasFnAttribute(llvm_ir::kNoFpContractAttr));
+  };
+
+  llvm::LLVMContext context;
+  std::unique_ptr<IrCompiler> ir_compiler = IrCompiler::Create(
+      llvm::TargetOptions(),
+      IrCompiler::Options{/*opt_level=*/llvm::CodeGenOptLevel::Aggressive,
+                          /*optimize_for_size=*/false,
+                          TargetMachineOptions(GetDebugOptionsFromFlags())},
+      hooks);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<llvm::Module> ir_module,
+                       ParseModule(context, kIr, "cppgen_contract_module"));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<llvm::TargetMachine> target_machine,
+                       ir_compiler->build_target_machine());
+  ir_module->setDataLayout(target_machine->createDataLayout());
+  ir_module->setTargetTriple(target_machine->getTargetTriple());
+  cantFail((*ir_compiler)(*ir_module));
+  EXPECT_TRUE(post_opt_called);
+}
+
 class IrCompilerParameterizedTest
     : public ::testing::TestWithParam<std::string> {};
 
@@ -603,6 +743,74 @@ TEST(IrCompilerTest, DataFlowSanitizerInstrumentsPolynomialApproximations) {
   EXPECT_THAT(ir, HasSubstr("@test_exp.dfsan"));
   EXPECT_THAT(ir, HasSubstr("fmul contract"));
   EXPECT_THAT(ir, ContainsRegex("store i8 %[0-9]+, ptr @__dfsan_retval_tls"));
+}
+
+TEST(IrCompilerTest, MemorySanitizer) {
+  absl::call_once(init_once, InitializeAllLLVMTargets);
+  // Use a Linux triple because LLVM's MemorySanitizer doesn't support e.g.
+  // macOS or Windows.
+  IrCompiler::Options options{
+      /*opt_level=*/llvm::CodeGenOptLevel::None,
+      /*optimize_for_size=*/false,
+      TargetMachineOptions("x86_64-unknown-linux-gnu", /*cpu=*/"",
+                           /*features=*/""),
+  };
+
+  // Only instrumented functions call __msan_warning*, e.g. to check the
+  // pointers they load from.
+  auto expect_instrumented = [](const llvm::Module& module) {
+    const llvm::Function* function = module.getFunction("sum_vectors");
+    ASSERT_NE(function, nullptr);
+    EXPECT_TRUE(function->hasFnAttribute(llvm::Attribute::SanitizeMemory));
+    EXPECT_THAT(llvm_ir::DumpToString(function),
+                HasSubstr("call void @__msan_warning"));
+  };
+
+  {
+    llvm::LLVMContext context;
+    options.msan_enabled = true;
+    options.msan_track_origins = 2;
+    ASSERT_OK_AND_ASSIGN(auto ir_module, CompileIr(context, kUnoptimizedIr,
+                                                   "test_module", options));
+    expect_instrumented(*ir_module);
+    std::string ir = llvm_ir::DumpToString(ir_module.get());
+    EXPECT_THAT(ir,
+                HasSubstr("__msan_track_origins = weak_odr constant i32 2"));
+    EXPECT_THAT(ir, HasSubstr("__emutls_v.__msan_param_tls"));
+    EXPECT_THAT(ir, HasSubstr("@__emutls_get_address"));
+    EXPECT_THAT(ir, HasSubstr("@__xla_cpu_runtime_emutls_get_address"));
+  }
+  {
+    llvm::LLVMContext context;
+    options.msan_enabled = true;
+    options.msan_track_origins = 0;
+    ASSERT_OK_AND_ASSIGN(auto ir_module, CompileIr(context, kUnoptimizedIr,
+                                                   "test_module", options));
+    expect_instrumented(*ir_module);
+    std::string ir = llvm_ir::DumpToString(ir_module.get());
+    EXPECT_THAT(ir, HasSubstr("__emutls_v.__msan_param_tls"));
+    EXPECT_THAT(ir, Not(HasSubstr("__msan_track_origins")));
+  }
+  {
+    llvm::LLVMContext context;
+    options.msan_enabled = false;
+    ASSERT_OK_AND_ASSIGN(auto ir_module, CompileIr(context, kUnoptimizedIr,
+                                                   "test_module", options));
+    std::string ir = llvm_ir::DumpToString(ir_module.get());
+    EXPECT_THAT(ir, Not(HasSubstr("__msan_")));
+    EXPECT_THAT(ir, Not(HasSubstr("emutls")));
+  }
+  {
+    // LLVM's MemorySanitizer doesn't support unknown OSes; the host's (or
+    // Linux) is used.
+    llvm::LLVMContext context;
+    options.target_machine_options = TargetMachineOptions("x86_64", "", "");
+    options.msan_enabled = true;
+    ASSERT_OK_AND_ASSIGN(auto ir_module, CompileIr(context, kUnoptimizedIr,
+                                                   "test_module", options));
+    EXPECT_EQ(ir_module->getTargetTriple().getOS(), llvm::Triple::UnknownOS);
+    expect_instrumented(*ir_module);
+  }
 }
 
 }  // namespace
