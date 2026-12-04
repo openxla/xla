@@ -829,10 +829,16 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
     nccl_window_symmetric =
         debug_options.xla_gpu_experimental_nccl_window_symmetric();
   }
-  bool uses_symmetric_memory =
+  // A symmetric window can hold default memory, where offsets differ by rank.
+  bool all_collectives_use_symmetric_memory =
       // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
       debug_options.xla_gpu_experimental_enable_nccl_symmetric_buffers() ||
-      !SymmetricMemoryFilters(debug_options).empty();
+      absl::c_any_of(
+          SymmetricMemoryFilters(debug_options),
+          [](const DebugOptions::CollectiveFilter& filter) {
+            return filter.collective() == DebugOptions::ALLCOLLECTIVES &&
+                   !filter.has_max_size_bytes() && !filter.has_op_type();
+          });
 
   se::Stream* main_stream = run_options->stream();
   se::StreamExecutor* executor = main_stream->parent();
@@ -1022,11 +1028,11 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
                                  : main_stream->parent()->device_ordinal();
   ABSL_ASSIGN_OR_RETURN(
       CollectiveParams collective_params,
-      CollectiveParams::Create(*run_options, communication_streams.streams,
-                               LocalDeviceId(device_ordinal),
-                               collective_max_nchannels, p2p_max_nchannels,
-                               collective_use_minimal_resource,
-                               nccl_window_symmetric, uses_symmetric_memory));
+      CollectiveParams::Create(
+          *run_options, communication_streams.streams,
+          LocalDeviceId(device_ordinal), collective_max_nchannels,
+          p2p_max_nchannels, collective_use_minimal_resource,
+          nccl_window_symmetric, all_collectives_use_symmetric_memory));
   collective_params.cache_nccl_window_in_communicator =
       debug_options.xla_gpu_experimental_cache_nccl_window_in_communicator();
 

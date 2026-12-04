@@ -65,7 +65,8 @@ absl::StatusOr<CollectiveParams> CollectiveParams::Create(
     absl::Span<se::Stream* const> async_streams, LocalDeviceId local_device_id,
     int64_t collective_max_nchannels, int64_t p2p_max_nchannels,
     bool collective_use_minimal_resource,
-    std::optional<bool> nccl_window_symmetric, bool uses_symmetric_memory) {
+    std::optional<bool> nccl_window_symmetric,
+    bool all_collectives_use_symmetric_memory) {
   const GpuExecutableRunOptions* gpu_options =
       run_options.run_options().gpu_executable_run_options();
 
@@ -78,9 +79,10 @@ absl::StatusOr<CollectiveParams> CollectiveParams::Create(
     collectives = GpuCollectives::Resolve(platform_name);
   }
   // NCCL has known issues related to symmetric memory below 2.32.6.
-  bool window_symmetric = nccl_window_symmetric.value_or(
-      uses_symmetric_memory && collectives->LinkedVersion() >= 23206 &&
-      collectives->CompilerVersion() >= 23206);
+  bool window_symmetric =
+      nccl_window_symmetric.value_or(all_collectives_use_symmetric_memory &&
+                                     collectives->LinkedVersion() >= 23206 &&
+                                     collectives->CompilerVersion() >= 23206);
 
   auto* device_id_map = gpu_options && gpu_options->gpu_global_device_ids()
                             ? &*gpu_options->gpu_global_device_ids()
