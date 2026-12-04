@@ -217,19 +217,86 @@ TEST_F(TpuOpsVerificationTest,
   ASSERT_THAT(VerifyOp(vl), StatusIs(_, HasSubstr("Expected 1 strides.")));
 }
 
-TEST_F(TpuOpsVerificationTest, VectorLoadStridesFeatureNotImplemented) {
+TEST_F(TpuOpsVerificationTest, VectorLoadStridesVerification) {
   auto c0 = Create<arith::ConstantIndexOp>(0);
-  Value memref = AllocaI32({8}, MemorySpace::kVmem);
-  auto vl = Create<VectorLoadOp>(
-      /*result=*/VectorType::get({8}, i32()),
-      /*base=*/memref,
-      /*indices=*/ValueRange{c0},
-      /*strides=*/builder().getDenseI32ArrayAttr({1}),
-      /*mask=*/nullptr);
+  Value memref_1d = AllocaI32({16}, MemorySpace::kVmem);
+  for (int32_t stride : {0, 1, 2}) {
+    ASSERT_OK(VerifyOp(Create<VectorLoadOp>(
+        /*result=*/VectorType::get({8}, i32()),
+        /*base=*/memref_1d,
+        /*indices=*/ValueRange{c0},
+        /*strides=*/builder().getDenseI32ArrayAttr({stride}),
+        /*mask=*/nullptr)));
+  }
+  ASSERT_THAT(VerifyOp(Create<VectorLoadOp>(
+                  /*result=*/VectorType::get({8}, i32()),
+                  /*base=*/memref_1d,
+                  /*indices=*/ValueRange{c0},
+                  /*strides=*/builder().getDenseI32ArrayAttr({-1}),
+                  /*mask=*/nullptr)),
+              StatusIs(_, HasSubstr("Strides[0]=-1 must be >= 0")));
+
+  Value memref_2d = AllocaI32({8, 16}, MemorySpace::kVmem);
   ASSERT_THAT(
-      VerifyOp(vl),
-      StatusIs(
-          _, HasSubstr("Not implemented: general vector load with strides.")));
+      VerifyOp(Create<VectorLoadOp>(
+          /*result=*/VectorType::get({8}, i32()),
+          /*base=*/memref_2d,
+          /*indices=*/ValueRange{c0, c0},
+          /*strides=*/builder().getDenseI32ArrayAttr({1, 1}),
+          /*mask=*/nullptr)),
+      StatusIs(_, HasSubstr("Expected base and result rank to match when "
+                            "strides are specified: 2 vs 1.")));
+  ASSERT_OK(VerifyOp(Create<VectorLoadOp>(
+      /*result=*/VectorType::get({8}, i32()),
+      /*base=*/memref_2d,
+      /*indices=*/ValueRange{c0, c0},
+      /*strides=*/builder().getDenseI32ArrayAttr({}),
+      /*mask=*/nullptr)));
+}
+
+TEST_F(TpuOpsVerificationTest, VectorStoreStridesVerification) {
+  auto c0 = Create<arith::ConstantIndexOp>(0);
+  Value memref_2d = AllocaI32({8, 16}, MemorySpace::kVmem);
+  Value vec_2d = ConstantI32Vector(/*shape=*/{4, 8}, /*values=*/{1});
+  ASSERT_OK(VerifyOp(Create<VectorStoreOp>(
+      /*valueToStore=*/vec_2d,
+      /*base=*/memref_2d,
+      /*indices=*/ValueRange{c0, c0},
+      /*strides=*/builder().getDenseI32ArrayAttr({2, 2}),
+      /*mask=*/nullptr)));
+
+  ASSERT_THAT(VerifyOp(Create<VectorStoreOp>(
+                  /*valueToStore=*/vec_2d,
+                  /*base=*/memref_2d,
+                  /*indices=*/ValueRange{c0, c0},
+                  /*strides=*/builder().getDenseI32ArrayAttr({2}),
+                  /*mask=*/nullptr)),
+              StatusIs(_, HasSubstr("Expected 2 strides.")));
+
+  ASSERT_THAT(VerifyOp(Create<VectorStoreOp>(
+                  /*valueToStore=*/vec_2d,
+                  /*base=*/memref_2d,
+                  /*indices=*/ValueRange{c0, c0},
+                  /*strides=*/builder().getDenseI32ArrayAttr({1, 0}),
+                  /*mask=*/nullptr)),
+              StatusIs(_, HasSubstr("Strides[1]=0 must be >= 1")));
+
+  Value vec_1d = ConstantI32Vector(/*shape=*/{8}, /*values=*/{1});
+  ASSERT_THAT(
+      VerifyOp(Create<VectorStoreOp>(
+          /*valueToStore=*/vec_1d,
+          /*base=*/memref_2d,
+          /*indices=*/ValueRange{c0, c0},
+          /*strides=*/builder().getDenseI32ArrayAttr({1, 1}),
+          /*mask=*/nullptr)),
+      StatusIs(_, HasSubstr("Expected base and valueToStore rank to match when "
+                            "strides are specified: 2 vs 1.")));
+  ASSERT_OK(VerifyOp(Create<VectorStoreOp>(
+      /*valueToStore=*/vec_1d,
+      /*base=*/memref_2d,
+      /*indices=*/ValueRange{c0, c0},
+      /*strides=*/builder().getDenseI32ArrayAttr({}),
+      /*mask=*/nullptr)));
 }
 
 TEST_F(TpuOpsVerificationTest, VectorLoadBaseAndResultTypesDoNotMatch) {
