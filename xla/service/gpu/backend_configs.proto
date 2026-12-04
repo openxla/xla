@@ -540,8 +540,9 @@ message GpuBackendConfig {
   // Specifies the device type for the instruction.
   DeviceType device_type = 14;
 
-  // Set on kRaggedDot only: which backend owns the ragged-dot.
-  RaggedDotBackend ragged_dot_backend = 19;
+  // Set on kRaggedDot only: which backend owns the ragged-dot.  Explicit
+  // presence so unannotated instructions keep printing as before.
+  optional RaggedDotBackend ragged_dot_backend = 19;
 
   reserved 2;  // was wait_on_operation_queues
 }
