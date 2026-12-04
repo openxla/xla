@@ -220,7 +220,7 @@ cc_library(
     ],
     deps = [
         ":pjrt_client_registry",
-        "//xla/pjrt/plugin/xla_gpu:xla_gpu_allocator_config",
+        "//xla/pjrt/gpu:allocator_config",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_pjrt_client",
     ],
@@ -1824,6 +1824,7 @@ xla_test(
         "//xla:comparison_util",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:test",
+        "//xla/service:hlo_runner_interface",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -2677,12 +2678,15 @@ xla_test(
         "//xla:util",
         "//xla:xla_data_proto_cc",
         "//xla/hlo/builder:xla_builder",
+        "//xla/hlo/ir:hlo",
         "//xla/service:hlo_runner_interface",
         "//xla/tests:xla_test_backend_predicates",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
         "@tsl//tsl/platform:ml_dtypes",
     ],
 )
@@ -3937,6 +3941,30 @@ xla_test(
         "//xla:reference_util",
         "//xla/hlo/transforms/expanders:triangular_solve_expander",
         "//xla/tsl/platform:test",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+xla_test(
+    name = "scatter_spmd_test",
+    srcs = ["scatter_spmd_test.cc"],
+    args = ["--xla_force_host_platform_device_count=4"],
+    backends = ["cpu"],
+    deps = [
+        ":hlo_test_base",
+        ":literal_test_util",
+        ":xla_internal_test_main",
+        "//xla:error_spec",
+        "//xla:literal",
+        "//xla:literal_util",
+        "//xla/hlo/ir:hlo",
+        "//xla/service:device_assignment",
+        "//xla/service:hlo_module_config",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",
     ],
 )

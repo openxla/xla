@@ -244,14 +244,22 @@ xla_test(
     srcs = ["cpu_spmd_compile_test.cc"],
     backends = ["cpu"],
     deps = [
+        "//xla:array3d",
         "//xla:debug_options_flags",
+        "//xla:error_spec",
+        "//xla:literal",
+        "//xla:literal_util",
+        "//xla/hlo/ir:hlo",
         "//xla/service:hlo_module_config",
+        "//xla/service:hlo_runner_interface",
         "//xla/service/cpu:cpu_compiler",
         "//xla/service/cpu:test_header_helper",
         "//xla/tests:hlo_pjrt_test_base",
+        "//xla/tests:literal_test_util",
         "//xla/tests:xla_internal_test_main",
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
     ],
 )
 
@@ -303,7 +311,9 @@ xla_test(
         "//xla/backends/cpu/runtime:thunk",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/service:compiler",
         "//xla/service:executable",
+        "//xla/service:hlo_module_config",
         "//xla/service/cpu:cpu_compiler",
         "//xla/service/cpu:cpu_executable",
         "//xla/tests:hlo_interpreter_reference_mixin",
@@ -312,6 +322,7 @@ xla_test(
         "//xla/tests:xla_internal_test_main",
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/base",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",
@@ -425,6 +436,12 @@ xla_test(
     name = "cpu_copy_test",
     srcs = ["cpu_copy_test.cc"],
     backends = ["cpu"],
+    tags = [
+        # TODO: Re-enable once https://github.com/openxla/xla/issues/52675
+        # (hang during static initialization with the hermetic toolchain) is
+        # fixed.
+        "no_oss",
+    ],
     deps = [
         "//xla:literal",
         "//xla/tests:hlo_test_base",

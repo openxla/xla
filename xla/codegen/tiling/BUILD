@@ -38,6 +38,7 @@ xla_cc_test(
     deps = [
         ":constraint_expression",
         "//xla/hlo/analysis:indexing_test_utils",
+        "//xla/hlo/analysis:interval",
         "//xla/hlo/analysis:symbolic_map",
         "//xla/tests:xla_internal_test_main",
         "@com_google_absl//absl/types:span",
@@ -253,6 +254,7 @@ xla_cc_test(
     name = "tiling_space_test",
     srcs = ["tiling_space_test.cc"],
     deps = [
+        ":constraint_expression",
         ":tile",
         "//xla:xla_proto_cc",
         "//xla/hlo/analysis:indexing_test_utils",
@@ -266,6 +268,7 @@ xla_cc_test(
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Support",
@@ -320,6 +323,7 @@ xla_cc_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",

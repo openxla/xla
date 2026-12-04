@@ -53,6 +53,7 @@ cc_library(
     deps = [
         "//xla:array",
         "//xla:comparison_util",
+        "//xla:frontend_attributes",
         "//xla:literal",
         "//xla:literal_util",
         "//xla:protobuf_util",
@@ -263,10 +264,12 @@ cc_library(
     hdrs = ["schedule_aware_collective_ops_cse.h"],
     deps = [
         "//xla:shape_util",
+        "//xla:side_effect_util",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/pass:hlo_pass",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:statusor",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log",
@@ -431,6 +434,7 @@ xla_cc_test(
         ":sharding_format_picker",
         ":spmd_partitioner",
         "//xla:literal_util",
+        "//xla:side_effect_util",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
         "//xla/hlo/ir:hlo",

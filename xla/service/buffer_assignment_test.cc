@@ -777,13 +777,14 @@ TEST_F(BufferAssignmentTest, OOMFallbackToDefault) {
   schedule.set_sequence(module->entry_computation(), {param, a, b, c, d, root});
   CHECK_OK(module->set_schedule(schedule));
 
-  // Options enforcing FAST_MERGE_WITH_FALLBACK.
+  // Options enabling the fallback, starting with FAST_MERGE.
   BufferAssigner::Options opts;
   opts.assignment_algorithm_for_computations_without_ordering =
       buffer_assignment::
           AssignmentAlgorithmForComputationsWithoutOrderingProto::FAST_MERGE;
-  opts.buffer_assignment_algorithm = buffer_assignment::
-      BufferAssignmentAlgorithmProto::FAST_MERGE_WITH_FALLBACK;
+  opts.buffer_assignment_algorithm =
+      buffer_assignment::BufferAssignmentAlgorithmProto::FAST_MERGE;
+  opts.enable_fallback = true;
   opts.fallback_algorithm =
       buffer_assignment::BufferAssignmentAlgorithmProto::DEFAULT;
 
@@ -890,8 +891,9 @@ TEST_F(BufferAssignmentTest, OOMFallbackIgnoresThreadLocalAllocations) {
     opts.assignment_algorithm_for_computations_without_ordering =
         buffer_assignment::
             AssignmentAlgorithmForComputationsWithoutOrderingProto::FAST_MERGE;
-    opts.buffer_assignment_algorithm = buffer_assignment::
-        BufferAssignmentAlgorithmProto::FAST_MERGE_WITH_FALLBACK;
+    opts.buffer_assignment_algorithm =
+        buffer_assignment::BufferAssignmentAlgorithmProto::FAST_MERGE;
+    opts.enable_fallback = true;
     opts.fallback_algorithm =
         buffer_assignment::BufferAssignmentAlgorithmProto::DEFAULT;
     opts.color_memory_limit = [limit](LogicalBuffer::Color) {
@@ -983,8 +985,9 @@ TEST_F(BufferAssignmentTest, OOMFallbackOnlyForExceededColor) {
   opts.assignment_algorithm_for_computations_without_ordering =
       buffer_assignment::
           AssignmentAlgorithmForComputationsWithoutOrderingProto::FAST_MERGE;
-  opts.buffer_assignment_algorithm = buffer_assignment::
-      BufferAssignmentAlgorithmProto::FAST_MERGE_WITH_FALLBACK;
+  opts.buffer_assignment_algorithm =
+      buffer_assignment::BufferAssignmentAlgorithmProto::FAST_MERGE;
+  opts.enable_fallback = true;
   opts.fallback_algorithm =
       buffer_assignment::BufferAssignmentAlgorithmProto::DEFAULT;
 
@@ -5511,6 +5514,93 @@ ENTRY Main {
             GetAllocation(*buffers, param0, {1, 1}));
 }
 
+class IsolateTempsFromNonDonatedOutputsOrderTest
+    : public BufferAssignmentTest,
+      public ::testing::WithParamInterface<bool> {};
+
+TEST_P(IsolateTempsFromNonDonatedOutputsOrderTest, PreventsTempSharing) {
+  constexpr absl::string_view kHlo = R"(
+HloModule IsolateTempsFromNonDonatedOutputs, is_scheduled=true
+
+ENTRY main {
+  p0 = f32[16] parameter(0)
+  temp = f32[16] negate(p0)
+  ROOT out = f32[16] exponential(temp)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* temp = FindInstruction(m.get(), "temp");
+  const HloInstruction* out = FindInstruction(m.get(), "out");
+  const bool temp_first = GetParam();
+
+  auto assign = [&](bool isolate_temps_from_non_donated_outputs) {
+    BufferAssigner::Options opts;
+    opts.isolate_temps_from_non_donated_outputs =
+        isolate_temps_from_non_donated_outputs;
+    opts.buffer_order = temp_first ? BufferAssigner::BufferOrder::kTopological
+                                   : BufferAssigner::BufferOrder::kBiggestFirst;
+    std::unique_ptr<HloOrdering> ordering =
+        temp_first
+            ? std::unique_ptr<HloOrdering>(
+                  std::make_unique<DependencyHloOrdering>(m.get()))
+            : std::unique_ptr<HloOrdering>(
+                  std::make_unique<SequentialHloOrdering>(m->schedule()));
+    return BufferAssigner::Run(
+        m.get(), std::move(ordering), &BufferSizeBytes, &alias_info_,
+        [](LogicalBuffer::Color) { return 1; }, std::move(opts));
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      auto shared, assign(/*isolate_temps_from_non_donated_outputs=*/false));
+  EXPECT_EQ(GetAllocation(*shared, temp, {}), GetAllocation(*shared, out, {}));
+
+  ASSERT_OK_AND_ASSIGN(auto isolated,
+                       assign(/*isolate_temps_from_non_donated_outputs=*/true));
+  const BufferAllocation& temp_alloc = GetAllocation(*isolated, temp, {});
+  const BufferAllocation& out_alloc = GetAllocation(*isolated, out, {});
+  EXPECT_FALSE(temp_alloc.maybe_live_out());
+  EXPECT_TRUE(out_alloc.maybe_live_out());
+  EXPECT_NE(temp_alloc, out_alloc);
+}
+
+INSTANTIATE_TEST_SUITE_P(BufferAssignmentTest,
+                         IsolateTempsFromNonDonatedOutputsOrderTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "TempFirst" : "LiveOutFirst";
+                         });
+
+TEST_F(BufferAssignmentTest,
+       IsolateTempsFromNonDonatedOutputsPreservesParameterOutputAlias) {
+  constexpr absl::string_view kAliasedHlo = R"(
+HloModule AliasedLiveOut, is_scheduled=true,
+  input_output_alias={ {}: (0, {}) }
+
+ENTRY main {
+  p0 = f32[16] parameter(0)
+  temp = f32[16] negate(p0)
+  ROOT out = f32[16] exponential(temp)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kAliasedHlo));
+  BufferAssigner::Options opts;
+  opts.isolate_temps_from_non_donated_outputs = true;
+  ASSERT_OK_AND_ASSIGN(
+      auto buffers,
+      BufferAssigner::Run(
+          m.get(), std::make_unique<SequentialHloOrdering>(m->schedule()),
+          &BufferSizeBytes, &alias_info_,
+          [](LogicalBuffer::Color) { return 1; }, std::move(opts)));
+
+  const BufferAllocation& out_alloc =
+      GetAllocation(*buffers, FindInstruction(m.get(), "out"), {});
+  EXPECT_TRUE(out_alloc.is_parameter_aliased_with_output());
+  EXPECT_EQ(GetAllocation(*buffers, FindInstruction(m.get(), "p0"), {}),
+            out_alloc);
+  EXPECT_EQ(GetAllocation(*buffers, FindInstruction(m.get(), "temp"), {}),
+            out_alloc);
+}
+
 TEST_F(BufferAssignmentTest, AsyncCall) {
   const char* hlo_text = R"(
 HloModule AsyncCall, is_scheduled=true
@@ -7452,8 +7542,9 @@ TEST_F(BufferAssignmentTest, FastMergeFallbackWithZeroMemoryLimit) {
 
   BufferAssigner::Options opts;
   opts.allocate_buffers_for_constants = true;
-  opts.buffer_assignment_algorithm = buffer_assignment::
-      BufferAssignmentAlgorithmProto::FAST_MERGE_WITH_FALLBACK;
+  opts.buffer_assignment_algorithm =
+      buffer_assignment::BufferAssignmentAlgorithmProto::FAST_MERGE;
+  opts.enable_fallback = true;
   opts.fallback_algorithm =
       buffer_assignment::BufferAssignmentAlgorithmProto::FAST_SPLIT;
   opts.color_memory_limit = [](LogicalBuffer::Color) -> int64_t { return 0; };
@@ -7478,8 +7569,9 @@ TEST_F(BufferAssignmentTest, FastMergeFallbackWithLowMemoryLimit) {
 
   BufferAssigner::Options opts;
   opts.allocate_buffers_for_constants = true;
-  opts.buffer_assignment_algorithm = buffer_assignment::
-      BufferAssignmentAlgorithmProto::FAST_MERGE_WITH_FALLBACK;
+  opts.buffer_assignment_algorithm =
+      buffer_assignment::BufferAssignmentAlgorithmProto::FAST_MERGE;
+  opts.enable_fallback = true;
   opts.fallback_algorithm =
       buffer_assignment::BufferAssignmentAlgorithmProto::FAST_SPLIT;
   // 100 bytes memory limit is less than 1.5GiB safety margin, so adjusted

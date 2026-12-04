@@ -1025,15 +1025,16 @@ xla_test(
 xla_test(
     name = "gpu_cub_sort_deviceless_test",
     # This test may break when the CUB deviceless data is out of date, and we don't want to break
-    # XLA when that happens. So we mark it as enormous so that the XLA TAP skips it, but the
+    # XLA when that happens. So we tag it ondemand so that the XLA TAP skips it, but the
     # xla_gpu_deviceless_cub TAP project still runs it.
-    size = "enormous",
+    size = "medium",
     srcs = ["gpu_cub_sort_test.cc"],
     backends = GPU_DEFAULT_BACKENDS,
     local_defines = ["XLA_CUB_TEST_DEVICELESS_ONLY"],
     shard_count = 15,
     tags = [
         "nodebug",
+        "ondemand",
     ],
     deps = [
         ":hlo_pjrt_gpu_test_base",
@@ -1237,7 +1238,7 @@ cc_library(
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_compiler",
-        "//xla/pjrt/plugin/xla_gpu:xla_gpu_allocator_config",
+        "//xla/pjrt/gpu:allocator_config",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_pjrt_client",
         "//xla/service:device_assignment",
@@ -1823,7 +1824,7 @@ cc_library(
         "//xla/pjrt/distributed",
         "//xla/pjrt/distributed:client",
         "//xla/pjrt/distributed:key_value_store_interface",
-        "//xla/pjrt/plugin/xla_gpu:xla_gpu_allocator_config",
+        "//xla/pjrt/gpu:allocator_config",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_pjrt_client",
         "@com_google_absl//absl/base:no_destructor",
@@ -2119,6 +2120,93 @@ xla_test(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+xla_test(
+    name = "gpu_offloading_test",
+    srcs = ["gpu_offloading_test.cc"],
+    backends = GPU_DEFAULT_BACKENDS,
+    deps = [
+        ":hlo_pjrt_gpu_test_base",
+        "//xla:autotune_results_proto_cc",
+        "//xla:error_spec",
+        "//xla:shape_util",
+        "//xla:util",
+        "//xla/backends/gpu/hlo/transforms:stream_attribute_annotator",
+        "//xla/hlo/analysis:alias_info",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/transforms/simplifiers:hlo_memory_scheduler",
+        "//xla/hlo/transforms/simplifiers:hlo_rematerialization",
+        "//xla/hlo/utils:hlo_matchers",
+        "//xla/service:buffer_value",
+        "//xla/service:hlo_cost_analysis",
+        "//xla/service:platform_util",
+        "//xla/service/gpu:backend_configs_cc",
+        "//xla/stream_executor:platform",
+        "//xla/stream_executor:platform_manager",
+        "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
+        "//xla/tests:xla_internal_test_main",
+        "//xla/tsl/lib/core:status_test_util",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest",
+        "@tsl//tsl/platform:statusor",
+    ],
+)
+
+xla_test(
+    name = "determinism_test",
+    srcs = ["determinism_test.cc"],
+    backends = GPU_DEFAULT_BACKENDS,
+    deps = [
+        ":hlo_pjrt_gpu_test_base",
+        "//xla:literal",
+        "//xla:xla_proto_cc",
+        "//xla/backends/core/autotuner:backends_proto_cc",
+        "//xla/backends/gpu/core/autotuner:autotuner_cache",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:filecheck",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor:mock_stream_executor",
+        "//xla/stream_executor:platform",
+        "//xla/stream_executor:platform_manager",
+        "//xla/stream_executor:stream_executor_h",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "//xla/tests:literal_test_util",
+        "//xla/tests:test_utils",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+xla_test(
+    name = "dot_algorithm_support_test",
+    srcs = ["dot_algorithm_support_test.cc"],
+    backends = [
+        "v100",
+        "a100",
+        "h100",
+        "b200",
+        AMD_GPU_ANY_BACKEND,
+    ],
+    tags = ["no_mac"],
+    deps = [
+        ":hlo_pjrt_gpu_test_base",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla:xla_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "//xla/tests:xla_internal_test_main",  # fixdeps: keep
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
         "@com_google_googletest//:gtest",
     ],
 )

@@ -337,6 +337,19 @@ bool IsInternalAotAllowlistedCustomCall(absl::string_view target_name) {
   return absl::c_linear_search(kInternalAotAllowlist, target_name);
 }
 
+// Returns the command buffer scheduling mode that is in effect for the given
+// options. The scheduling mode only has a meaning for command buffers, so it
+// must not influence compilation (e.g. the HloOrdering used by buffer
+// assignment) when no command buffer command type is enabled. In that case
+// fall back to the default sequential (LHS) behavior.
+DebugOptions::CommandBufferSchedulingMode
+GetEffectiveCommandBufferSchedulingMode(const DebugOptions& options) {
+  if (options.xla_gpu_enable_command_buffer().empty()) {
+    return DebugOptions::LHS;
+  }
+  return options.xla_gpu_command_buffer_scheduling_mode();
+}
+
 }  // namespace
 
 //===----------------------------------------------------------------------===//
@@ -3046,11 +3059,10 @@ Future<ThunkSequence> ThunkEmitter::EmitHloComputation(
     const HloComputation* computation) {
   const HloSchedule& schedule = computation->parent()->schedule();
   const HloModule* hlo_module = schedule.module();
-  if (hlo_module->config()
-          .debug_options()
-          .xla_gpu_command_buffer_scheduling_mode() ==
+  if (GetEffectiveCommandBufferSchedulingMode(
+          hlo_module->config().debug_options()) ==
       DebugOptions::CONCURRENT_REGIONS) {
-    if (concurrent_regions_ordering_.count(hlo_module) == 0) {
+    if (!concurrent_regions_ordering_.contains(hlo_module)) {
       concurrent_regions_ordering_[hlo_module] =
           std::make_unique<ConcurrentRegionsHloOrdering>(schedule);
     }
@@ -3078,7 +3090,7 @@ Future<ThunkSequence> ThunkEmitter::EmitHloComputation(
             instr_to_thunk[instr] = thunks.back().get();
           }
           // Set the concurrent region id for the thunks, if it exists.
-          if (concurrent_regions_ordering.count(hlo_module)) {
+          if (concurrent_regions_ordering.contains(hlo_module)) {
             auto concurrent_region_id =
                 concurrent_regions_ordering.at(hlo_module)
                     ->GetConcurrentRegionId(instr);
@@ -3212,7 +3224,7 @@ absl::StatusOr<std::unique_ptr<BufferAssignment>> RunBufferAssignment(
   opts.temp_buffer_color = color;
 
   std::unique_ptr<HloOrdering> hlo_ordering;
-  switch (options.xla_gpu_command_buffer_scheduling_mode()) {
+  switch (GetEffectiveCommandBufferSchedulingMode(options)) {
     case DebugOptions::CONCURRENT:
       hlo_ordering = std::make_unique<DependencyHloOrdering>(module);
       break;
@@ -3259,6 +3271,22 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
       results.buffer_assignment,
       RunBufferAssignment(hlo_module, gpu_topology, alias_info,
                           std::move(buffer_size_bytes_function)));
+
+  std::optional<BufferAllocation::Slice> rng_state_slice;
+  if (absl::c_any_of(
+          hlo_module->computations(), [](const HloComputation* computation) {
+            return absl::c_any_of(
+                computation->instructions(), [](const HloInstruction* instr) {
+                  return instr->opcode() == HloOpcode::kRngGetAndUpdateState;
+                });
+          })) {
+    ABSL_ASSIGN_OR_RETURN(BufferAllocation * rng_state_allocation,
+                          results.buffer_assignment->AddPersistentAllocation(
+                              kRngStateSizeBytes, RngStateInitialBytes()));
+    rng_state_slice = BufferAllocation::Slice(
+        rng_state_allocation, /*offset=*/0, rng_state_allocation->size(), U64);
+  }
+
   ABSL_ASSIGN_OR_RETURN(results.output_info,
                         GetOutputInfo(*hlo_module, *results.buffer_assignment));
 
@@ -3278,7 +3306,7 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
       results.execution_stream_assignment.get(), platform_id->ToName(),
       gpu_topology, borrowed_context->get(), llvm::Triple(target_triple),
       data_layout, compiler, std::move(cpu_target_machine_options),
-      mlir_context_pool);
+      mlir_context_pool, rng_state_slice);
   ThunkEmitter thunk_emitter(&thunk_emitter_context, &llvm_options_lock);
 
   const DebugOptions& options = hlo_module->config().debug_options();

@@ -14,6 +14,10 @@
 # ==============================================================================
 
 load(
+    "//xla:xla.default.bzl",
+    "xla_cc_test",
+)
+load(
     "//xla/tests:build_defs.bzl",
     "GPU_BACKENDS",
     "GPU_DEFAULT_BACKENDS",
@@ -55,9 +59,38 @@ cc_library(
     ],
 )
 
+xla_cc_test(
+    name = "pjrt_c_api_cross_host_transfers_extension_test",
+    srcs = ["pjrt_c_api_cross_host_transfers_extension_test.cc"],
+    deps = [
+        ":pjrt_c_api_cross_host_transfer_extension",
+        "//xla:future",
+        "//xla:literal_util",
+        "//xla/pjrt:pjrt_client",
+        "//xla/pjrt/c:pjrt_c_api_hdrs",
+        "//xla/pjrt/c:pjrt_c_api_wrapper_impl",
+        "//xla/pjrt/plugin/xla_cpu:cpu_client_options",
+        "//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 xla_test(
     name = "pjrt_c_api_cross_host_transfers_extension_gpu_test",
     srcs = ["pjrt_c_api_cross_host_transfers_extension_gpu_test.cc"],
+    backend_env = {
+        gpu: {
+            # Due to b/590583645.
+            "XLA_FLAGS": "--xla_gpu_memory_fraction_policy=0.1",
+        }
+        for gpu in [
+            "gb300",
+            "vr_nvl72",
+        ]
+    },
     backend_tags = {gpu: [
         "multi_gpu",
         "no_oss",

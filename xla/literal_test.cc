@@ -2050,6 +2050,24 @@ TEST_F(LiteralUtilTest, ConvertIfTypesMatch) {
   EXPECT_EQ(c128.Convert(S32).status().code(), tsl::error::UNIMPLEMENTED);
 }
 
+TEST_F(LiteralUtilTest, ConvertFromNonStandardPred) {
+  Literal raw_u8 = LiteralUtil::CreateR1<uint8_t>({0, 1, 2, 255});
+  ASSERT_OK_AND_ASSIGN(Literal pred,
+                       raw_u8.BitcastConvert(ShapeUtil::MakeShape(PRED, {4})));
+
+  ASSERT_OK_AND_ASSIGN(Literal to_u8, pred.Convert(U8));
+  EXPECT_EQ(to_u8, LiteralUtil::CreateR1<uint8_t>({0, 1, 1, 1}));
+
+  ASSERT_OK_AND_ASSIGN(Literal to_s8, pred.Convert(S8));
+  EXPECT_EQ(to_s8, LiteralUtil::CreateR1<int8_t>({0, 1, 1, 1}));
+
+  ASSERT_OK_AND_ASSIGN(Literal to_s32, pred.Convert(S32));
+  EXPECT_EQ(to_s32, LiteralUtil::CreateR1<int32_t>({0, 1, 1, 1}));
+
+  ASSERT_OK_AND_ASSIGN(Literal to_f32, pred.Convert(F32));
+  EXPECT_EQ(to_f32, LiteralUtil::CreateR1<float>({0.0f, 1.0f, 1.0f, 1.0f}));
+}
+
 TEST_F(LiteralUtilTest, ConvertFromF4E2M1FN) {
   // Raw F4 inputs.
   Literal f4 = LiteralUtil::CreateR1<tsl::float4_e2m1fn>({
@@ -2694,6 +2712,12 @@ TEST_F(LiteralUtilTest, ProtoRoundTrip) {
   using e2m1 = tsl::float4_e2m1fn;
   auto vector_f4e2m1fn =
       LiteralUtil::CreateR1<e2m1>({e2m1{1.0}, e2m1{2.0}, e2m1{-3.0}});
+  using e3m2 = tsl::float6_e3m2fn;
+  auto vector_f6e3m2fn =
+      LiteralUtil::CreateR1<e3m2>({e3m2{1.25}, e3m2{2.0}, e3m2{-3.0}});
+  using e2m3 = tsl::float6_e2m3fn;
+  auto vector_f6e2m3fn =
+      LiteralUtil::CreateR1<e2m3>({e2m3{1.125}, e2m3{2.0}, e2m3{-3.0}});
   using e5 = tsl::float8_e5m2;
   auto vector_f8e5m2 =
       LiteralUtil::CreateR1<e5>({e5{10.0}, e5{20.0}, e5{-32.0}});
@@ -2741,6 +2765,8 @@ TEST_F(LiteralUtilTest, ProtoRoundTrip) {
   EXPECT_EQ(vector_c128, to_from_proto(vector_c128));
   EXPECT_EQ(vector_bfloat16, to_from_proto(vector_bfloat16));
   EXPECT_EQ(vector_f4e2m1fn, to_from_proto(vector_f4e2m1fn));
+  EXPECT_EQ(vector_f6e3m2fn, to_from_proto(vector_f6e3m2fn));
+  EXPECT_EQ(vector_f6e2m3fn, to_from_proto(vector_f6e2m3fn));
   EXPECT_EQ(vector_f8e3m4, to_from_proto(vector_f8e3m4));
   EXPECT_EQ(vector_f8e4m3, to_from_proto(vector_f8e4m3));
   EXPECT_EQ(vector_f8e4m3b11, to_from_proto(vector_f8e4m3b11));

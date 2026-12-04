@@ -2218,6 +2218,110 @@ TEST_F(AlgebraicSimplifierTest,
               GmockMatch(m::ReduceWindow()));
 }
 
+TEST_F(AlgebraicSimplifierTest,
+       ReduceWindowCumSumBroadcastOfConstantLargeReductionDimUsesS64Iota) {
+  constexpr absl::string_view kModuleTemplate = R"(
+    HloModule m
+    add_fn {
+      p0 = %s[] parameter(0)
+      p1 = %s[] parameter(1)
+      ROOT a = %s[] add(p0, p1)
+    }
+
+    ENTRY test {
+      c = %s[] constant(%s)
+      b = %s[2147483648] broadcast(c), dimensions={}
+      c_zero = %s[] constant(%s)
+      ROOT rw = %s[2147483648] reduce-window(b, c_zero),
+        window={size=2147483648 pad=2147483647_0}, to_apply=add_fn
+    }
+  )";
+
+  struct TestCase {
+    absl::string_view type;
+    absl::string_view value;
+    absl::string_view zero;
+  };
+  const TestCase kCases[] = {
+      {"f32", "1.0", "0.0"}, {"f64", "1.0", "0.0"}, {"bf16", "1.0", "0.0"},
+      {"u32", "1", "0"},     {"u64", "1", "0"},     {"s32", "1", "0"},
+  };
+
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.type);
+    std::string hlo =
+        absl::StrFormat(kModuleTemplate, tc.type, tc.type, tc.type, tc.type,
+                        tc.value, tc.type, tc.type, tc.zero, tc.type);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> m,
+                         ParseAndReturnVerifiedModule(hlo));
+    ASSERT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+                absl_testing::IsOkAndHolds(true));
+    EXPECT_THAT(
+        m->entry_computation()->root_instruction(),
+        GmockMatch(m::Multiply(
+            m::Broadcast(m::Constant()),
+            m::Convert(
+                m::Add(m::Iota().WithShape(m::Shape().WithElementType(S64)),
+                       m::Broadcast(m::ConstantScalar(1)))
+                    .WithShape(m::Shape().WithElementType(S64))))));
+  }
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       ReduceWindowCumSumBroadcastOfConstantMaxS32ReductionDimStaysS32Iota) {
+  // Keep S32 iota when the reduction dimension fits in S32, including at
+  // INT32_MAX and when a non-reduction dimension exceeds INT32_MAX.
+  constexpr absl::string_view kModules[] = {
+      R"(
+        HloModule m
+        add_f32 {
+          p0 = f32[] parameter(0)
+          p1 = f32[] parameter(1)
+          ROOT a = f32[] add(p0, p1)
+        }
+
+        ENTRY test {
+          c = f32[] constant(1.0)
+          b = f32[2147483647] broadcast(c), dimensions={}
+          c_zero = f32[] constant(0.0)
+          ROOT rw = f32[2147483647] reduce-window(b, c_zero),
+            window={size=2147483647 pad=2147483646_0}, to_apply=add_f32
+        }
+      )",
+      R"(
+        HloModule m
+        add_f32 {
+          p0 = f32[] parameter(0)
+          p1 = f32[] parameter(1)
+          ROOT a = f32[] add(p0, p1)
+        }
+
+        ENTRY test {
+          c = f32[] constant(1.0)
+          b = f32[2147483648,10] broadcast(c), dimensions={}
+          c_zero = f32[] constant(0.0)
+          ROOT rw = f32[2147483648,10] reduce-window(b, c_zero),
+            window={size=1x10 pad=0_0x9_0}, to_apply=add_f32
+        }
+      )",
+  };
+
+  for (absl::string_view hlo : kModules) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> m,
+                         ParseAndReturnVerifiedModule(hlo));
+    ASSERT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+                absl_testing::IsOkAndHolds(true));
+    EXPECT_THAT(
+        m->entry_computation()->root_instruction(),
+        GmockMatch(m::Multiply(
+            m::Broadcast(m::Constant()),
+            m::Convert(
+                m::Add(m::Iota().WithShape(m::Shape().WithElementType(S32)),
+                       m::Broadcast(m::ConstantScalar(1)))
+                    .WithShape(m::Shape().WithElementType(S32))))));
+  }
+}
+
 // Test that Const + A is canonicalized to A + Const.
 TEST_F(AlgebraicSimplifierTest, AddConstOnLHS) {
   auto m = CreateNewVerifiedModule();
@@ -3400,6 +3504,64 @@ TEST_F(AlgebraicSimplifierTest, LnRsqrt) {
   EXPECT_THAT(computation->root_instruction(),
               GmockMatch(m::Multiply(m::Log(m::Parameter(0)),
                                      m::ConstantScalar(-0.5))));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       LnSqrtAndLnRsqrtSkipWhenOperandHasResultAccuracy) {
+  constexpr absl::string_view kModuleStr = R"hlo(
+    HloModule m
+    ENTRY test {
+      x = f32[4] parameter(0)
+      s_hi = f32[4] sqrt(x), result_accuracy={mode=highest}
+      l0 = f32[4] log(s_hi)
+      r_hi = f32[4] rsqrt(x), result_accuracy={mode=highest}
+      l1 = f32[4] log(r_hi)
+      s_tol = f32[4] sqrt(x), result_accuracy={tolerance={atol=0,rtol=0.0001,ulps=1}}
+      l2 = f32[4] log(s_tol)
+      r_tol = f32[4] rsqrt(x), result_accuracy={tolerance={atol=0,rtol=0.0001,ulps=1}}
+      l3 = f32[4] log(r_tol)
+      ROOT out = (f32[4], f32[4], f32[4], f32[4]) tuple(l0, l1, l2, l3)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+  EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       LnSqrtAndLnRsqrtRewritePreservesLogResultAccuracy) {
+  constexpr absl::string_view kModuleStr = R"hlo(
+    HloModule m
+    ENTRY test {
+      a = f32[4] parameter(0)
+      b = f32[4] parameter(1)
+      s = f32[4] sqrt(a), result_accuracy={mode=default}
+      l0 = f32[4] log(s), result_accuracy={mode=highest}, frontend_attributes={log_tag="keep"}, metadata={op_name="ln_sqrt"}
+      r = f32[4] rsqrt(b)
+      l1 = f32[4] log(r), result_accuracy={mode=highest}
+      ROOT out = (f32[4], f32[4]) tuple(l0, l1)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+  ASSERT_THAT(AlgebraicSimplifier(default_options_).Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* new_log0 = nullptr;
+  const HloInstruction* new_log1 = nullptr;
+  EXPECT_THAT(root,
+              GmockMatch(m::Tuple(
+                  m::MultiplyAnyOrder(m::Log(&new_log0, m::Parameter(0)),
+                                      m::Broadcast(m::ConstantScalar(0.5))),
+                  m::MultiplyAnyOrder(m::Log(&new_log1, m::Parameter(1)),
+                                      m::Broadcast(m::ConstantScalar(-0.5))))));
+  ASSERT_NE(new_log0, nullptr);
+  ASSERT_NE(new_log1, nullptr);
+  EXPECT_EQ(new_log0->result_accuracy().mode(), ResultAccuracy::HIGHEST);
+  EXPECT_EQ(new_log1->result_accuracy().mode(), ResultAccuracy::HIGHEST);
+  EXPECT_EQ(new_log0->get_frontend_attribute("log_tag"), "keep");
+  EXPECT_EQ(new_log0->metadata().op_name(), "ln_sqrt");
 }
 
 // Test that ln(exp(A)) is simplified to A
