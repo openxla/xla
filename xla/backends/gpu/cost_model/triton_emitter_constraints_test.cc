@@ -126,6 +126,57 @@ ENTRY entry_computation {
                HasSubstr("padded tile size product that exceeds the maximum")));
 }
 
+TEST_F(VerifyTritonConstraintsTest,
+       DeduplicatedTileSizesStillEnforceMaxElementsConstraint) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+max_computation {
+  param_0 = f32[] parameter(0)
+  param_1 = f32[] parameter(1)
+  ROOT maximum = f32[] maximum(param_0, param_1)
+}
+
+fused_computation {
+  param_0 = f32[8192,50304] parameter(0)
+  abs = f32[8192,50304] abs(param_0)
+  exp = f32[8192,50304] exponential(abs)
+  neg = f32[8192,50304] negate(exp)
+  constant = f32[] constant(-inf)
+  reduce = f32[8192] reduce(neg, constant), dimensions={1},
+      to_apply=max_computation
+  broadcast = f32[8192,50304] broadcast(reduce), dimensions={0}
+  sub = f32[8192,50304] subtract(neg, broadcast)
+  ROOT add = f32[8192,50304] add(sub, abs)
+}
+
+ENTRY entry_computation {
+  param_0 = f32[8192,50304] parameter(0)
+  ROOT fusion = f32[8192,50304] fusion(param_0), kind=kCustom,
+    calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton"}}
+}
+)hlo"));
+
+  // All elementwise ops share the [8, 128] tile; the reduce operand has
+  // [8, 8192] (65536 <= 1048576).
+  EXPECT_OK(CheckTiling(module.get(), {8, 128, 8192}));
+
+  // The shared elementwise tile [256, 8192] exceeds 1048576 elements.
+  EXPECT_THAT(
+      CheckTiling(module.get(), {256, 8192, 128}),
+      StatusIs(_,
+               HasSubstr("padded tile size product that exceeds the maximum")));
+
+  // The shared elementwise tile [1024, 1] is valid, but the distinct reduce
+  // operand tile [1024, 8192] (8388608 elements) still triggers rejection.
+  EXPECT_THAT(
+      CheckTiling(module.get(), {1024, 1, 8192}),
+      StatusIs(_,
+               HasSubstr("padded tile size product that exceeds the maximum")));
+}
+
 TEST_F(VerifyTritonConstraintsTest, DotOperandSizeConstraintIsEnforced) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(R"hlo(
