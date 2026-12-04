@@ -1480,8 +1480,8 @@ absl::StatusOr<std::optional<TiledRunTimeData>> EvaluateCandidate(
   const absl::StatusOr<TiledHloComputation> tiled_computation =
       TiledHloComputation::Tile(fusion_adaptor, std::move(tiling_space));
   if (!tiled_computation.ok()) {
-    // TODO: b/511080616 - GetValidTilings() must return only tilings that can
-    // be tiled and we should treat all errors here as a failure.
+    // TODO: b/511080616 - GetCandidateTilings() must return only tilings that
+    // can be tiled and we should treat all errors here as a failure.
     VLOG(3) << "[" << GetFusionRootName(fusion_adaptor)
             << "] Tiling failed for " << absl::StrJoin(padded_tile_sizes, ",")
             << " with error: " << tiled_computation.status().message();
@@ -1557,7 +1557,7 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
           });
   ABSL_ASSIGN_OR_RETURN(
       auto tilings,
-      base->tiling_space->GetValidTilings(
+      base->tiling_space->GetCandidateTilings(
           [tile_reduction_dims](const TilingSpace::DimensionInfo& dim)
               -> absl::StatusOr<std::vector<int64_t>> {
             if (dim.type == TilingSpace::DimensionSemantics::kSequential) {
