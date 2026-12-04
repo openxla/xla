@@ -1179,7 +1179,7 @@ TEST_F(TilingSpaceTest,
 }
 
 TEST_F(TilingSpaceTest, GetPowerOf2TileSizesInRange) {
-  EXPECT_THAT(GetPowerOf2TileSizesInRange(0), IsOkAndHolds(ElementsAre(0)));
+  EXPECT_THAT(GetPowerOf2TileSizesInRange(0), IsOkAndHolds(ElementsAre(1)));
   EXPECT_THAT(GetPowerOf2TileSizesInRange(1), IsOkAndHolds(ElementsAre(1)));
   EXPECT_THAT(GetPowerOf2TileSizesInRange(4),
               IsOkAndHolds(ElementsAre(1, 2, 4)));
