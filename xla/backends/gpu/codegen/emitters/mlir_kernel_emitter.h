@@ -216,7 +216,8 @@ class MlirKernelFusion final : public KernelFusionInterface {
 // vectorize.
 void AddLoopTransformationPasses(mlir::OpPassManager& pm,
                                  const se::DeviceDescription& device,
-                                 int max_unroll_factor = 0);
+                                 int max_unroll_factor = 0,
+                                 bool enable_rocm_atomic_pairing = true);
 
 // Adds passes that lower transformed loops to LLVM.
 void AddLoweringPasses(mlir::OpPassManager& pm,

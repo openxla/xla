@@ -743,7 +743,8 @@ IndexingMap MlirKernelEmitter::GetDefaultThreadIdIndexingMap(
 
 void AddLoopTransformationPasses(mlir::OpPassManager& pm,
                                  const se::DeviceDescription& device,
-                                 int max_unroll_factor) {
+                                 int max_unroll_factor,
+                                 bool enable_rocm_atomic_pairing) {
   pm.addNestedPass<FuncOp>(createLowerXlaSharedPass());
   emitters::LowerXlaToScfPassOptions lower_xla_to_scf_options;
   lower_xla_to_scf_options.warp_size = device.threads_per_warp();
@@ -768,8 +769,8 @@ void AddLoopTransformationPasses(mlir::OpPassManager& pm,
   // opportunities for LICM. This would not be necessary if LICM also moved
   // instructions over ifs.
   pm.addPass(mlir::createLoopInvariantCodeMotionPass());
-  pm.addNestedPass<FuncOp>(
-      createVectorizeLoadsAndStoresPass(device.gpu_compute_capability()));
+  pm.addNestedPass<FuncOp>(createVectorizeLoadsAndStoresPass(
+      device.gpu_compute_capability(), enable_rocm_atomic_pairing));
   // Unroll inner loops (such as small reduction loops in kLoop fusions) first
   // so that any outer unroll loop becomes the innermost loop, exposing
   // unit-stride accesses for a second vectorization pass before unrolling
@@ -781,8 +782,8 @@ void AddLoopTransformationPasses(mlir::OpPassManager& pm,
       createOptimizeLoopsPass(inner_optimize_loops_options));
   pm.addPass(mlir::createCanonicalizerPass());
   pm.addPass(mlir::createCSEPass());
-  pm.addNestedPass<FuncOp>(
-      createVectorizeLoadsAndStoresPass(device.gpu_compute_capability()));
+  pm.addNestedPass<FuncOp>(createVectorizeLoadsAndStoresPass(
+      device.gpu_compute_capability(), enable_rocm_atomic_pairing));
   OptimizeLoopsPassOptions optimize_loops_options;
   optimize_loops_options.max_unroll_factor_ = max_unroll_factor;
   pm.addNestedPass<FuncOp>(createOptimizeLoopsPass(optimize_loops_options));
@@ -873,7 +874,9 @@ absl::StatusOr<MlirKernelSource> CompileMlirToLlvmDialect(
   pm.enableVerifier(should_verify);
 
   emitters::RegisterOptimizationPasses(pm);
-  AddLoopTransformationPasses(pm, device, unroll_factor);
+  AddLoopTransformationPasses(
+      pm, device, unroll_factor,
+      hlo_module.config().debug_options().xla_gpu_enable_rocm_atomic_pairing());
   if (IsPdlEnabled(hlo_module.config().debug_options(),
                    device.gpu_compute_capability())) {
     pm.addPass(createInsertPDLPass());

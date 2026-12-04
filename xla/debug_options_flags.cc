@@ -623,6 +623,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_experimental_enable_reduction_dimension_tiling(true);
   opts.set_xla_gpu_experimental_multi_phase_fusion(true);
   opts.set_xla_gpu_enable_nontemporal_hints(false);
+  opts.set_xla_gpu_enable_rocm_atomic_pairing(true);
   opts.set_xla_gpu_disable_layout_normalization(false);
   opts.set_xla_gpu_async_copy_min_bytes(-1);
 
@@ -4435,6 +4436,13 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         debug_options->xla_gpu_enable_nontemporal_hints(),
         "Non-temporal cache hints for MLIR kernels on gfx942 (MI300) and "
         "gfx950 (MI350)."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_enable_rocm_atomic_pairing",
+        bool_setter_for(&DebugOptions::set_xla_gpu_enable_rocm_atomic_pairing),
+        debug_options->xla_gpu_enable_rocm_atomic_pairing(),
+        "On ROCm GPUs with packed 16-bit atomics, vectorize f16/bf16 atomic "
+        "adds so that each packed atomic updates two elements instead of "
+        "one."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_disable_layout_normalization",
         bool_setter_for(

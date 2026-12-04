@@ -280,6 +280,10 @@ def VectorizeLoadsAndStoresPass
     Option<"gpu_compute_capability_", "gpu_compute_capability", "std::string",
            /*default=*/"",
            "Serialized stream_executor::GpuComputeCapabilityProto.">,
+    Option<"enable_rocm_atomic_pairing_", "enable_rocm_atomic_pairing", "bool",
+           /*default=*/"true",
+           "On ROCm GPUs with packed 16-bit atomics, vectorize f16/bf16 atomic "
+           "adds into packed atomics that each update two elements.">,
   ];
 }
 
