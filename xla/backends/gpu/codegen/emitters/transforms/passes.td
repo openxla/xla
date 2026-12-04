@@ -220,12 +220,20 @@ def VirtualizeSubKernelPass
          more arguments than `expected_num_tensor_args`.
       2. Appends `%rel_bid_i32 : i32` to the entry function signature.
       3. Replaces `nvvm.read.ptx.sreg.ctaid.{x,y,z}` and `nctaid.{x,y,z}` ops
-         using `%rel_bid_i32` (delinearizing for 2D/3D grids).
+         (`rocdl.workgroup.id.{x,y,z}` when `is_amd_gpu`) using `%rel_bid_i32`
+         (delinearizing for 2D/3D grids).
       4. Replaces `nvvm.read.ptx.sreg.tid.{x,y,z}` and `ntid.{x,y,z}` ops
-         (delinearizing from 1D `tid.x` for 2D/3D thread blocks).
+         (`rocdl.workitem.id.{x,y,z}` when `is_amd_gpu`), delinearizing from
+         1D `tid.x` for 2D/3D thread blocks.
       5. Rewrites 0-operand `nvvm.barrier` ops to partial-CTA
          `nvvm.barrier id = 0 number_of_threads = %sub_threads` when the
-         sub-kernel uses fewer threads than `max_threads`.
+         sub-kernel uses fewer threads than `max_threads`. AMD needs no
+         equivalent: the surplus waves have no work left under the launcher's
+         `tid` guard, so they terminate and the hardware drops them from the
+         workgroup barrier. When `is_amd_gpu`, `__ockl_*` grid and block
+         dimension queries (which ROCDL uses in place of dimension ops) are
+         rejected, since they cannot be virtualized and would report the
+         launcher's dimensions.
       6. Packs private `addrspace(3)` globals into 16-byte-aligned byte offsets
          of external `@global_smem` and records the sub-kernel's total shared
          memory requirement in `"xla.shared_memory_bytes"` on the module.
@@ -234,6 +242,7 @@ def VirtualizeSubKernelPass
   let dependentDialects = [
     "mlir::LLVM::LLVMDialect",
     "mlir::NVVM::NVVMDialect",
+    "mlir::ROCDL::ROCDLDialect",
   ];
 
   let options = [
@@ -258,6 +267,9 @@ def VirtualizeSubKernelPass
            "Outer horizontal kernel thread count per block.">,
     Option<"warp_size_", "warp_size", "int64_t", /*default=*/"32",
            "Hardware warp size.">,
+    Option<"is_amd_gpu_", "is_amd_gpu", "bool", /*default=*/"false",
+           "Whether the sub-kernel is lowered for an AMD GPU (ROCDL) rather "
+           "than an NVIDIA GPU (NVVM).">,
   ];
 }
 
