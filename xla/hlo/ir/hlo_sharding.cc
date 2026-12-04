@@ -483,6 +483,11 @@ absl::StatusOr<HloSharding> HloSharding::TrySubgroupImpl(
     absl::Span<const OpSharding::Type> subgroup_types,
     absl::Span<const OpMetadata> metadata,
     int64_t* iota_materialization_budget) {
+  // Same rank rule as PartialTile: a device ordering needs an axis.
+  if (tile_assignment.num_dimensions() == 0) {
+    return absl::InvalidArgumentError(
+        "Subgroup tile assignment must have at least one dimension");
+  }
   ABSL_RETURN_IF_ERROR(ValidateTiledAssignment(tile_assignment));
   ABSL_RETURN_IF_ERROR(
       ValidateSubgroupTypes(tile_assignment.num_dimensions(), subgroup_types));

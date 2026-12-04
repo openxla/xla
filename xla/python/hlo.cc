@@ -314,7 +314,9 @@ Array<T> NDArrayToArray(nb::ndarray<T, nb::c_contig> ndarray) {
   }
   xla::Array<int64_t> array(shapes);
   array.Each([&](absl::Span<const int64_t> indices, int64_t* val) {
-    int64_t offset = indices.back();
+    // Rank 0 has a single element. Array::Each still invokes this callback,
+    // but the index span is empty, so indices.back() would be out of range.
+    int64_t offset = indices.empty() ? 0 : indices.back();
     int64_t multiplier = 1;
     for (int i = ndarray.ndim() - 1; i > 0; --i) {
       multiplier *= ndarray.shape(i);
@@ -328,7 +330,13 @@ Array<T> NDArrayToArray(nb::ndarray<T, nb::c_contig> ndarray) {
 absl::StatusOr<HloSharding> SubgroupWithTileAssignmentHelper(
     nb::ndarray<int64_t, nb::c_contig> tile_assignment,
     absl::Span<const OpSharding::Type> subgroup_types) {
-  return HloSharding::Subgroup(NDArrayToArray(tile_assignment), subgroup_types);
+  // Device orderings need an axis. A 0-d ndarray is a scalar.
+  if (tile_assignment.ndim() == 0) {
+    return InvalidArgument(
+        "`tile_assignment` must have at least one dimension.");
+  }
+  return HloSharding::TrySubgroup(NDArrayToArray(tile_assignment),
+                                  subgroup_types);
 }
 
 nb::ndarray<> LiteralToNdarray(Literal& obj) {
