@@ -299,6 +299,9 @@ class CommonPjRtClient : public PjRtClient {
 
   absl::Status DmaMap(void* data, size_t buffer_size) override;
 
+  absl::Status DmaMapFd(void* data, size_t buffer_size,
+                        int backing_fd) override;
+
   absl::Status DmaUnmap(void* data) override;
 
   // Allocates a raw buffer of a particular size. Backends may support retrying

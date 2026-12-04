@@ -872,5 +872,60 @@ TEST(PjRtFulfillAliasRawBufferCallbackTest, EmptyCallableProducesNullHandle) {
             nullptr);
 }
 
+TEST(PjRtRawClientDmaMapFdTest, RejectsNegativeFd) {
+  PJRT_RawClient_FunctionTable vtable = {};
+  vtable.struct_size =
+      PJRT_STRUCT_SIZE(PJRT_RawClient_FunctionTable, dma_map_fd);
+  PJRT_RawClient raw_client{&vtable};
+  auto* iface = static_cast<PjRtRawClientInterface*>(&raw_client);
+  EXPECT_THAT(iface->DmaMapFd(nullptr, 4096, -1),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(PjRtRawClientDmaMapFdTest, UsesDmaMapFdWhenPopulatedAndFallsBack) {
+  static int dma_map_calls = 0;
+  static int dma_map_fd_calls = 0;
+  static int last_fd = -1;
+  dma_map_calls = 0;
+  dma_map_fd_calls = 0;
+  last_fd = -1;
+
+  PJRT_RawClient_FunctionTable vtable = {};
+  vtable.struct_size =
+      PJRT_STRUCT_SIZE(PJRT_RawClient_FunctionTable, dma_map_fd);
+  vtable.dma_map = +[](PJRT_RawClient*, void*, size_t) -> PJRT_Error* {
+    ++dma_map_calls;
+    return nullptr;
+  };
+  vtable.dma_map_fd =
+      +[](PJRT_RawClient*, void*, size_t, int backing_fd) -> PJRT_Error* {
+    ++dma_map_fd_calls;
+    last_fd = backing_fd;
+    return nullptr;
+  };
+  PJRT_RawClient raw_client{&vtable};
+  auto* iface = static_cast<PjRtRawClientInterface*>(&raw_client);
+
+  EXPECT_THAT(iface->DmaMapFd(nullptr, 4096, 42), IsOk());
+  EXPECT_EQ(dma_map_fd_calls, 1);
+  EXPECT_EQ(last_fd, 42);
+  EXPECT_EQ(dma_map_calls, 0);
+
+  // Null dma_map_fd falls back to dma_map.
+  vtable.dma_map_fd = nullptr;
+  EXPECT_THAT(iface->DmaMapFd(nullptr, 4096, 42), IsOk());
+  EXPECT_EQ(dma_map_calls, 1);
+
+  // Older vtable struct_size falls back to dma_map without reading dma_map_fd.
+  vtable.dma_map_fd = +[](PJRT_RawClient*, void*, size_t, int) -> PJRT_Error* {
+    ADD_FAILURE() << "Should not invoke dma_map_fd when struct_size is small";
+    return nullptr;
+  };
+  vtable.struct_size =
+      PJRT_STRUCT_SIZE(PJRT_RawClient_FunctionTable, create_raw_buffer_channel);
+  EXPECT_THAT(iface->DmaMapFd(nullptr, 4096, 42), IsOk());
+  EXPECT_EQ(dma_map_calls, 2);
+}
+
 }  // namespace
 }  // namespace xla
