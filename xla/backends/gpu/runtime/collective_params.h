@@ -53,7 +53,7 @@ struct CollectiveParams {
       int64_t p2p_max_nchannels = 0,
       bool collective_use_minimal_resource = false,
       std::optional<bool> nccl_window_symmetric = std::nullopt,
-      bool uses_symmetric_memory = false);
+      bool all_collectives_use_symmetric_memory = false);
 
   GpuCollectives* collectives;
   se::StreamExecutor* executor;

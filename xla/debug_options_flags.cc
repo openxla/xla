@@ -2576,11 +2576,9 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         setter_for_xla_gpu_use_symmetric_memory_for_collectives, "",
         "Collectives that run on NCCL symmetric memory, as "
         "Kind[:max_result_bytes[:operand_type]] or all. Their buffers are "
-        "placed in collective memory, registered as NCCL windows and passed to "
-        "NCCL. With NCCL 2.32.6 or later the windows have the symmetric type, "
-        "which lets NCCL select its symmetric kernels. An explicit value of "
-        "--xla_gpu_experimental_nccl_window_symmetric selects the window type "
-        "for each NCCL version."));
+        "placed in collective memory and registered as NCCL windows. Only with "
+        "the value all and NCCL 2.32.6 or later the windows have the symmetric "
+        "type, which lets NCCL select its symmetric kernels."));
 
     flag_list->push_back(tsl::Flag(
         "xla_gpu_temp_buffer_use_separate_color",

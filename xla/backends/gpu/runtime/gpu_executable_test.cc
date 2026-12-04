@@ -2287,15 +2287,22 @@ TEST_F(GpuExecutableTest,
   DeviceAssignment device_assn(/*replica_count=*/1, /*computation_count=*/1);
   device_assn(0, 0) = 0;
 
-  DebugOptions window_flag, global_flag, deprecated_list, list;
+  DebugOptions window_flag, global_flag, deprecated_list, list, kind_list;
   window_flag.set_xla_gpu_experimental_nccl_window_symmetric(true);
   // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
   global_flag.set_xla_gpu_experimental_enable_nccl_symmetric_buffers(true);
   // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
   deprecated_list.add_xla_enable_nccl_symmetric_buffers_for_collectives()
-      ->set_collective(DebugOptions::ALLGATHER);
+      ->set_collective(DebugOptions::ALLCOLLECTIVES);
   list.add_xla_gpu_use_symmetric_memory_for_collectives()->set_collective(
+      DebugOptions::ALLCOLLECTIVES);
+  kind_list.add_xla_gpu_use_symmetric_memory_for_collectives()->set_collective(
       DebugOptions::ALLGATHER);
+  DebugOptions size_limit_list = list, operand_type_list = list;
+  size_limit_list.mutable_xla_gpu_use_symmetric_memory_for_collectives(0)
+      ->set_max_size_bytes(1024);
+  operand_type_list.mutable_xla_gpu_use_symmetric_memory_for_collectives(0)
+      ->set_op_type(F32);
   DebugOptions list_window_flag_false = list, list_window_flag_true = list;
   list_window_flag_false.set_xla_gpu_experimental_nccl_window_symmetric(false);
   list_window_flag_true.set_xla_gpu_experimental_nccl_window_symmetric(true);
@@ -2316,6 +2323,9 @@ TEST_F(GpuExecutableTest,
                         {list, 23205, 23206, false},
                         {list, 23206, 23206, true},
                         {list, 23300, 23300, true},
+                        {kind_list, 23206, 23206, false},
+                        {size_limit_list, 23206, 23206, false},
+                        {operand_type_list, 23206, 23206, false},
                         {list_window_flag_false, 23206, 23206, false},
                         {list_window_flag_true, 23205, 23205, true}};
   for (const Case& c : cases) {
