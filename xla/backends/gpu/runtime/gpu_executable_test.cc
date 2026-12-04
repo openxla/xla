@@ -2695,6 +2695,54 @@ TEST_F(GpuExecutableTest, RejectsNegativeExecutionTimeoutInDebugOptions) {
   }
 }
 
+TEST_F(GpuExecutableTest,
+       ExplicitLaunchOrderingExcludesCollectiveKernelInFromProto) {
+  const auto proto = ParseTextProtoOrDie<GpuExecutableProto>(R"pb(
+    module_name: "test_module"
+    buffer_assignment {}
+    buffer_allocations_debug_summary: "dummy"
+    gpu_compute_capability: {
+      cuda_compute_capability: { major: 9 minor: 0 feature_extension: NONE }
+    }
+    hlo_module_with_config {
+      config {
+        debug_options { xla_gpu_experimental_explicit_launch_ordering: true }
+      }
+    }
+    thunks {
+      thunk_info { thunk_id: 1 }
+      collective_kernel_thunk {
+        collective_config {}
+        kernel_spec {}
+        launch_dimensions {
+          block_counts { coordinates { x: 1 y: 1 z: 1 } }
+          thread_counts_per_block { coordinates { x: 1 y: 1 z: 1 } }
+        }
+        collective_kernel_enabled: true
+        kernel_name: "k"
+      }
+    }
+  )pb");
+
+  se::DeviceDescription device_desc;
+  device_desc.set_gpu_compute_capability(
+      se::GpuComputeCapability{se::CudaComputeCapability::Hopper()});
+  device_desc.set_driver_version({12, 3, 0});
+  device_desc.set_runtime_version({12, 3, 0});
+
+  DebugOptions load_time_debug_options = GetDebugOptionsFromFlags();
+  load_time_debug_options.set_xla_gpu_graph_min_graph_size(1);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutable> executable,
+      GpuExecutable::FromProto(proto, device_desc, "CUDA",
+                               load_time_debug_options, std::nullopt));
+  for (const std::unique_ptr<Thunk>& thunk :
+       executable->thunk_executor().thunks()) {
+    EXPECT_NE(thunk->kind(), Thunk::kCommandBuffer);
+  }
+}
+
 int64_t BufferSizeBytes(const BufferValue& buffer) {
   return ShapeUtil::ByteSizeOf(buffer.shape(), sizeof(void*));
 }
