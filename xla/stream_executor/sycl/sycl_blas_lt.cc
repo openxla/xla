@@ -196,6 +196,92 @@ bool SyclBlasSupport::DoBlasScal(Stream* stream, uint64_t elem_count,
 
 bool SyclBlasSupport::Init() { return true; }
 
+bool SyclBlasSupport::DoBlasTrsm(Stream* stream, blas::Side side,
+                                 blas::UpperLower uplo, blas::Transpose transa,
+                                 blas::Diagonal diag, uint64_t m, uint64_t n,
+                                 float alpha, const DeviceAddress<float>& a,
+                                 int lda, DeviceAddress<float>* b, int ldb) {
+  return TrsmImpl(stream, side, uplo, transa, diag, m, n, alpha,
+                  static_cast<const float*>(a.opaque()), lda,
+                  static_cast<float*>(b->opaque()), ldb);
+}
+
+bool SyclBlasSupport::DoBlasTrsm(Stream* stream, blas::Side side,
+                                 blas::UpperLower uplo, blas::Transpose transa,
+                                 blas::Diagonal diag, uint64_t m, uint64_t n,
+                                 double alpha, const DeviceAddress<double>& a,
+                                 int lda, DeviceAddress<double>* b, int ldb) {
+  return TrsmImpl(stream, side, uplo, transa, diag, m, n, alpha,
+                  static_cast<const double*>(a.opaque()), lda,
+                  static_cast<double*>(b->opaque()), ldb);
+}
+
+bool SyclBlasSupport::DoBlasTrsm(Stream* stream, blas::Side side,
+                                 blas::UpperLower uplo, blas::Transpose transa,
+                                 blas::Diagonal diag, uint64_t m, uint64_t n,
+                                 std::complex<float> alpha,
+                                 const DeviceAddress<std::complex<float>>& a,
+                                 int lda, DeviceAddress<std::complex<float>>* b,
+                                 int ldb) {
+  return TrsmImpl(stream, side, uplo, transa, diag, m, n, alpha,
+                  static_cast<const std::complex<float>*>(a.opaque()), lda,
+                  static_cast<std::complex<float>*>(b->opaque()), ldb);
+}
+
+bool SyclBlasSupport::DoBlasTrsm(
+    Stream* stream, blas::Side side, blas::UpperLower uplo,
+    blas::Transpose transa, blas::Diagonal diag, uint64_t m, uint64_t n,
+    std::complex<double> alpha, const DeviceAddress<std::complex<double>>& a,
+    int lda, DeviceAddress<std::complex<double>>* b, int ldb) {
+  return TrsmImpl(stream, side, uplo, transa, diag, m, n, alpha,
+                  static_cast<const std::complex<double>*>(a.opaque()), lda,
+                  static_cast<std::complex<double>*>(b->opaque()), ldb);
+}
+
+bool SyclBlasSupport::DoBlasTrsmBatched(
+    Stream* stream, blas::Side side, blas::UpperLower uplo,
+    blas::Transpose transa, blas::Diagonal diag, uint64_t m, uint64_t n,
+    float alpha, const DeviceAddress<float*>& as, int lda,
+    DeviceAddress<float*>* bs, int ldb, int batch_count) {
+  return TrsmBatchImpl(stream, side, uplo, transa, diag, m, n, alpha,
+                       static_cast<const float**>(as.opaque()), lda,
+                       static_cast<float**>(bs->opaque()), ldb, batch_count);
+}
+
+bool SyclBlasSupport::DoBlasTrsmBatched(
+    Stream* stream, blas::Side side, blas::UpperLower uplo,
+    blas::Transpose transa, blas::Diagonal diag, uint64_t m, uint64_t n,
+    double alpha, const DeviceAddress<double*>& as, int lda,
+    DeviceAddress<double*>* bs, int ldb, int batch_count) {
+  return TrsmBatchImpl(stream, side, uplo, transa, diag, m, n, alpha,
+                       static_cast<const double**>(as.opaque()), lda,
+                       static_cast<double**>(bs->opaque()), ldb, batch_count);
+}
+
+bool SyclBlasSupport::DoBlasTrsmBatched(
+    Stream* stream, blas::Side side, blas::UpperLower uplo,
+    blas::Transpose transa, blas::Diagonal diag, uint64_t m, uint64_t n,
+    std::complex<float> alpha, const DeviceAddress<std::complex<float>*>& as,
+    int lda, DeviceAddress<std::complex<float>*>* bs, int ldb,
+    int batch_count) {
+  return TrsmBatchImpl(stream, side, uplo, transa, diag, m, n, alpha,
+                       static_cast<const std::complex<float>**>(as.opaque()),
+                       lda, static_cast<std::complex<float>**>(bs->opaque()),
+                       ldb, batch_count);
+}
+
+bool SyclBlasSupport::DoBlasTrsmBatched(
+    Stream* stream, blas::Side side, blas::UpperLower uplo,
+    blas::Transpose transa, blas::Diagonal diag, uint64_t m, uint64_t n,
+    std::complex<double> alpha, const DeviceAddress<std::complex<double>*>& as,
+    int lda, DeviceAddress<std::complex<double>*>* bs, int ldb,
+    int batch_count) {
+  return TrsmBatchImpl(stream, side, uplo, transa, diag, m, n, alpha,
+                       static_cast<const std::complex<double>**>(as.opaque()),
+                       lda, static_cast<std::complex<double>**>(bs->opaque()),
+                       ldb, batch_count);
+}
+
 static void RegisterSyclBlasSupport() {
   absl::Status status =
       PluginRegistry::Instance()->RegisterFactory<PluginRegistry::BlasFactory>(

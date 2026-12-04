@@ -26,6 +26,21 @@ limitations under the License.
 namespace stream_executor::sycl {
 
 // Helper functions transforming blas arguments into oneMKL arguments.
+inline oneapi::mkl::uplo ToMklUpperLower(blas::UpperLower uplo) {
+  return (uplo == blas::UpperLower::kUpper) ? oneapi::mkl::uplo::upper
+                                            : oneapi::mkl::uplo::lower;
+}
+
+inline oneapi::mkl::diag ToMklDiagonal(blas::Diagonal diag) {
+  return (diag == blas::Diagonal::kUnit) ? oneapi::mkl::diag::unit
+                                         : oneapi::mkl::diag::nonunit;
+}
+
+inline oneapi::mkl::side ToMklSide(blas::Side side) {
+  return (side == blas::Side::kLeft) ? oneapi::mkl::side::left
+                                     : oneapi::mkl::side::right;
+}
+
 inline oneapi::mkl::transpose ToMklTranspose(blas::Transpose trans) {
   if (trans == blas::Transpose::kTranspose)
     return oneapi::mkl::transpose::trans;
@@ -101,5 +116,44 @@ absl::Status ComplexMatmulImpl(const gpu::GemmConfig& config, Stream* stream,
                           });
   return status.status();
 }
+
+template <typename T>
+bool TrsmImpl(Stream* stream, blas::Side side, blas::UpperLower uplo,
+              blas::Transpose trans, blas::Diagonal diag, int64_t m, int64_t n,
+              T alpha, const T* a, int64_t lda, T* b, int64_t ldb) {
+  ::sycl::queue* q =
+      absl::bit_cast<::sycl::queue*>(stream->platform_specific_handle().stream);
+  absl::StatusOr<::sycl::event> status = ExecMklFunc([&] {
+    return oneapi::mkl::blas::trsm(*q, ToMklSide(side), ToMklUpperLower(uplo),
+                                   ToMklTranspose(trans), ToMklDiagonal(diag),
+                                   m, n, alpha, a, lda, b, ldb);
+  });
+  if (status.ok()) return true;
+  LOG(ERROR) << status.status();
+  return false;
+}
+
+template <typename T>
+bool TrsmBatchImpl(Stream* stream, blas::Side side, blas::UpperLower uplo,
+                   blas::Transpose trans, blas::Diagonal diag, int64_t m,
+                   int64_t n, T alpha, const T** a, int64_t lda, T** b,
+                   int64_t ldb, int64_t batch_count) {
+  auto mkl_side = ToMklSide(side);
+  auto mkl_uplo = ToMklUpperLower(uplo);
+  auto mkl_trans = ToMklTranspose(trans);
+  auto mkl_diag = ToMklDiagonal(diag);
+  ::sycl::queue* q =
+      absl::bit_cast<::sycl::queue*>(stream->platform_specific_handle().stream);
+  // Use Trsm_batch Group API with group_count=1 and group_size=batch_size
+  absl::StatusOr<::sycl::event> status = ExecMklFunc([&] {
+    return oneapi::mkl::blas::trsm_batch(*q, &mkl_side, &mkl_uplo, &mkl_trans,
+                                         &mkl_diag, &m, &n, &alpha, a, &lda, b,
+                                         &ldb, 1, &batch_count);
+  });
+  if (status.ok()) return true;
+  LOG(ERROR) << status.status();
+  return true;
+}
+
 }  // namespace stream_executor::sycl
 #endif  // XLA_STREAM_EXECUTOR_SYCL_ONEMKL_BLAS_H_
