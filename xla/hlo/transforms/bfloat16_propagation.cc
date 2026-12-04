@@ -21,6 +21,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/cleanup/cleanup.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -1757,9 +1758,25 @@ absl::StatusOr<bool> BFloat16Propagation::RunImpl(
   // it; drop it so a later read fails instead of returning stale values.
   dataflow_.reset();
 
-  // Apply the changes in changes_to_bf16_.
-  for (auto& change : changes_to_bf16_) {
-    auto inst = change.first;
+  // Apply the changes in changes_to_bf16_ in ascending instruction unique_id
+  // order rather than hash-map iteration order, because inserting converts for
+  // instructions that must keep their precision assigns module-unique names and
+  // instruction IDs in loop order.
+  std::vector<std::pair<HloInstruction*,
+                        const absl::flat_hash_map<Shape*, ShapeIndex>*>>
+      changed_instructions;
+  changed_instructions.reserve(changes_to_bf16_.size());
+  // Sorted immediately below by instruction unique_id().
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (const auto& entry : changes_to_bf16_) {
+    changed_instructions.emplace_back(entry.first, &entry.second);
+  }
+  absl::c_sort(changed_instructions, [](const auto& a, const auto& b) {
+    return a.first->unique_id() < b.first->unique_id();
+  });
+  for (const auto& [inst, changed_subshapes_ptr] : changed_instructions) {
+    const absl::flat_hash_map<Shape*, ShapeIndex>& changed_subshapes =
+        *changed_subshapes_ptr;
     // It is possible that we marked inst to change precision even if it is an
     // unsupported change, when inst is the root of a fusion computation and it
     // has to match the fusion node's output precision. We do a convert instead
@@ -1772,7 +1789,7 @@ absl::StatusOr<bool> BFloat16Propagation::RunImpl(
           inst->parent()->DeepCopyInstructionWithCustomCopier(
               inst, [&](HloInstruction* leaf, const ShapeIndex& leaf_index,
                         HloComputation* comp) {
-                if (!change.second.contains(ShapeUtil::GetMutableSubshape(
+                if (!changed_subshapes.contains(ShapeUtil::GetMutableSubshape(
                         inst->mutable_shape(), leaf_index))) {
                   return leaf;
                 }
@@ -1791,7 +1808,9 @@ absl::StatusOr<bool> BFloat16Propagation::RunImpl(
       }
       continue;
     }
-    for (const auto& entry : change.second) {
+    // Order-independent: mutates distinct subshapes in place.
+    // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+    for (const auto& entry : changed_subshapes) {
       auto subshape = entry.first;
       CHECK_EQ(subshape->element_type(), F32);
       subshape->set_element_type(BF16);
