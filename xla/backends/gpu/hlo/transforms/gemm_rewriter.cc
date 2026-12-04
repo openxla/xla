@@ -3039,7 +3039,7 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     const bool is_rocm = gpu_version_.IsRocm();
     const bool is_mi200 =
         is_rocm && gpu_version_.rocm_compute_capability()->gfx9_mi200();
-    
+
     // core type combinations
     if (absl::c_linear_search(core_type_combinations,
                               std::make_tuple(compute_type, scale_type, a_dtype,
