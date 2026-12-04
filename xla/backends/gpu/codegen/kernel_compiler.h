@@ -39,6 +39,7 @@ limitations under the License.
 #include "xla/future.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/tsl/concurrency/executor.h"
 #include "xla/xla.pb.h"
 
 namespace xla::gpu {
@@ -97,6 +98,11 @@ class KernelCompiler {
     pre_optimization_hook_ = std::move(hook);
   }
   ModuleHook& pre_optimization_hook() { return pre_optimization_hook_; }
+
+  // Returns the executor used for asynchronous compilation, or nullptr to
+  // compile inline on the calling thread. The returned executor is non-owning
+  // and must remain valid for the lifetime of this KernelCompiler.
+  virtual tsl::Executor* executor() const { return nullptr; }
 
  private:
   ModuleHook pre_optimization_hook_;
