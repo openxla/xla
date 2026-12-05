@@ -70,6 +70,8 @@ build:tsan --@rules_ml_toolchain//common:dynamic_sanitizer_runtime
 build:asan --run_under=//build_tools/rocm:sanitizer_wrapper
 build:asan --@rules_ml_toolchain//common:dynamic_sanitizer_runtime
 
+test:coredump --run_under=//build_tools/rocm:coredump_wrapper
+
 build:ci_single_gpu --config=rocm_base
 
 build:ci_multi_gpu --config=rocm_base
