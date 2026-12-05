@@ -6055,16 +6055,13 @@ ENTRY main {
 
   tok = token[] after-all()
   dep = f32[4] add-dependency(p1_gte, tok)
-
   before = (f32[4], f32[4]) custom-call(p0_gte, dep),
     custom_call_target="__xla_internal_call_marker_before",
     custom_call_has_side_effect=true,
     frontend_attributes={xla_call_marked_computation="marked_add"}
-
   before_gte0 = f32[4] get-tuple-element(before), index=0
   before_gte1 = f32[4] get-tuple-element(before), index=1
   marked = f32[4] add(before_gte0, before_gte1)
-
   ROOT after = f32[4] custom-call(marked),
     custom_call_target="__xla_internal_call_marker_after",
     custom_call_has_side_effect=true,
@@ -6339,7 +6336,20 @@ ENTRY main {
   cp_inplace_start = (f32[8,8], f32[8,8], u32[], u32[])
     collective-permute-start(buf_in, buf_out, read_offset, write_offset),
     channel_id=1, source_target_pairs={{0,1}}, slice_sizes={{4,8}}
-  ROOT cp_inplace_done = f32[8,8] collective-permute-done(cp_inplace_start)
+  cp_inplace_done = f32[8,8] collective-permute-done(cp_inplace_start)
+
+  bufs_in = (f32[8,8], f32[8,8]) tuple(buf_in, buf_in)
+  bufs_out = (f32[8,8], f32[8,8]) tuple(buf_out, buf_out)
+  read_offsets = ((s32[], s32[]), (s32[], s32[]))
+    tuple(read_offset, read_offset)
+  write_offsets = ((s32[], s32[]), (s32[], s32[]))
+    tuple(write_offset, write_offset)
+  cp_inplace_tuple_start = ((f32[8,8], f32[8,8]), (f32[8,8], f32[8,8]),
+                            u32[], u32[])
+    collective-permute-start(bufs_in, bufs_out, read_offsets, write_offsets),
+    channel_id=2, source_target_pairs={{0,1}}, slice_sizes={{4,8},{4,8}}
+  ROOT cp_inplace_tuple_done = (f32[8,8], f32[8,8])
+    collective-permute-done(cp_inplace_tuple_start)
 }
 )hlo";
   ASSERT_OK_AND_ASSIGN(
@@ -6388,6 +6398,20 @@ ENTRY main {
   const HloInstruction* cp_inplace_done =
       FindInstruction(module_.get(), "cp_inplace_done");
   EXPECT_THAT(GetForwardedInputOutputPairs(cp_inplace_done),
+              ElementsAre(Pair(HloOperandIndex{0, {1}}, ShapeIndex{})));
+
+  // In-place with tuple buffers: the source tuple is forwarded to {0}, and
+  // each element of the output buffers tuple is a new value.
+  const HloInstruction* cp_inplace_tuple_start =
+      FindInstruction(module_.get(), "cp_inplace_tuple_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_inplace_tuple_start),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{0})));
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(cp_inplace_tuple_start, {1, 0}));
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(cp_inplace_tuple_start, {1, 1}));
+
+  const HloInstruction* cp_inplace_tuple_done =
+      FindInstruction(module_.get(), "cp_inplace_tuple_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_inplace_tuple_done),
               ElementsAre(Pair(HloOperandIndex{0, {1}}, ShapeIndex{})));
 }
 
