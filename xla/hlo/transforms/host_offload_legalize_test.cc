@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <string>
+#include <utility>
 
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -38,28 +39,24 @@ limitations under the License.
 namespace xla {
 namespace {
 
-class Compact2DTileHostOffloadLegalize : public HostOffloadLegalize {
- public:
-  void UpdateLayout(Shape* shape) override {
-    if (!shape->IsArray() || !shape->has_layout() ||
-        shape->dimensions().size() < 2) {
-      return;
-    }
-    Layout* layout = shape->mutable_layout();
-    layout->clear_tiles();
-    const int64_t second_minor_dim =
-        shape->dimensions(layout->minor_to_major(1));
-    int64_t sublane_tile = 8;
-    if (second_minor_dim <= 1) {
-      sublane_tile = 1;
-    } else if (second_minor_dim <= 2) {
-      sublane_tile = 2;
-    } else if (second_minor_dim <= 4) {
-      sublane_tile = 4;
-    }
-    *layout->add_tiles() = Tile{{sublane_tile, 128}};
+void UpdateCompact2DTile(Shape* shape) {
+  if (!shape->IsArray() || !shape->has_layout() ||
+      shape->dimensions().size() < 2) {
+    return;
   }
-};
+  Layout* layout = shape->mutable_layout();
+  layout->clear_tiles();
+  const int64_t second_minor_dim = shape->dimensions(layout->minor_to_major(1));
+  int64_t sublane_tile = 8;
+  if (second_minor_dim <= 1) {
+    sublane_tile = 1;
+  } else if (second_minor_dim <= 2) {
+    sublane_tile = 2;
+  } else if (second_minor_dim <= 4) {
+    sublane_tile = 4;
+  }
+  *layout->add_tiles() = Tile{{sublane_tile, 128}};
+}
 
 class HostOffloadLegalizeTest : public HloHardwareIndependentTestBase {
  protected:
@@ -761,9 +758,10 @@ ENTRY main {
 )";
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
-  ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      RunHostOffloadLegalize(module.get(), Compact2DTileHostOffloadLegalize()));
+  HostOffloadLegalize pass;
+  pass.SetLayoutUpdater(UpdateCompact2DTile);
+  ASSERT_OK_AND_ASSIGN(const bool changed,
+                       RunHostOffloadLegalize(module.get(), std::move(pass)));
   EXPECT_TRUE(changed);
 
   HloInstruction* slice_4 = FindInstruction(module.get(), "slice_4");
@@ -799,9 +797,10 @@ ENTRY main {
 )";
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
-  ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      RunHostOffloadLegalize(module.get(), Compact2DTileHostOffloadLegalize()));
+  HostOffloadLegalize pass;
+  pass.SetLayoutUpdater(UpdateCompact2DTile);
+  ASSERT_OK_AND_ASSIGN(const bool changed,
+                       RunHostOffloadLegalize(module.get(), std::move(pass)));
   EXPECT_TRUE(changed);
 
   HloInstruction* slice_4 = FindInstruction(module.get(), "slice_4");
@@ -841,9 +840,10 @@ ENTRY main {
 )";
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
-  ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      RunHostOffloadLegalize(module.get(), Compact2DTileHostOffloadLegalize()));
+  HostOffloadLegalize pass;
+  pass.SetLayoutUpdater(UpdateCompact2DTile);
+  ASSERT_OK_AND_ASSIGN(const bool changed,
+                       RunHostOffloadLegalize(module.get(), std::move(pass)));
   EXPECT_TRUE(changed);
 
   // Sinking the copy past the DUS gives the DUS the pre-copy {2,1,0} layout, so

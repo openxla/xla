@@ -39,7 +39,11 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pipeline.pb.h"
 #include "xla/hlo/pass/hlo_pipeline_editor.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/layout.h"
 #include "xla/service/compilation_stats.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace {
@@ -51,9 +55,11 @@ using ::testing::HasSubstr;
 using ::testing::Pair;
 using ::testing::SizeIs;
 
-// Names of the passes in the order they ran.
+// Names of the passes in the order they ran, along with shapes updated via
+// HloModulePass::UpdateLayout.
 struct RunLog {
   std::vector<std::string> runs;
+  std::vector<Shape> updated_shapes;
 };
 
 // Logs every run and reports a change for the first `changes` runs.
@@ -69,6 +75,9 @@ class LoggingPass : public HloModulePass {
                                const absl::flat_hash_set<absl::string_view>&
                                    execution_threads) override {
     log_.runs.push_back(name_);
+    Shape shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+    UpdateLayout(&shape);
+    log_.updated_shapes.push_back(std::move(shape));
     return changes_-- > 0;
   }
 
@@ -239,6 +248,34 @@ TEST_F(HloPipelineBuilderTest, SequenceWithOptionsFails) {
 
   EXPECT_THAT(Build(), StatusIs(absl::StatusCode::kInvalidArgument,
                                 HasSubstr("'inner' has options")));
+}
+
+TEST_F(HloPipelineBuilderTest,
+       PropagatesLayoutUpdaterThroughFixedPointPassesAndSequences) {
+  root_.AppendPass("a");
+  root_.AppendPass("a", {}, /*max_fixed_point_iterations=*/3);
+  root_.AppendSequence("simplification", /*max_fixed_point_iterations=*/3)
+      .AppendPass("b");
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+      HloModule m
+      ENTRY e {
+        ROOT p = f32[] parameter(0)
+      })hlo"));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloPassPipeline> pipeline, Build());
+  pipeline->SetLayoutUpdater([](Shape* shape) {
+    shape->mutable_layout()->mutable_tiles()->assign({Tile{{8, 128}}});
+  });
+
+  EXPECT_THAT(pipeline->Run(module.get()), IsOkAndHolds(false));
+  ASSERT_THAT(log_.updated_shapes, SizeIs(3));
+  EXPECT_THAT(log_.updated_shapes[0].layout().tiles(),
+              ElementsAre(Tile{{8, 128}}));
+  EXPECT_THAT(log_.updated_shapes[1].layout().tiles(),
+              ElementsAre(Tile{{8, 128}}));
+  EXPECT_THAT(log_.updated_shapes[2].layout().tiles(),
+              ElementsAre(Tile{{8, 128}}));
 }
 
 }  // namespace
