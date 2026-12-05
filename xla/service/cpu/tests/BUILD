@@ -524,6 +524,34 @@ xla_test(
     ],
 )
 
+xla_test(
+    name = "cpu_f16_convert_without_f16c_test",
+    srcs = ["cpu_f16_convert_without_f16c_test.cc"],
+    backends = ["cpu"],
+    # Compiles every kernel without F16C, so LLVM lowers F16 conversions to the
+    # __extendhfsf2 and __truncsfhf2 libcalls.
+    env = {"XLA_FLAGS": "--xla_cpu_max_isa=SSE4_2"},
+    tags = ["not_run:arm"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    deps = [
+        "//xla:debug_options_flags",
+        "//xla:literal",
+        "//xla:shape_util",
+        "//xla:types",
+        "//xla:xla_data_proto_cc",
+        "//xla:xla_proto_cc",
+        "//xla/backends/cpu:target_machine_options",
+        "//xla/hlo/ir:hlo",
+        "//xla/tests:hlo_test_base",
+        "//xla/tests:xla_internal_test_main",
+        "//xla/tsl/platform:test",
+        "@com_google_absl//absl/base",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
 onednn_cc_test(
     name = "onednn_matmul_test",
     srcs = ["onednn_matmul_test.cc"],
