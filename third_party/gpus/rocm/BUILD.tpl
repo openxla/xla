@@ -18,6 +18,7 @@ load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
 load("@local_config_rocm//rocm:build_defs.bzl", "rocm_gpu_architectures", "rocm_info", "rocm_lib_import", "rocm_path")
 load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 
 licenses(["restricted"])  # MPL2, portions GPL v3, LGPL v3, BSD-like
 
@@ -761,6 +762,38 @@ filegroup(
         ":rocprofiler_register_libs_data",
         ":system_libs_data",
     ],
+    visibility = ["//visibility:public"],
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
+)
+
+# ROCm's own gdb build (AMDGPU/HSA-aware). Exposed as a binary target so
+# other sh_binary wrappers (e.g. //build_tools/rocm:coredump_wrapper) can
+# take it as a plain `data` dependency and invoke it from their own runfiles.
+# `data` bundles everything the "bin/rocgdb" dispatcher script needs at
+# runtime that isn't a standard system lib already assumed to be present on
+# the container (see system_libs_data / hsa_rocr_libs_data for precedent):
+# the per-Python-version "rocgdb-py_X.Y" binaries it execs into, the two
+# ROCm-specific shared libs on their RUNPATH ($ORIGIN/../lib), and gdb's own
+# data directory (Python pretty-printers, syscalls XML) -- the binaries have
+# an absolute build-time --data-directory baked in as a default that won't
+# exist under Bazel's runfiles path, so callers must pass their own
+# --data-directory pointing at the resolved "share/rocgdb" in this target's
+# runfiles.
+sh_binary(
+    name = "rocgdb",
+    srcs = [rocm_path("bin/rocgdb")],
+    data = glob(
+        [
+            rocm_path("bin/rocgdb-py*"),
+            rocm_path("lib/librocm-dbgapi.so*"),
+            rocm_path("lib/libamd_comgr.so*"),
+            rocm_path("share/rocgdb/**"),
+        ],
+        allow_empty = True,
+    ) + [":system_libs_data"],
     visibility = ["//visibility:public"],
     tags = [
         "gpu",

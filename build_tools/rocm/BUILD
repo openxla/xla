@@ -73,3 +73,16 @@ sanitizer_wrapper(
     tsan_options = "halt_on_error=1:exitcode=66:history_size=7:ignore_noninstrumented_modules=1",
     visibility = ["//visibility:public"],
 )
+
+# --run_under wrapper that captures a coredump + backtrace of a test that
+# looks stuck, before Bazel/RBE kills it for exceeding --test_timeout. Opt-in
+# debugging aid, see --config=debug_hang in rocm_xla.bazelrc.
+sh_binary(
+    name = "coredump_wrapper",
+    srcs = ["coredump_wrapper.sh"],
+    data = [
+        "@local_config_rocm//rocm:rocgdb",
+    ],
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)

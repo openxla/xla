@@ -30,14 +30,14 @@ on:
   workflow_call:
     inputs:
       rocm_xla_branch:
-        description: 'Branch name to fetch ROCm XLA scripts from'
+        description: "Branch name to fetch ROCm XLA scripts from"
         required: false
-        default: 'rocm-dev-infra'
+        default: "rocm-dev-infra"
         type: string
       runner_label:
-        description: 'Runner label for GPU jobs'
+        description: "Runner label for GPU jobs"
         required: false
-        default: 'amd-do-linux-xla-gpu-gfx950-dpx-1'
+        default: "amd-do-linux-xla-gpu-gfx950-dpx-1"
         type: string
 
 concurrency:
@@ -104,7 +104,7 @@ jobs:
     name: JAX Linux x86 AMD Instinct GPU
     runs-on: ${{ needs.rocm-config.outputs.skip-jax == 'true' && 'ubuntu-latest' || inputs.runner_label || 'amd-do-linux-xla-gpu-gfx950-dpx-1' }}
     timeout-minutes: 55
-    container: ${{ needs.rocm-config.outputs.skip-jax != 'true' && needs.rocm-config.outputs.docker-image || null }}  # zizmor: ignore[unpinned-images]
+    container: ${{ needs.rocm-config.outputs.skip-jax != 'true' && needs.rocm-config.outputs.docker-image || null }} # zizmor: ignore[unpinned-images]
     env:
       DOCKER_IMAGE: ${{ needs.rocm-config.outputs.docker-image }}
     defaults:
@@ -181,7 +181,7 @@ jobs:
     name: XLA Linux x86 AMD Instinct GPU
     runs-on: ${{ needs.rocm-config.outputs.skip-xla == 'true' && 'ubuntu-latest' || inputs.runner_label || 'amd-do-linux-xla-gpu-gfx950-dpx-1' }}
     timeout-minutes: 50
-    container: ${{ needs.rocm-config.outputs.skip-xla != 'true' && needs.rocm-config.outputs.docker-image || null }}  # zizmor: ignore[unpinned-images]
+    container: ${{ needs.rocm-config.outputs.skip-xla != 'true' && needs.rocm-config.outputs.docker-image || null }} # zizmor: ignore[unpinned-images]
     env:
       DOCKER_IMAGE: ${{ needs.rocm-config.outputs.docker-image }}
       # Bazel flags shared by every XLA invocation below: bazel-diff and both
@@ -191,6 +191,7 @@ jobs:
         --config=rocm_ci_hermetic
         --config=rocm_rbe
         --config=rocm_rbe_dynamic
+        --config=coredump
         --config=ci_repo_cache
         --repo_env=TF_ROCM_RBE_DOCKER_IMAGE="${DOCKER_IMAGE}"
         --repo_env=ROCM_PATH=""
