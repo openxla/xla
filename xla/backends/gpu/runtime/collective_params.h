@@ -52,7 +52,8 @@ struct CollectiveParams {
       LocalDeviceId local_device_id, int64_t collective_max_nchannels = 0,
       int64_t p2p_max_nchannels = 0,
       bool collective_use_minimal_resource = false,
-      bool nccl_window_symmetric = false);
+      std::optional<bool> nccl_window_symmetric = std::nullopt,
+      bool all_collectives_use_symmetric_memory = false);
 
   GpuCollectives* collectives;
   se::StreamExecutor* executor;
