@@ -30,6 +30,39 @@ package_group(
 )
 
 cc_library(
+    name = "bitwise_all_reduce_expander",
+    srcs = ["bitwise_all_reduce_expander.cc"],
+    hdrs = ["bitwise_all_reduce_expander.h"],
+    deps = [
+        "//xla:literal_util",
+        "//xla:primitive_util",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass",
+        "//xla/service:collective_ops_utils",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+xla_cc_test(
+    name = "bitwise_all_reduce_expander_test",
+    srcs = ["bitwise_all_reduce_expander_test.cc"],
+    deps = [
+        ":bitwise_all_reduce_expander",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/tsl/platform:statusor",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "all_reduce_combiner",
     srcs = ["all_reduce_combiner.cc"],
     hdrs = ["all_reduce_combiner.h"],
