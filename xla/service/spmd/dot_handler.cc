@@ -1893,10 +1893,21 @@ absl::StatusOr<HloInstruction*> PartitionBaseCaseBeforePartialMatch(
           indices_map.rhs_to_output_indices);
 
   // LHS and RHS are partitioned the same way and only partitioned in batch
-  // dimensions.
+  // dimensions. Skip when a custom creator slices a batch dimension still
+  // sharded on the operands, since slicing each local shard before resharding
+  // interleaves batch elements across outer contracting groups.
+  const bool slices_sharded_batch_dim =
+      create_sharded_dot.HasCustomCreateSharded() &&
+      absl::c_any_of(dims_mapping.batch_dims, [&](const auto& d) {
+        return d.lhs >= 0 && d.output >= 0 &&
+               ShardCountAtDim(lhs_sharding, d.lhs) > 1 &&
+               output_base_shape.dimensions(d.output) !=
+                   lhs.base_shape().dimensions()[d.lhs];
+      });
   if (lhs_batch_partitions == rhs_batch_partitions &&
       rhs_batch_partitions == num_partitions &&
-      lhs_sharding_transposed_to_match_rhs == rhs_sharding) {
+      lhs_sharding_transposed_to_match_rhs == rhs_sharding &&
+      !slices_sharded_batch_dim) {
     ABSL_ASSIGN_OR_RETURN(auto dot,
                           create_sharded_dot(lhs, rhs, b, conv_window));
     dot->set_sharding(*lhs_sharding_transposed_to_match_output);
