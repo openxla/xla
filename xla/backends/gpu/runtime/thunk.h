@@ -161,7 +161,9 @@ class Thunk {
   struct ExecutableSource {
     absl::string_view text;            // PTX for NVIDIA backend
     absl::Span<const uint8_t> binary;  // CUBIN for NVIDIA backends
-    BinaryMap dnn_compiled_graphs;
+    // Serialized cuDNN graphs keyed by fingerprint. Not owned; null if there
+    // are none.
+    const BinaryMap* absl_nullable dnn_compiled_graphs = nullptr;
   };
 
   // Metadata associated with a Thunk,
