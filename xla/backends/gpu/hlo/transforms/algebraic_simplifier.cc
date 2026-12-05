@@ -101,8 +101,8 @@ bool IsPassthroughBitcastOrReshape(const HloInstruction* instr,
   }
   const Shape& src = instr->operand(0)->shape();
   const Shape& dst = instr->shape();
-  if (!src.is_static() || !dst.is_static() || !LayoutUtil::IsDenseArray(src) ||
-      !LayoutUtil::IsDenseArray(dst) || !ShapeUtil::SameElementType(src, dst) ||
+  if (!src.is_static() || !dst.is_static() || !src.IsArray() ||
+      !dst.IsArray() || !ShapeUtil::SameElementType(src, dst) ||
       ShapeUtil::IsZeroElementArray(src) ||
       ShapeUtil::ElementsIn(src) != ShapeUtil::ElementsIn(dst)) {
     return false;
