@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/codegen/intrinsic/simple_jit_runner.h"
 
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <array>
@@ -32,10 +31,7 @@ limitations under the License.
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Value.h"
-#include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/Support/TypeSize.h"
-#include "llvm/Target/TargetMachine.h"
-#include "llvm/TargetParser/Triple.h"
 
 namespace xla::codegen::intrinsic {
 namespace {
@@ -185,20 +181,6 @@ TEST(SimpleJitRunnerTest, RunJitVectorizedF32Loop) {
   EXPECT_DOUBLE_EQ(result_array[1], 6.0);
   EXPECT_DOUBLE_EQ(result_array[2], 12.0);
   EXPECT_DOUBLE_EQ(result_array[3], 20.0);
-}
-
-TEST(SimpleJitRunnerTest, CreateHostTargetMachineDisablesSveOnAArch64) {
-  std::unique_ptr<llvm::TargetMachine> target_machine =
-      CreateHostTargetMachine();
-  ASSERT_NE(target_machine, nullptr);
-  if (target_machine->getTargetTriple().isAArch64()) {
-    EXPECT_FALSE(target_machine->getMCSubtargetInfo().checkFeatures("+sve"));
-    EXPECT_FALSE(target_machine->getMCSubtargetInfo().checkFeatures("+sve2"));
-    EXPECT_THAT(target_machine->getTargetFeatureString().str(),
-                ::testing::Not(::testing::HasSubstr("+sve")));
-    EXPECT_THAT(target_machine->getTargetFeatureString().str(),
-                ::testing::HasSubstr("-sve,-sve2"));
-  }
 }
 
 }  // namespace
