@@ -42,11 +42,21 @@ namespace xla {
 class UnflattenCallGraph : public HloModulePass {
  public:
   explicit UnflattenCallGraph(
-      HloPredicate should_unflatten_call = HloPredicateTrue)
-      : print_options_(HloPrintOptions::Canonical()
-                           .set_print_ids(false)
-                           .set_print_metadata(true)
-                           .set_print_backend_config(true)),
+      HloPredicate should_unflatten_call = HloPredicateTrue,
+      bool ignore_metadata = false)
+      : print_options_(
+            HloPrintOptions::Canonical()
+                .set_print_ids(false)
+                .set_print_metadata(!ignore_metadata)
+                .set_print_original_value(!ignore_metadata)
+                // HloPrintOptions::Canonical() sets print_large_constants to
+                // false, which prints "{...}" for array constants with >10
+                // elements and all tuple constants. Print full constant
+                // literals so computations from different scopes with different
+                // large or tuple constants are not merged when metadata is
+                // ignored.
+                .set_print_large_constants(ignore_metadata)
+                .set_print_backend_config(true)),
         should_unflatten_call_(std::move(should_unflatten_call)) {}
 
   absl::string_view name() const override { return "unflatten-call-graph"; }
