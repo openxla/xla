@@ -185,6 +185,7 @@ cc_library(
         "//xla/backends/cpu/runtime:thunk_proto_serdes",  # buildcleaner: keep (registers thunk serializers used by Export)
         "//xla/backends/cpu/transforms:embedded_while_loop_unroller",
         "//xla/backends/cpu/transforms:fusion_wrapper",
+        "//xla/backends/cpu/transforms/collectives:bitwise_all_reduce_expander",
         "//xla/backends/cpu/transforms:library_rewriter",
         "//xla/backends/cpu/transforms:small_while_loop_hoisting_pass",
         "//xla/backends/cpu/transforms/collectives:all_reduce_combiner",
