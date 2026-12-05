@@ -1626,8 +1626,8 @@ class OneDnnPostRewriteVisitor : public DfsHloRewriteVisitor {
 
   void ReorderWeight(const dnnl::memory::desc& src_md, void* src_buf,
                      const dnnl::memory::desc& dst_md, void* dst_buf) {
-    auto onednn_threadpool = std::make_unique<OneDnnThreadPool>(
-        threadpool_device_->getPool(), /*is_async=*/true);
+    auto onednn_threadpool =
+        std::make_unique<OneDnnThreadPool>(threadpool_device_->getPool());
     dnnl::engine cpu_engine(dnnl::engine::kind::cpu, 0);
     auto onednn_stream = dnnl::threadpool_interop::make_stream(
         cpu_engine, onednn_threadpool.get());
