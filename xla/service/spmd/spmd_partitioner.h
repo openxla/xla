@@ -362,6 +362,10 @@ class SpmdPartitioner : public HloModulePass {
   int64_t num_partitions() const { return num_partitions_; }
   int64_t num_replicas() const { return num_replicas_; }
   bool enable_rgv3() const { return enable_rgv3_; }
+  // Returns whether this original condition was proven shard-local.
+  bool IsShardLocalWhileCondition(const HloComputation* condition) const {
+    return shard_local_while_conditions_.contains(condition);
+  }
 
  protected:
   absl::StatusOr<bool> RunImpl(
@@ -436,6 +440,7 @@ class SpmdPartitioner : public HloModulePass {
   SpmdPartitionerOptions options_;
   SPMDCollectiveOpsCreator collective_ops_creator_;
   absl::flat_hash_set<absl::string_view> execution_threads_;
+  absl::flat_hash_set<const HloComputation*> shard_local_while_conditions_;
   bool enable_rgv3_ = true;
 };
 
