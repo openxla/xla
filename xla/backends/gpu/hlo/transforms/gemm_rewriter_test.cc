@@ -109,9 +109,9 @@ CHECK: ROOT {{.*}} = f32[2,3,16,128]{3,2,1,0} get-tuple-element(%[[GEMM]]), inde
 
 TEST_F(GemmRewriteTest, CheckCustomCallHipblasLtBF16) {
   if (!IsRocm()) {
-    GTEST_SKIP() << "Test is ROCm-specific: verifies that MI200 falls back to "
-                    "legacy cuBLAS for BF16->F32 GEMMs (hipblasLt limitation), "
-                    "while other ROCm architectures use hipblasLt";
+    GTEST_SKIP() << "Test is ROCm-specific: verifies that BF16->F32 GEMMs use "
+                    "hipblasLt, with the operands converted to F32 on MI200 "
+                    "before ROCm 10.0 (hipblasLt limitation)";
   }
   DebugOptions debug_options = GetDebugOptionsForTest();
   HloModuleConfig config;
@@ -128,10 +128,12 @@ ENTRY e {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
                        GetOptimizedModule(kHloText, config));
   absl::StatusOr<bool> filecheck_result;
-  if (IsRocm() && Capability().rocm_compute_capability()->gfx9_mi200()) {
+  // ROCm 10.0 ships HIP 7.15.
+  if (Capability().rocm_compute_capability()->gfx9_mi200() &&
+      GetToolkitVersion() < stream_executor::SemanticVersion{7, 15, 0}) {
     filecheck_result = RunFileCheck(optimized_module->ToString(), R"(
-    ; CHECK-NOT: convert
-    ; CHECK: __cublas$gemm
+    ; CHECK: convert
+    ; CHECK: __cublas$lt$matmul
     )");
   } else {
     filecheck_result = RunFileCheck(optimized_module->ToString(), R"(
@@ -141,6 +143,49 @@ ENTRY e {
   }
   ASSERT_OK(filecheck_result.status());
   EXPECT_TRUE(filecheck_result.value());
+}
+
+// hipBLASLt may lack MI200 (gfx90a) kernels for BF16 x BF16 -> F32 before ROCm
+// 10 (HIP 7.15), so the operands are converted to F32 there.
+constexpr absl::string_view kBF16ToF32DotHlo = R"(
+HloModule m
+
+ENTRY main {
+  p0 = bf16[1024,1024] parameter(0)
+  p1 = bf16[1024,1024] parameter(1)
+  ROOT dot = f32[1024,1024] dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+})";
+
+TEST_F(GemmRewriteTest, BF16ToF32UsesHipblasLtOnMi200FromRocm10) {
+  RunAndFilecheckHloRewrite(
+      kBF16ToF32DotHlo,
+      GemmRewriter(
+          se::GpuComputeCapability{se::RocmComputeCapability{"gfx90a"}},
+          /*toolkit_version=*/stream_executor::SemanticVersion{7, 15, 0},
+          GemmRewriterOptions{GemmRewriterOptions::DType::kNonFp8Only}),
+      R"(
+    // CHECK-DAG: %[[P0:.*]] = bf16[1024,1024]{1,0} parameter(0)
+    // CHECK-DAG: %[[P1:.*]] = bf16[1024,1024]{1,0} parameter(1)
+    // CHECK-NOT: convert
+    // CHECK: custom-call(%[[P0]], %[[P1]]), custom_call_target="__cublas$lt$matmul"
+)");
+}
+
+TEST_F(GemmRewriteTest, BF16ToF32ConvertsOperandsOnMi200BeforeRocm10) {
+  RunAndFilecheckHloRewrite(
+      kBF16ToF32DotHlo,
+      GemmRewriter(
+          se::GpuComputeCapability{se::RocmComputeCapability{"gfx90a"}},
+          /*toolkit_version=*/stream_executor::SemanticVersion{7, 14, 0},
+          GemmRewriterOptions{GemmRewriterOptions::DType::kNonFp8Only}),
+      R"(
+    // CHECK-DAG: %[[P0:.*]] = bf16[1024,1024]{1,0} parameter(0)
+    // CHECK-DAG: %[[P1:.*]] = bf16[1024,1024]{1,0} parameter(1)
+    // CHECK-DAG: %[[LHS:.*]] = f32[1024,1024]{1,0} convert(%[[P0]])
+    // CHECK-DAG: %[[RHS:.*]] = f32[1024,1024]{1,0} convert(%[[P1]])
+    // CHECK: custom-call(%[[LHS]], %[[RHS]]), custom_call_target="__cublas$lt$matmul"
+)");
 }
 
 TEST_F(GemmRewriteTest, TestBatchedAutotuning) {

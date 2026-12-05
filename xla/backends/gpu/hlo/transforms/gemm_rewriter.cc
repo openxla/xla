@@ -901,6 +901,8 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
           ABSL_RETURN_IF_ERROR(TurnDotIntoConvertAndDotForBF16BF16F32(
               instr, gemm_backend_config, gpu_backend_config));
         } else {
+          ABSL_RETURN_IF_ERROR(WidenHalfOperandsIfUnsupportedByCublasLt(
+              instr, gemm_backend_config));
           // Rewrite non-FP8 GEMMs into a cublas or cublasLT Custom Call.
           ABSL_ASSIGN_OR_RETURN(
               absl::string_view gemm_custom_call_target,
@@ -3028,31 +3030,32 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     };
 
     const TypeCombinations extended_type_combinations = {
-        // Type combinations not supported only by mi200
+        // hipBLASLt may lack MI200 kernels for these before ROCm 10 (HIP 7.15).
         {ComputationType::kF32, DataType::kFloat, PrimitiveType::BF16,
          PrimitiveType::BF16, DataType::kFloat},
         {ComputationType::kF32, DataType::kFloat, PrimitiveType::F16,
          PrimitiveType::F16, DataType::kFloat}};
 
-    const bool is_cuda = gpu_version_.IsCuda();
     const bool is_rocm = gpu_version_.IsRocm();
     const bool is_mi200 =
         is_rocm && gpu_version_.rocm_compute_capability()->gfx9_mi200();
 
+    // core type combinations
     if (absl::c_linear_search(core_type_combinations,
                               std::make_tuple(compute_type, scale_type, a_dtype,
                                               b_dtype, output_dtype))) {
       return true;
     }
 
-    if ((is_cuda || !is_mi200) &&
-        absl::c_linear_search(extended_type_combinations,
-                              std::make_tuple(compute_type, scale_type, a_dtype,
-                                              b_dtype, output_dtype))) {
-      return true;
+    // extended type combinations
+    if (is_mi200 &&
+        toolkit_version_ < stream_executor::SemanticVersion{7, 15, 0}) {
+      return false;
     }
-
-    return false;
+    return absl::c_linear_search(
+        extended_type_combinations,
+        std::make_tuple(compute_type, scale_type, a_dtype, b_dtype,
+                        output_dtype));
   }
 
   absl::StatusOr<bool> GemmIsSupportedByCublasLt(
@@ -3097,6 +3100,35 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
 
     // Check that the size of the non-contracting dimension is not too large.
     return gemm_config.rhs_layout.num_cols <= kMaxDimensionSize;
+  }
+
+  // Converts the operands of a BF16 x BF16 -> F32 or F16 x F16 -> F32 dot to
+  // F32 if cublasLt does not support these types, which can be the case for
+  // hipBLASLt on MI200 before ROCm 10.0. The conversion is exact and the dot
+  // accumulates in F32 either way, so the result does not change.
+  absl::Status WidenHalfOperandsIfUnsupportedByCublasLt(
+      HloInstruction* instr, const GemmBackendConfig& gemm_backend_config) {
+    const PrimitiveType operand_type =
+        instr->operand(0)->shape().element_type();
+    if (instr->shape().element_type() != F32 ||
+        (operand_type != BF16 && operand_type != F16) ||
+        instr->operand(1)->shape().element_type() != operand_type) {
+      return absl::OkStatus();
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        bool types_are_supported,
+        TypesAreSupportedByCublasLt(*instr, gemm_backend_config));
+    if (types_are_supported) {
+      return absl::OkStatus();
+    }
+    for (int i = 0; i < 2; ++i) {
+      Shape f32_shape = instr->operand(i)->shape();
+      f32_shape.set_element_type(F32);
+      HloInstruction* convert = instr->AddInstruction(
+          HloInstruction::CreateConvert(f32_shape, instr->mutable_operand(i)));
+      ABSL_RETURN_IF_ERROR(instr->ReplaceOperandWith(i, convert));
+    }
+    return absl::OkStatus();
   }
 
   // Turns an F8 dot into an F16 dot, converting operands to F16 (or BF16) and
