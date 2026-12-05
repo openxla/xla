@@ -20,6 +20,7 @@ import unittest
 from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
+import numpy as np
 
 from xla.python import _hlo
 from xla.python import xla_client
@@ -727,6 +728,22 @@ ENTRY %main {{
 
       roundtrip = xla_client.XlaComputation(dedup_bytes).get_hlo_module()
       self.assertEqual(module.to_string(), roundtrip.to_string())
+
+    def testSubgroupWithDeviceOrderingRejectsRankZeroNdarray(self):
+      # np.array(3) is a 0-d ndarray. Converting it used to call indices.back()
+      # on an empty span and SIGSEGV (openxla/xla#54321).
+      scalar = np.array(3, dtype=np.int64)
+      self.assertEqual(scalar.ndim, 0)
+      with self.assertRaisesRegex(
+          xla_client.XlaRuntimeError, "at least one dimension"
+      ):
+        _hlo.HloSharding.subgroup_with_device_ordering(scalar)
+
+    def testSubgroupWithDeviceOrderingAcceptsRankOneNdarray(self):
+      sharding = _hlo.HloSharding.subgroup_with_device_ordering(
+          np.array([3], dtype=np.int64)
+      )
+      self.assertEqual(sharding.to_string(), "{devices=[1]3}")
 
     def testAsSerializedHloModuleProtoNegativeMinSize(self):
       module = self.ExampleComputation()
