@@ -26,6 +26,18 @@ limitations under the License.
 
 namespace xla::gpu {
 
+// Communicator state shared with objects whose cleanup calls into the
+// communicator (e.g. RcclSymmetricMemory window deregistration). `comm` is
+// reset to nullptr once the communicator is aborted or destroyed.
+//
+// No mutex (unlike NcclCommState): a ncclComm_t may only be touched by the
+// thread that created it, which RcclCommunicator enforces with its executor.
+struct RcclCommState {
+  explicit RcclCommState(ncclComm_t comm) : comm(comm) {}
+
+  ncclComm_t comm;
+};
+
 //===----------------------------------------------------------------------===//
 // Conversions between XLA and RCCL data types
 //===----------------------------------------------------------------------===//
