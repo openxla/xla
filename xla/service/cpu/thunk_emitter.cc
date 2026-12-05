@@ -991,7 +991,11 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitFusionKernelThunk(
     const HloInstruction* instruction) {
   auto* fusion = Cast<HloFusionInstruction>(instruction);
 
-  if (FusionRoutesToMlirEmitter(fusion)) {
+  // Output fusions are add(dot, addend) fusions created by
+  // CpuInstructionFusion. They are emitted like loop fusions.
+  if (fusion->fused_expression_root()->opcode() == HloOpcode::kScatter ||
+      fusion->fusion_kind() == HloFusionInstruction::FusionKind::kLoop ||
+      fusion->fusion_kind() == HloFusionInstruction::FusionKind::kOutput) {
     ABSL_ASSIGN_OR_RETURN(std::string fingerprint,
                           GetFusionFingerprint(*fusion, buffer_assignment_,
                                                GetDefaultBufferAlignment()));
@@ -1022,16 +1026,6 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitFusionKernelThunk(
 
   return Unimplemented("Unsupported fusion instruction: %s",
                        fusion->ToString());
-}
-
-bool FusionRoutesToMlirEmitter(const HloFusionInstruction* fusion) {
-  if (fusion->fused_expression_root()->opcode() == HloOpcode::kScatter) {
-    return true;
-  }
-  // Output fusions are add(dot, addend) fusions created by
-  // CpuInstructionFusion. They are emitted like loop fusions.
-  return fusion->fusion_kind() == HloFusionInstruction::FusionKind::kLoop ||
-         fusion->fusion_kind() == HloFusionInstruction::FusionKind::kOutput;
 }
 
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitRngThunk(
@@ -1180,15 +1174,13 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitDotThunk(
         "Dot with multiple contracting dimensions is not implemented.");
   }
 
-  DotImplementationStrategy strategy = GetDotImplementationStrategy(
-      hlo_module_config_, *instruction, target_machine_features_,
-      /*allow_runtime_calls=*/true);
+  DotImplementationStrategy strategy =
+      GetDotImplementationStrategy(hlo_module_config_, *instruction);
 
   switch (strategy) {
     // Code-generated dots must be wrapped into fusions by FusionWrapper.
     case DotImplementationStrategy::kNaiveLlvmIr:
     case DotImplementationStrategy::kTiledLlvmIrGemm:
-    case DotImplementationStrategy::kTiledLlvmIrGemv:
       return Internal(
           "Dot %s must be wrapped into a fusion by FusionWrapper to be "
           "emitted by the fusion emitter.",

@@ -32,10 +32,9 @@ namespace xla {
 namespace cpu {
 namespace {
 
-// Wraps code-generated dots (`kNaiveLlvmIr`, `kTiledLlvmIrGemv`,
-// `kTiledLlvmIrGemm`) into `kLoop` fusions so they are emitted by the fusion
-// emitters (tiled when supported and enabled, falling back to loop). Eigen
-// dots are left unwrapped for `DotThunk`.
+// Wraps code-generated dots (`kNaiveLlvmIr`, `kTiledLlvmIrGemm`) into `kLoop`
+// fusions so they are emitted by the fusion emitters (tiled when supported and
+// enabled, falling back to loop). Eigen dots are left unwrapped for `DotThunk`.
 Decision ShouldWrapDot(const HloInstruction& dot,
                        const TargetMachineFeatures* target_machine_features) {
   if (target_machine_features == nullptr) {
@@ -52,11 +51,10 @@ Decision ShouldWrapDot(const HloInstruction& dot,
   const HloModuleConfig& config = dot.GetModule() != nullptr
                                       ? dot.GetModule()->config()
                                       : HloModuleConfig();
-  DotImplementationStrategy strategy = GetDotImplementationStrategy(
-      config, dot, *target_machine_features, /*allow_runtime_calls=*/true);
+  DotImplementationStrategy strategy =
+      GetDotImplementationStrategy(config, dot);
   switch (strategy) {
     case DotImplementationStrategy::kNaiveLlvmIr:
-    case DotImplementationStrategy::kTiledLlvmIrGemv:
     case DotImplementationStrategy::kTiledLlvmIrGemm:
       return Decision::Allow();
     case DotImplementationStrategy::kEigen:

@@ -606,9 +606,8 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
     }
     switch (instr.opcode()) {
       case HloOpcode::kDot: {
-        auto dot_strategy = GetDotImplementationStrategy(
-            module->config(), instr, *target_machine_features,
-            /*allow_runtime_calls=*/true);
+        auto dot_strategy =
+            GetDotImplementationStrategy(module->config(), instr);
         if (dot_strategy != DotImplementationStrategy::kEigen) {
           // We aren't going to call a library for this dot.
           return false;
@@ -885,9 +884,8 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
     return sort->operand(0)->shape().element_type() == F32;
   });
   pipeline.AddPass<TransposeFolding>(
-      [&](const HloInstruction& dot, int64_t operand) -> absl::StatusOr<bool> {
-        if (DotImplementationCanHandleTranspose(dot, *target_machine_features,
-                                                /*allow_runtime_calls=*/true)) {
+      [](const HloInstruction& dot, int64_t operand) -> absl::StatusOr<bool> {
+        if (DotImplementationCanHandleTranspose(dot)) {
           return TransposeFolding::IsRowColumnTransposeDotOperand(dot, operand);
         }
         return false;
