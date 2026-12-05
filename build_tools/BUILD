@@ -13,17 +13,16 @@
 # limitations under the License.
 # ============================================================================
 
-load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
+load("//xla:pytype.bzl", "pytype_strict_library")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     licenses = ["notice"],
 )
 
-py_library(
+pytype_strict_library(
     name = "test_utils",
     testonly = True,
     srcs = ["test_utils.py"],
-    type_checking = True,
     visibility = ["//visibility:public"],
 )
