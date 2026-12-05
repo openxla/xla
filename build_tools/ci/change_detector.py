@@ -55,7 +55,7 @@ GLOBAL_BAZEL_CONFIG_PATTERNS: Tuple[str, ...] = (
     # first-party @tsl and pywrap/python rules tracked by bazel-diff).
     r"(^|/)[^/]+\.BUILD(\.bazel)?$",
     r"^third_party/(?!tsl/tsl/).*\.(patch|diff|tpl)$",
-    r"^third_party/(?!tsl/tsl/).*(/patches/|/series$)",
+    r"^x?third_party/(?!tsl/tsl/).*(/patches/|/series$)",
     (
         r"^third_party/(?!tsl/tsl/|py/(numpy|rules_pywrap)/|rules_python/)"
         r".*/BUILD(\.bazel|\.system)?$"
