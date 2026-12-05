@@ -17,16 +17,22 @@ limitations under the License.
 
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "tsl/profiler/protobuf/profiled_instructions.pb.h"
+#include "google/protobuf/wrappers.pb.h"
+#include "xla/backends/profiler/gpu/gpu_kernel_launch.pb.h"
 #include "xla/tsl/platform/test.h"
+#include "tsl/profiler/protobuf/profiled_instructions.pb.h"
 
 namespace xla {
 namespace {
 
 using tensorflow::profiler::ProfiledInstructionsProto;
+using ::xla::profiler::GpuInstructionKernelsProto;
+using ::xla::profiler::GpuKernelLaunchProto;
 
 TEST(AggregateProfiledInstructionsProtoTest, aggregateAndGetPercentile) {
   tensorflow::profiler::ProfiledInstructionsProto profile_a;
@@ -111,5 +117,74 @@ TEST(AggregateProfiledInstructionsProtoTest, getIncorrectPercentile) {
                                      &result);
   EXPECT_EQ(result.costs_size(), 1);
 }
+
+GpuKernelLaunchProto Kernel(absl::string_view name, double duration_us) {
+  GpuKernelLaunchProto kernel;
+  kernel.set_kernel_name(name);
+  kernel.set_num_blocks(128);
+  kernel.set_duration_us(duration_us);
+  return kernel;
+}
+
+TEST(AggregateProfiledInstructionsProtoTest, MergesKernelLaunches) {
+  auto add_cost = [](ProfiledInstructionsProto& profile, absl::string_view name,
+                     std::vector<GpuKernelLaunchProto> kernels) {
+    auto* cost = profile.add_costs();
+    cost->set_name(name);
+    cost->set_cost_us(10);
+    if (!kernels.empty()) {
+      GpuInstructionKernelsProto info;
+      for (GpuKernelLaunchProto& kernel : kernels) {
+        *info.add_kernels() = std::move(kernel);
+      }
+      cost->mutable_platform_specific_info()->PackFrom(info);
+    }
+  };
+  std::vector<ProfiledInstructionsProto> profiles(3);
+  // A profile without kernels, e.g. one recorded before they were, does not
+  // erase what the others recorded.
+  add_cost(profiles[0], "gemm", {});
+  add_cost(profiles[1], "gemm", {Kernel("nvjet", 10), Kernel("reduce", 1)});
+  add_cost(profiles[2], "gemm", {Kernel("nvjet", 30)});
+  add_cost(profiles[0], "copy", {});
+  // Info of another type keeps its first value.
+  auto add_other = [](ProfiledInstructionsProto& profile,
+                      absl::string_view value) {
+    google::protobuf::StringValue other;
+    other.set_value(value);
+    auto* cost = profile.add_costs();
+    cost->set_name("other");
+    cost->set_cost_us(10);
+    cost->mutable_platform_specific_info()->PackFrom(other);
+  };
+  add_other(profiles[0], "first");
+  add_other(profiles[1], "second");
+
+  ProfiledInstructionsProto result;
+  AggregateProfiledInstructionsProto(absl::MakeConstSpan(profiles), 100,
+                                     &result);
+  ASSERT_EQ(result.costs_size(), 3);
+  for (const auto& cost : result.costs()) {
+    if (cost.name() == "gemm") {
+      GpuInstructionKernelsProto kernels;
+      ASSERT_TRUE(cost.platform_specific_info().UnpackTo(&kernels));
+      ASSERT_EQ(kernels.kernels_size(), 2);
+      EXPECT_EQ(kernels.kernels(0).kernel_name(), "nvjet");
+      // The 100th percentile across the profiles that ran it.
+      EXPECT_EQ(kernels.kernels(0).duration_us(), 30);
+      EXPECT_EQ(kernels.kernels(0).num_blocks(), 128);
+      EXPECT_EQ(kernels.kernels(1).kernel_name(), "reduce");
+      EXPECT_EQ(kernels.kernels(1).duration_us(), 1);
+    } else if (cost.name() == "other") {
+      google::protobuf::StringValue other;
+      ASSERT_TRUE(cost.platform_specific_info().UnpackTo(&other));
+      EXPECT_EQ(other.value(), "first");
+    } else {
+      EXPECT_EQ(cost.name(), "copy");
+      EXPECT_FALSE(cost.has_platform_specific_info());
+    }
+  }
+}
+
 }  // namespace
 }  // namespace xla
