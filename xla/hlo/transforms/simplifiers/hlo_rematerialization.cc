@@ -3111,6 +3111,11 @@ HloRematerialization::RematerializeCalledComputationsPeakPriority(
       // amount of memory used at this point in the computation.
       int64_t subcomputation_memory_limit_bytes = std::max<int64_t>(
           0, memory_limit_bytes - memory_tracker_memory_usage);
+      if (auto it = computation_peak_memory_.find(called_computation);
+          it != computation_peak_memory_.end() &&
+          it->second <= subcomputation_memory_limit_bytes) {
+        continue;
+      }
 
       ABSL_ASSIGN_OR_RETURN(
           bool subcomputation_changed,
@@ -3153,8 +3158,8 @@ RematPeakAggressively(
     ABSL_ASSIGN_OR_RETURN(
         InstructionsAdded instructions_added,
         RematerializeBestBlock(
-            /*min_block_size=*/1, max_block_size, &memory_tracker,
-            state.instruction_list, state.schedule,
+            /*min_block_size=*/max_block_size / 2 + 1, max_block_size,
+            &memory_tracker, state.instruction_list, state.schedule,
             state.cost_estimate_memory_limit_bytes, state.rematerializable_map,
             state.remat_move_instructions, remat));
     net_instructions_added += instructions_added.net_instructions_added;
@@ -3214,6 +3219,8 @@ HloRematerialization::PeakPrioritySubPass(
     return memory_tracker.AllocatedSize(item) >= min_remat_size;
   });
   bool module_changed_in_this_subpass = false;
+  bool made_progress = false;
+  bool callee_usage_increased = false;
 
   // The peak memory of the computation at any point in the instruction
   // sequence.
@@ -3225,11 +3232,11 @@ HloRematerialization::PeakPrioritySubPass(
   // instructions which are dead.
   int64_t net_instructions_added = 0;
 
-  // Iterate through all instructions in the sequence. At each instruction
-  // (program point) if the total peak memory of the module exceeds the memory
-  // limit then rematerialize the computation called by the instruction.
+  // Advance the memory tracker to peak_memory_instruction. Only the peak
+  // instruction rematerializes or descends into called computations;
+  // descending at the peak callsite handles all reducible callee usage.
   int64_t instruction_index = 0;
-
+  bool found_peak = false;
   for (HloRematItem* item = state.instruction_list->first(); item != nullptr;
        item = state.instruction_list->next(item)) {
     const HloInstruction* instruction = item->instruction;
@@ -3237,37 +3244,46 @@ HloRematerialization::PeakPrioritySubPass(
       VLOG(3) << "Instruction is dead: " << instruction->name();
       continue;
     }
-    ABSL_ASSIGN_OR_RETURN(
-        int64_t callee_usage,
-        CalledComputationsMemoryUsage(instruction, execution_threads));
     ABSL_RETURN_IF_ERROR(memory_tracker.BeginInstruction(item));
+    if (instruction == peak_memory_instruction) {
+      found_peak = true;
+      break;
+    }
+    ++instruction_index;
+    ABSL_RETURN_IF_ERROR(memory_tracker.EndInstruction());
+  }
 
-    VLOG(2) << "Program point at " << instruction->name()
+  if (found_peak) {
+    ABSL_ASSIGN_OR_RETURN(int64_t callee_usage,
+                          CalledComputationsMemoryUsage(peak_memory_instruction,
+                                                        execution_threads));
+
+    VLOG(2) << "Program point at " << peak_memory_instruction->name()
             << ", memory usage = " << memory_tracker.memory_usage()
             << ", callee usage = " << callee_usage << ", [" << instruction_index
             << "/" << state.instruction_list->size() << "]";
-    ++instruction_index;
 
-    // Only trigger rematerialization at peak memory instruction
-    if (peak_memory_instruction == instruction) {
-      // Rematerialize until the peak usage is brought down.
-      ABSL_ASSIGN_OR_RETURN(
-          HloRematerialization::RematerializationStepResult remat_step_result,
-          RematPeakAggressively(instruction, state, this, memory_tracker,
-                                callee_usage, peak_memory_during_remat,
-                                memory_limit_bytes, execution_threads));
-      remat_count += remat_step_result.remat_instructions_count;
-      net_instructions_added += remat_step_result.net_instructions_added;
-      module_changed_in_this_subpass |= remat_step_result.module_changed;
-      VLOG(2) << "Remat was "
-              << (remat_step_result.module_changed ? "able" : "not able")
-              << " to rematerialize the peak memory instant";
-    }
+    // Rematerialize until the peak usage is brought down.
+    ABSL_ASSIGN_OR_RETURN(
+        HloRematerialization::RematerializationStepResult remat_step_result,
+        RematPeakAggressively(
+            peak_memory_instruction, state, this, memory_tracker, callee_usage,
+            peak_memory_during_remat, memory_limit_bytes, execution_threads));
+    remat_count += remat_step_result.remat_instructions_count;
+    net_instructions_added += remat_step_result.net_instructions_added;
+    module_changed_in_this_subpass = remat_step_result.module_changed;
+    made_progress = remat_step_result.module_changed;
+    VLOG(2) << "Remat was "
+            << (remat_step_result.module_changed ? "able" : "not able")
+            << " to rematerialize the peak memory instant";
     VLOG(2) << "Finished block rematerialization, peak memory = "
             << HumanReadableNumBytes(peak_memory_during_remat)
             << " with peak memory at instruction "
             << peak_memory_instruction->name();
-    const CallSite* callsite = call_graph_node.GetCallSite(instruction);
+    const CallSite* callsite =
+        !made_progress && callee_usage > 0
+            ? call_graph_node.GetCallSite(peak_memory_instruction)
+            : nullptr;
     if (callsite != nullptr &&
         callsite->context() == CallContext::kControlFlow &&
         memory_tracker.memory_usage() + callee_usage > memory_limit_bytes) {
@@ -3277,8 +3293,9 @@ HloRematerialization::PeakPrioritySubPass(
               << (memory_tracker.memory_usage() + callee_usage) << " > "
               << memory_limit_bytes
               << "). Rematerializing computations called by "
-              << instruction->name();
+              << peak_memory_instruction->name();
 
+      const int64_t previous_callee_usage = callee_usage;
       ABSL_ASSIGN_OR_RETURN(
           bool callee_usage_changed_sub_module,
           RematerializeCalledComputationsPeakPriority(
@@ -3289,8 +3306,11 @@ HloRematerialization::PeakPrioritySubPass(
 
       // Recompute callee usage to account for any rematerialization performed
       // in the callee computations.
-      ABSL_ASSIGN_OR_RETURN(callee_usage, CalledComputationsMemoryUsage(
-                                              instruction, execution_threads));
+      ABSL_ASSIGN_OR_RETURN(
+          callee_usage, CalledComputationsMemoryUsage(peak_memory_instruction,
+                                                      execution_threads));
+      made_progress |= callee_usage < previous_callee_usage;
+      callee_usage_increased |= callee_usage > previous_callee_usage;
     }
 
     peak_memory = std::max<int64_t>(
@@ -3298,13 +3318,9 @@ HloRematerialization::PeakPrioritySubPass(
     VLOG(2) << "peak memory usage = " << HumanReadableNumBytes(peak_memory);
 
     ABSL_RETURN_IF_ERROR(memory_tracker.EndInstruction());
-    if (module_changed_in_this_subpass) {
-      VLOG(2) << "Rematerialization successful, breaking.";
-      break;
-    }
   }
 
-  if (module_changed_in_this_subpass) {
+  if (made_progress || callee_usage_increased) {
     VLOG(2) << "Module changed in this pass, updating peak memory stats.";
     HloRematerialization::MemoryUsageAndInstruction
         new_peak_memory_and_instruction;
@@ -3336,7 +3352,7 @@ HloRematerialization::PeakPrioritySubPass(
           << HumanReadableNumBytes(peak_memory_during_remat) << " (was "
           << HumanReadableNumBytes(peak_memory) << ")";
   VLOG(2) << "Should stop remat of computation: "
-          << (!over_memory_limit || !module_changed_in_this_subpass)
+          << (!over_memory_limit || !made_progress)
           << "(peak memory_during_remat = " << peak_memory_during_remat
           << ", memory_limit_bytes = " << memory_limit_bytes
           << ", changed = " << module_changed_in_this_subpass << ")";
@@ -3348,13 +3364,12 @@ HloRematerialization::PeakPrioritySubPass(
       .peak_memory_during_remat = peak_memory_during_remat,
       .peak_memory_instruction = peak_memory_instruction,
   };
-  if (module_changed_in_this_subpass && over_memory_limit) {
+  if (made_progress) {
     remat_subpass_result.status =
-        RematSubpassStatus::kChangedButOverMemoryLimit;
-  }
-  if (module_changed_in_this_subpass && !over_memory_limit) {
-    remat_subpass_result.status =
-        RematSubpassStatus::kChangedAndUnderMemoryLimit;
+        over_memory_limit ? RematSubpassStatus::kChangedButOverMemoryLimit
+                          : RematSubpassStatus::kChangedAndUnderMemoryLimit;
+  } else if (module_changed_in_this_subpass) {
+    remat_subpass_result.status = RematSubpassStatus::kChangedWithoutProgress;
   }
   return remat_subpass_result;
 }
