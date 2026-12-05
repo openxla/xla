@@ -197,6 +197,7 @@ py_test(
     strict_deps = True,
     deps = [
         ":ncu_rep_lib",
+        "@absl_py//absl:app",
         "@absl_py//absl/testing:absltest",
     ],
 )
