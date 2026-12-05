@@ -244,7 +244,7 @@ def _gen_kernel_list(template, target, kernels, headers):
     cur_ker_names = _parse_kernels(ker_name, ker_path)
     for k in cur_ker_names:
       if k in unique_ker_names:
-        print("Warning: Kernel name is not unique: " + k, file=sys.stderr)
+        sys.stderr.write("Warning: Kernel name is not unique: " + k + "\n")
       ker_list_entries += '\n        {{ "{}", {}_kernel }},'.format(
           k, ker_name
       )
