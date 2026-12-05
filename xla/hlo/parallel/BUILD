@@ -39,12 +39,27 @@ cc_library(
 )
 
 cc_library(
+    name = "hlo_parallel_utils",
+    srcs = ["hlo_parallel_utils.cc"],
+    hdrs = ["hlo_parallel_utils.h"],
+    deps = [
+        "//xla:shape_util",
+        "//xla:util",
+        "//xla/hlo/ir:hlo",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_library(
     name = "hlo_module_splitting",
     srcs = ["hlo_module_splitting.cc"],
     hdrs = ["hlo_module_splitting.h"],
     deps = [
         ":hlo_linking_manifest",
         "//xla:status_macros",
+        "//xla:util",
         "//xla/hlo/ir:hlo",
         "//xla/service:compilation_environments",
         "//xla/service:hlo_module_config",
@@ -92,6 +107,7 @@ xla_cc_test(
     size = "small",
     srcs = ["hlo_module_splitting_test.cc"],
     deps = [
+        ":hlo_module_linking",
         ":hlo_module_splitting",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
@@ -124,6 +140,22 @@ xla_cc_test(
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+xla_cc_test(
+    name = "hlo_parallel_utils_test",
+    size = "small",
+    srcs = ["hlo_parallel_utils_test.cc"],
+    deps = [
+        ":hlo_parallel_utils",
+        "//xla:shape_util",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/testlib:verified_hlo_module",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
