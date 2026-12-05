@@ -943,7 +943,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleAdd(HloInstruction* add) {
   if (Match(add, m::Add(m::Constant(), m::NonConstant()))) {
     return ReplaceWithNewInstruction(
         add,
-        HloInstruction::CreateBinary(add->shape(), HloOpcode::kAdd, rhs, lhs));
+        HloInstruction::CreateBinary(add->shape(), HloOpcode::kAdd, rhs, lhs),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // Reassociate to allow constant folding.
@@ -970,8 +971,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleAdd(HloInstruction* add) {
           HloInstruction::CreateBroadcast(add->shape(), sum_of_constants, {}));
     }
     return ReplaceWithNewInstruction(
-        add, HloInstruction::CreateBinary(add->shape(), HloOpcode::kAdd, a,
-                                          sum_of_constants));
+        add,
+        HloInstruction::CreateBinary(add->shape(), HloOpcode::kAdd, a,
+                                     sum_of_constants),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   VLOG(10) << "trying transform [(C1 - A) + C2 => (C1 + C2) - A]";
@@ -991,8 +994,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleAdd(HloInstruction* add) {
           HloInstruction::CreateBroadcast(add->shape(), sum_of_constants, {}));
     }
     return ReplaceWithNewInstruction(
-        add, HloInstruction::CreateBinary(add->shape(), HloOpcode::kSubtract,
-                                          sum_of_constants, a));
+        add,
+        HloInstruction::CreateBinary(add->shape(), HloOpcode::kSubtract,
+                                     sum_of_constants, a),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // A + (B - A) => B
@@ -1047,7 +1052,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleAdd(HloInstruction* add) {
         lhs->shape(), lhs, add_partial,
         absl::MakeSpan(rhs->operands()).subspan(2));
 
-    return ReplaceWithNewInstruction(add, std::move(dynamic_update_slice_full));
+    return ReplaceWithNewInstruction(add, std::move(dynamic_update_slice_full),
+                                     /*preserve_sharding=*/false,
+                                     /*relay_control_dependency=*/true);
   }
 
   // A*C + B*C => (A+B)*C
@@ -1084,11 +1091,13 @@ absl::Status AlgebraicSimplifierVisitor::HandleAdd(HloInstruction* add) {
       (ShapeUtil::ElementIsIntegral(add->shape()) ||
        options_.enable_floats_are_real() || IsAllFpConstantPowerOf2(c))) {
     return ReplaceWithNewInstruction(
-        add, HloInstruction::CreateBinary(
-                 add->shape(), HloOpcode::kMultiply,
-                 lhs->AddInstruction(HloInstruction::CreateBinary(
-                     add->shape(), HloOpcode::kAdd, a, b)),
-                 c));
+        add,
+        HloInstruction::CreateBinary(
+            add->shape(), HloOpcode::kMultiply,
+            lhs->AddInstruction(HloInstruction::CreateBinary(
+                add->shape(), HloOpcode::kAdd, a, b)),
+            c),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   if (options_.is_layout_sensitive()) {
@@ -1234,9 +1243,11 @@ absl::Status AlgebraicSimplifierVisitor::HandleAdd(HloInstruction* add) {
           MakeConcatHlo({lhs_scatter_update, rhs_scatter_update},
                         *update_concat_dimension));
       return ReplaceWithNewInstruction(
-          add, HloInstruction::CreateScatter(
-                   add->shape(), new_operand, new_index, new_update,
-                   lhs->to_apply(), lhs_dnums, false, false));
+          add,
+          HloInstruction::CreateScatter(add->shape(), new_operand, new_index,
+                                        new_update, lhs->to_apply(), lhs_dnums,
+                                        false, false),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
     ABSL_ASSIGN_OR_RETURN(HloInstruction * new_operand,
                           MakeBinaryHlo(HloOpcode::kAdd, lhs_scatter_operand,
@@ -1298,7 +1309,8 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::TrySimplifyTautologicalCompare(
         conjunction,
         HloInstruction::CreateCompare(lhs->shape(), lhs_info->var,
                                       MakeScalarLike(lhs_info->var, new_bound),
-                                      ComparisonDirection::kLt)));
+                                      ComparisonDirection::kLt),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true));
     return true;
   }
   return false;
@@ -1412,7 +1424,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleAllGather(
   return ReplaceWithNewInstruction(
       all_gather,
       CreateUniformCollectiveReplacement(all_gather, std::move(*uniform),
-                                         options_, simplifier_, this));
+                                         options_, simplifier_, this),
+      /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
 }
 
 absl::Status AlgebraicSimplifierVisitor::HandleAllToAll(
@@ -1425,7 +1438,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleAllToAll(
   return ReplaceWithNewInstruction(
       all_to_all,
       CreateUniformCollectiveReplacement(all_to_all, std::move(*uniform),
-                                         options_, simplifier_, this));
+                                         options_, simplifier_, this),
+      /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
 }
 
 absl::Status AlgebraicSimplifierVisitor::HandleAllReduceOrReduceScatter(
@@ -1448,7 +1462,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleAllReduceOrReduceScatter(
       return ReplaceWithNewInstruction(
           collective,
           CreateUniformCollectiveReplacement(collective, std::move(*uniform),
-                                             options_, simplifier_, this));
+                                             options_, simplifier_, this),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
     case ReductionKind::SUM: {
       ABSL_ASSIGN_OR_RETURN(
@@ -1496,9 +1511,11 @@ absl::Status AlgebraicSimplifierVisitor::HandleAllReduceOrReduceScatter(
       }
 
       return ReplaceWithNewInstruction(
-          collective, CreateUniformCollectiveReplacement(
-                          collective, {std::move(*new_literal), nullptr},
-                          options_, simplifier_, this));
+          collective,
+          CreateUniformCollectiveReplacement(collective,
+                                             {std::move(*new_literal), nullptr},
+                                             options_, simplifier_, this),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
     default:
       return absl::OkStatus();
@@ -1598,7 +1615,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleBitcast(
         unary_op->CloneWithNewOperands(inner_bitcast->operand(0)->shape(),
                                        {inner_bitcast->mutable_operand(0)}));
     return ReplaceWithNewInstruction(
-        bitcast, HloInstruction::CreateBitcast(bitcast->shape(), new_unary));
+        bitcast, HloInstruction::CreateBitcast(bitcast->shape(), new_unary),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // If a bitcast feeds a bitcast, make it a single bitcast.
@@ -1610,8 +1628,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleBitcast(
   if (Match(bitcast, m::Bitcast(m::Bitcast(m::Op(&op))))) {
     auto new_bitcast = HloInstruction::CreateBitcast(bitcast->shape(), op);
     HloInstruction* new_bitcast_ptr = new_bitcast.get();
-    ABSL_RETURN_IF_ERROR(
-        ReplaceWithNewInstruction(bitcast, std::move(new_bitcast)));
+    ABSL_RETURN_IF_ERROR(ReplaceWithNewInstruction(
+        bitcast, std::move(new_bitcast), /*preserve_sharding=*/false,
+        /*relay_control_dependency=*/true));
     bitcast = new_bitcast_ptr;
   }
 
@@ -1889,7 +1908,9 @@ bool AlgebraicSimplifierVisitor::SwapCopyBitcastCopy(
             bitcast->CloneWithNewOperands(new_shape.value(), {op})));
     VLOG(2) << "Replace with " << repl->operand(0)->ToString() << "\n"
             << repl->ToString() << "\n";
-    CHECK_OK(ReplaceWithNewInstruction(root_copy, std::move(repl)));
+    CHECK_OK(ReplaceWithNewInstruction(root_copy, std::move(repl),
+                                       /*preserve_sharding=*/false,
+                                       /*relay_control_dependency=*/true));
     return true;
   }
 
@@ -1905,7 +1926,9 @@ bool AlgebraicSimplifierVisitor::SwapCopyBitcastCopy(
             root_copy->CloneWithNewOperands(new_shape.value(), {op})));
     VLOG(2) << "Replace with " << repl->operand(0)->ToString() << "\n"
             << repl->ToString() << "\n";
-    CHECK_OK(ReplaceWithNewInstruction(root_copy, std::move(repl)));
+    CHECK_OK(ReplaceWithNewInstruction(root_copy, std::move(repl),
+                                       /*preserve_sharding=*/false,
+                                       /*relay_control_dependency=*/true));
     return true;
   }
   return false;
@@ -1918,8 +1941,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleBitcastConvert(
   // In a chain of BitcastConverts, only keep the last one.
   if (HloOpcode::kBitcastConvert == operand->opcode()) {
     return ReplaceWithNewInstruction(
-        bitcast, HloInstruction::CreateBitcastConvert(
-                     bitcast->shape(), operand->mutable_operand(0)));
+        bitcast,
+        HloInstruction::CreateBitcastConvert(bitcast->shape(),
+                                             operand->mutable_operand(0)),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   ABSL_ASSIGN_OR_RETURN(bool replaced,
@@ -1979,7 +2004,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleCopy(HloInstruction* copy) {
       return ReplaceInstruction(copy, op);
     }
     return ReplaceWithNewInstruction(
-        copy, HloInstruction::CreateUnary(copy->shape(), HloOpcode::kCopy, op));
+        copy, HloInstruction::CreateUnary(copy->shape(), HloOpcode::kCopy, op),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
   // All copies can be eliminated (assuming layout constraints are satisfied).
   if ((!copy->has_sharding() ||
@@ -2015,7 +2041,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleCopy(HloInstruction* copy) {
     return ReplaceWithNewInstruction(
         copy,
         copy->operand(0)->CloneWithNewOperands(
-            copy->shape(), {copy->mutable_operand(0)->mutable_operand(0)}));
+            copy->shape(), {copy->mutable_operand(0)->mutable_operand(0)}),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   if (options_.is_layout_sensitive()) {
@@ -2169,9 +2196,11 @@ absl::Status AlgebraicSimplifierVisitor::HandleConcatenate(
   }
   if (unnested_concat_operands.size() != concatenate->operand_count()) {
     return ReplaceWithNewInstruction(
-        concatenate, HloInstruction::CreateConcatenate(
-                         concatenate->shape(), unnested_concat_operands,
-                         concatenate->concatenate_dimension()));
+        concatenate,
+        HloInstruction::CreateConcatenate(concatenate->shape(),
+                                          unnested_concat_operands,
+                                          concatenate->concatenate_dimension()),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // Check if we can merge "adjacent" slice operands which take slices from the
@@ -2449,7 +2478,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleConstant(
   if (ShapeUtil::ElementsIn(constant->shape()) > 1 &&
       constant->literal().IsR1Iota()) {
     return ReplaceWithNewInstruction(
-        constant, HloInstruction::CreateIota(constant->shape(), 0));
+        constant, HloInstruction::CreateIota(constant->shape(), 0),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   if (std::optional<int64_t> stride = constant->literal().IsR1StridedIota()) {
@@ -2460,7 +2490,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleConstant(
     return ReplaceWithNewInstruction(
         constant,
         HloInstruction::CreateBinary(constant->shape(), HloOpcode::kMultiply,
-                                     iota, stride_hlo));
+                                     iota, stride_hlo),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   return absl::OkStatus();
@@ -2495,8 +2526,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleSubtract(HloInstruction* sub) {
           broadcast->shape(), negative_const, broadcast->dimensions()));
     }
     return ReplaceWithNewInstruction(
-        sub, HloInstruction::CreateBinary(sub->shape(), HloOpcode::kAdd, lhs,
-                                          negative_const));
+        sub,
+        HloInstruction::CreateBinary(sub->shape(), HloOpcode::kAdd, lhs,
+                                     negative_const),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // A - (A - B) => B
@@ -2518,8 +2551,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleSubtract(HloInstruction* sub) {
        options_.enable_fast_math())) {
     VLOG(10) << "trying transform [x - (x + y) => -y]: " << sub->ToString();
     return ReplaceWithNewInstruction(
-        sub,
-        HloInstruction::CreateUnary(sub->shape(), HloOpcode::kNegate, rhs));
+        sub, HloInstruction::CreateUnary(sub->shape(), HloOpcode::kNegate, rhs),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // (A + B) - A => B
@@ -2625,7 +2658,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
                 return nullptr;
               },
               divide->shape().element_type())) {
-    return ReplaceWithNewInstruction(divide, std::move(shift));
+    return ReplaceWithNewInstruction(divide, std::move(shift),
+                                     /*preserve_sharding=*/false,
+                                     /*relay_control_dependency=*/true);
   }
 
   Shape* shape;
@@ -2637,7 +2672,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
     HloInstruction* subtract = divide->AddInstruction(
         HloInstruction::CreateBinary(*shape, HloOpcode::kSubtract, a, b));
     return ReplaceWithNewInstruction(
-        divide, HloInstruction::CreateUnary(*shape, HloOpcode::kExp, subtract));
+        divide, HloInstruction::CreateUnary(*shape, HloOpcode::kExp, subtract),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // A/exp(B) => A*exp(-B)
@@ -2649,8 +2685,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
     HloInstruction* new_exp = divide->mutable_operand(1)->AddInstruction(
         HloInstruction::CreateUnary(divide->shape(), HloOpcode::kExp, negate));
     return ReplaceWithNewInstruction(
-        divide, HloInstruction::CreateBinary(divide->shape(),
-                                             HloOpcode::kMultiply, a, new_exp));
+        divide,
+        HloInstruction::CreateBinary(divide->shape(), HloOpcode::kMultiply, a,
+                                     new_exp),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // A/pow(B,C) => A*pow(B,-C), never for integers: there pow(B,-C) is 0 for
@@ -2669,8 +2707,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
         divide->mutable_operand(1)->AddInstruction(HloInstruction::CreateBinary(
             new_power_shape, HloOpcode::kPower, b, negate));
     return ReplaceWithNewInstruction(
-        divide, HloInstruction::CreateBinary(
-                    divide->shape(), HloOpcode::kMultiply, a, new_power));
+        divide,
+        HloInstruction::CreateBinary(divide->shape(), HloOpcode::kMultiply, a,
+                                     new_power),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // A/sqrt(B) => A*rsqrt(B).
@@ -2678,8 +2718,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
     auto* rsqrt = divide->mutable_operand(1)->AddInstruction(
         HloInstruction::CreateUnary(divide->shape(), HloOpcode::kRsqrt, b));
     return ReplaceWithNewInstruction(
-        divide, HloInstruction::CreateBinary(rsqrt->shape(),
-                                             HloOpcode::kMultiply, a, rsqrt));
+        divide,
+        HloInstruction::CreateBinary(rsqrt->shape(), HloOpcode::kMultiply, a,
+                                     rsqrt),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // A/rsqrt(B) => A*sqrt(B).
@@ -2687,8 +2729,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
     auto* sqrt = divide->mutable_operand(1)->AddInstruction(
         HloInstruction::CreateUnary(divide->shape(), HloOpcode::kSqrt, b));
     return ReplaceWithNewInstruction(
-        divide, HloInstruction::CreateBinary(sqrt->shape(),
-                                             HloOpcode::kMultiply, a, sqrt));
+        divide,
+        HloInstruction::CreateBinary(sqrt->shape(), HloOpcode::kMultiply, a,
+                                     sqrt),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // Simplifying integral division would produce unexpected results.
@@ -2749,8 +2793,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
     auto* recip_bcast = bcast->AddInstruction(HloInstruction::CreateBroadcast(
         divide->shape(), recip, bcast->dimensions()));
     return ReplaceWithNewInstruction(
-        divide, HloInstruction::CreateBinary(
-                    divide->shape(), HloOpcode::kMultiply, a, recip_bcast));
+        divide,
+        HloInstruction::CreateBinary(divide->shape(), HloOpcode::kMultiply, a,
+                                     recip_bcast),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // (A / B) / (C / D)  =>  (A / B)*(D / C) => (A * D) / (B * C)
@@ -3037,8 +3083,9 @@ AlgebraicSimplifierVisitor::RemoveTransposesFromDotOperands(
           : dot->precision_config()));
   dot->SetupDerivedInstruction(new_dot);
   ABSL_RETURN_IF_ERROR(ReplaceWithNewInstruction(
-      dot, HloInstruction::CreateTranspose(dot->shape(), new_dot,
-                                           outer_permutation)));
+      dot,
+      HloInstruction::CreateTranspose(dot->shape(), new_dot, outer_permutation),
+      /*preserve_sharding=*/false, /*relay_control_dependency=*/true));
   return true;
 }
 
@@ -3954,7 +4001,9 @@ AlgebraicSimplifierVisitor::RewriteAsMultiplyDotWithZeroLhsContractingDim(
     dot->SetupDerivedInstruction(new_rhs);
   }
   dot->SetupDerivedInstruction(new_instruction.get());
-  return ReplaceWithNewInstruction(dot, std::move(new_instruction));
+  return ReplaceWithNewInstruction(dot, std::move(new_instruction),
+                                   /*preserve_sharding=*/false,
+                                   /*relay_control_dependency=*/true);
 }
 
 absl::StatusOr<AlgebraicSimplifierVisitor::RewriteResult>
@@ -4437,7 +4486,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleDot(HloInstruction* dot) {
         dot->AddInstruction(simplifier_->CreateConstantWithLayoutUpdated(
             LiteralUtil::Zero(dot->shape().element_type())));
     return ReplaceWithNewInstruction(
-        dot, HloInstruction::CreateBroadcast(dot->shape(), zero, {}));
+        dot, HloInstruction::CreateBroadcast(dot->shape(), zero, {}),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // If there are no contracting dimensions, a dot can be rewritten as
@@ -5032,7 +5082,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleMaximum(
                                           m::ConstantEffectiveScalar()))))) {
     if (std::unique_ptr<HloInstruction> clamp = MinMaxToClamp(
             clamp_lower_bound_bcast, to_clamp, clamp_upper_bound_bcast)) {
-      return ReplaceWithNewInstruction(maximum, std::move(clamp));
+      return ReplaceWithNewInstruction(maximum, std::move(clamp),
+                                       /*preserve_sharding=*/false,
+                                       /*relay_control_dependency=*/true);
     }
   }
 
@@ -5077,8 +5129,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleMaximum(
                       rhs->mutable_operand(0)));
     VLOG(10) << "Sinking nondecreasing op through max";
     return ReplaceWithNewInstruction(
-        maximum, HloInstruction::CreateUnary(maximum->shape(), lhs->opcode(),
-                                             new_maximum));
+        maximum,
+        HloInstruction::CreateUnary(maximum->shape(), lhs->opcode(),
+                                    new_maximum),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   return absl::OkStatus();
@@ -5144,7 +5198,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleMinimum(
                                           m::ConstantEffectiveScalar()))))) {
     if (std::unique_ptr<HloInstruction> clamp = MinMaxToClamp(
             clamp_lower_bound_bcast, to_clamp, clamp_upper_bound_bcast)) {
-      return ReplaceWithNewInstruction(minimum, std::move(clamp));
+      return ReplaceWithNewInstruction(minimum, std::move(clamp),
+                                       /*preserve_sharding=*/false,
+                                       /*relay_control_dependency=*/true);
     }
   }
 
@@ -5230,7 +5286,9 @@ absl::Status AlgebraicSimplifierVisitor::TryToReorderConvAddMultiply(
           bias->shape(), HloOpcode::kMultiply, bias, broadcast));
   std::unique_ptr<HloInstruction> new_add =
       add->CloneWithNewOperands(add->shape(), {new_conv, bias_multiply});
-  return ReplaceWithNewInstruction(multiply, std::move(new_add));
+  return ReplaceWithNewInstruction(multiply, std::move(new_add),
+                                   /*preserve_sharding=*/false,
+                                   /*relay_control_dependency=*/true);
 }
 
 absl::Status AlgebraicSimplifierVisitor::HandleMultiply(
@@ -5298,9 +5356,11 @@ absl::Status AlgebraicSimplifierVisitor::HandleMultiply(
       HloInstruction* zero_like_multiply =
           BroadcastZeros(computation_, multiply->shape());
       return ReplaceWithNewInstruction(
-          multiply, HloInstruction::CreateTernary(
-                        multiply->shape(), HloOpcode::kSelect, convert_operand,
-                        operand, zero_like_multiply));
+          multiply,
+          HloInstruction::CreateTernary(multiply->shape(), HloOpcode::kSelect,
+                                        convert_operand, operand,
+                                        zero_like_multiply),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
   }
 
@@ -5325,11 +5385,13 @@ absl::Status AlgebraicSimplifierVisitor::HandleMultiply(
       }
 
       return ReplaceWithNewInstruction(
-          multiply, HloInstruction::CreateBinary(
-                        multiply->shape(), HloOpcode::kMultiply,
-                        multiply->AddInstruction(HloInstruction::CreateBinary(
-                            multiply->shape(), HloOpcode::kMultiply, a, b)),
-                        product_of_constants));
+          multiply,
+          HloInstruction::CreateBinary(
+              multiply->shape(), HloOpcode::kMultiply,
+              multiply->AddInstruction(HloInstruction::CreateBinary(
+                  multiply->shape(), HloOpcode::kMultiply, a, b)),
+              product_of_constants),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
   }
 
@@ -5355,7 +5417,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleMultiply(
       return ReplaceWithNewInstruction(
           multiply,
           HloInstruction::CreateBinary(multiply->shape(), HloOpcode::kMultiply,
-                                       a, product_of_constants));
+                                       a, product_of_constants),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
   }
 
@@ -5393,7 +5456,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleMultiply(
             HloInstruction::CreateBinary(
                 multiply->shape(), HloOpcode::kMultiply, a,
                 multiply->AddInstruction(HloInstruction::CreateBroadcast(
-                    multiply->shape(), new_mul, dims))));
+                    multiply->shape(), new_mul, dims))),
+            /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
       }
     }
   }
@@ -5421,7 +5485,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleMultiply(
     return ReplaceWithNewInstruction(
         multiply,
         HloInstruction::CreateBinary(multiply->shape(), HloOpcode::kMultiply, a,
-                                     product_of_constants));
+                                     product_of_constants),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   VLOG(10) << "trying to transform exp(LHS) * exp(RHS) => exp(LHS+RHS) "
@@ -5432,7 +5497,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleMultiply(
         multiply->shape(), HloOpcode::kAdd, lhs, rhs));
     return ReplaceWithNewInstruction(
         multiply,
-        HloInstruction::CreateUnary(multiply->shape(), HloOpcode::kExp, add));
+        HloInstruction::CreateUnary(multiply->shape(), HloOpcode::kExp, add),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   VLOG(10) << "trying transform [sqrt(x) * sqrt(x) => x], for x >= 0 "
@@ -5457,9 +5523,11 @@ absl::Status AlgebraicSimplifierVisitor::HandleMultiply(
                     m::Op().WithPredicate(rsqrt_x.capture_or_verify_fn())))) &&
       IsNonNegative(rsqrt_x.instr(), options_)) {
     return ReplaceWithNewInstruction(
-        multiply, HloInstruction::CreateBinary(
-                      multiply->shape(), HloOpcode::kDivide,
-                      MakeScalarLike(rsqrt_x.instr(), 1), rsqrt_x.instr()));
+        multiply,
+        HloInstruction::CreateBinary(multiply->shape(), HloOpcode::kDivide,
+                                     MakeScalarLike(rsqrt_x.instr(), 1),
+                                     rsqrt_x.instr()),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   return TryToReorderConvAddMultiply(multiply);
@@ -5584,9 +5652,11 @@ absl::Status AlgebraicSimplifierVisitor::HandleLog(HloInstruction* log) {
         MakeCompareHlo(Comparison::Direction::kEq, b, MakeScalarLike(b, 0.0)));
     simplifier_->UpdateLayout(b_is_zero->mutable_shape());
     return ReplaceWithNewInstruction(
-        log, HloInstruction::CreateTernary(log->shape(), HloOpcode::kSelect,
-                                           b_is_zero, MakeScalarLike(log, 0.0),
-                                           non_zero_b));
+        log,
+        HloInstruction::CreateTernary(log->shape(), HloOpcode::kSelect,
+                                      b_is_zero, MakeScalarLike(log, 0.0),
+                                      non_zero_b),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // Skip rewriting log of sqrt or rsqrt when the operand carries
@@ -5596,8 +5666,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleLog(HloInstruction* log) {
     auto new_log = log->AddInstruction(
         HloInstruction::CreateUnary(log->shape(), HloOpcode::kLog, a));
     return ReplaceWithNewInstruction(
-        log, HloInstruction::CreateBinary(log->shape(), HloOpcode::kMultiply,
-                                          new_log, MakeScalarLike(log, 0.5)));
+        log,
+        HloInstruction::CreateBinary(log->shape(), HloOpcode::kMultiply,
+                                     new_log, MakeScalarLike(log, 0.5)),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   if (!log->operand(0)->has_result_accuracy() &&
@@ -5605,8 +5677,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleLog(HloInstruction* log) {
     auto new_log = log->AddInstruction(
         HloInstruction::CreateUnary(log->shape(), HloOpcode::kLog, a));
     return ReplaceWithNewInstruction(
-        log, HloInstruction::CreateBinary(log->shape(), HloOpcode::kMultiply,
-                                          new_log, MakeScalarLike(log, -0.5)));
+        log,
+        HloInstruction::CreateBinary(log->shape(), HloOpcode::kMultiply,
+                                     new_log, MakeScalarLike(log, -0.5)),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   return absl::OkStatus();
@@ -5837,7 +5911,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleBroadcast(
     VLOG(10) << "transform broadcast(X) -> reshape(X) where "
                 "n(broadcast(X)) == n(X)";
     return ReplaceWithNewInstruction(
-        broadcast, HloInstruction::CreateReshape(broadcast->shape(), operand));
+        broadcast, HloInstruction::CreateReshape(broadcast->shape(), operand),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // A broadcast that has the same input and output rank can be converted into a
@@ -5847,9 +5922,11 @@ absl::Status AlgebraicSimplifierVisitor::HandleBroadcast(
       ShapeUtil::ElementsIn(broadcast->shape()) ==
           ShapeUtil::ElementsIn(operand->shape())) {
     return ReplaceWithNewInstruction(
-        broadcast, HloInstruction::CreateTranspose(
-                       broadcast->shape(), operand,
-                       InversePermutation(broadcast->dimensions())));
+        broadcast,
+        HloInstruction::CreateTranspose(
+            broadcast->shape(), operand,
+            InversePermutation(broadcast->dimensions())),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // A broadcast of a reshape which merely inserts 1-sized dimensions can
@@ -5879,7 +5956,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleBroadcast(
       return ReplaceWithNewInstruction(
           broadcast,
           HloInstruction::CreateBroadcast(broadcast->shape(),
-                                          operand->mutable_operand(0), dims));
+                                          operand->mutable_operand(0), dims),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
   }
 
@@ -5925,7 +6003,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleBroadcast(
         broadcast,
         HloInstruction::CreateIota(
             broadcast->shape(),
-            dims[Cast<HloIotaInstruction>(operand)->iota_dimension()]));
+            dims[Cast<HloIotaInstruction>(operand)->iota_dimension()]),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // Merge two consecutive broadcasts into a single one.
@@ -5938,7 +6017,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleBroadcast(
     return ReplaceWithNewInstruction(
         broadcast,
         HloInstruction::CreateBroadcast(
-            broadcast->shape(), operand->mutable_operand(0), new_dimensions));
+            broadcast->shape(), operand->mutable_operand(0), new_dimensions),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
   if (options_.is_layout_sensitive()) {
     return absl::OkStatus();
@@ -5955,8 +6035,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleBroadcast(
       }
     }
     return ReplaceWithNewInstruction(
-        broadcast, HloInstruction::CreateBroadcast(broadcast->shape(),
-                                                   new_operand, new_dims));
+        broadcast,
+        HloInstruction::CreateBroadcast(broadcast->shape(), new_operand,
+                                        new_dims),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
   return absl::OkStatus();
 }
@@ -6147,7 +6229,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleConvert(
                           constant->literal().Convert(dest_type));
     VLOG(10) << "Replacing convert(constant) with constant";
     return ReplaceWithNewInstruction(
-        convert, HloInstruction::CreateConstant(std::move(dest_literal)));
+        convert, HloInstruction::CreateConstant(std::move(dest_literal)),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   return TryRemoveUpcastAndDowncastSurroundingBinaryOp(convert);
@@ -6188,7 +6271,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleCustomCall(
     return ReplaceWithNewInstruction(
         custom_call,
         HloInstruction::CreateUnary(custom_call->shape(), HloOpcode::kCopy,
-                                    custom_call->mutable_operand(0)));
+                                    custom_call->mutable_operand(0)),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
   return absl::OkStatus();
 }
@@ -6255,8 +6339,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleIota(
 absl::Status AlgebraicSimplifierVisitor::HandlePad(HloInstruction* pad) {
   if (ShapeUtil::IsZeroElementArray(pad->operand(0)->shape())) {
     return ReplaceWithNewInstruction(
-        pad, HloInstruction::CreateBroadcast(pad->shape(),
-                                             pad->mutable_operand(1), {}));
+        pad,
+        HloInstruction::CreateBroadcast(pad->shape(), pad->mutable_operand(1),
+                                        {}),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // Interior padding on one sized dimensions have no effect. As a result it
@@ -6275,7 +6361,8 @@ absl::Status AlgebraicSimplifierVisitor::HandlePad(HloInstruction* pad) {
       return ReplaceWithNewInstruction(
           pad,
           HloInstruction::CreatePad(pad->shape(), pad->mutable_operand(0),
-                                    pad->mutable_operand(1), padding_config));
+                                    pad->mutable_operand(1), padding_config),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
   }
 
@@ -6479,15 +6566,18 @@ absl::Status AlgebraicSimplifierVisitor::HandlePower(HloInstruction* power) {
     auto a_times_b = power->AddInstruction(HloInstruction::CreateBinary(
         power->shape(), HloOpcode::kMultiply, a, b));
     return ReplaceWithNewInstruction(
-        power, HloInstruction::CreateUnary(power->shape(), HloOpcode::kExp,
-                                           a_times_b));
+        power,
+        HloInstruction::CreateUnary(power->shape(), HloOpcode::kExp, a_times_b),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   VLOG(10) << "trying transform [pow(A, 2) => A*A]: " << power->ToString();
   if (IsAll(rhs, 2)) {
     return ReplaceWithNewInstruction(
-        power, HloInstruction::CreateBinary(power->shape(),
-                                            HloOpcode::kMultiply, lhs, lhs));
+        power,
+        HloInstruction::CreateBinary(power->shape(), HloOpcode::kMultiply, lhs,
+                                     lhs),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // Pow(A, 3) is used in GELU.
@@ -6496,15 +6586,19 @@ absl::Status AlgebraicSimplifierVisitor::HandlePower(HloInstruction* power) {
     HloInstruction* tmp = power->AddInstruction(HloInstruction::CreateBinary(
         power->shape(), HloOpcode::kMultiply, lhs, lhs));
     return ReplaceWithNewInstruction(
-        power, HloInstruction::CreateBinary(power->shape(),
-                                            HloOpcode::kMultiply, lhs, tmp));
+        power,
+        HloInstruction::CreateBinary(power->shape(), HloOpcode::kMultiply, lhs,
+                                     tmp),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   VLOG(10) << "trying transform [pow(A, -1) => 1/A]: " << power->ToString();
   if (!ShapeUtil::ElementIsIntegral(power->shape()) && IsAll(rhs, -1)) {
     return ReplaceWithNewInstruction(
-        power, HloInstruction::CreateBinary(power->shape(), HloOpcode::kDivide,
-                                            MakeScalarLike(lhs, 1), lhs));
+        power,
+        HloInstruction::CreateBinary(power->shape(), HloOpcode::kDivide,
+                                     MakeScalarLike(lhs, 1), lhs),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   VLOG(10) << "trying transform [pow(A, 0.5) => sqrt(A)], for A >= 0: "
@@ -6512,7 +6606,8 @@ absl::Status AlgebraicSimplifierVisitor::HandlePower(HloInstruction* power) {
   if (IsAllFloat(rhs, 0.5) && IsNonNegative(lhs, options_)) {
     return ReplaceWithNewInstruction(
         power,
-        HloInstruction::CreateUnary(power->shape(), HloOpcode::kSqrt, lhs));
+        HloInstruction::CreateUnary(power->shape(), HloOpcode::kSqrt, lhs),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   return absl::OkStatus();
@@ -6693,7 +6788,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleRemainder(
                 return nullptr;
               },
               remainder->shape().element_type())) {
-    return ReplaceWithNewInstruction(remainder, std::move(shift));
+    return ReplaceWithNewInstruction(remainder, std::move(shift),
+                                     /*preserve_sharding=*/false,
+                                     /*relay_control_dependency=*/true);
   }
 
   // If M < N, then {0, ..., M} % N ==> {0, ..., M}.
@@ -6755,7 +6852,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleRemainder(
         return ReplaceWithNewInstruction(
             remainder,
             HloInstruction::CreateBinary(remainder->shape(),
-                                         HloOpcode::kRemainder, iota, bcast));
+                                         HloOpcode::kRemainder, iota, bcast),
+            /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
       }
     }
   }
@@ -6902,8 +7000,9 @@ AlgebraicSimplifierVisitor::TryRemovingBitcastOrReshapeTransposeChain(
                     ShapeUtil::ByteSizeOf(instruction->shape()))
               << "ReshapeIsBitcast is true, but byte sizes differ.";
           ABSL_RETURN_IF_ERROR(ReplaceWithNewInstruction(
-              instruction, HloInstruction::CreateBitcast(instruction->shape(),
-                                                         new_operand)));
+              instruction,
+              HloInstruction::CreateBitcast(instruction->shape(), new_operand),
+              /*preserve_sharding=*/false, /*relay_control_dependency=*/true));
           replace_success = true;
         }
       } else {  // Non-layout sensitive.
@@ -6963,8 +7062,10 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::TryHoistTransposeOfReshape(
   simplifier_->UpdateLayout(new_inner_reshape->mutable_shape());
 
   ABSL_RETURN_IF_ERROR(ReplaceWithNewInstruction(
-      reshape, HloInstruction::CreateTranspose(
-                   reshape->shape(), new_inner_reshape, new_transpose_dims)));
+      reshape,
+      HloInstruction::CreateTranspose(reshape->shape(), new_inner_reshape,
+                                      new_transpose_dims),
+      /*preserve_sharding=*/false, /*relay_control_dependency=*/true));
   return true;
 }
 
@@ -7331,7 +7432,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleReverse(
         return ReplaceWithNewInstruction(
             reverse,
             inner->CloneWithNewOperands(
-                inner->shape(), {inner->mutable_operand(0), reverse_hlo}));
+                inner->shape(), {inner->mutable_operand(0), reverse_hlo}),
+            /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
       }
       if (match_with_scalar(inner->mutable_operand(1))) {
         HloInstruction* hlo = inner->mutable_operand(0);
@@ -7340,7 +7442,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleReverse(
         return ReplaceWithNewInstruction(
             reverse,
             inner->CloneWithNewOperands(
-                inner->shape(), {reverse_hlo, inner->mutable_operand(1)}));
+                inner->shape(), {reverse_hlo, inner->mutable_operand(1)}),
+            /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
       }
       return absl::OkStatus();
     }
@@ -7451,7 +7554,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleShuffle(HloInstruction* hlo) {
         auto new_shuffle = HloInstruction::CreateShuffle(
             shuffle->shape(), base_operand, new_dimensions,
             shuffle::Rotate(new_shifts));
-        return ReplaceWithNewInstruction(shuffle, std::move(new_shuffle));
+        return ReplaceWithNewInstruction(shuffle, std::move(new_shuffle),
+                                         /*preserve_sharding=*/false,
+                                         /*relay_control_dependency=*/true);
       }
       return absl::OkStatus();
     }
@@ -7500,11 +7605,13 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::TrySimplifyScalarSlice(
     } else {
       VLOG(10) << "Folding scalar slice of concat into slice of concat operand";
       ABSL_RETURN_IF_ERROR(ReplaceWithNewInstruction(
-          slice, HloInstruction::CreateSlice(
-                     slice->shape(), concat->mutable_operand(operand_num),
-                     {slice->slice_starts(0) - operand_start},
-                     {slice->slice_starts(0) - operand_start + 1},
-                     slice->slice_strides())));
+          slice,
+          HloInstruction::CreateSlice(
+              slice->shape(), concat->mutable_operand(operand_num),
+              {slice->slice_starts(0) - operand_start},
+              {slice->slice_starts(0) - operand_start + 1},
+              slice->slice_strides()),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true));
     }
     return true;
   }
@@ -7621,7 +7728,8 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::TryToReorderSliceAndReshape(
             new_slice_strides));
     simplifier_->UpdateLayout(new_slice->mutable_shape());
     ABSL_RETURN_IF_ERROR(ReplaceWithNewInstruction(
-        slice, HloInstruction::CreateReshape(slice->shape(), new_slice)));
+        slice, HloInstruction::CreateReshape(slice->shape(), new_slice),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true));
     return true;
   }
   return false;
@@ -7663,8 +7771,10 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::TryToReorderSliceAndReverse(
                                     new_limits, new_strides));
     simplifier_->UpdateLayout(new_slice->mutable_shape());
     ABSL_RETURN_IF_ERROR(ReplaceWithNewInstruction(
-        slice, HloInstruction::CreateReverse(new_slice->shape(), new_slice,
-                                             reverse->dimensions())));
+        slice,
+        HloInstruction::CreateReverse(new_slice->shape(), new_slice,
+                                      reverse->dimensions()),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true));
     // We do not delete the old reverse, since there might be another
     // consumer of that reverse (i.e., full reverse output). DCE should take
     // care of any deletion that is necessary if there was no use of reverse.
@@ -7706,9 +7816,11 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::RemoveRedundantStride(
 
   HloInstruction* slice_operand = slice->mutable_operand(0);
   ABSL_RETURN_IF_ERROR(ReplaceWithNewInstruction(
-      slice, HloInstruction::CreateSlice(slice->shape(), slice_operand,
-                                         slice->slice_starts(),
-                                         new_slice_limits, new_slice_strides)));
+      slice,
+      HloInstruction::CreateSlice(slice->shape(), slice_operand,
+                                  slice->slice_starts(), new_slice_limits,
+                                  new_slice_strides),
+      /*preserve_sharding=*/false, /*relay_control_dependency=*/true));
   return true;
 }
 
@@ -7851,9 +7963,11 @@ absl::Status AlgebraicSimplifierVisitor::HandleSlice(HloInstruction* slice) {
       new_slice_limits[i] += operand_slice->slice_starts(i);
     }
     return ReplaceWithNewInstruction(
-        slice, HloInstruction::CreateSlice(
-                   slice->shape(), operand_slice->mutable_operand(0),
-                   new_slice_starts, new_slice_limits, slice->slice_strides()));
+        slice,
+        HloInstruction::CreateSlice(
+            slice->shape(), operand_slice->mutable_operand(0), new_slice_starts,
+            new_slice_limits, slice->slice_strides()),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   auto only_broadcast_dims_sliced = [&] {
@@ -7874,7 +7988,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleSlice(HloInstruction* slice) {
         slice,
         HloInstruction::CreateBroadcast(
             slice->shape(), slice->mutable_operand(0)->mutable_operand(0),
-            slice->mutable_operand(0)->dimensions()));
+            slice->mutable_operand(0)->dimensions()),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   ABSL_ASSIGN_OR_RETURN(bool replaced, TrySimplifyScalarSlice(slice));
@@ -8063,8 +8178,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleSlice(HloInstruction* slice) {
         operand = new_concat;
       }
       return ReplaceWithNewInstruction(
-          slice, HloInstruction::CreateSlice(slice->shape(), operand, starts,
-                                             limits, strides));
+          slice,
+          HloInstruction::CreateSlice(slice->shape(), operand, starts, limits,
+                                      strides),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
   }
 
@@ -8146,7 +8263,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleSlice(HloInstruction* slice) {
               /*dimensions_to_reduce=*/effective_reduce_dims,
               /*reduce_computation=*/reduce_window->to_apply()));
       return ReplaceWithNewInstruction(
-          slice, HloInstruction::CreateReshape(slice->shape(), reduce));
+          slice, HloInstruction::CreateReshape(slice->shape(), reduce),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
   }
 
@@ -8192,8 +8310,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleRsqrt(HloInstruction* rsqrt) {
       IsAll(rsqrt_operand->operand(0), 1) &&
       IsNonNegative(rsqrt_operand->operand(1), options_)) {
     return ReplaceWithNewInstruction(
-        rsqrt, HloInstruction::CreateUnary(rsqrt->shape(), HloOpcode::kSqrt,
-                                           rsqrt_operand->mutable_operand(1)));
+        rsqrt,
+        HloInstruction::CreateUnary(rsqrt->shape(), HloOpcode::kSqrt,
+                                    rsqrt_operand->mutable_operand(1)),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   return absl::OkStatus();
@@ -8297,8 +8417,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleDynamicSlice(
                                  slice_sizes),
             reshape_operand, starts, slice_sizes));
     return ReplaceWithNewInstruction(
-        dynamic_slice, HloInstruction::CreateReshape(dynamic_slice->shape(),
-                                                     new_dynamic_slice));
+        dynamic_slice,
+        HloInstruction::CreateReshape(dynamic_slice->shape(),
+                                      new_dynamic_slice),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   HloInstruction *transpose, *transpose_operand;
@@ -8317,7 +8439,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleDynamicSlice(
     return ReplaceWithNewInstruction(
         dynamic_slice,
         HloInstruction::CreateTranspose(dynamic_slice->shape(), new_slice,
-                                        transpose->dimensions()));
+                                        transpose->dimensions()),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // Convert a dynamic slice into a slice if all offsets are constant, the
@@ -8357,7 +8480,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleDynamicSlice(
     return ReplaceWithNewInstruction(
         dynamic_slice,
         HloInstruction::CreateSlice(dynamic_slice->shape(), operand,
-                                    slice_starts, slice_limits, slice_strides));
+                                    slice_starts, slice_limits, slice_strides),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // Convert the dynamic slice of an iota to just a reference to the index
@@ -8434,7 +8558,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleDynamicSlice(
 
         return ReplaceWithNewInstruction(
             dynamic_slice,
-            HloInstruction::CreateReshape(dynamic_slice->shape(), result));
+            HloInstruction::CreateReshape(dynamic_slice->shape(), result),
+            /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
       }
     }
   }
@@ -8929,12 +9054,15 @@ absl::Status AlgebraicSimplifierVisitor::BroadcastReduce(
               reduce->shape().tuple_shapes(i), init_values[i], {})));
     }
     return ReplaceWithNewInstruction(
-        reduce, HloInstruction::CreateTuple(broadcast_inits));
+        reduce, HloInstruction::CreateTuple(broadcast_inits),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   return ReplaceWithNewInstruction(
-      reduce, HloInstruction::CreateBroadcast(reduce_result_shape,
-                                              init_for_single_output, {}));
+      reduce,
+      HloInstruction::CreateBroadcast(reduce_result_shape,
+                                      init_for_single_output, {}),
+      /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
 }
 
 // Returns true if every result of the reduce has the same element type as the
@@ -8967,12 +9095,15 @@ absl::Status AlgebraicSimplifierVisitor::ReplaceReduceWithReshape(
               reduce->shape().tuple_shapes(i), reduce_inputs[i])));
     }
     return ReplaceWithNewInstruction(
-        reduce, HloInstruction::CreateTuple(reshaped_args));
+        reduce, HloInstruction::CreateTuple(reshaped_args),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   return ReplaceWithNewInstruction(
-      reduce, HloInstruction::CreateReshape(reduce_result_shape,
-                                            init_for_single_output));
+      reduce,
+      HloInstruction::CreateReshape(reduce_result_shape,
+                                    init_for_single_output),
+      /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
 }
 
 std::optional<absl::Status>
@@ -9113,7 +9244,8 @@ absl::Status AlgebraicSimplifierVisitor::MergeReduces(
   return ReplaceWithNewInstruction(
       reduce,
       HloInstruction::CreateReduce(reduce_result_shape, arg->mutable_operand(0),
-                                   init_value, new_dimensions, function));
+                                   init_value, new_dimensions, function),
+      /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
 }
 
 absl::Status AlgebraicSimplifierVisitor::HandleReduce(HloInstruction* hlo) {
@@ -9149,8 +9281,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduce(HloInstruction* hlo) {
     auto new_reduce = reduce->AddInstruction(
         HloInstruction::CreateReduce(reduce_result_shape, arg, init_value,
                                      reduce->dimensions(), new_function));
-    return ReplaceWithNewInstruction(reduce,
-                                     HloInstruction::CreateTuple({new_reduce}));
+    return ReplaceWithNewInstruction(
+        reduce, HloInstruction::CreateTuple({new_reduce}),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // If the reduction results in the same number of elements, then the only
@@ -9210,7 +9343,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduce(HloInstruction* hlo) {
           HloInstruction::CreateBroadcast(idx_shape, idx_const, {}));
 
       return ReplaceWithNewInstruction(
-          reduce, HloInstruction::CreateTuple({val_bcast, idx_bcast}));
+          reduce, HloInstruction::CreateTuple({val_bcast, idx_bcast}),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
   }
 
@@ -9336,9 +9470,11 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduce(HloInstruction* hlo) {
         }
       }
       return ReplaceWithNewInstruction(
-          reduce, HloInstruction::CreateReduce(
-                      reduce_result_shape, arg->mutable_operand(0), init_value,
-                      new_reduce_dimensions, function));
+          reduce,
+          HloInstruction::CreateReduce(reduce_result_shape,
+                                       arg->mutable_operand(0), init_value,
+                                       new_reduce_dimensions, function),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
 
     // Case 2: Check whether the reshape only modifies non-reduction dimensions.
@@ -9456,8 +9592,11 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduce(HloInstruction* hlo) {
   }
 
   // Replace Use(ReduceMax(Arg)) with Use(Gte(ReduceArgMax, 0)).
-  // Match on Reduce Max with init value -Inf.
-  if (reduce->operand_count() == 2 && IsScalarConstantNegInf(init_value) &&
+  // Match on Reduce Max with init value -Inf. Skip when `reduce` has control
+  // dependencies because replacing with a GTE of a sibling reduce and relaying
+  // control dependencies can introduce a dependency cycle.
+  if (reduce->operand_count() == 2 && !reduce->HasControlDependencies() &&
+      IsScalarConstantNegInf(init_value) &&
       Match(reduce->to_apply()->root_instruction(),
             m::MaximumAnyOrder(m::Parameter(0), m::Parameter(1)))) {
     // Match on variadic Reduce ArgMax which is also fed by 'arg'.
@@ -9476,8 +9615,11 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduce(HloInstruction* hlo) {
   }
 
   // Replace Use(ReduceMin(Arg)) with Use(Gte(ReduceArgMin, 0)).
-  // Match on Reduce Min with init value Inf.
-  if (reduce->operand_count() == 2 && IsScalarConstantInf(init_value) &&
+  // Match on Reduce Min with init value Inf. Skip when `reduce` has control
+  // dependencies because replacing with a GTE of a sibling reduce and relaying
+  // control dependencies can introduce a dependency cycle.
+  if (reduce->operand_count() == 2 && !reduce->HasControlDependencies() &&
+      IsScalarConstantInf(init_value) &&
       Match(reduce->to_apply()->root_instruction(),
             m::MinimumAnyOrder(m::Parameter(0), m::Parameter(1)))) {
     // Match on variadic Reduce ArgMin which is also fed by 'arg'.
@@ -9514,7 +9656,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduce(HloInstruction* hlo) {
           reduce,
           HloInstruction::CreateBinary(
               reduce_result_shape, function->root_instruction()->opcode(),
-              broadcast_arg, reduce->mutable_operand(1)));
+              broadcast_arg, reduce->mutable_operand(1)),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
   }
 
@@ -9566,8 +9709,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduce(HloInstruction* hlo) {
       }
 
       return ReplaceWithNewInstruction(
-          reduce, HloInstruction::CreateBroadcast(
-                      reduce_result_shape, new_reduce, new_broadcast_dims));
+          reduce,
+          HloInstruction::CreateBroadcast(reduce_result_shape, new_reduce,
+                                          new_broadcast_dims),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
   }
 
@@ -9619,8 +9764,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduce(HloInstruction* hlo) {
               multiplied_scalar));
       VLOG(10) << "Converting common reduce(broadcast) dimensions to multiply";
       return ReplaceWithNewInstruction(
-          reduce, HloInstruction::CreateBroadcast(new_broadcast_shape, add,
-                                                  new_broadcast_dims));
+          reduce,
+          HloInstruction::CreateBroadcast(new_broadcast_shape, add,
+                                          new_broadcast_dims),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
   }
 
@@ -9657,8 +9804,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduceWindow(
   auto replace_with_span = [&](const std::vector<HloInstruction*>& elements) {
     CHECK(multi_output_reduce_window || elements.size() == 1);
     if (multi_output_reduce_window) {
-      return ReplaceWithNewInstruction(reduce_window,
-                                       HloInstruction::CreateTuple(elements));
+      return ReplaceWithNewInstruction(
+          reduce_window, HloInstruction::CreateTuple(elements),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
     return ReplaceInstruction(reduce_window, elements[0]);
   };
@@ -9719,7 +9867,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduceWindow(
             *output_shapes[0], inputs[0], init_values[0],
             reduce_window->window(), new_function));
     return ReplaceWithNewInstruction(
-        reduce_window, HloInstruction::CreateTuple({new_reduce_window}));
+        reduce_window, HloInstruction::CreateTuple({new_reduce_window}),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
   if (multi_output_reduce_window) {
     return absl::OkStatus();
@@ -9861,7 +10010,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduceWindow(
       return ReplaceWithNewInstruction(
           reduce_window,
           HloInstruction::CreateBinary(reduce_window->shape(),
-                                       HloOpcode::kMultiply, val_bcast, count));
+                                       HloOpcode::kMultiply, val_bcast, count),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
   }
 
@@ -9921,8 +10071,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduceWindow(
         if (-window_dim.padding_low() >= dim_size ||
             -window_dim.padding_high() >= dim_size) {
           return ReplaceWithNewInstruction(
-              reduce_window, HloInstruction::CreateBroadcast(
-                                 reduce_window->shape(), init_value, {}));
+              reduce_window,
+              HloInstruction::CreateBroadcast(reduce_window->shape(),
+                                              init_value, {}),
+              /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
         }
         start_indices.push_back(
             std::max<int64_t>(-window_dim.padding_low(), 0));
@@ -9996,7 +10148,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduceWindow(
           /*reduce_computation=*/function));
       return ReplaceWithNewInstruction(
           reduce_window,
-          HloInstruction::CreateReshape(reduce_window->shape(), reduce));
+          HloInstruction::CreateReshape(reduce_window->shape(), reduce),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
   }
 
@@ -10182,20 +10335,24 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduceWindow(
       return hlo->AddInstruction(std::move(x));
     };
     return ReplaceWithNewInstruction(
-        reduce_window, HloInstruction::CreateBroadcastSequence(
-                           /*output_shape=*/reduce_window->shape(),
-                           /*operand=*/new_reduce_window_operand, fadd));
+        reduce_window,
+        HloInstruction::CreateBroadcastSequence(
+            /*output_shape=*/reduce_window->shape(),
+            /*operand=*/new_reduce_window_operand, fadd),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   // Carry out the folding of the pad into reduce_window.
   VLOG(10) << "Folding pad into reduce-window.";
   return ReplaceWithNewInstruction(
-      reduce_window, HloInstruction::CreateReduceWindow(
-                         /*shape=*/reduce_window->shape(),
-                         /*operand=*/new_reduce_window_operand,
-                         /*init_value=*/reduce_window->mutable_operand(1),
-                         /*window=*/new_window,
-                         /*reduce_computation=*/function));
+      reduce_window,
+      HloInstruction::CreateReduceWindow(
+          /*shape=*/reduce_window->shape(),
+          /*operand=*/new_reduce_window_operand,
+          /*init_value=*/reduce_window->mutable_operand(1),
+          /*window=*/new_window,
+          /*reduce_computation=*/function),
+      /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
 }
 
 absl::Status AlgebraicSimplifierVisitor::HandleSelect(HloInstruction* select) {
@@ -10222,7 +10379,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleSelect(HloInstruction* select) {
     return ReplaceWithNewInstruction(
         select,
         HloInstruction::CreateTernary(select->shape(), HloOpcode::kSelect,
-                                      pred_operand, on_false, on_true));
+                                      pred_operand, on_false, on_true),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
   // select(PRED, PRED, PRED)
   if (ShapeUtil::HasPrimitiveType(select->shape(), xla::PRED)) {
@@ -10256,14 +10414,18 @@ absl::Status AlgebraicSimplifierVisitor::HandleSelect(HloInstruction* select) {
       if (cmp_dir == ComparisonDirection::kGt ||
           cmp_dir == ComparisonDirection::kGe) {
         return ReplaceWithNewInstruction(
-            select, HloInstruction::CreateBinary(select->shape(),
-                                                 HloOpcode::kOr, lhs, rhs));
+            select,
+            HloInstruction::CreateBinary(select->shape(), HloOpcode::kOr, lhs,
+                                         rhs),
+            /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
       }
       if (cmp_dir == ComparisonDirection::kLt ||
           cmp_dir == ComparisonDirection::kLe) {
         return ReplaceWithNewInstruction(
-            select, HloInstruction::CreateBinary(select->shape(),
-                                                 HloOpcode::kAnd, lhs, rhs));
+            select,
+            HloInstruction::CreateBinary(select->shape(), HloOpcode::kAnd, lhs,
+                                         rhs),
+            /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
       }
       if (cmp_dir == ComparisonDirection::kEq) {
         return ReplaceInstruction(select, rhs);
@@ -10314,7 +10476,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleSelect(HloInstruction* select) {
     std::unique_ptr<HloInstruction> new_xs =
         HloInstruction::CreateDynamicUpdateSlice(select->shape(), xs, new_x2,
                                                  i);
-    return ReplaceWithNewInstruction(select, std::move(new_xs));
+    return ReplaceWithNewInstruction(select, std::move(new_xs),
+                                     /*preserve_sharding=*/false,
+                                     /*relay_control_dependency=*/true);
   }
 
   return absl::OkStatus();
@@ -10335,10 +10499,12 @@ absl::Status AlgebraicSimplifierVisitor::HandleScatter(HloInstruction* hlo) {
       SameShape(scatter, scatter->scatter_operands()[0]) &&
       SameShape(scatter, scatter->scatter_updates()[0])) {
     return ReplaceWithNewInstruction(
-        scatter, HloInstruction::CreateMap(scatter->shape(),
-                                           {scatter->scatter_operands()[0],
-                                            scatter->scatter_updates()[0]},
-                                           scatter->to_apply()));
+        scatter,
+        HloInstruction::CreateMap(
+            scatter->shape(),
+            {scatter->scatter_operands()[0], scatter->scatter_updates()[0]},
+            scatter->to_apply()),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
   return absl::OkStatus();
 }
@@ -10353,7 +10519,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleSort(HloInstruction* sort) {
     }
     // If it is key/value sort, the output of sort is a tuple.
     return ReplaceWithNewInstruction(
-        sort, HloInstruction::CreateTuple(sort->operands()));
+        sort, HloInstruction::CreateTuple(sort->operands()),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
   return absl::OkStatus();
 }
@@ -10378,12 +10545,15 @@ absl::Status AlgebraicSimplifierVisitor::HandleSqrt(HloInstruction* sqrt) {
               abs_shape, HloOpcode::kAbs, sqrt_operand->mutable_operand(0)));
 
       return ReplaceWithNewInstruction(
-          sqrt, HloInstruction::CreateConvert(sqrt_operand->shape(), abs));
+          sqrt, HloInstruction::CreateConvert(sqrt_operand->shape(), abs),
+          /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
     }
     return ReplaceWithNewInstruction(
-        sqrt, HloInstruction::CreateUnary(
-                  sqrt_operand->mutable_operand(0)->shape(), HloOpcode::kAbs,
-                  sqrt_operand->mutable_operand(0)));
+        sqrt,
+        HloInstruction::CreateUnary(sqrt_operand->mutable_operand(0)->shape(),
+                                    HloOpcode::kAbs,
+                                    sqrt_operand->mutable_operand(0)),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
   return absl::OkStatus();
 }
@@ -10486,7 +10656,9 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::TryFoldTransposeIntoScatter(
       scatter->unique_indices());
 
   ABSL_RETURN_IF_ERROR(
-      ReplaceWithNewInstruction(transpose, std::move(new_scatter)));
+      ReplaceWithNewInstruction(transpose, std::move(new_scatter),
+                                /*preserve_sharding=*/false,
+                                /*relay_control_dependency=*/true));
   return true;
 }
 
@@ -10509,10 +10681,12 @@ absl::Status AlgebraicSimplifierVisitor::HandleTranspose(
 
   if (HloOpcode::kTranspose == operand->opcode()) {
     return ReplaceWithNewInstruction(
-        transpose, HloInstruction::CreateTranspose(
-                       transpose->shape(), operand->mutable_operand(0),
-                       ComposePermutations(operand->dimensions(),
-                                           transpose->dimensions())));
+        transpose,
+        HloInstruction::CreateTranspose(
+            transpose->shape(), operand->mutable_operand(0),
+            ComposePermutations(operand->dimensions(),
+                                transpose->dimensions())),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   ABSL_ASSIGN_OR_RETURN(bool chain_removed,
@@ -10581,7 +10755,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleTranspose(
         transpose,
         HloInstruction::CreateDot(
             transpose->shape(), /*lhs=*/rhs, /*rhs=*/lhs, new_dnums,
-            SwapOperandsInDotPrecisionConfig(dot->precision_config()))));
+            SwapOperandsInDotPrecisionConfig(dot->precision_config())),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true));
     return true;
   };
   ABSL_ASSIGN_OR_RETURN(bool did_transpose_of_dot, do_transpose_of_dot());
@@ -10658,8 +10833,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleTranspose(
   // permuted.
   if (OnlyPermutesDegenerateDims(transpose->shape(), transpose->dimensions())) {
     return ReplaceWithNewInstruction(
-        transpose, HloInstruction::CreateReshape(
-                       transpose->shape(), transpose->mutable_operand(0)));
+        transpose,
+        HloInstruction::CreateReshape(transpose->shape(),
+                                      transpose->mutable_operand(0)),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
 
   if (operand->opcode() == HloOpcode::kRng && operand->user_count() == 1) {
@@ -10894,8 +11071,9 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::FoldConvInputPad(
     auto new_conv =
         convolution->CloneWithNewOperands(convolution->shape(), {a, b});
     new_conv->set_window(new_window);
-    ABSL_RETURN_IF_ERROR(
-        ReplaceWithNewInstruction(convolution, std::move(new_conv)));
+    ABSL_RETURN_IF_ERROR(ReplaceWithNewInstruction(
+        convolution, std::move(new_conv), /*preserve_sharding=*/false,
+        /*relay_control_dependency=*/true));
     return true;
   }
   return false;
@@ -10966,7 +11144,9 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::FoldConvFilterPad(
       convolution->shape(), {lhs, rhs->mutable_operand(0)});
   new_conv->set_window(new_window);
   ABSL_RETURN_IF_ERROR(
-      ReplaceWithNewInstruction(convolution, std::move(new_conv)));
+      ReplaceWithNewInstruction(convolution, std::move(new_conv),
+                                /*preserve_sharding=*/false,
+                                /*relay_control_dependency=*/true));
   return true;
 }
 
@@ -11375,11 +11555,15 @@ absl::Status AlgebraicSimplifierVisitor::HandleMap(HloInstruction* map) {
     }
     auto clone = map_root->CloneWithNewOperands(map_root->shape(), {});
     if (ShapeUtil::IsScalar(map->shape())) {
-      return ReplaceWithNewInstruction(map, std::move(clone));
+      return ReplaceWithNewInstruction(map, std::move(clone),
+                                       /*preserve_sharding=*/false,
+                                       /*relay_control_dependency=*/true);
     }
     return ReplaceWithNewInstruction(
-        map, HloInstruction::CreateBroadcast(
-                 map->shape(), map->AddInstruction(std::move(clone)), {}));
+        map,
+        HloInstruction::CreateBroadcast(
+            map->shape(), map->AddInstruction(std::move(clone)), {}),
+        /*preserve_sharding=*/false, /*relay_control_dependency=*/true);
   }
   // Inline the map if the map computation only contains an elementwise
   // operation that can accept arbitrary shapes.
@@ -11395,7 +11579,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleMap(HloInstruction* map) {
         map->mutable_operand(root_operand->parameter_number()));
   }
   auto clone = map_root->CloneWithNewOperands(map->shape(), new_operands);
-  return ReplaceWithNewInstruction(map, std::move(clone));
+  return ReplaceWithNewInstruction(map, std::move(clone),
+                                   /*preserve_sharding=*/false,
+                                   /*relay_control_dependency=*/true);
 }
 
 absl::StatusOr<bool> AlgebraicSimplifier::RunImpl(
@@ -11443,10 +11629,12 @@ absl::Status AlgebraicSimplifierVisitor::HandleConditional(
         conditional,
         HloInstruction::CreateConditional(
             conditional->shape(), pred->mutable_operand(0),
-            conditional->mutable_operand(2),          // True Op (Branch 1)
-            conditional->branch_computations()[1],    // True Comp (Branch 1)
-            conditional->mutable_operand(1),          // False Op (Branch 0)
-            conditional->branch_computations()[0]));  // False Comp (Branch 0)
+            conditional->mutable_operand(2),        // True Op (Branch 1)
+            conditional->branch_computations()[1],  // True Comp (Branch 1)
+            conditional->mutable_operand(1),        // False Op (Branch 0)
+            conditional->branch_computations()[0]),
+        /*preserve_sharding=*/false,
+        /*relay_control_dependency=*/true);  // False Comp (Branch 0)
   }
 
   return absl::OkStatus();
