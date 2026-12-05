@@ -198,9 +198,68 @@ absl::Status ShapeVerifier::HandleCopy(HloInstruction* copy) {
 
 namespace {
 
-// Checks that the block scale of operand `values_idx` has the rank of the
-// operand. Without explicit block sizes each scale dimension must evenly divide
-// the operand's; explicit block sizes must be positive, one per dimension.
+// Computes the effective scale extent along each data operand dimension.
+// When `scale_subdimensions` is empty, the scale must have the same rank as the
+// data operand and extents are its dimensions directly. Otherwise,
+// `scale_subdimensions` must have one entry per data dimension and form a
+// permutation of [0, rank(scale)), with each extent equal to the product of the
+// corresponding scale dimensions (1 for an empty list).
+absl::StatusOr<std::vector<int64_t>> ComputeBlockScaleExtents(
+    const HloInstruction* hlo, int64_t values_idx, const Shape& values,
+    const Shape& scale,
+    const BlockScalingConfig::TensorBlockScalingConfig& config) {
+  const int64_t rank = values.dimensions().size();
+  const int64_t scale_rank = scale.dimensions().size();
+  if (config.scale_subdimensions().empty()) {
+    if (scale_rank != rank) {
+      return InvalidArgument(
+          "Block scale %s must have the same rank as operand %d %s in %s",
+          ShapeUtil::HumanString(scale), values_idx,
+          ShapeUtil::HumanString(values), hlo->ToString());
+    }
+    return std::vector<int64_t>(scale.dimensions().begin(),
+                                scale.dimensions().end());
+  }
+  if (config.scale_subdimensions_size() != rank) {
+    return InvalidArgument(
+        "Block scaling scale_subdimensions for operand %d must have %d "
+        "entries, got %d in %s",
+        values_idx, rank, config.scale_subdimensions_size(), hlo->ToString());
+  }
+  std::vector<bool> seen(scale_rank, false);
+  int64_t seen_count = 0;
+  std::vector<int64_t> extents(rank, 1);
+  for (int64_t d = 0; d < rank; ++d) {
+    for (int64_t s : config.scale_subdimensions(d).dimensions()) {
+      if (s < 0 || s >= scale_rank) {
+        return InvalidArgument(
+            "Block scaling scale_subdimensions index %d for operand %d out of "
+            "bounds [0, %d) in %s",
+            s, values_idx, scale_rank, hlo->ToString());
+      }
+      if (seen[s]) {
+        return InvalidArgument(
+            "Duplicate scale_subdimensions index %d for operand %d in %s", s,
+            values_idx, hlo->ToString());
+      }
+      seen[s] = true;
+      ++seen_count;
+      extents[d] *= scale.dimensions(s);
+    }
+  }
+  if (seen_count != scale_rank) {
+    return InvalidArgument(
+        "Block scaling scale_subdimensions for operand %d must be a "
+        "permutation of [0, %d), referenced %d dimensions in %s",
+        values_idx, scale_rank, seen_count, hlo->ToString());
+  }
+  return extents;
+}
+
+// Checks that the block scale of operand `values_idx` matches its shape and
+// config. Without explicit block sizes each scale extent must evenly divide the
+// operand's dimension; explicit block sizes must be positive, one per
+// dimension.
 absl::Status VerifyBlockScaleShape(
     const HloInstruction* hlo, int64_t values_idx,
     const BlockScalingConfig::TensorBlockScalingConfig& config) {
@@ -212,12 +271,9 @@ absl::Status VerifyBlockScaleShape(
         ShapeUtil::HumanString(values), hlo->ToString());
   }
   const int64_t rank = values.dimensions().size();
-  if (scale.dimensions().size() != rank) {
-    return InvalidArgument(
-        "Block scale %s must have the same rank as operand %d %s in %s",
-        ShapeUtil::HumanString(scale), values_idx,
-        ShapeUtil::HumanString(values), hlo->ToString());
-  }
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<int64_t> scale_extents,
+      ComputeBlockScaleExtents(hlo, values_idx, values, scale, config));
   absl::Span<const int64_t> block_sizes = config.block_sizes();
   if (!block_sizes.empty() && block_sizes.size() != rank) {
     return InvalidArgument(
@@ -226,7 +282,7 @@ absl::Status VerifyBlockScaleShape(
         values_idx, rank, block_sizes.size(), hlo->ToString());
   }
   for (int64_t d = 0; d < rank; ++d) {
-    const int64_t scale_dim = scale.dimensions(d);
+    const int64_t scale_dim = scale_extents[d];
     const int64_t values_dim = values.dimensions(d);
     if (block_sizes.empty()) {
       if (scale_dim <= 0 || values_dim % scale_dim != 0) {
