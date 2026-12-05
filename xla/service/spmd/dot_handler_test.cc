@@ -591,6 +591,108 @@ ENTRY main {
   }
 }
 
+TEST_P(DotHandlerTest, ContractingGroupBatchParallelOverlappingSliceDim) {
+  struct Case {
+    absl::string_view name;
+    absl::string_view hlo;
+    int64_t expected_dot_batch_size;
+  };
+  static constexpr Case kCases[] = {
+      {"lhs_nc_b8",
+       R"(
+HloModule lhs_nc_b8
+ENTRY entry {
+  lhs = f32[8,8,8]{2,1,0} parameter(0), sharding={devices=[4,1,2]<=[2,4]T(1,0)}
+  rhs = f32[8,8,8]{2,1,0} parameter(1), sharding={devices=[4,2,1]<=[2,4]T(1,0)}
+  ROOT dot = f32[8,8,8]{2,1,0} dot(lhs, rhs),
+      lhs_batch_dims={0}, lhs_contracting_dims={2},
+      rhs_batch_dims={0}, rhs_contracting_dims={1},
+      sharding={devices=[2,4,1]<=[8]}
+})",
+       8},
+      {"rhs_nc_b8",
+       R"(
+HloModule rhs_nc_b8
+ENTRY entry {
+  lhs = f32[8,8,8]{2,1,0} parameter(0), sharding={devices=[4,1,2]<=[2,4]T(1,0)}
+  rhs = f32[8,8,8]{2,1,0} parameter(1), sharding={devices=[4,2,1]<=[2,4]T(1,0)}
+  ROOT dot = f32[8,8,8]{2,1,0} dot(lhs, rhs),
+      lhs_batch_dims={0}, lhs_contracting_dims={2},
+      rhs_batch_dims={0}, rhs_contracting_dims={1},
+      sharding={devices=[2,1,4]<=[8]}
+})",
+       8},
+      {"small_b4",
+       R"(
+HloModule small_b4
+ENTRY entry {
+  lhs = f32[4,8,8]{2,1,0} parameter(0), sharding={devices=[4,1,2]<=[2,4]T(1,0)}
+  rhs = f32[4,8,8]{2,1,0} parameter(1), sharding={devices=[4,2,1]<=[2,4]T(1,0)}
+  ROOT dot = f32[4,8,8]{2,1,0} dot(lhs, rhs),
+      lhs_batch_dims={0}, lhs_contracting_dims={2},
+      rhs_batch_dims={0}, rhs_contracting_dims={1},
+      sharding={devices=[2,4,1]<=[8]}
+})",
+       4},
+      {"uneven_b6",
+       R"(
+HloModule uneven_b6
+ENTRY entry {
+  lhs = f32[6,8,8]{2,1,0} parameter(0), sharding={devices=[4,1,2]<=[2,4]T(1,0)}
+  rhs = f32[6,8,8]{2,1,0} parameter(1), sharding={devices=[4,2,1]<=[2,4]T(1,0)}
+  ROOT dot = f32[6,8,8]{2,1,0} dot(lhs, rhs),
+      lhs_batch_dims={0}, lhs_contracting_dims={2},
+      rhs_batch_dims={0}, rhs_contracting_dims={1},
+      sharding={devices=[2,4,1]<=[8]}
+})",
+       6},
+      {"multi_batch_4x2",
+       R"(
+HloModule multi_batch_4x2
+ENTRY entry {
+  lhs = f32[4,2,8,8]{3,2,1,0} parameter(0), sharding={devices=[2,2,1,2]<=[2,4]T(1,0)}
+  rhs = f32[4,2,8,8]{3,2,1,0} parameter(1), sharding={devices=[2,2,2,1]<=[2,4]T(1,0)}
+  ROOT dot = f32[4,2,8,8]{3,2,1,0} dot(lhs, rhs),
+      lhs_batch_dims={0,1}, lhs_contracting_dims={3},
+      rhs_batch_dims={0,1}, rhs_contracting_dims={2},
+      sharding={devices=[2,1,4,1]<=[8]}
+})",
+       4},
+  };
+  for (const Case& c : kCases) {
+    SCOPED_TRACE(c.name);
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionComputation(c.hlo, /*num_partitions=*/8));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    EXPECT_EQ(root->opcode(), HloOpcode::kDynamicSlice);
+    const HloInstruction* dot = FindInstruction(module.get(), HloOpcode::kDot);
+    ASSERT_NE(dot, nullptr);
+    EXPECT_EQ(dot->shape().dimensions(0), c.expected_dot_batch_size);
+    EXPECT_EQ(
+        CountInstructions(*module->entry_computation(), HloOpcode::kAllReduce),
+        1);
+  }
+}
+
+TEST_P(DotHandlerTest, ContractingGroupBatchParallelDisjointSliceDimPreserved) {
+  absl::string_view hlo = R"(
+HloModule disjoint_slice
+ENTRY entry {
+  lhs = f32[8,8,8]{2,1,0} parameter(0), sharding={devices=[4,1,2]<=[2,4]T(1,0)}
+  rhs = f32[8,8,8]{2,1,0} parameter(1), sharding={devices=[4,2,1]<=[2,4]T(1,0)}
+  ROOT dot = f32[8,8,8]{2,1,0} dot(lhs, rhs),
+      lhs_batch_dims={0}, lhs_contracting_dims={2},
+      rhs_batch_dims={0}, rhs_contracting_dims={1},
+      sharding={devices=[1,2,4]<=[8]}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo, /*num_partitions=*/8));
+  const HloInstruction* dot = FindInstruction(module.get(), HloOpcode::kDot);
+  ASSERT_NE(dot, nullptr);
+  EXPECT_EQ(dot->shape().dimensions(0), 2);
+}
+
 TEST_P(DotHandlerTest, MXCustomCall_BatchAndBatch) {
   absl::string_view hlo_string = R"(
 HloModule module
