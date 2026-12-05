@@ -1786,5 +1786,62 @@ ENTRY main {
             &analysis->GetUniqueBufferAt(dus));
 }
 
+TEST_F(HloAliasAnalysisTest, CustomCallTupleAliasingUnifiesLeafBuffers) {
+  absl::string_view hlo_string = R"(
+HloModule TupleCustomCallAlias
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[8] parameter(1)
+  start = ((f32[4], f32[8]), (f32[4], f32[8])) custom-call(p0, p1),
+      custom_call_target="AllocateBuffer"
+  ctx = (f32[4], f32[8]) get-tuple-element(start), index=0
+  out = (f32[4], f32[8]) get-tuple-element(start), index=1
+  t = ((f32[4], f32[8]), (f32[4], f32[8])) tuple(ctx, out)
+  ROOT done = (f32[4], f32[8]) custom-call(t),
+      custom_call_target="AllocateBuffer",
+      output_to_operand_aliasing={{}: (0, {1})}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_string));
+  HloAliasAnalysis& analysis = RunAnalysis();
+  const HloInstruction* start = FindInstruction(module_.get(), "start");
+  const HloInstruction* done = FindInstruction(module_.get(), "done");
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(start, {1, 0}),
+            &analysis.GetUniqueBufferAt(done, {0}));
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(start, {1, 1}),
+            &analysis.GetUniqueBufferAt(done, {1}));
+}
+
+TEST_F(HloAliasAnalysisTest,
+       CustomCallNestedSubtupleOverrideKeepsOverriddenBuffersDistinct) {
+  absl::string_view hlo_string = R"(
+HloModule NestedSubtupleOverrideAlias
+
+ENTRY main {
+  p0 = (f32[4], (f32[8], f32[16])) parameter(0)
+  p1 = (f32[8], f32[16]) parameter(1)
+  ROOT cc = (f32[4], (f32[8], f32[16])) custom-call(p0, p1),
+      custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {}), {1}: (1, {})}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_string));
+  HloAliasAnalysis& analysis = RunAnalysis();
+  const HloInstruction* p0 = FindInstruction(module_.get(), "p0");
+  const HloInstruction* p1 = FindInstruction(module_.get(), "p1");
+  const HloInstruction* cc = FindInstruction(module_.get(), "cc");
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p0, {0}),
+            &analysis.GetUniqueBufferAt(cc, {0}));
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p1, {0}),
+            &analysis.GetUniqueBufferAt(cc, {1, 0}));
+  EXPECT_EQ(&analysis.GetUniqueBufferAt(p1, {1}),
+            &analysis.GetUniqueBufferAt(cc, {1, 1}));
+  EXPECT_NE(&analysis.GetUniqueBufferAt(p0, {1, 0}),
+            &analysis.GetUniqueBufferAt(p1, {0}));
+  EXPECT_NE(&analysis.GetUniqueBufferAt(p0, {1, 1}),
+            &analysis.GetUniqueBufferAt(p1, {1}));
+}
+
 }  // namespace
 }  // namespace xla
