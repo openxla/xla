@@ -93,6 +93,12 @@ struct GpuClientOptions {
 
   // Whether to create a "swap" memory space for each addressable device.
   bool enable_swap_memory_space = false;
+
+  // Share of the device-to-device copy streams reserved for transfers that
+  // have nothing left to wait on the GPU. 0 reserves none. If the
+  // XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION environment variable is set, it is
+  // used instead of this value.
+  double ready_d2d_stream_fraction = 0.0;
 };
 
 }  //  namespace xla
