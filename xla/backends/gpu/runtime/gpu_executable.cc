@@ -824,8 +824,21 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
   int64_t p2p_max_nchannels = debug_options.xla_gpu_nccl_p2p_max_nchannels();
   bool use_highest_priority_for_async_stream =
       debug_options.xla_gpu_enable_highest_priority_async_stream();
-  bool nccl_window_symmetric =
-      debug_options.xla_gpu_experimental_nccl_window_symmetric();
+  std::optional<bool> nccl_window_symmetric;
+  if (debug_options.has_xla_gpu_experimental_nccl_window_symmetric()) {
+    nccl_window_symmetric =
+        debug_options.xla_gpu_experimental_nccl_window_symmetric();
+  }
+  // A symmetric window can hold default memory, where offsets differ by rank.
+  bool all_collectives_use_symmetric_memory =
+      // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
+      debug_options.xla_gpu_experimental_enable_nccl_symmetric_buffers() ||
+      absl::c_any_of(
+          SymmetricMemoryFilters(debug_options),
+          [](const DebugOptions::CollectiveFilter& filter) {
+            return filter.collective() == DebugOptions::ALLCOLLECTIVES &&
+                   !filter.has_max_size_bytes() && !filter.has_op_type();
+          });
 
   se::Stream* main_stream = run_options->stream();
   se::StreamExecutor* executor = main_stream->parent();
@@ -1015,11 +1028,11 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
                                  : main_stream->parent()->device_ordinal();
   ABSL_ASSIGN_OR_RETURN(
       CollectiveParams collective_params,
-      CollectiveParams::Create(*run_options, communication_streams.streams,
-                               LocalDeviceId(device_ordinal),
-                               collective_max_nchannels, p2p_max_nchannels,
-                               collective_use_minimal_resource,
-                               nccl_window_symmetric));
+      CollectiveParams::Create(
+          *run_options, communication_streams.streams,
+          LocalDeviceId(device_ordinal), collective_max_nchannels,
+          p2p_max_nchannels, collective_use_minimal_resource,
+          nccl_window_symmetric, all_collectives_use_symmetric_memory));
   collective_params.cache_nccl_window_in_communicator =
       debug_options.xla_gpu_experimental_cache_nccl_window_in_communicator();
 
@@ -1864,8 +1877,10 @@ GpuExecutable::ModuleConfigMetadataFromProto(
     metadata.debug_options.set_xla_dump_to(
         load_time_debug_options.xla_dump_to());
   }
-  if (load_time_debug_options.xla_gpu_experimental_nccl_window_symmetric()) {
-    metadata.debug_options.set_xla_gpu_experimental_nccl_window_symmetric(true);
+  if (load_time_debug_options
+          .has_xla_gpu_experimental_nccl_window_symmetric()) {
+    metadata.debug_options.set_xla_gpu_experimental_nccl_window_symmetric(
+        load_time_debug_options.xla_gpu_experimental_nccl_window_symmetric());
   }
 
   metadata.slice_size = config.partition_size();
@@ -1926,10 +1941,12 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
           .mutable_debug_options()
           .set_xla_dump_to(params.debug_options.xla_dump_to());
     }
-    if (params.debug_options.xla_gpu_experimental_nccl_window_symmetric()) {
+    if (params.debug_options.has_xla_gpu_experimental_nccl_window_symmetric()) {
       params.debug_module->mutable_config()
           .mutable_debug_options()
-          .set_xla_gpu_experimental_nccl_window_symmetric(true);
+          .set_xla_gpu_experimental_nccl_window_symmetric(
+              params.debug_options
+                  .xla_gpu_experimental_nccl_window_symmetric());
     }
   }
 
