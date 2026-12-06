@@ -693,6 +693,10 @@ Shape ShapeUtil::PrependMajorDimension(int64_t bound, Shape shape) {
   return primitive_util::IsComplexType(shape.element_type());
 }
 
+/* static */ bool ShapeUtil::TouchesStorageComplexTypes(const Shape& shape) {
+  return HasPrimitiveType(shape, C32) || HasPrimitiveType(shape, BC32);
+}
+
 /* static */ bool ShapeUtil::ElementIsFloating(const Shape& shape) {
   return primitive_util::IsFloatingPointType(shape.element_type());
 }

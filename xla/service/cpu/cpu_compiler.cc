@@ -1442,6 +1442,7 @@ CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module,
     return TraceMeEncode("CpuCompiler::CompileCpuExecutable",
                          {{"name", module->name()}});
   });
+  ABSL_RETURN_IF_ERROR(VerifyNoUnsupportedStorageComplexTypes(*module, "CPU"));
 
   ModuleHook pre_optimization_ir_hook;
   ModuleHook post_optimization_ir_hook;

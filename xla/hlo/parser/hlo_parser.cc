@@ -5270,22 +5270,21 @@ uint64_t GetNanPayload(T val) {
 template <typename LiteralNativeT, typename LiteralComponentT>
 LiteralNativeT LiteralNativeFromRealImag(LiteralComponentT real,
                                          LiteralComponentT imag) {
-  if constexpr (std::is_same_v<LiteralNativeT,
-                               std::complex<LiteralComponentT>>) {
+  if constexpr (is_complex_v<LiteralNativeT>) {
     return LiteralNativeT(real, imag);
   } else {
     return real;
   }
 }
 
-template <typename T>
+template <typename T, typename = void>
 struct ComponentType {
   using Type = T;
 };
 
 template <typename T>
-struct ComponentType<std::complex<T>> {
-  using Type = T;
+struct ComponentType<T, std::enable_if_t<is_complex_v<T>>> {
+  using Type = typename T::value_type;
 };
 
 template <typename T>
@@ -5377,8 +5376,7 @@ template <typename LiteralNativeT>
 bool HloParserImpl::CheckParsedValueIsInRange(LocTy loc,
                                               std::complex<double> value) {
   // e.g. `float` for std::complex<float>
-  using LiteralComplexComponentT =
-      decltype(std::real(std::declval<LiteralNativeT>()));
+  using LiteralComplexComponentT = typename ComponentType<LiteralNativeT>::Type;
 
   // We could do simply
   //
