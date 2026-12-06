@@ -242,6 +242,16 @@ absl::StatusOr<ExecuteOptionsProto> ExecuteOptions::ToProto() const {
         "serializable");
   }
 
+  if (!wait_events.empty()) {
+    return absl::UnimplementedError(
+        "ExecuteOptions with wait_events is not serializable");
+  }
+
+  if (engine_target != EngineTarget::kDefault) {
+    return absl::UnimplementedError(
+        "ExecuteOptions with non-default engine_target is not serializable");
+  }
+
   proto.set_seed(seed);
   proto.set_use_output_arena(use_output_arena);
 

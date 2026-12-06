@@ -697,6 +697,12 @@ PjRtStreamExecutorExecutableLoadState::LoadRawExecutable(
     tsl::AsyncValueRef<PjRtExecutable> executable,
     const ExecuteOptions& options, size_t host_callback_idx, xla::RunId run_id,
     DeviceAndAssignment device_and_assign, int attempt) {
+  if (options.engine_target != ExecuteOptions::EngineTarget::kDefault) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Unsupported engine_target '", options.engine_target,
+        "' for StreamExecutor execution; only the default engine target is "
+        "supported."));
+  }
   LocalDeviceId local_device_id = device_and_assign.local_device_id;
   int device_ordinal = local_device_id.value();
   auto se_executable = std::move(executable).Cast<StreamExecutorExecutable>();

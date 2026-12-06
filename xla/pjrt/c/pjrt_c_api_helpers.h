@@ -126,6 +126,13 @@ PJRT_HostBufferSemantics ConvertToPjRtHostBufferSemantics(
 xla::PjRtClient::HostBufferSemantics ConvertFromPjRtHostBufferSemantics(
     PJRT_HostBufferSemantics buffer_semantics);
 
+// Conversion helpers between xla::ExecuteOptions::EngineTarget and
+// PJRT_EngineTarget.
+absl::StatusOr<PJRT_EngineTarget> ConvertToPjRtEngineTarget(
+    xla::ExecuteOptions::EngineTarget engine_target);
+absl::StatusOr<xla::ExecuteOptions::EngineTarget> ConvertFromPjRtEngineTarget(
+    PJRT_EngineTarget engine_target);
+
 // Create and return a `Future`  which will be set when `c_event` is ready.
 // This also deletes `c_event` when the `Future` is set.
 xla::Future<> ConvertCEventToCppFuture(PJRT_Event* c_event,
