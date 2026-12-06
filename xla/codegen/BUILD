@@ -220,6 +220,7 @@ cc_library(
         "//xla/codegen/intrinsic:exp",
         "//xla/codegen/intrinsic:fpext",
         "//xla/codegen/intrinsic:fptrunc",
+        "//xla/codegen/intrinsic:intrinsic_list",
         "//xla/codegen/intrinsic:ldexp",
         "//xla/codegen/intrinsic:log1p",
         "//xla/codegen/intrinsic:rsqrt",
