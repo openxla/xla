@@ -13,21 +13,21 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/base/casts.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "tsl/platform/path.h"
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/thunk.h"
@@ -40,6 +40,8 @@ limitations under the License.
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/xla.pb.h"
+#include "tsl/platform/path.h"
+#include "tsl/platform/tensor_float_32_utils.h"
 
 namespace xla::gpu {
 namespace {
@@ -49,6 +51,7 @@ using ::absl_testing::IsOkAndHolds;
 using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::Not;
 using ::testing::StartsWith;
 
 constexpr absl::string_view kAddF32 = R"(
@@ -216,46 +219,113 @@ TEST_F(TensorIrCommandBufferTest, RecordsIntoACommandBuffer) {
   EXPECT_EQ(thunk->kind(), Thunk::Kind::kCommandBuffer);
 }
 
-TEST_F(TensorIrThunkTest, DumpsFusionHloIrAndBytecode) {
-  std::string dump_dir = ::testing::TempDir();
+class TensorIrDumpTest : public TensorIrThunkTest {
+ protected:
+  void SetUp() override {
+    TensorIrThunkTest::SetUp();
+    dump_dir_ = ::testing::TempDir();
+  }
 
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                       ParseAndReturnVerifiedModule(kAddF32));
-  DebugOptions& debug_options =
-      module->mutable_config().mutable_debug_options();
-  debug_options.set_xla_dump_to(dump_dir);
-  debug_options.set_xla_dump_emitter_re("tensor-ir-fusion");
+  void ConfigureDump(std::unique_ptr<VerifiedHloModule>& module) {
+    DebugOptions& debug_options =
+        module->mutable_config().mutable_debug_options();
+    debug_options.set_xla_dump_to(dump_dir_);
+    debug_options.set_xla_dump_emitter_re("tensor-ir-fusion");
+    // The module is moved into the compiler later, so remember what the dump
+    // file names are built from.
+    module_id_ = module->unique_id();
+    module_name_ = module->name();
+  }
 
-  auto read_dump =
-      [&, id = module->unique_id(), name = module->name()](
-          absl::string_view suffix) -> absl::StatusOr<std::string> {
+  // Must be called after `ConfigureDump`.
+  absl::StatusOr<std::string> ReadDumpFile(absl::string_view suffix) {
+    ABSL_RETURN_IF_ERROR(module_id_.has_value()
+                             ? absl::OkStatus()
+                             : absl::FailedPreconditionError(
+                                   "ConfigureDump must be called first"));
     std::string contents;
     ABSL_RETURN_IF_ERROR(tsl::ReadFileToString(
         tsl::Env::Default(),
-        tsl::io::JoinPath(dump_dir, FilenameFor(id, name, "", suffix)),
+        tsl::io::JoinPath(dump_dir_,
+                          FilenameFor(*module_id_, module_name_, "", suffix)),
         &contents));
     return contents;
-  };
+  }
+
+  std::string dump_dir_;
+  std::optional<int> module_id_;
+  std::string module_name_;
+};
+
+TEST_F(TensorIrDumpTest, DumpsFusionHloIrAndBytecode) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kAddF32));
+  ConfigureDump(module);
 
   ASSERT_THAT(CompileToExecutable(std::move(module),
                                   /*run_optimization_passes=*/false),
               IsOk());
 
-  EXPECT_THAT(read_dump("fusion.hlo"),
+  EXPECT_THAT(ReadDumpFile("fusion.hlo"),
               IsOkAndHolds(HasSubstr("fused_computation")));
   EXPECT_THAT(
-      read_dump("fusion.tensor_ir.mlir"),
+      ReadDumpFile("fusion.tensor_ir.mlir"),
       IsOkAndHolds(AllOf(StartsWith("// kernel-target=sm_"),
                          HasSubstr("nv_tensor_ir.graph @fused_computation"))));
-  EXPECT_THAT(read_dump("fusion.cuda_tile.mlir"),
+  EXPECT_THAT(ReadDumpFile("fusion.cuda_tile.mlir"),
               IsOkAndHolds(AllOf(
                   StartsWith("// cuda-tile-translate --mlir-to-cudatilebc "),
                   HasSubstr("\n// tileiras --gpu-name=sm_"),
                   HasSubstr("cuda_tile.module"))));
   constexpr absl::string_view kTileIrBytecodeMagic("\x7fTileIR\0", 8);
-  EXPECT_THAT(read_dump("fusion.tilebc"),
+  EXPECT_THAT(ReadDumpFile("fusion.tilebc"),
               IsOkAndHolds(StartsWith(kTileIrBytecodeMagic)));
 }
+
+class TensorIrDumpParamTest : public TensorIrDumpTest,
+                              public ::testing::WithParamInterface<bool> {};
+
+TEST_P(TensorIrDumpParamTest, TestTF32Support) {
+  const bool enable_tf32 = GetParam();
+
+  bool orig_tf32 = tsl::tensor_float_32_execution_enabled();
+  tsl::enable_tensor_float_32_execution(enable_tf32);
+  absl::Cleanup restore_tf32 = [orig_tf32] {
+    tsl::enable_tensor_float_32_execution(orig_tf32);
+  };
+
+  constexpr absl::string_view kModuleString = R"(
+  fused_computation {
+    p0 = f32[8,32] parameter(0)
+    p1 = f32[32,16] parameter(1)
+    ROOT dot = f32[8,16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}, operand_precision={high,default}
+  }
+
+  ENTRY main {
+    p0 = f32[8,32] parameter(0)
+    p1 = f32[32,16] parameter(1)
+    ROOT fusion = f32[8,16] fusion(p0, p1), kind=kCustom, calls=fused_computation,
+      backend_config={"fusion_backend_config":{"kind":"__tensorir","tensor_ir_fusion_config":{}}}
+  })";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleString));
+  ConfigureDump(module);
+
+  ASSERT_THAT(CompileToExecutable(std::move(module),
+                                  /*run_optimization_passes=*/false),
+              IsOk());
+
+  ASSERT_OK_AND_ASSIGN(std::string mlir_module_string,
+                       ReadDumpFile("fusion.tensor_ir.mlir"));
+  constexpr absl::string_view kTf32Precision = "input_precision = <tf32>";
+  if (enable_tf32) {
+    EXPECT_THAT(mlir_module_string, HasSubstr(kTf32Precision));
+  } else {
+    EXPECT_THAT(mlir_module_string, Not(HasSubstr(kTf32Precision)));
+  }
+}
+INSTANTIATE_TEST_SUITE_P(TF32, TensorIrDumpParamTest, ::testing::Bool());
 
 }  // namespace
 }  // namespace xla::gpu
