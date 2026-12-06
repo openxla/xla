@@ -234,6 +234,8 @@ llvm::Value* GenerateVF32Exp(llvm::IRBuilderBase* b, llvm::Value* input,
   //
   //   log(F32_MAX) = 88.723...
   //   log(2^-126) = -87.337...
+  // Preserve the unclamped input for the explicit overflow check below.
+  llvm::Value* orig_input = input;
   input = clamp(input, -87.8f, 88.8f);
 
   llvm::Value* x = input;
@@ -314,7 +316,20 @@ llvm::Value* GenerateVF32Exp(llvm::IRBuilderBase* b, llvm::Value* input,
   llvm::Value* pow2 = b->CreateBitCast(pow2_bits, vec_ty);
 
   // Return z * 2^n' if -126 <= n' <= 128 and 0 if n' = -127.
-  return fmul(z_scaled, pow2);
+  llvm::Value* result = fmul(z_scaled, pow2);
+
+  // Return +inf explicitly for inputs >= 0x1.62e430p+6f (88.72283935546875f,
+  // the smallest float32 whose exp overflows float32) instead of relying on
+  // the final multiply overflowing. When exp feeds an add/sub in the same
+  // fusion, LLVM can contract that multiply into an FMA, skipping float32
+  // overflow rounding and exposing the clamped exp(88.8) value. Ordered
+  // comparison keeps NaN inputs unaffected.
+  llvm::Value* overflow_threshold = splat_f32(0x1.62e430p+6f);
+  llvm::Value* pos_inf = llvm::ConstantFP::get(
+      vec_ty, llvm::APFloat::getInf(llvm::APFloat::IEEEsingle()));
+  return b->CreateSelect(
+      b->CreateFCmpOGE(orig_input, overflow_threshold, "exp_overflow"), pos_inf,
+      result);
 }
 
 // Generates an IR for computing output value via upcasting to F32:
