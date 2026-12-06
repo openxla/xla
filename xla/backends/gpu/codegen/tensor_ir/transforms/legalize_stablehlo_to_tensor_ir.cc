@@ -271,6 +271,67 @@ struct ClampOpConversion
   }
 };
 
+template <typename SourceOp>
+struct RightShiftOpConversion : public mlir::OpConversionPattern<SourceOp> {
+  using mlir::OpConversionPattern<SourceOp>::OpConversionPattern;
+
+  mlir::LogicalResult matchAndRewrite(
+      SourceOp op, typename SourceOp::Adaptor adaptor,
+      mlir::ConversionPatternRewriter& rewriter) const override {
+    mlir::Type result_type =
+        this->getTypeConverter()->convertType(op.getType());
+    if (!result_type) {
+      return rewriter.notifyMatchFailure(op, "failed to convert result type");
+    }
+
+    auto result_tensor_type =
+        mlir::dyn_cast<mlir::RankedTensorType>(result_type);
+    if (!result_tensor_type) {
+      return rewriter.notifyMatchFailure(op, "expected a ranked tensor type");
+    }
+    mlir::Type element_type = result_tensor_type.getElementType();
+
+    bool has_tensor_ir_native_support = false;
+    if (std::is_same_v<SourceOp, mlir::stablehlo::ShiftRightLogicalOp> &&
+        element_type.isUnsignedInteger()) {
+      has_tensor_ir_native_support = true;
+    }
+
+    if (std::is_same_v<SourceOp, mlir::stablehlo::ShiftRightArithmeticOp> &&
+        element_type.isSignedInteger()) {
+      has_tensor_ir_native_support = true;
+    }
+
+    if (has_tensor_ir_native_support) {
+      rewriter.replaceOpWithNewOp<mlir::nv_tensor_ir::ShiftRightOp>(
+          op, result_type, adaptor.getLhs(), adaptor.getRhs());
+      return mlir::success();
+    }
+
+    unsigned width = element_type.getIntOrFloatBitWidth();
+    auto cvt_signedness = element_type.isSignedInteger()
+                              ? mlir::IntegerType::Unsigned
+                              : mlir::IntegerType::Signed;
+    auto cvt_type = mlir::RankedTensorType::get(
+        result_tensor_type.getShape(),
+        mlir::IntegerType::get(op.getContext(), width, cvt_signedness));
+
+    mlir::Location loc = op.getLoc();
+    mlir::Value cvt_value = mlir::nv_tensor_ir::ConvertOp::create(
+        rewriter, loc, cvt_type, adaptor.getLhs());
+    mlir::Value cvt_shifts = mlir::nv_tensor_ir::ConvertOp::create(
+        rewriter, loc, cvt_type, adaptor.getRhs());
+
+    mlir::Value right_shift = mlir::nv_tensor_ir::ShiftRightOp::create(
+        rewriter, loc, cvt_type, cvt_value, cvt_shifts);
+
+    rewriter.replaceOpWithNewOp<mlir::nv_tensor_ir::ConvertOp>(
+        op, result_tensor_type, right_shift);
+
+    return mlir::success();
+  }
+};
+
 //===----------------------------------------------------------------------===//
 // Structural operations.
 //===----------------------------------------------------------------------===//
@@ -1526,7 +1587,9 @@ void populateLegalizeStablehloToTensorIrPatterns(
                ElementwiseBinaryOpConversion<mlir::stablehlo::AndOp,
                                              mlir::nv_tensor_ir::AndOp>,
                ElementwiseBinaryOpConversion<mlir::stablehlo::OrOp,
-                                             mlir::nv_tensor_ir::OrOp>>(
+                                             mlir::nv_tensor_ir::OrOp>,
+               RightShiftOpConversion<mlir::stablehlo::ShiftRightArithmeticOp>,
+               RightShiftOpConversion<mlir::stablehlo::ShiftRightLogicalOp>>(
       type_converter, context);
 
   // Select, Compare, Convert, and Results.

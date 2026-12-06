@@ -166,3 +166,61 @@ test_or_bitwise {
   %p1 = s32[8,16] parameter(1)
   %out = s32[8,16] or(%p0, %p1)
 }
+
+// -----
+
+// CHECK-LABEL: @test_arithmetic_right_shift_u32
+// CHECK-SAME: %[[ARG0:.*]]: tensor<8x16xui32>, %[[ARG1:.*]]: tensor<8x16xui32>
+// CHECK: %[[CVT_VALUES:.*]] = convert %[[ARG0]] : tensor<8x16xui32> -> tensor<8x16xsi32>
+// CHECK: %[[CVT_SHIFTS:.*]] = convert %[[ARG1]] : tensor<8x16xui32> -> tensor<8x16xsi32>
+// CHECK: %[[OUT:.*]] = shift_right %[[CVT_VALUES]], %[[CVT_SHIFTS]] : tensor<8x16xsi32>
+// CHECK: %[[CVT_OUT:.*]] = convert %[[OUT]] : tensor<8x16xsi32> -> tensor<8x16xui32>
+// CHECK: results %[[CVT_OUT]] : tensor<8x16xui32>
+
+test_arithmetic_right_shift_u32 {
+  %p0 = u32[8,16] parameter(0)
+  %p1 = u32[8,16] parameter(1)
+  %out = u32[8,16] shift-right-arithmetic(%p0, %p1)
+}
+
+// -----
+
+// CHECK-LABEL: @test_arithmetic_right_shift_s32
+// CHECK-SAME: %[[ARG0:.*]]: tensor<8x16xsi32>, %[[ARG1:.*]]: tensor<8x16xsi32>
+// CHECK: %[[OUT:.*]] = shift_right %[[ARG0]], %[[ARG1]]
+// CHECK: results %[[OUT]]
+
+test_arithmetic_right_shift_s32 {
+  %p0 = s32[8,16] parameter(0)
+  %p1 = s32[8,16] parameter(1)
+  %out = s32[8,16] shift-right-arithmetic(%p0, %p1)
+}
+
+// -----
+
+// CHECK-LABEL: @test_logical_right_shift_u32
+// CHECK-SAME: %[[ARG0:.*]]: tensor<8x16xui32>, %[[ARG1:.*]]: tensor<8x16xui32>
+// CHECK: %[[OUT:.*]] = shift_right %[[ARG0]], %[[ARG1]]
+// CHECK: results %[[OUT]]
+
+test_logical_right_shift_u32 {
+  %p0 = u32[8,16] parameter(0)
+  %p1 = u32[8,16] parameter(1)
+  %out = u32[8,16] shift-right-logical(%p0, %p1)
+}
+
+// -----
+
+// CHECK-LABEL: @test_logical_right_shift_s32
+// CHECK-SAME: %[[ARG0:.*]]: tensor<8x16xsi32>, %[[ARG1:.*]]: tensor<8x16xsi32>
+// CHECK: %[[CVT_VALUES:.*]] = convert %[[ARG0]] : tensor<8x16xsi32> -> tensor<8x16xui32>
+// CHECK: %[[CVT_SHIFTS:.*]] = convert %[[ARG1]] : tensor<8x16xsi32> -> tensor<8x16xui32>
+// CHECK: %[[OUT:.*]] = shift_right %[[CVT_VALUES]], %[[CVT_SHIFTS]] : tensor<8x16xui32>
+// CHECK: %[[CVT_OUT:.*]] = convert %[[OUT]] : tensor<8x16xui32> -> tensor<8x16xsi32>
+// CHECK: results %[[CVT_OUT]] : tensor<8x16xsi32>
+
+test_logical_right_shift_s32 {
+  %p0 = s32[8,16] parameter(0)
+  %p1 = s32[8,16] parameter(1)
+  %out = s32[8,16] shift-right-logical(%p0, %p1)
+}
