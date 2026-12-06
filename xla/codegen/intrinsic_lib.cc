@@ -50,8 +50,6 @@ limitations under the License.
 #include "xla/codegen/intrinsic/fpext.h"
 #include "xla/codegen/intrinsic/fptrunc.h"
 #include "xla/codegen/intrinsic/intrinsic.h"
-#include "xla/codegen/intrinsic/ldexp.h"
-#include "xla/codegen/intrinsic/log1p.h"
 #include "xla/codegen/intrinsic/rsqrt.h"
 #include "xla/codegen/intrinsic/string_interner.h"
 #include "xla/codegen/intrinsic/tanh.h"
@@ -128,51 +126,10 @@ class IntrinsicAdapter : public IntrinsicFunction {
 
 IntrinsicFunctionLib::IntrinsicFunctionLib(const IntrinsicOptions& options)
     : options_(options), ir_libraries_(GetCppGenLibraries(options)) {
-  if ((options.device_type == intrinsics::DeviceType::kIntelCpu ||
-       options.device_type == intrinsics::DeviceType::kAmdCpu ||
-       options.device_type == intrinsics::DeviceType::kArmCpu ||
-       options.device_type == intrinsics::DeviceType::kSystemZCpu) &&
-      AreCppGenIntrinsicsAvailable()) {
-    intrinsic_functions_.push_back(
-        std::make_unique<IntrinsicAdapter<intrinsics::YnnLog>>());
-    intrinsic_functions_.push_back(
-        std::make_unique<IntrinsicAdapter<intrinsics::YnnLog1p>>());
-  } else {
-    intrinsic_functions_.push_back(
-        std::make_unique<IntrinsicAdapter<intrinsics::Log1p>>());
-  }
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Ldexp>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Exp>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Exp2>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Expm1>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::FpExt>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::FpTrunc>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Erf>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Rsqrt>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Tanh>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Atan>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Sin>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Cos>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Sinh>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Cosh>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Asin>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Acos>>());
+#define XLA_INTRINSIC(IntrinsicClass, MlirOp) \
+  intrinsic_functions_.push_back(             \
+      std::make_unique<IntrinsicAdapter<intrinsics::IntrinsicClass>>());
+#include "xla/codegen/intrinsic/intrinsic_list.inc"
 }
 
 namespace {
