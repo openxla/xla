@@ -53,6 +53,7 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/kernel_thunk.h"
 #include "xla/backends/cpu/runtime/logical_id_thunk.h"
 #include "xla/backends/cpu/runtime/outfeed_thunk.h"
+#include "xla/backends/cpu/runtime/ragged_all_to_all_thunk.h"
 #include "xla/backends/cpu/runtime/reduce_scatter_thunk.h"
 #include "xla/backends/cpu/runtime/rng_seed_thunk.h"
 #include "xla/backends/cpu/runtime/rng_state_resource.h"
@@ -168,6 +169,8 @@ class ThunkSequenceSerdesTest : public ::testing::Test {
     ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(),
                           CreateAllReduceThunk());
     ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(), CreateAllToAllThunk());
+    ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(),
+                          CreateRaggedAllToAllThunk());
     ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(),
                           CreateReduceScatterThunk());
     ABSL_ASSIGN_OR_RETURN(thunk_sequence.emplace_back(), CreateCallThunk());
@@ -305,6 +308,28 @@ class ThunkSequenceSerdesTest : public ::testing::Test {
             /*communicator_resource=*/communicator_resource,
         },
         /*single_replica=*/false);
+  }
+
+  absl::StatusOr<std::unique_ptr<Thunk>> CreateRaggedAllToAllThunk() {
+    const size_t first = buffer_allocations_.size();
+    ABSL_RETURN_IF_ERROR(AddBufferAllocations(7));
+    const Shape rows = literals_[first].shape();
+    const Shape indices = LiteralUtil::CreateFull<int32_t>({2}, 0).shape();
+    CollectiveThunk::OpBuffers buffers;
+    for (size_t index = 0; index < 6; ++index) {
+      buffers.source_buffers.push_back(
+          CreateBufferAllocationSlice(buffer_allocations_[first + index]));
+      buffers.source_shapes.push_back(index < 2 ? rows : indices);
+    }
+    buffers.destination_buffers.push_back(
+        CreateBufferAllocationSlice(buffer_allocations_[first + 6]));
+    buffers.destination_shapes.push_back(rows);
+    return RaggedAllToAllThunk::Create(
+        Thunk::Info(),
+        {/*op_id=*/0, /*has_channel_id=*/false,
+         /*use_global_device_ids=*/std::nullopt, /*group=*/{}},
+        std::move(buffers),
+        {Resource::Create(Resource::Kind::kCollectiveCommunicator)});
   }
 
   absl::StatusOr<std::unique_ptr<Thunk>> CreateAllToAllThunk(
@@ -1184,6 +1209,8 @@ class ThunkSequenceSerdesTest : public ::testing::Test {
         return VerifyAllToAllThunkEquality(
             absl::down_cast<const AllToAllThunk&>(thunk_1),
             absl::down_cast<const AllToAllThunk&>(thunk_2));
+      case CollectiveThunk::CollectiveKind::kRaggedAllToAll:
+        return true;
       case CollectiveThunk::CollectiveKind::kReduceScatter:
         return VerifyReduceScatterThunkEquality(
             absl::down_cast<const ReduceScatterThunk&>(thunk_1),
