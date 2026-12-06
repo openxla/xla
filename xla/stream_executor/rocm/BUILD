@@ -1406,7 +1406,6 @@ cc_library(
         "rocm-only",
     ],
     deps = [
-        "@com_google_absl//absl/status",
         "@local_config_rocm//rocm:rocm_headers",
     ],
 )
@@ -1423,12 +1422,8 @@ cc_library(
     ],
     deps = [
         ":cub_sort_kernel_rocm_header",
-        ":rocm_status",
-        "@com_google_absl//absl/status",
-        "@eigen_archive//:eigen3",
         "@local_config_rocm//rocm:rocm_headers",
         "@local_config_rocm//rocm:rocprim",
-        "@tsl//tsl/platform:bfloat16",
     ],
     alwayslink = 1,
 ) for typename in get_cub_sort_kernel_types()]
@@ -1447,6 +1442,7 @@ cc_library(
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/backends/gpu/ffi",
+        "//xla/backends/gpu/libraries/cub:cub_sort_utils",
         "//xla/ffi",
         "//xla/ffi:ffi_api",
         "//xla/service/gpu:cublas_cudnn",
@@ -1460,6 +1456,28 @@ cc_library(
         for typename in get_cub_sort_kernel_types()
     ],
     alwayslink = 1,
+)
+
+xla_test(
+    name = "cub_sort_kernel_rocm_test",
+    srcs = ["cub_sort_kernel_rocm_test.cc"],
+    backends = AMD_GPU_DEFAULT_BACKENDS,
+    # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
+    tags = ["rocm-only"],
+    deps = [
+        ":cub_sort_kernel_rocm",
+        ":cub_sort_kernel_rocm_header",
+        ":rocm_status",
+        "//xla/stream_executor:device_address",
+        "//xla/stream_executor:platform",
+        "//xla/stream_executor:platform_manager",
+        "//xla/stream_executor:stream",
+        "//xla/stream_executor:stream_executor_h",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+        "@local_config_rocm//rocm:rocm_headers",
+    ],
 )
 
 # CUB scan kernel implementation (hipCUB/rocPRIM) - compiled with hipcc
