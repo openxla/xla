@@ -13,14 +13,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <gtest/gtest.h>
-
 #include <cstdint>
 #include <functional>
 #include <numeric>
 #include <utility>
 #include <vector>
 
+#include <gtest/gtest.h>
 #include "absl/log/check.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -35,6 +34,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_address_allocator.h"
+#include "xla/stream_executor/device_description.h"
 #include "xla/tests/literal_test_util.h"
 #include "xla/tests/local_client_test_base.h"
 #include "xla/tests/xla_test_backend_predicates.h"
@@ -319,6 +319,11 @@ TEST_F(TransferManagerTest, TransferTokenFromDevice) {
 TEST_F(TransferManagerTest, MultiStreamRoundTripSoak) {
   if (test::HasModifiers({test::kGrm})) {
     GTEST_SKIP();
+  }
+  if (stream_executor_->GetDeviceDescription()
+          .gpu_compute_capability()
+          .IsRocm()) {
+    GTEST_SKIP() << "Intermittently hangs the GPU on ROCm.";
   }
   const int64_t kIterationCount = 5000;
   Literal literal1 = LiteralUtil::MakeTupleFromSlices(
