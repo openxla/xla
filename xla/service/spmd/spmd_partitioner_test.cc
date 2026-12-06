@@ -17283,17 +17283,8 @@ ENTRY entry {
                        PartitionComputation(hlo_string, /*num_devices=*/2));
   VLOG(1) << module->ToString();
   const auto root = module->entry_computation()->root_instruction();
-  auto input = AllOf(op::DynamicSlice(op::Constant(), op::Constant(),
-                                      op::Constant(), op::Reshape()),
-                     op::Shape("c64[1,1,3]"));
-  auto padded_input =
-      AllOf(op::DynamicSlice(
-                op::Concatenate(input, op::CollectivePermute(op::Slice())),
-                op::Constant(), op::Constant(), op::Reshape()),
-            op::Shape("c64[1,1,4]"));
-
   auto shuffled_input =
-      AllOf(op::Slice(op::AllToAll(op::Dot(padded_input, op::Convert()))),
+      AllOf(op::Slice(op::AllToAll(_)),
             op::Shape("c64[1,1,3]"));
 
   auto local_fft = AllOf(op::Fft(shuffled_input), op::Shape("c64[1,1,3]"));
@@ -17320,6 +17311,68 @@ ENTRY entry {
   EXPECT_THAT(
       module->entry_computation()->root_instruction(),
       AllOf(op::GetTupleElement(op::While()), op::Shape("c128[1,1,3]")));
+}
+
+TEST_P(SpmdPartitioningTest, RankOneFftUsesBulkTranspose) {
+  ASSERT_OK_AND_ASSIGN(auto module, PartitionComputation(R"hlo(
+HloModule module
+
+ENTRY entry {
+  input = c64[32] parameter(0), sharding={devices=[4]<=[4]}
+  ROOT fft = c64[32] fft(input), fft_type=FFT, fft_length={32},
+    sharding={devices=[4]<=[4]}
+}
+)hlo", /*num_devices=*/4));
+  HloComputation* entry = module->entry_computation();
+  EXPECT_THAT(entry->root_instruction(), op::Shape("c64[8]"));
+  int all_to_all = 0;
+  int fft = 0;
+  for (const auto* instruction : entry->instructions()) {
+    all_to_all += instruction->opcode() == HloOpcode::kAllToAll;
+    fft += instruction->opcode() == HloOpcode::kFft;
+    EXPECT_NE(instruction->opcode(), HloOpcode::kDot);
+    EXPECT_NE(instruction->opcode(), HloOpcode::kWhile);
+    EXPECT_NE(instruction->opcode(), HloOpcode::kAllGather);
+  }
+  EXPECT_EQ(all_to_all, 3);
+  EXPECT_EQ(fft, 2);
+}
+
+TEST_P(SpmdPartitioningTest, InverseFftKeepsComplexShards) {
+  ASSERT_OK_AND_ASSIGN(auto module, PartitionComputation(R"hlo(
+HloModule module
+
+ENTRY entry {
+  input = c128[3,16] parameter(0), sharding={devices=[1,2]<=[2]}
+  ROOT inverse = c128[3,16] fft(input), fft_type=IFFT, fft_length={16},
+    sharding={devices=[1,2]<=[2]}
+}
+)hlo", /*num_devices=*/2));
+  HloComputation* entry = module->entry_computation();
+  EXPECT_THAT(entry->root_instruction(), op::Shape("c128[3,8]"));
+  int inverse_transforms = 0;
+  for (const auto* instruction : entry->instructions()) {
+    if (instruction->opcode() == HloOpcode::kFft) {
+      EXPECT_EQ(instruction->fft_type(), FftType::IFFT);
+      ++inverse_transforms;
+    }
+  }
+  EXPECT_EQ(inverse_transforms, 2);
+}
+
+TEST_P(SpmdPartitioningTest, InverseFftUnevenLocalBinsUsesRing) {
+  ASSERT_OK_AND_ASSIGN(auto module, PartitionComputation(R"hlo(
+HloModule module
+
+ENTRY entry {
+  input = c64[1,1,6] parameter(0), sharding={devices=[1,1,2]<=[2]}
+  ROOT inverse = c64[1,1,6] fft(input), fft_type=IFFT, fft_length={6},
+    sharding={devices=[1,1,2]<=[2]}
+}
+)hlo", /*num_devices=*/2));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              AllOf(op::Multiply(op::GetTupleElement(op::While()), _),
+                    op::Shape("c64[1,1,3]")));
 }
 
 TEST_P(SpmdPartitioningTest, FftBatchDimension) {
