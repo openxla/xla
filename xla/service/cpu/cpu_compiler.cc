@@ -84,6 +84,7 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/cpu/transforms/collectives/all_reduce_combiner.h"
+#include "xla/backends/cpu/transforms/collectives/bitwise_reduce_scatter_expander.h"
 #include "xla/backends/cpu/transforms/embedded_while_loop_unroller.h"
 #include "xla/backends/cpu/transforms/fusion_wrapper.h"
 #include "xla/backends/cpu/transforms/library_rewriter.h"
@@ -652,6 +653,7 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
   pipeline.AddPass<QrExpander>();
   pipeline.AddPass<EighExpander>();
   pipeline.AddPass<TriangularSolveExpander>();
+  pipeline.AddPass<BitwiseReduceScatterExpander>();
   pipeline.AddPass<AllToAllDecomposer>();
   pipeline.AddPass<StochasticConvertDecomposer>();
 
