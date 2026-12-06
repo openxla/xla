@@ -18,6 +18,8 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -27,6 +29,7 @@ limitations under the License.
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/constant_value.h"
@@ -723,6 +726,216 @@ TEST_F(ValueRangeTest, MultiplyValueWithNegativeConstant) {
                 /*is_linear=*/true}));
   Range wrapped_range = RecursivelyIdentifyRange(root, wrapped_fs);
   EXPECT_TRUE(wrapped_range.IsEmpty());
+}
+
+TEST_F(ValueRangeTest, AddAndSubtractEndpointUnderflowReturnsEmptyRange) {
+  constexpr absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    p0 = s32[] parameter(0)
+    c3 = s32[] constant(3)
+    sub = s32[] subtract(p0, c3)
+    cmul = s32[] constant(715827882)
+    mul = s32[] multiply(sub, cmul)
+    c2 = s32[] constant(2)
+    lhs = s32[] add(mul, c2)
+    add_underflow = s32[] add(lhs, lhs)
+    neg_lhs = s32[] negate(lhs)
+    sub_underflow = s32[] subtract(lhs, neg_lhs)
+    p1 = s32[] parameter(1)
+    neg_min = s32[] negate(p1)
+    c_min = s32[] constant(-2147483648)
+    neg_const_min = s32[] negate(c_min)
+    p2 = s32[] parameter(2)
+    sub_unbounded = s32[] subtract(p2, p2)
+    p3 = s32[] parameter(3)
+    sub_unbounded_bounded_underflow = s32[] subtract(p3, lhs)
+    p4 = s32[] parameter(4)
+    p5 = s32[] parameter(5)
+    add_max_overflow = s32[] add(p4, p5)
+    p6 = s32[] parameter(6)
+    p7 = s32[] parameter(7)
+    add_unbounded_bounded_overflow = s32[] add(p6, p7)
+    add_bounded_unbounded_overflow = s32[] add(p7, p6)
+    p8 = s32[] parameter(8)
+    sub_unbounded_bounded_overflow = s32[] subtract(p6, p8)
+    p9 = s32[] parameter(9)
+    sub_max_overflow = s32[] subtract(p4, p9)
+    c_five = s32[] constant(5)
+    neg_const_five = s32[] negate(c_five)
+    ROOT out = (s32[], s32[], s32[], s32[], s32[], s32[], s32[], s32[], s32[],
+                s32[], s32[], s32[]) tuple(
+        add_underflow, sub_underflow, neg_min, neg_const_min, sub_unbounded,
+        sub_unbounded_bounded_underflow, add_max_overflow,
+        add_unbounded_bounded_overflow, add_bounded_unbounded_overflow,
+        sub_unbounded_bounded_overflow, sub_max_overflow, neg_const_five)
+  }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnUnverifiedModule(hlo_string, HloModuleConfig{}));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* p0 =
+      module->entry_computation()->parameter_instruction(0);
+  const HloInstruction* p1 =
+      module->entry_computation()->parameter_instruction(1);
+  const HloInstruction* p2 =
+      module->entry_computation()->parameter_instruction(2);
+  const HloInstruction* p3 =
+      module->entry_computation()->parameter_instruction(3);
+  const HloInstruction* p4 =
+      module->entry_computation()->parameter_instruction(4);
+  const HloInstruction* p5 =
+      module->entry_computation()->parameter_instruction(5);
+  const HloInstruction* p6 =
+      module->entry_computation()->parameter_instruction(6);
+  const HloInstruction* p7 =
+      module->entry_computation()->parameter_instruction(7);
+  const HloInstruction* p8 =
+      module->entry_computation()->parameter_instruction(8);
+  const HloInstruction* p9 =
+      module->entry_computation()->parameter_instruction(9);
+  absl::flat_hash_map<const HloInstruction*, Range> known_ranges;
+  known_ranges.insert(std::make_pair(
+      p0, Range{/*min=*/ConstantValue::GetSigned(0, /*bitwidth=*/32),
+                /*max=*/ConstantValue::GetSigned(4, /*bitwidth=*/32),
+                /*step=*/ConstantValue::GetSigned(1, /*bitwidth=*/32),
+                /*is_linear=*/true}));
+  known_ranges.insert(std::make_pair(
+      p1,
+      Range{/*min=*/ConstantValue::GetSigned(-2147483648LL, /*bitwidth=*/32),
+            /*max=*/ConstantValue::GetSigned(0, /*bitwidth=*/32),
+            /*step=*/ConstantValue::GetSigned(1, /*bitwidth=*/32),
+            /*is_linear=*/true}));
+  known_ranges.insert(std::make_pair(
+      p2, Range{/*min=*/ConstantValue::GetSigned(0, /*bitwidth=*/32),
+                /*max=*/std::nullopt,
+                /*step=*/ConstantValue::GetSigned(1, /*bitwidth=*/32),
+                /*is_linear=*/true}));
+  known_ranges.insert(std::make_pair(
+      p3, Range{/*min=*/ConstantValue::GetSigned(-1500000000, /*bitwidth=*/32),
+                /*max=*/std::nullopt,
+                /*step=*/ConstantValue::GetSigned(1, /*bitwidth=*/32),
+                /*is_linear=*/true}));
+  known_ranges.insert(std::make_pair(
+      p4, Range{/*min=*/ConstantValue::GetSigned(-2147483640, /*bitwidth=*/32),
+                /*max=*/ConstantValue::GetSigned(2000000000, /*bitwidth=*/32),
+                /*step=*/ConstantValue::GetSigned(1, /*bitwidth=*/32),
+                /*is_linear=*/true}));
+  known_ranges.insert(std::make_pair(
+      p5, Range{/*min=*/ConstantValue::GetSigned(-5, /*bitwidth=*/32),
+                /*max=*/ConstantValue::GetSigned(1000000000, /*bitwidth=*/32),
+                /*step=*/ConstantValue::GetSigned(1, /*bitwidth=*/32),
+                /*is_linear=*/true}));
+  known_ranges.insert(std::make_pair(
+      p6, Range{/*min=*/ConstantValue::GetSigned(2147483640, /*bitwidth=*/32),
+                /*max=*/std::nullopt,
+                /*step=*/ConstantValue::GetSigned(1, /*bitwidth=*/32),
+                /*is_linear=*/true}));
+  known_ranges.insert(std::make_pair(
+      p7, Range{/*min=*/ConstantValue::GetSigned(0, /*bitwidth=*/32),
+                /*max=*/ConstantValue::GetSigned(10, /*bitwidth=*/32),
+                /*step=*/ConstantValue::GetSigned(1, /*bitwidth=*/32),
+                /*is_linear=*/true}));
+  known_ranges.insert(std::make_pair(
+      p8, Range{/*min=*/ConstantValue::GetSigned(-10, /*bitwidth=*/32),
+                /*max=*/ConstantValue::GetSigned(0, /*bitwidth=*/32),
+                /*step=*/ConstantValue::GetSigned(1, /*bitwidth=*/32),
+                /*is_linear=*/true}));
+  known_ranges.insert(std::make_pair(
+      p9, Range{/*min=*/ConstantValue::GetSigned(-200000000, /*bitwidth=*/32),
+                /*max=*/ConstantValue::GetSigned(0, /*bitwidth=*/32),
+                /*step=*/ConstantValue::GetSigned(1, /*bitwidth=*/32),
+                /*is_linear=*/true}));
+  for (int64_t i = 0; i < root->operand_count() - 1; ++i) {
+    const HloInstruction* op = root->operand(i);
+    absl::flat_hash_map<const HloInstruction*, Range> ranges = known_ranges;
+    Range range = RecursivelyIdentifyRange(op, ranges);
+    EXPECT_TRUE(range.IsEmpty())
+        << op->ToString() << " -> " << range.ToString();
+  }
+  absl::flat_hash_map<const HloInstruction*, Range> neg_ranges = known_ranges;
+  Range neg_range = RecursivelyIdentifyRange(
+      root->operand(root->operand_count() - 1), neg_ranges);
+  ASSERT_FALSE(neg_range.IsEmpty());
+  EXPECT_TRUE(neg_range.IsSingleValue());
+  EXPECT_EQ(neg_range.min(), ConstantValue::GetSigned(-5, 32));
+  EXPECT_EQ(neg_range.step(), ConstantValue::GetOne(1, /*is_signed=*/false));
+}
+
+TEST_F(ValueRangeTest, Normalizes64BitSeededEndpointsToInstructionType) {
+  constexpr absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    p_s32_min = s32[] parameter(0)
+    neg_s32 = s32[] negate(p_s32_min)
+    p_s32_large = s32[] parameter(1)
+    add_s32_overflow = s32[] add(p_s32_large, p_s32_large)
+    p_u32 = u32[] parameter(2)
+    c2_u32 = u32[] constant(2)
+    mul_u32_valid = u32[] multiply(p_u32, c2_u32)
+    p_s32_bad_max = s32[] parameter(3)
+    c1_s32 = s32[] constant(1)
+    add_s32_bad_max = s32[] add(p_s32_bad_max, c1_s32)
+    p_u32_bad_min = u32[] parameter(4)
+    add_u32_bad_min = u32[] add(p_u32_bad_min, c2_u32)
+    ROOT out = (s32[], s32[], u32[], s32[], u32[]) tuple(
+        neg_s32, add_s32_overflow, mul_u32_valid, add_s32_bad_max,
+        add_u32_bad_min)
+  }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnUnverifiedModule(hlo_string, HloModuleConfig{}));
+  const HloComputation* entry = module->entry_computation();
+  const HloInstruction* root = entry->root_instruction();
+  absl::flat_hash_map<const HloInstruction*, Range> known_ranges;
+  known_ranges.emplace(
+      entry->parameter_instruction(0),
+      Range{/*min=*/ConstantValue::GetSigned(-2147483648LL, /*bitwidth=*/64),
+            /*max=*/ConstantValue::GetSigned(0, /*bitwidth=*/64),
+            /*step=*/ConstantValue::GetSigned(1, /*bitwidth=*/64),
+            /*is_linear=*/true});
+  known_ranges.emplace(
+      entry->parameter_instruction(1),
+      Range{/*min=*/ConstantValue::GetSigned(1500000000LL, /*bitwidth=*/64),
+            /*max=*/ConstantValue::GetSigned(2000000000LL, /*bitwidth=*/64),
+            /*step=*/ConstantValue::GetSigned(1, /*bitwidth=*/64),
+            /*is_linear=*/true});
+  known_ranges.emplace(
+      entry->parameter_instruction(2),
+      Range{/*min=*/ConstantValue::GetSigned(0, /*bitwidth=*/64),
+            /*max=*/ConstantValue::GetSigned(10, /*bitwidth=*/64),
+            /*step=*/ConstantValue::GetSigned(1, /*bitwidth=*/64),
+            /*is_linear=*/true});
+  known_ranges.emplace(
+      entry->parameter_instruction(3),
+      Range{/*min=*/ConstantValue::GetSigned(0, /*bitwidth=*/64),
+            /*max=*/ConstantValue::GetSigned(3000000000LL, /*bitwidth=*/64),
+            /*step=*/ConstantValue::GetSigned(1, /*bitwidth=*/64),
+            /*is_linear=*/true});
+  known_ranges.emplace(
+      entry->parameter_instruction(4),
+      Range{/*min=*/ConstantValue::GetSigned(-1, /*bitwidth=*/64),
+            /*max=*/ConstantValue::GetSigned(5, /*bitwidth=*/64),
+            /*step=*/ConstantValue::GetSigned(1, /*bitwidth=*/64),
+            /*is_linear=*/true});
+
+  EXPECT_TRUE(
+      RecursivelyIdentifyRange(root->operand(0), known_ranges).IsEmpty());
+  EXPECT_TRUE(
+      RecursivelyIdentifyRange(root->operand(1), known_ranges).IsEmpty());
+  Range mul_range = RecursivelyIdentifyRange(root->operand(2), known_ranges);
+  ASSERT_FALSE(mul_range.IsEmpty());
+  ASSERT_TRUE(mul_range.IsBounded());
+  EXPECT_EQ(mul_range.min(), ConstantValue::GetUnsigned(0, 32));
+  EXPECT_EQ(*mul_range.max(), ConstantValue::GetUnsigned(20, 32));
+  EXPECT_TRUE(
+      RecursivelyIdentifyRange(root->operand(3), known_ranges).IsEmpty());
+  EXPECT_TRUE(
+      RecursivelyIdentifyRange(root->operand(4), known_ranges).IsEmpty());
 }
 
 }  // namespace
