@@ -42,8 +42,6 @@ limitations under the License.
 #include "llvm/IR/Value.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/raw_ostream.h"
-#include "tsl/platform/protobuf.h"
-#include "tsl/platform/regexp.h"
 #include "xla/codegen/ir_emission_utils.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -70,6 +68,8 @@ limitations under the License.
 #include "xla/util.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/protobuf.h"
+#include "tsl/platform/regexp.h"
 
 namespace xla {
 namespace gpu {
@@ -327,19 +327,36 @@ absl::InlinedVector<RaggedDotBackend, 3> SelectRaggedDotBackends(
       !debug_options.xla_gpu_experimental_disable_binary_libraries() &&
       IsCudnnSupportedRaggedDot(gpu_compute_capability, cudnn_version,
                                 toolkit_version, ragged_dot)) {
-    backends.push_back(RaggedDotBackend::kCuDnn);
+    backends.push_back(RAGGED_DOT_BACKEND_CUDNN);
   }
   if (debug_options.xla_gpu_experimental_use_ragged_dot_grouped_gemm() &&
       // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
       debug_options.xla_gpu_enable_cublaslt() &&
       IsGpublasLtSupportedGroupedMatMul(gpu_compute_capability, ragged_dot)) {
-    backends.push_back(RaggedDotBackend::kGpuBlasLt);
+    backends.push_back(RAGGED_DOT_BACKEND_GPUBLASLT);
   }
   if (debug_options.xla_gpu_experimental_triton_ragged_dot() &&
       IsTritonSupportedRaggedDot(gpu_compute_capability, ragged_dot)) {
-    backends.push_back(RaggedDotBackend::kTriton);
+    backends.push_back(RAGGED_DOT_BACKEND_TRITON);
   }
   return backends;
+}
+
+absl::Status SetRaggedDotBackend(HloInstruction* ragged_dot,
+                                 RaggedDotBackend backend) {
+  ABSL_ASSIGN_OR_RETURN(GpuBackendConfig gpu_config,
+                        ragged_dot->backend_config<GpuBackendConfig>());
+  gpu_config.set_ragged_dot_backend(backend);
+  return ragged_dot->set_backend_config(gpu_config);
+}
+
+RaggedDotBackend GetRaggedDotBackend(const HloInstruction& ragged_dot) {
+  absl::StatusOr<GpuBackendConfig> gpu_config =
+      ragged_dot.backend_config<GpuBackendConfig>();
+  if (!gpu_config.ok()) {
+    return RAGGED_DOT_BACKEND_UNSPECIFIED;
+  }
+  return gpu_config->ragged_dot_backend();
 }
 
 bool IsRaggedDotTritonFusion(const HloInstruction& instr) {

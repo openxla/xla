@@ -13,16 +13,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <memory>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/container/inlined_vector.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/hlo/transforms/gemm_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/ragged_dot_backend_selector.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -30,7 +30,6 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/hlo/utils/hlo_query.h"
-#include "xla/service/decision.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/status_macros.h"
@@ -69,8 +68,15 @@ class TritonRaggedDotRewriteTest : public HloHardwareIndependentTestBase {
     return module;
   }
 
+  // GemmRewriter only reads the backend recorded on the ragged-dot, so run the
+  // selector first, exactly as the pipeline does.
   absl::StatusOr<bool> RunGemmRewriter(HloModule* module,
                                        se::GpuComputeCapability cc) {
+    ABSL_RETURN_IF_ERROR(
+        RaggedDotBackendSelector(cc, kMinCudnnVersionForRaggedDotFusion,
+                                 se::SemanticVersion{12, 8, 0})
+            .Run(module)
+            .status());
     GemmRewriter rewriter(cc, se::SemanticVersion{12, 8, 0});
     return rewriter.Run(module);
   }
@@ -322,7 +328,7 @@ TEST_F(RaggedDotBackendSelectionTest, CuDnnOutranksTritonOnCuda) {
                        ParseWithAllBackends(Bf16NonContractingHlo()));
   // gpuBLASLt grouped matmul is hipBLASLt-only, so it never appears on CUDA.
   EXPECT_THAT(Backends(*module, se::CudaComputeCapability::Hopper()),
-              ElementsAre(RaggedDotBackend::kCuDnn, RaggedDotBackend::kTriton));
+              ElementsAre(RAGGED_DOT_BACKEND_CUDNN, RAGGED_DOT_BACKEND_TRITON));
 }
 
 TEST_F(RaggedDotBackendSelectionTest, CuDnnTooOldFallsThroughToTriton) {
@@ -332,7 +338,7 @@ TEST_F(RaggedDotBackendSelectionTest, CuDnnTooOldFallsThroughToTriton) {
       kMinCudnnVersionForRaggedDotFusion.major_version(),
       kMinCudnnVersionForRaggedDotFusion.minor_version() - 1);
   EXPECT_THAT(Backends(*module, se::CudaComputeCapability::Hopper(), too_old),
-              ElementsAre(RaggedDotBackend::kTriton));
+              ElementsAre(RAGGED_DOT_BACKEND_TRITON));
 }
 
 TEST_F(RaggedDotBackendSelectionTest, GpuBlasLtOutranksTritonOnGfx942) {
@@ -341,7 +347,7 @@ TEST_F(RaggedDotBackendSelectionTest, GpuBlasLtOutranksTritonOnGfx942) {
   EXPECT_THAT(
       Backends(*module,
                se::GpuComputeCapability(se::RocmComputeCapability("gfx942"))),
-      ElementsAre(RaggedDotBackend::kGpuBlasLt, RaggedDotBackend::kTriton));
+      ElementsAre(RAGGED_DOT_BACKEND_GPUBLASLT, RAGGED_DOT_BACKEND_TRITON));
 }
 
 TEST_F(RaggedDotBackendSelectionTest, Gfx950Bf16FallsThroughToTriton) {
@@ -351,7 +357,7 @@ TEST_F(RaggedDotBackendSelectionTest, Gfx950Bf16FallsThroughToTriton) {
                        ParseWithAllBackends(Bf16NonContractingHlo()));
   EXPECT_THAT(Backends(*module, se::GpuComputeCapability(
                                     se::RocmComputeCapability("gfx950"))),
-              ElementsAre(RaggedDotBackend::kTriton));
+              ElementsAre(RAGGED_DOT_BACKEND_TRITON));
 }
 
 TEST_F(RaggedDotBackendSelectionTest, NoBackendClaimsUnsupportedElementType) {
@@ -383,29 +389,41 @@ TEST_F(RaggedDotBackendSelectionTest, NoBackendClaimsUnsupportedElementType) {
 TEST_F(RaggedDotBackendSelectionTest, CuDnnClaimBlocksTritonRewrite) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseWithAllBackends(Bf16NonContractingHlo()));
-  GemmRewriter rewriter(
-      se::CudaComputeCapability::Hopper(), se::SemanticVersion{12, 8, 0},
-      GemmRewriterOptions{}, kMinCudnnVersionForRaggedDotFusion,
-      [](const HloInstruction*) { return Decision::Allow(); });
+  ASSERT_OK(SetRaggedDotBackend(module->entry_computation()->root_instruction(),
+                                RAGGED_DOT_BACKEND_CUDNN));
+  GemmRewriter rewriter(se::CudaComputeCapability::Hopper(),
+                        se::SemanticVersion{12, 8, 0});
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_FALSE(changed);
   EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
             HloOpcode::kRaggedDot);
 }
 
-// Without a cuDNN execution plan the leading kCuDnn is dropped and Triton
-// takes the ragged-dot.
-TEST_F(RaggedDotBackendSelectionTest, CuDnnRefusalFallsBackToTriton) {
+// When the selector hands the ragged-dot to Triton (because cuDNN has no
+// execution plan for it), GemmRewriter builds the Triton fusion.
+TEST_F(RaggedDotBackendSelectionTest, TritonClaimIsRewrittenAsFusion) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseWithAllBackends(Bf16NonContractingHlo()));
-  GemmRewriter rewriter(
-      se::CudaComputeCapability::Hopper(), se::SemanticVersion{12, 8, 0},
-      GemmRewriterOptions{}, kMinCudnnVersionForRaggedDotFusion,
-      [](const HloInstruction*) { return Decision::Forbid("no plan"); });
+  ASSERT_OK(SetRaggedDotBackend(module->entry_computation()->root_instruction(),
+                                RAGGED_DOT_BACKEND_TRITON));
+  GemmRewriter rewriter(se::CudaComputeCapability::Hopper(),
+                        se::SemanticVersion{12, 8, 0});
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_TRUE(changed);
   EXPECT_TRUE(IsRaggedDotTritonFusion(
       *module->entry_computation()->root_instruction()));
+}
+
+// An unannotated ragged-dot is left for RaggedDotRewriter to expand.
+TEST_F(RaggedDotBackendSelectionTest, UnannotatedRaggedDotIsNotRewritten) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseWithAllBackends(Bf16NonContractingHlo()));
+  GemmRewriter rewriter(se::CudaComputeCapability::Hopper(),
+                        se::SemanticVersion{12, 8, 0});
+  ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
+  EXPECT_FALSE(changed);
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kRaggedDot);
 }
 
 }  // namespace

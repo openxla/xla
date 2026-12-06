@@ -22,6 +22,7 @@ limitations under the License.
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -31,12 +32,12 @@ limitations under the License.
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Value.h"
-#include "tsl/platform/protobuf.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/buffer_assignment.h"
+#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
@@ -45,6 +46,7 @@ limitations under the License.
 #include "xla/util.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/protobuf.h"
 
 namespace xla {
 namespace gpu {
@@ -130,26 +132,30 @@ bool IsCudnnSupportedRaggedDot(
     se::dnn::VersionInfo cudnn_version, se::SemanticVersion toolkit_version,
     const HloInstruction& ragged_dot);
 
-// A backend that can lower a ragged-dot.
-enum class RaggedDotBackend {
-  // Rewritten by RaggedDotFusionRewriter, later in the fusion pipeline.
-  kCuDnn,
-  // Rewritten by GemmRewriter into a gpuBLASLt grouped-matmul custom call.
-  kGpuBlasLt,
-  // Rewritten by GemmRewriter into a Triton XTile fusion.
-  kTriton,
-};
-
 // Returns the backends that can lower `ragged_dot`, most preferred first; an
-// empty result means RaggedDotRewriter expands it into a regular dot.  kCuDnn
-// is only statically eligible here: callers probe cuDNN for an execution plan
-// and drop the leading kCuDnn when there is none.  RaggedDotRewriter and
-// GemmRewriter must agree on the head of the list, so both call this.
+// empty result means the ragged-dot is expanded into a regular dot.
+// RAGGED_DOT_BACKEND_CUDNN is only statically eligible here: the caller probes
+// cuDNN for an execution plan and drops a leading cuDNN when there is none.
+// Called from RaggedDotBackendSelector only; everything downstream reads the
+// recorded decision with GetRaggedDotBackend.
 absl::InlinedVector<RaggedDotBackend, 3> SelectRaggedDotBackends(
     const HloInstruction& ragged_dot,
     const se::GpuComputeCapability& gpu_compute_capability,
     se::dnn::VersionInfo cudnn_version, se::SemanticVersion toolkit_version,
     const DebugOptions& debug_options);
+
+// Records on `ragged_dot` which backend owns it.  The annotation is copied by
+// CloneWithNewOperands, so it survives layout assignment and the passes between
+// the selector and the rewriters.  It describes the instruction as it was when
+// the selector ran: a pass that retypes a ragged-dot afterwards (e.g.
+// FloatNormalization) leaves a decision the readers still trust, which then
+// surfaces as a rewrite failure rather than as a silent fallthrough.
+absl::Status SetRaggedDotBackend(HloInstruction* ragged_dot,
+                                 RaggedDotBackend backend);
+
+// Returns the backend recorded by SetRaggedDotBackend, or
+// RAGGED_DOT_BACKEND_UNSPECIFIED if there is none.
+RaggedDotBackend GetRaggedDotBackend(const HloInstruction& ragged_dot);
 
 constexpr int64_t WarpSize(const se::DeviceDescription& gpu_device_info) {
   return gpu_device_info.threads_per_warp();
