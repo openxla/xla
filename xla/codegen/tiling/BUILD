@@ -167,6 +167,7 @@ cc_library(
     srcs = ["tile_propagation.cc"],
     hdrs = ["tile_propagation.h"],
     deps = [
+        ":constraint_expression",
         ":reshape_analysis",
         ":tile",
         "//xla:literal_util",
