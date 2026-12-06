@@ -14,535 +14,337 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Script to generate GPU kernel list for oneDNN."""
+r"""Generates the embedded OpenCL kernel and header sources for oneDNN.
+
+This is a port of oneDNN's CMake processing: src/gpu/intel/CMakeLists.txt
+selects the files, cmake/gen_gpu_kernel_list.cmake writes ocl_kernel_list.cpp
+and cmake/gen_gpu_kernel.cmake turns each file into a C++ string. Files are
+embedded without expanding includes; oneDNN resolves them at run time from the
+header table. Each output is written to src/gpu/intel under --out with the
+same file name CMake uses, which is what the Bazel macro in build_defs_gpu.bzl
+expects.
+
+Each kernel is minified and split into one raw string per line. For example,
+src/gpu/intel/sum/simple.cl becomes src/gpu/intel/sum_simple_kernel.cpp:
+
+  namespace dnnl {
+  namespace impl {
+  namespace gpu {
+  namespace intel {
+  const char *sum_simple_kernel = R"==(/*****...*****)==""\n"
+  ...
+  R"==(#include "gpu/intel/include/custom_types.h")==""\n"
+  R"==(__kernel void simple_sum()==""\n"
+  ...
+  R"==()==";
+  }
+  }
+  }
+  }
+
+Each header is embedded the same way under a _header name. For example,
+src/gpu/intel/include/types_interop.h becomes
+src/gpu/intel/include_types_interop_header.cpp:
+
+  ...
+  const char *include_types_interop_header = R"==(/*****...*****)==""\n"
+  ...
+  R"==(#ifndef GPU_INTEL_INCLUDE_TYPES_INTEROP_H)==""\n"
+  ...
+
+ocl_kernel_list.cpp declares every string and maps each kernel name to its
+file and each header path to its header:
+
+  extern const char *binary_simple_kernel;
+  ...
+  extern const char *gpu_intel_dynamic_scale_kernel;
+  ...
+  extern const char *sum_simple_kernel;
+  ...
+  extern const char *include_types_interop_header;
+  ...
+  const char *get_kernel_source(const char *name) {
+      static const std::unordered_map<std::string, const char *> kernel_list
+              = {
+          { "simple_binary", binary_simple_kernel },
+          ...
+          { "simple_sum", sum_simple_kernel },
+          ... };
+  ...
+  const char *get_kernel_header(const std::string &name) {
+      static const std::unordered_map<std::string, const char *>
+              kernel_header_list
+              = {
+          ...
+          {"gpu/intel/include/types_interop.h", include_types_interop_header},
+          ... };
+
+The genrule passes the kernels and headers it declares as arguments, and the
+script sorts them by full path, the order of CMake's file(GLOB_RECURSE)
+command. The globs in mkldnn_v1_async.BUILD are the only place that selects
+the files, as src/gpu/intel/CMakeLists.txt does for CMake.
+
+IMPORTANT: When oneDNN is upgraded, compare cmake/gen_gpu_kernel.cmake,
+cmake/gen_gpu_kernel_list.cmake and the kernel section of
+src/gpu/intel/CMakeLists.txt with the previous release. If they changed, update
+this script, or the globs in mkldnn_v1_async.BUILD for a change in the file
+selection. Then build the same oneDNN release with CMake (Release or
+RelWithDebInfo) and check that every Bazel output is byte-identical to the
+CMake file of the same symbol name.
+
+Usage:
+  gen_gpu_kernel_list.py --in=<src/gpu/intel/ocl_kernel_list.cpp.in>
+      --out=<dir> <.cl, .h and .hxx files>...
+"""
 
 import os
 import re
 import sys
 
-_INCLUDE_PATTERN = re.compile(r'^\s*#include "(.*)"')
-
-IS_V2 = False
-
-
-class Kernel(object):
-  """Represents a GPU kernel and its associated metadata.
-
-  This class processes OpenCL kernel files and converts
-  them into C++ source code with embedded string literals.
-  """
-
-  def __init__(self, path):
-    """Initialize a Kernel object from an OpenCL kernel file.
-
-    Args:
-      path: Path to the OpenCL kernel file (.cl).
-    """
-    self.extern_ = self._parse_extern(path)
-    self.kernels_ = self._parse_kernels(path)
-    self.path_ = path
-
-  def extern(self):
-    """Generates the C++ extern declaration for the kernel.
-
-    Returns:
-      A string containing the extern declaration
-      (e.g., 'extern const char *kernel_name_kernel;').
-    """
-    extern_prefix = "extern const char *"
-    extern_suffix = "_kernel;"
-    if not IS_V2:
-      extern_suffix = "_kernel[];"
-    return extern_prefix + self.extern_ + extern_suffix
-
-  def entries(self):
-    """Generate kernel list entries for the C++ kernel registry.
-
-    Returns:
-      A list of formatted strings, each representing a kernel entry mapping
-      kernel name to its extern symbol.
-    """
-    format_extern = lambda x: '        {{ "{}", {}_kernel }},'.format(
-        x, self.extern_
-    )
-    return [format_extern(entry) for entry in self.kernels_]
-
-  def content(self, inc_dirs):
-    """Generate the kernel content with expanded includes.
-
-    Args:
-      inc_dirs: List of include directories to search for header files.
-
-    Returns:
-      A tuple of (kernel_name, expanded_content) where expanded_content is
-      the kernel source with all #include directives recursively expanded.
-    """
-    path = os.path.basename(self.path_)
-    kernel_name, _ = os.path.splitext(path)
-    return kernel_name, "\n".join(self._extend_includes(inc_dirs, self.path_))
-
-  def subfolder(self, sub):
-    """Extract the subfolder path relative to a base directory.
-
-    Args:
-      sub: The base directory name to search for in the kernel's path.
-
-    Returns:
-      The relative path after the base directory, or empty string if
-      the kernel is directly in the base directory.
-    """
-    kernel_dir = os.path.dirname(self.path_)
-    index = kernel_dir.rfind(sub)
-    index += len(sub) + 1  # step to the last if possible
-    if index == len(kernel_dir):
-      return ""
-    else:
-      return kernel_dir[index:]
-
-  def _parse_extern(self, path):
-    """Parse the extern symbol name from the kernel file path.
-
-    Args:
-      path: Path to the kernel file.
-
-    Returns:
-      The extern symbol name. V2 format includes parent directory name.
-    """
-    dir_path = os.path.dirname(path)
-    dir1 = os.path.basename(dir_path)
-    path = os.path.basename(path)
-    file_name, _ = os.path.splitext(path)
-    if IS_V2:
-      file_name = dir1 + "_" + file_name
-    return file_name
-
-  def _parse_kernels(self, path):
-    """Extract kernel function names from the OpenCL source file.
-
-    Args:
-      path: Path to the kernel file.
-
-    Returns:
-      A list of kernel function names found in the file.
-    """
-    with open(path) as f:
-      content = f.read()
-      pattern = "kernel[ \n]+void[ \n]+([a-z0-9_]+)"
-      return re.findall(pattern, content, re.DOTALL)
-
-  def _extend_includes(self, inc_dirs, path):
-    """Recursively expand #include directives and format lines as C++ string literals.
-
-    Args:
-      inc_dirs: List of include directories to search for header files.
-      path: Path to the file to process.
-
-    Returns:
-      A list of strings, each representing a line of the source file formatted
-      as a C++ string literal. #include directives are replaced with the
-      contents
-      of the included files (recursively expanded).
-    """
-    ret = []
-    with open(path) as f:
-      lines = f.readlines()
-      for line in lines:
-        result = _INCLUDE_PATTERN.match(line)
-        if result is not None:
-          inc_file = result.group(1)
-          for inc_dir in inc_dirs:
-            inc_path = os.path.join(inc_dir, inc_file)
-            if not os.path.exists(inc_path):
-              continue
-            inc_lines = self._extend_includes(inc_dirs, inc_path)
-            ret.extend(inc_lines)
-            break
-        else:
-          if IS_V2:
-            line = line.strip()
-            line = line.replace("\n", "")
-            quoted_line = 'R"==({})==""\\n"'.format(line)
-          else:
-            line = line.replace("\\", "\\\\")
-            line = line.replace('"', '\\"')
-            line = line.replace("\n", "\\n")
-            quoted_line = '"{}",'.format(line)
-          ret.append(quoted_line)
-
-    return ret
-
-
-class Header(Kernel):
-  """Represents a GPU header and its associated metadata.
-
-  This class extends Kernel to handle header files, which
-  are processed similarly but have different naming conventions
-  and content formatting requirements.
-  """
-
-  def extern(self):
-    """Generate the C++ extern declaration for the header.
-
-    Returns:
-      A string containing the extern declaration
-      (e.g., 'extern const char *header_name_header;').
-    """
-    extern_prefix = "extern const char *"
-    extern_suffix = "_header;"
-    return extern_prefix + self.extern_ + extern_suffix
-
-  def values(self):
-    """Generate header value entries for the C++ header array.
-
-    Returns:
-      A list containing a single formatted string referencing the header extern
-      symbol.
-    """
-    return ["        {}_header,".format(self.extern_)]
-
-  def entries(self):
-    """Generate header list entries for the C++ header registry.
-
-    Returns:
-      A formatted string mapping the header's relative path (from src/) to its
-      extern symbol.
-    """
-    dir_path = os.path.dirname(self.path_)
-    src_index = dir_path.rfind("src")
-    header_path = self.path_[src_index + len("src") + 1 :]
-    return '        {{ "{}", {}_header }},'.format(header_path, self.extern_)
-
-  def name(self):
-    """Generate the header name entry for the C++ name list.
-
-    Returns:
-      A formatted string containing the header's relative path (from src/).
-    """
-    dir_path = os.path.dirname(self.path_)
-    src_index = dir_path.rfind("src")
-    header_path = self.path_[src_index + len("src") + 1 :]
-    return '        "{}",'.format(header_path)
-
-
-class KernelList(object):
-  """Represents a collection of GPU kernels and headers.
-
-  This class manages the discovery and processing of OpenCL kernel
-  and header files, and provides methods to generate C++ code with
-  embedded source as string literals.
-  """
-
-  def __init__(self, folder, header_dir):
-    """Initialize a KernelList by discovering and loading kernels and headers.
-
-    Args:
-      folder: Directory to search for OpenCL kernel files (.cl).
-      header_dir: Directory to search for header files (.h), used only in v2
-        format.
-    """
-    self.kernels_ = []
-    self.headers_ = []
-
-    cl_files = self._get_cl_suffix_files(folder)
-    for clf in cl_files:
-      self.kernels_.append(Kernel(clf))
-
-    if IS_V2:
-      header_files = self._get_header_files(header_dir)
-      for hf in header_files:
-        self.headers_.append(Header(hf))
-
-  def generate_list(self, src, target):
-    """Generate the main kernel list C++ file from a template.
-
-    Reads a template file and replaces placeholders with generated extern
-    declarations,
-    kernel entries, and (in v2 format) header information. Writes the result to
-    target.
-
-    Args:
-      src: Path to the template file (ocl_kernel_list.cpp.in).
-      target: Path where the generated C++ file should be written.
-    """
-    externs = []
-    entries = ["\n"]  # for style
-    for kernel in self.kernels_:
-      externs.append(kernel.extern())
-      entries.extend(kernel.entries())
-
-    externs_content = "\n".join(externs)
-    entries_content = "\n".join(entries)
-
-    if IS_V2:
-      header_externs = []
-      header_values = ["\n"]
-      header_names = ["\n"]
-      header_entries = ["\n"]
-      for header in self.headers_:
-        header_externs.append(header.extern())
-        header_values.extend(header.values())
-        header_names.append(header.name())
-        header_entries.append(header.entries())
-
-      header_externs_content = "\n".join(header_externs)
-      header_values_content = "\n".join(header_values)
-      header_names_content = "\n".join(header_names)
-      header_entries_content = "\n".join(header_entries)
-
-    with open(src) as f:
-      content = f.read()
-      content = content.replace("@KER_LIST_EXTERN@", externs_content)
-      content = content.replace("@KER_LIST_ENTRIES@", entries_content)
-      if IS_V2:
-        content = content.replace(
-            "@KER_HEADERS_EXTERN@", header_externs_content
-        )
-        content = content.replace("@KER_HEADERS@", header_values_content)
-        content = content.replace("@KER_HEADER_NAMES@", header_names_content)
-        content = content.replace(
-            "@KER_HEADER_LIST_ENTRIES@", header_entries_content
-        )
-
-    with open(target, "w") as f:
-      f.write(content)
-
-  def _generate(self, inc_dirs, root, sub, impl, suffix):
-    """Generate a single C++ file from a kernel or header source.
-
-    Creates output directories as needed and writes formatted C++ content
-    with embedded source code as string literals.
-
-    Args:
-      inc_dirs: List of include directories for resolving #include directives.
-      root: Root output directory.
-      sub: Subdirectory path relative to root.
-      impl: Kernel or Header object to generate from.
-      suffix: Suffix for the output file ("kernel" or "header").
-    """
-    impl_name, content = impl.content(inc_dirs)
-    more_sub = impl.subfolder(sub)
-    # Constructs the file xxx_suffix.cpp
-    file_name = impl_name + "_" + suffix + ".cpp"
-    target = os.path.join(root, sub, more_sub)
-
-    if not os.path.exists(target):
-      os.makedirs(target, exist_ok=True)
-
-    if more_sub:
-      prefix = more_sub
-    else:
-      prefix = re.split(r"\/", sub)[-1]
-    with open(os.path.join(target, file_name), "w") as f:
-      f.write(self.format_file_content(impl_name, suffix, content, prefix))
-
-  def generate_kernel(self, inc_dirs, root, sub):
-    """Generate C++ files from OpenCL kernels, preserving source directory structure.
-
-    Expands kernel code into C++ string literals and writes _kernel.cpp files.
-    Unlike CMake builds (which flatten to src/gpu/ocl/), this preserves
-    subdirectories
-    for Bazel compatibility (e.g., src/gpu/ocl/gemm/xxx_kernel.cpp).
-
-    Args:
-      inc_dirs: List of include directories.
-      root: Root output directory.
-      sub: Subdirectory path relative to root.
-    """
-    for kernel in self.kernels_:
-      self._generate(inc_dirs, root, sub, kernel, "kernel")
-
-  def generate_header(self, inc_dirs, root, sub):
-    """Generate C++ files from header sources, preserving directory structure.
-
-    Similar to generate_kernel but processes .h files into _header.cpp files.
-    Only runs when v2 format is enabled.
-
-    Args:
-      inc_dirs: List of include directories.
-      root: Root output directory.
-      sub: Subdirectory path relative to root.
-    """
-    for header in self.headers_:
-      self._generate(inc_dirs, root, sub, header, "header")
-
-  def format_file_content(self, name, suffix, content, prefix):
-    """Format the kernel/header content into a C++ file with proper namespace wrapping.
-
-    Args:
-      name: Base name of the kernel or header file.
-      suffix: Type suffix ("kernel" or "header").
-      content: The formatted source content as C++ string literals.
-      prefix: Namespace prefix (usually the parent directory name).
-
-    Returns:
-      Complete C++ source code with content wrapped in dnnl::impl::gpu::intel
-      namespace.
-    """
-    header = """
-namespace dnnl::impl::gpu::intel {{
-    const char* {}_{}_{} =
-{};
-}} // namespace dnnl::impl::gpu::intel
-        """
-
-    if not IS_V2:
-      header = """
-namespace dnnl::impl::gpu::intel {{
-    const char* {}_kernel[] = {{
-{}
-        nullptr
-    }};
-}} // namespace dnnl::impl::gpu::intel
-"""
-      return header.format(name, content)
-
-    return header.format(prefix, name, suffix, content)
-
-  def _get_suffix_files(self, folder, suffix):
-    """Recursively find all files with a specific suffix in a directory.
-
-    Args:
-      folder: Root directory to search.
-      suffix: File extension to match (e.g., ".cl", ".h").
-
-    Returns:
-      Sorted list of absolute paths to matching files.
-    """
-    files = []
-    for root, _, filenames in os.walk(folder):
-      for filename in sorted(filenames):
-        s = os.path.splitext(filename)[-1]
-        if s == suffix:
-          f = os.path.join(root, filename)
-          files.append(f)
-    return files
-
-  def _get_cl_suffix_files(self, folder):
-    """Find all OpenCL kernel files (.cl) in a directory.
-
-    Args:
-      folder: Root directory to search.
-
-    Returns:
-      Sorted list of absolute paths to .cl files.
-    """
-    return self._get_suffix_files(folder, ".cl")
-
-  def _get_header_files(self, folder):
-    """Find all header files (.h) in a directory.
-
-    Args:
-      folder: Root directory to search.
-
-    Returns:
-      Sorted list of absolute paths to .h files.
-    """
-    return self._get_suffix_files(folder, ".h")
-
-
 OCL_IMPL_DIR = "src/gpu/intel"
-HEADER_ROOT_DIR = OCL_IMPL_DIR
-IN_FILE = "ocl_kernel_list.cpp.in"
+
+# CMake minifies unless DNNL_DEV_MODE is set or the build type is Debug. Bazel
+# always uses the Release behaviour.
+MINIFY = True
+
+# Windows limits string literals to this many bytes; oneDNN's CMake enforces it
+# on every platform.
+_MAX_LITERAL_LEN = 65535
+
+_KERNEL_PATTERN = re.compile(r"kernel[ \n]+void[ \n]+([a-z0-9_]+)")
+
+# The variable references that CMake's configure_file command replaces.
+_CONFIGURE_VAR_PATTERN = re.compile(r"@([A-Za-z_0-9/.+-]+)@")
+
+# The other forms configure_file expands without @ONLY: ${VAR}, $ENV{VAR},
+# $CACHE{VAR} and #cmakedefine lines. This script does not support them.
+_UNSUPPORTED_CONFIGURE_PATTERN = re.compile(
+    r"\$(?:ENV|CACHE)?\{|#[ \t]*cmakedefine"
+)
 
 
-class FilesHelper(object):
-  """Helper class for managing file paths for kernel generation.
+def _read(path):
+  # Latin-1 without newline translation keeps the bytes, like CMake's
+  # file(READ) command.
+  with open(path, encoding="latin-1", newline="") as f:
+    return f.read()
 
-  Attributes:
-    inc_dirs: List of include directories.
-    ocl_impls_dir: Directory containing OCL implementations.
-    gen_kernel_list_cpp_in: Path to input template file.
-    out_root: Root output directory.
-    out_subfolder: Output subfolder.
-    gen_kernel_list_cpp: Path to generated C++ file.
-    header_dir: Directory containing headers.
-    header_subfolder: Header subfolder.
+
+def _write(path, content):
+  os.makedirs(os.path.dirname(path), exist_ok=True)
+  with open(path, "w", encoding="latin-1", newline="") as f:
+    f.write(content)
+
+
+def _path_under_src(path):
+  """Returns the part of path after its last /src/, as CMake computes it."""
+  return re.sub(r".*/src/(.*)", r"\1", path)
+
+
+def _name_and_ext(path):
+  """Splits a file name at its first dot.
+
+  Matches the NAME_WE and EXT modes of CMake's get_filename_component.
   """
+  base = os.path.basename(path)
+  dot = base.find(".")
+  return (base, "") if dot < 0 else (base[:dot], base[dot:])
 
-  def __init__(self, in_file, out_dir):
-    """Initialize path manager for kernel generation.
 
-    Computes all input/output paths based on oneDNN's assumed directory
-    structure:
-    OCL implementations at src/gpu/intel/ocl, headers at src/gpu/intel.
+def _symbol_stem(path):
+  """Returns the symbol name CMake derives from a kernel or header path.
 
-    Args:
-      in_file: Input template file path.
-      out_dir: Output directory.
-    """
-    in_file = os.path.expanduser(in_file)
-    out_dir = os.path.expanduser(out_dir)
+  The name is the path under src/gpu/intel without its extension, with "/"
+  replaced by "_", e.g. sum/simple.cl gives sum_simple. Files directly in
+  src/gpu/intel keep a gpu_intel_ prefix, as in CMake, e.g. dynamic_scale.cl
+  gives gpu_intel_dynamic_scale. build_defs_gpu.bzl repeats this rule to
+  declare the outputs.
+  """
+  full_dir = os.path.dirname(_path_under_src(path))
+  rel_dir = re.sub(r"gpu/intel/(.*)", r"\1", full_dir)
+  return (rel_dir + "_" + _name_and_ext(path)[0]).replace("/", "_")
 
-    in_dir = os.path.dirname(in_file)
-    in_dir = in_dir[: -len(OCL_IMPL_DIR)]
 
-    self.inc_dirs = [
-        os.path.join(in_dir, "src"),
-        os.path.join(in_dir, "include"),
-    ]
-    self.ocl_impls_dir = os.path.join(in_dir, OCL_IMPL_DIR)
-    self.gen_kernel_list_cpp_in = os.path.join(in_dir, OCL_IMPL_DIR, IN_FILE)
+def _minify(text):
+  """Applies the four regex replacements of gen_gpu_kernel.cmake, in order."""
 
-    self.out_root = out_dir
-    self.out_subfolder = OCL_IMPL_DIR
+  # Removes C++ style comments.
+  text = re.sub(r"//[^\n]*\n", "\n", text)
+  # Removes repeated whitespaces.
+  text = re.sub(r" +", " ", text)
+  # Removes leading whitespaces. The previous step leaves at most one space
+  # at the start of a line.
+  text = text.replace("\n ", "\n")
+  # Removes empty lines.
+  return re.sub(r"\n+", "\n", text)
 
-    self.gen_kernel_list_cpp = os.path.join(
-        out_dir, OCL_IMPL_DIR, os.path.splitext(IN_FILE)[0]
+
+def _embed(path):
+  """Returns the C++ source that gen_gpu_kernel.cmake writes for path."""
+  text = _read(path)
+  if MINIFY or len(text) > _MAX_LITERAL_LEN:
+    text = _minify(text)
+  if len(text) > _MAX_LITERAL_LEN:
+    sys.exit(
+        "Windows requires string literals to fit in 65535 bytes. "
+        "Please split {}.".format(path)
     )
 
-    kernels_out = os.path.join(self.out_root, self.out_subfolder)
-    if not os.path.exists(kernels_out):
-      os.makedirs(kernels_out)
+  # Splits the text into one raw string per line. Each newline closes the
+  # current raw string and opens the next one. The format string below opens
+  # the first string and closes the last.
+  text = text.replace("\n", ')==""\\n"\nR"==(')
 
-    self.header_dir = os.path.join(in_dir, HEADER_ROOT_DIR)
-    self.header_subfolder = HEADER_ROOT_DIR
+  ext = _name_and_ext(path)[1]
+  if ext == ".cl":
+    suffix = "kernel"
+  elif ext in (".h", ".hxx"):
+    suffix = "header"
+  else:
+    sys.exit("Unknown file extensions: {}".format(ext))
+
+  content = 'const char *{}_{} = R"==({})==";'.format(
+      _symbol_stem(path), suffix, text
+  )
+  for namespace in ("intel", "gpu", "impl", "dnnl"):
+    content = "namespace {} {{\n{}\n}}".format(namespace, content)
+  return content
 
 
-def parse_args(argv: list[str]) -> dict[str, str]:
-  result = {}
+def _parse_kernels(ker_name, ker_path):
+  """Returns the kernel names defined in a .cl file.
+
+  Port of the parse_kernels function in cmake/gen_gpu_kernel_list.cmake.
+  """
+  # CMake treats a semicolon as a list separator. Its regex match reads the file
+  # as a list and joins the items back without them, so the semicolons are
+  # removed here too. This does not change the kernel names in any current file.
+  contents = _read(ker_path).replace(";", "")
+  kernels = _KERNEL_PATTERN.findall(contents)
+  if ker_name.startswith("ref_"):
+    for k in kernels:
+      if not k.startswith("ref_"):
+        sys.exit(
+            "Incorrect OpenCL kernel name: {} in {}. All kernels in ref_*.cl "
+            'files must be prefixed with "ref_".'.format(k, ker_path)
+        )
+  return kernels
+
+
+def _gen_kernel_list(template, target, kernels, headers):
+  """Writes ocl_kernel_list.cpp from its template.
+
+  Port of the gen_gpu_kernel_list function in cmake/gen_gpu_kernel_list.cmake.
+  """
+  ker_list_extern = ""
+  ker_list_entries = ""
+  unique_ker_names = set()
+  for ker_path in kernels:
+    ker_name = _symbol_stem(ker_path)
+    cur_ker_names = _parse_kernels(ker_name, ker_path)
+    for k in cur_ker_names:
+      if k in unique_ker_names:
+        sys.stderr.write("Warning: Kernel name is not unique: " + k + "\n")
+      ker_list_entries += '\n        {{ "{}", {}_kernel }},'.format(
+          k, ker_name
+      )
+    ker_list_extern += "\nextern const char *{}_kernel;".format(ker_name)
+    unique_ker_names.update(cur_ker_names)
+
+  ker_headers_extern = ""
+  ker_header_list_entries = ""
+  for header_path in headers:
+    header_name = _symbol_stem(header_path)
+    ker_headers_extern += "\nextern const char *{}_header;".format(header_name)
+    ker_header_list_entries += '\n        {{"{}", {}_header}},'.format(
+        _path_under_src(header_path), header_name
+    )
+
+  variables = {
+      "KER_LIST_EXTERN": ker_list_extern,
+      "KER_LIST_ENTRIES": ker_list_entries,
+      "KER_HEADERS_EXTERN": ker_headers_extern,
+      "KER_HEADER_LIST_ENTRIES": ker_header_list_entries,
+  }
+  text = _read(template)
+  # CMake would replace any other variable with its value in CMake's scope,
+  # which this script does not know. Failing here keeps a stale port from
+  # building and then missing a kernel or header at run time.
+  unknown = sorted(set(_CONFIGURE_VAR_PATTERN.findall(text)) - variables.keys())
+  if unknown:
+    sys.exit(
+        "{} uses variables that gen_gpu_kernel_list.py does not set: {}. "
+        "Update the script to match cmake/gen_gpu_kernel_list.cmake.".format(
+            template, ", ".join(unknown)
+        )
+    )
+  unsupported = _UNSUPPORTED_CONFIGURE_PATTERN.search(text)
+  if unsupported:
+    sys.exit(
+        "{}:{} uses {}, which gen_gpu_kernel_list.py does not expand. "
+        "Update the script to match cmake/gen_gpu_kernel_list.cmake.".format(
+            template,
+            text.count("\n", 0, unsupported.start()) + 1,
+            unsupported.group(0),
+        )
+    )
+  content = _CONFIGURE_VAR_PATTERN.sub(lambda m: variables[m.group(1)], text)
+  _write(target, content)
+
+
+def _gen_file(out_dir, path, suffix):
+  """Writes the embedded source of path to a flat file named after its symbol.
+
+  The file goes in src/gpu/intel under out_dir, with the same name CMake
+  gives it in its build directory, e.g. sum_simple_kernel.cpp.
+  """
+  name = _symbol_stem(path) + "_" + suffix + ".cpp"
+  _write(os.path.join(out_dir, OCL_IMPL_DIR, name), _embed(path))
+
+
+def parse_args(argv: list[str]) -> tuple[dict[str, str], list[str]]:
+  """Splits argv into --key=value flags and the input files."""
+  flags = {}
+  files = []
   for arg in argv:
-    k, v = arg.split("=")
-    result[k] = v
+    if arg.startswith("--"):
+      k, v = arg.split("=", 1)
+      flags[k] = v
+    else:
+      files.append(arg)
 
-  return result
-
-
-def enable_v2(in_file):
-  with open(in_file, "r") as f:
-    for line in f:
-      if "KER_HEADERS" in line:
-        global IS_V2
-        IS_V2 = True
-        break
+  return flags, files
 
 
 def main():
-  args = parse_args(sys.argv[1:])
+  flags, files = parse_args(sys.argv[1:])
 
-  # The --in argument is the ocl_kernel_list.cpp.in file path.
-  # The --out argument is the output folder
-  files_helper = FilesHelper(args["--in"], args["--out"])
+  # Makes the paths absolute, so the "/src/" pattern for names always matches.
+  template = os.path.abspath(os.path.expanduser(flags["--in"]))
+  out_dir = os.path.expanduser(flags["--out"])
 
-  only_gen_header = False
-  if args["--header"].lower() == "true":
-    only_gen_header = True
+  # The genrule passes all of its inputs, the template too. Sorting by full
+  # path gives the order of CMake's GLOB_RECURSE.
+  kernels = []
+  headers = []
+  for path in sorted(os.path.abspath(f) for f in files):
+    if path == template:
+      continue
+    if path.endswith(".cl"):
+      kernels.append(path)
+    elif path.endswith((".h", ".hxx")):
+      headers.append(path)
+    else:
+      sys.exit("Unexpected input file: {}".format(path))
 
-  enable_v2(files_helper.gen_kernel_list_cpp_in)
-
-  kernel_list = KernelList(files_helper.ocl_impls_dir, files_helper.header_dir)
-  if not only_gen_header:
-    kernel_list.generate_list(
-        files_helper.gen_kernel_list_cpp_in, files_helper.gen_kernel_list_cpp
-    )
-    kernel_list.generate_kernel(
-        files_helper.inc_dirs, files_helper.out_root, files_helper.out_subfolder
-    )
-  if only_gen_header and IS_V2:
-    kernel_list.generate_header(
-        files_helper.inc_dirs,
-        files_helper.out_root,
-        files_helper.header_subfolder,
-    )
+  # The kernel list holds the header table oneDNN uses to resolve includes at
+  # run time, so it is built from the same headers that are embedded below.
+  target = os.path.join(out_dir, OCL_IMPL_DIR, "ocl_kernel_list.cpp")
+  _gen_kernel_list(template, target, kernels, headers)
+  for header_path in headers:
+    _gen_file(out_dir, header_path, "header")
+  for ker_path in kernels:
+    _gen_file(out_dir, ker_path, "kernel")
 
 
 if __name__ == "__main__":
