@@ -392,8 +392,13 @@ class LowerXlaIntrinsicLibPass
                  LowerIntrinsicPattern<ci::Acos, mm::AcosOp>>(context,
                                                               cpu_features);
     patterns.add<FoldSinOfNeg, FoldCosOfNeg>(context, /*benefit=*/2);
-    if (mlir::failed(
-            mlir::applyPatternsGreedily(module_op, std::move(patterns)))) {
+    // Region simplification is not needed to lower intrinsics and can take
+    // excessive time on large fusions with many nested regions.
+    mlir::GreedyRewriteConfig config;
+    config.setRegionSimplificationLevel(
+        mlir::GreedySimplifyRegionLevel::Disabled);
+    if (mlir::failed(mlir::applyPatternsGreedily(module_op, std::move(patterns),
+                                                 config))) {
       signalPassFailure();
     }
   }
