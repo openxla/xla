@@ -398,6 +398,42 @@ std::optional<MovableAllReduceContext> MatchDynamicUpdateSliceContext(
                                  /*update_slice_context=*/std::move(context)};
 }
 
+// Verifies that transforms on the accumulator carry path before and after
+// `add_instr` invert on all values and that any dynamic-update-slice targets
+// `tuple_index`.
+bool IsValidCarry(const HloInstruction* add_instr, int64_t buffer_index,
+                  const BufferTupleIndex& out) {
+  const int64_t tuple_index = *out.tuple_index;
+  const HloInstruction* carry = add_instr->operand(buffer_index);
+  const HloInstruction* root = add_instr->parent()->root_instruction();
+  const auto* dus =
+      DynCast<HloDynamicUpdateSliceInstruction>(root->operand(tuple_index));
+  const HloInstruction* post_add =
+      dus ? dus->update() : root->operand(tuple_index);
+  bool has_inverse = Match(carry, m::Reshape()) &&
+                     Match(post_add, m::Reshape(m::Op().Is(add_instr)));
+  if (Match(carry, m::Transpose()) &&
+      Match(post_add, m::Transpose(m::Op().Is(add_instr)))) {
+    has_inverse = true;
+    for (int64_t dim = 0; dim < post_add->dimensions().size(); ++dim) {
+      if (carry->dimensions(post_add->dimensions(dim)) != dim) {
+        has_inverse = false;
+        break;
+      }
+    }
+  }
+  const HloInstruction* source =
+      has_inverse && carry->user_count() == 1 ? carry->operand(0) : carry;
+  auto gte = m::GetTupleElement(m::Parameter(0), tuple_index);
+  return (source != carry || post_add == add_instr) &&
+         Match(dus ? dus->operand(0) : source, gte) &&
+         ShapeUtil::SameDimensions(post_add->shape(), source->shape()) &&
+         out.dynamic_update_slice.value_or(nullptr) == dus &&
+         absl::c_count(root->operands(), root->operand(tuple_index)) == 1 &&
+         (!dus ||
+          Match(source, m::DynamicSlice().WithOneUse().WithOperand(0, gte)));
+}
+
 // Checks if an all-reduce instruction is eligible for sinking and finds all of
 // the all-reduce's accumulation uses inside the while body if eligible.
 // An all-reduce is movable if all following conditions hold. This function
@@ -424,6 +460,8 @@ std::optional<MovableAllReduceContext> MatchDynamicUpdateSliceContext(
 //         across all cores. It is possible but difficult to support the
 //.        general case, so we use pattern matching to support the specific
 //.        cases of interest.
+//         Transforms on the accumulation buffer carry path before and after the
+//         addition must be lossless exact inverses on all values.
 //      c. Dynamically discarding the all-reduce result, i.e., kSelect between
 //         all-reduce result and 0. The predicate to kSelect must have the same
 //         value on all all-reduce cores.
@@ -941,7 +979,8 @@ MovableAllReduceContext IsAllReduceMovable(
                     **origin_buffer_tuple_index.dynamic_slice,
                     **output_buffer_tuple_index.dynamic_update_slice) &&
                 dus_indices_are_replicated(
-                    **output_buffer_tuple_index.dynamic_update_slice)))) {
+                    **output_buffer_tuple_index.dynamic_update_slice))) &&
+              IsValidCarry(user, buffer_index, output_buffer_tuple_index)) {
             accumulation_contexts.push_back(AccumulationContext{
                 user, accumulation_buffer,
                 *output_buffer_tuple_index.tuple_index,
