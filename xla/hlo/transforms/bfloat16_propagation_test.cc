@@ -21,12 +21,15 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "tsl/platform/statusor.h"
 #include "xla/comparison_util.h"
@@ -40,6 +43,7 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/hlo/testlib/test_helpers.h"
+#include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/hlo/transforms/simplifiers/float_normalization.h"
 #include "xla/literal_util.h"
 #include "xla/service/float_support.h"
@@ -646,6 +650,62 @@ TEST_F(BFloat16PropagationTest, FusionWithBitcastConvertRoot) {
   EXPECT_EQ(computation->root_instruction(), dot);
   EXPECT_EQ(bc_f->shape(), f32_shape);
   EXPECT_TRUE(OutputsBF16(bc_f));
+}
+
+// Tests that converts inserted for fusion roots that must keep their precision
+// are created in ascending unique_id order of those roots, so their assigned
+// module-unique names do not depend on hash-map iteration order.
+TEST_F(BFloat16PropagationTest, ConvertsOfFusionRootsAreNamedInOrder) {
+  constexpr int kFusions = 12;
+  std::string hlo = "HloModule ConvertsOfFusionRootsAreNamedInOrder\n";
+  std::string entry = "ENTRY main {\n";
+  std::string dots;
+  for (int i = 0; i < kFusions; ++i) {
+    absl::StrAppend(&hlo, "fused.", i, R"hlo( {
+  a = u32[4,4] parameter(0)
+  ROOT bitcast_convert = f32[4,4] bitcast-convert(a)
+}
+)hlo");
+    absl::StrAppend(&entry, "  p", i, " = u32[4,4] parameter(", i, ")\n", "  f",
+                    i, " = f32[4,4] fusion(p", i, "), kind=kLoop, calls=fused.",
+                    i, "\n", "  d", i, " = f32[4,4] dot(f", i, ", f", i,
+                    "), lhs_contracting_dims={1}, rhs_contracting_dims={0}\n");
+    absl::StrAppend(&dots, i == 0 ? "" : ", ", "d", i);
+  }
+  absl::StrAppend(&hlo, entry, "  ROOT result = tuple(", dots, ")\n}\n");
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+
+  // Collect fusion roots in ascending unique_id order.
+  std::vector<HloInstruction*> roots;
+  roots.reserve(kFusions);
+  for (int i = 0; i < kFusions; ++i) {
+    HloInstruction* fusion =
+        FindInstruction(module.get(), absl::StrCat("f", i));
+    ASSERT_NE(fusion, nullptr);
+    roots.push_back(
+        fusion->fused_instructions_computation()->root_instruction());
+  }
+  absl::c_sort(roots, [](const HloInstruction* a, const HloInstruction* b) {
+    return a->unique_id() < b->unique_id();
+  });
+
+  EXPECT_TRUE(PropagatePrecision(module.get()));
+
+  // Instruction names are unique module-wide, so convert names record the order
+  // in which changes_to_bf16_ was applied.
+  std::vector<std::string> names;
+  std::vector<std::string> expected_names;
+  names.reserve(kFusions);
+  expected_names.reserve(kFusions);
+  for (int i = 0; i < kFusions; ++i) {
+    ASSERT_EQ(roots[i]->user_count(), 1);
+    const HloInstruction* convert = roots[i]->users()[0];
+    ASSERT_EQ(convert->opcode(), HloOpcode::kConvert);
+    names.emplace_back(convert->name());
+    expected_names.push_back(i == 0 ? "convert" : absl::StrCat("convert.", i));
+  }
+  EXPECT_EQ(names, expected_names);
 }
 
 // Tests that changes to BF16 that cannot be propagated outside a fusion are
