@@ -86,6 +86,11 @@ TransferIncarnations(
 // A common base class for Pjrt clients based on raw buffers.
 class CommonPjRtClient : public PjRtClient {
  public:
+  using LoadedExecutableFactory =
+      absl::AnyInvocable<std::unique_ptr<PjRtLoadedExecutable>(
+          CommonPjRtClient*, tsl::AsyncValueRef<PjRtExecutable>,
+          PjRtLoadedExecutableDispatchInfo, PjRtExecutableLoadStateRef) const>;
+
   CommonPjRtClient(
       PjRtPlatformId platform_id, std::string platform_name,
       std::string platform_version, int process_index,
@@ -96,7 +101,8 @@ class CommonPjRtClient : public PjRtClient {
       std::optional<LinearizeThrottler::Options> throttler_options =
           std::nullopt,
       std::optional<TiledLinearizer::ParallelismOptions>
-          tiled_linearizer_options = std::nullopt);
+          tiled_linearizer_options = std::nullopt,
+      LoadedExecutableFactory loaded_executable_factory = nullptr);
 
   ~CommonPjRtClient() override;
 
@@ -752,6 +758,11 @@ class CommonPjRtClient : public PjRtClient {
   }
 
  protected:
+  std::unique_ptr<PjRtLoadedExecutable> CreateLoadedExecutable(
+      tsl::AsyncValueRef<PjRtExecutable> executable,
+      PjRtLoadedExecutableDispatchInfo info,
+      PjRtExecutableLoadStateRef load_state);
+
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> LoadInternal(
       std::shared_ptr<PjRtExecutable> executable,
       CompileOptions&& compile_options,
@@ -826,6 +837,7 @@ class CommonPjRtClient : public PjRtClient {
   bool include_raw_buffer_in_ready_event_ = false;
   int64_t chunked_transfer_target_bytes_ = 0;
 
+  LoadedExecutableFactory loaded_executable_factory_;
   std::vector<std::shared_ptr<void>> stats_reporters_;
 };
 

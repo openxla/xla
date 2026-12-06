@@ -1023,11 +1023,8 @@ CommonPjRtClient::CompileAndLoad(MaybeOwningMlirModule module,
         std::move(fulfill_cb)(std::move(make_executable)());
       });
 
-  auto loaded_executable = std::make_unique<CommonPjRtLoadedExecutable>(
-      this, std::move(async_executable), std::move(info),
-      std::move(load_state));
-
-  return std::unique_ptr<PjRtLoadedExecutable>(std::move(loaded_executable));
+  return CreateLoadedExecutable(std::move(async_executable), std::move(info),
+                                std::move(load_state));
 }
 
 absl::StatusOr<PjRtExecutableRef>
@@ -1343,10 +1340,21 @@ CommonPjRtClient::LoadInternal(
   if (IsCpuId(platform_id())) {
     dispatch_info.parameter_memory_space_kind_ids.clear();
   }
-  auto loaded_executable = std::make_unique<CommonPjRtLoadedExecutable>(
-      this, raw_client()->ToAsyncExecutable(std::move(executable)),
+  return CreateLoadedExecutable(
+      raw_client()->ToAsyncExecutable(std::move(executable)),
       std::move(dispatch_info), std::move(load_state));
-  return std::unique_ptr<PjRtLoadedExecutable>(std::move(loaded_executable));
+}
+
+std::unique_ptr<PjRtLoadedExecutable> CommonPjRtClient::CreateLoadedExecutable(
+    tsl::AsyncValueRef<PjRtExecutable> executable,
+    PjRtLoadedExecutableDispatchInfo info,
+    PjRtExecutableLoadStateRef load_state) {
+  if (loaded_executable_factory_) {
+    return loaded_executable_factory_(this, std::move(executable),
+                                      std::move(info), std::move(load_state));
+  }
+  return std::make_unique<CommonPjRtLoadedExecutable>(
+      this, std::move(executable), std::move(info), std::move(load_state));
 }
 
 absl::StatusOr<PjRtDeviceEventRef> CommonPjRtClient::LinearizeHostBufferInto(
@@ -6332,7 +6340,8 @@ CommonPjRtClient::CommonPjRtClient(
     std::shared_ptr<KeyValueStoreInterface> kv_store,
     std::optional<PjRtPluginAttributes> plugin_attributes,
     std::optional<LinearizeThrottler::Options> throttler_options,
-    std::optional<TiledLinearizer::ParallelismOptions> tiled_linearizer_options)
+    std::optional<TiledLinearizer::ParallelismOptions> tiled_linearizer_options,
+    LoadedExecutableFactory loaded_executable_factory)
     : PjRtClient(std::make_unique<CommonHostMemoryForDeviceManager>(this)),
       tiled_linearizer_options_(std::move(tiled_linearizer_options)),
       platform_id_(platform_id),
@@ -6347,7 +6356,8 @@ CommonPjRtClient::CommonPjRtClient(
                                ? std::make_unique<LinearizeThrottler>(
                                      GetHostMemoryAllocator(),
                                      async_work_runner(), *throttler_options)
-                               : nullptr) {
+                               : nullptr),
+      loaded_executable_factory_(std::move(loaded_executable_factory)) {
   CHECK(topology_) << " topology is required.";
   CHECK(raw_client_ != nullptr) << "raw_client is required.";
   auto set_bool_attr_from_plugin_attrs = [&](absl::string_view key, bool& out) {
