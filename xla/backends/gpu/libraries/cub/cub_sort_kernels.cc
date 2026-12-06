@@ -16,17 +16,20 @@ limitations under the License.
 #include "xla/backends/gpu/libraries/cub/cub_sort_kernels.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/libraries/cub/cub_sort_kernels_impl.h"
 #include "xla/backends/gpu/libraries/cub/cub_sort_policy.h"
@@ -146,12 +149,18 @@ absl::StatusOr<stream_executor::KernelLoaderSpec> LoadCubinSpec(
   if (!absl::IsNotFound(cubin.status())) {
     return cubin.status();
   }
-  // Fall back to the full fatbinary (which embeds PTX for driver JIT) when
-  // no precompiled single-arch CUBIN matches `compute_capability` (for
-  // example, targeting GB300 sm_103a or sm_120 with compute_100/compute_120
-  // PTX), after verifying the JIT-eligible PTX matches the host policy tier.
-  ABSL_RETURN_IF_ERROR(internal::ValidateFatbinPtxPolicyTier(
+  // Fall back to the full fatbinary when no uncompressed single-arch CUBIN
+  // matches `compute_capability` (either because the fatbinary's CUBIN entries
+  // are compressed, such as CUDA < 12.8 clang builds where `--compress-all`
+  // overrides `--compress=false`, or because execution relies on driver PTX
+  // JIT, e.g., GB300 sm_103a or sm_120 with compute_100/compute_120 PTX),
+  // after verifying the fatbinary contains a compatible CUBIN or a
+  // JIT-eligible PTX matching the host policy tier.
+  ABSL_RETURN_IF_ERROR(internal::ValidateFatbinFallbackPolicyTier(
       fatbin_kernel.cubin, compute_capability));
+  VLOG(1) << "CUB sort kernel " << fatbin_kernel.name
+          << ": no extractable CUBIN for " << compute_capability.ToString()
+          << "; loading the full fatbinary.";
   return stream_executor::KernelLoaderSpec::CreateCudaCubinInMemorySpec(
       fatbin_kernel.cubin, std::string(fatbin_kernel.name), ref.arity);
 }
@@ -190,13 +199,15 @@ LoadFuncAttributes(
 
 namespace internal {
 
-// Verifies that `fatbin` contains a JIT-eligible PTX entry for
-// `compute_capability` whose highest matching PTX arch maps to the same
-// canonical SM policy tier as `CanonicalCubSortPolicySmVersion(cc.major)`.
+// Verifies that `fatbin` is runnable on `compute_capability` with a matching
+// canonical SM policy tier: either it contains a compatible embedded CUBIN
+// (e.g. a compressed CUBIN that static single-arch extraction skipped), or it
+// contains a JIT-eligible PTX entry whose highest matching PTX arch maps to the
+// same canonical SM policy tier as `CanonicalCubSortPolicySmVersion(cc.major)`.
 // Because `XlaChainedPolicy` binds `ActivePolicy` at PTX compile time via
 // `CUB_PTX_ARCH`, JITting PTX from a different major policy tier would mismatch
 // the host planner's block geometry and cause launch failures or corruption.
-absl::Status ValidateFatbinPtxPolicyTier(
+absl::Status ValidateFatbinFallbackPolicyTier(
     absl::Span<const uint8_t> fatbin,
     const stream_executor::CudaComputeCapability& compute_capability) {
   if (compute_capability.major < 5) {
@@ -205,13 +216,36 @@ absl::Status ValidateFatbinPtxPolicyTier(
                      compute_capability.ToString()));
   }
   absl::StatusOr<std::vector<stream_executor::CudaComputeCapability>>
-      ptx_archs = stream_executor::cuda::ParseFatbinPtxArchs(fatbin);
-  if (!ptx_archs.ok()) {
+      cubin_archs = stream_executor::cuda::ParseFatbinCubinArchs(fatbin);
+  if (!cubin_archs.ok()) {
     return absl::FailedPreconditionError(
         absl::StrCat("Kernel binary for ", compute_capability.ToString(),
-                     " is not a CUDA fatbinary container with PTX fallback: ",
-                     ptx_archs.status().message()));
+                     " is not a valid CUDA fatbinary container: ",
+                     cubin_archs.status().message()));
   }
+  const char* force_ptx_jit_env = std::getenv("CUDA_FORCE_PTX_JIT");
+  const bool force_ptx_jit = force_ptx_jit_env != nullptr &&
+                             force_ptx_jit_env[0] != '\0' &&
+                             absl::string_view(force_ptx_jit_env) != "0";
+  // If the fatbinary contains a compatible CUBIN (for example, a compressed
+  // CUBIN when static extraction could not decompress it), the CUDA driver will
+  // load it directly under its default native-CUBIN-before-PTX selection,
+  // unless CUDA_FORCE_PTX_JIT forces the driver to ignore embedded CUBINs and
+  // JIT PTX instead. `CanRunOn` enforces matching major version, which
+  // guarantees the CUBIN's compiled policy tier matches
+  // `CanonicalCubSortPolicySmVersion(compute_capability.major)`.
+  if (!force_ptx_jit) {
+    for (const stream_executor::CudaComputeCapability& cubin_cc :
+         *cubin_archs) {
+      if (stream_executor::cuda::CanRunOn(cubin_cc, compute_capability)) {
+        return absl::OkStatus();
+      }
+    }
+  }
+  absl::StatusOr<std::vector<stream_executor::CudaComputeCapability>>
+      ptx_archs = stream_executor::cuda::ParseFatbinPtxArchs(fatbin);
+  // `fatbin` was already validated as a container above.
+  ABSL_RETURN_IF_ERROR(ptx_archs.status());
 
   std::optional<stream_executor::CudaComputeCapability> best_ptx_cc;
   std::vector<std::string> found_ptx_archs;
@@ -227,12 +261,22 @@ absl::Status ValidateFatbinPtxPolicyTier(
     }
   }
 
+  const std::vector<stream_executor::CudaComputeCapability>& cubin_arch_list =
+      *cubin_archs;
+  auto cubin_inventory = [&] {
+    return absl::StrJoin(
+        cubin_arch_list, ", ",
+        [](std::string* out, const stream_executor::CudaComputeCapability& cc) {
+          absl::StrAppend(out, cc.GetPtxAsTargetName());
+        });
+  };
+
   if (!best_ptx_cc.has_value()) {
     return absl::FailedPreconditionError(
         absl::StrCat("No matching CUBIN or JIT-compatible PTX for ",
                      compute_capability.ToString(),
-                     " in embedded CUB sort fatbinary "
-                     "(embedded PTX archs: [",
+                     " in embedded CUB sort fatbinary (embedded CUBIN archs: [",
+                     cubin_inventory(), "], embedded PTX archs: [",
                      absl::StrJoin(found_ptx_archs, ", "), "])"));
   }
 
@@ -241,12 +285,13 @@ absl::Status ValidateFatbinPtxPolicyTier(
       CanonicalCubSortPolicySmVersion(compute_capability.major);
   if (ptx_tier != target_tier) {
     return absl::FailedPreconditionError(absl::StrCat(
-        "Embedded CUB sort fatbinary has no CUBIN for ",
+        force_ptx_jit ? "CUDA_FORCE_PTX_JIT is enabled for "
+                      : "Embedded CUB sort fatbinary has no CUBIN for ",
         compute_capability.ToString(), " and its highest JIT-compatible PTX (",
         best_ptx_cc->GetPtxAsTargetName(
             stream_executor::CudaComputeCapability::CompileMode::kPtx),
         ", policy tier SM", ptx_tier, ") does not match host policy tier SM",
-        target_tier));
+        target_tier, " (embedded CUBIN archs: [", cubin_inventory(), "])"));
   }
   return absl::OkStatus();
 }
