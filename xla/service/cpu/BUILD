@@ -179,6 +179,7 @@ cc_library(
         "//xla/backends/cpu/transforms:cpu_multi_output_fusion",
         "//xla/backends/cpu/transforms:embedded_while_loop_unroller",
         "//xla/backends/cpu/transforms:fusion_wrapper",
+        "//xla/backends/cpu/transforms/collectives:bitwise_reduce_scatter_expander",
         "//xla/backends/cpu/transforms:library_rewriter",
         "//xla/backends/cpu/transforms:parallel_task_assignment",
         "//xla/backends/cpu/transforms:small_while_loop_hoisting_pass",
