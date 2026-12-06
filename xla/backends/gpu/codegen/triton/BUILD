@@ -359,6 +359,7 @@ xla_test(
     srcs = ["triton_gemm_fusion_test.cc"],
     # HeapLeakChecker spinlock contention makes tests much slower.
     args = if_google(["--heap_check="]),
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 2}},
     backends = [
         "a100",
         "h100",
@@ -421,6 +422,7 @@ xla_test(
         },
         {},
     ),
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 5}},
     backends = [
         "a100",
         "h100",

@@ -616,6 +616,7 @@ xla_test(
     srcs = [
         "conv_depthwise_test.cc",
     ],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 8}},
     shard_count = 30,
     test_cpu_fast_compile = True,
     deps = [
@@ -641,6 +642,7 @@ xla_test(
     # simulator backends.
     timeout = "long",
     srcs = ["conv_depthwise_backprop_filter_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 16}},
     shard_count = 50,
     tags = ["nozapfhahn"],  # TODO: b/445492433 - Re-enable when it doesn't time out.
     deps = [
@@ -662,6 +664,7 @@ xla_test(
     # simulator backends.
     timeout = "long",
     srcs = ["grouped_convolution_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 6}},
     shard_count = 23,
     deps = [
         ":hlo_pjrt_interpreter_reference_mixin",
@@ -813,6 +816,7 @@ xla_test(
 xla_test(
     name = "params_test",
     srcs = ["params_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     shard_count = 15,
     tags = ["optonly"],
     deps = [
@@ -872,6 +876,7 @@ xla_test(
 xla_test(
     name = "conditional_test",
     srcs = ["conditional_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     shard_count = 2,
     test_cpu_fast_compile = True,
     deps = [
@@ -945,6 +950,7 @@ xla_test(
 xla_test(
     name = "scalar_computations_test",
     srcs = ["scalar_computations_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 2}},
     shard_count = 32,
     deps = [
         ":client_library_test_runner_mixin",
@@ -1013,6 +1019,7 @@ xla_test(
 xla_test(
     name = "array_elementwise_ops_test",
     srcs = ["array_elementwise_ops_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 2}},
     shard_count = 25,
     deps = [
         ":client_library_test_runner_mixin",
@@ -1113,6 +1120,7 @@ xla_test(
     name = "dot_operation_test",
     srcs = ["dot_operation_test.cc"],
     aot_compile_test = False,
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 19}},
     backend_tags = {
         # TODO(b/445172709): Re-enable once fixed.
         "b200": ["broken"],
@@ -1162,6 +1170,7 @@ xla_test(
     srcs = ["dot_operation_test.cc"],
     aot_compile_test = False,
     args = ["--xla_gpu_autotune_level=0"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 7}},
     backend_tags = {
         # TODO(b/445172709): Re-enable once fixed.
         "b200": ["broken"],
@@ -1308,6 +1317,7 @@ xla_test(
 xla_test(
     name = "gather_operation_test",
     srcs = ["gather_operation_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     shard_count = 20,
     deps = [
         ":hlo_pjrt_interpreter_reference_mixin",
@@ -1459,6 +1469,7 @@ xla_test(
 xla_test(
     name = "convolution_test",
     srcs = ["convolution_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 17}},
     shard_count = 50,
     tags = [
         "optonly",
@@ -1496,6 +1507,7 @@ xla_test(
     srcs = ["convolution_test_1d.cc"],
     # Turn on logging so that VLOG statements don't appear uncovered to zapfhahn.
     args = if_google(["--vmodule=convolution_emitter=7"]),
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 14}},
     shard_count = 40,
     tags = ["optonly"],
     deps = [
@@ -1524,6 +1536,7 @@ xla_test(
     name = "convolution_autotune_disabled_test",
     srcs = ["convolution_test.cc"],
     args = ["--xla_gpu_autotune_level=0"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 9}},
     backends = GPU_DEFAULT_BACKENDS,
     shard_count = 40,
     tags = [
@@ -1560,6 +1573,7 @@ xla_test(
     name = "convolution_1d_autotune_disabled_test",
     srcs = ["convolution_test_1d.cc"],
     args = ["--xla_gpu_autotune_level=0"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 7}},
     backends = GPU_DEFAULT_BACKENDS,
     shard_count = 40,
     tags = ["optonly"],
@@ -1643,6 +1657,7 @@ xla_test(
 xla_test(
     name = "convolution_variants_test",
     srcs = ["convolution_variants_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     shard_count = 30,
     deps = [
         ":client_library_test_runner_mixin",
@@ -1667,6 +1682,7 @@ xla_test(
 xla_test(
     name = "convolution_dimension_numbers_test",
     srcs = ["convolution_dimension_numbers_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     shard_count = 4,
     deps = [
         ":client_library_test_runner_mixin",
@@ -1716,6 +1732,7 @@ xla_test(
 xla_test(
     name = "batch_normalization_test",
     srcs = ["batch_normalization_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 2}},
     disabled_backends = [
         # BatchNorm HLOs are not handled by the interpreter backend, and the
         # BatchNorm expander is not run on the interpreter.
@@ -1756,6 +1773,7 @@ xla_test(
 xla_test(
     name = "bfloat16_test",
     srcs = ["bfloat16_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     shard_count = 5,
     deps = [
         ":client_library_test_runner_mixin",
@@ -1832,6 +1850,7 @@ xla_test(
 xla_test(
     name = "slice_test",
     srcs = ["slice_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 4}},
     shard_count = 50,
     tags = ["optonly"],
     deps = [
@@ -1877,6 +1896,7 @@ xla_test(
     timeout = "moderate",
     srcs = ["dynamic_ops_test.cc"],
     aot_compile_test = False,
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     shard_count = 4,
     tags = if_oss(["not_run:arm"]),
     deps = [
@@ -1961,6 +1981,7 @@ xla_test(
 xla_test(
     name = "reduce_test",
     srcs = ["reduce_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 2}},
     shard_count = 31,
     tags = ["optonly"],
     deps = [
@@ -2015,6 +2036,7 @@ xla_test(
     # simulator backends.
     timeout = "long",
     srcs = ["reduce_window_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 4}},
     shard_count = 50,
     tags = ["optonly"],
     deps = [
@@ -2048,6 +2070,7 @@ xla_test(
 xla_test(
     name = "select_and_scatter_test",
     srcs = ["select_and_scatter_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 2}},
     shard_count = 25,
     tags = [
         "no_mac",  # b/194731834
@@ -2476,6 +2499,7 @@ xla_test(
 xla_test(
     name = "prng_test",
     srcs = ["prng_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 2}},
     shard_count = 20,
     # TODO(b/148276347) The test fails on macOS.
     tags = [
@@ -2533,6 +2557,7 @@ xla_test(
 xla_test(
     name = "reshape_test",
     srcs = ["reshape_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 2}},
     shard_count = 30,
     deps = [
         ":client_library_test_runner_mixin",
@@ -2789,6 +2814,7 @@ xla_test(
 xla_test(
     name = "bitcast_convert_test",
     srcs = ["bitcast_convert_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     shard_count = 10,
     deps = [
         ":client_library_test_runner_mixin",
@@ -3041,6 +3067,7 @@ xla_test(
         {gpu: ["--heap_check="] for gpu in GPU_DEFAULT_BACKENDS},
         {},
     ),
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     backends = [
         "cpu",
         "interpreter",
@@ -3193,6 +3220,7 @@ xla_cc_test(
 xla_test(
     name = "transfer_manager_test",
     srcs = ["transfer_manager_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     backends = [
         "cpu",
         "interpreter",
@@ -3312,6 +3340,7 @@ xla_test(
 xla_test(
     name = "iota_test",
     srcs = ["iota_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 15}},
     shard_count = 50,
     deps = [
         ":client_library_test_runner_mixin",
@@ -3386,6 +3415,7 @@ xla_test(
 xla_test(
     name = "triangular_solve_test",
     srcs = ["triangular_solve_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 12}},
     backends = ALL_HARDWARE_BACKENDS,
     shard_count = 50,
     tags = ["optonly"],
@@ -3415,6 +3445,7 @@ xla_test(
 xla_test(
     name = "cholesky_test",
     srcs = ["cholesky_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 2}},
     shard_count = 20,
     tags = ["optonly"],
     deps = [

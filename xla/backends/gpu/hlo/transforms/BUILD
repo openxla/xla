@@ -1101,6 +1101,7 @@ cc_library(
 xla_test(
     name = "cudnn_fused_conv_rewriter_test",
     srcs = [],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 2}},
     backend_tags = {
         "gpu_a100": [
             "noasan",
@@ -1121,6 +1122,7 @@ xla_test(
     name = "cudnn_fused_conv_rewriter_autotune_disabled_test",
     srcs = [],
     args = ["--xla_gpu_autotune_level=0"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     backends = [
         "a100",
         AMD_GPU_ANY_BACKEND,
@@ -2369,6 +2371,7 @@ xla_test(
 xla_test(
     name = "gemm_rewriter_group_gemm_test",
     srcs = ["gemm_rewriter_group_gemm_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 8}},
     backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gemm_rewriter_test_lib",
@@ -2383,6 +2386,7 @@ xla_test(
 xla_test(
     name = "gemm_rewriter_triton_ragged_dot_test",
     srcs = ["gemm_rewriter_triton_ragged_dot_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 2}},
     backends = GPU_DEFAULT_BACKENDS,
     shard_count = 5,
     # TODO(intel-tf): Enable for SYCL when the XTile ragged-dot backend is
@@ -2443,6 +2447,7 @@ xla_cc_test(
 xla_test(
     name = "gemm_rewriter_fp8_test",
     srcs = ["gemm_rewriter_fp8_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     backends = GPU_DEFAULT_BACKENDS,
     shard_count = 5,
     # TODO(intel-tf): Enable for SYCL when support for FP8 is added.
@@ -3215,6 +3220,7 @@ cc_library(
 xla_test(
     name = "scatter_determinism_expander_test",
     srcs = ["scatter_determinism_expander_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     backends = GPU_DEFAULT_BACKENDS,
     shard_count = 3,
     deps = [
@@ -3748,6 +3754,7 @@ cc_library(
 xla_test(
     name = "topk_specializer_test",
     srcs = ["topk_specializer_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 3}},
     backend_tags = {
         "gb300": ["broken"],  # TODO(b/505574653): re-enable when fixed.
     },
