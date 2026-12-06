@@ -36,6 +36,7 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -54,6 +55,7 @@ limitations under the License.
 #include "xla/hlo/analysis/hlo_reachability.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instruction_utils.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
@@ -275,18 +277,53 @@ struct HbmUsageEstimate {
 absl::StatusOr<HbmUsageEstimate> EstimateHbmUsage(
     const HloModule& module, const HloAliasAnalysis& alias_analysis,
     const AliasInfo* alias_info, bool fragmentation_only,
-    const HloCostAnalysis::ShapeSizeFunction& shape_size_bytes = nullptr) {
+    const HloCostAnalysis::ShapeSizeFunction& shape_size_bytes = nullptr,
+    const AsyncTempMemoryTracker* async_temp_memory_tracker = nullptr) {
   using Heap = GlobalDecreasingSizeBestFitHeap<HloValue>;
   absl::flat_hash_set<BufferValue::Id> excluded_value_ids;
   if (!fragmentation_only) {
     CHECK(shape_size_bytes != nullptr);
     const HloComputation* entry = module.entry_computation();
+    absl::flat_hash_set<const HloComputation*> tracked_async_computations;
+    if (async_temp_memory_tracker != nullptr) {
+      for (const HloComputation* comp : module.computations()) {
+        for (const HloInstruction* instr : comp->instructions()) {
+          if (instr->opcode() == HloOpcode::kAsyncStart &&
+              async_temp_memory_tracker->GetTrackedOpId(*instr).has_value()) {
+            for (const HloComputation* called : instr->called_computations()) {
+              if (tracked_async_computations.insert(called).second) {
+                for (const HloComputation* embedded :
+                     called->MakeEmbeddedComputationsList()) {
+                  tracked_async_computations.insert(embedded);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
     for (const HloBuffer& buffer : alias_analysis.buffers()) {
-      if (absl::c_any_of(buffer.values(), [&](const HloValue* value) {
+      const bool is_entry_param =
+          absl::c_any_of(buffer.values(), [&](const HloValue* value) {
             const HloInstruction* def = value->defining_instruction();
             return def->opcode() == HloOpcode::kParameter &&
                    def->parent() == entry;
-          })) {
+          });
+      // Internal temporaries of tracked async computations are accounted for
+      // separately by `async_temp_memory_tracker`; exclude only buffers whose
+      // every position lies inside those computations so caller-owned async
+      // outputs (whose values have positions on async-start/async-done in the
+      // caller) remain included in HeapSimulator.
+      const bool is_tracked_async_internal =
+          !tracked_async_computations.empty() && !buffer.values().empty() &&
+          absl::c_all_of(buffer.values(), [&](const HloValue* value) {
+            return absl::c_all_of(value->positions(),
+                                  [&](const HloPosition& pos) {
+                                    return tracked_async_computations.contains(
+                                        pos.instruction->parent());
+                                  });
+          });
+      if (is_entry_param || is_tracked_async_internal) {
         for (const HloValue* value : buffer.values()) {
           excluded_value_ids.insert(value->id());
         }
@@ -405,7 +442,7 @@ const MemoryPressureMetadata* ModulePressureState::GetOrCreatePressureMetadata(
   if (it == pressure_metadata_cache_.end()) {
     auto new_metadata = std::make_unique<MemoryPressureMetadata>(
         hlo_alias_analysis_, buffer_tracker_, memory_pressure_states_,
-        top_down_scheduling_);
+        top_down_scheduling_, async_temp_memory_tracker_.get());
     new_metadata->Initialize(comp);
     it = pressure_metadata_cache_.emplace(comp, std::move(new_metadata)).first;
   }
@@ -414,59 +451,74 @@ const MemoryPressureMetadata* ModulePressureState::GetOrCreatePressureMetadata(
 
 void ModulePressureState::ResetPressureStates() {
   memory_pressure_states_.clear();
-  std::function<void(HloComputation*, const LiveBufferSet&)>
-      process_computation = [this, &process_computation](
-                                HloComputation* computation,
-                                const LiveBufferSet& initial_live_buffers) {
-        // Skip computations that don't have schedules (e.g., host computations
-        // created during compute offload that are executed separately).
-        // Note: We don't need to track memory usage on CPU for now. If needed,
-        // it can be added later.
-        if (!module_->schedule().is_computation_scheduled(computation)) {
-          return;
-        }
-        const HloInstructionSequence& sequence =
-            module_->schedule().sequence(computation);
-        const MemoryPressureMetadata* metadata =
-            GetOrCreatePressureMetadata(computation);
-        MemoryPressureTracker tracker(metadata, initial_live_buffers);
-        VLOG(6) << "Pressure at " << (top_down_scheduling_ ? "top" : "bottom")
-                << " for " << computation->name() << ": "
-                << tracker.memory_usage();
-        for (int idx = (top_down_scheduling_ ? 0 : sequence.size() - 1);
-             top_down_scheduling_ ? idx < sequence.size() : idx >= 0;
-             top_down_scheduling_ ? ++idx : --idx) {
-          const HloInstruction* instruction = sequence.instructions()[idx];
-          if (!instruction->called_computations().empty()) {
-            for (auto* called_computation :
-                 instruction->called_computations()) {
-              if (called_computation->IsFusionComputation()) {
-                continue;
-              }
-              process_computation(called_computation, tracker.live_buffers());
+  memory_peak_ = 0;
+  memory_peak_without_async_temp_ = 0;
+  std::function<void(HloComputation*, const LiveBufferSet&,
+                     const AsyncTempMemoryTracker*)>
+      process_computation =
+          [this, &process_computation](
+              HloComputation* computation,
+              const LiveBufferSet& initial_live_buffers,
+              const AsyncTempMemoryTracker* initial_async_temp) {
+            // Skip computations that don't have schedules (e.g., host
+            // computations created during compute offload that are executed
+            // separately). Note: We don't need to track memory usage on CPU for
+            // now. If needed, it can be added later.
+            if (!module_->schedule().is_computation_scheduled(computation)) {
+              return;
             }
-          }
-          VLOG(15) << "Instruction: " << instruction->ToString();
-          VLOG(15) << "Pressure change: "
-                   << tracker.MemoryPressureDifference(instruction).first;
-          VLOG(15) << "Current usage: " << tracker.memory_usage();
-          tracker.UpdateBuffers(instruction);
-          VLOG(15) << "Current usage after update: " << tracker.memory_usage();
-          VLOG(15) << "Current peak after update: "
-                   << tracker.pressure_state().memory_peak;
-        }
-        VLOG(15) << "Pressure peak for " << computation->name() << ": "
-                 << tracker.pressure_state().memory_peak;
-        UpdatePressureStateForComputation(computation,
-                                          tracker.pressure_state());
-      };
-  process_computation(module_->entry_computation(), {});
+            const HloInstructionSequence& sequence =
+                module_->schedule().sequence(computation);
+            const MemoryPressureMetadata* metadata =
+                GetOrCreatePressureMetadata(computation);
+            MemoryPressureTracker tracker(metadata, initial_live_buffers,
+                                          initial_async_temp);
+            VLOG(6) << "Pressure at "
+                    << (top_down_scheduling_ ? "top" : "bottom") << " for "
+                    << computation->name() << ": " << tracker.memory_usage();
+            for (int idx = (top_down_scheduling_ ? 0 : sequence.size() - 1);
+                 top_down_scheduling_ ? idx < sequence.size() : idx >= 0;
+                 top_down_scheduling_ ? ++idx : --idx) {
+              const HloInstruction* instruction = sequence.instructions()[idx];
+              if (!instruction->called_computations().empty() &&
+                  !metadata->SkipsCalledCompPeak(instruction)) {
+                for (auto* called_computation :
+                     instruction->called_computations()) {
+                  if (called_computation->IsFusionComputation()) {
+                    continue;
+                  }
+                  process_computation(called_computation,
+                                      tracker.live_buffers(),
+                                      tracker.active_async_temp_tracker());
+                }
+              }
+              VLOG(15) << "Instruction: " << instruction->ToString();
+              VLOG(15) << "Pressure change: "
+                       << tracker.MemoryPressureDifference(instruction).first;
+              VLOG(15) << "Current usage: " << tracker.memory_usage();
+              tracker.UpdateBuffers(instruction);
+              VLOG(15) << "Current usage after update: "
+                       << tracker.memory_usage();
+              VLOG(15) << "Current peak after update: "
+                       << tracker.pressure_state().memory_peak;
+            }
+            VLOG(15) << "Pressure peak for " << computation->name() << ": "
+                     << tracker.pressure_state().memory_peak;
+            UpdatePressureStateForComputation(computation,
+                                              tracker.pressure_state());
+          };
+  process_computation(module_->entry_computation(), {}, nullptr);
 }
 
-void MemoryPressureTracker::Reset(const HloComputation* /*computation*/,
-                                  const LiveBufferSet& initial_live_buffers) {
+void MemoryPressureTracker::Reset(
+    const HloComputation* /*computation*/,
+    const LiveBufferSet& initial_live_buffers,
+    const AsyncTempMemoryTracker* initial_async_temp) {
   live_memory_usage_ = 0;
+  live_buffer_memory_usage_ = 0;
   initial_memory_pressure_ = 0;
+  initial_async_temp_bytes_ = 0;
+  current_async_temp_delta_ = 0;
   pressure_state_ = MemoryPressureState{};
   live_buffers_set_.clear();
   absl::c_fill(live_buffers_, 0);
@@ -480,6 +532,12 @@ void MemoryPressureTracker::Reset(const HloComputation* /*computation*/,
       initial_memory_pressure_ += buffer.buffer_size;
     }
     live_buffers_set_ = initial_live_buffers;
+  }
+  if (async_temp_tracker_ != nullptr) {
+    async_temp_tracker_->Reset(initial_async_temp);
+    initial_async_temp_bytes_ = async_temp_tracker_->CurrentBytes();
+    initial_memory_pressure_ += initial_async_temp_bytes_;
+    pressure_state_.live_async_temp_at_bottom = async_temp_tracker_->Clone();
   }
   pressure_state_.live_ids_at_bottom = live_buffers_set_;
 }
@@ -523,8 +581,134 @@ void MemoryPressureMetadata::Initialize(const HloComputation* computation) {
     s.num_release = ComputeBufferReleases(instruction, &alloc_release_ids_);
     alloc_release_spans_[instruction_ids_[instruction]] = s;
   }
+
+  InitializeAsyncTempMemory(computation, next_id);
+
   decltype(output_buffers_)().swap(output_buffers_);
   decltype(defined_buffers_)().swap(defined_buffers_);
+}
+
+namespace {
+
+std::optional<int32_t> FindTrackedAsyncStartOpId(
+    const HloInstruction* instr, const AsyncTempMemoryTracker& tracker) {
+  const HloInstruction* start =
+      hlo_instruction_utils::async::FindAsyncStart(instr);
+  if (start == nullptr || start->opcode() != HloOpcode::kAsyncStart) {
+    return std::nullopt;
+  }
+  return tracker.GetTrackedOpId(*start);
+}
+
+// Reconciles pipelined loop carried async handles whose loop init async-start
+// differs from the while body root async-start so Enter and Exit match by exact
+// op_id across the while boundary.
+void CollectWhileTempMemoryTransitions(
+    const HloInstruction* while_instr, const AsyncTempMemoryTracker& tracker,
+    bool top_down_scheduling,
+    absl::FunctionRef<void(MemoryPressureMetadata::TempMemoryEvent)>
+        append_event) {
+  if (while_instr->operand_count() != 1 ||
+      while_instr->while_body() == nullptr) {
+    return;
+  }
+  const HloInstruction* init = while_instr->operand(0);
+  const HloInstruction* body_root =
+      while_instr->while_body()->root_instruction();
+  auto record_slot = [&](const HloInstruction* init_elem,
+                         const HloInstruction* root_elem) {
+    std::optional<int32_t> exit_op =
+        FindTrackedAsyncStartOpId(init_elem, tracker);
+    std::optional<int32_t> enter_op =
+        FindTrackedAsyncStartOpId(root_elem, tracker);
+    if (exit_op == enter_op) {
+      return;
+    }
+    if (!top_down_scheduling) {
+      std::swap(exit_op, enter_op);
+    }
+    if (exit_op.has_value() && tracker.HasNonZeroBytes(*exit_op)) {
+      append_event(MemoryPressureMetadata::TempMemoryEvent{*exit_op,
+                                                           /*is_enter=*/false});
+    }
+    if (enter_op.has_value() && tracker.HasNonZeroBytes(*enter_op)) {
+      append_event(MemoryPressureMetadata::TempMemoryEvent{*enter_op,
+                                                           /*is_enter=*/true});
+    }
+  };
+  if (init->opcode() == HloOpcode::kTuple &&
+      body_root->opcode() == HloOpcode::kTuple &&
+      init->operand_count() == body_root->operand_count()) {
+    for (int64_t i = 0; i < init->operand_count(); ++i) {
+      record_slot(init->operand(i), body_root->operand(i));
+    }
+  } else {
+    record_slot(init, body_root);
+  }
+}
+
+}  // namespace
+
+void MemoryPressureMetadata::InitializeAsyncTempMemory(
+    const HloComputation* computation, int32_t num_instructions) {
+  temp_memory_events_.clear();
+  temp_memory_event_spans_.clear();
+  skip_called_comp_peak_.clear();
+  if (async_temp_memory_tracker_ == nullptr) {
+    return;
+  }
+  auto mark_skip_called_comp = [&](int32_t id) {
+    if (skip_called_comp_peak_.empty()) {
+      skip_called_comp_peak_.assign(num_instructions, 0);
+    }
+    skip_called_comp_peak_[id] = 1;
+  };
+  auto append_event = [&](int32_t id, TempMemoryEvent event) {
+    if (temp_memory_event_spans_.empty()) {
+      temp_memory_event_spans_.assign(num_instructions, {0, 0});
+    }
+    auto& [start, count] = temp_memory_event_spans_[id];
+    if (count == 0) {
+      start = static_cast<int32_t>(temp_memory_events_.size());
+    }
+    temp_memory_events_.push_back(event);
+    ++count;
+  };
+
+  for (const HloInstruction* instruction : computation->instructions()) {
+    const int32_t id = instruction_ids_.at(instruction);
+    if (instruction->opcode() == HloOpcode::kAsyncStart) {
+      std::optional<int32_t> op_id =
+          async_temp_memory_tracker_->GetTrackedOpId(*instruction);
+      if (!op_id.has_value()) {
+        continue;
+      }
+      mark_skip_called_comp(id);
+      if (async_temp_memory_tracker_->HasNonZeroBytes(*op_id)) {
+        append_event(
+            id, TempMemoryEvent{*op_id, /*is_enter=*/top_down_scheduling_});
+      }
+    } else if (instruction->opcode() == HloOpcode::kAsyncDone ||
+               instruction->opcode() == HloOpcode::kAsyncUpdate) {
+      std::optional<int32_t> op_id =
+          FindTrackedAsyncStartOpId(instruction, *async_temp_memory_tracker_);
+      if (!op_id.has_value()) {
+        continue;
+      }
+      if (!instruction->called_computations().empty()) {
+        mark_skip_called_comp(id);
+      }
+      if (instruction->opcode() == HloOpcode::kAsyncDone &&
+          async_temp_memory_tracker_->HasNonZeroBytes(*op_id)) {
+        append_event(
+            id, TempMemoryEvent{*op_id, /*is_enter=*/!top_down_scheduling_});
+      }
+    } else if (instruction->opcode() == HloOpcode::kWhile) {
+      CollectWhileTempMemoryTransitions(
+          instruction, *async_temp_memory_tracker_, top_down_scheduling_,
+          [&](TempMemoryEvent event) { append_event(id, event); });
+    }
+  }
 }
 
 int32_t MemoryPressureMetadata::ComputeBufferAllocations(
@@ -599,41 +783,82 @@ int32_t MemoryPressureMetadata::ComputeBufferReleases(
 void MemoryPressureTracker::UpdateBuffers(const HloInstruction* instruction) {
   CHECK(metadata_ != nullptr);
   int64_t computations_peak = 0;
-  for (auto* called_comp : instruction->called_computations()) {
-    if (called_comp->IsFusionComputation()) {
-      continue;
+  int64_t computations_peak_without_async_temp = 0;
+  if (!metadata_->SkipsCalledCompPeak(instruction)) {
+    for (auto* called_comp : instruction->called_computations()) {
+      if (called_comp->IsFusionComputation()) {
+        continue;
+      }
+      auto it = metadata_->pressure_state_cache().find(called_comp);
+      // Skip computations that don't have pressure state tracked (e.g., host
+      // computations created during compute offload that are executed
+      // separately).
+      if (it == metadata_->pressure_state_cache().end()) {
+        continue;
+      }
+      computations_peak = std::max(computations_peak, it->second.memory_peak);
+      computations_peak_without_async_temp =
+          std::max(computations_peak_without_async_temp,
+                   it->second.memory_peak_without_async_temp);
     }
-    auto it = metadata_->pressure_state_cache().find(called_comp);
-    // Skip computations that don't have pressure state tracked (e.g., host
-    // computations created during compute offload that are executed
-    // separately).
-    if (it == metadata_->pressure_state_cache().end()) {
-      continue;
-    }
-    computations_peak = std::max(computations_peak, it->second.memory_peak);
   }
   if (pressure_state_.memory_peak < live_memory_usage_ + computations_peak) {
     pressure_state_.memory_peak = live_memory_usage_ + computations_peak;
   }
+  pressure_state_.memory_peak_without_async_temp = std::max(
+      pressure_state_.memory_peak_without_async_temp,
+      live_buffer_memory_usage_ + computations_peak_without_async_temp);
   for (HloBuffer::Id id : metadata_->allocated_buffer_ids(instruction)) {
     if (live_buffers_[id] == 0) {
       live_buffers_[id] = 1;
       live_buffers_set_.insert(id);
-      live_memory_usage_ +=
+      live_buffer_memory_usage_ +=
           metadata_->buffer_tracker().GetBufferInfo(id).buffer_size;
     }
   }
-  // Update memory peak if the new current live memory usage is higher than the
-  // current peak.
+  const absl::Span<const MemoryPressureMetadata::TempMemoryEvent> temp_events =
+      metadata_->GetTempMemoryEvents(instruction);
+  const bool is_while_transition =
+      instruction->opcode() == HloOpcode::kWhile && !temp_events.empty();
+  if (!is_while_transition && !temp_events.empty() && temp_events[0].is_enter) {
+    async_temp_tracker_->Enter(temp_events[0].op_id);
+    current_async_temp_delta_ =
+        async_temp_tracker_->CurrentBytes() - initial_async_temp_bytes_;
+  }
+  live_memory_usage_ = live_buffer_memory_usage_ + current_async_temp_delta_;
+  // Update memory peaks if the new live usage is higher than the current peak.
   pressure_state_.memory_peak =
       std::max(live_memory_usage_, pressure_state_.memory_peak);
+  pressure_state_.memory_peak_without_async_temp =
+      std::max(live_buffer_memory_usage_,
+               pressure_state_.memory_peak_without_async_temp);
   for (HloBuffer::Id id : metadata_->released_buffer_ids(instruction)) {
     if (live_buffers_[id] != 0) {
-      live_memory_usage_ -=
+      live_buffer_memory_usage_ -=
           metadata_->buffer_tracker().GetBufferInfo(id).buffer_size;
       live_buffers_set_.erase(id);
       live_buffers_[id] = 0;
     }
+  }
+  if (is_while_transition) {
+    for (const MemoryPressureMetadata::TempMemoryEvent& event : temp_events) {
+      if (event.is_enter) {
+        async_temp_tracker_->Enter(event.op_id);
+      } else {
+        async_temp_tracker_->Exit(event.op_id);
+      }
+    }
+    current_async_temp_delta_ =
+        async_temp_tracker_->CurrentBytes() - initial_async_temp_bytes_;
+  } else if (!temp_events.empty() && !temp_events[0].is_enter) {
+    async_temp_tracker_->Exit(temp_events[0].op_id);
+    current_async_temp_delta_ =
+        async_temp_tracker_->CurrentBytes() - initial_async_temp_bytes_;
+  }
+  live_memory_usage_ = live_buffer_memory_usage_ + current_async_temp_delta_;
+  if (is_while_transition) {
+    pressure_state_.memory_peak =
+        std::max(live_memory_usage_, pressure_state_.memory_peak);
   }
 }
 
@@ -645,7 +870,8 @@ std::pair<int64_t, int64_t> MemoryPressureTracker::MemoryPressureDifference(
   int64_t increase = 0;
   int64_t peak = 0;
   // Compute peak increase produced by called computations.
-  if (!instruction->called_computations().empty()) {
+  if (!instruction->called_computations().empty() &&
+      !metadata_->SkipsCalledCompPeak(instruction)) {
     int64_t called_comp_peak = 0;
     for (auto* called_comp : instruction->called_computations()) {
       if (called_comp->IsFusionComputation()) {
@@ -669,12 +895,34 @@ std::pair<int64_t, int64_t> MemoryPressureTracker::MemoryPressureDifference(
       increase += metadata_->buffer_tracker().GetBufferInfo(id).buffer_size;
     }
   }
+  const absl::Span<const MemoryPressureMetadata::TempMemoryEvent> temp_events =
+      metadata_->GetTempMemoryEvents(instruction);
+  const bool is_while_transition =
+      instruction->opcode() == HloOpcode::kWhile && !temp_events.empty();
+  if (!is_while_transition && !temp_events.empty() && temp_events[0].is_enter) {
+    increase += async_temp_tracker_->DeltaIfEnter(temp_events[0].op_id);
+  }
   peak = std::max(increase, peak);
   // Decrease memory pressure if some buffers are released.
   for (HloBuffer::Id id : metadata_->released_buffer_ids(instruction)) {
     if (live_buffers_[id]) {
       increase -= metadata_->buffer_tracker().GetBufferInfo(id).buffer_size;
     }
+  }
+  if (is_while_transition) {
+    std::unique_ptr<AsyncTempMemoryTracker> probe =
+        async_temp_tracker_->Clone();
+    for (const MemoryPressureMetadata::TempMemoryEvent& event : temp_events) {
+      if (event.is_enter) {
+        probe->Enter(event.op_id);
+      } else {
+        probe->Exit(event.op_id);
+      }
+    }
+    increase += probe->CurrentBytes() - async_temp_tracker_->CurrentBytes();
+    peak = std::max(increase, peak);
+  } else if (!temp_events.empty() && !temp_events[0].is_enter) {
+    increase += async_temp_tracker_->DeltaIfExit(temp_events[0].op_id);
   }
   return std::make_pair(increase, peak);
 }
@@ -945,7 +1193,16 @@ std::pair<int64_t, int64_t> ReadySetLt::GetMemoryPressureChanges(
       }
     }
     if (start_result.has_value()) {
-      p.first = std::min(start_result->first, p.first);
+      // Do not lower p.first using async-start's net decrease when async-done
+      // tracks in-flight temporary memory, because start releases the output
+      // buffer (or exits a peer op) and min() would mask done's temporary
+      // memory increase. Always keep start's peak in p.second so start's input
+      // operand peak is preserved.
+      if (sched_state.pressure_metadata
+              ->GetTempMemoryEvents(&cand_node->GetInstr())
+              .empty()) {
+        p.first = std::min(start_result->first, p.first);
+      }
       p.second = std::max(start_result->second, p.second);
     }
   }
@@ -2403,7 +2660,8 @@ absl::Status DefaultSchedulerCore::InitializeScheduler(
   module_ = module;
   module_pressure_state_ = std::make_unique<ModulePressureState>(
       module, scheduling_context_->GetAliasAnalysis().get(),
-      scheduling_context_->GetShapeSizeBytes(), top_down_scheduling_);
+      scheduling_context_->GetShapeSizeBytes(), top_down_scheduling_,
+      scheduling_context_->GetAsyncTracker().get());
   // Initialize the pressure states for all computations in the module.
   pressure_metadata_.clear();
   module_pressure_state_->InitializePressureStates();
@@ -2751,10 +3009,11 @@ DefaultSchedulerCore::ScheduleComputation(
 
   // Reset the memory pressure tracker.
   auto& memory_pressure_tracker = sched_state->memory_pressure_tracker;
+  const MemoryPressureState& initial_pressure_state =
+      module_pressure_state_->GetPressureStateForComputation(computation);
   memory_pressure_tracker.Reset(
-      computation,
-      module_pressure_state_->GetPressureStateForComputation(computation)
-          .live_ids_at_bottom);
+      computation, initial_pressure_state.live_ids_at_bottom,
+      initial_pressure_state.live_async_temp_at_bottom.get());
 
   if (sched_state->graph_processing_hook) {
     ABSL_RETURN_IF_ERROR(
@@ -3068,7 +3327,8 @@ LatencyHidingScheduler::LatencyHidingStatistics(
     module_pressure_state_ptr = std::make_unique<ModulePressureState>(
         module, scheduling_context->GetAliasAnalysis().get(),
         scheduling_context->GetShapeSizeBytes(),
-        scheduling_context->GetAsyncTracker()->IsTopDownScheduling());
+        scheduling_context->GetAsyncTracker()->IsTopDownScheduling(),
+        scheduling_context->GetAsyncTracker().get());
     module_pressure_state_ptr->InitializePressureStates();
     module_pressure_state = module_pressure_state_ptr.get();
   }
@@ -3084,7 +3344,8 @@ LatencyHidingScheduler::LatencyHidingStatistics(
         module_pressure_state->GetOrCreatePressureMetadata(computation);
     if (memory_pressure_state != nullptr) {
       memory_pressure_tracker_ptr = std::make_unique<MemoryPressureTracker>(
-          metadata, memory_pressure_state->live_ids_at_bottom);
+          metadata, memory_pressure_state->live_ids_at_bottom,
+          memory_pressure_state->live_async_temp_at_bottom.get());
     } else {
       memory_pressure_tracker_ptr =
           std::make_unique<MemoryPressureTracker>(metadata);
@@ -3235,7 +3496,8 @@ absl::StatusOr<bool> LatencyHidingScheduler::RunImpl(
     ModulePressureState pressure_state = ModulePressureState(
         module, scheduling_context_->GetAliasAnalysis().get(),
         scheduling_context_->GetShapeSizeBytes(),
-        scheduling_context_->GetAsyncTracker()->IsTopDownScheduling());
+        scheduling_context_->GetAsyncTracker()->IsTopDownScheduling(),
+        scheduling_context_->GetAsyncTracker().get());
     pressure_state.InitializePressureStates();
     for (HloComputation* computation : computations_to_schedule_) {
       VLOG(1) << "[" << name() << "] Statistics before scheduling:";
@@ -3292,20 +3554,30 @@ absl::StatusOr<bool> LatencyHidingScheduler::RunImpl(
       return scheduler_core_->GetMemoryPeak() + fragmentation_size;
     }
     const absl::Time start = absl::Now();
+    if (scheduler_core_->GetAsyncTempMemoryTracker() != nullptr) {
+      // Recompute pressure states against the updated schedule so unscheduled
+      // enclosing caller computations (such as ENTRY calling a scheduled
+      // while_body) do not report stale pre-scheduling peaks.
+      scheduler_core_->RefreshMemoryPressureStates();
+    }
     ABSL_ASSIGN_OR_RETURN(
         HbmUsageEstimate estimate,
         EstimateHbmUsage(*module, *scheduling_context_->GetAliasAnalysis(),
                          scheduling_context_->GetAliasInfo(),
                          /*fragmentation_only=*/false,
-                         scheduling_context_->GetShapeSizeBytes()));
+                         scheduling_context_->GetShapeSizeBytes(),
+                         scheduler_core_->GetAsyncTempMemoryTracker()));
+    const int64_t async_temp_peak_contribution =
+        scheduler_core_->GetAsyncTempMemoryPeakContribution();
     LOG(INFO) << "[" << name()
               << "] LatencyHidingScheduler HeapSimulator memory estimate: "
               << estimate.heap_size
               << " bytes (fragmentation: " << estimate.fragmentation_size
+              << ", async temp contribution: " << async_temp_peak_contribution
               << "). LHS memory peak: " << scheduler_core_->GetMemoryPeak()
               << ". Estimate took "
               << absl::FormatDuration(absl::Now() - start);
-    return estimate.heap_size;
+    return estimate.heap_size + async_temp_peak_contribution;
   };
   for (int64_t iter = 0; iter < scheduler_core_->GetRerunTimes(); iter++) {
     ABSL_ASSIGN_OR_RETURN(int64_t memory_usage, estimate_memory_usage());
@@ -3353,7 +3625,8 @@ absl::StatusOr<bool> LatencyHidingScheduler::RunImpl(
     ModulePressureState post_scheduling_pressure_state = ModulePressureState(
         module, scheduling_context_->GetAliasAnalysis().get(),
         scheduling_context_->GetShapeSizeBytes(),
-        scheduling_context_->GetAsyncTracker()->IsTopDownScheduling());
+        scheduling_context_->GetAsyncTracker()->IsTopDownScheduling(),
+        scheduling_context_->GetAsyncTracker().get());
     post_scheduling_pressure_state.InitializePressureStates();
     for (HloComputation* computation : computations_to_schedule_) {
       VLOG(1) << "[" << name() << "] Statistics after scheduling:";

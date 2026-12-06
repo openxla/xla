@@ -31,6 +31,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
@@ -6820,6 +6821,433 @@ ENTRY entry {
   EXPECT_LT(GetIndex(seq, "ag0b_start"), GetIndex(seq, "other_start"));
   EXPECT_LT(GetIndex(seq, "other_start"), GetIndex(seq, "ag0b_done"));
   EXPECT_LT(GetIndex(seq, "ag0b_done"), GetIndex(seq, "other_done"));
+}
+
+// Simple test tracker where active async operations share one temporary buffer
+// (taking the max size across all currently in-flight operations) rather than
+// summing additively.
+class MaxSharingTempMemoryTracker : public AsyncTempMemoryTracker {
+ public:
+  explicit MaxSharingTempMemoryTracker(
+      const std::vector<std::pair<const HloInstruction*, int64_t>>&
+          start_bytes) {
+    for (const auto& [instr, bytes] : start_bytes) {
+      int32_t id = static_cast<int32_t>(owned_bytes_.size());
+      owned_ids_.emplace(instr, id);
+      owned_bytes_.push_back(bytes);
+    }
+    ids_ = &owned_ids_;
+    bytes_by_id_ = &owned_bytes_;
+  }
+
+  std::optional<int32_t> GetTrackedOpId(
+      const HloInstruction& async_start) const override {
+    auto it = ids_->find(&async_start);
+    if (it == ids_->end()) {
+      return std::nullopt;
+    }
+    return it->second;
+  }
+
+  bool HasNonZeroBytes(int32_t op_id) const override {
+    return (*bytes_by_id_)[op_id] > 0;
+  }
+
+  std::unique_ptr<AsyncTempMemoryTracker> Clone() const override {
+    return std::unique_ptr<AsyncTempMemoryTracker>(
+        new MaxSharingTempMemoryTracker(ids_, bytes_by_id_, active_counts_));
+  }
+
+  void Reset(const AsyncTempMemoryTracker* source) override {
+    if (source == nullptr) {
+      active_counts_.clear();
+      return;
+    }
+    active_counts_ =
+        static_cast<const MaxSharingTempMemoryTracker*>(source)->active_counts_;
+  }
+
+  void Enter(int32_t op_id) override {
+    const int64_t bytes = (*bytes_by_id_)[op_id];
+    if (bytes > 0) {
+      ++active_counts_[bytes];
+    }
+  }
+
+  void Exit(int32_t op_id) override {
+    const int64_t bytes = (*bytes_by_id_)[op_id];
+    auto it = active_counts_.find(bytes);
+    if (it == active_counts_.end()) {
+      return;
+    }
+    if (--it->second == 0) {
+      active_counts_.erase(it);
+    }
+  }
+
+  int64_t DeltaIfEnter(int32_t op_id) const override {
+    const int64_t bytes = (*bytes_by_id_)[op_id];
+    const int64_t current = CurrentBytes();
+    return std::max(current, bytes) - current;
+  }
+
+  int64_t DeltaIfExit(int32_t op_id) const override {
+    const int64_t bytes = (*bytes_by_id_)[op_id];
+    const int64_t current = CurrentBytes();
+    if (active_counts_.empty() || bytes != current ||
+        active_counts_.rbegin()->second > 1) {
+      return 0;
+    }
+    const int64_t next_max = active_counts_.size() > 1
+                                 ? std::next(active_counts_.rbegin())->first
+                                 : 0;
+    return next_max - current;
+  }
+
+  int64_t CurrentBytes() const override {
+    return active_counts_.empty() ? 0 : active_counts_.rbegin()->first;
+  }
+
+ private:
+  MaxSharingTempMemoryTracker(
+      const absl::flat_hash_map<const HloInstruction*, int32_t>* ids,
+      const std::vector<int64_t>* bytes_by_id,
+      absl::btree_map<int64_t, int32_t> active_counts)
+      : ids_(ids),
+        bytes_by_id_(bytes_by_id),
+        active_counts_(std::move(active_counts)) {}
+
+  absl::flat_hash_map<const HloInstruction*, int32_t> owned_ids_;
+  std::vector<int64_t> owned_bytes_;
+  const absl::flat_hash_map<const HloInstruction*, int32_t>* ids_;
+  const std::vector<int64_t>* bytes_by_id_;
+  absl::btree_map<int64_t, int32_t> active_counts_;
+};
+
+// Parameterized AsyncTracker test helper mapping async-start instruction names
+// to temporary memory sizes via MaxSharingTempMemoryTracker.
+class NamedTempMemoryAsyncTracker : public AsyncTracker {
+ public:
+  NamedTempMemoryAsyncTracker(
+      const SchedulerConfig& config,
+      absl::flat_hash_map<std::string, int64_t> bytes_by_name)
+      : AsyncTracker(config), bytes_by_name_(std::move(bytes_by_name)) {}
+
+  bool IsSupportedAsyncStart(const HloInstruction& hlo) const override {
+    return hlo.opcode() == HloOpcode::kAsyncStart;
+  }
+  bool IsSupportedAsyncDone(const HloInstruction& hlo) const override {
+    return hlo.opcode() == HloOpcode::kAsyncDone;
+  }
+
+  std::unique_ptr<AsyncTempMemoryTracker> CreateAsyncTempMemoryTracker(
+      const HloModule& module, const HloAliasAnalysis& /*alias_analysis*/,
+      const std::function<int64_t(const Shape&)>& /*shape_size_bytes*/)
+      const override {
+    std::vector<std::pair<const HloInstruction*, int64_t>> start_bytes;
+    for (const HloComputation* comp : module.computations()) {
+      for (const HloInstruction* instr : comp->instructions()) {
+        if (instr->opcode() != HloOpcode::kAsyncStart) {
+          continue;
+        }
+        auto it = bytes_by_name_.find(instr->name());
+        if (it != bytes_by_name_.end()) {
+          start_bytes.emplace_back(instr, it->second);
+        }
+      }
+    }
+    return std::make_unique<MaxSharingTempMemoryTracker>(start_bytes);
+  }
+
+ private:
+  absl::flat_hash_map<std::string, int64_t> bytes_by_name_;
+};
+
+// Verifies that async temporary memory tracking is flag gated and that when
+// enabled, overlapping async ops combine through the target model (here max
+// sharing) while suppressing default called-computation peak accounting.
+TEST_F(LatencyHidingSchedulerTest, AsyncTempMemory_FlagGatedAndCustomModel) {
+  constexpr absl::string_view kHlo = R"(
+HloModule temp_memory_reuse, is_scheduled=true
+
+%inner_a (x: f32[4]) -> f32[4] {
+  %x = f32[4] parameter(0)
+  %tmp = f32[4000] iota(), iota_dimension=0
+  %s = f32[4] slice(%tmp), slice={[0:4]}
+  ROOT %r = f32[4] add(%s, %x)
+}
+
+%offload_a (x: f32[4]) -> f32[4] {
+  %x = f32[4] parameter(0)
+  ROOT %c = f32[4] call(%x), to_apply=%inner_a
+}
+
+%offload_b (y: f32[4]) -> f32[4] {
+  %y = f32[4] parameter(0)
+  ROOT %r = f32[4] multiply(%y, %y)
+}
+
+ENTRY %main (x: f32[4], y: f32[4]) -> (f32[4], f32[4]) {
+  %x = f32[4] parameter(0)
+  %y = f32[4] parameter(1)
+  %start_a = ((f32[4]), f32[4], s32[]) async-start(%x), calls=%offload_a
+  %start_b = ((f32[4]), f32[4], s32[]) async-start(%y), calls=%offload_b
+  %done_a = f32[4] async-done(%start_a)
+  %done_b = f32[4] async-done(%start_b)
+  ROOT %root = (f32[4], f32[4]) tuple(%done_a, %done_b)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseHloText(kHlo));
+  ASSERT_OK_AND_ASSIGN(auto alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  auto shape_size = [](const Shape& s) {
+    return s.IsArray() ? ShapeUtil::ByteSizeOfElements(s) : int64_t{0};
+  };
+  const absl::flat_hash_map<std::string, int64_t> start_bytes = {
+      {"start_a", 10000}, {"start_b", 4000}};
+
+  // Flag disabled: ModulePressureState ignores the custom model and walks
+  // %offload_a directly (whose 16000 byte %tmp dominates).
+  SchedulerConfig disabled_cfg = GetDefaultSchedConfig();
+  EXPECT_FALSE(disabled_cfg.enable_async_temp_memory_tracking);
+  NamedTempMemoryAsyncTracker disabled_tracker(disabled_cfg, start_bytes);
+  ModulePressureState disabled_state(module.get(), alias_analysis.get(),
+                                     shape_size, /*top_down_scheduling=*/false,
+                                     &disabled_tracker);
+  disabled_state.InitializePressureStates();
+  EXPECT_EQ(disabled_state.GetAsyncTempMemoryPeakContribution(), 0);
+  EXPECT_GE(disabled_state.GetMemoryPeak(), 16000);
+
+  // Flag enabled: default called-computation accounting is suppressed and the
+  // two overlapping async ops share max(10000, 4000) = 10000 bytes.
+  SchedulerConfig enabled_cfg = GetDefaultSchedConfig();
+  enabled_cfg.enable_async_temp_memory_tracking = true;
+  NamedTempMemoryAsyncTracker enabled_tracker(enabled_cfg, start_bytes);
+  for (bool top_down : {false, true}) {
+    ModulePressureState enabled_state(module.get(), alias_analysis.get(),
+                                      shape_size, top_down, &enabled_tracker);
+    enabled_state.InitializePressureStates();
+    EXPECT_EQ(enabled_state.GetAsyncTempMemoryPeakContribution(), 10000);
+    EXPECT_GE(enabled_state.GetMemoryPeak(), 10000);
+    EXPECT_LT(enabled_state.GetMemoryPeak(), 14000);
+    EXPECT_FALSE(enabled_state.ComputationIsMemoryTracked(
+        module->GetComputationWithName("offload_a")));
+  }
+}
+
+// Verifies that when an async op's in-flight temporary memory plus an
+// independent compute op exceeds memory_limit, the scheduler serializes them in
+// both bottom-up and top-down modes.
+TEST_F(LatencyHidingSchedulerTest, AsyncTempMemory_SerializesOverMemoryLimit) {
+  constexpr absl::string_view kHlo = R"(
+HloModule temp_vs_compute, is_scheduled=true
+
+%offload_emb (e: f32[4]) -> f32[4] {
+  %e = f32[4] parameter(0)
+  ROOT %r = f32[4] add(%e, %e)
+}
+
+ENTRY %main (e: f32[4], x: f32[2500], y: f32[2500]) -> (f32[4], f32[4]) {
+  %e = f32[4] parameter(0)
+  %x = f32[2500] parameter(1)
+  %y = f32[2500] parameter(2)
+  %emb_start = ((f32[4]), f32[4], s32[]) async-start(%e), calls=%offload_emb
+  %tc_big = f32[2500] add(%x, %y)
+  %tc_small = f32[4] slice(%tc_big), slice={[0:4]}
+  %emb_done = f32[4] async-done(%emb_start)
+  ROOT %root = (f32[4], f32[4]) tuple(%emb_done, %tc_small)
+}
+)";
+
+  for (bool top_down : {false, true}) {
+    ASSERT_OK_AND_ASSIGN(auto module, ParseHloText(kHlo));
+    SchedulerConfig cfg = GetDefaultSchedConfig();
+    cfg.top_down_scheduling = top_down;
+    cfg.enable_async_temp_memory_tracking = true;
+    cfg.memory_limit = 16000;  // Fits either 10000 alone, not 20000 combined.
+
+    ASSERT_OK(RunScheduler(
+        module.get(), cfg, std::make_unique<TestLatencyEstimator>(),
+        std::make_unique<NamedTempMemoryAsyncTracker>(
+            cfg,
+            absl::flat_hash_map<std::string, int64_t>{{"emb_start", 10000}}),
+        /*legalizer_config=*/nullptr,
+        /*skip_async_collective_creator=*/true));
+
+    const std::vector<HloInstruction*>& seq =
+        module->schedule().sequence(module->entry_computation()).instructions();
+    const int64_t start_idx = GetIndex(seq, "emb_start");
+    const int64_t done_idx = GetIndex(seq, "emb_done");
+    const int64_t big_idx = GetIndex(seq, "tc_big");
+    EXPECT_TRUE(big_idx < start_idx || big_idx > done_idx)
+        << "top_down=" << top_down << " start=" << start_idx
+        << " big=" << big_idx << " done=" << done_idx;
+  }
+}
+
+// Verifies pipelined while loop propagation when loop init and body async ops
+// have distinct temporary sizes (8000 vs 12000) and cross-computation
+// async-done instructions carry calls= pointing to computations with large
+// internal temporaries: no double counting, clean transition across kWhile, and
+// zero leaked active state after walking ENTRY in both directions.
+TEST_F(LatencyHidingSchedulerTest, AsyncTempMemory_PipelinedWhilePropagation) {
+  constexpr absl::string_view kHlo = R"(
+HloModule pipelined_while_temp, is_scheduled=true
+
+%inner_big (x: f32[4]) -> f32[4] {
+  %x = f32[4] parameter(0)
+  %tmp = f32[8000] iota(), iota_dimension=0
+  %s = f32[4] slice(%tmp), slice={[0:4]}
+  ROOT %r = f32[4] add(%s, %x)
+}
+
+%offload_op (x: f32[4]) -> f32[4] {
+  %x = f32[4] parameter(0)
+  ROOT %c = f32[4] call(%x), to_apply=%inner_big
+}
+
+%while_cond (state: (s32[], ((f32[4]), f32[4], s32[]))) -> pred[] {
+  %state = (s32[], ((f32[4]), f32[4], s32[])) parameter(0)
+  %iter = s32[] get-tuple-element(%state), index=0
+  %limit = s32[] constant(4)
+  ROOT %cmp = pred[] compare(%iter, %limit), direction=LT
+}
+
+%while_body (state: (s32[], ((f32[4]), f32[4], s32[]))) -> (s32[], ((f32[4]), f32[4], s32[])) {
+  %state = (s32[], ((f32[4]), f32[4], s32[])) parameter(0)
+  %iter = s32[] get-tuple-element(%state), index=0
+  %ctx = ((f32[4]), f32[4], s32[]) get-tuple-element(%state), index=1
+  %done_prev = f32[4] async-done(%ctx), calls=%offload_op
+  %start_next = ((f32[4]), f32[4], s32[]) async-start(%done_prev), calls=%offload_op
+  %one = s32[] constant(1)
+  %next_iter = s32[] add(%iter, %one)
+  ROOT %next = (s32[], ((f32[4]), f32[4], s32[])) tuple(%next_iter, %start_next)
+}
+
+ENTRY %main (x: f32[4]) -> f32[4] {
+  %x = f32[4] parameter(0)
+  %c0 = s32[] constant(0)
+  %start_init = ((f32[4]), f32[4], s32[]) async-start(%x), calls=%offload_op
+  %init = (s32[], ((f32[4]), f32[4], s32[])) tuple(%c0, %start_init)
+  %loop = (s32[], ((f32[4]), f32[4], s32[])) while(%init), condition=%while_cond, body=%while_body
+  %out_ctx = ((f32[4]), f32[4], s32[]) get-tuple-element(%loop), index=1
+  ROOT %done_epilogue = f32[4] async-done(%out_ctx), calls=%offload_op
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseHloText(kHlo));
+  ASSERT_OK_AND_ASSIGN(auto alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  auto shape_size = [](const Shape& s) {
+    return s.IsArray() ? ShapeUtil::ByteSizeOfElements(s) : int64_t{0};
+  };
+  SchedulerConfig cfg = GetDefaultSchedConfig();
+  cfg.enable_async_temp_memory_tracking = true;
+  NamedTempMemoryAsyncTracker tracker(
+      cfg, {{"start_init", 8000}, {"start_next", 12000}});
+
+  for (bool top_down : {false, true}) {
+    ModulePressureState state(module.get(), alias_analysis.get(), shape_size,
+                              top_down, &tracker);
+    state.InitializePressureStates();
+
+    // %offload_op (with its 32000 byte %tmp) must not be walked via async-done
+    // calls= either.
+    EXPECT_FALSE(state.ComputationIsMemoryTracked(
+        module->GetComputationWithName("offload_op")));
+    const MemoryPressureState& body_state =
+        state.GetPressureStateForComputation(
+            module->GetComputationWithName("while_body"));
+    ASSERT_NE(body_state.live_async_temp_at_bottom, nullptr);
+    EXPECT_EQ(body_state.live_async_temp_at_bottom->CurrentBytes(),
+              top_down ? 8000 : 12000);
+    // Peak with async temp reflects start_next (12000), not start_init alone
+    // (8000) and not %inner_big's 32000 byte internal %tmp via calls=.
+    EXPECT_GE(state.GetAsyncTempMemoryPeakContribution(), 11900);
+    EXPECT_LE(state.GetAsyncTempMemoryPeakContribution(), 12000);
+    EXPECT_LT(state.GetMemoryPeak(), 13000);
+
+    // Walk ENTRY end to end and verify zero active async temp bytes remain
+    // (catches leaked state when start_init != start_next across kWhile).
+    const HloInstructionSequence& seq =
+        module->schedule().sequence(module->entry_computation());
+    MemoryPressureTracker walk_tracker(
+        state.GetOrCreatePressureMetadata(module->entry_computation()));
+    for (int idx = (top_down ? 0 : seq.size() - 1);
+         top_down ? idx < seq.size() : idx >= 0; top_down ? ++idx : --idx) {
+      walk_tracker.UpdateBuffers(seq.instructions()[idx]);
+    }
+    ASSERT_NE(walk_tracker.active_async_temp_tracker(), nullptr);
+    EXPECT_EQ(walk_tracker.active_async_temp_tracker()->CurrentBytes(), 0)
+        << "top_down=" << top_down;
+  }
+}
+
+// Verifies that EstimateHbmUsage under enable_schedule_by_structure keeps
+// caller-owned async output buffers while excluding internal temporaries of
+// tracked async computations, and that RefreshMemoryPressureStates updates
+// enclosing unscheduled caller peaks before checking reruns.
+TEST_F(LatencyHidingSchedulerTest,
+       AsyncTempMemory_HeapEstimateKeepsOutputsAndRefreshesCallerPeak) {
+  constexpr absl::string_view kHlo = R"(
+HloModule heap_est_async_temp, is_scheduled=true
+
+%inner_tmp (x: f32[4000]) -> f32[4000] {
+  %x = f32[4000] parameter(0)
+  %tmp = f32[10000] iota(), iota_dimension=0
+  %s = f32[4000] slice(%tmp), slice={[0:4000]}
+  ROOT %r = f32[4000] add(%s, %x)
+}
+
+%offload (x: f32[4000]) -> f32[4000] {
+  %x = f32[4000] parameter(0)
+  ROOT %c = f32[4000] call(%x), to_apply=%inner_tmp
+}
+
+%callee (x: f32[4000]) -> f32[4000] {
+  %x = f32[4000] parameter(0)
+  %s0 = ((f32[4000]), f32[4000], s32[]) async-start(%x), calls=%offload
+  ROOT %d0 = f32[4000] async-done(%s0)
+}
+
+ENTRY %main (x: f32[4000]) -> f32[4000] {
+  %x = f32[4000] parameter(0)
+  ROOT %call = f32[4000] call(%x), to_apply=%callee
+}
+)";
+
+  auto run_and_get_final_limit =
+      [&](uint64_t memory_limit) -> absl::StatusOr<uint64_t> {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                          ParseHloText(kHlo));
+    SchedulerConfig cfg = GetDefaultSchedConfig();
+    cfg.enable_schedule_by_structure = true;
+    cfg.enable_async_temp_memory_tracking = true;
+    cfg.memory_limit = memory_limit;
+    cfg.rerun = 1;
+    auto estimator = std::make_unique<TestLatencyEstimator>();
+    auto async_tracker = std::make_unique<NamedTempMemoryAsyncTracker>(
+        cfg, absl::flat_hash_map<std::string, int64_t>{{"s0", 10000}});
+    auto scheduling_context = std::make_shared<SchedulingContext>(
+        module.get(), std::move(estimator), std::move(async_tracker),
+        &alias_info_, [](const Shape& s) {
+          return s.IsArray() ? ShapeUtil::ByteSizeOfElements(s) : int64_t{0};
+        });
+    auto core = std::make_shared<DefaultSchedulerCore>(scheduling_context, cfg);
+    LatencyHidingScheduler lhs(scheduling_context, core);
+    ABSL_RETURN_IF_ERROR(lhs.Run(module.get()).status());
+    return core->GetMemoryLimit();
+  };
+
+  // Output buffer is 16000 bytes (f32[4000]), tracked async temp is 10000
+  // bytes, internal %tmp (40000 bytes) must be excluded -> total = 26000 bytes.
+  // Limit 22000 must trigger rerun (proves 16000 byte output was NOT dropped).
+  EXPECT_THAT(run_and_get_final_limit(/*memory_limit=*/22000),
+              ::absl_testing::IsOkAndHolds(::testing::Lt(22000)));
+  // Limit 30000 must not trigger rerun (proves 40000 byte %tmp WAS excluded).
+  EXPECT_THAT(run_and_get_final_limit(/*memory_limit=*/30000),
+              ::absl_testing::IsOkAndHolds(30000));
 }
 
 }  // namespace
