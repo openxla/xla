@@ -49,6 +49,10 @@ class CreateShardedFunctorBase {
     custom_create_sharded_ = std::move(custom_create_sharded);
   }
 
+  bool HasCustomCreateSharded() const {
+    return custom_create_sharded_ != nullptr;
+  }
+
   absl::StatusOr<HloInstruction*> operator()(
       const PartitionedHloMaybeMX& ll, const PartitionedHloMaybeMX& rr,
       SpmdBuilder* builder, const Window& conv_window,
