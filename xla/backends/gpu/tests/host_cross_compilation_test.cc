@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -30,19 +31,29 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "riegeli/bytes/string_reader.h"
 #include "xla/backends/cpu/target_machine_options.h"
+#include "xla/backends/gpu/codegen/gpu_kernel_spec.pb.h"
+#include "xla/backends/gpu/codegen/kernels/custom_kernel.pb.h"
 #include "xla/backends/gpu/ffi/ffi.h"
+#include "xla/backends/gpu/libraries/cub/cub_sort_policy.h"
+#include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/ffi/ffi.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
+#include "xla/service/gpu/gpu_executable.pb.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/platform_util.h"
+#include "xla/stream_executor/cuda/compiled_cuda_architectures.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
+#include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/platform_id.h"
+#include "xla/util/split_proto/split_proto_reader.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
@@ -367,7 +378,63 @@ absl::StatusOr<std::unique_ptr<HloModule>> ParseTestModule(
   return hlo_module;
 }
 
-TEST(HostCrossCompilationTest, CubSortKeysCustomCallSupportsCrossCompilation) {
+bool IsCubSortTargetCompiled(const stream_executor::CudaComputeCapability& cc) {
+  if (stream_executor::cuda::HasCompiledCubinFor(cc)) {
+    return true;
+  }
+  std::optional<stream_executor::CudaComputeCapability> ptx_cc =
+      stream_executor::cuda::BestCompiledPtxFor(cc);
+  return ptx_cc.has_value() && CanonicalCubSortPolicySmVersion(ptx_cc->major) ==
+                                   CanonicalCubSortPolicySmVersion(cc.major);
+}
+
+struct CubSortCrossCompileTarget {
+  std::string name;
+  GpuModel gpu_model;
+};
+
+class HostCrossCompilationCubSortTest
+    : public ::testing::TestWithParam<CubSortCrossCompileTarget> {
+ protected:
+  void SetUp() override {
+    ASSERT_OK_AND_ASSIGN(platform_name_,
+                         PlatformUtil::CanonicalPlatformName("gpu"));
+    ASSERT_OK_AND_ASSIGN(
+        stream_executor::GpuTargetConfigProto gpu_target_config_proto,
+        GetGpuTargetConfig(GetParam().gpu_model));
+    ASSERT_OK_AND_ASSIGN(
+        gpu::GpuTargetConfig gpu_target_config,
+        gpu::GpuTargetConfig::FromProto(gpu_target_config_proto));
+    const stream_executor::GpuComputeCapability& gpu_cc =
+        gpu_target_config.device_description.gpu_compute_capability();
+    if (platform_name_ == "cuda") {
+      if (!gpu_cc.IsCuda()) {
+        GTEST_SKIP() << "Target " << GetParam().name
+                     << " is not compatible with platform cuda.";
+      }
+      ASSERT_FALSE(stream_executor::cuda::CompiledCudaArchitectures().empty());
+      if (!IsCubSortTargetCompiled(*gpu_cc.cuda_compute_capability())) {
+        GTEST_SKIP() << "Build is not configured to compile CUDA kernels for "
+                     << GetParam().name << " ("
+                     << gpu_cc.cuda_compute_capability()->ToString() << ").";
+      }
+    } else if (platform_name_ == "rocm") {
+      if (!gpu_cc.IsRocm()) {
+        GTEST_SKIP() << "Target " << GetParam().name
+                     << " is not compatible with platform rocm.";
+      }
+    } else {
+      FAIL() << "Unsupported GPU platform: " << platform_name_;
+    }
+    gpu_target_config_ = std::move(gpu_target_config);
+  }
+
+  std::string platform_name_;
+  std::optional<gpu::GpuTargetConfig> gpu_target_config_;
+};
+
+TEST_P(HostCrossCompilationCubSortTest,
+       CubSortKeysCustomCallSupportsCrossCompilation) {
   constexpr absl::string_view kHloText = R"hlo(
       HloModule m
 
@@ -381,20 +448,13 @@ TEST(HostCrossCompilationTest, CubSortKeysCustomCallSupportsCrossCompilation) {
       }
     )hlo";
 
-  ASSERT_OK_AND_ASSIGN(GpuModel gpu_model, GetTestTargetGpuModel());
-  ASSERT_OK_AND_ASSIGN(
-      stream_executor::GpuTargetConfigProto gpu_target_config_proto,
-      GetGpuTargetConfig(gpu_model));
-  ASSERT_OK_AND_ASSIGN(
-      gpu::GpuTargetConfig gpu_target_config,
-      gpu::GpuTargetConfig::FromProto(gpu_target_config_proto));
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, GetGpuCompiler());
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> compile_module,
                        ParseTestModule(kHloText));
   Compiler::CompileOptions compile_options;
   compile_options.gpu_topology =
-      GetSingleDeviceGpuTopology("gpu", gpu_target_config);
+      GetSingleDeviceGpuTopology("gpu", *gpu_target_config_);
   EXPECT_OK(compiler->Compile(std::move(compile_module),
                               /*stream_exec=*/{nullptr}, compile_options));
 
@@ -402,11 +462,12 @@ TEST(HostCrossCompilationTest, CubSortKeysCustomCallSupportsCrossCompilation) {
                        ParseTestModule(kHloText));
   AotCompilationOptions aot_options(compiler->PlatformId());
   aot_options.set_gpu_topology(
-      GetSingleDeviceGpuTopology("gpu", gpu_target_config));
+      GetSingleDeviceGpuTopology("gpu", *gpu_target_config_));
   EXPECT_OK(compiler->CompileAheadOfTime(std::move(aot_module), aot_options));
 }
 
-TEST(HostCrossCompilationTest, CubSortPairsCustomCallSupportsCrossCompilation) {
+TEST_P(HostCrossCompilationCubSortTest,
+       CubSortPairsCustomCallSupportsCrossCompilation) {
   constexpr absl::string_view kHloText = R"hlo(
       HloModule m
 
@@ -421,28 +482,64 @@ TEST(HostCrossCompilationTest, CubSortPairsCustomCallSupportsCrossCompilation) {
       }
     )hlo";
 
-  ASSERT_OK_AND_ASSIGN(GpuModel gpu_model, GetTestTargetGpuModel());
-  ASSERT_OK_AND_ASSIGN(
-      stream_executor::GpuTargetConfigProto gpu_target_config_proto,
-      GetGpuTargetConfig(gpu_model));
-  ASSERT_OK_AND_ASSIGN(
-      gpu::GpuTargetConfig gpu_target_config,
-      gpu::GpuTargetConfig::FromProto(gpu_target_config_proto));
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, GetGpuCompiler());
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
                        ParseTestModule(kHloText));
   AotCompilationOptions aot_options(compiler->PlatformId());
   aot_options.set_gpu_topology(
-      GetSingleDeviceGpuTopology("gpu", gpu_target_config));
+      GetSingleDeviceGpuTopology("gpu", *gpu_target_config_));
   EXPECT_OK(compiler->CompileAheadOfTime(std::move(hlo_module), aot_options));
 }
 
-TEST(HostCrossCompilationTest, EndToEndDevicelessCubRadixSortCrossCompilation) {
-  ASSERT_OK_AND_ASSIGN(std::string platform_name,
-                       PlatformUtil::CanonicalPlatformName("gpu"));
-  if (platform_name != "cuda") {
-    GTEST_SKIP() << "Deviceless CUB sort lookup table is CUDA-only.";
+struct CubSortThunkCounts {
+  int custom_kernels = 0;
+  int segmented_custom_kernels = 0;
+  int custom_calls = 0;
+};
+
+void AccumulateCubSortThunkCounts(const ThunkProto& thunk,
+                                  CubSortThunkCounts& counts) {
+  if (thunk.has_custom_kernel_thunk()) {
+    const CustomKernelProto& custom_kernel =
+        thunk.custom_kernel_thunk().custom_kernel();
+    const std::string& name = custom_kernel.spec().name();
+    if (absl::StartsWith(name, "cub_sort_")) {
+      ++counts.custom_kernels;
+      if (absl::StartsWith(name, "cub_sort_segmented_")) {
+        ++counts.segmented_custom_kernels;
+      }
+    }
+  } else if (thunk.has_custom_call_thunk()) {
+    if (absl::StrContains(thunk.custom_call_thunk().target_name(),
+                          "cub_sort")) {
+      ++counts.custom_calls;
+    }
+  } else if (thunk.has_sequential_thunk()) {
+    for (const ThunkProto& nested_thunk : thunk.sequential_thunk().thunks()) {
+      AccumulateCubSortThunkCounts(nested_thunk, counts);
+    }
+  }
+}
+
+absl::StatusOr<CubSortThunkCounts> CountCubSortThunks(
+    const CompiledModule& compiled_module) {
+  ABSL_ASSIGN_OR_RETURN(std::string serialized,
+                        compiled_module.SerializeAsString());
+  GpuExecutableProto exec_proto;
+  ABSL_RETURN_IF_ERROR(ReadSplitProto(
+      std::make_unique<riegeli::StringReader<>>(serialized), exec_proto));
+  CubSortThunkCounts counts;
+  for (const ThunkProto& thunk : exec_proto.thunks()) {
+    AccumulateCubSortThunkCounts(thunk, counts);
+  }
+  return counts;
+}
+
+TEST_P(HostCrossCompilationCubSortTest,
+       EndToEndDevicelessCubRadixSortCrossCompilation) {
+  if (platform_name_ != "cuda") {
+    GTEST_SKIP() << "Embedded CUDA CUB sort thunks are CUDA-only.";
   }
 
   constexpr absl::string_view kSortPairsHlo = R"hlo(
@@ -464,19 +561,13 @@ TEST(HostCrossCompilationTest, EndToEndDevicelessCubRadixSortCrossCompilation) {
       }
     )hlo";
 
-  ASSERT_OK_AND_ASSIGN(
-      stream_executor::GpuTargetConfigProto gpu_target_config_proto,
-      GetGpuTargetConfig(GpuModel::H100_SXM));
-  ASSERT_OK_AND_ASSIGN(
-      gpu::GpuTargetConfig gpu_target_config,
-      gpu::GpuTargetConfig::FromProto(gpu_target_config_proto));
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, GetGpuCompiler());
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
                        ParseTestModule(kSortPairsHlo));
   AotCompilationOptions aot_options(compiler->PlatformId());
   aot_options.set_gpu_topology(
-      GetSingleDeviceGpuTopology("gpu", gpu_target_config));
+      GetSingleDeviceGpuTopology("gpu", *gpu_target_config_));
 
   ASSERT_OK_AND_ASSIGN(
       std::vector<std::unique_ptr<CompiledModule>> compiled_modules,
@@ -486,7 +577,69 @@ TEST(HostCrossCompilationTest, EndToEndDevicelessCubRadixSortCrossCompilation) {
   EXPECT_TRUE(absl::StrContains(
       compiled_modules.front()->optimized_module()->ToString(),
       "xla.gpu.ext.cub_sort_pairs"));
+
+  // Verify the AOT-compiled GpuExecutableProto lowers CUDA CUB sort to
+  // embedded CustomKernelThunks rather than runtime CustomCallThunks.
+  ASSERT_OK_AND_ASSIGN(const CubSortThunkCounts counts,
+                       CountCubSortThunks(*compiled_modules.front()));
+  EXPECT_GT(counts.custom_kernels, 0);
+  EXPECT_EQ(counts.custom_calls, 0);
 }
+
+TEST_P(HostCrossCompilationCubSortTest,
+       EndToEndDevicelessBatchedUntabulatedCubSortCrossCompilation) {
+  if (platform_name_ != "cuda") {
+    GTEST_SKIP() << "Embedded CUDA CUB sort thunks are CUDA-only.";
+  }
+
+  constexpr absl::string_view kBatchedSortHlo = R"hlo(
+      HloModule m
+
+      compare {
+        %lhs_key = f32[] parameter(0)
+        %rhs_key = f32[] parameter(1)
+        %lhs_val = s32[] parameter(2)
+        %rhs_val = s32[] parameter(3)
+        ROOT %gt = pred[] compare(%lhs_key, %rhs_key), direction=GT
+      }
+
+      ENTRY main {
+        %keys = f32[160,10000] parameter(0)
+        %values = s32[160,10000] parameter(1)
+        ROOT %sorted = (f32[160,10000], s32[160,10000]) sort(%keys, %values),
+            dimensions={1}, to_apply=compare
+      }
+    )hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Compiler> compiler, GetGpuCompiler());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseTestModule(kBatchedSortHlo));
+
+  AotCompilationOptions aot_options(compiler->PlatformId());
+  aot_options.set_gpu_topology(
+      GetSingleDeviceGpuTopology("gpu", *gpu_target_config_));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::unique_ptr<CompiledModule>> compiled_modules,
+      compiler->CompileAheadOfTime(std::move(hlo_module), aot_options));
+  ASSERT_FALSE(compiled_modules.empty());
+  ASSERT_OK_AND_ASSIGN(const CubSortThunkCounts counts,
+                       CountCubSortThunks(*compiled_modules.front()));
+  EXPECT_GT(counts.segmented_custom_kernels, 0);
+  EXPECT_EQ(counts.custom_calls, 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    GpuModels, HostCrossCompilationCubSortTest,
+    ::testing::Values(CubSortCrossCompileTarget{"A6000", GpuModel::A6000},
+                      CubSortCrossCompileTarget{"A100_SXM_40",
+                                                GpuModel::A100_SXM_40},
+                      CubSortCrossCompileTarget{"H100_SXM", GpuModel::H100_SXM},
+                      CubSortCrossCompileTarget{"B200", GpuModel::B200},
+                      CubSortCrossCompileTarget{"GB300", GpuModel::GB300},
+                      CubSortCrossCompileTarget{"MI200", GpuModel::MI200}),
+    [](const ::testing::TestParamInfo<CubSortCrossCompileTarget>& info) {
+      return info.param.name;
+    });
 
 }  // namespace
 }  // namespace xla::gpu
