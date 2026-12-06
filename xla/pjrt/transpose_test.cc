@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -3873,6 +3874,65 @@ TEST(TransposeTest, MultiLevelValidationAndCacheKey) {
   ASSERT_OK_AND_ASSIGN(auto pu1, cache.GetOrCreate(u1));
   ASSERT_OK_AND_ASSIGN(auto pu2, cache.GetOrCreate(u2));
   EXPECT_NE(pu1, pu2);
+}
+
+TEST(TransposeTest, ChunkedContiguitySplitsSmallOuterFromOppositeStride1) {
+  // Small outermost contiguous dimension (`2`) that is stride-1 in the
+  // opposite buffer must still split across chunks under `kOutput` / `kInput`.
+  constexpr int64_t kLen = 4096;
+  const int64_t tile[1] = {1024};
+  {
+    const int64_t dims[2] = {kLen, 2};
+    const int64_t perm[2] = {1, 0};
+    TransposePlan::Options o;
+    o.elem_size_in_bytes = 4;
+    o.dims = dims;
+    o.permutation = perm;
+    o.num_threads = 8;
+    o.output_tiling = {TransposePlan::Tiling{tile}};
+    o.chunk_contiguity = TransposePlan::ChunkContiguity::kOutput;
+    o.tile_padding = uint8_t{0};
+    ASSERT_OK_AND_ASSIGN(auto plan, TransposePlan::Create(o));
+    EXPECT_EQ(plan->Parallelism(), 8);
+    std::vector<uint32_t> src(kLen * 2);
+    std::iota(src.begin(), src.end(), 1);
+    std::vector<uint32_t> expected(kLen * 2, 0);
+    plan->Execute(src.data(), expected.data());
+    std::vector<uint32_t> actual(kLen * 2, 0);
+    for (int i = 0; i < plan->Parallelism(); ++i) {
+      plan->ExecuteChunk(i, src.data(),
+                         reinterpret_cast<char*>(actual.data()) +
+                             plan->OutputChunkOffsetBytes(i),
+                         /*input_is_global=*/true, /*output_is_global=*/false);
+    }
+    EXPECT_EQ(actual, expected);
+  }
+  {
+    const int64_t dims[2] = {2, kLen};
+    const int64_t perm[2] = {1, 0};
+    TransposePlan::Options o;
+    o.elem_size_in_bytes = 4;
+    o.dims = dims;
+    o.permutation = perm;
+    o.num_threads = 8;
+    o.input_tiling = {TransposePlan::Tiling{tile}};
+    o.chunk_contiguity = TransposePlan::ChunkContiguity::kInput;
+    ASSERT_OK_AND_ASSIGN(auto plan, TransposePlan::Create(o));
+    EXPECT_EQ(plan->Parallelism(), 8);
+    std::vector<uint32_t> src(kLen * 2);
+    std::iota(src.begin(), src.end(), 1);
+    std::vector<uint32_t> expected(kLen * 2, 0);
+    plan->Execute(src.data(), expected.data());
+    std::vector<uint32_t> actual(kLen * 2, 0);
+    for (int i = 0; i < plan->Parallelism(); ++i) {
+      plan->ExecuteChunk(i,
+                         reinterpret_cast<const char*>(src.data()) +
+                             plan->InputChunkOffsetBytes(i),
+                         actual.data(), /*input_is_global=*/false,
+                         /*output_is_global=*/true);
+    }
+    EXPECT_EQ(actual, expected);
+  }
 }
 
 }  // namespace xla

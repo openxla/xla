@@ -45,7 +45,6 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Parser/Parser.h"
-#include "tsl/platform/statusor.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/future.h"
 #include "xla/hlo/builder/xla_builder.h"
@@ -75,7 +74,9 @@ limitations under the License.
 #include "xla/tests/literal_test_util.h"
 #include "xla/tsl/framework/allocator.h"
 #include "xla/tsl/lib/core/status_test_util.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/tsl/platform/threadpool.h"
 #include "xla/types.h"
 #include "xla/xla_data.pb.h"
 
@@ -1245,6 +1246,18 @@ TEST(PjRtClientTest, ChunkedLinearizeAndDelinearizeRoundTrip) {
       {ShapeUtil::MakeShapeWithDenseLayout(BF16, {4, 16, 129, 256},
                                            {2, 3, 0, 1}),
        {Tile({8, 128}), Tile({2, 1})}},
+      // 1D unpacked and packed layouts (including partial outer tiles).
+      {ShapeUtil::MakeShape(F32, {1024 * 1536 + 17}), {Tile({1024})}},
+      {ShapeUtil::MakeShape(BF16, {1024 * 3072 + 128 * 3}),
+       {Tile({1024}), Tile({128}), Tile({2, 1})}},
+      {ShapeUtil::MakeShape(S8, {1024 * 6144 + 128 * 5}),
+       {Tile({1024}), Tile({128}), Tile({4, 1})},
+       /*run_device_round_trip=*/false},
+      // 64-bit 1D and 2D layouts (default, transposed, partial tiles).
+      {ShapeUtil::MakeShape(S64, {1024 * 768 + 19}), {Tile({1024})}},
+      {ShapeUtil::MakeShape(S64, {515, 1537}), {Tile({8, 128})}},
+      {ShapeUtil::MakeShapeWithDenseLayout(C64, {512, 1536}, {0, 1}),
+       {Tile({8, 128})}},
   };
 
   int partial_tile_cases = 0;
