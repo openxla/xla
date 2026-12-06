@@ -182,6 +182,8 @@ class ThunkEmitter {
   absl::StatusOr<ThunkSequence> EmitAllToAllThunk(
       const HloInstruction* instruction);
 
+  absl::StatusOr<ThunkSequence> EmitRaggedAllToAllThunk(
+      const HloInstruction* instruction);
   absl::StatusOr<ThunkSequence> EmitCollectivePermuteThunk(
       const HloInstruction* instruction);
 

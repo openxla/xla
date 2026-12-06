@@ -72,6 +72,7 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/kernel_thunk.h"
 #include "xla/backends/cpu/runtime/logical_id_thunk.h"
 #include "xla/backends/cpu/runtime/outfeed_thunk.h"
+#include "xla/backends/cpu/runtime/ragged_all_to_all_thunk.h"
 #include "xla/backends/cpu/runtime/reduce_scatter_thunk.h"
 #include "xla/backends/cpu/runtime/rng_seed_thunk.h"
 #include "xla/backends/cpu/runtime/rng_state_resource.h"
@@ -405,6 +406,8 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitHloInstruction(
       return EmitReduceScatterThunk(instruction);
     case HloOpcode::kAllToAll:
       return EmitAllToAllThunk(instruction);
+    case HloOpcode::kRaggedAllToAll:
+      return EmitRaggedAllToAllThunk(instruction);
     case HloOpcode::kCollectivePermute:
       return EmitCollectivePermuteThunk(instruction);
 
@@ -607,6 +610,22 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitAllToAllThunk(
   return ThunkSequence::Of<AllToAllThunk>(
       ThunkInfo(all_to_all), std::move(op_params), std::move(op_buffers),
       std::move(op_resources));
+}
+
+absl::StatusOr<ThunkSequence> ThunkEmitter::EmitRaggedAllToAllThunk(
+    const HloInstruction* instruction) {
+  auto* exchange = Cast<HloRaggedAllToAllInstruction>(instruction);
+  CollectiveThunk::OpParams op_params{
+      /*op_id=*/exchange->unique_id(),
+      /*has_channel_id=*/exchange->channel_id().has_value(),
+      /*use_global_device_ids=*/std::nullopt,
+      /*group=*/exchange->replica_groups(),
+  };
+  ABSL_ASSIGN_OR_RETURN(
+      auto op_buffers, GetCollectiveOpBuffers(exchange, buffer_assignment_));
+  return ThunkSequence::Of<RaggedAllToAllThunk>(
+      ThunkInfo(exchange), std::move(op_params), std::move(op_buffers),
+      CollectiveThunk::OpResources{communicator_resource_});
 }
 
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCollectivePermuteThunk(
