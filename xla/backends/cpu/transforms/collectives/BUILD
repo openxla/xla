@@ -49,7 +49,6 @@ cc_library(
     hdrs = ["bitwise_reduce_scatter_expander.h"],
     deps = [
         "//xla:literal_util",
-        "//xla:primitive_util",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
