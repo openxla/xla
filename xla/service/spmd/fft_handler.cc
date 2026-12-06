@@ -111,51 +111,40 @@ std::optional<HloInstruction*> PadEachPartitionWithHaloExchange(
       slice_shape, concat, slice_offsets, slice_shape.dimensions()));
 }
 
-// If partition 0 has {0, 1, 2, 3} and num partitions is 2, after shuffling,
-// the data becomes {0, 2, 1, 3}.
-HloInstruction* ShuffleWithinEachPartitionUsingOneHot(HloInstruction* hlo,
-                                                      int64_t num_partitions,
-                                                      SpmdBuilder* b) {
-  int64_t size_per_partition = hlo->shape().dimensions().back();
-  CHECK_EQ(size_per_partition % num_partitions, 0);
-  auto indices_iota = b->AddInstruction(HloInstruction::CreateIota(
-      ShapeUtil::MakeShape(S32, {size_per_partition}), 0));
-  auto reshape_indices_iota = b->AddInstruction(HloInstruction::CreateReshape(
-      ShapeUtil::MakeShape(
-          S32, {size_per_partition / num_partitions, num_partitions}),
-      indices_iota));
-  auto transpoe_indices_iota =
-      b->AddInstruction(HloInstruction::CreateTranspose(
-          ShapeUtil::MakeShape(
-              S32, {num_partitions, size_per_partition / num_partitions}),
-          reshape_indices_iota, {1, 0}));
-  auto one_hot_indices = b->AddInstruction(HloInstruction::CreateBroadcast(
-      ShapeUtil::MakeShape(S32, {size_per_partition, size_per_partition}),
-      b->AddInstruction(HloInstruction::CreateReshape(
-          ShapeUtil::MakeShape(S32, {size_per_partition}),
-          transpoe_indices_iota)),
-      /*broadcast_dimensions=*/{1}));
+// Reindex a local block from [steps, destinations] to [destinations, steps].
+// A permutation preserves payload bits and avoids a quadratic one-hot dot.
+HloInstruction* TransposeLastTwoDimensions(HloInstruction* input,
+                                            SpmdBuilder* b) {
+  std::vector<int64_t> dims(input->shape().dimensions().begin(),
+                            input->shape().dimensions().end());
+  std::vector<int64_t> permutation(dims.size());
+  for (size_t i = 0; i < permutation.size(); ++i) {
+    permutation[i] = i;
+  }
+  std::swap(dims[dims.size() - 2], dims.back());
+  std::swap(permutation[permutation.size() - 2], permutation.back());
+  return b->AddInstruction(HloInstruction::CreateTranspose(
+      ShapeUtil::MakeShape(input->shape().element_type(), dims), input,
+      permutation));
+}
 
-  auto partition_indices = b->AddInstruction(HloInstruction::CreateIota(
-      ShapeUtil::MakeShape(S32, {size_per_partition, size_per_partition}), 0));
+HloInstruction* SplitLastDimension(HloInstruction* input, int64_t outer,
+                                   int64_t inner, SpmdBuilder* b) {
+  std::vector<int64_t> dims(input->shape().dimensions().begin(),
+                            input->shape().dimensions().end());
+  dims.back() = outer;
+  dims.push_back(inner);
+  return b->AddInstruction(HloInstruction::CreateReshape(
+      ShapeUtil::MakeShape(input->shape().element_type(), dims), input));
+}
 
-  auto shuffle_one_hot = b->AddInstruction(HloInstruction::CreateConvert(
-      ShapeUtil::ChangeElementType(partition_indices->shape(),
-                                   hlo->shape().element_type()),
-      b->AddInstruction(HloInstruction::CreateCompare(
-          ShapeUtil::ChangeElementType(partition_indices->shape(), PRED),
-          one_hot_indices, partition_indices, ComparisonDirection::kEq))));
-
-  DotDimensionNumbers dot_dnums;
-  dot_dnums.add_lhs_contracting_dimensions(hlo->shape().dimensions().size() -
-                                           1);
-  dot_dnums.add_rhs_contracting_dimensions(0);
-  PrecisionConfig precision_config;
-  precision_config.mutable_operand_precision()->Resize(
-      2, PrecisionConfig::DEFAULT);
-  HloInstruction* dot = b->AddInstruction(HloInstruction::CreateDot(
-      hlo->shape(), hlo, shuffle_one_hot, dot_dnums, precision_config));
-  return dot;
+HloInstruction* ShuffleWithinEachPartition(HloInstruction* input,
+                                            int64_t num_partitions,
+                                            SpmdBuilder* b) {
+  const int64_t steps = input->shape().dimensions().back() / num_partitions;
+  auto* split = SplitLastDimension(input, steps, num_partitions, b);
+  return b->AddInstruction(HloInstruction::CreateReshape(
+      input->shape(), TransposeLastTwoDimensions(split, b)));
 }
 
 // If partition 0 has {0, 2, 1, 3}, partition 1 has {4, 0, 5, 0} and
@@ -171,9 +160,29 @@ HloInstruction* ShuffleDataWithAllToAll(
       hlo->shape().dimensions().size() - 1);
 }
 
+// Assign each rank a band of intermediate bins, perform the FFT over the
+// source-rank axis locally, then transpose the output blocks back to owners.
+HloInstruction* FinalFftWithAllToAll(
+    HloInstruction* input, FftType fft_type, int64_t partitions,
+    const SPMDCollectiveOpsCreator& creator, int64_t* next_channel_id,
+    SpmdBuilder* b) {
+  const int64_t bins_per_peer = input->shape().dimensions().back() / partitions;
+  auto* exchange =
+      ShuffleDataWithAllToAll(input, partitions, creator, next_channel_id, b);
+  auto* source_major =
+      SplitLastDimension(exchange, partitions, bins_per_peer, b);
+  auto* bin_major = TransposeLastTwoDimensions(source_major, b);
+  auto* transformed = b->AddInstruction(HloInstruction::CreateFft(
+      bin_major->shape(), bin_major, fft_type, {partitions}));
+  auto* destination_major = TransposeLastTwoDimensions(transformed, b);
+  auto* flat = b->AddInstruction(
+      HloInstruction::CreateReshape(input->shape(), destination_major));
+  return ShuffleDataWithAllToAll(flat, partitions, creator, next_channel_id, b);
+}
+
 HloInstruction* GetCorrectionFactor(HloInstruction* hlo, int64_t num_partitions,
                                     HloInstruction* partition_id,
-                                    SpmdBuilder* b) {
+                                    double direction, SpmdBuilder* b) {
   /* n = size_per_replica
      m = num_partitions
   factor = tf.exp(-2.0j * np.pi * tf.cast(position_index, dtype) *
@@ -205,6 +214,10 @@ HloInstruction* GetCorrectionFactor(HloInstruction* hlo, int64_t num_partitions,
       hlo->shape(), hlo->shape().dimensions().size() - 1));
   exp_operand = add_hlo(HloInstruction::CreateBinary(
       hlo->shape(), HloOpcode::kMultiply, exp_operand, iota));
+  if (direction > 0) {
+    exp_operand = add_hlo(HloInstruction::CreateUnary(
+        exp_operand->shape(), HloOpcode::kNegate, exp_operand));
+  }
   return add_hlo(
       HloInstruction::CreateUnary(hlo->shape(), HloOpcode::kExp, exp_operand));
 }
@@ -231,7 +244,8 @@ HloInstruction* GetFinalFftUsingCollectivePermute(
     HloInstruction* hlo, const HloSharding& sharding,
     const SPMDCollectiveOpsCreator& collective_ops_creator,
     int64_t num_partitions, HloInstruction* partition_id,
-    int64_t* next_channel_id, HloModule* module, SpmdBuilder* b) {
+    int64_t* next_channel_id, HloModule* module, FftType fft_type,
+    SpmdBuilder* b) {
   auto iteration = b->AddInstruction(
       HloInstruction::CreateConstant(LiteralUtil::CreateR0<uint32_t>(0)));
   auto converted_partition_id = b->AddInstruction(HloInstruction::CreateConvert(
@@ -275,6 +289,10 @@ HloInstruction* GetFinalFftUsingCollectivePermute(
   constant_factor = body_b.AddInstruction(HloInstruction::CreateBinary(
       constant_factor->shape(), HloOpcode::kMultiply, constant_factor,
       source_partition_id));
+  if (fft_type == FftType::IFFT) {
+    constant_factor = body_b.AddInstruction(HloInstruction::CreateUnary(
+        constant_factor->shape(), HloOpcode::kNegate, constant_factor));
+  }
   auto phase_factor = body_b.AddInstruction(HloInstruction::CreateUnary(
       constant_factor->shape(), HloOpcode::kExp, constant_factor));
   phase_factor = body_b.AddInstruction(
@@ -294,7 +312,8 @@ HloInstruction* GetFinalFftUsingCollectivePermute(
   tile_based_sharding.EachTile([&](absl::Span<const int64_t> indices,
                                    int64_t src_device) {
     std::vector<int64_t> target_indices(indices.begin(), indices.end());
-    target_indices.back() = (indices.back() + 1) % num_partitions;
+    const int64_t axis = hlo->shape().dimensions().size() - 1;
+    target_indices[axis] = (indices[axis] + 1) % num_partitions;
     int64_t dst_device = tile_based_sharding.tile_assignment()(target_indices);
     src_dst_pairs.emplace_back(src_device, dst_device);
   });
@@ -339,8 +358,18 @@ HloInstruction* GetFinalFftUsingCollectivePermute(
           HloInstruction::CreateTuple({zero, hlo, converted_partition_id,
                                        converted_partition_id, iteration}))));
 
-  return b->AddInstruction(
+  HloInstruction* result = b->AddInstruction(
       HloInstruction::CreateGetTupleElement(hlo->shape(), while_loop, 0));
+  if (fft_type == FftType::IFFT) {
+    auto* scale = CreateR0WithType(
+        result->shape().element_type(),
+        complex128(1.0 / static_cast<double>(num_partitions), 0), b);
+    scale = b->AddInstruction(
+        HloInstruction::CreateBroadcast(result->shape(), scale, {}));
+    result = b->AddInstruction(HloInstruction::CreateBinary(
+        result->shape(), HloOpcode::kMultiply, result, scale));
+  }
+  return result;
 }
 
 // Slice valid data in each partition.
@@ -385,18 +414,19 @@ absl::Status SpmdPartitioningVisitor::HandleFft(HloInstruction* hlo) {
     }
   }
 
-  if (rank < 3) {
-    return fallback_to_replicated("the operand rank is less than 3");
-  }
-  if (hlo->fft_type() != FftType::FFT) {
+  if (hlo->fft_type() != FftType::FFT && hlo->fft_type() != FftType::IFFT) {
     return fallback_to_replicated(
-        "partitioning along transformed dimensions is only supported for FFT");
+        "only complex FFT and IFFT can be distributed along the transform");
+  }
+  if (hlo->fft_length().empty() || num_partitions_ <= 1) {
+    return DefaultAction(hlo);
   }
 
   // Only support input_length equals fft_length's case.
   int64_t input_length = hlo->operand(0)->shape().dimensions().back();
   int64_t fft_length = hlo->fft_length().back();
-  if (input_length != fft_length) {
+  if (input_length == 0 || input_length != fft_length ||
+      !hlo->operand(0)->shape().IsStatic()) {
     return fallback_to_replicated(
         "the input length does not match the FFT length");
   }
@@ -408,14 +438,27 @@ absl::Status SpmdPartitioningVisitor::HandleFft(HloInstruction* hlo) {
   // Support partition at the last dimension only.
   if (!hlo->has_sharding() || hlo->sharding().IsReplicated() ||
       hlo->sharding().dimensions().empty() ||
-      hlo->sharding().dimensions().back() != num_partitions_) {
+      hlo->sharding().dimension(rank - 1) != num_partitions_) {
     return fallback_to_replicated(
         "distributed FFT requires the last FFT dimension to be sharded across "
         "all partitions without replication");
   }
 
+  const HloSharding tile_sharding =
+      hlo->sharding().UseNamedShardingLeaf()
+          ? HloSharding::V3ToV2Sharding(hlo->sharding().named_sharding())
+          : hlo->sharding();
+  bool canonical_order = true;
+  tile_sharding.EachTile([&](absl::Span<const int64_t> indices, int64_t device) {
+    canonical_order &= indices[rank - 1] == device;
+  });
+  if (!canonical_order) {
+    return fallback_to_replicated("FFT tiles are not in partition order");
+  }
+
   auto partitioned_input =
       GetPartitionedHlo(hlo->operand(0))
+          .Reshard(hlo->sharding())
           .PadWithValue(CreateR0WithType(hlo->shape().element_type(), 0, &b_));
 
   // 1.a. Use right halo exchange to shuffle data first and slice with
@@ -444,11 +487,11 @@ absl::Status SpmdPartitioningVisitor::HandleFft(HloInstruction* hlo) {
   }
   result = padded_hlo.value();
 
-  // 1.b Shuffle data within each partition using one hot and matmul.
+  // 1.b Shuffle data within each partition with a local permutation.
   // If partition 0 has {0, 1, 2, 3} and num partitions is 2, after shuffling,
   // the data becomes {0, 2, 1, 3}.
-  result = ShuffleWithinEachPartitionUsingOneHot(result, num_partitions_,
-                                                 partitioned_input.state().b);
+  result = ShuffleWithinEachPartition(result, num_partitions_,
+                                      partitioned_input.state().b);
   // 1.c all-to-all
   // If partition 0 has {0, 2, 1, 3}, partition 1 has {4, 0, 5, 0} and
   // num partitions is 2, after all-to-all, partition 0 will have {0, 2, 4, 0}
@@ -466,18 +509,27 @@ absl::Status SpmdPartitioningVisitor::HandleFft(HloInstruction* hlo) {
       result->shape(), result, hlo->fft_type(), partitioned_fft_length));
 
   // Multiply by correct factor for local phase ajustment.
+  const double direction = hlo->fft_type() == FftType::IFFT ? 1.0 : -1.0;
   auto correction_factor = GetCorrectionFactor(
       result, num_partitions_, partitioned_input.state().partition_id,
-      partitioned_input.state().b);
+      direction, partitioned_input.state().b);
   result = b_.AddInstruction(HloInstruction::CreateBinary(
       result->shape(), HloOpcode::kMultiply, result, correction_factor));
 
-  // 3. Second phase FFT with collective permute. fft_length = num_partitions.
-  result = GetFinalFftUsingCollectivePermute(
-      result, hlo->sharding(), partitioned_input.state().collective_ops_creator,
-      num_partitions_, partitioned_input.state().partition_id,
-      partitioned_input.state().next_channel_id, module_,
-      partitioned_input.state().b);
+  // The bulk transpose works when the intermediate bins split evenly. Keep
+  // the ring for smaller or uneven local frequency blocks.
+  if (result->shape().dimensions().back() % num_partitions_ == 0) {
+    result = FinalFftWithAllToAll(
+        result, hlo->fft_type(), num_partitions_,
+        partitioned_input.state().collective_ops_creator,
+        partitioned_input.state().next_channel_id, partitioned_input.state().b);
+  } else {
+    result = GetFinalFftUsingCollectivePermute(
+        result, hlo->sharding(), partitioned_input.state().collective_ops_creator,
+        num_partitions_, partitioned_input.state().partition_id,
+        partitioned_input.state().next_channel_id, module_, hlo->fft_type(),
+        partitioned_input.state().b);
+  }
 
   SetPartitionedHlo(hlo, result);
   return absl::OkStatus();
