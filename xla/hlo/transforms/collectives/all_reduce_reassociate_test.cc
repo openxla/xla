@@ -21,12 +21,15 @@ limitations under the License.
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -36,6 +39,8 @@ limitations under the License.
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/utils/hlo_matchers.h"
 #include "xla/service/pattern_matcher.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
@@ -1257,6 +1262,91 @@ ENTRY main {
                        RunPass(kMultiUserConvertHlo, /*expect_change=*/false,
                                /*reassociate_converted_ar=*/true));
   EXPECT_EQ(AllReduceCount(module), 2);
+}
+
+// Regression test for a use-after-free when promoting all-reduce reductions.
+// RunImpl used to loop directly over HloModule::computations_, so adding new
+// computations could grow the vector and leave the loop reading freed memory
+// under ASan (when another computation like `tail_computation` follows `main`).
+TEST_F(AllReduceSimplifierTest,
+       MultiplePromotedConvertsDoNotInvalidateComputationIteration) {
+  constexpr int kNumPromotions = 60;
+  const Shape bf16_scalar = ShapeUtil::MakeShape(BF16, {});
+  const Shape bf16_shape = ShapeUtil::MakeShape(BF16, {8});
+  const Shape f32_shape = ShapeUtil::MakeShape(F32, {8});
+  const Shape f32_scalar = ShapeUtil::MakeShape(F32, {});
+
+  auto module = std::make_unique<HloModule>("m", HloModuleConfig());
+
+  // add.1: the bf16[] add used as the all-reduce's reduce computation.
+  HloComputation::Builder add_builder("add.1");
+  HloInstruction* x0 = add_builder.AddInstruction(
+      HloInstruction::CreateParameter(0, bf16_scalar, "x.0"));
+  HloInstruction* y0 = add_builder.AddInstruction(
+      HloInstruction::CreateParameter(1, bf16_scalar, "y.0"));
+  add_builder.AddInstruction(
+      HloInstruction::CreateBinary(bf16_scalar, HloOpcode::kAdd, x0, y0));
+  HloComputation* add_computation =
+      module->AddEmbeddedComputation(add_builder.Build());
+
+  // main: kNumPromotions independent {all-reduce, all-reduce, convert,
+  // convert, add} chains, matching the hand-written HLO text this replaces.
+  HloComputation::Builder main_builder("main");
+  std::vector<HloInstruction*> adds;
+  int param_number = 0;
+  for (int i = 0; i < kNumPromotions; ++i) {
+    const int p0_number = param_number++;
+    const int p1_number = param_number++;
+    HloInstruction* p0 = main_builder.AddInstruction(
+        HloInstruction::CreateParameter(p0_number, bf16_shape,
+                                         absl::StrCat("p", p0_number)));
+    HloInstruction* p1 = main_builder.AddInstruction(
+        HloInstruction::CreateParameter(p1_number, bf16_shape,
+                                         absl::StrCat("p", p1_number)));
+    HloInstruction* ar0 =
+        main_builder.AddInstruction(HloInstruction::CreateAllReduce(
+            bf16_shape, {p0}, add_computation, /*replica_groups=*/{},
+            /*constrain_layout=*/false, /*channel_id=*/std::nullopt,
+            /*use_global_device_ids=*/false));
+    HloInstruction* ar1 =
+        main_builder.AddInstruction(HloInstruction::CreateAllReduce(
+            bf16_shape, {p1}, add_computation, /*replica_groups=*/{},
+            /*constrain_layout=*/false, /*channel_id=*/std::nullopt,
+            /*use_global_device_ids=*/false));
+    HloInstruction* c0 = main_builder.AddInstruction(
+        HloInstruction::CreateConvert(f32_shape, ar0));
+    HloInstruction* c1 = main_builder.AddInstruction(
+        HloInstruction::CreateConvert(f32_shape, ar1));
+    adds.push_back(main_builder.AddInstruction(
+        HloInstruction::CreateBinary(f32_shape, HloOpcode::kAdd, c0, c1)));
+  }
+  main_builder.AddInstruction(HloInstruction::CreateTuple(adds));
+  module->AddEntryComputation(main_builder.Build());
+
+  // tail_computation: an unrelated computation added after `main`, so that
+  // the computation-count check below exercises the historical UAF (RunImpl
+  // used to loop directly over HloModule::computations_, so adding new
+  // computations could grow the vector and leave the loop reading freed
+  // memory under ASan, since `tail_computation` follows `main`).
+  HloComputation::Builder tail_builder("tail_computation");
+  HloInstruction* t0 = tail_builder.AddInstruction(
+      HloInstruction::CreateParameter(0, f32_scalar, "t0"));
+  HloInstruction* t1 = tail_builder.AddInstruction(
+      HloInstruction::CreateParameter(1, f32_scalar, "t1"));
+  tail_builder.AddInstruction(
+      HloInstruction::CreateBinary(f32_scalar, HloOpcode::kAdd, t0, t1));
+  module->AddEmbeddedComputation(tail_builder.Build());
+
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      AllReduceReassociate(/*reassociate_converted_ar=*/true).Run(module.get()));
+  ASSERT_TRUE(changed);
+  // If RunImpl's outer loop dereferenced a dangling iterator after
+  // HloModule::computations_ reallocated mid-iteration, this would crash
+  // (or be flagged by ASAN as a heap-use-after-free) before reaching these
+  // assertions.
+  EXPECT_EQ(module->computation_count(), 3 + kNumPromotions);
+  EXPECT_EQ(AllReduceCount(module), kNumPromotions);
 }
 
 }  // namespace
