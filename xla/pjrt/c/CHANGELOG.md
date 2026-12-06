@@ -1,5 +1,13 @@
 # PJRT C API changelog
 
+## 0.121
+
+*   Added `PJRT_EngineTarget` enum and `execution_stream_id`, `wait_events`,
+    `num_wait_events`, and `engine_target` fields to `PJRT_ExecuteOptions`.
+*   Added `execution_stream_id` field to
+    `PJRT_Client_BufferFromHostBuffer_Args` and
+    `PJRT_Client_CreateUninitializedBuffer_Args`.
+
 ## 0.120
 
 *   Added type F8E5M3FNU.

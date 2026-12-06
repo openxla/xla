@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/pjrt/interpreter/interpreter_client.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -267,9 +268,24 @@ InterpreterLoadedExecutable::ExecuteSharded(
     absl::Span<PjRtBuffer* const> argument_handles, PjRtDevice* device,
     const ExecuteOptions& options, std::optional<Future<>>& returned_future,
     bool fill_future) const {
+  if (options.engine_target != ExecuteOptions::EngineTarget::kDefault) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Unsupported engine_target '", options.engine_target,
+        "' for interpreter execution; only the default engine target is "
+        "supported."));
+  }
+  for (size_t i = 0; i < options.wait_events.size(); ++i) {
+    if (!options.wait_events[i].IsValid()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("ExecuteOptions.wait_events[", i, "] is invalid."));
+    }
+  }
   if (device_assignment_ == nullptr) {
     return absl::InvalidArgumentError(
         "ExecuteSharded expects a non-null device_assignment");
+  }
+  for (const Future<>& wait_event : options.wait_events) {
+    ABSL_RETURN_IF_ERROR(wait_event.Await());
   }
   std::shared_ptr<InterpreterExecutable> executable;
   {

@@ -27,11 +27,15 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/casts.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/blocking_counter.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/StringRef.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -57,14 +61,20 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_cpu_internal.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
+#include "xla/pjrt/c/pjrt_c_api_status_utils.h"
+#include "xla/pjrt/c/pjrt_c_api_wrapper_impl.h"
+#include "xla/pjrt/cpu/cpu_client.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/mlir_to_hlo.h"
 #include "xla/pjrt/pjrt_api.h"
 #include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_device_description.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/pjrt_layout.h"
+#include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
+#include "xla/runtime/device_id.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/shape.h"
@@ -1439,6 +1449,669 @@ TEST(PjRtCApiClientTest, DeviceAttributesSupportBool) {
               Contains(Pair("bool_true", VariantWith<bool>(true))));
   EXPECT_THAT(client->devices()[0]->Attributes(),
               Contains(Pair("bool_false", VariantWith<bool>(false))));
+}
+
+struct RecordedCalls {
+  absl::Mutex mu;
+  std::vector<int64_t> uninit_stream_ids;
+  std::vector<int64_t> h2d_stream_ids;
+  struct ExecuteRecord {
+    int64_t execution_stream_id = 0;
+    size_t num_wait_events = 0;
+    ExecuteOptions::EngineTarget engine_target =
+        ExecuteOptions::EngineTarget::kDefault;
+  };
+  std::vector<ExecuteRecord> execute_records;
+};
+
+class RecordingLoadedExecutable : public PjRtLoadedExecutable {
+ public:
+  RecordingLoadedExecutable(std::unique_ptr<PjRtLoadedExecutable> wrapped,
+                            PjRtClient* client, RecordedCalls* records)
+      : wrapped_(std::move(wrapped)), client_(client), records_(records) {}
+
+  PjRtClient* client() const override { return client_; }
+  const DeviceAssignment& device_assignment() const override {
+    return wrapped_->device_assignment();
+  }
+  absl::StatusOr<absl::Span<const LogicalDeviceIds>>
+  addressable_device_logical_ids() const override {
+    return wrapped_->addressable_device_logical_ids();
+  }
+  absl::Span<PjRtDevice* const> addressable_devices() const override {
+    return wrapped_->addressable_devices();
+  }
+  PjRtExecutable* GetExecutable() const override {
+    return wrapped_->GetExecutable();
+  }
+  absl::StatusOr<std::vector<std::vector<std::unique_ptr<PjRtBuffer>>>> Execute(
+      absl::Span<const std::vector<PjRtBuffer*>> argument_handles,
+      const ExecuteOptions& options,
+      std::optional<std::vector<Future<>>>& returned_futures) const override {
+    RecordAndSanitizeOptions(options);
+    ExecuteOptions sanitized = options;
+    sanitized.engine_target = ExecuteOptions::EngineTarget::kDefault;
+    return wrapped_->Execute(argument_handles, sanitized, returned_futures);
+  }
+  absl::StatusOr<std::vector<std::unique_ptr<PjRtBuffer>>> ExecuteSharded(
+      absl::Span<PjRtBuffer* const> argument_handles, PjRtDevice* device,
+      const ExecuteOptions& options, std::optional<Future<>>& returned_future,
+      bool fill_future) const override {
+    RecordAndSanitizeOptions(options);
+    ExecuteOptions sanitized = options;
+    sanitized.engine_target = ExecuteOptions::EngineTarget::kDefault;
+    return wrapped_->ExecuteSharded(argument_handles, device, sanitized,
+                                    returned_future, fill_future);
+  }
+  absl::StatusOr<std::vector<std::unique_ptr<PjRtBuffer>>> ExecutePortable(
+      absl::Span<PjRtBuffer* const> argument_handles, PjRtDevice* device,
+      const ExecuteOptions& options, std::optional<Future<>>& returned_future,
+      bool fill_future) const override {
+    RecordAndSanitizeOptions(options);
+    ExecuteOptions sanitized = options;
+    sanitized.engine_target = ExecuteOptions::EngineTarget::kDefault;
+    return wrapped_->ExecutePortable(argument_handles, device, sanitized,
+                                     returned_future, fill_future);
+  }
+  void Delete() override { wrapped_->Delete(); }
+  bool IsDeleted() const override { return wrapped_->IsDeleted(); }
+
+ private:
+  void RecordAndSanitizeOptions(const ExecuteOptions& options) const {
+    absl::MutexLock lock(records_->mu);
+    records_->execute_records.push_back(RecordedCalls::ExecuteRecord{
+        options.execution_stream_id,
+        options.wait_events.size(),
+        options.engine_target,
+    });
+  }
+
+  std::unique_ptr<PjRtLoadedExecutable> wrapped_;
+  PjRtClient* client_;
+  RecordedCalls* records_;
+};
+
+class RecordingPjRtClient : public PjRtClient {
+ public:
+  RecordingPjRtClient(std::unique_ptr<PjRtClient> wrapped,
+                      RecordedCalls* records)
+      : wrapped_(std::move(wrapped)), records_(records) {}
+
+  int process_index() const override { return wrapped_->process_index(); }
+  int device_count() const override { return wrapped_->device_count(); }
+  int addressable_device_count() const override {
+    return wrapped_->addressable_device_count();
+  }
+  absl::Span<PjRtDevice* const> devices() const override {
+    return wrapped_->devices();
+  }
+  absl::Span<PjRtDevice* const> addressable_devices() const override {
+    return wrapped_->addressable_devices();
+  }
+  absl::StatusOr<PjRtDevice*> LookupDevice(
+      GlobalDeviceId global_device_id) const override {
+    return wrapped_->LookupDevice(global_device_id);
+  }
+  absl::StatusOr<PjRtDevice*> LookupAddressableDevice(
+      LocalDeviceId local_device_id) const override {
+    return wrapped_->LookupAddressableDevice(local_device_id);
+  }
+  absl::Span<PjRtMemorySpace* const> memory_spaces() const override {
+    return wrapped_->memory_spaces();
+  }
+  PjRtPlatformId platform_id() const override {
+    return wrapped_->platform_id();
+  }
+  absl::string_view platform_name() const override {
+    return wrapped_->platform_name();
+  }
+  absl::string_view platform_version() const override {
+    return wrapped_->platform_version();
+  }
+  absl::StatusOr<const PjRtTopologyDescription*> GetTopologyDescription()
+      const override {
+    return wrapped_->GetTopologyDescription();
+  }
+  absl::StatusOr<Layout> GetDefaultLayout(
+      PrimitiveType element_type, absl::Span<const int64_t> dims) override {
+    return wrapped_->GetDefaultLayout(element_type, dims);
+  }
+  absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> CompileAndLoad(
+      const XlaComputation& computation, CompileOptions options) override {
+    absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> exec =
+        wrapped_->CompileAndLoad(computation, std::move(options));
+    if (!exec.ok()) {
+      return exec.status();
+    }
+    return std::make_unique<RecordingLoadedExecutable>(std::move(*exec), this,
+                                                       records_);
+  }
+  absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> CompileAndLoad(
+      MaybeOwningMlirModule module, CompileOptions options) override {
+    absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> exec =
+        wrapped_->CompileAndLoad(std::move(module), std::move(options));
+    if (!exec.ok()) {
+      return exec.status();
+    }
+    return std::make_unique<RecordingLoadedExecutable>(std::move(*exec), this,
+                                                       records_);
+  }
+  using PjRtClient::CreateUninitializedBuffer;
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> CreateUninitializedBuffer(
+      const Shape& shape, PjRtMemorySpace* memory_space) override {
+    return CreateUninitializedBuffer(shape, memory_space,
+                                     /*execution_stream_id=*/0);
+  }
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> CreateUninitializedBuffer(
+      const Shape& shape, PjRtMemorySpace* memory_space,
+      int64_t execution_stream_id) override {
+    {
+      absl::MutexLock lock(records_->mu);
+      records_->uninit_stream_ids.push_back(execution_stream_id);
+    }
+    return wrapped_->CreateUninitializedBuffer(shape, memory_space,
+                                               execution_stream_id);
+  }
+  using PjRtClient::BufferFromHostBuffer;
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> BufferFromHostBuffer(
+      const void* data, PrimitiveType type, absl::Span<int64_t const> dims,
+      std::optional<absl::Span<int64_t const>> byte_strides,
+      HostBufferSemantics host_buffer_semantics,
+      absl::AnyInvocable<void() &&> on_done_with_host_buffer,
+      PjRtMemorySpace* memory_space, const Layout* device_layout) override {
+    return BufferFromHostBuffer(
+        data, type, dims, byte_strides, host_buffer_semantics,
+        std::move(on_done_with_host_buffer), memory_space, device_layout,
+        /*execution_stream_id=*/0);
+  }
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> BufferFromHostBuffer(
+      const void* data, PrimitiveType type, absl::Span<int64_t const> dims,
+      std::optional<absl::Span<int64_t const>> byte_strides,
+      HostBufferSemantics host_buffer_semantics,
+      absl::AnyInvocable<void() &&> on_done_with_host_buffer,
+      PjRtMemorySpace* memory_space, const Layout* device_layout,
+      int64_t execution_stream_id) override {
+    {
+      absl::MutexLock lock(records_->mu);
+      records_->h2d_stream_ids.push_back(execution_stream_id);
+    }
+    return wrapped_->BufferFromHostBuffer(
+        data, type, dims, byte_strides, host_buffer_semantics,
+        std::move(on_done_with_host_buffer), memory_space, device_layout,
+        execution_stream_id);
+  }
+
+ private:
+  std::unique_ptr<PjRtClient> wrapped_;
+  RecordedCalls* records_;
+};
+
+TEST(PjRtCApiClientTest, FullRoundTripStreamIdWaitEventsAndEngineTarget) {
+  static RecordedCalls* g_records = nullptr;
+  RecordedCalls records;
+  g_records = &records;
+
+  PJRT_Api recording_api = *::pjrt::cpu_plugin::GetCpuPjrtApi();
+  static const PJRT_Api* g_api = nullptr;
+  g_api = &recording_api;
+  recording_api.PJRT_Client_Create =
+      +[](PJRT_Client_Create_Args* args) -> PJRT_Error* {
+    CpuClientOptions cpu_options;
+    cpu_options.cpu_device_count = 1;
+    absl::StatusOr<std::unique_ptr<PjRtClient>> cpu_client =
+        GetPjRtCpuClient(cpu_options);
+    if (!cpu_client.ok()) {
+      return ::pjrt::StatusToPjRtError(cpu_client.status());
+    }
+    args->client = ::pjrt::CreateWrapperClient(
+        g_api, std::make_unique<RecordingPjRtClient>(std::move(*cpu_client),
+                                                     g_records));
+    return nullptr;
+  };
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       WrapClientAroundCApi(&recording_api));
+  g_records = nullptr;
+  g_api = nullptr;
+
+  Shape shape = ShapeUtil::MakeShape(F32, {4});
+  std::vector<float> data = {1.0f, 2.0f, 3.0f, 4.0f};
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> uninit_buf,
+      client->CreateUninitializedBuffer(shape, client->memory_spaces()[0],
+                                        /*execution_stream_id=*/11));
+  EXPECT_NE(uninit_buf, nullptr);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> h2d_buf,
+      client->BufferFromHostBuffer(
+          data.data(), F32, shape.dimensions(), /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, client->memory_spaces()[0],
+          /*device_layout=*/nullptr, /*execution_stream_id=*/17));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnUnverifiedModule(R"(
+HloModule AddOne
+ENTRY AddOne() -> f32[4] {
+  %p = f32[4] parameter(0)
+  %one = f32[] constant(1.0)
+  %bcast = f32[4] broadcast(%one), dimensions={}
+  ROOT %add = f32[4] add(%p, %bcast)
+})"));
+  XlaComputation computation(hlo_module->ToProto());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                       client->CompileAndLoad(computation, {}));
+
+  // Execute with stream_id, pending wait_events, and TensorCore target.
+  auto [gate_promise, gate_future] = MakePromise<>();
+  ExecuteOptions opts1;
+  opts1.execution_stream_id = 23;
+  opts1.wait_events = {gate_future};
+  opts1.engine_target = ExecuteOptions::EngineTarget::kTensorCore;
+  std::optional<std::vector<Future<>>> returned_futures1;
+  returned_futures1.emplace();
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> out1,
+      executable->Execute({{h2d_buf.get()}}, opts1, returned_futures1));
+  EXPECT_FALSE((*returned_futures1)[0].IsReady());
+  gate_promise.Set();
+  ASSERT_OK((*returned_futures1)[0].Await());
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> lit1,
+                       out1[0][0]->ToLiteral().Await());
+  EXPECT_EQ(*lit1, LiteralUtil::CreateR1<float>({2.0f, 3.0f, 4.0f, 5.0f}));
+
+  // ExecuteSharded with SparseCore target and pending wait_event.
+  auto [sharded_promise, sharded_gate] = MakePromise<>();
+  ExecuteOptions opts2;
+  opts2.execution_stream_id = 29;
+  opts2.wait_events = {(*returned_futures1)[0], sharded_gate};
+  opts2.engine_target = ExecuteOptions::EngineTarget::kSparseCore;
+  std::optional<Future<>> returned_future2;
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<PjRtBuffer>> out2,
+                       executable->ExecuteSharded(
+                           {h2d_buf.get()}, client->addressable_devices()[0],
+                           opts2, returned_future2, /*fill_future=*/true));
+  ASSERT_TRUE(returned_future2.has_value());
+  EXPECT_FALSE(returned_future2->IsReady());
+  sharded_promise.Set();
+  ASSERT_OK(returned_future2->Await());
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> lit2,
+                       out2[0]->ToLiteral().Await());
+  EXPECT_EQ(*lit2, LiteralUtil::CreateR1<float>({2.0f, 3.0f, 4.0f, 5.0f}));
+
+  // Already-ready OK wait_events are elided on the C API boundary (0 events).
+  ExecuteOptions elided_opts;
+  elided_opts.execution_stream_id = 31;
+  elided_opts.wait_events = {(*returned_futures1)[0], *returned_future2};
+  elided_opts.engine_target = ExecuteOptions::EngineTarget::kDefault;
+  ASSERT_OK(executable->Execute({{h2d_buf.get()}}, elided_opts));
+
+  // ExecutePortable with stream_id, pending wait_event, and TensorCore target.
+  CompileOptions portable_compile_opts;
+  portable_compile_opts.compile_portable_executable = true;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> portable_exec,
+      client->CompileAndLoad(computation, portable_compile_opts));
+  auto [portable_promise, portable_gate] = MakePromise<>();
+  ExecuteOptions opts3;
+  opts3.execution_stream_id = 37;
+  opts3.wait_events = {portable_gate};
+  opts3.engine_target = ExecuteOptions::EngineTarget::kTensorCore;
+  std::optional<Future<>> returned_future3;
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<PjRtBuffer>> out3,
+                       portable_exec->ExecutePortable(
+                           {h2d_buf.get()}, client->addressable_devices()[0],
+                           opts3, returned_future3, /*fill_future=*/true));
+  ASSERT_TRUE(returned_future3.has_value());
+  EXPECT_FALSE(returned_future3->IsReady());
+  portable_promise.Set();
+  ASSERT_OK(returned_future3->Await());
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> lit3,
+                       out3[0]->ToLiteral().Await());
+  EXPECT_EQ(*lit3, LiteralUtil::CreateR1<float>({2.0f, 3.0f, 4.0f, 5.0f}));
+
+  // Truncated struct_size directly on the wrapper must default trailing fields
+  // to stream 0, empty waits, and default engine even with poisoned bytes.
+  auto* c_api_client = absl::down_cast<PjRtCApiClient*>(client.get());
+  auto* c_api_exec =
+      absl::down_cast<PjRtCApiLoadedExecutable*>(executable.get());
+  auto* c_api_buf = absl::down_cast<PjRtCApiBuffer*>(h2d_buf.get());
+  auto* c_api_mem =
+      absl::down_cast<PjRtCApiMemorySpace*>(client->memory_spaces()[0]);
+
+  int64_t dim = 4;
+  PJRT_Client_CreateUninitializedBuffer_Args old_uninit{};
+  old_uninit.struct_size =
+      PJRT_STRUCT_SIZE(PJRT_Client_CreateUninitializedBuffer_Args, buffer);
+  old_uninit.client = c_api_client->pjrt_c_client();
+  old_uninit.shape_dims = &dim;
+  old_uninit.shape_num_dims = 1;
+  old_uninit.shape_element_type = PJRT_Buffer_Type_F32;
+  old_uninit.memory = c_api_mem->c_memory();
+  old_uninit.execution_stream_id = 99;
+  ASSERT_EQ(recording_api.PJRT_Client_CreateUninitializedBuffer(&old_uninit),
+            nullptr);
+  ::pjrt::MakeBufferDeleter (&recording_api)(old_uninit.buffer);
+
+  PJRT_Client_BufferFromHostBuffer_Args old_h2d{};
+  old_h2d.struct_size =
+      PJRT_STRUCT_SIZE(PJRT_Client_BufferFromHostBuffer_Args, buffer);
+  old_h2d.client = c_api_client->pjrt_c_client();
+  old_h2d.data = data.data();
+  old_h2d.type = PJRT_Buffer_Type_F32;
+  old_h2d.dims = &dim;
+  old_h2d.num_dims = 1;
+  old_h2d.host_buffer_semantics =
+      PJRT_HostBufferSemantics_kImmutableOnlyDuringCall;
+  old_h2d.memory = c_api_mem->c_memory();
+  old_h2d.execution_stream_id = 88;
+  ASSERT_EQ(recording_api.PJRT_Client_BufferFromHostBuffer(&old_h2d), nullptr);
+  ASSERT_OK(::pjrt::ConvertCEventToCppFuture(old_h2d.done_with_host_buffer,
+                                             &recording_api)
+                .Await());
+  ::pjrt::MakeBufferDeleter (&recording_api)(old_h2d.buffer);
+
+  PJRT_ExecuteOptions old_exec_opts{};
+  old_exec_opts.struct_size =
+      PJRT_STRUCT_SIZE(PJRT_ExecuteOptions, num_custom_options);
+  old_exec_opts.execution_stream_id = 77;
+  old_exec_opts.num_wait_events = 5;
+  old_exec_opts.engine_target = PJRT_EngineTarget_kSparseCore;
+  PJRT_Buffer* arg_ptrs[1] = {c_api_buf->c_buffer()};
+  PJRT_Buffer* const* arg_lists[1] = {arg_ptrs};
+  PJRT_Buffer* out_ptrs[1] = {nullptr};
+  PJRT_Buffer** out_lists[1] = {out_ptrs};
+  PJRT_LoadedExecutable_Execute_Args old_exec_args{};
+  old_exec_args.struct_size = PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE;
+  old_exec_args.executable = c_api_exec->c_loaded_executable();
+  old_exec_args.options = &old_exec_opts;
+  old_exec_args.argument_lists = arg_lists;
+  old_exec_args.num_devices = 1;
+  old_exec_args.num_args = 1;
+  old_exec_args.output_lists = out_lists;
+  ASSERT_EQ(recording_api.PJRT_LoadedExecutable_Execute(&old_exec_args),
+            nullptr);
+  ::pjrt::MakeBufferDeleter (&recording_api)(out_ptrs[0]);
+
+  {
+    absl::MutexLock lock(records.mu);
+    EXPECT_THAT(records.uninit_stream_ids, ElementsAre(11, 0));
+    EXPECT_THAT(records.h2d_stream_ids, ElementsAre(17, 0));
+    ASSERT_EQ(records.execute_records.size(), 5);
+    EXPECT_EQ(records.execute_records[0].execution_stream_id, 23);
+    EXPECT_EQ(records.execute_records[0].num_wait_events, 1);
+    EXPECT_EQ(records.execute_records[0].engine_target,
+              ExecuteOptions::EngineTarget::kTensorCore);
+    // opts2 passed {already-ready OK, pending}: the OK event is elided.
+    EXPECT_EQ(records.execute_records[1].execution_stream_id, 29);
+    EXPECT_EQ(records.execute_records[1].num_wait_events, 1);
+    EXPECT_EQ(records.execute_records[1].engine_target,
+              ExecuteOptions::EngineTarget::kSparseCore);
+    // elided_opts passed only already-ready OK events: 0 events forwarded.
+    EXPECT_EQ(records.execute_records[2].execution_stream_id, 31);
+    EXPECT_EQ(records.execute_records[2].num_wait_events, 0);
+    EXPECT_EQ(records.execute_records[2].engine_target,
+              ExecuteOptions::EngineTarget::kDefault);
+    // ExecutePortable with pending wait_event and TensorCore target.
+    EXPECT_EQ(records.execute_records[3].execution_stream_id, 37);
+    EXPECT_EQ(records.execute_records[3].num_wait_events, 1);
+    EXPECT_EQ(records.execute_records[3].engine_target,
+              ExecuteOptions::EngineTarget::kTensorCore);
+    // Truncated struct_size call defaults to stream 0, 0 waits, default engine.
+    EXPECT_EQ(records.execute_records[4].execution_stream_id, 0);
+    EXPECT_EQ(records.execute_records[4].num_wait_events, 0);
+    EXPECT_EQ(records.execute_records[4].engine_target,
+              ExecuteOptions::EngineTarget::kDefault);
+  }
+}
+
+TEST(PjRtCApiClientTest, OldPluginVersionRejectsNewStreamWaitEngineFields) {
+  PJRT_Api old_api = *::pjrt::cpu_plugin::GetCpuPjrtApi();
+  old_api.pjrt_api_version.minor_version = 120;
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       WrapClientAroundCApi(&old_api));
+  Shape shape = ShapeUtil::MakeShape(F32, {4});
+  std::vector<float> data = {1.0f, 2.0f, 3.0f, 4.0f};
+
+  // Default values (stream 0, empty waits, default engine) work on v0.120.
+  EXPECT_OK(client->CreateUninitializedBuffer(shape, client->memory_spaces()[0],
+                                              /*execution_stream_id=*/0));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buf,
+      client->BufferFromHostBuffer(
+          data.data(), F32, shape.dimensions(), /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, client->memory_spaces()[0],
+          /*device_layout=*/nullptr, /*execution_stream_id=*/0));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnUnverifiedModule(R"(
+HloModule Identity
+ENTRY Identity() -> f32[4] {
+  ROOT %p = f32[4] parameter(0)
+})"));
+  XlaComputation computation(hlo_module->ToProto());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                       client->CompileAndLoad(computation, {}));
+  EXPECT_OK(executable->Execute({{buf.get()}}, ExecuteOptions()));
+
+  // Non-default v0.121 fields are refused cleanly with Unimplemented.
+  EXPECT_THAT(
+      client->CreateUninitializedBuffer(shape, client->memory_spaces()[0],
+                                        /*execution_stream_id=*/1),
+      StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(
+      client->BufferFromHostBuffer(
+          data.data(), F32, shape.dimensions(), /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, client->memory_spaces()[0],
+          /*device_layout=*/nullptr, /*execution_stream_id=*/1),
+      StatusIs(absl::StatusCode::kUnimplemented));
+
+  ExecuteOptions stream_opts;
+  stream_opts.execution_stream_id = 1;
+  EXPECT_THAT(executable->Execute({{buf.get()}}, stream_opts),
+              StatusIs(absl::StatusCode::kUnimplemented));
+
+  ExecuteOptions wait_opts;
+  wait_opts.wait_events = {Future<>(absl::OkStatus())};
+  EXPECT_THAT(executable->Execute({{buf.get()}}, wait_opts),
+              StatusIs(absl::StatusCode::kUnimplemented));
+
+  ExecuteOptions engine_opts;
+  engine_opts.engine_target = ExecuteOptions::EngineTarget::kSparseCore;
+  EXPECT_THAT(executable->Execute({{buf.get()}}, engine_opts),
+              StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST(PjRtCApiClientTest,
+     CpuExecuteOrdersByStreamIdHonorsWaitEventsAndRejectsEngineTarget) {
+  SetUpCpuPjRtApi();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetCApiClient("cpu"));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnUnverifiedModule(R"(
+HloModule AddOne
+ENTRY AddOne() -> f32[4] {
+  %p = f32[4] parameter(0)
+  %one = f32[] constant(1.0)
+  %bcast = f32[4] broadcast(%one), dimensions={}
+  ROOT %add = f32[4] add(%p, %bcast)
+})"));
+  XlaComputation computation(hlo_module->ToProto());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                       client->CompileAndLoad(computation, {}));
+
+  std::vector<float> data = {1.0f, 2.0f, 3.0f, 4.0f};
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> input,
+      client->BufferFromHostBuffer(
+          data.data(), F32, {4}, /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, client->memory_spaces()[0],
+          /*device_layout=*/nullptr));
+
+  // Unsupported engine targets fail immediately at issue.
+  for (ExecuteOptions::EngineTarget target :
+       {ExecuteOptions::EngineTarget::kTensorCore,
+        ExecuteOptions::EngineTarget::kSparseCore}) {
+    ExecuteOptions bad_engine;
+    bad_engine.engine_target = target;
+    EXPECT_THAT(executable->Execute({{input.get()}}, bad_engine),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Invalid default-constructed wait event (including mixed {pending, invalid})
+  // fails immediately at issue without blocking on pending events.
+  auto [unused_promise, unused_pending] = MakePromise<>();
+  ExecuteOptions invalid_wait;
+  invalid_wait.wait_events = {unused_pending, Future<>()};
+  EXPECT_THAT(executable->Execute({{input.get()}}, invalid_wait),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  unused_promise.Set();
+
+  // Stream 1 is gated by a promise; stream 2 proceeds without blocking.
+  auto [s1_promise, s1_gate] = MakePromise<>();
+  ExecuteOptions s1_opts1;
+  s1_opts1.execution_stream_id = 1;
+  s1_opts1.wait_events = {s1_gate};
+  std::optional<std::vector<Future<>>> s1_f1;
+  s1_f1.emplace();
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> s1_out1,
+      executable->Execute({{input.get()}}, s1_opts1, s1_f1));
+
+  ExecuteOptions s1_opts2;
+  s1_opts2.execution_stream_id = 1;
+  std::optional<std::vector<Future<>>> s1_f2;
+  s1_f2.emplace();
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> s1_out2,
+      executable->Execute({{input.get()}}, s1_opts2, s1_f2));
+
+  ExecuteOptions s2_opts;
+  s2_opts.execution_stream_id = 2;
+  std::optional<std::vector<Future<>>> s2_f;
+  s2_f.emplace();
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> s2_out,
+      executable->Execute({{input.get()}}, s2_opts, s2_f));
+  ASSERT_OK((*s2_f)[0].Await());
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> s2_lit,
+                       s2_out[0][0]->ToLiteral().Await());
+  EXPECT_EQ(*s2_lit, LiteralUtil::CreateR1<float>({2.0f, 3.0f, 4.0f, 5.0f}));
+
+  EXPECT_FALSE((*s1_f1)[0].IsReady());
+  EXPECT_FALSE((*s1_f2)[0].IsReady());
+
+  s1_promise.Set();
+  ASSERT_OK((*s1_f1)[0].Await());
+  ASSERT_OK((*s1_f2)[0].Await());
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> s1_lit,
+                       s1_out2[0][0]->ToLiteral().Await());
+  EXPECT_EQ(*s1_lit, LiteralUtil::CreateR1<float>({2.0f, 3.0f, 4.0f, 5.0f}));
+
+  // Failed wait event fails the execution cleanly without producing valid data.
+  auto [fail_promise, fail_gate] = MakePromise<>();
+  ExecuteOptions fail_opts;
+  fail_opts.wait_events = {fail_gate};
+  std::optional<std::vector<Future<>>> fail_f;
+  fail_f.emplace();
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> fail_out,
+      executable->Execute({{input.get()}}, fail_opts, fail_f));
+  fail_promise.Set(absl::FailedPreconditionError("wait boom"));
+  EXPECT_THAT((*fail_f)[0].Await(),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("wait boom")));
+  EXPECT_THAT(fail_out[0][0]->ToLiteral().Await(),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("wait boom")));
+
+  // Already-ready mixed {ok, failed} wait_events propagate failure cleanly.
+  ExecuteOptions pre_fail_opts;
+  pre_fail_opts.wait_events = {
+      Future<>(absl::OkStatus()),
+      Future<>(absl::FailedPreconditionError("pre failed"))};
+  std::optional<std::vector<Future<>>> pre_fail_f;
+  pre_fail_f.emplace();
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> pre_fail_out,
+      executable->Execute({{input.get()}}, pre_fail_opts, pre_fail_f));
+  EXPECT_THAT((*pre_fail_f)[0].Await(),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("pre failed")));
+  EXPECT_THAT(pre_fail_out[0][0]->ToLiteral().Await(),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("pre failed")));
+}
+
+TEST(PjRtCApiClientTest, MultiDeviceExecuteHonorsWaitEventsAndStreamId) {
+  SetUpCpuPjRtApi();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtClient> client,
+      GetCApiClient("cpu", {{"cpu_device_count", int64_t{2}}}));
+  ASSERT_GE(client->addressable_device_count(), 2);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnUnverifiedModule(R"(
+HloModule AddOne
+ENTRY AddOne() -> f32[4] {
+  %p = f32[4] parameter(0)
+  %one = f32[] constant(1.0)
+  %bcast = f32[4] broadcast(%one), dimensions={}
+  ROOT %add = f32[4] add(%p, %bcast)
+})"));
+  XlaComputation computation(hlo_module->ToProto());
+  CompileOptions compile_options;
+  compile_options.executable_build_options.set_num_replicas(2);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                       client->CompileAndLoad(computation, compile_options));
+
+  std::vector<float> data0 = {1.0f, 2.0f, 3.0f, 4.0f};
+  std::vector<float> data1 = {10.0f, 20.0f, 30.0f, 40.0f};
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * mem0,
+      client->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * mem1,
+      client->addressable_devices()[1]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> in0,
+      client->BufferFromHostBuffer(
+          data0.data(), F32, {4}, /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, mem0,
+          /*device_layout=*/nullptr, /*execution_stream_id=*/5));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> in1,
+      client->BufferFromHostBuffer(
+          data1.data(), F32, {4}, /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, mem1,
+          /*device_layout=*/nullptr, /*execution_stream_id=*/5));
+
+  auto [gate_promise, gate_future] = MakePromise<>();
+  ExecuteOptions opts;
+  opts.execution_stream_id = 5;
+  opts.wait_events = {gate_future};
+  std::optional<std::vector<Future<>>> returned_futures;
+  returned_futures.emplace();
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> outputs,
+      executable->Execute({{in0.get()}, {in1.get()}}, opts, returned_futures));
+  ASSERT_EQ(returned_futures->size(), 2);
+  EXPECT_FALSE((*returned_futures)[0].IsReady());
+  EXPECT_FALSE((*returned_futures)[1].IsReady());
+
+  gate_promise.Set();
+  ASSERT_OK((*returned_futures)[0].Await());
+  ASSERT_OK((*returned_futures)[1].Await());
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> lit0,
+                       outputs[0][0]->ToLiteral().Await());
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> lit1,
+                       outputs[1][0]->ToLiteral().Await());
+  EXPECT_EQ(*lit0, LiteralUtil::CreateR1<float>({2.0f, 3.0f, 4.0f, 5.0f}));
+  EXPECT_EQ(*lit1, LiteralUtil::CreateR1<float>({11.0f, 21.0f, 31.0f, 41.0f}));
 }
 
 }  // namespace

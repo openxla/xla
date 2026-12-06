@@ -26,10 +26,13 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "xla/future.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -340,6 +343,57 @@ TEST(InterpreterClientTest, DeserializeRejectsModuleThatFailsVerification) {
   ASSERT_FALSE(executable.ok());
   EXPECT_THAT(executable.status().message(),
               ::testing::HasSubstr("Expected inferred_dimension of reshape"));
+}
+
+TEST(InterpreterClientTest, ExecuteRejectsEngineTargetAndHonorsWaitEvents) {
+  InterpreterClient client;
+  const Shape shape = ShapeUtil::MakeShape(S32, {2});
+  XlaBuilder builder("test_wait_and_engine");
+  Add(Parameter(&builder, 0, shape, "p0"),
+      ConstantR1(&builder, absl::Span<const int32_t>{1, 1}));
+  ASSERT_OK_AND_ASSIGN(XlaComputation computation, builder.Build());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                       client.CompileAndLoad(computation, CompileOptions()));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> argument,
+      client.BufferFromHostLiteral(
+          LiteralUtil::CreateR1(absl::Span<const int32_t>{3, 4}),
+          client.memory_spaces().front()));
+
+  ExecuteOptions bad_engine;
+  bad_engine.engine_target = ExecuteOptions::EngineTarget::kSparseCore;
+  EXPECT_THAT(executable->Execute({{argument.get()}}, bad_engine),
+              ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  ExecuteOptions bad_wait;
+  bad_wait.wait_events = {Future<>()};
+  EXPECT_THAT(executable->Execute({{argument.get()}}, bad_wait),
+              ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Mixed {pending, invalid} wait_events must reject immediately without
+  // blocking on the pending future.
+  auto [never_set_promise, pending_future] = MakePromise<>();
+  ExecuteOptions mixed_invalid_wait;
+  mixed_invalid_wait.wait_events = {pending_future, Future<>()};
+  EXPECT_THAT(executable->Execute({{argument.get()}}, mixed_invalid_wait),
+              ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  never_set_promise.Set();
+
+  ExecuteOptions failed_wait;
+  failed_wait.wait_events = {Future<>(absl::AbortedError("wait failed"))};
+  EXPECT_THAT(executable->Execute({{argument.get()}}, failed_wait),
+              ::absl_testing::StatusIs(absl::StatusCode::kAborted,
+                                       ::testing::HasSubstr("wait failed")));
+
+  ExecuteOptions ok_wait;
+  ok_wait.wait_events = {Future<>(absl::OkStatus())};
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> results,
+      executable->Execute({{argument.get()}}, ok_wait));
+  Literal result_literal(shape);
+  ASSERT_OK(results.front().front()->ToLiteralSync(&result_literal));
+  EXPECT_TRUE(LiteralTestUtil::Equal(
+      result_literal, LiteralUtil::CreateR1(absl::Span<const int32_t>{4, 5})));
 }
 
 }  // namespace

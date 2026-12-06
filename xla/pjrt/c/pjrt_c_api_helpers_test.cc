@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_wrapper_impl.h"
 #include "xla/pjrt/distributed/in_memory_key_value_store.h"
 #include "xla/pjrt/pjrt_common.h"
+#include "xla/pjrt/pjrt_executable.h"
 #include "xla/tsl/distributed_runtime/call_options.h"
 #include "xla/tsl/framework/allocator.h"
 #include "xla/tsl/lib/core/status_test_util.h"
@@ -47,6 +48,7 @@ namespace pjrt {
 namespace {
 
 using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
 using ::testing::HasSubstr;
 
 TEST(PjRtCApiHelperTest, ConvertValidPjRtValueType) {
@@ -311,6 +313,31 @@ TEST(PjRtCApiHelperTest, ConvertFromUnsetDeviceMemoryStats) {
   EXPECT_EQ(stats.largest_free_block_bytes, -1);
   EXPECT_EQ(stats.pool_bytes, std::nullopt);
   EXPECT_EQ(stats.peak_pool_bytes, std::nullopt);
+}
+
+TEST(PjRtCApiHelperTest, ConvertEngineTarget) {
+  EXPECT_THAT(
+      ConvertToPjRtEngineTarget(xla::ExecuteOptions::EngineTarget::kDefault),
+      IsOkAndHolds(PJRT_EngineTarget_kDefault));
+  EXPECT_THAT(
+      ConvertToPjRtEngineTarget(xla::ExecuteOptions::EngineTarget::kTensorCore),
+      IsOkAndHolds(PJRT_EngineTarget_kTensorCore));
+  EXPECT_THAT(
+      ConvertToPjRtEngineTarget(xla::ExecuteOptions::EngineTarget::kSparseCore),
+      IsOkAndHolds(PJRT_EngineTarget_kSparseCore));
+
+  EXPECT_THAT(ConvertFromPjRtEngineTarget(PJRT_EngineTarget_kDefault),
+              IsOkAndHolds(xla::ExecuteOptions::EngineTarget::kDefault));
+  EXPECT_THAT(ConvertFromPjRtEngineTarget(PJRT_EngineTarget_kTensorCore),
+              IsOkAndHolds(xla::ExecuteOptions::EngineTarget::kTensorCore));
+  EXPECT_THAT(ConvertFromPjRtEngineTarget(PJRT_EngineTarget_kSparseCore),
+              IsOkAndHolds(xla::ExecuteOptions::EngineTarget::kSparseCore));
+
+  EXPECT_THAT(ConvertToPjRtEngineTarget(
+                  static_cast<xla::ExecuteOptions::EngineTarget>(99)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(ConvertFromPjRtEngineTarget(static_cast<PJRT_EngineTarget>(3)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

@@ -279,6 +279,7 @@ class TfPjRtClient : public PjRtClient {
         wrapped_->LoadSerializedExecutable(serialized, options, load_options));
   }
 
+  using PjRtClient::CreateUninitializedBuffer;
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> CreateUninitializedBuffer(
       const Shape& shape, PjRtMemorySpace* memory_space) override {
     return Unimplemented(
@@ -290,6 +291,7 @@ class TfPjRtClient : public PjRtClient {
     return Unimplemented(
         "AsyncHostToDeviceTransferManager not supported for Tf.");
   }
+  using PjRtClient::BufferFromHostBuffer;
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> BufferFromHostBuffer(
       const void* data, PrimitiveType type, absl::Span<int64_t const> dims,
       std::optional<absl::Span<int64_t const>> byte_strides,
@@ -299,6 +301,18 @@ class TfPjRtClient : public PjRtClient {
     return WrapBuffer(wrapped_->BufferFromHostBuffer(
         data, type, dims, byte_strides, host_buffer_semantics,
         std::move(on_done_with_host_buffer), memory_space, device_layout));
+  }
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> BufferFromHostBuffer(
+      const void* data, PrimitiveType type, absl::Span<int64_t const> dims,
+      std::optional<absl::Span<int64_t const>> byte_strides,
+      HostBufferSemantics host_buffer_semantics,
+      absl::AnyInvocable<void() &&> on_done_with_host_buffer,
+      PjRtMemorySpace* memory_space, const Layout* device_layout,
+      int64_t execution_stream_id) override {
+    return WrapBuffer(wrapped_->BufferFromHostBuffer(
+        data, type, dims, byte_strides, host_buffer_semantics,
+        std::move(on_done_with_host_buffer), memory_space, device_layout,
+        execution_stream_id));
   }
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> BufferFromHostLiteral(
       const LiteralSlice& literal, PjRtMemorySpace* memory_space,

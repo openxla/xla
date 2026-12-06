@@ -37,6 +37,7 @@ limitations under the License.
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/ffi/execution_context.h"
+#include "xla/future.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/layout.h"
 #include "xla/literal.h"
@@ -358,6 +359,19 @@ struct ExecuteOptions {
   // only after all the sub-buffers are deleted.
   bool use_output_arena = false;
 
+  // Explicit events that must complete before this execution starts. If any
+  // event completes with an error, the execution fails without running.
+  std::vector<Future<>> wait_events;
+
+  // Target execution engine for this launch. Backends that do not support a
+  // requested non-default target reject the launch at issue time.
+  enum class EngineTarget {
+    kDefault = 0,
+    kTensorCore = 1,
+    kSparseCore = 2,
+  };
+  EngineTarget engine_target = EngineTarget::kDefault;
+
   absl::StatusOr<ExecuteOptionsProto> ToProto() const;
   static absl::StatusOr<ExecuteOptions> FromProto(
       const ExecuteOptionsProto& proto);
@@ -374,6 +388,22 @@ struct ExecuteOptions {
         case ExecutionMode::kAsynchronous:
           return "asynchronous";
       }
+    }());
+  }
+
+  // Pretty-printing for EngineTarget enum.
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink, const EngineTarget& target) {
+    absl::Format(&sink, "%s", [&] {
+      switch (target) {
+        case EngineTarget::kDefault:
+          return "default";
+        case EngineTarget::kTensorCore:
+          return "tensorcore";
+        case EngineTarget::kSparseCore:
+          return "sparsecore";
+      }
+      return "unknown";
     }());
   }
 };
