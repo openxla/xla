@@ -78,6 +78,16 @@ namespace xla::gpu {
 //===----------------------------------------------------------------------===//
 
 namespace {
+// Options for the threads that create and split NCCL communicators. NCCL's
+// topology search (`ncclTopoSearchRecGpu`) recurses once per GPU, and for
+// large cliques (for example 64 GPUs over multi-node NVLink) it
+// overflows the default thread stack.
+tsl::ThreadOptions NcclCommInitThreadOptions() {
+  tsl::ThreadOptions options;
+  options.stack_size = 64 * 1024 * 1024;
+  return options;
+}
+
 // NcclIdStore generates clique unique ids for GPU cliques using NCCL APIs. NCCL
 // unique id is a mechanism that used by NCCL to find all processes
 // participating in the collective clique.
@@ -451,8 +461,8 @@ NcclCollectives::CreateCommunicatorsWithCancel(
     return comm;
   };
 
-  tsl::thread::ThreadPool pool(tsl::Env::Default(), "CreateNcclComms",
-                               ranks.size());
+  tsl::thread::ThreadPool pool(tsl::Env::Default(), NcclCommInitThreadOptions(),
+                               "CreateNcclComms", ranks.size());
 
   // Create all communicators. Each communicator is created on its own thread.
   std::vector<Future<std::unique_ptr<Communicator>>> futures(ranks.size());
@@ -551,8 +561,8 @@ NcclCollectives::SplitCommunicatorsWithCancel(
     return split_comm;
   };
 
-  tsl::thread::ThreadPool pool(tsl::Env::Default(), "SplitNcclComms",
-                               comms.size());
+  tsl::thread::ThreadPool pool(tsl::Env::Default(), NcclCommInitThreadOptions(),
+                               "SplitNcclComms", comms.size());
 
   // Create all communicators. Each communicator is created on its own thread.
   std::vector<Future<std::unique_ptr<Communicator>>> futures(comms.size());
