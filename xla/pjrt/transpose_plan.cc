@@ -3079,11 +3079,18 @@ absl::Status Planner::Initialize() {
     num_chunks_requested = 1;
   }
 
+  // Identify contiguous loops for chunk scheduling before setting `Loop::inc`:
+  // loops with smallest strides in the contiguous buffer form the contiguous
+  // region, while `contiguity == 0` loops span at least one target chunk per
+  // iteration and must not be cache-line-blocked on the opposite buffer's
+  // stride-1 axis (which would prevent splitting small outer contiguous dims).
+  IdentifyContiguousLoops();
+
   // Set chunk-partitioning alignment (`Loop::inc`) on the stride-1 axes: keep
   // sub-byte chunks byte-aligned, ef57 chunks float-pair-aligned, and 2D
-  // transpose chunks aligned to 64-byte cache lines
-  // (`kMaxOuterBlockSizeBytes`). Kernel selection itself is deferred to
-  // `OptimizePlan` below.
+  // transpose chunks aligned to 64-byte cache lines (`kMaxOuterBlockSizeBytes`)
+  // for loops inside the contiguous region. Kernel selection itself is
+  // deferred to `OptimizePlan` below.
   const int input_elements_per_byte =
       (transformation == Transformation::kUnpackSubbyte)
           ? (8 / bits_per_element)
@@ -3102,6 +3109,10 @@ absl::Status Planner::Initialize() {
     const int64_t cacheline_elems =
         std::max<int64_t>(1, kMaxOuterBlockSizeBytes / elem_size_in_bytes);
     auto align_axis = [&](Loop& l, int64_t align) {
+      if (chunk_contiguity != ChunkContiguity::kNone && l.contiguity == 0) {
+        l.inc = align;
+        return;
+      }
       const int64_t trip = MaxValidTripCount(l, loop_order, group_bounds);
       l.inc = RoundUpTo<int64_t>(std::min(trip, cacheline_elems), align);
     };
@@ -3114,11 +3125,6 @@ absl::Status Planner::Initialize() {
     }
   }
 
-  // Identify contiguous loops for chunk scheduling.
-  // Loops with smallest strides in the contiguous buffer form the contiguous
-  // region. Accumulate loops until their combined iteration count reaches
-  // the target chunk size.
-  IdentifyContiguousLoops();
   ChooseLoopOrder(loop_order, group_bounds, chunk_contiguity,
                   is_identity_permutation, elem_size_in_bytes,
                   input_elements_per_byte, output_elements_per_byte);
