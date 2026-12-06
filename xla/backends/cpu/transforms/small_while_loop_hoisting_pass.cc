@@ -111,9 +111,8 @@ bool InstructionIsUnavailable(
 
     case HloOpcode::kDot:
       return !IsSupportedDotElementType(instr->shape().element_type()) ||
-             GetDotImplementationStrategy(instr->GetModule()->config(), *instr,
-                                          target_machine_features,
-                                          /*allow_runtime_calls=*/true) ==
+             GetDotImplementationStrategy(instr->GetModule()->config(),
+                                          *instr) ==
                  DotImplementationStrategy::kEigen;
 
     // Convolutions that cannot use Eigen are wrapped into loop fusions.
@@ -128,18 +127,15 @@ bool InstructionIsUnavailable(
 // Returns whether `computation`, or a fusion computation nested in it, has a
 // dot that would call Eigen outside a fusion. Fusion emitters lower such dots
 // inline, but inside a hoisted loop they would run on one thread.
-bool HasEigenDot(const HloComputation& computation,
-                 const TargetMachineFeatures& target_machine_features) {
+bool HasEigenDot(const HloComputation& computation) {
   for (const HloInstruction* instr : computation.instructions()) {
     if (instr->opcode() == HloOpcode::kDot &&
-        GetDotImplementationStrategy(instr->GetModule()->config(), *instr,
-                                     target_machine_features,
-                                     /*allow_runtime_calls=*/true) ==
+        GetDotImplementationStrategy(instr->GetModule()->config(), *instr) ==
             DotImplementationStrategy::kEigen) {
       return true;
     }
     for (const HloComputation* called : instr->called_computations()) {
-      if (HasEigenDot(*called, target_machine_features)) {
+      if (HasEigenDot(*called)) {
         return true;
       }
     }
@@ -165,7 +161,7 @@ bool ContainsUnavailableInstruction(
   for (const HloComputation* called_comp : instr->called_computations()) {
     if (called_comp->IsFusionComputation()) {
       if (instr->fusion_kind() != HloInstruction::FusionKind::kOutput &&
-          HasEigenDot(*called_comp, target_machine_features)) {
+          HasEigenDot(*called_comp)) {
         return has_unavailable_instr.insert({instr, true}).first->second;
       }
       continue;

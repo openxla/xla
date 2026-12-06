@@ -431,9 +431,7 @@ TEST_F(SmallWhileLoopHoistingPassTest, LargeDimGemmNotClassifiedAsSmallTiled) {
 
     const HloInstruction* dot = FindInstruction(m.get(), HloOpcode::kDot);
     ASSERT_NE(dot, nullptr);
-    EXPECT_EQ(cpu::GetDotImplementationStrategy(m->config(), *dot,
-                                                target_machine_features_,
-                                                /*allow_runtime_calls=*/true),
+    EXPECT_EQ(cpu::GetDotImplementationStrategy(m->config(), *dot),
               tc.expected_strategy);
 
     ASSERT_OK_AND_ASSIGN(
@@ -486,9 +484,7 @@ TEST_F(SmallWhileLoopHoistingPassTest, NoFusedEigenSizedDotHoisting) {
 
   const HloInstruction* dot = FindInstruction(m.get(), HloOpcode::kDot);
   ASSERT_NE(dot, nullptr);
-  EXPECT_EQ(cpu::GetDotImplementationStrategy(m->config(), *dot,
-                                              target_machine_features_,
-                                              /*allow_runtime_calls=*/true),
+  EXPECT_EQ(cpu::GetDotImplementationStrategy(m->config(), *dot),
             cpu::DotImplementationStrategy::kEigen);
 
   ASSERT_OK_AND_ASSIGN(

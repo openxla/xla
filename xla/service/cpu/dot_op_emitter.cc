@@ -21,8 +21,8 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
-#include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -35,10 +35,69 @@ limitations under the License.
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
-namespace xla {
-namespace cpu {
+namespace xla::cpu {
 
 namespace {
+
+// Represents a dot operation. We use this in lieu of an `HloInstruction`
+// because we want to be able to create this for the "inner" dot operation in a
+// batch dot, for which there is no separate HLO instruction.
+struct DotInfo {
+  Shape lhs_shape;
+  Shape rhs_shape;
+  Shape result_shape;
+  DotDimensionNumbers dim_nums;
+
+  DotInfo() = default;
+
+  explicit DotInfo(const HloInstruction& instr) {
+    CHECK_EQ(instr.opcode(), HloOpcode::kDot);
+    lhs_shape = instr.operand(0)->shape();
+    rhs_shape = instr.operand(1)->shape();
+    result_shape = instr.shape();
+    dim_nums = instr.dot_dimension_numbers();
+  }
+};
+
+bool IsBatchDot(const HloInstruction& instr) {
+  if (auto* dot_instr = DynCast<HloDotInstruction>(&instr)) {
+    return dot_instr->dot_dimension_numbers().lhs_batch_dimensions_size() > 0;
+  }
+  return false;
+}
+
+bool IsBatchDot(const DotInfo& dot_info) {
+  return dot_info.dim_nums.lhs_batch_dimensions_size() > 0;
+}
+
+DotInfo InnerDotInfo(const DotInfo& batch_dot) {
+  DCHECK(IsBatchDot(batch_dot)) << "DotInfo must be a batch dot";
+
+  DotInfo inner_dot;
+
+  inner_dot.lhs_shape = ShapeUtil::DeleteDimensions(
+      batch_dot.dim_nums.lhs_batch_dimensions(), batch_dot.lhs_shape);
+  inner_dot.rhs_shape = ShapeUtil::DeleteDimensions(
+      batch_dot.dim_nums.rhs_batch_dimensions(), batch_dot.rhs_shape);
+  inner_dot.result_shape = ShapeUtil::DeleteDimensions(
+      batch_dot.dim_nums.lhs_batch_dimensions(), batch_dot.result_shape);
+
+  inner_dot.dim_nums = batch_dot.dim_nums;
+  inner_dot.dim_nums.clear_lhs_batch_dimensions();
+  inner_dot.dim_nums.clear_rhs_batch_dimensions();
+
+  DCHECK_EQ(batch_dot.dim_nums.lhs_contracting_dimensions_size(), 1);
+  DCHECK_EQ(batch_dot.dim_nums.rhs_contracting_dimensions_size(), 1);
+
+  int64_t num_batch_dims = batch_dot.dim_nums.lhs_batch_dimensions_size();
+  inner_dot.dim_nums.set_lhs_contracting_dimensions(
+      0, inner_dot.dim_nums.lhs_contracting_dimensions(0) - num_batch_dims);
+  inner_dot.dim_nums.set_rhs_contracting_dimensions(
+      0, inner_dot.dim_nums.rhs_contracting_dimensions(0) - num_batch_dims);
+
+  return inner_dot;
+}
+
 // Returns true if we should call into multi-threaded Eigen routines.
 bool ShouldUseMultiThreadedEigen(const HloModuleConfig& config) {
   return config.debug_options().xla_cpu_multi_thread_eigen();
@@ -68,8 +127,7 @@ bool IsSimpleLayout(const Layout& layout) { return layout.tiles().empty(); }
 // In a gemm operation where output = lhs * rhs, check whether the given shapes
 // are valid for the operation.
 bool AreGemmShapes(const Shape& lhs_shape, const Shape& rhs_shape,
-                   const Shape& output_shape,
-                   const TargetMachineFeatures& target_machine_features) {
+                   const Shape& output_shape) {
   CHECK(!lhs_shape.has_layout() || IsSimpleLayout(lhs_shape.layout()))
       << lhs_shape.ToString();
   CHECK(!rhs_shape.has_layout() || IsSimpleLayout(rhs_shape.layout()))
@@ -91,21 +149,19 @@ bool AreGemmShapes(const Shape& lhs_shape, const Shape& rhs_shape,
   }
 }
 
-bool IsAlignedGemm(const DotInfo& dot_info,
-                   const TargetMachineFeatures& target_machine_features) {
+bool IsAlignedGemm(const DotInfo& dot_info) {
   if (ShapeUtil::IsZeroElementArray(dot_info.lhs_shape) ||
       ShapeUtil::IsZeroElementArray(dot_info.rhs_shape)) {
     return false;
   }
 
   return AreGemmShapes(dot_info.lhs_shape, dot_info.rhs_shape,
-                       dot_info.result_shape, target_machine_features);
+                       dot_info.result_shape);
 }
 
-bool CanEmitTiledLlvmIrGemm(
-    const HloModuleConfig& config, const DotInfo& dot_info,
-    const TargetMachineFeatures& target_machine_features) {
-  CHECK(IsAlignedGemm(dot_info, target_machine_features));
+bool CanEmitTiledLlvmIrGemm(const HloModuleConfig& config,
+                            const DotInfo& dot_info) {
+  CHECK(IsAlignedGemm(dot_info));
 
   int64_t m = dot_info.result_shape.dimensions(0);
   int64_t k = dot_info.lhs_shape.dimensions(
@@ -149,15 +205,13 @@ bool CanEmitTiledLlvmIrGemm(
 
 // Returns dot implementation strategy for non-batch dot operations.
 DotImplementationStrategy GetNonBatchDotImplementationStrategy(
-    const HloModuleConfig& config, const DotInfo& dot_info,
-    const TargetMachineFeatures& target_machine_features,
-    bool allow_runtime_calls) {
+    const HloModuleConfig& config, const DotInfo& dot_info) {
   PrimitiveType element_type = dot_info.result_shape.element_type();
 
-  // Whether both operands have the same element type as the result. The tiled
-  // GEMV/GEMM emitters require uniform element types; mixed-precision dots
-  // (e.g. s8 x s8 -> s32, where the result type is wider than the operand types
-  // due to preferred_element_type) must instead go to kEigen or kNaiveLlvmIr.
+  // Whether both operands have the same element type as the result. Mixed-
+  // precision dots (e.g. s8 x s8 -> s32, where the result type is wider than
+  // the operand types due to preferred_element_type) bypass the uniform-type
+  // GEMV and tiled GEMM paths and go to kEigen or kNaiveLlvmIr.
   bool operands_match_result_type =
       dot_info.lhs_shape.element_type() == element_type &&
       dot_info.rhs_shape.element_type() == element_type;
@@ -168,12 +222,11 @@ DotImplementationStrategy GetNonBatchDotImplementationStrategy(
          dot_info.dim_nums.rhs_batch_dimensions_size() == 0)
       << "Dot operations must be non-batch";
 
-  // Matrix-Vector products of floating point or integral type, or a
-  // transpose-dot fusion of the same can be lowered to a tiled implementation.
-  // When YNNPACK dot fusion is enabled, large M=1 GEMV operations with
-  // YNNPACK-supported element types fall through to kEigen so that YNNPACK can
-  // handle them; otherwise keep kTiledLlvmIrGemv because the Eigen path does
-  // not parallelize for M=1.
+  // Matrix-Vector products of floating point or integral type are emitted via
+  // the fusion emitter (`kNaiveLlvmIr`). When YNNPACK dot fusion is enabled,
+  // large M=1 GEMV operations with YNNPACK-supported element types fall through
+  // to kEigen so that YNNPACK can handle them; otherwise keep kNaiveLlvmIr
+  // because the Eigen path does not parallelize for M=1.
   bool is_gemv = dot_info.result_shape.dimensions().size() <= 1 ||
                  (dot_info.result_shape.dimensions().size() == 2 &&
                   (dot_info.result_shape.dimensions(0) == 1 ||
@@ -189,12 +242,10 @@ DotImplementationStrategy GetNonBatchDotImplementationStrategy(
     bool ynn_supported_type =
         element_type == F32 || element_type == F64 || element_type == BF16;
     if (!IsYnnDotEnabled(config) || !ynn_supported_type ||
-        !allow_runtime_calls ||
         dot_info.result_shape.dimensions().size() <= 1 ||
-        !IsAlignedGemm(dot_info, target_machine_features) ||
-        CanEmitTiledLlvmIrGemm(config, dot_info, target_machine_features) ||
+        !IsAlignedGemm(dot_info) || CanEmitTiledLlvmIrGemm(config, dot_info) ||
         dot_info.dim_nums.lhs_contracting_dimensions_size() != 1) {
-      return DotImplementationStrategy::kTiledLlvmIrGemv;
+      return DotImplementationStrategy::kNaiveLlvmIr;
     }
     int64_t m = dot_info.result_shape.dimensions(0);
     int64_t k = dot_info.lhs_shape.dimensions(
@@ -202,11 +253,11 @@ DotImplementationStrategy GetNonBatchDotImplementationStrategy(
     int64_t n = dot_info.result_shape.dimensions(1);
     if (m != 1 || n <= 3 || k <= 128 || k < n ||
         (m * k * n <= (int64_t{1} << 19))) {
-      return DotImplementationStrategy::kTiledLlvmIrGemv;
+      return DotImplementationStrategy::kNaiveLlvmIr;
     }
   }
 
-  // MatMul smaller than 3x3 should use naive nested loop.
+  // MatMul smaller than 3x3 should use the fusion emitter.
   if ((dot_info.lhs_shape.dimensions().size() <= 1 ||
        (dot_info.lhs_shape.dimensions().size() == 2 &&
         (dot_info.lhs_shape.dimensions(0) <= 3 ||
@@ -220,15 +271,14 @@ DotImplementationStrategy GetNonBatchDotImplementationStrategy(
     return DotImplementationStrategy::kNaiveLlvmIr;
   }
 
-  if (IsAlignedGemm(dot_info, target_machine_features)) {
-    // The tiled GEMM emitter requires uniform element types; mixed-precision
-    // dots fall through to kEigen (or kNaiveLlvmIr below).
+  if (IsAlignedGemm(dot_info)) {
+    // Small uniform-precision canonical GEMMs use kTiledLlvmIrGemm; all other
+    // aligned GEMMs (including mixed-precision dots) fall through to kEigen.
     if (operands_match_result_type &&
-        CanEmitTiledLlvmIrGemm(config, dot_info, target_machine_features)) {
+        CanEmitTiledLlvmIrGemm(config, dot_info)) {
       return DotImplementationStrategy::kTiledLlvmIrGemm;
-    } else if (allow_runtime_calls) {
-      return DotImplementationStrategy::kEigen;
     }
+    return DotImplementationStrategy::kEigen;
   }
 
   return DotImplementationStrategy::kNaiveLlvmIr;
@@ -284,76 +334,27 @@ std::optional<int64_t> ProfitableToMakeDotOperandColumnMajor(
   return {};
 }
 
-bool IsBatchDot(const HloInstruction& instr) {
-  if (auto* dot_instr = DynCast<HloDotInstruction>(&instr)) {
-    return dot_instr->dot_dimension_numbers().lhs_batch_dimensions_size() > 0;
-  }
-  return false;
-}
-
-bool IsBatchDot(const DotInfo& dot_info) {
-  return dot_info.dim_nums.lhs_batch_dimensions_size() > 0;
-}
-
-DotInfo InnerDotInfo(const DotInfo& batch_dot) {
-  DCHECK(IsBatchDot(batch_dot)) << "DotInfo must be a batch dot";
-
-  DotInfo inner_dot;
-
-  inner_dot.lhs_shape = ShapeUtil::DeleteDimensions(
-      batch_dot.dim_nums.lhs_batch_dimensions(), batch_dot.lhs_shape);
-  inner_dot.rhs_shape = ShapeUtil::DeleteDimensions(
-      batch_dot.dim_nums.rhs_batch_dimensions(), batch_dot.rhs_shape);
-  inner_dot.result_shape = ShapeUtil::DeleteDimensions(
-      batch_dot.dim_nums.lhs_batch_dimensions(), batch_dot.result_shape);
-
-  inner_dot.dim_nums = batch_dot.dim_nums;
-  inner_dot.dim_nums.clear_lhs_batch_dimensions();
-  inner_dot.dim_nums.clear_rhs_batch_dimensions();
-
-  DCHECK_EQ(batch_dot.dim_nums.lhs_contracting_dimensions_size(), 1);
-  DCHECK_EQ(batch_dot.dim_nums.rhs_contracting_dimensions_size(), 1);
-
-  int64_t num_batch_dims = batch_dot.dim_nums.lhs_batch_dimensions_size();
-  inner_dot.dim_nums.set_lhs_contracting_dimensions(
-      0, inner_dot.dim_nums.lhs_contracting_dimensions(0) - num_batch_dims);
-  inner_dot.dim_nums.set_rhs_contracting_dimensions(
-      0, inner_dot.dim_nums.rhs_contracting_dimensions(0) - num_batch_dims);
-
-  return inner_dot;
-}
-
 DotImplementationStrategy GetDotImplementationStrategy(
-    const HloModuleConfig& config, const HloInstruction& instr,
-    const TargetMachineFeatures& target_machine_features,
-    bool allow_runtime_calls) {
+    const HloModuleConfig& config, const HloInstruction& instr) {
   DotInfo dot_info(instr);
   return GetNonBatchDotImplementationStrategy(
-      config, IsBatchDot(dot_info) ? InnerDotInfo(dot_info) : dot_info,
-      target_machine_features, allow_runtime_calls);
+      config, IsBatchDot(dot_info) ? InnerDotInfo(dot_info) : dot_info);
 }
 
-bool DotImplementationCanHandleTranspose(
-    const HloInstruction& dot_instr,
-    const TargetMachineFeatures& target_machine_features,
-    bool allow_runtime_calls) {
+bool DotImplementationCanHandleTranspose(const HloInstruction& dot_instr) {
   DotInfo dot_info(dot_instr);
 
   DotImplementationStrategy impl_strategy =
       GetNonBatchDotImplementationStrategy(
           dot_instr.GetModule()->config(),
-          IsBatchDot(dot_info) ? InnerDotInfo(dot_info) : dot_info,
-          target_machine_features, allow_runtime_calls);
+          IsBatchDot(dot_info) ? InnerDotInfo(dot_info) : dot_info);
 
   return impl_strategy == DotImplementationStrategy::kNaiveLlvmIr ||
-         impl_strategy == DotImplementationStrategy::kTiledLlvmIrGemv ||
          impl_strategy == DotImplementationStrategy::kEigen;
 }
 
 bool DotOperandsAndResultMustHaveRowMajorLayout(
-    const HloInstruction& dot_instr,
-    const TargetMachineFeatures& target_machine_features,
-    bool allow_runtime_calls) {
+    const HloInstruction& dot_instr) {
   // Batched dots require the batch dimensions to be major. DotDecomposer always
   // moves batch dimensions to the front of the shape, so force a row-major
   // layout.
@@ -362,13 +363,11 @@ bool DotOperandsAndResultMustHaveRowMajorLayout(
   }
 
   DotImplementationStrategy impl_strategy =
-      GetNonBatchDotImplementationStrategy(
-          dot_instr.GetModule()->config(), DotInfo(dot_instr),
-          target_machine_features, allow_runtime_calls);
+      GetNonBatchDotImplementationStrategy(dot_instr.GetModule()->config(),
+                                           DotInfo(dot_instr));
 
   return impl_strategy == DotImplementationStrategy::kTiledLlvmIrGemm ||
          impl_strategy == DotImplementationStrategy::kEigen;
 }
 
-}  // namespace cpu
-}  // namespace xla
+}  // namespace xla::cpu
