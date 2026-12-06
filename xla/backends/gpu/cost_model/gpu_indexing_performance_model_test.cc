@@ -620,6 +620,52 @@ ENTRY entry_computation {
   // EXPECT_EQ(tiled_runtime_data.block_level_parameters.num_warps, 32);
 }
 
+TEST_F(GpuIndexingPerformanceModelTest, EstimateBestTiling_VariadicReduceRoot) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+argmax {
+  acc_v = f32[] parameter(0)
+  acc_i = s32[] parameter(1)
+  v = f32[] parameter(2)
+  i = s32[] parameter(3)
+  ge = pred[] compare(acc_v, v), direction=GE
+  best_v = f32[] select(ge, acc_v, v)
+  eq = pred[] compare(acc_v, v), direction=EQ
+  min_i = s32[] minimum(acc_i, i)
+  ge_i = s32[] select(ge, acc_i, i)
+  best_i = s32[] select(eq, min_i, ge_i)
+  ROOT result = (f32[], s32[]) tuple(best_v, best_i)
+}
+
+fused_computation {
+  p = f32[64,2048] parameter(0)
+  idx = s32[64,2048] iota(), iota_dimension=1
+  lowest = f32[] constant(-inf)
+  zero = s32[] constant(0)
+  ROOT reduce = (f32[64], s32[64]) reduce(p, idx, lowest, zero), dimensions={1}, to_apply=argmax
+}
+
+ENTRY entry_computation {
+  p = f32[64,2048] parameter(0)
+  ROOT fusion = (f32[64], s32[64]) fusion(p), kind=kInput, calls=fused_computation
+}
+)"));
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+
+  ASSERT_OK_AND_ASSIGN(
+      TiledRunTimeDataOrError tiling_result,
+      indexing_cost_model_.TryFindBestTilingForFusionAsync(*fusion_adaptor)
+          .Await());
+
+  ASSERT_TRUE(std::holds_alternative<TiledRunTimeData>(tiling_result));
+  // The outputs of the variadic reduce share one tile.
+  EXPECT_EQ(std::get<TiledRunTimeData>(tiling_result)
+                .block_level_parameters.output_tile_sizes.size(),
+            1);
+}
+
 TEST_F(GpuIndexingPerformanceModelTest, EstimateBestTiling_MultioutputFusion) {
   // TODO: b/422689305 - Enable this test once multi-output fusions are
   // supported.
