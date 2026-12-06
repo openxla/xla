@@ -88,6 +88,7 @@ limitations under the License.
 #include "tsl/platform/platform.h"
 #include "xla/backends/gpu/codegen/emitters/ir/xla_gpu_ops.h"
 #include "xla/backends/gpu/codegen/emitters/nontemporal_hints.h"
+#include "xla/backends/gpu/codegen/emitters/transforms/lower_to_llvm.h"
 #include "xla/backends/gpu/codegen/emitters/transforms/nontemporal_hint_targets.h"
 #include "xla/backends/gpu/codegen/emitters/transforms/passes.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
@@ -110,7 +111,6 @@ limitations under the License.
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_api_builder.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
-#include "xla/codegen/emitters/transforms/lower_to_llvm_gpu.h"
 #include "xla/codegen/emitters/transforms/pass_pipelines.h"
 #include "xla/codegen/emitters/transforms/passes.h"
 #include "xla/codegen/ir_printing.h"
@@ -852,7 +852,8 @@ void AddLoweringPasses(mlir::OpPassManager& pm,
     pm.addPass(createPromoteShuffleToDPPPass());
   }
 
-  pm.addPass(emitters::createLowerToLLVMGPUPass(device));
+  pm.addPass(createLowerToLLVMPass(device.gpu_compute_capability(),
+                                   device.threads_per_warp()));
   pm.addPass(mlir::createReconcileUnrealizedCastsPass());
 }
 
