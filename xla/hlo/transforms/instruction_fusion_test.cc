@@ -1364,6 +1364,134 @@ TEST_F(InstructionFusionTest, ShouldFuseInPlaceOpPeelsBitcasts) {
   EXPECT_EQ(Count(*sh, HloOpcode::kCopy), 0) << sh->ToString();
 }
 
+TEST_F(InstructionFusionTest,
+       ShouldFuseInPlaceOpRelaxesDirectBitcastOfInPlaceOperand) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> allowed,
+                       ParseAndReturnVerifiedModule(R"hlo(
+  HloModule bitcast_of_in_place_operand, input_output_alias={{}: (0, {}, may-alias)}
+  fused_comp {
+    p0 = f32[4,8] parameter(0)
+    p1 = f32[4,8] parameter(1)
+    i = s32[] parameter(2)
+    c0 = s32[] constant(0)
+    neg = f32[4,8] negate(p1)
+    ROOT dus = f32[4,8] dynamic-update-slice(p0, neg, i, c0)
+  }
+  ENTRY main {
+    x = f32[4,8] parameter(0)
+    bc = f32[4,8] bitcast(x)
+    i = s32[] parameter(1)
+    ROOT f = f32[4,8] fusion(x, bc, i), kind=kLoop, calls=fused_comp
+  })hlo"));
+  HloComputation* allowed_e = allowed->entry_computation();
+  EXPECT_TRUE(InstructionFusion::ShouldFuseInPlaceOp(
+                  allowed_e->GetInstructionWithName("bc"),
+                  allowed_e->root_instruction(), &alias_info_, std::nullopt)
+                  .CanFuse());
+  ASSERT_OK(InstructionFusion(InstructionFusion::IsExpensive, &alias_info_,
+                              /*may_duplicate=*/false)
+                .Run(allowed.get()));
+  EXPECT_THAT(allowed->entry_computation()->root_instruction(),
+              op::Fusion(op::Parameter(), op::Parameter()));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> raw_dus,
+                       ParseAndReturnVerifiedModule(R"hlo(
+  HloModule raw_dus_of_bitcast
+  ENTRY main {
+    x = f32[4,8] parameter(0)
+    bc = f32[4,8] bitcast(x)
+    i = s32[] parameter(1)
+    c0 = s32[] constant(0)
+    ROOT d = f32[4,8] dynamic-update-slice(x, bc, i, c0)
+  })hlo"));
+  HloComputation* raw_dus_e = raw_dus->entry_computation();
+  EXPECT_TRUE(InstructionFusion::ShouldFuseInPlaceOp(
+                  raw_dus_e->GetInstructionWithName("bc"),
+                  raw_dus_e->root_instruction(), &alias_info_, std::nullopt)
+                  .CanFuse());
+  ASSERT_OK(InstructionFusion(InstructionFusion::IsExpensive, &alias_info_,
+                              /*may_duplicate=*/false)
+                .Run(raw_dus.get()));
+  EXPECT_THAT(raw_dus->entry_computation()->root_instruction(),
+              op::Fusion(op::Parameter(), op::Parameter()));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> conflict,
+                       ParseAndReturnVerifiedModule(R"hlo(
+  HloModule bitcast_with_nonelementwise_consumer
+  fused_comp {
+    p0 = f32[4,8] parameter(0)
+    p1 = f32[32] parameter(1)
+    i = s32[] parameter(2)
+    c0 = s32[] constant(0)
+    ds = f32[8] dynamic-slice(p1, i), dynamic_slice_sizes={8}
+    upd = f32[1,8] bitcast(f32[8] negate(ds))
+    ROOT dus = f32[4,8] dynamic-update-slice(p0, upd, i, c0)
+  }
+  ENTRY main {
+    x = f32[4,8] parameter(0)
+    bc = f32[32] bitcast(x)
+    i = s32[] parameter(1)
+    ROOT f = f32[4,8] fusion(x, bc, i), kind=kLoop, calls=fused_comp
+  })hlo"));
+  HloComputation* conflict_e = conflict->entry_computation();
+  EXPECT_THAT(InstructionFusion::ShouldFuseInPlaceOp(
+                  conflict_e->GetInstructionWithName("bc"),
+                  conflict_e->root_instruction(), &alias_info_, std::nullopt)
+                  .Explain(),
+              HasSubstr("Non-elementwise ops in consumer lead to inplace "
+                        "conflict after fusion."));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> extra_sib,
+                       ParseAndReturnVerifiedModule(R"hlo(
+  HloModule bitcast_with_other_aliased_sibling
+  fused_comp {
+    p0 = f32[4,8] parameter(0)
+    p1 = f32[4,8] parameter(1)
+    p2 = f32[4,8] parameter(2)
+    i = s32[] parameter(3)
+    c0 = s32[] constant(0)
+    sum = f32[4,8] add(p1, p2)
+    ROOT dus = f32[4,8] dynamic-update-slice(p0, sum, i, c0)
+  }
+  ENTRY main {
+    x = f32[4,8] parameter(0)
+    bc1 = f32[4,8] bitcast(x)
+    bc2 = f32[4,8] bitcast(x)
+    i = s32[] parameter(1)
+    ROOT f = f32[4,8] fusion(x, bc1, bc2, i), kind=kLoop, calls=fused_comp
+  })hlo"));
+  HloComputation* extra_sib_e = extra_sib->entry_computation();
+  EXPECT_THAT(InstructionFusion::ShouldFuseInPlaceOp(
+                  extra_sib_e->GetInstructionWithName("bc1"),
+                  extra_sib_e->root_instruction(), &alias_info_, std::nullopt)
+                  .Explain(),
+              HasSubstr("additional operand"));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> distinct_bc,
+                       ParseAndReturnVerifiedModule(R"hlo(
+  HloModule distinct_bitcasts_of_base
+  fused_comp {
+    p0 = f32[4,8] parameter(0)
+    p1 = f32[4,8] parameter(1)
+    i = s32[] parameter(2)
+    c0 = s32[] constant(0)
+    neg = f32[4,8] negate(p1)
+    ROOT dus = f32[4,8] dynamic-update-slice(p0, neg, i, c0)
+  }
+  ENTRY main {
+    x = f32[8,4] parameter(0)
+    bc1 = f32[4,8] bitcast(x)
+    bc2 = f32[4,8] bitcast(x)
+    i = s32[] parameter(1)
+    ROOT f = f32[4,8] fusion(bc1, bc2, i), kind=kLoop, calls=fused_comp
+  })hlo"));
+  HloComputation* distinct_bc_e = distinct_bc->entry_computation();
+  EXPECT_TRUE(InstructionFusion::ShouldFuseInPlaceOp(
+                  distinct_bc_e->GetInstructionWithName("bc2"),
+                  distinct_bc_e->root_instruction(), &alias_info_, std::nullopt)
+                  .IsForbidden());
+}
+
 }  // namespace
 
 class FusionDecisionTest : public HloHardwareIndependentTestBase {};
