@@ -168,12 +168,12 @@ void ExpectSizes(const absl::StatusOr<DevicelessGpuTopologySizes>& sizes,
   EXPECT_EQ(sizes->num_devices_per_host, num_devices_per_host);
 }
 
-TEST(DevicelessGpuTopologySizesTest, UnsetPutsAllDevicesOnOneHost) {
+TEST(DevicelessGpuTopologySizesTest, UnsetKeepsOneHostPerPartition) {
   ExpectSizes(GetDevicelessGpuTopologySizes(/*num_partitions=*/16,
                                             /*num_replicas=*/1,
                                             /*devices_per_host=*/std::nullopt),
-              /*num_hosts_per_partition=*/1, /*num_devices_per_host=*/16);
-  ExpectSizes(GetDevicelessGpuTopologySizes(2, 4, std::nullopt), 1, 8);
+              /*num_hosts_per_partition=*/1, /*num_devices_per_host=*/1);
+  ExpectSizes(GetDevicelessGpuTopologySizes(2, 4, std::nullopt), 1, 4);
 }
 
 TEST(DevicelessGpuTopologySizesTest, NonPositiveCountsAreTreatedAsOne) {

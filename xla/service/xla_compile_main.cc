@@ -139,7 +139,8 @@ int main(int argc, char* argv[]) {
                 "The number of GPUs on each host, for GPU compilation without "
                 "an attached device. Decides which collectives count as "
                 "local to a host. Must be positive if set; 0 (default) "
-                "assumes all partitions and replicas are on one host."),
+                "keeps the previous layout, where each partition is one host "
+                "holding its replicas."),
       tsl::Flag(
           "target_platform_version",
           &options.gpu_options.target_platform_version,

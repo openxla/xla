@@ -105,9 +105,10 @@ absl::StatusOr<DevicelessGpuTopologySizes> GetDevicelessGpuTopologySizes(
   num_partitions = std::max(num_partitions, 1);
   num_replicas = std::max(num_replicas, 1);
   if (!devices_per_host.has_value()) {
-    return DevicelessGpuTopologySizes{
-        /*num_hosts_per_partition=*/1,
-        /*num_devices_per_host=*/num_partitions * num_replicas};
+    // Keep the layout xla_compile has always used: one host per partition,
+    // holding that partition's replicas.
+    return DevicelessGpuTopologySizes{/*num_hosts_per_partition=*/1,
+                                      /*num_devices_per_host=*/num_replicas};
   }
   if (*devices_per_host <= 0) {
     return absl::InvalidArgumentError(absl::StrCat(
