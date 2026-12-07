@@ -169,6 +169,8 @@ using ::testing::Ge;
 using ::testing::Gt;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
+using ::testing::Le;
+using ::testing::Lt;
 using ::testing::Pair;
 using ::testing::SizeIs;
 using ::testing::Truly;
@@ -2659,6 +2661,62 @@ class FailingHostMemoryAllocator : public HostMemoryAllocator {
   }
 };
 
+class RecordingAllocator : public HostMemoryAllocator {
+ public:
+  using AllocationSet = absl::flat_hash_set<const void*>;
+
+  explicit RecordingAllocator(AllocationSet& allocations, Options options,
+                              std::atomic<int>* total_allocations = nullptr,
+                              absl::Mutex* sizes_mu = nullptr,
+                              std::vector<size_t>* allocation_sizes = nullptr)
+      : allocations_(allocations),
+        options_(std::move(options)),
+        total_allocations_(total_allocations),
+        sizes_mu_(sizes_mu),
+        allocation_sizes_(allocation_sizes) {}
+
+  OwnedPtr Allocate(size_t size, const AllocateOptions& options) override {
+    auto* const buffer = static_cast<uint8_t*>(tsl::port::AlignedMalloc(
+        size, static_cast<std::align_val_t>(options_.alignment)));
+    CHECK_NE(buffer, nullptr);
+    CHECK_OK(options_.map_fn(std::nullopt, buffer, size));
+    {
+      absl::MutexLock lock(allocations_mu_);
+      allocations_.insert(buffer);
+    }
+    if (total_allocations_ != nullptr) {
+      total_allocations_->fetch_add(1, std::memory_order_relaxed);
+    }
+    if (sizes_mu_ != nullptr && allocation_sizes_ != nullptr) {
+      absl::MutexLock lock(*sizes_mu_);
+      allocation_sizes_->push_back(size);
+    }
+
+    return xla::HostMemoryAllocator::OwnedPtr(
+        buffer, xla::HostMemoryAllocator::Deleter{
+                    /*deleter=*/
+                    [](void* ptr, void* arg) {
+                      auto* const allocator =
+                          static_cast<RecordingAllocator*>(arg);
+                      {
+                        absl::MutexLock lock(allocator->allocations_mu_);
+                        allocator->allocations_.erase(ptr);
+                      }
+                      CHECK_OK(allocator->options_.unmap_fn(std::nullopt, ptr));
+                      tsl::port::AlignedFree(ptr);
+                    },
+                    /*arg=*/this});
+  }
+
+ private:
+  absl::Mutex allocations_mu_;
+  AllocationSet& allocations_ ABSL_GUARDED_BY(allocations_mu_);
+  Options options_;
+  std::atomic<int>* total_allocations_;
+  absl::Mutex* sizes_mu_;
+  std::vector<size_t>* allocation_sizes_;
+};
+
 }  // namespace
 
 TEST(StreamExecutorGpuClientTest,
@@ -2684,6 +2742,415 @@ TEST(StreamExecutorGpuClientTest,
   EXPECT_THAT(device_buffer->ToLiteral().Await(),
               StatusIs(absl::StatusCode::kResourceExhausted,
                        HasSubstr("host staging buffer")));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     ToLiteralWithLayoutChangeReturnsResourceExhaustedWhenStagingPoolFull) {
+  GpuClientOptions options = GetTestGpuClientOptions();
+  options.host_memory_allocator_factory =
+      [](HostMemoryAllocator::Options options)
+      -> absl::StatusOr<std::unique_ptr<HostMemoryAllocator>> {
+    return std::make_unique<FailingHostMemoryAllocator>();
+  };
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * device_memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+
+  Shape col_major_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {256, 512}, {0, 1});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> device_buffer,
+      client->CreateUninitializedBuffer(col_major_shape, device_memory_space));
+
+  Literal host_literal(ShapeUtil::MakeShape(F32, {256, 512}));
+  EXPECT_THAT(device_buffer->ToLiteral(&host_literal).Await(),
+              StatusIs(absl::StatusCode::kResourceExhausted,
+                       HasSubstr("host staging buffer")));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     ToLiteralWithLayoutChangeUsesSinglePinnedStagingAllocation) {
+  RecordingAllocator::AllocationSet allocations;
+  absl::Mutex mu;
+  std::vector<size_t> alloc_sizes;
+  GpuClientOptions options = GetTestGpuClientOptions();
+  options.host_memory_allocator_factory =
+      [&](HostMemoryAllocator::Options allocator_options)
+      -> absl::StatusOr<std::unique_ptr<HostMemoryAllocator>> {
+    return std::make_unique<RecordingAllocator>(
+        allocations, std::move(allocator_options),
+        /*total_allocations=*/nullptr, &mu, &alloc_sizes);
+  };
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * device_memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+
+  constexpr int64_t kRows = 256;
+  constexpr int64_t kCols = 512;
+  constexpr size_t kTotalBytes = kRows * kCols * sizeof(float);
+  Shape host_shape = ShapeUtil::MakeShape(F32, {kRows, kCols});
+  Layout col_layout = LayoutUtil::MakeLayout({0, 1});
+  std::vector<float> src_data(kRows * kCols);
+  std::iota(src_data.begin(), src_data.end(), 0.0f);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostBuffer(
+          src_data.data(), host_shape.element_type(), host_shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableUntilTransferCompletes,
+          /*on_done_with_host_buffer=*/nullptr, device_memory_space,
+          &col_layout));
+  ASSERT_OK(buffer->GetReadyFuture().Await());
+  {
+    absl::MutexLock lock(mu);
+    alloc_sizes.clear();
+  }
+
+  Literal literal(host_shape);
+  ASSERT_OK(buffer->ToLiteral(&literal).Await());
+  EXPECT_EQ(literal.data<float>(), absl::MakeConstSpan(src_data));
+
+  std::vector<size_t> d2h_sizes;
+  {
+    absl::MutexLock lock(mu);
+    d2h_sizes = alloc_sizes;
+  }
+  EXPECT_THAT(d2h_sizes, ElementsAre(kTotalBytes));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     ChunkedLayoutChangeToLiteralReturnsResourceExhaustedWhenStagingPoolFull) {
+  GpuClientOptions options = GetTestGpuClientOptions();
+  options.host_memory_allocator_factory =
+      [](HostMemoryAllocator::Options options)
+      -> absl::StatusOr<std::unique_ptr<HostMemoryAllocator>> {
+    return std::make_unique<FailingHostMemoryAllocator>();
+  };
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * device_memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+
+  Shape col_major_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {2048, 1536}, {0, 1});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> device_buffer,
+      client->CreateUninitializedBuffer(col_major_shape, device_memory_space));
+
+  Literal host_literal(ShapeUtil::MakeShape(F32, {2048, 1536}));
+  EXPECT_THAT(device_buffer->ToLiteral(&host_literal).Await(),
+              StatusIs(absl::StatusCode::kResourceExhausted,
+                       HasSubstr("host staging buffer")));
+}
+
+constexpr size_t kMaxChunkedStagingBytes =
+    4 * (size_t{2} << 20);  // 4 stages * 2 MiB target chunk size
+
+Literal MakeDeterministicLiteral(const Shape& shape) {
+  Literal literal(shape);
+  if (shape.element_type() == S4) {
+    absl::Span<s4> elems = literal.data<s4>();
+    for (size_t i = 0; i < elems.size(); ++i) {
+      elems[i] = static_cast<s4>((i * 7 + 3) % 15 - 7);
+    }
+    return literal;
+  }
+  auto* bytes = static_cast<uint8_t*>(literal.untyped_data());
+  for (int64_t i = 0; i < literal.size_bytes(); ++i) {
+    bytes[i] = static_cast<uint8_t>((i * 131 + 17) % 120 + 1);
+  }
+  return literal;
+}
+
+struct StridedFloatInputs {
+  std::vector<float> strided;
+  std::vector<float> expected;
+};
+
+StridedFloatInputs MakeStridedFloatInputs(int64_t num_elems) {
+  StridedFloatInputs inputs;
+  inputs.strided.resize(2 * num_elems);
+  inputs.expected.resize(num_elems);
+  for (int64_t i = 0; i < num_elems; ++i) {
+    const float value = static_cast<float>(i % 1024) + 0.5f;
+    inputs.strided[2 * i] = value;
+    inputs.strided[2 * i + 1] = -1.0f;
+    inputs.expected[i] = value;
+  }
+  return inputs;
+}
+
+TEST(StreamExecutorGpuClientTest,
+     ChunkedLayoutChangeH2DBoundsPinnedStagingAllocation) {
+  RecordingAllocator::AllocationSet allocations;
+  absl::Mutex mu;
+  std::vector<size_t> alloc_sizes;
+  GpuClientOptions options = GetTestGpuClientOptions();
+  options.host_memory_allocator_factory =
+      [&](HostMemoryAllocator::Options allocator_options)
+      -> absl::StatusOr<std::unique_ptr<HostMemoryAllocator>> {
+    return std::make_unique<RecordingAllocator>(
+        allocations, std::move(allocator_options),
+        /*total_allocations=*/nullptr, &mu, &alloc_sizes);
+  };
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * device_memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  constexpr int64_t kRows = 2048;
+  constexpr int64_t kCols = 1536;
+  constexpr size_t kTotalBytes = kRows * kCols * sizeof(float);  // 12 MiB
+  Shape host_shape = ShapeUtil::MakeShape(F32, {kRows, kCols});
+  Layout col_layout = LayoutUtil::MakeLayout({0, 1});
+  Literal src_literal = MakeDeterministicLiteral(host_shape);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostBuffer(
+          src_literal.untyped_data(), host_shape.element_type(),
+          host_shape.dimensions(), /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableUntilTransferCompletes,
+          /*on_done_with_host_buffer=*/nullptr, device_memory_space,
+          &col_layout));
+  ASSERT_OK(buffer->GetReadyFuture().Await());
+
+  std::vector<size_t> h2d_sizes;
+  {
+    absl::MutexLock lock(mu);
+    h2d_sizes = alloc_sizes;
+  }
+  EXPECT_THAT(h2d_sizes,
+              ElementsAre(AllOf(Lt(kTotalBytes), Le(kMaxChunkedStagingBytes))));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     ChunkedLayoutChangeD2HBoundsPinnedStagingAllocation) {
+  RecordingAllocator::AllocationSet allocations;
+  absl::Mutex mu;
+  std::vector<size_t> alloc_sizes;
+  GpuClientOptions options = GetTestGpuClientOptions();
+  options.host_memory_allocator_factory =
+      [&](HostMemoryAllocator::Options allocator_options)
+      -> absl::StatusOr<std::unique_ptr<HostMemoryAllocator>> {
+    return std::make_unique<RecordingAllocator>(
+        allocations, std::move(allocator_options),
+        /*total_allocations=*/nullptr, &mu, &alloc_sizes);
+  };
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * device_memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  constexpr int64_t kRows = 2048;
+  constexpr int64_t kCols = 1536;
+  constexpr size_t kTotalBytes = kRows * kCols * sizeof(float);  // 12 MiB
+  Shape host_shape = ShapeUtil::MakeShape(F32, {kRows, kCols});
+  Layout col_layout = LayoutUtil::MakeLayout({0, 1});
+  Literal src_literal = MakeDeterministicLiteral(host_shape);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostBuffer(
+          src_literal.untyped_data(), host_shape.element_type(),
+          host_shape.dimensions(), /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableUntilTransferCompletes,
+          /*on_done_with_host_buffer=*/nullptr, device_memory_space,
+          &col_layout));
+  ASSERT_OK(buffer->GetReadyFuture().Await());
+  {
+    absl::MutexLock lock(mu);
+    alloc_sizes.clear();
+  }
+
+  Literal dst_literal(host_shape);
+  ASSERT_OK(buffer->ToLiteral(&dst_literal).Await());
+
+  std::vector<size_t> d2h_sizes;
+  {
+    absl::MutexLock lock(mu);
+    d2h_sizes = alloc_sizes;
+  }
+  EXPECT_TRUE(LiteralTestUtil::Equal(src_literal, dst_literal));
+  EXPECT_THAT(d2h_sizes,
+              ElementsAre(AllOf(Lt(kTotalBytes), Le(kMaxChunkedStagingBytes))));
+}
+
+struct ChunkedLayoutRoundTripCase {
+  std::string name;
+  Shape device_shape;
+  PjRtClient::HostBufferSemantics semantics;
+};
+
+class StreamExecutorGpuChunkedLayoutTest
+    : public ::testing::TestWithParam<ChunkedLayoutRoundTripCase> {};
+
+TEST_P(StreamExecutorGpuChunkedLayoutTest, NonDefaultLayoutRoundTrips) {
+  const ChunkedLayoutRoundTripCase& param = GetParam();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * device_memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  Shape host_shape = ShapeUtil::MakeShape(param.device_shape.element_type(),
+                                          param.device_shape.dimensions());
+  Literal src_literal = MakeDeterministicLiteral(host_shape);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostBuffer(
+          src_literal.untyped_data(), host_shape.element_type(),
+          host_shape.dimensions(), /*byte_strides=*/std::nullopt,
+          param.semantics, /*on_done_with_host_buffer=*/nullptr,
+          device_memory_space, &param.device_shape.layout()));
+  ASSERT_OK(buffer->GetReadyFuture().Await());
+  Literal dst_literal(host_shape);
+  ASSERT_OK(buffer->ToLiteral(&dst_literal).Await());
+
+  EXPECT_TRUE(LiteralTestUtil::Equal(src_literal, dst_literal));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ChunkedLayouts, StreamExecutorGpuChunkedLayoutTest,
+    ::testing::Values(
+        ChunkedLayoutRoundTripCase{
+            "S8_2D_Sync",
+            ShapeUtil::MakeShapeWithDenseLayout(S8, {2048, 4100}, {0, 1}),
+            PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall},
+        ChunkedLayoutRoundTripCase{
+            "BF16_4D_Async",
+            ShapeUtil::MakeShapeWithDenseLayout(BF16, {4, 16, 129, 256},
+                                                {2, 3, 0, 1}),
+            PjRtClient::HostBufferSemantics::kImmutableUntilTransferCompletes},
+        ChunkedLayoutRoundTripCase{
+            "F32_3D_Async",
+            ShapeUtil::MakeShapeWithDenseLayout(F32, {4, 512, 1025}, {1, 2, 0}),
+            PjRtClient::HostBufferSemantics::kImmutableUntilTransferCompletes},
+        ChunkedLayoutRoundTripCase{
+            "F64_2D_Sync",
+            ShapeUtil::MakeShapeWithDenseLayout(F64, {1024, 1025}, {0, 1}),
+            PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall},
+        ChunkedLayoutRoundTripCase{
+            "C128_2D_Async",
+            ShapeUtil::MakeShapeWithDenseLayout(C128, {512, 1025}, {0, 1}),
+            PjRtClient::HostBufferSemantics::kImmutableUntilTransferCompletes}),
+    [](const ::testing::TestParamInfo<ChunkedLayoutRoundTripCase>& info) {
+      return info.param.name;
+    });
+
+TEST(StreamExecutorGpuClientTest, Chunked1DStridedHostBufferRoundTrips) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * device_memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  constexpr int64_t kElems = 3LL << 20;  // 12 MiB of F32
+  StridedFloatInputs inputs = MakeStridedFloatInputs(kElems);
+  const std::vector<int64_t> stride2_bytes = {2 * sizeof(float)};
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostBuffer(
+          inputs.strided.data(), F32, {kElems}, stride2_bytes,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, device_memory_space,
+          /*device_layout=*/nullptr));
+  ASSERT_OK(buffer->GetReadyFuture().Await());
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> dst_literal,
+                       buffer->ToLiteral().Await());
+
+  EXPECT_EQ(dst_literal->data<float>(), absl::MakeConstSpan(inputs.expected));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     NonDefaultLayoutSubByteS4RoundTripsViaFallback) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * device_memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  Shape host_shape = ShapeUtil::MakeShape(S4, {2048, 8200});
+  Layout col_layout = LayoutUtil::MakeLayout({0, 1});
+  Literal src_literal = MakeDeterministicLiteral(host_shape);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostBuffer(
+          src_literal.untyped_data(), host_shape.element_type(),
+          host_shape.dimensions(), /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, device_memory_space,
+          &col_layout));
+  ASSERT_OK(buffer->GetReadyFuture().Await());
+  Literal dst_literal(host_shape);
+  ASSERT_OK(buffer->ToLiteral(&dst_literal).Await());
+
+  EXPECT_TRUE(LiteralTestUtil::Equal(src_literal, dst_literal));
+}
+
+TEST(StreamExecutorGpuClientTest, SwapMemorySpaceNonDefaultLayoutRoundTrips) {
+  GpuClientOptions options = GetTestGpuClientOptions();
+  options.enable_swap_memory_space = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * swap_memory_space,
+                       client->addressable_devices()[0]->memory_space_by_kind(
+                           SwapMemorySpace::kKind));
+  Shape host_shape = ShapeUtil::MakeShape(F32, {2048, 1025});
+  Layout col_layout = LayoutUtil::MakeLayout({0, 1});
+  Literal src_literal = MakeDeterministicLiteral(host_shape);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostBuffer(
+          src_literal.untyped_data(), host_shape.element_type(),
+          host_shape.dimensions(), /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableUntilTransferCompletes,
+          /*on_done_with_host_buffer=*/nullptr, swap_memory_space,
+          &col_layout));
+  ASSERT_OK(buffer->GetReadyFuture().Await());
+  Literal dst_literal(host_shape);
+  ASSERT_OK(buffer->ToLiteral(&dst_literal).Await());
+
+  EXPECT_TRUE(LiteralTestUtil::Equal(src_literal, dst_literal));
+}
+
+TEST(StreamExecutorGpuClientTest, SwapMemorySpaceStridedHostBufferRoundTrips) {
+  GpuClientOptions options = GetTestGpuClientOptions();
+  options.enable_swap_memory_space = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * swap_memory_space,
+                       client->addressable_devices()[0]->memory_space_by_kind(
+                           SwapMemorySpace::kKind));
+  Shape col_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {2048, 1025}, {0, 1});
+  Literal col_src = MakeDeterministicLiteral(col_shape);
+  Literal expected_row_major =
+      col_src.Relayout(LayoutUtil::MakeDescendingLayout(2));
+  const std::vector<int64_t> col_strides = {sizeof(float),
+                                            2048 * sizeof(float)};
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostBuffer(
+          col_src.untyped_data(), F32, {2048, 1025}, col_strides,
+          PjRtClient::HostBufferSemantics::kImmutableUntilTransferCompletes,
+          /*on_done_with_host_buffer=*/nullptr, swap_memory_space,
+          /*device_layout=*/nullptr));
+  ASSERT_OK(buffer->GetReadyFuture().Await());
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> dst_literal,
+                       buffer->ToLiteral().Await());
+
+  EXPECT_TRUE(LiteralTestUtil::Equal(expected_row_major, *dst_literal));
 }
 
 TEST(StreamExecutorGpuClientTest, CopyToPinnedHostMemorySpaceInt4) {
@@ -2715,43 +3182,6 @@ TEST(StreamExecutorGpuClientTest, CopyToPinnedHostMemorySpaceInt4) {
   EXPECT_TRUE(LiteralTestUtil::Equal(LiteralUtil::CreateR1<xla::s4>(expected),
                                      *literal));
 }
-
-class RecordingAllocator : public HostMemoryAllocator {
- public:
-  using AllocationSet = absl::flat_hash_set<const void*>;
-
-  explicit RecordingAllocator(AllocationSet& allocations, Options options,
-                              std::atomic<int>* total_allocations = nullptr)
-      : allocations_(allocations),
-        options_(std::move(options)),
-        total_allocations_(total_allocations) {}
-
-  OwnedPtr Allocate(size_t size, const AllocateOptions& options) override {
-    auto* const buffer = static_cast<uint8_t*>(operator new(size));
-    CHECK_OK(options_.map_fn(std::nullopt, buffer, size));
-    allocations_.insert(buffer);
-    if (total_allocations_ != nullptr) {
-      total_allocations_->fetch_add(1, std::memory_order_relaxed);
-    }
-
-    return xla::HostMemoryAllocator::OwnedPtr(
-        buffer, xla::HostMemoryAllocator::Deleter{
-                    /*deleter=*/
-                    [](void* ptr, void* arg) {
-                      auto* const allocator =
-                          static_cast<RecordingAllocator*>(arg);
-                      allocator->allocations_.erase(ptr);
-                      CHECK_OK(allocator->options_.unmap_fn(std::nullopt, ptr));
-                      operator delete(ptr);
-                    },
-                    /*arg=*/this});
-  }
-
- private:
-  AllocationSet& allocations_;
-  Options options_;
-  std::atomic<int>* total_allocations_;
-};
 
 TEST(StreamExecutorGpuClientTest, PinnedHostWithCustomHostMemoryAllocator) {
   GpuClientOptions options = GetTestGpuClientOptions();
