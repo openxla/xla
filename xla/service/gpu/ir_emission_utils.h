@@ -132,18 +132,6 @@ bool IsCudnnSupportedRaggedDot(
     se::dnn::VersionInfo cudnn_version, se::SemanticVersion toolkit_version,
     const HloInstruction& ragged_dot);
 
-// Returns the backends that can lower `ragged_dot`, most preferred first; an
-// empty result means the ragged-dot is expanded into a regular dot.
-// RAGGED_DOT_BACKEND_CUDNN is only statically eligible here: the caller probes
-// cuDNN for an execution plan and drops a leading cuDNN when there is none.
-// Called from RaggedDotBackendSelector only; everything downstream reads the
-// recorded decision with GetRaggedDotBackend.
-absl::InlinedVector<RaggedDotBackend, 3> SelectRaggedDotBackends(
-    const HloInstruction& ragged_dot,
-    const se::GpuComputeCapability& gpu_compute_capability,
-    se::dnn::VersionInfo cudnn_version, se::SemanticVersion toolkit_version,
-    const DebugOptions& debug_options);
-
 // Records on `ragged_dot` which backend owns it.  The annotation is copied by
 // CloneWithNewOperands, so it survives layout assignment and the passes between
 // the selector and the rewriters.  It describes the instruction as it was when

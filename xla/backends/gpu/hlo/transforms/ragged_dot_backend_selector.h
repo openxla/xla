@@ -20,18 +20,29 @@ limitations under the License.
 #include <utility>
 
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/service/decision.h"
+#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/dnn.h"
 #include "xla/stream_executor/semantic_version.h"
+#include "xla/xla.pb.h"
 
 namespace xla {
 namespace gpu {
+
+// Backends that can lower `ragged_dot`, most preferred first; empty means
+// expand.  A leading cuDNN still needs the pass's probe to confirm it.
+absl::InlinedVector<RaggedDotBackend, 3> SelectRaggedDotBackends(
+    const HloInstruction& ragged_dot,
+    const se::GpuComputeCapability& gpu_compute_capability,
+    se::dnn::VersionInfo cudnn_version, se::SemanticVersion toolkit_version,
+    const DebugOptions& debug_options);
 
 // Records on every ragged-dot which backend owns it; see SetRaggedDotBackend.
 // RaggedDotRewriter, GemmRewriter and RaggedDotFusionRewriter read that
