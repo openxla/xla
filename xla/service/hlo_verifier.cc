@@ -2099,8 +2099,9 @@ absl::Status ShapeVerifier::HandleWhile(HloInstruction* xla_while) {
         "shape: %s",
         StringifyShape(conditional_shape));
   }
-  // The shape of kWhile should match the shape of the body computation it
-  // calls.
+  // The shape of kWhile should match the shape of its initial operand and the
+  // body computation it calls.
+  ABSL_RETURN_IF_ERROR(CheckShape(xla_while, xla_while->operand(0)->shape()));
   return CheckShape(xla_while,
                     xla_while->while_body()->root_instruction()->shape());
 }
