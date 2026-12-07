@@ -71,6 +71,29 @@ void SyncRegisterAllocatorDefault() {
       static_cast<RegAllocOption*>(it->second)->getValue());
 }
 
+// Resets only LLVM command-line options that have actually been parsed
+// (NumOccurrences > 0), instead of calling
+// llvm::cl::ResetAllOptionOccurrences(). Unconditionally resetting every
+// registered option writes to untouched globals such as llvm::DebugFlag, which
+// races with concurrent LLVM_DEBUG()/LDBG() reads in MLIR/LLVM threads even
+// when -debug was never passed.
+void ResetModifiedOptionOccurrences() {
+  // Collect pointers before resetting because Option::reset() can remove
+  // entries from the options map.
+  std::vector<llvm::cl::Option*> modified_options;
+  for (llvm::cl::SubCommand* subcommand :
+       llvm::cl::getRegisteredSubcommands()) {
+    for (const auto& entry : llvm::cl::getRegisteredOptions(*subcommand)) {
+      if (entry.second->getNumOccurrences() > 0) {
+        modified_options.push_back(entry.second);
+      }
+    }
+  }
+  for (llvm::cl::Option* option : modified_options) {
+    option->reset();
+  }
+}
+
 }  // namespace
 
 LLVMCommandLineOptionsLock::LLVMCommandLineOptionsLock(
@@ -121,7 +144,7 @@ LLVMCommandLineOptionsLock::LLVMCommandLineOptionsLock(
     // library options. Reset the context in place, so that it outlives the
     // TargetMachines that point to it.
     GetActiveLibraryOptions()->assign(llvm::cl::LibraryOptionsContext());
-    llvm::cl::ResetAllOptionOccurrences();
+    ResetModifiedOptionOccurrences();
     llvm::cl::parseCommandLineOptions(*GetActiveLibraryOptions(), fake_argv);
     GetXlaOptionsInitializedSentinel().setValue(true);
     SyncRegisterAllocatorDefault();
