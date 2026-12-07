@@ -15,8 +15,11 @@ limitations under the License.
 
 #include "xla/service/constant_value.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <utility>
 
 #include "absl/base/casts.h"
 #include "absl/log/check.h"
@@ -63,13 +66,74 @@ ConstantValue ConstantValue::mod(const ConstantValue& other) const {
       bitwidth_, is_signed_);
 }
 ConstantValue ConstantValue::mul(const ConstantValue& other) const {
-  if (!is_signed_) {
-    return ConstantValue(value_ * other.value_, bitwidth_, is_signed_);
+  return ConstantValue(value_ * other.value_, bitwidth_, is_signed_);
+}
+
+namespace {
+std::optional<std::pair<ConstantValue, ConstantValue>> NarrowCheckedOperands(
+    const ConstantValue& a, const ConstantValue& b) {
+  if (a.IsSigned() != b.IsSigned()) {
+    return std::nullopt;
   }
-  return ConstantValue(
-      absl::bit_cast<uint64_t>(absl::bit_cast<int64_t>(value_) *
-                               absl::bit_cast<int64_t>(other.value_)),
-      bitwidth_, is_signed_);
+  const int32_t bitwidth = std::min(a.GetBitwidth(), b.GetBitwidth());
+  ConstantValue lhs(a.GetUnsignedValue(), bitwidth, a.IsSigned());
+  ConstantValue rhs(b.GetUnsignedValue(), bitwidth, b.IsSigned());
+  if (lhs.GetUnsignedValue() != a.GetUnsignedValue() ||
+      rhs.GetUnsignedValue() != b.GetUnsignedValue()) {
+    return std::nullopt;
+  }
+  return std::make_pair(lhs, rhs);
+}
+}  // namespace
+
+std::optional<ConstantValue> ConstantValue::CheckedAdd(
+    const ConstantValue& other) const {
+  std::optional<std::pair<ConstantValue, ConstantValue>> narrowed =
+      NarrowCheckedOperands(*this, other);
+  if (!narrowed.has_value()) {
+    return std::nullopt;
+  }
+  const auto& [lhs, rhs] = *narrowed;
+  ConstantValue result = lhs.add(rhs);
+  const bool rhs_is_negative = rhs.IsSigned() && rhs.GetSignedValue() < 0;
+  if (rhs_is_negative ? lhs.lt(result) : result.lt(lhs)) {
+    return std::nullopt;
+  }
+  return result;
+}
+std::optional<ConstantValue> ConstantValue::CheckedSub(
+    const ConstantValue& other) const {
+  std::optional<std::pair<ConstantValue, ConstantValue>> narrowed =
+      NarrowCheckedOperands(*this, other);
+  if (!narrowed.has_value()) {
+    return std::nullopt;
+  }
+  const auto& [lhs, rhs] = *narrowed;
+  ConstantValue result = lhs.sub(rhs);
+  const bool rhs_is_negative = rhs.IsSigned() && rhs.GetSignedValue() < 0;
+  if (rhs_is_negative ? result.lt(lhs) : lhs.lt(result)) {
+    return std::nullopt;
+  }
+  return result;
+}
+std::optional<ConstantValue> ConstantValue::CheckedMul(
+    const ConstantValue& other) const {
+  std::optional<std::pair<ConstantValue, ConstantValue>> narrowed =
+      NarrowCheckedOperands(*this, other);
+  if (!narrowed.has_value()) {
+    return std::nullopt;
+  }
+  const auto& [lhs, rhs] = *narrowed;
+  ConstantValue result = lhs.mul(rhs);
+  if (rhs.GetUnsignedValue() == 0) {
+    return result;
+  }
+  if ((is_signed_ && rhs.GetSignedValue() < 0 && result == lhs &&
+       lhs.GetSignedValue() < 0) ||
+      !result.div(rhs).eq(lhs)) {
+    return std::nullopt;
+  }
+  return result;
 }
 bool ConstantValue::lt(const ConstantValue& other) const {
   if (!is_signed_) {
