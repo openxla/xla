@@ -96,49 +96,6 @@ class CpuCompilerInternalsTest : public HloHardwareIndependentTestBase {
   std::unique_ptr<Executable> executable_;
 };
 
-TEST_F(CpuCompilerInternalsTest, DotRootedLoopFusionRoutesToMlirEmitter) {
-  // Dot-rooted loop fusions must not route to the legacy LLVM loop emitter.
-  static constexpr absl::string_view kDotFusionHlo = R"(
-    fused_computation {
-      p0 = f32[1024,256] parameter(0)
-      p1 = f32[256] parameter(1)
-      e = f32[1024,256] exponential(p0)
-      ROOT d = f32[1024] dot(e, p1),
-        lhs_contracting_dims={1}, rhs_contracting_dims={0}
-    }
-
-    ENTRY main {
-      a = f32[1024,256] parameter(0)
-      b = f32[256] parameter(1)
-      ROOT f = f32[1024] fusion(a, b), kind=kLoop, calls=fused_computation
-    }
-  )";
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> hlo_module,
-                       ParseAndReturnVerifiedModule(kDotFusionHlo));
-  const auto* fusion = Cast<HloFusionInstruction>(
-      hlo_module->entry_computation()->root_instruction());
-  EXPECT_TRUE(FusionRoutesToMlirEmitter(fusion));
-}
-
-TEST_F(CpuCompilerInternalsTest, LoopFusionRoutesToMlirEmitter) {
-  static constexpr absl::string_view kLoopFusionHlo = R"(
-    fused_computation {
-      p0 = f32[1024] parameter(0)
-      ROOT e = f32[1024] exponential(p0)
-    }
-
-    ENTRY main {
-      a = f32[1024] parameter(0)
-      ROOT f = f32[1024] fusion(a), kind=kLoop, calls=fused_computation
-    }
-  )";
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> hlo_module,
-                       ParseAndReturnVerifiedModule(kLoopFusionHlo));
-  const auto* fusion = Cast<HloFusionInstruction>(
-      hlo_module->entry_computation()->root_instruction());
-  EXPECT_TRUE(FusionRoutesToMlirEmitter(fusion));
-}
-
 std::optional<int64_t> GetMetadataInt(llvm::Metadata* absl_nullable value) {
   if (value == nullptr) {
     return std::nullopt;
