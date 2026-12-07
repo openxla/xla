@@ -112,6 +112,30 @@ TEST_F(DotReduceScatterRewriterTest, SkipsAnnotatedCollectives) {
   }
 }
 
+TEST_F(DotReduceScatterRewriterTest, PreservesDotFrontendAttributes) {
+  for (const char* attribute :
+       {kXlaSchedulingGroupIdAttr, kXlaStreamAnnotationAttr, "dot_tag"}) {
+    SCOPED_TRACE(attribute);
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kGradients));
+    HloInstruction* root = module->entry_computation()->root_instruction();
+    for (int i = 0; i < 2; ++i) {
+      HloInstruction* rs = root->mutable_operand(i);
+      rs->mutable_operand(0)->set_frontend_attribute(attribute,
+                                                     i == 0 ? "1" : "2");
+      rs->set_frontend_attribute("collective_tag", "retained");
+    }
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         RunHloPass(DotReduceScatterRewriter(), module.get()));
+    ASSERT_TRUE(changed);
+    for (int i = 0; i < 2; ++i) {
+      const HloInstruction* dot = root->operand(i);
+      ASSERT_EQ(dot->opcode(), HloOpcode::kDot);
+      EXPECT_EQ(dot->get_frontend_attribute(attribute), i == 0 ? "1" : "2");
+      EXPECT_EQ(dot->get_frontend_attribute("collective_tag"), "retained");
+    }
+  }
+}
+
 TEST_F(DotReduceScatterRewriterTest, SkipsDotsWithMultipleUsers) {
   const auto hlo = absl::StrReplaceAll(
       kGradients,

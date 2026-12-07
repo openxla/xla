@@ -238,6 +238,8 @@ absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
           HloInstruction::CreateDot(rs->shape(), operands[0], operands[1], dims,
                                     dot->precision_config()));
       result->set_metadata(dot->metadata());
+      result->set_frontend_attributes(dot->frontend_attributes());
+      result->add_frontend_attributes(rs->frontend_attributes());
       ABSL_RETURN_IF_ERROR(comp->ReplaceInstruction(rs, result));
       changed = true;
     }
