@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -33,9 +34,11 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/utils/hlo_query.h"
+#include "xla/service/collective_combiner_utils.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/hlo_module_config.h"
+#include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/side_effect_util.h"
 #include "xla/xla_data.pb.h"
@@ -99,7 +102,8 @@ absl::StatusOr<bool> Eligible(const HloReduceScatterInstruction* rs,
   // for the new collectives, which can also be shared by multiple gradients.
   for (const char* attribute :
        {kCombinerKeyAttr, kCollectiveGroupKeyAttr, kXlaSchedulingGroupIdAttr,
-        kXlaStreamAnnotationAttr, kCollectiveCommunicationDomainAttr}) {
+        kXlaStreamAnnotationAttr, kCollectiveCommunicationDomainAttr,
+        kIsPipelineableAttr}) {
     if (rs->has_frontend_attribute(attribute)) {
       return false;
     }
@@ -113,8 +117,14 @@ absl::StatusOr<bool> Eligible(const HloReduceScatterInstruction* rs,
   if (collective_config.communication_domain() !=
           CollectiveBackendConfig::
               COLLECTIVE_COMMUNICATION_DOMAIN_UNSPECIFIED ||
-      collective_config.is_sync() || config.operation_queue_id() != 0 ||
-      config.force_earliest_schedule()) {
+      collective_config.is_sync() || collective_config.is_pipelined() ||
+      config.operation_queue_id() != 0 || config.force_earliest_schedule()) {
+    return false;
+  }
+  ABSL_ASSIGN_OR_RETURN(GpuBackendConfig dot_config,
+                        dot->backend_config<GpuBackendConfig>());
+  if (dot_config.operation_queue_id() != 0 ||
+      dot_config.force_earliest_schedule()) {
     return false;
   }
   const auto& groups = rs->replica_groups();
@@ -134,6 +144,24 @@ absl::StatusOr<bool> Eligible(const HloReduceScatterInstruction* rs,
     }
   }
   return true;
+}
+
+struct Exchange {
+  HloInstruction* operand;
+  HloInstruction* collective;
+};
+
+void UpdateCollectiveAttributes(HloInstruction* collective,
+                                HloInstruction* rs) {
+  const bool spmd_generated =
+      IsSpmdGenerated(*collective) || IsSpmdGenerated(*rs);
+  collective->set_frontend_attributes(
+      MergeFrontendAttributes({collective, rs}));
+  // Shared exchanges retain provenance from any contributing gradient. Do not
+  // leave a merged "false,true" string that IsSpmdGenerated cannot recognize.
+  if (spmd_generated) {
+    collective->set_frontend_attribute(kSpmdGeneratedAttr, "true");
+  }
 }
 
 // Model logical bytes sent per partition. A reduce-scatter sends one output
@@ -175,8 +203,7 @@ absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
   for (auto* comp : module->MakeNonfusionComputations(execution_threads)) {
     // The pass only accepts the full, ordered partition group. Share exchanges
     // of an identical operand with identical logical axes in this computation.
-    std::map<std::pair<int64_t, std::vector<int64_t>>, HloInstruction*>
-        exchanges;
+    std::map<std::pair<int64_t, std::vector<int64_t>>, Exchange> exchanges;
     for (auto* inst : comp->MakeInstructionPostOrder()) {
       auto* rs = DynCast<HloReduceScatterInstruction>(inst);
       if (!rs) {
@@ -218,10 +245,12 @@ absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
         key.second.push_back(is_split ? -1 : -2);
         auto it = exchanges.find(key);
         if (it != exchanges.end()) {
-          operands[i] = it->second;
+          operands[i] = it->second.operand;
+          UpdateCollectiveAttributes(it->second.collective, rs);
           continue;
         }
         auto* x = Reshape(Transpose(input, order[i]), {e, tokens, f[i]});
+        HloInstruction* collective;
         if (is_split) {
           int64_t shard = f[i] / group_size;
           // [destination, expert, token, feature/shard] becomes indexed by
@@ -233,6 +262,7 @@ absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
                   packed->shape(), {packed}, rs->device_list(), false,
                   next_channel++, 0));
           received->set_metadata(rs->metadata());
+          collective = received;
           operands[i] = Reshape(Transpose(received, {1, 0, 2, 3}),
                                 {e, group_size * tokens, shard});
         } else {
@@ -241,9 +271,11 @@ absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
                   ShapeUtil::MakeShape(BF16, {e, group_size * tokens, f[i]}),
                   {x}, 1, rs->device_list(), false, next_channel++, true));
           gathered->set_metadata(rs->metadata());
+          collective = gathered;
           operands[i] = gathered;
         }
-        exchanges.emplace(std::move(key), operands[i]);
+        UpdateCollectiveAttributes(collective, rs);
+        exchanges.emplace(std::move(key), Exchange{operands[i], collective});
       }
       DotDimensionNumbers dims;
       dims.add_lhs_batch_dimensions(0);
@@ -255,9 +287,13 @@ absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
                                     dot->precision_config()));
       result->set_metadata(dot->metadata());
       result->set_frontend_attributes(dot->frontend_attributes());
-      result->add_frontend_attributes(rs->frontend_attributes());
-      ABSL_RETURN_IF_ERROR(comp->ReplaceInstruction(rs, result));
-      changed = true;
+      ABSL_ASSIGN_OR_RETURN(
+          bool replaced,
+          comp->ReplaceInstruction(rs, result, /*preserve_sharding=*/false,
+                                   /*relay_control_dependency=*/false,
+                                   /*remove_unused_operands=*/true,
+                                   /*preserve_frontend_attributes=*/false));
+      changed |= replaced;
     }
   }
   return changed;

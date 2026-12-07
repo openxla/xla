@@ -624,6 +624,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_experimental_enable_raft_for_stable_topk(true);
   opts.set_xla_gpu_experimental_enable_tensor_ir(false);
   opts.set_xla_gpu_experimental_enable_reduction_dimension_tiling(true);
+  opts.set_xla_gpu_experimental_dot_reduce_scatter_rewrite(false);
   opts.set_xla_gpu_experimental_multi_phase_fusion(true);
   opts.set_xla_gpu_enable_nontemporal_hints(false);
   opts.set_xla_gpu_disable_layout_normalization(false);

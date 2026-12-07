@@ -18,9 +18,10 @@ limitations under the License.
 #include <initializer_list>
 
 #include <gmock/gmock.h>
-#include "absl/status/status_matchers.h"
+#include <gtest/gtest.h>
 #include "absl/strings/str_replace.h"
 #include "absl/strings/substitute.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/legalize_collective_domain.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -189,6 +190,106 @@ TEST_F(DotReduceScatterRewriterTest,
   }
 }
 
+TEST_F(DotReduceScatterRewriterTest, SkipsDotsWithBackendExecutionSettings) {
+  struct Case {
+    const char* config;
+    bool should_rewrite;
+  };
+  for (const Case test : {
+           Case{R"({})", true},
+           Case{R"({"operation_queue_id":"7"})", false},
+           Case{R"({"force_earliest_schedule":true})", false},
+       }) {
+    SCOPED_TRACE(test.config);
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kGradients));
+    HloInstruction* root = module->entry_computation()->root_instruction();
+    for (HloInstruction* rs : root->mutable_operands()) {
+      rs->mutable_operand(0)->set_raw_backend_config_string(test.config);
+    }
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         RunHloPass(DotReduceScatterRewriter(), module.get()));
+    EXPECT_EQ(changed, test.should_rewrite);
+    for (const HloInstruction* result : root->operands()) {
+      EXPECT_EQ(result->opcode(), test.should_rewrite
+                                      ? HloOpcode::kDot
+                                      : HloOpcode::kReduceScatter);
+      if (!test.should_rewrite) {
+        EXPECT_EQ(result->operand(0)->raw_backend_config_string(), test.config);
+      }
+    }
+  }
+}
+
+TEST_F(DotReduceScatterRewriterTest, SkipsPipelineableCollectives) {
+  for (bool backend_setting : {false, true}) {
+    SCOPED_TRACE(backend_setting);
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kGradients));
+    for (HloInstruction* rs :
+         module->entry_computation()->root_instruction()->mutable_operands()) {
+      if (backend_setting) {
+        GpuBackendConfig config;
+        config.mutable_collective_backend_config()->set_is_pipelined(true);
+        ASSERT_OK(rs->set_backend_config(config));
+      } else {
+        rs->set_frontend_attribute(kIsPipelineableAttr, "true");
+      }
+    }
+    const auto original = module->ToString();
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         RunHloPass(DotReduceScatterRewriter(), module.get()));
+    EXPECT_FALSE(changed);
+    EXPECT_EQ(module->ToString(), original);
+  }
+}
+
+TEST_F(DotReduceScatterRewriterTest,
+       PreservesCollectiveProvenanceOnSharedExchanges) {
+  for (bool backend_provenance : {false, true}) {
+    for (int tagged_gradient : {0, 1}) {
+      SCOPED_TRACE(backend_provenance);
+      SCOPED_TRACE(tagged_gradient);
+      ASSERT_OK_AND_ASSIGN(auto module,
+                           ParseAndReturnVerifiedModule(kGradients));
+      HloInstruction* root = module->entry_computation()->root_instruction();
+      for (HloInstruction* rs : root->mutable_operands()) {
+        rs->set_frontend_attribute("collective_tag", "retained");
+        rs->set_frontend_attribute(kSpmdGeneratedAttr, "false");
+      }
+      HloInstruction* tagged = root->mutable_operand(tagged_gradient);
+      if (backend_provenance) {
+        GpuBackendConfig config;
+        config.mutable_collective_backend_config()->set_is_spmd_generated(true);
+        ASSERT_OK(tagged->set_backend_config(config));
+      } else {
+        tagged->set_frontend_attribute(kSpmdGeneratedAttr, "true");
+      }
+      ASSERT_OK_AND_ASSIGN(
+          bool changed, RunHloPass(DotReduceScatterRewriter(), module.get()));
+      ASSERT_TRUE(changed);
+      for (int i = 0; i < 2; ++i) {
+        const HloInstruction* dot = root->operand(i);
+        ASSERT_EQ(dot->opcode(), HloOpcode::kDot);
+        EXPECT_FALSE(dot->has_frontend_attributes());
+        const HloInstruction* gather = dot->operand(1);
+        ASSERT_EQ(gather->opcode(), HloOpcode::kAllGather);
+        EXPECT_EQ(IsSpmdGenerated(*gather), i == tagged_gradient);
+        EXPECT_EQ(gather->get_frontend_attribute("collective_tag"), "retained");
+      }
+      int shared_exchanges = 0;
+      for (const HloInstruction* instruction :
+           module->entry_computation()->instructions()) {
+        if (instruction->opcode() == HloOpcode::kAllToAll) {
+          ++shared_exchanges;
+          EXPECT_TRUE(IsSpmdGenerated(*instruction));
+          EXPECT_EQ(instruction->get_frontend_attribute("collective_tag"),
+                    "retained");
+        }
+      }
+      EXPECT_EQ(shared_exchanges, 1);
+    }
+  }
+}
+
 TEST_F(DotReduceScatterRewriterTest, PreservesDotFrontendAttributes) {
   for (const char* attribute :
        {kXlaSchedulingGroupIdAttr, kXlaStreamAnnotationAttr, "dot_tag"}) {
@@ -208,7 +309,7 @@ TEST_F(DotReduceScatterRewriterTest, PreservesDotFrontendAttributes) {
       const HloInstruction* dot = root->operand(i);
       ASSERT_EQ(dot->opcode(), HloOpcode::kDot);
       EXPECT_EQ(dot->get_frontend_attribute(attribute), i == 0 ? "1" : "2");
-      EXPECT_EQ(dot->get_frontend_attribute("collective_tag"), "retained");
+      EXPECT_FALSE(dot->has_frontend_attribute("collective_tag"));
     }
   }
 }
