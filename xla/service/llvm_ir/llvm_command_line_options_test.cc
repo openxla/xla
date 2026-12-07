@@ -24,8 +24,11 @@ limitations under the License.
 #include <vector>
 
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/PassTimingInfo.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/Debug.h"
 #include "llvm/Support/ManagedStatic.h"
+#include "llvm/Support/raw_ostream.h"
 #include "xla/tsl/platform/env.h"
 
 namespace xla::llvm_ir {
@@ -141,6 +144,55 @@ TEST(LLVMCommandLineOptionsLockTest,
   {
     LLVMCommandLineOptionsLock lock(client_options);
     EXPECT_EQ(test_option.getValue(), 42);
+  }
+}
+
+TEST(LLVMCommandLineOptionsLockTest, DoesNotRaceWithConcurrentDebugFlagReads) {
+  // Register the test option before parsing it on the writer thread.
+  llvm::cl::opt<int>& test_option = GetTestIntOption();
+  std::atomic<bool> stop{false};
+  std::atomic<int> transitions{0};
+  std::unique_ptr<tsl::Thread> writer(tsl::Env::Default()->StartThread(
+      tsl::ThreadOptions(), "llvm_cl_writer", [&] {
+        const std::vector<std::string> opts_a = {
+            "-xla-test-llvm-cl-int-option=1"};
+        const std::vector<std::string> opts_b = {
+            "-xla-test-llvm-cl-int-option=2"};
+        bool toggle = false;
+        while (!stop.load(std::memory_order_relaxed)) {
+          LLVMCommandLineOptionsLock lock(toggle ? opts_a : opts_b);
+          toggle = !toggle;
+          transitions.fetch_add(1, std::memory_order_relaxed);
+        }
+      }));
+
+  // Ensure the writer runs lock transitions while DEBUG_WITH_TYPE reads
+  // llvm::DebugFlag, so neither the race check nor the reset check is vacuous.
+  constexpr int kMinTransitions = 100;
+  do {
+    DEBUG_WITH_TYPE("xla-llvm-cl-test", llvm::dbgs() << "debug\n");
+  } while (transitions.load(std::memory_order_relaxed) < kMinTransitions);
+
+  stop.store(true, std::memory_order_relaxed);
+  writer.reset();
+
+  // Verify that the writer actually set the option and that switching to empty
+  // options resets it back to its default.
+  EXPECT_NE(test_option.getValue(), 0);
+  {
+    LLVMCommandLineOptionsLock lock(/*client_options=*/{});
+    EXPECT_EQ(test_option.getValue(), 0);
+  }
+}
+
+TEST(LLVMCommandLineOptionsLockTest, ResetsCoupledTimePassesOption) {
+  {
+    LLVMCommandLineOptionsLock lock({"-time-passes-per-run"});
+    EXPECT_TRUE(llvm::TimePassesIsEnabled);
+  }
+  {
+    LLVMCommandLineOptionsLock lock(/*client_options=*/{});
+    EXPECT_FALSE(llvm::TimePassesIsEnabled);
   }
 }
 
