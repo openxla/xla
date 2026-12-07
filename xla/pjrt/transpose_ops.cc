@@ -73,6 +73,51 @@ void OpScalarTranspose2D(const TransposeOp* __restrict op,
   }
 }
 
+template <size_t kBytes>
+void CopyFixedRuns(const char* __restrict a, char* __restrict b, int64_t count,
+                   int64_t da, int64_t db) {
+  for (int64_t i = 0; i < count; ++i) {
+    std::memcpy(b + i * db, a + i * da, kBytes);
+  }
+}
+
+void CopyRuns(const char* __restrict a, char* __restrict b, int64_t count,
+              int64_t da, int64_t db, size_t bytes) {
+  switch (bytes) {
+    case 1:
+      CopyFixedRuns<1>(a, b, count, da, db);
+      return;
+    case 2:
+      CopyFixedRuns<2>(a, b, count, da, db);
+      return;
+    case 4:
+      // Specialize stride-2 32-bit gather/scatter (used by chunked 64-bit
+      // transfers) so the compiler can vectorize the loop.
+      if (da == 8 && db == 4) {
+        for (int64_t i = 0; i < count; ++i) {
+          std::memcpy(b + i * 4, a + i * 8, 4);
+        }
+        return;
+      }
+      if (da == 4 && db == 8) {
+        for (int64_t i = 0; i < count; ++i) {
+          std::memcpy(b + i * 8, a + i * 4, 4);
+        }
+        return;
+      }
+      CopyFixedRuns<4>(a, b, count, da, db);
+      return;
+    case 8:
+      CopyFixedRuns<8>(a, b, count, da, db);
+      return;
+    default:
+      for (int64_t i = 0; i < count; ++i) {
+        std::memcpy(b + i * db, a + i * da, bytes);
+      }
+      return;
+  }
+}
+
 }  // namespace
 
 // Operations that combine, offset, repeat, or allocate scratch memory for child
@@ -175,13 +220,7 @@ TransposeOp::Fn GetScalarTranspose2DOp(int elem_size) {
 ABSL_ATTRIBUTE_FUNC_ALIGN(64)
 void OpCopy(const TransposeOp* __restrict op, const char* __restrict a,
             char* __restrict b, char* __restrict /*scratch*/) {
-  const int64_t count = op->count;
-  const int64_t da = op->da;
-  const int64_t db = op->db;
-  const size_t bytes = static_cast<size_t>(op->lda);
-  for (int64_t i = 0; i < count; ++i) {
-    std::memcpy(b + i * db, a + i * da, bytes);
-  }
+  CopyRuns(a, b, op->count, op->da, op->db, static_cast<size_t>(op->lda));
 }
 
 // Copies `op->count` 2D slices (strides `op->da`, `op->db`), each consisting of
@@ -203,19 +242,13 @@ void OpCopy2D(const TransposeOp* __restrict op, const char* __restrict a,
   const size_t tail_bytes = static_cast<size_t>(inner->ldb);
   if (tail_bytes == 0) {
     for (int64_t i = 0; i < n0; ++i) {
-      const char* row_a = a + i * da0;
-      char* row_b = b + i * db0;
-      for (int64_t j = 0; j < n1; ++j) {
-        std::memcpy(row_b + j * db1, row_a + j * da1, bytes);
-      }
+      CopyRuns(a + i * da0, b + i * db0, n1, da1, db1, bytes);
     }
   } else {
     for (int64_t i = 0; i < n0; ++i) {
       const char* row_a = a + i * da0;
       char* row_b = b + i * db0;
-      for (int64_t j = 0; j < n1; ++j) {
-        std::memcpy(row_b + j * db1, row_a + j * da1, bytes);
-      }
+      CopyRuns(row_a, row_b, n1, da1, db1, bytes);
       std::memcpy(row_b + n1 * db1, row_a + n1 * da1, tail_bytes);
     }
   }
