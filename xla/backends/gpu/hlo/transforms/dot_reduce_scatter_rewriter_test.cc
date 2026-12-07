@@ -21,12 +21,14 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_replace.h"
 #include "absl/strings/substitute.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/legalize_collective_domain.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/device_assignment.h"
+#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/side_effect_util.h"
 
@@ -108,6 +110,81 @@ TEST_F(DotReduceScatterRewriterTest, SkipsAnnotatedCollectives) {
     for (const HloInstruction* rs : root->operands()) {
       EXPECT_EQ(rs->opcode(), HloOpcode::kReduceScatter);
       EXPECT_EQ(rs->get_frontend_attribute(attribute), "1");
+    }
+  }
+}
+
+TEST_F(DotReduceScatterRewriterTest, RespectsLegalizedCollectiveDomains) {
+  for (bool explicit_domain : {false, true}) {
+    SCOPED_TRACE(explicit_domain);
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kGradients));
+    HloInstruction* root = module->entry_computation()->root_instruction();
+    for (HloInstruction* rs : root->mutable_operands()) {
+      rs->set_frontend_attribute(
+          kCollectiveCommunicationDomainAttr,
+          explicit_domain ? "scale_up_fabric" : "unspecified");
+    }
+    ASSERT_OK_AND_ASSIGN(bool legalized,
+                         RunHloPass(LegalizeCollectiveDomain(), module.get()));
+    ASSERT_TRUE(legalized);
+    for (const HloInstruction* rs : root->operands()) {
+      EXPECT_FALSE(
+          rs->has_frontend_attribute(kCollectiveCommunicationDomainAttr));
+      ASSERT_OK_AND_ASSIGN(auto config, rs->backend_config<GpuBackendConfig>());
+      EXPECT_EQ(config.collective_backend_config().communication_domain(),
+                explicit_domain
+                    ? CollectiveBackendConfig::
+                          COLLECTIVE_COMMUNICATION_DOMAIN_SCALE_UP_FABRIC
+                    : CollectiveBackendConfig::
+                          COLLECTIVE_COMMUNICATION_DOMAIN_UNSPECIFIED);
+    }
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         RunHloPass(DotReduceScatterRewriter(), module.get()));
+    EXPECT_EQ(changed, !explicit_domain);
+    for (const HloInstruction* result : root->operands()) {
+      EXPECT_EQ(result->opcode(),
+                explicit_domain ? HloOpcode::kReduceScatter : HloOpcode::kDot);
+    }
+  }
+}
+
+TEST_F(DotReduceScatterRewriterTest,
+       RespectsCollectiveBackendExecutionSettings) {
+  struct Case {
+    const char* config;
+    bool should_rewrite;
+  };
+  for (
+      const Case test : {
+          Case{R"({})", true},
+          Case{
+              R"({"collective_backend_config":{"is_sync":false},"operation_queue_id":"0"})",
+              true},
+          Case{R"({"collective_backend_config":{"is_spmd_generated":true}})",
+               true},
+          Case{
+              R"({"collective_backend_config":{"communication_domain":"COLLECTIVE_COMMUNICATION_DOMAIN_SCALE_UP_FABRIC"}})",
+              false},
+          Case{R"({"collective_backend_config":{"is_sync":true}})", false},
+          Case{R"({"operation_queue_id":"7"})", false},
+          Case{R"({"force_earliest_schedule":true})", false},
+      }) {
+    SCOPED_TRACE(test.config);
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kGradients));
+    HloInstruction* root = module->entry_computation()->root_instruction();
+    for (HloInstruction* rs : root->mutable_operands()) {
+      rs->set_raw_backend_config_string(test.config);
+    }
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         RunHloPass(DotReduceScatterRewriter(), module.get()));
+    EXPECT_EQ(changed, test.should_rewrite);
+    for (const HloInstruction* result : root->operands()) {
+      EXPECT_EQ(result->opcode(), test.should_rewrite
+                                      ? HloOpcode::kDot
+                                      : HloOpcode::kReduceScatter);
+      if (!test.should_rewrite) {
+        EXPECT_EQ(result->raw_backend_config_string(), test.config);
+      }
     }
   }
 }

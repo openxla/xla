@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/service/collective_ops_utils.h"
+#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape_util.h"
 #include "xla/side_effect_util.h"
@@ -77,8 +78,9 @@ HloInstruction* Reshape(HloInstruction* input,
       HloInstruction::CreateReshape(ShapeUtil::MakeShape(BF16, dims), input));
 }
 
-bool Eligible(const HloReduceScatterInstruction* rs,
-              const HloDotInstruction* dot, int64_t partitions) {
+absl::StatusOr<bool> Eligible(const HloReduceScatterInstruction* rs,
+                              const HloDotInstruction* dot,
+                              int64_t partitions) {
   if (!dot || rs->operand_count() != 1 ||
       rs->shape().dimensions().size() != 3 ||
       rs->shape().element_type() != BF16 || rs->scatter_dimension() < 1 ||
@@ -101,6 +103,19 @@ bool Eligible(const HloReduceScatterInstruction* rs,
     if (rs->has_frontend_attribute(attribute)) {
       return false;
     }
+  }
+  // Domain legalization moves the frontend annotation into backend config
+  // before this pass. Shared exchanges cannot inherit per-collective execution
+  // constraints without also constraining other gradients that reuse them.
+  ABSL_ASSIGN_OR_RETURN(GpuBackendConfig config,
+                        rs->backend_config<GpuBackendConfig>());
+  const auto& collective_config = config.collective_backend_config();
+  if (collective_config.communication_domain() !=
+          CollectiveBackendConfig::
+              COLLECTIVE_COMMUNICATION_DOMAIN_UNSPECIFIED ||
+      collective_config.is_sync() || config.operation_queue_id() != 0 ||
+      config.force_earliest_schedule()) {
+    return false;
   }
   const auto& groups = rs->replica_groups();
   if (groups.size() != 1 || groups.front().replica_ids_size() != partitions) {
@@ -168,7 +183,8 @@ absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
         continue;
       }
       auto* dot = DynCast<HloDotInstruction>(rs->mutable_operand(0));
-      if (!Eligible(rs, dot, group_size)) {
+      ABSL_ASSIGN_OR_RETURN(bool eligible, Eligible(rs, dot, group_size));
+      if (!eligible) {
         continue;
       }
       std::vector<int64_t> order[2] = {OperandOrder(dot, 0),
