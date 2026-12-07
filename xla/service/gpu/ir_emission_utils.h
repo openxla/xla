@@ -61,6 +61,14 @@ absl::StatusOr<bool> IsCublasSupportedMatMul(
     const HloInstruction& dot, bool allow_matrix_vector_multiplication,
     bool is_normalized = true);
 
+// Returns true if the given ragged-dot is supported by gpuBLASLt
+// GroupedMatMul.  Only hipBLASLt implements grouped GEMM, and the supported
+// element types depend on the target: F16 and BF16 on gfx942, F16 only on
+// gfx950.
+bool IsGpublasLtSupportedGroupedMatMul(
+    const se::GpuComputeCapability& gpu_compute_capability,
+    const HloInstruction& instr);
+
 // Returns true if the ragged-dot instruction can be lowered by the Triton
 // XTile backend.  Criteria:
 //   - Ampere or later on NVIDIA targets.
@@ -96,17 +104,12 @@ bool SupportsCudnnRaggedDotWgrad(
     const se::GpuComputeCapability& gpu_compute_capability,
     se::dnn::VersionInfo cudnn_version, se::SemanticVersion toolkit_version);
 
-// Returns the backends that can lower `ragged_dot`, most preferred first; an
-// empty result means the ragged-dot is expanded into a regular dot.
-// RAGGED_DOT_BACKEND_CUDNN is only statically eligible here: the caller probes
-// cuDNN for an execution plan and drops a leading cuDNN when there is none.
-// Called from RaggedDotBackendSelector only; everything downstream reads the
-// recorded decision with GetRaggedDotBackend.
-absl::InlinedVector<RaggedDotBackend, 3> SelectRaggedDotBackends(
-    const HloInstruction& ragged_dot,
+// Returns true if the ragged-dot can be lowered through the cuDNN fusion path,
+// i.e. if RaggedDotFusionRewriter will rewrite it.
+bool IsCudnnSupportedRaggedDot(
     const se::GpuComputeCapability& gpu_compute_capability,
     se::dnn::VersionInfo cudnn_version, se::SemanticVersion toolkit_version,
-    const DebugOptions& debug_options);
+    const HloInstruction& ragged_dot);
 
 // Records on `ragged_dot` which backend owns it.  The annotation is copied by
 // CloneWithNewOperands, so it survives layout assignment and the passes between

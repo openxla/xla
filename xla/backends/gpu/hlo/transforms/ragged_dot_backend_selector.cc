@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/ragged_dot_backend_selector.h"
 
+#include <functional>
+
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/log.h"
@@ -28,10 +30,52 @@ limitations under the License.
 #include "xla/service/decision.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
+#include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/dnn.h"
+#include "xla/stream_executor/semantic_version.h"
 #include "xla/xla.pb.h"
 
 namespace xla {
 namespace gpu {
+namespace {
+
+// Whether cuDNN has an execution plan for `ragged_dot`, the half of cuDNN
+// eligibility that SelectRaggedDotBackends cannot answer on its own.
+Decision CanCuDnnLower(const HloInstruction& ragged_dot,
+                       const std::function<Decision(const HloInstruction*)>&
+                           is_supported_by_cudnn_fusion) {
+  if (is_supported_by_cudnn_fusion == nullptr) {
+    return Decision::Forbid("no cuDNN ragged-dot support callback");
+  }
+  return is_supported_by_cudnn_fusion(&ragged_dot);
+}
+
+}  // namespace
+
+absl::InlinedVector<RaggedDotBackend, 3> SelectRaggedDotBackends(
+    const HloInstruction& ragged_dot,
+    const se::GpuComputeCapability& gpu_compute_capability,
+    se::dnn::VersionInfo cudnn_version, se::SemanticVersion toolkit_version,
+    const DebugOptions& debug_options) {
+  absl::InlinedVector<RaggedDotBackend, 3> backends;
+  if (debug_options.xla_gpu_experimental_use_ragged_dot_fusion() &&
+      !debug_options.xla_gpu_experimental_disable_binary_libraries() &&
+      IsCudnnSupportedRaggedDot(gpu_compute_capability, cudnn_version,
+                                toolkit_version, ragged_dot)) {
+    backends.push_back(RAGGED_DOT_BACKEND_CUDNN);
+  }
+  if (debug_options.xla_gpu_experimental_use_ragged_dot_grouped_gemm() &&
+      // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
+      debug_options.xla_gpu_enable_cublaslt() &&
+      IsGpublasLtSupportedGroupedMatMul(gpu_compute_capability, ragged_dot)) {
+    backends.push_back(RAGGED_DOT_BACKEND_GPUBLASLT);
+  }
+  if (debug_options.xla_gpu_experimental_triton_ragged_dot() &&
+      IsTritonSupportedRaggedDot(gpu_compute_capability, ragged_dot)) {
+    backends.push_back(RAGGED_DOT_BACKEND_TRITON);
+  }
+  return backends;
+}
 
 absl::StatusOr<bool> RaggedDotBackendSelector::RunImpl(
     HloModule* module,
@@ -50,10 +94,8 @@ absl::StatusOr<bool> RaggedDotBackendSelector::RunImpl(
                                   debug_options);
       if (!backends.empty() && backends.front() == RAGGED_DOT_BACKEND_CUDNN) {
         Decision decision =
-            is_supported_by_cudnn_fusion_ == nullptr
-                ? Decision::Forbid("no cuDNN ragged-dot support callback")
-                : is_supported_by_cudnn_fusion_(instruction);
-        if (!decision.IsAllowed()) {
+            CanCuDnnLower(*instruction, is_supported_by_cudnn_fusion_);
+        if (decision.IsForbidden()) {
           VLOG(3) << "Not using cuDNN fusion for " << instruction->name()
                   << ": " << decision.Explain();
           backends.erase(backends.begin());

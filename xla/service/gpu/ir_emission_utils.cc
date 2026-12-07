@@ -74,8 +74,6 @@ limitations under the License.
 namespace xla {
 namespace gpu {
 
-namespace {
-
 // Returns true if the given ragged-dot is supported by gpuBLASLt
 // GroupedMatMul.  Only hipBLASLt implements grouped GEMM, and the supported
 // element types depend on the target: F16 and BF16 on gfx942, F16 only on
@@ -108,8 +106,6 @@ bool IsGpublasLtSupportedGroupedMatMul(
   }
   return false;
 }
-
-}  // namespace
 
 bool IsRaggedDotWgrad(const RaggedDotDimensionNumbers& dnums) {
   const auto& lhs_contracting_dims =
@@ -281,8 +277,6 @@ bool SupportsCudnnRaggedDotWgrad(
          toolkit_version >= kMinCudaToolkitVersionForRaggedDotWgradFusion;
 }
 
-namespace {
-
 // Returns true if the ragged-dot can be lowered through the cuDNN fusion path,
 // i.e. if RaggedDotFusionRewriter will rewrite it.
 bool IsCudnnSupportedRaggedDot(
@@ -327,33 +321,6 @@ bool IsCudnnSupportedRaggedDot(
   // dimension plus the two matrix dimensions).  Ragged-batch is already
   // excluded by the empty-batch-dimensions check above.
   return rhs_rank == 3;
-}
-
-}  // namespace
-
-absl::InlinedVector<RaggedDotBackend, 3> SelectRaggedDotBackends(
-    const HloInstruction& ragged_dot,
-    const se::GpuComputeCapability& gpu_compute_capability,
-    se::dnn::VersionInfo cudnn_version, se::SemanticVersion toolkit_version,
-    const DebugOptions& debug_options) {
-  absl::InlinedVector<RaggedDotBackend, 3> backends;
-  if (debug_options.xla_gpu_experimental_use_ragged_dot_fusion() &&
-      !debug_options.xla_gpu_experimental_disable_binary_libraries() &&
-      IsCudnnSupportedRaggedDot(gpu_compute_capability, cudnn_version,
-                                toolkit_version, ragged_dot)) {
-    backends.push_back(RAGGED_DOT_BACKEND_CUDNN);
-  }
-  if (debug_options.xla_gpu_experimental_use_ragged_dot_grouped_gemm() &&
-      // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
-      debug_options.xla_gpu_enable_cublaslt() &&
-      IsGpublasLtSupportedGroupedMatMul(gpu_compute_capability, ragged_dot)) {
-    backends.push_back(RAGGED_DOT_BACKEND_GPUBLASLT);
-  }
-  if (debug_options.xla_gpu_experimental_triton_ragged_dot() &&
-      IsTritonSupportedRaggedDot(gpu_compute_capability, ragged_dot)) {
-    backends.push_back(RAGGED_DOT_BACKEND_TRITON);
-  }
-  return backends;
 }
 
 absl::Status SetRaggedDotBackend(HloInstruction* ragged_dot,
