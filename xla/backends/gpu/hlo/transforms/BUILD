@@ -2835,7 +2835,6 @@ cc_library(
         "//xla:shape_util",
         "//xla:side_effect_util",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu/hlo/transforms/collectives:collective_ops_utils",
         "//xla/core/collectives:reduction_kind",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/pass:hlo_pass",

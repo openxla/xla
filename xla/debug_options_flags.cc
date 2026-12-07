@@ -4436,7 +4436,9 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
             &DebugOptions::set_xla_gpu_experimental_dot_reduce_scatter_rewrite),
         debug_options->xla_gpu_experimental_dot_reduce_scatter_rewrite(),
         "Exchange BF16 batched-dot operands to produce a gradient shard "
-        "directly. Allows reassociating the dot and collective sum."));
+        "directly, including across NVLink domains, when the estimated "
+        "traffic savings are at least 75% and 128 MiB per partition. Allows "
+        "reassociating the dot and collective sum."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_enable_horizontal_fusion",
         bool_setter_for(

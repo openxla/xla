@@ -26,7 +26,6 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -153,9 +152,7 @@ absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   const int64_t group_size = module->config().num_partitions();
-  // Cross-slice exchanges can regress even when logical byte traffic is lower.
-  if (group_size < 2 || module->config().replica_count() != 1 ||
-      nvlink_slice_size_ < group_size) {
+  if (group_size < 2 || module->config().replica_count() != 1) {
     return false;
   }
   int64_t next_channel = 0;
@@ -172,16 +169,6 @@ absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
       }
       auto* dot = DynCast<HloDotInstruction>(rs->mutable_operand(0));
       if (!Eligible(rs, dot, group_size)) {
-        continue;
-      }
-      // Check physical device placement as well as group size. The module's
-      // default assignment is contiguous when no static assignment is present.
-      if (!IsAllReplicasLocal(
-              nvlink_slice_size_, rs->replica_groups(),
-              CollectiveOpGroupMode::COLLECTIVE_OP_GROUP_MODE_FLATTENED_ID,
-              module->config().has_static_device_assignment()
-                  ? &module->config().static_device_assignment()
-                  : nullptr)) {
         continue;
       }
       std::vector<int64_t> order[2] = {OperandOrder(dot, 0),

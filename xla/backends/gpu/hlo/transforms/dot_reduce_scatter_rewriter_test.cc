@@ -57,10 +57,8 @@ ENTRY main {
 
 TEST_F(DotReduceScatterRewriterTest, SharesActivationExchangeAcrossGradients) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kGradients));
-  ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      RunHloPass(DotReduceScatterRewriter(/*nvlink_slice_size=*/2),
-                 module.get()));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunHloPass(DotReduceScatterRewriter(), module.get()));
   EXPECT_TRUE(changed);
   const HloInstruction* root = module->entry_computation()->root_instruction();
   ASSERT_EQ(root->operand(0)->opcode(), HloOpcode::kDot);
@@ -84,10 +82,8 @@ TEST_F(DotReduceScatterRewriterTest,
         absl::StrReplaceAll(kGradients, {{"{{0,1}}", "{{1,0}}"}}),
         absl::StrReplaceAll(kGradients, {{"32,1,5,", "32,1,2048,"}})}) {
     ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
-    ASSERT_OK_AND_ASSIGN(
-        bool changed,
-        RunHloPass(DotReduceScatterRewriter(/*nvlink_slice_size=*/2),
-                   module.get()));
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         RunHloPass(DotReduceScatterRewriter(), module.get()));
     EXPECT_FALSE(changed);
   }
 }
@@ -104,10 +100,8 @@ TEST_F(DotReduceScatterRewriterTest, SkipsAnnotatedCollectives) {
         instruction->set_frontend_attribute(attribute, "1");
       }
     }
-    ASSERT_OK_AND_ASSIGN(
-        bool changed,
-        RunHloPass(DotReduceScatterRewriter(/*nvlink_slice_size=*/2),
-                   module.get()));
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         RunHloPass(DotReduceScatterRewriter(), module.get()));
     EXPECT_FALSE(changed);
     const HloInstruction* root =
         module->entry_computation()->root_instruction();
@@ -128,43 +122,27 @@ TEST_F(DotReduceScatterRewriterTest, SkipsDotsWithMultipleUsers) {
   const HloInstruction* root = module->entry_computation()->root_instruction();
   ASSERT_EQ(root->operand(2)->user_count(), 2);
   ASSERT_EQ(root->operand(3)->user_count(), 2);
-  ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      RunHloPass(DotReduceScatterRewriter(/*nvlink_slice_size=*/2),
-                 module.get()));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunHloPass(DotReduceScatterRewriter(), module.get()));
   EXPECT_FALSE(changed);
   EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kReduceScatter);
   EXPECT_EQ(root->operand(1)->opcode(), HloOpcode::kReduceScatter);
 }
 
-TEST_F(DotReduceScatterRewriterTest, RequiresSingleNvlinkSlice) {
-  struct Case {
-    int slice_size;
-    int device0;
-    int device1;
-    bool should_rewrite;
-  };
-  for (const Case test : {
-           Case{-1, 0, 1, false},  // Unknown topology.
-           Case{0, 0, 1, false},
-           Case{1, 0, 1, false},  // Group is larger than one slice.
-           Case{2, 0, 1, true},
-           Case{4, 1, 3, true},   // Noncontiguous devices in one slice.
-           Case{2, 2, 3, true},   // A slice other than the first one.
-           Case{2, 1, 2, false},  // Small group straddles a slice boundary.
-           Case{4, 0, 4, false},
-       }) {
-    SCOPED_TRACE(absl::Substitute("slice=$0 devices=[$1,$2]", test.slice_size,
-                                  test.device0, test.device1));
+TEST_F(DotReduceScatterRewriterTest, AllowsNoncontiguousDeviceAssignments) {
+  for (int device1 : {1, 3, 8, 16}) {
+    SCOPED_TRACE(device1);
     ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kGradients));
     DeviceAssignment assignment(/*replica_count=*/1, /*computation_count=*/2);
-    assignment(0, 0) = test.device0;
-    assignment(0, 1) = test.device1;
+    assignment(0, 0) = 0;
+    assignment(0, 1) = device1;
     module->mutable_config().set_static_device_assignment(assignment);
-    ASSERT_OK_AND_ASSIGN(
-        bool changed,
-        RunHloPass(DotReduceScatterRewriter(test.slice_size), module.get()));
-    EXPECT_EQ(changed, test.should_rewrite);
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         RunHloPass(DotReduceScatterRewriter(), module.get()));
+    EXPECT_TRUE(changed);
+    EXPECT_EQ(
+        module->entry_computation()->root_instruction()->operand(0)->opcode(),
+        HloOpcode::kDot);
   }
 }
 
@@ -208,15 +186,13 @@ ENTRY main {
         test.scatter_axis);
     SCOPED_TRACE(hlo);
     ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
-    ASSERT_OK_AND_ASSIGN(
-        bool changed,
-        RunHloPass(DotReduceScatterRewriter(/*nvlink_slice_size=*/2),
-                   module.get()));
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         RunHloPass(DotReduceScatterRewriter(), module.get()));
     EXPECT_EQ(changed, test.should_rewrite);
   }
 }
 
-TEST_F(DotReduceScatterRewriterTest, RequiresLargeSavingsWithinNvlinkSlice) {
+TEST_F(DotReduceScatterRewriterTest, RequiresLargeCommunicationSavings) {
   constexpr char kProduct[] = R"hlo(
 HloModule product, num_partitions=8
 
@@ -241,12 +217,70 @@ ENTRY main {
       SCOPED_TRACE(hlo);
       ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
       ASSERT_OK_AND_ASSIGN(
-          bool changed,
-          RunHloPass(DotReduceScatterRewriter(/*nvlink_slice_size=*/8),
-                     module.get()));
+          bool changed, RunHloPass(DotReduceScatterRewriter(), module.get()));
       EXPECT_EQ(changed, tokens <= 113);
       EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
                 tokens <= 113 ? HloOpcode::kDot : HloOpcode::kReduceScatter);
+    }
+  }
+}
+
+TEST_F(DotReduceScatterRewriterTest, FiltersMeasuredCrossDomainGradients) {
+  constexpr char kProduct[] = R"hlo(
+HloModule product, num_partitions=$0
+
+sum {
+  a = bf16[] parameter(0)
+  b = bf16[] parameter(1)
+  ROOT c = bf16[] add(a,b)
+}
+ENTRY main {
+  x = bf16[$1,$2,$3] parameter(0)
+  g = bf16[$1,$2,$4] parameter(1)
+  d = bf16[$1,$3,$4] dot(x,g), lhs_batch_dims={0}, rhs_batch_dims={0}, lhs_contracting_dims={1}, rhs_contracting_dims={1}
+  ROOT r = bf16[$1,$5,$6] reduce-scatter(d), dimensions={$7}, replica_groups={{$8}}, channel_id=1, use_global_device_ids=true, to_apply=sum
+})hlo";
+  struct Case {
+    int partitions;
+    int batch;
+    int tokens;
+    int lhs_features;
+    int rhs_features;
+    bool should_rewrite;
+  };
+  for (const Case test : {
+           Case{16, 256, 5, 7168, 2048, true},
+           Case{32, 256, 5, 7168, 2048, true},
+           Case{16, 64, 32, 4096, 4096, true},
+           // 74.2% less traffic is below the conservative 75% threshold.
+           Case{32, 64, 32, 4096, 4096, false},
+           Case{16, 5, 4, 4096, 4096, true},
+           Case{32, 5, 4, 4096, 4096, true},
+           // The measured slow cases saved only about 13% of logical traffic.
+           Case{16, 64, 210, 4096, 4096, false},
+           Case{32, 64, 108, 4096, 4096, false},
+       }) {
+    const char* group = test.partitions == 16
+                            ? "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
+                            : "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,"
+                              "16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31";
+    for (int scatter_axis : {1, 2}) {
+      const auto hlo = absl::Substitute(
+          kProduct, test.partitions, test.batch, test.tokens, test.lhs_features,
+          test.rhs_features,
+          scatter_axis == 1 ? test.lhs_features / test.partitions
+                            : test.lhs_features,
+          scatter_axis == 2 ? test.rhs_features / test.partitions
+                            : test.rhs_features,
+          scatter_axis, group);
+      SCOPED_TRACE(hlo);
+      ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+      ASSERT_OK_AND_ASSIGN(
+          bool changed, RunHloPass(DotReduceScatterRewriter(), module.get()));
+      EXPECT_EQ(changed, test.should_rewrite);
+      EXPECT_EQ(
+          module->entry_computation()->root_instruction()->opcode(),
+          test.should_rewrite ? HloOpcode::kDot : HloOpcode::kReduceScatter);
     }
   }
 }
@@ -268,10 +302,8 @@ ENTRY main {
   ROOT r = bf16[1280,13824] reduce-scatter(d), dimensions={0}, replica_groups={{0,1,2,3}}, channel_id=1, use_global_device_ids=true, to_apply=sum
 })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kDense));
-  ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      RunHloPass(DotReduceScatterRewriter(/*nvlink_slice_size=*/2),
-                 module.get()));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunHloPass(DotReduceScatterRewriter(), module.get()));
   EXPECT_FALSE(changed);
 }
 
