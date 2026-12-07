@@ -176,9 +176,7 @@ class RocmComputeCapability {
   static constexpr absl::string_view kGfx1250[] = {"gfx1250", "gfx1250-strict"};
   bool gfx1250() const { return IsThisGfxInAnyList(kGfx1250); }
 
-  bool rdna() const {
-      return IsThisGfxInAnyList(kRdnaGfxVersions);
-  }
+  bool rdna() const { return IsThisGfxInAnyList(kRdnaGfxVersions); }
 
   bool has_nhwc_layout_support() const { return gfx9_mi100_or_later(); }
 

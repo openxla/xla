@@ -13,11 +13,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <gtest/gtest.h>
-
 #include <string>
 #include <tuple>
 
+#include <gtest/gtest.h>
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
@@ -183,10 +182,8 @@ TEST_P(DotAlgorithmSupportTest, AlgorithmIsSupportedFromCudaCapability) {
     }
   } else if (const auto* rcc = gpu_cc.rocm_compute_capability()) {
     is_algorithm_supported = xla::algorithm_util::IsSupportedDotAlgorithmOnGpu(
-      params.algorithm,
-      gpu_cc,
-      params.lhs_storage_type, params.rhs_storage_type,
-      params.output_storage_type);
+        params.algorithm, gpu_cc, params.lhs_storage_type,
+        params.rhs_storage_type, params.output_storage_type);
     if (params.backend_restriction == BackendRestriction::kTritonOnly) {
       GTEST_SKIP() << "TODO: Triton unsupported in ROCm";
     }
