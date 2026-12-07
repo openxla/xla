@@ -57,7 +57,6 @@ limitations under the License.
 #include "xla/codegen/intrinsic/cpp/atan_ll.h"
 #include "xla/codegen/intrinsic/cpp/custom_cpp_intrinsics_ll.h"
 #include "xla/codegen/intrinsic/cpp/exp2_ll.h"
-#include "xla/codegen/intrinsic/cpp/expm1_ll.h"
 #include "xla/codegen/intrinsic/cpp/trig_ll.h"
 #include "xla/codegen/intrinsic/cpp/ynnpack_unary_ll.h"
 #include "xla/codegen/intrinsic/intrinsic.h"
@@ -65,7 +64,9 @@ limitations under the License.
 
 namespace xla::codegen {
 
-bool AreCppGenIntrinsicsAvailable() { return !::llvm_ir::kExpm1LlIr.empty(); }
+bool AreCppGenIntrinsicsAvailable() {
+  return !::llvm_ir::kYnnpackUnaryLlIr.empty();
+}
 
 std::vector<CppGenIntrinsicLibrary> GetCppGenLibraries(
     const intrinsics::IntrinsicOptions& options) {
@@ -78,19 +79,16 @@ std::vector<CppGenIntrinsicLibrary> GetCppGenLibraries(
   }
   static constexpr absl::string_view kAtanFns[] = {"atan"};
   static constexpr absl::string_view kExp2Fns[] = {"exp2"};
-  static constexpr absl::string_view kExpm1Fns[] = {"expm1"};
   static constexpr absl::string_view kCustomFns[] = {"sin", "cos"};
   static constexpr absl::string_view kTrigFns[] = {"sinh", "cosh", "asin",
                                                    "acos"};
-  static constexpr absl::string_view kYnnpackFns[] = {"log", "log1p"};
+  static constexpr absl::string_view kYnnpackFns[] = {"exp", "expm1", "log",
+                                                      "log1p"};
   if (!::llvm_ir::kAtanLlIr.empty()) {
     libraries.emplace_back(::llvm_ir::kAtanLlIr, "atan", kAtanFns);
   }
   if (!::llvm_ir::kExp2LlIr.empty()) {
     libraries.emplace_back(::llvm_ir::kExp2LlIr, "exp2", kExp2Fns);
-  }
-  if (!::llvm_ir::kExpm1LlIr.empty()) {
-    libraries.emplace_back(::llvm_ir::kExpm1LlIr, "expm1", kExpm1Fns);
   }
   if (!::llvm_ir::kCustomCppIntrinsicsLlIr.empty()) {
     libraries.emplace_back(::llvm_ir::kCustomCppIntrinsicsLlIr,
