@@ -21,6 +21,7 @@ limitations under the License.
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <utility>
@@ -670,19 +671,25 @@ TEST_F(HloEvaluatorTest, DoesNegateR2DifferentResultLayout) {
   TestUnaryOp(HloOpcode::kNegate, std::move(expected), std::move(operand));
 }
 TEST_P(HloEvaluatorBf16Test, DoesCosR2) {
-  auto operand = LiteralUtil::CreateR2<float>({{0, M_PI}, {-M_PI, 2 * M_PI}});
+  auto operand = LiteralUtil::CreateR2<float>(
+      {{0, std::numbers::pi_v<float>},
+       {-std::numbers::pi_v<float>, 2 * std::numbers::pi_v<float>}});
   auto expected = LiteralUtil::CreateR2<float>({{1, -1}, {-1, 1}});
   TestUnaryOp(HloOpcode::kCos, std::move(expected), std::move(operand),
               use_bfloat16_ ? 0.031250 : 9.5367431640625E-7);
 }
 TEST_P(HloEvaluatorBf16Test, DoesSinR2) {
-  auto operand = LiteralUtil::CreateR2<float>({{0, M_PI}, {-M_PI, 2 * M_PI}});
+  auto operand = LiteralUtil::CreateR2<float>(
+      {{0, std::numbers::pi_v<float>},
+       {-std::numbers::pi_v<float>, 2 * std::numbers::pi_v<float>}});
   auto expected = LiteralUtil::CreateR2<float>({{0, 0}, {0, 0}});
   TestUnaryOp(HloOpcode::kSin, std::move(expected), std::move(operand),
               use_bfloat16_ ? 0.031250 : 9.5367431640625E-7);
 }
 TEST_P(HloEvaluatorBf16Test, DoesTanR2) {
-  auto operand = LiteralUtil::CreateR2<float>({{0, M_PI}, {-M_PI, 2 * M_PI}});
+  auto operand = LiteralUtil::CreateR2<float>(
+      {{0, std::numbers::pi_v<float>},
+       {-std::numbers::pi_v<float>, 2 * std::numbers::pi_v<float>}});
   auto expected = LiteralUtil::CreateR2<float>({{0, 0}, {0, 0}});
   TestUnaryOp(HloOpcode::kTan, std::move(expected), std::move(operand),
               use_bfloat16_ ? 0.031250 : 9.5367431640625E-7);
@@ -7380,6 +7387,32 @@ TEST_F(HloEvaluatorTest, ConvertC128ToC64) {
       LiteralUtil::CreateR1<std::complex<float>>({2.f, 4.f, 6.f});
   TF_ASSERT_OK_AND_ASSIGN(
       Literal result, HloEvaluator().Evaluate(*m_->entry_computation(), {}));
+  EXPECT_TRUE(LiteralTestUtil::Equal(expected, result));
+}
+
+TEST_F(HloEvaluatorTest, ConvertNonStandardPred) {
+  constexpr absl::string_view kHloText = R"(
+  HloModule m
+
+  ENTRY main {
+    raw = u8[4] constant({0, 1, 2, 255})
+    p = pred[4] bitcast-convert(raw)
+    to_u8 = u8[4] convert(p)
+    to_s8 = s8[4] convert(p)
+    to_s32 = s32[4] convert(p)
+    to_f32 = f32[4] convert(p)
+    ROOT result = (u8[4], s8[4], s32[4], f32[4]) tuple(
+        to_u8, to_s8, to_s32, to_f32)
+  }
+  )";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(Literal result,
+                       HloEvaluator().Evaluate(*m_->entry_computation(), {}));
+  Literal expected = LiteralUtil::MakeTupleOwned(
+      LiteralUtil::CreateR1<uint8_t>({0, 1, 1, 1}),
+      LiteralUtil::CreateR1<int8_t>({0, 1, 1, 1}),
+      LiteralUtil::CreateR1<int32_t>({0, 1, 1, 1}),
+      LiteralUtil::CreateR1<float>({0.0f, 1.0f, 1.0f, 1.0f}));
   EXPECT_TRUE(LiteralTestUtil::Equal(expected, result));
 }
 

@@ -48,7 +48,7 @@ cc_library(
     name = "allocator_config",
     srcs = ["allocator_config.cc"],
     hdrs = ["allocator_config.h"],
-    visibility = internal_visibility([":legacy_gpu_client_users"]),
+    visibility = ["//visibility:public"],
     deps = [
         "//xla/tsl/framework:allocator",
         "@com_google_absl//absl/status",
@@ -302,7 +302,6 @@ cc_library(
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/functional:any_invocable",
-        "@com_google_absl//absl/functional:bind_front",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
@@ -459,6 +458,7 @@ xla_test(
         ":se_gpu_pjrt_client",
         ":se_gpu_pjrt_client_test_lib",
         "//xla/pjrt:pjrt_client_test_common",
+        "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/tsl/platform:test_main",
     ],
 )
@@ -478,6 +478,7 @@ xla_test(
     tags = ["nofixdeps"],
     use_legacy_runtime = True,
     deps = [
+        ":allocator_config",
         ":se_gpu_pjrt_client",
         ":se_gpu_pjrt_client_test_lib",
         ":se_gpu_topology_description",
@@ -513,7 +514,6 @@ xla_test(
         "//xla/pjrt:pjrt_executable",
         "//xla/pjrt:raw_buffer",
         "//xla/pjrt:strided_gather",
-        "//xla/pjrt/plugin/xla_gpu:xla_gpu_allocator_config",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/pjrt/profiling:device_time_measurement",
         "//xla/pjrt/proto:compile_options_proto_cc",
@@ -540,6 +540,7 @@ xla_test(
         "//xla/tsl/platform:env",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:statusor",
+        "//xla/tsl/testing:temporary_directory",
         "//xla/util/split_proto:split_executable_and_options_writer",
         "//xla/util/split_proto:split_proto_reader",
         "@com_google_absl//absl/algorithm:container",
@@ -570,6 +571,7 @@ xla_test(
         "@riegeli//riegeli/bytes:string_reader",
         "@riegeli//riegeli/bytes:string_writer",
         "@tsl//tsl/platform",
+        "@tsl//tsl/platform:path",
         "@tsl//tsl/platform:platform_port",
     ] + if_cuda([
         "//xla/stream_executor/cuda:cuda_compute_capability",
@@ -586,6 +588,16 @@ xla_test(
 xla_test(
     name = "se_gpu_pjrt_client_multi_gpu_test",
     srcs = ["se_gpu_pjrt_client_multi_gpu_test.cc"],
+    backend_env = {
+        gpu: {
+            # Due to b/590583645.
+            "XLA_FLAGS": "--xla_gpu_memory_fraction_policy=0.1",
+        }
+        for gpu in [
+            "gb300",
+            "vr_nvl72",
+        ]
+    },
     backends = GPU_DEFAULT_BACKENDS,
     shard_count = 3,
     tags = [
@@ -802,6 +814,7 @@ xla_test(
         "//xla/tools:benchmarks/hlo/nv_maxtext_1n1g_jit_train_step_before_optimization.hlo",
     ],
     deps = [
+        ":allocator_config",
         ":se_gpu_pjrt_client",
         "//xla:literal",
         "//xla:shape_util",
@@ -814,7 +827,6 @@ xla_test(
         "//xla/pjrt:mlir_to_hlo",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_executable",
-        "//xla/pjrt/plugin/xla_gpu:xla_gpu_allocator_config",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/pjrt/proto:compile_options_proto_cc",
         "//xla/pjrt/se:stream_executor_executable",
@@ -1157,6 +1169,7 @@ xla_cc_test(
         ":se_gpu_topology_description",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
+        "//xla/pjrt:host_memory_spaces",
         "//xla/pjrt:pjrt_common",
         "//xla/pjrt:pjrt_compiler",
         "//xla/pjrt:pjrt_device_description",

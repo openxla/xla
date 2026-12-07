@@ -39,7 +39,6 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -1144,8 +1143,7 @@ StreamExecutorGpuRawClient::CrossHostReceiveBuffersInto(
             notifier(PjRtCrossHostRecvState{
                 /*descriptors=*/std::move(serialized_descriptors),
                 /*cancel_notifier=*/
-                absl::bind_front(&CrossHostRecvState::NotifyCancellation,
-                                 state),
+                std::bind_front(&CrossHostRecvState::NotifyCancellation, state),
             });
 
             return state->futures();
@@ -1269,11 +1267,12 @@ class GpuExternalDmaAccess : public PjRtRawBufferInterface::ExternalDmaAccess {
  public:
   GpuExternalDmaAccess(tsl::AsyncValueRef<RawSEDeviceMemory> device_buffer,
                        std::shared_ptr<se::gpu::DmaBuf> dma_buf,
-                       uint64_t offset, uint64_t size)
+                       uint64_t offset, uint64_t size, uint64_t region_id)
       : ExternalDmaAccess(PjRtRawBufferInterface::ExternalDmaInfo{
             /*fd=*/dma_buf->fd(),
             /*offset=*/offset,
             /*size=*/size,
+            /*region_id=*/region_id,
         }),
         device_buffer_(std::move(device_buffer)),
         dma_buf_(std::move(dma_buf)) {}
@@ -1347,19 +1346,20 @@ StreamExecutorGpuRawClient::AcquireExternalDmaAccess(
     if (!event) {
       // The sync point has already passed, so the memory may be accessed now.
       result.emplace(std::move(device_buffer), std::move(exported->dma_buf),
-                     exported->offset, mem.size());
+                     exported->offset, mem.size(), exported->region_id);
       return;
     }
     event.AndThen([event, result = std::move(result),
                    device_buffer = std::move(device_buffer),
                    dma_buf = std::move(exported->dma_buf),
-                   offset = exported->offset, size = mem.size()]() mutable {
+                   offset = exported->offset, size = mem.size(),
+                   region_id = exported->region_id]() mutable {
       if (event.IsError()) {
         result.SetError(event.GetError());
         return;
       }
-      result.emplace(std::move(device_buffer), std::move(dma_buf), offset,
-                     size);
+      result.emplace(std::move(device_buffer), std::move(dma_buf), offset, size,
+                     region_id);
     });
   });
   return result;
@@ -2201,7 +2201,7 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
     std::unique_ptr<StreamExecutorGpuRawClient> raw_client,
     std::shared_ptr<KeyValueStoreInterface> kv_store,
     std::shared_ptr<xla::StreamExecutorGpuTopologyDescription> topology,
-    std::optional<int> num_processes) {
+    std::optional<int> num_processes, bool enable_swap_memory_space) {
   std::string platform_version =
       GpuPlatformVersionFromDevices(raw_client.get(), devices);
   PjRtPluginAttributes attrs;
@@ -2224,6 +2224,7 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
   std::vector<std::unique_ptr<PjRtMemorySpace>> memory_spaces;
   const int basePinnedId = devices.size();
   const int baseUnpinnedId = 2 * devices.size();
+  const int baseSwapId = 3 * devices.size();
   for (auto& device : devices) {
     device->SetClient(result.get());
     if (device->IsAddressable()) {
@@ -2242,6 +2243,12 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
           baseUnpinnedId + id, device.get());
       device->AttachMemorySpace(unpinned.get());
       memory_spaces.push_back(std::move(unpinned));
+      if (enable_swap_memory_space) {
+        auto swap =
+            std::make_unique<SwapMemorySpace>(baseSwapId + id, device.get());
+        device->AttachMemorySpace(swap.get());
+        memory_spaces.push_back(std::move(swap));
+      }
     }
     devices_copy.push_back(std::move(device));
   }
@@ -2471,7 +2478,8 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
   return MakeStreamExecutorGpuClient(
       pjrt_platform_name, std::move(devices_and_topology.devices),
       options.node_id, std::move(raw_client), std::move(kv_store),
-      std::move(devices_and_topology.topology), options.num_nodes);
+      std::move(devices_and_topology.topology), options.num_nodes,
+      options.enable_swap_memory_space);
 }
 
 absl::StatusOr<std::unique_ptr<PjRtClient>> GetSharedStreamExecutorGpuClient(
@@ -2546,7 +2554,7 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetSharedStreamExecutorGpuClient(
       /*process_index=*/options.node_id, std::move(raw_client),
       std::move(kv_store),
       /*topology=*/std::move(devices_and_topology.topology),
-      /*num_nodes=*/options.num_nodes);
+      /*num_processes=*/options.num_nodes, options.enable_swap_memory_space);
 }
 
 absl::Status ExchangeEmptyStreamExecutorGpuTopology(

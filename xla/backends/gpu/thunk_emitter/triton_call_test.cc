@@ -33,7 +33,7 @@ std::string BackendConfig(const std::string& extra_attrs) {
   if (!extra_attrs.empty()) {
     config += ", " + extra_attrs;
   }
-  config += "}";
+  config += '}';
   return config;
 }
 

@@ -250,6 +250,10 @@ message DebugOptions {
   // XLA:CPU optimization preset.
   optional CpuOptPreset xla_cpu_opt_preset = 467;
 
+  // When true, XLA:CPU bundles all compiled kernels into a single shared
+  // object.
+  optional bool xla_cpu_aot_emit_shared_object = 594;
+
   // The number of seconds to wait before terminating a rendezvous call
   optional int32 xla_cpu_collective_call_terminate_timeout_seconds = 417;
 
@@ -573,7 +577,7 @@ message DebugOptions {
   // Enable NCCL symmetric buffers for specific collectives and sizes.
   // Example:
   // --xla_gpu_use_symmetric_memory_for_collectives=allreduce:1024:0,alltoall:1024,allgather
-  repeated CollectiveFilter xla_gpu_use_symmetric_memory_for_collectives = 593;
+  repeated CollectiveFilter xla_gpu_use_symmetric_memory_for_collectives = 595;
 
   // Preferred autotuner backend. If set and the preferred backend generates
   // valid configs for an instruction, the autotuner will pick a config from
@@ -2032,7 +2036,9 @@ message DebugOptions {
 
   // Lowers eligible associative kScan instructions to Triton fusions
   // (ScanRewriterTriton).
-  optional bool xla_gpu_experimental_enable_triton_scan = 562;
+  // TODO(b/469020791): Remove this flag.
+  optional bool xla_gpu_experimental_enable_triton_scan = 562
+      [deprecated = true];
 
   // If true, enables experimental thread-block specialized horizontal fusion of
   // independent small-grid GPU kernels.
@@ -2116,9 +2122,9 @@ message DebugOptions {
   optional bool xla_fail_on_autotune_cache_miss = 583;
 
   // If true, enables RAFT select_k Radix paths for U64-packed stable TopK.
-  // TODO(b/409009349): Enable by default after 2026-11-28 once the 14-day GPU
-  // AOT forward-compatibility window for U64 segmented radix sort has elapsed.
-  optional bool xla_gpu_experimental_enable_raft_u64_radix = 584;
+  // TODO(b/409009349): Remove this flag.
+  optional bool xla_gpu_experimental_enable_raft_u64_radix = 584
+      [deprecated = true];
 
   optional string xla_gpu_compileiq_db_path = 588;
 
@@ -2126,7 +2132,29 @@ message DebugOptions {
   // (MI350). Default false.
   optional bool xla_gpu_enable_nontemporal_hints = 591;
 
-  // Next id: 594
+  // Controls whether temporary buffers may share `maybe_live_out` output
+  // allocations during GPU buffer assignment. Output buffers get new addresses
+  // across executions, so sharing them with temporaries forces command buffers
+  // (CUDA graphs) to update and re-capture unrelated ops on every step. Keeping
+  // temporaries in the temp heap avoids these updates. May increase peak device
+  // memory usage.
+  enum TempBufferMode {
+    TEMP_BUFFER_MODE_UNSPECIFIED = 0;
+    // Allow temporary buffers to share output allocations.
+    TEMPS_MAY_SHARE_OUTPUTS = 1;
+    // Keep temporary buffers out of all `maybe_live_out` allocations, including
+    // parameter-aliased (`input_output_alias`) outputs.
+    ISOLATE_TEMPS_FROM_ALL_OUTPUTS = 2;
+    // Keep temporary buffers out of non-donated `maybe_live_out` allocations
+    // while preserving temp reuse in donated (`input_output_alias`) outputs,
+    // whose addresses are assumed stable across steps. If a `kMayAlias`
+    // donation is declined at runtime, a fresh copy is allocated and temps
+    // sharing it will still trigger command-buffer updates.
+    ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS = 3;
+  }
+  optional TempBufferMode xla_gpu_experimental_temp_buffer_mode = 593;
+
+  // Next id: 596
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

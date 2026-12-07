@@ -252,7 +252,6 @@ class BufferAllocation {
       return index() == other.index() && offset_ == other.offset_ &&
              size_ == other.size_;
     }
-    bool operator!=(const Slice& other) const { return !(*this == other); }
     bool operator<(const Slice& other) const {
       if (index() != other.index()) {
         return index() < other.index();
@@ -339,9 +338,6 @@ class BufferAllocation {
 
   bool operator==(const BufferAllocation& other) const {
     return index_ == other.index_;
-  }
-  bool operator!=(const BufferAllocation& other) const {
-    return !(*this == other);
   }
   bool operator<(const BufferAllocation& other) const {
     return index() < other.index();
@@ -459,6 +455,18 @@ class BufferAssignment {
     std::vector<const HloValue*> cross_color_buffers;
     bool has_must_not_live_out_value = false;
     size_t must_not_live_out_checked_count = 0;
+    // Common byte offset of all assigned buffers when
+    // `all_buffers_at_same_offset` is true.
+    int64_t common_offset = 0;
+    bool all_buffers_at_same_offset = true;
+    bool has_zero_fixed_offset_buffer = false;
+    // True if any fixed-offset buffer in this allocation has a non-zero
+    // required offset or was placed at a non-zero actual offset.
+    bool has_nonzero_fixed_offset_buffer = false;
+    bool has_non_fixed_offset_buffer = false;
+    bool has_fixed_offset_buffer() const {
+      return has_zero_fixed_offset_buffer || has_nonzero_fixed_offset_buffer;
+    }
   };
 
   // This is a think wrapper around BufferIsolationConfig. Please see the
@@ -978,10 +986,12 @@ class BufferAssignment {
 
   // Combines allocations of temporary buffers into one big BufferAllocation.
   absl::Status CombineTempAllocations(
-      std::optional<BufferValue::Color> temp_buffer_color,
-      std::optional<std::function<std::optional<int64_t>(
-          const HloAliasAnalysis&, const HloInstruction*, const ShapeIndex&)>>
-          fixed_offset = std::nullopt);
+      std::optional<BufferValue::Color> temp_buffer_color);
+
+  void set_fixed_offset_for_buffer(
+      absl::Span<const std::optional<int64_t>> fixed_offset_for_buffer) {
+    fixed_offset_for_buffer_ = fixed_offset_for_buffer;
+  }
 
   // Computes stats for the assignment, to be retrieved by GetStats.
   void ComputeSummaryStats();
@@ -993,6 +1003,9 @@ class BufferAssignment {
   // The vector of buffer allocations. Indexed by BufferAllocation::Index.
   std::vector<BufferAllocation> allocations_;
   std::vector<AllocationValues> allocation_values_;
+  // Non-owning view into BufferAssigner::fixed_offset_for_buffer_, populated
+  // only during BufferAssigner::CreateAssignment and cleared before return.
+  absl::Span<const std::optional<int64_t>> fixed_offset_for_buffer_;
 
   // The total size of all temporary buffers.
   int64_t temp_allocation_total_size_ = 0;
@@ -1148,6 +1161,10 @@ class BufferAssigner {
     // live out of a computation.
     std::optional<MustNotLiveOut> must_not_live_out;
 
+    // If true, keeps non-live-out buffers out of non-parameter-aliased
+    // maybe_live_out allocations (and vice versa).
+    bool isolate_temps_from_non_donated_outputs = false;
+
     // Optional callbacks to override live-range interference analysis between
     // two buffer values (e.g. for target-specific concurrency or barriers).
     std::optional<LiveRangeInterferenceOptions> live_range_interference_options;
@@ -1300,6 +1317,10 @@ class BufferAssigner {
 
   // Tries to assign the given instruction to the given buffer. Returns if the
   // assignment was successful.
+  //
+  // REQUIRES: When `opts_.fixed_offset` is set, `CreateAssignment` must have
+  // been called for `assignment->alias_analysis()` to populate the
+  // precomputed fixed-offset tables.
   absl::StatusOr<bool> MaybeAssignBuffer(BufferAllocation* allocation,
                                          const HloBuffer& buffer,
                                          BufferAssignment* assignment);
@@ -1481,8 +1502,23 @@ class BufferAssigner {
   SplitBuffersByColor(
       const absl::flat_hash_set<const HloValue*>& buffers) const;
 
+  // Precomputes required fixed offsets for all HloBuffers in `alias_analysis`
+  // when `opts_.fixed_offset` is set. Validates that aliased HloValues in the
+  // same HloBuffer do not have conflicting or negative fixed-offset
+  // requirements, and leaves the precomputed table empty when no buffer
+  // requires a fixed offset.
+  absl::Status PrecomputeFixedOffsets(const HloAliasAnalysis& alias_analysis);
+
+  std::optional<int64_t> GetRequiredFixedOffset(
+      const HloBuffer& hlo_buffer) const;
+
   const AliasInfo* alias_info_;
   Options opts_;
+
+  // Dense table of precomputed fixed offsets indexed by HloBuffer::Id.
+  // Populated once in CreateAssignment when at least one buffer has a fixed
+  // offset; empty otherwise (serving as an O(1) fast-path guard).
+  std::vector<std::optional<int64_t>> fixed_offset_for_buffer_;
 
   BufferAssigner(const BufferAssigner&) = delete;
   BufferAssigner& operator=(const BufferAssigner&) = delete;

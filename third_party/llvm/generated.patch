@@ -1,16 +1,886 @@
 Auto generated patch. Do not edit or delete it, even if empty.
-diff -ruN --strip-trailing-cr a/llvm/test/ThinLTO/X86/devirt_speculative.ll b/llvm/test/ThinLTO/X86/devirt_speculative.ll
---- a/llvm/test/ThinLTO/X86/devirt_speculative.ll
-+++ b/llvm/test/ThinLTO/X86/devirt_speculative.ll
-@@ -47,7 +47,7 @@
- ; RUN:   | FileCheck %s --check-prefix=DIST
+diff -ruN --strip-trailing-cr a/llvm/docs/LangRef.md b/llvm/docs/LangRef.md
+--- a/llvm/docs/LangRef.md
++++ b/llvm/docs/LangRef.md
+@@ -1564,9 +1564,7 @@
  
- ; Index based WPD, legacy ThinLTOCodeGenerator
--; RUN: llvm-lto -thinlto-action=run -devirtualize-speculatively %t6.o --thinlto-save-temps=%t8. --pass-remarks=. --exported-symbol=test --exported-symbol=_ZN1A1fEv --exported-symbol=_ZTV1A 2>&1 | FileCheck %s --check-prefix=REMARK
-+; RUN: llvm-lto -thinlto-action=run -lto-discard-value-names=false -devirtualize-speculatively %t6.o --thinlto-save-temps=%t8. --pass-remarks=. --exported-symbol=test --exported-symbol=_ZN1A1fEv --exported-symbol=_ZTV1A 2>&1 | FileCheck %s --check-prefix=REMARK
- ; RUN: llvm-dis %t8.0.4.opt.bc -o - | FileCheck %s
+     Additionally, it is possible to specify that some components are only
+     captured in certain locations. Currently only the return value (`ret`)
+-    and other (default) locations are supported. Components that are captured
+-    only through the return value require the function's return type to be a
+-    pointer.
++    and other (default) locations are supported.
  
- ; INDEX: wpdRes: (kind: speculative, singleImplName: "_ZN1A1fEv")
+     The {ref}`pointer capture section <pointercapture>` discusses these semantics
+     in more detail.
+diff -ruN --strip-trailing-cr a/llvm/include/llvm/IR/Attributes.h b/llvm/include/llvm/IR/Attributes.h
+--- a/llvm/include/llvm/IR/Attributes.h
++++ b/llvm/include/llvm/IR/Attributes.h
+@@ -1515,12 +1515,6 @@
+ /// Update min-legal-vector-width if it is in Attribute and less than Width.
+ LLVM_ABI void updateMinLegalVectorWidthAttr(Function &Fn, uint64_t Width);
+ 
+-/// Adjust the parameter attributes \p ParamAttrs for a function or call site
+-/// whose return type becomes \p RetTy. If the new return type is no longer a
+-/// pointer, a function parameter cannot be captured through the return value
+-/// anymore. Thus, strip the return-only components from its captures attribute.
+-[[nodiscard]] LLVM_ABI AttributeSet dropRetOnlyCaptureComponents(
+-    LLVMContext &C, AttributeSet ParamAttrs, Type *RetTy);
+ } // end namespace AttributeFuncs
+ 
+ } // end namespace llvm
+diff -ruN --strip-trailing-cr a/llvm/lib/IR/Attributes.cpp b/llvm/lib/IR/Attributes.cpp
+--- a/llvm/lib/IR/Attributes.cpp
++++ b/llvm/lib/IR/Attributes.cpp
+@@ -2881,15 +2881,3 @@
+       Fn.addFnAttr("min-legal-vector-width", llvm::utostr(Width));
+   }
+ }
+-
+-AttributeSet AttributeFuncs::dropRetOnlyCaptureComponents(
+-    LLVMContext &C, AttributeSet ParamAttrs, Type *RetTy) {
+-  if (RetTy->isPointerTy())
+-    return ParamAttrs;
+-  CaptureInfo CI = ParamAttrs.getCaptureInfo();
+-  if (capturesNothing(CI.getRetComponents() & ~CI.getOtherComponents()))
+-    return ParamAttrs;
+-  AttrBuilder B(C, ParamAttrs);
+-  B.addCapturesAttr(CaptureInfo(CI.getOtherComponents()));
+-  return AttributeSet::get(C, B);
+-}
+diff -ruN --strip-trailing-cr a/llvm/lib/IR/Verifier.cpp b/llvm/lib/IR/Verifier.cpp
+--- a/llvm/lib/IR/Verifier.cpp
++++ b/llvm/lib/IR/Verifier.cpp
+@@ -2703,14 +2703,6 @@
+       Check(i == FT->getNumParams() - 1,
+             "inalloca isn't on the last parameter!", V);
+     }
+-
+-    if (ArgAttrs.hasAttribute(Attribute::Captures)) {
+-      CaptureInfo CI = ArgAttrs.getCaptureInfo();
+-      bool HasRetOnlyCC =
+-          capturesAnything(CI.getRetComponents() & ~CI.getOtherComponents());
+-      Check(!HasRetOnlyCC || FT->getReturnType()->isPointerTy(),
+-            "Attribute 'captures(ret: ...)' requires a pointer return type", V);
+-    }
+   }
+ 
+   if (!Attrs.hasFnAttrs())
+diff -ruN --strip-trailing-cr a/llvm/lib/Target/AArch64/AArch64Combine.td b/llvm/lib/Target/AArch64/AArch64Combine.td
+--- a/llvm/lib/Target/AArch64/AArch64Combine.td
++++ b/llvm/lib/Target/AArch64/AArch64Combine.td
+@@ -419,48 +419,6 @@
+   (apply [{ applySplitStoreZero128(*${d}, MRI, B, Observer); }])
+ >;
+ 
+-// Keeping the low 64 or 32 bits of a 128-bit vector selects to a single fmov d
+-// or s, which clears the upper bits. Other vectors are viewed as v4i32, so that
+-// their low half is a v2i32 and their low 32 bits are lane 0.
+-def and_keep_low_64_v4i32 : GICombineRule<
+-  (defs root:$dst),
+-  (match (G_AND v4i32:$dst, $src, $mask),
+-         [{ return isVectorLowLaneMask(${mask}.getReg(), 64, MRI); }]),
+-  (apply (G_EXTRACT_SUBVECTOR v2i32:$lo, $src, 0),
+-         (G_CONCAT_VECTORS $dst, $lo, (v2i32 0)))>;
+-
+-def and_keep_low_64 : GICombineRule<
+-  (defs root:$dst),
+-  (match (G_AND $dst, $src, $mask),
+-         [{ return MRI.getType(${dst}.getReg()).getScalarSizeInBits() != 32 &&
+-                   isVectorLowLaneMask(${mask}.getReg(), 64, MRI); }]),
+-  (apply (G_BITCAST v4i32:$view, $src),
+-         (G_EXTRACT_SUBVECTOR v2i32:$lo, $view, 0),
+-         (G_CONCAT_VECTORS v4i32:$cat, $lo, (v2i32 0)),
+-         (G_BITCAST $dst, $cat))>;
+-
+-def and_keep_low_32_v4i32 : GICombineRule<
+-  (defs root:$dst),
+-  (match (G_AND v4i32:$dst, $src, $mask),
+-         [{ return isVectorLowLaneMask(${mask}.getReg(), 32, MRI); }]),
+-  (apply (G_EXTRACT_VECTOR_ELT i32:$elt, $src, (i64 0)),
+-         (G_INSERT_VECTOR_ELT $dst, (v4i32 0), $elt, (i64 0)))>;
+-
+-def and_keep_low_32 : GICombineRule<
+-  (defs root:$dst),
+-  (match (G_AND $dst, $src, $mask),
+-         [{ return MRI.getType(${dst}.getReg()).getScalarSizeInBits() != 32 &&
+-                   isVectorLowLaneMask(${mask}.getReg(), 32, MRI); }]),
+-  (apply (G_BITCAST v4i32:$view, $src),
+-         (G_EXTRACT_VECTOR_ELT i32:$elt, $view, (i64 0)),
+-         (G_INSERT_VECTOR_ELT v4i32:$ins, (v4i32 0), $elt, (i64 0)),
+-         (G_BITCAST $dst, $ins))>;
+-
+-def and_keep_low_bits : GICombineGroup<[
+-  and_keep_low_64_v4i32, and_keep_low_64,
+-  and_keep_low_32_v4i32, and_keep_low_32
+-]>;
+-
+ def vector_sext_inreg_to_shift : GICombineRule<
+   (defs root:$d),
+   (match (G_SEXT_INREG $dst, $src, $imm):$d,
+@@ -504,7 +462,7 @@
+                         vector_sext_inreg_to_shift,
+                         unmerge_ext_to_unmerge, lower_mulv2s64,
+                         vector_unmerge_lowering, insertelt_nonconst,
+-                        unmerge_duplanes, and_keep_low_bits]> {
++                        unmerge_duplanes]> {
+ }
+ 
+ // Turn an AND whose constant mask clears exactly one lane into an insert of
+diff -ruN --strip-trailing-cr a/llvm/lib/Target/AArch64/GISel/AArch64PostLegalizerLowering.cpp b/llvm/lib/Target/AArch64/GISel/AArch64PostLegalizerLowering.cpp
+--- a/llvm/lib/Target/AArch64/GISel/AArch64PostLegalizerLowering.cpp
++++ b/llvm/lib/Target/AArch64/GISel/AArch64PostLegalizerLowering.cpp
+@@ -1509,33 +1509,6 @@
+       MI, 0,
+       DstTy.changeElementCount(DstTy.getElementCount().divideCoefficientBy(2)));
+ }
+-
+-/// \returns true if \p MaskReg is a 128-bit constant vector whose low lanes are
+-/// all ones up to \p KeptBits bits, and whose other lanes are all zeros.
+-static bool isVectorLowLaneMask(Register MaskReg, unsigned KeptBits,
+-                                const MachineRegisterInfo &MRI) {
+-  LLT Ty = MRI.getType(MaskReg);
+-  if (!Ty.isFixedVector() || Ty.getSizeInBits() != 128)
+-    return false;
+-  auto *Mask = getOpcodeDef<GBuildVector>(MaskReg, MRI);
+-  if (!Mask)
+-    return false;
+-  unsigned EltBits = Ty.getScalarSizeInBits();
+-  // The kept bits must be whole lanes.
+-  if (KeptBits % EltBits)
+-    return false;
+-  unsigned NumKept = KeptBits / EltBits;
+-  for (unsigned I = 0, E = Ty.getNumElements(); I != E; ++I) {
+-    auto C = getIConstantVRegValWithLookThrough(Mask->getSourceReg(I), MRI);
+-    if (!C)
+-      return false;
+-    // Only the low EltBits of each element matter.
+-    APInt V = C->Value.zextOrTrunc(EltBits);
+-    if (I < NumKept ? !V.isAllOnes() : !V.isZero())
+-      return false;
+-  }
+-  return true;
+-}
+ 
+ class AArch64PostLegalizerLoweringImpl : public Combiner {
+ protected:
+diff -ruN --strip-trailing-cr a/llvm/lib/Target/Hexagon/HexagonGlobalScheduler.cpp b/llvm/lib/Target/Hexagon/HexagonGlobalScheduler.cpp
+--- a/llvm/lib/Target/Hexagon/HexagonGlobalScheduler.cpp
++++ b/llvm/lib/Target/Hexagon/HexagonGlobalScheduler.cpp
+@@ -4877,8 +4877,7 @@
+ 
+   LLVM_DEBUG(dbgs() << "\n\tTry Multiple candidates: \n");
+ 
+-  std::sort(CurrentState.PullUpCandidates.begin(),
+-            CurrentState.PullUpCandidates.end(), PullUpCandidateSorter());
++  llvm::stable_sort(CurrentState.PullUpCandidates, PullUpCandidateSorter());
+   LLVM_DEBUG(CurrentState.dump());
+   // Iterate through candidates in sorted order.
+   for (SmallVector<PullUpCandidate *, 4>::iterator
+diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp b/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
+--- a/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
++++ b/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
+@@ -716,7 +716,6 @@
+ 
+   // Start by computing a new prototype for the function, which is the same as
+   // the old function, but has fewer arguments and a different return type.
+-  LLVMContext &Ctx = F->getContext();
+   FunctionType *FTy = F->getFunctionType();
+   std::vector<Type *> Params;
+ 
+@@ -822,13 +821,13 @@
+       NRetTy = RetTypes.front();
+     else if (RetTypes.empty())
+       // No return types? Make it void, but only if we didn't use to return {}.
+-      NRetTy = Type::getVoidTy(Ctx);
++      NRetTy = Type::getVoidTy(F->getContext());
+   }
+ 
+   assert(NRetTy && "No new return type found?");
+ 
+   // The existing function return attributes.
+-  AttrBuilder RAttrs(Ctx, PAL.getRetAttrs());
++  AttrBuilder RAttrs(F->getContext(), PAL.getRetAttrs());
+ 
+   // Remove any incompatible attributes, but only if we removed all return
+   // values. Otherwise, ensure that we don't have any conflicting attributes
+@@ -841,19 +840,16 @@
+                AttributeFuncs::typeIncompatible(NRetTy, PAL.getRetAttrs())) &&
+            "Return attributes no longer compatible?");
+ 
+-  AttributeSet RetAttrs = AttributeSet::get(Ctx, RAttrs);
++  AttributeSet RetAttrs = AttributeSet::get(F->getContext(), RAttrs);
+ 
+   // Strip allocsize attributes. They might refer to the deleted arguments.
+   AttributeSet FnAttrs =
+-      PAL.getFnAttrs().removeAttribute(Ctx, Attribute::AllocSize);
+-
+-  // Strip ret-only captures attribute if the new return type is not a pointer.
+-  for (AttributeSet &Attrs : ArgAttrVec)
+-    Attrs = AttributeFuncs::dropRetOnlyCaptureComponents(Ctx, Attrs, NRetTy);
++      PAL.getFnAttrs().removeAttribute(F->getContext(), Attribute::AllocSize);
+ 
+   // Reconstruct the AttributesList based on the vector we constructed.
+   assert(ArgAttrVec.size() == Params.size());
+-  AttributeList NewPAL = AttributeList::get(Ctx, FnAttrs, RetAttrs, ArgAttrVec);
++  AttributeList NewPAL =
++      AttributeList::get(F->getContext(), FnAttrs, RetAttrs, ArgAttrVec);
+ 
+   // Create the new function type based on the recomputed parameters.
+   FunctionType *NFTy = FunctionType::get(NRetTy, Params, FTy->isVarArg());
+@@ -884,10 +880,10 @@
+ 
+     // Adjust the call return attributes in case the function was changed to
+     // return void.
+-    AttrBuilder RAttrs(Ctx, CallPAL.getRetAttrs());
++    AttrBuilder RAttrs(F->getContext(), CallPAL.getRetAttrs());
+     RAttrs.remove(
+         AttributeFuncs::typeIncompatible(NRetTy, CallPAL.getRetAttrs()));
+-    AttributeSet RetAttrs = AttributeSet::get(Ctx, RAttrs);
++    AttributeSet RetAttrs = AttributeSet::get(F->getContext(), RAttrs);
+ 
+     // Declare these outside of the loops, so we can reuse them for the second
+     // loop, which loops the varargs.
+@@ -907,8 +903,8 @@
+           // attributes on function declaration, but it's less clearly a win and
+           // this is not an expected case anyway
+           ArgAttrVec.push_back(AttributeSet::get(
+-              Ctx,
+-              AttrBuilder(Ctx, Attrs).removeAttribute(Attribute::Returned)));
++              F->getContext(), AttrBuilder(F->getContext(), Attrs)
++                                   .removeAttribute(Attribute::Returned)));
+         } else {
+           // Otherwise, use the original attributes.
+           ArgAttrVec.push_back(Attrs);
+@@ -920,20 +916,17 @@
+       Args.push_back(*I);
+       ArgAttrVec.push_back(CallPAL.getParamAttrs(Pi));
+     }
+-
+-    for (AttributeSet &Attrs : ArgAttrVec)
+-      Attrs = AttributeFuncs::dropRetOnlyCaptureComponents(Ctx, Attrs, NRetTy);
+ 
+     // Reconstruct the AttributesList based on the vector we constructed.
+     assert(ArgAttrVec.size() == Args.size());
+ 
+     // Again, be sure to remove any allocsize attributes, since their indices
+     // may now be incorrect.
+-    AttributeSet FnAttrs =
+-        CallPAL.getFnAttrs().removeAttribute(Ctx, Attribute::AllocSize);
++    AttributeSet FnAttrs = CallPAL.getFnAttrs().removeAttribute(
++        F->getContext(), Attribute::AllocSize);
+ 
+     AttributeList NewCallPAL =
+-        AttributeList::get(Ctx, FnAttrs, RetAttrs, ArgAttrVec);
++        AttributeList::get(F->getContext(), FnAttrs, RetAttrs, ArgAttrVec);
+ 
+     SmallVector<OperandBundleDef, 1> OpBundles;
+     CB.getOperandBundlesAsDefs(OpBundles);
+@@ -1065,7 +1058,8 @@
+         }
+         // Replace the return instruction with one returning the new return
+         // value (possibly 0 if we became void).
+-        auto *NewRet = ReturnInst::Create(Ctx, RetVal, RI->getIterator());
++        auto *NewRet =
++            ReturnInst::Create(F->getContext(), RetVal, RI->getIterator());
+         NewRet->setDebugLoc(RI->getDebugLoc());
+         RI->eraseFromParent();
+       }
+diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
+--- a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
++++ b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
+@@ -5672,10 +5672,8 @@
+     // type. Note that we made sure all incompatible ones are safe to drop.
+     AttributeMask IncompatibleAttrs = AttributeFuncs::typeIncompatible(
+         ParamTy, CallerPAL.getParamAttrs(i), AttributeFuncs::ASK_SAFE_TO_DROP);
+-    AttributeSet ParamAttrs =
+-        CallerPAL.getParamAttrs(i).removeAttributes(Ctx, IncompatibleAttrs);
+-    ArgAttrs.push_back(AttributeFuncs::dropRetOnlyCaptureComponents(
+-        Ctx, ParamAttrs, NewRetTy));
++    ArgAttrs.push_back(
++        CallerPAL.getParamAttrs(i).removeAttributes(Ctx, IncompatibleAttrs));
+   }
+ 
+   // If the function takes more arguments than the call was taking, add them
+diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp b/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
+--- a/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
++++ b/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
+@@ -413,19 +413,6 @@
+         *FailureReason = "Return type mismatch";
+       return false;
+     }
+-
+-  // Capture components that are captured through only the return value require
+-  // a pointer return type.
+-  if (!FuncRetTy->isPointerTy()) {
+-    for (unsigned I = 0, E = CB.arg_size(); I != E; ++I) {
+-      CaptureInfo CI = CB.getParamAttributes(I).getCaptureInfo();
+-      if (capturesAnything(CI.getRetComponents() & ~CI.getOtherComponents())) {
+-        if (FailureReason)
+-          *FailureReason = "captures(ret: ...) with non-pointer return type";
+-        return false;
+-      }
+-    }
+-  }
+ 
+   // The number of formal arguments of the callee.
+   unsigned NumParams = Callee->getFunctionType()->getNumParams();
+diff -ruN --strip-trailing-cr a/llvm/test/Assembler/captures.ll b/llvm/test/Assembler/captures.ll
+--- a/llvm/test/Assembler/captures.ll
++++ b/llvm/test/Assembler/captures.ll
+@@ -42,20 +42,20 @@
+   ret void
+ }
+ 
+-define ptr @test_ret(ptr captures(ret: address, provenance) %p) {
+-; CHECK-LABEL: define ptr @test_ret(
++define void @test_ret(ptr captures(ret: address, provenance) %p) {
++; CHECK-LABEL: define void @test_ret(
+ ; CHECK-SAME: ptr captures(ret: address, provenance) [[P:%.*]]) {
+-; CHECK-NEXT:    ret ptr %p
++; CHECK-NEXT:    ret void
+ ;
+-  ret ptr %p
++  ret void
+ }
+ 
+-define ptr @test_address_is_null_and_ret(ptr captures(address_is_null, ret: address, provenance) %p) {
+-; CHECK-LABEL: define ptr @test_address_is_null_and_ret(
++define void @test_address_is_null_and_ret(ptr captures(address_is_null, ret: address, provenance) %p) {
++; CHECK-LABEL: define void @test_address_is_null_and_ret(
+ ; CHECK-SAME: ptr captures(address_is_null, ret: address, provenance) [[P:%.*]]) {
+-; CHECK-NEXT:    ret ptr %p
++; CHECK-NEXT:    ret void
+ ;
+-  ret ptr %p
++  ret void
+ }
+ 
+ define void @test_address_and_ret_none(ptr captures(address, ret: none) %p) {
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AArch64/GlobalISel/postlegalizer-lowering-and-keep-low-bits.mir b/llvm/test/CodeGen/AArch64/GlobalISel/postlegalizer-lowering-and-keep-low-bits.mir
+--- a/llvm/test/CodeGen/AArch64/GlobalISel/postlegalizer-lowering-and-keep-low-bits.mir
++++ b/llvm/test/CodeGen/AArch64/GlobalISel/postlegalizer-lowering-and-keep-low-bits.mir
+@@ -1,201 +0,0 @@
+-# NOTE: Assertions have been autogenerated by utils/update_mir_test_checks.py UTC_ARGS: --version 6
+-# RUN: llc -mtriple aarch64 -run-pass=aarch64-postlegalizer-lowering %s -o - | FileCheck %s
+-
+----
+-name:            keep_low_64_v4s32
+-legalized:       true
+-body:             |
+-  bb.0:
+-    liveins: $q0
+-    ; CHECK-LABEL: name: keep_low_64_v4s32
+-    ; CHECK: liveins: $q0
+-    ; CHECK-NEXT: {{  $}}
+-    ; CHECK-NEXT: %src:_(<4 x i32>) = COPY $q0
+-    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
+-    ; CHECK-NEXT: [[BUILD_VECTOR:%[0-9]+]]:_(<2 x s32>) = G_BUILD_VECTOR [[C]](s32), [[C]](s32)
+-    ; CHECK-NEXT: [[EXTRACT_SUBVECTOR:%[0-9]+]]:_(<2 x s32>) = G_EXTRACT_SUBVECTOR %src(<4 x i32>), 0
+-    ; CHECK-NEXT: %and:_(<4 x i32>) = G_CONCAT_VECTORS [[EXTRACT_SUBVECTOR]](<2 x s32>), [[BUILD_VECTOR]](<2 x s32>)
+-    ; CHECK-NEXT: $q0 = COPY %and(<4 x i32>)
+-    ; CHECK-NEXT: RET_ReallyLR implicit $q0
+-    %src:_(<4 x i32>) = COPY $q0
+-    %ones:_(i32) = G_CONSTANT i32 -1
+-    %zero:_(i32) = G_CONSTANT i32 0
+-    %mask:_(<4 x i32>) = G_BUILD_VECTOR %ones(i32), %ones(i32), %zero(i32), %zero(i32)
+-    %and:_(<4 x i32>) = G_AND %src, %mask
+-    $q0 = COPY %and(<4 x i32>)
+-    RET_ReallyLR implicit $q0
+-...
+----
+-name:            keep_low_64_v8s16
+-legalized:       true
+-body:             |
+-  bb.0:
+-    liveins: $q0
+-    ; CHECK-LABEL: name: keep_low_64_v8s16
+-    ; CHECK: liveins: $q0
+-    ; CHECK-NEXT: {{  $}}
+-    ; CHECK-NEXT: %src:_(<8 x i16>) = COPY $q0
+-    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
+-    ; CHECK-NEXT: [[BUILD_VECTOR:%[0-9]+]]:_(<2 x s32>) = G_BUILD_VECTOR [[C]](s32), [[C]](s32)
+-    ; CHECK-NEXT: [[BITCAST:%[0-9]+]]:_(<4 x s32>) = G_BITCAST %src(<8 x i16>)
+-    ; CHECK-NEXT: [[EXTRACT_SUBVECTOR:%[0-9]+]]:_(<2 x s32>) = G_EXTRACT_SUBVECTOR [[BITCAST]](<4 x s32>), 0
+-    ; CHECK-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<4 x s32>) = G_CONCAT_VECTORS [[EXTRACT_SUBVECTOR]](<2 x s32>), [[BUILD_VECTOR]](<2 x s32>)
+-    ; CHECK-NEXT: %and:_(<8 x i16>) = G_BITCAST [[CONCAT_VECTORS]](<4 x s32>)
+-    ; CHECK-NEXT: $q0 = COPY %and(<8 x i16>)
+-    ; CHECK-NEXT: RET_ReallyLR implicit $q0
+-    %src:_(<8 x i16>) = COPY $q0
+-    %ones:_(i16) = G_CONSTANT i16 -1
+-    %zero:_(i16) = G_CONSTANT i16 0
+-    %mask:_(<8 x i16>) = G_BUILD_VECTOR %ones(i16), %ones(i16), %ones(i16), %ones(i16), %zero(i16), %zero(i16), %zero(i16), %zero(i16)
+-    %and:_(<8 x i16>) = G_AND %src, %mask
+-    $q0 = COPY %and(<8 x i16>)
+-    RET_ReallyLR implicit $q0
+-...
+----
+-name:            keep_low_32_v4s32
+-legalized:       true
+-body:             |
+-  bb.0:
+-    liveins: $q0
+-    ; CHECK-LABEL: name: keep_low_32_v4s32
+-    ; CHECK: liveins: $q0
+-    ; CHECK-NEXT: {{  $}}
+-    ; CHECK-NEXT: %src:_(<4 x i32>) = COPY $q0
+-    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s64) = G_CONSTANT i64 0
+-    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
+-    ; CHECK-NEXT: [[BUILD_VECTOR:%[0-9]+]]:_(<4 x s32>) = G_BUILD_VECTOR [[C1]](s32), [[C1]](s32), [[C1]](s32), [[C1]](s32)
+-    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s64) = G_CONSTANT i64 0
+-    ; CHECK-NEXT: [[EVEC:%[0-9]+]]:_(s32) = G_EXTRACT_VECTOR_ELT %src(<4 x i32>), [[C2]](s64)
+-    ; CHECK-NEXT: %and:_(<4 x i32>) = G_INSERT_VECTOR_ELT [[BUILD_VECTOR]], [[EVEC]](s32), [[C]](s64)
+-    ; CHECK-NEXT: $q0 = COPY %and(<4 x i32>)
+-    ; CHECK-NEXT: RET_ReallyLR implicit $q0
+-    %src:_(<4 x i32>) = COPY $q0
+-    %ones:_(i32) = G_CONSTANT i32 -1
+-    %zero:_(i32) = G_CONSTANT i32 0
+-    %mask:_(<4 x i32>) = G_BUILD_VECTOR %ones(i32), %zero(i32), %zero(i32), %zero(i32)
+-    %and:_(<4 x i32>) = G_AND %src, %mask
+-    $q0 = COPY %and(<4 x i32>)
+-    RET_ReallyLR implicit $q0
+-...
+----
+-name:            keep_low_32_v8s16
+-legalized:       true
+-body:             |
+-  bb.0:
+-    liveins: $q0
+-    ; CHECK-LABEL: name: keep_low_32_v8s16
+-    ; CHECK: liveins: $q0
+-    ; CHECK-NEXT: {{  $}}
+-    ; CHECK-NEXT: %src:_(<8 x i16>) = COPY $q0
+-    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s64) = G_CONSTANT i64 0
+-    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
+-    ; CHECK-NEXT: [[BUILD_VECTOR:%[0-9]+]]:_(<4 x s32>) = G_BUILD_VECTOR [[C1]](s32), [[C1]](s32), [[C1]](s32), [[C1]](s32)
+-    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s64) = G_CONSTANT i64 0
+-    ; CHECK-NEXT: [[BITCAST:%[0-9]+]]:_(<4 x s32>) = G_BITCAST %src(<8 x i16>)
+-    ; CHECK-NEXT: [[EVEC:%[0-9]+]]:_(s32) = G_EXTRACT_VECTOR_ELT [[BITCAST]](<4 x s32>), [[C2]](s64)
+-    ; CHECK-NEXT: [[IVEC:%[0-9]+]]:_(<4 x s32>) = G_INSERT_VECTOR_ELT [[BUILD_VECTOR]], [[EVEC]](s32), [[C]](s64)
+-    ; CHECK-NEXT: %and:_(<8 x i16>) = G_BITCAST [[IVEC]](<4 x s32>)
+-    ; CHECK-NEXT: $q0 = COPY %and(<8 x i16>)
+-    ; CHECK-NEXT: RET_ReallyLR implicit $q0
+-    %src:_(<8 x i16>) = COPY $q0
+-    %ones:_(i16) = G_CONSTANT i16 -1
+-    %zero:_(i16) = G_CONSTANT i16 0
+-    %mask:_(<8 x i16>) = G_BUILD_VECTOR %ones(i16), %ones(i16), %zero(i16), %zero(i16), %zero(i16), %zero(i16), %zero(i16), %zero(i16)
+-    %and:_(<8 x i16>) = G_AND %src, %mask
+-    $q0 = COPY %and(<8 x i16>)
+-    RET_ReallyLR implicit $q0
+-...
+----
+-name:            keep_low_64_v2s64
+-legalized:       true
+-body:             |
+-  bb.0:
+-    liveins: $q0
+-    ; CHECK-LABEL: name: keep_low_64_v2s64
+-    ; CHECK: liveins: $q0
+-    ; CHECK-NEXT: {{  $}}
+-    ; CHECK-NEXT: %src:_(<2 x i64>) = COPY $q0
+-    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
+-    ; CHECK-NEXT: [[BUILD_VECTOR:%[0-9]+]]:_(<2 x s32>) = G_BUILD_VECTOR [[C]](s32), [[C]](s32)
+-    ; CHECK-NEXT: [[BITCAST:%[0-9]+]]:_(<4 x s32>) = G_BITCAST %src(<2 x i64>)
+-    ; CHECK-NEXT: [[EXTRACT_SUBVECTOR:%[0-9]+]]:_(<2 x s32>) = G_EXTRACT_SUBVECTOR [[BITCAST]](<4 x s32>), 0
+-    ; CHECK-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<4 x s32>) = G_CONCAT_VECTORS [[EXTRACT_SUBVECTOR]](<2 x s32>), [[BUILD_VECTOR]](<2 x s32>)
+-    ; CHECK-NEXT: %and:_(<2 x i64>) = G_BITCAST [[CONCAT_VECTORS]](<4 x s32>)
+-    ; CHECK-NEXT: $q0 = COPY %and(<2 x i64>)
+-    ; CHECK-NEXT: RET_ReallyLR implicit $q0
+-    %src:_(<2 x i64>) = COPY $q0
+-    %ones:_(i64) = G_CONSTANT i64 -1
+-    %zero:_(i64) = G_CONSTANT i64 0
+-    %mask:_(<2 x i64>) = G_BUILD_VECTOR %ones(i64), %zero(i64)
+-    %and:_(<2 x i64>) = G_AND %src, %mask
+-    $q0 = COPY %and(<2 x i64>)
+-    RET_ReallyLR implicit $q0
+-...
+----
+-name:            keep_low_16_v8s16
+-legalized:       true
+-body:             |
+-  bb.0:
+-    liveins: $q0
+-    ; CHECK-LABEL: name: keep_low_16_v8s16
+-    ; CHECK: liveins: $q0
+-    ; CHECK-NEXT: {{  $}}
+-    ; CHECK-NEXT: %src:_(<8 x i16>) = COPY $q0
+-    ; CHECK-NEXT: %ones:_(i16) = G_CONSTANT i16 -1
+-    ; CHECK-NEXT: %zero:_(i16) = G_CONSTANT i16 0
+-    ; CHECK-NEXT: %mask:_(<8 x i16>) = G_BUILD_VECTOR %ones(i16), %zero(i16), %zero(i16), %zero(i16), %zero(i16), %zero(i16), %zero(i16), %zero(i16)
+-    ; CHECK-NEXT: %and:_(<8 x i16>) = G_AND %src, %mask
+-    ; CHECK-NEXT: $q0 = COPY %and(<8 x i16>)
+-    ; CHECK-NEXT: RET_ReallyLR implicit $q0
+-    %src:_(<8 x i16>) = COPY $q0
+-    %ones:_(i16) = G_CONSTANT i16 -1
+-    %zero:_(i16) = G_CONSTANT i16 0
+-    %mask:_(<8 x i16>) = G_BUILD_VECTOR %ones(i16), %zero(i16), %zero(i16), %zero(i16), %zero(i16), %zero(i16), %zero(i16), %zero(i16)
+-    %and:_(<8 x i16>) = G_AND %src, %mask
+-    $q0 = COPY %and(<8 x i16>)
+-    RET_ReallyLR implicit $q0
+-...
+----
+-name:            not_prefix_v4s32
+-legalized:       true
+-body:             |
+-  bb.0:
+-    liveins: $q0
+-    ; CHECK-LABEL: name: not_prefix_v4s32
+-    ; CHECK: liveins: $q0
+-    ; CHECK-NEXT: {{  $}}
+-    ; CHECK-NEXT: %src:_(<4 x i32>) = COPY $q0
+-    ; CHECK-NEXT: %ones:_(i32) = G_CONSTANT i32 -1
+-    ; CHECK-NEXT: %zero:_(i32) = G_CONSTANT i32 0
+-    ; CHECK-NEXT: %mask:_(<4 x i32>) = G_BUILD_VECTOR %ones(i32), %zero(i32), %ones(i32), %zero(i32)
+-    ; CHECK-NEXT: %and:_(<4 x i32>) = G_AND %src, %mask
+-    ; CHECK-NEXT: $q0 = COPY %and(<4 x i32>)
+-    ; CHECK-NEXT: RET_ReallyLR implicit $q0
+-    %src:_(<4 x i32>) = COPY $q0
+-    %ones:_(i32) = G_CONSTANT i32 -1
+-    %zero:_(i32) = G_CONSTANT i32 0
+-    %mask:_(<4 x i32>) = G_BUILD_VECTOR %ones(i32), %zero(i32), %ones(i32), %zero(i32)
+-    %and:_(<4 x i32>) = G_AND %src, %mask
+-    $q0 = COPY %and(<4 x i32>)
+-    RET_ReallyLR implicit $q0
+-...
+----
+-name:            non_constant_mask_v4s32
+-legalized:       true
+-body:             |
+-  bb.0:
+-    liveins: $q0, $q1
+-    ; CHECK-LABEL: name: non_constant_mask_v4s32
+-    ; CHECK: liveins: $q0, $q1
+-    ; CHECK-NEXT: {{  $}}
+-    ; CHECK-NEXT: %src:_(<4 x i32>) = COPY $q0
+-    ; CHECK-NEXT: %mask:_(<4 x i32>) = COPY $q1
+-    ; CHECK-NEXT: %and:_(<4 x i32>) = G_AND %src, %mask
+-    ; CHECK-NEXT: $q0 = COPY %and(<4 x i32>)
+-    ; CHECK-NEXT: RET_ReallyLR implicit $q0
+-    %src:_(<4 x i32>) = COPY $q0
+-    %mask:_(<4 x i32>) = COPY $q1
+-    %and:_(<4 x i32>) = G_AND %src, %mask
+-    $q0 = COPY %and(<4 x i32>)
+-    RET_ReallyLR implicit $q0
+-...
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AArch64/and-keep-low-bits.ll b/llvm/test/CodeGen/AArch64/and-keep-low-bits.ll
+--- a/llvm/test/CodeGen/AArch64/and-keep-low-bits.ll
++++ b/llvm/test/CodeGen/AArch64/and-keep-low-bits.ll
+@@ -1,209 +0,0 @@
+-; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
+-; RUN: llc -mtriple=aarch64 %s -o - | FileCheck %s --check-prefixes=CHECK,CHECK-SD
+-; RUN: llc -mtriple=aarch64 -global-isel %s -o - | FileCheck %s --check-prefixes=CHECK,CHECK-GI
+-
+-; Keeping the low 64 bits: fmov d.
+-
+-define <4 x i32> @and_v4i32_keep_low_64(<4 x i32> %a) {
+-; CHECK-SD-LABEL: and_v4i32_keep_low_64:
+-; CHECK-SD:       // %bb.0:
+-; CHECK-SD-NEXT:    movi v1.2d, #0000000000000000
+-; CHECK-SD-NEXT:    mov v0.d[1], v1.d[1]
+-; CHECK-SD-NEXT:    ret
+-;
+-; CHECK-GI-LABEL: and_v4i32_keep_low_64:
+-; CHECK-GI:       // %bb.0:
+-; CHECK-GI-NEXT:    fmov d0, d0
+-; CHECK-GI-NEXT:    ret
+-  %r = and <4 x i32> %a, <i32 -1, i32 -1, i32 0, i32 0>
+-  ret <4 x i32> %r
+-}
+-
+-define <8 x i16> @and_v8i16_keep_low_64(<8 x i16> %a) {
+-; CHECK-SD-LABEL: and_v8i16_keep_low_64:
+-; CHECK-SD:       // %bb.0:
+-; CHECK-SD-NEXT:    adrp x8, .LCPI1_0
+-; CHECK-SD-NEXT:    ldr q1, [x8, :lo12:.LCPI1_0]
+-; CHECK-SD-NEXT:    and v0.16b, v0.16b, v1.16b
+-; CHECK-SD-NEXT:    ret
+-;
+-; CHECK-GI-LABEL: and_v8i16_keep_low_64:
+-; CHECK-GI:       // %bb.0:
+-; CHECK-GI-NEXT:    fmov d0, d0
+-; CHECK-GI-NEXT:    ret
+-  %r = and <8 x i16> %a, <i16 -1, i16 -1, i16 -1, i16 -1, i16 0, i16 0, i16 0, i16 0>
+-  ret <8 x i16> %r
+-}
+-
+-define <16 x i8> @and_v16i8_keep_low_64(<16 x i8> %a) {
+-; CHECK-SD-LABEL: and_v16i8_keep_low_64:
+-; CHECK-SD:       // %bb.0:
+-; CHECK-SD-NEXT:    adrp x8, .LCPI2_0
+-; CHECK-SD-NEXT:    ldr q1, [x8, :lo12:.LCPI2_0]
+-; CHECK-SD-NEXT:    and v0.16b, v0.16b, v1.16b
+-; CHECK-SD-NEXT:    ret
+-;
+-; CHECK-GI-LABEL: and_v16i8_keep_low_64:
+-; CHECK-GI:       // %bb.0:
+-; CHECK-GI-NEXT:    fmov d0, d0
+-; CHECK-GI-NEXT:    ret
+-  %r = and <16 x i8> %a, <i8 -1, i8 -1, i8 -1, i8 -1, i8 -1, i8 -1, i8 -1, i8 -1, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0>
+-  ret <16 x i8> %r
+-}
+-
+-define <4 x i32> @mul_v4i32_keep_low_64(<4 x i32> %a) {
+-; CHECK-SD-LABEL: mul_v4i32_keep_low_64:
+-; CHECK-SD:       // %bb.0:
+-; CHECK-SD-NEXT:    movi v1.2d, #0000000000000000
+-; CHECK-SD-NEXT:    mov v0.d[1], v1.d[1]
+-; CHECK-SD-NEXT:    ret
+-;
+-; CHECK-GI-LABEL: mul_v4i32_keep_low_64:
+-; CHECK-GI:       // %bb.0:
+-; CHECK-GI-NEXT:    fmov d0, d0
+-; CHECK-GI-NEXT:    ret
+-  %r = mul <4 x i32> %a, <i32 1, i32 1, i32 0, i32 0>
+-  ret <4 x i32> %r
+-}
+-
+-; Keeping the low 32 bits: fmov s.
+-
+-define <4 x i32> @and_v4i32_keep_low_32(<4 x i32> %a) {
+-; CHECK-LABEL: and_v4i32_keep_low_32:
+-; CHECK:       // %bb.0:
+-; CHECK-NEXT:    fmov s0, s0
+-; CHECK-NEXT:    ret
+-  %r = and <4 x i32> %a, <i32 -1, i32 0, i32 0, i32 0>
+-  ret <4 x i32> %r
+-}
+-
+-define <8 x i16> @and_v8i16_keep_low_32(<8 x i16> %a) {
+-; CHECK-SD-LABEL: and_v8i16_keep_low_32:
+-; CHECK-SD:       // %bb.0:
+-; CHECK-SD-NEXT:    adrp x8, .LCPI5_0
+-; CHECK-SD-NEXT:    ldr q1, [x8, :lo12:.LCPI5_0]
+-; CHECK-SD-NEXT:    and v0.16b, v0.16b, v1.16b
+-; CHECK-SD-NEXT:    ret
+-;
+-; CHECK-GI-LABEL: and_v8i16_keep_low_32:
+-; CHECK-GI:       // %bb.0:
+-; CHECK-GI-NEXT:    fmov s0, s0
+-; CHECK-GI-NEXT:    ret
+-  %r = and <8 x i16> %a, <i16 -1, i16 -1, i16 0, i16 0, i16 0, i16 0, i16 0, i16 0>
+-  ret <8 x i16> %r
+-}
+-
+-define <16 x i8> @and_v16i8_keep_low_32(<16 x i8> %a) {
+-; CHECK-SD-LABEL: and_v16i8_keep_low_32:
+-; CHECK-SD:       // %bb.0:
+-; CHECK-SD-NEXT:    adrp x8, .LCPI6_0
+-; CHECK-SD-NEXT:    ldr q1, [x8, :lo12:.LCPI6_0]
+-; CHECK-SD-NEXT:    and v0.16b, v0.16b, v1.16b
+-; CHECK-SD-NEXT:    ret
+-;
+-; CHECK-GI-LABEL: and_v16i8_keep_low_32:
+-; CHECK-GI:       // %bb.0:
+-; CHECK-GI-NEXT:    fmov s0, s0
+-; CHECK-GI-NEXT:    ret
+-  %r = and <16 x i8> %a, <i8 -1, i8 -1, i8 -1, i8 -1, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0>
+-  ret <16 x i8> %r
+-}
+-
+-; <2 x i64> is also viewed as <4 x i32>.
+-define <2 x i64> @and_v2i64_keep_low_64(<2 x i64> %a) {
+-; CHECK-SD-LABEL: and_v2i64_keep_low_64:
+-; CHECK-SD:       // %bb.0:
+-; CHECK-SD-NEXT:    mov v0.d[1], xzr
+-; CHECK-SD-NEXT:    ret
+-;
+-; CHECK-GI-LABEL: and_v2i64_keep_low_64:
+-; CHECK-GI:       // %bb.0:
+-; CHECK-GI-NEXT:    fmov d0, d0
+-; CHECK-GI-NEXT:    ret
+-  %r = and <2 x i64> %a, <i64 -1, i64 0>
+-  ret <2 x i64> %r
+-}
+-
+-; Keeping the low 16 bits is not handled.
+-define <8 x i16> @and_v8i16_keep_low_16(<8 x i16> %a) {
+-; CHECK-SD-LABEL: and_v8i16_keep_low_16:
+-; CHECK-SD:       // %bb.0:
+-; CHECK-SD-NEXT:    movi v1.2d, #0000000000000000
+-; CHECK-SD-NEXT:    mov v1.h[0], v0.h[0]
+-; CHECK-SD-NEXT:    mov v0.16b, v1.16b
+-; CHECK-SD-NEXT:    ret
+-;
+-; CHECK-GI-LABEL: and_v8i16_keep_low_16:
+-; CHECK-GI:       // %bb.0:
+-; CHECK-GI-NEXT:    adrp x8, .LCPI8_0
+-; CHECK-GI-NEXT:    ldr q1, [x8, :lo12:.LCPI8_0]
+-; CHECK-GI-NEXT:    and v0.16b, v0.16b, v1.16b
+-; CHECK-GI-NEXT:    ret
+-  %r = and <8 x i16> %a, <i16 -1, i16 0, i16 0, i16 0, i16 0, i16 0, i16 0, i16 0>
+-  ret <8 x i16> %r
+-}
+-
+-; The kept lanes must be a low prefix.
+-define <4 x i32> @and_v4i32_not_prefix(<4 x i32> %a) {
+-; CHECK-LABEL: and_v4i32_not_prefix:
+-; CHECK:       // %bb.0:
+-; CHECK-NEXT:    movi v1.2d, #0x000000ffffffff
+-; CHECK-NEXT:    and v0.16b, v0.16b, v1.16b
+-; CHECK-NEXT:    ret
+-  %r = and <4 x i32> %a, <i32 -1, i32 0, i32 -1, i32 0>
+-  ret <4 x i32> %r
+-}
+-
+-; Keeping the high half is not handled.
+-define <4 x i32> @and_v4i32_keep_high_half(<4 x i32> %a) {
+-; CHECK-SD-LABEL: and_v4i32_keep_high_half:
+-; CHECK-SD:       // %bb.0:
+-; CHECK-SD-NEXT:    movi v1.2d, #0000000000000000
+-; CHECK-SD-NEXT:    mov v0.d[0], v1.d[0]
+-; CHECK-SD-NEXT:    ret
+-;
+-; CHECK-GI-LABEL: and_v4i32_keep_high_half:
+-; CHECK-GI:       // %bb.0:
+-; CHECK-GI-NEXT:    adrp x8, .LCPI10_0
+-; CHECK-GI-NEXT:    ldr q1, [x8, :lo12:.LCPI10_0]
+-; CHECK-GI-NEXT:    and v0.16b, v0.16b, v1.16b
+-; CHECK-GI-NEXT:    ret
+-  %r = and <4 x i32> %a, <i32 0, i32 0, i32 -1, i32 -1>
+-  ret <4 x i32> %r
+-}
+-
+-; A blend of two halves is matched as a bitwise select first.
+-define <4 x i32> @blend_halves(<4 x i32> %a, <4 x i32> %b) {
+-; CHECK-SD-LABEL: blend_halves:
+-; CHECK-SD:       // %bb.0:
+-; CHECK-SD-NEXT:    mov v0.d[1], v1.d[1]
+-; CHECK-SD-NEXT:    ret
+-;
+-; CHECK-GI-LABEL: blend_halves:
+-; CHECK-GI:       // %bb.0:
+-; CHECK-GI-NEXT:    adrp x8, .LCPI11_0
+-; CHECK-GI-NEXT:    ldr q2, [x8, :lo12:.LCPI11_0]
+-; CHECK-GI-NEXT:    bif v0.16b, v1.16b, v2.16b
+-; CHECK-GI-NEXT:    ret
+-  %lo = and <4 x i32> %a, <i32 -1, i32 -1, i32 0, i32 0>
+-  %hi = and <4 x i32> %b, <i32 0, i32 0, i32 -1, i32 -1>
+-  %r = or <4 x i32> %lo, %hi
+-  ret <4 x i32> %r
+-}
+-
+-define <4 x i32> @keep_low_64_or(<4 x i32> %a, <4 x i32> %b) {
+-; CHECK-SD-LABEL: keep_low_64_or:
+-; CHECK-SD:       // %bb.0:
+-; CHECK-SD-NEXT:    mov v0.d[1], xzr
+-; CHECK-SD-NEXT:    orr v0.16b, v0.16b, v1.16b
+-; CHECK-SD-NEXT:    ret
+-;
+-; CHECK-GI-LABEL: keep_low_64_or:
+-; CHECK-GI:       // %bb.0:
+-; CHECK-GI-NEXT:    fmov d0, d0
+-; CHECK-GI-NEXT:    orr v0.16b, v0.16b, v1.16b
+-; CHECK-GI-NEXT:    ret
+-  %lo = and <4 x i32> %a, <i32 -1, i32 -1, i32 0, i32 0>
+-  %r = or <4 x i32> %lo, %b
+-  ret <4 x i32> %r
+-}
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/DeadArgElim/captures-ret.ll b/llvm/test/Transforms/DeadArgElim/captures-ret.ll
+--- a/llvm/test/Transforms/DeadArgElim/captures-ret.ll
++++ b/llvm/test/Transforms/DeadArgElim/captures-ret.ll
+@@ -1,38 +0,0 @@
+-; NOTE: Assertions have been autogenerated by utils/update_test_checks.py UTC_ARGS: --version 6
+-; RUN: opt -S -passes=deadargelim < %s | FileCheck %s
+-
+-; If a dead pointer return value is removed, arguments annotated with captures(ret: ...)
+-; cannot be captured through the return value any longer. Ensure such return-only components
+-; are dropped from the attribute as well.
+-
+-define internal ptr @capture_ret_only(ptr captures(ret: address, provenance) %p) {
+-; CHECK-LABEL: define internal void @capture_ret_only(
+-; CHECK-SAME: ptr captures(none) [[P:%.*]]) {
+-; CHECK-NEXT:    store i64 0, ptr [[P]], align 4
+-; CHECK-NEXT:    ret void
+-;
+-  store i64 0, ptr %p
+-  ret ptr %p
+-}
+-
+-define internal ptr @capture_ret_and_other(ptr captures(address_is_null, ret: address, provenance) %p) {
+-; CHECK-LABEL: define internal void @capture_ret_and_other(
+-; CHECK-SAME: ptr captures(address_is_null) [[P:%.*]]) {
+-; CHECK-NEXT:    store i64 0, ptr [[P]], align 4
+-; CHECK-NEXT:    ret void
+-;
+-  store i64 0, ptr %p
+-  ret ptr %p
+-}
+-
+-define void @caller(ptr %p) {
+-; CHECK-LABEL: define void @caller(
+-; CHECK-SAME: ptr [[P:%.*]]) {
+-; CHECK-NEXT:    call void @capture_ret_only(ptr captures(none) [[P]])
+-; CHECK-NEXT:    call void @capture_ret_and_other(ptr captures(address_is_null) [[P]])
+-; CHECK-NEXT:    ret void
+-;
+-  call ptr @capture_ret_only(ptr captures(ret: address, provenance) %p)
+-  call ptr @capture_ret_and_other(ptr captures(address_is_null, ret: address, provenance) %p)
+-  ret void
+-}
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll b/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
+--- a/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
++++ b/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
+@@ -1,20 +0,0 @@
+-; NOTE: Assertions have been autogenerated by utils/update_test_checks.py UTC_ARGS: --version 6
+-; RUN: opt < %s -passes=instcombine -S | FileCheck %s
+-
+-define void @callee_void(ptr %p) {
+-; CHECK-LABEL: define void @callee_void(
+-; CHECK-SAME: ptr [[P:%.*]]) {
+-; CHECK-NEXT:    ret void
+-;
+-  ret void
+-}
+-
+-define void @caller_void(ptr %p) {
+-; CHECK-LABEL: define void @caller_void(
+-; CHECK-SAME: ptr [[P:%.*]]) {
+-; CHECK-NEXT:    call void @callee_void(ptr captures(none) [[P]])
+-; CHECK-NEXT:    ret void
+-;
+-  %r = call ptr @callee_void(ptr captures(ret: address, provenance) %p)
+-  ret void
+-}
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll b/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
+--- a/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
++++ b/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
+@@ -1,14 +0,0 @@
+-; RUN: opt < %s -S -passes=pgo-icall-prom -pass-remarks-missed=pgo-icall-prom 2>&1 | FileCheck %s
+-
+-; CHECK: remark: <unknown>:0:0: Cannot promote indirect call to target (count=1600): captures(ret: ...) with non-pointer return type
+-
+-define i64 @target(ptr %p) {
+-  ret i64 0
+-}
+-
+-define ptr @caller(ptr %fp, ptr %p) {
+-  %r = call ptr %fp(ptr captures(ret: address, provenance) %p), !prof !0
+-  ret ptr %r
+-}
+-
+-!0 = !{!"VP", i32 0, i64 1600, i64 -2747246343000183230, i64 1600}
+diff -ruN --strip-trailing-cr a/llvm/test/Verifier/captures-ret.ll b/llvm/test/Verifier/captures-ret.ll
+--- a/llvm/test/Verifier/captures-ret.ll
++++ b/llvm/test/Verifier/captures-ret.ll
+@@ -1,18 +0,0 @@
+-; RUN: not opt -passes=verify < %s 2>&1 | FileCheck %s
+-
+-; Ensure that a pointer return type is required when capturing through the return value.
+-
+-; CHECK-NOT: ptr @valid_ret_ty
+-declare ptr @valid_ret_ty(ptr captures(ret: address, provenance))
+-
+-; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
+-; CHECK-NEXT: ptr @invalid_void
+-declare void @invalid_void(ptr captures(ret: address, provenance))
+-
+-; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
+-; CHECK-NEXT: ptr @invalid_struct
+-declare { ptr, i64 } @invalid_struct(ptr captures(ret: address))
+-
+-; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
+-; CHECK-NEXT: ptr @invalid_vector
+-declare <2 x ptr> @invalid_vector(ptr captures(address_is_null, ret: address, provenance))
 diff -ruN --strip-trailing-cr a/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h b/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h
 --- a/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h
 +++ b/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h
@@ -794,3 +1664,24 @@ diff -ruN --strip-trailing-cr a/mlir/test/Transforms/loop-invariant-code-motion.
  
  // -----
  
+diff -ruN --strip-trailing-cr a/utils/bazel/llvm-project-overlay/llvm/BUILD.bazel b/utils/bazel/llvm-project-overlay/llvm/BUILD.bazel
+--- a/utils/bazel/llvm-project-overlay/llvm/BUILD.bazel
++++ b/utils/bazel/llvm-project-overlay/llvm/BUILD.bazel
+@@ -5112,7 +5112,7 @@
+     local_defines = select({
+         ":libunwind_eh_frame_registration_enabled": ["HAVE_UNW_ADD_DYNAMIC_FDE=1"],
+         "//conditions:default": [],
+-    }),
++    }) + (["HEXAGON_TARGET_ENABLED"] if "Hexagon" in llvm_targets else []),
+     deps = [
+         ":BinaryFormat",
+         ":CodeGen",
+@@ -5129,7 +5129,7 @@
+         ":Target",
+         ":TargetParser",
+         ":config",
+-    ],
++    ]  + ([":HexagonUtilsAndDesc"] if "Hexagon" in llvm_targets else []),
+ )
+ 
+ cc_library(

@@ -67,6 +67,21 @@ TEST_F(GpuDefaultBackendPolicyTest, SlowLoopTransposeDefaultsToBlockLevel) {
             autotuner::Backend::BLOCK_LEVEL_EMITTER);
 }
 
+TEST_F(GpuDefaultBackendPolicyTest,
+       SlowLoopTransposeNonDefaultLayoutDefaultsToBlockLevel) {
+  EXPECT_EQ(GetDefaultBackend(R"(
+transpose {
+  p0 = f32[64,128,256]{0,1,2} parameter(0)
+  ROOT transpose = f32[256,128,64]{0,1,2} transpose(p0), dimensions={2,1,0}
+}
+
+ENTRY main {
+  p0 = f32[64,128,256]{0,1,2} parameter(0)
+  ROOT fusion = f32[256,128,64]{0,1,2} fusion(p0), kind=kLoop, calls=transpose
+})"),
+            autotuner::Backend::BLOCK_LEVEL_EMITTER);
+}
+
 // The minormost dimension of the input stays the second minormost dimension
 // of the output.
 TEST_F(GpuDefaultBackendPolicyTest, FastLoopTransposeHasNoDefault) {
@@ -80,28 +95,6 @@ ENTRY main {
   p0 = f32[256,128,64]{2,1,0} parameter(0)
   ROOT fusion = f32[256,64,128]{2,1,0} fusion(p0), kind=kLoop, calls=transpose
 })"),
-            std::nullopt);
-}
-
-// Triton is only guaranteed to tile a transposed bitcast efficiently if the
-// minor dimension of the bitcast is a power of two.
-TEST_F(GpuDefaultBackendPolicyTest,
-       LoopTransposeOfBitcastNeedsPowerOfTwoMinorDim) {
-  // A transpose of a bitcast whose minor dimension is `$1`.
-  constexpr absl::string_view kBitcastTransposeHlo = R"(
-transpose {
-  p0 = f32[1024,$0]{1,0} parameter(0)
-  bitcast = f32[1024,1024,$1]{2,1,0} bitcast(p0)
-  ROOT transpose = f32[$1,1024,1024]{2,1,0} transpose(bitcast), dimensions={2,1,0}
-}
-
-ENTRY main {
-  p0 = f32[1024,$0]{1,0} parameter(0)
-  ROOT fusion = f32[$1,1024,1024]{2,1,0} fusion(p0), kind=kLoop, calls=transpose
-})";
-  EXPECT_EQ(GetDefaultBackend(absl::Substitute(kBitcastTransposeHlo, 4096, 4)),
-            autotuner::Backend::BLOCK_LEVEL_EMITTER);
-  EXPECT_EQ(GetDefaultBackend(absl::Substitute(kBitcastTransposeHlo, 6144, 6)),
             std::nullopt);
 }
 

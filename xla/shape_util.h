@@ -447,41 +447,41 @@ class ShapeUtil {
   static bool IsEffectivelyMostMajorDimension(const Shape& shape,
                                               int64_t dimension);
 
-  // In this case, we care about transposes that permute dimensions of a shape
-  // that can be viewed as several logical components in the order of major to
-  // minor. As an example, let's consider a 0-2-1 transpose:
+  struct NormalizedTranspose {
+    // Dimension sizes of normalized output shape in physical major-to-minor
+    // order. Input dimensions can be obtained with
+    // `Permute(dimensions, InversePermutation(permutation))`.
+    absl::InlinedVector<int64_t, 3> dimensions;
+    // Permutation for the transpose on physical layouts.
+    absl::InlinedVector<int64_t, 3> permutation;
+  };
+
+  // Simplifies a transpose into its lowest-rank equivalent physical transpose
+  // (in major-to-minor layout order) by dropping size-1 dimensions and merging
+  // adjacent dimensions that remain contiguous and in the same relative order
+  // across the transpose.
   //
-  // If a shape can be viewed as three logical components 0-1-2 in the order of
-  // major to minor, a 0-2-1-transpose changes the order of such logical
-  // components to 0-2-1. We call the shape being transposed the input shape and
-  // the transposed shape the output shape. The logical view of the input/output
-  // shapes for the transpose are called the 0-1-2/0-2-1 shapes or the
-  // normalized shapes. The original input/output shapes are called unnormalized
-  // shapes.
+  // Parameters:
+  //   - input_shape, output_shape: Shapes of the transpose operand and result,
+  //     related by `output_shape[i] == input_shape[dimensions[i]]`. Both must
+  //     have layouts, or this returns a FailedPreconditionError.
+  //   - dimensions: The unnormalized transpose permutation, mapping each output
+  //     dimension to its corresponding input dimension.
   //
-  // 'output_shape' should have the default layout (enforced by the caller).
+  // Example with descending layouts:
+  //   input_shape  = [10, 1, 11, 32]
+  //   output_shape = [32, 1, 10, 11]
+  //   dimensions   = {3, 1, 0, 2}
   //
-  // 'dimensions' specifies the kind of the unnormalized transpose and defines
-  // the permutation of the input shape that will result in the provided output
-  // shape. So to compute the input shape, we need to apply the inverse
-  // permutation of 'dimensions'.
+  //   Dropping size-1 dims gives [10, 11, 32] -> [32, 10, 11] with {2, 0, 1}.
+  //   Merging the contiguous {0, 1} dims (10 * 11 = 110) returns
+  //   `dimensions` = {32, 110} and `permutation` = {1, 0}.
   //
-  // 'permutation' is an output parameter and specifies the kind of the
-  // normalized transpose.
-  //
-  // The method returns the dimensions for the normalized transpose shape.
-  //
-  // Example: Suppose the unnormalized output shape is [32, 1, 10, 11], and
-  // 'dimensions' is set to {3, 1, 0, 2}. This means the corresponding input
-  // shape is [10, 1, 11, 32]. The normalized output shape is [32, 110] with
-  // 'permutation' set to {1,0}.
-  // Note: the method fails if the input shape or the output shape has a
-  // non-monotonic layout.
-  static absl::StatusOr<absl::InlinedVector<int64_t, 3>>
-  GetNormalizedLogicalTransposeShape(
+  // If no non-degenerate dimensions are reordered, all dimensions collapse into
+  // a single element with `permutation` = {0}.
+  static absl::StatusOr<NormalizedTranspose> GetNormalizedLogicalTransposeShape(
       const Shape& input_shape, const Shape& output_shape,
-      absl::Span<int64_t const> dimensions,
-      absl::InlinedVector<int64_t, 3>& permutation);
+      absl::Span<int64_t const> dimensions);
 
   // Returns an empty tuple shape. Can be used as a sentinel Shape value.
   static Shape MakeNil() { return Shape(std::vector<Shape>{}); }

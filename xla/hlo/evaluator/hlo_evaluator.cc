@@ -27,6 +27,7 @@ limitations under the License.
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -1882,7 +1883,8 @@ class FftTransform {
   // Returns (conjugated, if 'inverse' is true) k-th twiddle for the given
   // length.
   static inline ComplexType Twiddle(int64_t k, int64_t length, bool inverse) {
-    auto coeff = std::exp(ComplexType(0.0, -2.0 * M_PI * k / length));
+    auto coeff =
+        std::exp(ComplexType(0.0, -2.0 * std::numbers::pi * k / length));
     return inverse ? std::conj(coeff) : coeff;
   }
 
@@ -2751,8 +2753,10 @@ absl::Status HloEvaluator::HandleGather(const HloInstruction* gather) {
         output_batch_index_to_input_index(output_gather_index));
     ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachIndexWithStatus(
         shape, offset_indices_iteration_space,
-        std::bind(gather_inner_loop_body, std::placeholders::_1,
-                  input_gather_index, output_gather_index)));
+        [&](absl::Span<const int64_t> output_window_index) {
+          return gather_inner_loop_body(output_window_index, input_gather_index,
+                                        output_gather_index);
+        }));
     return true;
   };
 
@@ -2795,8 +2799,7 @@ ShapeUtil::IndexIterationSpace GetIterationSpaceImpl(
   std::vector<int64_t> index_base(updates_rank, 0);
   std::vector<int64_t> index_count(updates_rank, 1);
   for (int64_t i = 0; i < updates_rank; i++) {
-    // Use if constexpr when we can use c++17 or above.
-    if (kForUpdateWindowIndices) {
+    if constexpr (kForUpdateWindowIndices) {
       bool is_update_window_dim =
           absl::c_binary_search(dim_numbers.update_window_dims(), i);
       if (is_update_window_dim) {

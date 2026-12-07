@@ -60,9 +60,16 @@ load(
 )
 load(
     "//xla/tsl/platform/default:cuda_build_defs.bzl",
+    "cuda_gpu_architectures",
+    "if_cuda_is_configured",
     "if_cuda_newer_than",
 )
-load(":build_defs.bzl", "embeddable_cuda_library", "stage_in_bin_subdirectory")
+load(
+    ":build_defs.bzl",
+    "embeddable_cuda_library",
+    "generate_compiled_cuda_architectures_header",
+    "stage_in_bin_subdirectory",
+)
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
@@ -303,6 +310,7 @@ xla_test(
         "//xla/stream_executor:launch_dim",
         "//xla/stream_executor:platform",
         "//xla/stream_executor:platform_manager",
+        "//xla/stream_executor:semantic_version",
         "//xla/stream_executor:stream",
         "//xla/stream_executor:stream_executor_h",
         "//xla/stream_executor/gpu:gpu_test_kernels",
@@ -1791,6 +1799,9 @@ xla_test(
     name = "cuda_executor_test",
     srcs = ["cuda_executor_test.cc"],
     backends = NVIDIA_GPU_DEFAULT_BACKENDS,
+    # Tests registering host memory in the primary contexts. The default, a
+    # shared context, is tested by cuda_executor_shared_context_test.
+    env = {"XLA_CUDA_REGISTER_HOST_MEMORY_IN_SHARED_CONTEXT": "0"},
     tags = ["cuda-only"],
     deps = [
         ":cuda_compute_capability",
@@ -1831,7 +1842,6 @@ xla_test(
     srcs = ["cuda_executor_shared_context_test.cc"],
     backend_tags = {gpu: ["multi_gpu"] for gpu in NVIDIA_GPU_BACKENDS},
     backends = NVIDIA_GPU_DEFAULT_BACKENDS,
-    env = {"XLA_CUDA_REGISTER_HOST_MEMORY_IN_SHARED_CONTEXT": "1"},
     tags = [
         "cuda-only",
         "no_oss",
@@ -3184,6 +3194,57 @@ xla_cc_test(
         "@com_google_absl//absl/hash:hash_testing",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",  # build_cleaner: keep
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+generate_compiled_cuda_architectures_header(
+    name = "compiled_cuda_architectures_data_h",
+    out = "compiled_cuda_architectures_data.h",
+    archs = cuda_gpu_architectures(),
+    # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
+    cuda_enabled = if_cuda_is_configured(
+        True,
+        no_cuda = False,
+    ),
+)
+
+cc_library(
+    name = "compiled_cuda_architectures_data",
+    hdrs = ["compiled_cuda_architectures_data.h"],
+    visibility = ["//visibility:private"],
+)
+
+cc_library(
+    name = "compiled_cuda_architectures",
+    srcs = ["compiled_cuda_architectures.cc"],
+    hdrs = ["compiled_cuda_architectures.h"],
+    deps = [
+        ":compiled_cuda_architectures_data",
+        ":cuda_compute_capability",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "compiled_cuda_architectures_test",
+    srcs = ["compiled_cuda_architectures_test.cc"],
+    local_defines = if_cuda_is_configured(
+        ["XLA_TEST_EXPECT_CUDA_ARCHITECTURES=1"],
+        no_cuda = ["XLA_TEST_EXPECT_CUDA_ARCHITECTURES=0"],
+    ),
+    deps = [
+        ":compiled_cuda_architectures",
+        ":cuda_compute_capability",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
 )
