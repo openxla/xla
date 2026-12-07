@@ -1852,9 +1852,16 @@ struct HasExtensionSupport<
 // Logical device information
 //===----------------------------------------------------------------------===//
 
-// Logical coordinates and dimensions in the executable's device assignment.
-// Bind with .Ctx<LogicalDeviceInfo>(); values are specific to the invocation,
-// not communicator groups or physical device topology.
+// Logical coordinates and dimensions in the executable's device assignment,
+// independent of communicator groups and physical device topology.
+//
+// Without a device assignment, binding .Ctx<LogicalDeviceInfo>() fails before
+// the handler runs. Bind .Ctx() and call ctx.get<LogicalDeviceInfo>() when the
+// handler can proceed without placement.
+//
+// Changing the device assignment alone does not trigger a GPU command buffer
+// update or stream retrace. Values embedded during Record or stream capture
+// are reused on replay until the command is re-recorded or evicted.
 struct LogicalDeviceInfo {
   int32_t replica_id;
   int32_t partition_id;
