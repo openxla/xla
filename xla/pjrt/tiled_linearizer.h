@@ -45,7 +45,11 @@ class TiledLinearizer {
 
   // Returns a cached multi-chunk TransposePlan with contiguous
   // `~target_chunk_bytes` device chunks, or nullptr to fall back to the
-  // unchunked path.
+  // unchunked path. Supports static 1- or 2-level 2D-tiled layouts (1- through
+  // 32-bit packed/unpacked elements) as well as untiled dense layouts across
+  // 8- through 128-bit native types when a layout or host-stride change is
+  // present (returning nullptr for same-layout untiled shapes, sub-byte
+  // packing, and dynamic shapes).
   static std::shared_ptr<TransposePlan> CreateChunkedTransposePlan(
       bool is_h2d, const Shape& host_shape,
       std::optional<absl::Span<int64_t const>> host_byte_strides,

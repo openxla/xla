@@ -179,8 +179,8 @@ class CommonPjRtClient : public PjRtClient {
   }
 
   // Returns a multi-chunk TransposePlan with contiguous
-  // `~chunked_transfer_target_bytes()` device chunks, or nullptr to use the
-  // unchunked path.
+  // `~chunked_transfer_target_bytes()` device chunks for supported tiled or
+  // layout-changing untiled shapes, or nullptr to use the unchunked path.
   virtual std::shared_ptr<TransposePlan> CreateChunkedTransposePlan(
       bool is_h2d, const Shape& host_shape,
       std::optional<absl::Span<int64_t const>> host_byte_strides,

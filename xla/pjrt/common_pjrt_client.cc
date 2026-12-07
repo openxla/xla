@@ -485,6 +485,29 @@ LinearizeThrottler::StagingReservation CreateUnpinnedStagingReservation(
       PjRtStagingBuffer::Create(span, [vec = std::move(vec)]() {}));
 }
 
+absl::StatusOr<tsl::AsyncValueRef<PjRtStagingBuffer>>
+AllocatePinnedStagingBuffer(HostMemoryAllocator* allocator, int numa_node,
+                            LocalDeviceId local_device_id, size_t size,
+                            absl::string_view transfer_direction) {
+  HostMemoryAllocator::AllocateOptions alloc_opts;
+  alloc_opts.numa_node = numa_node;
+  alloc_opts.local_device_id = local_device_id;
+  HostMemoryAllocator::OwnedPtr staging_buffer =
+      allocator->Allocate(size, alloc_opts);
+  if (size > 0 && staging_buffer == nullptr) {
+    return ResourceExhausted(
+        "Failed to allocate a %d-byte pinned host staging buffer for a "
+        "%s transfer. The pinned host pool may be exhausted or "
+        "fragmented (see XLA_PJRT_GPU_HOST_MEMORY_LIMIT_GB), or the "
+        "underlying pinned allocation failed; check earlier allocator "
+        "warnings for the root cause.",
+        size, transfer_direction);
+  }
+  absl::Span<uint8_t> span(staging_buffer.get(), size);
+  return PjRtStagingBuffer::Create(
+      span, [staging_buffer = std::move(staging_buffer)]() {});
+}
+
 }  // namespace
 
 PjRtDynamicShapeKind CommonPjRtClient::GetDynamicShapeKind(
@@ -596,6 +619,23 @@ CommonPjRtClient::AllocateForDelinearizationAsync(
   if (size == 0) {
     return PjRtStagingBuffer::Create(absl::Span<uint8_t>(), []() {});
   }
+  if (!IsSwapMemorySpace(memory_space) &&
+      should_stage_host_to_device_transfers() &&
+      (!IsGpuId(platform_id()) || size < (size_t{1} << 30))) {
+    if (HostMemoryAllocator* allocator = GetHostMemoryAllocator();
+        allocator != nullptr) {
+      CHECK_EQ(memory_space->devices().size(), 1);
+      PjRtDevice* device = memory_space->devices()[0];
+      absl::StatusOr<tsl::AsyncValueRef<PjRtStagingBuffer>> staging =
+          AllocatePinnedStagingBuffer(
+              allocator, raw_client()->GetNumaNode(device->local_device_id()),
+              device->local_device_id(), size, "device-to-host");
+      if (!staging.ok()) {
+        return tsl::MakeErrorAsyncValueRef(staging.status());
+      }
+      return *std::move(staging);
+    }
+  }
   void* ptr = malloc(size);
   if (ptr == nullptr) {
     return tsl::MakeErrorAsyncValueRef(absl::ResourceExhaustedError(
@@ -677,23 +717,12 @@ CommonPjRtClient::AllocateLinearizeDest(bool sync, size_t size,
   }
   if (HostMemoryAllocator* allocator = GetHostMemoryAllocator();
       allocator != nullptr) {
-    HostMemoryAllocator::AllocateOptions alloc_opts;
-    alloc_opts.numa_node = raw_client()->GetNumaNode(device->local_device_id());
-    alloc_opts.local_device_id = device->local_device_id();
-    HostMemoryAllocator::OwnedPtr staging_buffer =
-        allocator->Allocate(size, alloc_opts);
-    if (size > 0 && staging_buffer == nullptr) {
-      return ResourceExhausted(
-          "Failed to allocate a %d-byte pinned host staging buffer for a "
-          "host-to-device transfer. The pinned host pool may be exhausted or "
-          "fragmented (see XLA_PJRT_GPU_HOST_MEMORY_LIMIT_GB), or the "
-          "underlying pinned allocation failed; check earlier allocator "
-          "warnings for the root cause.",
-          size);
-    }
-    absl::Span<uint8_t> span(staging_buffer.get(), size);
-    return LinearizeThrottler::StagingReservation(PjRtStagingBuffer::Create(
-        span, [staging_buffer = std::move(staging_buffer)]() {}));
+    ABSL_ASSIGN_OR_RETURN(
+        tsl::AsyncValueRef<PjRtStagingBuffer> staging,
+        AllocatePinnedStagingBuffer(
+            allocator, raw_client()->GetNumaNode(device->local_device_id()),
+            device->local_device_id(), size, "host-to-device"));
+    return LinearizeThrottler::StagingReservation(std::move(staging));
   }
   return CreateUnpinnedStagingReservation(size);
 }
@@ -725,7 +754,7 @@ std::shared_ptr<TransposePlan> CommonPjRtClient::CreateChunkedTransposePlan(
     bool is_h2d, const Shape& host_shape,
     std::optional<absl::Span<int64_t const>> host_byte_strides,
     const Shape& device_shape) {
-  if (!tiled_linearizer_options_.has_value() || !IsTpuId(platform_id())) {
+  if (chunked_transfer_target_bytes_ <= 0) {
     return nullptr;
   }
   int64_t offset_alignment =
