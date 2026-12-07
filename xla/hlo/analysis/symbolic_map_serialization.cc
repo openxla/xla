@@ -66,17 +66,17 @@ bool IsNegativeTerm(SymbolicExpr expr) {
   while (expr.GetType() == SymbolicExprType::kAdd) {
     expr = expr.GetLHS();
   }
-  if (expr.GetType() == SymbolicExprType::kConstant) {
-    return expr.GetValue() < 0;
-  }
   if (expr.GetType() == SymbolicExprType::kMul) {
-    return (expr.GetLHS().GetType() == SymbolicExprType::kConstant &&
-            expr.GetLHS().GetValue() < 0) ||
-           (expr.GetRHS().GetType() == SymbolicExprType::kConstant &&
-            expr.GetRHS().GetValue() < 0);
+    // Constant factors in a multiplication are always on the RHS.
+    expr = expr.GetRHS();
   }
-  return false;
+  return expr.GetType() == SymbolicExprType::kConstant && expr.GetValue() < 0;
 }
+
+void PrintNegated(SymbolicExpr expr, llvm::raw_ostream& os,
+                  std::optional<int64_t> num_dims,
+                  absl::Span<const std::string> var_names,
+                  bool parenthesize_add = false);
 
 void PrintImpl(SymbolicExpr expr, llvm::raw_ostream& os,
                std::optional<int64_t> num_dims,
@@ -155,8 +155,8 @@ void PrintImpl(SymbolicExpr expr, llvm::raw_ostream& os,
       if (expr.GetType() == SymbolicExprType::kAdd &&
           IsNegativeTerm(expr.GetRHS())) {
         os << " - ";
-        PrintImpl(-expr.GetRHS(), os, num_dims, var_names, expr.GetType(),
-                  /*is_rhs=*/true, /*is_rhs_of_minus=*/true);
+        PrintNegated(expr.GetRHS(), os, num_dims, var_names,
+                     /*parenthesize_add=*/true);
       } else {
         os << " " << bin_op_str << " ";
         PrintImpl(expr.GetRHS(), os, num_dims, var_names, expr.GetType(),
@@ -179,6 +179,56 @@ void PrintImpl(SymbolicExpr expr, llvm::raw_ostream& os,
     }
     default:
       LOG(FATAL) << "unknown type on symbolic expressions";
+  }
+}
+
+// Prints `-expr` syntactically without allocating or canonicalizing.
+void PrintNegated(SymbolicExpr expr, llvm::raw_ostream& os,
+                  std::optional<int64_t> num_dims,
+                  absl::Span<const std::string> var_names,
+                  bool parenthesize_add) {
+  switch (expr.GetType()) {
+    case SymbolicExprType::kConstant:
+      os << -static_cast<uint64_t>(expr.GetValue());
+      return;
+    case SymbolicExprType::kMul: {
+      int64_t factor = expr.GetRHS().GetValue();
+      if (factor == -1) {
+        bool needs_parens = parenthesize_add &&
+                            expr.GetLHS().GetType() == SymbolicExprType::kAdd;
+        if (needs_parens) {
+          os << "(";
+        }
+        PrintImpl(expr.GetLHS(), os, num_dims, var_names);
+        if (needs_parens) {
+          os << ")";
+        }
+        return;
+      }
+      PrintImpl(expr.GetLHS(), os, num_dims, var_names, SymbolicExprType::kMul);
+      os << " * " << -static_cast<uint64_t>(factor);
+      return;
+    }
+    case SymbolicExprType::kAdd:
+      if (parenthesize_add) {
+        os << "(";
+      }
+      PrintNegated(expr.GetLHS(), os, num_dims, var_names);
+      if (IsNegativeTerm(expr.GetRHS())) {
+        os << " + ";
+        PrintNegated(expr.GetRHS(), os, num_dims, var_names);
+      } else {
+        os << " - ";
+        PrintImpl(expr.GetRHS(), os, num_dims, var_names,
+                  SymbolicExprType::kAdd, /*is_rhs=*/true,
+                  /*is_rhs_of_minus=*/true);
+      }
+      if (parenthesize_add) {
+        os << ")";
+      }
+      return;
+    default:
+      LOG(FATAL) << "PrintNegated called on non-negative term";
   }
 }
 
