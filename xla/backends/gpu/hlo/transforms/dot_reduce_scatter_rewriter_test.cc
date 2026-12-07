@@ -17,7 +17,7 @@ limitations under the License.
 
 #include <initializer_list>
 
-#include <gtest/gtest.h>
+#include <gmock/gmock.h>
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_replace.h"
 #include "absl/strings/substitute.h"
@@ -26,6 +26,9 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/service/device_assignment.h"
+#include "xla/service/hlo_module_config.h"
+#include "xla/side_effect_util.h"
 
 namespace xla::gpu {
 namespace {
@@ -54,8 +57,10 @@ ENTRY main {
 
 TEST_F(DotReduceScatterRewriterTest, SharesActivationExchangeAcrossGradients) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kGradients));
-  ASSERT_OK_AND_ASSIGN(bool changed,
-                       RunHloPass(DotReduceScatterRewriter(), module.get()));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      RunHloPass(DotReduceScatterRewriter(/*nvlink_slice_size=*/2),
+                 module.get()));
   EXPECT_TRUE(changed);
   const HloInstruction* root = module->entry_computation()->root_instruction();
   ASSERT_EQ(root->operand(0)->opcode(), HloOpcode::kDot);
@@ -79,11 +84,90 @@ TEST_F(DotReduceScatterRewriterTest,
         absl::StrReplaceAll(kGradients, {{"{{0,1}}", "{{1,0}}"}}),
         absl::StrReplaceAll(kGradients, {{"32,1,5,", "32,1,2048,"}})}) {
     ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
-    ASSERT_OK_AND_ASSIGN(bool changed,
-                         RunHloPass(DotReduceScatterRewriter(), module.get()));
+    ASSERT_OK_AND_ASSIGN(
+        bool changed,
+        RunHloPass(DotReduceScatterRewriter(/*nvlink_slice_size=*/2),
+                   module.get()));
     EXPECT_FALSE(changed);
   }
 }
+
+TEST_F(DotReduceScatterRewriterTest, SkipsAnnotatedCollectives) {
+  for (const char* attribute :
+       {kCombinerKeyAttr, kCollectiveGroupKeyAttr, kXlaSchedulingGroupIdAttr,
+        kXlaStreamAnnotationAttr, kCollectiveCommunicationDomainAttr}) {
+    SCOPED_TRACE(attribute);
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kGradients));
+    for (HloInstruction* instruction :
+         module->entry_computation()->instructions()) {
+      if (instruction->opcode() == HloOpcode::kReduceScatter) {
+        instruction->set_frontend_attribute(attribute, "1");
+      }
+    }
+    ASSERT_OK_AND_ASSIGN(
+        bool changed,
+        RunHloPass(DotReduceScatterRewriter(/*nvlink_slice_size=*/2),
+                   module.get()));
+    EXPECT_FALSE(changed);
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    for (const HloInstruction* rs : root->operands()) {
+      EXPECT_EQ(rs->opcode(), HloOpcode::kReduceScatter);
+      EXPECT_EQ(rs->get_frontend_attribute(attribute), "1");
+    }
+  }
+}
+
+TEST_F(DotReduceScatterRewriterTest, SkipsDotsWithMultipleUsers) {
+  const auto hlo = absl::StrReplaceAll(
+      kGradients,
+      {{"ROOT output = (bf16[32,2048,2048],bf16[32,2048,2048]) tuple(r0,r1)",
+        "ROOT output = (bf16[32,2048,2048],bf16[32,2048,2048],"
+        "bf16[32,4096,2048],bf16[32,4096,2048]) tuple(r0,r1,d0,d1)"}});
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->operand(2)->user_count(), 2);
+  ASSERT_EQ(root->operand(3)->user_count(), 2);
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      RunHloPass(DotReduceScatterRewriter(/*nvlink_slice_size=*/2),
+                 module.get()));
+  EXPECT_FALSE(changed);
+  EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kReduceScatter);
+  EXPECT_EQ(root->operand(1)->opcode(), HloOpcode::kReduceScatter);
+}
+
+TEST_F(DotReduceScatterRewriterTest, RequiresSingleNvlinkSlice) {
+  struct Case {
+    int slice_size;
+    int device0;
+    int device1;
+    bool should_rewrite;
+  };
+  for (const Case test : {
+           Case{-1, 0, 1, false},  // Unknown topology.
+           Case{0, 0, 1, false},
+           Case{1, 0, 1, false},  // Group is larger than one slice.
+           Case{2, 0, 1, true},
+           Case{4, 1, 3, true},   // Noncontiguous devices in one slice.
+           Case{2, 2, 3, true},   // A slice other than the first one.
+           Case{2, 1, 2, false},  // Small group straddles a slice boundary.
+           Case{4, 0, 4, false},
+       }) {
+    SCOPED_TRACE(absl::Substitute("slice=$0 devices=[$1,$2]", test.slice_size,
+                                  test.device0, test.device1));
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kGradients));
+    DeviceAssignment assignment(/*replica_count=*/1, /*computation_count=*/2);
+    assignment(0, 0) = test.device0;
+    assignment(0, 1) = test.device1;
+    module->mutable_config().set_static_device_assignment(assignment);
+    ASSERT_OK_AND_ASSIGN(
+        bool changed,
+        RunHloPass(DotReduceScatterRewriter(test.slice_size), module.get()));
+    EXPECT_EQ(changed, test.should_rewrite);
+  }
+}
+
 TEST_F(DotReduceScatterRewriterTest, RequiresBandwidthSizedBatchedGradient) {
   constexpr char kProduct[] = R"(
 HloModule product, num_partitions=2
@@ -124,8 +208,10 @@ ENTRY main {
         test.scatter_axis);
     SCOPED_TRACE(hlo);
     ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
-    ASSERT_OK_AND_ASSIGN(bool changed,
-                         RunHloPass(DotReduceScatterRewriter(), module.get()));
+    ASSERT_OK_AND_ASSIGN(
+        bool changed,
+        RunHloPass(DotReduceScatterRewriter(/*nvlink_slice_size=*/2),
+                   module.get()));
     EXPECT_EQ(changed, test.should_rewrite);
   }
 }
@@ -147,8 +233,10 @@ ENTRY main {
   ROOT r = bf16[1280,13824] reduce-scatter(d), dimensions={0}, replica_groups={{0,1,2,3}}, channel_id=1, use_global_device_ids=true, to_apply=sum
 })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kDense));
-  ASSERT_OK_AND_ASSIGN(bool changed,
-                       RunHloPass(DotReduceScatterRewriter(), module.get()));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      RunHloPass(DotReduceScatterRewriter(/*nvlink_slice_size=*/2),
+                 module.get()));
   EXPECT_FALSE(changed);
 }
 

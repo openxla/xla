@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -36,6 +37,7 @@ limitations under the License.
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape_util.h"
+#include "xla/side_effect_util.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
@@ -91,6 +93,16 @@ bool Eligible(const HloReduceScatterInstruction* rs,
       MatchReductionComputation(rs->to_apply()) != ReductionKind::SUM) {
     return false;
   }
+  // These annotations describe the collective's execution, not just its value.
+  // Copying them to the replacement dot would not preserve the user's intent
+  // for the new collectives, which can also be shared by multiple gradients.
+  for (const char* attribute :
+       {kCombinerKeyAttr, kCollectiveGroupKeyAttr, kXlaSchedulingGroupIdAttr,
+        kXlaStreamAnnotationAttr, kCollectiveCommunicationDomainAttr}) {
+    if (rs->has_frontend_attribute(attribute)) {
+      return false;
+    }
+  }
   const auto& groups = rs->replica_groups();
   if (groups.size() != 1 || groups.front().replica_ids_size() != partitions) {
     return false;
@@ -137,8 +149,10 @@ bool IsProfitable(const HloDotInstruction& dot, int split, int64_t group_size) {
 absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  const int64_t groupsize = module->config().num_partitions();
-  if (groupsize < 2 || module->config().replica_count() != 1) {
+  const int64_t group_size = module->config().num_partitions();
+  // The byte model has not been validated for IB/RoCE all-to-all traffic.
+  if (group_size < 2 || module->config().replica_count() != 1 ||
+      nvlink_slice_size_ < group_size) {
     return false;
   }
   int64_t next_channel = 0;
@@ -154,7 +168,17 @@ absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
         continue;
       }
       auto* dot = DynCast<HloDotInstruction>(rs->mutable_operand(0));
-      if (!Eligible(rs, dot, groupsize)) {
+      if (!Eligible(rs, dot, group_size)) {
+        continue;
+      }
+      // Check physical device placement as well as group size. The module's
+      // default assignment is contiguous when no static assignment is present.
+      if (!IsAllReplicasLocal(
+              nvlink_slice_size_, rs->replica_groups(),
+              CollectiveOpGroupMode::COLLECTIVE_OP_GROUP_MODE_FLATTENED_ID,
+              module->config().has_static_device_assignment()
+                  ? &module->config().static_device_assignment()
+                  : nullptr)) {
         continue;
       }
       std::vector<int64_t> order[2] = {OperandOrder(dot, 0),
@@ -169,8 +193,8 @@ absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
       // The target is expert weight gradients: many small per-expert matmuls
       // whose few tokens make the operand exchange cheaper than the
       // reduce-scatter. Unit-batch gradients were not evaluated.
-      if (e == 1 || f[split] % groupsize != 0 ||
-          !IsProfitable(*dot, split, groupsize)) {
+      if (e == 1 || f[split] % group_size != 0 ||
+          !IsProfitable(*dot, split, group_size)) {
         continue;
       }
       const int64_t tokens =
@@ -193,10 +217,10 @@ absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
         }
         auto* x = Reshape(Transpose(input, order[i]), {e, tokens, f[i]});
         if (is_split) {
-          int64_t shard = f[i] / groupsize;
+          int64_t shard = f[i] / group_size;
           // [destination, expert, token, feature/shard] becomes indexed by
           // sender after all-to-all. Pack senders into the dot's token axis.
-          auto* packed = Transpose(Reshape(x, {e, tokens, groupsize, shard}),
+          auto* packed = Transpose(Reshape(x, {e, tokens, group_size, shard}),
                                    {2, 0, 1, 3});
           HloInstruction* received =
               comp->AddInstruction(HloInstruction::CreateAllToAll(
@@ -204,11 +228,11 @@ absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
                   next_channel++, 0));
           received->set_metadata(rs->metadata());
           operands[i] = Reshape(Transpose(received, {1, 0, 2, 3}),
-                                {e, groupsize * tokens, shard});
+                                {e, group_size * tokens, shard});
         } else {
           HloInstruction* gathered =
               comp->AddInstruction(HloInstruction::CreateAllGather(
-                  ShapeUtil::MakeShape(BF16, {e, groupsize * tokens, f[i]}),
+                  ShapeUtil::MakeShape(BF16, {e, group_size * tokens, f[i]}),
                   {x}, 1, rs->device_list(), false, next_channel++, true));
           gathered->set_metadata(rs->metadata());
           operands[i] = gathered;

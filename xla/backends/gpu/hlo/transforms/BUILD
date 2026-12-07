@@ -2833,7 +2833,9 @@ cc_library(
     hdrs = ["dot_reduce_scatter_rewriter.h"],
     deps = [
         "//xla:shape_util",
+        "//xla:side_effect_util",
         "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/hlo/transforms/collectives:collective_ops_utils",
         "//xla/core/collectives:reduction_kind",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/pass:hlo_pass",
@@ -2852,8 +2854,11 @@ xla_cc_test(
     srcs = ["dot_reduce_scatter_rewriter_test.cc"],
     deps = [
         ":dot_reduce_scatter_rewriter",
+        "//xla:side_effect_util",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/service:device_assignment",
+        "//xla/service:hlo_module_config",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest",

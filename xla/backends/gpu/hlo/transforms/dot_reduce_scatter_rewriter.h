@@ -16,6 +16,8 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_DOT_REDUCE_SCATTER_REWRITER_H_
 #define XLA_BACKENDS_GPU_HLO_TRANSFORMS_DOT_REDUCE_SCATTER_REWRITER_H_
 
+#include <cstdint>
+
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -33,12 +35,16 @@ namespace xla::gpu {
 // Supported patterns: a BF16 dot with exactly one batch dimension (larger than
 // one) and one free dimension per operand, whose only user is a BF16 sum
 // reduce-scatter over the full, ordered partition group (a single replica group
-// {0, ..., N-1} with global device ids, replica_count == 1). The rewrite is
-// applied only when the estimated communication savings pass the profitability
-// thresholds.
+// {0, ..., N-1} with global device ids, replica_count == 1). All participating
+// devices must be in one NVLink slice, and collectives with explicit combining,
+// scheduling, stream, or communication-domain annotations are left unchanged.
+// The rewrite is applied only when the estimated communication savings pass the
+// profitability thresholds.
 class DotReduceScatterRewriter : public HloModulePass {
  public:
-  DotReduceScatterRewriter() = default;
+  // A nonpositive slice size denotes unknown topology and disables the rewrite.
+  explicit DotReduceScatterRewriter(int64_t nvlink_slice_size)
+      : nvlink_slice_size_(nvlink_slice_size) {}
   absl::string_view name() const override {
     return "dot-reduce-scatter-rewriter";
   }
@@ -47,6 +53,9 @@ class DotReduceScatterRewriter : public HloModulePass {
   absl::StatusOr<bool> RunImpl(
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
+
+ private:
+  const int64_t nvlink_slice_size_;
 };
 
 }  // namespace xla::gpu

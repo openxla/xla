@@ -1386,7 +1386,8 @@ absl::Status RunCollectiveOptimizationPasses(
 
   collectives_pipeline.AddPass<ReduceScatterCreator>();
   if (debug_options.xla_gpu_experimental_dot_reduce_scatter_rewrite()) {
-    collectives_pipeline.AddPass<DotReduceScatterRewriter>();
+    collectives_pipeline.AddPass<DotReduceScatterRewriter>(
+        gpu_topology.slice_size());
   }
 
   collectives_pipeline.AddPass<AllGatherBroadcastReorder>();
