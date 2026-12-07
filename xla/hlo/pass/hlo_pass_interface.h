@@ -17,7 +17,8 @@ limitations under the License.
 #define XLA_HLO_PASS_HLO_PASS_INTERFACE_H_
 
 #include <cstdint>
-#include <string>
+#include <functional>
+#include <utility>
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
@@ -29,9 +30,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
-#include "xla/status_macros.h"
-#include "xla/tsl/platform/statusor.h"
-#include "xla/types.h"
 #include "xla/util.h"
 
 namespace xla {
@@ -41,6 +39,8 @@ namespace xla {
 // directly; it should extend HloModulePass.
 class HloPassInterface {
  public:
+  using LayoutUpdater = std::function<void(Shape*)>;
+
   // Struct that holds states of pass runs across multiple iterations.
   struct RunState {
     // The current iteration number.
@@ -102,6 +102,15 @@ class HloPassInterface {
 
   virtual bool IsPassPipeline() const { return false; }
 
+  // Sets a backend-specific callback for updating modified shapes (and
+  // propagates it to passes within a pipeline). Passing nullptr resets to the
+  // default subbyte packing behavior. Calls follow "last call wins" ordering,
+  // so per-pass or nested-pipeline overrides should be applied after adding to
+  // and configuring the enclosing HloPassPipeline. Note that HloModulePass
+  // subclasses overriding UpdateLayout(Shape*) virtually take precedence over
+  // this callback unless they delegate to HloModulePass::UpdateLayout.
+  virtual void SetLayoutUpdater(LayoutUpdater /*layout_updater*/) {}
+
   // If an HloPassMetadata has previously been created, it adds a (key, value)
   // pair metric if none was already set or updates the existing value.
   // If an HloPassMetadata doesn't exist, it simply returns.
@@ -124,16 +133,24 @@ class HloPassInterface {
 // Base class for passes which are module-scoped.
 class HloModulePass : public HloPassInterface {
  public:
-  // Update the layout of a Shape to one that is supported by a given backend.
+  void SetLayoutUpdater(LayoutUpdater layout_updater) override {
+    layout_updater_ = std::move(layout_updater);
+  }
+
+  // Updates the layout of a Shape to one that is supported by a given backend.
   // One can call this function after modifying the Shape in case that modifying
   // the Shape requires changes to the layout for the given Backend.
-  //
-  // TODO(b/129084868): Make this Backend dependent instead of requiring
-  // deriving from the pass and overriding this function.
   virtual void UpdateLayout(Shape* shape) {
+    if (layout_updater_) {
+      layout_updater_(shape);
+      return;
+    }
     // CPU/GPU backends require shapes of subbyte types to be packed.
     ShapeUtil::UpdateElementSizeInBits(shape, /*pack_subbyte_types=*/true);
   }
+
+ private:
+  LayoutUpdater layout_updater_;
 };
 
 }  // namespace xla

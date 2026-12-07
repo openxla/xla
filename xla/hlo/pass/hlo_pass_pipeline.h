@@ -19,6 +19,7 @@ limitations under the License.
 #include <algorithm>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
@@ -54,6 +55,9 @@ class HloPassPipeline : public HloPassInterface {
     CHECK(!run_called_) << "AddPass cannot be called after Run";
     T* underlying_ptr = pass.get();
     passes_.push_back(std::move(pass));
+    if (layout_updater_) {
+      passes_.back()->SetLayoutUpdater(layout_updater_);
+    }
     return *underlying_ptr;
   }
 
@@ -88,6 +92,18 @@ class HloPassPipeline : public HloPassInterface {
   }
 
   bool IsPassPipeline() const override { return true; }
+
+  // Configures a backend-specific layout updater and propagates it to all
+  // passes and nested pipelines in this pipeline. A non-null updater is also
+  // applied to passes added later via AddPass, replacing any updater already
+  // set on them; a null updater leaves passes added later untouched.
+  void SetLayoutUpdater(LayoutUpdater layout_updater) override {
+    CHECK(!run_called_) << "SetLayoutUpdater cannot be called after Run";
+    layout_updater_ = std::move(layout_updater);
+    for (std::unique_ptr<HloPassInterface>& pass : passes_) {
+      pass->SetLayoutUpdater(layout_updater_);
+    }
+  }
 
   // Return size of passes_.
   int PassesSize() { return passes_.size(); }
@@ -137,6 +153,7 @@ class HloPassPipeline : public HloPassInterface {
   const std::string name_;
   std::vector<std::unique_ptr<HloPassInterface>> passes_;
   std::vector<std::unique_ptr<HloPassInterface>> invariant_checkers_;
+  LayoutUpdater layout_updater_;
   bool run_called_ = false;
 
   CompilationStats* compilation_stats_;

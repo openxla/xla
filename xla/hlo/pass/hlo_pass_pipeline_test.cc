@@ -18,13 +18,16 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -32,18 +35,24 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
+#include "xla/hlo/pass/hlo_pass_fix.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/test_helpers.h"
+#include "xla/layout.h"
 #include "xla/service/hlo.pb.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/tsl/lib/core/status_test_util.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
 using ::testing::ElementsAre;
+using ::testing::IsEmpty;
 using ::testing::SizeIs;
 using ::testing::StrEq;
 
@@ -795,6 +804,206 @@ TEST_F(HloPassPipelineTest, DisableByPassIdNested) {
 
   ASSERT_OK(pipeline.Run(module.get()).status());
   EXPECT_THAT(run_log, ElementsAre("pa", "sc", "pd"));
+}
+
+// A module pass that calls UpdateLayout() on a target Shape during RunImpl().
+class LayoutUpdatingPass : public HloModulePass {
+ public:
+  LayoutUpdatingPass(absl::string_view name, Shape* shape,
+                     int* remaining_runs = nullptr)
+      : name_(name), shape_(shape), remaining_runs_(remaining_runs) {}
+
+  absl::string_view name() const override { return name_; }
+
+ protected:
+  absl::StatusOr<bool> RunImpl(
+      HloModule* /*module*/,
+      const absl::flat_hash_set<absl::string_view>& /*execution_threads*/)
+      override {
+    UpdateLayout(shape_);
+    if (remaining_runs_ != nullptr && *remaining_runs_ > 0) {
+      --(*remaining_runs_);
+      return true;
+    }
+    return false;
+  }
+
+ private:
+  std::string name_;
+  Shape* shape_;
+  int* remaining_runs_;
+};
+
+// A subclass that overrides UpdateLayout() virtually.
+class CustomVirtualLayoutUpdatingPass : public LayoutUpdatingPass {
+ public:
+  CustomVirtualLayoutUpdatingPass(absl::string_view name, Shape* shape)
+      : LayoutUpdatingPass(name, shape) {}
+
+  void UpdateLayout(Shape* shape) override {
+    shape->mutable_layout()->clear_tiles();
+    *shape->mutable_layout()->add_tiles() = Tile{{2, 128}};
+  }
+};
+
+// Replaces `shape`'s tiles with a single (sublane_tile, 128) tile.
+void SetSublaneTile(int64_t sublane_tile, Shape* shape) {
+  shape->mutable_layout()->clear_tiles();
+  *shape->mutable_layout()->add_tiles() = Tile{{sublane_tile, 128}};
+}
+
+TEST_F(HloPassPipelineTest, ModulePassSetLayoutUpdaterOverridesDefault) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape shape = ShapeUtil::MakeShapeWithDenseLayout(S4, {8, 128}, {1, 0});
+
+  LayoutUpdatingPass pass("custom-pass", &shape);
+  pass.SetLayoutUpdater([](Shape* s) { SetSublaneTile(8, s); });
+
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(shape.layout().tiles(), ElementsAre(Tile{{8, 128}}));
+  EXPECT_EQ(shape.layout().element_size_in_bits(), 0);
+}
+
+TEST_F(HloPassPipelineTest, PipelinePropagatesLayoutUpdaterToPassesAndPassFix) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape before_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape before_sub_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape after_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape fix_shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  int fix_runs = 2;
+
+  HloPassPipeline pipeline(TestName());
+  pipeline.AddPass<LayoutUpdatingPass>("before", &before_shape);
+  pipeline.AddPass<HloPassPipeline>("before-sub")
+      .AddPass<LayoutUpdatingPass>("before-sub-leaf", &before_sub_shape);
+  pipeline.SetLayoutUpdater([](Shape* s) { SetSublaneTile(4, s); });
+  pipeline.AddPass<LayoutUpdatingPass>("after", &after_shape);
+  pipeline.AddPass<HloPassFix<LayoutUpdatingPass>>("fix", &fix_shape,
+                                                   &fix_runs);
+
+  EXPECT_THAT(pipeline.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_EQ(fix_runs, 0);
+  EXPECT_THAT(before_shape.layout().tiles(), ElementsAre(Tile{{4, 128}}));
+  EXPECT_THAT(before_sub_shape.layout().tiles(), ElementsAre(Tile{{4, 128}}));
+  EXPECT_THAT(after_shape.layout().tiles(), ElementsAre(Tile{{4, 128}}));
+  EXPECT_THAT(fix_shape.layout().tiles(), ElementsAre(Tile{{4, 128}}));
+}
+
+TEST_F(HloPassPipelineTest, NestedPipelineInheritsLayoutUpdater) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+
+  HloPassPipeline outer(TestName());
+  outer.SetLayoutUpdater([](Shape* s) { SetSublaneTile(8, s); });
+  outer.AddPass<HloPassPipeline>("inherited")
+      .AddPass<LayoutUpdatingPass>("inherited-leaf", &shape);
+
+  EXPECT_THAT(outer.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(shape.layout().tiles(), ElementsAre(Tile{{8, 128}}));
+}
+
+TEST_F(HloPassPipelineTest,
+       NestedPipelineSetLayoutUpdaterOverridesOuterPipeline) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+
+  HloPassPipeline outer(TestName());
+  outer.SetLayoutUpdater([](Shape* s) { SetSublaneTile(8, s); });
+  HloPassPipeline& override_sub = outer.AddPass<HloPassPipeline>("override");
+  override_sub.SetLayoutUpdater([](Shape* s) { SetSublaneTile(4, s); });
+  override_sub.AddPass<LayoutUpdatingPass>("override-leaf", &shape);
+
+  EXPECT_THAT(outer.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(shape.layout().tiles(), ElementsAre(Tile{{4, 128}}));
+}
+
+TEST_F(HloPassPipelineTest,
+       NestedPipelineSetNullLayoutUpdaterResetsToDefaultSubbytePacking) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape s4_shape = ShapeUtil::MakeShapeWithDenseLayout(S4, {8, 128}, {1, 0});
+  s4_shape.mutable_layout()->set_element_size_in_bits(0);
+
+  HloPassPipeline outer(TestName());
+  outer.SetLayoutUpdater([](Shape* s) { SetSublaneTile(8, s); });
+  HloPassPipeline& reset_sub = outer.AddPass<HloPassPipeline>("reset");
+  reset_sub.SetLayoutUpdater(nullptr);
+  reset_sub.AddPass<LayoutUpdatingPass>("reset-leaf", &s4_shape);
+
+  EXPECT_THAT(outer.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(s4_shape.layout().tiles(), IsEmpty());
+  EXPECT_EQ(s4_shape.layout().element_size_in_bits(), 4);
+}
+
+// A pass or sub-pipeline keeps a layout updater set before AddPass when the
+// enclosing pipeline has none.
+TEST_F(HloPassPipelineTest,
+       AddPassKeepsPresetLayoutUpdaterWhenPipelineHasNone) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape leaf_shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape sub_leaf_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  auto leaf = std::make_unique<LayoutUpdatingPass>("preset-leaf", &leaf_shape);
+  leaf->SetLayoutUpdater([](Shape* s) { SetSublaneTile(4, s); });
+  auto sub = std::make_unique<HloPassPipeline>("preset-sub");
+  sub->AddPass<LayoutUpdatingPass>("preset-sub-leaf", &sub_leaf_shape);
+  sub->SetLayoutUpdater([](Shape* s) { SetSublaneTile(2, s); });
+
+  HloPassPipeline pipeline(TestName());
+  pipeline.AddPass(std::move(leaf));
+  pipeline.AddPass(std::move(sub));
+
+  EXPECT_THAT(pipeline.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(leaf_shape.layout().tiles(), ElementsAre(Tile{{4, 128}}));
+  EXPECT_THAT(sub_leaf_shape.layout().tiles(), ElementsAre(Tile{{2, 128}}));
+}
+
+// A non-null pipeline layout updater replaces updaters set on a pass or
+// sub-pipeline before AddPass: the most recent SetLayoutUpdater call wins.
+TEST_F(HloPassPipelineTest,
+       AddPassReplacesPresetLayoutUpdaterWithPipelineUpdater) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape leaf_shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape sub_leaf_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  auto leaf = std::make_unique<LayoutUpdatingPass>("preset-leaf", &leaf_shape);
+  leaf->SetLayoutUpdater([](Shape* s) { SetSublaneTile(4, s); });
+  auto sub = std::make_unique<HloPassPipeline>("preset-sub");
+  sub->AddPass<LayoutUpdatingPass>("preset-sub-leaf", &sub_leaf_shape);
+  sub->SetLayoutUpdater([](Shape* s) { SetSublaneTile(2, s); });
+
+  HloPassPipeline pipeline(TestName());
+  pipeline.SetLayoutUpdater([](Shape* s) { SetSublaneTile(8, s); });
+  pipeline.AddPass(std::move(leaf));
+  pipeline.AddPass(std::move(sub));
+
+  EXPECT_THAT(pipeline.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(leaf_shape.layout().tiles(), ElementsAre(Tile{{8, 128}}));
+  EXPECT_THAT(sub_leaf_shape.layout().tiles(), ElementsAre(Tile{{8, 128}}));
+}
+
+TEST_F(HloPassPipelineTest,
+       VirtualUpdateLayoutOverrideTakesPrecedenceOverLayoutUpdater) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+
+  HloPassPipeline outer(TestName());
+  outer.SetLayoutUpdater([](Shape* s) { SetSublaneTile(8, s); });
+  outer.AddPass<HloPassPipeline>("sub")
+      .AddPass<CustomVirtualLayoutUpdatingPass>("virtual-leaf", &shape);
+
+  EXPECT_THAT(outer.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(shape.layout().tiles(), ElementsAre(Tile{{2, 128}}));
 }
 
 }  // namespace
