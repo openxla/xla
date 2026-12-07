@@ -158,6 +158,16 @@ absl::Status CpuLayoutAssignment::AddBackendConstraints(
       ABSL_RETURN_IF_ERROR(SetArrayOperandLayout(
           LayoutUtil::MakeAscendingLayout(op->shape().dimensions().size()),
           instruction, *op_idx));
+    } else if (instruction->opcode() == HloOpcode::kRaggedAllToAll) {
+      Shape output = instruction->shape();
+      LayoutUtil::ClearLayout(&output);
+      LayoutUtil::SetToDefaultLayout(&output);
+      ABSL_RETURN_IF_ERROR(SetInstructionLayout(output, instruction));
+      for (int64_t i = 0; i < instruction->operand_count(); ++i) {
+        ABSL_RETURN_IF_ERROR(SetArrayOperandLayout(
+            LayoutUtil::GetDefaultLayoutForShape(instruction->operand(i)->shape()),
+            instruction, i));
+      }
     } else if (instruction->opcode() == HloOpcode::kReduceScatter) {
       // XLA:CPU can only support reduce-scatter where the scatter dimension
       // is the most major dimension in the layout.

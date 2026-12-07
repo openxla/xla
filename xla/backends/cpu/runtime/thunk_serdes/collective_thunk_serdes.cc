@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/all_to_all_thunk.h"
 #include "xla/backends/cpu/runtime/collective_permute_thunk.h"
 #include "xla/backends/cpu/runtime/collective_thunk.h"
+#include "xla/backends/cpu/runtime/ragged_all_to_all_thunk.h"
 #include "xla/backends/cpu/runtime/reduce_scatter_thunk.h"
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/backends/cpu/runtime/thunk.pb.h"
@@ -244,6 +245,9 @@ absl::Status CollectiveThunkToProto(const Thunk& thunk, ThunkProto& proto) {
           absl::down_cast<const AllToAllThunk&>(collective_thunk),
           *collective_thunk_proto->mutable_all_to_all_thunk()));
       break;
+    case CollectiveThunk::CollectiveKind::kRaggedAllToAll:
+      collective_thunk_proto->mutable_ragged_all_to_all_thunk();
+      break;
     case CollectiveThunk::CollectiveKind::kReduceScatter:
       ABSL_RETURN_IF_ERROR(ReduceScatterToProto(
           absl::down_cast<const ReduceScatterThunk&>(collective_thunk),
@@ -268,6 +272,8 @@ ProtoCollectiveThunkToCollectiveThunkKind(const CollectiveThunkProto& proto) {
       return CollectiveThunk::CollectiveKind::kAllReduce;
     case CollectiveThunkProto::ImplCase::kAllToAllThunk:
       return CollectiveThunk::CollectiveKind::kAllToAll;
+    case CollectiveThunkProto::ImplCase::kRaggedAllToAllThunk:
+      return CollectiveThunk::CollectiveKind::kRaggedAllToAll;
     case CollectiveThunkProto::ImplCase::kCollectivePermuteThunk:
       return CollectiveThunk::CollectiveKind::kCollectivePermute;
     case CollectiveThunkProto::ImplCase::kReduceScatterThunk:
@@ -393,6 +399,17 @@ absl::StatusOr<std::unique_ptr<Thunk>> CollectiveThunkFromProto(
       return AllReduceThunkFromProto(proto, buffer_allocations, *resources);
     case CollectiveThunk::CollectiveKind::kAllToAll:
       return AllToAllThunkFromProto(proto, buffer_allocations, *resources);
+    case CollectiveThunk::CollectiveKind::kRaggedAllToAll: {
+      ABSL_ASSIGN_OR_RETURN(Thunk::Info info, ThunkInfoFromProto(proto.info()));
+      ABSL_ASSIGN_OR_RETURN(
+          auto collective_params,
+          GetCollectiveThunkParamsFromProto(proto.collective_thunk(),
+                                            buffer_allocations, *resources));
+      auto& [op_params, op_buffers, op_resources] = collective_params;
+      return RaggedAllToAllThunk::Create(
+          std::move(info), std::move(op_params), std::move(op_buffers),
+          std::move(op_resources));
+    }
     case CollectiveThunk::CollectiveKind::kCollectivePermute:
       return CollectivePermuteThunkFromProto(proto, buffer_allocations,
                                              *resources);

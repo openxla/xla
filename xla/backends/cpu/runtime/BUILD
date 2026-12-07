@@ -260,6 +260,7 @@ cc_library(
         "//xla/service:buffer_assignment",
         "//xla/stream_executor:device_address",
         "//xla/tsl/concurrency:async_value",
+        "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/types:span",
     ],
@@ -588,6 +589,46 @@ cc_library(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:str_format",
+    ],
+)
+
+cc_library(
+    name = "ragged_all_to_all_plan",
+    srcs = ["ragged_all_to_all_plan.cc"],
+    hdrs = ["ragged_all_to_all_plan.h"],
+    deps = [
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "ragged_all_to_all_plan_test",
+    srcs = ["ragged_all_to_all_plan_test.cc"],
+    deps = [
+        ":ragged_all_to_all_plan",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "ragged_all_to_all_thunk",
+    srcs = ["ragged_all_to_all_thunk.cc"],
+    hdrs = ["ragged_all_to_all_thunk.h"],
+    deps = [
+        ":collective_thunk",
+        ":ragged_all_to_all_plan",
+        "//xla:future",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/backends/cpu/collectives:cpu_collectives",
+        "//xla/core/collectives:communicator",
+        "//xla/service:collective_rendezvous",
+        "//xla/stream_executor:device_address",
+        "//xla/tsl/concurrency:async_value",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -1548,6 +1589,7 @@ xla_cc_test(
         ":kernel_thunk",
         ":logical_id_thunk",
         ":outfeed_thunk",
+        ":ragged_all_to_all_thunk",
         ":reduce_scatter_thunk",
         ":rng_seed_thunk",
         ":rng_state_resource",

@@ -151,6 +151,7 @@ cc_library(
         "//xla/backends/cpu/runtime:all_to_all_thunk",
         "//xla/backends/cpu/runtime:collective_permute_thunk",
         "//xla/backends/cpu/runtime:collective_thunk",
+        "//xla/backends/cpu/runtime:ragged_all_to_all_thunk",
         "//xla/backends/cpu/runtime:reduce_scatter_thunk",
         "//xla/backends/cpu/runtime:thunk",
         "//xla/backends/cpu/runtime:thunk_proto_cc",
