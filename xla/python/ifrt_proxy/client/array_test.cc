@@ -524,7 +524,7 @@ TEST_F(ArrayTest, MakeArraysFromHostBufferShardsBytesOldVersionFailsUpFront) {
           {/*buffers=*/{},
            /*array_spec=*/ArraySpec{DType(DType::Kind::kBytes), Shape({1}),
                                     sharding_}},
-      };
+  };
   EXPECT_THAT(
       Array::MakeArraysFromHostBufferShards(
           mock_client_.get(), old_rpc_helper, absl::MakeSpan(old_specs),
@@ -568,7 +568,7 @@ TEST_F(ArrayTest, MakeArraysFromHostBufferShardsBytesPayload) {
                              Shape({1}), std::nullopt, nullptr}}},
            /*array_spec=*/ArraySpec{DType(DType::Kind::kBytes), Shape({1}),
                                     sharding_}},
-      };
+  };
   TF_ASSERT_OK_AND_ASSIGN(
       std::vector<ArrayRef> arrays,
       Array::MakeArraysFromHostBufferShards(

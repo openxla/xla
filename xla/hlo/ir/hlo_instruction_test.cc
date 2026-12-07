@@ -1478,7 +1478,7 @@ ENTRY main {
           {non_async,
            {/*is_producer=*/false, /*is_start=*/false, /*is_done=*/false,
             /*is_consumer=*/false}},
-      };
+  };
 
   for (const auto& [instr, expected] : tests) {
     EXPECT_EQ(instr->IsAsyncProducer(), expected.is_producer)
