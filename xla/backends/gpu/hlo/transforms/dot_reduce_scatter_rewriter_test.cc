@@ -195,11 +195,11 @@ ENTRY main {
            Case{1, 4, 32768, 32768, 1, false},  // Singleton batch.
            Case{8, 4, 4096, 4096, 1, false},    // Just below 128 MiB saved.
            Case{9, 4, 4096, 4096, 1, true},
-           Case{128, 896, 3072, 3072, 1, true},  // Exactly 12.5% less traffic.
-           Case{128, 897, 3072, 3072, 1, false},
+           Case{128, 256, 3072, 3072, 1, true},  // Exactly 75% less traffic.
+           Case{128, 257, 3072, 3072, 1, false},
            // Gathering the wider operand changes the decision.
-           Case{512, 416, 4096, 1024, 1, true},
-           Case{512, 416, 4096, 1024, 2, false},
+           Case{512, 160, 4096, 1024, 1, true},
+           Case{512, 160, 4096, 1024, 2, false},
        }) {
     const auto hlo = absl::Substitute(
         kProduct, test.batch, test.tokens, test.lhs_features, test.rhs_features,
@@ -213,6 +213,41 @@ ENTRY main {
         RunHloPass(DotReduceScatterRewriter(/*nvlink_slice_size=*/2),
                    module.get()));
     EXPECT_EQ(changed, test.should_rewrite);
+  }
+}
+
+TEST_F(DotReduceScatterRewriterTest, RequiresLargeSavingsWithinNvlinkSlice) {
+  constexpr char kProduct[] = R"hlo(
+HloModule product, num_partitions=8
+
+sum {
+  a = bf16[] parameter(0)
+  b = bf16[] parameter(1)
+  ROOT c = bf16[] add(a,b)
+}
+ENTRY main {
+  x = bf16[64,$0,4096] parameter(0)
+  g = bf16[64,$0,4096] parameter(1)
+  d = bf16[64,4096,4096] dot(x,g), lhs_batch_dims={0}, rhs_batch_dims={0}, lhs_contracting_dims={1}, rhs_contracting_dims={1}
+  ROOT r = bf16[64,$1,$2] reduce-scatter(d), dimensions={$3}, replica_groups={{0,1,2,3,4,5,6,7}}, channel_id=1, use_global_device_ids=true, to_apply=sum
+})hlo";
+  for (int scatter_axis : {1, 2}) {
+    for (int tokens : {32, 113, 114, 128, 398}) {
+      // The boundary is between 113 and 114 tokens. The measured 398-token
+      // case saved over 128 MiB but ran slower after the rewrite.
+      const auto hlo =
+          absl::Substitute(kProduct, tokens, scatter_axis == 1 ? 512 : 4096,
+                           scatter_axis == 2 ? 512 : 4096, scatter_axis);
+      SCOPED_TRACE(hlo);
+      ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+      ASSERT_OK_AND_ASSIGN(
+          bool changed,
+          RunHloPass(DotReduceScatterRewriter(/*nvlink_slice_size=*/8),
+                     module.get()));
+      EXPECT_EQ(changed, tokens <= 113);
+      EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+                tokens <= 113 ? HloOpcode::kDot : HloOpcode::kReduceScatter);
+    }
   }
 }
 

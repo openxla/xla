@@ -137,9 +137,12 @@ bool IsProfitable(const HloDotInstruction& dot, int split, int64_t group_size) {
   const double bytes_saved =
       (scatter_elements_per_peer - exchange_elements_per_peer) *
       (group_size - 1) * ShapeUtil::ByteSizeOfPrimitiveType(BF16);
-  // Leave headroom for the second collective launch and operand repacking.
+  // Require a fourfold reduction in logical traffic to leave headroom for the
+  // second collective launch, operand repacking, and the changed GEMM shape.
+  // A small byte saving alone does not imply a faster execution, even when
+  // all devices are in one NVLink slice.
   constexpr int64_t kMinBytesSavedPerPartition = 128 * 1024 * 1024;
-  constexpr double kMinFractionSaved = 0.125;
+  constexpr double kMinFractionSaved = 0.75;
   return bytes_saved >= kMinBytesSavedPerPartition &&
          exchange_elements_per_peer <=
              scatter_elements_per_peer * (1 - kMinFractionSaved);
@@ -150,7 +153,7 @@ absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   const int64_t group_size = module->config().num_partitions();
-  // The byte model has not been validated for IB/RoCE all-to-all traffic.
+  // Cross-slice exchanges can regress even when logical byte traffic is lower.
   if (group_size < 2 || module->config().replica_count() != 1 ||
       nvlink_slice_size_ < group_size) {
     return false;
