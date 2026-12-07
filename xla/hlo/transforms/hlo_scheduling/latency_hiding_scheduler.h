@@ -38,6 +38,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
+#include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -130,6 +131,17 @@ using LiveBufferSet = absl::flat_hash_set<HloBuffer::Id>;
 // Holds precomputed metadata for memory pressure tracking.
 class MemoryPressureMetadata {
  public:
+  // An (alloc_id, release_id) pair, ordered for the active scheduling
+  // direction, for an output and dying operand that HeapSimulator can share in
+  // place. Peak pressure is recorded after allocations and before releases, so
+  // MemoryPressureTracker subtracts this overlap when alloc_id is newly
+  // allocated and release_id is already live.
+  struct ShareableBufferPair {
+    HloBuffer::Id alloc_id;
+    HloBuffer::Id release_id;
+    bool operator==(const ShareableBufferPair&) const = default;
+  };
+
   MemoryPressureMetadata(
       const HloAliasAnalysis* hlo_alias_analysis,
       const BufferInfoTracker& buffer_tracker,
@@ -142,7 +154,8 @@ class MemoryPressureMetadata {
         top_down_scheduling_(top_down_scheduling) {}
   // Initialize object to be ready to start tracking of computation, this
   // should be called once per computation.
-  void Initialize(const HloComputation* computation);
+  void Initialize(const HloComputation* computation,
+                  const AliasInfo* alias_info = nullptr);
 
   int32_t GetInstructionId(const HloInstruction* i) const {
     auto it = instruction_ids_.find(i);
@@ -167,6 +180,14 @@ class MemoryPressureMetadata {
         .subspan(s.start + s.num_alloc, s.num_release);
   }
 
+  absl::Span<const ShareableBufferPair> ShareablePairsFor(
+      const HloInstruction* instruction) const {
+    const NodeAllocReleaseSpan& span =
+        alloc_release_spans_[GetInstructionId(instruction)];
+    return absl::MakeConstSpan(shareable_buffer_pairs_)
+        .subspan(span.share_start, span.num_share);
+  }
+
   int64_t num_buffers() const {
     return hlo_alias_analysis_->buffers().back().id() + 1;
   }
@@ -187,6 +208,11 @@ class MemoryPressureMetadata {
   // memory usage should be tracked. Returns number of ids added.
   int32_t ComputeBufferReleases(const HloInstruction* instruction,
                                 std::vector<HloBuffer::Id>* dst);
+
+  // Appends (alloc_id, release_id) pairs that `instruction` can share in place
+  // under HeapSimulator operand reuse rules and `alias_info`.
+  void AppendShareableBufferPairs(const HloInstruction* instruction,
+                                  const AliasInfo& alias_info);
 
   static bool ShouldSkipBufferAllocations(
       const HloInstruction* instruction, const ShapeIndex& idx,
@@ -235,10 +261,16 @@ class MemoryPressureMetadata {
     // Allocated buffers in alloc_release_ids_[start,start+num_alloc).
     // Released buffers in
     // alloc_release_ids_[start+num_alloc,start+num_alloc+num_release)
+    // Shareable pairs in
+    // shareable_buffer_pairs_[share_start,share_start+num_share).
     uint32_t start;
     uint32_t num_alloc;
     uint32_t num_release;
+    uint32_t share_start = 0;
+    uint32_t num_share = 0;
   };
+
+  std::vector<ShareableBufferPair> shareable_buffer_pairs_;
 
   // Mapping from dense instruction id to span information within
   // alloc_release_ids_.
@@ -323,6 +355,10 @@ class MemoryPressureTracker {
   const MemoryPressureState& pressure_state() const { return pressure_state_; }
 
  private:
+  // Returns total bytes shared in place between newly allocated buffers and
+  // currently live released buffers of `instruction`.
+  int64_t SharedInPlaceBytes(const HloInstruction* instruction) const;
+
   // Metadata for the computation containing schedule-independent information
   // about computation buffers.
   const MemoryPressureMetadata* metadata_;
@@ -352,9 +388,10 @@ class ModulePressureState {
   ModulePressureState(
       const HloModule* module, const HloAliasAnalysis* hlo_alias_analysis,
       const HloCostAnalysis::ShapeSizeFunction& shape_size_bytes,
-      bool top_down_scheduling = false)
+      bool top_down_scheduling = false, const AliasInfo* alias_info = nullptr)
       : module_(module),
         hlo_alias_analysis_(hlo_alias_analysis),
+        alias_info_(alias_info),
         buffer_tracker_(module, hlo_alias_analysis, shape_size_bytes),
         top_down_scheduling_(top_down_scheduling) {}
   // Initializes the pressure states for all computations in the module, only
@@ -405,6 +442,7 @@ class ModulePressureState {
  private:
   const HloModule* module_;
   const HloAliasAnalysis* hlo_alias_analysis_;
+  const AliasInfo* alias_info_;
   absl::flat_hash_map<const HloComputation*, MemoryPressureState>
       memory_pressure_states_;
   mutable absl::Mutex pressure_metadata_cache_mu_;

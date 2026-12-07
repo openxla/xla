@@ -51,6 +51,7 @@ limitations under the License.
 #include "re2/re2.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
+#include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -406,7 +407,7 @@ const MemoryPressureMetadata* ModulePressureState::GetOrCreatePressureMetadata(
     auto new_metadata = std::make_unique<MemoryPressureMetadata>(
         hlo_alias_analysis_, buffer_tracker_, memory_pressure_states_,
         top_down_scheduling_);
-    new_metadata->Initialize(comp);
+    new_metadata->Initialize(comp, alias_info_);
     it = pressure_metadata_cache_.emplace(comp, std::move(new_metadata)).first;
   }
   return it->second.get();
@@ -484,10 +485,12 @@ void MemoryPressureTracker::Reset(const HloComputation* /*computation*/,
   pressure_state_.live_ids_at_bottom = live_buffers_set_;
 }
 
-void MemoryPressureMetadata::Initialize(const HloComputation* computation) {
+void MemoryPressureMetadata::Initialize(const HloComputation* computation,
+                                        const AliasInfo* alias_info) {
   int32_t next_id = 0;
   output_buffers_.clear();
   defined_buffers_.clear();
+  shareable_buffer_pairs_.clear();
 
   for (auto* instruction : computation->instructions()) {
     instruction_ids_[instruction] = next_id++;
@@ -515,6 +518,9 @@ void MemoryPressureMetadata::Initialize(const HloComputation* computation) {
         });
   }
 
+  const AliasInfo default_alias_info;
+  const AliasInfo& effective_alias_info =
+      alias_info != nullptr ? *alias_info : default_alias_info;
   alloc_release_spans_.resize(next_id);
   for (auto* instruction : computation->instructions()) {
     NodeAllocReleaseSpan s;
@@ -522,6 +528,7 @@ void MemoryPressureMetadata::Initialize(const HloComputation* computation) {
     s.num_alloc = ComputeBufferAllocations(instruction, &alloc_release_ids_);
     s.num_release = ComputeBufferReleases(instruction, &alloc_release_ids_);
     alloc_release_spans_[instruction_ids_[instruction]] = s;
+    AppendShareableBufferPairs(instruction, effective_alias_info);
   }
   decltype(output_buffers_)().swap(output_buffers_);
   decltype(defined_buffers_)().swap(defined_buffers_);
@@ -596,6 +603,156 @@ int32_t MemoryPressureMetadata::ComputeBufferReleases(
   return added;
 }
 
+namespace {
+
+// Sorts and deduplicates `buffer_ids` so each (output, operand) pair is checked
+// and stored at most once when an operand appears in multiple operand slots.
+absl::InlinedVector<HloBuffer::Id, 8> SortedUniqueBufferIds(
+    absl::Span<const HloBuffer::Id> buffer_ids) {
+  absl::InlinedVector<HloBuffer::Id, 8> unique_ids(buffer_ids.begin(),
+                                                   buffer_ids.end());
+  absl::c_sort(unique_ids);
+  unique_ids.erase(std::unique(unique_ids.begin(), unique_ids.end()),
+                   unique_ids.end());
+  return unique_ids;
+}
+
+// Returns the sole HloValue in `buffer_id` if the buffer is an unaliased array.
+// Buffers with multiple values are already merged by HloAliasAnalysis, and
+// HeapSimulator only shares single value array buffers with operands.
+const HloValue* GetSoleArrayValue(const BufferInfoTracker& buffer_tracker,
+                                  HloBuffer::Id buffer_id) {
+  const std::vector<const HloValue*>& values =
+      buffer_tracker.GetBufferInfo(buffer_id).value->values();
+  if (values.size() != 1 || !values[0]->shape().IsArray()) {
+    return nullptr;
+  }
+  return values[0];
+}
+
+// Checks HeapSimulator operand reuse preconditions before dataflow analysis.
+// Bottom up scheduling visits consumers first, so a multi use operand is
+// discounted once its final live use is scheduled and `live_buffers_` shows the
+// operand dead after `user`. Top down scheduling takes release points from the
+// initial schedule and can reorder uses, so it allows only non root operands
+// with a single use.
+bool CanReuseOperandValue(const HloValue& operand_value,
+                          const HloInstruction* user,
+                          bool top_down_scheduling) {
+  if (!operand_value.defining_index().empty()) {
+    return false;
+  }
+  const HloInstruction* operand_def = operand_value.defining_instruction();
+  if (operand_def->opcode() == HloOpcode::kParameter ||
+      !user->IsUserOf(operand_def)) {
+    return false;
+  }
+  if (top_down_scheduling &&
+      (operand_value.GetUses().size() != 1 || operand_def->IsRoot())) {
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+void MemoryPressureMetadata::AppendShareableBufferPairs(
+    const HloInstruction* instruction, const AliasInfo& alias_info) {
+  if (instruction->opcode() == HloOpcode::kCopy) {
+    return;
+  }
+  const absl::Span<const HloBuffer::Id> output_span =
+      top_down_scheduling_ ? allocated_buffer_ids(instruction)
+                           : released_buffer_ids(instruction);
+  const absl::Span<const HloBuffer::Id> operand_span =
+      top_down_scheduling_ ? released_buffer_ids(instruction)
+                           : allocated_buffer_ids(instruction);
+  if (output_span.empty() || operand_span.empty()) {
+    return;
+  }
+
+  NodeAllocReleaseSpan& span =
+      alloc_release_spans_[GetInstructionId(instruction)];
+  span.share_start = shareable_buffer_pairs_.size();
+
+  const absl::InlinedVector<HloBuffer::Id, 8> output_ids =
+      SortedUniqueBufferIds(output_span);
+  const absl::InlinedVector<HloBuffer::Id, 8> operand_ids =
+      SortedUniqueBufferIds(operand_span);
+  const HloDataflowAnalysis& dataflow =
+      hlo_alias_analysis_->dataflow_analysis();
+
+  for (HloBuffer::Id output_id : output_ids) {
+    const HloValue* output_value =
+        GetSoleArrayValue(buffer_tracker_, output_id);
+    if (output_value == nullptr ||
+        output_value->defining_instruction() != instruction) {
+      continue;
+    }
+    for (HloBuffer::Id operand_id : operand_ids) {
+      if (operand_id == output_id) {
+        continue;
+      }
+      const HloValue* operand_value =
+          GetSoleArrayValue(buffer_tracker_, operand_id);
+      if (operand_value == nullptr ||
+          !CanReuseOperandValue(*operand_value, instruction,
+                                top_down_scheduling_)) {
+        continue;
+      }
+      if (!dataflow.CanShareOperandValueBufferWithUser(
+              *operand_value, output_value->defining_instruction(),
+              output_value->defining_index(), &alias_info)) {
+        continue;
+      }
+      if (top_down_scheduling_) {
+        shareable_buffer_pairs_.push_back(ShareableBufferPair{
+            .alloc_id = output_id, .release_id = operand_id});
+      } else {
+        shareable_buffer_pairs_.push_back(ShareableBufferPair{
+            .alloc_id = operand_id, .release_id = output_id});
+      }
+      ++span.num_share;
+    }
+  }
+}
+
+int64_t MemoryPressureTracker::SharedInPlaceBytes(
+    const HloInstruction* instruction) const {
+  const absl::Span<const MemoryPressureMetadata::ShareableBufferPair>
+      shareable_pairs = metadata_->ShareablePairsFor(instruction);
+  if (shareable_pairs.empty()) {
+    return 0;
+  }
+  // Match each newly allocated buffer to at most one live released buffer and
+  // vice versa so shared bytes are not counted twice when multiple outputs can
+  // reuse the same operand or one output can reuse multiple dying operands.
+  const BufferInfoTracker& buffer_tracker = metadata_->buffer_tracker();
+  absl::InlinedVector<HloBuffer::Id, 8> matched_buffer_ids;
+  int64_t shared_bytes = 0;
+  for (const MemoryPressureMetadata::ShareableBufferPair& pair :
+       shareable_pairs) {
+    DCHECK_GE(pair.alloc_id, 0);
+    DCHECK_LT(pair.alloc_id, live_buffers_.size());
+    DCHECK_GE(pair.release_id, 0);
+    DCHECK_LT(pair.release_id, live_buffers_.size());
+    if (live_buffers_[pair.alloc_id] != 0 ||
+        live_buffers_[pair.release_id] == 0) {
+      continue;
+    }
+    if (absl::c_linear_search(matched_buffer_ids, pair.alloc_id) ||
+        absl::c_linear_search(matched_buffer_ids, pair.release_id)) {
+      continue;
+    }
+    matched_buffer_ids.push_back(pair.alloc_id);
+    matched_buffer_ids.push_back(pair.release_id);
+    shared_bytes +=
+        std::min(buffer_tracker.GetBufferInfo(pair.alloc_id).buffer_size,
+                 buffer_tracker.GetBufferInfo(pair.release_id).buffer_size);
+  }
+  return shared_bytes;
+}
+
 void MemoryPressureTracker::UpdateBuffers(const HloInstruction* instruction) {
   CHECK(metadata_ != nullptr);
   int64_t computations_peak = 0;
@@ -615,6 +772,11 @@ void MemoryPressureTracker::UpdateBuffers(const HloInstruction* instruction) {
   if (pressure_state_.memory_peak < live_memory_usage_ + computations_peak) {
     pressure_state_.memory_peak = live_memory_usage_ + computations_peak;
   }
+  // Compute shared bytes before marking new allocations live. Peak pressure is
+  // evaluated as live + allocated - shared before releases are subtracted,
+  // because unshared inputs and outputs overlap at the instruction while an in
+  // place pair occupies one buffer and drops out once released.
+  const int64_t shared_bytes = SharedInPlaceBytes(instruction);
   for (HloBuffer::Id id : metadata_->allocated_buffer_ids(instruction)) {
     if (live_buffers_[id] == 0) {
       live_buffers_[id] = 1;
@@ -626,7 +788,7 @@ void MemoryPressureTracker::UpdateBuffers(const HloInstruction* instruction) {
   // Update memory peak if the new current live memory usage is higher than the
   // current peak.
   pressure_state_.memory_peak =
-      std::max(live_memory_usage_, pressure_state_.memory_peak);
+      std::max(live_memory_usage_ - shared_bytes, pressure_state_.memory_peak);
   for (HloBuffer::Id id : metadata_->released_buffer_ids(instruction)) {
     if (live_buffers_[id] != 0) {
       live_memory_usage_ -=
@@ -663,13 +825,15 @@ std::pair<int64_t, int64_t> MemoryPressureTracker::MemoryPressureDifference(
           std::max(called_comp_peak, it->second.memory_peak);
     }
   }
-  // Allocate memory increase from the operands and record increase in peak.
+  const int64_t shared_bytes = SharedInPlaceBytes(instruction);
+  // Add newly allocated buffers and record peak as allocated - shared before
+  // subtracting released buffers, matching UpdateBuffers.
   for (HloBuffer::Id id : metadata_->allocated_buffer_ids(instruction)) {
     if (!live_buffers_[id]) {
       increase += metadata_->buffer_tracker().GetBufferInfo(id).buffer_size;
     }
   }
-  peak = std::max(increase, peak);
+  peak = std::max(increase - shared_bytes, peak);
   // Decrease memory pressure if some buffers are released.
   for (HloBuffer::Id id : metadata_->released_buffer_ids(instruction)) {
     if (live_buffers_[id]) {
@@ -2403,7 +2567,8 @@ absl::Status DefaultSchedulerCore::InitializeScheduler(
   module_ = module;
   module_pressure_state_ = std::make_unique<ModulePressureState>(
       module, scheduling_context_->GetAliasAnalysis().get(),
-      scheduling_context_->GetShapeSizeBytes(), top_down_scheduling_);
+      scheduling_context_->GetShapeSizeBytes(), top_down_scheduling_,
+      scheduling_context_->GetAliasInfo());
   // Initialize the pressure states for all computations in the module.
   pressure_metadata_.clear();
   module_pressure_state_->InitializePressureStates();
@@ -3068,7 +3233,8 @@ LatencyHidingScheduler::LatencyHidingStatistics(
     module_pressure_state_ptr = std::make_unique<ModulePressureState>(
         module, scheduling_context->GetAliasAnalysis().get(),
         scheduling_context->GetShapeSizeBytes(),
-        scheduling_context->GetAsyncTracker()->IsTopDownScheduling());
+        scheduling_context->GetAsyncTracker()->IsTopDownScheduling(),
+        scheduling_context->GetAliasInfo());
     module_pressure_state_ptr->InitializePressureStates();
     module_pressure_state = module_pressure_state_ptr.get();
   }
@@ -3235,7 +3401,8 @@ absl::StatusOr<bool> LatencyHidingScheduler::RunImpl(
     ModulePressureState pressure_state = ModulePressureState(
         module, scheduling_context_->GetAliasAnalysis().get(),
         scheduling_context_->GetShapeSizeBytes(),
-        scheduling_context_->GetAsyncTracker()->IsTopDownScheduling());
+        scheduling_context_->GetAsyncTracker()->IsTopDownScheduling(),
+        scheduling_context_->GetAliasInfo());
     pressure_state.InitializePressureStates();
     for (HloComputation* computation : computations_to_schedule_) {
       VLOG(1) << "[" << name() << "] Statistics before scheduling:";
@@ -3353,7 +3520,8 @@ absl::StatusOr<bool> LatencyHidingScheduler::RunImpl(
     ModulePressureState post_scheduling_pressure_state = ModulePressureState(
         module, scheduling_context_->GetAliasAnalysis().get(),
         scheduling_context_->GetShapeSizeBytes(),
-        scheduling_context_->GetAsyncTracker()->IsTopDownScheduling());
+        scheduling_context_->GetAsyncTracker()->IsTopDownScheduling(),
+        scheduling_context_->GetAliasInfo());
     post_scheduling_pressure_state.InitializePressureStates();
     for (HloComputation* computation : computations_to_schedule_) {
       VLOG(1) << "[" << name() << "] Statistics after scheduling:";

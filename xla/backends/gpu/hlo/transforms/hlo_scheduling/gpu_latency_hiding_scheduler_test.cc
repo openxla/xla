@@ -2914,9 +2914,10 @@ ENTRY main {
   LatencyHidingScheduler::SchedulerStatistics stats =
       LatencyHidingScheduler::LatencyHidingStatistics(computation, sequence,
                                                       scheduling_context);
-  // Sinking the 1 MiB `scalar_fill` below `loop` keeps peak memory pressure at
-  // 2 MiB instead of 3 MiB.
-  EXPECT_EQ(stats.memory_pressure_peak, 2 * 1024 * 1024);
+  // Sinking the 1 MiB `scalar_fill` below `loop` avoids overlapping it with
+  // `body`'s 1 MiB `negated` buffer, and `sum` reuses `scalar_fill` in place,
+  // keeping peak memory pressure at 1 MiB plus 16 B of loop scalar state.
+  EXPECT_EQ(stats.memory_pressure_peak, 1024 * 1024 + 16);
 }
 
 TEST_F(GpuLatencyHidingSchedulerBaseTest,
@@ -2998,9 +2999,10 @@ ENTRY main {
   LatencyHidingScheduler::SchedulerStatistics stats =
       LatencyHidingScheduler::LatencyHidingStatistics(computation, sequence,
                                                       scheduling_context);
-  // Sinking the 1 MiB `computed_fill` below `loop` keeps peak memory pressure
-  // at 2 MiB instead of 3 MiB.
-  EXPECT_EQ(stats.memory_pressure_peak, 2 * 1024 * 1024);
+  // Sinking the 1 MiB `computed_fill` below `loop` avoids overlapping it with
+  // `body`'s 1 MiB `negated` buffer, and `sum` reuses `computed_fill` in place,
+  // keeping peak memory pressure at 1 MiB plus 20 B of scalar/loop state.
+  EXPECT_EQ(stats.memory_pressure_peak, 1024 * 1024 + 20);
 }
 
 TEST_F(GpuLatencyHidingSchedulerBaseTest,
