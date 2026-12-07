@@ -7583,48 +7583,46 @@ static HloInstruction* PropagateMetadata(
 SPMDCollectiveOpsCreator GetDefaultCollectiveOpsCreator(int64_t num_partitions,
                                                         int64_t num_replicas) {
   SPMDCollectiveOpsCreator result = {
-      .create_partition_id =
-          [](SpmdBuilder* b) {
-            return b->AddInstruction(HloInstruction::CreatePartitionId());
-          },
-      .create_all_reduce =
-          [num_replicas, num_partitions](
-              SpmdBuilder* b, HloInstruction* operand,
-              HloComputation* reduction,
-              const CollectiveDeviceListBase& device_list, int64_t channel_id) {
-            if (std::optional<MeshAxesReplicaGroupList> expanded_mesh_axes =
-                    TryExpandingMeshAxesDeviceList(device_list, num_replicas,
-                                                   num_partitions)) {
-              HloComputation* reduction_clone =
-                  reduction->parent()->AddComputationAndUnifyNamesAndIds(
-                      reduction->Clone(), false);
-              return PropagateMetadata(
-                  {operand}, b->AddInstruction(HloInstruction::CreateAllReduce(
-                                 operand->shape(), {operand}, reduction_clone,
-                                 std::make_shared<MeshAxesReplicaGroupList>(
-                                     *expanded_mesh_axes),
-                                 /*constrain_layout=*/false, channel_id,
-                                 /*use_global_device_ids=*/true)));
-            }
-            if (std::optional<IotaReplicaGroupList> expanded =
-                    TryExpandingPartitionGroupList(device_list, num_replicas,
-                                                   num_partitions)) {
-              HloComputation* reduction_clone =
-                  reduction->parent()->AddComputationAndUnifyNamesAndIds(
-                      reduction->Clone(), false);
-              return PropagateMetadata(
-                  {operand},
-                  b->AddInstruction(HloInstruction::CreateAllReduce(
-                      operand->shape(), {operand}, reduction_clone,
-                      std::make_shared<IotaReplicaGroupList>(*expanded),
-                      /*constrain_layout=*/false, channel_id,
-                      /*use_global_device_ids=*/true)));
-            }
-            return PropagateMetadata(
-                {operand}, CreateAllReduceListsOfLists(
-                               num_replicas, num_partitions, b, operand,
-                               reduction, device_list, channel_id));
-          },
+      .create_partition_id = [](SpmdBuilder* b) {
+        return b->AddInstruction(HloInstruction::CreatePartitionId());
+      },
+      .create_all_reduce = [num_replicas, num_partitions](
+                               SpmdBuilder* b, HloInstruction* operand,
+                               HloComputation* reduction,
+                               const CollectiveDeviceListBase& device_list,
+                               int64_t channel_id) {
+        if (std::optional<MeshAxesReplicaGroupList> expanded_mesh_axes =
+                TryExpandingMeshAxesDeviceList(device_list, num_replicas,
+                                               num_partitions)) {
+          HloComputation* reduction_clone =
+              reduction->parent()->AddComputationAndUnifyNamesAndIds(
+                  reduction->Clone(), false);
+          return PropagateMetadata(
+              {operand}, b->AddInstruction(HloInstruction::CreateAllReduce(
+                             operand->shape(), {operand}, reduction_clone,
+                             std::make_shared<MeshAxesReplicaGroupList>(
+                                 *expanded_mesh_axes),
+                             /*constrain_layout=*/false, channel_id,
+                             /*use_global_device_ids=*/true)));
+        }
+        if (std::optional<IotaReplicaGroupList> expanded =
+                TryExpandingPartitionGroupList(device_list, num_replicas,
+                                               num_partitions)) {
+          HloComputation* reduction_clone =
+              reduction->parent()->AddComputationAndUnifyNamesAndIds(
+                  reduction->Clone(), false);
+          return PropagateMetadata(
+              {operand}, b->AddInstruction(HloInstruction::CreateAllReduce(
+                             operand->shape(), {operand}, reduction_clone,
+                             std::make_shared<IotaReplicaGroupList>(*expanded),
+                             /*constrain_layout=*/false, channel_id,
+                             /*use_global_device_ids=*/true)));
+        }
+        return PropagateMetadata(
+            {operand}, CreateAllReduceListsOfLists(num_replicas, num_partitions,
+                                                   b, operand, reduction,
+                                                   device_list, channel_id));
+      },
       .create_collective_permute =
           [num_partitions](
               SpmdBuilder* b, HloInstruction* operand,
@@ -7652,85 +7650,83 @@ SPMDCollectiveOpsCreator GetDefaultCollectiveOpsCreator(int64_t num_partitions,
                 b->AddInstruction(HloInstruction::CreateCollectivePermute(
                     operand->shape(), operand, src_dst_pairs, channel_id)));
           },
-      .create_all_to_all =
-          [num_replicas, num_partitions](
-              SpmdBuilder* b, absl::Span<HloInstruction* const> operands,
-              const CollectiveDeviceListBase& device_list, int64_t channel_id,
-              std::optional<int64_t> split_dimension) {
-            std::vector<Shape> shapes;
-            shapes.reserve(operands.size());
-            for (const auto* operand : operands) {
-              shapes.push_back(operand->shape());
-            }
-            Shape output_shape;
-            if (shapes.size() == 1) {
-              output_shape = shapes[0];
-            } else {
-              auto status_or_shape = ShapeUtil::MakeValidatedTupleShape(shapes);
-              CHECK_OK(status_or_shape.status());
-              output_shape = *status_or_shape;
-            }
+      .create_all_to_all = [num_replicas, num_partitions](
+                               SpmdBuilder* b,
+                               absl::Span<HloInstruction* const> operands,
+                               const CollectiveDeviceListBase& device_list,
+                               int64_t channel_id,
+                               std::optional<int64_t> split_dimension) {
+        std::vector<Shape> shapes;
+        shapes.reserve(operands.size());
+        for (const auto* operand : operands) {
+          shapes.push_back(operand->shape());
+        }
+        Shape output_shape;
+        if (shapes.size() == 1) {
+          output_shape = shapes[0];
+        } else {
+          auto status_or_shape = ShapeUtil::MakeValidatedTupleShape(shapes);
+          CHECK_OK(status_or_shape.status());
+          output_shape = *status_or_shape;
+        }
 
-            if (std::optional<MeshAxesReplicaGroupList> expanded_mesh_axes =
-                    TryExpandingMeshAxesDeviceList(device_list, num_replicas,
-                                                   num_partitions)) {
-              return PropagateMetadata(
-                  operands, b->AddInstruction(HloInstruction::CreateAllToAll(
-                                output_shape, operands,
-                                std::make_shared<MeshAxesReplicaGroupList>(
-                                    *expanded_mesh_axes),
-                                /*constrain_layout=*/false, channel_id,
-                                split_dimension)));
-            }
-            if (std::optional<IotaReplicaGroupList> expanded =
-                    TryExpandingPartitionGroupList(device_list, num_replicas,
-                                                   num_partitions)) {
-              return PropagateMetadata(
-                  operands,
-                  b->AddInstruction(HloInstruction::CreateAllToAll(
-                      output_shape, operands,
-                      std::make_shared<IotaReplicaGroupList>(*expanded),
-                      /*constrain_layout=*/false, channel_id,
-                      split_dimension)));
-            }
-            return PropagateMetadata(
-                operands,
-                CreateAllToAllListsOfLists(b, operands, device_list, channel_id,
-                                           split_dimension));
-          },
-      .create_all_gather =
-          [num_replicas, num_partitions](
-              SpmdBuilder* b, HloInstruction* operand, const Shape& ag_shape,
-              const CollectiveDeviceListBase& device_list, int64_t channel_id,
-              int64_t all_gather_dimension) {
-            if (std::optional<MeshAxesReplicaGroupList> expanded_mesh_axes =
-                    TryExpandingMeshAxesDeviceList(device_list, num_replicas,
-                                                   num_partitions)) {
-              return PropagateMetadata(
-                  {operand}, b->AddInstruction(HloInstruction::CreateAllGather(
-                                 ag_shape, {operand}, all_gather_dimension,
-                                 std::make_shared<MeshAxesReplicaGroupList>(
-                                     *expanded_mesh_axes),
-                                 /*constrain_layout=*/false, channel_id,
-                                 /*use_global_device_ids=*/true)));
-            }
-            if (std::optional<IotaReplicaGroupList> expanded =
-                    TryExpandingPartitionGroupList(device_list, num_replicas,
-                                                   num_partitions)) {
-              return PropagateMetadata(
-                  {operand},
-                  b->AddInstruction(HloInstruction::CreateAllGather(
-                      ag_shape, {operand}, all_gather_dimension,
-                      std::make_shared<IotaReplicaGroupList>(*expanded),
-                      /*constrain_layout=*/false, channel_id,
-                      /*use_global_device_ids=*/true)));
-            }
-            return PropagateMetadata(
-                {operand},
-                CreateAllGatherListsOfLists(num_replicas, num_partitions, b,
-                                            operand, ag_shape, device_list,
-                                            channel_id, all_gather_dimension));
-          },
+        if (std::optional<MeshAxesReplicaGroupList> expanded_mesh_axes =
+                TryExpandingMeshAxesDeviceList(device_list, num_replicas,
+                                               num_partitions)) {
+          return PropagateMetadata(
+              operands,
+              b->AddInstruction(HloInstruction::CreateAllToAll(
+                  output_shape, operands,
+                  std::make_shared<MeshAxesReplicaGroupList>(
+                      *expanded_mesh_axes),
+                  /*constrain_layout=*/false, channel_id, split_dimension)));
+        }
+        if (std::optional<IotaReplicaGroupList> expanded =
+                TryExpandingPartitionGroupList(device_list, num_replicas,
+                                               num_partitions)) {
+          return PropagateMetadata(
+              operands,
+              b->AddInstruction(HloInstruction::CreateAllToAll(
+                  output_shape, operands,
+                  std::make_shared<IotaReplicaGroupList>(*expanded),
+                  /*constrain_layout=*/false, channel_id, split_dimension)));
+        }
+        return PropagateMetadata(
+            operands, CreateAllToAllListsOfLists(b, operands, device_list,
+                                                 channel_id, split_dimension));
+      },
+      .create_all_gather = [num_replicas, num_partitions](
+                               SpmdBuilder* b, HloInstruction* operand,
+                               const Shape& ag_shape,
+                               const CollectiveDeviceListBase& device_list,
+                               int64_t channel_id,
+                               int64_t all_gather_dimension) {
+        if (std::optional<MeshAxesReplicaGroupList> expanded_mesh_axes =
+                TryExpandingMeshAxesDeviceList(device_list, num_replicas,
+                                               num_partitions)) {
+          return PropagateMetadata(
+              {operand}, b->AddInstruction(HloInstruction::CreateAllGather(
+                             ag_shape, {operand}, all_gather_dimension,
+                             std::make_shared<MeshAxesReplicaGroupList>(
+                                 *expanded_mesh_axes),
+                             /*constrain_layout=*/false, channel_id,
+                             /*use_global_device_ids=*/true)));
+        }
+        if (std::optional<IotaReplicaGroupList> expanded =
+                TryExpandingPartitionGroupList(device_list, num_replicas,
+                                               num_partitions)) {
+          return PropagateMetadata(
+              {operand}, b->AddInstruction(HloInstruction::CreateAllGather(
+                             ag_shape, {operand}, all_gather_dimension,
+                             std::make_shared<IotaReplicaGroupList>(*expanded),
+                             /*constrain_layout=*/false, channel_id,
+                             /*use_global_device_ids=*/true)));
+        }
+        return PropagateMetadata(
+            {operand}, CreateAllGatherListsOfLists(
+                           num_replicas, num_partitions, b, operand, ag_shape,
+                           device_list, channel_id, all_gather_dimension));
+      },
   };
   return result;
 }

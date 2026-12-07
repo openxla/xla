@@ -107,7 +107,7 @@ const PJRT_ExecutableLoadState_FunctionTable
               static_cast<PjRtExecutableLoadState*>(load_state)
                   ->ClearExecutionState());
         },
-    };
+};
 
 PjRtExecutableLoadState::PjRtExecutableLoadState() {
   vtable = &kLoadStateVtable;
