@@ -1135,7 +1135,10 @@ TEST_F(GpuMemorySpaceAssignmentTest,
   )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
-  const DebugOptions& debug_options = module->config().debug_options();
+  // Test collective-specific isolation without general temp isolation.
+  DebugOptions debug_options = module->config().debug_options();
+  debug_options.set_xla_gpu_experimental_temp_buffer_mode(
+      DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
   const HloInstruction* ar = FindInstruction(module.get(), "ar");
 
   ASSERT_OK_AND_ASSIGN(
@@ -1201,7 +1204,10 @@ TEST_F(GpuMemorySpaceAssignmentTest,
   )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
-  const DebugOptions& debug_options = module->config().debug_options();
+  // Test collective-specific isolation without general temp isolation.
+  DebugOptions debug_options = module->config().debug_options();
+  debug_options.set_xla_gpu_experimental_temp_buffer_mode(
+      DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
   const HloInstruction* e0 = FindInstruction(module.get(), "e0");
 
   ASSERT_OK_AND_ASSIGN(
@@ -1450,11 +1456,11 @@ TEST_F(GpuMemorySpaceAssignmentTest,
 }
 
 TEST_F(GpuMemorySpaceAssignmentTest,
-       TempBufferModeDefaultsToTempsMayShareOutputs) {
+       TempBufferModeDefaultsToIsolateTempsFromNonDonatedOutputs) {
   EXPECT_EQ(GetModuleConfigForTest()
                 .debug_options()
                 .xla_gpu_experimental_temp_buffer_mode(),
-            DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
+            DebugOptions::ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS);
 }
 
 struct TempBufferModeTestParam {
