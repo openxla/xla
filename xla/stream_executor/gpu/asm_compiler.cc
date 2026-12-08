@@ -36,16 +36,14 @@ namespace stream_executor {
 absl::StatusOr<std::vector<uint8_t>> BundleGpuAsm(
     std::vector<HsacoImage> images) {
   clang::OffloadBundlerConfig config;
-  config.FilesType = "gch";
-  // All targets bundled here are HIP device images; there is no host object
-  // to bundle alongside them.
-  config.AllowNoHost = true;
+  config.FilesType = "o";
   // Shrink the resulting fatbin; OffloadBundlerConfig already picks a
   // suitable compression format/level based on what the build was linked
   // against.
   config.Compress = true;
 
-  std::vector<std::string> raw_targets;
+  config.InputFileNames.push_back("/dev/null");
+  std::vector<std::string> raw_targets = {"host-x86_64-unknown-linux-gnu"};
 
   // Write images to temporary files.
   std::vector<std::string> image_paths;
@@ -76,6 +74,8 @@ absl::StatusOr<std::vector<uint8_t>> BundleGpuAsm(
     config.TargetNames.push_back(
         clang::OffloadTargetInfo(target, config).str());
   }
+  // The host target is always the first input/target above.
+  config.HostInputIndex = 0;
 
   // Prepare temorary result file.
   std::string result_path;
