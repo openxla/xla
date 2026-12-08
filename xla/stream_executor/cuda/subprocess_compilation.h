@@ -37,14 +37,14 @@ namespace stream_executor {
 // 'options' is used to query for the CUDA location in case it is
 // customized in a passed flag, and for controlling ptxas optimizations.
 absl::StatusOr<cuda::Assembly> CompileGpuAsmUsingPtxAs(
-    const CudaComputeCapability& cc, absl::string_view ptx_contents,
+    const TargetCudaComputeCapability& cc, absl::string_view ptx_contents,
     GpuAsmOpts options, bool cancel_if_reg_spill = false,
     bool dump_compilation_log = false);
 
 // Like the above, but uses the ptxas_binary from `ptxas_path` instead of
 // using `FindCudaExecutable` to find it.
 absl::StatusOr<cuda::Assembly> CompileGpuAsmUsingPtxAs(
-    absl::string_view ptxas_path, const CudaComputeCapability& cc,
+    absl::string_view ptxas_path, const TargetCudaComputeCapability& cc,
     absl::string_view ptx_contents, GpuAsmOpts options,
     bool cancel_if_reg_spill = false, bool dump_compilation_log = false);
 
@@ -92,14 +92,15 @@ absl::StatusOr<std::vector<uint8_t>> BundleGpuAsmUsingFatbin(
 
 // Links the given CUBIN `images` using nvlink.
 absl::StatusOr<std::vector<uint8_t>> LinkUsingNvlink(
-    stream_executor::CudaComputeCapability cc,
+    stream_executor::TargetCudaComputeCapability cc,
     absl::string_view preferred_cuda_dir,
     absl::Span<const std::vector<uint8_t>> images);
 
 // The same as above, but uses the nvlink_path instead of
 // `FindCudaExecutable` to find the nvlink binary.
 absl::StatusOr<std::vector<uint8_t>> LinkUsingNvlink(
-    absl::string_view nvlink_path, stream_executor::CudaComputeCapability cc,
+    absl::string_view nvlink_path,
+    stream_executor::TargetCudaComputeCapability cc,
     absl::Span<const std::vector<uint8_t>> images);
 
 // Returns the path to the first found nvdisasm binary that fulfills our version

@@ -437,9 +437,9 @@ absl::Status LoadCache(KernelReuseCache& kernel_cache,
 //
 // Example:
 //
-//   kernel_cache = std::nullopt                  -> reuse within this module
-//   kernel_cache = shared.MakeView(mod, device)  -> reuse across modules
-//   xla_gpu_kernel_cache_file is set             -> disk cache wins
+//   kernel_cache = std::nullopt                       -> reuse in this module
+//   kernel_cache = shared.MakeView(mod, dev, target)  -> reuse across modules
+//   xla_gpu_kernel_cache_file is set                  -> disk cache wins
 //
 // The cache behind kernel_cache must outlive this call.
 absl::StatusOr<CompileModuleResults> CompileModuleToThunks(

@@ -34,14 +34,14 @@ namespace stream_executor::cuda {
 
 absl::StatusOr<Assembly>
 stream_executor::cuda::NvJitLinkCompilationProvider::Compile(
-    const CudaComputeCapability& cc, absl::string_view ptx,
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
     const CompilationOptions& options) const {
   return CompileAndLink(cc, {Ptx{std::string{ptx}}}, options);
 }
 
 absl::StatusOr<RelocatableModule>
 stream_executor::cuda::NvJitLinkCompilationProvider::CompileToRelocatableModule(
-    const CudaComputeCapability& cc, absl::string_view ptx,
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
     const CompilationOptions& options) const {
   return absl::UnavailableError(
       "Compilation to relocatable module is not supported.");
@@ -49,7 +49,7 @@ stream_executor::cuda::NvJitLinkCompilationProvider::CompileToRelocatableModule(
 
 absl::StatusOr<Assembly>
 stream_executor::cuda::NvJitLinkCompilationProvider::CompileAndLink(
-    const CudaComputeCapability& cc,
+    const TargetCudaComputeCapability& cc,
     absl::Span<const RelocatableModuleOrPtx> inputs,
     const CompilationOptions& options) const {
   GpuAsmOpts asm_opts;

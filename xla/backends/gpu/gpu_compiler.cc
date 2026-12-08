@@ -356,6 +356,7 @@ limitations under the License.
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/tsl/platform/threadpool.h"
@@ -2723,7 +2724,8 @@ static void NullDiagnosticHandler(const llvm::DiagnosticInfo* diag_info,
 absl::StatusOr<GpuCompiler::BackendCompileResult>
 GpuCompiler::CompileSingleModule(
     const HloModuleConfig& module_config,
-    const stream_executor::DeviceDescription& device_description,
+    const stream_executor::TargetGpuComputeCapability&
+        target_compute_capability,
     const HloModule* debug_module, llvm::Module* llvm_module,
     absl::optional_ref<const GpuKernelSpec> spec,
     absl::string_view kernel_fingerprint, bool relocatable,
@@ -2767,7 +2769,7 @@ GpuCompiler::CompileSingleModule(
   ABSL_ASSIGN_OR_RETURN(
       BackendCompileResult result,
       CompileTargetBinary(module_config, llvm_module, kernel_fingerprint,
-                          device_description, relocatable, debug_module,
+                          target_compute_capability, relocatable, debug_module,
                           shard_number));
 
   bool dumping_enabled = DumpingEnabledForHloModule(
@@ -2895,7 +2897,8 @@ GpuCompiler::CompileToBackendResult(
     }
     if (!has_asm_hook) {
       shared_kernel_cache_view = shared_kernel_cache_.MakeView(
-          *module, gpu_topology.gpu_target_config().device_description);
+          *module, gpu_topology.gpu_target_config().device_description,
+          gpu_topology.gpu_target_config().target_compute_capability);
     }
   }
 
@@ -2919,8 +2922,9 @@ GpuCompiler::CompileToBackendResult(
       ABSL_ASSIGN_OR_RETURN(
           BackendCompileResult result,
           CompileSingleModule(
-              module->config(), descr, module, &llvm_module, spec,
-              kernel_fingerprint, false,
+              module->config(),
+              gpu_topology.gpu_target_config().target_compute_capability,
+              module, &llvm_module, spec, kernel_fingerprint, false,
               shard_number.fetch_add(1, std::memory_order_relaxed)));
 
       absl::MutexLock lock(module_stats_m_);

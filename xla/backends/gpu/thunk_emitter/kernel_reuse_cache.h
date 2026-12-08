@@ -41,6 +41,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu/tma_metadata.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 
 namespace xla::gpu {
 
@@ -138,12 +139,12 @@ class SharedKernelCache {
   SharedKernelCache(const SharedKernelCache&) = delete;
   SharedKernelCache& operator=(const SharedKernelCache&) = delete;
 
-  // Returns a view of this cache for one HloModule and GPU, or std::nullopt
-  // when sharing across modules is unsafe.
+  // Returns a view of this cache for one HloModule, GPU, and compilation
+  // target, or std::nullopt when sharing across modules is unsafe.
   //
   // Example: two H100s in different PCI slots on the same host share a key;
-  // a GPU with a different core count or a module with different debug options
-  // gets its own key.
+  // a GPU with a different core count, a different target compute capability,
+  // or a module with different debug options gets its own key.
   //
   // Returns std::nullopt when module enables any of:
   //  - On-disk kernel cache (xla_gpu_kernel_cache_file)
@@ -154,7 +155,9 @@ class SharedKernelCache {
   // when any hook is installed.
   std::optional<KernelCacheView> MakeView(
       const HloModule& module,
-      const stream_executor::DeviceDescription& device_description);
+      const stream_executor::DeviceDescription& device_description,
+      const stream_executor::TargetGpuComputeCapability&
+          target_compute_capability);
 
  private:
   friend class KernelCacheView;
@@ -187,8 +190,8 @@ class SharedKernelCache {
 //
 // Example:
 //
-//   KernelCacheView(&local)          -> reuse kernels within one module
-//   shared.MakeView(module, device)  -> reuse kernels across modules
+//   KernelCacheView(&local)                  -> reuse within one module
+//   shared.MakeView(module, device, target)  -> reuse across modules
 //
 // Exposes only GetWithStatus so emitters cannot call disk Load/Export on a
 // shared cache. The underlying cache must outlive this view.

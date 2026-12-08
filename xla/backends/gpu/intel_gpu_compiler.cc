@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_verifier.h"
 #include "xla/stream_executor/sycl/sycl_platform_id.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 
 namespace xla {
 namespace gpu {
@@ -155,13 +156,14 @@ absl::StatusOr<GpuCompiler::BackendCompileResult>
 IntelGpuCompiler::CompileTargetBinary(
     const HloModuleConfig& module_config, llvm::Module* llvm_module,
     absl::string_view kernel_fingerprint,
-    const stream_executor::DeviceDescription& device_description,
+    const stream_executor::TargetGpuComputeCapability&
+        target_compute_capability,
     bool relocatable, const HloModule* debug_module,
     std::optional<int> shard_number) {
   ABSL_ASSIGN_OR_RETURN(
       auto spirv_str,
       spirv::CompileToSPIRV(llvm_module,
-                            device_description.gpu_compute_capability(),
+                            target_compute_capability.device_capability(),
                             module_config.debug_options()));
   if (DumpingEnabledForHloModule(debug_module ? debug_module->name() : "",
                                  module_config.debug_options()) &&

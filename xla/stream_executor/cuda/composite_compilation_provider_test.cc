@@ -28,13 +28,14 @@ limitations under the License.
 #include "tsl/platform/test.h"
 #include "xla/stream_executor/cuda/compilation_options.h"
 #include "xla/stream_executor/cuda/compilation_provider.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/cuda/mock_compilation_provider.h"
-#include "xla/stream_executor/device_description.h"
 
 namespace stream_executor::cuda {
 
 namespace {
 
+using ::testing::_;
 using ::testing::HasSubstr;
 using ::testing::Return;
 
@@ -125,9 +126,10 @@ TEST(CompositeCompilationProviderTest, Compile) {
   ASSERT_OK_AND_ASSIGN(
       auto combining_provider,
       CompositeCompilationProvider::Create(std::move(providers)));
-  EXPECT_THAT(combining_provider->Compile(CudaComputeCapability{10, 0}, "ptx",
-                                          CompilationOptions{}),
-              absl_testing::IsOk());
+  EXPECT_THAT(
+      combining_provider->Compile(TargetCudaComputeCapability::Blackwell(),
+                                  "ptx", CompilationOptions{}),
+      absl_testing::IsOk());
 }
 
 TEST(CompositeCompilationProviderTest, CompileToRelocatableModule) {
@@ -160,7 +162,8 @@ TEST(CompositeCompilationProviderTest, CompileToRelocatableModule) {
       auto combining_provider,
       CompositeCompilationProvider::Create(std::move(providers)));
   EXPECT_THAT(combining_provider->CompileToRelocatableModule(
-                  CudaComputeCapability{10, 0}, "ptx", CompilationOptions{}),
+                  TargetCudaComputeCapability::Blackwell(), "ptx",
+                  CompilationOptions{}),
               absl_testing::IsOk());
 }
 
@@ -190,10 +193,55 @@ TEST(CompositeCompilationProviderTest, CompileAndLink) {
   ASSERT_OK_AND_ASSIGN(
       auto combining_provider,
       CompositeCompilationProvider::Create(std::move(providers)));
+  EXPECT_THAT(combining_provider->CompileAndLink(
+                  TargetCudaComputeCapability::Blackwell(), {Ptx{"ptx"}},
+                  CompilationOptions{}),
+              absl_testing::IsOk());
+}
+
+TEST(CompositeCompilationProviderTest,
+     LegacyCudaComputeCapabilityForwardingOverloads) {
+  auto provider0 = std::make_unique<MockCompilationProvider>();
+  const TargetCudaComputeCapability expected_cc =
+      TargetCudaComputeCapability::H100Accelerated();
+  EXPECT_CALL(*provider0, SupportsCompileToRelocatableModule())
+      .WillRepeatedly(Return(true));
+  EXPECT_CALL(*provider0, SupportsCompileAndLink())
+      .WillRepeatedly(Return(true));
+  EXPECT_CALL(*provider0, Compile(expected_cc, _, _))
+      .Times(2)
+      .WillRepeatedly(Return(Assembly{}));
+  EXPECT_CALL(*provider0, CompileToRelocatableModule(expected_cc, _, _))
+      .WillOnce(Return(RelocatableModule{}));
+  EXPECT_CALL(*provider0, CompileAndLink(expected_cc, _, _))
+      .WillOnce(Return(Assembly{}));
+
+  std::vector<std::unique_ptr<CompilationProvider>> providers;
+  providers.push_back(std::move(provider0));
+  ASSERT_OK_AND_ASSIGN(
+      auto combining_provider,
+      CompositeCompilationProvider::Create(std::move(providers)));
+  CompilationProvider& base_provider = *combining_provider;
+  const CudaComputeCapability legacy_cc =
+      CudaComputeCapability::H100Accelerated();
+
+  EXPECT_THAT(base_provider.Compile(legacy_cc, "ptx", CompilationOptions{}),
+              absl_testing::IsOk());
+  EXPECT_THAT(base_provider.Compile(legacy_cc, "ptx", "fingerprint",
+                                    CompilationOptions{}),
+              absl_testing::IsOk());
+  EXPECT_THAT(base_provider.CompileToRelocatableModule(legacy_cc, "ptx",
+                                                       CompilationOptions{}),
+              absl_testing::IsOk());
+  EXPECT_THAT(base_provider.CompileAndLink(legacy_cc, {Ptx{"ptx"}},
+                                           CompilationOptions{}),
+              absl_testing::IsOk());
+
+  const CudaComputeCapability invalid_legacy_cc(
+      8, 9, CudaComputeCapability::FeatureExtension::kAcceleratedFeatures);
   EXPECT_THAT(
-      combining_provider->CompileAndLink(CudaComputeCapability{10, 0},
-                                         {Ptx{"ptx"}}, CompilationOptions{}),
-      absl_testing::IsOk());
+      base_provider.Compile(invalid_legacy_cc, "ptx", CompilationOptions{}),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

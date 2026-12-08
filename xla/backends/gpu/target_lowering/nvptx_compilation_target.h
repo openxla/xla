@@ -41,19 +41,19 @@ absl::StatusOr<stream_executor::SemanticVersion> GetPtxVersionForCompilation(
     const llvm::Triple& target_triple, std::optional<int> max_ptx_isa_version);
 
 // Resolves the compute capability that XLA actually compiles for given the
-// compute capability of the target device. If the device's compute capability
-// is not directly supported by the bundled LLVM/ptxas, this returns the most
-// advanced supported compute capability that the device can run, potentially
-// with the family ("f") feature extension enabled.
-stream_executor::CudaComputeCapability ResolveSupportedComputeCapability(
-    stream_executor::CudaComputeCapability compute_capability,
+// requested compilation target. If the requested compute capability is not
+// directly supported by the bundled LLVM/ptxas, this returns the most
+// advanced supported compute capability that the target device can run,
+// potentially with the family ("f") feature extension enabled.
+stream_executor::TargetCudaComputeCapability ResolveSupportedComputeCapability(
+    stream_executor::TargetCudaComputeCapability compute_capability,
     std::optional<stream_executor::SemanticVersion> ptx_version = std::nullopt);
 
-// Gets the GPU name as it's known to LLVM for a given compute
-// capability.  If we see an unrecognized compute capability, we
+// Gets the GPU name as it's known to LLVM for a given target compute
+// capability. If we see an unrecognized compute capability, we
 // return the highest one that is known and below the selected device.
 std::string GetSmName(
-    stream_executor::CudaComputeCapability compute_capability,
+    stream_executor::TargetCudaComputeCapability compute_capability,
     std::optional<stream_executor::SemanticVersion> ptx_version = std::nullopt);
 
 }  // namespace xla::gpu::nvptx
