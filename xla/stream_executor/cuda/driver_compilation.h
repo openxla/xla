@@ -21,7 +21,7 @@ limitations under the License.
 
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/stream_executor.h"
 
 namespace stream_executor {
@@ -29,7 +29,7 @@ namespace stream_executor {
 // Links multiple relocatable GPU images (e.g. results of ptxas -c) into a
 // single image using the CUDA driver linking API.
 absl::StatusOr<std::vector<uint8_t>> LinkGpuAsmUsingDriver(
-    StreamExecutor* executor, const CudaComputeCapability& cc,
+    StreamExecutor* executor, const TargetCudaComputeCapability& cc,
     absl::Span<const std::vector<uint8_t>> images);
 
 }  // namespace stream_executor

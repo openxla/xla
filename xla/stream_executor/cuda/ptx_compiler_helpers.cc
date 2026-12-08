@@ -145,7 +145,7 @@ absl::Status CreateErrorFromPTXASLog(absl::string_view log,
 // Warns if the ptxas version should be upgraded.
 // Only prints the warning upon the first invocation.
 void WarnIfBadPtxasVersion(absl::string_view method,
-                           const CudaComputeCapability& cc,
+                           const TargetCudaComputeCapability& cc,
                            SemanticVersion compiler_version) {
   static absl::once_flag run_once;
   absl::call_once(run_once, [&] {

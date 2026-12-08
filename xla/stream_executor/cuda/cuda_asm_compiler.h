@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_STREAM_EXECUTOR_CUDA_CUDA_ASM_COMPILER_H_
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "absl/status/statusor.h"
@@ -33,8 +34,17 @@ namespace stream_executor {
 // 'options' is used to query for the CUDA location in case it is
 // customized in a passed flag, and for controlling ptxas optimizations.
 absl::StatusOr<std::vector<uint8_t>> CompileGpuAsm(
-    const CudaComputeCapability& cc, absl::string_view ptx_contents,
+    const TargetCudaComputeCapability& cc, absl::string_view ptx_contents,
     GpuAsmOpts options);
+
+// TODO(b/592571332): Remove this temporary forwarding overload once external
+// callers migrate to TargetCudaComputeCapability.
+inline absl::StatusOr<std::vector<uint8_t>> CompileGpuAsm(
+    const CudaComputeCapability& cc, absl::string_view ptx_contents,
+    GpuAsmOpts options) {
+  return CompileGpuAsm(TargetCudaComputeCapability::FromLegacy(cc),
+                       ptx_contents, std::move(options));
+}
 
 // Bundles the GPU machine code (cubins) and PTX if requested and returns the
 // resulting binary (i.e. a fatbin) as a byte array.

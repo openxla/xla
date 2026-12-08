@@ -127,26 +127,43 @@ absl::StatusOr<CudaRuntimeKernel> FindCudaRuntimeKernel(const void* host_fun) {
 }
 
 absl::StatusOr<CudaRuntimeKernel> FindCudaRuntimeKernel(
-    const void* host_fun, const CudaComputeCapability& compute_capability) {
+    const void* host_fun, const DeviceCudaComputeCapability& device_cc) {
   ABSL_ASSIGN_OR_RETURN(FatbinAndName fatbin_and_name,
                         GetKernelRegistry().FindFatbinAndName(host_fun));
-  ABSL_ASSIGN_OR_RETURN(
-      absl::Span<const uint8_t> cubin,
-      FindCubinForArch(fatbin_and_name.fatbin, compute_capability),
-      _ << " for kernel '" << fatbin_and_name.name << "'");
+  ABSL_ASSIGN_OR_RETURN(absl::Span<const uint8_t> cubin,
+                        FindCubinForArch(fatbin_and_name.fatbin, device_cc),
+                        _ << " for kernel '" << fatbin_and_name.name << "'");
+  return CudaRuntimeKernel{cubin, fatbin_and_name.name};
+}
+
+absl::StatusOr<CudaRuntimeKernel> FindCudaRuntimeKernel(
+    const void* host_fun, const TargetCudaComputeCapability& target_cc) {
+  ABSL_ASSIGN_OR_RETURN(FatbinAndName fatbin_and_name,
+                        GetKernelRegistry().FindFatbinAndName(host_fun));
+  ABSL_ASSIGN_OR_RETURN(absl::Span<const uint8_t> cubin,
+                        FindCubinForArch(fatbin_and_name.fatbin, target_cc),
+                        _ << " for kernel '" << fatbin_and_name.name << "'");
   return CudaRuntimeKernel{cubin, fatbin_and_name.name};
 }
 
 absl::StatusOr<CudaKernelFuncAttributes> FindCudaRuntimeKernelFuncAttributes(
-    const void* host_fun, const CudaComputeCapability& compute_capability) {
+    const void* host_fun, const DeviceCudaComputeCapability& device_cc) {
   ABSL_ASSIGN_OR_RETURN(FatbinAndName fatbin_and_name,
                         GetKernelRegistry().FindFatbinAndName(host_fun));
-  ABSL_ASSIGN_OR_RETURN(
-      absl::Span<const uint8_t> cubin,
-      FindCubinForArch(fatbin_and_name.fatbin, compute_capability),
-      _ << " for kernel '" << fatbin_and_name.name << "'");
-  return ParseFuncAttributesFromCubin(cubin, fatbin_and_name.name,
-                                      compute_capability);
+  ABSL_ASSIGN_OR_RETURN(absl::Span<const uint8_t> cubin,
+                        FindCubinForArch(fatbin_and_name.fatbin, device_cc),
+                        _ << " for kernel '" << fatbin_and_name.name << "'");
+  return ParseFuncAttributesFromCubin(cubin, fatbin_and_name.name, device_cc);
+}
+
+absl::StatusOr<CudaKernelFuncAttributes> FindCudaRuntimeKernelFuncAttributes(
+    const void* host_fun, const TargetCudaComputeCapability& target_cc) {
+  ABSL_ASSIGN_OR_RETURN(FatbinAndName fatbin_and_name,
+                        GetKernelRegistry().FindFatbinAndName(host_fun));
+  ABSL_ASSIGN_OR_RETURN(absl::Span<const uint8_t> cubin,
+                        FindCubinForArch(fatbin_and_name.fatbin, target_cc),
+                        _ << " for kernel '" << fatbin_and_name.name << "'");
+  return ParseFuncAttributesFromCubin(cubin, fatbin_and_name.name, target_cc);
 }
 
 }  // namespace stream_executor::cuda

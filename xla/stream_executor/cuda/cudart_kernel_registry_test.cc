@@ -219,6 +219,16 @@ TEST(CudaRuntimeKernelRegistryTest,
   EXPECT_EQ(attrs.compute_capability.major, cc.major);
   EXPECT_EQ(attrs.compute_capability.minor, cc.minor);
 
+  const TargetCudaComputeCapability target_cc =
+      TargetCudaComputeCapability::DefaultForDevice(cc);
+  ASSERT_OK_AND_ASSIGN(KernelLoaderSpec target_cubin_spec,
+                       FindCudaRuntimeKernel(host_fn, target_cc));
+  EXPECT_THAT(target_cubin_spec.kernel_name(),
+              HasSubstr("Write42NoCudartKernel"));
+  ASSERT_OK_AND_ASSIGN(CudaKernelFuncAttributes target_attrs,
+                       FindCudaRuntimeKernelFuncAttributes(host_fn, target_cc));
+  EXPECT_EQ(target_attrs.compute_capability, target_cc);
+
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<Stream> stream,
                        executor->CreateStream());
   ASSERT_OK_AND_ASSIGN(Write42TypedKernel write42_kernel,

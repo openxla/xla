@@ -24,8 +24,8 @@ limitations under the License.
 
 namespace stream_executor {
 absl::StatusOr<cuda::Assembly> CompileGpuAsmUsingLibNvPtxCompiler(
-    const CudaComputeCapability& cc, absl::string_view ptx, GpuAsmOpts options,
-    bool cancel_if_reg_spill, bool dump_compilation_log) {
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
+    GpuAsmOpts options, bool cancel_if_reg_spill, bool dump_compilation_log) {
   return absl::UnimplementedError(
       "XLA was built without libnvptxcompiler support.");
 }

@@ -35,7 +35,7 @@ namespace stream_executor::cuda {
 // These values are read directly from the compiled CUBIN (ELF) for a specific
 // compute capability.
 struct CudaKernelFuncAttributes {
-  CudaComputeCapability compute_capability;
+  TargetCudaComputeCapability compute_capability;
 
   // Number of registers used by each thread.
   int num_regs = 0;
@@ -68,31 +68,38 @@ bool IsFatbin(absl::Span<const uint8_t> data);
 // holds for nvcc-produced cubins), or nullopt if the header is inconsistent.
 std::optional<size_t> CudaElfSize(absl::Span<const uint8_t> data);
 
-// Returns the CudaComputeCapability encoded in the given CUDA ELF (CUBIN)
+// Returns the TargetCudaComputeCapability encoded in the given CUDA ELF (CUBIN)
 // header by parsing the ABI version from e_ident and flags from e_flags
 // (including accelerator and virtual SM architecture flags).
 // Returns an error status if the ELF header uses an unsupported ABI version
 // or does not encode a valid SM architecture.
-absl::StatusOr<CudaComputeCapability> CudaElfSmArch(const Elf64_Ehdr& header);
+absl::StatusOr<TargetCudaComputeCapability> CudaElfSmArch(
+    const Elf64_Ehdr& header);
 
-// Returns true if a binary CUBIN compiled for `kernel_cc` can run on a GPU with
-// compute capability `gpu_cc`.
-bool CanRunOn(const CudaComputeCapability& kernel_cc,
-              const CudaComputeCapability& gpu_cc);
+// Walks the `fatbin` and returns the best CUBIN ELF runnable on a GPU with
+// `device_cc` as a sub-span of `fatbin`, preferring higher minor versions and
+// more specific feature extensions (`a` > `f` > none). Returns a NotFoundError
+// status if no matching CUBIN is present, listing any architectures found.
+absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArch(
+    absl::Span<const uint8_t> fatbin,
+    const DeviceCudaComputeCapability& device_cc);
 
-// Walks the `fatbin` and returns the CUBIN ELF for the
-// architecture matching `cc`, as a sub-span of `fatbin`. Returns a
+// Walks the `fatbin` and returns the best CUBIN ELF that is SASS-compatible
+// with AOT compilation target `target_cc` (every device able to execute
+// `target_cc` can also execute the returned CUBIN), preferring higher minor
+// versions and more specific feature extensions (`a` > `f` > none). Returns a
 // NotFoundError status if no matching CUBIN is present, listing any
 // architectures found.
 absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArch(
-    absl::Span<const uint8_t> fatbin, const CudaComputeCapability& cc);
+    absl::Span<const uint8_t> fatbin,
+    const TargetCudaComputeCapability& target_cc);
 
-// Walks the CUDA fatbinary container `fatbin` and returns the unique compute
-// capabilities (including any accelerated or family-compatible feature
+// Walks the CUDA fatbinary container `fatbin` and returns the unique target
+// compute capabilities (including any accelerated or family-compatible feature
 // extensions encoded in entry flags) of all embedded PTX entries in container
 // order. Returns an InvalidArgumentError if `fatbin` is not a valid CUDA
 // fatbinary container.
-absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinPtxArchs(
+absl::StatusOr<std::vector<TargetCudaComputeCapability>> ParseFatbinPtxArchs(
     absl::Span<const uint8_t> fatbin);
 
 // Parses NVIDIA's `.nv.info.<kernel>` TLV blob, filling in the fields of
@@ -109,7 +116,10 @@ std::optional<int> ParseNvInfoRegCount(absl::Span<const uint8_t> info,
 // Extracts function attributes for `mangled_name` from the CUBIN ELF `cubin`.
 absl::StatusOr<CudaKernelFuncAttributes> ParseFuncAttributesFromCubin(
     absl::Span<const uint8_t> cubin, absl::string_view mangled_name,
-    const CudaComputeCapability& cc);
+    const TargetCudaComputeCapability& target_cc);
+absl::StatusOr<CudaKernelFuncAttributes> ParseFuncAttributesFromCubin(
+    absl::Span<const uint8_t> cubin, absl::string_view mangled_name,
+    const DeviceCudaComputeCapability& device_cc);
 
 // Helper function to parse CUDA Fatbinary containers or raw ELF CUBINs from
 // a FatbinWrapper pointer and return an absl::Span pointing to the binary

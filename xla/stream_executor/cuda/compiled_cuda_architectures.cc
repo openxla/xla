@@ -35,29 +35,17 @@ limitations under the License.
 namespace stream_executor::cuda {
 namespace {
 
-bool CubinCanRunOn(const CudaComputeCapability& compiled_cc,
-                   const CudaComputeCapability& target_cc) {
-  if (compiled_cc.major != target_cc.major) {
-    return false;
-  }
-  switch (compiled_cc.feature_extension) {
-    case CudaComputeCapability::FeatureExtension::kNone:
-    case CudaComputeCapability::FeatureExtension::kFamilyCompatibleFeatures:
-      return compiled_cc.minor <= target_cc.minor;
-    case CudaComputeCapability::FeatureExtension::kAcceleratedFeatures:
-      return compiled_cc.minor == target_cc.minor;
-  }
-}
-
-int FeatureExtensionRank(CudaComputeCapability::FeatureExtension ext) {
+int FeatureExtensionRank(TargetCudaComputeCapability::FeatureExtension ext) {
   switch (ext) {
-    case CudaComputeCapability::FeatureExtension::kNone:
+    case TargetCudaComputeCapability::FeatureExtension::kNone:
       return 0;
-    case CudaComputeCapability::FeatureExtension::kFamilyCompatibleFeatures:
+    case TargetCudaComputeCapability::FeatureExtension::
+        kFamilyCompatibleFeatures:
       return 1;
-    case CudaComputeCapability::FeatureExtension::kAcceleratedFeatures:
+    case TargetCudaComputeCapability::FeatureExtension::kAcceleratedFeatures:
       return 2;
   }
+  return 0;
 }
 
 }  // namespace
@@ -73,13 +61,13 @@ absl::StatusOr<CompiledCudaArchitecture> ParseCompiledCudaArchitecture(
         absl::StrCat("Expected 'sm_' or 'compute_' prefix, got: '", arch, "'"));
   }
 
-  auto feature_extension = CudaComputeCapability::FeatureExtension::kNone;
+  auto feature_extension = TargetCudaComputeCapability::FeatureExtension::kNone;
   if (absl::ConsumeSuffix(&rest, "a")) {
     feature_extension =
-        CudaComputeCapability::FeatureExtension::kAcceleratedFeatures;
+        TargetCudaComputeCapability::FeatureExtension::kAcceleratedFeatures;
   } else if (absl::ConsumeSuffix(&rest, "f")) {
-    feature_extension =
-        CudaComputeCapability::FeatureExtension::kFamilyCompatibleFeatures;
+    feature_extension = TargetCudaComputeCapability::FeatureExtension::
+        kFamilyCompatibleFeatures;
   }
 
   if (rest.size() < 2 || rest.size() > 3) {
@@ -100,7 +88,8 @@ absl::StatusOr<CompiledCudaArchitecture> ParseCompiledCudaArchitecture(
   }
 
   return CompiledCudaArchitecture{
-      CudaComputeCapability(sm_number / 10, sm_number % 10, feature_extension),
+      TargetCudaComputeCapability(sm_number / 10, sm_number % 10,
+                                  feature_extension),
       includes_ptx,
   };
 }
@@ -125,33 +114,33 @@ absl::Span<const CompiledCudaArchitecture> CompiledCudaArchitectures() {
 }
 
 bool HasCompiledCubinFor(
-    const CudaComputeCapability& target_cc,
+    const DeviceCudaComputeCapability& device_cc,
     absl::Span<const CompiledCudaArchitecture> compiled_archs) {
   for (const CompiledCudaArchitecture& arch : compiled_archs) {
-    if (CubinCanRunOn(arch.compute_capability, target_cc)) {
+    if (arch.compute_capability.CanRunSassOn(device_cc)) {
       return true;
     }
   }
   return false;
 }
 
-bool HasCompiledCubinFor(const CudaComputeCapability& target_cc) {
-  return HasCompiledCubinFor(target_cc, CompiledCudaArchitectures());
+bool HasCompiledCubinFor(const DeviceCudaComputeCapability& device_cc) {
+  return HasCompiledCubinFor(device_cc, CompiledCudaArchitectures());
 }
 
-std::optional<CudaComputeCapability> BestCompiledPtxFor(
-    const CudaComputeCapability& target_cc,
+std::optional<TargetCudaComputeCapability> BestCompiledPtxFor(
+    const DeviceCudaComputeCapability& device_cc,
     absl::Span<const CompiledCudaArchitecture> compiled_archs) {
-  auto rank = [](const CudaComputeCapability& cc) {
+  auto rank = [](const TargetCudaComputeCapability& cc) {
     return std::make_tuple(cc.major, cc.minor,
                            FeatureExtensionRank(cc.feature_extension));
   };
-  std::optional<CudaComputeCapability> best;
+  std::optional<TargetCudaComputeCapability> best;
   for (const CompiledCudaArchitecture& arch : compiled_archs) {
     if (!arch.includes_ptx) {
       continue;
     }
-    if (target_cc.SupportsAllFeaturesOf(arch.compute_capability) &&
+    if (arch.compute_capability.CanRunPtxOn(device_cc) &&
         (!best.has_value() || rank(arch.compute_capability) > rank(*best))) {
       best = arch.compute_capability;
     }
@@ -159,9 +148,9 @@ std::optional<CudaComputeCapability> BestCompiledPtxFor(
   return best;
 }
 
-std::optional<CudaComputeCapability> BestCompiledPtxFor(
-    const CudaComputeCapability& target_cc) {
-  return BestCompiledPtxFor(target_cc, CompiledCudaArchitectures());
+std::optional<TargetCudaComputeCapability> BestCompiledPtxFor(
+    const DeviceCudaComputeCapability& device_cc) {
+  return BestCompiledPtxFor(device_cc, CompiledCudaArchitectures());
 }
 
 }  // namespace stream_executor::cuda

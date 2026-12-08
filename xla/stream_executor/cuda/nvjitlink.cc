@@ -155,8 +155,9 @@ absl::StatusOr<NvJitLinkVersion> GetNvJitLinkVersion() {
 }
 
 absl::StatusOr<cuda::Assembly> CompileAndLinkUsingLibNvJitLink(
-    const CudaComputeCapability& cc, absl::Span<const NvJitLinkInput> inputs,
-    GpuAsmOpts options, bool cancel_if_reg_spill, bool dump_compilation_log) {
+    const TargetCudaComputeCapability& cc,
+    absl::Span<const NvJitLinkInput> inputs, GpuAsmOpts options,
+    bool cancel_if_reg_spill, bool dump_compilation_log) {
   if (inputs.empty()) {
     return cuda::Assembly{};
   }

@@ -23,11 +23,12 @@ limitations under the License.
 
 namespace xla::gpu {
 
-bool IsCubSortTargetCompiled(const stream_executor::CudaComputeCapability& cc) {
+bool IsCubSortTargetCompiled(
+    const stream_executor::DeviceCudaComputeCapability& cc) {
   if (stream_executor::cuda::HasCompiledCubinFor(cc)) {
     return true;
   }
-  std::optional<stream_executor::CudaComputeCapability> ptx_cc =
+  std::optional<stream_executor::TargetCudaComputeCapability> ptx_cc =
       stream_executor::cuda::BestCompiledPtxFor(cc);
   return ptx_cc.has_value() && CanonicalCubSortPolicySmVersion(ptx_cc->major) ==
                                    CanonicalCubSortPolicySmVersion(cc.major);
