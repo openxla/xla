@@ -230,6 +230,7 @@ cc_library(
         "//xla/hlo/transforms:operand_upcaster",
         "//xla/hlo/transforms:propagate_call_metadata",
         "//xla/hlo/transforms:topk_rewriter",
+        "//xla/hlo/transforms:while_loop_accumulator_folding",
         "//xla/hlo/transforms:while_loop_trip_count_annotator",
         "//xla/hlo/transforms/collectives:all_gather_broadcast_reorder",
         "//xla/hlo/transforms/collectives:all_gather_remove_degenerate_dims",
