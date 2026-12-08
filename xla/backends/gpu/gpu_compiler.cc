@@ -116,6 +116,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
 #include "xla/backends/gpu/hlo/transforms/copy_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/cublas_pad_for_gemms.h"
+#include "xla/backends/gpu/hlo/transforms/cublas_prologue_scale_hoister.h"
 #include "xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/dot_bf16_demotion.h"
 #include "xla/backends/gpu/hlo/transforms/dot_operand_converter.h"
@@ -2064,6 +2065,12 @@ absl::Status GpuCompiler::OptimizeHloModule(
                                   HloOpcode::kGetTupleElement>(instruction) &&
                  HloCSE::ShouldEliminateInstruction(instruction);
         });
+    ABSL_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
+  }
+
+  {
+    HloPassPipeline pipeline("post-config-assignment", compilation_stats);
+    pipeline.AddPass<CublasPrologueScaleHoister>();
     ABSL_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
   }
 
