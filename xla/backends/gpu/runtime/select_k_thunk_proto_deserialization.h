@@ -36,7 +36,8 @@ absl::StatusOr<std::unique_ptr<CustomCallThunk>> DeserializeSelectKThunkProto(
     Thunk::ThunkInfo thunk_info, const SelectKThunkProto& proto,
     absl::Span<const BufferAllocation> buffer_allocations,
     absl::string_view platform_name,
-    const stream_executor::GpuComputeCapability& gpu_compute_capability);
+    const stream_executor::TargetGpuComputeCapability&
+        target_compute_capability);
 
 }  // namespace xla::gpu
 

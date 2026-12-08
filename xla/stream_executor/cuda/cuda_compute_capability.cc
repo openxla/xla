@@ -28,9 +28,59 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_compute_capability.pb.h"
 
 namespace stream_executor {
+namespace {
+
+std::string FeatureExtensionToString(
+    TargetCudaComputeCapability::FeatureExtension feature_extension) {
+  switch (feature_extension) {
+    case TargetCudaComputeCapability::FeatureExtension::kNone:
+      return "";
+    case TargetCudaComputeCapability::FeatureExtension::kAcceleratedFeatures:
+      return "a";
+    case TargetCudaComputeCapability::FeatureExtension::
+        kFamilyCompatibleFeatures:
+      return "f";
+  }
+}
+
+}  // namespace
 
 absl::StatusOr<CudaComputeCapability> CudaComputeCapability::FromString(
     absl::string_view cuda_arch_name) {
+  absl::StatusOr<TargetCudaComputeCapability> target =
+      TargetCudaComputeCapability::FromString(cuda_arch_name);
+  if (!target.ok()) {
+    return target.status();
+  }
+  return target->ToLegacy();
+}
+
+std::string CudaComputeCapability::ToString() const {
+  return TargetCudaComputeCapability::FromLegacy(*this).ToString();
+}
+
+std::string CudaComputeCapability::GetPtxAsTargetName(
+    CompileMode compile_mode) const {
+  return TargetCudaComputeCapability::FromLegacy(*this).GetPtxAsTargetName(
+      compile_mode);
+}
+
+absl::StatusOr<CudaComputeCapability> CudaComputeCapability::FromProto(
+    const CudaComputeCapabilityProto& proto) {
+  absl::StatusOr<TargetCudaComputeCapability> target =
+      TargetCudaComputeCapability::FromProto(proto);
+  if (!target.ok()) {
+    return target.status();
+  }
+  return target->ToLegacy();
+}
+
+CudaComputeCapabilityProto CudaComputeCapability::ToProto() const {
+  return TargetCudaComputeCapability::FromLegacy(*this).ToProto();
+}
+
+absl::StatusOr<TargetCudaComputeCapability>
+TargetCudaComputeCapability::FromString(absl::string_view cuda_arch_name) {
   std::vector<absl::string_view> split = absl::StrSplit(cuda_arch_name, '.');
   if (split.size() != 2) {
     return absl::InvalidArgumentError(
@@ -41,40 +91,28 @@ absl::StatusOr<CudaComputeCapability> CudaComputeCapability::FromString(
   if (!split[1].empty() && (split[1].back() == 'a' || split[1].back() == 'A')) {
     feature_extension = FeatureExtension::kAcceleratedFeatures;
     split[1].remove_suffix(1);
-  }
-
-  if (!split[1].empty() && (split[1].back() == 'f' || split[1].back() == 'F')) {
+  } else if (!split[1].empty() &&
+             (split[1].back() == 'f' || split[1].back() == 'F')) {
     feature_extension = FeatureExtension::kFamilyCompatibleFeatures;
     split[1].remove_suffix(1);
   }
 
-  int major, minor;
+  int major;
+  int minor;
   if (!absl::SimpleAtoi(split[0], &major) ||
       !absl::SimpleAtoi(split[1], &minor)) {
     return absl::InvalidArgumentError(
         absl::StrCat("Invalid CUDA architecture name: ", cuda_arch_name));
   }
-  return CudaComputeCapability{major, minor, feature_extension};
+  return TargetCudaComputeCapability{major, minor, feature_extension};
 }
 
-static std::string FeatureExtensionToString(
-    CudaComputeCapability::FeatureExtension feature_extension) {
-  switch (feature_extension) {
-    case CudaComputeCapability::FeatureExtension::kNone:
-      return "";
-    case CudaComputeCapability::FeatureExtension::kAcceleratedFeatures:
-      return "a";
-    case CudaComputeCapability::FeatureExtension::kFamilyCompatibleFeatures:
-      return "f";
-  }
-}
-
-std::string CudaComputeCapability::ToString() const {
+std::string TargetCudaComputeCapability::ToString() const {
   return absl::StrCat(major, ".", minor,
                       FeatureExtensionToString(feature_extension));
 }
 
-std::string CudaComputeCapability::GetPtxAsTargetName(
+std::string TargetCudaComputeCapability::GetPtxAsTargetName(
     CompileMode compile_mode) const {
   absl::string_view prefix = [&]() {
     switch (compile_mode) {
@@ -90,9 +128,10 @@ std::string CudaComputeCapability::GetPtxAsTargetName(
                          FeatureExtensionToString(feature_extension));
 }
 
-absl::StatusOr<CudaComputeCapability> CudaComputeCapability::FromProto(
+absl::StatusOr<TargetCudaComputeCapability>
+TargetCudaComputeCapability::FromProto(
     const CudaComputeCapabilityProto& proto) {
-  CudaComputeCapability cc;
+  TargetCudaComputeCapability cc;
   cc.major = proto.major();
   cc.minor = proto.minor();
   switch (proto.feature_extension()) {
@@ -121,7 +160,7 @@ absl::StatusOr<CudaComputeCapability> CudaComputeCapability::FromProto(
   return cc;
 }
 
-CudaComputeCapabilityProto CudaComputeCapability::ToProto() const {
+CudaComputeCapabilityProto TargetCudaComputeCapability::ToProto() const {
   CudaComputeCapabilityProto proto;
   proto.set_major(major);
   proto.set_minor(minor);

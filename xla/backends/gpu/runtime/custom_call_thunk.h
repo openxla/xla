@@ -195,7 +195,7 @@ class CustomCallThunk : public TracedCommand {
       absl::Span<const BufferAllocation> buffer_allocations,
       const HloModule* absl_nullable hlo_module,
       absl::string_view platform_name,
-      const se::GpuComputeCapability& gpu_compute_capability,
+      const se::TargetGpuComputeCapability& target_compute_capability,
       std::optional<xla::cpu::TargetMachineOptions> cpu_target_machine_options);
 
   // A buffer argument resolved at construction time. `present == false`
