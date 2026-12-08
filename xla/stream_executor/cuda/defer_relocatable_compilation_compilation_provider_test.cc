@@ -67,7 +67,8 @@ TEST(DeferRelocatableCompilationCompilationProviderTest,
 
 constexpr absl::string_view kSomePtxString = "some ptx string";
 constexpr absl::string_view kSomeOtherPtxString = "some other ptx string";
-constexpr CudaComputeCapability kDefaultComputeCapability{10, 0};
+constexpr TargetCudaComputeCapability kDefaultComputeCapability =
+    TargetCudaComputeCapability::Blackwell();
 
 TEST(DeferRelocatableCompilationCompilationProviderTest,
      CompileToRelocatableModuleNeverGetsCalledOnDelegate) {
