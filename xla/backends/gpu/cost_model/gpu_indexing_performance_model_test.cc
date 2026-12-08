@@ -18,6 +18,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -3497,6 +3498,142 @@ ENTRY main {
   device_info.set_shared_memory_per_core(0);
   EXPECT_TRUE(internal::DoesTilingFitInSharedMemory(
       symbolic_computation, /*tile_sizes=*/{32, 32}, device_info));
+}
+
+constexpr absl::string_view kArgmaxWithS64IndexFusion = R"(
+HloModule m
+
+argmax {
+  acc_v = f32[] parameter(0)
+  acc_i = s64[] parameter(1)
+  v = f32[] parameter(2)
+  i = s64[] parameter(3)
+  ge = pred[] compare(acc_v, v), direction=GE
+  best_v = f32[] select(ge, acc_v, v)
+  best_i = s64[] select(ge, acc_i, i)
+  ROOT r = (f32[], s64[]) tuple(best_v, best_i)
+}
+
+fused_computation {
+  p0 = f32[256,512] parameter(0)
+  idx = s64[256,512] iota(), iota_dimension=1
+  c0 = f32[] constant(-inf)
+  c1 = s64[] constant(0)
+  ROOT r = (f32[256], s64[256]) reduce(p0, idx, c0, c1), dimensions={1}, to_apply=argmax
+}
+
+ENTRY main {
+  p0 = f32[256,512] parameter(0)
+  ROOT fusion = (f32[256], s64[256]) fusion(p0), kind=kCustom, calls=fused_computation
+}
+)";
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       VariadicReduceCountsAllOutputsForSharedMemoryAndRegisters) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kArgmaxWithS64IndexFusion));
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation symbolic_computation,
+      TiledHloComputation::Tile(*fusion_adaptor, tiling_space->Clone()));
+
+  ASSERT_OK(tiling_space->AssignTileSizes({16, 64}));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled_computation,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+
+  // The output tile holds 16 elements of each output: 16 * (4 + 8) = 192
+  // bytes, not the 64 bytes of the first output alone. The reduced tile size
+  // (64) is larger than a warp, and the largest live tile (16 * 64 = 1024)
+  // needs 2 warps that each store their partial output tile: 2 * 192 bytes.
+  EXPECT_EQ(internal::EstimateSharedMemoryUsagePerBlock(tiled_computation,
+                                                        device_info_),
+            384);
+
+  // Roots, operands and iotas may use 40% of the registers: 320.
+  se::DeviceDescription device_info = device_info_;
+  device_info.set_registers_per_block_limit(800);
+  // The parameter tile takes 4 * 32 = 128 registers, the 64-bit iota tile
+  // 2 * 128 = 256, and the reduce tile 4 elements * (1 + 2) = 12.
+  EXPECT_TRUE(
+      internal::DoesTilingFitInRegisters(*fusion_adaptor, symbolic_computation,
+                                         /*tile_sizes=*/{4, 32}, device_info));
+  // The input tiles still take 128 and 256 registers. The reduce tile takes
+  // 128 elements * (1 + 2) = 384 registers, which is over the limit. Twice
+  // the first output (256 registers) would fit.
+  EXPECT_FALSE(
+      internal::DoesTilingFitInRegisters(*fusion_adaptor, symbolic_computation,
+                                         /*tile_sizes=*/{128, 1}, device_info));
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       RegistersOfEachOutputAreCountedWithItsOwnTileSize) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+fused_computation {
+  p0 = f32[16,512] parameter(0)
+  p1 = s64[16,8] parameter(1)
+  ag = (f32[32,512], s64[32,8]) all-gather(p0, p1), replica_groups={{0,1}}, dimensions={0}
+  gte0 = f32[32,512] get-tuple-element(ag), index=0
+  gte1 = s64[32,8] get-tuple-element(ag), index=1
+  ROOT t = (f32[32,512], s64[32,8]) tuple(gte0, gte1)
+}
+
+ENTRY main {
+  p0 = f32[16,512] parameter(0)
+  p1 = s64[16,8] parameter(1)
+  ROOT fusion = (f32[32,512], s64[32,8]) fusion(p0, p1), kind=kCustom, calls=fused_computation
+}
+)"));
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation symbolic_computation,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+
+  // Roots and operands may use 40% of the registers (560), the all-gather all
+  // of them. Its f32 tile takes 512 registers and its s64 tile 2 * 8 = 16.
+  // Counting both outputs with the size of the f32 tile would give 3 * 512,
+  // which is over the limit.
+  se::DeviceDescription device_info = device_info_;
+  device_info.set_registers_per_block_limit(1400);
+  EXPECT_TRUE(internal::DoesTilingFitInRegisters(
+      *fusion_adaptor, symbolic_computation, /*tile_sizes=*/{1, 512, 1, 8},
+      device_info));
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       VariadicReduceWritesEachOutputAtItsOwnRate) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kArgmaxWithS64IndexFusion));
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+
+  ASSERT_OK_AND_ASSIGN(
+      auto result,
+      indexing_cost_model_.EstimateRunTimeForTiledFusion(
+          *fusion_adaptor, BlockLevelParameters{/*output_tile_sizes=*/{{4}},
+                                                /*num_warps=*/1}));
+
+  // A tile of 4 elements is 16 bytes of f32 and 32 bytes of s64, so the s64
+  // output uses twice as much of a transaction.
+  const double transaction_size =
+      device_info_.dram_to_l2_transaction_size_bytes();
+  const double f32_bytes_per_second =
+      std::min(1.0, 16 / transaction_size) * device_info_.memory_bandwidth();
+  const double s64_bytes_per_second =
+      std::min(1.0, 32 / transaction_size) * device_info_.memory_bandwidth();
+  EXPECT_NEAR(
+      absl::ToDoubleNanoseconds(result.write_time),
+      absl::ToDoubleNanoseconds(absl::Seconds(256 * 4 / f32_bytes_per_second) +
+                                absl::Seconds(256 * 8 / s64_bytes_per_second)),
+      1.0);
 }
 
 TEST_F(GpuIndexingPerformanceModelTest,

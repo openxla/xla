@@ -136,7 +136,9 @@ class OrderedTiledHloPtrSet {
   // element was inserted.
   std::pair<TiledHloInstruction*, bool> Insert(const HloInstruction* hlo,
                                                Tile tile) {
-    return Insert(hlo, llvm::SmallVector<Tile, 2>{std::move(tile)});
+    const int64_t num_tiles =
+        IsVariadicReduce(*hlo) ? hlo->shape().tuple_shapes().size() : 1;
+    return Insert(hlo, llvm::SmallVector<Tile, 2>(num_tiles, tile));
   }
 
   // Inserts an operand of `user` into the set. For tuple-producing operands
@@ -147,8 +149,10 @@ class OrderedTiledHloPtrSet {
       const HloInstruction& user, const HloInstructionAdaptor& operand_adaptor,
       Tile tile) {
     const HloInstruction* operand_hlo = &operand_adaptor.instruction();
-    if (!operand_hlo->shape().IsTuple() ||
-        !tile.tiling_space().HasPerOutputTiles(operand_adaptor)) {
+    const bool is_variadic_reduce = IsVariadicReduce(*operand_hlo);
+    if (!is_variadic_reduce &&
+        (!operand_hlo->shape().IsTuple() ||
+         !tile.tiling_space().HasPerOutputTiles(operand_adaptor))) {
       return Insert(operand_hlo, std::move(tile));
     }
     if (user.opcode() != HloOpcode::kGetTupleElement) {
@@ -164,6 +168,25 @@ class OrderedTiledHloPtrSet {
       pending.tiles.resize(num_outputs);
       pending.tiled_hlo = &instructions_.emplace_back(
           operand_hlo, llvm::SmallVector<Tile, 2>{});
+      if (is_variadic_reduce) {
+        // Tiles come from the `get-tuple-element` users. An output without
+        // one, e.g. the value of an argmax that is only used for its index,
+        // would never get a tile. The outputs of a variadic reduce are computed
+        // together, so it takes the tile of the first user.
+        llvm::SmallVector<bool, 2> is_read(num_outputs, false);
+        for (const HloInstructionAdaptor& reader : operand_adaptor.GetUsers()) {
+          if (reader.opcode() == HloOpcode::kGetTupleElement &&
+              operand_adaptor.parent().ContainsInstruction(reader)) {
+            is_read[reader.instruction().tuple_index()] = true;
+          }
+        }
+        for (int64_t k = 0; k < num_outputs; ++k) {
+          if (!is_read[k]) {
+            pending.tiles[k] = tile;
+            ++pending.num_assigned;
+          }
+        }
+      }
     }
 
     const int64_t index = user.tuple_index();

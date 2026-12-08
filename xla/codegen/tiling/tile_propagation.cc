@@ -2473,10 +2473,23 @@ absl::StatusOr<Tiles> PropagateTilesToInputs(
     }
     return operand_tiles;
   }
-  if (output_tiles.size() != 1) {
+  const int64_t num_tiles =
+      IsVariadicReduce(hlo) ? hlo.shape().tuple_shapes().size() : 1;
+  if (output_tiles.size() != num_tiles) {
     return absl::InvalidArgumentError(
-        absl::StrCat("Expected a single output tile for ", hlo.ToString(),
-                     ", got ", output_tiles.size()));
+        absl::StrCat("Expected ", num_tiles, " output tile(s) for ",
+                     hlo.ToString(), ", got ", output_tiles.size()));
+  }
+  // The outputs of a variadic reduce are computed together from all inputs, so
+  // they cannot be tiled independently. Symbolic tiles that differ can still be
+  // equal once tile sizes are assigned, so they are only compared then.
+  if (!tiling_space.IsSymbolic() &&
+      !absl::c_all_of(output_tiles, [&](const Tile& tile) {
+        return tile == output_tiles[0];
+      })) {
+    return absl::FailedPreconditionError(
+        absl::StrCat("Tiling propagation rejected for ", hlo.ToString(),
+                     ": The outputs are tiled with different tiles."));
   }
   return PropagateTileToInput(tiling_space, hlo, output_tiles[0], 0);
 }

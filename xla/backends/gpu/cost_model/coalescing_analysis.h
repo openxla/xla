@@ -82,9 +82,12 @@ bool IsReadCoalescedHeuristic(HloFusionAnalysis::EmitterFusionKind fusion_kind,
 //
 // Note: the assumption is that the tile sizes do not include padding beyond
 // the end of the shape.
+//
+// `output_index` selects the output, and its tile, of an instruction with one
+// tile per output.
 double BandwidthUtilizationRateHeuristicForTiledMemoryAccess(
     const TiledHloInstruction& hbm_access_instr,
-    const se::DeviceDescription& device_info);
+    const se::DeviceDescription& device_info, int64_t output_index = 0);
 
 }  // namespace xla::gpu
 

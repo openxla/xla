@@ -132,6 +132,12 @@ class EmitterContext {
     return results.front();
   }
 
+  // Returns all results of `tiled_hlo`.
+  llvm::SmallVector<TensorValue, 1> TiledHloToTensorValues(
+      const gpu::TiledHloInstruction& tiled_hlo) const {
+    return tiled_hlo_to_tensors_.at(&tiled_hlo);
+  }
+
   // Returns result `result_index` of `tiled_hlo`.
   TensorValue TiledHloToTensorValue(const gpu::TiledHloInstruction& tiled_hlo,
                                     int64_t result_index) const {
@@ -229,8 +235,11 @@ class EmitterContext {
 // tiles.
 class TileInfo {
  public:
+  // `output_index` selects the output, and its tile, of a tuple-shaped
+  // `tiled_hlo`.
   static absl::StatusOr<TileInfo> Construct(
-      EmitterContext& ctx, const gpu::TiledHloInstruction& tiled_hlo);
+      EmitterContext& ctx, const gpu::TiledHloInstruction& tiled_hlo,
+      int64_t output_index = 0);
 
   // Tile offsets in storage coordinates. Its size is equal to the rank of the
   // output shape.
@@ -500,6 +509,18 @@ absl::StatusOr<TensorValue> EmitScope(
     absl::Span<const HloInstruction* const> instructions,
     absl::flat_hash_map<const HloInstruction*, TensorValue>& values);
 
+// Returns the values that `computation` returns: the operands of a root tuple,
+// or the root itself. `values` must hold all of them.
+llvm::SmallVector<mlir::Value> GetComputationResults(
+    const HloComputation& computation,
+    const absl::flat_hash_map<const HloInstruction*, TensorValue>& values);
+
+// Returns true if one of the results of the reduction `combiner` is one of its
+// parameters, e.g. the `(a, b) -> b` combiner of a "take last" reduction. Such
+// a reduction has no neutral value to mask the padding of a tile with: the
+// padding is masked with the init value, which the combiner returns as-is.
+bool CombinerReturnsParameter(const HloComputation& combiner);
+
 // Same as HLO BroadcastInDims. The sorted indices in `dims` specify the
 // mapping of the input dimensions to the output dimensions.
 TensorValue BroadcastInDims(mlir::ImplicitLocOpBuilder& b, TensorValue value,
@@ -602,10 +623,10 @@ TensorValue EmitTiledTranspose(mlir::ImplicitLocOpBuilder& b,
                                llvm::SmallVector<int64_t> dimensions,
                                TensorValue input);
 
-// Emits a reduction computation (two scalar arguments of `element_type`) as
-// the region of `reduction`.
+// Emits a reduction computation as the region of `reduction`. The region takes
+// one scalar argument per parameter of the computation, and returns one value
+// per reduction input.
 absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
-                                   PrimitiveType element_type,
                                    const HloComputation* reduction_computation,
                                    mlir::Operation* reduction);
 }  // namespace xla::xtile
