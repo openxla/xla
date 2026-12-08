@@ -110,6 +110,17 @@ class CollectivePipelinerTest : public HloHardwareIndependentTestBase {
 const HloPredicate CollectivePipelinerTest::IsAllGather =
     HloPredicateIsOp<HloOpcode::kAllGather>;
 
+absl::StatusOr<bool> RunPipeliner(HloModule* module,
+                                  const CollectivePipeliner::Config& config) {
+  HloPassPipeline pass("optimizer");
+  pass.AddPass<HloVerifier>(/*layout_sensitive=*/false,
+                            /*allow_mixed_precision=*/false);
+  pass.AddPass<CollectivePipeliner>(config);
+  pass.AddPass<HloVerifier>(/*layout_sensitive=*/false,
+                            /*allow_mixed_precision=*/false);
+  return pass.Run(module);
+}
+
 absl::StatusOr<bool> RunOptimizer(
     HloModule* module, bool last_run, int64_t level_to_operate_on = 0,
     bool pipeline_use_tree = false, bool process_different_sized_ops = true,
@@ -149,13 +160,7 @@ absl::StatusOr<bool> RunOptimizer(
       collective_size_threshold_to_delay_sinking,
       /*delay_sinking_large_collectives=*/true, unique_channel_id,
       postprocess_transformed_while_loop};
-  HloPassPipeline pass("optimizer");
-  pass.AddPass<HloVerifier>(/*layout_sensitive=*/false,
-                            /*allow_mixed_precision=*/false);
-  pass.AddPass<CollectivePipeliner>(config);
-  pass.AddPass<HloVerifier>(/*layout_sensitive=*/false,
-                            /*allow_mixed_precision=*/false);
-  return pass.Run(module);
+  return RunPipeliner(module, config);
 }
 
 TEST_F(CollectivePipelinerTest, TransformIncrementIndexByOne) {
@@ -7658,6 +7663,28 @@ ENTRY entry {
 }
 )";
 
+// Forward-pipelines the `should_process` ops of `module` with the GPU
+// reduce-scatter/all-reduce pipeliner configuration, which enables
+// read-modify-write dynamic-update-slices.
+absl::StatusOr<bool> RunReadModifyWriteForwardPipeliner(
+    HloModule* module, HloPredicate should_process,
+    HloPredicate reuse_pipelined_op_buffer,
+    bool pipeline_read_modify_write_dynamic_update_slices = true) {
+  CollectivePipeliner::Config config;
+  config.max_pipelining_per_loop = INT64_MAX;
+  config.pipeline_use_tree = true;
+  config.process_different_sized_ops = true;
+  config.pipelining_direction =
+      collective_pipeliner_utils::PipeliningDirection::kForward;
+  config.should_process = should_process;
+  config.acceptable_formatting = HloPredicateTrue;
+  config.reuse_pipelined_op_buffer = reuse_pipelined_op_buffer;
+  config.should_allow_loop_variant_parameter_in_chain = HloPredicateFalse;
+  config.pipeline_read_modify_write_dynamic_update_slices =
+      pipeline_read_modify_write_dynamic_update_slices;
+  return RunPipeliner(module, config);
+}
+
 Literal MakeF32R3(int64_t a, int64_t b, int64_t c, float scale) {
   Array3D<float> arr(a, b, c);
   arr.Each([&](absl::Span<const int64_t> idx, float* v) {
@@ -7675,16 +7702,10 @@ void ExpectForwardPipeliningPreservesResult(absl::string_view hlo,
                                             bool expect_changed = true) {
   ASSERT_OK_AND_ASSIGN(auto reference, ParseAndReturnUnverifiedModule(hlo));
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo));
-  EXPECT_THAT(
-      RunOptimizer(module.get(), /*last_run=*/true,
-                   /*level_to_operate_on=*/0,
-                   /*pipeline_use_tree=*/true,
-                   /*process_different_sized_ops=*/true,
-                   collective_pipeliner_utils::PipeliningDirection::kForward,
-                   HloPredicateIsOp<HloOpcode::kNegate>,
-                   /*acceptable_formatting=*/HloPredicateTrue,
-                   reuse_output_buffer),
-      absl_testing::IsOkAndHolds(expect_changed));
+  EXPECT_THAT(RunReadModifyWriteForwardPipeliner(
+                  module.get(), HloPredicateIsOp<HloOpcode::kNegate>,
+                  reuse_output_buffer),
+              absl_testing::IsOkAndHolds(expect_changed));
   XLA_VLOG_LINES(1, module->ToString());
   std::vector<const Literal*> arg_ptrs;
   for (const Literal& arg : args) {
@@ -7708,17 +7729,10 @@ std::vector<Literal> SameShapeReadModifyWriteArgs() {
 TEST_F(CollectivePipelinerTest, ForwardPipelinesReadModifyWriteAccumulation) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(
                                         kReadModifyWriteHlo, config_));
-  // The GPU reduce-scatter/all-reduce pipeliner configuration.
-  EXPECT_THAT(
-      RunOptimizer(module.get(), /*last_run=*/true,
-                   /*level_to_operate_on=*/0,
-                   /*pipeline_use_tree=*/true,
-                   /*process_different_sized_ops=*/true,
-                   collective_pipeliner_utils::PipeliningDirection::kForward,
-                   HloPredicateIsOp<HloOpcode::kAllReduce>,
-                   /*acceptable_formatting=*/HloPredicateTrue,
-                   /*reuse_pipelined_op_buffer=*/HloPredicateFalse),
-      absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(RunReadModifyWriteForwardPipeliner(
+                  module.get(), HloPredicateIsOp<HloOpcode::kAllReduce>,
+                  /*reuse_pipelined_op_buffer=*/HloPredicateFalse),
+              absl_testing::IsOkAndHolds(true));
   XLA_VLOG_LINES(1, module->ToString());
   // After the loop: the last iteration's all-reduce, accumulated into the slab
   // re-read from the loop output at the deferred index.
@@ -7749,6 +7763,28 @@ TEST_F(CollectivePipelinerTest, ForwardPipelinesReadModifyWriteAccumulation) {
                                    op::GetTupleElement(param, 3), _, _),
                   op::Convert(op::DynamicSlice(op::AllReduce(), _, _, _))),
           op::GetTupleElement(param, 3), _, _));
+}
+
+// Read-modify-write pipelining is opt-in: with the default configuration, and
+// with the option explicitly disabled, the accumulation is left in the loop.
+TEST_F(CollectivePipelinerTest, NoReadModifyWritePipeliningUnlessEnabled) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(
+                                        kReadModifyWriteHlo, config_));
+  EXPECT_THAT(
+      RunOptimizer(module.get(), /*last_run=*/true,
+                   /*level_to_operate_on=*/0,
+                   /*pipeline_use_tree=*/true,
+                   /*process_different_sized_ops=*/true,
+                   collective_pipeliner_utils::PipeliningDirection::kForward,
+                   HloPredicateIsOp<HloOpcode::kAllReduce>,
+                   /*acceptable_formatting=*/HloPredicateTrue,
+                   /*reuse_pipelined_op_buffer=*/HloPredicateFalse),
+      absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(RunReadModifyWriteForwardPipeliner(
+                  module.get(), HloPredicateIsOp<HloOpcode::kAllReduce>,
+                  /*reuse_pipelined_op_buffer=*/HloPredicateFalse,
+                  /*pipeline_read_modify_write_dynamic_update_slices=*/false),
+              absl_testing::IsOkAndHolds(false));
 }
 
 TEST_F(CollectivePipelinerTest, ReadModifyWriteMatchesReference) {
@@ -7801,15 +7837,10 @@ TEST_F(CollectivePipelinerTest,
     log.StartCapturingLogs();
     ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(
                                           kSameShapeReadModifyWriteHlo));
-    EXPECT_THAT(
-        RunOptimizer(module.get(), /*last_run=*/true,
-                     /*level_to_operate_on=*/0, /*pipeline_use_tree=*/true,
-                     /*process_different_sized_ops=*/true,
-                     collective_pipeliner_utils::PipeliningDirection::kForward,
-                     HloPredicateIsOp<HloOpcode::kNegate>,
-                     /*acceptable_formatting=*/HloPredicateTrue,
-                     reuse ? HloPredicateTrue : HloPredicateFalse),
-        absl_testing::IsOkAndHolds(true));
+    EXPECT_THAT(RunReadModifyWriteForwardPipeliner(
+                    module.get(), HloPredicateIsOp<HloOpcode::kNegate>,
+                    reuse ? HloPredicateTrue : HloPredicateFalse),
+                absl_testing::IsOkAndHolds(true));
   }
 }
 
