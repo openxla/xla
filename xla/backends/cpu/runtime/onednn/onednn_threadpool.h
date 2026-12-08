@@ -48,12 +48,11 @@ class OneDnnThreadPool final
     : public dnnl::threadpool_interop::threadpool_iface {
  public:
   explicit OneDnnThreadPool(Eigen::ThreadPoolInterface* thread_pool,
-                            bool is_async = false)
-      : thread_pool_(thread_pool), is_async_(is_async) {
-    if (is_async_) {
-      done_event_ = OkDoneEventSingleton();
-      set_onednn_max_threads(thread_pool_->NumThreads());
-    }
+                            bool is_async = true)
+      : thread_pool_(thread_pool),
+        is_async_(is_async),
+        done_event_(OkDoneEventSingleton()) {
+    set_onednn_max_threads(thread_pool_->NumThreads());
   }
 
   int get_num_threads() const final { return thread_pool_->NumThreads(); }
@@ -147,12 +146,17 @@ class OneDnnThreadPool final
 
   Eigen::ThreadPoolInterface* thread_pool_;
 
-  // Indicates if we are using oneDNN with async support. TODO(intel-tf): Remove
-  // this flag when oneDNN supports asynchronous execution by default.
-  bool is_async_ = false;
+  // Indicates if we are using oneDNN with async support.
+  // Keeping this flag allows us to easily switch between async and sync modes.
+  bool is_async_ = true;
 
   // Async value that signals completion of the last scheduled parallel loop.
-  // This is used only when is_async_ is true.
+  // It starts as a shared, already-completed event (OkDoneEventSingleton()).
+  // In async mode, each top-level parallel_for chains a new event onto it, and
+  // callers block on done_event() to wait for the scheduled work. In sync mode,
+  // parallel_for blocks until the work is done and never updates this field,
+  // so done_event() always returns the completed event and waiting on it
+  // returns immediately.
   tsl::AsyncValueRef<tsl::Chain> done_event_;
 };
 

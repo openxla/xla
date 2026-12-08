@@ -80,8 +80,7 @@ struct OneDnnOpThunk::OneDnnRuntime {
 };
 OneDnnOpThunk::OneDnnRuntime::OneDnnRuntime(
     Eigen::ThreadPoolInterface* thread_pool, const std::string& target)
-    : threadpool(
-          std::make_unique<OneDnnThreadPool>(thread_pool, /*is_async=*/true)),
+    : threadpool(std::make_unique<OneDnnThreadPool>(thread_pool)),
       cpu_engine(dnnl::engine::kind::cpu, 0),
       onednn_stream(
           dnnl::threadpool_interop::make_stream(cpu_engine, threadpool.get())),
