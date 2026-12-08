@@ -15,14 +15,14 @@ limitations under the License.
 
 #include "xla/backends/gpu/collectives/rccl_symmetric_memory.h"
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
@@ -238,6 +238,9 @@ TEST_F(RcclSymmetricMemoryTest, MultimemAddrIsUnimplemented) {
 TEST_F(RcclSymmetricMemoryTest, TwoWindowsHaveDistinctHandles) {
   void* buf2_ptr = nullptr;
   ASSERT_EQ(ncclMemAlloc(&buf2_ptr, buf_size_), ncclSuccess);
+  // Declared before the windows below so that they are deregistered before the
+  // buffer they cover is freed.
+  absl::Cleanup free_buf2 = [&] { (void)ncclMemFree(buf2_ptr); };
 
   se::DeviceAddressBase addr1(buf_ptr_, buf_size_);
   se::DeviceAddressBase addr2(buf2_ptr, buf_size_);
@@ -246,7 +249,6 @@ TEST_F(RcclSymmetricMemoryTest, TwoWindowsHaveDistinctHandles) {
   auto result2 = CreateSymmetricMemory(addr2);
   if (SymmetricMemoryUnavailable(result1.status()) ||
       SymmetricMemoryUnavailable(result2.status())) {
-    (void)ncclMemFree(buf2_ptr);
     GTEST_SKIP() << "Symmetric (LSA) memory is not available for this "
                     "communicator; skipping distinctness check.";
   }
@@ -258,8 +260,6 @@ TEST_F(RcclSymmetricMemoryTest, TwoWindowsHaveDistinctHandles) {
   EXPECT_NE(symm1->win(), symm2->win());
   EXPECT_EQ(symm1->addr().opaque(), buf_ptr_);
   EXPECT_EQ(symm2->addr().opaque(), buf2_ptr);
-
-  (void)ncclMemFree(buf2_ptr);
 }
 
 // Verifies that peer_addr() resolves this rank's own address: a successful
@@ -350,6 +350,10 @@ TEST_F(RcclSymmetricMemoryTest, DestroyAfterCommunicatorAbort) {
   ASSERT_OK_AND_ASSIGN(auto symm_mem, std::move(result));
 
   ASSERT_OK(comm->Abort());
+  // peer_addr() must reject the aborted communicator rather than let RCCL
+  // resolve the window against the freed ncclComm_t.
+  EXPECT_THAT(symm_mem->peer_addr(RankId(0)),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
   symm_mem.reset();
 }
 
