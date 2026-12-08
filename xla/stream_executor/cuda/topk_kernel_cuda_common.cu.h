@@ -242,6 +242,7 @@ template <size_t K, typename KT, typename VT,
 struct TopK {
   using Trait = Traits<KT, VT>;
   using KVT = typename Trait::KVT;
+  static_assert((K & (K - 1)) == 0 && K >= 1, "K must be a power of two");
 
   __device__ __forceinline__ TopK(void* buffer, int num_outputs)
       : buffer_(reinterpret_cast<KVT*>(buffer)), num_outputs_(num_outputs) {}
@@ -250,25 +251,135 @@ struct TopK {
     return blockDim.x * i + threadIdx.x;
   }
 
+  static __device__ __forceinline__ void CompareSwap(KVT& a, KVT& b) {
+    KVT ta = a;
+    KVT tb = b;
+    bool res = Trait::cmp(ta, tb);
+    a = res ? ta : tb;
+    b = res ? tb : ta;
+  }
+
+  // Sorts K elements in descending order using minimal sorting networks for
+  // K in {2, 4, 8, 16} (0-1 verified across all 2^K inputs) and bitonic sort
+  // for any larger power-of-two K.
+  static __device__ __forceinline__ void SortInitial(KVT tmp[K]) {
+    if constexpr (K == 2) {
+      CompareSwap(tmp[0], tmp[1]);
+    } else if constexpr (K == 4) {
+      CompareSwap(tmp[0], tmp[1]);
+      CompareSwap(tmp[2], tmp[3]);
+      CompareSwap(tmp[0], tmp[2]);
+      CompareSwap(tmp[1], tmp[3]);
+      CompareSwap(tmp[1], tmp[2]);
+    } else if constexpr (K == 8) {
+      CompareSwap(tmp[0], tmp[2]);
+      CompareSwap(tmp[1], tmp[3]);
+      CompareSwap(tmp[4], tmp[6]);
+      CompareSwap(tmp[5], tmp[7]);
+      CompareSwap(tmp[0], tmp[4]);
+      CompareSwap(tmp[1], tmp[5]);
+      CompareSwap(tmp[2], tmp[6]);
+      CompareSwap(tmp[3], tmp[7]);
+      CompareSwap(tmp[0], tmp[1]);
+      CompareSwap(tmp[2], tmp[3]);
+      CompareSwap(tmp[4], tmp[5]);
+      CompareSwap(tmp[6], tmp[7]);
+      CompareSwap(tmp[2], tmp[4]);
+      CompareSwap(tmp[3], tmp[5]);
+      CompareSwap(tmp[1], tmp[4]);
+      CompareSwap(tmp[3], tmp[6]);
+      CompareSwap(tmp[1], tmp[2]);
+      CompareSwap(tmp[3], tmp[4]);
+      CompareSwap(tmp[5], tmp[6]);
+    } else if constexpr (K == 16) {
+      CompareSwap(tmp[0], tmp[13]);
+      CompareSwap(tmp[1], tmp[12]);
+      CompareSwap(tmp[2], tmp[15]);
+      CompareSwap(tmp[3], tmp[14]);
+      CompareSwap(tmp[4], tmp[8]);
+      CompareSwap(tmp[5], tmp[6]);
+      CompareSwap(tmp[7], tmp[11]);
+      CompareSwap(tmp[9], tmp[10]);
+      CompareSwap(tmp[0], tmp[5]);
+      CompareSwap(tmp[1], tmp[7]);
+      CompareSwap(tmp[2], tmp[9]);
+      CompareSwap(tmp[3], tmp[4]);
+      CompareSwap(tmp[6], tmp[13]);
+      CompareSwap(tmp[8], tmp[14]);
+      CompareSwap(tmp[10], tmp[15]);
+      CompareSwap(tmp[11], tmp[12]);
+      CompareSwap(tmp[0], tmp[1]);
+      CompareSwap(tmp[2], tmp[3]);
+      CompareSwap(tmp[4], tmp[5]);
+      CompareSwap(tmp[6], tmp[8]);
+      CompareSwap(tmp[7], tmp[9]);
+      CompareSwap(tmp[10], tmp[11]);
+      CompareSwap(tmp[12], tmp[13]);
+      CompareSwap(tmp[14], tmp[15]);
+      CompareSwap(tmp[0], tmp[2]);
+      CompareSwap(tmp[1], tmp[3]);
+      CompareSwap(tmp[4], tmp[10]);
+      CompareSwap(tmp[5], tmp[11]);
+      CompareSwap(tmp[6], tmp[7]);
+      CompareSwap(tmp[8], tmp[9]);
+      CompareSwap(tmp[12], tmp[14]);
+      CompareSwap(tmp[13], tmp[15]);
+      CompareSwap(tmp[1], tmp[2]);
+      CompareSwap(tmp[3], tmp[12]);
+      CompareSwap(tmp[4], tmp[6]);
+      CompareSwap(tmp[5], tmp[7]);
+      CompareSwap(tmp[8], tmp[10]);
+      CompareSwap(tmp[9], tmp[11]);
+      CompareSwap(tmp[13], tmp[14]);
+      CompareSwap(tmp[1], tmp[4]);
+      CompareSwap(tmp[2], tmp[6]);
+      CompareSwap(tmp[5], tmp[8]);
+      CompareSwap(tmp[7], tmp[10]);
+      CompareSwap(tmp[9], tmp[13]);
+      CompareSwap(tmp[11], tmp[14]);
+      CompareSwap(tmp[2], tmp[4]);
+      CompareSwap(tmp[3], tmp[6]);
+      CompareSwap(tmp[9], tmp[12]);
+      CompareSwap(tmp[11], tmp[13]);
+      CompareSwap(tmp[3], tmp[5]);
+      CompareSwap(tmp[6], tmp[8]);
+      CompareSwap(tmp[7], tmp[9]);
+      CompareSwap(tmp[10], tmp[12]);
+      CompareSwap(tmp[3], tmp[4]);
+      CompareSwap(tmp[5], tmp[6]);
+      CompareSwap(tmp[7], tmp[8]);
+      CompareSwap(tmp[9], tmp[10]);
+      CompareSwap(tmp[11], tmp[12]);
+      CompareSwap(tmp[6], tmp[7]);
+      CompareSwap(tmp[8], tmp[9]);
+    } else if constexpr (K > 1) {
+#pragma unroll
+      for (size_t size = 2; size <= K; size *= 2) {
+#pragma unroll
+        for (size_t stride = size / 2; stride > 0; stride /= 2) {
+#pragma unroll
+          for (size_t i = 0; i < K; ++i) {
+            if ((i & stride) == 0) {
+              if ((i & size) == 0 || size == K) {
+                CompareSwap(tmp[i], tmp[i + stride]);
+              } else {
+                CompareSwap(tmp[i + stride], tmp[i]);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Compute a per-warp topk of a slice of data.
   __device__ __forceinline__ void PerWarpTopK(KT* key, int n) {
     KVT tmp[K];
-    // TODO(doak): Use bitonic sort.
 #pragma unroll
     for (int i = 0; i < K; i++) {
       tmp[i] = {Trait::ToOrdered(key[Idx(i)]), VT(Idx(i))};
     }
-#pragma unroll
-    for (int i = 0; i < K; i++) {
-#pragma unroll
-      for (int j = i + 1; j < K; j++) {
-        KVT ti = tmp[i];
-        KVT tj = tmp[j];
-        bool res = Trait::cmp(ti, tj);
-        tmp[i] = res ? ti : tj;
-        tmp[j] = res ? tj : ti;
-      }
-    }
+    SortInitial(tmp);
     constexpr uint32_t WarpSize = WAVEFRONT_SIZE;
 
     for (int idx = K; idx < n; idx++) {
@@ -314,17 +425,32 @@ struct TopK {
   // Merge `tmp` (a reverse-sorted array) from (0, `num_lanes`) lanes. The
   // resulting array is stored in the tmp array of lane 0. For all other lanes,
   // `tmp` is unspecified after this function is called.
+  // Pairing `tmp[i]` against `other[K - 1 - i]` produces a K-element bitonic
+  // sequence containing the exact top-K elements of both sorted arrays, which a
+  // single bitonic merge sorts in (K/2) * log2(K) compare-swaps instead of K^2.
   __device__ __forceinline__ void Reduce(KVT tmp[K], int num_lanes) {
     constexpr uint32_t WarpSize = WAVEFRONT_SIZE;
     int lane_id = threadIdx.x % WarpSize;
     for (int offset = num_lanes / 2; offset > 0; offset /= 2) {
 #pragma unroll
       for (int i = 0; i < K; i++) {
-        KVT kv = GpuShuffle<ShflType::kDown>(tmp[i], offset);
-        if (lane_id >= offset) {
-          continue;
+        KVT other = GpuShuffle<ShflType::kDown>(tmp[K - 1 - i], offset);
+        if (lane_id < offset && Trait::cmp(other, tmp[i])) {
+          tmp[i] = other;
         }
-        Push(tmp, kv);
+      }
+      if constexpr (K > 1) {
+        if (lane_id < offset) {
+#pragma unroll
+          for (size_t stride = K / 2; stride > 0; stride /= 2) {
+#pragma unroll
+            for (size_t i = 0; i < K; i++) {
+              if ((i & stride) == 0) {
+                CompareSwap(tmp[i], tmp[i + stride]);
+              }
+            }
+          }
+        }
       }
     }
   }
