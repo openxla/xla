@@ -13,15 +13,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/backends/gpu/hlo/transforms/dot_reduce_scatter_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/dot_reduce_scatter_rewriter.h"
 
-#include <algorithm>
 #include <cstdint>
 #include <initializer_list>
-#include <map>
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -33,6 +33,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/replica_group.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/service/collective_combiner_utils.h"
 #include "xla/service/collective_ops_utils.h"
@@ -60,7 +61,7 @@ std::vector<int64_t> OperandOrder(const HloDotInstruction* dot, int operand) {
   std::vector<int64_t> order{b[0]};
   order.insert(order.end(), k.begin(), k.end());
   for (int64_t i = 0; i < shape.dimensions().size(); ++i) {
-    if (std::find(order.begin(), order.end(), i) == order.end()) {
+    if (!absl::c_linear_search(order, i)) {
       order.push_back(i);
       break;
     }
@@ -69,7 +70,7 @@ std::vector<int64_t> OperandOrder(const HloDotInstruction* dot, int operand) {
 }
 HloInstruction* Transpose(HloInstruction* input,
                           const std::vector<int64_t>& perm) {
-  if (std::is_sorted(perm.begin(), perm.end())) {
+  if (absl::c_is_sorted(perm)) {
     return input;
   }
   return input->parent()->AddInstruction(HloInstruction::CreateTranspose(
@@ -103,10 +104,11 @@ absl::StatusOr<bool> Eligible(const HloReduceScatterInstruction* rs,
   // These annotations describe the collective's execution, not just its value.
   // Copying them to the replacement dot would not preserve the user's intent
   // for the new collectives, which can also be shared by multiple gradients.
-  for (const char* attribute :
-       {kCombinerKeyAttr, kCollectiveGroupKeyAttr, kXlaSchedulingGroupIdAttr,
-        kXlaStreamAnnotationAttr, kCollectiveCommunicationDomainAttr,
-        kIsPipelineableAttr}) {
+  for (absl::string_view attribute : std::initializer_list<absl::string_view>{
+           kCombinerKeyAttr, kCollectiveGroupKeyAttr, kXlaSchedulingGroupIdAttr,
+           kXlaStreamAnnotationAttr, kCollectiveCommunicationDomainAttr,
+           kIsPipelineableAttr, kCollectiveStreamAttrName,
+           kXlaSchedulingGroupDeepPipelineAttr, kXlaComputeTypeAttr}) {
     if (rs->has_frontend_attribute(attribute)) {
       return false;
     }
@@ -116,26 +118,32 @@ absl::StatusOr<bool> Eligible(const HloReduceScatterInstruction* rs,
   // constraints without also constraining other gradients that reuse them.
   ABSL_ASSIGN_OR_RETURN(GpuBackendConfig config,
                         rs->backend_config<GpuBackendConfig>());
-  const auto& collective_config = config.collective_backend_config();
-  if (collective_config.communication_domain() !=
-          CollectiveBackendConfig::
-              COLLECTIVE_COMMUNICATION_DOMAIN_UNSPECIFIED ||
-      collective_config.is_sync() || collective_config.is_pipelined() ||
-      config.operation_queue_id() != 0 || config.force_earliest_schedule()) {
+  if (config.has_collective_backend_config()) {
+    // UpdateCollectiveAttributes preserves SPMD provenance on the exchanges.
+    auto* collective_config = config.mutable_collective_backend_config();
+    collective_config->clear_is_spmd_generated();
+    if (collective_config->ByteSizeLong() == 0) {
+      config.clear_collective_backend_config();
+    }
+  }
+  // The replacement instructions start with default backend configs.
+  if (config.ByteSizeLong() != 0) {
     return false;
   }
   ABSL_ASSIGN_OR_RETURN(GpuBackendConfig dot_config,
                         dot->backend_config<GpuBackendConfig>());
-  if (dot_config.operation_queue_id() != 0 ||
-      dot_config.force_earliest_schedule()) {
+  if (dot_config.ByteSizeLong() != 0) {
     return false;
   }
-  const auto& groups = rs->replica_groups();
-  if (groups.size() != 1 || groups.front().replica_ids_size() != partitions) {
+  const auto& device_list = *rs->device_list();
+  if (device_list.num_replica_groups() != 1 ||
+      device_list.num_devices_per_group() != partitions) {
     return false;
   }
-  for (int i = 0; i < partitions; ++i) {
-    if (groups.front().replica_ids(i) != i) {
+  int64_t partition = 0;
+  for (int64_t replica_id :
+       device_list.replica_groups().front().replica_ids()) {
+    if (replica_id != partition++) {
       return false;
     }
   }
@@ -148,6 +156,19 @@ absl::StatusOr<bool> Eligible(const HloReduceScatterInstruction* rs,
   }
   return true;
 }
+
+struct ExchangeKey {
+  int64_t input_id;
+  std::vector<int64_t> order;
+  bool is_split;
+
+  bool operator==(const ExchangeKey&) const = default;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const ExchangeKey& key) {
+    return H::combine(std::move(h), key.input_id, key.order, key.is_split);
+  }
+};
 
 struct Exchange {
   HloInstruction* operand;
@@ -206,7 +227,7 @@ absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
   for (auto* comp : module->MakeNonfusionComputations(execution_threads)) {
     // The pass only accepts the full, ordered partition group. Share exchanges
     // of an identical operand with identical logical axes in this computation.
-    std::map<std::pair<int64_t, std::vector<int64_t>>, Exchange> exchanges;
+    absl::flat_hash_map<ExchangeKey, Exchange> exchanges;
     for (auto* inst : comp->MakeInstructionPostOrder()) {
       auto* rs = DynCast<HloReduceScatterInstruction>(inst);
       if (!rs) {
@@ -243,16 +264,15 @@ absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
       HloInstruction* operands[2];
       for (int i = 0; i < 2; ++i) {
         HloInstruction* input = dot->mutable_operand(i);
-        auto key = std::make_pair(input->unique_id(), order[i]);
-        bool is_split = i == split;
-        key.second.push_back(is_split ? -1 : -2);
+        const bool is_split = i == split;
+        ExchangeKey key{input->unique_id(), std::move(order[i]), is_split};
         auto it = exchanges.find(key);
         if (it != exchanges.end()) {
           operands[i] = it->second.operand;
           UpdateCollectiveAttributes(it->second.collective, rs);
           continue;
         }
-        auto* x = Reshape(Transpose(input, order[i]), {e, tokens, f[i]});
+        auto* x = Reshape(Transpose(input, key.order), {e, tokens, f[i]});
         HloInstruction* collective;
         if (is_split) {
           int64_t shard = f[i] / group_size;

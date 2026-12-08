@@ -13,13 +13,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/backends/gpu/hlo/transforms/dot_reduce_scatter_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/dot_reduce_scatter_rewriter.h"
 
 #include <initializer_list>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/strings/str_replace.h"
+#include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/legalize_collective_domain.h"
@@ -28,6 +29,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/service/collective_ops_utils.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/hlo_module_config.h"
@@ -78,6 +80,33 @@ TEST_F(DotReduceScatterRewriterTest, SharesActivationExchangeAcrossGradients) {
   EXPECT_EQ(exchanges, 1);
 }
 
+TEST_F(DotReduceScatterRewriterTest, UsesSeparateExchangesForSelfDot) {
+  constexpr char kSelfDot[] = R"(
+HloModule self_dot, num_partitions=2
+
+sum {
+  a = bf16[] parameter(0)
+  b = bf16[] parameter(1)
+  ROOT c = bf16[] add(a,b)
+}
+ENTRY main {
+  x = bf16[9,2,4096] parameter(0)
+  product = bf16[9,4096,4096] dot(x,x), lhs_batch_dims={0}, rhs_batch_dims={0}, lhs_contracting_dims={1}, rhs_contracting_dims={1}
+  ROOT shard = bf16[9,2048,4096] reduce-scatter(product), dimensions={1}, replica_groups={{0,1}}, channel_id=1, use_global_device_ids=true, to_apply=sum
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kSelfDot));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunHloPass(DotReduceScatterRewriter(), module.get()));
+  ASSERT_TRUE(changed);
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kDot);
+  ASSERT_EQ(root->operand(0)->opcode(), HloOpcode::kReshape);
+  ASSERT_EQ(root->operand(0)->operand(0)->opcode(), HloOpcode::kTranspose);
+  EXPECT_EQ(root->operand(0)->operand(0)->operand(0)->opcode(),
+            HloOpcode::kAllToAll);
+  EXPECT_EQ(root->operand(1)->opcode(), HloOpcode::kAllGather);
+}
+
 TEST_F(DotReduceScatterRewriterTest,
        SkipsUnsupportedCollectivesAndCostlyExchanges) {
   for (const auto& hlo :
@@ -92,9 +121,11 @@ TEST_F(DotReduceScatterRewriterTest,
 }
 
 TEST_F(DotReduceScatterRewriterTest, SkipsAnnotatedCollectives) {
-  for (const char* attribute :
-       {kCombinerKeyAttr, kCollectiveGroupKeyAttr, kXlaSchedulingGroupIdAttr,
-        kXlaStreamAnnotationAttr, kCollectiveCommunicationDomainAttr}) {
+  for (absl::string_view attribute : std::initializer_list<absl::string_view>{
+           kCombinerKeyAttr, kCollectiveGroupKeyAttr, kXlaSchedulingGroupIdAttr,
+           kXlaStreamAnnotationAttr, kCollectiveCommunicationDomainAttr,
+           kCollectiveStreamAttrName, kXlaSchedulingGroupDeepPipelineAttr,
+           kXlaComputeTypeAttr}) {
     SCOPED_TRACE(attribute);
     ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kGradients));
     for (HloInstruction* instruction :
@@ -167,6 +198,11 @@ TEST_F(DotReduceScatterRewriterTest,
               R"({"collective_backend_config":{"communication_domain":"COLLECTIVE_COMMUNICATION_DOMAIN_SCALE_UP_FABRIC"}})",
               false},
           Case{R"({"collective_backend_config":{"is_sync":true}})", false},
+          Case{
+              R"({"collective_backend_config":{"kernel_strategy":"KERNEL_STRATEGY_TRITON_ONE_SHOT"}})",
+              false},
+          Case{R"({"gemm_backend_config":{}})", false},
+          Case{R"({"device_type":"DEVICE_TYPE_HOST"})", false},
           Case{R"({"operation_queue_id":"7"})", false},
           Case{R"({"force_earliest_schedule":true})", false},
       }) {
@@ -197,6 +233,8 @@ TEST_F(DotReduceScatterRewriterTest, SkipsDotsWithBackendExecutionSettings) {
   };
   for (const Case test : {
            Case{R"({})", true},
+           Case{R"({"gemm_backend_config":{}})", false},
+           Case{R"({"device_type":"DEVICE_TYPE_HOST"})", false},
            Case{R"({"operation_queue_id":"7"})", false},
            Case{R"({"force_earliest_schedule":true})", false},
        }) {
