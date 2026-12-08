@@ -904,7 +904,8 @@ class WhileLoopAnalysis {
       HloDataflowAnalysis* dataflow_analysis,
       std::optional<ConstantValue> known_start = std::nullopt,
       bool delay_sinking_large_collectives = false,
-      int64_t collective_size_threshold = INT64_MAX)
+      int64_t collective_size_threshold = INT64_MAX,
+      bool pipeline_read_modify_write_dynamic_update_slices = false)
       : while_(while_instr),
         loop_start_(known_start),
         max_pipelining_per_loop_(max_pipelining_per_loop),
@@ -912,7 +913,9 @@ class WhileLoopAnalysis {
         pipeline_use_tree_(pipeline_use_tree),
         process_different_sized_options_(process_different_sized_options),
         delay_sinking_large_collectives_(delay_sinking_large_collectives),
-        collective_size_threshold_(collective_size_threshold) {}
+        collective_size_threshold_(collective_size_threshold),
+        pipeline_read_modify_write_dynamic_update_slices_(
+            pipeline_read_modify_write_dynamic_update_slices) {}
   std::optional<ConstantValue> GetLoopIterationCount() const;
   std::optional<ConstantValue> GetLoopStart() const;
   std::optional<ConstantValue> GetLoopIncrement() const;
@@ -926,6 +929,9 @@ class WhileLoopAnalysis {
   }
   int64_t GetUniqueDUSIndices() const { return dus_index_map_.size(); }
   int64_t GetMaxPipeliningPerLoop() const { return max_pipelining_per_loop_; }
+  bool PipelineReadModifyWriteDynamicUpdateSlices() const {
+    return pipeline_read_modify_write_dynamic_update_slices_;
+  }
 
   bool ComputeLoopStatistics();
   // Checks if the given dynamic-update-slice is supported for pipelining and
@@ -1015,6 +1021,7 @@ class WhileLoopAnalysis {
   bool process_different_sized_options_;
   bool delay_sinking_large_collectives_;
   int64_t collective_size_threshold_;
+  bool pipeline_read_modify_write_dynamic_update_slices_;
 };
 
 int64_t WhileLoopAnalysis::GetDUSIndex(const HloInstruction* dus) const {
@@ -1246,8 +1253,10 @@ WhileLoopAnalysis::IsSupportedDynamicUpdateSlice(
     if (level_to_operate_on == 0 &&
         !CheckParameterUsageIsCompatible(
             to_insert_into, dyn_update, dyn_update_idx, *sliced_dim,
-            /*allow_read_modify_write=*/direction ==
-                collective_pipeliner_utils::PipeliningDirection::kForward,
+            /*allow_read_modify_write=*/
+            pipeline_read_modify_write_dynamic_update_slices_ &&
+                direction ==
+                    collective_pipeliner_utils::PipeliningDirection::kForward,
             &has_read_modify_write)) {
       VLOG(5) << "Skipping " << instr->name()
               << " because parameter usage doesn't follow the expected pattern";
@@ -2197,7 +2206,10 @@ absl::StatusOr<HloInstruction*> TransformLoopForward(
       new_while_loop, loop_analysis.GetMaxPipeliningPerLoop(),
       pipeline_use_tree, process_different_sized_ops,
       new_dataflow_analysis.get(),
-      loop_analysis.GetLoopStart()->add(*loop_analysis.GetLoopIncrement()));
+      loop_analysis.GetLoopStart()->add(*loop_analysis.GetLoopIncrement()),
+      /*delay_sinking_large_collectives=*/false,
+      /*collective_size_threshold=*/INT64_MAX,
+      loop_analysis.PipelineReadModifyWriteDynamicUpdateSlices());
   new_loop_analysis.ComputeLoopStatistics();
   new_loop_analysis.CollectCollectivesToMove(
       level_to_operate_on,
@@ -3619,7 +3631,8 @@ absl::StatusOr<bool> CollectivePipeliner::RunPipeliner(
           config_.pipeline_use_tree, config_.process_different_sized_ops,
           dataflow_analysis.get(), /*known_start=*/std::nullopt,
           config_.delay_sinking_large_collectives,
-          config_.collective_size_threshold_to_delay_sinking);
+          config_.collective_size_threshold_to_delay_sinking,
+          config_.pipeline_read_modify_write_dynamic_update_slices);
       loop_analysis->ComputeLoopStatistics();
       if (loop_analysis->GetLoopIterationCount() &&
           loop_analysis->GetLoopIterationCount()->GetUnsignedValue() > 1) {
