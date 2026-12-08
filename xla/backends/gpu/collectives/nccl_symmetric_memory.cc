@@ -88,8 +88,7 @@ absl::StatusOr<ncclWindow_t> RegisterWindow(
   if (!status.ok()) {
     // Abort joins the pending NCCL work before its output storage is freed.
     // Clear the shared handle first to prevent reuse after a failed abort.
-    ncclComm_t comm = std::exchange(comm_state.comm, nullptr);
-    comm_state.num_symmetric_windows = 0;
+    ncclComm_t comm = comm_state.ReleaseComm();
     ncclResult_t abort_status = ncclCommAbort(comm);
     XLA_NCCL_LOG_IF_ERROR(abort_status);
     if (abort_status != ncclSuccess) {

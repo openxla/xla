@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_COLLECTIVES_NCCL_TYPES_H_
 
 #include <cstddef>
+#include <utility>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/status/statusor.h"
@@ -34,6 +35,12 @@ struct NcclCommState {
 
   bool has_symmetric_window() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
     return num_symmetric_windows > 0;
+  }
+
+  // Detaches the handle for teardown and clears its window count.
+  ncclComm_t ReleaseComm() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
+    num_symmetric_windows = 0;
+    return std::exchange(comm, nullptr);
   }
 
   ncclComm_t comm ABSL_GUARDED_BY(mutex);

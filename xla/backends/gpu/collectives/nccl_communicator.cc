@@ -525,8 +525,7 @@ NcclCommunicator::~NcclCommunicator() {
 
     XLA_VLOG_DEVICE(1, stream_executor_->device_ordinal())
         << "Destroy " << description;
-    ncclComm_t comm = std::exchange(comm_->comm, nullptr);
-    comm_->num_symmetric_windows = 0;
+    ncclComm_t comm = comm_->ReleaseComm();
     return XLA_NCCL_STATUS(ncclCommDestroy(comm));
   };
 
@@ -609,8 +608,7 @@ absl::Status NcclCommunicator::Abort() {
     // Note that we intentionally don't call PollUntilDone. Once comm_
     // has been aborted, we can no longer safely touch it.
     absl::MutexLock lock(comm_->mutex);
-    ncclComm_t comm = std::exchange(comm_->comm, nullptr);
-    comm_->num_symmetric_windows = 0;
+    ncclComm_t comm = comm_->ReleaseComm();
     if (comm == nullptr) {
       return absl::OkStatus();
     }
