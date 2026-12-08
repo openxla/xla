@@ -925,11 +925,6 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
   int64_t p2p_max_nchannels = debug_options.xla_gpu_nccl_p2p_max_nchannels();
   bool use_highest_priority_for_async_stream =
       debug_options.xla_gpu_enable_highest_priority_async_stream();
-  std::optional<bool> nccl_window_symmetric;
-  if (debug_options.has_xla_gpu_experimental_nccl_window_symmetric()) {
-    nccl_window_symmetric =
-        debug_options.xla_gpu_experimental_nccl_window_symmetric();
-  }
   // A symmetric window can hold default memory, where offsets differ by rank.
   bool all_collectives_use_symmetric_memory =
       // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
@@ -1129,11 +1124,17 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
                                  : main_stream->parent()->device_ordinal();
   ABSL_ASSIGN_OR_RETURN(
       CollectiveParams collective_params,
-      CollectiveParams::Create(
-          *run_options, communication_streams.streams,
-          LocalDeviceId(device_ordinal), collective_max_nchannels,
-          p2p_max_nchannels, collective_use_minimal_resource,
-          nccl_window_symmetric, all_collectives_use_symmetric_memory));
+      CollectiveParams::Create(*run_options, communication_streams.streams,
+                               LocalDeviceId(device_ordinal),
+                               collective_max_nchannels, p2p_max_nchannels,
+                               collective_use_minimal_resource));
+  // NCCL has known issues related to symmetric memory below 2.32.6.
+  collective_params.nccl_window_symmetric =
+      debug_options.has_xla_gpu_experimental_nccl_window_symmetric()
+          ? debug_options.xla_gpu_experimental_nccl_window_symmetric()
+          : all_collectives_use_symmetric_memory &&
+                collective_params.collectives->LinkedVersion() >= 23206 &&
+                collective_params.collectives->CompilerVersion() >= 23206;
   collective_params.cache_nccl_window_in_communicator =
       debug_options.xla_gpu_experimental_cache_nccl_window_in_communicator();
 
