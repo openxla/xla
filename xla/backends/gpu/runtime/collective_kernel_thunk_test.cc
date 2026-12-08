@@ -455,8 +455,10 @@ absl::StatusOr<std::vector<uint8_t>> CompilePtxToCubin(
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<se::cuda::CompilationProvider> compilation_provider,
       se::cuda::AssembleCompilationProvider(options));
-  se::CudaComputeCapability cc =
-      *device_description.gpu_compute_capability().cuda_compute_capability();
+  se::TargetCudaComputeCapability cc =
+      se::TargetCudaComputeCapability::FromLegacy(
+          *device_description.gpu_compute_capability()
+               .cuda_compute_capability());
   se::cuda::CompilationOptions compilation_options =
       PtxCompileOptionsFromDebugOptions(debug_options);
   ABSL_ASSIGN_OR_RETURN(

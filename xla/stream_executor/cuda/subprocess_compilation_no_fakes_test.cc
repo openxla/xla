@@ -63,7 +63,7 @@ TEST(SubprocessCompilationTest, BundleGpuAsmUsingFatbinWorks) {
 )";
 
   GpuAsmOpts opts;
-  CudaComputeCapability cc{9, 0};
+  TargetCudaComputeCapability cc{9, 0};
   std::vector<CubinOrPTXImage> images;
 
   std::vector<uint8_t> bytes(ptx.begin(), ptx.end());

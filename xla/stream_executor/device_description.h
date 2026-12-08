@@ -161,6 +161,109 @@ class GpuComputeCapability {
       compute_capability_;
 };
 
+// Temporary alias while compilation target callers migrate to
+// TargetGpuComputeCapability (b/592571332). Once targets migrate,
+// GpuComputeCapability will be renamed to DeviceGpuComputeCapability (with a
+// reverse `using GpuComputeCapability` alias during device caller cleanup).
+using DeviceGpuComputeCapability = GpuComputeCapability;
+
+// Cross-vendor compilation target compute capability (for example
+// TargetCudaComputeCapability with a feature extension such as sm_90a/sm_100f,
+// RocmComputeCapability, or OneAPIComputeCapability).
+class TargetGpuComputeCapability {
+ public:
+  TargetGpuComputeCapability() = default;
+  explicit TargetGpuComputeCapability(
+      const TargetCudaComputeCapability& compute_capability)
+      : compute_capability_(compute_capability) {}
+  explicit TargetGpuComputeCapability(
+      const RocmComputeCapability& compute_capability)
+      : compute_capability_(compute_capability) {}
+  explicit TargetGpuComputeCapability(
+      const OneAPIComputeCapability& compute_capability)
+      : compute_capability_(compute_capability) {}
+
+  TargetGpuComputeCapability& operator=(
+      const TargetCudaComputeCapability& compute_capability) {
+    compute_capability_ = compute_capability;
+    return *this;
+  }
+
+  TargetGpuComputeCapability& operator=(
+      const RocmComputeCapability& compute_capability) {
+    compute_capability_ = compute_capability;
+    return *this;
+  }
+
+  TargetGpuComputeCapability& operator=(
+      const OneAPIComputeCapability& compute_capability) {
+    compute_capability_ = compute_capability;
+    return *this;
+  }
+
+  // Temporary migration bridge preserving legacy CUDA feature_extension
+  // (b/592571332).
+  static TargetGpuComputeCapability FromLegacy(const GpuComputeCapability& cc);
+
+  // Temporary migration bridge to legacy GpuComputeCapability (b/592571332).
+  GpuComputeCapability ToLegacy() const;
+
+  static TargetGpuComputeCapability DefaultForDevice(
+      const DeviceGpuComputeCapability& device_cc);
+
+  bool IsCuda() const {
+    return std::holds_alternative<TargetCudaComputeCapability>(
+        compute_capability_);
+  }
+
+  bool IsRocm() const {
+    return std::holds_alternative<RocmComputeCapability>(compute_capability_);
+  }
+
+  bool IsOneAPI() const {
+    return std::holds_alternative<OneAPIComputeCapability>(compute_capability_);
+  }
+
+  const TargetCudaComputeCapability* cuda_compute_capability() const {
+    return std::get_if<TargetCudaComputeCapability>(&compute_capability_);
+  }
+
+  const RocmComputeCapability* rocm_compute_capability() const {
+    return std::get_if<RocmComputeCapability>(&compute_capability_);
+  }
+
+  const OneAPIComputeCapability* oneapi_compute_capability() const {
+    return std::get_if<OneAPIComputeCapability>(&compute_capability_);
+  }
+
+  // Extracts the underlying device compute capability (dropping any CUDA
+  // feature extension).
+  DeviceGpuComputeCapability device_capability() const;
+
+  std::string ToString() const {
+    if (const TargetCudaComputeCapability* ptr = cuda_compute_capability()) {
+      return ptr->ToString();
+    }
+    if (const OneAPIComputeCapability* ptr = oneapi_compute_capability()) {
+      return ptr->ToString();
+    }
+    return rocm_compute_capability()->ToString();
+  }
+
+  GpuComputeCapabilityProto ToProto() const;
+
+  static absl::StatusOr<TargetGpuComputeCapability> FromProto(
+      const GpuComputeCapabilityProto& proto);
+
+  friend bool operator==(const TargetGpuComputeCapability&,
+                         const TargetGpuComputeCapability&) = default;
+
+ private:
+  std::variant<TargetCudaComputeCapability, RocmComputeCapability,
+               OneAPIComputeCapability>
+      compute_capability_;
+};
+
 // Information about NVLink/UALink.
 struct DeviceInterconnectInfo {
   int active_links = 0;

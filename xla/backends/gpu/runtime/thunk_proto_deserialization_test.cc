@@ -81,7 +81,7 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProto(
     const ThunkProto& thunk_proto,
     absl::Span<const BufferAllocation> buffer_allocations,
     const HloModule* absl_nullable hlo_module, absl::string_view platform_name,
-    const se::GpuComputeCapability& gpu_compute_capability,
+    const se::TargetGpuComputeCapability& target_compute_capability,
     const std::optional<stream_executor::KernelLoaderSpec::SymbolResolver>&
         symbol_resolver = std::nullopt,
     const DebugOptions& runtime_debug_options = DebugOptions()) {
@@ -91,7 +91,7 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProto(
       ThunkSequence sequence,
       DeserializeThunkSequenceProto(
           thunk_sequence_proto, buffer_allocations, hlo_module, platform_name,
-          gpu_compute_capability, SingleDeviceGpuTopology(),
+          target_compute_capability, SingleDeviceGpuTopology(),
           runtime_debug_options, symbol_resolver));
   return std::move(sequence.front());
 }
@@ -128,7 +128,7 @@ TEST(ThunkProtoDeserializationTest, SequentialThunkChain) {
       std::unique_ptr<Thunk> new_thunk,
       DeserializeThunkProto(proto, /*buffer_allocations=*/{},
                             /*hlo_module=*/nullptr, kTestPlatformName,
-                            se::GpuComputeCapability()));
+                            se::TargetGpuComputeCapability()));
 
   EXPECT_THAT(new_thunk.get(),
               WhenDynamicCastTo<const SequentialThunk*>(Property(
@@ -171,7 +171,8 @@ TEST(ThunkProtoDeserializationTest, CopyThunk) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> thunk,
       DeserializeThunkProto(proto, buffer_allocations, /*hlo_module=*/nullptr,
-                            kTestPlatformName, se::GpuComputeCapability()));
+                            kTestPlatformName,
+                            se::TargetGpuComputeCapability()));
   auto* copy_thunk = dynamic_cast<CopyThunk*>(thunk.get());
   ASSERT_NE(copy_thunk, nullptr);  // Check the cast succeeded
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, copy_thunk->ToProto());
@@ -220,7 +221,8 @@ TEST(ThunkProtoDeserializationTest, DeviceToHostCopyThunk) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> thunk,
       DeserializeThunkProto(proto, buffer_allocations, /*hlo_module=*/nullptr,
-                            kTestPlatformName, se::GpuComputeCapability()));
+                            kTestPlatformName,
+                            se::TargetGpuComputeCapability()));
   auto* copy_thunk = dynamic_cast<DeviceToHostCopyThunk*>(thunk.get());
   ASSERT_NE(copy_thunk, nullptr);  // Check the cast succeeded
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, copy_thunk->ToProto());
@@ -269,7 +271,8 @@ TEST(ThunkProtoDeserializationTest, HostToDeviceCopyThunk) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> thunk,
       DeserializeThunkProto(proto, buffer_allocations, /*hlo_module=*/nullptr,
-                            kTestPlatformName, se::GpuComputeCapability()));
+                            kTestPlatformName,
+                            se::TargetGpuComputeCapability()));
   auto* copy_thunk = dynamic_cast<HostToDeviceCopyThunk*>(thunk.get());
   ASSERT_NE(copy_thunk, nullptr);  // Check the cast succeeded
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, copy_thunk->ToProto());
@@ -318,7 +321,8 @@ TEST(ThunkProtoDeserializationTest, DeviceToDeviceCopyThunk) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> thunk,
       DeserializeThunkProto(proto, buffer_allocations, /*hlo_module=*/nullptr,
-                            kTestPlatformName, se::GpuComputeCapability()));
+                            kTestPlatformName,
+                            se::TargetGpuComputeCapability()));
   auto* copy_thunk = dynamic_cast<DeviceToDeviceCopyThunk*>(thunk.get());
   ASSERT_NE(copy_thunk, nullptr);  // Check the cast succeeded
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, copy_thunk->ToProto());
@@ -405,7 +409,8 @@ TEST(ThunkProtoDeserializationTest, DynamicSliceFusionThunk) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> thunk,
       DeserializeThunkProto(proto, buffer_allocations, /*hlo_module=*/nullptr,
-                            kTestPlatformName, se::GpuComputeCapability()));
+                            kTestPlatformName,
+                            se::TargetGpuComputeCapability()));
 
   EXPECT_EQ(thunk->kind(), Kind::kDynamicSliceFusion);
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
@@ -533,7 +538,8 @@ TEST(ThunkProtoDeserializationTest, WhileThunk) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> athunk,
       DeserializeThunkProto(proto, buffer_allocations, /*hlo_module=*/nullptr,
-                            kTestPlatformName, se::GpuComputeCapability()));
+                            kTestPlatformName,
+                            se::TargetGpuComputeCapability()));
   auto* thunk = dynamic_cast<WhileThunk*>(athunk.get());
   ASSERT_NE(thunk, nullptr);
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
@@ -683,7 +689,8 @@ TEST(ThunkProtoDeserializationTest, ConditionalThunk) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> athunk,
       DeserializeThunkProto(proto, buffer_allocations, /*hlo_module=*/nullptr,
-                            kTestPlatformName, se::GpuComputeCapability()));
+                            kTestPlatformName,
+                            se::TargetGpuComputeCapability()));
   auto* thunk = dynamic_cast<ConditionalThunk*>(athunk.get());
   ASSERT_NE(thunk, nullptr);
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
@@ -715,7 +722,8 @@ TEST(ThunkProtoDeserializationTest, CudnnThunk) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> thunk,
       DeserializeThunkProto(proto, buffer_allocations, /*hlo_module=*/nullptr,
-                            kTestPlatformName, se::GpuComputeCapability()));
+                            kTestPlatformName,
+                            se::TargetGpuComputeCapability()));
 
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
   EXPECT_THAT(round_trip_proto, EqualsProto(proto));
@@ -835,7 +843,8 @@ TEST(ThunkProtoDeserializationTest, CublasLtMatmulThunk) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> thunk,
       DeserializeThunkProto(proto, allocations, /*hlo_module=*/nullptr,
-                            kTestPlatformName, se::GpuComputeCapability()));
+                            kTestPlatformName,
+                            se::TargetGpuComputeCapability()));
 
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
   EXPECT_THAT(round_trip_proto, EqualsProto(proto));
@@ -849,10 +858,11 @@ TEST(ThunkProtoDeserializationTest, CublasLtMatmulThunk) {
   enable_exact_options.set_xla_gpu_require_exact_blas_lt_algorithm(true);
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> thunk_with_enable_override,
-      DeserializeThunkProto(
-          proto_without_require_exact, allocations,
-          /*hlo_module=*/nullptr, kTestPlatformName, se::GpuComputeCapability(),
-          /*symbol_resolver=*/std::nullopt, enable_exact_options));
+      DeserializeThunkProto(proto_without_require_exact, allocations,
+                            /*hlo_module=*/nullptr, kTestPlatformName,
+                            se::TargetGpuComputeCapability(),
+                            /*symbol_resolver=*/std::nullopt,
+                            enable_exact_options));
   ASSERT_OK_AND_ASSIGN(ThunkProto enable_override_round_trip_proto,
                        thunk_with_enable_override->ToProto());
   EXPECT_THAT(enable_override_round_trip_proto, EqualsProto(proto));
@@ -862,10 +872,11 @@ TEST(ThunkProtoDeserializationTest, CublasLtMatmulThunk) {
   disable_exact_options.set_xla_gpu_require_exact_blas_lt_algorithm(false);
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> thunk_with_disable_override,
-      DeserializeThunkProto(
-          proto, allocations,
-          /*hlo_module=*/nullptr, kTestPlatformName, se::GpuComputeCapability(),
-          /*symbol_resolver=*/std::nullopt, disable_exact_options));
+      DeserializeThunkProto(proto, allocations,
+                            /*hlo_module=*/nullptr, kTestPlatformName,
+                            se::TargetGpuComputeCapability(),
+                            /*symbol_resolver=*/std::nullopt,
+                            disable_exact_options));
   ASSERT_OK_AND_ASSIGN(ThunkProto disable_override_round_trip_proto,
                        thunk_with_disable_override->ToProto());
   EXPECT_THAT(disable_override_round_trip_proto,
@@ -953,10 +964,10 @@ TEST(ThunkProtoDeserializationTest, CustomCallThunk) {
       0, ShapeUtil::MakeShape(U32, {42}), "parameter"));
   hlo_module.AddEntryComputation(builder.Build());
 
-  ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<Thunk> thunk,
-      DeserializeThunkProto(proto, buffer_allocations, &hlo_module,
-                            kTestPlatformName, se::GpuComputeCapability()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Thunk> thunk,
+                       DeserializeThunkProto(proto, buffer_allocations,
+                                             &hlo_module, kTestPlatformName,
+                                             se::TargetGpuComputeCapability()));
 
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
   EXPECT_THAT(round_trip_proto, EqualsProto(proto));
@@ -1030,7 +1041,8 @@ TEST(ThunkProtoDeserializationTest, CublasLtGroupedMatmulThunk) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> thunk,
       DeserializeThunkProto(proto, allocations, /*hlo_module=*/nullptr,
-                            kTestPlatformName, se::GpuComputeCapability()));
+                            kTestPlatformName,
+                            se::TargetGpuComputeCapability()));
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
   EXPECT_THAT(round_trip_proto, EqualsProto(proto));
 }
@@ -1043,7 +1055,7 @@ TEST(ThunkProtoDeserializationTest, EmptyThunkImplReturnsAnError) {
 
   EXPECT_THAT(DeserializeThunkProto(proto, /*buffer_allocations=*/{},
                                     /*hlo_module=*/nullptr, kTestPlatformName,
-                                    se::GpuComputeCapability()),
+                                    se::TargetGpuComputeCapability()),
               absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
@@ -1095,7 +1107,7 @@ TEST(ThunkProtoDeserializationTest, HostSendRecvThunksRoundTrip) {
       std::unique_ptr<Thunk> thunk,
       DeserializeThunkProto(proto, buffer_allocations,
                             /*hlo_module=*/nullptr, kTestPlatformName,
-                            se::GpuComputeCapability()));
+                            se::TargetGpuComputeCapability()));
 
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
 
@@ -1150,7 +1162,7 @@ TEST(ThunkProtoDeserializationTest, HostExecuteThunksRoundTrip) {
       std::unique_ptr<Thunk> thunk,
       DeserializeThunkProto(proto, /*buffer_allocations=*/{},
                             /*hlo_module=*/nullptr, kTestPlatformName,
-                            se::GpuComputeCapability()));
+                            se::TargetGpuComputeCapability()));
 
   const auto* sequential_thunk = dynamic_cast<SequentialThunk*>(thunk.get());
   ASSERT_NE(sequential_thunk, nullptr);
@@ -1206,7 +1218,7 @@ TEST(ThunkProtoDeserializationTest, HostExecuteThunksTwoPairsRoundTrip) {
       std::unique_ptr<Thunk> thunk,
       DeserializeThunkProto(proto, /*buffer_allocations=*/{},
                             /*hlo_module=*/nullptr, kTestPlatformName,
-                            se::GpuComputeCapability()));
+                            se::TargetGpuComputeCapability()));
 
   const auto* sequential_thunk = dynamic_cast<SequentialThunk*>(thunk.get());
   ASSERT_NE(sequential_thunk, nullptr);
@@ -1274,7 +1286,8 @@ TEST(ThunkProtoDeserializationTest, CustomKernelThunkRoundTrip) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> thunk,
       DeserializeThunkProto(proto, buffer_allocations, /*hlo_module=*/nullptr,
-                            kTestPlatformName, se::GpuComputeCapability()));
+                            kTestPlatformName,
+                            se::TargetGpuComputeCapability()));
 
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
   EXPECT_THAT(round_trip_proto, EqualsProto(proto));
@@ -1325,7 +1338,7 @@ TEST(ThunkProtoDeserializationTest, CustomKernelThunkSymbolResolvingWorks) {
       std::unique_ptr<Thunk> thunk,
       DeserializeThunkProto(
           proto, buffer_allocations, /*hlo_module=*/nullptr, kTestPlatformName,
-          stream_executor::GpuComputeCapability(), symbol_resolver));
+          stream_executor::TargetGpuComputeCapability(), symbol_resolver));
 
   auto custom_kernel_thunk = dynamic_cast<CustomKernelThunk*>(thunk.get());
   ASSERT_NE(custom_kernel_thunk, nullptr);
@@ -1378,7 +1391,7 @@ TEST(ThunkProtoDeserializationTest, HostToDeviceCopyThunkRoundTrip) {
       std::unique_ptr<Thunk> thunk,
       DeserializeThunkProto(proto, buffer_allocations,
                             /*hlo_module=*/nullptr, kTestPlatformName,
-                            se::GpuComputeCapability()));
+                            se::TargetGpuComputeCapability()));
 
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
 
@@ -1410,7 +1423,7 @@ TEST(ThunkProtoDeserializationTest, AsyncStartAndDoneThunk) {
       ThunkSequence sequence,
       DeserializeThunkSequenceProto(thunk_protos, /*buffer_allocations=*/{},
                                     /*hlo_module=*/nullptr, kTestPlatformName,
-                                    se::GpuComputeCapability(),
+                                    se::TargetGpuComputeCapability(),
                                     SingleDeviceGpuTopology(), DebugOptions()));
 
   ASSERT_EQ(sequence.size(), 2);
@@ -1463,7 +1476,7 @@ TEST(ThunkProtoDeserializationTest, AsyncStartThunkMemcpyStreamRoundTrip) {
                          DeserializeThunkSequenceProto(
                              thunk_protos, /*buffer_allocations=*/{},
                              /*hlo_module=*/nullptr, kTestPlatformName,
-                             se::GpuComputeCapability(),
+                             se::TargetGpuComputeCapability(),
                              SingleDeviceGpuTopology(), DebugOptions()));
 
     ASSERT_EQ(sequence.size(), 2);
@@ -1507,8 +1520,8 @@ TEST(ThunkProtoDeserializationTest,
       ThunkSequence sequence,
       DeserializeThunkSequenceProto(thunk_protos, /*buffer_allocations=*/{},
                                     /*hlo_module=*/nullptr, kTestPlatformName,
-                                    se::GpuComputeCapability(),
-                                    SingleDeviceGpuTopology()));
+                                    se::TargetGpuComputeCapability(),
+                                    SingleDeviceGpuTopology(), DebugOptions()));
 
   ASSERT_EQ(sequence.size(), 2);
   auto* deserialized_start = dynamic_cast<AsyncStartThunk*>(sequence[0].get());
@@ -1571,7 +1584,8 @@ TEST(ThunkProtoDeserializationTest, SendThunk) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> thunk,
       DeserializeThunkProto(proto, buffer_allocations, /*hlo_module=*/nullptr,
-                            kTestPlatformName, se::GpuComputeCapability()));
+                            kTestPlatformName,
+                            se::TargetGpuComputeCapability()));
   auto* send_thunk = dynamic_cast<SendThunk*>(thunk.get());
   ASSERT_NE(send_thunk, nullptr);
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, send_thunk->ToProto());
@@ -1627,7 +1641,8 @@ TEST(ThunkProtoDeserializationTest, RecvThunk) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> thunk,
       DeserializeThunkProto(proto, buffer_allocations, /*hlo_module=*/nullptr,
-                            kTestPlatformName, se::GpuComputeCapability()));
+                            kTestPlatformName,
+                            se::TargetGpuComputeCapability()));
   auto* recv_thunk = dynamic_cast<RecvThunk*>(thunk.get());
   ASSERT_NE(recv_thunk, nullptr);
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, recv_thunk->ToProto());
@@ -1737,7 +1752,8 @@ TEST(ThunkProtoDeserializationTest, CollectiveKernelThunk) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Thunk> thunk,
       DeserializeThunkProto(proto, buffer_allocations, /*hlo_module=*/nullptr,
-                            kTestPlatformName, se::GpuComputeCapability()));
+                            kTestPlatformName,
+                            se::TargetGpuComputeCapability()));
   auto* kernel_thunk = dynamic_cast<CollectiveKernelThunk*>(thunk.get());
   ASSERT_NE(kernel_thunk, nullptr);
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, kernel_thunk->ToProto());
@@ -1832,7 +1848,8 @@ TEST(ThunkProtoDeserializationTest,
     ASSERT_OK_AND_ASSIGN(
         std::unique_ptr<Thunk> thunk,
         DeserializeThunkProto(proto, buffer_allocations, /*hlo_module=*/nullptr,
-                              kTestPlatformName, se::GpuComputeCapability()));
+                              kTestPlatformName,
+                              se::TargetGpuComputeCapability()));
     ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
     EXPECT_EQ(round_trip_proto.collective_kernel_thunk()
                   .kernel_spec()

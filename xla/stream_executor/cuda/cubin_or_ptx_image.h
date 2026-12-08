@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -26,9 +27,21 @@ namespace stream_executor {
 // This is the input to various PTX compilation and linking functions. The
 // struct holds either PTX or CUBIN in `bytes`.
 struct CubinOrPTXImage {
-  bool is_ptx;
-  CudaComputeCapability cc;
+  bool is_ptx = false;
+  TargetCudaComputeCapability cc;
   std::vector<uint8_t> bytes;
+
+  CubinOrPTXImage() = default;
+  CubinOrPTXImage(bool is_ptx, TargetCudaComputeCapability cc,
+                  std::vector<uint8_t> bytes)
+      : is_ptx(is_ptx), cc(cc), bytes(std::move(bytes)) {}
+  // TODO(b/592571332): Remove this temporary migration constructor once
+  // external callers migrate to TargetCudaComputeCapability.
+  CubinOrPTXImage(bool is_ptx, const CudaComputeCapability& cc,
+                  std::vector<uint8_t> bytes)
+      : is_ptx(is_ptx),
+        cc(TargetCudaComputeCapability::FromLegacy(cc)),
+        bytes(std::move(bytes)) {}
 };
 }  // namespace stream_executor
 

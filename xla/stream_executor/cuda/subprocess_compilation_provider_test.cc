@@ -54,7 +54,7 @@ TEST(SubprocessCompilationProviderTest,
      CompileAndLinkFailsCleanlyWithoutNvlink) {
   SubprocessCompilationProvider provider("/path/to/ptxas",
                                          /*path_to_nvlink=*/"");
-  EXPECT_THAT(provider.CompileAndLink(CudaComputeCapability{9, 0}, {},
+  EXPECT_THAT(provider.CompileAndLink(TargetCudaComputeCapability{9, 0}, {},
                                       CompilationOptions{}),
               StatusIs(absl::StatusCode::kFailedPrecondition,
                        HasSubstr("no nvlink binary was found")));

@@ -28,6 +28,8 @@ limitations under the License.
 
 namespace stream_executor {
 
+struct TargetCudaComputeCapability;
+
 // This type represents either
 // - a compute capability of a NVIDIA GPU.
 // - a compilation target compute capability.
@@ -48,6 +50,9 @@ namespace stream_executor {
 //   Kernels compiled with this extension can only be run on GPUs with the same
 //   major version and a later or same minor version. For example, a sm_100f
 //   kernel can run on a sm_100 or sm_103 GPUs, but not on a sm_120 GPU.
+//
+// TODO(b/592571332): Migrate compilation targets to TargetCudaComputeCapability
+// and turn this type into the device-only DeviceCudaComputeCapability.
 struct CudaComputeCapability {
   int major = 0;
   int minor = 0;
@@ -145,12 +150,13 @@ struct CudaComputeCapability {
   }
 
   // Returns true if the compute capability is at least
-  // `other_major.other_minor`. It is equivalent to
-  // this->SupportsAllFeaturesOf(CudaComputeCapability{other_major,
-  // other_minor}).
-  bool IsAtLeast(int other_major, int other_minor = 0) const {
-    return SupportsAllFeaturesOf(
-        CudaComputeCapability{other_major, other_minor});
+  // `other_major.other_minor`.
+  constexpr bool IsAtLeast(int other_major, int other_minor = 0) const {
+    return std::tie(major, minor) >= std::tie(other_major, other_minor);
+  }
+
+  constexpr bool IsAtLeast(const CudaComputeCapability& other) const {
+    return IsAtLeast(other.major, other.minor);
   }
 
   bool IsAtLeastPascal() const {
@@ -243,6 +249,14 @@ struct CudaComputeCapability {
                       cc.feature_extension);
   }
 
+  // Returns true if PTX compiled for `target` can run on a GPU with this
+  // compute capability.
+  constexpr bool CanRunPtx(const TargetCudaComputeCapability& target) const;
+
+  // Returns true if SASS compiled for `target` can run on a GPU with this
+  // compute capability.
+  constexpr bool CanRunSass(const TargetCudaComputeCapability& target) const;
+
   // Represents the compile mode as it can be passed to tools like NVCC,
   // ptxas, or nvprune.
   enum class CompileMode : uint8_t {
@@ -259,6 +273,203 @@ struct CudaComputeCapability {
   std::string GetPtxAsTargetName(
       CompileMode compile_mode = CompileMode::kSass) const;
 };
+
+// Temporary alias while compilation target callers migrate to
+// TargetCudaComputeCapability (b/592571332). Once targets migrate,
+// CudaComputeCapability will drop feature_extension and be renamed to
+// DeviceCudaComputeCapability (with a reverse `using CudaComputeCapability`
+// alias during device caller cleanup).
+using DeviceCudaComputeCapability = CudaComputeCapability;
+
+// Represents a CUDA compilation target compute capability (for example sm_90,
+// sm_90a, or sm_100f), consisting of a (major, minor) version pair and a
+// FeatureExtension restricting which physical GPUs can execute the artifact.
+struct TargetCudaComputeCapability {
+  using FeatureExtension = CudaComputeCapability::FeatureExtension;
+  using CompileMode = CudaComputeCapability::CompileMode;
+
+  int major = 0;
+  int minor = 0;
+  FeatureExtension feature_extension = FeatureExtension::kNone;
+
+  constexpr TargetCudaComputeCapability() = default;
+  constexpr TargetCudaComputeCapability(
+      int major, int minor,
+      FeatureExtension feature_extension = FeatureExtension::kNone)
+      : major{major}, minor{minor}, feature_extension{feature_extension} {}
+
+  // Explicit so Device -> Target conversions always name the extension policy.
+  constexpr explicit TargetCudaComputeCapability(
+      const DeviceCudaComputeCapability& device,
+      FeatureExtension feature_extension = FeatureExtension::kNone)
+      : major{device.major},
+        minor{device.minor},
+        feature_extension{feature_extension} {}
+
+  // Temporary migration bridge preserving legacy feature_extension
+  // (b/592571332).
+  static constexpr TargetCudaComputeCapability FromLegacy(
+      const CudaComputeCapability& cc) {
+    return TargetCudaComputeCapability(cc.major, cc.minor,
+                                       cc.feature_extension);
+  }
+
+  // Temporary migration bridge to legacy CudaComputeCapability (b/592571332).
+  constexpr CudaComputeCapability ToLegacy() const {
+    return CudaComputeCapability(major, minor, feature_extension);
+  }
+
+  // Default compilation target for a live device: Hopper (9), Blackwell (10),
+  // and Thor (11, which supports tcgen05) use accelerated features ('a');
+  // pre-Hopper architectures and SM 12.0+ default to kNone.
+  static constexpr TargetCudaComputeCapability DefaultForDevice(
+      const DeviceCudaComputeCapability& device) {
+    bool has_default_accelerated_features =
+        device.major == DeviceCudaComputeCapability::kHopper ||
+        device.major == DeviceCudaComputeCapability::kBlackwell ||
+        device.major == DeviceCudaComputeCapability::kBlackwell_11;
+    return TargetCudaComputeCapability(
+        device, has_default_accelerated_features
+                    ? FeatureExtension::kAcceleratedFeatures
+                    : FeatureExtension::kNone);
+  }
+
+  static constexpr TargetCudaComputeCapability Ampere() {
+    return TargetCudaComputeCapability(DeviceCudaComputeCapability::kAmpere, 0);
+  }
+
+  static constexpr TargetCudaComputeCapability Hopper() {
+    return TargetCudaComputeCapability(DeviceCudaComputeCapability::kHopper, 0);
+  }
+
+  static constexpr TargetCudaComputeCapability H100Accelerated() {
+    return TargetCudaComputeCapability(DeviceCudaComputeCapability::kHopper, 0,
+                                       FeatureExtension::kAcceleratedFeatures);
+  }
+
+  static constexpr TargetCudaComputeCapability Blackwell() {
+    return TargetCudaComputeCapability(DeviceCudaComputeCapability::kBlackwell,
+                                       0);
+  }
+
+  static constexpr TargetCudaComputeCapability B200Accelerated() {
+    return TargetCudaComputeCapability(DeviceCudaComputeCapability::kBlackwell,
+                                       0,
+                                       FeatureExtension::kAcceleratedFeatures);
+  }
+
+  static constexpr TargetCudaComputeCapability BlackwellFamily() {
+    return TargetCudaComputeCapability(
+        DeviceCudaComputeCapability::kBlackwell, 0,
+        FeatureExtension::kFamilyCompatibleFeatures);
+  }
+
+  static constexpr TargetCudaComputeCapability Rubin() {
+    return TargetCudaComputeCapability(DeviceCudaComputeCapability::kBlackwell,
+                                       7);
+  }
+
+  // Validates FeatureExtension enum and preserves legacy UNSPECIFIED -> 'a'
+  // defaulting for Hopper (9) and Blackwell (10) for AOT backward
+  // compatibility.
+  static absl::StatusOr<TargetCudaComputeCapability> FromProto(
+      const CudaComputeCapabilityProto& proto);
+
+  // Parses the target architecture name in the format
+  // "major.minor[a|f]", for example "8.6", "9.0a", or "10.0f".
+  static absl::StatusOr<TargetCudaComputeCapability> FromString(
+      absl::string_view cuda_arch_name);
+
+  // Returns the underlying (major, minor) pair as a
+  // DeviceCudaComputeCapability.
+  constexpr DeviceCudaComputeCapability device_capability() const {
+    return DeviceCudaComputeCapability{major, minor};
+  }
+
+  // Returns a copy of this target without any feature extension set.
+  constexpr TargetCudaComputeCapability WithoutFeatureExtension() const {
+    return TargetCudaComputeCapability{major, minor, FeatureExtension::kNone};
+  }
+
+  // Returns true if PTX compiled for `this` can run on `device`.
+  // PTX without feature extensions is forward-compatible across major versions.
+  constexpr bool CanRunPtxOn(const DeviceCudaComputeCapability& device) const {
+    switch (feature_extension) {
+      case FeatureExtension::kNone:
+        return device.IsAtLeast(major, minor);
+      case FeatureExtension::kAcceleratedFeatures:
+        // Compare (major, minor) explicitly rather than using operator== so
+        // Phases 1-2 (while DeviceCudaComputeCapability aliases legacy
+        // CudaComputeCapability carrying feature_extension) stay accurate.
+        return device.major == major && device.minor == minor;
+      case FeatureExtension::kFamilyCompatibleFeatures:
+        return device.major == major && device.minor >= minor;
+    }
+    return false;
+  }
+
+  // Returns true if native SASS compiled for `this` can run on `device`.
+  // SASS is only compatible within the same major version.
+  constexpr bool CanRunSassOn(const DeviceCudaComputeCapability& device) const {
+    if (device.major != major) {
+      return false;
+    }
+    switch (feature_extension) {
+      case FeatureExtension::kNone:
+      case FeatureExtension::kFamilyCompatibleFeatures:
+        return device.minor >= minor;
+      case FeatureExtension::kAcceleratedFeatures:
+        return device.minor == minor;
+    }
+    return false;
+  }
+
+  // Returns true if every device that can execute a SASS CUBIN compiled for
+  // `target` can also execute a SASS CUBIN compiled for `this`. Used when
+  // selecting an embedded CUBIN for an AOT compilation target (for example,
+  // an sm_100f target must not select an sm_100a-only CUBIN).
+  constexpr bool IsSassCompatibleWithTarget(
+      const TargetCudaComputeCapability& target) const {
+    if (major != target.major) {
+      return false;
+    }
+    if (target.feature_extension == FeatureExtension::kAcceleratedFeatures) {
+      return CanRunSassOn(target.device_capability());
+    }
+    return feature_extension != FeatureExtension::kAcceleratedFeatures &&
+           minor <= target.minor;
+  }
+
+  // Returns a string representation such as "8.6", "9.0a", or "10.0f".
+  std::string ToString() const;
+
+  // Returns the target identifier passed to ptxas's `--gpu-name` / `-arch`
+  // option (for example "sm_90a", "compute_100f", or "lto_80").
+  std::string GetPtxAsTargetName(
+      CompileMode compile_mode = CompileMode::kSass) const;
+
+  CudaComputeCapabilityProto ToProto() const;
+
+  friend constexpr bool operator==(const TargetCudaComputeCapability&,
+                                   const TargetCudaComputeCapability&) =
+      default;
+
+  template <typename H>
+  friend H AbslHashValue(H state, const TargetCudaComputeCapability& cc) {
+    return H::combine(std::move(state), cc.major, cc.minor,
+                      cc.feature_extension);
+  }
+};
+
+constexpr bool CudaComputeCapability::CanRunPtx(
+    const TargetCudaComputeCapability& target) const {
+  return target.CanRunPtxOn(*this);
+}
+
+constexpr bool CudaComputeCapability::CanRunSass(
+    const TargetCudaComputeCapability& target) const {
+  return target.CanRunSassOn(*this);
+}
 
 }  // namespace stream_executor
 
