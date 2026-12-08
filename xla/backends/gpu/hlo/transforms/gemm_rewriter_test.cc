@@ -3474,7 +3474,7 @@ TEST_F(ParameterizedGemmRewriteTest, GemmTypeCombinationCheck) {
             // {"f32", "c128", false},
             // {"f64", "c64", false},
             // {"f64", "c128", false},
-        };
+    };
     type_combinations.insert(type_combinations.end(),
                              more_type_combinations.begin(),
                              more_type_combinations.end());

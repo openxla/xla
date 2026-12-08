@@ -722,22 +722,18 @@ TEST_P(CubSortDevicelessArchTest, EmitsValidOnesweepThunks) {
   TestCubSortCallSpec call_spec{
       .descending = false,
       .batch_size = 1,
-      .keys =
-          TestBufferPair{
-              .in = {BufferAllocation::Slice(&allocations[0], 0, kNumItems * 4),
-                     key_shape},
-              .out = {BufferAllocation::Slice(&allocations[1], 0,
-                                              kNumItems * 4),
-                      key_shape},
-          },
-      .values =
-          TestBufferPair{
-              .in = {BufferAllocation::Slice(&allocations[3], 0, kNumItems * 4),
-                     val_shape},
-              .out = {BufferAllocation::Slice(&allocations[4], 0,
-                                              kNumItems * 4),
-                      val_shape},
-          },
+      .keys = TestBufferPair{
+          .in = {BufferAllocation::Slice(&allocations[0], 0, kNumItems * 4),
+                 key_shape},
+          .out = {BufferAllocation::Slice(&allocations[1], 0, kNumItems * 4),
+                  key_shape},
+      },
+      .values = TestBufferPair{
+          .in = {BufferAllocation::Slice(&allocations[3], 0, kNumItems * 4),
+                 val_shape},
+          .out = {BufferAllocation::Slice(&allocations[4], 0, kNumItems * 4),
+                  val_shape},
+      },
       .scratch = {BufferAllocation::Slice(&allocations[2], 0, scratch_bytes),
                   ShapeUtil::MakeShape(U8, {scratch_bytes})},
   };
@@ -813,14 +809,12 @@ TEST(CubSortThunkEmitterDevicelessTest,
     TestCubSortCallSpec call_spec{
         .descending = false,
         .batch_size = 1,
-        .keys =
-            TestBufferPair{
-                .in = {BufferAllocation::Slice(&allocations[0], 0, kLargeN * 4),
-                       shape},
-                .out = {BufferAllocation::Slice(&allocations[1], 0,
-                                                kLargeN * 4),
-                        shape},
-            },
+        .keys = TestBufferPair{
+            .in = {BufferAllocation::Slice(&allocations[0], 0, kLargeN * 4),
+                   shape},
+            .out = {BufferAllocation::Slice(&allocations[1], 0, kLargeN * 4),
+                    shape},
+        },
         .scratch = {BufferAllocation::Slice(&allocations[2], 0, scratch_bytes),
                     ShapeUtil::MakeShape(U8, {scratch_bytes})},
     };
@@ -885,24 +879,22 @@ TEST(CubSortThunkEmitterDevicelessTest, EmitsValidMultiPortionOnesweepThunks) {
   TestCubSortCallSpec call_spec{
       .descending = true,
       .batch_size = 1,
-      .keys =
-          TestBufferPair{
-              .in = {BufferAllocation::Slice(&allocations[0], 0,
-                                             kNumItems * sizeof(float)),
-                     key_shape},
-              .out = {BufferAllocation::Slice(&allocations[1], 0,
-                                              kNumItems * sizeof(float)),
-                      key_shape},
-          },
-      .values =
-          TestBufferPair{
-              .in = {BufferAllocation::Slice(&allocations[3], 0,
-                                             kNumItems * sizeof(uint64_t)),
-                     val_shape},
-              .out = {BufferAllocation::Slice(&allocations[4], 0,
-                                              kNumItems * sizeof(uint64_t)),
-                      val_shape},
-          },
+      .keys = TestBufferPair{
+          .in = {BufferAllocation::Slice(&allocations[0], 0,
+                                         kNumItems * sizeof(float)),
+                 key_shape},
+          .out = {BufferAllocation::Slice(&allocations[1], 0,
+                                          kNumItems * sizeof(float)),
+                  key_shape},
+      },
+      .values = TestBufferPair{
+          .in = {BufferAllocation::Slice(&allocations[3], 0,
+                                         kNumItems * sizeof(uint64_t)),
+                 val_shape},
+          .out = {BufferAllocation::Slice(&allocations[4], 0,
+                                          kNumItems * sizeof(uint64_t)),
+                  val_shape},
+      },
       .scratch = {BufferAllocation::Slice(&allocations[2], 0, scratch_bytes),
                   ShapeUtil::MakeShape(U8, {scratch_bytes})},
   };
@@ -978,13 +970,12 @@ TEST_F(CubSortThunkEmitterTest, OnesweepMultiPortionExecuteAndCapture) {
   TestCubSortCallSpec call_spec{
       .descending = false,
       .batch_size = 1,
-      .keys =
-          TestBufferPair{
-              .in = {BufferAllocation::Slice(&allocations[0], 0, num_items),
-                     key_shape},
-              .out = {BufferAllocation::Slice(&allocations[1], 0, num_items),
-                      key_shape},
-          },
+      .keys = TestBufferPair{
+          .in = {BufferAllocation::Slice(&allocations[0], 0, num_items),
+                 key_shape},
+          .out = {BufferAllocation::Slice(&allocations[1], 0, num_items),
+                  key_shape},
+      },
       .scratch = {BufferAllocation::Slice(&allocations[2], 0, scratch_bytes),
                   ShapeUtil::MakeShape(U8, {scratch_bytes})},
   };
@@ -1251,13 +1242,10 @@ TEST(CubSortThunkEmitterDevicelessTest, InvalidParamsReturnErrors) {
     return TestCubSortCallSpec{
         .descending = false,
         .batch_size = 1,
-        .keys =
-            TestBufferPair{
-                .in = {BufferAllocation::Slice(&allocs[0], 0, kN * 4),
-                       f32_shape},
-                .out = {BufferAllocation::Slice(&allocs[1], 0, kN * 4),
-                        f32_shape},
-            },
+        .keys = TestBufferPair{
+            .in = {BufferAllocation::Slice(&allocs[0], 0, kN * 4), f32_shape},
+            .out = {BufferAllocation::Slice(&allocs[1], 0, kN * 4), f32_shape},
+        },
         .scratch = {BufferAllocation::Slice(&allocs[2], 0, keys_scratch_bytes),
                     ShapeUtil::MakeShape(U8, {keys_scratch_bytes})},
     };

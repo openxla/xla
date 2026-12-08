@@ -233,9 +233,7 @@ struct Plan {
   static Plan MakeConvertEf57(int64_t doubles);
 };
 
-Plan Plan::MakeNoop() {
-  return Plan{Noop{}};
-}
+Plan Plan::MakeNoop() { return Plan{Noop{}}; }
 
 Plan Plan::MakeSeq(std::vector<Plan> parts) {
   std::vector<Plan> non_empty;
