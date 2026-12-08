@@ -82,20 +82,20 @@ CompositeCompilationProvider::Create(
 }
 
 absl::StatusOr<Assembly> CompositeCompilationProvider::Compile(
-    const CudaComputeCapability& cc, absl::string_view ptx,
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
     const CompilationOptions& options) const {
   return providers_.front()->Compile(cc, ptx, options);
 }
 
 absl::StatusOr<Assembly> CompositeCompilationProvider::Compile(
-    const CudaComputeCapability& cc, absl::string_view ptx,
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
     absl::string_view fingerprint, const CompilationOptions& options) const {
   return providers_.front()->Compile(cc, ptx, fingerprint, options);
 }
 
 absl::StatusOr<RelocatableModule>
 CompositeCompilationProvider::CompileToRelocatableModule(
-    const CudaComputeCapability& cc, absl::string_view ptx,
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
     const CompilationOptions& options) const {
   if (!relocatable_compilation_provider_) {
     return absl::UnavailableError(
@@ -106,7 +106,7 @@ CompositeCompilationProvider::CompileToRelocatableModule(
 }
 
 absl::StatusOr<Assembly> CompositeCompilationProvider::CompileAndLink(
-    const CudaComputeCapability& cc,
+    const TargetCudaComputeCapability& cc,
     absl::Span<const RelocatableModuleOrPtx> inputs,
     const CompilationOptions& options) const {
   if (!compile_and_link_compilation_provider_) {

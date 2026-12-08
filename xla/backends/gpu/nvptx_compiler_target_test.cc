@@ -50,7 +50,7 @@ using ::testing::Return;
 
 struct PtxTarget {
   int ptx_isa_version;
-  se::CudaComputeCapability compute_capability;
+  se::TargetCudaComputeCapability compute_capability;
 };
 
 enum class Relocatable { kDisabled, kEnabled };
@@ -85,11 +85,11 @@ class NVPTXCompilerTargetTest
 };
 
 TEST_P(NVPTXCompilerTargetTest, CompilationAndLinkingUseSameTarget) {
-  se::CudaComputeCapability expected_cc =
+  se::TargetCudaComputeCapability expected_cc =
       std::get<PtxTarget>(GetParam()).compute_capability;
   auto expected_ptx = HasSubstr(absl::StrCat(
       ".target ", expected_cc.GetPtxAsTargetName(
-                      se::CudaComputeCapability::CompileMode::kSass)));
+                      se::TargetCudaComputeCapability::CompileMode::kSass)));
 
   // Linking must also work before the LLVM backend has compiled any PTX.
   EXPECT_CALL(*provider_, CompileAndLink(expected_cc, _, _))
@@ -117,7 +117,7 @@ TEST_P(NVPTXCompilerTargetTest, CompilationAndLinkingUseSameTarget) {
       relocatable == Relocatable::kEnabled, nullptr, std::nullopt));
 }
 
-using FeatureExtension = se::CudaComputeCapability::FeatureExtension;
+using FeatureExtension = se::TargetCudaComputeCapability::FeatureExtension;
 
 INSTANTIATE_TEST_SUITE_P(
     ProviderPtxVersion, NVPTXCompilerTargetTest,

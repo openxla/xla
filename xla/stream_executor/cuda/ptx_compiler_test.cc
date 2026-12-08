@@ -181,7 +181,7 @@ constexpr const char kSimplePtx[] = R"(
 
 // Returns a minimal PTX kernel using a tcgen05.st instruction, targeting the
 // given compute capability and PTX ISA version.
-std::string MakeTcgen05Ptx(stream_executor::CudaComputeCapability cc,
+std::string MakeTcgen05Ptx(stream_executor::TargetCudaComputeCapability cc,
                            int ptx_isa_version) {
   return absl::StrFormat(R"(
 .version %d.%d
@@ -204,12 +204,13 @@ std::string MakeTcgen05Ptx(stream_executor::CudaComputeCapability cc,
                          cc.GetPtxAsTargetName());
 }
 
-constexpr stream_executor::CudaComputeCapability kDefaultComputeCapability{8,
-                                                                           0};
+constexpr stream_executor::TargetCudaComputeCapability
+    kDefaultComputeCapability{8, 0};
 
 absl::StatusOr<std::vector<uint8_t>> CompileHelper(
-    stream_executor::CudaComputeCapability cc, const char* const ptx_input,
-    bool disable_gpuasm_optimizations = false, bool cancel_if_reg_spill = false,
+    stream_executor::TargetCudaComputeCapability cc,
+    const char* const ptx_input, bool disable_gpuasm_optimizations = false,
+    bool cancel_if_reg_spill = false,
     std::vector<std::string> extra_flags = {}) {
   stream_executor::GpuAsmOpts options(disable_gpuasm_optimizations,
                                       /*preferred_cuda_dir=*/"", extra_flags);
@@ -235,7 +236,8 @@ class PtxCompilerTest : public ::testing::Test {
 
 TEST_F(PtxCompilerTest, IdentifiesUnsupportedArchitecture) {
   EXPECT_THAT(
-      CompileHelper(stream_executor::CudaComputeCapability{100, 0}, kSimplePtx),
+      CompileHelper(stream_executor::TargetCudaComputeCapability{100, 0},
+                    kSimplePtx),
       absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
 }
 
@@ -324,10 +326,10 @@ TEST_P(PtxCompilerTcgen05Test, CompilesTcgen05OnlyForSupportedArchitectures) {
                  << " (need >= " << min_ptx << ")";
   }
 
-  using CC = stream_executor::CudaComputeCapability;
+  using CC = stream_executor::TargetCudaComputeCapability;
   CC cc(major, minor, CC::FeatureExtension::kAcceleratedFeatures);
   auto result = CompileHelper(cc, MakeTcgen05Ptx(cc, ptx_isa_version).c_str());
-  if (cc.HasTcgen05()) {
+  if (cc.device_capability().HasTcgen05()) {
     EXPECT_THAT(result, absl_testing::IsOk())
         << "Expected tcgen05 PTX to compile for " << name << " ("
         << cc.ToString() << ")";

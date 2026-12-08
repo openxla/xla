@@ -25,7 +25,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/stream_executor/cuda/compilation_options.h"
 #include "xla/stream_executor/cuda/compilation_provider.h"
-#include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 
 namespace stream_executor::cuda {
 
@@ -57,16 +57,16 @@ class DeferRelocatableCompilationCompilationProvider
   }
 
   absl::StatusOr<RelocatableModule> CompileToRelocatableModule(
-      const CudaComputeCapability& cc, absl::string_view ptx,
+      const TargetCudaComputeCapability& cc, absl::string_view ptx,
       const CompilationOptions& options) const override;
 
   absl::StatusOr<Assembly> CompileAndLink(
-      const CudaComputeCapability& cc,
+      const TargetCudaComputeCapability& cc,
       absl::Span<const RelocatableModuleOrPtx> inputs,
       const CompilationOptions& options) const override;
 
   absl::StatusOr<Assembly> Compile(
-      const CudaComputeCapability& cc, absl::string_view ptx,
+      const TargetCudaComputeCapability& cc, absl::string_view ptx,
       const CompilationOptions& options) const override;
 
   absl::StatusOr<int> GetLatestPtxIsaVersion() const override;

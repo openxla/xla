@@ -132,7 +132,7 @@ absl::StatusOr<internal::CubSortTypeKernelRefs> GetTypeKernelRefs(
 
 absl::StatusOr<stream_executor::KernelLoaderSpec> LoadCubinSpec(
     internal::KernelHostRef ref,
-    const stream_executor::CudaComputeCapability& compute_capability) {
+    const stream_executor::DeviceCudaComputeCapability& compute_capability) {
   ABSL_ASSIGN_OR_RETURN(
       stream_executor::cuda::CudaRuntimeKernel fatbin_kernel,
       stream_executor::cuda::FindCudaRuntimeKernel(ref.host_fun));
@@ -159,7 +159,7 @@ absl::StatusOr<stream_executor::KernelLoaderSpec> LoadCubinSpec(
 absl::StatusOr<std::optional<stream_executor::cuda::CudaKernelFuncAttributes>>
 LoadFuncAttributes(
     internal::KernelHostRef ref,
-    const stream_executor::CudaComputeCapability& compute_capability) {
+    const stream_executor::DeviceCudaComputeCapability& compute_capability) {
   absl::StatusOr<stream_executor::cuda::CudaKernelFuncAttributes> attrs =
       stream_executor::cuda::FindCudaRuntimeKernelFuncAttributes(
           ref.host_fun, compute_capability);
@@ -167,15 +167,14 @@ LoadFuncAttributes(
     ABSL_RETURN_IF_ERROR(attrs.status());
     return *attrs;
   }
-  // Fall back to the minor-0 accelerated CUBIN of the same major architecture
-  // (e.g. sm_100a for sm_103a / sm_107) for occupancy attributes.
-  const stream_executor::CudaComputeCapability base_accel(
-      compute_capability.major, 0,
-      stream_executor::CudaComputeCapability::FeatureExtension::
-          kAcceleratedFeatures);
-  if (compute_capability != base_accel) {
+  // Fall back to the minor-0 CUBIN of the same major architecture (for example,
+  // sm_100a for sm_103 / sm_107) for occupancy attributes; FindCubinForArch
+  // prefers sm_X0a over sm_X0f / sm_X0 on device (major, 0).
+  if (compute_capability.minor != 0) {
+    const stream_executor::DeviceCudaComputeCapability base_device(
+        compute_capability.major, 0);
     attrs = stream_executor::cuda::FindCudaRuntimeKernelFuncAttributes(
-        ref.host_fun, base_accel);
+        ref.host_fun, base_device);
     if (!absl::IsNotFound(attrs.status())) {
       ABSL_RETURN_IF_ERROR(attrs.status());
       return *attrs;
@@ -198,13 +197,13 @@ namespace internal {
 // the host planner's block geometry and cause launch failures or corruption.
 absl::Status ValidateFatbinPtxPolicyTier(
     absl::Span<const uint8_t> fatbin,
-    const stream_executor::CudaComputeCapability& compute_capability) {
+    const stream_executor::DeviceCudaComputeCapability& compute_capability) {
   if (compute_capability.major < 5) {
     return absl::FailedPreconditionError(
         absl::StrCat("CUDA CUB sort requires SM >= 5.0, got ",
                      compute_capability.ToString()));
   }
-  absl::StatusOr<std::vector<stream_executor::CudaComputeCapability>>
+  absl::StatusOr<std::vector<stream_executor::TargetCudaComputeCapability>>
       ptx_archs = stream_executor::cuda::ParseFatbinPtxArchs(fatbin);
   if (!ptx_archs.ok()) {
     return absl::FailedPreconditionError(
@@ -213,13 +212,14 @@ absl::Status ValidateFatbinPtxPolicyTier(
                      ptx_archs.status().message()));
   }
 
-  std::optional<stream_executor::CudaComputeCapability> best_ptx_cc;
+  std::optional<stream_executor::TargetCudaComputeCapability> best_ptx_cc;
   std::vector<std::string> found_ptx_archs;
   found_ptx_archs.reserve(ptx_archs->size());
-  for (const stream_executor::CudaComputeCapability& ptx_cc : *ptx_archs) {
+  for (const stream_executor::TargetCudaComputeCapability& ptx_cc :
+       *ptx_archs) {
     found_ptx_archs.push_back(ptx_cc.GetPtxAsTargetName(
-        stream_executor::CudaComputeCapability::CompileMode::kPtx));
-    if (compute_capability.SupportsAllFeaturesOf(ptx_cc) &&
+        stream_executor::TargetCudaComputeCapability::CompileMode::kPtx));
+    if (ptx_cc.CanRunPtxOn(compute_capability) &&
         (!best_ptx_cc.has_value() ||
          std::tie(ptx_cc.major, ptx_cc.minor) >
              std::tie(best_ptx_cc->major, best_ptx_cc->minor))) {
@@ -244,7 +244,7 @@ absl::Status ValidateFatbinPtxPolicyTier(
         "Embedded CUB sort fatbinary has no CUBIN for ",
         compute_capability.ToString(), " and its highest JIT-compatible PTX (",
         best_ptx_cc->GetPtxAsTargetName(
-            stream_executor::CudaComputeCapability::CompileMode::kPtx),
+            stream_executor::TargetCudaComputeCapability::CompileMode::kPtx),
         ", policy tier SM", ptx_tier, ") does not match host policy tier SM",
         target_tier));
   }
@@ -257,7 +257,7 @@ absl::StatusOr<stream_executor::KernelLoaderSpec>
 GetCubSortSingleTileKernelSpec(
     PrimitiveType key_type, std::optional<PrimitiveType> value_type,
     bool descending,
-    const stream_executor::CudaComputeCapability& compute_capability) {
+    const stream_executor::DeviceCudaComputeCapability& compute_capability) {
   const internal::SortDirection direction =
       descending ? internal::SortDirection::kDescending
                  : internal::SortDirection::kAscending;
@@ -269,7 +269,7 @@ GetCubSortSingleTileKernelSpec(
 absl::StatusOr<CubSortOnesweepKernelSpecs> GetCubSortOnesweepKernelSpecs(
     PrimitiveType key_type, std::optional<PrimitiveType> value_type,
     bool descending,
-    const stream_executor::CudaComputeCapability& compute_capability) {
+    const stream_executor::DeviceCudaComputeCapability& compute_capability) {
   const internal::SortDirection direction =
       descending ? internal::SortDirection::kDescending
                  : internal::SortDirection::kAscending;
@@ -312,7 +312,7 @@ absl::StatusOr<CubSortOnesweepKernelSpecs> GetCubSortOnesweepKernelSpecs(
 absl::StatusOr<CubSortSegmentedKernelSpecs> GetCubSortSegmentedKernelSpecs(
     PrimitiveType key_type, std::optional<PrimitiveType> value_type,
     bool descending,
-    const stream_executor::CudaComputeCapability& compute_capability) {
+    const stream_executor::DeviceCudaComputeCapability& compute_capability) {
   const internal::SortDirection direction =
       descending ? internal::SortDirection::kDescending
                  : internal::SortDirection::kAscending;

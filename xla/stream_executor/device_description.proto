@@ -120,6 +120,11 @@ message GpuTargetConfigProto {
   reserved 5;  // was dnn_version_info
   RuntimeVersionProto runtime_version = 8;
 
+  // Target compute capability to compile kernels for (includes CUDA feature
+  // extensions such as sm_90a or sm_100f). When unset in legacy protos,
+  // GpuTargetConfig::FromProto falls back to gpu_device_info.
+  GpuComputeCapabilityProto target_compute_capability = 9;
+
   // TODO(b/248362914): Autotuning results should be separate from
   // GpuTargetConfig because autotuning can be updated regularly separate from
   // the target.

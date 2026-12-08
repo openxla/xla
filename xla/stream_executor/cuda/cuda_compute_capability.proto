@@ -31,5 +31,10 @@ message CudaComputeCapabilityProto {
     FAMILY_COMPATIBLE_FEATURES = 3;
   }
 
+  // Compilation target feature extension (for example, 'a' or 'f'). Meaningful
+  // when serialized as a TargetCudaComputeCapability (such as
+  // GpuTargetConfigProto.target_compute_capability or
+  // GpuExecutableProto.gpu_compute_capability); ignored when deserializing
+  // physical device identity (DeviceCudaComputeCapability).
   FeatureExtension feature_extension = 3;
 }

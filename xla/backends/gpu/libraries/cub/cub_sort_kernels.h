@@ -75,7 +75,7 @@ absl::StatusOr<stream_executor::KernelLoaderSpec>
 GetCubSortSingleTileKernelSpec(
     PrimitiveType key_type, std::optional<PrimitiveType> value_type,
     bool descending,
-    const stream_executor::CudaComputeCapability& compute_capability);
+    const stream_executor::DeviceCudaComputeCapability& compute_capability);
 
 // Returns the embedded KernelLoaderSpecs (plus optional statically parsed
 // histogram function attributes for occupancy calculation) for a multi-tile
@@ -123,7 +123,7 @@ GetCubSortSingleTileKernelSpec(
 absl::StatusOr<CubSortOnesweepKernelSpecs> GetCubSortOnesweepKernelSpecs(
     PrimitiveType key_type, std::optional<PrimitiveType> value_type,
     bool descending,
-    const stream_executor::CudaComputeCapability& compute_capability);
+    const stream_executor::DeviceCudaComputeCapability& compute_capability);
 
 // Returns the embedded KernelLoaderSpecs (`primary` and `alt` radix bit-width
 // policies) for a multi-pass uniform-segment batched radix sort.
@@ -156,7 +156,7 @@ absl::StatusOr<CubSortOnesweepKernelSpecs> GetCubSortOnesweepKernelSpecs(
 absl::StatusOr<CubSortSegmentedKernelSpecs> GetCubSortSegmentedKernelSpecs(
     PrimitiveType key_type, std::optional<PrimitiveType> value_type,
     bool descending,
-    const stream_executor::CudaComputeCapability& compute_capability);
+    const stream_executor::DeviceCudaComputeCapability& compute_capability);
 
 namespace internal {
 
@@ -166,7 +166,7 @@ namespace internal {
 // Exposed for unit tests.
 absl::Status ValidateFatbinPtxPolicyTier(
     absl::Span<const uint8_t> fatbin,
-    const stream_executor::CudaComputeCapability& compute_capability);
+    const stream_executor::DeviceCudaComputeCapability& compute_capability);
 
 }  // namespace internal
 

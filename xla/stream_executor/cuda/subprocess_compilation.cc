@@ -256,8 +256,8 @@ static void AppendArgsFromOptions(GpuAsmOpts options,
 }
 
 absl::StatusOr<cuda::Assembly> CompileGpuAsmUsingPtxAs(
-    const CudaComputeCapability& cc, absl::string_view ptx, GpuAsmOpts options,
-    bool cancel_if_reg_spill, bool dump_compilation_log) {
+    const TargetCudaComputeCapability& cc, absl::string_view ptx,
+    GpuAsmOpts options, bool cancel_if_reg_spill, bool dump_compilation_log) {
   ABSL_ASSIGN_OR_RETURN(std::string ptxas_path,
                         FindPtxAsExecutable(options.preferred_cuda_dir));
   return CompileGpuAsmUsingPtxAs(ptxas_path, cc, ptx, options,
@@ -265,7 +265,7 @@ absl::StatusOr<cuda::Assembly> CompileGpuAsmUsingPtxAs(
 }
 
 absl::StatusOr<cuda::Assembly> CompileGpuAsmUsingPtxAs(
-    absl::string_view ptxas_path, const CudaComputeCapability& cc,
+    absl::string_view ptxas_path, const TargetCudaComputeCapability& cc,
     absl::string_view ptx, GpuAsmOpts options, bool cancel_if_reg_spill,
     bool dump_compilation_log) {
   ABSL_ASSIGN_OR_RETURN(auto version, GetToolVersion(ptxas_path));
@@ -302,8 +302,9 @@ absl::StatusOr<cuda::Assembly> CompileGpuAsmUsingPtxAs(
       ptx_path,
       "-o",
       cubin_path,
-      absl::StrCat("-arch=", cc.GetPtxAsTargetName(
-                                 CudaComputeCapability::CompileMode::kSass)),
+      absl::StrCat("-arch=",
+                   cc.GetPtxAsTargetName(
+                       TargetCudaComputeCapability::CompileMode::kSass)),
       "--warn-on-spills"};
   if (VLOG_IS_ON(2) || dump_compilation_log) {
     ptxas_args.push_back("-v");
@@ -435,7 +436,7 @@ absl::StatusOr<std::vector<uint8_t>> BundleGpuAsmUsingFatbin(
     fatbinary_args.push_back(absl::StrFormat(
         "--image3=kind=%s,sm=%s,file=%s", kind,
         absl::StripPrefix(images[i].cc.GetPtxAsTargetName(
-                              CudaComputeCapability::CompileMode::kSass),
+                              TargetCudaComputeCapability::CompileMode::kSass),
                           "sm_"),
         image_paths[i]));
   }
@@ -486,7 +487,7 @@ absl::StatusOr<SemanticVersion> GetNvLinkVersion(
 }
 
 absl::StatusOr<std::vector<uint8_t>> LinkUsingNvlink(
-    stream_executor::CudaComputeCapability cc,
+    stream_executor::TargetCudaComputeCapability cc,
     absl::string_view preferred_cuda_dir,
     absl::Span<const std::vector<uint8_t>> images) {
   ABSL_ASSIGN_OR_RETURN(std::string bin_path,
@@ -496,7 +497,8 @@ absl::StatusOr<std::vector<uint8_t>> LinkUsingNvlink(
 }
 
 absl::StatusOr<std::vector<uint8_t>> LinkUsingNvlink(
-    absl::string_view nvlink_path, stream_executor::CudaComputeCapability cc,
+    absl::string_view nvlink_path,
+    stream_executor::TargetCudaComputeCapability cc,
     absl::Span<const std::vector<uint8_t>> images) {
   LOG_FIRST_N(INFO, 1) << "Using nvlink for parallel linking";
 

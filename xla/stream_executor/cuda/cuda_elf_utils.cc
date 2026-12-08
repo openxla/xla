@@ -23,6 +23,7 @@ limitations under the License.
 #include <cstring>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -172,7 +173,8 @@ std::optional<size_t> CudaElfSize(absl::Span<const uint8_t> data) {
   return size;
 }
 
-absl::StatusOr<CudaComputeCapability> CudaElfSmArch(const Elf64_Ehdr& header) {
+absl::StatusOr<TargetCudaComputeCapability> CudaElfSmArch(
+    const Elf64_Ehdr& header) {
   const uint8_t abi_version = header.e_ident[EI_ABIVERSION];
   uint32_t sm_number = 0;
   bool is_accelerated = false;
@@ -207,31 +209,30 @@ absl::StatusOr<CudaComputeCapability> CudaElfSmArch(const Elf64_Ehdr& header) {
   const int minor = static_cast<int>(sm_number % 10);
   const auto feature_extension =
       is_accelerated
-          ? CudaComputeCapability::FeatureExtension::kAcceleratedFeatures
-          : CudaComputeCapability::FeatureExtension::kNone;
+          ? TargetCudaComputeCapability::FeatureExtension::kAcceleratedFeatures
+          : TargetCudaComputeCapability::FeatureExtension::kNone;
 
-  return CudaComputeCapability{major, minor, feature_extension};
-}
-
-bool CanRunOn(const CudaComputeCapability& kernel_cc,
-              const CudaComputeCapability& gpu_cc) {
-  if (kernel_cc.major != gpu_cc.major) {
-    return false;
-  }
-  switch (kernel_cc.feature_extension) {
-    case CudaComputeCapability::FeatureExtension::kNone:
-    case CudaComputeCapability::FeatureExtension::kFamilyCompatibleFeatures:
-      return kernel_cc.minor <= gpu_cc.minor;
-    case CudaComputeCapability::FeatureExtension::kAcceleratedFeatures:
-      return kernel_cc.minor == gpu_cc.minor;
-  }
+  return TargetCudaComputeCapability{major, minor, feature_extension};
 }
 
 namespace {
 
+int FeatureExtensionRank(TargetCudaComputeCapability::FeatureExtension ext) {
+  switch (ext) {
+    case TargetCudaComputeCapability::FeatureExtension::kNone:
+      return 0;
+    case TargetCudaComputeCapability::FeatureExtension::
+        kFamilyCompatibleFeatures:
+      return 1;
+    case TargetCudaComputeCapability::FeatureExtension::kAcceleratedFeatures:
+      return 2;
+  }
+  return 0;
+}
+
 struct ParsedCudaElf {
   absl::Span<const uint8_t> bytes;
-  std::optional<CudaComputeCapability> compute_capability;
+  std::optional<TargetCudaComputeCapability> compute_capability;
   size_t size = 0;
 };
 
@@ -246,7 +247,7 @@ std::optional<ParsedCudaElf> ParseCudaElf(absl::Span<const uint8_t> candidate) {
   parsed.bytes = candidate.subspan(0, *size);
   Elf64_Ehdr header;
   std::memcpy(&header, parsed.bytes.data(), sizeof(header));
-  absl::StatusOr<CudaComputeCapability> elf_cc = CudaElfSmArch(header);
+  absl::StatusOr<TargetCudaComputeCapability> elf_cc = CudaElfSmArch(header);
   if (elf_cc.ok()) {
     parsed.compute_capability = *elf_cc;
   }
@@ -279,25 +280,26 @@ bool ForEachFatEntry(absl::Span<const uint8_t> fatbin, Callback&& callback) {
   return true;
 }
 
-CudaComputeCapability::FeatureExtension DecodeFatbinFeatureExtension(
+TargetCudaComputeCapability::FeatureExtension DecodeFatbinFeatureExtension(
     uint64_t flags) {
   if ((flags & kFatbinFlagAccelerated) != 0) {
-    return CudaComputeCapability::FeatureExtension::kAcceleratedFeatures;
+    return TargetCudaComputeCapability::FeatureExtension::kAcceleratedFeatures;
   }
   if ((flags & kFatbinFlagFamilyCompatible) != 0) {
-    return CudaComputeCapability::FeatureExtension::kFamilyCompatibleFeatures;
+    return TargetCudaComputeCapability::FeatureExtension::
+        kFamilyCompatibleFeatures;
   }
-  return CudaComputeCapability::FeatureExtension::kNone;
+  return TargetCudaComputeCapability::FeatureExtension::kNone;
 }
 
-std::optional<CudaComputeCapability> ParseFatEntryComputeCapability(
+std::optional<TargetCudaComputeCapability> ParseFatEntryComputeCapability(
     const FatEntryHeader& header) {
   if (header.arch < 10) {
     return std::nullopt;
   }
-  return CudaComputeCapability(static_cast<int>(header.arch / 10),
-                               static_cast<int>(header.arch % 10),
-                               DecodeFatbinFeatureExtension(header.flags));
+  return TargetCudaComputeCapability(
+      static_cast<int>(header.arch / 10), static_cast<int>(header.arch % 10),
+      DecodeFatbinFeatureExtension(header.flags));
 }
 
 // Result of parsing the entries within a CUDA fatbinary container.
@@ -317,7 +319,7 @@ FatbinContainerEntries ParseContainerEntries(absl::Span<const uint8_t> fatbin) {
     }
     if ((entry.header.flags & kFatbinFlagCompressed) != 0 ||
         entry.header.compressed_size != 0) {
-      std::optional<CudaComputeCapability> entry_cc =
+      std::optional<TargetCudaComputeCapability> entry_cc =
           ParseFatEntryComputeCapability(entry.header);
       std::string comp_arch = entry_cc.has_value()
                                   ? entry_cc->GetPtxAsTargetName()
@@ -336,35 +338,34 @@ FatbinContainerEntries ParseContainerEntries(absl::Span<const uint8_t> fatbin) {
   return result;
 }
 
-}  // namespace
-absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArch(
-    absl::Span<const uint8_t> fatbin, const CudaComputeCapability& cc) {
+template <typename Predicate>
+absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArchImpl(
+    absl::Span<const uint8_t> fatbin, Predicate&& is_compatible,
+    absl::string_view requested_name) {
   std::optional<absl::Span<const uint8_t>> best_cubin;
-  std::optional<CudaComputeCapability> best_cc;
+  std::optional<TargetCudaComputeCapability> best_cc;
   std::vector<std::string> found_archs;
   std::vector<std::string> compressed_archs;
 
+  auto rank = [](const TargetCudaComputeCapability& cc) {
+    return std::make_tuple(cc.minor,
+                           FeatureExtensionRank(cc.feature_extension));
+  };
+
   auto update_best_matching_cubin = [&](const ParsedCudaElf& elf) {
     if (!elf.compute_capability.has_value()) {
-      return false;
+      return;
     }
-    const CudaComputeCapability& elf_cc = *elf.compute_capability;
+    const TargetCudaComputeCapability& elf_cc = *elf.compute_capability;
     std::string arch_name = elf_cc.GetPtxAsTargetName();
     if (absl::c_find(found_archs, arch_name) == found_archs.end()) {
       found_archs.push_back(arch_name);
     }
-    if (CanRunOn(elf_cc, cc)) {
-      if (elf_cc == cc) {
-        best_cc = elf_cc;
-        best_cubin = elf.bytes;
-        return true;
-      }
-      if (!best_cc.has_value() || elf_cc.minor > best_cc->minor) {
-        best_cc = elf_cc;
-        best_cubin = elf.bytes;
-      }
+    if (is_compatible(elf_cc) &&
+        (!best_cc.has_value() || rank(elf_cc) > rank(*best_cc))) {
+      best_cc = elf_cc;
+      best_cubin = elf.bytes;
     }
-    return false;
   };
 
   if (IsFatbin(fatbin)) {
@@ -373,9 +374,7 @@ absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArch(
     FatbinContainerEntries container = ParseContainerEntries(fatbin);
     compressed_archs = std::move(container.compressed_archs);
     for (const ParsedCudaElf& elf : container.elfs) {
-      if (update_best_matching_cubin(elf)) {
-        return *best_cubin;
-      }
+      update_best_matching_cubin(elf);
     }
   } else if (IsCudaElf(fatbin)) {
     // 2. Backwards-compatibility fallback: raw CUBIN ELF image(s).
@@ -386,9 +385,7 @@ absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArch(
       if (!elf.has_value() || elf->size == 0 || elf->size > remaining.size()) {
         break;
       }
-      if (update_best_matching_cubin(*elf)) {
-        return *best_cubin;
-      }
+      update_best_matching_cubin(*elf);
       remaining = remaining.subspan(elf->size);
     }
   }
@@ -402,29 +399,53 @@ absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArch(
         "No uncompressed CUBIN for %s found in fatbinary. Found compressed "
         "architectures: [%s]. Static extraction requires uncompressed "
         "fatbinaries (compile with --compress=false).",
-        cc.GetPtxAsTargetName(), absl::StrJoin(compressed_archs, ", ")));
+        requested_name, absl::StrJoin(compressed_archs, ", ")));
   }
 
   if (found_archs.empty()) {
     return absl::NotFoundError(absl::StrFormat(
         "No CUBIN for %s found in fatbinary (no CUDA ELF images were found). "
         "The fatbinary may be PTX-only or compressed.",
-        cc.GetPtxAsTargetName()));
+        requested_name));
   }
 
   return absl::NotFoundError(absl::StrFormat(
       "No CUBIN for %s found in fatbinary. Found architectures: [%s].",
-      cc.GetPtxAsTargetName(), absl::StrJoin(found_archs, ", ")));
+      requested_name, absl::StrJoin(found_archs, ", ")));
 }
 
-absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinPtxArchs(
+}  // namespace
+
+absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArch(
+    absl::Span<const uint8_t> fatbin,
+    const DeviceCudaComputeCapability& device_cc) {
+  return FindCubinForArchImpl(
+      fatbin,
+      [&](const TargetCudaComputeCapability& elf_cc) {
+        return elf_cc.CanRunSassOn(device_cc);
+      },
+      absl::StrCat("sm_", device_cc.major, device_cc.minor));
+}
+
+absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArch(
+    absl::Span<const uint8_t> fatbin,
+    const TargetCudaComputeCapability& target_cc) {
+  return FindCubinForArchImpl(
+      fatbin,
+      [&](const TargetCudaComputeCapability& elf_cc) {
+        return elf_cc.IsSassCompatibleWithTarget(target_cc);
+      },
+      target_cc.GetPtxAsTargetName());
+}
+
+absl::StatusOr<std::vector<TargetCudaComputeCapability>> ParseFatbinPtxArchs(
     absl::Span<const uint8_t> fatbin) {
-  std::vector<CudaComputeCapability> ptx_archs;
+  std::vector<TargetCudaComputeCapability> ptx_archs;
   const bool valid = ForEachFatEntry(fatbin, [&](const ParsedFatEntry& entry) {
     if (entry.header.kind != kFatbinKindPtx) {
       return;
     }
-    std::optional<CudaComputeCapability> ptx_cc =
+    std::optional<TargetCudaComputeCapability> ptx_cc =
         ParseFatEntryComputeCapability(entry.header);
     if (ptx_cc.has_value() &&
         absl::c_find(ptx_archs, *ptx_cc) == ptx_archs.end()) {
@@ -566,9 +587,9 @@ std::optional<int> ParseNvInfoRegCount(absl::Span<const uint8_t> info,
 
 absl::StatusOr<CudaKernelFuncAttributes> ParseFuncAttributesFromCubin(
     absl::Span<const uint8_t> cubin, absl::string_view mangled_name,
-    const CudaComputeCapability& cc) {
+    const TargetCudaComputeCapability& target_cc) {
   CudaKernelFuncAttributes attrs;
-  attrs.compute_capability = cc;
+  attrs.compute_capability = target_cc;
 
   if (cubin.size() < sizeof(Elf64_Ehdr)) {
     return absl::InvalidArgumentError("CUBIN is too small to be an ELF file");
@@ -661,6 +682,13 @@ absl::StatusOr<CudaKernelFuncAttributes> ParseFuncAttributesFromCubin(
   }
 
   return attrs;
+}
+
+absl::StatusOr<CudaKernelFuncAttributes> ParseFuncAttributesFromCubin(
+    absl::Span<const uint8_t> cubin, absl::string_view mangled_name,
+    const DeviceCudaComputeCapability& device_cc) {
+  return ParseFuncAttributesFromCubin(cubin, mangled_name,
+                                      TargetCudaComputeCapability(device_cc));
 }
 
 // Parses CUDA Fatbinary containers or raw ELF CUBINs from a FatbinWrapper

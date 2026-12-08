@@ -44,7 +44,7 @@ absl::Status CreateErrorFromPTXASLog(absl::string_view log,
 
 // Warns if the ptxas version should be upgraded.
 void WarnIfBadPtxasVersion(absl::string_view method,
-                           const CudaComputeCapability& cc,
+                           const TargetCudaComputeCapability& cc,
                            SemanticVersion compiler_version);
 
 // Determines the latest supported PTX ISA from an "unsupported version" error

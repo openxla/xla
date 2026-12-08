@@ -38,42 +38,41 @@ using ::testing::Ge;
 using ::testing::IsEmpty;
 using ::testing::Not;
 using ::testing::Truly;
-using FeatureExtension = CudaComputeCapability::FeatureExtension;
+using FeatureExtension = TargetCudaComputeCapability::FeatureExtension;
 
 TEST(CompiledCudaArchitecturesTest, ParseValidEntries) {
   EXPECT_THAT(ParseCompiledCudaArchitecture("sm_80"),
-              IsOkAndHolds(CompiledCudaArchitecture{CudaComputeCapability(8, 0),
-                                                    /*includes_ptx=*/false}));
+              IsOkAndHolds(CompiledCudaArchitecture{
+                  TargetCudaComputeCapability(8, 0), /*includes_ptx=*/false}));
   EXPECT_THAT(ParseCompiledCudaArchitecture("sm_86"),
-              IsOkAndHolds(CompiledCudaArchitecture{CudaComputeCapability(8, 6),
-                                                    /*includes_ptx=*/false}));
-  EXPECT_THAT(
-      ParseCompiledCudaArchitecture("sm_90a"),
-      IsOkAndHolds(CompiledCudaArchitecture{
-          CudaComputeCapability(9, 0, FeatureExtension::kAcceleratedFeatures),
-          /*includes_ptx=*/false}));
+              IsOkAndHolds(CompiledCudaArchitecture{
+                  TargetCudaComputeCapability(8, 6), /*includes_ptx=*/false}));
+  EXPECT_THAT(ParseCompiledCudaArchitecture("sm_90a"),
+              IsOkAndHolds(CompiledCudaArchitecture{
+                  TargetCudaComputeCapability(
+                      9, 0, FeatureExtension::kAcceleratedFeatures),
+                  /*includes_ptx=*/false}));
   EXPECT_THAT(ParseCompiledCudaArchitecture("sm_100f"),
               IsOkAndHolds(CompiledCudaArchitecture{
-                  CudaComputeCapability(
+                  TargetCudaComputeCapability(
                       10, 0, FeatureExtension::kFamilyCompatibleFeatures),
                   /*includes_ptx=*/false}));
-  EXPECT_THAT(
-      ParseCompiledCudaArchitecture("sm_103a"),
-      IsOkAndHolds(CompiledCudaArchitecture{
-          CudaComputeCapability(10, 3, FeatureExtension::kAcceleratedFeatures),
-          /*includes_ptx=*/false}));
+  EXPECT_THAT(ParseCompiledCudaArchitecture("sm_103a"),
+              IsOkAndHolds(CompiledCudaArchitecture{
+                  TargetCudaComputeCapability(
+                      10, 3, FeatureExtension::kAcceleratedFeatures),
+                  /*includes_ptx=*/false}));
   EXPECT_THAT(ParseCompiledCudaArchitecture("compute_90"),
-              IsOkAndHolds(CompiledCudaArchitecture{CudaComputeCapability(9, 0),
-                                                    /*includes_ptx=*/true}));
-  EXPECT_THAT(
-      ParseCompiledCudaArchitecture("compute_120"),
-      IsOkAndHolds(CompiledCudaArchitecture{CudaComputeCapability(12, 0),
-                                            /*includes_ptx=*/true}));
-  EXPECT_THAT(
-      ParseCompiledCudaArchitecture("compute_100a"),
-      IsOkAndHolds(CompiledCudaArchitecture{
-          CudaComputeCapability(10, 0, FeatureExtension::kAcceleratedFeatures),
-          /*includes_ptx=*/true}));
+              IsOkAndHolds(CompiledCudaArchitecture{
+                  TargetCudaComputeCapability(9, 0), /*includes_ptx=*/true}));
+  EXPECT_THAT(ParseCompiledCudaArchitecture("compute_120"),
+              IsOkAndHolds(CompiledCudaArchitecture{
+                  TargetCudaComputeCapability(12, 0), /*includes_ptx=*/true}));
+  EXPECT_THAT(ParseCompiledCudaArchitecture("compute_100a"),
+              IsOkAndHolds(CompiledCudaArchitecture{
+                  TargetCudaComputeCapability(
+                      10, 0, FeatureExtension::kAcceleratedFeatures),
+                  /*includes_ptx=*/true}));
 }
 
 TEST(CompiledCudaArchitecturesTest, ParseInvalidEntries) {
@@ -102,120 +101,107 @@ TEST(CompiledCudaArchitecturesTest, ParseInvalidEntries) {
 }
 
 TEST(CompiledCudaArchitecturesTest, HasCompiledCubinForMatchesCompatibility) {
-  EXPECT_FALSE(HasCompiledCubinFor(CudaComputeCapability(8, 0), {}));
+  EXPECT_FALSE(HasCompiledCubinFor(DeviceCudaComputeCapability(8, 0), {}));
 
   const std::vector<CompiledCudaArchitecture> archs = {
-      {CudaComputeCapability(8, 0), /*includes_ptx=*/false},
-      {CudaComputeCapability(10, 0, FeatureExtension::kAcceleratedFeatures),
+      {TargetCudaComputeCapability(8, 0), /*includes_ptx=*/false},
+      {TargetCudaComputeCapability(10, 0,
+                                   FeatureExtension::kAcceleratedFeatures),
        /*includes_ptx=*/false},
-      {CudaComputeCapability(10, 3, FeatureExtension::kAcceleratedFeatures),
+      {TargetCudaComputeCapability(10, 3,
+                                   FeatureExtension::kAcceleratedFeatures),
        /*includes_ptx=*/false},
   };
 
-  EXPECT_FALSE(HasCompiledCubinFor(CudaComputeCapability(7, 5), archs));
-  EXPECT_TRUE(HasCompiledCubinFor(CudaComputeCapability(8, 0), archs));
-  EXPECT_TRUE(HasCompiledCubinFor(CudaComputeCapability(8, 6), archs));
-  EXPECT_TRUE(HasCompiledCubinFor(CudaComputeCapability(8, 9), archs));
-  EXPECT_FALSE(HasCompiledCubinFor(
-      CudaComputeCapability(9, 0, FeatureExtension::kAcceleratedFeatures),
-      archs));
-  EXPECT_TRUE(HasCompiledCubinFor(
-      CudaComputeCapability(10, 0, FeatureExtension::kAcceleratedFeatures),
-      archs));
-  EXPECT_FALSE(HasCompiledCubinFor(
-      CudaComputeCapability(10, 1, FeatureExtension::kAcceleratedFeatures),
-      archs));
-  EXPECT_TRUE(HasCompiledCubinFor(
-      CudaComputeCapability(10, 3, FeatureExtension::kAcceleratedFeatures),
-      archs));
-  EXPECT_FALSE(HasCompiledCubinFor(CudaComputeCapability(12, 0), archs));
+  EXPECT_FALSE(HasCompiledCubinFor(DeviceCudaComputeCapability(7, 5), archs));
+  EXPECT_TRUE(HasCompiledCubinFor(DeviceCudaComputeCapability(8, 0), archs));
+  EXPECT_TRUE(HasCompiledCubinFor(DeviceCudaComputeCapability(8, 6), archs));
+  EXPECT_TRUE(HasCompiledCubinFor(DeviceCudaComputeCapability(8, 9), archs));
+  EXPECT_FALSE(HasCompiledCubinFor(DeviceCudaComputeCapability(9, 0), archs));
+  EXPECT_TRUE(HasCompiledCubinFor(DeviceCudaComputeCapability(10, 0), archs));
+  EXPECT_FALSE(HasCompiledCubinFor(DeviceCudaComputeCapability(10, 1), archs));
+  EXPECT_TRUE(HasCompiledCubinFor(DeviceCudaComputeCapability(10, 3), archs));
+  EXPECT_FALSE(HasCompiledCubinFor(DeviceCudaComputeCapability(12, 0), archs));
 
   // Same-major lower-minor target is not covered by a higher-minor CUBIN.
   const std::vector<CompiledCudaArchitecture> sm86_only = {
-      {CudaComputeCapability(8, 6), /*includes_ptx=*/false},
+      {TargetCudaComputeCapability(8, 6), /*includes_ptx=*/false},
   };
-  EXPECT_FALSE(HasCompiledCubinFor(CudaComputeCapability(8, 0), sm86_only));
-  EXPECT_TRUE(HasCompiledCubinFor(CudaComputeCapability(8, 6), sm86_only));
-  EXPECT_TRUE(HasCompiledCubinFor(CudaComputeCapability(8, 9), sm86_only));
-
-  // Non-accelerated sm_100 (OSS style) covers later minor Blackwell targets.
-  const std::vector<CompiledCudaArchitecture> oss_blackwell = {
-      {CudaComputeCapability(10, 0), /*includes_ptx=*/false},
-  };
-  EXPECT_TRUE(HasCompiledCubinFor(
-      CudaComputeCapability(10, 3, FeatureExtension::kAcceleratedFeatures),
-      oss_blackwell));
   EXPECT_FALSE(
-      HasCompiledCubinFor(CudaComputeCapability(12, 0), oss_blackwell));
+      HasCompiledCubinFor(DeviceCudaComputeCapability(8, 0), sm86_only));
+  EXPECT_TRUE(
+      HasCompiledCubinFor(DeviceCudaComputeCapability(8, 6), sm86_only));
+  EXPECT_TRUE(
+      HasCompiledCubinFor(DeviceCudaComputeCapability(8, 9), sm86_only));
 
-  // Family-compatible sm_100f covers same-major >= minor targets only.
-  const std::vector<CompiledCudaArchitecture> family_blackwell = {
-      {CudaComputeCapability(10, 0,
-                             FeatureExtension::kFamilyCompatibleFeatures),
-       /*includes_ptx=*/false},
+  // Non-accelerated sm_100 (OSS style) covers later minor Blackwell devices.
+  const std::vector<CompiledCudaArchitecture> oss_blackwell = {
+      {TargetCudaComputeCapability(10, 0), /*includes_ptx=*/false},
   };
   EXPECT_TRUE(
-      HasCompiledCubinFor(CudaComputeCapability(10, 0), family_blackwell));
-  EXPECT_TRUE(HasCompiledCubinFor(
-      CudaComputeCapability(10, 3, FeatureExtension::kAcceleratedFeatures),
-      family_blackwell));
-  EXPECT_FALSE(HasCompiledCubinFor(
-      CudaComputeCapability(9, 0, FeatureExtension::kAcceleratedFeatures),
-      family_blackwell));
+      HasCompiledCubinFor(DeviceCudaComputeCapability(10, 3), oss_blackwell));
   EXPECT_FALSE(
-      HasCompiledCubinFor(CudaComputeCapability(12, 0), family_blackwell));
+      HasCompiledCubinFor(DeviceCudaComputeCapability(12, 0), oss_blackwell));
+
+  // Family-compatible sm_100f covers same-major >= minor devices only.
+  const std::vector<CompiledCudaArchitecture> family_blackwell = {
+      {TargetCudaComputeCapability(10, 0,
+                                   FeatureExtension::kFamilyCompatibleFeatures),
+       /*includes_ptx=*/false},
+  };
+  EXPECT_TRUE(HasCompiledCubinFor(DeviceCudaComputeCapability(10, 0),
+                                  family_blackwell));
+  EXPECT_TRUE(HasCompiledCubinFor(DeviceCudaComputeCapability(10, 3),
+                                  family_blackwell));
+  EXPECT_FALSE(
+      HasCompiledCubinFor(DeviceCudaComputeCapability(9, 0), family_blackwell));
+  EXPECT_FALSE(HasCompiledCubinFor(DeviceCudaComputeCapability(12, 0),
+                                   family_blackwell));
 }
 
 TEST(CompiledCudaArchitecturesTest,
      BestCompiledPtxForSelectsHighestCompatible) {
-  EXPECT_EQ(BestCompiledPtxFor(CudaComputeCapability(8, 0), {}), std::nullopt);
+  EXPECT_EQ(BestCompiledPtxFor(DeviceCudaComputeCapability(8, 0), {}),
+            std::nullopt);
 
   const std::vector<CompiledCudaArchitecture> archs = {
-      {CudaComputeCapability(8, 0), /*includes_ptx=*/true},
-      {CudaComputeCapability(8, 6), /*includes_ptx=*/true},
-      {CudaComputeCapability(9, 0), /*includes_ptx=*/true},
-      {CudaComputeCapability(10, 0, FeatureExtension::kAcceleratedFeatures),
+      {TargetCudaComputeCapability(8, 0), /*includes_ptx=*/true},
+      {TargetCudaComputeCapability(8, 6), /*includes_ptx=*/true},
+      {TargetCudaComputeCapability(9, 0), /*includes_ptx=*/true},
+      {TargetCudaComputeCapability(10, 0,
+                                   FeatureExtension::kAcceleratedFeatures),
        /*includes_ptx=*/false},
   };
 
-  EXPECT_EQ(BestCompiledPtxFor(CudaComputeCapability(7, 5), archs),
+  EXPECT_EQ(BestCompiledPtxFor(DeviceCudaComputeCapability(7, 5), archs),
             std::nullopt);
-  EXPECT_EQ(BestCompiledPtxFor(CudaComputeCapability(8, 0), archs),
-            CudaComputeCapability(8, 0));
-  EXPECT_EQ(BestCompiledPtxFor(CudaComputeCapability(8, 6), archs),
-            CudaComputeCapability(8, 6));
-  EXPECT_EQ(BestCompiledPtxFor(CudaComputeCapability(8, 9), archs),
-            CudaComputeCapability(8, 6));
-  EXPECT_EQ(
-      BestCompiledPtxFor(
-          CudaComputeCapability(9, 0, FeatureExtension::kAcceleratedFeatures),
-          archs),
-      CudaComputeCapability(9, 0));
-  EXPECT_EQ(
-      BestCompiledPtxFor(
-          CudaComputeCapability(10, 0, FeatureExtension::kAcceleratedFeatures),
-          archs),
-      CudaComputeCapability(9, 0));
+  EXPECT_EQ(BestCompiledPtxFor(DeviceCudaComputeCapability(8, 0), archs),
+            TargetCudaComputeCapability(8, 0));
+  EXPECT_EQ(BestCompiledPtxFor(DeviceCudaComputeCapability(8, 6), archs),
+            TargetCudaComputeCapability(8, 6));
+  EXPECT_EQ(BestCompiledPtxFor(DeviceCudaComputeCapability(8, 9), archs),
+            TargetCudaComputeCapability(8, 6));
+  EXPECT_EQ(BestCompiledPtxFor(DeviceCudaComputeCapability(9, 0), archs),
+            TargetCudaComputeCapability(9, 0));
+  EXPECT_EQ(BestCompiledPtxFor(DeviceCudaComputeCapability(10, 0), archs),
+            TargetCudaComputeCapability(9, 0));
 
   // Descending input order selects the same highest compatible PTX.
   const std::vector<CompiledCudaArchitecture> descending = {
-      {CudaComputeCapability(9, 0), /*includes_ptx=*/true},
-      {CudaComputeCapability(8, 0), /*includes_ptx=*/true},
+      {TargetCudaComputeCapability(9, 0), /*includes_ptx=*/true},
+      {TargetCudaComputeCapability(8, 0), /*includes_ptx=*/true},
   };
-  EXPECT_EQ(BestCompiledPtxFor(CudaComputeCapability(8, 6), descending),
-            CudaComputeCapability(8, 0));
-  EXPECT_EQ(
-      BestCompiledPtxFor(
-          CudaComputeCapability(10, 0, FeatureExtension::kAcceleratedFeatures),
-          descending),
-      CudaComputeCapability(9, 0));
+  EXPECT_EQ(BestCompiledPtxFor(DeviceCudaComputeCapability(8, 6), descending),
+            TargetCudaComputeCapability(8, 0));
+  EXPECT_EQ(BestCompiledPtxFor(DeviceCudaComputeCapability(10, 0), descending),
+            TargetCudaComputeCapability(9, 0));
 
   // Ties on (major, minor) prefer kAcceleratedFeatures >
   // kFamilyCompatibleFeatures > kNone regardless of input order.
-  const CudaComputeCapability sm100_base(10, 0, FeatureExtension::kNone);
-  const CudaComputeCapability sm100_family(
+  const TargetCudaComputeCapability sm100_base(10, 0, FeatureExtension::kNone);
+  const TargetCudaComputeCapability sm100_family(
       10, 0, FeatureExtension::kFamilyCompatibleFeatures);
-  const CudaComputeCapability sm100_accel(
+  const TargetCudaComputeCapability sm100_accel(
       10, 0, FeatureExtension::kAcceleratedFeatures);
   const std::vector<CompiledCudaArchitecture> ext_asc = {
       {sm100_base, /*includes_ptx=*/true},
@@ -227,17 +213,15 @@ TEST(CompiledCudaArchitecturesTest,
       {sm100_family, /*includes_ptx=*/true},
       {sm100_base, /*includes_ptx=*/true},
   };
-  const CudaComputeCapability target_100a(
-      10, 0, FeatureExtension::kAcceleratedFeatures);
-  const CudaComputeCapability target_103a(
-      10, 3, FeatureExtension::kAcceleratedFeatures);
-  EXPECT_EQ(BestCompiledPtxFor(target_100a, ext_asc), sm100_accel);
-  EXPECT_EQ(BestCompiledPtxFor(target_100a, ext_desc), sm100_accel);
-  EXPECT_EQ(BestCompiledPtxFor(target_103a, ext_asc), sm100_family);
-  EXPECT_EQ(BestCompiledPtxFor(target_103a, ext_desc), sm100_family);
-  EXPECT_EQ(BestCompiledPtxFor(CudaComputeCapability(12, 0), ext_asc),
+  const DeviceCudaComputeCapability device_100(10, 0);
+  const DeviceCudaComputeCapability device_103(10, 3);
+  EXPECT_EQ(BestCompiledPtxFor(device_100, ext_asc), sm100_accel);
+  EXPECT_EQ(BestCompiledPtxFor(device_100, ext_desc), sm100_accel);
+  EXPECT_EQ(BestCompiledPtxFor(device_103, ext_asc), sm100_family);
+  EXPECT_EQ(BestCompiledPtxFor(device_103, ext_desc), sm100_family);
+  EXPECT_EQ(BestCompiledPtxFor(DeviceCudaComputeCapability(12, 0), ext_asc),
             sm100_base);
-  EXPECT_EQ(BestCompiledPtxFor(CudaComputeCapability(12, 0), ext_desc),
+  EXPECT_EQ(BestCompiledPtxFor(DeviceCudaComputeCapability(12, 0), ext_desc),
             sm100_base);
 }
 
@@ -253,20 +237,24 @@ TEST(CompiledCudaArchitecturesTest, BuildConfiguredArchitecturesAreConsistent) {
   }
   EXPECT_THAT(
       archs,
-      Each(AllOf(Field("compute_capability",
-                       &CompiledCudaArchitecture::compute_capability,
-                       Field("major", &CudaComputeCapability::major, Ge(3))),
-                 Truly([](const CompiledCudaArchitecture& arch) {
-                   return HasCompiledCubinFor(arch.compute_capability);
-                 }),
-                 Truly([](const CompiledCudaArchitecture& arch) {
-                   const std::optional<CudaComputeCapability> ptx =
-                       BestCompiledPtxFor(arch.compute_capability);
-                   if (ptx.has_value()) {
-                     return arch.compute_capability.SupportsAllFeaturesOf(*ptx);
-                   }
-                   return !arch.includes_ptx;
-                 }))));
+      Each(AllOf(
+          Field("compute_capability",
+                &CompiledCudaArchitecture::compute_capability,
+                Field("major", &TargetCudaComputeCapability::major, Ge(3))),
+          Truly([](const CompiledCudaArchitecture& arch) {
+            return HasCompiledCubinFor(
+                arch.compute_capability.device_capability());
+          }),
+          Truly([](const CompiledCudaArchitecture& arch) {
+            const DeviceCudaComputeCapability device_cc =
+                arch.compute_capability.device_capability();
+            const std::optional<TargetCudaComputeCapability> ptx =
+                BestCompiledPtxFor(device_cc);
+            if (ptx.has_value()) {
+              return ptx->CanRunPtxOn(device_cc);
+            }
+            return !arch.includes_ptx;
+          }))));
 }
 
 }  // namespace
