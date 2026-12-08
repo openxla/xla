@@ -243,6 +243,9 @@ class PjRtCApiCompiler : public PjRtCompiler {
   DeserializePjRtTopologyDescription(
       const std::string& serialized_topology) override;
 
+  absl::StatusOr<std::unique_ptr<PjRtRuntimeAbiVersion>>
+  GetTargetRuntimeAbiVersion() override;
+
   PjRtPhaseCompiler* AsPhaseCompiler() override;
   const PjRtPhaseCompiler* AsPhaseCompiler() const override;
 
@@ -272,6 +275,8 @@ class PjRtCApiTopologyDescription : public PjRtTopologyDescription {
   std::optional<PjRtCompiler*> compiler() const override {
     return compiler_.get();
   }
+
+  const PJRT_Api* pjrt_c_api() const { return c_api_; }
 
   PJRT_TopologyDescription* c_topology() const { return c_topology_; }
 
@@ -1117,6 +1122,13 @@ absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> GetCApiPhaseCompiler(
     absl::string_view device_type);
 
 absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> GetCApiPhaseCompiler();
+
+// Returns the plugin's target runtime ABI version without requiring a live
+// client. When `topology` is non-null, scopes the ABI version to that target
+// topology.
+absl::StatusOr<std::unique_ptr<PjRtRuntimeAbiVersion>>
+GetCApiTargetRuntimeAbiVersion(
+    const PJRT_Api* c_api, const PJRT_TopologyDescription* topology = nullptr);
 
 std::string GetPluginStablehloVersionOrDefault(const PJRT_Api* c_api,
                                                const PjRtClient* client);

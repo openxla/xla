@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
 #include "absl/base/call_once.h"
+#include "absl/base/casts.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
@@ -48,7 +49,6 @@ limitations under the License.
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LogicalResult.h"
-#include "tsl/platform/casts.h"
 #include "tsl/platform/fingerprint.h"
 #include "tsl/profiler/lib/connected_traceme.h"
 #include "tsl/profiler/lib/context_types.h"
@@ -111,8 +111,6 @@ limitations under the License.
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/framework/allocator.h"
-#include "xla/tsl/platform/errors.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/protobuf/coordination_service.pb.h"
 #include "xla/util.h"
 #include "xla/xla.pb.h"
@@ -5279,6 +5277,51 @@ PjRtCApiCompiler::DeserializePjRtTopologyDescription(
 
   return std::make_unique<PjRtCApiTopologyDescription>(c_api_, args.topology,
                                                        /*owned=*/true);
+}
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
+absl::StatusOr<std::unique_ptr<PjRtRuntimeAbiVersion>>
+GetCApiTargetRuntimeAbiVersion(const PJRT_Api* c_api,
+                               const PJRT_TopologyDescription* topology) {
+  if (c_api == nullptr) {
+    return absl::InvalidArgumentError("PJRT_Api is null.");
+  }
+  PJRT_AbiVersion_Extension* extension =
+      pjrt::FindExtension<PJRT_AbiVersion_Extension>(
+          c_api, PJRT_Extension_Type::PJRT_Extension_Type_AbiVersion);
+  if (extension == nullptr) {
+    return absl::UnimplementedError(
+        "AbiVersion extension not implemented in this PJRT plugin.");
+  }
+  if (extension->base.struct_size <
+          PJRT_STRUCT_SIZE(PJRT_AbiVersion_Extension,
+                           plugin_target_runtime_abi_version) ||
+      extension->plugin_target_runtime_abi_version == nullptr) {
+    return absl::UnimplementedError(
+        "AbiVersion extension does not implement "
+        "plugin_target_runtime_abi_version.");
+  }
+  if (extension->runtime_abi_version_destroy == nullptr) {
+    return absl::InternalError(
+        "AbiVersion extension has null runtime_abi_version_destroy.");
+  }
+  PJRT_Plugin_TargetRuntimeAbiVersion_Args args;
+  args.struct_size = PJRT_Plugin_TargetRuntimeAbiVersion_Args_STRUCT_SIZE;
+  args.topology = topology;
+  args.abi_version = nullptr;
+  RETURN_STATUS_IF_PJRT_ERROR(
+      extension->plugin_target_runtime_abi_version(&args), c_api);
+  if (args.abi_version == nullptr) {
+    return absl::InternalError(
+        "PJRT_Plugin_TargetRuntimeAbiVersion returned nullptr.");
+  }
+  return std::make_unique<PjRtCApiRuntimeAbiVersion>(args.abi_version, c_api,
+                                                     extension);
+}
+
+absl::StatusOr<std::unique_ptr<PjRtRuntimeAbiVersion>>
+PjRtCApiCompiler::GetTargetRuntimeAbiVersion() {
+  return GetCApiTargetRuntimeAbiVersion(c_api_, /*topology=*/nullptr);
 }
 
 namespace {

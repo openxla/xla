@@ -33,6 +33,13 @@ absl::StatusOr<std::unique_ptr<xla::PjRtExecutableAbiVersion>>
 CApiExecutableAbiVersionFromProto(
     const xla::PjRtExecutableAbiVersionProto& proto, const PJRT_Api* c_api);
 
+// Returns the plugin's target runtime ABI version without requiring a live
+// client. When `topology` is non-null, scopes the ABI version to that target
+// topology.
+absl::StatusOr<std::unique_ptr<xla::PjRtRuntimeAbiVersion>>
+CApiTargetRuntimeAbiVersion(const PJRT_Api* c_api,
+                            const PJRT_TopologyDescription* topology = nullptr);
+
 }  // namespace pjrt
 
 #endif  // XLA_PJRT_C_PJRT_C_API_ABI_VERSION_HELPERS_H_

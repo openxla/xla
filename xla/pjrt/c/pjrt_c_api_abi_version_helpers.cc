@@ -99,4 +99,10 @@ CApiExecutableAbiVersionFromProto(
                                                              c_api, extension);
 }
 
+absl::StatusOr<std::unique_ptr<xla::PjRtRuntimeAbiVersion>>
+CApiTargetRuntimeAbiVersion(const PJRT_Api* c_api,
+                            const PJRT_TopologyDescription* topology) {
+  return xla::GetCApiTargetRuntimeAbiVersion(c_api, topology);
+}
+
 }  // namespace pjrt

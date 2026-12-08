@@ -207,10 +207,42 @@ PJRT_Error* CommonExecutableAbiVersionFromProto(
   return nullptr;
 }
 
+PJRT_Error* CommonPluginTargetRuntimeAbiVersion(
+    absl::FunctionRef<
+        absl::StatusOr<std::unique_ptr<xla::PjRtRuntimeAbiVersion>>(
+            const xla::PjRtTopologyDescription*)>
+        get_target_abi_version,
+    PJRT_Plugin_TargetRuntimeAbiVersion_Args* args) {
+  if (args == nullptr) {
+    return StatusToPjRtError(absl::InvalidArgumentError(
+        "PJRT_Plugin_TargetRuntimeAbiVersion_Args is null."));
+  }
+  PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
+      "PJRT_Plugin_TargetRuntimeAbiVersion_Args",
+      PJRT_Plugin_TargetRuntimeAbiVersion_Args_STRUCT_SIZE, args->struct_size));
+  const xla::PjRtTopologyDescription* topology = nullptr;
+  if (args->topology != nullptr) {
+    if (args->topology->topology == nullptr) {
+      return StatusToPjRtError(absl::InvalidArgumentError(
+          "PJRT_TopologyDescription has null underlying topology."));
+    }
+    topology = args->topology->topology;
+  }
+  PJRT_ASSIGN_OR_RETURN(std::unique_ptr<xla::PjRtRuntimeAbiVersion> version,
+                        get_target_abi_version(topology));
+  if (version == nullptr) {
+    return StatusToPjRtError(absl::InternalError(
+        "Target runtime ABI version factory returned nullptr."));
+  }
+  args->abi_version = new PJRT_RuntimeAbiVersion{std::move(version)};
+  return nullptr;
+}
+
 PJRT_AbiVersion_Extension CreateAbiVersionExtension(
     PJRT_RuntimeAbiVersion_FromProto* runtime_abi_version_from_proto,
     PJRT_ExecutableAbiVersion_FromProto* executable_abi_version_from_proto,
-    PJRT_Extension_Base* next) {
+    PJRT_Extension_Base* next,
+    PJRT_Plugin_TargetRuntimeAbiVersion* plugin_target_runtime_abi_version) {
   return PJRT_AbiVersion_Extension{
       PJRT_Extension_Base{
           /*struct_size=*/PJRT_AbiVersion_Extension_STRUCT_SIZE,
@@ -231,6 +263,7 @@ PJRT_AbiVersion_Extension CreateAbiVersionExtension(
       /*executable_abi_version_platform_id=*/ExecutableAbiVersionPlatformId,
       /*runtime_abi_version_from_proto=*/runtime_abi_version_from_proto,
       /*executable_abi_version_from_proto=*/executable_abi_version_from_proto,
+      /*plugin_target_runtime_abi_version=*/plugin_target_runtime_abi_version,
   };
 }
 
