@@ -28,14 +28,15 @@ limitations under the License.
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "tsl/platform/errors.h"
 #include "xla/stream_executor/activate_context.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/cuda/cuda_status.h"
-#include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/stream_executor.h"
 
 namespace stream_executor {
 
 absl::StatusOr<std::vector<uint8_t>> LinkGpuAsmUsingDriver(
-    StreamExecutor* executor, const stream_executor::CudaComputeCapability& cc,
+    StreamExecutor* executor,
+    const stream_executor::TargetCudaComputeCapability& cc,
     absl::Span<const std::vector<uint8_t>> images) {
   std::unique_ptr<ActivateContext> context = executor->Activate();
 

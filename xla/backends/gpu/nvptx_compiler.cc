@@ -632,19 +632,22 @@ NVPTXCompiler::CompileTargetBinary(
     RecordPtxToCubinDuration(end_usecs - start_usecs);
   };
 
+  se::TargetCudaComputeCapability target_cc =
+      se::TargetCudaComputeCapability::FromLegacy(cc);
   if (relocatable) {
     ABSL_ASSIGN_OR_RETURN(se::cuda::RelocatableModule relocatable_module,
                           compilation_provider->CompileToRelocatableModule(
-                              cc, ptx, compilation_options));
+                              target_cc, ptx, compilation_options));
     record_ptx_to_cubin_metric();
     return BackendCompileResult{std::move(ptx),
                                 std::move(relocatable_module.cubin),
                                 std::move(relocatable_module.module_stats)};
   }
 
-  ABSL_ASSIGN_OR_RETURN(se::cuda::Assembly assembly,
-                        compilation_provider->Compile(
-                            cc, ptx, kernel_fingerprint, compilation_options));
+  ABSL_ASSIGN_OR_RETURN(
+      se::cuda::Assembly assembly,
+      compilation_provider->Compile(target_cc, ptx, kernel_fingerprint,
+                                    compilation_options));
   record_ptx_to_cubin_metric();
   return BackendCompileResult{std::move(ptx), std::move(assembly.cubin),
                               std::move(assembly.module_stats)};
@@ -691,9 +694,10 @@ absl::StatusOr<std::vector<uint8_t>> NVPTXCompiler::LinkModules(
   VLOG(1) << "Linking " << modules.size()
           << " modules with compilation provider "
           << compilation_provider->name();
-  ABSL_ASSIGN_OR_RETURN(
-      se::cuda::Assembly assembly,
-      compilation_provider->CompileAndLink(cc, inputs, compilation_options));
+  ABSL_ASSIGN_OR_RETURN(se::cuda::Assembly assembly,
+                        compilation_provider->CompileAndLink(
+                            se::TargetCudaComputeCapability::FromLegacy(cc),
+                            inputs, compilation_options));
 
   return std::move(assembly.cubin);
 }

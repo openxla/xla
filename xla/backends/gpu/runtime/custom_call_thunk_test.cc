@@ -570,7 +570,8 @@ TEST(CustomCallThunkTest, RoundtripWithNonSerializableExecutionState) {
       CustomCallThunk::FromProto(
           Thunk::ThunkInfo(), proto.custom_call_thunk(),
           /*buffer_allocations=*/{}, &hlo_module, kTestPlatformName,
-          executor->GetDeviceDescription().gpu_compute_capability(),
+          se::TargetGpuComputeCapability::DefaultForDevice(
+              executor->GetDeviceDescription().gpu_compute_capability()),
           /*cpu_target_machine_options=*/std::nullopt));
 
   EXPECT_NE(new_thunk->execution_state(), nullptr);
@@ -706,7 +707,8 @@ TEST(CustomCallThunkTest, PassesCpuTargetMachineOptionsToInstantiate) {
           Thunk::ThunkInfo(), proto.custom_call_thunk(),
           /*buffer_allocations=*/{},
           /*hlo_module=*/nullptr, executor->GetPlatform()->Name(),
-          executor->GetDeviceDescription().gpu_compute_capability(),
+          se::TargetGpuComputeCapability::DefaultForDevice(
+              executor->GetDeviceDescription().gpu_compute_capability()),
           /*cpu_target_machine_options=*/options));
 
   EXPECT_TRUE(passes_cpu_target_machine_options_instantiate_called);

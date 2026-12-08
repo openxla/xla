@@ -223,12 +223,12 @@ constexpr const char kSpillingPtx[] = R"(
 }
 )";
 
-constexpr stream_executor::CudaComputeCapability kDefaultComputeCapability{8,
-                                                                           0};
+constexpr stream_executor::TargetCudaComputeCapability
+    kDefaultComputeCapability{8, 0};
 
 // Just a helper function that wraps `CompileAndLinkUsingLibNvJitLink`. It makes
 // it easier to deal with C string PTX literals.
-auto CompileAndLinkHelper(stream_executor::CudaComputeCapability cc,
+auto CompileAndLinkHelper(stream_executor::TargetCudaComputeCapability cc,
                           absl::Span<const char* const> ptx_inputs,
                           bool disable_gpuasm_optimizations = false,
                           bool cancel_if_reg_spill = false) {
@@ -264,7 +264,7 @@ TEST_F(NvJitLinkTest, GetVersion) {
 
 TEST_F(NvJitLinkTest, IdentifiesUnsupportedArchitecture) {
   EXPECT_THAT(
-      CompileAndLinkHelper(stream_executor::CudaComputeCapability{100, 0},
+      CompileAndLinkHelper(stream_executor::TargetCudaComputeCapability{100, 0},
                            {kStandalonePtx}),
       absl_testing::StatusIs(testing::AnyOf(absl::StatusCode::kUnknown,
                                             absl::StatusCode::kUnimplemented)));
