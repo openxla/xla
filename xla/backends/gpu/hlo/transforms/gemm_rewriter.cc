@@ -898,25 +898,23 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
       case GemmRewriterOptions::DType::kNonFp8Only: {
         if (gemm_backend_config.precision_config().algorithm() ==
             PrecisionConfig::ALG_DOT_BF16_BF16_F32) {
-          ABSL_RETURN_IF_ERROR(TurnDotIntoConvertAndDotForBF16BF16F32(
-              instr, gemm_backend_config, gpu_backend_config));
-        } else {
-          ABSL_RETURN_IF_ERROR(WidenHalfOperandsIfUnsupportedByCublasLt(
-              instr, gemm_backend_config));
-          // Rewrite non-FP8 GEMMs into a cublas or cublasLT Custom Call.
-          ABSL_ASSIGN_OR_RETURN(
-              absl::string_view gemm_custom_call_target,
-              GetNonFp8GemmCustomCallTarget(*instr, gemm_backend_config));
-          const Shape& output_shape = instr->shape();
-          HloInstruction* gemm_call =
-              instr->AddInstruction(HloInstruction::CreateCustomCall(
-                  output_shape,
-                  {instr->mutable_operand(0), instr->mutable_operand(1)},
-                  gemm_custom_call_target));
-          ABSL_RETURN_IF_ERROR(
-              gemm_call->set_backend_config(gpu_backend_config));
-          ABSL_RETURN_IF_ERROR(ReplaceInstruction(instr, gemm_call));
+          ABSL_RETURN_IF_ERROR(ConvertOperandsTo(instr, BF16));
+          gemm_backend_config.mutable_precision_config()->clear_algorithm();
         }
+        ABSL_RETURN_IF_ERROR(WidenHalfOperandsIfUnsupportedByCublasLt(
+            instr, gemm_backend_config));
+        // Rewrite non-FP8 GEMMs into a cublas or cublasLT Custom Call.
+        ABSL_ASSIGN_OR_RETURN(
+            absl::string_view gemm_custom_call_target,
+            GetNonFp8GemmCustomCallTarget(*instr, gemm_backend_config));
+        const Shape& output_shape = instr->shape();
+        HloInstruction* gemm_call =
+            instr->AddInstruction(HloInstruction::CreateCustomCall(
+                output_shape,
+                {instr->mutable_operand(0), instr->mutable_operand(1)},
+                gemm_custom_call_target));
+        ABSL_RETURN_IF_ERROR(gemm_call->set_backend_config(gpu_backend_config));
+        ABSL_RETURN_IF_ERROR(ReplaceInstruction(instr, gemm_call));
       } break;
     };
     return absl::OkStatus();
@@ -1061,30 +1059,6 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     fusion_instr->set_metadata(ragged_dot->metadata());
 
     return ReplaceWithNewInstruction(ragged_dot, std::move(fusion_instr));
-  }
-
-  absl::Status TurnDotIntoConvertAndDotForBF16BF16F32(
-      HloInstruction* instr, GemmBackendConfig& gemm_backend_config,
-      GpuBackendConfig& gpu_backend_config) {
-    auto lhs_shape = instr->operand(0)->shape();
-    lhs_shape.set_element_type(BF16);
-    auto lhs_convert = instr->mutable_operand(0)->AddInstruction(
-        HloInstruction::CreateConvert(lhs_shape, instr->mutable_operand(0)));
-    auto rhs_shape = instr->operand(1)->shape();
-    rhs_shape.set_element_type(BF16);
-    auto rhs_convert = instr->mutable_operand(1)->AddInstruction(
-        HloInstruction::CreateConvert(rhs_shape, instr->mutable_operand(1)));
-    gemm_backend_config.mutable_precision_config()->clear_algorithm();
-    ABSL_ASSIGN_OR_RETURN(
-        absl::string_view gemm_custom_call_target,
-        GetNonFp8GemmCustomCallTarget(*instr, gemm_backend_config));
-    const Shape& output_shape = instr->shape();
-    HloInstruction* gemm_call =
-        instr->AddInstruction(HloInstruction::CreateCustomCall(
-            output_shape, {lhs_convert, rhs_convert}, gemm_custom_call_target));
-    ABSL_RETURN_IF_ERROR(gemm_call->set_backend_config(gpu_backend_config));
-    ABSL_RETURN_IF_ERROR(ReplaceInstruction(instr, gemm_call));
-    return absl::OkStatus();
   }
 
   absl::Status HandleMultiply(HloInstruction* instr) override {
@@ -3102,6 +3076,18 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     return gemm_config.rhs_layout.num_cols <= kMaxDimensionSize;
   }
 
+  // Converts both operands of `instr` to `type`.
+  absl::Status ConvertOperandsTo(HloInstruction* instr, PrimitiveType type) {
+    for (int i = 0; i < 2; ++i) {
+      Shape shape = instr->operand(i)->shape();
+      shape.set_element_type(type);
+      HloInstruction* convert = instr->AddInstruction(
+          HloInstruction::CreateConvert(shape, instr->mutable_operand(i)));
+      ABSL_RETURN_IF_ERROR(instr->ReplaceOperandWith(i, convert));
+    }
+    return absl::OkStatus();
+  }
+
   // Converts the operands of a BF16 x BF16 -> F32 or F16 x F16 -> F32 dot to
   // F32 if cublasLt does not support these types, which can be the case for
   // hipBLASLt on MI200 before ROCm 10.0. The conversion is exact and the dot
@@ -3121,14 +3107,7 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     if (types_are_supported) {
       return absl::OkStatus();
     }
-    for (int i = 0; i < 2; ++i) {
-      Shape f32_shape = instr->operand(i)->shape();
-      f32_shape.set_element_type(F32);
-      HloInstruction* convert = instr->AddInstruction(
-          HloInstruction::CreateConvert(f32_shape, instr->mutable_operand(i)));
-      ABSL_RETURN_IF_ERROR(instr->ReplaceOperandWith(i, convert));
-    }
-    return absl::OkStatus();
+    return ConvertOperandsTo(instr, F32);
   }
 
   // Turns an F8 dot into an F16 dot, converting operands to F16 (or BF16) and

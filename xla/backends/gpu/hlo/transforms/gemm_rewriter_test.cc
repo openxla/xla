@@ -145,45 +145,87 @@ ENTRY e {
   EXPECT_TRUE(filecheck_result.value());
 }
 
-// hipBLASLt may lack MI200 (gfx90a) kernels for BF16 x BF16 -> F32 before ROCm
-// 10 (HIP 7.15), so the operands are converted to F32 there.
-constexpr absl::string_view kBF16ToF32DotHlo = R"(
+// hipBLASLt may lack MI200 (gfx90a) kernels for BF16 x BF16 -> F32 and
+// F16 x F16 -> F32 before ROCm 10 (HIP 7.15), so the operands are converted to
+// F32 there. The parameter is the operand type, which replaces TYPE.
+class HalfToF32GemmRewriteTest
+    : public GemmRewriteTest,
+      public ::testing::WithParamInterface<absl::string_view> {
+ protected:
+  std::string WithOperandType(absl::string_view text) const {
+    return absl::StrReplaceAll(text, {{"TYPE", GetParam()}});
+  }
+};
+
+constexpr absl::string_view kHalfToF32DotHlo = R"(
 HloModule m
 
 ENTRY main {
-  p0 = bf16[1024,1024] parameter(0)
-  p1 = bf16[1024,1024] parameter(1)
+  p0 = TYPE[1024,1024] parameter(0)
+  p1 = TYPE[1024,1024] parameter(1)
   ROOT dot = f32[1024,1024] dot(p0, p1),
       lhs_contracting_dims={1}, rhs_contracting_dims={0}
 })";
 
-TEST_F(GemmRewriteTest, BF16ToF32UsesHipblasLtOnMi200FromRocm10) {
+TEST_P(HalfToF32GemmRewriteTest, UsesHipblasLtOnMi200FromRocm10) {
   RunAndFilecheckHloRewrite(
-      kBF16ToF32DotHlo,
+      WithOperandType(kHalfToF32DotHlo),
       GemmRewriter(
           se::GpuComputeCapability{se::RocmComputeCapability{"gfx90a"}},
           /*toolkit_version=*/stream_executor::SemanticVersion{7, 15, 0},
           GemmRewriterOptions{GemmRewriterOptions::DType::kNonFp8Only}),
-      R"(
-    // CHECK-DAG: %[[P0:.*]] = bf16[1024,1024]{1,0} parameter(0)
-    // CHECK-DAG: %[[P1:.*]] = bf16[1024,1024]{1,0} parameter(1)
+      WithOperandType(R"(
+    // CHECK-DAG: %[[P0:.*]] = TYPE[1024,1024]{1,0} parameter(0)
+    // CHECK-DAG: %[[P1:.*]] = TYPE[1024,1024]{1,0} parameter(1)
     // CHECK-NOT: convert
     // CHECK: custom-call(%[[P0]], %[[P1]]), custom_call_target="__cublas$lt$matmul"
-)");
+)"));
 }
 
-TEST_F(GemmRewriteTest, BF16ToF32ConvertsOperandsOnMi200BeforeRocm10) {
+TEST_P(HalfToF32GemmRewriteTest, ConvertsOperandsOnMi200BeforeRocm10) {
   RunAndFilecheckHloRewrite(
-      kBF16ToF32DotHlo,
+      WithOperandType(kHalfToF32DotHlo),
+      GemmRewriter(
+          se::GpuComputeCapability{se::RocmComputeCapability{"gfx90a"}},
+          /*toolkit_version=*/stream_executor::SemanticVersion{7, 14, 0},
+          GemmRewriterOptions{GemmRewriterOptions::DType::kNonFp8Only}),
+      WithOperandType(R"(
+    // CHECK-DAG: %[[P0:.*]] = TYPE[1024,1024]{1,0} parameter(0)
+    // CHECK-DAG: %[[P1:.*]] = TYPE[1024,1024]{1,0} parameter(1)
+    // CHECK-DAG: %[[LHS:.*]] = f32[1024,1024]{1,0} convert(%[[P0]])
+    // CHECK-DAG: %[[RHS:.*]] = f32[1024,1024]{1,0} convert(%[[P1]])
+    // CHECK: custom-call(%[[LHS]], %[[RHS]]), custom_call_target="__cublas$lt$matmul"
+)"));
+}
+
+INSTANTIATE_TEST_SUITE_P(HalfOperandTypes, HalfToF32GemmRewriteTest,
+                         ::testing::Values("bf16", "f16"));
+
+// The operands of a dot with ALG_DOT_BF16_BF16_F32 are rounded to BF16 first,
+// so the same applies to it.
+TEST_F(GemmRewriteTest, BF16AlgorithmConvertsOperandsOnMi200BeforeRocm10) {
+  RunAndFilecheckHloRewrite(
+      R"(
+HloModule m
+
+ENTRY main {
+  p0 = f32[1024,1024] parameter(0)
+  p1 = f32[1024,1024] parameter(1)
+  ROOT dot = f32[1024,1024] dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0},
+      algorithm=dot_bf16_bf16_f32
+})",
       GemmRewriter(
           se::GpuComputeCapability{se::RocmComputeCapability{"gfx90a"}},
           /*toolkit_version=*/stream_executor::SemanticVersion{7, 14, 0},
           GemmRewriterOptions{GemmRewriterOptions::DType::kNonFp8Only}),
       R"(
-    // CHECK-DAG: %[[P0:.*]] = bf16[1024,1024]{1,0} parameter(0)
-    // CHECK-DAG: %[[P1:.*]] = bf16[1024,1024]{1,0} parameter(1)
-    // CHECK-DAG: %[[LHS:.*]] = f32[1024,1024]{1,0} convert(%[[P0]])
-    // CHECK-DAG: %[[RHS:.*]] = f32[1024,1024]{1,0} convert(%[[P1]])
+    // CHECK-DAG: %[[P0:.*]] = f32[1024,1024]{1,0} parameter(0)
+    // CHECK-DAG: %[[P1:.*]] = f32[1024,1024]{1,0} parameter(1)
+    // CHECK-DAG: %[[P0_BF16:.*]] = bf16[1024,1024]{1,0} convert(%[[P0]])
+    // CHECK-DAG: %[[P1_BF16:.*]] = bf16[1024,1024]{1,0} convert(%[[P1]])
+    // CHECK-DAG: %[[LHS:.*]] = f32[1024,1024]{1,0} convert(%[[P0_BF16]])
+    // CHECK-DAG: %[[RHS:.*]] = f32[1024,1024]{1,0} convert(%[[P1_BF16]])
     // CHECK: custom-call(%[[LHS]], %[[RHS]]), custom_call_target="__cublas$lt$matmul"
 )");
 }
