@@ -261,47 +261,54 @@ Decision VerifySubsetOfTritonConstraints(
     const TilingSpace& tiling_space, const se::DeviceDescription& device_info) {
   auto dimensions = tiling_space.dimensions();
 
-  // Hardware MMA limits for Dot / ScaledDot / RaggedDot instructions.
-  // TODO(b/393299275): There is also a lower bound limit for Triton on what
-  // is accepted for dimension size (both contracting and free).
+  // Group parallel dimensions by root instruction to evaluate constraints per
+  // tiled root (supporting multi-output fusion). `padded_tile_sizes` omits
+  // `kReplica` dimensions, matching `TilingSpace::GetCandidateTilings` and
+  // `TilingSpace::IsSatisfiedBy`.
+  llvm::SmallVector<llvm::SmallVector<std::pair<size_t, int64_t>, 4>, 2>
+      root_dim_groups;
+  const HloInstruction* current_root = nullptr;
+  size_t tile_size_idx = 0;
   for (const auto& [idx, dim] : llvm::enumerate(dimensions)) {
+    if (dim.type == TilingSpace::DimensionSemantics::kReplica) {
+      continue;
+    }
+    CHECK_LT(tile_size_idx, padded_tile_sizes.size());
+    const int64_t tile_size = padded_tile_sizes[tile_size_idx++];
+
+    // Hardware MMA limits for Dot / ScaledDot / RaggedDot instructions.
+    // TODO(b/393299275): There is also a lower bound limit for Triton on what
+    // is accepted for dimension size (both contracting and free).
     // A ragged-dot's group dimension is always tiled at 1, so no dimension
     // needs to be excluded here.
     if (dim.hlo != nullptr && (dim.hlo->opcode() == HloOpcode::kDot ||
                                dim.hlo->opcode() == HloOpcode::kScaledDot ||
                                dim.hlo->opcode() == HloOpcode::kRaggedDot)) {
-      if (padded_tile_sizes[idx] > kMaxMMADimSize) {
+      if (tile_size > kMaxMMADimSize) {
         return Decision::Forbid(absl::StrCat(
-            "Tile size ", padded_tile_sizes[idx], " for dimension ", idx,
-            " of ", dim.hlo->name(), " exceeds the maximum MMA dimension size ",
+            "Tile size ", tile_size, " for dimension ", idx, " of ",
+            dim.hlo->name(), " exceeds the maximum MMA dimension size ",
             kMaxMMADimSize, "."));
       }
     }
-  }
-
-  // Group parallel dimensions by root instruction to evaluate constraints per
-  // tiled root (supporting multi-output fusion).
-  llvm::SmallVector<llvm::SmallVector<size_t, 4>, 2> root_dim_groups;
-  const HloInstruction* current_root = nullptr;
-  for (const auto& [idx, dim] : llvm::enumerate(dimensions)) {
     if (dim.type == TilingSpace::DimensionSemantics::kParallel) {
       if (root_dim_groups.empty() || dim.hlo != current_root) {
         root_dim_groups.push_back({});
         current_root = dim.hlo;
       }
-      root_dim_groups.back().push_back(idx);
+      root_dim_groups.back().emplace_back(idx, tile_size);
     }
   }
+  CHECK_EQ(tile_size_idx, padded_tile_sizes.size());
 
   const uint64_t grid_limit = device_info.block_dim_limit().x;
 
-  for (const auto& dim_indices : root_dim_groups) {
+  for (const auto& dim_group : root_dim_groups) {
     int64_t root_product = 1;
     uint64_t num_blocks = 1;
 
-    for (size_t idx : dim_indices) {
+    for (const auto& [idx, tile_size] : dim_group) {
       const auto& dim = dimensions[idx];
-      int64_t tile_size = padded_tile_sizes[idx];
 
       // Overflow check on cumulative root product.
       if (tile_size > kMaxTensorNumElements / root_product) {
