@@ -43,7 +43,8 @@ absl::StatusOr<std::unique_ptr<CustomCallThunk>> DeserializeSelectKThunkProto(
     Thunk::ThunkInfo thunk_info, const SelectKThunkProto& proto,
     absl::Span<const BufferAllocation> buffer_allocations,
     absl::string_view platform_name,
-    const stream_executor::GpuComputeCapability& gpu_compute_capability) {
+    const stream_executor::TargetGpuComputeCapability&
+        target_compute_capability) {
   if (proto.args_size() != 4) {
     return absl::InvalidArgumentError(absl::StrFormat(
         "SelectKThunkProto expects exactly 4 buffer arguments, got %d",
@@ -83,7 +84,8 @@ absl::StatusOr<std::unique_ptr<CustomCallThunk>> DeserializeSelectKThunkProto(
   return CustomCallThunk::Create(
       std::move(thunk_info), std::string(kTopKCustomCallTarget),
       std::move(operands), std::move(results), /*attributes=*/{},
-      /*called_computation=*/nullptr, platform_name, gpu_compute_capability);
+      /*called_computation=*/nullptr, platform_name,
+      target_compute_capability.ToLegacy());
 }
 
 }  // namespace xla::gpu
