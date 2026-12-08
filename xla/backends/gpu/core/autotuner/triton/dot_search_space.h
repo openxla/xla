@@ -91,7 +91,7 @@ class TritonDotFusionSearchSpace {
   // consider while generating the search space.
   struct ConfigWithNotes {
     TritonGemmConfig config;
-    // Fewer result tiles than GetMinResultTilesForOccupancy().
+    // Too few result tiles to keep the cores this dot can use busy.
     bool not_enough_tiles = false;
 
     std::string ToString() const { return config.ToString(); }
@@ -154,9 +154,6 @@ class TritonDotFusionSearchSpace {
 
   // Computes the number of result tiles we would have for a given output tile.
   int64_t GetNumResultTiles(OutputTile output_tile) const;
-
-  // Result tiles below which idle cores cost the dot throughput.
-  int64_t GetMinResultTilesForOccupancy() const;
 
   // Decides if the problem is small enough so it makes sense to trade off
   // compute for occupancy efficiency.

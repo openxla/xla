@@ -441,13 +441,6 @@ int64_t TritonDotFusionSearchSpace::GetNumResultTiles(
          CeilOfRatio<int64_t>(rhs_parallel_size_, output_tile.rhs_dim);
 }
 
-int64_t TritonDotFusionSearchSpace::GetMinResultTilesForOccupancy() const {
-  // Roofline: with t busy cores the math dominates the memory traffic only
-  // while t < core_count * arithmetic_intensity / ridge_point.
-  return static_cast<int64_t>(
-      std::ceil(device_description_.core_count() * GetComputeIntensityRatio()));
-}
-
 int TritonDotFusionSearchSpace::GetMaxWarpsPerCta(OutputTile tile) const {
   // A single mma instruction is of output shape at least 16x8 (the same
   // also holds for wgmma: the warp-group level instruction is at least
@@ -537,7 +530,10 @@ void TritonDotFusionSearchSpace::AddOutputTilings(
     const ConfigWithNotes& config,
     std::vector<ConfigWithNotes>& updated_configs) const {
   ConfigWithNotes new_config = config;
-  const int64_t min_result_tiles = GetMinResultTilesForOccupancy();
+  // Roofline: with t busy cores the math dominates the memory traffic only
+  // while t < core_count * arithmetic_intensity / ridge_point.
+  const int64_t min_result_tiles = static_cast<int64_t>(
+      std::ceil(device_description_.core_count() * GetComputeIntensityRatio()));
   for (int m = min_out_tile_.lhs_dim; m <= max_out_tile_.lhs_dim; m *= 2) {
     int min_n = min_out_tile_.rhs_dim;
     int max_n = max_out_tile_.rhs_dim;
