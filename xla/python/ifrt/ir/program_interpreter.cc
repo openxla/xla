@@ -461,7 +461,7 @@ struct CallLoadedExecutableOpState {
               ArrayState{
                   /*array=*/std::move(copied_pinned_host_inputs[idx]),
                   /*can_be_donated=*/false,
-              };
+          };
         }
       }
     }
