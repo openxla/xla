@@ -567,7 +567,7 @@ GpuExecutableVaRemapAllocator::GpuExecutableVaRemapAllocator(
     const Shape& result_shape, const DebugOptions* debug_options,
     ThunkExecutor* thunk_executor, int num_devices)
     : GpuExecutableBufferAllocator(module_name, allocations, result_shape,
-                                   debug_options, thunk_executor, num_devices),
+                                   debug_options, thunk_executor),
       remappings_(num_devices) {
   // Allocation colors are matched against the VMM allocator's memory spaces.
   static_assert(Layout::kHostMemorySpace ==
@@ -583,7 +583,7 @@ GpuExecutableVaRemapAllocator::GpuExecutableVaRemapAllocator(
   ForEachCommandBufferAllocation(
       allocations, thunk_executor,
       [&](BufferAllocation::Index index, const BufferAllocation& allocation) {
-        if (allocation.is_constant() || allocation.is_persistent()) {
+        if (allocation.is_constant()) {
           // Collected by the base class.
           return;
         }
@@ -704,8 +704,7 @@ void GpuExecutableVaRemapAllocator::TransitionProfiledRemapping(
     remapping->phase = Remapping::ProfilePhase::kDisabled;
     XLA_VLOG_DEVICE(1, device_ordinal) << absl::StreamFormat(
         "VA remapping: module %s profile found no stable command buffer "
-        "allocations; passing only constants and persistent buffers as "
-        "persistent",
+        "allocations; passing only constants as persistent",
         module_name());
     return;
   }
@@ -803,8 +802,7 @@ GpuExecutableVaRemapAllocator::CreateExecutionScope(
     }
     if (remapping->phase == Remapping::ProfilePhase::kDisabled) {
       // Nothing to remap for this executor; behave like a scope without
-      // remapping, which passes only constants and persistent buffers as
-      // persistent.
+      // remapping, which passes only constants as persistent.
       return scope_without_remapping();
     }
   }

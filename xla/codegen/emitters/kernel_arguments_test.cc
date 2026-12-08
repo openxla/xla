@@ -894,11 +894,7 @@ TEST(BufferAlignmentTest, ForAllocationSelectsAlignmentByAllocationKind) {
   constant.set_constant(true);
   EXPECT_EQ(kAlignment.ForAllocation(constant), 64);
 
-  BufferAllocation persistent(/*index=*/2, /*size=*/16, /*color=*/0);
-  persistent.set_persistent(true);
-  EXPECT_EQ(kAlignment.ForAllocation(persistent), 256);
-
-  BufferAllocation temporary(/*index=*/3, /*size=*/16, /*color=*/0);
+  BufferAllocation temporary(/*index=*/2, /*size=*/16, /*color=*/0);
   EXPECT_EQ(kAlignment.ForAllocation(temporary), 256);
 }
 }  // namespace
