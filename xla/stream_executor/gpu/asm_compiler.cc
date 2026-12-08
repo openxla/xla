@@ -36,7 +36,7 @@ namespace stream_executor {
 absl::StatusOr<std::vector<uint8_t>> BundleGpuAsm(
     std::vector<HsacoImage> images) {
   clang::OffloadBundlerConfig config;
-  config.FilesType = "o";
+  config.FilesType = "gch";
   // All targets bundled here are HIP device images; there is no host object
   // to bundle alongside them.
   config.AllowNoHost = true;
