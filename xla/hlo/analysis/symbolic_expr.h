@@ -76,6 +76,8 @@ class SymbolicExpr {
   std::string ToString(absl::Span<const std::string> dim_names,
                        absl::Span<const std::string> sym_names) const;
   int64_t Evaluate(absl::Span<const int64_t> variable_values) const;
+  int64_t Evaluate(absl::Span<const int64_t> variable_values,
+                   llvm::DenseMap<SymbolicExpr, int64_t>& cache) const;
 
   // Safely evaluates this expression, returning `std::nullopt` if the
   // expression is null or the result is undefined (e.g., division by zero or
@@ -83,6 +85,9 @@ class SymbolicExpr {
   // out of range of `variable_values`.
   std::optional<int64_t> SafeEvaluate(
       absl::Span<const int64_t> variable_values) const;
+  std::optional<int64_t> SafeEvaluate(
+      absl::Span<const int64_t> variable_values,
+      llvm::DenseMap<SymbolicExpr, std::optional<int64_t>>& cache) const;
 
   SymbolicExpr ReplaceVariables(
       absl::Span<const SymbolicExpr> substitutions) const;
@@ -98,27 +103,47 @@ class SymbolicExpr {
       absl::Span<const SymbolicExpr> sym_replacements = {},
       std::optional<int64_t> num_old_dims = std::nullopt,
       std::optional<int64_t> num_new_dims = std::nullopt) const;
+  SymbolicExpr ReplaceDimsAndSymbols(
+      absl::Span<const SymbolicExpr> dim_replacements,
+      absl::Span<const SymbolicExpr> sym_replacements,
+      std::optional<int64_t> num_old_dims, std::optional<int64_t> num_new_dims,
+      llvm::DenseMap<SymbolicExpr, SymbolicExpr>& cache) const;
 
   SymbolicExpr Canonicalize() const;
+  SymbolicExpr Canonicalize(
+      llvm::DenseMap<SymbolicExpr, SymbolicExpr>& cache) const;
 
   /// Sparse replace method. Replace `expr` by `replacement` and return the
   /// modified expression tree.
   SymbolicExpr Replace(SymbolicExpr expr, SymbolicExpr replacement) const;
+  SymbolicExpr Replace(SymbolicExpr expr, SymbolicExpr replacement,
+                       llvm::DenseMap<SymbolicExpr, SymbolicExpr>& cache) const;
 
   /// Sparse replace method. If `*this` appears in `map` replaces it by
   /// `map[*this]` and return the modified expression tree. Otherwise traverse
   /// `*this` and apply replace with `map` on its subexpressions.
   SymbolicExpr Replace(
       const llvm::DenseMap<SymbolicExpr, SymbolicExpr>& replacements) const;
+  SymbolicExpr Replace(
+      const llvm::DenseMap<SymbolicExpr, SymbolicExpr>& replacements,
+      llvm::DenseMap<SymbolicExpr, SymbolicExpr>& cache) const;
 
   void GetUsedVariables(llvm::DenseSet<VariableID>& used_vars) const;
+  void GetUsedVariables(llvm::DenseSet<VariableID>& used_vars,
+                        llvm::DenseSet<SymbolicExpr>& visited) const;
 
-  // Returns true if this expression depends on the given variable.
+  // Returns true if this expression depends on the given variable. `visited`
+  // caches subexpressions known not to depend on `var_id` and must only be
+  // shared across queries for the same `var_id`.
   bool IsFunctionOfVariable(VariableID var_id) const;
+  bool IsFunctionOfVariable(VariableID var_id,
+                            llvm::DenseSet<SymbolicExpr>& visited) const;
 
-  // Traverses the expression tree and calls the callback for each
+  // Traverses the expression DAG and calls the callback for each unique
   // subexpression in postorder.
   void Walk(const std::function<void(SymbolicExpr)>& callback) const;
+  void Walk(const std::function<void(SymbolicExpr)>& callback,
+            llvm::DenseSet<SymbolicExpr>& visited) const;
 
   // Return true if the expression is a multiple of `factor`.
   bool IsMultipleOf(int64_t factor) const;
