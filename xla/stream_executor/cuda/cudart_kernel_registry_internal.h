@@ -58,7 +58,9 @@ class KernelRegistry {
                                  absl::string_view name);
   absl::StatusOr<FatbinAndName> FindFatbinAndName(const void* host_fun) const;
   absl::StatusOr<ResolvedKernel> FindCudaRuntimeKernel(
-      const void* host_fun, const CudaComputeCapability& compute_capability);
+      const void* host_fun, const DeviceCudaComputeCapability& device_cc);
+  absl::StatusOr<ResolvedKernel> FindCudaRuntimeKernel(
+      const void* host_fun, const TargetCudaComputeCapability& target_cc);
 
  private:
   struct RegisteredKernel {
@@ -68,15 +70,24 @@ class KernelRegistry {
   struct CubinCacheKey {
     const uint8_t* fatbin_data;
     size_t fatbin_size;
-    CudaComputeCapability compute_capability;
+    // Distinguishes device lookups (which may pick an accelerated CUBIN for a
+    // matching (major, minor)) from AOT target lookups (which require exact
+    // SASS compatibility).
+    bool is_target = false;
+    TargetCudaComputeCapability compute_capability;
 
     bool operator==(const CubinCacheKey&) const = default;
     template <typename H>
     friend H AbslHashValue(H state, const CubinCacheKey& key) {
       return H::combine(std::move(state), key.fatbin_data, key.fatbin_size,
-                        key.compute_capability);
+                        key.is_target, key.compute_capability);
     }
   };
+
+  template <typename LookupFn>
+  absl::StatusOr<ResolvedKernel> FindCudaRuntimeKernelImpl(
+      const void* host_fun, bool is_target,
+      const TargetCudaComputeCapability& cache_cc, LookupFn&& lookup_cubin);
 
   mutable absl::Mutex mutex_;
   absl::flat_hash_map<void**, absl::Span<const uint8_t>> fatbin_map_

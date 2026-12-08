@@ -61,8 +61,9 @@ class AMDGPUCompiler : public GpuCompiler {
   absl::StatusOr<BackendCompileResult> CompileTargetBinary(
       const HloModuleConfig& module_config, llvm::Module* llvm_module,
       absl::string_view kernel_fingerprint,
-      const se::DeviceDescription& device_description, bool relocatable,
-      const HloModule* debug_module, std::optional<int> shard_number) override;
+      const se::TargetGpuComputeCapability& target_compute_capability,
+      bool relocatable, const HloModule* debug_module,
+      std::optional<int> shard_number) override;
 
  private:
   AMDGPUCompiler(const AMDGPUCompiler&) = delete;

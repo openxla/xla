@@ -215,7 +215,8 @@ std::optional<int> TryComputeStaticHistogramBlocksPerSm(
     candidates[num_candidates++] = {major, minor};
   };
   add_candidate(cc.major, cc.minor);
-  add_candidate(attrs.compute_capability.major, attrs.compute_capability.minor);
+  add_candidate(attrs.compute_capability.major_version(),
+                attrs.compute_capability.minor_version());
   add_candidate(cc.major, 0);
 
   for (size_t i = 0; i < num_candidates; ++i) {

@@ -40,7 +40,6 @@ xla_cc_binary(
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/target_lowering:load_ir_module",
         "//xla/backends/gpu/target_lowering:nvptx_backend",
-        "//xla/stream_executor:device_description",
         "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/tsl/util:command_line_flags",
         "@com_google_absl//absl/status",
