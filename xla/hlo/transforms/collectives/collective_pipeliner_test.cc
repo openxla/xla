@@ -27,16 +27,24 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/log_severity.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
+#include "absl/log/globals.h"
+#include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
+#include "xla/array3d.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
+#include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -54,6 +62,7 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/hlo/utils/hlo_matchers.h"
 #include "xla/hlo/utils/hlo_query.h"
+#include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/hlo_module_config.h"
@@ -63,6 +72,7 @@ limitations under the License.
 #include "xla/service/scheduling_annotations_util.h"
 #include "xla/side_effect_util.h"
 #include "xla/tsl/platform/logging.h"
+#include "xla/types.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -7506,6 +7516,406 @@ ENTRY entry {
   AliasInfo alias_info;
   EXPECT_THAT(HloAliasAnalysis::Run(module.get(), &alias_info),
               absl_testing::IsOk());
+}
+
+// In-place gradient accumulation over a scanned layer stack, after SPMD
+// partitioning: the per-layer gradient is reduce-scattered (all-reduce +
+// dynamic-slice at this point of the GPU pipeline), converted and added to the
+// slab of the running accumulator that the loop then overwrites.
+constexpr absl::string_view kReadModifyWriteHlo = R"(
+HloModule module
+
+add {
+  lhs = bf16[] parameter(0)
+  rhs = bf16[] parameter(1)
+  ROOT add = bf16[] add(lhs, rhs)
+}
+
+while_cond {
+  param = (s32[], f32[4,8,128], bf16[4,16,128]) parameter(0)
+  gte = s32[] get-tuple-element(param), index=0
+  c4 = s32[] constant(4)
+  ROOT cmp = pred[] compare(gte, c4), direction=LT
+}
+
+while_body {
+  param = (s32[], f32[4,8,128], bf16[4,16,128]) parameter(0)
+  i = s32[] get-tuple-element(param), index=0
+  acc = f32[4,8,128] get-tuple-element(param), index=1
+  x = bf16[4,16,128] get-tuple-element(param), index=2
+  c0 = s32[] constant(0)
+  c1 = s32[] constant(1)
+  c3 = s32[] constant(3)
+  next_i = s32[] add(i, c1)
+  idx = s32[] subtract(c3, i)
+  xs = bf16[1,16,128] dynamic-slice(x, idx, c0, c0), dynamic_slice_sizes={1,16,128}
+  g = bf16[1,16,128] multiply(xs, xs)
+  ar = bf16[1,16,128] all-reduce(g), replica_groups={}, to_apply=add, channel_id=1
+  pid = u32[] partition-id()
+  pid_s32 = s32[] convert(pid)
+  c8 = s32[] constant(8)
+  off = s32[] multiply(pid_s32, c8)
+  rs = bf16[1,8,128] dynamic-slice(ar, c0, off, c0), dynamic_slice_sizes={1,8,128}
+  cvt = f32[1,8,128] convert(rs)
+  old = f32[1,8,128] dynamic-slice(acc, idx, c0, c0), dynamic_slice_sizes={1,8,128}
+  sum = f32[1,8,128] add(old, cvt)
+  dus = f32[4,8,128] dynamic-update-slice(acc, sum, idx, c0, c0)
+  ROOT tuple = (s32[], f32[4,8,128], bf16[4,16,128]) tuple(next_i, dus, x)
+}
+
+ENTRY entry {
+  c0 = s32[] constant(0)
+  p0 = f32[4,8,128] parameter(0)
+  p1 = bf16[4,16,128] parameter(1)
+  tuple = (s32[], f32[4,8,128], bf16[4,16,128]) tuple(c0, p0, p1)
+  while = (s32[], f32[4,8,128], bf16[4,16,128]) while(tuple), condition=while_cond, body=while_body
+  ROOT gte1 = f32[4,8,128] get-tuple-element(while), index=1
+}
+)";
+
+// A read-modify-write accumulation in which the pipelined op has the same
+// shape as the update, so that reuse_pipelined_op_buffer would apply.
+constexpr absl::string_view kSameShapeReadModifyWriteHlo = R"(
+HloModule module
+
+while_cond {
+  param = (s32[], f32[4,8,128], f32[4,8,128]) parameter(0)
+  gte = s32[] get-tuple-element(param), index=0
+  c4 = s32[] constant(4)
+  ROOT cmp = pred[] compare(gte, c4), direction=LT
+}
+
+while_body {
+  param = (s32[], f32[4,8,128], f32[4,8,128]) parameter(0)
+  i = s32[] get-tuple-element(param), index=0
+  acc = f32[4,8,128] get-tuple-element(param), index=1
+  x = f32[4,8,128] get-tuple-element(param), index=2
+  c0 = s32[] constant(0)
+  c1 = s32[] constant(1)
+  next_i = s32[] add(i, c1)
+  xs = f32[1,8,128] dynamic-slice(x, i, c0, c0), dynamic_slice_sizes={1,8,128}
+  g = f32[1,8,128] multiply(xs, xs)
+  ar = f32[1,8,128] negate(g)
+  old = f32[1,8,128] dynamic-slice(acc, i, c0, c0), dynamic_slice_sizes={1,8,128}
+  sum = f32[1,8,128] add(old, ar)
+  dus = f32[4,8,128] dynamic-update-slice(acc, sum, i, c0, c0)
+  ROOT tuple = (s32[], f32[4,8,128], f32[4,8,128]) tuple(next_i, dus, x)
+}
+
+ENTRY entry {
+  c0 = s32[] constant(0)
+  p0 = f32[4,8,128] parameter(0)
+  p1 = f32[4,8,128] parameter(1)
+  tuple = (s32[], f32[4,8,128], f32[4,8,128]) tuple(c0, p0, p1)
+  while = (s32[], f32[4,8,128], f32[4,8,128]) while(tuple), condition=while_cond, body=while_body
+  ROOT gte1 = f32[4,8,128] get-tuple-element(while), index=1
+}
+)";
+
+// A read-modify-write accumulation into a 2-slab buffer whose read also feeds
+// a running sum that stays in the loop. The loop runs 4 iterations with
+// idx = i, so the dynamic-update-slice clamps iterations 1..3 onto slab 1.
+constexpr absl::string_view kReadModifyWriteWithOtherUserHlo = R"(
+HloModule module
+
+while_cond {
+  param = (s32[], f32[2,8,128], f32[4,8,128], f32[1,8,128]) parameter(0)
+  gte = s32[] get-tuple-element(param), index=0
+  c4 = s32[] constant(4)
+  ROOT cmp = pred[] compare(gte, c4), direction=LT
+}
+
+while_body {
+  param = (s32[], f32[2,8,128], f32[4,8,128], f32[1,8,128]) parameter(0)
+  i = s32[] get-tuple-element(param), index=0
+  acc = f32[2,8,128] get-tuple-element(param), index=1
+  x = f32[4,8,128] get-tuple-element(param), index=2
+  run = f32[1,8,128] get-tuple-element(param), index=3
+  c0 = s32[] constant(0)
+  c1 = s32[] constant(1)
+  next_i = s32[] add(i, c1)
+  xs = f32[1,8,128] dynamic-slice(x, i, c0, c0), dynamic_slice_sizes={1,8,128}
+  g = f32[1,8,128] multiply(xs, xs)
+  ar = f32[1,8,128] negate(g)
+  cvt = f32[1,8,128] add(ar, ar)
+  old = f32[1,8,128] dynamic-slice(acc, i, c0, c0), dynamic_slice_sizes={1,8,128}
+  sum = f32[1,8,128] add(old, cvt)
+  dus = f32[2,8,128] dynamic-update-slice(acc, sum, i, c0, c0)
+  run2 = f32[1,8,128] add(run, old)
+  ROOT tuple = (s32[], f32[2,8,128], f32[4,8,128], f32[1,8,128]) tuple(next_i, dus, x, run2)
+}
+
+ENTRY entry {
+  c0 = s32[] constant(0)
+  p0 = f32[2,8,128] parameter(0)
+  p1 = f32[4,8,128] parameter(1)
+  p2 = f32[1,8,128] parameter(2)
+  tuple = (s32[], f32[2,8,128], f32[4,8,128], f32[1,8,128]) tuple(c0, p0, p1, p2)
+  while = (s32[], f32[2,8,128], f32[4,8,128], f32[1,8,128]) while(tuple), condition=while_cond, body=while_body
+  gte1 = f32[2,8,128] get-tuple-element(while), index=1
+  gte3 = f32[1,8,128] get-tuple-element(while), index=3
+  ROOT t = (f32[2,8,128], f32[1,8,128]) tuple(gte1, gte3)
+}
+)";
+
+Literal MakeF32R3(int64_t a, int64_t b, int64_t c, float scale) {
+  Array3D<float> arr(a, b, c);
+  arr.Each([&](absl::Span<const int64_t> idx, float* v) {
+    *v =
+        scale * static_cast<float>((idx[0] * 7 + idx[1] * 3 + idx[2]) % 11 - 5);
+  });
+  return LiteralUtil::CreateR3FromArray3D<float>(arr);
+}
+
+// Forward-pipelines `negate` in `hlo` (so that HloEvaluator can run the loop)
+// and checks that the result matches that of the unmodified module.
+void ExpectForwardPipeliningPreservesResult(absl::string_view hlo,
+                                            HloPredicate reuse_output_buffer,
+                                            absl::Span<const Literal> args,
+                                            bool expect_changed = true) {
+  ASSERT_OK_AND_ASSIGN(auto reference, ParseAndReturnUnverifiedModule(hlo));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo));
+  EXPECT_THAT(
+      RunOptimizer(module.get(), /*last_run=*/true,
+                   /*level_to_operate_on=*/0,
+                   /*pipeline_use_tree=*/true,
+                   /*process_different_sized_ops=*/true,
+                   collective_pipeliner_utils::PipeliningDirection::kForward,
+                   HloPredicateIsOp<HloOpcode::kNegate>,
+                   /*acceptable_formatting=*/HloPredicateTrue,
+                   reuse_output_buffer),
+      absl_testing::IsOkAndHolds(expect_changed));
+  XLA_VLOG_LINES(1, module->ToString());
+  std::vector<const Literal*> arg_ptrs;
+  for (const Literal& arg : args) {
+    arg_ptrs.push_back(&arg);
+  }
+  HloEvaluator reference_evaluator;
+  ASSERT_OK_AND_ASSIGN(Literal expected,
+                       reference_evaluator.Evaluate(*reference, arg_ptrs));
+  HloEvaluator evaluator;
+  ASSERT_OK_AND_ASSIGN(Literal actual, evaluator.Evaluate(*module, arg_ptrs));
+  EXPECT_EQ(expected, actual);
+}
+
+std::vector<Literal> SameShapeReadModifyWriteArgs() {
+  std::vector<Literal> args;
+  args.push_back(MakeF32R3(4, 8, 128, 0.25f));
+  args.push_back(MakeF32R3(4, 8, 128, 1.0f));
+  return args;
+}
+
+TEST_F(CollectivePipelinerTest, ForwardPipelinesReadModifyWriteAccumulation) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(
+                                        kReadModifyWriteHlo, config_));
+  // The GPU reduce-scatter/all-reduce pipeliner configuration.
+  EXPECT_THAT(
+      RunOptimizer(module.get(), /*last_run=*/true,
+                   /*level_to_operate_on=*/0,
+                   /*pipeline_use_tree=*/true,
+                   /*process_different_sized_ops=*/true,
+                   collective_pipeliner_utils::PipeliningDirection::kForward,
+                   HloPredicateIsOp<HloOpcode::kAllReduce>,
+                   /*acceptable_formatting=*/HloPredicateTrue,
+                   /*reuse_pipelined_op_buffer=*/HloPredicateFalse),
+      absl_testing::IsOkAndHolds(true));
+  XLA_VLOG_LINES(1, module->ToString());
+  // After the loop: the last iteration's all-reduce, accumulated into the slab
+  // re-read from the loop output at the deferred index.
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(
+      root,
+      op::DynamicUpdateSlice(
+          op::GetTupleElement(op::While()),
+          op::Add(op::DynamicSlice(op::GetTupleElement(op::While()),
+                                   op::GetTupleElement(op::While()), _, _),
+                  op::Convert(op::DynamicSlice(op::AllReduce(), _, _, _))),
+          op::GetTupleElement(op::While()), _, _));
+  const HloInstruction* while_instr = hlo_query::FindInstruction(
+      module->entry_computation(), HloOpcode::kWhile);
+  ASSERT_NE(while_instr, nullptr);
+  // Loop state: the original 3 elements, the deferred index and the deferred
+  // all-reduce operand. The accumulator slab is not carried.
+  EXPECT_EQ(while_instr->shape().tuple_shapes().size(), 5);
+  const HloInstruction* body_root =
+      while_instr->while_body()->root_instruction();
+  const HloInstruction* param =
+      while_instr->while_body()->parameter_instruction(0);
+  EXPECT_THAT(
+      body_root->operand(1),
+      op::DynamicUpdateSlice(
+          op::GetTupleElement(param, 1),
+          op::Add(op::DynamicSlice(op::GetTupleElement(param, 1),
+                                   op::GetTupleElement(param, 3), _, _),
+                  op::Convert(op::DynamicSlice(op::AllReduce(), _, _, _))),
+          op::GetTupleElement(param, 3), _, _));
+}
+
+TEST_F(CollectivePipelinerTest, ReadModifyWriteMatchesReference) {
+  std::string hlo(kReadModifyWriteHlo);
+  absl::StrReplaceAll(
+      {{"ar = bf16[1,16,128] all-reduce(g), replica_groups={}, "
+        "to_apply=add, channel_id=1",
+        "ar = bf16[1,16,128] negate(g)"},
+       {"pid = u32[] partition-id()", "pid = u32[] constant(1)"}},
+      &hlo);
+  Array3D<bfloat16> x(4, 16, 128);
+  x.Each([](absl::Span<const int64_t> idx, bfloat16* v) {
+    *v = static_cast<bfloat16>(
+        static_cast<float>((idx[0] * 7 + idx[1] * 3 + idx[2]) % 11) - 5.0f);
+  });
+  std::vector<Literal> args;
+  args.push_back(MakeF32R3(4, 8, 128, 0.25f));
+  args.push_back(LiteralUtil::CreateR3FromArray3D<bfloat16>(x));
+  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse, args);
+}
+
+TEST_F(CollectivePipelinerTest, ReadModifyWriteSameShapeMatchesReference) {
+  ExpectForwardPipeliningPreservesResult(kSameShapeReadModifyWriteHlo,
+                                         HloPredicateFalse,
+                                         SameShapeReadModifyWriteArgs());
+}
+
+// Reusing the output buffer slab to carry the pipelined op's operand would
+// clobber the slab that the deferred update re-reads, so the request is
+// ignored.
+TEST_F(CollectivePipelinerTest,
+       ReadModifyWriteWithReuseOutputBufferMatchesReference) {
+  ExpectForwardPipeliningPreservesResult(kSameShapeReadModifyWriteHlo,
+                                         HloPredicateTrue,
+                                         SameShapeReadModifyWriteArgs());
+}
+
+TEST_F(CollectivePipelinerTest,
+       ReadModifyWriteIgnoringReuseOutputBufferIsLogged) {
+  const int old_level = absl::SetVLogLevel("collective_pipeliner", 1);
+  absl::Cleanup restore_vlog_level = [old_level] {
+    absl::SetVLogLevel("collective_pipeliner", old_level);
+  };
+  for (const bool reuse : {true, false}) {
+    SCOPED_TRACE(reuse ? "reuse requested" : "reuse not requested");
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _,
+                         ::testing::HasSubstr("not reusing the output buffer")))
+        .Times(reuse ? 1 : 0);
+    log.StartCapturingLogs();
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(
+                                          kSameShapeReadModifyWriteHlo));
+    EXPECT_THAT(
+        RunOptimizer(module.get(), /*last_run=*/true,
+                     /*level_to_operate_on=*/0, /*pipeline_use_tree=*/true,
+                     /*process_different_sized_ops=*/true,
+                     collective_pipeliner_utils::PipeliningDirection::kForward,
+                     HloPredicateIsOp<HloOpcode::kNegate>,
+                     /*acceptable_formatting=*/HloPredicateTrue,
+                     reuse ? HloPredicateTrue : HloPredicateFalse),
+        absl_testing::IsOkAndHolds(true));
+  }
+}
+
+// A read-modify-write read whose value is also used by an op that stays in
+// the loop would be consumed at a different point than the deferred update,
+// so it is not pipelined, whether or not the update index is clamped.
+TEST_F(CollectivePipelinerTest,
+       NoForwardPipeliningOfReadModifyWriteReadWithOtherUsers) {
+  for (const int64_t num_slabs : {2, 4}) {
+    SCOPED_TRACE(absl::StrCat("num_slabs=", num_slabs));
+    std::string hlo(kReadModifyWriteWithOtherUserHlo);
+    absl::StrReplaceAll(
+        {{"f32[2,8,128]", absl::StrCat("f32[", num_slabs, ",8,128]")}}, &hlo);
+    std::vector<Literal> args;
+    args.push_back(MakeF32R3(num_slabs, 8, 128, 0.25f));
+    args.push_back(MakeF32R3(4, 8, 128, 1.0f));
+    args.push_back(MakeF32R3(1, 8, 128, 0.5f));
+    ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse, args,
+                                           /*expect_changed=*/false);
+  }
+}
+
+// Consecutive iterations update the same (clamped) slab. This is exact because
+// the slab is re-read at the deferred point, right before it is written.
+TEST_F(CollectivePipelinerTest, ReadModifyWriteClampedIndexMatchesReference) {
+  std::string hlo(kReadModifyWriteWithOtherUserHlo);
+  absl::StrReplaceAll({{"run2 = f32[1,8,128] add(run, old)",
+                        "run2 = f32[1,8,128] add(run, run)"}},
+                      &hlo);
+  std::vector<Literal> args;
+  args.push_back(MakeF32R3(2, 8, 128, 0.25f));
+  args.push_back(MakeF32R3(4, 8, 128, 1.0f));
+  args.push_back(MakeF32R3(1, 8, 128, 0.5f));
+  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse, args);
+}
+
+// With a trip count of 2, the index of the rotated loop only takes one value.
+TEST_F(CollectivePipelinerTest, ReadModifyWriteTripCountTwoMatchesReference) {
+  std::string hlo(kSameShapeReadModifyWriteHlo);
+  absl::StrReplaceAll({{"c4 = s32[] constant(4)", "c4 = s32[] constant(2)"}},
+                      &hlo);
+  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse,
+                                         SameShapeReadModifyWriteArgs());
+}
+
+// Two pipelined ops accumulated into the same slab.
+TEST_F(CollectivePipelinerTest,
+       ReadModifyWriteTwoPipelinedOpsOneSlabMatchesReference) {
+  std::string hlo(kSameShapeReadModifyWriteHlo);
+  absl::StrReplaceAll(
+      {{"sum = f32[1,8,128] add(old, ar)",
+        "ar2 = f32[1,8,128] negate(xs)\n  acc1 = f32[1,8,128] add(old, ar)\n"
+        "  sum = f32[1,8,128] add(acc1, ar2)"}},
+      &hlo);
+  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse,
+                                         SameShapeReadModifyWriteArgs());
+}
+
+// Two separate (not CSEd) reads of the slab.
+TEST_F(CollectivePipelinerTest, ReadModifyWriteTwoReadsMatchesReference) {
+  std::string hlo(kSameShapeReadModifyWriteHlo);
+  absl::StrReplaceAll(
+      {{"sum = f32[1,8,128] add(old, ar)",
+        "old2 = f32[1,8,128] dynamic-slice(acc, i, c0, c0), "
+        "dynamic_slice_sizes={1,8,128}\n  acc1 = f32[1,8,128] add(old, ar)\n"
+        "  sum = f32[1,8,128] multiply(acc1, old2)"}},
+      &hlo);
+  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse,
+                                         SameShapeReadModifyWriteArgs());
+}
+
+// The index of a reverse scan as JAX emits it: select(r < 0, r + 4, r) with
+// r = 3 - i.
+TEST_F(CollectivePipelinerTest,
+       ReadModifyWriteReverseScanIndexMatchesReference) {
+  std::string hlo(kSameShapeReadModifyWriteHlo);
+  absl::StrReplaceAll(
+      {{"next_i = s32[] add(i, c1)",
+        "next_i = s32[] add(i, c1)\n  c3 = s32[] constant(3)\n"
+        "  r = s32[] subtract(c3, i)\n  lt = pred[] compare(r, c0), "
+        "direction=LT\n  c4b = s32[] constant(4)\n  rw = s32[] add(r, c4b)\n"
+        "  idx = s32[] select(lt, rw, r)"},
+       {"old = f32[1,8,128] dynamic-slice(acc, i, c0, c0)",
+        "old = f32[1,8,128] dynamic-slice(acc, idx, c0, c0)"},
+       {"dynamic-update-slice(acc, sum, i, c0, c0)",
+        "dynamic-update-slice(acc, sum, idx, c0, c0)"}},
+      &hlo);
+  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse,
+                                         SameShapeReadModifyWriteArgs());
+}
+
+// Every iteration accumulates into the same slab (the index is not a constant
+// but does not change). This is exact because the read is only consumed by
+// the deferred formatting ops.
+TEST_F(CollectivePipelinerTest, ReadModifyWriteInvariantIndexMatchesReference) {
+  std::string hlo(kSameShapeReadModifyWriteHlo);
+  absl::StrReplaceAll({{"next_i = s32[] add(i, c1)",
+                        "next_i = s32[] add(i, c1)\n  c3 = s32[] constant(3)\n"
+                        "  idx = s32[] add(c3, c0)"},
+                       {"old = f32[1,8,128] dynamic-slice(acc, i, c0, c0)",
+                        "old = f32[1,8,128] dynamic-slice(acc, idx, c0, c0)"},
+                       {"dynamic-update-slice(acc, sum, i, c0, c0)",
+                        "dynamic-update-slice(acc, sum, idx, c0, c0)"}},
+                      &hlo);
+  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse,
+                                         SameShapeReadModifyWriteArgs());
 }
 
 }  // namespace
