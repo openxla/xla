@@ -20,6 +20,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "xla/python/ifrt/array.h"
@@ -40,7 +41,7 @@ namespace ifrt {
 class Client;
 
 class Bundle;
-using BundleRef = tsl::RCReference<Bundle>;
+using BundleRef = absl_nonnull tsl::RCReference<Bundle>;
 
 // A runtime-managed data structure that represents an ordered list of
 // `ValueRef`s.
@@ -64,8 +65,9 @@ class Bundle : public tsl::ReferenceCounted<Bundle>,
   virtual tsl::Future<> Delete() = 0;
 
   // Returns true iff the whole `Bundle` has been deleted or donated using
-  // `Delete()`, or `CopyArrays()`/`ReshardArrays()` with `kDonateInput`. This
-  // does not track whether the values in this `Bundle` have been deleted.
+  // `Delete()`, or `ConcatBundles()`/`GetValues()`/`Slice()`/`CopyArrays()`/
+  // `ReshardArrays()` with `kDonateInput`. This does not track whether the
+  // values in this `Bundle` have been deleted.
   virtual bool IsDeleted() const = 0;
 
   // Returns a string representation of this `Bundle`.

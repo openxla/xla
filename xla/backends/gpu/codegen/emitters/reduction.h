@@ -32,14 +32,14 @@ limitations under the License.
 #include "mlir/IR/ValueRange.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/emitters/reduction_base.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/backends/gpu/hlo/analysis/reduction_utils.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/service/gpu/launch_dimensions.h"
-#include "xla/service/gpu/reduction_utils.h"
 #include "xla/shape.h"
 
 namespace xla {
@@ -62,6 +62,10 @@ class ReductionFusion : public MlirKernelEmitter {
       int64_t root_index, mlir::MLIRContext* mlir_context) const override;
 
   LaunchDimensions launch_dimensions() const override;
+
+  const HloFusionAnalysis* fusion_analysis() const override {
+    return &analysis_;
+  }
 
   const ReductionGroups& GetGroups() const { return groups_; }
 

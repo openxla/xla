@@ -75,7 +75,7 @@ static StringRef GetClientBuilder(const Operator& op) {
 
   // Default case where the client builder method names closely follow the op
   // names in the dialect. For e.g., AddOp -> xla::Add method.
-  if (!kOpToXLABuilderMap->count(op_name)) {
+  if (!kOpToXLABuilderMap->contains(op_name)) {
     return op_name.drop_back(2);
   }
 
@@ -95,7 +95,8 @@ static void BuildOperator(const Operator& op, raw_ostream& os) {
     auto arg = op.getArg(index);
 
     // Emit an argument for an operand.
-    if (auto* operand_cst = arg.dyn_cast<NamedTypeConstraint*>()) {
+    if (auto* operand_cst =
+            llvm::dyn_cast_if_present<NamedTypeConstraint*>(arg)) {
       std::string xla_arg = "xla_arg_" + std::to_string(index);
       // Handle a non-variadic operand.
       if (!operand_cst->isVariableLength()) {
@@ -119,7 +120,7 @@ static void BuildOperator(const Operator& op, raw_ostream& os) {
     }
 
     // Otherwise, this is an attribute.
-    auto named_attr = arg.dyn_cast<NamedAttribute*>();
+    auto named_attr = llvm::dyn_cast_if_present<NamedAttribute*>(arg);
     os << "  auto xla_arg_" << index << " = "
        << GetDefaultAttrExport(*named_attr) << "(op.get"
        << convertToCamelFromSnakeCase(op.getArgName(index),
@@ -194,7 +195,7 @@ static bool OperatorWritersMain(raw_ostream& os, const RecordKeeper& records) {
         continue;
       }
 
-      if (custom_convert_op_names.count(def->getName().str()) > 0) {
+      if (custom_convert_op_names.contains(def->getName().str())) {
         continue;
       }
 
@@ -241,7 +242,7 @@ static bool OperatorWritersMain(raw_ostream& os, const RecordKeeper& records) {
          << "::" << op.getCppClassName() << ">(op)) {\n";
       os << "    return ";
 
-      if (custom_convert_op_names.count(def->getName().str()) > 0) {
+      if (custom_convert_op_names.contains(def->getName().str())) {
         os << op.getCppNamespace() << "::";
       }
 

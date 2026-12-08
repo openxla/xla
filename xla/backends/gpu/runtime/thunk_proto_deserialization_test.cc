@@ -29,10 +29,13 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/collective_kernel_thunk.h"
+#include "xla/backends/gpu/runtime/collective_kernel_thunk.pb.h"
+#include "xla/backends/gpu/runtime/collective_thunk.pb.h"
 #include "xla/backends/gpu/runtime/conditional_thunk.h"
 #include "xla/backends/gpu/runtime/copy_thunk.h"
 #include "xla/backends/gpu/runtime/custom_call_thunk.h"
@@ -1059,12 +1062,11 @@ TEST(ThunkProtoDeserializationTest, HostSendRecvThunksRoundTrip) {
               }
               buffer { buffer_allocation_index: 0 }
               channel_id: 123
-              async_events_unique_id: 1
             }
           }
           thunks {
             thunk_info {}
-            host_send_done_thunk { channel_id: 123 async_events_unique_id: 1 }
+            host_send_done_thunk { channel_id: 123 }
           }
           thunks {
             thunk_info {}
@@ -1077,12 +1079,11 @@ TEST(ThunkProtoDeserializationTest, HostSendRecvThunksRoundTrip) {
               }
               buffer { buffer_allocation_index: 0 }
               channel_id: 456
-              async_events_unique_id: 2
             }
           }
           thunks {
             thunk_info {}
-            host_recv_done_thunk { channel_id: 456 async_events_unique_id: 2 }
+            host_recv_done_thunk { channel_id: 456 }
           }
         }
       )pb");
@@ -1118,34 +1119,11 @@ TEST(ThunkProtoDeserializationTest, HostSendRecvThunksRoundTrip) {
       dynamic_cast<HostRecvDoneThunk*>(sequential_thunk->thunks()[3].get());
   ASSERT_NE(recv_done_thunk, nullptr);
 
-  EXPECT_TRUE(send_thunk->GetAsyncEventsUniqueId().has_value());
-  EXPECT_TRUE(send_done_thunk->GetAsyncEventsUniqueId().has_value());
-  EXPECT_EQ(send_thunk->GetAsyncEventsUniqueId(),
-            send_done_thunk->GetAsyncEventsUniqueId());
+  EXPECT_NE(send_thunk->async_events(), nullptr);
+  EXPECT_EQ(send_thunk->async_events(), send_done_thunk->async_events());
+  EXPECT_EQ(send_thunk->async_events(), recv_thunk->async_events());
+  EXPECT_EQ(send_thunk->async_events(), recv_done_thunk->async_events());
 
-  EXPECT_TRUE(recv_thunk->GetAsyncEventsUniqueId().has_value());
-  EXPECT_TRUE(recv_done_thunk->GetAsyncEventsUniqueId().has_value());
-  EXPECT_EQ(recv_thunk->GetAsyncEventsUniqueId(),
-            recv_done_thunk->GetAsyncEventsUniqueId());
-
-  // The unique id is regenerated on deserialization. Overwrite it with the
-  // original value for the purpose of the roundtrip test.
-  round_trip_proto.mutable_sequential_thunk()
-      ->mutable_thunks(0)
-      ->mutable_host_send_thunk()
-      ->set_async_events_unique_id(1);
-  round_trip_proto.mutable_sequential_thunk()
-      ->mutable_thunks(1)
-      ->mutable_host_send_done_thunk()
-      ->set_async_events_unique_id(1);
-  round_trip_proto.mutable_sequential_thunk()
-      ->mutable_thunks(2)
-      ->mutable_host_recv_thunk()
-      ->set_async_events_unique_id(2);
-  round_trip_proto.mutable_sequential_thunk()
-      ->mutable_thunks(3)
-      ->mutable_host_recv_done_thunk()
-      ->set_async_events_unique_id(2);
   EXPECT_THAT(round_trip_proto, EqualsProto(proto));
 }
 
@@ -1155,15 +1133,15 @@ TEST(ThunkProtoDeserializationTest, HostExecuteThunksRoundTrip) {
         thunk_info {}
         sequential_thunk {
           thunks {
-            thunk_info {}
+            thunk_info { thunk_id: 1 }
             host_execute_start_thunk {
               executable_proto { executable_type: EXECUTABLE_TYPE_NANORT }
-              async_events_unique_id: 123
+              async_events_unique_id: 139716164221072  # 0x7f1234567890
             }
           }
           thunks {
-            thunk_info {}
-            host_execute_done_thunk { async_events_unique_id: 123 }
+            thunk_info { thunk_id: 2 }
+            host_execute_done_thunk { async_events_unique_id: 139716164221072 }
           }
         }
       )pb");
@@ -1174,9 +1152,6 @@ TEST(ThunkProtoDeserializationTest, HostExecuteThunksRoundTrip) {
                             /*hlo_module=*/nullptr, kTestPlatformName,
                             se::GpuComputeCapability()));
 
-  ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
-
-  // Check that start and done thunks share the same async event id.
   const auto* sequential_thunk = dynamic_cast<SequentialThunk*>(thunk.get());
   ASSERT_NE(sequential_thunk, nullptr);
   ASSERT_EQ(sequential_thunk->thunks().size(), 2);
@@ -1189,21 +1164,74 @@ TEST(ThunkProtoDeserializationTest, HostExecuteThunksRoundTrip) {
       dynamic_cast<HostExecuteDoneThunk*>(sequential_thunk->thunks()[1].get());
   ASSERT_NE(done_thunk, nullptr);
 
-  EXPECT_TRUE(start_thunk->GetAsyncEventsUniqueId().has_value());
-  EXPECT_TRUE(done_thunk->GetAsyncEventsUniqueId().has_value());
-  EXPECT_EQ(start_thunk->GetAsyncEventsUniqueId(),
-            done_thunk->GetAsyncEventsUniqueId());
+  ASSERT_NE(start_thunk->async_events(), nullptr);
+  EXPECT_EQ(start_thunk->async_events(), done_thunk->async_events());
+  EXPECT_EQ(start_thunk->async_events()->unique_id(),
+            HostExecuteAsyncEvents::UniqueId(0x7f1234567890));
 
-  // The unique id is regenerated on deserialization. Overwrite it with the
-  // original value for the purpose of the roundtrip test.
-  round_trip_proto.mutable_sequential_thunk()
-      ->mutable_thunks(0)
-      ->mutable_host_execute_start_thunk()
-      ->set_async_events_unique_id(123);
-  round_trip_proto.mutable_sequential_thunk()
-      ->mutable_thunks(1)
-      ->mutable_host_execute_done_thunk()
-      ->set_async_events_unique_id(123);
+  ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
+  EXPECT_THAT(round_trip_proto, EqualsProto(proto));
+}
+
+TEST(ThunkProtoDeserializationTest, HostExecuteThunksTwoPairsRoundTrip) {
+  ThunkProto proto = ParseTextProtoOrDie<ThunkProto>(R"pb(
+    thunk_info {}
+    sequential_thunk {
+      thunks {
+        thunk_info { thunk_id: 7 }
+        host_execute_start_thunk {
+          executable_proto { executable_type: EXECUTABLE_TYPE_NANORT }
+          async_events_unique_id: 7
+        }
+      }
+      thunks {
+        thunk_info { thunk_id: 10 }
+        host_execute_done_thunk { async_events_unique_id: 9 }
+      }
+      thunks {
+        thunk_info { thunk_id: 9 }
+        host_execute_start_thunk {
+          executable_proto { executable_type: EXECUTABLE_TYPE_NANORT }
+          async_events_unique_id: 9
+        }
+      }
+      thunks {
+        thunk_info { thunk_id: 8 }
+        host_execute_done_thunk { async_events_unique_id: 7 }
+      }
+    }
+  )pb");
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Thunk> thunk,
+      DeserializeThunkProto(proto, /*buffer_allocations=*/{},
+                            /*hlo_module=*/nullptr, kTestPlatformName,
+                            se::GpuComputeCapability()));
+
+  const auto* sequential_thunk = dynamic_cast<SequentialThunk*>(thunk.get());
+  ASSERT_NE(sequential_thunk, nullptr);
+  ASSERT_EQ(sequential_thunk->thunks().size(), 4);
+
+  const auto* start1 =
+      dynamic_cast<HostExecuteStartThunk*>(sequential_thunk->thunks()[0].get());
+  const auto* done2 =
+      dynamic_cast<HostExecuteDoneThunk*>(sequential_thunk->thunks()[1].get());
+  const auto* start2 =
+      dynamic_cast<HostExecuteStartThunk*>(sequential_thunk->thunks()[2].get());
+  const auto* done1 =
+      dynamic_cast<HostExecuteDoneThunk*>(sequential_thunk->thunks()[3].get());
+  ASSERT_NE(start1, nullptr);
+  ASSERT_NE(done2, nullptr);
+  ASSERT_NE(start2, nullptr);
+  ASSERT_NE(done1, nullptr);
+
+  EXPECT_NE(start1->async_events(), nullptr);
+  EXPECT_NE(start2->async_events(), nullptr);
+  EXPECT_NE(start1->async_events(), start2->async_events());
+  EXPECT_EQ(done1->async_events(), start1->async_events());
+  EXPECT_EQ(done2->async_events(), start2->async_events());
+
+  ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
   EXPECT_THAT(round_trip_proto, EqualsProto(proto));
 }
 
@@ -1213,14 +1241,19 @@ TEST(ThunkProtoDeserializationTest, CustomKernelThunkRoundTrip) {
         thunk_info {}
         custom_kernel_thunk {
           custom_kernel {
-            name: "test_kernel"
             kernel_spec {
               ptx { data: "PTX" }
               arity: 1
             }
-            block_dims { coordinates { x: 1, y: 1, z: 1 } }
-            thread_dims { coordinates { x: 1, y: 1, z: 1 } }
-            shared_memory_bytes: 42
+            spec {
+              name: "test_kernel"
+              launch_dimensions {
+                block_counts { coordinates { x: 1, y: 1, z: 1 } }
+                thread_counts_per_block { coordinates { x: 1, y: 1, z: 1 } }
+              }
+              kernel_arguments {}
+              scratch_bytes: 42
+            }
           }
           args {
             slice { buffer_allocation_index: 0 }
@@ -1634,17 +1667,24 @@ TEST(ThunkProtoDeserializationTest, CollectiveKernelThunk) {
               should_memzero: false
               should_double_buffer: true
             }
-            argument_descriptors { type: KERNEL_ARG_TYPE_INPUT_BUFFER index: 0 }
+            # `type` is the old off-by-one field; `named_type` is the real type.
             argument_descriptors {
-              type: KERNEL_ARG_TYPE_OUTPUT_BUFFER
+              named_type: KERNEL_ARG_TYPE_INPUT_BUFFER
               index: 0
             }
             argument_descriptors {
-              type: KERNEL_ARG_TYPE_SCRATCH_BUFFER
+              type: KERNEL_ARG_TYPE_INPUT_BUFFER
+              named_type: KERNEL_ARG_TYPE_OUTPUT_BUFFER
               index: 0
             }
             argument_descriptors {
-              type: KERNEL_ARG_TYPE_SCRATCH_BUFFER
+              type: KERNEL_ARG_TYPE_INVOCATION_COUNT
+              named_type: KERNEL_ARG_TYPE_SCRATCH_BUFFER
+              index: 0
+            }
+            argument_descriptors {
+              type: KERNEL_ARG_TYPE_INVOCATION_COUNT
+              named_type: KERNEL_ARG_TYPE_SCRATCH_BUFFER
               index: 1
             }
             invocation_count_increment: 1
@@ -1702,6 +1742,103 @@ TEST(ThunkProtoDeserializationTest, CollectiveKernelThunk) {
   ASSERT_NE(kernel_thunk, nullptr);
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, kernel_thunk->ToProto());
   EXPECT_THAT(round_trip_proto, EqualsProto(proto));
+}
+
+// Returns a legacy `CollectiveKernelThunkProto` without a `kernel_spec` for an
+// S32 all-reduce of `input_size_bytes` across `num_devices` replicas.
+ThunkProto LegacyCollectiveKernelThunkProto(int64_t input_size_bytes,
+                                            int64_t num_devices) {
+  ThunkProto proto = ParseTextProtoOrDie<ThunkProto>(
+      R"pb(
+        thunk_info { profile_annotation: "profile_annotation" }
+        collective_kernel_thunk {
+          collective_config {
+            operand_element_type: S32
+            replica_groups {}
+            group_mode: COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA
+          }
+          buffers {
+            source_buffer {
+              slice { offset: 0 buffer_allocation_index: 0 }
+              shape {
+                element_type: S32
+                layout { minor_to_major: 0 }
+              }
+            }
+            destination_buffer {
+              slice { offset: 0 buffer_allocation_index: 1 }
+              shape {
+                element_type: S32
+                layout { minor_to_major: 0 }
+              }
+            }
+          }
+          collective_kernel_enabled: true
+          kernel_name: "my_kernel"
+          launch_dimensions {
+            block_counts { coordinates { x: 1 y: 1 z: 1 } }
+            thread_counts_per_block { coordinates { x: 1 y: 1 z: 1 } }
+          }
+          cubin: "my_cubin"
+        }
+      )pb");
+  CollectiveKernelThunkProto* thunk_proto =
+      proto.mutable_collective_kernel_thunk();
+  for (int64_t i = 0; i < num_devices; ++i) {
+    thunk_proto->mutable_collective_config()
+        ->mutable_replica_groups(0)
+        ->add_replica_ids(i);
+  }
+  const int64_t num_elements = input_size_bytes / sizeof(int32_t);
+  CollectiveBufferProto* buffer = thunk_proto->mutable_buffers(0);
+  buffer->set_element_count(num_elements);
+  for (auto* operand : {buffer->mutable_source_buffer(),
+                        buffer->mutable_destination_buffer()}) {
+    operand->mutable_slice()->set_size(input_size_bytes);
+    operand->mutable_shape()->add_dimensions(num_elements);
+    operand->mutable_shape()->add_is_dynamic_dimension(false);
+  }
+  return proto;
+}
+
+TEST(ThunkProtoDeserializationTest,
+     LegacyCollectiveKernelThunkUsesLegacyAllReduceStrategy) {
+  constexpr int64_t kKiB = 1024;
+  constexpr uint32_t kOneShotIncrement = 1;
+  constexpr uint32_t kTwoShotIncrement = 2;
+  struct TestCase {
+    int64_t input_size_bytes;
+    int64_t num_devices;
+    uint32_t expected_increment;
+  };
+  // Legacy kernels were compiled as one-shot iff the input is at most 256 KiB,
+  // independent of the number of devices.
+  for (const TestCase& test_case : {
+           TestCase{256 * kKiB, 2, kOneShotIncrement},
+           TestCase{256 * kKiB, 8, kOneShotIncrement},
+           TestCase{512 * kKiB, 2, kTwoShotIncrement},
+           TestCase{512 * kKiB, 8, kTwoShotIncrement},
+       }) {
+    SCOPED_TRACE(absl::StrCat("input_size_bytes=", test_case.input_size_bytes,
+                              ", num_devices=", test_case.num_devices));
+    ThunkProto proto = LegacyCollectiveKernelThunkProto(
+        test_case.input_size_bytes, test_case.num_devices);
+    std::vector<BufferAllocation> buffer_allocations = {
+        BufferAllocation(/*index=*/0, /*size=*/test_case.input_size_bytes,
+                         /*color=*/0),
+        BufferAllocation(/*index=*/1, /*size=*/test_case.input_size_bytes,
+                         /*color=*/0)};
+
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<Thunk> thunk,
+        DeserializeThunkProto(proto, buffer_allocations, /*hlo_module=*/nullptr,
+                              kTestPlatformName, se::GpuComputeCapability()));
+    ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
+    EXPECT_EQ(round_trip_proto.collective_kernel_thunk()
+                  .kernel_spec()
+                  .invocation_count_increment(),
+              test_case.expected_increment);
+  }
 }
 
 TEST(ThunkProtoDeserializationTest, ConcurrentRegionIdPreserved) {

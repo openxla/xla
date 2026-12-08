@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/codegen/tiling/test_utils.h"
 #include "xla/codegen/tiling/tile.h"
@@ -58,6 +59,7 @@ using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::HasSubstr;
+using ::testing::IsSupersetOf;
 using ::testing::Not;
 using ::testing::Pair;
 using ::testing::Pointee;
@@ -74,6 +76,47 @@ class TiledHloTest : public HloHardwareIndependentTestBase {
     CHECK_OK(module_or);
     module_ = std::move(module_or.value());
     return module_->entry_computation()->root_instruction();
+  }
+
+  using TilingList = std::vector<llvm::SmallVector<int64_t, 4>>;
+
+  struct ValidTilings {
+    TilingList candidates;
+    TilingList accepted;
+  };
+
+  // Runs symbolic tiling to populate TilingSpace constraints and returns both
+  // the tilings allowed by the symbolic constraints (`candidates`) and the
+  // tilings accepted by concrete `TiledHloComputation::Tile` (`accepted`).
+  absl::StatusOr<ValidTilings> EvaluateTilings(absl::string_view hlo) {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> module,
+                          ParseAndReturnVerifiedModule(hlo));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+        HloFusionAdaptor::ForInstruction(root);
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> unconstrained_space,
+                          TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+    ABSL_ASSIGN_OR_RETURN(TilingList all_tilings,
+                          unconstrained_space->GetValidTilings());
+
+    ABSL_ASSIGN_OR_RETURN(TiledHloComputation symbolic_tiled,
+                          TiledHloComputation::Tile(
+                              *fusion_adaptor, unconstrained_space->Clone()));
+    ABSL_ASSIGN_OR_RETURN(TilingList candidates,
+                          symbolic_tiled.tiling_space().GetValidTilings());
+
+    TilingList accepted;
+    for (const llvm::SmallVector<int64_t, 4>& tile_sizes : all_tilings) {
+      std::unique_ptr<TilingSpace> concrete_space =
+          unconstrained_space->Clone();
+      ABSL_RETURN_IF_ERROR(concrete_space->AssignTileSizes(tile_sizes));
+      if (TiledHloComputation::Tile(*fusion_adaptor, std::move(concrete_space))
+              .ok()) {
+        accepted.push_back(tile_sizes);
+      }
+    }
+    return ValidTilings{std::move(candidates), std::move(accepted)};
   }
 
   MLIRContext mlir_context_;
@@ -1450,6 +1493,33 @@ TEST_F(IndexWiseVariadicTileAnalysisTest,
                HasSubstr("Output 1 of ag is not consumed in the fusion.")));
 }
 
+constexpr absl::string_view kVariadicAllGatherMultiUseHlo = R"hlo(
+    HloModule m
+    f {
+      p0 = f32[2,8] parameter(0)
+      p1 = f32[1,4] parameter(1)
+      ag = (f32[4,8], f32[2,4]) all-gather(p0, p1),
+        replica_groups={{0,1}}, dimensions={0}
+      gte0 = f32[4,8] get-tuple-element(ag), index=0
+      gte1 = f32[2,4] get-tuple-element(ag), index=1
+      rev0 = f32[4,8] reverse(gte0), dimensions={1}
+      sum0 = f32[4,8] add(gte0, rev0)
+      ROOT t = (f32[4,8], f32[2,4]) tuple(sum0, gte1)
+    }
+
+    ENTRY e {
+      p0 = f32[2,8] parameter(0)
+      p1 = f32[1,4] parameter(1)
+      ROOT fusion = (f32[4,8], f32[2,4]) fusion(p0, p1), kind=kCustom, calls=f
+    })hlo";
+
+TEST_F(IndexWiseVariadicTileAnalysisTest,
+       VariadicAllGatherWithIncompatibleTilesIsRejected) {
+  EXPECT_THAT(ParseAndTile(kVariadicAllGatherMultiUseHlo, {1, 2, 1, 4}),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("multiple incompatible tiles")));
+}
+
 TEST_F(IndexWiseVariadicTileAnalysisTest,
        VariadicReduceScatterIsTiledAsOneNodeWithPerOutputTiles) {
   ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
@@ -1663,6 +1733,377 @@ TEST_F(SameShapeMultiOutputFusionTileAnalysisTest,
   ASSERT_EQ(reduces.size(), 1);
   EXPECT_EQ(reduces[0]->tiles().size(), 1);
   EXPECT_EQ(reduces[0]->operands().size(), 4);
+}
+
+TEST_P(TileAnalysisTest, ReduceWindowKeepsProducersInRootRegion) {
+  ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
+                       ParseAndTile(R"hlo(
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+
+    f {
+      p0 = f32[15,11] parameter(0)
+      exp0 = f32[15,11] exponential(p0)
+      c0 = f32[] constant(1.5)
+      ROOT rw = f32[7,11] reduce-window(exp0, c0),
+        window={size=3x2 stride=2x1 pad=1_1x0_1 rhs_dilate=2x1}, to_apply=add
+    }
+
+    ENTRY e {
+      arg0 = f32[15,11] parameter(0)
+      ROOT fusion = f32[7,11] fusion(arg0), kind=kCustom, calls=f
+    })hlo",
+                                    {4, 8}));
+
+  EXPECT_TRUE(tiled_computation.roots()[0]->hlo_regions().empty());
+  EXPECT_THAT(RunFileCheck(tiled_computation.ToString(), R"(
+    CHECK: Tiled HLO:
+    CHECK:   arg0.tile_0 = parameter(0)  offsets [tid_0 * 8 - 1, tid_1 * 8] sizes [8, 16] strides [2, 1] upper bounds [15, 11]
+    CHECK:   exp0.tile_0 = exponential(arg0.tile_0)  offsets [tid_0 * 8 - 1, tid_1 * 8] sizes [8, 16] strides [2, 1] upper bounds [15, 11]
+    CHECK:   c0.tile_0 = constant()  offsets [] sizes [] strides [] upper bounds []
+    CHECK:   rw.tile_0 = reduce-window(exp0.tile_0, c0.tile_0)  offsets [tid_0 * 4, tid_1 * 8] sizes [4, 8] strides [1, 1] upper bounds [7, 11]
+    CHECK-NOT: region #0
+  )"),
+              IsOkAndHolds(true));
+}
+
+TEST_F(TiledHloTest, ConcatenateParallelDimConstraints) {
+  // Parallel concat dim 1 requires tile sizes dividing gcd(8, 4) = 4 (last
+  // operand of size 2 is exempt), dropping 8 and 14.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[2,8] parameter(0)
+      p1 = f32[2,4] parameter(1)
+      p2 = f32[2,2] parameter(2)
+      ROOT concat = f32[2,14] concatenate(p0, p1, p2), dimensions={1}
+    }
+    ENTRY e {
+      p0 = f32[2,8] parameter(0)
+      p1 = f32[2,4] parameter(1)
+      p2 = f32[2,2] parameter(2)
+      ROOT fusion = f32[2,14] fusion(p0, p1, p2), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
+  EXPECT_THAT(
+      tilings.candidates,
+      ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2), ElementsAre(1, 4),
+                  ElementsAre(2, 1), ElementsAre(2, 2), ElementsAre(2, 4)));
+}
+
+TEST_F(TiledHloTest, ConcatenateReductionDimConstraints) {
+  // Sequential (reduction) concat dim requires tile sizes dividing 4.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    add {
+      p0 = f32[] parameter(0)
+      p1 = f32[] parameter(1)
+      ROOT res = f32[] add(p0, p1)
+    }
+    f {
+      p0 = f32[1,4] parameter(0)
+      p1 = f32[1,8] parameter(1)
+      concat = f32[1,12] concatenate(p0, p1), dimensions={1}
+      c0 = f32[] constant(0)
+      ROOT r = f32[1] reduce(concat, c0), dimensions={1}, to_apply=add
+    }
+    ENTRY e {
+      p0 = f32[1,4] parameter(0)
+      p1 = f32[1,8] parameter(1)
+      ROOT fusion = f32[1] fusion(p0, p1), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
+  EXPECT_THAT(
+      tilings.candidates,
+      ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2), ElementsAre(1, 4)));
+}
+
+TEST_F(TiledHloTest, ConcatenateWithPositiveBaseOffsetConstraints) {
+  // Slice starts at offset 2 in p0 (size 6), leaving remaining_size = 4.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[6] parameter(0)
+      p1 = f32[8] parameter(1)
+      concat = f32[14] concatenate(p0, p1), dimensions={0}
+      ROOT sliced = f32[12] slice(concat), slice={[2:14]}
+    }
+    ENTRY e {
+      p0 = f32[6] parameter(0)
+      p1 = f32[8] parameter(1)
+      ROOT fusion = f32[12] fusion(p0, p1), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
+  EXPECT_THAT(tilings.candidates,
+              ElementsAre(ElementsAre(1), ElementsAre(2), ElementsAre(4)));
+}
+
+TEST_F(TiledHloTest, ConcatenateStartingInLastOperandHasNoConstraints) {
+  // Slice starts at offset 6 in the last operand p1 (size 8), so no operand
+  // boundary is crossed (`size_gcd == 0`) and all candidate tile sizes remain
+  // valid.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[6] parameter(0)
+      p1 = f32[8] parameter(1)
+      concat = f32[14] concatenate(p0, p1), dimensions={0}
+      ROOT sliced = f32[8] slice(concat), slice={[6:14]}
+    }
+    ENTRY e {
+      p0 = f32[6] parameter(0)
+      p1 = f32[8] parameter(1)
+      ROOT fusion = f32[8] fusion(p0, p1), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
+  EXPECT_THAT(tilings.candidates, ElementsAre(ElementsAre(1), ElementsAre(2),
+                                              ElementsAre(4), ElementsAre(8)));
+}
+
+TEST_F(TiledHloTest, ConcatenateWithNegativeBaseOffsetConstraints) {
+  // Pad low = 2 gives base_offset = -2 and remaining_size = 8, so
+  // gcd(2, 8) = 2.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[6] parameter(0)
+      p1 = f32[8] parameter(1)
+      concat = f32[14] concatenate(p0, p1), dimensions={0}
+      c0 = f32[] constant(0)
+      ROOT padded = f32[16] pad(concat, c0), padding=2_0
+    }
+    ENTRY e {
+      p0 = f32[6] parameter(0)
+      p1 = f32[8] parameter(1)
+      ROOT fusion = f32[16] fusion(p0, p1), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
+  EXPECT_THAT(tilings.candidates, ElementsAre(ElementsAre(1), ElementsAre(2)));
+}
+
+TEST_F(TiledHloTest, ConcatenateWithOutOfBoundsBaseOffsetFails) {
+  // Pad low = -12 gives base_offset = 12, which is outside concat size 12.
+  EXPECT_THAT(EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[4] parameter(0)
+      p1 = f32[8] parameter(1)
+      concat = f32[12] concatenate(p0, p1), dimensions={0}
+      c0 = f32[] constant(0)
+      ROOT padded = f32[4] pad(concat, c0), padding=-12_4
+    }
+    ENTRY e {
+      p0 = f32[4] parameter(0)
+      p1 = f32[8] parameter(1)
+      ROOT fusion = f32[4] fusion(p0, p1), kind=kCustom, calls=f
+    })hlo"),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("falls completely outside")));
+}
+
+TEST_F(TiledHloTest, ConcatenateWithReverseHasApproximateConstraints) {
+  // Reverse produces a tile-size-dependent base_offset, so symbolic propagation
+  // skips the constraint (leaving tile size 12 unfiltered until concrete
+  // tiling).
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[4] parameter(0)
+      p1 = f32[8] parameter(1)
+      concat = f32[12] concatenate(p0, p1), dimensions={0}
+      ROOT rev = f32[12] reverse(concat), dimensions={0}
+    }
+    ENTRY e {
+      p0 = f32[4] parameter(0)
+      p1 = f32[8] parameter(1)
+      ROOT fusion = f32[12] fusion(p0, p1), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
+  EXPECT_NE(tilings.candidates, tilings.accepted);
+  EXPECT_THAT(tilings.candidates,
+              ElementsAre(ElementsAre(1), ElementsAre(2), ElementsAre(4),
+                          ElementsAre(8), ElementsAre(12)));
+}
+
+TEST_F(TiledHloTest, ConcatenateWithReshapeHasApproximateConstraints) {
+  // Expanding reshape in backward propagation (`[2, 6] -> [12]`) makes
+  // `tile_size_expr` depend on tile ID `d_0`, so symbolic propagation skips the
+  // constraint (leaving invalid tile sizes 4, 8, 12 unfiltered until concrete
+  // tiling).
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[2,2] parameter(0)
+      p1 = f32[2,4] parameter(1)
+      concat = f32[2,6] concatenate(p0, p1), dimensions={1}
+      ROOT reshaped = f32[12] reshape(concat)
+    }
+    ENTRY e {
+      p0 = f32[2,2] parameter(0)
+      p1 = f32[2,4] parameter(1)
+      ROOT fusion = f32[12] fusion(p0, p1), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
+  EXPECT_NE(tilings.candidates, tilings.accepted);
+  EXPECT_THAT(tilings.candidates,
+              ElementsAre(ElementsAre(1), ElementsAre(2), ElementsAre(4),
+                          ElementsAre(8), ElementsAre(12)));
+}
+
+TEST_F(TiledHloTest, ConcatenateWithCollapseReshapeConstraints) {
+  // Collapsing reshape in backward propagation (`[4, 4] -> [16]`) produces
+  // `tile_size_expr = ts_0 * ts_1`, which `ConvertTileExprToTileSizeExpr` maps
+  // to `v0 * v1`. Symbolic propagation adds `8 % (v0 * v1) == 0`, filtering out
+  // `(4, 4)` while keeping `(2, 4)` (and reshape-non-contiguous candidates
+  // filtered later by concrete tiling).
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[8] parameter(0)
+      p1 = f32[8] parameter(1)
+      concat = f32[16] concatenate(p0, p1), dimensions={0}
+      ROOT reshaped = f32[4,4] reshape(concat)
+    }
+    ENTRY e {
+      p0 = f32[8] parameter(0)
+      p1 = f32[8] parameter(1)
+      ROOT fusion = f32[4,4] fusion(p0, p1), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
+  EXPECT_THAT(
+      tilings.candidates,
+      ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2), ElementsAre(1, 4),
+                  ElementsAre(2, 1), ElementsAre(2, 2), ElementsAre(2, 4),
+                  ElementsAre(4, 1), ElementsAre(4, 2)));
+  EXPECT_THAT(tilings.accepted,
+              ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2),
+                          ElementsAre(1, 4), ElementsAre(2, 4)));
+}
+
+TEST_F(TiledHloTest, NestedConcatenateNonFirstOperandConstraints) {
+  // Outer concat constrains tile size to divide 4 (size of p0). Inner concat
+  // is operand 1 of outer concat, so it receives base_offset = -4 and
+  // remaining_size = 6 - (-4) = 10, tightening the constraint to
+  // gcd(4, 10) = 2.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[4] parameter(0)
+      p1 = f32[6] parameter(1)
+      p2 = f32[6] parameter(2)
+      inner = f32[12] concatenate(p1, p2), dimensions={0}
+      ROOT outer = f32[16] concatenate(p0, inner), dimensions={0}
+    }
+    ENTRY e {
+      p0 = f32[4] parameter(0)
+      p1 = f32[6] parameter(1)
+      p2 = f32[6] parameter(2)
+      ROOT fusion = f32[16] fusion(p0, p1, p2), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
+  EXPECT_THAT(tilings.candidates, ElementsAre(ElementsAre(1), ElementsAre(2)));
+}
+
+TEST_F(TiledHloTest,
+       ReduceWindowOverAllToAllSymbolicTilingDoesNotOverConstrain) {
+  // reduce-window with window_size=1 and stride=2 produces stride=2 in symbolic
+  // mode, which simplifies to stride=1 in concrete mode when tile_size=1.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT add = f32[] add(lhs, rhs)
+    }
+    f {
+      p0 = f32[8,4] parameter(0)
+      a2a = f32[8,4] all-to-all(p0), replica_groups={{0,1}}, dimensions={0}
+      c0 = f32[] constant(0)
+      ROOT rw = f32[4,4] reduce-window(a2a, c0),
+        window={size=1x1 stride=2x1}, to_apply=add
+    }
+    ENTRY e {
+      p0 = f32[8,4] parameter(0)
+      ROOT fusion = f32[4,4] fusion(p0), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_THAT(
+      tilings.accepted,
+      ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2), ElementsAre(1, 4)));
+  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
+}
+
+TEST_F(TiledHloTest,
+       ReduceWindowOverReduceScatterSymbolicTilingDoesNotOverConstrain) {
+  // reduce-window with window_size=1 and stride=2 produces stride=2 in symbolic
+  // mode, which simplifies to stride=1 in concrete mode when tile_size=1.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT add = f32[] add(lhs, rhs)
+    }
+    f {
+      p0 = f32[8,4] parameter(0)
+      rs = f32[8,4] reduce-scatter(p0),
+        replica_groups={{0}}, dimensions={0}, to_apply=add
+      c0 = f32[] constant(0)
+      ROOT rw = f32[4,4] reduce-window(rs, c0),
+        window={size=1x1 stride=2x1}, to_apply=add
+    }
+    ENTRY e {
+      p0 = f32[8,4] parameter(0)
+      ROOT fusion = f32[4,4] fusion(p0), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_THAT(
+      tilings.accepted,
+      ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2), ElementsAre(1, 4)));
+  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
+}
+
+TEST_F(
+    TiledHloTest,
+    GatherWithStridedBatchDimOverAllToAllSymbolicTilingDoesNotOverConstrain) {
+  // A strided slice over a gather's batch dimension produces stride=2 on the
+  // gather indices in symbolic mode, while concrete mode normalizes the batch
+  // stride to 1 when batch tile_size=1.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      operand = f32[16,4] parameter(0)
+      p1 = s32[8,1] parameter(1)
+      indices = s32[8,1] all-to-all(p1), replica_groups={{0,1}}, dimensions={0}
+      g = f32[8,4] gather(operand, indices),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,4}
+      ROOT sl = f32[4,4] slice(g), slice={[0:8:2], [0:4]}
+    }
+    ENTRY e {
+      p0 = f32[16,4] parameter(0)
+      p1 = s32[8,1] parameter(1)
+      ROOT fusion = f32[4,4] fusion(p0, p1), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_THAT(
+      tilings.accepted,
+      ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2), ElementsAre(1, 4)));
+  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
+}
+
+TEST_F(TiledHloTest,
+       VariadicAllGatherMultiUseOutputSymbolicTilingDoesNotOverConstrain) {
+  // Output 0 of the variadic all-gather is reached via two paths (direct and
+  // reversed along dim 1). Their symbolic tiles differ, but simplify to the
+  // same concrete tile when dim 1 is tiled with full size 8.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings,
+                       EvaluateTilings(kVariadicAllGatherMultiUseHlo));
+  EXPECT_THAT(tilings.accepted,
+              ElementsAre(ElementsAre(1, 8, 1, 1), ElementsAre(1, 8, 1, 2),
+                          ElementsAre(1, 8, 1, 4), ElementsAre(2, 8, 1, 1),
+                          ElementsAre(2, 8, 1, 2), ElementsAre(2, 8, 1, 4)));
+  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
 }
 
 }  // namespace

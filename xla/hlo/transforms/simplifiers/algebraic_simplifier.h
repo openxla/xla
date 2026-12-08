@@ -260,6 +260,17 @@ class AlgebraicSimplifierVisitor : public DfsHloRewriteVisitor {
   // Platform-dependent hook to determine if convolution `conv` is lowerable.
   virtual bool ConvIsLowerable(HloInstruction* conv) const { return true; }
 
+  // Backend hook to decide whether `broadcast` may be sunk after `user` in
+  // TryToSinkBroadcastAfterElementwiseOps.
+  virtual bool ShouldSinkBroadcastAfterUser(const HloInstruction* broadcast,
+                                            const HloInstruction* user) const {
+    return true;
+  }
+
+  // Returns whether the backend allows introducing new 64-bit integer ops when
+  // simplifying operations over >INT32_MAX dimensions.
+  virtual bool SupportsIntroducing64BitOps() const { return true; }
+
   // A method that allows various backends to specialize the propagation of
   // various attributes to the new instruction.
   virtual void SetupDerivedInstruction(HloInstruction* old_inst,
@@ -284,6 +295,11 @@ class AlgebraicSimplifierVisitor : public DfsHloRewriteVisitor {
   absl::Status RewriteBatchPlusContractingAsReduce(
       HloDotInstruction* dot, HloInstruction* lhs, HloInstruction* rhs,
       const DotDimensionNumbers& dnums);
+
+  // Swap the operands of dots, if one operand is "parameter-like" (i.e. a
+  // parameter, or a pointwise transformation of a parameter), so the
+  // "parameter-like" operand (e.g. a weight tensor) is placed on the RHS.
+  virtual absl::StatusOr<bool> MoveDotParamToRhs(HloDotInstruction* dot);
 
  private:
   // Returns an operand of a chain of reshapes and copies that is bit-wise
@@ -328,9 +344,9 @@ class AlgebraicSimplifierVisitor : public DfsHloRewriteVisitor {
   absl::StatusOr<bool> TryFoldTransposeIntoScatter(HloInstruction* transpose);
 
   // Converts to primitive type if the input hlo is not that type, otherwise
-  // returns the original hlo.
-  HloInstruction* AsType(HloInstruction* hlo,
-                         const PrimitiveType element_type) {
+  // returns the original hlo. Attaches `metadata` to the created convert.
+  HloInstruction* AsType(HloInstruction* hlo, const PrimitiveType element_type,
+                         const OpMetadata& metadata) {
     if (hlo->shape().element_type() == element_type) {
       return hlo;
     }
@@ -338,15 +354,17 @@ class AlgebraicSimplifierVisitor : public DfsHloRewriteVisitor {
         ShapeUtil::ChangeElementType(hlo->shape(), element_type);
     simplifier_->UpdateLayout(&changed_shape);
     return computation_->AddInstruction(
-        HloInstruction::CreateConvert(changed_shape, hlo));
+        HloInstruction::CreateConvert(changed_shape, hlo), &metadata);
   }
 
   // Transposes a dot operand such that the batch dimensions are the most major,
-  // and the contracting dimensions are most minor.
+  // and the contracting dimensions are most minor. Attaches `metadata` to the
+  // created transpose.
   absl::StatusOr<HloInstruction*>
   NormalizeDotOperandToBatchMajorAndContractingMinor(
       HloInstruction* dot_operand, absl::Span<const int64_t> batch_dimensions,
-      absl::Span<const int64_t> contracting_dimensions);
+      absl::Span<const int64_t> contracting_dimensions,
+      const OpMetadata& metadata);
 
   // Simplify dot(transpose(a), transpose(b)) to transpose(dot(b,a)) (or
   // transpose(dot(a,b)) if only the batch dims are transposed).
@@ -357,14 +375,10 @@ class AlgebraicSimplifierVisitor : public DfsHloRewriteVisitor {
   //   RHS [batch dims..., contracting dim, non-contracting dim].
   absl::StatusOr<bool> RemoveTransposesFromDotOperands(HloDotInstruction* dot);
 
-  // Swap the operands of dots, if one operand is "parameter-like" (i.e. a
-  // parameter, or a pointwise transformation of a parameter), so the
-  // "parameter-like" operand (e.g. a weight tensor) is placed on the RHS.
-  absl::StatusOr<bool> MoveDotParamToRhs(HloDotInstruction* dot);
-
   // Helper method to perform and add reduction on a list of dimensions.
+  // Attaches `metadata` to the created reduce instruction.
   HloInstruction* AddReduce(HloInstruction* hlo, absl::Span<const int64_t> dims,
-                            PrimitiveType type);
+                            PrimitiveType type, const OpMetadata& metadata);
 
   // Move scalar multiply to the smallest side of convolution to
   // reduce multiply computations.

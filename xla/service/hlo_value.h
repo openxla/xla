@@ -19,6 +19,7 @@ limitations under the License.
 #include <stddef.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <ostream>
 #include <string>
@@ -52,10 +53,7 @@ struct HloPosition {
 
   std::string ToString() const;
 
-  bool operator==(const HloPosition& other) const {
-    return instruction == other.instruction && index == other.index;
-  }
-  bool operator!=(const HloPosition& other) const { return !(*this == other); }
+  bool operator==(const HloPosition& other) const = default;
 
   // Sort by instruction ID, then index.
   bool operator<(const HloPosition& other) const {
@@ -93,13 +91,7 @@ struct HloUse {
 
   std::string ToString() const;
 
-  bool operator==(const HloUse& other) const {
-    return instruction == other.instruction &&
-           operand_number == other.operand_number &&
-           operand_index == other.operand_index;
-  }
-
-  bool operator!=(const HloUse& other) const { return !(*this == other); }
+  bool operator==(const HloUse& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const HloUse& use) {
@@ -177,7 +169,6 @@ class HloValue : public BufferValue {
   bool live_out_of_module() const { return live_out_of_module_; }
 
   bool operator==(const HloValue& other) const { return this == &other; }
-  bool operator!=(const HloValue& other) const { return !(*this == other); }
 
   // Return a single-line string representation of the value.
   std::string ToShortString() const;
@@ -196,13 +187,18 @@ class HloValue : public BufferValue {
   // Computes the uses of all `values` now, sharing per instruction work
   // between them: the users of a tuple shaped instruction that can use the
   // values nested in it are gathered once instead of once per value, and the
-  // operands of wide users are indexed once. Each value ends up with exactly
-  // the uses GetUses() would compute, in the same order, but computing them
-  // one value at a time is quadratic in the width of a tuple.
-  // REQUIRES: no value in `values` has computed its uses yet.
-  static void PrecomputeUses(absl::Span<HloValue* const> values);
+  // operands of wide users are indexed once. Each value ends up with the uses
+  // GetUses() would compute, in the same order, omitting users that are not
+  // computation roots when `is_passthrough` matches them.
+  //
+  // REQUIRES: No value in `values` has computed its uses yet.
+  static void PrecomputeUses(
+      absl::Span<HloValue* const> values,
+      std::function<bool(const HloInstruction*)> is_passthrough = nullptr);
 
-  // Computes the uses, through `use_cache` when it is not null.
+  // Computes the uses, through `use_cache` when it is not null, omitting users
+  // that are not computation roots when `use_cache`'s passthrough predicate
+  // matches them.
   Uses ComputeUses(UseCache* use_cache) const;
 
   // The set of positions of this HloValue. The first element is always the
@@ -278,7 +274,6 @@ class HloValueSet {
     }
     return true;
   }
-  bool operator!=(const HloValueSet& other) const { return !(*this == other); }
 
   std::string ToString() const;
 

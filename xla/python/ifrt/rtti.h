@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_PYTHON_IFRT_RTTI_H_
 
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <memory>
 #include <type_traits>
@@ -123,11 +124,9 @@ class RTTIExtends : public ParentT {
     this->rtti_type_info_ = &kTypeInfo;
   }
 
-  template <
-      typename FirstArg, typename... RestArgs,
-      std::enable_if_t<!std::is_same_v<std::decay_t<FirstArg>, RTTIExtends> ||
-                           (sizeof...(RestArgs) > 0),
-                       int> = 0>
+  template <typename FirstArg, typename... RestArgs>
+    requires(!std::same_as<std::decay_t<FirstArg>, RTTIExtends> ||
+             (sizeof...(RestArgs) > 0))
   explicit RTTIExtends(FirstArg&& first_arg, RestArgs&&... rest_args)
       : ParentT(std::forward<FirstArg>(first_arg),
                 std::forward<RestArgs>(rest_args)...) {
@@ -161,7 +160,8 @@ bool isa(const T* absl_nonnull ptr) {
 
 // Returns true if reference `ref` is of runtime type `TargetT` or a subclass.
 template <typename TargetT, int&... ExplicitParameterBarrier, typename T>
-std::enable_if_t<std::is_base_of_v<RTTIRoot, T>, bool> isa(const T& ref) {
+  requires std::is_base_of_v<RTTIRoot, T>
+bool isa(const T& ref) {
   return isa<TargetT>(&ref);
 }
 
@@ -182,7 +182,7 @@ bool isa(const absl_nonnull tsl::RCReference<T>& val) {
 }
 
 template <typename TargetT, int&... ExplicitParameterBarrier, typename T>
-bool isa(const RCReferenceWrapper<T>& val) {
+bool isa(const absl_nonnull RCReferenceWrapper<T>& val) {
   return isa<TargetT>(val.get());
 }
 
@@ -195,7 +195,8 @@ bool isa(const T* absl_nonnull ptr) {
 
 template <typename First, typename Second, typename... Rest,
           int&... ExplicitParameterBarrier, typename T>
-std::enable_if_t<std::is_base_of_v<RTTIRoot, T>, bool> isa(const T& ref) {
+  requires std::is_base_of_v<RTTIRoot, T>
+bool isa(const T& ref) {
   return isa<First, Second, Rest...>(&ref);
 }
 
@@ -219,7 +220,7 @@ bool isa(const absl_nonnull tsl::RCReference<T>& val) {
 
 template <typename First, typename Second, typename... Rest,
           int&... ExplicitParameterBarrier, typename T>
-bool isa(const RCReferenceWrapper<T>& val) {
+bool isa(const absl_nonnull RCReferenceWrapper<T>& val) {
   return isa<First, Second, Rest...>(val.get());
 }
 
@@ -251,7 +252,7 @@ bool isa_and_present(const absl_nullable tsl::RCReference<T>& val) {
 }
 
 template <typename TargetT, int&... ExplicitParameterBarrier, typename T>
-bool isa_and_present(const RCReferenceWrapper<T>& val) {
+bool isa_and_present(const absl_nullable RCReferenceWrapper<T>& val) {
   return isa_and_present<TargetT>(val.get());
 }
 
@@ -277,7 +278,7 @@ bool isa_and_nonnull(const absl_nullable tsl::RCReference<T>& val) {
 }
 
 template <typename TargetT, int&... ExplicitParameterBarrier, typename T>
-bool isa_and_nonnull(const RCReferenceWrapper<T>& val) {
+bool isa_and_nonnull(const absl_nullable RCReferenceWrapper<T>& val) {
   return isa_and_present<TargetT>(val);
 }
 
@@ -302,14 +303,15 @@ const TargetT* cast(const T* absl_nonnull ptr) {
 
 // Unconditionally casts reference `ref` to `TargetT&`.
 template <typename TargetT, int&... ExplicitParameterBarrier, typename T>
-std::enable_if_t<std::is_base_of_v<RTTIRoot, T>, TargetT&> cast(T& ref) {
+  requires std::is_base_of_v<RTTIRoot, T>
+TargetT& cast(T& ref) {
   CHECK(isa<TargetT>(ref)) << "cast<> failed: type mismatch";
   return static_cast<TargetT&>(ref);
 }
 
 template <typename TargetT, int&... ExplicitParameterBarrier, typename T>
-std::enable_if_t<std::is_base_of_v<RTTIRoot, T>, const TargetT&> cast(
-    const T& ref) {
+  requires std::is_base_of_v<RTTIRoot, T>
+const TargetT& cast(const T& ref) {
   CHECK(isa<TargetT>(ref)) << "cast<> failed: type mismatch";
   return static_cast<const TargetT&>(ref);
 }
@@ -337,7 +339,7 @@ tsl::RCReference<TargetT> cast(absl_nonnull tsl::RCReference<T> val) {
 }
 
 template <typename TargetT, int&... ExplicitParameterBarrier, typename T>
-RCReferenceWrapper<TargetT> cast(RCReferenceWrapper<T> val) {
+RCReferenceWrapper<TargetT> cast(absl_nonnull RCReferenceWrapper<T> val) {
   CHECK(val != nullptr) << "cast<> used on a null RCReferenceWrapper";
   CHECK(isa<TargetT>(val.get())) << "cast<> failed: type mismatch";
   return RCReferenceWrapper<TargetT>(
@@ -391,7 +393,8 @@ tsl::RCReference<TargetT> cast_if_present(
 }
 
 template <typename TargetT, int&... ExplicitParameterBarrier, typename T>
-RCReferenceWrapper<TargetT> cast_if_present(RCReferenceWrapper<T> val) {
+RCReferenceWrapper<TargetT> cast_if_present(
+    absl_nullable RCReferenceWrapper<T> val) {
   if (val == nullptr) {
     return {};
   }
@@ -425,7 +428,8 @@ tsl::RCReference<TargetT> cast_or_null(absl_nullable tsl::RCReference<T> val) {
 }
 
 template <typename TargetT, int&... ExplicitParameterBarrier, typename T>
-RCReferenceWrapper<TargetT> cast_or_null(RCReferenceWrapper<T> val) {
+RCReferenceWrapper<TargetT> cast_or_null(
+    absl_nullable RCReferenceWrapper<T> val) {
   return cast_if_present<TargetT>(std::move(val));
 }
 
@@ -482,7 +486,7 @@ tsl::RCReference<TargetT> dyn_cast(absl_nonnull tsl::RCReference<T> val) {
 }
 
 template <typename TargetT, int&... ExplicitParameterBarrier, typename T>
-RCReferenceWrapper<TargetT> dyn_cast(RCReferenceWrapper<T> val) {
+RCReferenceWrapper<TargetT> dyn_cast(absl_nonnull RCReferenceWrapper<T> val) {
   CHECK(val != nullptr) << "dyn_cast<> used on a null RCReferenceWrapper";
   if (isa<TargetT>(val.get())) {
     return RCReferenceWrapper<TargetT>(
@@ -541,7 +545,8 @@ tsl::RCReference<TargetT> dyn_cast_if_present(
 }
 
 template <typename TargetT, int&... ExplicitParameterBarrier, typename T>
-RCReferenceWrapper<TargetT> dyn_cast_if_present(RCReferenceWrapper<T> val) {
+RCReferenceWrapper<TargetT> dyn_cast_if_present(
+    absl_nullable RCReferenceWrapper<T> val) {
   if (val == nullptr) {
     return {};
   }
@@ -578,7 +583,8 @@ tsl::RCReference<TargetT> dyn_cast_or_null(
 }
 
 template <typename TargetT, int&... ExplicitParameterBarrier, typename T>
-RCReferenceWrapper<TargetT> dyn_cast_or_null(RCReferenceWrapper<T> val) {
+RCReferenceWrapper<TargetT> dyn_cast_or_null(
+    absl_nullable RCReferenceWrapper<T> val) {
   return dyn_cast_if_present<TargetT>(std::move(val));
 }
 

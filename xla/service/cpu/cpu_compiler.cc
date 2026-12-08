@@ -71,15 +71,17 @@ limitations under the License.
 #include "tsl/platform/logging.h"  // IWYU pragma: keep
 #include "tsl/profiler/lib/traceme.h"
 #include "tsl/profiler/lib/traceme_encode.h"
+#include "xla/backends/cpu/alias_info.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/backends/cpu/codegen/builtin_definition_generator.h"
-#include "xla/backends/cpu/codegen/emitters/cpu_fusion_emitter_config.h"
 #include "xla/backends/cpu/codegen/execution_engine.h"
 #include "xla/backends/cpu/codegen/ir_compiler.h"
 #include "xla/backends/cpu/codegen/jit_compiler.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/backends/cpu/constant_allocation.h"
+#include "xla/backends/cpu/custom_fusion_configs.h"
+#include "xla/backends/cpu/export_hlo.h"
 #include "xla/backends/cpu/runtime/function_library.h"
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/backends/cpu/target_machine_options.h"
@@ -90,7 +92,6 @@ limitations under the License.
 #include "xla/backends/cpu/transforms/small_while_loop_hoisting_pass.h"
 #include "xla/backends/cpu/ynn_support.h"
 #include "xla/comparison_util.h"
-#include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -101,11 +102,20 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/pass/hlo_pass_fix.h"
+#include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
+#include "xla/hlo/transforms/call_inliner.h"
+#include "xla/hlo/transforms/change_op_data_type.h"
 #include "xla/hlo/transforms/collectives/all_reduce_promotion.h"
 #include "xla/hlo/transforms/collectives/all_to_all_decomposer.h"
+#include "xla/hlo/transforms/collectives/async_collective_custom_call_rewriter.h"
 #include "xla/hlo/transforms/collectives/async_collective_replacer.h"
 #include "xla/hlo/transforms/collectives/collective_permute_cse.h"
+#include "xla/hlo/transforms/control_dep_rewriter.h"
+#include "xla/hlo/transforms/copy_insertion.h"
+#include "xla/hlo/transforms/dynamic_padder.h"
+#include "xla/hlo/transforms/expanders/batched_gather_scatter_normalizer.h"
+#include "xla/hlo/transforms/expanders/batchnorm_expander.h"
 #include "xla/hlo/transforms/expanders/bitcast_dtypes_expander.h"
 #include "xla/hlo/transforms/expanders/cholesky_expander.h"
 #include "xla/hlo/transforms/expanders/comparison_expander.h"
@@ -113,7 +123,9 @@ limitations under the License.
 #include "xla/hlo/transforms/expanders/dynamic_index_splitter.h"
 #include "xla/hlo/transforms/expanders/eigh_expander.h"
 #include "xla/hlo/transforms/expanders/elementary_function_expander.h"
+#include "xla/hlo/transforms/expanders/gather_expander.h"
 #include "xla/hlo/transforms/expanders/logistic_expander.h"
+#include "xla/hlo/transforms/expanders/map_inliner.h"
 #include "xla/hlo/transforms/expanders/optimization_barrier_expander.h"
 #include "xla/hlo/transforms/expanders/permutation_sort_expander.h"
 #include "xla/hlo/transforms/expanders/qr_expander.h"
@@ -121,15 +133,26 @@ limitations under the License.
 #include "xla/hlo/transforms/expanders/reshape_decomposer.h"
 #include "xla/hlo/transforms/expanders/rng_bit_generator_expander.h"
 #include "xla/hlo/transforms/expanders/rng_expander.h"
+#include "xla/hlo/transforms/expanders/scan_expander.h"
+#include "xla/hlo/transforms/expanders/scatter_expander.h"
+#include "xla/hlo/transforms/expanders/scatter_simplifier.h"
+#include "xla/hlo/transforms/expanders/select_and_scatter_expander.h"
 #include "xla/hlo/transforms/expanders/stochastic_convert_decomposer.h"
+#include "xla/hlo/transforms/expanders/triangular_solve_expander.h"
+#include "xla/hlo/transforms/layout_assignment.h"
 #include "xla/hlo/transforms/literal_canonicalizer.h"
+#include "xla/hlo/transforms/nullary_function_wrap_inliner.h"
 #include "xla/hlo/transforms/operand_upcaster.h"
 #include "xla/hlo/transforms/propagate_call_metadata.h"
 #include "xla/hlo/transforms/shape_canonicalizer.h"
+#include "xla/hlo/transforms/sharding_propagation.h"
+#include "xla/hlo/transforms/sharding_remover.h"
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
 #include "xla/hlo/transforms/simplifiers/batch_dot_simplification.h"
 #include "xla/hlo/transforms/simplifiers/broadcast_canonicalizer.h"
 #include "xla/hlo/transforms/simplifiers/conditional_canonicalizer.h"
+#include "xla/hlo/transforms/simplifiers/conditional_simplifier.h"
+#include "xla/hlo/transforms/simplifiers/conditional_to_select.h"
 #include "xla/hlo/transforms/simplifiers/convolution_group_converter.h"
 #include "xla/hlo/transforms/simplifiers/dynamic_dimension_simplifier.h"
 #include "xla/hlo/transforms/simplifiers/flatten_call_graph.h"
@@ -138,6 +161,7 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/gemv_rewriter.h"
 #include "xla/hlo/transforms/simplifiers/hlo_computation_deduplicator.h"
 #include "xla/hlo/transforms/simplifiers/hlo_constant_folding.h"
+#include "xla/hlo/transforms/simplifiers/hlo_cse.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/hlo/transforms/simplifiers/hlo_memory_scheduler.h"
 #include "xla/hlo/transforms/simplifiers/optimize_input_output_buffer_alias.h"
@@ -148,27 +172,23 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/result_caster.h"
 #include "xla/hlo/transforms/simplifiers/sort_simplifier.h"
 #include "xla/hlo/transforms/simplifiers/sub_byte_normalization.h"
+#include "xla/hlo/transforms/simplifiers/transpose_folding.h"
 #include "xla/hlo/transforms/simplifiers/tree_reduction_rewriter.h"
 #include "xla/hlo/transforms/simplifiers/tuple_simplifier.h"
+#include "xla/hlo/transforms/simplifiers/while_loop_constant_sinking.h"
+#include "xla/hlo/transforms/simplifiers/while_loop_simplifier.h"
 #include "xla/hlo/transforms/simplifiers/zero_sized_hlo_elimination.h"
 #include "xla/hlo/transforms/strip_memory_placement_annotations.h"
+#include "xla/hlo/transforms/topk_rewriter.h"
+#include "xla/hlo/transforms/while_loop_invariant_code_motion.h"
 #include "xla/hlo/transforms/while_loop_trip_count_annotator.h"
 #include "xla/literal_pool.h"
 #include "xla/map_util.h"
-#include "xla/mlir_hlo/transforms/passes.h"
-#include "xla/service/async_collective_custom_call_rewriter.h"
-#include "xla/service/batched_gather_scatter_normalizer.h"
-#include "xla/service/batchnorm_expander.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/call_graph.h"
-#include "xla/service/call_inliner.h"
-#include "xla/service/change_op_data_type.h"
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
-#include "xla/service/conditional_simplifier.h"
-#include "xla/service/conditional_to_select.h"
-#include "xla/service/control_dep_rewriter.h"
-#include "xla/service/copy_insertion.h"
+#include "xla/service/cpu/backend_config.pb.h"
 #include "xla/service/cpu/conv_canonicalization.h"
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
 #include "xla/service/cpu/cpu_aot_loader.h"
@@ -180,49 +200,29 @@ limitations under the License.
 #include "xla/service/cpu/cpu_options.h"
 #include "xla/service/cpu/dot_op_emitter.h"
 #include "xla/service/cpu/executable.pb.h"
-#include "xla/service/cpu/export_hlo.h"
+#include "xla/service/cpu/function_library_loader.h"
 #include "xla/service/cpu/metrics.h"
+#include "xla/service/cpu/orc_function_library_loader.h"
 #include "xla/service/cpu/parallel_task_assignment.h"
 #include "xla/service/cpu/thunk_emitter.h"
 #include "xla/service/cpu_gpu_shape_verifier.h"
 #include "xla/service/dump.h"
 #include "xla/service/dynamic_dimension_inference.h"
-#include "xla/service/dynamic_padder.h"
 #include "xla/service/executable.h"
 #include "xla/service/float_support.h"
-#include "xla/service/gather_expander.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_cost_analysis.h"
-#include "xla/service/hlo_cse.h"
-#include "xla/service/hlo_execution_profile.h"
 #include "xla/service/hlo_module_config.h"
-#include "xla/service/hlo_profile_printer_data.pb.h"
 #include "xla/service/hlo_verifier.h"
-#include "xla/service/instruction_fusion.h"
-#include "xla/service/layout_assignment.h"
 #include "xla/service/llvm_compiler.h"
 #include "xla/service/llvm_ir/llvm_command_line_options.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/service/logical_buffer.h"
-#include "xla/service/map_inliner.h"
 #include "xla/service/multi_module_driver.h"
-#include "xla/service/nullary_function_wrap_inliner.h"
-#include "xla/service/scan_expander.h"
-#include "xla/service/scatter_expander.h"
-#include "xla/service/scatter_simplifier.h"
-#include "xla/service/select_and_scatter_expander.h"
-#include "xla/service/sharding_propagation.h"
-#include "xla/service/sharding_remover.h"
 #include "xla/service/slow_operation_alarm.h"
 #include "xla/service/spmd/shardy/constants.h"
 #include "xla/service/spmd/shardy/shardy_xla_pass.h"
 #include "xla/service/spmd/spmd_partitioner.h"
-#include "xla/service/topk_rewriter.h"
-#include "xla/service/transpose_folding.h"
-#include "xla/service/triangular_solve_expander.h"
-#include "xla/service/while_loop_constant_sinking.h"
-#include "xla/service/while_loop_invariant_code_motion.h"
-#include "xla/service/while_loop_simplifier.h"
 #include "xla/service/xla_transform.h"
 #include "xla/shape.h"
 #include "xla/shape_pool.h"
@@ -421,8 +421,7 @@ std::unique_ptr<HloPassFix<HloPassPipeline>> CreateSimplificationPipeline(
   return pipeline;
 }
 
-auto LibrarySupportsConvolution(
-    HloModule* module, TargetMachineFeatures* target_machine_features) {
+auto LibrarySupportsConvolution(HloModule* module) {
   const bool ynnpack_convolution_enabled =
       !IsHostOffload(module) &&
       absl::c_linear_search(
@@ -436,8 +435,7 @@ auto LibrarySupportsConvolution(
   };
 }
 
-auto LibrarySupportsDot(HloModule* module,
-                        TargetMachineFeatures* target_machine_features) {
+auto LibrarySupportsDot(HloModule* module) {
   const bool ynnpack_dot_enabled =
       !IsHostOffload(module) &&
       absl::c_linear_search(module->config()
@@ -453,6 +451,44 @@ auto LibrarySupportsDot(HloModule* module,
     return false;
   };
 }
+
+// Rewrites BF16-emulated F32 dot algorithms to standard F32 dots on CPU, where
+// native F32 arithmetic is at least as accurate and supported by all CPU
+// emitters.
+class CpuDotAlgorithmRewriter : public HloModulePass {
+ public:
+  absl::string_view name() const override {
+    return "cpu-dot-algorithm-rewriter";
+  }
+
+ protected:
+  absl::StatusOr<bool> RunImpl(HloModule* module,
+                               const absl::flat_hash_set<absl::string_view>&
+                                   execution_threads) override {
+    bool changed = false;
+    for (HloComputation* computation :
+         module->computations(execution_threads)) {
+      for (HloInstruction* instr : computation->instructions()) {
+        if (instr->opcode() != HloOpcode::kDot) {
+          continue;
+        }
+        auto* dot = Cast<HloDotInstruction>(instr);
+        switch (dot->precision_config().algorithm()) {
+          case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X3:
+          case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X6:
+          case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X9:
+            dot->mutable_precision_config()->set_algorithm(
+                PrecisionConfig::ALG_UNSET);
+            changed = true;
+            break;
+          default:
+            break;
+        }
+      }
+    }
+    return changed;
+  }
+};
 
 }  // namespace
 
@@ -560,11 +596,9 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
   pipeline.AddPass<BatchedGatherScatterNormalizer>();
   pipeline.AddPass<ResultCaster>();
 
-  auto library_supports_dot =
-      LibrarySupportsDot(module, target_machine_features);
+  auto library_supports_dot = LibrarySupportsDot(module);
 
-  auto library_supports_convolution =
-      LibrarySupportsConvolution(module, target_machine_features);
+  auto library_supports_convolution = LibrarySupportsConvolution(module);
 
   auto call_library_for_instruction = [&](const HloInstruction& instr) {
     if (is_host_offload) {
@@ -602,6 +636,7 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
   // xla::cpu::GetDotImplementationStrategy (used by
   // call_library_for_instruction) relies on the canonical form of dots.
   pipeline.AddPass<DotDecomposer>();
+  pipeline.AddPass<CpuDotAlgorithmRewriter>();
   pipeline.AddPass<OperandUpcaster>(upcaster_filter);
 
   // Expand random number generation.
@@ -830,23 +865,15 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
   pipeline.AddPass<ScatterSimplifier>();
   // The nested IR emitter cannot emit while loops (e.g. the ones the scatter
   // expansion produces) inside embedded computations, so unroll them.
-  if (kFusionEmitterScatterEnabled) {
-    // Fusions are never formed inside embedded computations (e.g. sort
-    // comparators), so scatters there cannot use the fusion emitter. Unrolling
-    // a loop can move a scatter from its body into an embedded computation, so
-    // expand and unroll to a fixed point.
-    auto& embedded_pipeline = pipeline.AddPass<HloPassFix<HloPassPipeline>>(
-        "embedded_scatter_expansion");
-    embedded_pipeline.AddPass<ScatterExpander>(
-        ScatterExpander::kEliminateAllScatters,
-        [](const HloInstruction* instr) {
-          return InstructionFusion::IsEmbeddedComputation(instr->parent());
-        });
-    embedded_pipeline.AddPass<EmbeddedWhileLoopUnroller>();
-  } else {
-    pipeline.AddPass<ScatterExpander>(ScatterExpander::kEliminateAllScatters);
-    pipeline.AddPass<EmbeddedWhileLoopUnroller>();
-  }
+  // Fusions are never formed inside embedded computations (e.g. sort
+  // comparators), so scatters there cannot use the fusion emitter. Unrolling
+  // a loop can move a scatter from its body into an embedded computation, so
+  // expand and unroll to a fixed point.
+  auto& embedded_pipeline = pipeline.AddPass<HloPassFix<HloPassPipeline>>(
+      "embedded_scatter_expansion");
+  embedded_pipeline.AddPass<ScatterExpander>(
+      ScatterExpander::kEliminateEmbeddedScatters);
+  embedded_pipeline.AddPass<EmbeddedWhileLoopUnroller>();
 
   pipeline.AddPass(CreateSimplificationPipeline(
       "post_scatter_expansion_simplification", module, use_onednn_custom_call));
@@ -979,7 +1006,7 @@ absl::Status CpuCompiler::RunHloPassesAfterLayoutAssn(
     ABSL_RETURN_IF_ERROR(lib_pipeline.Run(module).status());
   }
 
-  AliasInfo alias_info;
+  CpuAliasInfo alias_info;
   bool use_multi_output_fusion =
       options::UseMultiOutputFusion(module->config());
   pipeline.AddPass<CpuInstructionFusion>(
@@ -1054,14 +1081,7 @@ absl::Status CpuCompiler::RunHloPassesAfterLayoutAssn(
   pipeline.AddPass<HloDCE>();
   pipeline.AddPass<OptimizeInputOutputBufferAlias>(true);
 
-  // If enabled we'll use more precise region based analysis for copy removal.
-  if (debug_options.xla_cpu_copy_insertion_use_region_analysis()) {
-    pipeline.AddPass<CopyInsertion>(
-        &alias_info,
-        /*use_region_based_live_range_analysis=*/-1);
-  } else {
-    pipeline.AddPass<CopyInsertion>(&alias_info);
-  }
+  pipeline.AddPass<CopyInsertion>(&alias_info);
 
   // The hoisting of small while loops is only useful in the context of the
   // thunk runtime.
@@ -1077,7 +1097,24 @@ absl::Status CpuCompiler::RunHloPassesAfterLayoutAssn(
   pipeline.AddPass<ApplyXlaTransforms>(
       HloXlaTransform::PipelineStage::kPreScheduler);
   pipeline.AddPass<HloDCE>();
-  return pipeline.Run(module).status();
+  ABSL_RETURN_IF_ERROR(pipeline.Run(module).status());
+
+  if (use_ynnpack) {
+    for (HloComputation* computation : module->MakeNonfusionComputations()) {
+      for (HloInstruction* instr : computation->instructions()) {
+        if (!instr->IsCustomFusion()) {
+          continue;
+        }
+        absl::StatusOr<BackendConfig> backend_config =
+            instr->backend_config<BackendConfig>();
+        if (backend_config.ok() &&
+            backend_config->fusion_config().kind() == kYnnFusionKind) {
+          MarkConstantYnnFusionOperands(Cast<HloFusionInstruction>(instr));
+        }
+      }
+    }
+  }
+  return absl::OkStatus();
 }
 
 absl::Status CpuCompiler::RunHloPasses(HloModule* module, bool is_aot_compile,
@@ -1229,9 +1266,10 @@ absl::StatusOr<std::unique_ptr<HloModule>> CpuCompiler::RunHloPasses(
 
     ABSL_ASSIGN_OR_RETURN(
         jit_target_machine,
-        IrCompiler::InferTargetMachine(CompilerTargetOptions(config),
-                                       IrCompiler::GetCodeGenOptLevel(config),
-                                       target_machine_options));
+        IrCompiler::InferTargetMachine(
+            CompilerTargetOptions(config),
+            IrCompiler::GetCodeGenOptLevel(config), target_machine_options,
+            /*msan_enabled=*/IrCompiler::HostMsanEnabled()));
   }
 
   ABSL_RETURN_IF_ERROR(RunHloPasses(module.get(), options.is_aot_compile,
@@ -1395,12 +1433,11 @@ class AotLlvmMultipleModuleCompiler : public LlvmMultipleModuleCompiler {
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<CpuExecutable>>
-CpuCompiler::CompileCpuExecutable(
-    std::unique_ptr<HloModule> module,
-    const ThunkEmitter::Options& thunk_emitter_options,
-    std::unique_ptr<IrCompiler> ir_compiler,
-    const llvm::PICLevel::Level& pic_level,
-    const llvm::PIELevel::Level& pie_level) {
+CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module,
+                                  bool is_aot_compilation,
+                                  std::unique_ptr<IrCompiler> ir_compiler,
+                                  const llvm::PICLevel::Level& pic_level,
+                                  const llvm::PIELevel::Level& pie_level) {
   TraceMe trace([&] {
     return TraceMeEncode("CpuCompiler::CompileCpuExecutable",
                          {{"name", module->name()}});
@@ -1455,7 +1492,7 @@ CpuCompiler::CompileCpuExecutable(
   std::unique_ptr<LlvmMultipleModuleCompiler> llvm_module_compiler;
 
   // We don't want to JIT in AOT compilation mode.
-  if (!thunk_emitter_options.is_aot_compilation) {
+  if (!is_aot_compilation) {
     // Options for orchestrating the JIT compilation process.
     JitCompiler::Options jit_compiler_options{
         /*num_dylibs=*/parallel_codegen_split_count,
@@ -1510,6 +1547,8 @@ CpuCompiler::CompileCpuExecutable(
       *hlo_proto->mutable_buffer_assignment() =
           cpu_executable->buffer_assignment().ToProto();
       StripPayloadFromLiteralProto(*hlo_proto);
+      cpu_executable->set_buffer_assignment_proto(
+          hlo_proto->buffer_assignment());
       cpu_executable->set_hlo_proto(std::move(hlo_proto));
     }
     return cpu_executable;
@@ -1518,9 +1557,10 @@ CpuCompiler::CompileCpuExecutable(
   // Thunk emitter is responsible for building a Thunk sequence that will
   // resolve kernels in the compiled LLVM modules and execute them together
   // with Thunks implemented as library calls (e.g. oneDNN or Eigen).
-  ThunkEmitter thunk_emitter(*GetCompilationThreadPool(), *assignment,
-                             target_machine_features, *module,
-                             thunk_emitter_options);
+  ThunkEmitter thunk_emitter(
+      *GetCompilationThreadPool(), *assignment, target_machine_features,
+      *module,
+      ThunkEmitter::Options{/*is_aot_compilation=*/is_aot_compilation});
   ABSL_ASSIGN_OR_RETURN(ThunkSequence thunks,
                         thunk_emitter.EmitEntryComputation(*module));
 
@@ -1553,7 +1593,7 @@ CpuCompiler::CompileCpuExecutable(
 
   size_t num_compiled_functions = kernels.size() + comparators.size();
   size_t num_default_parts =
-      thunk_emitter_options.is_aot_compilation
+      is_aot_compilation
           ? 1
           : std::min(num_compiled_functions, parallel_codegen_split_count);
 
@@ -1567,11 +1607,26 @@ CpuCompiler::CompileCpuExecutable(
   size_t kernel_dylib_index = 0;
   auto add_compiled_module =
       [&](llvm::orc::ThreadSafeModule module) -> absl::Status {
-    size_t dylib_index =
-        thunk_emitter_options.is_aot_compilation ? 0 : kernel_dylib_index;
+    if (pic_level != llvm::PICLevel::NotPIC ||
+        pie_level != llvm::PIELevel::Default) {
+      module.withModuleDo([&](llvm::Module& llvm_module) {
+        // `setPICLevel`/`setPIELevel` append via `addModuleFlag` rather than
+        // replacing, so skip if already set to avoid duplicate flag verifier
+        // errors.
+        if (pic_level != llvm::PICLevel::NotPIC &&
+            llvm_module.getModuleFlag("PIC Level") == nullptr) {
+          llvm_module.setPICLevel(pic_level);
+        }
+        if (pie_level != llvm::PIELevel::Default &&
+            llvm_module.getModuleFlag("PIE Level") == nullptr) {
+          llvm_module.setPIELevel(pie_level);
+        }
+      });
+    }
+    size_t dylib_index = is_aot_compilation ? 0 : kernel_dylib_index;
     ABSL_RETURN_IF_ERROR(
         llvm_module_compiler->AddModule(std::move(module), dylib_index));
-    if (!thunk_emitter_options.is_aot_compilation) {
+    if (!is_aot_compilation) {
       // Simply roundrobin the default kernel dylibs.
       kernel_dylib_index = (kernel_dylib_index + 1) % num_default_parts;
     }
@@ -1683,9 +1738,6 @@ absl::StatusOr<std::unique_ptr<Executable>> CpuCompiler::RunBackend(
     opt_level = llvm::CodeGenOptLevel::Less;
   }
 
-  const bool disable_expensive_passes =
-      module->config().debug_options().xla_llvm_disable_expensive_passes();
-
   // Options for compiling LLVM IR to machine code.
   IrCompiler::Options ir_compiler_options{
       /*optimization_level=*/opt_level,
@@ -1694,27 +1746,36 @@ absl::StatusOr<std::unique_ptr<Executable>> CpuCompiler::RunBackend(
       /*target_machine_options=*/
       target_machine_options,
       /*fast_math_flags=*/llvm_ir::GetCpuFastMathFlags(module->config()),
-      /*disable_expensive_passes=*/disable_expensive_passes,
       /*disable_slp_vectorizer=*/
       options::SlpVectorizerDisabled(module->config()),
       /*disable_loop_unrolling=*/
       options::DisableLoopUnrolling(module->config()),
       /*disable_platform_dependent_math=*/
       options::DisablePlatformDependentMath(module->config()) || fast_compile,
+      /*msan_enabled=*/IrCompiler::HostMsanEnabled(),
+      /*msan_track_origins=*/IrCompiler::HostMsanTrackOrigins(),
   };
-
-  ThunkEmitter::Options thunk_emitter_options = {
-      /*is_aot_compilation=*/options.is_aot_compile};
+  const bool emit_shared_object =
+      module->config().debug_options().xla_cpu_aot_emit_shared_object();
+  if (emit_shared_object) {
+    // Shared objects need position-independent code (no text relocations) and
+    // the small code model (PC-relative addressing within 2 GiB).
+    ir_compiler_options.reloc_model = llvm::Reloc::PIC_;
+    ir_compiler_options.code_model = llvm::CodeModel::Small;
+  }
 
   auto ir_compiler = IrCompiler::Create(CompilerTargetOptions(module->config()),
                                         std::move(ir_compiler_options), {});
 
+  llvm::PICLevel::Level pic_level =
+      emit_shared_object ? llvm::PICLevel::SmallPIC : llvm::PICLevel::NotPIC;
   // Since we are JIT compiling, we don't need a triple or target machine
   // features as those will be inferred.s
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<CpuExecutable> cpu_executable,
-      CompileCpuExecutable(std::move(module), thunk_emitter_options,
-                           std::move(ir_compiler)));
+      CompileCpuExecutable(std::move(module),
+                           /*is_aot_compilation=*/options.is_aot_compile,
+                           std::move(ir_compiler), pic_level));
 
   VLOG(1) << "Compilation finished";
   cpu_executable->Finalize();
@@ -1735,6 +1796,9 @@ CpuCompiler::CompileAheadOfTime(std::unique_ptr<HloModule> hlo_module,
   }
   const CpuAotCompilationOptions& options =
       static_cast<const CpuAotCompilationOptions&>(aot_options);
+  // Like the JIT path, let callers cross-compile without initializing the LLVM
+  // targets themselves.
+  IrCompiler::InitializeTargets();
   llvm::Triple triple(llvm::Triple::normalize(options.triple()));
   std::string error;
   const llvm::Target* target =
@@ -1777,10 +1841,20 @@ CpuCompiler::CompileAheadOfTime(std::unique_ptr<HloModule> hlo_module,
       IrCompiler::GetCodeGenOptLevel(hlo_module->config());
   llvm::TargetOptions target_options =
       CompilerTargetOptions(hlo_module->config());
+  std::string features = options.features();
+  if (options.sanitize_memory()) {
+    IrCompiler::AdjustTargetOptionsForMsan(target_options);
+    std::vector<std::string> overrides = IrCompiler::MsanTargetFeatureOverrides(
+        triple, options.cpu_name(), features);
+    if (!overrides.empty()) {
+      absl::StrAppend(&features, features.empty() ? "" : ",",
+                      absl::StrJoin(overrides, ","));
+    }
+  }
   auto target_machine_builder = [&]() {
     return absl::WrapUnique(target->createTargetMachine(
-        triple, options.cpu_name(), options.features(), target_options,
-        reloc_model, std::nullopt, opt_level));
+        triple, options.cpu_name(), features, target_options, reloc_model,
+        std::nullopt, opt_level));
   };
 
   std::unique_ptr<llvm::TargetMachine> target_machine =
@@ -1820,8 +1894,6 @@ CpuCompiler::CompileAheadOfTimeThunks(
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<llvm::TargetMachine> target_machine,
                         target_machine_builder());
 
-  ThunkEmitter::Options thunk_emitter_options = {/*is_aot_compilation=*/true};
-
   TargetMachineOptions target_machine_options(
       triple.normalize(), target_machine->getTargetCPU(),
       target_machine->getTargetFeatureString());
@@ -1836,22 +1908,20 @@ CpuCompiler::CompileAheadOfTimeThunks(
     opt_level = llvm::CodeGenOptLevel::Less;
   }
 
-  const bool disable_expensive_passes =
-      module->config().debug_options().xla_llvm_disable_expensive_passes();
-
   IrCompiler::Options ir_compiler_options = {
       /*optimization_level=*/opt_level,
       /*optimize_for_size=*/
       options::OptimizeForSizeRequested(module->config()),
       /*target_machine_options=*/target_machine_options,
       /*fast_math_flags=*/llvm_ir::GetCpuFastMathFlags(module->config()),
-      /*disable_expensive_passes=*/disable_expensive_passes,
       /*disable_slp_vectorizer=*/
       options::SlpVectorizerDisabled(module->config()),
       /*disable_loop_unrolling=*/
       options::DisableLoopUnrolling(module->config()),
       /*disable_platform_dependent_math=*/
       options::DisablePlatformDependentMath(module->config()) || fast_compile,
+      /*msan_enabled=*/aot_options.sanitize_memory(),
+      /*msan_track_origins=*/aot_options.sanitize_memory_track_origins(),
       /*dfsan_enabled=*/aot_options.sanitize_dataflow(),
       /*dfsan_abilists_enabled=*/aot_options.sanitize_abilists_dataflow()};
 
@@ -1861,7 +1931,7 @@ CpuCompiler::CompileAheadOfTimeThunks(
 
   ABSL_ASSIGN_OR_RETURN(
       auto cpu_executable,
-      CompileCpuExecutable(std::move(module), thunk_emitter_options,
+      CompileCpuExecutable(std::move(module), /*is_aot_compilation=*/true,
                            std::move(ir_compiler), pic_level, pie_level));
 
   const ThunkSequence& thunk_sequence =
@@ -1921,12 +1991,9 @@ absl::StatusOr<std::unique_ptr<CompiledModule>> CpuCompiler::Export(
   ABSL_ASSIGN_OR_RETURN(auto compiled_symbols,
                         GetCompiledSymbolsFromProto(compiled_symbols_proto));
 
-  ABSL_ASSIGN_OR_RETURN(
-      auto function_library,
-      LoadFunctionLibrary(compiled_symbols, obj_files,
-                          &cpu_executable->module(),
-                          cpu_executable->target_machine_options(),
-                          cpu_executable->data_layout()));
+  ABSL_ASSIGN_OR_RETURN(auto function_library,
+                        LoadObjectFilesWithOrc(compiled_symbols, obj_files,
+                                               cpu_executable->data_layout()));
 
   return CpuAotCompilationResult::Create(
       &cpu_executable->module(), &cpu_executable->buffer_assignment(),
@@ -1940,12 +2007,13 @@ absl::StatusOr<std::unique_ptr<CompiledModule>> CpuCompiler::Export(
 absl::StatusOr<std::unique_ptr<CompiledModule>>
 CpuCompiler::LoadAotCompilationResult(
     const std::string& serialized_aot_result) {
-  return CpuAotLoader::LoadAotCompilationResult(serialized_aot_result);
+  return CpuAotLoader::LoadAotCompilationResult(serialized_aot_result,
+                                                LoadFunctionLibraryWithOrc);
 }
 
 absl::StatusOr<HloSchedule> CpuCompiler::CreateHloSchedule(
     HloModule& hlo_module) const {
-  AliasInfo alias_info;
+  CpuAliasInfo alias_info;
   auto scheduler =
       hlo_module.config().debug_options().xla_cpu_scheduler_type() ==
               DebugOptions::CPU_SCHEDULER_TYPE_MEMORY_OPTIMIZED
@@ -1963,7 +2031,7 @@ absl::StatusOr<HloSchedule> CpuCompiler::CreateHloSchedule(
 absl::StatusOr<std::unique_ptr<BufferAssignment>>
 CpuCompiler::CreateBufferAssignment(const HloModule& module) const {
   // Run buffer allocation on the HLO graph.
-  AliasInfo alias_info;
+  CpuAliasInfo alias_info;
   BufferAssigner::Options opts;
   opts.allocate_buffers_for_constants = true;
   return BufferAssigner::Run(

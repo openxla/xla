@@ -20,13 +20,18 @@ limitations under the License.
 #include <limits>
 #include <memory>
 #include <random>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
+#include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "tsl/platform/ml_dtypes.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/builder/xla_builder.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/service/hlo_runner_interface.h"
@@ -66,9 +71,9 @@ class ConvertTestT : public ConvertTest {
 using FloatingPointTypeList =
     ::testing::Types<tsl::float8_e3m4, tsl::float8_e4m3, tsl::float8_e4m3fn,
                      tsl::float8_e4m3fnuz, tsl::float8_e4m3b11fnuz,
-                     tsl::float8_e5m2, tsl::float8_e5m2fnuz, Eigen::half,
-                     bfloat16, float, double, tsl::float4_e2m1fn,
-                     tsl::float8_e8m0fnu>;
+                     tsl::float8_e5m2, tsl::float8_e5m2fnuz,
+                     tsl::float8_e5m3fnu, Eigen::half, bfloat16, float, double,
+                     tsl::float4_e2m1fn, tsl::float8_e8m0fnu>;
 TYPED_TEST_SUITE(ConvertTestT, FloatingPointTypeList);
 
 template <typename T>
@@ -733,12 +738,14 @@ TYPED_TEST(ConvertTestT, ConvertFPToPred) {
   XlaBuilder builder(this->TestName());
   using FP = TypeParam;
 
-  auto a = ConstantR1<FP>(&builder, {FP{0.0}, FP{0.5}, FP{2.0}, FP{-0.0}});
+  Literal param0 =
+      LiteralUtil::CreateR1<FP>({FP{0.0}, FP{0.5}, FP{2.0}, FP{-0.0}});
+  XlaOp a = Parameter(&builder, 0, param0.shape(), "a");
   ConvertElementType(a, PRED);
 
   bool zero_pred = !has_positive_or_negative_zero_v<FP>;
   std::array<bool, 4> expected = {zero_pred, true, true, zero_pred};
-  this->template ComputeAndCompareR1<bool>(&builder, expected, {});
+  this->template ComputeAndCompareR1<bool>(&builder, expected, {&param0});
 }
 
 // ----- F8E5M2
@@ -2302,6 +2309,131 @@ TYPED_TEST(ConvertTestF16, ConvertF8e8m0fnuF16RoundtripExhaustive4) {
   this->ComputeAndCompare(&builder, {}, ErrorSpec(0.));
 }
 
+// ----- F8E5M3FNU
+
+TEST_F(ConvertTest, ConvertF32ToF8e5m3fnu) {
+  XlaBuilder builder(TestName());
+  float nan = std::numeric_limits<float>::quiet_NaN();
+  float inf = std::numeric_limits<float>::infinity();
+
+  struct TestCase {
+    float input;
+    uint8_t expected_code;
+  } test_cases[] = {
+      {0.0, 0x00},            //
+      {-0.0, 0x00},           // No negative zero
+      {1.0, 0x78},            //
+      {-1.0, 0xFF},           // No negative values
+      {2.0, 0x80},            // Top bit is part of the exponent
+      {nan, 0xFF},            //
+      {inf, 0xFF},            // No infinity
+      {-inf, 0xFF},           //
+      {0x1.cp16, 0xFE},       // Max value (114688)
+      {0x1.dp16, 0xFE},       // Tie midpoint rounds to even (max)
+      {0x1.d00002p16, 0xFF},  // Just above tie midpoint overflows
+      {0x1.ep16, 0xFF},       // One ULP above max overflows
+      {0x1p-14, 0x08},        // Min normal
+      {0x1p-17, 0x01},        // Min subnormal
+      {0x1.8p-18, 0x01},      // Rounds up to min subnormal
+      {0x1p-18, 0x00},        // Midpoint rounds to even (zero)
+      {-0x1p-18, 0xFF},       // Negative sub-underflow is NaN, not zero
+  };
+
+  std::vector<float> inputs;
+  std::vector<uint8_t> expected_codes;
+  for (TestCase test_case : test_cases) {
+    inputs.push_back(test_case.input);
+    expected_codes.push_back(test_case.expected_code);
+  }
+
+  Literal param0 = LiteralUtil::CreateR1<float>(inputs);
+  XlaOp x = Parameter(&builder, 0, param0.shape(), "input");
+  BitcastConvertType(ConvertElementType(x, F8E5M3FNU), U8);
+  ComputeAndCompareR1<uint8_t>(&builder, expected_codes, {&param0});
+}
+
+TYPED_TEST(ConvertTestT, ConvertF8e5m3fnuRoundtripExhaustive) {
+  if (test::DeviceTypeIs(test::kTpu)) {
+    GTEST_SKIP();
+  }
+  // Convert from FP8 to supported floating point type, then back to FP8.
+  XlaBuilder builder(this->TestName());
+
+  using From = tsl::float8_e5m3fnu;
+  // Skip NaN (0xFF) when the target type has no NaN representation.
+  const int limit = std::numeric_limits<TypeParam>::has_quiet_NaN ? 256 : 255;
+  std::vector<From> all_f8;
+  for (int i = 0; i < limit; i++) {
+    all_f8.push_back(Eigen::numext::bit_cast<From>(static_cast<uint8_t>(i)));
+  }
+
+  Literal param0 = LiteralUtil::CreateR1<From>(all_f8);
+  XlaOp input = Parameter(&builder, 0, param0.shape(), "input");
+  xla::XlaOp all_f8_as_fp = ConvertElementType(
+      input, primitive_util::NativeToPrimitiveType<TypeParam>());
+  ConvertElementType(all_f8_as_fp, F8E5M3FNU);
+  this->ComputeAndCompare(&builder, {&param0}, ErrorSpec(0.));
+}
+
+TYPED_TEST(ConvertTestT, ConvertF8e5m3fnuRoundtripExhaustive2) {
+  if (test::DeviceTypeIs(test::kTpu)) {
+    GTEST_SKIP();
+  }
+  // Convert from supported floating point type to FP8.
+  XlaBuilder builder(this->TestName());
+
+  std::vector<TypeParam> all_f8;
+  for (int i = 0; i < 256; i++) {
+    all_f8.push_back(static_cast<TypeParam>(
+        Eigen::numext::bit_cast<tsl::float8_e5m3fnu>(static_cast<uint8_t>(i))));
+  }
+
+  Literal param0 = LiteralUtil::CreateR1<TypeParam>(all_f8);
+  XlaOp input = Parameter(&builder, 0, param0.shape(), "input");
+  ConvertElementType(input, F8E5M3FNU);
+  this->ComputeAndCompare(&builder, {&param0}, ErrorSpec(0.));
+}
+
+TYPED_TEST(ConvertTestT, ConvertF8e5m3fnuRoundtripExhaustive3) {
+  if (test::DeviceTypeIs(test::kTpu)) {
+    GTEST_SKIP();
+  }
+  // Convert from FP8 to supported floating point type.
+  XlaBuilder builder(this->TestName());
+
+  using From = tsl::float8_e5m3fnu;
+  // Skip NaN (0xFF) when the target type has no NaN representation.
+  const int limit = std::numeric_limits<TypeParam>::has_quiet_NaN ? 256 : 255;
+  std::vector<From> all_f8;
+  for (int i = 0; i < limit; i++) {
+    all_f8.push_back(Eigen::numext::bit_cast<From>(static_cast<uint8_t>(i)));
+  }
+
+  Literal param0 = LiteralUtil::CreateR1<From>(all_f8);
+  XlaOp input = Parameter(&builder, 0, param0.shape(), "input");
+  ConvertElementType(input, primitive_util::NativeToPrimitiveType<TypeParam>());
+  this->ComputeAndCompare(&builder, {&param0}, ErrorSpec(0.));
+}
+
+TYPED_TEST(ConvertTestF16, ConvertF8e5m3fnuF16RoundtripExhaustive4) {
+  if (test::DeviceTypeIs(test::kTpu)) {
+    GTEST_SKIP();
+  }
+  // Convert from (B)F16 to FP8, including negative values.
+  XlaBuilder builder(this->TestName());
+
+  std::vector<TypeParam> all_f16;
+  for (int i = 0; i < 65536; i++) {
+    all_f16.push_back(
+        Eigen::numext::bit_cast<TypeParam>(static_cast<uint16_t>(i)));
+  }
+
+  Literal param0 = LiteralUtil::CreateR1<TypeParam>(all_f16);
+  XlaOp input = Parameter(&builder, 0, param0.shape(), "input");
+  ConvertElementType(input, F8E5M3FNU);
+  this->ComputeAndCompare(&builder, {&param0}, ErrorSpec(0.));
+}
+
 std::vector<float> MakeRoundNearestEvenConvertTestInputs() {
   std::vector<float> values = {
       0.0f,
@@ -2385,6 +2517,40 @@ TEST_F(ConvertTest, RoundNearestEvenClampToS32) {
   Literal input = LiteralUtil::CreateR1<float>(input_values);
   ComputeAndCompare(&builder, {&input}, ErrorSpec{0, 0});
 }
+
+class ConvertNonStandardPredTest
+    : public HloInterpreterReferenceMixin<HloTestBase>,
+      public ::testing::WithParamInterface<absl::string_view> {};
+
+TEST_P(ConvertNonStandardPredTest, Convert) {
+  if (test::DeviceTypeIs(test::kTpu)) {
+    // TODO(b/480995909): Enable on TPU once TPU clamps non-standard PRED
+    // values on convert.
+    GTEST_SKIP() << "XLA:TPU does not clamp non-standard PRED values on "
+                    "convert.";
+  }
+  const std::string hlo_text = absl::Substitute(R"(
+HloModule convert_non_standard_pred
+
+ENTRY main {
+  raw = u8[4] parameter(0)
+  p = pred[4] bitcast-convert(raw)
+  ROOT converted = $0[4] convert(p)
+}
+)",
+                                                GetParam());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  Literal input = LiteralUtil::CreateR1<uint8_t>({0, 1, 2, 255});
+  EXPECT_TRUE(RunAndCompare(std::move(module), {&input}, ErrorSpec{0, 0}));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ConvertNonStandardPredTestSuite, ConvertNonStandardPredTest,
+    ::testing::Values("u8", "s8", "s32", "f32"),
+    [](const ::testing::TestParamInfo<absl::string_view>& info) {
+      return std::string(info.param);
+    });
 
 }  // namespace
 }  // namespace xla

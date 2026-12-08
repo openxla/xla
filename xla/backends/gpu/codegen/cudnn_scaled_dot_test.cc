@@ -36,13 +36,13 @@ limitations under the License.
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "xla/backends/autotuner/backends.pb.h"
+#include "xla/backends/core/autotuner/backends.pb.h"
+#include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/composite_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.h"
+#include "xla/backends/gpu/hlo/transforms/cudnn_fusion_compiler.h"
+#include "xla/backends/gpu/hlo/transforms/scaled_dot_rewriter.h"
 #include "xla/backends/gpu/tests/hlo_pjrt_gpu_test_base.h"
-#include "xla/backends/gpu/transforms/block_scaling_rewriter.h"
-#include "xla/backends/gpu/transforms/composite_rewriter.h"
-#include "xla/backends/gpu/transforms/cudnn_custom_call_compiler.h"
-#include "xla/backends/gpu/transforms/cudnn_fusion_compiler.h"
-#include "xla/backends/gpu/transforms/scaled_dot_rewriter.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -84,14 +84,13 @@ class CudnnScaledDotTestBase
     DebugOptions debug_options = HloPjRtGpuTestBase::GetDebugOptionsForTest();
     debug_options.set_xla_gpu_autotune_level(0);
     debug_options.set_xla_gpu_cudnn_gemm_fusion_level(2);
-    debug_options.clear_xla_gpu_experimental_autotune_backends();
-    debug_options.add_xla_gpu_experimental_autotune_backends(
-        autotuner::Backend::CUDNN);
-    debug_options.add_xla_gpu_experimental_autotune_backends(
+    debug_options.clear_xla_config_assigner_backends();
+    debug_options.add_xla_config_assigner_backends(autotuner::Backend::CUDNN);
+    debug_options.add_xla_config_assigner_backends(
         autotuner::Backend::CUDNN_FISSION);
-    debug_options.add_xla_gpu_experimental_autotune_backends(
+    debug_options.add_xla_config_assigner_backends(
         autotuner::Backend::CUBLASLT);
-    debug_options.add_xla_gpu_experimental_autotune_backends(
+    debug_options.add_xla_config_assigner_backends(
         autotuner::Backend::CUBLASLT_FISSION);
     debug_options.set_xla_gpu_experimental_scaled_dot_with_triton(false);
     return debug_options;

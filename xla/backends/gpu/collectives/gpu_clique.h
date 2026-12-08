@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_COLLECTIVES_GPU_CLIQUE_H_
 #define XLA_BACKENDS_GPU_COLLECTIVES_GPU_CLIQUE_H_
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,7 +34,9 @@ limitations under the License.
 #include "xla/core/collectives/clique_id.h"
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/rank_id.h"
+#include "xla/runtime/device_id.h"
 #include "xla/service/lockable.h"
+#include "xla/stream_executor/device_address.h"
 #include "xla/tsl/util/tied_ref.h"
 
 namespace xla::gpu {
@@ -86,6 +89,15 @@ class GpuClique : public Clique {
 
   // Returns true if the clique was cancelled.
   bool IsCancelled() const;
+
+  // Drops the symmetric memory cached for base address `addr.opaque()`, if
+  // any, on communicators that run on `device_id`. `addr.size()` is ignored.
+  //
+  // Doesn't require the clique lock: it may run concurrently with collectives
+  // on this clique, so it relies on `GpuCommunicator::ReleaseSymmetricMemory`
+  // being thread-safe.
+  void ReleaseSymmetricMemory(LocalDeviceId device_id,
+                              se::DeviceAddressBase addr);
 
   // Returns the key of the parent clique iff *this one was created by clique
   // splitting. We keep the key by value and not a pointer to the parent clique,
@@ -160,6 +172,22 @@ class LockableGpuClique : public Lockable<GpuClique, GpuClique::LockableName> {
 
   // Cancels all communicators in the clique without taking the lock.
   void Cancel();
+
+  // Marks the clique as abandoned: it was erased from the process state, and
+  // its users must acquire a new clique instead. Must be called while holding
+  // the clique lock, so that anyone who acquires the lock afterwards (and
+  // synchronizes with its release) observes the flag.
+  void MarkAbandoned() { abandoned_.store(true, std::memory_order_release); }
+
+  // Returns true if the clique was abandoned. If it returns false to a holder
+  // of the clique lock, the clique can't be abandoned until the lock is
+  // released.
+  bool IsAbandoned() const {
+    return abandoned_.load(std::memory_order_acquire);
+  }
+
+ private:
+  std::atomic<bool> abandoned_ = false;
 };
 
 }  // namespace xla::gpu

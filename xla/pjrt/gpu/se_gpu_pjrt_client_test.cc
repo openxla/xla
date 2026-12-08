@@ -15,17 +15,17 @@ limitations under the License.
 
 #include "xla/pjrt/gpu/se_gpu_pjrt_client.h"
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -33,9 +33,18 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/types.h>
+#include <unistd.h>
+#endif
+
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
 #include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
 #include "absl/base/log_severity.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -57,11 +66,13 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "google/protobuf/text_format.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/ffi/ffi.h"
+#include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/debug_options_flags.h"
 #include "xla/ffi/ffi.h"
 #include "xla/future.h"
@@ -76,6 +87,7 @@ limitations under the License.
 #include "xla/parse_flags_from_env.h"
 #include "xla/pjrt/abstract_tracked_device_buffer.h"
 #include "xla/pjrt/device_event.h"
+#include "xla/pjrt/gpu/allocator_config.h"
 #include "xla/pjrt/gpu/se_gpu_topology_description.h"
 #include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/host_memory_spaces.h"
@@ -86,7 +98,6 @@ limitations under the License.
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_device_description.h"
 #include "xla/pjrt/pjrt_executable.h"
-#include "xla/pjrt/plugin/xla_gpu/xla_gpu_allocator_config.h"
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_client_options.h"
 #include "xla/pjrt/profiling/device_time_measurement.h"
 #include "xla/pjrt/proto/compile_options.pb.h"
@@ -96,14 +107,16 @@ limitations under the License.
 #include "xla/pjrt/se/stream_executor_executable.h"
 #include "xla/pjrt/strided_gather.h"
 #include "xla/runtime/device_id.h"
-#include "xla/service/gpu/gpu_executable_run_options.h"
 #include "xla/service/gpu/gpu_memory_space_assignment.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/gpu_topology.pb.h"
+#include "xla/service/hlo.pb.h"
 #include "xla/service/platform_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
+#include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/platform.h"
 #include "xla/tsl/platform/env.h"
 #if GOOGLE_CUDA
 #include "xla/pjrt/gpu/vmm_allocator_gate.h"
@@ -115,6 +128,7 @@ limitations under the License.
 #endif  // GOOGLE_CUDA
 #include "tsl/platform/mem.h"
 #include "tsl/platform/numa.h"
+#include "tsl/platform/path.h"
 #include "tsl/platform/platform.h"
 #include "xla/pjrt/gpu/se_gpu_pjrt_client_test_helper.h"
 #include "xla/stream_executor/device_address_allocator.h"
@@ -129,6 +143,7 @@ limitations under the License.
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/tsl/testing/temporary_directory.h"
 #include "xla/types.h"
 #include "xla/util.h"
 #include "xla/util/split_proto/split_executable_and_options_writer.h"
@@ -141,10 +156,14 @@ namespace {
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::_;
+using ::testing::AllOf;
+using ::testing::AnyOf;
 using ::testing::Contains;
+using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::Eq;
+using ::testing::Field;
 using ::testing::FloatEq;
 using ::testing::Ge;
 using ::testing::Gt;
@@ -152,6 +171,7 @@ using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Pair;
 using ::testing::SizeIs;
+using ::testing::Truly;
 using ::testing::VariantWith;
 
 absl::StatusOr<PjRtDeviceEventPtr::DefinitionStreamInfo>
@@ -249,8 +269,9 @@ TEST(StreamExecutorGpuClientTest, AsyncResultDefinitionEventUsesAsyncStream) {
 
   ASSERT_OK_AND_ASSIGN(auto definition,
                        GetDefinitionStreamInfo(results[0][0].get()));
-  auto raw_client = absl::down_cast<PjRtStreamExecutorRawClient*>(
-      absl::down_cast<CommonPjRtClient*>(client.get())->raw_client());
+  auto raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                        ->raw_client()
+                        ->down_cast<PjRtStreamExecutorRawClient>();
   TF_ASSERT_OK_AND_ASSIGN(
       LocalDeviceState * local_device_state,
       raw_client->GetLocalDeviceState(
@@ -344,6 +365,20 @@ TEST(StreamExecutorGpuClientTest, MemorySpace) {
     EXPECT_EQ(unpinned->kind_id(), UnpinnedHostMemorySpace::kKindId);
     EXPECT_THAT(device->memory_space_by_kind(UnpinnedHostMemorySpace::kKind),
                 absl_testing::IsOkAndHolds(unpinned));
+    EXPECT_THAT(device->memory_space_by_kind(SwapMemorySpace::kKind),
+                absl_testing::StatusIs(absl::StatusCode::kInternal));
+  }
+
+  GpuClientOptions swap_options = GetTestGpuClientOptions();
+  swap_options.enable_swap_memory_space = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> swap_client,
+                       GetStreamExecutorGpuClient(swap_options));
+  for (PjRtDevice* device : swap_client->devices()) {
+    ASSERT_EQ(device->memory_spaces().size(), 4);
+    PjRtMemorySpace* swap = device->memory_spaces()[3];
+    EXPECT_EQ(swap->kind_id(), SwapMemorySpace::kKindId);
+    EXPECT_THAT(device->memory_space_by_kind(SwapMemorySpace::kKind),
+                absl_testing::IsOkAndHolds(swap));
   }
 }
 
@@ -391,9 +426,6 @@ TEST(StreamExecutorGpuClientTest, MemorySpacesUniqueIds) {
 TEST(StreamExecutorGpuClientTest, NumaNode) {
   TF_ASSERT_OK_AND_ASSIGN(
       auto client, GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
-  if (client->platform_id() == RocmId()) {
-    GTEST_SKIP() << "not working on ROCm, enable once fixed";  // TODO: ROCm
-  }
   ASSERT_GE(client->devices().size(), 1);
 
   for (auto* device : client->devices()) {
@@ -403,6 +435,42 @@ TEST(StreamExecutorGpuClientTest, NumaNode) {
     const int64_t* value = std::get_if<int64_t>(&it->second);
     ASSERT_NE(value, nullptr);
     EXPECT_NE(*value, tsl::port::kNUMANoAffinity);
+  }
+}
+
+TEST(StreamExecutorGpuClientTest, DmaBufSupportedAttribute) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  ASSERT_GE(client->devices().size(), 1);
+
+  const Shape shape = ShapeUtil::MakeShape(S32, {1024});
+  for (PjRtDevice* const device : client->devices()) {
+    EXPECT_FALSE(
+        device->description().Attributes().contains("dma_buf_supported"));
+    const auto it = device->Attributes().find("dma_buf_supported");
+    ASSERT_NE(it, device->Attributes().end());
+    const bool* const dma_buf_supported = std::get_if<bool>(&it->second);
+    ASSERT_NE(dma_buf_supported, nullptr);
+
+    if (device->IsAddressable()) {
+      ASSERT_OK_AND_ASSIGN(PjRtMemorySpace* const device_space,
+                           device->default_memory_space());
+      ASSERT_OK_AND_ASSIGN(
+          std::unique_ptr<PjRtBuffer> buffer,
+          client->CreateUninitializedBuffer(shape, device_space));
+      ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef raw_buffer,
+                           PjRtRawBuffer::CreateRawAliasOfBuffer(buffer.get()));
+      tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess> access =
+          raw_buffer->AcquireExternalDmaAccess();
+      tsl::BlockUntilReady(access);
+      if (*dma_buf_supported) {
+        EXPECT_TRUE(access.IsConcrete()) << access.GetError();
+      } else {
+        ASSERT_TRUE(access.IsError());
+        EXPECT_THAT(access.GetError(),
+                    StatusIs(absl::StatusCode::kUnimplemented));
+      }
+    }
   }
 }
 
@@ -429,11 +497,16 @@ TEST(StreamExecutorGpuClientTest, DonateExternalMem) {
                           buffer_a->AcquireExternalReference());
 
   auto device_ptr = buffer_ref->OpaqueDeviceMemoryDataPointer();
+  auto done = std::make_shared<absl::Notification>();
   TF_ASSERT_OK_AND_ASSIGN(
       auto buffer, client->CreateViewOfDeviceBuffer(
                        device_ptr, shape, buffer_a->memory_space(),
                        [buf = std::shared_ptr<PjRtBuffer::ExternalReference>(
-                            std::move(buffer_ref))]() {}));
+                            std::move(buffer_ref)),
+                        done]() mutable {
+                         buf.reset();
+                         done->Notify();
+                       }));
 
   static constexpr char const* kAddProgram =
       R"(
@@ -454,9 +527,180 @@ ENTRY main.5 {
   ASSERT_EQ(result.size(), 1);
   ASSERT_EQ(result[0].size(), 1);
   TF_EXPECT_OK(result[0][0]->GetReadyFuture().Await());
+
+  result.clear();
+  buffer.reset();
+  // Wait for the executable to stop using the buffer.
+  ASSERT_TRUE(done->WaitForNotificationWithTimeout(absl::Seconds(60)));
 }
 #endif  // defined(GOOGLE_CUDA) || defined(TENSORFLOW_USE_ROCM) ||
         // defined(TENSORFLOW_USE_SYCL)
+
+struct HloSnapshotExecutionResult {
+  HloSnapshot snapshot;
+  bool first_argument_deleted = false;
+};
+
+// Compiles `program` with `--xla_dump_hlo_snapshots`, executes it with two
+// `f32[3,2]` buffers (`{1..6}` and `{10..60}`), and returns the dumped
+// `HloSnapshot` along with whether the first argument buffer was deleted.
+absl::StatusOr<HloSnapshotExecutionResult> ExecuteAndReadHloSnapshot(
+    absl::string_view program, CompileOptions options = {}) {
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtClient> client,
+                        GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  ABSL_ASSIGN_OR_RETURN(
+      tsl::testing::TemporaryDirectory temp_dir,
+      tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
+  DebugOptions* debug_opts =
+      options.executable_build_options.mutable_debug_options();
+  debug_opts->set_xla_dump_to(temp_dir.path());
+  debug_opts->set_xla_dump_hlo_snapshots(true);
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<PjRtLoadedExecutable> executable,
+      CompileExecutable(program, *client, std::move(options)));
+
+  std::vector<float> arg0_values{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+  std::vector<float> arg1_values{10.0, 20.0, 30.0, 40.0, 50.0, 60.0};
+  Shape shape = ShapeUtil::MakeShape(F32, {3, 2});
+  PjRtMemorySpace* memory_space =
+      client->addressable_devices()[0]->memory_spaces()[0];
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<PjRtBuffer> buffer0,
+      client->BufferFromHostBuffer(
+          arg0_values.data(), shape.element_type(), shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space,
+          /*device_layout=*/nullptr));
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<PjRtBuffer> buffer1,
+      client->BufferFromHostBuffer(
+          arg1_values.data(), shape.element_type(), shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space,
+          /*device_layout=*/nullptr));
+
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> result,
+      executable->Execute({{buffer0.get(), buffer1.get()}}, /*options=*/{}));
+  bool first_argument_deleted = buffer0->IsDeleted();
+  if (result.size() != 1) {
+    return absl::InternalError(absl::StrFormat(
+        "Expected 1 replica/device result, got %d.", result.size()));
+  }
+  if (result[0].size() != 1) {
+    return absl::InternalError(
+        absl::StrFormat("Expected 1 output buffer, got %d.", result[0].size()));
+  }
+  ABSL_RETURN_IF_ERROR(result[0][0]->GetReadyFuture().Await());
+
+  std::vector<std::string> paths;
+  ABSL_RETURN_IF_ERROR(tsl::Env::Default()->GetMatchingPaths(
+      tsl::io::JoinPath(temp_dir.path(), "*.snapshot.*.pb"), &paths));
+  if (paths.size() != 1) {
+    return absl::InternalError(
+        absl::StrFormat("Expected 1 snapshot file in %s, got %d.",
+                        temp_dir.path(), paths.size()));
+  }
+
+  HloSnapshotExecutionResult output;
+  output.first_argument_deleted = first_argument_deleted;
+  ABSL_RETURN_IF_ERROR(
+      tsl::ReadBinaryProto(tsl::Env::Default(), paths[0], &output.snapshot));
+  return output;
+}
+
+TEST(StreamExecutorGpuClientTest, HloSnapshot) {
+  constexpr absl::string_view kProgram = R"(
+    HloModule add
+    ENTRY add {
+      x = f32[3,2] parameter(0)
+      y = f32[3,2] parameter(1)
+      ROOT add = f32[3,2] add(x, y)
+    })";
+
+  ASSERT_OK_AND_ASSIGN(HloSnapshotExecutionResult execution,
+                       ExecuteAndReadHloSnapshot(kProgram));
+  const HloSnapshot& snapshot = execution.snapshot;
+
+  ASSERT_THAT(snapshot.arguments(), SizeIs(2));
+  ASSERT_OK_AND_ASSIGN(Literal arg0,
+                       Literal::CreateFromProto(snapshot.arguments(0)));
+  EXPECT_EQ(arg0,
+            LiteralUtil::CreateR2<float>({{1.0, 2.0}, {3.0, 4.0}, {5.0, 6.0}}));
+  ASSERT_OK_AND_ASSIGN(Literal arg1,
+                       Literal::CreateFromProto(snapshot.arguments(1)));
+  EXPECT_EQ(arg1, LiteralUtil::CreateR2<float>(
+                      {{10.0, 20.0}, {30.0, 40.0}, {50.0, 60.0}}));
+  ASSERT_OK_AND_ASSIGN(Literal snapshot_result,
+                       Literal::CreateFromProto(snapshot.result()));
+  EXPECT_EQ(snapshot_result, LiteralUtil::CreateR2<float>(
+                                 {{11.0, 22.0}, {33.0, 44.0}, {55.0, 66.0}}));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     HloSnapshotSingleElementTupleAndDonatedInput) {
+  constexpr absl::string_view kProgram = R"(
+    HloModule add_tuple_alias, input_output_alias={ {0}: (0, {}, may-alias) }
+    ENTRY add_tuple_alias {
+      x = f32[3,2] parameter(0)
+      y = f32[3,2] parameter(1)
+      add = f32[3,2] add(x, y)
+      ROOT out = (f32[3,2]) tuple(add)
+    })";
+
+  ASSERT_OK_AND_ASSIGN(HloSnapshotExecutionResult execution,
+                       ExecuteAndReadHloSnapshot(kProgram));
+  EXPECT_TRUE(execution.first_argument_deleted);
+  const HloSnapshot& snapshot = execution.snapshot;
+
+  ASSERT_THAT(snapshot.arguments(), SizeIs(2));
+  ASSERT_OK_AND_ASSIGN(Literal arg0,
+                       Literal::CreateFromProto(snapshot.arguments(0)));
+  EXPECT_EQ(arg0,
+            LiteralUtil::CreateR2<float>({{1.0, 2.0}, {3.0, 4.0}, {5.0, 6.0}}));
+  ASSERT_OK_AND_ASSIGN(Literal arg1,
+                       Literal::CreateFromProto(snapshot.arguments(1)));
+  EXPECT_EQ(arg1, LiteralUtil::CreateR2<float>(
+                      {{10.0, 20.0}, {30.0, 40.0}, {50.0, 60.0}}));
+  ASSERT_OK_AND_ASSIGN(Literal snapshot_result,
+                       Literal::CreateFromProto(snapshot.result()));
+  EXPECT_EQ(snapshot_result,
+            LiteralUtil::MakeTupleOwned(LiteralUtil::CreateR2<float>(
+                {{11.0, 22.0}, {33.0, 44.0}, {55.0, 66.0}})));
+}
+
+TEST(StreamExecutorGpuClientTest, HloSnapshotTupledArguments) {
+  constexpr absl::string_view kProgram = R"(
+    HloModule add_tupled_args
+    ENTRY add_tupled_args {
+      t = (f32[3,2], f32[3,2]) parameter(0)
+      x = f32[3,2] get-tuple-element(t), index=0
+      y = f32[3,2] get-tuple-element(t), index=1
+      ROOT add = f32[3,2] add(x, y)
+    })";
+
+  CompileOptions options;
+  options.parameter_is_tupled_arguments = true;
+  ASSERT_OK_AND_ASSIGN(HloSnapshotExecutionResult execution,
+                       ExecuteAndReadHloSnapshot(kProgram, std::move(options)));
+  const HloSnapshot& snapshot = execution.snapshot;
+
+  ASSERT_THAT(snapshot.arguments(), SizeIs(1));
+  ASSERT_OK_AND_ASSIGN(Literal arg_tuple,
+                       Literal::CreateFromProto(snapshot.arguments(0)));
+  EXPECT_EQ(
+      arg_tuple,
+      LiteralUtil::MakeTupleOwned(
+          LiteralUtil::CreateR2<float>({{1.0, 2.0}, {3.0, 4.0}, {5.0, 6.0}}),
+          LiteralUtil::CreateR2<float>(
+              {{10.0, 20.0}, {30.0, 40.0}, {50.0, 60.0}})));
+  ASSERT_OK_AND_ASSIGN(Literal snapshot_result,
+                       Literal::CreateFromProto(snapshot.result()));
+  EXPECT_EQ(snapshot_result, LiteralUtil::CreateR2<float>(
+                                 {{11.0, 22.0}, {33.0, 44.0}, {55.0, 66.0}}));
+}
 
 TEST(StreamExecutorGpuClientTest, CreateErrorBuffer) {
   TF_ASSERT_OK_AND_ASSIGN(
@@ -1069,8 +1313,9 @@ TEST(StreamExecutorGpuClientTest, ExecutionTimeoutHandlers) {
 
   // Execution can complete only if both timeout handlers are called.
   gpu::GpuExecutableRunOptions* run_options =
-      absl::down_cast<PjRtStreamExecutorRawClient*>(
-          absl::down_cast<CommonPjRtClient*>(client.get())->raw_client())
+      absl::down_cast<CommonPjRtClient*>(client.get())
+          ->raw_client()
+          ->down_cast<PjRtStreamExecutorRawClient>()
           ->mutable_gpu_run_options();
   ASSERT_NE(run_options, nullptr);
 
@@ -1814,8 +2059,10 @@ TEST(StreamExecutorGpuClientTest, ShouldStageHostToDeviceTransfersSetToTrue) {
   std::vector<float> data(1024, 1.0f);
   Shape shape = ShapeUtil::MakeShape(F32, {1024});
 
-  auto* staging_client = absl::down_cast<PjRtStreamExecutorRawClient*>(
-      absl::down_cast<CommonPjRtClient*>(client_staging.get())->raw_client());
+  auto* staging_client =
+      absl::down_cast<CommonPjRtClient*>(client_staging.get())
+          ->raw_client()
+          ->down_cast<PjRtStreamExecutorRawClient>();
 
   EXPECT_TRUE(staging_client->ShouldStageHostToDeviceTransfers(
       data.data(), sizeof(float) * data.size()));
@@ -1844,9 +2091,10 @@ TEST(StreamExecutorGpuClientTest, ShouldStageHostToDeviceTransfersSetToFalse) {
   std::vector<float> data(1024, 1.0f);
   Shape shape = ShapeUtil::MakeShape(F32, {1024});
 
-  auto* no_staging_client = absl::down_cast<PjRtStreamExecutorRawClient*>(
+  auto* no_staging_client =
       absl::down_cast<CommonPjRtClient*>(client_no_staging.get())
-          ->raw_client());
+          ->raw_client()
+          ->down_cast<PjRtStreamExecutorRawClient>();
 
   EXPECT_FALSE(no_staging_client->ShouldStageHostToDeviceTransfers(
       data.data(), sizeof(float) * data.size()));
@@ -1864,6 +2112,66 @@ TEST(StreamExecutorGpuClientTest, ShouldStageHostToDeviceTransfersSetToFalse) {
   TF_ASSERT_OK_AND_ASSIGN(auto literal, buffer->ToLiteral().Await());
   EXPECT_TRUE(LiteralTestUtil::Equal(
       *literal, LiteralUtil::CreateR1<float>(std::vector<float>(1024, 1.0f))));
+}
+
+// A client created with a compute stream priority creates its compute, H2D,
+// and D2H streams at that priority and runs executions on that compute stream.
+TEST(StreamExecutorGpuClientTest, ComputeStreamPrioritySetsStreamPriority) {
+  GpuClientOptions options = GetTestGpuClientOptions();
+  options.compute_stream_priority = -1;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtStreamExecutorRawClient>();
+  ASSERT_OK_AND_ASSIGN(
+      LocalDeviceState * local_device_state,
+      raw_client->GetLocalDeviceState(
+          client->addressable_devices()[0]->local_device_id()));
+  EXPECT_THAT(local_device_state->compute_stream()->priority(),
+              VariantWith<int>(-1));
+  EXPECT_THAT(local_device_state->host_to_device_stream()->priority(),
+              VariantWith<int>(-1));
+  EXPECT_THAT(local_device_state->GetDeviceToHostStream()->priority(),
+              VariantWith<int>(-1));
+
+  // A program runs on the compute stream.
+  constexpr absl::string_view kProgram = R"(
+    HloModule Add
+
+    ENTRY main {
+      p = s32[4]{0} parameter(0)
+      ROOT add = s32[4]{0} add(p, p)
+    })";
+  ASSERT_OK_AND_ASSIGN(auto input, CreateDeviceBufferForTest(client.get()));
+  ASSERT_OK_AND_ASSIGN(auto executable, CompileExecutable(kProgram, *client));
+  ASSERT_OK_AND_ASSIGN(auto results,
+                       executable->Execute({{input.get()}}, ExecuteOptions()));
+  ASSERT_EQ(results.size(), 1);
+  ASSERT_EQ(results[0].size(), 1);
+  ASSERT_OK_AND_ASSIGN(auto definition,
+                       GetDefinitionStreamInfo(results[0][0].get()));
+  EXPECT_EQ(definition.stream,
+            reinterpret_cast<intptr_t>(local_device_state->compute_stream()
+                                           ->platform_specific_handle()
+                                           .stream));
+  ASSERT_OK_AND_ASSIGN(auto literal, results[0][0]->ToLiteral().Await());
+  EXPECT_THAT(literal->data<int32_t>(), ElementsAre(2, 4, 6, 8));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     ComputeStreamPriorityUnsetKeepsDefaultPriority) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtStreamExecutorRawClient>();
+  ASSERT_OK_AND_ASSIGN(
+      LocalDeviceState * local_device_state,
+      raw_client->GetLocalDeviceState(
+          client->addressable_devices()[0]->local_device_id()));
+  EXPECT_THAT(local_device_state->compute_stream()->priority(),
+              VariantWith<se::StreamPriority>(se::StreamPriority::Default));
 }
 
 TEST(StreamExecutorGpuClientTest, BufferFromHostBufferPinnedMemory) {
@@ -1920,6 +2228,47 @@ TEST(StreamExecutorGpuClientTest, CopyToPinnedHostMemorySpace) {
   std::vector<int32_t> expected{1, 2, 3, 4};
   EXPECT_TRUE(LiteralTestUtil::Equal(LiteralUtil::CreateR1<int32_t>(expected),
                                      *literal));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     CopiesToPinnedHostDoNotAccumulateSourceUsageEvents) {
+  ASSERT_OK_AND_ASSIGN(auto client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  std::vector<int32_t> data{1, 2, 3, 4};
+  Shape shape = ShapeUtil::MakeShape(S32, {4});
+  auto device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(
+      auto buffer,
+      client->BufferFromHostBuffer(
+          data.data(), shape.element_type(), shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall, nullptr,
+          *device->default_memory_space(), /*device_layout=*/nullptr));
+
+  auto* common_buffer = dynamic_cast<CommonPjRtBuffer*>(buffer.get());
+  ASSERT_NE(common_buffer, nullptr);
+
+  // Each copy adds a usage event to `buffer` before its stream is known.
+  auto* pinned_memory_space = device->memory_spaces()[1];
+  ASSERT_EQ(pinned_memory_space->kind_id(), PinnedHostMemorySpace::kKindId);
+  constexpr int kNumCopies = 100;
+  for (int i = 0; i < kNumCopies; ++i) {
+    ASSERT_OK_AND_ASSIGN(auto result,
+                         buffer->CopyToMemorySpace(pinned_memory_space));
+    ASSERT_OK(result->GetReadyFuture().Await());
+    // The source usage event is fulfilled after the destination's definition
+    // event, so wait for it as well.
+    auto hold =
+        common_buffer->GetBufferWithHold(CommonPjRtBuffer::ScopedHold::kUsage);
+    ASSERT_OK(hold.status());
+    ASSERT_OK(
+        hold.buffer()->BlockForOperationsToComplete(buffer->memory_space()));
+  }
+
+  auto hold =
+      common_buffer->GetBufferWithHold(CommonPjRtBuffer::ScopedHold::kUsage);
+  ASSERT_OK(hold.status());
+  EXPECT_LE(hold.buffer()->usage_events().size(), 8);
 }
 
 TEST(StreamExecutorGpuClientTest, CopyFromPinnedHostMemorySpace) {
@@ -2407,13 +2756,19 @@ class RecordingAllocator : public HostMemoryAllocator {
  public:
   using AllocationSet = absl::flat_hash_set<const void*>;
 
-  explicit RecordingAllocator(AllocationSet& allocations, Options options)
-      : allocations_(allocations), options_(std::move(options)) {}
+  explicit RecordingAllocator(AllocationSet& allocations, Options options,
+                              std::atomic<int>* total_allocations = nullptr)
+      : allocations_(allocations),
+        options_(std::move(options)),
+        total_allocations_(total_allocations) {}
 
   OwnedPtr Allocate(size_t size, const AllocateOptions& options) override {
     auto* const buffer = static_cast<uint8_t*>(operator new(size));
     CHECK_OK(options_.map_fn(std::nullopt, buffer, size));
     allocations_.insert(buffer);
+    if (total_allocations_ != nullptr) {
+      total_allocations_->fetch_add(1, std::memory_order_relaxed);
+    }
 
     return xla::HostMemoryAllocator::OwnedPtr(
         buffer, xla::HostMemoryAllocator::Deleter{
@@ -2431,6 +2786,7 @@ class RecordingAllocator : public HostMemoryAllocator {
  private:
   AllocationSet& allocations_;
   Options options_;
+  std::atomic<int>* total_allocations_;
 };
 
 TEST(StreamExecutorGpuClientTest, PinnedHostWithCustomHostMemoryAllocator) {
@@ -2471,6 +2827,140 @@ TEST(StreamExecutorGpuClientTest, PinnedHostWithCustomHostMemoryAllocator) {
   std::vector<int32_t> expected{1, 2, 3, 4};
   EXPECT_TRUE(LiteralTestUtil::Equal(LiteralUtil::CreateR1<int32_t>(expected),
                                      *literal));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     PinnedHostRawTransfersDoNotAllocateStagingBuffer) {
+  GpuClientOptions options = GetTestGpuClientOptions();
+  options.should_stage_host_to_device_transfers = true;
+
+  RecordingAllocator::AllocationSet allocations;
+  std::atomic<int> total_allocations = 0;
+  options.host_memory_allocator_factory =
+      [&](HostMemoryAllocator::Options allocator_options)
+      -> absl::StatusOr<std::unique_ptr<HostMemoryAllocator>> {
+    return std::make_unique<RecordingAllocator>(
+        allocations, std::move(allocator_options), &total_allocations);
+  };
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  ASSERT_GE(client->addressable_devices().size(), 1);
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * pinned_memory_space,
+                       client->addressable_devices()[0]->memory_space_by_kind(
+                           PinnedHostMemorySpace::kKind));
+
+  const std::vector<int32_t> data = {10, 20, 30, 40};
+  Shape shape = ShapeUtil::MakeShape(S32, {4});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtClient::AsyncHostToDeviceTransferManager>
+          transfer_manager,
+      client->CreateBuffersForAsyncHostToDevice({shape}, pinned_memory_space));
+  std::unique_ptr<PjRtBuffer> buffer = transfer_manager->RetrieveBuffer(0);
+
+  // Transfer raw bytes from unpinned host memory into the pinned_host buffer.
+  EXPECT_OK(transfer_manager->TransferRawDataToBuffer(
+      0,
+      absl::string_view(reinterpret_cast<const char*>(data.data()),
+                        data.size() * sizeof(int32_t)),
+      []() {}));
+  EXPECT_OK(buffer->GetReadyFuture().Await());
+
+  // Only the pinned_host buffer itself should have been allocated; no staging
+  // buffer should be allocated for the H2D raw transfer.
+  EXPECT_THAT(allocations, SizeIs(1));
+  EXPECT_EQ(total_allocations.load(std::memory_order_relaxed), 1);
+
+  // Copy raw bytes out to unpinned host memory (both full buffer and slice).
+  std::vector<int32_t> dst(4, 0);
+  EXPECT_OK(buffer->CopyRawToHost(dst.data(), 0, dst.size() * sizeof(int32_t))
+                .Await());
+  EXPECT_EQ(dst, data);
+
+  std::vector<int32_t> slice_dst(2, 0);
+  EXPECT_OK(buffer
+                ->CopyRawToHostFuture(Future<void*>(slice_dst.data()),
+                                      sizeof(int32_t), 2 * sizeof(int32_t))
+                .Await());
+  EXPECT_EQ(slice_dst, (std::vector<int32_t>{20, 30}));
+
+  // Still only the single pinned_host buffer allocation.
+  EXPECT_THAT(allocations, SizeIs(1));
+  EXPECT_EQ(total_allocations.load(std::memory_order_relaxed), 1);
+}
+
+TEST(StreamExecutorGpuClientTest,
+     PinnedHostRawTransferWaitsForComputeSynchronizedReuse) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  ASSERT_GE(client->addressable_devices().size(), 1);
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * pinned_memory_space,
+                       client->addressable_devices()[0]->memory_space_by_kind(
+                           PinnedHostMemorySpace::kKind));
+
+  constexpr int64_t kNumElems = 1 << 20;
+  const Shape shape = ShapeUtil::MakeShape(S32, {kNumElems});
+  constexpr absl::string_view kMlirProgram = R"(
+    func.func public @main(%arg0: tensor<1048576xi32> {
+        mhlo.memory_kind = "pinned_host"
+    }) -> (tensor<1048576xi32> {
+        mhlo.memory_kind = "device"
+    }) {
+      %0 = stablehlo.custom_call @annotate_device_placement(%arg0) {
+        has_side_effect = true,
+        mhlo.frontend_attributes = {_xla_buffer_placement = "device"}
+      } : (tensor<1048576xi32>) -> tensor<1048576xi32>
+      %1 = stablehlo.constant dense<1> : tensor<1048576xi32>
+      %2 = stablehlo.add %0, %1 : tensor<1048576xi32>
+      return %2 : tensor<1048576xi32>
+    }
+  )";
+  auto context = std::make_unique<mlir::MLIRContext>();
+  ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
+                       ParseMlirModuleString(kMlirProgram, *context));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> executable,
+      client->CompileAndLoad(
+          MaybeOwningMlirModule(std::move(context), std::move(module)), {}));
+
+  std::vector<int32_t> ones(kNumElems, 1);
+  std::vector<int32_t> twos(kNumElems, 2);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtClient::AsyncHostToDeviceTransferManager> txm1,
+      client->CreateBuffersForAsyncHostToDevice({shape}, pinned_memory_space));
+  std::unique_ptr<PjRtBuffer> b1 = txm1->RetrieveBuffer(0);
+  EXPECT_OK(txm1->TransferRawDataToBuffer(
+      0,
+      absl::string_view(reinterpret_cast<const char*>(ones.data()),
+                        ones.size() * sizeof(int32_t)),
+      []() {}));
+  EXPECT_OK(b1->GetReadyFuture().Await());
+
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> results,
+      executable->Execute({{b1.get()}}, ExecuteOptions()));
+
+  // Delete b1 while compute_stream may still be reading it, returning its
+  // pinned_host memory to the BFC allocator under kComputeSynchronized.
+  b1.reset();
+
+  // Allocate b2 (may reuse b1's memory) and immediately overwrite it via a raw
+  // host-to-device transfer; this must wait for the prior compute_stream work.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtClient::AsyncHostToDeviceTransferManager> txm2,
+      client->CreateBuffersForAsyncHostToDevice({shape}, pinned_memory_space));
+  std::unique_ptr<PjRtBuffer> b2 = txm2->RetrieveBuffer(0);
+  EXPECT_OK(txm2->TransferRawDataToBuffer(
+      0,
+      absl::string_view(reinterpret_cast<const char*>(twos.data()),
+                        twos.size() * sizeof(int32_t)),
+      []() {}));
+
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> literal,
+                       results[0][0]->ToLiteral().Await());
+  EXPECT_THAT(literal->data<int32_t>(), Each(2));
+  EXPECT_OK(b2->GetReadyFuture().Await());
 }
 
 TEST(StreamExecutorGpuClientTest, OpaqueDeviceMemoryDataPointer) {
@@ -2809,8 +3299,7 @@ TEST(StreamExecutorGpuClientTest, MlirAutoParameterLayoutIsSet) {
                           executable->GetExecutable()->GetHloModules());
 
   // Check that the executable can be serialized.
-  TF_ASSERT_OK_AND_ASSIGN(std::string serialized_executable,
-                          executable->GetExecutable()->SerializeExecutable());
+  ASSERT_OK(executable->GetExecutable()->SerializeExecutable());
 
   auto first_param_layout =
       modules[0]->entry_computation_layout().parameter_layout(0).layout();
@@ -2930,7 +3419,7 @@ TEST(StreamExecutorGpuClientTest, DeserializeEarlyExitExecutableFails) {
   compile_options.executable_build_options.mutable_debug_options()
       ->set_xla_early_exit_with_layouts(true);
   ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtExecutable> executable,
+      PjRtExecutableRef executable,
       client->Compile(XlaComputation(module->ToProto()), compile_options));
   ASSERT_OK_AND_ASSIGN(std::string serialized,
                        executable->SerializeExecutable());
@@ -3162,8 +3651,9 @@ TEST(StreamExecutorGpuClientTest, NonZeroGPUDeviceTimeMeasurementSingleGPU) {
 TEST(StreamExecutorGpuClientTest, DmaMapUnmap) {
   TF_ASSERT_OK_AND_ASSIGN(
       auto gpu_client, GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
-  auto client = absl::down_cast<PjRtStreamExecutorRawClient*>(
-      absl::down_cast<CommonPjRtClient*>(gpu_client.get())->raw_client());
+  auto client = absl::down_cast<CommonPjRtClient*>(gpu_client.get())
+                    ->raw_client()
+                    ->down_cast<PjRtStreamExecutorRawClient>();
   size_t dma_size = 1024;
   size_t alignment = 4096;
   auto host_dma_ptr = tsl::port::AlignedMalloc(
@@ -3175,14 +3665,8 @@ TEST(StreamExecutorGpuClientTest, DmaMapUnmap) {
       });
   TF_EXPECT_OK(client->DmaMap(host_dma_ptr, dma_size));
   EXPECT_TRUE(client->IsHostMemoryPinned(host_dma_ptr, dma_size));
-  if (gpu_client->platform_name() != xla::RocmName()) {
-    // Some ROCm driver versions report page-granularity range size (4096) for
-    // hipDrvPointerGetAttributes, so querying host_dma_ptr + 5 (size 1024)
-    // stays within the 4KB pinned page and returns true on those ROCm runners.
-    // Only CUDA consistently enforces exact byte-length range bounds.
-    EXPECT_FALSE(client->IsHostMemoryPinned(
-        reinterpret_cast<char*>(host_dma_ptr) + 5, dma_size));
-  }
+  EXPECT_FALSE(client->IsHostMemoryPinned(
+      reinterpret_cast<char*>(host_dma_ptr) + 5, dma_size));
   TF_EXPECT_OK(client->DmaUnmap(host_dma_ptr));
   EXPECT_FALSE(client->IsHostMemoryPinned(host_dma_ptr, dma_size));
 }
@@ -3227,15 +3711,9 @@ TEST(StreamExecutorGpuClientTest, RawBuffer) {
   tsl::port::AlignedFree(dst2);
 }
 
-TEST(StreamExecutorGpuClientTest, ComputeSynchronizedAllocatorRace) {
-  TF_ASSERT_OK_AND_ASSIGN(
-      auto client, GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
-  PjRtDevice* const device = client->addressable_devices()[0];
-
-  std::unique_ptr<xla::PjRtBuffer> w;
-  {
-    static constexpr char const* kInitMatrixProgram =
-        R"(
+// Returns a 4096x4096 matrix of zeros.
+constexpr char kInitMatrixProgram[] =
+    R"(
 HloModule jit_init_matrix, input_output_alias={}, entry_computation_layout={()->f32[4096,4096]{1,0}}
 
 ENTRY main.5 {
@@ -3243,17 +3721,11 @@ ENTRY main.5 {
   ROOT %b = f32[4096,4096]{1,0} broadcast(%a), dimensions={}
 }
 )";
-    TF_ASSERT_OK_AND_ASSIGN(auto executable,
-                            CompileExecutable(kInitMatrixProgram, *client));
-    std::vector<std::vector<PjRtBuffer*>> input_ptrs = {{}};
-    TF_ASSERT_OK_AND_ASSIGN(
-        auto results,
-        executable->Execute(absl::MakeSpan(input_ptrs), ExecuteOptions()));
-    w = std::move(results[0][0]);
-  }
 
-  static constexpr char const* kSlowCheckProgram =
-      R"(
+// Runs a slow computation on its first argument, and only then reads the
+// first element of its second argument.
+constexpr char kSlowCheckProgram[] =
+    R"(
 HloModule jit_slow_verify, input_output_alias={}, entry_computation_layout={(f32[4096,4096]{1,0}, s32[4194304]{0})->(f32[4096,4096]{1,0}, s32[])}
 
 ENTRY main.5 {
@@ -3270,6 +3742,23 @@ ENTRY main.5 {
   ROOT %tuple.1 = (f32[4096,4096]{1,0}, s32[]) tuple(%optimization_barrier.6, %squeeze.1)
 }
 )";
+
+TEST(StreamExecutorGpuClientTest, ComputeSynchronizedAllocatorRace) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto client, GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  PjRtDevice* const device = client->addressable_devices()[0];
+
+  std::unique_ptr<xla::PjRtBuffer> w;
+  {
+    TF_ASSERT_OK_AND_ASSIGN(auto executable,
+                            CompileExecutable(kInitMatrixProgram, *client));
+    std::vector<std::vector<PjRtBuffer*>> input_ptrs = {{}};
+    TF_ASSERT_OK_AND_ASSIGN(
+        auto results,
+        executable->Execute(absl::MakeSpan(input_ptrs), ExecuteOptions()));
+    w = std::move(results[0][0]);
+  }
+
   TF_ASSERT_OK_AND_ASSIGN(auto executable,
                           CompileExecutable(kSlowCheckProgram, *client));
 
@@ -3341,8 +3830,9 @@ ENTRY main.5 {
 TEST(StreamExecutorGpuClientTest, EventCaching) {
   TF_ASSERT_OK_AND_ASSIGN(
       auto client, GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
-  auto raw_client = absl::down_cast<PjRtStreamExecutorRawClient*>(
-      absl::down_cast<CommonPjRtClient*>(client.get())->raw_client());
+  auto raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                        ->raw_client()
+                        ->down_cast<PjRtStreamExecutorRawClient>();
   auto* async_work_runner = raw_client->async_work_runner();
   const auto& device = client->addressable_devices()[0];
   TF_ASSERT_OK_AND_ASSIGN(
@@ -3434,7 +3924,7 @@ TEST(StreamExecutorGpuClientTest,
       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
   auto* client = absl::down_cast<CommonPjRtClient*>(pjrt_client.get());
   auto* raw_client =
-      absl::down_cast<PjRtStreamExecutorRawClient*>(client->raw_client());
+      client->raw_client()->down_cast<PjRtStreamExecutorRawClient>();
   PjRtDevice* device = client->addressable_devices()[0];
   TF_ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * memory_space,
                           device->default_memory_space());
@@ -3533,10 +4023,104 @@ TEST(StreamExecutorGpuClientTest, PlatformAllocatorIsSynchronousPassthrough) {
 
   ASSERT_OK_AND_ASSIGN(auto client, GetStreamExecutorGpuClient(options));
 
-  auto raw_client = absl::down_cast<PjRtStreamExecutorRawClient*>(
-      absl::down_cast<CommonPjRtClient*>(client.get())->raw_client());
+  auto raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                        ->raw_client()
+                        ->down_cast<PjRtStreamExecutorRawClient>();
   EXPECT_NE(dynamic_cast<se::MultiDeviceAdapter*>(raw_client->allocator()),
             nullptr);
+}
+
+// Creates GPU clients on device 0 whose sub-allocator free visitors record
+// every device allocation returned by an allocator.
+class FreeVisitorTest : public ::testing::Test {
+ protected:
+  struct FreedMemory {
+    void* ptr;
+    int device_ordinal;
+    size_t num_bytes;
+  };
+
+  // Creates a client with `allocator_config` plus a free visitor that appends
+  // to `freed()`. The client must not outlive the fixture.
+  absl::StatusOr<std::unique_ptr<PjRtClient>> CreateClient(
+      GpuAllocatorConfig allocator_config) {
+    allocator_config.sub_allocator_free_visitors.push_back(
+        [this](void* ptr, int device_ordinal, size_t num_bytes) {
+          absl::MutexLock lock(mu_);
+          freed_.push_back({ptr, device_ordinal, num_bytes});
+        });
+    GpuClientOptions options;
+    options.allocator_config = std::move(allocator_config);
+    options.allowed_devices = {0};
+    return GetStreamExecutorGpuClient(options);
+  }
+
+  // Allocates 1 MiB in `memory_space` on device 0 with the client allocator.
+  static absl::StatusOr<se::ScopedDeviceAddress<uint8_t>> Allocate(
+      PjRtClient& client, gpu::MemorySpaceColor memory_space) {
+    auto* raw_client = absl::down_cast<CommonPjRtClient*>(&client)
+                           ->raw_client()
+                           ->down_cast<PjRtStreamExecutorRawClient>();
+    return raw_client->allocator()->Allocate(
+        /*device_ordinal=*/0, uint64_t{1} << 20, /*retry_on_failure=*/false,
+        static_cast<int>(memory_space));
+  }
+
+  std::vector<FreedMemory> freed() {
+    absl::MutexLock lock(mu_);
+    return freed_;
+  }
+
+ private:
+  absl::Mutex mu_;
+  std::vector<FreedMemory> freed_ ABSL_GUARDED_BY(mu_);
+};
+
+// The "platform" allocator runs the sub-allocator free visitors when a
+// collective memory buffer is freed (GetStreamExecutorGpuClient appends
+// gpu::ReleaseSymmetricMemory to them). Default memory buffers do not run them.
+TEST_F(FreeVisitorTest, PlatformAllocatorRunsFreeVisitorsForCollectiveMemory) {
+  GpuAllocatorConfig allocator_config;
+  allocator_config.kind = GpuAllocatorConfig::Kind::kPlatform;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       CreateClient(std::move(allocator_config)));
+
+  ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> default_memory,
+                       Allocate(*client, gpu::MemorySpaceColor::kDefault));
+  ASSERT_OK(default_memory.Free());
+  EXPECT_THAT(freed(), IsEmpty());
+
+  ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> collective_memory,
+                       Allocate(*client, gpu::MemorySpaceColor::kCollective));
+  void* collective_ptr = collective_memory->opaque();
+  ASSERT_OK(collective_memory.Free());
+  EXPECT_THAT(freed(),
+              ElementsAre(AllOf(Field(&FreedMemory::ptr, collective_ptr),
+                                Field(&FreedMemory::device_ordinal, 0))));
+}
+
+// Without preallocation there is no shared spatially partitioned pool, so a
+// separate collective BFC allocator is created. It returns its regions to the
+// device through the sub-allocator, which runs the free visitors.
+TEST_F(FreeVisitorTest, CollectiveBfcAllocatorRunsFreeVisitors) {
+  GpuAllocatorConfig allocator_config;
+  allocator_config.kind = GpuAllocatorConfig::Kind::kBFC;
+  allocator_config.memory_fraction = 0.05;
+  allocator_config.preallocate = false;
+  allocator_config.collective_memory_size = 64 << 20;
+  uintptr_t collective_address = 0;
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                         CreateClient(std::move(allocator_config)));
+    ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> collective,
+                         Allocate(*client, gpu::MemorySpaceColor::kCollective));
+    collective_address = reinterpret_cast<uintptr_t>(collective->opaque());
+  }
+  EXPECT_THAT(freed(), Contains(Truly([&](const FreedMemory& m) {
+                uintptr_t base = reinterpret_cast<uintptr_t>(m.ptr);
+                return base <= collective_address &&
+                       collective_address < base + m.num_bytes;
+              })));
 }
 
 // With a preallocated, spatially partitioned BFC allocator, one shared arena
@@ -3562,8 +4146,9 @@ TEST(StreamExecutorGpuClientTest, SharedPoolAnchorsCollectiveMemoryAtLowerEnd) {
   options.allowed_devices = {0};
   ASSERT_OK_AND_ASSIGN(auto client, GetStreamExecutorGpuClient(options));
 
-  auto* raw_client = absl::down_cast<PjRtStreamExecutorRawClient*>(
-      absl::down_cast<CommonPjRtClient*>(client.get())->raw_client());
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtStreamExecutorRawClient>();
   se::DeviceAddressAllocator* allocator = raw_client->allocator();
   ASSERT_NE(allocator, nullptr);
 
@@ -3572,7 +4157,7 @@ TEST(StreamExecutorGpuClientTest, SharedPoolAnchorsCollectiveMemoryAtLowerEnd) {
       static_cast<int>(gpu::MemorySpaceColor::kCollective);
   constexpr uint64_t kBytes = uint64_t{1} << 20;
   auto address = [](const se::ScopedDeviceAddress<uint8_t>& memory) {
-    return absl::bit_cast<uintptr_t>(memory->opaque());
+    return reinterpret_cast<uintptr_t>(memory->opaque());
   };
 
   ASSERT_OK_AND_ASSIGN(
@@ -3849,8 +4434,9 @@ TEST(StreamExecutorGpuClientTest,
             collective_limit + (8 << 20);
       }
       ASSERT_OK_AND_ASSIGN(auto client, GetStreamExecutorGpuClient(options));
-      auto* raw_client = absl::down_cast<PjRtStreamExecutorRawClient*>(
-          absl::down_cast<CommonPjRtClient*>(client.get())->raw_client());
+      auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                             ->raw_client()
+                             ->down_cast<PjRtStreamExecutorRawClient>();
       auto* allocator = raw_client->allocator();
       auto over_fraction_limit =
           allocator->Allocate(0, collective_limit + kGranularity,
@@ -3883,8 +4469,9 @@ TEST(StreamExecutorGpuClientTest, SharedPoolGrowthRequiresOptIn) {
                            ParseMemFraction("0.75+"));
     }
     ASSERT_OK_AND_ASSIGN(auto client, GetStreamExecutorGpuClient(options));
-    auto* raw_client = absl::down_cast<PjRtStreamExecutorRawClient*>(
-        absl::down_cast<CommonPjRtClient*>(client.get())->raw_client());
+    auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                           ->raw_client()
+                           ->down_cast<PjRtStreamExecutorRawClient>();
     auto* allocator = raw_client->allocator();
     ASSERT_OK_AND_ASSIGN(
         auto collective,
@@ -3921,8 +4508,9 @@ TEST(StreamExecutorGpuClientTest, SharedPoolGrowthDisabledByXlaFlag) {
   ASSERT_TRUE(std::holds_alternative<FlexMemFraction>(
       options.allocator_config.GetMemoryFraction()));
   ASSERT_OK_AND_ASSIGN(auto client, GetStreamExecutorGpuClient(options));
-  auto* raw_client = absl::down_cast<PjRtStreamExecutorRawClient*>(
-      absl::down_cast<CommonPjRtClient*>(client.get())->raw_client());
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtStreamExecutorRawClient>();
   auto* allocator = raw_client->allocator();
   ASSERT_OK_AND_ASSIGN(
       auto collective,
@@ -3972,8 +4560,9 @@ TEST(StreamExecutorGpuClientTest, SharedPoolGrowthCapLimitsExtension) {
       FlexMemFraction{cap / 2, cap};
   options.allowed_devices = {0};
   ASSERT_OK_AND_ASSIGN(auto client, GetStreamExecutorGpuClient(options));
-  auto* raw_client = absl::down_cast<PjRtStreamExecutorRawClient*>(
-      absl::down_cast<CommonPjRtClient*>(client.get())->raw_client());
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtStreamExecutorRawClient>();
   auto* allocator = raw_client->allocator();
   ASSERT_OK_AND_ASSIGN(
       auto collective,
@@ -4006,8 +4595,9 @@ TEST(StreamExecutorGpuClientTest, GrowableBfcServesBothMemorySpaces) {
   options.allowed_devices = {0};
   ASSERT_OK_AND_ASSIGN(auto client, GetStreamExecutorGpuClient(options));
 
-  auto* raw_client = absl::down_cast<PjRtStreamExecutorRawClient*>(
-      absl::down_cast<CommonPjRtClient*>(client.get())->raw_client());
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtStreamExecutorRawClient>();
   se::DeviceAddressAllocator* allocator = raw_client->allocator();
   ASSERT_NE(allocator, nullptr);
 
@@ -4078,8 +4668,9 @@ TEST_F(VmmTest, VmmAllocatorCanBeSet) {
 
   TF_ASSERT_OK_AND_ASSIGN(auto client, GetStreamExecutorGpuClient(options));
 
-  auto raw_client = absl::down_cast<PjRtStreamExecutorRawClient*>(
-      absl::down_cast<CommonPjRtClient*>(client.get())->raw_client());
+  auto raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                        ->raw_client()
+                        ->down_cast<PjRtStreamExecutorRawClient>();
 #if GOOGLE_CUDA
   EXPECT_NE(dynamic_cast<se::gpu::CudaDeviceAddressVmmAllocator*>(
                 raw_client->allocator()),
@@ -4494,6 +5085,197 @@ TEST_F(VmmTest, CollectiveSpacePlacementKeepsAddressStableAcrossExecutions) {
   }
 }
 
+// kTempBuffer has its own pool, so default allocations cannot take a freed
+// temp slot.
+TEST(StreamExecutorGpuClientTest, TempBufferColorUsesSeparatePool) {
+  ScopedXlaFlags flags("--xla_gpu_temp_buffer_use_separate_color=true");
+  GpuClientOptions options;
+  options.allocator_config.kind = GpuAllocatorConfig::Kind::kBFC;
+  options.allocator_config.memory_fraction = 0.05;
+  options.allowed_devices = {0};
+  ASSERT_OK_AND_ASSIGN(auto client, GetStreamExecutorGpuClient(options));
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtStreamExecutorRawClient>();
+  auto* allocator =
+      dynamic_cast<se::MultiDeviceAdapter*>(raw_client->allocator());
+  ASSERT_NE(allocator, nullptr);
+  ASSERT_OK_AND_ASSIGN(tsl::Allocator * default_pool,
+                       allocator->GetAllocator(/*device_ordinal=*/0));
+
+  constexpr int kDefault = static_cast<int>(gpu::MemorySpaceColor::kDefault);
+  constexpr int kTemp = static_cast<int>(gpu::MemorySpaceColor::kTempBuffer);
+  constexpr uint64_t kBytes = uint64_t{1} << 20;
+  std::optional<tsl::AllocatorStats> stats = default_pool->GetStats();
+  ASSERT_TRUE(stats.has_value());
+  const int64_t default_bytes_in_use = stats->bytes_in_use;
+
+  ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> temp,
+                       allocator->Allocate(/*device_ordinal=*/0, kBytes,
+                                           /*retry_on_failure=*/false, kTemp));
+  EXPECT_EQ(default_pool->GetStats()->bytes_in_use, default_bytes_in_use);
+  void* const temp_address = temp->opaque();
+  ASSERT_OK(temp.Free());
+
+  ASSERT_OK_AND_ASSIGN(
+      se::ScopedDeviceAddress<uint8_t> other,
+      allocator->Allocate(/*device_ordinal=*/0, kBytes,
+                          /*retry_on_failure=*/false, kDefault));
+  ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> temp_again,
+                       allocator->Allocate(/*device_ordinal=*/0, kBytes,
+                                           /*retry_on_failure=*/false, kTemp));
+  EXPECT_EQ(temp_again->opaque(), temp_address);
+#if TENSORFLOW_USE_ROCM
+  EXPECT_THAT(allocator->Allocate(/*device_ordinal=*/0, uint64_t{1} << 50,
+                                  /*retry_on_failure=*/false, kTemp),
+              StatusIs(absl::StatusCode::kResourceExhausted,
+                       HasSubstr("GPU_tempbuffer_0_bfc")));
+#endif
+}
+
+#if TENSORFLOW_USE_ROCM
+// Like the default pool, the temp pool reports the device memory it allocates
+// and frees to the allocator config's sub-allocator visitors.
+TEST(StreamExecutorGpuClientTest, TempBufferPoolCallsSubAllocatorVisitors) {
+  ScopedXlaFlags flags("--xla_gpu_temp_buffer_use_separate_color=true");
+  absl::Mutex mu;
+  std::vector<se::DeviceAddressBase> allocated;
+  std::vector<void*> freed;
+  GpuClientOptions options;
+  options.allocator_config.kind = GpuAllocatorConfig::Kind::kBFC;
+  options.allocator_config.memory_fraction = 0.05;
+  options.allocator_config.sub_allocator_alloc_visitors.push_back(
+      [&](void* ptr, int, size_t bytes) {
+        absl::MutexLock lock(mu);
+        allocated.emplace_back(ptr, bytes);
+      });
+  options.allocator_config.sub_allocator_free_visitors.push_back(
+      [&](void* ptr, int, size_t) {
+        absl::MutexLock lock(mu);
+        freed.push_back(ptr);
+      });
+  options.allowed_devices = {0};
+
+  void* temp_region = nullptr;
+  {
+    ASSERT_OK_AND_ASSIGN(auto client, GetStreamExecutorGpuClient(options));
+    auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                           ->raw_client()
+                           ->down_cast<PjRtStreamExecutorRawClient>();
+    auto* allocator =
+        dynamic_cast<se::MultiDeviceAdapter*>(raw_client->allocator());
+    ASSERT_NE(allocator, nullptr);
+    ASSERT_OK_AND_ASSIGN(
+        se::ScopedDeviceAddress<uint8_t> temp,
+        allocator->Allocate(
+            /*device_ordinal=*/0, uint64_t{1} << 20,
+            /*retry_on_failure=*/false,
+            static_cast<int>(gpu::MemorySpaceColor::kTempBuffer)));
+    const uintptr_t address = reinterpret_cast<uintptr_t>(temp->opaque());
+    absl::MutexLock lock(mu);
+    auto region =
+        absl::c_find_if(allocated, [&](const se::DeviceAddressBase& r) {
+          const uintptr_t base = reinterpret_cast<uintptr_t>(r.opaque());
+          return base <= address && address < base + r.size();
+        });
+    ASSERT_NE(region, allocated.end())
+        << "The temp buffer's region was not reported to the alloc visitor";
+    temp_region = region->opaque();
+  }
+  // Destroying the client returns the temp pool's region.
+  absl::MutexLock lock(mu);
+  EXPECT_THAT(freed, Contains(temp_region));
+}
+#endif
+
+// Records the address of its first (operand-aliased) result. The second result
+// makes the custom call tuple-shaped.
+absl::Status RecordTempAddressCustomCall(ffi::AnyBuffer,
+                                         ffi::Result<ffi::AnyBuffer> aliased,
+                                         ffi::Result<ffi::AnyBuffer>) {
+  RecordedBufferAddresses().push_back(aliased->untyped_data());
+  return absl::OkStatus();
+}
+
+XLA_FFI_DEFINE_HANDLER(kRecordTempAddressCustomCall,
+                       RecordTempAddressCustomCall,
+                       ffi::Ffi::Bind()
+                           .Arg<ffi::AnyBuffer>()
+                           .Ret<ffi::AnyBuffer>()
+                           .Ret<ffi::AnyBuffer>());
+
+XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(), "RecordTempAddress", "CUDA",
+                         kRecordTempAddressCustomCall);
+
+XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(), "RecordTempAddress", "ROCM",
+                         kRecordTempAddressCustomCall);
+
+// The flag recolours a temp allocation only when a second one is combined into
+// it; cc's tuple index table is that second one. Run i returns 512*1024*i*i.
+constexpr char kTempBufferModule[] = R"(
+  HloModule temp_buffer_color
+  add {
+    a = f32[] parameter(0)
+    b = f32[] parameter(1)
+    ROOT sum = f32[] add(a, b)
+  }
+  ENTRY e {
+    p0 = f32[512,1024] parameter(0)
+    t = f32[512,1024] multiply(p0, p0)
+    cc = (f32[512,1024], f32[8]) custom-call(t),
+      custom_call_target="RecordTempAddress", api_version=API_VERSION_TYPED_FFI,
+      output_to_operand_aliasing={{0}: (0, {})}
+    s = f32[512,1024] get-tuple-element(cc), index=0
+    zero = f32[] constant(0)
+    ROOT r = f32[] reduce(s, zero), dimensions={0,1}, to_apply=add
+  })";
+
+TEST(StreamExecutorGpuClientTest, TempBufferColorKeepsTempAddressStable) {
+  ScopedXlaFlags flags("--xla_gpu_temp_buffer_use_separate_color=true");
+  RecordedBufferAddresses().clear();
+  GpuClientOptions options;
+  options.allocator_config.kind = GpuAllocatorConfig::Kind::kBFC;
+  options.allocator_config.memory_fraction = 0.05;
+  options.allowed_devices = {0};
+  ASSERT_OK_AND_ASSIGN(auto client, GetStreamExecutorGpuClient(options));
+  CompileOptions opts;
+  opts.executable_build_options.mutable_debug_options()
+      ->set_xla_gpu_temp_buffer_use_separate_color(true);
+  ASSERT_OK_AND_ASSIGN(auto executable,
+                       CompileExecutable(kTempBufferModule, *client, opts));
+  ASSERT_OK_AND_ASSIGN(auto memory_stats,
+                       executable->GetExecutable()->GetCompiledMemoryStats());
+  BufferAssignmentProto buffer_assignment;
+  ASSERT_TRUE(buffer_assignment.ParseFromString(
+      memory_stats.serialized_buffer_assignment));
+  ASSERT_TRUE(absl::c_any_of(buffer_assignment.buffer_allocations(),
+                             [](const BufferAllocationProto& allocation) {
+                               return allocation.color() ==
+                                      static_cast<int64_t>(
+                                          gpu::MemorySpaceColor::kTempBuffer);
+                             }))
+      << "No allocation was placed in memory space kTempBuffer";
+  ASSERT_OK_AND_ASSIGN(
+      auto* mem, client->addressable_devices()[0]->default_memory_space());
+  constexpr int kIters = 3;
+  for (int i = 1; i <= kIters; ++i) {
+    const float v = static_cast<float>(i);
+    Literal input =
+        LiteralUtil::CreateFullWithDescendingLayout<float>({512, 1024}, v);
+    ASSERT_OK_AND_ASSIGN(auto in_buf,
+                         client->BufferFromHostLiteral(input, mem));
+    auto result = executable->Execute({{in_buf.get()}}, {});
+    ASSERT_OK_AND_ASSIGN(auto result_lit, ExtractSingleResult(result));
+    EXPECT_EQ(result_lit->Get<float>({}), 512 * 1024 * v * v)
+        << "Mismatch on run " << i;
+  }
+  ASSERT_EQ(RecordedBufferAddresses().size(), kIters);
+  for (int i = 1; i < kIters; ++i) {
+    EXPECT_EQ(RecordedBufferAddresses()[i], RecordedBufferAddresses()[0])
+        << "Temp address changed on run " << i + 1;
+  }
+}
+
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 
 TEST(StreamExecutorGpuClientTest, MemoryRegistrationDisabledByDefault) {
@@ -4591,6 +5373,462 @@ TEST(StreamExecutorGpuClientTest, InvalidMemoryFractionPolicyFlagIsReported) {
   EXPECT_THAT(ResolveBfcMemFraction(config),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("--xla_gpu_memory_fraction_policy")));
+}
+
+tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess>
+AcquireExternalDmaAccessSync(PjRtRawBufferInterface& raw) {
+  tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess> access =
+      raw.AcquireExternalDmaAccess();
+  tsl::BlockUntilReady(access);
+  return access;
+}
+
+TEST(StreamExecutorGpuClientTest, AcquireExternalDmaAccessCachesBfcChunkFd) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * device_space,
+      client->addressable_devices()[0]->default_memory_space());
+
+  Shape shape = ShapeUtil::MakeShape(S32, {1024});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buf1,
+                       client->CreateUninitializedBuffer(shape, device_space));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buf2,
+                       client->CreateUninitializedBuffer(shape, device_space));
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef raw1,
+                       PjRtRawBuffer::CreateRawAliasOfBuffer(buf1.get()));
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef raw2,
+                       PjRtRawBuffer::CreateRawAliasOfBuffer(buf2.get()));
+
+  tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess> access1 =
+      AcquireExternalDmaAccessSync(*raw1);
+  if (access1.IsError() &&
+      access1.GetError().code() == absl::StatusCode::kUnimplemented) {
+    GTEST_SKIP() << "dma-buf export is not supported on this GPU.";
+  }
+  ASSERT_TRUE(access1.IsConcrete()) << access1.GetError();
+
+  tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess> access2 =
+      AcquireExternalDmaAccessSync(*raw2);
+  ASSERT_TRUE(access2.IsConcrete()) << access2.GetError();
+
+  EXPECT_GE(access1->info().fd, 0);
+  EXPECT_EQ(access1->info().fd, access2->info().fd);
+  EXPECT_NE(access1->info().region_id, 0);
+  EXPECT_EQ(access1->info().region_id, access2->info().region_id);
+  EXPECT_NE(access1->info().offset, access2->info().offset);
+  EXPECT_EQ(access1->info().size, raw1->GetOnDeviceSizeInBytes());
+  EXPECT_EQ(access2->info().size, raw2->GetOnDeviceSizeInBytes());
+#if defined(__linux__)
+  const off_t dmabuf_size = lseek(access1->info().fd, 0, SEEK_END);
+  ASSERT_NE(dmabuf_size, static_cast<off_t>(-1));
+  EXPECT_GE(static_cast<uint64_t>(dmabuf_size),
+            access1->info().offset + access1->info().size);
+  EXPECT_GE(static_cast<uint64_t>(dmabuf_size),
+            access2->info().offset + access2->info().size);
+#endif
+}
+
+TEST(StreamExecutorGpuClientTest, AcquireExternalDmaAccessSlicedBuffer) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * device_space,
+      client->addressable_devices()[0]->default_memory_space());
+
+  Shape shape = ShapeUtil::MakeShape(S32, {1024});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buf,
+                       client->CreateUninitializedBuffer(shape, device_space));
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef raw,
+                       PjRtRawBuffer::CreateRawAliasOfBuffer(buf.get()));
+
+  tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess> parent_access =
+      AcquireExternalDmaAccessSync(*raw);
+  if (parent_access.IsError() &&
+      parent_access.GetError().code() == absl::StatusCode::kUnimplemented) {
+    GTEST_SKIP() << "dma-buf export is not supported on this GPU.";
+  }
+  ASSERT_TRUE(parent_access.IsConcrete()) << parent_access.GetError();
+
+  constexpr int64_t kSliceOffset = 256;
+  constexpr int64_t kSliceSize = 512;
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef slice,
+                       raw->Slice(kSliceOffset, kSliceSize));
+  tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess> slice_access =
+      AcquireExternalDmaAccessSync(*slice);
+  ASSERT_TRUE(slice_access.IsConcrete()) << slice_access.GetError();
+
+  EXPECT_EQ(slice_access->info().fd, parent_access->info().fd);
+  EXPECT_EQ(slice_access->info().region_id, parent_access->info().region_id);
+  EXPECT_EQ(slice_access->info().offset,
+            parent_access->info().offset + kSliceOffset);
+  EXPECT_EQ(slice_access->info().size, kSliceSize);
+}
+
+TEST(StreamExecutorGpuClientTest,
+     AcquireExternalDmaAccessRejectsPinnedHostAndEmptyBuffers) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GpuClientOptions()));
+  PjRtDevice* device = client->addressable_devices()[0];
+
+  // Pinned host memory is rejected with InvalidArgument.
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * pinned_host_space,
+                       device->memory_space_by_kind("pinned_host"));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> pinned_buf,
+                       client->CreateUninitializedBuffer(
+                           ShapeUtil::MakeShape(S32, {4}), pinned_host_space));
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef pinned_raw,
+                       PjRtRawBuffer::CreateRawAliasOfBuffer(pinned_buf.get()));
+  tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess> pinned_access =
+      AcquireExternalDmaAccessSync(*pinned_raw);
+  ASSERT_TRUE(pinned_access.IsError());
+  EXPECT_THAT(pinned_access.GetError(),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Zero-size device buffer returns InvalidArgument (or Unimplemented if the
+  // device does not support dma-buf).
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * device_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> empty_buf,
+                       client->CreateUninitializedBuffer(
+                           ShapeUtil::MakeShape(S32, {0}), device_space));
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef empty_raw,
+                       PjRtRawBuffer::CreateRawAliasOfBuffer(empty_buf.get()));
+  tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess> empty_access =
+      AcquireExternalDmaAccessSync(*empty_raw);
+  ASSERT_TRUE(empty_access.IsError());
+  EXPECT_THAT(empty_access.GetError().code(),
+              AnyOf(absl::StatusCode::kInvalidArgument,
+                    absl::StatusCode::kUnimplemented));
+}
+
+TEST(StreamExecutorGpuClientTest, AcquireExternalDmaAccessDelayedBuffer) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * device_space,
+      client->addressable_devices()[0]->default_memory_space());
+
+  Shape shape = ShapeUtil::MakeShape(S32, {256});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> concrete_buf,
+                       client->CreateUninitializedBuffer(shape, device_space));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef concrete_raw,
+      PjRtRawBuffer::CreateRawAliasOfBuffer(concrete_buf.get()));
+
+  tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess>
+      concrete_access = AcquireExternalDmaAccessSync(*concrete_raw);
+  if (concrete_access.IsError() &&
+      concrete_access.GetError().code() == absl::StatusCode::kUnimplemented) {
+    GTEST_SKIP() << "dma-buf export is not supported on this GPU.";
+  }
+  ASSERT_TRUE(concrete_access.IsConcrete()) << concrete_access.GetError();
+
+  ASSERT_OK_AND_ASSIGN(auto alias_and_cb,
+                       client->CreateAliasBuffer(shape, device_space));
+  auto& [alias_buf, fulfill_cb] = alias_and_cb;
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef alias_raw,
+                       PjRtRawBuffer::CreateRawAliasOfBuffer(alias_buf.get()));
+
+  tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess> delayed_access =
+      alias_raw->AcquireExternalDmaAccess();
+  EXPECT_FALSE(delayed_access.IsAvailable());
+
+  ASSERT_OK(std::move(fulfill_cb)(concrete_buf.get()));
+  tsl::BlockUntilReady(delayed_access);
+  ASSERT_TRUE(delayed_access.IsConcrete()) << delayed_access.GetError();
+  EXPECT_EQ(delayed_access->info().fd, concrete_access->info().fd);
+  EXPECT_EQ(delayed_access->info().offset, concrete_access->info().offset);
+  EXPECT_EQ(delayed_access->info().size, concrete_access->info().size);
+}
+
+TEST(StreamExecutorGpuClientTest, AcquireExternalDmaAccessDelayedBufferError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * device_space,
+      client->addressable_devices()[0]->default_memory_space());
+
+  Shape shape = ShapeUtil::MakeShape(S32, {256});
+  ASSERT_OK_AND_ASSIGN(auto alias_and_cb,
+                       client->CreateAliasBuffer(shape, device_space));
+  auto& [alias_buf, fulfill_cb] = alias_and_cb;
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef alias_raw,
+                       PjRtRawBuffer::CreateRawAliasOfBuffer(alias_buf.get()));
+
+  tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess> delayed_access =
+      alias_raw->AcquireExternalDmaAccess();
+  if (delayed_access.IsError() &&
+      delayed_access.GetError().code() == absl::StatusCode::kUnimplemented) {
+    EXPECT_THAT(std::move(fulfill_cb)(absl::InternalError("alloc failed")),
+                StatusIs(absl::StatusCode::kInternal));
+    GTEST_SKIP() << "dma-buf export is not supported on this GPU.";
+  }
+  EXPECT_FALSE(delayed_access.IsAvailable());
+
+  EXPECT_THAT(std::move(fulfill_cb)(absl::InternalError("alloc failed")),
+              StatusIs(absl::StatusCode::kInternal));
+  tsl::BlockUntilReady(delayed_access);
+  ASSERT_TRUE(delayed_access.IsError());
+  EXPECT_THAT(delayed_access.GetError(), StatusIs(absl::StatusCode::kInternal));
+}
+
+TEST(StreamExecutorGpuClientTest, AcquireExternalDmaAccessKeepsBufferAlive) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GpuClientOptions()));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * device_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(tsl::AllocatorStats baseline_stats,
+                       device->GetAllocatorStats());
+
+  Shape shape = ShapeUtil::MakeShape(S32, {1024});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buf,
+                       client->CreateUninitializedBuffer(shape, device_space));
+  ASSERT_OK(buf->GetReadyFuture().Await());
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef raw,
+                       PjRtRawBuffer::CreateRawAliasOfBuffer(buf.get()));
+
+  tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess> access =
+      AcquireExternalDmaAccessSync(*raw);
+  if (access.IsError() &&
+      access.GetError().code() == absl::StatusCode::kUnimplemented) {
+    GTEST_SKIP() << "dma-buf export is not supported on this GPU.";
+  }
+  ASSERT_TRUE(access.IsConcrete()) << access.GetError();
+
+  ASSERT_OK_AND_ASSIGN(tsl::AllocatorStats allocated_stats,
+                       device->GetAllocatorStats());
+  ASSERT_GT(allocated_stats.bytes_in_use, baseline_stats.bytes_in_use);
+
+  buf->Delete();
+  buf.reset();
+  raw.reset();
+
+  // The underlying device allocation stays live while `access` is held.
+  ASSERT_OK_AND_ASSIGN(tsl::AllocatorStats held_stats,
+                       device->GetAllocatorStats());
+  EXPECT_EQ(held_stats.bytes_in_use, allocated_stats.bytes_in_use);
+
+  access.reset();
+  ASSERT_OK_AND_ASSIGN(tsl::AllocatorStats released_stats,
+                       device->GetAllocatorStats());
+  EXPECT_EQ(released_stats.bytes_in_use, baseline_stats.bytes_in_use);
+}
+
+// Writes into newly allocated buffers from outside PJRT, once the external DMA
+// access of each buffer is available. The allocator can return memory that an
+// earlier computation is still reading, so the access must not be available
+// before that computation has finished. If `use_slice` is true, the access is
+// taken on a slice of the buffer.
+void WriteThroughExternalDmaAccessAfterEarlierComputation(bool use_slice) {
+  ASSERT_OK_AND_ASSIGN(auto client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  PjRtDevice* const device = client->addressable_devices()[0];
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtStreamExecutorRawClient>();
+  ASSERT_OK_AND_ASSIGN(
+      LocalDeviceState * local_device_state,
+      raw_client->GetLocalDeviceState(device->local_device_id()));
+
+  std::unique_ptr<PjRtBuffer> w;
+  {
+    ASSERT_OK_AND_ASSIGN(auto executable,
+                         CompileExecutable(kInitMatrixProgram, *client));
+    std::vector<std::vector<PjRtBuffer*>> input_ptrs = {{}};
+    ASSERT_OK_AND_ASSIGN(
+        auto results,
+        executable->Execute(absl::MakeSpan(input_ptrs), ExecuteOptions()));
+    w = std::move(results[0][0]);
+  }
+  ASSERT_OK_AND_ASSIGN(auto executable,
+                       CompileExecutable(kSlowCheckProgram, *client));
+
+  constexpr size_t kWriteSize = 4 * 1024;
+  std::vector<int32_t> host_data(kWriteSize / sizeof(int32_t), 0);
+  Shape shape =
+      ShapeUtil::MakeShape(S32, {static_cast<int64_t>(kWriteSize * 1024)});
+
+  void* last_device_ptr = nullptr;
+  bool memory_reused = false;
+  std::vector<std::unique_ptr<PjRtBuffer>> check_results;
+  for (int32_t i = 0; i < 5; ++i) {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PjRtBuffer> buffer,
+        client->CreateUninitializedBuffer(shape, device->memory_spaces()[0]));
+    ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef raw,
+                         PjRtRawBuffer::CreateRawAliasOfBuffer(buffer.get()));
+    void* device_ptr = raw->OpaqueDeviceMemoryDataPointer();
+    if (device_ptr == last_device_ptr) {
+      memory_reused = true;
+    }
+    last_device_ptr = device_ptr;
+    if (use_slice) {
+      ASSERT_OK_AND_ASSIGN(raw, raw->Slice(0, kWriteSize));
+    }
+
+    tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess> access =
+        AcquireExternalDmaAccessSync(*raw);
+    if (access.IsError() &&
+        access.GetError().code() == absl::StatusCode::kUnimplemented) {
+      GTEST_SKIP() << "dma-buf export is not supported on this GPU.";
+    }
+    ASSERT_TRUE(access.IsConcrete()) << access.GetError();
+
+    // Write to the device memory on a separate stream, like an external engine
+    // does. Nothing in PJRT orders this write against earlier device work.
+    {
+      host_data[0] = i;
+      std::unique_ptr<se::Stream> stream =
+          local_device_state->BorrowStreamFromPool();
+      se::DeviceAddressBase dst(device_ptr, kWriteSize);
+      ASSERT_OK(stream->Memcpy(&dst, host_data.data(), kWriteSize));
+      ASSERT_OK(stream->BlockHostUntilDone());
+      local_device_state->ReturnStreamToPool(std::move(stream));
+    }
+    access.reset();
+
+    // The slow computation reads `buffer` at its end. `buffer` is freed at the
+    // end of this iteration, while the computation is still running, so the
+    // next iteration can get the same memory.
+    std::vector<std::vector<PjRtBuffer*>> input_ptrs = {
+        {w.get(), buffer.get()}};
+    ASSERT_OK_AND_ASSIGN(
+        auto results,
+        executable->Execute(absl::MakeSpan(input_ptrs), ExecuteOptions()));
+    w = std::move(results[0][0]);
+    check_results.push_back(std::move(results[0][1]));
+  }
+
+  std::vector<int32_t> expected;
+  std::vector<int32_t> actual;
+  for (int32_t i = 0; i < static_cast<int32_t>(check_results.size()); ++i) {
+    ASSERT_OK_AND_ASSIGN(auto literal, check_results[i]->ToLiteral().Await());
+    expected.push_back(i);
+    actual.push_back(literal->data<int32_t>()[0]);
+  }
+  // Each computation read the value that was written for it.
+  EXPECT_EQ(expected, actual);
+  // The check above only means something if the memory was reused.
+  EXPECT_TRUE(memory_reused);
+}
+
+TEST(StreamExecutorGpuClientTest,
+     AcquireExternalDmaAccessWaitsForEarlierComputation) {
+  WriteThroughExternalDmaAccessAfterEarlierComputation(/*use_slice=*/false);
+}
+
+TEST(StreamExecutorGpuClientTest,
+     AcquireExternalDmaAccessOnSliceWaitsForEarlierComputation) {
+  WriteThroughExternalDmaAccessAfterEarlierComputation(/*use_slice=*/true);
+}
+
+TEST(StreamExecutorGpuClientTest,
+     SwapMemorySpacePreservesLayoutAndSubBytePackingAcrossDeviceAndPinnedHost) {
+  GpuClientOptions options = GetTestGpuClientOptions();
+  options.enable_swap_memory_space = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * device_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_space,
+      device->memory_space_by_kind(PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * swap_space,
+                       device->memory_space_by_kind(SwapMemorySpace::kKind));
+
+  // Allocate > 16 MiB (2048 x 2300 x 4B = 18,841,600 bytes -> two 8 MiB chunks
+  // + one 2,064,384-byte remainder chunk) with a non-default column-major
+  // layout.
+  const int64_t rows = 2048;
+  const int64_t cols = 2300;
+  Literal expected = LiteralUtil::CreateFromDimensions(S32, {rows, cols});
+  absl::Span<int32_t> expected_span = expected.data<int32_t>();
+  std::iota(expected_span.begin(), expected_span.end(), 1);
+  Layout col_major = LayoutUtil::MakeLayout({0, 1});
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> dev_buf,
+      client->BufferFromHostLiteral(expected, device_space, &col_major));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_buf,
+                       dev_buf->CopyToMemorySpace(swap_space));
+  EXPECT_TRUE(
+      Layout::Equal().IgnoreMemorySpace()(swap_buf->on_device_shape().layout(),
+                                          dev_buf->on_device_shape().layout()));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> pinned_buf,
+                       swap_buf->CopyToMemorySpace(pinned_space));
+  EXPECT_EQ(pinned_buf->on_device_shape(), swap_buf->on_device_shape());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> donated_swap,
+                       client->CreateUninitializedBuffer(
+                           swap_buf->on_device_shape(), swap_space));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_from_pinned,
+                       pinned_buf->CopyToMemorySpace(donated_swap.get()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> dev_roundtrip,
+                       swap_from_pinned->CopyToMemorySpace(device_space));
+  EXPECT_EQ(dev_roundtrip->on_device_shape(), dev_buf->on_device_shape());
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> actual,
+                       dev_roundtrip->ToLiteral().Await());
+  EXPECT_EQ(*actual, expected);
+
+  // Verify sub-byte S4 packing preservation as well.
+  Literal s4_expected = LiteralUtil::CreateR2<s4>(
+      {{s4(1), s4(-2), s4(3), s4(-4)}, {s4(5), s4(-6), s4(7), s4(-8)}});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> s4_dev,
+      client->BufferFromHostLiteral(s4_expected, device_space, &col_major));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> s4_swap,
+                       s4_dev->CopyToMemorySpace(swap_space));
+  EXPECT_TRUE(Layout::Equal().IgnoreMemorySpace()(
+      s4_swap->on_device_shape().layout(), s4_dev->on_device_shape().layout()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> s4_back,
+                       s4_swap->CopyToMemorySpace(device_space));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> s4_actual,
+                       s4_back->ToLiteral().Await());
+  EXPECT_EQ(*s4_actual, s4_expected);
+}
+
+TEST(StreamExecutorGpuClientTest,
+     DeferredSwapCopyMaterializesAllocationEventWhenScheduled) {
+  GpuClientOptions options = GetTestGpuClientOptions();
+  options.enable_swap_memory_space = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtStreamExecutorRawClient>();
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * device_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * swap_space,
+                       device->memory_space_by_kind(SwapMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(
+      LocalDeviceState * local_device_state,
+      raw_client->GetLocalDeviceState(device->local_device_id()));
+  ASSERT_EQ(local_device_state->allocation_model(),
+            LocalDeviceState::kComputeSynchronized);
+
+  Literal expected = LiteralUtil::CreateR1<int32_t>({10, 20, 30, 40});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> base_swap,
+                       client->BufferFromHostLiteral(expected, swap_space));
+  auto [h2d_gate_promise, h2d_gate_future] = MakePromise();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> pending_swap,
+      base_swap->DonateWithControlDependency(std::move(h2d_gate_future)));
+
+  size_t h2d_sync_point = local_device_state->GetNextComputeStreamSyncPoint();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> dev_dst,
+                       pending_swap->CopyToMemorySpace(device_space));
+  EXPECT_EQ(local_device_state->GetNextComputeStreamSyncPoint(),
+            h2d_sync_point + 1);
+
+  h2d_gate_promise.Set();
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> h2d_actual,
+                       dev_dst->ToLiteral().Await());
+  EXPECT_EQ(*h2d_actual, expected);
 }
 
 }  // namespace

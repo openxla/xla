@@ -1,7 +1,7 @@
 """Intel XPU Triton archive metadata."""
 
-XPU_TRITON_COMMIT = "c7d67a3f61945cf67f0a5a466a32b78992bb395a"
-XPU_TRITON_SHA256 = "f30eb403a561908ce84e45634fc0e7d64c0d47fe6540aa36945044765ec758bc"
+XPU_TRITON_COMMIT = "66ea8ff6665e46f0f51d2954dfe2272f5e7ffcb4"
+XPU_TRITON_SHA256 = "50b0919b6c66d2d95f46a1ca3c90acb837a4b2e222fcdb76884dbb85630cd0a4"
 
 def use_xpu_triton(repository_ctx):
     return repository_ctx.getenv("ENABLE_INTEL_XPU_TRITON", "").strip() == "1"

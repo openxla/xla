@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -25,10 +26,14 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
+#include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/Type.h"
 #include "llvm/TargetParser/Triple.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
+#include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -49,6 +54,7 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 
+using ::testing::HasSubstr;
 using TritonEmitterDevicelessTest = HloHardwareIndependentTestBase;
 using ::xla::xtile::BlockLevelParameters;
 
@@ -142,6 +148,64 @@ ENTRY entry {
           absl::StatusCode::kFailedPrecondition,
           ::testing::HasSubstr(
               "(num_warps, num_ctas, num_stages) must be positive")));
+}
+
+TEST_F(TritonEmitterDevicelessTest, FailsGracefullyForInvalidNumCtas) {
+  constexpr absl::string_view kHloText = R"(
+triton_computation {
+  p0 = f32[10,10] parameter(0)
+  p1 = f32[10,10] parameter(1)
+  ROOT add = f32[10,10] add(p0, p1)
+}
+
+ENTRY entry {
+  p0 = f32[10,10] parameter(0)
+  p1 = f32[10,10] parameter(1)
+  ROOT r = f32[10,10] fusion(p0, p1),
+    kind=kCustom, calls=triton_computation,
+    backend_config={"fusion_backend_config": {
+      "kind":"__triton",
+      "block_level_fusion_config": {"output_tiles":[{"sizes": ["1","1"]}]}}}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  const HloFusionInstruction* triton_fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+  const se::DeviceDescription dev_info =
+      TestGpuDeviceInfo::RTXA6000DeviceInfo();
+  llvm::Triple triple(nvptx::TargetTriple());
+  std::string data_layout = nvptx::DataLayout();
+  mlir::MLIRContext mlir_context;
+  RegisterSymbolicExprStorage(&mlir_context);
+
+  BlockLevelParameters block_level_parameters;
+  block_level_parameters.output_tile_sizes = {{1, 1}};
+  block_level_parameters.num_warps = 4;
+  block_level_parameters.num_stages = 1;
+
+  // CTA clusters require Hopper or newer CUDA GPUs.
+  block_level_parameters.num_ctas = 2;
+  EXPECT_THAT(
+      TritonWrapper(
+          "test_fn", *triton_fusion,
+          se::GpuComputeCapability{se::CudaComputeCapability::Ampere()},
+          dev_info, block_level_parameters, triple, data_layout, mlir_context),
+      absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition,
+                             HasSubstr("require Hopper or newer")));
+
+  // Non-power-of-two and >8 (non-portable) cluster sizes are rejected.
+  const se::DeviceDescription h100_info =
+      TestGpuDeviceInfo::H100SXMDeviceInfo();
+  for (int invalid_num_ctas : {3, 16}) {
+    SCOPED_TRACE(invalid_num_ctas);
+    block_level_parameters.num_ctas = invalid_num_ctas;
+    EXPECT_THAT(TritonWrapper("test_fn", *triton_fusion,
+                              h100_info.gpu_compute_capability(), h100_info,
+                              block_level_parameters, triple, data_layout,
+                              mlir_context),
+                absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition,
+                                       HasSubstr("power of two <= 8")));
+  }
 }
 
 TEST_F(TritonEmitterDevicelessTest,
@@ -763,6 +827,81 @@ ENTRY entry {
                                    gpu_backend_config.fusion_backend_config()
                                        .block_level_fusion_config()),
                                mlir_context));
+}
+
+TEST_F(TritonEmitterDevicelessTest, RocmAllocatesSharedMemoryStatically) {
+  constexpr absl::string_view kHloText = R"(
+gemm_fusion_dot_computation {
+  p0 = f16[256,256]{1,0} parameter(0)
+  p1 = f16[256,256]{1,0} parameter(1)
+  ROOT dot = f32[256,256]{1,0} dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    backend_config={"sizes":["32"]}
+}
+
+ENTRY entry {
+  p0 = f16[256,256]{1,0} parameter(0)
+  p1 = f16[256,256]{1,0} parameter(1)
+  ROOT fusion = f32[256,256]{1,0} fusion(p0, p1), kind=kCustom,
+    calls=gemm_fusion_dot_computation,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton_nested_gemm_fusion",
+      "block_level_fusion_config":{
+        "num_warps":"4",
+        "output_tiles":[{"sizes":["64","64"]}],
+        "num_ctas":1,
+        "num_stages":2,
+        "is_tma_allowed":false,
+        "is_warp_specialization_allowed":false}}}
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  const auto* fusion = Cast<HloFusionInstruction>(
+      module->entry_computation()->root_instruction());
+  ASSERT_NE(fusion, nullptr);
+  ASSERT_OK_AND_ASSIGN(const auto gpu_backend_config,
+                       fusion->backend_config<GpuBackendConfig>());
+  const BlockLevelParameters block_level_parameters =
+      BlockLevelParameters::FromBlockLevelFusionConfig(
+          gpu_backend_config.fusion_backend_config()
+              .block_level_fusion_config());
+
+  se::DeviceDescription dev_info = TestGpuDeviceInfo::AMDMI350DeviceInfo();
+  const llvm::Triple triple(amdgpu::TargetTriple());
+  const std::string data_layout = amdgpu::DataLayout();
+  mlir::MLIRContext mlir_context;
+  RegisterSymbolicExprStorage(&mlir_context);
+
+  ASSERT_OK_AND_ASSIGN(
+      TritonWrapperResult result,
+      TritonWrapper("test_fn", *fusion, dev_info.gpu_compute_capability(),
+                    dev_info, block_level_parameters, triple, data_layout,
+                    mlir_context));
+
+  // Triton allocates LDS statically in `global_smem`, so dynamic shared memory
+  // requested at launch must be 0 to avoid double-allocating LDS.
+  EXPECT_EQ(result.shmem_bytes, 0);
+  auto llvm_module = std::move(result.kernel_source).thread_safe_module();
+  ASSERT_NE(llvm_module.getModuleUnlocked(), nullptr);
+  llvm::GlobalVariable* global_smem =
+      llvm_module.getModuleUnlocked()->getNamedGlobal("global_smem");
+  ASSERT_NE(global_smem, nullptr);
+  EXPECT_TRUE(global_smem->hasInternalLinkage());
+  EXPECT_EQ(global_smem->getAddressSpace(), 3);
+  ASSERT_TRUE(global_smem->getValueType()->isArrayTy());
+  EXPECT_GT(global_smem->getValueType()->getArrayNumElements(), 0);
+
+  // LowerTritonToLlvmDialect must still enforce the device LDS limit against
+  // the static `ttg.shared` allocation.
+  dev_info.set_shared_memory_per_block_optin(1);
+  EXPECT_THAT(
+      TritonWrapper("test_fn", *fusion, dev_info.gpu_compute_capability(),
+                    dev_info, block_level_parameters, triple, data_layout,
+                    mlir_context),
+      absl_testing::StatusIs(
+          absl::StatusCode::kResourceExhausted,
+          ::testing::HasSubstr("Shared memory size limit exceeded")));
 }
 
 }  // namespace

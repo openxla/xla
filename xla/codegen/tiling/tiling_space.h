@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -70,6 +71,19 @@ class TilingSpace {
   TilingSpace& operator=(const TilingSpace&) = delete;
 
   enum class DimensionSemantics { kParallel, kSequential, kReplica };
+  enum class PeerIndexing {
+    // Each peer owns a contiguous shard of the root dimension; the root tile
+    // offset strides across shards (`tid * ts * R + rid * ts`), e.g.
+    // reduce-scatter.
+    kStridedWithinShard,
+    // Each peer owns a separate output buffer; the root tile covers a single
+    // shard (`[0, dim_size / R)`), e.g. two-shot all-gather.
+    kPerPeerBuffer,
+  };
+  struct PeerDimInfo {
+    TiledDimId dim_id;
+    PeerIndexing mode;
+  };
   struct DimensionInfo {
     // Unique ID for the dimension within the tiling space.
     TiledDimId id;
@@ -97,12 +111,9 @@ class TilingSpace {
     // Tile size for the dimension.
     std::optional<int64_t> tile_size;
 
-    // If this dimension is partitioned across peers (e.g. the scatter
-    // dimension of a reduce-scatter), the ID of the associated `kReplica`
-    // dimension. When set, the root tile offset along this dimension is split
-    // into an intra-shard tile index (`id`, with `dimension_size / (tile_size
-    // * R)` tiles) and a peer index (`*replica_dim`, with `R` values).
-    std::optional<TiledDimId> replica_dim;
+    // If this dimension is partitioned across peers, the associated `kReplica`
+    // dimension and how peers index into the root.
+    std::optional<PeerDimInfo> peer_dim;
 
     std::string ToString() const;
   };
@@ -135,14 +146,6 @@ class TilingSpace {
     const HloInstruction* hlo;
   };
 
-  // Special constraint requiring that `expr` evaluated at concrete tile sizes
-  // is a multiple of `tile_size`.
-  // This allows verification using IsMultipleOf without heuristics for tid.
-  struct DivisibilityConstraint {
-    SymbolicExpr expr;
-    SymbolicExpr tile_size;
-  };
-
   static absl::StatusOr<std::unique_ptr<TilingSpace>> Create(
       const HloFusionAdaptor& fusion, mlir::MLIRContext* ctx);
 
@@ -173,8 +176,12 @@ class TilingSpace {
   const DimensionInfo& GetDimensionInfo(const HloInstruction& hlo,
                                         int64_t dim_position) const;
 
+  // Returns true if (`hlo`, `dim_position`) has a linked `kReplica` dimension
+  // with `PeerIndexing::kPerPeerBuffer`.
+  bool HasPerPeerBuffer(const HloInstruction& hlo, int64_t dim_position) const;
+
   // Returns the number of tiles along `dim` after tile sizes have been
-  // assigned. For a dimension associated with a `replica_dim`, this is the
+  // assigned. For a dimension associated with a `peer_dim`, this is the
   // number of intra-peer tiles (`CeilOfRatio(dimension_size, tile_size * R)`).
   int64_t GetNumTiles(const DimensionInfo& dim) const;
 
@@ -194,12 +201,22 @@ class TilingSpace {
     return llvm::to_vector(dimensions_);
   }
 
-  void AddDivisibilityConstraint(SymbolicExpr expr, SymbolicExpr tile_size) {
-    divisibility_constraints_.push_back({expr, tile_size});
+  // Returns the list of runtime variable info for the tiling space in the order
+  // they were appended - in increasing order of runtime variable IDs.
+  llvm::SmallVector<RTVarInfo, 4> rt_vars() const {
+    return llvm::to_vector(rt_vars_);
   }
-  llvm::ArrayRef<DivisibilityConstraint> divisibility_constraints() const {
-    return divisibility_constraints_;
-  }
+
+  // Adds a `constraint` into the tiling space's tile-size constraints.
+  // Variable IDs in `constraint` are 0-based tile-size variables matching
+  // `DimensionInfo::id` (i.e. `0 .. num_dimensions() - 1`).
+  void AddConstraint(const ConstraintExpression& constraint);
+  const ConstraintExpression& constraint() const { return constraint_; }
+
+  // Returns true if assigning `tile_sizes` (in the same order as
+  // `AssignTileSizes`, excluding `kReplica` dimensions) satisfies
+  // `constraint_`.
+  bool IsSatisfiedBy(absl::Span<const int64_t> tile_sizes) const;
 
   mlir::MLIRContext* mlir_context() const { return mlir_context_; }
 
@@ -255,14 +272,16 @@ class TilingSpace {
           const DimensionInfo&)>;
 
   // Returns the list of valid tilings for the tiling space, using
-  // `get_valid_tile_sizes_for_dim` to obtain the candidate tile sizes for each
-  // dimension.
+  // `get_tile_sizes_for_dim` to obtain the candidate tile sizes for each
+  // dimension. `get_tile_sizes_for_dim` does not need to return only valid
+  // tile sizes; candidates are filtered against the space's constraints.
   absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>> GetValidTilings(
-      TileSizesForDimFn get_valid_tile_sizes_for_dim);
+      TileSizesForDimFn get_tile_sizes_for_dim) const;
 
   // Overload of `GetValidTilings` that enumerates all power-of-two tile sizes
   // up to the dimension size for each dimension.
-  absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>> GetValidTilings();
+  absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>> GetValidTilings()
+      const;
 
  private:
   absl::Status InitializeDimensions(
@@ -272,7 +291,9 @@ class TilingSpace {
 
   void ProcessDotLike(const HloInstruction& hlo);
   void ProcessReduce(const HloInstruction& hlo);
-  void ProcessReduceScatter(const HloInstruction& hlo);
+  // Registers a `kReplica` dimension per output and links it to `peer_dim`.
+  absl::Status AddReplicaDimensions(const HloInstruction& hlo, int64_t peer_dim,
+                                    PeerIndexing mode);
   // Marks the scan dimension as sequential; fails if it cannot be located.
   absl::Status ProcessScan(const HloInstruction& hlo);
   void ProcessDynamicSlice(const HloInstruction& hlo);
@@ -316,11 +337,9 @@ class TilingSpace {
   // there will be only one symbolic tile.
   llvm::SmallVector<Tile, 2> tiled_roots_;
 
-  // Constraint for tile sizes.
+  // Constraint for tile sizes. Uses 0-based variable IDs matching
+  // `DimensionInfo::id` (`0 .. num_dimensions() - 1`).
   ConstraintExpression constraint_;
-
-  // Special divisibility constraints.
-  llvm::SmallVector<DivisibilityConstraint, 2> divisibility_constraints_;
 
   mlir::MLIRContext* mlir_context_;
 
@@ -355,10 +374,11 @@ int64_t GetResultDimensionOffset(const HloInstruction& hlo,
 llvm::DenseMap<SymbolicExpr, SymbolicExpr> GetTileSizeReplacementMap(
     const TilingSpace& tiling_space);
 
-// Returns the power-of-two tile sizes in `[min_tile_size, dim_size)` for one
-// dimension, plus `dim_size` itself.
+// Returns the power-of-two tile sizes in `[min_tile_size, dim_size)` that
+// are at most `max_tile_size`, plus `max(dim_size, 1)`.
 absl::StatusOr<std::vector<int64_t>> GetPowerOf2TileSizesInRange(
-    int64_t dim_size, int64_t min_tile_size = 1);
+    int64_t dim_size, int64_t min_tile_size = 1,
+    int64_t max_tile_size = std::numeric_limits<int64_t>::max());
 
 }  // namespace xla::gpu
 

@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -31,7 +32,6 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -41,12 +41,13 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "tsl/platform/path.h"
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/backends/gpu/runtime/buffer_debug_log.pb.h"
 #include "xla/backends/gpu/runtime/buffer_debug_log_entry_metadata_store.h"
 #include "xla/backends/gpu/runtime/buffer_debug_log_structs.h"
 #include "xla/backends/gpu/runtime/buffers_float_check_thunk.h"
 #include "xla/backends/gpu/runtime/custom_call_thunk.h"
+#include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk_buffer_debug_filter.h"
@@ -64,7 +65,6 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/gpu_constants.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/shaped_slice.h"
@@ -484,9 +484,9 @@ absl::StatusOr<std::unique_ptr<Thunk>> WrapWithSyncDumpThunk(
           .Ctx<xla::ffi::Stream>()
           .Arg<ffi::BufferR1<U8>>()
           .RemainingArgs()
-          .To(absl::bind_front(FloatCheckCrashDump, profile_annotation,
-                               std::move(backup_index_map), instr,
-                               std::move(operand_slices)));
+          .To(std::bind_front(FloatCheckCrashDump, profile_annotation,
+                              std::move(backup_index_map), instr,
+                              std::move(operand_slices)));
 
   ABSL_ASSIGN_OR_RETURN(
       auto dump_thunk,
@@ -502,7 +502,7 @@ absl::StatusOr<std::unique_ptr<Thunk>> WrapWithSyncDumpThunk(
     CustomCallThunk::OwnedHandlerBundle backup_bundle{};
     backup_bundle.execute =
         xla::ffi::Ffi::Bind().Ctx<xla::ffi::Stream>().RemainingArgs().To(
-            absl::bind_front(BackupBuffers, inout_buffers.size()));
+            std::bind_front(BackupBuffers, inout_buffers.size()));
 
     std::vector<NullableShapedSlice> backup_operands;
     backup_operands.reserve(inout_buffers.size() * 2);
@@ -786,7 +786,7 @@ CreateBufferDebugFloatCheckThunk(
           .Ctx<xla::ffi::Stream>()
           .Ctx<xla::ffi::CalledComputation>()
           .Arg<ffi::BufferR1<U8>>()
-          .To(absl::bind_front(BufferDebugFloatCheck, metadata_store));
+          .To(std::bind_front(BufferDebugFloatCheck, metadata_store));
   return CustomCallThunk::Create(
       Thunk::ThunkInfo(), "xla_gpu_buffer_debug_float_check",
       std::move(float_check_bundle),

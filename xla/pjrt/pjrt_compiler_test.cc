@@ -34,7 +34,6 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "tsl/platform/fingerprint.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/layout.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
@@ -49,7 +48,7 @@ namespace xla {
 
 absl::StatusOr<PjRtCompilerVariant> PickTpuCompilerVariant() {
   static const PjRtCompilerVariant kFactoryVariantId =
-      tsl::Fingerprint64("factory_variant");
+      CompilerVariantFromName("factory_variant");
   return kFactoryVariantId;
 }
 
@@ -57,7 +56,7 @@ std::string CompilerVariantToString(PjRtCompilerVariant variant) {
   if (variant == LinkedCompilerVariantId()) {
     return std::string(kLinkedVariant);
   }
-  if (variant == tsl::Fingerprint64("factory_variant")) {
+  if (variant == CompilerVariantFromName("factory_variant")) {
     return "factory_variant";
   }
   return std::string(kUnknownVariant);
@@ -164,12 +163,12 @@ TEST(PjRtCompilerTest, CompilerRegistered) {
 
   class PjRtTestCompiler : public PjRtCompiler {
    public:
-    absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+    absl::StatusOr<PjRtExecutableRef> Compile(
         CompileOptions options, const XlaComputation& computation,
         const PjRtTopologyDescription& topology, PjRtClient* client) override {
       return absl::UnimplementedError("test compiler!");
     }
-    absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+    absl::StatusOr<PjRtExecutableRef> Compile(
         CompileOptions options, MaybeOwningMlirModule module,
         const PjRtTopologyDescription& topology, PjRtClient* client) override {
       return absl::UnimplementedError("test compiler!");
@@ -216,12 +215,12 @@ class PjRtDeserializeTopology : public PjRtTopologyDescription {
 
 class PjRtDeserializeCompiler : public PjRtCompiler {
  public:
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, const XlaComputation& computation,
       const PjRtTopologyDescription& topology, PjRtClient* client) override {
     return absl::UnimplementedError("test compiler!");
   }
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, MaybeOwningMlirModule module,
       const PjRtTopologyDescription& topology, PjRtClient* client) override {
     return absl::UnimplementedError("test compiler!");
@@ -352,10 +351,12 @@ TEST(PjRtCompilerTest, GetPjRtCompilerTopologyRegistryAndVariants) {
   // LinkedCompilerVariantId() maps to the default ("") compiler variant.
   EXPECT_THAT(GetPjRtCompiler(topology, LinkedCompilerVariantId()),
               IsOkAndHolds(Eq(default_ptr)));
-  EXPECT_THAT(GetPjRtCompiler(topology, tsl::Fingerprint64("factory_variant")),
-              IsOkAndHolds(Eq(variant_ptr)));
   EXPECT_THAT(
-      GetPjRtCompiler(topology, tsl::Fingerprint64("unregistered_variant")),
+      GetPjRtCompiler(topology, CompilerVariantFromName("factory_variant")),
+      IsOkAndHolds(Eq(variant_ptr)));
+  EXPECT_THAT(
+      GetPjRtCompiler(topology,
+                      CompilerVariantFromName("unregistered_variant")),
       StatusIs(absl::StatusCode::kNotFound, HasSubstr(kUnknownVariant)));
 }
 

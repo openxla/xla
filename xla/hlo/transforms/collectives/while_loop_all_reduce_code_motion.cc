@@ -34,6 +34,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/hlo/utils/dynamic_slicing_utils.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/analysis/hlo_replication_analysis.h"
 #include "xla/hlo/analysis/while_loop_analysis.h"
@@ -49,10 +50,8 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
-#include "xla/map_util.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/collective_ops_utils.h"
-#include "xla/service/gpu/dynamic_slicing_utils.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -798,11 +797,9 @@ MovableAllReduceContext IsAllReduceMovable(
     to_visit.pop();
     for (HloInstruction* user : instruction->users()) {
       switch (user->opcode()) {
-        case HloOpcode::kConvert:
-          to_visit.push(user);
-          break;
-
         case HloOpcode::kBitcast:
+        case HloOpcode::kBroadcast:
+        case HloOpcode::kConvert:
         case HloOpcode::kReshape:
         case HloOpcode::kGetTupleElement:
         case HloOpcode::kTranspose:
@@ -823,14 +820,23 @@ MovableAllReduceContext IsAllReduceMovable(
             if (!operand_1_match && !operand_2_match) {
               return false;
             }
+            HloInstruction* predicate = user->mutable_operand(0);
+            if (!is_value_replicated_within_replica_group(*predicate, {})) {
+              return false;
+            }
 
             if (!is_reduce_scatter) {
               return true;
             }
-            // For reduce-scatter, check that the predicate is effectively
-            // scalar.
-            HloInstruction* predicate = user->mutable_operand(0);
-            return GetEffectiveScalar(predicate) != nullptr;
+            // For reduce-scatter, ChangeAccumulatorShapesInLoopBodies rewrites
+            // only direct select users of the reduce-scatter feeding add ops
+            // and broadcasts GetEffectiveScalar(predicate) to the unscattered
+            // accumulation shape.
+            return instruction == all_reduce &&
+                   GetEffectiveScalar(predicate) != nullptr &&
+                   absl::c_all_of(user->users(), [](const HloInstruction* u) {
+                     return u->opcode() == HloOpcode::kAdd;
+                   });
           }();
           if (is_select_ok) {
             to_visit.push(user);
@@ -886,7 +892,9 @@ MovableAllReduceContext IsAllReduceMovable(
                        "and preserves the math of the hoisted all-reduce.";
             is_all_reduce_movable = false;
           } else if (unwrapped_other_is_all_reduce && other_is_broadcast &&
-                     unwrapped_other_is_scalar) {
+                     unwrapped_other_is_scalar &&
+                     is_value_replicated_within_replica_group(*other_operand,
+                                                              {})) {
             // Gradient (non-scalar) side of the same pattern. The other
             // operand is a broadcasted scalar all-reduce acting as a
             // per-iteration scaling factor; it is pinned in the body by
@@ -902,10 +910,6 @@ MovableAllReduceContext IsAllReduceMovable(
           } else {
             is_all_reduce_movable = false;
           }
-          break;
-        }
-        case HloOpcode::kBroadcast: {
-          to_visit.push(user);
           break;
         }
         case HloOpcode::kAdd: {
@@ -1198,7 +1202,7 @@ absl::flat_hash_map<int, HloInstruction*> CreateSinkedAllReduces(
             while_parent->AddInstruction(HloInstruction::CreateConvert(
                 accumulation_buffer_shape, all_reduced_delta));
       }
-      CHECK(ContainsKey(tuple_index_to_old_buffer, tuple_index));
+      CHECK(tuple_index_to_old_buffer.contains(tuple_index));
       HloInstruction* old_buffer = tuple_index_to_old_buffer.at(tuple_index);
       CHECK(Shape::Equal().IgnoreLayout()(old_buffer->shape(),
                                           all_reduced_delta->shape()));
@@ -1474,6 +1478,9 @@ absl::StatusOr<bool> WhileLoopAllReduceCodeMotion::RunImpl(
     if (while_caller_instructions.empty()) {
       continue;
     }
+    // Sort by unique id so caller rewriting (and operand users_ swap-and-pop)
+    // is deterministic; caller_instructions() has unspecified order.
+    absl::c_sort(while_caller_instructions, HloPtrComparator{});
     std::vector<HloAllReduceInstructionBase*> while_body_all_reduces;
     for (HloInstruction* while_body_instruction :
          computation->MakeInstructionPostOrder()) {

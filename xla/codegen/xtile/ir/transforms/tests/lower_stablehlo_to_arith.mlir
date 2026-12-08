@@ -568,6 +568,24 @@ func.func @lower_convert_ui32_to_i1(%arg0: tensor<2x4xui32>) -> tensor<2x4xi1> {
 
 // -----
 
+func.func @lower_convert_i32_to_ui32(%arg0: tensor<2x4xi32>) -> tensor<2x4xui32> {
+  // CHECK: %[[RES:.*]] = builtin.unrealized_conversion_cast %arg0 : tensor<2x4xi32> to tensor<2x4xui32>
+  // CHECK: return %[[RES]] : tensor<2x4xui32>
+  %0 = stablehlo.convert %arg0 : (tensor<2x4xi32>) -> tensor<2x4xui32>
+  return %0 : tensor<2x4xui32>
+}
+
+// -----
+
+func.func @lower_convert_ui32_to_i32(%arg0: tensor<2x4xui32>) -> tensor<2x4xi32> {
+  // CHECK: %[[RES:.*]] = builtin.unrealized_conversion_cast %arg0 : tensor<2x4xui32> to tensor<2x4xi32>
+  // CHECK: return %[[RES]] : tensor<2x4xi32>
+  %0 = stablehlo.convert %arg0 : (tensor<2x4xui32>) -> tensor<2x4xi32>
+  return %0 : tensor<2x4xi32>
+}
+
+// -----
+
 func.func @lower_convert_f32_to_ui32(%arg0: tensor<2x4xf32>) -> tensor<2x4xui32> {
   // CHECK-DAG: %[[ZERO_INT:.*]] = arith.constant dense<0> : tensor<2x4xi32>
   // CHECK-DAG: %[[ZERO_FLOAT:.*]] = arith.constant dense<0.000000e+00> : tensor<2x4xf32>
@@ -588,7 +606,8 @@ func.func @lower_convert_f32_to_ui32(%arg0: tensor<2x4xf32>) -> tensor<2x4xui32>
 
 // -----
 
-func.func @lower_convert_ui32_to_f32(%arg0: tensor<2x4xui32>) -> tensor<2x4xf32> {
+func.func @lower_convert_ui32_to_f32(%arg0: tensor<2x4xui32>)
+    -> tensor<2x4xf32> {
   // CHECK: %[[CAST:.*]] = builtin.unrealized_conversion_cast %arg0 : tensor<2x4xui32> to tensor<2x4xi32>
   // CHECK: %[[RES:.*]] = arith.uitofp %[[CAST]] : tensor<2x4xi32> to tensor<2x4xf32>
   // CHECK: return %[[RES]] : tensor<2x4xf32>
@@ -598,11 +617,229 @@ func.func @lower_convert_ui32_to_f32(%arg0: tensor<2x4xui32>) -> tensor<2x4xf32>
 
 // -----
 
-func.func @lower_fma(%arg0: tensor<2x4xf32>, %arg1: tensor<2x4xf32>, %arg2: tensor<2x4xf32>) -> tensor<2x4xf32> {
+func.func @lower_fma(%arg0: tensor<2x4xf32>, %arg1: tensor<2x4xf32>,
+                     %arg2: tensor<2x4xf32>) -> tensor<2x4xf32> {
   // CHECK: %[[RES:.*]] = math.fma %arg0, %arg1, %arg2 : tensor<2x4xf32>
   // CHECK: return %[[RES]] : tensor<2x4xf32>
   %0 = stablehlo.fma %arg0, %arg1, %arg2 : tensor<2x4xf32>
   return %0 : tensor<2x4xf32>
+}
+
+// -----
+
+func.func @lower_sign_f32(%arg0: tensor<2x4xf32>) -> tensor<2x4xf32> {
+  // CHECK-LABEL: func.func @lower_sign_f32
+  // CHECK-SAME: (%[[ARG:.*]]: tensor<2x4xf32>)
+  // CHECK-DAG: %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : tensor<2x4xf32>
+  // CHECK-DAG: %[[ONE:.*]] = arith.constant dense<1.000000e+00> : tensor<2x4xf32>
+  // CHECK-DAG: %[[NEG_ONE:.*]] = arith.constant dense<-1.000000e+00> : tensor<2x4xf32>
+  // CHECK: %[[LT:.*]] = arith.cmpf olt, %[[ARG]], %[[ZERO]] : tensor<2x4xf32>
+  // CHECK: %[[GT:.*]] = arith.cmpf ogt, %[[ARG]], %[[ZERO]] : tensor<2x4xf32>
+  // CHECK: %[[SEL0:.*]] = arith.select %[[LT]], %[[NEG_ONE]], %[[ARG]] : tensor<2x4xi1>, tensor<2x4xf32>
+  // CHECK: %[[RES:.*]] = arith.select %[[GT]], %[[ONE]], %[[SEL0]] : tensor<2x4xi1>, tensor<2x4xf32>
+  // CHECK: return %[[RES]] : tensor<2x4xf32>
+  %0 = stablehlo.sign %arg0 : tensor<2x4xf32>
+  return %0 : tensor<2x4xf32>
+}
+
+// -----
+
+func.func @lower_sign_f16(%arg0: tensor<2x4xf16>) -> tensor<2x4xf16> {
+  // CHECK-LABEL: func.func @lower_sign_f16
+  // CHECK-NOT: stablehlo.sign
+  %0 = stablehlo.sign %arg0 : tensor<2x4xf16>
+  return %0 : tensor<2x4xf16>
+}
+
+// -----
+
+func.func @lower_sign_bf16(%arg0: tensor<2x4xbf16>) -> tensor<2x4xbf16> {
+  // CHECK-LABEL: func.func @lower_sign_bf16
+  // CHECK-NOT: stablehlo.sign
+  %0 = stablehlo.sign %arg0 : tensor<2x4xbf16>
+  return %0 : tensor<2x4xbf16>
+}
+
+// -----
+
+func.func @lower_sign_f64(%arg0: tensor<2x4xf64>) -> tensor<2x4xf64> {
+  // CHECK-LABEL: func.func @lower_sign_f64
+  // CHECK-NOT: stablehlo.sign
+  %0 = stablehlo.sign %arg0 : tensor<2x4xf64>
+  return %0 : tensor<2x4xf64>
+}
+
+// -----
+
+func.func @lower_sign_i32(%arg0: tensor<2x4xi32>) -> tensor<2x4xi32> {
+  // CHECK-LABEL: func.func @lower_sign_i32
+  // CHECK-SAME: (%[[ARG:.*]]: tensor<2x4xi32>)
+  // CHECK-DAG: %[[ZERO:.*]] = arith.constant dense<0> : tensor<2x4xi32>
+  // CHECK-DAG: %[[ONE:.*]] = arith.constant dense<1> : tensor<2x4xi32>
+  // CHECK-DAG: %[[NEG_ONE:.*]] = arith.constant dense<-1> : tensor<2x4xi32>
+  // CHECK: %[[LT:.*]] = arith.cmpi slt, %[[ARG]], %[[ZERO]] : tensor<2x4xi32>
+  // CHECK: %[[GT:.*]] = arith.cmpi sgt, %[[ARG]], %[[ZERO]] : tensor<2x4xi32>
+  // CHECK: %[[SEL0:.*]] = arith.select %[[LT]], %[[NEG_ONE]], %[[ZERO]] : tensor<2x4xi1>, tensor<2x4xi32>
+  // CHECK: %[[RES:.*]] = arith.select %[[GT]], %[[ONE]], %[[SEL0]] : tensor<2x4xi1>, tensor<2x4xi32>
+  // CHECK: return %[[RES]] : tensor<2x4xi32>
+  %0 = stablehlo.sign %arg0 : tensor<2x4xi32>
+  return %0 : tensor<2x4xi32>
+}
+
+// -----
+
+func.func @lower_sign_i8(%arg0: tensor<2x4xi8>) -> tensor<2x4xi8> {
+  // CHECK-LABEL: func.func @lower_sign_i8
+  // CHECK-NOT: stablehlo.sign
+  %0 = stablehlo.sign %arg0 : tensor<2x4xi8>
+  return %0 : tensor<2x4xi8>
+}
+
+// -----
+
+func.func @lower_sign_i16(%arg0: tensor<2x4xi16>) -> tensor<2x4xi16> {
+  // CHECK-LABEL: func.func @lower_sign_i16
+  // CHECK-NOT: stablehlo.sign
+  %0 = stablehlo.sign %arg0 : tensor<2x4xi16>
+  return %0 : tensor<2x4xi16>
+}
+
+// -----
+
+func.func @lower_sign_i64(%arg0: tensor<2x4xi64>) -> tensor<2x4xi64> {
+  // CHECK-LABEL: func.func @lower_sign_i64
+  // CHECK-NOT: stablehlo.sign
+  %0 = stablehlo.sign %arg0 : tensor<2x4xi64>
+  return %0 : tensor<2x4xi64>
+}
+
+// -----
+
+func.func @lower_sign_0d_i32(%arg0: tensor<i32>) -> tensor<i32> {
+  // CHECK-LABEL: func.func @lower_sign_0d_i32
+  // CHECK-NOT: stablehlo.sign
+  %0 = stablehlo.sign %arg0 : tensor<i32>
+  return %0 : tensor<i32>
+}
+
+// -----
+
+func.func @lower_sign_fp8_unchanged(%arg0: tensor<2x4xf8E4M3FN>) -> tensor<2x4xf8E4M3FN> {
+  // CHECK-LABEL: func.func @lower_sign_fp8_unchanged
+  // CHECK-SAME: (%[[ARG:.*]]: tensor<2x4xf8E4M3FN>)
+  // CHECK: %[[RES:.*]] = stablehlo.sign %[[ARG]] : tensor<2x4xf8E4M3FN>
+  // CHECK: return %[[RES]] : tensor<2x4xf8E4M3FN>
+  %0 = stablehlo.sign %arg0 : tensor<2x4xf8E4M3FN>
+  return %0 : tensor<2x4xf8E4M3FN>
+}
+
+// -----
+
+func.func @lower_sign_i4_unchanged(%arg0: tensor<2x4xi4>) -> tensor<2x4xi4> {
+  // CHECK-LABEL: func.func @lower_sign_i4_unchanged
+  // CHECK-SAME: (%[[ARG:.*]]: tensor<2x4xi4>)
+  // CHECK: %[[RES:.*]] = stablehlo.sign %[[ARG]] : tensor<2x4xi4>
+  // CHECK: return %[[RES]] : tensor<2x4xi4>
+  %0 = stablehlo.sign %arg0 : tensor<2x4xi4>
+  return %0 : tensor<2x4xi4>
+}
+
+// -----
+
+func.func @lower_sign_complex_unchanged(%arg0: tensor<2x4xcomplex<f32>>) -> tensor<2x4xcomplex<f32>> {
+  // CHECK-LABEL: func.func @lower_sign_complex_unchanged
+  // CHECK-SAME: (%[[ARG:.*]]: tensor<2x4xcomplex<f32>>)
+  // CHECK: %[[RES:.*]] = stablehlo.sign %[[ARG]] : tensor<2x4xcomplex<f32>>
+  // CHECK: return %[[RES]] : tensor<2x4xcomplex<f32>>
+  %0 = stablehlo.sign %arg0 : tensor<2x4xcomplex<f32>>
+  return %0 : tensor<2x4xcomplex<f32>>
+}
+
+// -----
+
+func.func @lower_shift_left_signless(%arg0: tensor<2x4xi32>, %arg1: tensor<2x4xi32>) -> tensor<2x4xi32> {
+  // CHECK-DAG: %[[BW:.*]] = arith.constant dense<32> : tensor<2x4xi32>
+  // CHECK-DAG: %[[ZERO:.*]] = arith.constant dense<0> : tensor<2x4xi32>
+  // CHECK: %[[CMP:.*]] = arith.cmpi ult, %arg1, %[[BW]] : tensor<2x4xi32>
+  // CHECK: %[[SHL:.*]] = arith.shli %arg0, %arg1 : tensor<2x4xi32>
+  // CHECK: %[[RES:.*]] = arith.select %[[CMP]], %[[SHL]], %[[ZERO]] : tensor<2x4xi1>, tensor<2x4xi32>
+  // CHECK: return %[[RES]] : tensor<2x4xi32>
+  %0 = stablehlo.shift_left %arg0, %arg1 : tensor<2x4xi32>
+  return %0 : tensor<2x4xi32>
+}
+
+// -----
+
+func.func @lower_shift_left_unsigned(%arg0: tensor<2x4xui32>, %arg1: tensor<2x4xui32>) -> tensor<2x4xui32> {
+  // CHECK-DAG: %[[BW:.*]] = arith.constant dense<32> : tensor<2x4xi32>
+  // CHECK-DAG: %[[ZERO:.*]] = arith.constant dense<0> : tensor<2x4xi32>
+  // CHECK: %[[LHS:.*]] = builtin.unrealized_conversion_cast %arg0 : tensor<2x4xui32> to tensor<2x4xi32>
+  // CHECK: %[[RHS:.*]] = builtin.unrealized_conversion_cast %arg1 : tensor<2x4xui32> to tensor<2x4xi32>
+  // CHECK: %[[CMP:.*]] = arith.cmpi ult, %[[RHS]], %[[BW]] : tensor<2x4xi32>
+  // CHECK: %[[SHL:.*]] = arith.shli %[[LHS]], %[[RHS]] : tensor<2x4xi32>
+  // CHECK: %[[SEL:.*]] = arith.select %[[CMP]], %[[SHL]], %[[ZERO]] : tensor<2x4xi1>, tensor<2x4xi32>
+  // CHECK: %[[RES:.*]] = builtin.unrealized_conversion_cast %[[SEL]] : tensor<2x4xi32> to tensor<2x4xui32>
+  // CHECK: return %[[RES]] : tensor<2x4xui32>
+  %0 = stablehlo.shift_left %arg0, %arg1 : tensor<2x4xui32>
+  return %0 : tensor<2x4xui32>
+}
+
+// -----
+
+func.func @lower_shift_right_logical_signless(%arg0: tensor<2x4xi8>, %arg1: tensor<2x4xi8>) -> tensor<2x4xi8> {
+  // CHECK-DAG: %[[BW:.*]] = arith.constant dense<8> : tensor<2x4xi8>
+  // CHECK-DAG: %[[ZERO:.*]] = arith.constant dense<0> : tensor<2x4xi8>
+  // CHECK: %[[CMP:.*]] = arith.cmpi ult, %arg1, %[[BW]] : tensor<2x4xi8>
+  // CHECK: %[[SHR:.*]] = arith.shrui %arg0, %arg1 : tensor<2x4xi8>
+  // CHECK: %[[RES:.*]] = arith.select %[[CMP]], %[[SHR]], %[[ZERO]] : tensor<2x4xi1>, tensor<2x4xi8>
+  // CHECK: return %[[RES]] : tensor<2x4xi8>
+  %0 = stablehlo.shift_right_logical %arg0, %arg1 : tensor<2x4xi8>
+  return %0 : tensor<2x4xi8>
+}
+
+// -----
+
+func.func @lower_shift_right_logical_unsigned(%arg0: tensor<2x4xui64>, %arg1: tensor<2x4xui64>) -> tensor<2x4xui64> {
+  // CHECK-DAG: %[[BW:.*]] = arith.constant dense<64> : tensor<2x4xi64>
+  // CHECK-DAG: %[[ZERO:.*]] = arith.constant dense<0> : tensor<2x4xi64>
+  // CHECK: %[[LHS:.*]] = builtin.unrealized_conversion_cast %arg0 : tensor<2x4xui64> to tensor<2x4xi64>
+  // CHECK: %[[RHS:.*]] = builtin.unrealized_conversion_cast %arg1 : tensor<2x4xui64> to tensor<2x4xi64>
+  // CHECK: %[[CMP:.*]] = arith.cmpi ult, %[[RHS]], %[[BW]] : tensor<2x4xi64>
+  // CHECK: %[[SHR:.*]] = arith.shrui %[[LHS]], %[[RHS]] : tensor<2x4xi64>
+  // CHECK: %[[SEL:.*]] = arith.select %[[CMP]], %[[SHR]], %[[ZERO]] : tensor<2x4xi1>, tensor<2x4xi64>
+  // CHECK: %[[RES:.*]] = builtin.unrealized_conversion_cast %[[SEL]] : tensor<2x4xi64> to tensor<2x4xui64>
+  // CHECK: return %[[RES]] : tensor<2x4xui64>
+  %0 = stablehlo.shift_right_logical %arg0, %arg1 : tensor<2x4xui64>
+  return %0 : tensor<2x4xui64>
+}
+
+// -----
+
+func.func @lower_shift_right_arithmetic_signless(%arg0: tensor<2x4xi32>, %arg1: tensor<2x4xi32>) -> tensor<2x4xi32> {
+  // CHECK-DAG: %[[BW:.*]] = arith.constant dense<32> : tensor<2x4xi32>
+  // CHECK-DAG: %[[MAX_SHIFT:.*]] = arith.constant dense<31> : tensor<2x4xi32>
+  // CHECK: %[[CMP:.*]] = arith.cmpi ult, %arg1, %[[BW]] : tensor<2x4xi32>
+  // CHECK: %[[CLAMPED:.*]] = arith.select %[[CMP]], %arg1, %[[MAX_SHIFT]] : tensor<2x4xi1>, tensor<2x4xi32>
+  // CHECK: %[[RES:.*]] = arith.shrsi %arg0, %[[CLAMPED]] : tensor<2x4xi32>
+  // CHECK: return %[[RES]] : tensor<2x4xi32>
+  %0 = stablehlo.shift_right_arithmetic %arg0, %arg1 : tensor<2x4xi32>
+  return %0 : tensor<2x4xi32>
+}
+
+// -----
+
+func.func @lower_shift_right_arithmetic_unsigned(%arg0: tensor<2x4xui32>, %arg1: tensor<2x4xui32>) -> tensor<2x4xui32> {
+  // CHECK-DAG: %[[BW:.*]] = arith.constant dense<32> : tensor<2x4xi32>
+  // CHECK-DAG: %[[MAX_SHIFT:.*]] = arith.constant dense<31> : tensor<2x4xi32>
+  // CHECK: %[[LHS:.*]] = builtin.unrealized_conversion_cast %arg0 : tensor<2x4xui32> to tensor<2x4xi32>
+  // CHECK: %[[RHS:.*]] = builtin.unrealized_conversion_cast %arg1 : tensor<2x4xui32> to tensor<2x4xi32>
+  // CHECK: %[[CMP:.*]] = arith.cmpi ult, %[[RHS]], %[[BW]] : tensor<2x4xi32>
+  // CHECK: %[[CLAMPED:.*]] = arith.select %[[CMP]], %[[RHS]], %[[MAX_SHIFT]] : tensor<2x4xi1>, tensor<2x4xi32>
+  // CHECK: %[[SHR:.*]] = arith.shrsi %[[LHS]], %[[CLAMPED]] : tensor<2x4xi32>
+  // CHECK: %[[RES:.*]] = builtin.unrealized_conversion_cast %[[SHR]] : tensor<2x4xi32> to tensor<2x4xui32>
+  // CHECK: return %[[RES]] : tensor<2x4xui32>
+  %0 = stablehlo.shift_right_arithmetic %arg0, %arg1 : tensor<2x4xui32>
+  return %0 : tensor<2x4xui32>
 }
 
 

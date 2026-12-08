@@ -25,7 +25,6 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
-#include "absl/base/attributes.h"
 #include "absl/base/casts.h"
 #include "absl/base/const_init.h"
 #include "absl/base/no_destructor.h"
@@ -34,6 +33,7 @@ limitations under the License.
 #include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
@@ -54,6 +54,7 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/gpu_clique.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/collectives/gpu_collectives.h"
+#include "xla/backends/gpu/collectives/gpu_communicator.h"
 #include "xla/core/collectives/clique_id.h"
 #include "xla/core/collectives/collectives.h"
 #include "xla/core/collectives/communicator.h"
@@ -65,10 +66,12 @@ limitations under the License.
 #include "xla/service/lockable.h"
 #include "xla/service/rendezvous.h"
 #include "xla/status_macros.h"
+#include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/tsl/util/sorted_range.h"
+#include "xla/tsl/util/tied_ref.h"
 #include "xla/util.h"
 
 namespace xla::gpu {
@@ -135,6 +138,111 @@ struct GpuCliqueCreatedCallbacks {
   absl::Mutex mu;
   std::vector<GpuCliqueCreatedCallback> callbacks ABSL_GUARDED_BY(mu);
 };
+
+// Lock plus a shared owner of the locked clique. `Lockable::Lock` stores a raw
+// pointer, so erasing the clique from the process cache must not destroy it
+// while a caller still holds the lock. `owner` is declared first and is
+// destroyed after `lock` releases the clique.
+struct OwnedCliqueLock {
+  std::shared_ptr<LockableGpuClique> owner;
+  LockableGpuClique::Lock lock;
+};
+
+// Shares ownership of `owned`, so the clique stays alive until the last
+// reference to the returned lock is dropped.
+std::shared_ptr<LockableGpuClique::Lock> AliasCliqueLock(
+    const std::shared_ptr<OwnedCliqueLock>& owned) {
+  return std::shared_ptr<LockableGpuClique::Lock>(owned, &owned->lock);
+}
+
+class SymmetricMemoryCliqueGuard;
+
+// A clique registered in `SymmetricMemoryCliques`. It holds a raw pointer to
+// a clique so a release never extends the lifetime of a clique:
+// if it did, the release could end up destroying the
+// clique (and its communicators) on an allocator thread, possibly after the
+// parent of a split clique is already destroyed.
+//
+// Instead, `SymmetricMemoryCliqueGuard` clears `clique` when the clique is
+// destroyed.
+struct SymmetricMemoryCliqueEntry {
+  explicit SymmetricMemoryCliqueEntry(GpuClique* clique) : clique(clique) {}
+
+  absl::Mutex mu;
+  GpuClique* clique ABSL_GUARDED_BY(mu);
+
+  // Keeps the guard tied to `clique`. Expires when `clique` is destroyed.
+  tsl::TiedRef<SymmetricMemoryCliqueGuard> guard;
+};
+
+// Tied to a registered clique. `~GpuClique` destroys tied objects before the
+// communicators, so this clears `entry->clique` while the communicators are
+// still alive, and waits for a release in flight on the clique to finish.
+class SymmetricMemoryCliqueGuard {
+ public:
+  explicit SymmetricMemoryCliqueGuard(
+      std::shared_ptr<SymmetricMemoryCliqueEntry> entry)
+      : entry_(std::move(entry)) {}
+
+  ~SymmetricMemoryCliqueGuard() {
+    absl::MutexLock lock(entry_->mu);
+    entry_->clique = nullptr;
+  }
+
+ private:
+  std::shared_ptr<SymmetricMemoryCliqueEntry> entry_;
+};
+
+// Cliques to forward `ReleaseSymmetricMemory` to, keyed by the local devices
+// they run on. Kept apart from `ProcessGpuCliques` because releases come from
+// allocator free paths, which must not wait for `ProcessGpuCliques::mu`: it can
+// be held for a whole run while abandoning a clique.
+struct SymmetricMemoryCliques {
+  absl::Mutex mu;
+  absl::flat_hash_map<LocalDeviceId,
+                      std::vector<std::shared_ptr<SymmetricMemoryCliqueEntry>>>
+      cliques ABSL_GUARDED_BY(mu);
+};
+
+SymmetricMemoryCliques& GetSymmetricMemoryCliques() {
+  static absl::NoDestructor<SymmetricMemoryCliques> cliques;
+  return *cliques;
+}
+
+// Registers `clique` for `ReleaseSymmetricMemory` on each local device it runs
+// on. The registration is dropped when the clique is destroyed.
+absl::Status AddSymmetricMemoryClique(GpuClique& clique) {
+  absl::InlinedVector<LocalDeviceId, 8> devices;
+  clique.ForEachComm([&](RankId rank, Communicator* comm) {
+    auto* gpu_comm = dynamic_cast<GpuCommunicator*>(comm);
+    if (gpu_comm == nullptr) {
+      return;
+    }
+    se::StreamExecutor* executor = gpu_comm->stream_executor();
+    if (executor == nullptr) {
+      return;
+    }
+    devices.push_back(LocalDeviceId(executor->device_ordinal()));
+  });
+
+  auto entry = std::make_shared<SymmetricMemoryCliqueEntry>(&clique);
+  ABSL_ASSIGN_OR_RETURN(
+      entry->guard,
+      clique.Tie(std::make_unique<SymmetricMemoryCliqueGuard>(entry)));
+
+  SymmetricMemoryCliques& registry = GetSymmetricMemoryCliques();
+  absl::MutexLock lock(registry.mu);
+  for (LocalDeviceId device : devices) {
+    std::vector<std::shared_ptr<SymmetricMemoryCliqueEntry>>& entries =
+        registry.cliques[device];
+    std::erase_if(entries,
+                  [](const std::shared_ptr<SymmetricMemoryCliqueEntry>& e) {
+                    return e->guard.Expired();
+                  });
+    entries.push_back(entry);
+  }
+  return absl::OkStatus();
+}
 }  // namespace
 
 // Returns process-local GPU cliques.
@@ -376,7 +484,7 @@ InitializeGpuClique(GpuCollectives* collectives, se::StreamExecutor* device,
   // Initializes a GpuClique for given device ranks and returns a lock that
   // gives access to clique communicators.
   auto initialize = [&](absl::Span<const RendezvousArg* const> args)
-      -> absl::StatusOr<LockableGpuClique::Lock> {
+      -> absl::StatusOr<OwnedCliqueLock> {
     tsl::profiler::TraceMe trace("InitializeGpuClique");
     absl::Time initialize_start = absl::Now();
 
@@ -483,7 +591,8 @@ InitializeGpuClique(GpuCollectives* collectives, se::StreamExecutor* device,
 
     // Create a new clique before inserting it into the process state, so
     // callbacks observe every constructed clique, including cliques that lose
-    // an insertion race and will be destroyed.
+    // an insertion race and will be destroyed. Such cliques are also briefly
+    // registered for `ReleaseSymmetricMemory` until they are destroyed.
     auto lockable_clique = std::make_shared<LockableGpuClique>(
         clique_key, clique_ids, std::move(comms), peer_access_enabled,
         std::move(cancel));
@@ -491,6 +600,7 @@ InitializeGpuClique(GpuCollectives* collectives, se::StreamExecutor* device,
     {  // Cannot contend: this LockableGpuClique is not published yet.
       LockableGpuClique::Lock clique_lock = lockable_clique->Acquire();
       NotifyOnGpuCliqueCreated(*clique_lock);
+      ABSL_RETURN_IF_ERROR(AddSymmetricMemoryClique(*clique_lock));
     }
 
     // Add the clique to the process state for a given cache key.
@@ -510,7 +620,9 @@ InitializeGpuClique(GpuCollectives* collectives, se::StreamExecutor* device,
                                  DeviceRanksToString(ranks), clique_key);
     }
 
-    return emplaced.first->second->Acquire();
+    std::shared_ptr<LockableGpuClique> published = emplaced.first->second;
+    LockableGpuClique::Lock clique_lock = published->Acquire();
+    return OwnedCliqueLock{std::move(published), std::move(clique_lock)};
   };
 
   // We include `run_id` to a rendezvous key to make sure that multiple
@@ -534,10 +646,12 @@ InitializeGpuClique(GpuCollectives* collectives, se::StreamExecutor* device,
   // processes are not able to synchronize device activity.
   RendezvousArg rendezvous_arg = {device_rank, synchronized};
 
-  return Rendezvous<LockableGpuClique::Lock>(
-      initialization_rendezvous_name, rendezvous_key, rendezvous_arg,
-      num_local_participants, initialize, WarnStuckTimeout(),
-      TerminateTimeout());
+  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<OwnedCliqueLock> owned,
+                        Rendezvous<OwnedCliqueLock>(
+                            initialization_rendezvous_name, rendezvous_key,
+                            rendezvous_arg, num_local_participants, initialize,
+                            WarnStuckTimeout(), TerminateTimeout()));
+  return AliasCliqueLock(owned);
 }
 
 // Computes a unique GPU communicator split color from a clique key. We use a
@@ -613,7 +727,7 @@ InitializeGpuClique(GpuCollectives* collectives, se::StreamExecutor* device,
   // Initializes a GpuClique for given device ranks and returns a lock that
   // gives access to clique communicators.
   auto split = [&](absl::Span<const RankPair* const> rank_pairs)
-      -> absl::StatusOr<LockableGpuClique::Lock> {
+      -> absl::StatusOr<OwnedCliqueLock> {
     tsl::profiler::TraceMe trace("SplitGpuClique");
     absl::Time split_start = absl::Now();
 
@@ -698,11 +812,6 @@ InitializeGpuClique(GpuCollectives* collectives, se::StreamExecutor* device,
       cancel = it->second;
     }
 
-    {  // At this point clique is no longer pending, it has a definitive state.
-      absl::MutexLock lock(state.mu);
-      state.pending_cliques.erase(CliqueCacheKey(collectives, clique_key));
-    }
-
     // Don't hold cliques.mu while creating the communicators, because creating
     // communicators can block.
     VLOG(5) << absl::StrFormat("[%s] [ranks=%s] Splitting communicators for %v",
@@ -710,6 +819,11 @@ InitializeGpuClique(GpuCollectives* collectives, se::StreamExecutor* device,
                                DeviceRanksToString(ranks), clique_key);
     auto split_comms = collectives->SplitCommunicatorsWithCancel(
         parent_comms, color, keys, config, ranks, cancel);
+
+    {  // At this point clique is no longer pending, it has a definitive state.
+      absl::MutexLock lock(state.mu);
+      state.pending_cliques.erase(CliqueCacheKey(collectives, clique_key));
+    }
 
     if (!split_comms.ok()) {
       return split_comms.status();
@@ -745,7 +859,8 @@ InitializeGpuClique(GpuCollectives* collectives, se::StreamExecutor* device,
 
     // Create a new clique before inserting it into the process state, so
     // callbacks observe every constructed clique, including cliques that lose
-    // an insertion race and will be destroyed.
+    // an insertion race and will be destroyed. Such cliques are also briefly
+    // registered for `ReleaseSymmetricMemory` until they are destroyed.
     auto lockable_clique = std::make_shared<LockableGpuClique>(
         clique_key, std::nullopt, std::move(comms), peer_access_enabled,
         std::move(cancel), /*parent_key=*/parent_clique_key);
@@ -753,6 +868,7 @@ InitializeGpuClique(GpuCollectives* collectives, se::StreamExecutor* device,
     {  // Cannot contend: this LockableGpuClique is not published yet.
       LockableGpuClique::Lock clique_lock = lockable_clique->Acquire();
       NotifyOnGpuCliqueCreated(*clique_lock);
+      ABSL_RETURN_IF_ERROR(AddSymmetricMemoryClique(*clique_lock));
     }
 
     // Add the clique to the process state for a given cache key.
@@ -772,7 +888,9 @@ InitializeGpuClique(GpuCollectives* collectives, se::StreamExecutor* device,
                                  DeviceRanksToString(ranks), clique_key);
     }
 
-    return emplaced.first->second->Acquire();
+    std::shared_ptr<LockableGpuClique> published = emplaced.first->second;
+    LockableGpuClique::Lock clique_lock = published->Acquire();
+    return OwnedCliqueLock{std::move(published), std::move(clique_lock)};
   };
 
   // We include `run_id` to a rendezvous key to make sure that multiple
@@ -783,9 +901,12 @@ InitializeGpuClique(GpuCollectives* collectives, se::StreamExecutor* device,
       "[%d] [rank=%v] [run_id=%v] Initialize clique: %v from parent: %v",
       device->device_ordinal(), rank, run_id, clique_key, parent_clique_key);
 
-  return Rendezvous<LockableGpuClique::Lock>(
-      initialization_rendezvous_name, rendezvous_key, rank_pair,
-      num_local_participants, split, WarnStuckTimeout(), TerminateTimeout());
+  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<OwnedCliqueLock> owned,
+                        Rendezvous<OwnedCliqueLock>(
+                            initialization_rendezvous_name, rendezvous_key,
+                            rank_pair, num_local_participants, split,
+                            WarnStuckTimeout(), TerminateTimeout()));
+  return AliasCliqueLock(owned);
 }
 
 //===----------------------------------------------------------------------===//
@@ -860,9 +981,11 @@ absl::StatusOr<std::shared_ptr<LockableGpuClique::Lock>> AcquireClique(
       absl::StrFormat("[%d] [rank=%v] [run_id=%v] Acquire clique: %v",
                       device->device_ordinal(), rank, run_id, clique_key);
 
+  // `OwnedCliqueLock` keeps the clique alive if a concurrent run erases it from
+  // the cache before this lock is released. The cache entry alone does not.
   ABSL_ASSIGN_OR_RETURN(
-      std::shared_ptr<LockableGpuClique::Lock> clique,
-      Rendezvous<LockableGpuClique::Lock>(
+      std::shared_ptr<OwnedCliqueLock> owned_clique,
+      Rendezvous<OwnedCliqueLock>(
           rendezvous_name, rendezvous_key, device_rank, num_local_participants,
           [&](absl::Span<const DeviceRank* const> participants) {
             tsl::profiler::TraceMe trace("LockGpuClique");
@@ -880,8 +1003,12 @@ absl::StatusOr<std::shared_ptr<LockableGpuClique::Lock>> AcquireClique(
             // abandon their own cliques.
             std::shared_ptr<LockableGpuClique> abandoned;
 
-            // Returns nullptr if we do not have a clique for `clique_key`.
-            auto lockable_clique = [&]() -> LockableGpuClique* {
+            // Returns nullptr if we do not have a clique for `clique_key`. We
+            // return a shared pointer to keep the clique alive after we
+            // release `state.mu`: a concurrent run can abandon it (erase it
+            // from the cache) before we lock it below.
+            std::shared_ptr<LockableGpuClique> lockable_clique =
+                [&]() -> std::shared_ptr<LockableGpuClique> {
               absl::MutexLock lock(state.mu);
               CliqueCacheKey cache_key(collectives, clique_key);
               auto it = state.cliques.find(cache_key);
@@ -941,6 +1068,7 @@ absl::StatusOr<std::shared_ptr<LockableGpuClique::Lock>> AcquireClique(
                 // users we can delete it. It will be destroyed when `abandoned`
                 // gets out of scope, after we release `state.mu`.
                 state.cliques.erase(cache_key);
+                to_lock->MarkAbandoned();
                 abandoned = std::move(to_lock);
 
                 return nullptr;
@@ -957,13 +1085,32 @@ absl::StatusOr<std::shared_ptr<LockableGpuClique::Lock>> AcquireClique(
               // died), we return a nullptr, as the clique will have to be
               // re-created.
               absl::Status stale = CheckCliqueIsNotStaleImpl(state, clique_key);
-              return stale.ok() ? to_lock.get() : nullptr;
+              return stale.ok() ? std::move(to_lock) : nullptr;
             }();
 
-            return lockable_clique ? lockable_clique->Acquire()
-                                   : LockableGpuClique::Lock();
+            if (!lockable_clique) return OwnedCliqueLock();
+            LockableGpuClique::Lock lock = lockable_clique->Acquire();
+
+            // A concurrent run could abandon the clique after we looked it up
+            // but before we locked it. Reusing it would diverge from the other
+            // ranks that re-split the clique, so we release the lock and
+            // return an empty lock to acquire the clique from scratch. If the
+            // clique is not abandoned now, nobody can abandon it while we hold
+            // the lock, as abandoning has to wait for it.
+            if (lockable_clique->IsAbandoned()) {
+              VLOG(1) << absl::StrFormat(
+                  "[%s] [ranks=%s] Clique %v was abandoned by a concurrent "
+                  "run before it was locked. Re-acquiring it from scratch",
+                  DeviceOrdinalsToString(ranks), DeviceRanksToString(ranks),
+                  clique_key);
+              return OwnedCliqueLock();
+            }
+            return OwnedCliqueLock{std::move(lockable_clique), std::move(lock)};
           },
           WarnStuckTimeout(), TerminateTimeout()));
+
+  std::shared_ptr<LockableGpuClique::Lock> clique =
+      AliasCliqueLock(owned_clique);
 
   // If lock is not null return it to the caller, as it means that we already
   // had a clique were were looking for and we were able to lock access to it.
@@ -1014,10 +1161,31 @@ bool CliqueKeyContainsIncarnation(
 
 // Aborts and invalidates all cliques that have been created via AcquireClique
 // and have a clique key matching the `should_abort` predicate.
+//
+// Calls still inside CreateCommunicatorsWithCancel or
+// SplitCommunicatorsWithCancel are not in `cliques` yet. Their tokens are
+// cancelled here so PollUntilDone can return. Those tokens stay in
+// `pending_cliques` until the call itself removes them.
+//
+// Communicator Abort() does not take the clique lock. A running executable
+// holds that lock for the whole execution, so skipping a locked clique would
+// skip the one that needs to be aborted. The lock returned to the caller owns
+// the clique, so erasing it here does not destroy a Lockable that is still
+// locked.
 static absl::Status AbortCliques(
     ProcessGpuCliques& state,
     absl::FunctionRef<bool(const GpuCliqueKey&)> should_abort)
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(state.mu) {
+  // The in-progress init or split has no LockableGpuClique yet, and no
+  // communicators to Abort() here. Cancel() is an atomic store and does not
+  // require dropping `mu`.
+  for (auto& [cache_key, cancel] : state.pending_cliques) {
+    if (cancel != nullptr && should_abort(cache_key.second)) {
+      VLOG(1) << "Canceling pending GPU clique init " << cache_key.second;
+      cancel->Cancel();
+    }
+  }
+
   // Send cancellation signal to communicators in the cliques that are about
   // to be aborted, so that they can cancel pending collective operations.
   for (auto& [cache_key, lockable_clique] : state.cliques) {
@@ -1027,7 +1195,21 @@ static absl::Status AbortCliques(
     }
   }
 
-  // Abort cancelled cliques.
+  // Abort without taking the clique lock, then erase. Callers that still hold
+  // the lock keep the clique alive through OwnedCliqueLock.
+  struct CliqueToAbort {
+    CliqueCacheKey key;
+    std::shared_ptr<LockableGpuClique> clique;
+  };
+  std::vector<CliqueToAbort> to_abort;
+  for (auto& [cache_key, lockable_clique] : state.cliques) {
+    if (!should_abort(cache_key.second)) {
+      VLOG(1) << "Not aborting GPU clique " << cache_key.second;
+      continue;
+    }
+    to_abort.push_back(CliqueToAbort{cache_key, lockable_clique});
+  }
+
   absl::Status result;
   absl::Mutex result_mu;
   {
@@ -1035,16 +1217,11 @@ static absl::Status AbortCliques(
     // abort of one communicator may get blocked by a pending collective on a
     // different communicator.
     std::vector<std::unique_ptr<tsl::Thread>> threads;
-    for (auto& [cache_key, lockable_clique] : state.cliques) {
-      if (!should_abort(cache_key.second)) {
-        VLOG(1) << "Not aborting GPU clique " << cache_key.second;
-        continue;
-      }
-
-      auto abort = [&result, &result_mu, key = cache_key.second,
-                    lockable_clique = &lockable_clique]() {
+    for (CliqueToAbort& item : to_abort) {
+      auto abort = [&result, &result_mu, key = item.key.second,
+                    clique = item.clique]() {
         VLOG(1) << "Aborting GPU clique " << key;
-        if (absl::Status s = (*lockable_clique)->Abort(); !s.ok()) {
+        if (absl::Status s = clique->Abort(); !s.ok()) {
           LOG(ERROR) << "Error aborting GPU clique " << key << ": " << s;
           absl::MutexLock lock(result_mu);
           result = std::move(s);
@@ -1053,23 +1230,16 @@ static absl::Status AbortCliques(
         }
       };
 
-      VLOG(1) << "Launching thread to abort GPU clique " << cache_key.second;
+      VLOG(1) << "Launching thread to abort GPU clique " << item.key.second;
       threads.push_back(absl::WrapUnique(tsl::Env::Default()->StartThread(
           tsl::ThreadOptions(), "abort", abort)));
     }
   }  // threads' destructor will block until all threads finish.
 
-  // Garbage collect aborted collectives.
-  absl::erase_if(state.cliques, [&](const auto& kv) {
-    auto& [cache_key, _] = kv;
-    bool erase = should_abort(cache_key.second);
-    if (erase) {
-      VLOG(1) << "Removing GPU clique " << cache_key.second;
-    } else {
-      VLOG(1) << "Not removing GPU clique " << cache_key.second;
-    }
-    return erase;
-  });
+  for (CliqueToAbort& item : to_abort) {
+    VLOG(1) << "Removing GPU clique " << item.key.second;
+    state.cliques.erase(item.key);
+  }
 
   return result;
 }
@@ -1122,7 +1292,7 @@ static absl::Status AbortOnFailure(
           previous.task_id(), current.task_id());
     }
     if (previous.state() != coordination::TaskState::CONNECTED) {
-      // A task that was not previously connected cannot fail.
+      // A task that was not previously connected is not a new failure.
       continue;
     }
     if (current.state() != coordination::TaskState::CONNECTED ||
@@ -1154,7 +1324,7 @@ absl::Status UpdateGlobalProcessInfo(absl::Span<coordination::TaskInfo> infos) {
 absl::Status AbortAllCliques() {
   // If abort is already in progress, it will abort all cliques, as it holds the
   // process cliques lock. Don't block the caller on a potentially stuck abort.
-  ABSL_CONST_INIT static absl::Mutex abort_mu(absl::kConstInit);
+  static constinit absl::Mutex abort_mu(absl::kConstInit);
   if (!abort_mu.try_lock()) {
     LOG(INFO) << "Skipping GPU cliques abort: abort is already in progress";
     return absl::OkStatus();
@@ -1199,6 +1369,29 @@ absl::Status AbortTaskCliques(int failed_task_id, absl::Status error) {
   absl::Status s = AbortOnFailure(state, updated);
   state.task_state_infos = std::move(updated);
   return s;
+}
+
+void ReleaseSymmetricMemory(LocalDeviceId device_id,
+                            se::DeviceAddressBase addr) {
+  absl::InlinedVector<std::shared_ptr<SymmetricMemoryCliqueEntry>, 8> entries;
+  {
+    SymmetricMemoryCliques& registry = GetSymmetricMemoryCliques();
+    absl::MutexLock lock(registry.mu);
+    auto it = registry.cliques.find(device_id);
+    if (it == registry.cliques.end()) {
+      return;
+    }
+    entries.assign(it->second.begin(), it->second.end());
+  }
+  // Release outside of `registry.mu`: dropping a window can block on the
+  // communicator executor. `entry->mu` keeps the clique from being destroyed
+  // while its communicators are in use.
+  for (const std::shared_ptr<SymmetricMemoryCliqueEntry>& entry : entries) {
+    absl::MutexLock lock(entry->mu);
+    if (entry->clique != nullptr) {
+      entry->clique->ReleaseSymmetricMemory(device_id, addr);
+    }
+  }
 }
 
 }  // namespace xla::gpu

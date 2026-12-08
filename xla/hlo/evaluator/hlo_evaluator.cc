@@ -27,6 +27,7 @@ limitations under the License.
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -539,7 +540,8 @@ std::optional<bool> PatternMatchLoopCondVarOverride(
 // dynamic.
 std::optional<DynamicOrStaticInteger> EvaluateWhileLoopParamInitValue(
     const HloInstruction* param_instruction, int64_t tuple_index) {
-  if (param_instruction->opcode() != HloOpcode::kTuple) {
+  if (param_instruction->opcode() != HloOpcode::kTuple || tuple_index < 0 ||
+      tuple_index >= param_instruction->operand_count()) {
     return std::nullopt;
   }
   const HloInstruction* element_instruction =
@@ -586,22 +588,12 @@ std::optional<ParsedWhileLoop> HandleNoopLoopCondition(
     }
     std::optional<bool> updated_loop_cond_var = PatternMatchLoopCondVarOverride(
         while_body->root_instruction(), loop_cond_var_index);
-    if (updated_loop_cond_var.has_value()) {
-      if (!*updated_loop_cond_var) {
-        return ParsedWhileLoop{
-            ParsedStaticWhileLoop{/*trip_count=*/1,
-                                  /*induction_var_index=*/loop_cond_var_index,
-                                  /*induction_var_init_value=*/0,
-                                  /*step_size=*/1,
-                                  /*loop_bound=*/1}};
-      }
-
-      // This is an infinite loop and we set trip_count to -1.
+    if (updated_loop_cond_var.has_value() && !*updated_loop_cond_var) {
       return ParsedWhileLoop{
-          ParsedStaticWhileLoop{/*trip_count=*/-1,
+          ParsedStaticWhileLoop{/*trip_count=*/1,
                                 /*induction_var_index=*/loop_cond_var_index,
                                 /*induction_var_init_value=*/0,
-                                /*step_size=*/0,
+                                /*step_size=*/1,
                                 /*loop_bound=*/1}};
     }
   }
@@ -625,29 +617,6 @@ int64_t ComputeTripCountFromComparison(int64_t init, int64_t bound,
     trip_count += 1;
   }
   return trip_count;
-}
-
-std::optional<ParsedWhileLoop> HandleStaticLoopComparison(
-    int64_t lhs, int64_t rhs, Comparison::Direction comparison_direction) {
-  if ((comparison_direction == Comparison::Direction::kLt && lhs < rhs) ||
-      (comparison_direction == Comparison::Direction::kLe && lhs <= rhs) ||
-      (comparison_direction == Comparison::Direction::kGt && lhs > rhs) ||
-      (comparison_direction == Comparison::Direction::kGe && lhs >= rhs) ||
-      (comparison_direction == Comparison::Direction::kEq && lhs == rhs) ||
-      (comparison_direction == Comparison::Direction::kNe && lhs != rhs)) {
-    // This is an infinite loop and we set trip_count to -1.
-    // There is no induction variable.
-    return ParsedWhileLoop{ParsedStaticWhileLoop{/*trip_count=*/-1,
-                                                 /*induction_var_index=*/-1,
-                                                 /*induction_var_init_value=*/0,
-                                                 /*step_size=*/0,
-                                                 /*loop_bound=*/1}};
-  }
-  return ParsedWhileLoop{ParsedStaticWhileLoop{/*trip_count=*/0,
-                                               /*induction_var_index=*/-1,
-                                               /*induction_var_init_value=*/0,
-                                               /*step_size=*/0,
-                                               /*loop_bound=*/0}};
 }
 
 std::optional<ParsedWhileLoop> PatternMatchParseWhileLoop(
@@ -705,14 +674,10 @@ std::optional<ParsedWhileLoop> PatternMatchParseWhileLoop(
   CHECK(!loop_comparison.lhs.value->is_dynamic() ||
         !loop_comparison.rhs.value->is_dynamic());
 
+  // If neither operand is dynamic, there is no loop induction variable.
   if (!loop_comparison.lhs.value->is_dynamic() &&
       !loop_comparison.rhs.value->is_dynamic()) {
-    int64_t lhs_value = *loop_comparison.lhs.value->static_value;
-    int64_t rhs_value = *loop_comparison.rhs.value->static_value;
-    Comparison::Direction comparison_direction =
-        loop_comparison.comparison_direction;
-    return HandleStaticLoopComparison(lhs_value, rhs_value,
-                                      comparison_direction);
+    return std::nullopt;
   }
   std::optional<DynamicOrStaticInteger> induction_var_init;
   std::optional<DynamicOrStaticInteger> induction_var_update;
@@ -1918,7 +1883,8 @@ class FftTransform {
   // Returns (conjugated, if 'inverse' is true) k-th twiddle for the given
   // length.
   static inline ComplexType Twiddle(int64_t k, int64_t length, bool inverse) {
-    auto coeff = std::exp(ComplexType(0.0, -2.0 * M_PI * k / length));
+    auto coeff =
+        std::exp(ComplexType(0.0, -2.0 * std::numbers::pi * k / length));
     return inverse ? std::conj(coeff) : coeff;
   }
 
@@ -2787,8 +2753,10 @@ absl::Status HloEvaluator::HandleGather(const HloInstruction* gather) {
         output_batch_index_to_input_index(output_gather_index));
     ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachIndexWithStatus(
         shape, offset_indices_iteration_space,
-        std::bind(gather_inner_loop_body, std::placeholders::_1,
-                  input_gather_index, output_gather_index)));
+        [&](absl::Span<const int64_t> output_window_index) {
+          return gather_inner_loop_body(output_window_index, input_gather_index,
+                                        output_gather_index);
+        }));
     return true;
   };
 
@@ -2831,8 +2799,7 @@ ShapeUtil::IndexIterationSpace GetIterationSpaceImpl(
   std::vector<int64_t> index_base(updates_rank, 0);
   std::vector<int64_t> index_count(updates_rank, 1);
   for (int64_t i = 0; i < updates_rank; i++) {
-    // Use if constexpr when we can use c++17 or above.
-    if (kForUpdateWindowIndices) {
+    if constexpr (kForUpdateWindowIndices) {
       bool is_update_window_dim =
           absl::c_binary_search(dim_numbers.update_window_dims(), i);
       if (is_update_window_dim) {
@@ -3911,10 +3878,16 @@ absl::StatusOr<Literal> TryParseAndEvaluateWhileInductionVar(
         "Cannot evaluate a while loop's induction variable since the loop "
         "does not match a known loop pattern or the loop is not static.");
   }
-  int64_t induction_var_value =
-      parsed_while_loop->static_while_loop->induction_var_init_value +
-      parsed_while_loop->static_while_loop->trip_count *
-          parsed_while_loop->static_while_loop->step_size;
+  CHECK_GE(parsed_while_loop->static_while_loop->trip_count, 0);
+  CHECK_GE(parsed_while_loop->static_while_loop->induction_var_index, 0);
+  CHECK_LT(parsed_while_loop->static_while_loop->induction_var_index,
+           ShapeUtil::TupleElementCount(while_hlo->shape()));
+  int64_t induction_var_value = static_cast<int64_t>(
+      static_cast<uint64_t>(
+          parsed_while_loop->static_while_loop->induction_var_init_value) +
+      static_cast<uint64_t>(parsed_while_loop->static_while_loop->trip_count) *
+          static_cast<uint64_t>(
+              parsed_while_loop->static_while_loop->step_size));
   Shape result_shape = while_hlo->shape().tuple_shapes(
       parsed_while_loop->static_while_loop->induction_var_index);
   ABSL_ASSIGN_OR_RETURN(
@@ -3956,6 +3929,7 @@ absl::Status HloEvaluator::HandleWhile(const HloInstruction* while_hlo) {
             visitor_shape_index_[0]) {
       return MakeEvalErrorDueToParamOrInfeed(*while_hlo);
     }
+    CHECK_GE(parsed_while_loop->static_while_loop->trip_count, 0);
     Shape induction_var_shape =
         ShapeUtil::GetSubshape(while_hlo->shape(), visitor_shape_index_);
     int64_t induction_var_value = static_cast<int64_t>(
@@ -5626,7 +5600,7 @@ Shape HloEvaluator::GetShapeWithLayout(const Shape& shape) {
 }
 
 absl::Status HloEvaluator::RunElementwiseUnaryOp(
-    const HloInstruction* instruction,
+    const HloInstruction* instruction, PrimitiveType operand_type,
     absl::FunctionRef<absl::Status(
         Literal& result, const Literal& operand_literal, bool same_layout)>
         populate) {
@@ -5635,6 +5609,9 @@ absl::Status HloEvaluator::RunElementwiseUnaryOp(
   TF_RET_CHECK(ShapeUtil::SameDimensions(shape, operand->shape()));
 
   const Literal& operand_literal = GetEvaluatedLiteralFor(operand);
+  // `populate` reads the operand as `operand_type`.
+  TF_RET_CHECK(operand_literal.shape().element_type() == operand_type)
+      << "operand element type mismatch: " << instruction->ToString();
   Literal result(shape);
   bool same_layout =
       LayoutUtil::Equal(operand->shape().layout(), shape.layout());
@@ -5657,6 +5634,10 @@ absl::Status HloEvaluator::RunElementwiseBinaryOp(
 
   const Literal& lhs_literal = GetEvaluatedLiteralFor(lhs);
   const Literal& rhs_literal = GetEvaluatedLiteralFor(rhs);
+  // `populate` reads both operands as the element type of the result.
+  TF_RET_CHECK(lhs_literal.shape().element_type() == shape.element_type() &&
+               rhs_literal.shape().element_type() == shape.element_type())
+      << "operand element type mismatch: " << instruction->ToString();
 
   Literal result(shape);
 
@@ -5690,6 +5671,11 @@ absl::Status HloEvaluator::RunElementwiseTernaryOp(
   const Literal& lhs_literal = GetEvaluatedLiteralFor(lhs);
   const Literal& rhs_literal = GetEvaluatedLiteralFor(rhs);
   const Literal& ehs_literal = GetEvaluatedLiteralFor(ehs);
+  // `populate` reads all operands as the element type of the result.
+  TF_RET_CHECK(lhs_literal.shape().element_type() == shape.element_type() &&
+               rhs_literal.shape().element_type() == shape.element_type() &&
+               ehs_literal.shape().element_type() == shape.element_type())
+      << "operand element type mismatch: " << instruction->ToString();
 
   Literal result(shape);
 

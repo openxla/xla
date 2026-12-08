@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -80,8 +79,7 @@ CUptiResult CuptiErrorManager::ActivityEnable(CUpti_ActivityKind kind) {
   IGNORE_CALL_IF_DISABLED;
   CUptiResult error = interface_->ActivityEnable(kind);
   if (error == CUPTI_SUCCESS) {
-    auto f = std::bind(&CuptiErrorManager::ActivityDisable, this, kind);
-    RegisterUndoFunction(f);
+    RegisterUndoFunction([this, kind]() { return ActivityDisable(kind); });
   } else {
     LOG(ERROR) << "ActivityEnable() error on activity kind: " << kind;
   }
@@ -171,9 +169,9 @@ CUptiResult CuptiErrorManager::ActivityEnableV2(
   IGNORE_CALL_IF_DISABLED;
   CUptiResult error = interface_->ActivityEnableV2(subscriber, kind, cfg);
   if (error == CUPTI_SUCCESS) {
-    auto f = std::bind(&CuptiErrorManager::ActivityDisableV2, this, subscriber,
-                       kind, nullptr);
-    RegisterUndoFunction(f);
+    RegisterUndoFunction([this, subscriber, kind]() {
+      return ActivityDisableV2(subscriber, kind, nullptr);
+    });
   } else {
     LOG(ERROR) << "ActivityEnableV2() error on activity kind: " << kind;
   }
@@ -198,6 +196,21 @@ CUptiResult CuptiErrorManager::ActivitySetAttributeV2(
   IGNORE_CALL_IF_DISABLED;
   CUptiResult error =
       interface_->ActivitySetAttributeV2(subscriber, attr, valueSize, value);
+  if (error == CUPTI_SUCCESS &&
+      attr == kCuptiActivityAttrEnableMultiSubscriberGraphTrace &&
+      valueSize != nullptr && *valueSize == sizeof(uint8_t) &&
+      value != nullptr && *static_cast<const uint8_t*>(value) != 0) {
+    RegisterUndoFunction([this, subscriber, attr]() {
+      uint8_t disable_graph_trace = 0;
+      size_t size = sizeof(disable_graph_trace);
+      return this->ActivitySetAttributeV2(subscriber, attr, &size,
+                                          &disable_graph_trace);
+    });
+  }
+  ALLOW_ERROR(error, CUPTI_ERROR_NOT_SUPPORTED);
+  ALLOW_ERROR(error, CUPTI_ERROR_NOT_COMPATIBLE);
+  ALLOW_ERROR(error, CUPTI_ERROR_INVALID_OPERATION);
+  ALLOW_ERROR(error, CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED);
   LOG_AND_DISABLE_IF_ERROR(error);
   return error;
 }
@@ -285,9 +298,9 @@ CUptiResult CuptiErrorManager::EnableCallback(uint32_t enable,
       interface_->EnableCallback(enable, subscriber, domain, callback_id);
   if (error == CUPTI_SUCCESS) {
     if (enable == 1) {
-      auto f = std::bind(&CuptiErrorManager::EnableCallback, this,
-                         0 /* DISABLE */, subscriber, domain, callback_id);
-      RegisterUndoFunction(f);
+      RegisterUndoFunction([this, subscriber, domain, callback_id]() {
+        return EnableCallback(0 /* DISABLE */, subscriber, domain, callback_id);
+      });
     }
   } else {
     LOG(ERROR) << "cupti" << __func__
@@ -305,9 +318,9 @@ CUptiResult CuptiErrorManager::EnableDomain(uint32_t enable,
   CUptiResult error = interface_->EnableDomain(enable, subscriber, domain);
   if (error == CUPTI_SUCCESS) {
     if (enable == 1) {
-      auto f = std::bind(&CuptiErrorManager::EnableDomain, this,
-                         0 /* DISABLE */, subscriber, domain);
-      RegisterUndoFunction(f);
+      RegisterUndoFunction([this, subscriber, domain]() {
+        return EnableDomain(0 /* DISABLE */, subscriber, domain);
+      });
     }
   }
   LOG_AND_DISABLE_IF_ERROR(error);
@@ -322,8 +335,8 @@ CUptiResult CuptiErrorManager::Subscribe(CUpti_SubscriberHandle* subscriber,
   absl::LeakCheckDisabler disabler;
   CUptiResult error = interface_->Subscribe(subscriber, callback, userdata);
   if (error == CUPTI_SUCCESS) {
-    auto f = std::bind(&CuptiErrorManager::Unsubscribe, this, *subscriber);
-    RegisterUndoFunction(f);
+    RegisterUndoFunction(
+        [this, handle = *subscriber]() { return Unsubscribe(handle); });
   }
   ALLOW_ERROR(error, CUPTI_ERROR_MAX_LIMIT_REACHED);
   ALLOW_ERROR(error, CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED);
@@ -338,8 +351,8 @@ CUptiResult CuptiErrorManager::SubscribeV2(CUpti_SubscriberHandle* subscriber,
   absl::LeakCheckDisabler disabler;
   CUptiResult error = interface_->SubscribeV2(subscriber, callback, userdata);
   if (error == CUPTI_SUCCESS) {
-    auto f = std::bind(&CuptiErrorManager::Unsubscribe, this, *subscriber);
-    RegisterUndoFunction(f);
+    RegisterUndoFunction(
+        [this, handle = *subscriber]() { return Unsubscribe(handle); });
   }
   // Optional V2 subscriber path unavailable; callers can fall back to V1.
   // Note: CuptiWrapper::SubscribeV2 maps

@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/python/ifrt/sharding.h"
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -22,14 +23,17 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/hash/hash.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/python/ifrt/client.h"
 #include "xla/python/ifrt/device.h"
@@ -54,11 +58,36 @@ char ConcreteEvenSharding::ID = 0;
 
 char DeserializeShardingOptions::ID = 0;
 
+namespace {
+
+// Validates that `ConcreteSharding` shard-shape count matches `devices` (either
+// all shards or addressable shards).
+absl::Status ValidateConcreteShardingShardCount(const DeviceList& devices,
+                                                size_t num_shard_shapes,
+                                                absl::string_view shape_kind) {
+  const size_t num_devices = devices.size();
+  if (num_shard_shapes == num_devices) {
+    return absl::OkStatus();
+  }
+  const size_t num_addressable = devices.AddressableDeviceList()->size();
+  if (num_shard_shapes != num_addressable) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "ConcreteSharding must have the same number of %s as addressable "
+        "devices (%d) or total devices (%d), but got %d",
+        shape_kind, num_addressable, num_devices, num_shard_shapes));
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
 Sharding::Sharding(DeviceListRef devices, MemoryKind memory_kind,
                    bool is_fully_replicated)
     : devices_(std::move(devices)),
       memory_kind_(memory_kind),
-      is_fully_replicated_(is_fully_replicated) {}
+      is_fully_replicated_(is_fully_replicated) {
+  CHECK_GE(devices_->size(), 1);
+}
 
 bool Sharding::operator==(const Sharding& other) const {
   if (this == &other) {
@@ -79,7 +108,7 @@ absl::StatusOr<absl::Span<const int>> Sharding::ShardToUniqueIndexDomainIndex()
 }
 
 absl::StatusOr<ShardingRef> Sharding::FromProto(
-    Client* client, const ShardingProto& sharding_proto) {
+    Client* absl_nonnull client, const ShardingProto& sharding_proto) {
   return Deserialize<Sharding>(
       sharding_proto.serialized_sharding(),
       std::make_unique<DeserializeShardingOptions>(client));
@@ -99,7 +128,7 @@ std::ostream& operator<<(std::ostream& os, const Sharding& sharding) {
 }
 
 std::unique_ptr<SingleDeviceSharding> SingleDeviceSharding::Create(
-    Device* device, MemoryKind memory_kind) {
+    Device* absl_nonnull device, MemoryKind memory_kind) {
   CHECK(device != nullptr);
   absl::StatusOr<DeviceListRef> device_list =
       device->client()->MakeDeviceList({device});
@@ -115,7 +144,9 @@ SingleDeviceSharding::SingleDeviceSharding(
     : RTTIExtends<SingleDeviceSharding, Sharding>(
           std::move(device_list), memory_kind,
           sharding_spec->IsFullyReplicated()),
-      sharding_spec_(std::move(sharding_spec)) {}
+      sharding_spec_(std::move(sharding_spec)) {
+  CHECK_EQ(devices_->size(), sharding_spec_->num_shards());
+}
 
 ShardingSpecRef SingleDeviceSharding::sharding_spec() const {
   return sharding_spec_;
@@ -206,13 +237,24 @@ void SingleDeviceSharding::Hash(absl::HashState state) const {
                            *sharding_spec_);
 }
 
+absl::StatusOr<std::unique_ptr<OpaqueSharding>> OpaqueSharding::CreateIfValid(
+    DeviceListRef devices, MemoryKind memory_kind) {
+  if (devices->devices().empty()) {
+    return absl::InvalidArgumentError(
+        "OpaqueSharding requires at least 1 device");
+  }
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<OpaqueShardingSpec> spec,
+                        OpaqueShardingSpec::CreateIfValid(devices->size()));
+  return std::unique_ptr<OpaqueSharding>(
+      new OpaqueSharding(std::move(devices), memory_kind, std::move(spec)));
+}
+
 std::unique_ptr<OpaqueSharding> OpaqueSharding::Create(DeviceListRef devices,
                                                        MemoryKind memory_kind) {
-  CHECK(devices != nullptr);
-  CHECK(!devices->devices().empty());
-  int num_shards = devices->size();
-  return std::unique_ptr<OpaqueSharding>(new OpaqueSharding(
-      std::move(devices), memory_kind, OpaqueShardingSpec::Create(num_shards)));
+  absl::StatusOr<std::unique_ptr<OpaqueSharding>> sharding =
+      CreateIfValid(std::move(devices), memory_kind);
+  CHECK_OK(sharding);
+  return *std::move(sharding);
 }
 
 OpaqueSharding::OpaqueSharding(
@@ -220,7 +262,9 @@ OpaqueSharding::OpaqueSharding(
     std::shared_ptr<const OpaqueShardingSpec> sharding_spec)
     : RTTIExtends<OpaqueSharding, Sharding>(std::move(devices), memory_kind,
                                             sharding_spec->IsFullyReplicated()),
-      sharding_spec_(std::move(sharding_spec)) {}
+      sharding_spec_(std::move(sharding_spec)) {
+  CHECK_EQ(devices_->size(), sharding_spec_->num_shards());
+}
 
 ShardingSpecRef OpaqueSharding::sharding_spec() const { return sharding_spec_; }
 
@@ -287,27 +331,65 @@ void OpaqueSharding::Hash(absl::HashState state) const {
                            *sharding_spec_);
 }
 
+absl::StatusOr<std::unique_ptr<ConcreteSharding>>
+ConcreteSharding::CreateIfValid(
+    DeviceListRef devices, MemoryKind memory_kind, Shape shape,
+    std::vector<Shape> shard_shapes,
+    std::optional<std::vector<xla::ifrt::IndexDomain>> index_domains) {
+  if (devices->devices().empty()) {
+    return absl::InvalidArgumentError(
+        "ConcreteSharding requires at least 1 device");
+  }
+  ABSL_RETURN_IF_ERROR(ValidateConcreteShardingShardCount(
+      *devices, shard_shapes.size(), "shard shapes"));
+  if (index_domains.has_value()) {
+    ABSL_RETURN_IF_ERROR(ConcreteShardingSpec::ValidateIndexDomains(
+        shape, shard_shapes, *index_domains));
+  }
+  int num_shards = devices->size();
+  std::shared_ptr<const ConcreteShardingSpec> spec(new ConcreteShardingSpec(
+      num_shards, std::move(shape), std::move(shard_shapes),
+      std::move(index_domains)));
+  return std::unique_ptr<ConcreteSharding>(
+      new ConcreteSharding(std::move(devices), memory_kind, std::move(spec)));
+}
+
 std::unique_ptr<ConcreteSharding> ConcreteSharding::Create(
     DeviceListRef devices, MemoryKind memory_kind, Shape shape,
     std::vector<Shape> shard_shapes,
     std::optional<std::vector<xla::ifrt::IndexDomain>> index_domains) {
-  CHECK(devices != nullptr);
-  CHECK(!devices->devices().empty());
-  return std::unique_ptr<ConcreteSharding>(new ConcreteSharding(
-      std::move(devices), memory_kind,
-      ConcreteShardingSpec::Create(std::move(shape), std::move(shard_shapes),
-                                   std::move(index_domains))));
+  absl::StatusOr<std::unique_ptr<ConcreteSharding>> sharding =
+      CreateIfValid(std::move(devices), memory_kind, std::move(shape),
+                    std::move(shard_shapes), std::move(index_domains));
+  CHECK_OK(sharding);
+  return *std::move(sharding);
+}
+
+absl::StatusOr<std::unique_ptr<ConcreteSharding>>
+ConcreteSharding::CreateIfValid(
+    DeviceListRef devices, MemoryKind memory_kind, DynamicShape dynamic_shape,
+    std::vector<DynamicShape> shard_dynamic_shapes) {
+  if (devices->devices().empty()) {
+    return absl::InvalidArgumentError(
+        "ConcreteSharding requires at least 1 device");
+  }
+  ABSL_RETURN_IF_ERROR(ValidateConcreteShardingShardCount(
+      *devices, shard_dynamic_shapes.size(), "shard dynamic shapes"));
+  int num_shards = devices->size();
+  std::shared_ptr<const ConcreteShardingSpec> spec(new ConcreteShardingSpec(
+      num_shards, std::move(dynamic_shape), std::move(shard_dynamic_shapes)));
+  return std::unique_ptr<ConcreteSharding>(
+      new ConcreteSharding(std::move(devices), memory_kind, std::move(spec)));
 }
 
 std::unique_ptr<ConcreteSharding> ConcreteSharding::Create(
     DeviceListRef devices, MemoryKind memory_kind, DynamicShape dynamic_shape,
     std::vector<DynamicShape> shard_dynamic_shapes) {
-  CHECK(devices != nullptr);
-  CHECK(!devices->devices().empty());
-  return std::unique_ptr<ConcreteSharding>(new ConcreteSharding(
-      std::move(devices), memory_kind,
-      ConcreteShardingSpec::Create(std::move(dynamic_shape),
-                                   std::move(shard_dynamic_shapes))));
+  absl::StatusOr<std::unique_ptr<ConcreteSharding>> sharding =
+      CreateIfValid(std::move(devices), memory_kind, std::move(dynamic_shape),
+                    std::move(shard_dynamic_shapes));
+  CHECK_OK(sharding);
+  return *std::move(sharding);
 }
 
 ConcreteSharding::ConcreteSharding(
@@ -315,7 +397,9 @@ ConcreteSharding::ConcreteSharding(
     std::shared_ptr<const ConcreteShardingSpec> sharding_spec)
     : RTTIExtends<ConcreteSharding, Sharding>(
           std::move(devices), memory_kind, sharding_spec->IsFullyReplicated()),
-      sharding_spec_(std::move(sharding_spec)) {}
+      sharding_spec_(std::move(sharding_spec)) {
+  CHECK_EQ(devices_->size(), sharding_spec_->num_shards());
+}
 
 ShardingSpecRef ConcreteSharding::sharding_spec() const {
   return sharding_spec_;
@@ -342,11 +426,37 @@ absl::StatusOr<std::unique_ptr<Sharding>>
 ConcreteSharding::WithDeviceAssignment(
     std::optional<DeviceListRef> devices,
     std::optional<MemoryKind> memory_kind) const {
-  if (devices.has_value() && (*devices)->size() != devices_->size()) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "ConcreteSharding should have the same number of devices as the "
-        "current sharding, but was asked to have %d devices",
-        (*devices)->size()));
+  if (devices.has_value()) {
+    if ((*devices)->size() != devices_->size()) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "ConcreteSharding should have the same number of devices as the "
+          "current sharding, but was asked to have %d devices",
+          (*devices)->size()));
+    }
+    const size_t num_shard_shapes =
+        sharding_spec_->has_static_shape()
+            ? sharding_spec_->shard_shapes().size()
+            : sharding_spec_->shard_dynamic_shapes().size();
+    if (num_shard_shapes != devices_->size()) {
+      const absl::Span<Device* const> current_devices = devices_->devices();
+      const absl::Span<Device* const> new_devices = (*devices)->devices();
+      for (size_t i = 0; i < current_devices.size(); ++i) {
+        if (current_devices[i]->IsAddressable() !=
+            new_devices[i]->IsAddressable()) {
+          return absl::InvalidArgumentError(absl::StrFormat(
+              "ConcreteSharding with addressable-only %s requires matching "
+              "device addressability at every index, but index %d changed from "
+              "%s to %s",
+              sharding_spec_->has_static_shape() ? "shard shapes"
+                                                 : "shard dynamic shapes",
+              i,
+              current_devices[i]->IsAddressable() ? "addressable"
+                                                  : "non-addressable",
+              new_devices[i]->IsAddressable() ? "addressable"
+                                              : "non-addressable"));
+        }
+      }
+    }
   }
   return std::unique_ptr<Sharding>(
       new ConcreteSharding(devices.value_or(devices_),
@@ -372,30 +482,41 @@ ConcreteSharding::Disassemble(
   std::vector<std::pair<Shape, ShardingRef>> result;
   const std::vector<Shape>& shard_shapes = this->shard_shapes();
 
-  if (single_device_shard_semantics == SingleDeviceShardSemantics::kAllShards &&
-      devices_->size() != shard_shapes.size()) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "SingleDeviceShardSemantics::kAllShards was requested, but the "
-        "ConcreteSharding contains non-addressable devices. Saw %d devices, "
-        "with %d addressable devices.",
-        devices_->size(), shard_shapes.size()));
+  if (single_device_shard_semantics == SingleDeviceShardSemantics::kAllShards) {
+    // Addressable-only `ConcreteSharding` cannot satisfy `kAllShards`.
+    if (devices_->size() != shard_shapes.size()) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "SingleDeviceShardSemantics::kAllShards was requested, but the "
+          "ConcreteSharding contains non-addressable devices. Saw %d devices, "
+          "with %d addressable devices.",
+          devices_->size(), shard_shapes.size()));
+    }
+    const absl::Span<Device* const> all_devices = devices_->devices();
+    result.reserve(all_devices.size());
+    for (int i = 0; i < all_devices.size(); ++i) {
+      result.push_back({shard_shapes[i], SingleDeviceSharding::Create(
+                                             all_devices[i], memory_kind_)});
+    }
+    return result;
   }
 
   const absl::Span<Device* const> addressable_devices =
       devices_->AddressableDeviceList()->devices();
-  if (shard_shapes.size() != addressable_devices.size()) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "ConcreteSharding must have the same number of "
-        "shard shapes and addressable devices. Saw %d shard shapes, with %d "
-        "addressable devices.",
-        shard_shapes.size(), addressable_devices.size()));
-  }
-
   result.reserve(addressable_devices.size());
-  for (int i = 0; i < addressable_devices.size(); ++i) {
-    result.push_back(
-        {shard_shapes[i],
-         SingleDeviceSharding::Create(addressable_devices[i], memory_kind_)});
+  if (shard_shapes.size() == addressable_devices.size()) {
+    for (int i = 0; i < addressable_devices.size(); ++i) {
+      result.push_back(
+          {shard_shapes[i],
+           SingleDeviceSharding::Create(addressable_devices[i], memory_kind_)});
+    }
+  } else {
+    const absl::Span<Device* const> all_devices = devices_->devices();
+    for (int i = 0; i < all_devices.size(); ++i) {
+      if (all_devices[i]->IsAddressable()) {
+        result.push_back({shard_shapes[i], SingleDeviceSharding::Create(
+                                               all_devices[i], memory_kind_)});
+      }
+    }
   }
   return result;
 }
@@ -420,30 +541,43 @@ ConcreteSharding::Disassemble(
   const std::vector<DynamicShape>& shard_dynamic_shapes =
       this->shard_dynamic_shapes();
 
-  if (single_device_shard_semantics == SingleDeviceShardSemantics::kAllShards &&
-      devices_->size() != shard_dynamic_shapes.size()) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "SingleDeviceShardSemantics::kAllShards was requested, but the "
-        "ConcreteSharding contains non-addressable devices. Saw %d devices, "
-        "with %d addressable devices.",
-        devices_->size(), shard_dynamic_shapes.size()));
+  if (single_device_shard_semantics == SingleDeviceShardSemantics::kAllShards) {
+    // Addressable-only `ConcreteSharding` cannot satisfy `kAllShards`.
+    if (devices_->size() != shard_dynamic_shapes.size()) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "SingleDeviceShardSemantics::kAllShards was requested, but the "
+          "ConcreteSharding contains non-addressable devices. Saw %d devices, "
+          "with %d addressable devices.",
+          devices_->size(), shard_dynamic_shapes.size()));
+    }
+    const absl::Span<Device* const> all_devices = devices_->devices();
+    result.reserve(all_devices.size());
+    for (int i = 0; i < all_devices.size(); ++i) {
+      result.push_back(
+          {shard_dynamic_shapes[i],
+           SingleDeviceSharding::Create(all_devices[i], memory_kind_)});
+    }
+    return result;
   }
 
   const absl::Span<Device* const> addressable_devices =
       devices_->AddressableDeviceList()->devices();
-  if (shard_dynamic_shapes.size() != addressable_devices.size()) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "ConcreteSharding must have the same number of "
-        "shard shapes and addressable devices. Saw %d shard shapes, with %d "
-        "addressable devices.",
-        shard_dynamic_shapes.size(), addressable_devices.size()));
-  }
-
   result.reserve(addressable_devices.size());
-  for (int i = 0; i < addressable_devices.size(); ++i) {
-    result.push_back(
-        {shard_dynamic_shapes[i],
-         SingleDeviceSharding::Create(addressable_devices[i], memory_kind_)});
+  if (shard_dynamic_shapes.size() == addressable_devices.size()) {
+    for (int i = 0; i < addressable_devices.size(); ++i) {
+      result.push_back(
+          {shard_dynamic_shapes[i],
+           SingleDeviceSharding::Create(addressable_devices[i], memory_kind_)});
+    }
+  } else {
+    const absl::Span<Device* const> all_devices = devices_->devices();
+    for (int i = 0; i < all_devices.size(); ++i) {
+      if (all_devices[i]->IsAddressable()) {
+        result.push_back(
+            {shard_dynamic_shapes[i],
+             SingleDeviceSharding::Create(all_devices[i], memory_kind_)});
+      }
+    }
   }
   return result;
 }
@@ -455,27 +589,40 @@ absl::StatusOr<std::vector<IndexDomain>> ConcreteSharding::IndexDomains(
     return absl::InvalidArgumentError(
         "ConcreteSharding does not have index domain information");
   }
-
-  if (single_device_shard_semantics == SingleDeviceShardSemantics::kAllShards &&
-      devices_->size() != index_domains()->size()) {
+  const std::vector<IndexDomain>& domains = *index_domains();
+  if (shape != this->shape()) {
     return absl::InvalidArgumentError(absl::StrFormat(
-        "SingleDeviceShardSemantics::kAllShards was requested, but the "
-        "ConcreteSharding contains index domains from non-addressable devices. "
-        "Saw %d devices, with %d addressable devices.",
-        devices_->size(), index_domains()->size()));
+        "ConcreteSharding has index domains for shape %v, but was asked to "
+        "get index domains for shape %v",
+        this->shape(), shape));
+  }
+
+  if (single_device_shard_semantics == SingleDeviceShardSemantics::kAllShards) {
+    // Addressable-only `ConcreteSharding` cannot satisfy `kAllShards`.
+    if (devices_->size() != domains.size()) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "SingleDeviceShardSemantics::kAllShards was requested, but the "
+          "ConcreteSharding contains index domains from non-addressable "
+          "devices. Saw %d devices, with %d addressable devices.",
+          devices_->size(), domains.size()));
+    }
+    return domains;
   }
 
   const absl::Span<Device* const> addressable_devices =
       devices_->AddressableDeviceList()->devices();
-  if (index_domains()->size() != addressable_devices.size()) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "ConcreteSharding must have the same number of "
-        "index domains and addressable devices. Saw %d index domains, with %d "
-        "addressable devices.",
-        index_domains()->size(), addressable_devices.size()));
+  if (domains.size() == addressable_devices.size()) {
+    return domains;
   }
-
-  return *index_domains();
+  std::vector<IndexDomain> result;
+  result.reserve(addressable_devices.size());
+  const absl::Span<Device* const> all_devices = devices_->devices();
+  for (int i = 0; i < all_devices.size(); ++i) {
+    if (all_devices[i]->IsAddressable()) {
+      result.push_back(domains[i]);
+    }
+  }
+  return result;
 }
 
 std::string ConcreteSharding::DebugString() const {
@@ -498,17 +645,31 @@ void ConcreteSharding::Hash(absl::HashState state) const {
                            *sharding_spec_);
 }
 
+absl::StatusOr<std::unique_ptr<ConcreteEvenSharding>>
+ConcreteEvenSharding::CreateIfValid(DeviceListRef devices,
+                                    MemoryKind memory_kind, Shape shape,
+                                    Shape shard_shape,
+                                    bool is_fully_replicated) {
+  if (devices->devices().empty()) {
+    return absl::InvalidArgumentError(
+        "ConcreteEvenSharding requires at least 1 device");
+  }
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<ConcreteEvenShardingSpec> spec,
+                        ConcreteEvenShardingSpec::CreateIfValid(
+                            devices->size(), std::move(shape),
+                            std::move(shard_shape), is_fully_replicated));
+  return std::unique_ptr<ConcreteEvenSharding>(new ConcreteEvenSharding(
+      std::move(devices), memory_kind, std::move(spec)));
+}
+
 std::unique_ptr<ConcreteEvenSharding> ConcreteEvenSharding::Create(
     DeviceListRef devices, MemoryKind memory_kind, Shape shape,
     Shape shard_shape, bool is_fully_replicated) {
-  CHECK(devices != nullptr);
-  CHECK(!devices->devices().empty());
-  int num_shards = devices->size();
-  return std::unique_ptr<ConcreteEvenSharding>(new ConcreteEvenSharding(
-      std::move(devices), memory_kind,
-      ConcreteEvenShardingSpec::Create(num_shards, std::move(shape),
-                                       std::move(shard_shape),
-                                       is_fully_replicated)));
+  absl::StatusOr<std::unique_ptr<ConcreteEvenSharding>> sharding =
+      CreateIfValid(std::move(devices), memory_kind, std::move(shape),
+                    std::move(shard_shape), is_fully_replicated);
+  CHECK_OK(sharding);
+  return *std::move(sharding);
 }
 
 ConcreteEvenSharding::ConcreteEvenSharding(
@@ -516,7 +677,9 @@ ConcreteEvenSharding::ConcreteEvenSharding(
     std::shared_ptr<const ConcreteEvenShardingSpec> sharding_spec)
     : RTTIExtends<ConcreteEvenSharding, Sharding>(
           std::move(devices), memory_kind, sharding_spec->IsFullyReplicated()),
-      sharding_spec_(std::move(sharding_spec)) {}
+      sharding_spec_(std::move(sharding_spec)) {
+  CHECK_EQ(devices_->size(), sharding_spec_->num_shards());
+}
 
 ShardingSpecRef ConcreteEvenSharding::sharding_spec() const {
   return sharding_spec_;
@@ -596,8 +759,7 @@ ConcreteEvenSharding::Disassemble(
 absl::StatusOr<std::vector<IndexDomain>> ConcreteEvenSharding::IndexDomains(
     const Shape& shape,
     SingleDeviceShardSemantics single_device_shard_semantics) const {
-  if (IsFullyReplicated() && this->shape() == shard_shape() &&
-      this->shape() == shape) {
+  if (IsFullyReplicated() && this->shape() == shape) {
     std::vector<IndexDomain> result;
     if (single_device_shard_semantics ==
         SingleDeviceShardSemantics::kAllShards) {

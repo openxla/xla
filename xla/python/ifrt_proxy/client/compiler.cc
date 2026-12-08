@@ -15,14 +15,15 @@
 #include "xla/python/ifrt_proxy/client/compiler.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -63,8 +64,8 @@ namespace xla {
 namespace ifrt {
 namespace proxy {
 
-Compiler::Compiler(xla::ifrt::Client* client,
-                   std::shared_ptr<RpcHelper> rpc_helper)
+Compiler::Compiler(xla::ifrt::Client* absl_nonnull client,
+                   absl_nonnull std::shared_ptr<RpcHelper> rpc_helper)
     : client_(client), rpc_helper_(std::move(rpc_helper)) {}
 
 tsl::Future<xla::ifrt::LoadedExecutableRef> Compiler::CompileAndLoad(
@@ -140,9 +141,9 @@ tsl::Future<xla::ifrt::LoadedExecutableRef> Compiler::CompileAndLoad(
       xla::ifrt::UserContextScope::current();
 
   return rpc_helper_->Compile(std::move(request))
-      .Map(absl::bind_front(&Compiler::CreateExecutableFromResponse, this,
-                            std::move(loaded_host_callbacks),
-                            std::move(user_context)));
+      .Map(std::bind_front(&Compiler::CreateExecutableFromResponse, this,
+                           std::move(loaded_host_callbacks),
+                           std::move(user_context)));
 }
 
 absl::StatusOr<xla::ifrt::LoadedExecutableRef>
@@ -255,7 +256,8 @@ tsl::Future<xla::ifrt::ExecutableRef> Compiler::Compile(
 tsl::Future<xla::ifrt::LoadedExecutableRef>
 Compiler::DeserializeLoadedExecutable(
     const absl::Cord& serialized,
-    std::unique_ptr<xla::ifrt::DeserializeExecutableOptions> options) {
+    absl_nullable std::unique_ptr<xla::ifrt::DeserializeExecutableOptions>
+        options) {
   tsl::profiler::TraceMe traceme_ifrt_entrypoint([size = serialized.size()]() {
     return tsl::profiler::TraceMeEncode(
         "IfrtProxyEntrypointCompilerDeserializeLoadedExecutable",

@@ -46,30 +46,21 @@ struct CompilationOptions {
   // returned in the compilation result.
   bool dump_compilation_log = false;
 
+  // Optional path to a CompileIqDb with ptxas advanced control files.
+  std::string compileiq_db;
+
   // Additional flags to pass to ptxas.
   std::vector<std::string> additional_ptxas_flags;
 
-  friend bool operator==(const CompilationOptions& lhs,
-                         const CompilationOptions& rhs) {
-    return lhs.disable_optimizations == rhs.disable_optimizations &&
-           lhs.cancel_if_reg_spill == rhs.cancel_if_reg_spill &&
-           lhs.generate_line_info == rhs.generate_line_info &&
-           lhs.generate_debug_info == rhs.generate_debug_info &&
-           lhs.dump_compilation_log == rhs.dump_compilation_log &&
-           lhs.additional_ptxas_flags == rhs.additional_ptxas_flags;
-  }
-
-  friend bool operator!=(const CompilationOptions& lhs,
-                         const CompilationOptions& rhs) {
-    return !(lhs == rhs);
-  }
+  friend bool operator==(const CompilationOptions&,
+                         const CompilationOptions&) = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const CompilationOptions& options) {
     return H::combine(std::move(h), options.disable_optimizations,
                       options.cancel_if_reg_spill, options.generate_line_info,
                       options.generate_debug_info, options.dump_compilation_log,
-                      options.additional_ptxas_flags);
+                      options.additional_ptxas_flags, options.compileiq_db);
   }
 
   template <typename Sink>

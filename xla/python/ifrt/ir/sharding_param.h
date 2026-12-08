@@ -23,7 +23,6 @@ limitations under the License.
 
 #include "absl/container/inlined_vector.h"
 #include "absl/status/status.h"
-#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/Hashing.h"
@@ -109,9 +108,7 @@ class ShardingParam {
     mlir::LogicalResult verify(
         llvm::function_ref<mlir::InFlightDiagnostic()> emit_error) const;
 
-    bool operator==(const MinorToMajor& other) const {
-      return permutation == other.permutation && axis_sizes == other.axis_sizes;
-    }
+    bool operator==(const MinorToMajor& other) const = default;
 
     // Produces a flat list of device ids according to the permutation.
     void ToDeviceList(absl::InlinedVector<int, 4>& out_devices) const;
@@ -138,7 +135,7 @@ class ShardingParam {
   mlir::LogicalResult verify(
       llvm::function_ref<mlir::InFlightDiagnostic()> emit_error) const;
 
-  // Verifies if the sharding can be applied to the array.
+  // Verifies if a validated sharding can be applied to the array.
   mlir::LogicalResult CanApplyTo(
       llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
       mlir::RankedTensorType shape, llvm::ArrayRef<int> device_ids) const;
@@ -158,15 +155,7 @@ class ShardingParam {
   // Returns the indices of unreduced mesh axes.
   llvm::ArrayRef<int> unreduced_axes() const { return unreduced_axes_; }
 
-  bool operator==(const ShardingParam& other) const {
-    return dim_shards_ == other.dim_shards_ &&
-           minor_to_major_ == other.minor_to_major_ &&
-           unreduced_axes_ == other.unreduced_axes_;
-  }
-
-  bool operator!=(const ShardingParam& other) const {
-    return !(*this == other);
-  }
+  bool operator==(const ShardingParam& other) const = default;
 
   llvm::hash_code hash_value() const {
     return llvm::hash_combine(

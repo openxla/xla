@@ -47,6 +47,7 @@ filegroup(
         "dot_lib_f64.cc",
         "dot_lib_s32.cc",
         "dot_lib_s8.cc",
+        "msan_emulated_tls.cc",
         "rng_state_lib.cc",
         "sort_lib.cc",
     ],
@@ -59,6 +60,7 @@ filegroup(
         "convolution_lib.h",
         "dot_lib.h",
         "kernel_c_api.h",
+        "msan_emulated_tls.h",
         "rng_state_lib.h",
         "sort_lib.h",
         "work_queue.h",
@@ -166,6 +168,30 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "msan_emulated_tls",
+    srcs = ["msan_emulated_tls.cc"],
+    hdrs = ["msan_emulated_tls.h"],
+    deps = [
+        "@com_google_absl//absl/base:config",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+xla_cc_test(
+    name = "msan_emulated_tls_test",
+    srcs = ["msan_emulated_tls_test.cc"],
+    deps = [
+        ":msan_emulated_tls",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/base:config",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 tf_proto_library(
     name = "thunk_proto",
     srcs = ["thunk.proto"],
@@ -197,7 +223,9 @@ cc_library(
         "//xla/ffi:execution_context",
         "//xla/runtime:buffer_use",
         "//xla/runtime:device_id",
+        "//xla/runtime:logical_device_id",
         "//xla/runtime:resource_use",
+        "//xla/service:device_assignment",
         "//xla/service/cpu:cpu_executable_run_options",
         "//xla/stream_executor:stream",
         "//xla/stream_executor:stream_executor_h",
@@ -214,7 +242,6 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@tsl//tsl/platform",
-        "@tsl//tsl/profiler/lib:traceme",
         "@tsl//tsl/profiler/lib:traceme_encode",
     ],
 )
@@ -245,9 +272,15 @@ xla_cc_test(
         ":thunk",
         "//xla:executable_run_options",
         "//xla/backends/cpu/collectives:cpu_collectives",
+        "//xla/runtime:logical_device_id",
+        "//xla/service:device_assignment",
         "//xla/service/cpu:cpu_executable_run_options",
+        "//xla/stream_executor:mock_stream",
+        "//xla/stream_executor:mock_stream_executor",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:test",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -291,6 +324,7 @@ xla_cc_test(
     srcs = ["thunk_executor_test.cc"],
     deps = [
         ":buffer_allocations",
+        ":rng_state_resource",
         ":thread_pool_task_runner",
         ":thunk",
         ":thunk_executor",
@@ -298,6 +332,7 @@ xla_cc_test(
         "//xla:literal",
         "//xla:literal_util",
         "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
         "//xla/runtime:buffer_use",
         "//xla/runtime:resource_use",
         "//xla/service:buffer_assignment",
@@ -596,9 +631,10 @@ cc_library(
         "//xla/backends/cpu/collectives:cpu_collectives",
         "//xla/core/collectives:communicator",
         "//xla/core/collectives:rank_id",
+        "//xla/runtime:logical_device_id",
         "//xla/service:buffer_assignment",
         "//xla/service:collective_rendezvous",
-        "//xla/service:computation_placer",
+        "//xla/service:device_assignment",
         "//xla/tsl/concurrency:async_value",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/container:inlined_vector",
@@ -1071,6 +1107,7 @@ cc_library(
     deps = [
         "@com_google_absl//absl/base:config",
         "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/synchronization",
     ],
@@ -1087,28 +1124,62 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "rng_state_resource",
+    hdrs = ["rng_state_resource.h"],
+    deps = [
+        ":rng_state_lib",
+        "//xla/runtime:resource_use",
+    ],
+)
+
+cc_library(
     name = "rng_state_thunk",
     srcs = ["rng_state_thunk.cc"],
     hdrs = ["rng_state_thunk.h"],
     deps = [
-        ":rng_state_lib",
+        ":rng_state_resource",
         ":thunk",
         "//xla:shape_util",
+        "//xla:status_macros",
         "//xla:util",
         "//xla:xla_data_proto_cc",
         "//xla/runtime:buffer_use",
+        "//xla/runtime:resource_use",
         "//xla/service:buffer_assignment",
         "//xla/stream_executor:device_address",
         "//xla/tsl/concurrency:async_value",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/synchronization",
+    ],
+)
+
+xla_cc_test(
+    name = "rng_state_thunk_test",
+    srcs = ["rng_state_thunk_test.cc"],
+    deps = [
+        ":buffer_allocations",
+        ":call_thunk",
+        ":rng_state_resource",
+        ":rng_state_thunk",
+        ":thunk",
+        ":thunk_executor",
+        ":thunk_testlib",
+        "//xla:literal",
+        "//xla:literal_util",
+        "//xla/runtime:buffer_use",
+        "//xla/runtime:execution_graph",
+        "//xla/runtime:resource_use",
+        "//xla/service:buffer_assignment",
+        "//xla/tsl/concurrency:async_value",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -1166,6 +1237,7 @@ cc_library(
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:dynamic_annotations",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/functional:any_invocable",
@@ -1368,6 +1440,7 @@ cc_library(
         ":logical_id_thunk",
         ":outfeed_thunk",
         ":rng_seed_thunk",
+        ":rng_state_resource",
         ":rng_state_thunk",
         ":sort_thunk",
         ":thunk_proto_serdes_utils",
@@ -1411,6 +1484,7 @@ cc_library(
     srcs = ["thunk_proto_serdes_utils.cc"],
     hdrs = ["thunk_proto_serdes_utils.h"],
     deps = [
+        ":rng_state_resource",
         ":thunk",
         ":thunk_proto_cc",
         "//xla:shape_util",
@@ -1476,6 +1550,7 @@ xla_cc_test(
         ":outfeed_thunk",
         ":reduce_scatter_thunk",
         ":rng_seed_thunk",
+        ":rng_state_resource",
         ":rng_state_thunk",
         ":serdes_base",
         ":sort_thunk",

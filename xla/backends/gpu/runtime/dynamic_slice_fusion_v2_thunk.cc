@@ -36,18 +36,18 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_executor.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/backends/gpu/runtime/while_loop.h"
-#include "xla/backends/gpu/transforms/dynamic_slice_fusion.h"
 #include "xla/comparison_util.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/buffer_allocations.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/command_buffer.h"
@@ -544,8 +544,7 @@ using OffsetExprProto = DynamicSliceFusionThunkProto::OffsetExprProto;
 
 static OffsetExprProto::Kind OffsetExprKindToProto(const Offset::Expr& expr) {
   return std::visit(
-      [](const auto& e) -> OffsetExprProto::Kind {
-        using T = std::decay_t<decltype(e)>;
+      []<typename T>(const T& e) -> OffsetExprProto::Kind {
         if constexpr (std::is_same_v<T, Offset::Expr::Constant>) {
           return OffsetExprProto::CONSTANT;
         } else if constexpr (std::is_same_v<T, Offset::Expr::Parameter>) {
@@ -620,8 +619,7 @@ static OffsetExprProto OffsetExprToProto(const Offset::Expr& expr) {
   OffsetExprProto proto;
   proto.set_kind(OffsetExprKindToProto(expr));
   std::visit(
-      [&](const auto& e) {
-        using T = std::decay_t<decltype(e)>;
+      [&]<typename T>(const T& e) {
         if constexpr (std::is_same_v<T, Offset::Expr::Constant>) {
           proto.set_value(e.value);
         } else if constexpr (std::is_same_v<T, Offset::Expr::Parameter>) {

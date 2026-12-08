@@ -18,11 +18,13 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/common_pjrt_client.h"
 #include "xla/pjrt/device_event.h"
@@ -107,7 +109,19 @@ class PjRtStreamExecutorRawBuffer : public CommonPjRtRawBufferImpl {
       void* dst, int64_t offset, int64_t transfer_size,
       PjRtDeviceEventRefVector dependencies) override;
 
+  std::optional<absl::StatusOr<PjRtDeviceEventRef>>
+  CopyChunksFromHostToDeviceAndReturnEvent(
+      absl::Span<const absl::Span<const uint8_t>> chunks,
+      PjRtDeviceEventRefVector dependencies) override;
+
+  std::optional<absl::StatusOr<PjRtDeviceEventRef>>
+  CopyChunksFromDeviceToHostAndReturnEvent(
+      absl::Span<const absl::Span<uint8_t>> chunks,
+      PjRtDeviceEventRefVector dependencies) override;
+
   absl::StatusOr<PjRtDeviceEventRef> MakeAllocationReadyEvent() override;
+
+  tsl::AsyncValueRef<ExternalDmaAccess> AcquireExternalDmaAccess() override;
 
   absl::StatusOr<PjRtRawBufferRef> Slice(int64_t offset, int64_t size) override;
 

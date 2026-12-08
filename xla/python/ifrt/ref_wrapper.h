@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstddef>
 #include <utility>
 
+#include "absl/base/nullability.h"
 #include "absl/strings/str_cat.h"
 #include "xla/tsl/concurrency/ref_count.h"
 
@@ -30,7 +31,7 @@ namespace ifrt {
 // tsl::RCReference<T>. This forwarding facilitates using tsl::RCReference<T>
 // with Abseil containers and logging.
 template <typename T>
-class RCReferenceWrapper {
+class ABSL_NULLABILITY_COMPATIBLE RCReferenceWrapper {
  public:
   using element_type = T;  // cf. `unique_ptr::element_type`
 
@@ -83,35 +84,14 @@ class RCReferenceWrapper {
            (ref_ != nullptr && other.ref_ != nullptr && *ref_ == *other.ref_);
   }
 
-  bool operator!=(const RCReferenceWrapper& other) const {
-    return !(*this == other);
-  }
-
   template <typename U>
   bool operator==(const RCReferenceWrapper<U>& other) const {
     return ref_ == other.ref_ ||
            (ref_ != nullptr && other.ref_ != nullptr && *ref_ == *other.ref_);
   }
 
-  template <typename U>
-  bool operator!=(const RCReferenceWrapper<U>& other) const {
-    return !(*this == other);
-  }
-
   friend bool operator==(const RCReferenceWrapper& wrapper, std::nullptr_t) {
     return wrapper.ref_ == nullptr;
-  }
-
-  friend bool operator==(std::nullptr_t, const RCReferenceWrapper& wrapper) {
-    return wrapper.ref_ == nullptr;
-  }
-
-  friend bool operator!=(const RCReferenceWrapper& wrapper, std::nullptr_t) {
-    return wrapper.ref_ != nullptr;
-  }
-
-  friend bool operator!=(std::nullptr_t, const RCReferenceWrapper& wrapper) {
-    return wrapper.ref_ != nullptr;
   }
 
   template <typename Sink>

@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/log/vlog_is_on.h"
+#include "absl/numeric/bits.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -89,6 +90,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/transforms/passes.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
+#include "xla/backends/gpu/cost_model/triton_emitter_constraints.h"
 #include "xla/codegen/emitters/ir/xla_dialect.h"
 #include "xla/codegen/emitters/transforms/passes.h"
 #include "xla/codegen/ir_printing.h"
@@ -114,8 +116,6 @@ limitations under the License.
 #include "xla/service/dump.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/llvm_gpu_backend/nvptx_libdevice_path.h"
-#include "xla/service/gpu/model/triton_emitter_constraints.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/llvm_ir/error_handler.h"
 #include "xla/service/llvm_ir/llvm_util.h"
@@ -123,6 +123,7 @@ limitations under the License.
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu/tma_metadata.h"
 #include "xla/stream_executor/launch_dim.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/tools/hlo_decomposer.h"
 #include "xla/tsl/framework/mlir/status_scoped_diagnostic_handler.h"
 #include "xla/tsl/platform/logging.h"
@@ -223,6 +224,31 @@ absl::Status ValidateComplexUseInTritonFusion(
   return absl::OkStatus();
 }
 
+// ROCm targets without native bf16 FMA instructions
+// (all except gfx1250) lower a bf16 fma by rounding twice. If this check is
+// removed, the backend produces a working kernel that double-rounds, which does
+// not match the expected numerics of a single-rounded bf16 fma.
+absl::Status ValidateFmaUseInTritonFusion(
+    const HloComputation& computation, const se::GpuComputeCapability& gpu_cc) {
+  const se::RocmComputeCapability* rocm_cc = gpu_cc.rocm_compute_capability();
+  if (rocm_cc == nullptr || rocm_cc->gfx1250()) {
+    return absl::OkStatus();
+  }
+  for (const HloInstruction* instruction : computation.instructions()) {
+    if (instruction->opcode() == HloOpcode::kFma &&
+        instruction->shape().element_type() == BF16) {
+      return absl::UnimplementedError(absl::StrCat(
+          "bf16 fma is only supported in Triton codegen on ROCm gfx1250, "
+          "because other ROCm targets would round twice: ",
+          instruction->ToString(HloPrintOptions::ShortParsable())));
+    }
+    for (const HloComputation* called : instruction->called_computations()) {
+      ABSL_RETURN_IF_ERROR(ValidateFmaUseInTritonFusion(*called, gpu_cc));
+    }
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 namespace ttir = ::mlir::triton;
@@ -249,8 +275,7 @@ void LoadMlirDialectsForTriton(mlir::MLIRContext& mlir_context) {
   mlir_context.appendDialectRegistry(registry);
 }
 
-// Simplified copy of translateLLVMToLLVMIR which in addition takes
-// path to libdevice directly as an argument.
+// Translates an MLIR LLVM dialect module to an LLVM IR module.
 absl::StatusOr<std::unique_ptr<llvm::Module>> TranslateLLVMToLLVMIR(
     llvm::LLVMContext* llvmContext, mlir::ModuleOp module) {
   mlir::DialectRegistry registry;
@@ -267,7 +292,7 @@ absl::StatusOr<std::unique_ptr<llvm::Module>> TranslateLLVMToLLVMIR(
   // TODO: b/363203060 - Upstream Triton sets specific flags for the LLVM
   // optimizer to get best performance. Figure out if we can gain any of it by
   // propagating these flags to
-  // xla/service/gpu/llvm_gpu_backend/gpu_backend_lib.cc.
+  // xla/backends/gpu/target_lowering/gpu_backend_lib.cc.
   return llvmModule;
 }
 
@@ -382,6 +407,8 @@ absl::StatusOr<TritonKernelSource> CreateTritonModule(
 
   ABSL_RETURN_IF_ERROR(ValidateComplexUseInTritonFusion(*hlo_computation));
   ABSL_RETURN_IF_ERROR(ValidateF4UseInTritonFusion(*hlo_computation));
+  ABSL_RETURN_IF_ERROR(ValidateFmaUseInTritonFusion(
+      *hlo_computation, device_info.gpu_compute_capability()));
   ABSL_ASSIGN_OR_RETURN(
       auto triton_module,
       TileAndEmitXTileModule(
@@ -450,18 +477,14 @@ absl::StatusOr<TritonWrapperResult> TritonWrapper(
                              /*is_xla_fusion=*/true);
 }
 
-absl::StatusOr<TritonWrapperResult> CompileTritonToLLVM(
+absl::StatusOr<TritonKernelSource> LowerTritonToLlvmDialect(
     absl::string_view kernel_name, const HloModule& hlo_module,
     const se::DeviceDescription& device_info,
     const BlockLevelParameters& block_level_parameters,
-    const llvm::Triple& target_triple, const std::string& data_layout,
     TritonKernelSource triton_source, mlir::MLIRContext& mlir_context,
     bool is_xla_fusion) {
-  auto llvm_context = std::make_unique<llvm::LLVMContext>();
-
   const se::GpuComputeCapability& gpu_cc = device_info.gpu_compute_capability();
   ABSL_RETURN_IF_ERROR(CheckAtLeastAmpere(gpu_cc));
-  std::string arch_name = gpu_cc.ToString();
 
   const HloModuleConfig& hlo_config = hlo_module.config();
 
@@ -491,6 +514,24 @@ absl::StatusOr<TritonWrapperResult> CompileTritonToLLVM(
     return absl::FailedPreconditionError(absl::StrCat(
         "(num_warps, num_ctas, num_stages) must be positive, but got: (",
         num_warps, ", ", num_ctas, ", ", num_stages, ")"));
+  }
+  if (num_ctas > 1) {
+    // CUDA thread block clusters exist on sm_90+ with a portable maximum of 8
+    // CTAs (larger cluster sizes are non-portable and can fail to launch on
+    // smaller GPUs or MIG slices). Triton's CGA layouts split tiles by powers
+    // of two, so `num_ctas` must be one.
+    constexpr int kMaxPortableClusterSize = 8;
+    const auto* cuda_cc = gpu_cc.cuda_compute_capability();
+    if (cuda_cc == nullptr || !cuda_cc->IsAtLeastHopper()) {
+      return absl::FailedPreconditionError(
+          "CTA clusters (num_ctas > 1) require Hopper or newer CUDA GPUs.");
+    }
+    if (!absl::has_single_bit(static_cast<unsigned int>(num_ctas)) ||
+        num_ctas > kMaxPortableClusterSize) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "num_ctas must be a power of two <= ", kMaxPortableClusterSize,
+          ", but got: ", num_ctas));
+    }
   }
   const bool enable_pdl = IsPdlEnabled(hlo_config.debug_options(), gpu_cc);
   CreateTritonXlaPipeline(&pm, gpu_cc, /*rewrite_int4=*/is_xla_fusion,
@@ -522,18 +563,11 @@ absl::StatusOr<TritonWrapperResult> CompileTritonToLLVM(
         "Failed to compile Triton kernel. Context: [%s]", error_ctx));
   }
 
-  const int shared_mem_bytes =
+  const int64_t shared_mem_bytes =
       triton_source.module()
           ->getAttrOfType<mlir::IntegerAttr>("ttg.shared")
           .getInt();
-  int64_t global_scratch_memory_size = 0;
-  if (auto attr = triton_source.module()->getAttrOfType<mlir::IntegerAttr>(
-          "ttg.global_scratch_memory_size")) {
-    global_scratch_memory_size = attr.getInt();
-  }
   VLOG(2) << "Shared memory usage: " << shared_mem_bytes << " B";
-  VLOG(2) << "Global scratch memory usage: " << global_scratch_memory_size
-          << " B";
   if (shared_mem_bytes > device_info.shared_memory_per_block_optin()) {
     std::string error_ctx = error_ctx_provider ? error_ctx_provider() : "";
     return absl::ResourceExhaustedError(absl::StrFormat(
@@ -559,6 +593,55 @@ absl::StatusOr<TritonWrapperResult> CompileTritonToLLVM(
           "Tensor memory size limit exceeded: requested %d, available: %d",
           tensor_mem_columns, kTensorMemoryColumns));
     }
+  }
+
+  return triton_source;
+}
+
+absl::StatusOr<TritonWrapperResult> CompileTritonToLLVM(
+    absl::string_view kernel_name, const HloModule& hlo_module,
+    const se::DeviceDescription& device_info,
+    const BlockLevelParameters& block_level_parameters,
+    const llvm::Triple& target_triple, const std::string& data_layout,
+    TritonKernelSource triton_source, mlir::MLIRContext& mlir_context,
+    bool is_xla_fusion) {
+  ABSL_ASSIGN_OR_RETURN(
+      triton_source,
+      LowerTritonToLlvmDialect(kernel_name, hlo_module, device_info,
+                               block_level_parameters, std::move(triton_source),
+                               mlir_context, is_xla_fusion));
+
+  auto llvm_context = std::make_unique<llvm::LLVMContext>();
+  const se::GpuComputeCapability& gpu_cc = device_info.gpu_compute_capability();
+  // On ROCm, Triton allocates all shared memory (LDS) statically via an
+  // internal `global_smem` array in addrspace(3), so dynamic shared memory at
+  // kernel launch must be 0 to avoid double-allocating LDS.
+  const int64_t shared_mem_bytes =
+      gpu_cc.IsRocm() ? 0
+                      : triton_source.module()
+                            ->getAttrOfType<mlir::IntegerAttr>("ttg.shared")
+                            .getInt();
+  const HloModuleConfig& hlo_config = hlo_module.config();
+
+  bool should_verify =
+      (hlo_config.debug_options().xla_gpu_llvm_verification_level() >= 1);
+  if constexpr (tsl::kIsDebugBuild) {
+    should_verify = true;
+  }
+  const bool enable_pdl = IsPdlEnabled(hlo_config.debug_options(), gpu_cc);
+
+  int64_t global_scratch_memory_size = 0;
+  if (auto attr = triton_source.module()->getAttrOfType<mlir::IntegerAttr>(
+          "ttg.global_scratch_memory_size")) {
+    global_scratch_memory_size = attr.getInt();
+  }
+  VLOG(2) << "Global scratch memory usage: " << global_scratch_memory_size
+          << " B";
+  if (is_xla_fusion && global_scratch_memory_size > 0) {
+    return absl::ResourceExhaustedError(absl::StrFormat(
+        "Global scratch memory is not supported for XLA Triton fusions "
+        "(requested %d B).",
+        global_scratch_memory_size));
   }
 
   std::vector<llvm::Metadata*> captured_nvvm_annotations;
@@ -627,15 +710,6 @@ absl::StatusOr<TritonWrapperResult> CompileTritonToLLVM(
   return result;
 }
 
-std::string GetLibdevicePath(const HloModuleConfig& hlo_config,
-                             const se::DeviceDescription& device_info) {
-  if (device_info.gpu_compute_capability().IsCuda()) {
-    return nvptx::LibDevicePath(
-        hlo_config.debug_options().xla_gpu_cuda_data_dir());
-  }
-  return "";
-}
-
 namespace ir_emitter_triton_internal {
 absl::Status LowerXTileToTriton(
     mlir::ModuleOp xtile_dialect_module, mlir::MLIRContext& mlir_context,
@@ -660,18 +734,16 @@ absl::Status LowerXTileToTriton(
         block_level_parameters.is_warp_specialization_allowed;
     pm.addPass(
         mlir::triton::xla::createStableHLOLowerToTritonPass(stablehlo_options));
+    pm.addPass(xtile::createLegalizeI1StoragePass());
     pm.addPass(xtile::createConvertElementwise0DTensorToScalarPass());
     pm.addPass(mlir::triton::xla::createXTileLowerToTritonPass());
     pm.addPass(
         mlir::triton::xla::createTritonXLAFoldReshapeAroundForLoopPass());
 
-    std::string libdevice_path =
-        GetLibdevicePath(fusion.GetModule()->config(), device_info);
     absl::string_view triple = device_info.gpu_compute_capability().IsRocm()
                                    ? "amdgcn-unknown-unknown"
                                    : "nvptx64-unknown-unknown";
     mlir::triton::xla::TritonXLAMathToLibdevicePassOptions math_options;
-    math_options.libdevice_path_ = libdevice_path;
     math_options.triple_string_ = std::string(triple);
     pm.addPass(
         mlir::triton::xla::createTritonXLAMathToLibdevicePass(math_options));

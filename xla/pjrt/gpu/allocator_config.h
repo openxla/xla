@@ -46,9 +46,7 @@ namespace xla {
 struct FixedMemFraction {
   double fraction = 0.75;
 
-  bool operator==(const FixedMemFraction& other) const {
-    return fraction == other.fraction;
-  }
+  bool operator==(const FixedMemFraction& other) const = default;
 };
 
 // Preallocate `start` and let default-memory allocations grow the pool up to
@@ -57,9 +55,7 @@ struct FlexMemFraction {
   double start = 0.75;
   double cap = 1.0;
 
-  bool operator==(const FlexMemFraction& other) const {
-    return start == other.start && cap == other.cap;
-  }
+  bool operator==(const FlexMemFraction& other) const = default;
 };
 
 using MemFraction = std::variant<FixedMemFraction, FlexMemFraction>;
@@ -76,6 +72,10 @@ MemFraction MemFractionFromFraction(double fraction);
 // Fraction allocated up front: FixedMemFraction::fraction or
 // FlexMemFraction::start.
 double MemFractionStart(const MemFraction& fraction);
+
+// Fraction of device memory that a pool preallocated with `fraction` leaves
+// for other pools: 1 - MemFractionStart(fraction), but at least 0.
+double MemFractionLeft(const MemFraction& fraction);
 
 // Canonical spelling accepted by ParseMemFraction.
 std::string MemFractionToString(const MemFraction& fraction);

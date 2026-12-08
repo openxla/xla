@@ -34,9 +34,9 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "tsl/platform/path.h"
-#include "xla/backends/autotuner/backends.pb.h"
+#include "xla/backends/core/autotuner/backends.pb.h"
+#include "xla/backends/gpu/hlo/transforms/cudnn_fusion_compiler.h"
 #include "xla/backends/gpu/tests/hlo_pjrt_gpu_test_base.h"
-#include "xla/backends/gpu/transforms/cudnn_fusion_compiler.h"
 #include "xla/comparison_util.h"
 #include "xla/debug_options_flags.h"
 #include "xla/error_spec.h"
@@ -88,9 +88,8 @@ class CuDnnFusionTest
     debug_options.set_xla_gpu_autotune_level(0);
     debug_options.set_xla_gpu_cudnn_gemm_fusion_level(2);
     // Only run the CuDNN backend.
-    debug_options.clear_xla_gpu_experimental_autotune_backends();
-    debug_options.add_xla_gpu_experimental_autotune_backends(
-        autotuner::Backend::CUDNN);
+    debug_options.clear_xla_config_assigner_backends();
+    debug_options.add_xla_config_assigner_backends(autotuner::Backend::CUDNN);
     return debug_options;
   }
   se::CudaComputeCapability get_cuda_cc() const {
@@ -330,7 +329,7 @@ e {
               absl_testing::IsOkAndHolds(false));
   // Single dot is not supported by cuDNN, so Triton should be used.
   HloModuleConfig config = GetModuleConfigForTest();
-  config.mutable_debug_options().add_xla_gpu_experimental_autotune_backends(
+  config.mutable_debug_options().add_xla_config_assigner_backends(
       autotuner::Backend::TRITON);
   EXPECT_TRUE(RunAndCompareTwoModules(kHloText, R"(e {
     a = f32[32,96] parameter(0)
@@ -1177,6 +1176,26 @@ ENTRY e {
                             ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
 }
 
+TEST_F(CuDnnFusionExecutionTest, TwoBatchDimensionsExecuteCorrectly) {
+  // Both batch dimensions have to be passed to cuDNN, not only the first one.
+  EXPECT_TRUE(RunAndCompare(R"(
+fusion1 {
+  p0 = bf16[32,2,1024,128] parameter(0)
+  p1 = bf16[32,2,2,128] parameter(1)
+  ROOT d = bf16[32,2,1024,2] dot(p0, p1),
+    lhs_batch_dims={0,1}, lhs_contracting_dims={3},
+    rhs_batch_dims={0,1}, rhs_contracting_dims={3}
+}
+
+ENTRY e {
+  p0 = bf16[32,2,1024,128] parameter(0)
+  p1 = bf16[32,2,2,128] parameter(1)
+  ROOT _ = bf16[32,2,1024,2] fusion(p0, p1), kind=kCustom, calls=fusion1,
+    backend_config={"fusion_backend_config": {kind: "__cudnn$fusion"}}
+})",
+                            ErrorSpec{/*aabs=*/1e-2, /*arel=*/1e-2}));
+}
+
 TEST_F(CuDnnFusionExecutionTest, SlicingExecutesCorrectly) {
   EXPECT_TRUE(RunAndCompare(R"(
 fusion1 {
@@ -1316,6 +1335,55 @@ ENTRY Test {
 
   EXPECT_TRUE(RunAndCompareTwoModules(kHlo, kHloReference,
                                       ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-5}));
+}
+
+TEST_F(CuDnnFusionExecutionTest, ConvFpropInt8RequantizeExecutesCorrectly) {
+  // Integer-valued epilogue, so cuDNN's rounding in the f32 -> s8 conversion
+  // can't make a difference.
+  const std::string kHloReference = R"(
+ENTRY main {
+  input = s8[2,9,9,8] parameter(0)
+  filter = s8[16,3,3,8] parameter(1)
+  bias = s8[16] parameter(2)
+  input_f32 = f32[2,9,9,8] convert(input)
+  filter_f32 = f32[16,3,3,8] convert(filter)
+  conv = f32[2,9,9,16] convolution(input_f32, filter_f32), window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_o01i->b01f, operand_precision={highest,highest}
+  bias_f32 = f32[16] convert(bias)
+  bias_bcast = f32[2,9,9,16] broadcast(bias_f32), dimensions={3}
+  add = f32[2,9,9,16] add(conv, bias_bcast)
+  lower = f32[] constant(-128)
+  upper = f32[] constant(127)
+  clamp = f32[2,9,9,16] clamp(lower, add, upper)
+  ROOT out = s8[2,9,9,16] convert(clamp)
+})";
+
+  const std::string kHlo = R"(
+fusion {
+  input = s8[2,9,9,8] parameter(0)
+  filter = s8[16,3,3,8] parameter(1)
+  bias = s8[16] parameter(2)
+  conv = s32[2,9,9,16] convolution(input, filter), window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_o01i->b01f, convolution_kind=fprop
+  conv_f32 = f32[2,9,9,16] convert(conv)
+  bias_f32 = f32[16] convert(bias)
+  bias_bcast = f32[2,9,9,16] broadcast(bias_f32), dimensions={3}
+  add = f32[2,9,9,16] add(conv_f32, bias_bcast)
+  lower = f32[] constant(-128)
+  lower_bcast = f32[2,9,9,16] broadcast(lower), dimensions={}
+  upper = f32[] constant(127)
+  upper_bcast = f32[2,9,9,16] broadcast(upper), dimensions={}
+  clamp = f32[2,9,9,16] clamp(lower_bcast, add, upper_bcast)
+  ROOT out = s8[2,9,9,16] convert(clamp)
+}
+
+ENTRY Test {
+  input = s8[2,9,9,8] parameter(0)
+  filter = s8[16,3,3,8] parameter(1)
+  bias = s8[16] parameter(2)
+  ROOT conv = s8[2,9,9,16] fusion(input, filter, bias), kind=kCustom, calls=fusion, backend_config={"fusion_backend_config": {kind: "__cudnn$fusion"}}
+})";
+
+  EXPECT_TRUE(RunAndCompareTwoModules(kHlo, kHloReference,
+                                      ErrorSpec{/*aabs=*/0, /*arel=*/0}));
 }
 
 class ElementwiseTest : public CuDnnFusionExecutionTest,
@@ -1689,10 +1757,9 @@ class CuDnnNonGemmFusionTest
     debug_options.clear_xla_disable_hlo_passes();
     debug_options.add_xla_enable_hlo_passes_only("autotuner");
     debug_options.set_xla_gpu_cudnn_non_gemm_fusion_level(1);
-    debug_options.clear_xla_gpu_experimental_autotune_backends();
+    debug_options.clear_xla_config_assigner_backends();
 
-    debug_options.add_xla_gpu_experimental_autotune_backends(
-        autotuner::Backend::CUDNN);
+    debug_options.add_xla_config_assigner_backends(autotuner::Backend::CUDNN);
     return debug_options;
   }
 

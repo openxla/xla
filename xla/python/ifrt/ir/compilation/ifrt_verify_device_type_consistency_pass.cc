@@ -17,10 +17,10 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Casting.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -31,15 +31,14 @@ limitations under the License.
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Value.h"
-#include "mlir/IR/Visitors.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Support/TypeID.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
-#include "xla/pjrt/pjrt_compiler.h"
 #include "xla/python/ifrt/ir/compilation/passes.h"  // IWYU pragma: keep
 #include "xla/python/ifrt/ir/compilation/utils.h"
 #include "xla/python/ifrt/ir/ifrt_ops.h"
+#include "xla/python/ifrt/ir/utils.h"
 
 namespace xla {
 namespace ifrt {
@@ -52,8 +51,7 @@ namespace {
 // Represents module type inferred from function.
 enum class ModuleType { kUnknown, kXLA };
 
-// Infers module type from the dialects in function. If there is conflict in the
-// function or if the module type cannot be inferred, return `mlir::failure`.
+// Infers module type from the dialects in function.
 //
 // The assumption behind the analysis is that mhlo/stablehlo dialects will be
 // run on TPU or GPU devices.
@@ -66,37 +64,28 @@ class ModuleTypeAnalysis {
   ModuleTypeAnalysis& operator=(const ModuleTypeAnalysis& other) = delete;
 
   // Get the analyzed device type.
-  mlir::FailureOr<ModuleType> GetModuleType() const { return module_type_; }
+  ModuleType GetModuleType() const { return module_type_; }
 
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ModuleTypeAnalysis);
 
  private:
-  mlir::FailureOr<ModuleType> module_type_;
+  ModuleType module_type_;
 };
 
 ModuleTypeAnalysis::ModuleTypeAnalysis(mlir::Operation* op) {
   auto func = llvm::cast<mlir::func::FuncOp>(op);
   bool is_xla_module = false;
 
-  mlir::WalkResult result =
-      func.walk([&](mlir::Operation* op) -> mlir::WalkResult {
-        if (auto* dialect = op->getDialect();
-            dialect->getTypeID() ==
-                mlir::TypeID::get<mlir::mhlo::MhloDialect>() ||
-            dialect->getTypeID() ==
-                mlir::TypeID::get<mlir::stablehlo::StablehloDialect>()) {
-          is_xla_module = true;
-        }
-        return mlir::WalkResult::advance();
-      });
+  func.walk([&](mlir::Operation* op) {
+    if (auto* dialect = op->getDialect();
+        dialect->getTypeID() == mlir::TypeID::get<mlir::mhlo::MhloDialect>() ||
+        dialect->getTypeID() ==
+            mlir::TypeID::get<mlir::stablehlo::StablehloDialect>()) {
+      is_xla_module = true;
+    }
+  });
 
-  if (result.wasInterrupted()) {
-    module_type_ = mlir::failure();
-  } else if (is_xla_module) {
-    module_type_ = ModuleType::kXLA;
-  } else {
-    module_type_ = ModuleType::kUnknown;
-  }
+  module_type_ = is_xla_module ? ModuleType::kXLA : ModuleType::kUnknown;
 }
 
 class IfrtVerifyDeviceTypeConsistencyPass
@@ -126,10 +115,8 @@ mlir::LogicalResult IfrtVerifyDeviceTypeConsistencyPass::initialize(
                            platform_names_or.status().message());
   }
   platform_names_ = std::move(*platform_names_or);
-  for (const auto& platform_name : platform_names_) {
-    if (platform_name != "host" && platform_name != xla::TpuName() &&
-        platform_name != xla::CudaName() && platform_name != xla::RocmName() &&
-        platform_name != xla::CpuName()) {
+  for (const std::string& platform_name : platform_names_) {
+    if (platform_name != "host" && !IsXlaPlatform(platform_name)) {
       LOG(ERROR) << "Unsupported platform: " << platform_name;
       return mlir::failure();
     }
@@ -143,72 +130,56 @@ bool IfrtVerifyDeviceTypeConsistencyPass::IsConsistentWithModuleType(
     case ModuleType::kUnknown:
       return true;
     case ModuleType::kXLA:
-      return platform_name == xla::TpuName() ||
-             platform_name == xla::CudaName() ||
-             platform_name == xla::RocmName() ||
-             platform_name == xla::CpuName();
-    default:
-      LOG(ERROR) << "Unexpected value for InferredDeviceType.";
-      return false;
+      return IsXlaPlatform(platform_name);
   }
+  LOG(FATAL) << "Unexpected ModuleType: " << static_cast<int>(module_type);
 }
 
 void IfrtVerifyDeviceTypeConsistencyPass::runOnOperation() {
   mlir::ModuleOp module_op = getOperation();
   mlir::SymbolTableCollection symbol_table;
-  mlir::WalkResult result =
-      module_op.walk([&](CallOp call_op) -> mlir::WalkResult {
-        llvm::ArrayRef<int> devices = call_op.getDevices();
-        DCHECK(!devices.empty()) << "has empty device list";
+  for (mlir::func::FuncOp func_op : GetIfrtFunctions(module_op)) {
+    for (CallOp call_op : func_op.getOps<CallOp>()) {
+      llvm::ArrayRef<int> devices = call_op.getDevices();
 
-        mlir::FailureOr<ModuleType> callee_module_type =
-            getChildAnalysis<ModuleTypeAnalysis>(
-                call_op.getCalleeOp(symbol_table))
-                .GetModuleType();
-        if (mlir::failed(callee_module_type)) {
-          return mlir::WalkResult::interrupt();
+      ModuleType callee_module_type = getChildAnalysis<ModuleTypeAnalysis>(
+                                          call_op.getCalleeOp(symbol_table))
+                                          .GetModuleType();
+
+      // Use the first device ID to find platform name.
+      mlir::FailureOr<llvm::StringRef> first_platform =
+          GetPlatformNameForDeviceId(call_op, devices.front(), platform_names_);
+      if (mlir::failed(first_platform)) {
+        signalPassFailure();
+        return;
+      }
+
+      if (!IsConsistentWithModuleType(callee_module_type, *first_platform)) {
+        call_op->emitOpError()
+            << "has platform: " << *first_platform
+            << ", which is incompatible with the module type inferred from "
+               "callee.";
+        signalPassFailure();
+        return;
+      }
+
+      for (int device_id : devices) {
+        mlir::FailureOr<llvm::StringRef> device_platform =
+            GetPlatformNameForDeviceId(call_op, device_id, platform_names_);
+        if (mlir::failed(device_platform)) {
+          signalPassFailure();
+          return;
         }
-
-        // Use the first device ID to find platform name.
-        int first_device_id = devices.front();
-        if (first_device_id >= platform_names_.size()) {
+        if (*device_platform != *first_platform) {
           call_op->emitOpError()
-              << "cannot find mapping for logical device id " << first_device_id
-              << ". Mapping size: " << platform_names_.size();
-          return mlir::WalkResult::interrupt();
+              << "requires a single platform type. Expected platform: "
+              << *first_platform << ". Actual platform of logical device "
+              << device_id << ": " << *device_platform;
+          signalPassFailure();
+          return;
         }
-
-        if (!IsConsistentWithModuleType(*callee_module_type,
-                                        platform_names_[first_device_id])) {
-          call_op->emitOpError()
-              << "has platform: " << platform_names_[first_device_id]
-              << ", which is incompatible with the module type inferred from "
-                 "callee.";
-          return mlir::WalkResult::interrupt();
-        }
-
-        for (int device_id : devices) {
-          if (device_id >= platform_names_.size()) {
-            call_op->emitOpError()
-                << "cannot find mapping for logical device id " << device_id
-                << ". Mapping size: " << platform_names_.size();
-            return mlir::WalkResult::interrupt();
-          }
-          if (platform_names_[device_id] != platform_names_[first_device_id]) {
-            call_op->emitOpError()
-                << "requires a single platform type. Expected platform: "
-                << platform_names_[first_device_id]
-                << ". Actual platform of logical device " << device_id << ": "
-                << platform_names_[device_id];
-            return mlir::WalkResult::interrupt();
-          }
-        }
-        return mlir::WalkResult::advance();
-      });
-
-  if (result.wasInterrupted()) {
-    signalPassFailure();
-    return;
+      }
+    }
   }
 }
 

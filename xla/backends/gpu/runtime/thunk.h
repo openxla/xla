@@ -35,6 +35,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_memory.h"
@@ -42,6 +43,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/command_buffer_requests.h"
 #include "xla/backends/gpu/runtime/execution_stream_id.h"
+#include "xla/backends/gpu/runtime/ffi_kernel_registry.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_id.h"
 #include "xla/backends/gpu/runtime/thunk_kind.pb.h"
@@ -51,7 +53,6 @@ limitations under the License.
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/resource_use.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/stream_executor/stream.h"
@@ -215,10 +216,12 @@ class Thunk {
   struct PrepareParams {
     PrepareParams(se::StreamExecutor* absl_nonnull executor,
                   const BufferAllocations* absl_nonnull buffer_allocations,
-                  CommandBufferRequests* absl_nonnull command_buffer_requests)
+                  CommandBufferRequests* absl_nonnull command_buffer_requests,
+                  FfiKernelRegistry* absl_nonnull ffi_kernel_registry)
         : executor(executor),
           buffer_allocations(buffer_allocations),
-          command_buffer_requests(command_buffer_requests) {}
+          command_buffer_requests(command_buffer_requests),
+          ffi_kernel_registry(ffi_kernel_registry) {}
 
     PrepareParams(const CollectiveParams* collective_params,
                   CollectiveCliqueRequests* collective_clique_requests,
@@ -227,7 +230,8 @@ class Thunk {
                   const BufferAllocations* absl_nonnull buffer_allocations,
                   ExecutionScopedState* execution_scoped_state,
                   const CustomOptions* custom_options,
-                  CommandBufferRequests* absl_nonnull command_buffer_requests)
+                  CommandBufferRequests* absl_nonnull command_buffer_requests,
+                  FfiKernelRegistry* absl_nonnull ffi_kernel_registry)
         : collective_params(collective_params),
           collective_clique_requests(collective_clique_requests),
           collective_memory_requests(collective_memory_requests),
@@ -235,7 +239,8 @@ class Thunk {
           buffer_allocations(buffer_allocations),
           execution_scoped_state(execution_scoped_state),
           custom_options(custom_options),
-          command_buffer_requests(command_buffer_requests) {}
+          command_buffer_requests(command_buffer_requests),
+          ffi_kernel_registry(ffi_kernel_registry) {}
 
     // Parameters for executing collective operations.
     const CollectiveParams* collective_params = nullptr;
@@ -256,6 +261,9 @@ class Thunk {
 
     // Command buffer execution requests configured during prepare.
     CommandBufferRequests* absl_nonnull command_buffer_requests;
+
+    // Executable-scoped registry of FFI device kernels.
+    FfiKernelRegistry* absl_nonnull ffi_kernel_registry;
   };
 
   //===--------------------------------------------------------------------===//
@@ -266,21 +274,25 @@ class Thunk {
   // launch any "work" on device and only initialize thunks for execution, i.e.
   // we pre-load kernels on device and instantiate all command buffers.
   struct InitializeParams {
-    explicit InitializeParams(
-        const CommandBufferRequests* absl_nonnull command_buffer_requests)
-        : command_buffer_requests(command_buffer_requests) {}
+    InitializeParams(
+        const CommandBufferRequests* absl_nonnull command_buffer_requests,
+        FfiKernelRegistry* absl_nonnull ffi_kernel_registry)
+        : command_buffer_requests(command_buffer_requests),
+          ffi_kernel_registry(ffi_kernel_registry) {}
 
     InitializeParams(
         se::StreamExecutor* executor, ExecutableSource src,
         const BufferAllocations* buffer_allocations, se::Stream* stream,
         se::Stream* command_buffer_trace_stream,
-        const CommandBufferRequests* absl_nonnull command_buffer_requests)
+        const CommandBufferRequests* absl_nonnull command_buffer_requests,
+        FfiKernelRegistry* absl_nonnull ffi_kernel_registry)
         : executor(executor),
           src(std::move(src)),
           buffer_allocations(buffer_allocations),
           stream(stream),
           command_buffer_trace_stream(command_buffer_trace_stream),
-          command_buffer_requests(command_buffer_requests) {}
+          command_buffer_requests(command_buffer_requests),
+          ffi_kernel_registry(ffi_kernel_registry) {}
 
     InitializeParams(
         se::StreamExecutor* executor, ExecutableSource src,
@@ -294,7 +306,8 @@ class Thunk {
         int local_device_count, ExecutionScopedState* execution_scoped_state,
         std::optional<absl::Span<const BufferAllocation::Index>>
             persistent_alloc_indices,
-        const CommandBufferRequests* absl_nonnull command_buffer_requests)
+        const CommandBufferRequests* absl_nonnull command_buffer_requests,
+        FfiKernelRegistry* absl_nonnull ffi_kernel_registry)
         : executor(executor),
           src(std::move(src)),
           buffer_allocations(buffer_allocations),
@@ -308,7 +321,8 @@ class Thunk {
           local_device_count(local_device_count),
           execution_scoped_state(execution_scoped_state),
           persistent_alloc_indices(persistent_alloc_indices),
-          command_buffer_requests(command_buffer_requests) {}
+          command_buffer_requests(command_buffer_requests),
+          ffi_kernel_registry(ffi_kernel_registry) {}
 
     se::StreamExecutor* executor = nullptr;
     ExecutableSource src;
@@ -361,6 +375,9 @@ class Thunk {
 
     // Command buffer execution requests collected during prepare.
     const CommandBufferRequests* absl_nonnull command_buffer_requests;
+
+    // Executable-scoped registry of FFI device kernels.
+    FfiKernelRegistry* absl_nonnull ffi_kernel_registry;
   };
 
   //===--------------------------------------------------------------------===//
@@ -551,10 +568,10 @@ class Thunk {
   // Return type for `Walk` callbacks. All callbacks must return `void` or all
   // must return `absl::Status`.
   template <typename Arg, typename... Fs>
-  using WalkResult = std::enable_if_t<
-      (std::is_void_v<std::invoke_result_t<Fs, Arg>> && ...) ||
-          (std::is_same_v<std::invoke_result_t<Fs, Arg>, absl::Status> && ...),
-      std::common_type_t<std::invoke_result_t<Fs, Arg>...>>;
+    requires((std::is_void_v<std::invoke_result_t<Fs, Arg>> && ...) ||
+             (std::is_same_v<std::invoke_result_t<Fs, Arg>, absl::Status> &&
+              ...))
+  using WalkResult = std::common_type_t<std::invoke_result_t<Fs, Arg>...>;
 
   // Recursively walks all the thunks nested inside *this one and calls the
   // user-provided callback on every thunk. Always starts traversal with *this,
@@ -651,15 +668,15 @@ class ThunkSequence : public std::vector<std::unique_ptr<Thunk>> {
 
   // Constructs a new thunk in place, appends it to this sequence and returns a
   // pointer to it.
-  template <typename T, typename... Args,
-            std::enable_if_t<std::is_base_of_v<Thunk, T>>* = nullptr>
+  template <typename T, typename... Args>
+    requires std::is_base_of_v<Thunk, T>
   Thunk* Emplace(Args&&... args) {
     return Append(std::make_unique<T>(std::forward<Args>(args)...));
   }
 
   // Creates a thunk sequence by constructing a single thunk of type `T`.
-  template <typename T, typename... Args,
-            std::enable_if_t<std::is_base_of_v<Thunk, T>>* = nullptr>
+  template <typename T, typename... Args>
+    requires std::is_base_of_v<Thunk, T>
   static ThunkSequence Of(Args&&... args) {
     return ThunkSequence::Of(std::make_unique<T>(std::forward<Args>(args)...));
   }

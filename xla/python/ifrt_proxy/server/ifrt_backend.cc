@@ -29,7 +29,6 @@
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
@@ -51,6 +50,7 @@
 #include "xla/python/ifrt/array_spec.h"
 #include "xla/python/ifrt/attribute_map.h"
 #include "xla/python/ifrt/basic_device_list.h"
+#include "xla/python/ifrt/cleanup.h"
 #include "xla/python/ifrt/compiler.h"
 #include "xla/python/ifrt/device.h"
 #include "xla/python/ifrt/device_list.h"
@@ -103,7 +103,7 @@ using IfrtArrayRef = xla::ifrt::ArrayRef;
 absl::StatusOr<IfrtArrayRef> MakeStringArrayFromHostBuffer(
     Client* client, HostBufferStore::MemRegion host_buffer, DType dtype,
     Shape shape, std::optional<absl::Span<const int64_t>> byte_strides,
-    ShardingRef sharding) {
+    ShardingRef sharding, LayoutRef layout) {
   ABSL_ASSIGN_OR_RETURN(std::vector<absl::Cord> string_host_buffer,
                         DeserializeStringHostBufferFromString(*host_buffer));
   const int64_t num_elements = shape.num_elements();
@@ -116,11 +116,12 @@ absl::StatusOr<IfrtArrayRef> MakeStringArrayFromHostBuffer(
 
   return client->MakeArrayFromHostBuffer(
       data, dtype, std::move(shape), byte_strides, std::move(sharding),
-      /*layout=*/nullptr,
+      std::move(layout),
       xla::ifrt::Client::HostBufferSemantics::kImmutableUntilTransferCompletes,
-      /*on_done_with_host_buffer=*/
-      [host_buffer = std::move(host_buffer),
-       string_host_buffer = std::move(string_host_buffer)]() {});
+      /*host_buffer_hold=*/
+      MakeSharedCleanup(
+          [host_buffer = std::move(host_buffer),
+           string_host_buffer = std::move(string_host_buffer)]() {}));
 }
 
 // Parses a `MakeArraysFromHostBufferShardsRequest::ShardIndices` proto to
@@ -161,8 +162,8 @@ ParseMakeArraysFromHostBufferShardsSpecHostBufferProto(
       host_buffer_store->Lookup(host_buffer_proto.host_buffer_handle(),
                                 /*timeout=*/absl::InfiniteDuration()));
   const void* data;
-  std::function<void()> on_done_with_host_buffer;
-  if (dtype.kind() == DType::kString) {
+  std::shared_ptr<const void> host_buffer_hold;
+  if (dtype.kind() == DType::kString || dtype.kind() == DType::kBytes) {
     ABSL_ASSIGN_OR_RETURN(std::vector<absl::Cord> string_host_buffer,
                           DeserializeStringHostBufferFromString(*host_buffer));
     const int64_t num_elements = shape.num_elements();
@@ -172,29 +173,23 @@ ParseMakeArraysFromHostBufferShardsSpecHostBufferProto(
           " elements but shape requires ", num_elements, " elements"));
     }
     data = string_host_buffer.data();
-    on_done_with_host_buffer = [host_buffer = std::move(host_buffer),
-                                string_host_buffer =
-                                    std::move(string_host_buffer)]() mutable {
-      string_host_buffer.clear();
-      host_buffer.reset();
-    };
+    host_buffer_hold = MakeSharedCleanup(
+        [host_buffer = std::move(host_buffer),
+         string_host_buffer = std::move(string_host_buffer)]() {});
   } else if (dtype.kind() == DType::kToken) {
     data = nullptr;
-    on_done_with_host_buffer = []() {};
+    host_buffer_hold = nullptr;
   } else {
     ABSL_ASSIGN_OR_RETURN(const auto mem_region,
                           ArrayMemRegion::FromMinimalMemRegion(
                               *host_buffer, dtype, shape, byte_strides));
     data = mem_region.zeroth_element();
-    on_done_with_host_buffer = [host_buffer =
-                                    std::move(host_buffer)]() mutable {
-      host_buffer.reset();
-    };
+    host_buffer_hold = std::move(host_buffer);
   }
 
   return xla::ifrt::Client::HostBuffer{data, dtype, std::move(shape),
                                        std::move(byte_strides),
-                                       std::move(on_done_with_host_buffer)};
+                                       std::move(host_buffer_hold)};
 }
 
 // Returns a string_view that is guaranteed to be valid and constant until this
@@ -357,7 +352,7 @@ class IfrtBackend::InOrderRequestsProcessor {
       : parent_(parent),
         thread_(tsl::Env::Default()->StartThread(
             tsl::ThreadOptions(), "ifrt_backend_reqs_processor",
-            absl::bind_front(&InOrderRequestsProcessor::Loop, this))) {}
+            std::bind_front(&InOrderRequestsProcessor::Loop, this))) {}
 
   void Shutdown(std::string reason) {
     {
@@ -928,23 +923,22 @@ IfrtBackend::HandleMakeArrayFromHostBufferRequest(
   std::move(cleanup).Invoke();
 
   IfrtArrayRef array;
-  if (dtype.kind() == DType::kString) {
-    ABSL_ASSIGN_OR_RETURN(
-        array, MakeStringArrayFromHostBuffer(
-                   client_.get(), std::move(host_buffer), dtype, shape,
-                   std::move(byte_strides), std::move(sharding)));
+  if (dtype.kind() == DType::kString || dtype.kind() == DType::kBytes) {
+    ABSL_ASSIGN_OR_RETURN(array, MakeStringArrayFromHostBuffer(
+                                     client_.get(), std::move(host_buffer),
+                                     dtype, shape, std::move(byte_strides),
+                                     std::move(sharding), std::move(layout)));
   } else {
     ABSL_ASSIGN_OR_RETURN(const auto mem_region,
                           ArrayMemRegion::FromMinimalMemRegion(
                               *host_buffer, dtype, shape, byte_strides));
-    ABSL_ASSIGN_OR_RETURN(
-        array,
-        client_->MakeArrayFromHostBuffer(
-            mem_region.zeroth_element(), dtype, std::move(shape),
-            std::move(byte_strides), std::move(sharding), std::move(layout),
-            xla::ifrt::Client::HostBufferSemantics::
-                kImmutableUntilTransferCompletes,
-            [hold = std::move(host_buffer)]() mutable { hold.reset(); }));
+    ABSL_ASSIGN_OR_RETURN(array, client_->MakeArrayFromHostBuffer(
+                                     mem_region.zeroth_element(), dtype,
+                                     std::move(shape), std::move(byte_strides),
+                                     std::move(sharding), std::move(layout),
+                                     xla::ifrt::Client::HostBufferSemantics::
+                                         kImmutableUntilTransferCompletes,
+                                     std::move(host_buffer)));
   }
 
   std::unique_ptr<IfrtResponse> response =
@@ -1252,7 +1246,8 @@ IfrtBackend::HandleCopyToHostBufferRequest(
     return tsl::Future<Response>(array.status());
   }
 
-  if ((*array)->dtype().kind() == DType::kString) {
+  if ((*array)->dtype().kind() == DType::kString ||
+      (*array)->dtype().kind() == DType::kBytes) {
     return HandleCopyToStringHostBufferRequest(std::move(request));
   }
 

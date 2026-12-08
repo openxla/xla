@@ -74,27 +74,35 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
 #include "xla/backends/gpu/codegen/nested_kernel_utils.h"
+#include "xla/backends/gpu/codegen/triton/fusion.h"
+#include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
+#include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
+#include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
+#include "xla/codegen/emitters/computation_fingerprint.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_api_builder.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/future.h"
+#include "xla/hlo/analysis/indexing_map.h"
+#include "xla/hlo/analysis/interval.h"
+#include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/gpu_constants.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/ir_emitter_context.h"
-#include "xla/service/gpu/kernel_reuse_cache.h"
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/llvm_ir/llvm_util.h"
+#include "xla/shape_tree.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -127,35 +135,28 @@ std::vector<const NestedKernelSpec*> CollectLeafSpecs(
 }
 
 void EmitNode(mlir::ImplicitLocOpBuilder& b, const NestedKernelSpec& spec,
-              mlir::Value rel_bid, mlir::Value tid, int64_t active_blocks,
-              int64_t active_threads, absl::Span<const mlir::Value> arg_ptrs,
+              mlir::Value rel_bid, mlir::Value tid,
+              absl::Span<const mlir::Value> arg_ptrs,
               const LeafDecls& leaf_decls);
 
-void EmitLeaf(mlir::ImplicitLocOpBuilder& b, const NestedKernelSpec& spec,
-              mlir::Value rel_bid, mlir::Value tid, int64_t active_blocks,
-              int64_t active_threads, absl::Span<const mlir::Value> arg_ptrs,
-              const LeafDecls& leaf_decls) {
-  int64_t leaf_blocks = spec.launch_dims.num_blocks();
-  if (leaf_blocks < active_blocks) {
-    mlir::Value block_bound =
-        mlir::arith::ConstantIntOp::create(b, leaf_blocks, 32);
-    mlir::Value block_active = mlir::arith::CmpIOp::create(
-        b, mlir::arith::CmpIPredicate::ult, rel_bid, block_bound);
-    auto block_if =
-        mlir::scf::IfOp::create(b, block_active, /*withElseRegion=*/false);
-    b.setInsertionPointToStart(&block_if.getThenRegion().front());
-  }
+// Emits `if (value < bound)` and moves the insertion point of `b` into its
+// `then` region. `value` is an `index` with a known range, so
+// `SimplifyArithPass` removes the guard if it always holds.
+void EmitUpperBoundGuard(mlir::ImplicitLocOpBuilder& b, mlir::Value value,
+                         int64_t bound) {
+  mlir::Value bound_val = mlir::arith::ConstantIndexOp::create(b, bound);
+  mlir::Value in_bounds = mlir::arith::CmpIOp::create(
+      b, mlir::arith::CmpIPredicate::ult, value, bound_val);
+  auto if_op = mlir::scf::IfOp::create(b, in_bounds, /*withElseRegion=*/false);
+  b.setInsertionPointToStart(&if_op.getThenRegion().front());
+}
 
-  int64_t leaf_threads = spec.launch_dims.num_threads_per_block();
-  if (leaf_threads < active_threads) {
-    mlir::Value tid_bound =
-        mlir::arith::ConstantIntOp::create(b, leaf_threads, 32);
-    mlir::Value tid_active = mlir::arith::CmpIOp::create(
-        b, mlir::arith::CmpIPredicate::ult, tid, tid_bound);
-    auto tid_if =
-        mlir::scf::IfOp::create(b, tid_active, /*withElseRegion=*/false);
-    b.setInsertionPointToStart(&tid_if.getThenRegion().front());
-  }
+void EmitLeaf(mlir::ImplicitLocOpBuilder& b, const NestedKernelSpec& spec,
+              mlir::Value rel_bid, mlir::Value tid,
+              absl::Span<const mlir::Value> arg_ptrs,
+              const LeafDecls& leaf_decls) {
+  EmitUpperBoundGuard(b, rel_bid, spec.launch_dims.num_blocks());
+  EmitUpperBoundGuard(b, tid, spec.launch_dims.num_threads_per_block());
 
   llvm::SmallVector<mlir::Value> call_args;
   call_args.reserve(spec.input_arg_indices.size() +
@@ -166,28 +167,29 @@ void EmitLeaf(mlir::ImplicitLocOpBuilder& b, const NestedKernelSpec& spec,
   for (int64_t arg_idx : spec.output_arg_indices) {
     call_args.push_back(arg_ptrs[arg_idx]);
   }
-  call_args.push_back(rel_bid);
+  call_args.push_back(
+      mlir::arith::IndexCastUIOp::create(b, b.getI32Type(), rel_bid));
   mlir::LLVM::CallOp::create(b, leaf_decls.at(spec.fusion), call_args);
 }
 
 void EmitHorizontal(mlir::ImplicitLocOpBuilder& b, const NestedKernelSpec& spec,
                     mlir::Value rel_bid, mlir::Value tid,
-                    int64_t active_threads,
                     absl::Span<const mlir::Value> arg_ptrs,
                     const LeafDecls& leaf_decls) {
-  int64_t cluster_x = spec.cluster_dim.has_value()
-                          ? static_cast<int64_t>(spec.cluster_dim->x)
-                          : 1;
+  int64_t cluster_x =
+      spec.launch_dims.cluster_dims().has_value()
+          ? static_cast<int64_t>(spec.launch_dims.cluster_dims()->x)
+          : 1;
   int64_t block_offset = 0;
   for (size_t idx = 0; idx < spec.children.size(); ++idx) {
     const NestedKernelSpec& child = spec.children[idx];
     int64_t child_blocks = child.launch_dims.num_blocks();
-    int64_t allocated_blocks = child.cluster_dim.has_value()
+    int64_t allocated_blocks = child.launch_dims.cluster_dims().has_value()
                                    ? RoundUpTo<int64_t>(child_blocks, cluster_x)
                                    : child_blocks;
     int64_t upper_bound = block_offset + allocated_blocks;
     mlir::Value bound_val =
-        mlir::arith::ConstantIntOp::create(b, upper_bound, 32);
+        mlir::arith::ConstantIndexOp::create(b, upper_bound);
     mlir::Value in_range = mlir::arith::CmpIOp::create(
         b, mlir::arith::CmpIPredicate::ult, rel_bid, bound_val);
 
@@ -196,16 +198,24 @@ void EmitHorizontal(mlir::ImplicitLocOpBuilder& b, const NestedKernelSpec& spec,
         mlir::scf::IfOp::create(b, in_range, /*withElseRegion=*/has_else);
     b.setInsertionPointToStart(&if_op.getThenRegion().front());
 
-    mlir::Value child_rel_bid = rel_bid;
-    if (block_offset != 0) {
-      mlir::Value offset_val =
-          mlir::arith::ConstantIntOp::create(b, block_offset, 32);
-      child_rel_bid = mlir::arith::SubIOp::create(b, rel_bid, offset_val);
-    }
+    // On this path `rel_bid` is in `[block_offset, upper_bound)`.
+    // `SimplifyArithPass` does not derive ranges from the enclosing `scf.if`,
+    // so state the range of the child's block id explicitly. `xla.range` also
+    // keeps the op from being folded to `rel_bid` if `block_offset` is 0.
+    mlir::MLIRContext* ctx = b.getContext();
+    IndexingMap child_bid_map(
+        SymbolicMap::Get(ctx, /*num_dimensions=*/1, /*num_symbols=*/0,
+                         {CreateDimExpr(0, ctx) - block_offset}),
+        {IndexingMap::Variable{block_offset, upper_bound - 1}},
+        /*range_vars=*/{}, /*rt_vars=*/{});
+    mlir::Value child_rel_bid =
+        ApplyIndexingOp::create(b, /*dims=*/{rel_bid}, /*symbols=*/{},
+                                child_bid_map,
+                                Interval{0, allocated_blocks - 1})
+            .getResult(0);
     block_offset = upper_bound;
 
-    EmitNode(b, child, child_rel_bid, tid, allocated_blocks, active_threads,
-             arg_ptrs, leaf_decls);
+    EmitNode(b, child, child_rel_bid, tid, arg_ptrs, leaf_decls);
 
     if (has_else) {
       b.setInsertionPointToStart(&if_op.getElseRegion().front());
@@ -214,53 +224,57 @@ void EmitHorizontal(mlir::ImplicitLocOpBuilder& b, const NestedKernelSpec& spec,
 }
 
 void EmitPhased(mlir::ImplicitLocOpBuilder& b, const NestedKernelSpec& spec,
-                mlir::Value rel_bid, mlir::Value tid, int64_t active_blocks,
-                int64_t active_threads, absl::Span<const mlir::Value> arg_ptrs,
+                mlir::Value rel_bid, mlir::Value tid,
+                absl::Span<const mlir::Value> arg_ptrs,
                 const LeafDecls& leaf_decls) {
   mlir::OpBuilder::InsertPoint caller_ip = b.saveInsertionPoint();
   auto is_single_block = [](const NestedKernelSpec& child) {
     return child.launch_dims.num_blocks() == 1 &&
-           !child.cluster_dim.has_value();
+           !child.launch_dims.cluster_dims().has_value();
   };
   // Contiguous single-block phases execute exclusively on relative block 0
   // (`rel_bid < 1`) and share a single block-range guard so block barriers
   // synchronize them without flushing L1 via a cluster barrier.
-  mlir::Value c0 = mlir::arith::ConstantIntOp::create(b, 0, 32);
+  mlir::Value c0 = mlir::arith::ConstantIndexOp::create(b, 0);
   std::optional<mlir::scf::IfOp> single_block_if;
   for (size_t idx = 0; idx < spec.children.size(); ++idx) {
     const NestedKernelSpec& child = spec.children[idx];
     const bool child_single_block = is_single_block(child);
     if (child_single_block) {
-      if (active_blocks > 1) {
-        // While block 0 executes single-block phases, all other blocks in the
-        // cluster skip ahead avoiding any synchronization between phases.
-        if (!single_block_if.has_value()) {
-          b.restoreInsertionPoint(caller_ip);
-          mlir::Value c1 = mlir::arith::ConstantIntOp::create(b, 1, 32);
-          mlir::Value in_block0 = mlir::arith::CmpIOp::create(
-              b, mlir::arith::CmpIPredicate::ult, rel_bid, c1);
-          single_block_if =
-              mlir::scf::IfOp::create(b, in_block0, /*withElseRegion=*/false);
-        }
-        b.setInsertionPoint(single_block_if->thenYield());
-      } else {
+      // While block 0 executes single-block phases, all other blocks in the
+      // cluster skip ahead avoiding any synchronization between phases.
+      // `SimplifyArithPass` removes this guard when `rel_bid` is statically 0.
+      if (!single_block_if.has_value()) {
         b.restoreInsertionPoint(caller_ip);
+        mlir::Value c1 = mlir::arith::ConstantIndexOp::create(b, 1);
+        mlir::Value in_block0 = mlir::arith::CmpIOp::create(
+            b, mlir::arith::CmpIPredicate::ult, rel_bid, c1);
+        single_block_if =
+            mlir::scf::IfOp::create(b, in_block0, /*withElseRegion=*/false);
       }
-      EmitNode(b, child, c0, tid, /*active_blocks=*/1, active_threads, arg_ptrs,
-               leaf_decls);
+      b.setInsertionPoint(single_block_if->thenYield());
+      EmitNode(b, child, c0, tid, arg_ptrs, leaf_decls);
     } else {
       single_block_if.reset();
       b.restoreInsertionPoint(caller_ip);
-      EmitNode(b, child, rel_bid, tid, active_blocks, active_threads, arg_ptrs,
-               leaf_decls);
+      EmitNode(b, child, rel_bid, tid, arg_ptrs, leaf_decls);
     }
-
     if (idx + 1 < spec.children.size()) {
       if (child_single_block && is_single_block(spec.children[idx + 1])) {
         // Both phases run exclusively on relative block 0. Emit a block barrier
         // outside any child `tid` guard so every active thread of block 0
         // participates.
-        mlir::gpu::BarrierOp::create(b);
+        // Sub-kernels may use a block barrier inside them (e.g. row reductions
+        // or transposes) and only require a subset of threads. These threads
+        // will reach the barrier inside the sub-kernel first, while the threads
+        // outside the `tid` guard will reach the inter-phase barrier emitted
+        // here. To avoid collisions, emit a named barrier with barrier ID 1.
+        // This is safe as long as sub-kernels use default barrier ID 0 only.
+        // TODO(tjoerg): Revisit when adding support for Triton-generated
+        // sub-kernels.
+        mlir::Value barrier_id = mlir::arith::ConstantIntOp::create(b, 1, 32);
+        mlir::NVVM::BarrierOp::create(b, /*barrierId=*/barrier_id,
+                                      /*numberOfThreads=*/mlir::Value{});
       } else {
         // Emit a cluster barrier at `caller_ip` level outside all child block
         // and thread `if` guards so every thread of every block in the cluster
@@ -276,41 +290,168 @@ void EmitPhased(mlir::ImplicitLocOpBuilder& b, const NestedKernelSpec& spec,
 }
 
 void EmitNode(mlir::ImplicitLocOpBuilder& b, const NestedKernelSpec& spec,
-              mlir::Value rel_bid, mlir::Value tid, int64_t active_blocks,
-              int64_t active_threads, absl::Span<const mlir::Value> arg_ptrs,
+              mlir::Value rel_bid, mlir::Value tid,
+              absl::Span<const mlir::Value> arg_ptrs,
               const LeafDecls& leaf_decls) {
   mlir::OpBuilder::InsertionGuard guard(b);
 
   switch (spec.kind) {
     case NestedKernelSpec::Kind::kLeaf:
-      EmitLeaf(b, spec, rel_bid, tid, active_blocks, active_threads, arg_ptrs,
-               leaf_decls);
+      EmitLeaf(b, spec, rel_bid, tid, arg_ptrs, leaf_decls);
       break;
     case NestedKernelSpec::Kind::kHorizontal:
-      EmitHorizontal(b, spec, rel_bid, tid, active_threads, arg_ptrs,
-                     leaf_decls);
+      EmitHorizontal(b, spec, rel_bid, tid, arg_ptrs, leaf_decls);
       break;
     case NestedKernelSpec::Kind::kPhased:
-      EmitPhased(b, spec, rel_bid, tid, active_blocks, active_threads, arg_ptrs,
-                 leaf_decls);
+      EmitPhased(b, spec, rel_bid, tid, arg_ptrs, leaf_decls);
       break;
   }
 }
 
-NestedKernelSpec BuildNestedKernelSpec(const HloFusionAnalysis& analysis,
-                                       std::vector<int64_t> input_arg_indices,
-                                       std::vector<int64_t> output_arg_indices,
-                                       bool unroll_small_fusions) {
+void FinalizePhasedSpec(NestedKernelSpec& spec) {
+  uint64_t max_blocks = 0;
+  uint64_t max_threads = 0;
+  bool child_uses_cluster = false;
+  for (const NestedKernelSpec& child : spec.children) {
+    CHECK_LE(child.launch_dims.num_blocks(),
+             ThreadBlockSpecializedFusion::kMaxBlocksPerCluster);
+    max_blocks = std::max(max_blocks, child.launch_dims.num_blocks());
+    max_threads =
+        std::max(max_threads, child.launch_dims.num_threads_per_block());
+    child_uses_cluster |= child.launch_dims.cluster_dims().has_value();
+  }
+  // Cluster barriers only synchronize blocks within one cluster, so allocate
+  // a portable cluster of power-of-2 size in {2, 4, 8} when multiple blocks
+  // are needed, or a single block without a cluster when `max_blocks <= 1`.
+  uint64_t cluster_blocks = absl::bit_ceil(std::min<uint64_t>(
+      max_blocks, ThreadBlockSpecializedFusion::kMaxBlocksPerCluster));
+  std::optional<se::ClusterDim> cluster_dims;
+  if (cluster_blocks > 1 || child_uses_cluster) {
+    cluster_dims = se::ClusterDim(cluster_blocks, 1, 1);
+  }
+  spec.launch_dims =
+      LaunchDimensions(se::BlockDim(cluster_blocks, 1, 1),
+                       se::ThreadDim(max_threads, 1, 1), cluster_dims);
+}
+
+void FinalizeHorizontalSpec(NestedKernelSpec& spec) {
+  // Place clustered children first so each starts on a cluster boundary and
+  // occupies a multiple of `cluster_x` CTAs, while non-clustered children pack
+  // contiguously afterward without per-child padding.
+  absl::c_stable_partition(spec.children, [](const NestedKernelSpec& child) {
+    return child.launch_dims.cluster_dims().has_value();
+  });
+
+  uint64_t max_threads = 0;
+  std::optional<uint64_t> cluster_x;
+  for (const NestedKernelSpec& child : spec.children) {
+    max_threads =
+        std::max(max_threads, child.launch_dims.num_threads_per_block());
+    if (child.launch_dims.cluster_dims().has_value()) {
+      cluster_x =
+          std::max(cluster_x.value_or(1), child.launch_dims.cluster_dims()->x);
+    }
+  }
+
+  uint64_t total_blocks = 0;
+  for (const NestedKernelSpec& child : spec.children) {
+    if (child.launch_dims.cluster_dims().has_value()) {
+      total_blocks +=
+          RoundUpTo<uint64_t>(child.launch_dims.num_blocks(), *cluster_x);
+    } else {
+      total_blocks += child.launch_dims.num_blocks();
+    }
+  }
+  total_blocks = RoundUpTo<uint64_t>(total_blocks, cluster_x.value_or(1));
+  std::optional<se::ClusterDim> cluster_dims;
+  if (cluster_x.has_value()) {
+    cluster_dims = se::ClusterDim(*cluster_x, 1, 1);
+  }
+  spec.launch_dims =
+      LaunchDimensions(se::BlockDim(total_blocks, 1, 1),
+                       se::ThreadDim(max_threads, 1, 1), cluster_dims);
+}
+
+void FinalizeCompositeSpec(NestedKernelSpec& spec) {
+  switch (spec.kind) {
+    case NestedKernelSpec::Kind::kPhased:
+      FinalizePhasedSpec(spec);
+      return;
+    case NestedKernelSpec::Kind::kHorizontal:
+      FinalizeHorizontalSpec(spec);
+      return;
+    case NestedKernelSpec::Kind::kLeaf:
+      LOG(FATAL) << "Unexpected leaf spec in FinalizeCompositeSpec.";
+  }
+}
+
+// Re-sizes leaf `LoopFusion` sub-kernels to use up to `outer_max_threads`
+// threads per block and recomputes enclosing launch dimensions when any child's
+// dimensions change.
+bool RefineLoopSpecsForMaxThreads(NestedKernelSpec& spec,
+                                  uint64_t outer_max_threads,
+                                  const se::DeviceDescription& device_info) {
+  bool changed = false;
+  switch (spec.kind) {
+    case NestedKernelSpec::Kind::kLeaf: {
+      if (spec.fusion == nullptr ||
+          spec.launch_dims.num_threads_per_block() >= outer_max_threads) {
+        return false;
+      }
+      HloFusionAnalysis nested_analysis =
+          HloFusionAnalysis::Create(*spec.fusion, device_info);
+      if (nested_analysis.emitter_fusion_kind() !=
+          HloFusionAnalysis::EmitterFusionKind::kLoop) {
+        return false;
+      }
+      int64_t max_threads = static_cast<int64_t>(outer_max_threads);
+      LoopFusion emitter(nested_analysis, max_threads);
+      LaunchDimensions new_dims = emitter.launch_dimensions();
+      if (new_dims != spec.launch_dims) {
+        spec.max_threads_per_block = max_threads;
+        spec.launch_dims = new_dims;
+        changed = true;
+      }
+      break;
+    }
+    case NestedKernelSpec::Kind::kPhased:
+    case NestedKernelSpec::Kind::kHorizontal: {
+      for (NestedKernelSpec& child : spec.children) {
+        changed |=
+            RefineLoopSpecsForMaxThreads(child, outer_max_threads, device_info);
+      }
+      if (changed) {
+        FinalizeCompositeSpec(spec);
+      }
+      break;
+    }
+  }
+  return changed;
+}
+
+NestedKernelSpec BuildNestedKernelSpecImpl(
+    const HloFusionAnalysis& analysis, std::vector<int64_t> input_arg_indices,
+    std::vector<int64_t> output_arg_indices) {
   NestedKernelSpec spec;
   spec.input_arg_indices = std::move(input_arg_indices);
   spec.output_arg_indices = std::move(output_arg_indices);
 
+  if (analysis.emitter_fusion_kind() ==
+      HloFusionAnalysis::EmitterFusionKind::kTriton) {
+    std::optional<TritonFusion::LaunchConfig> launch_config =
+        TritonFusion::GetLaunchConfig(&analysis);
+    CHECK(launch_config.has_value())
+        << "Failed to get launch config for nested Triton fusion: "
+        << analysis.fusion().ToString();
+    spec.launch_dims = launch_config->launch_dimensions;
+    spec.kind = NestedKernelSpec::Kind::kLeaf;
+    return spec;
+  }
+
   if (std::unique_ptr<MlirKernelEmitter> emitter =
-          ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(
-              analysis, /*unroll_small_fusions=*/unroll_small_fusions)) {
+          ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(analysis)) {
     spec.kind = NestedKernelSpec::Kind::kLeaf;
     spec.launch_dims = emitter->launch_dimensions();
-    spec.unroll_small_fusions = unroll_small_fusions;
     return spec;
   }
 
@@ -324,32 +465,27 @@ NestedKernelSpec BuildNestedKernelSpec(const HloFusionAnalysis& analysis,
   }
 
   std::vector<const HloFusionInstruction*> child_fusions;
-  absl::flat_hash_map<const HloInstruction*, std::vector<int64_t>>
+  absl::flat_hash_map<const HloInstruction*, ShapeTree<int64_t>>
       fusion_to_child_output_arg_indices;
 
   for (int64_t root_idx = 0; root_idx < analysis.fusion_root_count();
        ++root_idx) {
-    const HloInstruction* inst = &analysis.fusion_root(root_idx).instruction();
-    CHECK(!inst->shape().IsTuple())
+    const HloInstruction* root_inst =
+        &analysis.fusion_root(root_idx).instruction();
+    CHECK(!root_inst->shape().IsTuple())
         << "Nested fusion tuple output must be unpacked via get-tuple-element: "
-        << inst->ToString();
-    int64_t tuple_idx = 0;
-    if (inst->opcode() == HloOpcode::kGetTupleElement) {
-      tuple_idx = inst->tuple_index();
-      inst = inst->operand(0);
-    }
+        << root_inst->ToString();
+    auto [inst, shape_index] = root_inst->LatestNonGteAncestorAndIndex();
     const auto* child_fusion = Cast<HloFusionInstruction>(inst);
-    auto [it, inserted] =
-        fusion_to_child_output_arg_indices.try_emplace(child_fusion);
+    auto [it, inserted] = fusion_to_child_output_arg_indices.try_emplace(
+        child_fusion, &child_fusion->shape(), -1);
     if (inserted) {
       child_fusions.push_back(child_fusion);
-      it->second.assign(ShapeUtil::GetLeafCount(child_fusion->shape()), -1);
     }
-    CHECK_LT(tuple_idx, it->second.size());
-    CHECK_EQ(it->second[tuple_idx], -1)
-        << "Duplicate root referencing output " << tuple_idx << " of "
-        << child_fusion->ToString();
-    it->second[tuple_idx] = spec.output_arg_indices[root_idx];
+    int64_t& arg_idx = *it->second.mutable_element(shape_index);
+    CHECK_EQ(arg_idx, -1) << "Duplicate root referencing output " << shape_index
+                          << " of " << child_fusion->ToString();
+    arg_idx = spec.output_arg_indices[root_idx];
   }
 
   if (spec.kind == NestedKernelSpec::Kind::kPhased) {
@@ -377,99 +513,60 @@ NestedKernelSpec BuildNestedKernelSpec(const HloFusionAnalysis& analysis,
       }
 
       CHECK(spec.kind == NestedKernelSpec::Kind::kPhased);
-      const HloInstruction* prod_inst = operand;
-      int64_t prod_tuple_idx = 0;
-      if (prod_inst->opcode() == HloOpcode::kGetTupleElement) {
-        prod_tuple_idx = prod_inst->tuple_index();
-        prod_inst = prod_inst->operand(0);
-      }
-      auto prod_it = absl::c_find_if(
-          spec.children,
-          [&](const NestedKernelSpec& c) { return c.fusion == prod_inst; });
-      CHECK(prod_it != spec.children.end());
-      CHECK_LT(prod_tuple_idx, prod_it->output_arg_indices.size());
-      child_input_arg_indices.push_back(
-          prod_it->output_arg_indices[prod_tuple_idx]);
+      auto [prod_inst, prod_shape_index] =
+          operand->LatestNonGteAncestorAndIndex();
+      CHECK(absl::c_any_of(spec.children, [&](const NestedKernelSpec& c) {
+        return c.fusion == prod_inst;
+      }));
+      int64_t prod_arg_idx =
+          fusion_to_child_output_arg_indices.at(prod_inst).element(
+              prod_shape_index);
+      CHECK_GE(prod_arg_idx, 0)
+          << "Expected leaf output of " << prod_inst->ToString() << " at "
+          << prod_shape_index;
+      child_input_arg_indices.push_back(prod_arg_idx);
     }
 
-    std::vector<int64_t>& child_output_arg_indices =
-        fusion_to_child_output_arg_indices[child_fusion];
-    for (int64_t out_arg_idx : child_output_arg_indices) {
+    const ShapeTree<int64_t>& output_tree =
+        fusion_to_child_output_arg_indices.at(child_fusion);
+    std::vector<int64_t> child_output_arg_indices;
+    child_output_arg_indices.reserve(output_tree.leaf_count());
+    for (const auto& [shape_index, out_arg_idx] : output_tree.leaves()) {
       CHECK_GE(out_arg_idx, 0)
-          << "Multi-output nested fusion has unreferenced output in "
-          << child_fusion->ToString();
+          << "Multi-output nested fusion has unreferenced output "
+          << shape_index << " in " << child_fusion->ToString();
+      child_output_arg_indices.push_back(out_arg_idx);
     }
     HloFusionAnalysis child_analysis =
         HloFusionAnalysis::Create(*child_fusion, analysis.device_info());
-    // TODO(b/480040242): Consider unrolling small, grid-bound fusions inside
-    // kHorizontal fusions as well.
-    bool child_unroll_small_fusions =
-        unroll_small_fusions ||
-        (spec.kind == NestedKernelSpec::Kind::kPhased &&
-         analysis.device_info().cuda_compute_capability().IsAtLeastHopper());
-    NestedKernelSpec child = BuildNestedKernelSpec(
+    NestedKernelSpec child = BuildNestedKernelSpecImpl(
         child_analysis, std::move(child_input_arg_indices),
-        std::move(child_output_arg_indices),
-        /*unroll_small_fusions=*/child_unroll_small_fusions);
+        std::move(child_output_arg_indices));
     child.fusion = child_fusion;
     spec.children.push_back(std::move(child));
   }
 
-  if (spec.kind == NestedKernelSpec::Kind::kPhased) {
-    uint64_t max_blocks = 0;
-    uint64_t max_threads = 0;
-    bool child_uses_cluster = false;
-    for (const NestedKernelSpec& child : spec.children) {
-      CHECK_LE(child.launch_dims.num_blocks(),
-               ThreadBlockSpecializedFusion::kMaxBlocksPerCluster);
-      max_blocks = std::max(max_blocks, child.launch_dims.num_blocks());
-      max_threads =
-          std::max(max_threads, child.launch_dims.num_threads_per_block());
-      child_uses_cluster |= child.cluster_dim.has_value();
-    }
-    // Cluster barriers only synchronize blocks within one cluster, so allocate
-    // a portable cluster of power-of-2 size in {2, 4, 8} when multiple blocks
-    // are needed, or a single block without a cluster when `max_blocks <= 1`.
-    uint64_t cluster_blocks = absl::bit_ceil(std::min<uint64_t>(
-        max_blocks, ThreadBlockSpecializedFusion::kMaxBlocksPerCluster));
-    spec.launch_dims = LaunchDimensions(cluster_blocks, max_threads);
-    if (cluster_blocks > 1 || child_uses_cluster) {
-      spec.cluster_dim = se::ClusterDim(cluster_blocks, 1, 1);
-    }
-    return spec;
-  }
+  FinalizeCompositeSpec(spec);
+  return spec;
+}
 
-  // Place clustered children first so each starts on a cluster boundary and
-  // occupies a multiple of `cluster_x` CTAs, while non-clustered children pack
-  // contiguously afterward without per-child padding.
-  absl::c_stable_partition(spec.children, [](const NestedKernelSpec& child) {
-    return child.cluster_dim.has_value();
-  });
+NestedKernelSpec BuildNestedKernelSpec(const HloFusionAnalysis& analysis) {
+  int64_t num_inputs = analysis.fusion().GetParameters().size();
+  int64_t num_outputs = analysis.fusion_root_count();
+  std::vector<int64_t> input_arg_indices(num_inputs);
+  absl::c_iota(input_arg_indices, 0);
+  std::vector<int64_t> output_arg_indices(num_outputs);
+  absl::c_iota(output_arg_indices, num_inputs);
 
-  uint64_t max_threads = 0;
-  std::optional<uint64_t> cluster_x;
-  for (const NestedKernelSpec& child : spec.children) {
-    max_threads =
-        std::max(max_threads, child.launch_dims.num_threads_per_block());
-    if (child.cluster_dim.has_value()) {
-      cluster_x = std::max(cluster_x.value_or(1), child.cluster_dim->x);
-    }
-  }
-
-  uint64_t total_blocks = 0;
-  for (const NestedKernelSpec& child : spec.children) {
-    if (child.cluster_dim.has_value()) {
-      total_blocks +=
-          RoundUpTo<uint64_t>(child.launch_dims.num_blocks(), *cluster_x);
-    } else {
-      total_blocks += child.launch_dims.num_blocks();
-    }
-  }
-  total_blocks = RoundUpTo<uint64_t>(total_blocks, cluster_x.value_or(1));
-  spec.launch_dims = LaunchDimensions(total_blocks, max_threads);
-  if (cluster_x.has_value()) {
-    spec.cluster_dim = se::ClusterDim(*cluster_x, 1, 1);
-  }
+  NestedKernelSpec spec = BuildNestedKernelSpecImpl(
+      analysis, std::move(input_arg_indices), std::move(output_arg_indices));
+  // Run a second pass over the spec to propagate the outer CTA's
+  // `max_threads_per_block` to nested `LoopFusion` sub-kernels and update
+  // launch dimensions accordingly, so they utilize all threads in the outer CTA
+  // when a sibling stage expands the block size instead of masking extra
+  // threads off.
+  RefineLoopSpecsForMaxThreads(spec, spec.launch_dims.num_threads_per_block(),
+                               analysis.device_info());
   return spec;
 }
 
@@ -506,16 +603,62 @@ std::string GetSpecCacheDiscriminator(const NestedKernelSpec& root) {
   return out;
 }
 
+// Copies `llvm.align` from the outer fusion's `KernelArguments` onto the
+// nested MLIR entry function before `CompileMlirToLlvmDialect`. Nested native
+// emitters run with `buffer_assignment = nullptr`, which omits `llvm.align`;
+// without it, `LowerTensorsPass` stamps scalar element alignment onto
+// vectorized loads/stores (e.g. `align 4` on `load <2 x float>`), causing the
+// backend to scalarize them.
+absl::Status PropagateOuterBufferAlignments(
+    mlir::ModuleOp nested_module, absl::string_view nested_fn_name,
+    const NestedKernelSpec& leaf_spec,
+    const emitters::KernelArguments& outer_args) {
+  auto entry_func =
+      nested_module.lookupSymbol<mlir::func::FuncOp>(nested_fn_name);
+  TF_RET_CHECK(entry_func != nullptr)
+      << "Nested kernel entry function " << nested_fn_name << " not found.";
+  const size_t num_inputs = leaf_spec.input_arg_indices.size();
+  const size_t num_outputs = leaf_spec.output_arg_indices.size();
+  TF_RET_CHECK(entry_func.getNumArguments() == num_inputs + num_outputs)
+      << "Expected " << (num_inputs + num_outputs) << " arguments on "
+      << nested_fn_name << ", got " << entry_func.getNumArguments();
+
+  mlir::OpBuilder builder(nested_module.getContext());
+  auto set_alignment = [&](size_t nested_arg_idx,
+                           int64_t outer_arg_idx) -> absl::Status {
+    TF_RET_CHECK(outer_arg_idx >= 0 &&
+                 static_cast<size_t>(outer_arg_idx) < outer_args.args().size());
+    const emitters::KernelArgument& outer_arg =
+        outer_args.args()[outer_arg_idx];
+    if (outer_arg.alignment() > 0) {
+      entry_func.setArgAttr(nested_arg_idx,
+                            mlir::LLVM::LLVMDialect::getAlignAttrName(),
+                            builder.getIndexAttr(outer_arg.alignment()));
+    }
+    return absl::OkStatus();
+  };
+
+  for (size_t i = 0; i < num_inputs; ++i) {
+    ABSL_RETURN_IF_ERROR(set_alignment(i, leaf_spec.input_arg_indices[i]));
+  }
+  for (size_t i = 0; i < num_outputs; ++i) {
+    ABSL_RETURN_IF_ERROR(
+        set_alignment(num_inputs + i, leaf_spec.output_arg_indices[i]));
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 /*static*/
 std::unique_ptr<MlirKernelEmitter>
 ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(
-    const HloFusionAnalysis& nested_analysis, bool unroll_small_fusions) {
+    const HloFusionAnalysis& nested_analysis,
+    std::optional<int64_t> max_threads_per_block) {
   switch (nested_analysis.emitter_fusion_kind()) {
     case HloFusionAnalysis::EmitterFusionKind::kLoop:
       return std::make_unique<LoopFusion>(nested_analysis,
-                                          unroll_small_fusions);
+                                          max_threads_per_block);
     case HloFusionAnalysis::EmitterFusionKind::kReduction:
       return CreateReductionFusion(nested_analysis);
     case HloFusionAnalysis::EmitterFusionKind::kTranspose:
@@ -529,18 +672,8 @@ ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(
 
 ThreadBlockSpecializedFusion::ThreadBlockSpecializedFusion(
     const HloFusionAnalysis& analysis)
-    : device_info_(analysis.device_info()) {
-  int64_t num_inputs = analysis.fusion().GetParameters().size();
-  int64_t num_outputs = analysis.fusion_root_count();
-  std::vector<int64_t> input_arg_indices(num_inputs);
-  absl::c_iota(input_arg_indices, 0);
-  std::vector<int64_t> output_arg_indices(num_outputs);
-  absl::c_iota(output_arg_indices, num_inputs);
-
-  root_spec_ = BuildNestedKernelSpec(analysis, std::move(input_arg_indices),
-                                     std::move(output_arg_indices),
-                                     /*unroll_small_fusions=*/false);
-}
+    : device_info_(analysis.device_info()),
+      root_spec_(BuildNestedKernelSpec(analysis)) {}
 
 absl::Status ThreadBlockSpecializedFusion::EmitLauncherBody(
     mlir::ModuleOp launcher_module, mlir::func::FuncOp entry_function,
@@ -549,7 +682,6 @@ absl::Status ThreadBlockSpecializedFusion::EmitLauncherBody(
     absl::Span<const mlir::OwningOpRef<mlir::ModuleOp>> nested_modules) const {
   mlir::MLIRContext* ctx = launcher_module.getContext();
   mlir::ImplicitLocOpBuilder b(entry_function.getLoc(), ctx);
-  mlir::Type i32_ty = b.getI32Type();
   auto ptr_ty = mlir::LLVM::LLVMPointerType::get(ctx);
 
   // Declare external llvm.func symbols for each lowered leaf kernel.
@@ -582,16 +714,16 @@ absl::Status ThreadBlockSpecializedFusion::EmitLauncherBody(
         mlir::UnrealizedConversionCastOp::create(b, ptr_ty, arg).getResult(0));
   }
 
-  // Emit block and thread IDs.
-  mlir::Value bid_idx =
-      mlir::gpu::BlockIdOp::create(b, mlir::gpu::Dimension::x);
-  mlir::Value tid_idx =
-      mlir::gpu::ThreadIdOp::create(b, mlir::gpu::Dimension::x);
-  mlir::Value bid = mlir::arith::IndexCastUIOp::create(b, i32_ty, bid_idx);
-  mlir::Value tid = mlir::arith::IndexCastUIOp::create(b, i32_ty, tid_idx);
+  // Emit block and thread IDs. The `xla.range` annotations let
+  // `SimplifyArithPass` remove the bound guards that always hold.
+  int64_t num_blocks = launch_dimensions().num_blocks();
+  int64_t num_threads = launch_dimensions().num_threads_per_block();
+  auto bid = mlir::gpu::BlockIdOp::create(b, mlir::gpu::Dimension::x);
+  bid->setAttr("xla.range", b.getIndexArrayAttr({0, num_blocks - 1}));
+  auto tid = mlir::gpu::ThreadIdOp::create(b, mlir::gpu::Dimension::x);
+  tid->setAttr("xla.range", b.getIndexArrayAttr({0, num_threads - 1}));
 
-  EmitNode(b, root_spec_, bid, tid, launch_dimensions().num_blocks(),
-           launch_dimensions().num_threads_per_block(), arg_ptrs, leaf_decls);
+  EmitNode(b, root_spec_, bid, tid, arg_ptrs, leaf_decls);
 
   b.setInsertionPointToEnd(entry_block);
   mlir::func::ReturnOp::create(
@@ -618,6 +750,14 @@ ThreadBlockSpecializedFusion::CreateAndLowerMLIRModule(
   std::vector<const NestedKernelSpec*> leaf_specs =
       CollectLeafSpecs(root_spec_);
 
+  std::optional<emitters::KernelArguments> outer_args;
+  if (buffer_assignment != nullptr) {
+    ABSL_ASSIGN_OR_RETURN(
+        outer_args,
+        emitters::KernelArguments::Create(
+            *buffer_assignment, GetDefaultBufferAlignment(), &fusion));
+  }
+
   int64_t max_shmem_bytes = 0;
   int64_t warp_size = device_info_.threads_per_warp();
   std::vector<mlir::OwningOpRef<mlir::ModuleOp>> nested_modules;
@@ -630,22 +770,47 @@ ThreadBlockSpecializedFusion::CreateAndLowerMLIRModule(
 
     HloFusionAnalysis nested_analysis =
         HloFusionAnalysis::Create(*leaf_spec.fusion, device_info_);
-    std::unique_ptr<MlirKernelEmitter> nested_emitter =
-        CreateNativeNestedEmitter(
-            nested_analysis,
-            /*unroll_small_fusions=*/leaf_spec.unroll_small_fusions);
-    TF_RET_CHECK(nested_emitter != nullptr);
-    ABSL_ASSIGN_OR_RETURN(
-        MlirKernelSource nested_source,
-        nested_emitter->Emit(&mlir_context, *leaf_spec.fusion, nested_fn_name,
-                             /*buffer_assignment=*/nullptr));
-    ABSL_ASSIGN_OR_RETURN(nested_source,
-                          CompileMlirToLlvmDialect(
-                              device_info_, *fusion.GetModule(), nested_fn_name,
-                              nested_emitter->unroll_factor(), mlir_context,
-                              std::move(nested_source)));
-    mlir::OwningOpRef<mlir::ModuleOp> nested_module =
-        std::move(nested_source).TakeModule();
+    mlir::OwningOpRef<mlir::ModuleOp> nested_module;
+
+    if (nested_analysis.emitter_fusion_kind() ==
+        HloFusionAnalysis::EmitterFusionKind::kTriton) {
+      std::optional<TritonFusion::LaunchConfig> launch_config =
+          TritonFusion::GetLaunchConfig(&nested_analysis);
+      TF_RET_CHECK(launch_config.has_value());
+
+      ABSL_ASSIGN_OR_RETURN(
+          TritonKernelSource triton_source,
+          CreateTritonModule(nested_fn_name, *leaf_spec.fusion, device_info_,
+                             launch_config->block_level_parameters,
+                             mlir_context));
+      ABSL_ASSIGN_OR_RETURN(
+          triton_source,
+          LowerTritonToLlvmDialect(
+              nested_fn_name, *fusion.GetModule(), device_info_,
+              launch_config->block_level_parameters, std::move(triton_source),
+              mlir_context, /*is_xla_fusion=*/true));
+      nested_module = std::move(triton_source).TakeModule();
+    } else {
+      std::unique_ptr<MlirKernelEmitter> nested_emitter =
+          CreateNativeNestedEmitter(nested_analysis,
+                                    leaf_spec.max_threads_per_block);
+      TF_RET_CHECK(nested_emitter != nullptr);
+      ABSL_ASSIGN_OR_RETURN(
+          MlirKernelSource nested_source,
+          nested_emitter->Emit(&mlir_context, *leaf_spec.fusion, nested_fn_name,
+                               /*buffer_assignment=*/nullptr));
+      if (outer_args.has_value()) {
+        ABSL_RETURN_IF_ERROR(PropagateOuterBufferAlignments(
+            nested_source.module(), nested_fn_name, leaf_spec, *outer_args));
+      }
+      ABSL_ASSIGN_OR_RETURN(
+          nested_source, CompileMlirToLlvmDialect(
+                             device_info_, *fusion.GetModule(), nested_fn_name,
+                             nested_emitter->unroll_factor(), mlir_context,
+                             std::move(nested_source)));
+
+      nested_module = std::move(nested_source).TakeModule();
+    }
 
     VirtualizeSubKernelPassOptions virtualize_options;
     virtualize_options.entry_function_name_ = nested_fn_name;
@@ -713,7 +878,8 @@ ThreadBlockSpecializedFusion::CreateAndLowerMLIRModule(
   ABSL_RETURN_IF_ERROR(LowerLauncherModuleToLlvmDialect(
       *launcher_module, device_info_, should_verify));
 
-  if (std::optional<se::ClusterDim> cluster_dim = this->cluster_dim()) {
+  if (std::optional<se::ClusterDim> cluster_dim =
+          launch_dimensions().cluster_dims()) {
     auto launcher_entry = launcher_module->lookupSymbol<mlir::LLVM::LLVMFuncOp>(
         entry_function_name);
     TF_RET_CHECK(launcher_entry != nullptr);
@@ -765,76 +931,80 @@ ThreadBlockSpecializedFusion::CreateLLVMModule(
 }
 
 AsyncThunkSequence ThreadBlockSpecializedFusion::Emit(
-    IrEmitterContext& ir_emitter_context,
+    ThunkEmitterContext& thunk_emitter_context,
     const HloFusionInstruction& fusion) const {
   VLOG(4) << "ThreadBlockSpecializedFusion: "
           << fusion.fused_instructions_computation()->ToString();
-  if (cluster_dim().has_value()) {
-    const auto* cuda_cc =
-        ir_emitter_context.gpu_compute_capability().cuda_compute_capability();
+  if (launch_dimensions().cluster_dims().has_value()) {
+    const auto* cuda_cc = thunk_emitter_context.gpu_compute_capability()
+                              .cuda_compute_capability();
     if (cuda_cc == nullptr || !cuda_cc->IsAtLeastHopper()) {
       return absl::UnimplementedError(absl::StrCat(
           "PhasedBlockClusterFusion requires CUDA Hopper (SM90+), got: ",
-          ir_emitter_context.gpu_compute_capability().ToString()));
+          thunk_emitter_context.gpu_compute_capability().ToString()));
     }
   }
 
-  ABSL_ASSIGN_OR_RETURN(
-      emitters::KernelArguments args,
-      emitters::KernelArguments::Create(ir_emitter_context.buffer_assignment(),
-                                        GetDefaultBufferAlignment(), &fusion));
+  ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments args,
+                        emitters::KernelArguments::Create(
+                            thunk_emitter_context.buffer_assignment(),
+                            GetDefaultBufferAlignment(), &fusion));
 
   std::string discriminator = GetSpecCacheDiscriminator(root_spec_);
-  auto [future_entry, cached] = ir_emitter_context.kernel_cache().GetWithStatus(
-      fusion.fused_instructions_computation(), args, discriminator,
-      [&]() -> xla::Future<KernelReuseCache::Entry> {
-        std::string kernel_name = ir_emitter_context.GetSanitizedUniqueName(
-            std::string(fusion.name()));
-        BorrowedMlirContext borrowed_context =
-            ir_emitter_context.BorrowMlirContext();
-        ABSL_ASSIGN_OR_RETURN(
-            LlvmKernelSourceWrapper llvm_source_wrapper,
-            CreateLLVMModule(
-                ir_emitter_context.gpu_device_info(), fusion, kernel_name,
-                &ir_emitter_context.buffer_assignment(), **borrowed_context));
+  std::string fingerprint = emitters::GetComputationFingerprint(
+      fusion.fused_instructions_computation(), args.args(), discriminator);
+  auto [future_entry, cached] =
+      thunk_emitter_context.kernel_cache().GetWithStatus(
+          fingerprint, args, [&]() -> xla::Future<KernelReuseCache::Entry> {
+            std::string kernel_name =
+                thunk_emitter_context.GetSanitizedUniqueName(
+                    std::string(fusion.name()));
+            BorrowedMlirContext borrowed_context =
+                thunk_emitter_context.BorrowMlirContext();
+            ABSL_ASSIGN_OR_RETURN(
+                LlvmKernelSourceWrapper llvm_source_wrapper,
+                CreateLLVMModule(thunk_emitter_context.gpu_device_info(),
+                                 fusion, kernel_name,
+                                 &thunk_emitter_context.buffer_assignment(),
+                                 **borrowed_context));
 
-        llvm::orc::ThreadSafeModule safe_module =
-            std::move(llvm_source_wrapper.source).thread_safe_module();
-        LaunchDimensions launch_dims = launch_dimensions();
-        ABSL_RETURN_IF_ERROR(AnnotateMlirKernelLlvmModule(
-            ir_emitter_context.gpu_device_info(), launch_dims, kernel_name,
-            ir_emitter_context.data_layout(),
-            ir_emitter_context.target_triple(),
-            safe_module.getModuleUnlocked()));
+            llvm::orc::ThreadSafeModule safe_module =
+                std::move(llvm_source_wrapper.source).thread_safe_module();
+            LaunchDimensions launch_dims = launch_dimensions();
+            ABSL_RETURN_IF_ERROR(AnnotateMlirKernelLlvmModule(
+                thunk_emitter_context.gpu_device_info(), launch_dims,
+                kernel_name, thunk_emitter_context.data_layout(),
+                thunk_emitter_context.target_triple(),
+                safe_module.getModuleUnlocked()));
 
-        bool use_pdl =
-            IsPdlEnabled(fusion.GetModule()->config().debug_options(),
-                         ir_emitter_context.gpu_compute_capability());
+            bool use_pdl =
+                IsPdlEnabled(fusion.GetModule()->config().debug_options(),
+                             thunk_emitter_context.gpu_compute_capability());
 
-        GpuKernelSpec spec{std::move(kernel_name), std::move(launch_dims), args,
-                           std::nullopt, use_pdl};
-        return ir_emitter_context.kernel_compiler()
-            ->CompileToTargetBinary(LlvmKernelSource(std::move(safe_module)),
-                                    spec)
-            .Map([spec = std::move(spec), cluster_dim = cluster_dim(),
-                  max_shmem_bytes = llvm_source_wrapper.max_shmem_bytes](
-                     const std::vector<uint8_t>& cubin) mutable {
-              KernelReuseCache::Entry entry{
-                  std::string{spec.name()}, spec.launch_dimensions(),
-                  cluster_dim, max_shmem_bytes,
-                  std::make_shared<const std::vector<uint8_t>>(cubin)};
-              entry.use_pdl = spec.use_pdl();
-              return entry;
-            });
-      });
+            GpuKernelSpec spec{std::move(kernel_name), std::move(launch_dims),
+                               args, std::nullopt, use_pdl};
+            return thunk_emitter_context.kernel_compiler()
+                ->CompileToTargetBinary(
+                    LlvmKernelSource(std::move(safe_module)), fingerprint, spec)
+                .Map([spec = std::move(spec),
+                      max_shmem_bytes = llvm_source_wrapper.max_shmem_bytes](
+                         const std::vector<uint8_t>& cubin) mutable {
+                  KernelReuseCache::Entry entry{
+                      std::string{spec.name()}, spec.launch_dimensions(),
+                      max_shmem_bytes,
+                      std::make_shared<const std::vector<uint8_t>>(cubin)};
+                  entry.use_pdl = spec.use_pdl();
+                  return entry;
+                });
+          });
 
   Thunk::ThunkInfo thunk_info = Thunk::ThunkInfo::WithProfileAnnotation(
-      &fusion, ir_emitter_context.GetNextThunkId());
+      &fusion, thunk_emitter_context.GetNextThunkId());
   bool kernel_cached = cached;
   return future_entry.Map(
       [&fusion, thunk_info = std::move(thunk_info), kernel_cached,
        devices_in_process =
-           ir_emitter_context.gpu_topology().num_devices_per_process()](
+           thunk_emitter_context.gpu_topology().num_devices_per_process()](
           const KernelReuseCache::Kernel& entry) mutable
           -> absl::StatusOr<ThunkSequence> {
         if (kernel_cached) {

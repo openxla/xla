@@ -27,9 +27,9 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
+#include "xla/backends/gpu/hlo/transforms/sort_rewriter.h"
 #include "xla/backends/gpu/libraries/cub/cub_scratch_size_deviceless_lookup.h"
 #include "xla/backends/gpu/tests/hlo_pjrt_gpu_test_base.h"
-#include "xla/backends/gpu/transforms/sort_rewriter.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/primitive_util.h"
@@ -72,6 +72,9 @@ class CubSortTestBase
   std::optional<std::string> DevicelessSkipReason(
       PrimitiveType key_type, std::optional<PrimitiveType> value_type,
       int batch_size, int64_t num_items = kTestDataSize) {
+    if (device_description().gpu_compute_capability().IsCuda()) {
+      return std::nullopt;
+    }
     std::string device_name = device_description().name();
     auto cub_version = device_description().cub_version();
 

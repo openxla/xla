@@ -22,10 +22,12 @@ limitations under the License.
 #include <bitset>
 #include <climits>
 #include <cmath>
+#include <concepts>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <random>
 #include <tuple>
@@ -184,22 +186,22 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
                          HloOpcodeString(hlo_instruction->opcode()));
   }
 
-  template <typename NativeT,
-            typename std::enable_if_t<std::is_unsigned_v<NativeT>>* = nullptr>
+  template <typename NativeT>
+    requires std::is_unsigned_v<NativeT>
   absl::Status HandleAbs(const HloInstruction* abs) {
     return ElementWiseUnaryOp(
         abs, [](NativeT elem_operand) { return elem_operand; });
   }
 
-  template <typename NativeT,
-            typename std::enable_if_t<std::is_signed_v<NativeT>>* = nullptr>
+  template <typename NativeT>
+    requires std::is_signed_v<NativeT>
   absl::Status HandleAbs(const HloInstruction* abs) {
     return ElementWiseUnaryOp(
         abs, [](NativeT elem_operand) { return std::abs(elem_operand); });
   }
 
-  template <typename NativeT,
-            typename std::enable_if_t<is_complex_v<NativeT>>* = nullptr>
+  template <typename NativeT>
+    requires is_complex_v<NativeT>
   absl::Status HandleAbs(const HloInstruction* abs) {
     return parent_
         ->ElementWiseUnaryOpImpl<typename NativeT::value_type, NativeT>(
@@ -305,7 +307,7 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
                   is_complex_v<ElementwiseT>) {
       return ElementWiseUnaryOp(exp2, [](ElementwiseT elem_operand) {
         if constexpr (is_complex_v<ReturnT>) {
-          return std::exp(elem_operand * ElementwiseT(M_LN2));
+          return std::exp(elem_operand * ElementwiseT(std::numbers::ln2));
         } else {
           return std::exp2(elem_operand);
         }
@@ -356,7 +358,7 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
                   is_complex_v<ElementwiseT>) {
       return ElementWiseUnaryOp(log2, [](ElementwiseT elem_operand) {
         if constexpr (is_complex_v<ReturnT>) {
-          return std::log(elem_operand) / ElementwiseT(M_LN2);
+          return std::log(elem_operand) / ElementwiseT(std::numbers::ln2);
         } else {
           return std::log2(elem_operand);
         }
@@ -380,10 +382,8 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
     return UnsupportedTypeError(not_);
   }
 
-  template <
-      typename NativeT,
-      typename std::enable_if_t<std::is_signed_v<NativeT> &&
-                                !std::is_floating_point_v<NativeT>>* = nullptr>
+  template <typename NativeT>
+    requires(std::is_signed_v<NativeT> && !std::floating_point<NativeT>)
   absl::Status HandleNegate(const HloInstruction* negate) {
     using type = std::make_unsigned_t<NativeT>;
     return ElementWiseUnaryOp(negate, [](ElementwiseT elem_operand) {
@@ -391,9 +391,8 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
     });
   }
 
-  template <typename NativeT, typename std::enable_if_t<
-                                  !std::is_signed_v<NativeT> ||
-                                  std::is_floating_point_v<NativeT>>* = nullptr>
+  template <typename NativeT>
+    requires(!std::is_signed_v<NativeT> || std::floating_point<NativeT>)
   absl::Status HandleNegate(const HloInstruction* negate) {
     return ElementWiseUnaryOp(
         negate, [](ElementwiseT elem_operand) { return -elem_operand; });
@@ -881,7 +880,12 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
     if constexpr (std::is_integral_v<ElementwiseT> &&
                   !std::is_same_v<ElementwiseT, bool>) {
       return ElementWiseUnaryOp(popcnt, [](ElementwiseT elem_operand) {
-        return std::bitset<CHAR_BIT * sizeof(ReturnT)>(elem_operand).count();
+        // Narrow ReturnT types (s4, s2, s1) have sizeof == 1; use the exact bit
+        // width so sign extension does not inflate the count.
+        constexpr int kBitWidth = std::numeric_limits<ReturnT>::digits +
+                                  std::numeric_limits<ReturnT>::is_signed;
+        return std::bitset<kBitWidth>(static_cast<uint64_t>(elem_operand))
+            .count();
       });
     }
     return UnsupportedTypeError(popcnt);
@@ -937,8 +941,8 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
     return UnsupportedTypeError(tan);
   }
 
-  template <typename NativeT, typename std::enable_if_t<
-                                  std::is_floating_point_v<NativeT>>* = nullptr>
+  template <typename NativeT>
+    requires std::floating_point<NativeT>
   absl::Status HandleReducePrecision(const HloInstruction* reduce_precision) {
     if (primitive_util::HasFloatingPointPrecision(
             reduce_precision->shape().element_type(),
@@ -1036,9 +1040,8 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
     });
   }
 
-  template <typename NativeT,
-            typename std::enable_if_t<std::is_integral_v<NativeT> ||
-                                      is_complex_v<NativeT>>* = nullptr>
+  template <typename NativeT>
+    requires(std::integral<NativeT> || is_complex_v<NativeT>)
   absl::Status HandleReducePrecision(const HloInstruction* reduce_precision) {
     return UnsupportedTypeError(reduce_precision);
   }
@@ -1069,6 +1072,13 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
   absl::Status HandleRng(const HloInstruction* random) override {
     RandomDistribution distribution = random->random_distribution();
     Shape result_shape = GetShapeWithLayout(random->shape());
+    // The operands are read as the element type of the result.
+    for (const HloInstruction* operand : random->operands()) {
+      TF_RET_CHECK(
+          parent_->GetEvaluatedLiteralFor(operand).shape().element_type() ==
+          result_shape.element_type())
+          << "operand element type mismatch: " << random->ToString();
+    }
     Literal result(result_shape);
 
     if constexpr (std::is_floating_point_v<ElementwiseT>) {
@@ -1310,6 +1320,7 @@ extern template class HloEvaluatorTypedVisitor<tsl::float8_e4m3b11fnuz, float>;
 extern template class HloEvaluatorTypedVisitor<tsl::float8_e5m2fnuz, float>;
 extern template class HloEvaluatorTypedVisitor<tsl::float8_e4m3fnuz, float>;
 extern template class HloEvaluatorTypedVisitor<tsl::float8_e3m4, float>;
+extern template class HloEvaluatorTypedVisitor<tsl::float8_e5m3fnu, float>;
 extern template class HloEvaluatorTypedVisitor<tsl::float8_e8m0fnu, float>;
 
 }  // namespace xla

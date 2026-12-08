@@ -105,11 +105,19 @@ absl::StatusOr<nb::bytes> GetComputationSerializedProto(
 }
 
 // Converts a hlo module to a serialized HloModuleProto.
-absl::StatusOr<nb::bytes> GetHloModuleSerializedProto(const HloModule& module) {
+absl::StatusOr<nb::bytes> GetHloModuleSerializedProto(
+    const HloModule& module, bool deduplicate_backend_config = false,
+    int64_t min_backend_config_size = 0) {
+  if (min_backend_config_size < 0) {
+    return InvalidArgument("min_backend_config_size must be non-negative.");
+  }
   std::string result;
   tsl::protobuf::Arena arena;
   HloModuleProto* proto = tsl::protobuf::Arena::Create<HloModuleProto>(&arena);
-  module.ToProto(proto);
+  HloProtoOptions options;
+  options.deduplicate_backend_config = deduplicate_backend_config;
+  options.min_backend_config_size = min_backend_config_size;
+  module.ToProto(proto, options);
   if (!tsl::SerializeToStringDeterministic(*proto, &result)) {
     return Unknown("Failed to serialize the HloModuleProto.");
   }
@@ -386,6 +394,7 @@ NB_MODULE(_hlo, m) {
       .value("F8E4M3FNUZ", F8E4M3FNUZ)
       .value("F8E5M2", F8E5M2)
       .value("F8E5M2FNUZ", F8E5M2FNUZ)
+      .value("F8E5M3FNU", F8E5M3FNU)
       .value("F8E8M0FNU", F8E8M0FNU)
       .value("BF16", BF16)
       .value("F32", F32)
@@ -795,10 +804,7 @@ NB_MODULE(_hlo, m) {
       return inst_->get_frontend_attribute(key);
     }
     void set_frontend_attribute(std::string key, std::string value) {
-      xla::FrontendAttributes proto = inst_->frontend_attributes();
-      (*proto.mutable_map())[std::move(key)] = std::move(value);
-      const_cast<HloInstruction*>(inst_)->set_frontend_attributes(
-          std::move(proto));
+      const_cast<HloInstruction*>(inst_)->set_frontend_attribute(key, value);
     }
     void set_core_assignment(std::vector<int64_t> core_ids) {
       xla::ThrowIfError(
@@ -1008,7 +1014,9 @@ NB_MODULE(_hlo, m) {
              return ScheduleWrapper(xla::HloSchedule(m.get()), m);
            })
       .def("as_serialized_hlo_module_proto",
-           xla::ValueOrThrowWrapper(GetHloModuleSerializedProto))
+           xla::ValueOrThrowWrapper(GetHloModuleSerializedProto),
+           nb::arg("deduplicate_backend_config") = false,
+           nb::arg("min_backend_config_size") = 0)
       .def("from_serialized_hlo_module_proto",
            xla::ValueOrThrowWrapper(HloModuleFromSerializedProto))
       .def("computations",

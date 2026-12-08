@@ -17,15 +17,16 @@ limitations under the License.
 #define XLA_PYTHON_PJRT_IFRT_BASIC_STRING_ARRAY_H_
 
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "absl/base/attributes.h"
+#include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/cord.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
@@ -62,17 +63,18 @@ class BasicStringArray final : public RTTIExtends<BasicStringArray, Array> {
   static constexpr int kBuffersInlineSize = 1;
   using Buffers = absl::InlinedVector<Buffer, kBuffersInlineSize>;
 
-  // Called when this object is done with the string buffer provided at the
+  // Released when this object is done with the string buffer provided at
   // construction time.
-  using OnDoneWithBuffer = std::function<void()>;
+  using OnDoneWithBuffer = std::shared_ptr<const void>;
 
   // General array construction. The `buffers` and their elements
-  // (absl::Cords) must live until the `on_done_with_buffer` is called.
+  // (absl::Cords) must live until `on_done_with_buffer` is released.
   // The number and order of buffers must match the number and order of devices
   // in `sharding`.
   static absl::StatusOr<tsl::RCReference<BasicStringArray>> Create(
       Client* client, Shape shape, ShardingRef sharding,
-      tsl::Future<Buffers> buffers, OnDoneWithBuffer on_done_with_buffer);
+      tsl::Future<Buffers> buffers, OnDoneWithBuffer on_done_with_buffer,
+      DType dtype);
 
   ~BasicStringArray() override;
 
@@ -95,7 +97,7 @@ class BasicStringArray final : public RTTIExtends<BasicStringArray, Array> {
     return array_spec_.sharding;
   }
 
-  absl::StatusOr<std::shared_ptr<const xla::PjRtLayout>> pjrt_layout()
+  absl_nullable std::shared_ptr<const xla::PjRtLayout> pjrt_layout()
       const override;
   LayoutRef layout() const override;
 
@@ -140,7 +142,7 @@ class BasicStringArray final : public RTTIExtends<BasicStringArray, Array> {
 
   BasicStringArray(Client* client, Shape shape, ShardingRef sharding,
                    tsl::Future<Buffers> buffers, tsl::Future<> ready_future,
-                   OnDoneWithBuffer on_done_with_buffer);
+                   OnDoneWithBuffer on_done_with_buffer, DType dtype);
 
   // Internal implementation of delete.
   void DeleteInternal() ABSL_LOCKS_EXCLUDED(mu_);

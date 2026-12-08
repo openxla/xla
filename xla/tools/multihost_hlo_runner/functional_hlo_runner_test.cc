@@ -61,8 +61,11 @@ limitations under the License.
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/layout.h"
 #include "xla/literal.h"
+#include "xla/literal_util.h"
 #include "xla/pjrt/distributed/in_memory_key_value_store.h"
 #include "xla/pjrt/distributed/key_value_store_interface.h"
+#include "xla/pjrt/gpu/allocator_config.h"
+#include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/mlir_to_hlo.h"
 #include "xla/pjrt/mock_pjrt_client.h"
@@ -70,7 +73,6 @@ limitations under the License.
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_device_description.h"
 #include "xla/pjrt/pjrt_executable.h"
-#include "xla/pjrt/plugin/xla_gpu/xla_gpu_allocator_config.h"
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_client_options.h"
 #include "xla/pjrt/scoped_async_tracking_event.h"
 #include "xla/primitive_util.h"
@@ -766,16 +768,21 @@ TEST_F(FunctionalHloRunnerTest, ShardedAutotuningWorks) {
   TF_ASSERT_OK_AND_ASSIGN(
       tsl::testing::TemporaryDirectory temp_dir,
       tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
-  std::string cache_dir = temp_dir.path();
 
   tsl::setenv("TF_CPP_VMODULE", "autotuner_pass=2,autotuner=2",
               /*overwrite=*/true);
+  // Pick the coordination service port dynamically: a hard-coded port makes
+  // the test fail whenever anything else on the machine happens to hold it.
+  const int coordination_port = tsl::testing::PickUnusedPortOrDie();
+
   tsl::SubProcess child[kNumNodes];
   for (int node_id = 0; node_id < kNumNodes; ++node_id) {
     std::vector<std::string> argv;
     argv.push_back(binary_name);
     argv.push_back("--xla_gpu_shard_autotuning");
     argv.push_back(absl::StrFormat("--node_id=%d", node_id));
+    argv.push_back(
+        absl::StrFormat("--coordination_port=%d", coordination_port));
     if (!tsl::kIsOpenSource) {
       argv.push_back("--logtostderr");
       argv.push_back("--vmodule=autotuner_pass=2,autotuner=2");
@@ -796,15 +803,17 @@ TEST_F(FunctionalHloRunnerTest, ShardedAutotuningWorks) {
   }
 }
 
-absl::Status ShardedAutotuningWorksTestBody(const int node_id) {
+absl::Status ShardedAutotuningWorksTestBody(const int node_id,
+                                            const int coordination_port) {
   GpuClientOptions gpu_options;
   gpu_options.node_id = node_id;
   gpu_options.num_nodes = kNumNodes;
   gpu_options.allowed_devices = {node_id};
   ABSL_ASSIGN_OR_RETURN(
       PjRtEnvironment env,
-      xla::GetPjRtEnvironmentForGpu("127.0.0.1:12345", gpu_options,
-                                    /*init_timeout=*/absl::Seconds(120)));
+      xla::GetPjRtEnvironmentForGpu(
+          absl::StrFormat("127.0.0.1:%d", coordination_port), gpu_options,
+          /*init_timeout=*/absl::Seconds(120)));
   TF_RET_CHECK(env.kv_store != nullptr);
   TF_RET_CHECK(env.client->device_count() == kNumNodes);
   TF_RET_CHECK(env.client->addressable_device_count() == 1);
@@ -1547,6 +1556,9 @@ class HostLiteralMockPjRtClient : public MockPjRtClient {
               (const LiteralSlice& literal, PjRtMemorySpace* memory_space,
                const Layout* device_layout),
               (override));
+  MOCK_METHOD(absl::StatusOr<std::unique_ptr<PjRtBuffer>>,
+              CreateUninitializedBuffer,
+              (const Shape& shape, PjRtMemorySpace* memory_space), (override));
 };
 
 // Compiles and loads a StableHLO MLIR module string on `client` for the given
@@ -1849,9 +1861,8 @@ TEST_F(FunctionalHloRunnerTest,
   EXPECT_EQ(cross_space_clones.load(), 6);
 }
 
-// Verifies that cross-device cloning in `CopyArgumentsToDevice` looks up
-// per-device host literals by `addressable_devices[i]->global_device_id()`
-// rather than the local index when the two differ.
+// Verifies that cross-device cloning in `CopyArgumentsToDevice` succeeds when
+// `addressable_devices[i]->global_device_id()` differs from the local index.
 TEST_F(FunctionalHloRunnerTest,
        ClonesCrossDeviceArgumentsWhenDeviceIdDiffersFromGlobalDeviceId) {
   ScopedFakeArgumentCacheReset cache_reset;
@@ -1865,10 +1876,7 @@ TEST_F(FunctionalHloRunnerTest,
                              kNumReplicas));
 
   // Wrap addressable devices so `device->global_device_id()` is (4, 5) rather
-  // than local index (0, 1). `CreateArgumentsOnDevice` keys
-  // `PerDeviceLiteralVecType` by `device->global_device_id().value()`, so
-  // `CopyArgumentsToDevice` must also look up per-device arguments via
-  // `addressable_devices[i]->global_device_id().value()`.
+  // than local index (0, 1).
   ASSERT_EQ(real_exec->addressable_devices().size(), 2);
   MismatchedGlobalIdPjRtDevice dev0(real_exec->addressable_devices()[0],
                                     GlobalDeviceId(4));
@@ -2606,6 +2614,403 @@ TEST_F(FunctionalHloRunnerTest,
   EXPECT_NE(router_literals[1], router_literals[2]);
 }
 
+TEST_F(FunctionalHloRunnerTest, ShardyUseTupleArgsWithFlattenedArguments) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule sdy_tuple_args, frontend_attributes={xla.sdy.use_tuple_args="t"}
+
+ENTRY %main (p0: f32[2], p1: f32[2]) -> f32[2] {
+  %p0 = f32[2]{0} parameter(0)
+  %p1 = f32[2]{0} parameter(1)
+  ROOT %sum = f32[2]{0} add(%p0, %p1)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(
+      tsl::testing::TemporaryDirectory temp_dir,
+      tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
+  const std::string hlo_path = tsl::io::JoinPath(temp_dir.path(), "m.hlo");
+  ASSERT_OK(tsl::WriteStringToFile(tsl::Env::Default(), hlo_path, kHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetPjRtClient());
+
+  FunctionalHloRunner::PreprocessingOptions preproc_options;
+  preproc_options.use_layouts_from_hlo_module = true;
+  FunctionalHloRunner::RawCompileOptions raw_options;
+  raw_options.spmd_mode = FunctionalHloRunner::SpmdMode::kUseShardyPartitioning;
+  ASSERT_OK_AND_ASSIGN(
+      CompileOptions compile_options,
+      FunctionalHloRunner::CreateCompileOptions(*client, raw_options));
+
+  const int dev0_id =
+      client->addressable_devices()[0]->global_device_id().value();
+  FunctionalHloRunner::PerDeviceLiteralVecType arguments;
+  arguments[dev0_id].push_back(LiteralUtil::CreateR1<float>({1.0f, 2.0f}));
+  arguments[dev0_id].push_back(LiteralUtil::CreateR1<float>({3.0f, 4.0f}));
+
+  ASSERT_OK_AND_ASSIGN(
+      FunctionalHloRunner::PerDeviceLiteralVecType results,
+      FunctionalHloRunner::LoadAndRun(*client, preproc_options, compile_options,
+                                      FunctionalHloRunner::RunningOptions{},
+                                      hlo_path, InputFormat::kText, arguments));
+  EXPECT_THAT(results.at(dev0_id)[0].data<float>(), ElementsAre(4.0f, 6.0f));
+}
+
+TEST_F(FunctionalHloRunnerTest, UninitializedInputsUsePinnedHostMemorySpace) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtClient> real_client,
+                       CreateHostClient(/*cpu_device_count=*/1));
+  constexpr absl::string_view kTwoArgStablehlo = R"mlir(
+    module {
+      func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>)
+          -> tensor<4xf32> {
+        %0 = stablehlo.add %arg0, %arg1 : tensor<4xf32>
+        func.return %0 : tensor<4xf32>
+      }
+    }
+  )mlir";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> real_exec,
+                       CompileStablehloModule(*real_client, kTwoArgStablehlo));
+  ASSERT_OK_AND_ASSIGN(std::vector<std::shared_ptr<HloModule>> modules,
+                       real_exec->GetHloModules());
+  ASSERT_EQ(modules.size(), 1);
+  // Mark parameter 1 as residing in pinned host memory (S(5)), mirroring host
+  // offloaded parameters in TPU/GPU executables.
+  auto& entry_layout =
+      *modules[0]->mutable_config().mutable_entry_computation_layout();
+  Shape host_shape = entry_layout.parameter_shape(1);
+  host_shape.mutable_layout()->set_memory_space(Layout::kHostMemorySpace);
+  *entry_layout.mutable_parameter_layout(1) = ShapeLayout(host_shape);
+
+  PjRtDevice* real_device = real_client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * default_space,
+                       real_device->default_memory_space());
+  PinnedHostMemorySpace pinned_host_space(/*id=*/99, real_device);
+
+  class PinnedHostDevice : public MismatchedGlobalIdPjRtDevice {
+   public:
+    PinnedHostDevice(PjRtDevice* inner, PjRtMemorySpace* pinned_host)
+        : MismatchedGlobalIdPjRtDevice(inner, inner->global_device_id()),
+          pinned_host_(pinned_host) {}
+    absl::StatusOr<PjRtMemorySpace*> memory_space_by_kind(
+        absl::string_view memory_space_kind) const override {
+      if (memory_space_kind == PinnedHostMemorySpace::kKind) {
+        return pinned_host_;
+      }
+      return MismatchedGlobalIdPjRtDevice::memory_space_by_kind(
+          memory_space_kind);
+    }
+
+   private:
+    PjRtMemorySpace* pinned_host_;
+  };
+  PinnedHostDevice wrapped_device(real_device, &pinned_host_space);
+  NoOpExecutingLoadedExecutable wrapped_exec(real_exec.get(),
+                                             {&wrapped_device});
+
+  HostLiteralMockPjRtClient mock_client;
+  std::vector<PjRtMemorySpace*> allocated_spaces;
+  EXPECT_CALL(mock_client, CreateUninitializedBuffer)
+      .Times(2)
+      .WillRepeatedly(
+          [&](const Shape& /*shape*/, PjRtMemorySpace* memory_space) {
+            allocated_spaces.push_back(memory_space);
+            return std::make_unique<FakeReadyFuturePjRtBuffer>(
+                Future<>(absl::OkStatus()));
+          });
+
+  FunctionalHloRunner::RunningOptions running_options;
+  running_options.module_argument_mode =
+      FunctionalHloRunner::ModuleArgumentMode::kUninitialized;
+  running_options.module_output_mode =
+      FunctionalHloRunner::ModuleOutputMode::kNotReturnOutputs;
+
+  ASSERT_OK(FunctionalHloRunner::Run(mock_client, &wrapped_exec,
+                                     /*arguments=*/{}, running_options));
+  EXPECT_THAT(allocated_spaces, ElementsAre(default_space, &pinned_host_space));
+}
+
+TEST_F(FunctionalHloRunnerTest,
+       FlattenedSingleTupleArgumentsShareZeroCopyCachedHostPointers) {
+  ScopedFakeArgumentCacheReset cache_reset;
+  constexpr int kNumReplicas = 2;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtClient> real_client,
+                       CreateHostClient(/*cpu_device_count=*/kNumReplicas));
+  ASSERT_EQ(real_client->device_count(), kNumReplicas);
+
+  constexpr absl::string_view kTupleHlo = R"hlo(
+HloModule SingleTupleZeroCopy
+
+ENTRY main {
+  ROOT tup = (f32[128,256], f32[128,256], f32[128,256], f32[128,256]) parameter(0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(
+      tsl::testing::TemporaryDirectory temp_dir,
+      tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
+  const std::string hlo_path =
+      tsl::io::JoinPath(temp_dir.path(), "single_tuple_zero_copy.hlo");
+  ASSERT_OK(tsl::WriteStringToFile(tsl::Env::Default(), hlo_path, kTupleHlo));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> real_exec,
+      FunctionalHloRunner::LoadAndCompile(
+          *real_client, FunctionalHloRunner::PreprocessingOptions{},
+          FunctionalHloRunner::RawCompileOptions{.num_replicas = kNumReplicas,
+                                                 .num_partitions = 1},
+          hlo_path, InputFormat::kText));
+  NoOpExecutingLoadedExecutable wrapped_exec(real_exec.get());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * dev0_mem,
+      real_exec->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * dev1_mem,
+      real_exec->addressable_devices()[1]->default_memory_space());
+
+  HostLiteralMockPjRtClient mock_client;
+  std::vector<const void*> dev0_ptrs;
+  std::vector<const void*> dev1_ptrs;
+  EXPECT_CALL(mock_client, BufferFromHostLiteral)
+      .Times(4 * kNumReplicas)
+      .WillRepeatedly([&](const LiteralSlice& literal,
+                          PjRtMemorySpace* memory_space,
+                          const Layout* /*device_layout*/) {
+        if (memory_space == dev0_mem) {
+          dev0_ptrs.push_back(literal.untyped_data());
+        } else if (memory_space == dev1_mem) {
+          dev1_ptrs.push_back(literal.untyped_data());
+        }
+        return std::make_unique<FakeReadyFuturePjRtBuffer>(
+            Future<>(absl::OkStatus()));
+      });
+
+  FunctionalHloRunner::RunningOptions running_options;
+  running_options.module_argument_mode =
+      FunctionalHloRunner::ModuleArgumentMode::kUseRandomInputs;
+  running_options.module_output_mode =
+      FunctionalHloRunner::ModuleOutputMode::kNotReturnOutputs;
+  std::minstd_rand0 engine(77);
+  ASSERT_THAT(
+      FunctionalHloRunner::Run(mock_client, &wrapped_exec,
+                               /*arguments=*/{}, running_options, &engine),
+      absl_testing::IsOk());
+  ASSERT_EQ(dev0_ptrs.size(), 4);
+  ASSERT_EQ(dev1_ptrs.size(), 4);
+  const void* v0 = dev0_ptrs[0];
+  const void* v1 = dev0_ptrs[1];
+  EXPECT_NE(v0, v1);
+  EXPECT_THAT(dev0_ptrs, ElementsAre(v0, v1, v0, v1));
+  const void* w0 = dev1_ptrs[0];
+  const void* w1 = dev1_ptrs[1];
+  EXPECT_NE(w0, w1);
+  EXPECT_THAT(dev1_ptrs, ElementsAre(w0, w1, w0, w1));
+}
+
+TEST_F(FunctionalHloRunnerTest,
+       RunWithExplicitArgumentsLooksUpByGlobalDeviceId) {
+  constexpr int kNumReplicas = 2;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtClient> real_client,
+                       CreateHostClient(/*cpu_device_count=*/kNumReplicas));
+  constexpr absl::string_view kSingleArgStablehlo = R"mlir(
+    module {
+      func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+        func.return %arg0 : tensor<4xf32>
+      }
+    }
+  )mlir";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> real_exec,
+      CompileStablehloModule(*real_client, kSingleArgStablehlo, kNumReplicas));
+  ASSERT_EQ(real_exec->addressable_devices().size(), 2);
+  MismatchedGlobalIdPjRtDevice dev0(real_exec->addressable_devices()[0],
+                                    GlobalDeviceId(4));
+  MismatchedGlobalIdPjRtDevice dev1(real_exec->addressable_devices()[1],
+                                    GlobalDeviceId(5));
+  NoOpExecutingLoadedExecutable wrapped_exec(real_exec.get(), {&dev0, &dev1});
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * dev0_mem, dev0.default_memory_space());
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * dev1_mem, dev1.default_memory_space());
+
+  FunctionalHloRunner::PerDeviceLiteralVecType arguments;
+  arguments[4].push_back(
+      LiteralUtil::CreateR1<float>({1.0f, 2.0f, 3.0f, 4.0f}));
+  arguments[5].push_back(
+      LiteralUtil::CreateR1<float>({5.0f, 6.0f, 7.0f, 8.0f}));
+
+  HostLiteralMockPjRtClient mock_client;
+  std::optional<Literal> dev0_literal;
+  std::optional<Literal> dev1_literal;
+  EXPECT_CALL(mock_client, BufferFromHostLiteral)
+      .Times(2)
+      .WillRepeatedly([&](const LiteralSlice& literal,
+                          PjRtMemorySpace* memory_space,
+                          const Layout* /*device_layout*/) {
+        if (memory_space == dev0_mem) {
+          dev0_literal = literal.Clone();
+        } else if (memory_space == dev1_mem) {
+          dev1_literal = literal.Clone();
+        }
+        return std::make_unique<FakeReadyFuturePjRtBuffer>(
+            Future<>(absl::OkStatus()));
+      });
+
+  FunctionalHloRunner::RunningOptions running_options;
+  running_options.module_output_mode =
+      FunctionalHloRunner::ModuleOutputMode::kNotReturnOutputs;
+  ASSERT_THAT(FunctionalHloRunner::Run(mock_client, &wrapped_exec, arguments,
+                                       running_options),
+              absl_testing::IsOk());
+  ASSERT_TRUE(dev0_literal.has_value());
+  ASSERT_TRUE(dev1_literal.has_value());
+  EXPECT_THAT(dev0_literal->data<float>(), ElementsAre(1.0f, 2.0f, 3.0f, 4.0f));
+  EXPECT_THAT(dev1_literal->data<float>(), ElementsAre(5.0f, 6.0f, 7.0f, 8.0f));
+}
+
+TEST_F(FunctionalHloRunnerTest,
+       RunWithExplicitArgumentsRejectsMismatchedDeviceCount) {
+  constexpr int kNumReplicas = 2;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtClient> real_client,
+                       CreateHostClient(/*cpu_device_count=*/kNumReplicas));
+  constexpr absl::string_view kSingleArgStablehlo = R"mlir(
+    module {
+      func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+        func.return %arg0 : tensor<4xf32>
+      }
+    }
+  )mlir";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> real_exec,
+      CompileStablehloModule(*real_client, kSingleArgStablehlo, kNumReplicas));
+  MismatchedGlobalIdPjRtDevice dev0(real_exec->addressable_devices()[0],
+                                    GlobalDeviceId(4));
+  MismatchedGlobalIdPjRtDevice dev1(real_exec->addressable_devices()[1],
+                                    GlobalDeviceId(5));
+  NoOpExecutingLoadedExecutable wrapped_exec(real_exec.get(), {&dev0, &dev1});
+
+  FunctionalHloRunner::PerDeviceLiteralVecType arguments;
+  arguments[4].push_back(
+      LiteralUtil::CreateR1<float>({1.0f, 2.0f, 3.0f, 4.0f}));
+
+  HostLiteralMockPjRtClient mock_client;
+  EXPECT_THAT(FunctionalHloRunner::Run(mock_client, &wrapped_exec, arguments,
+                                       FunctionalHloRunner::RunningOptions{}),
+              absl_testing::StatusIs(
+                  absl::StatusCode::kInvalidArgument,
+                  HasSubstr("does not match the number of logical devices")));
+}
+
+TEST_F(FunctionalHloRunnerTest,
+       RunWithExplicitArgumentsRejectsMissingGlobalDeviceId) {
+  constexpr int kNumReplicas = 2;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtClient> real_client,
+                       CreateHostClient(/*cpu_device_count=*/kNumReplicas));
+  constexpr absl::string_view kSingleArgStablehlo = R"mlir(
+    module {
+      func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+        func.return %arg0 : tensor<4xf32>
+      }
+    }
+  )mlir";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> real_exec,
+      CompileStablehloModule(*real_client, kSingleArgStablehlo, kNumReplicas));
+  MismatchedGlobalIdPjRtDevice dev0(real_exec->addressable_devices()[0],
+                                    GlobalDeviceId(4));
+  MismatchedGlobalIdPjRtDevice dev1(real_exec->addressable_devices()[1],
+                                    GlobalDeviceId(5));
+  NoOpExecutingLoadedExecutable wrapped_exec(real_exec.get(), {&dev0, &dev1});
+
+  // Keyed by local indices (0, 1) instead of global device IDs (4, 5).
+  FunctionalHloRunner::PerDeviceLiteralVecType arguments;
+  arguments[0].push_back(
+      LiteralUtil::CreateR1<float>({1.0f, 2.0f, 3.0f, 4.0f}));
+  arguments[1].push_back(
+      LiteralUtil::CreateR1<float>({5.0f, 6.0f, 7.0f, 8.0f}));
+
+  HostLiteralMockPjRtClient mock_client;
+  EXPECT_THAT(FunctionalHloRunner::Run(mock_client, &wrapped_exec, arguments,
+                                       FunctionalHloRunner::RunningOptions{}),
+              absl_testing::StatusIs(
+                  absl::StatusCode::kInvalidArgument,
+                  HasSubstr("does not contain arguments for device: 4")));
+}
+
+TEST_F(FunctionalHloRunnerTest,
+       SharedRandomInputsWithEngineSharesPointersAndUncachedTensors) {
+  ScopedFakeArgumentCacheReset cache_reset;
+  constexpr int kNumReplicas = 2;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtClient> host_client,
+                       CreateHostClient(/*cpu_device_count=*/kNumReplicas));
+  ASSERT_EQ(host_client->device_count(), kNumReplicas);
+
+  constexpr absl::string_view kCachedAndUncachedStablehlo = R"mlir(
+    module {
+      func.func @main(%cached: tensor<128x256xf32>, %uncached: tensor<16xi32>)
+          -> (tensor<128x256xf32>, tensor<16xi32>) {
+        func.return %cached, %uncached : tensor<128x256xf32>, tensor<16xi32>
+      }
+    }
+  )mlir";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> executable,
+      CompileStablehloModule(*host_client, kCachedAndUncachedStablehlo,
+                             kNumReplicas));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * dev0_mem,
+      executable->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * dev1_mem,
+      executable->addressable_devices()[1]->default_memory_space());
+
+  // 1. Verify identical host data pointers across devices for both the cached
+  // bulk tensor and the uncached integer tensor.
+  NoOpExecutingLoadedExecutable wrapped_exec(executable.get());
+  HostLiteralMockPjRtClient mock_client;
+  std::vector<const void*> dev0_ptrs;
+  std::vector<const void*> dev1_ptrs;
+  EXPECT_CALL(mock_client, BufferFromHostLiteral)
+      .Times(2 * kNumReplicas)
+      .WillRepeatedly([&](const LiteralSlice& literal,
+                          PjRtMemorySpace* memory_space,
+                          const Layout* /*device_layout*/) {
+        if (memory_space == dev0_mem) {
+          dev0_ptrs.push_back(literal.untyped_data());
+        } else if (memory_space == dev1_mem) {
+          dev1_ptrs.push_back(literal.untyped_data());
+        }
+        return std::make_unique<FakeReadyFuturePjRtBuffer>(
+            Future<>(absl::OkStatus()));
+      });
+
+  FunctionalHloRunner::RunningOptions mock_options;
+  mock_options.module_argument_mode =
+      FunctionalHloRunner::ModuleArgumentMode::kUseSharedRandomInputs;
+  mock_options.module_output_mode =
+      FunctionalHloRunner::ModuleOutputMode::kNotReturnOutputs;
+  std::minstd_rand0 mock_engine(42);
+  ASSERT_THAT(
+      FunctionalHloRunner::Run(mock_client, &wrapped_exec, /*arguments=*/{},
+                               mock_options, &mock_engine),
+      absl_testing::IsOk());
+  ASSERT_EQ(dev0_ptrs.size(), 2);
+  ASSERT_EQ(dev1_ptrs.size(), 2);
+  EXPECT_EQ(dev0_ptrs[0], dev1_ptrs[0]);
+  EXPECT_EQ(dev0_ptrs[1], dev1_ptrs[1]);
+
+  // 2. Verify end-to-end execution on the CPU client produces identical cached
+  // and uncached tensors on every device.
+  FunctionalHloRunner::RunningOptions cpu_options;
+  cpu_options.module_argument_mode =
+      FunctionalHloRunner::ModuleArgumentMode::kUseSharedRandomInputs;
+  std::minstd_rand0 cpu_engine(42);
+  ASSERT_OK_AND_ASSIGN(
+      FunctionalHloRunner::PerDeviceLiteralVecType results,
+      FunctionalHloRunner::Run(*host_client, executable.get(), /*arguments=*/{},
+                               cpu_options, &cpu_engine));
+  const int dev0_id =
+      executable->addressable_devices()[0]->global_device_id().value();
+  const int dev1_id =
+      executable->addressable_devices()[1]->global_device_id().value();
+  ASSERT_EQ(results.at(dev0_id).size(), 2);
+  ASSERT_EQ(results.at(dev1_id).size(), 2);
+  EXPECT_EQ(results.at(dev0_id)[0], results.at(dev1_id)[0]);
+  EXPECT_EQ(results.at(dev0_id)[1], results.at(dev1_id)[1]);
+}
+
 }  // namespace
 }  // namespace xla
 
@@ -2613,16 +3018,20 @@ int main(int argc, char* argv[]) {
   // Save name of binary so that it may invoke itself.
   xla::binary_name = argv[0];
   int node_id = -1;
+  int coordination_port = 0;
   std::vector<tsl::Flag> flag_list = {
       tsl::Flag("node_id", &node_id,
                 "Node ID for ShardedAutotuningWorks test."),
+      tsl::Flag("coordination_port", &coordination_port,
+                "Coordination service port for ShardedAutotuningWorks test."),
   };
   xla::AppendDebugOptionsFlags(&flag_list);
-  std::string usage = tsl::Flags::Usage(argv[0], flag_list);
+  [[maybe_unused]] std::string usage = tsl::Flags::Usage(argv[0], flag_list);
   tsl::Flags::Parse(&argc, argv, flag_list);
   testing::InitGoogleTest(&argc, argv);
   if (node_id >= 0) {
-    absl::Status status = xla::ShardedAutotuningWorksTestBody(node_id);
+    absl::Status status =
+        xla::ShardedAutotuningWorksTestBody(node_id, coordination_port);
     if (!status.ok()) {
       LOG(ERROR) << status;
       return 1;

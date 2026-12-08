@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "llvm/IR/Module.h"
 #include "llvm/TargetParser/Triple.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
@@ -37,7 +38,6 @@ limitations under the License.
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/future.h"
 #include "xla/hlo/ir/hlo_module.h"
-#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/xla.pb.h"
 
@@ -71,8 +71,8 @@ class KernelCompiler {
   // Compiles the given MLIR kernel definition asynchronously into a Thunk.
   virtual xla::Future<std::unique_ptr<Thunk>> Compile(
       Thunk::ThunkInfo thunk_info, MlirKernelDefinition kernel_def,
-      BorrowedMlirContext borrowed_context, const HloModule& hlo_module,
-      int unroll_factor) = 0;
+      absl::string_view fingerprint, BorrowedMlirContext borrowed_context,
+      const HloModule& hlo_module, int unroll_factor) = 0;
 
   // Compiles the given Triton kernel source to LLVM IR asynchronously.
   virtual xla::Future<TritonWrapperResult> CompileTritonToLlvm(
@@ -84,11 +84,12 @@ class KernelCompiler {
       bool is_xla_fusion) = 0;
 
   virtual xla::Future<std::vector<uint8_t>> CompileToTargetBinary(
-      MlirKernelDefinition kernel_def, BorrowedMlirContext borrowed_context,
-      const HloModule& hlo_module, int unroll_factor) = 0;
+      MlirKernelDefinition kernel_def, absl::string_view fingerprint,
+      BorrowedMlirContext borrowed_context, const HloModule& hlo_module,
+      int unroll_factor) = 0;
 
   virtual xla::Future<std::vector<uint8_t>> CompileToTargetBinary(
-      LlvmKernelSource kernel_source,
+      LlvmKernelSource kernel_source, absl::string_view fingerprint,
       std::optional<GpuKernelSpec> kernel_spec) = 0;
 
   // Sets a callback to be called prior to llvm::Module compilation.

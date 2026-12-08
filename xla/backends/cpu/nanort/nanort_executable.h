@@ -31,9 +31,11 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/backends/cpu/runtime/thread_pool_task_runner.h"
+#include "xla/custom_options.h"
 #include "xla/ffi/execution_context.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/cpu/executable.pb.h"
+#include "xla/service/cpu/function_library_loader.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/executable.h"
 #include "xla/shape.h"
@@ -55,9 +57,10 @@ class NanoRtExecutable {
       std::optional<ProgramShape> program_shape = std::nullopt);
 
   // Creates a new instance of the NanoRtExecutable from an AOT compilation
-  // result.
+  // result using `function_library_loader` to load compiled kernels.
   static absl::StatusOr<std::unique_ptr<NanoRtExecutable>> Create(
       CompilationResultProto aot_compilation_result,
+      FunctionLibraryLoader function_library_loader,
       std::optional<ProgramShape> program_shape = std::nullopt);
 
   // NanoRtExecutable can be asynchronous and return unavailable async value
@@ -89,6 +92,9 @@ class NanoRtExecutable {
 
     ExecuteOptions& set_ffi_context(const ffi::ExecutionContext* ffi_context);
 
+    ExecuteOptions& set_custom_options(
+        std::shared_ptr<const CustomOptions> custom_options);
+
     ExecuteOptions& set_launch_id(int32_t launch_id);
 
     ExecuteOptions& set_local_device_id(LocalDeviceId local_device_id);
@@ -104,6 +110,9 @@ class NanoRtExecutable {
     DeviceAssignment* device_assignment() const { return device_assignment_; }
     int32_t launch_id() const { return launch_id_; }
     const ffi::ExecutionContext* ffi_context() const { return ffi_context_; }
+    const std::shared_ptr<const CustomOptions>& custom_options() const {
+      return custom_options_;
+    }
 
    private:
     const Eigen::ThreadPoolDevice* intra_op_thread_pool_;
@@ -119,6 +128,7 @@ class NanoRtExecutable {
     // hosts, the launch IDs may be used by the runtime to detect the mismatch.
     int32_t launch_id_;
     const ffi::ExecutionContext* ffi_context_;
+    std::shared_ptr<const CustomOptions> custom_options_;
   };
 
   // A non-owning read-only view into the XLA executable's argument buffer.

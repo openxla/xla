@@ -44,7 +44,7 @@ limitations under the License.
 namespace xla {
 namespace {
 
-class ScatterTest : public HloPjRtInterpreterReferenceMixin<HloTestBase> {
+class ScatterTest : public HloInterpreterReferenceMixin<HloTestBase> {
  protected:
   void RunTest(const absl::string_view hlo_text, Literal* const operand,
                Literal* const scatter_indices, Literal* const updates) {
@@ -976,6 +976,60 @@ ENTRY main {
   RunTest(hlo_text, &operand, &scatter_indices, &updates);
 }
 
+TEST_F(ScatterTest, ScatterMultiUpdateIntoScalar) {
+  constexpr absl::string_view kS32Hlo = R"hlo(
+HloModule ScatterMultiUpdateIntoScalarS32
+
+add_s32 {
+  lhs = s32[] parameter(0)
+  rhs = s32[] parameter(1)
+  ROOT sum = s32[] add(lhs, rhs)
+}
+
+ENTRY main {
+  operand = s32[] parameter(0)
+  indices = s32[2,3,0]{2,1,0} parameter(1)
+  updates = s32[2,3]{1,0} parameter(2)
+  ROOT scatter = s32[] scatter(operand, indices, updates),
+      update_window_dims={},
+      inserted_window_dims={},
+      scatter_dims_to_operand_dims={},
+      index_vector_dim=2,
+      to_apply=add_s32
+}
+)hlo";
+  Literal s32_operand = LiteralUtil::CreateR0<int32_t>(10);
+  Literal s32_indices(ShapeUtil::MakeShape(S32, {2, 3, 0}));
+  Literal s32_updates = LiteralUtil::CreateR2<int32_t>({{1, 2, 3}, {4, 5, -6}});
+  RunTest(kS32Hlo, &s32_operand, &s32_indices, &s32_updates);
+
+  constexpr absl::string_view kF32Hlo = R"hlo(
+HloModule ScatterMultiUpdateIntoScalarF32
+
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+ENTRY main {
+  operand = f32[] parameter(0)
+  indices = s32[3,0]{1,0} parameter(1)
+  updates = f32[3]{0} parameter(2)
+  ROOT scatter = f32[] scatter(operand, indices, updates),
+      update_window_dims={},
+      inserted_window_dims={},
+      scatter_dims_to_operand_dims={},
+      index_vector_dim=1,
+      to_apply=add_f32
+}
+)hlo";
+  Literal f32_operand = LiteralUtil::CreateR0<float>(10.0f);
+  Literal f32_indices(ShapeUtil::MakeShape(S32, {3, 0}));
+  Literal f32_updates = LiteralUtil::CreateR1<float>({1.0f, 2.0f, 4.0f});
+  RunTest(kF32Hlo, &f32_operand, &f32_indices, &f32_updates);
+}
+
 TEST_F(ScatterTest, Multioutput) {
   constexpr char hlo_text[] = R"(
 HloModule MultioutputScatter
@@ -1116,6 +1170,51 @@ ENTRY main.2 {
       {{{1.0, 1.1}, {2.0, 2.1}}, {{3.0, 3.1}, {4.0, 4.1}}});
 
   RunTest(hlo_text, {&updates});
+}
+
+TEST_F(ScatterTest, AddScatterRepeatedParameterNotCombined) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule ScatterAddRepeatedParameter
+dp0 { p0 = s16[] parameter(0) p1 = s16[] parameter(1)
+      ROOT r = s16[] add(p0, p0) }
+dp1 { p0 = s16[] parameter(0) p1 = s16[] parameter(1)
+      ROOT r = s16[] add(p1, p1) }
+as16 { p0 = s16[] parameter(0) p1 = s16[] parameter(1)
+       ROOT r = s16[] add(p0, p1) }
+ENTRY main {
+  op1 = s16[8] parameter(0) ix1 = s32[2,1] parameter(1)
+  up1 = s16[2] parameter(2) op2 = s16[8] parameter(3)
+  ix2 = s32[2,1] parameter(4) up2 = s16[2] parameter(5)
+  s_lhs = s16[8] scatter(op1, ix1, up1), update_window_dims={}, index_vector_dim=1,
+      inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, to_apply=dp0
+  out_lhs = s16[8] add(s_lhs, op2)
+  s_rhs = s16[8] scatter(op1, ix1, up1), update_window_dims={}, index_vector_dim=1,
+      inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, to_apply=dp1
+  out_rhs = s16[8] add(op2, s_rhs)
+  s_cat0 = s16[8] scatter(op1, ix1, up1), update_window_dims={}, index_vector_dim=1,
+      inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, to_apply=dp0
+  s_cat1 = s16[8] scatter(op2, ix2, up2), update_window_dims={}, index_vector_dim=1,
+      inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, to_apply=as16
+  out_cat = s16[8] add(s_cat0, s_cat1)
+  s_chn0 = s16[8] scatter(op1, ix1, up1), update_window_dims={}, index_vector_dim=1,
+      inserted_window_dims={0}, scatter_dims_to_operand_dims={0},
+      unique_indices=true, to_apply=dp0
+  s_chn1 = s16[8] scatter(op2, ix1, up2), update_window_dims={}, index_vector_dim=1,
+      inserted_window_dims={0}, scatter_dims_to_operand_dims={0},
+      unique_indices=true, to_apply=as16
+  out_chn = s16[8] add(s_chn0, s_chn1)
+  ROOT out = (s16[8], s16[8], s16[8], s16[8]) tuple(
+      out_lhs, out_rhs, out_cat, out_chn)
+}
+)hlo";
+  Literal op1 = LiteralUtil::CreateR1<int16_t>({1, 2, 3, 4, 5, 6, 7, 8});
+  Literal idx1 = LiteralUtil::CreateR2<int32_t>({{1}, {2}});
+  Literal upd1 = LiteralUtil::CreateR1<int16_t>({5, 7});
+  Literal op2 =
+      LiteralUtil::CreateR1<int16_t>({10, 20, 30, 40, 50, 60, 70, 80});
+  Literal idx2 = LiteralUtil::CreateR2<int32_t>({{4}, {5}});
+  Literal upd2 = LiteralUtil::CreateR1<int16_t>({100, 200});
+  RunTest(kHloText, {&op1, &idx1, &upd1, &op2, &idx2, &upd2});
 }
 
 TEST_F(ScatterTest, EmptyIndexVector) {

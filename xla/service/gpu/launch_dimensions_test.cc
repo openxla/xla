@@ -18,11 +18,17 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <optional>
+
 #include "absl/status/status_matchers.h"
 #include "google/protobuf/text_format.h"
+#include "xla/runtime/work_cluster.h"
 #include "xla/service/gpu/launch_dimensions.pb.h"
+#include "xla/shape_util.h"
+#include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
 namespace {
@@ -36,6 +42,27 @@ TEST(LaunchDimensionsTest, DefaultConstruction) {
   EXPECT_EQ(dimensions.thread_counts_per_block().x, 1);
   EXPECT_EQ(dimensions.thread_counts_per_block().y, 1);
   EXPECT_EQ(dimensions.thread_counts_per_block().z, 1);
+  EXPECT_EQ(dimensions.cluster_dims(), std::nullopt);
+}
+
+TEST(LaunchDimensionsTest, ConstexprAndClusterDims) {
+  constexpr LaunchDimensions kUnclustered{se::BlockDim(8, 2, 1),
+                                          se::ThreadDim(128, 1, 1)};
+  constexpr LaunchDimensions kClustered{
+      se::BlockDim(8, 2, 1), se::ThreadDim(128, 1, 1), se::ClusterDim(2, 2, 1)};
+  static_assert(!kUnclustered.cluster_dims().has_value());
+  static_assert(kClustered.cluster_dims() == se::ClusterDim(2, 2, 1));
+  static_assert(kUnclustered != kClustered);
+  static_assert(kClustered == LaunchDimensions(se::BlockDim(8, 2, 1),
+                                               se::ThreadDim(128, 1, 1),
+                                               se::ClusterDim(2, 2, 1)));
+
+  EXPECT_EQ(kUnclustered.ToString(),
+            "blocks: {8, 2, 1}, threads/block: {128, 1, 1}");
+  EXPECT_EQ(kClustered.ToString(),
+            "blocks: {8, 2, 1}, threads/block: {128, 1, 1}, "
+            "cluster: {2, 2, 1}");
+  EXPECT_EQ(kClustered.AsWorkDimensions().num_work_clusters, NumWorkClusters{});
 }
 
 TEST(LaunchDimensionsTest, LinearConstruction) {
@@ -83,6 +110,46 @@ TEST(LaunchDimensionsTest, FromAndToProto) {
   ASSERT_OK_AND_ASSIGN(LaunchDimensions launch_dimensions,
                        LaunchDimensions::FromProto(proto));
   EXPECT_THAT(launch_dimensions.ToProto(), EqualsProto(proto));
+}
+
+TEST(LaunchDimensionsTest, ToAndFromProtoWithClusterDims) {
+  LaunchDimensions dimensions{se::BlockDim{10, 20, 30},
+                              se::ThreadDim{44, 55, 66},
+                              se::ClusterDim{2, 4, 5}};
+
+  LaunchDimensionsProto proto = dimensions.ToProto();
+  EXPECT_THAT(proto, EqualsProto(R"pb(
+                block_counts { coordinates { x: 10 y: 20 z: 30 } }
+                thread_counts_per_block { coordinates { x: 44 y: 55 z: 66 } }
+                cluster_dims { coordinates { x: 2 y: 4 z: 5 } }
+              )pb"));
+  EXPECT_THAT(LaunchDimensions::FromProto(proto),
+              absl_testing::IsOkAndHolds(dimensions));
+}
+
+TEST(LaunchDimensionsTest, CalculateLaunchDimensionsWithMaxThreadsPerBlock) {
+  se::DeviceDescription device;
+  device.set_threads_per_warp(32);
+  device.set_block_dim_limit(se::BlockDim(2147483647, 65535, 65535));
+
+  EXPECT_EQ(
+      CalculateLaunchDimensions(ShapeUtil::MakeShape(S32, {296}), device),
+      LaunchDimensions(/*block_x_count=*/3, /*thread_x_count_per_block=*/128));
+  EXPECT_EQ(CalculateLaunchDimensions(ShapeUtil::MakeShape(S32, {296}), device,
+                                      /*unroll_factor=*/1,
+                                      /*max_threads_per_block=*/1024),
+            LaunchDimensions(/*block_x_count=*/1,
+                             /*thread_x_count_per_block=*/296));
+  EXPECT_EQ(CalculateLaunchDimensions(ShapeUtil::MakeShape(S32, {2048}), device,
+                                      /*unroll_factor=*/1,
+                                      /*max_threads_per_block=*/1024),
+            LaunchDimensions(/*block_x_count=*/2,
+                             /*thread_x_count_per_block=*/1024));
+  EXPECT_EQ(CalculateLaunchDimensions(ShapeUtil::MakeShape(S32, {2048}), device,
+                                      /*unroll_factor=*/2,
+                                      /*max_threads_per_block=*/1024),
+            LaunchDimensions(/*block_x_count=*/1,
+                             /*thread_x_count_per_block=*/1024));
 }
 
 }  // namespace

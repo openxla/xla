@@ -38,6 +38,8 @@ package_group(
         "//xla:native_custom_call_handler_allowlist",
     ],
     packages = [
+        # Embedded CUDA CUB radix sort native custom-call handler.
+        "//xla/backends/gpu/libraries/cub",
         # Demonstrator / test-only handler.
         "//xla/backends/gpu/libraries/native_custom_call_thunks/...",
     ],
@@ -48,7 +50,7 @@ cc_library(
     hdrs = ["native_custom_call_emitter_context.h"],
     visibility = internal_visibility([
         ":handler_allowlist",
-        "//xla/service/gpu:__pkg__",
+        "//xla/backends/gpu/thunk_emitter:__pkg__",
     ]),
     deps = [
         "//xla:shape_util",
@@ -70,7 +72,7 @@ cc_library(
     hdrs = ["native_custom_call_scratch_context.h"],
     visibility = internal_visibility([
         ":handler_allowlist",
-        "//xla/backends/gpu/transforms:__pkg__",
+        "//xla/backends/gpu/hlo/transforms:__pkg__",
     ]),
     deps = [
         "//xla:xla_proto_cc",
@@ -124,12 +126,14 @@ cc_library(
         ":native_custom_call_handler_registry",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/codegen:gpu_kernel_spec",
         "//xla/backends/gpu/codegen/kernels:custom_kernel",
         "//xla/backends/gpu/runtime:custom_kernel_thunk",
         "//xla/backends/gpu/runtime:thunk",
         "//xla/codegen/emitters:kernel_arguments",
         "//xla/hlo/ir:hlo",
         "//xla/service:shaped_slice",
+        "//xla/service/gpu:launch_dimensions",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:kernel_args_packing_spec",
         "//xla/stream_executor:kernel_spec",
@@ -157,6 +161,7 @@ cc_library(
         "//xla:status_macros",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/ffi:ffi_attributes_from_backend_config",
+        "//xla/backends/gpu/runtime:gpu_constants",
         "//xla/backends/gpu/runtime:thunk",
         "//xla/backends/gpu/runtime:thunk_id",
         "//xla/backends/gpu/target_config",
@@ -171,7 +176,6 @@ cc_library(
         "//xla/service:gpu_topology",
         "//xla/service:logical_buffer",
         "//xla/service:shaped_slice",
-        "//xla/service/gpu:gpu_constants",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:device_description_proto_cc",
         "@com_google_absl//absl/memory",

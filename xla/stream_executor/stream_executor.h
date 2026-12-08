@@ -28,7 +28,6 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/types/span.h"
 #include "tsl/platform/numa.h"
 #include "xla/stream_executor/activate_context.h"
 #include "xla/stream_executor/allocator_stats.h"
@@ -209,12 +208,6 @@ class StreamExecutor {
     return absl::UnimplementedError("Not Implemented");
   }
 
-  // Creates a shared constant using the content provided.
-  virtual absl::StatusOr<std::shared_ptr<DeviceAddressBase>>
-  CreateOrShareConstant(Stream* stream, absl::Span<const uint8_t> content) {
-    return absl::UnimplementedError("Not Implemented");
-  }
-
   // Synchronously allocates size bytes on the underlying platform and returns
   // a DeviceAddressBase representing that allocation. In the case of failure,
   // nullptr is returned.
@@ -255,6 +248,9 @@ class StreamExecutor {
   virtual absl::StatusOr<uint64_t> GetCollectiveMemoryGranularity() const {
     return absl::UnimplementedError("Not implemented for this executor.");
   }
+
+  // Returns whether this device supports hardware multicast memory.
+  virtual bool is_multicast_supported() const { return false; }
 
   virtual bool HostMemoryUnregister(void* location) { return false; };
   virtual bool HostMemoryRegister(void* location, uint64_t size) {

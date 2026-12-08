@@ -381,18 +381,33 @@ bool IsElementwiseOpSupportedByYnn(const HloInstruction* hlo) {
     return false;
   }
 
+  const bool is_8bit_int =
+      hlo->shape().element_type() == S8 || hlo->shape().element_type() == U8;
+
   switch (hlo->operand_count()) {
     case 1:
+      // YNNPACK computes 8-bit integer unary ops in fp32 and saturates the
+      // result, e.g. negate(s8(-128)) gives 127 instead of -128.
+      if (is_8bit_int && hlo->opcode() != HloOpcode::kConvert &&
+          hlo->opcode() != HloOpcode::kSign) {
+        return false;
+      }
       return YnnUnaryOperator(hlo->opcode()).ok();
     case 2:
+      // YNNPACK's 8-bit integer arithmetic saturates and its integer division
+      // rounds, while XLA's integer arithmetic wraps and its division
+      // truncates. Only maximum and minimum give the same results.
+      if (is_8bit_int && hlo->opcode() != HloOpcode::kMaximum &&
+          hlo->opcode() != HloOpcode::kMinimum) {
+        return false;
+      }
       return YnnBinaryOperator(hlo->opcode()).ok();
     default:
       return false;
   }
 }
 
-absl::StatusOr<bool> IsDotSupportedByYnn(const HloInstruction* hlo,
-                                         bool allow_non_canonical_lhs) {
+absl::StatusOr<bool> IsDotSupportedByYnn(const HloInstruction* hlo) {
   CHECK_EQ(hlo->opcode(), HloOpcode::kDot);
   if (!CheckOperandCount(hlo, 2)) {
     return false;
@@ -462,13 +477,8 @@ absl::StatusOr<bool> IsDotSupportedByYnn(const HloInstruction* hlo,
   }
 
   // YNNPACK supports transposing the inputs efficiently if possible (they will
-  // fuse with dot packing). The emitter can transpose a non-canonical LHS, but
-  // we don't fuse it yet except when m == 1 (where transposing LHS is a
-  // zero-copy alias).
-  // TODO(b/575584834): Enable non-canonical LHS once the regression is fixed.
-  if (!(dot_canonical_dims.lhs_canonical || dot_canonical_dims.m == 1 ||
-        allow_non_canonical_lhs) ||
-      dot_canonical_dims.lhs_column_major ||
+  // fuse with dot packing), including a non-canonical LHS.
+  if (dot_canonical_dims.lhs_column_major ||
       dot_canonical_dims.rhs_column_major) {
     return false;
   }
@@ -731,6 +741,21 @@ bool IsInstructionPreferredByYnn(const HloInstruction* instr) {
     }
   }
   return false;
+}
+
+void MarkConstantYnnFusionOperands(HloFusionInstruction* fusion) {
+  const HloComputation* computation = fusion->fused_instructions_computation();
+  for (const HloInstruction* param : computation->parameter_instructions()) {
+    HloInstruction* operand =
+        fusion->mutable_operand(param->parameter_number());
+    const HloInstruction* root = operand;
+    while (root->opcode() == HloOpcode::kBitcast) {
+      root = root->operand(0);
+    }
+    if (root->IsConstant() || IsConstant(root) || IsConstant(param)) {
+      SetConstant(operand);
+    }
+  }
 }
 
 uint32_t YnnFlags(const DebugOptions& debug_options) {

@@ -76,9 +76,13 @@ cc_library(
     name = "compilation_pipeline",
     srcs = ["compilation_pipeline.cc"],
     hdrs = ["compilation_pipeline.h"],
-    # tileiras, ptxas and libnvvm staged from the CUDA 13.3+ toolkit;
+    # tileiras, ptxas and libnvvm staged from the CUDA 13.4+ toolkit;
     # FindCudaExecutable("tileiras") picks them up from runfiles.
     data = if_google(if_cuda(["@local_config_cuda//cuda:runtime_tileiras"])),
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
     deps = [
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:semantic_version",
@@ -126,16 +130,16 @@ cc_library(
         "//xla/backends/gpu/codegen/kernels:custom_kernel",
         "//xla/backends/gpu/codegen/kernels:ptx_custom_kernel",
         "//xla/backends/gpu/runtime:custom_kernel_thunk",
+        "//xla/backends/gpu/runtime:gpu_constants",
         "//xla/backends/gpu/runtime:thunk",
+        "//xla/backends/gpu/thunk_emitter:kernel_reuse_cache",
+        "//xla/backends/gpu/thunk_emitter:thunk_emitter_context",
         "//xla/codegen/emitters:kernel_arguments",
         "//xla/hlo/ir:hlo",
         "//xla/mlir/utils:error_util",
         "//xla/service:dump",
         "//xla/service/gpu:backend_configs_cc",
-        "//xla/service/gpu:gpu_constants",
         "//xla/service/gpu:ir_emission_utils",
-        "//xla/service/gpu:ir_emitter_context",
-        "//xla/service/gpu:kernel_reuse_cache",
         "//xla/service/llvm_ir:llvm_util",
         "//xla/tools:hlo_decomposer_lib",
         "//xla/tsl/platform:env",
@@ -186,7 +190,7 @@ cc_library(
         "gpu",
     ],
     deps = [
-        "//xla/service/gpu:kernel_reuse_cache",
+        "//xla/backends/gpu/thunk_emitter:kernel_reuse_cache",
         "//xla/service/gpu:launch_dimensions",
         "//xla/stream_executor:launch_dim",
         "@com_google_absl//absl/log",
@@ -208,8 +212,8 @@ cc_library(
     deps = [
         "//xla/backends/gpu/codegen:fusion_emitter",
         "//xla/backends/gpu/runtime:thunk",
+        "//xla/backends/gpu/thunk_emitter:thunk_emitter_context",
         "//xla/hlo/ir:hlo",
-        "//xla/service/gpu:ir_emitter_context",
         "@com_google_absl//absl/status",
     ],
 )

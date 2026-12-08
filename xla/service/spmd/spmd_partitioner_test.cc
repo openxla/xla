@@ -23,6 +23,7 @@ limitations under the License.
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -30,13 +31,16 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/casts.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -47,22 +51,25 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/ir/replica_group.h"
 #include "xla/hlo/parser/hlo_parser.h"
+#include "xla/hlo/pass/hlo_pass_options.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/transforms/expanders/rng_expander.h"
+#include "xla/hlo/transforms/sharding_propagation.h"
 #include "xla/hlo/utils/hlo_matchers.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/layout_util.h"
+#include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/hlo_verifier.h"
-#include "xla/service/sharding_propagation.h"
 #include "xla/service/spmd/sharding_format_picker.h"
 #include "xla/service/spmd/spmd_prepare.h"
 #include "xla/shape.h"
 #include "xla/side_effect_util.h"
 #include "xla/tsl/platform/errors.h"
+#include "xla/types.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -754,6 +761,161 @@ ENTRY entry {
             IotaReplicaGroupList(
                 /*num_replica_groups=*/1, /*num_devices_per_group=*/4)
                 .flattened_replica_groups());
+}
+
+TEST_P(SpmdPartitioningTest, ZerolessFloatReplicationBitcastsViaU8) {
+  auto verify_zero_masked_u8_all_reduce = [](const HloInstruction* ar,
+                                             const Literal& zero_lit,
+                                             int num_remote_shards) {
+    ASSERT_NE(ar, nullptr);
+    ASSERT_EQ(ar->opcode(), HloOpcode::kAllReduce);
+    EXPECT_THAT(
+        ar->to_apply()->root_instruction(),
+        AllOf(op::Shape("u8[]"), op::Add(op::Parameter(0), op::Parameter(1))));
+    HloEvaluator evaluator;
+    for (uint8_t raw_byte : {uint8_t{0x00}, uint8_t{0x7E}, uint8_t{0x7F},
+                             uint8_t{0x80}, uint8_t{0xFE}, uint8_t{0xFF}}) {
+      SCOPED_TRACE(static_cast<int>(raw_byte));
+      Literal acc = LiteralUtil::CreateR0<uint8_t>(raw_byte);
+      for (int remote = 0; remote < num_remote_shards; ++remote) {
+        evaluator.ResetVisitStates();
+        ASSERT_OK_AND_ASSIGN(
+            acc, evaluator.Evaluate(*ar->to_apply(), {&acc, &zero_lit}));
+      }
+      const auto out_e8m0 =
+          absl::bit_cast<tsl::float8_e8m0fnu>(acc.GetFirstElement<uint8_t>());
+      EXPECT_EQ(absl::bit_cast<uint8_t>(out_e8m0), raw_byte);
+    }
+  };
+
+  {
+    SCOPED_TRACE("single_device_broadcast_f8e8m0fnu");
+    constexpr absl::string_view kHlo = R"(
+HloModule module
+
+ENTRY entry {
+  %param = f8e8m0fnu[4,2] parameter(0), sharding={maximal device=0}
+  ROOT %copy = f8e8m0fnu[4,2] copy(%param), sharding={replicated}
+})";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/4));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    ASSERT_THAT(
+        root,
+        op::Copy(AllOf(
+            op::Shape("f8e8m0fnu[4,2]"),
+            op::BitcastConvert(AllOf(
+                op::Shape("u8[4,2]"),
+                op::AllReduce(op::Select(
+                    op::Broadcast(op::Compare()),
+                    AllOf(op::Shape("u8[4,2]"),
+                          op::BitcastConvert(op::Parameter(0))),
+                    op::Broadcast(op::Constant(LiteralUtil::Zero(U8))))))))));
+    const HloInstruction* ar = root->operand(0)->operand(0);
+    const Literal& zero_lit = ar->operand(0)->operand(2)->operand(0)->literal();
+    verify_zero_masked_u8_all_reduce(ar, zero_lit, /*num_remote_shards=*/3);
+  }
+
+  {
+    SCOPED_TRACE("tiled_broadcast_dim_f8e8m0fnu");
+    constexpr absl::string_view kHlo = R"(
+HloModule module
+
+ENTRY entry {
+  %param = f8e8m0fnu[4,1] parameter(0), sharding={devices=[2,2]<=[4]}
+  ROOT %copy = f8e8m0fnu[4,1] copy(%param), sharding={replicated}
+})";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/4));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    EXPECT_THAT(
+        root,
+        op::Copy(AllOf(op::Shape("f8e8m0fnu[4,1]"),
+                       op::AllGather(AllOf(
+                           op::Shape("f8e8m0fnu[2,1]"),
+                           op::BitcastConvert(AllOf(
+                               op::Shape("u8[2,1]"),
+                               op::AllReduce(op::Select(
+                                   op::Broadcast(op::Compare()),
+                                   AllOf(op::Shape("u8[2,1]"),
+                                         op::BitcastConvert(op::Parameter(0))),
+                                   op::Broadcast(op::Constant(
+                                       LiteralUtil::Zero(U8))))))))))));
+  }
+
+  {
+    SCOPED_TRACE("dus_all_reduce_uneven_dim_f8e8m0fnu");
+    constexpr absl::string_view kHlo = R"(
+HloModule module
+
+ENTRY entry {
+  %param = f8e8m0fnu[3,2] parameter(0), sharding={devices=[8,1]<=[8]}
+  ROOT %copy = f8e8m0fnu[3,2] copy(%param), sharding={replicated}
+})";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/8));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    auto u8_zero = op::Constant(LiteralUtil::Zero(U8));
+    auto padded_shard = AllOf(
+        op::Shape("u8[1,2]"),
+        op::Select(
+            _,
+            AllOf(op::Shape("u8[1,2]"), op::BitcastConvert(op::Parameter(0))),
+            op::Broadcast(u8_zero)));
+    ASSERT_THAT(root,
+                op::Copy(AllOf(
+                    op::Shape("f8e8m0fnu[3,2]"),
+                    op::BitcastConvert(AllOf(
+                        op::Shape("u8[3,2]"),
+                        op::AllReduce(op::DynamicUpdateSlice(
+                            op::Broadcast(u8_zero), padded_shard, _, _)))))));
+    const HloInstruction* ar = root->operand(0)->operand(0);
+    const Literal& zero_lit = ar->operand(0)->operand(0)->operand(0)->literal();
+    verify_zero_masked_u8_all_reduce(ar, zero_lit, /*num_remote_shards=*/7);
+  }
+
+  {
+    SCOPED_TRACE("partial_replicate_dus_ar_and_f32_unchanged");
+    constexpr absl::string_view kE8M0Hlo = R"(
+HloModule module
+
+ENTRY entry {
+  %param = f8e8m0fnu[2,4] parameter(0), sharding={devices=[4,2]<=[8]}
+  ROOT %copy = f8e8m0fnu[2,4] copy(%param),
+    sharding={devices=[1,2,4]<=[2,4]T(1,0) last_tile_dim_replicate}
+})";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> e8m0_module,
+                         PartitionComputation(kE8M0Hlo, /*num_devices=*/8));
+    auto u8_zero = op::Constant(LiteralUtil::Zero(U8));
+    EXPECT_THAT(e8m0_module->entry_computation()->root_instruction(),
+                op::Copy(AllOf(
+                    op::Shape("f8e8m0fnu[2,2]"),
+                    op::BitcastConvert(AllOf(
+                        op::Shape("u8[2,2]"),
+                        op::AllReduce(op::DynamicUpdateSlice(
+                            op::Broadcast(u8_zero),
+                            op::Select(_,
+                                       op::BitcastConvert(op::CollectivePermute(
+                                           op::Parameter(0))),
+                                       op::Broadcast(u8_zero)),
+                            _, _)))))));
+
+    constexpr absl::string_view kF32Hlo = R"(
+HloModule module
+
+ENTRY entry {
+  %param = f32[2,4] parameter(0), sharding={devices=[4,2]<=[8]}
+  ROOT %copy = f32[2,4] copy(%param), sharding={replicated}
+})";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> f32_module,
+                         PartitionComputation(kF32Hlo, /*num_devices=*/8));
+    EXPECT_EQ(NumOfInstructions(f32_module->entry_computation(),
+                                HloOpcode::kBitcastConvert),
+              0);
+  }
 }
 
 TEST_P(SpmdPartitioningTest, TiledToSingleDevice) {
@@ -1920,6 +2082,116 @@ ENTRY entry {
                           op::ReduceWindow(dim1_resharded, op::Constant())));
 }
 
+TEST_P(SpmdPartitioningTest, VariadicReduceWindowMismatchedTupleSharding) {
+  {
+    SCOPED_TRACE("permuted_2d_tuple_sharding");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+argmax {
+  v0 = f32[] parameter(0)
+  i0 = s32[] parameter(1)
+  v1 = f32[] parameter(2)
+  i1 = s32[] parameter(3)
+  cmp = pred[] compare(v0, v1), direction=GE
+  v = f32[] select(cmp, v0, v1)
+  i = s32[] select(cmp, i0, i1)
+  ROOT out = (f32[], s32[]) tuple(v, i)
+}
+
+ENTRY entry {
+  p0 = f32[8,8] parameter(0), sharding={devices=[2,2]<=[4]}
+  p1 = s32[8,8] parameter(1), sharding={devices=[2,2]<=[2,2]T(1,0)}
+  init0 = f32[] constant(-inf)
+  init1 = s32[] constant(-1)
+  ROOT rw = (f32[4,4], s32[4,4]) reduce-window(p0, p1, init0, init1),
+    window={size=2x2 stride=2x2}, to_apply=argmax,
+    sharding={{devices=[2,2]<=[4]}, {devices=[2,2]<=[2,2]T(1,0)}}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/4));
+    const HloComputation* entry = module->entry_computation();
+    EXPECT_EQ(NumOfInstructions(entry, HloOpcode::kCollectivePermute), 2);
+    auto rw = AllOf(op::Shape("(f32[2,2], s32[2,2])"),
+                    op::ReduceWindow(op::Parameter(0),
+                                     op::CollectivePermute(op::Parameter(1)),
+                                     op::Constant(), op::Constant()));
+    EXPECT_THAT(
+        entry->root_instruction(),
+        AllOf(op::Shape("(f32[2,2], s32[2,2])"),
+              op::Tuple(op::GetTupleElement(rw, 0),
+                        op::CollectivePermute(op::GetTupleElement(rw, 1)))));
+  }
+  {
+    SCOPED_TRACE("mixed_replicated_and_partially_tiled_tuple_sharding");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+argmax {
+  v0 = f32[] parameter(0)
+  i0 = s32[] parameter(1)
+  v1 = f32[] parameter(2)
+  i1 = s32[] parameter(3)
+  cmp = pred[] compare(v0, v1), direction=GE
+  v = f32[] select(cmp, v0, v1)
+  i = s32[] select(cmp, i0, i1)
+  ROOT out = (f32[], s32[]) tuple(v, i)
+}
+
+ENTRY entry {
+  p0 = f32[8,8] parameter(0),
+    sharding={devices=[2,1,2]<=[4] last_tile_dim_replicate}
+  p1 = s32[8,8] parameter(1), sharding={devices=[2,2]<=[4]}
+  init0 = f32[] constant(-inf)
+  init1 = s32[] constant(-1)
+  ROOT rw = (f32[4,4], s32[4,4]) reduce-window(p0, p1, init0, init1),
+    window={size=2x2 stride=2x2}, to_apply=argmax,
+    sharding={{replicated}, {devices=[2,2]<=[4]}}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/4));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    EXPECT_THAT(root,
+                AllOf(op::Shape("(f32[4,4], s32[2,2])"),
+                      op::Tuple(_, op::GetTupleElement(
+                                       op::ReduceWindow(_, _, _, _), 1))));
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
+       VariadicReduceWindowBaseDilationDynamicSliceOnOutput) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+add_pair {
+  v0 = f32[] parameter(0)
+  i0 = s32[] parameter(1)
+  v1 = f32[] parameter(2)
+  i1 = s32[] parameter(3)
+  ROOT out = (f32[], s32[]) tuple(f32[] add(v0, v1), s32[] add(i0, i1))
+}
+
+ENTRY entry {
+  p0 = f32[6] parameter(0), sharding={devices=[2]<=[2]}
+  p1 = s32[6] parameter(1), sharding={replicated}
+  init0 = f32[] constant(0)
+  init1 = s32[] constant(0)
+  ROOT rw = (f32[10], s32[10]) reduce-window(p0, p1, init0, init1),
+    window={size=2 lhs_dilate=2}, to_apply=add_pair,
+    sharding={{devices=[2]<=[2]}, {replicated}}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(kHlo, /*num_devices=*/2));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  auto rw = op::ReduceWindow(_, _, op::Constant(), op::Constant());
+  EXPECT_THAT(root,
+              AllOf(op::Shape("(f32[5], s32[10])"),
+                    op::Tuple(op::DynamicSlice(op::GetTupleElement(rw, 0), _),
+                              op::AllGather(op::DynamicSlice(
+                                  op::GetTupleElement(rw, 1), _)))));
+}
+
 TEST_P(SpmdPartitioningTest, ConvolutionLhsTiledRhsReplicated) {
   absl::string_view hlo_string = R"(
 HloModule module
@@ -2221,6 +2493,429 @@ ENTRY entry {
   }
 }
 
+TEST_P(SpmdPartitioningTest,
+       ConvolutionTiledOutputRhsNonContractingBaseDilationValueParity) {
+  static constexpr absl::string_view kHlos[] = {
+      R"hlo(HloModule m
+ENTRY e { %l = f32[1,1,6,1] parameter(0), sharding={devices=[1,1,2,1,2]<=[4] last_tile_dim_replicate}  %r = f32[1,1,3,2] parameter(1), sharding={replicated}  ROOT %c = f32[1,1,14,2] convolution(%l, %r), dim_labels=bf01_oi01->bf01, window={size=3x2 pad=2_3x1_1 lhs_dilate=2x1 rhs_reversal=1x1}, sharding={devices=[1,1,2,2]<=[4]} })hlo",
+      R"hlo(HloModule m
+ENTRY e { %l = bf16[1,1,6,1] parameter(0), sharding={devices=[1,1,2,1,2]<=[4] last_tile_dim_replicate}  %r = bf16[1,1,3,2] parameter(1), sharding={replicated}  ROOT %c = bf16[1,1,14,2] convolution(%l, %r), dim_labels=bf01_oi01->bf01, window={size=3x2 pad=2_3x1_1 lhs_dilate=2x1 rhs_reversal=1x1}, sharding={devices=[1,1,2,2]<=[4]} })hlo",
+  };
+  const auto first_cp = [](HloModule* m) -> HloInstruction* {
+    auto post = m->entry_computation()->MakeInstructionPostOrder();
+    auto it =
+        absl::c_find_if(post, HloPredicateIsOp<HloOpcode::kCollectivePermute>);
+    return it == post.end() ? nullptr : *it;
+  };
+  for (const absl::string_view hlo : kHlos) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_mod,
+                         ParseAndReturnVerifiedModule(hlo));
+    const PrimitiveType ty = ref_mod->result_shape().element_type();
+    SCOPED_TRACE(PrimitiveType_Name(ty));
+    ASSERT_OK_AND_ASSIGN(
+        Literal lhs_lit,
+        LiteralUtil::CreateR4<float>({{{{1}, {2}, {3}, {4}, {5}, {6}}}})
+            .Convert(ty));
+    ASSERT_OK_AND_ASSIGN(
+        Literal rhs_lit,
+        LiteralUtil::CreateR4<float>({{{{1, 2}, {3, 4}, {5, 6}}}}).Convert(ty));
+    ASSERT_OK_AND_ASSIGN(Literal expected, HloEvaluator().Evaluate(
+                                               *ref_mod, {&lhs_lit, &rhs_lit}));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(hlo, /*num_devices=*/4));
+    const HloInstruction* conv =
+        FindInstruction(module.get(), HloOpcode::kConvolution);
+    ASSERT_NE(conv, nullptr);
+    EXPECT_EQ(conv->shape().dimensions(3), 1);
+    EXPECT_EQ(conv->window().dimensions(1).size(), 2);
+    EXPECT_EQ(conv->window().dimensions(1).padding_low(), 0);
+    EXPECT_EQ(conv->window().dimensions(1).padding_high(), 0);
+    std::vector<std::unique_ptr<HloModule>> dev_mods(4);
+    std::vector<Literal> lhs_shards(4);
+    for (int64_t d = 0; d < 4; ++d) {
+      lhs_shards[d] =
+          lhs_lit.Slice({0, 0, (d / 2) * 3, 0}, {1, 1, (d / 2 + 1) * 3, 1});
+      dev_mods[d] = module->Clone();
+      for (HloInstruction* inst :
+           dev_mods[d]->entry_computation()->MakeInstructionPostOrder()) {
+        if (inst->opcode() == HloOpcode::kPartitionId) {
+          ASSERT_OK(dev_mods[d]->entry_computation()->ReplaceWithNewInstruction(
+              inst, HloInstruction::CreateConstant(
+                        LiteralUtil::CreateR0<uint32_t>(d))));
+        }
+      }
+    }
+    while (first_cp(dev_mods[0].get()) != nullptr) {
+      std::vector<Literal> src_vals(4), dst_vals(4);
+      for (int64_t d = 0; d < 4; ++d) {
+        HloComputation* entry = dev_mods[d]->entry_computation();
+        HloInstruction* cp = first_cp(dev_mods[d].get());
+        dst_vals[d] = Literal::CreateFromShape(cp->shape());
+        ASSERT_OK_AND_ASSIGN(
+            src_vals[d], HloEvaluator().Evaluate(
+                             cp->operand(0), {}, true,
+                             {{entry->parameter_instruction(0), &lhs_shards[d]},
+                              {entry->parameter_instruction(1), &rhs_lit}}));
+      }
+      for (const auto& [src, dst] :
+           first_cp(dev_mods[0].get())->source_target_pairs()) {
+        dst_vals[dst] = src_vals[src].Clone();
+      }
+      for (int64_t d = 0; d < 4; ++d) {
+        ASSERT_OK(dev_mods[d]->entry_computation()->ReplaceWithNewInstruction(
+            first_cp(dev_mods[d].get()),
+            HloInstruction::CreateConstant(std::move(dst_vals[d]))));
+      }
+    }
+    for (int64_t d = 0; d < 4; ++d) {
+      SCOPED_TRACE(d);
+      ASSERT_OK_AND_ASSIGN(
+          Literal actual,
+          HloEvaluator().Evaluate(*dev_mods[d], {&lhs_shards[d], &rhs_lit}));
+      EXPECT_EQ(actual, expected.Slice({0, 0, (d / 2) * 7, d % 2},
+                                       {1, 1, (d / 2 + 1) * 7, d % 2 + 1}));
+    }
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
+       ConvolutionRhsNonContractingWindowedAndUnshardedLhsVariants) {
+  struct Case {
+    absl::string_view name, conv_shape, hlo;
+    int64_t num_devices, exp_size, exp_pad;
+  };
+  static constexpr Case kCases[] = {
+      {"no_dyn_slice_2x2", "f32[1,1,5,4]", R"hlo(HloModule m
+ENTRY e { %l = f32[1,1,8,1] parameter(0), sharding={devices=[1,1,2,1,2]<=[4] last_tile_dim_replicate}  %r = f32[1,1,3,8] parameter(1), sharding={replicated}  ROOT %c = f32[1,1,10,8] convolution(%l, %r), dim_labels=bf01_oi01->bf01, window={size=3x8 pad=2_2x7_7 rhs_reversal=1x1}, sharding={devices=[1,1,2,2]<=[4]} })hlo",
+       4, 8, 0},
+      {"dot_style_lhs_size1", "f32[1,1,6,4]", R"hlo(HloModule m
+ENTRY e { %l = f32[1,1,4,1] parameter(0), sharding={replicated}  %r = f32[1,1,2,8] parameter(1), sharding={devices=[1,1,1,2]<=[2]}  ROOT %c = f32[1,1,6,8] convolution(%l, %r), dim_labels=bf01_oi01->bf01, window={size=2x8 pad=0_0x7_7 lhs_dilate=2x1 rhs_reversal=0x1}, sharding={devices=[1,1,1,2]<=[2]} })hlo",
+       2, 4, 3},
+      {"nested_dot_group_then_tiled_output", "f32[1,1,8,1]", R"hlo(HloModule m
+ENTRY e { %l = f32[1,1,6,1] parameter(0), sharding={devices=[1,1,2,1,4]<=[8] last_tile_dim_replicate}  %r = f32[2,1,3,2] parameter(1), sharding={devices=[2,1,1,1,4]<=[8] last_tile_dim_replicate}  ROOT %c = f32[1,2,14,2] convolution(%l, %r), dim_labels=bf01_oi01->bf01, window={size=3x2 pad=2_3x1_1 lhs_dilate=2x1 rhs_reversal=1x1}, sharding={devices=[1,2,2,2]<=[8]} })hlo",
+       8, 2, 0},
+  };
+  for (const Case& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(tc.hlo, tc.num_devices));
+    const HloInstruction* conv =
+        FindInstruction(module.get(), HloOpcode::kConvolution);
+    ASSERT_NE(conv, nullptr);
+    EXPECT_THAT(conv, op::Shape(tc.conv_shape));
+    EXPECT_EQ(conv->window().dimensions(1).size(), tc.exp_size);
+    EXPECT_EQ(conv->window().dimensions(1).padding_low(), tc.exp_pad);
+    EXPECT_EQ(conv->window().dimensions(1).padding_high(), tc.exp_pad);
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
+       ConvolutionTiledOutputBatchGroupCountOutputBatchSharded) {
+  const auto first_collective = [](HloModule* m) -> HloInstruction* {
+    auto post = m->entry_computation()->MakeInstructionPostOrder();
+    auto it = absl::c_find_if(post, [](const HloInstruction* inst) {
+      return inst->opcode() == HloOpcode::kCollectivePermute ||
+             inst->opcode() == HloOpcode::kAllGather;
+    });
+    return it == post.end() ? nullptr : *it;
+  };
+  const auto verify_value_parity = [&](absl::string_view name,
+                                       absl::string_view hlo,
+                                       const Literal& lhs_f32,
+                                       const Literal& rhs_f32,
+                                       int64_t expected_bgc,
+                                       int64_t expected_fgc,
+                                       bool expect_collectives) {
+    SCOPED_TRACE(name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_mod,
+                         ParseAndReturnVerifiedModule(hlo));
+    const PrimitiveType ty = ref_mod->result_shape().element_type();
+    ASSERT_OK_AND_ASSIGN(Literal lhs_lit, lhs_f32.Convert(ty));
+    ASSERT_OK_AND_ASSIGN(Literal rhs_lit, rhs_f32.Convert(ty));
+    ASSERT_OK_AND_ASSIGN(Literal expected, HloEvaluator().Evaluate(
+                                               *ref_mod, {&lhs_lit, &rhs_lit}));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(hlo, /*num_devices=*/4));
+    const HloInstruction* conv =
+        FindInstruction(module.get(), HloOpcode::kConvolution);
+    ASSERT_NE(conv, nullptr);
+    EXPECT_EQ(conv->batch_group_count(), expected_bgc);
+    EXPECT_EQ(conv->feature_group_count(), expected_fgc);
+
+    const HloSharding& lhs_sharding =
+        ref_mod->entry_computation()->parameter_instruction(0)->sharding();
+    const HloSharding& rhs_sharding =
+        ref_mod->entry_computation()->parameter_instruction(1)->sharding();
+    const HloSharding& out_sharding =
+        ref_mod->entry_computation()->root_instruction()->sharding();
+    std::vector<Literal> dev_lhs(4), dev_rhs(4);
+    std::vector<std::unique_ptr<HloModule>> dev_mods(4);
+    for (int64_t d = 0; d < 4; ++d) {
+      dev_lhs[d] =
+          lhs_lit.Slice(lhs_sharding.TileOffsetForDevice(lhs_lit.shape(), d),
+                        lhs_sharding.TileLimitForDevice(lhs_lit.shape(), d));
+      dev_rhs[d] =
+          rhs_lit.Slice(rhs_sharding.TileOffsetForDevice(rhs_lit.shape(), d),
+                        rhs_sharding.TileLimitForDevice(rhs_lit.shape(), d));
+      dev_mods[d] = module->Clone();
+      for (HloInstruction* inst :
+           dev_mods[d]->entry_computation()->MakeInstructionPostOrder()) {
+        if (inst->opcode() == HloOpcode::kPartitionId) {
+          ASSERT_OK(dev_mods[d]->entry_computation()->ReplaceWithNewInstruction(
+              inst, HloInstruction::CreateConstant(
+                        LiteralUtil::CreateR0<uint32_t>(d))));
+        }
+      }
+    }
+
+    int64_t collective_count = 0;
+    while (HloInstruction* coll = first_collective(dev_mods[0].get())) {
+      ++collective_count;
+      std::vector<Literal> src_vals(4);
+      for (int64_t d = 0; d < 4; ++d) {
+        HloComputation* entry = dev_mods[d]->entry_computation();
+        HloInstruction* dev_coll = first_collective(dev_mods[d].get());
+        ASSERT_NE(dev_coll, nullptr);
+        ASSERT_OK_AND_ASSIGN(
+            src_vals[d], HloEvaluator().Evaluate(
+                             dev_coll->operand(0), {}, true,
+                             {{entry->parameter_instruction(0), &dev_lhs[d]},
+                              {entry->parameter_instruction(1), &dev_rhs[d]}}));
+      }
+      if (coll->opcode() == HloOpcode::kCollectivePermute) {
+        std::vector<Literal> dst_vals(4);
+        for (int64_t d = 0; d < 4; ++d) {
+          dst_vals[d] = Literal::CreateFromShape(coll->shape());
+        }
+        for (const auto& [src, dst] : coll->source_target_pairs()) {
+          dst_vals[dst] = src_vals[src].Clone();
+        }
+        for (int64_t d = 0; d < 4; ++d) {
+          ASSERT_OK(dev_mods[d]->entry_computation()->ReplaceWithNewInstruction(
+              first_collective(dev_mods[d].get()),
+              HloInstruction::CreateConstant(std::move(dst_vals[d]))));
+        }
+      } else {
+        ASSERT_EQ(coll->opcode(), HloOpcode::kAllGather);
+        const auto* ag = Cast<HloAllGatherInstruction>(coll);
+        const int64_t ag_dim = ag->all_gather_dimension();
+        std::vector<std::vector<int64_t>> groups;
+        if (ag->device_list()->replica_groups().empty()) {
+          groups.push_back({0, 1, 2, 3});
+        } else {
+          for (const ReplicaGroup& rg : ag->device_list()->replica_groups()) {
+            groups.emplace_back(rg.replica_ids().begin(),
+                                rg.replica_ids().end());
+          }
+        }
+        for (const std::vector<int64_t>& group : groups) {
+          for (int64_t dst : group) {
+            HloComputation* entry = dev_mods[dst]->entry_computation();
+            HloInstruction* dev_ag = first_collective(dev_mods[dst].get());
+            std::vector<HloInstruction*> concat_operands;
+            concat_operands.reserve(group.size());
+            for (int64_t src : group) {
+              concat_operands.push_back(entry->AddInstruction(
+                  HloInstruction::CreateConstant(src_vals[src].Clone())));
+            }
+            ASSERT_OK(entry->ReplaceWithNewInstruction(
+                dev_ag, HloInstruction::CreateConcatenate(
+                            dev_ag->shape(), concat_operands, ag_dim)));
+          }
+        }
+      }
+    }
+    if (expect_collectives) {
+      EXPECT_GT(collective_count, 0);
+    }
+
+    for (int64_t d = 0; d < 4; ++d) {
+      SCOPED_TRACE(d);
+      ASSERT_OK_AND_ASSIGN(
+          Literal actual,
+          HloEvaluator().Evaluate(*dev_mods[d], {&dev_lhs[d], &dev_rhs[d]}));
+      EXPECT_EQ(actual.shape().dimensions(),
+                out_sharding.TileShape(expected.shape()).dimensions());
+      std::vector<int64_t> out_offset =
+          out_sharding.TileOffsetForDevice(expected.shape(), d);
+      std::vector<int64_t> out_limit =
+          out_sharding.TileLimitForDevice(expected.shape(), d);
+      bool empty_tile = false;
+      std::vector<int64_t> valid_sizes(out_offset.size());
+      for (size_t i = 0; i < out_offset.size(); ++i) {
+        valid_sizes[i] = out_limit[i] - out_offset[i];
+        if (valid_sizes[i] == 0) {
+          empty_tile = true;
+        }
+      }
+      if (empty_tile) {
+        continue;
+      }
+      Literal actual_valid = actual.Slice(
+          std::vector<int64_t>(valid_sizes.size(), 0), valid_sizes);
+      EXPECT_EQ(actual_valid, expected.Slice(out_offset, out_limit));
+    }
+  };
+
+  const Literal lhs_4x1x4 = LiteralUtil::CreateR3<float>(
+      {{{1, 2, 3, 4}}, {{5, 6, 7, 8}}, {{9, 10, 11, 12}}, {{13, 14, 15, 16}}});
+  const Literal lhs_2x1x4 =
+      LiteralUtil::CreateR3<float>({{{1, 2, 3, 4}}, {{5, 6, 7, 8}}});
+  const Literal rhs_2x1x3 =
+      LiteralUtil::CreateR3<float>({{{1, 2, 3}}, {{4, 5, 6}}});
+  const Literal rhs_2x1x1 = LiteralUtil::CreateR3<float>({{{2}}, {{5}}});
+  const Literal lhs_1x4x4 = LiteralUtil::CreateR3<float>(
+      {{{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12}, {13, 14, 15, 16}}});
+  const Literal rhs_4x2x1 = LiteralUtil::CreateR3<float>(
+      {{{1}, {2}}, {{3}, {4}}, {{5}, {6}}, {{7}, {8}}});
+
+  verify_value_parity("replicated_lhs_dilated_f32",
+                      R"hlo(HloModule conv_bgc_out_batch_f32
+ENTRY e {
+  %l = f32[4,1,4] parameter(0), sharding={replicated}
+  %r = f32[2,1,3] parameter(1), sharding={replicated}
+  ROOT %c = f32[2,2,6] convolution(%l, %r),
+    dim_labels=bf0_oi0->bf0, window={size=3 pad=0_1 lhs_dilate=2},
+    batch_group_count=2, sharding={devices=[2,1,2]<=[4]}
+})hlo",
+                      lhs_4x1x4, rhs_2x1x3, /*expected_bgc=*/2,
+                      /*expected_fgc=*/1,
+                      /*expect_collectives=*/false);
+
+  verify_value_parity("replicated_lhs_dilated_bf16",
+                      R"hlo(HloModule conv_bgc_out_batch_bf16
+ENTRY e {
+  %l = bf16[4,1,4] parameter(0), sharding={replicated}
+  %r = bf16[2,1,3] parameter(1), sharding={replicated}
+  ROOT %c = bf16[2,2,6] convolution(%l, %r),
+    dim_labels=bf0_oi0->bf0, window={size=3 pad=0_1 lhs_dilate=2},
+    batch_group_count=2, sharding={devices=[2,1,2]<=[4]}
+})hlo",
+                      lhs_4x1x4, rhs_2x1x3, /*expected_bgc=*/2,
+                      /*expected_fgc=*/1,
+                      /*expect_collectives=*/false);
+
+  verify_value_parity("spatial_lhs_dilated_value_parity",
+                      R"hlo(HloModule conv_bgc_spatial_lhs_value_parity_f32
+ENTRY e {
+  %l = f32[4,1,4] parameter(0),
+    sharding={devices=[1,1,2,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+  %r = f32[2,1,3] parameter(1), sharding={replicated}
+  ROOT %c = f32[2,2,6] convolution(%l, %r),
+    dim_labels=bf0_oi0->bf0, window={size=3 pad=0_1 lhs_dilate=2},
+    batch_group_count=2, sharding={devices=[2,1,2]<=[4]}
+})hlo",
+                      lhs_4x1x4, rhs_2x1x3, /*expected_bgc=*/2,
+                      /*expected_fgc=*/1,
+                      /*expect_collectives=*/true);
+
+  verify_value_parity("window_size1_bgc_out_batch_sharded",
+                      R"hlo(HloModule conv_bgc_window1_out_batch_f32
+ENTRY e {
+  %l = f32[4,1,4] parameter(0), sharding={replicated}
+  %r = f32[2,1,1] parameter(1), sharding={replicated}
+  ROOT %c = f32[2,2,4] convolution(%l, %r),
+    dim_labels=bf0_oi0->bf0, window={size=1},
+    batch_group_count=2, sharding={devices=[2,1,2]<=[4]}
+})hlo",
+                      lhs_4x1x4, rhs_2x1x1, /*expected_bgc=*/2,
+                      /*expected_fgc=*/1,
+                      /*expect_collectives=*/false);
+
+  verify_value_parity("window_size1_bgc_out_batch_size1",
+                      R"hlo(HloModule conv_bgc_window1_out_batch_size1_f32
+ENTRY e {
+  %l = f32[2,1,4] parameter(0), sharding={replicated}
+  %r = f32[2,1,1] parameter(1), sharding={replicated}
+  ROOT %c = f32[1,2,4] convolution(%l, %r),
+    dim_labels=bf0_oi0->bf0, window={size=1},
+    batch_group_count=2, sharding={devices=[2,1,2]<=[4]}
+})hlo",
+                      lhs_2x1x4, rhs_2x1x1, /*expected_bgc=*/2,
+                      /*expected_fgc=*/1,
+                      /*expect_collectives=*/false);
+
+  verify_value_parity("window_size1_fgc_out_feature_sharded",
+                      R"hlo(HloModule conv_fgc_window1_out_feature_f32
+ENTRY e {
+  %l = f32[1,4,4] parameter(0), sharding={replicated}
+  %r = f32[4,2,1] parameter(1), sharding={replicated}
+  ROOT %c = f32[1,4,4] convolution(%l, %r),
+    dim_labels=bf0_oi0->bf0, window={size=1},
+    feature_group_count=2, sharding={devices=[1,2,2]<=[4]}
+})hlo",
+                      lhs_1x4x4, rhs_4x2x1, /*expected_bgc=*/1,
+                      /*expected_fgc=*/2,
+                      /*expect_collectives=*/false);
+
+  struct FallbackCase {
+    absl::string_view name, root_shape, hlo;
+  };
+  static constexpr FallbackCase kFallbackCases[] = {
+      {"spatial_lhs_dilated", "f32[2,2,7]",
+       R"hlo(HloModule conv_bgc_spatial_lhs_out_batch_f32
+ENTRY e {
+  %l = f32[8,1,8] parameter(0),
+    sharding={devices=[1,1,2,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+  %r = f32[2,1,3] parameter(1), sharding={replicated}
+  ROOT %c = f32[4,2,14] convolution(%l, %r),
+    dim_labels=bf0_oi0->bf0, window={size=3 pad=0_1 lhs_dilate=2},
+    batch_group_count=2, sharding={devices=[2,1,2]<=[4]}
+})hlo"},
+      {"depthwise_bwd_out_batch_size1", "f32[1,2,7]",
+       R"hlo(HloModule conv_bgc_tpu_depthwise_bwd_f32
+ENTRY e {
+  %l = f32[2,1,8] parameter(0),
+    sharding={devices=[1,1,2,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+  %r = f32[2,1,3] parameter(1), sharding={replicated}
+  ROOT %c = f32[1,2,14] convolution(%l, %r),
+    dim_labels=bf0_oi0->bf0, window={size=3 pad=0_1 lhs_dilate=2},
+    batch_group_count=2, sharding={devices=[2,1,2]<=[4]}
+})hlo"},
+      {"undilated_out_batch_sharded", "f32[1,2,2]",
+       R"hlo(HloModule conv_bgc_undilated_out_batch_f32
+ENTRY e {
+  %l = f32[4,1,4] parameter(0), sharding={replicated}
+  %r = f32[2,1,3] parameter(1), sharding={replicated}
+  ROOT %c = f32[2,2,4] convolution(%l, %r),
+    dim_labels=bf0_oi0->bf0, window={size=3 pad=1_1},
+    batch_group_count=2, sharding={devices=[2,1,2]<=[4]}
+})hlo"},
+  };
+  for (const FallbackCase& tc : kFallbackCases) {
+    SCOPED_TRACE(tc.name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> mod,
+                         PartitionComputation(tc.hlo, /*num_devices=*/4));
+    const HloInstruction* conv =
+        FindInstruction(mod.get(), HloOpcode::kConvolution);
+    ASSERT_NE(conv, nullptr);
+    EXPECT_EQ(conv->batch_group_count(), 2);
+    EXPECT_THAT(mod->entry_computation()->root_instruction(),
+                op::Shape(tc.root_shape));
+  }
+
+  constexpr absl::string_view kSpatialOnlyOutHlo =
+      R"hlo(HloModule conv_bgc_spatial_only_out_f32
+ENTRY e {
+  %l = f32[4,1,4] parameter(0), sharding={devices=[1,1,2]<=[2]}
+  %r = f32[2,1,3] parameter(1), sharding={replicated}
+  ROOT %c = f32[2,2,6] convolution(%l, %r),
+    dim_labels=bf0_oi0->bf0, window={size=3 pad=0_1 lhs_dilate=2},
+    batch_group_count=2, sharding={devices=[1,1,2]<=[2]}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> spatial_only_mod,
+      PartitionComputation(kSpatialOnlyOutHlo, /*num_devices=*/2));
+  const HloInstruction* spatial_only_conv =
+      FindInstruction(spatial_only_mod.get(), HloOpcode::kConvolution);
+  ASSERT_NE(spatial_only_conv, nullptr);
+  EXPECT_EQ(spatial_only_conv->batch_group_count(), 2);
+  EXPECT_THAT(spatial_only_conv, op::Shape("f32[2,2,4]"));
+  EXPECT_THAT(spatial_only_mod->entry_computation()->root_instruction(),
+              AllOf(op::DynamicSlice(spatial_only_conv, _, _, _),
+                    op::Shape("f32[2,2,3]")));
+}
+
 TEST_P(SpmdPartitioningTest, SelectAndScatterNoOverlap) {
   absl::string_view hlo_string = R"(
 HloModule module
@@ -2518,6 +3213,65 @@ ENTRY entry {
   EXPECT_THAT(root,
               AllOf(op::AllReduce(op::Convolution(lhs_masked, rhs_masked)),
                     op::Shape("f32[1,64,256]")));
+}
+
+TEST_P(SpmdPartitioningTest,
+       ConvolutionWindowReversalUnevenRhsReshard_HaloOnLhs) {
+  {
+    SCOPED_TRACE("feature_sharded_rhs_resharded_to_spatial");
+    constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[2,16,4] parameter(0), sharding={devices=[1,2,1]<=[2]}
+  %rhs = f32[3,4,4] parameter(1), sharding={devices=[1,2,1]<=[2]}
+  ROOT %conv = f32[2,14,4] convolution(%lhs, %rhs),
+    window={size=3 rhs_reversal=1}, dim_labels=b0f_0io->b0f,
+    sharding={replicated}
+})";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(hlo_string, /*num_devices=*/2));
+    const auto rhs_resharded = AllOf(
+        op::Shape("f32[2,4,4]"),
+        op::CollectivePermute(op::Reshape(op::Transpose(op::AllToAll(_)))));
+    const auto rhs_left_padded =
+        op::Concatenate(op::CollectivePermute(op::Slice(rhs_resharded)),
+                        op::Slice(rhs_resharded));
+    const auto rhs_masked =
+        AllOf(op::Shape("f32[2,4,4]"), op::Select(_, rhs_left_padded, _));
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                AllOf(op::AllReduce(op::Convolution(_, rhs_masked)),
+                      op::Shape("f32[2,14,4]")));
+  }
+  {
+    SCOPED_TRACE("uneven_partial_replicate_rhs_resharded_to_4_way");
+    constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[4,8,4] parameter(0), sharding={devices=[1,4,1]<=[4]}
+  %rhs = f32[7,4,4] parameter(1),
+    sharding={devices=[2,1,1,2]0,1,2,3 last_tile_dim_replicate}
+  ROOT %conv = f32[4,2,4] convolution(%lhs, %rhs),
+    window={size=7 rhs_reversal=1}, dim_labels=b0f_0io->b0f,
+    sharding={replicated}
+})";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(hlo_string, /*num_devices=*/4));
+    const auto rhs_resharded = AllOf(
+        op::Shape("f32[2,4,4]"),
+        op::CollectivePermute(op::DynamicSlice(op::Parameter(1), _, _, _)));
+    const auto rhs_left_padded =
+        op::Concatenate(op::CollectivePermute(op::Slice(rhs_resharded)),
+                        op::Slice(rhs_resharded));
+    const auto rhs_masked =
+        AllOf(op::Shape("f32[2,4,4]"), op::Select(_, rhs_left_padded, _));
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                AllOf(op::AllReduce(op::Convolution(_, rhs_masked)),
+                      op::Shape("f32[4,2,4]")));
+  }
 }
 
 TEST_P(SpmdPartitioningTest, DotLhsTiledRhsTiledWithReshard) {
@@ -2949,6 +3703,73 @@ ENTRY entry {
                             op::Shape("f32[128,9,14,512]")),
                       rhs)),
                   op::Shape("f32[3,3,512,512]")));
+}
+
+TEST_P(SpmdPartitioningTest,
+       ConvolutionLhsTiledRhsTiledCompactHaloMasksOutOfBounds) {
+  auto zero = op::Constant(LiteralUtil::CreateR0<float>(0));
+  auto shard_ordinal = op::Reshape(op::DynamicSlice(
+      op::Constant(LiteralUtil::CreateR1<int32_t>({0, 1, 2, 3})),
+      op::PartitionId()));
+  auto bound_lookup = [&](const std::vector<int32_t>& bounds) {
+    return op::Broadcast(op::Reshape(op::DynamicSlice(
+        op::Constant(LiteralUtil::CreateR1<int32_t>(bounds)), shard_ordinal)));
+  };
+  {
+    SCOPED_TRACE("halo_on_lhs");
+    constexpr absl::string_view kHloOnLhs = R"(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[1,1,24] parameter(0)
+  %lhs.copy = f32[1,1,24] copy(%lhs), sharding={devices=[1,1,4]<=[4]}
+  %rhs = f32[1,1,12] parameter(1)
+  %rhs.copy = f32[1,1,12] copy(%rhs), sharding={devices=[1,1,4]<=[4]}
+  ROOT %conv = f32[1,1,1] convolution(%lhs.copy, %rhs.copy),
+    window={size=12 pad=0_21 rhs_dilate=4}, dim_labels=bf0_oi0->bf0,
+    sharding={replicated}
+})";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHloOnLhs, /*num_devices=*/4));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    auto mask = op::And(op::Lt(op::Iota(), bound_lookup({9, 9, 0, -12})),
+                        op::Ge(op::Iota(), bound_lookup({0, 0, 9, 9})));
+    EXPECT_THAT(root, AllOf(op::AllReduce(op::Convolution(
+                                AllOf(op::Select(mask, _, op::Broadcast(zero)),
+                                      op::Shape("f32[1,1,9]")),
+                                op::Shape("f32[1,1,3]"))),
+                            op::Shape("f32[1,1,1]")));
+  }
+  {
+    SCOPED_TRACE("halo_on_rhs");
+    constexpr absl::string_view kHloOnRhs = R"(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[1,1,8] parameter(0)
+  %lhs.copy = f32[1,1,8] copy(%lhs), sharding={devices=[1,1,4]<=[4]}
+  %rhs = f32[1,1,8] parameter(1)
+  %rhs.copy = f32[1,1,8] copy(%rhs), sharding={devices=[1,1,4]<=[4]}
+  ROOT %conv = f32[1,1,1] convolution(%lhs.copy, %rhs.copy),
+    window={size=8 stride=6 pad=5_0}, dim_labels=bf0_oi0->bf0,
+    sharding={replicated}
+})";
+    SpmdPartitionerOptions options;
+    options.conv_halo_exchange_always_on_lhs = false;
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        PartitionComputation(kHloOnRhs, /*num_devices=*/4, options));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    auto mask = op::And(op::Lt(op::Iota(), bound_lookup({2, 1, -1, -3})),
+                        op::Ge(op::Iota(), bound_lookup({0, 0, 2, 2})));
+    EXPECT_THAT(root, AllOf(op::AllReduce(op::Convolution(
+                                op::Shape("f32[1,1,2]"),
+                                AllOf(op::Select(mask, _, op::Broadcast(zero)),
+                                      op::Shape("f32[1,1,2]")))),
+                            op::Shape("f32[1,1,1]")));
+  }
 }
 
 TEST_P(SpmdPartitioningTest, ConcatenateAlongNonPartitionedDimension) {
@@ -3471,6 +4292,100 @@ ENTRY entry {
 }
 
 TEST_P(SpmdPartitioningTest,
+       DifferentFrontendAttributesDoNotShareWindowReshardCache) {
+  struct TestCase {
+    absl::string_view name;
+    absl::string_view attr_key;
+    std::optional<absl::string_view> first_val;
+    std::optional<absl::string_view> second_val;
+    bool expect_shared;
+    absl::string_view hlo;
+  };
+  static constexpr TestCase kCases[] = {
+      {"halo_unannotated_then_annotated", "allow_excess_precision",
+       std::nullopt, "false", false, R"hlo(
+HloModule module
+ENTRY entry {
+  %p = bf16[15,128] parameter(0), sharding={devices=[2,1]<=[2]}
+  %z = bf16[] constant(0)
+  %pad0 = bf16[16,128] pad(%p, %z), padding=1_0x0_0, sharding={devices=[2,1]<=[2]}
+  %pad1 = bf16[16,128] pad(%p, %z), padding=1_0x0_0, sharding={devices=[2,1]<=[2]},
+    frontend_attributes={allow_excess_precision="false"}
+  ROOT %t = (bf16[16,128], bf16[16,128]) tuple(%pad0, %pad1),
+    sharding={{devices=[2,1]<=[2]}, {devices=[2,1]<=[2]}}
+})hlo"},
+      {"halo_annotated_then_unannotated", "allow_excess_precision", "false",
+       std::nullopt, false, R"hlo(
+HloModule module
+ENTRY entry {
+  %p = bf16[15,128] parameter(0), sharding={devices=[2,1]<=[2]}
+  %z = bf16[] constant(0)
+  %pad0 = bf16[16,128] pad(%p, %z), padding=1_0x0_0, sharding={devices=[2,1]<=[2]},
+    frontend_attributes={allow_excess_precision="false"}
+  %pad1 = bf16[16,128] pad(%p, %z), padding=1_0x0_0, sharding={devices=[2,1]<=[2]}
+  ROOT %t = (bf16[16,128], bf16[16,128]) tuple(%pad0, %pad1),
+    sharding={{devices=[2,1]<=[2]}, {devices=[2,1]<=[2]}}
+})hlo"},
+      {"uneven_must_fuse_not_shared", "MUST_FUSE", std::nullopt, "true", false,
+       R"hlo(
+HloModule module
+ENTRY entry {
+  %p = bf16[15,128] parameter(0), sharding={devices=[2,1]<=[2]}
+  %z = bf16[] constant(0)
+  %pad0 = bf16[16,128] pad(%p, %z), padding=0_1x0_0, sharding={devices=[2,1]<=[2]}
+  %pad1 = bf16[16,128] pad(%p, %z), padding=0_1x0_0, sharding={devices=[2,1]<=[2]},
+    frontend_attributes={MUST_FUSE="true"}
+  ROOT %t = (bf16[16,128], bf16[16,128]) tuple(%pad0, %pad1),
+    sharding={{devices=[2,1]<=[2]}, {devices=[2,1]<=[2]}}
+})hlo"},
+      {"uneven_all_padding_consumer_preserves_precision_attr",
+       "allow_excess_precision", std::nullopt, "false", false, R"hlo(
+HloModule module
+ENTRY entry {
+  %p = bf16[15,128] parameter(0), sharding={devices=[2,1]<=[2]}
+  %z = bf16[] constant(0)
+  %pad0 = bf16[16,128] pad(%p, %z), padding=0_1x0_0, sharding={devices=[2,1]<=[2]}
+  %shift = bf16[8,128] pad(%pad0, %z), padding=16_-24x0_0,
+    sharding={devices=[2,1]<=[2]}
+  %pad1 = bf16[16,128] pad(%p, %z), padding=0_1x0_0, sharding={devices=[2,1]<=[2]},
+    frontend_attributes={allow_excess_precision="false"}
+  ROOT %t = (bf16[8,128], bf16[16,128]) tuple(%shift, %pad1),
+    sharding={{devices=[2,1]<=[2]}, {devices=[2,1]<=[2]}}
+})hlo"},
+      {"halo_matching_attributes_reuse_cache", "allow_excess_precision",
+       "false", "false", true, R"hlo(
+HloModule module
+ENTRY entry {
+  %p = bf16[15,128] parameter(0), sharding={devices=[2,1]<=[2]}
+  %z = bf16[] constant(0)
+  %pad0 = bf16[16,128] pad(%p, %z), padding=1_0x0_0, sharding={devices=[2,1]<=[2]},
+    frontend_attributes={allow_excess_precision="false",_xla_compute_type="host"}
+  %pad1 = bf16[16,128] pad(%p, %z), padding=1_0x0_0, sharding={devices=[2,1]<=[2]},
+    frontend_attributes={allow_excess_precision="false"}
+  ROOT %t = (bf16[16,128], bf16[16,128]) tuple(%pad0, %pad1),
+    sharding={{devices=[2,1]<=[2]}, {devices=[2,1]<=[2]}}
+})hlo"},
+  };
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(tc.hlo, /*num_devices=*/2));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    ASSERT_EQ(root->opcode(), HloOpcode::kTuple);
+    const HloInstruction* out0 = root->operand(0);
+    const HloInstruction* out1 = root->operand(1);
+    EXPECT_EQ(out0 == out1, tc.expect_shared);
+    EXPECT_EQ(out0->get_frontend_attribute(tc.attr_key),
+              tc.first_val ? std::optional<std::string>(*tc.first_val)
+                           : std::nullopt);
+    EXPECT_EQ(out1->get_frontend_attribute(tc.attr_key),
+              tc.second_val ? std::optional<std::string>(*tc.second_val)
+                            : std::nullopt);
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
        DifferentMaskInvalidRegionDoNotShareWindowReshardCache) {
   absl::string_view hlo_string = R"(
 HloModule module
@@ -3530,6 +4445,117 @@ ENTRY entry {
               op::Tuple(op::Reshape(op::DynamicSlice(op::Concatenate(), _, _)),
                         op::Select(_, op::DynamicSlice(op::Concatenate(), _, _),
                                    op::Broadcast(zero))));
+}
+
+TEST_P(SpmdPartitioningTest, WindowedMiddleTrimUnevenInputAndRightOrdinal) {
+  struct TestCase {
+    absl::string_view name;
+    int64_t num_devices;
+    bool expect_pre_mask;
+    int32_t expected_left_count;
+    int32_t expected_middle_count;
+    absl::string_view hlo;
+  };
+  static constexpr TestCase kCases[] = {
+      {"pad_uneven_compact_in_shard_trim", 4, true, 2, 1, R"hlo(
+HloModule module
+ENTRY entry {
+  %param0 = f32[14,4] parameter(0), sharding={devices=[4,1]<=[4]}
+  %pad_val = f32[] constant(42)
+  ROOT %pad = f32[2,4] pad(%param0, %pad_val), padding=-13_1x0_0,
+    sharding={devices=[4,1]<=[4]}
+})hlo"},
+      {"reduce_window_bf16_8way_no_in_shard_trim", 8, true, 2, 4, R"hlo(
+HloModule module
+add {
+  lhs = bf16[] parameter(0)
+  rhs = bf16[] parameter(1)
+  ROOT sum = bf16[] add(lhs, rhs)
+}
+ENTRY entry {
+  %param0 = bf16[29] parameter(0), sharding={devices=[8]<=[8]}
+  %init = bf16[] constant(0)
+  ROOT %rw = bf16[2] reduce-window(%param0, %init),
+    window={size=2 stride=2 pad=-25_1}, to_apply=add,
+    sharding={devices=[8]<=[8]}
+})hlo"},
+      {"conv_standard_halo_stride2", 4, true, 1, 2, R"hlo(
+HloModule module
+ENTRY entry {
+  %lhs = f32[1,11,2] parameter(0), sharding={devices=[1,4,1]<=[4]}
+  %rhs = f32[2,2,2] parameter(1), sharding={replicated}
+  ROOT %conv = f32[1,1,2] convolution(%lhs, %rhs),
+    window={size=2 stride=2 pad=-9_1}, dim_labels=b0f_0io->b0f,
+    sharding={devices=[1,4,1]<=[4]}
+})hlo"},
+      {"conv_mixed_precision_bf16_to_f32", 4, true, 1, 2, R"hlo(
+HloModule module
+ENTRY entry {
+  %lhs = bf16[1,11,2] parameter(0), sharding={devices=[1,4,1]<=[4]}
+  %rhs = bf16[2,2,2] parameter(1), sharding={replicated}
+  ROOT %conv = f32[1,1,2] convolution(%lhs, %rhs),
+    window={size=2 stride=2 pad=-9_1}, dim_labels=b0f_0io->b0f,
+    sharding={devices=[1,4,1]<=[4]}
+})hlo"},
+      {"reduce_window_combined_right_and_middle_trim", 8, true, 3, 2, R"hlo(
+HloModule module
+add {
+  lhs = bf16[] parameter(0)
+  rhs = bf16[] parameter(1)
+  ROOT sum = bf16[] add(lhs, rhs)
+}
+ENTRY entry {
+  %param0 = bf16[26] parameter(0), sharding={devices=[8]<=[8]}
+  %init = bf16[] constant(0)
+  ROOT %rw = bf16[3] reduce-window(%param0, %init),
+    window={size=2 stride=2 pad=-20_1}, to_apply=add,
+    sharding={devices=[8]<=[8]}
+})hlo"},
+      {"pad_zero_high_pad_no_premask", 4, false, 2, 1, R"hlo(
+HloModule module
+ENTRY entry {
+  %param0 = f32[14,4] parameter(0), sharding={devices=[4,1]<=[4]}
+  %pad_val = f32[] constant(42)
+  ROOT %pad = f32[2,4] pad(%param0, %pad_val), padding=-12_0x0_0,
+    sharding={devices=[4,1]<=[4]}
+})hlo"},
+  };
+
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(tc.hlo, tc.num_devices));
+    const HloComputation* entry = module->entry_computation();
+    const HloInstruction* param0 = entry->parameter_instruction(0);
+
+    int64_t param0_pre_mask_count = 0;
+    bool found_ordinal_remap = false;
+    for (const HloInstruction* inst : entry->instructions()) {
+      if (inst->opcode() == HloOpcode::kSelect && inst->operand(1) == param0 &&
+          inst->operand(2)->opcode() == HloOpcode::kBroadcast) {
+        ++param0_pre_mask_count;
+      }
+      if (inst->opcode() == HloOpcode::kSelect &&
+          inst->shape().dimensions().empty() &&
+          inst->shape().element_type() == S32 &&
+          ::testing::Value(inst->operand(0), op::Lt()) &&
+          inst->operand(2)->opcode() == HloOpcode::kSubtract &&
+          inst->operand(0)->operand(0) == inst->operand(1) &&
+          inst->operand(2)->operand(0) == inst->operand(1)) {
+        const HloInstruction* lhs_bound = inst->operand(0)->operand(1);
+        const HloInstruction* sub_rhs = inst->operand(2)->operand(1);
+        if (lhs_bound->IsConstant() && sub_rhs->IsConstant() &&
+            lhs_bound->literal().GetFirstElement<int32_t>() ==
+                tc.expected_left_count &&
+            sub_rhs->literal().GetFirstElement<int32_t>() ==
+                tc.expected_middle_count) {
+          found_ordinal_remap = true;
+        }
+      }
+    }
+    EXPECT_EQ(param0_pre_mask_count, tc.expect_pre_mask ? 1 : 0);
+    EXPECT_TRUE(found_ordinal_remap);
+  }
 }
 
 TEST_P(SpmdPartitioningTest, SliceAlongNonPartitionedDimension) {
@@ -3671,6 +4697,127 @@ ENTRY entry {
   EXPECT_THAT(root, op::Copy(op::DynamicSlice(_, _, _)));
   EXPECT_NE(FindInstruction(module.get(), HloOpcode::kCollectivePermute),
             nullptr);
+}
+
+TEST_P(SpmdPartitioningTest,
+       ExchangeHaloCompactSplitsPaddingWhenSubsequentHalosRemain) {
+  struct TestCase {
+    absl::string_view name, hlo;
+    int64_t num_devices;
+  };
+  static constexpr TestCase kCases[] = {
+      {"pad_f32_8dev",
+       R"hlo(HloModule exchange_halo_compact_pad_f32_8dev
+ENTRY e { %p = f32[2] parameter(0), sharding={devices=[8]<=[8]}  %c = f32[] constant(42)  ROOT %pad = f32[17] pad(%p, %c), padding=2_13, sharding={devices=[8]<=[8]} })hlo",
+       8},
+      {"pad_f32_8dev_unaligned_left_pad",
+       R"hlo(HloModule exchange_halo_compact_pad_unaligned_8dev
+ENTRY e { %p = f32[16] parameter(0), sharding={devices=[8]<=[8]}  %c = f32[] constant(42)  ROOT %pad = f32[34] pad(%p, %c), padding=3_15, sharding={devices=[8]<=[8]} })hlo",
+       8},
+      {"pad_s32_10dev_three_left_pad_steps",
+       R"hlo(HloModule exchange_halo_compact_pad_s32_10dev
+ENTRY e { %p = s32[3] parameter(0), sharding={devices=[10]<=[10]}  %c = s32[] constant(42)  ROOT %pad = s32[34] pad(%p, %c), padding=3_28, sharding={devices=[10]<=[10]} })hlo",
+       10},
+      {"reduce_window_f32_8dev",
+       R"hlo(HloModule exchange_halo_compact_rw_f32_8dev
+add { %lhs = f32[] parameter(0)  %rhs = f32[] parameter(1)  ROOT %sum = f32[] add(%lhs, %rhs) }
+ENTRY e { %p = f32[1] parameter(0), sharding={devices=[8]<=[8]}  %c = f32[] constant(0)  ROOT %rw = f32[9] reduce-window(%p, %c), window={size=2 pad=2_7}, to_apply=add, sharding={devices=[8]<=[8]} })hlo",
+       8},
+      {"pad_f32_8dev_single_step_left_control",
+       R"hlo(HloModule exchange_halo_compact_pad_ctrl_8dev
+ENTRY e { %p = f32[2] parameter(0), sharding={devices=[8]<=[8]}  %c = f32[] constant(42)  ROOT %pad = f32[17] pad(%p, %c), padding=1_14, sharding={devices=[8]<=[8]} })hlo",
+       8},
+  };
+  const auto first_cp = [](HloModule* m) -> HloInstruction* {
+    for (HloInstruction* inst :
+         m->entry_computation()->MakeInstructionPostOrder()) {
+      if (inst->opcode() == HloOpcode::kCollectivePermute) {
+        return inst;
+      }
+    }
+    return nullptr;
+  };
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_mod,
+                         ParseAndReturnVerifiedModule(tc.hlo));
+    const Shape& in_shape =
+        ref_mod->entry_computation()->parameter_instruction(0)->shape();
+    const PrimitiveType ty = in_shape.element_type();
+    const int64_t base_dim = in_shape.dimensions(0);
+    std::vector<float> in_vals(base_dim);
+    for (int64_t i = 0; i < base_dim; ++i) {
+      in_vals[i] = static_cast<float>(10 * (i + 1));
+    }
+    ASSERT_OK_AND_ASSIGN(Literal in_lit,
+                         LiteralUtil::CreateR1<float>(in_vals).Convert(ty));
+    ASSERT_OK_AND_ASSIGN(Literal expected,
+                         HloEvaluator().Evaluate(*ref_mod, {&in_lit}));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(tc.hlo, tc.num_devices));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_GT(NumOfInstructions(module.get(), HloOpcode::kConcatenate), 0);
+
+    const int64_t shard_sz = module->entry_computation()
+                                 ->parameter_instruction(0)
+                                 ->shape()
+                                 .dimensions(0);
+    std::vector<std::unique_ptr<HloModule>> dev_mods(tc.num_devices);
+    std::vector<Literal> in_shards(tc.num_devices);
+    for (int64_t d = 0; d < tc.num_devices; ++d) {
+      std::vector<float> s_vals(shard_sz);
+      for (int64_t k = 0; k < shard_sz; ++k) {
+        const int64_t g = d * shard_sz + k;
+        s_vals[k] = g < base_dim ? in_vals[g] : 99.0f;
+      }
+      ASSERT_OK_AND_ASSIGN(in_shards[d],
+                           LiteralUtil::CreateR1<float>(s_vals).Convert(ty));
+      dev_mods[d] = module->Clone();
+      for (HloInstruction* inst :
+           dev_mods[d]->entry_computation()->MakeInstructionPostOrder()) {
+        if (inst->opcode() == HloOpcode::kPartitionId) {
+          ASSERT_OK(dev_mods[d]->entry_computation()->ReplaceWithNewInstruction(
+              inst,
+              HloInstruction::CreateConstant(
+                  LiteralUtil::CreateR0<uint32_t>(static_cast<uint32_t>(d)))));
+        }
+      }
+    }
+    while (first_cp(dev_mods[0].get()) != nullptr) {
+      std::vector<Literal> src_vals(tc.num_devices), dst_vals(tc.num_devices);
+      for (int64_t d = 0; d < tc.num_devices; ++d) {
+        HloComputation* entry = dev_mods[d]->entry_computation();
+        HloInstruction* cp = first_cp(dev_mods[d].get());
+        dst_vals[d] = Literal::CreateFromShape(cp->shape());
+        ASSERT_OK_AND_ASSIGN(
+            src_vals[d],
+            HloEvaluator().Evaluate(
+                cp->operand(0), {}, true,
+                {{entry->parameter_instruction(0), &in_shards[d]}}));
+      }
+      for (const auto& [src, dst] :
+           first_cp(dev_mods[0].get())->source_target_pairs()) {
+        dst_vals[dst] = src_vals[src].Clone();
+      }
+      for (int64_t d = 0; d < tc.num_devices; ++d) {
+        ASSERT_OK(dev_mods[d]->entry_computation()->ReplaceWithNewInstruction(
+            first_cp(dev_mods[d].get()),
+            HloInstruction::CreateConstant(std::move(dst_vals[d]))));
+      }
+    }
+    const int64_t out_dim = expected.shape().dimensions(0);
+    for (int64_t d = 0; d < tc.num_devices; ++d) {
+      SCOPED_TRACE(d);
+      ASSERT_OK_AND_ASSIGN(Literal actual, HloEvaluator().Evaluate(
+                                               *dev_mods[d], {&in_shards[d]}));
+      const int64_t out_sz = actual.shape().dimensions(0);
+      if (d * out_sz < out_dim) {
+        const int64_t len = std::min(out_sz, out_dim - d * out_sz);
+        EXPECT_EQ(actual.Slice({0}, {len}),
+                  expected.Slice({d * out_sz}, {d * out_sz + len}));
+      }
+    }
+  }
 }
 
 TEST_P(SpmdPartitioningTest, MergedSliceThenConcatRotateRight) {
@@ -4099,9 +5246,10 @@ ENTRY entry {
   // Verify that the parameter got the attribute.
   auto param0 = module->entry_computation()->parameter_instruction(0);
   ASSERT_NE(param0, nullptr);
-  EXPECT_TRUE(
-      param0->frontend_attributes().map().contains("original_sharding"));
-  EXPECT_THAT(param0->frontend_attributes().map().at("original_sharding"),
+  std::optional<std::string> original_sharding =
+      param0->get_frontend_attribute("original_sharding");
+  ASSERT_TRUE(original_sharding.has_value());
+  EXPECT_THAT(*original_sharding,
               ::testing::AnyOf(::testing::HasSubstr("devices=[4]<=[4]"),
                                ::testing::HasSubstr("axis_0"),
                                ::testing::HasSubstr("devices=[4]0,1,2,3")));
@@ -4425,6 +5573,267 @@ ENTRY entry
   auto final_sort = FindInstruction(module.get(), "sort.1");
   EXPECT_EQ(final_sort->operand(0)->shape().dimensions(1), 4000);
   EXPECT_EQ(final_sort->operand(1)->shape().dimensions(1), 4000);
+}
+
+TEST_P(SpmdPartitioningTest, PartitionSortInTopKWithXorComparator) {
+  constexpr absl::string_view kBf16UpcastXorHlo = R"hlo(
+HloModule module
+
+%compare (lhs: bf16[], rhs: bf16[], idx_lhs: s32[], idx_rhs: s32[]) -> pred[] {
+  %idx_lhs = s32[] parameter(2)
+  %idx_rhs = s32[] parameter(3)
+  %lhs = bf16[] parameter(0)
+  %lhs_f32 = f32[] convert(bf16[] %lhs)
+  %lhs_s32 = s32[] bitcast-convert(f32[] %lhs_f32)
+  %zero = s32[] constant(0)
+  %max = s32[] constant(2147483647)
+  %lhs_neg = pred[] compare(s32[] %lhs_s32, s32[] %zero), direction=LT
+  %lhs_flip = s32[] xor(s32[] %max, s32[] %lhs_s32)
+  %lhs_key = s32[] select(pred[] %lhs_neg, s32[] %lhs_flip, s32[] %lhs_s32)
+  %rhs = bf16[] parameter(1)
+  %rhs_f32 = f32[] convert(bf16[] %rhs)
+  %rhs_s32 = s32[] bitcast-convert(f32[] %rhs_f32)
+  %rhs_neg = pred[] compare(s32[] %rhs_s32, s32[] %zero), direction=LT
+  %rhs_flip = s32[] xor(s32[] %max, s32[] %rhs_s32)
+  %rhs_key = s32[] select(pred[] %rhs_neg, s32[] %rhs_flip, s32[] %rhs_s32)
+  ROOT %cmp = pred[] compare(s32[] %lhs_key, s32[] %rhs_key), direction=GT
+}
+
+ENTRY entry {
+  %arg = bf16[2,4,1024] parameter(0), sharding={devices=[1,1,4]<=[4]}
+  %iota = s32[2,4,1024] iota(), iota_dimension=2,
+    sharding={devices=[1,1,4]<=[4]}
+  %sort = (bf16[2,4,1024], s32[2,4,1024]) sort(%arg, %iota),
+    dimensions={2}, is_stable=true, to_apply=%compare,
+    sharding={{devices=[1,1,4]<=[4]}, {devices=[1,1,4]<=[4]}}
+  %gte.0 = bf16[2,4,1024] get-tuple-element(%sort), index=0,
+    sharding={devices=[1,1,4]<=[4]}
+  %slice.0 = bf16[2,4,8] slice(%gte.0), slice={[0:2], [0:4], [0:8]},
+    sharding={replicated}
+  %gte.1 = s32[2,4,1024] get-tuple-element(%sort), index=1,
+    sharding={devices=[1,1,4]<=[4]}
+  %slice.1 = s32[2,4,8] slice(%gte.1), slice={[0:2], [0:4], [0:8]},
+    sharding={replicated}
+  ROOT %tuple = (bf16[2,4,8], s32[2,4,8]) tuple(%slice.0, %slice.1),
+    sharding={{replicated}, {replicated}}
+})hlo";
+
+  constexpr absl::string_view kF32CommutedXorSelectHlo = R"hlo(
+HloModule module
+
+%compare (lhs: f32[], rhs: f32[], idx_lhs: s32[], idx_rhs: s32[]) -> pred[] {
+  %lhs = f32[] parameter(0)
+  %lhs_s32 = s32[] bitcast-convert(f32[] %lhs)
+  %zero = s32[] constant(0)
+  %max = s32[] constant(2147483647)
+  %lhs_neg = pred[] compare(s32[] %lhs_s32, s32[] %zero), direction=LT
+  %lhs_flip = s32[] xor(s32[] %lhs_s32, s32[] %max)
+  %lhs_key = s32[] select(pred[] %lhs_neg, s32[] %lhs_flip, s32[] %lhs_s32)
+  %rhs = f32[] parameter(1)
+  %rhs_s32 = s32[] bitcast-convert(f32[] %rhs)
+  %rhs_neg = pred[] compare(s32[] %rhs_s32, s32[] %zero), direction=LT
+  %rhs_flip = s32[] xor(s32[] %rhs_s32, s32[] %max)
+  %rhs_key = s32[] select(pred[] %rhs_neg, s32[] %rhs_flip, s32[] %rhs_s32)
+  %gt_lr = pred[] compare(s32[] %lhs_key, s32[] %rhs_key), direction=GT
+  %gt_rl = pred[] compare(s32[] %rhs_key, s32[] %lhs_key), direction=GT
+  %eq = pred[] compare(pred[] %gt_lr, pred[] %gt_rl), direction=EQ
+  %idx_lhs = s32[] parameter(2)
+  %idx_rhs = s32[] parameter(3)
+  %idx_lt = pred[] compare(s32[] %idx_lhs, s32[] %idx_rhs), direction=LT
+  ROOT %select = pred[] select(pred[] %eq, pred[] %idx_lt, pred[] %gt_lr)
+}
+
+ENTRY entry {
+  %arg = f32[2,4,1024] parameter(0), sharding={devices=[1,1,4]<=[4]}
+  %iota = s32[2,4,1024] iota(), iota_dimension=2
+  %sort = (f32[2,4,1024], s32[2,4,1024]) sort(%arg, %iota),
+    dimensions={2}, is_stable=false, to_apply=%compare
+  %gte.0 = f32[2,4,1024] get-tuple-element(%sort), index=0
+  %slice.0 = f32[2,4,8] slice(%gte.0), slice={[0:2], [0:4], [0:8]}
+  %gte.1 = s32[2,4,1024] get-tuple-element(%sort), index=1
+  %slice.1 = s32[2,4,8] slice(%gte.1), slice={[0:2], [0:4], [0:8]}
+  ROOT %tuple = (f32[2,4,8], s32[2,4,8]) tuple(%slice.0, %slice.1),
+    sharding={{replicated}, {replicated}}
+})hlo";
+
+  constexpr absl::string_view kBf16S16XorHlo = R"hlo(
+HloModule module
+
+%compare (lhs: bf16[], rhs: bf16[], idx_lhs: s32[], idx_rhs: s32[]) -> pred[] {
+  %idx_lhs = s32[] parameter(2)
+  %idx_rhs = s32[] parameter(3)
+  %lhs = bf16[] parameter(0)
+  %lhs_s16 = s16[] bitcast-convert(bf16[] %lhs)
+  %zero = s16[] constant(0)
+  %zero_bcast = s16[] broadcast(s16[] %zero), dimensions={}
+  %max = s16[] constant(32767)
+  %max_bcast = s16[] broadcast(s16[] %max), dimensions={}
+  %lhs_neg = pred[] compare(s16[] %lhs_s16, s16[] %zero_bcast), direction=LT
+  %lhs_flip = s16[] xor(s16[] %max_bcast, s16[] %lhs_s16)
+  %lhs_key = s16[] select(pred[] %lhs_neg, s16[] %lhs_flip, s16[] %lhs_s16)
+  %rhs = bf16[] parameter(1)
+  %rhs_s16 = s16[] bitcast-convert(bf16[] %rhs)
+  %rhs_neg = pred[] compare(s16[] %rhs_s16, s16[] %zero_bcast), direction=LT
+  %rhs_flip = s16[] xor(s16[] %max_bcast, s16[] %rhs_s16)
+  %rhs_key = s16[] select(pred[] %rhs_neg, s16[] %rhs_flip, s16[] %rhs_s16)
+  ROOT %cmp = pred[] compare(s16[] %lhs_key, s16[] %rhs_key), direction=GT
+}
+
+ENTRY entry {
+  %arg = bf16[2,4,1024] parameter(0), sharding={devices=[1,1,4]<=[4]}
+  %iota = s32[2,4,1024] iota(), iota_dimension=2
+  %sort = (bf16[2,4,1024], s32[2,4,1024]) sort(%arg, %iota),
+    dimensions={2}, is_stable=true, to_apply=%compare
+  %gte.0 = bf16[2,4,1024] get-tuple-element(%sort), index=0
+  %slice.0 = bf16[2,4,8] slice(%gte.0), slice={[0:2], [0:4], [0:8]}
+  %gte.1 = s32[2,4,1024] get-tuple-element(%sort), index=1
+  %slice.1 = s32[2,4,8] slice(%gte.1), slice={[0:2], [0:4], [0:8]}
+  ROOT %tuple = (bf16[2,4,8], s32[2,4,8]) tuple(%slice.0, %slice.1),
+    sharding={{replicated}, {replicated}}
+})hlo";
+
+  for (absl::string_view hlo_string :
+       {kBf16UpcastXorHlo, kF32CommutedXorSelectHlo, kBf16S16XorHlo}) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(hlo_string, /*num_devices=*/4));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    std::vector<const HloInstruction*> sorts;
+    for (const HloInstruction* inst :
+         module->entry_computation()->MakeInstructionPostOrder()) {
+      if (inst->opcode() == HloOpcode::kSort) {
+        sorts.push_back(inst);
+      } else if (inst->opcode() == HloOpcode::kAllGather) {
+        EXPECT_LE(inst->shape().dimensions(2), 32);
+      }
+    }
+    ASSERT_EQ(sorts.size(), 2);
+    EXPECT_EQ(sorts[0]->operand(0)->shape().dimensions(2), 256);
+    EXPECT_EQ(sorts[0]->operand(1)->shape().dimensions(2), 256);
+    EXPECT_THAT(sorts[1]->operand(0), op::AllGather());
+    EXPECT_THAT(sorts[1]->operand(1), op::AllGather());
+    EXPECT_EQ(sorts[1]->operand(0)->shape().dimensions(2), 32);
+    EXPECT_EQ(sorts[1]->operand(1)->shape().dimensions(2), 32);
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
+       NoPartitionSortInTopKWithInvalidSelectOrPartialOrderComparator) {
+  constexpr absl::string_view kArbitrarySelectConditionHlo = R"hlo(
+HloModule module
+
+%compare (lhs: f32[], rhs: f32[], idx_lhs: s32[], idx_rhs: s32[]) -> pred[] {
+  %lhs = f32[] parameter(0)
+  %lhs_s32 = s32[] bitcast-convert(f32[] %lhs)
+  %zero = s32[] constant(0)
+  %max = s32[] constant(2147483647)
+  %lhs_neg = pred[] compare(s32[] %lhs_s32, s32[] %zero), direction=LT
+  %lhs_flip = s32[] xor(s32[] %lhs_s32, s32[] %max)
+  %lhs_key = s32[] select(pred[] %lhs_neg, s32[] %lhs_flip, s32[] %lhs_s32)
+  %rhs = f32[] parameter(1)
+  %rhs_s32 = s32[] bitcast-convert(f32[] %rhs)
+  %rhs_neg = pred[] compare(s32[] %rhs_s32, s32[] %zero), direction=LT
+  %rhs_flip = s32[] xor(s32[] %rhs_s32, s32[] %max)
+  %rhs_key = s32[] select(pred[] %rhs_neg, s32[] %rhs_flip, s32[] %rhs_s32)
+  %gt_lr = pred[] compare(s32[] %lhs_key, s32[] %rhs_key), direction=GT
+  %false_const = pred[] constant(false)
+  %bad_cond = pred[] compare(pred[] %gt_lr, pred[] %false_const), direction=EQ
+  %idx_lhs = s32[] parameter(2)
+  %idx_rhs = s32[] parameter(3)
+  %idx_lt = pred[] compare(s32[] %idx_lhs, s32[] %idx_rhs), direction=LT
+  ROOT %select = pred[] select(pred[] %bad_cond, pred[] %idx_lt, pred[] %gt_lr)
+}
+
+ENTRY entry {
+  %arg = f32[2,4,1024] parameter(0), sharding={devices=[1,1,4]<=[4]}
+  %iota = s32[2,4,1024] iota(), iota_dimension=2
+  %sort = (f32[2,4,1024], s32[2,4,1024]) sort(%arg, %iota),
+    dimensions={2}, is_stable=false, to_apply=%compare
+  %gte.0 = f32[2,4,1024] get-tuple-element(%sort), index=0
+  %slice.0 = f32[2,4,8] slice(%gte.0), slice={[0:2], [0:4], [0:8]}
+  %gte.1 = s32[2,4,1024] get-tuple-element(%sort), index=1
+  %slice.1 = s32[2,4,8] slice(%gte.1), slice={[0:2], [0:4], [0:8]}
+  ROOT %tuple = (f32[2,4,8], s32[2,4,8]) tuple(%slice.0, %slice.1),
+    sharding={{replicated}, {replicated}}
+})hlo";
+
+  constexpr absl::string_view kReversedTieBreakerSelectHlo = R"hlo(
+HloModule module
+
+%compare (lhs: f32[], rhs: f32[], idx_lhs: s32[], idx_rhs: s32[]) -> pred[] {
+  %lhs = f32[] parameter(0)
+  %lhs_s32 = s32[] bitcast-convert(f32[] %lhs)
+  %zero = s32[] constant(0)
+  %max = s32[] constant(2147483647)
+  %lhs_neg = pred[] compare(s32[] %lhs_s32, s32[] %zero), direction=LT
+  %lhs_flip = s32[] xor(s32[] %lhs_s32, s32[] %max)
+  %lhs_key = s32[] select(pred[] %lhs_neg, s32[] %lhs_flip, s32[] %lhs_s32)
+  %rhs = f32[] parameter(1)
+  %rhs_s32 = s32[] bitcast-convert(f32[] %rhs)
+  %rhs_neg = pred[] compare(s32[] %rhs_s32, s32[] %zero), direction=LT
+  %rhs_flip = s32[] xor(s32[] %rhs_s32, s32[] %max)
+  %rhs_key = s32[] select(pred[] %rhs_neg, s32[] %rhs_flip, s32[] %rhs_s32)
+  %gt_lr = pred[] compare(s32[] %lhs_key, s32[] %rhs_key), direction=GT
+  %gt_rl = pred[] compare(s32[] %rhs_key, s32[] %lhs_key), direction=GT
+  %eq = pred[] compare(pred[] %gt_lr, pred[] %gt_rl), direction=EQ
+  %idx_lhs = s32[] parameter(2)
+  %idx_rhs = s32[] parameter(3)
+  %idx_gt = pred[] compare(s32[] %idx_lhs, s32[] %idx_rhs), direction=GT
+  ROOT %select = pred[] select(pred[] %eq, pred[] %idx_gt, pred[] %gt_lr)
+}
+
+ENTRY entry {
+  %arg = f32[2,4,1024] parameter(0), sharding={devices=[1,1,4]<=[4]}
+  %iota = s32[2,4,1024] iota(), iota_dimension=2
+  %sort = (f32[2,4,1024], s32[2,4,1024]) sort(%arg, %iota),
+    dimensions={2}, is_stable=false, to_apply=%compare
+  %gte.0 = f32[2,4,1024] get-tuple-element(%sort), index=0
+  %slice.0 = f32[2,4,8] slice(%gte.0), slice={[0:2], [0:4], [0:8]}
+  %gte.1 = s32[2,4,1024] get-tuple-element(%sort), index=1
+  %slice.1 = s32[2,4,8] slice(%gte.1), slice={[0:2], [0:4], [0:8]}
+  ROOT %tuple = (f32[2,4,8], s32[2,4,8]) tuple(%slice.0, %slice.1),
+    sharding={{replicated}, {replicated}}
+})hlo";
+
+  constexpr absl::string_view kPartialOrderFloatGtHlo = R"hlo(
+HloModule module
+
+%compare (lhs: f32[], rhs: f32[], idx_lhs: s32[], idx_rhs: s32[]) -> pred[] {
+  %idx_lhs = s32[] parameter(2)
+  %idx_rhs = s32[] parameter(3)
+  %lhs = f32[] parameter(0)
+  %rhs = f32[] parameter(1)
+  ROOT %cmp = pred[] compare(f32[] %lhs, f32[] %rhs), direction=GT, order=PARTIAL
+}
+
+ENTRY entry {
+  %arg = f32[2,4,1024] parameter(0), sharding={devices=[1,1,4]<=[4]}
+  %iota = s32[2,4,1024] iota(), iota_dimension=2
+  %sort = (f32[2,4,1024], s32[2,4,1024]) sort(%arg, %iota),
+    dimensions={2}, is_stable=true, to_apply=%compare
+  %gte.0 = f32[2,4,1024] get-tuple-element(%sort), index=0
+  %slice.0 = f32[2,4,8] slice(%gte.0), slice={[0:2], [0:4], [0:8]}
+  %gte.1 = s32[2,4,1024] get-tuple-element(%sort), index=1
+  %slice.1 = s32[2,4,8] slice(%gte.1), slice={[0:2], [0:4], [0:8]}
+  ROOT %tuple = (f32[2,4,8], s32[2,4,8]) tuple(%slice.0, %slice.1),
+    sharding={{replicated}, {replicated}}
+})hlo";
+
+  for (absl::string_view hlo_string :
+       {kArbitrarySelectConditionHlo, kReversedTieBreakerSelectHlo,
+        kPartialOrderFloatGtHlo}) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(hlo_string, /*num_devices=*/4));
+    std::vector<const HloInstruction*> sorts;
+    for (const HloInstruction* inst :
+         module->entry_computation()->MakeInstructionPostOrder()) {
+      if (inst->opcode() == HloOpcode::kSort) {
+        sorts.push_back(inst);
+      }
+    }
+    ASSERT_EQ(sorts.size(), 1);
+    EXPECT_EQ(sorts[0]->operand(0)->shape().dimensions(2), 1024);
+    EXPECT_EQ(sorts[0]->operand(1)->shape().dimensions(2), 1024);
+  }
 }
 
 TEST_P(SpmdPartitioningTest, NoPartitionSortInTopKWhenSecondOperandIsNotIota) {
@@ -5670,6 +7079,127 @@ ENTRY entry {
   EXPECT_THAT(root, AllOf(op::Transpose(param0), op::Shape("f32[19,4,4,38]")));
 }
 
+TEST_P(SpmdPartitioningTest, ExchangeHaloNegativeLeftBoundPadding) {
+  static constexpr std::tuple<absl::string_view, absl::string_view, int64_t>
+      kCases[] = {
+          {"sas_f32_2dev",
+           R"hlo(HloModule select_and_scatter_neg_left_halo_f32_2dev
+ge { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %c = pred[] compare(%a, %b), direction=GE }  add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %d = f32[16] parameter(0), sharding={devices=[2]<=[2]}  %s = f32[10] parameter(1), sharding={devices=[2]<=[2]}  %z = f32[] constant(0)  ROOT %r = f32[16] select-and-scatter(%d, %s, %z), window={size=2 stride=2 pad=4_0}, select=ge, scatter=add, sharding={devices=[2]<=[2]} })hlo",
+           2},
+          {"sas_bf16_2dev",
+           R"hlo(HloModule select_and_scatter_neg_left_halo_bf16_2dev
+ge { %a = bf16[] parameter(0)  %b = bf16[] parameter(1)  ROOT %c = pred[] compare(%a, %b), direction=GE }  add { %a = bf16[] parameter(0)  %b = bf16[] parameter(1)  ROOT %s = bf16[] add(%a, %b) }  ENTRY e { %d = bf16[16] parameter(0), sharding={devices=[2]<=[2]}  %s = bf16[10] parameter(1), sharding={devices=[2]<=[2]}  %z = bf16[] constant(0)  ROOT %r = bf16[16] select-and-scatter(%d, %s, %z), window={size=2 stride=2 pad=4_0}, select=ge, scatter=add, sharding={devices=[2]<=[2]} })hlo",
+           2},
+          {"sas_f32_4dev",
+           R"hlo(HloModule select_and_scatter_neg_left_halo_f32_4dev
+ge { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %c = pred[] compare(%a, %b), direction=GE }  add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %d = f32[14] parameter(0), sharding={devices=[4]<=[4]}  %s = f32[8] parameter(1), sharding={devices=[4]<=[4]}  %z = f32[] constant(0)  ROOT %r = f32[14] select-and-scatter(%d, %s, %z), window={size=2 stride=2 pad=2_0}, select=ge, scatter=add, sharding={devices=[4]<=[4]} })hlo",
+           4},
+          {"sas_f32_pad6_2dev",
+           R"hlo(HloModule select_and_scatter_neg_left_halo_pad6_2dev
+ge { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %c = pred[] compare(%a, %b), direction=GE }  add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %d = f32[12] parameter(0), sharding={devices=[2]<=[2]}  %s = f32[9] parameter(1), sharding={devices=[2]<=[2]}  %z = f32[] constant(0)  ROOT %r = f32[12] select-and-scatter(%d, %s, %z), window={size=2 stride=2 pad=6_0}, select=ge, scatter=add, sharding={devices=[2]<=[2]} })hlo",
+           2},
+          {"sas_ctrl_2dev", R"hlo(HloModule select_and_scatter_ctrl_f32_2dev
+ge { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %c = pred[] compare(%a, %b), direction=GE }  add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %d = f32[16] parameter(0), sharding={devices=[2]<=[2]}  %s = f32[8] parameter(1), sharding={devices=[2]<=[2]}  %z = f32[] constant(0)  ROOT %r = f32[16] select-and-scatter(%d, %s, %z), window={size=2 stride=2 pad=1_0}, select=ge, scatter=add, sharding={devices=[2]<=[2]} })hlo",
+           2},
+  };
+  const auto first_cp = [](HloModule* m) -> HloInstruction* {
+    for (HloInstruction* i :
+         m->entry_computation()->MakeInstructionPostOrder()) {
+      if (i->opcode() == HloOpcode::kCollectivePermute) {
+        return i;
+      }
+    }
+    return nullptr;
+  };
+  for (const auto& [name, hlo, nd] : kCases) {
+    SCOPED_TRACE(name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_mod,
+                         ParseAndReturnVerifiedModule(hlo));
+    HloComputation* ref_e = ref_mod->entry_computation();
+    const int64_t np = ref_e->num_parameters();
+    const PrimitiveType ty =
+        ref_e->parameter_instruction(0)->shape().element_type();
+    const auto make_lit = [&](int64_t p, int64_t len, int64_t off) {
+      const int64_t lim =
+          ref_e->parameter_instruction(p)->shape().dimensions(0);
+      std::vector<float> v(len, 99.0f);
+      for (int64_t i = 0; i < len && off + i < lim; ++i) {
+        v[i] = (p == 0 ? 1.0f : 10.0f) * static_cast<float>(off + i + 1);
+      }
+      return LiteralUtil::CreateR1<float>(v).Convert(ty);
+    };
+    std::vector<Literal> rl(np);
+    for (int64_t p = 0; p < np; ++p) {
+      ASSERT_OK_AND_ASSIGN(
+          rl[p],
+          make_lit(p, ref_e->parameter_instruction(p)->shape().dimensions(0),
+                   0));
+    }
+    const Literal* rptrs[2] = {&rl[0], &rl[np - 1]};
+    ASSERT_OK_AND_ASSIGN(
+        Literal expected,
+        HloEvaluator().Evaluate(*ref_mod, {rptrs, static_cast<uint64_t>(np)}));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(hlo, nd));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    HloComputation* mod_e = module->entry_computation();
+
+    std::vector<std::unique_ptr<HloModule>> dev_mods(nd);
+    std::vector<Literal> shards(nd * np);
+    for (int64_t d = 0; d < nd; ++d) {
+      for (int64_t p = 0; p < np; ++p) {
+        const int64_t sz =
+            mod_e->parameter_instruction(p)->shape().dimensions(0);
+        ASSERT_OK_AND_ASSIGN(shards[d * np + p], make_lit(p, sz, d * sz));
+      }
+      dev_mods[d] = module->Clone();
+      for (HloInstruction* i :
+           dev_mods[d]->entry_computation()->MakeInstructionPostOrder()) {
+        if (i->opcode() == HloOpcode::kPartitionId) {
+          ASSERT_OK(dev_mods[d]->entry_computation()->ReplaceWithNewInstruction(
+              i, HloInstruction::CreateConstant(
+                     LiteralUtil::CreateR0<uint32_t>(d))));
+        }
+      }
+    }
+    while (first_cp(dev_mods[0].get()) != nullptr) {
+      std::vector<Literal> src_v(nd), dst_v(nd);
+      for (int64_t d = 0; d < nd; ++d) {
+        HloComputation* e = dev_mods[d]->entry_computation();
+        HloInstruction* cp = first_cp(dev_mods[d].get());
+        dst_v[d] = Literal::CreateFromShape(cp->shape());
+        ASSERT_OK_AND_ASSIGN(
+            src_v[d], HloEvaluator().Evaluate(
+                          cp->operand(0), {}, true,
+                          {{e->parameter_instruction(0), &shards[d * np]},
+                           {e->parameter_instruction(np - 1),
+                            &shards[d * np + np - 1]}}));
+      }
+      for (const auto& [src, dst] :
+           first_cp(dev_mods[0].get())->source_target_pairs()) {
+        dst_v[dst] = src_v[src].Clone();
+      }
+      for (int64_t d = 0; d < nd; ++d) {
+        ASSERT_OK(dev_mods[d]->entry_computation()->ReplaceWithNewInstruction(
+            first_cp(dev_mods[d].get()),
+            HloInstruction::CreateConstant(std::move(dst_v[d]))));
+      }
+    }
+    for (int64_t d = 0; d < nd; ++d) {
+      SCOPED_TRACE(d);
+      const Literal* sptrs[2] = {&shards[d * np], &shards[d * np + np - 1]};
+      ASSERT_OK_AND_ASSIGN(
+          Literal actual,
+          HloEvaluator().Evaluate(*dev_mods[d],
+                                  {sptrs, static_cast<uint64_t>(np)}));
+      const int64_t sz = actual.shape().dimensions(0);
+      const int64_t n =
+          std::clamp(expected.shape().dimensions(0) - d * sz, int64_t{0}, sz);
+      EXPECT_EQ(actual.Slice({0}, {n}), expected.Slice({d * sz}, {d * sz + n}));
+    }
+  }
+}
+
 TEST_P(SpmdPartitioningTest, NonShardableTranspose) {
   absl::string_view hlo_string = R"(
 HloModule module
@@ -6511,6 +8041,137 @@ ENTRY entry {
           op::Shape("u64[2147483648]")));
 }
 
+TEST_P(SpmdPartitioningTest,
+       FloatingAndComplexIotaAlongTileDimensionUsesIntegerOffset) {
+  auto expect_converted_iota = [&](absl::string_view hlo_text,
+                                   int64_t num_devices,
+                                   absl::string_view expected_int_shape,
+                                   absl::string_view expected_out_shape,
+                                   auto expected_offsets_literal) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(hlo_text, num_devices));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    EXPECT_THAT(
+        root,
+        AllOf(op::Convert(AllOf(
+                  op::Shape(expected_int_shape),
+                  op::Add(AllOf(op::Iota(), op::Shape(expected_int_shape)),
+                          op::Broadcast(op::Reshape(op::DynamicSlice(
+                              op::Constant(std::move(expected_offsets_literal)),
+                              op::PartitionId())))))),
+              op::Shape(expected_out_shape)));
+  };
+
+  {
+    SCOPED_TRACE("bf16_exceeds_significand");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = bf16[1028] iota(), iota_dimension=0, sharding={devices=[4]<=[4]}
+})hlo";
+    expect_converted_iota(kHlo, /*num_devices=*/4, "s32[257]", "bf16[257]",
+                          LiteralUtil::CreateR1<int32_t>({0, 257, 514, 771}));
+  }
+  {
+    SCOPED_TRACE("f16_tail_near_max_finite");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = f16[65516] iota(), iota_dimension=0, sharding={devices=[4]<=[4]}
+})hlo";
+    expect_converted_iota(
+        kHlo, /*num_devices=*/4, "s32[16379]", "f16[16379]",
+        LiteralUtil::CreateR1<int32_t>({0, 16379, 32758, 49137}));
+  }
+  {
+    SCOPED_TRACE("c64_exceeds_f32_significand");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = c64[33554436] iota(), iota_dimension=0,
+    sharding={devices=[2]<=[2]}
+})hlo";
+    expect_converted_iota(kHlo, /*num_devices=*/2, "s32[16777218]",
+                          "c64[16777218]",
+                          LiteralUtil::CreateR1<int32_t>({0, 16777218}));
+  }
+  {
+    SCOPED_TRACE("f32_exceeds_int32_uses_s64");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = f32[4294967296] iota(), iota_dimension=0,
+    sharding={devices=[4]<=[4]}
+})hlo";
+    expect_converted_iota(kHlo, /*num_devices=*/4, "s64[1073741824]",
+                          "f32[1073741824]",
+                          LiteralUtil::CreateR1<int64_t>(
+                              {0, 1073741824LL, 2147483648LL, 3221225472LL}));
+  }
+  {
+    SCOPED_TRACE("f8e8m0fnu_lacks_positive_zero");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = f8e8m0fnu[2,2] iota(), iota_dimension=1,
+    sharding={devices=[1,2]<=[2]}
+})hlo";
+    expect_converted_iota(kHlo, /*num_devices=*/2, "s32[2,1]", "f8e8m0fnu[2,1]",
+                          LiteralUtil::CreateR1<int32_t>({0, 1}));
+  }
+  {
+    SCOPED_TRACE("bf16_uneven_padding_exceeds_significand");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = bf16[256] iota(), iota_dimension=0, sharding={devices=[3]<=[3]}
+})hlo";
+    expect_converted_iota(kHlo, /*num_devices=*/3, "s32[86]", "bf16[86]",
+                          LiteralUtil::CreateR1<int32_t>({0, 86, 172}));
+  }
+  {
+    SCOPED_TRACE("bf16_exact_boundary_and_c128_stay_direct");
+    constexpr absl::string_view kBf16ExactHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = bf16[256] iota(), iota_dimension=0, sharding={devices=[4]<=[4]}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> bf16_module,
+        PartitionComputation(kBf16ExactHlo, /*num_devices=*/4));
+    EXPECT_THAT(
+        bf16_module->entry_computation()->root_instruction(),
+        AllOf(op::Add(op::Iota(), op::Broadcast()), op::Shape("bf16[64]")));
+
+    constexpr absl::string_view kC128ExactHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = c128[4294967296] iota(), iota_dimension=0,
+    sharding={devices=[4]<=[4]}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> c128_module,
+        PartitionComputation(kC128ExactHlo, /*num_devices=*/4));
+    EXPECT_THAT(c128_module->entry_computation()->root_instruction(),
+                AllOf(op::Add(op::Iota(), op::Broadcast()),
+                      op::Shape("c128[1073741824]")));
+  }
+  {
+    SCOPED_TRACE("bf16_sharded_along_non_iota_dimension_stays_direct");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = bf16[2,1028] iota(), iota_dimension=1,
+    sharding={devices=[2,1]<=[2]}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/2));
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                AllOf(op::Iota(), op::Shape("bf16[1,1028]")));
+  }
+}
+
 TEST_P(SpmdPartitioningTest, Conditional) {
   absl::string_view hlo_string = R"(
 HloModule module
@@ -6741,8 +8402,7 @@ ENTRY entry {
 
   auto zero = AllOf(op::Parameter(0), op::Shape("s32[]"));
   const auto root = module->entry_computation()->root_instruction();
-  EXPECT_EQ(root->frontend_attributes().map().at("_xla_other_attribute"),
-            "xyz");
+  EXPECT_EQ(root->get_frontend_attribute("_xla_other_attribute"), "xyz");
   EXPECT_THAT(root, AllOf(op::While(zero), op::Shape("s32[]")));
 }
 
@@ -6880,6 +8540,121 @@ ENTRY entry {
   const auto rhs = AllOf(op::Copy(op::Parameter(1)), op::Shape("f32[256,8,1]"));
   EXPECT_THAT(root,
               AllOf(op::Convolution(lhs, rhs), op::Shape("f32[128,128,8]")));
+}
+
+TEST_P(SpmdPartitioningTest, SpatialBatchConvolutionWindowDilationAndPadding) {
+  struct TestCase {
+    absl::string_view name;
+    int64_t num_devices;
+    int64_t local_batch;
+    absl::string_view expected_shape;
+    absl::string_view hlo;
+  };
+  static constexpr TestCase kCases[] = {
+      {"unpadded_win_dil_dot_conv_2_way_f32", 2, 2, "f32[2,3,2]", R"hlo(
+HloModule m
+ENTRY e {
+  %lhs = f32[4,3,2] parameter(0), sharding={devices=[2,1,1]<=[2]}
+  %rhs = f32[4,2,2] parameter(1), sharding={devices=[2,1,1]<=[2]}
+  ROOT %c = f32[4,3,2] convolution(%lhs, %rhs), dim_labels=0bf_0io->0bf,
+    window={size=4 lhs_dilate=4 rhs_dilate=3}, sharding={devices=[2,1,1]<=[2]}
+})hlo"},
+      {"padded_rev_dot_conv_2_way_bf16", 2, 2, "bf16[2,3,2]", R"hlo(
+HloModule m
+ENTRY e {
+  %lhs = bf16[4,3,2] parameter(0), sharding={devices=[2,1,1]<=[2]}
+  %rhs = bf16[4,2,2] parameter(1), sharding={devices=[2,1,1]<=[2]}
+  ROOT %c = bf16[4,3,2] convolution(%lhs, %rhs), dim_labels=0bf_0io->0bf,
+    window={size=4 stride=4 pad=3_3 lhs_dilate=3 rhs_reversal=1}, sharding={devices=[2,1,1]<=[2]}
+})hlo"},
+      {"padded_rev_dot_conv_4_way_unit_f32", 4, 1, "f32[1,3,2]", R"hlo(
+HloModule m
+ENTRY e {
+  %lhs = f32[4,3,2] parameter(0), sharding={devices=[4,1,1]<=[4]}
+  %rhs = f32[4,2,2] parameter(1), sharding={devices=[4,1,1]<=[4]}
+  ROOT %c = f32[4,3,2] convolution(%lhs, %rhs), dim_labels=0bf_0io->0bf,
+    window={size=4 stride=4 pad=3_3 lhs_dilate=3 rhs_reversal=1}, sharding={devices=[4,1,1]<=[4]}
+})hlo"},
+      {"unpadded_win_dil_spatial_2_way_f32", 2, 2, "f32[2,3,2,4]", R"hlo(
+HloModule m
+ENTRY e {
+  %lhs = f32[4,3,2,4] parameter(0), sharding={devices=[2,1,1,1]<=[2]}
+  %rhs = f32[4,2,2,3] parameter(1), sharding={devices=[2,1,1,1]<=[2]}
+  ROOT %c = f32[4,3,2,4] convolution(%lhs, %rhs), dim_labels=0bf1_0io1->0bf1,
+    window={size=4x3 pad=0_0x1_1 lhs_dilate=4x1 rhs_dilate=3x1}, sharding={devices=[2,1,1,1]<=[2]}
+})hlo"},
+      {"padded_rev_spatial_4_way_bf16", 4, 1, "bf16[1,3,2,4]", R"hlo(
+HloModule m
+ENTRY e {
+  %lhs = bf16[4,3,2,4] parameter(0), sharding={devices=[4,1,1,1]<=[4]}
+  %rhs = bf16[4,2,2,3] parameter(1), sharding={devices=[4,1,1,1]<=[4]}
+  ROOT %c = bf16[4,3,2,4] convolution(%lhs, %rhs), dim_labels=0bf1_0io1->0bf1,
+    window={size=4x3 stride=4x1 pad=3_3x1_1 lhs_dilate=3x1 rhs_reversal=1x0}, sharding={devices=[4,1,1,1]<=[4]}
+})hlo"},
+  };
+  auto make_input = [](const Shape& shape,
+                       int64_t offset) -> absl::StatusOr<Literal> {
+    ABSL_ASSIGN_OR_RETURN(
+        Literal f32_lit,
+        Literal::Make(ShapeUtil::ChangeElementType(shape, F32)));
+    absl::Span<float> data = f32_lit.data<float>();
+    for (int64_t i = 0; i < static_cast<int64_t>(data.size()); ++i) {
+      data[i] = static_cast<float>(((i + offset) % 5) + 1);
+    }
+    return shape.element_type() == F32 ? std::move(f32_lit)
+                                       : f32_lit.Convert(shape.element_type());
+  };
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
+                         ParseAndReturnVerifiedModule(tc.hlo));
+    const HloComputation* ref_entry = ref_module->entry_computation();
+    const HloInstruction* p0 = ref_entry->parameter_instruction(0);
+    const HloInstruction* p1 = ref_entry->parameter_instruction(1);
+    ASSERT_OK_AND_ASSIGN(Literal p0_full, make_input(p0->shape(), 0));
+    ASSERT_OK_AND_ASSIGN(Literal p1_full, make_input(p1->shape(), 2));
+    ASSERT_OK_AND_ASSIGN(
+        Literal expected_full,
+        HloEvaluator().Evaluate(*ref_module, {&p0_full, &p1_full}));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(tc.hlo, tc.num_devices));
+    VerifyNoCollectives(module.get());
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    ASSERT_THAT(root,
+                AllOf(op::Shape(tc.expected_shape),
+                      op::Convolution(op::Parameter(0), op::Parameter(1))));
+    const WindowDimension& wd = root->window().dimensions(0);
+    EXPECT_EQ(wd.size(), tc.local_batch);
+    EXPECT_EQ(wd.stride(), std::max<int64_t>(1, tc.local_batch - 1));
+    EXPECT_EQ(wd.base_dilation(), tc.local_batch);
+    EXPECT_EQ(wd.window_dilation(), 1);
+    EXPECT_EQ(wd.padding_low(), 0);
+    EXPECT_EQ(wd.padding_high(), 0);
+    EXPECT_FALSE(wd.window_reversal());
+
+    auto slice_shards = [&](const Literal& full, const HloSharding& s,
+                            std::vector<Literal>& out) -> absl::Status {
+      out.resize(tc.num_devices);
+      return s.EachTile(full.shape().dimensions(),
+                        [&](int64_t d, absl::Span<const int64_t> off,
+                            absl::Span<const int64_t> lim) {
+                          out[d] = full.Slice(off, lim);
+                        });
+    };
+    std::vector<Literal> p0_s, p1_s, exp_s;
+    ASSERT_OK(slice_shards(p0_full, p0->sharding(), p0_s));
+    ASSERT_OK(slice_shards(p1_full, p1->sharding(), p1_s));
+    ASSERT_OK(slice_shards(expected_full,
+                           ref_entry->root_instruction()->sharding(), exp_s));
+    for (int64_t dev = 0; dev < tc.num_devices; ++dev) {
+      SCOPED_TRACE(dev);
+      ASSERT_OK_AND_ASSIGN(
+          Literal actual,
+          HloEvaluator().Evaluate(*module, {&p0_s[dev], &p1_s[dev]}));
+      EXPECT_EQ(actual, exp_s[dev]);
+    }
+  }
 }
 
 TEST_P(SpmdPartitioningTest, DotOutputFeaturePartitioned) {
@@ -10665,6 +12440,115 @@ TEST_P(SpmdPartitioningTest, DusOfSliceOfReplicatedSourceWithEnzymeOpt) {
       NumOfInstructions(module->entry_computation(), HloOpcode::kAllGather), 0);
 }
 
+TEST_P(SpmdPartitioningTest,
+       DusOfConcatSecondPieceFalsePerfectlyAlignedWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    %x = f32[16] parameter(0), sharding={devices=[2]<=[2]}
+    %y = f32[16] parameter(1), sharding={devices=[2]<=[2]}
+    %p0 = f32[4] parameter(2), sharding={replicated}
+    %ys = f32[4] slice(%y), slice={[0:4]}, sharding={replicated}
+    %upd = f32[8] concatenate(%p0, %ys), dimensions={0}, sharding={replicated}
+    %c0 = s32[] constant(0)
+    ROOT %dus = f32[16] dynamic-update-slice(%x, %upd, %c0), sharding={devices=[2]<=[2]}
+  }
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kSelect);
+  const HloInstruction* pad = root->operand(2);
+  ASSERT_EQ(pad->opcode(), HloOpcode::kPad);
+  EXPECT_EQ(pad->padding_config().dimensions(0).edge_padding_low(), 4);
+  EXPECT_EQ(pad->padding_config().dimensions(0).edge_padding_high(), 0);
+  EXPECT_THAT(pad->operand(0),
+              AllOf(op::Slice(op::Parameter(1)), op::Shape("f32[4]")));
+  EXPECT_EQ(pad->operand(0)->slice_starts(0), 0);
+  EXPECT_EQ(pad->operand(0)->slice_limits(0), 4);
+}
+
+TEST_P(SpmdPartitioningTest,
+       DusOfConcatSecondPieceSingleShardOffsetWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    %x = f32[16] parameter(0), sharding={devices=[2]<=[2]}
+    %y = f32[16] parameter(1), sharding={devices=[2]<=[2]}
+    %p0 = f32[4] parameter(2), sharding={replicated}
+    %ys = f32[4] slice(%y), slice={[2:6]}, sharding={replicated}
+    %upd = f32[8] concatenate(%p0, %ys), dimensions={0}, sharding={replicated}
+    %c0 = s32[] constant(0)
+    ROOT %dus = f32[16] dynamic-update-slice(%x, %upd, %c0), sharding={devices=[2]<=[2]}
+  }
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kSelect);
+  const HloInstruction* pad = root->operand(2);
+  ASSERT_EQ(pad->opcode(), HloOpcode::kPad);
+  EXPECT_EQ(pad->padding_config().dimensions(0).edge_padding_low(), 4);
+  EXPECT_EQ(pad->padding_config().dimensions(0).edge_padding_high(), 0);
+  EXPECT_EQ(pad->operand(0)->opcode(), HloOpcode::kSlice);
+  EXPECT_EQ(pad->operand(0)->slice_starts(0), 2);
+  EXPECT_EQ(pad->operand(0)->slice_limits(0), 6);
+}
+
+TEST_P(SpmdPartitioningTest, DusOfConcatSecondPieceCrossShardWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    %x = f32[16] parameter(0), sharding={devices=[2]<=[2]}
+    %y = f32[16] parameter(1), sharding={devices=[2]<=[2]}
+    %p0 = f32[4] parameter(2), sharding={replicated}
+    %ys = f32[4] slice(%y), slice={[4:8]}, sharding={replicated}
+    %upd = f32[8] concatenate(%p0, %ys), dimensions={0}, sharding={replicated}
+    %c4 = s32[] constant(4)
+    ROOT %dus = f32[16] dynamic-update-slice(%x, %upd, %c4), sharding={devices=[2]<=[2]}
+  }
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const HloComputation* entry = module->entry_computation();
+  EXPECT_GT(NumOfInstructions(entry, HloOpcode::kCollectivePermute) +
+                NumOfInstructions(entry, HloOpcode::kAllGather),
+            0);
+}
+
+TEST_P(SpmdPartitioningTest,
+       DusOfConcatSecondPieceReplicatedSourceWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    %x = f32[16] parameter(0), sharding={devices=[2]<=[2]}
+    %y = f32[16] parameter(1), sharding={replicated}
+    %p0 = f32[4] parameter(2), sharding={replicated}
+    %ys = f32[4] slice(%y), slice={[4:8]}, sharding={replicated}
+    %upd = f32[8] concatenate(%p0, %ys), dimensions={0}, sharding={replicated}
+    %c4 = s32[] constant(4)
+    ROOT %dus = f32[16] dynamic-update-slice(%x, %upd, %c4), sharding={devices=[2]<=[2]}
+  }
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const HloComputation* entry = module->entry_computation();
+  EXPECT_THAT(entry->root_instruction(), op::Shape("f32[8]"));
+  EXPECT_EQ(NumOfInstructions(entry, HloOpcode::kAllGather), 0);
+}
+
 TEST_P(SpmdPartitioningTest, DusOfElementwiseOfSlicesWithEnzymeOpt) {
   // The update is a stencil's interior: elementwise ops over slices taken at
   // the DUS's own window of the y dimension, which is split over two shards
@@ -11284,6 +13168,134 @@ ENTRY entry {
   }
 }
 
+TEST_P(SpmdPartitioningTest, GatherPartitionedOnUnindexedTrivialSliceDim) {
+  constexpr absl::string_view kHloString = R"(
+HloModule module
+
+ENTRY entry {
+  %input = f32[8,16] parameter(0), sharding={devices=[2,1]<=[2]}
+  %indices = s32[4,1] parameter(1), sharding={replicated}
+  ROOT %gather = f32[4,1] gather(%input, %indices), offset_dims={1},
+    collapsed_slice_dims={0}, start_index_map={1}, index_vector_dim=1,
+    slice_sizes={1,1}, sharding={replicated}
+})";
+
+  SpmdPartitionerOptions options;
+  for (bool need_resolve_conflicts : {true, false}) {
+    SCOPED_TRACE(need_resolve_conflicts ? "need_resolve_conflicts=true"
+                                        : "need_resolve_conflicts=false");
+    options.need_resolve_conflicts = need_resolve_conflicts;
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        PartitionComputation(kHloString, /*num_devices=*/2, options));
+    VLOG(1) << module->ToString();
+    auto offset =
+        op::Reshape(op::DynamicSlice(op::Constant(), op::PartitionId()));
+    auto unindexed_oob = op::Ne(offset, op::Constant());
+    auto mask = op::Or(_, op::Broadcast(unindexed_oob));
+    auto masked = op::Select(op::Broadcast(mask), op::Broadcast(op::Constant()),
+                             op::Gather(op::Parameter(0), _));
+    HloInstruction* root = module->entry_computation()->root_instruction();
+    EXPECT_THAT(root, AllOf(op::AllReduce(masked), op::Shape("f32[4,1]")));
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
+       GatherPartitionedOnTrivialSliceDimsZerolessFloatBitcastsViaU8) {
+  auto verify_zero_masked_u8_all_reduce = [](const HloInstruction* ar,
+                                             const Literal& zero_lit,
+                                             int num_remote_shards) {
+    ASSERT_NE(ar, nullptr);
+    ASSERT_EQ(ar->opcode(), HloOpcode::kAllReduce);
+    EXPECT_THAT(
+        ar->to_apply()->root_instruction(),
+        AllOf(op::Shape("u8[]"), op::Add(op::Parameter(0), op::Parameter(1))));
+    HloEvaluator evaluator;
+    for (uint8_t raw_byte : {uint8_t{0x00}, uint8_t{0x7E}, uint8_t{0x7F},
+                             uint8_t{0x80}, uint8_t{0xFE}, uint8_t{0xFF}}) {
+      SCOPED_TRACE(static_cast<int>(raw_byte));
+      Literal acc = LiteralUtil::CreateR0<uint8_t>(raw_byte);
+      for (int remote = 0; remote < num_remote_shards; ++remote) {
+        evaluator.ResetVisitStates();
+        ASSERT_OK_AND_ASSIGN(
+            acc, evaluator.Evaluate(*ar->to_apply(), {&acc, &zero_lit}));
+      }
+      const auto out_e8m0 =
+          absl::bit_cast<tsl::float8_e8m0fnu>(acc.GetFirstElement<uint8_t>());
+      EXPECT_EQ(absl::bit_cast<uint8_t>(out_e8m0), raw_byte);
+    }
+  };
+
+  SpmdPartitionerOptions options;
+  for (bool need_resolve_conflicts : {true, false}) {
+    options.need_resolve_conflicts = need_resolve_conflicts;
+    SCOPED_TRACE(need_resolve_conflicts);
+    {
+      constexpr absl::string_view kHlo = R"(
+HloModule module
+
+ENTRY entry {
+  %input = f8e8m0fnu[17,9] parameter(0), sharding={devices=[4,1]<=[4]}
+  %indices = s32[2,3] parameter(1), sharding={replicated}
+  ROOT %gather = f8e8m0fnu[2,3,9] gather(%input, %indices), offset_dims={2},
+    collapsed_slice_dims={0}, start_index_map={0}, index_vector_dim=2,
+    slice_sizes={1,9}, sharding={replicated}
+})";
+      ASSERT_OK_AND_ASSIGN(
+          std::unique_ptr<HloModule> module,
+          PartitionComputation(kHlo, /*num_devices=*/4, options));
+      const HloInstruction* root =
+          module->entry_computation()->root_instruction();
+      ASSERT_THAT(
+          root,
+          AllOf(op::Shape("f8e8m0fnu[2,3,9]"),
+                op::BitcastConvert(AllOf(
+                    op::Shape("u8[2,3,9]"),
+                    op::AllReduce(op::Select(
+                        _, op::Broadcast(op::Constant(LiteralUtil::Zero(U8))),
+                        AllOf(op::Shape("u8[2,3,9]"),
+                              op::BitcastConvert(op::Gather(_, _)))))))));
+      const HloInstruction* ar = root->operand(0);
+      const Literal& zero_lit =
+          ar->operand(0)->operand(1)->operand(0)->literal();
+      verify_zero_masked_u8_all_reduce(ar, zero_lit, /*num_remote_shards=*/3);
+    }
+    {
+      constexpr absl::string_view kPartialHlo = R"(
+HloModule module
+
+ENTRY entry {
+  %input = f8e8m0fnu[8,4] parameter(0),
+    sharding={devices=[2,1,2]<=[4] last_tile_dim_replicate}
+  %indices = s32[4,1] parameter(1),
+    sharding={devices=[2,1,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+  ROOT %gather = f8e8m0fnu[4,4] gather(%input, %indices), offset_dims={1},
+    collapsed_slice_dims={0}, start_index_map={0}, index_vector_dim=1,
+    slice_sizes={1,4},
+    sharding={devices=[2,1,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+})";
+      ASSERT_OK_AND_ASSIGN(
+          std::unique_ptr<HloModule> partial_module,
+          PartitionComputation(kPartialHlo, /*num_devices=*/4, options));
+      const HloInstruction* root =
+          partial_module->entry_computation()->root_instruction();
+      ASSERT_THAT(
+          root,
+          AllOf(op::Shape("f8e8m0fnu[2,4]"),
+                op::BitcastConvert(AllOf(
+                    op::Shape("u8[2,4]"),
+                    op::AllReduce(op::Select(
+                        _, op::Broadcast(op::Constant(LiteralUtil::Zero(U8))),
+                        AllOf(op::Shape("u8[2,4]"),
+                              op::BitcastConvert(op::Gather(_, _)))))))));
+      const HloInstruction* ar = root->operand(0);
+      const Literal& zero_lit =
+          ar->operand(0)->operand(1)->operand(0)->literal();
+      verify_zero_masked_u8_all_reduce(ar, zero_lit, /*num_remote_shards=*/1);
+    }
+  }
+}
+
 TEST_P(SpmdPartitioningTest, UnpartitionedScatter) {
   absl::string_view hlo_string = R"(
 HloModule module
@@ -11829,7 +13841,8 @@ ENTRY entry {
   auto masked_operand =
       op::Select(op::Broadcast(op::Convert(in_group_partition_id)),
                  op::Broadcast(op::Constant()), op::Parameter(0));
-  auto adjusted_indices = op::Subtract(op::DynamicSlice(), op::Broadcast());
+  auto adjusted_indices = op::Subtract(
+      op::Maximum(op::DynamicSlice(), op::Broadcast()), op::Broadcast());
   EXPECT_THAT(root,
               AllOf(op::AllReduce(op::Scatter(masked_operand, adjusted_indices,
                                               op::Parameter(1))),
@@ -11875,6 +13888,127 @@ ENTRY entry {
       root,
       AllOf(op::AllReduce(op::Scatter(masked_operand, _, op::Parameter(2))),
             op::Shape("f32[4,16]")));
+}
+
+TEST_P(SpmdPartitioningTest,
+       IndexPassthroughScatterAllReduceUsesPostMergeSharding) {
+  struct TestCase {
+    absl::string_view name, expected_shape, hlo;
+    int64_t num_devices;
+  };
+  static constexpr TestCase kCases[] = {
+      {"iota_6_dev_3x2_vs_2x3_add_f32", "f32[4,3]", R"hlo(
+HloModule m
+add {
+  ROOT sum = f32[] add(f32[] parameter(0), f32[] parameter(1))
+}
+ENTRY e {
+  %input = f32[4,6] parameter(0), sharding={devices=[1,2,3]<=[3,2]T(1,0) last_tile_dim_replicate}
+  %indices = s32[24,1] parameter(1), sharding={devices=[3,1,2]<=[2,3]T(1,0) last_tile_dim_replicate}
+  %updates = f32[24,6] parameter(2), sharding={devices=[1,2,3]<=[3,2]T(1,0) last_tile_dim_replicate}
+  ROOT %s = f32[4,6] scatter(%input, %indices, %updates), to_apply=add,
+    update_window_dims={1}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0},
+    index_vector_dim=1, sharding={devices=[1,2,3]<=[3,2]T(1,0) last_tile_dim_replicate}
+})hlo",
+       6},
+      {"snake_8_dev_2x2x2_add_bf16", "bf16[4,2]", R"hlo(
+HloModule m
+add {
+  ROOT sum = bf16[] add(bf16[] parameter(0), bf16[] parameter(1))
+}
+ENTRY e {
+  %input = bf16[4,8] parameter(0), sharding={devices=[1,4,2]<=[2,4]T(1,0) last_tile_dim_replicate}
+  %indices = s32[32,1] parameter(1), sharding={devices=[2,1,4]0,1,2,3,7,6,5,4 last_tile_dim_replicate}
+  %updates = bf16[32,8] parameter(2), sharding={devices=[1,4,2]<=[2,4]T(1,0) last_tile_dim_replicate}
+  ROOT %s = bf16[4,8] scatter(%input, %indices, %updates), to_apply=add,
+    update_window_dims={1}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0},
+    index_vector_dim=1, sharding={devices=[1,4,2]<=[2,4]T(1,0) last_tile_dim_replicate}
+})hlo",
+       8},
+  };
+  auto make_float = [](const Shape& s, int64_t mod,
+                       int64_t bias) -> absl::StatusOr<Literal> {
+    ABSL_ASSIGN_OR_RETURN(Literal lit,
+                          Literal::Make(ShapeUtil::ChangeElementType(s, F32)));
+    for (int64_t i = 0, n = lit.element_count(); i < n; ++i) {
+      lit.data<float>()[i] = static_cast<float>((i % mod) + bias);
+    }
+    return s.element_type() == F32 ? std::move(lit)
+                                   : lit.Convert(s.element_type());
+  };
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref,
+                         ParseAndReturnVerifiedModule(tc.hlo));
+    const HloComputation* ref_e = ref->entry_computation();
+    const HloInstruction* p0 = ref_e->parameter_instruction(0);
+    const HloInstruction* p1 = ref_e->parameter_instruction(1);
+    const HloInstruction* p2 = ref_e->parameter_instruction(2);
+    ASSERT_OK_AND_ASSIGN(Literal p0_f, make_float(p0->shape(), 13, 5));
+    ASSERT_OK_AND_ASSIGN(Literal p1_t, make_float(p1->shape(), 4, 0));
+    ASSERT_OK_AND_ASSIGN(Literal p1_f, p1_t.Convert(S32));
+    ASSERT_OK_AND_ASSIGN(Literal p2_f, make_float(p2->shape(), 7, 1));
+    ASSERT_OK_AND_ASSIGN(Literal exp_f,
+                         HloEvaluator().Evaluate(*ref, {&p0_f, &p1_f, &p2_f}));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(tc.hlo, tc.num_devices));
+    HloInstruction* root = module->entry_computation()->root_instruction();
+    ASSERT_THAT(root,
+                AllOf(op::Shape(tc.expected_shape),
+                      op::AllReduce(op::Scatter(op::Select(_, _, _), _, _))));
+    auto slice_s = [&](const Literal& full, const HloSharding& s,
+                       std::vector<Literal>& out) -> absl::Status {
+      out.resize(tc.num_devices);
+      return s.EachTile(full.shape().dimensions(),
+                        [&](int64_t d, absl::Span<const int64_t> off,
+                            absl::Span<const int64_t> lim) {
+                          out[d] = full.Slice(off, lim);
+                        });
+    };
+    std::vector<Literal> p0_s, p1_s, p2_s, exp_s, pre_ar(tc.num_devices);
+    ASSERT_OK(slice_s(p0_f, p0->sharding(), p0_s));
+    ASSERT_OK(slice_s(p1_f, p1->sharding(), p1_s));
+    ASSERT_OK(slice_s(p2_f, p2->sharding(), p2_s));
+    ASSERT_OK(slice_s(exp_f, ref_e->root_instruction()->sharding(), exp_s));
+    for (int64_t dev = 0; dev < tc.num_devices; ++dev) {
+      std::unique_ptr<HloModule> dev_mod = module->Clone();
+      HloComputation* dev_entry = dev_mod->entry_computation();
+      HloInstruction* old_root = dev_entry->root_instruction();
+      dev_entry->set_root_instruction(old_root->mutable_operand(0));
+      ASSERT_OK(dev_entry->RemoveInstruction(old_root));
+      ASSERT_OK_AND_ASSIGN(Literal dev_lit,
+                           Literal::Make(ShapeUtil::MakeScalarShape(U32)));
+      dev_lit.data<uint32_t>()[0] = static_cast<uint32_t>(dev);
+      for (HloInstruction* inst : dev_entry->MakeInstructionPostOrder()) {
+        if (inst->opcode() == HloOpcode::kPartitionId) {
+          ASSERT_OK(dev_entry->ReplaceWithNewInstruction(
+              inst, HloInstruction::CreateConstant(dev_lit.Clone())));
+        }
+      }
+      ASSERT_OK_AND_ASSIGN(pre_ar[dev],
+                           HloEvaluator().Evaluate(
+                               *dev_mod, {&p0_s[dev], &p1_s[dev], &p2_s[dev]}));
+    }
+    int64_t covered = 0;
+    for (const auto& group : root->device_list()->flattened_replica_groups()) {
+      ASSERT_FALSE(group.empty());
+      ASSERT_OK_AND_ASSIGN(Literal sum, pre_ar[group[0]].Convert(F32));
+      for (int64_t k = 1, m = group.size(); k < m; ++k) {
+        ASSERT_OK_AND_ASSIGN(Literal next, pre_ar[group[k]].Convert(F32));
+        for (int64_t j = 0, n = sum.element_count(); j < n; ++j) {
+          sum.data<float>()[j] += next.data<float>()[j];
+        }
+      }
+      ASSERT_OK_AND_ASSIGN(Literal reduced,
+                           sum.Convert(root->shape().element_type()));
+      for (int64_t dev : group) {
+        SCOPED_TRACE(dev);
+        EXPECT_EQ(reduced, exp_s[dev]);
+        ++covered;
+      }
+    }
+    EXPECT_EQ(covered, tc.num_devices);
+  }
 }
 
 TEST_P(SpmdPartitioningTest, ScatterExplicitBatchDims) {
@@ -12175,6 +14309,128 @@ ENTRY entry {
         auto module,
         PartitionComputation(hlo_string, /*num_devices=*/2, options));
     ExpectComputeTypeAttr(FindInstruction(module.get(), HloOpcode::kGather));
+  }
+}
+
+TEST_P(SpmdPartitioningTest, GatherWithoutConflictsPreservesCachedOperands) {
+  static constexpr absl::string_view kSharedIdxHlo = R"hlo(HloModule m
+ENTRY e {
+  %t1 = f32[8,4] iota(), iota_dimension=0, sharding={devices=[2,1]<=[2]}
+  %t2 = f32[16,4] iota(), iota_dimension=0, sharding={devices=[2,1]<=[2]}
+  %t3 = bf16[16,4] iota(), iota_dimension=0, sharding={devices=[2,1]<=[2]}
+  %idx = s32[6,1] parameter(0), sharding={replicated}
+  %e1 = f32[6,4] gather(%t1, %idx), offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0}, index_vector_dim=1, slice_sizes={1,4}, sharding={replicated}
+  %e2 = f32[6,4] gather(%t2, %idx), offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0}, index_vector_dim=1, slice_sizes={1,4}, sharding={replicated}
+  %e3 = bf16[6,4] gather(%t3, %idx), offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0}, index_vector_dim=1, slice_sizes={1,4}, sharding={replicated}
+  %lim = s32[6,1] broadcast(s32[] constant(8)), dimensions={}, sharding={replicated}
+  %cmp = pred[6,1] compare(%idx, %lim), direction=LT, sharding={replicated}
+  %mask = pred[6,4] broadcast(pred[6] reshape(%cmp)), dimensions={0}, sharding={replicated}
+  %sel = f32[6,4] select(%mask, %e1, %e2), sharding={replicated}
+  ROOT %out = (f32[6,4], bf16[6,4], s32[6,1]) tuple(%sel, %e3, %idx), sharding={{replicated}, {replicated}, {replicated}}
+})hlo";
+  Literal idx =
+      LiteralUtil::CreateR2<int32_t>({{0}, {3}, {7}, {10}, {12}, {15}});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref,
+                       ParseAndReturnVerifiedModule(kSharedIdxHlo));
+  ASSERT_OK_AND_ASSIGN(Literal expected, HloEvaluator().Evaluate(*ref, {&idx}));
+  for (bool resolve : {true, false}) {
+    SpmdPartitionerOptions opts;
+    opts.need_resolve_conflicts = resolve;
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> mod,
+                         PartitionComputation(kSharedIdxHlo, 2, opts));
+    std::unique_ptr<HloModule> dm[2] = {mod->Clone(), mod->Clone()};
+    for (int d = 0; d < 2; ++d) {
+      HloComputation* ec = dm[d]->entry_computation();
+      for (HloInstruction* i : ec->MakeInstructionPostOrder()) {
+        if (i->opcode() == HloOpcode::kPartitionId) {
+          ASSERT_OK(ec->ReplaceWithNewInstruction(
+              i, HloInstruction::CreateConstant(
+                     LiteralUtil::CreateR0<uint32_t>(d))));
+        }
+      }
+    }
+    while (HloInstruction* ar0 =
+               FindInstruction(dm[0].get(), HloOpcode::kAllReduce)) {
+      Literal r[2];
+      for (int d = 0; d < 2; ++d) {
+        std::unique_ptr<HloModule> sub = dm[d]->Clone();
+        HloComputation* sc = sub->entry_computation();
+        HloInstruction* target =
+            FindInstruction(sub.get(), HloOpcode::kAllReduce)
+                ->mutable_operand(0);
+        sc->set_root_instruction(target, /*accept_different_shape=*/true);
+        std::vector<HloInstruction*> sp = sc->MakeInstructionPostOrder();
+        for (auto it = sp.rbegin(); it != sp.rend(); ++it) {
+          if (*it != target && (*it)->user_count() == 0) {
+            ASSERT_OK(sc->RemoveInstruction(*it));
+          }
+        }
+        ASSERT_OK_AND_ASSIGN(Literal a, HloEvaluator().Evaluate(*sub, {&idx}));
+        ASSERT_OK_AND_ASSIGN(r[d], a.Convert(F32));
+      }
+      for (int64_t j = 0; j < r[0].element_count(); ++j) {
+        r[0].data<float>()[j] += r[1].data<float>()[j];
+      }
+      ASSERT_OK_AND_ASSIGN(Literal sum,
+                           r[0].Convert(ar0->shape().element_type()));
+      for (int d = 0; d < 2; ++d) {
+        ASSERT_OK(dm[d]->entry_computation()->ReplaceWithNewInstruction(
+            FindInstruction(dm[d].get(), HloOpcode::kAllReduce),
+            HloInstruction::CreateConstant(sum.Clone())));
+      }
+    }
+    for (int d = 0; d < 2; ++d) {
+      ASSERT_OK_AND_ASSIGN(Literal actual,
+                           HloEvaluator().Evaluate(*dm[d], {&idx}));
+      EXPECT_EQ(actual, expected);
+    }
+  }
+
+  SpmdPartitionerOptions nc;
+  nc.need_resolve_conflicts = nc.enable_windowed_einsum_for_all_gather = false;
+  nc.enable_windowed_einsum_for_reduce_scatter = false;
+  static constexpr absl::string_view kWidenS8Hlo = R"hlo(HloModule m
+ENTRY e {
+  %t1 = f32[256,2] parameter(0), sharding={devices=[2,1]<=[2]}
+  %idx = s8[4,1] parameter(1), sharding={replicated}
+  %g = f32[4,2] gather(%t1, %idx), offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0}, index_vector_dim=1, slice_sizes={1,2}, sharding={replicated}
+  ROOT %out = (f32[4,2], s8[4,1]) tuple(%g, %idx), sharding={{replicated}, {replicated}}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> widen_mod,
+                       PartitionComputation(kWidenS8Hlo, 2, nc));
+  EXPECT_THAT(widen_mod->entry_computation()->root_instruction(),
+              AllOf(op::Shape("(f32[4,2], s8[4,1])"),
+                    op::Tuple(op::AllReduce(_), op::Parameter(1))));
+
+  static constexpr absl::string_view kSelfCases[] = {
+      R"hlo(HloModule m
+ENTRY e {
+  %x = s32[2,4] parameter(0), sharding={devices=[2,1]<=[2]}
+  %g = s32[2,4] gather(%x, %x), offset_dims={}, collapsed_slice_dims={0}, operand_batching_dims={0}, start_indices_batching_dims={0}, start_index_map={1}, index_vector_dim=2, slice_sizes={1,1}, sharding={devices=[2,1]<=[2]}
+  ROOT %out = (s32[2,4], s32[2,4]) tuple(%g, %x), sharding={{devices=[2,1]<=[2]}, {devices=[2,1]<=[2]}}
+})hlo",
+      R"hlo(HloModule m
+ENTRY e {
+  %x = f32[4,3] parameter(0), sharding={devices=[1,2]<=[2]}
+  %d = f32[4,4] dot(%x, %x), lhs_contracting_dims={1}, rhs_contracting_dims={1}, sharding={replicated}
+  ROOT %out = (f32[4,4], f32[4,3]) tuple(%d, %x), sharding={{replicated}, {devices=[1,2]<=[2]}}
+})hlo",
+      R"hlo(HloModule m
+ENTRY e {
+  %x = f32[4,3,3] parameter(0), sharding={devices=[1,1,2]<=[2]}
+  %c = s32[4] parameter(1), sharding={replicated}
+  %d = f32[4,3,3] ragged-dot(%x, %x, %c), lhs_batch_dims={0}, rhs_batch_dims={0}, lhs_contracting_dims={2}, rhs_contracting_dims={2}, lhs_ragged_dims={0}, sharding={replicated}
+  ROOT %out = (f32[4,3,3], f32[4,3,3]) tuple(%d, %x), sharding={{replicated}, {devices=[1,1,2]<=[2]}}
+})hlo"};
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                         PartitionComputation(kSelfCases[i], 2, nc));
+    const HloInstruction* op =
+        FindInstruction(m.get(), i == 0 ? HloOpcode::kGather : HloOpcode::kDot);
+    ASSERT_NE(op, nullptr);
+    EXPECT_NE(op->operand(0), op->operand(1));
+    EXPECT_THAT(m->entry_computation()->root_instruction()->operand(1),
+                op::Parameter(0));
   }
 }
 
@@ -12705,12 +14961,104 @@ ENTRY entry {
   const auto rhs = AllOf(op::Shape("f32[12,16]"), op::Parameter(1));
   auto masked_rhs = op::Select(_, rhs, op::Broadcast(op::Constant()));
   const auto root = module->entry_computation()->root_instruction();
-  EXPECT_THAT(root,
-              AllOf(op::Shape("f32[12,16]"),
-                    op::DynamicSlice(
-                        AllOf(op::Shape("f32[24,16]"),
-                              op::AllReduce(op::Dot(masked_lhs, masked_rhs))),
-                        _, _)));
+  EXPECT_THAT(
+      root,
+      AllOf(op::Shape("f32[12,16]"),
+            op::DynamicSlice(
+                AllOf(op::Shape("f32[24,16]"),
+                      op::AllReduce(op::Dot(
+                          masked_lhs, op::CollectivePermute(masked_rhs)))),
+                _, _)));
+}
+
+TEST_P(SpmdPartitioningTest,
+       DotGroupOnContractingWithPermutedWithinGroupOutputOrder) {
+  {
+    SCOPED_TRACE("compatible_3d_subslice_lhs_larger");
+    constexpr absl::string_view kHlo = R"(
+HloModule module
+
+ENTRY entry {
+  %lhs = bf16[128,256] parameter(0),
+    sharding={devices=[2,2,2]<=[2,2,2]T(2,1,0) last_tile_dim_replicate}
+  %rhs = bf16[256,16] parameter(1),
+    sharding={devices=[2,4]<=[2,2,2]T(1,0,2)}
+  ROOT %dot = f32[128,16] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    sharding={devices=[4,2]<=[2,2,2]T(0,2,1)}
+})";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/8));
+    auto lhs_resharded =
+        AllOf(op::Shape("bf16[32,128]"),
+              op::CollectivePermute(op::DynamicSlice(op::Parameter(0), _, _)));
+    auto rhs_replicated =
+        AllOf(op::Shape("bf16[128,16]"), op::AllGather(op::Parameter(1)));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    EXPECT_THAT(
+        root,
+        AllOf(op::Shape("f32[32,8]"),
+              op::DynamicSlice(
+                  AllOf(op::Shape("f32[32,16]"),
+                        op::AllReduce(op::Dot(lhs_resharded, rhs_replicated))),
+                  _, _)));
+  }
+  {
+    SCOPED_TRACE("compatible_3d_subslice_rhs_larger");
+    constexpr absl::string_view kHlo = R"(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[16,256] parameter(0),
+    sharding={devices=[4,2]<=[2,2,2]T(0,2,1)}
+  %rhs = f32[256,128] parameter(1),
+    sharding={devices=[2,2,2]<=[2,2,2]T(1,2,0) last_tile_dim_replicate}
+  ROOT %dot = f32[16,128] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    sharding={devices=[2,4]<=[2,2,2]T(1,0,2)}
+})";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/8));
+    auto rhs_resharded =
+        AllOf(op::Shape("f32[128,32]"),
+              op::CollectivePermute(op::DynamicSlice(op::Parameter(1), _, _)));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    EXPECT_THAT(root, AllOf(op::Shape("f32[8,32]"),
+                            op::DynamicSlice(
+                                AllOf(op::Shape("f32[16,32]"),
+                                      op::AllReduce(op::Dot(_, rhs_resharded))),
+                                _, _)));
+  }
+  {
+    SCOPED_TRACE("incompatible_across_groups_fallback");
+    constexpr absl::string_view kHlo = R"(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[16,32] parameter(0), sharding={devices=[2,2]0,3,2,1}
+  %rhs = f32[32,16] parameter(1), sharding={devices=[2,2]0,2,3,1}
+  ROOT %dot = f32[16,16] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    sharding={devices=[2,2]<=[4]}
+})";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/4));
+    auto rhs_replicated =
+        AllOf(op::Shape("f32[16,16]"), op::AllGather(op::Parameter(1)));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    EXPECT_THAT(root, AllOf(op::Shape("f32[8,8]"),
+                            op::CollectivePermute(op::DynamicSlice(
+                                AllOf(op::Shape("f32[8,16]"),
+                                      op::AllReduce(op::Dot(op::Parameter(0),
+                                                            rhs_replicated))),
+                                _, _))));
+  }
 }
 
 TEST_P(SpmdPartitioningTest, Dot2DPartitionedBatchAndNonContracting) {
@@ -12796,6 +15144,129 @@ ENTRY entry {
   const auto root = module->entry_computation()->root_instruction();
   EXPECT_THAT(root, AllOf(op::Shape("f32[2,12,32]"),
                           op::Dot(resharded_lhs, rhs_slice)));
+}
+
+TEST_P(SpmdPartitioningTest, DotBatchPerGroupSlice3CyclePerm) {
+  struct TestCase {
+    absl::string_view name;
+    int64_t num_devices;
+    bool lhs_is_replicated;
+    absl::string_view expected_slice_shape;
+    absl::string_view expected_root_shape;
+    absl::string_view hlo;
+  };
+  static constexpr TestCase kCases[] = {
+      {"forward_3_cycle_2_0_1_lhs_replicated_f32", 16, true, "f32[1,2,3,2,2]",
+       "f32[3,1,2,2,1]", R"hlo(
+HloModule module
+ENTRY entry {
+  %lhs = f32[2,4,6,2,2] parameter(0), sharding={replicated}
+  %rhs = f32[6,2,4,2,2] parameter(1), sharding={devices=[2,2,2,1,2]<=[16]}
+  ROOT %dot = f32[6,2,4,2,2] dot(%lhs, %rhs),
+    lhs_batch_dims={2,0,1}, rhs_batch_dims={0,1,2},
+    lhs_contracting_dims={4}, rhs_contracting_dims={3},
+    sharding={devices=[2,2,2,1,2]<=[16]}
+})hlo"},
+      {"inverse_3_cycle_1_2_0_rhs_replicated_bf16", 24, false,
+       "bf16[2,1,2,2,2]", "bf16[1,2,2,1,2]", R"hlo(
+HloModule module
+ENTRY entry {
+  %lhs = bf16[2,6,4,2,2] parameter(0), sharding={devices=[2,3,2,2,1]<=[24]}
+  %rhs = bf16[4,2,6,2,2] parameter(1), sharding={replicated}
+  ROOT %dot = bf16[2,6,4,2,2] dot(%lhs, %rhs),
+    lhs_batch_dims={0,1,2}, rhs_batch_dims={1,2,0},
+    lhs_contracting_dims={4}, rhs_contracting_dims={3},
+    sharding={devices=[2,3,2,2,1]<=[24]}
+})hlo"},
+      {"non_contiguous_batch_3_cycle_3_0_2_f32", 8, true, "f32[2,2,2,3,2]",
+       "f32[3,2,2,2,1]", R"hlo(
+HloModule module
+ENTRY entry {
+  %lhs = f32[4,2,2,6,2] parameter(0), sharding={replicated}
+  %rhs = f32[6,4,2,2,2] parameter(1), sharding={devices=[2,2,1,1,2]<=[8]}
+  ROOT %dot = f32[6,4,2,2,2] dot(%lhs, %rhs),
+    lhs_batch_dims={3,0,2}, rhs_batch_dims={0,1,2},
+    lhs_contracting_dims={4}, rhs_contracting_dims={3},
+    sharding={devices=[2,2,1,1,2]<=[8]}
+})hlo"},
+  };
+
+  auto make_input = [](const Shape& shape,
+                       int64_t modulus) -> absl::StatusOr<Literal> {
+    Shape f32_shape = ShapeUtil::ChangeElementType(shape, F32);
+    ABSL_ASSIGN_OR_RETURN(Literal f32_lit, Literal::Make(f32_shape));
+    absl::Span<float> data = f32_lit.data<float>();
+    for (int64_t i = 0; i < static_cast<int64_t>(data.size()); ++i) {
+      data[i] = static_cast<float>((i % modulus) + 1);
+    }
+    return shape.element_type() == F32 ? std::move(f32_lit)
+                                       : f32_lit.Convert(shape.element_type());
+  };
+
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
+                         ParseAndReturnVerifiedModule(tc.hlo));
+    const HloComputation* ref_entry = ref_module->entry_computation();
+    const HloInstruction* p0_inst = ref_entry->parameter_instruction(0);
+    const HloInstruction* p1_inst = ref_entry->parameter_instruction(1);
+    ASSERT_OK_AND_ASSIGN(Literal p0_full, make_input(p0_inst->shape(), 7));
+    ASSERT_OK_AND_ASSIGN(Literal p1_full, make_input(p1_inst->shape(), 11));
+    ASSERT_OK_AND_ASSIGN(
+        Literal expected_full,
+        HloEvaluator().Evaluate(*ref_module, {&p0_full, &p1_full}));
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(tc.hlo, tc.num_devices));
+    VerifyNoCollectives(module.get());
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    auto rep_slice =
+        AllOf(op::Shape(tc.expected_slice_shape),
+              op::DynamicSlice(op::Parameter(tc.lhs_is_replicated ? 0 : 1), _,
+                               _, _, _, _));
+    EXPECT_THAT(root, AllOf(op::Shape(tc.expected_root_shape),
+                            tc.lhs_is_replicated
+                                ? op::Dot(rep_slice, op::Parameter(1))
+                                : op::Dot(op::Parameter(0), rep_slice)));
+
+    auto slice_shards = [&](const Literal& full, const HloSharding& s,
+                            std::vector<Literal>& out) -> absl::Status {
+      out.resize(tc.num_devices);
+      if (s.IsReplicated()) return absl::OkStatus();
+      return s.EachTile(full.shape().dimensions(),
+                        [&](int64_t dev, absl::Span<const int64_t> offset,
+                            absl::Span<const int64_t> limit) {
+                          out[dev] = full.Slice(offset, limit);
+                        });
+    };
+    std::vector<Literal> p0_shards, p1_shards, expected_shards;
+    ASSERT_OK(slice_shards(p0_full, p0_inst->sharding(), p0_shards));
+    ASSERT_OK(slice_shards(p1_full, p1_inst->sharding(), p1_shards));
+    ASSERT_OK(slice_shards(expected_full,
+                           ref_entry->root_instruction()->sharding(),
+                           expected_shards));
+
+    for (int64_t dev = 0; dev < tc.num_devices; ++dev) {
+      SCOPED_TRACE(dev);
+      std::unique_ptr<HloModule> dev_module = module->Clone();
+      HloComputation* dev_entry = dev_module->entry_computation();
+      for (HloInstruction* inst : dev_entry->MakeInstructionPostOrder()) {
+        if (inst->opcode() == HloOpcode::kPartitionId) {
+          ASSERT_OK(dev_entry->ReplaceWithNewInstruction(
+              inst, HloInstruction::CreateConstant(
+                        LiteralUtil::CreateR0(static_cast<uint32_t>(dev)))));
+        }
+      }
+      const Literal* arg0 =
+          p0_inst->sharding().IsReplicated() ? &p0_full : &p0_shards[dev];
+      const Literal* arg1 =
+          p1_inst->sharding().IsReplicated() ? &p1_full : &p1_shards[dev];
+      ASSERT_OK_AND_ASSIGN(Literal actual_shard,
+                           HloEvaluator().Evaluate(*dev_module, {arg0, arg1}));
+      EXPECT_EQ(actual_shard, expected_shards[dev]);
+    }
+  }
 }
 
 TEST_P(SpmdPartitioningTest,
@@ -13044,6 +15515,126 @@ ENTRY entry {
   EXPECT_THAT(root, op::AllReduce(op::AllReduce(dot)));
 }
 
+TEST_P(SpmdPartitioningTest, DotNestedContractingGroupsPreserveOuterReduction) {
+  auto verify = [&](absl::string_view hlo, bool fast_windowed) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref,
+                         ParseAndReturnVerifiedModule(hlo));
+    const HloComputation* ref_entry = ref->entry_computation();
+    Literal p0_full(ref_entry->parameter_instruction(0)->shape());
+    Literal p1_full(ref_entry->parameter_instruction(1)->shape());
+    std::iota(p0_full.data<float>().begin(), p0_full.data<float>().end(), 1.0f);
+    std::iota(p1_full.data<float>().begin(), p1_full.data<float>().end(), 2.0f);
+    HloEvaluator evaluator;
+    ASSERT_OK_AND_ASSIGN(Literal expected_full,
+                         evaluator.Evaluate(*ref, {&p0_full, &p1_full}));
+    SpmdPartitionerOptions opts;
+    opts.choose_faster_windowed_einsum_over_mem = fast_windowed;
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> mod,
+                         PartitionComputation(hlo, 16, opts));
+    EXPECT_EQ(
+        NumOfInstructions(mod->entry_computation(), HloOpcode::kAllReduce), 2);
+    auto slice_shards = [&](const HloInstruction* inst, const Literal& full) {
+      std::vector<Literal> shards(16);
+      EXPECT_OK(inst->sharding().EachTile(
+          full.shape().dimensions(),
+          [&](int64_t dev, auto offsets, auto limits) {
+            shards[dev] = full.Slice(offsets, limits);
+          }));
+      return shards;
+    };
+    auto p0_shards = slice_shards(ref_entry->parameter_instruction(0), p0_full);
+    auto p1_shards = slice_shards(ref_entry->parameter_instruction(1), p1_full);
+    auto expected_shards =
+        slice_shards(ref_entry->root_instruction(), expected_full);
+    std::vector<std::unique_ptr<HloModule>> devs(16);
+    std::vector<HloComputation*> entries(16);
+    for (int64_t dev = 0; dev < 16; ++dev) {
+      entries[dev] = (devs[dev] = mod->Clone())->entry_computation();
+      for (HloInstruction* inst : entries[dev]->MakeInstructionPostOrder()) {
+        if (inst->opcode() == HloOpcode::kPartitionId) {
+          ASSERT_OK(entries[dev]->ReplaceWithNewInstruction(
+              inst, HloInstruction::CreateConstant(
+                        LiteralUtil::CreateR0<uint32_t>(dev))));
+        }
+      }
+    }
+    while (true) {
+      auto post0 = entries[0]->MakeInstructionPostOrder();
+      auto it = absl::c_find_if(
+          post0,
+          HloPredicateIsOp<HloOpcode::kCollectivePermute, HloOpcode::kAllGather,
+                           HloOpcode::kAllReduce>);
+      if (it == post0.end()) {
+        break;
+      }
+      const HloInstruction* op = *it;
+      const int64_t idx = it - post0.begin();
+      std::vector<Literal> src(16);
+      for (int64_t dev = 0; dev < 16; ++dev) {
+        HloComputation* entry = entries[dev];
+        ASSERT_OK_AND_ASSIGN(
+            src[dev],
+            evaluator.Evaluate(
+                entry->MakeInstructionPostOrder()[idx]->mutable_operand(0), {},
+                true,
+                {{entry->parameter_instruction(0), &p0_shards[dev]},
+                 {entry->parameter_instruction(1), &p1_shards[dev]}}));
+      }
+      auto replace_with_constant = [&](int64_t dev, Literal val) {
+        ASSERT_OK(entries[dev]->ReplaceWithNewInstruction(
+            entries[dev]->MakeInstructionPostOrder()[idx],
+            HloInstruction::CreateConstant(std::move(val))));
+      };
+      if (op->opcode() == HloOpcode::kCollectivePermute) {
+        for (const auto& [src_id, dst_id] : op->source_target_pairs()) {
+          replace_with_constant(dst_id, src[src_id].Clone());
+        }
+        continue;
+      }
+      for (const auto& group : op->device_list()->flattened_replica_groups()) {
+        Literal result(op->shape());
+        ASSERT_OK(result.Populate<float>([&](absl::Span<const int64_t> index) {
+          if (op->opcode() == HloOpcode::kAllGather) {
+            int64_t ag_dim = op->dimensions(0);
+            int64_t shard_size = src[group[0]].shape().dimensions(ag_dim);
+            DimensionVector slice_idx(index.begin(), index.end());
+            slice_idx[ag_dim] %= shard_size;
+            return src[group[index[ag_dim] / shard_size]].Get<float>(slice_idx);
+          }
+          return absl::c_accumulate(
+              group, 0.0f, [&](float sum, int64_t member) {
+                return sum + src[member].Get<float>(index);
+              });
+        }));
+        for (int64_t member : group) {
+          replace_with_constant(member, result.Clone());
+        }
+      }
+    }
+    for (int64_t dev = 0; dev < 16; ++dev) {
+      ASSERT_OK_AND_ASSIGN(
+          Literal out,
+          evaluator.Evaluate(*devs[dev], {&p0_shards[dev], &p1_shards[dev]}));
+      EXPECT_EQ(out, expected_shards[dev]) << "device " << dev;
+    }
+  };
+  for (absl::string_view hlo : {R"hlo(HloModule m
+ENTRY e {
+  %l = f32[2,2,2] parameter(0), sharding={devices=[2,2,2,2]<=[2,2,2,2]T(1,0,3,2) last_tile_dim_replicate}
+  %r = f32[2,2,8] parameter(1), sharding={devices=[2,1,8]<=[16]}
+  ROOT %d = f32[2,8] dot(%l, %r), lhs_contracting_dims={1,2}, rhs_contracting_dims={0,1}, sharding={devices=[2,1,8]<=[2,2,2,2]T(2,0,1,3) last_tile_dim_replicate}
+})hlo",
+                                R"hlo(HloModule m
+ENTRY e {
+  %l = f32[2,4,2] parameter(0), sharding={devices=[2,4,2]<=[4,2,2]T(1,0,2)}
+  %r = f32[4,2,8] parameter(1), sharding={devices=[4,1,4]<=[16]}
+  ROOT %d = f32[2,8] dot(%l, %r), lhs_contracting_dims={1,2}, rhs_contracting_dims={0,1}, sharding={devices=[2,4,2]<=[4,2,2]T(1,0,2) last_tile_dim_replicate}
+})hlo"}) {
+    verify(hlo, /*fast_windowed=*/false);
+    verify(hlo, /*fast_windowed=*/true);
+  }
+}
+
 TEST_P(SpmdPartitioningTest, DotNonContractingPartialMatchContractingMatch) {
   absl::string_view hlo_string = R"(
 HloModule module
@@ -13097,6 +15688,116 @@ ENTRY entry {
             op::Dot(lhs, AllOf(op::Shape("f32[10,50]"), op::AllGather(rhs))));
   const auto root = module->entry_computation()->root_instruction();
   EXPECT_THAT(root, dot) << module->ToString();
+}
+
+TEST_P(SpmdPartitioningTest,
+       DotPartialNonContractingMismatchedPartialReplicateGroups) {
+  {
+    SCOPED_TRACE("rhs_other_mismatched_groups_reshards_before_all_gather");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[16,16] parameter(0),
+    sharding={devices=[4,2,2]<=[16] last_tile_dim_replicate}
+  %rhs = f32[16,16] parameter(1),
+    sharding={devices=[2,4,2]<=[16] last_tile_dim_replicate}
+  ROOT %dot = f32[16,16] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    sharding={devices=[4,1,4]<=[16] last_tile_dim_replicate}
+})hlo";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/16));
+    const auto lhs = AllOf(op::Shape("f32[4,8]"), op::Parameter(0));
+    const auto rhs =
+        AllOf(op::Shape("f32[8,16]"),
+              op::AllGather(AllOf(op::Shape("f32[8,4]"),
+                                  op::CollectivePermute(op::Parameter(1)))));
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                AllOf(op::Shape("f32[4,16]"), op::AllReduce(op::Dot(lhs, rhs))))
+        << module->ToString();
+  }
+  {
+    SCOPED_TRACE("lhs_other_mismatched_groups_reshards_before_all_gather");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %lhs = bf16[16,16] parameter(0),
+    sharding={devices=[4,2,2]<=[2,2,2,2]T(1,2,0,3) last_tile_dim_replicate}
+  %rhs = bf16[16,16] parameter(1),
+    sharding={devices=[2,4,2]<=[2,2,2,2]T(2,0,1,3) last_tile_dim_replicate}
+  ROOT %dot = bf16[16,16] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    sharding={devices=[1,4,4]<=[16] last_tile_dim_replicate}
+})hlo";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/16));
+    const auto lhs =
+        AllOf(op::Shape("bf16[16,8]"),
+              op::AllGather(AllOf(op::Shape("bf16[4,8]"),
+                                  op::CollectivePermute(op::Parameter(0)))));
+    const auto rhs = AllOf(op::Shape("bf16[8,4]"), op::Parameter(1));
+    EXPECT_THAT(
+        module->entry_computation()->root_instruction(),
+        AllOf(op::Shape("bf16[16,4]"), op::AllReduce(op::Dot(lhs, rhs))))
+        << module->ToString();
+  }
+  {
+    SCOPED_TRACE("non_uniform_within_group_order_reshards_before_all_gather");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[16,16] parameter(0),
+    sharding={devices=[4,2,2]<=[16] last_tile_dim_replicate}
+  %rhs = f32[16,16] parameter(1),
+    sharding={devices=[2,4,2]0,1,6,7,8,9,12,13,2,3,4,5,10,11,14,15 last_tile_dim_replicate}
+  ROOT %dot = f32[16,16] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    sharding={devices=[4,1,4]<=[16] last_tile_dim_replicate}
+})hlo";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/16));
+    const auto lhs = AllOf(op::Shape("f32[4,8]"), op::Parameter(0));
+    const auto rhs =
+        AllOf(op::Shape("f32[8,16]"),
+              op::AllGather(AllOf(op::Shape("f32[8,4]"),
+                                  op::CollectivePermute(op::Parameter(1)))));
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                AllOf(op::Shape("f32[4,16]"), op::AllReduce(op::Dot(lhs, rhs))))
+        << module->ToString();
+  }
+  {
+    SCOPED_TRACE("matching_post_replicate_groups_skips_pre_reshard");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[16,16] parameter(0),
+    sharding={devices=[4,2,2]<=[16] last_tile_dim_replicate}
+  %rhs = f32[16,16] parameter(1),
+    sharding={devices=[2,4,2]<=[2,2,2,2]T(2,1,0,3) last_tile_dim_replicate}
+  ROOT %dot = f32[16,16] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    sharding={devices=[4,1,4]<=[16] last_tile_dim_replicate}
+})hlo";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/16));
+    EXPECT_EQ(NumOfInstructions(module->entry_computation(),
+                                HloOpcode::kCollectivePermute),
+              0);
+    const auto lhs = AllOf(op::Shape("f32[4,8]"), op::Parameter(0));
+    const auto rhs =
+        AllOf(op::Shape("f32[8,16]"), op::AllGather(op::Parameter(1)));
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                AllOf(op::Shape("f32[4,16]"), op::AllReduce(op::Dot(lhs, rhs))))
+        << module->ToString();
+  }
 }
 
 TEST_P(SpmdPartitioningTest, ReshardLHSRHSToMatchDotSharding1) {
@@ -14426,6 +17127,88 @@ ENTRY entry {
       op::Shape("f32[5,1,512,1]"));
   EXPECT_THAT(root,
               AllOf(op::Convolution(lhs, rhs), op::Shape("f32[16,801,1,512]")));
+}
+
+TEST_P(SpmdPartitioningTest,
+       PartitionConvWithGroupCountNonInvolutionOutputLayout) {
+  {
+    SCOPED_TRACE("batch_group_count_output_aligned_with_lhs");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[4,4,4,2] parameter(0), sharding={devices=[4,1,1,1]<=[4]}
+  %rhs = f32[3,3,2,4] parameter(1), sharding={devices=[1,1,1,4]<=[4]}
+  ROOT %conv = f32[4,4,4,1] convolution(%lhs, %rhs),
+    window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->01fb,
+    batch_group_count=4, sharding={devices=[1,1,4,1]<=[4]}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/4));
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                AllOf(op::Convolution(op::Parameter(0), op::Parameter(1)),
+                      op::Shape("f32[4,4,1,1]")));
+  }
+  {
+    SCOPED_TRACE("batch_group_count_replicated_output_with_lhs_reshard");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[4,4,2,4] parameter(0), sharding={devices=[1,4,1,1]<=[4]}
+  %rhs = f32[2,2,2,4] parameter(1), sharding={devices=[1,1,1,4]<=[4]}
+  ROOT %conv = f32[4,3,3,1] convolution(%lhs, %rhs),
+    window={size=2x2}, dim_labels=01fb_01io->f01b,
+    batch_group_count=4, sharding={replicated}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/4));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    ASSERT_THAT(root, AllOf(op::AllGather(op::Convolution(
+                                op::Shape("f32[4,4,2,1]"), op::Parameter(1))),
+                            op::Shape("f32[4,3,3,1]")));
+    EXPECT_THAT(root->dimensions(), ElementsAre(0));
+  }
+  {
+    SCOPED_TRACE("feature_group_count_output_aligned_with_lhs");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[2,4,4,4] parameter(0), sharding={devices=[1,1,1,4]<=[4]}
+  %rhs = f32[3,3,1,4] parameter(1), sharding={devices=[1,1,1,4]<=[4]}
+  ROOT %conv = f32[4,4,4,2] convolution(%lhs, %rhs),
+    window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->01fb,
+    feature_group_count=4, sharding={devices=[1,1,4,1]<=[4]}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/4));
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                AllOf(op::Convolution(op::Parameter(0), op::Parameter(1)),
+                      op::Shape("f32[4,4,1,2]")));
+  }
+  {
+    SCOPED_TRACE("feature_group_count_replicated_output_with_rhs_reshard");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[2,4,4,4] parameter(0), sharding={devices=[1,1,1,4]<=[4]}
+  %rhs = f32[3,3,1,4] parameter(1), sharding={replicated}
+  ROOT %conv = f32[4,4,4,2] convolution(%lhs, %rhs),
+    window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->01fb,
+    feature_group_count=4, sharding={replicated}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/4));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    ASSERT_THAT(root, AllOf(op::AllGather(op::Convolution(
+                                op::Parameter(0), op::Shape("f32[3,3,1,1]"))),
+                            op::Shape("f32[4,4,4,2]")));
+    EXPECT_THAT(root->dimensions(), ElementsAre(2));
+  }
 }
 
 TEST_P(SpmdPartitioningTest, NoReshardOnBroadcastDims) {
@@ -15894,6 +18677,91 @@ ENTRY entry {
 }
 
 TEST_P(SpmdPartitioningTest,
+       GatherPartitionedOnTrivialSliceDimsPerGroupFilterReshard) {
+  auto verify_pred_collectives_stay_in_group = [](const HloModule* module,
+                                                  auto group_of) -> int64_t {
+    int64_t pred_collectives = 0;
+    for (const HloComputation* computation : module->computations()) {
+      for (const HloInstruction* inst : computation->instructions()) {
+        if (inst->shape().element_type() != PRED) {
+          continue;
+        }
+        if (inst->opcode() == HloOpcode::kCollectivePermute) {
+          ++pred_collectives;
+          for (const auto& [src, dst] : inst->source_target_pairs()) {
+            EXPECT_EQ(group_of(src), group_of(dst)) << inst->ToString();
+          }
+        } else if (inst->opcode() == HloOpcode::kAllGather ||
+                   inst->opcode() == HloOpcode::kAllToAll ||
+                   inst->opcode() == HloOpcode::kAllReduce ||
+                   inst->opcode() == HloOpcode::kReduceScatter) {
+          ++pred_collectives;
+          for (const std::vector<int64_t>& group :
+               inst->device_list()->flattened_replica_groups()) {
+            for (int64_t dev : group) {
+              EXPECT_EQ(group_of(dev), group_of(group[0])) << inst->ToString();
+            }
+          }
+        }
+      }
+    }
+    return pred_collectives;
+  };
+
+  {
+    SCOPED_TRACE("3d_mesh_collective_permute_f32");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %input = f32[8,8] parameter(0),
+    sharding={devices=[2,1,4]<=[2,2,2]T(1,0,2) last_tile_dim_replicate}
+  %indices = s32[4,1] parameter(1),
+    sharding={devices=[2,1,4]<=[2,2,2]T(2,0,1) last_tile_dim_replicate}
+  ROOT %gather = f32[4,8] gather(%input, %indices), offset_dims={1},
+    collapsed_slice_dims={0}, start_index_map={0}, index_vector_dim=1,
+    slice_sizes={1,8},
+    sharding={devices=[2,2,2]<=[2,2,2]T(2,0,1) last_tile_dim_replicate}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/8));
+    EXPECT_NE(FindInstruction(module.get(), HloOpcode::kGather), nullptr);
+    EXPECT_THAT(
+        module->entry_computation()->root_instruction(),
+        AllOf(op::AllReduce(op::Select(_, _, _)), op::Shape("f32[2,4]")));
+    EXPECT_GT(verify_pred_collectives_stay_in_group(
+                  module.get(), [](int64_t dev) { return (dev / 2) % 2; }),
+              0);
+  }
+
+  {
+    SCOPED_TRACE("2d_index_dim_swap_bf16");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %input = bf16[64,8] parameter(0),
+    sharding={devices=[2,1,2]<=[4] last_tile_dim_replicate}
+  %indices = s32[4,4,1] parameter(1),
+    sharding={devices=[2,1,1,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+  ROOT %gather = bf16[4,4,8] gather(%input, %indices), offset_dims={2},
+    collapsed_slice_dims={0}, start_index_map={0}, index_vector_dim=2,
+    slice_sizes={1,8},
+    sharding={devices=[1,2,1,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/4));
+    EXPECT_NE(FindInstruction(module.get(), HloOpcode::kGather), nullptr);
+    EXPECT_THAT(
+        module->entry_computation()->root_instruction(),
+        AllOf(op::AllReduce(op::Select(_, _, _)), op::Shape("bf16[4,2,8]")));
+    EXPECT_GT(verify_pred_collectives_stay_in_group(
+                  module.get(), [](int64_t dev) { return dev / 2; }),
+              0);
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
        GatherPartitionedOnTrivialSliceDimsForceIndexParallel) {
   absl::string_view hlo_string = R"(
 HloModule module
@@ -16482,6 +19350,109 @@ ENTRY %module {
   auto scatter =
       AllOf(op::Shape("s32[2,4,1,2]"), op::Scatter(operand, indices, update));
   EXPECT_THAT(root, op::AllGather(op::AllGather(scatter)));
+}
+
+TEST_P(SpmdPartitioningTest,
+       SortedScatterPartitionOffsetPreservesSortedIndices) {
+  static constexpr std::tuple<absl::string_view, absl::string_view, int64_t>
+      kCases[] = {
+          {"u32_f32_2dev", R"hlo(HloModule sorted_scatter_u32_f32_2dev
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[8,4] parameter(0), sharding={devices=[2,1]<=[2]}  %idx = u32[5,1] constant({{0}, {1}, {4}, {5}, {4294967295}}), sharding={replicated}  %upd = f32[5,4] parameter(1), sharding={replicated}  ROOT %r = f32[8,4] scatter(%op, %idx, %upd), update_window_dims={1}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=1, indices_are_sorted=true, to_apply=add, sharding={devices=[2,1]<=[2]} })hlo",
+           2},
+          {"u16_bf16_2dev", R"hlo(HloModule sorted_scatter_u16_bf16_2dev
+add { %a = bf16[] parameter(0)  %b = bf16[] parameter(1)  ROOT %s = bf16[] add(%a, %b) }  ENTRY e { %op = bf16[8,4] parameter(0), sharding={devices=[2,1]<=[2]}  %idx = u16[4,1] constant({{0}, {2}, {4}, {7}}), sharding={replicated}  %upd = bf16[4,4] parameter(1), sharding={replicated}  ROOT %r = bf16[8,4] scatter(%op, %idx, %upd), update_window_dims={1}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=1, indices_are_sorted=true, to_apply=add, sharding={devices=[2,1]<=[2]} })hlo",
+           2},
+          {"u8_s32_4dev", R"hlo(HloModule sorted_scatter_u8_s32_4dev
+add { %a = s32[] parameter(0)  %b = s32[] parameter(1)  ROOT %s = s32[] add(%a, %b) }  ENTRY e { %op = s32[8,4] parameter(0), sharding={devices=[4,1]<=[4]}  %idx = u8[4,1] constant({{0}, {1}, {4}, {6}}), sharding={replicated}  %upd = s32[4,4] parameter(1), sharding={replicated}  ROOT %r = s32[8,4] scatter(%op, %idx, %upd), update_window_dims={1}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=1, indices_are_sorted=true, to_apply=add, sharding={devices=[4,1]<=[4]} })hlo",
+           4},
+          {"u64_f32_2dev", R"hlo(HloModule sorted_scatter_u64_f32_2dev
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[8,4] parameter(0), sharding={devices=[2,1]<=[2]}  %idx = u64[4,1] constant({{0}, {2}, {4}, {9223372036854775808}}), sharding={replicated}  %upd = f32[4,4] parameter(1), sharding={replicated}  ROOT %r = f32[8,4] scatter(%op, %idx, %upd), update_window_dims={1}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=1, indices_are_sorted=true, to_apply=add, sharding={devices=[2,1]<=[2]} })hlo",
+           2},
+          {"s32_int_min_2dev", R"hlo(HloModule sorted_scatter_s32_int_min_2dev
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[8,4] parameter(0), sharding={devices=[2,1]<=[2]}  %idx = s32[4,1] constant({{-2147483648}, {-1}, {4}, {5}}), sharding={replicated}  %upd = f32[4,4] parameter(1), sharding={replicated}  ROOT %r = f32[8,4] scatter(%op, %idx, %upd), update_window_dims={1}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=1, indices_are_sorted=true, to_apply=add, sharding={devices=[2,1]<=[2]} })hlo",
+           2},
+          {"s8_int_min_2dev", R"hlo(HloModule sorted_scatter_s8_int_min_2dev
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[8,4] parameter(0), sharding={devices=[2,1]<=[2]}  %idx = s8[4,1] constant({{-128}, {0}, {4}, {6}}), sharding={replicated}  %upd = f32[4,4] parameter(1), sharding={replicated}  ROOT %r = f32[8,4] scatter(%op, %idx, %upd), update_window_dims={1}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=1, indices_are_sorted=true, to_apply=add, sharding={devices=[2,1]<=[2]} })hlo",
+           2},
+  };
+  const auto make_lit = [](const Shape& s, int64_t bias) {
+    Literal f = Literal::CreateFromShape(ShapeUtil::ChangeElementType(s, F32));
+    for (int64_t i = 0; i < f.element_count(); ++i) {
+      f.data<float>()[i] = static_cast<float>((i % 11) + bias);
+    }
+    return f.Convert(s.element_type());
+  };
+  for (const auto& [name, hlo, nd] : kCases) {
+    for (bool resolve_conflicts : {true, false}) {
+      SCOPED_TRACE(absl::StrCat(name, "_", resolve_conflicts));
+      ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_mod,
+                           ParseAndReturnVerifiedModule(hlo));
+      HloComputation* ref_e = ref_mod->entry_computation();
+      ASSERT_OK_AND_ASSIGN(
+          Literal op_full,
+          make_lit(ref_e->parameter_instruction(0)->shape(), 1));
+      ASSERT_OK_AND_ASSIGN(
+          Literal upd_full,
+          make_lit(ref_e->parameter_instruction(1)->shape(), 10));
+      ASSERT_OK_AND_ASSIGN(
+          Literal expected,
+          HloEvaluator().Evaluate(*ref_mod, {&op_full, &upd_full}));
+      SpmdPartitionerOptions options;
+      options.need_resolve_conflicts = resolve_conflicts;
+      ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                           PartitionComputation(hlo, nd, options));
+      const int64_t sz = 8 / nd;
+      for (int64_t d = 0; d < nd; ++d) {
+        std::unique_ptr<HloModule> dev_mod = module->Clone();
+        HloComputation* e = dev_mod->entry_computation();
+        for (HloInstruction* i : e->MakeInstructionPostOrder()) {
+          if (i->opcode() == HloOpcode::kPartitionId) {
+            ASSERT_OK(e->ReplaceWithNewInstruction(
+                i, HloInstruction::CreateConstant(
+                       LiteralUtil::CreateR0<uint32_t>(d))));
+          }
+        }
+        HloInstruction* sc =
+            FindInstruction(dev_mod.get(), HloOpcode::kScatter);
+        ASSERT_NE(sc, nullptr);
+        EXPECT_TRUE(Cast<HloScatterInstruction>(sc)->indices_are_sorted());
+        Literal op_shard = op_full.Slice({d * sz, 0}, {(d + 1) * sz, 4});
+        ASSERT_OK_AND_ASSIGN(
+            Literal idx_lit,
+            HloEvaluator().Evaluate(
+                Cast<HloScatterInstruction>(sc)->scatter_indices(), {}, true,
+                {{e->parameter_instruction(0), &op_shard},
+                 {e->parameter_instruction(1), &upd_full}}));
+        if (ShapeUtil::ElementIsSigned(idx_lit.shape())) {
+          ASSERT_OK_AND_ASSIGN(Literal s64_idx, idx_lit.Convert(S64));
+          EXPECT_TRUE(absl::c_is_sorted(s64_idx.data<int64_t>()));
+        } else {
+          ASSERT_OK_AND_ASSIGN(Literal u64_idx, idx_lit.Convert(U64));
+          EXPECT_TRUE(absl::c_is_sorted(u64_idx.data<uint64_t>()));
+        }
+        ASSERT_OK_AND_ASSIGN(
+            Literal actual,
+            HloEvaluator().Evaluate(*dev_mod, {&op_shard, &upd_full}));
+        EXPECT_EQ(actual, expected.Slice({d * sz, 0}, {(d + 1) * sz, 4}));
+      }
+    }
+  }
+  constexpr absl::string_view kLargeU32Hlo =
+      R"hlo(HloModule sorted_scatter_large_u32
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[3000000000,4] parameter(0), sharding={devices=[2,1]<=[2]}  %idx = u32[4,1] parameter(1), sharding={replicated}  %upd = f32[4,4] parameter(2), sharding={replicated}  ROOT %r = f32[3000000000,4] scatter(%op, %idx, %upd), update_window_dims={1}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=1, indices_are_sorted=true, to_apply=add, sharding={devices=[2,1]<=[2]} })hlo";
+  for (bool resolve_conflicts : {true, false}) {
+    SpmdPartitionerOptions options;
+    options.need_resolve_conflicts = resolve_conflicts;
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> large_mod,
+                         PartitionComputation(kLargeU32Hlo, 2, options));
+    HloInstruction* sc = FindInstruction(large_mod.get(), HloOpcode::kScatter);
+    ASSERT_NE(sc, nullptr);
+    EXPECT_EQ(Cast<HloScatterInstruction>(sc)
+                  ->scatter_indices()
+                  ->shape()
+                  .element_type(),
+              S64);
+  }
 }
 
 TEST_P(SpmdPartitioningTest,
@@ -17646,6 +20617,147 @@ ENTRY entry {
   }
 }
 
+TEST_P(SpmdPartitioningTest, PadWithWrapPatternRotateAmountExceedingInt32) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  p0 = f32[2147483648,4] parameter(0), sharding={devices=[4,1]<=[4]}
+  left = f32[2,4] slice(p0), slice={[0:2], [0:4]}, sharding={devices=[4,1]<=[4]}
+  right = f32[2,4] slice(p0), slice={[2147483646:2147483648], [0:4]}, sharding={devices=[4,1]<=[4]}
+  ROOT concat = f32[2147483652,4] concatenate(left, p0, right), dimensions={0}, sharding={devices=[4,1]<=[4]}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+
+  std::vector<std::vector<std::pair<int64_t, int64_t>>> permute_pairs;
+  for (HloComputation* computation : module->computations()) {
+    for (HloInstruction* hlo : computation->instructions()) {
+      EXPECT_FALSE(IsTrivialCollectivePermute(hlo)) << hlo->ToString();
+      EXPECT_NE(hlo->opcode(), HloOpcode::kAllReduce) << hlo->ToString();
+      if (hlo->opcode() == HloOpcode::kCollectivePermute) {
+        permute_pairs.push_back(hlo->source_target_pairs());
+      }
+    }
+  }
+  EXPECT_THAT(
+      permute_pairs,
+      UnorderedElementsAre(ElementsAre(std::pair<int64_t, int64_t>{0, 1},
+                                       std::pair<int64_t, int64_t>{1, 2},
+                                       std::pair<int64_t, int64_t>{2, 3}),
+                           ElementsAre(std::pair<int64_t, int64_t>{1, 0},
+                                       std::pair<int64_t, int64_t>{2, 1},
+                                       std::pair<int64_t, int64_t>{3, 2}),
+                           ElementsAre(std::pair<int64_t, int64_t>{0, 3},
+                                       std::pair<int64_t, int64_t>{1, 0},
+                                       std::pair<int64_t, int64_t>{2, 1},
+                                       std::pair<int64_t, int64_t>{3, 2}),
+                           ElementsAre(std::pair<int64_t, int64_t>{0, 1},
+                                       std::pair<int64_t, int64_t>{1, 2},
+                                       std::pair<int64_t, int64_t>{2, 3},
+                                       std::pair<int64_t, int64_t>{3, 0})));
+}
+
+TEST_P(SpmdPartitioningTest, PadWithWrapPatternRotateAmountExceedingUint32) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  p0 = f32[4294967296,4] parameter(0), sharding={devices=[4,1]<=[4]}
+  left = f32[2,4] slice(p0), slice={[0:2], [0:4]}, sharding={devices=[4,1]<=[4]}
+  right = f32[2,4] slice(p0), slice={[4294967294:4294967296], [0:4]}, sharding={devices=[4,1]<=[4]}
+  ROOT concat = f32[4294967300,4] concatenate(left, p0, right), dimensions={0}, sharding={devices=[4,1]<=[4]}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+
+  std::vector<std::vector<std::pair<int64_t, int64_t>>> permute_pairs;
+  bool found_ge_compare = false;
+  for (HloComputation* computation : module->computations()) {
+    for (HloInstruction* hlo : computation->instructions()) {
+      EXPECT_FALSE(IsTrivialCollectivePermute(hlo)) << hlo->ToString();
+      EXPECT_NE(hlo->opcode(), HloOpcode::kAllReduce) << hlo->ToString();
+      if (hlo->opcode() == HloOpcode::kCollectivePermute) {
+        permute_pairs.push_back(hlo->source_target_pairs());
+      }
+      if (hlo->opcode() == HloOpcode::kCompare &&
+          hlo->comparison_direction() == ComparisonDirection::kGe) {
+        found_ge_compare = true;
+        const HloInstruction* limit_bcast = hlo->operand(1);
+        ASSERT_EQ(limit_bcast->opcode(), HloOpcode::kBroadcast);
+        const HloInstruction* limit = limit_bcast->operand(0);
+        ASSERT_EQ(limit->opcode(), HloOpcode::kConstant);
+        ASSERT_EQ(limit->literal().shape().element_type(), U64);
+        EXPECT_EQ(limit->literal().Get<uint64_t>({}), 4294967298ULL);
+
+        const HloInstruction* partitioned_iota = hlo->operand(0);
+        EXPECT_THAT(
+            partitioned_iota,
+            AllOf(op::Add(op::Iota(),
+                          op::Broadcast(op::Reshape(op::DynamicSlice(
+                              op::Constant(LiteralUtil::CreateR1<uint64_t>(
+                                  {0ULL, 1073741825ULL, 2147483650ULL,
+                                   3221225475ULL})),
+                              op::PartitionId())))),
+                  op::Shape("u64[1073741825,4]")));
+      }
+    }
+  }
+  EXPECT_TRUE(found_ge_compare);
+  EXPECT_THAT(
+      permute_pairs,
+      UnorderedElementsAre(ElementsAre(std::pair<int64_t, int64_t>{0, 1},
+                                       std::pair<int64_t, int64_t>{1, 2},
+                                       std::pair<int64_t, int64_t>{2, 3}),
+                           ElementsAre(std::pair<int64_t, int64_t>{1, 0},
+                                       std::pair<int64_t, int64_t>{2, 1},
+                                       std::pair<int64_t, int64_t>{3, 2}),
+                           ElementsAre(std::pair<int64_t, int64_t>{0, 3},
+                                       std::pair<int64_t, int64_t>{1, 0},
+                                       std::pair<int64_t, int64_t>{2, 1},
+                                       std::pair<int64_t, int64_t>{3, 2}),
+                           ElementsAre(std::pair<int64_t, int64_t>{0, 1},
+                                       std::pair<int64_t, int64_t>{1, 2},
+                                       std::pair<int64_t, int64_t>{2, 3},
+                                       std::pair<int64_t, int64_t>{3, 0})));
+}
+
+TEST_P(SpmdPartitioningTest,
+       PadWithWrapPatternUnevenlyShardedExceedingInt32SkipsRewrite) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  p0 = f32[2147483647,4] parameter(0), sharding={devices=[4,1]<=[4]}
+  left = f32[2,4] slice(p0), slice={[0:2], [0:4]}, sharding={devices=[4,1]<=[4]}
+  right = f32[2,4] slice(p0), slice={[2147483645:2147483647], [0:4]}, sharding={devices=[4,1]<=[4]}
+  ROOT concat = f32[2147483651,4] concatenate(left, p0, right), dimensions={0}, sharding={devices=[4,1]<=[4]}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+
+  EXPECT_NE(FindInstruction(module.get(), HloOpcode::kAllToAll), nullptr);
+  EXPECT_NE(FindInstruction(module.get(), HloOpcode::kConcatenate), nullptr);
+  for (HloComputation* computation : module->computations()) {
+    for (HloInstruction* hlo : computation->instructions()) {
+      if (hlo->opcode() == HloOpcode::kSelect &&
+          hlo->shape().dimensions().size() == 2) {
+        EXPECT_LT(hlo->shape().dimensions(0), 536870913) << hlo->ToString();
+      }
+      if (hlo->opcode() == HloOpcode::kConstant &&
+          ShapeUtil::IsScalarWithElementType(hlo->shape(), S32)) {
+        EXPECT_GE(hlo->literal().Get<int32_t>({}), -1) << hlo->ToString();
+      }
+    }
+  }
+}
+
 TEST_P(SpmdPartitioningTest, BroadcastAsReplicate) {
   absl::string_view hlo_string = R"(
 HloModule module
@@ -18697,6 +21809,588 @@ ENTRY entry {
       auto module,
       PartitionComputation(hlo_string, /*num_devices=*/2, options));
   EXPECT_NE(module->entry_computation()->root_instruction(), nullptr);
+}
+
+TEST_P(SpmdPartitioningTest,
+       ScatterUnevenUnsignedIndicesClearsIndicesAreSorted) {
+  static constexpr std::tuple<absl::string_view, absl::string_view, bool,
+                              PrimitiveType>
+      kCases[] = {
+          {"u32_uneven", R"hlo(HloModule sorted_scatter_u32_uneven
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[12,2] parameter(0), sharding={replicated}  %idx = u32[2,3,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = f32[2,3,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = f32[12,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
+           false, U32},
+          {"u16_uneven", R"hlo(HloModule sorted_scatter_u16_uneven
+add { %a = bf16[] parameter(0)  %b = bf16[] parameter(1)  ROOT %s = bf16[] add(%a, %b) }  ENTRY e { %op = bf16[12,2] parameter(0), sharding={replicated}  %idx = u16[2,3,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = bf16[2,3,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = bf16[12,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
+           false, U16},
+          {"u8_uneven", R"hlo(HloModule sorted_scatter_u8_uneven
+add { %a = s32[] parameter(0)  %b = s32[] parameter(1)  ROOT %s = s32[] add(%a, %b) }  ENTRY e { %op = s32[12,2] parameter(0), sharding={replicated}  %idx = u8[2,3,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = s32[2,3,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = s32[12,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
+           false, U8},
+          {"u32_even", R"hlo(HloModule sorted_scatter_u32_even
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[12,2] parameter(0), sharding={replicated}  %idx = u32[2,4,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = f32[2,4,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = f32[12,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
+           true, U32},
+          {"s32_uneven", R"hlo(HloModule sorted_scatter_s32_uneven
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[12,2] parameter(0), sharding={replicated}  %idx = s32[2,3,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = f32[2,3,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = f32[12,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
+           true, S32},
+          {"u8_widened_s64", R"hlo(HloModule sorted_scatter_u8_widened_s64
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[300,2] parameter(0), sharding={replicated}  %idx = u8[2,3,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = f32[2,3,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = f32[300,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
+           true, S64},
+  };
+  for (const auto& [name, hlo, expected_sorted, expected_type] : kCases) {
+    for (bool resolve_conflicts : {false, true}) {
+      SCOPED_TRACE(absl::StrCat(name, "_", resolve_conflicts));
+      SpmdPartitionerOptions options;
+      options.need_resolve_conflicts = resolve_conflicts;
+      ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                           PartitionComputation(hlo, 2, options));
+      HloInstruction* sc = FindInstruction(module.get(), HloOpcode::kScatter);
+      ASSERT_NE(sc, nullptr);
+      const auto* scatter = Cast<HloScatterInstruction>(sc);
+      EXPECT_EQ(scatter->indices_are_sorted(), expected_sorted);
+      EXPECT_EQ(scatter->scatter_indices()->shape().element_type(),
+                expected_type);
+    }
+  }
+
+  constexpr absl::string_view kPropHlo = R"hlo(HloModule sorted_scatter_prop_u32
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[8,2] parameter(0), sharding={replicated}  %idx = u32[2,3,1] constant({{{0}, {1}, {2}}, {{4}, {5}, {6}}}), sharding={replicated}  %upd = f32[2,3,2] parameter(1), sharding={devices=[1,2,1]<=[2]}  ROOT %r = f32[8,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_mod,
+                       ParseAndReturnVerifiedModule(kPropHlo));
+  Literal op_full = LiteralUtil::CreateR2<float>({{5, 6},
+                                                  {7, 8},
+                                                  {9, 10},
+                                                  {11, 12},
+                                                  {13, 14},
+                                                  {15, 16},
+                                                  {17, 18},
+                                                  {19, 20}});
+  Literal upd_full = LiteralUtil::CreateR3<float>(
+      {{{10, 20}, {30, 40}, {50, 60}}, {{70, 80}, {90, 100}, {110, 120}}});
+  ASSERT_OK_AND_ASSIGN(Literal expected, HloEvaluator().Evaluate(
+                                             *ref_mod, {&op_full, &upd_full}));
+  SpmdPartitionerOptions options;
+  options.need_resolve_conflicts = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(kPropHlo, 2, options));
+  HloInstruction* sc = FindInstruction(module.get(), HloOpcode::kScatter);
+  ASSERT_NE(sc, nullptr);
+  EXPECT_FALSE(Cast<HloScatterInstruction>(sc)->indices_are_sorted());
+  Literal upd_shards[2] = {
+      upd_full.Slice({0, 0, 0}, {2, 2, 2}),
+      LiteralUtil::CreateR3<float>(
+          {{{50, 60}, {42, 42}}, {{110, 120}, {42, 42}}}),
+  };
+  Literal pre_ar[2];
+  for (int64_t dev = 0; dev < 2; ++dev) {
+    std::unique_ptr<HloModule> dev_mod = module->Clone();
+    HloComputation* entry = dev_mod->entry_computation();
+    HloInstruction* old_root = entry->root_instruction();
+    entry->set_root_instruction(old_root->mutable_operand(0));
+    ASSERT_OK(entry->RemoveInstruction(old_root));
+    for (HloInstruction* inst : entry->MakeInstructionPostOrder()) {
+      if (inst->opcode() == HloOpcode::kPartitionId) {
+        ASSERT_OK(entry->ReplaceWithNewInstruction(
+            inst, HloInstruction::CreateConstant(
+                      LiteralUtil::CreateR0<uint32_t>(dev))));
+      }
+    }
+    HloInstruction* dev_sc =
+        FindInstruction(dev_mod.get(), HloOpcode::kScatter);
+    ASSERT_NE(dev_sc, nullptr);
+    ASSERT_OK_AND_ASSIGN(
+        Literal idx_lit,
+        HloEvaluator().Evaluate(
+            Cast<HloScatterInstruction>(dev_sc)->scatter_indices(), {}, true,
+            {{entry->parameter_instruction(0), &op_full},
+             {entry->parameter_instruction(1), &upd_shards[dev]}}));
+    if (dev == 1) {
+      EXPECT_FALSE(absl::c_is_sorted(idx_lit.data<uint32_t>()));
+    }
+    ASSERT_OK_AND_ASSIGN(
+        pre_ar[dev],
+        HloEvaluator().Evaluate(*dev_mod, {&op_full, &upd_shards[dev]}));
+  }
+  Literal reduced = pre_ar[0].Clone();
+  for (int64_t i = 0; i < reduced.element_count(); ++i) {
+    reduced.data<float>()[i] += pre_ar[1].data<float>()[i];
+  }
+  EXPECT_EQ(reduced, expected);
+}
+
+namespace {
+
+template <typename IndexT>
+void ExpectS32OrS64PadsWithMinusOne(const HloModule& module,
+                                    PrimitiveType expected_type) {
+  bool found_minus_one_pad = false;
+  Literal minus_one = LiteralUtil::CreateR0<IndexT>(-1);
+  for (const HloInstruction* inst :
+       module.entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kConstant &&
+        inst->literal() == minus_one &&
+        absl::c_any_of(inst->users(), [&](const HloInstruction* user) {
+          return (user->opcode() == HloOpcode::kPad ||
+                  user->opcode() == HloOpcode::kBroadcast) &&
+                 user->shape().element_type() == expected_type;
+        })) {
+      found_minus_one_pad = true;
+    }
+    if (inst->opcode() == HloOpcode::kPad &&
+        inst->shape().element_type() == expected_type &&
+        inst->operand(1)->opcode() == HloOpcode::kConstant) {
+      EXPECT_EQ(inst->operand(1)->literal(), minus_one) << inst->ToString();
+    }
+  }
+  EXPECT_TRUE(found_minus_one_pad) << module.ToString();
+}
+
+}  // namespace
+
+TEST_P(SpmdPartitioningTest,
+       ScatterUnevenPartialReplicateIndicesPadsWithMinusOne) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY entry {
+  %operand = f32[8,8] parameter(0), sharding={replicated}
+  %indices = s32[5,2] parameter(1),
+    sharding={devices=[1,2,2]0,2,1,3 last_tile_dim_replicate}
+  %updates = f32[5] parameter(2),
+    sharding={devices=[2,2]0,1,2,3 last_tile_dim_replicate}
+  ROOT %scatter = f32[8,8] scatter(%operand, %indices, %updates),
+      update_window_dims={},
+      inserted_window_dims={0,1},
+      scatter_dims_to_operand_dims={0,1},
+      index_vector_dim=1,
+      to_apply=add,
+      sharding={replicated}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  HloInstruction* sc = FindInstruction(module.get(), HloOpcode::kScatter);
+  ASSERT_NE(sc, nullptr);
+  EXPECT_THAT(Cast<HloScatterInstruction>(sc)->scatter_indices(),
+              op::AllGather(op::DynamicSlice(
+                  op::Pad(op::Parameter(1),
+                          op::Constant(LiteralUtil::CreateR0<int32_t>(-1))),
+                  _, _)));
+}
+
+TEST_P(SpmdPartitioningTest, ScatterBroadcastIndexUnevenPadsWithMinusOne) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY entry {
+  %operand = f32[8,4] parameter(0), sharding={replicated}
+  %scalar_idx = s32[] parameter(1), sharding={replicated}
+  %indices = s32[5,1] broadcast(%scalar_idx), dimensions={},
+    sharding={replicated}
+  %updates = f32[5,4] parameter(2), sharding={devices=[4,1]0,1,2,3}
+  ROOT %scatter = f32[8,4] scatter(%operand, %indices, %updates),
+      update_window_dims={1},
+      inserted_window_dims={0},
+      scatter_dims_to_operand_dims={0},
+      index_vector_dim=1,
+      to_apply=add,
+      sharding={replicated}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  HloInstruction* sc = FindInstruction(module.get(), HloOpcode::kScatter);
+  ASSERT_NE(sc, nullptr);
+  EXPECT_THAT(
+      Cast<HloScatterInstruction>(sc)->scatter_indices(),
+      op::Select(
+          _, op::Broadcast(op::Parameter(1)),
+          op::Broadcast(op::Constant(LiteralUtil::CreateR0<int32_t>(-1)))));
+}
+
+TEST_P(SpmdPartitioningTest,
+       ScatterParallelDimPartialReplicateAllToAllWidensAndPadsWithMinusOne) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY entry {
+  %operand = f32[5,300] parameter(0),
+    sharding={devices=[2,1,2]0,1,2,3 last_tile_dim_replicate}
+  %indices = u8[5,4,1] parameter(1),
+    sharding={devices=[1,2,1,2]0,1,2,3 last_tile_dim_replicate}
+  %updates = f32[5,4] parameter(2), sharding={devices=[2,2]0,1,2,3}
+  ROOT %scatter = f32[5,300] scatter(%operand, %indices, %updates),
+      update_window_dims={},
+      inserted_window_dims={1},
+      scatter_dims_to_operand_dims={1},
+      input_batching_dims={0},
+      scatter_indices_batching_dims={0},
+      index_vector_dim=2,
+      to_apply=add,
+      sharding={devices=[2,1,2]0,1,2,3 last_tile_dim_replicate}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  HloInstruction* sc = FindInstruction(module.get(), HloOpcode::kScatter);
+  ASSERT_NE(sc, nullptr);
+  EXPECT_EQ(Cast<HloScatterInstruction>(sc)
+                ->scatter_indices()
+                ->shape()
+                .element_type(),
+            S64);
+  ExpectS32OrS64PadsWithMinusOne<int64_t>(*module, S64);
+}
+
+TEST_P(SpmdPartitioningTest,
+       ScatterExplicitBatchDoesNotWidenU8ForLargeBatchDim) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY entry {
+  %operand = f32[299,8] parameter(0),
+    sharding={devices=[2,1,2]0,1,2,3 last_tile_dim_replicate}
+  %indices = u8[299,4,1] parameter(1), sharding={replicated}
+  %updates = f32[299,4] parameter(2), sharding={devices=[2,2]0,1,2,3}
+  ROOT %scatter = f32[299,8] scatter(%operand, %indices, %updates),
+      update_window_dims={},
+      inserted_window_dims={1},
+      scatter_dims_to_operand_dims={1},
+      input_batching_dims={0},
+      scatter_indices_batching_dims={0},
+      index_vector_dim=2,
+      to_apply=add,
+      sharding={devices=[2,1,2]0,1,2,3 last_tile_dim_replicate}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  HloInstruction* sc = FindInstruction(module.get(), HloOpcode::kScatter);
+  ASSERT_NE(sc, nullptr);
+  EXPECT_EQ(Cast<HloScatterInstruction>(sc)
+                ->scatter_indices()
+                ->shape()
+                .element_type(),
+            U8);
+}
+
+TEST_P(SpmdPartitioningTest,
+       ScatterIndexParallelDimensionsUnevenPadsWithMinusOne) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY entry {
+  %operand = f32[5,4,2,2] parameter(0),
+    sharding={devices=[4,1,1,1,2]<=[8] last_tile_dim_replicate}
+  %param_idx = s32[1,5,5] parameter(1), sharding={replicated}
+  %iota = s32[1,5,5] iota(), iota_dimension=1, sharding={replicated}
+  %indices = s32[2,5,5] concatenate(%param_idx, %iota), dimensions={0},
+    sharding={replicated}
+  %updates = f32[5,5,2,2] parameter(2), sharding={devices=[4,2,1,1]<=[8]}
+  ROOT %scatter = f32[5,4,2,2] scatter(%operand, %indices, %updates),
+      update_window_dims={2,3},
+      inserted_window_dims={0,1},
+      scatter_dims_to_operand_dims={1,0},
+      index_vector_dim=0,
+      to_apply=add,
+      sharding={devices=[4,1,1,1,2]<=[8] last_tile_dim_replicate}
+})";
+  SpmdPartitionerOptions options;
+  options.preferred_scatter_partition_methods = {
+      GatherScatterPartitioningMethod::kIndexParallel};
+  ASSERT_OK_AND_ASSIGN(
+      auto module,
+      PartitionComputation(hlo_string, /*num_devices=*/8, options));
+  ExpectS32OrS64PadsWithMinusOne<int32_t>(*module, S32);
+}
+
+TEST_P(SpmdPartitioningTest,
+       ScatterOperandPassthroughUnevenIndicesPadsWithMinusOne) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY entry {
+  %operand = f32[8,4] parameter(0),
+    sharding={devices=[1,2,2]<=[4] last_tile_dim_replicate}
+  %indices = s32[5,1] parameter(1), sharding={devices=[4,1]<=[4]}
+  %updates = f32[5,4] parameter(2),
+    sharding={devices=[1,2,2]<=[4] last_tile_dim_replicate}
+  ROOT %scatter = f32[8,4] scatter(%operand, %indices, %updates),
+      update_window_dims={1},
+      inserted_window_dims={0},
+      scatter_dims_to_operand_dims={0},
+      index_vector_dim=1,
+      to_apply=add,
+      sharding={devices=[1,2,2]<=[4] last_tile_dim_replicate}
+})";
+  SpmdPartitionerOptions options;
+  options.preferred_scatter_partition_methods = {
+      GatherScatterPartitioningMethod::kOperandPassthrough};
+  ASSERT_OK_AND_ASSIGN(
+      auto module,
+      PartitionComputation(hlo_string, /*num_devices=*/4, options));
+  ExpectS32OrS64PadsWithMinusOne<int32_t>(*module, S32);
+}
+
+namespace {
+
+class FixedPadReshardPartitioner : public CustomCallPartitioner {
+ public:
+  explicit FixedPadReshardPartitioner(std::optional<int32_t> pad_value)
+      : pad_value_(pad_value) {}
+  bool IsCustomCallShardable(const HloInstruction* instruction) const override {
+    return true;
+  }
+  absl::Status Partition(spmd::SpmdPartitioningVisitor* partitioner,
+                         HloInstruction* hlo) const override {
+    spmd::PartitionedHlo operand =
+        partitioner->GetPartitionedHlo(hlo->mutable_operand(0));
+    std::optional<Literal> literal;
+    if (pad_value_.has_value()) {
+      literal = LiteralUtil::CreateR0<int32_t>(*pad_value_);
+    }
+    spmd::PartitionedHlo resharded =
+        operand.Reshard(hlo->sharding(), std::move(literal));
+    partitioner->SetPartitionedHlo(hlo, std::move(resharded));
+    return absl::OkStatus();
+  }
+
+ private:
+  std::optional<int32_t> pad_value_;
+};
+
+void RegisterPadTestCustomCallPartitioners() {
+  RegisterCustomCallPartitioner(
+      "ReshardWithMinusOneTest",
+      std::make_unique<FixedPadReshardPartitioner>(-1));
+  RegisterCustomCallPartitioner(
+      "ReshardWithDefaultTest",
+      std::make_unique<FixedPadReshardPartitioner>(std::nullopt));
+}
+
+}  // namespace
+
+TEST_P(SpmdPartitioningTest, ReshardWithPadValuePreservesMinusOneAcrossPaths) {
+  RegisterPadTestCustomCallPartitioners();
+
+  struct Case {
+    absl::string_view name;
+    absl::string_view hlo;
+    int64_t num_devices;
+  };
+  const std::vector<Case> kCases = {
+      {"broadcast_scalar", R"hlo(
+HloModule m
+ENTRY entry {
+  %s = s32[] parameter(0), sharding={replicated}
+  %b = s32[5,1] broadcast(%s), dimensions={}, sharding={replicated}
+  ROOT %cc = s32[5,1] custom-call(%b),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[4,1]0,1,2,3}
+})hlo",
+       4},
+      {"pad_from_partial_replicate_halo_exchange", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[6,1] parameter(0),
+    sharding={devices=[2,1,2]0,1,2,3 last_tile_dim_replicate}
+  ROOT %cc = s32[6,1] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[4,1]0,1,2,3}
+})hlo",
+       4},
+      {"tile_to_partial_replicate_halo_exchange", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[5,1] parameter(0), sharding={devices=[4,1]0,1,2,3}
+  ROOT %cc = s32[5,1] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[2,1,2]0,1,2,3 last_tile_dim_replicate}
+})hlo",
+       4},
+      {"reshard_with_all_to_all", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[5,4] parameter(0), sharding={devices=[1,4]0,1,2,3}
+  ROOT %cc = s32[5,4] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[4,1]0,1,2,3}
+})hlo",
+       4},
+      {"try_multiple_source_target_dims_mixed_even_uneven", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[4,4,4,4,4,5] parameter(0),
+    sharding={devices=[2,2,2,1,1,1]0,1,2,3,4,5,6,7}
+  ROOT %cc = s32[4,4,4,4,4,5] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[1,1,1,2,2,2]0,1,2,3,4,5,6,7}
+})hlo",
+       8},
+      {"reshard_partial_replicate_with_all_to_all", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[5,4,1] parameter(0),
+    sharding={devices=[1,2,1,2]0,1,2,3 last_tile_dim_replicate}
+  ROOT %cc = s32[5,4,1] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[2,2,1]0,1,2,3}
+})hlo",
+       4},
+      {"try_complex_reshard_handling", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[2,5,1] parameter(0),
+    sharding={devices=[2,1,1,2]0,1,2,3 last_tile_dim_replicate}
+  ROOT %cc = s32[2,5,1] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[1,4,1]0,1,2,3}
+})hlo",
+       4},
+      {"manual_subgroup", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[5] parameter(0),
+    sharding={devices=[1,2,2]<=[4] last_tile_dims={replicated,manual}}
+  ROOT %cc = s32[5] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[2,2]<=[4] last_tile_dims={manual}}
+})hlo",
+       4},
+      {"equal_dims_decomposition", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[4,5,3,3] parameter(0),
+    sharding={devices=[2,1,2,2]0,1,2,3,4,5,6,7}
+  ROOT %cc = s32[4,5,3,3] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[2,2,2,1]0,2,3,1,4,6,7,5}
+})hlo",
+       8},
+      {"involuntary_full_rematerialization", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[5,3,3] parameter(0), sharding={devices=[1,2,2]0,1,2,3}
+  ROOT %cc = s32[5,3,3] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[2,2,1]0,2,3,1}
+})hlo",
+       4},
+  };
+  for (const Case& c : kCases) {
+    SCOPED_TRACE(c.name);
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionComputation(c.hlo, c.num_devices));
+    ExpectS32OrS64PadsWithMinusOne<int32_t>(*module, S32);
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
+       ReshardBroadcastScalarWithPadValueToSingleDeviceDoesNotCrash) {
+  RegisterPadTestCustomCallPartitioners();
+  constexpr absl::string_view hlo_string = R"hlo(
+HloModule m
+ENTRY entry {
+  %s = s32[] parameter(0), sharding={replicated}
+  %b = s32[5,1] broadcast(%s), dimensions={}, sharding={replicated}
+  ROOT %cc = s32[5,1] custom-call(%b),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={maximal device=0}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              op::Broadcast(op::Parameter(0)));
+}
+
+TEST_P(SpmdPartitioningTest,
+       ReshardWithPadValueDoesNotPoisonDefaultReshardCache) {
+  RegisterPadTestCustomCallPartitioners();
+
+  constexpr absl::string_view kMinusOneFirst = R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[5,1] parameter(0), sharding={replicated}
+  %cc_m1 = s32[5,1] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[4,1]0,1,2,3}
+  %cc_def = s32[5,1] custom-call(%p),
+    custom_call_target="ReshardWithDefaultTest",
+    sharding={devices=[4,1]0,1,2,3}
+  ROOT %t = (s32[5,1], s32[5,1]) tuple(%cc_m1, %cc_def),
+    sharding={{devices=[4,1]0,1,2,3}, {devices=[4,1]0,1,2,3}}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto m1,
+                       PartitionComputation(kMinusOneFirst, /*num_devices=*/4));
+  const HloInstruction* root1 = m1->entry_computation()->root_instruction();
+  EXPECT_THAT(
+      root1,
+      op::Tuple(op::DynamicSlice(
+                    op::Pad(op::Parameter(0),
+                            op::Constant(LiteralUtil::CreateR0<int32_t>(-1))),
+                    _, _),
+                op::DynamicSlice(
+                    op::Pad(op::Parameter(0),
+                            op::Constant(LiteralUtil::CreateR0<int32_t>(0))),
+                    _, _)));
+
+  constexpr absl::string_view kDefaultFirstPartialReplicate = R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[5,1] parameter(0),
+    sharding={devices=[1,2,2]0,1,2,3 last_tile_dim_replicate}
+  %cc_def = s32[5,1] custom-call(%p),
+    custom_call_target="ReshardWithDefaultTest",
+    sharding={devices=[4,1]0,1,2,3}
+  %cc_m1 = s32[5,1] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[4,1]0,1,2,3}
+  ROOT %t = (s32[5,1], s32[5,1]) tuple(%cc_def, %cc_m1),
+    sharding={{devices=[4,1]0,1,2,3}, {devices=[4,1]0,1,2,3}}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(
+      auto m2,
+      PartitionComputation(kDefaultFirstPartialReplicate, /*num_devices=*/4));
+  const HloInstruction* root2 = m2->entry_computation()->root_instruction();
+  EXPECT_THAT(
+      root2,
+      op::Tuple(
+          op::DynamicSlice(
+              op::Pad(_, op::Constant(LiteralUtil::CreateR0<int32_t>(0))), _,
+              _),
+          op::DynamicSlice(
+              op::Pad(_, op::Constant(LiteralUtil::CreateR0<int32_t>(-1))), _,
+              _)));
 }
 
 TEST_P(SpmdPartitioningTest,
@@ -21681,9 +25375,56 @@ ENTRY entry {
   auto attr = ag->get_frontend_attribute(kSpmdGeneratedAttr);
   ASSERT_TRUE(attr.has_value());
   EXPECT_EQ(attr.value(), "true");
-  auto it = ag->frontend_attributes().map().find("test_attr");
-  ASSERT_NE(it, ag->frontend_attributes().map().end());
-  EXPECT_EQ(it->second, "hello");
+  EXPECT_EQ(ag->get_frontend_attribute("test_attr"), "hello");
+}
+
+TEST_P(SpmdPartitioningTest,
+       WindowBoundsAttrsStrippedWhenShapeChangesAndPreservedWhenSame) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule spmd_window_bounds
+ENTRY entry {
+  lhs_s = f32[128,64]{1,0} parameter(0), sharding={devices=[2,1]<=[2]}
+  rhs_r = f32[64,128]{1,0} parameter(1), sharding={replicated}
+  lhs_c = f32[128,64]{1,0} parameter(2), sharding={devices=[1,2]<=[2]}
+  rhs_c = f32[64,128]{1,0} parameter(3), sharding={devices=[2,1]<=[2]}
+  lhs_r = f32[128,64]{1,0} parameter(4), sharding={replicated}
+  dot_out = f32[128,128]{1,0} dot(lhs_s, rhs_r), lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={devices=[2,1]<=[2]},
+      frontend_attributes={output_window_bounds="8,1",kernel_window_bounds="1,1",allow_excess_precision="false"}
+  dot_ctr = f32[128,128]{1,0} dot(lhs_c, rhs_c), lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={replicated},
+      frontend_attributes={output_window_bounds="16,1",kernel_window_bounds="1,1",allow_excess_precision="false"}
+  dot_rep = f32[128,128]{1,0} dot(lhs_r, rhs_r), lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={replicated},
+      frontend_attributes={output_window_bounds="16,1",kernel_window_bounds="1,1"}
+  add_s = f32[128,128]{1,0} add(dot_out, dot_out), sharding={devices=[2,1]<=[2]}, frontend_attributes={output_window_bounds="8,1"}
+  add_r = f32[128,128]{1,0} add(dot_rep, dot_rep), sharding={replicated}, frontend_attributes={output_window_bounds="16,1"}
+  ROOT out = (f32[128,128]{1,0}, f32[128,128]{1,0}, f32[128,128]{1,0}, f32[128,128]{1,0}, f32[128,128]{1,0})
+      tuple(dot_out, dot_ctr, dot_rep, add_s, add_r),
+      sharding={{devices=[2,1]<=[2]}, {replicated}, {replicated}, {devices=[2,1]<=[2]}, {replicated}}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(kHlo, /*num_devices=*/2));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kTuple);
+  const HloInstruction* dot_out = root->operand(0);
+  EXPECT_EQ(dot_out->opcode(), HloOpcode::kDot);
+  EXPECT_FALSE(dot_out->has_any_frontend_attribute(
+      {kOutputWindowBoundsAttr, kKernelWindowBoundsAttr}));
+  EXPECT_EQ(dot_out->get_frontend_attribute("allow_excess_precision"), "false");
+  const HloInstruction* ctr_ar = root->operand(1);
+  EXPECT_EQ(ctr_ar->opcode(), HloOpcode::kAllReduce);
+  EXPECT_FALSE(ctr_ar->has_any_frontend_attribute(
+      {kOutputWindowBoundsAttr, kKernelWindowBoundsAttr}));
+  const HloInstruction* ctr_dot = ctr_ar->operand(0);
+  EXPECT_EQ(ctr_dot->opcode(), HloOpcode::kDot);
+  EXPECT_FALSE(ctr_dot->has_any_frontend_attribute(
+      {kOutputWindowBoundsAttr, kKernelWindowBoundsAttr}));
+  EXPECT_EQ(ctr_dot->get_frontend_attribute("allow_excess_precision"), "false");
+  const HloInstruction* dot_rep = root->operand(2);
+  EXPECT_EQ(dot_rep->get_frontend_attribute(kOutputWindowBoundsAttr), "16,1");
+  EXPECT_EQ(dot_rep->get_frontend_attribute(kKernelWindowBoundsAttr), "1,1");
+  EXPECT_FALSE(
+      root->operand(3)->has_frontend_attribute(kOutputWindowBoundsAttr));
+  EXPECT_EQ(root->operand(4)->get_frontend_attribute(kOutputWindowBoundsAttr),
+            "16,1");
 }
 
 TEST_F(SpmdPartitioningV3Test, NamedUnreducedParamGrouped) {
@@ -21705,6 +25446,80 @@ ENTRY entry {
   EXPECT_THAT(
       module->spmd_parameters_shardings(),
       Each(*ParseSharding("{mesh['a'=2,'b'=2], [], unreduced=max{'a','b'}}")));
+}
+
+TEST_P(SpmdPartitioningTest,
+       ReshardCollectivesStripDisjointReadWriteRegionsAttr) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule spmd_propagate_metadata_disjoint_regions
+
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+ENTRY entry {
+  a = f32[256,256]{1,0} parameter(0), sharding={devices=[2,1]<=[2]}
+  upd = f32[256,64]{1,0} parameter(1), sharding={devices=[2,1]<=[2]}
+  idx = s32[] parameter(2), sharding={replicated}
+  zero_s32 = s32[] constant(0), sharding={replicated}
+  zero_f32 = f32[] constant(0), sharding={replicated}
+  one_f32 = f32[] constant(1), sharding={replicated}
+  ones = f32[256,256]{1,0} broadcast(one_f32), dimensions={},
+      sharding={devices=[2,1]<=[2]}
+  x = f32[256,256]{1,0} add(a, ones), sharding={devices=[2,1]<=[2]},
+      frontend_attributes={xla_disjoint_read_write_regions="true",
+                           xla.disjoint_read_write_regions="true",
+                           test_attr="keep"}
+  dus = f32[256,256]{1,0} dynamic-update-slice(x, upd, zero_s32, idx),
+      sharding={devices=[2,1]<=[2]},
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+  x_rep = f32[256,256]{1,0} copy(x), sharding={replicated}
+  x_a2a = f32[256,256]{1,0} copy(x), sharding={devices=[1,2]<=[2]},
+      frontend_attributes={xla_disjoint_read_write_regions="true",
+                           xla.disjoint_read_write_regions="true",
+                           test_attr="keep"}
+  x_rev = f32[256,256]{1,0} reverse(x), dimensions={0},
+      sharding={devices=[2,1]<=[2]},
+      frontend_attributes={xla_disjoint_read_write_regions="true",
+                           xla.disjoint_read_write_regions="true",
+                           test_attr="keep"}
+  x_red = f32[256]{0} reduce(x, zero_f32), dimensions={0}, to_apply=add_f32,
+      sharding={replicated},
+      frontend_attributes={xla_disjoint_read_write_regions="true",
+                           xla.disjoint_read_write_regions="true",
+                           test_attr="keep"}
+  ROOT out = (f32[256,256]{1,0}, f32[256,256]{1,0}, f32[256,256]{1,0},
+              f32[256,256]{1,0}, f32[256]{0})
+      tuple(dus, x_rep, x_a2a, x_rev, x_red),
+      sharding={{devices=[2,1]<=[2]}, {replicated}, {devices=[1,2]<=[2]},
+                {devices=[2,1]<=[2]}, {replicated}}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(kHlo, /*num_devices=*/2));
+  for (HloOpcode opcode :
+       {HloOpcode::kAllGather, HloOpcode::kAllToAll,
+        HloOpcode::kCollectivePermute, HloOpcode::kAllReduce}) {
+    const HloInstruction* collective = FindInstruction(module.get(), opcode);
+    ASSERT_NE(collective, nullptr);
+    EXPECT_EQ(collective->get_frontend_attribute(kSpmdGeneratedAttr), "true");
+    EXPECT_EQ(collective->get_frontend_attribute("test_attr"), "keep");
+    EXPECT_EQ(
+        collective->get_frontend_attribute("xla_disjoint_read_write_regions"),
+        std::nullopt);
+    EXPECT_EQ(
+        collective->get_frontend_attribute("xla.disjoint_read_write_regions"),
+        std::nullopt);
+  }
+  const HloInstruction* partitioned_dus =
+      FindInstruction(module.get(), HloOpcode::kDynamicUpdateSlice);
+  ASSERT_NE(partitioned_dus, nullptr);
+  EXPECT_EQ(partitioned_dus->get_frontend_attribute(
+                "xla_disjoint_read_write_regions"),
+            "true");
 }
 
 TEST_F(SpmdPartitioningV3Test, PassthroughGatherPrefixNamedSharding) {
@@ -22092,6 +25907,245 @@ ENTRY entry {
                        PartitionComputation(hlo_string, /*num_devices=*/2));
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               AllOf(op::RngGetAndUpdateState(), op::Shape("u64[2]")));
+}
+
+TEST(SpmdPartitionerOptionsFromHloPassOptionsTest, Defaults) {
+  HloPassOptions options;
+  SpmdPartitionerOptions spmd_options =
+      SpmdPartitionerOptionsFromHloPassOptions(options);
+  EXPECT_OK(options.CheckAllConsumed());
+  EXPECT_TRUE(spmd_options.conv_halo_exchange_always_on_lhs);
+  EXPECT_EQ(spmd_options.report_instruction_count, 5);
+  EXPECT_EQ(spmd_options.threshold_for_windowed_einsum_mib, 256);
+  EXPECT_FALSE(spmd_options.unroll_windowed_einsum);
+  EXPECT_FALSE(spmd_options.bidirectional_windowed_einsum);
+  EXPECT_TRUE(spmd_options.allow_module_signature_change);
+  EXPECT_FALSE(spmd_options.allow_module_layout_signature_change);
+  EXPECT_TRUE(spmd_options.cache_all_gather);
+  EXPECT_FALSE(spmd_options.choose_faster_windowed_einsum_over_mem);
+  EXPECT_FALSE(spmd_options.skip_checking_windowed_einsum_users);
+  EXPECT_TRUE(spmd_options.enable_windowed_einsum_for_all_gather);
+  EXPECT_TRUE(spmd_options.enable_windowed_einsum_for_reduce_scatter);
+  EXPECT_FALSE(spmd_options.enable_dynamic_slice_collective_broadcast);
+  EXPECT_EQ(spmd_options.max_dynamic_slice_collective_broadcast_partitions, 32);
+  EXPECT_FALSE(spmd_options.disable_ag_rewrite_for_multiple_consumers);
+  EXPECT_FALSE(spmd_options.partial_windowed_einsum);
+  EXPECT_EQ(spmd_options.total_bytes_windowed_einsum_threshold, std::nullopt);
+  EXPECT_EQ(spmd_options.max_windowed_einsum_iteration, 32);
+  EXPECT_TRUE(spmd_options.need_resolve_conflicts);
+}
+
+TEST(SpmdPartitionerOptionsFromHloPassOptionsTest, Overrides) {
+  HloPassOptions options = {
+      {"conv_halo_exchange_always_on_lhs", false},
+      {"report_instruction_count", 10},
+      {"threshold_for_windowed_einsum_mib", 512},
+      {"unroll_windowed_einsum", true},
+      {"bidirectional_windowed_einsum", true},
+      {"allow_module_signature_change", false},
+      {"allow_module_layout_signature_change", true},
+      {"cache_all_gather", false},
+      {"choose_faster_windowed_einsum_over_mem", true},
+      {"skip_checking_windowed_einsum_users", true},
+      {"enable_windowed_einsum_for_all_gather", false},
+      {"enable_windowed_einsum_for_reduce_scatter", false},
+      {"enable_dynamic_slice_collective_broadcast", true},
+      {"max_dynamic_slice_collective_broadcast_partitions", 16},
+      {"disable_ag_rewrite_for_multiple_consumers", true},
+      {"partial_windowed_einsum", true},
+      {"total_bytes_windowed_einsum_threshold", 4096},
+      {"max_windowed_einsum_iteration", 64},
+      {"need_resolve_conflicts", false},
+  };
+  SpmdPartitionerOptions spmd_options =
+      SpmdPartitionerOptionsFromHloPassOptions(options);
+  EXPECT_OK(options.CheckAllConsumed());
+  EXPECT_FALSE(spmd_options.conv_halo_exchange_always_on_lhs);
+  EXPECT_EQ(spmd_options.report_instruction_count, 10);
+  EXPECT_EQ(spmd_options.threshold_for_windowed_einsum_mib, 512);
+  EXPECT_TRUE(spmd_options.unroll_windowed_einsum);
+  EXPECT_TRUE(spmd_options.bidirectional_windowed_einsum);
+  EXPECT_FALSE(spmd_options.allow_module_signature_change);
+  EXPECT_TRUE(spmd_options.allow_module_layout_signature_change);
+  EXPECT_FALSE(spmd_options.cache_all_gather);
+  EXPECT_TRUE(spmd_options.choose_faster_windowed_einsum_over_mem);
+  EXPECT_TRUE(spmd_options.skip_checking_windowed_einsum_users);
+  EXPECT_FALSE(spmd_options.enable_windowed_einsum_for_all_gather);
+  EXPECT_FALSE(spmd_options.enable_windowed_einsum_for_reduce_scatter);
+  EXPECT_TRUE(spmd_options.enable_dynamic_slice_collective_broadcast);
+  EXPECT_EQ(spmd_options.max_dynamic_slice_collective_broadcast_partitions, 16);
+  EXPECT_TRUE(spmd_options.disable_ag_rewrite_for_multiple_consumers);
+  EXPECT_TRUE(spmd_options.partial_windowed_einsum);
+  EXPECT_EQ(spmd_options.total_bytes_windowed_einsum_threshold, 4096);
+  EXPECT_EQ(spmd_options.max_windowed_einsum_iteration, 64);
+  EXPECT_FALSE(spmd_options.need_resolve_conflicts);
+}
+
+TEST(SpmdPartitionerOptionsFromHloPassOptionsTest,
+     NegativeTotalBytesThresholdIsUnset) {
+  HloPassOptions options = {{"total_bytes_windowed_einsum_threshold", -1}};
+  SpmdPartitionerOptions spmd_options =
+      SpmdPartitionerOptionsFromHloPassOptions(options);
+  EXPECT_OK(options.CheckAllConsumed());
+  EXPECT_EQ(spmd_options.total_bytes_windowed_einsum_threshold, std::nullopt);
+}
+
+TEST_P(SpmdPartitioningTest,
+       GatherUnindexedTrivialSliceDimEmptyStartIndexMapAndLargeS64Dim) {
+  constexpr absl::string_view kEmptyHlo = R"(
+HloModule empty_start_index_map_gather
+ENTRY entry {
+  operand = f32[2,16]{1,0} parameter(0), sharding={devices=[2,1]<=[2]}
+  indices = s32[4,0]{1,0} parameter(1), sharding={replicated}
+  ROOT gather = f32[4,16]{1,0} gather(operand, indices), offset_dims={1},
+      collapsed_slice_dims={0}, start_index_map={}, index_vector_dim=1,
+      slice_sizes={1,16}, sharding={replicated}
+})";
+  SpmdPartitionerOptions options;
+  for (bool need_resolve_conflicts : {true, false}) {
+    SCOPED_TRACE(need_resolve_conflicts);
+    options.need_resolve_conflicts = need_resolve_conflicts;
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> mod,
+                         PartitionComputation(kEmptyHlo, 2, options));
+    EXPECT_THAT(mod->entry_computation()->root_instruction(),
+                op::AllReduce(op::Select(
+                    _, _, op::Gather(op::Parameter(0), op::Parameter(1)))));
+    EXPECT_EQ(FindInstruction(mod.get(), HloOpcode::kReduce), nullptr);
+    EXPECT_EQ(FindInstruction(mod.get(), HloOpcode::kSubtract), nullptr);
+  }
+
+  constexpr absl::string_view kLargeS64Hlo = R"(
+HloModule large_s64_unindexed_gather
+ENTRY entry {
+  operand = f32[3000000000,4]{1,0} parameter(0), sharding={devices=[2,1]<=[2]}
+  indices = s32[3,1]{1,0} parameter(1), sharding={replicated}
+  ROOT gather = f32[3,4]{1,0} gather(operand, indices), offset_dims={1},
+      collapsed_slice_dims={0}, start_index_map={1}, index_vector_dim=1,
+      slice_sizes={1,4}, sharding={replicated}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> large_s64_module,
+                       PartitionComputation(kLargeS64Hlo, 2));
+  EXPECT_THAT(large_s64_module->entry_computation()->root_instruction(),
+              op::AllReduce(op::Select()));
+}
+
+TEST_P(SpmdPartitioningTest, SelectAndScatterWithOverlapZeroPadding) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ge {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT compare = pred[] compare(a, b), direction=GE
+}
+
+sum {
+  c = f32[] parameter(0)
+  d = f32[] parameter(1)
+  ROOT add = f32[] add(c, d)
+}
+
+ENTRY entry {
+  %param = f32[8] parameter(0)
+  %param.copy = f32[8] copy(%param), sharding={devices=[2]<=[2]}
+  %source = f32[6] parameter(1)
+  %source.copy = f32[6] copy(%source), sharding={devices=[2]<=[2]}
+  %zero = f32[] constant(0), sharding={replicated}
+  ROOT %sas = f32[8] select-and-scatter(%param.copy, %source.copy, %zero),
+    window={size=3 stride=1 pad=0_0}, select=ge, scatter=sum,
+    sharding={devices=[2]<=[2]}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  // On both shards, data_left_halo_sizes is 2 (since first_window(0) = -2 and
+  // first_window(1) = 2), so the output dynamic slice must slice at offset 2 on
+  // all shards (not pad_low = 0 on shard 0), and both left (< 0) and right
+  // (>= 8) out-of-bounds data indices must be masked.
+  auto masked_data_with_halo =
+      AllOf(op::Shape("f32[8]{0}"),
+            op::Select(op::And(op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                           op::Broadcast(op::Constant())),
+                               op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                           op::Broadcast(op::Constant()))),
+                       op::Concatenate(), op::Broadcast(op::Constant())));
+  auto masked_source_with_halo = AllOf(
+      op::Shape("f32[6]{0}"),
+      op::Select(op::And(op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                     op::Broadcast(op::Constant())),
+                         op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                     op::Broadcast(op::Constant()))),
+                 op::DynamicSlice(op::Pad(op::Concatenate(), op::Constant()),
+                                  op::Reshape()),
+                 op::Broadcast(op::Constant())));
+  EXPECT_THAT(
+      root, AllOf(op::DynamicSlice(op::SelectAndScatter(masked_data_with_halo,
+                                                        masked_source_with_halo,
+                                                        op::Constant()),
+                                   op::Subtract()),
+                  op::Shape("f32[4]{0}")));
+}
+
+TEST_P(SpmdPartitioningTest, SelectAndScatterWithPaddingExceedingWindowSize) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ge {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT compare = pred[] compare(a, b), direction=GE
+}
+
+sum {
+  c = f32[] parameter(0)
+  d = f32[] parameter(1)
+  ROOT add = f32[] add(c, d)
+}
+
+ENTRY entry {
+  %param = f32[8] parameter(0)
+  %param.copy = f32[8] copy(%param), sharding={devices=[2]<=[2]}
+  %source = f32[10] parameter(1)
+  %source.copy = f32[10] copy(%source), sharding={devices=[2]<=[2]}
+  %zero = f32[] constant(0), sharding={replicated}
+  ROOT %sas = f32[8] select-and-scatter(%param.copy, %source.copy, %zero),
+    window={size=2 stride=1 pad=3_0}, select=ge, scatter=sum,
+    sharding={devices=[2]<=[2]}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  // With pad_low=3 >= window_size=2, first_window is [2, 6], so
+  // source_left_halo_sizes is [-2, -1]. ExchangeHalo strips 1 leading element
+  // from each source shard, so start_offset_on_padded_concat must be [1, 0]
+  // (i.e. shard_ordinal * -1 + 1) on the unpadded concat without clamping up
+  // to explicit_left_padding_on_full_shape = 0.
+  auto masked_data_with_halo =
+      AllOf(op::Shape("f32[6]{0}"),
+            op::Select(op::And(op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                           op::Broadcast(op::Constant())),
+                               op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                           op::Broadcast(op::Constant()))),
+                       op::Concatenate(), op::Broadcast(op::Constant())));
+  auto source_slice_offset =
+      op::Add(op::Multiply(op::Reshape(), op::Constant()), op::Constant());
+  auto masked_source_with_halo =
+      AllOf(op::Shape("f32[5]{0}"),
+            op::Select(op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                   op::Broadcast(op::Constant())),
+                       op::DynamicSlice(op::Concatenate(), source_slice_offset),
+                       op::Broadcast(op::Constant())));
+  EXPECT_THAT(
+      root, AllOf(op::DynamicSlice(op::SelectAndScatter(masked_data_with_halo,
+                                                        masked_source_with_halo,
+                                                        op::Constant()),
+                                   op::Subtract()),
+                  op::Shape("f32[4]{0}")));
+  const HloInstruction* source_slice = root->operand(0)->operand(1)->operand(1);
+  ASSERT_EQ(source_slice->opcode(), HloOpcode::kDynamicSlice);
+  const HloInstruction* offset_add = source_slice->operand(1);
+  ASSERT_EQ(offset_add->opcode(), HloOpcode::kAdd);
+  EXPECT_EQ(offset_add->operand(1)->literal().GetFirstInteger(), 1);
 }
 
 }  // namespace

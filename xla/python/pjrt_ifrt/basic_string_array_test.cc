@@ -37,10 +37,15 @@ limitations under the License.
 #include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
 #include "xla/future.h"
+#include "xla/pjrt/host_memory_spaces.h"
 #include "xla/python/ifrt/array.h"
+#include "xla/python/ifrt/array_spec.h"
+#include "xla/python/ifrt/cleanup.h"
+#include "xla/python/ifrt/client.h"
 #include "xla/python/ifrt/device.h"
 #include "xla/python/ifrt/device_list.h"
 #include "xla/python/ifrt/dtype.h"
+#include "xla/python/ifrt/layout.h"
 #include "xla/python/ifrt/memory.h"
 #include "xla/python/ifrt/rtti.h"
 #include "xla/python/ifrt/shape.h"
@@ -78,7 +83,8 @@ absl::StatusOr<ArrayRef> CreateTestArray(
   ShardingRef sharding = SingleDeviceSharding::Create(device, MemoryKind());
 
   return BasicStringArray::Create(client, shape, sharding, std::move(buffers),
-                                  std::move(on_done_with_buffer));
+                                  std::move(on_done_with_buffer),
+                                  DType(DType::kString));
 }
 
 // Makes a single-sharded `BasicStringArray::Buffers` and its associated
@@ -94,8 +100,7 @@ MakeBuffersAndOnDoneWithBuffer(
   }
   buffers.push_back(*strings);
 
-  BasicStringArray::OnDoneWithBuffer on_done_with_buffer =
-      [strings = std::move(strings)]() {};
+  BasicStringArray::OnDoneWithBuffer on_done_with_buffer = std::move(strings);
 
   return std::make_pair(std::move(buffers), std::move(on_done_with_buffer));
 }
@@ -116,9 +121,9 @@ CreateNonReadyTestArray(
   ShardingRef sharding = SingleDeviceSharding::Create(device, MemoryKind());
 
   ABSL_ASSIGN_OR_RETURN(
-      auto array, BasicStringArray::Create(client, shape, sharding,
-                                           std::move(buffers_future),
-                                           std::move(on_done_with_buffer)));
+      auto array, BasicStringArray::Create(
+                      client, shape, sharding, std::move(buffers_future),
+                      std::move(on_done_with_buffer), DType(DType::kString)));
 
   return std::make_pair(std::move(array), std::move(buffers_promise));
 }
@@ -157,8 +162,8 @@ TEST(BasicStringArrayTest, Destruction) {
   buffers.push_back({absl::Cord("abc"), absl::Cord("def")});
 
   absl::Notification on_done_with_buffer_called;
-  BasicStringArray::OnDoneWithBuffer on_done_with_buffer =
-      [&on_done_with_buffer_called]() { on_done_with_buffer_called.Notify(); };
+  BasicStringArray::OnDoneWithBuffer on_done_with_buffer = MakeSharedCleanup(
+      [&on_done_with_buffer_called]() { on_done_with_buffer_called.Notify(); });
 
   auto [array_creation_promise, array_creation_future] = tsl::MakePromise<>();
 
@@ -193,8 +198,9 @@ TEST(BasicStringArrayTest, InvalidBuffersAreHandledCorrectly) {
   buffers.push_back(*shard0_data);
   buffers.push_back(*shard1_data);
 
-  auto on_done_with_buffer = [shard0_data = std::move(shard0_data),
-                              shard1_data = std::move(shard1_data)]() {};
+  BasicStringArray::OnDoneWithBuffer on_done_with_buffer =
+      MakeSharedCleanup([shard0_data = std::move(shard0_data),
+                         shard1_data = std::move(shard1_data)]() {});
 
   // Make a single device array that is not ready at the time of creation.
   TF_ASSERT_OK_AND_ASSIGN(
@@ -219,8 +225,8 @@ TEST(BasicStringArrayTest, Delete) {
   BasicStringArray::Buffers buffers;
   buffers.push_back({absl::Cord("abc"), absl::Cord("def")});
   absl::Notification on_done_with_buffer_called;
-  BasicStringArray::OnDoneWithBuffer on_done_with_buffer =
-      [&on_done_with_buffer_called]() { on_done_with_buffer_called.Notify(); };
+  BasicStringArray::OnDoneWithBuffer on_done_with_buffer = MakeSharedCleanup(
+      [&on_done_with_buffer_called]() { on_done_with_buffer_called.Notify(); });
 
   TF_ASSERT_OK_AND_ASSIGN(
       auto array,
@@ -235,6 +241,25 @@ TEST(BasicStringArrayTest, Delete) {
 
   // IsDeleted should return true.
   EXPECT_TRUE(array->IsDeleted());
+}
+
+TEST(BasicStringArrayTest, DeleteReleasesOnDoneWithBufferImmediately) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  BasicStringArray::Buffers buffers;
+  buffers.push_back({absl::Cord("abc"), absl::Cord("def")});
+  auto hold = std::make_shared<int>(42);
+  int call_count = 0;
+  BasicStringArray::OnDoneWithBuffer on_done_with_buffer =
+      MakeSharedCleanup([hold, &call_count]() { ++call_count; });
+
+  ASSERT_OK_AND_ASSIGN(
+      ArrayRef array,
+      CreateTestArray(client.get(),
+                      tsl::Future<BasicStringArray::Buffers>(buffers),
+                      std::move(on_done_with_buffer)));
+  ASSERT_OK(array->Delete().Await());
+  EXPECT_EQ(call_count, 1);
+  EXPECT_EQ(hold.use_count(), 1);
 }
 
 TEST(GetReadyFutureTest, SuccessCase) {
@@ -291,13 +316,12 @@ TEST(MakeArrayFromHostBufferTest, SuccessCase) {
   strings->push_back(absl::Cord("abc"));
   strings->push_back(absl::Cord("def"));
   const void* data = strings->data();
-  auto on_done_with_host_buffer = [strings = std::move(strings)]() {};
 
   TF_ASSERT_OK(client->MakeArrayFromHostBuffer(
       data, DType(DType::kString), shape,
       /*byte_strides=*/std::nullopt, std::move(sharding),
       /*layout=*/nullptr, Client::HostBufferSemantics::kImmutableOnlyDuringCall,
-      std::move(on_done_with_host_buffer)));
+      std::move(strings)));
 }
 
 TEST(MakeArrayFromHostBufferTest, FailureCases) {
@@ -310,7 +334,6 @@ TEST(MakeArrayFromHostBufferTest, FailureCases) {
   strings->push_back(absl::Cord("abc"));
   strings->push_back(absl::Cord("def"));
   const void* data = strings->data();
-  auto on_done_with_host_buffer = [strings = std::move(strings)]() {};
 
   // MakeArrayFromHostBuffer should check and fail if `byte_strides` in not
   // nullopt.
@@ -320,9 +343,9 @@ TEST(MakeArrayFromHostBufferTest, FailureCases) {
           /*byte_strides=*/std::optional<absl::Span<const int64_t>>({8}),
           single_device_sharding,
           /*layout=*/nullptr,
-          Client::HostBufferSemantics::kImmutableOnlyDuringCall,
-          on_done_with_host_buffer),
+          Client::HostBufferSemantics::kImmutableOnlyDuringCall, strings),
       absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(strings.use_count(), 1);
 
   // MakeArrayFromHostBuffer should check and fail if the sharding is not a
   // SingleDeviceSharding.
@@ -330,13 +353,14 @@ TEST(MakeArrayFromHostBufferTest, FailureCases) {
                           client->MakeDeviceList({device}));
   ShardingRef opaque_sharding =
       OpaqueSharding::Create(std::move(device_list), MemoryKind());
-  EXPECT_THAT(client->MakeArrayFromHostBuffer(
-                  data, DType(DType::kString), shape,
-                  /*byte_strides=*/std::nullopt, opaque_sharding,
-                  /*layout=*/nullptr,
-                  Client::HostBufferSemantics::kImmutableOnlyDuringCall,
-                  on_done_with_host_buffer),
-              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      client->MakeArrayFromHostBuffer(
+          data, DType(DType::kString), shape,
+          /*byte_strides=*/std::nullopt, opaque_sharding,
+          /*layout=*/nullptr,
+          Client::HostBufferSemantics::kImmutableOnlyDuringCall, strings),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(strings.use_count(), 1);
 
   // MakeArrayFromHostBuffer should check and fail if the requested
   // HostBufferSemantics is not supported.
@@ -348,9 +372,9 @@ TEST(MakeArrayFromHostBufferTest, FailureCases) {
     EXPECT_THAT(client->MakeArrayFromHostBuffer(
                     data, DType(DType::kString), shape,
                     /*byte_strides=*/std::nullopt, single_device_sharding,
-                    /*layout=*/nullptr, host_buffer_semantics,
-                    on_done_with_host_buffer),
+                    /*layout=*/nullptr, host_buffer_semantics, strings),
                 absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_EQ(strings.use_count(), 1);
   }
 }
 
@@ -367,13 +391,12 @@ absl::StatusOr<ArrayRef> MakeSingleDeviceStringTestArray(
     strings->push_back(absl::Cord(content));
   }
   const void* data = strings->data();
-  auto on_done_with_host_buffer = [strings = std::move(strings)]() {};
 
   return client->MakeArrayFromHostBuffer(
       data, DType(DType::kString), shape,
       /*byte_strides=*/std::nullopt, std::move(sharding),
       /*layout=*/nullptr, Client::HostBufferSemantics::kImmutableOnlyDuringCall,
-      std::move(on_done_with_host_buffer));
+      std::move(strings));
 }
 
 // Makes a single device sharded test array containing floats on the given
@@ -390,7 +413,7 @@ absl::StatusOr<ArrayRef> MakeSingleDeviceFloatTestArray(Client* client,
       data->data(), dtype, shape,
       /*byte_strides=*/std::nullopt, sharding,
       /*layout=*/nullptr, Client::HostBufferSemantics::kImmutableOnlyDuringCall,
-      /*on_done_with_host_buffer=*/nullptr);
+      /*host_buffer_hold=*/nullptr);
 }
 
 // Makes a sharded string array with four shards in total and two addressable
@@ -426,9 +449,10 @@ absl::StatusOr<ArrayRef> MakeShardedStringTestArray(
 
   ABSL_ASSIGN_OR_RETURN(DeviceListRef device_list,
                         client->MakeDeviceList(devices));
-  ShardingRef sharding = ConcreteEvenSharding::Create(
-      std::move(device_list), MemoryKind(), Shape({2, 1}), Shape({1}),
-      is_fully_replicated);
+  const Shape shape = is_fully_replicated ? Shape({1}) : Shape({2, 1});
+  ShardingRef sharding =
+      ConcreteEvenSharding::Create(std::move(device_list), MemoryKind(), shape,
+                                   Shape({1}), is_fully_replicated);
 
   std::vector<ArrayRef> arrays;
   for (int i = 0; i < 2; ++i) {
@@ -438,8 +462,8 @@ absl::StatusOr<ArrayRef> MakeShardedStringTestArray(
   }
 
   return client->AssembleArrayFromSingleDeviceArrays(
-      DType(DType::kString), Shape({2, 1}), std::move(sharding),
-      absl::MakeSpan(arrays), ArrayCopySemantics::kAlwaysCopy,
+      DType(DType::kString), shape, std::move(sharding), absl::MakeSpan(arrays),
+      ArrayCopySemantics::kAlwaysCopy,
       xla::ifrt::SingleDeviceShardSemantics::kAddressableShards);
 }
 
@@ -1078,7 +1102,7 @@ TEST(CopytoHostBufferTest,
   ASSERT_GE(devices.size(), 1);
   TF_ASSERT_OK_AND_ASSIGN(
       auto ret, CreateNonReadyTestArray(client.get(), devices[0],
-                                        /*on_done_with_buffer=*/[]() {}));
+                                        /*on_done_with_buffer=*/nullptr));
   auto array = ret.first;
   auto promise = std::move(ret.second);
 
@@ -1097,6 +1121,465 @@ TEST(CopytoHostBufferTest,
 
   EXPECT_THAT(copy_completion_future.Await(),
               absl_testing::StatusIs(absl::StatusCode::kInternal));
+}
+
+TEST(CopyToHostBufferTest, FailsWhenAssembledShardExceedsShapeNumElements) {
+  absl::StatusOr<std::shared_ptr<Client>> client = test_util::GetClient();
+  ASSERT_THAT(client, absl_testing::IsOk());
+  absl::Span<Device* const> devices = (*client)->addressable_devices();
+  ASSERT_GE(devices.size(), 1);
+
+  std::vector<std::string> shard_contents = {"abc", "def", "ghi"};
+  absl::StatusOr<ArrayRef> single_device_array =
+      MakeSingleDeviceStringTestArray(shard_contents, client->get(),
+                                      devices[0]);
+  ASSERT_THAT(single_device_array, absl_testing::IsOk());
+
+  absl::StatusOr<DeviceListRef> device_list =
+      (*client)->MakeDeviceList({devices[0]});
+  ASSERT_THAT(device_list, absl_testing::IsOk());
+  ShardingRef opaque_sharding =
+      OpaqueSharding::Create(*std::move(device_list), MemoryKind());
+  std::vector<ArrayRef> shards = {*std::move(single_device_array)};
+
+  absl::StatusOr<ArrayRef> assembled =
+      (*client)->AssembleArrayFromSingleDeviceArrays(
+          DType(DType::kString), Shape({1}), std::move(opaque_sharding),
+          absl::MakeSpan(shards), ArrayCopySemantics::kAlwaysCopy,
+          SingleDeviceShardSemantics::kAddressableShards);
+  ASSERT_THAT(assembled, absl_testing::IsOk());
+
+  std::vector<absl::Cord> data_read = {absl::Cord("sentinel")};
+  EXPECT_THAT((*assembled)
+                  ->CopyToHostBuffer(data_read.data(),
+                                     /*byte_strides=*/std::nullopt,
+                                     ArrayCopySemantics::kAlwaysCopy)
+                  .Await(),
+              absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(data_read, ElementsAre("sentinel"));
+}
+
+TEST(CopyToHostBufferTest, FailsWhenShardHasFewerElementsThanShape) {
+  absl::StatusOr<std::shared_ptr<Client>> client = test_util::GetClient();
+  ASSERT_THAT(client, absl_testing::IsOk());
+  absl::Span<Device* const> devices = (*client)->addressable_devices();
+  ASSERT_GE(devices.size(), 1);
+
+  auto [buffers, on_done_with_buffer] = MakeBuffersAndOnDoneWithBuffer({"abc"});
+  ShardingRef sharding = SingleDeviceSharding::Create(devices[0], MemoryKind());
+  absl::StatusOr<tsl::RCReference<BasicStringArray>> array =
+      BasicStringArray::Create(
+          client->get(), Shape({3}), std::move(sharding),
+          tsl::Future<BasicStringArray::Buffers>(std::move(buffers)),
+          std::move(on_done_with_buffer), DType(DType::kString));
+  ASSERT_THAT(array, absl_testing::IsOk());
+
+  std::vector<absl::Cord> data_read(3, absl::Cord("sentinel"));
+  EXPECT_THAT((*array)
+                  ->CopyToHostBuffer(data_read.data(),
+                                     /*byte_strides=*/std::nullopt,
+                                     ArrayCopySemantics::kAlwaysCopy)
+                  .Await(),
+              absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(data_read, ElementsAre("sentinel", "sentinel", "sentinel"));
+}
+
+TEST(CopyToHostBufferTest, ValidatesByteStridesAndNullHostBuffer) {
+  absl::StatusOr<std::shared_ptr<Client>> client = test_util::GetClient();
+  ASSERT_THAT(client, absl_testing::IsOk());
+  absl::Span<Device* const> devices = (*client)->addressable_devices();
+  ASSERT_GE(devices.size(), 1);
+
+  absl::StatusOr<ArrayRef> non_empty_array =
+      MakeSingleDeviceStringTestArray({"abc"}, client->get(), devices[0]);
+  ASSERT_THAT(non_empty_array, absl_testing::IsOk());
+
+  std::vector<absl::Cord> data_read(1);
+  const int64_t strides[] = {16};
+  EXPECT_THAT(
+      (*non_empty_array)
+          ->CopyToHostBuffer(data_read.data(), absl::MakeConstSpan(strides),
+                             ArrayCopySemantics::kAlwaysCopy)
+          .Await(),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  EXPECT_THAT((*non_empty_array)
+                  ->CopyToHostBuffer(/*data=*/nullptr,
+                                     /*byte_strides=*/std::nullopt,
+                                     ArrayCopySemantics::kAlwaysCopy)
+                  .Await(),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  absl::StatusOr<ArrayRef> empty_array =
+      MakeSingleDeviceStringTestArray({}, client->get(), devices[0]);
+  ASSERT_THAT(empty_array, absl_testing::IsOk());
+  EXPECT_THAT((*empty_array)
+                  ->CopyToHostBuffer(/*data=*/nullptr,
+                                     /*byte_strides=*/std::nullopt,
+                                     ArrayCopySemantics::kAlwaysCopy)
+                  .Await(),
+              absl_testing::IsOk());
+}
+
+TEST(CopyToHostBufferTest, FailsWithNonAddressableSingleDeviceArray) {
+  absl::StatusOr<std::shared_ptr<Client>> client = test_util::GetClient();
+  ASSERT_THAT(client, absl_testing::IsOk());
+  Device* non_addressable_device = nullptr;
+  for (Device* const device : (*client)->devices()) {
+    if (!device->IsAddressable()) {
+      non_addressable_device = device;
+      break;
+    }
+  }
+  ASSERT_NE(non_addressable_device, nullptr);
+
+  ShardingRef sharding =
+      SingleDeviceSharding::Create(non_addressable_device, MemoryKind());
+  absl::StatusOr<tsl::RCReference<BasicStringArray>> array =
+      BasicStringArray::Create(
+          client->get(), Shape({1}), std::move(sharding),
+          tsl::Future<BasicStringArray::Buffers>(BasicStringArray::Buffers{}),
+          /*on_done_with_buffer=*/nullptr, DType(DType::kString));
+  ASSERT_THAT(array, absl_testing::IsOk());
+
+  std::vector<absl::Cord> data_read = {absl::Cord("sentinel")};
+  EXPECT_THAT((*array)
+                  ->CopyToHostBuffer(data_read.data(),
+                                     /*byte_strides=*/std::nullopt,
+                                     ArrayCopySemantics::kAlwaysCopy)
+                  .Await(),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(data_read, ElementsAre("sentinel"));
+}
+
+TEST(BasicStringArrayTest, PjRtLayoutIsNullAndDefaultPjRtLayoutUnimplemented) {
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client,
+                          test_util::GetClient());
+  Device* const device = client->addressable_devices().at(0);
+
+  auto [buffers, on_done_with_buffer] = MakeBuffersAndOnDoneWithBuffer({"a"});
+  TF_ASSERT_OK_AND_ASSIGN(
+      ArrayRef array,
+      CreateTestArray(client.get(),
+                      tsl::Future<BasicStringArray::Buffers>(buffers),
+                      std::move(on_done_with_buffer)));
+  EXPECT_EQ(array->pjrt_layout(), nullptr);
+
+  EXPECT_THAT(client->GetDefaultPjRtLayout(DType(DType::kString), /*dims=*/{1},
+                                           device, MemoryKind()),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(
+      client->GetDefaultPjRtLayout(DType(DType::kString), /*dims=*/{1}, device,
+                                   MemoryKind(UnpinnedHostMemorySpace::kKind)),
+      absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(client->GetDefaultPjRtLayout(DType(DType::kBytes), /*dims=*/{1},
+                                           device, MemoryKind()),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST(BasicStringArrayTest, BytesDTypePreservedAndRejectsMismatch) {
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client,
+                          test_util::GetClient());
+  Device* const device0 = client->addressable_devices().at(0);
+  Device* const device1 = client->addressable_devices().at(1);
+
+  std::vector<absl::Cord> raw_bytes = {
+      absl::Cord(absl::string_view("\x00\xff\xfe\x80", 4)),
+      absl::Cord(absl::string_view("raw\0bytes", 9)),
+  };
+  ShardingRef sharding0 = SingleDeviceSharding::Create(device0, MemoryKind());
+  TF_ASSERT_OK_AND_ASSIGN(
+      ArrayRef bytes_arr,
+      client->MakeArrayFromHostBuffer(
+          raw_bytes.data(), DType(DType::kBytes), Shape({2}),
+          /*byte_strides=*/std::nullopt, sharding0, /*layout=*/nullptr,
+          Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*host_buffer_hold=*/nullptr));
+  EXPECT_EQ(bytes_arr->dtype(), DType(DType::kBytes));
+
+  std::vector<absl::Cord> read_back(2);
+  TF_ASSERT_OK(bytes_arr
+                   ->CopyToHostBuffer(read_back.data(),
+                                      /*byte_strides=*/std::nullopt,
+                                      ArrayCopySemantics::kAlwaysCopy)
+                   .Await());
+  EXPECT_EQ(read_back[0], raw_bytes[0]);
+  EXPECT_EQ(read_back[1], raw_bytes[1]);
+
+  TF_ASSERT_OK_AND_ASSIGN(DeviceListRef device1_list,
+                          client->MakeDeviceList({device1}));
+  auto* bytes_basic_array = dyn_cast<BasicStringArray>(bytes_arr.get());
+  ASSERT_NE(bytes_basic_array, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto copied, bytes_basic_array->Copy(device1_list, MemoryKind(),
+                                           ArrayCopySemantics::kAlwaysCopy));
+  EXPECT_EQ(copied->dtype(), DType(DType::kBytes));
+
+  // Replicated multi-device MakeArrayFromHostBuffer creates one buffer per
+  // addressable device and preserves kBytes across FullyReplicatedShard and
+  // DisassembleIntoSingleDeviceArrays.
+  TF_ASSERT_OK_AND_ASSIGN(DeviceListRef both_devices,
+                          client->MakeDeviceList({device0, device1}));
+  ShardingRef replicated_sharding =
+      ConcreteEvenSharding::Create(both_devices, MemoryKind(), Shape({2}),
+                                   Shape({2}), /*is_fully_replicated=*/true);
+  TF_ASSERT_OK_AND_ASSIGN(
+      ArrayRef replicated_bytes,
+      client->MakeArrayFromHostBuffer(
+          raw_bytes.data(), DType(DType::kBytes), Shape({2}),
+          /*byte_strides=*/std::nullopt, replicated_sharding,
+          /*layout=*/nullptr,
+          Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*host_buffer_hold=*/nullptr));
+  EXPECT_EQ(replicated_bytes->dtype(), DType(DType::kBytes));
+  TF_ASSERT_OK_AND_ASSIGN(
+      ArrayRef shard,
+      replicated_bytes->FullyReplicatedShard(ArrayCopySemantics::kAlwaysCopy));
+  EXPECT_EQ(shard->dtype(), DType(DType::kBytes));
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<ArrayRef> disassembled,
+                          replicated_bytes->DisassembleIntoSingleDeviceArrays(
+                              ArrayCopySemantics::kAlwaysCopy,
+                              SingleDeviceShardSemantics::kAddressableShards));
+  ASSERT_EQ(disassembled.size(), 2);
+  EXPECT_EQ(disassembled[0]->dtype(), DType(DType::kBytes));
+  EXPECT_EQ(disassembled[1]->dtype(), DType(DType::kBytes));
+
+  // Assembling a kString shard into a kBytes array must fail fast.
+  std::vector<absl::Cord> utf8 = {absl::Cord("hello"), absl::Cord("world")};
+  TF_ASSERT_OK_AND_ASSIGN(
+      ArrayRef string_arr,
+      client->MakeArrayFromHostBuffer(
+          utf8.data(), DType(DType::kString), Shape({2}),
+          /*byte_strides=*/std::nullopt,
+          SingleDeviceSharding::Create(device1, MemoryKind()),
+          /*layout=*/nullptr,
+          Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*host_buffer_hold=*/nullptr));
+  std::vector<ArrayRef> mixed = {bytes_arr, string_arr};
+  ShardingRef opaque_sharding =
+      OpaqueSharding::Create(both_devices, MemoryKind());
+  EXPECT_THAT(client->AssembleArrayFromSingleDeviceArrays(
+                  DType(DType::kBytes), Shape({4}), opaque_sharding,
+                  absl::MakeSpan(mixed), ArrayCopySemantics::kAlwaysCopy,
+                  SingleDeviceShardSemantics::kAddressableShards),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // BasicStringArray::DebugString includes dtype.
+  EXPECT_THAT(bytes_arr->DebugString(), testing::HasSubstr("dtype=BYTES"));
+  EXPECT_THAT(string_arr->DebugString(), testing::HasSubstr("dtype=STRING"));
+
+  // Symmetric assembly mismatch (kBytes shard into kString) and
+  // SingleDeviceSharding fast-path mismatch both fail fast.
+  std::vector<ArrayRef> mixed_into_string = {string_arr, bytes_arr};
+  EXPECT_THAT(
+      client->AssembleArrayFromSingleDeviceArrays(
+          DType(DType::kString), Shape({4}), opaque_sharding,
+          absl::MakeSpan(mixed_into_string), ArrayCopySemantics::kAlwaysCopy,
+          SingleDeviceShardSemantics::kAddressableShards),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  std::vector<ArrayRef> single_string = {string_arr};
+  EXPECT_THAT(
+      client->AssembleArrayFromSingleDeviceArrays(
+          DType(DType::kBytes), Shape({2}),
+          SingleDeviceSharding::Create(device1, MemoryKind()),
+          absl::MakeSpan(single_string), ArrayCopySemantics::kAlwaysCopy,
+          SingleDeviceShardSemantics::kAddressableShards),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // BasicStringArray::Create rejects non-string/bytes dtypes.
+  auto [buffers, on_done_with_buffer] = MakeBuffersAndOnDoneWithBuffer({"a"});
+  EXPECT_THAT(BasicStringArray::Create(
+                  client.get(), Shape({1}), sharding0,
+                  tsl::Future<BasicStringArray::Buffers>(buffers),
+                  std::move(on_done_with_buffer), DType(DType::kF32)),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BasicStringArrayTest, BytesArrayMakeErrorArrays) {
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client,
+                          test_util::GetClient());
+  Device* const device0 = client->addressable_devices().at(0);
+  ArraySpec spec = {
+      /*dtype=*/DType(DType::kBytes),
+      /*shape=*/Shape({2}),
+      /*sharding=*/SingleDeviceSharding::Create(device0, MemoryKind()),
+  };
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<ArrayRef> error_arrays,
+      client->MakeErrorArrays(absl::InternalError("injected error"), {spec}));
+  ASSERT_EQ(error_arrays.size(), 1);
+  EXPECT_EQ(error_arrays[0]->dtype(), DType(DType::kBytes));
+  EXPECT_THAT(error_arrays[0]->GetReadyFuture().Await(),
+              absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                     testing::HasSubstr("injected error")));
+  std::vector<absl::Cord> read_back(2);
+  EXPECT_THAT(error_arrays[0]
+                  ->CopyToHostBuffer(read_back.data(),
+                                     /*byte_strides=*/std::nullopt,
+                                     ArrayCopySemantics::kAlwaysCopy)
+                  .Await(),
+              absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                     testing::HasSubstr("injected error")));
+}
+
+TEST(BasicStringArrayTest, BytesArrayRejectsCustomLayoutAndNonAddressable) {
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client,
+                          test_util::GetClient());
+  Device* const device0 = client->addressable_devices().at(0);
+  std::vector<absl::Cord> raw_bytes = {absl::Cord("a")};
+
+  TF_ASSERT_OK_AND_ASSIGN(LayoutRef custom_layout, CompactLayout::Create({0}));
+  EXPECT_THAT(
+      client->MakeArrayFromHostBuffer(
+          raw_bytes.data(), DType(DType::kBytes), Shape({1}),
+          /*byte_strides=*/std::nullopt,
+          SingleDeviceSharding::Create(device0, MemoryKind()), custom_layout,
+          Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*host_buffer_hold=*/nullptr),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  Device* non_addressable_device = nullptr;
+  for (Device* const device : client->devices()) {
+    if (!device->IsAddressable()) {
+      non_addressable_device = device;
+      break;
+    }
+  }
+  ASSERT_NE(non_addressable_device, nullptr);
+  // Passing data=nullptr verifies MakeStringArrayFromHostBuffer fails fast
+  // before dereferencing data or releasing host_buffer_hold.
+  EXPECT_THAT(
+      client->MakeArrayFromHostBuffer(
+          /*data=*/nullptr, DType(DType::kBytes), Shape({1}),
+          /*byte_strides=*/std::nullopt,
+          SingleDeviceSharding::Create(non_addressable_device, MemoryKind()),
+          /*layout=*/nullptr,
+          Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*host_buffer_hold=*/nullptr),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BasicStringArrayTest, BytesArrayMakeArraysFromHostBufferShardsAndShapes) {
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client,
+                          test_util::GetClient());
+  Device* const device0 = client->addressable_devices().at(0);
+  Device* const device1 = client->addressable_devices().at(1);
+  TF_ASSERT_OK_AND_ASSIGN(DeviceListRef both_devices,
+                          client->MakeDeviceList({device0, device1}));
+
+  // 0-D (scalar) and empty Shape({0}) kBytes round-trips.
+  absl::Cord scalar_cord(absl::string_view("\x00\xfe", 2));
+  ShardingRef sharding0 = SingleDeviceSharding::Create(device0, MemoryKind());
+  TF_ASSERT_OK_AND_ASSIGN(
+      ArrayRef scalar_arr,
+      client->MakeArrayFromHostBuffer(
+          &scalar_cord, DType(DType::kBytes), Shape({}),
+          /*byte_strides=*/std::nullopt, sharding0, /*layout=*/nullptr,
+          Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*host_buffer_hold=*/nullptr));
+  EXPECT_EQ(scalar_arr->dtype(), DType(DType::kBytes));
+  absl::Cord scalar_out;
+  TF_ASSERT_OK(scalar_arr
+                   ->CopyToHostBuffer(&scalar_out,
+                                      /*byte_strides=*/std::nullopt,
+                                      ArrayCopySemantics::kAlwaysCopy)
+                   .Await());
+  EXPECT_EQ(scalar_out, scalar_cord);
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      ArrayRef empty_arr,
+      client->MakeArrayFromHostBuffer(
+          /*data=*/nullptr, DType(DType::kBytes), Shape({0}),
+          /*byte_strides=*/std::nullopt, sharding0, /*layout=*/nullptr,
+          Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*host_buffer_hold=*/nullptr));
+  EXPECT_EQ(empty_arr->dtype(), DType(DType::kBytes));
+  TF_ASSERT_OK(empty_arr
+                   ->CopyToHostBuffer(/*data=*/nullptr,
+                                      /*byte_strides=*/std::nullopt,
+                                      ArrayCopySemantics::kAlwaysCopy)
+                   .Await());
+
+  // MakeArraysFromHostBufferShards: replicated fast path + sharded assembly.
+  std::vector<absl::Cord> rep_data = {
+      absl::Cord(absl::string_view("\x00\x01", 2)),
+      absl::Cord(absl::string_view("\xfe\xff", 2)),
+  };
+  std::vector<absl::Cord> shard0_data = {
+      absl::Cord(absl::string_view("s0\x00", 3)),
+  };
+  std::vector<absl::Cord> shard1_data = {
+      absl::Cord(absl::string_view("s1\xff", 3)),
+  };
+  ShardingRef replicated_sharding = ConcreteEvenSharding::Create(
+      both_devices, MemoryKind(), Shape({2}), Shape({2}),
+      /*is_fully_replicated=*/true);
+  ShardingRef sharded_sharding = ConcreteEvenSharding::Create(
+      both_devices, MemoryKind(), Shape({2}), Shape({1}),
+      /*is_fully_replicated=*/false);
+
+  std::vector<Client::MakeArraysFromHostBufferShardsSpec> specs;
+  specs.push_back(Client::MakeArraysFromHostBufferShardsSpec{
+      /*buffers=*/{{{0, 1},
+                    Client::HostBuffer{rep_data.data(), DType(DType::kBytes),
+                                       Shape({2}), std::nullopt, nullptr}}},
+      /*array_spec=*/
+      ArraySpec{DType(DType::kBytes), Shape({2}), replicated_sharding},
+  });
+  specs.push_back(Client::MakeArraysFromHostBufferShardsSpec{
+      /*buffers=*/{{{0},
+                    Client::HostBuffer{shard0_data.data(), DType(DType::kBytes),
+                                       Shape({1}), std::nullopt, nullptr}},
+                   {{1},
+                    Client::HostBuffer{shard1_data.data(), DType(DType::kBytes),
+                                       Shape({1}), std::nullopt, nullptr}}},
+      /*array_spec=*/
+      ArraySpec{DType(DType::kBytes), Shape({2}), sharded_sharding},
+  });
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<ArrayRef> out_arrays,
+      client->MakeArraysFromHostBufferShards(
+          absl::MakeSpan(specs),
+          Client::HostBufferSemantics::kImmutableOnlyDuringCall));
+  ASSERT_EQ(out_arrays.size(), 2);
+  EXPECT_EQ(out_arrays[0]->dtype(), DType(DType::kBytes));
+  EXPECT_EQ(out_arrays[1]->dtype(), DType(DType::kBytes));
+
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<ArrayRef> rep_shards,
+                          out_arrays[0]->DisassembleIntoSingleDeviceArrays(
+                              ArrayCopySemantics::kAlwaysCopy,
+                              SingleDeviceShardSemantics::kAddressableShards));
+  ASSERT_EQ(rep_shards.size(), 2);
+  for (const auto& rep_shard : rep_shards) {
+    EXPECT_EQ(rep_shard->dtype(), DType(DType::kBytes));
+    std::vector<absl::Cord> rep_read(2);
+    TF_ASSERT_OK(rep_shard
+                     ->CopyToHostBuffer(rep_read.data(), std::nullopt,
+                                        ArrayCopySemantics::kAlwaysCopy)
+                     .Await());
+    EXPECT_EQ(rep_read, rep_data);
+  }
+
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<ArrayRef> shards,
+                          out_arrays[1]->DisassembleIntoSingleDeviceArrays(
+                              ArrayCopySemantics::kAlwaysCopy,
+                              SingleDeviceShardSemantics::kAddressableShards));
+  ASSERT_EQ(shards.size(), 2);
+  EXPECT_EQ(shards[0]->dtype(), DType(DType::kBytes));
+  EXPECT_EQ(shards[1]->dtype(), DType(DType::kBytes));
+  std::vector<absl::Cord> s0_read(1);
+  std::vector<absl::Cord> s1_read(1);
+  TF_ASSERT_OK(shards[0]
+                   ->CopyToHostBuffer(s0_read.data(), std::nullopt,
+                                      ArrayCopySemantics::kAlwaysCopy)
+                   .Await());
+  TF_ASSERT_OK(shards[1]
+                   ->CopyToHostBuffer(s1_read.data(), std::nullopt,
+                                      ArrayCopySemantics::kAlwaysCopy)
+                   .Await());
+  EXPECT_EQ(s0_read, shard0_data);
+  EXPECT_EQ(s1_read, shard1_data);
 }
 
 }  // namespace

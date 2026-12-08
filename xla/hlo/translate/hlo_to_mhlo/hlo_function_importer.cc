@@ -119,6 +119,10 @@ std::string SanitizeFunctionName(llvm::StringRef name) {
 // Default operations have lhs_contracting dimension is 1 (or zero for vector)
 // and the rhs_contracting dimension is zero, and there are no batch dimensions.
 bool DotIsDefault(const HloInstruction* instruction) {
+  if (instruction->opcode() != HloOpcode::kDot ||
+      instruction->operand_count() > 2) {
+    return false;
+  }
   // If LHS/RHS has rank greater than 2, not default dot
   const auto& operands = instruction->operands();
   if (operands[0]->shape().dimensions().size() > 2 ||
@@ -222,6 +226,18 @@ Operation* GetTupleElementOp(mlir::OpBuilder* builder, Value value,
 // %1 = set_dimension_size %c, %0, bounded_dim={0}
 //
 // Note: Currently this only supports a single bounded dimension.
+// OpBuilder::getZeroAttr returns null for ComplexType; build a (0, 0) splat.
+mlir::Attribute getZeroConstantAttr(mlir::RankedTensorType type,
+                                    mlir::OpBuilder* builder) {
+  if (auto complex_type =
+          mlir::dyn_cast<mlir::ComplexType>(type.getElementType())) {
+    mlir::Attribute zero = builder->getZeroAttr(complex_type.getElementType());
+    return mlir::DenseElementsAttr::get(type,
+                                        builder->getArrayAttr({zero, zero}));
+  }
+  return builder->getZeroAttr(type);
+}
+
 absl::StatusOr<mlir::Value> createConstantZeroLike(mlir::Value operand,
                                                    Shape input_shape,
                                                    mlir::OpBuilder* builder,
@@ -233,8 +249,8 @@ absl::StatusOr<mlir::Value> createConstantZeroLike(mlir::Value operand,
   LLVM_DEBUG(llvm::dbgs() << "CreateConstantZeroLike: " << operand << ", "
                           << type << '\n');
   if (type.hasStaticShape()) {
-    return mlir::stablehlo::ConstantOp::create(*builder, loc,
-                                               builder->getZeroAttr(type))
+    return mlir::stablehlo::ConstantOp::create(
+               *builder, loc, getZeroConstantAttr(type, builder))
         ->getResult(0);
   }
 
@@ -255,7 +271,7 @@ absl::StatusOr<mlir::Value> createConstantZeroLike(mlir::Value operand,
   auto padded_type =
       mlir::RankedTensorType::get(padded_dims, type.getElementType());
   auto padded_constant = mlir::stablehlo::ConstantOp::create(
-      *builder, loc, builder->getZeroAttr(padded_type));
+      *builder, loc, getZeroConstantAttr(padded_type, builder));
 
   // Get or Set the dimensions size based on the operand type.
   auto dim_size = mlir::stablehlo::GetDimensionSizeOp::create(
@@ -948,16 +964,24 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
         return CreateTupleFromOpResults(func_builder, loc, op, result_type);
       }
 
-    case HloOpcode::kDot: {
+    case HloOpcode::kDot:
+    case HloOpcode::kDotGeneral: {
+      // HLO pads the precision config to one entry per operand; StableHLO only
+      // models lhs and rhs.
+      PrecisionConfig precision_config = instruction->precision_config();
+      if (precision_config.operand_precision_size() > 2) {
+        precision_config.mutable_operand_precision()->Truncate(2);
+      }
       attributes.push_back(builder_->getNamedAttr(
-          "precision_config", stablehlo::ConvertPrecisionConfig(
-                                  &instruction->precision_config(), builder_)));
+          "precision_config",
+          stablehlo::ConvertPrecisionConfig(&precision_config, builder_)));
       if (instruction->precision_config().algorithm() !=
           PrecisionConfig::ALG_UNSET) {
-        attributes.push_back(builder_->getNamedAttr(
-            "algorithm",
+        ABSL_ASSIGN_OR_RETURN(
+            mlir::stablehlo::DotAlgorithmAttr algorithm,
             stablehlo::ConvertDotAlgorithm(
-                instruction->precision_config().algorithm(), builder_)));
+                instruction->precision_config().algorithm(), builder_));
+        attributes.push_back(builder_->getNamedAttr("algorithm", algorithm));
       }
       // Consider consolidating DotOps together.
       if (DotIsDefault(instruction)) {
@@ -970,6 +994,36 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
           "dot_dimension_numbers",
           stablehlo::ConvertDotDimensionNumbers(
               instruction->dot_dimension_numbers(), builder_)));
+      const BlockScalingConfig& bs = instruction->block_scaling_config();
+      if (bs.has_lhs() || bs.has_rhs()) {
+        auto convert_side =
+            [&](const BlockScalingConfig::TensorBlockScalingConfig& s) {
+              std::optional<int64_t> zero_idx =
+                  s.has_zero_idx() ? std::optional<int64_t>(s.zero_idx())
+                                   : std::nullopt;
+              return mlir::stablehlo::TensorBlockScalingConfigAttr::get(
+                  context_, s.scale_idx(), zero_idx, s.strides(), s.steps(),
+                  s.block_sizes());
+            };
+        attributes.push_back(builder_->getNamedAttr(
+            "block_scaling_config",
+            mlir::stablehlo::BlockScalingConfigAttr::get(
+                context_, bs.has_lhs() ? convert_side(bs.lhs()) : nullptr,
+                bs.has_rhs() ? convert_side(bs.rhs()) : nullptr)));
+      }
+      const SparsityConfig& sp = instruction->sparsity_config();
+      if (sp.has_lhs() || sp.has_rhs()) {
+        auto convert_side = [&](const SparsityConfig::TensorSparsityConfig& s) {
+          return mlir::stablehlo::TensorSparsityConfigAttr::get(
+              context_, s.num_non_zero(), s.block_size(), s.dimension(),
+              s.stride(), s.idx());
+        };
+        attributes.push_back(builder_->getNamedAttr(
+            "sparsity_config",
+            mlir::stablehlo::SparsityConfigAttr::get(
+                context_, sp.has_lhs() ? convert_side(sp.lhs()) : nullptr,
+                sp.has_rhs() ? convert_side(sp.rhs()) : nullptr)));
+      }
       return mlir::stablehlo::DotGeneralOp::create(
                  *func_builder, loc, result_type, operands, attributes)
           .getOperation();

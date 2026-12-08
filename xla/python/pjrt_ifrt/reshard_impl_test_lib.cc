@@ -16,7 +16,6 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -112,8 +111,60 @@ class ReshardTestBase : public testing::Test {
     TF_ASSERT_OK_AND_ASSIGN(client_, test_util::GetClient());
   }
 
+  absl::StatusOr<ArraySpec> MakeReplicatedArraySpec() {
+    ABSL_ASSIGN_OR_RETURN(const DeviceListRef device_list,
+                          client_->MakeDeviceList(client_->devices()));
+    ShardingRef sharding = HloSharding::Create(device_list, MemoryKind(),
+                                               xla::HloSharding::Replicate());
+    return ArraySpec{
+        /*dtype=*/DType(DType::kS32),
+        /*shape=*/Shape({4, 8}),
+        /*sharding=*/std::move(sharding),
+    };
+  }
+
+  absl::StatusOr<ArrayRef> MakeArbitraryReplicatedArray() {
+    ABSL_ASSIGN_OR_RETURN(const ArraySpec spec, MakeReplicatedArraySpec());
+    ABSL_ASSIGN_OR_RETURN(
+        const xla::Literal literal,
+        test_util::CreateIotaLiteral(xla::PrimitiveType::S32, {4, 8}));
+    return test_util::MakeArrayFromLiteral(client_.get(), literal,
+                                           spec.sharding);
+  }
+
   std::shared_ptr<Client> client_;
 };
+
+TEST_F(ReshardTestBase, ReshardArraysWithEmptyArraysAndNonEmptySpecsFails) {
+  ASSERT_OK_AND_ASSIGN(const ArraySpec dst_spec, MakeReplicatedArraySpec());
+
+  EXPECT_THAT(
+      client_->ReshardArrays({}, {dst_spec}, ArrayCopySemantics::kDonateInput),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(ReshardTestBase, ReshardArraysWithMismatchedSpecsSizeFails) {
+  ASSERT_OK_AND_ASSIGN(ArrayRef src_array, MakeArbitraryReplicatedArray());
+  ASSERT_OK_AND_ASSIGN(const ArraySpec dst_spec, MakeReplicatedArraySpec());
+
+  EXPECT_THAT(client_->ReshardArrays(absl::MakeSpan(&src_array, 1),
+                                     {dst_spec, dst_spec},
+                                     ArrayCopySemantics::kDonateInput),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(ReshardTestBase, BundleReshardArraysWithMismatchedSpecsSizeFails) {
+  ASSERT_OK_AND_ASSIGN(ArrayRef src_array, MakeArbitraryReplicatedArray());
+  ASSERT_OK_AND_ASSIGN(const ArraySpec dst_spec, MakeReplicatedArraySpec());
+  std::vector<ValueRef> values = {src_array};
+  ASSERT_OK_AND_ASSIGN(
+      BundleRef bundle,
+      client_->Bundle(absl::MakeSpan(values), ArrayCopySemantics::kReuseInput));
+
+  EXPECT_THAT(bundle->ReshardArrays({dst_spec, dst_spec},
+                                    ArrayCopySemantics::kDonateInput),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
 
 class ReshardTest : public ReshardTestBase,
                     public testing::WithParamInterface<
@@ -354,8 +405,7 @@ TEST_P(ReshardTest, DifferentDestinationLayout) {
 
   // Make sure that the destination layout is actually different from the source
   // layout in order to ensure the test coverage.
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<const xla::PjRtLayout> src_layout,
-                          src_array->pjrt_layout());
+  std::shared_ptr<const xla::PjRtLayout> src_layout = src_array->pjrt_layout();
   if (src_layout == nullptr) {
     TF_ASSERT_OK_AND_ASSIGN(
         Shape shard_shape,
@@ -378,7 +428,8 @@ TEST_P(ReshardTest, DifferentDestinationLayout) {
   EXPECT_EQ(dst_array->sharding(), *dst_array_spec.sharding);
 
   // Verify that the destination array is created with the user-provided layout.
-  TF_ASSERT_OK_AND_ASSIGN(const auto dst_layout, dst_array->pjrt_layout());
+  const std::shared_ptr<const xla::PjRtLayout> dst_layout =
+      dst_array->pjrt_layout();
   ASSERT_NE(dst_layout, nullptr);
   EXPECT_EQ(dst_layout->xla_layout(), dst_array_spec.layout->xla_layout());
 
@@ -434,7 +485,8 @@ TEST_P(ReshardTest, DifferentSourceLayout) {
 
   // Make sure that the source layout is actually different from the destination
   // layout in order to ensure the test coverage.
-  ASSERT_OK_AND_ASSIGN(const auto actual_src_layout, src_array->pjrt_layout());
+  const std::shared_ptr<const xla::PjRtLayout> actual_src_layout =
+      src_array->pjrt_layout();
   ASSERT_NE(actual_src_layout, nullptr);
   EXPECT_EQ(actual_src_layout->xla_layout(), src_layout->xla_layout());
 
@@ -459,8 +511,7 @@ TEST_P(ReshardTest, DifferentSourceLayout) {
   EXPECT_EQ(dst_array->sharding(), *dst_array_spec.sharding);
 
   // Verify that the destination array is created with the default layout.
-  ASSERT_OK_AND_ASSIGN(std::shared_ptr<const xla::PjRtLayout> dst_layout,
-                       dst_array->pjrt_layout());
+  std::shared_ptr<const xla::PjRtLayout> dst_layout = dst_array->pjrt_layout();
   if (dst_layout == nullptr) {
     ASSERT_OK_AND_ASSIGN(dst_layout,
                          client_->GetDefaultPjRtLayout(

@@ -16,8 +16,6 @@ limitations under the License.
 #ifndef XLA_HLO_EVALUATOR_HLO_EVALUATOR_H_
 #define XLA_HLO_EVALUATOR_HLO_EVALUATOR_H_
 
-#define _USE_MATH_DEFINES
-
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -712,6 +710,7 @@ class HloEvaluator : public ConstDfsHloVisitorWithDefault,
     // Returns the argument literals set for the evaluation.
     absl::Span<const Literal* const> args() const { return args_; }
     const Literal* arg(int64_t index) const { return args_.at(index); }
+    void set_arg(int64_t index, const Literal* arg) { args_.at(index) = arg; }
     bool has_args() const { return !args_.empty(); }
 
     // Sets the evaluated literal for the given instruction.
@@ -776,8 +775,9 @@ class HloEvaluator : public ConstDfsHloVisitorWithDefault,
     EvaluationState* state_;
   };
 
+  // `operand_type` is the element type that `populate` reads the operand as.
   absl::Status RunElementwiseUnaryOp(
-      const HloInstruction* instruction,
+      const HloInstruction* instruction, PrimitiveType operand_type,
       absl::FunctionRef<absl::Status(
           Literal& result, const Literal& operand_literal, bool same_layout)>
           populate);
@@ -803,7 +803,7 @@ class HloEvaluator : public ConstDfsHloVisitorWithDefault,
     static_assert(std::is_invocable_r_v<ReturnT, UnaryOp, NativeT>,
                   "Invalid UnaryOp signature");
     return RunElementwiseUnaryOp(
-        instruction,
+        instruction, primitive_util::NativeToPrimitiveType<NativeT>(),
         [&](Literal& result, const Literal& operand_literal,
             bool same_layout) -> absl::Status {
           if (same_layout) {

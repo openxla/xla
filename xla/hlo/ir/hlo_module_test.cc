@@ -30,6 +30,10 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/hash/hash.h"
 #include "absl/log/check.h"
+#include "absl/status/status.h"
+#include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_replace.h"
@@ -40,6 +44,7 @@ limitations under the License.
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
 #include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_print_options.h"
@@ -55,6 +60,7 @@ limitations under the License.
 #include "xla/service/hlo_proto_util.h"
 #include "xla/service/logical_buffer.h"
 #include "xla/shape.h"
+#include "xla/shape_layout.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/statusor.h"
@@ -2558,6 +2564,260 @@ TEST(HloModuleTest, BackendConfigProtoRoundTrip) {
   EXPECT_EQ(roundtrip_proto.backend_config(), proto.backend_config());
   EXPECT_EQ(roundtrip_proto.computations(0).backend_config(),
             proto.computations(0).backend_config());
+}
+
+absl::StatusOr<HloModuleProto> ParseHloToProto(absl::string_view hlo) {
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                        ParseAndReturnUnverifiedModule(hlo));
+  return module->ToProto();
+}
+
+TEST(HloModuleTest, UpdateFromProtoPropagatesLayouts) {
+  constexpr absl::string_view kDefaultHlo = R"hlo(
+    HloModule m
+    ENTRY main {
+      p0 = f32[2,3] parameter(0)
+      ROOT neg = f32[2,3] negate(p0)
+    })hlo";
+  constexpr absl::string_view kMinorToMajor01Hlo = R"hlo(
+    HloModule m
+    ENTRY main {
+      p0 = f32[2,3]{0,1} parameter(0)
+      ROOT neg = f32[2,3]{0,1} negate(p0)
+    })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kDefaultHlo));
+  ASSERT_OK_AND_ASSIGN(HloModuleProto non_default_proto,
+                       ParseHloToProto(kMinorToMajor01Hlo));
+  ASSERT_OK_AND_ASSIGN(HloModuleProto default_proto,
+                       ParseHloToProto(kDefaultHlo));
+
+  ShapeLayout non_default_layout(
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {2, 3}, {0, 1}));
+  ShapeLayout default_layout(ShapeUtil::MakeShape(F32, {2, 3}));
+
+  ASSERT_OK(module->UpdateFromProto(non_default_proto));
+  EXPECT_EQ(module->entry_computation_layout().parameter_layout(0),
+            non_default_layout);
+  EXPECT_EQ(module->entry_computation_layout().result_layout(),
+            non_default_layout);
+
+  ASSERT_OK(module->UpdateFromProto(default_proto));
+  EXPECT_EQ(module->entry_computation_layout().parameter_layout(0),
+            default_layout);
+  EXPECT_EQ(module->entry_computation_layout().result_layout(), default_layout);
+}
+
+TEST(HloModuleTest, UpdateFromProtoRejectsIncompatibleInterface) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(R"hlo(
+    HloModule m
+    ENTRY main {
+      p0 = f32[2,3]{0,1} parameter(0)
+      ROOT neg = f32[2,3]{0,1} negate(p0)
+    })hlo"));
+  ShapeLayout expected_layout(
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {2, 3}, {0, 1}));
+
+  ASSERT_OK_AND_ASSIGN(HloModuleProto wrong_shape, ParseHloToProto(R"hlo(
+    HloModule m
+    ENTRY main {
+      p0 = f32[3,4] parameter(0)
+      ROOT neg = f32[3,4] negate(p0)
+    })hlo"));
+  EXPECT_THAT(module->UpdateFromProto(wrong_shape),
+              absl_testing::StatusIs(
+                  absl::StatusCode::kInternal,
+                  ::testing::HasSubstr("different shape for parameter 0")));
+  EXPECT_EQ(module->entry_computation_layout().parameter_layout(0),
+            expected_layout);
+
+  ASSERT_OK_AND_ASSIGN(HloModuleProto wrong_arity, ParseHloToProto(R"hlo(
+    HloModule m
+    ENTRY main {
+      p0 = f32[2,3] parameter(0)
+      p1 = f32[2,3] parameter(1)
+      ROOT add = f32[2,3] add(p0, p1)
+    })hlo"));
+  EXPECT_THAT(module->UpdateFromProto(wrong_arity),
+              absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                     ::testing::HasSubstr("parameter_count")));
+  EXPECT_EQ(module->entry_computation_layout().parameter_layout(0),
+            expected_layout);
+}
+
+TEST(HloModuleTest, UpdateFromProtoPreservesAliasAndDonorConfigs) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(R"hlo(
+    HloModule m
+    ENTRY main {
+      p0 = f32[2,3] parameter(0)
+      ROOT neg = f32[2,3] negate(p0)
+    })hlo"));
+  HloInputOutputAliasConfig alias_config(
+      module->entry_computation()->root_instruction()->shape());
+  ASSERT_OK(alias_config.SetUpAlias({}, 0, {}));
+  module->set_input_output_alias_config(alias_config);
+  HloBufferDonorConfig donor_config;
+  ASSERT_OK(donor_config.AddBufferDonor(0, {}));
+  module->set_buffer_donor_config(donor_config);
+
+  ASSERT_OK(module->UpdateFromProto(module->ToProto()));
+  EXPECT_TRUE(module->input_output_alias_config().ParameterHasAlias(0, {}));
+  EXPECT_TRUE(module->buffer_donor_config().ParameterIsBufferDonor(0, {}));
+}
+
+TEST(HloModuleTest, UpdateFromProtoPreservesAndClearsSchedule) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(R"hlo(
+    HloModule m, is_scheduled=true
+    unused {
+      u0 = f32[] parameter(0)
+      ROOT u_neg = f32[] negate(u0)
+    }
+    ENTRY main {
+      p0 = f32[] parameter(0)
+      add = f32[] add(p0, p0)
+      neg = f32[] negate(p0)
+      ROOT tuple = (f32[], f32[]) tuple(add, neg)
+    })hlo"));
+  ASSERT_TRUE(module->has_schedule());
+
+  ASSERT_OK(module->UpdateFromProto(module->ToProto()));
+  ASSERT_TRUE(module->has_schedule());
+  EXPECT_OK(module->schedule().Verify());
+  EXPECT_EQ(module->computation_count(), 1);
+  EXPECT_THAT(
+      module->schedule().sequence(module->entry_computation()).instructions(),
+      ElementsAre(Property(&HloInstruction::name, "p0"),
+                  Property(&HloInstruction::name, "add"),
+                  Property(&HloInstruction::name, "neg"),
+                  Property(&HloInstruction::name, "tuple")));
+
+  ASSERT_OK_AND_ASSIGN(HloModuleProto unscheduled_proto, ParseHloToProto(R"hlo(
+    HloModule m
+    ENTRY main {
+      p0 = f32[] parameter(0)
+      ROOT tuple = (f32[], f32[]) tuple(p0, p0)
+    })hlo"));
+  ASSERT_OK(module->UpdateFromProto(unscheduled_proto));
+  EXPECT_FALSE(module->has_schedule());
+}
+
+TEST(HloModuleTest, GetFingerprint128IgnoresChannelIdInComputationSorting) {
+  // Topology: 4-instruction ENTRY wrapping a 4-instruction callee (all-reduce
+  //           with channel_id=N), tying on instruction_count().
+  // Expected: With print_channel_id(false) and canonicalize_computations(true),
+  //           GetFingerprint128 is identical across all channel_id values.
+  auto make_module = [](int64_t channel_id) {
+    return ParseAndReturnUnverifiedModule(absl::StrCat(
+        R"hlo(
+    HloModule m
+    add_fn {
+      a = f32[] parameter(0)
+      b = f32[] parameter(1)
+      ROOT sum = f32[] add(a, b)
+    }
+    callee {
+      p0 = f32[4] parameter(0)
+      p1 = f32[4] parameter(1)
+      ar = f32[4] all-reduce(p0), channel_id=)hlo",
+        channel_id, R"hlo(, replica_groups={{0,1}}, to_apply=add_fn
+      ROOT out = f32[4] add(ar, p1)
+    }
+    ENTRY main {
+      p0 = f32[4] parameter(0)
+      p1 = f32[4] parameter(1)
+      call = f32[4] call(p0, p1), to_apply=callee
+      ROOT res = f32[4] negate(call)
+    })hlo"));
+  };
+
+  HloPrintOptions options = HloPrintOptions::ModuleFingerprint()
+                                .set_canonicalize_computations(true)
+                                .set_print_channel_id(false);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> base_module, make_module(1));
+  base_module->mutable_config().set_content_aware_computation_sorting(true);
+  const std::string base_fingerprint = base_module->GetFingerprint128(options);
+
+  for (int64_t channel_id = 2; channel_id <= 32; ++channel_id) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         make_module(channel_id));
+    module->mutable_config().set_content_aware_computation_sorting(true);
+    EXPECT_EQ(module->GetFingerprint128(options), base_fingerprint)
+        << "channel_id=" << channel_id;
+  }
+}
+
+TEST(HloModuleTest, MakeNonfusionComputationsSortedIgnoresChannelId) {
+  // Topology: ENTRY calls fusion(fused_comp) and two 4-instruction non-fusion
+  //           callees (comp_a, comp_b) with distinct channel_ids.
+  // Expected: MakeNonfusionComputationsSorted({}, /*print_channel_id=*/false)
+  //           excludes fused_comp and keeps computation order invariant to
+  //           channel_id values.
+  auto make_module = [](int64_t id_a, int64_t id_b) {
+    return ParseAndReturnUnverifiedModule(absl::StrCat(
+        R"hlo(
+    HloModule m
+    add_fn {
+      a = f32[] parameter(0)
+      b = f32[] parameter(1)
+      ROOT sum = f32[] add(a, b)
+    }
+    fused_comp {
+      fp = f32[4] parameter(0)
+      ROOT fneg = f32[4] negate(fp)
+    }
+    comp_a {
+      p0 = f32[4] parameter(0)
+      p1 = f32[4] parameter(1)
+      ar = f32[4] all-reduce(p0), channel_id=)hlo",
+        id_a, R"hlo(, replica_groups={{0,1}}, to_apply=add_fn
+      ROOT out = f32[4] add(ar, p1)
+    }
+    comp_b {
+      p0 = f32[4] parameter(0)
+      p1 = f32[4] parameter(1)
+      ar = f32[4] all-reduce(p0), channel_id=)hlo",
+        id_b, R"hlo(, replica_groups={{0,1}}, to_apply=add_fn
+      ROOT out = f32[4] add(ar, p1)
+    }
+    ENTRY main {
+      p0 = f32[4] parameter(0)
+      p1 = f32[4] parameter(1)
+      f = f32[4] fusion(p0), kind=kLoop, calls=fused_comp
+      ca = f32[4] call(f, p1), to_apply=comp_a
+      ROOT cb = f32[4] call(ca, p1), to_apply=comp_b
+    })hlo"));
+  };
+
+  auto sorted_names = [](const HloModule& module, bool print_channel_id) {
+    std::vector<std::string> names;
+    for (const HloComputation* comp : module.MakeNonfusionComputationsSorted(
+             /*execution_threads=*/{},
+             HloPrintOptions::ModuleFingerprint().set_print_channel_id(
+                 print_channel_id))) {
+      names.push_back(std::string(comp->name()));
+    }
+    return names;
+  };
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module, make_module(1, 2));
+  module->mutable_config().set_content_aware_computation_sorting(true);
+  const std::vector<std::string> base_names =
+      sorted_names(*module, /*print_channel_id=*/false);
+  EXPECT_THAT(base_names,
+              UnorderedElementsAre("add_fn", "comp_a", "comp_b", "main"));
+
+  HloInstruction* ar_a =
+      module->GetComputationWithName("comp_a")->GetInstructionWithName("ar");
+  ASSERT_NE(ar_a, nullptr);
+  for (int64_t channel_id = 3; channel_id <= 32; ++channel_id) {
+    ar_a->set_channel_id(channel_id);
+    EXPECT_EQ(sorted_names(*module, /*print_channel_id=*/false), base_names)
+        << "channel_id=" << channel_id;
+  }
 }
 
 }  // namespace

@@ -18,6 +18,8 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -28,6 +30,7 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
@@ -74,6 +77,7 @@ namespace {
 namespace m = ::xla::match;
 
 using ::absl::string_view;
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::tsl::proto_testing::EqualsProto;
@@ -1560,7 +1564,19 @@ R"(HloModule test, entry_computation_layout={(f32[100]{0})->u32[100]{0}}
 
 ENTRY %test (p: f32[100]) -> u32[100] {
   %p = f32[100]{0} parameter(0)
-  ROOT %root = u32[100]{0} bitcast-convert(f32[100]{0} %p), metadata={op_type="a" op_name="b" source_file="c" source_line=1 profile_type={1} deduplicated_name="d" scheduling_name="foo"}
+  ROOT %root = u32[100]{0} bitcast-convert(f32[100]{0} %p), metadata={op_type="a" op_name="b" source_file="c" source_line=1 profile_type={1} deduplicated_name="d" scheduling_name="foo" scheduler_cost_us=12.5 scheduler_cost_source="PGLE"}
+}
+
+)"
+},
+
+{
+"MetadataInfiniteSchedulerCost",
+R"(HloModule test, entry_computation_layout={(f32[100]{0})->u32[100]{0}}
+
+ENTRY %test (p: f32[100]) -> u32[100] {
+  %p = f32[100]{0} parameter(0)
+  ROOT %root = u32[100]{0} bitcast-convert(f32[100]{0} %p), metadata={scheduler_cost_us=inf scheduler_cost_source="SOL"}
 }
 
 )"
@@ -3552,6 +3568,25 @@ ENTRY main {
   EXPECT_FALSE(result.ok());
 }
 
+TEST_F(HloParserTest, ScanOutputElementRankOutOfRange) {
+  const std::string original = R"(HloModule m
+body {
+  x = f32[2] parameter(0)
+  c = f32[] parameter(1)
+  ROOT t = (f32[], f32[]) tuple(c, c)
+}
+ENTRY main {
+  input = f32[2,4] parameter(0)
+  init = f32[] parameter(1)
+  ROOT scan = scan(input, init), dimensions={1}, num_carries=1, to_apply=body
+})";
+  EXPECT_THAT(
+      ParseAndReturnUnverifiedModule(original),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("scan dimension 1 is out of range for output element "
+                         "of rank 0")));
+}
+
 TEST_F(HloParserTest, RecvNonTupleShape) {
   const std::string original = R"(HloModule m
 ENTRY e {
@@ -4230,6 +4265,55 @@ ENTRY %NanPayload () -> f8e4m3b11fnuz[1] {
 )";
   ExpectHasSubstr(ParseAndReturnUnverifiedModule(original).status().message(),
                   "tries to set NaN payload 0x1");
+}
+
+TEST_F(HloParserTest, ComplexNanAndPayload) {
+  const std::string original =
+      R"(HloModule ComplexNan_module, entry_computation_layout={()->c64[3]{0}}
+
+ENTRY %ComplexNan () -> c64[3] {
+  ROOT %constant = c64[3]{0} constant({(nan, 2), (2, -nan), (-nan(0x123), nan(0x45))})
+}
+
+)";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_EQ(absl::OkStatus(), result.status());
+  EXPECT_EQ(result.value()->ToString(HloPrintOptions()), original);
+
+  const Literal& lit =
+      result.value()->entry_computation()->root_instruction()->literal();
+  auto elem0 = lit.Get<std::complex<float>>({0});
+  EXPECT_TRUE(std::isnan(elem0.real()));
+  EXPECT_EQ(elem0.imag(), 2.0f);
+  auto elem1 = lit.Get<std::complex<float>>({1});
+  EXPECT_EQ(elem1.real(), 2.0f);
+  EXPECT_TRUE(std::isnan(elem1.imag()));
+  EXPECT_TRUE(std::signbit(elem1.imag()));
+
+  const std::string original_c128 =
+      R"(HloModule Complex128Nan_module, entry_computation_layout={()->c128[2]{0}}
+
+ENTRY %Complex128Nan () -> c128[2] {
+  ROOT %constant = c128[2]{0} constant({(nan, 2), (2, -nan(0x123))})
+}
+
+)";
+  auto c128_result = ParseAndReturnUnverifiedModule(original_c128);
+  EXPECT_EQ(absl::OkStatus(), c128_result.status());
+  EXPECT_EQ(c128_result.value()->ToString(HloPrintOptions()), original_c128);
+}
+
+TEST_F(HloParserTest, InvalidComplexImagNanPayload) {
+  const std::string original =
+      R"(HloModule InvalidComplexImagNanPayload_module, entry_computation_layout={()->c64[1]{0}}
+
+ENTRY %NanPayload () -> c64[1] {
+  ROOT %constant = c64[1]{0} constant({(2, nan(0x800000))})
+}
+
+)";
+  ExpectHasSubstr(ParseAndReturnUnverifiedModule(original).status().message(),
+                  "tries to set NaN payload 0x800000");
 }
 
 TEST_F(HloParserTest, AttributesAnyOrder) {
@@ -5011,6 +5095,23 @@ TEST_F(HloParserTest, ParseNamedShardingSubAxesOpenDims) {
   EXPECT_EQ(sharding.ToString(/*include_metadata=*/true), original);
 }
 
+TEST_F(HloParserTest, ParseNamedShardingInvalidSubAxis) {
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=8], [{'a':(4611686018427387904)4}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("sub-axis pre_size * size overflows int64_t")));
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=4], [{'a':(6148914691236517206)3}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("sub-axis pre_size * size overflows int64_t")));
+  EXPECT_THAT(ParseSharding("{mesh['a'=4], [{'a':(0)2}]}"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("sub-axis pre-size must be >= 1")));
+  EXPECT_THAT(ParseSharding("{mesh['a'=4], [{'a':(1)1}]}"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("sub-axis size must be > 1")));
+}
+
 TEST_F(HloParserTest, ParseNamedShardingNonIotaMesh) {
   const std::string original =
       "{mesh['a'=2,'b'=4,'c'=4,'d'=2], device_ids=([4,16]T(1,0)), "
@@ -5024,6 +5125,54 @@ TEST_F(HloParserTest, ParseNamedShardingNonIotaMeshDeviceList) {
       "{mesh['x'=2,'y'=2], device_ids=(0,2,1,3), [{'x'}]}";
   ASSERT_OK_AND_ASSIGN(HloSharding sharding, ParseSharding(original));
   EXPECT_EQ(sharding.ToString(/*include_metadata=*/true), original);
+}
+
+TEST_F(HloParserTest, ParseNamedShardingInvalidMesh) {
+  // Iota device_ids with duplicate axis names.
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=2,'a'=2], device_ids=([2,2]T(1,0)), [{'a'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Mesh has duplicate axis names")));
+  // Iota device_ids with invalid permutation.
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=2,'b'=2], device_ids=([2,2]T(0,0)), [{'a'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("not unique")));
+  // Iota device_ids with mismatched reshape size.
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=2,'b'=2], device_ids=([2,3]T(1,0)), [{'a'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("must match expected")));
+  // Iota device_ids with negative axis sizes.
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=-2,'b'=-2], device_ids=([2,2]T(1,0)), [{'a'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("nonnegative")));
+  // Non-iota device_ids with invalid permutation, identity list, duplicate axis
+  // names, or zero-sized axis with overflowing trailing dims.
+  EXPECT_THAT(
+      ParseSharding("{mesh['x'=2,'y'=2], device_ids=(0,1,2,4), [{'x'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Device ids must be a permutation of")));
+  EXPECT_THAT(
+      ParseSharding("{mesh['x'=2,'y'=2], device_ids=(0,1,2,3), [{'x'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-iota device assignment has iota device id "
+                         "list")));
+  EXPECT_THAT(
+      ParseSharding("{mesh['x'=2,'x'=2], device_ids=(0,2,1,3), [{'x'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Mesh has duplicate axis names")));
+  EXPECT_THAT(ParseSharding(
+                  "{mesh['a'=0,'b'=4000000000,'c'=4000000000], device_ids=(), "
+                  "[{'a'}]}"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Mesh axis size must be positive")));
+  // Simple iota mesh with duplicate axis names or non-positive axis size.
+  EXPECT_THAT(ParseSharding("{mesh['a'=2,'a'=2], [{'a'}]}"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Mesh has duplicate axis names")));
+  EXPECT_THAT(ParseSharding("{mesh['a'=0,'b'=2], [{'a'}]}"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Mesh axis size must be positive")));
 }
 
 TEST_F(HloParserTest, ParseNamedShardingEmptyMeshReplicated) {
@@ -6664,6 +6813,42 @@ ENTRY %main {
   auto fp_options = HloPrintOptions::Fingerprint();
   EXPECT_EQ(roundtrip_module->ToString(fp_options),
             module->ToString(fp_options));
+}
+
+// In the full form that HLO dumps print, the wrapped instruction of an async op
+// is parsed with its own attributes, and the async ops' attributes do not leak
+// onto it. That includes an async start's tuple shaped origin, which does not
+// fit the wrapped instruction's shape.
+TEST_F(HloParserTest, FullFormAsyncOpsKeepWrappedInstructionAttributes) {
+  constexpr absl::string_view kHlo = R"(
+HloModule module
+
+%async_wrapped () -> token[] {
+  ROOT %bar = token[] custom-call(), custom_call_target="Barrier", metadata={op_name="bar"}, backend_config={"wrapped":1}, frontend_attributes={inner="1"}
+}
+
+ENTRY %main () -> token[] {
+  %start = ((), token[], s32[]) async-start(), calls=%async_wrapped, metadata={op_name="start"}, backend_config={"start":1}, frontend_attributes={outer="1"}, origin={((), {}, {"start" {2}})}
+  ROOT %done = token[] async-done(((), token[], s32[]) %start), backend_config={"done":1}, frontend_attributes={outer="2"}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* wrapped = module->entry_computation()
+                                      ->root_instruction()
+                                      ->async_wrapped_instruction();
+  EXPECT_EQ(wrapped->raw_backend_config_string(), R"({"wrapped":1})");
+  EXPECT_EQ(wrapped->metadata().op_name(), "bar");
+  EXPECT_THAT(wrapped->frontend_attributes().map(),
+              ::testing::UnorderedElementsAre(::testing::Pair("inner", "1")));
+  EXPECT_EQ(wrapped->original_value(), nullptr);
+
+  const HloPrintOptions options =
+      HloPrintOptions().set_syntax_sugar_async_ops(false);
+  const std::string printed = module->ToString(options);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> reparsed,
+                       ParseAndReturnVerifiedModule(printed));
+  EXPECT_EQ(reparsed->ToString(options), printed);
 }
 
 TEST_F(HloParserTest, LexesAsJsonDict) {
