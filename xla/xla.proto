@@ -951,6 +951,11 @@ message DebugOptions {
   // Enable double buffering for loops.
   optional bool xla_gpu_enable_while_loop_double_buffering = 248;
 
+  // Fold the addition of a scan's stacked output into a running accumulator
+  // into the scan, so that the scan writes into the accumulator in place
+  // (WhileLoopAccumulatorFolding).
+  optional bool xla_gpu_enable_while_loop_accumulator_folding = 598;
+
   // Enable hoisting of reduce-scatter out of while loops.
   optional bool xla_gpu_enable_while_loop_reduce_scatter_code_motion = 203;
 
