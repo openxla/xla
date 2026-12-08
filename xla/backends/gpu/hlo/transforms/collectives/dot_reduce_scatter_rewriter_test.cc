@@ -26,7 +26,6 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/collectives/legalize_collective_domain.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
-#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/collective_ops_utils.h"
