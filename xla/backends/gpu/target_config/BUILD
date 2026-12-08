@@ -119,7 +119,6 @@ xla_cc_test(
         ":cudnn_device_props_json",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:device_description_proto_cc",
-        "//xla/tsl/platform:status_matchers",
         "@com_google_googletest//:gtest_main",
         "@jsoncpp_git//:jsoncpp",
     ],

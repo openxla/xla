@@ -15,22 +15,22 @@ limitations under the License.
 
 #include "xla/backends/gpu/target_config/cudnn_device_props_test_util.h"
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/log/log.h"
 #include "absl/strings/string_view.h"
-#include "json/json.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend.h"  // IWYU pragma: keep - cudnn frontend headers are not hermetic
 #include "third_party/cudnn_frontend/include/cudnn_frontend/backend/device_properties.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend/graph_helpers.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend_shim.h"
+#include "json/reader.h"
+#include "json/writer.h"
 #include "xla/backends/gpu/target_config/cudnn_device_props.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/tsl/platform/test.h"

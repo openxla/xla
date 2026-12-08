@@ -27,10 +27,8 @@ limitations under the License.
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend.h"  // IWYU pragma: keep - cudnn frontend headers are not hermetic
-#include "third_party/cudnn_frontend/include/cudnn_frontend/backend/device_properties.h"
-#include "third_party/cudnn_frontend/include/cudnn_frontend/graph_helpers.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend_shim.h"
-#include "json/json.h"
+#include "json/value.h"
 #include "xla/backends/gpu/target_config/cudnn_device_props_test_util.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/service/platform_util.h"

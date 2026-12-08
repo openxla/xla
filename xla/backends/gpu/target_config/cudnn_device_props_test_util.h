@@ -18,7 +18,7 @@ limitations under the License.
 
 #include <memory>
 
-#include "json/json.h"
+#include "json/value.h"
 #include "xla/stream_executor/device_description.h"
 
 namespace cudnn_frontend {

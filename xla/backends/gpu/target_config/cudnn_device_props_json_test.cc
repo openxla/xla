@@ -22,10 +22,10 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include "json/json.h"
+#include "json/reader.h"
+#include "json/value.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
-#include "xla/tsl/platform/status_matchers.h"
 
 namespace xla::gpu {
 namespace {
