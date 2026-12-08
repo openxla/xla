@@ -130,7 +130,7 @@ func.func @nested_shmaps_extra_op(%arg0: tensor<4x8xf32> {sdy.sharding = #sdy.sh
   // CHECK-SAME:      xla.sdy.in_shardings = "#sdy.sharding_per_value<[<@mesh_1, [{\22a\22}, {}]>]>",
   // CHECK-SAME:      xla.sdy.manual_axes = "#sdy<manual_axes{\22a\22}>"}}
   // CHECK-SAME:   (tensor<4x8xf32>) -> tensor<2x8xf32>
-  // CHECK-NEXT: %[[SHMAP:.*]] = call @xla.sdy.manual_computation_body_5(%[[GLOBAL_TO_LOCAL]])
+  // CHECK-NEXT: %[[SHMAP:.*]] = call @xla.sdy.manual_computation_body_4(%[[GLOBAL_TO_LOCAL]])
   // CHECK-SAME:   {mhlo.frontend_attributes = {inlineable = "xla_late"}}
   // CHECK-SAME:   (tensor<2x8xf32>) -> tensor<2x8xf32>
   // CHECK-NEXT: %[[LOCAL_TO_GLOBAL:.*]] = stablehlo.custom_call @xla.sdy.LocalToGlobalShape(%[[SHMAP]])
@@ -153,7 +153,7 @@ func.func @nested_shmaps_extra_op(%arg0: tensor<4x8xf32> {sdy.sharding = #sdy.sh
 
 // CHECK-LABEL: func @manual_computation_no_inputs
 func.func @manual_computation_no_inputs() -> tensor<4xi64> {
-  // CHECK-NEXT: %[[SHMAP:.*]] = call @xla.sdy.manual_computation_body_6()
+  // CHECK-NEXT: %[[SHMAP:.*]] = call @xla.sdy.manual_computation_body_5()
   // CHECK-SAME:   {mhlo.frontend_attributes = {inlineable = "xla_late"}}
   // CHECK-SAME:   () -> tensor<2xi64>
   // CHECK-NEXT: %[[LOCAL_TO_GLOBAL:.*]] = stablehlo.custom_call @xla.sdy.LocalToGlobalShape(%[[SHMAP]])
@@ -178,7 +178,7 @@ func.func @manual_computation_no_outputs(%arg0: tensor<4xi64>) {
   // CHECK-SAME:      xla.sdy.in_shardings = "#sdy.sharding_per_value<[<@mesh_0, [{\22b\22}]>]>",
   // CHECK-SAME:      xla.sdy.manual_axes = "#sdy<manual_axes{\22b\22}>"}}
   // CHECK-SAME:   (tensor<4xi64>) -> tensor<2xi64>
-  // CHECK-NEXT: call @xla.sdy.manual_computation_body_7(%[[GLOBAL_TO_LOCAL]])
+  // CHECK-NEXT: call @xla.sdy.manual_computation_body_6(%[[GLOBAL_TO_LOCAL]])
   // CHECK-SAME:   {mhlo.frontend_attributes = {inlineable = "xla_late"}}
   // CHECK-SAME:   (tensor<2xi64>) -> ()
   // CHECK-NEXT: return
@@ -191,11 +191,33 @@ func.func @manual_computation_no_outputs(%arg0: tensor<4xi64>) {
 
 // CHECK-LABEL: func @manual_computation_no_inputs_no_outputs
 func.func @manual_computation_no_inputs_no_outputs() {
-  // CHECK-NEXT: call @xla.sdy.manual_computation_body_8() {mhlo.frontend_attributes = {inlineable = "xla_late"}} : () -> ()
+  // CHECK-NEXT: call @xla.sdy.manual_computation_body_7() {mhlo.frontend_attributes = {inlineable = "xla_late"}} : () -> ()
   sdy.manual_computation() in_shardings=[] out_shardings=[] manual_axes={} () {
     sdy.return
   } : () -> ()
   func.return
+}
+
+// CHECK-LABEL: func @duplicate_manual_comps
+func.func @duplicate_manual_comps(%arg0: tensor<8x8xf32>, %arg1: tensor<8x8xf32>) -> (tensor<8x8xf32>, tensor<8x8xf32>) {
+  // CHECK-NEXT: %[[G2L_0:.*]] = stablehlo.custom_call @xla.sdy.GlobalToLocalShape(%arg0)
+  // CHECK-NEXT: %[[SHMAP_0:.*]] = call @xla.sdy.manual_computation_body_8(%[[G2L_0]])
+  // CHECK-SAME:   {mhlo.frontend_attributes = {inlineable = "xla_late"}}
+  // CHECK-NEXT: %[[L2G_0:.*]] = stablehlo.custom_call @xla.sdy.LocalToGlobalShape(%[[SHMAP_0]])
+  // CHECK-NEXT: %[[G2L_1:.*]] = stablehlo.custom_call @xla.sdy.GlobalToLocalShape(%arg1)
+  // CHECK-NEXT: %[[SHMAP_1:.*]] = call @xla.sdy.manual_computation_body_8(%[[G2L_1]])
+  // CHECK-SAME:   {mhlo.frontend_attributes = {inlineable = "xla_late"}}
+  // CHECK-NEXT: %[[L2G_1:.*]] = stablehlo.custom_call @xla.sdy.LocalToGlobalShape(%[[SHMAP_1]])
+  // CHECK-NEXT: return %[[L2G_0]], %[[L2G_1]] : tensor<8x8xf32>, tensor<8x8xf32>
+  %0 = sdy.manual_computation(%arg0) in_shardings=[<@mesh_0, [{"a"}, {}]>] out_shardings=[<@mesh_0, [{"a"}, {}]>] manual_axes={"a"} (%arg2: tensor<2x8xf32>) {
+    %2 = stablehlo.add %arg2, %arg2 : tensor<2x8xf32>
+    sdy.return %2 : tensor<2x8xf32>
+  } : (tensor<8x8xf32>) -> tensor<8x8xf32>
+  %1 = sdy.manual_computation(%arg1) in_shardings=[<@mesh_0, [{"a"}, {"b"}]>] out_shardings=[<@mesh_0, [{"a"}, {"b"}]>] manual_axes={"a"} (%arg2: tensor<2x8xf32>) {
+    %3 = stablehlo.add %arg2, %arg2 : tensor<2x8xf32>
+    sdy.return %3 : tensor<2x8xf32>
+  } : (tensor<8x8xf32>) -> tensor<8x8xf32>
+  return %0, %1 : tensor<8x8xf32>, tensor<8x8xf32>
 }
 
 // CHECK-LABEL: func @xla.sdy.manual_computation_body(%arg0: tensor<2x8xf32>, %arg1: tensor<8x32xf32>) -> tensor<2x32xf32>
@@ -229,17 +251,14 @@ func.func @manual_computation_no_inputs_no_outputs() {
 // CHECK-SAME:        xla.sdy.out_shardings = "#sdy.sharding_per_value<[<@mesh_1, [{}, {\22b\22}]>]>"}}
 // CEHECK-SAME:    (tensor<2x4xf32>) -> tensor<2x8xf32>
 
-// CHECK-LABEL: func @xla.sdy.manual_computation_body_4(%arg0: tensor<2x4xf32>) -> tensor<2x4xf32>
-// CHECK-NEXT:    stablehlo.multiply %arg0, %arg0 : tensor<2x4xf32>
-
-// CHECK-LABEL: func @xla.sdy.manual_computation_body_5(%arg0: tensor<2x8xf32>) -> tensor<2x8xf32>
+// CHECK-LABEL: func @xla.sdy.manual_computation_body_4(%arg0: tensor<2x8xf32>) -> tensor<2x8xf32>
 // CHECK-NEXT:   %[[GLOBAL_TO_LOCAL:.*]] = stablehlo.custom_call @xla.sdy.GlobalToLocalShape(%arg0)
 // CHECK-SAME:     {has_side_effect = true,
 // CHECK-SAME:      mhlo.frontend_attributes = {
 // CHECK-SAME:        xla.sdy.in_shardings = "#sdy.sharding_per_value<[<@mesh_1, [{}, {\22b\22}]>]>",
 // CHECK-SAME:        xla.sdy.manual_axes = "#sdy<manual_axes{\22b\22}>"}}
 // CHECK-SAME:     (tensor<2x8xf32>) -> tensor<2x4xf32
-// CHECK-NEXT:   %[[SHMAP:.*]] = call @xla.sdy.manual_computation_body_4(%[[GLOBAL_TO_LOCAL]])
+// CHECK-NEXT:   %[[SHMAP:.*]] = call @xla.sdy.manual_computation_body_2(%[[GLOBAL_TO_LOCAL]])
 // CHECK-SAME:     {mhlo.frontend_attributes = {inlineable = "xla_late"}}
 // CHECK-SAME:     (tensor<2x4xf32>) -> tensor<2x4xf32>
 // CHECK-NEXT:   %[[LOCAL_TO_GLOBAL:.*]] = stablehlo.custom_call @xla.sdy.LocalToGlobalShape(%[[SHMAP]])
@@ -251,13 +270,18 @@ func.func @manual_computation_no_inputs_no_outputs() {
 // CHECK-NEXT:   %[[ADD:.*]] = stablehlo.add %[[LOCAL_TO_GLOBAL]], %[[LOCAL_TO_GLOBAL]] : tensor<2x8xf32>
 // CHECK-NEXT:   return %[[ADD]] : tensor<2x8xf32>
 
-// CHECK-LABEL: func @xla.sdy.manual_computation_body_6() -> tensor<2xi64> {
+// CHECK-LABEL: func @xla.sdy.manual_computation_body_5() -> tensor<2xi64> {
 // CHECK-NEXT:    %[[C:.*]] = stablehlo.constant dense<[2, 3]> : tensor<2xi64>
 // CHECK-NEXT:    return %[[C]] : tensor<2xi64>
 
-// CHECK-LABEL: func @xla.sdy.manual_computation_body_7(%arg0: tensor<2xi64>) {
+// CHECK-LABEL: func @xla.sdy.manual_computation_body_6(%arg0: tensor<2xi64>) {
 // CHECK-NEXT:    stablehlo.custom_call @sdy_testonly(%arg0) : (tensor<2xi64>) -> ()
 // CHECK-NEXT:    return
 
-// CHECK-LABEL: func @xla.sdy.manual_computation_body_8() {
+// CHECK-LABEL: func @xla.sdy.manual_computation_body_7() {
 // CHECK-NEXT:    return
+
+// CHECK-LABEL: func @xla.sdy.manual_computation_body_8(%arg0: tensor<2x8xf32>) -> tensor<2x8xf32> {
+// CHECK-NEXT:    %[[ADD:.*]] = stablehlo.add %arg0, %arg0 : tensor<2x8xf32>
+// CHECK-NEXT:    return %[[ADD]] : tensor<2x8xf32>
+// CHECK-NOT: func @xla.sdy.manual_computation_body_9

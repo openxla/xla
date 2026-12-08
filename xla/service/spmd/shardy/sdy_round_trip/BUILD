@@ -100,8 +100,10 @@ cc_library(
     srcs = ["shard_map_export.cc"],
     hdrs = ["shard_map_export.h"],
     deps = [
+        "//xla/hlo/parallel:hlo_parallel_utils",
         "//xla/service/spmd/shardy:constants",
         "//xla/service/spmd/shardy:utils",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
