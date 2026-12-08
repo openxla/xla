@@ -84,6 +84,9 @@ HloInstruction* Reshape(HloInstruction* input,
 absl::StatusOr<bool> Eligible(const HloReduceScatterInstruction* rs,
                               const HloDotInstruction* dot,
                               int64_t partitions) {
+  // TODO(shawnw): Generalize the BF16-only rewrite to F16, F32, and wider
+  // floating-point types, including generated shapes and communication costs,
+  // after validating correctness and performance for those types.
   if (!dot || rs->operand_count() != 1 ||
       rs->shape().dimensions().size() != 3 ||
       rs->shape().element_type() != BF16 || rs->scatter_dimension() < 1 ||
