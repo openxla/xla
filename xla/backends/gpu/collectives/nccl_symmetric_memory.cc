@@ -19,10 +19,12 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/synchronization/mutex.h"
@@ -72,16 +74,21 @@ absl::StatusOr<ncclWindow_t> RegisterWindow(
     NcclCommState& comm_state, stream_executor::DeviceAddressBase addr,
     int win_flags, const CancellationToken& cancel)
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(comm_state.mutex) {
-  if (comm_state.blocking) {
-    ncclWindow_t window = nullptr;
-    XLA_NCCL_RETURN_IF_ERROR(ncclCommWindowRegister(
-        comm_state.comm, addr.opaque(), addr.size(), &window, win_flags));
-    return window;
-  }
-
+  // NCCL can override the requested blocking mode and retain the output
+  // pointer until registration completes.
   auto window = std::make_unique<ncclWindow_t>(nullptr);
   absl::Status status = XLA_NCCL_STATUS(ncclCommWindowRegister(
       comm_state.comm, addr.opaque(), addr.size(), window.get(), win_flags));
+  if (comm_state.blocking) {
+    ncclResult_t state = ncclInProgress;
+    if (ncclCommGetAsyncError(comm_state.comm, &state) == ncclSuccess &&
+        state == ncclSuccess) {
+      if (!status.ok()) {
+        return status;
+      }
+      return *window;
+    }
+  }
   if (status.ok()) {
     status = PollUntilDone(comm_state.comm, cancel);
   }
@@ -99,6 +106,15 @@ absl::StatusOr<ncclWindow_t> RegisterWindow(
     return status;
   }
   return *window;
+}
+
+absl::Status CheckWindowCommunicator(const NcclCommState& comm_state)
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(comm_state.mutex) {
+  if (comm_state.comm == nullptr) {
+    return absl::FailedPreconditionError(
+        "NCCL window's communicator has been torn down.");
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace
@@ -198,6 +214,8 @@ stream_executor::DeviceAddressBase NcclSymmetricMemory::addr() const {
 
 absl::StatusOr<stream_executor::DeviceAddressBase>
 NcclSymmetricMemory::multimem_addr() const {
+  absl::MutexLock lock(comm_state_->mutex);
+  ABSL_RETURN_IF_ERROR(CheckWindowCommunicator(*comm_state_));
   if (win_ == nullptr) {
     return absl::FailedPreconditionError(
         "Cannot get multimem address from null NCCL window.");
@@ -213,6 +231,8 @@ NcclSymmetricMemory::multimem_addr() const {
 
 absl::StatusOr<stream_executor::DeviceAddressBase>
 NcclSymmetricMemory::peer_addr(RankId peer) const {
+  absl::MutexLock lock(comm_state_->mutex);
+  ABSL_RETURN_IF_ERROR(CheckWindowCommunicator(*comm_state_));
   if (win_ == nullptr) {
     return absl::FailedPreconditionError(
         "Cannot get peer address from null NCCL window.");

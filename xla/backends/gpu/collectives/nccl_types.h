@@ -45,7 +45,7 @@ struct NcclCommState {
 
   ncclComm_t comm ABSL_GUARDED_BY(mutex);
 
-  // The blocking mode used when creating this NCCL communicator.
+  // The requested blocking mode. NCCL can override it.
   const bool blocking;
 
   // Number of active NCCL_WIN_COLL_SYMMETRIC windows registered on `comm`.

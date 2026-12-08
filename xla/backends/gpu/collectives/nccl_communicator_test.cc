@@ -292,6 +292,34 @@ TEST_P(NcclCommunicatorRegistrationTest, CreateSymmetricMemorySingleGpu) {
   EXPECT_OK(comms[0]->HealthCheck());
 }
 
+// Verify that peer and multicast address lookups fail after abort even when
+// the symmetric memory window is still alive.
+TEST_P(NcclCommunicatorRegistrationTest, WindowAddressLookupFailsAfterAbort) {
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       se::PlatformManager::PlatformWithName("CUDA"));
+  ASSERT_OK_AND_ASSIGN(auto executors, CreateExecutors(platform, 1));
+  ASSERT_OK_AND_ASSIGN(
+      auto comms,
+      CreateCommunicators(executors, {kD0}, /*blocking=*/GetParam()));
+  if (!comms[0]->SupportsDeviceComm()) {
+    GTEST_SKIP() << "GPU communicator does not support symmetric memory";
+  }
+
+  ASSERT_OK_AND_ASSIGN(auto allocators, CreateMemoryAllocators(executors));
+  ASSERT_OK_AND_ASSIGN(auto allocs, Allocate(allocators, 1024));
+  ASSERT_OK_AND_ASSIGN(auto memory,
+                       comms[0]->CreateSymmetricMemory(allocs[0]->address()));
+  ASSERT_OK(memory->peer_addr(RankId(0)));
+  ASSERT_OK(comms[0]->Abort());
+
+  EXPECT_THAT(memory->peer_addr(RankId(0)),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("communicator has been torn down")));
+  EXPECT_THAT(memory->multimem_addr(),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("communicator has been torn down")));
+}
+
 // Verify that the low-level registration rejects a pre-cancelled token
 // without changing the health of the live communicator in either mode.
 TEST_P(NcclCommunicatorRegistrationTest,
