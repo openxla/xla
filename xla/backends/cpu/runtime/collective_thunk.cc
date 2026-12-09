@@ -18,7 +18,6 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -28,7 +27,6 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/container/inlined_vector.h"
-#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -37,15 +35,14 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "tsl/profiler/lib/traceme.h"
 #include "xla/backends/cpu/collectives/cpu_clique_key.h"
 #include "xla/backends/cpu/collectives/cpu_cliques.h"
 #include "xla/backends/cpu/collectives/cpu_collectives.h"
-#include "xla/backends/cpu/runtime/collective_trace.h"
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/debug_options_flags.h"
-#include "xla/executable_run_options.h"
 #include "xla/future.h"
 #include "xla/hlo/ir/collective_op_group_mode.h"
 #include "xla/runtime/buffer_use.h"
@@ -55,7 +52,6 @@ limitations under the License.
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/computation_placer.h"
 #include "xla/service/hlo.pb.h"
-#include "xla/shape_util.h"
 #include "xla/shape.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_address.h"
@@ -65,42 +61,6 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace xla::cpu {
-
-namespace {
-
-CollectiveTraceKind TraceKind(CollectiveThunk::CollectiveKind kind) {
-  using Kind = CollectiveThunk::CollectiveKind;
-  switch (kind) {
-    case Kind::kAllGather:
-      return CollectiveTraceKind::kAllGather;
-    case Kind::kAllReduce:
-      return CollectiveTraceKind::kAllReduce;
-    case Kind::kAllToAll:
-      return CollectiveTraceKind::kAllToAll;
-    case Kind::kCollectivePermute:
-      return CollectiveTraceKind::kCollectivePermute;
-    case Kind::kReduceScatter:
-      return CollectiveTraceKind::kReduceScatter;
-  }
-  return CollectiveTraceKind::kAllGather;
-}
-
-uint64_t LogicalBytes(absl::Span<const Shape> shapes) {
-  constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
-  uint64_t bytes = 0;
-  for (const Shape& shape : shapes) {
-    if (shape.IsArray()) {
-      const auto value = static_cast<uint64_t>(ShapeUtil::ByteSizeOfElements(shape));
-      if (value > max - bytes) {
-        return max;
-      }
-      bytes += value;
-    }
-  }
-  return bytes;
-}
-
-}  // namespace
 
 absl::string_view CollectiveThunk::CollectiveKindToString(CollectiveKind kind) {
   switch (kind) {
@@ -244,52 +204,32 @@ absl::StatusOr<int32_t> CollectiveThunk::RankInGlobalDevices(
 
 Future<> CollectiveThunk::ExecuteWithCommunicator(
     const Thunk::CollectiveExecuteParams* params, Callback callback) {
-  auto& trace = GetCpuCollectiveTrace();
-  CollectiveTraceRecorder::Ticket ticket;
-  if (params && trace.enabled()) {
-    ticket = trace.Begin(
-        {params->run_id.ToInt(), op_params_.op_id,
-         params->global_device_id.value(), TraceKind(collective_kind_),
-         op_params_.has_channel_id, LogicalBytes(op_buffers_.source_shapes),
-         LogicalBytes(op_buffers_.destination_shapes)},
-        CollectiveTraceRecorder::Clock::now());
-  }
+  // Check that we have access to collectives interface implementation and
+  // parameters that define our "position" in a collective clique.
+  TF_RET_CHECK(params)
+      << "Collective parameters are not set for collective operation";
 
-  auto execute = [&]() -> Future<> {
-    TF_RET_CHECK(params)
-        << "Collective parameters are not set for collective operation";
-    CpuCollectives* collectives = params->collectives;
-    TF_RET_CHECK(collectives)
-        << "Collectives interface is not set for collective operation";
+  CpuCollectives* collectives = params->collectives;
+  TF_RET_CHECK(collectives)
+      << "Collectives interface is not set for collective operation";
 
-    ABSL_ASSIGN_OR_RETURN(RendezvousKey key, GetRendezvousKey(*params));
-    ABSL_ASSIGN_OR_RETURN(int32_t rank,
-                          RankInGlobalDevices(key, params->global_device_id));
-    if (ticket.sequence != 0) {
-      trace.CliqueResolved(ticket, key.global_devices.size(), rank,
-                           CollectiveTraceRecorder::Clock::now());
-    }
+  // Find out rendezvous key and rank in global devices for the current device.
+  ABSL_ASSIGN_OR_RETURN(RendezvousKey key, GetRendezvousKey(*params));
+  ABSL_ASSIGN_OR_RETURN(int32_t rank,
+                        RankInGlobalDevices(key, params->global_device_id));
 
-    VLOG(3) << absl::StreamFormat("  rank=%d, key=%s", rank, key.ToString());
-    CpuCliqueKey clique_key(key.global_devices);
-    ABSL_ASSIGN_OR_RETURN(
-        Communicator * communicator,
-        AcquireCommunicator(collectives, clique_key, RankId(rank)));
+  VLOG(3) << absl::StreamFormat("  rank=%d, key=%s", rank, key.ToString());
 
-    if (ticket.sequence != 0) {
-      trace.TransportStarted(ticket, CollectiveTraceRecorder::Clock::now());
-    }
-    return callback(key, *communicator);
+  CpuCliqueKey clique_key(key.global_devices);
+  auto acquire_communicator = [&] {
+    // The thunk executor already traces execution through async completion.
+    // Isolate communicator acquisition so it can be distinguished in a trace.
+    tsl::profiler::TraceMe trace("CpuCollective::AcquireCommunicator");
+    return AcquireCommunicator(collectives, clique_key, RankId(rank));
   };
+  ABSL_ASSIGN_OR_RETURN(Communicator * communicator, acquire_communicator());
 
-  auto future = execute();
-  if (ticket.sequence != 0) {
-    future.OnReady([ticket](const absl::Status& status) {
-      GetCpuCollectiveTrace().Finish(ticket, static_cast<int>(status.code()),
-                                    CollectiveTraceRecorder::Clock::now());
-    });
-  }
-  return future;
+  return callback(key, *communicator);
 }
 
 const BufferAllocation::Slice& CollectiveThunk::source_buffer(

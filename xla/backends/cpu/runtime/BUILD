@@ -614,33 +614,12 @@ cc_library(
 )
 
 cc_library(
-    name = "collective_trace",
-    srcs = [
-        "collective_trace.cc",
-        "collective_trace_export.cc",
-    ],
-    hdrs = ["collective_trace.h"],
-    visibility = ["//visibility:public"],
-)
-
-xla_cc_test(
-    name = "collective_trace_test",
-    srcs = ["collective_trace_test.cc"],
-    deps = [
-        ":collective_trace",
-        "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_library(
     name = "collective_thunk",
     srcs = ["collective_thunk.cc"],
     hdrs = ["collective_thunk.h"],
     deps = [
-        ":collective_trace",
         ":thunk",
         "//xla:debug_options_flags",
-        "//xla:executable_run_options",
         "//xla:future",
         "//xla:shape_util",
         "//xla:status_macros",
@@ -674,6 +653,7 @@ cc_library(
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
+        "@tsl//tsl/profiler/lib:traceme",
     ],
 )
 
