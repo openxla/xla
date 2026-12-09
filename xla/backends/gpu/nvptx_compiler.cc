@@ -66,6 +66,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/cudnn_norm_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_pad_for_convolutions.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_simplify_padding.h"
+#include "xla/backends/gpu/hlo/transforms/layout_normalization.h"
 #include "xla/backends/gpu/hlo/transforms/ragged_dot_cudnn_support.h"
 #include "xla/backends/gpu/hlo/transforms/triangular_solve_rewriter.h"
 #include "xla/backends/gpu/target_lowering/nvptx_backend.h"
@@ -310,6 +311,8 @@ absl::Status NVPTXCompiler::OptimizeHloPostLayoutAssignment(
 
   HloPassPipeline post_pipeline("nvptx post-layout_assignment part 2",
                                 compilation_stats);
+  post_pipeline.AddInvariantCheckerDebug<HloVerifier>(
+      EnableGPULayoutChecks(HloVerifierOpts{}));
 
   // Transform TriangularSolve ops into custom-calls, so we can add temp
   // memory.
