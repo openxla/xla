@@ -3125,7 +3125,10 @@ absl::Status GpuCompiler::RunPreSchedulingPasses(
                                                        gpu_device_info);
     }
   }
-  return pipeline.Run(module, {HloInstruction::kMainExecutionThread}).status();
+  return pipeline
+      .Run(module, {HloInstruction::kMainExecutionThread,
+                    HloInstruction::kParallelExecutionThread})
+      .status();
 }
 
 HloCostAnalysis::Options CreateHloAnalysisOpts(
@@ -3282,7 +3285,9 @@ absl::Status GpuCompiler::RunPostSchedulingPipelines(
     AddHloVerifier(&main_pipeline,
                    HloVerifierOpts{}.VerifyInstructionNameUnchanged());
   }
-  return main_pipeline.Run(module, {HloInstruction::kMainExecutionThread})
+  return main_pipeline
+      .Run(module, {HloInstruction::kMainExecutionThread,
+                    HloInstruction::kParallelExecutionThread})
       .status();
 }
 
