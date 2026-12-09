@@ -18,11 +18,11 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <vector>
 
 #include "absl/random/random.h"
-#include "absl/types/span.h"
 #include "xla/hlo/testlib/test.h"
 
 namespace xla {
@@ -57,8 +57,12 @@ TEST(Ef57Test, SimpleArray) {
   }
 
   std::vector<float> outputs(inputs.size() * 2);
-  ConvertF64ToEf57(inputs, absl::MakeSpan(outputs));
-  for (int i = 0; i < inputs.size(); ++i) {
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    auto [hi, lo] = SplitF64ToF32(inputs[i]);
+    outputs[i * 2] = hi;
+    outputs[i * 2 + 1] = lo;
+  }
+  for (size_t i = 0; i < inputs.size(); ++i) {
     EXPECT_EQ(outputs[i * 2], inputs[i]);
     EXPECT_EQ(outputs[i * 2 + 1], 0.0f);
   }
@@ -74,8 +78,12 @@ TEST(Ef57Test, RelativeSplit) {
   }
 
   std::vector<float> outputs(inputs.size() * 2);
-  ConvertF64ToEf57(inputs, absl::MakeSpan(outputs));
-  for (int i = 0; i < outputs.size(); i += 2) {
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    auto [hi, lo] = SplitF64ToF32(inputs[i]);
+    outputs[i * 2] = hi;
+    outputs[i * 2 + 1] = lo;
+  }
+  for (size_t i = 0; i < outputs.size(); i += 2) {
     auto most_significant = outputs[i];
     auto least_significant = outputs[i + 1];
     auto most_significant_mag = std::fabs(most_significant);
