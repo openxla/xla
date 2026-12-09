@@ -22,6 +22,7 @@ limitations under the License.
 #include <variant>
 
 #include "absl/base/nullability.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "google/protobuf/arena.h"
@@ -58,13 +59,20 @@ struct ArenaAllocatedGpuExecutableProto {
 // HLO.
 class GpuAotCompilationResult : public CompiledModule {
  public:
+  // Optional callback invoked during `LoadExecutable` to recompile cuDNN
+  // graphs in `GpuExecutableProto` before constructing `GpuExecutable`.
+  using CudnnGraphRecompilerFn = absl::AnyInvocable<absl::Status(
+      GpuExecutableProto&, const se::DeviceDescription&, const DebugOptions&)>;
+
   static absl::StatusOr<std::unique_ptr<GpuAotCompilationResult>> FromProto(
-      GpuExecutableProto executable_proto);
+      GpuExecutableProto executable_proto,
+      CudnnGraphRecompilerFn cudnn_graph_recompiler = nullptr);
 
   // Creates a `GpuAotCompilationResult` from a serialized result (i.e. as it
   // would be returned by `SerializeAsString`).
   static absl::StatusOr<std::unique_ptr<GpuAotCompilationResult>>
-  FromSerialized(std::unique_ptr<riegeli::Reader> reader);
+  FromSerialized(std::unique_ptr<riegeli::Reader> reader,
+                 CudnnGraphRecompilerFn cudnn_graph_recompiler = nullptr);
 
   absl::StatusOr<std::string> SerializeAsString() const final;
 
@@ -95,18 +103,22 @@ class GpuAotCompilationResult : public CompiledModule {
 
  private:
   const GpuExecutableProto& GetExecutableProto() const;
+  GpuExecutableProto& GetMutableExecutableProto();
 
   explicit GpuAotCompilationResult(
       std::variant<internal::ArenaAllocatedGpuExecutableProto,
                    GpuExecutableProto>
           gpu_executable_proto,
-      std::shared_ptr<HloModule> hlo_module)
+      std::shared_ptr<HloModule> hlo_module,
+      CudnnGraphRecompilerFn cudnn_graph_recompiler)
       : gpu_executable_proto_(std::move(gpu_executable_proto)),
-        hlo_module_(std::move(hlo_module)) {}
+        hlo_module_(std::move(hlo_module)),
+        cudnn_graph_recompiler_(std::move(cudnn_graph_recompiler)) {}
 
   std::variant<internal::ArenaAllocatedGpuExecutableProto, GpuExecutableProto>
       gpu_executable_proto_;
   std::shared_ptr<HloModule> hlo_module_;
+  CudnnGraphRecompilerFn cudnn_graph_recompiler_;
 };
 
 }  // namespace xla::gpu

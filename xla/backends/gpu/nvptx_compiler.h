@@ -35,6 +35,8 @@ limitations under the License.
 #include "xla/backends/gpu/gpu_compiler.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/transforms/compiled_cudnn_graph_cache.h"
+#include "xla/backends/gpu/runtime/gpu_aot_compilation_result.h"
+#include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -99,10 +101,13 @@ class NVPTXCompiler : public GpuCompiler {
       HloCostAnalysis::ShapeSizeFunction shape_size_fn,
       const MultiProcessKeyValueStore& key_value_store) override;
 
-  absl::Status RunCudnnCompilerPasses(HloModule* module,
-                                      se::StreamExecutor* stream_exec,
-                                      const GpuTargetConfig& gpu_target_config,
-                                      BinaryMap* dnn_compiled_graphs) override;
+  absl::Status RunCudnnCompilerPasses(
+      HloModule* module, se::StreamExecutor* stream_exec,
+      const GpuTargetConfig& gpu_target_config,
+      DnnCompiledGraphs* dnn_compiled_graphs) override;
+
+  GpuAotCompilationResult::CudnnGraphRecompilerFn GetCudnnGraphRecompiler()
+      const override;
 
   std::unique_ptr<GpuAliasInfo> GetAliasInfo(
       const se::DeviceDescription& device_description) const override;

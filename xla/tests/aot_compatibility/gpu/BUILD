@@ -440,6 +440,36 @@ xla_test(
     ],
 )
 
+xla_test(
+    name = "cudnn_recompile_aot_test",
+    srcs = ["cudnn_recompile_aot_test.cc"],
+    backends = [
+        "h100",
+        "b200",
+    ],
+    data = glob(["executables/cudnn_recompile_aot_test_*/**/*.pbtxt"]),
+    tags = ["no_oss"],
+    deps = [
+        ":gpu_aot_test_params",
+        "//xla:array2d",
+        "//xla:array4d",
+        "//xla:error_spec",
+        "//xla:literal",
+        "//xla:literal_util",
+        "//xla:xla_proto_cc",
+        "//xla/backends/core/autotuner:backends_proto_cc",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/service:hlo_module_config",
+        "//xla/tests:aot_interception_pjrt_client",
+        "//xla/tests:literal_test_util",
+        "//xla/tests:xla_internal_test_main",
+        "//xla/tests/aot_compatibility:test_lib",
+        "//xla/tsl/platform:test",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
 # LEGACY: the original collective target, kept only for its v1-v3 goldens from
 # older compilers. Do not add test cases to it; it is scheduled for deletion
 # (see the TODO in collective_ops_aot_test.cc).

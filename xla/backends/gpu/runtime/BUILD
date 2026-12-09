@@ -7169,6 +7169,7 @@ cc_library(
         "//xla/util/split_proto:split_gpu_executable_writer",
         "//xla/util/split_proto:split_proto_reader",
         "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/functional:overload",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/status",

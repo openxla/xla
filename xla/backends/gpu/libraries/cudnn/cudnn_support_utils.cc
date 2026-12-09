@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "tsl/platform/ml_dtypes.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -479,6 +480,25 @@ absl::Status SetFMHAInstructionName(HloModule* module, HloInstruction* fmha) {
                         GetFMHAInstructionPrefix(fmha->custom_call_target()));
   module->SetAndUniquifyInstrName(fmha, fmha_prefix);
   return absl::OkStatus();
+}
+
+absl::StatusOr<HloComputation*> FindFmhaFwdScoreModComputation(
+    const HloInstruction& bwd_custom_call) {
+  if (bwd_custom_call.operand_count() <= 3) {
+    return absl::InternalError("Can't find fmha fwd custom call.");
+  }
+  const HloInstruction* operand = bwd_custom_call.operand(3);
+  if (operand->opcode() != HloOpcode::kGetTupleElement ||
+      operand->tuple_index() != 1 ||
+      operand->operand(0)->opcode() != HloOpcode::kCustomCall) {
+    return absl::InternalError("Can't find fmha fwd custom call.");
+  }
+  const HloInstruction* fwd_custom_call = operand->operand(0);
+  if (fwd_custom_call->called_computations().empty()) {
+    return absl::InternalError(
+        "fmha fwd custom call has no called computation.");
+  }
+  return fwd_custom_call->called_computations()[0];
 }
 
 }  // namespace gpu

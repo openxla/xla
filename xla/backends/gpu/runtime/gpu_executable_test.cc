@@ -924,7 +924,8 @@ TEST_F(GpuExecutableTest, ProtoConversion) {
 
   GpuExecutable::Params params;
   params.binary = {1, 2, 3};
-  params.dnn_compiled_graphs = {{"test_dnn_compiled_graph", "test_json"}};
+  params.dnn_compiled_graphs.graphs = {
+      {"test_dnn_compiled_graph", "test_json"}};
 
   params.executable =
       std::make_unique<ThunkExecutor>(std::move(thunk_sequence));
@@ -951,7 +952,7 @@ TEST_F(GpuExecutableTest, ProtoConversion) {
                                debug_options));
   EXPECT_THAT(reconstructed_executable->binary(), ElementsAre(1, 2, 3));
   EXPECT_THAT(
-      reconstructed_executable->dnn_compiled_graphs(),
+      reconstructed_executable->dnn_compiled_graphs().graphs,
       UnorderedElementsAre(Pair("test_dnn_compiled_graph", "test_json")));
   EXPECT_THAT(reconstructed_executable->thunk_executor().thunks(),
               ElementsAre(Pointee(Property(&Thunk::kind, Thunk::kKernel))));

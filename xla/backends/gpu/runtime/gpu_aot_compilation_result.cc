@@ -94,16 +94,20 @@ static absl::StatusOr<std::unique_ptr<HloModule>> MaybeCreateHloModule(
 }
 
 absl::StatusOr<std::unique_ptr<GpuAotCompilationResult>>
-GpuAotCompilationResult::FromProto(GpuExecutableProto executable_proto) {
+GpuAotCompilationResult::FromProto(
+    GpuExecutableProto executable_proto,
+    CudnnGraphRecompilerFn cudnn_graph_recompiler) {
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
                         MaybeCreateHloModule(executable_proto));
   return absl::WrapUnique(new GpuAotCompilationResult(
-      std::move(executable_proto), std::move(module)));
+      std::move(executable_proto), std::move(module),
+      std::move(cudnn_graph_recompiler)));
 }
 
 absl::StatusOr<std::unique_ptr<GpuAotCompilationResult>>
 GpuAotCompilationResult::FromSerialized(
-    std::unique_ptr<riegeli::Reader> reader) {
+    std::unique_ptr<riegeli::Reader> reader,
+    CudnnGraphRecompilerFn cudnn_graph_recompiler) {
   auto arena = std::make_unique<google::protobuf::Arena>();
   GpuExecutableProto* executable_proto =
       google::protobuf::Arena::Create<GpuExecutableProto>(arena.get());
@@ -112,10 +116,10 @@ GpuAotCompilationResult::FromSerialized(
 
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
                         MaybeCreateHloModule(*executable_proto));
-  return absl::WrapUnique(
-      new GpuAotCompilationResult(internal::ArenaAllocatedGpuExecutableProto(
-                                      std::move(arena), executable_proto),
-                                  std::move(module)));
+  return absl::WrapUnique(new GpuAotCompilationResult(
+      internal::ArenaAllocatedGpuExecutableProto(std::move(arena),
+                                                 executable_proto),
+      std::move(module), std::move(cudnn_graph_recompiler)));
 }
 
 absl::StatusOr<std::string> GpuAotCompilationResult::SerializeAsString() const {
@@ -152,6 +156,11 @@ GpuAotCompilationResult::LoadExecutable(
         FprintToHex(ExecutableFingerprint(GetExecutableProto())));
   }
 
+  if (cudnn_graph_recompiler_ != nullptr) {
+    ABSL_RETURN_IF_ERROR(cudnn_graph_recompiler_(
+        GetMutableExecutableProto(), device_description, debug_options));
+  }
+
   return GpuExecutable::FromProto(GetExecutableProto(), device_description,
                                   platform_id->ToName(), debug_options,
                                   symbol_resolver, std::move(hlo_module_));
@@ -164,6 +173,15 @@ const GpuExecutableProto& GpuAotCompilationResult::GetExecutableProto() const {
               -> const GpuExecutableProto& { return *arena_proto.proto; },
           [](const GpuExecutableProto& stack_proto)
               -> const GpuExecutableProto& { return stack_proto; }),
+      gpu_executable_proto_);
+}
+
+GpuExecutableProto& GpuAotCompilationResult::GetMutableExecutableProto() {
+  return std::visit(
+      absl::Overload([](internal::ArenaAllocatedGpuExecutableProto& arena_proto)
+                         -> GpuExecutableProto& { return *arena_proto.proto; },
+                     [](GpuExecutableProto& stack_proto)
+                         -> GpuExecutableProto& { return stack_proto; }),
       gpu_executable_proto_);
 }
 
