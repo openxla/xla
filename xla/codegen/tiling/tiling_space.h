@@ -240,7 +240,7 @@ class TilingSpace {
 
   // Returns true if `hlo` is a tuple-producing instruction tiled with one
   // distinct tile per output (consumed through `get-tuple-element`), rather
-  // than a single shared tile for all outputs (such as variadic `reduce`).
+  // than the same tile for every output (such as variadic `reduce`).
   bool HasPerOutputTiles(const HloInstructionAdaptor& hlo) const;
 
   // Returns true if the tiling space contains a tuple-producing instruction
@@ -366,6 +366,8 @@ const Shape& GetFirstShape(const HloInstruction* instr, int64_t index = 0);
 // Currently multi-operand all-gather and reduce-scatter qualify.
 bool IsIndexWiseVariadic(const HloInstruction& hlo);
 
+bool IsVariadicReduce(const HloInstruction& hlo);
+
 // Returns the position of the first dimension of result `result_index` in the
 // ordered list of dimensions of `hlo`. For an index-wise variadic instruction
 // the dimensions of all results are laid out back to back: result k starts at
@@ -391,6 +393,7 @@ using ::xla::gpu::GetPowerOf2TileSizesInRange;
 using ::xla::gpu::GetResultDimensionOffset;
 using ::xla::gpu::GetTileSizeReplacementMap;
 using ::xla::gpu::IsIndexWiseVariadic;
+using ::xla::gpu::IsVariadicReduce;
 using ::xla::gpu::TilingSpace;
 }  // namespace xla
 
