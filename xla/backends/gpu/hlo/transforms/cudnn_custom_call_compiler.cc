@@ -16,8 +16,10 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
@@ -30,6 +32,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
 #include "xla/backends/gpu/hlo/utils/determinism.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_clone_context.h"
@@ -39,9 +42,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/cudnn_support_utils.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
@@ -50,6 +51,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cudnn_sdpa_score_mod.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/dnn.h"
+#include "xla/stream_executor/engine_options.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/protobuf/dnn.pb.h"
 #include "xla/util.h"
@@ -59,7 +61,6 @@ namespace xla {
 namespace gpu {
 
 namespace {
-namespace m = match;
 
 inline absl::StatusOr<CudnnfMHAMaskKind> AsCudnnFmhaMaskKind(
     CudnnfMHABackendConfig_MaskType mask_type) {
@@ -123,47 +124,46 @@ absl::StatusOr<MatmulTensorDescriptor> MatmulTensorDescriptorFor(
 }
 
 absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToForwardFMHA(
-    se::dnn::DnnSupport* dnn_support,
     const se::DeviceDescription& gpu_device_info,
-    HloCustomCallInstruction* custom_call) {
+    const HloCustomCallInstruction& custom_call) {
   ABSL_ASSIGN_OR_RETURN(const xla::gpu::CudnnfMHAKind kind,
-                        xla::gpu::GetCudnnfMHAKind(custom_call));
+                        xla::gpu::GetCudnnfMHAKind(&custom_call));
   ABSL_ASSIGN_OR_RETURN(
       const auto gpu_config,
-      custom_call->backend_config<xla::gpu::GpuBackendConfig>());
+      custom_call.backend_config<xla::gpu::GpuBackendConfig>());
   const xla::gpu::CudnnfMHABackendConfig& config =
       gpu_config.cudnn_fmha_backend_config();
 
   ABSL_ASSIGN_OR_RETURN(
       MatmulTensorDescriptor q,
-      MatmulTensorDescriptorFor(custom_call->operand(0)->shape(),
+      MatmulTensorDescriptorFor(custom_call.operand(0)->shape(),
                                 config.bmm1_dot_dimension_numbers(), LHS));
   ABSL_ASSIGN_OR_RETURN(
       MatmulTensorDescriptor k,
-      MatmulTensorDescriptorFor(custom_call->operand(1)->shape(),
+      MatmulTensorDescriptorFor(custom_call.operand(1)->shape(),
                                 config.bmm1_dot_dimension_numbers(), RHS));
   ABSL_ASSIGN_OR_RETURN(
       MatmulTensorDescriptor v,
-      MatmulTensorDescriptorFor(custom_call->operand(2)->shape(),
+      MatmulTensorDescriptorFor(custom_call.operand(2)->shape(),
                                 config.bmm2_dot_dimension_numbers(), RHS));
   ABSL_ASSIGN_OR_RETURN(
       TensorDescriptor output,
-      TensorDescriptorFor(ShapeUtil::GetSubshape(custom_call->shape(), {0})));
+      TensorDescriptorFor(ShapeUtil::GetSubshape(custom_call.shape(), {0})));
 
   std::optional<se::dnn::TensorDescriptor> activation;
   const bool has_activation =
-      xla::ShapeUtil::TupleElementCount(custom_call->shape()) == 3;
+      xla::ShapeUtil::TupleElementCount(custom_call.shape()) == 3;
   if (has_activation) {
     ABSL_ASSIGN_OR_RETURN(
         activation,
-        TensorDescriptorFor(ShapeUtil::GetSubshape(custom_call->shape(), {1})));
+        TensorDescriptorFor(ShapeUtil::GetSubshape(custom_call.shape(), {1})));
   }
 
   int input_index = 3;
   std::optional<se::dnn::TensorDescriptor> bias;
   if (kind == CudnnfMHAKind::kScaleBiasSoftmax ||
       kind == CudnnfMHAKind::kScaleBiasSoftmaxDropout) {
-    const HloInstruction& bias_hlo = *custom_call->operand(3);
+    const HloInstruction& bias_hlo = *custom_call.operand(3);
     ABSL_ASSIGN_OR_RETURN(bias, TensorDescriptorFor(bias_hlo.shape()));
     input_index++;
   }
@@ -197,41 +197,39 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToForwardFMHA(
   if (is_paged_attention) {
     ABSL_ASSIGN_OR_RETURN(
         page_table_k,
-        TensorDescriptorFor(custom_call->operand(input_index++)->shape()));
+        TensorDescriptorFor(custom_call.operand(input_index++)->shape()));
     ABSL_ASSIGN_OR_RETURN(
         page_table_v,
-        TensorDescriptorFor(custom_call->operand(input_index++)->shape()));
+        TensorDescriptorFor(custom_call.operand(input_index++)->shape()));
   }
 
-  auto computations = custom_call->called_computations();
+  auto computations = custom_call.called_computations();
   const HloComputation* score_mod_fwd_comp = nullptr;
-  std::optional<stream_executor::gpu::ScoreModFunc> score_mod;
+  std::shared_ptr<stream_executor::gpu::ScoreModFunc> score_mod;
   TF_RET_CHECK(computations.size() <= 1);
   if (computations.size() == 1) {
     score_mod_fwd_comp = computations[0];
-    score_mod.emplace(
-        stream_executor::gpu::ScoreModFunc(score_mod_fwd_comp, nullptr));
+    score_mod = std::make_shared<stream_executor::gpu::ScoreModFunc>(
+        score_mod_fwd_comp, nullptr);
     input_index += score_mod_fwd_comp->num_parameters() - 1;
   }
-  auto score_mod_ptr = score_mod.has_value() ? &score_mod.value() : nullptr;
-  TF_RET_CHECK(input_index == custom_call->operand_count());
+  TF_RET_CHECK(input_index == custom_call.operand_count());
   ABSL_ASSIGN_OR_RETURN(
       se::gpu::CudnnGraph graph,
       se::gpu::GetCudnnFlashAttentionOperationGraph(
-          dnn_support, gpu_device_info, q, k, v, output, bias, activation,
-          page_table_k, page_table_v, static_cast<float>(config.fmha_scale()),
+          gpu_device_info, q, k, v, output, bias, activation, page_table_k,
+          page_table_v, static_cast<float>(config.fmha_scale()),
           dropout_rate > 0.0, dropout_rate, dnn_mask_type,
-          sliding_window_length, max_seg_per_batch, score_mod_ptr));
+          sliding_window_length, max_seg_per_batch, std::move(score_mod)));
   return graph;
 }
 
 absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToForwardFMHAF8(
-    se::dnn::DnnSupport* dnn_support,
     const se::DeviceDescription& gpu_device_info,
-    HloCustomCallInstruction* custom_call) {
+    const HloCustomCallInstruction& custom_call) {
   ABSL_ASSIGN_OR_RETURN(
       const auto gpu_config,
-      custom_call->backend_config<xla::gpu::GpuBackendConfig>());
+      custom_call.backend_config<xla::gpu::GpuBackendConfig>());
   const xla::gpu::CudnnfMHABackendConfig& config =
       gpu_config.cudnn_fmha_backend_config();
   ABSL_ASSIGN_OR_RETURN(Shape intermediate_tensor_shape,
@@ -244,63 +242,62 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToForwardFMHAF8(
       GetDNNFmhaMaskKindFromCudnnFmhaMaskKind(cudnn_mask_type));
   ABSL_ASSIGN_OR_RETURN(
       MatmulTensorDescriptor q,
-      MatmulTensorDescriptorFor(custom_call->operand(0)->shape(),
+      MatmulTensorDescriptorFor(custom_call.operand(0)->shape(),
                                 config.bmm1_dot_dimension_numbers(), LHS));
   ABSL_ASSIGN_OR_RETURN(
       MatmulTensorDescriptor k,
-      MatmulTensorDescriptorFor(custom_call->operand(1)->shape(),
+      MatmulTensorDescriptorFor(custom_call.operand(1)->shape(),
                                 config.bmm1_dot_dimension_numbers(), RHS));
   ABSL_ASSIGN_OR_RETURN(
       MatmulTensorDescriptor v,
-      MatmulTensorDescriptorFor(custom_call->operand(2)->shape(),
+      MatmulTensorDescriptorFor(custom_call.operand(2)->shape(),
                                 config.bmm2_dot_dimension_numbers(), RHS));
   ABSL_ASSIGN_OR_RETURN(
       TensorDescriptor output,
-      TensorDescriptorFor(ShapeUtil::GetSubshape(custom_call->shape(), {0})));
+      TensorDescriptorFor(ShapeUtil::GetSubshape(custom_call.shape(), {0})));
 
   std::optional<se::dnn::TensorDescriptor> activation;
   bool has_activation =
-      xla::ShapeUtil::TupleElementCount(custom_call->shape()) == 5;
+      xla::ShapeUtil::TupleElementCount(custom_call.shape()) == 5;
   if (has_activation) {
     ABSL_ASSIGN_OR_RETURN(
         activation,
-        TensorDescriptorFor(ShapeUtil::GetSubshape(custom_call->shape(), {3})));
+        TensorDescriptorFor(ShapeUtil::GetSubshape(custom_call.shape(), {3})));
   }
   ABSL_ASSIGN_OR_RETURN(
       se::gpu::CudnnGraph graph,
       se::gpu::GetCudnnFlashAttentionF8OperationGraph(
-          dnn_support, gpu_device_info, q, k, v, output, activation,
+          gpu_device_info, q, k, v, output, activation,
           static_cast<float>(config.fmha_scale()), dnn_mask_type));
   return graph;
 }
 
 absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHA(
-    se::dnn::DnnSupport* dnn_support,
     const se::DeviceDescription& gpu_device_info,
-    HloCustomCallInstruction* custom_call) {
+    const HloCustomCallInstruction& custom_call) {
   ABSL_ASSIGN_OR_RETURN(
-      auto gpu_config,
-      custom_call->backend_config<xla::gpu::GpuBackendConfig>());
-  xla::gpu::CudnnfMHABackendConfig& config =
-      *gpu_config.mutable_cudnn_fmha_backend_config();
+      const auto gpu_config,
+      custom_call.backend_config<xla::gpu::GpuBackendConfig>());
+  const xla::gpu::CudnnfMHABackendConfig& config =
+      gpu_config.cudnn_fmha_backend_config();
 
   int input_index = 0;
-  const Shape& q_shape = custom_call->operand(input_index++)->shape();
-  const Shape& k_shape = custom_call->operand(input_index++)->shape();
-  const Shape& v_shape = custom_call->operand(input_index++)->shape();
+  const Shape& q_shape = custom_call.operand(input_index++)->shape();
+  const Shape& k_shape = custom_call.operand(input_index++)->shape();
+  const Shape& v_shape = custom_call.operand(input_index++)->shape();
   ABSL_ASSIGN_OR_RETURN(const Shape p_shape,
                         Shape::FromProto(config.intermediate_tensor_shape()));
   ++input_index;
-  const Shape& d_output_shape = custom_call->operand(input_index++)->shape();
+  const Shape& d_output_shape = custom_call.operand(input_index++)->shape();
 
   ABSL_ASSIGN_OR_RETURN(const CudnnfMHAKind kind,
-                        GetCudnnfMHAKind(custom_call));
+                        GetCudnnfMHAKind(&custom_call));
 
   bool has_bias = (kind == CudnnfMHAKind::kBackwardScaleBiasSoftmax ||
                    kind == CudnnfMHAKind::kBackwardScaleBiasSoftmaxDropout);
   std::optional<Shape> bias_shape;
   if (has_bias) {
-    bias_shape = custom_call->operand(input_index++)->shape();
+    bias_shape = custom_call.operand(input_index++)->shape();
   }
 
   // Unused fwd_output_shape
@@ -321,24 +318,21 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHA(
 
   int output_index = 0;
   const Shape& dq_shape =
-      ShapeUtil::GetSubshape(custom_call->shape(), {output_index++});
+      ShapeUtil::GetSubshape(custom_call.shape(), {output_index++});
   const Shape& dk_shape =
-      ShapeUtil::GetSubshape(custom_call->shape(), {output_index++});
+      ShapeUtil::GetSubshape(custom_call.shape(), {output_index++});
   const Shape& dv_shape =
-      ShapeUtil::GetSubshape(custom_call->shape(), {output_index++});
-  bool has_dbias = custom_call->shape().tuple_shapes().size() == 5;
+      ShapeUtil::GetSubshape(custom_call.shape(), {output_index++});
+  bool has_dbias = custom_call.shape().tuple_shapes().size() == 5;
   std::optional<Shape> dbias_shape;
   if (has_dbias) {
-    dbias_shape =
-        ShapeUtil::GetSubshape(custom_call->shape(), {output_index++});
+    dbias_shape = ShapeUtil::GetSubshape(custom_call.shape(), {output_index++});
   }
   // The last one is the workspace.
-  TF_RET_CHECK(output_index == custom_call->shape().tuple_shapes().size() - 1);
+  TF_RET_CHECK(output_index == custom_call.shape().tuple_shapes().size() - 1);
 
   const bool force_deterministic =
-      RequireDeterminism(custom_call->GetModule()->config());
-  config.set_force_deterministic(force_deterministic);
-  ABSL_RETURN_IF_ERROR(custom_call->set_backend_config(gpu_config));
+      RequireDeterminism(custom_call.GetModule()->config());
 
   ABSL_ASSIGN_OR_RETURN(
       MatmulTensorDescriptor q,
@@ -384,61 +378,53 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHA(
       GetDNNFmhaMaskKindFromCudnnFmhaMaskKind(cudnn_mask_type));
 
   const int sliding_window_length = config.sliding_window_length();
-  auto computations = custom_call->called_computations();
+  auto computations = custom_call.called_computations();
   const HloComputation* score_mod_fwd_comp = nullptr;
   const HloComputation* score_mod_bwd_comp = nullptr;
-  std::optional<stream_executor::gpu::ScoreModFunc> score_mod;
+  std::shared_ptr<stream_executor::gpu::ScoreModFunc> score_mod;
   TF_RET_CHECK(computations.size() <= 1);
   if (computations.size() == 1) {
     score_mod_bwd_comp = computations[0];
-    auto softmax_aux = custom_call->mutable_operand(3);
-    HloInstruction* fwd_custom_call;
-    if (!Match(softmax_aux,
-               m::GetTupleElement(m::CustomCall(&fwd_custom_call), 1))) {
-      return absl::InternalError("Can't find fmha fwd custom call.");
-    }
-    score_mod_fwd_comp = fwd_custom_call->called_computations()[0];
-    score_mod.emplace(score_mod_fwd_comp, score_mod_bwd_comp);
+    ABSL_ASSIGN_OR_RETURN(score_mod_fwd_comp,
+                          FindFmhaFwdScoreModComputation(custom_call));
+    score_mod = std::make_shared<stream_executor::gpu::ScoreModFunc>(
+        score_mod_fwd_comp, score_mod_bwd_comp);
     input_index += score_mod_fwd_comp->num_parameters() - 1;
   }
-  stream_executor::gpu::ScoreModFunc* score_mod_ptr =
-      score_mod.has_value() ? &score_mod.value() : nullptr;
-  TF_RET_CHECK(input_index == custom_call->operand_count());
+  TF_RET_CHECK(input_index == custom_call.operand_count());
 
   ABSL_ASSIGN_OR_RETURN(
       se::gpu::CudnnGraph graph,
       se::gpu::GetCudnnFlashAttentionBackwardOperationGraph(
-          dnn_support, gpu_device_info, q, k, p, v, d_output, dq, dk, dv, bias,
-          dbias, dropout_rate, config.seed(), config.fmha_scale(),
-          dropout_rate > 0.0, bias.has_value(), dnn_mask_type,
-          force_deterministic, sliding_window_length, max_seg_per_batch,
-          score_mod_ptr));
+          gpu_device_info, q, k, p, v, d_output, dq, dk, dv, bias, dbias,
+          dropout_rate, config.seed(), config.fmha_scale(), dropout_rate > 0.0,
+          bias.has_value(), dnn_mask_type, force_deterministic,
+          sliding_window_length, max_seg_per_batch, std::move(score_mod)));
   return graph;
 }
 
 absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHAF8(
-    se::dnn::DnnSupport* dnn_support,
     const se::DeviceDescription& gpu_device_info,
-    HloCustomCallInstruction* custom_call) {
+    const HloCustomCallInstruction& custom_call) {
   ABSL_ASSIGN_OR_RETURN(
-      auto gpu_config,
-      custom_call->backend_config<xla::gpu::GpuBackendConfig>());
-  xla::gpu::CudnnfMHABackendConfig& config =
-      *gpu_config.mutable_cudnn_fmha_backend_config();
+      const auto gpu_config,
+      custom_call.backend_config<xla::gpu::GpuBackendConfig>());
+  const xla::gpu::CudnnfMHABackendConfig& config =
+      gpu_config.cudnn_fmha_backend_config();
 
-  Shape q_shape = custom_call->operand(0)->shape();
-  Shape k_shape = custom_call->operand(1)->shape();
-  Shape v_shape = custom_call->operand(2)->shape();
+  Shape q_shape = custom_call.operand(0)->shape();
+  Shape k_shape = custom_call.operand(1)->shape();
+  Shape v_shape = custom_call.operand(2)->shape();
 
-  Shape fwd_output_shape = custom_call->operand(3)->shape();
-  Shape d_output_shape = custom_call->operand(4)->shape();
+  Shape fwd_output_shape = custom_call.operand(3)->shape();
+  Shape d_output_shape = custom_call.operand(4)->shape();
 
   ABSL_ASSIGN_OR_RETURN(Shape p_shape,
                         Shape::FromProto(config.intermediate_tensor_shape()));
 
-  Shape dq_shape = ShapeUtil::GetSubshape(custom_call->shape(), {0});
-  Shape dk_shape = ShapeUtil::GetSubshape(custom_call->shape(), {1});
-  Shape dv_shape = ShapeUtil::GetSubshape(custom_call->shape(), {2});
+  Shape dq_shape = ShapeUtil::GetSubshape(custom_call.shape(), {0});
+  Shape dk_shape = ShapeUtil::GetSubshape(custom_call.shape(), {1});
+  Shape dv_shape = ShapeUtil::GetSubshape(custom_call.shape(), {2});
 
   ABSL_ASSIGN_OR_RETURN(
       MatmulTensorDescriptor q,
@@ -465,9 +451,7 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHAF8(
   ABSL_ASSIGN_OR_RETURN(TensorDescriptor dk, TensorDescriptorFor(dk_shape));
   ABSL_ASSIGN_OR_RETURN(TensorDescriptor dv, TensorDescriptorFor(dv_shape));
   // 3 gradients, 4 amaxs and one workspace
-  TF_RET_CHECK(8 == custom_call->shape().tuple_shapes().size());
-
-  ABSL_RETURN_IF_ERROR(custom_call->set_backend_config(gpu_config));
+  TF_RET_CHECK(8 == custom_call.shape().tuple_shapes().size());
 
   ABSL_ASSIGN_OR_RETURN(CudnnfMHAMaskKind cudnn_mask_type,
                         AsCudnnFmhaMaskKind(config.mask_type()));
@@ -476,30 +460,29 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHAF8(
       GetDNNFmhaMaskKindFromCudnnFmhaMaskKind(cudnn_mask_type));
   ABSL_ASSIGN_OR_RETURN(se::gpu::CudnnGraph graph,
                         se::gpu::GetCudnnFlashAttentionBackwardF8OperationGraph(
-                            dnn_support, gpu_device_info, q, k, p, v, d_output,
-                            dq, dk, dv, config.fmha_scale(), dnn_mask_type));
+                            gpu_device_info, q, k, p, v, d_output, dq, dk, dv,
+                            config.fmha_scale(), dnn_mask_type));
   return graph;
 }
 
 absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBlockScaledDot(
-    se::dnn::DnnSupport* dnn_support,
     const se::DeviceDescription& gpu_device_info,
-    HloCustomCallInstruction* custom_call) {
-  const bool has_global_scale = custom_call->operand_count() == 5;
-  TF_RET_CHECK(custom_call->operand_count() == 4 || has_global_scale);
-  TF_RET_CHECK(custom_call->shape().tuple_shapes().size() == 2);
+    const HloCustomCallInstruction& custom_call) {
+  const bool has_global_scale = custom_call.operand_count() == 5;
+  TF_RET_CHECK(custom_call.operand_count() == 4 || has_global_scale);
+  TF_RET_CHECK(custom_call.shape().tuple_shapes().size() == 2);
 
   ABSL_ASSIGN_OR_RETURN(TensorDescriptor lhs_data,
-                        TensorDescriptorFor(custom_call->operand(0)->shape()));
+                        TensorDescriptorFor(custom_call.operand(0)->shape()));
   ABSL_ASSIGN_OR_RETURN(TensorDescriptor rhs_data,
-                        TensorDescriptorFor(custom_call->operand(1)->shape()));
+                        TensorDescriptorFor(custom_call.operand(1)->shape()));
   ABSL_ASSIGN_OR_RETURN(TensorDescriptor lhs_scale,
-                        TensorDescriptorFor(custom_call->operand(2)->shape()));
+                        TensorDescriptorFor(custom_call.operand(2)->shape()));
   ABSL_ASSIGN_OR_RETURN(TensorDescriptor rhs_scale,
-                        TensorDescriptorFor(custom_call->operand(3)->shape()));
+                        TensorDescriptorFor(custom_call.operand(3)->shape()));
 
   DataType result_type;
-  switch (custom_call->shape().tuple_shapes(0).element_type()) {
+  switch (custom_call.shape().tuple_shapes(0).element_type()) {
     case PrimitiveType::F32:
       result_type = DataType::kFloat;
       break;
@@ -525,34 +508,58 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBlockScaledDot(
   ABSL_ASSIGN_OR_RETURN(
       se::gpu::CudnnGraph graph,
       se::gpu::GetCudnnBlockScaledDotOperationGraph(
-          dnn_support, gpu_device_info, lhs_data, lhs_scale, rhs_data,
-          rhs_scale, result_type, block_size, has_global_scale));
+          gpu_device_info, lhs_data, lhs_scale, rhs_data, rhs_scale,
+          result_type, block_size, has_global_scale));
   return graph;
+}
+
+absl::StatusOr<se::gpu::CudnnGraph> BuildOperationGraphForCustomCall(
+    const se::DeviceDescription& gpu_device_info,
+    const HloCustomCallInstruction& custom_call) {
+  if (IsFwdCustomCallTofMHA(custom_call)) {
+    return BuildGraphForCustomCallToForwardFMHA(gpu_device_info, custom_call);
+  }
+  if (IsFwdCustomCallTofMHAF8(custom_call)) {
+    return BuildGraphForCustomCallToForwardFMHAF8(gpu_device_info, custom_call);
+  }
+  if (IsBwdCustomCallTofMHA(custom_call)) {
+    return BuildGraphForCustomCallToBackwardFMHA(gpu_device_info, custom_call);
+  }
+  if (IsBwdCustomCallTofMHAF8(custom_call)) {
+    return BuildGraphForCustomCallToBackwardFMHAF8(gpu_device_info,
+                                                   custom_call);
+  }
+  TF_RET_CHECK(IsCustomCallToBlockScaledDot(custom_call));
+  return BuildGraphForCustomCallToBlockScaledDot(gpu_device_info, custom_call);
 }
 
 absl::StatusOr<se::gpu::CudnnGraph> HloCustomCallToCuDnnGraph(
     se::dnn::DnnSupport* dnn_support,
     const se::DeviceDescription& gpu_device_info,
-    HloCustomCallInstruction* custom_call) {
-  if (IsFwdCustomCallTofMHA(*custom_call)) {
-    return BuildGraphForCustomCallToForwardFMHA(dnn_support, gpu_device_info,
-                                                custom_call);
-  }
-  if (IsFwdCustomCallTofMHAF8(*custom_call)) {
-    return BuildGraphForCustomCallToForwardFMHAF8(dnn_support, gpu_device_info,
-                                                  custom_call);
-  }
-  if (IsBwdCustomCallTofMHA(*custom_call)) {
-    return BuildGraphForCustomCallToBackwardFMHA(dnn_support, gpu_device_info,
-                                                 custom_call);
-  }
-  if (IsBwdCustomCallTofMHAF8(*custom_call)) {
-    return BuildGraphForCustomCallToBackwardFMHAF8(dnn_support, gpu_device_info,
-                                                   custom_call);
-  }
-  TF_RET_CHECK(IsCustomCallToBlockScaledDot(*custom_call));
-  return BuildGraphForCustomCallToBlockScaledDot(dnn_support, gpu_device_info,
-                                                 custom_call);
+    const HloCustomCallInstruction& custom_call,
+    std::optional<int64_t> max_workspace_size = std::nullopt) {
+  ABSL_ASSIGN_OR_RETURN(
+      se::gpu::CudnnGraph graph,
+      BuildOperationGraphForCustomCall(gpu_device_info, custom_call));
+  const bool require_determinism =
+      IsBwdCustomCallTofMHA(custom_call) &&
+      RequireDeterminism(custom_call.GetModule()->config());
+  ABSL_RETURN_IF_ERROR(graph.Prepare(
+      dnn_support, gpu_device_info,
+      se::EngineOptions{require_determinism,
+                        /*allow_tf32=*/true,
+                        /*require_command_buffer=*/false,
+                        /*force_tensor_ir=*/false, max_workspace_size}));
+  ABSL_RETURN_IF_ERROR(
+      graph.Build(dnn_support, gpu_device_info, /*plan_id=*/std::nullopt));
+  return graph;
+}
+
+absl::StatusOr<std::string> SerializeGraph(const se::gpu::CudnnGraph& graph) {
+  std::vector<uint8_t> serialized_graph;
+  RETURN_IF_CUDNN_FRONTEND_ERROR(graph.Graph().serialize(serialized_graph));
+  return std::string(reinterpret_cast<char*>(serialized_graph.data()),
+                     serialized_graph.size());
 }
 
 class CuDnnCustomCallVisitor : public DfsHloRewriteVisitor {
@@ -594,23 +601,28 @@ class CuDnnCustomCallVisitor : public DfsHloRewriteVisitor {
       ABSL_ASSIGN_OR_RETURN(
           se::gpu::CudnnGraph graph,
           HloCustomCallToCuDnnGraph(dnn_support, gpu_device_info_,
-                                    DynCast<HloCustomCallInstruction>(hlo)));
+                                    *Cast<HloCustomCallInstruction>(hlo)));
+
+      if (IsBwdCustomCallTofMHA(*hlo)) {
+        ABSL_ASSIGN_OR_RETURN(
+            auto gpu_config, hlo->backend_config<xla::gpu::GpuBackendConfig>());
+        gpu_config.mutable_cudnn_fmha_backend_config()->set_force_deterministic(
+            RequireDeterminism(hlo->GetModule()->config()));
+        ABSL_RETURN_IF_ERROR(hlo->set_backend_config(gpu_config));
+      }
 
       const int64_t workspace_size = graph.Graph().get_workspace_size();
       workspace_sizes_.insert(workspace_size_it,
                               {fingerprint_without_workspace, workspace_size});
       AddWorkspace(*hlo, workspace_size);
 
-      std::vector<uint8_t> serialized_graph;
-      RETURN_IF_CUDNN_FRONTEND_ERROR(graph.Graph().serialize(serialized_graph));
+      ABSL_ASSIGN_OR_RETURN(std::string serialized, SerializeGraph(graph));
       // Compute a new fingerprint with a potential workspace for the
       // compilation results to match a fingerprint computed by the emitter.
       ABSL_ASSIGN_OR_RETURN(
           const std::string fingerprint_with_workspace,
           FingerprintWithBackendConfig<GpuBackendConfig>(*hlo));
-      compilation_results_[fingerprint_with_workspace] =
-          std::string(reinterpret_cast<char*>(serialized_graph.data()),
-                      serialized_graph.size());
+      compilation_results_[fingerprint_with_workspace] = std::move(serialized);
     } else {
       VLOG(4) << "Cache hit.";
       AddWorkspace(*hlo, workspace_size_it->second);
@@ -628,6 +640,20 @@ class CuDnnCustomCallVisitor : public DfsHloRewriteVisitor {
 };
 
 }  // namespace
+
+absl::StatusOr<SerializedCudnnGraph> CuDnnCustomCallCompiler::CompileCustomCall(
+    se::dnn::DnnSupport& dnn_support,
+    const se::DeviceDescription& gpu_device_info,
+    const HloCustomCallInstruction& custom_call,
+    std::optional<int64_t> max_workspace_size) {
+  ABSL_ASSIGN_OR_RETURN(
+      se::gpu::CudnnGraph graph,
+      HloCustomCallToCuDnnGraph(&dnn_support, gpu_device_info, custom_call,
+                                max_workspace_size));
+  ABSL_ASSIGN_OR_RETURN(std::string serialized, SerializeGraph(graph));
+  return SerializedCudnnGraph{std::move(serialized),
+                              graph.Graph().get_workspace_size()};
+}
 
 absl::StatusOr<bool> CuDnnCustomCallCompiler::RunImpl(
     HloModule* module,

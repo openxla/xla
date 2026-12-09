@@ -16,13 +16,19 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_CUDNN_CUSTOM_CALL_COMPILER_H_
 #define XLA_BACKENDS_GPU_HLO_TRANSFORMS_CUDNN_CUSTOM_CALL_COMPILER_H_
 
+#include <cstdint>
+#include <optional>
+
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/service/gpu/ir_emission_utils.h"
+#include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/dnn.h"
 #include "xla/stream_executor/stream_executor.h"
 
@@ -44,6 +50,14 @@ class CuDnnCustomCallCompiler : public HloModulePass {
   absl::string_view name() const override {
     return "cudnn-custom-call-compiler";
   }
+
+  // Compiles and serializes a single cuDNN custom call read-only for
+  // `gpu_device_info`.
+  static absl::StatusOr<SerializedCudnnGraph> CompileCustomCall(
+      se::dnn::DnnSupport& dnn_support,
+      const se::DeviceDescription& gpu_device_info,
+      const HloCustomCallInstruction& custom_call,
+      std::optional<int64_t> max_workspace_size = std::nullopt);
 
  protected:
   absl::StatusOr<bool> RunImpl(

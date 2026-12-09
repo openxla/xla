@@ -1575,7 +1575,9 @@ bool IsNonGemmFusion(const HloFusionInstruction& hlo) {
                                                    HloOpcode::kConvolution);
 }
 
-se::EngineOptions GetEngineOptions(const HloFusionInstruction& hlo) {
+se::EngineOptions GetEngineOptions(
+    const HloFusionInstruction& hlo,
+    std::optional<int64_t> max_workspace_size = std::nullopt) {
   PrecisionConfig precision_config = GetPrecisionConfig(hlo);
 
   bool allow_tf32 =
@@ -1587,20 +1589,42 @@ se::EngineOptions GetEngineOptions(const HloFusionInstruction& hlo) {
   // CUDNN_GENERIC_MEMBOUND_FUSION_TENSOR_IR_ENGINE. GEMM fusions keep the full
   // set of engines (incl. the CUTLASS tensor-core fallbacks).
   const bool restrict_fallback = IsNonGemmFusion(hlo);
-  return se::EngineOptions{RequireDeterminism(hlo.GetModule()->config()),
-                           allow_tf32,
-                           /*require_command_buffer=*/false,
-                           /*force_tensor_ir=*/restrict_fallback};
+  return se::EngineOptions{
+      RequireDeterminism(hlo.GetModule()->config()), allow_tf32,
+      /*require_command_buffer=*/false,
+      /*force_tensor_ir=*/restrict_fallback, max_workspace_size};
 }
 
 absl::StatusOr<se::gpu::CudnnGraph> PrepareGraph(
     se::dnn::DnnSupport* dnn_support,
     const se::DeviceDescription& gpu_device_info,
-    const HloFusionInstruction& hlo) {
+    const HloFusionInstruction& hlo,
+    std::optional<int64_t> max_workspace_size = std::nullopt) {
   ABSL_ASSIGN_OR_RETURN(se::gpu::CudnnGraph graph, HloFusionToCuDnnGraph(hlo));
-  ABSL_RETURN_IF_ERROR(
-      graph.Prepare(dnn_support, gpu_device_info, GetEngineOptions(hlo)));
+  ABSL_RETURN_IF_ERROR(graph.Prepare(
+      dnn_support, gpu_device_info, GetEngineOptions(hlo, max_workspace_size)));
   return graph;
+}
+
+absl::StatusOr<int64_t> BuildFirstAvailablePlan(
+    se::dnn::DnnSupport* dnn_support,
+    const se::DeviceDescription& gpu_device_info, se::gpu::CudnnGraph& graph) {
+  const int64_t plan_count = graph.Graph().get_execution_plan_count();
+  for (int64_t plan_id = 0; plan_id < plan_count; ++plan_id) {
+    VLOG(7) << "Trying plan ID " << plan_id;
+    if (graph.Build(dnn_support, gpu_device_info, plan_id).ok()) {
+      VLOG(7) << "Successfully built plan ID " << plan_id;
+      return plan_id;
+    }
+  }
+  return absl::InternalError("No cuDNN plans can be built.");
+}
+
+absl::StatusOr<std::string> SerializeGraph(const se::gpu::CudnnGraph& graph) {
+  std::vector<uint8_t> serialized_graph;
+  RETURN_IF_CUDNN_FRONTEND_ERROR(graph.Graph().serialize(serialized_graph));
+  return std::string(reinterpret_cast<char*>(serialized_graph.data()),
+                     serialized_graph.size());
 }
 
 absl::StatusOr<HloInstruction*> AddWorkspace(HloInstruction& fusion,
@@ -1708,17 +1732,9 @@ class CuDnnFusionVisitor : public DfsHloRewriteVisitor {
       } else {
         // Build plans one by one till first successful when no plan_id was
         // provided.
-        int64_t plan_id = 0;
-        for (; plan_id < graph.Graph().get_execution_plan_count(); ++plan_id) {
-          VLOG(7) << "Trying plan ID " << plan_id;
-          if (graph.Build(dnn_support, gpu_device_info_, plan_id).ok()) {
-            VLOG(7) << "Successfully built plan ID " << plan_id;
-            break;
-          }
-        }
-        if (plan_id == graph.Graph().get_execution_plan_count()) {
-          return absl::InternalError("No cuDNN plans can be built.");
-        }
+        ABSL_ASSIGN_OR_RETURN(
+            int64_t plan_id,
+            BuildFirstAvailablePlan(dnn_support, gpu_device_info_, graph));
         CuDnnFusionConfig* cudnn_config =
             gpu_config.mutable_fusion_backend_config()
                 ->mutable_cudnn_fusion_config();
@@ -1726,14 +1742,6 @@ class CuDnnFusionVisitor : public DfsHloRewriteVisitor {
         ABSL_RETURN_IF_ERROR(hlo->set_backend_config(gpu_config));
       }
       return graph;
-    };
-
-    auto serialize_graph =
-        [](const se::gpu::CudnnGraph& graph) -> absl::StatusOr<std::string> {
-      std::vector<uint8_t> serialized_graph;
-      RETURN_IF_CUDNN_FRONTEND_ERROR(graph.Graph().serialize(serialized_graph));
-      return std::string(reinterpret_cast<char*>(serialized_graph.data()),
-                         serialized_graph.size());
     };
 
     auto get_compiled_graph = [&](absl::string_view fingerprint)
@@ -1779,7 +1787,7 @@ class CuDnnFusionVisitor : public DfsHloRewriteVisitor {
         return *std::move(cached);
       }
       ABSL_ASSIGN_OR_RETURN(const se::gpu::CudnnGraph graph, compile_graph());
-      ABSL_ASSIGN_OR_RETURN(std::string serialized, serialize_graph(graph));
+      ABSL_ASSIGN_OR_RETURN(std::string serialized, SerializeGraph(graph));
       CompiledCudnnGraph compiled{
           fusion_backend_config.cudnn_fusion_config().plan_id(),
           graph.Graph().get_workspace_size(), std::move(serialized)};
@@ -1797,7 +1805,7 @@ class CuDnnFusionVisitor : public DfsHloRewriteVisitor {
           it == compilation_results_.cend()) {
         ABSL_ASSIGN_OR_RETURN(const se::gpu::CudnnGraph graph, compile_graph());
         ABSL_ASSIGN_OR_RETURN(const std::string serialized,
-                              serialize_graph(graph));
+                              SerializeGraph(graph));
         compilation_results_.insert(it, {fingerprint, serialized});
       }
       return absl::OkStatus();
@@ -1854,6 +1862,21 @@ absl::StatusOr<bool> CuDnnFusionCompiler::RunImpl(
   return CuDnnFusionVisitor(stream_exec_, gpu_device_info_,
                             compilation_results_, cache_)
       .RunOnModule(module, execution_threads);
+}
+
+absl::StatusOr<SerializedCudnnGraph> CuDnnFusionCompiler::CompileFusion(
+    se::dnn::DnnSupport& dnn_support,
+    const se::DeviceDescription& gpu_device_info,
+    const HloFusionInstruction& fusion,
+    std::optional<int64_t> max_workspace_size) {
+  ABSL_ASSIGN_OR_RETURN(
+      se::gpu::CudnnGraph graph,
+      PrepareGraph(&dnn_support, gpu_device_info, fusion, max_workspace_size));
+  ABSL_RETURN_IF_ERROR(
+      BuildFirstAvailablePlan(&dnn_support, gpu_device_info, graph).status());
+  ABSL_ASSIGN_OR_RETURN(std::string serialized, SerializeGraph(graph));
+  return SerializedCudnnGraph{std::move(serialized),
+                              graph.Graph().get_workspace_size()};
 }
 
 absl::StatusOr<int> CuDnnFusionCompiler::GetAvailablePlanCount(
