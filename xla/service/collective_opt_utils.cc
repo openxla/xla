@@ -20,6 +20,7 @@ limitations under the License.
 #include <limits>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
@@ -33,6 +34,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/primitive_util.h"
 #include "xla/service/collective_ops_utils.h"
+#include "xla/service/decision.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape_util.h"
 #include "xla/util.h"
@@ -60,14 +62,30 @@ namespace {
 // The compiler can identify this pattern even if it's wrapped by operations
 // that don't change the data representation, e.g. kBitcast/kReshape/kCopy.
 
-// Returns true if the given HLO instruction is a table lookup.
+// Maximum recursion depth for offset expression range/base/value evaluation.
+constexpr int kMaxOffsetEvalDepth = 256;
+
+// Returns true if `hlo` is a data-preserving op that does not change element
+// type (kReshape, kCopy, or same-element-type, same-element-count kBitcast).
+bool IsSameTypeNoop(const HloInstruction* hlo) {
+  if (HloPredicateIsOp<HloOpcode::kReshape, HloOpcode::kCopy>(hlo)) {
+    return true;
+  }
+  return hlo->opcode() == HloOpcode::kBitcast && hlo->shape().IsArray() &&
+         hlo->operand(0)->shape().IsArray() &&
+         ShapeUtil::SameElementType(hlo->shape(), hlo->operand(0)->shape()) &&
+         ShapeUtil::ElementsIn(hlo->shape()) ==
+             ShapeUtil::ElementsIn(hlo->operand(0)->shape());
+}
+
+// Returns true if the given HLO instruction is a scalar (size-1) table lookup.
 bool IsTableLookup(const HloInstruction* hlo) {
-  while (hlo->opcode() == HloOpcode::kBitcast ||
-         hlo->opcode() == HloOpcode::kReshape ||
-         hlo->opcode() == HloOpcode::kCopy) {
+  while (IsSameTypeNoop(hlo)) {
     hlo = hlo->operand(0);
   }
-  return hlo->opcode() == HloOpcode::kDynamicSlice &&
+  return hlo->opcode() == HloOpcode::kDynamicSlice && hlo->shape().IsArray() &&
+         hlo->dynamic_slice_sizes().size() == 1 &&
+         hlo->dynamic_slice_sizes()[0] == 1 &&
          (hlo->operand(0)->IsConstant() ||
           hlo->operand(0)->opcode() == HloOpcode::kIota) &&
          hlo->operand(0)->shape().dimensions().size() == 1 &&
@@ -75,26 +93,69 @@ bool IsTableLookup(const HloInstruction* hlo) {
           hlo->operand(0)->shape().element_type() == U32);
 }
 
+// Casts a 64-bit two's-complement bit pattern to the value representable by
+// `type`, returning nullopt if `type` is non-integral or if an unsigned 64-bit
+// value exceeds INT64_MAX.
+std::optional<int64_t> CastToIntegralType(uint64_t value, PrimitiveType type) {
+  if (!primitive_util::IsIntegralType(type)) {
+    return std::nullopt;
+  }
+  const int shift = 64 - primitive_util::BitWidth(type);
+  const uint64_t shifted = value << shift;
+  if (primitive_util::IsUnsignedIntegralType(type)) {
+    const uint64_t masked = shifted >> shift;
+    if (masked > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return std::nullopt;
+    }
+    return static_cast<int64_t>(masked);
+  }
+  return static_cast<int64_t>(shifted) >> shift;
+}
+
+// Returns true if every value of `src_type` is mathematically preserved by
+// converting to `dst_type`, regardless of runtime value.
+bool IsTypeLosslessIntConvert(PrimitiveType src_type, PrimitiveType dst_type) {
+  if (!primitive_util::IsIntegralType(src_type) ||
+      !primitive_util::IsIntegralType(dst_type)) {
+    return false;
+  }
+  const int src_bits = primitive_util::BitWidth(src_type);
+  const int dst_bits = primitive_util::BitWidth(dst_type);
+  const bool src_signed = primitive_util::IsSignedIntegralType(src_type);
+  const bool dst_signed = primitive_util::IsSignedIntegralType(dst_type);
+  return (src_signed == dst_signed && src_bits <= dst_bits) ||
+         (!src_signed && dst_signed && src_bits < dst_bits);
+}
+
+// Returns true if every integer in `[range.first, range.second]` is
+// representable in `dst_type` without sign/width wraparound.
+bool IsRangeRepresentableInType(std::pair<int64_t, int64_t> range,
+                                PrimitiveType dst_type) {
+  return range.first <= range.second &&
+         CastToIntegralType(static_cast<uint64_t>(range.first), dst_type) ==
+             range.first &&
+         CastToIntegralType(static_cast<uint64_t>(range.second), dst_type) ==
+             range.second;
+}
+
 std::optional<int64_t> GetScalarInt64Value(const HloInstruction* constant) {
   if (constant == nullptr || constant->opcode() != HloOpcode::kConstant ||
       !ShapeUtil::IsEffectiveScalar(constant->shape())) {
     return std::nullopt;
   }
-  absl::InlinedVector<int64_t, 8> multi_index(
-      constant->shape().dimensions().size());
-  return constant->literal().GetIntegralAsS64(multi_index);
+  return constant->literal().GetFirstInteger();
 }
 
 // Returns the entry at `index` of `table`, the constant or iota operand of a
-// table lookup. Returns nullopt if `index` is out of bounds of a constant
-// table.
+// table lookup. Returns nullopt if `index` is out of bounds of `table`.
 std::optional<int64_t> GetTableEntry(const HloInstruction* table,
                                      int64_t index) {
-  if (table->opcode() == HloOpcode::kIota) {
-    return index;
-  }
   if (index < 0 || index >= table->shape().dimensions(0)) {
     return std::nullopt;
+  }
+  if (table->opcode() == HloOpcode::kIota) {
+    return CastToIntegralType(static_cast<uint64_t>(index),
+                              table->shape().element_type());
   }
   return table->literal().GetIntegralAsS64({index});
 }
@@ -104,7 +165,10 @@ std::optional<int64_t> GetTableEntry(const HloInstruction* table,
 // This function resolves an index value that may be computed directly from a
 // device ID or indirectly through one or more table lookups.
 int64_t GetIndexForId(const HloInstruction* index, int64_t id,
-                      const MapIdToTableOffset& map_id) {
+                      const MapIdToTableOffset& map_id, int depth = 0) {
+  if (depth >= kMaxOffsetEvalDepth) {
+    return -1;
+  }
   // ID itself.
   int64_t maybe_mapped_id = map_id(index, id);
   if (maybe_mapped_id >= 0) {
@@ -114,12 +178,10 @@ int64_t GetIndexForId(const HloInstruction* index, int64_t id,
     VLOG(2) << "Index is not table lookup " << index->ToString();
     return -1;
   }
-  while (index->opcode() == HloOpcode::kReshape ||
-         index->opcode() == HloOpcode::kBitcast ||
-         index->opcode() == HloOpcode::kCopy) {
+  while (IsSameTypeNoop(index)) {
     index = index->operand(0);
   }
-  int64_t inner_index = GetIndexForId(index->operand(1), id, map_id);
+  int64_t inner_index = GetIndexForId(index->operand(1), id, map_id, depth + 1);
   if (inner_index < 0) {
     VLOG(2) << "Failed to get inner index.";
     return -1;
@@ -150,9 +212,7 @@ bool IsPerIdOffsets(absl::Span<const HloInstruction*> offsets,
       int64_t slice_group_size = Product(slice_group_sizes);
       for (int dim = 0; dim < num_split_dims; dim++) {
         auto scalar_offset = offsets[dim];
-        while (scalar_offset->opcode() == HloOpcode::kReshape ||
-               scalar_offset->opcode() == HloOpcode::kBitcast ||
-               scalar_offset->opcode() == HloOpcode::kCopy) {
+        while (IsSameTypeNoop(scalar_offset)) {
           scalar_offset = scalar_offset->operand(0);
         }
         if (!IsTableLookup(scalar_offset)) {
@@ -181,82 +241,230 @@ bool IsPerIdOffsets(absl::Span<const HloInstruction*> offsets,
   return true;
 }
 
+using KnownRange = std::pair<int64_t, int64_t>;
+using KnownRangeCache =
+    absl::flat_hash_map<const HloInstruction*, std::optional<KnownRange>>;
+
+struct BacktrackCache {
+  absl::flat_hash_map<const HloInstruction*, const HloInstruction*> base;
+  KnownRangeCache known_range;
+  const MapIdToTableOffset* map_id = nullptr;
+};
+
 // Infers the tightest bounds on an instruction's result we can at compile time.
-std::optional<std::pair<int64_t, int64_t>> GetKnownRange(
-    const HloInstruction* hlo) {
+std::optional<KnownRange> GetKnownRange(
+    const HloInstruction* hlo, KnownRangeCache* cache = nullptr,
+    const MapIdToTableOffset* map_id = nullptr, int depth = 0) {
+  if (cache != nullptr) {
+    if (auto it = cache->find(hlo); it != cache->end()) {
+      return it->second;
+    }
+  }
+  if (depth >= kMaxOffsetEvalDepth) {
+    return std::nullopt;
+  }
+  std::vector<const HloInstruction*> noop_path;
   const HloInstruction* cur = hlo;
-  while (HloPredicateIsOp<HloOpcode::kConvert, HloOpcode::kReshape,
-                          HloOpcode::kBitcast, HloOpcode::kCopy>(cur)) {
+  while (true) {
+    if (cache != nullptr && cur != hlo) {
+      if (auto it = cache->find(cur); it != cache->end()) {
+        // Copy before emplace: absl::flat_hash_map may rehash and invalidate
+        // `it`.
+        const std::optional<KnownRange> cached = it->second;
+        for (const HloInstruction* node : noop_path) {
+          cache->emplace(node, cached);
+        }
+        return cached;
+      }
+    }
+    if (!IsSameTypeNoop(cur)) {
+      break;
+    }
+    if (cache != nullptr) {
+      noop_path.push_back(cur);
+    }
     cur = cur->operand(0);
   }
-  if (IsTableLookup(cur)) {
-    const HloInstruction* table = cur->operand(0);
-
-    if (table->IsConstant()) {
-      int64_t size = table->shape().dimensions(0);
-      int64_t min_v = std::numeric_limits<int64_t>::max();
-      int64_t max_v = std::numeric_limits<int64_t>::min();
-      for (int64_t i = 0; i < size; ++i) {
-        std::optional<int64_t> v = table->literal().GetIntegralAsS64({i});
-        if (!v.has_value()) {
+  std::optional<KnownRange> result = [&]() -> std::optional<KnownRange> {
+    if (cur->opcode() == HloOpcode::kConvert) {
+      if (!cur->shape().IsArray() || !cur->operand(0)->shape().IsArray()) {
+        return std::nullopt;
+      }
+      const PrimitiveType src_type = cur->operand(0)->shape().element_type();
+      const PrimitiveType dst_type = cur->shape().element_type();
+      if (!primitive_util::IsIntegralType(src_type) ||
+          !primitive_util::IsIntegralType(dst_type)) {
+        return std::nullopt;
+      }
+      std::optional<KnownRange> src_range =
+          GetKnownRange(cur->operand(0), cache, map_id, depth + 1);
+      if (!src_range.has_value() ||
+          !IsRangeRepresentableInType(*src_range, dst_type)) {
+        return std::nullopt;
+      }
+      return src_range;
+    }
+    if (cur->opcode() == HloOpcode::kClamp) {
+      if (!ShapeUtil::IsEffectiveScalar(cur->shape()) ||
+          !primitive_util::IsIntegralType(cur->shape().element_type())) {
+        return std::nullopt;
+      }
+      std::optional<KnownRange> lo =
+          GetKnownRange(cur->operand(0), cache, map_id, depth + 1);
+      std::optional<KnownRange> hi =
+          GetKnownRange(cur->operand(2), cache, map_id, depth + 1);
+      if (!lo.has_value() || !hi.has_value() || lo->first != lo->second ||
+          hi->first != hi->second || lo->first > hi->first) {
+        return std::nullopt;
+      }
+      std::optional<KnownRange> inner =
+          GetKnownRange(cur->operand(1), cache, map_id, depth + 1);
+      if (!inner.has_value()) {
+        return std::make_pair(lo->first, hi->first);
+      }
+      return std::make_pair(std::clamp(inner->first, lo->first, hi->first),
+                            std::clamp(inner->second, lo->first, hi->first));
+    }
+    // partition-id(), replica-id(), and map_id-recognized device IDs (e.g.
+    // MegaScale GlobalPartitionId/GlobalReplicaId or flattened global IDs) are
+    // non-negative device IDs <= INT32_MAX.
+    if (HloPredicateIsOp<HloOpcode::kPartitionId, HloOpcode::kReplicaId>(cur) ||
+        (map_id != nullptr && cur->shape().IsArray() &&
+         ShapeUtil::IsEffectiveScalar(cur->shape()) &&
+         primitive_util::IsIntegralType(cur->shape().element_type()) &&
+         (*map_id)(cur, /*id=*/0) >= 0)) {
+      return std::make_pair(int64_t{0},
+                            int64_t{std::numeric_limits<int32_t>::max()});
+    }
+    if (IsTableLookup(cur)) {
+      const HloInstruction* table = cur->operand(0);
+      if (table->opcode() == HloOpcode::kIota) {
+        int64_t size = table->shape().dimensions(0);
+        if (size <= 0) {
           return std::nullopt;
         }
-        min_v = std::min(min_v, *v);
-        max_v = std::max(max_v, *v);
+        const int64_t max_no_wrap =
+            table->shape().element_type() == U32
+                ? static_cast<int64_t>(std::numeric_limits<uint32_t>::max())
+                : static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+        if (size - 1 <= max_no_wrap) {
+          return std::make_pair(int64_t{0}, size - 1);
+        }
+        return std::nullopt;
       }
-      return std::make_pair(min_v, max_v);
+      if (table->IsConstant()) {
+        int64_t size = table->shape().dimensions(0);
+        if (size <= 0) {
+          return std::nullopt;
+        }
+        int64_t min_v = std::numeric_limits<int64_t>::max();
+        int64_t max_v = std::numeric_limits<int64_t>::min();
+        for (int64_t i = 0; i < size; ++i) {
+          std::optional<int64_t> v = table->literal().GetIntegralAsS64({i});
+          if (!v.has_value()) {
+            return std::nullopt;
+          }
+          min_v = std::min(min_v, *v);
+          max_v = std::max(max_v, *v);
+        }
+        return std::make_pair(min_v, max_v);
+      }
+    }
+    if (cur->IsConstant() && ShapeUtil::IsEffectiveScalar(cur->shape())) {
+      std::optional<int64_t> v = GetScalarInt64Value(cur);
+      if (v.has_value()) {
+        return std::make_pair(*v, *v);
+      }
+    }
+    return std::nullopt;
+  }();
+  if (cache != nullptr) {
+    cache->emplace(cur, result);
+    for (const HloInstruction* node : noop_path) {
+      cache->emplace(node, result);
     }
   }
-  if (cur->IsConstant() && ShapeUtil::IsEffectiveScalar(cur->shape())) {
-    std::optional<int64_t> v = GetScalarInt64Value(cur);
-    if (v.has_value()) {
-      return std::make_pair(*v, *v);
-    }
+  return result;
+}
+
+// Returns true if `hlo` is an integer kConvert that preserves the mathematical
+// value of its operand for all valid runtime values.
+bool IsLosslessIntConvert(const HloInstruction* hlo,
+                          KnownRangeCache* cache = nullptr,
+                          const MapIdToTableOffset* map_id = nullptr,
+                          int depth = 0) {
+  if (hlo->opcode() != HloOpcode::kConvert || !hlo->shape().IsArray()) {
+    return false;
   }
-  return std::nullopt;
+  const HloInstruction* src = hlo->operand(0);
+  if (!src->shape().IsArray()) {
+    return false;
+  }
+  const PrimitiveType src_type = src->shape().element_type();
+  const PrimitiveType dst_type = hlo->shape().element_type();
+  if (IsTypeLosslessIntConvert(src_type, dst_type)) {
+    return true;
+  }
+  if (!primitive_util::IsIntegralType(src_type) ||
+      !primitive_util::IsIntegralType(dst_type)) {
+    return false;
+  }
+  std::optional<KnownRange> src_range =
+      GetKnownRange(src, cache, map_id, depth);
+  return src_range.has_value() &&
+         IsRangeRepresentableInType(*src_range, dst_type);
 }
 
 // Backtracks through no-ops to find the "base" instruction responsible for
 // some instruction's value.
-const HloInstruction* BacktrackToBase(
-    const HloInstruction* instruction,
-    absl::flat_hash_map<const HloInstruction*, const HloInstruction*>* cache =
-        nullptr) {
-  if (cache) {
-    auto it = cache->find(instruction);
-    if (it != cache->end()) return it->second;
+const HloInstruction* BacktrackToBase(const HloInstruction* instruction,
+                                      BacktrackCache* cache = nullptr,
+                                      int depth = 0) {
+  if (cache != nullptr) {
+    if (auto it = cache->base.find(instruction); it != cache->base.end()) {
+      return it->second;
+    }
   }
+  if (depth >= kMaxOffsetEvalDepth) {
+    return instruction;
+  }
+  KnownRangeCache* range_cache =
+      cache != nullptr ? &cache->known_range : nullptr;
+  const MapIdToTableOffset* map_id = cache != nullptr ? cache->map_id : nullptr;
   const HloInstruction* cur = instruction;
+  std::vector<const HloInstruction*> path;
 
   while (true) {
-    if (HloPredicateIsOp<HloOpcode::kReshape, HloOpcode::kBitcast,
-                         HloOpcode::kCopy>(cur)) {
+    if (cache != nullptr && cur != instruction) {
+      if (auto it = cache->base.find(cur); it != cache->base.end()) {
+        cur = it->second;
+        break;
+      }
+    }
+    if (IsSameTypeNoop(cur) ||
+        IsLosslessIntConvert(cur, range_cache, map_id, depth)) {
+      if (cache != nullptr) {
+        path.push_back(cur);
+      }
       cur = cur->operand(0);
       continue;
-    }
-
-    if (cur->opcode() == HloOpcode::kConvert) {
-      if (cur->operand(0)->shape().AreAllLeavesIntegers() &&
-          cur->shape().AreAllLeavesIntegers() &&
-          primitive_util::BitWidth(cur->operand(0)->shape().element_type()) <=
-              primitive_util::BitWidth(cur->shape().element_type())) {
-        cur = cur->operand(0);
-        continue;
-      }
     }
 
     if (cur->opcode() == HloOpcode::kClamp) {
       // For some clamp ops it's possible to prove they are no-ops at compile
       // time.
-      std::optional<int64_t> lower_bound =
-          GetScalarInt64Value(BacktrackToBase(cur->operand(0), cache));
-      std::optional<int64_t> upper_bound =
-          GetScalarInt64Value(BacktrackToBase(cur->operand(2), cache));
-      std::optional<std::pair<int64_t, int64_t>> range =
-          GetKnownRange(cur->operand(1));
+      std::optional<int64_t> lower_bound = GetScalarInt64Value(
+          BacktrackToBase(cur->operand(0), cache, depth + 1));
+      std::optional<int64_t> upper_bound = GetScalarInt64Value(
+          BacktrackToBase(cur->operand(2), cache, depth + 1));
+      std::optional<KnownRange> range =
+          GetKnownRange(cur->operand(1), range_cache, map_id, depth + 1);
       if (lower_bound.has_value() && upper_bound.has_value() &&
           range.has_value() && range->first >= *lower_bound &&
           range->second <= *upper_bound) {
+        if (cache != nullptr) {
+          path.push_back(cur);
+        }
         cur = cur->operand(1);
         continue;
       }
@@ -265,108 +473,158 @@ const HloInstruction* BacktrackToBase(
     break;
   }
 
-  if (cache) {
-    cache->emplace(instruction, cur);
+  if (cache != nullptr) {
+    cache->base.emplace(cur, cur);
+    for (const HloInstruction* node : path) {
+      cache->base.emplace(node, cur);
+    }
   }
   return cur;
 }
 
 // Evaluates an offset expression for a given device ID, returning the computed
-// offset value. Handles multiply, clamp, subtract, table lookup, and direct ID
-// patterns. Returns nullopt if the expression cannot be resolved.
+// offset value. Handles multiply, clamp, subtract, convert, table lookup, and
+// direct ID patterns. Returns nullopt if the expression cannot be resolved.
 std::optional<int64_t> EvaluateOffset(
     const HloInstruction* expr, int64_t id, const MapIdToTableOffset& map_id,
-    absl::flat_hash_map<const HloInstruction*, const HloInstruction*>* cache =
-        nullptr) {
-  if (expr->opcode() == HloOpcode::kMultiply) {
-    if (!ShapeUtil::IsEffectiveScalar(expr->shape())) {
-      return std::nullopt;
-    }
-    int64_t const_operand = -1;
-    if (expr->operand(0)->IsConstant()) {
-      const_operand = 0;
-    } else if (expr->operand(1)->IsConstant()) {
-      const_operand = 1;
-    } else {
-      return std::nullopt;
-    }
-    auto multiplier = GetScalarInt64Value(expr->operand(const_operand));
-    if (!multiplier || *multiplier == 0) {
-      return std::nullopt;
-    }
-    auto inner =
-        EvaluateOffset(BacktrackToBase(expr->operand(1 - const_operand), cache),
-                       id, map_id, cache);
-    if (!inner) {
-      return std::nullopt;
-    }
-    return *inner * *multiplier;
+    BacktrackCache* backtrack_cache,
+    absl::flat_hash_map<const HloInstruction*, std::optional<int64_t>>*
+        eval_cache,
+    int depth = 0) {
+  if (auto it = eval_cache->find(expr); it != eval_cache->end()) {
+    return it->second;
   }
-
-  if (expr->opcode() == HloOpcode::kClamp) {
-    auto inner = EvaluateOffset(BacktrackToBase(expr->operand(1), cache), id,
-                                map_id, cache);
-    if (!inner) {
-      return std::nullopt;
-    }
-    auto lower = GetScalarInt64Value(BacktrackToBase(expr->operand(0), cache));
-    auto upper = GetScalarInt64Value(BacktrackToBase(expr->operand(2), cache));
-    if (!lower || !upper) {
-      return std::nullopt;
-    }
-    return std::min(*upper, std::max(*inner, *lower));
+  if (depth >= kMaxOffsetEvalDepth) {
+    return std::nullopt;
   }
-
-  if (expr->opcode() == HloOpcode::kSubtract) {
-    // Structural guard matching old IsPerIdOffset: when the subtract is
-    // multiply(id, const) - table_lookup(id), require both operands to
-    // derive from the same id_base instruction. This prevents accepting
-    // patterns where a non-provable clamp wraps one branch but not the other.
-    // TODO(maggioni): Make sure this is actually needed. Its to pass existing
-    // GPU tests
-    const HloInstruction* lhs_base = BacktrackToBase(expr->operand(0), cache);
-    const HloInstruction* rhs_base = BacktrackToBase(expr->operand(1), cache);
-    if (lhs_base->opcode() == HloOpcode::kMultiply && IsTableLookup(rhs_base)) {
-      const HloInstruction* id_operand = nullptr;
-      if (lhs_base->operand(0)->IsConstant()) {
-        id_operand = lhs_base->operand(1);
-      } else if (lhs_base->operand(1)->IsConstant()) {
-        id_operand = lhs_base->operand(0);
-      }
-      if (id_operand) {
-        const HloInstruction* id_base = BacktrackToBase(id_operand, cache);
-        const HloInstruction* table_idx_base =
-            BacktrackToBase(rhs_base->operand(1), cache);
-        if (id_base != table_idx_base) {
-          VLOG(2) << "Subtract pattern rejected: id_base mismatch between "
-                     "multiply and table lookup";
+  std::optional<int64_t> result = [&]() -> std::optional<int64_t> {
+    if (!expr->shape().IsArray() ||
+        !ShapeUtil::IsEffectiveScalar(expr->shape()) ||
+        !primitive_util::IsIntegralType(expr->shape().element_type())) {
+      return std::nullopt;
+    }
+    auto eval_operand = [&](const HloInstruction* operand) {
+      return EvaluateOffset(BacktrackToBase(operand, backtrack_cache), id,
+                            map_id, backtrack_cache, eval_cache, depth + 1);
+    };
+    const PrimitiveType dst_type = expr->shape().element_type();
+    if (expr->opcode() == HloOpcode::kConvert ||
+        expr->opcode() == HloOpcode::kBitcast) {
+      if (expr->opcode() == HloOpcode::kBitcast) {
+        const Shape& src_shape = expr->operand(0)->shape();
+        if (!src_shape.IsArray() || !ShapeUtil::IsEffectiveScalar(src_shape) ||
+            !primitive_util::IsIntegralType(src_shape.element_type()) ||
+            primitive_util::BitWidth(dst_type) !=
+                primitive_util::BitWidth(src_shape.element_type())) {
           return std::nullopt;
         }
       }
+      std::optional<int64_t> inner = eval_operand(expr->operand(0));
+      if (!inner.has_value()) {
+        return std::nullopt;
+      }
+      return CastToIntegralType(static_cast<uint64_t>(*inner), dst_type);
     }
-    auto lhs = EvaluateOffset(lhs_base, id, map_id, cache);
-    auto rhs = EvaluateOffset(rhs_base, id, map_id, cache);
-    if (!lhs || !rhs) {
-      return std::nullopt;
+
+    if (expr->opcode() == HloOpcode::kMultiply) {
+      int64_t const_operand = -1;
+      if (expr->operand(0)->IsConstant()) {
+        const_operand = 0;
+      } else if (expr->operand(1)->IsConstant()) {
+        const_operand = 1;
+      } else {
+        return std::nullopt;
+      }
+      std::optional<int64_t> multiplier =
+          GetScalarInt64Value(expr->operand(const_operand));
+      if (!multiplier || *multiplier == 0) {
+        return std::nullopt;
+      }
+      std::optional<int64_t> inner =
+          eval_operand(expr->operand(1 - const_operand));
+      if (!inner) {
+        return std::nullopt;
+      }
+      return CastToIntegralType(
+          static_cast<uint64_t>(*inner) * static_cast<uint64_t>(*multiplier),
+          dst_type);
     }
-    return *lhs - *rhs;
-  }
 
-  if (IsTableLookup(expr)) {
-    int64_t table_index = GetIndexForId(expr->operand(1), id, map_id);
-    if (table_index < 0) {
-      return std::nullopt;
+    if (expr->opcode() == HloOpcode::kClamp) {
+      std::optional<int64_t> inner = eval_operand(expr->operand(1));
+      if (!inner) {
+        return std::nullopt;
+      }
+      std::optional<int64_t> lower = GetScalarInt64Value(
+          BacktrackToBase(expr->operand(0), backtrack_cache));
+      std::optional<int64_t> upper = GetScalarInt64Value(
+          BacktrackToBase(expr->operand(2), backtrack_cache));
+      if (!lower || !upper) {
+        return std::nullopt;
+      }
+      return std::min(*upper, std::max(*inner, *lower));
     }
-    return GetTableEntry(expr->operand(0), table_index);
-  }
 
-  // Direct ID: the offset is the mapped id itself.
-  int64_t mapped = map_id(expr, id);
-  if (mapped >= 0) {
-    return mapped;
-  }
+    if (expr->opcode() == HloOpcode::kSubtract) {
+      // Structural guard matching old IsPerIdOffset: when the subtract is
+      // multiply(id, const) - table_lookup(id), require both operands to
+      // derive from the same id_base instruction. This prevents accepting
+      // patterns where a non-provable clamp wraps one branch but not the other.
+      // TODO(maggioni): Make sure this is actually needed. Its to pass existing
+      // GPU tests
+      const HloInstruction* lhs_base =
+          BacktrackToBase(expr->operand(0), backtrack_cache);
+      const HloInstruction* rhs_base =
+          BacktrackToBase(expr->operand(1), backtrack_cache);
+      if (lhs_base->opcode() == HloOpcode::kMultiply &&
+          IsTableLookup(rhs_base)) {
+        const HloInstruction* id_operand = nullptr;
+        if (lhs_base->operand(0)->IsConstant()) {
+          id_operand = lhs_base->operand(1);
+        } else if (lhs_base->operand(1)->IsConstant()) {
+          id_operand = lhs_base->operand(0);
+        }
+        if (id_operand) {
+          const HloInstruction* id_base =
+              BacktrackToBase(id_operand, backtrack_cache);
+          const HloInstruction* table_idx_base =
+              BacktrackToBase(rhs_base->operand(1), backtrack_cache);
+          if (id_base != table_idx_base) {
+            VLOG(2) << "Subtract pattern rejected: id_base mismatch between "
+                       "multiply and table lookup";
+            return std::nullopt;
+          }
+        }
+      }
+      std::optional<int64_t> lhs = EvaluateOffset(
+          lhs_base, id, map_id, backtrack_cache, eval_cache, depth + 1);
+      std::optional<int64_t> rhs = EvaluateOffset(
+          rhs_base, id, map_id, backtrack_cache, eval_cache, depth + 1);
+      if (!lhs || !rhs) {
+        return std::nullopt;
+      }
+      return CastToIntegralType(
+          static_cast<uint64_t>(*lhs) - static_cast<uint64_t>(*rhs), dst_type);
+    }
 
-  return std::nullopt;
+    if (IsTableLookup(expr)) {
+      int64_t table_index = GetIndexForId(expr->operand(1), id, map_id);
+      if (table_index < 0) {
+        return std::nullopt;
+      }
+      return GetTableEntry(expr->operand(0), table_index);
+    }
+
+    // Direct ID: the offset is the mapped id itself.
+    int64_t mapped = map_id(expr, id);
+    if (mapped >= 0) {
+      return mapped;
+    }
+
+    return std::nullopt;
+  }();
+  eval_cache->emplace(expr, result);
+  return result;
 }
 
 // Checks that `offset` used in dynamic-slice matches the sequential sharding
@@ -384,14 +642,17 @@ bool IsPerIdOffset(const HloInstruction* offset, int64_t shard_size,
   const int64_t num_groups =
       iota_group ? 1 : instruction->replica_groups().size();
 
-  absl::flat_hash_map<const HloInstruction*, const HloInstruction*>
-      backtrack_cache;
+  BacktrackCache backtrack_cache;
+  backtrack_cache.map_id = &map_id;
+  absl::flat_hash_map<const HloInstruction*, std::optional<int64_t>> eval_cache;
   offset = BacktrackToBase(offset, &backtrack_cache);
   for (int64_t i = 0; i < num_groups; ++i) {
     for (int64_t j = 0; j < group_size; ++j) {
       int64_t id =
           iota_group ? j : instruction->replica_groups()[i].replica_ids(j);
-      auto val = EvaluateOffset(offset, id, map_id, &backtrack_cache);
+      eval_cache.clear();
+      auto val =
+          EvaluateOffset(offset, id, map_id, &backtrack_cache, &eval_cache);
       if (!val || *val != shard_size * j) {
         VLOG(2) << "Offset mismatch for device " << id << ": got "
                 << (val ? absl::StrCat(*val) : "nullopt") << ", expected "
@@ -518,7 +779,7 @@ std::optional<ReduceScatterSpec> MatchReduceScatter(
     int64_t num_replicas, bool allow_multiple_split_dims,
     bool allow_intervening_reshape, int64_t min_rank,
     HloPredicate match_partition_id, HloPredicate match_replica_id,
-    bool allow_intervening_bitcast) {
+    bool allow_intervening_bitcast, bool allow_intervening_elementwise) {
   if (ar->opcode() == HloOpcode::kReduceScatter) {
     return SpecFromReduceScatterInstr(
         ar, num_partitions, num_replicas, min_rank, ar->constrain_layout(),
@@ -530,7 +791,8 @@ std::optional<ReduceScatterSpec> MatchReduceScatter(
       ar, num_partitions, num_replicas, allow_multiple_split_dims,
       allow_intervening_reshape, min_rank, match_partition_id, match_replica_id,
       ar->constrain_layout(), ar->use_global_device_ids(), is_cross_module,
-      allow_intervening_bitcast);
+      allow_intervening_bitcast, /*allow_multiple_users=*/false,
+      allow_intervening_elementwise);
   return spec;
 }
 
@@ -589,8 +851,9 @@ BuildDSSplitReplicaGroups(const HloChannelInstruction* instruction,
 
   absl::flat_hash_map<int64_t, int64_t> shard_map;
 
-  absl::flat_hash_map<const HloInstruction*, const HloInstruction*>
-      backtrack_cache;
+  BacktrackCache backtrack_cache;
+  backtrack_cache.map_id = &map_id;
+  absl::flat_hash_map<const HloInstruction*, std::optional<int64_t>> eval_cache;
   offset = BacktrackToBase(offset, &backtrack_cache);
   for (int64_t i = 0; i < num_groups; ++i) {
     int64_t group_size =
@@ -604,7 +867,9 @@ BuildDSSplitReplicaGroups(const HloChannelInstruction* instruction,
         continue;
       }
 
-      auto offset_val = EvaluateOffset(offset, id, map_id, &backtrack_cache);
+      eval_cache.clear();
+      auto offset_val =
+          EvaluateOffset(offset, id, map_id, &backtrack_cache, &eval_cache);
       if (!offset_val) {
         VLOG(2) << "Failed to evaluate offset for device " << id;
         return std::nullopt;
@@ -873,40 +1138,30 @@ std::optional<AllGatherDynamicSliceMatchSpec> MatchAllGatherDynamicSliceOffset(
   }
   for (int i = 0; i < ag_shard_offset_spec.per_replica_group_offsets.size();
        ++i) {
-    const auto& ag_offset_map =
+    const OffsetToIdMap& ag_offset_map =
         ag_shard_offset_spec.per_replica_group_offsets[i];
-    // `rg_local_offset_to_src_id_map` is the offset->source_partition_id map.
-    // `indices_spec` is the offset->target_partition_id map.
-    absl::flat_hash_map<int64_t, int64_t> rg_local_offset_to_src_id_map;
-    for (const auto& [offset, partition_id] : ag_offset_map) {
-      if (!rg_local_offset_to_src_id_map.try_emplace(offset, partition_id)
-               .second) {
-        VLOG(2) << "Duplicate offset " << offset << " in replica group " << i
-                << " in AG " << ag->ToString() << " for partition id "
-                << partition_id;
-        return std::nullopt;
-      }
-    }
+    const OffsetToIdMap& ds_offset_map =
+        ds_offset_dest_id_spec.per_replica_group_offsets[i];
 
-    if (rg_local_offset_to_src_id_map.size() !=
-        ds_offset_dest_id_spec.per_replica_group_offsets[i].size()) {
+    if (ag_offset_map.size() != ds_offset_map.size()) {
       VLOG(2) << "AG does not have valid partition offset spec "
               << ag->ToString() << " for replica group " << i;
       return std::nullopt;
     }
-    for (const auto& [offset, src_id] : rg_local_offset_to_src_id_map) {
-      if (!ds_offset_dest_id_spec.per_replica_group_offsets[i].contains(
-              offset)) {
+    for (const auto& [offset, src_id] : ag_offset_map) {
+      auto it = ds_offset_map.find(offset);
+      if (it == ds_offset_map.end()) {
         VLOG(2) << "AG does not have valid partition offset spec "
                 << ag->ToString() << " for replica group " << i
                 << " for DS offset " << ds->ToString();
         return std::nullopt;
       }
-      spec.permutation_pairs.push_back(std::make_pair(
-          src_id,
-          ds_offset_dest_id_spec.per_replica_group_offsets[i].at(offset)));
+      spec.permutation_pairs.emplace_back(src_id, it->second);
     }
   }
+  // Canonicalize into ascending (source, target) order so output is
+  // deterministic across processes and independent of replica-group ordering.
+  absl::c_sort(spec.permutation_pairs);
   return spec;
 }
 
@@ -1014,10 +1269,75 @@ bool CheckUniformReplicaGroups(const HloChannelInstruction* instruction) {
   });
 }
 
+namespace {
+
+// Decides whether `instruction`, an operand of `user`, is a broadcast of a
+// scalar that can be re-created with a different shape. It has to have the
+// dimensions of `user`: operations such as clamp and select also accept rank-0
+// operands, which are not sliced together with `user`. A broadcast with
+// control dependencies cannot be re-created either, as the new broadcast would
+// not be ordered by them.
+Decision CanRecreateScalarBroadcast(const HloInstruction* instruction,
+                                    const HloInstruction* user) {
+  if (instruction->opcode() != HloOpcode::kBroadcast ||
+      !ShapeUtil::IsScalar(instruction->operand(0)->shape())) {
+    return Decision::Forbid("not a broadcast of a scalar");
+  }
+  if (!ShapeUtil::SameDimensions(instruction->shape(), user->shape())) {
+    return Decision::Forbid(
+        "the scalar broadcast does not have the dimensions of its user");
+  }
+  if (instruction->HasControlDependencies()) {
+    return Decision::Forbid("the scalar broadcast has control dependencies");
+  }
+  return Decision::Allow();
+}
+
+// Decides whether a dynamic-slice of `user` can be replaced by `user` applied
+// to a dynamic-slice of `operand`. This is the case if `user` only applies a
+// per-element function to `operand`: it is either a copy, or an elementwise
+// operation whose remaining operands are all broadcasts of scalars to the
+// dimensions of `user`.
+Decision CanSliceCommuteWithUser(const HloInstruction* user,
+                                 const HloInstruction* operand) {
+  if (user->HasSideEffect()) {
+    return Decision::Forbid("the user has side effects");
+  }
+  if (user->HasControlDependencies()) {
+    return Decision::Forbid("the user has control dependencies");
+  }
+  if (!user->shape().IsArray() || user->shape().is_dynamic()) {
+    return Decision::Forbid("the user does not have a static array shape");
+  }
+  if (!ShapeUtil::SameDimensions(user->shape(), operand->shape())) {
+    return Decision::Forbid("the user changes the dimensions");
+  }
+  // Check the opcode instead of HloInstruction::IsElementwise(), which also
+  // holds for elementwise fusions. Those cannot be re-created with a different
+  // shape, as their fused computation keeps the original shapes.
+  if (!HloInstruction::IsOpElementwise(user->opcode())) {
+    return Decision::Forbid("the user is not an elementwise operation");
+  }
+  if (user->OperandIndices(operand).size() != 1) {
+    return Decision::Forbid("the user consumes the operand more than once");
+  }
+  if (!absl::c_all_of(user->operands(), [&](const HloInstruction* other) {
+        return other == operand ||
+               CanRecreateScalarBroadcast(other, user).IsAllowed();
+      })) {
+    return Decision::Forbid(
+        "another operand of the user is not a scalar broadcast with the "
+        "dimensions of the user and without control dependencies");
+  }
+  return Decision::Allow();
+}
+
+}  // namespace
+
 std::optional<CollectiveUsers> FindUniqueDynamicSliceUserFromCollective(
     const HloChannelInstruction* absl_nonnull instruction,
     bool allow_multiple_users, bool allow_intervening_reshape,
-    bool allow_intervening_bitcast) {
+    bool allow_intervening_bitcast, bool allow_intervening_elementwise) {
   if (instruction->user_count() == 0) {
     VLOG(2) << "FindUniqueDynamicSliceUserFromCollective fails, No users for "
             << instruction->ToString();
@@ -1037,6 +1357,49 @@ std::optional<CollectiveUsers> FindUniqueDynamicSliceUserFromCollective(
   }
 
   CollectiveUsers result;
+  if (allow_intervening_elementwise && instruction->user_count() == 1 &&
+      !instruction->IsRoot() && instruction->shape().IsArray() &&
+      !instruction->shape().is_dynamic()) {
+    // Walk the chain of single-user copies and elementwise operations that
+    // starts at the collective. The collective and the instructions of the
+    // chain are replaced by the caller, so none of them may be the root of
+    // the computation: a root stays live even if its only user is replaced.
+    const HloInstruction* operand = instruction;
+    while (user->opcode() != HloOpcode::kDynamicSlice) {
+      Decision can_commute = CanSliceCommuteWithUser(user, operand);
+      if (can_commute.IsForbidden()) {
+        VLOG(2) << "FindUniqueDynamicSliceUserFromCollective cannot look "
+                   "through "
+                << user->name() << ": " << can_commute.Explain();
+        break;
+      }
+      if (user->user_count() != 1 || user->IsRoot()) {
+        VLOG(2) << "FindUniqueDynamicSliceUserFromCollective cannot look "
+                   "through "
+                << user->name() << ": user count != 1 or computation root";
+        break;
+      }
+      result.elementwise.push_back(user);
+      operand = user;
+      user = user->users().front();
+    }
+    if (!result.elementwise.empty()) {
+      // The chain has to end in a dynamic-slice that slices its last
+      // instruction. A reshape or bitcast after the chain is not supported.
+      if (user->opcode() != HloOpcode::kDynamicSlice ||
+          user->operand(0) != operand ||
+          user->OperandIndices(operand).size() != 1 ||
+          user->HasControlDependencies() || user->shape().is_dynamic()) {
+        VLOG(2) << "FindUniqueDynamicSliceUserFromCollective fails, the "
+                   "elementwise users of "
+                << instruction->name() << " do not end in a dynamic-slice";
+        return std::nullopt;
+      }
+      result.dynamic_slice = user;
+      return result;
+    }
+  }
+
   if (allow_intervening_reshape) {
     if (user->opcode() == HloOpcode::kReshape) {
       if (user->user_count() != 1) {
@@ -1081,7 +1444,8 @@ std::optional<ReduceScatterSpec> MatchWithDynamicSlice(
     bool allow_intervening_reshape, int64_t min_rank,
     HloPredicate match_partition_id, HloPredicate match_replica_id,
     bool is_constrain_layout, bool use_global_device_ids, bool is_cross_module,
-    bool allow_intervening_bitcast, bool allow_multiple_users) {
+    bool allow_intervening_bitcast, bool allow_multiple_users,
+    bool allow_intervening_elementwise) {
   if (!instruction->shape().IsArray() || is_constrain_layout) {
     VLOG(2) << "MatchWithDynamicSlice fails, "
                "Unsupported_collective_or_constrain_layout "
@@ -1110,7 +1474,7 @@ std::optional<ReduceScatterSpec> MatchWithDynamicSlice(
   std::optional<CollectiveUsers> ds_user =
       FindUniqueDynamicSliceUserFromCollective(
           instruction, allow_multiple_users, allow_intervening_reshape,
-          allow_intervening_bitcast);
+          allow_intervening_bitcast, allow_intervening_elementwise);
 
   if (!ds_user.has_value()) {
     VLOG(2)
@@ -1137,6 +1501,7 @@ std::optional<ReduceScatterSpec> MatchWithDynamicSlice(
 
   ReduceScatterSpec spec;
   spec.dynamic_slice = user;
+  spec.intervening_elementwise = std::move(ds_user->elementwise);
   if (!is_cross_module) {
     spec.sharded_replicas = num_replicas;
   } else if (use_global_device_ids) {
@@ -1222,7 +1587,7 @@ std::optional<ReduceScatterSpec> MatchWithDynamicSlice(
 
     bool all_split_dims_unmodified =
         absl::c_all_of(split_dims, [&](int64_t out_dim) {
-          return unmodified_output_to_input_map.count(out_dim) != 0;
+          return unmodified_output_to_input_map.contains(out_dim);
         });
     if (!all_split_dims_unmodified) {
       VLOG(2) << "MatchWithDynamicSlice fails, Split dimensions are modified "
@@ -1243,9 +1608,11 @@ std::optional<ReduceScatterSpec> MatchWithDynamicSlice(
 }
 
 // Generates a new PartitionOffsetSpec where the offsets are multiplied by the
-// multiplier.
-PartitionOffsetSpec GenerateMultipliedPartitionOffsetSpec(
-    const PartitionOffsetSpec& offset_partition_spec, int64_t multiplier) {
+// multiplier in `offset_type` arithmetic. Returns nullopt if multiplication
+// overflows U64 > INT64_MAX or produces duplicate offsets within a group.
+std::optional<PartitionOffsetSpec> GenerateMultipliedPartitionOffsetSpec(
+    const PartitionOffsetSpec& offset_partition_spec, int64_t multiplier,
+    PrimitiveType offset_type) {
   PartitionOffsetSpec multiplied_indices_spec;
   multiplied_indices_spec.per_replica_group_offsets.resize(
       offset_partition_spec.per_replica_group_offsets.size());
@@ -1254,9 +1621,15 @@ PartitionOffsetSpec GenerateMultipliedPartitionOffsetSpec(
        ++rg_idx) {
     for (const auto& [offset, partition_id] :
          offset_partition_spec.per_replica_group_offsets[rg_idx]) {
-      multiplied_indices_spec
-          .per_replica_group_offsets[rg_idx][offset * multiplier] =
-          partition_id;
+      std::optional<int64_t> multiplied_offset = CastToIntegralType(
+          static_cast<uint64_t>(offset) * static_cast<uint64_t>(multiplier),
+          offset_type);
+      if (!multiplied_offset.has_value() ||
+          !multiplied_indices_spec.per_replica_group_offsets[rg_idx]
+               .try_emplace(*multiplied_offset, partition_id)
+               .second) {
+        return std::nullopt;
+      }
     }
   }
   return multiplied_indices_spec;
@@ -1284,9 +1657,7 @@ std::optional<PartitionOffsetSpec> GetIndicesSpecForDynamicSlice(
           << offset_hlo->operand(0)->ToString()
           << " offset_hlo: " << offset_hlo->ToString();
 
-  while (offset_hlo->opcode() == HloOpcode::kBitcast ||
-         offset_hlo->opcode() == HloOpcode::kReshape ||
-         offset_hlo->opcode() == HloOpcode::kCopy) {
+  while (IsSameTypeNoop(offset_hlo)) {
     offset_hlo = offset_hlo->operand(0);
   }
   CHECK_EQ(offset_hlo->opcode(), HloOpcode::kDynamicSlice);
@@ -1303,7 +1674,9 @@ std::optional<PartitionOffsetSpec> GetIndicesSpecForDynamicSlice(
           GetIndexForId(offset_hlo->operand(1), partition_id, map_id);
       VLOG(2) << "offset_hlo: " << offset_hlo->ToString();
       VLOG(2) << "table_index: " << table_index;
-      VLOG(2) << offset_hlo->operand(0)->literal().ToString();
+      if (offset_hlo->operand(0)->IsConstant()) {
+        VLOG(2) << offset_hlo->operand(0)->literal().ToString();
+      }
       if (table_index < 0) {
         VLOG(2) << "Failed to infer table index from "
                 << offset_hlo->operand(1);
@@ -1343,9 +1716,7 @@ std::optional<PartitionOffsetSpec> GetIndicesSpecForDynamicSliceWithMultiply(
     return std::nullopt;
   }
   // Traverses up the instruction graph for layout instructions.
-  while (offset_hlo->opcode() == HloOpcode::kBitcast ||
-         offset_hlo->opcode() == HloOpcode::kReshape ||
-         offset_hlo->opcode() == HloOpcode::kCopy) {
+  while (IsSameTypeNoop(offset_hlo)) {
     offset_hlo = offset_hlo->operand(0);
   }
   if (offset_hlo->opcode() == HloOpcode::kMultiply) {
@@ -1366,11 +1737,17 @@ std::optional<PartitionOffsetSpec> GetIndicesSpecForDynamicSliceWithMultiply(
     std::optional<int64_t> multiplier =
         GetScalarInt64Value(offset_hlo->operand(const_operand_idx));
 
-    if (!multiplier || split_dim_size % *multiplier != 0) {
-      VLOG(2)
-          << "Multiplier is unknown or cannot evenly divide split_dim_size: "
-          << split_dim_size << " multiplier:" << *multiplier << "offset_hlo:"
-          << offset_hlo->operand(const_operand_idx)->ToString();
+    if (!multiplier.has_value()) {
+      VLOG(2) << "Multiplier is unknown, offset_hlo: "
+              << offset_hlo->operand(const_operand_idx)->ToString();
+      return std::nullopt;
+    }
+    if (*multiplier <= 0 || split_dim_size % *multiplier != 0) {
+      VLOG(2) << "Multiplier is non-positive or cannot evenly divide "
+                 "split_dim_size: "
+              << split_dim_size << " multiplier: " << *multiplier
+              << " offset_hlo: "
+              << offset_hlo->operand(const_operand_idx)->ToString();
       return std::nullopt;
     }
 
@@ -1383,9 +1760,9 @@ std::optional<PartitionOffsetSpec> GetIndicesSpecForDynamicSliceWithMultiply(
               << offset_hlo->operand(1 - const_operand_idx)->ToString();
       return std::nullopt;
     }
-    PartitionOffsetSpec multiplied_spec = GenerateMultipliedPartitionOffsetSpec(
-        offset_partition_spec.value(), *multiplier);
-    return multiplied_spec;
+    return GenerateMultipliedPartitionOffsetSpec(
+        offset_partition_spec.value(), *multiplier,
+        offset_hlo->shape().element_type());
   }
   // Falls back to non-multiply handling when multiply is not found.
   return GetIndicesSpecForDynamicSlice(ag_instr, offset_hlo, map_id);

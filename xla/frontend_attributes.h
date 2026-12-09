@@ -33,6 +33,10 @@ inline constexpr char kXlaDisjointReadWriteRegions[] =
 // 'instruction' has disjoint read/write buffer regions.
 void SetDisjointReadWriteRegionsAttr(HloInstruction* instruction);
 
+// Erases all spellings of the disjoint read/write regions frontend attribute
+// from 'instruction'.
+void EraseDisjointReadWriteRegionsAttr(HloInstruction* instruction);
+
 // Returns 'true' if in-place 'instruction' has the kXlaDisjointReadWriteRegions
 // frontend attribute set (returns false otherwise).
 bool HasDisjointReadWriteRegionsAttr(const HloInstruction* instruction);
@@ -55,6 +59,10 @@ absl::flat_hash_set<int> NonInvariantOperands(const HloInstruction&);
 inline constexpr absl::string_view kXlaLatencyMetadata = "latency_metadata";
 
 std::optional<int64_t> GetLatencyMetadataNs(const HloInstruction& instruction);
+
+// Frontend attribute name for collective cost metadata.
+inline constexpr absl::string_view kXlaCollectiveCostMetadata =
+    "collective_cost_metadata";
 
 // Attribute which indicates that copy insertion should avoid inserting copies
 // for while loops. Can be set as a frontend attribute on kWhile instructions

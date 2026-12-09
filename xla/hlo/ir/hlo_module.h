@@ -25,6 +25,7 @@ limitations under the License.
 #include <optional>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -444,8 +445,11 @@ class HloModule {
   }
   // Same as above but only for specified `execution_threads`. Empty
   // `execution_threads` list means all execution threads are included.
+  // `print_options` controls how computations are fingerprinted for sorting.
   std::vector<HloComputation*> MakeNonfusionComputationsSorted(
-      const absl::flat_hash_set<absl::string_view>& execution_threads) const;
+      const absl::flat_hash_set<absl::string_view>& execution_threads,
+      const HloPrintOptions& print_options =
+          HloPrintOptions::ModuleFingerprint()) const;
 
   // Returns a config for modifications in current module. If the config is
   // shared with other modules, it creates a copy.
@@ -480,6 +484,9 @@ class HloModule {
   // module id.
   HloModule(const std::string& name, HloModuleConfig config,
             std::unique_ptr<CompilationEnvironments> comp_envs, int module_id);
+  std::vector<HloComputation*> MakeComputationSortedInternal(
+      const absl::flat_hash_set<absl::string_view>& execution_threads,
+      const HloPrintOptions& print_options) const;
   void PrintComputations(Printer* printer,
                          const HloPrintOptions& options) const;
   void PrintConfig(Printer* printer, const HloModuleConfig& config) const;
@@ -945,14 +952,16 @@ class HloModule {
   void CanonicalizeStackFrameIds(const StackFrameIndexProto& index_proto);
 
   // Backend config accessors for HloModule.
-  template <typename ConfigProto, EnableIfProto<ConfigProto>* = nullptr>
+  template <typename ConfigProto>
+    requires IsProtoMessage<ConfigProto>
   absl::StatusOr<ConfigProto> backend_config() const {
     ConfigProto proto;
     ABSL_RETURN_IF_ERROR(backend_config_->GetProto(&proto));
     return proto;
   }
 
-  template <typename ConfigProto, EnableIfProto<ConfigProto>* = nullptr>
+  template <typename ConfigProto>
+    requires IsProtoMessage<ConfigProto>
   absl::Status MutateBackendConfig(
       const std::function<absl::Status(ConfigProto*)>& fn) {
     if (backend_config_.use_count() > 1) {

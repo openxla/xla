@@ -36,8 +36,8 @@ limitations under the License.
 #include "xla/autotuning.pb.h"
 #include "xla/backends/gpu/codegen/triton/test_utils.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
 #include "xla/backends/gpu/tests/gpu_pjrt_codegen_test.h"
-#include "xla/backends/gpu/transforms/convert_triton_gemm_config.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -575,11 +575,13 @@ ENTRY e {
       instr,
       GmockMatch(
           // Root should be a reduction fusion (from splitk) of a GEMM fusion.
-          m::Fusion(
-              m::Fusion()
-                  // Check shape to confirm it didn't merge batch dimensions.
-                  .WithShape(match::Shape().WithRank(4))
-                  .WithFusionKind(HloInstruction::FusionKind::kCustom))
+          m::Fusion(m::Bitcast(m::Fusion()
+                                   // Check shape to confirm it didn't merge
+                                   // batch dimensions.
+                                   .WithShape(match::Shape().WithRank(4))
+                                   .WithFusionKind(
+                                       HloInstruction::FusionKind::kCustom))
+                        .WithShape(match::Shape().WithRank(4)))
               .WithFusionKind(HloInstruction::FusionKind::kLoop)));
 
   EXPECT_TRUE(RunAndCompareNoHloPasses(
@@ -687,9 +689,10 @@ ENTRY e {
                                ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
 }
 
-// TODO: b/422676780 - Enable the tests once the indexing maps-based tiling is
-// deprecated. The test is disabled after we remove TransposeDimensionGrouper
-// pass, because the infra currently requires grouping of adjacent dimensions.
+// TODO: b/538473370 - Re-enable once GemmFusion / reshape tile propagation can
+// handle ungrouped transpose dimensions (without TransposeDimensionGrouper,
+// expanding 3456 -> [3,96,12] cannot be tiled with power-of-2 Triton tile
+// sizes >= 8, so the transpose is not fused into the GEMM).
 TEST_F(TritonGemmTest, DISABLED_SplitLhsNoncontractingTransposeRhs) {
   constexpr absl::string_view kHloText = R"(
 HloModule t
@@ -715,9 +718,10 @@ ENTRY e {
   EXPECT_TRUE(RunAndCompare(kHloText, ErrorSpec{/*aabs=*/0, /*arel=*/0}));
 }
 
-// TODO: b/422676780 - Enable the tests once the indexing maps-based tiling is
-// deprecated. The test is disabled after we remove TransposeDimensionGrouper
-// pass, because the infra currently requires grouping of adjacent dimensions.
+// TODO: b/538473370 - Re-enable once GemmFusion / reshape tile propagation can
+// handle ungrouped transpose dimensions (without TransposeDimensionGrouper,
+// expanding 144 -> [4,3,3,2,2] cannot be tiled with power-of-2 Triton tile
+// sizes >= 8, so the transpose is not fused into the GEMM).
 TEST_F(TritonGemmTest, DISABLED_SplitLhsNoncontracting) {
   constexpr absl::string_view kHloText = R"(
 ENTRY e {
@@ -1772,8 +1776,9 @@ ENTRY e {
   EXPECT_THAT(
       root,
       GmockMatch(
-          m::Fusion(m::Fusion(m::Parameter(), m::Parameter())
-                        .WithFusionKind(HloInstruction::FusionKind::kCustom))
+          m::Fusion(m::Bitcast(m::Fusion(m::Parameter(), m::Parameter())
+                                   .WithFusionKind(
+                                       HloInstruction::FusionKind::kCustom)))
               .WithFusionKind(HloInstruction::FusionKind::kInput)));
 
   const HloFusionInstruction* root_fusion = Cast<HloFusionInstruction>(root);

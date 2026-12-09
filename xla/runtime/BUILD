@@ -29,6 +29,8 @@ package_group(
     ],
 )
 
+exports_files(["logical_device_id.h"])
+
 cc_library(
     name = "buffer_use",
     srcs = ["buffer_use.cc"],
@@ -218,6 +220,12 @@ cc_library(
 )
 
 cc_library(
+    name = "logical_device_id",
+    hdrs = ["logical_device_id.h"],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "chip_id",
     hdrs = ["chip_id.h"],
     deps = [
@@ -255,7 +263,6 @@ cc_library(
     name = "work_tile_size",
     hdrs = ["work_tile_size.h"],
     deps = [
-        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",

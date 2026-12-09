@@ -79,6 +79,10 @@ cc_library(
     # tileiras, ptxas and libnvvm staged from the CUDA 13.4+ toolkit;
     # FindCudaExecutable("tileiras") picks them up from runfiles.
     data = if_google(if_cuda(["@local_config_cuda//cuda:runtime_tileiras"])),
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
     deps = [
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:semantic_version",
@@ -114,32 +118,59 @@ cc_library(
         "//xla/service/gpu:__subpackages__",
     ],
     deps = [
-        ":compilation_pipeline",
-        ":custom_kernel",
-        ":hlo_to_tensor_ir",
-        ":layout_utils",
+        ":fusion_compiler",
         ":support",
+        ":tensor_ir_kernel",
         "//xla:future",
-        "//xla:xla_proto_cc",
         "//xla/backends/gpu/codegen:fusion_emitter",
         "//xla/backends/gpu/codegen:kernel_compiler",
         "//xla/backends/gpu/codegen/kernels:custom_kernel",
         "//xla/backends/gpu/codegen/kernels:ptx_custom_kernel",
         "//xla/backends/gpu/runtime:custom_kernel_thunk",
+        "//xla/backends/gpu/runtime:gpu_constants",
         "//xla/backends/gpu/runtime:thunk",
+        "//xla/backends/gpu/thunk_emitter:kernel_reuse_cache",
+        "//xla/backends/gpu/thunk_emitter:thunk_emitter_context",
+        "//xla/codegen/emitters:kernel_arguments",
+        "//xla/hlo/ir:hlo",
+        "//xla/service/gpu:backend_configs_cc",
+        "//xla/service/gpu:ir_emission_utils",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+cc_library(
+    name = "fusion_compiler",
+    srcs = ["fusion_compiler.cc"],
+    hdrs = ["fusion_compiler.h"],
+    # The tensor_ir compiler and runtime libraries include cuda.h.
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
+    visibility = [
+        "//xla/backends/gpu/codegen:__subpackages__",
+    ],
+    deps = [
+        ":compilation_pipeline",
+        ":custom_kernel",
+        ":hlo_to_tensor_ir",
+        ":layout_utils",
+        ":tensor_ir_kernel",
+        "//xla:xla_proto_cc",
         "//xla/codegen/emitters:kernel_arguments",
         "//xla/hlo/ir:hlo",
         "//xla/mlir/utils:error_util",
         "//xla/service:dump",
         "//xla/service/gpu:backend_configs_cc",
-        "//xla/service/gpu:gpu_constants",
-        "//xla/service/gpu:ir_emission_utils",
-        "//xla/service/gpu:ir_emitter_context",
-        "//xla/service/gpu:kernel_reuse_cache",
         "//xla/service/llvm_ir:llvm_util",
+        "//xla/stream_executor:device_description",
         "//xla/tools:hlo_decomposer_lib",
         "//xla/tsl/platform:env",
-        "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
@@ -186,8 +217,8 @@ cc_library(
         "gpu",
     ],
     deps = [
-        "//xla/service/gpu:kernel_reuse_cache",
-        "//xla/service/gpu:launch_dimensions",
+        ":tensor_ir_kernel",
+        "//xla/backends/gpu/core:launch_dimensions",
         "//xla/stream_executor:launch_dim",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
@@ -196,6 +227,12 @@ cc_library(
         "@llvm-project//llvm:Support",
         "@tensor_ir//:NVTensorIRArtifact",
     ],
+)
+
+cc_library(
+    name = "tensor_ir_kernel",
+    hdrs = ["tensor_ir_kernel.h"],
+    deps = ["//xla/backends/gpu/core:launch_dimensions"],
 )
 
 cc_library(
@@ -208,8 +245,8 @@ cc_library(
     deps = [
         "//xla/backends/gpu/codegen:fusion_emitter",
         "//xla/backends/gpu/runtime:thunk",
+        "//xla/backends/gpu/thunk_emitter:thunk_emitter_context",
         "//xla/hlo/ir:hlo",
-        "//xla/service/gpu:ir_emitter_context",
         "@com_google_absl//absl/status",
     ],
 )

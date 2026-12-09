@@ -23,12 +23,12 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/stream_executor/gpu/all_reduce_kernel.h"
 #include "xla/types.h"  // IWYU pragma: keep
 #include "xla/xla_data.pb.h"
@@ -43,7 +43,7 @@ namespace xla::gpu {
 // Maximum number of blocks per grid for the Triton all-reduce kernel.
 // Heuristic maximum blocks per grid after benchmarking. Power of 2 so blocks
 // are consumed cleanly in powers of 2 from major to minor dimensions.
-inline constexpr int64_t kAllReduceMaxBlocksPerGrid = 32;
+inline constexpr int64_t kAllReduceMaxBlocksPerGrid = 128;
 
 // Encapsulates the information needed to perform an all-reduce.
 struct AllReduceInfo {

@@ -19,18 +19,18 @@ limitations under the License.
 #include <cstdint>
 
 #include "absl/status/statusor.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/device_assignment.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu_topology.h"
 
 namespace xla::gpu {
 
 // Maximum input byte size per operand for the custom reduce-scatter kernel.
 inline constexpr int64_t kMaxReduceScatterSizeBytes =
-    16 * 1024 * 1024;  // 16 MB
+    32 * 1024 * 1024;  // 32 MB
 
 // Maximum number of blocks per grid for the Triton reduce-scatter kernel.
 inline constexpr int64_t kReduceScatterMaxBlocksPerGrid = 128;

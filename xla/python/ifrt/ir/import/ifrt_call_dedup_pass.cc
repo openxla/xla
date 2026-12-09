@@ -57,16 +57,13 @@ struct SpecializedCallee {
 
 // Returns the normalized `mlir::DictionaryAttr` at `index` from `attrs` (an
 // `arg_attrs` or `res_attrs` `mlir::ArrayAttr`), or a null `mlir::Attribute` if
-// `attrs` is null, `index` is out of bounds, or the dictionary is empty.
+// `attrs` is null or the dictionary at `index` is empty.
 mlir::Attribute GetNormalizedDictAttrAt(mlir::ArrayAttr attrs, size_t index) {
-  if (attrs == nullptr || index >= attrs.size()) {
+  if (attrs == nullptr) {
     return mlir::Attribute();
   }
-  auto dict = llvm::dyn_cast<mlir::DictionaryAttr>(attrs[index]);
-  if (dict == nullptr || dict.empty()) {
-    return mlir::Attribute();
-  }
-  return dict;
+  auto dict = llvm::cast<mlir::DictionaryAttr>(attrs[index]);
+  return dict.empty() ? mlir::Attribute() : mlir::Attribute(dict);
 }
 
 // Identifies duplicate non-donated, non-aliased inputs of `call_op`. Populates
@@ -123,8 +120,7 @@ bool FindDuplicateArguments(CallOp call_op, mlir::func::FuncOp callee,
 void RemoveDuplicatedResults(CallOp call_op, mlir::func::FuncOp callee) {
   auto return_op = llvm::dyn_cast<mlir::func::ReturnOp>(
       callee.getBody().front().getTerminator());
-  if (return_op == nullptr ||
-      return_op.getNumOperands() != call_op.getOutputs().size()) {
+  if (return_op == nullptr) {
     return;
   }
 
@@ -208,12 +204,12 @@ class IfrtCallDedupPass
     // the top-level `FuncOp` iterator and each callee is resolved only once.
     llvm::SmallVector<std::pair<CallOp, mlir::func::FuncOp>> calls;
     for (mlir::func::FuncOp func_op : GetIfrtFunctions(module_op)) {
-      func_op.walk([&](CallOp call_op) {
+      for (CallOp call_op : func_op.getOps<CallOp>()) {
         if (mlir::func::FuncOp callee = call_op.getCalleeOp(symbol_table);
-            callee != nullptr && callee.getBody().hasOneBlock()) {
+            callee.getBody().hasOneBlock()) {
           calls.push_back({call_op, callee});
         }
-      });
+      }
     }
 
     // Process calls in program order so deduplicated producer outputs (e.g.,

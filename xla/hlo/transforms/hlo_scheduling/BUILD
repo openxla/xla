@@ -41,6 +41,7 @@ cc_library(
         ":hlo_schedule_graph",
         ":latency_estimator",
         "//xla/hlo/ir:hlo",
+        "@com_google_absl//absl/strings:string_view",
     ],
 )
 
@@ -91,7 +92,6 @@ cc_library(
         ":latency_estimator",
         "//xla:side_effect_util",
         "//xla:status_macros",
-        "//xla:util",
         "//xla/hlo/analysis:alias_info",
         "//xla/hlo/analysis:hlo_alias_analysis",
         "//xla/hlo/analysis:hlo_reachability",
@@ -183,6 +183,7 @@ xla_cc_test(
         "//xla:util",
         "//xla:xla_data_proto_cc",
         "//xla/hlo/analysis:alias_info",
+        "//xla/hlo/analysis:hlo_alias_analysis",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/hlo/testlib:verified_hlo_module",

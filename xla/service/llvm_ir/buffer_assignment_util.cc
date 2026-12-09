@@ -29,11 +29,34 @@ limitations under the License.
 
 namespace xla {
 namespace llvm_ir {
+namespace {
+
+std::string SanitizeConstantName(absl::string_view name) {
+  std::string instr_name(name);
+  // Replace characters which would require the identifier to be quoted and
+  // would therefore crash the LLVM PTX backend.
+  std::replace_if(
+      instr_name.begin(), instr_name.end(),
+      [](char c) { return c == '.' || c == '-' || c == ';'; }, '_');
+  return instr_name;
+}
+
+std::string ConstantNameToGlobalName(absl::string_view name) {
+  // Check that names are sanitized and stored in the HLO instructions
+  // before constant buffer allocation.
+  DCHECK_EQ(name, SanitizeConstantName(name));
+  return absl::StrCat("buffer_for_", name);
+}
+
+}  // namespace
+
 const HloInstruction& InstrForConstantBufferAllocation(
-    const BufferAllocation& allocation) {
+    const BufferAssignment& assignment, const BufferAllocation& allocation) {
   CHECK(allocation.is_constant());
   HloInstruction* const_instr = nullptr;
-  for (const auto& buffer_offset_pair : allocation.assigned_buffers()) {
+  for (const auto& buffer_offset_pair :
+       // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+       assignment.assigned_buffers(allocation)) {
     const BufferValue* buffer = buffer_offset_pair.first;
     // BufferAssignment may have assigned non-constant instructions to this
     // allocation too so we can't CHECK this condition.  E.g. for
@@ -55,46 +78,13 @@ const HloInstruction& InstrForConstantBufferAllocation(
   return *const_instr;
 }
 
-const HloInstruction& InstrForConstantBufferAllocation(
-    const BufferAssignment& assignment, const BufferAllocation& allocation) {
-  // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
-  return InstrForConstantBufferAllocation(allocation);
-}
-
 std::string SanitizeConstantName(const HloInstruction& instr) {
   CHECK_EQ(instr.opcode(), HloOpcode::kConstant);
   return SanitizeConstantName(instr.name());
 }
 
-std::string SanitizeConstantName(absl::string_view name) {
-  std::string instr_name(name);
-  // Replace characters which would require the identifier to be quoted and
-  // would therefore crash the LLVM PTX backend.
-  std::replace_if(
-      instr_name.begin(), instr_name.end(),
-      [](char c) { return c == '.' || c == '-' || c == ';'; }, '_');
-  return instr_name;
-}
-
 std::string ConstantHloToGlobalName(const HloInstruction& instr) {
   return ConstantNameToGlobalName(instr.name());
-}
-
-std::string ConstantNameToGlobalName(absl::string_view name) {
-  // Check that names are sanitized and stored in the HLO instructions
-  // before constant buffer allocation.
-  DCHECK_EQ(name, SanitizeConstantName(name));
-  return absl::StrCat("buffer_for_", name);
-}
-
-const Literal& LiteralForConstantAllocation(
-    const BufferAllocation& allocation) {
-  return InstrForConstantBufferAllocation(allocation).literal();
-}
-
-const Literal& LiteralForConstantAllocation(
-    const BufferAssignment& assignment, const BufferAllocation& allocation) {
-  return InstrForConstantBufferAllocation(assignment, allocation).literal();
 }
 }  // namespace llvm_ir
 }  // namespace xla

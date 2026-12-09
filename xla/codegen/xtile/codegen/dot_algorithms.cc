@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -46,6 +47,7 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/algorithm_util.h"
 #include "xla/shape_util.h"
+#include "xla/status_macros.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
 
@@ -169,17 +171,20 @@ absl::StatusOr<Value> ScaledDot(mlir::ImplicitLocOpBuilder& b,
 
 namespace {
 
-Value EmitStableHloDotAndAdd(mlir::ImplicitLocOpBuilder& b, Value lhs,
-                             Value rhs, Value acc, PrecisionSpec precision_spec,
-                             mlir::stablehlo::DotDimensionNumbersAttr dims) {
+absl::StatusOr<Value> EmitStableHloDotAndAdd(
+    mlir::ImplicitLocOpBuilder& b, Value lhs, Value rhs, Value acc,
+    PrecisionSpec precision_spec,
+    mlir::stablehlo::DotDimensionNumbersAttr dims) {
   auto precision_config = mlir::stablehlo::PrecisionConfigAttr::get(
       b.getContext(), {precision_spec.lhs_operand_precision,
                        precision_spec.rhs_operand_precision});
+  ABSL_ASSIGN_OR_RETURN(
+      mlir::stablehlo::DotAlgorithmAttr algorithm,
+      stablehlo::ConvertDotAlgorithm(precision_spec.algorithm, &b));
   auto dot = mlir::stablehlo::DotGeneralOp::create(
       b, acc.getType(), lhs, rhs, dims,
       /*precision_config=*/precision_config,
-      /*algorithm=*/
-      stablehlo::ConvertDotAlgorithm(precision_spec.algorithm, &b));
+      /*algorithm=*/algorithm);
 
   auto add_result =
       mlir::isa<mlir::IntegerType>(dot.getResult().getType().getElementType())
@@ -309,18 +314,30 @@ absl::StatusOr<Value> EmitSingleTileDot(mlir::ImplicitLocOpBuilder& b,
                                         const HloInstruction& instr,
                                         const DotDimensionNumbers& dim_nums,
                                         DotOperands dot_operands, bool is_cpu) {
-  PrecisionConfig::Algorithm algorithm = instr.precision_config().algorithm();
+  const PrecisionConfig& precision_config = instr.precision_config();
+  PrecisionConfig::Algorithm algorithm = precision_config.algorithm();
+  // An empty `operand_precision` is valid HLO and means DEFAULT precision for
+  // both operands.
+  auto operand_precision = [&](int operand) -> PrecisionConfig::Precision {
+    return operand < precision_config.operand_precision_size()
+               ? precision_config.operand_precision(operand)
+               : PrecisionConfig::DEFAULT;
+  };
   PrecisionSpec precision_spec{
-      algorithm,
-      XlaPrecisionToStableHloPrecision(
-          instr.precision_config().operand_precision(0)),
-      XlaPrecisionToStableHloPrecision(
-          instr.precision_config().operand_precision(1))};
+      algorithm, XlaPrecisionToStableHloPrecision(operand_precision(0)),
+      XlaPrecisionToStableHloPrecision(operand_precision(1))};
 
   ABSL_ASSIGN_OR_RETURN(std::optional<Type> force_operands_type,
                         GetForceOperandsType(b, instr, dot_operands));
-  ABSL_ASSIGN_OR_RETURN(Type force_accumulator_type,
+  ABSL_ASSIGN_OR_RETURN(Type expected_accumulator_type,
                         GetDotAccumulatorType(b, instr, is_cpu));
+
+  if (ElementType(dot_operands.accumulator) != expected_accumulator_type) {
+    return absl::InternalError(
+        absl::StrCat("Expected dot accumulator element type to be ",
+                     expected_accumulator_type, ", but got ",
+                     ElementType(dot_operands.accumulator)));
+  }
 
   if (force_operands_type.has_value()) {
     if (ElementType(dot_operands.lhs) != *force_operands_type) {
@@ -332,24 +349,15 @@ absl::StatusOr<Value> EmitSingleTileDot(mlir::ImplicitLocOpBuilder& b,
     }
   }
 
-  if (ElementType(dot_operands.accumulator) != force_accumulator_type) {
-    dot_operands.accumulator =
-        Cast(b, dot_operands.accumulator, force_accumulator_type);
-  }
-
   mlir::stablehlo::DotDimensionNumbersAttr dot_dimension_numbers =
       xla::stablehlo::ConvertDotDimensionNumbers(dim_nums, &b);
 
-  Value result = EmitStableHloDotAndAdd(b, dot_operands.lhs, dot_operands.rhs,
-                                        dot_operands.accumulator,
-                                        precision_spec, dot_dimension_numbers);
-
-  // TODO(b/393299275): once we've moved on from the legacy emitter, we should
-  // make sure that this accumulator type is equal to the one derived here.
-  Type outer_accumulator_type = ElementType(dot_operands.accumulator);
-  if (ElementType(result) != outer_accumulator_type) {
-    result = Cast(b, result, outer_accumulator_type);
-  }
+  ABSL_ASSIGN_OR_RETURN(
+      Value result,
+      EmitStableHloDotAndAdd(b, dot_operands.lhs, dot_operands.rhs,
+                             dot_operands.accumulator, precision_spec,
+                             dot_dimension_numbers));
+  TF_RET_CHECK(ElementType(result) == expected_accumulator_type);
 
   return result;
 }

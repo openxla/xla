@@ -15,7 +15,7 @@
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//xla:xla.default.bzl", "xla_cc_test")
-load("//xla/tests:build_defs.bzl", "xla_test")
+load("//xla/tests:build_defs.bzl", "NVIDIA_GPU_DEFAULT_BACKENDS", "xla_test")
 load(
     "//xla/tsl/platform:build_config.bzl",
     "tf_proto_library",
@@ -54,9 +54,9 @@ cc_library(
     deps = [
         ":custom_kernel_proto_cc",
         "//xla/backends/gpu/codegen:gpu_kernel_spec",
+        "//xla/backends/gpu/core:launch_dimensions",
         "//xla/codegen/emitters:kernel_arguments",
         "//xla/service:buffer_assignment",
-        "//xla/service/gpu:launch_dimensions",
         "//xla/stream_executor:kernel_spec",
         "//xla/stream_executor:launch_dim",
         "@com_google_absl//absl/base:core_headers",
@@ -75,8 +75,8 @@ xla_cc_test(
         ":custom_kernel",
         ":custom_kernel_proto_cc",
         "//xla/backends/gpu/codegen:gpu_kernel_spec",
+        "//xla/backends/gpu/core:launch_dimensions",
         "//xla/codegen/emitters:kernel_arguments",
-        "//xla/service/gpu:launch_dimensions",
         "//xla/stream_executor:launch_dim",
         "//xla/tsl/util/proto:parse_text_proto",
         "//xla/tsl/util/proto:proto_matchers",
@@ -109,15 +109,16 @@ cc_library(
 xla_test(
     name = "ptx_custom_kernel_test",
     srcs = ["ptx_custom_kernel_test.cc"],
-    backends = ["gpu"],
+    backends = NVIDIA_GPU_DEFAULT_BACKENDS,
     tags = ["cuda-only"],
     deps = [
         ":custom_kernel",
         ":ptx_custom_kernel",
         "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
         "//xla/backends/gpu/codegen:gpu_kernel_spec",
+        "//xla/backends/gpu/core:launch_dimensions",
         "//xla/codegen/emitters:kernel_arguments",
-        "//xla/service/gpu:launch_dimensions",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:kernel",
         "//xla/stream_executor:kernel_args",

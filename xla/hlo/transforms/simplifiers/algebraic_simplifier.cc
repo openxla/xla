@@ -48,7 +48,6 @@ limitations under the License.
 #include "tsl/platform/protobuf.h"
 #include "xla/comparison_util.h"
 #include "xla/core/collectives/reduction_kind.h"
-#include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -1455,7 +1454,7 @@ absl::Status AlgebraicSimplifierVisitor::HandleAllReduceOrReduceScatter(
       ABSL_ASSIGN_OR_RETURN(
           (std::optional<std::pair<int64_t, int64_t>> count_and_size),
           GetReplicaGroupCountAndSize(collective));
-      if (!count_and_size.has_value()) {
+      if (!count_and_size.has_value() || count_and_size->second <= 0) {
         return absl::OkStatus();
       }
       int64_t group_size = count_and_size->second;
@@ -1463,26 +1462,42 @@ absl::Status AlgebraicSimplifierVisitor::HandleAllReduceOrReduceScatter(
       PrimitiveType element_type = collective->shape().element_type();
       const Literal& literal = uniform->scalar_literal;
 
-      Literal new_literal;
+      std::optional<Literal> new_literal;
       primitive_util::ArrayTypeSwitch(
           [&](auto type_constant) {
             using T = primitive_util::NativeTypeOf<type_constant>;
             if constexpr (primitive_util::IsIntegralType(type_constant) ||
                           primitive_util::IsFloatingPointType(type_constant)) {
               T val = literal.Get<T>({});
-              T result = val * static_cast<T>(group_size);
+              if constexpr (primitive_util::IsIntegralType(type_constant)) {
+                new_literal = LiteralUtil::CreateR0<T>(
+                    static_cast<T>(static_cast<uint64_t>(val) * group_size));
+              } else {
+                // Fold via binary tree addition in T so narrow float group
+                // sizes do not overflow or round, while preserving -0.0.
+                std::optional<T> acc;
+                for (uint64_t n = group_size; n > 0U; n >>= 1U) {
+                  acc = (n & 1U) ? (acc ? *acc + val : val) : acc;
+                  val = (n > 1U) ? val + val : val;
+                }
+                new_literal = LiteralUtil::CreateR0<T>(acc.value_or(val));
+              }
+            }
+            if constexpr (primitive_util::IsComplexType(type_constant)) {
+              T val = literal.Get<T>({});
+              T result = val * static_cast<typename T::value_type>(group_size);
               new_literal = LiteralUtil::CreateR0<T>(result);
             }
           },
           element_type);
 
-      if (!ShapeUtil::IsInitialized(new_literal.shape())) {
+      if (!new_literal.has_value()) {
         return absl::OkStatus();
       }
 
       return ReplaceWithNewInstruction(
           collective, CreateUniformCollectiveReplacement(
-                          collective, {std::move(new_literal), nullptr},
+                          collective, {std::move(*new_literal), nullptr},
                           options_, simplifier_, this));
     }
     default:
@@ -1900,11 +1915,15 @@ absl::Status AlgebraicSimplifierVisitor::HandleBitcastConvert(
     HloInstruction* bitcast) {
   auto operand = bitcast->mutable_operand(0);
 
-  // In a chain of BitcastConverts, only keep the last one.
+  // In a chain of BitcastConverts, only keep the last one if that is valid.
   if (HloOpcode::kBitcastConvert == operand->opcode()) {
-    return ReplaceWithNewInstruction(
-        bitcast, HloInstruction::CreateBitcastConvert(
-                     bitcast->shape(), operand->mutable_operand(0)));
+    absl::StatusOr<Shape> shape = ShapeInference::InferBitcastConvertShape(
+        operand->operand(0)->shape(), bitcast->shape().element_type());
+    if (shape.ok() && ShapeUtil::Compatible(*shape, bitcast->shape())) {
+      return ReplaceWithNewInstruction(
+          bitcast, HloInstruction::CreateBitcastConvert(
+                       bitcast->shape(), operand->mutable_operand(0)));
+    }
   }
 
   ABSL_ASSIGN_OR_RETURN(bool replaced,
@@ -2845,15 +2864,19 @@ AlgebraicSimplifierVisitor::RemoveDegenerateDimensionFromDot(
 
   HloInstruction* new_lhs =
       num_degenerate_lhs_dims > 0
-          ? dot->parent()->AddInstruction(HloInstruction::CreateReshape(
-                ShapeUtil::DropDegenerateDimensions(lhs_shape),
-                dot->mutable_operand(0)))
+          ? dot->parent()->AddInstruction(
+                HloInstruction::CreateReshape(
+                    ShapeUtil::DropDegenerateDimensions(lhs_shape),
+                    dot->mutable_operand(0)),
+                &dot->metadata())
           : dot->mutable_operand(0);
   HloInstruction* new_rhs =
       num_degenerate_rhs_dims > 0
-          ? dot->parent()->AddInstruction(HloInstruction::CreateReshape(
-                ShapeUtil::DropDegenerateDimensions(rhs_shape),
-                dot->mutable_operand(1)))
+          ? dot->parent()->AddInstruction(
+                HloInstruction::CreateReshape(
+                    ShapeUtil::DropDegenerateDimensions(rhs_shape),
+                    dot->mutable_operand(1)),
+                &dot->metadata())
           : dot->mutable_operand(1);
   ABSL_ASSIGN_OR_RETURN(auto new_dot, MakeDotHlo(new_lhs, new_rhs, new_dnums,
                                                  dot->precision_config(),
@@ -3094,7 +3117,8 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::MoveDotParamToRhs(
 absl::StatusOr<HloInstruction*>
 AlgebraicSimplifierVisitor::NormalizeDotOperandToBatchMajorAndContractingMinor(
     HloInstruction* dot_operand, absl::Span<const int64_t> batch_dimensions,
-    absl::Span<const int64_t> contracting_dimensions) {
+    absl::Span<const int64_t> contracting_dimensions,
+    const OpMetadata& metadata) {
   std::vector<int64_t> transpose_dimensions(batch_dimensions.begin(),
                                             batch_dimensions.end());
   for (int64_t i = 0; i < dot_operand->shape().dimensions().size(); ++i) {
@@ -3109,19 +3133,28 @@ AlgebraicSimplifierVisitor::NormalizeDotOperandToBatchMajorAndContractingMinor(
   if (absl::c_is_sorted(transpose_dimensions)) {
     return dot_operand;
   }
-  return MakeTransposeHlo(dot_operand, transpose_dimensions);
+  ABSL_ASSIGN_OR_RETURN(Shape transpose_shape,
+                        ShapeInference::InferTransposeShape(
+                            dot_operand->shape(), transpose_dimensions));
+  return computation_->AddInstruction(
+      HloInstruction::CreateTranspose(transpose_shape, dot_operand,
+                                      transpose_dimensions),
+      &metadata);
 }
 
 HloInstruction* AlgebraicSimplifierVisitor::AddReduce(
-    HloInstruction* hlo, absl::Span<const int64_t> dims, PrimitiveType type) {
+    HloInstruction* hlo, absl::Span<const int64_t> dims, PrimitiveType type,
+    const OpMetadata& metadata) {
   HloInstruction* zero =
       computation_->AddInstruction(simplifier_->CreateConstantWithLayoutUpdated(
           LiteralUtil::Zero(hlo->shape().element_type()).Clone()));
   HloComputation* AddReduce_computation = GetOrCreateScalarAddComputation(type);
   Shape shape = ShapeUtil::DeleteDimensions(dims, hlo->shape());
   simplifier_->UpdateLayout(&shape);
-  return computation_->AddInstruction(HloInstruction::CreateReduce(
-      shape, hlo, zero, dims, AddReduce_computation));
+  return computation_->AddInstruction(
+      HloInstruction::CreateReduce(shape, hlo, zero, dims,
+                                   AddReduce_computation),
+      &metadata);
 }
 
 absl::StatusOr<HloInstruction*> AlgebraicSimplifierVisitor::OptimizeDotOfConcat(
@@ -3884,17 +3917,19 @@ absl::Status
 AlgebraicSimplifierVisitor::RewriteAsMultiplyDotWithZeroLhsContractingDim(
     HloInstruction* dot, HloInstruction* lhs, HloInstruction* rhs,
     const DotDimensionNumbers& dnums) {
-  ABSL_ASSIGN_OR_RETURN(HloInstruction * new_lhs,
-                        NormalizeDotOperandToBatchMajorAndContractingMinor(
-                            lhs, dnums.lhs_batch_dimensions(),
-                            dnums.lhs_contracting_dimensions()));
+  ABSL_ASSIGN_OR_RETURN(
+      HloInstruction * new_lhs,
+      NormalizeDotOperandToBatchMajorAndContractingMinor(
+          lhs, dnums.lhs_batch_dimensions(), dnums.lhs_contracting_dimensions(),
+          dot->metadata()));
   if (!ShapeUtil::SameElementType(dot->shape(), new_lhs->shape())) {
     new_lhs = MakeConvertToHlo(new_lhs, dot->shape().element_type());
   }
-  ABSL_ASSIGN_OR_RETURN(HloInstruction * new_rhs,
-                        NormalizeDotOperandToBatchMajorAndContractingMinor(
-                            rhs, dnums.rhs_batch_dimensions(),
-                            dnums.rhs_contracting_dimensions()));
+  ABSL_ASSIGN_OR_RETURN(
+      HloInstruction * new_rhs,
+      NormalizeDotOperandToBatchMajorAndContractingMinor(
+          rhs, dnums.rhs_batch_dimensions(), dnums.rhs_contracting_dimensions(),
+          dot->metadata()));
   if (!ShapeUtil::SameElementType(dot->shape(), new_rhs->shape())) {
     new_rhs = MakeConvertToHlo(new_rhs, dot->shape().element_type());
   }
@@ -4282,20 +4317,24 @@ AlgebraicSimplifierVisitor::AssociativeReorderNestedDot(HloDotInstruction* dot,
 absl::Status AlgebraicSimplifierVisitor::RewriteBatchPlusContractingAsReduce(
     HloDotInstruction* dot, HloInstruction* lhs, HloInstruction* rhs,
     const DotDimensionNumbers& dnums) {
-  ABSL_ASSIGN_OR_RETURN(HloInstruction * new_lhs,
-                        NormalizeDotOperandToBatchMajorAndContractingMinor(
-                            lhs, dnums.lhs_batch_dimensions(),
-                            dnums.lhs_contracting_dimensions()));
+  ABSL_ASSIGN_OR_RETURN(
+      HloInstruction * new_lhs,
+      NormalizeDotOperandToBatchMajorAndContractingMinor(
+          lhs, dnums.lhs_batch_dimensions(), dnums.lhs_contracting_dimensions(),
+          dot->metadata()));
   if (!ShapeUtil::SameElementType(dot->shape(), new_lhs->shape())) {
-    new_lhs = MakeConvertToHlo(new_lhs, dot->shape().element_type());
+    new_lhs = MakeConvertToHlo(new_lhs, dot->shape().element_type(),
+                               &dot->metadata());
   }
 
-  ABSL_ASSIGN_OR_RETURN(HloInstruction * new_rhs,
-                        NormalizeDotOperandToBatchMajorAndContractingMinor(
-                            rhs, dnums.rhs_batch_dimensions(),
-                            dnums.rhs_contracting_dimensions()));
+  ABSL_ASSIGN_OR_RETURN(
+      HloInstruction * new_rhs,
+      NormalizeDotOperandToBatchMajorAndContractingMinor(
+          rhs, dnums.rhs_batch_dimensions(), dnums.rhs_contracting_dimensions(),
+          dot->metadata()));
   if (!ShapeUtil::SameElementType(dot->shape(), new_rhs->shape())) {
-    new_rhs = MakeConvertToHlo(new_rhs, dot->shape().element_type());
+    new_rhs = MakeConvertToHlo(new_rhs, dot->shape().element_type(),
+                               &dot->metadata());
   }
 
   int64_t lhs_outer_dims = lhs->shape().dimensions().size() -
@@ -4331,8 +4370,10 @@ absl::Status AlgebraicSimplifierVisitor::RewriteBatchPlusContractingAsReduce(
     lhs_broadcast_dims.resize(lhs->shape().dimensions().size());
     std::iota(lhs_broadcast_dims.begin() + prefix_dims,
               lhs_broadcast_dims.end(), prefix_dims + rhs_outer_dims);
-    new_lhs = dot->AddInstruction(HloInstruction::CreateBroadcast(
-        broadcast_shape, new_lhs, lhs_broadcast_dims));
+    new_lhs = computation_->AddInstruction(
+        HloInstruction::CreateBroadcast(broadcast_shape, new_lhs,
+                                        lhs_broadcast_dims),
+        &dot->metadata());
   }
   if (lhs_outer_dims > 0) {
     std::vector<int64_t> rhs_broadcast_dims(dnums.rhs_batch_dimensions_size());
@@ -4341,24 +4382,27 @@ absl::Status AlgebraicSimplifierVisitor::RewriteBatchPlusContractingAsReduce(
     std::iota(rhs_broadcast_dims.begin() + dnums.rhs_batch_dimensions_size(),
               rhs_broadcast_dims.end(),
               dnums.rhs_batch_dimensions_size() + lhs_outer_dims);
-    new_rhs = dot->AddInstruction(HloInstruction::CreateBroadcast(
-        broadcast_shape, new_rhs, rhs_broadcast_dims));
+    new_rhs = computation_->AddInstruction(
+        HloInstruction::CreateBroadcast(broadcast_shape, new_rhs,
+                                        rhs_broadcast_dims),
+        &dot->metadata());
   }
 
   ABSL_ASSIGN_OR_RETURN(
       HloInstruction * new_dot,
       MakeMultiplyForPrecisionAlgorithm(dot, new_lhs, new_rhs));
+  new_dot->set_metadata(dot->metadata());
 
   std::vector<int64_t> reduce_dims(dnums.lhs_contracting_dimensions_size());
   PrimitiveType dot_type =
       ShapeUtil::ElementIsFloating(dot->shape())
           ? (dot->shape().element_type() == F64 ? F64 : F32)
           : dot->shape().element_type();
-  new_dot = AsType(new_dot, dot_type);
+  new_dot = AsType(new_dot, dot_type, dot->metadata());
   const int64_t outer_dims = lhs_outer_dims + rhs_outer_dims;
   absl::c_iota(reduce_dims, outer_dims + dnums.lhs_batch_dimensions_size());
-  new_dot = AddReduce(new_dot, reduce_dims, dot_type);
-  new_dot = AsType(new_dot, dot->shape().element_type());
+  new_dot = AddReduce(new_dot, reduce_dims, dot_type, dot->metadata());
+  new_dot = AsType(new_dot, dot->shape().element_type(), dot->metadata());
   return ReplaceInstruction(dot, new_dot);
 }
 
@@ -4858,9 +4902,31 @@ absl::Status AlgebraicSimplifierVisitor::HandleGather(HloInstruction* gather) {
 }
 
 namespace {
-absl::StatusOr<std::unique_ptr<HloInstruction>> MinMaxToClamp(
+// Evaluates `lower < upper` for two effective-scalar constants.
+bool CompareConstantBounds(const HloInstruction* lower,
+                           const HloInstruction* upper) {
+  PrimitiveType ty = lower->shape().element_type();
+  if (ty != upper->shape().element_type() || !primitive_util::IsArrayType(ty) ||
+      primitive_util::IsComplexType(ty)) {
+    return false;
+  }
+  return primitive_util::PrimitiveTypeSwitch<bool>(
+      [&](auto primitive_type_constant) -> bool {
+        if constexpr (primitive_util::IsArrayType(primitive_type_constant) &&
+                      !primitive_util::IsComplexType(primitive_type_constant)) {
+          using NativeT = NativeTypeOf<primitive_type_constant>;
+          return Comparison(ComparisonDirection::kLt, primitive_type_constant)
+              .Compare(lower->literal().GetFirstElement<NativeT>(),
+                       upper->literal().GetFirstElement<NativeT>());
+        }
+        return false;
+      },
+      ty);
+}
+
+std::unique_ptr<HloInstruction> MinMaxToClamp(
     HloInstruction* clamp_lower_bound_bcast, HloInstruction* to_clamp,
-    HloInstruction* clamp_upper_bound_bcast, AlgebraicSimplifier* simplifier) {
+    HloInstruction* clamp_upper_bound_bcast) {
   HloInstruction* clamp_lower_bound;
   CHECK(Match(clamp_lower_bound_bcast,
               m::Broadcast(m::ConstantEffectiveScalar(&clamp_lower_bound))))
@@ -4871,81 +4937,29 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> MinMaxToClamp(
               m::Broadcast(m::ConstantEffectiveScalar(&clamp_upper_bound))))
       << clamp_upper_bound_bcast->ToString();
 
-  const Literal& lower_bound =
-      Cast<HloConstantInstruction>(clamp_lower_bound)->literal();
-  const Literal& upper_bound =
-      Cast<HloConstantInstruction>(clamp_upper_bound)->literal();
-
-  ABSL_ASSIGN_OR_RETURN(Literal lower_bound_literal_reshaped,
-                        lower_bound.Reshape({}));
-  ABSL_ASSIGN_OR_RETURN(Literal upper_bound_literal_reshaped,
-                        upper_bound.Reshape({}));
-  std::unique_ptr<HloInstruction> lower_bound_instr =
-      HloInstruction::CreateConstant(std::move(lower_bound_literal_reshaped));
-  std::unique_ptr<HloInstruction> upper_bound_instr =
-      HloInstruction::CreateConstant(std::move(upper_bound_literal_reshaped));
-
-  Shape compare_shape =
-      ShapeUtil::ChangeElementType(lower_bound_instr->shape(), PRED);
-  simplifier->UpdateLayout(&compare_shape);
-  std::unique_ptr<HloInstruction> cloned_instruction =
-      HloInstruction::CreateCompare(compare_shape, lower_bound_instr.get(),
-                                    upper_bound_instr.get(),
-                                    ComparisonDirection::kLt);
-
-  HloEvaluator evaluator;
-  ABSL_ASSIGN_OR_RETURN(auto result,
-                        evaluator.Evaluate(cloned_instruction.get()));
-  if (result.IsAll(true)) {
+  if (CompareConstantBounds(clamp_lower_bound, clamp_upper_bound)) {
     return HloInstruction::CreateTernary(to_clamp->shape(), HloOpcode::kClamp,
                                          clamp_lower_bound_bcast, to_clamp,
                                          clamp_upper_bound_bcast);
   }
-  return std::unique_ptr<HloInstruction>();
+  return nullptr;
 }
 
-// Returns whether `lhs <= rhs` holds for every element: `lhs` and `rhs` are
-// the same instruction, or both are effective scalar constants, possibly
-// broadcast, that compare less than or equal. Returns false when this cannot be
-// established, which includes a NaN on either side.
-absl::StatusOr<bool> IsKnownLessThanOrEqual(HloInstruction* lhs,
-                                            HloInstruction* rhs,
-                                            AlgebraicSimplifier* simplifier) {
-  if (lhs == rhs) {
-    return true;
-  }
-  auto match_effective_scalar_constant = [](HloInstruction* hlo,
-                                            HloInstruction** constant) {
-    return Match(hlo, m::ConstantEffectiveScalar(constant)) ||
-           Match(hlo, m::Broadcast(m::ConstantEffectiveScalar(constant)));
-  };
-  HloInstruction* lhs_constant;
-  HloInstruction* rhs_constant;
-  if (!match_effective_scalar_constant(lhs, &lhs_constant) ||
-      !match_effective_scalar_constant(rhs, &rhs_constant)) {
+// Returns true if `lower` and `upper` are effective-scalar constants (or
+// broadcasts of them) with lower < upper.
+bool ClampBoundsAreOrdered(const HloInstruction* lower,
+                           const HloInstruction* upper) {
+  const HloInstruction* lower_constant;
+  const HloInstruction* upper_constant;
+  if ((!Match(lower, m::ConstantEffectiveScalar(&lower_constant)) &&
+       !Match(lower,
+              m::Broadcast(m::ConstantEffectiveScalar(&lower_constant)))) ||
+      (!Match(upper, m::ConstantEffectiveScalar(&upper_constant)) &&
+       !Match(upper,
+              m::Broadcast(m::ConstantEffectiveScalar(&upper_constant))))) {
     return false;
   }
-
-  ABSL_ASSIGN_OR_RETURN(
-      Literal lhs_literal,
-      Cast<HloConstantInstruction>(lhs_constant)->literal().Reshape({}));
-  ABSL_ASSIGN_OR_RETURN(
-      Literal rhs_literal,
-      Cast<HloConstantInstruction>(rhs_constant)->literal().Reshape({}));
-  std::unique_ptr<HloInstruction> lhs_instr =
-      HloInstruction::CreateConstant(std::move(lhs_literal));
-  std::unique_ptr<HloInstruction> rhs_instr =
-      HloInstruction::CreateConstant(std::move(rhs_literal));
-
-  Shape compare_shape = ShapeUtil::ChangeElementType(lhs_instr->shape(), PRED);
-  simplifier->UpdateLayout(&compare_shape);
-  std::unique_ptr<HloInstruction> compare =
-      HloInstruction::CreateCompare(compare_shape, lhs_instr.get(),
-                                    rhs_instr.get(), ComparisonDirection::kLe);
-
-  HloEvaluator evaluator;
-  ABSL_ASSIGN_OR_RETURN(Literal result, evaluator.Evaluate(compare.get()));
-  return result.IsAll(true);
+  return CompareConstantBounds(lower_constant, upper_constant);
 }
 }  // namespace
 
@@ -5020,17 +5034,12 @@ absl::Status AlgebraicSimplifierVisitor::HandleMaximum(
                              m::Op(&to_clamp),
                              m::Broadcast(&clamp_upper_bound_bcast,
                                           m::ConstantEffectiveScalar()))))) {
-    ABSL_ASSIGN_OR_RETURN(auto clamp,
-                          MinMaxToClamp(clamp_lower_bound_bcast, to_clamp,
-                                        clamp_upper_bound_bcast, simplifier_));
-    if (clamp) {
+    if (std::unique_ptr<HloInstruction> clamp = MinMaxToClamp(
+            clamp_lower_bound_bcast, to_clamp, clamp_upper_bound_bcast)) {
       return ReplaceWithNewInstruction(maximum, std::move(clamp));
     }
   }
 
-  // max(a, clamp(a, x, b)) -> clamp(a, x, b)
-  // This holds only if a <= b: for a > b, clamp(a, x, b) is b, and the maximum
-  // is a.
   HloInstruction* clamp_lower_bound;
   HloInstruction* clamp_upper_bound;
   HloInstruction* max_operand;
@@ -5039,13 +5048,12 @@ absl::Status AlgebraicSimplifierVisitor::HandleMaximum(
             m::MaximumAnyOrder(
                 m::Op(&max_operand),
                 m::Clamp(&clamp, m::Op(&clamp_lower_bound), m::Op(&to_clamp),
-                         m::Op(&clamp_upper_bound)))) &&
-      max_operand == clamp_lower_bound) {
-    ABSL_ASSIGN_OR_RETURN(
-        bool bounds_are_ordered,
-        IsKnownLessThanOrEqual(clamp_lower_bound, clamp_upper_bound,
-                               simplifier_));
-    if (bounds_are_ordered && ReplaceInstructionIfCompatible(maximum, clamp)) {
+                         m::Op(&clamp_upper_bound))))) {
+    // max(a, clamp(a, x, b)) -> clamp(a, x, b), valid only for ordered bounds.
+    // Require a < b, as a <= b also holds for a = +0.0, b = -0.0.
+    if (max_operand == clamp_lower_bound &&
+        ClampBoundsAreOrdered(clamp_lower_bound, clamp_upper_bound) &&
+        ReplaceInstructionIfCompatible(maximum, clamp)) {
       return absl::OkStatus();
     }
   }
@@ -5138,10 +5146,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleMinimum(
                              m::Op(&to_clamp),
                              m::Broadcast(&clamp_lower_bound_bcast,
                                           m::ConstantEffectiveScalar()))))) {
-    ABSL_ASSIGN_OR_RETURN(auto clamp,
-                          MinMaxToClamp(clamp_lower_bound_bcast, to_clamp,
-                                        clamp_upper_bound_bcast, simplifier_));
-    if (clamp) {
+    if (std::unique_ptr<HloInstruction> clamp = MinMaxToClamp(
+            clamp_lower_bound_bcast, to_clamp, clamp_upper_bound_bcast)) {
       return ReplaceWithNewInstruction(minimum, std::move(clamp));
     }
   }
@@ -5587,7 +5593,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleLog(HloInstruction* log) {
                                            non_zero_b));
   }
 
-  if (Match(log, m::Log(m::Sqrt(m::Op(&a))))) {
+  // Skip rewriting log of sqrt or rsqrt when the operand carries
+  // result_accuracy, as folding out sqrt or rsqrt would drop that attribute.
+  if (!log->operand(0)->has_result_accuracy() &&
+      Match(log, m::Log(m::Sqrt(m::Op(&a))))) {
     auto new_log = log->AddInstruction(
         HloInstruction::CreateUnary(log->shape(), HloOpcode::kLog, a));
     return ReplaceWithNewInstruction(
@@ -5595,7 +5604,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleLog(HloInstruction* log) {
                                           new_log, MakeScalarLike(log, 0.5)));
   }
 
-  if (Match(log, m::Log(m::Rsqrt(m::Op(&a))))) {
+  if (!log->operand(0)->has_result_accuracy() &&
+      Match(log, m::Log(m::Rsqrt(m::Op(&a))))) {
     auto new_log = log->AddInstruction(
         HloInstruction::CreateUnary(log->shape(), HloOpcode::kLog, a));
     return ReplaceWithNewInstruction(
@@ -9794,6 +9804,18 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduceWindow(
 
     if (valid_pattern && reduction_dim != -1) {
       TF_RET_CHECK(ShapeUtil::IsEffectiveScalar(val_const->shape()));
+      // Use S64 iota for S64 inputs or when iota + 1 would overflow S32.
+      PrimitiveType iota_type = S32;
+      if (operand->shape().element_type() == S64) {
+        iota_type = S64;
+      } else if (reduce_window->shape().dimensions(reduction_dim) >
+                 std::numeric_limits<int32_t>::max()) {
+        if (!SupportsIntroducing64BitOps()) {
+          return absl::OkStatus();
+        }
+        iota_type = S64;
+      }
+
       absl::InlinedVector<PrimitiveType, 4> convert_types;
       for (const HloInstruction* i = operand; i != val_const;
            i = i->operand(0)) {
@@ -9813,10 +9835,6 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduceWindow(
       }
 
       // Create iota for the reduction dimension.
-      PrimitiveType iota_type = S32;
-      if (val_const->shape().element_type() == S64) {
-        iota_type = S64;
-      }
       Shape iota_shape =
           ShapeUtil::ChangeElementType(reduce_window->shape(), iota_type);
       HloInstruction* iota = reduce_window->AddInstruction(
@@ -10640,9 +10658,13 @@ absl::Status AlgebraicSimplifierVisitor::HandleTranspose(
     }
   }
 
-  // Replace transpose with a reshape if more than one degenerate method is
+  // Replace transpose with a reshape if only degenerate dimensions are
   // permuted.
-  if (OnlyPermutesDegenerateDims(transpose->shape(), transpose->dimensions())) {
+  bool can_replace_with_reshape =
+      !options_.is_layout_sensitive() ||
+      ReshapeIsBitcast(operand->shape(), transpose->shape());
+  if (can_replace_with_reshape &&
+      OnlyPermutesDegenerateDims(transpose->shape(), transpose->dimensions())) {
     return ReplaceWithNewInstruction(
         transpose, HloInstruction::CreateReshape(
                        transpose->shape(), transpose->mutable_operand(0)));

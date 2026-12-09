@@ -48,6 +48,8 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_layouts_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_memory_descriptions_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_profiler_extension.h"
+#include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
+#include "xla/pjrt/c/pjrt_c_api_raw_buffer_internal.h"
 #include "xla/pjrt/c/pjrt_c_api_shardings_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/c/pjrt_c_api_stream_extension.h"
@@ -126,6 +128,8 @@ PJRT_Error* PJRT_Client_Create(PJRT_Client_Create_Args* args) {
            PJRT_NamedValue_Type::PJRT_NamedValue_kString},
           {"collective_memory_size",
            PJRT_NamedValue_Type::PJRT_NamedValue_kInt64},
+          {"locality_domain_memory_size",
+           PJRT_NamedValue_Type::PJRT_NamedValue_kInt64},
           {"visible_devices", PJRT_NamedValue_Type::PJRT_NamedValue_kInt64List},
           {"node_id", PJRT_NamedValue_Type::PJRT_NamedValue_kInt64},
           {"num_nodes", PJRT_NamedValue_Type::PJRT_NamedValue_kInt64},
@@ -194,6 +198,16 @@ PJRT_Error* PJRT_Client_Create(PJRT_Client_Create_Args* args) {
           "memory_fraction_policy: %s", fraction.status().message())));
     }
     allocator_config.memory_fraction_policy = *fraction;
+  }
+  if (auto it = create_options.find("locality_domain_memory_size");
+      it != create_options.end()) {
+    int64_t locality_domain_memory_size = std::get<int64_t>(it->second);
+    if (locality_domain_memory_size < 0) {
+      return StatusToPjRtError(absl::InvalidArgumentError(absl::StrFormat(
+          "locality_domain_memory_size must be non-negative, got %d",
+          locality_domain_memory_size)));
+    }
+    allocator_config.locality_domain_memory_size = locality_domain_memory_size;
   }
   std::optional<std::set<int>> visible_devices =
       GetVisibleDevicesFromOptions(create_options);
@@ -679,8 +693,11 @@ const PJRT_Api* GetGpuPjrtApi() {
   static PJRT_Xla_Transform_Extension xla_transform_extension =
       pjrt::CreateXlaTransformExtension(&shardings_extension.base);
 
+  static PJRT_RawBuffer_Extension raw_buffer_extension =
+      pjrt::CreateRawBufferExtension(&xla_transform_extension.base);
+
   static PJRT_AbiVersion_Extension abi_version_extension =
-      pjrt::CreateGpuAbiVersionExtension(&xla_transform_extension.base);
+      pjrt::CreateGpuAbiVersionExtension(&raw_buffer_extension.base);
 
   static const PJRT_Api pjrt_api = pjrt::CreatePjrtApi(
       pjrt::gpu_plugin::PJRT_Client_Create,

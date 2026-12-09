@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/backends/gpu/runtime/command_buffer_thunk.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -38,6 +37,7 @@ limitations under the License.
 #include "tsl/profiler/lib/traceme.h"
 #include "tsl/profiler/lib/traceme_encode.h"
 #include "xla/backends/gpu/runtime/annotation.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_memory.h"
 #include "xla/backends/gpu/runtime/command.h"
@@ -46,8 +46,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
@@ -86,8 +85,7 @@ CommandBufferThunk::ExecutorCommandBuffer::ExecutorCommandBuffer(
 bool CommandBufferThunk::ExecutorCommandBuffer::HasDynamicAllocations(
     const CommandExecutor& commands,
     absl::Span<const BufferAllocation::Index> persistent_alloc_indices) {
-  DCHECK(absl::c_is_sorted(persistent_alloc_indices));
-  return !absl::c_includes(persistent_alloc_indices, commands.allocs_indices());
+  return !DynamicAllocIndices(commands, persistent_alloc_indices).empty();
 }
 
 bool CommandBufferThunk::ShouldRecordTelemetry(
@@ -143,33 +141,45 @@ CommandBufferThunk::CommandBufferThunk(CommandExecutor commands,
   TrackCommandBuffers(state_);
 }
 
+absl::Span<const BufferAllocation::Index>
+CommandBufferThunk::ExecutorCommandBuffer::DynamicAllocIndices(
+    const CommandExecutor& commands,
+    absl::Span<const BufferAllocation::Index> persistent_alloc_indices) {
+  DCHECK(absl::c_is_sorted(persistent_alloc_indices));
+  // Persistent allocation indices never change once they are present (see
+  // `Thunk::ExecuteParams::persistent_alloc_indices`), so the dynamic
+  // allocation indices are computed once and reused for every later call.
+  if (!dynamic_alloc_indices.has_value()) {
+    dynamic_alloc_indices.emplace();
+    absl::c_set_difference(commands.allocs_indices(), persistent_alloc_indices,
+                           std::back_inserter(*dynamic_alloc_indices));
+  }
+  return *dynamic_alloc_indices;
+}
+
 std::vector<BufferAllocation::Index>
 CommandBufferThunk::ExecutorCommandBuffer::UpdateBufferAllocations(
     const CommandExecutor& commands, const Thunk::ExecuteParams& params,
     absl::Span<const BufferAllocation::Index> persistent_alloc_indices) {
   std::vector<BufferAllocation::Index> updated_allocs;
   const BufferAllocations* allocs = params.buffer_allocations;
-  std::vector<BufferAllocation::Index> dynamic_alloc_indices;
 
-  absl::c_set_difference(commands.allocs_indices(), persistent_alloc_indices,
-                         std::back_inserter(dynamic_alloc_indices));
-
-  // We check only allocations referenced by commands in a cmd sequence, and
-  // leave every other entry default initialized (nullptr device memory).
-  for (BufferAllocation::Index index : dynamic_alloc_indices) {
+  // We check only dynamic allocations referenced by commands in a cmd
+  // sequence, and leave every other entry default initialized (nullptr device
+  // memory). Only index membership is cached: dynamic addresses are compared
+  // on every invocation.
+  for (BufferAllocation::Index index :
+       DynamicAllocIndices(commands, persistent_alloc_indices)) {
     se::DeviceAddressBase alloc = allocs->GetDeviceAddress(index);
-
-    if (recorded_allocs.size() <= index) {
+    bool first_record = recorded_allocs.size() <= index;
+    if (first_record) {
       recorded_allocs.resize(index + 1);
-      updated_allocs.push_back(index);
     }
-
-    if (!recorded_allocs[index].IsSameAs(alloc)) {
+    if (first_record || !recorded_allocs[index].IsSameAs(alloc)) {
       recorded_allocs[index] = alloc;
       updated_allocs.push_back(index);
     }
   }
-
   return updated_allocs;
 }
 
@@ -260,8 +270,8 @@ absl::Status CommandBufferThunk::Initialize(const InitializeParams& params) {
       /*recv_device_memory_function=*/nullptr, params.custom_options,
       params.ffi_execution_context,
       /*additional_compute_streams=*/{}, params.execution_scoped_state,
-      /*mock_collectives=*/false, /*execution_id=*/0,
-      /*rng_seed=*/0, params.persistent_alloc_indices);
+      /*mock_collectives=*/false, /*execution_id=*/0, /*rng_seed=*/0,
+      params.persistent_alloc_indices, params.locality_domain_streams);
 
   // If command buffer is in `kCreate` state it means that command buffer
   // sequence was never recorded into it. We initialize all command buffers
@@ -591,10 +601,8 @@ void CommandBufferThunk::EvictCommandBuffers() {
           << global_state->state.size();
 
   // Erase state for already destroyed thunks.
-  global_state->state.erase(
-      std::remove_if(global_state->state.begin(), global_state->state.end(),
-                     [](auto& weak_ptr) { return weak_ptr.expired(); }),
-      global_state->state.end());
+  std::erase_if(global_state->state,
+                [](auto& weak_ptr) { return weak_ptr.expired(); });
 
   // Evict command buffers for all tracked thunks.
   int64_t num_evicted = 0;

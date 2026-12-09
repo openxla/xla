@@ -22,6 +22,7 @@ limitations under the License.
 #include <optional>
 
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -29,6 +30,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/hlo/transforms/copy_insertion.h"
 #include "xla/hlo/utils/hlo_matchers.h"
 #include "xla/shape_util.h"
 #include "xla/xla_data.pb.h"
@@ -978,6 +980,57 @@ TEST_F(InstructionFusionTest, DoesNotFuseInsideMapBody) {
   ExpectNoFusionInBody(FindEmbeddedBody(module.get(), "mapper"), "map");
 }
 
+TEST_F(InstructionFusionTest, DoesNotFuseInsideControlFlowNestedInMapBody) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+  HloModule test_module
+  while_cond {
+    s = f32[] parameter(0)
+    abs_s = f32[] abs(s)
+    limit = f32[] constant(10)
+    ROOT cmp = pred[] compare(abs_s, limit), direction=LT
+  }
+  while_body {
+    s = f32[] parameter(0)
+    abs_s = f32[] abs(s)
+    ROOT next = f32[] add(abs_s, s)
+  }
+  true_branch {
+    v = f32[] parameter(0)
+    ROOT loop = f32[] while(v), condition=while_cond, body=while_body
+  }
+  false_branch {
+    v = f32[] parameter(0)
+    neg_v = f32[] negate(v)
+    ROOT twice = f32[] add(neg_v, neg_v)
+  }
+  mapper {
+    x = f32[] parameter(0)
+    zero = f32[] constant(0)
+    is_pos = pred[] compare(x, zero), direction=GT
+    ROOT r = f32[] conditional(is_pos, x, x),
+        true_computation=true_branch, false_computation=false_branch
+  }
+  ENTRY main {
+    input = f32[128]{0} parameter(0)
+    ROOT mapped = f32[128]{0} map(input), dimensions={0}, to_apply=mapper
+  })"));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      InstructionFusion(InstructionFusion::IsExpensive, &alias_info_,
+                        /*may_duplicate=*/true)
+          .Run(module.get()));
+  EXPECT_FALSE(changed) << module->ToString();
+  ExpectNoFusionInBody(FindEmbeddedBody(module.get(), "mapper"), "map");
+  ExpectNoFusionInBody(FindEmbeddedBody(module.get(), "true_branch"),
+                       "map true_branch");
+  ExpectNoFusionInBody(FindEmbeddedBody(module.get(), "false_branch"),
+                       "map false_branch");
+  ExpectNoFusionInBody(FindEmbeddedBody(module.get(), "while_cond"),
+                       "map while_cond");
+  ExpectNoFusionInBody(FindEmbeddedBody(module.get(), "while_body"),
+                       "map while_body");
+}
+
 TEST_F(InstructionFusionTest, DoesNotFuseInsideReduceReducer) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
   HloModule test_module
@@ -1247,6 +1300,120 @@ TEST_F(InstructionFusionTest, FuseMultiOperandProducerOnceConsumersMerge) {
   HloInstruction* root = module->entry_computation()->root_instruction();
   EXPECT_THAT(root, op::Fusion(op::Parameter(), op::Parameter()))
       << module->ToString();
+}
+
+TEST_F(InstructionFusionTest, ShouldFuseInPlaceOpPeelsBitcasts) {
+  for (absl::string_view hlo : {R"hlo(
+  HloModule dus_of_bitcast, input_output_alias={{}: (0, {}, may-alias)}
+  ENTRY main {
+    x = f32[8,4] parameter(0)
+    p = f32[2,2] slice(x), slice={[1:3], [0:2]}
+    d = f32[4,8] dynamic-update-slice(f32[4,8] bitcast(x), f32[2,2] negate(p), s32[] constant(1), s32[] constant(0))
+    ROOT r = f32[8,4] bitcast(d)
+  })hlo",
+                                R"hlo(
+  HloModule producer_of_bitcast, input_output_alias={{}: (0, {}, may-alias)}
+  ENTRY main {
+    x = f32[4,8] parameter(0)
+    i = s32[] parameter(1)
+    p = f32[8] dynamic-slice(f32[32] bitcast(x), i), dynamic_slice_sizes={8}
+    ROOT d = f32[4,8] dynamic-update-slice(x, f32[1,8] bitcast(f32[8] negate(p)), i, s32[] constant(0))
+  })hlo"}) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                         ParseAndReturnVerifiedModule(hlo));
+    HloComputation* e = m->entry_computation();
+    EXPECT_THAT(InstructionFusion::ShouldFuseInPlaceOp(
+                    e->GetInstructionWithName("p"),
+                    e->GetInstructionWithName("d"), &alias_info_, std::nullopt)
+                    .Explain(),
+                HasSubstr("aliases the consumer in place"));
+    ASSERT_OK(InstructionFusion(InstructionFusion::IsExpensive, &alias_info_,
+                                /*may_duplicate=*/false)
+                  .Run(m.get()));
+    ASSERT_OK(CopyInsertion(&alias_info_).Run(m.get()));
+    EXPECT_EQ(Count(*m, HloOpcode::kCopy), 0) << m->ToString();
+  }
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> sib,
+                       ParseAndReturnVerifiedModule(R"hlo(
+  HloModule sibling_bitcast
+  ENTRY main {
+    x = s32[3,3] parameter(0)
+    p = s32[] add(s32[] parameter(1), s32[] constant(1))
+    ROOT d = s32[3,3] dynamic-update-slice(s32[3,3] bitcast(s32[9] bitcast(x)), s32[3,3] bitcast(x), p, p)
+  })hlo"));
+  HloComputation* sib_e = sib->entry_computation();
+  EXPECT_THAT(InstructionFusion::ShouldFuseInPlaceOp(
+                  sib_e->GetInstructionWithName("p"), sib_e->root_instruction(),
+                  &alias_info_, std::nullopt)
+                  .Explain(),
+              HasSubstr("additional operand"));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> sh,
+                       ParseAndReturnVerifiedModule(R"hlo(
+  HloModule shared_bitcast, input_output_alias={{}: (0, {}, may-alias)}
+  ENTRY main {
+    bc = f32[32] bitcast(f32[4,8] parameter(0))
+    i = s32[] parameter(1)
+    ds = f32[8] dynamic-slice(bc, i), dynamic_slice_sizes={8}
+    ROOT dus = f32[32] dynamic-update-slice(bc, f32[8] negate(ds), i)
+  })hlo"));
+  ASSERT_OK(InstructionFusion(InstructionFusion::IsExpensive, &alias_info_,
+                              /*may_duplicate=*/false)
+                .Run(sh.get()));
+  EXPECT_THAT(sh->entry_computation()->root_instruction(),
+              op::Fusion(op::Bitcast(op::Parameter()), op::Parameter()));
+  ASSERT_OK(CopyInsertion(&alias_info_).Run(sh.get()));
+  EXPECT_EQ(Count(*sh, HloOpcode::kCopy), 0) << sh->ToString();
+}
+
+// Fusion passes may clone a shared bitcast into each of its consumers, so the
+// slice and the DUS read the same buffer through distinct fused bitcasts.
+TEST_F(InstructionFusionTest, ShouldFuseInPlaceOpMatchesClonedFusedBitcasts) {
+  // $0: slice side bitcast shape, $1: slice sizes, $2: slice shape, $3: DUS
+  // side bitcast shape, $4: start indices.
+  constexpr absl::string_view kHloTemplate = R"hlo(
+  HloModule cloned_bitcasts
+  fused_slice {
+    p0 = f32[4,8] parameter(0)
+    p1 = s32[] parameter(1)
+    bc = $0 bitcast(p0)
+    ds = $2 dynamic-slice(bc, $4), dynamic_slice_sizes={$1}
+    ROOT neg = $2 negate(ds)
+  }
+  fused_dus {
+    p0 = f32[4,8] parameter(0)
+    p1 = $2 parameter(1)
+    p2 = s32[] parameter(2)
+    bc = $3 bitcast(p0)
+    ROOT dus = $3 dynamic-update-slice(bc, p1, $5)
+  }
+  ENTRY main {
+    x = f32[4,8] parameter(0)
+    i = s32[] parameter(1)
+    slice = $2 fusion(x, i), kind=kLoop, calls=fused_slice
+    ROOT dus = $3 fusion(x, slice, i), kind=kLoop, calls=fused_dus
+  })hlo";
+  auto decide = [&](const HloModule& m) {
+    const HloInstruction* dus = m.entry_computation()->root_instruction();
+    return InstructionFusion::ShouldFuseInPlaceOp(dus->operand(1), dus,
+                                                  &alias_info_, std::nullopt);
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> same_view,
+      ParseAndReturnVerifiedModule(absl::Substitute(
+          kHloTemplate, "f32[32]", "8", "f32[8]", "f32[32]", "p1", "p2")));
+  FusionDecision same_view_decision = decide(*same_view);
+  EXPECT_TRUE(same_view_decision.IsAllowed()) << same_view_decision.Explain();
+
+  // Same buffer, but the slice indexes an f32[8,4] view while the DUS writes
+  // an f32[4,8] view, so equal indices address different elements.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> different_views,
+      ParseAndReturnVerifiedModule(absl::Substitute(
+          kHloTemplate, "f32[8,4]", "2,4", "f32[2,4]", "f32[4,8]",
+          "p1, s32[] constant(0)", "p2, s32[] constant(0)")));
+  EXPECT_THAT(decide(*different_views).Explain(),
+              HasSubstr("operands or shapes do not match"));
 }
 
 }  // namespace

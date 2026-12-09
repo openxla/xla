@@ -20,7 +20,12 @@ load(
     "xla_py_proto_library",
 )
 load("//xla/stream_executor:build_defs.bzl", "if_gpu_is_configured")
-load("//xla/tests:build_defs.bzl", "AMD_GPU_ANY_BACKEND", "xla_test")
+load(
+    "//xla/tests:build_defs.bzl",
+    "AMD_GPU_ANY_BACKEND",
+    "GPU_DEFAULT_BACKENDS",
+    "xla_test",
+)
 load(
     "//xla/tsl:tsl.bzl",
     "if_cuda_or_rocm",
@@ -567,10 +572,10 @@ cc_library(
         "//xla/hlo/evaluator:hlo_evaluator_interface",
         "//xla/hlo/ir:hlo",
         "//xla/pjrt:pjrt_client",
+        "//xla/pjrt/gpu:allocator_config",
         "//xla/pjrt/interpreter:interpreter_client",
         "//xla/pjrt/plugin/xla_cpu:cpu_client_options",
         "//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",
-        "//xla/pjrt/plugin/xla_gpu:xla_gpu_allocator_config",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_pjrt_client",
         "//xla/service:hlo_module_config",
@@ -786,7 +791,7 @@ xla_test(
     srcs = ["matmul_perf_table_gen_test.cc"],
     # TODO(b/372714955): Remove once default CUDA ver is >= 13.4 (CUPTI session leak fixed in 13.4).
     args = if_google(["--heap_check="]),
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     local_defines = if_cuda(["GOOGLE_CUDA"]),
     # TODO(b/372714955): Remove once default CUDA ver is >= 13.4 (CUPTI session leak fixed in 13.4).
     tags = if_google(["noasan"]),
@@ -819,7 +824,7 @@ cc_library(
         "//xla/backends/gpu/target_config",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_compiler",
-        "//xla/pjrt/plugin/xla_gpu:xla_gpu_allocator_config",
+        "//xla/pjrt/gpu:allocator_config",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_pjrt_client",
         "//xla/service:hlo_runner_interface",
@@ -852,8 +857,8 @@ cc_library(
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/cost_model:hlo_op_profile_proto_cc",
         "//xla/backends/gpu/cost_model:hlo_op_profiles",
+        "//xla/backends/gpu/hlo/transforms/collectives:collective_ops_utils",
         "//xla/backends/gpu/target_config",
-        "//xla/backends/gpu/transforms/collectives:collective_ops_utils",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/parser:hlo_parser",
         "//xla/hlo/utils:hlo_query",
@@ -873,6 +878,7 @@ cc_library(
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/time",
@@ -961,13 +967,13 @@ tsl_pybind_extension(
 xla_test(
     name = "collective_perf_table_gen_test",
     srcs = ["collective_perf_table_gen_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     local_defines = if_cuda(["GOOGLE_CUDA"]),
     deps = [
         ":collective_perf_table_gen",
         "//xla/backends/gpu/cost_model:hlo_op_profile_proto_cc",
+        "//xla/backends/gpu/hlo/transforms/collectives:collective_ops_utils",
         "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
-        "//xla/backends/gpu/transforms/collectives:collective_ops_utils",
         "@com_google_absl//absl/log",
         "@com_google_googletest//:gtest_main",
     ],
@@ -1007,7 +1013,7 @@ xla_test(
         "//xla/backends/gpu/cost_model:hlo_op_profiles",
         "//xla/backends/gpu/target_config",
         "//xla/pjrt:pjrt_client",
-        "//xla/pjrt/plugin/xla_gpu:xla_gpu_allocator_config",
+        "//xla/pjrt/gpu:allocator_config",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_pjrt_client",
         "//xla/service:hlo_runner_interface",
@@ -1114,9 +1120,13 @@ cc_library(
         "//xla/service:compiler",
         "//xla/service:executable",
         "//xla/service:xla_compile_result_proto_cc",
+        "//xla/service/cpu:cpu_aot_compilation_result",
         "//xla/service/cpu:cpu_compiler_pure",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@llvm-project//llvm:TargetParser",
     ],
 )
 
@@ -1147,14 +1157,14 @@ cc_library(
         "//xla/backends/cpu:export_hlo",
         "//xla/backends/cpu:target_machine_options",
         "//xla/backends/gpu:export_hlo",
-        "//xla/backends/gpu/autotuner:autotuner_cache",
+        "//xla/backends/gpu/core/autotuner:autotuner_cache",
         "//xla/hlo/builder:xla_computation",
         "//xla/hlo/ir:hlo",
         "//xla/pjrt:mlir_to_hlo",
         "//xla/pjrt:pjrt_common",
         "//xla/pjrt:pjrt_compiler",
         "//xla/pjrt:pjrt_executable",
-        "//xla/pjrt:stream_executor_executable",
+        "//xla/pjrt/se:stream_executor_executable",
         "//xla/service:compiled_module",
         "//xla/service:compiler",
         "//xla/service:executable",
@@ -1196,9 +1206,9 @@ cc_library(
         "@llvm-project//mlir:IR",
         "@tsl//tsl/platform:path",
     ] + if_cuda_is_configured([
-        "//xla/service/gpu:nvptx_compiler",
+        "//xla/backends/gpu:nvptx_compiler",
     ]) + if_rocm_is_configured([
-        "//xla/service/gpu:amdgpu_compiler",
+        "//xla/backends/gpu:amdgpu_compiler",
     ]),
 )
 
@@ -1213,6 +1223,7 @@ xla_test(
     ],
     deps = [
         ":xla_compile_lib",
+        ":xla_cpu_compile_lib",
         "//xla:util",
         "//xla/backends/cpu:target_machine_options",
         "//xla/hlo/ir:hlo",
@@ -1235,6 +1246,7 @@ xla_test(
         "@com_google_absl//absl/synchronization",
         "@com_google_googletest//:gtest",
         "@com_google_protobuf//:duration_cc_proto",
+        "@llvm-project//llvm:TargetParser",
         "@tsl//tsl/platform:path",
         "@tsl//tsl/platform:protobuf",
     ] + if_cuda([
@@ -1245,9 +1257,7 @@ xla_test(
 xla_test(
     name = "xla_gpu_compile_lib_test",
     srcs = ["xla_gpu_compile_lib_test.cc"],
-    backends = [
-        "gpu",
-    ],
+    backends = GPU_DEFAULT_BACKENDS,
     data = [
         ":data/add.hlo",
         "//xla/backends/gpu/target_config:all_gpu_specs",
@@ -1257,7 +1267,7 @@ xla_test(
         "//xla:autotune_results_proto_cc",
         "//xla:util",
         "//xla:xla_proto_cc",
-        "//xla/backends/gpu/autotuner:autotuner_cache",
+        "//xla/backends/gpu/core/autotuner:autotuner_cache",
         "//xla/hlo/ir:hlo",
         "//xla/service:compiler",
         "//xla/service:hlo_module_config",
@@ -1516,11 +1526,21 @@ xla_cc_binary(
 )
 
 bzl_library(
+    name = "source_hash_rules_bzl",
+    srcs = ["source_hash_rules.bzl"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "@rules_cc//cc/common",  # copybara:comment
+        # copybara:uncomment "@rules_cc//cc/common:cc_info",
+    ],
+)
+
+bzl_library(
     name = "source_hash_bzl",
     srcs = ["source_hash.bzl"],
     visibility = ["//visibility:public"],
     deps = [
+        ":source_hash_rules_bzl",
         "//xla:xla_bzl",
-        "@rules_cc//cc/common",
     ],
 )

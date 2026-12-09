@@ -86,7 +86,7 @@ namespace xla {
 
 class StreamExecutorCpuCompiler : public PjRtCompiler {
  public:
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, const XlaComputation& computation,
       const PjRtTopologyDescription& topology, PjRtClient* client) override {
     PjRtStreamExecutorRawClient* raw_client = nullptr;
@@ -105,7 +105,7 @@ class StreamExecutorCpuCompiler : public PjRtCompiler {
         client->key_value_store(), local_topology, topology);
   }
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, MaybeOwningMlirModule module,
       const PjRtTopologyDescription& topology, PjRtClient* client) override {
     PjRtStreamExecutorRawClient* raw_client = nullptr;
@@ -124,7 +124,7 @@ class StreamExecutorCpuCompiler : public PjRtCompiler {
         client->key_value_store(), local_topology, topology);
   }
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutable(
+  absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       const PjRtTopologyDescription& topology,
       riegeli::Any<riegeli::Reader*> reader,
       std::optional<CompileOptions>&& options,
@@ -454,6 +454,38 @@ TEST(PjRtStreamExecutorClientTest, ExecuteWithInputError) {
                 absl_testing::StatusIs(absl::StatusCode::kInternal,
                                        HasSubstr("test error")));
   }
+}
+
+TEST(PjRtStreamExecutorClientTest, CopiesDoNotAccumulateSourceUsageEvents) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client,
+                       GetClientWithDevices(2));
+  auto literal = LiteralUtil::CreateR1<float>({1, 2, 3, 4});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> src,
+      client->BufferFromHostLiteral(literal, client->memory_spaces()[0],
+                                    /*device_layout=*/nullptr));
+
+  auto* common_src = dynamic_cast<CommonPjRtBuffer*>(src.get());
+  ASSERT_NE(common_src, nullptr);
+
+  // Each copy adds a usage event to `src` before its stream is known.
+  constexpr int kNumCopies = 100;
+  for (int i = 0; i < kNumCopies; ++i) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> dst,
+                         src->CopyToMemorySpace(client->memory_spaces()[1]));
+    ASSERT_OK(dst->GetReadyFuture().Await());
+    // The source usage event is fulfilled after the destination's definition
+    // event, so wait for it as well.
+    auto hold =
+        common_src->GetBufferWithHold(CommonPjRtBuffer::ScopedHold::kUsage);
+    ASSERT_OK(hold.status());
+    ASSERT_OK(hold.buffer()->BlockForOperationsToComplete(src->memory_space()));
+  }
+
+  auto hold =
+      common_src->GetBufferWithHold(CommonPjRtBuffer::ScopedHold::kUsage);
+  ASSERT_OK(hold.status());
+  EXPECT_LE(hold.buffer()->usage_events().size(), 8);
 }
 
 TEST(PjRtStreamExecutorClientTest, DeserializeAndDump) {
@@ -932,11 +964,10 @@ TEST(PjRtStreamExecutorClientTest,
                                  std::make_unique<FailingHostMemoryAllocator>(),
                                  LinearizeThrottler::Options{}));
 
-  std::vector<int32_t> data(256, 1);
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<PjRtBuffer> src_buf,
-      src_client->BufferFromHostLiteral(LiteralUtil::CreateR1<int32_t>(data),
-                                        src_client->memory_spaces()[0]));
+      src_client->CreateUninitializedBuffer(ShapeUtil::MakeShape(S32, {256}),
+                                            src_client->memory_spaces()[0]));
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<PjRtBuffer> copied_buf,
       src_buf->CopyToMemorySpace(dst_client->memory_spaces()[0]));

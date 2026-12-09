@@ -171,7 +171,7 @@ TEST_F(PjrtCApiTest, ClientProcessIndex) {
           .extension_start = nullptr,
           .client = client_,
           .process_index = -1,
-      };
+  };
   PJRT_Error* error = api_->PJRT_Client_ProcessIndex(&process_index_args);
   CHECK_EQ(error, nullptr);
 
@@ -211,7 +211,7 @@ TEST_F(PjrtCApiTest, LookupDevice) {
           .client = client_,
           .id = 0,
           .device = nullptr,
-      };
+  };
 
   PJRT_Error* lookup_device_error =
       api_->PJRT_Client_LookupDevice(&lookup_device_args);
@@ -229,7 +229,7 @@ TEST_F(PjrtCApiTest, LookupAddressableDevice) {
           .client = client_,
           .local_hardware_id = 0,
           .addressable_device = nullptr,
-      };
+  };
 
   PJRT_Error* lookup_addressable_device_error =
       api_->PJRT_Client_LookupAddressableDevice(
@@ -465,7 +465,8 @@ TEST_F(PjrtCApiTest, CompileXlaComputation) {
   device_assignment(0, 0) = 0;
   xla::DeviceAssignmentProto proto;
   device_assignment.Serialize(&proto);
-  std::string device_assignment_str = proto.SerializeAsString();
+  [[maybe_unused]] std::string device_assignment_str =
+      proto.SerializeAsString();
   std::string options_str = BuildSingleDeviceCompileOptionStr();
   args.compile_options = options_str.c_str();
   args.compile_options_size = options_str.size();
@@ -535,7 +536,8 @@ TEST_F(PjrtCApiTest, CompileInvalidProgramFormat) {
   device_assignment(0, 0) = 0;
   xla::DeviceAssignmentProto proto;
   device_assignment.Serialize(&proto);
-  std::string device_assignment_str = proto.SerializeAsString();
+  [[maybe_unused]] std::string device_assignment_str =
+      proto.SerializeAsString();
   std::string options_str = BuildSingleDeviceCompileOptionStr();
   args.compile_options = options_str.c_str();
   args.compile_options_size = options_str.size();
@@ -570,9 +572,9 @@ TEST_F(PjrtCApiTest, PluginAttributes) {
     auto [_, did_not_exist_yet] = names.insert(args.attributes[i].name);
     EXPECT_TRUE(did_not_exist_yet);
   }
-  EXPECT_TRUE(names.find("xla_version") != names.end());
-  EXPECT_TRUE(names.find("stablehlo_current_version") != names.end());
-  EXPECT_TRUE(names.find("stablehlo_minimum_version") != names.end());
+  EXPECT_TRUE(names.contains("xla_version"));
+  EXPECT_TRUE(names.contains("stablehlo_current_version"));
+  EXPECT_TRUE(names.contains("stablehlo_minimum_version"));
 }
 
 // --------------------------------- Devices -----------------------------------
@@ -593,7 +595,7 @@ TEST_F(PjrtCApiTest, DeviceProcessIndex) {
           .device_description =
               ::pjrt::GetDeviceDescription(api_, GetClientDevices()[0]),
           .process_index = -1,
-      };
+  };
   PJRT_Error* error = api_->PJRT_DeviceDescription_ProcessIndex(&args);
   ASSERT_EQ(error, nullptr);
   // For single process, it should match client process index
@@ -631,7 +633,7 @@ TEST_F(PjrtCApiTest, DeviceDescriptionAndMemoryDescriptionss) {
           .struct_size = PJRT_Device_GetDescription_Args_STRUCT_SIZE,
           .extension_start = nullptr,
           .device = GetClientDevices()[0],
-      };
+  };
   PJRT_Error* error = api_->PJRT_Device_GetDescription(&get_description);
   EXPECT_EQ(error, nullptr);
 
@@ -1584,7 +1586,7 @@ TEST_F(PjrtCAbiTestBase, FieldOffsetsAndSizes) {
           {"PJRT_TopologyDescription_GetMemorySpaceKindIds",
            {offsetof(PJRT_Api, PJRT_TopologyDescription_GetMemorySpaceKindIds),
             sizeof(PJRT_Api::PJRT_TopologyDescription_GetMemorySpaceKindIds)}},
-      };
+  };
   ASSERT_EQ(api_->pjrt_api_version.major_version, PJRT_API_MAJOR);
   ASSERT_EQ(api_->pjrt_api_version.minor_version, PJRT_API_MINOR);
   const auto offsets_and_sizes =

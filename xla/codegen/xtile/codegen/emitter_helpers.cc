@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -40,6 +41,7 @@ limitations under the License.
 #include "mlir/Dialect/Arith/IR/ArithAttributes.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -111,23 +113,48 @@ bool ArePowersOfTwo(ArrayRef<int64_t> values) {
 // Emit a value as Index clamped to [lower, upper].
 Value EmitClampedIndex(mlir::ImplicitLocOpBuilder& b, Value value,
                        int64_t lower, int64_t upper) {
+  CHECK_LE(lower, upper) << "Index clamp requires lower <= upper, got ["
+                         << lower << ", " << upper << "].";
   // `lower` and `upper` may not fit in the type of `value`, e.g. an s8 offset
   // into a dimension of size 300 has `upper` = 299. The constants are built in
   // the type of `value` and would be truncated silently, so in that case
-  // extend `value` to 64 bits first. XLA signed integers are signless here and
-  // are sign-extended. Unsigned integers are not supported by the arith ops
-  // below and are rejected by the Triton support checks for runtime variables.
-  if (auto int_type = mlir::dyn_cast<mlir::IntegerType>(value.getType());
-      int_type && int_type.isSignless() && int_type.getWidth() < 64 &&
-      (!llvm::isIntN(int_type.getWidth(), lower) ||
-       !llvm::isIntN(int_type.getWidth(), upper))) {
-    value = ma::ExtSIOp::create(b, b.getI64Type(), value);
+  // extend `value` to 64 bits first. Note that we check signed `isIntN` even
+  // for unsigned offsets because `arith.index_cast` sign-extends operands
+  // narrower than `index`: if `upper` fits in `u8` (e.g. 192) but not signed
+  // `i8`, keeping `i8` would sign-extend the clamped value to a negative index.
+  Value clamped_index;
+  auto int_type = mlir::dyn_cast<mlir::IntegerType>(value.getType());
+  if (int_type && int_type.isUnsignedInteger()) {
+    CHECK_GE(upper, 0)
+        << "Unsigned index clamp requires non-negative upper bound.";
+    lower = std::max<int64_t>(0, lower);
+    value = UnsignedIntegerToSignlessInteger(b, value);
+    if (int_type.getWidth() < 64 &&
+        (!llvm::isIntN(int_type.getWidth(), lower) ||
+         !llvm::isIntN(int_type.getWidth(), upper))) {
+      value = ma::ExtUIOp::create(b, b.getI64Type(), value);
+    }
+    clamped_index = value;
+    if (lower > 0) {
+      clamped_index = ma::MaxUIOp::create(
+          b, clamped_index, CreateConst(b, clamped_index.getType(), lower));
+    }
+    clamped_index = ma::MinUIOp::create(
+        b, clamped_index, CreateConst(b, clamped_index.getType(), upper));
+  } else {
+    if (int_type && int_type.isSignless() && int_type.getWidth() < 64 &&
+        (!llvm::isIntN(int_type.getWidth(), lower) ||
+         !llvm::isIntN(int_type.getWidth(), upper))) {
+      value = ma::ExtSIOp::create(b, b.getI64Type(), value);
+    }
+    clamped_index =
+        ma::MaxSIOp::create(b, value, CreateConst(b, value.getType(), lower));
+    clamped_index = ma::MinSIOp::create(b, clamped_index,
+                                        CreateConst(b, value.getType(), upper));
   }
-  Value clamped_index =
-      ma::MaxSIOp::create(b, value, CreateConst(b, value.getType(), lower));
-  clamped_index = ma::MinSIOp::create(b, clamped_index,
-                                      CreateConst(b, value.getType(), upper));
-  return ma::IndexCastOp::create(b, b.getIndexType(), clamped_index);
+  auto index_cast = ma::IndexCastOp::create(b, b.getIndexType(), clamped_index);
+  index_cast->setAttr("xla.range", b.getIndexArrayAttr({lower, upper}));
+  return index_cast;
 }
 
 // Emit code corresponding to a fusion instruction somehow nested within the
@@ -666,6 +693,9 @@ bool HasUnlegalizedI1Storage(mlir::Operation* op) {
   if (auto select = mlir::dyn_cast<SelectBufferOp>(op)) {
     return IsI1MemRef(select.getType());
   }
+  if (auto cast = mlir::dyn_cast<mlir::memref::ReinterpretCastOp>(op)) {
+    return IsI1MemRef(cast.getSource().getType()) || IsI1MemRef(cast.getType());
+  }
   if (auto tiled = mlir::dyn_cast<TiledBufferInterface>(op)) {
     return tiled.getBuffer().getType().getElementType().isInteger(1) ||
            tiled.getTile().getType().getElementType().isInteger(1);
@@ -788,13 +818,9 @@ absl::StatusOr<Value> EmitElementwise(mlir::ImplicitLocOpBuilder& b,
                                             OnesLike(b, inputs[0].getType()));
     case HloOpcode::kNegate:
       return mlir::stablehlo::NegOp::create(b, inputs[0]);
+    case HloOpcode::kSign:
+      return mlir::stablehlo::SignOp::create(b, inputs[0]);
     case HloOpcode::kConvert: {
-      // TODO(b/480995909): Remove this once JAX does not rely on convert from
-      // PRED to U8 not clamping the value to the [0, 1] range.
-      if (hlo.operand(0)->shape().element_type() == PRED &&
-          hlo.shape().element_type() == U8) {
-        return absl::InvalidArgumentError("Unsupported PRED to U8 conversion.");
-      }
       ABSL_ASSIGN_OR_RETURN(
           Type dst_ty, PrimitiveTypeToMlirType(b, hlo.shape().element_type()));
       return Cast(b, inputs[0], dst_ty);
@@ -844,6 +870,14 @@ absl::StatusOr<Value> EmitElementwise(mlir::ImplicitLocOpBuilder& b,
       return mlir::stablehlo::OrOp::create(b, inputs[0], inputs[1]);
     case HloOpcode::kXor:
       return mlir::stablehlo::XorOp::create(b, inputs[0], inputs[1]);
+    case HloOpcode::kShiftLeft:
+      return mlir::stablehlo::ShiftLeftOp::create(b, inputs[0], inputs[1]);
+    case HloOpcode::kShiftRightLogical:
+      return mlir::stablehlo::ShiftRightLogicalOp::create(b, inputs[0],
+                                                          inputs[1]);
+    case HloOpcode::kShiftRightArithmetic:
+      return mlir::stablehlo::ShiftRightArithmeticOp::create(b, inputs[0],
+                                                             inputs[1]);
     case HloOpcode::kDivide:
       return mlir::stablehlo::DivOp::create(b, inputs[0], inputs[1]);
     case HloOpcode::kCompare:
@@ -1240,34 +1274,6 @@ absl::StatusOr<SmallVector<Type>> GetFnArgTypes(
     fn_arg_types.push_back(memref_type);
   }
   return fn_arg_types;
-}
-
-absl::Status CheckConcatenateOperands(
-    const HloConcatenateInstruction& hlo_concat, int64_t concat_dim_tile_size) {
-  if (concat_dim_tile_size <= 0) {
-    return absl::InternalError(absl::StrCat(
-        "Invalid tile size for concatenate dimension: ", concat_dim_tile_size));
-  }
-  int64_t concatenate_dimension = hlo_concat.concatenate_dimension();
-  int64_t num_operands = hlo_concat.operands().size();
-  for (const auto [index, operand] : llvm::enumerate(hlo_concat.operands())) {
-    int64_t operand_concat_dim_size =
-        operand->shape().dimensions(concatenate_dimension);
-    // The last operand does not have to be a multiple of the tile size, since
-    // we can pad it.
-    if (index != num_operands - 1 &&
-        operand_concat_dim_size % concat_dim_tile_size != 0) {
-      // Sanity check: concatenation dimension should be divisible by the tile
-      // size for each but last operand. This is not a fundamental limitation,
-      // but this lowering will emit incorrect code if this does not hold---so
-      // we gate against it explicitly.
-      return absl::FailedPreconditionError(absl::StrCat(
-          "Expected the tile size of the concatenation dimension of operand ",
-          operand->ToString(), "to divide the dimension size exactly, but got",
-          operand_concat_dim_size, " % ", concat_dim_tile_size, " != 0"));
-    }
-  }
-  return absl::OkStatus();
 }
 
 absl::StatusOr<TensorValue> EmitTiledReshape(mlir::ImplicitLocOpBuilder& b,

@@ -51,7 +51,6 @@ cc_library(
     deps = [
         ":callee_symbol_manager",
         ":passes_inc_gen",
-        "//xla/python/ifrt",
         "//xla/python/ifrt/ir",
         "//xla/python/ifrt/ir:utils",
         "//xla/tsl/platform:env",
@@ -61,6 +60,7 @@ cc_library(
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:FuncDialect",

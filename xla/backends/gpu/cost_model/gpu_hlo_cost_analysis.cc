@@ -307,7 +307,7 @@ float GpuHloCostAnalysis::CommonElementwiseUtilization(
     const HloInstruction* a, const HloInstruction* b) const {
   float ret = 0;
   for (auto r : elementwise_use_roots_.at(a)) {
-    if (elementwise_use_roots_.at(b).count(r)) {
+    if (elementwise_use_roots_.at(b).contains(r)) {
       ret += root_utilizations_.at(r);
     }
   }
@@ -657,7 +657,9 @@ absl::Status GpuHloCostAnalysis::HandleAllGatherStart(
 
 absl::Status GpuHloCostAnalysis::HandleAsyncStart(const HloInstruction* hlo) {
   auto* async_start = DynCast<HloAsyncStartInstruction>(hlo);
-  ABSL_RETURN_IF_ERROR(hlo->async_wrapped_instruction()->Accept(this));
+  ABSL_ASSIGN_OR_RETURN(
+      current_properties_,
+      ProcessSubcomputation(hlo->async_wrapped_computation()));
   if (async_start->async_wrapped_opcode() == HloOpcode::kReduceScatter) {
     return HandleReduceScatter(async_start->async_wrapped_instruction());
   }

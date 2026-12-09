@@ -23,6 +23,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "absl/base/attributes.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
@@ -55,7 +56,9 @@ class PjRtRawBufferInterface : public PJRT_RawBuffer {
   void DropRef();
 
   PjRtMemorySpace* memory_space() const;
-  PJRT_Memory* c_memory_space() const { return vtable->get_memory_space(this); }
+  ABSL_ATTRIBUTE_NO_SANITIZE_CFI PJRT_Memory* c_memory_space() const {
+    return vtable->get_memory_space(this);
+  }
   void* GetHostPointer() const;
   size_t GetOnDeviceSizeInBytes() const;
 
@@ -88,11 +91,18 @@ class PjRtRawBufferInterface : public PJRT_RawBuffer {
 
   // Location of a raw buffer inside a Linux dma-buf, for external DMA engines
   // (e.g. NICs). `offset` is measured from the start of the dma-buf, including
-  // for raw buffers created with Slice(). The backend owns `fd`.
+  // for raw buffers created with Slice(). The backend owns `fd`. `region_id` is
+  // an in-process identifier distinguishing distinct dma-buf export instances
+  // for a given `fd` from the same backend (0 if not assigned): two accesses
+  // backed by the same export share the same non-zero `region_id`, and a new
+  // export created after closing a previous `fd` receives a different non-zero
+  // `region_id`, allowing callers caching registrations by `fd` to detect fd
+  // recycling without syscalls.
   struct ExternalDmaInfo {
     int fd = -1;
     uint64_t offset = 0;
     uint64_t size = 0;
+    uint64_t region_id = 0;
   };
 
   // One access to this buffer by an external DMA engine. PJRT cannot observe
@@ -116,10 +126,14 @@ class PjRtRawBufferInterface : public PJRT_RawBuffer {
 
   // Starts one external DMA access. This is the only way to get the buffer's
   // dma-buf location. The result becomes available once the buffer is
-  // allocated and its address is final, or carries an error if the buffer
-  // cannot be reached by external DMA (Unimplemented when the backend does not
-  // expose device memory as a dma-buf). Drop the reference as soon as the
-  // engine is finished; holding it keeps the memory in place.
+  // allocated, its address is final, and the device work that used this memory
+  // before the allocation has finished (the allocator can hand out memory that
+  // an earlier computation still uses). It does not wait for the work that
+  // defines the buffer's contents, so a reader must still wait for the buffer's
+  // definition event before it starts the engine. The result carries an error
+  // if the buffer cannot be reached by external DMA (Unimplemented when the
+  // backend does not expose device memory as a dma-buf). Drop the reference as
+  // soon as the engine is finished; holding it keeps the memory in place.
   tsl::AsyncValueRef<ExternalDmaAccess> AcquireExternalDmaAccess();
 
   void CopyTo(PjRtRawBufferRef dst_raw_buffer,
@@ -247,7 +261,9 @@ class PjRtRawBuffer : public PjRtRawBufferInterface,
 
   // Starts one external DMA access; see PjRtRawBufferInterface. Backends whose
   // device memory can move must keep this buffer in place from the moment the
-  // access is available until it is destroyed.
+  // access is available until it is destroyed. Backends whose allocator can
+  // hand out memory that an earlier computation still uses must not make the
+  // access available before that computation has finished.
   virtual tsl::AsyncValueRef<ExternalDmaAccess> AcquireExternalDmaAccess();
 
   // Copies directly into dst_raw_buffer. Must set definition_event_promise,

@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/cost_model/fusion_analysis_cache.h"
 #include "xla/backends/gpu/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/cost_model/gpu_performance_model_base.h"
@@ -36,7 +37,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/transforms/instruction_fusion.h"
 #include "xla/hlo/utils/hlo_traversal.h"
-#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/tsl/concurrency/executor.h"
@@ -86,7 +86,7 @@ class GpuPerformanceModelWithIndexingAnalysis : public GpuPerformanceModelBase {
                                         /*per_second_rates=*/{},
                                         /*min_latencies_seconds=*/{},
                                         /*count_multiple_input_accesses=*/true},
-            *device_info_),
+            *hlo_op_profile_, device_info_->threads_per_warp()),
         mlir_context_(mlir_context),
         mlir_context_pool_(mlir_context_pool),
         enable_same_shape_multi_output_fusion_(
@@ -150,14 +150,14 @@ class GpuPerformanceModelWithIndexingAnalysis : public GpuPerformanceModelBase {
 
   // Returns an estimate how many FLOPs will be used to produce one element of
   // the output.
-  int64_t FlopsPerElement(const HloInstruction* instr);
+  int64_t FlopsPerElement(const HloInstruction* instr) const;
 
  private:
   const HloOpProfiles::HloOpProfile* hlo_op_profile_;
   const se::DeviceDescription* device_info_;
   HloFusionAnalysisCache* fusion_analysis_cache_;
   HloCostAnalysis::ShapeSizeFunction shape_size_;
-  GpuHloCostAnalysis cost_analysis_;
+  const GpuHloCostAnalysis cost_analysis_;
   mlir::MLIRContext* mlir_context_;
   MlirContextPool* mlir_context_pool_;
   bool enable_same_shape_multi_output_fusion_;

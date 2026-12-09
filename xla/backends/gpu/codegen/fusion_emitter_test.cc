@@ -29,8 +29,8 @@ limitations under the License.
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
 #include "llvm/TargetParser/Triple.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/launch_dim.h"
 
@@ -81,6 +81,25 @@ TEST(AnnotateKernelLaunchDimensionsTest, AnnotatesNvptxWithValidClusterDims) {
             "128,1,1");
   EXPECT_EQ(kernel->getFnAttribute("nvvm.cluster_dim").getValueAsString().str(),
             "2,2,1");
+}
+
+TEST(AnnotateKernelLaunchDimensionsTest, AnnotatesAmdgpuFlatWorkGroupSize) {
+  llvm::LLVMContext context;
+  llvm::Module module("test_module", context);
+  llvm::Function* kernel = CreateTestKernel(&module, "amdgcn-amd-amdhsa");
+  se::DeviceDescription device_info = TestGpuDeviceInfo::AMDMI300DeviceInfo();
+
+  // The flat work group size is the total number of threads per block
+  // (16 * 8 * 2), independent of the block counts.
+  LaunchDimensions dims(se::BlockDim(8, 4, 1), se::ThreadDim(16, 8, 2));
+  EXPECT_THAT(
+      AnnotateKernelLaunchDimensions(device_info, dims, kernel, &module),
+      IsOk());
+  // Our launch bounds are exact, so min and max are equal.
+  EXPECT_EQ(kernel->getFnAttribute("amdgpu-flat-work-group-size")
+                .getValueAsString()
+                .str(),
+            "256,256");
 }
 
 TEST(AnnotateKernelLaunchDimensionsTest, RejectsClusterDimsOnNonNvptxTarget) {

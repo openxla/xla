@@ -199,8 +199,9 @@ absl::Status SpmdPartitioningVisitor::HandleDot(HloInstruction* hlo) {
 
 absl::Status SpmdPartitioningVisitor::HandleDotWithoutConflicts(
     HloInstruction* hlo) {
-  PartitionedHlo& lhs = GetPartitionedHlo(hlo->operand(0));
-  PartitionedHlo& rhs = GetPartitionedHlo(hlo->operand(1));
+  // Bind by value so local padding or copying does not mutate cached operands.
+  PartitionedHlo lhs = GetPartitionedHlo(hlo->operand(0));
+  PartitionedHlo rhs = GetPartitionedHlo(hlo->operand(1));
   if (lhs.hlo() == rhs.hlo()) {
     rhs = MakeACopyAndReturnItsPartitionedHlo(rhs, builder());
   }
@@ -2631,20 +2632,6 @@ absl::StatusOr<HloInstruction*> PartitionDotGroupOnNonContractingImpl(
     partially_replicated_other.set_sharding(other_grouped->sharding);
   } else if (other_grouped && !other.sharding().IsReplicated()) {
     HloSharding target_sharding = UngroupSharding(*other_grouped);
-    GroupedSharding target_group_sharding =
-        hlo_sharding_util::GroupShardingOnDims(target_sharding,
-                                               other_grouped->group_dims);
-    const bool device_group_match = hlo_sharding_util::DeviceGroupsAreMatch(
-        target_group_sharding, *other_grouped, /*ignore_group_order=*/false);
-
-    // Do not reshard for partial replicate if device group are matched.
-    // There is a reshard to partial replicate right after this reshard. If
-    // the device ids within each partial replicate group is the same, no need
-    // to reshard here.
-    if (!other.sharding().ReplicateOnLastTileDim() || !device_group_match) {
-      other = other.Reshard(target_sharding);
-    }
-
     DimensionVector dims_to_replicate = other_grouped->group_dims;
     for (auto it = dims_to_replicate.begin(); it != dims_to_replicate.end();) {
       if (*it >= other.base_shape().dimensions().size()) {
@@ -2652,6 +2639,17 @@ absl::StatusOr<HloInstruction*> PartitionDotGroupOnNonContractingImpl(
       } else {
         ++it;
       }
+    }
+
+    // Skip resharding to target_sharding when other is already partially
+    // replicated and replicating dims_to_replicate directly yields the same
+    // partial replicate device groups.
+    if (!other.sharding().ReplicateOnLastTileDim() ||
+        hlo_sharding_util::PartiallyReplicateTiledShardingOnDims(
+            other.sharding(), dims_to_replicate) !=
+            hlo_sharding_util::PartiallyReplicateTiledShardingOnDims(
+                target_sharding, dims_to_replicate)) {
+      other = other.Reshard(target_sharding);
     }
 
     partially_replicated_other =
@@ -2796,12 +2794,9 @@ GetDotGroupPartitionContractingOutputShardings(
   if (output_slice_dims_out) {
     if (output_sharding.ReplicateOnLastTileDim()) {
       // Remove the replication group dim.
-      output_slice_dims.erase(
-          std::remove_if(output_slice_dims.begin(), output_slice_dims.end(),
-                         [&](int64_t dim) {
-                           return dim == output_base_shape.dimensions().size();
-                         }),
-          output_slice_dims.end());
+      std::erase_if(output_slice_dims, [&](int64_t dim) {
+        return dim == output_base_shape.dimensions().size();
+      });
     }
     (*output_slice_dims_out) = std::move(output_slice_dims);
   }
@@ -2941,13 +2936,10 @@ absl::StatusOr<HloInstruction*> PartitionDotGroupOnContractingImpl(
           [&](const PartitionedHloMaybeMX& l, const PartitionedHloMaybeMX& r,
               SpmdBuilder* b,
               const Window& conv_window) -> absl::StatusOr<HloInstruction*> {
-    // inner_creator will become create_sharded_dot's operator() target. Call
-    // create_sharded_dot's original CreateSharded function here by setting
-    // call_custom_create_sharded to false.
-    ABSL_ASSIGN_OR_RETURN(
-        auto inner_dot,
-        create_sharded_dot(l, r, b, conv_window,
-                           /*call_custom_create_sharded=*/false));
+    // Invoke create_sharded_dot with custom creation enabled so nested
+    // contracting groups chain any outer custom creator instead of dropping it.
+    ABSL_ASSIGN_OR_RETURN(HloInstruction * inner_dot,
+                          create_sharded_dot(l, r, b, conv_window));
     HloInstruction* result = inner_dot;
     if (!output_slice_dims.empty()) {
       // Create an AllReduce along slice dims first to allow a reduce-scatter.
@@ -3016,9 +3008,10 @@ absl::StatusOr<HloInstruction*> PartitionDotGroupOnContractingImpl(
   }
   int new_num_windowed_loops = windowed_dot_general_loops->size();
 
-  // create_sharded_dot's operator() will call inner_creator instead of
-  // its CreateSharded function.
-  create_sharded_dot.SetCustomCreateSharded(std::move(inner_creator));
+  // Pass a copy with inner_creator installed so recursive PartitionDot calls
+  // neither overwrite create_sharded_dot in place nor leak on null fallbacks.
+  CreateShardedFunctor next_create_sharded_dot = create_sharded_dot;
+  next_create_sharded_dot.SetCustomCreateSharded(std::move(inner_creator));
 
   ABSL_ASSIGN_OR_RETURN(
       auto inner_dot,
@@ -3029,7 +3022,7 @@ absl::StatusOr<HloInstruction*> PartitionDotGroupOnContractingImpl(
                        rhs, GetPerGroupBaseShape(rhs_grouped, rhs.base_shape()),
                        inner_state),
                    inner_output_base_shape, inner_output_sharding, dims_mapping,
-                   num_partitions / group_count, create_sharded_dot,
+                   num_partitions / group_count, next_create_sharded_dot,
                    conv_window, module, original_hlo, options, b,
                    windowed_dot_general_loops, visitor));
 
@@ -4315,7 +4308,12 @@ absl::StatusOr<HloInstruction*> PartitionDot(
     }
   }
 
-  if (dims_mapping.conv_spatial_dims.empty()) {
+  // Grouped convolutions cannot treat input_batch/output_batch or
+  // input_feature/output_feature as plain dot non-contracting dims.
+  if (dims_mapping.conv_spatial_dims.empty() &&
+      (original_hlo->opcode() != HloOpcode::kConvolution ||
+       (original_hlo->feature_group_count() == 1 &&
+        original_hlo->batch_group_count() == 1))) {
     return ReshardLHSRHSToMatchOutputSharding(lhs, rhs, output_sharding,
                                               dims_mapping, create_sharded_dot,
                                               conv_window, b);
@@ -4495,7 +4493,7 @@ FindInputNodesIfOnlyDependOnSmallOperands(HloInstruction* hlo) {
   while (!worklist.empty()) {
     auto inst = worklist.back();
     worklist.pop_back();
-    if (nodes_found.count(inst) > 0) {
+    if (nodes_found.contains(inst)) {
       continue;
     }
     if (inst->opcode() == HloOpcode::kBroadcast ||
@@ -4620,9 +4618,9 @@ absl::Status SinkInputNodesIntoWindowedDotGeneralLoopOnContractingDimensions(
   absl::flat_hash_map<const HloInstruction*, HloInstruction*> outside_to_inside;
   auto add_users_if_available = [&](HloInstruction* inst) {
     for (auto u : inst->users()) {
-      if (outside_to_inside.count(u) == 0 && to_sink.count(u) > 0 &&
+      if (!outside_to_inside.contains(u) && to_sink.contains(u) &&
           absl::c_all_of(u->operands(), [&](const HloInstruction* o) {
-            return outside_to_inside.count(o) > 0;
+            return outside_to_inside.contains(o);
           })) {
         worklist.push_back(u);
       }
@@ -4665,7 +4663,7 @@ absl::Status SinkInputNodesIntoWindowedDotGeneralLoopOnContractingDimensions(
         inst->CloneWithNewOperands(inst->shape(), inst_new_operands));
     add_users_if_available(inst);
   }
-  TF_RET_CHECK(outside_to_inside.count(old_operand) > 0);
+  TF_RET_CHECK(outside_to_inside.contains(old_operand));
 
   ABSL_RETURN_IF_ERROR(ReplaceAndAppendTupleElements(body->root_instruction(),
                                                      non_windowed_operand_index,
@@ -4754,7 +4752,7 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
   while (!worklist.empty()) {
     auto* inst = worklist.back();
     worklist.pop_back();
-    if (to_move.count(inst) > 0) {
+    if (to_move.contains(inst)) {
       continue;
     }
     // We only support reduces with simple reduction function, since we may
@@ -4782,7 +4780,7 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
       // nodes already in to_move and nodes with small operands.
       bool can_include = true;
       for (auto* operand : inst->operands()) {
-        if (to_move.count(operand) > 0) {
+        if (to_move.contains(operand)) {
           continue;
         }
         auto find_result = FindInputNodesIfOnlyDependOnSmallOperands(operand);
@@ -4918,10 +4916,10 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
   worklist.clear();
   auto add_users_if_available = [&](HloInstruction* inst) {
     for (auto* u : inst->users()) {
-      if (base_motion_cluster.outside_to_inside.count(u) == 0 &&
-          to_move.count(u) > 0 &&
+      if (!base_motion_cluster.outside_to_inside.contains(u) &&
+          to_move.contains(u) &&
           absl::c_all_of(u->operands(), [&](const HloInstruction* o) {
-            return base_motion_cluster.outside_to_inside.count(o) > 0;
+            return base_motion_cluster.outside_to_inside.contains(o);
           })) {
         worklist.push_back(u);
       }
@@ -5010,10 +5008,10 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
   while (!worklist.empty()) {
     auto* inst = worklist.back();
     worklist.pop_back();
-    if (absl::c_all_of(
-            motion_clusters, [inst](const MotionCluster& motion_cluster) {
-              return motion_cluster.outside_to_inside.count(inst) > 0;
-            })) {
+    if (absl::c_all_of(motion_clusters,
+                       [inst](const MotionCluster& motion_cluster) {
+                         return motion_cluster.outside_to_inside.contains(inst);
+                       })) {
       continue;
     }
     if (inst->opcode() == HloOpcode::kBroadcast) {

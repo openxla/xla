@@ -36,6 +36,19 @@ package_group(
     ],
 )
 
+cc_library(
+    name = "alias_info",
+    hdrs = ["alias_info.h"],
+    deps = [
+        ":custom_fusion_configs",
+        "//xla:shape_util",
+        "//xla/hlo/analysis:alias_info",
+        "//xla/hlo/ir:hlo",
+        "//xla/service/cpu:backend_config_proto_cc",
+        "@com_google_absl//absl/status:statusor",
+    ],
+)
+
 filegroup(
     name = "xla_cpu_runtime_hdrs",
     srcs = [
@@ -283,7 +296,6 @@ cc_library(
         "//xla/service:buffer_assignment",
         "//xla/stream_executor:device_address",
         "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",

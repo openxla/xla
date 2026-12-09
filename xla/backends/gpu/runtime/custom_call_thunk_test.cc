@@ -36,7 +36,8 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/cpu/target_machine_options.h"
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/ffi/ffi.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_buffer_requests.h"
@@ -60,8 +61,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/runtime/device_id.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/service_executable_run_options.h"
@@ -69,9 +69,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_description.h"
-#include "xla/stream_executor/gpu/gpu_test_kernels.h"
 #include "xla/stream_executor/gpu/gpu_test_kernels_fatbin.h"
-#include "xla/stream_executor/kernel.h"
 #include "xla/stream_executor/kernel_spec.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
@@ -146,6 +144,7 @@ namespace {
 using absl_testing::IsOk;
 using absl_testing::IsOkAndHolds;
 using absl_testing::StatusIs;
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::Pair;
 namespace ffi = ::xla::ffi;
@@ -881,36 +880,70 @@ TEST(CustomCallThunkTest, RecordCommandBufferUpdate) {
   EXPECT_EQ(host_second, host_src);
 }
 
-absl::StatusOr<void*> GetAddI32FunctionPtr() {
-  ABSL_ASSIGN_OR_RETURN(se::StreamExecutor * executor, GpuExecutor());
-  static const auto* kernel = [&]() {
-    auto k = executor->LoadKernel(se::gpu::GetAddI32PtxKernelSpec());
-    CHECK_OK(k.status());
-    return k->release();
-  }();
-  return kernel->platform_specific_handle().kernel;
-}
-
-absl::Status AddI32FfiHandler(ffi::RecordContext record_ctx,
-                              ffi::AnyBuffer input_0, ffi::AnyBuffer input_1,
-                              ffi::Result<ffi::AnyBuffer> result) {
-  const std::array<void*, 3> args = {
-      input_0.untyped_data(), input_1.untyped_data(), (*result).untyped_data()};
-  const auto action = record_ctx.action();
-  if (action == ffi::RecordAction::kCreate) {
-    ABSL_ASSIGN_OR_RETURN(void* func_ptr, GetAddI32FunctionPtr());
-    auto cmd_or = record_ctx.CreateLaunch(
-        "AddI32", func_ptr, /*launch_dims=*/{{1, 1, 1}, {1, 1, 1}},
-        /*shared_mem_bytes=*/0, /*uses_pdl=*/false, args);
-    if (!cmd_or.ok()) {
-      return cmd_or.status();
-    }
-  } else if (action == ffi::RecordAction::kUpdate) {
-    CHECK(record_ctx.commands().size() == 1)
-        << "Expected exactly one command for update.";
-    return record_ctx.UpdateLaunch(record_ctx.commands()[0], args);
-  }
-  return absl::OkStatus();
+absl::StatusOr<CustomCallThunk::OwnedHandlerBundle> MakeAddI32RecordBundle(
+    se::StreamExecutor* executor, bool with_empty_command) {
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<uint8_t> fatbin,
+      se::gpu::GetGpuTestKernelsFatbin(executor->GetPlatform()->Name()));
+  auto registered_kernel = std::make_shared<const XLA_FFI_Kernel*>(nullptr);
+  CustomCallThunk::OwnedHandlerBundle bundle;
+  bundle.initialize = ffi::Ffi::BindInitialize().Ctx<ffi::KernelRegistry>().To(
+      [registered_kernel, fatbin = std::move(fatbin)](
+          ffi::InitializeKernelRegistry registry) -> absl::Status {
+        ABSL_ASSIGN_OR_RETURN(
+            ffi::RegisterResult registered,
+            registry.Register("AddI32", fatbin.data(), fatbin.size(),
+                              ffi::SourceFormat::kCubin, /*uses_pdl=*/false,
+                              ffi::RequiredFeatures::None()));
+        *registered_kernel = registered.kernel;
+        return absl::OkStatus();
+      });
+  bundle.execute =
+      ffi::Ffi::BindExecute().To([]() { return absl::OkStatus(); });
+  bundle.record =
+      ffi::Ffi::BindRecord()
+          .Ctx<ffi::Extension<ffi::RecordExtension>>()
+          .Arg<ffi::AnyBuffer>()
+          .Arg<ffi::AnyBuffer>()
+          .Ret<ffi::AnyBuffer>()
+          .To([registered_kernel, with_empty_command](
+                  ffi::RecordContext record_ctx, ffi::AnyBuffer input_0,
+                  ffi::AnyBuffer input_1,
+                  ffi::Result<ffi::AnyBuffer> result) -> absl::Status {
+            const std::array<void*, 3> args = {input_0.untyped_data(),
+                                               input_1.untyped_data(),
+                                               (*result).untyped_data()};
+            if (record_ctx.action() == ffi::RecordAction::kCreate) {
+              ABSL_ASSIGN_OR_RETURN(const XLA_FFI_Command* cmd_a,
+                                    record_ctx.CreateLaunch(
+                                        *registered_kernel,
+                                        /*launch_dims=*/{{1, 1, 1}, {1, 1, 1}},
+                                        /*shared_mem_bytes=*/0, args));
+              if (with_empty_command) {
+                ABSL_ASSIGN_OR_RETURN(
+                    const XLA_FFI_Command* cmd_b,
+                    record_ctx.CreateLaunch(
+                        *registered_kernel,
+                        /*launch_dims=*/{{1, 1, 1}, {1, 1, 1}},
+                        /*shared_mem_bytes=*/0, args));
+                const XLA_FFI_Command* const deps[] = {cmd_a, cmd_b};
+                ABSL_RETURN_IF_ERROR(
+                    record_ctx.CreateEmptyCommand(absl::MakeSpan(deps))
+                        .status());
+              }
+              return absl::OkStatus();
+            }
+            if (record_ctx.action() == ffi::RecordAction::kUpdate) {
+              ABSL_RETURN_IF_ERROR(
+                  record_ctx.UpdateLaunch(record_ctx.commands()[0], args));
+              if (with_empty_command) {
+                ABSL_RETURN_IF_ERROR(
+                    record_ctx.UpdateLaunch(record_ctx.commands()[1], args));
+              }
+            }
+            return absl::OkStatus();
+          });
+  return bundle;
 }
 
 struct RecordTestAlloc {
@@ -1069,19 +1102,10 @@ struct FfiRecordTestSetup {
 
 TEST(CustomCallThunkTest, RecordCommandBufferFfiRecord) {
   ASSERT_OK_AND_ASSIGN(auto executor, GpuExecutor());
-  if (executor->GetDeviceDescription().gpu_compute_capability().IsRocm()) {
-    GTEST_SKIP() << "AddI32 PTX kernel not supported on ROCm.";
-  }
 
-  CustomCallThunk::OwnedHandlerBundle bundle;
-  bundle.execute =
-      ffi::Ffi::BindExecute().To([]() { return absl::OkStatus(); });
-  bundle.record = ffi::Ffi::BindRecord()
-                      .Ctx<ffi::Extension<ffi::RecordExtension>>()
-                      .Arg<ffi::AnyBuffer>()
-                      .Arg<ffi::AnyBuffer>()
-                      .Ret<ffi::AnyBuffer>()
-                      .To(AddI32FfiHandler);
+  ASSERT_OK_AND_ASSIGN(
+      CustomCallThunk::OwnedHandlerBundle bundle,
+      MakeAddI32RecordBundle(executor, /*with_empty_command=*/false));
 
   ASSERT_OK_AND_ASSIGN(
       auto setup, FfiRecordTestSetup::Create(executor, std::move(bundle),
@@ -1090,66 +1114,12 @@ TEST(CustomCallThunkTest, RecordCommandBufferFfiRecord) {
               IsOkAndHolds(Pair(30, 90)));
 }
 
-absl::Status AddI32WithBarrierFfiHandler(ffi::RecordExtension::Type record_ctx,
-                                         ffi::AnyBuffer input_0,
-                                         ffi::AnyBuffer input_1,
-                                         ffi::Result<ffi::AnyBuffer> result) {
-  if (record_ctx.action() == ffi::RecordAction::kCreate) {
-    ABSL_ASSIGN_OR_RETURN(void* func_ptr, GetAddI32FunctionPtr());
-    const std::vector<void*> args = {input_0.untyped_data(),
-                                     input_1.untyped_data(),
-                                     (*result).untyped_data()};
-
-    // Launch A
-    auto cmd_a_or = record_ctx.CreateLaunch(
-        "AddI32", func_ptr, /*launch_dims=*/{{1, 1, 1}, {1, 1, 1}},
-        /*shared_mem_bytes=*/0, /*uses_pdl=*/false, args);
-    if (!cmd_a_or.ok()) {
-      return cmd_a_or.status();
-    }
-
-    // Launch B
-    auto cmd_b_or = record_ctx.CreateLaunch(
-        "AddI32", func_ptr, /*launch_dims=*/{{1, 1, 1}, {1, 1, 1}},
-        /*shared_mem_bytes=*/0, /*uses_pdl=*/false, args);
-    if (!cmd_b_or.ok()) {
-      return cmd_b_or.status();
-    }
-
-    // Barrier depending on A and B
-    const XLA_FFI_Command* const deps[] = {*cmd_a_or, *cmd_b_or};
-    auto barrier_or = record_ctx.CreateEmptyCommand(absl::MakeSpan(deps));
-    if (!barrier_or.ok()) {
-      return barrier_or.status();
-    }
-
-  } else if (record_ctx.action() == ffi::RecordAction::kUpdate) {
-    const std::vector<void*> args = {input_0.untyped_data(),
-                                     input_1.untyped_data(),
-                                     (*result).untyped_data()};
-    ABSL_RETURN_IF_ERROR(
-        record_ctx.UpdateLaunch(record_ctx.commands()[0], args));
-    ABSL_RETURN_IF_ERROR(
-        record_ctx.UpdateLaunch(record_ctx.commands()[1], args));
-  }
-  return absl::OkStatus();
-}
-
 TEST(CustomCallThunkTest, RecordCommandBufferFfiRecordWithEmptyCommand) {
   ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor, GpuExecutor());
-  if (executor->GetDeviceDescription().gpu_compute_capability().IsRocm()) {
-    GTEST_SKIP() << "AddI32 PTX kernel not supported on ROCm.";
-  }
 
-  CustomCallThunk::OwnedHandlerBundle bundle;
-  bundle.execute =
-      ffi::Ffi::BindExecute().To([]() { return absl::OkStatus(); });
-  bundle.record = ffi::Ffi::BindRecord()
-                      .Ctx<ffi::Extension<ffi::RecordExtension>>()
-                      .Arg<ffi::AnyBuffer>()
-                      .Arg<ffi::AnyBuffer>()
-                      .Ret<ffi::AnyBuffer>()
-                      .To(AddI32WithBarrierFfiHandler);
+  ASSERT_OK_AND_ASSIGN(
+      CustomCallThunk::OwnedHandlerBundle bundle,
+      MakeAddI32RecordBundle(executor, /*with_empty_command=*/true));
 
   ASSERT_OK_AND_ASSIGN(auto setup, FfiRecordTestSetup::Create(
                                        executor, std::move(bundle),
@@ -1160,19 +1130,10 @@ TEST(CustomCallThunkTest, RecordCommandBufferFfiRecordWithEmptyCommand) {
 
 TEST(CustomCallThunkTest, RecordCommandBufferMultipleRecordsInSameBuffer) {
   ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor, GpuExecutor());
-  if (executor->GetDeviceDescription().gpu_compute_capability().IsRocm()) {
-    GTEST_SKIP() << "AddI32 PTX kernel not supported on ROCm.";
-  }
 
-  CustomCallThunk::OwnedHandlerBundle bundle;
-  bundle.execute =
-      ffi::Ffi::BindExecute().To([]() { return absl::OkStatus(); });
-  bundle.record = ffi::Ffi::BindRecord()
-                      .Ctx<ffi::Extension<ffi::RecordExtension>>()
-                      .Arg<ffi::AnyBuffer>()
-                      .Arg<ffi::AnyBuffer>()
-                      .Ret<ffi::AnyBuffer>()
-                      .To(AddI32FfiHandler);
+  ASSERT_OK_AND_ASSIGN(
+      CustomCallThunk::OwnedHandlerBundle bundle,
+      MakeAddI32RecordBundle(executor, /*with_empty_command=*/false));
 
   ASSERT_OK_AND_ASSIGN(auto setup, FfiRecordTestSetup::Create(
                                        executor, std::move(bundle),
@@ -1336,11 +1297,12 @@ TEST(CustomCallThunkTest, KernelRegistryInitializeExecuteAndRecord) {
   bundle.initialize = ffi::Ffi::BindInitialize().Ctx<ffi::KernelRegistry>().To(
       [&](ffi::InitializeKernelRegistry registry) -> absl::Status {
         ABSL_ASSIGN_OR_RETURN(
-            registered_kernel,
-            registry.Register("AddI32",
-                              reinterpret_cast<const char*>(fatbin.data()),
-                              fatbin.size(), ffi::SourceFormat::kCubin,
-                              /*uses_pdl=*/false));
+            ffi::RegisterResult registered,
+            registry.Register(
+                "AddI32", reinterpret_cast<const char*>(fatbin.data()),
+                fatbin.size(), ffi::SourceFormat::kCubin,
+                /*uses_pdl=*/false, ffi::RequiredFeatures::None()));
+        registered_kernel = registered.kernel;
         return absl::OkStatus();
       });
   bundle.execute =
@@ -1356,8 +1318,7 @@ TEST(CustomCallThunkTest, KernelRegistryInitializeExecuteAndRecord) {
                                              (*result).untyped_data()};
             return registry.Launch(registered_kernel,
                                    /*launch_dims=*/{{1, 1, 1}, {1, 1, 1}},
-                                   /*shared_mem_bytes=*/0, /*uses_pdl=*/false,
-                                   args);
+                                   /*shared_mem_bytes=*/0, args);
           });
   bundle.record =
       ffi::Ffi::BindRecord()
@@ -1414,11 +1375,12 @@ TEST(CustomCallThunkTest, KernelRegistryPrepareAndExecute) {
   bundle.prepare = ffi::Ffi::BindPrepare().Ctx<ffi::KernelRegistry>().To(
       [&](ffi::PrepareKernelRegistry registry) -> absl::Status {
         ABSL_ASSIGN_OR_RETURN(
-            registered_kernel,
-            registry.Register("AddI32",
-                              reinterpret_cast<const char*>(fatbin.data()),
-                              fatbin.size(), ffi::SourceFormat::kCubin,
-                              /*uses_pdl=*/false));
+            ffi::RegisterResult registered,
+            registry.Register(
+                "AddI32", reinterpret_cast<const char*>(fatbin.data()),
+                fatbin.size(), ffi::SourceFormat::kCubin,
+                /*uses_pdl=*/false, ffi::RequiredFeatures::None()));
+        registered_kernel = registered.kernel;
         return absl::OkStatus();
       });
   bundle.execute =
@@ -1434,8 +1396,7 @@ TEST(CustomCallThunkTest, KernelRegistryPrepareAndExecute) {
                                              (*result).untyped_data()};
             return registry.Launch(registered_kernel,
                                    /*launch_dims=*/{{1, 1, 1}, {1, 1, 1}},
-                                   /*shared_mem_bytes=*/0, /*uses_pdl=*/false,
-                                   args);
+                                   /*shared_mem_bytes=*/0, args);
           });
 
   ASSERT_OK_AND_ASSIGN(
@@ -1452,6 +1413,85 @@ TEST(CustomCallThunkTest, KernelRegistryPrepareAndExecute) {
   ASSERT_OK(setup->stream->Memcpy(&host_exec, setup->alloc->result_dev_ptrs[0],
                                   sizeof(int32_t)));
   EXPECT_EQ(host_exec, 15);
+}
+
+TEST(CustomCallThunkTest, RecordReceivesPreparedAndInitializedState) {
+  ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor, GpuExecutor());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> stream,
+                       executor->CreateStream());
+
+  constexpr int kPreparedValue = 101;
+  constexpr int kInitializedValue = 202;
+
+  std::vector<ffi::RecordAction> actions;
+  std::vector<std::pair<int, int>> observed_values;
+
+  CustomCallThunk::OwnedHandlerBundle bundle;
+  bundle.prepare = ffi::Ffi::BindPrepare().To(
+      []() -> absl::StatusOr<std::unique_ptr<NonSerializableTestState>> {
+        return std::make_unique<NonSerializableTestState>(
+            NonSerializableTestState{kPreparedValue});
+      });
+  bundle.initialize = ffi::Ffi::BindInitialize().To(
+      []() -> absl::StatusOr<std::unique_ptr<NonSerializableTestState>> {
+        return std::make_unique<NonSerializableTestState>(
+            NonSerializableTestState{kInitializedValue});
+      });
+  bundle.execute =
+      ffi::Ffi::BindExecute().To([]() { return absl::OkStatus(); });
+  bundle.record =
+      ffi::Ffi::BindRecord()
+          .Ctx<ffi::Extension<ffi::RecordExtension>>()
+          .Ctx<ffi::Prepared<NonSerializableTestState>>()
+          .Ctx<ffi::Initialized<NonSerializableTestState>>()
+          .To([&actions, &observed_values](
+                  ffi::RecordExtension::Type record_ctx,
+                  NonSerializableTestState* prepared,
+                  NonSerializableTestState* initialized) -> absl::Status {
+            actions.push_back(record_ctx.action());
+            observed_values.emplace_back(prepared->value, initialized->value);
+            if (record_ctx.action() == ffi::RecordAction::kCreate) {
+              return record_ctx.CreateEmptyCommand({}).status();
+            }
+            return absl::OkStatus();
+          });
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<CustomCallThunk> thunk,
+      CustomCallThunk::Create(
+          Thunk::ThunkInfo(), "ffi_record_scoped_state", std::move(bundle),
+          /*operands=*/{}, /*results=*/{}, /*attributes=*/{},
+          /*called_computation=*/nullptr,
+          executor->GetDeviceDescription().gpu_compute_capability()));
+
+  BufferAllocations buffer_allocations({}, 0, nullptr);
+  TestThunkParams thunk_params(executor, &buffer_allocations, stream.get());
+  ASSERT_OK(thunk->Prepare(thunk_params.PrepareParams()));
+  ASSERT_OK(thunk->Initialize(thunk_params.InitializeParams()));
+
+  Thunk::ExecuteParams execute_params = thunk_params.ExecuteParams();
+  CommandStateManager state;
+  Command::RecordParams record_params = {state};
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<se::CommandBuffer> cb,
+      executor->CreateCommandBuffer(se::CommandBuffer::Mode::kPrimary));
+  ASSERT_OK_AND_ASSIGN(
+      const se::CommandBuffer::Command* cmd,
+      thunk->Record(execute_params, record_params,
+                    Command::RecordCreate{/*dependencies=*/{}}, cb.get()));
+  ASSERT_NE(cmd, nullptr);
+  ASSERT_OK(cb->Finalize());
+  ASSERT_OK(cb->Update());
+  EXPECT_THAT(thunk->Record(execute_params, record_params,
+                            Command::RecordUpdate{cmd}, cb.get()),
+              IsOkAndHolds(cmd));
+  EXPECT_THAT(cb->Finalize(), IsOk());
+
+  EXPECT_THAT(actions, ElementsAre(ffi::RecordAction::kCreate,
+                                   ffi::RecordAction::kUpdate));
+  EXPECT_THAT(observed_values,
+              ElementsAre(Pair(kPreparedValue, kInitializedValue),
+                          Pair(kPreparedValue, kInitializedValue)));
 }
 
 }  // namespace

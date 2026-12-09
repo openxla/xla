@@ -52,6 +52,7 @@ limitations under the License.
 #include "tsl/platform/casts.h"
 #include "tsl/platform/mem.h"
 #include "tsl/platform/platform.h"
+#include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/debug_options_flags.h"
 #include "xla/ffi/ffi.h"
 #include "xla/future.h"
@@ -59,6 +60,7 @@ limitations under the License.
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/layout.h"
+#include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/pjrt/common_pjrt_client.h"
@@ -87,7 +89,6 @@ limitations under the License.
 #include "xla/pjrt/se/pjrt_stream_executor_client.h"
 #include "xla/runtime/chip_id.h"
 #include "xla/runtime/device_id.h"
-#include "xla/service/gpu/gpu_executable_run_options.h"
 #include "xla/service/gpu/gpu_memory_space_assignment.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/gpu_topology.pb.h"
@@ -397,6 +398,66 @@ ENTRY main {
   }
   // With the old/racy behaviour, the 2 launcher threads raced to modify this.
   EXPECT_FALSE(run_options->incarnations().has_value());
+}
+
+TEST(StreamExecutorGpuClientTest, ExecuteShardedUsesCallbacksOfItsDevice) {
+  static constexpr absl::string_view kSendProgram = R"(
+    HloModule Send
+
+    ENTRY main() -> f32[2] {
+      in_chain = token[] after-all()
+      data = f32[2] constant({2, 3})
+      send = (f32[2], u32[], token[]) send(data, in_chain),
+        channel_id=1,
+        is_host_transfer=true,
+        frontend_attributes={
+          _xla_host_transfer_handler_name="undef",
+          _xla_host_transfer_rendezvous="undef"
+        }
+      send-done = token[] send-done(send), channel_id=1, is_host_transfer=true
+      ROOT result = f32[2] add(data, data)
+    })";
+  ASSERT_OK_AND_ASSIGN(auto client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions(2)));
+  ASSERT_GE(client->addressable_devices().size(), 2);
+  CompileOptions compile_options;
+  compile_options.executable_build_options.set_num_replicas(2);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> executable,
+      CompileExecutable(kSendProgram, *client, compile_options));
+
+  // Runs replica 1 alone, so that its replica (1) is not its index (0) in the
+  // callbacks.
+  PjRtDevice* device = nullptr;
+  ASSERT_OK_AND_ASSIGN(auto logical_ids,
+                       executable->addressable_device_logical_ids());
+  for (int i = 0; i < logical_ids.size(); ++i) {
+    if (logical_ids[i].replica == 1) {
+      device = executable->addressable_devices()[i];
+    }
+  }
+  ASSERT_NE(device, nullptr);
+
+  std::vector<float> sent;
+  SendCallback send_callback = {
+      /*channel_id=*/1,
+      [&](const PjRtTransferMetadata&, PjRtChunk chunk, int64_t, bool) {
+        const float* data = reinterpret_cast<const float*>(chunk.data());
+        sent.assign(data, data + 2);
+        return absl::OkStatus();
+      }};
+  std::vector<std::vector<SendCallback>> send_callbacks = {{send_callback}};
+  std::vector<std::vector<RecvCallback>> recv_callbacks = {{}};
+  ExecuteOptions options;
+  options.send_callbacks = send_callbacks;
+  options.recv_callbacks = recv_callbacks;
+
+  ASSERT_OK_AND_ASSIGN(auto results,
+                       executable->ExecuteSharded({}, device, options));
+  ASSERT_EQ(results.size(), 1);
+  ASSERT_OK_AND_ASSIGN(auto literal, results[0]->ToLiteral().Await());
+  EXPECT_THAT(literal->data<float>(), ElementsAreArray({4.0f, 6.0f}));
+  EXPECT_THAT(sent, ElementsAreArray({2.0f, 3.0f}));
 }
 
 TEST(StreamExecutorGpuClientTest, DistributedInit) {
@@ -1568,6 +1629,86 @@ TEST_F(CrossDeviceCopyTest, PropagatesPeerDependencyError) {
   d1_event.SetError(absl::InternalError("peer error"));
   EXPECT_THAT(dst_->ToLiteral().Await(),
               StatusIs(absl::StatusCode::kInternal, HasSubstr("peer error")));
+}
+
+absl::StatusOr<CommonPjRtClient::CopySource> CreateCopySource(PjRtBuffer& buf) {
+  return absl::down_cast<CommonPjRtBufferImpl*>(&buf)->CreateCopySource();
+}
+
+TEST(StreamExecutorGpuClientMultiGpuTest,
+     TwoPhaseCopyUnpinnedHostPreservesLayout) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtClient> client,
+      GetStreamExecutorGpuClient(GetTestGpuClientOptions(/*num_devices=*/2)));
+  auto* const common_client = absl::down_cast<CommonPjRtClient*>(client.get());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * d0_mem,
+      client->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * d0_unpinned,
+      client->addressable_devices()[0]->memory_space_by_kind("unpinned_host"));
+
+  const Literal literal =
+      LiteralUtil::CreateR2<int32_t>({{1, 2, 3}, {4, 5, 6}});
+  const Layout ascending = LayoutUtil::MakeLayout({0, 1});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> unpinned_src_buf,
+      client->BufferFromHostLiteral(literal, d0_unpinned, &ascending));
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource h2d_src,
+                       CreateCopySource(*unpinned_src_buf));
+  ASSERT_OK_AND_ASSIGN((auto [dev_buf, h2d_dst]),
+                       common_client->CreateCopyDestination(
+                           literal.shape(), d0_mem, &ascending));
+  std::move(h2d_src).CopyTo(std::move(h2d_dst));
+  EXPECT_TRUE(Layout::Equal().IgnoreMemorySpace()(
+      dev_buf->on_device_shape().layout(), ascending));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> dev_out,
+                       dev_buf->ToLiteral().Await());
+  EXPECT_EQ(*dev_out, literal);
+
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource d2h_src,
+                       CreateCopySource(*dev_buf));
+  ASSERT_OK_AND_ASSIGN((auto [unpinned_dst_buf, d2h_dst]),
+                       common_client->CreateCopyDestination(
+                           literal.shape(), d0_unpinned, &ascending));
+  std::move(d2h_src).CopyTo(std::move(d2h_dst));
+  EXPECT_TRUE(Layout::Equal().IgnoreMemorySpace()(
+      unpinned_dst_buf->on_device_shape().layout(), ascending));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> unpinned_out,
+                       unpinned_dst_buf->ToLiteral().Await());
+  EXPECT_EQ(*unpinned_out, literal);
+
+  // Donating a predetermined-error buffer (`raw_buffer == nullptr` on GPU)
+  // consumes it and forwards its error asynchronously via both APIs.
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * d1_mem,
+      client->addressable_devices()[1]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> err_donated,
+      client->CreateErrorBuffer(absl::DataLossError("bad gpu dst"),
+                                literal.shape(), d1_mem));
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource err_src,
+                       CreateCopySource(*dev_buf));
+  ASSERT_OK_AND_ASSIGN((auto [err_out_buf, err_out_dst]),
+                       common_client->CreateCopyDestination(err_donated.get()));
+  EXPECT_TRUE(err_donated->IsDeleted());
+  std::move(err_src).CopyTo(std::move(err_out_dst));
+  EXPECT_THAT(err_out_buf->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kDataLoss, HasSubstr("bad gpu dst")));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> err_donated_direct,
+      client->CreateErrorBuffer(absl::DataLossError("bad gpu direct dst"),
+                                literal.shape(), d1_mem));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> err_direct_out,
+                       dev_buf->CopyToMemorySpace(err_donated_direct.get()));
+  EXPECT_TRUE(err_donated_direct->IsDeleted());
+  EXPECT_THAT(
+      err_direct_out->GetReadyFuture().Await(),
+      StatusIs(absl::StatusCode::kDataLoss, HasSubstr("bad gpu direct dst")));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> dev_still_ok,
+                       dev_buf->ToLiteral().Await());
+  EXPECT_EQ(*dev_still_ok, literal);
 }
 
 }  // namespace

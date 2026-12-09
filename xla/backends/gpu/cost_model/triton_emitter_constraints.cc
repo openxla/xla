@@ -32,6 +32,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/decision.h"
+#include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/util.h"
@@ -41,10 +42,6 @@ namespace gpu {
 
 namespace {
 
-// Triton enforces that all tensors in the program have less than 1048576
-// elements, otherwise it will fail to compile. (See `TRITON_MAX_TENSOR_NUMEL`
-// in the Triton codebase.)
-constexpr int64_t kMaxTensorNumElements = 1048576;
 // For dot operations we don't want to tile the contracting dimension to a size
 // larger than this as that leads to a large number of registers being used.
 // Also for MMA instruction we don't want tiles greater than 256.
@@ -199,7 +196,8 @@ Decision VerifyTritonConstraints(const TiledHloComputation& tiled_computation,
   for (const TiledHloInstruction* root : tiled_computation.roots()) {
     VLOG(2) << "Root: " << root->hlo()->name()
             << ", shape: " << root->hlo()->shape().ToString();
-    if (!root->hlo()->shape().IsArray()) {
+    const Shape& root_shape = GetFirstShape(root->hlo());
+    if (!root_shape.IsArray()) {
       return Decision::Forbid(absl::StrCat(
           "Root instruction ", root->hlo()->name(), " has a non-array shape."));
     }
@@ -211,7 +209,7 @@ Decision VerifyTritonConstraints(const TiledHloComputation& tiled_computation,
 
     VLOG(2) << "Root tile sizes: [" << absl::StrJoin(root_tile_sizes, ", ")
             << "]";
-    auto dim_sizes = root->hlo()->shape().dimensions();
+    auto dim_sizes = root_shape.dimensions();
     if (root_tile_sizes.size() != dim_sizes.size()) {
       return Decision::Forbid(absl::StrCat(
           "Root instruction ", root->hlo()->name(), " has ",

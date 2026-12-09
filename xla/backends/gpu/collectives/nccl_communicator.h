@@ -39,12 +39,14 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
 #include "xla/backends/gpu/collectives/gxl_communicator.h"
 #include "xla/backends/gpu/collectives/nccl_types.h"
+#include "xla/backends/gpu/runtime/ffi_kernel_registry.h"
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/core/collectives/registered_memory.h"
 #include "xla/core/collectives/symmetric_memory.h"
 #include "xla/debug_options_flags.h"
+#include "xla/ffi/api/kernel_c_api.h"
 #include "xla/ffi/api/record_c_api.h"
 #include "xla/future.h"
 #include "xla/stream_executor/command_buffer.h"
@@ -111,6 +113,19 @@ class NcclCommunicator : public GpuCommunicator {
   NcclCommunicator(NcclCommunicator&&) = delete;
   NcclCommunicator& operator=(const NcclCommunicator&) = delete;
   NcclCommunicator& operator=(NcclCommunicator&&) = delete;
+
+  // Creates a child communicator. All ranks in the parent communicator must
+  // call concurrently and outside an NCCL group. Create() must still wait
+  // for the child's readiness before use.
+  //
+  // A blocking split publishes the child handle before returning. For a
+  // nonblocking split, this method waits for the parent to publish the child
+  // handle.
+  //
+  // The parent mutex is held for the whole split. The wait for a nonblocking
+  // split has no timeout, and only Abort() can interrupt it.
+  absl::StatusOr<ncclComm_t> Split(int color, int key,
+                                   ncclConfig_t config) const;
 
   absl::Status Abort() final;
   absl::Status HealthCheck() const final;
@@ -321,6 +336,7 @@ class NcclCommunicator : public GpuCommunicator {
 
   struct CrossDeviceBarrierParams {
     se::gpu::MultiGpuBarrierWithNcclKernel::KernelType& kernel;
+    const XLA_FFI_Kernel* ffi_kernel;
     size_t num_ranks;
     RankId rank;
     SymmetricMemory* sym_mem;
@@ -387,6 +403,9 @@ class NcclCommunicator : public GpuCommunicator {
   bool is_cross_device_barrier_initiated_ ABSL_GUARDED_BY(barrier_mu_) = false;
   se::gpu::MultiGpuBarrierWithNcclKernel::KernelType
       cross_device_barrier_kernel_ ABSL_GUARDED_BY(barrier_mu_);
+  // Safe with CommandBufferThunk: cached command buffers are tied to the
+  // GpuClique and cleared before ~NcclCommunicator frees the barrier kernel.
+  ScopedFfiKernel cross_device_barrier_ffi_kernel_ ABSL_GUARDED_BY(barrier_mu_);
   tsl::TiedRef<se::MemoryAllocation> tied_cross_device_barrier_signal_value_
       ABSL_GUARDED_BY(barrier_mu_);
   tsl::TiedRef<se::MemoryAllocation> tied_cross_device_barrier_signal_

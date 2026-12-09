@@ -24,6 +24,7 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_memory.h"
@@ -35,8 +36,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/custom_options.h"
 #include "xla/ffi/execution_context.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
@@ -136,9 +136,9 @@ class TestThunkParams {
     run_options_ = run_options != nullptr ? run_options : &owned_run_options_;
     return *this;
   }
-  // Note: `Thunk::ExecutableSource::text` and `binary` hold borrowed views
-  // whose backing storage must outlive any `InitializeParams()` / `Initialize`
-  // calls using them (`dnn_compiled_graphs` is owned).
+  // Note: `Thunk::ExecutableSource::text`, `binary` and `dnn_compiled_graphs`
+  // borrow storage that must outlive any `InitializeParams()` / `Initialize`
+  // calls using them.
   TestThunkParams& WithExecutableSource(Thunk::ExecutableSource src) & {
     src_ = std::move(src);
     return *this;

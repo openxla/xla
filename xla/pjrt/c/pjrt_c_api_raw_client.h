@@ -28,6 +28,79 @@ limitations under the License.
 extern "C" {
 #endif
 
+typedef struct PJRT_OnceCallback PJRT_OnceCallback;
+
+typedef struct PJRT_OnceCallback_FunctionTable {
+  size_t struct_size;
+  size_t instance_size;
+  PJRT_Extension_Base* extension_start;
+  // Invokes and frees `callback`.
+  void (*invoke)(PJRT_OnceCallback* callback);
+  // Frees `callback` without invoking it.
+  void (*destroy)(PJRT_OnceCallback* callback);
+} PJRT_OnceCallback_FunctionTable;
+
+struct PJRT_OnceCallback {
+  const PJRT_OnceCallback_FunctionTable* vtable;
+};
+
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_OnceCallback_FunctionTable, destroy);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_OnceCallback, vtable);
+
+typedef struct PJRT_FulfillAliasRawBufferCallback
+    PJRT_FulfillAliasRawBufferCallback;
+
+typedef struct PJRT_FulfillAliasRawBufferCallback_FunctionTable {
+  size_t struct_size;
+  size_t instance_size;
+  PJRT_Extension_Base* extension_start;
+  // Binds the alias to `buffer` (ownership transferred) and frees `callback`.
+  PJRT_NO_DISCARD PJRT_Error* (*fulfill_buffer)(
+      PJRT_FulfillAliasRawBufferCallback* callback, PJRT_RawBuffer* buffer);
+  // Sets non-null `error` (ownership transferred) on the alias and frees
+  // `callback`.
+  void (*fulfill_error)(PJRT_FulfillAliasRawBufferCallback* callback,
+                        PJRT_Error* error);
+  // Frees `callback` without fulfilling it.
+  void (*destroy)(PJRT_FulfillAliasRawBufferCallback* callback);
+} PJRT_FulfillAliasRawBufferCallback_FunctionTable;
+
+struct PJRT_FulfillAliasRawBufferCallback {
+  const PJRT_FulfillAliasRawBufferCallback_FunctionTable* vtable;
+};
+
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_FulfillAliasRawBufferCallback_FunctionTable,
+                          destroy);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_FulfillAliasRawBufferCallback, vtable);
+
+typedef struct PJRT_ExecutableLoadState PJRT_ExecutableLoadState;
+
+typedef struct PJRT_ExecutableLoadState_FunctionTable {
+  size_t struct_size;
+  size_t instance_size;
+  PJRT_Extension_Base* extension_start;
+  // Increments the reference count of `load_state`.
+  void (*inc_ref)(PJRT_ExecutableLoadState* load_state);
+  // Decrements the reference count of `load_state`, destroying it when it
+  // reaches zero.
+  void (*dec_ref)(PJRT_ExecutableLoadState* load_state);
+  // Marks `load_state` as deleted and releases associated runtime state.
+  void (*delete_load_state)(PJRT_ExecutableLoadState* load_state);
+  // Returns true if `load_state` has been deleted.
+  bool (*is_deleted)(const PJRT_ExecutableLoadState* load_state);
+  // Clears any execution state cached in `load_state`.
+  PJRT_NO_DISCARD PJRT_Error* (*clear_execution_state)(
+      PJRT_ExecutableLoadState* load_state);
+} PJRT_ExecutableLoadState_FunctionTable;
+
+struct PJRT_ExecutableLoadState {
+  const PJRT_ExecutableLoadState_FunctionTable* vtable;
+};
+
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExecutableLoadState_FunctionTable,
+                          clear_execution_state);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExecutableLoadState, vtable);
+
 typedef struct PJRT_RawClient PJRT_RawClient;
 
 typedef struct PJRT_RawClient_FunctionTable {
@@ -119,13 +192,45 @@ typedef struct PJRT_RawClient_FunctionTable {
                                                 int32_t local_device_id,
                                                 PJRT_DeviceEvent event,
                                                 intptr_t stream);
+  // Populates `out_stats` (`device` field unused) with allocator statistics for
+  // `local_device_id`.
+  PJRT_NO_DISCARD PJRT_Error* (*get_allocator_stats)(
+      const PJRT_RawClient* client, int32_t local_device_id,
+      PJRT_Device_MemoryStats_Args* out_stats);
+  // Imports foreign memory as a caller-owned raw buffer. Takes ownership of
+  // `on_delete_callback` (may be nullptr): on success, invokes it when done
+  // with `device_ptr`; on error, destroys it without invoking.
+  PJRT_NO_DISCARD PJRT_Error* (*import_foreign_memory)(
+      PJRT_RawClient* client, PJRT_Memory* memory_space, void* device_ptr,
+      size_t size, PJRT_OnceCallback* on_delete_callback, bool is_mutable,
+      PJRT_RawBuffer** out_buffer);
+  // Allocates a caller-owned raw buffer in `memory_space` after optional
+  // `allocate_after` (ownership transferred; `{nullptr, nullptr}` if none).
+  PJRT_NO_DISCARD PJRT_Error* (*allocate_raw_buffer)(
+      PJRT_RawClient* client, PJRT_Memory* memory_space,
+      size_t on_device_bytes_count, bool retry_on_oom,
+      PJRT_DeviceEvent allocate_after, PJRT_RawBuffer** out_buffer);
+  // Enqueues `execute_fn` (ownership transferred) to run on `local_device_id`.
+  void (*launch_on_device)(const PJRT_RawClient* client,
+                           int32_t local_device_id,
+                           PJRT_OnceCallback* execute_fn);
+  // Creates a caller-owned raw buffer alias and one-shot fulfillment callback.
+  PJRT_NO_DISCARD PJRT_Error* (*create_raw_buffer_channel)(
+      PJRT_RawClient* client, PJRT_Memory* memory_space,
+      size_t on_device_bytes_count, PJRT_RawBuffer** out_buffer,
+      PJRT_FulfillAliasRawBufferCallback** out_fulfill_callback);
+  // Creates a caller-owned executable load state for `load_options` (may be
+  // nullptr for default options).
+  PJRT_NO_DISCARD PJRT_Error* (*make_load_state)(
+      PJRT_RawClient* client, const PJRT_LoadOptions* load_options,
+      PJRT_ExecutableLoadState** out_load_state);
 } PJRT_RawClient_FunctionTable;
 
 struct PJRT_RawClient {
   const PJRT_RawClient_FunctionTable* vtable;
 };
 
-PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawClient_FunctionTable, wait_on_stream);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawClient_FunctionTable, make_load_state);
 PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawClient, vtable);
 
 #ifdef __cplusplus
