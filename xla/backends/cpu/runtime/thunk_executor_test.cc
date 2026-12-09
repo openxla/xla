@@ -273,6 +273,8 @@ AddI32Thunk::ResourceUses AddI32Thunk::resource_uses() const {
       return ResourceUses{ResourceUse::Write(*comm_resource)};
     case Resource::kRngState:
       return ResourceUses{ResourceUse::Write(*rng_resource)};
+    case Resource::kLaunchOrder:
+      return ResourceUses{};
   }
 }
 
