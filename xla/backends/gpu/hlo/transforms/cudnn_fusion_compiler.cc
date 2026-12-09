@@ -1722,7 +1722,7 @@ absl::StatusOr<int> CuDnnFusionCompiler::GetAvailablePlanCount(
                         PrepareGraph(dnn_support, gpu_device_info, hlo));
   return std::min(
       static_cast<int32_t>(graph.Graph().get_execution_plan_count()),
-      hlo.GetModule()->config().debug_options().xla_gpu_cudnn_gemm_max_plans());
+      hlo.GetModule()->config().debug_options().xla_gpu_cudnn_max_plans());
 }
 
 absl::StatusOr<std::vector<int>> CuDnnFusionCompiler::GetAvailablePlanIds(
@@ -1734,7 +1734,7 @@ absl::StatusOr<std::vector<int>> CuDnnFusionCompiler::GetAvailablePlanIds(
   const int total_plans =
       static_cast<int>(graph.Graph().get_execution_plan_count());
   const int max_plans = std::min(
-      total_plans, std::max(0, debug_options.xla_gpu_cudnn_gemm_max_plans()));
+      total_plans, std::max(0, debug_options.xla_gpu_cudnn_max_plans()));
   std::vector<int> plan_ids;
   plan_ids.reserve(max_plans);
 

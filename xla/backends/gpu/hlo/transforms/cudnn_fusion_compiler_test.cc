@@ -583,7 +583,7 @@ TEST_F(CudnnFusionCompilerConstTest,
       hlo_module->entry_computation()->root_instruction());
 
   DebugOptions debug_options = hlo_module->config().debug_options();
-  debug_options.set_xla_gpu_cudnn_gemm_max_plans(5);
+  debug_options.set_xla_gpu_cudnn_max_plans(5);
   debug_options.set_xla_gpu_use_runtime_fusion(true);
   ASSERT_OK_AND_ASSIGN(
       std::vector<int> all_plan_ids,
@@ -641,7 +641,7 @@ TEST_F(CudnnFusionCompilerConstTest,
       hlo_module->entry_computation()->root_instruction());
 
   DebugOptions debug_options = hlo_module->config().debug_options();
-  debug_options.set_xla_gpu_cudnn_gemm_max_plans(5);
+  debug_options.set_xla_gpu_cudnn_max_plans(5);
   debug_options.set_xla_gpu_use_runtime_fusion(true);
   ASSERT_OK_AND_ASSIGN(
       std::vector<int> all_plan_ids,
@@ -682,7 +682,7 @@ TEST_F(CudnnFusionCompilerConstTest,
       hlo_module->entry_computation()->root_instruction());
 
   DebugOptions debug_options = hlo_module->config().debug_options();
-  debug_options.set_xla_gpu_cudnn_gemm_max_plans(5);
+  debug_options.set_xla_gpu_cudnn_max_plans(5);
   debug_options.set_xla_gpu_use_runtime_fusion(false);
   ASSERT_OK_AND_ASSIGN(
       std::vector<int> plan_ids,
