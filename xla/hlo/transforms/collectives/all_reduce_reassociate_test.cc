@@ -15,9 +15,6 @@ limitations under the License.
 
 #include "xla/hlo/transforms/collectives/all_reduce_reassociate.h"
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -25,6 +22,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
@@ -1297,20 +1296,22 @@ TEST_F(AllReduceSimplifierTest,
   for (int i = 0; i < kNumPromotions; ++i) {
     const int p0_number = param_number++;
     const int p1_number = param_number++;
-    HloInstruction* p0 = main_builder.AddInstruction(
-        HloInstruction::CreateParameter(p0_number, bf16_shape,
-                                         absl::StrCat("p", p0_number)));
-    HloInstruction* p1 = main_builder.AddInstruction(
-        HloInstruction::CreateParameter(p1_number, bf16_shape,
-                                         absl::StrCat("p", p1_number)));
+    HloInstruction* p0 =
+        main_builder.AddInstruction(HloInstruction::CreateParameter(
+            p0_number, bf16_shape, absl::StrCat("p", p0_number)));
+    HloInstruction* p1 =
+        main_builder.AddInstruction(HloInstruction::CreateParameter(
+            p1_number, bf16_shape, absl::StrCat("p", p1_number)));
     HloInstruction* ar0 =
         main_builder.AddInstruction(HloInstruction::CreateAllReduce(
-            bf16_shape, {p0}, add_computation, /*replica_groups=*/{},
+            bf16_shape, {p0}, add_computation,
+            /*replica_groups=*/absl::Span<const ReplicaGroup>(),
             /*constrain_layout=*/false, /*channel_id=*/std::nullopt,
             /*use_global_device_ids=*/false));
     HloInstruction* ar1 =
         main_builder.AddInstruction(HloInstruction::CreateAllReduce(
-            bf16_shape, {p1}, add_computation, /*replica_groups=*/{},
+            bf16_shape, {p1}, add_computation,
+            /*replica_groups=*/absl::Span<const ReplicaGroup>(),
             /*constrain_layout=*/false, /*channel_id=*/std::nullopt,
             /*use_global_device_ids=*/false));
     HloInstruction* c0 = main_builder.AddInstruction(
@@ -1337,9 +1338,9 @@ TEST_F(AllReduceSimplifierTest,
       HloInstruction::CreateBinary(f32_scalar, HloOpcode::kAdd, t0, t1));
   module->AddEmbeddedComputation(tail_builder.Build());
 
-  ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      AllReduceReassociate(/*reassociate_converted_ar=*/true).Run(module.get()));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       AllReduceReassociate(/*reassociate_converted_ar=*/true)
+                           .Run(module.get()));
   ASSERT_TRUE(changed);
   // If RunImpl's outer loop dereferenced a dangling iterator after
   // HloModule::computations_ reallocated mid-iteration, this would crash
