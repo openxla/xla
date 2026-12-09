@@ -630,12 +630,17 @@ GpuCompiler::GpuCompiler(se::Platform::Id platform_id,
 void GpuCompiler::ClearMlirContextPool() { mlir_context_pool_.Clear(); }
 
 namespace {
+// Creates the HloVerifier metadata for GPU.
+std::unique_ptr<CpuGpuVerifierMetadata> CreateGpuVerifierMetadata(
+    HloVerifierOpts&& opts = {}) {
+  opts.verify_no_collective_deadlocks = true;
+  return std::make_unique<CpuGpuVerifierMetadata>(std::move(opts));
+}
+
 // Adds the HloVerifier for GPU to the given pipeline.
 void AddHloVerifier(HloPassPipeline* pipeline, HloVerifierOpts&& opts = {},
                     bool debug_only = false) {
-  opts.verify_no_collective_deadlocks = true;
-  auto verifier_metadata =
-      std::make_unique<CpuGpuVerifierMetadata>(std::move(opts));
+  auto verifier_metadata = CreateGpuVerifierMetadata(std::move(opts));
   if (debug_only) {
     pipeline->AddInvariantCheckerDebug<HloVerifier>(
         std::move(verifier_metadata), "hlo verifier (debug)");
@@ -2179,11 +2184,11 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     }
     pipeline.AddPass<BroadcastCanonicalizer>();
     pipeline.AddPass<ReductionDegenerateDimRemover>();
-    pipeline.AddPass<ReductionLayoutNormalizer>();
-    // Run Softmax fusion after layout normalization. We expect a default layout
-    // in the softmax codegen pipeline. However we should run before
-    // ReductionDimensionGrouper, as that makes matching the softmax pattern
-    // harder.
+    if (!debug_options.xla_gpu_disable_layout_normalization()) {
+      pipeline.AddPass<ReductionLayoutNormalizer>();
+    }
+    // Run Softmax fusion before ReductionDimensionGrouper, as grouping
+    // reduction dimensions makes matching the softmax pattern harder.
     if (IsTritonEnabled(gpu_version)) {
       pipeline.AddPass<HloPassFix<GpuAlgebraicSimplifier>>(simplifier_options,
                                                            gpu_version);
@@ -2273,10 +2278,6 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
 
   pipeline.AddPass<HostOffloader>(alias_info);
 
-  // The GEMM fusion autotuner can insert new bf16 reductions that need to be
-  // normalized again.
-  add_float_normalization(pipeline);
-
   // Clean up new_tuple described above.
   pipeline.AddPass<TupleSimplifier>();
 
@@ -2323,9 +2324,8 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
                                    LayoutAssignment::InstructionCanChangeLayout)
                                .VerifyBroadcastDimensionsOrder()
                                .VerifyReshapeIsBitcast();
-    pipeline.AddPass<HloVerifier>(
-        std::make_unique<DefaultVerifierMetadata>(std::move(opts)),
-        "end-of-post-layout_assignment");
+    pipeline.AddPass<HloVerifier>(CreateGpuVerifierMetadata(std::move(opts)),
+                                  "end-of-post-layout_assignment");
   }
 
   ABSL_RETURN_IF_ERROR(

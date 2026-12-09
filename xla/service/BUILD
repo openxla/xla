@@ -103,6 +103,7 @@ cc_library(
     hdrs = ["collective_opt_utils.h"],
     deps = [
         ":collective_ops_utils",
+        ":decision",
         ":pattern_matcher",
         "//xla:shape_util",
         "//xla:util",
@@ -1293,6 +1294,7 @@ cc_library(
         "//xla/backends/gpu/tests:__pkg__",
         "//xla/backends/gpu/hlo/transforms:__subpackages__",
         "//xla/stream_executor/sycl:__pkg__",
+        "//xla/tools/gpu_cost_model_eval:__pkg__",
         "//third_party/pathways/configuration:__subpackages__",
     ]),
     deps = [
@@ -4529,7 +4531,7 @@ cc_library(
     srcs = ["shaped_slice.cc"],
     hdrs = ["shaped_slice.h"],
     deps = [
-        ":buffer_assignment",
+        ":buffer_allocation",
         ":shaped_slice_proto_cc",
         "//xla:shape_util",
         "//xla/tsl/platform:statusor",
@@ -4544,7 +4546,7 @@ xla_cc_test(
     name = "shaped_slice_test",
     srcs = ["shaped_slice_test.cc"],
     deps = [
-        ":buffer_assignment",
+        ":buffer_allocation",
         ":shaped_slice",
         ":shaped_slice_proto_cc",
         "//xla:shape_util",
