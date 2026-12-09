@@ -22,7 +22,9 @@ limitations under the License.
 #include <vector>
 
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
 #include "xla/service/platform_util.h"
@@ -30,6 +32,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_dnn.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/dnn.h"
+#include "xla/stream_executor/engine_options.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/stream_executor/stream_executor.h"
@@ -37,6 +40,8 @@ limitations under the License.
 
 namespace stream_executor::gpu {
 namespace {
+
+using ::absl_testing::StatusIs;
 
 // Physical (unpacked) problem shape. MHA (h_q == h_k) so that the GQA
 // full-head dK/dV buffers do not enter the picture.
@@ -54,11 +59,11 @@ absl::StatusOr<StreamExecutor*> GpuExecutor() {
   return platform->ExecutorForDevice(0);
 }
 
-// Builds the packed flash attention backward graph for the physical shape
-// [kBatch, kSeqLen, kNumHeads, kHeadDim] with `max_seg_per_batch` segments per
-// row and returns the cuDNN workspace size in bytes. Descriptors mirror the
-// ones produced by cudnn_custom_call_compiler for a BSHD-layout backward call.
-absl::StatusOr<int64_t> PackedBackwardWorkspaceSize(StreamExecutor* executor,
+// Builds the packed flash attention backward operation graph for the physical
+// shape [kBatch, kSeqLen, kNumHeads, kHeadDim] with `max_seg_per_batch`
+// segments per row. Descriptors mirror the ones produced by
+// cudnn_custom_call_compiler for a BSHD-layout backward call.
+absl::StatusOr<CudnnGraph> BuildPackedBackwardGraph(StreamExecutor* executor,
                                                     int max_seg_per_batch) {
   constexpr dnn::DataType kType = dnn::DataType::kBF16;
   const std::vector<int64_t> bshd = {kBatch, kSeqLen, kNumHeads, kHeadDim};
@@ -89,17 +94,42 @@ absl::StatusOr<int64_t> PackedBackwardWorkspaceSize(StreamExecutor* executor,
   dnn::TensorDescriptor dv =
       dnn::TensorDescriptor::For(kType, bhsd, bhsd_layout);
 
-  ABSL_ASSIGN_OR_RETURN(
-      CudnnGraph graph,
-      GetCudnnFlashAttentionBackwardOperationGraph(
-          executor->AsDnn(), executor->GetDeviceDescription(), q, k, p, v,
-          d_output, dq, dk, dv, /*bias_descriptor=*/std::nullopt,
-          /*dbias_descriptor=*/std::nullopt, /*dropout_rate=*/std::nullopt,
-          /*seed=*/std::nullopt, /*scale=*/0.1, /*use_dropout=*/false,
-          /*use_bias=*/false, dnn::FMHAMaskKind::NO_MASK,
-          /*force_deterministic=*/false, /*sliding_window_length=*/0,
-          max_seg_per_batch, /*score_mod=*/nullptr));
+  return GetCudnnFlashAttentionBackwardOperationGraph(
+      executor->GetDeviceDescription(), q, k, p, v, d_output, dq, dk, dv,
+      /*bias_descriptor=*/std::nullopt,
+      /*dbias_descriptor=*/std::nullopt, /*dropout_rate=*/std::nullopt,
+      /*seed=*/std::nullopt, /*scale=*/0.1, /*use_dropout=*/false,
+      /*use_bias=*/false, dnn::FMHAMaskKind::NO_MASK,
+      /*force_deterministic=*/false, /*sliding_window_length=*/0,
+      max_seg_per_batch, /*score_mod=*/nullptr);
+}
+
+absl::StatusOr<int64_t> PackedBackwardWorkspaceSize(StreamExecutor* executor,
+                                                    int max_seg_per_batch) {
+  ABSL_ASSIGN_OR_RETURN(CudnnGraph graph,
+                        BuildPackedBackwardGraph(executor, max_seg_per_batch));
+  ABSL_RETURN_IF_ERROR(
+      graph.Prepare(executor->AsDnn(), executor->GetDeviceDescription(),
+                    EngineOptions{/*require_determinism=*/false,
+                                  /*allow_tf32=*/true,
+                                  /*require_command_buffer=*/false}));
+  ABSL_RETURN_IF_ERROR(graph.Build(executor->AsDnn(),
+                                   executor->GetDeviceDescription(),
+                                   /*plan_id=*/std::nullopt));
   return graph.Graph().get_workspace_size();
+}
+
+absl::StatusOr<int64_t> PackedBackwardFrontendWorkspaceSize(
+    StreamExecutor* executor, int max_seg_per_batch) {
+  ABSL_ASSIGN_OR_RETURN(CudnnGraph graph,
+                        BuildPackedBackwardGraph(executor, max_seg_per_batch));
+  ABSL_RETURN_IF_ERROR(
+      graph.Prepare(executor->AsDnn(), executor->GetDeviceDescription(),
+                    EngineOptions{/*require_determinism=*/false,
+                                  /*allow_tf32=*/true,
+                                  /*require_command_buffer=*/false}));
+  // Query before Build() so execution plan workspaces are not included.
+  return graph.Graph().get_autotune_workspace_size();
 }
 
 // The packed backward graph declares Q/K/V/dO/O with batch `B * M`, but real
@@ -142,6 +172,99 @@ TEST(CudnnFlashAttentionTest, PackedBackwardWorkspaceIndependentOfSegments) {
   //   without: M=2: 67,635,840 B, M=8: 270,539,904 B (ratio 4.0)
   //   with:    M=2: 34,081,792 B, M=8:  35,660,032 B (ratio 1.05)
   EXPECT_LT(static_cast<double>(ws_many), 1.1 * static_cast<double>(ws_few));
+}
+
+TEST(CudnnFlashAttentionTest, PrepareRejectsWorkspaceBelowFrontendWorkspace) {
+  ASSERT_OK_AND_ASSIGN(StreamExecutor * executor, GpuExecutor());
+  if (executor->AsDnn() == nullptr) {
+    GTEST_SKIP() << "DNN support is not available on this platform";
+  }
+  if (executor->AsDnn()->GetVersion().value_or(dnn::VersionInfo{0, 0, 0}) <
+      dnn::VersionInfo(9, 6, 0)) {
+    GTEST_SKIP() << "Requires cuDNN 9.6.0 or later.";
+  }
+  if (!executor->GetDeviceDescription().cuda_compute_capability().IsAtLeast(
+          9, 0)) {
+    GTEST_SKIP() << "Requires SM90 or newer.";
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      int64_t frontend_workspace_size,
+      PackedBackwardFrontendWorkspaceSize(executor, /*max_seg_per_batch=*/2));
+  ASSERT_GT(frontend_workspace_size, 0);
+  ASSERT_OK_AND_ASSIGN(CudnnGraph graph,
+                       BuildPackedBackwardGraph(executor,
+                                                /*max_seg_per_batch=*/2));
+  EngineOptions options{/*require_determinism=*/false,
+                        /*allow_tf32=*/true,
+                        /*require_command_buffer=*/false};
+  options.max_workspace_size = frontend_workspace_size - 1;
+  EXPECT_THAT(graph.Prepare(executor->AsDnn(), executor->GetDeviceDescription(),
+                            options),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST(CudnnFlashAttentionTest, PrepareFiltersPlansExceedingMaxWorkspaceSize) {
+  ASSERT_OK_AND_ASSIGN(StreamExecutor * executor, GpuExecutor());
+  if (executor->AsDnn() == nullptr) {
+    GTEST_SKIP() << "DNN support is not available on this platform";
+  }
+  if (executor->AsDnn()->GetVersion().value_or(dnn::VersionInfo{0, 0, 0}) <
+      dnn::VersionInfo(9, 6, 0)) {
+    GTEST_SKIP() << "Requires cuDNN 9.6.0 or later.";
+  }
+  if (!executor->GetDeviceDescription().cuda_compute_capability().IsAtLeast(
+          9, 0)) {
+    GTEST_SKIP() << "Requires SM90 or newer.";
+  }
+
+  ASSERT_OK_AND_ASSIGN(int64_t default_workspace_size,
+                       PackedBackwardWorkspaceSize(executor,
+                                                   /*max_seg_per_batch=*/2));
+  ASSERT_GT(default_workspace_size, 0);
+
+  // When max_workspace_size accommodates the default plan, Prepare and Build
+  // succeed with a plan within the requested budget.
+  {
+    ASSERT_OK_AND_ASSIGN(CudnnGraph graph,
+                         BuildPackedBackwardGraph(executor,
+                                                  /*max_seg_per_batch=*/2));
+    EngineOptions options{/*require_determinism=*/false,
+                          /*allow_tf32=*/true,
+                          /*require_command_buffer=*/false};
+    options.max_workspace_size = default_workspace_size;
+    ASSERT_OK(graph.Prepare(executor->AsDnn(), executor->GetDeviceDescription(),
+                            options));
+    ASSERT_OK(graph.Build(executor->AsDnn(), executor->GetDeviceDescription(),
+                          /*plan_id=*/std::nullopt));
+    EXPECT_LE(graph.Graph().get_workspace_size(), default_workspace_size);
+  }
+
+  // When max_workspace_size is smaller than the default plan's workspace,
+  // Prepare deselects plans exceeding the budget (so either no plan remains
+  // supported, or any built plan fits within the limit).
+  {
+    ASSERT_OK_AND_ASSIGN(
+        int64_t frontend_workspace_size,
+        PackedBackwardFrontendWorkspaceSize(executor, /*max_seg_per_batch=*/2));
+    ASSERT_GT(default_workspace_size, frontend_workspace_size);
+    ASSERT_OK_AND_ASSIGN(CudnnGraph graph,
+                         BuildPackedBackwardGraph(executor,
+                                                  /*max_seg_per_batch=*/2));
+    EngineOptions options{/*require_determinism=*/false,
+                          /*allow_tf32=*/true,
+                          /*require_command_buffer=*/false};
+    options.max_workspace_size = default_workspace_size - 1;
+    absl::Status status = graph.Prepare(
+        executor->AsDnn(), executor->GetDeviceDescription(), options);
+    if (status.ok()) {
+      status = graph.Build(executor->AsDnn(), executor->GetDeviceDescription(),
+                           /*plan_id=*/std::nullopt);
+    }
+    if (status.ok()) {
+      EXPECT_LE(graph.Graph().get_workspace_size(), default_workspace_size - 1);
+    }
+  }
 }
 
 }  // namespace
