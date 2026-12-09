@@ -37,6 +37,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/buffer_assignment.h"
+#include "xla/service/hlo.pb.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
@@ -51,6 +52,14 @@ namespace gpu {
 
 // <HLO computation fingerprint, serialized compiled object>.
 using BinaryMap = absl::flat_hash_map<std::string, std::string>;
+
+// <HLO computation fingerprint, standalone HloModuleProto snippet>.
+using DnnGraphHloMap = absl::flat_hash_map<std::string, HloModuleProto>;
+
+struct DnnCompiledGraphs {
+  BinaryMap graphs;
+  DnnGraphHloMap hlo_snippets;
+};
 
 // If a dimensions is smaller than this, untiled transposition may be more
 // efficient.

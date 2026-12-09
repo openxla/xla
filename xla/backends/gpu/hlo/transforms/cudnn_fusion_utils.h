@@ -23,10 +23,12 @@ limitations under the License.
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/function_ref.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/service/hlo.pb.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/xla_data.pb.h"
 
@@ -110,6 +112,16 @@ inline constexpr absl::string_view kWorkspaceAllocationCustomCallTarget =
 
 // Detects `ROOT tuple(..., custom-call())` used to allocate workspace buffers.
 bool IsWorkspaceAllocationRoot(const HloInstruction& root);
+
+// Extracts `instr` into a standalone single-instruction `HloModuleProto`
+// containing one parameter per operand, deep-cloned called computations,
+// cleared `plan_id` (for cuDNN fusions), and cleared `metadata` and `id`.
+//
+// For backward fMHA custom calls with a `score_mod` computation, embeds the
+// forward `score_mod` computation via a zero-operand stub custom call on
+// operand 3 so `FindFmhaFwdScoreModComputation` resolves uniformly.
+absl::StatusOr<HloModuleProto> ExtractCudnnInstructionToModuleProto(
+    const HloInstruction& instr);
 
 }  // namespace gpu
 }  // namespace xla

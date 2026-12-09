@@ -17,22 +17,30 @@ limitations under the License.
 
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
+#include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
+#include "xla/hlo/ir/hlo_clone_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/literal.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
+#include "xla/service/hlo.pb.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/tools/hlo_decomposer.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -346,6 +354,72 @@ bool IsWorkspaceAllocationRoot(const HloInstruction& root) {
          root.operand(root.operand_count() - 1)
              ->IsCustomCall(kWorkspaceAllocationCustomCallTarget) &&
          root.operand(root.operand_count() - 1)->operand_count() == 0;
+}
+
+absl::StatusOr<HloModuleProto> ExtractCudnnInstructionToModuleProto(
+    const HloInstruction& instr) {
+  std::unique_ptr<HloModule> module = ExtractInstructionIntoNewModule(instr);
+  HloComputation* entry = module->entry_computation();
+  HloInstruction* root = entry->root_instruction();
+
+  if (IsBwdCustomCallTofMHA(instr) && instr.called_computations().size() == 1) {
+    ABSL_ASSIGN_OR_RETURN(HloComputation * score_mod_fwd_comp,
+                          FindFmhaFwdScoreModComputation(instr));
+    HloCloneContext clone_context(module.get());
+    HloComputation* cloned_fwd_score_mod =
+        module->DeepCloneComputation(score_mod_fwd_comp, &clone_context);
+    // Backward FMHA with `score_mod` attaches only the backward `score_mod`
+    // computation to its own `called_computations()`, whereas cuDNN's
+    // backward SDPA builder also needs the forward `score_mod` computation. In
+    // a full HLO module, `FindFmhaFwdScoreModComputation` finds it by matching
+    // `operand(3) == GetTupleElement(fwd_custom_call, 1)` and reading
+    // `fwd_custom_call->called_computations()[0]`. Because this standalone
+    // snippet replaces operands with parameters and omits the forward FMHA
+    // custom-call, synthesize a zero-operand placeholder carrying the cloned
+    // forward `score_mod` and wire `GTE(stub_fwd, 1)` into operand 3 so
+    // `FindFmhaFwdScoreModComputation` works identically on full modules and
+    // snippets during recompilation.
+    HloInstruction* stub_fwd =
+        entry->AddInstruction(HloInstruction::CreateCustomCall(
+            ShapeUtil::MakeTupleShape(
+                {ShapeUtil::MakeShape(S8, {0}), instr.operand(3)->shape()}),
+            /*operands=*/{}, /*to_apply=*/cloned_fwd_score_mod,
+            /*custom_call_target=*/"__cudnn$score_mod_fwd_holder",
+            /*opaque=*/""));
+    HloInstruction* gte =
+        entry->AddInstruction(HloInstruction::CreateGetTupleElement(
+            instr.operand(3)->shape(), stub_fwd, 1));
+    ABSL_RETURN_IF_ERROR(root->ReplaceOperandWith(3, gte));
+  }
+
+  // `plan_id` indexes cuDNN's plan list for the compile-time cuDNN version,
+  // which is not stable across cuDNN versions (plans can be added, removed, or
+  // reordered) and would otherwise pin a stale or out-of-bounds plan instead of
+  // letting load-time recompilation select a valid plan that fits the workspace
+  // budget.
+  if (root->opcode() == HloOpcode::kFusion && root->has_backend_config()) {
+    ABSL_ASSIGN_OR_RETURN(GpuBackendConfig gpu_config,
+                          root->backend_config<GpuBackendConfig>());
+    if (gpu_config.has_fusion_backend_config() &&
+        gpu_config.fusion_backend_config().has_cudnn_fusion_config() &&
+        gpu_config.fusion_backend_config()
+            .cudnn_fusion_config()
+            .has_plan_id()) {
+      gpu_config.mutable_fusion_backend_config()
+          ->mutable_cudnn_fusion_config()
+          ->clear_plan_id();
+      ABSL_RETURN_IF_ERROR(root->set_backend_config(gpu_config));
+    }
+  }
+
+  HloModuleProto proto = module->ToProto();
+  proto.clear_id();
+  for (HloComputationProto& comp : *proto.mutable_computations()) {
+    for (HloInstructionProto& inst : *comp.mutable_instructions()) {
+      inst.clear_metadata();
+    }
+  }
+  return proto;
 }
 
 }  // namespace gpu

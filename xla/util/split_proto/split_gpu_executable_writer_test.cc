@@ -315,5 +315,40 @@ TEST(SplitGpuExecutableWriterTest, MetadataPayloadsArePreserved) {
             "metadata_0");
 }
 
+TEST(SplitGpuExecutableWriterTest, DnnCompiledGraphsHloIsNormalized) {
+  GpuExecutableProto proto1;
+  HloModuleProto& snippet1 = (*proto1.mutable_dnn_compiled_graphs_hlo())["fp"];
+  snippet1.set_id(42);
+  snippet1.set_name("snippet");
+  *snippet1.add_computations()->add_instructions()->mutable_backend_config() =
+      R"json({"b": 2, "a": 1})json";
+
+  GpuExecutableProto proto2;
+  HloModuleProto& snippet2 = (*proto2.mutable_dnn_compiled_graphs_hlo())["fp"];
+  snippet2.set_id(99);
+  snippet2.set_name("snippet");
+  *snippet2.add_computations()->add_instructions()->mutable_backend_config() =
+      R"json({"a": 1, "b": 2})json";
+
+  std::string serialized1;
+  ASSERT_OK(WriteSplitGpuExecutable(
+      proto1, riegeli::Maker<riegeli::StringWriter>(&serialized1)));
+  std::string serialized2;
+  ASSERT_OK(WriteSplitGpuExecutable(
+      proto2, riegeli::Maker<riegeli::StringWriter>(&serialized2)));
+  EXPECT_EQ(serialized1, serialized2);
+
+  GpuExecutableProto deserialized;
+  ASSERT_OK(ReadSplitProto(riegeli::Maker<riegeli::StringReader>(serialized1),
+                           deserialized));
+  EXPECT_FALSE(deserialized.has_hlo_module_with_config());
+  ASSERT_TRUE(deserialized.dnn_compiled_graphs_hlo().contains("fp"));
+  const HloModuleProto& read_snippet =
+      deserialized.dnn_compiled_graphs_hlo().at("fp");
+  EXPECT_EQ(read_snippet.id(), 0);
+  EXPECT_EQ(read_snippet.computations(0).instructions(0).backend_config(),
+            R"json({"a":1,"b":2})json");
+}
+
 }  // namespace
 }  // namespace xla

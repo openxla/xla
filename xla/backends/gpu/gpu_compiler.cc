@@ -2887,7 +2887,7 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
                         InferGpuTopology(module->config(), stream_exec, options,
                                          debug_opts, platform_id_));
 
-  BinaryMap dnn_compiled_graphs;
+  DnnCompiledGraphs dnn_compiled_graphs;
   ABSL_RETURN_IF_ERROR(RunCudnnCompilerPasses(module.get(), stream_exec,
                                               gpu_topology.gpu_target_config(),
                                               &dnn_compiled_graphs));

@@ -115,7 +115,7 @@ class GpuExecutable : public HloModuleExecutable {
 
   struct Params {
     std::vector<uint8_t> binary;
-    BinaryMap dnn_compiled_graphs;
+    DnnCompiledGraphs dnn_compiled_graphs;
     std::unique_ptr<ThunkExecutor> executable;
     std::vector<ConstantInfo> constants;
     absl::flat_hash_map<ShapeIndex, OutputInfo> output_info;
@@ -174,7 +174,9 @@ class GpuExecutable : public HloModuleExecutable {
   // compiled.
   const std::vector<uint8_t>& binary() const { return binary_; }
 
-  const BinaryMap& dnn_compiled_graphs() const { return dnn_compiled_graphs_; }
+  const DnnCompiledGraphs& dnn_compiled_graphs() const {
+    return dnn_compiled_graphs_;
+  }
 
   // ExecuteAsyncOnStream will fail if the compute capability of the stream
   // doesn't match the compute capability passed to this object's constructor.
@@ -344,7 +346,8 @@ class GpuExecutable : public HloModuleExecutable {
   // Use GpuExecutable::Create() to create an instance.
   explicit GpuExecutable(
       std::shared_ptr<HloModule> debug_module, std::vector<uint8_t> binary,
-      BinaryMap dnn_compiled_graphs, se::DeviceDescription device_description,
+      DnnCompiledGraphs dnn_compiled_graphs,
+      se::DeviceDescription device_description,
       std::unique_ptr<ThunkExecutor> executable, std::string module_name,
       ProgramShape program_shape, std::vector<BufferAllocation> allocations,
       std::deque<BufferAllocation> thunk_pass_allocations,
@@ -397,7 +400,7 @@ class GpuExecutable : public HloModuleExecutable {
   // May be empty, in which case we leave compilation up to the GPU driver.
   std::vector<uint8_t> binary_;
 
-  BinaryMap dnn_compiled_graphs_;
+  DnnCompiledGraphs dnn_compiled_graphs_;
 
   // The GPU version for compute compatibility check.
   se::GpuComputeCapability gpu_version_;

@@ -675,7 +675,8 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
 // since we can use timers around thunks.
 GpuExecutable::GpuExecutable(
     std::shared_ptr<HloModule> debug_module, std::vector<uint8_t> binary,
-    BinaryMap dnn_compiled_graphs, se::DeviceDescription device_description,
+    DnnCompiledGraphs dnn_compiled_graphs,
+    se::DeviceDescription device_description,
     std::unique_ptr<ThunkExecutor> executable, std::string module_name,
     ProgramShape program_shape, std::vector<BufferAllocation> allocations,
     std::deque<BufferAllocation> thunk_pass_allocations,
@@ -1798,7 +1799,7 @@ absl::Status GpuExecutable::ExecuteThunks(
   ScopedModuleAnnotations module_annotations(&module_annotations_);
 
   Thunk::ExecutableSource executable_source = {"", binary_,
-                                               &dnn_compiled_graphs_};
+                                               &dnn_compiled_graphs_.graphs};
 
   se::StreamExecutor* executor = run_options->stream()->parent();
 
@@ -1920,8 +1921,11 @@ absl::StatusOr<GpuExecutable::OutputInfo> GpuExecutable::OutputInfo::FromProto(
 absl::StatusOr<GpuExecutableProto> GpuExecutable::ToProto() const {
   GpuExecutableProto proto;
   proto.set_binary(binary_.data(), binary_.size());
-  proto.mutable_dnn_compiled_graphs()->insert(dnn_compiled_graphs_.cbegin(),
-                                              dnn_compiled_graphs_.cend());
+  proto.mutable_dnn_compiled_graphs()->insert(
+      dnn_compiled_graphs_.graphs.cbegin(), dnn_compiled_graphs_.graphs.cend());
+  proto.mutable_dnn_compiled_graphs_hlo()->insert(
+      dnn_compiled_graphs_.hlo_snippets.cbegin(),
+      dnn_compiled_graphs_.hlo_snippets.cend());
 
   *proto.mutable_gpu_compute_capability() = gpu_version_.ToProto();
 
@@ -2082,7 +2086,10 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
       proto.buffer_allocations_debug_summary();
 
   for (const auto& [key, value] : proto.dnn_compiled_graphs()) {
-    params.dnn_compiled_graphs.emplace(key, value);
+    params.dnn_compiled_graphs.graphs.emplace(key, value);
+  }
+  for (const auto& [key, value] : proto.dnn_compiled_graphs_hlo()) {
+    params.dnn_compiled_graphs.hlo_snippets.emplace(key, value);
   }
 
   ABSL_ASSIGN_OR_RETURN(

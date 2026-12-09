@@ -99,10 +99,10 @@ class NVPTXCompiler : public GpuCompiler {
       HloCostAnalysis::ShapeSizeFunction shape_size_fn,
       const MultiProcessKeyValueStore& key_value_store) override;
 
-  absl::Status RunCudnnCompilerPasses(HloModule* module,
-                                      se::StreamExecutor* stream_exec,
-                                      const GpuTargetConfig& gpu_target_config,
-                                      BinaryMap* dnn_compiled_graphs) override;
+  absl::Status RunCudnnCompilerPasses(
+      HloModule* module, se::StreamExecutor* stream_exec,
+      const GpuTargetConfig& gpu_target_config,
+      DnnCompiledGraphs* dnn_compiled_graphs) override;
 
   std::unique_ptr<GpuAliasInfo> GetAliasInfo(
       const se::DeviceDescription& device_description) const override;

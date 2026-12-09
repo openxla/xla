@@ -150,7 +150,7 @@ class CuDnnFusionFileCheckTest : public CuDnnFusionTest {
                           ParseAndReturnVerifiedModule(hlo));
     const std::string root_name(
         module->entry_computation()->root_instruction()->name());
-    BinaryMap dnn_compiled_graphs;
+    DnnCompiledGraphs dnn_compiled_graphs;
     CuDnnFusionCompiler cudnn_compiler(stream_executor(), device_description(),
                                        dnn_compiled_graphs);
     // Run filecheck even if CuDnnFusionCompiler failed.
@@ -295,7 +295,7 @@ ENTRY e {
 })";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
-  BinaryMap dnn_compiled_graphs;
+  DnnCompiledGraphs dnn_compiled_graphs;
   CuDnnFusionCompiler cudnn_compiler(stream_executor(), device_description(),
                                      dnn_compiled_graphs);
   ASSERT_OK_AND_ASSIGN(bool changed, cudnn_compiler.Run(module.get()));
@@ -329,7 +329,7 @@ e {
 })";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
-  BinaryMap dnn_compiled_graphs;
+  DnnCompiledGraphs dnn_compiled_graphs;
   CuDnnFusionCompiler cudnn_compiler(stream_executor(), device_description(),
                                      dnn_compiled_graphs);
   EXPECT_THAT(cudnn_compiler.Run(module.get()),
@@ -378,7 +378,7 @@ ENTRY e {
     backend_config={"fusion_backend_config": {kind: "__cudnn$fusion","cudnn_fusion_config":{"plan_id":"0"}}}
   ROOT r = tuple(f0, f1)
 })"));
-  BinaryMap dnn_compiled_graphs;
+  DnnCompiledGraphs dnn_compiled_graphs;
   CuDnnFusionCompiler cudnn_compiler(stream_executor(), device_description(),
                                      dnn_compiled_graphs);
   ASSERT_OK_AND_ASSIGN(bool changed, cudnn_compiler.Run(module.get()));
@@ -608,7 +608,7 @@ ENTRY e {
             DebugOptions::CUDNN_DEVICELESS_COMPILATION_AUTO);
     const se::DeviceDescription& device_description =
         this->device_description();
-    BinaryMap dnn_compiled_graphs;
+    DnnCompiledGraphs dnn_compiled_graphs;
     CuDnnFusionCompiler cudnn_compiler(/*stream_exec=*/nullptr,
                                        device_description, dnn_compiled_graphs);
     ASSERT_OK_AND_ASSIGN(bool changed, cudnn_compiler.Run(module.get()));
@@ -717,9 +717,9 @@ ENTRY e {
   // Compile with live StreamExecutor.
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module_live,
                        ParseAndReturnVerifiedModule(kHlo));
-  BinaryMap binary_map_live;
+  DnnCompiledGraphs compiled_live;
   CuDnnFusionCompiler live_compiler(executor, device_description,
-                                    binary_map_live);
+                                    compiled_live);
   ASSERT_OK_AND_ASSIGN(bool changed_live, live_compiler.Run(module_live.get()));
   ASSERT_TRUE(changed_live);
 
@@ -730,20 +730,20 @@ ENTRY e {
       .mutable_debug_options()
       .set_xla_gpu_cudnn_deviceless_compilation_mode(
           DebugOptions::CUDNN_DEVICELESS_COMPILATION_AUTO);
-  BinaryMap binary_map_deviceless;
+  DnnCompiledGraphs compiled_deviceless;
   CuDnnFusionCompiler deviceless_compiler(
-      /*stream_exec=*/nullptr, device_description, binary_map_deviceless);
+      /*stream_exec=*/nullptr, device_description, compiled_deviceless);
   ASSERT_OK_AND_ASSIGN(bool changed_deviceless,
                        deviceless_compiler.Run(module_deviceless.get()));
   ASSERT_TRUE(changed_deviceless);
 
   // Both maps must have the same keys and identical serialized binaries,
   // proving the deviceless path is equivalent to the live path.
-  ASSERT_EQ(binary_map_live.size(), binary_map_deviceless.size());
-  for (const auto& [fingerprint, binary] : binary_map_live) {
-    ASSERT_TRUE(binary_map_deviceless.contains(fingerprint));
+  ASSERT_EQ(compiled_live.graphs.size(), compiled_deviceless.graphs.size());
+  for (const auto& [fingerprint, binary] : compiled_live.graphs) {
+    ASSERT_TRUE(compiled_deviceless.graphs.contains(fingerprint));
     // It contains different serialized graph
-    // EXPECT_EQ(binary, binary_map_deviceless.at(fingerprint));
+    // EXPECT_EQ(binary, compiled_deviceless.graphs.at(fingerprint));
   }
 }
 
