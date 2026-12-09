@@ -30,12 +30,12 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/fusion/multi_output_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/priority_fusion.h"
+#include "xla/backends/gpu/hlo/transforms/layout_normalization.h"
 #include "xla/backends/gpu/hlo/transforms/ragged_dot_fusion_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/sort_iota_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/variadic_op_splitter.h"
 #include "xla/hlo/pass/hlo_pass_fix.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
-#include "xla/hlo/transforms/layout_assignment.h"
 #include "xla/hlo/transforms/simplifiers/hlo_constant_folding.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/service/cpu_gpu_shape_verifier.h"
@@ -61,9 +61,7 @@ HloPassPipeline FusionPipeline(
   // We try to split variadic ops with many parameters into several such ops
   // to avoid exceeding the parameter space.
   fusion.AddPass<VariadicOpSplitter>();
-  HloVerifierOpts opts =
-      HloVerifierOpts().MakeLayoutSensitive().WithInstructionCanChangeLayout(
-          LayoutAssignment::InstructionCanChangeLayout);
+  HloVerifierOpts opts = EnableGPULayoutChecks(HloVerifierOpts{});
   fusion.AddInvariantCheckerDebug<HloVerifier>(
       std::make_unique<CpuGpuVerifierMetadata>(std::move(opts)),
       "hlo verifier (debug)");

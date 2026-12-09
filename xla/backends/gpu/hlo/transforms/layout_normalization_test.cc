@@ -19,16 +19,25 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <functional>
+#include <memory>
 #include <optional>
 
 #include "absl/log/check.h"
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/transforms/expanders/scatter_simplifier.h"
+#include "xla/hlo/transforms/hlo_verifier.h"
 
 namespace xla::gpu {
 namespace {
+
+using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
 
 class LayoutNormalizationTest : public HloHardwareIndependentTestBase {
  public:
@@ -1351,6 +1360,82 @@ ENTRY TestComputation {
 // CHECK: %[[ABS:.*]] = f32[4,5]{1,0} abs(%[[BC]])
 // CHECK: ROOT {{.*}} = f32[5,4]{0,1} bitcast(%[[ABS]])
 )");
+}
+
+TEST_F(LayoutNormalizationTest, VerifierRejectsLayoutChangingCopyInEntry) {
+  constexpr absl::string_view kHloText = R"hlo(
+    HloModule layout_changing_copy
+
+    ENTRY main {
+      p = f32[4,8]{1,0} parameter(0)
+      ROOT c = f32[4,8]{0,1} copy(p)
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHloText));
+  HloVerifier verifier(EnableGPULayoutChecks(HloVerifierOpts{}));
+  EXPECT_THAT(verifier.Run(module.get()),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("Instruction shouldn't change layouts")));
+}
+
+TEST_F(LayoutNormalizationTest, VerifierRejectsLayoutChangingCopyInFusion) {
+  constexpr absl::string_view kHloText = R"hlo(
+    HloModule layout_changing_copy_in_fusion
+
+    fused_comp {
+      p = f32[4,8]{1,0} parameter(0)
+      ROOT c = f32[4,8]{0,1} copy(p)
+    }
+
+    ENTRY main {
+      p = f32[4,8]{1,0} parameter(0)
+      ROOT f = f32[4,8]{0,1} fusion(p), kind=kLoop, calls=fused_comp
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHloText));
+  HloVerifier verifier(EnableGPULayoutChecks(HloVerifierOpts{}));
+  EXPECT_THAT(verifier.Run(module.get()),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("Instruction shouldn't change layouts")));
+}
+
+TEST_F(LayoutNormalizationTest,
+       VerifierAllowsLayoutPreservingAndMemorySpaceCopies) {
+  constexpr absl::string_view kHloText = R"hlo(
+    HloModule valid_copies
+
+    ENTRY main {
+      p = f32[4,8]{1,0} parameter(0)
+      c0 = f32[4,8]{1,0} copy(p)
+      c1 = f32[4,8]{1,0:S(5)} copy(c0)
+      ROOT c2 = f32[4,8]{1,0} copy(c1)
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHloText));
+  HloVerifier verifier(EnableGPULayoutChecks(HloVerifierOpts{}));
+  EXPECT_THAT(verifier.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(LayoutNormalizationTest,
+       VerifierAllowsLayoutChangingCopyInRestrictedAsyncComputation) {
+  constexpr absl::string_view kHloText = R"hlo(
+    HloModule async_copy
+
+    async_copy_comp {
+      p = f32[4,8]{1,0} parameter(0)
+      ROOT c = f32[4,8]{0,1} copy(p)
+    }
+
+    ENTRY main {
+      p = f32[4,8]{1,0} parameter(0)
+      start = ((f32[4,8]{1,0}), f32[4,8]{0,1}) async-start(p),
+        calls=async_copy_comp
+      ROOT done = f32[4,8]{0,1} async-done(start)
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHloText));
+  HloVerifier verifier(EnableGPULayoutChecks(HloVerifierOpts{}));
+  EXPECT_THAT(verifier.Run(module.get()), IsOkAndHolds(false));
 }
 
 }  // namespace

@@ -36,6 +36,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/transforms/hlo_verifier.h"
+#include "xla/hlo/transforms/layout_assignment.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/literal.h"
@@ -1096,6 +1098,23 @@ absl::StatusOr<bool> LayoutNormalization::RunImpl(
     ABSL_RETURN_IF_ERROR(computation->Accept(&visitor));
   }
   return visitor.changed();
+}
+
+namespace {
+bool InstructionCanChangeLayoutAfterLayoutNormalization(
+    const HloInstruction* instruction) {
+  if (instruction->opcode() == HloOpcode::kCopy) {
+    // LayoutNormalization and CopyToTransposeRewriter skip restricted async
+    // computations to avoid inserting bitcasts into them.
+    return instruction->parent()->IsRestrictedAsyncComputation();
+  }
+  return LayoutAssignment::InstructionCanChangeLayout(instruction);
+}
+}  // namespace
+
+HloVerifierOpts EnableGPULayoutChecks(HloVerifierOpts opts) {
+  return std::move(opts).MakeLayoutSensitive().WithInstructionCanChangeLayout(
+      InstructionCanChangeLayoutAfterLayoutNormalization);
 }
 
 }  // namespace xla::gpu

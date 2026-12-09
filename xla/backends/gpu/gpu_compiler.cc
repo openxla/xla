@@ -1999,9 +1999,7 @@ absl::Status GpuCompiler::RunPreSchedulingCopyInsertion(
 
   // Therefore, in that case, we set the output to be a copy of the parameter.
   HloPassPipeline pipeline("pre-scheduling-copy-insertion");
-  HloVerifierOpts opts =
-      HloVerifierOpts{}.MakeLayoutSensitive().WithInstructionCanChangeLayout(
-          LayoutAssignment::InstructionCanChangeLayout);
+  HloVerifierOpts opts = EnableGPULayoutChecks(HloVerifierOpts{});
   auto verifier_metadata =
       std::make_unique<CpuGpuVerifierMetadata>(std::move(opts));
   pipeline.AddInvariantCheckerDebug<HloVerifier>(std::move(verifier_metadata),
@@ -2155,6 +2153,10 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
       return IsReductionFromOrToContiguousDimensions(
           *r, gpu_target_config.device_description);
     });
+    // ReshapeDecomposer and ReduceDecomposer insert layout-changing copies as
+    // they are shared with CPU; GPU passes expect them to be rewritten, so
+    // rewrite them here.
+    pipeline.AddPass<CopyToTransposeRewriter>();
 
     // Rewrite GEMMs into custom calls.
     se::GpuComputeCapability gpu_version =
@@ -2260,14 +2262,11 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
   }
 
   HloPassPipeline pipeline("post-layout_assignment", compilation_stats);
-  AddHloVerifier(&pipeline,
-                 HloVerifierOpts{}
-                     .MakeLayoutSensitive()
-                     .WithInstructionCanChangeLayout(
-                         LayoutAssignment::InstructionCanChangeLayout)
-                     .VerifyBroadcastDimensionsOrder()
-                     .VerifyReshapeIsBitcast(),
-                 /*debug_only=*/true);
+  HloVerifierOpts verifier_opts = HloVerifierOpts{}
+                                      .VerifyBroadcastDimensionsOrder()
+                                      .VerifyReshapeIsBitcast();
+  verifier_opts = EnableGPULayoutChecks(std::move(verifier_opts));
+  AddHloVerifier(&pipeline, std::move(verifier_opts), /*debug_only=*/true);
 
   pipeline.AddPass<SubByteCollectiveNormalization>();
 
@@ -2340,11 +2339,9 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     // Verify the module in non-debug builds. For debug builds, the verifier
     // already runs after every pass.
     HloVerifierOpts opts = HloVerifierOpts{}
-                               .MakeLayoutSensitive()
-                               .WithInstructionCanChangeLayout(
-                                   LayoutAssignment::InstructionCanChangeLayout)
                                .VerifyBroadcastDimensionsOrder()
                                .VerifyReshapeIsBitcast();
+    opts = EnableGPULayoutChecks(std::move(opts));
     pipeline.AddPass<HloVerifier>(CreateGpuVerifierMetadata(std::move(opts)),
                                   "end-of-post-layout_assignment");
   }
