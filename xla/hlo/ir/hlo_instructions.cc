@@ -330,11 +330,29 @@ std::unique_ptr<HloInstruction> HloFftInstruction::CloneWithNewOperandsImpl(
 
 namespace {
 
+using AsyncDataflowState = std::pair<const HloInstruction*, ShapeIndex>;
+
+// Returns true if `reversed_index` (stored innermost-first as accumulated while
+// traversing upward past get-tuple-element ops) is valid within `root_shape`.
+bool IsValidReversedShapeIndex(const Shape& root_shape,
+                               const ShapeIndex& reversed_index) {
+  const Shape* shape = &root_shape;
+  for (auto it = reversed_index.rbegin(); it != reversed_index.rend(); ++it) {
+    if (!shape->IsTuple() || *it < 0 ||
+        *it >= static_cast<int64_t>(shape->tuple_shapes().size())) {
+      return false;
+    }
+    shape = &shape->tuple_shapes(*it);
+  }
+  return true;
+}
+
 HloAsyncInstruction* FindAsyncChainDataflow(
     HloInstruction* instr,
     absl::FunctionRef<bool(const HloInstruction*)> is_target, ShapeIndex index,
-    absl::flat_hash_set<const HloInstruction*>& visited) {
-  if (instr == nullptr || !visited.insert(instr).second) {
+    absl::flat_hash_set<AsyncDataflowState>& visited) {
+  if (instr == nullptr || !IsValidReversedShapeIndex(instr->shape(), index) ||
+      !visited.emplace(instr, index).second) {
     return nullptr;
   }
 
@@ -345,30 +363,18 @@ HloAsyncInstruction* FindAsyncChainDataflow(
     return nullptr;
   }
 
-  auto revert_step = [&]() { visited.erase(instr); };
-
   switch (instr->opcode()) {
     case HloOpcode::kGetTupleElement: {
       index.push_back(instr->tuple_index());
-      HloAsyncInstruction* res = FindAsyncChainDataflow(
-          instr->mutable_operand(0), is_target, index, visited);
-      if (res != nullptr) {
-        return res;
-      }
-      revert_step();
-      return nullptr;
+      return FindAsyncChainDataflow(instr->mutable_operand(0), is_target, index,
+                                    visited);
     }
     case HloOpcode::kTuple:
     case HloOpcode::kOptimizationBarrier: {
       if (instr->opcode() == HloOpcode::kOptimizationBarrier &&
           instr->operand_count() == 1) {
-        HloAsyncInstruction* res = FindAsyncChainDataflow(
-            instr->mutable_operand(0), is_target, index, visited);
-        if (res != nullptr) {
-          return res;
-        }
-        revert_step();
-        return nullptr;
+        return FindAsyncChainDataflow(instr->mutable_operand(0), is_target,
+                                      index, visited);
       }
       if (index.empty()) {
         // Reaching a kTuple with an empty ShapeIndex means `instr` rebuilds the
@@ -394,42 +400,31 @@ HloAsyncInstruction* FindAsyncChainDataflow(
             return res;
           }
         }
-        revert_step();
         return nullptr;
       }
       int64_t idx = index.back();
       index.pop_back();
       if (idx >= 0 && idx < instr->operand_count()) {
-        HloAsyncInstruction* res = FindAsyncChainDataflow(
-            instr->mutable_operand(idx), is_target, index, visited);
-        if (res != nullptr) {
-          return res;
-        }
+        return FindAsyncChainDataflow(instr->mutable_operand(idx), is_target,
+                                      index, visited);
       }
-      revert_step();
       return nullptr;
     }
     case HloOpcode::kCopy:
     case HloOpcode::kCustomCall: {
       if (instr->opcode() == HloOpcode::kCustomCall &&
           !instr->IsAllowedAsyncIntermediaryCustomCall()) {
-        revert_step();
         return nullptr;
       }
       if (instr->operand_count() > 0) {
-        HloAsyncInstruction* res = FindAsyncChainDataflow(
-            instr->mutable_operand(0), is_target, index, visited);
-        if (res != nullptr) {
-          return res;
-        }
+        return FindAsyncChainDataflow(instr->mutable_operand(0), is_target,
+                                      index, visited);
       }
-      revert_step();
       return nullptr;
     }
     case HloOpcode::kParameter: {
       HloComputation* comp = instr->parent();
       if (comp == nullptr) {
-        revert_step();
         return nullptr;
       }
       // A body can have several while callers while a pass holds a widened
@@ -449,13 +444,9 @@ HloAsyncInstruction* FindAsyncChainDataflow(
         }
       }
       if (is_while_body && comp->root_instruction() != nullptr) {
-        HloAsyncInstruction* root_res = FindAsyncChainDataflow(
-            comp->root_instruction(), is_target, index, visited);
-        if (root_res != nullptr) {
-          return root_res;
-        }
+        return FindAsyncChainDataflow(comp->root_instruction(), is_target,
+                                      index, visited);
       }
-      revert_step();
       return nullptr;
     }
     case HloOpcode::kWhile: {
@@ -468,17 +459,12 @@ HloAsyncInstruction* FindAsyncChainDataflow(
         }
       }
       if (instr->operand_count() > 0) {
-        HloAsyncInstruction* res = FindAsyncChainDataflow(
-            instr->mutable_operand(0), is_target, index, visited);
-        if (res != nullptr) {
-          return res;
-        }
+        return FindAsyncChainDataflow(instr->mutable_operand(0), is_target,
+                                      index, visited);
       }
-      revert_step();
       return nullptr;
     }
     default: {
-      revert_step();
       return nullptr;
     }
   }
@@ -492,7 +478,7 @@ HloAsyncInstruction* FindAsyncChainProducer(HloInstruction* instr) {
     return Cast<HloAsyncInstruction>(instr);
   }
   ShapeIndex index;
-  absl::flat_hash_set<const HloInstruction*> visited;
+  absl::flat_hash_set<AsyncDataflowState> visited;
   return FindAsyncChainDataflow(
       instr, [](const HloInstruction* node) { return node->IsAsyncProducer(); },
       index, visited);
@@ -548,7 +534,9 @@ HloAsyncInstruction* FindAsyncChainNext(HloInstruction* instr) {
       continue;
     }
     if (HloAsyncInstruction::ClassOf(curr)) {
-      if (curr->operand_count() > 0 &&
+      if ((curr->opcode() == HloOpcode::kAsyncUpdate ||
+           curr->opcode() == HloOpcode::kAsyncDone) &&
+          curr->operand_count() > 0 &&
           FindAsyncChainProducer(curr->mutable_operand(0)) == root_producer) {
         return Cast<HloAsyncInstruction>(curr);
       }
