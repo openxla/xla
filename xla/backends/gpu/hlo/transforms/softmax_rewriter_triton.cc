@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/softmax_rewriter_triton.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -61,6 +62,7 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/layout_util.h"
+#include "xla/primitive_util.h"
 #include "xla/service/decision.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
@@ -362,6 +364,57 @@ EstimateOptimizedHloRunTimeWithoutSoftMaxRewriterTriton(
   return total_run_time;
 }
 
+bool HasContiguousReduction(const HloFusionInstruction& fusion) {
+  for (const HloInstruction* instr :
+       fusion.fused_instructions_computation()->instructions()) {
+    if (instr->opcode() != HloOpcode::kReduce ||
+        instr->dimensions().size() != 1) {
+      continue;
+    }
+    const Shape& operand_shape = instr->operand(0)->shape();
+    int64_t minor_parallel_elements = 1;
+    for (int64_t phys_dim : LayoutUtil::MinorToMajor(operand_shape)) {
+      if (phys_dim == instr->dimensions(0)) {
+        break;
+      }
+      minor_parallel_elements *= operand_shape.dimensions(phys_dim);
+    }
+    if (minor_parallel_elements < 32) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Marks diamonds that feed another matched diamond (e.g. the max and sum
+// diamonds of softmax, or mean and variance diamonds of layernorm).
+std::vector<bool> FindChainedDiamonds(
+    const std::vector<DiamondDescriptor>& diamonds) {
+  absl::flat_hash_map<const HloInstruction*, size_t> root_to_index;
+  root_to_index.reserve(diamonds.size());
+  for (size_t i = 0; i < diamonds.size(); ++i) {
+    root_to_index[diamonds[i].root] = i;
+  }
+  std::vector<bool> is_chained(diamonds.size(), false);
+  for (size_t i = 0; i < diamonds.size(); ++i) {
+    const HloInstruction* curr = diamonds[i].producer;
+    while (curr != nullptr) {
+      if (auto it = root_to_index.find(curr); it != root_to_index.end()) {
+        is_chained[i] = true;
+        is_chained[it->second] = true;
+        break;
+      }
+      if (curr->operand_count() == 1 &&
+          (curr->IsElementwise() || curr->opcode() == HloOpcode::kBitcast)) {
+        curr = curr->operand(0);
+      } else {
+        break;
+      }
+    }
+  }
+  return is_chained;
+}
+
 // Returns an empty `FusionDecision` if the normalization diamond should be
 // fused together. In that case, also chooses and tests the best block level
 // parameters. Otherwise, returns a `FusionDecision` with an explanation why the
@@ -379,7 +432,8 @@ DecideIfShouldFuseAndMaybeSetBlockLevelParameters(
     const HloCostAnalysis::ShapeSizeFunction& shape_size,
     const GpuAliasInfo* alias_info, MLIRContext* mlir_context,
     bool use_cost_model_to_evaluate_fusions,
-    tsl::thread::ThreadPool* thread_pool = nullptr) {
+    tsl::thread::ThreadPool* thread_pool = nullptr,
+    bool is_chained_diamond = false) {
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(normalization_fusion);
 
   ABSL_ASSIGN_OR_RETURN(
@@ -398,6 +452,19 @@ DecideIfShouldFuseAndMaybeSetBlockLevelParameters(
 
   TiledRunTimeData tiled_runtime_data =
       std::get<TiledRunTimeData>(std::move(tiled_runtime_data_or));
+
+  // Chained diamonds (e.g. softmax max + sum) whose contiguous reductions must
+  // be loop-tiled cannot be cleanly merged into a single non-nested loop by
+  // PriorityFusion; emitting them as separate Triton kernels materializes the
+  // full f32 intermediate and regresses over the native multi-kernel reduction.
+  if (is_chained_diamond &&
+      !tiled_runtime_data.block_level_parameters.sequential_tile_sizes
+           .empty() &&
+      HasContiguousReduction(*normalization_fusion)) {
+    return FusionDecision::Forbid(
+        "Chained normalization diamond requires contiguous reduction loop "
+        "tiling.");
+  }
 
   if (use_cost_model_to_evaluate_fusions) {
     ABSL_ASSIGN_OR_RETURN(
@@ -443,18 +510,20 @@ absl::StatusOr<bool> MaybeFuseDiamondImpl(
     const HloCostAnalysis::ShapeSizeFunction& shape_size,
     const GpuAliasInfo* alias_info, MLIRContext* mlir_context,
     bool use_cost_model_to_evaluate_fusions,
-    tsl::thread::ThreadPool* thread_pool = nullptr) {
+    tsl::thread::ThreadPool* thread_pool = nullptr,
+    bool is_chained_diamond = false) {
   ABSL_ASSIGN_OR_RETURN(HloFusionInstruction * normalization_fusion,
                         MakeFusionForDiamond(diamond));
   HloInstruction* root = diamond.root;
 
   VLOG(2) << "MaybeFuseDiamondImpl: " << normalization_fusion->ToString();
 
-  ABSL_ASSIGN_OR_RETURN(FusionDecision fusion_decision,
-                        DecideIfShouldFuseAndMaybeSetBlockLevelParameters(
-                            normalization_fusion, indexing_performance_model,
-                            device_info, shape_size, alias_info, mlir_context,
-                            use_cost_model_to_evaluate_fusions, thread_pool));
+  ABSL_ASSIGN_OR_RETURN(
+      FusionDecision fusion_decision,
+      DecideIfShouldFuseAndMaybeSetBlockLevelParameters(
+          normalization_fusion, indexing_performance_model, device_info,
+          shape_size, alias_info, mlir_context,
+          use_cost_model_to_evaluate_fusions, thread_pool, is_chained_diamond));
 
   if (fusion_decision.IsForbidden()) {
     VLOG(2) << "Not fusing: " << fusion_decision.Explain();
@@ -664,6 +733,19 @@ DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamondImpl(
     return FusionDecision::Forbid("Unsupported root-producer connection.");
   }
 
+  // If the diamond's LCA producer is a widening convert whose only two users
+  // are the two branches of this diamond (e.g. bf16 -> f32 before RMSNorm or
+  // softmax), include the convert inside the diamond so the profitability cost
+  // model accounts for the narrower input element type.
+  if (producer->opcode() == HloOpcode::kConvert &&
+      producer->user_count() == 2 && !producer->IsRoot() &&
+      !producer->HasControlDependencies() &&
+      IsTritonSupportedInstructionForFusion(*producer, cc) &&
+      primitive_util::BitWidth(producer->operand(0)->shape().element_type()) <
+          primitive_util::BitWidth(producer->shape().element_type())) {
+    producer = producer->mutable_operand(0);
+  }
+
   VLOG(2) << "Matched Softmax diamond with: ";
   VLOG(2) << "root: " << instr->ToString();
   VLOG(2) << "producer: " << producer->ToString();
@@ -747,14 +829,26 @@ absl::StatusOr<bool> SoftmaxRewriterTriton::RunImpl(
   ABSL_ASSIGN_OR_RETURN(
       std::vector<DiamondDescriptor> diamonds,
       FindAllFusibleNormalizationDiamonds(*module, execution_threads));
+  const std::vector<bool> is_chained = FindChainedDiamonds(diamonds);
 
   bool changed = false;
   // The diamonds must be emitted in reverse order, to make sure that producer
   // instructions are emitted correctly when the root of diamond n is exactly
   // the producer of diamond n+1.
-  for (auto diamond = diamonds.rbegin(); diamond != diamonds.rend();
-       ++diamond) {
-    auto fused_statusor = MaybeFuseNormalizationDiamond(*diamond);
+  for (size_t idx = diamonds.size(); idx-- > 0;) {
+    const DiamondDescriptor& diamond = diamonds[idx];
+    HloFusionAnalysisCache fusion_analysis_cache(device_info_);
+    GpuPerformanceModelWithIndexingAnalysis indexing_performance_model(
+        &device_info_, &fusion_analysis_cache, shape_size_, mlir_context_,
+        diamond.root->GetModule()
+            ->config()
+            .debug_options()
+            .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
+        mlir_context_pool_);
+    auto fused_statusor = MaybeFuseDiamondImpl(
+        diamond, indexing_performance_model, device_info_, shape_size_,
+        alias_info_, mlir_context_, use_cost_model_to_evaluate_fusions_,
+        thread_pool_, is_chained[idx]);
     if (!fused_statusor.ok()) {
       VLOG(2) << "MaybeFuseNormalizationDiamond failed: "
               << fused_statusor.status();

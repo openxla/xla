@@ -3814,13 +3814,31 @@ ENTRY main {
                  Field(&BlockLevelParameters::sequential_tile_sizes, matcher));
   };
 
-  // Contiguous reductions are kept untiled.
+  // Contiguous reductions that fit in registers are kept untiled.
   EXPECT_THAT(get_top_k(128, 256, /*reduce_dim=*/1),
               Each(seq_tiles_are(IsEmpty())));
   EXPECT_THAT(get_top_k(128, 192, /*reduce_dim=*/1),
               Each(seq_tiles_are(IsEmpty())));
-  EXPECT_THAT(get_top_k(16, 65536, /*reduce_dim=*/1),
-              Each(seq_tiles_are(IsEmpty())));
+  EXPECT_THAT(get_top_k(16, 16384, /*reduce_dim=*/1),
+              AllOf(Not(IsEmpty()), Each(seq_tiles_are(IsEmpty()))));
+
+  // Small-batch contiguous reductions that exceed the register budget (up to
+  // 4 loop iterations) are loop-tiled so they remain fusible.
+  EXPECT_THAT(
+      get_top_k(16, 32768, /*reduce_dim=*/1),
+      AllOf(Not(IsEmpty()),
+            Each(seq_tiles_are(AnyOf(ElementsAre(16384), ElementsAre(8192))))));
+  EXPECT_THAT(
+      get_top_k(16, 65536, /*reduce_dim=*/1),
+      AllOf(Not(IsEmpty()),
+            Each(seq_tiles_are(AnyOf(ElementsAre(16384), ElementsAre(8192))))));
+
+  // Large-batch, very long (> 4x max tile), or low-precision non-min/max
+  // contiguous reductions are not loop-tiled (yielding no register-fitting
+  // tilings when untiled exceeds registers).
+  EXPECT_THAT(get_top_k(128, 32768, /*reduce_dim=*/1), IsEmpty());
+  EXPECT_THAT(get_top_k(16, 262144, /*reduce_dim=*/1), IsEmpty());
+  EXPECT_THAT(get_top_k(16, 32768, /*reduce_dim=*/1, "bf16", "add"), IsEmpty());
 
   // Strided reduction with reduction_size > 64 and minor_parallel >= 32 is
   // tiled at 1/16 of the reduction size or left untiled. All the dimensions
