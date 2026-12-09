@@ -531,14 +531,22 @@ onednn_cc_test(
     shard_count = 8,
     deps = [
         "//xla:error_spec",
+        "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:test",
         "//xla/service:cpu_plugin",
+        "//xla/service/cpu:backend_config_proto_cc",
+        "//xla/backends/cpu/transforms:onednn_contraction_rewriter",
+        "//xla/service/cpu:onednn_matmul",
         "//xla/service/cpu:onednn_util",
         "//xla/tests:hlo_interpreter_reference_mixin",
         "//xla/tests:hlo_test_base",
         "//xla/tests:pjrt_cpu_client_registry",
         "//xla/tests:xla_internal_test_main",
+        "//xla/tsl/mkl:onednn",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/strings",
+        "@tsl//tsl/platform:platform_port",
     ],
 )
 

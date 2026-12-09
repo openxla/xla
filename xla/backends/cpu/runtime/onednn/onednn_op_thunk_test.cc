@@ -19,6 +19,10 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/casts.h"
+#include "absl/cleanup/cleanup.h"
+#include "gmock/gmock.h"
+#include "oneapi/dnnl/dnnl.hpp"
+#include "oneapi/dnnl/dnnl_threadpool.h"
 #include "xla/array2d.h"
 #include "xla/backends/cpu/runtime/buffer_allocations.h"
 #include "xla/backends/cpu/runtime/thunk.h"
@@ -32,6 +36,7 @@ limitations under the License.
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/tsl/platform/threadpool.h"
+#include "xla/types.h"
 
 #define EIGEN_USE_THREADS
 #include "unsupported/Eigen/CXX11/Tensor"
@@ -109,6 +114,75 @@ TEST(OneDnnOpThunkTest, SimpleOneDnnMatMulThunk) {
 
   // Load output and verify
   EXPECT_EQ(out_literal, expected);
+}
+
+TEST(OneDnnOpThunkTest, PackedMatMulWithUndersizedScratch) {
+  constexpr int64_t kDim = 512;
+  constexpr int64_t kPlannedBytes = 1;
+  constexpr int kThreads = 8;
+  constexpr uint8_t kCanary = 0xA5;
+  int original_concurrency;
+  ASSERT_EQ(dnnl_threadpool_interop_get_max_concurrency(&original_concurrency),
+            dnnl_success);
+  absl::Cleanup restore = [original_concurrency] {
+    EXPECT_EQ(dnnl_threadpool_interop_set_max_concurrency(original_concurrency),
+              dnnl_success);
+  };
+  ASSERT_EQ(dnnl_threadpool_interop_set_max_concurrency(kThreads),
+            dnnl_success);
+  using Tag = dnnl::memory::format_tag;
+  using Type = dnnl::memory::data_type;
+  dnnl::engine engine(dnnl::engine::kind::cpu, 0);
+  dnnl::primitive_attr attrs;
+  attrs.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+  const dnnl::memory::desc plain({kDim, kDim}, Type::bf16, Tag::ab);
+  const dnnl::matmul::primitive_desc pd(
+      engine, plain, {{kDim, kDim}, Type::bf16, Tag::any}, plain, attrs,
+      /*allow_empty=*/true);
+  if (!pd || pd.scratchpad_desc().get_size() <= kPlannedBytes) {
+    GTEST_SKIP() << "Requires a packed BF16 matmul with execution scratch.";
+  }
+  const int64_t required_bytes = pd.scratchpad_desc().get_size();
+  Literal input =
+      LiteralUtil::CreateFullWithDescendingLayout({kDim, kDim}, bfloat16(1));
+  Literal output(input.shape());
+  const auto packed_md = pd.weights_desc();
+  const int64_t packed_elements = packed_md.get_size() / sizeof(bfloat16);
+  Literal packed(ShapeUtil::MakeShape(BF16, {packed_elements}));
+  // Keep enough backing storage to catch writes even if fallback is broken.
+  Literal scratch =
+      LiteralUtil::CreateFullWithDescendingLayout({required_bytes}, kCanary);
+  dnnl::memory src(plain, engine, input.untyped_data());
+  dnnl::memory dst(packed_md, engine, packed.untyped_data());
+  dnnl::stream stream(engine);
+  dnnl::reorder(src, dst).execute(stream, src, dst);
+  stream.wait();
+
+  auto [lhs, rhs, out, tmp] =
+      CreateBufferAllocation(input, packed, output, scratch);
+  OneDnnOpThunk::OpBuffers buffers{
+      .arguments_buffers = {CreateBufferAllocationSlice(lhs),
+                            CreateBufferAllocationSlice(rhs)},
+      .arguments_shapes = {input.shape(), packed.shape()},
+      .results_buffers = {CreateBufferAllocationSlice(out),
+                          CreateBufferAllocationSlice(tmp, 0, kPlannedBytes)},
+      .results_shapes = {output.shape(),
+                         ShapeUtil::MakeShape(U8, {kPlannedBytes})}};
+  OneDnnMatMulConfig config;
+  config.mutable_optimization_config()->set_weights_prepacked(true);
+  config.mutable_optimization_config()->set_user_scratchpad(true);
+  ASSERT_OK_AND_ASSIGN(auto thunk, OneDnnOpThunk::Create("__onednn$matmul", {},
+                                                         buffers, config));
+
+  auto allocations = CreateBufferAllocations(input, packed, output, scratch);
+  tsl::thread::ThreadPool pool(tsl::Env::Default(), "matmul", kThreads);
+  Eigen::ThreadPoolDevice device(pool.AsEigenThreadPool(), kThreads);
+  auto event = thunk->Execute(
+      {.buffer_allocations = &allocations, .intra_op_threadpool = &device});
+  tsl::BlockUntilReady(event);
+  ASSERT_FALSE(event.IsError()) << event.GetError();
+  EXPECT_THAT(output.data<bfloat16>(), ::testing::Each(bfloat16(kDim)));
+  EXPECT_THAT(scratch.data<uint8_t>(), ::testing::Each(kCanary));
 }
 
 // Small 2D NHWC convolution test for OneDnnOpThunk.
