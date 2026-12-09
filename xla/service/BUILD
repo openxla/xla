@@ -4529,7 +4529,7 @@ cc_library(
     srcs = ["shaped_slice.cc"],
     hdrs = ["shaped_slice.h"],
     deps = [
-        ":buffer_assignment",
+        ":buffer_allocation",
         ":shaped_slice_proto_cc",
         "//xla:shape_util",
         "//xla/tsl/platform:statusor",
@@ -4544,7 +4544,7 @@ xla_cc_test(
     name = "shaped_slice_test",
     srcs = ["shaped_slice_test.cc"],
     deps = [
-        ":buffer_assignment",
+        ":buffer_allocation",
         ":shaped_slice",
         ":shaped_slice_proto_cc",
         "//xla:shape_util",
