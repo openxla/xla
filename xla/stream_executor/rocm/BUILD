@@ -845,6 +845,7 @@ xla_test(
         ":rocblas_plugin",  # buildcleaner: keep
         ":rocm_platform",  # buildcleaner: keep
         "//xla:shape_util",
+        "//xla:types",
         "//xla:xla_data_proto_cc",
         "//xla/stream_executor:blas",
         "//xla/stream_executor:device_address",

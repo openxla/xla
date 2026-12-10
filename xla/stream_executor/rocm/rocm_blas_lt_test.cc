@@ -13,9 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -23,6 +20,8 @@ limitations under the License.
 #include <type_traits>
 #include <vector>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -37,6 +36,7 @@ limitations under the License.
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/platform/env.h"
+#include "xla/types.h"
 #include "xla/xla_data.pb.h"
 
 namespace stream_executor::gpu {
@@ -250,6 +250,96 @@ class RocmBlasLtTest : public ::testing::Test {
     return h_result;
   }
 
+  // GELU_AUX: A is 0.25, B is 0.125, so the pre-activation is k / 32 = 2.
+  // D must hold gelu(2) and the aux output must hold the pre-activation.
+  template <typename T>
+  void RunGeluAuxGemm() {
+    xla::PrimitiveType type = xla::primitive_util::NativeToPrimitiveType<T>();
+    const int64_t m = 512, n = 256, k = 64;
+
+    gpu::MatrixLayout a_layout(type, m, k,
+                               gpu::MatrixLayout::Order::kColumnMajor);
+    gpu::MatrixLayout b_layout(type, k, n,
+                               gpu::MatrixLayout::Order::kColumnMajor);
+    gpu::MatrixLayout c_layout(type, m, n,
+                               gpu::MatrixLayout::Order::kColumnMajor);
+
+    gpu::GemmConfig cfg = {
+        a_layout,                         // lhs_layout
+        b_layout,                         // rhs_layout
+        c_layout,                         // c_layout
+        c_layout,                         // output_layout
+        {1.0, 0.0},                       // alpha
+        0.0,                              // beta
+        0,                                // compute_precision
+        xla::PrecisionConfig::ALG_UNSET,  // precision_algorithm
+        std::nullopt,                     // algorithm
+        false,                            // grad_x
+        false,                            // grad_y
+        gpu::ScaleMode::kNone,            // scale_mode
+        blas::ComputationType::kF32       // compute_type
+    };
+
+    ASSERT_OK_AND_ASSIGN(
+        auto plan,
+        blas_lt_->GetMatmulPlan(cfg, gpu::BlasLt::Epilogue::kGELUWithAux));
+
+    const size_t workspace_size = 32 * 1024 * 1024;  // 32 MB
+    ASSERT_OK_AND_ASSIGN(auto algorithms,
+                         plan->GetAlgorithms(128, workspace_size));
+    ASSERT_FALSE(algorithms.empty());
+    ASSERT_OK(plan->SetAlgorithm(algorithms[0]));
+
+    std::vector<T> h_a(m * k, static_cast<T>(0.25f));
+    std::vector<T> h_b(k * n, static_cast<T>(0.125f));
+
+    DeviceAddress<T> d_a = executor_->AllocateArray<T>(h_a.size());
+    DeviceAddress<T> d_b = executor_->AllocateArray<T>(h_b.size());
+    DeviceAddress<T> d_d = executor_->AllocateArray<T>(m * n);
+    DeviceAddress<T> d_aux = executor_->AllocateArray<T>(m * n);
+    DeviceAddressBase workspace = executor_->Allocate(workspace_size);
+    DeviceAddressHandle a_keep(executor_, d_a);
+    DeviceAddressHandle b_keep(executor_, d_b);
+    DeviceAddressHandle d_keep(executor_, d_d);
+    DeviceAddressHandle aux_keep(executor_, d_aux);
+    DeviceAddressHandle workspace_keep(executor_, workspace);
+
+    ASSERT_OK(stream_->Memcpy(&d_a, h_a.data(), h_a.size() * sizeof(T)));
+    ASSERT_OK(stream_->Memcpy(&d_b, h_b.data(), h_b.size() * sizeof(T)));
+    ASSERT_OK(stream_->MemZero(&d_d, m * n * sizeof(T)));
+    ASSERT_OK(stream_->MemZero(&d_aux, m * n * sizeof(T)));
+
+    gpu::BlasLt::MemoryArgs args{
+        /*a=*/d_a,
+        /*b=*/d_b,
+        /*c=*/d_d,
+        /*d=*/d_d,
+        /*bias=*/DeviceAddressBase{},
+        /*aux=*/d_aux,
+        /*a_scale=*/DeviceAddressBase{},
+        /*b_scale=*/DeviceAddressBase{},
+        /*c_scale=*/DeviceAddressBase{},
+        /*d_scale=*/DeviceAddressBase{},
+        /*d_amax=*/{DeviceAddressBase{}},
+        workspace,
+        /*scratch_allocator=*/nullptr,
+    };
+
+    ASSERT_OK(plan->ExecuteOnStream(stream_.get(), args, nullptr));
+
+    std::vector<T> h_d(m * n), h_aux(m * n);
+    ASSERT_OK(stream_->Memcpy(h_d.data(), d_d, h_d.size() * sizeof(T)));
+    ASSERT_OK(stream_->Memcpy(h_aux.data(), d_aux, h_aux.size() * sizeof(T)));
+    ASSERT_OK(stream_->BlockHostUntilDone());
+
+    // gelu(2) with the tanh approximation.
+    const float gelu_2 = 1.9545977f;
+    for (int64_t i = 0; i < m * n; ++i) {
+      ASSERT_NEAR(static_cast<float>(h_d[i]), gelu_2, 2e-2) << "at index " << i;
+      ASSERT_FLOAT_EQ(static_cast<float>(h_aux[i]), 2.0f) << "at index " << i;
+    }
+  }
+
   Platform* platform_ = nullptr;
   StreamExecutor* executor_ = nullptr;
   std::unique_ptr<Stream> stream_;
@@ -404,6 +494,10 @@ TEST_F(RocmBlasLtTest, BlockScaledGemmGetAlgorithms) {
   }
   ASSERT_OK(plan->SetAlgorithm((*algorithms)[0]));
 }
+
+TEST_F(RocmBlasLtTest, BF16GeluAuxGemm) { RunGeluAuxGemm<xla::bfloat16>(); }
+
+TEST_F(RocmBlasLtTest, F16GeluAuxGemm) { RunGeluAuxGemm<xla::half>(); }
 
 }  // namespace
 }  // namespace stream_executor::gpu

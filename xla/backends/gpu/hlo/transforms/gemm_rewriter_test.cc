@@ -1922,9 +1922,6 @@ ENTRY test {
 }
 
 TEST_F(CublasLtGemmRewriteTest, ApproxGeluActivationWithAux) {
-  if (IsRocm()) {
-    GTEST_SKIP() << "TODO: Unsupported blas-lt epilogue on ROCM";
-  }
   if (IsSycl()) {
     GTEST_SKIP() << "TODO: BIAS_GELU_AUX epilogue not yet supported on SYCL";
   }
@@ -1986,9 +1983,6 @@ ENTRY test {
 
 TEST_F(CublasLtGemmRewriteTest,
        ApproxGeluActivationWithAuxAndBitcastAndExtraBitcastUser) {
-  if (IsRocm()) {
-    GTEST_SKIP() << "TODO: Unsupported blas-lt epilogue on ROCM";
-  }
   if (IsSycl()) {
     GTEST_SKIP()
         << "TODO: Unsupported blas-lt epilogue not yet supported on SYCL";
@@ -2058,9 +2052,6 @@ ENTRY test {
 
 TEST_F(CublasLtGemmRewriteTest,
        ApproxGeluActivationWithAuxAndBitcastAndExtraDotUser) {
-  if (IsRocm()) {
-    GTEST_SKIP() << "TODO: Unsupported blas-lt epilogue on ROCM";
-  }
   if (IsSycl()) {
     GTEST_SKIP()
         << "TODO: Unsupported blas-lt epilogue not yet supported on SYCL";
@@ -2127,10 +2118,52 @@ ENTRY test {
       )");
 }
 
-TEST_F(CublasLtGemmRewriteTest, VectorBiasThenApproxGeluActivationWithAux) {
-  if (IsRocm()) {
-    GTEST_SKIP() << "TODO: Unsupported blas-lt epilogue on ROCM";
+TEST_F(CublasLtGemmRewriteTest, ApproxGeluActivationWithAuxBF16) {
+  if (IsSycl()) {
+    GTEST_SKIP() << "TODO: BIAS_GELU_AUX epilogue not yet supported on SYCL";
   }
+  const char* hlo_text = R"(
+HloModule test
+
+ENTRY test {
+  x = bf16[16,32] parameter(0)
+  y = bf16[32,64] parameter(1)
+  dot = bf16[16,64] dot(x, y), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  mul.0 = bf16[16,64] multiply(dot, dot)
+  mul.1 = bf16[16,64] multiply(dot, mul.0)
+  const.0 = bf16[] constant(0.044715)
+  bcast.0 = bf16[16,64] broadcast(const.0), dimensions={}
+  mul.2 = bf16[16,64] multiply(mul.1, bcast.0)
+  add.0 = bf16[16,64] add(dot, mul.2)
+  const.1 = bf16[] constant(0.797884583)
+  bcast.1 = bf16[16,64] broadcast(const.1), dimensions={}
+  mul.3 = bf16[16,64] multiply(add.0, bcast.1)
+  tanh = bf16[16,64] tanh(mul.3)
+  const.2 = bf16[] constant(1)
+  bcast.2 = bf16[16,64] broadcast(const.2), dimensions={}
+  add.2 = bf16[16,64] add(tanh, bcast.2)
+  const.3 = bf16[] constant(0.5)
+  bcast.3 = bf16[16,64] broadcast(const.3), dimensions={}
+  mul.4 = bf16[16,64] multiply(add.2, bcast.3)
+  mul.5 = bf16[16,64] multiply(dot, mul.4)
+  ROOT out = (bf16[16,64], bf16[16,64]) tuple(mul.5, dot)
+}
+
+)";
+
+  // Run end to end so that the bf16 GELU_AUX matmul (output and aux output) is
+  // actually executed and compared against the reference. The tolerance is
+  // loose enough for bf16 rounding differences between the fused epilogue
+  // (computed in f32) and the reference (rounded after every op).
+  EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{2e-2, 2e-2}));
+  MatchOptimizedHlo(hlo_text,
+                    R"(
+; CHECK:         custom_call_target="__cublas$lt$matmul"
+; CHECK:         "epilogue":"GELU_AUX"
+      )");
+}
+
+TEST_F(CublasLtGemmRewriteTest, VectorBiasThenApproxGeluActivationWithAux) {
   if (IsSycl()) {
     GTEST_SKIP() << "TODO: BIAS_GELU_AUX epilogue not yet supported on SYCL";
   }

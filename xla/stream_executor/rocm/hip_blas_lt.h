@@ -77,6 +77,7 @@ class BlasLt : public gpu::BlasLt {
     hipblasComputeType_t compute_type() const { return compute_type_; }
     hipDataType scale_type() const { return datatype_; }
     bool has_bias_epilogue() const { return has_bias_epilogue_; }
+    bool has_aux_epilogue() const { return has_aux_epilogue_; }
     gpu::ScaleMode scale_mode() const { return scale_mode_; }
     hipblasPointerMode_t pointer_mode() const {
       return HIPBLAS_POINTER_MODE_HOST;
@@ -85,18 +86,20 @@ class BlasLt : public gpu::BlasLt {
 
    private:
     MatmulDesc(hipblasLtMatmulDesc_t handle, hipblasComputeType_t compute_type,
-               hipDataType datatype, bool bias_epilogue,
+               hipDataType datatype, bool bias_epilogue, bool aux_epilogue,
                gpu::ScaleMode scale_mode)
         : handle_(handle, hipblasLtMatmulDescDestroy),
           compute_type_(compute_type),
           datatype_(datatype),
           has_bias_epilogue_(bias_epilogue),
+          has_aux_epilogue_(aux_epilogue),
           scale_mode_(scale_mode) {}
 
     Owned<hipblasLtMatmulDesc_t> handle_;
     hipblasComputeType_t compute_type_;
     hipDataType datatype_;
     bool has_bias_epilogue_;
+    bool has_aux_epilogue_;
     gpu::ScaleMode scale_mode_;
   };
 
