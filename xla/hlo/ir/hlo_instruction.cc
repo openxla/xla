@@ -2631,6 +2631,31 @@ void HloInstruction::set_single_sharding(const HloSharding& sharding) {
   }
 }
 
+void HloInstruction::StripStaleWindowBoundsAttrs(const HloInstruction& source) {
+  if (!has_any_frontend_attribute(
+          {kOutputWindowBoundsAttr, kKernelWindowBoundsAttr})) {
+    return;
+  }
+  const bool output_shape_same =
+      ShapeUtil::CompatibleIgnoringElementType(source.shape(), shape());
+  if (source.opcode() == opcode() && output_shape_same &&
+      absl::c_equal(source.operands(), operands(),
+                    [](const HloInstruction* a, const HloInstruction* b) {
+                      return ShapeUtil::CompatibleIgnoringElementType(
+                          a->shape(), b->shape());
+                    })) {
+    return;
+  }
+  erase_frontend_attribute(kKernelWindowBoundsAttr);
+  // Elementwise output_window_bounds depend only on the output shape, so keep
+  // them across elementwise-to-elementwise rewrites (e.g. subtract -> add or
+  // multiply -> negate) that leave the output shape unchanged.
+  if (!output_shape_same || !IsOpElementwise(source.opcode()) ||
+      !IsOpElementwise(opcode())) {
+    erase_frontend_attribute(kOutputWindowBoundsAttr);
+  }
+}
+
 void HloInstruction::SetupDerivedInstruction(
     HloInstruction* derived_instruction) const {
   if (!ShapeUtil::CompatibleKind(shape(), derived_instruction->shape())) {
@@ -2653,6 +2678,7 @@ void HloInstruction::SetupDerivedInstruction(
     derived_instruction->set_frontend_attributes(frontend_attributes());
     // Offload annotations should not be implicitly derived.
     derived_instruction->erase_frontend_attribute(kXlaComputeTypeAttr);
+    derived_instruction->StripStaleWindowBoundsAttrs(*this);
     derived_instruction->set_statistics_viz(statistics_viz());
   } else if (derived_instruction->has_rare()) {
     derived_instruction->set_result_accuracy(ResultAccuracy());
@@ -3108,10 +3134,16 @@ std::unique_ptr<HloInstruction> HloInstruction::CloneWithNewOperands(
     default:
       CHECK(0) << "Unsupported opcode: " << opcode_;
   }
-  // SetupDerivedInstruction will setup the precision_config_ field.
+  // SetupDerivedInstruction will setup the precision_config_ field and copy
+  // frontend attributes while stripping stale window bounds and
+  // kXlaComputeTypeAttr. Cloning preserves offload annotations, so restore
+  // kXlaComputeTypeAttr if present.
   SetupDerivedInstruction(clone.get());
   clone->backend_config_ = backend_config_;
-  clone->set_frontend_attributes(frontend_attributes());
+  if (std::optional<std::string> compute_type =
+          get_frontend_attribute(kXlaComputeTypeAttr)) {
+    clone->set_frontend_attribute(kXlaComputeTypeAttr, *compute_type);
+  }
   // The new instruction's name will be uniquified when it's added to a
   // computation.
   clone->SetAndSanitizeName(name());

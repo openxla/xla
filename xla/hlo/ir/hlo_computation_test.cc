@@ -41,6 +41,7 @@ limitations under the License.
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/side_effect_util.h"
 #include "xla/tsl/platform/test_benchmark.h"
 #include "xla/xla_data.pb.h"
 
@@ -958,6 +959,85 @@ ENTRY non_async_comp {
   // Collective group computations are not restricted.
   EXPECT_FALSE(module->GetComputationWithName("collectives_group_comp")
                    ->IsRestrictedAsyncComputation());
+}
+
+TEST_F(HLOComputationTest, ReplaceInstructionStripsStaleWindowBounds) {
+  constexpr absl::string_view kHlo = R"(
+HloModule main
+ENTRY main {
+  p0 = f32[8,16] parameter(0)
+  p1 = f32[16,32] parameter(1)
+  p0_k8 = f32[8,8] parameter(2)
+  p1_k8 = f32[8,32] parameter(3)
+  dot_same = f32[8,32] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0},
+      frontend_attributes={output_window_bounds="1,1",kernel_window_bounds="2,1",buffering_level="3"}
+  dot_only_bounds = f32[8,32] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0},
+      frontend_attributes={output_window_bounds="1,1",kernel_window_bounds="2,1"}
+  dot_direct_replace = f32[8,32] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0},
+      frontend_attributes={output_window_bounds="1,1",kernel_window_bounds="2,1",buffering_level="3"}
+  ROOT out = (f32[8,32], f32[8,32], f32[8,32], f32[8,8], f32[8,32])
+      tuple(dot_same, dot_only_bounds, dot_direct_replace, p0_k8, p1_k8)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* entry = module->entry_computation();
+  HloInstruction* p0 = entry->parameter_instruction(0);
+  HloInstruction* p1 = entry->parameter_instruction(1);
+  HloInstruction* p0_k8 = entry->parameter_instruction(2);
+  HloInstruction* p1_k8 = entry->parameter_instruction(3);
+  HloInstruction* dot_same = entry->GetInstructionWithName("dot_same");
+  HloInstruction* dot_only_bounds =
+      entry->GetInstructionWithName("dot_only_bounds");
+  HloInstruction* dot_direct_replace =
+      entry->GetInstructionWithName("dot_direct_replace");
+
+  // Replacing with a same-opcode, same-shape instruction preserves window
+  // bounds and buffering_level.
+  HloInstruction* same_replacement =
+      entry->AddInstruction(HloInstruction::CreateDot(
+          dot_same->shape(), p0, p1, dot_same->dot_dimension_numbers(),
+          dot_same->precision_config()));
+  ASSERT_OK(entry->ReplaceInstruction(dot_same, same_replacement));
+  EXPECT_EQ(same_replacement->get_frontend_attribute(kOutputWindowBoundsAttr),
+            "1,1");
+  EXPECT_EQ(same_replacement->get_frontend_attribute(kKernelWindowBoundsAttr),
+            "2,1");
+  EXPECT_EQ(same_replacement->get_frontend_attribute(kBufferingLevelAttr), "3");
+
+  // SetupDerivedInstruction followed by ReplaceInstruction must not resurrect
+  // stripped bounds even when window bounds were the only frontend attributes.
+  HloInstruction* resized_dot = entry->AddInstruction(
+      HloInstruction::CreateDot(dot_only_bounds->shape(), p0_k8, p1_k8,
+                                dot_only_bounds->dot_dimension_numbers(),
+                                dot_only_bounds->precision_config()));
+  dot_only_bounds->SetupDerivedInstruction(resized_dot);
+  ASSERT_OK(entry->ReplaceInstruction(dot_only_bounds, resized_dot));
+  EXPECT_FALSE(resized_dot->has_any_frontend_attribute(
+      {kOutputWindowBoundsAttr, kKernelWindowBoundsAttr}));
+
+  // Direct ReplaceInstruction onto a different opcode strips window bounds
+  // while preserving buffering_level.
+  HloInstruction* replacement_neg =
+      entry->AddInstruction(HloInstruction::CreateUnary(
+          dot_direct_replace->shape(), HloOpcode::kNegate, same_replacement));
+  ASSERT_OK(entry->ReplaceInstruction(dot_direct_replace, replacement_neg));
+  EXPECT_FALSE(replacement_neg->has_any_frontend_attribute(
+      {kOutputWindowBoundsAttr, kKernelWindowBoundsAttr}));
+  EXPECT_EQ(replacement_neg->get_frontend_attribute(kBufferingLevelAttr), "3");
+
+  // Replacing an elementwise op with another same-shape elementwise op keeps
+  // output_window_bounds while dropping kernel_window_bounds.
+  HloInstruction* sub = entry->AddInstruction(
+      HloInstruction::CreateBinary(p0->shape(), HloOpcode::kSubtract, p0, p0));
+  sub->set_frontend_attribute(kOutputWindowBoundsAttr, "1,1");
+  sub->set_frontend_attribute(kKernelWindowBoundsAttr, "2,1");
+  sub->set_frontend_attribute(kBufferingLevelAttr, "3");
+  HloInstruction* add = entry->AddInstruction(
+      HloInstruction::CreateBinary(p0->shape(), HloOpcode::kAdd, p0, p0));
+  ASSERT_OK(entry->ReplaceInstruction(sub, add));
+  EXPECT_EQ(add->get_frontend_attribute(kOutputWindowBoundsAttr), "1,1");
+  EXPECT_FALSE(add->has_frontend_attribute(kKernelWindowBoundsAttr));
+  EXPECT_EQ(add->get_frontend_attribute(kBufferingLevelAttr), "3");
 }
 
 std::unique_ptr<HloComputation> MakeAddChainComputation(
