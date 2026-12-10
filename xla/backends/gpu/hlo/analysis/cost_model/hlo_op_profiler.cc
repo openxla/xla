@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/hlo_op_profiler.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <random>
@@ -23,6 +24,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_set.h"
@@ -37,13 +39,18 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/hlo_op_profile.pb.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/literal.h"
+#include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_executable.h"
 #include "xla/primitive_util.h"
 #include "xla/service/hlo_module_config.h"
+#include "xla/service/hlo_runner.h"
 #include "xla/service/hlo_runner_interface.h"
 #include "xla/service/hlo_verifier.h"
 #include "xla/shape.h"
+#include "xla/shape_layout.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/tests/test_utils.h"
@@ -271,6 +278,51 @@ const absl::flat_hash_set<HloOpcode>& HloOpProfiler::TooFastToMeasure() {
   return module;
 }
 
+// Returns the median GPU time of `executable` from GPU events around each run.
+// Inputs stay on the device, so a run queues no transfers on other streams.
+static absl::StatusOr<absl::Duration> MeasureWithExecutionProfile(
+    HloRunner& runner, OpaqueExecutable* executable,
+    absl::Span<const Literal> args_small,
+    absl::Span<const Literal> args_large) {
+  ABSL_ASSIGN_OR_RETURN(const HloModule* module,
+                        runner.HloModuleFromWrapped(executable));
+  const std::vector<ShapeLayout>& layouts =
+      module->entry_computation_layout().parameter_layouts();
+  auto to_device = [&](absl::Span<const Literal> args) {
+    std::vector<const Literal*> arg_ptrs;
+    for (const Literal& arg : args) {
+      arg_ptrs.push_back(&arg);
+    }
+    return runner.TransferLiteralsToDefaultDevice(layouts, arg_ptrs);
+  };
+  ABSL_ASSIGN_OR_RETURN(std::vector<std::unique_ptr<PjRtBuffer>> small,
+                        to_device(args_small));
+  ABSL_ASSIGN_OR_RETURN(std::vector<std::unique_ptr<PjRtBuffer>> large,
+                        to_device(args_large));
+
+  // Warmup. Loads the kernel, so the timed runs below can use the delay kernel.
+  ABSL_RETURN_IF_ERROR(
+      runner.ExecuteWithDeviceBuffers(executable, small).status());
+
+  std::vector<int64_t> times_ns;
+  for (int i = 0; i < 10; ++i) {  // Run a few times to reduce noise.
+    for (const std::vector<std::unique_ptr<PjRtBuffer>>* args :
+         {&small, &large}) {
+      ExecutionProfile profile;
+      profile.set_warmup_run_executed(true);
+      ExecuteOptions options;
+      options.execution_profile = &profile;
+      ABSL_RETURN_IF_ERROR(
+          runner.ExecuteWithDeviceBuffers(executable, *args, &options)
+              .status());
+      times_ns.push_back(profile.compute_time_ns());
+    }
+  }
+  absl::c_sort(times_ns);
+  const size_t mid = times_ns.size() / 2;
+  return absl::Nanoseconds((times_ns[mid - 1] + times_ns[mid] + 1) / 2);
+}
+
 absl::StatusOr<absl::Duration> HloOpProfiler::MeasureOpChainDuration(
     HloOpcode op, PrimitiveType data_type, int chain_length) {
   std::unique_ptr<HloModule> module =
@@ -299,6 +351,15 @@ absl::StatusOr<absl::Duration> HloOpProfiler::MeasureOpChainDuration(
                                                  /*run_hlo_passes=*/false));
   if (absl::Now() - t_compile_start > absl::Seconds(10)) {
     return ResourceExhausted("Too slow compilation");
+  }
+
+  // On ROCm, the rocprofiler-sdk kernel tracer can deadlock when a code object
+  // is unloaded.
+  if (dev_info_.gpu_compute_capability().IsRocm()) {
+    if (auto* hlo_runner = dynamic_cast<HloRunner*>(&runner_)) {
+      return MeasureWithExecutionProfile(*hlo_runner, ex.get(), args_small,
+                                         args_large);
+    }
   }
 
   // Warmup.
