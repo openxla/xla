@@ -20,6 +20,10 @@ limitations under the License.
 #ifndef XLA_HLO_BUILDER_LIB_MATH_IMPL_H_
 #define XLA_HLO_BUILDER_LIB_MATH_IMPL_H_
 
+#include <cmath>
+#include <limits>
+#include <utility>
+
 #include "xla/hlo/builder/lib/constants.h"
 #include "xla/hlo/builder/lib/math.h"
 #include "xla/hlo/builder/xla_builder.h"
@@ -158,7 +162,7 @@ namespace math_impl {
 //
 //
 template <typename FloatType>
-XlaOp AsinComplex(XlaOp z) {
+std::pair<XlaOp, XlaOp> AsinAcosKernel(XlaOp z) {
   XlaOp signed_x = Real(z);
   XlaOp x = Abs(signed_x);
   XlaOp signed_y = Imag(z);
@@ -200,12 +204,11 @@ XlaOp AsinComplex(XlaOp z) {
   XlaOp rpxp1 = Add(r, xp1);
   XlaOp smxm1 = Sub(s, xm1);
   XlaOp spxm1 = Add(s, xm1);
-  XlaOp real = Atan2(
-      signed_x,
+  XlaOp w_real =
       Select(Ge(Max(x, y), safe_max), y,
              Select(Le(x, one), Sqrt(Mul(half_apx, Add(Div(yy, rpxp1), smxm1))),
                     Mul(y, Sqrt(Add(Div(half_apx, rpxp1),
-                                    Div(half_apx, spxm1)))))));
+                                    Div(half_apx, spxm1))))));
   XlaOp safe_max_opt =
       Select(Lt(x, ScalarLike(signed_x, (safe_max_) * (1000000000000.0))),
              ScalarLike(signed_x, (safe_max_) * (1e-06)),
@@ -232,12 +235,81 @@ XlaOp AsinComplex(XlaOp z) {
   XlaOp am1 = Select(logical_and_lt_y_safe_min_lt_x_one,
                      Neg(Div(Mul(xp1, xm1), ap1)), x_ge_1_or_not);
   XlaOp sq = Sqrt(Mul(am1, ap1));
-  XlaOp imag = Select(Ge(mx, Select(y_gt_safe_max_opt, safe_max_opt, safe_max)),
-                      Add(Add(ScalarLike(signed_x, std::log(two_)), Log(mx)),
-                          Mul(half, Log1p(Mul(xoy, xoy)))),
-                      Select(logical_and_lt_y_safe_min_lt_x_one, Div(y, sq),
-                             Log1p(Add(am1, sq))));
-  return Complex(real, Select(Lt(signed_y, zero), Neg(imag), imag));
+  XlaOp w_imag = Select(Ge(mx, Select(y_gt_safe_max_opt, safe_max_opt, safe_max)),
+                        Add(Add(ScalarLike(signed_x, std::log(two_)), Log(mx)),
+                            Mul(half, Log1p(Mul(xoy, xoy)))),
+                        Select(logical_and_lt_y_safe_min_lt_x_one, Div(y, sq),
+                               Log1p(Add(am1, sq))));
+  return {w_real, w_imag};
+}
+
+template <typename FloatType>
+XlaOp AsinComplex(XlaOp z) {
+  auto [w_real, w_imag] = AsinAcosKernel<FloatType>(z);
+  XlaOp signed_y = Imag(z);
+  XlaOp zero = ScalarLike(signed_y, 0);
+  return Complex(Atan2(Real(z), w_real),
+                 Select(Lt(signed_y, zero), Neg(w_imag), w_imag));
+}
+
+// Inverse hyperbolic cosine on complex input (CHLO / Hull et al.):
+//   acosh(z) = complex(w.imag, sign(z.imag) * atan2(w.real, z.real))
+// where w = AsinAcosKernel(z).
+template <typename FloatType>
+XlaOp AcoshComplex(XlaOp z) {
+  auto [w_real, w_imag] = AsinAcosKernel<FloatType>(z);
+  XlaOp signed_y = Imag(z);
+  XlaOp zero = ScalarLike(signed_y, 0);
+  XlaOp imag = Atan2(w_real, Real(z));
+  return Complex(w_imag, Select(Lt(signed_y, zero), Neg(imag), imag));
+}
+
+// Inverse hyperbolic tangent on complex input (CHLO / Hull et al.):
+//   real(atanh(x + i*y)) = sign(x) * 0.25 * log1p(4 * |x| / ((1 - |x|)^2 + y^2))
+//   imag(atanh(x + i*y)) = 0.5 * atan2(2 * y, (1 - |x|) * (1 + |x|) - y^2)
+// with overflow-safe branches for |x| or |y| >= (1 / epsneg)^2.
+template <typename FloatType>
+XlaOp AtanhComplex(XlaOp z) {
+  XlaOp x = Real(z);
+  XlaOp y = Imag(z);
+  XlaOp ax = Abs(x);
+  XlaOp ay = Abs(y);
+  XlaOp zero = ScalarLike(x, 0);
+  XlaOp one = ScalarLike(x, 1);
+  XlaOp neg_one = ScalarLike(x, -1);
+  FloatType inv_negeps_val =
+      static_cast<FloatType>(2) / std::numeric_limits<FloatType>::epsilon() +
+      static_cast<FloatType>(2);
+  XlaOp inv_negeps = ScalarLike(x, inv_negeps_val);
+  XlaOp safe_max = Mul(inv_negeps, inv_negeps);
+  XlaOp in_safe_region = And(Lt(ax, safe_max), Lt(ay, safe_max));
+
+  XlaOp naxm1 = Sub(one, ax);
+  XlaOp y2 = Mul(y, y);
+  XlaOp pos_inf = ScalarLike(x, std::numeric_limits<FloatType>::infinity());
+  XlaOp neg_inf = ScalarLike(x, -std::numeric_limits<FloatType>::infinity());
+  XlaOp any_inf = Or(Or(Eq(x, pos_inf), Eq(x, neg_inf)),
+                     Or(Eq(y, pos_inf), Eq(y, neg_inf)));
+  XlaOp safe_arg = Div(ax, Add(Mul(naxm1, naxm1), y2));
+  XlaOp overflow_arg =
+      Select(Lt(Mul(ay, inv_negeps), ax), Div(one, ax),
+             Select(any_inf, zero,
+                    Div(Div(one, Add(Div(ax, y), Div(y, ax))), y)));
+  XlaOp real_sign = Select(Ge(x, zero), one, neg_one);
+  XlaOp real = Mul(
+      Mul(real_sign,
+          Log1p(Mul(ScalarLike(x, 4),
+                    Select(in_safe_region, safe_arg, overflow_arg)))),
+      ScalarLike(x, 0.25));
+
+  XlaOp pi = ScalarLike(x, static_cast<FloatType>(3.14159265358979323846));
+  XlaOp imag_sign = Select(Ge(y, zero), one, neg_one);
+  XlaOp imag = Mul(
+      Select(in_safe_region,
+             Atan2(Add(y, y), Sub(Mul(naxm1, Add(one, ax)), y2)),
+             Mul(imag_sign, pi)),
+      ScalarLike(x, 0.5));
+  return Complex(real, imag);
 }
 
 // Arcus sine on real input:
