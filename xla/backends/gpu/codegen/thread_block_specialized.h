@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -29,13 +30,13 @@ limitations under the License.
 #include "mlir/IR/OwningOpRef.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/stream_executor/device_description.h"
 
 namespace xla::gpu {
@@ -63,7 +64,11 @@ class ThreadBlockSpecializedFusion : public KernelFusionInterface {
     enum class Kind { kLeaf, kHorizontal, kPhased };
     Kind kind = Kind::kLeaf;
     const HloFusionInstruction* fusion = nullptr;
+    bool is_loop = false;
     LaunchDimensions launch_dims;
+    // Upper bound on threads per block for leaf `LoopFusion` sub-kernels,
+    // propagated from the outer CTA width.
+    std::optional<int64_t> max_threads_per_block;
     std::vector<int64_t> input_arg_indices;
     std::vector<int64_t> output_arg_indices;
     std::vector<NestedKernelSpec> children;
@@ -72,7 +77,8 @@ class ThreadBlockSpecializedFusion : public KernelFusionInterface {
   explicit ThreadBlockSpecializedFusion(const HloFusionAnalysis& analysis);
 
   static std::unique_ptr<MlirKernelEmitter> CreateNativeNestedEmitter(
-      const HloFusionAnalysis& nested_analysis);
+      const HloFusionAnalysis& nested_analysis,
+      std::optional<int64_t> max_threads_per_block = std::nullopt);
 
   LaunchDimensions launch_dimensions() const override {
     return root_spec_.launch_dims;

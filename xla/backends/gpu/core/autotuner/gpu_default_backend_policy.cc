@@ -21,7 +21,6 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/status/statusor.h"
-#include "llvm/Support/MathExtras.h"
 #include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/codegen/tiling/tiling_util.h"
@@ -29,6 +28,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -62,39 +62,20 @@ bool IsSlowLoopTransposeFusion(const HloFusionInstruction& fusion) {
   // We use the normalized logical transpose shape so it should be enough to
   // check that the minormost dimension's index within the result is smaller
   // than rank - 2, and that the new minormost dimension is swapped with it.
-  absl::InlinedVector<int64_t, 3> permutation;
-  // This fails for transposes without major-to-minor layout.
-  absl::StatusOr<absl::InlinedVector<int64_t, 3>> normalized_dims =
-      ShapeUtil::GetNormalizedLogicalTransposeShape(
-          root->operand(0)->shape(), root->shape(), root->dimensions(),
-          permutation);
-  if (!normalized_dims.ok()) {
+  absl::StatusOr<NormalizedTranspose> normalized =
+      GetNormalizedLogicalTransposeShape(root->operand(0)->shape(),
+                                         root->shape(), root->dimensions());
+  if (!normalized.ok()) {
     return false;
   }
-  int64_t rank = normalized_dims->size();
-  int64_t result_minormost_dim_in_operand = permutation.back();
-  if (permutation[result_minormost_dim_in_operand] != rank - 1 ||
-      permutation[rank - 1] >= rank - 2) {
+  int64_t rank = normalized->dimensions.size();
+  int64_t result_minormost_dim_in_operand = normalized->permutation.back();
+  if (normalized->permutation[result_minormost_dim_in_operand] != rank - 1 ||
+      normalized->permutation[rank - 1] >= rank - 2) {
     return false;
   }
 
-  // Because of Triton's power-of-two restriction, we're only guaranteed to
-  // handle the bitcast case when the bitcast's minor dimension is a power of
-  // two. This ensures that we can tile it reasonably even if the bitcast's
-  // input has that dimension collapsed. (See comments in `symbolic_tile.cc`
-  // around destructuring summations to understand why this is important.)
-  auto can_bitcast_input_be_tiled_efficiently =
-      [](const HloInstruction* bitcast) {
-        return llvm::isPowerOf2_64(bitcast->shape().dimensions_minor(0));
-      };
-
-  bool is_pure_transpose = Match(root, m::Transpose(m::Parameter()));
-  bool is_bitcasted_transpose_with_power_of_two_minor_dim = Match(
-      root,
-      m::Transpose(m::Bitcast(m::Parameter())
-                       .WithPredicate(can_bitcast_input_be_tiled_efficiently)));
-  return is_pure_transpose ||
-         is_bitcasted_transpose_with_power_of_two_minor_dim;
+  return Match(root, m::Transpose(m::Parameter()));
 }
 
 // Pattern matches reduction fusions that can likely be handled better by

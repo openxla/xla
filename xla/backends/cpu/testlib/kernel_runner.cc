@@ -136,11 +136,11 @@ absl::StatusOr<JitCompiler> KernelRunner::CreateJitCompiler(
       /*target_machine_options=*/
       TargetMachineOptions(debug_options),
       /*fast_math_flags=*/llvm_ir::GetCpuFastMathFlags(config),
-      /*disable_expensive_passes=*/
-      debug_options.xla_llvm_disable_expensive_passes(),
       /*slp_vectorizer_disabled=*/options::SlpVectorizerDisabled(config),
       /*disable_loop_unrolling=*/options::DisableLoopUnrolling(config),
   };
+  ir_compiler_options.msan_enabled = IrCompiler::HostMsanEnabled();
+  ir_compiler_options.msan_track_origins = IrCompiler::HostMsanTrackOrigins();
 
   IrCompiler::CompilationHooks ir_compiler_hooks;
 

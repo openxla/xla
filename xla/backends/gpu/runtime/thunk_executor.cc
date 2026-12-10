@@ -42,7 +42,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/while_loop.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/event.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
@@ -83,6 +83,22 @@ absl::Status ThunkExecutor::Initialize(const Thunk::InitializeParams& params) {
     ABSL_RETURN_IF_ERROR(thunk->Initialize(params));
   }
   return absl::OkStatus();
+}
+
+absl::Status ThunkExecutor::ExecuteOnStreamWithoutTracking(
+    const Thunk::ExecuteParams& params) {
+  struct RestoreTrackers {
+    ProgressTracker* progress = ScopedProgressTracker::installed;
+    ScopedDefinitionTracker::DefinitionTracker* definition =
+        ScopedDefinitionTracker::installed;
+    ~RestoreTrackers() {
+      ScopedProgressTracker::installed = progress;
+      ScopedDefinitionTracker::installed = definition;
+    }
+  } restore_trackers;
+  ScopedProgressTracker::installed = nullptr;
+  ScopedDefinitionTracker::installed = nullptr;
+  return ExecuteOnStream(params);
 }
 
 absl::Status ThunkExecutor::ExecuteOnStream(

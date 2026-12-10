@@ -29,6 +29,7 @@ limitations under the License.
 #include "mlir/IR/AffineMap.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/OwningOpRef.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
@@ -41,7 +42,6 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/runtime/work_dimensions.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/shape.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
@@ -99,7 +99,7 @@ LaunchDimensions LoopFusion::launch_dimensions() const {
   Shape indexing_shape = emitters::LoopFusionKernelEmitter::GetIndexingShape(
       analysis_.fusion_spec());
   auto dims = CalculateLaunchDimensions(indexing_shape, analysis_.device_info(),
-                                        unroll_factor_);
+                                        unroll_factor_, max_threads_per_block_);
   const auto& blocks = dims.block_counts();
   auto split_x = MaybeSplitGridDimensionX(dims.thread_counts_per_block().x,
                                           blocks.x, analysis_.device_info());

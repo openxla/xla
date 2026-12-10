@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "tsl/platform/path.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/thunk.h"
@@ -36,7 +37,6 @@ limitations under the License.
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/service/dump.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/xla.pb.h"
@@ -46,6 +46,7 @@ namespace {
 
 using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
 using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
@@ -255,6 +256,86 @@ TEST_F(TensorIrThunkTest, DumpsFusionHloIrAndBytecode) {
   constexpr absl::string_view kTileIrBytecodeMagic("\x7fTileIR\0", 8);
   EXPECT_THAT(read_dump("fusion.tilebc"),
               IsOkAndHolds(StartsWith(kTileIrBytecodeMagic)));
+}
+
+TEST_F(TensorIrThunkTest, IncludesMlirDiagnosticsOnCompileFailure) {
+  constexpr absl::string_view kInvalidTileHlo = R"(
+fused_computation {
+  p0 = f32[8,16] parameter(0)
+  p1 = f32[8,16] parameter(1)
+  ROOT add = f32[8,16] add(p0, p1)
+}
+
+ENTRY main {
+  p0 = f32[8,16] parameter(0)
+  p1 = f32[8,16] parameter(1)
+  ROOT fusion = f32[8,16] fusion(p0, p1), kind=kCustom, calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__tensorir","tensor_ir_fusion_config":{"tile_size":[4,4,4]}}}
+})";
+  EXPECT_THAT(
+      Compile(kInvalidTileHlo),
+      StatusIs(absl::StatusCode::kInternal,
+               AllOf(HasSubstr("TensorIrFusion: failed to compile fusion"),
+                     HasSubstr("rank mismatch"))));
+}
+
+TEST_F(TensorIrThunkTest, CompilesMultipleFusionsInParallel) {
+  constexpr absl::string_view kThreeFusionsHlo = R"(
+HloModule test, is_scheduled=true
+
+fused_add_0 {
+  p0 = f32[8,16] parameter(0)
+  p1 = f32[8,16] parameter(1)
+  ROOT out = f32[8,16] add(p0, p1)
+}
+
+fused_add_1 {
+  p0 = f32[8,16] parameter(0)
+  p1 = f32[8,16] parameter(1)
+  ROOT out = f32[8,16] add(p0, p1)
+}
+
+fused_mul {
+  p0 = f32[8,16] parameter(0)
+  p1 = f32[8,16] parameter(1)
+  ROOT out = f32[8,16] multiply(p0, p1)
+}
+
+ENTRY main {
+  p0 = f32[8,16] parameter(0)
+  p1 = f32[8,16] parameter(1)
+  f0 = f32[8,16] fusion(p0, p1), kind=kCustom, calls=fused_add_0,
+    backend_config={"fusion_backend_config":{"kind":"__tensorir","tensor_ir_fusion_config":{}}}
+  f1 = f32[8,16] fusion(p0, p1), kind=kCustom, calls=fused_add_1,
+    backend_config={"fusion_backend_config":{"kind":"__tensorir","tensor_ir_fusion_config":{}}}
+  f2 = f32[8,16] fusion(p0, p1), kind=kCustom, calls=fused_mul,
+    backend_config={"fusion_backend_config":{"kind":"__tensorir","tensor_ir_fusion_config":{}}}
+  ROOT out = (f32[8,16], f32[8,16], f32[8,16]) tuple(f0, f1, f2)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kThreeFusionsHlo));
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_force_compilation_parallelism(2);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Executable> executable,
+                       CompileToExecutable(std::move(module),
+                                           /*run_optimization_passes=*/false));
+  auto* gpu_executable = absl::down_cast<GpuExecutable*>(executable.get());
+  const ThunkSequence& thunks = gpu_executable->thunk_executor().thunks();
+  ASSERT_EQ(thunks.size(), 3);
+  const auto* custom0 = dynamic_cast<const CustomKernelThunk*>(thunks[0].get());
+  const auto* custom1 = dynamic_cast<const CustomKernelThunk*>(thunks[1].get());
+  const auto* custom2 = dynamic_cast<const CustomKernelThunk*>(thunks[2].get());
+  ASSERT_NE(custom0, nullptr);
+  ASSERT_NE(custom1, nullptr);
+  ASSERT_NE(custom2, nullptr);
+  EXPECT_EQ(custom0->arguments().size(), 3);
+  EXPECT_EQ(custom1->arguments().size(), 3);
+  EXPECT_EQ(custom2->arguments().size(), 3);
+  EXPECT_EQ(custom0->custom_kernel_name(), "fused_add_0");
+  // `fused_add_1` is identical to `fused_add_0` and reuses its kernel.
+  EXPECT_EQ(custom1->custom_kernel_name(), "fused_add_0");
+  EXPECT_EQ(custom2->custom_kernel_name(), "fused_mul");
 }
 
 }  // namespace

@@ -665,6 +665,69 @@ TEST(CudaElfUtilsTest, ParseFatbinPtxArchsSkipsZeroArchAndStopsOnMalformed) {
               IsOkAndHolds(ElementsAre(CudaComputeCapability(9, 0))));
 }
 
+TEST(CudaElfUtilsTest, ParseFatbinCubinArchsMixedCompressedAndFeatureExts) {
+  std::vector<uint8_t> cubin_sm70 = CreateMinimalCubin(7, 0x46, 128);
+  std::vector<uint8_t> cubin_sm80 = CreateMinimalCubin(7, 0x50, 128);
+  std::vector<uint8_t> compressed_blob(64, 0xaa);
+  std::vector<uint8_t> ptx_data = {'.', 'v', 'e', 'r', 's', 'i', 'o', 'n'};
+
+  std::vector<uint8_t> fatbin = CreateTestFatbin(
+      kFatbinMagicCompressed,
+      {{/*kind=*/kFatbinKindElf, /*arch=*/70,
+        /*flags=*/kFatbinFlag64Bit | kFatbinFlagCompressed,
+        /*compressed_size=*/64, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/compressed_blob},
+       {/*kind=*/kFatbinKindElfAlt, /*arch=*/80, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/cubin_sm80},
+       // Duplicate sm_70 entry should be deduplicated.
+       {/*kind=*/kFatbinKindElf, /*arch=*/70, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/cubin_sm70},
+       {/*kind=*/kFatbinKindPtx, /*arch=*/90, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/ptx_data},
+       {/*kind=*/kFatbinKindElf, /*arch=*/100,
+        /*flags=*/kFatbinFlag64Bit | kFatbinFlagCompressed |
+            kFatbinFlagAccelerated,
+        /*compressed_size=*/64, /*header_size=*/96,
+        /*payload=*/compressed_blob},
+       {/*kind=*/kFatbinKindElf, /*arch=*/100,
+        /*flags=*/kFatbinFlag64Bit | kFatbinFlagCompressed |
+            kFatbinFlagFamilyCompatible,
+        /*compressed_size=*/64, /*header_size=*/96,
+        /*payload=*/compressed_blob}});
+
+  EXPECT_THAT(
+      ParseFatbinCubinArchs(fatbin),
+      IsOkAndHolds(ElementsAre(
+          CudaComputeCapability(7, 0), CudaComputeCapability(8, 0),
+          CudaComputeCapability(
+              10, 0,
+              CudaComputeCapability::FeatureExtension::kAcceleratedFeatures),
+          CudaComputeCapability(10, 0,
+                                CudaComputeCapability::FeatureExtension::
+                                    kFamilyCompatibleFeatures))));
+}
+
+TEST(CudaElfUtilsTest, ParseFatbinCubinArchsPtxOnlyEmptyAndInvalid) {
+  std::vector<uint8_t> ptx_data = {'.', 'v', 'e', 'r', 's', 'i', 'o', 'n'};
+  std::vector<uint8_t> ptx_only = CreateTestFatbin(
+      kFatbinMagicUncompressed,
+      {{/*kind=*/kFatbinKindPtx, /*arch=*/90, /*flags=*/kFatbinFlag64Bit,
+        /*compressed_size=*/0, /*header_size=*/sizeof(FatEntryHeader),
+        /*payload=*/ptx_data}});
+  EXPECT_THAT(ParseFatbinCubinArchs(ptx_only), IsOkAndHolds(IsEmpty()));
+
+  std::vector<uint8_t> empty_fatbin =
+      CreateTestFatbin(kFatbinMagicCompressed, {});
+  EXPECT_THAT(ParseFatbinCubinArchs(empty_fatbin), IsOkAndHolds(IsEmpty()));
+
+  std::vector<uint8_t> raw_cubin = CreateMinimalCubin(7, 0x50, 128);
+  EXPECT_THAT(ParseFatbinCubinArchs(raw_cubin),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 TEST(CudaElfUtilsTest, ParseNvInfoAttributes) {
   std::vector<uint8_t> info;
 
@@ -736,8 +799,10 @@ TEST(CudaElfUtilsTest, ParseNvInfoRegCountMultipleEntries) {
   EXPECT_EQ(ParseNvInfoRegCount(info, 30), std::nullopt);
 }
 
-TEST(CudaElfUtilsTest, ParseFuncAttributesFromCubin) {
-  const std::string kernel_name = "_Z8MyKernelv";
+// Builds a synthetic CUBIN ELF for `kernel_name` whose section header table
+// offset satisfies `e_shoff % 8 == section_table_offset_mod8`.
+std::vector<uint8_t> BuildSyntheticCubinForAttributesTest(
+    const std::string& kernel_name, size_t section_table_offset_mod8 = 0) {
   const std::string text_sec = ".text." + kernel_name;
   const std::string shared_sec = ".nv.shared." + kernel_name;
   const std::string const_sec = ".nv.constant1." + kernel_name;
@@ -828,8 +893,12 @@ TEST(CudaElfUtilsTest, ParseFuncAttributesFromCubin) {
   sections[6].sh_offset = off_gen_info_data;
   sections[6].sh_size = generic_info.size();
 
+  while (cubin.size() % 8 != section_table_offset_mod8 % 8) {
+    cubin.push_back(0);
+  }
   uint64_t shoff =
-      append_data(sections.data(), sections.size() * sizeof(Elf64_Shdr));
+      append_data(sections.data(), sections.size() * sizeof(Elf64_Shdr),
+                  /*align=*/1);
 
   Elf64_Ehdr header = MakeElfHeader(7, 0x5a);
   header.e_shoff = shoff;
@@ -837,8 +906,33 @@ TEST(CudaElfUtilsTest, ParseFuncAttributesFromCubin) {
   header.e_shentsize = sizeof(Elf64_Shdr);
   header.e_shstrndx = 1;
   std::memcpy(cubin.data(), &header, sizeof(header));
+  return cubin;
+}
+
+TEST(CudaElfUtilsTest, ParseFuncAttributesFromCubin) {
+  const std::string kernel_name = "_Z8MyKernelv";
+  std::vector<uint8_t> cubin =
+      BuildSyntheticCubinForAttributesTest(kernel_name);
 
   CudaComputeCapability cc(9, 0);
+  ASSERT_OK_AND_ASSIGN(CudaKernelFuncAttributes attrs,
+                       ParseFuncAttributesFromCubin(cubin, kernel_name, cc));
+
+  EXPECT_EQ(attrs.compute_capability, cc);
+  EXPECT_EQ(attrs.num_regs, 48);
+  EXPECT_EQ(attrs.num_barriers, 3);
+  EXPECT_EQ(attrs.static_shared_size_bytes, 2048);
+  EXPECT_EQ(attrs.const_size_bytes, 512);
+  EXPECT_EQ(attrs.max_threads_per_block, 512);
+}
+
+TEST(CudaElfUtilsTest, ParseFuncAttributesFromCubinUnalignedSectionTable) {
+  const std::string kernel_name = "_Z8MyKernelv";
+  // CUDA 13.5 ptxas can place e_shoff at offset % 8 == 2 (e.g. on sm_107).
+  std::vector<uint8_t> cubin = BuildSyntheticCubinForAttributesTest(
+      kernel_name, /*section_table_offset_mod8=*/2);
+
+  CudaComputeCapability cc(10, 7);
   ASSERT_OK_AND_ASSIGN(CudaKernelFuncAttributes attrs,
                        ParseFuncAttributesFromCubin(cubin, kernel_name, cc));
 

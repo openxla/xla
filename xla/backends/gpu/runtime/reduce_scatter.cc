@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/bit.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/runtime/all_reduce.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
@@ -40,7 +41,6 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/device_assignment.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -267,7 +267,10 @@ absl::StatusOr<CollectiveKernelSpec> CreateReduceScatterKernelSpec(
   TF_RET_CHECK(num_operands >= 1)
       << "reduce-scatter requires at least one operand";
 
-  const int64_t num_signal_flags = group_size * launch_dimensions.num_blocks();
+  // Reserve `world_size` barrier slots per block plus 1 trailing counter slot
+  // per block for the local launch epoch (`num_blocks * world_size + pid`).
+  const int64_t num_signal_flags =
+      (group_size + 1) * launch_dimensions.num_blocks();
   const int64_t signal_size = xla::RoundUpTo<uint64_t>(
       num_signal_flags * sizeof(int32_t), kXlaAllocatedBufferAlignBytes);
 

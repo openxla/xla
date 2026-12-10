@@ -33,9 +33,9 @@ namespace xla::gpu {
 // to emit a multi-tile 1D Onesweep radix sort.
 struct CubSortOnesweepKernelSpecs {
   stream_executor::KernelLoaderSpec histogram;
-  // Statically extracted from the matched CUBIN ELF when present; nullopt when
-  // falling back to PTX JIT (callers should use a conservative occupancy
-  // fallback).
+  // Statically extracted from the matched uncompressed CUBIN ELF when present;
+  // nullopt when falling back to the full fatbinary (compressed-CUBIN or PTX
+  // JIT builds), so callers should use a conservative occupancy fallback.
   std::optional<stream_executor::cuda::CudaKernelFuncAttributes>
       histogram_attrs;
   stream_executor::KernelLoaderSpec exclusive_sum;
@@ -54,23 +54,24 @@ struct CubSortSegmentedKernelSpecs {
 // within `CubRadixSortPolicySpec::single_tile.tile_items()`).
 //
 // Prefers the single-architecture CUBIN ELF matching `compute_capability`.
-// When no matching CUBIN is embedded (for example, PTX-only builds), falls back
-// to the fatbinary only if the highest JIT-eligible PTX entry maps to the same
-// canonical policy tier as `CanonicalCubSortPolicySmVersion(cc.major)`.
+// When none can be extracted (for example, compressed-CUBIN or PTX-only
+// builds), falls back to the fatbinary only if it embeds a CUBIN that can run
+// on `compute_capability` or its highest JIT-eligible PTX entry maps to the
+// same canonical policy tier as `CanonicalCubSortPolicySmVersion(cc.major)`.
 //
 // Kernel ABI:
-// - Keys-only (arity 3): `(const Key* __restrict__ keys_in,
-//                          Key* __restrict__ keys_out,
+// - Keys-only (arity 3): `(const Key* keys_in,
+//                          Key* keys_out,
 //                          int32_t segment_size)`
-// - Pairs (arity 5):     `(const Key* __restrict__ keys_in,
-//                          Key* __restrict__ keys_out,
-//                          const Value* __restrict__ values_in,
-//                          Value* __restrict__ values_out,
+// - Pairs (arity 5):     `(const Key* keys_in,
+//                          Key* keys_out,
+//                          const Value* values_in,
+//                          Value* values_out,
 //                          int32_t segment_size)`
 // Launch geometry: `BlockDim(num_segments)`,
 // `ThreadDim(policy.single_tile.block_threads)`, with
 // `0 <= segment_size <= policy.single_tile.tile_items()`. Input and output
-// buffers must be non-aliasing (`__restrict__`).
+// buffers must be non-aliasing.
 absl::StatusOr<stream_executor::KernelLoaderSpec>
 GetCubSortSingleTileKernelSpec(
     PrimitiveType key_type, std::optional<PrimitiveType> value_type,
@@ -82,10 +83,10 @@ GetCubSortSingleTileKernelSpec(
 // unbatched Onesweep radix sort.
 //
 // Prefers the single-architecture CUBIN ELF matching `compute_capability`,
-// falling back to the fatbinary under the same PTX policy-tier validation as
+// falling back to the fatbinary under the same fallback validation as
 // `GetCubSortSingleTileKernelSpec`.
 //
-// Kernel ABIs (all pointer arguments must be non-aliasing, `__restrict__`):
+// Kernel ABIs (all pointer arguments must be non-aliasing):
 // - `histogram` (arity 5):
 //     `(CubGlobalOffset* d_bins_out, const Key* d_keys_in,
 //       CubGlobalOffset num_items, int32_t begin_bit, int32_t end_bit)`
@@ -129,19 +130,19 @@ absl::StatusOr<CubSortOnesweepKernelSpecs> GetCubSortOnesweepKernelSpecs(
 // policies) for a multi-pass uniform-segment batched radix sort.
 //
 // Prefers the single-architecture CUBIN ELF matching `compute_capability`,
-// falling back to the fatbinary under the same PTX policy-tier validation as
+// falling back to the fatbinary under the same fallback validation as
 // `GetCubSortSingleTileKernelSpec`.
 //
 // Kernel ABI (shared by `primary` and `alt`):
-// - Keys-only (arity 5): `(const Key* __restrict__ keys_in,
-//                          Key* __restrict__ keys_out,
+// - Keys-only (arity 5): `(const Key* keys_in,
+//                          Key* keys_out,
 //                          int32_t segment_size,
 //                          int32_t current_bit,
 //                          int32_t pass_bits)`
-// - Pairs (arity 7):     `(const Key* __restrict__ keys_in,
-//                          Key* __restrict__ keys_out,
-//                          const Value* __restrict__ values_in,
-//                          Value* __restrict__ values_out,
+// - Pairs (arity 7):     `(const Key* keys_in,
+//                          Key* keys_out,
+//                          const Value* values_in,
+//                          Value* values_out,
 //                          int32_t segment_size,
 //                          int32_t current_bit,
 //                          int32_t pass_bits)`
@@ -152,7 +153,7 @@ absl::StatusOr<CubSortOnesweepKernelSpecs> GetCubSortOnesweepKernelSpecs(
 // (`1 <= pass_bits <= policy.alt_segmented.radix_bits`). Each thread block
 // sorts segment `blockIdx.x` at element offset `blockIdx.x * segment_size`
 // (with `segment_size <= MaxCudaCubSortSegmentedSegmentSize(...)`). Input and
-// output buffers must be non-aliasing (`__restrict__`).
+// output buffers must be non-aliasing.
 absl::StatusOr<CubSortSegmentedKernelSpecs> GetCubSortSegmentedKernelSpecs(
     PrimitiveType key_type, std::optional<PrimitiveType> value_type,
     bool descending,
@@ -160,11 +161,14 @@ absl::StatusOr<CubSortSegmentedKernelSpecs> GetCubSortSegmentedKernelSpecs(
 
 namespace internal {
 
-// Verifies that `fatbin` contains a JIT-eligible PTX entry for
-// `compute_capability` whose highest matching PTX arch maps to the same
-// canonical SM policy tier as `CanonicalCubSortPolicySmVersion(cc.major)`.
-// Exposed for unit tests.
-absl::Status ValidateFatbinPtxPolicyTier(
+// Verifies that `fatbin` is runnable on `compute_capability` with a matching
+// canonical SM policy tier: it must contain a compatible embedded CUBIN (for
+// example, a compressed CUBIN that could not be statically extracted as a raw
+// ELF) or a JIT-eligible PTX entry, and whenever any JIT-eligible PTX entry is
+// present its highest matching PTX arch must map to the same canonical SM
+// policy tier as `CanonicalCubSortPolicySmVersion(cc.major)`. Exposed for unit
+// tests.
+absl::Status ValidateFatbinFallbackPolicyTier(
     absl::Span<const uint8_t> fatbin,
     const stream_executor::CudaComputeCapability& compute_capability);
 

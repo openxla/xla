@@ -33,6 +33,10 @@ inline constexpr char kXlaDisjointReadWriteRegions[] =
 // 'instruction' has disjoint read/write buffer regions.
 void SetDisjointReadWriteRegionsAttr(HloInstruction* instruction);
 
+// Erases all spellings of the disjoint read/write regions frontend attribute
+// from 'instruction'.
+void EraseDisjointReadWriteRegionsAttr(HloInstruction* instruction);
+
 // Returns 'true' if in-place 'instruction' has the kXlaDisjointReadWriteRegions
 // frontend attribute set (returns false otherwise).
 bool HasDisjointReadWriteRegionsAttr(const HloInstruction* instruction);
@@ -55,6 +59,15 @@ absl::flat_hash_set<int> NonInvariantOperands(const HloInstruction&);
 inline constexpr absl::string_view kXlaLatencyMetadata = "latency_metadata";
 
 std::optional<int64_t> GetLatencyMetadataNs(const HloInstruction& instruction);
+
+// Frontend attribute name for LatencyHidingScheduler hints (e.g.,
+// "force_early", "force_delay", "force_delay_async").
+inline constexpr absl::string_view kXlaSchedulerHint = "scheduler_hint";
+
+// Frontend attribute name for tie-breaking priority among force-delayed
+// instructions in LatencyHidingScheduler.
+inline constexpr absl::string_view kXlaSchedulerDelayPriority =
+    "scheduler_delay_priority";
 
 // Frontend attribute name for collective cost metadata.
 inline constexpr absl::string_view kXlaCollectiveCostMetadata =

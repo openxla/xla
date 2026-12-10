@@ -118,18 +118,6 @@ absl::StatusOr<std::unique_ptr<llvm::Module>> CloneModuleToContext(
     const llvm::Module& module, llvm::LLVMContext& context,
     absl::string_view module_id);
 
-// Inserts an allocate of the requested type at the entry point of the
-// function that the builder is currently building. The insert point
-// of the builder is set to the same place after calling this function
-// as before.
-//
-// This can be useful to avoid e.g. executing an alloca every time
-// through a loop.
-llvm::AllocaInst* EmitAllocaAtFunctionEntry(llvm::Type* type,
-                                            absl::string_view name,
-                                            llvm::IRBuilderBase* b,
-                                            int alignment = 0);
-
 // Adds alignment metadata to a load instruction using the given alignment.
 // The alignment refers to the result of the load, not the load itself.
 void SetAlignmentMetadataForLoad(llvm::LoadInst* load, uint64_t alignment);
@@ -203,15 +191,6 @@ void SinkContractableFMulToFAddFSub(llvm::Module& module);
 void DumpIrIfEnabled(const HloModule& hlo_module,
                      const llvm::Module& llvm_module, bool optimized,
                      absl::string_view filename_suffix = "");
-
-absl::StatusOr<llvm::Value*> EmitReducePrecisionIR(
-    PrimitiveType src_ty, llvm::Value* x, int64_t dest_exponent_bits,
-    int64_t dest_mantissa_bits, bool quiet_nans, llvm::IRBuilderBase* b);
-
-llvm::Value* HandleHalfwayPointsFxToF8(
-    PrimitiveType fx_type, int f8_exponent_bits, int f8_mantissa_bits,
-    int f8_bias, llvm::Value* fx_abs_bits, llvm::Value* f8_bits,
-    std::optional<size_t> vector_width, llvm::IRBuilderBase* b);
 
 }  // namespace llvm_ir
 }  // namespace xla

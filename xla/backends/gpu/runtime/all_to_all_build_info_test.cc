@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/all_to_all.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/target_config/target_config.h"
@@ -39,7 +40,6 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
@@ -259,7 +259,7 @@ TEST_F(BuildAllToAllInfoTest,
       module.get(), HloOpcode::kAllToAll);
   ASSERT_OK_AND_ASSIGN(
       CollectiveKernelSpec spec,
-      CreateAllToAllKernelSpec(instr, LaunchDimensions(4, 128),
+      CreateAllToAllKernelSpec(instr, LaunchDimensions(64, 128),
                                SymmetricMemoryType::kXlaRendezvous));
   EXPECT_FALSE(spec.codegen_config.copy_input_to_scratch);
   ASSERT_EQ(spec.codegen_config.output_buffer_specs.size(), 1);
@@ -267,6 +267,8 @@ TEST_F(BuildAllToAllInfoTest,
             SymmetricMemoryType::kNone);
   EXPECT_EQ(spec.codegen_config.sync_count_increment, 2u);
   ASSERT_EQ(spec.scratch_buffers.size(), 2);
+  // 2 ranks + 1 per-block epoch slot, across 64 blocks.
+  EXPECT_EQ(spec.scratch_buffers[0].size_bytes, 3 * 64 * sizeof(int32_t));
   EXPECT_FALSE(spec.scratch_buffers[1].should_double_buffer);
   ASSERT_EQ(spec.codegen_config.argument_descriptors.size(), 5);
   EXPECT_EQ(spec.codegen_config.argument_descriptors[2].type,

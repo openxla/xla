@@ -382,11 +382,9 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
                                     CalculateLocalId(id));
                               }))
       << proto.name() << " instruction contains invalid operand id(s)";
-  TF_RET_CHECK(absl::c_all_of(proto.called_computation_ids(),
-                              [&](int64_t id) {
-                                return computation_map.contains(
-                                    CalculateLocalId(id));
-                              }))
+  TF_RET_CHECK(
+      absl::c_all_of(proto.called_computation_ids(),
+                     [&](int64_t id) { return computation_map.contains(id); }))
       << proto.name() << " instruction references invalid computation id(s)";
 
   ABSL_ASSIGN_OR_RETURN(Shape shape, Shape::FromProto(proto.shape()));
@@ -443,6 +441,9 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
     case HloOpcode::kAsyncUpdate: {
       TF_RET_CHECK(proto.operand_ids_size() >= 1)
           << "Async update requires at least one operand";
+      TF_RET_CHECK(proto.called_computation_ids_size() <= 1)
+          << "Async update can have at most one called computation, got "
+          << proto.called_computation_ids_size();
       HloInstruction* prev_op = operands(0);
       HloInstruction* async_op = prev_op->IsAsynchronous()
                                      ? prev_op
@@ -457,20 +458,28 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
               << proto.async_execution_thread();
         }
         if (!proto.called_computation_ids().empty()) {
-          TF_RET_CHECK(computations(0) == async_op->async_wrapped_computation())
+          HloComputation* expected_comp = async_op->async_wrapped_computation();
+          TF_RET_CHECK(computations(0) == expected_comp)
               << "Async update should have "
-              << async_op->async_wrapped_computation()->name()
+              << (expected_comp != nullptr ? expected_comp->name() : "nullptr")
               << " async_wrapped_computation, but sees "
               << computations(0)->name();
         }
       }
-      instruction = CreateAsyncUpdate(shape, all_operands());
+      HloComputation* async_computation =
+          proto.called_computation_ids().empty() ? nullptr : computations(0);
+      instruction = CreateAsyncUpdate(shape, all_operands(),
+                                      /*async_wrapped_opcode=*/std::nullopt,
+                                      async_computation);
       instruction->set_output_to_operand_aliasing(output_to_operand_aliasing());
       break;
     }
     case HloOpcode::kAsyncDone: {
       TF_RET_CHECK(proto.operand_ids_size() == 1)
           << "Async done requires one singular operand";
+      TF_RET_CHECK(proto.called_computation_ids_size() <= 1)
+          << "Async done can have at most one called computation, got "
+          << proto.called_computation_ids_size();
       HloInstruction* prev_op = operands(0);
       HloInstruction* async_op = prev_op->IsAsynchronous()
                                      ? prev_op
@@ -484,14 +493,19 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
               << proto.async_execution_thread();
         }
         if (!proto.called_computation_ids().empty()) {
-          TF_RET_CHECK(computations(0) == async_op->async_wrapped_computation())
+          HloComputation* expected_comp = async_op->async_wrapped_computation();
+          TF_RET_CHECK(computations(0) == expected_comp)
               << "Async done should have "
-              << async_op->async_wrapped_computation()->name()
+              << (expected_comp != nullptr ? expected_comp->name() : "nullptr")
               << " async_wrapped_computation, but sees "
               << computations(0)->name();
         }
       }
-      instruction = CreateAsyncDone(shape, prev_op);
+      HloComputation* async_computation =
+          proto.called_computation_ids().empty() ? nullptr : computations(0);
+      instruction = CreateAsyncDone(shape, prev_op,
+                                    /*async_wrapped_opcode=*/std::nullopt,
+                                    async_computation);
       break;
     }
     case HloOpcode::kCopyStart: {
@@ -3668,7 +3682,7 @@ absl::Status HloInstruction::ReplaceUseWithDifferentShape(
 
   RemoveUser(user);
 
-  TF_RET_CHECK(absl::c_count(user->operands_, this) >= 0);
+  TF_RET_CHECK(absl::c_count(user->operands_, this) > 0);
   absl::c_replace(user->operands_, this, new_producer);
   new_producer->AddUser(user);
   // Custom fusions may not be able to handle deduplicated operands.
@@ -5871,48 +5885,41 @@ std::string SparsityConfigToString(const SparsityConfig& sparsity_config) {
 
 std::string BlockScalingConfigToString(
     const BlockScalingConfig& block_scaling_config) {
+  auto format_side =
+      [](absl::string_view name,
+         const BlockScalingConfig::TensorBlockScalingConfig& config) {
+        std::string str = StrCat(name, "={scale_idx=", config.scale_idx());
+        if (config.has_zero_idx()) {
+          StrAppend(&str, " zero_idx=", config.zero_idx());
+        }
+        if (!config.strides().empty()) {
+          StrAppend(&str, " strides=", StrJoin(config.strides(), "x"));
+        }
+        if (!config.steps().empty()) {
+          StrAppend(&str, " steps=", StrJoin(config.steps(), "x"));
+        }
+        if (!config.block_sizes().empty()) {
+          StrAppend(&str, " block_sizes=", StrJoin(config.block_sizes(), "x"));
+        }
+        if (!config.scale_subdimensions().empty()) {
+          StrAppend(
+              &str, " scale_subdimensions={",
+              StrJoin(config.scale_subdimensions(), ",",
+                      [](std::string* out,
+                         const BlockScalingConfig::ScaleSubdimensions& s) {
+                        StrAppend(out, "{", StrJoin(s.dimensions(), ","), "}");
+                      }),
+              "}");
+        }
+        StrAppend(&str, "}");
+        return str;
+      };
   std::vector<std::string> result;
   if (block_scaling_config.has_lhs()) {
-    std::string lhs_str =
-        StrCat("lhs={scale_idx=", block_scaling_config.lhs().scale_idx());
-    if (block_scaling_config.lhs().has_zero_idx()) {
-      StrAppend(&lhs_str, " zero_idx=", block_scaling_config.lhs().zero_idx());
-    }
-    if (!block_scaling_config.lhs().strides().empty()) {
-      StrAppend(&lhs_str, " strides=",
-                StrJoin(block_scaling_config.lhs().strides(), "x"));
-    }
-    if (!block_scaling_config.lhs().steps().empty()) {
-      StrAppend(&lhs_str,
-                " steps=", StrJoin(block_scaling_config.lhs().steps(), "x"));
-    }
-    if (!block_scaling_config.lhs().block_sizes().empty()) {
-      StrAppend(&lhs_str, " block_sizes=",
-                StrJoin(block_scaling_config.lhs().block_sizes(), "x"));
-    }
-    StrAppend(&lhs_str, "}");
-    result.push_back(lhs_str);
+    result.push_back(format_side("lhs", block_scaling_config.lhs()));
   }
   if (block_scaling_config.has_rhs()) {
-    std::string rhs_str =
-        StrCat("rhs={scale_idx=", block_scaling_config.rhs().scale_idx());
-    if (block_scaling_config.rhs().has_zero_idx()) {
-      StrAppend(&rhs_str, " zero_idx=", block_scaling_config.rhs().zero_idx());
-    }
-    if (!block_scaling_config.rhs().strides().empty()) {
-      StrAppend(&rhs_str, " strides=",
-                StrJoin(block_scaling_config.rhs().strides(), "x"));
-    }
-    if (!block_scaling_config.rhs().steps().empty()) {
-      StrAppend(&rhs_str,
-                " steps=", StrJoin(block_scaling_config.rhs().steps(), "x"));
-    }
-    if (!block_scaling_config.rhs().block_sizes().empty()) {
-      StrAppend(&rhs_str, " block_sizes=",
-                StrJoin(block_scaling_config.rhs().block_sizes(), "x"));
-    }
-    StrAppend(&rhs_str, "}");
-    result.push_back(rhs_str);
+    result.push_back(format_side("rhs", block_scaling_config.rhs()));
   }
   return StrJoin(result, " ");
 }

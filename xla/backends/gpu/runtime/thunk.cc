@@ -25,6 +25,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -46,13 +47,23 @@ limitations under the License.
 #include "xla/ffi/execution_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/gpu/backend_configs.pb.h"
+#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/util.h"
 
 namespace xla::gpu {
+
+//===----------------------------------------------------------------------===//
+// Thunk::ExecutableSource
+//===----------------------------------------------------------------------===//
+
+const BinaryMap& Thunk::ExecutableSource::EmptyDnnCompiledGraphs() {
+  static const absl::NoDestructor<BinaryMap> kEmpty;
+  return *kEmpty;
+}
 
 //===----------------------------------------------------------------------===//
 // Thunk::ExecuteParams
@@ -235,6 +246,8 @@ ThunkKindProto Thunk::KindToProto(Kind kind) {
       return THUNK_KIND_REDUCE_SCATTER;
     case kReplicaId:
       return THUNK_KIND_REPLICA_ID;
+    case kRngGetAndUpdateState:
+      return THUNK_KIND_RNG_GET_AND_UPDATE_STATE;
     case kRngSeed:
       return THUNK_KIND_RNG_SEED;
     case kSend:
@@ -334,6 +347,8 @@ absl::StatusOr<Thunk::Kind> Thunk::KindFromProto(ThunkKindProto kind) {
       return kReduceScatter;
     case THUNK_KIND_REPLICA_ID:
       return kReplicaId;
+    case THUNK_KIND_RNG_GET_AND_UPDATE_STATE:
+      return kRngGetAndUpdateState;
     case THUNK_KIND_RNG_SEED:
       return kRngSeed;
     case THUNK_KIND_SEND:
@@ -398,6 +413,7 @@ absl::StatusOr<Thunk::Kind> Thunk::KindFromProto(ThunkKindProto kind) {
     CASE(kRecv);
     CASE(kReduceScatter);
     CASE(kReplicaId);
+    CASE(kRngGetAndUpdateState);
     CASE(kRngSeed);
     CASE(kSend);
     CASE(kSequential);

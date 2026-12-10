@@ -28,7 +28,7 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/types/span.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/tsl/util/safe_reinterpret_cast.h"
 
@@ -48,7 +48,7 @@ absl::Status BufferAllocations::TearDown(
     // Deallocate buffers marked "maybe_live_out" but aren't actually live out,
     // and temp buffers.
     if ((allocation.maybe_live_out() &&
-         !live_addresses.count(buffer_address)) ||
+         !live_addresses.contains(buffer_address)) ||
         allocation.IsPreallocatedTempBuffer()) {
       auto dealloc_result =
           memory_allocator_->Deallocate(device_ordinal_, buffer_address);

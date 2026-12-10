@@ -16,8 +16,6 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/gemm_rewriter.h"
 
-#include <math.h>
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -27,6 +25,7 @@ limitations under the License.
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <tuple>
 #include <unordered_set>
@@ -1146,7 +1145,8 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
                       BcastConstScalar(1.0),
                       m::Tanh(
                           m::MultiplyAnyOrder(
-                              BcastConstScalarNear(sqrt(M_2_PI)),
+                              BcastConstScalarNear(
+                                  std::sqrt(2.0 * std::numbers::inv_pi)),
                               m::AddAnyOrder(
                                   m::Op().Is(slice_or_bitcast ? slice_or_bitcast
                                                               : existing_gemm),
@@ -3118,6 +3118,7 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
               operand_f16_shape, instr->mutable_operand(i)));
       ABSL_RETURN_IF_ERROR(instr->ReplaceOperandWith(i, convert));
     }
+    MarkAsChanged();
 
     // If output is F8, change output to F16 and then convert it back to F8
     if (IsF8Type(instr)) {

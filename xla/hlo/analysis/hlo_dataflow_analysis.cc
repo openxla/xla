@@ -51,7 +51,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/layout.h"
-#include "xla/map_util.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_value.h"
@@ -577,7 +576,7 @@ void HloDataflowAnalysis::DeleteMarkedValues() {
       for (const auto& index_value_set : instruction_value_set) {
         const HloValueSet& value_set = index_value_set.second;
         for (const HloValue* value : value_set.values()) {
-          DCHECK(!ContainsKey(id_set, value->id()))
+          DCHECK(!id_set.contains(value->id()))
               << "Value " << value->ToShortString()
               << " marked for deletion, but still exists in value set for "
                  "instruction "
@@ -1690,7 +1689,11 @@ bool HloDataflowAnalysis::UpdateInstructionValueSet(
 }
 
 void HloDataflowAnalysis::Propagate() {
-  using Work = std::pair<int64_t, HloInstruction*>;
+  // Tuple of (priority, unique_id, instruction). Instructions unreachable from
+  // the entry post-order walk (such as computations only called by a custom
+  // call) share priority 0. Breaking ties by unique_id avoids pointer-order
+  // dependence in phi HloValue ID assignment.
+  using Work = std::tuple<int64_t, int64_t, HloInstruction*>;
   // Avoid duplicating work by preferring work items early in the post order
   // schedule. Intuitively, we start from entry parameters and propagate buffers
   // updates throughout the module only once.
@@ -1702,7 +1705,8 @@ void HloDataflowAnalysis::Propagate() {
     if (workset.insert(instruction).second) {
       VLOG(4) << "Add " << instruction->name() << " to worklist with priority "
               << priority_map[instruction];
-      worklist.emplace(priority_map[instruction], instruction);
+      worklist.emplace(priority_map[instruction], instruction->unique_id(),
+                       instruction);
     }
   };
 
@@ -1720,7 +1724,7 @@ void HloDataflowAnalysis::Propagate() {
   VLOG(1) << "SSA_FORM_: " << ssa_form_;
 
   while (!worklist.empty()) {
-    HloInstruction* instruction = worklist.top().second;
+    HloInstruction* instruction = std::get<HloInstruction*>(worklist.top());
     worklist.pop();
 
     workset.erase(workset.find(instruction));
@@ -1871,7 +1875,11 @@ bool IsRegularCallComputation(const CallGraphNode& node) {
 
 absl::Status HloDataflowAnalysis::InitializeInstructionValueSets(
     const PassthroughPredicate& is_passthrough) {
-  for (const HloComputation* computation : module_.MakeComputationPostOrder()) {
+  // Use DFS post-order so HloValue IDs are assigned consistently independent of
+  // prior computation/edge insertion history. HloAliasAnalysis::buffers() and
+  // downstream BufferAssignment / compiled metadata inherit this order.
+  for (const HloComputation* computation :
+       module_.MakeComputationPostOrder(/*dfs_postorder=*/true)) {
     if (!HloInstruction::IsThreadIncluded(computation->execution_thread(),
                                           execution_threads_)) {
       continue;

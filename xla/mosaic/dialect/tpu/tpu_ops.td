@@ -958,29 +958,6 @@ def TPU_TruncFOp : TPU_Op<"truncf", [Pure, ElementwiseMappable]> {
   let assemblyFormat = [{ $in prop-dict attr-dict `:` type($in) `->` type($out) }];
 }
 
-// TODO(apaszke): Think hard about precision
-def TPU_MatmulOp : TPU_Op<"matmul", [Pure]> {
-  let arguments = (ins
-    AnyVectorOfNonZeroRank:$lhs,
-    AnyVectorOfNonZeroRank:$rhs,
-    AnyVectorOfNonZeroRank:$acc,
-    // These flags are deprecated - if dimension_numbers are defined,
-    // these flags are ignored. They will always be false after canonicalize.
-    DefaultValuedAttr<BoolAttr, "false">:$transpose_lhs,
-    DefaultValuedAttr<BoolAttr, "false">:$transpose_rhs,
-    OptionalAttr<TPU_ContractPrecisionEnum>:$precision,
-    // NOTE: User-level optional, once canonicalized, always present.
-    OptionalAttr<TPU_DotDimensionNumbersAttr>:$dimension_numbers,
-    // Hint to compilers whether to fuse the transposed LHS in the matmul.
-    BoolAttr:$transpose_lhs_hint
-  );
-  let results = (outs AnyVectorOfNonZeroRank:$result);
-  let assemblyFormat = [{
-    $lhs `,` $rhs `,` $acc prop-dict attr-dict `:` type($lhs) `,` type($rhs) `,` type($acc) `->` type($result)
-  }];
-  let hasVerifier = 1;
-}
-
 def TPU_ConvOp : TPU_Op<"conv", [Pure]> {
   let summary = "N-D General Convolution operation on TPU";
   let description = [{
@@ -1526,6 +1503,19 @@ def TPU_AllocaSemaphoreOp : TPU_Op<"sem_alloc"> {
   let arguments = (ins);
   let results = (outs MemRefOf<[TPU_SomeSemaphoreType]>:$result);
   let assemblyFormat = [{ attr-dict `:` type($result) }];
+}
+
+// Allocates multiple aliasing groups of VMEM or SMEM references. `group_sizes`
+// specifies the segment lengths along which `results` are split into groups
+// (and so the sum must equal the number of results). References in each group
+// never alias, but they may alias across groups in arbitrary ways.
+def TPU_AllocaUnionOp : TPU_Op<"alloca_union", [
+    MemoryEffects<[MemAlloc<AutomaticAllocationScopeResource>]>
+  ]> {
+  let arguments = (ins DenseI32ArrayAttr:$group_sizes);
+  let results = (outs Variadic<AnyMemRef>:$results);
+  let assemblyFormat = [{ $group_sizes attr-dict `:` type($results) }];
+  let hasVerifier = 1;
 }
 
 def TPU_GetBarrierSemaphoreOp : TPU_Op<"sem_barrier"> {

@@ -17,9 +17,9 @@ syntax = "proto3";
 
 package xla.gpu;
 
+import "xla/backends/gpu/core/launch_dimensions.proto";
 import "xla/backends/gpu/runtime/collective_thunk.proto";
 import "xla/backends/gpu/runtime/collective_types.proto";
-import "xla/service/gpu/launch_dimensions.proto";
 
 option java_outer_classname = "CollectiveKernelThunk";
 option java_multiple_files = true;
@@ -31,6 +31,8 @@ enum KernelArgTypeProto {
   KERNEL_ARG_TYPE_RUNTIME_RANK = 3;
   KERNEL_ARG_TYPE_INVOCATION_COUNT = 4;
   KERNEL_ARG_TYPE_SCRATCH_BUFFER = 5;
+  KERNEL_ARG_TYPE_INPUT_TABLE = 6;
+  KERNEL_ARG_TYPE_OUTPUT_TABLE = 7;
 }
 
 message IoBufferSpecProto {
@@ -47,8 +49,10 @@ message ScratchBufferSpecProto {
 }
 
 message KernelArgDescriptorProto {
+  // Old buggy serialized format. Drop on 2027-06-21.
   KernelArgTypeProto type = 1;
   optional int32 index = 2;
+  KernelArgTypeProto named_type = 3;
 }
 
 message CollectiveKernelSpecProto {

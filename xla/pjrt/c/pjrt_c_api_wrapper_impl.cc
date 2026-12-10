@@ -3427,7 +3427,7 @@ PJRT_Error* PJRT_Compile(PJRT_Compile_Args* args) {
 
   PJRT_ASSIGN_OR_RETURN(auto module_or_hlo, ParsePjrtProgram(args->program));
   PJRT_ASSIGN_OR_RETURN(
-      std::unique_ptr<xla::PjRtExecutable> executable,
+      xla::PjRtExecutableRef executable,
       std::visit(absl::Overload{
                      [&](xla::MaybeOwningMlirModule module) {
                        return PjRtCompile(options, std::move(module),
@@ -3645,6 +3645,10 @@ static std::vector<PJRT_NamedValue> PopulatePjrtAttributes(
       cur_attribute.type = PJRT_NamedValue_Type::PJRT_NamedValue_kInt64;
       cur_attribute.int64_value = *int_value;
       cur_attribute.value_size = 1;
+    } else if (const bool* bool_value = std::get_if<bool>(&value)) {
+      cur_attribute.type = PJRT_NamedValue_Type::PJRT_NamedValue_kBool;
+      cur_attribute.bool_value = *bool_value;
+      cur_attribute.value_size = 1;
     } else {
       // Do not allow other types (such as
       // PJRT_NamedValue::PJRT_NamedValue_kFloat) since device attributes
@@ -3811,8 +3815,7 @@ PJRT_Client::PJRT_Client(const PJRT_Api* api,
       client(std::move(cpp_client)),
       topology(pjrt::GetStatusOrTopologyDescription(*client)) {}
 
-PJRT_Executable::PJRT_Executable(
-    std::shared_ptr<xla::PjRtExecutable> shared_executable)
+PJRT_Executable::PJRT_Executable(xla::PjRtExecutableRef shared_executable)
     : shared_executable(std::move(shared_executable)),
       fingerprint(this->shared_executable->FingerprintExecutable()) {
   executable = this->shared_executable.get();

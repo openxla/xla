@@ -86,7 +86,7 @@ class GpuPerformanceModelWithIndexingAnalysis : public GpuPerformanceModelBase {
                                         /*per_second_rates=*/{},
                                         /*min_latencies_seconds=*/{},
                                         /*count_multiple_input_accesses=*/true},
-            *device_info_),
+            *hlo_op_profile_, device_info_->threads_per_warp()),
         mlir_context_(mlir_context),
         mlir_context_pool_(mlir_context_pool),
         enable_same_shape_multi_output_fusion_(
@@ -132,9 +132,9 @@ class GpuPerformanceModelWithIndexingAnalysis : public GpuPerformanceModelBase {
   // `fusion_adaptor` and this model instance outlive the returned
   // `tsl::Future`. If executor is nullptr, defaults to
   // tsl::InlineExecutor::Instance().
-  [[nodiscard]] tsl::Future<TiledRunTimeDataOrError>
-  TryFindBestTilingForFusionAsync(const HloFusionAdaptor& fusion_adaptor,
-                                  tsl::Executor* executor = nullptr);
+  tsl::Future<TiledRunTimeDataOrError> TryFindBestTilingForFusionAsync(
+      const HloFusionAdaptor& fusion_adaptor,
+      tsl::Executor* executor = nullptr);
 
   // Returns top_k (possibly fewer if not enough valid tilings are found) block
   // level parameters for the given fusion.
@@ -143,21 +143,20 @@ class GpuPerformanceModelWithIndexingAnalysis : public GpuPerformanceModelBase {
   // `fusion_adaptor` and this model instance outlive the returned
   // `tsl::Future`. If executor is nullptr, defaults to
   // tsl::InlineExecutor::Instance().
-  [[nodiscard]] tsl::Future<TopKTiledRunTimeDataOrError>
-  TryFindTopKBestTilingsForFusionAsync(const HloFusionAdaptor& fusion_adaptor,
-                                       int top_k,
-                                       tsl::Executor* executor = nullptr);
+  tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsForFusionAsync(
+      const HloFusionAdaptor& fusion_adaptor, int top_k,
+      tsl::Executor* executor = nullptr);
 
   // Returns an estimate how many FLOPs will be used to produce one element of
   // the output.
-  int64_t FlopsPerElement(const HloInstruction* instr);
+  int64_t FlopsPerElement(const HloInstruction* instr) const;
 
  private:
   const HloOpProfiles::HloOpProfile* hlo_op_profile_;
   const se::DeviceDescription* device_info_;
   HloFusionAnalysisCache* fusion_analysis_cache_;
   HloCostAnalysis::ShapeSizeFunction shape_size_;
-  GpuHloCostAnalysis cost_analysis_;
+  const GpuHloCostAnalysis cost_analysis_;
   mlir::MLIRContext* mlir_context_;
   MlirContextPool* mlir_context_pool_;
   bool enable_same_shape_multi_output_fusion_;

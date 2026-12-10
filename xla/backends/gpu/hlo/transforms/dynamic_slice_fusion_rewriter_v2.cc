@@ -145,12 +145,20 @@ const HloInstruction* StripBitcasts(const HloInstruction* instr) {
 }
 
 bool HasSupportedShapes(const HloInstruction* hero) {
+  // Only array operands and results can be sliced, and fusion cost analysis
+  // cannot count elements of token-typed fusion operands.
   for (const HloInstruction* operand : hero->operands()) {
-    if (operand->shape().IsTuple()) {
+    if (!operand->shape().IsArray()) {
       LOG(WARNING) << "DynamicSliceFusionRewriterV2: skipping " << hero->name()
-                   << " because operand " << operand->name() << " is a tuple";
+                   << " because operand " << operand->name()
+                   << " is not an array";
       return false;
     }
+  }
+  if (!hero->shape().IsArray() && !hero->shape().IsTuple()) {
+    LOG(WARNING) << "DynamicSliceFusionRewriterV2: skipping " << hero->name()
+                 << " because its result is not an array or tuple";
+    return false;
   }
   if (hero->shape().IsTuple()) {
     for (const Shape& tuple_shape : hero->shape().tuple_shapes()) {
@@ -158,6 +166,12 @@ bool HasSupportedShapes(const HloInstruction* hero) {
         LOG(WARNING) << "DynamicSliceFusionRewriterV2: skipping "
                      << hero->name()
                      << " because nested tuple results are not supported";
+        return false;
+      }
+      if (!tuple_shape.IsArray()) {
+        LOG(WARNING) << "DynamicSliceFusionRewriterV2: skipping "
+                     << hero->name()
+                     << " because a tuple result element is not an array";
         return false;
       }
     }
@@ -955,7 +969,7 @@ absl::Status SetDynamicSliceFusionBackendConfig(HloInstruction* fusion) {
       *gpu_config.mutable_fusion_backend_config();
   backend_config.set_kind("__custom_fusion");
   xtile::CustomFusionConfig config;
-  config.set_name(std::string(kDynamicSliceFusionConfigName));
+  config.set_name(kDynamicSliceFusionConfigName);
   *backend_config.mutable_custom_fusion_config() = config;
   return fusion->set_backend_config(std::move(gpu_config));
 }

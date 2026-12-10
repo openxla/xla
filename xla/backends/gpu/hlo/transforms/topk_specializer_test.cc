@@ -167,6 +167,279 @@ TEST_F(TopkTest, PreservesBackendConfig) {
             "{is_stable = false, order = \"TOTAL\"}");
 }
 
+struct DynamicShapeTestCase {
+  absl::string_view name;
+  absl::string_view input_shape;
+  absl::string_view output_shape_template;
+};
+
+class TopkDynamicShapeTest : public HloPjRtGpuTestBase,
+                             public ::testing::WithParamInterface<
+                                 std::tuple<DynamicShapeTestCase, int, bool>> {
+ protected:
+  TopkDynamicShapeTest()
+      : HloPjRtGpuTestBase(
+            HloTestBaseOptions{.verifier_layout_sensitive = true}) {}
+};
+
+TEST_P(TopkDynamicShapeTest, DynamicShapeNotSpecialized) {
+  const auto& [tc, k, is_stable] = GetParam();
+  se::DeviceDescription desc;
+  desc.set_cuda_compute_capability(se::CudaComputeCapability::Hopper());
+  desc.set_core_count(132);
+
+  const std::string output_shape =
+      absl::Substitute(tc.output_shape_template, k);
+  const std::string hlo = absl::Substitute(
+      R"hlo(
+        HloModule m
+
+        %compare-gt.1 {
+          p.1.lhs = s32[] parameter(2)
+          p.1.rhs = s32[] parameter(3)
+          p.0.lhs = bf16[] parameter(0)
+          p.0.rhs = bf16[] parameter(1)
+          ROOT compare = pred[] compare(p.0.lhs, p.0.rhs), direction=GT, order=TOTAL
+        }
+
+        ENTRY top_k {
+          arg = $0 parameter(0)
+          ROOT result = $1 custom-call(arg), custom_call_target="TopK", called_computations={%compare-gt.1}, backend_config={is_stable = $2, order = "TOTAL"}
+        }
+      )hlo",
+      tc.input_shape, output_shape, is_stable ? "true" : "false");
+
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_raft_for_stable_topk(true);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo, config));
+  ASSERT_OK_AND_ASSIGN(bool changed, TopkSpecializer(desc).Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+std::string DynamicShapeTestName(
+    const ::testing::TestParamInfo<TopkDynamicShapeTest::ParamType>& info) {
+  const auto& [tc, k, is_stable] = info.param;
+  return absl::Substitute("$0_k$1_$2", tc.name, k,
+                          is_stable ? "stable" : "unstable");
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TopkDynamicShapeTests, TopkDynamicShapeTest,
+    Combine(Values(DynamicShapeTestCase{"dynamic_batch", "bf16[<=8,1024]",
+                                        "(bf16[<=8,$0], s32[<=8,$0])"},
+                   DynamicShapeTestCase{"dynamic_sort_dim", "bf16[8,<=1024]",
+                                        "(bf16[8,$0], s32[8,$0])"},
+                   DynamicShapeTestCase{"dynamic_k_dim", "bf16[8,1024]",
+                                        "(bf16[8,<=$0], s32[8,<=$0])"}),
+            Values(4, 32), Values(false, true)),
+    DynamicShapeTestName);
+
+struct MalformedShapeTestCase {
+  absl::string_view name;
+  absl::string_view cmp_dtype;
+  absl::string_view input_shape;
+  absl::string_view output_shape;
+  absl::string_view call_operands = "arg";
+};
+
+class TopkMalformedShapeTest : public HloPjRtGpuTestBase,
+                               public ::testing::WithParamInterface<
+                                   std::tuple<MalformedShapeTestCase, bool>> {
+ protected:
+  TopkMalformedShapeTest()
+      : HloPjRtGpuTestBase(
+            HloTestBaseOptions{.verifier_layout_sensitive = true}) {}
+};
+
+TEST_P(TopkMalformedShapeTest, MalformedShapeNotSpecialized) {
+  const auto& [tc, is_stable] = GetParam();
+  se::DeviceDescription desc;
+  desc.set_cuda_compute_capability(se::CudaComputeCapability::Hopper());
+  desc.set_core_count(132);
+
+  const std::string hlo = absl::Substitute(
+      R"hlo(
+        HloModule m
+
+        %compare-gt.1 {
+          p.1.lhs = s32[] parameter(2)
+          p.1.rhs = s32[] parameter(3)
+          p.0.lhs = $0[] parameter(0)
+          p.0.rhs = $0[] parameter(1)
+          ROOT compare = pred[] compare(p.0.lhs, p.0.rhs), direction=GT, order=TOTAL
+        }
+
+        ENTRY top_k {
+          arg = $1 parameter(0)
+          ROOT result = $2 custom-call($4), custom_call_target="TopK", called_computations={%compare-gt.1}, backend_config={is_stable = $3, order = "TOTAL"}
+        }
+      )hlo",
+      tc.cmp_dtype, tc.input_shape, tc.output_shape,
+      is_stable ? "true" : "false", tc.call_operands);
+
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_raft_for_stable_topk(true);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo, config));
+  ASSERT_OK_AND_ASSIGN(bool changed, TopkSpecializer(desc).Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+std::string MalformedShapeTestName(
+    const ::testing::TestParamInfo<TopkMalformedShapeTest::ParamType>& info) {
+  const auto& [tc, is_stable] = info.param;
+  return absl::Substitute("$0_$1", tc.name, is_stable ? "stable" : "unstable");
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TopkMalformedShapeTests, TopkMalformedShapeTest,
+    Combine(
+        Values(MalformedShapeTestCase{"zero_operands", "f32", "f32[8,1024]",
+                                      "(f32[8,4], s32[8,4])", ""},
+               MalformedShapeTestCase{"two_operands", "f32", "f32[8,1024]",
+                                      "(f32[8,4], s32[8,4])", "arg, arg"},
+               MalformedShapeTestCase{"non_array_input", "f32", "(f32[8,1024])",
+                                      "(f32[8,4], s32[8,4])"},
+               MalformedShapeTestCase{"non_tuple_output", "f32", "f32[8,1024]",
+                                      "f32[8,4]"},
+               MalformedShapeTestCase{"wrong_tuple_arity", "f32", "f32[8,1024]",
+                                      "(f32[8,4])"},
+               MalformedShapeTestCase{"nested_tuple_output", "f32",
+                                      "f32[8,1024]", "((f32[8,4]), s32[8,4])"},
+               MalformedShapeTestCase{"rank0_input", "f32", "f32[]",
+                                      "(f32[], s32[])"},
+               MalformedShapeTestCase{"rank3_input", "f32", "f32[2,8,1024]",
+                                      "(f32[2,8,4], s32[2,8,4])"},
+               MalformedShapeTestCase{"mismatched_output_rank", "f32",
+                                      "f32[8,1024]", "(f32[4], s32[4])"},
+               MalformedShapeTestCase{"mismatched_batch_dim", "f32",
+                                      "f32[8,1024]", "(f32[4,4], s32[4,4])"},
+               MalformedShapeTestCase{"mismatched_value_dtype", "bf16",
+                                      "bf16[8,1024]", "(f32[8,4], s32[8,4])"},
+               MalformedShapeTestCase{"non_s32_index_dtype", "bf16",
+                                      "bf16[8,1024]", "(bf16[8,4], s64[8,4])"},
+               MalformedShapeTestCase{"mismatched_indices_dims", "bf16",
+                                      "bf16[8,1024]", "(bf16[8,4], s32[8,8])"},
+               MalformedShapeTestCase{"k_greater_than_n", "bf16",
+                                      "bf16[8,1024]",
+                                      "(bf16[8,2048], s32[8,2048])"}),
+        Values(false, true)),
+    MalformedShapeTestName);
+
+struct BuiltinLargeBatchOffsetTestCase {
+  bool is_cuda;
+  absl::string_view dtype;
+  int64_t batch;
+  int64_t n;
+  int64_t k;
+  bool is_stable;
+  bool expected_changed;
+};
+
+class TopkBuiltinLargeBatchOffsetTest
+    : public HloPjRtGpuTestBase,
+      public ::testing::WithParamInterface<BuiltinLargeBatchOffsetTestCase> {
+ protected:
+  TopkBuiltinLargeBatchOffsetTest()
+      : HloPjRtGpuTestBase(
+            HloTestBaseOptions{.verifier_layout_sensitive = true}) {}
+};
+
+TEST_P(TopkBuiltinLargeBatchOffsetTest,
+       BuiltinKernelLargeBatchOffsetNotSpecialized) {
+  const BuiltinLargeBatchOffsetTestCase& tc = GetParam();
+  se::DeviceDescription desc;
+  if (tc.is_cuda) {
+    desc.set_cuda_compute_capability(se::CudaComputeCapability::Hopper());
+    desc.set_core_count(132);
+  } else {
+    desc.set_rocm_compute_capability("gfx942");
+  }
+
+  const std::string hlo = absl::Substitute(
+      R"hlo(
+        HloModule m
+
+        %compare-gt.1 {
+          p.1.lhs = s32[] parameter(2)
+          p.1.rhs = s32[] parameter(3)
+          p.0.lhs = $0[] parameter(0)
+          p.0.rhs = $0[] parameter(1)
+          ROOT compare = pred[] compare(p.0.lhs, p.0.rhs), direction=GT, order=TOTAL
+        }
+
+        ENTRY top_k {
+          arg = $0[$1,$2] parameter(0)
+          ROOT result = ($0[$1,$3], s32[$1,$3]) custom-call(arg), custom_call_target="TopK", called_computations={%compare-gt.1}, backend_config={is_stable = $4, order = "TOTAL"}
+        }
+      )hlo",
+      tc.dtype, tc.batch, tc.n, tc.k, tc.is_stable ? "true" : "false");
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, TopkSpecializer(desc).Run(module.get()));
+  EXPECT_EQ(changed, tc.expected_changed);
+}
+
+std::string BuiltinLargeBatchOffsetTestName(
+    const ::testing::TestParamInfo<TopkBuiltinLargeBatchOffsetTest::ParamType>&
+        info) {
+  const BuiltinLargeBatchOffsetTestCase& tc = info.param;
+  return absl::Substitute("$0_$1_$2_b$3_n$4_k$5", tc.is_cuda ? "cuda" : "rocm",
+                          tc.dtype, tc.is_stable ? "stable" : "unstable",
+                          tc.batch, tc.n, tc.k);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TopkBuiltinLargeBatchOffsetTests, TopkBuiltinLargeBatchOffsetTest,
+    Values(
+        // Built-in stable kernel with batch * n > UINT32_MAX: rejected.
+        BuiltinLargeBatchOffsetTestCase{true, "bf16", 65537, 65536, 4, true,
+                                        false},
+        // Unstable BF16 with n >= 1024, k < 8 routes to built-in kernel:
+        // rejected when batch * n > UINT32_MAX.
+        BuiltinLargeBatchOffsetTestCase{true, "bf16", 65537, 65536, 4, false,
+                                        false},
+        // Unstable F32 with n == 1024, k <= 12 routes to built-in kernel:
+        // rejected when batch * n > UINT32_MAX.
+        BuiltinLargeBatchOffsetTestCase{true, "f32", 4194305, 1024, 12, false,
+                                        false},
+        // Unstable F32 with n == 1024, k == 13 routes to RAFT (not built-in)
+        // and batch * k <= UINT32_MAX: accepted.
+        BuiltinLargeBatchOffsetTestCase{true, "f32", 4194305, 1024, 13, false,
+                                        true},
+        // Unstable F32 with n > 1024, k < 8 routes to built-in kernel:
+        // rejected when batch * n > UINT32_MAX.
+        BuiltinLargeBatchOffsetTestCase{true, "f32", 65537, 65536, 4, false,
+                                        false},
+        // Unstable F32 with n > 1024, k == 8 routes to RAFT (not built-in) and
+        // batch * k <= UINT32_MAX: accepted.
+        BuiltinLargeBatchOffsetTestCase{true, "f32", 65537, 65536, 8, false,
+                                        true},
+        // Boundary: built-in stable kernel with batch * n < UINT32_MAX:
+        // accepted.
+        BuiltinLargeBatchOffsetTestCase{true, "bf16", 65535, 65536, 4, true,
+                                        true},
+        // Exact boundary: built-in stable kernel with
+        // batch * n == 65537 * 65535 == UINT32_MAX: accepted.
+        BuiltinLargeBatchOffsetTestCase{true, "bf16", 65537, 65535, 4, true,
+                                        true},
+        // Unstable BF16 with k >= 8 routes to RAFT (not built-in) and
+        // batch * k <= UINT32_MAX: accepted.
+        BuiltinLargeBatchOffsetTestCase{true, "bf16", 65537, 65536, 16, false,
+                                        true},
+        // Non-CUDA (ROCm) always uses the built-in kernel (cuda_cc == nullptr),
+        // so the same k == 16 shape is rejected when batch * n > UINT32_MAX and
+        // accepted when batch * n < UINT32_MAX.
+        BuiltinLargeBatchOffsetTestCase{false, "bf16", 65537, 65536, 16, false,
+                                        false},
+        BuiltinLargeBatchOffsetTestCase{false, "bf16", 65535, 65536, 16, false,
+                                        true}),
+    BuiltinLargeBatchOffsetTestName);
+
 TEST_F(TopkTest, RewriteStableTopKF32ToUint64) {
   const char* hlo = R"(
     HloModule m
@@ -204,10 +477,10 @@ TEST_F(TopkTest, RewriteStableTopKF32ToUint64) {
   ASSERT_NE(cuda_cc, nullptr);
   const int expected_sm_count =
       GetRaftSelectKMaxSmCount(*cuda_cc, device_description().core_count());
-  ASSERT_OK_AND_ASSIGN(const int64_t expected_scratch_bytes,
-                       EstimateRaftSelectKScratchBytesUInt64(
-                           /*batch=*/8, /*n=*/1024, /*k=*/32, expected_sm_count,
-                           RaftScratchPhaseMode::kSumAcrossPhases));
+  ASSERT_OK_AND_ASSIGN(
+      const int64_t expected_scratch_bytes,
+      EstimateRaftSelectKScratchBytesUInt64(
+          /*batch=*/8, /*n=*/1024, /*k=*/32, expected_sm_count));
 
   const std::string check_pattern = absl::Substitute(
       R"(
@@ -295,8 +568,7 @@ TEST_F(TopkTest, RewriteStableTopKBF16ToUint64) {
   ASSERT_OK_AND_ASSIGN(
       const int64_t expected_scratch_bytes,
       EstimateRaftSelectKScratchBytesUInt64(
-          /*batch=*/8, /*n=*/65540, /*k=*/32, expected_sm_count,
-          RaftScratchPhaseMode::kSumAcrossPhases));
+          /*batch=*/8, /*n=*/65540, /*k=*/32, expected_sm_count));
 
   const std::string check_pattern = absl::Substitute(
       R"(
@@ -384,8 +656,40 @@ TEST_F(TopkTest, RewriteStableTopKDefaultAndDisableFlag) {
   EXPECT_FALSE(changed);
 }
 
-TEST_F(TopkTest, RewriteStableTopKU64RadixDefaultAndEnableFlag) {
-  const char* hlo = R"hlo(
+struct TopkShape {
+  int batch;
+  int n;
+  int k;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink, const TopkShape& shape) {
+    sink.Append(absl::Substitute("{batch=$0, n=$1, k=$2}", shape.batch, shape.n,
+                                 shape.k));
+  }
+};
+
+std::string TopkShapeTestName(const ::testing::TestParamInfo<TopkShape>& info) {
+  return absl::Substitute("b$0_n$1_k$2", info.param.batch, info.param.n,
+                          info.param.k);
+}
+
+class TopkShapeTestBase : public HloPjRtGpuTestBase,
+                          public ::testing::WithParamInterface<TopkShape> {
+ protected:
+  TopkShapeTestBase()
+      : HloPjRtGpuTestBase(
+            HloTestBaseOptions{.verifier_layout_sensitive = true}) {}
+};
+
+class TopkU64RadixDefaultTest : public TopkShapeTestBase {};
+
+TEST_P(TopkU64RadixDefaultTest, RewriteStableTopKU64RadixEnabledByDefault) {
+  if (!device_description().gpu_compute_capability().IsCuda()) {
+    GTEST_SKIP() << "RAFT is CUDA-only.";
+  }
+  const TopkShape& shape = GetParam();
+  const std::string hlo = absl::Substitute(
+      R"hlo(
     HloModule m
 
     %compare-gt.1 {
@@ -398,31 +702,25 @@ TEST_F(TopkTest, RewriteStableTopKU64RadixDefaultAndEnableFlag) {
     }
 
     ENTRY top_k {
-      arg = f32[64,32768] parameter(0)
-      ROOT result = (f32[64,256], s32[64,256]) custom-call(arg),
+      arg = f32[$0,$1] parameter(0)
+      ROOT result = (f32[$0,$2], s32[$0,$2]) custom-call(arg),
           custom_call_target="TopK", called_computations={%compare-gt.1},
           backend_config={is_stable = true, order = "TOTAL"}
     }
-  )hlo";
-  if (!device_description().gpu_compute_capability().IsCuda()) {
-    GTEST_SKIP() << "RAFT is CUDA-only.";
-  }
-  // Disabled by default during GPU AOT forward-compatibility rollout.
+  )hlo",
+      shape.batch, shape.n, shape.k);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(hlo));
   ASSERT_OK_AND_ASSIGN(bool changed,
                        TopkSpecializer(device_description()).Run(module.get()));
-  EXPECT_FALSE(changed);
-  // Can be enabled via flag.
-  HloModuleConfig enabled_config = GetModuleConfigForTest();
-  enabled_config.mutable_debug_options()
-      .set_xla_gpu_experimental_enable_raft_u64_radix(true);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> enabled_module,
-                       ParseAndReturnVerifiedModule(hlo, enabled_config));
-  ASSERT_OK_AND_ASSIGN(
-      changed, TopkSpecializer(device_description()).Run(enabled_module.get()));
   EXPECT_TRUE(changed);
 }
+
+INSTANTIATE_TEST_SUITE_P(TopkU64RadixDefaultTests, TopkU64RadixDefaultTest,
+                         Values(TopkShape{/*batch=*/64, /*n=*/32768, /*k=*/256},
+                                TopkShape{/*batch=*/64, /*n=*/16384,
+                                          /*k=*/512}),
+                         TopkShapeTestName);
 
 TEST_F(TopkTest, RewriteStablePartialOrderTopKF32ToUint64) {
   const char* hlo = R"(
@@ -461,10 +759,10 @@ TEST_F(TopkTest, RewriteStablePartialOrderTopKF32ToUint64) {
   ASSERT_NE(cuda_cc, nullptr);
   const int expected_sm_count =
       GetRaftSelectKMaxSmCount(*cuda_cc, device_description().core_count());
-  ASSERT_OK_AND_ASSIGN(const int64_t expected_scratch_bytes,
-                       EstimateRaftSelectKScratchBytesUInt64(
-                           /*batch=*/8, /*n=*/1024, /*k=*/32, expected_sm_count,
-                           RaftScratchPhaseMode::kSumAcrossPhases));
+  ASSERT_OK_AND_ASSIGN(
+      const int64_t expected_scratch_bytes,
+      EstimateRaftSelectKScratchBytesUInt64(
+          /*batch=*/8, /*n=*/1024, /*k=*/32, expected_sm_count));
 
   const std::string check_pattern = absl::Substitute(
       R"(
@@ -561,8 +859,7 @@ TEST_F(TopkTest, RewriteStablePartialOrderTopKBF16ToUint64) {
   ASSERT_OK_AND_ASSIGN(
       const int64_t expected_scratch_bytes,
       EstimateRaftSelectKScratchBytesUInt64(
-          /*batch=*/8, /*n=*/65540, /*k=*/32, expected_sm_count,
-          RaftScratchPhaseMode::kSumAcrossPhases));
+          /*batch=*/8, /*n=*/65540, /*k=*/32, expected_sm_count));
 
   const std::string check_pattern = absl::Substitute(
       R"(
@@ -773,8 +1070,7 @@ TEST_F(TopkTest, UnstableFloatTopKUsesEstimatedScratchSize) {
         GetRaftSelectKMaxSmCount(*cuda_cc, device_description().core_count());
     ASSERT_OK_AND_ASSIGN(int64_t expected_scratch_bytes,
                          EstimateRaftSelectKScratchBytesFloat(
-                             tc.batch, tc.n, tc.k, expected_sm_count,
-                             RaftScratchPhaseMode::kSumAcrossPhases));
+                             tc.batch, tc.n, tc.k, expected_sm_count));
 
     const HloInstruction* root =
         topk_module->entry_computation()->root_instruction();
@@ -847,8 +1143,7 @@ TEST_F(TopkTest, UnstableBFloat16TopKUsesEstimatedScratchSize) {
         GetRaftSelectKMaxSmCount(*cuda_cc, device_description().core_count());
     ASSERT_OK_AND_ASSIGN(int64_t expected_scratch_bytes,
                          EstimateRaftSelectKScratchBytesBFloat16(
-                             tc.batch, tc.n, tc.k, expected_sm_count,
-                             RaftScratchPhaseMode::kSumAcrossPhases));
+                             tc.batch, tc.n, tc.k, expected_sm_count));
 
     const HloInstruction* root =
         topk_module->entry_computation()->root_instruction();
@@ -870,88 +1165,88 @@ TEST_F(TopkTest, UnstableBFloat16TopKUsesEstimatedScratchSize) {
   }
 }
 
-TEST_F(TopkTest, StableTopKViaUint64UsesEstimatedScratchSize) {
+class StableTopKU64ScratchTest : public TopkShapeTestBase {};
+
+TEST_P(StableTopKU64ScratchTest, StableTopKViaUint64UsesEstimatedScratchSize) {
   if (!device_description().gpu_compute_capability().IsCuda()) {
     GTEST_SKIP() << "RAFT is CUDA-only.";
   }
 
-  // Verify HLO scratch sizing and end-to-end GPU execution across
-  // WarpImmediate (f32[8,1024], k=32), WarpDistributedShm (f32[64,25600],
-  // k=128), Radix8bits (f32[64,16384], k=512), and Radix11bits
-  // (f32[64,32768], k=256).
-  struct TestCase {
-    int batch;
-    int n;
-    int k;
-  };
-  for (const TestCase& tc :
-       {TestCase{8, 1024, 32}, TestCase{64, 25600, 128},
-        TestCase{64, 16384, 512}, TestCase{64, 32768, 256}}) {
-    SCOPED_TRACE(
-        absl::Substitute("batch=$0, n=$1, k=$2", tc.batch, tc.n, tc.k));
-    const std::string hlo = absl::Substitute(
-        R"hlo(
-      HloModule m
+  const TopkShape& shape = GetParam();
+  const std::string hlo = absl::Substitute(
+      R"hlo(
+    HloModule m
 
-      %compare-gt.1 {
-        p.1.lhs = s32[] parameter(2)
-        p.1.rhs = s32[] parameter(3)
-        p.0.lhs = f32[] parameter(0)
-        p.0.rhs = f32[] parameter(1)
-        ROOT compare = pred[] compare(p.0.lhs, p.0.rhs), direction=GT, order=TOTAL
-      }
+    %compare-gt.1 {
+      p.1.lhs = s32[] parameter(2)
+      p.1.rhs = s32[] parameter(3)
+      p.0.lhs = f32[] parameter(0)
+      p.0.rhs = f32[] parameter(1)
+      ROOT compare = pred[] compare(p.0.lhs, p.0.rhs), direction=GT, order=TOTAL
+    }
 
-      ENTRY top_k {
-        arg = f32[$0,$1] parameter(0)
-        ROOT topk = (f32[$0,$2], s32[$0,$2]) custom-call(arg), custom_call_target="TopK", called_computations={%compare-gt.1}, backend_config={is_stable = true, order = "TOTAL"}
-      }
-    )hlo",
-        tc.batch, tc.n, tc.k);
+    ENTRY top_k {
+      arg = f32[$0,$1] parameter(0)
+      ROOT topk = (f32[$0,$2], s32[$0,$2]) custom-call(arg), custom_call_target="TopK", called_computations={%compare-gt.1}, backend_config={is_stable = true, order = "TOTAL"}
+    }
+  )hlo",
+      shape.batch, shape.n, shape.k);
 
-    HloModuleConfig config = GetModuleConfigForTest();
-    config.mutable_debug_options()
-        .set_xla_gpu_experimental_enable_raft_for_stable_topk(true);
-    config.mutable_debug_options()
-        .set_xla_gpu_experimental_enable_raft_u64_radix(true);
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> topk_module,
-                         ParseAndReturnVerifiedModule(hlo, config));
-    std::unique_ptr<HloModule> reference_module =
-        topk_module->Clone("reference");
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_raft_for_stable_topk(true);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> topk_module,
+                       ParseAndReturnVerifiedModule(hlo, config));
+  std::unique_ptr<HloModule> reference_module = topk_module->Clone("reference");
 
-    ASSERT_OK_AND_ASSIGN(
-        bool changed,
-        TopkSpecializer(device_description()).Run(topk_module.get()));
-    ASSERT_TRUE(changed);
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      TopkSpecializer(device_description()).Run(topk_module.get()));
+  ASSERT_TRUE(changed);
 
-    const se::CudaComputeCapability* cuda_cc =
-        device_description().gpu_compute_capability().cuda_compute_capability();
-    ASSERT_NE(cuda_cc, nullptr);
-    const int expected_sm_count =
-        GetRaftSelectKMaxSmCount(*cuda_cc, device_description().core_count());
-    ASSERT_OK_AND_ASSIGN(int64_t expected_scratch_bytes,
-                         EstimateRaftSelectKScratchBytesUInt64(
-                             tc.batch, tc.n, tc.k, expected_sm_count,
-                             RaftScratchPhaseMode::kSumAcrossPhases));
+  const se::CudaComputeCapability* cuda_cc =
+      device_description().gpu_compute_capability().cuda_compute_capability();
+  ASSERT_NE(cuda_cc, nullptr);
+  const int expected_sm_count =
+      GetRaftSelectKMaxSmCount(*cuda_cc, device_description().core_count());
+  ASSERT_OK_AND_ASSIGN(int64_t expected_scratch_bytes,
+                       EstimateRaftSelectKScratchBytesUInt64(
+                           shape.batch, shape.n, shape.k, expected_sm_count));
 
-    const HloInstruction* root =
-        topk_module->entry_computation()->root_instruction();
-    const HloInstruction* custom_call = root->operand(1)->operand(0);
-    EXPECT_EQ(custom_call->custom_call_target(), "__gpu$TopK");
-    ASSERT_EQ(custom_call->shape().tuple_shapes().size(), 3);
-    EXPECT_EQ(custom_call->shape().tuple_shapes(0).element_type(), U64);
-    EXPECT_EQ(custom_call->shape().tuple_shapes(2).dimensions(0),
-              expected_scratch_bytes);
+  const HloInstruction* root =
+      topk_module->entry_computation()->root_instruction();
+  const HloInstruction* custom_call = root->operand(1)->operand(0);
+  EXPECT_EQ(custom_call->custom_call_target(), "__gpu$TopK");
+  ASSERT_EQ(custom_call->shape().tuple_shapes().size(), 3);
+  EXPECT_EQ(custom_call->shape().tuple_shapes(0).element_type(), U64);
+  EXPECT_EQ(custom_call->shape().tuple_shapes(2).dimensions(0),
+            expected_scratch_bytes);
 
-    ASSERT_OK_AND_ASSIGN(changed, TopkDecomposer().Run(reference_module.get()));
-    ASSERT_TRUE(changed);
-    reference_module->mutable_config()
-        .mutable_debug_options()
-        .add_xla_disable_hlo_passes("topk-rewriter");
+  ASSERT_OK_AND_ASSIGN(changed, TopkDecomposer().Run(reference_module.get()));
+  ASSERT_TRUE(changed);
+  reference_module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_disable_hlo_passes("topk-rewriter");
 
-    EXPECT_TRUE(RunAndCompareTwoModules(
-        std::move(topk_module), std::move(reference_module), std::nullopt));
-  }
+  EXPECT_TRUE(RunAndCompareTwoModules(
+      std::move(topk_module), std::move(reference_module), std::nullopt));
 }
+
+// Verify HLO scratch sizing and end-to-end GPU execution across WarpImmediate,
+// WarpDistributedShm, Radix8bits, Radix11bits, and Radix11bitsExtraPass.
+INSTANTIATE_TEST_SUITE_P(StableTopKU64ScratchTests, StableTopKU64ScratchTest,
+                         Values(
+                             // WarpImmediate
+                             TopkShape{/*batch=*/8, /*n=*/1024, /*k=*/32},
+                             // WarpDistributedShm
+                             TopkShape{/*batch=*/64, /*n=*/25600, /*k=*/128},
+                             // Radix8bits
+                             TopkShape{/*batch=*/64, /*n=*/16384, /*k=*/512},
+                             // Radix11bits
+                             TopkShape{/*batch=*/64, /*n=*/32768, /*k=*/256},
+                             // Radix11bitsExtraPass
+                             TopkShape{/*batch=*/1024, /*n=*/20480, /*k=*/512}),
+                         TopkShapeTestName);
 
 TEST_F(TopkTest, RejectsZeroBatchStableTopKForRaftU64) {
   const char* hlo = R"hlo(
@@ -1028,16 +1323,14 @@ TEST_F(TopkTest, CrossSkuAndMigCompileExecutesSafelyOnFullGpu) {
       TopkSpecializer(mig_device_description).Run(topk_module.get()));
   ASSERT_TRUE(changed);
 
-  ASSERT_OK_AND_ASSIGN(int64_t unsafe_mig_scratch_bytes,
-                       EstimateRaftSelectKScratchBytesFloat(
-                           1, 1048576, 64, /*sm_count=*/18,
-                           RaftScratchPhaseMode::kSumAcrossPhases));
+  ASSERT_OK_AND_ASSIGN(
+      int64_t unsafe_mig_scratch_bytes,
+      EstimateRaftSelectKScratchBytesFloat(1, 1048576, 64, /*sm_count=*/18));
   ASSERT_OK_AND_ASSIGN(
       int64_t expected_full_die_scratch_bytes,
       EstimateRaftSelectKScratchBytesFloat(
           1, 1048576, 64,
-          GetRaftSelectKMaxSmCount(*cuda_cc, /*reported_sm_count=*/18),
-          RaftScratchPhaseMode::kSumAcrossPhases));
+          GetRaftSelectKMaxSmCount(*cuda_cc, /*reported_sm_count=*/18)));
   if (device_description().core_count() > 18) {
     EXPECT_GT(expected_full_die_scratch_bytes, unsafe_mig_scratch_bytes);
   }

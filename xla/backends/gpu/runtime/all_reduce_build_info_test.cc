@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/all_reduce.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
@@ -43,7 +44,6 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
@@ -59,7 +59,6 @@ namespace {
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::stream_executor::gpu::AllReduceStrategy;
-using ::testing::_;
 using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::Field;
@@ -319,11 +318,14 @@ TEST_F(BuildAllReduceInfoTest, CreateAllReduceKernelSpecScratchSizes) {
         Field(&CollectiveKernelSpec::codegen_config,
               Field(&CollectiveCodegenConfig::sync_count_increment,
                     sync_increment)),
-        Field(&CollectiveKernelSpec::scratch_buffers,
-              ElementsAre(
-                  _, AllOf(Field(&ScratchBufferSpec::size_bytes, size_bytes),
-                           Field(&ScratchBufferSpec::should_double_buffer,
-                                 true))))));
+        Field(
+            &CollectiveKernelSpec::scratch_buffers,
+            ElementsAre(
+                // 8 ranks + 1 per-block epoch slot, across 64 blocks.
+                Field(&ScratchBufferSpec::size_bytes, 9 * 64 * sizeof(int32_t)),
+                AllOf(
+                    Field(&ScratchBufferSpec::size_bytes, size_bytes),
+                    Field(&ScratchBufferSpec::should_double_buffer, true))))));
   };
   // One-shot (unaligned): 4 B F32 across 8 devices -> 8 aligned 256 B slots.
   EXPECT_THAT(create_spec("f32", "1"),
