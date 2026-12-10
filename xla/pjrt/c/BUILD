@@ -420,6 +420,29 @@ cc_library(
 )
 
 cc_library(
+    name = "pjrt_c_api_execution_graph_extension_hdrs",
+    hdrs = ["pjrt_c_api_execution_graph_extension.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pjrt_c_api_hdrs",
+    ],
+)
+
+xla_cc_test(
+    name = "pjrt_c_api_execution_graph_extension_test",
+    srcs = [
+        "pjrt_c_api_execution_graph_extension_c_test.c",
+        "pjrt_c_api_execution_graph_extension_test.cc",
+    ],
+    deps = [
+        ":pjrt_c_api_execution_graph_extension_hdrs",
+        ":pjrt_c_api_hdrs",
+        ":pjrt_c_api_helpers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "pjrt_c_api_xla_transform_internal",
     srcs = ["pjrt_c_api_xla_transform_internal.cc"],
     hdrs = ["pjrt_c_api_xla_transform_internal.h"],
