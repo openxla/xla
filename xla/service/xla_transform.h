@@ -20,7 +20,6 @@ limitations under the License.
 #include <string>
 
 #include "absl/container/flat_hash_set.h"
-#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -119,11 +118,6 @@ class ApplyXlaTransforms : public HloModulePass {
   std::string name_;
   std::unique_ptr<HloVerifier> verifier_;
 };
-
-// Replaces the contents of `module` with the HloModule described by
-// `transformed_proto`.
-absl::Status UpdateHloModuleFromProto(HloModule* module,
-                                      const HloModuleProto& transformed_proto);
 
 }  // namespace xla
 

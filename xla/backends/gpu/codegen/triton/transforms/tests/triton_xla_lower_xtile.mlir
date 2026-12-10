@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // ==============================================================================
-// RUN: xla-opt %s -split-input-file -triton-xla-lower-xtile | FileCheck %s
+// RUN: xla-opt %s -split-input-file -verify-diagnostics -triton-xla-lower-xtile | FileCheck %s
 
 xtile.entry_func @extract_insert_no_layout(%input: memref<1024xf32, #nvvm.memory_space<global>>,
                          %output: memref<32xf32, #nvvm.memory_space<global>>,
@@ -68,17 +68,19 @@ xtile.entry_func @scalar_insert_extract(%input: !memref_type,
 // -----
 
 !memref_type = memref<32xf64, #nvvm.memory_space<global>>
-// CHECK:func.func @insert_extract_with_opaque_arg(
-// CHECK-SAME: %[[ARG0:.*]]: !tt.ptr<f64>, %[[ARG1:.*]]: !tt.ptr<f64>, %[[ARG2:.*]]: i32) {
-xtile.entry_func @insert_extract_with_opaque_arg(%input: !memref_type,
-                                                 %output: !memref_type,
-                                                 %opaque_arg: i32,
-                                                 %tile_id: index) attributes {
-                                                   num_opaque_args = 1: i32} {
-  // CHECK: %[[SCALAR_VALUE:.*]] = tt.load %[[ARG0]] : !tt.ptr<f64>
-  %tile = xtile.extract %input[%tile_id][1][1] : !memref_type -> tensor<f64>
-  // CHECK: tt.store %[[ARG1]], %[[SCALAR_VALUE]] : !tt.ptr<f64>
-  xtile.insert %tile into %output[%tile_id][1][1] : tensor<f64> -> !memref_type
+// CHECK-LABEL: func.func @collective_entry_signal_and_rank_only(
+// CHECK-SAME: %[[ARG0:.*]]: !tt.ptr<f64>, %[[ARG1:.*]]: !tt.ptr<f64>, %[[SIG:.*]]: !tt.ptr<i64>, %[[RANK:.*]]: i32) {
+xtile.entry_func @collective_entry_signal_and_rank_only(
+    %input: !memref_type,
+    %output: !memref_type,
+    %signal_buffers: memref<2xi64>,
+    %rank: index {xla.range = [0 : index, 1 : index]},
+    %tile_id: index) attributes {has_rank, has_signal_buffer} {
+  // CHECK: %[[RANK_IDX:.*]] = arith.index_cast %[[RANK]] {xla.range = [0 : index, 1 : index]} : i32 to index
+  // CHECK: %[[TILE:.*]] = triton_xla.extract from %[[ARG0]] as memref<32xf64, #xtile.layout<[0]>> [%[[RANK_IDX]]] [1] [1] : tensor<1xf64>
+  %tile = xtile.extract %input[%rank][1][1] : !memref_type -> tensor<1xf64>
+  // CHECK: triton_xla.insert %[[TILE]] into %[[ARG1]]
+  xtile.insert %tile into %output[%tile_id][1][1] : tensor<1xf64> -> !memref_type
   xtile.return
 }
 
@@ -94,6 +96,22 @@ func.func @fold_transpose_into_ptr(
   %ptr = triton_xla.memref_to_ptr %transposed from memref<16x32xf64> to !tt.ptr<f64>
   // CHECK: return %[[PTR]] : !tt.ptr<f64>
   return %ptr : !tt.ptr<f64>
+}
+
+// -----
+
+// memref_to_ptr only accepts a zero offset, so the cast here only reshapes.
+// CHECK-LABEL: func.func @fold_reinterpret_cast_into_ptr
+// CHECK-SAME: (%[[ARG0:.*]]: memref<128xf32>) -> !tt.ptr<f32>
+func.func @fold_reinterpret_cast_into_ptr(%arg0: memref<128xf32>) -> !tt.ptr<f32> {
+  %cast = memref.reinterpret_cast %arg0 to offset: [0], sizes: [8, 16], strides: [16, 1]
+    : memref<128xf32> to memref<8x16xf32>
+  // CHECK-NOT: memref.reinterpret_cast
+  // CHECK: %[[PTR:.*]] = triton_xla.memref_to_ptr %[[ARG0]] from memref<128xf32> to <f32>
+  // CHECK-NOT: tt.addptr
+  %ptr = triton_xla.memref_to_ptr %cast from memref<8x16xf32> to !tt.ptr<f32>
+  // CHECK: return %[[PTR]] : !tt.ptr<f32>
+  return %ptr : !tt.ptr<f32>
 }
 
 // -----
@@ -130,4 +148,290 @@ func.func @select_buffer_test(%src: memref<2xi64>, %replica_id: index) -> memref
   %0 = xtile.select_buffer %src[%replica_id] : memref<2xi64> -> memref<128xf32>
   // CHECK: return %[[RES_MEMREF]] : memref<128xf32>
   return %0 : memref<128xf32>
+}
+
+// -----
+
+xtile.entry_func @tile_id_range_preserved(
+    %input: memref<8xf32, #nvvm.memory_space<global>>,
+    %output: memref<8xf32, #nvvm.memory_space<global>>,
+    %tile_id: index {xla.range = [0 : index, 7 : index]}) {
+  %tile = xtile.extract %input[%tile_id][1][1] : memref<8xf32, #nvvm.memory_space<global>> -> tensor<1xf32>
+  xtile.insert %tile into %output[%tile_id][1][1] : tensor<1xf32> -> memref<8xf32, #nvvm.memory_space<global>>
+  xtile.return
+}
+
+// CHECK-LABEL: func.func @tile_id_range_preserved
+// CHECK:         %[[PID:.*]] = tt.get_program_id x : i32
+// CHECK-NEXT:    %[[PID_IDX:.*]] = arith.index_cast %[[PID]] {xla.range = [0 : index, 7 : index]} : i32 to index
+
+// -----
+
+// CHECK-LABEL: @select_buffer_with_offset_test
+func.func @select_buffer_with_offset_test(%src: memref<2xi64>, %replica_id: index, %offset: index) -> memref<128xf32> {
+  // CHECK-SAME: (%[[SRC:.*]]: memref<2xi64>, %[[REPLICA_ID:.*]]: index, %[[OFFSET:.*]]: index) -> memref<128xf32> {
+  // CHECK: %[[PTR:.*]] = triton_xla.memref_to_ptr %[[SRC]] from memref<2xi64> to <i64>
+  // CHECK: %[[REPLICA_I64:.*]] = arith.index_cast %[[REPLICA_ID]] : index to i64
+  // CHECK: %[[ADDR:.*]] = tt.addptr %[[PTR]], %[[REPLICA_I64]] : !tt.ptr<i64>, i64
+  // CHECK: %[[LOADED_ADDR:.*]] = tt.load %[[ADDR]] : !tt.ptr<i64>
+  // CHECK: %[[BASE_PTR:.*]] = tt.int_to_ptr %[[LOADED_ADDR]] {tt.divisibility = 16 : i32} : i64 -> !tt.ptr<f32>
+  // CHECK: %[[OFFSET_I64:.*]] = arith.index_cast %[[OFFSET]] : index to i64
+  // CHECK: %[[FINAL_PTR:.*]] = tt.addptr %[[BASE_PTR]], %[[OFFSET_I64]] : !tt.ptr<f32>, i64
+  // CHECK: %[[RES_MEMREF:.*]] = triton_xla.ptr_to_memref %[[FINAL_PTR]] from <f32> to memref<128xf32>
+  %0 = xtile.select_buffer %src[%replica_id] offset %offset : memref<2xi64> -> memref<128xf32>
+  // CHECK: return %[[RES_MEMREF]] : memref<128xf32>
+  return %0 : memref<128xf32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @collective_entry_with_scratch_signal_and_rank(
+// CHECK-SAME:    %[[IN:[^:]+]]: !tt.ptr<f32>, %[[OUT:[^:]+]]: !tt.ptr<f32>,
+// CHECK-SAME:    %[[REMOTE_USED:[^:]+]]: !tt.ptr<i64>, %{{[^:]+}}: !tt.ptr<i64>,
+// CHECK-SAME:    %[[SIG_BUFS:[^:]+]]: !tt.ptr<i64>, %[[RANK:[^:]+]]: i32) {
+xtile.entry_func @collective_entry_with_scratch_signal_and_rank(
+    %input: memref<8xf32>,
+    %output: memref<8xf32>,
+    %remote_used: memref<2xi64>,
+    %remote_unused: memref<2xi64>,
+    %signal_buffers: memref<2xi64>,
+    %rank: index,
+    %tile_id: index) attributes {
+      has_rank, has_signal_buffer, num_scratch_buffers = 2 : i32} {
+  // CHECK: %[[RANK_IDX:.*]] = arith.index_cast %[[RANK]] : i32 to index
+  // CHECK-NOT: triton_xla.ptr_to_memref
+  // CHECK: %[[RANK_I64:.*]] = arith.index_cast %[[RANK_IDX]] : index to i64
+  // CHECK: %[[ADDPTR:.*]] = tt.addptr %[[REMOTE_USED]], %[[RANK_I64]] : !tt.ptr<i64>, i64
+  // CHECK: %[[BASE_I64:.*]] = tt.load %[[ADDPTR]] : !tt.ptr<i64>
+  // CHECK: %[[BASE_PTR:.*]] = tt.int_to_ptr %[[BASE_I64]] {tt.divisibility = 16 : i32} : i64 -> !tt.ptr<f32>
+  // CHECK: %[[OFF_I64:.*]] = arith.index_cast %{{.*}} : index to i64
+  // CHECK: %[[SLOT_PTR:.*]] = tt.addptr %[[BASE_PTR]], %[[OFF_I64]] : !tt.ptr<f32>, i64
+  // CHECK: triton_xla.insert %{{.*}} into %[[SLOT_PTR]] as memref<8xf32, #xtile.layout<[0]>>
+  // CHECK: tt.store %[[SIG_BUFS]]
+  %c0_i64 = arith.constant 0 : i64
+  %tile = xtile.extract %input[%tile_id][1][1] : memref<8xf32> -> tensor<1xf32>
+  %slot = xtile.select_buffer %remote_used[%rank] offset %tile_id : memref<2xi64> -> memref<8xf32>
+  xtile.insert %tile into %slot[%tile_id][1][1] : tensor<1xf32> -> memref<8xf32>
+  xtile.insert %tile into %output[%tile_id][1][1] : tensor<1xf32> -> memref<8xf32>
+  %sig_ptr = triton_xla.memref_to_ptr %signal_buffers from memref<2xi64> to !tt.ptr<i64>
+  tt.store %sig_ptr, %c0_i64 : !tt.ptr<i64>
+  xtile.return
+}
+
+// -----
+
+func.func @unlowered_xtile_op_fails(%arg0: memref<16xf32>) -> memref<16xi32> {
+  // expected-error@+1 {{'xtile.memref_bitcast' op unlowered xtile op}}
+  %0 = xtile.memref_bitcast %arg0 : memref<16xf32> -> memref<16xi32>
+  return %0 : memref<16xi32>
+}
+
+// -----
+
+// expected-error@+1 {{'xtile.entry_func' op unlegalized i1 storage; run xtile-legalize-i1-storage first}}
+xtile.entry_func @unlegalized_i1_entry_arg_fails(%input: memref<32xi1>, %tile_id: index) {
+  xtile.return
+}
+
+// -----
+
+func.func @unlegalized_i1_select_buffer_fails(%src: memref<2xi64>, %replica_id: index) -> memref<128xi1> {
+  // expected-error@+1 {{'xtile.select_buffer' op unlegalized i1 storage; run xtile-legalize-i1-storage first}}
+  %0 = xtile.select_buffer %src[%replica_id] : memref<2xi64> -> memref<128xi1>
+  return %0 : memref<128xi1>
+}
+
+// -----
+
+func.func @unlegalized_i1_extract_fails(%input: memref<32xi1>, %off: index) -> tensor<4xi1> {
+  // expected-error@+1 {{'xtile.extract' op unlegalized i1 storage; run xtile-legalize-i1-storage first}}
+  %tile = xtile.extract %input[%off][4][1] : memref<32xi1> -> tensor<4xi1>
+  return %tile : tensor<4xi1>
+}
+
+// -----
+
+func.func @unlegalized_i1_insert_fails(%output: memref<32xi1>, %off: index, %tile: tensor<4xi1>) {
+  // expected-error@+1 {{'xtile.insert' op unlegalized i1 storage; run xtile-legalize-i1-storage first}}
+  xtile.insert %tile into %output[%off][4][1] : tensor<4xi1> -> memref<32xi1>
+  return
+}
+
+// -----
+
+xtile.entry_func @negative_constant_offset(
+    %input: memref<25xf32, #nvvm.memory_space<global>>,
+    %output: memref<25xf32, #nvvm.memory_space<global>>,
+    %tile_id: index) {
+  %c_neg7 = arith.constant -7 : index
+  %tile = xtile.extract %input[%c_neg7][32][1] : memref<25xf32, #nvvm.memory_space<global>> -> tensor<32xf32>
+  xtile.insert %tile into %output[%c_neg7][32][1] : tensor<32xf32> -> memref<25xf32, #nvvm.memory_space<global>>
+  xtile.return
+}
+
+// CHECK-LABEL: func.func @negative_constant_offset(
+// CHECK-SAME:    %[[ARG0:.*]]: !tt.ptr<f32>, %[[ARG1:.*]]: !tt.ptr<f32>) {
+// CHECK:         %[[NEG7:.*]] = arith.constant -7 : index
+// CHECK:         %[[TILE:.*]] = triton_xla.extract from %[[ARG0]]
+// CHECK-SAME:      as memref<25xf32, #xtile.layout<[0]>> [%[[NEG7]]] [32] [1] : tensor<32xf32>
+// CHECK:         triton_xla.insert %[[TILE]] into %[[ARG1]]
+// CHECK-SAME:      as memref<25xf32, #xtile.layout<[0]>> [%[[NEG7]]] [32] [1] : tensor<32xf32>
+// CHECK:         return
+// CHECK:       }
+
+// -----
+
+!memref_type = memref<32xf64, #nvvm.memory_space<global>>
+// CHECK-LABEL: func.func @kernel_epoch_lowers_to_plain_counter_load(
+// CHECK-SAME: %[[INPUT:.*]]: !tt.ptr<f64>, %{{.*}}: !tt.ptr<f64>, %[[SIG:.*]]: !tt.ptr<i64>, %[[RANK:.*]]: i32) {
+xtile.entry_func @kernel_epoch_lowers_to_plain_counter_load(
+    %input: !memref_type,
+    %output: !memref_type,
+    %signal_buffers: memref<2xi64>,
+    %rank: index,
+    %tile_id: index) attributes {has_rank, has_signal_buffer} {
+  // CHECK-DAG: %[[C0:.*]] = arith.constant 0 : i32
+  // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : i32
+  // CHECK-DAG: %[[C2:.*]] = arith.constant 2 : i32
+  // CHECK-DAG: %[[PID:.*]] = tt.get_program_id x : i32
+  // CHECK: %[[TABLE_SLOT:.*]] = tt.addptr %[[SIG]], %[[RANK]] : !tt.ptr<i64>, i32
+  // CHECK: %[[LOCAL_ADDR:.*]] = tt.load %[[TABLE_SLOT]] : !tt.ptr<i64>
+  // CHECK: %[[LOCAL_PTR:.*]] = tt.int_to_ptr %[[LOCAL_ADDR]] : i64 -> !tt.ptr<i32>
+  // CHECK: %[[NUM_BLOCKS:.*]] = tt.get_num_programs x : i32
+  // CHECK: %[[MUL:.*]] = arith.muli %[[NUM_BLOCKS]], %[[C2]] : i32
+  // CHECK: %[[IDX:.*]] = arith.addi %[[MUL]], %[[PID]] : i32
+  // CHECK: %[[COUNTER_PTR:.*]] = tt.addptr %[[LOCAL_PTR]], %[[IDX]] : !tt.ptr<i32>, i32
+  // CHECK-NOT: isVolatile
+  // CHECK: %[[COUNTER:.*]] = tt.load %[[COUNTER_PTR]] : !tt.ptr<i32>
+  // CHECK: ttg.barrier global_read
+  // CHECK: %[[TID:.*]] = triton_xla.get_tid : () -> i32
+  // CHECK: %[[IS_TID0:.*]] = arith.cmpi eq, %[[TID]], %[[C0]] : i32
+  // CHECK: %[[EPOCH_I32:.*]] = arith.addi %[[COUNTER]], %[[C1]] : i32
+  // CHECK: scf.if %[[IS_TID0]] {
+  // CHECK:   triton_xla.atomic_write gpu, relaxed, %[[COUNTER_PTR]], %[[EPOCH_I32]] : (!tt.ptr<i32>, i32) -> ()
+  // CHECK: }
+  // CHECK: %[[EPOCH:.*]] = arith.index_cast %[[EPOCH_I32]] : i32 to index
+  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id : memref<2xi64>
+  // CHECK: triton_xla.extract from %[[INPUT]] as memref<32xf64, #xtile.layout<[0]>> [%[[EPOCH]]] [1] [1] : tensor<1xf64>
+  %tile = xtile.extract %input[%epoch][1][1] : !memref_type -> tensor<1xf64>
+  xtile.insert %tile into %output[%tile_id][1][1] : tensor<1xf64> -> !memref_type
+  xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: func.func @barrier_symmetric_and_producer(
+// CHECK-SAME:    %[[SIG:[^:]+]]: !tt.ptr<i64>, %[[RANK:[^:]+]]: i32) {
+xtile.entry_func @barrier_symmetric_and_producer(
+    %signal_buffers: memref<2xi64>, %rank: index, %tile_id: index)
+    attributes {has_rank, has_signal_buffer} {
+  // CHECK-DAG:  %[[C1:.*]] = arith.constant 1 : i32
+  // CHECK-DAG:  %[[C2:.*]] = arith.constant 2 : i32
+  // CHECK-DAG:  %[[C3:.*]] = arith.constant 3 : i32
+  // CHECK-NOT:  isVolatile
+  // CHECK:      %[[COUNTER:.*]] = tt.load %{{[^ ]+}} : !tt.ptr<i32>
+  // CHECK:      %[[EPOCH:.*]] = arith.addi %[[COUNTER]], %[[C1]] : i32
+  // CHECK:      scf.if %{{.*}} {
+  // CHECK:        triton_xla.atomic_write gpu, relaxed, %{{.*}}, %[[EPOCH]] : (!tt.ptr<i32>, i32) -> ()
+  // CHECK:      }
+  // The highest barrier_index is 2, so each launch uses 3 signal values.
+  // CHECK:      %[[SIGNAL0:.*]] = arith.muli %[[EPOCH]], %[[C3]] : i32
+  // CHECK-NEXT: ttg.barrier local|global_read|global_write
+  // CHECK-NEXT: triton_xla.block_barrier %[[SIG]], %[[RANK]], %[[SIGNAL0]] <world_size = 2> : (!tt.ptr<i64>, i32, i32) -> ()
+  // CHECK:      %[[SCALED:.*]] = arith.muli %[[EPOCH]], %[[C3]] : i32
+  // CHECK-NEXT: %[[SIGNAL2:.*]] = arith.addi %[[SCALED]], %[[C2]] : i32
+  // CHECK:      %[[SLOT:.*]] = arith.index_cast %{{.*}} : index to i32
+  // CHECK-NEXT: ttg.barrier local|global_read|global_write
+  // CHECK-NEXT: triton_xla.block_barrier %[[SIG]], %[[RANK]], %[[SIGNAL2]], %[[SLOT]] <world_size = 2, signal_stride = 4, barrier_mode = producer_symmetric> : (!tt.ptr<i64>, i32, i32, i32) -> ()
+  // CHECK-NOT:  xtile.barrier
+  %c4 = arith.constant 4 : index
+  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id : memref<2xi64>
+  xtile.barrier %signal_buffers, %rank, %epoch <barrier_mode = symmetric, barrier_index = 0> : memref<2xi64>
+  %slot = arith.divui %tile_id, %c4 : index
+  xtile.barrier %signal_buffers, %rank, %epoch, %slot <barrier_mode = producer_symmetric, signal_stride = 4, barrier_index = 2> : memref<2xi64>
+  xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: func.func @barrier_pairwise_and_consumer(
+// CHECK-SAME:    %[[SIG:[^:]+]]: !tt.ptr<i64>, %[[RANK:[^:]+]]: i32) {
+xtile.entry_func @barrier_pairwise_and_consumer(
+    %signal_buffers: memref<2xi64>, %rank: index, %tile_id: index)
+    attributes {has_rank, has_signal_buffer} {
+  // CHECK:      ttg.barrier local|global_read|global_write
+  // CHECK-NEXT: triton_xla.block_barrier %[[SIG]], %[[RANK]], %{{.*}}, %{{.*}} <world_size = 2, signal_stride = 4, barrier_mode = pairwise_symmetric> : (!tt.ptr<i64>, i32, i32, i32) -> ()
+  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id : memref<2xi64>
+  xtile.barrier %signal_buffers, %rank, %epoch, %tile_id <barrier_mode = pairwise_symmetric, signal_stride = 4, barrier_index = 1> : memref<2xi64>
+  xtile.return
+}
+
+// CHECK-LABEL: func.func @barrier_consumer(
+// CHECK-SAME:    %[[SIG:[^:]+]]: !tt.ptr<i64>, %[[RANK:[^:]+]]: i32) {
+xtile.entry_func @barrier_consumer(
+    %signal_buffers: memref<2xi64>, %rank: index, %tile_id: index)
+    attributes {has_rank, has_signal_buffer} {
+  // CHECK:      ttg.barrier local|global_read|global_write
+  // CHECK-NEXT: triton_xla.block_barrier %[[SIG]], %[[RANK]], %{{.*}}, %{{.*}} <world_size = 2, signal_stride = 4, barrier_mode = consumer_symmetric> : (!tt.ptr<i64>, i32, i32, i32) -> ()
+  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id : memref<2xi64>
+  xtile.barrier %signal_buffers, %rank, %epoch, %tile_id <barrier_mode = consumer_symmetric, signal_stride = 4, barrier_index = 0> : memref<2xi64>
+  xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: @reinterpret_cast_with_and_without_offset
+xtile.entry_func @reinterpret_cast_with_and_without_offset(%src: memref<128xf32>, %dst: memref<128xf32>, %offset: index) {
+  // CHECK-SAME: (%[[SRC:.*]]: !tt.ptr<f32>, %[[DST:.*]]: !tt.ptr<f32>)
+  // CHECK-NOT: memref.reinterpret_cast
+  // CHECK: %[[C8:.*]] = arith.constant 8 : i64
+  // CHECK: %[[C12:.*]] = arith.constant 12 : i64
+  // CHECK: %[[OFF0:.*]] = arith.index_cast %{{.*}} : index to i64
+  // CHECK: %[[P0:.*]] = tt.addptr %[[SRC]], %[[OFF0]] : !tt.ptr<f32>, i64
+  // CHECK: %[[T0:.*]] = triton_xla.extract from %[[P0]] as memref<64xf32, #xtile.layout<[0]>> [0] [4] [1] : tensor<4xf32>
+  // CHECK: triton_xla.insert %[[T0]] into %[[DST]] as memref<64xf32, #xtile.layout<[0]>> [0] [4] [1] : tensor<4xf32>
+  // CHECK: %[[P1:.*]] = tt.addptr %[[SRC]], %[[C8]] : !tt.ptr<f32>, i64
+  // CHECK: triton_xla.extract from %[[P1]] as memref<64xf32, #xtile.layout<[0]>> [0] [4] [1] : tensor<4xf32>
+  // CHECK: %[[P2:.*]] = tt.addptr %[[SRC]], %[[C12]] : !tt.ptr<f32>, i64
+  // CHECK: triton_xla.extract from %[[P2]] as memref<4x8xf32, #xtile.layout<[1, 0]>> [0, 0] [4, 4] [1, 1] : tensor<4x4xf32>
+  %c0 = arith.constant 0 : index
+  %0 = memref.reinterpret_cast %src to offset: [%offset], sizes: [64], strides: [1] : memref<128xf32> to memref<64xf32, strided<[1], offset: ?>>
+  %t0 = xtile.extract %0[%c0] [4] [1] : memref<64xf32, strided<[1], offset: ?>> -> tensor<4xf32>
+  %1 = memref.reinterpret_cast %dst to offset: [0], sizes: [64], strides: [1] : memref<128xf32> to memref<64xf32, strided<[1], offset: 0>>
+  xtile.insert %t0 into %1[%c0] [4] [1] : tensor<4xf32> -> memref<64xf32, strided<[1], offset: 0>>
+  %chain = memref.reinterpret_cast %0 to offset: [8], sizes: [64], strides: [1] : memref<64xf32, strided<[1], offset: ?>> to memref<64xf32, strided<[1], offset: 8>>
+  %t1 = xtile.extract %chain[%c0] [4] [1] : memref<64xf32, strided<[1], offset: 8>> -> tensor<4xf32>
+  %m2d = memref.reinterpret_cast %src to offset: [%offset], sizes: [8, 4], strides: [4, 1] : memref<128xf32> to memref<8x4xf32, strided<[4, 1], offset: ?>>
+  %tr = memref.transpose %m2d (d0, d1) -> (d1, d0) : memref<8x4xf32, strided<[4, 1], offset: ?>> to memref<4x8xf32, strided<[1, 4], offset: ?>>
+  %chain_tr = memref.reinterpret_cast %tr to offset: [12], sizes: [4, 8], strides: [8, 1] : memref<4x8xf32, strided<[1, 4], offset: ?>> to memref<4x8xf32, strided<[8, 1], offset: 12>>
+  %t3 = xtile.extract %chain_tr[%c0, %c0] [4, 4] [1, 1] : memref<4x8xf32, strided<[8, 1], offset: 12>> -> tensor<4x4xf32>
+  xtile.return
+}
+
+// -----
+
+func.func @unlegalized_i1_reinterpret_cast_fails(%src: memref<128xi1>, %offset: index) -> memref<64xi1, strided<[1], offset: ?>> {
+  // expected-error@+1 {{'memref.reinterpret_cast' op unlegalized i1 storage; run xtile-legalize-i1-storage first}}
+  %0 = memref.reinterpret_cast %src to offset: [%offset], sizes: [64], strides: [1] : memref<128xi1> to memref<64xi1, strided<[1], offset: ?>>
+  return %0 : memref<64xi1, strided<[1], offset: ?>>
+}
+
+// -----
+
+// CHECK-LABEL: @reinterpret_cast_dynamic_insert_and_transpose
+xtile.entry_func @reinterpret_cast_dynamic_insert_and_transpose(%src: memref<128xf32>, %dst: memref<128xf32>, %offset: index) {
+  // CHECK-SAME: (%[[SRC:.*]]: !tt.ptr<f32>, %[[DST:.*]]: !tt.ptr<f32>)
+  // CHECK: %[[OFF_S:.*]] = arith.index_cast %{{.*}} : index to i64
+  // CHECK: %[[PS:.*]] = tt.addptr %[[SRC]], %[[OFF_S]] : !tt.ptr<f32>, i64
+  // CHECK: %[[T:.*]] = triton_xla.extract from %[[PS]] as memref<4x8xf32, #xtile.layout<[0, 1]>> [0, 0] [4, 4] [1, 1] : tensor<4x4xf32>
+  // CHECK: %[[OFF_D:.*]] = arith.index_cast %{{.*}} : index to i64
+  // CHECK: %[[PD:.*]] = tt.addptr %[[DST]], %[[OFF_D]] : !tt.ptr<f32>, i64
+  // CHECK: triton_xla.insert %[[T]] into %[[PD]] as memref<4x8xf32, #xtile.layout<[1, 0]>> [0, 0] [4, 4] [1, 1] : tensor<4x4xf32>
+  %c0 = arith.constant 0 : index
+  %m2d = memref.reinterpret_cast %src to offset: [%offset], sizes: [8, 4], strides: [4, 1] : memref<128xf32> to memref<8x4xf32, strided<[4, 1], offset: ?>>
+  %tr = memref.transpose %m2d (d0, d1) -> (d1, d0) : memref<8x4xf32, strided<[4, 1], offset: ?>> to memref<4x8xf32, strided<[1, 4], offset: ?>>
+  %t = xtile.extract %tr[%c0, %c0] [4, 4] [1, 1] : memref<4x8xf32, strided<[1, 4], offset: ?>> -> tensor<4x4xf32>
+  %dst_dyn = memref.reinterpret_cast %dst to offset: [%offset], sizes: [4, 8], strides: [8, 1] : memref<128xf32> to memref<4x8xf32, strided<[8, 1], offset: ?>>
+  xtile.insert %t into %dst_dyn[%c0, %c0] [4, 4] [1, 1] : tensor<4x4xf32> -> memref<4x8xf32, strided<[8, 1], offset: ?>>
+  xtile.return
 }

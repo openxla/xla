@@ -20,36 +20,19 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <iterator>
+#include <limits>
 #include <type_traits>
-#include <variant>
 #include <vector>
 
 #include "xla/ffi/api/api.h"
 #include "xla/ffi/api/c_api.h"
-#include "xla/ffi/api/record_c_api.h"
+#include "xla/ffi/api/kernel_api.h"
+#include "xla/ffi/api/kernel_c_api.h"
+#include "xla/ffi/api/record_c_api.h"  // IWYU pragma: export
 
 // C++ wrapper for the XLA FFI Record API.
 namespace xla::ffi {
-
-// Device pointers are just passed as is by pointer value.
-struct DevicePointer {
-  void* ptr;
-};
-
-// Host values are passed by value to the kernel.
-// The size must be non-zero.
-// In the end the runtime will copy the value to a temporary buffer.
-struct HostValue {
-  const void* ptr;
-  size_t size;
-};
-
-// A kernel argument is either a pointer to a device buffer or a host value.
-using KernelArg = std::variant<DevicePointer, HostValue>;
-
-enum class SourceFormat {
-  kFunctionPtr = XLA_FFI_SourceFormat_FUNCTION_PTR,
-};
 
 enum class RecordAction {
   kCreate = XLA_FFI_RecordAction_Create,
@@ -83,13 +66,14 @@ class BoundedCommandVector {
 
   int64_t size() const { return *num_commands_; }
   int64_t capacity() const { return max_commands_; }
+  bool is_full() const { return !has_storage() || size() >= max_commands_; }
 
  private:
   template <typename T>
   friend class internal::RecordContextBase;
 
   bool push_back(const XLA_FFI_Command* command) {
-    if (!has_storage() || size() >= max_commands_) {
+    if (is_full()) {
       return false;
     }
     commands_[(*num_commands_)++] = command;
@@ -103,51 +87,11 @@ class BoundedCommandVector {
 
 namespace internal {
 
-template <class... Ts>
-struct Overload : Ts... {
-  using Ts::operator()...;
-};
-// Deduction guide.
-template <class... Ts>
-Overload(Ts...) -> Overload<Ts...>;
-
 // C++ wrapper for the XLA FFI Record extension API.
 // Unified implementation for statically linked and dynamically linked FFI
 // modules.
 template <typename ErrorPolicy>
 class RecordContextBase {
- private:
-  // Converts a span of `KernelArg` or `void*` to a vector of
-  // `XLA_FFI_KernelArg`.
-  template <typename KernelArgSpan>
-  std::vector<XLA_FFI_KernelArg> ConvertArgs(const KernelArgSpan& args) {
-    std::vector<XLA_FFI_KernelArg> raw_args;
-    const size_t num_args = std::size(args);
-    raw_args.reserve(num_args);
-    for (const auto& arg : args) {
-      // Can't use std/absl::remove_cvref because we don't have absl OR cpp20.
-      // NOLINTNEXTLINE(modernize-type-traits)
-      using ArgT = std::remove_cv_t<std::remove_reference_t<decltype(arg)>>;
-      if constexpr (std::is_same_v<ArgT, KernelArg>) {
-        std::visit(
-            Overload{[&](const DevicePointer& arg) {
-                       raw_args.push_back(
-                           {arg.ptr, 0, XLA_FFI_KernelArgType_DevicePtr});
-                     },
-                     [&](const HostValue& arg) {
-                       raw_args.push_back({arg.ptr,
-                                           static_cast<int64_t>(arg.size),
-                                           XLA_FFI_KernelArgType_HostValue});
-                     }},
-            arg);
-      } else {
-        // Handle void* arguments for convenience.
-        raw_args.push_back({arg, 0, XLA_FFI_KernelArgType_DevicePtr});
-      }
-    }
-    return raw_args;
-  }
-
  public:
   using Status = typename ErrorPolicy::Status;
   template <typename T>
@@ -166,31 +110,65 @@ class RecordContextBase {
                                 frame_->max_commands);
   }
 
-  // Unified CreateLaunch (handles both Span<const KernelArg> and Span<const
-  // void* const> for args)
-  template <typename KernelArgSpan,
+  // Creates a launch command for a kernel registered through the
+  // KernelRegistry extension. `args` can be a span of `KernelArg` or of
+  // `void* const`.
+  template <typename KernelArgSpan = std::initializer_list<KernelArg>>
+  StatusOr<const XLA_FFI_Command*> CreateLaunch(const XLA_FFI_Kernel* kernel,
+                                                XLA_FFI_LaunchDims launch_dims,
+                                                uint32_t shared_mem_bytes,
+                                                const KernelArgSpan& args) {
+    static_assert(
+        !std::is_same_v<KernelArgSpan, bool>,
+        "CreateLaunch(XLA_FFI_Kernel*, ...) does not take uses_pdl; PDL is "
+        "fixed at registration time.");
+    return CreateLaunch(kernel, launch_dims, shared_mem_bytes, args,
+                        std::initializer_list<const XLA_FFI_Command*>{});
+  }
+
+  template <typename KernelArgSpan = std::initializer_list<KernelArg>,
             typename DepSpan = std::initializer_list<const XLA_FFI_Command*>>
-  StatusOr<const XLA_FFI_Command*> CreateLaunch(
-      const char* kernel_name, const void* kernel_data, size_t kernel_size,
-      SourceFormat format, XLA_FFI_LaunchDims launch_dims,
-      uint32_t shared_mem_bytes, bool uses_pdl, const KernelArgSpan& args,
-      const DepSpan& dependencies = {}) {
-    if (kernel_data == nullptr) {
+  StatusOr<const XLA_FFI_Command*> CreateLaunch(const XLA_FFI_Kernel* kernel,
+                                                XLA_FFI_LaunchDims launch_dims,
+                                                uint32_t shared_mem_bytes,
+                                                const KernelArgSpan& args,
+                                                const DepSpan& dependencies) {
+    static_assert(
+        !std::is_same_v<KernelArgSpan, bool>,
+        "CreateLaunch(XLA_FFI_Kernel*, ...) does not take uses_pdl; PDL is "
+        "fixed at registration time.");
+    if (kernel == nullptr) {
       return ErrorPolicy::FromErrorCode(
           XLA_FFI_Error_Code_INVALID_ARGUMENT,
-          "kernel_data/function_ptr must not be null during create_launch.");
+          "kernel must not be null during create_launch.");
     }
-    std::vector<XLA_FFI_KernelArg> raw_args = ConvertArgs(args);
+    // Check for space first, so we never create a command we cannot track.
+    BoundedCommandVector recorded = commands();
+    if (recorded.is_full()) {
+      return ErrorPolicy::FromErrorCode(
+          XLA_FFI_Error_Code_RESOURCE_EXHAUSTED,
+          "Maximum number of commands that can be recorded per FFI::Record "
+          "call has been reached.");
+    }
+    XLA_FFI_RecordKernel record_kernel = {
+        XLA_FFI_RecordKernel_STRUCT_SIZE,
+        /*extension_start=*/nullptr,
+        kernel,
+    };
+    std::vector<XLA_FFI_KernelArg> raw_args = ConvertKernelArgs(args);
     XLA_FFI_KernelArgs ffi_args{raw_args.data(),
                                 static_cast<int64_t>(raw_args.size())};
+    XLA_FFI_KernelLaunchParams launch_params = {
+        XLA_FFI_KernelLaunchParams_STRUCT_SIZE,
+        /*extension_start=*/nullptr,
+        launch_dims,
+        shared_mem_bytes,
+        &ffi_args,
+    };
     const XLA_FFI_Command* out_command = nullptr;
-
     XLA_FFI_Error* err = frame_->api->create_launch(
-        frame_->record_ctx, kernel_name, kernel_data, kernel_size,
-        static_cast<XLA_FFI_SourceFormat>(format), launch_dims,
-        shared_mem_bytes, static_cast<int32_t>(uses_pdl), &ffi_args,
+        frame_->record_ctx, &record_kernel, &launch_params,
         std::data(dependencies), std::size(dependencies), &out_command);
-
     if (err) {
       return ErrorPolicy::TakeError(api_, err);
     }
@@ -200,19 +178,14 @@ class RecordContextBase {
           "out_command is null but no error was returned during "
           "create_launch.");
     }
-    if (!commands().push_back(out_command)) {
-      return ErrorPolicy::FromErrorCode(
-          XLA_FFI_Error_Code_RESOURCE_EXHAUSTED,
-          "Maximum number of commands that can be recorded per FFI::Record "
-          "call has been reached.");
-    }
+    recorded.push_back(out_command);
     return out_command;
   }
 
   template <typename KernelArgSpan>
   Status UpdateLaunch(const XLA_FFI_Command* command,
                       const KernelArgSpan& args) {
-    std::vector<XLA_FFI_KernelArg> raw_args = ConvertArgs(args);
+    std::vector<XLA_FFI_KernelArg> raw_args = ConvertKernelArgs(args);
     XLA_FFI_KernelArgs ffi_args{raw_args.data(),
                                 static_cast<int64_t>(raw_args.size())};
     XLA_FFI_Error* err =
@@ -288,6 +261,64 @@ class RecordContextBase {
                          size_t size) {
     XLA_FFI_Error* err = frame_->api->update_memcpy_d2d(
         frame_->record_ctx, command, dst, src, size);
+    if (err) {
+      return ErrorPolicy::TakeError(api_, err);
+    }
+    return ErrorPolicy::Ok();
+  }
+
+  // Creates a memset command filling `size_in_bytes` bytes at `dst` with the
+  // low `element_size_in_bytes` (1, 2, or 4) bytes of `bit_pattern`.
+  template <typename DepSpan = std::initializer_list<const XLA_FFI_Command*>>
+  StatusOr<const XLA_FFI_Command*> CreateMemset(
+      void* dst, uint32_t bit_pattern, uint32_t element_size_in_bytes,
+      size_t size_in_bytes, const DepSpan& dependencies = {}) {
+    if (size_in_bytes >
+        static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+      return ErrorPolicy::FromErrorCode(
+          XLA_FFI_Error_Code_INVALID_ARGUMENT,
+          "memset size exceeds maximum int64_t value.");
+    }
+    // Check for space first, so we never create a command we cannot track.
+    BoundedCommandVector recorded = commands();
+    if (recorded.is_full()) {
+      return ErrorPolicy::FromErrorCode(
+          XLA_FFI_Error_Code_RESOURCE_EXHAUSTED,
+          "Maximum number of commands that can be recorded per FFI::Record "
+          "call has been reached.");
+    }
+    const XLA_FFI_Command* out_command = nullptr;
+    XLA_FFI_Error* err = frame_->api->create_memset(
+        frame_->record_ctx, dst, bit_pattern, element_size_in_bytes,
+        static_cast<int64_t>(size_in_bytes), std::data(dependencies),
+        std::size(dependencies), &out_command);
+    if (err) {
+      return ErrorPolicy::TakeError(api_, err);
+    }
+    if (!out_command) {
+      return ErrorPolicy::FromErrorCode(
+          XLA_FFI_Error_Code_INTERNAL,
+          "out_command is null but no error was returned during "
+          "create_memset.");
+    }
+    recorded.push_back(out_command);
+    return out_command;
+  }
+
+  // Updates a memset command in place using the low `element_size_in_bytes`
+  // (1, 2, or 4) bytes of `bit_pattern`.
+  Status UpdateMemset(const XLA_FFI_Command* command, void* dst,
+                      uint32_t bit_pattern, uint32_t element_size_in_bytes,
+                      size_t size_in_bytes) {
+    if (size_in_bytes >
+        static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+      return ErrorPolicy::FromErrorCode(
+          XLA_FFI_Error_Code_INVALID_ARGUMENT,
+          "memset size exceeds maximum int64_t value.");
+    }
+    XLA_FFI_Error* err = frame_->api->update_memset(
+        frame_->record_ctx, command, dst, bit_pattern, element_size_in_bytes,
+        static_cast<int64_t>(size_in_bytes));
     if (err) {
       return ErrorPolicy::TakeError(api_, err);
     }

@@ -562,6 +562,18 @@ static std::string MakeInstructionTitle(absl::string_view prefix,
                          ",unique_hlo_op_id=", inst.unique_id());
   }
 
+  // The scheduler's cost estimate, if the compiler recorded one
+  // (xla_gpu_collect_cost_model_stats).
+  const OpMetadata& metadata = inst.metadata();
+  if (metadata.scheduler_cost_us() != 0 ||
+      !metadata.scheduler_cost_source().empty()) {
+    absl::StrAppend(&title,
+                    ",scheduler_cost_us=", metadata.scheduler_cost_us());
+  }
+  if (!metadata.scheduler_cost_source().empty()) {
+    absl::StrAppend(
+        &title, ",scheduler_cost_source=", metadata.scheduler_cost_source());
+  }
   title.push_back('#');
   return title;
 }
@@ -623,6 +635,8 @@ InstructionAnnotation::InstructionAnnotation(
       }),
       RegisterLazyString(
           [&] { return "\n" + CalledInstructionsAsString(inst); }),
+      inst.metadata().scheduler_cost_us(),
+      RegisterOptionalString(inst.metadata().scheduler_cost_source()),
   };
   if (annotation_level < TraceAnnotationLevel::kDetailed) {
     xprof_name_str_ = nvtx_name_str_;
@@ -680,7 +694,7 @@ ModuleAnnotations::ModuleAnnotations(absl::string_view module_name,
 uint64_t InstructionAnnotation::Basic::NvtxSchemaId() {
   static std::uint64_t schema_id = []() -> std::uint64_t {
 #if GOOGLE_CUDA
-    const std::array<nvtxPayloadSchemaEntry_t, 3> schema = {
+    const std::array<nvtxPayloadSchemaEntry_t, 5> schema = {
         SchemaEntry<offsetof(Basic, hlo_dump), SchemaIndex::FIRST>(
             NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE, "HLO"),
         SchemaEntry<offsetof(Basic, src_locations)>(
@@ -688,7 +702,12 @@ uint64_t InstructionAnnotation::Basic::NvtxSchemaId() {
             "Source locations"),
         SchemaEntry<offsetof(Basic, called_hlo_dump)>(
             NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-            "Called HLO")};
+            "Called HLO"),
+        SchemaEntry<offsetof(Basic, scheduler_cost_us)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_FLOAT, "Scheduler cost (us)"),
+        SchemaEntry<offsetof(Basic, scheduler_cost_source)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Scheduler cost source")};
     return RegisterStaticSchema("XlaInstruction", schema, sizeof(Basic));
 #else
     return 0;
@@ -701,7 +720,7 @@ uint64_t InstructionAnnotation::Detailed::NvtxSchemaId() {
   static std::uint64_t schema_id = []() -> std::uint64_t {
 #if GOOGLE_CUDA
     constexpr uint64_t kBasicOffset = offsetof(Detailed, basic);
-    const std::array<nvtxPayloadSchemaEntry_t, 10> schema = {
+    const std::array<nvtxPayloadSchemaEntry_t, 12> schema = {
         SchemaEntry<kBasicOffset + offsetof(Basic, hlo_dump),
                     SchemaIndex::FIRST>(
             NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE, "HLO"),
@@ -728,7 +747,12 @@ uint64_t InstructionAnnotation::Detailed::NvtxSchemaId() {
             NVTX_PAYLOAD_ENTRY_TYPE_INT32, "Source line"),
         SchemaEntry<offsetof(Detailed, output_shape)>(
             NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-            "Output shape")};
+            "Output shape"),
+        SchemaEntry<kBasicOffset + offsetof(Basic, scheduler_cost_us)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_FLOAT, "Scheduler cost (us)"),
+        SchemaEntry<kBasicOffset + offsetof(Basic, scheduler_cost_source)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Scheduler cost source")};
     return RegisterStaticSchema("XlaInstructionDetailed", schema,
                                 sizeof(Detailed));
 #else
@@ -744,7 +768,7 @@ uint64_t InstructionAnnotation::Collective::NvtxSchemaId() {
     constexpr uint64_t kDetailedOffset = offsetof(Collective, detailed);
     constexpr uint64_t kBasicOffset =
         kDetailedOffset + offsetof(Detailed, basic);
-    const std::array<nvtxPayloadSchemaEntry_t, 17> schema = {
+    const std::array<nvtxPayloadSchemaEntry_t, 19> schema = {
         SchemaEntry<kBasicOffset + offsetof(Basic, hlo_dump),
                     SchemaIndex::FIRST>(
             NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE, "HLO"),
@@ -772,6 +796,11 @@ uint64_t InstructionAnnotation::Collective::NvtxSchemaId() {
         SchemaEntry<kDetailedOffset + offsetof(Detailed, output_shape)>(
             NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
             "Output shape"),
+        SchemaEntry<kBasicOffset + offsetof(Basic, scheduler_cost_us)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_FLOAT, "Scheduler cost (us)"),
+        SchemaEntry<kBasicOffset + offsetof(Basic, scheduler_cost_source)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Scheduler cost source"),
         SchemaEntry<offsetof(Collective, replica_groups)>(
             NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
             "Replica groups"),
@@ -831,6 +860,18 @@ ModuleAnnotations::ModuleAnnotations(const HloModule& mod,
 
 namespace {
 thread_local const ModuleAnnotations* current_annotations = nullptr;
+
+// Returns the pre-built annotation of `profile_annotation` in the current
+// module's annotations, or nullptr if there is none.
+const InstructionAnnotation* FindInstructionAnnotation(
+    absl::string_view profile_annotation) {
+  if (current_annotations == nullptr) {
+    return nullptr;
+  }
+  auto iter = current_annotations->instructions.find(profile_annotation);
+  return iter == current_annotations->instructions.end() ? nullptr
+                                                         : &iter->second;
+}
 }  // namespace
 
 ScopedModuleAnnotations::ScopedModuleAnnotations(
@@ -841,24 +882,40 @@ ScopedModuleAnnotations::~ScopedModuleAnnotations() {
   current_annotations = restore_;
 }
 
+const ModuleAnnotations* GetCurrentModuleAnnotations() {
+  return current_annotations;
+}
+
 std::optional<ScopedAnnotation> GetInstructionAnnotation(
     absl::string_view profile_annotation) {
   if (profile_annotation.empty()) {
-    return {};
+    return std::nullopt;
   }
-  if (current_annotations) {
-    // Have a set of pre-prepared instruction annotations to use
-    const auto iter =
-        current_annotations->instructions.find(profile_annotation);
-    if (iter != current_annotations->instructions.end()) {
-      // Have a pre-prepared annotation, use it
-      return std::optional<ScopedAnnotation>{
-          std::in_place, [&] { return iter->second.xprof_name(); },
-          [&]() -> const InstructionAnnotation& { return iter->second; }};
-    }
+  if (!ScopedAnnotation::IsEnabled() &&
+      tsl::profiler::DefaultProfilerDomain() == nullptr) {
+    return std::nullopt;
+  }
+  if (const InstructionAnnotation* instruction =
+          FindInstructionAnnotation(profile_annotation)) {
+    // Have a pre-prepared annotation, use it
+    return std::optional<ScopedAnnotation>{
+        std::in_place, [&] { return instruction->xprof_name(); },
+        [&]() -> const InstructionAnnotation& { return *instruction; }};
   }
   return std::optional<ScopedAnnotation>{
       [&] { return absl::StrFormat("Thunk:#hlo_op=%s#", profile_annotation); }};
+}
+
+std::string GetInstructionAnnotationString(
+    absl::string_view profile_annotation) {
+  if (profile_annotation.empty()) {
+    return "";
+  }
+  if (const InstructionAnnotation* instruction =
+          FindInstructionAnnotation(profile_annotation)) {
+    return std::string(instruction->xprof_name());
+  }
+  return absl::StrFormat("Thunk:#hlo_op=%s#", profile_annotation);
 }
 
 }  // namespace xla::gpu

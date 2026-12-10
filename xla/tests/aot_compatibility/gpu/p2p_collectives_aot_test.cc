@@ -25,6 +25,7 @@ limitations under the License.
 #include "xla/service/device_assignment.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/tests/aot_compatibility/gpu/collective_aot_test_base.h"
+#include "xla/tests/aot_compatibility/gpu/gpu_aot_test_params.h"
 #include "xla/tests/aot_compatibility/test_lib.h"
 #include "xla/tests/literal_test_util.h"
 #include "xla/tsl/platform/test.h"
@@ -84,7 +85,19 @@ void ExpectCollectivePermutes(const std::vector<Literal>& r0,
   LiteralTestUtil::ExpectR1Equal<uint32_t>({1, 1}, r1[3]);
 }
 
-class P2PCollectivesAotTest : public CollectiveAotTestBase {};
+class P2PCollectivesAotTest : public CollectiveAotTestBase {
+ protected:
+  // Defaults collective-permute to private memory without connected
+  // components.
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options =
+        CollectiveAotTestBase::GetDebugOptionsForTest();
+    debug_options.set_xla_gpu_collective_permute_mode(
+        DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
+    debug_options.set_xla_gpu_collective_permute_connected_components(false);
+    return debug_options;
+  }
+};
 
 // COLLECTIVES_PRIVATE_MEMORY with SourceTargetConnectedComponents, plus the
 // degenerate lowerings: empty pairs (MemzeroThunk) and identity pairs (copy).

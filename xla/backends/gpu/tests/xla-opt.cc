@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/transforms/passes.h"
 #include "xla/codegen/emitters/ir/xla_dialect.h"
 #include "xla/codegen/emitters/transforms/passes.h"
+#include "xla/codegen/xtile/ir/transforms/passes.h"
 #include "xla/codegen/xtile/ir/xtile_dialect.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -56,6 +57,7 @@ struct TritonPipelineOptions
   Option<int> num_stages{*this, "num-stages", llvm::cl::init(3)};
   Option<bool> enable_pdl{*this, "enable-pdl", llvm::cl::init(false)};
   Option<int> mfma_size{*this, "mfma-size", llvm::cl::init(0)};
+  Option<int> kpack{*this, "kpack", llvm::cl::init(1)};
 };
 
 mlir::PassPipelineRegistration<TritonPipelineOptions>
@@ -83,7 +85,7 @@ mlir::PassPipelineRegistration<TritonPipelineOptions>
 
           xla::gpu::CreateTritonPipeline(&pm, gpu_cc, options.num_warps,
                                          options.num_ctas, options.num_stages,
-                                         options.mfma_size);
+                                         options.mfma_size, options.kpack);
         });
 
 }  // namespace
@@ -104,6 +106,7 @@ int main(int argc, char** argv) {
   mlir::triton::xla::registerTritonXlaTransformsPasses();
   mlir::nv_tensor_ir::xla::registerTensorIrTransformsPasses();
   xla::emitters::registerTransformsPasses();
+  xla::xtile::registerXTileTransformsPasses();
   xla::gpu::registerGpuFusionTransformsPasses();
 
   return mlir::asMainReturnCode(mlir::MlirOptMain(

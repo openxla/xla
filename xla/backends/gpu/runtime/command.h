@@ -33,7 +33,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/runtime/resource_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/platform.h"
 
@@ -75,7 +75,7 @@ class Command : public Thunk {
     token_ = Resource::Create(Resource::kToken);
   }
 
-  virtual ~Command() = default;
+  ~Command() override = default;
 
   absl::StatusOr<ThunkProto> ToProto() const override {
     return absl::InvalidArgumentError("Command can't be serialized.");
@@ -156,8 +156,8 @@ class Command : public Thunk {
   virtual bool requires_update_on_initialize() const { return false; }
 
   // Returns true if command requires a one-time fallback execution before it is
-  // recorded into a command buffer. This property must remain constant for the
-  // lifetime of the command.
+  // recorded into a command buffer by default. Thunks may override this per
+  // execution during Prepare via `CommandBufferRequests`.
   virtual bool requires_warmup() const { return false; }
 
   // Returns true if command buffer command parameters can change even when

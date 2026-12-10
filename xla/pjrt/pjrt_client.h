@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -62,6 +63,7 @@ limitations under the License.
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/framework/allocator.h"
 #include "xla/tsl/lib/gtl/int_type.h"
 #include "xla/tsl/platform/errors.h"
@@ -81,7 +83,10 @@ class PjRtClient;
 class PjRtDevice;
 class PjRtLoadedExecutable;
 class PjRtExecutableForwarder;
+class PjRtRawBufferInterface;
 struct CompileOptions;
+
+using PjRtRawBufferRef = tsl::RCReference<PjRtRawBufferInterface>;
 
 typedef absl::AnyInvocable<absl::Status(absl::StatusOr<PjRtBuffer*>)>
     PjRtFulfillAliasBufferCallback;
@@ -125,7 +130,11 @@ class PjRtMemorySpace {
 // Helper for building a PJRT_Memory from a PjRtMemorySpace.
 class PjRtMemorySpaceCApiDelegator {
  public:
-  explicit PjRtMemorySpaceCApiDelegator(PjRtMemorySpace* owner);
+  explicit PjRtMemorySpaceCApiDelegator(PjRtMemorySpace* owner,
+                                        int32_t local_device_id = -1,
+                                        int32_t memory_kind_id = 0);
+  PjRtMemorySpaceCApiDelegator(PjRtMemorySpace* owner, const PjRtDevice* device,
+                               int32_t memory_kind_id);
   ~PjRtMemorySpaceCApiDelegator();
 
   PJRT_Memory* ToCApiPtr() { return &c_memory_; }
@@ -147,6 +156,24 @@ class PjRtMemorySpaceCApiDelegator {
   absl::flat_hash_map<const void*, UserData> user_data_;
 };
 
+// Associates `context` with `key` on `memory_space`. Idempotent if
+// `memory_space` already maps `key` to `context`; fails with
+// `FailedPreconditionError` if `memory_space` has no FFI context map or
+// `AlreadyExistsError` if a different live entry is registered for `key`.
+absl::Status SetFfiContext(PjRtMemorySpace* memory_space, const void* key,
+                           std::weak_ptr<void> context);
+
+// Removes the entry for `key` on `memory_space`. If `expected_context !=
+// nullptr`, only removes the entry when it is expired or points to
+// `expected_context`.
+void UnsetFfiContext(PjRtMemorySpace* memory_space, const void* key,
+                     const void* expected_context = nullptr);
+
+// Looks up and locks the context registered under `key` on `memory_space`,
+// returning nullptr if unregistered or expired.
+std::shared_ptr<void> GetFfiContext(const PjRtMemorySpace* memory_space,
+                                    const void* key);
+
 class PjRtDevice {
  public:
   virtual ~PjRtDevice() = default;
@@ -161,12 +188,6 @@ class PjRtDevice {
     LOG(FATAL) << "PjRtDeviceDescription not available (must override "
                   "PjRtDevice::description).";
   }
-
-  // The ID of this device. IDs are unique among devices of this type
-  // (e.g. CPUs, GPUs). On multi-host platforms, this will be unique across all
-  // hosts' devices.  This is the ID that should be used in a DeviceAssignment.
-  ABSL_DEPRECATED("Use global_device_id() instead")
-  virtual int id() const { return global_device_id().value(); }
 
   // There are several different IDs for a PJRT device.
   //
@@ -184,7 +205,6 @@ class PjRtDevice {
   // identifying which physical device when interacting with non-JAX code. In
   // general, not guaranteed to be dense, and -1 if undefined.
 
-  // TODO(b/314368788): Remove `id()` and replace it with this function.
   virtual GlobalDeviceId global_device_id() const {
     return GlobalDeviceId(description().id());
   }
@@ -303,42 +323,6 @@ class PjRtDevice {
     return absl::UnimplementedError("ClearMemoryStats is not supported");
   }
 };
-
-// Helper struct for cross host transfers, returned by the callback from a call
-// to PjRtBuffer::MakeCrossHostReceiveBuffers.
-struct PjRtCrossHostRecvDescriptors {
-  // This vector contains one serialized descriptor. (For usages outside of
-  // MakeCrossHostReceiveBuffers, serialized_descriptors may have length > 1).
-  // The descriptor should be transmitted to the sender and passed to a call to
-  // src_buffer->CopyToRemoteDevice.
-  absl::InlinedVector<std::string, 1> serialized_descriptors;
-};
-// Function that the client should call at the receiver if it needs to cancel a
-// cross-host send, for example because the buffer that the remote host wanted
-// to send is not available. The serialized descriptor should match one of the
-// descriptors returned in a PjRtCrossHostRecvDescriptors. on_canceled will be
-// called once cancellation is complete and indicates whether cancellation was
-// successful or not.
-//
-// For each serialized_descriptor provided in a PjRtCrossHostRecvDescriptors,
-// *either* the sending host must successfully complete a CopyToRemoteDevice
-// for that descriptor, *or* the receiving host must cancel. If there is a
-// duplicate (e.g., both send and cancel) then the system will be left in an
-// undefined state. If there is no send or cancellation then the system will
-// hang indefinitely.
-using PjRtCrossHostSendCancelNotifier = std::function<void(
-    absl::string_view serialized_descriptor, absl::Status reason,
-    std::function<void(absl::Status)> on_canceled)>;
-// State asynchronously returned by MakeCrossHostReceiveBuffers. "descriptors"
-// will match the returned PjRtBuffer objects 1:1. Specifically, each PjRtBuffer
-// returned by MakeCrossHostReceiveBuffers will have one
-// PjRtCrossHostRecvDescriptors object containing it descriptor(s).
-struct PjRtCrossHostRecvState {
-  std::vector<PjRtCrossHostRecvDescriptors> descriptors;
-  PjRtCrossHostSendCancelNotifier cancel_notifier;
-};
-using PjRtCrossHostRecvNotifier =
-    std::function<void(absl::StatusOr<PjRtCrossHostRecvState>)>;
 
 // A sized chunk of host data. The host data can be either in host layout or in
 // device layout, and it can be one part of the entire buffer. The PjRt
@@ -586,7 +570,7 @@ class PjRtClient {
   // Return only addressable devices. The devices are in no particular order.
   virtual absl::Span<PjRtDevice* const> addressable_devices() const = 0;
 
-  // Lookup any PjRtDevice for a given PjRtDevice::id().
+  // Lookup any PjRtDevice for a given PjRtDevice::global_device_id().
   virtual absl::StatusOr<PjRtDevice*> LookupDevice(
       GlobalDeviceId global_device_id) const {
     return absl::UnimplementedError("LookupDevice is not supported.");
@@ -677,7 +661,7 @@ class PjRtClient {
   }
 
   // Compile `computation` with given `options`.
-  virtual absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  virtual absl::StatusOr<PjRtExecutableRef> Compile(
       const XlaComputation& computation, CompileOptions options) {
     return absl::UnimplementedError(
         "Compile with XlaComputation is not supported.");
@@ -689,7 +673,7 @@ class PjRtClient {
   }
 
   // Variant of `Compile` that accepts an MLIR module.
-  virtual absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  virtual absl::StatusOr<PjRtExecutableRef> Compile(
       MaybeOwningMlirModule module, CompileOptions options) {
     return absl::UnimplementedError(
         "Compile with MLIR Module is not supported.");
@@ -707,14 +691,14 @@ class PjRtClient {
   // Pending completion of b/237720161, `options` is a mandatory argument in
   // most implementations of this interface. They _are_ optional for
   // implementations related to the PJRT C API.
-  virtual absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutable(
+  virtual absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       absl::string_view serialized, std::optional<CompileOptions> options) {
     return absl::UnimplementedError(
         "Deserializing serialized executable not supported.");
   }
 
   // A variant of `DeserializeExecutable` that accepts a Cord.
-  virtual absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutable(
+  virtual absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       const absl::Cord& serialized, std::optional<CompileOptions> options) {
     return DeserializeExecutable(absl::Cord(serialized).Flatten(),
                                  std::move(options));
@@ -750,8 +734,7 @@ class PjRtClient {
   // generate the executable. Load will use the CompileOptions from within the
   // executable.
   virtual absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Load(
-      std::shared_ptr<PjRtExecutable> executable,
-      const LoadOptions& load_options) {
+      PjRtExecutableRef executable, const LoadOptions& load_options) {
     return absl::UnimplementedError("Loading executable not supported.");
   }
 
@@ -762,6 +745,21 @@ class PjRtClient {
     return absl::UnimplementedError(
         "CreateUninitializedBuffer is not supported.");
   }
+
+  // Allocates a new buffer in `memory_space`, to be populated by an external
+  // write. A null `device_layout` selects the default layout, and any layout in
+  // `shape` is ignored.
+  //
+  // `cb` is called before this method returns and must not block. The future
+  // returned by `cb` defines the new buffer. The caller must fulfill that
+  // future with OK only after the full write completes, or with an error after
+  // the writer has stopped touching the memory. The memory stays alive until
+  // that future is ready, even if the new buffer is deleted first.
+  virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>>
+  CreateBufferFromExternalWrite(
+      const Shape& shape, PjRtMemorySpace* memory_space,
+      absl::FunctionRef<Future<>(PjRtRawBufferRef raw)> cb,
+      const Layout* device_layout = nullptr);
 
   // Creates a buffer that is an alias of another buffer. The alias buffer
   // is initially uninitialized and must be fulfilled later.
@@ -1019,8 +1017,13 @@ class PjRtClient {
   // Creates a PjRtBuffer that is a non-owned view of an on-device
   // buffer (typically allocated by another library).
   // on_delete_callback is called when the PjRtBuffer is done with the on-device
-  // buffer. The buffer may be mutated, for example, if the buffer is donated
-  // to an Execute operation.
+  // buffer.
+  //
+  // If `is_mutable` is true, the buffer may be mutated, for example, if the
+  // buffer is donated to an Execute operation. If `is_mutable` is false
+  // (default), platforms that support read-only views (such as CPU) will not
+  // mutate the buffer in place on donation; note that some platforms (such as
+  // GPU) may still mutate the buffer on donation regardless of `is_mutable`.
   //
   // `stream`, if specified, is a platform-specific stream handle that should
   // contain the work or events needed to materialize the on-device
@@ -1032,6 +1035,15 @@ class PjRtClient {
       void* device_ptr, const Shape& shape, PjRtMemorySpace* memory_space,
       std::function<void()> on_delete_callback,
       std::optional<std::intptr_t> stream = std::nullopt) {
+    return CreateViewOfDeviceBuffer(device_ptr, shape, memory_space,
+                                    std::move(on_delete_callback), stream,
+                                    /*is_mutable=*/false);
+  }
+
+  virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> CreateViewOfDeviceBuffer(
+      void* device_ptr, const Shape& shape, PjRtMemorySpace* memory_space,
+      std::function<void()> on_delete_callback,
+      std::optional<std::intptr_t> stream, bool is_mutable) {
     return absl::UnimplementedError(
         "CreateViewOfDeviceBuffer is not implemented.");
   }
@@ -1282,6 +1294,39 @@ class PjRtBuffer {
   // an UNIMPLEMENTED error.
   virtual Future<> CopyRawToHostFuture(Future<void*> dst, int64_t offset,
                                        int64_t transfer_size);
+
+  // One usage of this buffer from outside PJRT (e.g. a read by an external DMA
+  // engine). The usage starts when `AcquireRawBufferUsage()` returns and ends
+  // when this object is destroyed.
+  //
+  // While the usage is active, the memory stays allocated and is not
+  // overwritten. A `Delete()` or a donating `Execute()` on the buffer returns
+  // right away, but takes effect only after the usage ends.
+  //
+  // PJRT does not learn how the external access went, so a failed read does not
+  // change the state of the buffer. Destroy this object only after the external
+  // reader has stopped touching the memory.
+  class RawBufferUsage {
+   public:
+    // Ends the usage.
+    virtual ~RawBufferUsage() = default;
+
+    // The raw buffer behind this buffer. Null if the buffer has no device
+    // memory (e.g. an error buffer). `defined()` then always carries an error.
+    virtual PjRtRawBufferRef raw_buffer() const = 0;
+
+    // Becomes ready when the buffer's data is in the memory. Start the read
+    // only after that. `raw_buffer()` is usable before that, for example to
+    // acquire the external DMA access while the buffer is still being defined.
+    virtual Future<> defined() const = 0;
+  };
+
+  // TODO(b/590322624): Replace CommonPjRtBuffer::GetRawBufferForUsage().
+  // Starts a usage of this buffer from outside PJRT. Returns an error if the
+  // usage cannot start (e.g. the buffer is deleted or donated, is not an array,
+  // or the backend does not support raw-buffer access).
+  virtual absl::StatusOr<std::unique_ptr<RawBufferUsage>>
+  AcquireRawBufferUsage();
 
   // Drops the buffer's reference to its associated device memory, leaving the
   // buffer in an invalid state. The memory will be freed lazily when all async
@@ -1618,6 +1663,13 @@ class PjRtLoadedExecutable {
 
   // True if on-device resources associated with the executable are freed.
   virtual bool IsDeleted() const = 0;
+
+  // Releases mutable runtime state (e.g., loaded device/host program handles
+  // and program stacks) without deleting the executable. Blocks until devices
+  // with loaded programs are idle; callers must ensure no other work is
+  // continuously dispatched to those devices. Subsequent Execute() calls lazily
+  // reload the executable on demand.
+  virtual absl::Status ClearExecutionState() { return absl::OkStatus(); }
 
   // These are all forwarding methods for convenience, wrapping the
   // corresponding methods on the wrapped PjRtExecutable.

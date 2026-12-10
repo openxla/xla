@@ -25,6 +25,7 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/tests/aot_compatibility/gpu/collective_aot_test_base.h"
+#include "xla/tests/aot_compatibility/gpu/gpu_aot_test_params.h"
 #include "xla/tests/aot_compatibility/test_lib.h"
 #include "xla/tests/literal_test_util.h"
 #include "xla/tsl/platform/test.h"
@@ -67,6 +68,25 @@ constexpr absl::string_view kRaggedAllToAllHlo = R"hlo(
 
 class RaggedAllToAllAotTest : public CollectiveAotTestBase {
  protected:
+  // Pins baseline one-shot NCCL-barrier settings; individual tests override
+  // the flags for the implementation they exercise.
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options =
+        CollectiveAotTestBase::GetDebugOptionsForTest();
+    debug_options.set_xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel(
+        true);
+    debug_options
+        .set_xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl(true);
+    debug_options.set_xla_gpu_experimental_ragged_all_to_all_use_device_kernel(
+        false);
+    debug_options.set_xla_gpu_ragged_all_to_all_mode(
+        DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
+    debug_options.set_xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback(
+        false);
+    debug_options.set_xla_gpu_enable_gxl_ragged_all_to_all(false);
+    return debug_options;
+  }
+
   void RunAndExpectRaggedAllToAll(const HloModuleConfig& config) {
     ASSERT_OK_AND_ASSIGN(std::vector<Literal> results,
                          RunReplicated(kRaggedAllToAllHlo, config));

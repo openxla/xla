@@ -19,8 +19,6 @@ limitations under the License.
 #include <cmath>
 #include <utility>
 
-#include "absl/types/span.h"
-
 namespace xla {
 
 // Utility function to split a double-precision float (F64) into a pair of F32s.
@@ -57,9 +55,11 @@ inline std::pair<float, float> SplitF64ToF32(double x) {
   // Note: the difference is computed exactly but is rounded to the nearest
   // float which will introduce additional error.
   const float lo = static_cast<float>(x - static_cast<double>(hi));
-  return std::make_pair(hi, result_is_finite ? lo : 0.0f);
+  // For x = -0.0, (-0.0) - (-0.0) evaluates to +0.0, which would lose the sign
+  // bit on double(hi) + double(lo) readback. Propagate hi's sign to lo for
+  // zero so -0.0 splits into (-0.0f, -0.0f).
+  return std::make_pair(hi, hi == 0.0f ? hi : (result_is_finite ? lo : 0.0f));
 }
-void ConvertF64ToEf57(absl::Span<const double> input, absl::Span<float> output);
 
 }  // namespace xla
 

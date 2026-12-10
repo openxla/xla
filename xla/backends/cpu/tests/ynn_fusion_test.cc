@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -35,14 +36,38 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/tests/hlo_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_pjrt_test_base.h"
+#include "xla/tests/hlo_test_base.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::cpu {
 namespace {
+
+using YnnFusionBufferReuseTest = HloInterpreterReferenceMixin<HloTestBase>;
+
+TEST_F(YnnFusionBufferReuseTest, ElementwiseFusionWithAliasedInput) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule test, input_output_alias={{}: (0, {}, may-alias)}
+
+    fused {
+      input = f32[4]{0} parameter(0)
+      ROOT result = f32[4]{0} negate(input)
+    }
+
+    ENTRY main {
+      input = f32[4]{0} parameter(0)
+      ROOT result = f32[4]{0} fusion(input), kind=kCustom, calls=fused,
+        backend_config={"fusion_config":{"kind":"__ynn_fusion"}}
+    }
+  )hlo";
+  auto input = LiteralUtil::CreateR1<float>({-2, -1, 1, 2});
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_TRUE(RunAndCompare(std::move(module), {&input}, ErrorSpec{0, 0}));
+}
 
 struct YnnFusionTestParams {
   std::string in_dtype;
@@ -615,6 +640,38 @@ TEST_P(YnnFusionReduceWindowTest, ConvertReduce) {
   RunTest(kModuleStr);
 }
 
+// Converting through an integer type must not be elided, even when excess
+// precision is allowed.
+TEST_P(YnnFusionReduceWindowTest, IntegerRoundTripReduce) {
+  constexpr absl::string_view kModuleStr = R"(
+    HloModule integer_round_trip_reduce
+
+    %add {
+      %lhs = $dtype[] parameter(0)
+      %rhs = $dtype[] parameter(1)
+      ROOT %add = $dtype[] add(%lhs, %rhs)
+    }
+
+    ynn_fusion {
+      %input = $dtype[64, 2] parameter(0)
+      %zero = $dtype[] constant(0)
+      %quantized = $int_dtype[64, 2] convert(%input)
+      %dequantized = $dtype[64, 2] convert(%quantized)
+      ROOT %reduce = $dtype[64] reduce(%dequantized, %zero), dimensions={1}, to_apply=%add
+    }
+
+    ENTRY entry {
+      %p0 = $dtype[64, 2] parameter(0)
+      ROOT %fusion = $dtype[64] fusion(%p0), kind=kCustom, calls=ynn_fusion,
+        backend_config={"fusion_config": {kind: "__ynn_fusion"}}
+    })";
+
+  for (absl::string_view int_dtype : {"s8", "u8"}) {
+    SCOPED_TRACE(int_dtype);
+    RunTest(absl::StrReplaceAll(kModuleStr, {{"$int_dtype", int_dtype}}));
+  }
+}
+
 TEST_P(YnnFusionReduceWindowTest, MixedPrecisionReduce) {
   constexpr absl::string_view kModuleStr = R"(
     HloModule convert_reduce
@@ -823,6 +880,53 @@ static YnnUnaryOpTestParams unary_op_test_params[] = {
 INSTANTIATE_TEST_SUITE_P(YnnUnaryOpTestInstantiation, YnnUnaryOpTest,
                          ::testing::ValuesIn(unary_op_test_params),
                          YnnUnaryOpTest::Name);
+
+class YnnExpFlushToZeroTest : public HloInterpreterReferenceMixin<HloTestBase> {
+ protected:
+  template <typename T>
+  void RunExpNearSmallestNormalTest(absl::string_view dtype) {
+    constexpr size_t kCount = 64;
+    const double min_x =
+        std::log(static_cast<double>(std::numeric_limits<T>::min())) + 0.01;
+    const double max_x = min_x + 2.0;
+    std::vector<T> inputs(kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+      inputs[i] = static_cast<T>(min_x + (max_x - min_x) * i / (kCount - 1));
+    }
+
+    constexpr absl::string_view kHlo = R"(
+      HloModule exp_near_smallest_normal
+
+      ynn_fusion {
+        %input = $dtype[$n] parameter(0)
+        ROOT %output = $dtype[$n] exponential(%input)
+      }
+
+      ENTRY entry {
+        %p0 = $dtype[$n] parameter(0)
+        ROOT %fusion = $dtype[$n] fusion(%p0), kind=kCustom,
+          calls=ynn_fusion,
+          backend_config={"fusion_config": {kind: "__ynn_fusion"}}
+      })";
+
+    std::string hlo_text = absl::StrReplaceAll(
+        kHlo, {{"$dtype", dtype}, {"$n", absl::StrCat(kCount)}});
+    Literal p0 = LiteralUtil::CreateR1<T>(inputs);
+    TF_ASSERT_OK_AND_ASSIGN(auto module,
+                            ParseAndReturnVerifiedModule(hlo_text));
+    // All outputs are normal, so relative error must stay within a few ULPs
+    // even when CPU execution enables flush-to-zero (unlike YnnUnaryOpTest,
+    // whose nonzero aabs masks errors in the lowest normal binades).
+    const double rel_tol = 4.0 * std::numeric_limits<T>::epsilon();
+    EXPECT_TRUE(RunAndCompareNoHloPasses(
+        std::move(module), {&p0}, ErrorSpec{/*aabs=*/0.0, /*arel=*/rel_tol}));
+  }
+};
+
+TEST_F(YnnExpFlushToZeroTest, ExpNearSmallestNormal) {
+  RunExpNearSmallestNormalTest<float>("f32");
+  RunExpNearSmallestNormalTest<double>("f64");
+}
 
 }  // namespace
 }  // namespace xla::cpu

@@ -25,6 +25,7 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/tests/aot_compatibility/gpu/collective_aot_test_base.h"
+#include "xla/tests/aot_compatibility/gpu/gpu_aot_test_params.h"
 #include "xla/tests/aot_compatibility/test_lib.h"
 #include "xla/tests/literal_test_util.h"
 #include "xla/tsl/platform/test.h"
@@ -102,7 +103,22 @@ void ExpectDataMovementResults(std::vector<Literal> results) {
   LiteralTestUtil::ExpectR1Equal<uint32_t>({13, 14}, r1[5]);
 }
 
-class DataMovementCollectivesAotTest : public CollectiveAotTestBase {};
+class DataMovementCollectivesAotTest : public CollectiveAotTestBase {
+ protected:
+  // Keeps data-movement collectives on the default NCCL paths unless a test
+  // opts into memcpy or symmetric/peer memory.
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options =
+        CollectiveAotTestBase::GetDebugOptionsForTest();
+    DisableCollectiveKernels(debug_options);
+    debug_options.set_xla_gpu_all_gather_mode(
+        DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
+    // Despite its name, also selects GXL for AllGatherThunk.
+    debug_options.set_xla_gpu_enable_gxl_ragged_all_to_all(false);
+    debug_options.set_xla_gpu_use_memcpy_local_p2p(false);
+    return debug_options;
+  }
+};
 
 // Default (COLLECTIVES_PRIVATE_MEMORY, NCCL) lowering, kept asynchronous.
 TEST_P(DataMovementCollectivesAotTest, AllGatherAllToAllAndBroadcastAsync) {

@@ -20,6 +20,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
@@ -32,14 +33,18 @@ limitations under the License.
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
 #include "xla/service/collective_ops_utils.h"
+#include "xla/service/decision.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_buffer.h"
@@ -129,7 +134,7 @@ static bool SupportsMemorySpaceAnnotations(const HloInstruction* inst) {
 // Returns true if the instruction's collectives mode requires symmetric
 // (collective) memory. Device-initiated and one-sided collectives need all
 // buffers registered with the collective runtime ahead of time.
-bool RequiresCollectiveSymmetricMemorySpace(const HloInstruction* inst) {
+static bool RequiresCollectiveSymmetricMemorySpace(const HloInstruction* inst) {
   if (!inst->has_backend_config()) {
     return false;
   }
@@ -139,6 +144,10 @@ bool RequiresCollectiveSymmetricMemorySpace(const HloInstruction* inst) {
   }
   const auto mode = gpu_config->collective_backend_config().collectives_mode();
   return mode == DebugOptions::COLLECTIVES_SYMMETRIC_MEMORY;
+}
+
+static bool RequiresTritonSymmetricOutput(const HloInstruction* inst) {
+  return IsTritonTwoShotAllGather(*inst);
 }
 
 bool IsCollectiveMemoryInstruction(const HloInstruction* inst) {
@@ -250,7 +259,8 @@ bool RequiresCollectiveOutput(const HloValue& value,
   // Handle standard collectives under NCCL user/symmetric buffers, or
   // device-initiated/one-sided collectives requiring symmetric memory.
   if (IsNcclSymmetricOrUserBuffersEnabledForInstruction(def, option) ||
-      RequiresCollectiveSymmetricMemorySpace(def)) {
+      RequiresCollectiveSymmetricMemorySpace(def) ||
+      RequiresTritonSymmetricOutput(def)) {
     return true;
   }
 
@@ -374,4 +384,135 @@ BufferAssigner::Colorer CreateColorer(const DebugOptions& option) {
     return AssignColors(option, alias_analysis);
   };
 }
+
+namespace {
+
+// nullopt means all collective types are enabled.
+using CollectiveOpTypes =
+    std::optional<absl::flat_hash_set<DebugOptions::CollectiveOpType>>;
+
+CollectiveOpTypes GetEnabledCollectiveOpTypes(const DebugOptions& option) {
+  const auto& filter =
+      option.xla_gpu_enable_collectives_command_buffer_filter();
+  if (filter.empty() ||
+      absl::c_linear_search(filter, DebugOptions::ALLCOLLECTIVES)) {
+    return std::nullopt;
+  }
+  absl::flat_hash_set<DebugOptions::CollectiveOpType> enabled;
+  for (int type : filter) {
+    enabled.insert(static_cast<DebugOptions::CollectiveOpType>(type));
+  }
+  return enabled;
+}
+
+// Collective groups are matched through the collectives they wrap.
+bool IsCommandBufferCollective(const HloInstruction* instruction,
+                               const CollectiveOpTypes& enabled) {
+  switch (instruction->opcode()) {
+    // The filter has no type for send and recv. Host transfers lower to host
+    // send/recv thunks, which are never recorded.
+    case HloOpcode::kRecv:
+    case HloOpcode::kRecvDone:
+    case HloOpcode::kSend:
+    case HloOpcode::kSendDone:
+      return !Cast<HloSendRecvInstruction>(instruction)->is_host_transfer();
+    default:
+      break;
+  }
+  std::optional<DebugOptions::CollectiveOpType> type =
+      GetCollectiveOpType(instruction);
+  return type.has_value() && (!enabled.has_value() || enabled->contains(*type));
+}
+
+bool IsCommandBufferCollectiveValue(const HloAliasAnalysis& alias_analysis,
+                                    const HloValue& value,
+                                    const CollectiveOpTypes& enabled) {
+  if (value.shape().IsTuple() || alias_analysis.ValueLivesOut(value)) {
+    return false;
+  }
+  if (IsCommandBufferCollective(value.instruction(), enabled)) {
+    return true;
+  }
+  return absl::c_any_of(value.GetUses(), [&](const HloUse& use) {
+    return IsCommandBufferCollective(use.instruction, enabled);
+  });
+}
+
+Decision ShouldKeepCollectivesOutOfOutputs(const DebugOptions& option) {
+  // An explicit value of the flag always takes priority.
+  if (option.has_xla_gpu_command_buffer_keep_collectives_out_of_outputs()) {
+    return option.xla_gpu_command_buffer_keep_collectives_out_of_outputs()
+               ? Decision::Allow()
+               : Decision::Forbid(
+                     "xla_gpu_command_buffer_keep_collectives_out_of_outputs "
+                     "is explicitly disabled");
+  }
+  // Otherwise enable it automatically when collectives are recorded into
+  // command buffers and only the VA remapping modes keep the temp allocation
+  // at a stable address.
+  const DebugOptions::CommandBufferUpdateMode update_mode =
+      option.xla_gpu_command_buffer_update_mode();
+  if (update_mode != DebugOptions::SKIP_TEMP &&
+      update_mode != DebugOptions::SKIP_PROFILED) {
+    return Decision::Forbid(
+        "command buffer update mode is not SKIP_TEMP or SKIP_PROFILED");
+  }
+  if (!absl::c_linear_search(option.xla_gpu_enable_command_buffer(),
+                             DebugOptions::COLLECTIVES)) {
+    return Decision::Forbid("COLLECTIVES is not enabled in command buffers");
+  }
+  return Decision::Allow();
+}
+
+DebugOptions::TempBufferMode ResolveTempBufferMode(const DebugOptions& option) {
+  const DebugOptions::TempBufferMode mode =
+      option.xla_gpu_experimental_temp_buffer_mode();
+  return mode == DebugOptions::TEMP_BUFFER_MODE_UNSPECIFIED
+             ? DebugOptions::TEMPS_MAY_SHARE_OUTPUTS
+             : mode;
+}
+
+}  // namespace
+
+std::optional<BufferAssigner::MustNotLiveOut> CreateMustNotLiveOut(
+    const DebugOptions& option) {
+  // TODO(magaonka-amd): Account for ragged all-to-all, which the command
+  // buffer conversion pass records as COLLECTIVES_KERNEL when it uses the
+  // symmetric memory kernel.
+  if (ShouldKeepCollectivesOutOfOutputs(option).IsForbidden()) {
+    return std::nullopt;
+  }
+  return [enabled = GetEnabledCollectiveOpTypes(option)](
+             const HloAliasAnalysis& alias_analysis,
+             const HloInstruction* instruction, const ShapeIndex& index) {
+    const HloValueSet& value_set =
+        alias_analysis.dataflow_analysis().GetValueSet(instruction, index);
+    return absl::c_any_of(value_set.values(), [&](const HloValue* value) {
+      return IsCommandBufferCollectiveValue(alias_analysis, *value, enabled);
+    });
+  };
+}
+
+BufferAssigner::Options CreateBufferAssignerOptions(
+    const DebugOptions& option) {
+  BufferAssigner::Options opts;
+  opts.colorer = CreateColorer(option);
+  opts.must_not_live_out = CreateMustNotLiveOut(option);
+  const DebugOptions::TempBufferMode temp_mode = ResolveTempBufferMode(option);
+  opts.isolate_temps_from_non_donated_outputs =
+      temp_mode == DebugOptions::ISOLATE_TEMPS_FROM_ALL_OUTPUTS ||
+      temp_mode == DebugOptions::ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS;
+  opts.allow_reusing_aliased_entry_params_for_temp =
+      temp_mode != DebugOptions::ISOLATE_TEMPS_FROM_ALL_OUTPUTS;
+
+  // Allow S(0) buffers to reuse S(1) temp allocations. S(1) allocations
+  // satisfy stricter alignment and symmetric-offset requirements, so they are
+  // valid storage for S(0) buffers. Keep this directional: S(1) buffers must
+  // not be assigned to S(0) allocations.
+  opts.can_use_allocation = BufferAssigner::AllowCrossColorReuse(
+      static_cast<int>(MemorySpaceColor::kDefault),
+      static_cast<int>(MemorySpaceColor::kCollective));
+  return opts;
+}
+
 }  // namespace xla::gpu

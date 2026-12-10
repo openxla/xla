@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -26,10 +27,11 @@ limitations under the License.
 #include "absl/container/chunked_queue.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
-#include "absl/functional/bind_front.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "tsl/platform/context.h"
@@ -95,7 +97,7 @@ class LinearizeThrottler::Throttler {
     if (bytes == 0) {
       if constexpr (kForceThreadHop) {
         async_runner_->Execute(tsl::WithCurrentContext(
-            absl::bind_front(std::move(task), Credit())));
+            std::bind_front(std::move(task), Credit())));
       } else {
         std::move(task)(Credit());
       }
@@ -110,7 +112,7 @@ class LinearizeThrottler::Throttler {
       lock.Release();
       if constexpr (kForceThreadHop) {
         async_runner_->Execute(tsl::WithCurrentContext(
-            absl::bind_front(std::move(task), std::move(credit))));
+            std::bind_front(std::move(task), std::move(credit))));
       } else {
         std::move(task)(std::move(credit));
       }
@@ -130,7 +132,11 @@ class LinearizeThrottler::Throttler {
   }
 
   void ReleaseAndScheduleNext(size_t release_bytes) {
-    absl::InlinedVector<absl::AnyInvocable<void() &&>, 4> ready_tasks;
+    struct ReadyTask {
+      absl::AnyInvocable<void() &&> task;
+      tsl::Context context;
+    };
+    absl::InlinedVector<ReadyTask, 4> ready_tasks;
     {
       absl::MutexLock lock(&mu_);
       DCHECK_GE(inflight_bytes_, release_bytes);
@@ -145,13 +151,26 @@ class LinearizeThrottler::Throttler {
         if (credit.bytes() == 0) {
           break;
         }
-        ready_tasks.emplace_back(
-            absl::bind_front(std::move(next.task), std::move(credit)));
+        ready_tasks.push_back(ReadyTask{
+            std::bind_front(std::move(next.task), std::move(credit)),
+            std::move(next.context),
+        });
         throttled_.pop_front();
       }
     }
-    for (auto& task : ready_tasks) {
-      async_runner_->Execute(tsl::WithCurrentContext(std::move(task)));
+    for (auto& ready : ready_tasks) {
+      // Also install the submitter's context around `Execute`, for runners that
+      // capture the current context when a task is submitted.
+      tsl::WithContext wc(ready.context);
+      async_runner_->Execute([task = std::move(ready.task),
+                              context = std::move(ready.context)]() mutable {
+        // Move `task` into a local declared after `task_wc`, so that its
+        // captures are destroyed while the submitter's context is installed,
+        // not when the runner destroys this lambda.
+        tsl::WithContext task_wc(std::move(context));
+        absl::AnyInvocable<void() &&> local_task = std::move(task);
+        std::move(local_task)();
+      });
     }
   }
 
@@ -161,9 +180,12 @@ class LinearizeThrottler::Throttler {
   size_t inflight_bytes_ ABSL_GUARDED_BY(mu_) = 0;
   struct ThrottledTask {
     ThrottledTask(size_t bytes, absl::AnyInvocable<void(Credit)> task)
-        : bytes(bytes), task(std::move(task)) {}
+        : bytes(bytes),
+          task(std::move(task)),
+          context(tsl::ContextKind::kThread) {}
     size_t bytes;
     absl::AnyInvocable<void(Credit)> task;
+    tsl::Context context;
   };
   absl::chunked_queue<ThrottledTask> throttled_ ABSL_GUARDED_BY(mu_);
 };
@@ -216,18 +238,30 @@ class LinearizeThrottler::LazyLinearizedBuffer : public PjRtStagingBuffer {
         numa_node_(numa_node),
         local_device_id_(local_device_id) {}
 
+  absl::Status Allocate() {
+    if (reused_buffer_ || size_ == 0 || data_) {
+      return absl::OkStatus();
+    }
+    data_ = allocator_->Allocate(size_, {
+                                            .numa_node = numa_node_,
+                                            .local_device_id = local_device_id_,
+                                        });
+    if (data_ == nullptr) {
+      credit_ = Throttler::Credit();
+      return absl::ResourceExhaustedError(
+          absl::StrCat("Failed to allocate a ", size_,
+                       "-byte pinned host staging buffer for linearization."));
+    }
+    return absl::OkStatus();
+  }
+
   absl::Span<uint8_t> data() override {
     if (reused_buffer_) {
       return {reinterpret_cast<uint8_t*>(reused_buffer_->GetHostPointer()),
               size_};
     }
-    if (!data_) {
-      data_ =
-          allocator_->Allocate(size_, {
-                                          .numa_node = numa_node_,
-                                          .local_device_id = local_device_id_,
-                                      });
-    }
+    CHECK(data_ || size_ == 0)
+        << "LazyLinearizedBuffer is uninitialized. Call Allocate() first.";
     return {data_.get(), size_};
   }
 
@@ -236,8 +270,8 @@ class LinearizeThrottler::LazyLinearizedBuffer : public PjRtStagingBuffer {
       return {reinterpret_cast<uint8_t*>(reused_buffer_->GetHostPointer()),
               size_};
     }
-    CHECK(data_) << "LazyLinearizedBuffer is uninitialized. The caller must "
-                    "write into data() first.";
+    CHECK(data_ || size_ == 0)
+        << "LazyLinearizedBuffer is uninitialized. Call Allocate() first.";
     return {data_.get(), size_};
   }
 
@@ -252,7 +286,25 @@ class LinearizeThrottler::LazyLinearizedBuffer : public PjRtStagingBuffer {
   HostMemoryAllocator::OwnedPtr data_;
 };
 
-tsl::AsyncValueRef<PjRtStagingBuffer> LinearizeThrottler::AllocateStagingDest(
+absl::StatusOr<tsl::AsyncValueRef<PjRtStagingBuffer>>
+LinearizeThrottler::StagingReservation::Allocate() && {
+  DCHECK(buffer_.IsAvailable());
+  if (const absl::Status* error = buffer_.GetErrorIfPresent()) {
+    absl::Status status = *error;
+    buffer_.reset();
+    return status;
+  }
+  if (buffer_.Isa<LazyLinearizedBuffer>()) {
+    absl::Status status = buffer_.get<LazyLinearizedBuffer>().Allocate();
+    if (!status.ok()) {
+      buffer_.reset();
+      return status;
+    }
+  }
+  return std::move(buffer_);
+}
+
+LinearizeThrottler::StagingReservation LinearizeThrottler::AllocateStagingDest(
     bool sync, size_t size, PjRtRawBufferRef reused_buffer, int numa_node,
     std::optional<LocalDeviceId> local_device_id) {
   if (reused_buffer && reused_buffer->GetHostPointer() == nullptr) {
@@ -273,7 +325,7 @@ tsl::AsyncValueRef<PjRtStagingBuffer> LinearizeThrottler::AllocateStagingDest(
     linearize_throttler_->Schedule</*kForceThreadHop=*/false>(
         std::move(allocator_into_fn), size);
   }
-  return async_result;
+  return StagingReservation(std::move(async_result));
 }
 
 tsl::AsyncValueRef<PjRtStagingBuffer> LinearizeThrottler::CreateFromData(
@@ -302,11 +354,23 @@ LinearizeThrottler::AllocateForDelinearizationAsync(
   delinearize_throttler_->Schedule</*kForceThreadHop=*/false>(
       [host_allocator = host_allocator_, size, numa_node, local_device_id,
        async_result](Throttler::Credit credit) mutable {
+        if (size == 0) {
+          async_result.emplace(absl::Span<uint8_t>(), std::move(credit),
+                               nullptr);
+          return;
+        }
         HostMemoryAllocator::OwnedPtr memory = host_allocator->Allocate(
             size, {
                       .numa_node = numa_node,
                       .local_device_id = local_device_id,
                   });
+        if (memory == nullptr) {
+          credit = Throttler::Credit();
+          async_result.SetError(absl::ResourceExhaustedError(absl::StrCat(
+              "Failed to allocate a ", size,
+              "-byte pinned host staging buffer for delinearization.")));
+          return;
+        }
         absl::Span<uint8_t> span(memory.get(), size);
         async_result.emplace(span, std::move(credit),
                              [memory = std::move(memory)] {});

@@ -22,6 +22,7 @@ limitations under the License.
 #ifndef XLA_STREAM_EXECUTOR_DNN_H_
 #define XLA_STREAM_EXECUTOR_DNN_H_
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -946,14 +947,8 @@ class AlgorithmConfig {
     algorithm_no_scratch_ = val;
   }
   std::optional<size_t> scratch_size() const { return scratch_size_; }
-  bool operator==(const AlgorithmConfig& other) const {
-    return this->algorithm_ == other.algorithm_ &&
-           this->algorithm_no_scratch_ == other.algorithm_no_scratch_ &&
-           this->scratch_size_ == other.scratch_size_;
-  }
-  bool operator!=(const AlgorithmConfig& other) const {
-    return !(*this == other);
-  }
+  friend bool operator==(const AlgorithmConfig&,
+                         const AlgorithmConfig&) = default;
   std::string ToString() const;
 
   // TODO(ruochengw): After cl/380702564, add support for algorithm configs with
@@ -1073,24 +1068,7 @@ class VersionInfo {
     return std::make_tuple(major_, minor_, patch_);
   }
 
-  friend bool operator<(const VersionInfo& a, const VersionInfo& b) {
-    return a.as_tuple() < b.as_tuple();
-  }
-  friend bool operator>(const VersionInfo& a, const VersionInfo& b) {
-    return a.as_tuple() > b.as_tuple();
-  }
-  friend bool operator<=(const VersionInfo& a, const VersionInfo& b) {
-    return a.as_tuple() <= b.as_tuple();
-  }
-  friend bool operator>=(const VersionInfo& a, const VersionInfo& b) {
-    return a.as_tuple() >= b.as_tuple();
-  }
-  friend bool operator==(const VersionInfo& a, const VersionInfo& b) {
-    return a.as_tuple() == b.as_tuple();
-  }
-  friend bool operator!=(const VersionInfo& a, const VersionInfo& b) {
-    return a.as_tuple() != b.as_tuple();
-  }
+  std::strong_ordering operator<=>(const VersionInfo&) const = default;
 
   std::string ToString() const {
     return absl::StrCat(major_, ".", minor_, ".", patch_);
@@ -1103,6 +1081,13 @@ class VersionInfo {
 };
 
 class DnnSupport;
+
+// The device a serialized DnnGraph was compiled for.
+struct DnnGraphTargetDevice {
+  int core_count = 0;
+  // Backend-specific serialized device properties.
+  std::string serialized_device_properties;
+};
 
 class DnnGraph {
  public:
@@ -1503,7 +1488,8 @@ class DnnSupport {
       std::optional<dnn::TensorDescriptor> dbias_descriptor);
 
   virtual absl::StatusOr<std::unique_ptr<DnnGraph>> DeserializeGraph(
-      Stream& stream, absl::string_view) const {
+      Stream& stream, absl::string_view serialized_data,
+      const std::optional<DnnGraphTargetDevice>& target_device) const {
     return absl::UnimplementedError("Graph support requires cuDNN >= 8.1.");
   };
 

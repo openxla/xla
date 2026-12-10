@@ -13,8 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/elemental_ir_emitter.h"
-
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -99,7 +97,8 @@ using FloatTypes =
     ::testing::Types<bfloat16, tsl::float4_e2m1fn, tsl::float8_e3m4,
                      tsl::float8_e4m3, tsl::float8_e4m3b11fnuz,
                      tsl::float8_e4m3fn, tsl::float8_e4m3fnuz, tsl::float8_e5m2,
-                     tsl::float8_e5m2fnuz, tsl::float8_e8m0fnu>;
+                     tsl::float8_e5m2fnuz, tsl::float8_e5m3fnu,
+                     tsl::float8_e8m0fnu>;
 
 TYPED_TEST_SUITE(ElementalIrEmitterExecutionTypedTest, FloatTypes);
 
@@ -480,6 +479,7 @@ TYPED_TEST(ElementalIrEmitterExecutionTypedTest, IotaFloat) {
 TYPED_TEST(ElementalIrEmitterExecutionTypedTest, BatchDotFloat) {
   auto tname = this->TypeName();
   if (std::is_same<TypeParam, tsl::float4_e2m1fn>() ||
+      std::is_same<TypeParam, tsl::float8_e5m3fnu>() ||
       std::is_same<TypeParam, tsl::float8_e8m0fnu>()) {
     GTEST_SKIP() << "Skipping test for type " << tname;
   }

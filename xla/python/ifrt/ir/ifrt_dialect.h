@@ -16,9 +16,13 @@ limitations under the License.
 #ifndef XLA_PYTHON_IFRT_IR_IFRT_DIALECT_H_
 #define XLA_PYTHON_IFRT_IR_IFRT_DIALECT_H_
 
+#include "llvm/ADT/STLFunctionalExtras.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Dialect.h"
+#include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Value.h"
+#include "mlir/Support/LogicalResult.h"
 #include "xla/pjrt/layout_mode.h"
 #include "xla/python/ifrt/ir/ifrt_interfaces.h"
 #include "xla/python/ifrt/ir/sharding_param.h"
@@ -51,6 +55,12 @@ IfrtShardingParamAttr GetShardingParamAttr(IfrtArrayType array_type);
 
 // Returns true if the given attribute is has unspecified sharding.
 bool IsUnspecifiedSharding(IfrtShardingAttrInterface sharding_attr);
+
+// Verifies that `lhs` and `rhs` have equal per-shard local shapes, emitting an
+// op error on `op` on failure.
+mlir::LogicalResult VerifyPerShardShapesAreEqual(mlir::Operation* op,
+                                                 IfrtArrayType lhs,
+                                                 IfrtArrayType rhs);
 
 }  // namespace ifrt
 }  // namespace xla

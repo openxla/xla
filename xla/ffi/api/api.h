@@ -163,6 +163,8 @@ inline std::ostream& operator<<(std::ostream& os,
       return os << "F8E4M3FNUZ";
     case XLA_FFI_DataType_F8E8M0FNU:
       return os << "F8E8M0FNU";
+    case XLA_FFI_DataType_F8E5M3FNU:
+      return os << "F8E5M3FNU";
   }
 }
 
@@ -230,7 +232,8 @@ inline bool operator!=(const XLA_FFI_Metadata& a, const XLA_FFI_Metadata& b) {
 inline bool operator==(const XLA_FFI_Handler_Bundle& a,
                        const XLA_FFI_Handler_Bundle& b) {
   return a.instantiate == b.instantiate && a.prepare == b.prepare &&
-         a.initialize == b.initialize && a.execute == b.execute;
+         a.initialize == b.initialize && a.execute == b.execute &&
+         a.record == b.record;
 }
 
 inline bool operator!=(const XLA_FFI_Handler_Bundle& a,
@@ -265,6 +268,9 @@ enum class Traits : uint32_t {
   //      arguments (e.g. it does *not* do any runtime device memory
   //      allocations);
   //   3. the FFI handler may not query the execution status of the stream.
+  //
+  // Handler bundles that provide a `record` stage implementation are
+  // automatically marked as command-buffer compatible at registration time.
   kCmdBufferCompatible = XLA_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE,
 };
 
@@ -327,7 +333,8 @@ class Ffi {
       XLA_FFI_Handler* execute, XLA_FFI_Handler_Traits traits = 0) {
     return RegisterStaticHandler(
         api, name, platform,
-        XLA_FFI_Handler_Bundle{nullptr, nullptr, nullptr, execute}, traits);
+        XLA_FFI_Handler_Bundle{nullptr, nullptr, nullptr, execute, nullptr},
+        traits);
   }
 
   // Registers a custom type so that it can be used with State and UserData
@@ -607,6 +614,9 @@ struct AttrsTag {};
 template <typename T>
 struct CtxTag {};
 
+template <typename T, ExecutionStage stage>
+struct IsStageCompatibleCtx : std::true_type {};
+
 //----------------------------------------------------------------------------//
 // A template for counting tagged arguments in the Ts pack.
 //----------------------------------------------------------------------------//
@@ -752,6 +762,15 @@ class Binding {
 
   template <typename T>
   Binding<stage, Ts..., internal::CtxTag<T>> Ctx() && {
+    static_assert(internal::IsStageCompatibleCtx<T, stage>::value,
+                  "context type is not compatible with the execution stage");
+    return {std::move(*this)};
+  }
+
+  template <template <ExecutionStage> typename T>
+  Binding<stage, Ts..., internal::CtxTag<T<stage>>> Ctx() && {
+    static_assert(internal::IsStageCompatibleCtx<T<stage>, stage>::value,
+                  "context type is not compatible with the execution stage");
     return {std::move(*this)};
   }
 
@@ -2919,9 +2938,9 @@ auto DictionaryDecoder(Members... m) {
 // TODO(ezhulenev): Add a callback so that end users can log registration error
 // to appropriate logging destination, e.g. LOG(FATAL) for duplicate internal
 // FFI handlers.
-#define XLA_FFI_REGISTER_HANDLER(API, NAME, PLATFORM, FUNC, ...)    \
-  XLA_FFI_REGISTER_HANDLER_(API, NAME, PLATFORM, FUNC, __COUNTER__, \
-                            ##__VA_ARGS__)
+#define XLA_FFI_REGISTER_HANDLER(API, NAME, PLATFORM, FUNC, ...) \
+  XLA_FFI_REGISTER_HANDLER_(API, NAME, PLATFORM, FUNC,           \
+                            __COUNTER__, ##__VA_ARGS__)
 #define XLA_FFI_REGISTER_HANDLER_(API, NAME, PLATFORM, FUNC, N, ...) \
   XLA_FFI_REGISTER_HANDLER__(API, NAME, PLATFORM, FUNC, N, ##__VA_ARGS__)
 #define XLA_FFI_REGISTER_HANDLER__(API, NAME, PLATFORM, FUNC, N, ...)       \

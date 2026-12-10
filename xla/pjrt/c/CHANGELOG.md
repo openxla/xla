@@ -1,5 +1,17 @@
 # PJRT C API changelog
 
+## 0.120
+
+*   Added type F8E5M3FNU.
+
+## 0.119
+
+*   Added `is_mutable` field to `PJRT_Client_CreateViewOfDeviceBuffer_Args`.
+
+## 0.118
+
+*   Added `local_device_id` and `memory_kind_id` fields to `PJRT_Memory`.
+
 ## 0.117
 
 *   Added `device_layout` to `PJRT_Client_CreateErrorBuffer_Args` and deprecated

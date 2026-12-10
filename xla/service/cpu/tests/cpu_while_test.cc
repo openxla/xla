@@ -15,17 +15,32 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/base/casts.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/cpu/runtime/thunk.h"
+#include "xla/error_spec.h"
+#include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
-#include "xla/tests/hlo_pjrt_test_base.h"
+#include "xla/service/compiler.h"
+#include "xla/service/cpu/cpu_compiler.h"
+#include "xla/service/cpu/cpu_executable.h"
+#include "xla/service/executable.h"
+#include "xla/service/hlo_module_config.h"
+#include "xla/tests/hlo_interpreter_reference_mixin.h"
+#include "xla/tests/hlo_test_base.h"
 #include "xla/tests/literal_test_util.h"
 #include "xla/tsl/platform/test.h"
 
@@ -380,6 +395,1228 @@ TEST_F(CpuWhileTest, IdenticalSmallWhileLoopsSharedKernelCorrect) {
       absl::MakeConstSpan({124.0f, 156.0f, 188.0f, 220.0f}), results[0]);
   LiteralTestUtil::ExpectR1Equal(
       absl::MakeConstSpan({444.0f, 764.0f, 1084.0f, 1404.0f}), results[1]);
+}
+
+// Small loops become one kernel running the thunks of the loop. These bodies
+// exercise each kind of thunk inside that kernel.
+class CpuSmallWhileLoopTest : public HloInterpreterReferenceMixin<HloTestBase> {
+ protected:
+  // Checks that the loop compiled to one kernel, since a fallback to a call
+  // thunk would still produce correct results.
+  void ExpectOneKernel(absl::string_view hlo_text,
+                       std::optional<int64_t> intra_op_threads = std::nullopt,
+                       bool is_aot_compile = false) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_text));
+    if (intra_op_threads.has_value()) {
+      module->mutable_config().set_intra_op_parallelism_threads(
+          *intra_op_threads);
+    }
+    Compiler::CompileOptions options;
+    options.is_aot_compile = is_aot_compile;
+    CpuCompiler compiler;
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> optimized,
+        compiler.RunHloPasses(std::move(module), /*stream_exec=*/nullptr,
+                              options));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Executable> executable,
+                         compiler.RunBackend(std::move(optimized),
+                                             /*stream_exec=*/nullptr, options));
+    int64_t num_kernels = 0;
+    for (const auto& thunk : absl::down_cast<CpuExecutable*>(executable.get())
+                                 ->thunks()
+                                 .thunk_sequence()) {
+      EXPECT_NE(thunk->kind(), Thunk::Kind::kWhile);
+      EXPECT_NE(thunk->kind(), Thunk::Kind::kCall);
+      num_kernels += thunk->kind() == Thunk::Kind::kKernel;
+    }
+    EXPECT_EQ(num_kernels, 1);
+  }
+
+  void ExpectBackendNoCallThunk(
+      absl::string_view hlo_text, int64_t expected_kernels,
+      std::optional<int64_t> intra_op_threads = std::nullopt,
+      bool is_aot_compile = false) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_text));
+    if (intra_op_threads.has_value()) {
+      module->mutable_config().set_intra_op_parallelism_threads(
+          *intra_op_threads);
+    }
+    Compiler::CompileOptions options;
+    options.is_aot_compile = is_aot_compile;
+    CpuCompiler compiler;
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Executable> executable,
+                         compiler.RunBackend(std::move(module),
+                                             /*stream_exec=*/nullptr, options));
+    const ThunkSequence& thunks =
+        absl::down_cast<CpuExecutable*>(executable.get())
+            ->thunks()
+            .thunk_sequence();
+    int64_t num_kernels = 0;
+    for (const auto& thunk : thunks) {
+      num_kernels += thunk->kind() == Thunk::Kind::kKernel;
+    }
+    EXPECT_EQ(num_kernels, expected_kernels);
+    thunks.ForEach([](const Thunk& thunk) {
+      EXPECT_NE(thunk.kind(), Thunk::Kind::kCall);
+    });
+  }
+
+  void ExpectBackendFallsBackToCallThunk(absl::string_view hlo_text,
+                                         int64_t intra_op_threads = 4) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_text));
+    module->mutable_config().set_intra_op_parallelism_threads(intra_op_threads);
+    CpuCompiler compiler;
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<Executable> executable,
+        compiler.RunBackend(std::move(module), /*stream_exec=*/nullptr,
+                            /*options=*/{}));
+    const ThunkSequence& thunks =
+        absl::down_cast<CpuExecutable*>(executable.get())
+            ->thunks()
+            .thunk_sequence();
+    int64_t num_calls = 0;
+    int64_t num_whiles = 0;
+    thunks.ForEach([&](const Thunk& thunk) {
+      num_calls += thunk.kind() == Thunk::Kind::kCall;
+      num_whiles += thunk.kind() == Thunk::Kind::kWhile;
+    });
+    EXPECT_GE(num_calls, 1);
+    EXPECT_EQ(num_whiles, 1);
+  }
+
+  // Checks that EmitSmallCallThunk falls back to a CallThunk wrapping a
+  // WhileThunk so nested parallel or concurrent work executes on the intra op
+  // thread pool instead of serially inside one kernel.
+  void ExpectFallsBackToCallThunk(
+      absl::string_view hlo_text, int64_t intra_op_threads = 4,
+      std::optional<int64_t> byte_threshold = std::nullopt) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_text));
+    module->mutable_config().set_intra_op_parallelism_threads(intra_op_threads);
+    if (byte_threshold.has_value()) {
+      (*module->mutable_config()
+            .mutable_debug_options()
+            .mutable_xla_backend_extra_options())
+          ["xla_cpu_small_while_loop_byte_threshold"] =
+              absl::StrCat(*byte_threshold);
+    }
+    CpuCompiler compiler;
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> optimized,
+        compiler.RunHloPasses(std::move(module), /*stream_exec=*/nullptr,
+                              /*options=*/{}));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<Executable> executable,
+        compiler.RunBackend(std::move(optimized), /*stream_exec=*/nullptr,
+                            /*options=*/{}));
+    const ThunkSequence& thunks =
+        absl::down_cast<CpuExecutable*>(executable.get())
+            ->thunks()
+            .thunk_sequence();
+    int64_t num_calls = 0;
+    int64_t num_whiles = 0;
+    thunks.ForEach([&](const Thunk& thunk) {
+      num_calls += thunk.kind() == Thunk::Kind::kCall;
+      num_whiles += thunk.kind() == Thunk::Kind::kWhile;
+    });
+    EXPECT_GE(num_calls, 1);
+    EXPECT_EQ(num_whiles, 1);
+  }
+
+  // Checks that SmallWhileLoopHoistingPass leaves the loop unhoisted as a top
+  // level WhileThunk.
+  void ExpectNotHoisted(absl::string_view hlo_text,
+                        std::optional<int64_t> byte_threshold = std::nullopt) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_text));
+    if (byte_threshold.has_value()) {
+      (*module->mutable_config()
+            .mutable_debug_options()
+            .mutable_xla_backend_extra_options())
+          ["xla_cpu_small_while_loop_byte_threshold"] =
+              absl::StrCat(*byte_threshold);
+    }
+    CpuCompiler compiler;
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> optimized,
+        compiler.RunHloPasses(std::move(module), /*stream_exec=*/nullptr,
+                              /*options=*/{}));
+    for (const HloComputation* comp : optimized->computations()) {
+      for (const HloInstruction* instr : comp->instructions()) {
+        EXPECT_NE(instr->get_frontend_attribute("xla_cpu_small_call"), "true")
+            << instr->ToString();
+      }
+    }
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<Executable> executable,
+        compiler.RunBackend(std::move(optimized), /*stream_exec=*/nullptr,
+                            /*options=*/{}));
+    int64_t num_whiles = 0;
+    for (const auto& thunk : absl::down_cast<CpuExecutable*>(executable.get())
+                                 ->thunks()
+                                 .thunk_sequence()) {
+      num_whiles += thunk->kind() == Thunk::Kind::kWhile;
+    }
+    EXPECT_EQ(num_whiles, 1);
+  }
+};
+
+TEST_F(CpuSmallWhileLoopTest, NestedWhileAndConditional) {
+  constexpr absl::string_view hlo_text = R"(
+    HloModule NestedWhileAndConditional
+
+    inner_body {
+      s = (s32[], f32[4]) parameter(0)
+      j = s32[] get-tuple-element(s), index=0
+      x = f32[4] get-tuple-element(s), index=1
+      one = s32[] constant(1)
+      c = f32[] constant(0.5)
+      cb = f32[4] broadcast(c), dimensions={}
+      ROOT r = (s32[], f32[4]) tuple(add(j, one), add(x, cb))
+    }
+
+    inner_cond {
+      s = (s32[], f32[4]) parameter(0)
+      j = s32[] get-tuple-element(s), index=0
+      ROOT lt = pred[] compare(j, s32[] constant(3)), direction=LT
+    }
+
+    double {
+      x = f32[4] parameter(0)
+      ROOT r = f32[4] add(x, x)
+    }
+
+    negate {
+      x = f32[4] parameter(0)
+      ROOT r = f32[4] negate(x)
+    }
+
+    body {
+      s = (s32[], f32[4]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      x = f32[4] get-tuple-element(s), index=1
+      zero = s32[] constant(0)
+      inner = (s32[], f32[4]) while((s32[], f32[4]) tuple(zero, x)),
+          condition=inner_cond, body=inner_body
+      y = f32[4] get-tuple-element(inner), index=1
+      two = s32[] constant(2)
+      branch = s32[] remainder(i, two)
+      z = f32[4] conditional(branch, y, y), branch_computations={double, negate}
+      one = s32[] constant(1)
+      ROOT r = (s32[], f32[4]) tuple(add(i, one), z)
+    }
+
+    cond {
+      s = (s32[], f32[4]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      ROOT lt = pred[] compare(i, s32[] constant(4)), direction=LT
+    }
+
+    ENTRY main {
+      p = f32[4] parameter(0)
+      zero = s32[] constant(0)
+      w = (s32[], f32[4]) while((s32[], f32[4]) tuple(zero, p)),
+          condition=cond, body=body
+      ROOT r = f32[4] get-tuple-element(w), index=1
+    }
+  )";
+  ExpectOneKernel(hlo_text);
+  EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{1e-5}));
+}
+
+TEST_F(CpuSmallWhileLoopTest, DotsAndScatter) {
+  constexpr absl::string_view hlo_text = R"(
+    HloModule DotsAndScatter
+
+    add {
+      a = f32[] parameter(0)
+      b = f32[] parameter(1)
+      ROOT r = f32[] add(a, b)
+    }
+
+    body {
+      s = (s32[], bf16[16,16], bf16[16], f32[16,16], f32[16]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      m = bf16[16,16] get-tuple-element(s), index=1
+      v = bf16[16] get-tuple-element(s), index=2
+      a = f32[16,16] get-tuple-element(s), index=3
+      acc = f32[16] get-tuple-element(s), index=4
+      mv = bf16[16] dot(m, v), lhs_contracting_dims={1},
+          rhs_contracting_dims={0}
+      av = f32[16] dot(a, acc), lhs_contracting_dims={1},
+          rhs_contracting_dims={0}
+      sum = f32[16] add(av, acc)
+      c = s32[] constant(5)
+      idx = s32[3,1] broadcast(remainder(i, c)), dimensions={}
+      offsets = s32[3,1] constant({{0}, {5}, {10}})
+      indices = s32[3,1] add(idx, offsets)
+      updates = f32[3] constant({1, 2, 3})
+      scattered = f32[16] scatter(sum, indices, updates), to_apply=add,
+          update_window_dims={}, inserted_window_dims={0},
+          scatter_dims_to_operand_dims={0}, index_vector_dim=1
+      one = s32[] constant(1)
+      mn = bf16[16,16] negate(m)
+      ROOT r = (s32[], bf16[16,16], bf16[16], f32[16,16], f32[16])
+          tuple(add(i, one), mn, mv, a, scattered)
+    }
+
+    cond {
+      s = (s32[], bf16[16,16], bf16[16], f32[16,16], f32[16]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      ROOT lt = pred[] compare(i, s32[] constant(3)), direction=LT
+    }
+
+    ENTRY main {
+      m = bf16[16,16] parameter(0)
+      v = bf16[16] parameter(1)
+      a = f32[16,16] parameter(2)
+      acc = f32[16] parameter(3)
+      zero = s32[] constant(0)
+      init = (s32[], bf16[16,16], bf16[16], f32[16,16], f32[16])
+          tuple(zero, m, v, a, acc)
+      w = (s32[], bf16[16,16], bf16[16], f32[16,16], f32[16]) while(init),
+          condition=cond, body=body
+      mv = bf16[16] get-tuple-element(w), index=2
+      out = f32[16] get-tuple-element(w), index=4
+      ROOT r = (bf16[16], f32[16]) tuple(mv, out)
+    }
+  )";
+  ExpectOneKernel(hlo_text);
+  EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{1e-2, 1e-2}));
+}
+
+// An output fusion of a dot and an addend, which no HLO pass is left to
+// create from the matrix vector product below.
+TEST_F(CpuSmallWhileLoopTest, DotOutputFusion) {
+  constexpr absl::string_view hlo_text = R"(
+    HloModule DotOutputFusion
+
+    fused_dot_add {
+      a = f32[16,16] parameter(0)
+      x = f32[16] parameter(1)
+      addend = f32[16] parameter(2)
+      d = f32[16] dot(a, x), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      ROOT r = f32[16] add(d, addend)
+    }
+
+    body {
+      s = (s32[], f32[16,16], f32[16]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      a = f32[16,16] get-tuple-element(s), index=1
+      x = f32[16] get-tuple-element(s), index=2
+      y = f32[16] fusion(a, x, x), kind=kOutput, calls=fused_dot_add
+      one = s32[] constant(1)
+      ROOT r = (s32[], f32[16,16], f32[16]) tuple(add(i, one), a, y)
+    }
+
+    cond {
+      s = (s32[], f32[16,16], f32[16]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      ROOT lt = pred[] compare(i, s32[] constant(3)), direction=LT
+    }
+
+    ENTRY main {
+      a = f32[16,16] parameter(0)
+      x = f32[16] parameter(1)
+      zero = s32[] constant(0)
+      w = (s32[], f32[16,16], f32[16]) while((s32[], f32[16,16], f32[16])
+          tuple(zero, a, x)), condition=cond, body=body
+      ROOT r = f32[16] get-tuple-element(w), index=2
+    }
+  )";
+  ExpectOneKernel(hlo_text);
+  EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{1e-3, 1e-3}));
+}
+
+// EmitSmallCallThunk falls back to CallThunk for multi workgroup nested kernels
+// when multi threading is enabled, and lowers them sequentially into one kernel
+// when running single threaded or in AOT mode.
+TEST_F(CpuSmallWhileLoopTest, MultipleWorkgroups) {
+  constexpr absl::string_view hlo_text = R"hlo(
+    HloModule MultipleWorkgroups
+
+    add_step {
+      x = f32[64,16]{1,0} parameter(0)
+      i = s32[] parameter(1)
+      fi = f32[] convert(i)
+      b = f32[64,16]{1,0} broadcast(fi), dimensions={}
+      iota = f32[64,16]{1,0} iota(), iota_dimension=0
+      prod = f32[64,16]{1,0} multiply(iota, b)
+      ROOT y = f32[64,16]{1,0} add(x, prod)
+    }
+
+    inc_i {
+      i = s32[] parameter(0)
+      one = s32[] constant(1)
+      ROOT next = s32[] add(i, one)
+    }
+
+    cmp_i {
+      i = s32[] parameter(0)
+      limit = s32[] constant(4)
+      ROOT lt = pred[] compare(i, limit), direction=LT
+    }
+
+    body {
+      s = (s32[], f32[64,16]{1,0}) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      x = f32[64,16]{1,0} get-tuple-element(s), index=1
+      y = f32[64,16]{1,0} fusion(x, i), kind=kLoop, calls=add_step,
+          backend_config={"outer_dimension_partitions":["4"]}
+      next_i = s32[] fusion(i), kind=kLoop, calls=inc_i,
+          control-predecessors={y}
+      ROOT r = (s32[], f32[64,16]{1,0}) tuple(next_i, y)
+    }
+
+    cond {
+      s = (s32[], f32[64,16]{1,0}) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      ROOT lt = pred[] fusion(i), kind=kLoop, calls=cmp_i
+    }
+
+    small_fn {
+      zero = s32[] parameter(0)
+      p = f32[64,16]{1,0} parameter(1)
+      i_init = s32[] copy(zero)
+      x_init = f32[64,16]{1,0} copy(p)
+      init = (s32[], f32[64,16]{1,0}) tuple(i_init, x_init)
+      w = (s32[], f32[64,16]{1,0}) while(init), condition=cond, body=body
+      ROOT r = f32[64,16]{1,0} get-tuple-element(w), index=1
+    }
+
+    ENTRY main {
+      p = f32[64,16]{1,0} parameter(0)
+      zero = s32[] constant(0)
+      ROOT r = f32[64,16]{1,0} call(zero, p), to_apply=small_fn,
+          frontend_attributes={xla_cpu_small_call="true"}
+    }
+  )hlo";
+  ExpectBackendFallsBackToCallThunk(hlo_text, /*intra_op_threads=*/4);
+  ExpectBackendNoCallThunk(hlo_text, /*expected_kernels=*/1,
+                           /*intra_op_threads=*/1);
+  ExpectBackendNoCallThunk(hlo_text, /*expected_kernels=*/1,
+                           /*intra_op_threads=*/4, /*is_aot_compile=*/true);
+  EXPECT_TRUE(RunAndCompareNoHloPasses(hlo_text, ErrorSpec{1e-3, 1e-3}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> single_thread_module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  single_thread_module->mutable_config().set_intra_op_parallelism_threads(1);
+  EXPECT_TRUE(RunAndCompareNoHloPasses(std::move(single_thread_module),
+                                       ErrorSpec{1e-3, 1e-3}));
+}
+
+TEST_F(CpuSmallWhileLoopTest, PartitionedFusionFallsBackToCallThunk) {
+  constexpr absl::string_view hlo_text = R"hlo(
+    HloModule PartitionedFusionFallsBackToCallThunk
+
+    body {
+      s = (s32[], f64[8192]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      x = f64[8192] get-tuple-element(s), index=1
+      half = f64[8192] broadcast(f64[] constant(0.5)), dimensions={}
+      scaled = f64[8192] multiply(x, half)
+      y = f64[8192] acos(scaled)
+      ROOT r = (s32[], f64[8192]) tuple(add(i, s32[] constant(1)), y)
+    }
+
+    cond {
+      s = (s32[], f64[8192]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      ROOT lt = pred[] compare(i, s32[] constant(3)), direction=LT
+    }
+
+    ENTRY main {
+      p = f64[8192] parameter(0)
+      lo = f64[8192] broadcast(f64[] constant(-0.9)), dimensions={}
+      hi = f64[8192] broadcast(f64[] constant(0.9)), dimensions={}
+      clamped = f64[8192] clamp(lo, p, hi)
+      w = (s32[], f64[8192]) while((s32[], f64[8192]) tuple(
+          s32[] constant(0), clamped)), condition=cond, body=body
+      ROOT r = f64[8192] get-tuple-element(w), index=1
+    }
+  )hlo";
+  ExpectFallsBackToCallThunk(hlo_text, /*intra_op_threads=*/4,
+                             /*byte_threshold=*/1LL << 30);
+  EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{1e-5, 1e-5}));
+}
+
+TEST_F(CpuSmallWhileLoopTest, PartitionedIndexWithScatterFallsBackToCallThunk) {
+  constexpr absl::string_view hlo_text = R"hlo(
+    HloModule PartitionedIndexWithScatterFallsBackToCallThunk
+
+    add_f32 {
+      a = f32[] parameter(0)
+      b = f32[] parameter(1)
+      ROOT s = f32[] add(a, b)
+    }
+
+    body {
+      s = (s32[], f32[16], f64[8192]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      hist = f32[16] get-tuple-element(s), index=1
+      x = f64[8192] get-tuple-element(s), index=2
+      angle = f64[8192] acos(x)
+      step = f64[8192] broadcast(f64[] convert(i)), dimensions={}
+      four = f64[8192] broadcast(f64[] constant(4.0)), dimensions={}
+      scaled = f64[8192] add(f64[8192] multiply(angle, four), step)
+      raw_idx = s32[8192] convert(scaled)
+      idx_lo = s32[8192] broadcast(s32[] constant(0)), dimensions={}
+      idx_hi = s32[8192] broadcast(s32[] constant(15)), dimensions={}
+      clamped_idx = s32[8192] clamp(idx_lo, raw_idx, idx_hi)
+      idx = s32[8192,1] reshape(clamped_idx)
+      ones = f32[8192] broadcast(f32[] constant(1.0)), dimensions={}
+      next_hist = f32[16] scatter(hist, idx, ones),
+          update_window_dims={}, inserted_window_dims={0},
+          scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+          to_apply=add_f32
+      half = f64[8192] broadcast(f64[] constant(0.5)), dimensions={}
+      next_x = f64[8192] multiply(x, half)
+      ROOT r = (s32[], f32[16], f64[8192])
+          tuple(add(i, s32[] constant(1)), next_hist, next_x)
+    }
+
+    cond {
+      s = (s32[], f32[16], f64[8192]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      ROOT lt = pred[] compare(i, s32[] constant(3)), direction=LT
+    }
+
+    ENTRY main {
+      p = f64[8192] parameter(0)
+      lo = f64[8192] broadcast(f64[] constant(-0.9)), dimensions={}
+      hi = f64[8192] broadcast(f64[] constant(0.9)), dimensions={}
+      x = f64[8192] clamp(lo, p, hi)
+      hist = f32[16] broadcast(f32[] constant(0.0)), dimensions={}
+      w = (s32[], f32[16], f64[8192]) while((s32[], f32[16], f64[8192])
+          tuple(s32[] constant(0), hist, x)), condition=cond, body=body
+      ROOT r = f32[16] get-tuple-element(w), index=1
+    }
+  )hlo";
+  ExpectFallsBackToCallThunk(hlo_text, /*intra_op_threads=*/4,
+                             /*byte_threshold=*/1LL << 30);
+  EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{1e-3, 1e-3}));
+}
+
+TEST_F(CpuSmallWhileLoopTest, ParallelGemvBatchDotAndCopyFallBackToCallThunk) {
+  constexpr absl::string_view gemv_hlo = R"hlo(
+    HloModule ParallelGemvFallback
+
+    body {
+      s = (s32[], f32[1024,1024], f32[1024]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      a = f32[1024,1024] get-tuple-element(s), index=1
+      v = f32[1024] get-tuple-element(s), index=2
+      scale = f32[1024] broadcast(f32[] constant(0.001)), dimensions={}
+      dv = f32[1024] dot(a, v),
+          lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      next_v = f32[1024] multiply(dv, scale)
+      ROOT r = (s32[], f32[1024,1024], f32[1024])
+          tuple(add(i, s32[] constant(1)), a, next_v)
+    }
+
+    cond {
+      s = (s32[], f32[1024,1024], f32[1024]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      ROOT lt = pred[] compare(i, s32[] constant(3)), direction=LT
+    }
+
+    ENTRY main {
+      a = f32[1024,1024] parameter(0)
+      v = f32[1024] parameter(1)
+      w = (s32[], f32[1024,1024], f32[1024]) while(
+          (s32[], f32[1024,1024], f32[1024]) tuple(s32[] constant(0), a, v)),
+          condition=cond, body=body
+      ROOT r = f32[1024] get-tuple-element(w), index=2
+    }
+  )hlo";
+  ExpectFallsBackToCallThunk(gemv_hlo, /*intra_op_threads=*/4,
+                             /*byte_threshold=*/1LL << 30);
+  ExpectOneKernel(gemv_hlo, /*intra_op_threads=*/1);
+  ExpectOneKernel(gemv_hlo, /*intra_op_threads=*/4, /*is_aot_compile=*/true);
+  EXPECT_TRUE(RunAndCompare(gemv_hlo, ErrorSpec{1e-2, 1e-2}));
+
+  // A kOutput dot + addend fusion runs in one workgroup under DotKernelEmitter
+  // and stays compiled into a single kernel even for large GEMV dimensions.
+  constexpr absl::string_view gemv_addend_hlo = R"hlo(
+    HloModule LargeDotAddendOutputFusionOneKernel
+
+    fused_dot_add {
+      a = f32[1024,1024] parameter(0)
+      v = f32[1024] parameter(1)
+      bias = f32[1024] parameter(2)
+      d = f32[1024] dot(a, v),
+          lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      ROOT sum = f32[1024] add(d, bias)
+    }
+
+    body {
+      s = (s32[], f32[1024,1024], f32[1024]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      a = f32[1024,1024] get-tuple-element(s), index=1
+      v = f32[1024] get-tuple-element(s), index=2
+      scale = f32[1024] broadcast(f32[] constant(0.001)), dimensions={}
+      dv = f32[1024] fusion(a, v, v), kind=kOutput, calls=fused_dot_add
+      next_v = f32[1024] multiply(dv, scale)
+      ROOT r = (s32[], f32[1024,1024], f32[1024])
+          tuple(add(i, s32[] constant(1)), a, next_v)
+    }
+
+    cond {
+      s = (s32[], f32[1024,1024], f32[1024]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      ROOT lt = pred[] compare(i, s32[] constant(3)), direction=LT
+    }
+
+    ENTRY main {
+      a = f32[1024,1024] parameter(0)
+      v = f32[1024] parameter(1)
+      w = (s32[], f32[1024,1024], f32[1024]) while(
+          (s32[], f32[1024,1024], f32[1024]) tuple(s32[] constant(0), a, v)),
+          condition=cond, body=body
+      ROOT r = f32[1024] get-tuple-element(w), index=2
+    }
+  )hlo";
+  ExpectOneKernel(gemv_addend_hlo, /*intra_op_threads=*/4);
+  EXPECT_TRUE(RunAndCompare(gemv_addend_hlo, ErrorSpec{1e-2, 1e-2}));
+
+  constexpr absl::string_view batch_dot_hlo = R"hlo(
+    HloModule ParallelBatchDotFallback
+
+    body {
+      s = (s32[], f32[4,512,512], f32[4,512]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      a = f32[4,512,512] get-tuple-element(s), index=1
+      v = f32[4,512] get-tuple-element(s), index=2
+      scale = f32[4,512] broadcast(f32[] constant(0.002)), dimensions={}
+      dv = f32[4,512] dot(a, v),
+          lhs_batch_dims={0}, rhs_batch_dims={0},
+          lhs_contracting_dims={2}, rhs_contracting_dims={1}
+      next_v = f32[4,512] multiply(dv, scale)
+      ROOT r = (s32[], f32[4,512,512], f32[4,512])
+          tuple(add(i, s32[] constant(1)), a, next_v)
+    }
+
+    cond {
+      s = (s32[], f32[4,512,512], f32[4,512]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      ROOT lt = pred[] compare(i, s32[] constant(3)), direction=LT
+    }
+
+    ENTRY main {
+      a = f32[4,512,512] parameter(0)
+      v = f32[4,512] parameter(1)
+      w = (s32[], f32[4,512,512], f32[4,512]) while(
+          (s32[], f32[4,512,512], f32[4,512]) tuple(s32[] constant(0), a, v)),
+          condition=cond, body=body
+      ROOT r = f32[4,512] get-tuple-element(w), index=2
+    }
+  )hlo";
+  ExpectFallsBackToCallThunk(batch_dot_hlo, /*intra_op_threads=*/4,
+                             /*byte_threshold=*/1LL << 30);
+  EXPECT_TRUE(RunAndCompare(batch_dot_hlo, ErrorSpec{1e-2, 1e-2}));
+
+  // Ring buffer rotation forces CopyInsertion to emit > 1 MiB CopyThunks inside
+  // the loop body, which fall back under multi threading and stay one kernel
+  // when single threaded or in AOT mode.
+  constexpr absl::string_view copy_hlo = R"hlo(
+    HloModule ParallelCopyFallback
+
+    body {
+      s = (s32[], f32[300000], f32[300000]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      a = f32[300000] get-tuple-element(s), index=1
+      b = f32[300000] get-tuple-element(s), index=2
+      ROOT r = (s32[], f32[300000], f32[300000])
+          tuple(add(i, s32[] constant(1)), b, a)
+    }
+
+    cond {
+      s = (s32[], f32[300000], f32[300000]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      ROOT lt = pred[] compare(i, s32[] constant(3)), direction=LT
+    }
+
+    ENTRY main {
+      a = f32[300000] parameter(0)
+      b = f32[300000] parameter(1)
+      w = (s32[], f32[300000], f32[300000]) while(
+          (s32[], f32[300000], f32[300000]) tuple(s32[] constant(0), a, b)),
+          condition=cond, body=body
+      ROOT r = f32[300000] get-tuple-element(w), index=1
+    }
+  )hlo";
+  ExpectFallsBackToCallThunk(copy_hlo, /*intra_op_threads=*/4,
+                             /*byte_threshold=*/1LL << 30);
+  ExpectOneKernel(copy_hlo, /*intra_op_threads=*/1);
+  ExpectOneKernel(copy_hlo, /*intra_op_threads=*/4, /*is_aot_compile=*/true);
+  EXPECT_TRUE(RunAndCompare(copy_hlo, ErrorSpec{0}));
+
+  // Exactly 1 MiB copies run single threaded in CopyThunk and stay one kernel.
+  constexpr absl::string_view small_copy_hlo = R"hlo(
+    HloModule SingleBlockCopyOneKernel
+
+    body {
+      s = (s32[], f32[262144], f32[262144]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      a = f32[262144] get-tuple-element(s), index=1
+      b = f32[262144] get-tuple-element(s), index=2
+      ROOT r = (s32[], f32[262144], f32[262144])
+          tuple(add(i, s32[] constant(1)), b, a)
+    }
+
+    cond {
+      s = (s32[], f32[262144], f32[262144]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      ROOT lt = pred[] compare(i, s32[] constant(3)), direction=LT
+    }
+
+    ENTRY main {
+      a = f32[262144] parameter(0)
+      b = f32[262144] parameter(1)
+      w = (s32[], f32[262144], f32[262144]) while(
+          (s32[], f32[262144], f32[262144]) tuple(s32[] constant(0), a, b)),
+          condition=cond, body=body
+      ROOT r = f32[262144] get-tuple-element(w), index=1
+    }
+  )hlo";
+  ExpectOneKernel(small_copy_hlo, /*intra_op_threads=*/4);
+}
+
+TEST_F(CpuSmallWhileLoopTest, ConcurrentHeavyKernelsFallback) {
+  auto build_loop_hlo = [](absl::string_view module_name, int num_vec_inputs,
+                           bool chain_vec, int num_extra_scalars,
+                           int64_t vec_elems = 32768) {
+    const std::string vec_type = absl::StrCat("f32[", vec_elems, "]{0}");
+    std::string fusions;
+    absl::StrAppend(&fusions,
+                    "inc_i {\n"
+                    "  x = s32[] parameter(0)\n"
+                    "  ROOT y = s32[] add(x, s32[] constant(1))\n"
+                    "}\n"
+                    "cmp_i {\n"
+                    "  i = s32[] parameter(0)\n"
+                    "  ROOT lt = pred[] compare(i, s32[] constant(3)),"
+                    " direction=LT\n"
+                    "}\n");
+    const int num_vec_fusions = chain_vec ? 2 : num_vec_inputs;
+    for (int k = 0; k < num_vec_fusions; ++k) {
+      absl::StrAppend(&fusions, "inc_vec_", k, " {\n  x = ", vec_type,
+                      " parameter(0)\n  one = ", vec_type,
+                      " broadcast(f32[] constant(1.0)), dimensions={}\n"
+                      "  ROOT y = ",
+                      vec_type, " add(x, one)\n}\n");
+    }
+    for (int k = 0; k < num_extra_scalars; ++k) {
+      absl::StrAppend(&fusions, "inc_s32_", k,
+                      " {\n"
+                      "  x = s32[] parameter(0)\n"
+                      "  ROOT y = s32[] add(x, s32[] constant(1))\n"
+                      "}\n");
+    }
+
+    std::string state_tuple = "(s32[]";
+    for (int k = 0; k < num_vec_inputs; ++k) {
+      absl::StrAppend(&state_tuple, ", ", vec_type);
+    }
+    for (int k = 0; k < num_extra_scalars; ++k) {
+      absl::StrAppend(&state_tuple, ", s32[]");
+    }
+    absl::StrAppend(&state_tuple, ")");
+
+    std::string body_ops = "  i = s32[] get-tuple-element(s), index=0\n";
+    std::string body_root_args = "next_i";
+    int idx = 1;
+    for (int k = 0; k < num_vec_inputs; ++k, ++idx) {
+      absl::StrAppend(&body_ops, "  v", k, " = ", vec_type,
+                      " get-tuple-element(s), index=", idx, "\n");
+    }
+    for (int k = 0; k < num_extra_scalars; ++k, ++idx) {
+      absl::StrAppend(&body_ops, "  t", k,
+                      " = s32[] get-tuple-element(s), index=", idx, "\n");
+    }
+    absl::StrAppend(&body_ops,
+                    "  next_i = s32[] fusion(i), kind=kLoop, calls=inc_i\n");
+    if (chain_vec) {
+      absl::StrAppend(&body_ops, "  v0_mid = ", vec_type,
+                      " fusion(v0), kind=kLoop, calls=inc_vec_0\n"
+                      "  next_v0 = ",
+                      vec_type,
+                      " fusion(v0_mid), kind=kLoop, calls=inc_vec_1\n");
+      absl::StrAppend(&body_root_args, ", next_v0");
+    } else {
+      for (int k = 0; k < num_vec_inputs; ++k) {
+        absl::StrAppend(&body_ops, "  next_v", k, " = ", vec_type, " fusion(v",
+                        k, "), kind=kLoop, calls=inc_vec_", k, "\n");
+        absl::StrAppend(&body_root_args, ", next_v", k);
+      }
+    }
+    for (int k = 0; k < num_extra_scalars; ++k) {
+      absl::StrAppend(&body_ops, "  next_t", k, " = s32[] fusion(t", k,
+                      "), kind=kLoop, calls=inc_s32_", k, "\n");
+      absl::StrAppend(&body_root_args, ", next_t", k);
+    }
+
+    std::string small_params = "  z = s32[] parameter(0)\n";
+    std::string small_copies = "  ci = s32[] copy(z)\n";
+    std::string init_args = "ci";
+    std::string entry_params;
+    std::string call_args = "zero";
+    for (int k = 0; k < num_vec_inputs; ++k) {
+      absl::StrAppend(&small_params, "  pv", k, " = ", vec_type, " parameter(",
+                      k + 1, ")\n");
+      absl::StrAppend(&small_copies, "  cv", k, " = ", vec_type, " copy(pv", k,
+                      ")\n");
+      absl::StrAppend(&init_args, ", cv", k);
+      absl::StrAppend(&entry_params, "  p", k, " = ", vec_type, " parameter(",
+                      k, ")\n");
+      absl::StrAppend(&call_args, ", p", k);
+    }
+    for (int k = 0; k < num_extra_scalars; ++k) {
+      absl::StrAppend(&small_copies, "  cs", k, " = s32[] copy(z)\n");
+      absl::StrAppend(&init_args, ", cs", k);
+    }
+
+    std::string small_root;
+    std::string out_shape;
+    if (num_vec_inputs == 1) {
+      out_shape = vec_type;
+      small_root = absl::StrCat("  ROOT out = ", vec_type,
+                                " get-tuple-element(w), index=1\n");
+    } else {
+      out_shape = absl::StrCat("(", vec_type, ", ", vec_type, ")");
+      small_root = absl::StrCat("  r0 = ", vec_type,
+                                " get-tuple-element(w), index=1\n"
+                                "  r1 = ",
+                                vec_type,
+                                " get-tuple-element(w), index=2\n"
+                                "  ROOT out = ",
+                                out_shape, " tuple(r0, r1)\n");
+    }
+
+    return absl::StrCat(
+        "HloModule ", module_name, "\n", fusions, "body {\n  s = ", state_tuple,
+        " parameter(0)\n", body_ops, "  ROOT r = ", state_tuple, " tuple(",
+        body_root_args, ")\n}\ncond {\n  s = ", state_tuple,
+        " parameter(0)\n  i = s32[] get-tuple-element(s), index=0\n"
+        "  ROOT lt = pred[] fusion(i), kind=kLoop, calls=cmp_i\n"
+        "}\nsmall_fn {\n",
+        small_params, small_copies, "  init = ", state_tuple, " tuple(",
+        init_args, ")\n  w = ", state_tuple,
+        " while(init), condition=cond, body=body\n", small_root,
+        "}\nENTRY main {\n", entry_params,
+        "  zero = s32[] constant(0)\n  ROOT r = ", out_shape, " call(",
+        call_args,
+        "), to_apply=small_fn,"
+        " frontend_attributes={xla_cpu_small_call=\"true\"}\n}\n");
+  };
+
+  // Two independent single workgroup kernels each touching 256 KiB (128 KiB
+  // read + 128 KiB write) alongside 7 independent scalar kernels (10 thunks >
+  // 8 so ThunkExecutor runs the body concurrently) fall back to CallThunk
+  // under multi threading, and stay one kernel when single threaded or AOT.
+  const std::string independent_heavy_hlo =
+      build_loop_hlo("IndependentHeavyKernelsFallback", /*num_vec_inputs=*/2,
+                     /*chain_vec=*/false, /*num_extra_scalars=*/7);
+  ExpectBackendFallsBackToCallThunk(independent_heavy_hlo,
+                                    /*intra_op_threads=*/4);
+  ExpectBackendNoCallThunk(independent_heavy_hlo, /*expected_kernels=*/1,
+                           /*intra_op_threads=*/1);
+  ExpectBackendNoCallThunk(independent_heavy_hlo, /*expected_kernels=*/1,
+                           /*intra_op_threads=*/4, /*is_aot_compile=*/true);
+  EXPECT_TRUE(
+      RunAndCompareNoHloPasses(independent_heavy_hlo, ErrorSpec{1e-4, 1e-4}));
+
+  // Two independent kernels just below the 256 KiB threshold (32767 * 4 * 2 =
+  // 262136 bytes each) stay compiled into one kernel.
+  const std::string below_threshold_hlo =
+      build_loop_hlo("BelowThresholdIndependentKernelsOneKernel",
+                     /*num_vec_inputs=*/2, /*chain_vec=*/false,
+                     /*num_extra_scalars=*/7, /*vec_elems=*/32767);
+  ExpectBackendNoCallThunk(below_threshold_hlo, /*expected_kernels=*/1,
+                           /*intra_op_threads=*/4);
+
+  // Two dependent 256 KiB kernels in a chain alongside 7 independent scalar
+  // kernels (10 thunks > 8 so ThunkExecutor is concurrent, but the heavy
+  // kernels cannot run in parallel) stay compiled into one kernel.
+  const std::string dependent_heavy_hlo =
+      build_loop_hlo("DependentHeavyKernelsOneKernel", /*num_vec_inputs=*/1,
+                     /*chain_vec=*/true, /*num_extra_scalars=*/7);
+  ExpectBackendNoCallThunk(dependent_heavy_hlo, /*expected_kernels=*/1,
+                           /*intra_op_threads=*/4);
+
+  // Only one 256 KiB kernel plus 8 independent scalar kernels stays one kernel.
+  const std::string single_heavy_hlo =
+      build_loop_hlo("SingleHeavyKernelOneKernel", /*num_vec_inputs=*/1,
+                     /*chain_vec=*/false, /*num_extra_scalars=*/8);
+  ExpectBackendNoCallThunk(single_heavy_hlo, /*expected_kernels=*/1,
+                           /*intra_op_threads=*/4);
+
+  // Two independent 256 KiB kernels in a body with <= 8 thunks (ThunkExecutor
+  // executes sequentially regardless) stay compiled into one kernel.
+  const std::string sequential_executor_hlo =
+      build_loop_hlo("SequentialExecutorHeavyKernelsOneKernel",
+                     /*num_vec_inputs=*/2, /*chain_vec=*/false,
+                     /*num_extra_scalars=*/0);
+  ExpectBackendNoCallThunk(sequential_executor_hlo, /*expected_kernels=*/1,
+                           /*intra_op_threads=*/4);
+}
+
+TEST_F(CpuSmallWhileLoopTest, ManyReductionBodyNotHoisted) {
+  // A body with 40 fused array reductions and 40 array updates (> 64 array loop
+  // kernels, as in issue #52122) exceeds the hoisted body complexity bound even
+  // under a large byte threshold.
+  std::string body_chain;
+  for (int k = 0; k < 40; ++k) {
+    const std::string prev = k == 0 ? "x" : absl::StrCat("x", k - 1);
+    absl::StrAppend(
+        &body_chain, "  c1_", k, " = f32[64] broadcast(f32[] constant(",
+        0.01 * (k + 1), ")), dimensions={}\n  c2_", k,
+        " = f32[64] broadcast(f32[] constant(", 0.01 * (k + 2),
+        ")), dimensions={}\n  t_", k, " = f32[64] add(multiply(sn, c1_", k,
+        "), multiply(cs, c2_", k, "))\n  red_", k, " = f32[] reduce(t_", k,
+        ", f32[] constant(0.0)), dimensions={0}, to_apply=add_f32\n  rb_", k,
+        " = f32[64] broadcast(red_", k, "), dimensions={}\n  x", k,
+        " = f32[64] add(", prev, ", rb_", k, ")\n");
+  }
+  const std::string many_reductions_hlo = absl::StrCat(
+      "HloModule ManyReductionsNotHoisted\n"
+      "add_f32 {\n"
+      "  a = f32[] parameter(0)\n"
+      "  b = f32[] parameter(1)\n"
+      "  ROOT s = f32[] add(a, b)\n"
+      "}\n"
+      "body {\n"
+      "  st = (s32[], f32[64]) parameter(0)\n"
+      "  i = s32[] get-tuple-element(st), index=0\n"
+      "  x = f32[64] get-tuple-element(st), index=1\n"
+      "  sn = f32[64] sine(x)\n"
+      "  cs = f32[64] cosine(x)\n",
+      body_chain,
+      "  ROOT r = (s32[], f32[64]) tuple(add(i, s32[] constant(1)), x39)\n"
+      "}\n"
+      "cond {\n"
+      "  st = (s32[], f32[64]) parameter(0)\n"
+      "  i = s32[] get-tuple-element(st), index=0\n"
+      "  ROOT lt = pred[] compare(i, s32[] constant(2)), direction=LT\n"
+      "}\n"
+      "ENTRY main {\n"
+      "  x = f32[64] parameter(0)\n"
+      "  w = (s32[], f32[64]) while((s32[], f32[64])"
+      " tuple(s32[] constant(0), x)), condition=cond, body=body\n"
+      "  ROOT r = f32[64] get-tuple-element(w), index=1\n"
+      "}\n");
+  ExpectNotHoisted(many_reductions_hlo, /*byte_threshold=*/1LL << 30);
+  EXPECT_TRUE(RunAndCompare(many_reductions_hlo, ErrorSpec{1e-2, 1e-2}));
+}
+
+TEST_F(CpuSmallWhileLoopTest, InPlaceDynamicUpdateSlice) {
+  constexpr absl::string_view hlo_text = R"(
+    HloModule InPlaceDynamicUpdateSlice
+
+    body {
+      s = (s32[], s32[], f32[32]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      acc = s32[] get-tuple-element(s), index=1
+      arr = f32[32] get-tuple-element(s), index=2
+      one = s32[] constant(1)
+      next_i = s32[] add(i, one)
+      next_acc = s32[] add(acc, next_i)
+      slice = f32[1] dynamic-slice(arr, i), dynamic_slice_sizes={1}
+      delta = f32[1] reshape(f32[] convert(next_acc))
+      upd = f32[1] add(slice, delta)
+      next_arr = f32[32] dynamic-update-slice(arr, upd, i)
+      ROOT r = (s32[], s32[], f32[32]) tuple(next_i, next_acc, next_arr)
+    }
+
+    cond {
+      s = (s32[], s32[], f32[32]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      ROOT lt = pred[] compare(i, s32[] constant(16)), direction=LT
+    }
+
+    ENTRY main {
+      p = f32[32] parameter(0)
+      z = s32[] constant(0)
+      w = (s32[], s32[], f32[32]) while((s32[], s32[], f32[32]) tuple(z, z, p)),
+          condition=cond, body=body
+      ROOT r = f32[32] get-tuple-element(w), index=2
+    }
+  )";
+  ExpectOneKernel(hlo_text);
+  EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{1e-5}));
+}
+
+TEST_F(CpuSmallWhileLoopTest, ReusedTempBuffers) {
+  constexpr absl::string_view hlo_text = R"(
+    HloModule ReusedTempBuffers
+
+    inner_body {
+      s = (s32[], u32[2], u32[4]) parameter(0)
+      j = s32[] get-tuple-element(s), index=0
+      v = u32[2] get-tuple-element(s), index=1
+      k = u32[4] get-tuple-element(s), index=2
+      k0 = u32[2] slice(k), slice={[0:2]}
+      k1 = u32[2] slice(k), slice={[2:4]}
+      v1 = u32[2] xor(add(v, k0), k1)
+      k_next = u32[4] concatenate(k1, k0), dimensions={0}
+      ROOT r = (s32[], u32[2], u32[4]) tuple(add(j, s32[] constant(1)), v1, k_next)
+    }
+
+    inner_cond {
+      s = (s32[], u32[2], u32[4]) parameter(0)
+      j = s32[] get-tuple-element(s), index=0
+      ROOT lt = pred[] compare(j, s32[] constant(4)), direction=LT
+    }
+
+    body {
+      s = (s32[], u32[2]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      v = u32[2] get-tuple-element(s), index=1
+      k = u32[4] constant({13, 15, 26, 6})
+      inner = (s32[], u32[2], u32[4]) while(
+          (s32[], u32[2], u32[4]) tuple(s32[] constant(0), v, k)),
+          condition=inner_cond, body=inner_body
+      v_next = u32[2] get-tuple-element(inner), index=1
+      ROOT r = (s32[], u32[2]) tuple(add(i, s32[] constant(1)), v_next)
+    }
+
+    cond {
+      s = (s32[], u32[2]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      ROOT lt = pred[] compare(i, s32[] constant(5)), direction=LT
+    }
+
+    ENTRY main {
+      p = u32[2] parameter(0)
+      w = (s32[], u32[2]) while((s32[], u32[2]) tuple(s32[] constant(0), p)),
+          condition=cond, body=body
+      ROOT r = u32[2] get-tuple-element(w), index=1
+    }
+  )";
+  ExpectOneKernel(hlo_text);
+  EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{0}));
+}
+
+TEST_F(CpuSmallWhileLoopTest, NestedFusionKernelNameCollision) {
+  // Fusion and concatenate emitted before enclosing small call.
+  constexpr absl::string_view kBackward = R"(
+    HloModule NestedFusionKernelNameCollision
+
+    f_add {
+      x = s32[4] parameter(0)
+      y = s32[4] parameter(1)
+      ROOT s = s32[4] add(x, y)
+    }
+
+    f_mul {
+      x = s32[4] parameter(0)
+      ROOT y = s32[4] multiply(x, s32[4] constant({2, 2, 2, 2}))
+    }
+
+    small_fn {
+      v = s32[4] parameter(0)
+      cat = s32[4] concatenate(s32[2] constant({1, 2}),
+                               s32[2] constant({3, 4})), dimensions={0}
+      call_kernel = s32[4] fusion(v, cat), kind=kLoop, calls=f_add
+      ROOT call_kernel_body = s32[4] fusion(call_kernel), kind=kLoop, calls=f_mul
+    }
+
+    ENTRY main {
+      p = s32[4] parameter(0)
+      ROOT call = s32[4] call(p), to_apply=small_fn,
+          frontend_attributes={xla_cpu_small_call="true"}
+    }
+  )";
+  ExpectBackendNoCallThunk(kBackward, /*expected_kernels=*/1);
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kBackward, ErrorSpec{0}));
+
+  // Unfused concatenate before small call `c`, `c` before top level fusion
+  // `c_kernel`, and nested small call `n` before sibling fusion `n_kernel`.
+  constexpr absl::string_view kForward = R"(
+    HloModule ForwardKernelNameCollision
+
+    f_add {
+      x = s32[4] parameter(0)
+      ROOT y = s32[4] add(x, s32[4] constant({1, 2, 3, 4}))
+    }
+
+    f_mul_outer {
+      x = s32[4] parameter(0)
+      ROOT y = s32[4] multiply(x, s32[4] constant({3, 3, 3, 3}))
+    }
+
+    f_mul_entry {
+      x = s32[4] parameter(0)
+      y = s32[4] parameter(1)
+      ROOT z = s32[4] add(x, y)
+    }
+
+    inner_fn {
+      v = s32[4] parameter(0)
+      ROOT a = s32[4] fusion(v), kind=kLoop, calls=f_add
+    }
+
+    outer_fn {
+      v = s32[4] parameter(0)
+      n = s32[4] call(v), to_apply=inner_fn,
+          frontend_attributes={xla_cpu_small_call="true"}
+      ROOT n_kernel = s32[4] fusion(n), kind=kLoop, calls=f_mul_outer
+    }
+
+    ENTRY main {
+      p = s32[4] parameter(0)
+      pre = s32[4] concatenate(s32[2] constant({1, 2}),
+                               s32[2] constant({3, 4})), dimensions={0}
+      c = s32[4] call(p), to_apply=outer_fn,
+          frontend_attributes={xla_cpu_small_call="true"}
+      ROOT c_kernel = s32[4] fusion(c, pre), kind=kLoop, calls=f_mul_entry
+    }
+  )";
+  ExpectBackendNoCallThunk(kForward, /*expected_kernels=*/3);
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kForward, ErrorSpec{0}));
+
+  // Sort comparator computation named like small call `c`'s kernel.
+  constexpr absl::string_view kComparator = R"(
+    HloModule ComparatorKernelNameCollision
+
+    c_kernel {
+      a = s32[] parameter(0)
+      b = s32[] parameter(1)
+      ROOT lt = pred[] compare(a, b), direction=LT
+    }
+
+    f_add {
+      x = s32[4] parameter(0)
+      ROOT y = s32[4] add(x, s32[4] constant({1, 2, 3, 4}))
+    }
+
+    small_fn {
+      v = s32[4] parameter(0)
+      ROOT a = s32[4] fusion(v), kind=kLoop, calls=f_add
+    }
+
+    ENTRY main {
+      p = s32[4] parameter(0)
+      s = s32[4] sort(p), dimensions={0}, to_apply=c_kernel
+      ROOT c = s32[4] call(s), to_apply=small_fn,
+          frontend_attributes={xla_cpu_small_call="true"}
+    }
+  )";
+  ExpectBackendNoCallThunk(kComparator, /*expected_kernels=*/1);
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kComparator, ErrorSpec{0}));
+}
+
+TEST_F(CpuSmallWhileLoopTest, BatchedMatrixVectorDot) {
+  constexpr absl::string_view hlo_text = R"(
+    HloModule BatchedMatrixVectorDot
+
+    body {
+      s = (s32[], f32[2,16,16], f32[2,16]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      a = f32[2,16,16] get-tuple-element(s), index=1
+      x = f32[2,16] get-tuple-element(s), index=2
+      y = f32[2,16] dot(a, x), lhs_batch_dims={0}, rhs_batch_dims={0},
+          lhs_contracting_dims={2}, rhs_contracting_dims={1}
+      next_i = s32[] add(i, s32[] constant(1))
+      ROOT r = (s32[], f32[2,16,16], f32[2,16]) tuple(next_i, a, y)
+    }
+
+    cond {
+      s = (s32[], f32[2,16,16], f32[2,16]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      ROOT lt = pred[] compare(i, s32[] constant(3)), direction=LT
+    }
+
+    ENTRY main {
+      a = f32[2,16,16] parameter(0)
+      x = f32[2,16] parameter(1)
+      w = (s32[], f32[2,16,16], f32[2,16]) while(
+          (s32[], f32[2,16,16], f32[2,16]) tuple(s32[] constant(0), a, x)),
+          condition=cond, body=body
+      ROOT out = f32[2,16] get-tuple-element(w), index=2
+    }
+  )";
+  ExpectOneKernel(hlo_text);
+  EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{1e-4}));
+}
+
+TEST_F(CpuSmallWhileLoopTest, ZeroSizedArrayInLoopState) {
+  constexpr absl::string_view hlo_text = R"(
+    HloModule ZeroSizedArrayInLoopState
+
+    body {
+      s = (s32[], f32[0], f32[4]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      e = f32[0] get-tuple-element(s), index=1
+      x = f32[4] get-tuple-element(s), index=2
+      next_i = s32[] add(i, s32[] constant(1))
+      next_e = f32[0] negate(e)
+      next_x = f32[4] add(x, x)
+      ROOT r = (s32[], f32[0], f32[4]) tuple(next_i, next_e, next_x)
+    }
+
+    cond {
+      s = (s32[], f32[0], f32[4]) parameter(0)
+      i = s32[] get-tuple-element(s), index=0
+      ROOT lt = pred[] compare(i, s32[] constant(3)), direction=LT
+    }
+
+    ENTRY main {
+      e = f32[0] parameter(0)
+      p = f32[4] parameter(1)
+      w = (s32[], f32[0], f32[4]) while((s32[], f32[0], f32[4]) tuple(
+          s32[] constant(0), e, p)), condition=cond, body=body
+      e_out = f32[0] get-tuple-element(w), index=1
+      x_out = f32[4] get-tuple-element(w), index=2
+      ROOT r = (f32[0], f32[4]) tuple(e_out, x_out)
+    }
+  )";
+  ExpectOneKernel(hlo_text);
+  EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{0}));
+}
+
+TEST_F(CpuSmallWhileLoopTest, ReadOnlyWhileConditionEmitsNoCallThunk) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule ReadOnlyWhileCondition
+
+    f_double {
+      x = s32[4] parameter(0)
+      ROOT y = s32[4] add(x, x)
+    }
+
+    cond {
+      s = (pred[], s32[4]) parameter(0)
+      ROOT c = pred[] get-tuple-element(s), index=0
+    }
+
+    body {
+      s = (pred[], s32[4]) parameter(0)
+      c = pred[] get-tuple-element(s), index=0
+      x = s32[4] get-tuple-element(s), index=1
+      nx = s32[4] fusion(x), kind=kLoop, calls=f_double
+      ROOT r = (pred[], s32[4]) tuple(c, nx)
+    }
+
+    small_fn {
+      c = pred[] parameter(0)
+      x = s32[4] parameter(1)
+      x_copy = s32[4] copy(x)
+      init = (pred[], s32[4]) tuple(c, x_copy)
+      w = (pred[], s32[4]) while(init), condition=cond, body=body
+      ROOT out = s32[4] get-tuple-element(w), index=1
+    }
+
+    ENTRY main {
+      p = s32[4] parameter(0)
+      f = pred[] constant(false)
+      ROOT call = s32[4] call(f, p), to_apply=small_fn,
+          frontend_attributes={xla_cpu_small_call="true"}
+    }
+  )";
+  ExpectBackendNoCallThunk(kHlo, /*expected_kernels=*/1);
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{0}));
 }
 
 }  // namespace

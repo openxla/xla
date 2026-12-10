@@ -16,8 +16,11 @@ limitations under the License.
 #include "xla/hlo/transforms/collectives/all_reduce_simplifier.h"
 
 #include <gmock/gmock.h>
+#include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
+#include <string>
 
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -161,6 +164,73 @@ test {
           m::MultiplyAnyOrder(m::Parameter(0),
                               m::Broadcast(m::Convert(m::ConstantScalar(4)))),
           m::Parameter(0), m::AllReduce(m::Parameter(1)))));
+}
+
+TEST_F(AllReduceSimplifierTest, NarrowFloatAndInexactGroupSizeGuard) {
+  enum class ExpectedRewrite { kDirect, kPromoteF32, kSkip };
+  struct TestCase {
+    const char* dtype;
+    int64_t replicas;
+    ExpectedRewrite expected;
+  };
+  static constexpr TestCase kCases[] = {
+      {"f4e2m1fn", 8, ExpectedRewrite::kPromoteF32},
+      {"f4e2m1fn", 7, ExpectedRewrite::kPromoteF32},
+      {"f8e4m3b11fnuz", 32, ExpectedRewrite::kPromoteF32},
+      {"f8e4m3fn", 17, ExpectedRewrite::kPromoteF32},
+      {"f8e4m3fn", 512, ExpectedRewrite::kPromoteF32},
+      {"bf16", 257, ExpectedRewrite::kPromoteF32},
+      {"f16", 65536, ExpectedRewrite::kPromoteF32},
+      {"f8e8m0fnu", 3, ExpectedRewrite::kPromoteF32},
+      {"f4e2m1fn", 4, ExpectedRewrite::kDirect},
+      {"f4e2m1fn", 6, ExpectedRewrite::kDirect},
+      {"f8e4m3b11fnuz", 16, ExpectedRewrite::kDirect},
+      {"f8e4m3fn", 32, ExpectedRewrite::kDirect},
+      {"bf16", 512, ExpectedRewrite::kDirect},
+      {"f8e8m0fnu", 8, ExpectedRewrite::kDirect},
+      {"s8", 256, ExpectedRewrite::kDirect},
+      {"f32", 16777217, ExpectedRewrite::kSkip},
+      {"bf16", 16777217, ExpectedRewrite::kSkip},
+      {"c64", 16777217, ExpectedRewrite::kSkip},
+  };
+  for (const TestCase& tc : kCases) {
+    const std::string hlo =
+        std::string("HloModule m\nsum {\n  a = ") + tc.dtype +
+        "[] parameter(0)\n  b = " + tc.dtype +
+        "[] parameter(1)\n  ROOT s = " + tc.dtype +
+        "[] add(a, b)\n}\nENTRY main {\n  p = " + tc.dtype +
+        "[8] parameter(0), parameter_replication={true}\n  ROOT ar = " +
+        tc.dtype + "[8] all-reduce(p), replica_groups={}, to_apply=sum\n}\n";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(hlo, tc.replicas));
+    AllReduceSimplifier simplifier;
+    ASSERT_OK_AND_ASSIGN(bool changed, simplifier.Run(module.get()));
+    if (tc.expected == ExpectedRewrite::kSkip) {
+      EXPECT_FALSE(changed) << tc.dtype << " n=" << tc.replicas;
+      EXPECT_THAT(module->entry_computation()->root_instruction(),
+                  GmockMatch(m::AllReduce(m::Parameter(0))));
+    } else if (tc.expected == ExpectedRewrite::kPromoteF32) {
+      EXPECT_TRUE(changed) << tc.dtype << " n=" << tc.replicas;
+      EXPECT_THAT(
+          module->entry_computation()->root_instruction(),
+          GmockMatch(m::Convert(m::MultiplyAnyOrder(
+              m::Convert(m::Parameter(0)),
+              m::Broadcast(m::Convert(m::ConstantScalar(tc.replicas)))))));
+      EXPECT_EQ(module->entry_computation()
+                    ->root_instruction()
+                    ->operand(0)
+                    ->shape()
+                    .element_type(),
+                F32);
+    } else {
+      EXPECT_TRUE(changed) << tc.dtype << " n=" << tc.replicas;
+      EXPECT_THAT(
+          module->entry_computation()->root_instruction(),
+          GmockMatch(m::MultiplyAnyOrder(
+              m::Parameter(0),
+              m::Broadcast(m::Convert(m::ConstantScalar(tc.replicas))))));
+    }
+  }
 }
 
 TEST_F(AllReduceSimplifierTest, TrivialSubgroupAllReduce) {
@@ -391,6 +461,110 @@ ENTRY test {
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               GmockMatch(m::Parameter(0)));
 }
+
+TEST_F(AllReduceSimplifierTest, ReplicatedProductPreservesControlDependencies) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+HloModule m, replica_count=2
+
+product {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT result = f32[] multiply(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = f32[8] parameter(0), parameter_replication={true}
+  before = f32[8] negate(p0)
+  ar = f32[8] all-reduce(p0), replica_groups={{0,1}}, to_apply=product,
+    control-predecessors={before}, metadata={op_name="replicated_product"},
+    frontend_attributes={test_attr="value"}
+  after = f32[8] negate(p0), control-predecessors={ar}
+  ROOT result = (f32[8], f32[8]) tuple(ar, after)
+}
+)hlo"));
+  ASSERT_OK_AND_ASSIGN(bool changed, AllReduceSimplifier().Run(module.get()));
+  ASSERT_TRUE(changed);
+  const HloInstruction* replacement =
+      module->entry_computation()->root_instruction()->operand(0);
+  EXPECT_THAT(replacement,
+              GmockMatch(m::Multiply(m::Parameter(0), m::Parameter(0))));
+  EXPECT_THAT(replacement->control_predecessors(),
+              ::testing::ElementsAre(FindInstruction(module.get(), "before")));
+  EXPECT_THAT(FindInstruction(module.get(), "after")->control_predecessors(),
+              ::testing::ElementsAre(replacement));
+  EXPECT_EQ(replacement->metadata().op_name(), "replicated_product");
+  EXPECT_EQ(replacement->frontend_attributes().map().at("test_attr"), "value");
+}
+
+struct ProductAllReduceTestCase {
+  const char* name;
+  const char* element_type;
+  const char* dimensions;
+  const char* replica_count;
+  const char* replica_groups;
+  const char* replicated;
+  bool expect_change;
+};
+
+class ProductAllReduceSimplifierTest
+    : public HloHardwareIndependentTestBase,
+      public ::testing::WithParamInterface<ProductAllReduceTestCase> {};
+
+TEST_P(ProductAllReduceSimplifierTest, SimplifyOnlyReplicatedPairs) {
+  const ProductAllReduceTestCase& test = GetParam();
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       RunAndCheckHloRewrite(
+                           R"hlo(
+HloModule m, replica_count=$replicas
+
+product {
+  lhs = $type[] parameter(0)
+  rhs = $type[] parameter(1)
+  ROOT result = $type[] multiply(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = $type$dims parameter(0), parameter_replication={$replicated}
+  ROOT ar = $type$dims all-reduce(p0), replica_groups=$groups, to_apply=product
+}
+)hlo",
+                           AllReduceSimplifier(), test.expect_change,
+                           {{"$type", test.element_type},
+                            {"$dims", test.dimensions},
+                            {"$replicas", test.replica_count},
+                            {"$groups", test.replica_groups},
+                            {"$replicated", test.replicated}}));
+  if (test.expect_change) {
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                GmockMatch(m::Multiply(m::Parameter(0), m::Parameter(0))));
+  } else {
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                GmockMatch(m::AllReduce(m::Parameter(0))));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ProductAllReduce, ProductAllReduceSimplifierTest,
+    ::testing::Values(
+        ProductAllReduceTestCase{"FloatArray", "f32", "[8,16]", "2", "{{0,1}}",
+                                 "true", true},
+        ProductAllReduceTestCase{"FloatScalar", "f32", "[]", "2", "{}", "true",
+                                 true},
+        ProductAllReduceTestCase{"IntegerScalar", "s32", "[]", "2", "{{0,1}}",
+                                 "true", true},
+        ProductAllReduceTestCase{"TwoReplicaSubgroups", "f32", "[8]", "4",
+                                 "{{0,2},{1,3}}", "true", true},
+        ProductAllReduceTestCase{"NonReplicatedInput", "f32", "[8]", "2",
+                                 "{{0,1}}", "false", false},
+        ProductAllReduceTestCase{"ThreeReplicas", "f32", "[8]", "3", "{}",
+                                 "true", false},
+        ProductAllReduceTestCase{"FourReplicas", "f32", "[8]", "4", "{}",
+                                 "true", false},
+        ProductAllReduceTestCase{"UnequalGroups", "f32", "[8]", "3",
+                                 "{{0},{1,2}}", "true", false}),
+    [](const ::testing::TestParamInfo<ProductAllReduceTestCase>& info) {
+      return info.param.name;
+    });
 
 }  // namespace
 }  // namespace xla

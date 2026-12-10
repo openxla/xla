@@ -61,12 +61,12 @@ limitations under the License.
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/pattern_matcher.h"
-#include "xla/service/simple_viewer_html.h"
-#include "xla/service/viewer_html.h"
-#include "xla/service/viewer_server.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/dnn.h"
+#include "xla/tools/fusion_explorer/simple_viewer_html.h"
+#include "xla/tools/fusion_explorer/viewer_html.h"
+#include "xla/tools/fusion_explorer/viewer_server.h"
 #include "xla/tsl/lib/gtl/map_util.h"
 #include "xla/tsl/lib/io/zip_writer.h"
 #include "xla/tsl/lib/io/zlib_compression_options.h"
@@ -733,7 +733,7 @@ std::string HloDotDumper::DumpSubcomputation(
 
   // Have we already dumped this subcomputation?  If so, generating the edge
   // linking it and parent_instr is all we want to do in this function.
-  if (cluster_ids_.find(subcomp) != cluster_ids_.end()) {
+  if (cluster_ids_.contains(subcomp)) {
     return "";
   }
 
@@ -1271,6 +1271,7 @@ ColorScheme HloDotDumper::GetInstructionColor(const HloInstruction* instr) {
     case HloOpcode::kConvolution:
     case HloOpcode::kDot:
     case HloOpcode::kRaggedDot:
+    case HloOpcode::kDotGeneral:
     case HloOpcode::kScaledDot:
     case HloOpcode::kFft:
     case HloOpcode::kTriangularSolve:
@@ -1933,7 +1934,7 @@ NodeFilter MakeNodeFromToFilter(const HloInstruction* from,
         if (it != path.end()) {
           *hit_limit = true;
         }
-      } else if (!visited.count(user)) {
+      } else if (!visited.contains(user)) {
         auto new_path = path;
         new_path.push_back(user);
         queue.push_back(std::move(new_path));
@@ -1945,7 +1946,7 @@ NodeFilter MakeNodeFromToFilter(const HloInstruction* from,
     if (instr == from || instr == to) {
       return kHighlightNode;
     }
-    return to_display.count(instr) ? kNormalNode : kHideNode;
+    return to_display.contains(instr) ? kNormalNode : kHideNode;
   });
 }
 

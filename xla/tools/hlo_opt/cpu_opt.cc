@@ -32,6 +32,10 @@ limitations under the License.
 #include "xla/backends/cpu/codegen/ir_compiler.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/backends/cpu/target_machine_options.h"
+#include "xla/backends/cpu/transforms/conv_canonicalization.h"
+#include "xla/backends/cpu/transforms/cpu_instruction_fusion.h"
+#include "xla/backends/cpu/transforms/cpu_layout_assignment.h"
+#include "xla/backends/cpu/transforms/parallel_task_assignment.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -39,31 +43,27 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/tools/hlo_opt/opt_lib.h"
+#include "xla/hlo/transforms/change_op_data_type.h"
+#include "xla/hlo/transforms/copy_insertion.h"
+#include "xla/hlo/transforms/dynamic_padder.h"
+#include "xla/hlo/transforms/expanders/batchnorm_expander.h"
 #include "xla/hlo/transforms/host_offloader.h"
+#include "xla/hlo/transforms/sharding_propagation.h"
 #include "xla/hlo/transforms/simplifiers/hlo_memory_scheduler.h"
 #include "xla/hlo/transforms/simplifiers/recognize_reduce_window.h"
-#include "xla/service/batchnorm_expander.h"
+#include "xla/hlo/transforms/simplifiers/transpose_folding.h"
 #include "xla/service/buffer_value.h"
-#include "xla/service/change_op_data_type.h"
-#include "xla/service/copy_insertion.h"
-#include "xla/service/cpu/conv_canonicalization.h"
 #include "xla/service/cpu/cpu_executable.h"
-#include "xla/service/cpu/cpu_instruction_fusion.h"
-#include "xla/service/cpu/cpu_layout_assignment.h"
 #include "xla/service/cpu/dot_op_emitter.h"
 #include "xla/service/cpu/executable.pb.h"
-#include "xla/service/cpu/parallel_task_assignment.h"
 #include "xla/service/dynamic_dimension_inference.h"
-#include "xla/service/dynamic_padder.h"
 #include "xla/service/executable.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_execution_profile.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/hlo_profile_printer_data.pb.h"
 #include "xla/service/llvm_ir/llvm_util.h"
-#include "xla/service/sharding_propagation.h"
-#include "xla/service/spmd/stateful_rng_spmd_partitioner.h"
-#include "xla/service/transpose_folding.h"
+#include "xla/service/spmd/spmd_partitioner.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/platform/initialize.h"
@@ -140,12 +140,13 @@ class CpuOptProvider : public CompiledOptProvider {
     RegisterPass<ShardingPropagation>(
         /*is_spmd=*/true,
         /*propagate_metadata=*/false,
-        module_config.allow_spmd_sharding_propagation_to_output(),
-        module_config.allow_spmd_sharding_propagation_to_parameters(),
         /*sharding_helper=*/nullptr);
 
-    RegisterPass<spmd::StatefulRngSpmdPartitioner>(
-        module_config.num_partitions(), module_config.replica_count());
+    spmd::SpmdPartitionerOptions spmd_options;
+    spmd_options.threshold_for_windowed_einsum_mib = 100000;
+    RegisterPass<spmd::SpmdPartitioner>(module_config.num_partitions(),
+                                        module_config.replica_count(),
+                                        spmd_options);
     if (module_config.debug_options().xla_enable_enzyme_comms_opt()) {
       RegisterPass<RecognizeReduceWindow>();
     }

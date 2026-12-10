@@ -45,8 +45,8 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'main' }}
 
 env:
-  ROCM_DISTRO_URL: https://rocm.devreleases.amd.com/tarball-multi-arch/therock-dist-linux-multiarch-10.0.0.dev0%2Bc247febed686e713051e4cf7bcce437a8dcbfad9.tar.gz
-  ROCM_DISTRO_HASH: 1c5beccd46d06ae9b68602b955eae9f4ddf5b0dbb561e521c8040a1c87b1c555
+  ROCM_DISTRO_URL: https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-multiarch-10.2.0.tar.gz
+  ROCM_DISTRO_HASH: 6ac0b54de1a410b9727c37607c4c2cb6b4795c3db0a9b01393bccc8d8d01e87b
   ROCM_AMD_GPU_TARGETS: gfx950
   ROCM_SINGLE_GPU_RBE_POOL: linux_x64_gpu
 
@@ -151,15 +151,26 @@ jobs:
             --repo_env=ROCM_DISTRO_URL="${ROCM_DISTRO_URL}" \
             --repo_env=ROCM_DISTRO_HASH="${ROCM_DISTRO_HASH}" \
             --repo_env=TF_ROCM_AMDGPU_TARGETS="${ROCM_AMD_GPU_TARGETS}" \
-            --repo_env=SYSROOT_DIST=linux_glibc_2_31 \
+            --cxxopt=-std=c++20 \
+            --host_cxxopt=-std=c++20 \
+            --repo_env=SYSROOT_DIST=linux_glibc_2_35 \
             --bes_keywords=jax \
             --bes_keywords=upstream \
             --bes_keywords=gpu \
             --bes_keywords=pull_request \
             --build_event_json_file=jax_build_events.json
 
+      - name: Annotate JAX BEP Failures
+        if: ${{ (failure() || cancelled()) && needs.rocm-config.outputs.skip-jax != 'true' }}
+        continue-on-error: true
+        run: |
+          python3 -m build_tools.ci.bep_annotations \
+            --label="${GITHUB_JOB}" \
+            jax/jax_build_events.json
+
       - name: Upload JAX BEP File
         if: ${{ always() && needs.rocm-config.outputs.skip-jax != 'true' }}
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jax-bep
@@ -178,6 +189,7 @@ jobs:
       # `${VAR}` references are expanded by the shell of the step using them.
       ROCM_COMMON_BAZEL_ARGS: >-
         --config=rocm_ci_hermetic
+        --config=rocm_rbe
         --config=rocm_rbe_dynamic
         --config=ci_repo_cache
         --repo_env=TF_ROCM_RBE_DOCKER_IMAGE="${DOCKER_IMAGE}"
@@ -257,8 +269,18 @@ jobs:
             -- \
             //xla/...
 
+      - name: Annotate XLA BEP Failures
+        if: ${{ (failure() || cancelled()) && needs.rocm-config.outputs.skip-xla != 'true' && steps.bazel_diff.outputs.should_skip != 'true' }}
+        continue-on-error: true
+        run: |
+          python3 -m build_tools.ci.bep_annotations \
+            --label="${GITHUB_JOB}" \
+            xla_single_gpu_build_events.json \
+            xla_rocm_cpu_build_events.json
+
       - name: Upload XLA BEP Files
         if: ${{ always() && needs.rocm-config.outputs.skip-xla != 'true' && steps.bazel_diff.outputs.should_skip != 'true' }}
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: xla-bep

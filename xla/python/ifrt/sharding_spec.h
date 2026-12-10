@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/container/inlined_vector.h"
 #include "absl/hash/hash.h"
 #include "absl/log/check.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -72,7 +73,7 @@ using ShardingSpecRef = absl_nonnull std::shared_ptr<const ShardingSpec>;
 class ShardingSpec : public RTTIExtends<ShardingSpec, Serializable>,
                      public std::enable_shared_from_this<ShardingSpec> {
  public:
-  // Returns the number of shards.
+  // Returns the number of shards. Guaranteed to be >= 1.
   int num_shards() const { return num_shards_; }
 
   // Returns if this sharding spec is fully replicated. A fully replicated
@@ -83,7 +84,6 @@ class ShardingSpec : public RTTIExtends<ShardingSpec, Serializable>,
 
   // Returns if this sharding spec is equal to `other`.
   bool operator==(const ShardingSpec& other) const;
-  bool operator!=(const ShardingSpec& other) const { return !(*this == other); }
 
   // Converts this sharding spec into a sharding with the specified devices and
   // memory kind.
@@ -126,13 +126,7 @@ class ShardingSpec : public RTTIExtends<ShardingSpec, Serializable>,
     // All shard indices that map to this index domain.
     absl::Span<const int> shard_indices;
 
-    bool operator==(const IndexDomainAndShardIndices& other) const {
-      return index_domain == other.index_domain &&
-             shard_indices == other.shard_indices;
-    }
-    bool operator!=(const IndexDomainAndShardIndices& other) const {
-      return !(*this == other);
-    }
+    bool operator==(const IndexDomainAndShardIndices& other) const = default;
   };
 
   // Breaks a shape up into unique `IndexDomain`s and the shard indices mapped
@@ -270,7 +264,13 @@ class SingleDeviceShardingSpec final
 class OpaqueShardingSpec
     : public RTTIExtends<OpaqueShardingSpec, ShardingSpec> {
  public:
+  // Creates an opaque sharding spec. Returns `InvalidArgumentError` if
+  // `num_shards < 1`.
+  static absl::StatusOr<std::unique_ptr<OpaqueShardingSpec>> CreateIfValid(
+      int num_shards);
+
   // Creates an opaque sharding spec. `Disassemble()` will fail.
+  // REQUIRES: `num_shards >= 1`.
   static std::unique_ptr<OpaqueShardingSpec> Create(int num_shards);
 
   // ShardingSpec implementation.
@@ -318,26 +318,45 @@ class ConcreteShardingSpec
     : public RTTIExtends<ConcreteShardingSpec, ShardingSpec> {
  public:
   // Creates a concrete sharding spec that may contain non-identical shard
+  // shapes. Returns `InvalidArgumentError` if `shard_shapes` is empty or
+  // exceeds `INT_MAX`, or if `index_domains` is present and inconsistent with
+  // `shape` or `shard_shapes` (different size, mismatched shard shape, or not
+  // contained within `shape`).
+  static absl::StatusOr<std::unique_ptr<ConcreteShardingSpec>> CreateIfValid(
+      Shape shape, std::vector<Shape> shard_shapes,
+      std::optional<std::vector<xla::ifrt::IndexDomain>> index_domains);
+
+  // Creates a concrete sharding spec that may contain non-identical shard
   // shapes.
+  // REQUIRES: `!shard_shapes.empty()`, `shard_shapes.size() <= INT_MAX`, and
+  // when `index_domains` is present, it matches `shard_shapes` in size and
+  // shapes and every entry is contained within `shape`.
   static std::unique_ptr<ConcreteShardingSpec> Create(
       Shape shape, std::vector<Shape> shard_shapes,
       std::optional<std::vector<xla::ifrt::IndexDomain>> index_domains =
           std::nullopt);
 
   // Creates a concrete sharding spec that may contain non-identical shard
+  // dynamic shapes. Returns `InvalidArgumentError` if `shard_dynamic_shapes`
+  // is empty or exceeds `INT_MAX`.
+  static absl::StatusOr<std::unique_ptr<ConcreteShardingSpec>> CreateIfValid(
+      DynamicShape dynamic_shape,
+      std::vector<DynamicShape> shard_dynamic_shapes);
+
+  // Creates a concrete sharding spec that may contain non-identical shard
   // dynamic shapes.
+  // REQUIRES: `!shard_dynamic_shapes.empty()` and
+  // `shard_dynamic_shapes.size() <= INT_MAX`.
   static std::unique_ptr<ConcreteShardingSpec> Create(
       DynamicShape dynamic_shape,
       std::vector<DynamicShape> shard_dynamic_shapes);
 
   bool has_dynamic_shape() const {
-    DCHECK(this);
     return std::holds_alternative<DynamicShape>(shape_) &&
            std::holds_alternative<std::vector<DynamicShape>>(shard_shapes_);
   }
 
   bool has_static_shape() const {
-    DCHECK(this);
     return std::holds_alternative<Shape>(shape_) &&
            std::holds_alternative<std::vector<Shape>>(shard_shapes_);
   }
@@ -353,13 +372,11 @@ class ConcreteShardingSpec
   }
 
   const std::vector<Shape>& shard_shapes() const {
-    DCHECK(this);
     DCHECK(std::holds_alternative<std::vector<Shape>>(shard_shapes_));
     return std::get<std::vector<Shape>>(shard_shapes_);
   }
 
   const std::vector<DynamicShape>& shard_dynamic_shapes() const {
-    DCHECK(this);
     DCHECK(std::holds_alternative<std::vector<DynamicShape>>(shard_shapes_));
     return std::get<std::vector<DynamicShape>>(shard_shapes_);
   }
@@ -400,12 +417,21 @@ class ConcreteShardingSpec
   ConcreteShardingSpec(const ConcreteShardingSpec& other);
 
  private:
+  friend class ConcreteSharding;
+
   ConcreteShardingSpec(
       int num_shards, Shape shape, std::vector<Shape> shard_shapes,
       std::optional<std::vector<xla::ifrt::IndexDomain>> index_domains);
 
   ConcreteShardingSpec(int num_shards, DynamicShape dynamic_shape,
                        std::vector<DynamicShape> shard_dynamic_shapes);
+
+  // Validates that `index_domains` has the same size as `shard_shapes`, and
+  // that every entry matches the corresponding `shard_shapes` entry and is
+  // contained within `shape`.
+  static absl::Status ValidateIndexDomains(
+      const Shape& shape, absl::Span<const Shape> shard_shapes,
+      absl::Span<const xla::ifrt::IndexDomain> index_domains);
 
   std::string DebugString() const override;
 
@@ -429,21 +455,24 @@ class ConcreteShardingSpec
 class ConcreteEvenShardingSpec
     : public RTTIExtends<ConcreteEvenShardingSpec, ShardingSpec> {
  public:
+  // Creates a concrete even sharding spec. Returns `InvalidArgumentError` if
+  // `num_shards < 1` or if `is_fully_replicated` is true and
+  // `shape != shard_shape`.
+  static absl::StatusOr<std::unique_ptr<ConcreteEvenShardingSpec>>
+  CreateIfValid(int num_shards, Shape shape, Shape shard_shape,
+                bool is_fully_replicated);
+
   // Creates a concrete even sharding spec.
   // TODO(hyeontaek): Remove the default value of `is_fully_replicated` once all
   // callers are updated to provide it explicitly.
+  // REQUIRES: `num_shards >= 1`, and `!is_fully_replicated || shape ==
+  // shard_shape`.
   static std::unique_ptr<ConcreteEvenShardingSpec> Create(
       int num_shards, Shape shape, Shape shard_shape,
       bool is_fully_replicated = false);
 
-  Shape shape() const {
-    DCHECK(this);
-    return shape_;
-  }
-  const Shape& shard_shape() const {
-    DCHECK(this);
-    return shard_shape_;
-  }
+  Shape shape() const { return shape_; }
+  const Shape& shard_shape() const { return shard_shape_; }
 
   // ShardingSpec implementation.
 

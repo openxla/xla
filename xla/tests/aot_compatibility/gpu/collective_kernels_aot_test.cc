@@ -24,6 +24,7 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/tests/aot_compatibility/gpu/collective_aot_test_base.h"
+#include "xla/tests/aot_compatibility/gpu/gpu_aot_test_params.h"
 #include "xla/tests/aot_compatibility/test_lib.h"
 #include "xla/tests/literal_test_util.h"
 #include "xla/tsl/platform/test.h"
@@ -64,9 +65,9 @@ class CollectiveKernelsAotTest : public CollectiveAotTestBase {
   }
 };
 
-// One-shot (512 B) and two-shot (2 MiB) f32 all-reduce and an all-gather. The
-// all-reduce goes two-shot once input bytes times the number of ranks exceed
-// 2 MiB.
+// One-shot and two-shot f32 all-reduce and a one-shot all-gather. Strategies
+// are pinned via backend_config so size-threshold changes cannot silently
+// collapse ar_twoshot into one-shot.
 TEST_P(CollectiveKernelsAotTest, AllReduceAndAllGather) {
   constexpr absl::string_view kHlo = R"hlo(
     HloModule test
@@ -85,13 +86,16 @@ TEST_P(CollectiveKernelsAotTest, AllReduceAndAllGather) {
 
       in_small = f32[128] broadcast(val), dimensions={}
       ar_oneshot = f32[128] all-reduce(in_small), replica_groups={{0,1}},
-                            to_apply=add_f32
+                            to_apply=add_f32,
+                            backend_config={"collective_backend_config":{"kernel_strategy":"KERNEL_STRATEGY_TRITON_ONE_SHOT"}}
       ag_oneshot = f32[256] all-gather(in_small), dimensions={0},
-                            replica_groups={{0,1}}
+                            replica_groups={{0,1}},
+                            backend_config={"collective_backend_config":{"kernel_strategy":"KERNEL_STRATEGY_TRITON_ONE_SHOT"}}
 
       in_large = f32[524288] broadcast(val), dimensions={}
       ar_twoshot = f32[524288] all-reduce(in_large), replica_groups={{0,1}},
-                               to_apply=add_f32
+                               to_apply=add_f32,
+                               backend_config={"collective_backend_config":{"kernel_strategy":"KERNEL_STRATEGY_TRITON_TWO_SHOT"}}
 
       s_ar1 = f32[2] slice(ar_oneshot), slice={[0:2]}
       // One element from the half each rank reduces in the two-shot kernel.
@@ -300,9 +304,10 @@ TEST_P(CollectiveKernelsAotTest, AllReduceTypesAndReductions) {
 
 // The configuration production compiles with: default debug options, which
 // select the all-reduce kernel, no symmetric buffers and no disabled passes.
-// Non-uniform inputs keep algsimp from shrinking the all-reduces, and the
-// two-shot input depends on the one-shot result so the combiner cannot merge
-// them.
+// The size heuristic picks each strategy, so both all-reduces are currently
+// one-shot despite the ar_twoshot name. Non-uniform inputs keep algsimp from
+// shrinking the all-reduces, and the large input depends on the small result so
+// the combiner cannot merge them.
 TEST_P(CollectiveKernelsAotTest, ProductionConfig) {
   constexpr absl::string_view kHlo = R"hlo(
     HloModule test
@@ -335,7 +340,7 @@ TEST_P(CollectiveKernelsAotTest, ProductionConfig) {
                                to_apply=add_f32
 
       s_small = f32[2] slice(ar_oneshot), slice={[0:2]}
-      // One element from the half each rank reduces in the two-shot kernel.
+      // First and last elements of the large all-reduce.
       s_large_r0 = f32[1] slice(ar_twoshot), slice={[0:1]}
       s_large_r1 = f32[1] slice(ar_twoshot), slice={[524287:524288]}
       s_large = f32[2] concatenate(s_large_r0, s_large_r1), dimensions={0}
@@ -413,13 +418,11 @@ TEST_P(CollectiveKernelsAotTest, AllReduceInWhileLoop) {
   }
 }
 
-// Kernels with and without the host-provided invocation count argument in one
-// executable, each launched once per loop iteration. The all-reduce (one-shot
-// and two-shot), all-gather and all-to-all kernels still take the argument and
-// ignore it; the reduce-scatter kernel does not take it. All of them read their
-// barrier signal value from device memory (`device_sync_count` in
-// CollectiveCodegenConfig), so it must advance on every launch. Once newer
-// kernels drop the argument, this golden still holds kernels that expect it.
+// Collective kernels launched once per loop iteration, reading their barrier
+// signal value from device memory (`device_sync_count` in
+// CollectiveCodegenConfig) so it advances on every launch. Live kernels omit
+// `kInvocationCount`, while earlier `v1`–`v3` AOT goldens still contain legacy
+// kernels that expect the host-provided invocation count argument.
 TEST_P(CollectiveKernelsAotTest, InvocationCountArgument) {
   constexpr absl::string_view kHlo = R"hlo(
     HloModule test
@@ -437,12 +440,15 @@ TEST_P(CollectiveKernelsAotTest, InvocationCountArgument) {
       large = f32[524288] get-tuple-element(param), index=2
       a2a_in = f32[256] get-tuple-element(param), index=3
       ar_oneshot = f32[256] all-reduce(small), replica_groups={{0,1}},
-                            to_apply=add_f32
+                            to_apply=add_f32,
+                            backend_config={"collective_backend_config":{"kernel_strategy":"KERNEL_STRATEGY_TRITON_ONE_SHOT"}}
       ar_twoshot = f32[524288] all-reduce(large), replica_groups={{0,1}},
-                               to_apply=add_f32
+                               to_apply=add_f32,
+                               backend_config={"collective_backend_config":{"kernel_strategy":"KERNEL_STRATEGY_TRITON_TWO_SHOT"}}
       rs = f32[128] reduce-scatter(ar_oneshot), dimensions={0},
                     replica_groups={{0,1}}, to_apply=add_f32
-      ag = f32[256] all-gather(rs), dimensions={0}, replica_groups={{0,1}}
+      ag = f32[256] all-gather(rs), dimensions={0}, replica_groups={{0,1}},
+                    backend_config={"collective_backend_config":{"kernel_strategy":"KERNEL_STRATEGY_TRITON_ONE_SHOT"}}
       a2a = f32[256] all-to-all(a2a_in), dimensions={0},
                      replica_groups={{0,1}}
       one = u32[] constant(1)

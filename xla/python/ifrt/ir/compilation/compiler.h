@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <memory>
 
+#include "absl/base/nullability.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -51,18 +52,27 @@ class IfrtIrProgramCompiler final
           const IfrtIRCompileOptions&) const>;
 
   IfrtIrProgramCompiler(
-      Client* client, AtomProgramCompilerFactory atom_program_compiler_factory);
+      Client* absl_nonnull client,
+      AtomProgramCompilerFactory atom_program_compiler_factory);
 
-  tsl::Future<std::shared_ptr<CompiledIfrtIrProgram>> Compile(
-      std::unique_ptr<Program> program,
-      std::unique_ptr<CompileOptions> options);
-
-  tsl::Future<LoadedExecutableRef> CompileAndLoad(
-      std::unique_ptr<Program> program,
-      std::unique_ptr<CompileOptions> options) override;
+  // Compiles an `IfrtIRProgram` and its outlined atom programs without loading
+  // them onto devices.
+  tsl::Future<ExecutableRef> Compile(std::unique_ptr<Program> program,
+                                     std::unique_ptr<CompileOptions> options);
 
   tsl::Future<ExecutableRef> Compile(
       std::unique_ptr<Program> program, const Topology& topology,
+      std::unique_ptr<CompileOptions> options) override;
+
+  // Compiles an `IfrtIRProgram` and compiles-and-loads its outlined atom
+  // programs onto devices, returning a `CompiledIfrtIrProgram` ready to wrap
+  // in an `IfrtIrLoadedExecutable`.
+  tsl::Future<std::shared_ptr<CompiledIfrtIrProgram>>
+  CompileAndLoadAtomPrograms(std::unique_ptr<Program> program,
+                             std::unique_ptr<CompileOptions> options);
+
+  tsl::Future<LoadedExecutableRef> CompileAndLoad(
+      std::unique_ptr<Program> program,
       std::unique_ptr<CompileOptions> options) override;
 
   absl::Status IsExecutableVersionCompatible(
@@ -71,10 +81,19 @@ class IfrtIrProgramCompiler final
 
   tsl::Future<LoadedExecutableRef> DeserializeLoadedExecutable(
       const absl::Cord& serialized,
-      std::unique_ptr<DeserializeExecutableOptions> options) override;
+      absl_nullable std::unique_ptr<DeserializeExecutableOptions> options)
+      override;
 
  private:
-  Client* const client_;
+  // Validates `program` and `options`, creates an `AtomProgramCompiler`, and
+  // schedules `compile_fn` asynchronously on the default thread pool while
+  // preserving `UserContextScope::current()`.
+  template <typename ResultT, typename CompileFn>
+  tsl::Future<ResultT> ScheduleCompilation(
+      std::unique_ptr<Program> program, std::unique_ptr<CompileOptions> options,
+      CompileFn compile_fn);
+
+  Client* absl_nonnull const client_;
   const AtomProgramCompilerFactory atom_program_compiler_factory_;
 };
 

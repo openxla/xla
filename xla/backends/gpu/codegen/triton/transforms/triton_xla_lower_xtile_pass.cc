@@ -13,17 +13,25 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/Casting.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "mlir/Conversion/LLVMCommon/MemRefBuilder.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/IR/ArithAttributes.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -36,9 +44,11 @@ limitations under the License.
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
-#include "mlir/Pass/Pass.h"
+#include "mlir/IR/Visitors.h"
+#include "mlir/Pass/Pass.h"  // IWYU pragma: keep
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
+#include "mlir/Support/WalkResult.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Inliner.h"
@@ -46,8 +56,12 @@ limitations under the License.
 #include "stablehlo/dialect/StablehloOps.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
+#include "triton/Dialect/TritonGPU/IR/Attributes.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "xla/backends/gpu/codegen/triton/ir/triton_xla_ops.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
+#include "xla/codegen/xtile/ir/xtile_attrs.h"
+#include "xla/codegen/xtile/ir/xtile_dialect.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
 
 namespace mlir::triton::xla {
@@ -72,15 +86,67 @@ llvm::SmallVector<mlir::Type> GetTransformedArgTypes(
     mlir::MemRefType memref_type = mlir::cast<mlir::MemRefType>(arg.getType());
     arg_types.push_back(ttir::getPointerType(memref_type.getElementType()));
   }
-  mlir::TypeRange opaque_args(entry_op.getOpaqueArgs());
-  arg_types.append(opaque_args.begin(), opaque_args.end());
+  // The GPU runtime passes device rank as a 32-bit integer kernel argument.
+  if (entry_op.getHasRank()) {
+    arg_types.push_back(mlir::IntegerType::get(entry_op.getContext(), 32));
+  }
   return arg_types;
 }
 
-MemrefToPtrOp CreateMemrefToPtr(mlir::OpBuilder& builder,
-                                mlir::TypedValue<mlir::MemRefType> memref) {
-  mlir::Type ptr_type = ttir::getPointerType(memref.getType().getElementType());
-  return MemrefToPtrOp::create(builder, memref.getLoc(), ptr_type, memref);
+mlir::TypedValue<mlir::MemRefType> StripViewOps(
+    mlir::TypedValue<mlir::MemRefType> memref) {
+  while (true) {
+    if (auto transpose = memref.getDefiningOp<mlir::memref::TransposeOp>()) {
+      memref = transpose.getIn();
+    } else if (auto cast =
+                   memref.getDefiningOp<mlir::memref::ReinterpretCastOp>()) {
+      auto src =
+          mlir::dyn_cast<mlir::TypedValue<mlir::MemRefType>>(cast.getSource());
+      if (!src) {
+        break;
+      }
+      memref = src;
+    } else {
+      break;
+    }
+  }
+  return memref;
+}
+
+// Returns a Triton pointer to the first element of memref. Views that only
+// change how the same bytes are read (memref.transpose,
+// memref.reinterpret_cast) become pointer moves. Example:
+// reinterpret_cast(%buf, offset: 32) becomes addptr(ptr(%buf), 32).
+mlir::Value CreateMemrefToPtr(mlir::OpBuilder& builder,
+                              mlir::TypedValue<mlir::MemRefType> memref) {
+  while (auto transpose = memref.getDefiningOp<mlir::memref::TransposeOp>()) {
+    memref = transpose.getIn();
+  }
+  auto cast = memref.getDefiningOp<mlir::memref::ReinterpretCastOp>();
+  auto src =
+      cast
+          ? mlir::dyn_cast<mlir::TypedValue<mlir::MemRefType>>(cast.getSource())
+          : mlir::TypedValue<mlir::MemRefType>();
+  // A reinterpret_cast offset counts from the start of the original buffer, not
+  // from an earlier view. Example: cast(cast(%buf, offset: 8), offset: 32)
+  // starts at element 32, not 40, so only the outer offset is added.
+  mlir::TypedValue<mlir::MemRefType> base = src ? StripViewOps(src) : memref;
+  mlir::Type ptr_type = ttir::getPointerType(base.getType().getElementType());
+  mlir::Value ptr =
+      MemrefToPtrOp::create(builder, base.getLoc(), ptr_type, base);
+  if (!src) {
+    return ptr;
+  }
+  mlir::OpFoldResult offset = cast.getMixedOffsets().front();
+  if (mlir::isZeroInteger(offset)) {
+    return ptr;
+  }
+  mlir::ImplicitLocOpBuilder b(cast.getLoc(), builder);
+  mlir::Value offset_value =
+      mlir::getValueOrCreateConstantIndexOp(b, cast.getLoc(), offset);
+  mlir::Value offset_i64 =
+      ma::IndexCastOp::create(b, b.getI64Type(), offset_value);
+  return ttir::AddPtrOp::create(b, ptr.getType(), ptr, offset_i64);
 }
 
 // Rewrite a xtile entry to a func.func with the same body, but with memref
@@ -97,6 +163,14 @@ class XTileEntryToTriton : public mlir::OpRewritePattern<xtile::EntryFuncOp> {
     builder.setInsertionPointToStart(module.getBody());
 
     const int64_t num_buffer_args = entry_op.getBufferArgs().size();
+    BlockArgument old_rank_arg = entry_op.getRank();
+    BlockArgument tile_id_arg = entry_op.getProgramId();
+    mlir::Attribute rank_range =
+        old_rank_arg
+            ? entry_op.getArgAttr(old_rank_arg.getArgNumber(), "xla.range")
+            : mlir::Attribute();
+    mlir::Attribute tile_id_range =
+        entry_op.getArgAttr(tile_id_arg.getArgNumber(), "xla.range");
     auto new_arg_types = GetTransformedArgTypes(entry_op);
     auto new_func_op =
         mlir::func::FuncOp::create(builder, entry_op.getName(),
@@ -114,17 +188,35 @@ class XTileEntryToTriton : public mlir::OpRewritePattern<xtile::EntryFuncOp> {
         new_arg_types,
         SmallVector<Location>(new_arg_types.size(), entry_op.getLoc())));
 
-    BlockArgument tile_id_arg = old_args.back();
-
     auto pid = ttir::GetProgramIdOp::create(builder, ttir::ProgramIDDim::X);
-    Value pid_idx =
+    auto pid_idx =
         ma::IndexCastOp::create(builder, builder.getIndexType(), pid);
+    if (tile_id_range) {
+      pid_idx->setAttr("xla.range", tile_id_range);
+    }
     rewriter.replaceAllUsesWith(tile_id_arg, pid_idx);
 
+    // Cast the i32 kernel rank back to index for XTile ops, keeping its
+    // [0, num_devices - 1] xla.range attribute for downstream bounds analysis.
+    if (old_rank_arg) {
+      if (!old_rank_arg.use_empty()) {
+        auto rank_idx = ma::IndexCastOp::create(builder, builder.getIndexType(),
+                                                new_args[num_buffer_args]);
+        if (rank_range) {
+          rank_idx->setAttr("xla.range", rank_range);
+        }
+        rewriter.replaceAllUsesWith(old_rank_arg, rank_idx);
+      }
+    }
+
     // Handle memref arguments.
-    for (auto [old_arg, new_arg] :
-         llvm::zip(old_args,
-                   mlir::ValueRange(new_args).take_front(num_buffer_args))) {
+    for (auto [old_arg, new_arg] : llvm::zip_equal(
+             mlir::ValueRange(old_args).take_front(num_buffer_args),
+             mlir::ValueRange(new_args).take_front(num_buffer_args))) {
+      // Skip unused buffers (e.g. an unused scratch slot) to avoid dead casts.
+      if (old_arg.use_empty()) {
+        continue;
+      }
       mlir::MemRefType memref_type =
           mlir::cast<mlir::MemRefType>(old_arg.getType());
 
@@ -133,13 +225,6 @@ class XTileEntryToTriton : public mlir::OpRewritePattern<xtile::EntryFuncOp> {
 
       // Replace all uses of the old argument with the result of the cast.
       rewriter.replaceAllUsesWith(old_arg, memref_cast);
-    }
-    // For opaque arguments, we can simply replace all uses with the new
-    // argument.
-    for (auto [old_arg, new_arg] :
-         llvm::zip(mlir::ValueRange(old_args).drop_front(num_buffer_args),
-                   mlir::ValueRange(new_args).drop_front(num_buffer_args))) {
-      rewriter.replaceAllUsesWith(old_arg, new_arg);
     }
 
     entry_block.eraseArguments(0, old_args.size());
@@ -176,17 +261,85 @@ class XTileSelectBufferToTriton
     // Dereference the outer pointer.
     auto addr_i64 = mlir::triton::LoadOp::create(b, ptr_addr.getResult(),
                                                  /*isVolatile=*/false);
-    auto result_memref_type = mlir::cast<mlir::MemRefType>(op.getType());
-    mlir::Type target_ptr_type =
-        ttir::getPointerType(result_memref_type.getElementType());
-    mlir::NamedAttribute divisibility_attr = xtile::GetDivisibilityAttr(b);
-    // The ptr ->i64 -> memref dance.
+    // Turn the 64-bit address into a typed Triton pointer (e.g. !tt.ptr<f32>).
     mlir::Value final_ptr = mlir::triton::IntToPtrOp::create(
-        b, target_ptr_type, addr_i64.getResult(),
-        llvm::ArrayRef<mlir::NamedAttribute>{divisibility_attr});
-    mlir::Value ptr_to_memref =
-        PtrToMemrefOp::create(b, op.getType(), final_ptr);
-    rewriter.replaceOp(op, ptr_to_memref);
+        b, ttir::getPointerType(op.getType().getElementType()),
+        addr_i64.getResult(), {xtile::GetDivisibilityAttr(b)});
+    // Shift forward by `offset` elements if requested.
+    if (mlir::Value offset = op.getOffset()) {
+      mlir::Value offset_i64 =
+          mlir::arith::IndexCastOp::create(b, b.getI64Type(), offset);
+      final_ptr = mlir::triton::AddPtrOp::create(b, final_ptr.getType(),
+                                                 final_ptr, offset_i64);
+    }
+    rewriter.replaceOpWithNewOp<PtrToMemrefOp>(op, op.getType(), final_ptr);
+    return mlir::success();
+  }
+};
+
+// Lowers xtile.kernel_epoch to a plain read and thread-0 bump of this
+// program's dedicated tail counter slot. Each launch bumps the counter by 1.
+//
+// Example (2 GPUs):
+//   local = SignalBuffers[rank]
+//   counter = local[num_blocks * 2 + pid]          // plain load
+//   barrier(global_read)                           // wait for all warps
+//   if (tid == 0) atomic_write(gpu, relaxed, counter + 1)
+//   epoch = counter + 1
+class XTileKernelEpochToTriton
+    : public mlir::OpRewritePattern<xtile::KernelEpochOp> {
+ public:
+  using OpRewritePattern::OpRewritePattern;
+
+  mlir::LogicalResult matchAndRewrite(
+      xtile::KernelEpochOp op, mlir::PatternRewriter& rewriter) const override {
+    // The entry function verifier keeps world_size in [1, INT32_MAX].
+    const int64_t world_size = op.getSignalBuffers().getType().getDimSize(0);
+    mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
+    mlir::Type i32_type = b.getI32Type();
+    mlir::Type ptr_to_i32_type = ttir::getPointerType(i32_type);
+    // SignalBuffers[rank]
+    mlir::Value signal_buffers =
+        CreateMemrefToPtr(rewriter, op.getSignalBuffers());
+    mlir::Value rank = ma::IndexCastOp::create(b, i32_type, op.getRank());
+    mlir::Value local_signal_buffer_ptr = ttir::AddPtrOp::create(
+        b, signal_buffers.getType(), signal_buffers, rank);
+    mlir::Value local_signal_buffer_i64 =
+        ttir::LoadOp::create(b, local_signal_buffer_ptr, /*isVolatile=*/false);
+    mlir::Value local_signal_buffer =
+        ttir::IntToPtrOp::create(b, ptr_to_i32_type, local_signal_buffer_i64);
+    // SignalBuffers[rank][num_blocks * world_size + pid]
+    mlir::Value pid = ma::IndexCastOp::create(b, i32_type, op.getPid());
+    mlir::Value num_blocks =
+        ttir::GetNumProgramsOp::create(b, ttir::ProgramIDDim::X);
+    mlir::Value world_size_op = ma::ConstantOp::create(
+        b, b.getI32IntegerAttr(static_cast<int32_t>(world_size)));
+    mlir::Value counter_index = ma::AddIOp::create(
+        b, ma::MulIOp::create(b, num_blocks, world_size_op), pid);
+    mlir::Value counter_ptr = ttir::AddPtrOp::create(
+        b, ptr_to_i32_type, local_signal_buffer, counter_index);
+    // Each block reads only its own write from the previous launch; the kernel
+    // boundary already makes it visible, so no volatile or system-scope load is
+    // needed.
+    mlir::Value counter =
+        ttir::LoadOp::create(b, counter_ptr, /*isVolatile=*/false);
+    // Let all warps finish reading before thread 0 writes the next counter.
+    mlir::triton::gpu::BarrierOp::create(
+        b, mlir::triton::gpu::AddrSpace::GlobalRead);
+    mlir::Value is_tid0 =
+        ma::CmpIOp::create(b, ma::CmpIPredicate::eq, GetTidOp::create(b),
+                           ma::ConstantOp::create(b, b.getI32IntegerAttr(0)));
+    mlir::Value epoch = ma::AddIOp::create(
+        b, counter, ma::ConstantOp::create(b, b.getI32IntegerAttr(1)));
+    mlir::scf::IfOp::create(
+        b, is_tid0, [&](mlir::OpBuilder& ob, mlir::Location loc) {
+          AtomicWriteOp::create(ob, loc, /*resultTypes=*/mlir::TypeRange{},
+                                counter_ptr, epoch,
+                                /*mask=*/mlir::Value{}, ttir::MemSyncScope::GPU,
+                                ttir::MemSemantic::RELAXED);
+          mlir::scf::YieldOp::create(ob, loc);
+        });
+    rewriter.replaceOpWithNewOp<ma::IndexCastOp>(op, b.getIndexType(), epoch);
     return mlir::success();
   }
 };
@@ -202,9 +355,7 @@ class XTileExtractToTriton
       mlir::PatternRewriter& rewriter) const override {
     mlir::MemRefType source_type = extract_op.getSource().getType();
     mlir::RankedTensorType result_type = extract_op.getType();
-
-    mlir::Value memref_to_ptr =
-        CreateMemrefToPtr(rewriter, extract_op.getSource());
+    auto memref_to_ptr = CreateMemrefToPtr(rewriter, extract_op.getSource());
 
     if (result_type.getRank() == 0) {
       mlir::Value scalar_value =
@@ -243,13 +394,13 @@ class XTileInsertToTriton : public mlir::OpRewritePattern<xtile::InsertTileOp> {
       xtile::InsertTileOp insert_op,
       mlir::PatternRewriter& rewriter) const override {
     mlir::MemRefType destination_type = insert_op.getDestination().getType();
-
-    mlir::Value memref_to_ptr =
+    mlir::RankedTensorType source_type = insert_op.getSource().getType();
+    auto memref_to_ptr =
         CreateMemrefToPtr(rewriter, insert_op.getDestination());
 
-    if (insert_op.getSource().getType().getRank() == 0) {
+    if (source_type.getRank() == 0) {
       mlir::Value scalar_value = mlir::tensor::ExtractOp::create(
-          rewriter, insert_op.getLoc(), insert_op.getSource());
+          rewriter, insert_op->getLoc(), insert_op.getSource());
 
       rewriter.replaceOpWithNewOp<ttir::StoreOp>(
           insert_op, memref_to_ptr, scalar_value, /*mask=*/nullptr);
@@ -318,24 +469,150 @@ class XTileMaskToTriton : public mlir::OpRewritePattern<xtile::MaskOp> {
   }
 };
 
+BarrierMode ToTritonBarrierMode(xtile::BarrierMode mode) {
+  switch (mode) {
+    case xtile::BarrierMode::kSymmetric:
+      return BarrierMode::kSymmetric;
+    case xtile::BarrierMode::kConsumerSymmetric:
+      return BarrierMode::kConsumerSymmetric;
+    case xtile::BarrierMode::kProducerSymmetric:
+      return BarrierMode::kProducerSymmetric;
+    case xtile::BarrierMode::kPairwiseSymmetric:
+      return BarrierMode::kPairwiseSymmetric;
+  }
+  llvm_unreachable("unknown xtile barrier mode");
+}
+
+// Returns max(barrier_index) + 1 over the module, or 0 if there are no
+// barriers. The Triton emitter puts one kernel (xtile.entry_func) in each
+// module, so this is the kernel's barrier count. Each launch bumps the epoch by
+// 1, so a kernel with N barriers signals epoch * N + barrier_index and values
+// never repeat across launches. For example, 2 barriers signal 2, 3 on launch 1
+// and 4, 5 on launch 2.
+int32_t GetNumBarriers(mlir::ModuleOp module) {
+  int32_t num_barriers = 0;
+  module.walk([&](xtile::BarrierOp barrier) {
+    // The verifier keeps barrier_index below INT32_MAX, so this fits in i32.
+    num_barriers =
+        std::max<int32_t>(num_barriers, barrier.getBarrierIndex() + 1);
+  });
+  return num_barriers;
+}
+
+// Rewrites a xtile.barrier to a CTA barrier (waiting for all local and global
+// memory ops from threads in this block) followed by a
+// triton_xla.block_barrier.
+class XTileBarrierToTriton : public mlir::OpRewritePattern<xtile::BarrierOp> {
+ public:
+  // `num_barriers` comes from GetNumBarriers.
+  XTileBarrierToTriton(mlir::MLIRContext* context, int32_t num_barriers)
+      : OpRewritePattern(context), num_barriers_(num_barriers) {}
+
+  mlir::LogicalResult matchAndRewrite(
+      xtile::BarrierOp op, mlir::PatternRewriter& rewriter) const override {
+    mlir::TypedValue<mlir::MemRefType> signal_buffers = op.getSignalBuffers();
+    // The verifiers keep world_size, signal_stride * world_size and
+    // barrier_index within i32.
+    const int32_t world_size = signal_buffers.getType().getDimSize(0);
+    const int32_t signal_stride = op.getSignalStride();
+    const int32_t barrier_index = op.getBarrierIndex();
+    mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
+    mlir::Type i32_type = b.getI32Type();
+    mlir::Value rank = ma::IndexCastOp::create(b, i32_type, op.getRank());
+    // Each barrier waits for a value that is unique across launches:
+    // epoch * num_barriers + index. For example, with 3 barriers and epoch 5
+    // the barriers signal 15, 16, 17.
+    mlir::Value scaled_epoch = ma::MulIOp::create(
+        b, ma::IndexCastOp::create(b, i32_type, op.getEpoch()),
+        ma::ConstantOp::create(b, b.getI32IntegerAttr(num_barriers_)));
+    mlir::Value signal_value = ma::AddIOp::create(
+        b, scaled_epoch,
+        ma::ConstantOp::create(b, i32_type,
+                               b.getI32IntegerAttr(barrier_index)));
+    mlir::Value signal_slot;
+    if (mlir::Value slot = op.getSignalSlot()) {
+      signal_slot = ma::IndexCastOp::create(b, i32_type, slot);
+    }
+    // Finish this block's earlier writes before any thread signals peers.
+    mlir::triton::gpu::BarrierOp::create(
+        b, mlir::triton::gpu::AddrSpace::Local |
+               mlir::triton::gpu::AddrSpace::GlobalRead |
+               mlir::triton::gpu::AddrSpace::GlobalWrite);
+    mlir::Value signal_buffers_ptr =
+        CreateMemrefToPtr(rewriter, signal_buffers);
+    BlockBarrierOp::create(
+        b, signal_buffers_ptr, rank, signal_value, signal_slot,
+        b.getI32IntegerAttr(world_size),
+        signal_stride > 0 ? b.getI32IntegerAttr(signal_stride)
+                          : mlir::IntegerAttr(),
+        BarrierModeAttr::get(b.getContext(),
+                             ToTritonBarrierMode(op.getBarrierMode())));
+    rewriter.eraseOp(op);
+    return mlir::success();
+  }
+
+ private:
+  const int32_t num_barriers_;
+};
+
 class FoldIntoMemrefToPtr : public mlir::OpRewritePattern<MemrefToPtrOp> {
  public:
   using OpRewritePattern::OpRewritePattern;
 
   mlir::LogicalResult matchAndRewrite(
       MemrefToPtrOp op, mlir::PatternRewriter& rewriter) const override {
-    // As a transpose doesn't add any offset we can simply fold it into the
-    // memref_to_ptr.
-    auto transpose = op.getSrc().getDefiningOp<mlir::memref::TransposeOp>();
-    if (!transpose) {
+    if (StripViewOps(op.getSrc()) == op.getSrc()) {
       return mlir::failure();
     }
-
-    rewriter.replaceOpWithNewOp<MemrefToPtrOp>(op, op.getType(),
-                                               transpose.getIn());
+    rewriter.replaceOp(op, CreateMemrefToPtr(rewriter, op.getSrc()));
     return mlir::success();
   }
 };
+
+// Rewrites a xtile.phase to an scf.if so only programs in the phase's pid range
+// run the body. The body is inlined with the phase-local pid. For example, with
+// pid_offset = 4 and num_pids = 2:
+//   scf.if (pid >= 4 && pid < 6) { <body with local_pid = pid - 4> }
+class XTilePhaseToScfIf : public mlir::OpRewritePattern<xtile::PhaseOp> {
+ public:
+  using OpRewritePattern::OpRewritePattern;
+
+  mlir::LogicalResult matchAndRewrite(
+      xtile::PhaseOp phase_op, mlir::PatternRewriter& rewriter) const override {
+    auto entry_op = phase_op->getParentOfType<xtile::EntryFuncOp>();
+    if (!entry_op) {
+      return rewriter.notifyMatchFailure(phase_op, "not in an entry function");
+    }
+    // The verifier keeps pid_offset + num_pids within i32.
+    const int32_t pid_offset = phase_op.getPidOffset();
+    const int32_t num_pids = phase_op.getNumPids();
+    mlir::ImplicitLocOpBuilder b(phase_op.getLoc(), rewriter);
+    mlir::Value pid = entry_op.getProgramId();
+    const int32_t pid_end = pid_offset + num_pids;
+    mlir::Value offset = ma::ConstantIndexOp::create(b, pid_offset);
+    mlir::Value in_range = ma::AndIOp::create(
+        b, ma::CmpIOp::create(b, ma::CmpIPredicate::sge, pid, offset),
+        ma::CmpIOp::create(b, ma::CmpIPredicate::slt, pid,
+                           ma::ConstantIndexOp::create(b, pid_end)));
+    auto if_op = mlir::scf::IfOp::create(b, in_range, /*withElseRegion=*/false);
+    b.setInsertionPoint(if_op.thenYield());
+    mlir::Value local_pid = ma::SubIOp::create(b, pid, offset);
+    rewriter.inlineBlockBefore(phase_op.getBody(), if_op.thenYield(),
+                               local_pid);
+    rewriter.eraseOp(phase_op);
+    return mlir::success();
+  }
+};
+
+// Runs one greedy rewrite over `module` with `Patterns`, each built from the
+// context and `args`.
+template <typename... Patterns, typename... Args>
+mlir::LogicalResult ApplyPatterns(mlir::ModuleOp module, const Args&... args) {
+  mlir::MLIRContext* context = module.getContext();
+  mlir::RewritePatternSet patterns(context);
+  patterns.add<Patterns...>(context, args...);
+  return mlir::applyPatternsGreedily(module, std::move(patterns));
+}
 
 class TritonXLALowerXTilePass
     : public impl::TritonXLALowerXTilePassBase<TritonXLALowerXTilePass> {
@@ -344,17 +621,47 @@ class TritonXLALowerXTilePass
 
   void runOnOperation() override {
     mlir::ModuleOp module = getOperation();
-    mlir::MLIRContext* context = &getContext();
-
-    mlir::RewritePatternSet patterns(context);
-
-    patterns.add<XTileEntryToTriton, XTileSelectBufferToTriton,
-                 XTileExtractToTriton, XTileInsertToTriton, XTileMaskToTriton,
-                 FoldIntoMemrefToPtr>(context);
-    if (mlir::failed(
-            mlir::applyPatternsGreedily(module, std::move(patterns)))) {
+    if (module
+            .walk<mlir::WalkOrder::PreOrder>([](mlir::Operation* op) {
+              if (xtile::HasUnlegalizedI1Storage(op)) {
+                op->emitOpError(
+                    "unlegalized i1 storage; run xtile-legalize-i1-storage "
+                    "first");
+                return mlir::WalkResult::interrupt();
+              }
+              return mlir::WalkResult::advance();
+            })
+            .wasInterrupted()) {
       signalPassFailure();
       return;
+    }
+
+    const int32_t num_barriers = GetNumBarriers(module);
+    // Lower the ops inside the entry function first, since they read its
+    // arguments (pid, rank, buffers). Then rewrite the entry function itself.
+    if (mlir::failed(
+            ApplyPatterns<XTileSelectBufferToTriton, XTileExtractToTriton,
+                          XTileInsertToTriton, XTileMaskToTriton,
+                          XTileKernelEpochToTriton, XTilePhaseToScfIf,
+                          FoldIntoMemrefToPtr>(module)) ||
+        mlir::failed(
+            ApplyPatterns<XTileBarrierToTriton>(module, num_barriers)) ||
+        mlir::failed(ApplyPatterns<XTileEntryToTriton>(module))) {
+      signalPassFailure();
+      return;
+    }
+
+    // Fail early if any xtile op was left unlowered by the patterns above.
+    if (module
+            .walk<mlir::WalkOrder::PreOrder>([](mlir::Operation* op) {
+              if (llvm::isa<xtile::XTileDialect>(op->getDialect())) {
+                op->emitOpError("unlowered xtile op");
+                return mlir::WalkResult::interrupt();
+              }
+              return mlir::WalkResult::advance();
+            })
+            .wasInterrupted()) {
+      signalPassFailure();
     }
   }
 };

@@ -35,6 +35,7 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
@@ -52,15 +53,18 @@ limitations under the License.
 #include "xla/hlo/ir/named_sharding.h"
 #include "xla/hlo/ir/replica_group.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
+#include "xla/hlo/utils/sort_utils.h"
 #include "xla/layout.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
-#include "xla/service/pattern_matcher.h"
+#include "xla/primitive_util.h"
 #include "xla/service/shape_inference.h"
 #include "xla/service/spmd/spmd_partitioner.h"
 #include "xla/service/spmd/spmd_partitioner_util_internal.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/shuffle.h"
+#include "xla/status_macros.h"
 #include "xla/util.h"
 #include "xla/window_util.h"
 #include "xla/xla_data.pb.h"
@@ -374,29 +378,45 @@ Shape MakeNonPaddedShapeForGivenPartition(const Shape& shape,
 
 std::vector<HloInstruction*> MakePartitionOffsets(
     const Shape& shape, const HloSharding& sharding,
-    HloInstruction* partition_id, SpmdBuilder* b,
+    HloInstruction* partition_id, SpmdBuilder* b, PrimitiveType offset_type,
     absl::Span<const int64_t> dims) {
   CHECK(!shape.IsTuple());
 
-  auto shard_shape = MakePartitionedShape(shape, sharding);
+  Shape shard_shape = MakePartitionedShape(shape, sharding);
   std::vector<HloInstruction*> offsets;
 
   for (int64_t i = 0; i < shape.dimensions().size(); ++i) {
     if (sharding.dimension(i) == 1 ||
         (!dims.empty() && !absl::c_linear_search(dims, i))) {
       offsets.push_back(b->AddInstruction(
-          HloInstruction::CreateConstant(LiteralUtil::Zero(S32))));
+          HloInstruction::CreateConstant(LiteralUtil::Zero(offset_type))));
     } else {
-      std::vector<int32_t> offset_array(sharding.num_devices());
-      sharding.EachTile([&](absl::Span<const int64_t> indices, int64_t device) {
-        offset_array[device] = indices[i] * shard_shape.dimensions(i);
-      });
-      offsets.push_back(
-          TableLookup<int32_t>(offset_array, S32, partition_id, b));
+      offsets.push_back(primitive_util::ArrayTypeSwitch(
+          [&](auto type) -> HloInstruction* {
+            using NativeT = primitive_util::NativeTypeOf<type>;
+            absl::InlinedVector<NativeT, 8> offset_array(
+                sharding.num_devices());
+            sharding.EachTile([&](absl::Span<const int64_t> indices,
+                                  int64_t device) {
+              offset_array[device] =
+                  static_cast<NativeT>(indices[i] * shard_shape.dimensions(i));
+            });
+            return TableLookup<NativeT>(offset_array, offset_type, partition_id,
+                                        b);
+          },
+          offset_type));
     }
   }
 
   return offsets;
+}
+
+std::vector<HloInstruction*> MakePartitionOffsets(
+    const Shape& shape, const HloSharding& sharding,
+    HloInstruction* partition_id, SpmdBuilder* b,
+    absl::Span<const int64_t> dims) {
+  return MakePartitionOffsets(shape, sharding, partition_id, b,
+                              GetOffsetType(shape, sharding), dims);
 }
 
 std::vector<HloInstruction*> MakeTiledPartitionOrdinals(
@@ -407,7 +427,7 @@ std::vector<HloInstruction*> MakeTiledPartitionOrdinals(
     dimensions.remove_suffix(1);
   }
   auto table_shape = ShapeUtil::MakeShape(S32, dimensions);
-  return MakePartitionOffsets(table_shape, sharding, partition_id, b);
+  return MakePartitionOffsets(table_shape, sharding, partition_id, b, S32);
 }
 
 Shape GetPaddedShapeForUnevenPartitioning(const Shape& base_shape,
@@ -877,7 +897,8 @@ std::optional<HloInstruction*> TileToPartialReplicateHaloExchange(
     const HloSharding& src_sharding, const HloSharding& dst_sharding,
     absl::Span<const int64_t> replicate_dims,
     const SPMDCollectiveOpsCreator& collective_ops_creator,
-    int64_t* next_channel_id, HloInstruction* partition_id, SpmdBuilder* b) {
+    int64_t* next_channel_id, HloInstruction* partition_id, SpmdBuilder* b,
+    const std::optional<Literal>& pad_value) {
   // Source is tile sharding.
   auto padded_src_shape =
       GetPaddedShapeForUnevenPartitioning(base_shape, src_sharding);
@@ -892,6 +913,7 @@ std::optional<HloInstruction*> TileToPartialReplicateHaloExchange(
       MakeTiledPartitionOrdinals(src_sharding, partition_id, b);
 
   auto result = hlo;
+  HloInstruction* pad_hlo = nullptr;
   for (auto dim : replicate_dims) {
     int64_t src_shard_count = src_sharding.dimension(dim);
     int64_t dst_shard_count = dst_sharding.dimension(dim);
@@ -933,8 +955,12 @@ std::optional<HloInstruction*> TileToPartialReplicateHaloExchange(
         left_halo_size_function;
 
     // 3. Halo exchange.
+    if (pad_value.has_value() && pad_hlo == nullptr) {
+      pad_hlo =
+          CreatePadValueOrZero(result->shape().element_type(), pad_value, b);
+    }
     result = ExchangeHaloCompact(result, base_shape, left_halo_size_function,
-                                 right_halo_size_function, nullptr, dim,
+                                 right_halo_size_function, pad_hlo, dim,
                                  src_sharding, partition_ordinals[dim],
                                  collective_ops_creator, next_channel_id, b);
   }
@@ -946,7 +972,8 @@ std::optional<HloInstruction*> PadFromPartialReplicateShape(
     const HloSharding& src_sharding, const HloSharding& dst_sharding,
     absl::Span<const int64_t> expand_tile_dims,
     const SPMDCollectiveOpsCreator& collective_ops_creator,
-    int64_t* next_channel_id, HloInstruction* partition_id, SpmdBuilder* b) {
+    int64_t* next_channel_id, HloInstruction* partition_id, SpmdBuilder* b,
+    const std::optional<Literal>& pad_value) {
   auto padded_src_shape =
       GetPaddedShapeForUnevenPartitioning(base_shape, src_sharding);
   auto padded_dst_shape =
@@ -959,8 +986,7 @@ std::optional<HloInstruction*> PadFromPartialReplicateShape(
       MakeTiledPartitionOrdinals(src_sharding, partition_id, b);
 
   HloInstruction* result = hlo;
-  auto zero = b->AddInstruction(HloInstruction::CreateConstant(
-      LiteralUtil::Zero(hlo->shape().element_type())));
+  HloInstruction* pad_hlo = nullptr;
   std::vector<int64_t> expand_dims_without_halo_exchange;
   // Pad the dimensions needs halo exchange and record the padded dims that
   // won't need halo exchange.
@@ -1003,8 +1029,12 @@ std::optional<HloInstruction*> PadFromPartialReplicateShape(
             dst_per_shard_size - src_per_shard_size,
             dst_per_shard_size - src_per_shard_size, 1));
     // 3. Halo exchange.
+    if (pad_value.has_value() && pad_hlo == nullptr) {
+      pad_hlo =
+          CreatePadValueOrZero(result->shape().element_type(), pad_value, b);
+    }
     result = ExchangeHaloCompact(result, base_shape, left_halo_size_function,
-                                 right_halo_size_function, nullptr, dim,
+                                 right_halo_size_function, pad_hlo, dim,
                                  src_sharding, partition_ordinals[dim],
                                  collective_ops_creator, next_channel_id, b);
   }
@@ -1023,8 +1053,12 @@ std::optional<HloInstruction*> PadFromPartialReplicateShape(
                                            padded_dst_shape.dimensions(dim) -
                                            padded_src_shape.dimensions(dim));
     }
+    if (pad_hlo == nullptr) {
+      pad_hlo =
+          CreatePadValueOrZero(result->shape().element_type(), pad_value, b);
+    }
     result = b->AddInstruction(
-        HloInstruction::CreatePad(padded_shape, result, zero, pad_config));
+        HloInstruction::CreatePad(padded_shape, result, pad_hlo, pad_config));
   }
 
   return result;
@@ -1092,27 +1126,41 @@ int64_t MultiplyAddDivideOffsetCalculation::Calculate(
 
 HloInstruction* MultiplyAddDivideOffsetCalculation::Calculate(
     HloInstruction* shard_ordinal, SpmdBuilder* b) const {
-  auto scalar_shape = ShapeUtil::MakeShape(S32, {});
+  PrimitiveType type = S32;
+  if (multiplier_ > std::numeric_limits<int32_t>::max() ||
+      multiplier_ < std::numeric_limits<int32_t>::min() ||
+      offset_ > std::numeric_limits<int32_t>::max() ||
+      offset_ < std::numeric_limits<int32_t>::min() ||
+      divisor_ > std::numeric_limits<int32_t>::max() ||
+      divisor_ < std::numeric_limits<int32_t>::min() ||
+      shard_ordinal->shape().element_type() == S64) {
+    type = S64;
+  }
+  auto scalar_shape = ShapeUtil::MakeShape(type, {});
   if (multiplier_ == 0) {
     return b->AddInstruction(HloInstruction::CreateConstant(
-        LiteralUtil::CreateR0<int32_t>(offset_ / divisor_)));
+        LiteralUtil::CreateR0(type, offset_ / divisor_)));
   }
   HloInstruction* result = shard_ordinal;
+  if (result->shape().element_type() != type) {
+    result = b->AddInstruction(
+        HloInstruction::CreateConvert(ShapeUtil::MakeShape(type, {}), result));
+  }
   if (multiplier_ != 1) {
     result = b->AddInstruction(HloInstruction::CreateBinary(
-        scalar_shape, HloOpcode::kMultiply, shard_ordinal,
+        scalar_shape, HloOpcode::kMultiply, result,
         b->AddInstruction(HloInstruction::CreateConstant(
-            LiteralUtil::CreateR0<int32_t>(multiplier_)))));
+            LiteralUtil::CreateR0(type, multiplier_)))));
   }
   if (offset_ != 0) {
-    auto offset = b->AddInstruction(HloInstruction::CreateConstant(
-        LiteralUtil::CreateR0<int32_t>(offset_)));
+    auto offset = b->AddInstruction(
+        HloInstruction::CreateConstant(LiteralUtil::CreateR0(type, offset_)));
     result = b->AddInstruction(HloInstruction::CreateBinary(
         scalar_shape, HloOpcode::kAdd, result, offset));
   }
   if (divisor_ != 1) {
-    auto divisor = b->AddInstruction(HloInstruction::CreateConstant(
-        LiteralUtil::CreateR0<int32_t>(divisor_)));
+    auto divisor = b->AddInstruction(
+        HloInstruction::CreateConstant(LiteralUtil::CreateR0(type, divisor_)));
     result = b->AddInstruction(HloInstruction::CreateBinary(
         scalar_shape, HloOpcode::kDivide, result, divisor));
   }
@@ -1197,6 +1245,20 @@ HloInstruction* OffsetCalculation::Calculate(HloInstruction* shard_ordinal,
   }
   auto lhs = lhs_->Calculate(shard_ordinal, b);
   auto rhs = rhs_->Calculate(shard_ordinal, b);
+  if (lhs->shape().element_type() != rhs->shape().element_type()) {
+    PrimitiveType target_type = (lhs->shape().element_type() == S64 ||
+                                 rhs->shape().element_type() == S64)
+                                    ? S64
+                                    : lhs->shape().element_type();
+    if (lhs->shape().element_type() != target_type) {
+      lhs = b->AddInstruction(HloInstruction::CreateConvert(
+          ShapeUtil::MakeShape(target_type, {}), lhs));
+    }
+    if (rhs->shape().element_type() != target_type) {
+      rhs = b->AddInstruction(HloInstruction::CreateConvert(
+          ShapeUtil::MakeShape(target_type, {}), rhs));
+    }
+  }
   return b->AddInstruction(
       HloInstruction::CreateBinary(lhs->shape(), opcode_, lhs, rhs));
 }
@@ -1474,9 +1536,10 @@ HloInstruction* ExchangeHaloCompact(
   // represented as a pair (shard_ordinal, offset in halos[shard_ordinal]).
   std::vector<std::vector<std::pair<int64_t, int64_t>>> src_to_dst(shard_count);
   {
-    // At each offset, unless all shards have padding data, we limit the size of
-    // the paddings to input_shard_size so that they don't force to pad the
-    // non-padding buffers too much.
+    // At each offset, unless all shards only have trailing padding data left,
+    // we limit the size of the paddings to input_shard_size so that they don't
+    // force to pad the non-padding buffers too much or widen intermediate
+    // concat pieces ahead of subsequent halos on other shards.
     std::vector<std::vector<Halo>> halos2(shard_count);
     std::vector<int64_t> next_halo_idx(halos2.size(), 0);
     while (true) {
@@ -1486,7 +1549,8 @@ HloInstruction* ExchangeHaloCompact(
         if (next_halo_idx[i] >= halos[i].size()) {
           continue;
         }
-        if (halos[i][next_halo_idx[i]].cp_idx != kPaddingShard) {
+        if (halos[i][next_halo_idx[i]].cp_idx != kPaddingShard ||
+            next_halo_idx[i] + 1 < halos[i].size()) {
           all_padding = false;
         }
         empty = false;
@@ -1904,9 +1968,9 @@ std::optional<HloInstruction*> ExchangeHaloAndGetValidData(
 
   // Now we determine if we need extra padding after the concat.
   //
-  // The max of halo size or the first shard's explicit left padding.
+  // The max left halo size across all shards (including shard 0).
   int64_t max_left_halo_or_padding_size =
-      std::max(max_left_halo_size, explicit_left_padding_on_full_shape);
+      left_halo_size_function.MaxInRange(0, shard_count);
   // The calculation that returns the dynamic slice index for a shard on the
   // padded concat, which is the difference between
   // max_left_halo_or_padding_size and its left halo size.
@@ -1916,9 +1980,13 @@ std::optional<HloInstruction*> ExchangeHaloAndGetValidData(
       left_halo_size_function;
 
   // See if we need to pad the concat before dynamic slice.
+  const int64_t max_left_halo_all =
+      left_halo_size_function.MaxInRange(0, shard_count);
+  const int64_t concat_left_halo =
+      max_left_halo_all < 0 ? max_left_halo_all
+                            : std::max(int64_t{0}, max_left_halo_size);
   int64_t extra_left_padding =
-      std::max(int64_t{0}, max_left_halo_or_padding_size -
-                               std::max(int64_t{0}, max_left_halo_size));
+      std::max(int64_t{0}, max_left_halo_or_padding_size - concat_left_halo);
   int64_t extra_right_padding =
       start_offset_on_padded_concat_calculation.MaxInRange(0, shard_count) +
       shard_size_with_halo - concat->shape().dimensions(dim) -
@@ -1952,21 +2020,22 @@ std::optional<HloInstruction*> ExchangeHaloAndGetValidData(
     auto slice_shape = concat->shape();
     slice_shape.set_dimensions(dim, shard_size_with_halo);
 
-    if (left_halo_size_function.IsConstant() &&
-        left_halo_size_function.Calculate(0) ==
-            explicit_left_padding_on_full_shape) {
+    if (left_halo_size_function.IsConstant()) {
       std::vector<int64_t> start_indices(slice_shape.dimensions().size(), 0);
       std::vector<int64_t> strides(slice_shape.dimensions().size(), 1);
       valid_slice = b->AddInstruction(
           HloInstruction::CreateSlice(slice_shape, concat, start_indices,
                                       slice_shape.dimensions(), strides));
     } else {
+      HloInstruction* offset_dim =
+          start_offset_on_padded_concat_calculation.Calculate(partition_ordinal,
+                                                              b);
+      PrimitiveType offset_type = offset_dim->shape().element_type();
       auto zero = b->AddInstruction(
-          HloInstruction::CreateConstant(LiteralUtil::Zero(S32)));
+          HloInstruction::CreateConstant(LiteralUtil::Zero(offset_type)));
       std::vector<HloInstruction*> slice_offsets(base_shape.dimensions().size(),
                                                  zero);
-      slice_offsets[dim] = start_offset_on_padded_concat_calculation.Calculate(
-          partition_ordinal, b);
+      slice_offsets[dim] = offset_dim;
       valid_slice = b->AddInstruction(HloInstruction::CreateDynamicSlice(
           slice_shape, concat, slice_offsets, slice_shape.dimensions()));
     }
@@ -1979,25 +2048,39 @@ std::optional<HloInstruction*> ExchangeHaloAndGetValidData(
   int64_t total_right_padding = padded_full_shape_size -
                                 base_shape.dimensions(dim) -
                                 explicit_left_padding_on_full_shape;
+  const bool has_left_padding = explicit_left_padding_on_full_shape > 0 ||
+                                left_halo_size_function.Calculate(0) > 0;
   // Mask off garbage data due to uneven partition or low/high padding.
-  if (explicit_left_padding_on_full_shape > 0 || total_right_padding > 0) {
-    auto index_shape = ShapeUtil::ChangeElementType(valid_slice->shape(), S32);
+  if (has_left_padding || total_right_padding > 0) {
+    PrimitiveType index_type = S32;
+    if (base_shape.dimensions(dim) + explicit_left_padding_on_full_shape >=
+            std::numeric_limits<int32_t>::max() ||
+        padded_full_shape_size >= std::numeric_limits<int32_t>::max() ||
+        offset_on_padded_shape->shape().element_type() == S64) {
+      index_type = S64;
+    }
+    auto index_shape =
+        ShapeUtil::ChangeElementType(valid_slice->shape(), index_type);
     auto iota = b->AddInstruction(HloInstruction::CreateIota(index_shape, dim));
-    auto broadcast_start_index_in_padded_shape =
-        b->AddInstruction(HloInstruction::CreateBroadcast(
-            index_shape, offset_on_padded_shape, {}));
+    HloInstruction* start_offset = offset_on_padded_shape;
+    if (start_offset->shape().element_type() != index_type) {
+      start_offset = b->AddInstruction(HloInstruction::CreateConvert(
+          ShapeUtil::MakeShape(index_type, {}), start_offset));
+    }
+    auto broadcast_start_index_in_padded_shape = b->AddInstruction(
+        HloInstruction::CreateBroadcast(index_shape, start_offset, {}));
     auto index_in_padded_shape = b->AddInstruction(
         HloInstruction::CreateBinary(index_shape, HloOpcode::kAdd, iota,
                                      broadcast_start_index_in_padded_shape));
     auto mask_shape = ShapeUtil::ChangeElementType(index_shape, PRED);
     std::vector<HloInstruction*> predicates;
-    if (explicit_left_padding_on_full_shape > 0) {
+    if (has_left_padding) {
       auto valid_index_start =
           b->AddInstruction(HloInstruction::CreateBroadcast(
               index_shape,
               b->AddInstruction(
-                  HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(
-                      explicit_left_padding_on_full_shape))),
+                  HloInstruction::CreateConstant(LiteralUtil::CreateR0(
+                      index_type, explicit_left_padding_on_full_shape))),
               {}));
       predicates.push_back(b->AddInstruction(HloInstruction::CreateCompare(
           mask_shape, index_in_padded_shape, valid_index_start,
@@ -2008,9 +2091,9 @@ std::optional<HloInstruction*> ExchangeHaloAndGetValidData(
           b->AddInstruction(HloInstruction::CreateBroadcast(
               index_shape,
               b->AddInstruction(
-                  HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(
-                      base_shape.dimensions(dim) +
-                      explicit_left_padding_on_full_shape))),
+                  HloInstruction::CreateConstant(LiteralUtil::CreateR0(
+                      index_type, base_shape.dimensions(dim) +
+                                      explicit_left_padding_on_full_shape))),
               {}));
       predicates.push_back(b->AddInstruction(HloInstruction::CreateCompare(
           mask_shape, index_in_padded_shape, valid_index_limit,
@@ -2076,49 +2159,8 @@ HloInstruction* HaloExchangeToPadOnLeft(PartitionedHlo& original,
 }
 
 bool IsNanSafeGt(HloComputation* comp) {
-  namespace m = match;
-  auto match_bitcast_f32 = [](int64_t parameter_number) {
-    auto param = m::Parameter(parameter_number)
-                     .WithShape(m::Shape().WithElementType(F32));
-    auto param_s32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(S32));
-    auto param_u32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(U32));
-    return m::Select(
-        m::Lt(param_s32, m::ConstantScalar(0)),
-        m::BitcastConvert(
-            m::Subtract(m::ConstantScalar(std::numeric_limits<int32_t>::max()),
-                        param_u32))
-            .WithShape(m::Shape().WithElementType(S32)),
-        param_s32);
-  };
-  auto match_bitcast_bf16 = [](int64_t parameter_number) {
-    auto param = m::Convert(m::Parameter(parameter_number)
-                                .WithShape(m::Shape().WithElementType(BF16)))
-                     .WithShape(m::Shape().WithElementType(F32));
-    auto param_s32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(S32));
-    auto param_u32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(U32));
-    return m::Select(
-        m::Lt(param_s32, m::ConstantScalar(0)),
-        m::BitcastConvert(
-            m::Subtract(m::ConstantScalar(std::numeric_limits<int32_t>::max()),
-                        param_u32))
-            .WithShape(m::Shape().WithElementType(S32)),
-        param_s32);
-  };
-  // If root instruction is kSelect and compares indices if values are equal.
-  if (comp->root_instruction()->opcode() == HloOpcode::kSelect) {
-    return Match(comp->root_instruction()->operand(2),
-                 m::Gt(match_bitcast_f32(0), match_bitcast_f32(1))) ||
-           Match(comp->root_instruction()->operand(2),
-                 m::Gt(match_bitcast_bf16(0), match_bitcast_bf16(1)));
-  }
-  return Match(comp->root_instruction(),
-               m::Gt(match_bitcast_f32(0), match_bitcast_f32(1))) ||
-         Match(comp->root_instruction(),
-               m::Gt(match_bitcast_bf16(0), match_bitcast_bf16(1)));
+  std::optional<NanSafeGtMatch> matched = MatchNanSafeGt(comp);
+  return matched.has_value() && matched->order == ComparisonOrder::kTotal;
 }
 
 std::optional<int64_t> GetKValueInTopKWhenPartitionSortDim(
@@ -2293,10 +2335,7 @@ GetReshardAllToAllSourceTargetDims(const HloSharding& source,
   std::vector<std::pair<int64_t, int64_t>> result;
   auto remove_entry = [](int64_t size, int64_t dim,
                          std::map<int64_t, std::vector<int64_t>>& size_to_dim) {
-    size_to_dim[size].erase(
-        std::remove_if(size_to_dim[size].begin(), size_to_dim[size].end(),
-                       [dim](int64_t a) { return a == dim; }),
-        size_to_dim[size].end());
+    std::erase(size_to_dim[size], dim);
     if (size_to_dim[size].empty()) {
       size_to_dim.erase(size);
     }
@@ -2472,10 +2511,11 @@ GroupedSharding AlignGroupsWith(GroupedSharding grouped_sharding,
 }
 
 std::optional<GroupedSharding> AlignGroupsWithIfCompatible(
-    GroupedSharding grouped_sharding, const GroupedSharding& reference) {
+    GroupedSharding grouped_sharding, const GroupedSharding& reference,
+    bool ignore_group_order) {
   return AlignGroupsWithInternal(std::move(grouped_sharding), reference,
                                  /*requires_compatibility=*/true,
-                                 /*ignore_group_order=*/false);
+                                 ignore_group_order);
 }
 
 HloSharding AlignShardingOnDims(const HloSharding& sharding,
@@ -2561,9 +2601,14 @@ HloInstruction* PerGroupSliceFromReplicated(
     for (int i = 0; i < perm_dims.size(); ++i) {
       perm_dim_map[perm_dims[i]] = i;
     }
-    absl::InlinedVector<int, 6> transpose_perm(group_dims.size());
+    // Map each sorted tensor dimension index back to its position in
+    // group_dims so IotaTileAssignment transposes group_dim_sizes into
+    // ascending tensor dimension order.
+    absl::InlinedVector<int, 6> transpose_perm(group_dims.size(), -1);
     for (int i = 0; i < group_dims.size(); ++i) {
-      transpose_perm[i] = perm_dim_map[group_dims[i]];
+      transpose_perm[perm_dim_map[group_dims[i]]] = i;
+    }
+    for (int i = 0; i < group_dims.size(); ++i) {
       CHECK_NE(transpose_perm[i], -1);
     }
     return TileAssignment(group_level_tile_dims, group_dim_sizes,
@@ -2813,12 +2858,41 @@ HloSharding CanonicalizeSharding(const HloSharding& sharding) {
   return HloSharding(HloSharding::ToNamedSharding(sharding));
 }
 
-std::optional<int64_t> FindRotateRightPattern(const HloInstruction* concat) {
-  if (concat->operand_count() != 2) {
+std::optional<RotateRightPatternMatch> FindRotateRightPattern(
+    const HloInstruction* inst) {
+  if (!inst->has_sharding() || !inst->sharding().IsTiled()) {
     return std::nullopt;
   }
-  const HloInstruction* lhs = SkipCopyOperands(concat->operand(0));
-  const HloInstruction* rhs = SkipCopyOperands(concat->operand(1));
+  if (inst->opcode() == HloOpcode::kShuffle) {
+    auto* shuffle = Cast<HloShuffleInstruction>(inst);
+    if (shuffle->mode() != ShuffleMode::kRotate) {
+      return std::nullopt;
+    }
+    if (shuffle->operand(0)->has_sharding() &&
+        shuffle->operand(0)->sharding().IsReplicated()) {
+      return std::nullopt;
+    }
+    for (int64_t i = 0; i < shuffle->dimensions().size(); ++i) {
+      int64_t dim = shuffle->dimensions()[i];
+      if (shuffle->sharding().dimension(dim) > 1) {
+        int64_t dim_size = shuffle->shape().dimensions(dim);
+        if (dim_size <= 0) {
+          continue;
+        }
+        int64_t left_shift =
+            shuffle::NormalizeShift(shuffle->rotate().shifts(i), dim_size);
+        int64_t right_shift = (dim_size - left_shift) % dim_size;
+        return RotateRightPatternMatch{/*dim=*/dim, /*amount=*/right_shift,
+                                       /*rotate_dim_idx=*/i};
+      }
+    }
+    return std::nullopt;
+  }
+  if (inst->opcode() != HloOpcode::kConcatenate || inst->operand_count() != 2) {
+    return std::nullopt;
+  }
+  const HloInstruction* lhs = SkipCopyOperands(inst->operand(0));
+  const HloInstruction* rhs = SkipCopyOperands(inst->operand(1));
   if (!lhs || !rhs) {
     return std::nullopt;
   }
@@ -2829,16 +2903,52 @@ std::optional<int64_t> FindRotateRightPattern(const HloInstruction* concat) {
     return std::nullopt;
   }
   const HloInstruction* to_rotate = lhs->operand(0);
-  if (!ShapeUtil::Compatible(to_rotate->shape(), concat->shape()) ||
-      concat->sharding() != to_rotate->sharding()) {
+  if (!ShapeUtil::Compatible(to_rotate->shape(), inst->shape()) ||
+      inst->sharding() != to_rotate->sharding()) {
     return std::nullopt;
   }
-  const int64_t dim = concat->concatenate_dimension();
+  const int64_t dim = inst->concatenate_dimension();
+  if (inst->sharding().dimension(dim) == 1) {
+    return std::nullopt;
+  }
   if (lhs->slice_strides(dim) != 1 || rhs->slice_strides(dim) != 1 ||
       lhs->slice_starts(dim) != rhs->slice_limits(dim)) {
     return std::nullopt;
   }
-  return lhs->shape().dimensions(dim);
+  return RotateRightPatternMatch{/*dim=*/dim,
+                                 /*amount=*/lhs->shape().dimensions(dim),
+                                 /*rotate_dim_idx=*/-1};
+}
+
+absl::StatusOr<HloInstruction*> PopRotateDimension(HloInstruction* shuffle_inst,
+                                                   int64_t rotate_dim_idx) {
+  auto* shuffle = Cast<HloShuffleInstruction>(shuffle_inst);
+  TF_RET_CHECK(shuffle->mode() == ShuffleMode::kRotate);
+  TF_RET_CHECK(rotate_dim_idx >= 0 &&
+               rotate_dim_idx < shuffle->dimensions().size());
+  shuffle->mutable_dimensions()->erase(shuffle->mutable_dimensions()->begin() +
+                                       rotate_dim_idx);
+  shuffle->mutable_rotate()->mutable_shifts()->erase(
+      shuffle->mutable_rotate()->mutable_shifts()->begin() + rotate_dim_idx);
+
+  if (shuffle->dimensions().empty()) {
+    HloInstruction* operand = shuffle->mutable_operand(0);
+    for (HloInstruction* ctrl_pred : shuffle->control_predecessors()) {
+      if (ctrl_pred != operand) {
+        ABSL_RETURN_IF_ERROR(ctrl_pred->AddControlDependencyTo(operand));
+      }
+    }
+    for (HloInstruction* ctrl_succ : shuffle->control_successors()) {
+      if (ctrl_succ != operand) {
+        ABSL_RETURN_IF_ERROR(operand->AddControlDependencyTo(ctrl_succ));
+      }
+    }
+    ABSL_RETURN_IF_ERROR(shuffle->DropAllControlDeps());
+    ABSL_RETURN_IF_ERROR(shuffle->ReplaceAllUsesWith(operand));
+    ABSL_RETURN_IF_ERROR(shuffle->parent()->RemoveInstruction(shuffle));
+    return operand;
+  }
+  return shuffle;
 }
 
 std::optional<PadWithWrapPattern> FindPadWithWrapPattern(
@@ -3363,6 +3473,7 @@ GetMeshAxesPartitionGroupsAcrossTargetDims(
   if (axis_refs.empty()) {
     return std::nullopt;
   }
+  MergeAxes(axis_refs, mesh);
   return MeshAxesReplicaGroupList(mesh, axis_refs);
 }
 

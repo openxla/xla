@@ -21,7 +21,6 @@ limitations under the License.
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
-#include "absl/strings/string_view.h"
 #include "tsl/platform/platform.h"
 #include "tsl/platform/stacktrace.h"
 #include "tsl/profiler/lib/traceme.h"
@@ -73,10 +72,6 @@ void RecordCpuCompilerStacktrace() {
 
   std::string stacktrace = absl::StrJoin(stack, ";\n");
   cpu_compiler_stacktrace_count->GetCell(stacktrace)->IncrementBy(1);
-}
-
-int GetCpuCompilerStacktraceCount(absl::string_view stacktrace) {
-  return cpu_compiler_stacktrace_count->GetCell(stacktrace)->value();
 }
 
 }  // namespace cpu

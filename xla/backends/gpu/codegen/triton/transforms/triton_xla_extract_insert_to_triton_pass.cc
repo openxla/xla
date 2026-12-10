@@ -20,7 +20,6 @@ limitations under the License.
 #include <numeric>
 #include <utility>
 
-#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Pass/Pass.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 // Above header needs to be included first to avoid 'major' macro collision.
@@ -83,10 +82,6 @@ bool HasBroadcastConsumer(Operation* op) {
     }
   }
   return false;
-}
-
-PointerType GetTensorPtrType(Type type) {
-  return PointerType::get(xtile::StorageType(type));
 }
 
 // Canonicalizes tile strides. Currently this converts zero strides to 1.
@@ -345,9 +340,9 @@ class RewriteExtract : public mlir::OpRewritePattern<ExtractOp> {
   // With TMA:
   // tt.descriptor_load.
   // Offsets are resolved in tt.descriptor_load.
-  // If the layout is not major-to-minor, we insert a transpose to ensure that
-  // the tile loaded in both TMA and non-TMA cases is the same:
-  // tt.descriptor_load + tt.transpose.
+  // To produce the same tile as the non-TMA case, we then drop the unit
+  // dimensions (tt.reshape), transpose the remaining ones if they are not in
+  // major-to-minor order (tt.trans), and reshape to the result type.
   mlir::LogicalResult matchAndRewrite(
       ExtractOp op, mlir::PatternRewriter& rewriter) const override {
     ImplicitLocOpBuilder builder(op.getLoc(), rewriter);
@@ -387,18 +382,44 @@ class RewriteExtract : public mlir::OpRewritePattern<ExtractOp> {
           xtriton::IndexCast(builder, builder.getI32Type(), ordered_offsets),
           /*cachePolicy=*/nullptr);
 
-      // Insert a transpose if the layout is not major-to-minor, unless it only
-      // moves unit dimensions. A reshape suffices then, and lets Triton feed
-      // the TMA-loaded shared memory directly to a dot.
-      if (!IsMajorToMinorIgnoringUnitDims(sizes, src_layout)) {
+      // If the non-unit dimensions are not in major-to-minor order, drop the
+      // unit dimensions and insert a transpose.
+      //
+      // Dropping unit dims matters for dot operand tiles: Triton keeps a
+      // TMA-loaded dot operand in shared memory only if its transpose is 2D,
+      // otherwise it copies each tile through registers. A unit dimension makes
+      // the transpose of a 2D tile 3D. See e.g. this check of the transpose
+      // order in FuseTransMMAV3Plus:
+      // https://github.com/triton-lang/triton/blob/1910cac5e0d11c099be7073645f32d69ab297425/lib/Dialect/TritonGPU/Transforms/OptimizeDotOperands.cpp#L99
+      SmallVector<int64_t> squeezed_shape;
+      SmallVector<int64_t> squeezed_layout;
+      for (int64_t dim : src_layout) {
+        if (sizes[dim] != 1) {
+          squeezed_layout.push_back(dim -
+                                    llvm::count(sizes.take_front(dim), 1));
+        }
+      }
+      for (int64_t size : sizes) {
+        if (size != 1) {
+          squeezed_shape.push_back(size);
+        }
+      }
+      if (!xtriton::IsMajorToMinorLayout(squeezed_layout)) {
+        if (squeezed_shape.size() != sizes.size()) {
+          result = ReshapeOp::create(
+              builder,
+              xtriton::GetMajorToMinorOrder(ArrayRef<int64_t>(squeezed_shape),
+                                            squeezed_layout),
+              result);
+        }
         result = TransOp::create(
-            builder, result, xtriton::GetInverseLayoutPermutation(src_layout));
+            builder, result,
+            xtriton::GetInverseLayoutPermutation(squeezed_layout));
       }
       // Insert a reshape if the result is rank-reduced or still in physical
       // order.
       if (result.getType() != tile_type) {
-        result = ReshapeOp::create(builder, tile_shape, result,
-                                   /*allowReorder=*/false);
+        result = ReshapeOp::create(builder, tile_shape, result);
       }
 
       rewriter.replaceOp(op, result);
@@ -434,8 +455,7 @@ class RewriteExtract : public mlir::OpRewritePattern<ExtractOp> {
             xtriton::GetInverseLayoutPermutation(operands.layout));
       }
       if (ArrayRef<int64_t>(operands.sizes) != tile_shape) {
-        result = ReshapeOp::create(builder, tile_shape, result,
-                                   /*allowReorder=*/false);
+        result = ReshapeOp::create(builder, tile_shape, result);
       }
 
       rewriter.replaceOp(op, result);
@@ -545,8 +565,7 @@ class RewriteInsert : public mlir::OpRewritePattern<InsertOp> {
       // Insert a reshape if the source is rank-reduced or still in logical
       // order.
       if (src.getType() != result_type) {
-        src = ReshapeOp::create(builder, result_type.getShape(), src,
-                                /*allowReorder=*/false);
+        src = ReshapeOp::create(builder, result_type.getShape(), src);
       }
 
       auto ordered_offsets = xtriton::GetMajorToMinorOrder(offsets, dst_layout);
@@ -571,8 +590,7 @@ class RewriteInsert : public mlir::OpRewritePattern<InsertOp> {
 
       Value src = op.getSrc();
       if (ArrayRef<int64_t>(operands.sizes) != tile_shape) {
-        src = ReshapeOp::create(builder, operands.sizes, src,
-                                /*allowReorder=*/false);
+        src = ReshapeOp::create(builder, operands.sizes, src);
       }
       if (!xtriton::IsMajorToMinorLayout(operands.layout)) {
         auto transpose_order = llvm::to_vector_of<int32_t>(operands.layout);
@@ -598,51 +616,6 @@ class RewriteInsert : public mlir::OpRewritePattern<InsertOp> {
   const int num_stages_;
 };
 
-// Rewriting tensor::InsertOp as tt.store.
-class RewriteScalarInsert : public mlir::OpRewritePattern<tensor::InsertOp> {
- public:
-  using OpRewritePattern::OpRewritePattern;
-
- private:
-  mlir::LogicalResult matchAndRewrite(
-      tensor::InsertOp op, mlir::PatternRewriter& rewriter) const override {
-    if (op.getDest().getType().getRank() != 0) {
-      return rewriter.notifyMatchFailure(op, "Expected dest to be scalar.");
-    }
-    ImplicitLocOpBuilder builder(op.getLoc(), rewriter);
-    auto ptr_type = GetTensorPtrType(op.getScalar().getType());
-    auto cast_dst_to_tensor_ptr_type = mlir::UnrealizedConversionCastOp::create(
-                                           builder, ptr_type, op.getDest())
-                                           .getResult(0);
-    StoreOp::create(builder, cast_dst_to_tensor_ptr_type, op.getScalar());
-    rewriter.replaceOp(op, op.getDest());
-    return mlir::success();
-  }
-};
-
-class RewriteScalarExtract : public mlir::OpRewritePattern<tensor::ExtractOp> {
- public:
-  using OpRewritePattern::OpRewritePattern;
-
- private:
-  // Rewriting ExtractOp as tt.advance + tt.store.
-  mlir::LogicalResult matchAndRewrite(
-      tensor::ExtractOp op, mlir::PatternRewriter& rewriter) const override {
-    if (op.getTensor().getType().getRank() != 0) {
-      return rewriter.notifyMatchFailure(op, "Expected src to be scalar.");
-    }
-    ImplicitLocOpBuilder builder(op.getLoc(), rewriter);
-    auto ptr_type = GetTensorPtrType(op.getType());
-    auto cast_src_to_tensor_ptr_type = mlir::UnrealizedConversionCastOp::create(
-                                           builder, ptr_type, op.getTensor())
-                                           .getResult(0);
-    auto scalar = LoadOp::create(builder, cast_src_to_tensor_ptr_type,
-                                 /*isVolatile=*/false);
-    rewriter.replaceOp(op, scalar.getResult());
-    return mlir::success();
-  }
-};
-
 class TritonXLAExtractInsertToTritonPass
     : public impl::TritonXLAExtractInsertToTritonPassBase<
           TritonXLAExtractInsertToTritonPass> {
@@ -656,7 +629,6 @@ class TritonXLAExtractInsertToTritonPass
     patterns.add<RewriteExtract, RewriteInsert>(
         mlir_context, allow_tma_.getValue(), allow_tdm_.getValue(),
         num_stages_.getValue());
-    patterns.add<RewriteScalarExtract, RewriteScalarInsert>(mlir_context);
     if (mlir::failed(
             mlir::applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       return signalPassFailure();

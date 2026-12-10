@@ -46,12 +46,7 @@ class ModuleHandle {
   friend H AbslHashValue(H h, const ModuleHandle& handle) {
     return H::combine(std::move(h), handle.id_);
   }
-  friend bool operator==(const ModuleHandle& lhs, const ModuleHandle& rhs) {
-    return lhs.id_ == rhs.id_;
-  }
-  friend bool operator!=(const ModuleHandle& lhs, const ModuleHandle& rhs) {
-    return lhs.id_ != rhs.id_;
-  }
+  friend bool operator==(const ModuleHandle&, const ModuleHandle&) = default;
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const ModuleHandle& handle) {
     sink.Append(absl::StrFormat("ModuleHandle(id=%p)", handle.id_));
@@ -79,7 +74,7 @@ class MultiModuleLoaderSpec {
   bool has_cuda_cubin_in_memory() const { return has_cuda_cubin_in_memory_; }
   absl::Span<const uint8_t> cuda_cubin_in_memory() const {
     CHECK(has_cuda_cubin_in_memory());
-    return {cuda_cubin_in_memory_.data(), cuda_cubin_in_memory_.size()};
+    return absl::MakeConstSpan(cuda_cubin_in_memory_);
   }
 
   bool has_cuda_ptx_in_memory() const { return has_cuda_ptx_in_memory_; }

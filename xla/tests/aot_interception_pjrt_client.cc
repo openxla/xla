@@ -278,11 +278,25 @@ absl::Status AOTInterceptionPjrtClient::CompareGPUExecutables(
           // The runtime still reads the HLO module (constants, called
           // computations), but nearly every compiler change rewrites it, so
           // comparing it costs a golden update per change. The thunks and the
-          // module `config` are still compared.
+          // module `config` are still compared. Also ignores the CPU-optimized
+          // module embedded in HostExecuteStartThunk.
           FieldByPath(gpu::GpuExecutableProto::descriptor(),
                       {"hlo_module_with_config", "hlo_module"}),
           gpu::GpuExecutableProto::descriptor()->FindFieldByName("binary"),
           gpu::GpuExecutableProto::descriptor()->FindFieldByName("asm_text"),
+          // The XLA:CPU executable embedded in HostExecuteStartThunk holds the
+          // compile host's machine code and CPU name and features.
+          cpu::CompilationResultProto::descriptor()->FindFieldByName(
+              "object_files"),
+          cpu::CompilationResultProto::descriptor()->FindFieldByName(
+              "target_machine_options"),
+          // Module ids come from a process-wide counter. IgnoreField applies
+          // per message type, so this ignores HloModuleProto.id everywhere.
+          FieldByPath(gpu::GpuExecutableProto::descriptor(),
+                      {"thunks", "host_execute_start_thunk", "executable_proto",
+                       "hlo_module", "id"}),
+          FieldByPath(cpu::CompilationResultProto::descriptor(),
+                      {"thunk_sequence", "thunks", "info", "module_id"}),
           gpu::GpuExecutableProto::descriptor()->FindFieldByName(
               "buffer_allocations"),
           gpu::GpuExecutableProto::descriptor()->FindFieldByName(
@@ -297,10 +311,23 @@ absl::Status AOTInterceptionPjrtClient::CompareGPUExecutables(
               "ptx"),
           stream_executor::KernelLoaderSpecProto::descriptor()->FindFieldByName(
               "cubin"),
-          // Opaque collective-kernel binary, same as the KernelLoaderSpecProto
-          // payloads above.
+          // Opaque collective-kernel binary and its compiler-computed dynamic
+          // shared-memory size, same as the KernelLoaderSpecProto payloads
+          // above.
           gpu::CollectiveKernelThunkProto::descriptor()->FindFieldByName(
               "cubin"),
+          gpu::CollectiveKernelThunkProto::descriptor()->FindFieldByName(
+              "shmem_bytes"),
+          // Per-kernel launch and scratch-buffer settings chosen by the
+          // compiler. Older runtimes already handle any value for these fields,
+          // while mode switches and any newly added kernel_spec fields stay
+          // compared.
+          gpu::CollectiveKernelThunkProto::descriptor()->FindFieldByName(
+              "launch_dimensions"),
+          gpu::ScratchBufferSpecProto::descriptor()->FindFieldByName(
+              "size_bytes"),
+          gpu::CollectiveKernelSpecProto::descriptor()->FindFieldByName(
+              "invocation_count_increment"),
           stream_executor::ExecutableAbiVersionProto::CudaPlatformVersion::
               descriptor()
                   ->FindFieldByName("cuda_toolkit_version"),
@@ -509,9 +536,8 @@ AOTInterceptionPjrtClient::PackArtifactForInnerClient() {
   return serialized;
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-AOTInterceptionPjrtClient::Compile(const XlaComputation& computation,
-                                   CompileOptions options) {
+absl::StatusOr<PjRtExecutableRef> AOTInterceptionPjrtClient::Compile(
+    const XlaComputation& computation, CompileOptions options) {
   switch (mode_) {
     case AOTTestMode::kBackwardsCompatibility: {
       VLOG(1) << "AOTInterceptionPjrtClient: Intercepting Compile in "
@@ -523,7 +549,7 @@ AOTInterceptionPjrtClient::Compile(const XlaComputation& computation,
       VLOG(1) << "AOTInterceptionPjrtClient: Calling "
                  "inner_client_->DeserializeExecutable.";
       ABSL_ASSIGN_OR_RETURN(
-          std::unique_ptr<PjRtExecutable> exec,
+          PjRtExecutableRef exec,
           inner_client_->DeserializeExecutable(serialized, std::move(options)),
           _ << BackwardsCompatibilityHint(artifact_path_,
                                           inner_client_->platform_name()));
@@ -534,7 +560,7 @@ AOTInterceptionPjrtClient::Compile(const XlaComputation& computation,
       ApplyAotDeterminismDebugOptions(
           *options.executable_build_options.mutable_debug_options());
       ABSL_ASSIGN_OR_RETURN(
-          std::unique_ptr<PjRtExecutable> exec,
+          PjRtExecutableRef exec,
           inner_client_->Compile(computation, std::move(options)));
       TF_RET_CHECK(exec != nullptr) << "Compile() returned nullptr";
       ABSL_RETURN_IF_ERROR(mode_ == AOTTestMode::kUpdateGolden
@@ -649,14 +675,14 @@ AOTInterceptionPjrtClient::GetDefaultDeviceAssignment(
       num_replicas, num_replicas_per_slice, num_partitions, multi_slice_config);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
+absl::StatusOr<PjRtExecutableRef>
 AOTInterceptionPjrtClient::DeserializeExecutable(
     absl::string_view serialized, std::optional<CompileOptions> options) {
   return inner_client_->DeserializeExecutable(serialized, std::move(options));
 }
 
 absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>>
-AOTInterceptionPjrtClient::Load(std::shared_ptr<PjRtExecutable> executable,
+AOTInterceptionPjrtClient::Load(PjRtExecutableRef executable,
                                 const LoadOptions& load_options) {
   return inner_client_->Load(std::move(executable), load_options);
 }

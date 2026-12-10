@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
+#include "xla/pjrt/proto/strided_gather.pb.h"
 #include "xla/pjrt/transpose.h"
 #include "xla/util.h"
 
@@ -66,14 +67,14 @@ class StridedGather {
     // Byte stride of each stride level in the source buffer.
     std::vector<int64_t> src_byte_strides;
 
-    bool operator==(const Spec& other) const {
-      return element_size == other.element_size && counts == other.counts &&
-             src_byte_offset == other.src_byte_offset &&
-             src_byte_size == other.src_byte_size &&
-             src_byte_strides == other.src_byte_strides;
-    }
+    bool operator==(const Spec& other) const = default;
 
-    bool operator!=(const Spec& other) const { return !(*this == other); }
+    template <typename H>
+    friend H AbslHashValue(H h, const Spec& spec) {
+      return H::combine(std::move(h), spec.element_size, spec.counts,
+                        spec.src_byte_offset, spec.src_byte_size,
+                        spec.src_byte_strides);
+    }
 
     template <typename Sink>
     friend void AbslStringify(Sink& sink, const Spec& spec) {
@@ -94,11 +95,7 @@ class StridedGather {
     // Size of the chunk in bytes.
     int64_t size;
 
-    bool operator==(const Chunk& other) const {
-      return offset == other.offset && size == other.size;
-    }
-
-    bool operator!=(const Chunk& other) const { return !(*this == other); }
+    bool operator==(const Chunk& other) const = default;
 
     template <typename Sink>
     friend void AbslStringify(Sink& sink, const Chunk& chunk) {
@@ -132,6 +129,16 @@ class StridedGather {
   // [0, buffer_size).
   absl::Status ValidateBounds(int64_t buffer_size) const;
 
+  // Serializes this gather's canonical `Spec` into a new `StridedGatherProto`.
+  StridedGatherProto ToProto() const;
+
+  // Serializes this gather's canonical `Spec` into `proto`, clearing any
+  // existing fields.
+  void ToProto(StridedGatherProto* proto) const;
+
+  // Constructs a `StridedGather` from `proto`, canonicalizing its fields.
+  static StridedGather FromProto(const StridedGatherProto& proto);
+
   // Returns a range view over the contiguous byte chunks of the source buffer.
   ChunkRange chunks() const ABSL_ATTRIBUTE_LIFETIME_BOUND;
 
@@ -148,6 +155,14 @@ class StridedGather {
           result.emplace(std::forward<CreateFn>(create_fn)(options));
         }));
     return *std::move(result);
+  }
+
+  friend bool operator==(const StridedGather& lhs,
+                         const StridedGather& rhs) = default;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const StridedGather& gather) {
+    return H::combine(std::move(h), gather.spec_);
   }
 
  private:
@@ -205,10 +220,6 @@ class StridedGather::ChunkRange::ChunkIterator {
   bool operator==(const ChunkIterator& other) const {
     return gather_ == other.gather_ &&
            (gather_ == nullptr || index_ == other.index_);
-  }
-
-  bool operator!=(const ChunkIterator& other) const {
-    return !(*this == other);
   }
 
  private:

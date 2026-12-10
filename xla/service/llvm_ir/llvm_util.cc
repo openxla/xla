@@ -15,15 +15,12 @@ limitations under the License.
 
 #include "xla/service/llvm_ir/llvm_util.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
-#include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
@@ -34,20 +31,12 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "llvm/ADT/APFloat.h"
-#include "llvm/ADT/ArrayRef.h"
-#include "llvm/ADT/FloatingPointMode.h"
-#include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringRef.h"
-#include "llvm/IR/Attributes.h"
-#include "llvm/IR/CallingConv.h"
+#include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/Constants.h"
-#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
-#include "llvm/IR/GlobalValue.h"
-#include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/InstrTypes.h"
@@ -55,28 +44,22 @@ limitations under the License.
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/MDBuilder.h"
+#include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
-#include "llvm/Support/Alignment.h"
 #include "llvm/Support/Casting.h"
-#include "llvm/Support/CodeGen.h"
-#include "llvm/Support/TypeSize.h"
+#include "llvm/Support/Error.h"
+#include "llvm/Support/MemoryBufferRef.h"
+#include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Triple.h"
-#include "llvm/Transforms/Utils/Cloning.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "tsl/profiler/lib/scoped_annotation.h"
-#include "xla/layout_util.h"
-#include "xla/literal.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/primitive_util.h"
-#include "xla/service/cpu/cpu_options.h"
 #include "xla/service/dump.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/llvm_ir/llvm_type_conversion_util.h"
-#include "xla/shape.h"
-#include "xla/shape_util.h"
-#include "xla/tsl/platform/byte_order.h"
-#include "xla/tsl/platform/logging.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -172,27 +155,6 @@ llvm::Value* EmitFloatMin(llvm::Value* lhs_value, llvm::Value* rhs_value,
                                       {lhs_value->getType()}, b);
 }
 
-llvm::Value* EmitBufferIndexingGEP(llvm::Value* array, llvm::Type* element_type,
-                                   llvm::Value* index, llvm::IRBuilderBase* b) {
-  llvm::Type* array_type = array->getType();
-  CHECK(array_type->isPointerTy());
-  VLOG(2) << "EmitBufferIndexingGEP with type="
-          << llvm_ir::DumpToString(array_type)
-          << " array=" << llvm_ir::DumpToString(array)
-          << " index=" << llvm_ir::DumpToString(index);
-
-  return b->CreateInBoundsGEP(
-      element_type, array,
-      llvm::isa<llvm::GlobalVariable>(array)
-          ? llvm::ArrayRef<llvm::Value*>({b->getInt64(0), index})
-          : index);
-}
-
-llvm::Value* EmitBufferIndexingGEP(llvm::Value* array, llvm::Type* element_type,
-                                   int64_t index, llvm::IRBuilderBase* b) {
-  return EmitBufferIndexingGEP(array, element_type, b->getInt64(index), b);
-}
-
 llvm::Type* PrimitiveTypeToIrType(PrimitiveType element_type,
                                   llvm::LLVMContext& context) {
   switch (element_type) {
@@ -222,6 +184,7 @@ llvm::Type* PrimitiveTypeToIrType(PrimitiveType element_type,
     case F8E4M3FNUZ:
     case F8E3M4:
     case F8E8M0FNU:
+    case F8E5M3FNU:
       // We represent F8 as an int since there is no LLVM F8 dtype.
       return llvm::Type::getInt8Ty(context);
     case BF16:
@@ -321,148 +284,20 @@ PrimitiveType PrimitiveTypeFromIrType(llvm::Type* type,
   return PRIMITIVE_TYPE_INVALID;
 }
 
-llvm::Type* ShapeToIrType(const Shape& shape, llvm::LLVMContext& context) {
-  llvm::Type* result_type =
-      PrimitiveTypeToIrType(shape.element_type(), context);
-  if (shape.IsTuple()) {
-    // A tuple buffer is an array of pointers.
-    result_type =
-        llvm::ArrayType::get(result_type, shape.tuple_shapes().size());
-  } else if (shape.IsArray()) {
-    for (int64_t dimension : LayoutUtil::MinorToMajor(shape)) {
-      result_type =
-          llvm::ArrayType::get(result_type, shape.dimensions(dimension));
-    }
+absl::StatusOr<std::unique_ptr<llvm::Module>> CloneModuleToContext(
+    const llvm::Module& module, llvm::LLVMContext& context,
+    absl::string_view module_id) {
+  llvm::SmallString<0> bitcode;
+  llvm::raw_svector_ostream stream(bitcode);
+  llvm::WriteBitcodeToFile(module, stream);
+  llvm::Expected<std::unique_ptr<llvm::Module>> clone = llvm::parseBitcodeFile(
+      llvm::MemoryBufferRef(bitcode.str(), AsStringRef(module_id)), context);
+  if (!clone) {
+    return Internal("Failed to clone LLVM module %s into a new context: %s",
+                    module.getModuleIdentifier(),
+                    llvm::toString(clone.takeError()));
   }
-  return result_type;
-}
-
-absl::StatusOr<llvm::Value*> EncodeSelfDescribingShapeConstant(
-    const Shape& shape, int32_t* shape_size, llvm::IRBuilderBase* b) {
-  const std::string encoded_shape = shape.ToProto().SerializeAsString();
-  if (encoded_shape.size() > std::numeric_limits<int32_t>::max()) {
-    return Internal("Encoded shape size exceeded int32_t size limit.");
-  }
-  *shape_size = static_cast<int32_t>(encoded_shape.size());
-  return b->CreateGlobalString(encoded_shape);
-}
-
-llvm::Constant* ConvertLiteralToIrConstant(const Literal& literal,
-                                           llvm::Module* module) {
-  const char* data = static_cast<const char*>(literal.untyped_data());
-  int64_t size_bytes = literal.size_bytes();
-  CHECK_EQ(module->getDataLayout().isLittleEndian(), tsl::port::kLittleEndian);
-  std::vector<char> packed_data;
-  if (primitive_util::IsSubByteNonPredType(literal.shape().element_type())) {
-    auto bit_width = primitive_util::BitWidth(literal.shape().element_type());
-    int elements_per_byte = 8 / bit_width;
-    packed_data.resize(CeilOfRatio<int64_t>(size_bytes, elements_per_byte));
-    PackIntN(bit_width, absl::MakeSpan(data, size_bytes),
-             absl::MakeSpan(packed_data));
-    data = packed_data.data();
-    size_bytes = packed_data.size();
-  }
-  return llvm::ConstantDataArray::getString(module->getContext(),
-                                            llvm::StringRef(data, size_bytes),
-                                            /*AddNull=*/false);
-}
-
-llvm::AllocaInst* EmitAllocaAtFunctionEntry(llvm::Type* type,
-                                            absl::string_view name,
-                                            llvm::IRBuilderBase* b,
-                                            int alignment) {
-  return EmitAllocaAtFunctionEntryWithCount(type, nullptr, name, b, alignment);
-}
-
-llvm::AllocaInst* EmitAllocaAtFunctionEntryWithCount(llvm::Type* type,
-                                                     llvm::Value* element_count,
-                                                     absl::string_view name,
-                                                     llvm::IRBuilderBase* b,
-                                                     int alignment) {
-  llvm::IRBuilderBase::InsertPointGuard guard(*b);
-  llvm::Function* function = b->GetInsertBlock()->getParent();
-  b->SetInsertPoint(&function->getEntryBlock(),
-                    function->getEntryBlock().getFirstInsertionPt());
-  llvm::Module* module = b->GetInsertBlock()->getModule();
-  // Explicitly set local addrspace for SPIR backend.
-  llvm::Triple target(module->getTargetTriple());
-  int addrspace = target.isSPIR() || target.isAMDGPU() ? 5 : 0;
-  llvm::AllocaInst* alloca =
-      b->CreateAlloca(type, addrspace, element_count, AsStringRef(name));
-  if (alignment != 0) {
-    alloca->setAlignment(llvm::Align(alignment));
-  }
-  return alloca;
-}
-
-llvm::BasicBlock* CreateBasicBlock(llvm::BasicBlock* insert_before,
-                                   absl::string_view name,
-                                   llvm::IRBuilderBase* b) {
-  return llvm::BasicBlock::Create(
-      /*Context=*/b->getContext(),
-      /*Name=*/AsStringRef(name),
-      /*Parent=*/b->GetInsertBlock()->getParent(),
-      /*InsertBefore*/ insert_before);
-}
-
-LlvmIfData EmitIfThenElse(llvm::Value* condition, absl::string_view name,
-                          llvm::IRBuilderBase* b, bool emit_else) {
-  llvm_ir::LlvmIfData if_data;
-  if_data.if_block = b->GetInsertBlock();
-  if_data.true_block =
-      CreateBasicBlock(nullptr, absl::StrCat(name, "-true"), b);
-  if_data.false_block =
-      emit_else ? CreateBasicBlock(nullptr, absl::StrCat(name, "-false"), b)
-                : nullptr;
-
-  // Add a terminator to the if block, if necessary.
-  if (!if_data.if_block->hasTerminator()) {
-    b->SetInsertPoint(if_data.if_block);
-    if_data.after_block =
-        CreateBasicBlock(nullptr, absl::StrCat(name, "-after"), b);
-    b->CreateBr(if_data.after_block);
-  } else {
-    if_data.after_block = if_data.if_block->splitBasicBlock(
-        b->GetInsertPoint(), absl::StrCat(name, "-after"));
-  }
-
-  // Our basic block should now end with an unconditional branch.  Remove it;
-  // we're going to replace it with a conditional branch.
-  if_data.if_block->getTerminator()->eraseFromParent();
-
-  b->SetInsertPoint(if_data.if_block);
-  b->CreateCondBr(condition, if_data.true_block,
-                  emit_else ? if_data.false_block : if_data.after_block);
-
-  b->SetInsertPoint(if_data.true_block);
-  b->CreateBr(if_data.after_block);
-
-  if (emit_else) {
-    b->SetInsertPoint(if_data.false_block);
-    b->CreateBr(if_data.after_block);
-  }
-
-  b->SetInsertPoint(if_data.after_block,
-                    if_data.after_block->getFirstInsertionPt());
-
-  return if_data;
-}
-
-llvm::Value* EmitComparison(llvm::CmpInst::Predicate predicate,
-                            llvm::Value* lhs_value, llvm::Value* rhs_value,
-                            llvm::IRBuilderBase* b, absl::string_view name) {
-  llvm::Value* comparison_result;
-  if (lhs_value->getType()->isIntegerTy()) {
-    comparison_result =
-        b->CreateICmp(predicate, lhs_value, rhs_value, AsStringRef(name));
-  } else {
-    comparison_result =
-        b->CreateFCmp(predicate, lhs_value, rhs_value, AsStringRef(name));
-  }
-  // comparison_result is i1, but the NVPTX codegen incorrectly lowers i1
-  // arrays. So we extend it to i8 so that it's addressable.
-  return b->CreateZExt(comparison_result,
-                       llvm_ir::PrimitiveTypeToIrType(PRED, b->getContext()));
+  return std::move(*clone);
 }
 
 void SetAlignmentMetadataForLoad(llvm::LoadInst* load, uint64_t alignment) {
@@ -512,23 +347,6 @@ llvm::Instruction* AddRangeMetadata(int32_t lower, int32_t upper,
   return inst;
 }
 
-std::string IrName(absl::string_view a) {
-  std::string s(a);
-  s.erase(std::remove(s.begin(), s.end(), '%'), s.end());
-  return s;
-}
-
-std::string IrName(absl::string_view a, absl::string_view b) {
-  if (!a.empty() && !b.empty()) {
-    return IrName(absl::StrCat(a, ".", b));
-  }
-  return IrName(absl::StrCat(a, b));
-}
-
-std::string IrName(const HloInstruction* a, absl::string_view b) {
-  return IrName(a->name(), b);
-}
-
 mlir::OwningOpRef<mlir::ModuleOp> CreateMlirModuleOp(
     mlir::Location loc, std::optional<llvm::StringRef> name) {
   return mlir::OwningOpRef<mlir::ModuleOp>(
@@ -570,24 +388,6 @@ std::string SanitizeFunctionName(std::string function_name) {
   return function_name;
 }
 
-void SetToFirstInsertPoint(llvm::BasicBlock* blk,
-                           llvm::IRBuilderBase* builder) {
-  builder->SetInsertPoint(blk, blk->getFirstInsertionPt());
-}
-
-void SetToLastInsertPoint(llvm::BasicBlock* blk, llvm::IRBuilderBase* builder) {
-  if (llvm::Instruction* terminator = blk->getTerminatorOrNull()) {
-    builder->SetInsertPoint(terminator);
-  } else {
-    builder->SetInsertPoint(blk);
-  }
-}
-
-int64_t ByteSizeOf(const Shape& shape, const llvm::DataLayout& data_layout) {
-  unsigned pointer_size = data_layout.getPointerSize();
-  return ShapeUtil::ByteSizeOf(shape, pointer_size);
-}
-
 llvm::FastMathFlags GetCpuFastMathFlags(const HloModuleConfig& module_config) {
   llvm::FastMathFlags flags;
   const auto& options = module_config.debug_options();
@@ -606,6 +406,9 @@ llvm::FastMathFlags GetCpuFastMathFlags(const HloModuleConfig& module_config) {
 
 void SetAllowContractOnFpArithmetic(llvm::Module& module) {
   for (llvm::Function& function : module) {
+    if (function.hasFnAttribute(kNoFpContractAttr)) {
+      continue;
+    }
     for (llvm::Instruction& instruction : llvm::instructions(function)) {
       const unsigned opcode = instruction.getOpcode();
       if (opcode == llvm::Instruction::FAdd ||
@@ -642,54 +445,6 @@ void SinkContractableFMulToFAddFSub(llvm::Module& module) {
   }
 }
 
-std::map<int, llvm::MDNode*> MergeMetadata(
-    llvm::LLVMContext* context, const std::map<int, llvm::MDNode*>& a,
-    const std::map<int, llvm::MDNode*>& b) {
-  // We should extend this as needed to deal with other kinds of metadata like
-  // !dereferenceable and !range.
-
-  std::map<int, llvm::MDNode*> result;
-  for (auto kind_md_pair : a) {
-    if (kind_md_pair.first == llvm::LLVMContext::MD_alias_scope) {
-      llvm::SmallVector<llvm::Metadata*, 8> union_of_scopes;
-      llvm::SmallPtrSet<llvm::Metadata*, 8> scope_set;
-      for (const auto& scope_a : kind_md_pair.second->operands()) {
-        scope_set.insert(llvm::cast<llvm::MDNode>(scope_a.get()));
-        union_of_scopes.push_back(llvm::cast<llvm::MDNode>(scope_a.get()));
-      }
-      auto it = b.find(kind_md_pair.first);
-      if (it != b.end()) {
-        for (const auto& scope_b : it->second->operands()) {
-          if (!scope_set.count(llvm::cast<llvm::MDNode>(scope_b.get()))) {
-            union_of_scopes.push_back(llvm::cast<llvm::MDNode>(scope_b.get()));
-          }
-        }
-      }
-      result[llvm::LLVMContext::MD_alias_scope] =
-          llvm::MDNode::get(*context, union_of_scopes);
-    } else if (kind_md_pair.first == llvm::LLVMContext::MD_noalias) {
-      llvm::SmallVector<llvm::Metadata*, 8> intersection_of_scopes;
-      llvm::SmallPtrSet<llvm::Metadata*, 8> scope_set;
-      for (const auto& scope_a : kind_md_pair.second->operands()) {
-        scope_set.insert(llvm::cast<llvm::MDNode>(scope_a.get()));
-      }
-      auto it = b.find(kind_md_pair.first);
-      if (it != b.end()) {
-        for (const auto& scope_b : it->second->operands()) {
-          if (scope_set.count(llvm::cast<llvm::MDNode>(scope_b))) {
-            intersection_of_scopes.push_back(llvm::cast<llvm::MDNode>(scope_b));
-          }
-        }
-      }
-      if (!intersection_of_scopes.empty()) {
-        result[llvm::LLVMContext::MD_noalias] =
-            llvm::MDNode::get(*context, intersection_of_scopes);
-      }
-    }
-  }
-  return result;
-}
-
 void DumpIrIfEnabled(const HloModule& hlo_module,
                      const llvm::Module& llvm_module, bool optimized,
                      absl::string_view filename_suffix) {
@@ -709,364 +464,6 @@ void DumpIrIfEnabled(const HloModule& hlo_module,
                    optimized ? "with" : "no", "-opt");
   DumpToFileInDirOrStdout(hlo_module, "", absl::StrCat(suffix, ".ll"),
                           DumpToString(&llvm_module));
-}
-
-llvm::Function* CreateCpuFunction(llvm::FunctionType* function_type,
-                                  llvm::GlobalValue::LinkageTypes linkage,
-                                  const HloModuleConfig& module_config,
-                                  absl::string_view name,
-                                  llvm::Module* module) {
-  llvm::Function* function =
-      llvm::Function::Create(function_type, linkage, AsStringRef(name), module);
-  function->setCallingConv(llvm::CallingConv::C);
-  function->addFnAttr("no-frame-pointer-elim", "false");
-
-  // Generate unwind information so that GDB can crawl through the stack frames
-  // created by the JIT compiled code.
-  function->setUWTableKind(llvm::UWTableKind::Default);
-
-  // Optionally flush denormals to zero. This allows vectorization using ARM's
-  // NEON instruction set. Controlled by the xla_cpu_ftz flag.
-  if (module_config.debug_options().xla_cpu_ftz()) {
-    function->addFnAttr("denormal-fp-math", "preserve-sign");
-  }
-
-  // Add the optimize attribute to the function if optimizing for size. This
-  // controls internal behavior of some optimization passes (e.g. loop
-  // unrolling).
-  if (cpu::options::OptimizeForSizeRequested(module_config)) {
-    function->addFnAttr(llvm::Attribute::OptimizeForSize);
-  }
-
-  return function;
-}
-
-namespace {
-
-unsigned GetGlobalMemoryAddressSpace() { return 1; }
-
-llvm::GlobalVariable* GetOrCreateVariableForRngState(llvm::Module* module,
-                                                     llvm::IRBuilderBase* b) {
-  static const char* kRngStateVariableName = "rng_state";
-  llvm::GlobalVariable* state_ptr =
-      module->getNamedGlobal(kRngStateVariableName);
-  if (!state_ptr) {
-    // Limit the state type to 64-bit for SPIR-V, because SPIR-V supports wider
-    // integer types only through the FPGA-specific arbitrary precision integer
-    // extension, which GPU drivers do not support.
-    // TODO(intel-tf): Remove this restriction once the LLVM SPIR-V backend adds
-    // support for arbitrary precision integers on GPU targets.
-    auto bitwidth =
-        llvm::Triple(module->getTargetTriple()).isSPIROrSPIRV() ? 64 : 128;
-    llvm::Type* state_type = b->getIntNTy(bitwidth);
-    // Use a non-zero initial value as zero state can cause the result of the
-    // first random number generation not passing the chi-square test. The
-    // values used here are arbitrarily chosen, any non-zero values should be
-    // fine.
-    state_ptr = new llvm::GlobalVariable(
-        /*M=*/*module,
-        /*Ty=*/state_type,
-        /*isConstant=*/false,
-        /*Linkage=*/llvm::GlobalValue::PrivateLinkage,
-        /*Initializer=*/llvm::ConstantInt::get(state_type, 0x7012395ull),
-        /*Name=*/kRngStateVariableName,
-        /*InsertBefore=*/nullptr,
-        /*TLMode=*/llvm::GlobalValue::NotThreadLocal,
-        /*AddressSpace=*/GetGlobalMemoryAddressSpace(),
-        /*isExternallyInitialized=*/false);
-  }
-  return state_ptr;
-}
-
-}  // namespace
-
-llvm::Value* RngGetAndUpdateState(uint64_t delta, llvm::Module* module,
-                                  llvm::IRBuilderBase* builder) {
-  llvm::GlobalVariable* state_ptr =
-      GetOrCreateVariableForRngState(module, builder);
-  llvm::LoadInst* state_value_old =
-      builder->CreateLoad(state_ptr->getValueType(), state_ptr, "load_state");
-  llvm::Value* state_value_new = builder->CreateAdd(
-      state_value_old,
-      llvm::ConstantInt::get(state_value_old->getType(), delta));
-  builder->CreateStore(state_value_new, state_ptr);
-  return state_value_old;
-}
-
-void EmitEarlyReturn(llvm::Value* condition, llvm::IRBuilderBase* b,
-                     llvm::BasicBlock* return_block) {
-  llvm::BasicBlock* continued;
-
-  // Implicitly check whtether we are already at the end of unterminated block.
-  if (!b->GetInsertBlock()->hasTerminator()) {
-    // If we are generating code into an incomplete basic block we can just
-    // create a new basic block to jump to after our conditional branch.
-    continued = llvm_ir::CreateBasicBlock(/*insert_before=*/nullptr,
-                                          /*name=*/"", b);
-  } else {
-    // If we are generating code into a basic block that already has code, we
-    // need to split that block so as to not disturb the existing code.
-    auto original = b->GetInsertBlock();
-    continued = original->splitBasicBlock(b->GetInsertPoint());
-    // Remove the auto-generated unconditional branch to replace with our
-    // conditional branch.
-    original->getTerminator()->eraseFromParent();
-    b->SetInsertPoint(original);
-  }
-
-  b->CreateCondBr(condition, continued, return_block);
-  b->SetInsertPoint(continued, continued->getFirstInsertionPt());
-}
-
-absl::StatusOr<llvm::Value*> EmitReducePrecisionIR(
-    PrimitiveType src_ty, llvm::Value* x, int64_t dest_exponent_bits,
-    int64_t dest_mantissa_bits, bool quiet_nans, llvm::IRBuilderBase* b) {
-  using llvm::APInt;
-
-  if (!primitive_util::IsFloatingPointType(src_ty)) {
-    return Unimplemented(
-        "ReducePrecision cannot accept non-floating-point type %s.",
-        PrimitiveType_Name(src_ty));
-  }
-
-  // SignificandWidth includes the implicit extra bit.
-  int src_mantissa_bits = primitive_util::SignificandWidth(src_ty) - 1;
-  int src_exponent_bits = primitive_util::ExponentWidth(src_ty);
-  if (dest_mantissa_bits == src_mantissa_bits &&
-      dest_exponent_bits == src_exponent_bits) {
-    return x;
-  }
-
-  // Integer and float types for casting and constant generation.
-  llvm::Type* const value_type = x->getType();
-  llvm::Type* const float_scalar_type = value_type->getScalarType();
-  const int nbits = float_scalar_type->getPrimitiveSizeInBits();
-  llvm::Type* int_work_type = b->getIntNTy(nbits);
-  unsigned width = 1;
-  if (auto* vec_ty = llvm::dyn_cast<llvm::FixedVectorType>(value_type)) {
-    width = vec_ty->getNumElements();
-    int_work_type = llvm::VectorType::get(int_work_type,
-                                          llvm::ElementCount::getFixed(width));
-  }
-
-  // Helper to create a splatted vector constant. If the input is scalar, this
-  // will just produce a scalar ConstantInt.
-  auto int_const = [&](const APInt& val) -> llvm::Constant* {
-    return llvm::ConstantInt::get(int_work_type, val);
-  };
-
-  // Cast the input value to an integer for bitwise manipulation.
-  llvm::Value* x_as_int = b->CreateBitCast(x, int_work_type);
-
-  // Clear the sign bit, it does not participate in rounding and we will restore
-  // it later.
-  APInt sign_bit_mask(nbits, 1);
-  sign_bit_mask <<= nbits - 1;
-  llvm::Value* x_abs_bits = b->CreateAnd(x_as_int, int_const(~sign_bit_mask));
-
-  APInt exp_bits_mask(nbits, 1);
-  exp_bits_mask = ((exp_bits_mask << src_exponent_bits) - 1)
-                  << src_mantissa_bits;
-  auto x_is_nan = b->CreateICmpUGT(x_abs_bits, int_const(exp_bits_mask));
-
-  if (dest_mantissa_bits < src_mantissa_bits) {
-    // Last remaining mantissa bit.
-    APInt last_mantissa_bit_mask(nbits, 1);
-    last_mantissa_bit_mask <<= src_mantissa_bits - dest_mantissa_bits;
-
-    // Compute rounding bias for round-to-nearest with ties to even.  This is
-    // equal to a base value of 0111... plus one bit if the last remaining
-    // mantissa bit is 1.
-    APInt base_rounding_bias = last_mantissa_bit_mask.lshr(1) - 1;
-    llvm::Value* x_last_mantissa_bit =
-        b->CreateLShr(b->CreateAnd(x_as_int, int_const(last_mantissa_bit_mask)),
-                      (src_mantissa_bits - dest_mantissa_bits));
-    llvm::Value* x_rounding_bias =
-        b->CreateAdd(x_last_mantissa_bit, int_const(base_rounding_bias));
-
-    // Add rounding bias, and mask out truncated bits.  Note that the case
-    // where adding the rounding bias overflows into the exponent bits is
-    // correct; the non-masked mantissa bits will all be zero, and the
-    // exponent will be incremented by one.
-    APInt truncation_mask = ~(last_mantissa_bit_mask - 1);
-    llvm::Value* x_rounded = b->CreateAdd(x_as_int, x_rounding_bias);
-    x_rounded = b->CreateAnd(x_rounded, int_const(truncation_mask));
-    if (quiet_nans) {
-      x_as_int = b->CreateSelect(x_is_nan, x_as_int, x_rounded);
-    } else {
-      x_as_int = x_rounded;
-    }
-  }
-
-  if (dest_exponent_bits < src_exponent_bits) {
-    // An exponent of 2^(n-1)-1 -- that is, 0111... with the zero in the most-
-    // significant bit -- is equal to 1.0f for all exponent sizes.  Adding
-    // 2^(n-1)-1 to this gives us the highest non-infinite exponent for a bit-
-    // size of n, and subtracting 2^(n-1)-1 from this gives us the lowest'
-    // exponent (corresponding to 0.0f).
-    //
-    // Thus, the f32 exponent corresponding to the highest non-infinite
-    // exponent for a bit size of n is (2^7-1) + 2^(n-1)-1, and the f32
-    // exponent corresponding to the lowest exponent for a bit size of n is
-    // (2^7-1) - 2^(n-1)-1.
-    //
-    // Note that we have already checked that exponents_bits >= 1.
-    APInt exponent_bias(nbits, 1);
-    exponent_bias = (exponent_bias << (src_exponent_bits - 1)) - 1;
-
-    APInt reduced_exponent_bias(nbits, 1);
-    reduced_exponent_bias =
-        (reduced_exponent_bias << (dest_exponent_bits - 1)) - 1;
-
-    APInt reduced_max_exponent = exponent_bias + reduced_exponent_bias;
-    APInt reduced_min_exponent = exponent_bias - reduced_exponent_bias;
-
-    // Do we overflow or underflow?
-    llvm::Value* x_exponent = b->CreateAnd(x_as_int, int_const(exp_bits_mask));
-    llvm::Value* x_overflows = b->CreateICmpUGT(
-        x_exponent, int_const(reduced_max_exponent << src_mantissa_bits));
-    llvm::Value* x_underflows = b->CreateICmpULE(
-        x_exponent, int_const(reduced_min_exponent << src_mantissa_bits));
-
-    // Compute appropriately-signed values of zero and infinity.
-    llvm::Value* x_signed_zero =
-        b->CreateAnd(x_as_int, int_const(sign_bit_mask));
-    llvm::Value* x_signed_inf =
-        b->CreateOr(x_signed_zero, int_const(exp_bits_mask));
-
-    // Force to zero or infinity if overflow or underflow.  (Note that this
-    // truncates all denormal values to zero, rather than rounding them.)
-    x_as_int = b->CreateSelect(x_overflows, x_signed_inf, x_as_int);
-    x_as_int = b->CreateSelect(x_underflows, x_signed_zero, x_as_int);
-  }
-
-  // Cast the result back to a floating-point type.
-  llvm::Value* result = b->CreateBitCast(x_as_int, value_type);
-
-  // Correct result for NaN inputs.
-  //
-  // The exponent handling will "normalize" NaN values to infinities, which is
-  // undesirable (except in the case with no mantissa bits, in which case it
-  // is mandatory).  This logic also handles cases where mantissa-rounding
-  // causes a NaN's mantissa to overflow into the exponent bits, which would
-  // otherwise create an erroneous zero value.
-
-  if (dest_mantissa_bits > 0) {
-    if (quiet_nans) {
-      APInt qnan_mask(nbits, 1);
-      qnan_mask <<= src_mantissa_bits - 1;
-      llvm::Value* x_with_qnan_bit_set =
-          b->CreateOr(x_as_int, int_const(qnan_mask));
-      x_with_qnan_bit_set = b->CreateBitCast(x_with_qnan_bit_set, value_type);
-      result = b->CreateSelect(x_is_nan, x_with_qnan_bit_set, result);
-    } else {
-      result = b->CreateSelect(x_is_nan, x, result);
-    }
-  } else {
-    result = b->CreateSelect(x_is_nan,
-                             llvm::ConstantFP::getInfinity(value_type), result);
-  }
-
-  return result;
-}
-
-llvm::Value* HandleHalfwayPointsFxToF8(
-    PrimitiveType fx_type, int f8_exponent_bits, int f8_mantissa_bits,
-    int f8_bias, llvm::Value* fx_abs_bits, llvm::Value* f8_bits,
-    std::optional<size_t> vector_width, llvm::IRBuilderBase* b) {
-  using llvm::APFloat;
-  using llvm::APInt;
-  using llvm::Value;
-  CHECK(fx_type == F16 || fx_type == F32 || fx_type == F64);
-
-  const llvm::fltSemantics* fx_semantics;
-  llvm::Type* fx_float_type = PrimitiveTypeToIrType(fx_type, b->getContext());
-  llvm::Type* scale_factor_type = fx_float_type;
-
-  if (fx_type == F16) {
-    // Scale factor can be > 2^17, which overflows F16.
-    fx_semantics = &llvm::APFloat::IEEEsingle();
-    scale_factor_type = b->getFloatTy();
-  } else if (fx_type == F32) {
-    fx_semantics = &llvm::APFloat::IEEEsingle();
-  } else if (fx_type == F64) {
-    fx_semantics = &llvm::APFloat::IEEEdouble();
-  } else {
-    LOG(FATAL) << "Unsupported FX type: " << fx_type;
-  }
-
-  // Get the input/output types, accounting for vectors.
-  llvm::Type* ix_type = fx_abs_bits->getType();
-  llvm::Type* i8_type = f8_bits->getType();
-
-  if (vector_width.has_value()) {
-    auto vec_width = llvm::ElementCount::getFixed(*vector_width);
-    fx_float_type = llvm::VectorType::get(fx_float_type, vec_width);
-    scale_factor_type = llvm::VectorType::get(scale_factor_type, vec_width);
-  }
-  llvm::RoundingMode rm = llvm::RoundingMode::NearestTiesToEven;
-
-  auto fp_const = [&](APFloat val) {
-    bool losesInfo;
-    val.convert(*fx_semantics, rm, &losesInfo);
-    return llvm::ConstantFP::get(scale_factor_type, val);
-  };
-
-  const int num_subnormal_steps = 1 << f8_mantissa_bits;
-  const int smallest_normal_exp = 1 - f8_bias;
-  const int quantum_exponent = smallest_normal_exp - f8_mantissa_bits;
-
-  // Create the scaling factor constant: 2^(-quantum_exponent)
-  // e.g., for B11 (quantum_exp = -13), this is 2^13, or 8192.0.
-  APFloat scale_apfloat = scalbn(APFloat(1.0), -quantum_exponent, rm);
-
-  // Create the upper boundary constant: (num_steps - 0.5) * quantum
-  // This is the halfway point for the *largest* subnormal step (e.g., 7.5 *
-  // q).
-  APFloat quantum = scalbn(APFloat(1.0), quantum_exponent, rm);
-
-  APFloat num_steps_apfloat(static_cast<double>(num_subnormal_steps));
-  APFloat half_apfloat(0.5);
-
-  APFloat upper_bound_apfloat = num_steps_apfloat;
-  upper_bound_apfloat.subtract(half_apfloat, rm);
-  upper_bound_apfloat.multiply(quantum, rm);
-
-  Value* scale_factor = fp_const(scale_apfloat);
-  Value* upper_bound_constant = fp_const(upper_bound_apfloat);
-  Value* input_float = b->CreateBitCast(fx_abs_bits, fx_float_type);
-  input_float = b->CreateFPExt(input_float, scale_factor_type);
-
-  // Check if the input is below the subnormal range boundary.
-  // Anything >= 7.5q (for an M3 format) is a normal number and should
-  // use the default 'f8_bits' value passed into this function.
-  Value* is_subnormal_candidate =
-      b->CreateFCmpOLT(input_float, upper_bound_constant);
-
-  // --- Subnormal Path ---
-  // Apply the rounding formula: i = round_to_even(input_float * scale_factor)
-  Value* scaled = b->CreateFMul(input_float, scale_factor);
-
-  // Use llvm.nearbyint, which rounds to the nearest integer using
-  // ties-to-even.
-  llvm::Module* module = b->GetInsertBlock()->getModule();
-  llvm::Function* nearbyint = llvm::Intrinsic::getOrInsertDeclaration(
-      module, llvm::Intrinsic::nearbyint, {scaled->getType()});
-  Value* rounded = b->CreateCall(nearbyint, scaled);
-
-  // Convert the rounded float result to its integer bucket index.
-  Value* int_bucket = b->CreateFPToUI(rounded, ix_type);
-
-  // Truncate the index (which is i32 or i64) down to our final i8 value.
-  Value* subnormal_result = b->CreateTrunc(int_bucket, i8_type);
-
-  // --- Final Select ---
-  // If it was a subnormal candidate, use our calculated result.
-  // Otherwise, use the original 'f8_bits' value (the default normal/inf/nan).
-  Value* final_result =
-      b->CreateSelect(is_subnormal_candidate, subnormal_result, f8_bits);
-
-  return final_result;
 }
 
 }  // namespace llvm_ir

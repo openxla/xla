@@ -19,21 +19,21 @@ limitations under the License.
 #include <cstdint>
 
 #include "absl/status/statusor.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/device_assignment.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu_topology.h"
 
 namespace xla::gpu {
 
 // Maximum input byte size per operand for the custom reduce-scatter kernel.
 inline constexpr int64_t kMaxReduceScatterSizeBytes =
-    16 * 1024 * 1024;  // 16 MB
+    32 * 1024 * 1024;  // 32 MB
 
 // Maximum number of blocks per grid for the Triton reduce-scatter kernel.
-inline constexpr int64_t kReduceScatterMaxBlocksPerGrid = 64;
+inline constexpr int64_t kReduceScatterMaxBlocksPerGrid = 128;
 
 // Maximum number of operands supported by the variadic Triton reduce-scatter
 // kernel.
@@ -67,14 +67,14 @@ absl::StatusOr<ReduceScatterInfo> BuildReduceScatterInfo(
 // layout is:
 //   [0, N)       input buffers  (kInputBuffer, index k)
 //   [N, 2N)      output buffers (kOutputBuffer, index k)
-//   [2N]         runtime rank   (kRuntimeRank)
-//   [2N + 1]     signal flags   (kScratchBuffer, index 0)
-//   [2N + 2 + k] remote input buffer pointer table of operand k
-//                (kScratchBuffer, index 1 + k)
-// `scratch_memory_type` is used for all scratch buffers.
+//   [2N + k]    remote input buffer pointer table of operand k
+//               (kScratchBuffer, index 1 + k)
+//   [3N]        signal flags   (kScratchBuffer, index 0)
+//   [3N + 1]    runtime rank   (kRuntimeRank)
+// `symmetric_memory_type` is used for all symmetric scratch buffers.
 absl::StatusOr<CollectiveKernelSpec> CreateReduceScatterKernelSpec(
     const HloInstruction* instr, const LaunchDimensions& launch_dimensions,
-    SymmetricMemoryType scratch_memory_type);
+    SymmetricMemoryType symmetric_memory_type);
 
 }  // namespace xla::gpu
 

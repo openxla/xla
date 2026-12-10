@@ -296,12 +296,8 @@ TEST_P(ClientTest, CopyArraysDefaultLayoutSuccess) {
       client_->CopyArrays(absl::MakeSpan(arrays), std::move(device_list),
                           MemoryKind("mock"), ArrayCopySemantics::kAlwaysCopy));
   ASSERT_THAT(copied_arrays, SizeIs(2));
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<const xla::PjRtLayout> layout_1,
-                          copied_arrays[0].get()->pjrt_layout());
-  EXPECT_EQ(layout_1, nullptr);
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<const xla::PjRtLayout> layout_2,
-                          copied_arrays[1].get()->pjrt_layout());
-  EXPECT_EQ(layout_2, nullptr);
+  EXPECT_EQ(copied_arrays[0].get()->pjrt_layout(), nullptr);
+  EXPECT_EQ(copied_arrays[1].get()->pjrt_layout(), nullptr);
 }
 
 TEST_P(ClientTest, CopyArraysMemoryKindCombinations) {
@@ -377,11 +373,11 @@ TEST_P(ClientTest, CopyArraysCustomLayoutSuccess) {
       client_->CopyArrays(absl::MakeSpan(arrays), std::move(device_list),
                           MemoryKind("mock"), ArrayCopySemantics::kAlwaysCopy));
   ASSERT_THAT(copied_arrays, SizeIs(2));
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<const xla::PjRtLayout> layout_1,
-                          copied_arrays[0].get()->pjrt_layout());
+  std::shared_ptr<const xla::PjRtLayout> layout_1 =
+      copied_arrays[0].get()->pjrt_layout();
   EXPECT_EQ(layout_1->ToString(), layout_1_->ToString());
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<const xla::PjRtLayout> layout_2,
-                          copied_arrays[1].get()->pjrt_layout());
+  std::shared_ptr<const xla::PjRtLayout> layout_2 =
+      copied_arrays[1].get()->pjrt_layout();
   EXPECT_EQ(layout_2->ToString(), layout_2_->ToString());
 }
 
@@ -410,9 +406,7 @@ TEST_P(ClientTest, CopyArraysCustomLayoutResetForCpuDestination) {
       client_->CopyArrays(absl::MakeSpan(arrays), std::move(device_list),
                           MemoryKind("mock"), ArrayCopySemantics::kAlwaysCopy));
   ASSERT_THAT(copied_arrays, SizeIs(1));
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<const xla::PjRtLayout> layout,
-                          copied_arrays[0].get()->pjrt_layout());
-  EXPECT_EQ(layout, nullptr);
+  EXPECT_EQ(copied_arrays[0].get()->pjrt_layout(), nullptr);
 }
 
 TEST_P(ClientTest, CopyArraysCustomLayoutResetForCpuSource) {
@@ -441,9 +435,7 @@ TEST_P(ClientTest, CopyArraysCustomLayoutResetForCpuSource) {
       client_->CopyArrays(absl::MakeSpan(arrays), std::move(device_list),
                           MemoryKind("mock"), ArrayCopySemantics::kAlwaysCopy));
   ASSERT_THAT(copied_arrays, SizeIs(1));
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<const xla::PjRtLayout> layout,
-                          copied_arrays[0].get()->pjrt_layout());
-  EXPECT_EQ(layout, nullptr);
+  EXPECT_EQ(copied_arrays[0].get()->pjrt_layout(), nullptr);
 }
 
 TEST_P(ClientTest, CopyArraysFailsWithNonProxyArray) {
@@ -551,8 +543,8 @@ TEST_P(ClientTest, ReshardArraysSuccess) {
       client_->ReshardArrays(absl::MakeSpan(arrays), absl::MakeSpan(specs),
                              ArrayCopySemantics::kAlwaysCopy));
   ASSERT_THAT(reshared_arrays, SizeIs(1));
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<const xla::PjRtLayout> layout,
-                          reshared_arrays[0]->pjrt_layout());
+  std::shared_ptr<const xla::PjRtLayout> layout =
+      reshared_arrays[0]->pjrt_layout();
   EXPECT_EQ(layout->ToString(), layout_2_->ToString());
 }
 
@@ -631,6 +623,30 @@ TEST_P(ClientTest, HashValues) {
                                         xla::ifrt::Client::HashMode::kLogical)
                            .Await());
   EXPECT_THAT(hashes, ElementsAre(kHash0, kHash1));
+}
+
+TEST_P(ClientTest, BytesDTypeVersionGateOnClientRpcs) {
+  if (GetParam() >= protocol_version::kBytesDType) {
+    return;
+  }
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(IfrtRequest::kDestructArrayRequest)))
+      .WillRepeatedly(MockClientSessionReturnResponse(IfrtResponse()));
+  EXPECT_THAT(client_->GetDefaultPjRtLayout(DType(DType::kBytes), {1}, device_,
+                                            MemoryKind()),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+
+  ShardingRef sharding = SingleDeviceSharding::Create(device_, MemoryKind());
+  auto src_array = tsl::MakeRef<Array>(client_.get(), rpc_helper_,
+                                       DType(DType::kF32), Shape({1}), sharding,
+                                       ArrayHandle{1234}, /*layout=*/nullptr);
+  std::vector<ArrayRef> arrays = {src_array};
+  std::vector<ArraySpec> specs = {
+      ArraySpec{DType(DType::kBytes), Shape({1}), sharding}};
+  EXPECT_THAT(
+      client_->ReshardArrays(absl::MakeSpan(arrays), absl::MakeSpan(specs),
+                             ArrayCopySemantics::kAlwaysCopy),
+      absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
 }
 
 INSTANTIATE_TEST_SUITE_P(

@@ -28,7 +28,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/traced_command.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/gpu/gpu_conv_runner.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/stream_executor/stream.h"
@@ -56,6 +56,10 @@ class ConvolutionThunk : public TracedCommand {
   ConvolutionThunk& operator=(const ConvolutionThunk&) = delete;
 
   absl::Status ExecuteOnStream(const ExecuteParams& params) override;
+
+  // The first execution on a device sets up the DNN library (handle, runner,
+  // execution plan), which fails inside a command buffer capture.
+  bool requires_warmup() const override { return true; }
 
   BufferUses buffer_uses() const override;
 

@@ -242,7 +242,7 @@ HloInstruction* GetFirstInstructionWithOpcode(
 bool ContainsInstrWithOpcode(const HloComputation* comp,
                              const absl::flat_hash_set<HloOpcode>& opcodes) {
   for (const auto* instr : comp->instructions()) {
-    if (opcodes.count(instr->opcode())) {
+    if (opcodes.contains(instr->opcode())) {
       return true;
     }
     for (const HloComputation* subcomp : instr->called_computations()) {
@@ -403,6 +403,18 @@ bool IsStandardAssociativeScan(const HloInstruction* instruction) {
   }
 
   return true;
+}
+
+bool IsScaledConvolution(const HloInstruction& instruction) {
+  return instruction.opcode() == HloOpcode::kConvolution &&
+         (instruction.block_scaling_config().has_lhs() ||
+          instruction.block_scaling_config().has_rhs());
+}
+
+bool IsSparseConvolution(const HloInstruction& instruction) {
+  return instruction.opcode() == HloOpcode::kConvolution &&
+         (instruction.sparsity_config().has_lhs() ||
+          instruction.sparsity_config().has_rhs());
 }
 
 }  // namespace hlo_query

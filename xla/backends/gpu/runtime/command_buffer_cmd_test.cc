@@ -28,6 +28,8 @@ limitations under the License.
 #include "absl/strings/ascii.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_executor.h"
 #include "xla/backends/gpu/runtime/command_state.h"
@@ -35,16 +37,13 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/device_to_device_copy_thunk.h"
 #include "xla/backends/gpu/runtime/kernel_thunk.h"
 #include "xla/backends/gpu/runtime/memset_thunk.h"
-#include "xla/backends/gpu/runtime/shaped_slice.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/runtime/thunk_test_utils.h"
 #include "xla/backends/gpu/runtime/traced_command.h"
 #include "xla/backends/gpu/runtime/traced_command_buffer.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
-#include "xla/service/gpu/launch_dimensions.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/platform_util.h"
-#include "xla/service/service_executable_run_options.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -282,15 +281,17 @@ TEST(CommandBufferCmdTest, LaunchCmd) {
   Thunk::ExecutableSource source = {/*text=*/{},
                                     /*binary=*/fatbin};
 
-  ASSERT_OK(executor.Initialize({stream_executor, source}));
-
-  ServiceExecutableRunOptions run_options;
   se::StreamExecutorAddressAllocator allocator(stream_executor);
   BufferAllocations allocations({a, b}, 0, &allocator);
 
-  Thunk::ExecuteParams params =
-      Thunk::ExecuteParams::Create(run_options, allocations, stream.get(),
-                                   stream.get(), nullptr, nullptr, nullptr);
+  TestThunkParams thunk_params(stream_executor, /*buffer_allocations=*/nullptr);
+  thunk_params.WithExecutableSource(source);
+  ASSERT_OK(executor.Initialize(thunk_params.InitializeParams()));
+
+  thunk_params.WithBufferAllocations(&allocations)
+      .WithStream(stream.get())
+      .WithCommandBufferTraceStream(stream.get());
+  Thunk::ExecuteParams params = thunk_params.ExecuteParams();
 
   CommandStateManager state;
   Command::RecordParams record_params = {state};
@@ -358,15 +359,17 @@ TEST(CommandBufferCmdTest, LaunchCmdWithPriority) {
   Thunk::ExecutableSource source = {/*text=*/{},
                                     /*binary=*/fatbin};
 
-  ASSERT_OK(executor.Initialize({stream_executor, source}));
-
-  ServiceExecutableRunOptions run_options;
   se::StreamExecutorAddressAllocator allocator(stream_executor);
   BufferAllocations allocations({a, b}, 0, &allocator);
 
-  Thunk::ExecuteParams params =
-      Thunk::ExecuteParams::Create(run_options, allocations, stream.get(),
-                                   stream.get(), nullptr, nullptr, nullptr);
+  TestThunkParams thunk_params(stream_executor, /*buffer_allocations=*/nullptr);
+  thunk_params.WithExecutableSource(source);
+  ASSERT_OK(executor.Initialize(thunk_params.InitializeParams()));
+
+  thunk_params.WithBufferAllocations(&allocations)
+      .WithStream(stream.get())
+      .WithCommandBufferTraceStream(stream.get());
+  Thunk::ExecuteParams params = thunk_params.ExecuteParams();
 
   CommandStateManager state;
   Command::RecordParams record_params = {state};
@@ -478,6 +481,45 @@ TEST(TracedCommandBuffer, GetOrUpdateCommandBuffer) {
   run_traced_test(3);
 }
 
+TEST(TracedCommandBuffer, GenericCacheIgnoresTraceStreamIdentity) {
+  se::StreamExecutor* executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream0, executor->CreateStream());
+  ASSERT_OK_AND_ASSIGN(auto stream1, executor->CreateStream());
+
+  auto traced_cmd = FakeCmd();
+  BufferAllocation allocation(/*index=*/0, /*size=*/64, /*color=*/0);
+  Shape shape = ShapeUtil::MakeShape(U8, {64});
+  Command::BufferUses buffers = {
+      BufferUse::Write(BufferAllocation::Slice(&allocation, 0, 64), shape)};
+  TracedCommandBuffer cache(&traced_cmd, buffers, /*capacity=*/2);
+
+  se::DeviceAddressBase address(reinterpret_cast<void*>(0x01234567));
+  se::StreamExecutorAddressAllocator allocator(executor);
+  BufferAllocations allocations({address}, 0, &allocator);
+  se::DeviceAddress<int32_t> output = executor->AllocateArray<int32_t>(1, 0);
+
+  int64_t traces = 0;
+  auto trace = [&](se::Stream* stream) -> absl::Status {
+    ++traces;
+    return stream->Memset32(&output, 42, sizeof(int32_t));
+  };
+
+  ASSERT_OK_AND_ASSIGN(se::CommandBuffer * graph0,
+                       cache.GetOrTraceCommandBuffer(&allocations, executor,
+                                                     stream0.get(), trace));
+  ASSERT_OK_AND_ASSIGN(se::CommandBuffer * graph1,
+                       cache.GetOrTraceCommandBuffer(&allocations, executor,
+                                                     stream1.get(), trace));
+  EXPECT_EQ(graph0, graph1);
+  EXPECT_EQ(traces, 1);
+
+  ASSERT_OK_AND_ASSIGN(se::CommandBuffer * graph0_again,
+                       cache.GetOrTraceCommandBuffer(&allocations, executor,
+                                                     stream0.get(), trace));
+  EXPECT_EQ(graph0, graph0_again);
+  EXPECT_EQ(traces, 1);
+}
+
 TEST(CommandBufferCmdTest, RecordExecutorsWithDependencies) {
   se::StreamExecutor* stream_executor = GpuExecutor();
 
@@ -548,18 +590,22 @@ TEST(CommandBufferCmdTest, RecordExecutorsWithDependencies) {
   Thunk::ExecutableSource source_empty = {/*text=*/{}, /*binary=*/{}};
   Thunk::ExecutableSource source_fatbin = {/*text=*/{}, /*binary=*/fatbin};
 
-  ASSERT_OK(exec_a.Initialize({stream_executor, source_empty}));
-  ASSERT_OK(exec_b.Initialize({stream_executor, source_fatbin}));
-  ASSERT_OK(exec_c.Initialize({stream_executor, source_empty}));
+  TestThunkParams thunk_params(stream_executor, /*buffer_allocations=*/nullptr);
+  ASSERT_OK(exec_a.Initialize(
+      thunk_params.WithExecutableSource(source_empty).InitializeParams()));
+  ASSERT_OK(exec_b.Initialize(
+      thunk_params.WithExecutableSource(source_fatbin).InitializeParams()));
+  ASSERT_OK(exec_c.Initialize(
+      thunk_params.WithExecutableSource(source_empty).InitializeParams()));
 
   // Execute params and allocations mapping indices 0=a,1=b,2=c
-  ServiceExecutableRunOptions run_options;
   se::StreamExecutorAddressAllocator allocator(stream_executor);
   BufferAllocations allocations({a, b, c}, 0, &allocator);
 
-  Thunk::ExecuteParams exec_params =
-      Thunk::ExecuteParams::Create(run_options, allocations, stream.get(),
-                                   stream.get(), nullptr, nullptr, nullptr);
+  thunk_params.WithBufferAllocations(&allocations)
+      .WithStream(stream.get())
+      .WithCommandBufferTraceStream(stream.get());
+  Thunk::ExecuteParams exec_params = thunk_params.ExecuteParams();
 
   CommandStateManager state;
   Command::RecordParams record_params = {state};
@@ -650,17 +696,15 @@ TEST(CommandBufferCmdTest,
   ASSERT_OK_AND_ASSIGN(CommandExecutor executor,
                        CommandExecutor::Create(std::move(commands), serialize));
 
-  ServiceExecutableRunOptions run_options;
   se::StreamExecutorAddressAllocator allocator(stream_executor);
   BufferAllocations allocations0({buf0}, 0, &allocator);
   BufferAllocations allocations1({buf1}, 0, &allocator);
 
-  Thunk::ExecuteParams params0 = Thunk::ExecuteParams::Create(
-      run_options, allocations0, stream.get(), trace_stream.get(), nullptr,
-      nullptr, nullptr);
-  Thunk::ExecuteParams params1 = Thunk::ExecuteParams::Create(
-      run_options, allocations1, stream.get(), trace_stream.get(), nullptr,
-      nullptr, nullptr);
+  TestThunkParams test_params(stream_executor, &allocations0, stream.get());
+  test_params.WithCommandBufferTraceStream(trace_stream.get());
+  Thunk::ExecuteParams params0 = test_params.ExecuteParams();
+  Thunk::ExecuteParams params1 =
+      test_params.WithBufferAllocations(&allocations1).ExecuteParams();
 
   CommandStateManager state;
   ASSERT_OK_AND_ASSIGN(

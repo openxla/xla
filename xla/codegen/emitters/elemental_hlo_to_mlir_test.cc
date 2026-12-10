@@ -38,20 +38,22 @@ limitations under the License.
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/Block.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/Value.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
 #include "tsl/platform/errors.h"
 #include "tsl/platform/statusor.h"
-#include "xla/backends/gpu/codegen/emitters/ir/xla_gpu_ops.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/emitters/ir/xla_dialect.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/hlo/analysis/indexing_map.h"
+#include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -77,7 +79,7 @@ class ElementalHloToMlirTest : public HloHardwareIndependentTestBase {
         mlir::tensor::TensorDialect, mlir::func::FuncDialect,
         mlir::arith::ArithDialect, mlir::math::MathDialect,
         mlir::scf::SCFDialect, mlir::mhlo::MhloDialect, mlir::LLVM::LLVMDialect,
-        mlir::DLTIDialect, xla::XlaDialect, xla::gpu::XlaGpuDialect>();
+        mlir::DLTIDialect, xla::XlaDialect>();
     RegisterSymbolicExprStorage(&mlir_context_);
   }
 
@@ -712,6 +714,50 @@ TEST_F(ElementalHloToMlirTest, DotWithBF16Type) {
     // CHECK:        %[[FOR0_BF16:.*]] = arith.truncf %[[FOR0]] : f32 to bf16
     // CHECK:        return %[[FOR0_BF16]] : bf16
     // CHECK:      }
+  )"));
+}
+
+TEST_F(ElementalHloToMlirTest, DotWithF16TypeAndF32AccumulatorAlgorithm) {
+  EXPECT_OK(Run(R"(
+    ENTRY main {
+      p0 = f16[3, 4] parameter(0)
+      p1 = f16[4, 5] parameter(1)
+      ROOT dot = f16[3, 5] dot(p0, p1), lhs_contracting_dims={1},
+        rhs_contracting_dims={0}, algorithm=dot_f16_f16_f32
+    })",
+                R"(
+    // CHECK:      @main_dot(
+    // CHECK-SAME: %[[A:.*]]: tensor<3x4xf16>, %[[B:.*]]: tensor<4x5xf16>,
+    // CHECK-SAME: %[[I:.*]]: index {xla.range = [0 : index, 2 : index]},
+    // CHECK-SAME: %[[J:.*]]: index {xla.range = [0 : index, 4 : index]})
+    // CHECK-SAME: -> f16
+    // CHECK-DAG:    %[[ACCUM_INIT:.*]] = arith.constant 0.000000e+00 : f32
+    // CHECK:        %[[FOR0:.*]] = scf.for %[[K:.*]] = {{.*}} iter_args(%[[ACCUM:.*]] = %[[ACCUM_INIT]]) -> (f32) {
+    // CHECK:          %[[MULF0:.*]] = arith.mulf %{{.*}}, %{{.*}} : f16
+    // CHECK:          %[[MULF_EXT:.*]] = arith.extf %[[MULF0]] : f16 to f32
+    // CHECK:          %[[ADDF0:.*]] = arith.addf %[[ACCUM]], %[[MULF_EXT]] : f32
+    // CHECK:        %[[FOR0_F16:.*]] = arith.truncf %[[FOR0]] : f32 to f16
+    // CHECK:        return %[[FOR0_F16]] : f16
+  )"));
+}
+
+TEST_F(ElementalHloToMlirTest, DotWithF64Algorithm) {
+  EXPECT_OK(Run(R"(
+    ENTRY main {
+      p0 = f64[3, 4] parameter(0)
+      p1 = f64[4, 5] parameter(1)
+      ROOT dot = f64[3, 5] dot(p0, p1), lhs_contracting_dims={1},
+        rhs_contracting_dims={0}, algorithm=dot_f64_f64_f64
+    })",
+                R"(
+    // CHECK:      @main_dot(
+    // CHECK-SAME: %[[A:.*]]: tensor<3x4xf64>, %[[B:.*]]: tensor<4x5xf64>,
+    // CHECK-SAME: -> f64
+    // CHECK-DAG:    %[[ACCUM_INIT:.*]] = arith.constant 0.000000e+00 : f64
+    // CHECK:        %[[FOR0:.*]] = scf.for %[[K:.*]] = {{.*}} iter_args(%[[ACCUM:.*]] = %[[ACCUM_INIT]]) -> (f64) {
+    // CHECK:          %[[MULF0:.*]] = arith.mulf %{{.*}}, %{{.*}} : f64
+    // CHECK:          %[[ADDF0:.*]] = arith.addf %[[ACCUM]], %[[MULF0]] : f64
+    // CHECK:        return %[[FOR0]] : f64
   )"));
 }
 
@@ -1361,6 +1407,44 @@ TEST_F(ElementalHloToMlirTest, ConvertToUnsigned) {
                 R"(
     // CHECK:      @main_convert(
     // CHECK:        arith.fptoui %{{.*}} : f32 to i32
+  )"));
+}
+
+TEST_F(ElementalHloToMlirTest, ConvertF8E5M3FNUToSigned) {
+  EXPECT_OK(Run(R"(
+    ENTRY main {
+      p0 = f8e5m3fnu[4] parameter(0)
+      ROOT convert = s32[4] convert(p0)
+    })",
+                R"(
+    // CHECK:      @main_convert(
+    // CHECK:        arith.fptosi %{{.*}} : f8E5M3FNU to i32
+    // CHECK-NOT:    arith.cmpf ole
+    // CHECK:        arith.cmpf uno
+  )"));
+  EXPECT_OK(Run(R"(
+    ENTRY main {
+      p0 = f8e5m3fnu[4] parameter(0)
+      ROOT convert = s8[4] convert(p0)
+    })",
+                R"(
+    // CHECK:      @main_convert(
+    // CHECK:        arith.fptosi %{{.*}} : f8E5M3FNU to i8
+    // CHECK-NOT:    arith.cmpf ole
+    // CHECK:        arith.cmpf oge
+  )"));
+}
+
+TEST_F(ElementalHloToMlirTest, ConvertF8E5M3FNUToF8E8M0FNU) {
+  EXPECT_OK(Run(R"(
+    ENTRY main {
+      p0 = f8e5m3fnu[4] parameter(0)
+      ROOT convert = f8e8m0fnu[4] convert(p0)
+    })",
+                R"(
+    // CHECK:      @main_convert(
+    // CHECK:        %[[F32:.*]] = arith.extf %{{.*}} : f8E5M3FNU to f32
+    // CHECK:        arith.truncf %[[F32]] : f32 to f8E8M0FNU
   )"));
 }
 
@@ -2043,6 +2127,137 @@ ENTRY main {
         [&]() { status = Run(hlo, "// CHECK: @main_v500"); }));
   }
   EXPECT_OK(status);
+}
+
+TEST_F(ElementalHloToMlirTest, ApplyIndexingPreservesTighterResultRanges) {
+  mlir::ImplicitLocOpBuilder b(mlir::UnknownLoc::get(&mlir_context_),
+                               &mlir_context_);
+  auto module = llvm_ir::CreateMlirModuleOp(b.getLoc());
+  b.setInsertionPointToStart(module->getBody());
+  auto index_type = b.getIndexType();
+  auto func = mlir::func::FuncOp::create(
+      b, "test_fn", b.getFunctionType({index_type, index_type}, {}));
+  func.setArgAttr(0, "xla.range", b.getIndexArrayAttr({0, 15}));
+  func.setArgAttr(1, "xla.range", b.getIndexArrayAttr({0, 7}));
+  mlir::Block* entry = func.addEntryBlock();
+  b.setInsertionPointToStart(entry);
+  mlir::Value wide_pid = entry->getArgument(0);
+  mlir::Value narrow_pid = entry->getArgument(1);
+
+  IndexingMap narrowed_map(
+      SymbolicMap::Get(&mlir_context_, /*num_dimensions=*/1, /*num_symbols=*/0,
+                       {CreateDimExpr(0, &mlir_context_)}),
+      {IndexingMap::Variable{{0, 7}, "d0"}}, /*range_vars=*/{}, /*rt_vars=*/{});
+
+  // Default (`preserve_result_ranges = false`) folds back to `wide_pid`.
+  auto folded_results =
+      ApplyIndexing(narrowed_map, {wide_pid}, /*symbols=*/{}, b);
+  ASSERT_EQ(folded_results.size(), 1);
+  EXPECT_EQ(folded_results[0], wide_pid);
+  EXPECT_EQ(GetRange(folded_results[0]), (Interval{0, 15}));
+
+  // `preserve_result_ranges = true` keeps an unfolded `ApplyIndexingOp` with
+  // `xla.range` when the map's range is strictly narrower than the operand's.
+  auto preserved_results =
+      ApplyIndexing(narrowed_map, {wide_pid}, /*symbols=*/{}, b,
+                    /*preserve_result_ranges=*/true);
+  ASSERT_EQ(preserved_results.size(), 1);
+  EXPECT_NE(preserved_results[0], wide_pid);
+  EXPECT_NE(preserved_results[0].getDefiningOp<ApplyIndexingOp>(), nullptr);
+  EXPECT_EQ(GetRange(preserved_results[0]), (Interval{0, 7}));
+
+  // When the operand's range is already contained in the map's range, it still
+  // folds directly to `narrow_pid`.
+  auto redundant_results =
+      ApplyIndexing(narrowed_map, {narrow_pid}, /*symbols=*/{}, b,
+                    /*preserve_result_ranges=*/true);
+  ASSERT_EQ(redundant_results.size(), 1);
+  EXPECT_EQ(redundant_results[0], narrow_pid);
+}
+
+TEST_F(ElementalHloToMlirTest, CompareFloatOrders) {
+  EXPECT_THAT(Run(R"hlo(
+    ENTRY main {
+      p0 = f32[4] parameter(0)
+      p1 = f32[4] parameter(1)
+      ROOT cmp = pred[4] compare(p0, p1), direction=LT, order=PARTIAL
+    })hlo",
+                  R"(
+    // CHECK:      @main_cmp(
+    // CHECK:        %[[CMP:.*]] = arith.cmpf olt, %{{.*}}, %{{.*}} : f32
+    // CHECK:        %[[EXT:.*]] = arith.extui %[[CMP]] : i1 to i8
+    // CHECK:        return %[[EXT]] : i8
+  )"),
+              absl_testing::IsOk());
+
+  EXPECT_THAT(Run(R"hlo(
+    ENTRY main {
+      p0 = bf16[4] parameter(0)
+      p1 = bf16[4] parameter(1)
+      ROOT cmp = pred[4] compare(p0, p1), direction=LT, order=WEAK
+    })hlo",
+                  R"(
+    // CHECK:      @main_cmp(
+    // CHECK-DAG:    %[[ULT:.*]] = arith.cmpf ult, %[[LHS:.*]], %[[RHS:.*]] : bf16
+    // CHECK-DAG:    %[[ORD:.*]] = arith.cmpf ord, %[[LHS]], %[[LHS]] : bf16
+    // CHECK:        %[[AND:.*]] = arith.andi %[[ULT]], %[[ORD]] : i1
+    // CHECK:        %[[EXT:.*]] = arith.extui %[[AND]] : i1 to i8
+    // CHECK:        return %[[EXT]] : i8
+  )"),
+              absl_testing::IsOk());
+
+  EXPECT_THAT(Run(R"hlo(
+    ENTRY main {
+      p0 = bf16[4] parameter(0)
+      p1 = bf16[4] parameter(1)
+      ROOT cmp = pred[4] compare(p0, p1), direction=LT, order=TOTAL
+    })hlo",
+                  R"(
+    // CHECK:      @main_cmp(
+    // CHECK-DAG:    %[[ZERO:.*]] = arith.constant 0 : i16
+    // CHECK-DAG:    %[[MAX:.*]] = arith.constant 32767 : i16
+    // CHECK:        %[[LHS_BC:.*]] = arith.bitcast %{{.*}} : bf16 to i16
+    // CHECK:        %[[LHS_NEG:.*]] = arith.cmpi slt, %[[LHS_BC]], %[[ZERO]] : i16
+    // CHECK:        %[[LHS_SUB:.*]] = arith.subi %[[MAX]], %[[LHS_BC]] : i16
+    // CHECK:        %[[LHS_INT:.*]] = arith.select %[[LHS_NEG]], %[[LHS_SUB]], %[[LHS_BC]] : i16
+    // CHECK:        %[[RHS_BC:.*]] = arith.bitcast %{{.*}} : bf16 to i16
+    // CHECK:        %[[RHS_NEG:.*]] = arith.cmpi slt, %[[RHS_BC]], %[[ZERO]] : i16
+    // CHECK:        %[[RHS_SUB:.*]] = arith.subi %[[MAX]], %[[RHS_BC]] : i16
+    // CHECK:        %[[RHS_INT:.*]] = arith.select %[[RHS_NEG]], %[[RHS_SUB]], %[[RHS_BC]] : i16
+    // CHECK:        %[[CMP:.*]] = arith.cmpi slt, %[[LHS_INT]], %[[RHS_INT]] : i16
+    // CHECK:        %[[EXT:.*]] = arith.extui %[[CMP]] : i1 to i8
+    // CHECK:        return %[[EXT]] : i8
+  )"),
+              absl_testing::IsOk());
+}
+
+TEST_F(ElementalHloToMlirTest, CompareFloatFnuzOrders) {
+  EXPECT_THAT(Run(R"hlo(
+    ENTRY main {
+      p0 = f8e4m3fnuz[4] parameter(0)
+      p1 = f8e4m3fnuz[4] parameter(1)
+      ROOT cmp = pred[4] compare(p0, p1), direction=LT, order=TOTAL
+    })hlo",
+                  ""),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+
+  EXPECT_THAT(Run(R"hlo(
+    ENTRY main {
+      p0 = f8e4m3fnuz[4] parameter(0)
+      p1 = f8e4m3fnuz[4] parameter(1)
+      ROOT cmp = pred[4] compare(p0, p1), direction=LT, order=WEAK
+    })hlo",
+                  "// CHECK: arith.cmpf ult"),
+              absl_testing::IsOk());
+
+  EXPECT_THAT(Run(R"hlo(
+    ENTRY main {
+      p0 = c64[4] parameter(0)
+      p1 = c64[4] parameter(1)
+      ROOT cmp = pred[4] compare(p0, p1), direction=EQ, order=TOTAL
+    })hlo",
+                  ""),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
 }
 
 }  // namespace

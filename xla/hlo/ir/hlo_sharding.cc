@@ -25,7 +25,6 @@ limitations under the License.
 #include <optional>
 #include <ostream>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -196,6 +195,134 @@ std::vector<AxisRef> GetOrderedAxisRefs(const NamedSharding& sharding) {
   return axis_refs;
 }
 
+absl::StatusOr<int64_t> ValidatePositiveTileDimensions(
+    absl::Span<const int64_t> dims) {
+  int64_t product = 1;
+  for (int64_t dim : dims) {
+    if (dim <= 0) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Tile assignment dimensions must be positive, got %d", dim));
+    }
+    auto [next, overflow] = OverflowSafeMultiply(product, dim);
+    if (overflow) {
+      return absl::InvalidArgumentError(
+          "Product of tile assignment dimensions overflows int64_t");
+    }
+    product = next;
+  }
+  return product;
+}
+
+absl::Status ValidateExplicitDeviceIds(absl::Span<const int64_t> devices) {
+  const int64_t count = static_cast<int64_t>(devices.size());
+  std::vector<bool> seen_dense(count, false);
+  absl::flat_hash_set<int64_t> seen_sparse;
+  for (int64_t device : devices) {
+    if (device < 0) {
+      return absl::InvalidArgumentError(
+          absl::StrFormat("device %d is negative in tile assignment", device));
+    }
+    if (device < count) {
+      if (seen_dense[device]) {
+        return absl::InvalidArgumentError(absl::StrFormat(
+            "device %d is not unique in tile assignment", device));
+      }
+      seen_dense[device] = true;
+    } else if (!seen_sparse.insert(device).second) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "device %d is not unique in tile assignment", device));
+    }
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ValidateTiledAssignment(const TileAssignment& tile_assignment) {
+  ABSL_ASSIGN_OR_RETURN(
+      const int64_t product,
+      ValidatePositiveTileDimensions(tile_assignment.dimensions()));
+  if (tile_assignment.num_elements() != product) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Tile assignment element count (%d) does not match dimensions product "
+        "(%d)",
+        tile_assignment.num_elements(), product));
+  }
+  if (tile_assignment.iota().has_value()) {
+    return absl::OkStatus();
+  }
+  const Array<int64_t>& array = tile_assignment.array();
+  return ValidateExplicitDeviceIds(
+      absl::MakeConstSpan(array.data(), array.num_elements()));
+}
+
+absl::StatusOr<OpSharding::Type> ValidateSubgroupTypeInt(int raw_type) {
+  if (!OpSharding::Type_IsValid(raw_type)) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Invalid subgroup sharding type: %d", raw_type));
+  }
+  const OpSharding::Type type = static_cast<OpSharding::Type>(raw_type);
+  switch (type) {
+    case OpSharding::REPLICATED:
+    case OpSharding::MANUAL:
+    case OpSharding::UNREDUCED:
+    case OpSharding::MAXIMAL:
+      return type;
+    case OpSharding::TUPLE:
+    case OpSharding::OTHER:
+    case OpSharding::UNKNOWN:
+    default:
+      return absl::InvalidArgumentError(
+          absl::StrFormat("Unsupported subgroup sharding type: %s",
+                          OpSharding::Type_Name(type)));
+  }
+}
+
+absl::Status ValidateSubgroupTypes(
+    int64_t num_tile_dims, absl::Span<const OpSharding::Type> subgroup_types) {
+  if (static_cast<int64_t>(subgroup_types.size()) > num_tile_dims) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "last_tile_dims has %d entries, but the tile assignment only has %d "
+        "dimensions.",
+        subgroup_types.size(), num_tile_dims));
+  }
+  for (OpSharding::Type type : subgroup_types) {
+    ABSL_RETURN_IF_ERROR(
+        ValidateSubgroupTypeInt(static_cast<int>(type)).status());
+  }
+  return absl::OkStatus();
+}
+
+// Maximum total number of tile assignment elements that a single
+// `HloSharding::FromProto` call may materialize from iota (V2) tile assignments
+// into explicit (V1) arrays. Iota tile assignments describe arbitrarily many
+// devices in a few bytes, so materializing them is the only way a small proto
+// can trigger a large allocation. Canonical shardings produced by
+// `HloSharding::ToProto` do not need this; it only applies to iota tile
+// assignments whose replicated or subgroup dimensions do not align with the
+// iota reshape dimensions.
+constexpr int64_t kMaxFromProtoIotaMaterializationElements = int64_t{1} << 16;
+
+// Charges the materialization of `tile_assignment` into an explicit array
+// against `iota_materialization_budget`, if it is an iota tile assignment.
+// A null budget means unlimited.
+absl::Status ChargeIotaMaterialization(const TileAssignment& tile_assignment,
+                                       int64_t* iota_materialization_budget) {
+  if (iota_materialization_budget == nullptr ||
+      !tile_assignment.iota().has_value()) {
+    return absl::OkStatus();
+  }
+  const int64_t num_elements = tile_assignment.num_elements();
+  if (num_elements > *iota_materialization_budget) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Iota tile assignment %s with %d elements is too large to materialize "
+        "(remaining budget: %d elements); use explicit tile_assignment_devices "
+        "instead",
+        tile_assignment.ToString(), num_elements,
+        *iota_materialization_budget));
+  }
+  *iota_materialization_budget -= num_elements;
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 HloSharding HloSharding::SingleDevice(int64_t device_id,
@@ -203,10 +330,86 @@ HloSharding HloSharding::SingleDevice(int64_t device_id,
   return HloSharding(device_id, metadata);
 }
 
-HloSharding HloSharding::PartialTile(
+absl::StatusOr<HloSharding> HloSharding::TryTile(
+    TileAssignment tile_assignment, absl::Span<const OpMetadata> metadata) {
+  ABSL_RETURN_IF_ERROR(ValidateTiledAssignment(tile_assignment));
+  return HloSharding(std::move(tile_assignment),
+                     /*replicate_on_last_tile_dim=*/false, metadata);
+}
+
+HloSharding HloSharding::Tile(TileAssignment tile_assignment,
+                              absl::Span<const OpMetadata> metadata) {
+  absl::StatusOr<HloSharding> sharding =
+      TryTile(std::move(tile_assignment), metadata);
+  CHECK_OK(sharding);
+  return *std::move(sharding);
+}
+
+absl::StatusOr<HloSharding> HloSharding::TryIotaTile(
+    absl::Span<const int64_t> tile_assignment_dims,
+    absl::Span<const OpMetadata> metadata) {
+  ABSL_RETURN_IF_ERROR(
+      ValidatePositiveTileDimensions(tile_assignment_dims).status());
+  ABSL_ASSIGN_OR_RETURN(IotaTileAssignment iota,
+                        IotaTileAssignment::TryCreate(tile_assignment_dims));
+  return HloSharding(TileAssignment(std::move(iota)),
+                     /*replicate_on_last_tile_dim=*/false, metadata);
+}
+
+HloSharding HloSharding::IotaTile(
+    absl::Span<const int64_t> tile_assignment_dims,
+    absl::Span<const OpMetadata> metadata) {
+  absl::StatusOr<HloSharding> sharding =
+      TryIotaTile(tile_assignment_dims, metadata);
+  CHECK_OK(sharding);
+  return *std::move(sharding);
+}
+
+absl::StatusOr<HloSharding> HloSharding::TryIotaTile(
+    absl::Span<const int64_t> tile_assignment_dims,
+    absl::Span<const int64_t> reshape_dims,
+    absl::Span<const int> transpose_perm,
+    absl::Span<const OpMetadata> metadata) {
+  ABSL_RETURN_IF_ERROR(
+      ValidatePositiveTileDimensions(tile_assignment_dims).status());
+  ABSL_ASSIGN_OR_RETURN(
+      IotaTileAssignment iota,
+      IotaTileAssignment::TryCreate(tile_assignment_dims, reshape_dims,
+                                    transpose_perm));
+  return HloSharding(TileAssignment(std::move(iota)),
+                     /*replicate_on_last_tile_dim=*/false, metadata);
+}
+
+HloSharding HloSharding::IotaTile(
+    absl::Span<const int64_t> tile_assignment_dims,
+    absl::Span<const int64_t> reshape_dims,
+    absl::Span<const int> transpose_perm,
+    absl::Span<const OpMetadata> metadata) {
+  absl::StatusOr<HloSharding> sharding =
+      TryIotaTile(tile_assignment_dims, reshape_dims, transpose_perm, metadata);
+  CHECK_OK(sharding);
+  return *std::move(sharding);
+}
+
+absl::StatusOr<HloSharding> HloSharding::TryPartialTile(
     const TileAssignment& tile_assignment_last_dim_replicate,
     absl::Span<const OpMetadata> metadata) {
-  const size_t num_elements = tile_assignment_last_dim_replicate.num_elements();
+  return TryPartialTileImpl(tile_assignment_last_dim_replicate, metadata,
+                            /*iota_materialization_budget=*/nullptr);
+}
+
+absl::StatusOr<HloSharding> HloSharding::TryPartialTileImpl(
+    const TileAssignment& tile_assignment_last_dim_replicate,
+    absl::Span<const OpMetadata> metadata,
+    int64_t* iota_materialization_budget) {
+  if (tile_assignment_last_dim_replicate.num_dimensions() == 0) {
+    return absl::InvalidArgumentError(
+        "PartialTile tile assignment must have at least one dimension");
+  }
+  ABSL_RETURN_IF_ERROR(
+      ValidateTiledAssignment(tile_assignment_last_dim_replicate));
+  const int64_t num_elements =
+      tile_assignment_last_dim_replicate.num_elements();
   if (tile_assignment_last_dim_replicate.num_dimensions() == 1 ||
       tile_assignment_last_dim_replicate.dimensions().back() == num_elements) {
     return Replicate(metadata);
@@ -242,6 +445,8 @@ HloSharding HloSharding::PartialTile(
     }
   }
 
+  ABSL_RETURN_IF_ERROR(ChargeIotaMaterialization(
+      tile_assignment_last_dim_replicate, iota_materialization_budget));
   std::shared_ptr<Array<int64_t>> sorted_tile =
       tile_assignment_last_dim_replicate.shared_array_clone();
   int64_t* sorted_tile_data = sorted_tile->data();
@@ -256,10 +461,31 @@ HloSharding HloSharding::PartialTile(
                      /*replicate_on_last_tile_dim=*/true, metadata);
 }
 
-HloSharding HloSharding::Subgroup(
+HloSharding HloSharding::PartialTile(
+    const TileAssignment& tile_assignment_last_dim_replicate,
+    absl::Span<const OpMetadata> metadata) {
+  absl::StatusOr<HloSharding> sharding =
+      TryPartialTile(tile_assignment_last_dim_replicate, metadata);
+  CHECK_OK(sharding);
+  return *std::move(sharding);
+}
+
+absl::StatusOr<HloSharding> HloSharding::TrySubgroup(
     const TileAssignment& tile_assignment,
     absl::Span<const OpSharding::Type> subgroup_types,
     absl::Span<const OpMetadata> metadata) {
+  return TrySubgroupImpl(tile_assignment, subgroup_types, metadata,
+                         /*iota_materialization_budget=*/nullptr);
+}
+
+absl::StatusOr<HloSharding> HloSharding::TrySubgroupImpl(
+    const TileAssignment& tile_assignment,
+    absl::Span<const OpSharding::Type> subgroup_types,
+    absl::Span<const OpMetadata> metadata,
+    int64_t* iota_materialization_budget) {
+  ABSL_RETURN_IF_ERROR(ValidateTiledAssignment(tile_assignment));
+  ABSL_RETURN_IF_ERROR(
+      ValidateSubgroupTypes(tile_assignment.num_dimensions(), subgroup_types));
   if (subgroup_types.empty()) {
     return HloSharding(tile_assignment,
                        /*replicate_on_last_tile_dim=*/false, metadata);
@@ -313,12 +539,14 @@ HloSharding HloSharding::Subgroup(
   needs_merging |= subgroup_count > 1;
   // Make sure the replicate dims are at the end so that we can leverage
   // PartialTile() to sort the elements.
-  auto create_sharding = [](const TileAssignment& tiles,
-                            absl::Span<const OpSharding::Type> types,
-                            absl::Span<const OpMetadata> metadata) {
+  auto create_sharding = [iota_materialization_budget](
+                             const TileAssignment& tiles,
+                             absl::Span<const OpSharding::Type> types,
+                             absl::Span<const OpMetadata> metadata)
+      -> absl::StatusOr<HloSharding> {
     if (types.size() == 1 && types.back() == OpSharding::REPLICATED) {
       // Normalize to partial tile.
-      return PartialTile(tiles, metadata);
+      return TryPartialTileImpl(tiles, metadata, iota_materialization_budget);
     }
     if (types.size() == 1 && types.back() == OpSharding::MANUAL &&
         tiles.num_elements() == tiles.dimensions().back()) {
@@ -329,7 +557,9 @@ HloSharding HloSharding::Subgroup(
       // If the last type is REPLICATED, we first create a partially replicated
       // sharding without other subgroups so that the elements are sorted. Then
       // we fix the subgroup types.
-      HloSharding sharding = PartialTile(tiles, metadata);
+      ABSL_ASSIGN_OR_RETURN(
+          HloSharding sharding,
+          TryPartialTileImpl(tiles, metadata, iota_materialization_budget));
       sharding.replicate_on_last_tile_dim_ = false;
       sharding.subgroup_types_.assign(types.begin(), types.end());
       return sharding;
@@ -341,7 +571,6 @@ HloSharding HloSharding::Subgroup(
         tile_assignment.dimensions().subspan(0, data_dims);
     absl::InlinedVector<int64_t, 6> merged_shape(data_tile_shape.begin(),
                                                  data_tile_shape.end());
-    absl::InlinedVector<int64_t, 6> transposed_shape = merged_shape;
     std::vector<OpSharding::Type> merged_types;
     static constexpr std::array<OpSharding::Type, OpSharding::Type_ARRAYSIZE>
         kOrderedTypes = {OpSharding::MAXIMAL,   OpSharding::TUPLE,
@@ -361,14 +590,15 @@ HloSharding HloSharding::Subgroup(
       for (int64_t dim : dims) {
         perm.push_back(dim);
         dim_size *= tile_assignment.dim(dim);
-        transposed_shape.push_back(tile_assignment.dim(dim));
       }
       merged_shape.push_back(dim_size);
       merged_types.push_back(type);
     }
-    TileAssignment new_tile_assignment = [&] {
+    // Move the removed size-1 dims to the end so that `perm` is a full
+    // permutation of the tile assignment dimensions.
+    absl::c_copy(removed_dims, std::back_inserter(perm));
+    auto merge_tile_assignment = [&]() -> absl::StatusOr<TileAssignment> {
       if (tile_assignment.iota_.has_value()) {
-        absl::c_copy(removed_dims, std::back_inserter(perm));
         std::optional<IotaTileAssignment> transposed_iota =
             tile_assignment.iota_->Transpose(perm);
         if (transposed_iota.has_value()) {
@@ -376,21 +606,30 @@ HloSharding HloSharding::Subgroup(
                                 transposed_iota->transpose_perm());
         }
       }
-      auto new_tiles = std::make_shared<Array<int64_t>>(transposed_shape);
-      new_tiles->Each([&](absl::Span<const int64_t> indices, int64_t* value) {
-        std::vector<int64_t> src_indices(tile_assignment.num_dimensions(), 0);
-        for (int64_t i = 0; i < indices.size(); ++i) {
-          src_indices[perm[i]] = indices[i];
-        }
-        *value = tile_assignment(src_indices);
-      });
+      ABSL_RETURN_IF_ERROR(ChargeIotaMaterialization(
+          tile_assignment, iota_materialization_budget));
+      std::shared_ptr<Array<int64_t>> new_tiles =
+          tile_assignment.shared_array_clone();
+      new_tiles->TransposeDimensions(perm);
       new_tiles->Reshape(merged_shape);
       return TileAssignment(std::move(new_tiles));
-    }();
+    };
+    ABSL_ASSIGN_OR_RETURN(TileAssignment new_tile_assignment,
+                          merge_tile_assignment());
 
     return create_sharding(new_tile_assignment, merged_types, metadata);
   }
   return create_sharding(tile_assignment, subgroup_types, metadata);
+}
+
+HloSharding HloSharding::Subgroup(
+    const TileAssignment& tile_assignment,
+    absl::Span<const OpSharding::Type> subgroup_types,
+    absl::Span<const OpMetadata> metadata) {
+  absl::StatusOr<HloSharding> sharding =
+      TrySubgroup(tile_assignment, subgroup_types, metadata);
+  CHECK_OK(sharding);
+  return *std::move(sharding);
 }
 
 HloSharding::HloSharding(const HloSharding& other)
@@ -944,6 +1183,11 @@ absl::Status DeviceInRange(int64_t device, std::optional<int64_t> num_devices) {
 
 absl::Status HloSharding::ValidateNonTuple(
     const Shape& shape, std::optional<int64_t> num_devices) const {
+  if (IsTuple()) {
+    return absl::InvalidArgumentError(
+        "Nested tuple sharding is not supported (tuple element is itself a "
+        "tuple).");
+  }
   if (shape.IsTuple()) {
     return absl::InvalidArgumentError(
         "Validation shape is a tuple but sharding is not.");
@@ -997,22 +1241,23 @@ absl::Status HloSharding::ValidateNonTuple(
     return absl::OkStatus();
   }
 
-  absl::flat_hash_set<int64_t> seen_devices;
-  absl::Status status = tile_assignment_.array().EachStatus(
-      [&num_devices, &seen_devices](absl::Span<const int64_t> indices,
-                                    int64_t device) -> absl::Status {
-        ABSL_RETURN_IF_ERROR(DeviceInRange(device, num_devices));
-        if (!seen_devices.insert(device).second) {
-          return absl::InvalidArgumentError(absl::StrCat(
-              "device ", device, " is not unique in tile assignment"));
-        }
-        return absl::OkStatus();
-      });
-  ABSL_RETURN_IF_ERROR(status);
-  if (num_devices.has_value() && seen_devices.size() != *num_devices) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("tile_assignment should have %d devices but has %d",
-                        *num_devices, seen_devices.size()));
+  // Tile assignment nonnegativity and device ID uniqueness are enforced at
+  // construction; only deferred num_devices bounds remain to check here.
+  if (num_devices.has_value()) {
+    const Array<int64_t>& array = tile_assignment_.array();
+    for (int64_t device :
+         absl::MakeConstSpan(array.data(), array.num_elements())) {
+      if (device >= *num_devices) {
+        return absl::InvalidArgumentError(
+            absl::StrFormat("device %d >= num_devices (%d) in tile assignment",
+                            device, *num_devices));
+      }
+    }
+    if (array.num_elements() != *num_devices) {
+      return absl::InvalidArgumentError(
+          absl::StrFormat("tile_assignment should have %d devices but has %d",
+                          *num_devices, array.num_elements()));
+    }
   }
 
   return absl::OkStatus();
@@ -1035,8 +1280,17 @@ const TileAssignment& HloSharding::TileAgnosticDeviceAssignment() const {
 
 /*static*/ absl::StatusOr<HloSharding> HloSharding::FromProto(
     const OpSharding& proto) {
+  int64_t iota_materialization_budget =
+      kMaxFromProtoIotaMaterializationElements;
+  return FromProtoWithBudget(proto, &iota_materialization_budget);
+}
+
+/*static*/ absl::StatusOr<HloSharding> HloSharding::FromProtoWithBudget(
+    const OpSharding& proto, int64_t* iota_materialization_budget) {
   if (proto.has_named_sharding()) {
-    return HloSharding(NamedSharding::FromProto(proto.named_sharding()));
+    ABSL_ASSIGN_OR_RETURN(NamedSharding named_sharding,
+                          NamedSharding::FromProto(proto.named_sharding()));
+    return HloSharding(std::move(named_sharding));
   }
 
   const bool has_reduction_op = absl::c_any_of(
@@ -1044,7 +1298,7 @@ const TileAssignment& HloSharding::TileAgnosticDeviceAssignment() const {
       [](const OpMetadata& md) { return md.op_type() == "sdy::reduction_op"; });
 
   if (!has_reduction_op) {
-    return FromProtoInternal(proto);
+    return FromProtoInternal(proto, iota_materialization_budget);
   }
 
   std::vector<OpMetadata> metadata;
@@ -1069,32 +1323,44 @@ const TileAssignment& HloSharding::TileAgnosticDeviceAssignment() const {
     *proto_clone.add_metadata() = md;
   }
 
-  ABSL_ASSIGN_OR_RETURN(HloSharding sharding, FromProtoInternal(proto_clone));
+  ABSL_ASSIGN_OR_RETURN(
+      HloSharding sharding,
+      FromProtoInternal(proto_clone, iota_materialization_budget));
   sharding.set_reduction_op(reduction_op);
   return sharding;
 }
 
 /*static*/ absl::StatusOr<HloSharding> HloSharding::FromProtoInternal(
-    const OpSharding& proto) {
+    const OpSharding& proto, int64_t* iota_materialization_budget) {
   if (proto.has_named_sharding()) {
-    return HloSharding(NamedSharding::FromProto(proto.named_sharding()));
+    ABSL_ASSIGN_OR_RETURN(NamedSharding named_sharding,
+                          NamedSharding::FromProto(proto.named_sharding()));
+    return HloSharding(std::move(named_sharding));
   }
 
   std::vector<OpMetadata> metadata(proto.metadata().begin(),
                                    proto.metadata().end());
   std::vector<OpSharding::Type> subgroup_types;
   subgroup_types.reserve(proto.last_tile_dims_size());
-  absl::c_transform(
-      proto.last_tile_dims(), std::back_inserter(subgroup_types),
-      [](const int type) { return static_cast<OpSharding::Type>(type); });
+  for (const int type : proto.last_tile_dims()) {
+    ABSL_ASSIGN_OR_RETURN(OpSharding::Type sharding_type,
+                          ValidateSubgroupTypeInt(type));
+    subgroup_types.push_back(sharding_type);
+  }
   if (proto.type() == OpSharding::TUPLE) {
     TF_RET_CHECK(metadata.empty())
         << "Tuple sharding is expected to have no metadata.";
     std::vector<HloSharding> tuple_shardings;
     tuple_shardings.reserve(proto.tuple_shardings().size());
     for (const OpSharding& tuple_sharding_proto : proto.tuple_shardings()) {
+      if (!tuple_sharding_proto.has_named_sharding() &&
+          tuple_sharding_proto.type() == OpSharding::TUPLE) {
+        return absl::InvalidArgumentError(
+            "Nested tuple shardings are not supported.");
+      }
       ABSL_ASSIGN_OR_RETURN(HloSharding sharding,
-                            HloSharding::FromProto(tuple_sharding_proto));
+                            FromProtoWithBudget(tuple_sharding_proto,
+                                                iota_materialization_budget));
       tuple_shardings.push_back(std::move(sharding));
     }
     return std::move(
@@ -1130,72 +1396,68 @@ const TileAssignment& HloSharding::TileAgnosticDeviceAssignment() const {
     TF_RET_CHECK(!proto.tile_assignment_devices().empty());
   }
 
-  // If there is only one device, returns replicated sharding.
+  // If there is only one device, returns replicated sharding after validating
+  // the tile assignment payload.
   if (use_iota_tile_assignments &&
       absl::c_all_of(proto.iota_reshape_dims(),
                      [](int64_t d) { return d == 1; })) {
+    ABSL_RETURN_IF_ERROR(
+        IotaTileAssignment::TryCreate(proto.tile_assignment_dimensions(),
+                                      proto.iota_reshape_dims(),
+                                      proto.iota_transpose_perm())
+            .status());
     return std::move(Replicate(metadata).SetShardGroupFromProto(proto));
   }
   if (!use_iota_tile_assignments &&
       proto.tile_assignment_devices().size() == 1) {
+    ABSL_RETURN_IF_ERROR(
+        ValidateExplicitDeviceIds(proto.tile_assignment_devices()));
+    ABSL_ASSIGN_OR_RETURN(
+        const int64_t dims_product,
+        ValidatePositiveTileDimensions(proto.tile_assignment_dimensions()));
+    TF_RET_CHECK(dims_product == 1);
     return std::move(Replicate(metadata).SetShardGroupFromProto(proto));
   }
 
   TF_RET_CHECK(!proto.tile_assignment_dimensions().empty());
-  TF_RET_CHECK(absl::c_all_of(proto.tile_assignment_dimensions(),
-                              [](int64_t d) { return d > 0; }));
-
-  auto product_no_overflow =
-      [](absl::Span<const int64_t> dims) -> absl::StatusOr<int64_t> {
-    int64_t product_of_dimensions = 1;
-    bool any_overflow = false;
-    for (int64_t dimension : dims) {
-      bool overflow = false;
-      std::tie(product_of_dimensions, overflow) =
-          OverflowSafeMultiply(product_of_dimensions, dimension);
-    }
-    TF_RET_CHECK(!any_overflow);
-    return product_of_dimensions;
-  };
-
-  // RE: the product of tile assignment tensor dimensions must be
-  // equal to tile_assignment_devices.size() or the product of iota_dimensions.
   ABSL_ASSIGN_OR_RETURN(
-      int64_t product_of_dimensions,
-      product_no_overflow(proto.tile_assignment_dimensions()));
+      const int64_t product_of_dimensions,
+      ValidatePositiveTileDimensions(proto.tile_assignment_dimensions()));
+
+  TileAssignment tile_assignment;
   if (use_iota_tile_assignments) {
-    ABSL_ASSIGN_OR_RETURN(int64_t product_of_iota_dimensions,
-                          product_no_overflow(proto.iota_reshape_dims()));
-    TF_RET_CHECK(product_of_dimensions == product_of_iota_dimensions);
+    ABSL_ASSIGN_OR_RETURN(
+        IotaTileAssignment iota,
+        IotaTileAssignment::TryCreate(proto.tile_assignment_dimensions(),
+                                      proto.iota_reshape_dims(),
+                                      proto.iota_transpose_perm()));
+    tile_assignment = TileAssignment(std::move(iota));
   } else {
     TF_RET_CHECK(product_of_dimensions ==
                  proto.tile_assignment_devices().size());
-  }
-
-  auto create_tile_assignment = [&] {
-    if (use_iota_tile_assignments) {
-      return TileAssignment(proto.tile_assignment_dimensions(),
-                            proto.iota_reshape_dims(),
-                            proto.iota_transpose_perm());
-    }
     auto tiles =
         std::make_shared<Array<int64_t>>(proto.tile_assignment_dimensions());
     absl::c_copy(proto.tile_assignment_devices(), tiles->begin());
-    return TileAssignment(std::move(tiles));
-  };
+    tile_assignment = TileAssignment(std::move(tiles));
+  }
+
   if (!subgroup_types.empty()) {
     TF_RET_CHECK(!proto.replicate_on_last_tile_dim());
-    return std::move(
-        Subgroup(create_tile_assignment(), subgroup_types, metadata)
-            .SetShardGroupFromProto(proto));
+    ABSL_ASSIGN_OR_RETURN(
+        HloSharding sharding,
+        TrySubgroupImpl(tile_assignment, subgroup_types, metadata,
+                        iota_materialization_budget));
+    return std::move(sharding.SetShardGroupFromProto(proto));
   }
   if (proto.replicate_on_last_tile_dim()) {
-    return std::move(PartialTile(create_tile_assignment(), metadata)
-                         .SetShardGroupFromProto(proto));
+    ABSL_ASSIGN_OR_RETURN(HloSharding sharding,
+                          TryPartialTileImpl(tile_assignment, metadata,
+                                             iota_materialization_budget));
+    return std::move(sharding.SetShardGroupFromProto(proto));
   }
-  return std::move(HloSharding(create_tile_assignment(),
-                               /*replicate_on_last_tile_dim=*/false, metadata)
-                       .SetShardGroupFromProto(proto));
+  ABSL_ASSIGN_OR_RETURN(HloSharding sharding,
+                        TryTile(std::move(tile_assignment), metadata));
+  return std::move(sharding.SetShardGroupFromProto(proto));
 }
 
 OpSharding HloSharding::ToProto() const {
@@ -1476,9 +1738,12 @@ OpSharding HloSharding::ToProto() const {
 
       auto sharded_pos_it = axis_ref_to_sharded_pos.find(axis_ref);
       if (sharded_pos_it == axis_ref_to_sharded_pos.end()) {
+        CHECK_LT(replicated_pos, static_cast<int64_t>(transpose_perm.size()));
         transpose_perm[replicated_pos++] = i;
         total_replicated_size *= axis_ref.size(mesh);
       } else {
+        CHECK_LT(sharded_pos_it->second,
+                 static_cast<int64_t>(transpose_perm.size()));
         transpose_perm[sharded_pos_it->second] = i;
       }
     }
@@ -1560,6 +1825,7 @@ int64_t HloSharding::TotalNumTiles() const {
   }
   CHECK(!IsManualLeaf());
   CHECK(!IsUnknownLeaf());
+  CHECK(!IsUnreducedLeaf());
 
   return num_devices();
 }
@@ -1568,7 +1834,7 @@ int64_t HloSharding::NumTiles() const {
   if (IsReplicatedOrSingleDeviceLeaf()) {
     return 1;
   }
-  CHECK(!IsManualLeaf() && !IsUnknownLeaf());
+  CHECK(!IsManualLeaf() && !IsUnknownLeaf() && !IsUnreducedLeaf());
   if (UseNamedShardingLeaf()) {
     return Product(dimensions());
   }
@@ -1611,12 +1877,12 @@ HloSharding HloSharding::GetSubSharding(const Shape& shape,
     sub_shape = &sub_shape->tuple_shapes(idx);
   }
   if (sub_shape->IsTuple()) {
-    auto begin_it = tuple_elements_.begin() + sharding_index;
-    return HloSharding::Tuple(
-        *sub_shape,
-        absl::MakeConstSpan(
-            &*begin_it,
-            &*(begin_it + ShapeUtil::GetLeafCountTuple(*sub_shape))));
+    const int64_t leaf_count = ShapeUtil::GetLeafCountTuple(*sub_shape);
+    CHECK_LE(sharding_index + leaf_count,
+             static_cast<int64_t>(tuple_elements_.size()));
+    return HloSharding::Tuple(*sub_shape,
+                              absl::MakeConstSpan(tuple_elements_)
+                                  .subspan(sharding_index, leaf_count));
   }
   return tuple_elements_[sharding_index];
 }

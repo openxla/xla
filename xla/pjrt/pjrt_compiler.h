@@ -53,6 +53,8 @@ limitations under the License.
 #include "xla/runtime/chip_id.h"
 #include "xla/runtime/device_id.h"
 #include "xla/runtime/process_id.h"
+#include "xla/service/device_assignment.h"
+#include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
 #include "xla/xla_data.pb.h"
 
@@ -125,8 +127,6 @@ class PjRtCompiler;
 using PjRtCompilerFactory =
     std::function<absl::StatusOr<std::unique_ptr<PjRtCompiler>>()>;
 
-using PjRtCompilerVariantPicker = std::function<absl::StatusOr<std::string>()>;
-
 // A key type for the compiler registry.
 struct PjRtCompilerType {
   std::string platform_name;
@@ -140,10 +140,7 @@ struct PjRtCompilerType {
     return H::combine(std::move(h), c.platform_name, c.variant_name);
   }
 
-  bool operator==(const PjRtCompilerType& other) const {
-    return platform_name == other.platform_name &&
-           variant_name == other.variant_name;
-  }
+  bool operator==(const PjRtCompilerType& other) const = default;
 };
 
 // PjRtCompilerRegistry manages the registration and lifecycle of PjRtCompilers.
@@ -165,15 +162,6 @@ class PjRtCompilerRegistry {
   absl::Status RegisterFactory(absl::string_view platform_name,
                                absl::string_view variant_name,
                                PjRtCompilerFactory factory);
-
-  // Registers a compiler variant picker for a specific platform.
-  void RegisterVariantPicker(absl::string_view platform_name,
-                             PjRtCompilerVariantPicker picker,
-                             bool is_weak = false);
-
-  // Retrieves the variant picker for a platform, if any.
-  std::optional<PjRtCompilerVariantPicker> GetVariantPicker(
-      absl::string_view platform_name);
 
   // Registers a compiler instance for a specific platform and variant.
   absl::Status RegisterCompiler(absl::string_view platform_name,
@@ -211,13 +199,6 @@ class PjRtCompilerRegistry {
   absl::flat_hash_map<PjRtCompilerType, std::unique_ptr<PjRtCompiler>>
       compilers_ ABSL_GUARDED_BY(compiler_mutex_);
 
-  struct VariantPickerEntry {
-    PjRtCompilerVariantPicker picker;
-    bool is_weak = false;
-  };
-  absl::flat_hash_map<std::string, VariantPickerEntry> variant_pickers_
-      ABSL_GUARDED_BY(compiler_mutex_);
-
   absl::flat_hash_map<PjRtCompilerType, PjRtCompilerFactory> factories_
       ABSL_GUARDED_BY(factory_mutex_);
 };
@@ -238,11 +219,6 @@ absl::StatusOr<PjRtCompiler*> GetPjRtCompiler(
 void PjRtRegisterCompilerFactory(absl::string_view platform_name,
                                  absl::string_view variant_name,
                                  PjRtCompilerFactory factory);
-
-// Registers a compiler variant picker for a specific platform.
-void PjRtRegisterCompilerVariantPicker(absl::string_view platform_name,
-                                       PjRtCompilerVariantPicker picker,
-                                       bool is_weak = false);
 
 // A compiler variant is a string used to distinguish between different
 // compiler implementations registered for the same platform, such as a remote
@@ -283,16 +259,7 @@ struct PjRtSubsliceBounds {
   }
 
   friend bool operator==(const PjRtSubsliceBounds& lhs,
-                         const PjRtSubsliceBounds& rhs) {
-    return lhs.origin == rhs.origin &&
-           lhs.chips_per_host_bounds == rhs.chips_per_host_bounds &&
-           lhs.host_bounds == rhs.host_bounds;
-  }
-
-  friend bool operator!=(const PjRtSubsliceBounds& lhs,
-                         const PjRtSubsliceBounds& rhs) {
-    return !(lhs == rhs);
-  }
+                         const PjRtSubsliceBounds& rhs) = default;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const PjRtSubsliceBounds& bounds) {
@@ -626,12 +593,12 @@ class PjRtCompiler {
 
   // Compiles the 'computation' and returns a 'PjRtExecutable'. The returned
   // PjRtExecutable must be loaded by a compatible client before execution.
-  virtual absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  virtual absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, const XlaComputation& computation,
       const PjRtTopologyDescription& topology, PjRtClient* client) = 0;
 
   // Variant of `Compile` that accepts an MLIR module.
-  virtual absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  virtual absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, MaybeOwningMlirModule module,
       const PjRtTopologyDescription& topology, PjRtClient* client) = 0;
 
@@ -652,7 +619,7 @@ class PjRtCompiler {
   // Deserializes a serialized executable as produced by
   // PjRtExecutable::SerializeExecutable(). `serialized` must have been
   // produced by a compiler of the same platform and version as this one.
-  virtual absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutable(
+  virtual absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       const PjRtTopologyDescription& topology,
       riegeli::Any<riegeli::Reader*> reader,
       std::optional<CompileOptions>&& options,
@@ -674,6 +641,14 @@ class PjRtCompiler {
 void PjRtRegisterDefaultCompiler(absl::string_view platform_name,
                                  std::unique_ptr<PjRtCompiler> compiler);
 
+// Returns an unowned pointer to the compiler for `topology`, respecting
+// `topology.compiler()` if present and falling back to the global compiler
+// registry otherwise. The returned PjRtCompiler pointer is owned by topology,
+// and therefore must not outlive it.
+absl::StatusOr<PjRtCompiler*> GetPjRtCompiler(
+    const PjRtTopologyDescription& topology,
+    std::optional<PjRtCompilerVariant> variant = std::nullopt);
+
 // Compiles a 'computation' and generates a 'PjRtExecutable' using the compiler
 // registered for the platform using PjRtRegisterCompiler. The returned
 // PjRtExecutable must be loaded by a compatible client before execution.
@@ -683,23 +658,23 @@ void PjRtRegisterDefaultCompiler(absl::string_view platform_name,
 // Returns error::NotFound if a compiler has not been registered for the
 // platform. Forwards errors returned from the registered compiler in case of a
 // compilation failure.
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCompile(
+absl::StatusOr<PjRtExecutableRef> PjRtCompile(
     CompileOptions options, const XlaComputation& computation,
     const PjRtTopologyDescription& topology, PjRtClient* client = nullptr);
 
 // Variant of `PjRtCompile` that accepts an MLIR module.
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCompile(
+absl::StatusOr<PjRtExecutableRef> PjRtCompile(
     CompileOptions options, MaybeOwningMlirModule module,
     const PjRtTopologyDescription& topology, PjRtClient* client = nullptr);
 
 // Variant of `PjRtCompile` that accepts a compiler variant.
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCompile(
+absl::StatusOr<PjRtExecutableRef> PjRtCompile(
     CompileOptions options, const XlaComputation& computation,
     const PjRtTopologyDescription& topology, PjRtCompilerVariant variant,
     PjRtClient* client = nullptr);
 
 // Variant of `PjRtCompile` that accepts a compiler variant.
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCompile(
+absl::StatusOr<PjRtExecutableRef> PjRtCompile(
     CompileOptions options, MaybeOwningMlirModule module,
     const PjRtTopologyDescription& topology, PjRtCompilerVariant variant,
     PjRtClient* client = nullptr);
@@ -707,7 +682,7 @@ absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCompile(
 // Deserializes a serialized executable as produced by
 // PjRtExecutable::SerializeExecutable(). `serialized` must have been
 // produced by a compiler of the same platform and version as this one.
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtDeserializeExecutable(
+absl::StatusOr<PjRtExecutableRef> PjRtDeserializeExecutable(
     const PjRtTopologyDescription& topology,
     riegeli::Any<riegeli::Reader*> reader,
     std::optional<CompileOptions> options = std::nullopt,
@@ -823,7 +798,7 @@ class PjRtPhaseCompiler : public PjRtCompiler {
   // Implementations of `PjRtPhaseCompiler` are not required to implement
   // this method, but is grouped here because a phased compiler is a
   // prerequisite for having a link phase at all.
-  virtual absl::StatusOr<std::unique_ptr<PjRtExecutable>> LinkRelocatables(
+  virtual absl::StatusOr<PjRtExecutableRef> LinkRelocatables(
       CompileOptions options, const PjRtTopologyDescription& topology,
       std::shared_ptr<const PjRtRelocatable> entrypoint,
       std::vector<std::shared_ptr<const PjRtRelocatable>> dependencies) {

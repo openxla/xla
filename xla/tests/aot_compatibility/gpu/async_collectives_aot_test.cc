@@ -24,6 +24,7 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/tests/aot_compatibility/gpu/collective_aot_test_base.h"
+#include "xla/tests/aot_compatibility/gpu/gpu_aot_test_params.h"
 #include "xla/tests/aot_compatibility/test_lib.h"
 #include "xla/tests/literal_test_util.h"
 #include "xla/tsl/platform/test.h"
@@ -38,7 +39,25 @@ using ::testing::ValuesIn;
 constexpr absl::string_view kTargetBase = "async_collectives_aot_test_2gpu";
 constexpr int64_t kNumReplicas = 2;
 
-class AsyncCollectivesAotTest : public CollectiveAotTestBase {};
+class AsyncCollectivesAotTest : public CollectiveAotTestBase {
+ protected:
+  // Keeps async collectives on the default NCCL paths rather than Triton
+  // collective kernels, GXL, or alternate memory/p2p modes.
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options =
+        CollectiveAotTestBase::GetDebugOptionsForTest();
+    DisableCollectiveKernels(debug_options);
+    debug_options.set_xla_gpu_all_gather_mode(
+        DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
+    // Despite its name, also selects GXL for AllGatherThunk.
+    debug_options.set_xla_gpu_enable_gxl_ragged_all_to_all(false);
+    debug_options.set_xla_gpu_collective_permute_mode(
+        DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
+    debug_options.set_xla_gpu_collective_permute_connected_components(false);
+    debug_options.set_xla_gpu_use_memcpy_local_p2p(false);
+    return debug_options;
+  }
+};
 
 // Two independent async collectives in flight at once on separate
 // communication streams (AsyncStartThunk communication_stream_id 0 and 1).

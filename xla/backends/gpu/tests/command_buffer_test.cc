@@ -30,7 +30,7 @@ limitations under the License.
 #include "absl/strings/ascii.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/backends/gpu/runtime/collective_memory.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/error_spec.h"
@@ -238,6 +238,11 @@ TEST_P(CommandBufferTest, Fusions) {
 }
 
 TEST_P(CommandBufferTest, Convolutions) {
+  if (IsRocm()) {
+    // TODO(rocm) Re-enable once MIOpen conv supports command buffer capture.
+    // ROCm 10.1 is affected.
+    GTEST_SKIP() << "Command buffer capture of MIOpen conv fails on ROCm";
+  }
   constexpr absl::string_view hlo_text = R"(
 HloModule test
 ENTRY Test {

@@ -28,7 +28,9 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -38,8 +40,8 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/algorithm_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/service/gpu/ir_emission_utils.h"
+#include "xla/service/hlo.pb.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
@@ -120,6 +122,7 @@ CodegenDecision IsTritonSupportedDataTypeForOpcode(
       case HloOpcode::kPad:
       case HloOpcode::kParameter:
       case HloOpcode::kReshape:
+      case HloOpcode::kReverse:
       case HloOpcode::kSelect:
       case HloOpcode::kSlice:
       case HloOpcode::kTranspose:
@@ -160,6 +163,10 @@ absl::flat_hash_set<HloOpcode> TritonSupportedUnaryElementwiseOps(
     ret.insert(HloOpcode::kNot);
   }
 
+  if (primitive_util::IsSignedIntegralType(element_type)) {
+    ret.insert(HloOpcode::kSign);
+  }
+
   if (element_type == PrimitiveType::BF16 ||
       element_type == PrimitiveType::F16 ||
       element_type == PrimitiveType::F32 ||
@@ -180,10 +187,12 @@ absl::flat_hash_set<HloOpcode> TritonSupportedUnaryElementwiseOps(
         HloOpcode::kExp,
         HloOpcode::kExpm1,
         HloOpcode::kFloor,
+        HloOpcode::kIsFinite,
         HloOpcode::kLog,
         HloOpcode::kLog1p,
         HloOpcode::kRoundNearestEven,
         HloOpcode::kRsqrt,
+        HloOpcode::kSign,
         HloOpcode::kSin,
         HloOpcode::kSinh,
         HloOpcode::kSqrt,
@@ -247,12 +256,6 @@ CodegenDecision IsTritonSupportedConversion(
     return error_message("Unsupported 4-bit integer output type.");
   }
 
-  // TODO(b/480995909): Remove this once JAX does not rely on convert from
-  // PRED to U8 not clamping the value to the [0, 1] range.
-  if (input == PRED && output == U8) {
-    return error_message("Unsupported PRED to U8 conversion.");
-  }
-
   // A no-op conversion only moves data around.
   if (input == output) {
     return IsTritonSupportedDataTypeForOpcode(input, HloOpcode::kCopy,
@@ -306,6 +309,9 @@ absl::flat_hash_set<HloOpcode> TritonSupportedBinaryElementwiseOps(
     ret.insert(HloOpcode::kOr);
     ret.insert(HloOpcode::kXor);
     ret.insert(HloOpcode::kRemainder);
+    ret.insert(HloOpcode::kShiftLeft);
+    ret.insert(HloOpcode::kShiftRightArithmetic);
+    ret.insert(HloOpcode::kShiftRightLogical);
   }
 
   if (element_type == PrimitiveType::F32 ||
@@ -383,20 +389,9 @@ CodegenDecision CanTritonHandleScan(
   if (!scan.shape().IsTuple()) {
     return CodegenDecision::Forbid("Scan must return a tuple.");
   }
-  if (scan.is_reverse()) {
-    return CodegenDecision::Forbid("Reverse scan is not supported in Triton.");
-  }
   if (scan.inputs().size() != 1 || scan.num_carries() != 1) {
     return CodegenDecision::Forbid(
         "Only single-input, single-carry scans are supported in Triton.");
-  }
-
-  int64_t rank = scan.inputs().front()->shape().dimensions().size();
-  if (scan.scan_dimension() != rank - 1) {
-    // TODO(b/469020791): Support scans over other dimensions. The tiled Triton
-    // scan computes wrong results for them.
-    return CodegenDecision::Forbid(
-        "Only scans over the last dimension are supported in Triton.");
   }
 
   if (!IsTritonSupportedComputation(*scan.to_apply(), gpu_version)) {
@@ -406,6 +401,13 @@ CodegenDecision CanTritonHandleScan(
   if (scan.is_associative() != TRI_STATE_TRUE) {
     return CodegenDecision::Forbid(
         "Triton requires the scan combiner to be associative.");
+  }
+
+  // Mirrors EmitScan. Support is re-checked after FloatNormalization (e.g. by
+  // BlockLevelEmitterBackend), which may wrap the bf16 add in converts.
+  if (!xtile::IsAdditiveScanCombiner(*scan.to_apply())) {
+    return CodegenDecision::Forbid(
+        "Only additive scans are supported in Triton.");
   }
 
   switch (scan.shape().tuple_shapes(0).element_type()) {
@@ -432,6 +434,19 @@ CodegenDecision CanTritonHandleReduce(
        reduce.shape().element_type() == PrimitiveType::F8E4M3FNUZ)) {
     return CodegenDecision::Forbid(
         "F8E4M3FN and F8E5M2 are not supported for reductions.");
+  }
+
+  // A reduction computation that just returns one of its parameters, e.g. the
+  // `(a, b) -> b` combiner of a "take last" reduction, has no neutral value.
+  // Emitting it requires masking the lanes past the end of a tile, and those
+  // lanes are masked with the init value, which such a combiner returns as-is:
+  // any padding would silently become the result. Whether a tile is padded is
+  // not known here, so always fall back to the native emitter.
+  if (reduce.to_apply()->root_instruction()->opcode() ==
+      HloOpcode::kParameter) {
+    return CodegenDecision::Forbid(
+        "Reduction computation that just returns a parameter is not "
+        "supported.");
   }
 
   bool is_triton_supported_reduction_computation = absl::c_all_of(
@@ -559,11 +574,7 @@ CodegenDecision IsSupportedDotAlgorithm(
     case PrecisionConfig::ALG_DOT_TF32_TF32_F32:
     case PrecisionConfig::ALG_DOT_TF32_TF32_F32_X3:
     case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X9:
-      return CodegenDecision::Allow();
     case PrecisionConfig::ALG_DOT_F64_F64_F64:
-      if (gpu_version.IsRocm()) {
-        break;
-      }
       return CodegenDecision::Allow();
     case PrecisionConfig::ALG_DOT_BF16_BF16_BF16:
       if (gpu_version.IsRocm()) {
@@ -597,15 +608,11 @@ CodegenDecision AreTypesSupportedByAlgUnsetDot(
     }
   }
 
-  std::vector<PrimitiveType> supported_float_types = {BF16, F16, F32, F8E4M3FN,
-                                                      F8E5M2};
+  std::vector<PrimitiveType> supported_float_types = {BF16, F16,      F32,
+                                                      F64,  F8E4M3FN, F8E5M2};
   if (gpu_version.IsRocm()) {
-    // The F64 type for dot operations in Triton is not currently supported
-    // on ROCm so it is excluded.
     supported_float_types.insert(supported_float_types.end(),
                                  {F8E4M3FNUZ, F8E5M2FNUZ});
-  } else {
-    supported_float_types.push_back(F64);
   }
 
   if (absl::c_linear_search(supported_float_types, input_type)) {
@@ -766,6 +773,41 @@ CodegenDecision IsTritonSupportedDot(
   return CodegenDecision::Allow();
 }
 
+bool IsBlock16ScaledOperand(const Shape& operand, const Shape& scale,
+                            absl::Span<const int64_t> contracting_dims) {
+  if (!xtile::IsTritonDotScaledOperandType(operand.element_type()) ||
+      scale.dimensions().size() != operand.dimensions().size() ||
+      contracting_dims.size() != 1) {
+    return false;
+  }
+  int64_t k_dim = contracting_dims[0];
+  int64_t scale_k = scale.dimensions(k_dim);
+  return scale_k > 0 && scale_k * 16 == operand.dimensions(k_dim);
+}
+
+CodegenDecision CheckBlackwellScaledDotSupport(
+    const HloScaledDotInstruction& dot) {
+  const Shape& lhs = dot.operand(0)->shape();
+  const Shape& rhs = dot.operand(1)->shape();
+  const Shape& lhs_scale = dot.operand(2)->shape();
+  const Shape& rhs_scale = dot.operand(3)->shape();
+  const DotDimensionNumbers& dnums = dot.dot_dimension_numbers();
+  bool lhs_block16 = IsBlock16ScaledOperand(lhs, lhs_scale,
+                                            dnums.lhs_contracting_dimensions());
+  bool rhs_block16 = IsBlock16ScaledOperand(rhs, rhs_scale,
+                                            dnums.rhs_contracting_dimensions());
+  bool is_nvfp4 =
+      lhs.element_type() == F4E2M1FN && rhs.element_type() == F4E2M1FN &&
+      lhs_scale.element_type() == F8E4M3FN &&
+      rhs_scale.element_type() == F8E4M3FN && lhs_block16 && rhs_block16;
+  if ((lhs_block16 || rhs_block16) && !is_nvfp4) {
+    return CodegenDecision::Forbid(
+        "Triton's Blackwell MMA lowering only supports block-16 scaled dots "
+        "for NVFP4 (F4E2M1FN with F8E4M3FN scales).");
+  }
+  return CodegenDecision::Allow();
+}
+
 CodegenDecision IsTritonSupportedScaledDot(
     const HloScaledDotInstruction& dot,
     const se::GpuComputeCapability& gpu_version) {
@@ -829,6 +871,10 @@ CodegenDecision IsTritonSupportedScaledDot(
         absl::StrCat("RHS scale is ignored for operand type ",
                      PrimitiveType_Name(rhs_type), " but is not all ones."));
   }
+  if (const auto* cc = gpu_version.cuda_compute_capability();
+      cc && cc->IsAtLeastBlackwell()) {
+    return CheckBlackwellScaledDotSupport(dot);
+  }
   return CodegenDecision::Allow();
 }
 
@@ -837,30 +883,7 @@ CodegenDecision IsTritonSupportedConcatenate(
   if (concat.shape().element_type() == S4) {
     return CodegenDecision::Forbid("S4 is not supported.");
   }
-  // Triton emitter requires concatenate operands to be aligned to the tile size
-  // to avoid tiles straddling operand boundaries. Since we don't know the
-  // concrete tile size yet, we enforce divisibility by a minimum reasonable
-  // tile size (8 for block-level fusions; GemmFusion and PriorityFusion enforce
-  // 64).
-  constexpr int64_t kMinConcatFragmentSize = 8;
-  if (!IsConcatenateAligned(concat, kMinConcatFragmentSize)) {
-    return CodegenDecision::Forbid(
-        "Concatenate operand is not aligned for tiling.");
-  }
   return CodegenDecision::Allow();
-}
-
-bool IsWithinGemmFusion(const HloInstruction& instr) {
-  const HloComputation* computation = instr.parent();
-  if (computation == nullptr || !computation->IsFusionComputation()) {
-    return false;
-  }
-  const HloInstruction* fusion = computation->FusionInstruction();
-  if (fusion == nullptr) {
-    return false;
-  }
-  return IsGpuFusionKind(*fusion, kTritonGemmFusionKind) ||
-         IsGpuFusionKind(*fusion, kTritonNestedGemmFusionKind);
 }
 
 CodegenDecision IsTritonSupportedDynamicSlice(
@@ -871,11 +894,15 @@ CodegenDecision IsTritonSupportedDynamicSlice(
       case S16:
       case S32:
       case S64:
+      case U8:
+      case U16:
+      case U32:
+      case U64:
         break;  // supported
       default:
         return CodegenDecision::Forbid(
-            "Dynamic slice is only supported with S8, S16, S32, or S64 "
-            "offsets.");
+            "Dynamic slice is only supported with S8, S16, S32, S64, U8, U16, "
+            "U32, or U64 offsets.");
     }
   }
   return CodegenDecision(instr.shape().element_type() != S4,
@@ -939,14 +966,8 @@ CodegenDecision IsTritonSupportedInstructionImpl(
   }
 
   // Special handling for the kPad instruction. Right now we only support "high"
-  // padding within GEMM fusions. "Interior" and "low" padding are not
-  // supported.
+  // padding. "Interior" and "low" padding are not supported.
   if (instr.opcode() == HloOpcode::kPad) {
-    // TODO(b/568080363): Support pads outside of GEMM fusions.
-    if (!IsWithinGemmFusion(instr)) {
-      return CodegenDecision::Forbid(
-          "Pads are only supported within GEMM fusions.");
-    }
     auto pad = Cast<HloPadInstruction>(&instr);
     bool no_op = true;
     for (const auto& dim_config : pad->padding_config().dimensions()) {
@@ -1019,6 +1040,7 @@ CodegenDecision IsTritonSupportedInstructionImpl(
       }
     case HloOpcode::kBroadcast:
     case HloOpcode::kReshape:
+    case HloOpcode::kReverse:
     case HloOpcode::kSlice:
     case HloOpcode::kTranspose:
       return CodegenDecision(instr.shape().element_type() != S4,
@@ -1069,6 +1091,7 @@ CodegenDecision IsTritonSupportedInstructionImpl(
 namespace internal {
 bool IsTritonUnsupportedOpcode(HloOpcode opcode) {
   switch (opcode) {
+    case HloOpcode::kDotGeneral:
     case HloOpcode::kDynamicReshape:
     case HloOpcode::kDynamicUpdateSlice:
     case HloOpcode::kExp2:
@@ -1119,6 +1142,22 @@ CodegenDecision IsTritonSupportedInstruction(
                           " ",
                           (decision.IsAllowed() ? "yes" : decision.Explain()));
   return decision;
+}
+
+CodegenDecision IsTritonSupportedInstructionForFusion(
+    const HloInstruction& instr, const se::GpuComputeCapability& gpu_version) {
+  // TODO(b/593322743): Remove this filter once PriorityFusion compile-time
+  // scaling is improved. Verify b/592705587 (no compile-time/memory blowup on
+  // Threefry dropout + Triton softmax fusions) before removing. Shift ops
+  // remain supported by `IsTritonSupportedInstruction` so ConfigAssigner can
+  // still select the block-level backend for fusions containing shifts.
+  if (HloPredicateIsOp<HloOpcode::kShiftLeft, HloOpcode::kShiftRightArithmetic,
+                       HloOpcode::kShiftRightLogical>(&instr)) {
+    return CodegenDecision::Forbid(
+        "Shift ops are temporarily disallowed during Triton fusion due to "
+        "PriorityFusion compile-time regressions.");
+  }
+  return IsTritonSupportedInstruction(instr, gpu_version);
 }
 
 CodegenDecision IsTritonSupportedComputation(

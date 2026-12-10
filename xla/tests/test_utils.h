@@ -16,12 +16,14 @@ limitations under the License.
 #ifndef XLA_TESTS_TEST_UTILS_H_
 #define XLA_TESTS_TEST_UTILS_H_
 
+#include <cstdint>
 #include <functional>
 #include <initializer_list>
 #include <memory>
 #include <optional>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
@@ -30,6 +32,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "tsl/platform/protobuf.h"
+#include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/layout_util.h"
@@ -66,8 +69,8 @@ class PseudorandomGenerator {
 using GetIndexKnownZeroesFn =
     std::function<std::optional<uint64_t>(const HloInstruction*, int64_t)>;
 
-// Options for generating fake arguments with MakeFakeArguments and
-// MakeDataflowConstrainedArguments.
+// Options for generating fake arguments with MakeFakeArguments,
+// FakeArgumentsGenerator, and MakeDataflowConstrainedArguments.
 struct FakeArgumentsOptions {
   // Optional random number generator. Passing a generator enables generation
   // of different random values across sequential calls by reusing the same
@@ -125,10 +128,23 @@ struct FakeArgumentsOptions {
   // Note: Currently supported only in MakeDataflowConstrainedArguments.
   absl::flat_hash_map<int64_t, std::pair<double, double>> parameter_ranges;
 
-  // If true, caches generated static array literals of at least 64 KiB in a
-  // bounded process-wide LRU memory cache (and on disk as `.xlatensor` files
-  // when the `XLA_ARGUMENT_CACHE_DIR` environment variable is set).
+  // If true, caches generated floating-point and narrow (<= 8-bit) integral
+  // static array literals of at least `min_cached_argument_bytes` (and at least
+  // 16,384 elements) in a bounded process-wide LRU memory cache (and on disk as
+  // `.xlatensor` files when the `XLA_ARGUMENT_CACHE_DIR` environment variable
+  // is set). Predicates, wider (>= 16-bit) integer index/control tensors,
+  // structurally constrained index/sort arrays, and smaller per-layer tensors
+  // (such as MoE router gates or scale vectors below
+  // `min_cached_argument_bytes`) remain uncached so per-parameter routing,
+  // mask, and offset semantics are preserved.
   bool cache_arguments = false;
+
+  // Minimum normalized host byte size for an array literal to be eligible for
+  // caching when `cache_arguments` is true (clamped to at least 64 KiB).
+  // Raising this threshold in large multi-layer models keeps small per-layer
+  // weight matrices (such as MoE router gates) independent across layers while
+  // still caching bulk FFN/attention weights.
+  int64_t min_cached_argument_bytes = 64 * 1024;
 
   // Maximum number of distinct random variants generated per unique normalized
   // array shape and constraint profile when `cache_arguments` is true. Keeping
@@ -136,6 +152,66 @@ struct FakeArgumentsOptions {
   // parameter shapes (e.g. `subtract(p0, p1)`) while bounding generation work
   // in deep models with many identically shaped layer weights.
   int max_cached_variants_per_shape = 2;
+};
+
+// Move-only generator that precomputes the internal dataflow analysis once for
+// a single `HloModule` so repeated fake argument generation (for example across
+// multiple devices) avoids repeating the analysis on every call.
+//
+// Preconditions:
+//  - `module` must outlive the generator and not be mutated after `Create()`
+//    returns.
+//  - Thread-compatible, not thread-safe: callers must not invoke generation
+//    methods concurrently on the same `FakeArgumentsGenerator` instance.
+class FakeArgumentsGenerator {
+ public:
+  static absl::StatusOr<FakeArgumentsGenerator> Create(const HloModule& module);
+  // The generator retains `module`, so binding to a temporary is disallowed.
+  static absl::StatusOr<FakeArgumentsGenerator> Create(HloModule&&) = delete;
+
+  FakeArgumentsGenerator(const FakeArgumentsGenerator&) = delete;
+  FakeArgumentsGenerator& operator=(const FakeArgumentsGenerator&) = delete;
+  FakeArgumentsGenerator(FakeArgumentsGenerator&&) noexcept = default;
+  FakeArgumentsGenerator& operator=(FakeArgumentsGenerator&&) noexcept =
+      default;
+  ~FakeArgumentsGenerator() = default;
+
+  // Generates a vector of fake arguments for the module using the precomputed
+  // analysis. Equivalent to `MakeFakeArguments(module, options)`.
+  // Note: `parameter_ranges` in `options` is not supported and returns an
+  // Unimplemented error if provided.
+  absl::StatusOr<std::vector<Literal>> MakeArguments(
+      const FakeArgumentsOptions& options = {});
+
+  // Like `MakeArguments`, but returns shared pointers to immutable literals so
+  // default-memory-space cached array arguments can be reused without copying
+  // into transient host RAM. Parameters with non-default layout memory spaces
+  // (such as `Layout::kHostMemorySpace` / `S(5)`) and non-flattened tuples fall
+  // back to cloning into owned literals.
+  // Note: `parameter_ranges` in `options` is not supported and returns an
+  // Unimplemented error if provided.
+  absl::StatusOr<std::vector<std::shared_ptr<const Literal>>>
+  MakeSharedArguments(const FakeArgumentsOptions& options = {});
+
+  // Like `MakeSharedArguments`, but requires `module` to have a single tuple
+  // entry parameter and returns its top-level elements directly without
+  // constructing an owned wrapper tuple literal (returning `InvalidArgument`
+  // otherwise). Default-memory-space cached array leaves are reused without
+  // copying; leaves with non-default layout memory spaces (such as
+  // `Layout::kHostMemorySpace`) or nested tuples fall back to cloning into
+  // owned literals.
+  // Note: `parameter_ranges` in `options` is not supported and returns an
+  // Unimplemented error if provided.
+  absl::StatusOr<std::vector<std::shared_ptr<const Literal>>>
+  MakeFlattenedSharedArguments(const FakeArgumentsOptions& options = {});
+
+ private:
+  FakeArgumentsGenerator(
+      const HloModule* module,
+      std::unique_ptr<HloDataflowAnalysis> dataflow_analysis);
+
+  const HloModule* module_;
+  std::unique_ptr<HloDataflowAnalysis> dataflow_analysis_;
 };
 
 // Generates a vector of arguments containing fake data. The number, shape and

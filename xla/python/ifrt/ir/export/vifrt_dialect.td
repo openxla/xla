@@ -42,6 +42,8 @@ def Vifrt_Dialect : Dialect {
 
   let useDefaultAttributePrinterParser = 0;
   let useDefaultTypePrinterParser = 0;
+  let useDefaultOperationRegistration = 1;
+  let hasInitializer = 0;
 }
 
 //===---------------------------------------------------------------------------
@@ -67,6 +69,7 @@ class Vifrt_AttrDef<string name, string min_version, string max_version>
 def Vifrt_DevicesAttrV1 : Vifrt_AttrDef<"VifrtDevicesV1", "0.1.0", "current"> {
   let mnemonic = "devices_v1";
   let parameters = (ins ArrayRefParameter<"int">:$ids);
+  let genVerifyDecl = 1;
   let assemblyFormat = "`[` $ids `]`";
 }
 
@@ -75,19 +78,6 @@ def Vifrt_UnspecifiedShardingAttrV1
   let mnemonic = "sharding_unspecified_v1";
   let parameters = (ins);
   let assemblyFormat = "";
-}
-
-def Vifrt_ShardingParameterV1 :
-    AttrOrTypeParameter<"::xla::ifrt::ShardingParam", ""> {
-  let parser = "::xla::ifrt::ShardingParam::ParseV1($_parser)";
-  let printer = "::xla::ifrt::ShardingParam::PrintV1($_printer, $_self)";
-}
-
-def Vifrt_ShardingParamAttrV1 : Vifrt_AttrDef<"VifrtShardingParamV1", "0.1.0",
-    "0.2.0"> {
-  let mnemonic = "sharding_param_v1";
-  let parameters = (ins Vifrt_ShardingParameterV1:$sharding);
-  let assemblyFormat = "`<` $sharding `>`";
 }
 
 def Vifrt_ShardingParameterV2 :
@@ -100,6 +90,7 @@ def Vifrt_ShardingParamAttrV2 : Vifrt_AttrDef<"VifrtShardingParamV2", "0.2.0",
     "current"> {
   let mnemonic = "sharding_param_v2";
   let parameters = (ins Vifrt_ShardingParameterV2:$sharding);
+  let genVerifyDecl = 1;
   let assemblyFormat = "`<` $sharding `>`";
 }
 
@@ -107,6 +98,7 @@ def Vifrt_IntervalAttrV1 : Vifrt_AttrDef<"VifrtIntervalV1", "0.1.0",
     "current"> {
   let mnemonic = "interval_v1";
   let parameters = (ins "int":$start, "int":$end, "int":$step);
+  let genVerifyDecl = 1;
   let assemblyFormat = "`[`$start `:` $end `:` $step`]`";
 }
 
@@ -115,6 +107,7 @@ def Vifrt_MappingAttrV1 : Vifrt_AttrDef<"VifrtMappingV1", "0.1.0", "current"> {
   let parameters = (ins
      Vifrt_IntervalAttrV1:$from_shards,
      Vifrt_IntervalAttrV1:$to_shards);
+  let genVerifyDecl = 1;
   let assemblyFormat = "`<` $from_shards `to` $to_shards `>`";
 }
 
@@ -126,16 +119,6 @@ def Vifrt_ArrayMappingAttrV1 : Vifrt_AttrDef<"VifrtArrayMappingV1", "0.1.0",
     "int32_t":$out_array_index,
     "::mlir::ArrayAttr":$mappings);
   let genVerifyDecl = 1;
-  let extraClassDefinition = [{
-    mlir::LogicalResult VifrtArrayMappingV1Attr::verify(
-        llvm::function_ref<mlir::InFlightDiagnostic ()> err_fn,
-        int32_t in_array_index, int32_t out_array_index,
-        ::mlir::ArrayAttr mappings) {
-      if (!allFromBuiltinOrVifrt(mappings.getValue()))
-        return err_fn() << "expected VIFRT or builtin type";
-      return mlir::success();
-    }
-  }];
   let assemblyFormat = "`<`$in_array_index`,` $out_array_index`,` $mappings`>`";
 }
 
@@ -145,15 +128,6 @@ def Vifrt_TypeAttrV1 : Vifrt_AttrDef<"VifrtTypeV1", "0.1.0", "current"> {
   let mnemonic = "type_v1";
   let parameters = (ins "::mlir::Type":$value);
   let genVerifyDecl = 1;
-  let extraClassDefinition = [{
-    mlir::LogicalResult VifrtTypeV1Attr::verify(
-        llvm::function_ref<mlir::InFlightDiagnostic ()> err_fn,
-        mlir::Type value) {
-      if (!isFromBuiltinOrVifrt(value))
-        return err_fn() << "expected VIFRT or builtin type";
-      return mlir::success();
-    }
-  }];
   let assemblyFormat = "`<` $value `>`";
 }
 
@@ -186,17 +160,6 @@ def Vifrt_ArrayV1 : Vifrt_TypeDef<"VifrtArrayV1", "array_v1", "0.1.0", "current"
     "::mlir::StringAttr":$memory_kind_attr,
     "::mlir::StringAttr":$layout_attr);
   let genVerifyDecl = 1;
-  let extraClassDefinition = [{
-    mlir::LogicalResult VifrtArrayV1Type::verify(
-        llvm::function_ref<mlir::InFlightDiagnostic ()> err_fn,
-        mlir::RankedTensorType shape, mlir::Attribute sharding_attr,
-        VifrtDevicesV1Attr devices_attr, mlir::StringAttr memory_kind_attr,
-        mlir::StringAttr layout_attr) {
-      if (!isFromVifrt(sharding_attr))
-          err_fn() << "expected VIFRT sharding attribute";
-      return mlir::success();
-    }
-  }];
   let assemblyFormat = [{
     `<` $shape`,` $sharding_attr `,` $devices_attr `,` `memory_kind` `=`
         $memory_kind_attr `,` `layout` `=` $layout_attr `>`
@@ -209,6 +172,8 @@ def Vifrt_TokenV1 : Vifrt_TypeDef<"VifrtTokenV1", "token_v1", "0.3.0", "current"
 
 def Vifrt_StringV1 : Vifrt_TypeDef<"VifrtStringV1", "string_v1", "0.5.0", "current">;
 
+def Vifrt_BytesV1 : Vifrt_TypeDef<"VifrtBytesV1", "bytes_v1", "0.6.0", "current">;
+
 // Equivalent of `mlir::FunctionType`, but with stronger type checking.
 def Vifrt_FunctionV1 : Vifrt_TypeDef<"VifrtFunctionV1", "func_v1", "0.1.0", "current"> {
   let parameters = (ins
@@ -216,15 +181,6 @@ def Vifrt_FunctionV1 : Vifrt_TypeDef<"VifrtFunctionV1", "func_v1", "0.1.0", "cur
     ArrayRefParameter<"::mlir::Type">:$outputs
   );
   let genVerifyDecl = 1;
-  let extraClassDefinition = [{
-    mlir::LogicalResult VifrtFunctionV1Type::verify(
-        llvm::function_ref<mlir::InFlightDiagnostic ()> err_fn,
-        llvm::ArrayRef<mlir::Type> inputs, llvm::ArrayRef<mlir::Type> outputs) {
-      if (!allFromBuiltinOrVifrt(inputs) || !allFromBuiltinOrVifrt(outputs))
-        return err_fn() << "expected VIFRT or builtin types";
-      return mlir::success();
-    }
-  }];
   let assemblyFormat = "`<` `(` custom<TypeArray>($inputs) `)` `->` custom<TypeArray>($outputs) `>`";
 }
 

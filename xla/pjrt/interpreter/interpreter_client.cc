@@ -388,10 +388,10 @@ absl::StatusOr<Literal> InterpreterLoadedExecutable::Evaluate(
     hlo_evaluator_->set_eval_literal_handler([cb_map = std::move(cb_map)](
                                                  const HloInstruction* hlo,
                                                  const LiteralSlice& literal) {
-      const auto& attr_map = hlo->frontend_attributes().map();
-      if (auto it = attr_map.find("_xla_tag"); it != attr_map.end()) {
+      if (std::optional<std::string> tag =
+              hlo->get_frontend_attribute("_xla_tag")) {
         int64_t tag_id;
-        if (absl::SimpleAtoi(it->second, &tag_id)) {
+        if (absl::SimpleAtoi(*tag, &tag_id)) {
           if (auto cb_it = cb_map.find(tag_id); cb_it != cb_map.end()) {
             std::shared_ptr<const Literal> shared_literal =
                 std::make_shared<const Literal>(literal.Clone());
@@ -449,14 +449,14 @@ absl::StatusOr<Layout> InterpreterClient::GetDefaultLayout(
   return topology_->GetDefaultLayout(element_type, dims);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> InterpreterClient::Compile(
+absl::StatusOr<PjRtExecutableRef> InterpreterClient::Compile(
     const XlaComputation& computation, CompileOptions options) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                         GetTopologyDescription());
   return PjRtCompile(options, computation, *topology, this);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> InterpreterClient::Compile(
+absl::StatusOr<PjRtExecutableRef> InterpreterClient::Compile(
     MaybeOwningMlirModule module, CompileOptions options) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                         GetTopologyDescription());
@@ -468,7 +468,7 @@ InterpreterClient::CompileAndLoad(const XlaComputation& computation,
                                   CompileOptions options) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                         GetTopologyDescription());
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtExecutable> executable,
+  ABSL_ASSIGN_OR_RETURN(PjRtExecutableRef executable,
                         PjRtCompile(options, computation, *topology, this));
   return Load(std::move(executable), LoadOptions());
 }
@@ -479,14 +479,13 @@ InterpreterClient::CompileAndLoad(MaybeOwningMlirModule module,
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                         GetTopologyDescription());
   ABSL_ASSIGN_OR_RETURN(
-      std::unique_ptr<PjRtExecutable> executable,
+      PjRtExecutableRef executable,
       PjRtCompile(options, std::move(module), *topology, this));
   return Load(std::move(executable), LoadOptions());
 }
 
 absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> InterpreterClient::Load(
-    std::shared_ptr<PjRtExecutable> executable,
-    const LoadOptions& load_options) {
+    PjRtExecutableRef executable, const LoadOptions& load_options) {
   if (executable == nullptr) {
     return absl::InvalidArgumentError("executable cannot be null");
   }
@@ -535,8 +534,7 @@ absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> InterpreterClient::Load(
       std::move(device_assignment), std::move(addressable_devices));
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-InterpreterClient::DeserializeExecutable(
+absl::StatusOr<PjRtExecutableRef> InterpreterClient::DeserializeExecutable(
     absl::string_view serialized, std::optional<CompileOptions> options) {
   return InterpreterExecutable::Deserialize(serialized, *topology_,
                                             std::move(options));

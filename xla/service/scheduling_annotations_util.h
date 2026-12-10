@@ -16,17 +16,19 @@ limitations under the License.
 #ifndef XLA_SERVICE_SCHEDULING_ANNOTATIONS_UTIL_H_
 #define XLA_SERVICE_SCHEDULING_ANNOTATIONS_UTIL_H_
 
+#include <compare>
 #include <cstdint>
 #include <optional>
 #include <string>
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
-#include "xla/service/collective_pipeliner_utils.h"
+#include "xla/hlo/transforms/collectives/collective_pipeliner_utils.h"
 
 namespace xla {
 
@@ -46,21 +48,8 @@ struct AnnotationIterationId {
   // TODO(b/399444332): extend this to be a pair of ids marking the relative
   // iteration index for the async-start and async-done instructions.
   int64_t iteration_id;
-  friend bool operator==(const AnnotationIterationId& a,
-                         const AnnotationIterationId& b) {
-    return a.iteration_id == b.iteration_id;
-  }
-  friend bool operator!=(const AnnotationIterationId& a,
-                         const AnnotationIterationId& b) {
-    return !(a == b);
-  }
-  friend bool operator<(const AnnotationIterationId& a,
-                        const AnnotationIterationId& b) {
-    if (a == b) {
-      return false;
-    }
-    return a.iteration_id < b.iteration_id;
-  }
+  std::strong_ordering operator<=>(const AnnotationIterationId&) const =
+      default;
 };
 
 using AnnotationGroupId = int64_t;
@@ -88,12 +77,7 @@ struct Annotation {
     }
     return "";
   }
-  friend bool operator==(const Annotation& a, const Annotation& b) {
-    return ((a.group_id == b.group_id) && (a.iteration_id == b.iteration_id));
-  }
-  friend bool operator!=(const Annotation& a, const Annotation& b) {
-    return !(a == b);
-  }
+  friend bool operator==(const Annotation& a, const Annotation& b) = default;
   friend bool operator<(const Annotation& a, const Annotation& b) {
     if (a.group_id == b.group_id) {
       if (a.iteration_id == b.iteration_id) {
@@ -155,6 +139,17 @@ absl::Status SetSchedulingAnnotationGroupId(HloInstruction* instr,
 // available group id is the maximum scheduling group id in the module plus one.
 absl::StatusOr<AnnotationGroupId> NextSchedulingGroupId(
     const HloModule& module);
+
+// Returns true if the instruction puts its scheduling group in deep pipelining
+// mode (see `kXlaSchedulingGroupDeepPipelineAttr`).
+bool HasDeepPipelineSchedulingMode(const HloInstruction* instr);
+
+// Returns the ids of the scheduling groups of `module` that are in deep
+// pipelining mode, i.e. that have at least one member with
+// `kXlaSchedulingGroupDeepPipelineAttr`. Members of these groups may depend on
+// each other.
+absl::StatusOr<absl::flat_hash_set<AnnotationGroupId>>
+GetDeepPipelineSchedulingGroupIds(const HloModule& module);
 
 bool IsIterationIdConstentWithPipeliningDirection(
     const AnnotationIterationId& iteration_id,

@@ -24,8 +24,6 @@ limitations under the License.
 namespace stream_executor {
 namespace sycl {
 
-constexpr int64_t kOneDnnGemm = 1;
-
 class BlasLt : public gpu::BlasLt {
  public:
   explicit BlasLt(StreamExecutor* parent) : parent_(parent) {}
@@ -62,6 +60,30 @@ class BlasLt : public gpu::BlasLt {
       algorithm_ = algorithm;
       return absl::OkStatus();
     }
+
+    // For executing complex (C64/C128) matmuls using oneMKL as
+    // oneDNN doesn't support these data types.
+    class OneMklMatmulPlan : public gpu::BlasLt::MatmulPlan {
+     public:
+      OneMklMatmulPlan(const gpu::GemmConfig& config) : config_(config) {}
+      ~OneMklMatmulPlan() override = default;
+      absl::Status ExecuteOnStream(
+          Stream* stream, const gpu::BlasLt::MemoryArgs& args,
+          blas::ProfileResult* profile_result) const override;
+
+      absl::StatusOr<std::vector<MatmulAlgorithm>> GetAlgorithms(
+          size_t max_algorithm_count,
+          size_t max_workspace_size) const override {
+        return std::vector<MatmulAlgorithm>{MatmulAlgorithm{std::any{}, 0}};
+      }
+
+      absl::Status SetAlgorithm(const MatmulAlgorithm& algorithm) override {
+        return absl::OkStatus();
+      }
+
+     private:
+      const gpu::GemmConfig config_;
+    };
 
    private:
     std::optional<MatmulAlgorithm> algorithm_;  // selected algorithm
@@ -289,76 +311,52 @@ class SyclBlasSupport : public blas::BlasSupport {
   bool DoBlasTrsm(Stream* stream, blas::Side side, blas::UpperLower uplo,
                   blas::Transpose transa, blas::Diagonal diag, uint64_t m,
                   uint64_t n, float alpha, const DeviceAddress<float>& a,
-                  int lda, DeviceAddress<float>* b, int ldb) override {
-    LOG(ERROR) << "DoBlasTrsm is not implemented";
-    return false;
-  }
+                  int lda, DeviceAddress<float>* b, int ldb) override;
 
   bool DoBlasTrsm(Stream* stream, blas::Side side, blas::UpperLower uplo,
                   blas::Transpose transa, blas::Diagonal diag, uint64_t m,
                   uint64_t n, double alpha, const DeviceAddress<double>& a,
-                  int lda, DeviceAddress<double>* b, int ldb) override {
-    LOG(ERROR) << "DoBlasTrsm is not implemented";
-    return false;
-  }
+                  int lda, DeviceAddress<double>* b, int ldb) override;
 
   bool DoBlasTrsm(Stream* stream, blas::Side side, blas::UpperLower uplo,
                   blas::Transpose transa, blas::Diagonal diag, uint64_t m,
                   uint64_t n, std::complex<float> alpha,
                   const DeviceAddress<std::complex<float>>& a, int lda,
-                  DeviceAddress<std::complex<float>>* b, int ldb) override {
-    LOG(ERROR) << "DoBlasTrsm is not implemented";
-    return false;
-  }
+                  DeviceAddress<std::complex<float>>* b, int ldb) override;
 
   bool DoBlasTrsm(Stream* stream, blas::Side side, blas::UpperLower uplo,
                   blas::Transpose transa, blas::Diagonal diag, uint64_t m,
                   uint64_t n, std::complex<double> alpha,
                   const DeviceAddress<std::complex<double>>& a, int lda,
-                  DeviceAddress<std::complex<double>>* b, int ldb) override {
-    LOG(ERROR) << "DoBlasTrsm is not implemented";
-    return false;
-  }
+                  DeviceAddress<std::complex<double>>* b, int ldb) override;
 
   bool DoBlasTrsmBatched(Stream* stream, blas::Side side, blas::UpperLower uplo,
                          blas::Transpose transa, blas::Diagonal diag,
                          uint64_t m, uint64_t n, float alpha,
                          const DeviceAddress<float*>& as, int lda,
                          DeviceAddress<float*>* bs, int ldb,
-                         int batch_count) override {
-    LOG(ERROR) << "DoBlasTrsmBatched is not implemented";
-    return false;
-  }
+                         int batch_count) override;
 
   bool DoBlasTrsmBatched(Stream* stream, blas::Side side, blas::UpperLower uplo,
                          blas::Transpose transa, blas::Diagonal diag,
                          uint64_t m, uint64_t n, double alpha,
                          const DeviceAddress<double*>& as, int lda,
                          DeviceAddress<double*>* bs, int ldb,
-                         int batch_count) override {
-    LOG(ERROR) << "DoBlasTrsmBatched is not implemented";
-    return false;
-  }
+                         int batch_count) override;
 
   bool DoBlasTrsmBatched(Stream* stream, blas::Side side, blas::UpperLower uplo,
                          blas::Transpose transa, blas::Diagonal diag,
                          uint64_t m, uint64_t n, std::complex<float> alpha,
                          const DeviceAddress<std::complex<float>*>& as, int lda,
                          DeviceAddress<std::complex<float>*>* bs, int ldb,
-                         int batch_count) override {
-    LOG(ERROR) << "DoBlasTrsmBatched is not implemented";
-    return false;
-  }
+                         int batch_count) override;
 
   bool DoBlasTrsmBatched(Stream* stream, blas::Side side, blas::UpperLower uplo,
                          blas::Transpose transa, blas::Diagonal diag,
                          uint64_t m, uint64_t n, std::complex<double> alpha,
                          const DeviceAddress<std::complex<double>*>& as,
                          int lda, DeviceAddress<std::complex<double>*>* bs,
-                         int ldb, int batch_count) override {
-    LOG(ERROR) << "DoBlasTrsmBatched is not implemented";
-    return false;
-  }
+                         int ldb, int batch_count) override;
 
   absl::Status GetVersion(std::string* version) override {
     return absl::OkStatus();

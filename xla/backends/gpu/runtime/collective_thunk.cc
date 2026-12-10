@@ -38,6 +38,7 @@ limitations under the License.
 #include "tsl/profiler/lib/scoped_annotation.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/runtime/annotation.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_execution.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/collective_thunk.pb.h"
@@ -53,10 +54,10 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/collective_ops_utils.h"
-#include "xla/service/computation_placer.h"
-#include "xla/service/gpu/buffer_allocations.h"
+#include "xla/service/device_assignment.h"
 #include "xla/service/rendezvous.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
@@ -99,6 +100,7 @@ bool IsTypeSupportedBy(PrimitiveType element_type, Thunk::Kind reduction_op) {
       // they involve actual computation and not just data movement.
     case F8E5M2FNUZ:
     case F8E4M3FNUZ:
+    case F8E5M3FNU:
     case F8E8M0FNU:
       return !IsReductionCollective(reduction_op);
     default:
@@ -550,7 +552,7 @@ absl::StatusOr<GpuCliqueKey> CollectiveThunk::GetCliqueKey(
 std::string CollectiveThunk::GetDeviceString(
     const CollectiveParams& collective_params) {
   GlobalDeviceId global_device_id = collective_params.global_device_id;
-  DeviceAssignment::LogicalID logical_id =
+  LogicalDeviceId logical_id =
       collective_params.device_assn->LogicalIdForDevice(global_device_id)
           .value();
   return absl::StrFormat("(r%d, p%d) : GlobalID %d, ord %d",

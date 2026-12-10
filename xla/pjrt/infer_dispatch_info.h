@@ -16,7 +16,10 @@ limitations under the License.
 #ifndef XLA_PJRT_INFER_DISPATCH_INFO_H_
 #define XLA_PJRT_INFER_DISPATCH_INFO_H_
 
+#include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "absl/status/statusor.h"
@@ -26,7 +29,9 @@ limitations under the License.
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/pjrt/pjrt_layout.h"
 #include "xla/service/computation_layout.h"
+#include "xla/service/device_assignment.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/shape.h"
 #include "xla/xla.pb.h"
@@ -67,6 +72,7 @@ struct PjRtLoadedExecutableDispatchInfo {
   };
   std::unique_ptr<InputHloSnapshotBits> input_hlo_snapshot_bits;
   std::unique_ptr<Extras> extras;
+  bool dump_hlo_snapshots = false;
 };
 
 // Helper for extracting parameter shapes from GetParameterShapes.

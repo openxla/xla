@@ -103,10 +103,6 @@ bool operator==(const HLORTVar& lhs, const HLORTVar& rhs) {
          lhs.map == rhs.map;
 }
 
-inline bool operator!=(const HLORTVar& lhs, const HLORTVar& rhs) {
-  return !(lhs == rhs);
-}
-
 std::optional<int64_t> GetIntOrSplatIntValue(mlir::Attribute attr) {
   if (auto int_attr = mlir::dyn_cast<mlir::IntegerAttr>(attr)) {
     return int_attr.getInt();
@@ -1823,6 +1819,11 @@ IndexingMap ComputeEpilogueInputToOutputIndexing(
   CHECK(!chain.empty()) << "There is no use chain from parent to root";
   OperandIndexing root_indexing(
       CreateIdentityMap(epilogue_parent.shape(), mlir_context));
+  // Simplify the identity map so that the result is in canonical form even if
+  // the chain is trivial (parent == root). Otherwise, e.g. size-1 dimensions
+  // would be folded to constants only when there is a non-trivial epilogue,
+  // making semantically equal indexings compare unequal.
+  root_indexing.Simplify();
   for (int i = 1; i < chain.size(); ++i) {
     const auto& producer = chain[i - 1].instruction();
     const auto& user = chain[i].instruction();
@@ -1901,10 +1902,6 @@ void OperandIndexing::VerifyOrDie() const {
 
 bool operator==(const OperandIndexing& lhs, const OperandIndexing& rhs) {
   return lhs.map_ == rhs.map_ && absl::c_equal(lhs.rt_vars_, rhs.rt_vars_);
-}
-
-bool operator==(const RuntimeVarIndexing& lhs, const RuntimeVarIndexing& rhs) {
-  return lhs.map == rhs.map && lhs.instruction_ref == rhs.instruction_ref;
 }
 
 OperandIndexing ComposeOperandIndexing(const OperandIndexing& first,

@@ -67,98 +67,6 @@ using ::testing::HasSubstr;
 using ::testing::Not;
 using ::xla::xtile::BlockLevelParameters;
 
-// Returns true if the given `opcode` supports the given `type` with respect to
-// HLO semantics. This is completely independent of the what Triton supports or
-// what the hardware supports.
-//
-// This function is used to decide what test combinations are generated. Without
-// it we would need to generate all combinations and skip invalid ones. Because
-// there are a lot of invalid combinations the test output will be very noisy.
-// A slightly more robust alternative would be to call the HLO verifier
-// directly, but that works at the level of an HLO instruction, which we don't
-// have at the time we're deciding what tests to generate.
-bool DoesOpSupportType(HloOpcode opcode, PrimitiveType type) {
-  namespace pu = ::xla::primitive_util;
-
-  switch (opcode) {
-    case HloOpcode::kAnd:
-    case HloOpcode::kOr:
-    case HloOpcode::kXor:
-    case HloOpcode::kNot:
-      return type == PRED || pu::IsIntegralType(type);
-    case HloOpcode::kAtan2:
-    case HloOpcode::kCos:
-    case HloOpcode::kExp:
-    case HloOpcode::kExpm1:
-    case HloOpcode::kLog:
-    case HloOpcode::kLog1p:
-    case HloOpcode::kRsqrt:
-    case HloOpcode::kSin:
-    case HloOpcode::kSqrt:
-    case HloOpcode::kTan:
-    case HloOpcode::kTanh:
-    case HloOpcode::kReal:
-    case HloOpcode::kImag:
-    case HloOpcode::kLogistic:
-    case HloOpcode::kCholesky:
-    case HloOpcode::kTriangularSolve:
-      return pu::IsFloatingPointType(type) || pu::IsComplexType(type);
-    case HloOpcode::kAcos:
-    case HloOpcode::kAcosh:
-    case HloOpcode::kAsinh:
-    case HloOpcode::kAtanh:
-    case HloOpcode::kSinh:
-    case HloOpcode::kAsin:
-    case HloOpcode::kCbrt:
-    case HloOpcode::kCosh:
-    case HloOpcode::kErf:
-    case HloOpcode::kFloor:
-    case HloOpcode::kCeil:
-    case HloOpcode::kFma:
-    case HloOpcode::kIsFinite:
-    case HloOpcode::kRoundNearestAfz:
-    case HloOpcode::kRoundNearestEven:
-    case HloOpcode::kReducePrecision:
-      return pu::IsFloatingPointType(type);
-    case HloOpcode::kClz:
-    case HloOpcode::kShiftRightArithmetic:
-    case HloOpcode::kShiftRightLogical:
-    case HloOpcode::kShiftLeft:
-    case HloOpcode::kPopulationCount:
-      return pu::IsIntegralType(type);
-    case HloOpcode::kAbs:
-    case HloOpcode::kSign:
-      return pu::IsSignedIntegralType(type) || pu::IsFloatingPointType(type) ||
-             pu::IsComplexType(type);
-    case HloOpcode::kPower:
-    case HloOpcode::kDivide:
-    case HloOpcode::kRemainder:
-    case HloOpcode::kSubtract:
-    case HloOpcode::kIota:
-      return type != PRED;
-    case HloOpcode::kNegate:
-      return type != PRED && type != F8E8M0FNU;
-    case HloOpcode::kRng:
-      return !pu::IsComplexType(type);
-    case HloOpcode::kComplex:
-      return type == F32 || type == F64;
-    case HloOpcode::kDot:
-      return type != PRED;
-    case HloOpcode::kScaledDot:
-      return type == F8E4M3FN || type == F4E2M1FN || type == F8E5M2 ||
-             type == BF16 || type == F8E8M0FNU || type == S8;
-    case HloOpcode::kBatchNormInference:
-    case HloOpcode::kBatchNormTraining:
-    case HloOpcode::kBatchNormGrad:
-    case HloOpcode::kStochasticConvert:
-      return pu::IsFloatingPointType(type);
-    default:
-      // Returning true by default ensures that newly added ops are not
-      // skipped.
-      return true;
-  }
-}
-
 std::vector<xla::PrimitiveType> AllOpSupportedTypes(HloOpcode opcode) {
   std::vector<xla::PrimitiveType> result;
   absl::c_copy_if(AllXlaDataTypes(), std::back_inserter(result),
@@ -384,6 +292,34 @@ TEST_F(SupportTest, IsTritonSupportedComputationSkipsRootTuple) {
       *module->entry_computation(), se::CudaComputeCapability::Hopper()));
 }
 
+// TODO(b/593322743): Remove this test along with
+// `IsTritonSupportedInstructionForFusion` once PriorityFusion can fuse shift
+// ops without severely regressing compile time (verify b/592705587).
+TEST_F(SupportTest, IsTritonSupportedInstructionForFusionDisallowsShiftOps) {
+  constexpr absl::string_view kHlo = R"(
+  HloModule m
+  ENTRY main {
+    p0 = u32[16] parameter(0)
+    p1 = u32[16] parameter(1)
+    shl = u32[16] shift-left(p0, p1)
+    srl = u32[16] shift-right-logical(p0, p1)
+    sra = u32[16] shift-right-arithmetic(p0, p1)
+    add = u32[16] add(p0, p1)
+    ROOT res = (u32[16], u32[16], u32[16], u32[16]) tuple(shl, srl, sra, add)
+  })";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const se::GpuComputeCapability cc = se::CudaComputeCapability::Hopper();
+  for (absl::string_view name : {"shl", "srl", "sra"}) {
+    const HloInstruction* instr = FindInstruction(module.get(), name);
+    ASSERT_NE(instr, nullptr);
+    EXPECT_TRUE(IsTritonSupportedInstruction(*instr, cc));
+    EXPECT_FALSE(IsTritonSupportedInstructionForFusion(*instr, cc));
+  }
+  const HloInstruction* add = FindInstruction(module.get(), "add");
+  ASSERT_NE(add, nullptr);
+  EXPECT_TRUE(IsTritonSupportedInstructionForFusion(*add, cc));
+}
+
 class SupportTestWithTypeAndOpcodeAndDeviceParam
     : public SupportTest,
       public ::testing::WithParamInterface<
@@ -475,9 +411,9 @@ INSTANTIATE_TEST_SUITE_P(PadTestSuite, PadTest,
                          AllTestCombinationsForOpcodes(kTestedOpsPad),
                          SupportTestTypeAndOpcodeAndDeviceToString);
 
-TEST_F(HloHardwareIndependentTestBase, PadOutsideGemmFusionIsRejected) {
+TEST_F(HloHardwareIndependentTestBase, PadOutsideFusionIsAllowed) {
   const std::string kHlo = R"(
-HloModule PadOutsideGemmFusion
+HloModule PadOutsideFusion
 
 ENTRY main {
   p0 = f32[4, 4] parameter(0)
@@ -489,13 +425,10 @@ ENTRY main {
   const HloInstruction* pad = module->entry_computation()->root_instruction();
   auto decision = IsTritonSupportedInstruction(
       *pad, se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
-  EXPECT_FALSE(decision);
-  EXPECT_THAT(
-      decision.Explain(),
-      ::testing::HasSubstr("Pads are only supported within GEMM fusions"));
+  EXPECT_TRUE(decision) << decision.Explain();
 }
 
-TEST_F(HloHardwareIndependentTestBase, PadInsideGenericTritonFusionIsRejected) {
+TEST_F(HloHardwareIndependentTestBase, PadInsideGenericTritonFusionIsAllowed) {
   const std::string kHlo = R"(
 HloModule PadInsideGenericTritonFusion
 
@@ -520,10 +453,7 @@ ENTRY main {
   const HloInstruction* pad = comp->root_instruction();
   auto decision = IsTritonSupportedInstruction(
       *pad, se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
-  EXPECT_FALSE(decision);
-  EXPECT_THAT(
-      decision.Explain(),
-      ::testing::HasSubstr("Pads are only supported within GEMM fusions"));
+  EXPECT_TRUE(decision) << decision.Explain();
 }
 
 TEST_F(HloHardwareIndependentTestBase, PadInsideGemmFusionIsAllowed) {
@@ -675,14 +605,8 @@ ENTRY triton_computation {
           hlo_text, data_type_in,  // The type provided here is irrelevant.
           HloOpcode::kConvert));
 
-  // The two variables below are only needed prior to C++20 as capturing
-  // structured bindings is not supported.
-  // TODO(b/328238952): remove this indirection after XLA moves to C++20.
-  PrimitiveType captured_in = data_type_in;
-  PrimitiveType captured_out = data_type_out;
-
   auto any_is = [=](PrimitiveType compare) {
-    return captured_in == compare || captured_out == compare;
+    return data_type_in == compare || data_type_out == compare;
   };
 
   bool crashes_on_failure = false;
@@ -755,14 +679,6 @@ ENTRY triton_computation {
          data_type == PrimitiveType::F8E4M3FN)) {
       fail_mode = ExpectedFailMode::kCrash;
     }
-  } else {
-    if (((opcode == HloOpcode::kMaximum || opcode == HloOpcode::kMinimum) &&
-         (data_type == PrimitiveType::F8E5M2 ||
-          data_type == PrimitiveType::F8E4M3FN ||
-          data_type == PrimitiveType::F8E5M2FNUZ ||
-          data_type == PrimitiveType::F8E4M3FNUZ))) {
-      fail_mode = ExpectedFailMode::kCrash;
-    }
   }
 
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 32}, cc, fail_mode);
@@ -796,14 +712,6 @@ ENTRY triton_computation {
         (data_type == PrimitiveType::BF16 || data_type == PrimitiveType::F16 ||
          data_type == PrimitiveType::F8E5M2 ||
          data_type == PrimitiveType::F8E4M3FN)) {
-      fail_mode = ExpectedFailMode::kCrash;
-    }
-  } else {
-    if (((opcode == HloOpcode::kMaximum || opcode == HloOpcode::kMinimum) &&
-         (data_type == PrimitiveType::F8E5M2 ||
-          data_type == PrimitiveType::F8E4M3FN ||
-          data_type == PrimitiveType::F8E5M2FNUZ ||
-          data_type == PrimitiveType::F8E4M3FNUZ))) {
       fail_mode = ExpectedFailMode::kCrash;
     }
   }
@@ -859,19 +767,7 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(TestedInstruction ti, ParseTemplateAndGetInstruction(
                                                  hlo_text, data_type, opcode));
 
-  bool skip_failure_branch_to_avoid_crash = false;
-  if (cc.IsRocm()) {
-    skip_failure_branch_to_avoid_crash =
-        (opcode == HloOpcode::kClamp || opcode == HloOpcode::kSelect) &&
-        (data_type == PrimitiveType::F8E5M2 ||
-         data_type == PrimitiveType::F8E4M3FN ||
-         data_type == PrimitiveType::F8E5M2FNUZ ||
-         data_type == PrimitiveType::F8E4M3FNUZ);
-  }
-
-  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 32}, cc,
-                 skip_failure_branch_to_avoid_crash ? ExpectedFailMode::kCrash
-                                                    : ExpectedFailMode::kFail);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 32}, cc);
 }
 
 constexpr std::array kTestedOpsTernaryElementwise = {
@@ -913,15 +809,7 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
       ParseTemplateAndGetInstruction(kHloTestTemplate, data_type, opcode));
-  bool crashes_on_failure = data_type == PrimitiveType::F8E4M3FN ||
-                            data_type == PrimitiveType::F8E5M2;
-  if (cc.IsRocm()) {
-    crashes_on_failure |= data_type == PrimitiveType::F8E5M2FNUZ ||
-                          data_type == PrimitiveType::F8E4M3FNUZ;
-  }
-  RunSupportTest(
-      std::move(ti), /*output_tile_sizes=*/{1}, cc,
-      crashes_on_failure ? ExpectedFailMode::kCrash : ExpectedFailMode::kFail);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
 TEST_P(ReduceTest, IsTritonSupportedReductionWithMultidimensionalTile) {
@@ -989,15 +877,7 @@ ENTRY triton_computation {
       TestedInstruction ti,
       ParseTemplateAndGetInstruction(kHloTestTemplate, data_type, opcode));
 
-  bool crashes_on_failure = data_type == PrimitiveType::F8E4M3FN ||
-                            data_type == PrimitiveType::F8E5M2;
-  if (cc.IsRocm()) {
-    crashes_on_failure |= data_type == PrimitiveType::F8E5M2FNUZ ||
-                          data_type == PrimitiveType::F8E4M3FNUZ;
-  }
-  RunSupportTest(
-      std::move(ti), /*output_tile_sizes=*/{1}, cc,
-      crashes_on_failure ? ExpectedFailMode::kCrash : ExpectedFailMode::kFail);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
 TEST_P(ReduceTest,
@@ -1069,6 +949,33 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
       ParseTemplateAndGetInstruction(kHloTestTemplate, data_type, opcode));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
+}
+
+TEST_F(SupportTest, ParameterOnlyReducerFailsGracefullyWithTriton) {
+  const std::string kHloTestTemplate = R"(
+take_last {
+  p0 = f32[] parameter(0)
+  ROOT p1 = f32[] parameter(1)
+}
+
+ENTRY triton_computation {
+  p0 = f32[4, 8] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT reduce = f32[4] reduce(p0, p1), dimensions={1}, to_apply=take_last
+})";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(kHloTestTemplate, F32,
+                                                      HloOpcode::kReduce));
+  const se::GpuComputeCapability cc = DefaultDeviceForTesting();
+  CodegenDecision decision = IsTritonSupportedInstruction(ti.Instruction(), cc);
+  EXPECT_FALSE(decision);
+  EXPECT_THAT(decision.Explain(),
+              ::testing::HasSubstr(
+                  "Reduction computation that just returns a parameter is not "
+                  "supported"));
+  // The emitter has to reject the computation as well: a padded tile must not
+  // silently reduce to the init value.
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
@@ -1161,15 +1068,7 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
       ParseTemplateAndGetInstruction(kHloTestTemplate, data_type, opcode));
-  bool crashes_on_failure = data_type == PrimitiveType::F8E4M3FN ||
-                            data_type == PrimitiveType::F8E5M2;
-  if (cc.IsRocm()) {
-    crashes_on_failure |= data_type == PrimitiveType::F8E5M2FNUZ ||
-                          data_type == PrimitiveType::F8E4M3FNUZ;
-  }
-  RunSupportTest(
-      std::move(ti), /*output_tile_sizes=*/{1}, cc,
-      crashes_on_failure ? ExpectedFailMode::kCrash : ExpectedFailMode::kFail);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
 constexpr std::array kTestedOpsScan = {HloOpcode::kScan};
@@ -1178,15 +1077,17 @@ INSTANTIATE_TEST_SUITE_P(ScanTestSuite, ScanTest,
                          AllTestCombinationsForOpcodes(kTestedOpsScan),
                          SupportTestTypeAndOpcodeAndDeviceToString);
 
-// Negative tests for CanTritonHandleScan forbid conditions.
+// Tests for CanTritonHandleScan.
 class ScanSupportTest : public SupportTest {
  public:
-  void ExpectScanNotSupported(absl::string_view entry_hlo,
+  void ExpectScanNotSupported(absl::string_view expected_reason,
+                              absl::string_view entry_hlo,
                               absl::string_view combiner_hlo = R"(
   add {
     Arg_0 = f32[] parameter(0)
     Arg_1 = f32[] parameter(1)
-    ROOT add = f32[] add(Arg_0, Arg_1)
+    add = f32[] add(Arg_0, Arg_1)
+    ROOT t = (f32[], f32[]) tuple(add, add)
   })") {
     ASSERT_OK_AND_ASSIGN(auto module,
                          xla::ParseAndReturnUnverifiedModule(
@@ -1195,13 +1096,45 @@ class ScanSupportTest : public SupportTest {
         module->entry_computation()->root_instruction();
     const HloInstruction* scan =
         root->opcode() == HloOpcode::kScan ? root : root->operand(0);
-    EXPECT_FALSE(IsTritonSupportedInstruction(
-        *scan, se::CudaComputeCapability::Hopper()));
+    CodegenDecision decision = IsTritonSupportedInstruction(
+        *scan, se::CudaComputeCapability::Hopper());
+    EXPECT_FALSE(decision);
+    EXPECT_THAT(decision.Explain(), HasSubstr(expected_reason));
+  }
+
+  // Parses a bf16 scan whose combiner, named `combiner`, is `combiner_hlo`.
+  absl::StatusOr<TestedInstruction> ParseScanWithCombiner(
+      absl::string_view combiner_hlo) {
+    constexpr absl::string_view kEntryHlo = R"(
+  ENTRY triton_computation {
+    param = bf16[127] parameter(0)
+    init = bf16[] constant(0)
+    scan = (bf16[127], bf16[]) scan(param, init), dimensions={0},
+      to_apply=combiner, num_carries=1, is_associative=true
+    ROOT gte = bf16[127] get-tuple-element(scan), index=0
+  })";
+    return ParseTemplateAndGetInstruction(
+        absl::StrCat(combiner_hlo, "\n", kEntryHlo), PRIMITIVE_TYPE_INVALID,
+        HloOpcode::kScan);
+  }
+
+  // Expects that the scan with `combiner_hlo` is forbidden because it is not
+  // additive, and that the emitter rejects it as well.
+  void ExpectNonAdditiveScanNotSupported(absl::string_view combiner_hlo) {
+    ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                         ParseScanWithCombiner(combiner_hlo));
+    CodegenDecision decision = IsTritonSupportedInstruction(
+        ti.Instruction(), se::CudaComputeCapability::Ampere());
+    EXPECT_FALSE(decision);
+    EXPECT_THAT(decision.Explain(),
+                HasSubstr("Only additive scans are supported in Triton."));
+    RunSupportTest(std::move(ti), /*output_tile_sizes=*/{},
+                   se::CudaComputeCapability::Ampere());
   }
 };
 
 TEST_F(ScanSupportTest, ScanMustReturnTuple) {
-  ExpectScanNotSupported(R"(
+  ExpectScanNotSupported("Scan must return a tuple.", R"(
   ENTRY main {
     param = f32[10] parameter(0)
     init = f32[] constant(0)
@@ -1210,19 +1143,34 @@ TEST_F(ScanSupportTest, ScanMustReturnTuple) {
   })");
 }
 
-TEST_F(ScanSupportTest, ReverseScanNotSupported) {
-  ExpectScanNotSupported(R"(
-  ENTRY main {
+TEST_F(ScanSupportTest, ReverseScanSupported) {
+  constexpr absl::string_view kHloText = R"(
+  add {
+    Arg_0 = f32[] parameter(0)
+    Arg_1 = f32[] parameter(1)
+    add = f32[] add(Arg_0, Arg_1)
+    ROOT t = (f32[], f32[]) tuple(add, add)
+  }
+
+  ENTRY triton_computation {
     param = f32[10] parameter(0)
     init = f32[] constant(0)
     scan = (f32[10], f32[]) scan(param, init), dimensions={0}, to_apply=add,
       num_carries=1, is_associative=true, is_reverse=true
     ROOT gte = f32[10] get-tuple-element(scan), index=0
-  })");
+  })";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(
+                           kHloText, PRIMITIVE_TYPE_INVALID, HloOpcode::kScan));
+  EXPECT_TRUE(IsTritonSupportedInstruction(
+      ti.Instruction(), se::CudaComputeCapability::Hopper()));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{},
+                 se::CudaComputeCapability::Hopper());
 }
 
 TEST_F(ScanSupportTest, MultiInputScanNotSupported) {
-  ExpectScanNotSupported(R"(
+  ExpectScanNotSupported(
+      "Only single-input, single-carry scans are supported in Triton.", R"(
   ENTRY main {
     p0 = f32[10] parameter(0)
     p1 = f32[10] parameter(1)
@@ -1231,7 +1179,7 @@ TEST_F(ScanSupportTest, MultiInputScanNotSupported) {
       to_apply=add, num_carries=1, is_associative=true
     ROOT gte = f32[10] get-tuple-element(scan), index=0
   })",
-                         R"(
+      R"(
   add {
     Arg_0 = f32[] parameter(0)
     Arg_1 = f32[] parameter(1)
@@ -1243,7 +1191,8 @@ TEST_F(ScanSupportTest, MultiInputScanNotSupported) {
 }
 
 TEST_F(ScanSupportTest, MultiCarryScanNotSupported) {
-  ExpectScanNotSupported(R"(
+  ExpectScanNotSupported(
+      "Only single-input, single-carry scans are supported in Triton.", R"(
   ENTRY main {
     p0 = f32[10] parameter(0)
     init0 = f32[] constant(0)
@@ -1252,7 +1201,7 @@ TEST_F(ScanSupportTest, MultiCarryScanNotSupported) {
       to_apply=add, num_carries=2, is_associative=true
     ROOT gte = f32[10] get-tuple-element(scan), index=0
   })",
-                         R"(
+      R"(
   add {
     Arg_0 = f32[] parameter(0)
     Arg_1 = f32[] parameter(1)
@@ -1264,7 +1213,8 @@ TEST_F(ScanSupportTest, MultiCarryScanNotSupported) {
 }
 
 TEST_F(ScanSupportTest, NonAssociativeScanNotSupported) {
-  ExpectScanNotSupported(R"(
+  ExpectScanNotSupported("Triton requires the scan combiner to be associative.",
+                         R"(
   ENTRY main {
     param = f32[10] parameter(0)
     init = f32[] constant(0)
@@ -1274,20 +1224,130 @@ TEST_F(ScanSupportTest, NonAssociativeScanNotSupported) {
   })");
 }
 
-TEST_F(ScanSupportTest, ScanOverNonLastDimensionNotSupported) {
-  ExpectScanNotSupported(R"(
-  ENTRY main {
+TEST_F(ScanSupportTest, ScanOverNonLastDimensionSupported) {
+  constexpr absl::string_view kHloText = R"(
+  add {
+    Arg_0 = f32[8] parameter(0)
+    Arg_1 = f32[8] parameter(1)
+    add = f32[8] add(Arg_0, Arg_1)
+    ROOT t = (f32[8], f32[8]) tuple(add, add)
+  }
+
+  ENTRY triton_computation {
     param = f32[16,8] parameter(0)
     init = f32[8] parameter(1)
     scan = (f32[16,8], f32[8]) scan(param, init), dimensions={0}, to_apply=add,
       num_carries=1, is_associative=true
     ROOT gte = f32[16,8] get-tuple-element(scan), index=0
+  })";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(
+                           kHloText, PRIMITIVE_TYPE_INVALID, HloOpcode::kScan));
+  EXPECT_TRUE(IsTritonSupportedInstruction(
+      ti.Instruction(), se::CudaComputeCapability::Hopper()));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{8},
+                 se::CudaComputeCapability::Hopper());
+}
+
+TEST_F(ScanSupportTest, FloatNormalizedAdditiveScanSupported) {
+  // FloatNormalization produces this combiner for bf16 scans on Ampere.
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti, ParseScanWithCombiner(R"(
+  combiner {
+    Arg_0 = bf16[] parameter(0)
+    Arg_1 = bf16[] parameter(1)
+    c0 = f32[] convert(Arg_0)
+    c1 = f32[] convert(Arg_1)
+    add = f32[] add(c0, c1)
+    out = bf16[] convert(add)
+    ROOT t = (bf16[], bf16[]) tuple(out, out)
+  })"));
+  EXPECT_TRUE(IsTritonSupportedInstruction(
+      ti.Instruction(), se::CudaComputeCapability::Ampere()));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{},
+                 se::CudaComputeCapability::Ampere());
+}
+
+TEST_F(ScanSupportTest, NonAdditiveScanNotSupported) {
+  ExpectNonAdditiveScanNotSupported(R"(
+  combiner {
+    Arg_0 = bf16[] parameter(0)
+    Arg_1 = bf16[] parameter(1)
+    max = bf16[] maximum(Arg_0, Arg_1)
+    ROOT t = (bf16[], bf16[]) tuple(max, max)
+  })");
+}
+
+TEST_F(ScanSupportTest, FloatNormalizedNonAdditiveScanNotSupported) {
+  ExpectNonAdditiveScanNotSupported(R"(
+  combiner {
+    Arg_0 = bf16[] parameter(0)
+    Arg_1 = bf16[] parameter(1)
+    c0 = f32[] convert(Arg_0)
+    c1 = f32[] convert(Arg_1)
+    max = f32[] maximum(c0, c1)
+    out = bf16[] convert(max)
+    ROOT t = (bf16[], bf16[]) tuple(out, out)
+  })");
+}
+
+TEST_F(ScanSupportTest, ScanWithCarryDifferentFromOutputNotSupported) {
+  ExpectNonAdditiveScanNotSupported(R"(
+  combiner {
+    Arg_0 = bf16[] parameter(0)
+    Arg_1 = bf16[] parameter(1)
+    sum = bf16[] add(Arg_0, Arg_1)
+    carry = bf16[] add(sum, Arg_0)
+    ROOT t = (bf16[], bf16[]) tuple(sum, carry)
+  })");
+}
+
+TEST_F(ScanSupportTest, ScanWithNonParameterAddOperandNotSupported) {
+  ExpectNonAdditiveScanNotSupported(R"(
+  combiner {
+    Arg_0 = bf16[] parameter(0)
+    Arg_1 = bf16[] parameter(1)
+    square = bf16[] multiply(Arg_0, Arg_0)
+    add = bf16[] add(square, Arg_1)
+    ROOT t = (bf16[], bf16[]) tuple(add, add)
+  })");
+}
+
+TEST_F(ScanSupportTest, ScanWithMixedParameterTypesNotSupported) {
+  // The add operands are converted parameters, so only the type check fails.
+  ExpectScanNotSupported("Only additive scans are supported in Triton.", R"(
+  ENTRY main {
+    param = bf16[10] parameter(0)
+    init = f32[] constant(0)
+    scan = (f32[10], f32[]) scan(param, init), dimensions={0}, to_apply=add,
+      num_carries=1, is_associative=true
+    ROOT gte = f32[10] get-tuple-element(scan), index=0
   })",
                          R"(
   add {
-    Arg_0 = f32[8] parameter(0)
-    Arg_1 = f32[8] parameter(1)
-    ROOT add = f32[8] add(Arg_0, Arg_1)
+    Arg_0 = bf16[] parameter(0)
+    Arg_1 = f32[] parameter(1)
+    c0 = f32[] convert(Arg_0)
+    c1 = f32[] convert(Arg_1)
+    add = f32[] add(c0, c1)
+    out = f32[] convert(add)
+    ROOT t = (f32[], f32[]) tuple(out, out)
+  })");
+}
+
+TEST_F(ScanSupportTest, ScanWithoutOutputNotSupported) {
+  ExpectScanNotSupported("Only additive scans are supported in Triton.", R"(
+  ENTRY main {
+    param = f32[10] parameter(0)
+    init = f32[] constant(0)
+    ROOT scan = (f32[]) scan(param, init), dimensions={0}, to_apply=add,
+      num_carries=1, is_associative=true
+  })",
+                         R"(
+  add {
+    Arg_0 = f32[] parameter(0)
+    Arg_1 = f32[] parameter(1)
+    add = f32[] add(Arg_0, Arg_1)
+    ROOT t = (f32[]) tuple(add)
   })");
 }
 
@@ -1390,10 +1450,10 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 64, 1}, cc);
 }
 
-TEST_P(ConcatenateDeviceTest, TritonDoesNotSupportUnalignedConcatenate) {
+TEST_P(ConcatenateDeviceTest, TritonSupportsConcatenateOfOddSizedOperand) {
   auto cc = GetParam();
-  // Operand 0 has size 63 along concat dim (1), which is not divisible by 8.
-  // Operand 1 has size 128 (aligned).
+  // Operand 0 has an odd size (63) along concat dim (1), so only a tile size of
+  // 1 along that dimension keeps every tile inside one operand.
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   p0 = $0[18,63,20] parameter(0)
@@ -1403,7 +1463,7 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
                        ParseTemplateAndGetInstruction(kHloTestTemplate, F32,
                                                       HloOpcode::kConcatenate));
-  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 64, 1}, cc);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 1, 1}, cc);
 }
 
 TEST_P(ConcatenateDeviceTest, TritonSupportsSub64AlignedConcatenate) {
@@ -2636,6 +2696,57 @@ ENTRY triton_computation {
       *dot, se::GpuComputeCapability(se::CudaComputeCapability::Volta())));
 }
 
+TEST_F(HloHardwareIndependentTestBase, ScaledDotBlock16IsRejectedOnBlackwell) {
+  struct TestCase {
+    absl::string_view lhs;
+    absl::string_view rhs;
+    absl::string_view lhs_scale;
+    absl::string_view rhs_scale;
+    bool allowed_on_blackwell;
+  };
+  constexpr TestCase kCases[] = {
+      {"f4e2m1fn[128,256]", "f4e2m1fn[128,256]", "f8e4m3fn[128,16]",
+       "f8e4m3fn[128,16]", /*allowed_on_blackwell=*/true},
+      {"f4e2m1fn[128,256]", "f4e2m1fn[128,256]", "f8e4m3fn[128,16]",
+       "f8e8m0fnu[128,8]", /*allowed_on_blackwell=*/false},
+      {"f4e2m1fn[128,256]", "f4e2m1fn[128,256]", "f8e8m0fnu[128,8]",
+       "f8e4m3fn[128,16]", /*allowed_on_blackwell=*/false},
+      {"f4e2m1fn[128,256]", "f4e2m1fn[128,256]", "f8e8m0fnu[128,16]",
+       "f8e8m0fnu[128,16]", /*allowed_on_blackwell=*/false},
+      {"f8e4m3fn[128,256]", "f8e4m3fn[128,256]", "f8e8m0fnu[128,16]",
+       "f8e8m0fnu[128,8]", /*allowed_on_blackwell=*/false},
+      {"f4e2m1fn[128,256]", "f4e2m1fn[128,256]", "f8e8m0fnu[128,8]",
+       "f8e8m0fnu[128,8]", /*allowed_on_blackwell=*/true},
+  };
+  for (const TestCase& tc : kCases) {
+    std::string hlo =
+        absl::Substitute(R"hlo(
+      ENTRY e {
+        lhs = $0 parameter(0)
+        rhs = $1 parameter(1)
+        lhs_scale = $2 parameter(2)
+        rhs_scale = $3 parameter(3)
+        ROOT dot = bf16[128,128] scaled-dot(lhs, rhs, lhs_scale, rhs_scale),
+            lhs_contracting_dims={1}, rhs_contracting_dims={1}
+      })hlo",
+                         tc.lhs, tc.rhs, tc.lhs_scale, tc.rhs_scale);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo));
+    const HloInstruction* dot = module->entry_computation()->root_instruction();
+    CodegenDecision blackwell = IsTritonSupportedInstruction(
+        *dot, se::GpuComputeCapability(se::CudaComputeCapability::Blackwell()));
+    EXPECT_EQ(blackwell.IsAllowed(), tc.allowed_on_blackwell) << hlo;
+    if (!tc.allowed_on_blackwell) {
+      EXPECT_THAT(blackwell.Explain(), HasSubstr("block-16"));
+    }
+    EXPECT_TRUE(
+        IsTritonSupportedInstruction(
+            *dot, se::GpuComputeCapability(se::CudaComputeCapability::Hopper()))
+            .IsAllowed())
+        << hlo;
+  }
+}
+
 // Triton cannot lower F8E4M3FN conversions before sm89.
 class ScaledDotF8E4M3FNTest
     : public SupportTest,
@@ -3683,6 +3794,7 @@ INSTANTIATE_TEST_SUITE_P(ConvolutionTestSuiteCcOnly, ConvolutionTestCcOnly,
 constexpr std::array kUnsupportedOps = {
     // clang-format off
     // go/keep-sorted start
+    HloOpcode::kDotGeneral,
     HloOpcode::kDynamicReshape,
     HloOpcode::kDynamicUpdateSlice,
     HloOpcode::kExp2,

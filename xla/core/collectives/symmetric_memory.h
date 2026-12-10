@@ -16,6 +16,9 @@ limitations under the License.
 #ifndef XLA_CORE_COLLECTIVES_SYMMETRIC_MEMORY_H_
 #define XLA_CORE_COLLECTIVES_SYMMETRIC_MEMORY_H_
 
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <string>
 
 #include "absl/status/status.h"
@@ -59,6 +62,35 @@ class SymmetricMemory {
     return absl::UnimplementedError("Peer address not supported");
   }
 
+  // Descriptor for a Compute Fabric Transport (CFT) logical endpoint backed by
+  // this symmetric memory.
+  struct CftHandle {
+    // Logical endpoint identifier (matches NCCL's `ncclCftLeId`).
+    uint32_t le_id = 0;
+    // Byte offset of this symmetric memory buffer within the logical endpoint.
+    size_t le_offset = 0;
+  };
+
+  // Returns the multicast CFT logical endpoint descriptor for this symmetric
+  // memory. Returns `UnimplementedError` if CFT multicast handles are not
+  // supported by the backend or platform.
+  virtual absl::StatusOr<CftHandle> multimem_cft_handle() const {
+    return absl::UnimplementedError("Multimem CFT handle not supported");
+  }
+
+  // Returns the CFT logical endpoint descriptor for this symmetric memory on
+  // a peer device.
+  //
+  // The rank argument is in the same rank space as the collective clique that
+  // created this memory. Backends are responsible for translating it to any
+  // backend-local rank space needed by their memory access API.
+  //
+  // Returns `UnimplementedError` if CFT peer handles are not supported by the
+  // backend or platform.
+  virtual absl::StatusOr<CftHandle> peer_cft_handle(RankId rank) const {
+    return absl::UnimplementedError("Peer CFT handle not supported");
+  }
+
   virtual std::string ToString() const = 0;
 
   // A packed kernel argument type for passing symmetric memory to device
@@ -66,10 +98,24 @@ class SymmetricMemory {
   using PackedKernelArg = void*;
   virtual PackedKernelArg PackKernelArg() const = 0;
 
+  // Returns a process-unique id of this symmetric memory. Unlike the object
+  // address, ids are never reused, so they can be used to detect that a
+  // symmetric memory was released and re-created (e.g. by a cache keyed by
+  // its device address).
+  uint64_t id() const { return id_; }
+
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const SymmetricMemory& mem) {
     absl::Format(&sink, "%s", mem.ToString());
   }
+
+ private:
+  static uint64_t NextId() {
+    static std::atomic<uint64_t> next_id{1};
+    return next_id.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  const uint64_t id_ = NextId();
 };
 
 }  // namespace xla

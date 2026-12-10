@@ -69,6 +69,13 @@ enum {
   // kClientHashValues adds support for `Client::HashValues`.
   kClientHashValues = 27,
 
+  // kDeserializeLoadedExecutable adds support for
+  // `Compiler::DeserializeLoadedExecutable`.
+  kDeserializeLoadedExecutable = 28,
+
+  // kBytesDType adds support for `DType::kBytes` arrays.
+  kBytesDType = 29,
+
   // kSentiel is used to derive kCurrent below. Keep this as the last value of
   // the enum.
   kSentiel,

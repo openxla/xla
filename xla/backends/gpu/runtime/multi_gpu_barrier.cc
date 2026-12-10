@@ -21,7 +21,6 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -34,6 +33,8 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/per_device_state.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/symmetric_memory.h"
+#include "xla/ffi/api/kernel_api.h"
+#include "xla/ffi/api/kernel_c_api.h"
 #include "xla/ffi/api/record_api.h"
 #include "xla/ffi/api/record_c_api.h"
 #include "xla/ffi/record_ffi.h"
@@ -42,7 +43,6 @@ limitations under the License.
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/gpu/gpu_kernel_registry.h"
 #include "xla/stream_executor/gpu/multi_gpu_barrier_kernel.h"
-#include "xla/stream_executor/kernel.h"
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
@@ -166,7 +166,7 @@ absl::Status LaunchMultiGpuBarrierWithNccl(
 }
 
 absl::StatusOr<const XLA_FFI_Command*> RecordMultiGpuBarrierWithNccl(
-    const se::gpu::MultiGpuBarrierWithNcclKernel::KernelType& kernel,
+    const XLA_FFI_Kernel* absl_nullable kernel,
     xla::ffi::RecordContext& record_ctx, int64_t num_devices, RankId rank,
     xla::SymmetricMemory* symmetric_memory,
     stream_executor::DeviceAddressBase local_barrier_signal_value,
@@ -174,7 +174,9 @@ absl::StatusOr<const XLA_FFI_Command*> RecordMultiGpuBarrierWithNccl(
   using MultiGpuBarrierWithNcclKernel =
       stream_executor::gpu::MultiGpuBarrierWithNcclKernel;
 
-  TF_RET_CHECK(static_cast<bool>(kernel)) << "Barrier kernel must be loaded";
+  if (kernel == nullptr) {
+    return absl::InvalidArgumentError("Barrier kernel must not be null");
+  }
   ABSL_RETURN_IF_ERROR(
       ValidateBarrierWithNcclInputs(num_devices, rank, symmetric_memory));
 
@@ -193,11 +195,8 @@ absl::StatusOr<const XLA_FFI_Command*> RecordMultiGpuBarrierWithNccl(
         /*block=*/
         {static_cast<int32_t>(MultiGpuBarrierWithNcclKernel::kMaxPeers), 1, 1},
         /*cluster=*/{0, 0, 0}};
-    return record_ctx.CreateLaunch(
-        std::string(kernel->name()).c_str(),
-        kernel->platform_specific_handle().kernel,
-        /*kernel_size=*/0, ffi::SourceFormat::kFunctionPtr, launch_dims,
-        /*shared_mem_bytes=*/0, /*uses_pdl=*/false, kernel_args);
+    return record_ctx.CreateLaunch(kernel, launch_dims,
+                                   /*shared_mem_bytes=*/0, kernel_args);
   }
 
   TF_RET_CHECK(record_ctx.action() == ffi::RecordAction::kUpdate)

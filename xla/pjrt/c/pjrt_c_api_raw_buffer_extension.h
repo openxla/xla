@@ -27,6 +27,7 @@ extern "C" {
 #endif
 
 typedef struct PJRT_RawBuffer PJRT_RawBuffer;
+typedef struct PJRT_ExternalDmaAccess PJRT_ExternalDmaAccess;
 
 typedef struct PJRT_RawBuffer_FunctionTable {
   size_t struct_size;
@@ -93,23 +94,62 @@ typedef struct PJRT_RawBuffer_FunctionTable {
                            void (*allocation_event_callback)(PJRT_Error* status,
                                                              void* user_data),
                            void* allocation_event_user_data);
-  // Returns the dma-buf fd, byte offset and byte size of this buffer, for
-  // external DMA engines. `offset` is measured from the start of the dma-buf,
-  // including for sliced raw buffers. The plugin owns `fd`, and the result is
-  // valid while `raw_buffer` is alive. Only returns a valid result when the
-  // plugin supports external DMA and the buffer is allocated and reachable.
+  // Starts one access to `raw_buffer` by an external DMA engine, which reaches
+  // device memory through the dma-buf the plugin exports. The caller ends the
+  // access with `access->vtable->destroy`; see PJRT_ExternalDmaAccess.
   // May be nullptr on older plugins (check struct_size).
-  PJRT_NO_DISCARD PJRT_Error* (*get_external_dma_info)(
-      const PJRT_RawBuffer* raw_buffer, int* fd, uint64_t* offset,
-      uint64_t* size);
+  PJRT_NO_DISCARD PJRT_Error* (*acquire_external_dma_access)(
+      PJRT_RawBuffer* raw_buffer, PJRT_ExternalDmaAccess* access);
 } PJRT_RawBuffer_FunctionTable;
 
 struct PJRT_RawBuffer {
   const PJRT_RawBuffer_FunctionTable* vtable;
 };
 
-PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawBuffer_FunctionTable, get_external_dma_info);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawBuffer_FunctionTable,
+                          acquire_external_dma_access);
 PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawBuffer, vtable);
+
+typedef struct PJRT_ExternalDmaAccess_FunctionTable {
+  size_t struct_size;
+  PJRT_Extension_Base* extension_start;
+  // Ends the access. Call it exactly once, when the engine is finished with
+  // the buffer, including when the event carries an error.
+  void (*destroy)(PJRT_ExternalDmaAccess* access);
+  // Returns the event that becomes ready once the buffer is allocated, its
+  // location inside the dma-buf is final, and the device work that used this
+  // memory before the allocation has finished. It does not wait for the work
+  // that defines the buffer's contents. The event carries the error if the
+  // buffer cannot be reached by external DMA. The access owns the returned
+  // reference; it is valid until `destroy`.
+  PJRT_DeviceEvent (*get_event)(const PJRT_ExternalDmaAccess* access);
+  // Returns the dma-buf fd, byte offset and byte size of the buffer behind
+  // `access`. `offset` is measured from the start of the dma-buf, including
+  // for sliced raw buffers. The plugin owns `fd`. Only valid once the event is
+  // ready without error.
+  PJRT_NO_DISCARD PJRT_Error* (*get_info)(const PJRT_ExternalDmaAccess* access,
+                                          int* fd, uint64_t* offset,
+                                          uint64_t* size);
+  // Returns an in-process identifier distinguishing distinct dma-buf export
+  // instances for a given `fd` from the same plugin, or 0 if not assigned. Two
+  // accesses backed by the same export return the same non-zero ID; a new
+  // export created after closing an fd returns a different non-zero ID. Only
+  // valid once the event is ready without error. May be nullptr on older
+  // plugins (check struct_size).
+  PJRT_NO_DISCARD PJRT_Error* (*get_region_id)(
+      const PJRT_ExternalDmaAccess* access, uint64_t* region_id);
+} PJRT_ExternalDmaAccess_FunctionTable;
+
+// One external DMA access to a PJRT_RawBuffer. From the moment its event is
+// ready until `destroy` is called, the memory does not move.
+struct PJRT_ExternalDmaAccess {
+  const PJRT_ExternalDmaAccess_FunctionTable* vtable;
+  // Opaque; owned by the plugin.
+  void* access;
+};
+
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExternalDmaAccess_FunctionTable, get_region_id);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExternalDmaAccess, access);
 
 struct PJRT_RawBuffer_CreateRawAliasOfBuffer_Args {
   size_t struct_size;

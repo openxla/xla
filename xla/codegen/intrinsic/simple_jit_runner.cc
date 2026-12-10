@@ -99,9 +99,9 @@ JitRunner::JitRunner(std::unique_ptr<llvm::Module> module,
         llvm::Twine(llvm::toString(jit_or_err.takeError())));
   }
   jit_ = std::move(jit_or_err.get());
-  // Match what production XLA:CPU codegen does as the last step of
-  // `IrCompiler::RunIrPasses`, so that accuracy tests measure the contracted
-  // (FMA-fused) code that actually ships rather than an unfused variant.
+  // Match what production XLA:CPU codegen does in `IrCompiler::RunIrPasses`, so
+  // that handwritten-IR accuracy tests measure contracted (FMA-fused) code
+  // while CppGen bitcode functions tagged with `kNoFpContractAttr` are skipped.
   llvm_ir::SetAllowContractOnFpArithmetic(*module);
   llvm::orc::ThreadSafeModule tsm(std::move(module), *tsc_);
   llvm::ExitOnError exit_on_err;
@@ -331,5 +331,56 @@ llvm::Function* CreateKTimesWrapper(llvm::Module* module,
   builder.CreateRet(last_result);
 
   return wrapper_func;
+}
+
+llvm::Function* CreateWrapperIntArgToFp(llvm::Function* func) {
+  llvm::LLVMContext& context = func->getContext();
+  llvm::IRBuilder<> builder(context);
+  llvm::Value* wrapped_arg = func->getArg(0);
+  llvm::Type* int_arg_type = llvm::IntegerType::get(
+      context, wrapped_arg->getType()->getScalarSizeInBits());
+  if (auto vec_type =
+          llvm::dyn_cast<llvm::VectorType>(wrapped_arg->getType())) {
+    int_arg_type =
+        llvm::VectorType::get(int_arg_type, vec_type->getElementCount());
+  }
+  llvm::Function* wrapper = llvm::Function::Create(
+      llvm::FunctionType::get(func->getReturnType(), {int_arg_type}, false),
+      llvm::GlobalValue::ExternalLinkage, func->getName() + "_itofp",
+      func->getParent());
+  wrapper->copyAttributesFrom(func);
+  llvm::BasicBlock* entry_bb =
+      llvm::BasicBlock::Create(context, "entry", wrapper);
+  builder.SetInsertPoint(entry_bb);
+  llvm::Value* float_arg =
+      builder.CreateBitCast(wrapper->getArg(0), wrapped_arg->getType());
+  llvm::Value* ret = builder.CreateCall(func, {float_arg});
+  builder.CreateRet(ret);
+  return wrapper;
+}
+
+llvm::Function* CreateWrapperFpRetToInt(llvm::Function* func) {
+  llvm::LLVMContext& context = func->getContext();
+  llvm::IRBuilder<> builder(context);
+  llvm::Type* ret_type = func->getReturnType();
+  llvm::Type* int_ret_type =
+      llvm::IntegerType::get(context, ret_type->getScalarSizeInBits());
+  if (auto vec_type = llvm::dyn_cast<llvm::VectorType>(ret_type)) {
+    int_ret_type =
+        llvm::VectorType::get(int_ret_type, vec_type->getElementCount());
+  }
+  llvm::Function* wrapper = llvm::Function::Create(
+      llvm::FunctionType::get(int_ret_type, {func->getArg(0)->getType()},
+                              false),
+      llvm::GlobalValue::ExternalLinkage, func->getName() + "_fptoi",
+      func->getParent());
+  wrapper->copyAttributesFrom(func);
+  llvm::BasicBlock* entry_bb =
+      llvm::BasicBlock::Create(context, "entry", wrapper);
+  builder.SetInsertPoint(entry_bb);
+  llvm::Value* ret = builder.CreateCall(func, {wrapper->getArg(0)});
+  ret = builder.CreateBitCast(ret, int_ret_type);
+  builder.CreateRet(ret);
+  return wrapper;
 }
 }  // namespace xla::codegen::intrinsic

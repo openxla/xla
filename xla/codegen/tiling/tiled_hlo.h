@@ -156,11 +156,6 @@ inline bool operator==(const TiledHloInstruction& lhs,
          lhs.operands() == rhs.operands();
 }
 
-inline bool operator!=(const TiledHloInstruction& lhs,
-                       const TiledHloInstruction& rhs) {
-  return !(lhs == rhs);
-}
-
 template <typename H>
 H AbslHashValue(H h, const TiledHloInstruction& tiled_hlo_instruction) {
   h = H::combine(std::move(h), *tiled_hlo_instruction.hlo(),
@@ -266,22 +261,10 @@ class TiledHloComputation {
 
 }  // namespace xla::gpu
 
-namespace xla::gpu::experimental {
-using ::xla::gpu::TiledHloComputation;
-using ::xla::gpu::TiledHloInstruction;
-using ::xla::gpu::TiledHloRegion;
-}  // namespace xla::gpu::experimental
-
 namespace xla {
 using ::xla::gpu::TiledHloComputation;
 using ::xla::gpu::TiledHloInstruction;
 using ::xla::gpu::TiledHloRegion;
 }  // namespace xla
-
-namespace xla::experimental {
-using ::xla::gpu::TiledHloComputation;
-using ::xla::gpu::TiledHloInstruction;
-using ::xla::gpu::TiledHloRegion;
-}  // namespace xla::experimental
 
 #endif  // XLA_CODEGEN_TILING_TILED_HLO_H_

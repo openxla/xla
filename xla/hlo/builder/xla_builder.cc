@@ -155,6 +155,14 @@ absl::Status NormalizeAndAssignSharing(HloInstructionProto* instr,
   return absl::OkStatus();
 }
 
+// Builds a Tuple without inheriting the builder's current frontend attributes.
+XlaOp TupleWithoutFrontendAttributes(XlaBuilder* builder,
+                                     absl::Span<const XlaOp> operands) {
+  XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
+      builder, FrontendAttributes());
+  return Tuple(builder, operands);
+}
+
 }  // namespace
 
 namespace internal {
@@ -2302,7 +2310,11 @@ absl::StatusOr<XlaOp> XlaBuilder::DotGeneralInternal(
   }
   std::vector<XlaOp> operands = {lhs, rhs};
   operands.insert(operands.end(), ext_operands.begin(), ext_operands.end());
-  return AddInstruction(std::move(instr), HloOpcode::kDot, operands);
+  // Sparse and block scaled dots are kDotGeneral; kDot stays binary.
+  return AddInstruction(
+      std::move(instr),
+      ext_operands.empty() ? HloOpcode::kDot : HloOpcode::kDotGeneral,
+      operands);
 }
 
 XlaOp ScaledDot(const XlaOp lhs, const XlaOp rhs, const XlaOp lhs_scale,
@@ -3637,6 +3649,9 @@ XlaOp XlaBuilder::AllReduceImpl(XlaOp operand, XlaComputationId computation,
       if (operand_shape->tuple_shapes().size() == 0) {
         return Unimplemented("0 element tuple AllReduce is not supported");
       }
+      // Operand-unpacking GTEs must not inherit the op's frontend attributes.
+      XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
+          this, FrontendAttributes());
       for (int i = 0; i < operand_shape->tuple_shapes().size(); ++i) {
         if (operand_shape->tuple_shapes(i).element_type() !=
             operand_shape->tuple_shapes(0).element_type()) {
@@ -3691,7 +3706,8 @@ XlaOp XlaBuilder::AllReduceImpl(XlaOp operand, XlaComputationId computation,
       // For a single-element tuple, wrap the result into a tuple.
       TF_RET_CHECK(operand_shapes.size() == 1);
       TF_RET_CHECK(ShapeUtil::Compatible(*operand_shapes[0], inferred_shape));
-      return Tuple({all_reduce});
+      // Result-wrapping tuple must not inherit the op's frontend attributes.
+      return TupleWithoutFrontendAttributes(this, {all_reduce});
     }
     return all_reduce;
   });
@@ -3727,6 +3743,9 @@ XlaOp XlaBuilder::AllGatherImpl(XlaOp operand, int64_t all_gather_dimension,
       if (operand_shape->tuple_shapes().size() == 0) {
         return Unimplemented("0 element tuple AllGather is not supported");
       }
+      // Operand-unpacking GTEs must not inherit the op's frontend attributes.
+      XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
+          this, FrontendAttributes());
       for (int i = 0; i < operand_shape->tuple_shapes().size(); ++i) {
         operand_shapes.push_back(&operand_shape->tuple_shapes(i));
         operands.push_back(GetTupleElement(operand, i));
@@ -3972,6 +3991,13 @@ absl::StatusOr<Shape> InferScanShape(
   final_shapes.reserve(num_outputs + num_carries);
   for (int i = 0; i < num_outputs; ++i) {
     Shape output_element_shape = scan_result_shapes[i];
+    if (scan_dimension < 0 ||
+        scan_dimension >
+            static_cast<int64_t>(output_element_shape.dimensions().size())) {
+      return InvalidArgument(
+          "Scan dimension %d out of bounds for output %d with shape %s",
+          scan_dimension, i, ShapeUtil::HumanString(output_element_shape));
+    }
     // Create array shape by inserting scan_dimension_size at scan_dimension
     std::vector<int64_t> dims(output_element_shape.dimensions().begin(),
                               output_element_shape.dimensions().end());
@@ -4414,6 +4440,9 @@ XlaOp XlaBuilder::ReduceScatterWithDeviceList(
       if (operand_shape->tuple_shapes().size() == 0) {
         return Unimplemented("0 element tuple ReduceScatter is not supported");
       }
+      // Operand-unpacking GTEs must not inherit the op's frontend attributes.
+      XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
+          this, FrontendAttributes());
       for (int i = 0; i < operand_shape->tuple_shapes().size(); ++i) {
         if (operand_shape->tuple_shapes(i).element_type() !=
             operand_shape->tuple_shapes(0).element_type()) {
@@ -4506,25 +4535,26 @@ XlaOp XlaBuilder::AllToAllArray(
         const Shape all_to_all_shape,
         ShapeInference::InferAllToAllShape(*operand_shape, split_dimension,
                                            concat_dimension, split_count));
-    HloInstructionProto instr;
-    *instr.mutable_shape() = operand_shape->ToProto();
-    if (replica_groups.num_replica_groups() == 0) {
-      auto* group = instr.add_replica_groups();
-      for (int64_t i = 0; i < split_count; ++i) {
-        group->add_replica_ids(i);
+    auto build_all_to_all = [&](XlaOp input) -> absl::StatusOr<XlaOp> {
+      ABSL_ASSIGN_OR_RETURN(const Shape* input_shape, GetShapePtr(input));
+      HloInstructionProto instr;
+      *instr.mutable_shape() = input_shape->ToProto();
+      if (replica_groups.num_replica_groups() == 0) {
+        auto* group = instr.add_replica_groups();
+        for (int64_t i = 0; i < split_count; ++i) {
+          group->add_replica_ids(i);
+        }
+      } else {
+        PopulateDeviceList(&instr, replica_groups);
       }
-    } else {
-      PopulateDeviceList(&instr, replica_groups);
-    }
-    instr.add_dimensions(split_dimension);
-    if (channel_id.has_value()) {
-      instr.set_channel_id(channel_id->handle());
-    }
-    ABSL_ASSIGN_OR_RETURN(
-        XlaOp all_to_all,
-        AddInstruction(std::move(instr), HloOpcode::kAllToAll, {operand}));
+      instr.add_dimensions(split_dimension);
+      if (channel_id.has_value()) {
+        instr.set_channel_id(channel_id->handle());
+      }
+      return AddInstruction(std::move(instr), HloOpcode::kAllToAll, {input});
+    };
     if (split_dimension == concat_dimension) {
-      return all_to_all;
+      return build_all_to_all(operand);
     }
     DimensionVector sizes;
     const bool is_unbounded = operand_shape->is_unbounded_dynamic();
@@ -4562,6 +4592,7 @@ XlaOp XlaBuilder::AllToAllArray(
       }
     }
 
+    XlaOp reshaped_operand;
     if (is_unbounded) {
       std::vector<bool> dynamic_dimensions;
       absl::c_transform(
@@ -4571,11 +4602,13 @@ XlaOp XlaBuilder::AllToAllArray(
           const Shape shape,
           ShapeUtil::MakeValidatedShape(all_to_all_shape.element_type(), sizes,
                                         dynamic_dimensions));
-      all_to_all =
-          MhloDynamicReshape(all_to_all, ConcatInDim(dynamic_sizes, 0), shape);
+      reshaped_operand =
+          MhloDynamicReshape(operand, ConcatInDim(dynamic_sizes, 0), shape);
     } else {
-      all_to_all = Reshape(all_to_all, sizes);
+      reshaped_operand = Reshape(operand, sizes);
     }
+
+    ABSL_ASSIGN_OR_RETURN(XlaOp all_to_all, build_all_to_all(reshaped_operand));
 
     std::vector<int64_t> permutation;
     const auto rank = operand_shape->dimensions().size();
@@ -5389,7 +5422,7 @@ absl::StatusOr<XlaComputation> XlaBuilder::BuildConstantSubGraph(
 
   // Add related ops to the computation.
   for (int64_t id : related_ops) {
-    if (substitutions.find(id) != substitutions.end()) {
+    if (substitutions.contains(id)) {
       // Skip adding this instruction; we will replace references to it with the
       // substitution instruction's id.
       continue;
@@ -6531,9 +6564,10 @@ XlaOp AllGatherTuple(absl::Span<const XlaOp> operands,
                      const std::optional<Layout>& layout,
                      const std::optional<bool> use_global_device_ids) {
   CHECK(!operands.empty());
-  return operands[0].builder()->AllGather(
-      operands[0].builder()->Tuple(operands), all_gather_dimension, shard_count,
-      replica_groups, channel_id, layout, use_global_device_ids);
+  XlaBuilder* builder = operands[0].builder();
+  return builder->AllGather(TupleWithoutFrontendAttributes(builder, operands),
+                            all_gather_dimension, shard_count, replica_groups,
+                            channel_id, layout, use_global_device_ids);
 }
 
 XlaOp CrossReplicaSum(const XlaOp operand,
@@ -6579,9 +6613,10 @@ XlaOp AllReduceTuple(absl::Span<const XlaOp> operands,
                      const std::optional<Shape>& shape_with_layout,
                      const std::optional<bool> use_global_device_ids) {
   CHECK(!operands.empty());
-  return operands[0].builder()->AllReduce(
-      operands[0].builder()->Tuple(operands), computation, replica_groups,
-      channel_id, shape_with_layout, use_global_device_ids);
+  XlaBuilder* builder = operands[0].builder();
+  return builder->AllReduce(TupleWithoutFrontendAttributes(builder, operands),
+                            computation, replica_groups, channel_id,
+                            shape_with_layout, use_global_device_ids);
 }
 
 XlaOp ReduceScatter(const XlaOp operand, XlaComputationId computation,
@@ -7251,9 +7286,10 @@ XlaOp AllGatherTupleWithDeviceList(
     const std::optional<Layout>& layout,
     std::optional<bool> use_global_device_ids) {
   CHECK(!operands.empty());
-  return operands[0].builder()->AllGatherWithDeviceList(
-      operands[0].builder()->Tuple(operands), all_gather_dimension, shard_count,
-      replica_groups, channel_id, layout, use_global_device_ids);
+  XlaBuilder* builder = operands[0].builder();
+  return builder->AllGatherWithDeviceList(
+      TupleWithoutFrontendAttributes(builder, operands), all_gather_dimension,
+      shard_count, replica_groups, channel_id, layout, use_global_device_ids);
 }
 
 XlaOp AllReduceWithDeviceList(const XlaOp operand,
@@ -7284,9 +7320,10 @@ XlaOp AllReduceTupleWithDeviceList(
     const std::optional<Shape>& shape_with_layout,
     std::optional<bool> use_global_device_ids) {
   CHECK(!operands.empty());
-  return operands[0].builder()->AllReduceWithDeviceList(
-      operands[0].builder()->Tuple(operands), computation, replica_groups,
-      channel_id, shape_with_layout, use_global_device_ids);
+  XlaBuilder* builder = operands[0].builder();
+  return builder->AllReduceWithDeviceList(
+      TupleWithoutFrontendAttributes(builder, operands), computation,
+      replica_groups, channel_id, shape_with_layout, use_global_device_ids);
 }
 
 XlaOp AllReduceTupleWithDeviceList(

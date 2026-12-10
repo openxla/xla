@@ -33,6 +33,8 @@ ALL_FILES_WITH_EXTENSIONS = glob(["**/*.*"])
 EIGEN_HEADERS = glob(
     [
         "Eigen/*",
+        "contrib/Eigen/*",
+        "contrib/Eigen/CXX11/*",
         "unsupported/Eigen/*",
         "unsupported/Eigen/CXX11/*",
     ],
@@ -46,6 +48,8 @@ EIGEN_SOURCES = glob(
     [
         "Eigen/**/src/**/*.h",
         "Eigen/**/src/**/*.inc",
+        "contrib/Eigen/**/src/**/*.h",
+        "contrib/Eigen/**/src/**/*.inc",
         "unsupported/Eigen/**/src/**/*.h",
         "unsupported/Eigen/**/src/**/*.inc",
     ],
@@ -83,18 +87,22 @@ filegroup(
 # Eigen BLAS Library (:blas)
 # ==============================================================================
 
-cc_library(
-    name = "blas",
-    srcs = glob([
+EIGEN_BLAS_SRCS = glob(
+    [
         "blas/*.cpp",
         "blas/*.h",
-        "blas/f2c/*.c",
-        "blas/f2c/*.h",
-    ]) + [
-        "Eigen/src/misc/blas.h",
     ],
+    exclude = ["blas/blas.h"],
+)
+
+cc_library(
+    name = "blas",
+    srcs = EIGEN_BLAS_SRCS,
     hdrs = ["blas/blas.h"],
-    copts = ["-O3"],
+    copts = select({
+        "@platforms//os:windows": [],
+        "//conditions:default": ["-O3"],
+    }),
     includes = [
         "blas",
     ],
@@ -102,4 +110,62 @@ cc_library(
     deps = [
         ":eigen3",
     ],
+)
+
+cc_library(
+    name = "blas_64",
+    srcs = EIGEN_BLAS_SRCS,
+    hdrs = ["blas/blas.h"],
+    copts = select({
+        "@platforms//os:windows": [],
+        "//conditions:default": ["-O3"],
+    }),
+    defines = [
+        "EIGEN_64BIT_BLAS",
+        "BLAS_FUNC_SUFFIX=_64_",
+    ],
+    includes = [
+        "blas",
+    ],
+    local_defines = [
+        "EIGEN_BLAS_FUNC_SUFFIX=_64_",
+        "cdotc_=cdotc_64_",
+        "cdotu_=cdotu_64_",
+        "zdotc_=zdotc_64_",
+        "zdotu_=zdotu_64_",
+        "cdotcw_=cdotcw_64_",
+        "cdotuw_=cdotuw_64_",
+        "zdotcw_=zdotcw_64_",
+        "zdotuw_=zdotuw_64_",
+        "lsame_=lsame_64_",
+        "xerbla_=xerbla_64_",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":eigen3",
+    ],
+)
+
+alias(
+    name = "single",
+    actual = ":blas",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "double",
+    actual = ":blas",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "complex",
+    actual = ":blas",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "complex16",
+    actual = ":blas",
+    visibility = ["//visibility:public"],
 )

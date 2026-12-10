@@ -23,12 +23,12 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/stream_executor/gpu/all_reduce_kernel.h"
 #include "xla/types.h"  // IWYU pragma: keep
 #include "xla/xla_data.pb.h"
@@ -39,6 +39,11 @@ class GpuTopology;
 }  // namespace xla
 
 namespace xla::gpu {
+
+// Maximum number of blocks per grid for the Triton all-reduce kernel.
+// Heuristic maximum blocks per grid after benchmarking. Power of 2 so blocks
+// are consumed cleanly in powers of 2 from major to minor dimensions.
+inline constexpr int64_t kAllReduceMaxBlocksPerGrid = 128;
 
 // Encapsulates the information needed to perform an all-reduce.
 struct AllReduceInfo {
@@ -80,12 +85,12 @@ se::gpu::AllReduceStrategy GetAllReduceStrategy(int64_t input_size_bytes,
 int64_t GetMaxSupportedAllReduceSizeBytes(se::gpu::AllReduceStrategy strategy);
 
 // Creates a CollectiveKernelSpec for a given all-reduce instruction.
-// `scratch_memory_type` is used for both scratch buffers.
+// `symmetric_memory_type` is used for both symmetric scratch buffers.
 absl::StatusOr<CollectiveKernelSpec> CreateAllReduceKernelSpec(
     const GpuTopology& gpu_topology, const HloAllReduceInstruction* all_reduce,
     const LaunchDimensions& launch_dimensions,
-    SymmetricMemoryType scratch_memory_type,
-    const DeviceAssignment* device_assignment = nullptr);
+    SymmetricMemoryType symmetric_memory_type,
+    const DeviceAssignment* device_assignment);
 
 // Constructs an AllReduceInfo object for the given all-reduce instruction.
 // Returns an error status if the all-reduce kernel is not supported.

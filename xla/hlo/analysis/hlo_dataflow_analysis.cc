@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 
-#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -52,8 +51,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/layout.h"
-#include "xla/literal.h"
-#include "xla/map_util.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_value.h"
@@ -66,6 +63,24 @@ limitations under the License.
 
 namespace xla {
 namespace {
+
+// Validates the `HloDataflowAnalysis::PassthroughPredicate` invariants on
+// `instruction`.
+void ValidatePassthroughInstruction(const HloInstruction* instruction) {
+  CHECK_EQ(instruction->opcode(), HloOpcode::kCustomCall)
+      << instruction->ToString();
+  CHECK_EQ(instruction->operand_count(), 1) << instruction->ToString();
+  CHECK(
+      ShapeUtil::Equal(instruction->shape(), instruction->operand(0)->shape()))
+      << instruction->ToString();
+  CHECK(instruction->called_computations().empty()) << instruction->ToString();
+  CHECK(Cast<HloCustomCallInstruction>(instruction)
+            ->output_to_operand_aliasing()
+            .empty())
+      << instruction->ToString();
+  CHECK(!instruction->parent()->IsAsyncComputation())
+      << instruction->ToString();
+}
 
 // Returns true if `instruction` is a cross_buffer_slice fusion: a custom fusion
 // whose fused computation either
@@ -100,19 +115,20 @@ bool HasDisjointReadWriteRegions(const HloInstruction* instruction) {
   if (instruction == nullptr) {
     return false;
   }
-  if (HasDisjointReadWriteRegionsAttr(instruction)) {
+  if (frontend::HasDisjointReadWriteRegionsAttr(instruction)) {
     return true;
   }
   if (instruction->IsAsynchronous()) {
     const HloInstruction* wrapped = instruction->async_wrapped_instruction();
-    if (wrapped != nullptr && HasDisjointReadWriteRegionsAttr(wrapped)) {
+    if (wrapped != nullptr &&
+        frontend::HasDisjointReadWriteRegionsAttr(wrapped)) {
       return true;
     }
   }
   if (instruction->parent() != nullptr) {
     for (const HloInstruction* caller :
          instruction->parent()->caller_instructions(HloOpcode::kWhile)) {
-      if (HasDisjointReadWriteRegionsAttr(caller)) {
+      if (frontend::HasDisjointReadWriteRegionsAttr(caller)) {
         return true;
       }
     }
@@ -159,62 +175,6 @@ bool HasExtraRelevantUse(const HloInstruction* inst, const ShapeIndex& idx,
     if (u != expected_user) {
       return true;
     }
-  }
-  return false;
-}
-
-bool IsMatchingInPlaceDusReadSlice(const HloInstruction* slice,
-                                   const HloInstruction* base_inst,
-                                   const HloInstruction* dus) {
-  if (dus->opcode() != HloOpcode::kDynamicUpdateSlice ||
-      slice->operand_count() == 0 || slice->operand(0) != base_inst ||
-      slice->OperandIndices(base_inst).size() != 1 ||
-      !ShapeUtil::EqualIgnoringElementType(base_inst->shape(),
-                                           dus->operand(0)->shape()) ||
-      !ShapeUtil::EqualIgnoringElementType(slice->shape(),
-                                           dus->operand(1)->shape())) {
-    return false;
-  }
-  if (slice->opcode() == HloOpcode::kDynamicSlice) {
-    if (ShapeUtil::IsEffectiveScalar(slice->shape())) {
-      return true;
-    }
-    for (int64_t i = 1; i < slice->operand_count(); ++i) {
-      if (slice->operand(i) != dus->operand(i + 1)) {
-        return false;
-      }
-    }
-    return true;
-  }
-  if (slice->opcode() == HloOpcode::kSlice) {
-    for (int64_t stride : slice->slice_strides()) {
-      if (stride != 1) {
-        return false;
-      }
-    }
-    if (ShapeUtil::IsEffectiveScalar(slice->shape())) {
-      return true;
-    }
-    const int64_t rank = slice->shape().dimensions().size();
-    for (int64_t d = 0; d < rank; ++d) {
-      const HloInstruction* dus_idx = dus->operand(d + 2);
-      if (dus_idx->opcode() != HloOpcode::kConstant ||
-          !ShapeUtil::IsEffectiveScalar(dus_idx->shape())) {
-        return false;
-      }
-      std::optional<int64_t> idx_val = dus_idx->literal().GetFirstInteger();
-      if (!idx_val.has_value()) {
-        return false;
-      }
-      const int64_t clamped_start =
-          std::clamp(*idx_val, int64_t{0},
-                     dus->operand(0)->shape().dimensions(d) -
-                         dus->operand(1)->shape().dimensions(d));
-      if (clamped_start != slice->slice_starts(d)) {
-        return false;
-      }
-    }
-    return true;
   }
   return false;
 }
@@ -522,6 +482,21 @@ HloDataflowAnalysis::HloDataflowAnalysis(
       propagate_through_control_flow_(propagate_through_control_flow),
       call_graph_(CallGraph::Build(&module)) {}
 
+bool HloDataflowAnalysis::IsPassthrough(
+    const HloInstruction* instruction) const {
+  CHECK_NE(instruction, nullptr);
+  return !passthrough_instructions_.empty() &&
+         passthrough_instructions_.contains(instruction);
+}
+
+const HloInstruction* HloDataflowAnalysis::UnwrapPassthrough(
+    const HloInstruction* inst) const {
+  while (inst != nullptr && IsPassthrough(inst)) {
+    inst = inst->operand(0);
+  }
+  return inst;
+}
+
 bool HloDataflowAnalysis::AreTransitiveUsesElementwiseOrTuple(
     const HloInstruction* inst) {
   absl::flat_hash_set<const HloInstruction*> visited;
@@ -601,7 +576,7 @@ void HloDataflowAnalysis::DeleteMarkedValues() {
       for (const auto& index_value_set : instruction_value_set) {
         const HloValueSet& value_set = index_value_set.second;
         for (const HloValue* value : value_set.values()) {
-          DCHECK(!ContainsKey(id_set, value->id()))
+          DCHECK(!id_set.contains(value->id()))
               << "Value " << value->ToShortString()
               << " marked for deletion, but still exists in value set for "
                  "instruction "
@@ -900,13 +875,25 @@ bool HloDataflowAnalysis::UpdateAsyncChainOutputValueSet(
     if (wrapped_comp == nullptr) {
       return changed;
     }
-    HloInstruction* root = wrapped_comp->root_instruction();
+    // An async-start wrapping dynamic-update-slice forwards its destination
+    // operand, which the update is written into in place, when that operand is
+    // bound on the start.
+    const HloInstruction* root = wrapped_comp->root_instruction();
+    const HloInstruction* source = root;
+    if (async_op->opcode() == HloOpcode::kAsyncStart &&
+        root->opcode() == HloOpcode::kDynamicUpdateSlice &&
+        root->operand(0)->opcode() == HloOpcode::kParameter) {
+      int64_t dst_param = root->operand(0)->parameter_number();
+      if (dst_param < async_op->operand_count()) {
+        source = async_op->operand(dst_param);
+      }
+    }
     ShapeUtil::ForEachSubshape(
-        root->shape(), [&](const Shape& subshape, const ShapeIndex& index) {
+        source->shape(), [&](const Shape& subshape, const ShapeIndex& index) {
           if (!subshape.IsArray() && !subshape.IsToken()) {
             return;
           }
-          const HloValueSet& root_value_set = GetValueSet(root, index);
+          const HloValueSet& source_value_set = GetValueSet(source, index);
 
           ShapeIndex output_index = async_op->opcode() == HloOpcode::kAsyncDone
                                         ? ShapeIndex{}
@@ -921,8 +908,8 @@ bool HloDataflowAnalysis::UpdateAsyncChainOutputValueSet(
           }
 
           HloValueSet& value_set = GetMutableValueSet(async_op, output_index);
-          if (value_set != root_value_set) {
-            value_set = root_value_set;
+          if (value_set != source_value_set) {
+            value_set = source_value_set;
             changed = true;
           }
         });
@@ -976,21 +963,9 @@ bool HloDataflowAnalysis::UpdateAsyncStartValueSet(
     return changed;
   }
 
-  bool is_dus =
-      async_start->async_wrapped_opcode() == HloOpcode::kDynamicUpdateSlice;
-  if (!is_dus) {
-    // AsyncStart forwards the async wrapped computation root values to element
-    // {1} of its output.
-    changed |= UpdateAsyncChainOutputValueSet(async_start);
-  } else if (HloInstruction::IsThreadIncluded(
-                 async_start->async_execution_thread(), execution_threads_)) {
-    const HloValueSet& operand_value_set = GetValueSet(async_start->operand(0));
-    HloValueSet& value_set = GetMutableValueSet(async_start, {1});
-    if (value_set != operand_value_set) {
-      value_set = operand_value_set;
-      changed = true;
-    }
-  }
+  // AsyncStart forwards the async wrapped computation values to element {1} of
+  // its output.
+  changed |= UpdateAsyncChainOutputValueSet(async_start);
   return changed;
 }
 
@@ -1015,11 +990,13 @@ bool HloDataflowAnalysis::UpdateAsyncUpdateValueSet(
     }
   }
 
+  const HloInstruction* async_operand =
+      UnwrapPassthrough(async_update->operand(0));
   bool is_loop_crossing =
-      async_update->operand(0)->opcode() == HloOpcode::kGetTupleElement ||
-      async_update->operand(0)->opcode() == HloOpcode::kTuple ||
-      async_update->operand(0)->opcode() == HloOpcode::kWhile ||
-      async_update->operand(0)->opcode() == HloOpcode::kParameter;
+      async_operand->opcode() == HloOpcode::kGetTupleElement ||
+      async_operand->opcode() == HloOpcode::kTuple ||
+      async_operand->opcode() == HloOpcode::kWhile ||
+      async_operand->opcode() == HloOpcode::kParameter;
   bool is_slice_or_copy =
       is_loop_crossing && WrapsSliceOrCrossBufferSlice(async_update);
 
@@ -1051,11 +1028,13 @@ bool HloDataflowAnalysis::UpdateAsyncUpdateValueSet(
 
 bool HloDataflowAnalysis::UpdateAsyncDoneValueSet(HloInstruction* async_done) {
   CHECK_EQ(async_done->opcode(), HloOpcode::kAsyncDone);
+  const HloInstruction* async_operand =
+      UnwrapPassthrough(async_done->operand(0));
   bool is_loop_crossing =
-      async_done->operand(0)->opcode() == HloOpcode::kGetTupleElement ||
-      async_done->operand(0)->opcode() == HloOpcode::kTuple ||
-      async_done->operand(0)->opcode() == HloOpcode::kWhile ||
-      async_done->operand(0)->opcode() == HloOpcode::kParameter;
+      async_operand->opcode() == HloOpcode::kGetTupleElement ||
+      async_operand->opcode() == HloOpcode::kTuple ||
+      async_operand->opcode() == HloOpcode::kWhile ||
+      async_operand->opcode() == HloOpcode::kParameter;
   bool is_slice_or_copy =
       is_loop_crossing && WrapsSliceOrCrossBufferSlice(async_done);
   // For loop-crossing chains where async-done wraps a dynamic-slice,
@@ -1192,13 +1171,15 @@ bool HloDataflowAnalysis::UpdateCopyValueSet(HloInstruction* copy) {
   return changed;
 }
 
+// TODO(b/564982870): Rename this method now that it handles more than just
+// optimization barriers.
 bool HloDataflowAnalysis::UpdateOptimizationBarrierValueSet(
     HloInstruction* barrier) {
-  // Optimization Barriers just forward their operand. Given that barriers can
-  // have a tuple operand, we iterate through its indexes, like for copies.
-  // Unlike copies though we also propagate the top-level value.
+  // Optimization Barriers and configured passthrough instructions forward their
+  // single operand across all shape indices, including the top level value.
   CHECK(barrier->opcode() == HloOpcode::kOptimizationBarrier ||
-        barrier->IsCustomCall(kCallMarkerAfterTarget));
+        barrier->IsCustomCall(kCallMarkerAfterTarget) ||
+        IsPassthrough(barrier));
   bool changed = false;
   for (auto& pair : GetInstructionValueSet(barrier)) {
     const ShapeIndex& index = pair.first;
@@ -1580,9 +1561,73 @@ bool HloDataflowAnalysis::UpdateCollectivePermuteDoneValueSet(
   return changed;
 }
 
+// TODO(asrao): Implement the remaining forwarding opcodes:
+//   kAddDependency, kAsyncUpdate, kCopy (tuple-shaped only), kAllGatherStart,
+//   kAllGatherDone, kAllReduceDone, kCollectivePermuteStart,
+//   kCollectivePermuteDone, kCopyStart, kCopyDone, kSend, kRecvDone, and the
+//   call-marker custom calls (kCallMarkerBeforeTarget/kCallMarkerAfterTarget).
+// TODO(asrao): Make UpdateInstructionValueSet call this to prevent drift
+// between the two functions.
+std::vector<std::pair<HloOperandIndex, ShapeIndex>>
+GetForwardedInputOutputPairs(const HloInstruction* instruction) {
+  std::vector<std::pair<HloOperandIndex, ShapeIndex>> pairs;
+  switch (instruction->opcode()) {
+    case HloOpcode::kAsyncStart:
+      // All operands are forwarded to the bound-input tuple at {0}.
+      for (int64_t i = 0; i < instruction->operand_count(); ++i) {
+        pairs.push_back({HloOperandIndex{i, {}}, {0, i}});
+      }
+      break;
+    case HloOpcode::kAsyncDone: {
+      // The results bound in the async state at {1} are forwarded to the
+      // output.
+      const Shape& bound_results =
+          ShapeUtil::GetSubshape(instruction->operand(0)->shape(), {1});
+
+      // No late-binding so forward the whole subtree.
+      if (ShapeUtil::Compatible(bound_results, instruction->shape())) {
+        pairs.push_back({HloOperandIndex{0, {1}}, {}});
+        break;
+      }
+
+      // We have late-bound outputs so forward each bound leaf.
+      ShapeUtil::ForEachSubshape(bound_results, [&](const Shape& subshape,
+                                                    const ShapeIndex& index) {
+        if (!subshape.IsArray() && !subshape.IsToken()) {
+          return;
+        }
+        ShapeIndex operand_index = {1};
+        operand_index.insert(operand_index.end(), index.begin(), index.end());
+        pairs.push_back({HloOperandIndex{0, operand_index}, index});
+      });
+      break;
+    }
+    case HloOpcode::kGetTupleElement:
+      // The tuple_index-th entry of the input is forwarded to the output.
+      pairs.push_back({HloOperandIndex{0, {instruction->tuple_index()}}, {}});
+      break;
+    case HloOpcode::kTuple:
+      // Operand i is forwarded to element i of the output.
+      for (int64_t i = 0; i < instruction->operand_count(); ++i) {
+        pairs.push_back({HloOperandIndex{i, {}}, {i}});
+      }
+      break;
+    case HloOpcode::kOptimizationBarrier:
+      // Forward operand to result. kOptimizationBarrier takes only one operand.
+      pairs.push_back({HloOperandIndex{0, {}}, {}});
+      break;
+    default:
+      break;
+  }
+  return pairs;
+}
+
 bool HloDataflowAnalysis::UpdateInstructionValueSet(
     HloInstruction* instruction) {
   // Recompute from operands.
+  if (IsPassthrough(instruction)) {
+    return UpdateOptimizationBarrierValueSet(instruction);
+  }
   switch (instruction->opcode()) {
     case HloOpcode::kAddDependency:
       return UpdateAddDependencyValueSet(instruction);
@@ -1644,7 +1689,11 @@ bool HloDataflowAnalysis::UpdateInstructionValueSet(
 }
 
 void HloDataflowAnalysis::Propagate() {
-  using Work = std::pair<int64_t, HloInstruction*>;
+  // Tuple of (priority, unique_id, instruction). Instructions unreachable from
+  // the entry post-order walk (such as computations only called by a custom
+  // call) share priority 0. Breaking ties by unique_id avoids pointer-order
+  // dependence in phi HloValue ID assignment.
+  using Work = std::tuple<int64_t, int64_t, HloInstruction*>;
   // Avoid duplicating work by preferring work items early in the post order
   // schedule. Intuitively, we start from entry parameters and propagate buffers
   // updates throughout the module only once.
@@ -1656,7 +1705,8 @@ void HloDataflowAnalysis::Propagate() {
     if (workset.insert(instruction).second) {
       VLOG(4) << "Add " << instruction->name() << " to worklist with priority "
               << priority_map[instruction];
-      worklist.emplace(priority_map[instruction], instruction);
+      worklist.emplace(priority_map[instruction], instruction->unique_id(),
+                       instruction);
     }
   };
 
@@ -1674,7 +1724,7 @@ void HloDataflowAnalysis::Propagate() {
   VLOG(1) << "SSA_FORM_: " << ssa_form_;
 
   while (!worklist.empty()) {
-    HloInstruction* instruction = worklist.top().second;
+    HloInstruction* instruction = std::get<HloInstruction*>(worklist.top());
     worklist.pop();
 
     workset.erase(workset.find(instruction));
@@ -1823,8 +1873,13 @@ bool IsRegularCallComputation(const CallGraphNode& node) {
 }
 }  // namespace
 
-absl::Status HloDataflowAnalysis::InitializeInstructionValueSets() {
-  for (const HloComputation* computation : module_.MakeComputationPostOrder()) {
+absl::Status HloDataflowAnalysis::InitializeInstructionValueSets(
+    const PassthroughPredicate& is_passthrough) {
+  // Use DFS post-order so HloValue IDs are assigned consistently independent of
+  // prior computation/edge insertion history. HloAliasAnalysis::buffers() and
+  // downstream BufferAssignment / compiled metadata inherit this order.
+  for (const HloComputation* computation :
+       module_.MakeComputationPostOrder(/*dfs_postorder=*/true)) {
     if (!HloInstruction::IsThreadIncluded(computation->execution_thread(),
                                           execution_threads_)) {
       continue;
@@ -1859,6 +1914,16 @@ absl::Status HloDataflowAnalysis::InitializeInstructionValueSets() {
         HloValue* value = NewHloValue(instruction, index, /*is_phi=*/false);
         GetMutableValueSet(instruction, index).AddValue(value);
       };
+
+      // Configured passthrough instructions forward their operand values and
+      // define no values of their own. Validate and cache them once here so
+      // `IsPassthrough` is an O(1) lookup without re-invoking the predicate or
+      // walking tuple shapes on every query.
+      if (is_passthrough != nullptr && is_passthrough(instruction)) {
+        ValidatePassthroughInstruction(instruction);
+        passthrough_instructions_.insert(instruction);
+        continue;
+      }
 
       switch (instruction->opcode()) {
         case HloOpcode::kBitcast:
@@ -2147,15 +2212,28 @@ absl::StatusOr<std::unique_ptr<HloDataflowAnalysis>> HloDataflowAnalysis::Run(
     absl::flat_hash_set<absl::string_view> execution_threads,
     bool propagate_through_calls,
     std::optional<absl::FunctionRef<bool(const HloValue&)>> precompute_uses,
-    bool propagate_through_control_flow) {
+    bool propagate_through_control_flow, PassthroughPredicate is_passthrough) {
   VLOG(1) << "HloDataflowAnalysis::Run on module " << module.name();
   XLA_VLOG_LINES(2, module.ToString());
 
   auto dataflow_analysis = absl::WrapUnique(new HloDataflowAnalysis(
       module, ssa_form, bitcast_defines_value, execution_threads,
       propagate_through_calls, propagate_through_control_flow));
-  ABSL_RETURN_IF_ERROR(dataflow_analysis->RunImpl());
-  if (precompute_uses.has_value()) {
+  ABSL_RETURN_IF_ERROR(dataflow_analysis->RunImpl(is_passthrough));
+  if (!dataflow_analysis->passthrough_instructions_.empty()) {
+    // `precompute_uses` is an optimization hint selecting which values eagerly
+    // compute uses (with remaining values falling back to lazy `GetUses()`),
+    // and callers such as `HloAliasAnalysis::Run` pass both `precompute_uses`
+    // and `is_passthrough`. Because lazy `HloValue::GetUses()` does not retain
+    // access to `passthrough_instructions_` (to avoid per-value state), any
+    // module with matching passthrough instructions must eagerly precompute
+    // filtered uses for every value, superseding the `precompute_uses` filter.
+    HloValue::PrecomputeUses(
+        dataflow_analysis->values(),
+        [analysis = dataflow_analysis.get()](const HloInstruction* inst) {
+          return analysis->IsPassthrough(inst);
+        });
+  } else if (precompute_uses.has_value()) {
     std::vector<HloValue*> values;
     for (HloValue* value : dataflow_analysis->values()) {
       if ((*precompute_uses)(*value)) {
@@ -2167,8 +2245,9 @@ absl::StatusOr<std::unique_ptr<HloDataflowAnalysis>> HloDataflowAnalysis::Run(
   return dataflow_analysis;
 }
 
-absl::Status HloDataflowAnalysis::RunImpl() {
-  ABSL_RETURN_IF_ERROR(InitializeInstructionValueSets());
+absl::Status HloDataflowAnalysis::RunImpl(
+    const PassthroughPredicate& is_passthrough) {
+  ABSL_RETURN_IF_ERROR(InitializeInstructionValueSets(is_passthrough));
   Propagate();
   OptimizePhiValues();
 
@@ -2321,21 +2400,91 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
     const AliasInfo* alias_info) const {
   CHECK(user->IsUserOf(operand))
       << "user: " << user->ToString() << " operand: " << operand->ToString();
-  if (operand->opcode() == HloOpcode::kConstant) {
+  // Unwrap configured passthrough wrappers so shape, constant, and multi
+  // operand checks reflect the underlying producer once wrappers are removed.
+  const HloInstruction* unwrapped_operand = operand;
+  bool single_user_along_passthrough_chain = operand->users().size() == 1;
+  while (IsPassthrough(unwrapped_operand)) {
+    unwrapped_operand = unwrapped_operand->operand(0);
+    single_user_along_passthrough_chain &=
+        unwrapped_operand->users().size() == 1;
+  }
+  if (unwrapped_operand->opcode() == HloOpcode::kConstant) {
     return false;
   }
 
   const Shape& operand_subshape =
-      ShapeUtil::GetSubshape(operand->shape(), operand_index);
+      ShapeUtil::GetSubshape(unwrapped_operand->shape(), operand_index);
   const Shape& user_subshape =
       ShapeUtil::GetSubshape(user->shape(), user_index);
+
+  if (IsPassthrough(user)) {
+    return operand_index == user_index;
+  }
 
   // During tiling assignment, we can add no-op instructions which appear to
   // change tiling (and memory space) of the operand, but don't.
   if (hlo_query::IsChangeTilingCopyFusion(user) ||
-      hlo_query::IsChangeTilingCopyFusion(operand)) {
+      hlo_query::IsChangeTilingCopyFusion(unwrapped_operand)) {
     return true;
   }
+
+  // Collect all operand positions of `user` that read from `unwrapped_operand`,
+  // whether directly or through distinct passthrough wrappers.
+  auto shared_operand_indices = [&]() {
+    if (passthrough_instructions_.empty()) {
+      return user->OperandIndices(operand);
+    }
+    decltype(user->OperandIndices(operand)) indices;
+    for (int64_t i = 0; i < user->operand_count(); ++i) {
+      if (UnwrapPassthrough(user->operand(i)) == unwrapped_operand) {
+        indices.push_back(i);
+      }
+    }
+    return indices;
+  };
+
+  // Queries `alias_info->MayAlias` while accounting for multiple operand slots
+  // of `user` that unwrap to `unwrapped_operand`.
+  auto query_may_alias = [&]() -> std::optional<bool> {
+    if (passthrough_instructions_.empty()) {
+      return alias_info->MayAlias(operand, operand_index, user, user_index);
+    }
+    const auto operand_indices = shared_operand_indices();
+    if (operand_indices.size() <= 1) {
+      return alias_info->MayAlias(operand, operand_index, user, user_index);
+    }
+    // Tracks whether every shared operand slot returned an explicit `true`
+    // hint from `MayAlias` (rather than `std::nullopt`), while continuing to
+    // check remaining slots so any explicit `false` hint still vetoes sharing.
+    bool all_true = true;
+    for (int64_t op_num : operand_indices) {
+      std::optional<bool> hint = alias_info->MayAlias(
+          user->operand(op_num), operand_index, user, user_index);
+      if (!hint.has_value()) {
+        all_true = false;
+        continue;
+      }
+      if (!*hint) {
+        return false;
+      }
+    }
+    if (!all_true) {
+      return std::nullopt;
+    }
+    // Single slot backend `MayAlias` overrides (such as `kAllReduce`, `kScan`,
+    // or custom fusions) check `user->OperandIndices(operand).size() == 1` on
+    // each wrapper rather than on `unwrapped_operand`, so per wrapper `true`
+    // hints are only combined when each operand slot can alias independently;
+    // other opcodes return `std::nullopt` to fall through to standard rules.
+    if (HasDisjointReadWriteRegions(user) ||
+        user->opcode() == HloOpcode::kConditional ||
+        (user->opcode() == HloOpcode::kFusion && !user->IsCustomFusion())) {
+      return true;
+    }
+    return std::nullopt;
+  };
+
   const bool shapes_equal = ShapeUtil::Equal(operand_subshape, user_subshape);
   // Check that operand and user emit the same shape and layout.
   if (shapes_equal) {
@@ -2358,15 +2507,16 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
     if (pairs_it != user_pairs.end()) {
       const auto* fusion = DynCast<HloFusionInstruction>(user);
       for (const HloOperandIndex& in_place_operand : pairs_it->second) {
-        if (user->operand(in_place_operand.operand_number) == operand &&
-            in_place_operand.operand_index == operand_index) {
+        if (in_place_operand.operand_index != operand_index) {
+          continue;
+        }
+        if (UnwrapPassthrough(user->operand(in_place_operand.operand_number)) ==
+            unwrapped_operand) {
           if (HasDisjointReadWriteRegions(user)) {
             return true;
           }
-          if (user->OperandIndices(operand).size() != 1) {
-            return alias_info
-                ->MayAlias(operand, operand_index, user, user_index)
-                .value_or(false);
+          if (shared_operand_indices().size() != 1) {
+            return query_may_alias().value_or(false);
           }
           if (fusion == nullptr || HasExplicitFusionOutputToOperandAliasing(
                                        fusion, in_place_operand, user_index)) {
@@ -2380,8 +2530,7 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
     }
   }
 
-  if (std::optional<bool> hint =
-          alias_info->MayAlias(operand, operand_index, user, user_index)) {
+  if (std::optional<bool> hint = query_may_alias()) {
     return *hint;
   }
 
@@ -2391,7 +2540,7 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
 
   if (user->opcode() == HloOpcode::kFusion) {
     if (user->IsLoopFusion() || user->IsInputFusion()) {
-      return absl::c_all_of(user->OperandIndices(operand),
+      return absl::c_all_of(shared_operand_indices(),
                             [&](int64_t operand_number) {
                               return AreTransitiveUsesElementwiseOrTuple(
                                   user->fused_parameter(operand_number));
@@ -2401,7 +2550,7 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
     if (user->IsOutputFusion() &&
         user->fused_expression_root()->opcode() == HloOpcode::kAdd) {
       // Output fusion with kAdd fused root.
-      const auto operand_indices = user->OperandIndices(operand);
+      const auto operand_indices = shared_operand_indices();
       if (operand_indices.size() != 1) {
         return false;
       }
@@ -2453,13 +2602,21 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
       user->opcode() == HloOpcode::kSetDimensionSize) {
     // We eliminated other users in HloOrdering::LiveRangeStrictlyBefore
     // so here we just need to check that the use is at the right operand index.
-    const auto operand_indices = user->OperandIndices(operand);
-    int64_t operand_no = user->opcode() == HloOpcode::kTriangularSolve ? 1 : 0;
+    const auto operand_indices = shared_operand_indices();
+    int64_t operand_no = 0;
+    if (user->opcode() == HloOpcode::kTriangularSolve) {
+      operand_no = 1;
+    } else if (user->shape().IsTuple()) {
+      CHECK_EQ(user_index.size(), 1);
+      CHECK_LT(user_index[0],
+               Cast<HloScatterInstruction>(user)->scatter_operand_count());
+      operand_no = user_index[0];
+    }
     return operand_indices.size() == 1 && operand_indices[0] == operand_no;
   }
   if (user->opcode() == HloOpcode::kSort) {
     // Only valid if there are no other users.
-    if (operand->users().size() != 1) {
+    if (!single_user_along_passthrough_chain) {
       return false;
     }
     // If we only sort keys, the output of sort is not a tuple, so we can always
@@ -2469,7 +2626,7 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
     }
     CHECK(!user_index.empty());
     // Only share with the right tuple element buffer.
-    const auto operand_indices = user->OperandIndices(operand);
+    const auto operand_indices = shared_operand_indices();
     return operand_indices.size() == 1 && user_index[0] == operand_indices[0];
   }
   if (user->opcode() == HloOpcode::kCall) {
@@ -2493,7 +2650,8 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
         absl::c_find_if(uses, [user](const HloUse& use) {
           return use.instruction == user;
         }) != uses.end();
-    auto* callee_root = user->to_apply()->root_instruction();
+    const HloInstruction* callee_root =
+        UnwrapPassthrough(user->to_apply()->root_instruction());
     const bool found_elementwise_callee_use =
         absl::c_find_if(uses, [callee_root](const HloUse& use) {
           return use.instruction == callee_root &&
@@ -2504,10 +2662,9 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
 
   // Loop fusions that contain transposing copies won't reach here as they have
   // different layouts, which fails the check in the beginning of this function.
-  return absl::c_all_of(user->OperandIndices(operand),
-                        [&](int64_t operand_number) {
-                          return user->IsElementwiseOnOperand(operand_number);
-                        });
+  return absl::c_all_of(shared_operand_indices(), [&](int64_t operand_number) {
+    return user->IsElementwiseOnOperand(operand_number);
+  });
 }
 
 bool HloDataflowAnalysis::CanShareOperandValueBufferWithUser(
@@ -2519,6 +2676,9 @@ bool HloDataflowAnalysis::CanShareOperandValueBufferWithUser(
                                               return pos.instruction == user;
                                             });
   };
+  if (IsPassthrough(user) && !is_root_position()) {
+    return false;
+  }
   bool used_by_user = false;
   for (const HloPosition& position : operand_value.positions()) {
     if (!user->IsUserOf(position.instruction)) {

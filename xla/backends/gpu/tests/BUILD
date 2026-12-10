@@ -7,7 +7,18 @@ load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//xla:lit.bzl", "enforce_glob", "lit_test_suite_for_gpus")
 load("//xla:xla.default.bzl", "xla_cc_test")
-load("//xla/tests:build_defs.bzl", "xla_test")
+load(
+    "//xla/tests:build_defs.bzl",
+    "AMD_GPU_ANY_BACKEND",
+    "AMD_GPU_DEFAULT_BACKENDS",
+    "GPU_BACKENDS",
+    "GPU_DEFAULT_BACKENDS",
+    "INTEL_GPU_DEFAULT_BACKENDS",
+    "NVIDIA_GPU_ANY_BACKEND",
+    "NVIDIA_GPU_BACKENDS",
+    "NVIDIA_GPU_DEFAULT_BACKENDS",
+    "xla_test",
+)
 load("//xla/tsl:tsl.bzl", "if_google", "if_oss")
 load("//xla/tsl:tsl.default.bzl", "filegroup")
 load(
@@ -57,6 +68,7 @@ cc_library(
         ":hlo_pjrt_gpu_test_base",
         "//xla:shape_util",
         "//xla:xla_proto_cc",
+        "//xla/backends/gpu:gpu_compiler",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:filecheck",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
@@ -68,7 +80,6 @@ cc_library(
         "//xla/service:hlo_module_config",
         "//xla/service:hlo_runner_interface",
         "//xla/service:llvm_compiler",
-        "//xla/service/gpu:gpu_compiler",
         "//xla/tests:codegen_utils",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/status",
@@ -129,7 +140,7 @@ cc_library(
 xla_test(
     name = "element_wise_row_vectorization_test",
     srcs = ["element_wise_row_vectorization_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla:error_spec",
         "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
@@ -142,7 +153,7 @@ xla_test(
 xla_test(
     name = "pred_arithmetic_test",
     srcs = ["pred_arithmetic_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla:literal_util",
         "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
@@ -154,7 +165,7 @@ xla_test(
 xla_test(
     name = "async_kernel_launch_test",
     srcs = ["async_kernel_launch_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla:debug_options_flags",
         "//xla:error_spec",
@@ -170,9 +181,30 @@ xla_test(
 )
 
 xla_test(
+    name = "locality_domain_compute_test",
+    srcs = ["locality_domain_compute_test.cc"],
+    backends = GPU_DEFAULT_BACKENDS,
+    deps = [
+        "//xla:error_spec",
+        "//xla:side_effect_util",
+        "//xla/hlo/ir:hlo",
+        "//xla/service:platform_util",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor:platform",
+        "//xla/stream_executor:stream_executor_h",
+        "//xla/tests:hlo_interpreter_reference_mixin",
+        "//xla/tests:hlo_test_base",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+xla_test(
     name = "command_buffer_test",
     srcs = ["command_buffer_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     # TSAN reports a false positive for the test due to noninstrumented CUDA library code.
     env = {"TSAN_OPTIONS": "ignore_noninstrumented_modules=1"},
     deps = [
@@ -180,7 +212,7 @@ xla_test(
         "//xla:literal",
         "//xla:literal_util",
         "//xla:xla_proto_cc",
-        "//xla/backends/gpu:ffi",
+        "//xla/backends/gpu/ffi",
         "//xla/backends/gpu/runtime:collective_memory",
         "//xla/backends/gpu/runtime:collective_params",
         "//xla/ffi",
@@ -213,7 +245,7 @@ xla_test(
 xla_test(
     name = "async_command_buffer_test",
     srcs = ["async_command_buffer_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":hlo_pjrt_gpu_test_base",
         "//xla:debug_options_flags",
@@ -229,7 +261,7 @@ xla_test(
 xla_test(
     name = "float_conversions_test",
     srcs = ["float_conversions_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
         "//xla:error_spec",
@@ -249,7 +281,7 @@ xla_test(
     backend_tags = {
         "gb200": ["broken"],
     },
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla:debug_options_flags",
         "//xla:xla_proto_cc",
@@ -268,11 +300,32 @@ xla_test(
 xla_test(
     name = "gpu_too_many_blocks_test",
     srcs = ["gpu_too_many_blocks_test.cc"],
-    backends = ["gpu"],
-    tags = ["cuda-only"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
         "//xla/hlo/ir:hlo",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+xla_test(
+    name = "horizontal_fusion_test",
+    srcs = ["horizontal_fusion_test.cc"],
+    backends = NVIDIA_GPU_DEFAULT_BACKENDS,
+    tags = ["cuda-only"],
+    deps = [
+        ":gpu_pjrt_codegen_test",
+        "//xla:error_spec",
+        "//xla:xla_proto_cc",
+        "//xla/backends/gpu/hlo/transforms/fusion:horizontal_fusion",
+        "//xla/hlo/testlib:filecheck",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "//xla/tests:hlo_interpreter_reference_mixin",
+        "//xla/tsl/lib/core:status_test_util",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -285,7 +338,7 @@ xla_test(
     backend_tags = {
         "gb200": ["broken"],
     },
-    backends = ["gpu"],
+    backends = NVIDIA_GPU_DEFAULT_BACKENDS,
     tags = [
         "cuda-only",
         "nozapfhahn",
@@ -308,7 +361,7 @@ xla_test(
     srcs = [
         "reduction_vectorization_test.cc",
     ],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
         "//xla:error_spec",
@@ -326,7 +379,7 @@ xla_test(
     srcs = [
         "parallel_reduction_test.cc",
     ],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
         ":hlo_pjrt_gpu_test_base",
@@ -351,7 +404,7 @@ xla_test(
         "gb200": ["broken"],  # TODO(b/505574653): re-enable when fixed.
         "gb300": ["broken"],  # TODO(b/505574653): re-enable when fixed.
     },
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
         "//xla:xla_proto_cc",
@@ -363,14 +416,14 @@ xla_test(
 xla_test(
     name = "gpu_copy_test",
     srcs = ["gpu_copy_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
         "//xla:error_spec",
         "//xla:literal",
         "//xla:literal_util",
         "//xla:xla_proto_cc",
-        "//xla/backends/gpu/transforms:dynamic_slice_copy",
+        "//xla/backends/gpu/hlo/transforms:dynamic_slice_copy",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:verified_hlo_module",
         "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
@@ -385,7 +438,7 @@ xla_test(
     srcs = [
         "gpu_copy_alone_test.cc",
     ],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
         "//xla:error_spec",
@@ -398,13 +451,18 @@ xla_test(
 xla_test(
     name = "gpu_dyn_shape_test",
     srcs = ["gpu_dyn_shape_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
+        "//xla:literal",
+        "//xla:literal_util",
         "//xla:shape_util",
+        "//xla:types",
         "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:verified_hlo_module",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -417,7 +475,7 @@ xla_test(
         "h100",
         "v100",
         "b200",
-        "amdgpu_any",
+        AMD_GPU_ANY_BACKEND,
     ],
     deps = [
         ":gpu_pjrt_codegen_test",
@@ -427,6 +485,7 @@ xla_test(
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:verified_hlo_module",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/tests:literal_test_util",
@@ -444,7 +503,7 @@ xla_test(
 xla_test(
     name = "dynamic_slice_fusion_v2_test",
     srcs = ["dynamic_slice_fusion_v2_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":hlo_pjrt_gpu_test_base",
         "//xla:literal",
@@ -452,7 +511,7 @@ xla_test(
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
-        "//xla/backends/gpu:ffi",
+        "//xla/backends/gpu/ffi",
         "//xla/backends/gpu/runtime:while_loop",
         "//xla/ffi",
         "//xla/stream_executor:device_address",
@@ -471,7 +530,7 @@ xla_test(
 xla_test(
     name = "gpu_ftz_test",
     srcs = ["gpu_ftz_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
         "//xla:shape_util",
@@ -485,7 +544,7 @@ xla_test(
 xla_test(
     name = "gpu_index_test",
     srcs = ["gpu_index_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
         "//xla:comparison_util",
@@ -501,7 +560,7 @@ xla_test(
 xla_test(
     name = "gpu_infeed_test",
     srcs = ["infeed_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     tags = ["pjrt_migration_candidate"],
     use_legacy_runtime = True,
     deps = [
@@ -522,13 +581,13 @@ xla_test(
 xla_test(
     name = "gpu_kernel_tiling_test",
     srcs = ["gpu_kernel_tiling_test.cc"],
-    backends = [
-        "gpu",
-    ],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
         "//xla:error_spec",
         "//xla:xla_proto_cc",
+        "//xla/backends/core/autotuner:backends_proto_cc",
+        "//xla/hlo/ir:hlo",
         "//xla/service:hlo_module_config",
         "//xla/service:platform_util",
         "//xla/stream_executor:platform_manager",
@@ -541,13 +600,14 @@ xla_test(
 xla_test(
     name = "gpu_ldg_test",
     srcs = ["gpu_ldg_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
         "//xla:literal_util",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
+        "//xla/backends/core/autotuner:backends_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/service:hlo_module_config",
         "//xla/tsl/platform:test",
@@ -560,7 +620,7 @@ xla_test(
 xla_test(
     name = "gpu_noalias_test",
     srcs = ["gpu_noalias_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
         "//xla:shape_util",
@@ -576,10 +636,12 @@ xla_test(
 xla_test(
     name = "gpu_unrolling_test",
     srcs = ["gpu_unrolling_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
         "//xla:debug_options_flags",
+        "//xla:xla_proto_cc",
+        "//xla/backends/core/autotuner:backends_proto_cc",
         "//xla/service:hlo_module_config",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:semantic_version",
@@ -592,7 +654,7 @@ xla_test(
 xla_test(
     name = "gpu_alignment_test",
     srcs = ["gpu_alignment_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
         "//xla/tsl/platform:test",
@@ -604,10 +666,15 @@ xla_test(
 xla_test(
     name = "gpu_atomic_test",
     srcs = ["gpu_atomic_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
+        "//xla:literal",
+        "//xla:literal_util",
+        "//xla:types",
+        "//xla/hlo/testlib:verified_hlo_module",
         "//xla/stream_executor/cuda:cuda_compute_capability",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -615,11 +682,11 @@ xla_test(
 xla_test(
     name = "gpu_convolution_regression_test",
     srcs = ["gpu_convolution_regression_test.cc"],
-    backend_args = {"gpu": [
+    backend_args = {gpu: [
         "--xla_enable_hlo_passes_only=layout-assignment,gpu-conv-algorithm-picker",
         "--xla_gpu_crash_on_verification_failures",
-    ]},
-    backends = ["gpu"],
+    ] for gpu in NVIDIA_GPU_BACKENDS},
+    backends = GPU_DEFAULT_BACKENDS,
     tags = [
         "manual",
         "no_oss",
@@ -638,7 +705,7 @@ xla_test(
 xla_test(
     name = "select_and_scatter_test",
     srcs = ["select_and_scatter_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla:error_spec",
         "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
@@ -650,7 +717,7 @@ xla_test(
 xla_test(
     name = "ragged_dot_test",
     srcs = ["ragged_dot_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla:error_spec",
         "//xla:literal_util",
@@ -664,7 +731,7 @@ xla_test(
 xla_test(
     name = "regression_dot_test",
     srcs = ["regression_dot_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla:error_spec",
         "//xla:literal_util",
@@ -683,9 +750,9 @@ xla_test(
         "a100",
         "h100",
         "b200",
-        "amdgpu_any",
+        AMD_GPU_ANY_BACKEND,
     ] + if_oss([
-        "nvgpu_any",
+        NVIDIA_GPU_ANY_BACKEND,
     ]),
     deps = [
         ":hlo_pjrt_gpu_test_base",
@@ -700,7 +767,9 @@ xla_test(
 xla_test(
     name = "sorting_test",
     srcs = ["sorting_test.cc"],
-    backends = ["gpu"],
+    # HeapLeakChecker spinlock contention makes tests much slower.
+    args = if_google(["--heap_check="]),
+    backends = GPU_DEFAULT_BACKENDS,
     shard_count = 15,
     deps = [
         "//xla:error_spec",
@@ -709,10 +778,10 @@ xla_test(
         "//xla:shape_util",
         "//xla:types",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu/transforms:sort_rewriter",
+        "//xla/backends/gpu/hlo/transforms:sort_rewriter",
         "//xla/hlo/ir:hlo",
-        "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
-        "//xla/tests:hlo_pjrt_test_base",
+        "//xla/tests:hlo_interpreter_reference_mixin",
+        "//xla/tests:hlo_test_base",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
@@ -720,6 +789,56 @@ xla_test(
         "@eigen_archive//:eigen3",
     ],
 )
+
+# NVIDIA GPUs the hlo lit tests run on.
+_CUDA_LIT_GPUS = [
+    "a100_pcie_80",
+    "a6000",
+    "b200",
+    "h100_sxm",
+]
+
+# ROCm GPUs the hlo lit tests run on. Mirrors `rocm_gpus` in //xla:lit.bzl.
+_ROCM_LIT_GPUS = [
+    "gfx1250_strict",
+    "mi200",
+    "mi300",
+    "mi350",
+    "mi450",
+]
+
+# hlo lit tests that are NVIDIA-only. Skipped on every GPU in _ROCM_LIT_GPUS,
+# so a new ROCm GPU does not have to repeat them in its skip list below.
+_CUDA_ONLY_HLO_TESTS = [
+    "pdl.hlo",
+]
+
+# Per-GPU skips, on top of _CUDA_ONLY_HLO_TESTS. Each entry should say why.
+_ROCM_SKIPPED_HLO_TESTS = {
+    "mi200": [
+        # gfx90a cannot run this GEMM through hipBLASLt and the legacy cublas
+        # fallback is gone, so GemmRewriter fails the compile.
+        "dot_bf16.hlo",
+        "element_wise_row_vectorization.hlo",
+        "scatter_bf16.hlo",
+        "reduce_unnested.hlo",
+        "reduction_vectorization_sm_all.hlo",
+        "triton_async_copy.hlo",
+        # TODO: re-enable once mi200.txtpb sets registers_per_block_limit.
+        "triton_scan_bf16.hlo",
+    ],
+    "gfx1250_strict": [
+        # TODO: re-enable once gfx1250_strict.txtpb sets
+        # registers_per_block_limit.
+        "triton_scan_bf16.hlo",
+    ],
+    "mi450": [
+        # TODO: re-enable once mi450.txtpb sets registers_per_block_limit.
+        # Verified failing on mi450: ScanRewriterTriton does not produce the
+        # __triton scan fusion, so the CHECK-HLO block does not match.
+        "triton_scan_bf16.hlo",
+    ],
+}
 
 lit_test_suite_for_gpus(
     name = "hlo_lit_tests",
@@ -743,6 +862,8 @@ lit_test_suite_for_gpus(
             "triton_async_copy.hlo",
             "triton_calling_convention.hlo",
             "triton_naming.hlo",
+            "triton_scan_bf16.hlo",
+            "triton_single_row_reduction.hlo",
             "triton_tdm_elemwise.hlo",
             "vectorization.hlo",
             "zero_clamp_abs_index.hlo",
@@ -755,43 +876,10 @@ lit_test_suite_for_gpus(
     cfg = "//xla:lit.cfg.py",
     default_tags = ["gpu"],  # Needs to run in a build with a gpu configured.
     disabled_on_gpus = {
-        "mi200": [
-            "dot_bf16.hlo",
-            "element_wise_row_vectorization.hlo",
-            "scatter_bf16.hlo",
-            "reduce_unnested.hlo",
-            "reduction_vectorization_sm_all.hlo",
-            "triton_async_copy.hlo",
-            "pdl.hlo",
-        ],
-        "mi300": [
-            "memory_bandwidth_fusion.hlo",
-            "dot_bf16.hlo",
-            "single_instruction.hlo",
-            "vectorization.hlo",
-            "pdl.hlo",
-        ],
-        "mi350": [
-            "dot_bf16.hlo",
-            "pdl.hlo",
-        ],
-        "mi450": [
-            # TODO: re-enable once mi450 memory_bandwidth is finalized.
-            "memory_bandwidth_fusion.hlo",
-            "vectorization.hlo",
-            "pdl.hlo",
-        ],
+        gpu: _ROCM_SKIPPED_HLO_TESTS.get(gpu, []) + _CUDA_ONLY_HLO_TESTS
+        for gpu in _ROCM_LIT_GPUS
     },
-    gpus = [
-        "a100_pcie_80",
-        "a6000",
-        "b200",
-        "h100_sxm",
-        "mi200",
-        "mi300",
-        "mi350",
-        "mi450",
-    ],
+    gpus = _CUDA_LIT_GPUS + _ROCM_LIT_GPUS,
     tags = ["no-oneapi"],
     tools = [
         "//xla/tools:hlo-opt",
@@ -811,6 +899,7 @@ cc_binary(
         "//xla/codegen/emitters/ir:xla",
         "//xla/codegen/emitters/transforms:passes",
         "//xla/codegen/xtile/ir:xtile",
+        "//xla/codegen/xtile/ir/transforms:passes",
         "//xla/mlir_hlo",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor/cuda:cuda_compute_capability",
@@ -838,7 +927,7 @@ cc_binary(
 xla_test(
     name = "kernel_launch_test",
     srcs = ["kernel_launch_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla:error_spec",
         "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
@@ -850,7 +939,7 @@ xla_test(
 xla_test(
     name = "mock_custom_call_test",
     srcs = ["mock_custom_call_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla:xla_proto_cc",
         "//xla/tests:hlo_pjrt_test_base",
@@ -861,7 +950,7 @@ xla_test(
 xla_test(
     name = "in_place_op_test",
     srcs = ["in_place_op_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla:debug_options_flags",
         "//xla:xla_proto_cc",
@@ -874,7 +963,7 @@ xla_test(
 xla_test(
     name = "dynamic_shared_memory_test",
     srcs = ["dynamic_shared_memory_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     tags = ["no-oneapi"],
     deps = [
         "//xla/stream_executor:device_address",
@@ -897,9 +986,9 @@ xla_test(
     backends = [
         "a100",
         "b200",
-        "amdgpu_any",
+        AMD_GPU_ANY_BACKEND,
     ] + if_oss([
-        "nvgpu_any",
+        NVIDIA_GPU_ANY_BACKEND,
     ]),
     deps = [
         "//xla:error_spec",
@@ -916,8 +1005,7 @@ xla_test(
     name = "gpu_cub_sort_test",
     size = "medium",
     srcs = ["gpu_cub_sort_test.cc"],
-    backends = ["gpu"],
-    local_defines = ["XLA_CUB_TEST_NO_DEVICELESS"],
+    backends = GPU_DEFAULT_BACKENDS,
     shard_count = 15,
     tags = ["nodebug"],
     deps = [
@@ -925,47 +1013,9 @@ xla_test(
         "//xla:error_spec",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
-        "//xla:xla_proto_cc",
-        "//xla/backends/gpu/libraries/cub:cub_scratch_size_deviceless_lookup",
-        "//xla/backends/gpu/transforms:sort_rewriter",
+        "//xla/backends/gpu/hlo/transforms:sort_rewriter",
         "//xla/hlo/ir:hlo",
-        "//xla/service:hlo_module_config",
-        "//xla/service:hlo_runner_interface",
-        "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
-        "//xla/tests:hlo_pjrt_test_base",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_googletest//:gtest_main",
-    ],
-)
-
-xla_test(
-    name = "gpu_cub_sort_deviceless_test",
-    # This test may break when the CUB deviceless data is out of date, and we don't want to break
-    # XLA when that happens. So we mark it as enormous so that the XLA TAP skips it, but the
-    # xla_gpu_deviceless_cub TAP project still runs it.
-    size = "enormous",
-    srcs = ["gpu_cub_sort_test.cc"],
-    backends = ["gpu"],
-    local_defines = ["XLA_CUB_TEST_DEVICELESS_ONLY"],
-    shard_count = 15,
-    tags = [
-        "nodebug",
-    ],
-    deps = [
-        ":hlo_pjrt_gpu_test_base",
-        "//xla:error_spec",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla:xla_proto_cc",
-        "//xla/backends/gpu/libraries/cub:cub_scratch_size_deviceless_lookup",
-        "//xla/backends/gpu/transforms:sort_rewriter",
-        "//xla/hlo/ir:hlo",
-        "//xla/service:hlo_module_config",
-        "//xla/service:hlo_runner_interface",
-        "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
-        "//xla/tests:hlo_pjrt_test_base",
+        "//xla/tests:hlo_interpreter_reference_mixin",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
@@ -986,7 +1036,7 @@ xla_test(
         "a100",
         "h100",
         "b200",
-        "amdgpu_any",
+        AMD_GPU_ANY_BACKEND,
     ],
     shard_count = 2,
     deps = [
@@ -1034,10 +1084,10 @@ cc_library(
 xla_test(
     name = "load_autotune_results_using_execpath_test",
     srcs = [],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     # Data dependency must be declared for the cache.
     data = ["test_autotune_cache.textproto"],
-    env = {"XLA_FLAGS": "--xla_gpu_load_autotune_results_from=" +
+    env = {"XLA_FLAGS": "--xla_load_autotune_cache_from=" +
                         "$(execpath test_autotune_cache.textproto)"},
     deps = [
         ":simple_optimization_test",
@@ -1048,17 +1098,17 @@ xla_test(
 # This shows that tests can load an autotune cache using the TEST_WORKSPACE prefix.
 #
 # This also works from the command line, by specifying this arguments:
-# --test_env=XLA_FLAGS=--xla_gpu_load_autotune_results_from=TEST_WORKSPACE/my/package/autotune_results_test.textproto.
+# --test_env=XLA_FLAGS=--xla_load_autotune_cache_from=TEST_WORKSPACE/my/package/autotune_results_test.textproto.
 #
 # If the GPU used for running the test is different from the one in the cache, then the cache will
 # be loaded, but not used.
 xla_test(
     name = "load_autotune_results_from_test_workspace_test",
     srcs = [],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     # Data dependency must be declared for the cache.
     data = ["test_autotune_cache.textproto"],
-    env = {"XLA_FLAGS": "--xla_gpu_load_autotune_results_from=TEST_WORKSPACE/" +
+    env = {"XLA_FLAGS": "--xla_load_autotune_cache_from=TEST_WORKSPACE/" +
                         package_name() +
                         "/test_autotune_cache.textproto"},
     deps = [
@@ -1070,13 +1120,13 @@ xla_test(
 # This shows that tests can dump an autotune cache into their output directory.
 #
 # This also works from the command line, by specifying these arguments:
-# --test_env=XLA_FLAGS=--xla_gpu_dump_autotune_results_to=TEST_UNDECLARED_OUTPUTS_DIR/autotune_cache.textproto
+# --test_env=XLA_FLAGS=--xla_dump_autotune_cache_to=TEST_UNDECLARED_OUTPUTS_DIR/autotune_cache.textproto
 # --test_sharding_strategy=disabled
 xla_test(
     name = "dump_autotune_results_to_test_outputs_test",
     srcs = [],
-    backends = ["gpu"],
-    env = {"XLA_FLAGS": "--xla_gpu_dump_autotune_results_to=" +
+    backends = GPU_DEFAULT_BACKENDS,
+    env = {"XLA_FLAGS": "--xla_dump_autotune_cache_to=" +
                         "TEST_UNDECLARED_OUTPUTS_DIR/autotune_cache.textproto"},
     # Sharding must be disabled to correctly dump the autotune cache for all test.
     shard_count = 1,
@@ -1089,7 +1139,7 @@ xla_test(
 xla_test(
     name = "gpu_int4_test",
     srcs = ["gpu_int4_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
         "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
@@ -1103,7 +1153,7 @@ xla_test(
 xla_test(
     name = "simplify_fp_conversions_test",
     srcs = ["simplify_fp_conversions_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":hlo_pjrt_gpu_test_base",
         "//xla:xla_proto_cc",
@@ -1117,7 +1167,7 @@ xla_test(
 xla_test(
     name = "nop_custom_call_test",
     srcs = ["nop_custom_call_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla:literal",
         "//xla:literal_util",
@@ -1131,7 +1181,7 @@ xla_test(
 xla_test(
     name = "ptx_kernel_test",
     srcs = ["ptx_kernel_test.cc"],
-    backends = ["gpu"],
+    backends = NVIDIA_GPU_DEFAULT_BACKENDS,
     tags = ["cuda-only"],
     deps = [
         "//xla:literal",
@@ -1155,7 +1205,7 @@ cc_library(
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_compiler",
-        "//xla/pjrt/plugin/xla_gpu:xla_gpu_allocator_config",
+        "//xla/pjrt/gpu:allocator_config",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_pjrt_client",
         "//xla/service:device_assignment",
@@ -1186,12 +1236,10 @@ cc_library(
 xla_test(
     name = "collective_ops_command_buffer_test",
     srcs = ["collective_ops_command_buffer_test.cc"],
-    backend_tags = {
-        "gpu": [
-            "multi_gpu",
-        ],
-    },
-    backends = ["gpu"],
+    backend_tags = {gpu: [
+        "multi_gpu",
+    ] for gpu in GPU_BACKENDS},
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":collective_ops_e2e_test_base",
         "//xla:literal",
@@ -1220,14 +1268,10 @@ xla_test(
     name = "collective_pipeline_parallelism_test",
     srcs = ["collective_pipeline_parallelism_test.cc"],
     args = ["--xla_force_host_platform_device_count=4"],
-    backend_tags = {
-        "gpu": [
-            "multi_gpu",
-        ],
-    },
-    backends = [
-        "gpu",
-    ],
+    backend_tags = {gpu: [
+        "multi_gpu",
+    ] for gpu in GPU_BACKENDS},
+    backends = GPU_DEFAULT_BACKENDS,
     use_legacy_runtime = True,
     deps = [
         "//xla:error_spec",
@@ -1251,15 +1295,11 @@ xla_test(
 xla_test(
     name = "nccl_group_execution_test",
     srcs = ["nccl_group_execution_test.cc"],
-    backend_tags = {
-        "gpu": [
-            "multi_gpu",
-            "no_oss",
-        ],
-    },
-    backends = [
-        "gpu",
-    ],
+    backend_tags = {gpu: [
+        "multi_gpu",
+        "no_oss",
+    ] for gpu in GPU_BACKENDS},
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla:literal",
         "//xla/hlo/testlib:verified_hlo_module",
@@ -1277,14 +1317,10 @@ xla_test(
 xla_test(
     name = "collective_ops_e2e_test",
     srcs = ["collective_ops_e2e_test.cc"],
-    backend_tags = {
-        "gpu": [
-            "multi_gpu",
-        ],
-    },
-    backends = [
-        "gpu",
-    ],
+    backend_tags = {gpu: [
+        "multi_gpu",
+    ] for gpu in GPU_BACKENDS},
+    backends = GPU_DEFAULT_BACKENDS,
     # TODO: Remove this workaround after the RCCL team fixes the WarpSpeed issue.
     env = {"RCCL_WARP_SPEED_AUTO": "0"},
     deps = [
@@ -1297,7 +1333,7 @@ xla_test(
         "//xla:types",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
-        "//xla/backends/gpu/transforms/collectives:collective_domain",
+        "//xla/backends/gpu/hlo/transforms/collectives:collective_domain",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/parser:hlo_parser",
         "//xla/hlo/testlib:pattern_matcher_gmock",
@@ -1317,6 +1353,10 @@ xla_test(
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/log:globals",
+        "@com_google_absl//absl/log:log_entry",
+        "@com_google_absl//absl/log:log_sink",
+        "@com_google_absl//absl/log:log_sink_registry",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
@@ -1360,12 +1400,10 @@ cuda_library(
 xla_test(
     name = "collective_ops_ffi_kernels_test",
     srcs = ["collective_ops_ffi_kernels_test.cc"],
-    backend_tags = {
-        "gpu": [
-            "multi_gpu",
-        ],
-    },
-    backends = ["gpu"],
+    backend_tags = {gpu: [
+        "multi_gpu",
+    ] for gpu in NVIDIA_GPU_BACKENDS},
+    backends = NVIDIA_GPU_DEFAULT_BACKENDS,
     tags = [
         "cuda-only",
     ],
@@ -1410,14 +1448,18 @@ xla_test(
         ["collective_ops_ffi_communicator_cuda.cc"],
         ["collective_ops_ffi_communicator_default.cc"],
     ),
-    backend_tags = {
-        "gpu": [
+    backend_tags = {gpu: [
+        "multi_gpu",
+    ] for gpu in GPU_BACKENDS} | {
+        "gb200": ["broken"],
+        "gb300": ["broken"],
+        "vr_nvl72": [
+            # TODO(b/586216016): re-enable when fixed.
+            "broken",
             "multi_gpu",
         ],
-        "gb200": ["broken"],  # TODO(b/505963049): re-enable when fixed.
-        "gb300": ["broken"],  # TODO(b/505963049): re-enable when fixed.
     },
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":collective_ops_e2e_test_base",
         ":collective_ops_ffi_kernels",
@@ -1425,10 +1467,12 @@ xla_test(
         "//xla:literal",
         "//xla:status_macros",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu:ffi",
+        "//xla:xla_proto_cc",
         "//xla/backends/gpu/collectives:gpu_clique_key",
+        "//xla/backends/gpu/collectives:gpu_cliques",
         "//xla/backends/gpu/collectives:gpu_collectives",
         "//xla/backends/gpu/collectives:gpu_communicator",
+        "//xla/backends/gpu/ffi",
         "//xla/backends/gpu/runtime:collective_clique_requests",
         "//xla/backends/gpu/runtime:collective_cliques",
         "//xla/backends/gpu/runtime:collective_execution",
@@ -1438,22 +1482,28 @@ xla_test(
         "//xla/core/collectives:communicator",
         "//xla/core/collectives:rank_id",
         "//xla/core/collectives:reduction_kind",
+        "//xla/core/collectives:symmetric_memory",
         "//xla/ffi",
         "//xla/ffi:collectives_ffi",
+        "//xla/ffi:ffi_interop",
         "//xla/ffi/api:c_api",
         "//xla/ffi/api:collectives_api",
         "//xla/runtime:device_id",
+        "//xla/service:hlo_module_config",
         "//xla/service:rendezvous",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:launch_dim",
         "//xla/stream_executor:stream",
+        "//xla/stream_executor:stream_executor_h",
         "//xla/stream_executor/gpu:gpu_kernel_registry",
         "//xla/tests:literal_test_util",
         "//xla/tests:xla_internal_test_main",
         "//xla/tsl/platform:test",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
@@ -1472,14 +1522,10 @@ xla_test(
 xla_test(
     name = "collective_ops_sharded_unsharded_e2e_test",
     srcs = ["collective_ops_sharded_unsharded_e2e_test.cc"],
-    backend_tags = {
-        "gpu": [
-            "multi_gpu",
-        ],
-    },
-    backends = [
-        "gpu",
-    ],
+    backend_tags = {gpu: [
+        "multi_gpu",
+    ] for gpu in GPU_BACKENDS},
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":collective_ops_e2e_test_base",
         "//xla:error_spec",
@@ -1520,16 +1566,15 @@ cc_library(
 xla_test(
     name = "ragged_all_to_all_e2e_test",
     srcs = ["ragged_all_to_all_e2e_test.cc"],
-    backend_tags = {
-        "gpu": [
-            "multi_gpu",
-            # Run the test on Ampere or newer.
-            "requires-gpu-sm80",
-        ],
+    backend_tags = {gpu: [
+        "multi_gpu",
+        # Run the test on Ampere or newer.
+        "requires-gpu-sm80",
+    ] for gpu in NVIDIA_GPU_BACKENDS} | {
+        gpu: ["multi_gpu"]
+        for gpu in AMD_GPU_DEFAULT_BACKENDS + INTEL_GPU_DEFAULT_BACKENDS
     },
-    backends = [
-        "gpu",
-    ],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":collective_ops_e2e_test_base",
         ":ragged_all_to_all_test_utils",
@@ -1539,7 +1584,7 @@ xla_test(
         "//xla:types",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
-        "//xla/backends/gpu/transforms/collectives:collective_ops_utils",
+        "//xla/backends/gpu/hlo/transforms/collectives:collective_ops_utils",
         "//xla/hlo/ir:hlo",
         "//xla/service:hlo_module_config",
         "//xla/tests:literal_test_util",
@@ -1562,12 +1607,10 @@ xla_test(
 xla_test(
     name = "replicated_io_feed_test",
     srcs = ["replicated_io_feed_test.cc"],
-    backend_tags = {
-        "gpu": [
-            "multi_gpu",
-        ],
-    },
-    backends = ["gpu"],
+    backend_tags = {gpu: [
+        "multi_gpu",
+    ] for gpu in GPU_BACKENDS},
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla:literal",
         "//xla:literal_util",
@@ -1591,9 +1634,7 @@ xla_test(
 xla_test(
     name = "matmul_test",
     srcs = ["matmul_test.cc"],
-    backends = [
-        "gpu",
-    ],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":hlo_pjrt_gpu_test_base",
         "//xla:error_spec",
@@ -1607,7 +1648,7 @@ xla_test(
 xla_test(
     name = "multioutput_fusion_test",
     srcs = ["multioutput_fusion_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla:error_spec",
         "//xla:literal",
@@ -1635,14 +1676,10 @@ xla_test(
 xla_test(
     name = "all_reduce_e2e_test",
     srcs = ["all_reduce_e2e_test.cc"],
-    backend_tags = {
-        "gpu": [
-            "multi_gpu",
-        ],
-    },
-    backends = [
-        "gpu",
-    ],
+    backend_tags = {gpu: [
+        "multi_gpu",
+    ] for gpu in GPU_BACKENDS},
+    backends = GPU_DEFAULT_BACKENDS,
     shard_count = 3,
     deps = [
         ":collective_ops_e2e_test_base",
@@ -1680,14 +1717,10 @@ xla_test(
 xla_test(
     name = "all_gather_e2e_test",
     srcs = ["all_gather_e2e_test.cc"],
-    backend_tags = {
-        "gpu": [
-            "multi_gpu",
-        ],
-    },
-    backends = [
-        "gpu",
-    ],
+    backend_tags = {gpu: [
+        "multi_gpu",
+    ] for gpu in GPU_BACKENDS},
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":collective_ops_e2e_test_base",
         "//xla:literal",
@@ -1697,6 +1730,7 @@ xla_test(
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/runtime:all_gather",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:verified_hlo_module",
         "//xla/service:platform_util",
         "//xla/service/gpu:backend_configs_cc",
         "//xla/stream_executor:device_description",
@@ -1705,9 +1739,12 @@ xla_test(
         "//xla/tests:literal_test_util",
         "//xla/tsl/platform:test",
         "//xla/tsl/testing:temporary_directory",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -1716,14 +1753,10 @@ xla_test(
     name = "reduce_scatter_e2e_test",
     srcs = ["reduce_scatter_e2e_test.cc"],
     args = ["--heap_check="],
-    backend_tags = {
-        "gpu": [
-            "multi_gpu",
-        ],
-    },
-    backends = [
-        "gpu",
-    ],
+    backend_tags = {gpu: [
+        "multi_gpu",
+    ] for gpu in GPU_BACKENDS},
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":collective_ops_e2e_test_base",
         "//xla:array2d",
@@ -1756,7 +1789,7 @@ cc_library(
         "//xla/pjrt/distributed",
         "//xla/pjrt/distributed:client",
         "//xla/pjrt/distributed:key_value_store_interface",
-        "//xla/pjrt/plugin/xla_gpu:xla_gpu_allocator_config",
+        "//xla/pjrt/gpu:allocator_config",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_pjrt_client",
         "@com_google_absl//absl/base:no_destructor",
@@ -1809,14 +1842,10 @@ cc_library(
 xla_test(
     name = "all_gather_e2e_multiprocess_test",
     srcs = ["all_gather_e2e_multiprocess_test.cc"],
-    backend_tags = {
-        "gpu": [
-            "multi_gpu",
-        ],
-    },
-    backends = [
-        "gpu",
-    ],
+    backend_tags = {gpu: [
+        "multi_gpu",
+    ] for gpu in GPU_BACKENDS},
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":multi_process_gpu_test_base",
         ":multi_process_gpu_test_main",
@@ -1850,14 +1879,10 @@ xla_test(
 xla_test(
     name = "all_to_all_e2e_test",
     srcs = ["all_to_all_e2e_test.cc"],
-    backend_tags = {
-        "gpu": [
-            "multi_gpu",
-        ],
-    },
-    backends = [
-        "gpu",
-    ],
+    backend_tags = {gpu: [
+        "multi_gpu",
+    ] for gpu in GPU_BACKENDS},
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":collective_ops_e2e_test_base",
         "//xla:literal",
@@ -1882,14 +1907,10 @@ xla_test(
 xla_test(
     name = "all_to_all_e2e_multiprocess_test",
     srcs = ["all_to_all_e2e_multiprocess_test.cc"],
-    backend_tags = {
-        "gpu": [
-            "multi_gpu",
-        ],
-    },
-    backends = [
-        "gpu",
-    ],
+    backend_tags = {gpu: [
+        "multi_gpu",
+    ] for gpu in GPU_BACKENDS},
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":multi_process_gpu_test_base",
         ":multi_process_gpu_test_main",
@@ -1923,14 +1944,10 @@ xla_test(
 xla_test(
     name = "all_reduce_multi_process_e2e_test",
     srcs = ["all_reduce_multi_process_e2e_test.cc"],
-    backend_tags = {
-        "gpu": [
-            "multi_gpu",
-        ],
-    },
-    backends = [
-        "gpu",
-    ],
+    backend_tags = {gpu: [
+        "multi_gpu",
+    ] for gpu in GPU_BACKENDS},
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":multi_process_gpu_test_base",
         ":multi_process_gpu_test_main",
@@ -1971,7 +1988,11 @@ xla_cc_test(
     deps = [
         "//xla:xla_data_proto_cc",
         "//xla/backends/cpu:target_machine_options",
-        "//xla/backends/gpu:ffi",
+        "//xla/backends/gpu/codegen:gpu_kernel_spec_proto_cc",
+        "//xla/backends/gpu/codegen/kernels:custom_kernel_proto_cc",
+        "//xla/backends/gpu/ffi",
+        "//xla/backends/gpu/libraries/cub:cub_sort_test_utils",
+        "//xla/backends/gpu/runtime:thunk_proto_cc",
         "//xla/backends/gpu/target_config",
         "//xla/ffi",
         "//xla/hlo/ir:hlo",
@@ -1982,8 +2003,13 @@ xla_cc_test(
         "//xla/service:gpu_topology",
         "//xla/service:hlo_module_config",
         "//xla/service:platform_util",
+        "//xla/service/gpu:gpu_executable_proto_cc",
+        "//xla/stream_executor:device_description",
         "//xla/stream_executor:device_description_proto_cc",
         "//xla/stream_executor:platform_id",
+        "//xla/stream_executor/cuda:compiled_cuda_architectures",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "//xla/util/split_proto:split_proto_reader",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -1992,6 +2018,7 @@ xla_cc_test(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
+        "@riegeli//riegeli/bytes:string_reader",
     ] + if_cuda_is_configured([
         "//xla/stream_executor/cuda:all_runtime",  # buildcleaner: keep
     ]) + if_rocm_is_configured([
@@ -2002,10 +2029,11 @@ xla_cc_test(
 xla_test(
     name = "command_buffer_profiling_test",
     srcs = ["command_buffer_profiling_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/runtime:command_buffer_thunk",
+        "//xla/backends/gpu/runtime:gpu_executable",
         "//xla/backends/gpu/runtime:thunk",
         "//xla/backends/gpu/target_config",
         "//xla/hlo/ir:hlo",
@@ -2015,7 +2043,6 @@ xla_test(
         "//xla/service:executable",
         "//xla/service:gpu_topology",
         "//xla/service:platform_util",
-        "//xla/service/gpu:gpu_executable",
         "//xla/stream_executor:platform",
         "//xla/stream_executor:stream_executor_h",
         "@com_google_absl//absl/strings:string_view",
@@ -2026,14 +2053,10 @@ xla_test(
 xla_test(
     name = "p2p_ops_e2e_test",
     srcs = ["p2p_ops_e2e_test.cc"],
-    backend_tags = {
-        "gpu": [
-            "multi_gpu",
-        ],
-    },
-    backends = [
-        "gpu",
-    ],
+    backend_tags = {gpu: [
+        "multi_gpu",
+    ] for gpu in GPU_BACKENDS},
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":collective_ops_e2e_test_base",
         "//xla:literal",
@@ -2042,6 +2065,123 @@ xla_test(
         "//xla/tests:xla_internal_test_main",
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+xla_test(
+    name = "command_buffer_temp_buffer_shift_test",
+    srcs = ["command_buffer_temp_buffer_shift_test.cc"],
+    backend_tags = {gpu: [
+        "multi_gpu",
+    ] for gpu in GPU_BACKENDS},
+    backends = GPU_DEFAULT_BACKENDS,
+    deps = [
+        ":collective_ops_e2e_test_base",
+        "//xla:literal",
+        "//xla:literal_util",
+        "//xla:shape_layout",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla:xla_proto_cc",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/pjrt:pjrt_client",
+        "//xla/service:hlo_module_config",
+        "//xla/service:hlo_runner",
+        "//xla/service:hlo_runner_interface",
+        "//xla/tests:xla_internal_test_main",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+xla_test(
+    name = "gpu_offloading_test",
+    srcs = ["gpu_offloading_test.cc"],
+    backends = GPU_DEFAULT_BACKENDS,
+    deps = [
+        ":hlo_pjrt_gpu_test_base",
+        "//xla:autotune_results_proto_cc",
+        "//xla:error_spec",
+        "//xla:shape_util",
+        "//xla:util",
+        "//xla/backends/gpu/hlo/transforms:stream_attribute_annotator",
+        "//xla/hlo/analysis:alias_info",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/transforms/simplifiers:hlo_memory_scheduler",
+        "//xla/hlo/transforms/simplifiers:hlo_rematerialization",
+        "//xla/hlo/utils:hlo_matchers",
+        "//xla/service:buffer_value",
+        "//xla/service:hlo_cost_analysis",
+        "//xla/service:platform_util",
+        "//xla/service/gpu:backend_configs_cc",
+        "//xla/stream_executor:platform",
+        "//xla/stream_executor:platform_manager",
+        "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
+        "//xla/tests:xla_internal_test_main",
+        "//xla/tsl/lib/core:status_test_util",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest",
+        "@tsl//tsl/platform:statusor",
+    ],
+)
+
+xla_test(
+    name = "determinism_test",
+    srcs = ["determinism_test.cc"],
+    backends = GPU_DEFAULT_BACKENDS,
+    deps = [
+        ":hlo_pjrt_gpu_test_base",
+        "//xla:literal",
+        "//xla:xla_proto_cc",
+        "//xla/backends/core/autotuner:backends_proto_cc",
+        "//xla/backends/gpu/core/autotuner:autotuner_cache",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:filecheck",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor:mock_stream_executor",
+        "//xla/stream_executor:platform",
+        "//xla/stream_executor:platform_manager",
+        "//xla/stream_executor:stream_executor_h",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "//xla/tests:literal_test_util",
+        "//xla/tests:test_utils",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+xla_test(
+    name = "dot_algorithm_support_test",
+    srcs = ["dot_algorithm_support_test.cc"],
+    backends = [
+        "v100",
+        "a100",
+        "h100",
+        "b200",
+        AMD_GPU_ANY_BACKEND,
+    ],
+    tags = ["no_mac"],
+    deps = [
+        ":hlo_pjrt_gpu_test_base",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla:xla_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "//xla/tests:xla_internal_test_main",  # fixdeps: keep
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
         "@com_google_googletest//:gtest",
     ],
 )

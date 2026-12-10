@@ -29,7 +29,7 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/resource_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_address.h"
@@ -70,7 +70,7 @@ TEST(WhileThunkTest, BufferUses) {
                          std::move(body_sequence)));
 
   EXPECT_EQ(thunk->buffer_uses().size(), 3);
-  EXPECT_EQ(thunk->buffer_uses()[0], BufferUse::Write(pred_slice, pred_shape));
+  EXPECT_EQ(thunk->buffer_uses()[0], BufferUse::Read(pred_slice, pred_shape));
   EXPECT_EQ(thunk->buffer_uses()[1],
             BufferUse::Read(cond_read_slice, read_slice_shape));
   EXPECT_EQ(thunk->buffer_uses()[2],

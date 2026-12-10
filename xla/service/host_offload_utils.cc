@@ -206,9 +206,11 @@ std::vector<InstructionAndShapeIndex> GetPredecessors(
   } else if (instruction->opcode() == HloOpcode::kParameter) {
     const std::vector<HloInstruction*> callers =
         call_graph.GetComputationCallers(instruction->parent());
-    absl::flat_hash_set<HloInstruction*> unique_callers(callers.begin(),
-                                                        callers.end());
-    for (HloInstruction* caller : unique_callers) {
+    absl::flat_hash_set<HloInstruction*> seen_callers;
+    for (HloInstruction* caller : callers) {
+      if (!seen_callers.insert(caller).second) {
+        continue;
+      }
       if (caller->opcode() == HloOpcode::kConditional) {
         bool found_computation = false;
         for (int64_t i = 0; i < caller->branch_computations().size(); ++i) {
@@ -293,12 +295,6 @@ bool IsValidDuringPureMemoryOffload(const HloInstruction* instruction) {
   return absl::c_linear_search(allowed_opcodes, instruction->opcode());
 }
 
-bool operator==(const InstructionAndShapeIndex& lhs,
-                const InstructionAndShapeIndex& rhs) {
-  return lhs.instruction == rhs.instruction &&
-         lhs.shape_index == rhs.shape_index;
-}
-
 std::string InstructionAndShapeIndex::ToString() const {
   return absl::StrFormat("{Instr: %s, ShapeIndex: %s}", instruction->name(),
                          shape_index.ToString());
@@ -329,20 +325,13 @@ bool IsSynchronousCopyFromOrToHost(const HloInstruction* instruction) {
 }
 
 bool ComputeTypeIsHost(const HloInstruction* hlo_instruction) {
-  const auto& frontend_attributes_map =
-      hlo_instruction->frontend_attributes().map();
-  return (frontend_attributes_map.find(kXlaComputeTypeAttr) !=
-              frontend_attributes_map.end() &&
-          frontend_attributes_map.find(kXlaComputeTypeAttr)->second ==
-              kXlaComputeTypeHost);
+  return hlo_instruction->get_frontend_attribute(kXlaComputeTypeAttr) ==
+         kXlaComputeTypeHost;
 }
 
 void SetHostComputeFrontendAttribute(HloInstruction& host_instruction) {
-  FrontendAttributes frontend_attributes =
-      host_instruction.frontend_attributes();
-  frontend_attributes.mutable_map()->insert(
-      {kXlaComputeTypeAttr, kXlaComputeTypeHost});
-  host_instruction.set_frontend_attributes(frontend_attributes);
+  host_instruction.add_frontend_attribute(kXlaComputeTypeAttr,
+                                          kXlaComputeTypeHost);
 }
 
 bool IsMoveToHostWithDynamicUpdateSlice(const HloInstruction* instr) {

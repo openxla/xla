@@ -28,6 +28,7 @@ limitations under the License.
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -91,12 +92,16 @@ limitations under the License.
 namespace xla {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::IsFalse;
+using ::testing::Ne;
+using ::testing::Not;
 
 static absl::Status TestError(ffi::AnyBuffer, ffi::Result<ffi::AnyBuffer>,
                               ffi::Result<ffi::AnyBuffer>) {
@@ -137,9 +142,34 @@ TEST(PjRtCpuClientTest, MemorySpace) {
     TF_ASSERT_OK_AND_ASSIGN(
         auto unpinned_host_memory_space,
         device->memory_space_by_kind(UnpinnedHostMemorySpace::kKind));
+    EXPECT_THAT(device->memory_space_by_kind(SwapMemorySpace::kKind),
+                StatusIs(absl::StatusCode::kInternal));
     EXPECT_THAT(device->memory_spaces(),
                 ElementsAre(cpu_device_memory_space, pinned_host_memory_space,
                             unpinned_host_memory_space));
+  }
+
+  CpuClientOptions swap_options;
+  swap_options.enable_swap_memory_space = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> swap_client,
+                       GetPjRtCpuClient(std::move(swap_options)));
+  ASSERT_EQ(swap_client->memory_spaces().size(),
+            swap_client->addressable_devices().size() * 4);
+  for (PjRtDevice* device : swap_client->devices()) {
+    ASSERT_OK_AND_ASSIGN(
+        PjRtMemorySpace * cpu_device_memory_space,
+        device->memory_space_by_kind(CpuDeviceMemorySpace::kKind));
+    ASSERT_OK_AND_ASSIGN(
+        PjRtMemorySpace * pinned_host_memory_space,
+        device->memory_space_by_kind(PinnedHostMemorySpace::kKind));
+    ASSERT_OK_AND_ASSIGN(
+        PjRtMemorySpace * unpinned_host_memory_space,
+        device->memory_space_by_kind(UnpinnedHostMemorySpace::kKind));
+    ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * swap_memory_space,
+                         device->memory_space_by_kind(SwapMemorySpace::kKind));
+    EXPECT_THAT(device->memory_spaces(),
+                ElementsAre(cpu_device_memory_space, pinned_host_memory_space,
+                            unpinned_host_memory_space, swap_memory_space));
   }
 }
 
@@ -295,6 +325,106 @@ ENTRY DonateWithExternalReference() -> f32[2, 2] {
               ElementsAre(1.0f, 2.0f, 3.0f, 4.0f));
 }
 
+TEST(PjRtCpuClientTest, DonateMutableViewOfDeviceBuffer) {
+  static constexpr char kProgram[] = R"hlo(
+HloModule DonateMutableViewOfDeviceBuffer,
+  input_output_alias={ {}: (0, {}, may-alias) }
+
+ENTRY DonateMutableViewOfDeviceBuffer() -> f32[2, 2] {
+  %param = f32[2, 2] parameter(0)
+  %one = f32[] constant(1.0)
+  %one_bcast = f32[2, 2] broadcast(%one), dimensions={}
+  ROOT %result = f32[2, 2] add(%param, %one_bcast)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetPjRtCpuClient(CpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnUnverifiedModule(kProgram, {}));
+  XlaComputation xla_computation(hlo_module->ToProto());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> pjrt_executable,
+                       client->CompileAndLoad(xla_computation, {}));
+
+  alignas(64) std::array<float, 4> data = {1.0f, 2.0f, 3.0f, 4.0f};
+  Shape shape = ShapeUtil::MakeShape(F32, {2, 2});
+  absl::Notification deleted;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->CreateViewOfDeviceBuffer(
+          data.data(), shape, client->memory_spaces()[0],
+          [&deleted]() { deleted.Notify(); }, /*stream=*/std::nullopt,
+          /*is_mutable=*/true));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> result,
+      pjrt_executable->Execute(/*argument_handles=*/{{buffer.get()}},
+                               /*options=*/{}));
+  EXPECT_TRUE(buffer->IsDeleted());
+  ASSERT_EQ(result.size(), 1);
+  ASSERT_EQ(result[0].size(), 1);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> result_literal,
+                       result[0][0]->ToLiteral().Await());
+  EXPECT_EQ(*result_literal,
+            LiteralUtil::CreateR2<float>({{2.0f, 3.0f}, {4.0f, 5.0f}}));
+  EXPECT_THAT(client->UnsafeBufferPointer(result[0][0].get()),
+              IsOkAndHolds(absl::bit_cast<std::uintptr_t>(data.data())));
+  EXPECT_THAT(data, ElementsAre(2.0f, 3.0f, 4.0f, 5.0f));
+  EXPECT_FALSE(deleted.HasBeenNotified());
+
+  result.clear();
+  buffer.reset();
+  deleted.WaitForNotification();
+}
+
+TEST(PjRtCpuClientTest, DonateImmutableViewOfDeviceBuffer) {
+  static constexpr char kProgram[] = R"hlo(
+HloModule DonateImmutableViewOfDeviceBuffer,
+  input_output_alias={ {}: (0, {}, may-alias) }
+
+ENTRY DonateImmutableViewOfDeviceBuffer() -> f32[2, 2] {
+  %param = f32[2, 2] parameter(0)
+  %one = f32[] constant(1.0)
+  %one_bcast = f32[2, 2] broadcast(%one), dimensions={}
+  ROOT %result = f32[2, 2] add(%param, %one_bcast)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetPjRtCpuClient(CpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnUnverifiedModule(kProgram, {}));
+  XlaComputation xla_computation(hlo_module->ToProto());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> pjrt_executable,
+                       client->CompileAndLoad(xla_computation, {}));
+
+  alignas(64) std::array<float, 4> data = {1.0f, 2.0f, 3.0f, 4.0f};
+  Shape shape = ShapeUtil::MakeShape(F32, {2, 2});
+  absl::Notification deleted;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buffer,
+                       client->CreateViewOfDeviceBuffer(
+                           data.data(), shape, client->memory_spaces()[0],
+                           [&deleted]() { deleted.Notify(); }));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> result,
+      pjrt_executable->Execute(/*argument_handles=*/{{buffer.get()}},
+                               /*options=*/{}));
+  EXPECT_TRUE(buffer->IsDeleted());
+  ASSERT_EQ(result.size(), 1);
+  ASSERT_EQ(result[0].size(), 1);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> result_literal,
+                       result[0][0]->ToLiteral().Await());
+  EXPECT_EQ(*result_literal,
+            LiteralUtil::CreateR2<float>({{2.0f, 3.0f}, {4.0f, 5.0f}}));
+  EXPECT_THAT(client->UnsafeBufferPointer(result[0][0].get()),
+              IsOkAndHolds(Ne(absl::bit_cast<std::uintptr_t>(data.data()))));
+  EXPECT_THAT(data, ElementsAre(1.0f, 2.0f, 3.0f, 4.0f));
+
+  buffer.reset();
+  deleted.WaitForNotification();
+}
+
 TEST(PjRtCpuClientTest, ArgumentMemorySpace) {
   static constexpr char kProgram[] = R"(
     HloModule add
@@ -306,6 +436,7 @@ TEST(PjRtCpuClientTest, ArgumentMemorySpace) {
 
   CpuClientOptions cpu_options;
   cpu_options.cpu_device_count = 1;
+  cpu_options.enable_swap_memory_space = true;
   TF_ASSERT_OK_AND_ASSIGN(auto client,
                           GetPjRtCpuClient(std::move(cpu_options)));
   TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
@@ -324,6 +455,14 @@ TEST(PjRtCpuClientTest, ArgumentMemorySpace) {
                             client->BufferFromHostLiteral(arg0, memory_space));
     TF_ASSERT_OK_AND_ASSIGN(auto buffer2,
                             client->BufferFromHostLiteral(arg1, memory_space));
+
+    if (memory_space->kind_id() == SwapMemorySpace::kKindId) {
+      EXPECT_THAT(pjrt_executable->Execute(
+                      /*argument_handles=*/{{buffer1.get(), buffer2.get()}},
+                      /*options=*/{}),
+                  StatusIs(absl::StatusCode::kInvalidArgument));
+      continue;
+    }
 
     TF_ASSERT_OK_AND_ASSIGN(
         auto result, pjrt_executable->Execute(
@@ -674,6 +813,93 @@ TEST(PjRtCpuClientTest, AsyncTransferLiteralInt4) {
   TF_ASSERT_OK_AND_ASSIGN(auto received_literal, buffer->ToLiteral().Await());
   EXPECT_THAT(received_literal->data<s4>(),
               ElementsAreArray(literal.data<s4>()));
+}
+
+TEST(PjRtCpuClientTest, LinearizeRejectsOutOfBoundDynamicSize) {
+  TF_ASSERT_OK_AND_ASSIGN(auto client, GetPjRtCpuClient(CpuClientOptions()));
+  auto* common_client = absl::down_cast<CommonPjRtClient*>(client.get());
+  Shape shape = ShapeUtil::MakeShape(F32, {10}, {true});
+  std::vector<float> data(10, 0.0f);
+  // Enough room for the data plus the int32 size metadata; only the dynamic
+  // size itself is invalid.
+  std::vector<uint8_t> dest(44);
+  std::vector<uint32_t> oversize = {11};
+  EXPECT_THAT(common_client->Linearize(absl::MakeSpan(dest), data.data(),
+                                       /*byte_strides=*/{}, shape, oversize,
+                                       client->memory_spaces()[0]),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("exceeds its bound")));
+  // Negative int32 garbage (e.g. from uninitialized metadata) cast to uint32.
+  std::vector<uint32_t> negative_garbage = {static_cast<uint32_t>(-1)};
+  EXPECT_THAT(
+      common_client->Linearize(absl::MakeSpan(dest), data.data(),
+                               /*byte_strides=*/{}, shape, negative_garbage,
+                               client->memory_spaces()[0]),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("exceeds its bound")));
+  // A size equal to the bound is valid.
+  std::vector<uint32_t> at_bound = {10};
+  TF_EXPECT_OK(common_client->Linearize(absl::MakeSpan(dest), data.data(),
+                                        /*byte_strides=*/{}, shape, at_bound,
+                                        client->memory_spaces()[0]));
+  // In a mixed shape, static dimensions carry their static size and must
+  // match it; pass explicit host strides matching the padded literal layout.
+  Shape mixed_shape = ShapeUtil::MakeShape(F32, {2, 5}, {false, true});
+  std::vector<int64_t> mixed_strides(2);
+  TF_ASSERT_OK(
+      ShapeUtil::ByteStrides(mixed_shape, absl::MakeSpan(mixed_strides)));
+  std::vector<uint8_t> mixed_dest(48);
+  std::vector<uint32_t> mixed_sizes = {2, 3};
+  TF_EXPECT_OK(common_client->Linearize(absl::MakeSpan(mixed_dest), data.data(),
+                                        mixed_strides, mixed_shape, mixed_sizes,
+                                        client->memory_spaces()[0]));
+  std::vector<uint32_t> mismatched_static_sizes = {1, 3};
+  EXPECT_THAT(common_client->Linearize(absl::MakeSpan(mixed_dest), data.data(),
+                                       mixed_strides, mixed_shape,
+                                       mismatched_static_sizes,
+                                       client->memory_spaces()[0]),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("static dimension")));
+  // Dynamic sizes exceeding INT32_MAX must be rejected even when within bound.
+  Shape large_bound_shape = ShapeUtil::MakeShape(
+      U8, {0, int64_t{std::numeric_limits<int32_t>::max()} + 2}, {false, true});
+  std::vector<uint8_t> large_bound_dest(8);
+  std::vector<uint32_t> over_int32_max = {
+      0, static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) + 1};
+  EXPECT_THAT(common_client->Linearize(absl::MakeSpan(large_bound_dest),
+                                       /*data=*/nullptr, /*byte_strides=*/{},
+                                       large_bound_shape, over_int32_max,
+                                       client->memory_spaces()[0]),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("exceeds INT32_MAX")));
+}
+
+TEST(PjRtCpuClientTest, BufferFromHostLiteralDynamicShape) {
+  TF_ASSERT_OK_AND_ASSIGN(auto client, GetPjRtCpuClient(CpuClientOptions()));
+  Literal literal(ShapeUtil::MakeShape(F32, {10}, {true}));
+  absl::Span<float> data = literal.data<float>();
+  std::iota(data.begin(), data.end(), 0.0f);
+  literal.SetDynamicSize(0, 3);
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto buffer,
+      client->BufferFromHostLiteral(literal, client->memory_spaces()[0]));
+  TF_ASSERT_OK_AND_ASSIGN(auto received, buffer->ToLiteral().Await());
+  EXPECT_EQ(received->shape(), ShapeUtil::MakeShape(F32, {3}));
+  EXPECT_THAT(received->data<float>(), ElementsAre(0, 1, 2));
+}
+
+TEST(PjRtCpuClientTest, BufferFromHostLiteralDynamicShapeMixedDims) {
+  TF_ASSERT_OK_AND_ASSIGN(auto client, GetPjRtCpuClient(CpuClientOptions()));
+  Literal literal(ShapeUtil::MakeShape(F32, {2, 3}, {false, true}));
+  absl::Span<float> data = literal.data<float>();
+  std::iota(data.begin(), data.end(), 0.0f);
+  literal.SetDynamicSize(1, 2);
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto buffer,
+      client->BufferFromHostLiteral(literal, client->memory_spaces()[0]));
+  TF_ASSERT_OK_AND_ASSIGN(auto received, buffer->ToLiteral().Await());
+  EXPECT_EQ(received->shape().dimensions(1), 2);
+  EXPECT_THAT(received->data<float>(), ElementsAre(0, 1, 3, 4));
 }
 
 TEST(PjRtCpuClientTest, ToLiteralWithLayout) {
@@ -1309,10 +1535,9 @@ TEST(PjRtCpuClientTest, CopyRawToHost) {
             absl::string_view(raw_data_result, raw_data_size));
 }
 
-TEST(PjRtCpuClientTest, GetExternalDmaInfoIsUnimplemented) {
+TEST(PjRtCpuClientTest, AcquireExternalDmaAccessIsUnimplemented) {
   // The CPU backend does not expose its memory as a dma-buf, so the default
-  // PjRtRawBuffer hook (reached through the C function table) must report
-  // Unimplemented.
+  // PjRtRawBuffer implementation must report Unimplemented.
   TF_ASSERT_OK_AND_ASSIGN(auto client, GetPjRtCpuClient(CpuClientOptions()));
   Literal literal = LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4});
   TF_ASSERT_OK_AND_ASSIGN(
@@ -1321,8 +1546,9 @@ TEST(PjRtCpuClientTest, GetExternalDmaInfoIsUnimplemented) {
   TF_ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef raw_buffer,
                           PjRtRawBuffer::CreateRawAliasOfBuffer(buffer.get()));
 
-  EXPECT_THAT(raw_buffer->GetExternalDmaInfo(),
-              StatusIs(absl::StatusCode::kUnimplemented));
+  auto access = raw_buffer->AcquireExternalDmaAccess();
+  ASSERT_TRUE(access.IsError());
+  EXPECT_THAT(access.GetError(), StatusIs(absl::StatusCode::kUnimplemented));
 }
 
 TEST(PjRtCpuClientTest, SubByteLiteralToBufferRoundtrip) {
@@ -2323,16 +2549,8 @@ TEST(PjRtCpuClientTest, CustomIntraOpThreadPoolInClientOptions) {
   static constexpr char kProgram[] = R"hlo(
 HloModule ParallelElementwise
 ENTRY main {
-  p0 = f32[65536] parameter(0)
-  m1 = f32[65536] multiply(p0, p0)
-  m2 = f32[65536] multiply(m1, p0)
-  m3 = f32[65536] multiply(m2, p0)
-  m4 = f32[65536] multiply(m3, p0)
-  m5 = f32[65536] multiply(m4, p0)
-  m6 = f32[65536] multiply(m5, p0)
-  m7 = f32[65536] multiply(m6, p0)
-  m8 = f32[65536] multiply(m7, p0)
-  ROOT m9 = f32[65536] add(m8, p0)
+  p0 = f32[524288] parameter(0)
+  ROOT out = f32[524288] add(p0, p0)
 }
 )hlo";
 
@@ -2345,8 +2563,9 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
                        GetXlaPjrtCpuClient(options));
 
-  auto* raw_client = absl::down_cast<PjRtCpuRawClient*>(
-      absl::down_cast<CommonPjRtClient*>(client.get())->raw_client());
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtCpuRawClient>();
   EXPECT_EQ(raw_client->eigen_intraop_device(), &custom_device);
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
@@ -2355,8 +2574,8 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
                        client->CompileAndLoad(xla_computation, {}));
 
-  Shape shape = ShapeUtil::MakeShape(F32, {65536});
-  std::vector<float> input_data(65536, 1.0f);
+  Shape shape = ShapeUtil::MakeShape(F32, {524288});
+  std::vector<float> input_data(524288, 1.0f);
   ASSERT_OK_AND_ASSIGN(
       PjRtMemorySpace * memory_space,
       client->addressable_devices()[0]->default_memory_space());
@@ -2382,16 +2601,8 @@ TEST(PjRtCpuClientTest, CustomIntraOpThreadPoolInExecuteContext) {
   static constexpr char kProgram[] = R"hlo(
 HloModule ParallelElementwise
 ENTRY main {
-  p0 = f32[65536] parameter(0)
-  m1 = f32[65536] multiply(p0, p0)
-  m2 = f32[65536] multiply(m1, p0)
-  m3 = f32[65536] multiply(m2, p0)
-  m4 = f32[65536] multiply(m3, p0)
-  m5 = f32[65536] multiply(m4, p0)
-  m6 = f32[65536] multiply(m5, p0)
-  m7 = f32[65536] multiply(m6, p0)
-  m8 = f32[65536] multiply(m7, p0)
-  ROOT m9 = f32[65536] add(m8, p0)
+  p0 = f32[524288] parameter(0)
+  ROOT out = f32[524288] add(p0, p0)
 }
 )hlo";
 
@@ -2413,8 +2624,8 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
                        client->CompileAndLoad(xla_computation, {}));
 
-  Shape shape = ShapeUtil::MakeShape(F32, {65536});
-  std::vector<float> input_data(65536, 1.0f);
+  Shape shape = ShapeUtil::MakeShape(F32, {524288});
+  std::vector<float> input_data(524288, 1.0f);
   ASSERT_OK_AND_ASSIGN(
       PjRtMemorySpace * memory_space,
       client->addressable_devices()[0]->default_memory_space());
@@ -2473,6 +2684,281 @@ ENTRY main {
   EXPECT_EQ(override_pool.schedule_count(), override_count_before);
   EXPECT_EQ(client_pool.schedule_count(), client_count_before);
   EXPECT_FLOAT_EQ(single_literal->Get<float>({0}), 2.0f);
+}
+
+TEST(PjRtCpuClientTest, ZeroParameterExecutableHasNonEmptyFingerprint) {
+  static constexpr char kProgram[] = R"hlo(
+HloModule ZeroParameterIota
+ENTRY main {
+  ROOT out = s32[8] iota(), iota_dimension=0
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnUnverifiedModule(kProgram, {}));
+  XlaComputation xla_computation(hlo_module->ToProto());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                       client->CompileAndLoad(xla_computation, {}));
+
+  ASSERT_OK_AND_ASSIGN(std::string fingerprint,
+                       executable->FingerprintExecutable());
+  EXPECT_THAT(fingerprint, Not(IsEmpty()));
+
+  ASSERT_OK_AND_ASSIGN(std::string serialized,
+                       executable->SerializeExecutable());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> deserialized,
+      client->LoadSerializedExecutable(serialized, /*options=*/std::nullopt,
+                                       LoadOptions()));
+  EXPECT_THAT(deserialized->FingerprintExecutable(), IsOkAndHolds(fingerprint));
+}
+
+TEST(PjRtCpuClientTest,
+     ExecutableFingerprintIsMetadataIndependentAcrossSerialization) {
+  // `dot` stays in `ENTRY main` (`stack_frame_id=1`) while `add` and `multiply`
+  // (`stack_frame_id=2`) are fused into a callee subcomputation that serializes
+  // before `ENTRY main`, causing `HloModule::CanonicalizeStackFrameIds` to
+  // renumber stack frame IDs upon deserialization.
+  static constexpr char kProgram[] = R"hlo(
+HloModule StackFrameSerialization
+
+FileNames
+1 "test.py"
+
+FunctionNames
+1 "matmul"
+2 "scale"
+
+FileLocations
+1 {file_name_id=1 function_name_id=1 line=10 end_line=10 column=1 end_column=10}
+2 {file_name_id=1 function_name_id=2 line=20 end_line=20 column=1 end_column=10}
+
+StackFrames
+1 {file_location_id=1 parent_frame_id=1}
+2 {file_location_id=2 parent_frame_id=1}
+
+ENTRY main {
+  p0 = f32[4,4] parameter(0)
+  p1 = f32[4,4] parameter(1)
+  dot = f32[4,4] dot(p0, p0), lhs_contracting_dims={1}, rhs_contracting_dims={0}, metadata={op_name="matmul" stack_frame_id=1}
+  sum = f32[4,4] add(p1, p1), metadata={op_name="scale" stack_frame_id=2}
+  scaled = f32[4,4] multiply(sum, p1), metadata={op_name="scale" stack_frame_id=2}
+  ROOT out = (f32[4,4], f32[4,4]) tuple(dot, scaled)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnUnverifiedModule(kProgram, {}));
+  XlaComputation xla_computation(hlo_module->ToProto());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                       client->CompileAndLoad(xla_computation, {}));
+  ASSERT_OK_AND_ASSIGN(std::string compiled_fingerprint,
+                       executable->FingerprintExecutable());
+  EXPECT_THAT(compiled_fingerprint, Not(IsEmpty()));
+
+  ASSERT_OK_AND_ASSIGN(std::string serialized,
+                       executable->SerializeExecutable());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> deserialized,
+      client->LoadSerializedExecutable(serialized, /*options=*/std::nullopt,
+                                       LoadOptions()));
+  EXPECT_THAT(deserialized->FingerprintExecutable(),
+              IsOkAndHolds(compiled_fingerprint));
+}
+
+TEST(CpuClientTest, SubnormalsPreservedWhenFtzDisabled) {
+  static constexpr char kProgram[] = R"(
+HloModule SubnormalTest
+ENTRY main {
+  p = f32[4] parameter(0)
+  half = f32[] constant(0.5)
+  half_bcast = f32[4] broadcast(half), dimensions={}
+  ROOT mul = f32[4] multiply(p, half_bcast)
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetPjRtCpuClient({}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnUnverifiedModule(kProgram));
+  XlaComputation xla_computation(hlo_module->ToProto());
+
+  // Input normal/subnormal values: 1e-44f * 0.5f = 5e-45f (subnormal).
+  std::vector<float> input_data = {1e-44f, -1e-44f, 2.0f, 1e-38f};
+  Shape shape = ShapeUtil::MakeShape(F32, {4});
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * memory_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> input_buffer,
+      client->BufferFromHostBuffer(
+          input_data.data(), shape.element_type(), shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall, nullptr,
+          memory_space, /*device_layout=*/nullptr));
+
+  // With xla_cpu_ftz=true (default), subnormals are flushed to zero.
+  {
+    CompileOptions compile_options;
+    compile_options.executable_build_options.mutable_debug_options()
+        ->set_xla_cpu_ftz(true);
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PjRtLoadedExecutable> executable,
+        client->CompileAndLoad(xla_computation, compile_options));
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> result,
+        executable->Execute({{input_buffer.get()}}, {}));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> literal,
+                         result[0][0]->ToLiteral().Await());
+    EXPECT_EQ(literal->Get<float>({0}), 0.0f);
+    EXPECT_EQ(literal->Get<float>({1}), 0.0f);
+    EXPECT_FLOAT_EQ(literal->Get<float>({2}), 1.0f);
+  }
+
+  // With xla_cpu_ftz=false, subnormals are preserved.
+  {
+    CompileOptions compile_options;
+    compile_options.executable_build_options.mutable_debug_options()
+        ->set_xla_cpu_ftz(false);
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PjRtLoadedExecutable> executable,
+        client->CompileAndLoad(xla_computation, compile_options));
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> result,
+        executable->Execute({{input_buffer.get()}}, {}));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> literal,
+                         result[0][0]->ToLiteral().Await());
+    EXPECT_EQ(literal->Get<float>({0}), 1e-44f * 0.5f);
+    EXPECT_EQ(literal->Get<float>({1}), -1e-44f * 0.5f);
+    EXPECT_FLOAT_EQ(literal->Get<float>({2}), 1.0f);
+    EXPECT_EQ(literal->Get<float>({3}), 1e-38f * 0.5f);
+  }
+
+  // Single-threaded Eigen::ThreadPoolDevice with a null pool should work
+  // without crashing and still preserve subnormals when xla_cpu_ftz=false.
+  {
+    Eigen::ThreadPoolDevice null_pool_device(/*pool=*/nullptr, /*num_cores=*/1);
+    CpuClientOptions null_pool_options;
+    null_pool_options.intra_op_device = &null_pool_device;
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> single_client,
+                         GetPjRtCpuClient(std::move(null_pool_options)));
+    PjRtDevice* single_device = single_client->addressable_devices()[0];
+    ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * single_memory_space,
+                         single_device->default_memory_space());
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PjRtBuffer> single_input,
+        single_client->BufferFromHostBuffer(
+            input_data.data(), shape.element_type(), shape.dimensions(),
+            /*byte_strides=*/std::nullopt,
+            PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall, nullptr,
+            single_memory_space, /*device_layout=*/nullptr));
+    CompileOptions compile_options;
+    compile_options.executable_build_options.mutable_debug_options()
+        ->set_xla_cpu_ftz(false);
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PjRtLoadedExecutable> executable,
+        single_client->CompileAndLoad(xla_computation, compile_options));
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> result,
+        executable->Execute({{single_input.get()}}, {}));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> literal,
+                         result[0][0]->ToLiteral().Await());
+    EXPECT_EQ(literal->Get<float>({0}), 1e-44f * 0.5f);
+    EXPECT_EQ(literal->Get<float>({1}), -1e-44f * 0.5f);
+    EXPECT_FLOAT_EQ(literal->Get<float>({2}), 1.0f);
+    EXPECT_EQ(literal->Get<float>({3}), 1e-38f * 0.5f);
+  }
+
+  // Verify that a computation partitioned across multiple intra-op worker
+  // threads preserves subnormals on every worker thread.
+  {
+    static constexpr int64_t kDim = 256;
+    static constexpr char kParallelProgram[] = R"(
+HloModule SubnormalParallelTest
+ENTRY main {
+  lhs = f32[256,256] parameter(0)
+  rhs = f32[256,256] parameter(1)
+  ROOT dot = f32[256,256] dot(lhs, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+})";
+    tsl::thread::ThreadPool pool(tsl::Env::Default(), "test_intra_op", 4);
+    Eigen::ThreadPoolDevice intra_op_device(pool.AsEigenThreadPool(),
+                                            pool.NumThreads());
+    CpuClientOptions parallel_options;
+    parallel_options.intra_op_device = &intra_op_device;
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> parallel_client,
+                         GetPjRtCpuClient(std::move(parallel_options)));
+    PjRtDevice* parallel_device = parallel_client->addressable_devices()[0];
+    ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * parallel_memory_space,
+                         parallel_device->default_memory_space());
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> large_hlo,
+                         ParseAndReturnUnverifiedModule(kParallelProgram, {}));
+    XlaComputation large_comp(large_hlo->ToProto());
+    CompileOptions compile_options;
+    compile_options.executable_build_options.mutable_debug_options()
+        ->set_xla_cpu_ftz(false);
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PjRtLoadedExecutable> executable,
+        parallel_client->CompileAndLoad(large_comp, compile_options));
+    Shape mat_shape = ShapeUtil::MakeShape(F32, {kDim, kDim});
+    const float subnormal = 1e-44f;
+    std::vector<float> lhs_in(kDim * kDim, subnormal);
+    std::vector<float> rhs_in(kDim * kDim, 0.0f);
+    for (int64_t i = 0; i < kDim; ++i) {
+      rhs_in[i * kDim + i] = 0.5f;
+    }
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PjRtBuffer> lhs_buf,
+        parallel_client->BufferFromHostBuffer(
+            lhs_in.data(), mat_shape.element_type(), mat_shape.dimensions(),
+            /*byte_strides=*/std::nullopt,
+            PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall, nullptr,
+            parallel_memory_space, /*device_layout=*/nullptr));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PjRtBuffer> rhs_buf,
+        parallel_client->BufferFromHostBuffer(
+            rhs_in.data(), mat_shape.element_type(), mat_shape.dimensions(),
+            /*byte_strides=*/std::nullopt,
+            PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall, nullptr,
+            parallel_memory_space, /*device_layout=*/nullptr));
+
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> result,
+        executable->Execute({{lhs_buf.get(), rhs_buf.get()}}, {}));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> literal,
+                         result[0][0]->ToLiteral().Await());
+    absl::Span<const float> out = literal->data<float>();
+    ASSERT_EQ(out.size(), kDim * kDim);
+    const float expected = subnormal * 0.5f;
+    for (int64_t i = 0; i < kDim * kDim; ++i) {
+      ASSERT_EQ(out[i], expected) << "Flushed at index " << i;
+    }
+
+    // Also verify a per-execution CpuExecuteContext intra-op thread pool
+    // override wraps worker tasks so subnormals are preserved.
+    tsl::thread::ThreadPool override_pool(tsl::Env::Default(),
+                                          "test_override_intra_op", 4);
+    Eigen::ThreadPoolDevice override_device(override_pool.AsEigenThreadPool(),
+                                            override_pool.NumThreads());
+    CpuExecuteContext override_context;
+    override_context.set_intra_op_thread_pool(&override_device);
+    ExecuteOptions execute_options;
+    execute_options.context = &override_context;
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> override_result,
+        executable->Execute({{lhs_buf.get(), rhs_buf.get()}}, execute_options));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> override_literal,
+                         override_result[0][0]->ToLiteral().Await());
+    absl::Span<const float> override_out = override_literal->data<float>();
+    ASSERT_EQ(override_out.size(), kDim * kDim);
+    for (int64_t i = 0; i < kDim * kDim; ++i) {
+      ASSERT_EQ(override_out[i], expected)
+          << "Flushed at index " << i << " with CpuExecuteContext override";
+    }
+  }
 }
 
 }  // namespace

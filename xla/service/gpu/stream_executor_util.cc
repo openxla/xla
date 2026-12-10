@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/service/gpu/stream_executor_util.h"
 
 #include <algorithm>
+#include <concepts>
 #include <cstdint>
 #include <iterator>
 #include <limits>
@@ -46,13 +47,13 @@ limitations under the License.
 #include "tsl/profiler/lib/traceme.h"
 #include "tsl/profiler/lib/traceme_encode.h"
 #include "xla/autotuning.pb.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/per_device_state.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/data_type.h"
@@ -395,10 +396,10 @@ absl::StatusOr<std::unique_ptr<se::Kernel>> CreateKernel(
   return kernel;
 }
 
-absl::Status ExecuteKernelOnStream(
-    se::Kernel& kernel, absl::Span<const se::KernelArg> args,
-    const LaunchDimensions& dims,
-    const std::optional<se::ClusterDim>& cluster_dim, se::Stream* stream) {
+absl::Status ExecuteKernelOnStream(se::Kernel& kernel,
+                                   absl::Span<const se::KernelArg> args,
+                                   const LaunchDimensions& dims,
+                                   se::Stream* stream) {
   TraceMe trace([] { return TraceMeEncode("ExecuteKernelOnStream", {}); },
                 /*level=*/TraceMeLevel::kVerbose);
 
@@ -414,20 +415,17 @@ absl::Status ExecuteKernelOnStream(
   }
 
   return kernel.Launch(dims.thread_counts_per_block(), dims.block_counts(),
-                       cluster_dim, stream, *kernel_args);
+                       dims.cluster_dims(), stream, *kernel_args);
 }
 
 // Unimplemented for integers yet.
 template <typename T, typename Generator>
-typename std::enable_if<std::is_integral<T>::value,
-                        T>::type static UniformDistribution(T lhs, T rhs,
-                                                            Generator* gen) =
-    delete;
+  requires std::integral<T>
+static T UniformDistribution(T lhs, T rhs, Generator* gen) = delete;
 
 template <typename T, typename Generator>
-typename std::enable_if<std::is_floating_point<T>::value,
-                        T>::type static UniformDistribution(T lhs, T rhs,
-                                                            Generator* gen) {
+  requires std::floating_point<T>
+static T UniformDistribution(T lhs, T rhs, Generator* gen) {
   return std::uniform_real_distribution<T>(lhs, rhs)(*gen);
 }
 
@@ -578,20 +576,6 @@ absl::StatusOr<CudnnConvKind> CudnnConvKindFromProto(
       break;
   }
   return Internal("Unexpected convolution kind");
-}
-
-absl::StatusOr<se::dnn::NormKind> GetDNNNormKindFromCudnnNormKind(
-    CudnnNormKind kind) {
-  switch (kind) {
-    case CudnnNormKind::kLayerForwardInfer:
-      return se::dnn::LAYER_FWD_INFER;
-    case CudnnNormKind::kLayerForwardTrain:
-      return se::dnn::LAYER_FWD_TRAIN;
-    case CudnnNormKind::kLayerBackward:
-      return se::dnn::LAYER_BWD;
-    default:
-      return Internal("Unexpected norm kind");
-  }
 }
 
 absl::StatusOr<se::dnn::FMHAMaskKind> GetDNNFmhaMaskKindFromCudnnFmhaMaskKind(

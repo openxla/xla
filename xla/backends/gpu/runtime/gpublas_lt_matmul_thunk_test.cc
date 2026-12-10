@@ -41,26 +41,28 @@ limitations under the License.
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "google/protobuf/text_format.h"
+#include "google/protobuf/unknown_field_set.h"
+#include "xla/backends/gpu/hlo/transforms/gemm_rewriter.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_state.h"
+#include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/backends/gpu/runtime/thunk_id.h"
-#include "xla/backends/gpu/transforms/gemm_rewriter.h"
+#include "xla/backends/gpu/runtime/thunk_test_utils.h"
 #include "xla/error_spec.h"
 #include "xla/executable_run_options.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/compiler.h"
 #include "xla/service/executable.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/buffer_allocations.h"
 #include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/gpu_executable.h"
 #include "xla/service/gpu/matmul_utils.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/platform_util.h"
@@ -236,14 +238,14 @@ void GpuBlasLtMatmulThunkTest::CreateExecuteThunksFromHLO(
   ServiceExecutableRunOptions run_options;
 
   auto thread_func = [&](se::Stream* stream) -> absl::Status {
-    auto thunk_params = Thunk::ExecuteParams::Create(
-        run_options, *allocs, stream, stream, nullptr, nullptr, nullptr);
-
-    Thunk::ExecutableSource source = {/*text=*/"", /*binary=*/{}};
+    TestThunkParams thunk_params(executor, allocs.get(), stream);
+    thunk_params.WithRunOptions(&run_options)
+        .WithCommandBufferTraceStream(stream);
+    Thunk::ExecuteParams execute_params = thunk_params.ExecuteParams();
+    Thunk::InitializeParams init_params = thunk_params.InitializeParams();
     for (auto& thunk : gemm_thunks) {
-      ABSL_RETURN_IF_ERROR(
-          thunk->Initialize({executor, source, allocs.get(), stream, stream}));
-      ABSL_RETURN_IF_ERROR(thunk->ExecuteOnStream(thunk_params));
+      ABSL_RETURN_IF_ERROR(thunk->Initialize(init_params));
+      ABSL_RETURN_IF_ERROR(thunk->ExecuteOnStream(execute_params));
     }
     ABSL_RETURN_IF_ERROR(stream->BlockHostUntilDone());
     return absl::OkStatus();
@@ -972,13 +974,15 @@ class CublasLtMatmulThunkCmdBufTest : public ::testing::Test {
         {a_buf_, b_buf_, c_buf_, d_buf_, workspace_buf_}, 0, allocator_.get()));
 
     Thunk::ExecutableSource source = {/*text=*/"", /*binary=*/{}};
-    ASSERT_OK(thunk_->Initialize(
-        {executor_, source, allocations_.get(), stream_.get()}));
+    thunk_params_.WithExecutor(executor_)
+        .WithBufferAllocations(allocations_.get())
+        .WithStream(stream_.get())
+        .WithRunOptions(&run_options_)
+        .WithExecutableSource(source)
+        .WithCommandBufferTraceStream(trace_stream_.get());
+    ASSERT_OK(thunk_->Initialize(thunk_params_.InitializeParams()));
 
-    params_.emplace(Thunk::ExecuteParams::Create(
-        run_options_, *allocations_, stream_.get(), trace_stream_.get(),
-        /*collective_params=*/nullptr, /*collective_cliques=*/nullptr,
-        /*collective_memory=*/nullptr));
+    params_.emplace(thunk_params_.ExecuteParams());
   }
 
   se::StreamExecutor* executor_ = nullptr;
@@ -1000,8 +1004,9 @@ class CublasLtMatmulThunkCmdBufTest : public ::testing::Test {
   std::unique_ptr<se::StreamExecutorAddressAllocator> allocator_;
   std::unique_ptr<BufferAllocations> allocations_;
   ServiceExecutableRunOptions run_options_;
-  // params_ must be declared last: it holds references to allocations_,
-  // stream_, and trace_stream_, all of which must outlive it.
+  TestThunkParams thunk_params_;
+  // params_ must be declared last: it holds references to thunk_params_,
+  // allocations_, stream_, and trace_stream_, all of which must outlive it.
   std::optional<Thunk::ExecuteParams> params_;
 };
 
@@ -1089,6 +1094,38 @@ TEST_F(CublasLtMatmulThunkCmdBufTest, BufferUses) {
                 ShapeUtil::MakeShape(U8, {1024, 1024})));
 }
 
+// Command buffers decide whether a recorded command is stale based on the
+// allocations reported by buffer_uses(), so it must list every buffer that
+// ExecuteOnStream reads, including the group sizes of a grouped matmul.
+TEST(CublasLtGroupedMatmulThunkTest, BufferUsesIncludeGroupSizes) {
+  BufferAllocation alloc_a(/*index=*/0, /*size=*/32, /*color=*/0);
+  BufferAllocation alloc_b(/*index=*/1, /*size=*/48, /*color=*/0);
+  BufferAllocation alloc_d(/*index=*/2, /*size=*/48, /*color=*/0);
+  BufferAllocation alloc_group_sizes(/*index=*/3, /*size=*/8, /*color=*/0);
+
+  ShapedSlice a{BufferAllocation::Slice(&alloc_a, 0, 32),
+                ShapeUtil::MakeShape(F32, {4, 2})};
+  ShapedSlice b{BufferAllocation::Slice(&alloc_b, 0, 48),
+                ShapeUtil::MakeShape(F32, {2, 2, 3})};
+  ShapedSlice d{BufferAllocation::Slice(&alloc_d, 0, 48),
+                ShapeUtil::MakeShape(F32, {4, 3})};
+  ShapedSlice group_sizes{BufferAllocation::Slice(&alloc_group_sizes, 0, 8),
+                          ShapeUtil::MakeShape(S32, {2})};
+
+  CublasLtMatmulThunk thunk(
+      Thunk::ThunkInfo(), /*canonical_hlo=*/"", se::gpu::GroupedGemmConfig{},
+      se::gpu::BlasLt::Epilogue::kDefault, /*algorithm_idx=*/0,
+      /*autotune_workspace_size=*/0, a, b, /*c=*/d, d, group_sizes,
+      /*bias=*/std::nullopt, /*aux=*/std::nullopt, /*a_scale=*/std::nullopt,
+      /*b_scale=*/std::nullopt, /*c_scale=*/std::nullopt,
+      /*d_scale=*/std::nullopt, /*d_amax=*/std::nullopt,
+      /*workspace=*/std::nullopt);
+
+  ASSERT_TRUE(thunk.is_grouped());
+  EXPECT_THAT(thunk.buffer_uses(), ::testing::Contains(BufferUse::Read(
+                                       group_sizes.slice, group_sizes.shape)));
+}
+
 TEST_F(CublasLtMatmulThunkCmdBufTest,
        ExecuteOnStreamRequireExactAlgorithmAndFallback) {
   ASSERT_OK_AND_ASSIGN(ThunkProto thunk_proto, thunk_->ToProto());
@@ -1129,6 +1166,43 @@ TEST_F(CublasLtMatmulThunkCmdBufTest,
       CublasLtMatmulThunk::FromProto(Thunk::ThunkInfo(), invalid_proto,
                                      allocations, fallback_options));
   EXPECT_OK(fallback_thunk->ExecuteOnStream(*params_));
+}
+
+// An algorithm_proto whose algorithm kind this build does not know (added by a
+// newer XLA, so it parses as an unknown field) loads like a missing one: the
+// heuristic algorithm index runs, or require-exact reports it.
+TEST_F(CublasLtMatmulThunkCmdBufTest, UnknownAlgorithmProtoKindFallsBack) {
+  ASSERT_OK_AND_ASSIGN(ThunkProto thunk_proto, thunk_->ToProto());
+  std::vector<BufferAllocation> allocations = {alloc_a_, alloc_b_, alloc_c_,
+                                               alloc_d_, alloc_workspace_};
+  CublasLtMatmulThunkProto proto = thunk_proto.cublas_lt_matmul_thunk();
+  se::gpu::BlasLtMatmulAlgorithmProto* algorithm_proto =
+      proto.mutable_algorithm_proto();
+  algorithm_proto->set_library_version(1);
+  algorithm_proto->GetReflection()
+      ->MutableUnknownFields(algorithm_proto)
+      ->AddLengthDelimited(/*number=*/15, /*value=*/"\x08\x05");
+
+  DebugOptions exact_options;
+  exact_options.set_xla_gpu_require_exact_blas_lt_algorithm(true);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Thunk> exact_thunk,
+      CublasLtMatmulThunk::FromProto(Thunk::ThunkInfo(), proto, allocations,
+                                     exact_options));
+  EXPECT_THAT(exact_thunk->ExecuteOnStream(*params_),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  DebugOptions fallback_options;
+  fallback_options.set_xla_gpu_require_exact_blas_lt_algorithm(false);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Thunk> fallback_thunk,
+      CublasLtMatmulThunk::FromProto(Thunk::ThunkInfo(), proto, allocations,
+                                     fallback_options));
+  ASSERT_OK(fallback_thunk->ExecuteOnStream(*params_));
+  ASSERT_OK(stream_->BlockHostUntilDone());
+  std::vector<float> dst(6, 0);
+  ASSERT_OK(stream_->Memcpy(dst.data(), d_buf_, kDLength));
+  EXPECT_EQ(dst, std::vector<float>({11, 11, 11, 27, 27, 27}));
 }
 
 }  // namespace

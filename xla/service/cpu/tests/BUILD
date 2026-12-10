@@ -77,32 +77,40 @@ xla_test(
     srcs = ["cpu_fusion_test.cc"],
     backends = ["cpu"],
     deps = [
+        "//xla:debug_options_flags",
         "//xla:error_spec",
         "//xla:literal",
         "//xla:literal_util",
         "//xla:shape_util",
+        "//xla:types",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
+        "//xla/backends/cpu:target_machine_options",
+        "//xla/backends/cpu/codegen:ir_compiler",
+        "//xla/backends/cpu/codegen:target_machine_features",
+        "//xla/backends/cpu/runtime:kernel_thunk",
+        "//xla/backends/cpu/runtime:thunk",
+        "//xla/backends/cpu/transforms:cpu_instruction_fusion",
+        "//xla/codegen:device_spec",
         "//xla/hlo/analysis:alias_info",
         "//xla/hlo/ir:hlo",
-        "//xla/service/cpu:cpu_instruction_fusion",
+        "//xla/service:executable",
+        "//xla/service/cpu:cpu_compiler_pure",
+        "//xla/service/cpu:cpu_executable",
         "//xla/tests:hlo_pjrt_test_base",
         "//xla/tests:literal_test_util",
         "//xla/tsl/platform:test",
         "//xla/tsl/platform:test_main",
-    ],
-)
-
-xla_cc_test(
-    name = "cpu_bytesizeof_test",
-    srcs = ["cpu_bytesizeof_test.cc"],
-    deps = [
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/service/llvm_ir:llvm_util",
-        "//xla/tsl/platform:test",
-        "//xla/tsl/platform:test_main",
-        "@llvm-project//llvm:ir_headers",
+        "@com_google_absl//absl/base",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:Target",
     ],
 )
 
@@ -111,10 +119,12 @@ xla_test(
     srcs = ["cpu_noalias_test.cc"],
     backends = ["cpu"],
     deps = [
-        "//xla:literal",
-        "//xla:literal_util",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
+        "//xla/backends/cpu:alignment",
+        "//xla/backends/cpu/codegen:fusion_compiler",
+        "//xla/backends/cpu/codegen:fusion_emitter",
+        "//xla/codegen:device_spec",
+        "//xla/codegen:kernel_definition",
+        "//xla/codegen:mlir_kernel_source",
         "//xla/hlo/analysis:alias_info",
         "//xla/hlo/analysis:hlo_ordering",
         "//xla/hlo/ir:hlo",
@@ -125,17 +135,19 @@ xla_test(
         "//xla/service:logical_buffer",
         "//xla/service:platform_util",
         "//xla/service/cpu:cpu_compiler",
-        "//xla/service/llvm_ir:alias_analysis",
-        "//xla/service/llvm_ir:ir_array",
         "//xla/service/llvm_ir:llvm_util",
         "//xla/stream_executor:platform",
         "//xla/tests:xla_internal_test_main",
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@llvm-project//llvm:Analysis",
         "@llvm-project//llvm:Core",
+        "@llvm-project//llvm:Linker",
+        "@llvm-project//llvm:Passes",
         "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
     ],
 )
 
@@ -227,32 +239,27 @@ xla_test(
     ],
 )
 
-xla_cc_test(
-    name = "cpu_literal_caching_test",
-    srcs = ["cpu_literal_caching_test.cc"],
-    deps = [
-        ":cpu_pjrt_codegen_test",
-        "//xla/hlo/ir:hlo",
-        "//xla/service/cpu:cpu_compiler",
-        "//xla/service/cpu:test_header_helper",
-        "//xla/tests:xla_internal_test_main",
-        "@com_google_googletest//:gtest",
-    ],
-)
-
 xla_test(
     name = "cpu_spmd_compile_test",
     srcs = ["cpu_spmd_compile_test.cc"],
     backends = ["cpu"],
     deps = [
+        "//xla:array3d",
         "//xla:debug_options_flags",
+        "//xla:error_spec",
+        "//xla:literal",
+        "//xla:literal_util",
+        "//xla/hlo/ir:hlo",
         "//xla/service:hlo_module_config",
+        "//xla/service:hlo_runner_interface",
         "//xla/service/cpu:cpu_compiler",
         "//xla/service/cpu:test_header_helper",
         "//xla/tests:hlo_pjrt_test_base",
+        "//xla/tests:literal_test_util",
         "//xla/tests:xla_internal_test_main",
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
     ],
 )
 
@@ -298,19 +305,47 @@ xla_test(
     srcs = ["cpu_while_test.cc"],
     backends = ["cpu"],
     deps = [
+        "//xla:error_spec",
         "//xla:literal",
         "//xla:literal_util",
+        "//xla/backends/cpu/runtime:thunk",
+        "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/service:compiler",
+        "//xla/service:executable",
+        "//xla/service:hlo_module_config",
         "//xla/service/cpu:cpu_compiler",
-        "//xla/tests:hlo_pjrt_test_base",
+        "//xla/service/cpu:cpu_executable",
+        "//xla/tests:hlo_interpreter_reference_mixin",
+        "//xla/tests:hlo_test_base",
         "//xla/tests:literal_test_util",
         "//xla/tests:xla_internal_test_main",
         "//xla/tsl/platform:test",
+        "@com_google_absl//absl/base",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",
         "@llvm-project//llvm:ARMCodeGen",  # fixdeps: keep
         "@llvm-project//llvm:X86CodeGen",  # fixdeps: keep
+    ],
+)
+
+xla_test(
+    name = "cpu_dyn_shape_test",
+    srcs = ["cpu_dyn_shape_test.cc"],
+    backends = ["cpu"],
+    deps = [
+        ":cpu_pjrt_codegen_test",
+        "//xla:literal",
+        "//xla:literal_util",
+        "//xla:shape_util",
+        "//xla:types",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/tests:xla_internal_test_main",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest",
     ],
 )
 
@@ -376,28 +411,6 @@ onednn_cc_test(
 )
 
 onednn_cc_test(
-    name = "onednn_memory_util_test",
-    srcs = ["onednn_memory_util_test.cc"],
-    copts = tsl_copts(),
-    deps = [
-        "//xla:shape_util",
-        "//xla/hlo/testlib:filecheck",
-        "//xla/service:cpu_plugin",
-        "//xla/service/cpu:onednn_memory_util",
-        "//xla/service/llvm_ir:ir_array",
-        "//xla/service/llvm_ir:llvm_util",
-        "//xla/tests:xla_internal_test_main",
-        "//xla/tsl/lib/core:status_test_util",
-        "//xla/tsl/platform:test",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:ir_headers",
-    ],
-)
-
-onednn_cc_test(
     name = "onednn_verbose_test",
     srcs = ["onednn_verbose_test.cc"],
     copts = tsl_copts(),
@@ -423,6 +436,12 @@ xla_test(
     name = "cpu_copy_test",
     srcs = ["cpu_copy_test.cc"],
     backends = ["cpu"],
+    tags = [
+        # TODO: Re-enable once https://github.com/openxla/xla/issues/52675
+        # (hang during static initialization with the hermetic toolchain) is
+        # fixed.
+        "no_oss",
+    ],
     deps = [
         "//xla:literal",
         "//xla/tests:hlo_test_base",
@@ -535,7 +554,6 @@ onednn_cc_test(
         "//xla/hlo/testlib:test_helpers",
         "//xla/hlo/utils:hlo_matchers",
         "//xla/service:cpu_plugin",
-        "//xla/service/cpu:onednn_contraction_rewriter",
         "//xla/service/cpu:onednn_util",
         "//xla/tests:hlo_interpreter_reference_mixin",
         "//xla/tests:hlo_test_base",
@@ -569,6 +587,7 @@ onednn_cc_test(
     shard_count = if_graph_api(4, 1),
     deps = [
         "//xla:shape_util",
+        "//xla/backends/cpu/transforms:onednn_ops_rewriter",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:pattern_matcher_gmock",
         "//xla/hlo/testlib:test",
@@ -576,7 +595,6 @@ onednn_cc_test(
         "//xla/service:pattern_matcher",
         "//xla/service/cpu:backend_config_proto_cc",
         "//xla/service/cpu:onednn_config_proto_cc",
-        "//xla/service/cpu:onednn_ops_rewriter",
         "//xla/service/cpu:onednn_util",
         "//xla/tests:hlo_interpreter_reference_mixin",
         "//xla/tests:hlo_test_base",
@@ -592,7 +610,10 @@ onednn_graph_cc_test(
     srcs = ["onednn_fusion_test.cc"],
     deps = [
         "//xla:error_spec",
+        "//xla:literal",
+        "//xla:literal_util",
         "//xla:shape_util",
+        "//xla:xla_proto_cc",
         "//xla/backends/cpu:onednn_support",
         "//xla/hlo/ir:hlo",
         "//xla/service:cpu_plugin",

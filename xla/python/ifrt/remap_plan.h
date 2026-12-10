@@ -61,9 +61,7 @@ class RemapPlan {
     int in_array;
     DeviceListRef input_devices;
 
-    bool operator==(const InputDeviceRange& other) const {
-      return in_array == other.in_array && input_devices == other.input_devices;
-    }
+    bool operator==(const InputDeviceRange& other) const = default;
 
     template <typename H>
     friend H AbslHashValue(H h, const InputDeviceRange& input_device_range) {
@@ -109,7 +107,7 @@ class RemapPlan {
   // Constructs `RemapPlan` from `RemapPlanProto`. Devices are looked up
   // using `lookup_device`. Device ids in the proto must be consistent with
   // the devices returned by `lookup_device`.
-  static absl::StatusOr<RemapPlan> FromProto(Client* client,
+  static absl::StatusOr<RemapPlan> FromProto(Client* absl_nonnull client,
                                              const RemapPlanProto& proto);
 
   // Converts this plan to a protobuf.

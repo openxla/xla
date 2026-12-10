@@ -22,6 +22,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/shape.h"
 #include "xla/xla.pb.h"
@@ -93,16 +94,17 @@ inline void SetConstant(HloInstruction* instruction) {
   instruction->set_frontend_attribute("is_constant", "true");
 }
 
+// Propagates `is_constant="true"` onto `fusion` operands that are HLO
+// constants (possibly wrapped in zero-copy bitcasts) or correspond to
+// constant-marked fusion parameters or operands.
+void MarkConstantYnnFusionOperands(HloFusionInstruction* fusion);
+
 // Returns true if the nonconstant elementwise op is supported by YNNPACK.
 bool IsElementwiseOpSupportedByYnn(const HloInstruction* hlo);
 
 // Returns true if the dot operation is supported by YNNPACK. Returns an error
 // if the dot operation shape is invalid.
-// TODO(b/575584834): `allow_non_canonical_lhs` is added to allow emitting
-// non-canonical dot LHS, but not actually fusing it in `LibraryRewriter` yet.
-// Remove this once we fix the regression.
-absl::StatusOr<bool> IsDotSupportedByYnn(const HloInstruction* hlo,
-                                         bool allow_non_canonical_lhs = false);
+absl::StatusOr<bool> IsDotSupportedByYnn(const HloInstruction* hlo);
 
 // Returns true if the reduce or reduce window op is supported by YNNPACK.
 bool IsReduceLikeOpSupportedByYnn(const HloInstruction* hlo);

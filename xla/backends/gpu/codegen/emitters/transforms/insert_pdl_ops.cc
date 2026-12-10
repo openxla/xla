@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -47,7 +48,7 @@ class InsertPDLPass : public impl::InsertPDLPassBase<InsertPDLPass> {
  public:
   void runOnOperation() override {
     mlir::ModuleOp module = getOperation();
-    const bool do_pdl_launch = module->hasAttr(kXlaPdlLaunch);
+    const bool do_pdl_launch = module->hasAttr(frontend::kXlaPdlLaunch);
 
     module.walk([&](mlir::FunctionOpInterface func) {
       if (func.getFunctionBody().empty()) {

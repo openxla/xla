@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -38,15 +39,16 @@ limitations under the License.
 #include "tsl/profiler/lib/traceme.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_memory_cache.h"
 #include "xla/backends/gpu/runtime/collective_memory_requests.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/symmetric_memory.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/rendezvous.h"
+#include "xla/stream_executor/activate_context.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/util/safe_reinterpret_cast.h"
@@ -61,7 +63,29 @@ CollectiveMemory::CollectiveMemory(
     absl::flat_hash_map<Key, PeerMemory> peer_memories)
     : buffers_(buffers),
       sym_memories_(std::move(sym_memories)),
-      peer_memories_(std::move(peer_memories)) {}
+      peer_memories_(std::move(peer_memories)) {
+  symmetric_memory_ids_.reserve(sym_memories_.size());
+  // Iteration order does not matter because `symmetric_memory_ids_` is sorted
+  // by key below.
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (const auto& [key, sym] : sym_memories_) {
+    symmetric_memory_ids_.emplace_back(key, sym->id());
+    // A symmetric window may cover more than its allocation, but must always
+    // contain it, otherwise window offsets would wrap around.
+    se::DeviceAddressBase alloc = buffers_.GetDeviceAddress(key.second);
+    uintptr_t alloc_begin =
+        tsl::safe_reinterpret_cast<uintptr_t>(alloc.opaque());
+    uintptr_t window_begin =
+        tsl::safe_reinterpret_cast<uintptr_t>(sym->addr().opaque());
+    DCHECK(alloc_begin >= window_begin &&
+           alloc_begin + alloc.size() <= window_begin + sym->addr().size())
+        << "Allocation " << key.second << " is outside its symmetric window";
+  }
+  absl::c_sort(symmetric_memory_ids_,
+               [](const SymmetricMemoryId& a, const SymmetricMemoryId& b) {
+                 return a.first < b.first;
+               });
+}
 
 std::pair<SymmetricMemory*, size_t> CollectiveMemory::FindSymmetricMemory(
     const GpuCliqueKey& clique, BufferAllocation::Index allocation) const {
@@ -88,7 +112,14 @@ CollectiveMemory::FindWeakSymmetricMemory(
   if (it == sym_memories_.end()) {
     return std::make_pair(std::weak_ptr<SymmetricMemory>(), 0);
   }
-  return std::make_pair(it->second, 0);
+  // The symmetric window may start before the allocation, e.g. when it covers
+  // a whole collective memory arena.
+  const std::shared_ptr<SymmetricMemory>& sym = it->second;
+  se::DeviceAddressBase alloc_base = buffers_.GetDeviceAddress(allocation);
+  size_t alloc_offset =
+      tsl::safe_reinterpret_cast<uintptr_t>(alloc_base.opaque()) -
+      tsl::safe_reinterpret_cast<uintptr_t>(sym->addr().opaque());
+  return std::make_pair(sym, alloc_offset);
 }
 
 std::pair<std::weak_ptr<SymmetricMemory>, size_t>
@@ -173,9 +204,7 @@ namespace {
 struct RendezvousKey {
   GpuCliqueKey clique_key;
 
-  bool operator==(const RendezvousKey& other) const {
-    return clique_key == other.clique_key;
-  }
+  bool operator==(const RendezvousKey& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const RendezvousKey& key) {
@@ -224,6 +253,13 @@ AcquireSymmetricMemory(
     CollectiveMemoryCache& memory_cache) {
   absl::flat_hash_map<CollectiveMemory::Key, std::shared_ptr<SymmetricMemory>>
       sym_memories;
+  const bool cache_on_communicator = params.cache_nccl_window_in_communicator;
+  // `GetMemoryRange` below needs an active context on CUDA.
+  // TODO(b/576523277): Activate the context in `CudaExecutor::GetMemoryRange`.
+  std::unique_ptr<se::ActivateContext> activation;
+  if (cache_on_communicator && !allocs.empty()) {
+    activation = params.executor->Activate();
+  }
 
   for (const CollectiveMemoryRequests::CollectiveAllocations& r : allocs) {
     std::optional<RankId> rank = r.clique.rank(params.global_device_id);
@@ -250,6 +286,27 @@ AcquireSymmetricMemory(
     for (BufferAllocation::Index i : r.allocations) {
       se::DeviceAddressBase addr = buffers.GetDeviceAddress(i);
       CollectiveMemory::Key mem_key = std::make_pair(r.clique, i);
+      if (cache_on_communicator) {
+        if (addr.is_null() || addr.size() == 0) {
+          continue;
+        }
+        // Register the whole device allocation that contains `addr`, so that
+        // all buffers carved out of it share one window, and cache it on the
+        // communicator. The allocator free visitor releases it.
+        //
+        // This relies on every rank having the buffer at the same offset in a
+        // device allocation of the same size: the offset is applied to peer
+        // windows, and ranks must agree on whether the window is a cache hit,
+        // because registration is collective. Symmetric collective allocators
+        // provide that, but nothing checks it here.
+        // TODO(b/576523277): Verify it across ranks with a clique rendezvous.
+        ABSL_ASSIGN_OR_RETURN(se::DeviceAddressBase base_range,
+                              params.executor->GetMemoryRange(addr));
+        ABSL_ASSIGN_OR_RETURN(sym_memories[mem_key],
+                              comm->AcquireSymmetricMemory(
+                                  base_range, params.nccl_window_symmetric));
+        continue;
+      }
       // Check cache first to avoid redundant collective window registration.
       if (auto cached = memory_cache.FindSymmetricMemory(
               params.executor->device_ordinal(), r.clique, addr)) {

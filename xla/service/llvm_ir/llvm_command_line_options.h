@@ -96,6 +96,15 @@ class ABSL_SCOPED_LOCKABLE LLVMCommandLineOptionsLock {
   // a context after calling this. Should be called while holding the lock.
   static void ApplyLibraryOptions(llvm::LLVMContext& context);
 
+  // Returns the per-context LLVM library options parsed from the active client
+  // options, e.g. for llvm::TargetOptions::MCOptions.LibraryOptions, which LLVM
+  // reads target and CodeGen options from. Should be called while holding the
+  // lock; the returned context is valid until LLVM is reinitialized with
+  // different options.
+  static const llvm::cl::LibraryOptionsContext& GetLibraryOptions() {
+    return *GetActiveLibraryOptions();
+  }
+
  private:
   // Global XLA LLVM options lock.
   static inline absl::Mutex lock_{absl::kConstInit};
@@ -137,12 +146,6 @@ class LLVMCommandLineOptionsReleasableLock {
         lock_(std::in_place_type<LLVMCommandLineOptionsLock>, client_options_) {
   }
 
-  // Create a lock that is already released.
-  static LLVMCommandLineOptionsReleasableLock CreateReleasedLock() {
-    return LLVMCommandLineOptionsReleasableLock(
-        /*client_options=*/{}, ReleaseCount(0));
-  }
-
   // Release the lock, and return a cleanup object that will re-establish
   // the lock when it goes out of scope.
   auto TemporarilyReleaseLock() {
@@ -154,16 +157,8 @@ class LLVMCommandLineOptionsReleasableLock {
     return std::holds_alternative<LLVMCommandLineOptionsLock>(lock_);
   }
 
-  const std::vector<std::string>& GetClientOptions() const {
-    return client_options_;
-  }
-
  private:
   using ReleaseCount = unsigned;
-  explicit LLVMCommandLineOptionsReleasableLock(
-      std::vector<std::string> client_options, ReleaseCount release_count)
-      : client_options_(std::move(client_options)),
-        lock_(std::move(release_count)) {}
 
   ReleaseCount& GetReleaseCount() { return std::get<ReleaseCount>(lock_); }
 

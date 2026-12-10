@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 #include "absl/container/flat_hash_map.h"
@@ -22,17 +23,23 @@ limitations under the License.
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMArithOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMAttrs.h"
+#include "mlir/Dialect/LLVMIR/LLVMConstantOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMIntegerIntrinsicOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMMemoryOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMModuleOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
-#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+#include "mlir/Dialect/LLVMIR/NVVMIndexSRegOps.h"
+#include "mlir/Dialect/LLVMIR/NVVMSyncOps.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
-#include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
+#include "mlir/IR/ValueRange.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Pass/Pass.h"  // IWYU pragma: keep
 #include "mlir/Support/LLVM.h"
@@ -51,14 +58,10 @@ constexpr llvm::StringRef kGlobalSmemName = "global_smem";
 constexpr int64_t kSharedMemoryAlignment = 16;
 constexpr unsigned kSharedMemoryAddrSpace = 3;
 
-void EnsureExternalGlobalSmem(mlir::ModuleOp module, int64_t alignment) {
+void EnsureExternalGlobalSmem(mlir::ModuleOp module) {
   if (auto existing =
           module.lookupSymbol<mlir::LLVM::GlobalOp>(kGlobalSmemName)) {
-    int64_t current_align =
-        existing.getAlignment().value_or(kSharedMemoryAlignment);
-    if (alignment > current_align) {
-      existing.setAlignment(alignment);
-    }
+    existing.setAlignment(kSharedMemoryAlignment);
     return;
   }
   mlir::ImplicitLocOpBuilder b(module.getLoc(), module.getContext());
@@ -67,7 +70,7 @@ void EnsureExternalGlobalSmem(mlir::ModuleOp module, int64_t alignment) {
   mlir::LLVM::GlobalOp::create(b, array_ty, /*isConstant=*/false,
                                mlir::LLVM::Linkage::External,
                                std::string(kGlobalSmemName), mlir::Attribute{},
-                               /*alignment=*/alignment,
+                               /*alignment=*/kSharedMemoryAlignment,
                                /*addrSpace=*/kSharedMemoryAddrSpace);
 }
 
@@ -84,27 +87,20 @@ int64_t PackSubKernelSharedMemory(mlir::ModuleOp sub_module) {
     return 0;
   }
 
+  EnsureExternalGlobalSmem(sub_module);
+
   mlir::DataLayout data_layout(sub_module);
 
   absl::flat_hash_map<std::string, int64_t> global_offsets;
   int64_t total_bytes = 0;
-  int64_t max_alignment = kSharedMemoryAlignment;
   for (mlir::LLVM::GlobalOp global : shmem_globals) {
-    int64_t alignment = std::max<int64_t>(
-        kSharedMemoryAlignment,
-        data_layout.getTypeABIAlignment(global.getGlobalType()));
-    if (auto align_attr = global.getAlignment()) {
-      alignment = std::max<int64_t>(alignment, *align_attr);
-    }
-    max_alignment = std::max(max_alignment, alignment);
-    total_bytes = RoundUpTo<int64_t>(total_bytes, alignment);
+    total_bytes = RoundUpTo<int64_t>(total_bytes, kSharedMemoryAlignment);
     global_offsets[global.getSymName().str()] = total_bytes;
     int64_t size_bytes = static_cast<int64_t>(
         data_layout.getTypeSize(global.getGlobalType()).getFixedValue());
     total_bytes += size_bytes;
   }
-  total_bytes = RoundUpTo<int64_t>(total_bytes, max_alignment);
-  EnsureExternalGlobalSmem(sub_module, max_alignment);
+  total_bytes = RoundUpTo<int64_t>(total_bytes, kSharedMemoryAlignment);
 
   llvm::SmallVector<mlir::LLVM::AddressOfOp> addr_ops;
   sub_module.walk([&](mlir::LLVM::AddressOfOp addr_op) {
@@ -174,6 +170,13 @@ mlir::LogicalResult VirtualizeIds(mlir::LLVM::LLVMFuncOp func,
       return mlir::WalkResult::advance();
     }
     if (op->getParentOfType<mlir::LLVM::LLVMFuncOp>() != func) {
+      // Nested sub-kernels (e.g. phases of a `PhasedBlockClusterFusion`) have
+      // already been virtualized and may contain 1D `nvvm.read.ptx.sreg.tid.x`
+      // reads, which remain valid when the outer sub-kernel is also 1D in
+      // threads.
+      if (mlir::isa<mlir::NVVM::ThreadIdXOp>(op) && dim_y == 1 && dim_z == 1) {
+        return mlir::WalkResult::advance();
+      }
       op->emitError(
           "Hardware ID and dimension ops in non-entry functions are not "
           "supported in horizontal fusion.");
@@ -210,6 +213,16 @@ mlir::LogicalResult VirtualizeIds(mlir::LLVM::LLVMFuncOp func,
   }
 
   mlir::Value zero = CreateI32Const(b, 0);
+  int64_t total_dim = dim_x * dim_y * dim_z;
+  if (total_dim <= std::numeric_limits<int32_t>::max()) {
+    // Clamping is a runtime no-op (the launcher already guards the sub-kernel),
+    // but gives LLVM the tight `[0, total_dim - 1]` range after inlining: for
+    // offset block IDs it bounds `ctaid.x - offset` against unsigned wraparound
+    // in loop address math, and for partial-CTA thread IDs it narrows `tid.x`
+    // below the launcher's wider `!range` metadata.
+    linear_id = mlir::LLVM::UMinOp::create(b, linear_id,
+                                           CreateI32Const(b, total_dim - 1));
+  }
   mlir::Value id_x = linear_id;
   mlir::Value id_y = zero;
   mlir::Value id_z = zero;
@@ -400,7 +413,13 @@ class VirtualizeSubKernelPass
             module->getAttrOfType<mlir::IntegerAttr>("ttg.shared")) {
       ttg_shared_bytes = ttg_shared.getInt();
     }
-    int64_t shmem_bytes = std::max(packed_bytes, ttg_shared_bytes);
+    int64_t existing_shmem_bytes = 0;
+    if (auto existing_shmem = module->getAttrOfType<mlir::IntegerAttr>(
+            "xla.shared_memory_bytes")) {
+      existing_shmem_bytes = existing_shmem.getInt();
+    }
+    int64_t shmem_bytes =
+        std::max({packed_bytes, ttg_shared_bytes, existing_shmem_bytes});
     module->setAttr("xla.shared_memory_bytes",
                     b.getI64IntegerAttr(shmem_bytes));
 

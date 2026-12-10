@@ -29,16 +29,16 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialectDecl.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
-#include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
@@ -50,6 +50,7 @@ limitations under the License.
 #include "xla/codegen/kernel_spec.h"
 #include "xla/frontend_attributes.h"
 #include "xla/hlo/analysis/indexing_map.h"
+#include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -62,8 +63,6 @@ limitations under the License.
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
-#include "xla/tsl/platform/errors.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -71,7 +70,6 @@ namespace xla::emitters {
 
 static constexpr absl::string_view kXlaEntryAttr = "xla.entry";
 static constexpr absl::string_view kXlaSliceIndexAttr = "xla.slice_index";
-static constexpr absl::string_view kXlaInvariantAttr = "xla.invariant";
 static constexpr std::array<int, 3> kIndexingMapWorkItemDims = {0, 1, 2};
 static constexpr std::array<int, 3> kIndexingMapWorkGroupDims = {3, 4, 5};
 
@@ -138,6 +136,38 @@ static std::vector<IndexingMap::Variable> DimVarsFromWorkDimensions(
                              static_cast<int64_t>(num_work_groups.z)});
 }
 
+namespace {
+
+mlir::DictionaryAttr GetKernelArgumentAttrs(mlir::Builder& builder,
+                                            const KernelArgument& argument) {
+  llvm::SmallVector<mlir::NamedAttribute> attrs;
+  if (argument.slice_index().has_value()) {
+    attrs.push_back(builder.getNamedAttr(
+        kXlaSliceIndexAttr, builder.getIndexAttr(*argument.slice_index())));
+  }
+  if (argument.alignment() > 0) {
+    attrs.push_back(
+        builder.getNamedAttr(mlir::LLVM::LLVMDialect::getAlignAttrName(),
+                             builder.getIndexAttr(argument.alignment())));
+  }
+  if (argument.dereferenceable_bytes() > 0) {
+    attrs.push_back(builder.getNamedAttr(
+        mlir::LLVM::LLVMDialect::getDereferenceableAttrName(),
+        builder.getIndexAttr(argument.dereferenceable_bytes())));
+  }
+  if (argument.aliased() || !argument.invariant()) {
+    attrs.push_back(
+        builder.getNamedAttr(kXlaAliasedAttr, builder.getUnitAttr()));
+  }
+  if (argument.invariant() && !argument.written()) {
+    attrs.push_back(
+        builder.getNamedAttr(kXlaInvariantAttr, builder.getUnitAttr()));
+  }
+  return builder.getDictionaryAttr(attrs);
+}
+
+}  // namespace
+
 absl::StatusOr<mlir::func::FuncOp> EmitKernelApi(
     mlir::ModuleOp module, const HloInstruction& hlo_instruction,
     const BufferAssignment* buffer_assignment,
@@ -161,27 +191,7 @@ absl::StatusOr<mlir::func::FuncOp> EmitKernelApi(
       return builder.getDictionaryAttr({builder.getNamedAttr(
           kXlaSliceIndexAttr, builder.getIndexAttr(index))});
     }
-
-    const auto& arg = args->args()[index];
-    llvm::SmallVector<mlir::NamedAttribute> attrs;
-    attrs.push_back(builder.getNamedAttr(
-        kXlaSliceIndexAttr, builder.getIndexAttr(arg.slice_index())));
-    attrs.push_back(
-        builder.getNamedAttr(mlir::LLVM::LLVMDialect::getAlignAttrName(),
-                             builder.getIndexAttr(arg.alignment())));
-    attrs.push_back(builder.getNamedAttr(
-        mlir::LLVM::LLVMDialect::getDereferenceableAttrName(),
-        builder.getIndexAttr(arg.slice().size())));
-    if (!arg.written()) {
-      if (arg.invariant()) {
-        attrs.push_back(
-            builder.getNamedAttr(kXlaInvariantAttr, builder.getUnitAttr()));
-      } else {
-        attrs.push_back(
-            builder.getNamedAttr(kXlaNotInvariantAttr, builder.getUnitAttr()));
-      }
-    }
-    return builder.getDictionaryAttr(attrs);
+    return GetKernelArgumentAttrs(builder, args->args()[index]);
   };
 
   auto result_types =
@@ -209,6 +219,35 @@ absl::StatusOr<mlir::func::FuncOp> EmitKernelApi(
   entry_func.setArgAttrsAttr(mlir::ArrayAttr::get(context, arg_attrs));
   entry_func->setAttr(kXlaEntryAttr, mlir::UnitAttr::get(context));
 
+  return entry_func;
+}
+
+mlir::func::FuncOp EmitKernelApi(mlir::ModuleOp module,
+                                 const KernelArguments& arguments,
+                                 absl::Span<const Shape> result_shapes,
+                                 absl::string_view entry_function_name) {
+  mlir::ImplicitLocOpBuilder builder(module.getLoc(), module);
+
+  llvm::SmallVector<mlir::Type> param_types;
+  llvm::SmallVector<mlir::Attribute> arg_attrs;
+  param_types.reserve(arguments.args().size());
+  arg_attrs.reserve(arguments.args().size());
+  for (const KernelArgument& arg : arguments.args()) {
+    param_types.push_back(TensorShapeToMlirType(arg.shape(), builder));
+    arg_attrs.push_back(GetKernelArgumentAttrs(builder, arg));
+  }
+  llvm::SmallVector<mlir::Type> result_types;
+  result_types.reserve(result_shapes.size());
+  for (const Shape& shape : result_shapes) {
+    result_types.push_back(TensorShapeToMlirType(shape, builder));
+  }
+
+  builder.setInsertionPointToStart(module.getBody());
+  mlir::func::FuncOp entry_func = mlir::func::FuncOp::create(
+      builder, entry_function_name,
+      builder.getFunctionType(param_types, result_types));
+  entry_func.setArgAttrsAttr(builder.getArrayAttr(arg_attrs));
+  entry_func->setAttr(kXlaEntryAttr, builder.getUnitAttr());
   return entry_func;
 }
 
@@ -414,7 +453,7 @@ absl::StatusOr<KernelSpec> GetKernelSpec(
   KernelSpec::Buffers argument_buffers;
   absl::flat_hash_set<int64_t> invariant_arguments;
   absl::flat_hash_set<int> no_invariant_operands =
-      NonInvariantOperands(hlo_instruction);
+      frontend::NonInvariantOperands(hlo_instruction);
   int64_t operand_index = 0;
   for (HloInstruction* operand : hlo_instruction.operands()) {
     for (auto& indexed : ShapeUtil::GetLeafShapes(operand->shape())) {

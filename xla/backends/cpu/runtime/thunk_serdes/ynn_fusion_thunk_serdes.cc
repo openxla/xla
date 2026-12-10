@@ -45,7 +45,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/runtime/resource_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
@@ -139,7 +139,7 @@ absl::StatusOr<std::unique_ptr<Thunk>> YnnFusionThunkFromProto(
   captured_arguments_ids.reserve(computation->num_parameters());
   for (const HloInstruction* param : computation->parameter_instructions()) {
     const HloInstruction* operand = fusion->operand(param->parameter_number());
-    if (IsConstant(operand)) {
+    if (IsConstant(operand) || IsConstant(param)) {
       captured_arguments_ids.push_back(param->parameter_number());
     }
   }

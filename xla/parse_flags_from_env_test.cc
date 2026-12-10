@@ -22,7 +22,6 @@ limitations under the License.
 #include <stdio.h>
 #include <stdlib.h>
 
-#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -156,8 +155,7 @@ TEST(ParseFlagsFromEnv, EnvAndFlag) {
                               << stdout_str << "\nstderr\n"
                               << stderr_str;
     // On windows, we get CR characters. Remove them.
-    stdout_str.erase(std::remove(stdout_str.begin(), stdout_str.end(), '\r'),
-                     stdout_str.end());
+    std::erase(stdout_str, '\r');
     CHECK_EQ(stdout_str, test[i].expected_value) << "test " << i;
   }
 }
@@ -300,7 +298,7 @@ int main(int argc, char* argv[]) {
       tsl::Flag("int_flag", &int_flag, "An integer flag to test with"),
       tsl::Flag("float_flag", &float_flag, "A float flag to test with"),
   };
-  std::string usage = tsl::Flags::Usage(argv[0], flag_list);
+  [[maybe_unused]] std::string usage = tsl::Flags::Usage(argv[0], flag_list);
   xla::ParseFlagsFromEnvAndDieIfUnknown("TF_XLA_FLAGS", flag_list);
   tsl::Flags::Parse(&argc, argv, flag_list);
   if (recursing) {

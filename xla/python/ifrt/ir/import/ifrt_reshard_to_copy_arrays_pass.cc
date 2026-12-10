@@ -13,19 +13,23 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <utility>
+#include <string>
 
+#include "absl/log/log.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/CommandLine.h"  // IWYU pragma: keep
+#include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Value.h"
-#include "mlir/IR/Visitors.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
-#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "xla/python/ifrt/ir/ifrt_dialect.h"
+#include "xla/python/ifrt/ir/ifrt_interfaces.h"
 #include "xla/python/ifrt/ir/ifrt_ops.h"
 #include "xla/python/ifrt/ir/import/passes.h"
 #include "xla/python/ifrt/ir/utils.h"
@@ -38,112 +42,144 @@ namespace ifrt {
 
 namespace {
 
-class ReshardToCopyArraysOpPattern : public mlir::OpRewritePattern<ReshardOp> {
- public:
-  using mlir::OpRewritePattern<ReshardOp>::OpRewritePattern;
-
-  mlir::LogicalResult matchAndRewrite(
-      ReshardOp op, mlir::PatternRewriter& rewriter) const override {
-    // Indices of the input arrays that are just copied.
-    llvm::SmallVector<int> copy_indices;
-    // Indices of the input arrays that are resharded.
-    llvm::SmallVector<int> reshard_indices;
-    llvm::SmallVector<mlir::Value> reshard_inputs_left;
-    llvm::SmallVector<mlir::Type> reshard_outputs_left;
-    for (const auto& [idx, pair] :
-         llvm::enumerate(llvm::zip(op.getInputs(), op.getOutputs()))) {
-      if (IsReshard(GetArrayType(std::get<0>(pair)),
-                    GetArrayType(std::get<1>(pair)))) {
-        reshard_indices.push_back(idx);
-        reshard_inputs_left.push_back(op.getInputs()[idx]);
-        reshard_outputs_left.push_back(op.getOutputs()[idx].getType());
-      } else {
-        copy_indices.push_back(idx);
-      }
+// Converts non-resharding input/output pairs of `op` into `CopyArraysOp`s,
+// replacing `op` in place (retaining a pruned `ReshardOp` if any pairs still
+// require resharding). Returns `mlir::failure()` if `op` has a used control
+// output that prevents extraction.
+mlir::LogicalResult RewriteReshardToCopyArrays(ReshardOp op,
+                                               mlir::IRRewriter& rewriter) {
+  // Indices of the input arrays that are just copied.
+  llvm::SmallVector<int> copy_indices;
+  // Indices of the input arrays that are resharded.
+  llvm::SmallVector<int> reshard_indices;
+  llvm::BitVector keep_reshards(op.getOutputs().size(), false);
+  for (const auto& [idx, pair] :
+       llvm::enumerate(llvm::zip(op.getInputs(), op.getOutputs()))) {
+    if (IsReshard(GetArrayType(std::get<0>(pair)),
+                  GetArrayType(std::get<1>(pair)))) {
+      reshard_indices.push_back(idx);
+      keep_reshards.set(idx);
+    } else {
+      copy_indices.push_back(idx);
     }
+  }
 
-    if (reshard_indices.size() == op.getInputs().size()) {
-      // All arrays are resharded. No need to modify the ifrt.Reshard op.
-      return mlir::failure();
-    }
-
-    if (!op.getControlOutput().getUses().empty()) {
-      // If the control output dependency of the ifrt.Reshard op is used then it
-      // is unclear what to do with the newly added ifrt.CopyArrays ops. The
-      // conservative approach would be to add these as control dependencies to
-      // all the ops that have a control dependency on the ifrt.Reshard op.
-      // However, we could also add them just to the ops that have a control
-      // dependency on the ifrt.Reshard op and use the same devices. For now,
-      // we will just throw an error as the ifrt.Reshard control dependencies
-      // are not used at the moment.
-      op.emitOpError() << " cannot extract `ifrt.CopyArrays` from "
-                          "`ifrt.Reshard` with control dependency output";
-      return mlir::failure();
-    }
-
-    llvm::SmallVector<mlir::Value> outputs;
-    outputs.resize(op.getOutputs().size());
-    // If an ifrt.Reshard is still left, then we replace the usage of the
-    // current ifrt.Reshard op's control output with its control output.
-    // Otherwise, we replace it with the control output of the last
-    // ifrt.CopyArrays op.
-    mlir::Value control_output;
-
-    // Replace the ifrt.Reshard with a pruned version that only takes the arrays
-    // that are resharded.
-    if (!reshard_inputs_left.empty()) {
-      ReshardOp reshard_op =
-          ReshardOp::create(rewriter, op.getLoc(),
-                            /*outputs=*/reshard_outputs_left,
-                            /*control_output=*/op.getControlOutput().getType(),
-                            /*inputs=*/reshard_inputs_left,
-                            /*donated=*/op.getDonated(),
-                            /*control_inputs=*/op.getControlInputs());
-      for (const auto& [idx, output] :
-           llvm::zip(reshard_indices, reshard_op.getOutputs())) {
-        outputs[idx] = output;
-      }
-      control_output = reshard_op.getControlOutput();
-    }
-
-    // Add a CopyArrays op for each copied array. All new CopyArrays inherit
-    // *all* the input control dependencies of the Reshard op. They could
-    // receive a subset of the control dependencies (e.g., dependencies
-    // generated by ops running use the same devices as the ones the arrays are
-    // coppied to), but that is not supported yet.
-    for (auto array_idx : copy_indices) {
-      CopyArraysOp copy_arrays_op = CopyArraysOp::create(
-          rewriter, op.getLoc(),
-          /*outputs=*/{op.getOutputs()[array_idx].getType()},
-          /*control_output=*/op.getControlOutput().getType(),
-          /*inputs=*/{op.getInputs()[array_idx]},
-          /*donated=*/op.getDonated(),
-          /*reuse=*/false,
-          /*control_inputs=*/op.getControlInputs());
-      outputs[array_idx] = copy_arrays_op.getOutputs().front();
-      if (reshard_inputs_left.empty()) {
-        // No reshard op left, so the control output is replaced with the
-        // control output of the last inserted CopyArrays op.
-        control_output = copy_arrays_op.getControlOutput();
-      }
-    }
-    outputs.push_back(control_output);
-    rewriter.replaceOp(op, outputs);
+  if (keep_reshards.all()) {
+    // All arrays are resharded. No need to modify the ifrt.Reshard op.
     return mlir::success();
   }
-};
+
+  if (!op.getControlOutput().getUses().empty()) {
+    // If the control output dependency of the ifrt.Reshard op is used then it
+    // is unclear what to do with the newly added ifrt.CopyArrays ops. The
+    // conservative approach would be to add these as control dependencies to
+    // all the ops that have a control dependency on the ifrt.Reshard op.
+    // However, we could also add them just to the ops that have a control
+    // dependency on the ifrt.Reshard op and use the same devices. For now,
+    // we will just throw an error as the ifrt.Reshard control dependencies
+    // are not used at the moment.
+    op.emitOpError() << "cannot extract `ifrt.CopyArrays` from "
+                        "`ifrt.Reshard` with control dependency output";
+    return mlir::failure();
+  }
+
+  rewriter.setInsertionPoint(op);
+  llvm::SmallVector<mlir::Value> outputs;
+  outputs.resize(op.getOutputs().size());
+  // If an ifrt.Reshard is still left, then we replace the usage of the
+  // current ifrt.Reshard op's control output with its control output.
+  // Otherwise, we replace it with the control output of the last
+  // ifrt.CopyArrays op.
+  mlir::Value control_output;
+
+  // Replace the ifrt.Reshard with a pruned version that only takes the arrays
+  // that are resharded.
+  if (keep_reshards.any()) {
+    IfrtPairwiseArrayOpInterface reshard_op =
+        op.cloneWithKeptOutputs(rewriter, keep_reshards);
+    for (const auto& [idx, output] :
+         llvm::zip(reshard_indices, reshard_op.getOutputs())) {
+      outputs[idx] = output;
+    }
+    control_output = reshard_op.getControlOutput();
+  }
+
+  // Add a CopyArrays op for each copied array. All new CopyArrays inherit
+  // *all* the input control dependencies of the Reshard op. They could
+  // receive a subset of the control dependencies (e.g., dependencies
+  // generated by ops running use the same devices as the ones the arrays are
+  // coppied to), but that is not supported yet.
+  for (const int array_idx : copy_indices) {
+    CopyArraysOp copy_arrays_op =
+        CopyArraysOp::create(rewriter, op.getLoc(),
+                             /*outputs=*/{op.getOutputs()[array_idx].getType()},
+                             /*control_output=*/op.getControlOutput().getType(),
+                             /*inputs=*/{op.getInputs()[array_idx]},
+                             /*donated=*/op.getDonated(),
+                             /*reuse=*/false,
+                             /*control_inputs=*/op.getControlInputs());
+    outputs[array_idx] = copy_arrays_op.getOutputs().front();
+    if (keep_reshards.none()) {
+      // No reshard op left, so the control output is replaced with the
+      // control output of the last inserted CopyArrays op.
+      control_output = copy_arrays_op.getControlOutput();
+    }
+  }
+  outputs.push_back(control_output);
+  rewriter.replaceOp(op, outputs);
+  return mlir::success();
+}
 
 class IfrtReshardToCopyArraysPass
     : public impl::IfrtReshardToCopyArraysPassBase<
           IfrtReshardToCopyArraysPass> {
  public:
+  using impl::IfrtReshardToCopyArraysPassBase<
+      IfrtReshardToCopyArraysPass>::IfrtReshardToCopyArraysPassBase;
+
   void runOnOperation() override {
-    mlir::RewritePatternSet patterns(&getContext());
-    patterns.add<ReshardToCopyArraysOpPattern>(&getContext());
     mlir::ModuleOp module_op = getOperation();
-    if (mlir::failed(
-            mlir::applyPatternsGreedily(module_op, std::move(patterns)))) {
-      signalPassFailure();
+    const llvm::SmallVector<mlir::func::FuncOp> ifrt_funcs =
+        GetIfrtFunctions(module_op);
+    mlir::IRRewriter rewriter(&getContext());
+    for (mlir::func::FuncOp func_op : ifrt_funcs) {
+      for (ReshardOp reshard_op :
+           llvm::make_early_inc_range(func_op.getOps<ReshardOp>())) {
+        if (mlir::failed(RewriteReshardToCopyArrays(reshard_op, rewriter))) {
+          signalPassFailure();
+          return;
+        }
+      }
+    }
+
+    if (on_remaining_reshards == ReshardOpAction::kNone) {
+      return;
+    }
+
+    const bool fail_on_reshards =
+        on_remaining_reshards == ReshardOpAction::kError;
+    for (mlir::func::FuncOp func_op : ifrt_funcs) {
+      for (ReshardOp reshard_op : func_op.getOps<ReshardOp>()) {
+        std::string msg;
+        llvm::raw_string_ostream os(msg);
+        os << "Detected `ifrt.Reshard` op remaining after converting reshards "
+              "to `ifrt.CopyArrays`; inputs: [";
+        llvm::interleaveComma(reshard_op.getInputs(), os,
+                              [&](mlir::Value v) { os << v.getType(); });
+        os << "], outputs: [";
+        llvm::interleaveComma(reshard_op.getOutputs(), os,
+                              [&](mlir::Value v) { os << v.getType(); });
+        os << "]";
+
+        LOG(WARNING) << msg;
+        mlir::InFlightDiagnostic diag = fail_on_reshards
+                                            ? reshard_op.emitError()
+                                            : reshard_op.emitWarning();
+        diag << msg;
+        if (fail_on_reshards) {
+          signalPassFailure();
+        }
+      }
     }
   }
 };

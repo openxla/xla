@@ -28,7 +28,9 @@ class Ifrt_Op<string mnemonic, list<Trait> traits = []> :
     Op<Ifrt_Dialect, mnemonic, traits>;
 
 def Ifrt_ReshardOp
-    : Ifrt_Op<"Reshard", [AttrSizedOperandSegments, NestedInIfrtFunc]> {
+    : Ifrt_Op<"Reshard",
+              [AttrSizedOperandSegments, NestedInIfrtFunc,
+               Ifrt_PairwiseArrayOpInterface]> {
   let summary = "Reshards a sequence of host tensors or device arrays";
   let description = [{
     Copies the host tensors or device arrays to a new sharding.
@@ -58,7 +60,9 @@ def Ifrt_ReshardOp
 }
 
 def Ifrt_CopyArraysOp
-    : Ifrt_Op<"CopyArrays", [AttrSizedOperandSegments, NestedInIfrtFunc]> {
+    : Ifrt_Op<"CopyArrays",
+              [AttrSizedOperandSegments, NestedInIfrtFunc,
+               Ifrt_PairwiseArrayOpInterface]> {
   let summary = "Copies arrays to a new set of devices";
   let description = [{
     Copies the input arrays to the output arrays.
@@ -88,13 +92,17 @@ def Ifrt_CopyArraysOp
 }
 
 def Ifrt_AssembleOp
-    : Ifrt_Op<"Assemble", [AttrSizedOperandSegments, NestedInIfrtFunc]> {
+    : Ifrt_Op<"Assemble",
+              [AttrSizedOperandSegments, NestedInIfrtFunc,
+               Ifrt_ControlOpInterface]> {
   let summary = "Assembles single device arrays to a sharded array";
   let description = [{
     Builds a larger array out of individual per-device arrays.
 
     On each device, the local shard of the result array is the input array.
-    Thus, in an efficient implementation, no buffer transfer is needed.
+    By default (`donated = false`), the output array aliases the input buffers;
+    when `donated = true`, the input arrays are donated to construct the
+    output array.
 
     The inputs' `device` parameter must have size 1. They should be distinct and
     combine to the output's `device` list.
@@ -102,26 +110,30 @@ def Ifrt_AssembleOp
 
   let arguments = (ins
     Variadic<Ifrt_ArrayType>:$inputs,
-    Variadic<Ifrt_ControlType>:$control_inputs);
+    Variadic<Ifrt_ControlType>:$control_inputs,
+    DefaultValuedOptionalAttr<BoolAttr, "false">:$donated);
   let results = (outs
     Ifrt_ArrayType:$output,
     Ifrt_ControlType:$control_output);
 
   let assemblyFormat = [{
-    `(` $inputs `)` oilist(`after` $control_inputs) attr-dict
+    `(` $inputs `)` oilist(`after` $control_inputs) prop-dict attr-dict
     `:` functional-type($inputs, $output)
   }];
 
   let hasVerifier = 1;
 }
 
-def Ifrt_DisassembleOp : Ifrt_Op<"Disassemble", [NestedInIfrtFunc]> {
+def Ifrt_DisassembleOp
+    : Ifrt_Op<"Disassemble", [NestedInIfrtFunc, Ifrt_ControlOpInterface]> {
   let summary = "Disassembles a sharded array to single device arrays";
   let description = [{
     Breaks an array up into per-device arrays.
 
     On each device, the result array is its local shard in the input array.
-    Thus, in an efficient implementation, no buffer transfer is needed.
+    By default (`donated = false`), the output arrays alias the local shards of
+    the input array; when `donated = true`, the input array is donated to
+    construct the output arrays.
 
     The outputs' `devices` parameter must have size 1. They should be distinct
     and combine to the input's `devices` list.
@@ -129,13 +141,14 @@ def Ifrt_DisassembleOp : Ifrt_Op<"Disassemble", [NestedInIfrtFunc]> {
 
   let arguments = (ins
     Ifrt_ArrayType:$input,
-    Variadic<Ifrt_ControlType>:$control_inputs);
+    Variadic<Ifrt_ControlType>:$control_inputs,
+    DefaultValuedOptionalAttr<BoolAttr, "false">:$donated);
   let results = (
     outs Variadic<Ifrt_ArrayType>:$outputs,
     Ifrt_ControlType:$control_output);
 
   let assemblyFormat = [{
-    `(` $input `)` oilist(`after` $control_inputs) attr-dict
+    `(` $input `)` oilist(`after` $control_inputs) prop-dict attr-dict
     `:` functional-type($input, $outputs)
   }];
 
@@ -143,7 +156,9 @@ def Ifrt_DisassembleOp : Ifrt_Op<"Disassemble", [NestedInIfrtFunc]> {
 }
 
 def Ifrt_RemapArraysOp
-    : Ifrt_Op<"RemapArrays", [AttrSizedOperandSegments, NestedInIfrtFunc]> {
+    : Ifrt_Op<"RemapArrays",
+              [AttrSizedOperandSegments, NestedInIfrtFunc,
+               Ifrt_ArrayOpInterface]> {
   let summary = "Remaps shards from input `Array`s to create new `Array`s.";
   let description = [{
     A metadata-only op that remaps shards across input `Array`s to create
@@ -173,12 +188,15 @@ def Ifrt_RemapArraysOp
 }
 
 def Ifrt_BitcastArraysOp
-    : Ifrt_Op<"BitcastArrays", [AttrSizedOperandSegments, NestedInIfrtFunc]> {
+    : Ifrt_Op<"BitcastArrays",
+              [AttrSizedOperandSegments, NestedInIfrtFunc,
+               Ifrt_PairwiseArrayOpInterface]> {
   let summary = "Bitcasts `Array`s to new `Array`s with a different type.";
   let description = [{
     A metadata-only op that can change the per-shard interpretation without
-    changing the per-sharding location. The new arrays must use the same
-    devices, have the same on-device size, and have the same memory kind.
+    changing the per-sharding location. The input arrays must be donated
+    (`donated = true`), and the new arrays must use the same devices, have the
+    same on-device size, and have the same memory kind.
 
     The `dtype`, `shape`, `sharding`, and `layout` of the new arrays might be
     different from the input arrays.
@@ -204,13 +222,15 @@ def Ifrt_CallOp : Ifrt_Op<"Call",
     [AttrSizedOperandSegments,
      NestedInIfrtFunc,
      IfrtCallLike<"::mlir::func::FuncOp">,
+     Ifrt_CallOpInterface,
      DeclareOpInterfaceMethods<CallOpInterface>,
      DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
   let summary = "Call some function on a set of devices";
   let description = [{
-    The callee is a global FuncOp to be sharded onto the given set of devices.
-    It's up to the IFRT implementation to define which dialects are legal in the
-    callee.
+    The callee is a defined (non-external) `func.func` either directly in the
+    enclosing `builtin.module` or in a named direct child `builtin.module`, to
+    be sharded onto the given set of devices. It's up to the IFRT
+    implementation to define which dialects are legal in the callee.
 
     The callee's inputs/outputs should be regular tensors, the shape of which
     are the same as inputs/outputs' global shape, correspondingly. Every
@@ -222,11 +242,14 @@ def Ifrt_CallOp : Ifrt_Op<"Call",
     a subset of these devices.
 
     `io_aliases` represents pairs of inputs and outputs, where the input buffer
-    may be aliased and used as the output buffer. The aliased pair must have the
-    same byte size. It's up to IFRT implementations whether to respect this
-    hint or not. Alternatively, if the index of an input is In
-    `donated_input_indices` then the input buffer might be donated to the
-    callee if an output with the same byte size is found.
+    may be aliased and used as the output buffer. The aliased pair must satisfy
+    `IfrtCallOpInterface`'s `io_aliases` compatibility rules (XLA array element
+    types, matching devices, and matching memory kind); physical byte-size
+    compatibility is verified during atom-program compilation or by the
+    underlying IFRT runtime. It's up to IFRT implementations whether to respect
+    this hint or not. Alternatively, if the index of an input is in
+    `donated_input_indices` then the input buffer might be donated to the callee
+    if an output with the same byte size is found.
   }];
 
   let arguments = (ins
@@ -253,23 +276,27 @@ def Ifrt_CallLoadedExecutableOp : Ifrt_Op<"CallLoadedExecutable",
     [AttrSizedOperandSegments,
      NestedInIfrtFunc,
      IfrtCallLike<"LoadedExecutableOp">,
+     Ifrt_CallOpInterface,
      DeclareOpInterfaceMethods<CallOpInterface>,
      DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
   let summary = "Call some loaded executable";
   let description = [{
-    The callee is a LoadedExecutableOp that declares the signature of the
-    LoadedExecutable. The actual LoadedExecutable instance is bound through
-    CompileOptions.
+    The callee is a `LoadedExecutableOp` directly in the enclosing
+    `builtin.module` that declares the signature of the `LoadedExecutable`.
+    The actual `LoadedExecutable` instance is bound through `CompileOptions`.
 
     The callee is placed on devices because it's loaded. Every input/output must
     be placed on a subset of these devices.
 
     `io_aliases` represents pairs of inputs and outputs, where the input buffer
-    may be aliased and used as the output buffer. The aliased pair must have the
-    same byte size. It's up to IFRT implementations whether to respect this
-    hint or not. Alternatively, if the index of an input is In
-    `donated_input_indices` then the input buffer might be donated to the
-    callee if an output with the same byte size is found.
+    may be aliased and used as the output buffer. The aliased pair must satisfy
+    `IfrtCallOpInterface`'s `io_aliases` compatibility rules (XLA array element
+    types, matching devices, and matching memory kind); physical byte-size
+    compatibility is verified during atom-program compilation or by the
+    underlying IFRT runtime. It's up to IFRT implementations whether to respect
+    this hint or not. Alternatively, if the index of an input is in
+    `donated_input_indices` then the input buffer might be donated to the callee
+    if an output with the same byte size is found.
   }];
 
   let arguments = (ins
@@ -288,15 +315,15 @@ def Ifrt_CallLoadedExecutableOp : Ifrt_Op<"CallLoadedExecutable",
     $callee `(` $inputs `)` oilist(`after` $control_inputs) prop-dict attr-dict
     `:` functional-type($inputs, $outputs)
   }];
-  let hasVerifier = 1;
 }
 
 def Ifrt_LoadedExecutableOp : Ifrt_Op<"LoadedExecutable",
-    [SymbolName, SymbolVisibility, Symbol]> {
+    [HasParent<"::mlir::ModuleOp">, SymbolName, SymbolVisibility, Symbol]> {
   let summary = "Declare a loaded executable";
   let description = [{
-    The inputs/outputs of `function_type` should be IFRT arrays. They should be
-    placed on a subset of the `devices`.
+    Must be nested directly in a `builtin.module` op. The inputs/outputs of
+    `function_type` should be IFRT arrays. They should be placed on a subset of
+    the `devices`.
   }];
 
   let arguments = (ins
@@ -330,6 +357,7 @@ def Ifrt_AfterOp : Ifrt_Op<"After", [NestedInIfrtFunc]> {
 
   let arguments = (ins Variadic<Ifrt_ArrayType>:$inputs);
   let results = (outs Ifrt_ControlType:$control_output);
+  let hasVerifier = 1;
 }
 
 #endif  // XLA_PYTHON_IFRT_IR_IFRT_OPS_TD_

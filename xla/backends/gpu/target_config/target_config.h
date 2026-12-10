@@ -45,6 +45,7 @@ enum class GpuModel {
   MI300,
   MI350,
   MI450,
+  GFX1250_STRICT,
   P100,
   PVC,
   VR_NVL72,
@@ -63,7 +64,7 @@ struct GpuTargetConfig {
 
   stream_executor::GpuTargetConfigProto ToProto() const;
 
-  bool operator==(const GpuTargetConfig& other) const;
+  bool operator==(const GpuTargetConfig& other) const = default;
 
   std::string ToString() { return ToProto().DebugString(); }
 

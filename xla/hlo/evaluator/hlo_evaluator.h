@@ -16,8 +16,6 @@ limitations under the License.
 #ifndef XLA_HLO_EVALUATOR_HLO_EVALUATOR_H_
 #define XLA_HLO_EVALUATOR_HLO_EVALUATOR_H_
 
-#define _USE_MATH_DEFINES
-
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -129,6 +127,16 @@ class HloEvaluator : public ConstDfsHloVisitorWithDefault,
   // Enables subclasses to be notified when a new computation is being
   // evaluated.
   virtual void OnEvaluateComputation(const HloComputation& computation) {}
+
+  // Returns true if `HandleSort`, `HandleReduce`, `HandleReduceWindow`, and
+  // `HandleMap` may evaluate a compiled scalar computation directly without
+  // creating an embedded evaluator. Subclasses whose `Preprocess`/`Postprocess`
+  // hooks modify operand or result values should override this to return false.
+  // `HandleReduceWindow` ignores this for single binary op reducers such as
+  // `add(p0, p1)`.
+  virtual bool CanUseCompiledScalarComputation() const {
+    return eval_literal_handler_ == nullptr;
+  }
 
   // Evaluates an HLO module and an array of pointers to literals.  Returns the
   // evaluated result as a literal if successful.
@@ -561,6 +569,7 @@ class HloEvaluator : public ConstDfsHloVisitorWithDefault,
   absl::Status HandleAddDependency(
       const HloInstruction* add_dependency) override;
   absl::Status HandleReverse(const HloInstruction* reverse) override;
+  absl::Status HandleShuffle(const HloInstruction* shuffle) override;
   absl::Status HandleSelectAndScatter(
       const HloInstruction* select_and_scatter) override;
   absl::Status HandleSlice(const HloInstruction* hlo) override;
@@ -581,6 +590,7 @@ class HloEvaluator : public ConstDfsHloVisitorWithDefault,
   absl::Status HandleDot(const HloInstruction* dot) override;
   absl::Status HandleRaggedDot(const HloInstruction* dot) override;
   absl::Status HandleScaledDot(const HloInstruction* dot) override;
+  absl::Status HandleDotGeneral(const HloInstruction* dot) override;
   absl::Status HandlePad(const HloInstruction* pad) override;
 
   // Unsupported HLOs, note some of them (such as BatchNorm*) are typically
@@ -711,6 +721,7 @@ class HloEvaluator : public ConstDfsHloVisitorWithDefault,
     // Returns the argument literals set for the evaluation.
     absl::Span<const Literal* const> args() const { return args_; }
     const Literal* arg(int64_t index) const { return args_.at(index); }
+    void set_arg(int64_t index, const Literal* arg) { args_.at(index) = arg; }
     bool has_args() const { return !args_.empty(); }
 
     // Sets the evaluated literal for the given instruction.
@@ -775,8 +786,9 @@ class HloEvaluator : public ConstDfsHloVisitorWithDefault,
     EvaluationState* state_;
   };
 
+  // `operand_type` is the element type that `populate` reads the operand as.
   absl::Status RunElementwiseUnaryOp(
-      const HloInstruction* instruction,
+      const HloInstruction* instruction, PrimitiveType operand_type,
       absl::FunctionRef<absl::Status(
           Literal& result, const Literal& operand_literal, bool same_layout)>
           populate);
@@ -802,7 +814,7 @@ class HloEvaluator : public ConstDfsHloVisitorWithDefault,
     static_assert(std::is_invocable_r_v<ReturnT, UnaryOp, NativeT>,
                   "Invalid UnaryOp signature");
     return RunElementwiseUnaryOp(
-        instruction,
+        instruction, primitive_util::NativeToPrimitiveType<NativeT>(),
         [&](Literal& result, const Literal& operand_literal,
             bool same_layout) -> absl::Status {
           if (same_layout) {

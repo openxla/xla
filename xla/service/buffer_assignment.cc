@@ -27,7 +27,6 @@ limitations under the License.
 #include <memory>
 #include <numeric>
 #include <optional>
-#include <ostream>
 #include <queue>
 #include <set>
 #include <string>
@@ -41,15 +40,16 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "tsl/platform/numbers.h"
 #include "xla/hlo/analysis/alias_info.h"
@@ -61,6 +61,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/utils/hlo_live_range.h"
+#include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/map_util.h"
 #include "xla/service/buffer_assignment.pb.h"
@@ -96,7 +97,7 @@ BufferLiveRange GetHloBufferLiveRange(const HloBuffer* hlo_buffer,
                                       const BufferAssignment& assignment) {
   BufferLiveRange result;
   for (const HloValue* value : hlo_buffer->values()) {
-    BufferAllocation::ValueLiveRange lr =
+    BufferAssignment::ValueLiveRange lr =
         assignment.GetValueLiveRange(value->id());
     if (lr.start >= 0) {
       result.min_start = std::min(result.min_start, lr.start);
@@ -632,63 +633,29 @@ absl::Status GatherComputationsByAllocationType(
   return absl::OkStatus();
 }
 
-std::string BufferAllocation::Slice::ToString() const {
-  return absl::StrCat("{index:", allocation_ == nullptr ? -1 : index(),
-                      ", offset:", offset_, ", size:", size_, "}");
+BufferAllocation::Slice BufferAssignment::GetAssignedSlice(
+    const HloValue& value) const {
+  const BufferAllocation& allocation = GetAssignedAllocation(value);
+  const BufferAllocation::OffsetSize os =
+      FindOrDie(values(allocation).assigned_buffers, &value);
+  return BufferAllocation::Slice(&allocation, os.offset, os.size,
+                                 value.shape().element_type());
 }
 
-absl::StatusOr<xla::buffer_assignment::BufferAllocationSliceProto>
-BufferAllocation::Slice::ToProto() const {
-  xla::buffer_assignment::BufferAllocationSliceProto proto;
-  proto.set_offset(offset());
-  proto.set_size(size());
-  proto.set_buffer_allocation_index(allocation() == nullptr ? -1 : index());
-  proto.set_element_type(element_type());
-  return proto;
-}
-
-absl::StatusOr<BufferAllocation::Slice> BufferAllocation::Slice::FromProto(
-    const xla::buffer_assignment::BufferAllocationSliceProto& proto,
-    absl::Span<const BufferAllocation> buffer_allocations) {
-  if (proto.buffer_allocation_index() < 0 ||
-      proto.buffer_allocation_index() >= buffer_allocations.size()) {
-    return absl::OutOfRangeError(absl::StrCat("Buffer allocation index ",
-                                              proto.buffer_allocation_index(),
-                                              " is out of range."));
-  }
-  const BufferAllocation& allocation =
-      buffer_allocations[proto.buffer_allocation_index()];
-  if (proto.offset() < 0 || proto.size() < 0) {
-    return absl::OutOfRangeError(absl::StrCat(
-        "Buffer slice has negative offset/size: offset=", proto.offset(),
-        " size=", proto.size()));
-  }
-  if (proto.size() > allocation.size() ||
-      proto.offset() > allocation.size() - proto.size()) {
-    return absl::OutOfRangeError(absl::StrCat(
-        "Buffer slice [offset=", proto.offset(), ", size=", proto.size(),
-        "] is out of range for allocation #", proto.buffer_allocation_index(),
-        " of size ", allocation.size()));
-  }
-  return BufferAllocation::Slice(&allocation, proto.offset(), proto.size(),
-                                 proto.element_type());
-}
-
-BufferAllocation::Slice BufferAllocation::GetSlice(
-    const HloValue& buffer) const {
-  const OffsetSize os = FindOrDie(assigned_buffers_, &buffer);
-  return Slice(this, os.offset, os.size, buffer.shape().element_type());
-}
-
-absl::Status BufferAllocation::AddAssignment(const HloValue& buffer,
-                                             int64_t offset, int64_t size,
-                                             ValueLiveRange live_range) {
-  VLOG(4) << "Adding the following buffer to allocation #" << index()
+absl::Status BufferAssignment::AddAssignmentToAllocation(
+    BufferAllocation* allocation, const HloValue& buffer, int64_t offset,
+    int64_t size, ValueLiveRange live_range) {
+  AllocationValues& vals = mutable_values(allocation);
+  VLOG(4) << "Adding the following buffer to allocation #"
+          << allocation->index()
           << absl::StrFormat(" (size=%d, offset=%d) %s", size, offset,
                              buffer.ToShortString());
-  DCHECK(!assigned_buffers_.contains(&buffer))
+  DCHECK(!vals.assigned_buffers.contains(&buffer))
       << "LogicalBuffer " << buffer << " already assigned to allocation "
-      << index_;
+      << allocation->index_;
+  TF_RET_CHECK(!allocation->is_persistent())
+      << "Cannot assign LogicalBuffer " << buffer
+      << " to persistent allocation " << allocation->index_;
   // TF_RET_CHECK (rather than CHECK_LE) so that a malformed offset/size --
   // e.g. deserialized from an untrusted BufferAssignmentProto -- returns an
   // error instead of crashing the process. Negative values are checked
@@ -698,23 +665,47 @@ absl::Status BufferAllocation::AddAssignment(const HloValue& buffer,
       << "LogicalBuffer " << buffer << " has a negative offset: " << offset;
   TF_RET_CHECK(size >= 0 || size == Shape::kUnboundedSize)
       << "LogicalBuffer " << buffer << " has a negative size: " << size;
-  TF_RET_CHECK(offset <= size_ || size == Shape::kUnboundedSize)
+  TF_RET_CHECK(offset <= allocation->size_ || size == Shape::kUnboundedSize)
       << "LogicalBuffer " << buffer << " offset out of range";
-  TF_RET_CHECK(offset + size <= size_)
+  TF_RET_CHECK(offset + size <= allocation->size_)
       << "LogicalBuffer " << buffer
       << " size out of range at offset: " << offset << " with size: " << size;
-  if (IsInputOrOutput()) {
-    TF_RET_CHECK(buffer.color() == color())
+  if (allocation->IsInputOrOutput()) {
+    TF_RET_CHECK(buffer.color() == allocation->color())
         << "Buffer color " << buffer.color() << " for buffer " << buffer
-        << " does not match input/output allocation color " << color()
+        << " does not match input/output allocation color "
+        << allocation->color()
         << ". This could be caused by an unusable donated buffer.";
   }
-  OffsetSize offset_size;
+  if (vals.assigned_buffers.empty()) {
+    vals.common_offset = offset;
+    vals.all_buffers_at_same_offset = true;
+  } else if (offset != vals.common_offset) {
+    vals.all_buffers_at_same_offset = false;
+  }
+  if (!fixed_offset_for_buffer_.empty()) {
+    const HloBuffer& hlo_buffer =
+        alias_analysis_->GetBufferContainingValue(buffer);
+    const std::optional<int64_t> req_offset =
+        fixed_offset_for_buffer_[hlo_buffer.id()];
+    if (req_offset.has_value()) {
+      if (*req_offset == 0 && offset == 0) {
+        vals.has_zero_fixed_offset_buffer = true;
+      } else {
+        vals.has_nonzero_fixed_offset_buffer = true;
+      }
+    } else {
+      vals.has_non_fixed_offset_buffer = true;
+    }
+  } else {
+    vals.has_non_fixed_offset_buffer = true;
+  }
+  BufferAllocation::OffsetSize offset_size;
   offset_size.offset = offset;
   offset_size.size = size;
-  assigned_buffers_.emplace(&buffer, offset_size);
-  assigned_values_.push_back(&buffer);
-  assigned_live_ranges_.push_back(live_range);
+  vals.assigned_buffers.emplace(&buffer, offset_size);
+  vals.assigned_values.push_back(&buffer);
+  vals.assigned_live_ranges.push_back(live_range);
   // For debugging purposes, store the assigned memory space in the
   // instruction's layout.
   for (const HloPosition& position : buffer.positions()) {
@@ -732,73 +723,15 @@ absl::Status BufferAllocation::AddAssignment(const HloValue& buffer,
   return absl::OkStatus();
 }
 
-BufferAllocationProto BufferAllocation::ToProto() const {
-  BufferAllocationProto proto;
-  proto.set_index(index_);
-  proto.set_size(size_);
-  proto.set_is_thread_local(is_thread_local_);
-  proto.set_is_tuple(is_tuple_);
-  proto.set_color(color_);
-  if (is_entry_computation_parameter_) {
-    proto.set_is_entry_computation_parameter(true);
-    for (int64_t idx : param_shape_index()) {
-      proto.add_parameter_shape_index(idx);
-    }
-    proto.set_parameter_number(parameter_number_);
-    proto.set_is_parameter_aliased_with_output(
-        is_parameter_aliased_with_output_);
-  }
-  proto.set_is_constant(is_constant_);
-  proto.set_maybe_live_out(maybe_live_out_);
-  using Entry = std::pair<const HloValue* const, OffsetSize>;
-  std::vector<const Entry*> sorted;
-  sorted.reserve(assigned_buffers_.size());
-  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
-  for (const auto& kv : assigned_buffers_) {
-    sorted.push_back(&kv);
-  }
-  absl::c_sort(sorted, [](const Entry* a, const Entry* b) {
-    return a->first->id() < b->first->id();
-  });
-  proto.mutable_assigned()->Reserve(sorted.size());
-  for (const Entry* ptr : sorted) {
-    const auto& buffer_offset_size = *ptr;
-    BufferAllocationProto::Assigned* proto_assigned = proto.add_assigned();
-    proto_assigned->set_logical_buffer_id(buffer_offset_size.first->id());
-    proto_assigned->set_offset(buffer_offset_size.second.offset);
-    proto_assigned->set_size(buffer_offset_size.second.size);
-    proto_assigned->set_element_type(
-        buffer_offset_size.first->shape().element_type());
-  }
-  return proto;
-}
-
-BufferAllocation BufferAllocation::FromProto(
-    const BufferAllocationProto& proto) {
-  BufferAllocation allocation{proto.index(), proto.size(), proto.color()};
-  allocation.set_constant(proto.is_constant());
-  allocation.set_is_thread_local(proto.is_thread_local());
-  allocation.set_is_tuple(proto.is_tuple());
-  if (proto.is_entry_computation_parameter()) {
-    ShapeIndex shape_index{proto.parameter_shape_index().begin(),
-                           proto.parameter_shape_index().end()};
-    allocation.set_entry_computation_parameter(
-        proto.parameter_number(), std::move(shape_index),
-        proto.is_parameter_aliased_with_output());
-  }
-  allocation.set_maybe_live_out(proto.maybe_live_out());
-
-  return allocation;
-}
-
 static bool CompareHloValuesById(const HloValue* a, const HloValue* b) {
   return a->id() < b->id();
 }
 
 // Returns parameter instruction corresponding to the allocation or nullptr.
 static const HloInstruction* GetEntryParameterInstruction(
-    const BufferAllocation& alloc) {
-  for (const auto& p : alloc.assigned_buffers()) {
+    const BufferAssignment& assignment, const BufferAllocation& alloc) {
+  // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+  for (const auto& p : assignment.assigned_buffers(alloc)) {
     const HloValue* value = p.first;
     const HloInstruction* instr = value->instruction();
     if (instr->opcode() == HloOpcode::kParameter &&
@@ -812,8 +745,9 @@ static const HloInstruction* GetEntryParameterInstruction(
 // Returns root module output instruction corresponding to the allocation or
 // nullptr.
 static const HloInstruction* GetOutputInstruction(
-    const BufferAllocation& alloc) {
-  for (const auto& p : alloc.assigned_buffers()) {
+    const BufferAssignment& assignment, const BufferAllocation& alloc) {
+  // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+  for (const auto& p : assignment.assigned_buffers(alloc)) {
     const HloValue* value = p.first;
     for (const HloPosition& position : value->positions()) {
       const HloInstruction* instr = position.instruction;
@@ -827,59 +761,56 @@ static const HloInstruction* GetOutputInstruction(
   return nullptr;
 }
 
-std::string BufferAllocation::ToShortString(bool human_readable_size) const {
+std::string BufferAssignment::AllocationToString(
+    const BufferAllocation& allocation) const {
   std::string output;
-  if (human_readable_size) {
-    StrAppendFormat(&output, "allocation %d: size %s", index_,
-                    HumanReadableNumBytes(size()));
-  } else {
-    StrAppendFormat(&output, "allocation %d: size %d", index_, size());
+  StrAppendFormat(&output, "allocation %d: size %d", allocation.index(),
+                  allocation.size());
+  if (allocation.color() != 0) {
+    StrAppend(&output, ", color ", allocation.color());
   }
-  if (color() != 0) {
-    StrAppend(&output, ", color ", color());
+  if (allocation.page_id() != -1) {
+    StrAppend(&output, ", page ", allocation.page_id());
   }
-  if (page_id() != -1) {
-    StrAppend(&output, ", page ", page_id());
+  if (allocation.is_entry_computation_parameter()) {
+    const HloInstruction* param =
+        GetEntryParameterInstruction(*this, allocation);
+    StrAppend(&output, ", parameter ", allocation.parameter_number(),
+              ", shape |",
+              param ? ShapeUtil::GetSubshape(param->shape(),
+                                             allocation.param_shape_index())
+                          .ToString(/*print_layout=*/false)
+                    : "<unknown shape>",
+              "| at ShapeIndex ", allocation.param_shape_index().ToString());
   }
-  if (is_entry_computation_parameter()) {
-    const HloInstruction* param = GetEntryParameterInstruction(*this);
-    StrAppend(&output, ", parameter ", parameter_number(), ", shape |",
-              param
-                  ? ShapeUtil::GetSubshape(param->shape(), param_shape_index())
-                        .ToString(/*print_layout=*/false)
-                  : "<unknown shape>",
-              "| at ShapeIndex ", param_shape_index().ToString());
-  }
-  if (const HloInstruction* instr = GetOutputInstruction(*this)) {
+  if (const HloInstruction* instr = GetOutputInstruction(*this, allocation)) {
     StrAppend(&output, ", output shape is |",
               instr->shape().ToString(/*print_layout=*/false), "|");
   }
-  if (is_constant()) {
+  if (allocation.is_constant()) {
     StrAppend(&output, ", constant");
   }
-  if (is_thread_local()) {
+  if (allocation.is_thread_local()) {
     StrAppend(&output, ", thread-local");
   }
-  if (maybe_live_out()) {
+  if (allocation.maybe_live_out()) {
     StrAppend(&output, ", maybe-live-out");
   }
-  if (IsPreallocatedTempBuffer()) {
+  if (allocation.IsPreallocatedTempBuffer()) {
     StrAppend(&output, ", preallocated-temp");
   }
   StrAppend(&output, ":\n");
-  return output;
-}
-
-std::string BufferAllocation::ToString() const {
-  std::string output = ToShortString();
+  const AllocationValues& vals = values(allocation);
   // Dump the assigned buffers ordered by id.
   std::vector<const HloValue*> sorted_buffers;
-  for (const auto& buffer_offset_size : assigned_buffers_) {
+  // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+  for (const auto& buffer_offset_size : vals.assigned_buffers) {
     sorted_buffers.push_back(buffer_offset_size.first);
   }
   absl::c_sort(sorted_buffers, &CompareHloValuesById);
   for (const HloValue* buffer : sorted_buffers) {
-    const OffsetSize& offset_size = FindOrDie(assigned_buffers_, buffer);
+    const BufferAllocation::OffsetSize& offset_size =
+        FindOrDie(vals.assigned_buffers, buffer);
     StrAppend(&output,
               absl::StrFormat(
                   " value: %s (size=%d,offset=%d): %s\n",
@@ -889,9 +820,9 @@ std::string BufferAllocation::ToString() const {
   // Report any buffers that reused this allocation's free space despite having
   // a different color. They are already listed above; this makes the
   // cross-color reuse explicit for humans reading the dump.
-  if (!cross_color_buffers_.empty()) {
-    std::vector<const HloValue*> sorted_reused(cross_color_buffers_.begin(),
-                                               cross_color_buffers_.end());
+  if (!vals.cross_color_buffers.empty()) {
+    std::vector<const HloValue*> sorted_reused(vals.cross_color_buffers.begin(),
+                                               vals.cross_color_buffers.end());
     absl::c_sort(sorted_reused, &CompareHloValuesById);
     StrAppend(&output, " reused by buffers of a different color:\n");
     for (const HloValue* buffer : sorted_reused) {
@@ -901,16 +832,6 @@ std::string BufferAllocation::ToString() const {
     }
   }
   return output;
-}
-
-std::ostream& operator<<(std::ostream& out, const BufferAllocation& buffer) {
-  out << buffer.ToString();
-  return out;
-}
-
-std::ostream& operator<<(std::ostream& out, const BufferAllocation::Slice& s) {
-  out << s.ToString();
-  return out;
 }
 
 void BufferAssignment::InitCaches() {
@@ -946,7 +867,7 @@ void BufferAssignment::InitCaches() {
       if (auto it = buffer_live_ranges.find(value);
           it != buffer_live_ranges.end()) {
         live_ranges_by_value_id_[value->id()] =
-            BufferAllocation::ValueLiveRange{it->second.start, it->second.end};
+            ValueLiveRange{it->second.start, it->second.end};
       }
     }
   }
@@ -989,7 +910,7 @@ std::set<BufferAllocation::Slice> BufferAssignment::GetAllSlices(
   for (const HloValue* value :
        dataflow_analysis().GetValueSet(instruction, index).values()) {
     if (HasAllocation(*value)) {
-      result.insert(GetAssignedAllocation(*value).GetSlice(*value));
+      result.insert(GetAssignedSlice(*value));
     }
   }
   return result;
@@ -1043,8 +964,7 @@ absl::StatusOr<BufferAllocation::Slice> BufferAssignment::GetUniqueSlice(
     VLOG(3) << "Examining value " << *value;
     if (HasAllocation(*value)) {
       VLOG(3) << "Has allocation";
-      const BufferAllocation::Slice slice =
-          GetAssignedAllocation(*value).GetSlice(*value);
+      const BufferAllocation::Slice slice = GetAssignedSlice(*value);
       if (result.allocation() == nullptr) {
         result = slice;
       } else if (result != slice) {
@@ -1153,7 +1073,27 @@ BufferAllocation* BufferAssignment::NewEmptyAllocation(
     int64_t size, LogicalBuffer::Color color) {
   BufferAllocation::Index index = allocations_.size();
   allocations_.emplace_back(index, size, color);
+  allocation_values_.emplace_back();
+  DCHECK_EQ(allocations_.size(), allocation_values_.size());
   BufferAllocation* allocation = &allocations_.back();
+  return allocation;
+}
+
+absl::StatusOr<BufferAllocation*> BufferAssignment::AddPersistentAllocation(
+    int64_t size, std::vector<uint8_t> initial_data) {
+  TF_RET_CHECK(size > 0) << "Persistent allocation size must be positive";
+  TF_RET_CHECK(initial_data.empty() ||
+               static_cast<int64_t>(initial_data.size()) == size)
+      << "Initial data has " << initial_data.size() << " bytes, expected "
+      << size;
+  BufferAllocation* allocation =
+      NewEmptyAllocation(size, Layout::kDefaultMemorySpace);
+  allocation->set_persistent(true);
+  allocation->set_initial_data(std::move(initial_data));
+  stats_.persistent_allocation_count++;
+  stats_.persistent_allocation_bytes += size;
+  stats_.total_allocation_count++;
+  stats_.total_allocation_bytes += size;
   return allocation;
 }
 
@@ -1162,29 +1102,30 @@ absl::StatusOr<BufferAllocation*> BufferAssignment::NewAllocation(
   ABSL_ASSIGN_OR_RETURN(auto color, buffer.color());
   BufferAllocation* allocation = NewEmptyAllocation(offset + size, color);
   ABSL_RETURN_IF_ERROR(AddAssignment(allocation, buffer, offset, size));
-  allocation->peak_buffers_.push_back(buffer.values()[0]);
+  mutable_values(allocation).peak_buffers.push_back(buffer.values()[0]);
   return allocation;
 }
 
 absl::Status BufferAssignment::AddAssignment(BufferAllocation* allocation,
                                              const HloBuffer& buffer,
                                              int64_t offset, int64_t size) {
-  DCHECK(allocation->is_reusable() || allocation->assigned_buffers().empty())
+  DCHECK(allocation->is_reusable() || assigned_buffers(*allocation).empty())
       << "Non-reusable allocation already assigned a buffer: "
-      << allocation->ToString();
+      << AllocationToString(*allocation);
 
   for (const HloValue* buffer_value : buffer.values()) {
     DCHECK(!HasAllocation(buffer_value->id()))
         << "BufferValue " << buffer_value << " already has an allocation.";
-    ABSL_RETURN_IF_ERROR(allocation->AddAssignment(
-        *buffer_value, offset, size, GetValueLiveRange(buffer_value->id())));
+    ABSL_RETURN_IF_ERROR(
+        AddAssignmentToAllocation(allocation, *buffer_value, offset, size,
+                                  GetValueLiveRange(buffer_value->id())));
     allocation_index_for_value_id_[buffer_value->id()] = allocation->index();
     ++num_assigned_values_;
   }
 
   if (BufferLivesOut(buffer)) {
     VLOG(3) << "HloBuffer lives out: " << buffer.ToString();
-    VLOG(3) << "Set maybe live out: " << allocation->ToString();
+    VLOG(3) << "Set maybe live out: " << AllocationToString(*allocation);
     allocation->set_maybe_live_out(true);
   }
   return absl::OkStatus();
@@ -1193,15 +1134,15 @@ absl::Status BufferAssignment::AddAssignment(BufferAllocation* allocation,
 absl::Status BufferAssignment::AddAssignment(BufferAllocation* allocation,
                                              const HloValue& value,
                                              int64_t offset, int64_t size) {
-  ABSL_RETURN_IF_ERROR(allocation->AddAssignment(
-      value, offset, size, GetValueLiveRange(value.id())));
+  ABSL_RETURN_IF_ERROR(AddAssignmentToAllocation(
+      allocation, value, offset, size, GetValueLiveRange(value.id())));
   if (allocation_index_for_value_id_[value.id()] < 0) {
     ++num_assigned_values_;
   }
   allocation_index_for_value_id_[value.id()] = allocation->index();
   if (ValueLivesOut(value)) {
     VLOG(3) << "HloValue lives out: " << value.ToString();
-    VLOG(3) << "Set maybe live out: " << allocation->ToString();
+    VLOG(3) << "Set maybe live out: " << AllocationToString(*allocation);
     allocation->set_maybe_live_out(true);
   }
   return absl::OkStatus();
@@ -1210,17 +1151,17 @@ absl::Status BufferAssignment::AddAssignment(BufferAllocation* allocation,
 // Combines allocations of temporary buffers of the same color into one big
 // BufferAllocation.
 absl::Status BufferAssignment::CombineTempAllocations(
-    std::optional<BufferValue::Color> temp_buffer_color,
-    std::optional<std::function<std::optional<int64_t>(
-        const HloAliasAnalysis&, const HloInstruction*, const ShapeIndex&)>>
-        fixed_offset) {
+    std::optional<BufferValue::Color> temp_buffer_color) {
   VLOG(1) << "CombineTempAllocations()";
+  DCHECK_EQ(allocations_.size(), allocation_values_.size());
   // All temp allocations, including the ones combined by an earlier call, are
   // processed below, so the total is recomputed from scratch.
   temp_allocation_total_size_ = 0;
 
   // Move all temp allocations into a single run at the end of the allocations
-  // vector.
+  // vector. While `allocations_` is partitioned and sorted, each
+  // `BufferAllocation` retains its original `index()` into `allocation_values_`
+  // until the final re-indexing pass below.
   const auto first_temp_it =
       std::partition(allocations_.begin(), allocations_.end(),
                      [](const BufferAllocation& allocation) {
@@ -1233,62 +1174,78 @@ absl::Status BufferAssignment::CombineTempAllocations(
   // Prioritize temp allocations requiring a fixed offset of zero so that they
   // are placed first at offset 0 within the combined allocation, allowing other
   // temp allocations of the same color to be placed on top.
-  auto has_zero_fixed_offset_fn = [&](const BufferAllocation& alloc) {
-    if (!fixed_offset.has_value()) {
-      return false;
-    }
-    // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
-    for (const auto& buffer_offset_size : alloc.assigned_buffers()) {
-      const HloValue* val = buffer_offset_size.first;
-      std::optional<int64_t> req_offset =
-          (*fixed_offset)(alias_analysis(), val->instruction(), val->index());
-      if (req_offset.has_value() && *req_offset == 0 &&
-          buffer_offset_size.second.offset == 0) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  std::stable_sort(first_temp_it, allocations_.end(),
-                   [&](const BufferAllocation& a, const BufferAllocation& b) {
-                     bool a_zero = has_zero_fixed_offset_fn(a);
-                     bool b_zero = has_zero_fixed_offset_fn(b);
-                     if (a_zero != b_zero) {
-                       return a_zero > b_zero;
-                     }
-                     return false;
-                   });
-
   // Holds the pointer to a combined allocation of each (color, page), if any.
   absl::flat_hash_map<std::pair<BufferValue::Color, int64_t>, BufferAllocation*>
       combined_allocation_map;
+  // Write `*temp_buffer_color` to uncolored default allocations (color 0)
+  // before scanning `kPagingColor` page IDs below.
+  if (temp_buffer_color.has_value()) {
+    for (auto it = first_temp_it; it != allocations_.end(); ++it) {
+      if (it->color() == 0) {
+        it->set_color(*temp_buffer_color);
+      }
+    }
+  }
+  const int64_t page_size_bytes = module_->config().page_size_kib() * 1024;
+  // Find the first unused virtual page ID for kPagingColor so allocations that
+  // overflow or have fixed offsets receive unique page IDs when split off.
+  int64_t next_fresh_page_id = 0;
+  if (page_size_bytes > 0) {
+    for (auto it = first_temp_it; it != allocations_.end(); ++it) {
+      if (it->color() == kPagingColor) {
+        next_fresh_page_id = std::max(next_fresh_page_id, it->page_id() + 1);
+      }
+    }
+  }
+  absl::flat_hash_set<int64_t> used_page_ids;
+  auto push_combined_allocation = [&](BufferAllocation&& alloc,
+                                      bool use_page_constraint) {
+    if (use_page_constraint && !used_page_ids.insert(alloc.page_id()).second) {
+      const int64_t fresh_page_id = next_fresh_page_id++;
+      alloc.set_page_id(fresh_page_id);
+      used_page_ids.insert(fresh_page_id);
+    }
+    combined_allocations.push_back(std::move(alloc));
+  };
+  const bool has_zero_fixed_offset = std::any_of(
+      first_temp_it, allocations_.end(), [&](const BufferAllocation& alloc) {
+        return values(alloc).has_zero_fixed_offset_buffer;
+      });
+  if (has_zero_fixed_offset || page_size_bytes > 0) {
+    std::stable_sort(first_temp_it, allocations_.end(),
+                     [&](const BufferAllocation& a, const BufferAllocation& b) {
+                       bool a_zero = values(a).has_zero_fixed_offset_buffer;
+                       bool b_zero = values(b).has_zero_fixed_offset_buffer;
+                       if (a_zero != b_zero) {
+                         return a_zero > b_zero;
+                       }
+                       if (page_size_bytes > 0) {
+                         // Process larger allocations such as multi page heap
+                         // simulator results before smaller unpaged allocations
+                         // that default to page_id 0 so small allocations can
+                         // pack into free space at the tail of existing pages.
+                         return a.size() > b.size();
+                       }
+                       return false;
+                     });
+  }
 
   // Walk over the run of temp allocations, collecting the allocations belonging
   // to the same color.
   for (auto it = first_temp_it; it != allocations_.end(); ++it) {
     BufferAllocation& temp_allocation = *it;
+    AllocationValues& temp_vals = allocation_values_[temp_allocation.index()];
     BufferValue::Color color = temp_allocation.color();
     int64_t page = temp_allocation.page_id();
-    bool has_fixed_offset = false;
-    bool all_fixed_offsets_are_zero = true;
-    if (fixed_offset.has_value()) {
-      // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
-      for (const auto& [val, slice] : temp_allocation.assigned_buffers()) {
-        std::optional<int64_t> offset =
-            (*fixed_offset)(alias_analysis(), val->instruction(), val->index());
-        if (offset.has_value()) {
-          has_fixed_offset = true;
-          if (*offset != 0 || slice.offset != 0) {
-            all_fixed_offsets_are_zero = false;
-          }
-        }
-      }
-    }
+    const bool use_page_constraint =
+        page_size_bytes > 0 && color == kPagingColor;
+    const bool has_fixed_offset = temp_vals.has_fixed_offset_buffer();
+    const bool all_fixed_offsets_are_zero =
+        !temp_vals.has_nonzero_fixed_offset_buffer;
     // Allocations with non-zero fixed offset requirements cannot be safely
     // merged into a combined allocation at base 0.
     if (has_fixed_offset && !all_fixed_offsets_are_zero) {
-      combined_allocations.push_back(std::move(temp_allocation));
+      push_combined_allocation(std::move(temp_allocation), use_page_constraint);
       continue;
     }
 
@@ -1299,7 +1256,7 @@ absl::Status BufferAssignment::CombineTempAllocations(
       // size constraint.
       VLOG(1) << "Combined temp allocation for color " << color << " page "
               << page << " is: " << temp_allocation;
-      combined_allocations.push_back(std::move(temp_allocation));
+      push_combined_allocation(std::move(temp_allocation), use_page_constraint);
       combined_allocation_map.emplace(std::make_pair(color, page),
                                       &combined_allocations.back());
       continue;
@@ -1307,16 +1264,36 @@ absl::Status BufferAssignment::CombineTempAllocations(
     // Any subsequent fixed-offset-0 allocation interfered with the first one
     // during MaybeAssignBuffer and cannot be shifted to a non-zero base offset.
     if (has_fixed_offset) {
-      combined_allocations.push_back(std::move(temp_allocation));
+      push_combined_allocation(std::move(temp_allocation), use_page_constraint);
       continue;
     }
-    if (combined_it->second->size() + temp_allocation.size() >=
-        multiheap_size_constraint_per_heap_) {
+    int64_t alignment = color_alignment_(color);
+    int64_t base = RoundUpTo(combined_it->second->size(), alignment);
+    auto fits_in_page = [&](int64_t aligned_base) {
+      return aligned_base < page_size_bytes &&
+             temp_allocation.size() <= page_size_bytes - aligned_base;
+    };
+    if (use_page_constraint && !fits_in_page(base)) {
+      for (BufferAllocation& candidate : combined_allocations) {
+        if (candidate.color() == color) {
+          const int64_t candidate_base = RoundUpTo(candidate.size(), alignment);
+          if (fits_in_page(candidate_base)) {
+            combined_it->second = &candidate;
+            base = candidate_base;
+            break;
+          }
+        }
+      }
+    }
+    if (use_page_constraint
+            ? !fits_in_page(base)
+            : (combined_it->second->size() + temp_allocation.size() >=
+               multiheap_size_constraint_per_heap_)) {
       // We cannot put more into the current combined_it. So, appoint a new
       // combined_it.
       VLOG(1) << "Due to size constraint, reset temp allocation for color "
               << color << " to: " << temp_allocation;
-      combined_allocations.push_back(std::move(temp_allocation));
+      push_combined_allocation(std::move(temp_allocation), use_page_constraint);
       combined_it->second = &combined_allocations.back();
       continue;
     }
@@ -1324,44 +1301,41 @@ absl::Status BufferAssignment::CombineTempAllocations(
     // If we got here, temp_allocation is still valid, since all the paths
     // that `std::move` it continue.
     BufferAllocation* combined_allocation = combined_it->second;
-    VLOG(1) << "Combined allocation absorbing temp allocation: "
-            << temp_allocation;
+    AllocationValues& combined_vals =
+        allocation_values_[combined_allocation->index()];
+    VLOG(1) << "Combined allocation (page " << combined_allocation->page_id()
+            << ") absorbing temp allocation: " << temp_allocation;
 
     // Each temp allocation is placed end-to-end, accounting for alignment.
     // The offset of each buffer in the combined allocation is computed from
     // the base offset of the allocation.
-    int64_t alignment = color_alignment_(color);
-    const int64_t base = RoundUpTo(combined_allocation->size(), alignment);
     combined_allocation->set_size(base + temp_allocation.size());
-    for (const auto& buffer_offset_size : temp_allocation.assigned_buffers_) {
+    // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+    for (const auto& buffer_offset_size : temp_vals.assigned_buffers) {
       const HloValue* value = buffer_offset_size.first;
       const int64_t offset = buffer_offset_size.second.offset;
       const int64_t size = buffer_offset_size.second.size;
-      ABSL_RETURN_IF_ERROR(combined_allocation->AddAssignment(
-          *value, base + offset, size, GetValueLiveRange(value->id())));
+      ABSL_RETURN_IF_ERROR(
+          AddAssignmentToAllocation(combined_allocation, *value, base + offset,
+                                    size, GetValueLiveRange(value->id())));
     }
-    if (!temp_allocation.HeapTraces().empty()) {
-      CHECK_EQ(temp_allocation.HeapTraces().size(), 1);
-      combined_allocation->AddHeapTrace(temp_allocation.HeapTraces().front());
+    if (!temp_vals.heap_traces.empty()) {
+      CHECK_EQ(temp_vals.heap_traces.size(), 1);
+      combined_vals.heap_traces.push_back(temp_vals.heap_traces.front());
+      combined_vals.heap_traces.back().set_buffer_allocation_index(
+          combined_allocation->index());
     }
 
-    combined_allocation->peak_buffers_.insert(
-        combined_allocation->peak_buffers_.end(),
-        temp_allocation.peak_buffers_.begin(),
-        temp_allocation.peak_buffers_.end());
+    combined_vals.peak_buffers.insert(combined_vals.peak_buffers.end(),
+                                      temp_vals.peak_buffers.begin(),
+                                      temp_vals.peak_buffers.end());
 
     // Carry over the cross-color reuse reporting info from the absorbed
     // allocation so the combined allocation's dump still reflects it.
-    combined_allocation->cross_color_buffers_.insert(
-        combined_allocation->cross_color_buffers_.end(),
-        temp_allocation.cross_color_buffers_.begin(),
-        temp_allocation.cross_color_buffers_.end());
-
-    if (temp_buffer_color.has_value()) {
-      if (combined_allocation->color() == 0) {
-        combined_allocation->set_color(temp_buffer_color.value());
-      }
-    }
+    combined_vals.cross_color_buffers.insert(
+        combined_vals.cross_color_buffers.end(),
+        temp_vals.cross_color_buffers.begin(),
+        temp_vals.cross_color_buffers.end());
   }
   // Replace all existing temporary allocations with the new combined
   // allocations.
@@ -1371,35 +1345,57 @@ absl::Status BufferAssignment::CombineTempAllocations(
     allocations_.push_back(std::move(combined));
   }
 
-  // Update allocation indices to their new positions.
+  // Update allocation indices to their new positions and rebuild
+  // `allocation_values_` in lockstep.
   std::fill(allocation_index_for_value_id_.begin(),
             allocation_index_for_value_id_.end(), -1);
   num_assigned_values_ = 0;
+  std::vector<AllocationValues> new_allocation_values;
+  new_allocation_values.reserve(allocations_.size());
   for (BufferAllocation::Index index = 0; index < allocations_.size();
        ++index) {
     BufferAllocation& allocation = allocations_[index];
+    AllocationValues vals = std::move(allocation_values_[allocation.index()]);
     allocation.set_index(index);
-    for (const HloValue* value : allocation.assigned_values_) {
+    for (HeapSimulatorTrace& trace : vals.heap_traces) {
+      trace.set_buffer_allocation_index(index);
+    }
+    for (const HloValue* value : vals.assigned_values) {
       allocation_index_for_value_id_[value->id()] = index;
       ++num_assigned_values_;
     }
+    new_allocation_values.push_back(std::move(vals));
   }
+  allocation_values_ = std::move(new_allocation_values);
+  DCHECK_EQ(allocations_.size(), allocation_values_.size());
   return absl::OkStatus();
 }
 
 void BufferAssignment::RestoreStateForColors(
     const State& state,
     const absl::flat_hash_set<LogicalBuffer::Color>& colors) {
-  allocations_.erase(std::remove_if(allocations_.begin(), allocations_.end(),
-                                    [&](const BufferAllocation& alloc) {
-                                      return colors.contains(alloc.color());
-                                    }),
-                     allocations_.end());
-  for (const BufferAllocation& alloc : state.allocations) {
-    if (colors.contains(alloc.color())) {
-      allocations_.push_back(alloc);
+  DCHECK_EQ(allocations_.size(), allocation_values_.size());
+  DCHECK_EQ(state.allocations.size(), state.allocation_values.size());
+  size_t write = 0;
+  for (size_t read = 0; read < allocations_.size(); ++read) {
+    if (!colors.contains(allocations_[read].color())) {
+      if (write != read) {
+        allocations_[write] = std::move(allocations_[read]);
+        allocation_values_[write] = std::move(allocation_values_[read]);
+      }
+      ++write;
     }
   }
+  allocations_.erase(allocations_.begin() + write, allocations_.end());
+  allocation_values_.erase(allocation_values_.begin() + write,
+                           allocation_values_.end());
+  for (size_t i = 0; i < state.allocations.size(); ++i) {
+    if (colors.contains(state.allocations[i].color())) {
+      allocations_.push_back(state.allocations[i]);
+      allocation_values_.push_back(state.allocation_values[i]);
+    }
+  }
+  DCHECK_EQ(allocations_.size(), allocation_values_.size());
 
   temp_allocation_total_size_ = 0;
   std::fill(allocation_index_for_value_id_.begin(),
@@ -1418,11 +1414,15 @@ void BufferAssignment::RestoreStateForColors(
   for (BufferAllocation::Index index = 0; index < allocations_.size();
        ++index) {
     BufferAllocation& allocation = allocations_[index];
+    AllocationValues& vals = allocation_values_[index];
     allocation.set_index(index);
+    for (HeapSimulatorTrace& trace : vals.heap_traces) {
+      trace.set_buffer_allocation_index(index);
+    }
     if (allocation.IsPreallocatedTempBuffer()) {
       temp_allocation_total_size_ += allocation.size();
     }
-    for (const HloValue* value : allocation.assigned_values_) {
+    for (const HloValue* value : vals.assigned_values) {
       allocation_index_for_value_id_[value->id()] = index;
       ++num_assigned_values_;
     }
@@ -1443,6 +1443,10 @@ void BufferAssignment::ComputeSummaryStats() {
     if (allocation.is_constant()) {
       stats_.constant_allocation_count++;
       stats_.constant_allocation_bytes += allocation.size();
+    }
+    if (allocation.is_persistent()) {
+      stats_.persistent_allocation_count++;
+      stats_.persistent_allocation_bytes += allocation.size();
     }
     if (allocation.maybe_live_out()) {
       stats_.maybe_live_out_allocation_count++;
@@ -1485,7 +1489,8 @@ absl::StatusOr<int64_t> BufferAssignment::ComputeTotalFragmentationBytes(
         const int64_t min_size,
         HeapSimulator::MinimumMemoryForModule(schedule, alias_analysis(),
                                               alias_info, &buffer_size_));
-    return stats_.total_allocation_bytes - min_size;
+    return stats_.total_allocation_bytes - stats_.persistent_allocation_bytes -
+           min_size;
   }
   return -1;
 }
@@ -1497,6 +1502,8 @@ std::string BufferAssignment::StatsString(const AliasInfo* alias_info) const {
                   HumanReadableNumBytes(stats_.parameter_allocation_bytes));
   StrAppendFormat(&s, "              constant allocation: %10s\n",
                   HumanReadableNumBytes(stats_.constant_allocation_bytes));
+  StrAppendFormat(&s, "            persistent allocation: %10s\n",
+                  HumanReadableNumBytes(stats_.persistent_allocation_bytes));
   StrAppendFormat(
       &s, "        maybe_live_out allocation: %10s\n",
       HumanReadableNumBytes(stats_.maybe_live_out_allocation_bytes));
@@ -1527,7 +1534,7 @@ std::string BufferAssignment::ToString() const {
   std::string output;
   absl::StrAppend(&output, "BufferAssignment:\n");
   for (auto& allocation : allocations_) {
-    absl::StrAppend(&output, allocation.ToString());
+    absl::StrAppend(&output, AllocationToString(allocation));
   }
   return output;
 }
@@ -1538,7 +1545,8 @@ std::string BufferAssignment::ValuesToString() const {
   int64_t total_size = 0;
   for (auto& allocation : allocations_) {
     total_size += allocation.size();
-    for (const auto& p : allocation.assigned_buffers()) {
+    // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+    for (const auto& p : assigned_buffers(allocation)) {
       used_values.push_back(p.first);
     }
   }
@@ -1575,29 +1583,31 @@ std::string BufferAssignment::MemoryUsageReport(float percentile,
   return report;
 }
 
-std::string BufferAllocation::MemoryUsageReport(const std::string& prefix,
-                                                float percentile,
-                                                int64_t more_than_k,
-                                                bool print_shape_layout) const {
+std::string BufferAssignment::MemoryUsageReport(
+    const BufferAllocation& allocation, absl::string_view prefix,
+    float percentile, int64_t more_than_k, bool print_shape_layout) const {
   std::string output;
+  const auto& assigned = assigned_buffers(allocation);
 
   struct OffsetInfo {
     std::vector<const HloValue*> values;
-    OffsetSize offset_size;
+    BufferAllocation::OffsetSize offset_size;
   };
 
   // Group the values by their offset in the allocation.
   absl::flat_hash_map<int64_t, OffsetInfo> offset_to_buffers;
   std::vector<const HloValue*> sorted_hlo_values;
-  sorted_hlo_values.reserve(assigned_buffers_.size());
-  for (const auto& element : assigned_buffers_) {
+  sorted_hlo_values.reserve(assigned.size());
+  // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+  for (const auto& element : assigned) {
     sorted_hlo_values.push_back(element.first);
   }
   absl::c_sort(sorted_hlo_values, [](const HloValue* a, const HloValue* b) {
     return a->id() < b->id();
   });
   for (const HloValue* value : sorted_hlo_values) {
-    const OffsetSize& offset_size = assigned_buffers_.find(value)->second;
+    const BufferAllocation::OffsetSize& offset_size =
+        assigned.find(value)->second;
     OffsetInfo& offset_info = offset_to_buffers[offset_size.offset];
     offset_info.values.push_back(value);
     offset_info.offset_size.offset = offset_size.offset;
@@ -1682,14 +1692,16 @@ std::string BufferAllocation::MemoryUsageReport(const std::string& prefix,
 // Returns the largest k buffers present at the point of peak memory usage
 // across allocations as a vector of pairs with their corresponding sizes.
 std::vector<std::pair<int64_t, const HloValue*>> TopKPeakBuffers(
-    uint64_t k, const std::vector<BufferAllocation>& allocations) {
+    uint64_t k, const BufferAssignment& assignment) {
   if (k == 0) {
     return {};
   }
   absl::btree_multimap<int64_t, const HloValue*> topk;
-  for (const BufferAllocation& allocation : allocations) {
-    for (const HloValue* value : allocation.PeakMemoryLogicalBuffers()) {
-      int64_t size = allocation.assigned_buffers().at(value).size;
+  for (const BufferAllocation& allocation : assignment.Allocations()) {
+    const auto& assigned = assignment.assigned_buffers(allocation);
+    for (const HloValue* value :
+         assignment.PeakMemoryLogicalBuffers(allocation)) {
+      int64_t size = assigned.at(value).size;
       if (topk.size() < k) {
         topk.insert({size, value});
       } else {
@@ -1715,7 +1727,7 @@ std::string BufferAssignment::ToVerboseString(
                                     StatsString(alias_info));
 
   std::vector<std::pair<int64_t, const HloValue*>> peak_buffers =
-      TopKPeakBuffers(max_buffers_to_show, allocations_);
+      TopKPeakBuffers(max_buffers_to_show, *this);
   std::vector<std::string> buf_strs;
   for (size_t i = 0; i < std::min(max_buffers_to_show, peak_buffers.size());
        ++i) {
@@ -1772,7 +1784,7 @@ std::string BufferAssignment::BufferInfoString() const {
   // Sort the buffers by Id.
   std::vector<std::pair<const HloValue*, BufferAllocation::OffsetSize>> buffers;
   for (const BufferAllocation& allocation : allocations_) {
-    absl::c_copy(allocation.assigned_buffers(), std::back_inserter(buffers));
+    absl::c_copy(assigned_buffers(allocation), std::back_inserter(buffers));
   }
   absl::c_sort(
       buffers,
@@ -1878,16 +1890,45 @@ void BufferAssignment::ToProto(BufferAssignmentProto* proto) const {
   }
   proto->mutable_buffer_allocations()->Reserve(Allocations().size());
   proto->mutable_peak_buffers()->Reserve(Allocations().size());
+  using Entry = std::pair<const HloValue* const, BufferAllocation::OffsetSize>;
   for (const BufferAllocation& allocation : Allocations()) {
+    const AllocationValues& vals = values(allocation);
     BufferAllocationProto proto_allocation = allocation.ToProto();
+    std::vector<const Entry*> sorted;
+    sorted.reserve(vals.assigned_buffers.size());
+    // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+    for (const auto& kv : vals.assigned_buffers) {
+      sorted.push_back(&kv);
+    }
+    absl::c_sort(sorted, [](const Entry* a, const Entry* b) {
+      return a->first->id() < b->first->id();
+    });
+    // Although assigned buffers now live in `BufferAssignment` rather than
+    // `BufferAllocation`, we still serialize them inside
+    // `BufferAllocationProto` because external consumers (e.g. XProf,
+    // `ComputePeakMemorySizes`) read `BufferAllocationProto.assigned` directly
+    // and AOT requires forward/backward compatibility.
+    // TODO(b/530831203): Consider migrating `assigned` to
+    // `BufferAssignmentProto` via a staged dual-read/dual-write rollout.
+    proto_allocation.mutable_assigned()->Reserve(sorted.size());
+    for (const Entry* ptr : sorted) {
+      const auto& buffer_offset_size = *ptr;
+      BufferAllocationProto::Assigned* proto_assigned =
+          proto_allocation.add_assigned();
+      proto_assigned->set_logical_buffer_id(buffer_offset_size.first->id());
+      proto_assigned->set_offset(buffer_offset_size.second.offset);
+      proto_assigned->set_size(buffer_offset_size.second.size);
+      proto_assigned->set_element_type(
+          buffer_offset_size.first->shape().element_type());
+    }
     proto->add_buffer_allocations()->Swap(&proto_allocation);
-    for (const HeapSimulatorTrace& heap_trace : allocation.HeapTraces()) {
+    for (const HeapSimulatorTrace& heap_trace : vals.heap_traces) {
       *proto->add_heap_simulator_traces() = heap_trace;
     }
     BufferAssignmentProto::PeakBuffers* proto_peak_buffers =
         proto->add_peak_buffers();
     proto_peak_buffers->set_index(allocation.index_);
-    for (const auto& buffer : allocation.peak_buffers_) {
+    for (const auto& buffer : vals.peak_buffers) {
       proto_peak_buffers->add_logical_buffer_ids(buffer->id());
     }
   }
@@ -1900,6 +1941,15 @@ MemoryUsageReportProto BufferAssignment::GetMemoryUsageReportProto(
   absl::flat_hash_map<int64_t, std::vector<const BufferAllocation*>>
       allocations_by_color;
   for (const BufferAllocation& allocation : allocations_) {
+    // GatherComputationsByAllocationType marks `to_apply` subcomputations of
+    // ops like reduce, sort, map, and custom-call (including `HostExecute`
+    // host-offload computations whose parameters can be full tensors) as
+    // `is_thread_local`. Their BufferAllocations bypass HeapSimulator and are
+    // never materialized in global device memory (matching
+    // ComputeTotalAllocationBytes and backend allocators).
+    if (allocation.is_thread_local()) {
+      continue;
+    }
     allocations_by_color[allocation.color()].push_back(&allocation);
   }
 
@@ -1951,10 +2001,11 @@ MemoryUsageReportProto BufferAssignment::GetMemoryUsageReportProto(
       }
 
       entry->set_hlo_text(
-          allocation->MemoryUsageReport("  ", percentile, more_than_k));
+          MemoryUsageReport(*allocation, "  ", percentile, more_than_k));
 
       for (const std::pair<const HloValue* const, BufferAllocation::OffsetSize>&
-               buffer_entry : allocation->assigned_buffers()) {
+               // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+               buffer_entry : assigned_buffers(*allocation)) {
         entry->add_defining_positions(
             buffer_entry.first->defining_position().ToString());
       }
@@ -1997,6 +2048,34 @@ absl::StatusOr<std::unique_ptr<BufferAssignment>> BufferAssignment::FromProto(
   // Process each buffer allocation entry in the proto to create a new
   // allocation.
   for (const auto& alloc_proto : proto.buffer_allocations()) {
+    if (alloc_proto.is_persistent()) {
+      TF_RET_CHECK(alloc_proto.size() > 0)
+          << "Persistent allocation " << alloc_proto.index()
+          << " size must be positive, got " << alloc_proto.size();
+      TF_RET_CHECK(alloc_proto.color() == Layout::kDefaultMemorySpace)
+          << "Unsupported persistent allocation color " << alloc_proto.color()
+          << " for allocation " << alloc_proto.index();
+      TF_RET_CHECK(alloc_proto.initial_data().empty() ||
+                   static_cast<int64_t>(alloc_proto.initial_data().size()) ==
+                       alloc_proto.size())
+          << "Persistent allocation " << alloc_proto.index()
+          << " initial_data has " << alloc_proto.initial_data().size()
+          << " bytes, expected " << alloc_proto.size();
+      TF_RET_CHECK(alloc_proto.assigned().empty())
+          << "Persistent allocation " << alloc_proto.index()
+          << " must not have assigned logical buffers";
+      TF_RET_CHECK(!alloc_proto.is_thread_local() && !alloc_proto.is_tuple() &&
+                   !alloc_proto.is_constant() &&
+                   !alloc_proto.is_entry_computation_parameter() &&
+                   !alloc_proto.maybe_live_out())
+          << "Persistent allocation " << alloc_proto.index()
+          << " has incompatible allocation flags";
+    } else {
+      TF_RET_CHECK(alloc_proto.initial_data().empty())
+          << "Non-persistent allocation " << alloc_proto.index()
+          << " must not have initial_data";
+    }
+
     BufferAllocation* allocation = buffer_assignment->NewEmptyAllocation(
         alloc_proto.size(), alloc_proto.color());
 
@@ -2009,6 +2088,12 @@ absl::StatusOr<std::unique_ptr<BufferAssignment>> BufferAssignment::FromProto(
     allocation->set_is_thread_local(alloc_proto.is_thread_local());
     allocation->set_is_tuple(alloc_proto.is_tuple());
     allocation->set_constant(alloc_proto.is_constant());
+    allocation->set_persistent(alloc_proto.is_persistent());
+    if (!alloc_proto.initial_data().empty()) {
+      allocation->set_initial_data(
+          std::vector<uint8_t>(alloc_proto.initial_data().begin(),
+                               alloc_proto.initial_data().end()));
+    }
 
     // If allocation corresponds to an entry computation parameter, copy
     // parameter properties to a BufferAllocation.
@@ -2044,11 +2129,12 @@ absl::StatusOr<std::unique_ptr<BufferAssignment>> BufferAssignment::FromProto(
     int64_t i = peak_buffers_proto.index();
     TF_RET_CHECK(i >= 0 && i < buffer_assignment->Allocations().size());
     BufferAllocation* allocation = &buffer_assignment->allocations_[i];
+    AllocationValues& vals = buffer_assignment->mutable_values(allocation);
 
     for (const auto& id : peak_buffers_proto.logical_buffer_ids()) {
       auto it = id_to_logical_buffer.find(id);
       TF_RET_CHECK(it != id_to_logical_buffer.end());
-      allocation->peak_buffers_.push_back(it->second);
+      vals.peak_buffers.push_back(it->second);
     }
   }
 
@@ -2069,13 +2155,13 @@ void BufferAssignment::Finalize() {
   live_ranges_by_value_id_.clear();
   live_ranges_by_value_id_.shrink_to_fit();
 
-  for (BufferAllocation& allocation : allocations_) {
-    allocation.heap_traces_.clear();
-    allocation.heap_traces_.shrink_to_fit();
-    allocation.assigned_values_.clear();
-    allocation.assigned_values_.shrink_to_fit();
-    allocation.assigned_live_ranges_.clear();
-    allocation.assigned_live_ranges_.shrink_to_fit();
+  for (AllocationValues& vals : allocation_values_) {
+    vals.heap_traces.clear();
+    vals.heap_traces.shrink_to_fit();
+    vals.assigned_values.clear();
+    vals.assigned_values.shrink_to_fit();
+    vals.assigned_live_ranges.clear();
+    vals.assigned_live_ranges.shrink_to_fit();
   }
 }
 
@@ -2102,9 +2188,56 @@ absl::StatusOr<std::unique_ptr<BufferAssignment>> BufferAssigner::Run(
                                    std::move(color_alignment));
 }
 
+absl::Status BufferAssigner::PrecomputeFixedOffsets(
+    const HloAliasAnalysis& alias_analysis) {
+  fixed_offset_for_buffer_.clear();
+  if (!opts_.fixed_offset.has_value()) {
+    return absl::OkStatus();
+  }
+
+  const auto& buffers = alias_analysis.buffers();
+  for (const HloBuffer& buffer : buffers) {
+    std::optional<int64_t> req_offset;
+    for (const HloValue* val : buffer.values()) {
+      std::optional<int64_t> offset = (*opts_.fixed_offset)(
+          alias_analysis, val->instruction(), val->index());
+      if (offset.has_value()) {
+        if (*offset < 0) {
+          return Internal("Negative fixed offset %d for buffer %s", *offset,
+                          buffer.ToString());
+        }
+        if (req_offset.has_value() && *req_offset != *offset) {
+          return Internal(
+              "Conflicting fixed offset requirements for buffer %s: %d vs %d",
+              buffer.ToString(), *req_offset, *offset);
+        }
+        req_offset = offset;
+      }
+    }
+    if (req_offset.has_value()) {
+      if (fixed_offset_for_buffer_.empty()) {
+        fixed_offset_for_buffer_.assign(buffers.size(), std::nullopt);
+      }
+      fixed_offset_for_buffer_[buffer.id()] = req_offset;
+    }
+  }
+  return absl::OkStatus();
+}
+
+std::optional<int64_t> BufferAssigner::GetRequiredFixedOffset(
+    const HloBuffer& hlo_buffer) const {
+  if (fixed_offset_for_buffer_.empty()) {
+    return std::nullopt;
+  }
+  DCHECK_GE(hlo_buffer.id(), 0);
+  DCHECK_LT(static_cast<size_t>(hlo_buffer.id()),
+            fixed_offset_for_buffer_.size());
+  return fixed_offset_for_buffer_[hlo_buffer.id()];
+}
+
 bool BufferAssigner::LiveRangeInterferes(
-    const HloValue* buffer1, BufferAllocation::ValueLiveRange live_range1,
-    const HloValue* buffer2, BufferAllocation::ValueLiveRange live_range2,
+    const HloValue* buffer1, BufferAssignment::ValueLiveRange live_range1,
+    const HloValue* buffer2, BufferAssignment::ValueLiveRange live_range2,
     BufferAssignment* assignment) {
   DCHECK((assignment->hlo_live_range().total_order_scheduled()));
 
@@ -2179,11 +2312,12 @@ bool BufferAssigner::LiveRangeInterferes(
 bool BufferAssigner::HasLiveRangeInterference(
     const BufferAllocation& allocation, const HloBuffer& hlo_buffer,
     BufferAssignment* assignment) {
-  const auto& assigned_live_ranges = allocation.assigned_live_ranges_;
-  const auto& assigned_values = allocation.assigned_values_;
+  const auto& vals = assignment->values(allocation);
+  const auto& assigned_live_ranges = vals.assigned_live_ranges;
+  const auto& assigned_values = vals.assigned_values;
   const size_t num_assigned = assigned_live_ranges.size();
   for (const HloValue* new_value : hlo_buffer.values()) {
-    const BufferAllocation::ValueLiveRange new_lr =
+    const BufferAssignment::ValueLiveRange new_lr =
         assignment->GetValueLiveRange(new_value->id());
     DCHECK_GE(new_lr.start, 0)
         << "Buffer doesn't have a proper live range:" << new_value->ToString();
@@ -2269,6 +2403,20 @@ absl::StatusOr<bool> BufferAssigner::MaybeAssignBuffer(
     return false;
   }
 
+  // Keep non-live-out buffers separate from non-parameter-aliased live-out
+  // allocations. Because every non-parameter-aliased allocation is then purely
+  // live-out or purely non-live-out, checking both flags covers both
+  // directions.
+  if (opts_.isolate_temps_from_non_donated_outputs &&
+      !allocation->is_parameter_aliased_with_output() &&
+      buffer_lives_out != allocation->maybe_live_out()) {
+    VLOG(4) << "Can't assign: buffer " << hlo_buffer
+            << " (live_out=" << buffer_lives_out << ") into allocation #"
+            << allocation->index()
+            << " (maybe_live_out=" << allocation->maybe_live_out() << ")";
+    return false;
+  }
+
   if (opts_.must_not_live_out.has_value()) {
     if (allocation->maybe_live_out()) {
       // If a buffer maybe live out, the allocation cannot contain any node
@@ -2295,12 +2443,44 @@ absl::StatusOr<bool> BufferAssigner::MaybeAssignBuffer(
     }
   }
 
+  const auto& vals = assignment->values(*allocation);
+  int64_t target_offset = 0;
+  if (!fixed_offset_for_buffer_.empty()) {
+    if (std::optional<int64_t> req_offset = GetRequiredFixedOffset(hlo_buffer);
+        req_offset.has_value()) {
+      target_offset = *req_offset;
+      if (target_offset + buffer_size > allocation->size()) {
+        VLOG(4) << "Can't assign: buffer at fixed offset " << target_offset
+                << " of size " << buffer_size << " exceeds allocation size "
+                << allocation->size();
+        return false;
+      }
+      if (!vals.assigned_buffers.empty()) {
+        if (vals.has_non_fixed_offset_buffer) {
+          VLOG(4) << "Can't assign: allocation contains non-fixed offset "
+                  << "buffer, fixed offset buffer " << hlo_buffer
+                  << " cannot reuse it.";
+          return false;
+        }
+        if (!vals.all_buffers_at_same_offset ||
+            vals.common_offset != target_offset) {
+          VLOG(4) << "Can't assign: allocation has buffer at offset different "
+                  << "from required fixed offset " << target_offset;
+          return false;
+        }
+      }
+    } else if (vals.has_fixed_offset_buffer()) {
+      VLOG(4) << "Can't assign: allocation contains fixed offset buffer, "
+              << "non-fixed buffer " << hlo_buffer << " cannot reuse it.";
+      return false;
+    }
+  }
   if (assignment->hlo_live_range().total_order_scheduled()) {
     if (HasLiveRangeInterference(*allocation, hlo_buffer, assignment)) {
       return false;
     }
   } else {
-    for (const HloValue* assigned_buffer : allocation->assigned_values_) {
+    for (const HloValue* assigned_buffer : vals.assigned_values) {
       for (const HloValue* new_value : new_values) {
         if (assignment->hlo_ordering().MayInterfere(
                 *assigned_buffer, *new_value, assignment->dataflow_analysis(),
@@ -2332,7 +2512,7 @@ absl::StatusOr<bool> BufferAssigner::MaybeAssignBuffer(
   for (const HloValue* new_value : new_values) {
     if (new_value->instruction()->opcode() == HloOpcode::kCopy) {
       const HloInstruction* copy_operand = new_value->instruction()->operand(0);
-      for (const HloValue* assigned_buffer : allocation->assigned_values_) {
+      for (const HloValue* assigned_buffer : vals.assigned_values) {
         for (const HloPosition& assigned_buffer_position :
              assigned_buffer->positions()) {
           if (assigned_buffer_position.instruction == copy_operand) {
@@ -2341,66 +2521,6 @@ absl::StatusOr<bool> BufferAssigner::MaybeAssignBuffer(
                     << new_value->ToShortString();
             return false;
           }
-        }
-      }
-    }
-  }
-
-  int64_t target_offset = 0;
-  if (opts_.fixed_offset.has_value()) {
-    std::optional<int64_t> req_offset;
-    for (const HloValue* val : hlo_buffer.values()) {
-      std::optional<int64_t> offset = (*opts_.fixed_offset)(
-          assignment->alias_analysis(), val->instruction(), val->index());
-      if (offset.has_value()) {
-        if (req_offset.has_value() && *req_offset != *offset) {
-          return Internal(
-              "Conflicting fixed offset requirements for buffer %s: %d vs %d",
-              hlo_buffer.ToString(), *req_offset, *offset);
-        }
-        req_offset = offset;
-      }
-    }
-    if (req_offset.has_value()) {
-      target_offset = *req_offset;
-      if (target_offset < 0 ||
-          target_offset + buffer_size > allocation->size()) {
-        return false;
-      }
-      // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
-      for (const auto& buffer_offset_size : allocation->assigned_buffers()) {
-        const HloValue* val = buffer_offset_size.first;
-        const HloBuffer& exist_buffer =
-            assignment->alias_analysis().GetBufferContainingValue(*val);
-        bool exist_has_fixed_offset = absl::c_any_of(
-            exist_buffer.values(), [&](const HloValue* exist_val) {
-              return (*opts_.fixed_offset)(assignment->alias_analysis(),
-                                           exist_val->instruction(),
-                                           exist_val->index())
-                  .has_value();
-            });
-        if (!exist_has_fixed_offset) {
-          VLOG(4) << "Can't assign: allocation contains non-fixed offset "
-                  << "buffer, fixed offset buffer " << hlo_buffer
-                  << " cannot reuse it.";
-          return false;
-        }
-        int64_t exist_offset = buffer_offset_size.second.offset;
-        if (exist_offset != target_offset) {
-          VLOG(4) << "Can't assign: allocation has buffer at offset "
-                  << exist_offset << ", but required fixed offset is "
-                  << target_offset;
-          return false;
-        }
-      }
-    } else {
-      for (const HloValue* val : allocation->assigned_values_) {
-        if ((*opts_.fixed_offset)(assignment->alias_analysis(),
-                                  val->instruction(), val->index())
-                .has_value()) {
-          VLOG(4) << "Can't assign: allocation contains fixed offset buffer, "
-                  << "non-fixed buffer " << hlo_buffer << " cannot reuse it.";
-          return false;
         }
       }
     }
@@ -2527,14 +2647,8 @@ bool BufferAssigner::DelayTemporaryBufferAssignment(
   // Buffers requiring a fixed offset must not be delayed to heap simulation
   // because the heap simulator packs temporary buffers into dynamic offsets
   // based on live-range intervals without honoring fixed offset requirements.
-  if (opts_.fixed_offset.has_value()) {
-    for (const HloValue* hlo_value : hlo_buffer->values()) {
-      if ((*opts_.fixed_offset)(assignment->alias_analysis(),
-                                hlo_value->instruction(), hlo_value->index())
-              .has_value()) {
-        return false;
-      }
-    }
+  if (GetRequiredFixedOffset(*hlo_buffer).has_value()) {
+    return false;
   }
 
   bool all_computations_have_sequential_order = true;
@@ -2610,25 +2724,8 @@ absl::Status BufferAssigner::AssignSingleHloBuffer(
   }
 
   if (!assignment->HasAllocation(*hlo_buffer)) {
-    int64_t target_offset = 0;
-    if (opts_.fixed_offset.has_value()) {
-      std::optional<int64_t> req_offset;
-      for (const HloValue* val : hlo_buffer->values()) {
-        std::optional<int64_t> offset = (*opts_.fixed_offset)(
-            assignment->alias_analysis(), val->instruction(), val->index());
-        if (offset.has_value()) {
-          if (req_offset.has_value() && *req_offset != *offset) {
-            return Internal(
-                "Conflicting fixed offset requirements for buffer %s: %d vs %d",
-                hlo_buffer->ToString(), *req_offset, *offset);
-          }
-          req_offset = offset;
-        }
-      }
-      if (req_offset.has_value()) {
-        target_offset = *req_offset;
-      }
-    }
+    const int64_t target_offset =
+        GetRequiredFixedOffset(*hlo_buffer).value_or(0);
     ABSL_ASSIGN_OR_RETURN(
         BufferAllocation * allocation,
         assignment->NewAllocation(*hlo_buffer, buffer_size, target_offset));
@@ -2758,15 +2855,15 @@ absl::Status BufferAssigner::AssignBuffersForGlobalComputations(
 
   using Comparator = absl::AnyInvocable<std::optional<bool>(
       const HloBuffer* a, const HloBuffer* b)>;
-  auto size_of = absl::bind_front(&BufferAssignment::HloBufferSize, assignment);
-  Comparator compare_size = absl::bind_front(CompareSize, size_of);
-  Comparator compare_live_out = absl::bind_front(CompareLiveOut, assignment);
+  auto size_of = std::bind_front(&BufferAssignment::HloBufferSize, assignment);
+  Comparator compare_size = std::bind_front(CompareSize, size_of);
+  Comparator compare_live_out = std::bind_front(CompareLiveOut, assignment);
   Comparator compare_position =
-      absl::bind_front(ComparePosition, &post_order_position);
+      std::bind_front(ComparePosition, &post_order_position);
   std::vector<int64_t> min_start_cache(assignment->num_buffer_ids(),
                                        kUninitializedStartTime);
   Comparator compare_live_range_start =
-      absl::bind_front(CompareLiveRangeStart, assignment, &min_start_cache);
+      std::bind_front(CompareLiveRangeStart, assignment, &min_start_cache);
   BufferOrder buffer_order = opts_.buffer_order;
   if (algorithm ==
       buffer_assignment::
@@ -2775,18 +2872,11 @@ absl::Status BufferAssigner::AssignBuffersForGlobalComputations(
   }
 
   auto has_fixed_offset = [&](const HloBuffer* buffer) {
-    if (!opts_.fixed_offset.has_value()) {
-      return false;
-    }
-    return absl::c_any_of(buffer->values(), [&](const HloValue* val) {
-      return (*opts_.fixed_offset)(alias_analysis, val->instruction(),
-                                   val->index())
-          .has_value();
-    });
+    return GetRequiredFixedOffset(*buffer).has_value();
   };
 
   std::vector<Comparator> comparators;
-  if (opts_.fixed_offset.has_value()) {
+  if (!fixed_offset_for_buffer_.empty()) {
     comparators.push_back(
         [&](const HloBuffer* a, const HloBuffer* b) -> std::optional<bool> {
           bool a_fixed = has_fixed_offset(a);
@@ -2873,7 +2963,11 @@ BufferAssigner::SplitBuffersByColor(
     const flat_hash_set<const HloValue*>& buffers) const {
   flat_hash_map<LogicalBuffer::Color, flat_hash_set<const HloValue*>> color_map;
   for (auto buffer : buffers) {
-    color_map[buffer->color()].insert(buffer);
+    LogicalBuffer::Color color = buffer->color();
+    if (opts_.temp_buffer_color.has_value() && color == 0) {
+      color = *opts_.temp_buffer_color;
+    }
+    color_map[color].insert(buffer);
   }
   return color_map;
 }
@@ -2990,13 +3084,7 @@ absl::StatusOr<int64_t> BufferAssigner::ReuseCompatibleTempHeaps(
     if (allocation.color() != buffer_color &&
         allocation.IsPreallocatedTempBuffer() &&
         opts_.can_use_allocation(buffer_color, allocation.color())) {
-      if (opts_.fixed_offset.has_value() &&
-          absl::c_any_of(allocation.assigned_buffers(), [&](const auto& entry) {
-            const HloValue* val = entry.first;
-            return (*opts_.fixed_offset)(assignment->alias_analysis(),
-                                         val->instruction(), val->index())
-                .has_value();
-          })) {
+      if (assignment->values(allocation).has_fixed_offset_buffer()) {
         continue;
       }
       destinations.push_back(&allocation);
@@ -3018,6 +3106,9 @@ absl::StatusOr<int64_t> BufferAssigner::ReuseCompatibleTempHeaps(
     if (!inserted) {
       continue;
     }
+    if (GetRequiredFixedOffset(hlo_buffer).has_value()) {
+      continue;
+    }
 
     // We can only move a buffer as a whole (all its aliased values together),
     // because the values share storage by construction. A buffer is movable
@@ -3035,15 +3126,10 @@ absl::StatusOr<int64_t> BufferAssigner::ReuseCompatibleTempHeaps(
               assignment->alias_analysis(), *buffer_value)) {
         return false;
       }
-      if (opts_.fixed_offset.has_value() &&
-          (*opts_.fixed_offset)(assignment->alias_analysis(),
-                                buffer_value->instruction(),
-                                buffer_value->index())
-              .has_value()) {
-        return false;
-      }
       return values->contains(buffer_value) &&
-             buffer_value->color() == buffer_color &&
+             (buffer_value->color() == buffer_color ||
+              (opts_.temp_buffer_color == buffer_color &&
+               buffer_value->color() == 0)) &&
              live_ranges.contains(buffer_value);
     };
 
@@ -3089,7 +3175,8 @@ absl::StatusOr<int64_t> BufferAssigner::ReuseCompatibleTempHeaps(
     // because the candidate can safely reuse their storage.
     std::vector<BufferAllocation::OffsetSize> blocking;
     for (const auto& [assigned_value, offset_size] :
-         allocation.assigned_buffers()) {
+         // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+         assignment->assigned_buffers(allocation)) {
       if (candidate_interferes_with(candidate, assigned_value)) {
         blocking.push_back(offset_size);
       }
@@ -3116,7 +3203,8 @@ absl::StatusOr<int64_t> BufferAssigner::ReuseCompatibleTempHeaps(
           assignment->AddAssignment(allocation, *candidate.hlo_buffer,
                                     placement->offset, candidate.size));
       for (const HloValue* value : candidate.hlo_buffer->values()) {
-        allocation->cross_color_buffers_.push_back(value);
+        assignment->mutable_values(allocation)
+            .cross_color_buffers.push_back(value);
         values->erase(value);
       }
       VLOG(2) << "Reused temp allocation #" << allocation->index() << " (color "
@@ -3130,6 +3218,174 @@ absl::StatusOr<int64_t> BufferAssigner::ReuseCompatibleTempHeaps(
   return placed_buffers;
 }
 
+namespace {
+
+// Collects every HloInstruction pointer currently in `module` for membership
+// validation of preset trace positions.
+absl::flat_hash_set<const HloInstruction*> CollectModuleInstructions(
+    const HloModule& module) {
+  absl::flat_hash_set<const HloInstruction*> instructions;
+  for (const HloComputation* computation : module.computations()) {
+    for (const HloInstruction* instruction : computation->instructions()) {
+      instructions.insert(instruction);
+    }
+  }
+  return instructions;
+}
+
+// Validates and resolves an old preset trace buffer ID to its current
+// HloValue::Id using `buffer_id_to_position`, caching lookups in `id_cache`.
+// Requires ValueIsDefinedAt except on kWhile, kConditional, and kParameter ops
+// where OptimizePhiValues can collapse a trivial phi to a single value.
+absl::StatusOr<int64_t> ResolvePresetTraceBufferId(
+    int64_t old_id,
+    const absl::flat_hash_map<int64_t, HloPosition>& buffer_id_to_position,
+    LogicalBuffer::Color color, const HloDataflowAnalysis& dataflow,
+    const absl::flat_hash_set<const HloInstruction*>& module_instructions,
+    absl::flat_hash_map<int64_t, int64_t>& id_cache) {
+  if (auto cached = id_cache.find(old_id); cached != id_cache.end()) {
+    return cached->second;
+  }
+  auto it = buffer_id_to_position.find(old_id);
+  TF_RET_CHECK(it != buffer_id_to_position.end())
+      << "Missing preset trace position for buffer_id " << old_id;
+  const HloPosition& pos = it->second;
+  TF_RET_CHECK(module_instructions.contains(pos.instruction))
+      << "Preset trace position references instruction not in module";
+  TF_RET_CHECK(ShapeUtil::IndexIsValid(pos.instruction->shape(), pos.index))
+      << "Invalid shape index " << pos.index << " for preset trace position on "
+      << pos.instruction->ToString();
+  const HloValue* value = nullptr;
+  if (dataflow.ValueIsDefinedAt(pos.instruction, pos.index)) {
+    value = &dataflow.GetValueDefinedAt(pos.instruction, pos.index);
+  } else {
+    const HloOpcode opcode = pos.instruction->opcode();
+    TF_RET_CHECK(opcode == HloOpcode::kWhile ||
+                 opcode == HloOpcode::kConditional ||
+                 opcode == HloOpcode::kParameter)
+        << "Expected HloValue definition at preset trace position "
+        << pos.ToString();
+    const HloValueSet& value_set =
+        dataflow.GetValueSet(pos.instruction, pos.index);
+    TF_RET_CHECK(value_set.values().size() == 1)
+        << "Expected unique HloValue at preset trace position "
+        << pos.ToString() << ", got " << value_set.values().size();
+    value = &value_set.GetUniqueValue();
+  }
+  TF_RET_CHECK(value->has_color())
+      << "Expected colored HloValue at preset trace position "
+      << pos.ToString();
+  TF_RET_CHECK(value->color() == color)
+      << "Preset trace color mismatch at " << pos.ToString() << ": expected "
+      << color << ", got " << value->color();
+  id_cache.emplace(old_id, value->id());
+  return value->id();
+}
+
+// Tracks liveness and sharing state for one remapped HloValue::Id so collapsed
+// trivial phi events do not double count allocations or create self sharing.
+struct RemappedBufferState {
+  bool live = false;
+  int64_t live_sharers = 0;
+  int64_t dropped_frees = 0;
+  std::optional<int64_t> root;
+};
+
+// Applies one remapped trace event to `states`, rewriting self sharing
+// SHARE_WITH events to ALLOC when the buffer is free. Returns false when the
+// event is a nested reacquisition or its matching FREE and should be dropped.
+bool ApplyRemappedTraceEvent(
+    HeapSimulatorTrace::Event& event, std::optional<int64_t> new_canonical_id,
+    absl::flat_hash_map<int64_t, RemappedBufferState>& states) {
+  const int64_t new_buffer_id = event.buffer_id();
+  // A buffer whose memory is held by a live sharer is never reacquired, so
+  // roots never become sharers and one hop reaches the root.
+  std::optional<int64_t> root;
+  if (new_canonical_id.has_value()) {
+    auto it = states.find(*new_canonical_id);
+    root = it != states.end() && it->second.root.has_value()
+               ? *it->second.root
+               : *new_canonical_id;
+  }
+  RemappedBufferState& state = states[new_buffer_id];
+  if (event.kind() == HeapSimulatorTrace::Event::FREE) {
+    if (state.dropped_frees > 0) {
+      --state.dropped_frees;
+      return false;
+    }
+    const std::optional<int64_t> held_root = state.root;
+    state.live = false;
+    state.root.reset();
+    if (held_root.has_value()) {
+      --states.at(*held_root).live_sharers;
+    }
+    return true;
+  }
+  if (state.live || state.live_sharers > 0) {
+    ++state.dropped_frees;
+    return false;
+  }
+  state.live = true;
+  if (root == new_buffer_id) {
+    event.set_kind(HeapSimulatorTrace::Event::ALLOC);
+    event.clear_share_with_canonical_id();
+  } else if (root.has_value()) {
+    event.set_share_with_canonical_id(*new_canonical_id);
+    state.root = root;
+    ++states[*root].live_sharers;
+  }
+  return true;
+}
+
+// Remaps `buffer_id` and `share_with_canonical_id` in `trace` from preset
+// assignment IDs to current HloValue IDs in `assignment`, validating module
+// membership, shape index, value definition, and `color` via
+// `buffer_id_to_position`. Lazily populates `module_instructions` on first use.
+//
+// Collapsed trivial phis can map multiple old IDs onto one new ID, nesting
+// ALLOC and FREE events or making a SHARE_WITH resolve to its own buffer.
+// Because XProf adds the buffer size on every ALLOC and ComputePeakMemoryImpl
+// rejects self sharing, reacquisitions while a buffer or a live sharer still
+// holds memory are dropped with their matching FREE, and direct self sharing on
+// a freed buffer is rewritten to ALLOC.
+absl::StatusOr<HeapSimulatorTrace> RemapPresetHeapTrace(
+    const HeapSimulatorTrace& trace,
+    const absl::flat_hash_map<int64_t, HloPosition>& buffer_id_to_position,
+    LogicalBuffer::Color color, const BufferAssignment& assignment,
+    std::optional<absl::flat_hash_set<const HloInstruction*>>&
+        module_instructions) {
+  if (!module_instructions.has_value()) {
+    module_instructions = CollectModuleInstructions(assignment.module());
+  }
+  HeapSimulatorTrace remapped_trace = trace;
+  remapped_trace.clear_events();
+  const HloDataflowAnalysis& dataflow = assignment.dataflow_analysis();
+  absl::flat_hash_map<int64_t, int64_t> id_cache;
+  absl::flat_hash_map<int64_t, RemappedBufferState> states;
+  for (const HeapSimulatorTrace::Event& old_event : trace.events()) {
+    HeapSimulatorTrace::Event event = old_event;
+    ABSL_ASSIGN_OR_RETURN(int64_t new_buffer_id,
+                          ResolvePresetTraceBufferId(
+                              event.buffer_id(), buffer_id_to_position, color,
+                              dataflow, *module_instructions, id_cache));
+    event.set_buffer_id(new_buffer_id);
+    std::optional<int64_t> new_canonical_id;
+    if (event.kind() == HeapSimulatorTrace::Event::SHARE_WITH) {
+      ABSL_ASSIGN_OR_RETURN(
+          new_canonical_id,
+          ResolvePresetTraceBufferId(event.share_with_canonical_id(),
+                                     buffer_id_to_position, color, dataflow,
+                                     *module_instructions, id_cache));
+    }
+    if (ApplyRemappedTraceEvent(event, new_canonical_id, states)) {
+      *remapped_trace.add_events() = std::move(event);
+    }
+  }
+  return remapped_trace;
+}
+
+}  // namespace
+
 absl::Status BufferAssigner::AssignPresetBuffers(
     absl::flat_hash_set<const HloBuffer*>* assigned_buffers,
     BufferAssignment* assignment,
@@ -3137,6 +3393,10 @@ absl::Status BufferAssigner::AssignPresetBuffers(
   if (!opts_.preset_assignments) {
     return absl::OkStatus();
   }
+
+  // Populated lazily if an active preset color has both trace events and
+  // position mappings, so dangling HloInstruction* entries fail cleanly.
+  std::optional<absl::flat_hash_set<const HloInstruction*>> module_instructions;
 
   // Create an allocation for each preset color.
   absl::flat_hash_map<LogicalBuffer::Color, BufferAllocation*>
@@ -3151,8 +3411,20 @@ absl::Status BufferAssigner::AssignPresetBuffers(
         color,
         assignment->NewEmptyAllocation(color_and_info.second.size, color));
     BufferAllocation* inserted_allocation = inserted.first->second;
-    inserted_allocation->AddHeapTrace(
-        color_and_info.second.heap_simulator_trace);
+    const auto& buffer_id_to_position =
+        color_and_info.second.buffer_id_to_position;
+    if (buffer_id_to_position.empty() ||
+        color_and_info.second.heap_simulator_trace.events().empty()) {
+      assignment->AddHeapTrace(inserted_allocation,
+                               color_and_info.second.heap_simulator_trace);
+    } else {
+      ABSL_ASSIGN_OR_RETURN(
+          HeapSimulatorTrace remapped_trace,
+          RemapPresetHeapTrace(color_and_info.second.heap_simulator_trace,
+                               buffer_id_to_position, color, *assignment,
+                               module_instructions));
+      assignment->AddHeapTrace(inserted_allocation, std::move(remapped_trace));
+    }
     VLOG(3) << "Created preset buffer allocation "
             << inserted_allocation->index()
             << ", color: " << inserted_allocation->color()
@@ -3176,8 +3448,8 @@ absl::Status BufferAssigner::AssignPresetBuffers(
       CHECK(preset_allocations_iter != preset_allocations.end())
           << "No preset value allocation for color " << value->color()
           << " for " << value->ToShortString() << " found.";
-      ABSL_RETURN_IF_ERROR(preset_allocations_iter->second->AddAssignment(
-          *value, chunk.offset, chunk.size,
+      ABSL_RETURN_IF_ERROR(assignment->AddAssignmentToAllocation(
+          preset_allocations_iter->second, *value, chunk.offset, chunk.size,
           assignment->GetValueLiveRange(value->id())));
     }
 
@@ -3210,15 +3482,12 @@ absl::Status BufferAssigner::AssignBuffersWithSequentialOrdering(
   auto get_heap_algorithm = [&](int64_t alignment, LogicalBuffer::Color color)
       -> std::unique_ptr<HeapAlgorithm<HloValue>> {
     uint64_t page_size = assignment->module().config().page_size_kib() * 1024;
-    if (page_size > 0 && (color == LogicalBuffer::Color(0) ||
-                          color == LogicalBuffer::Color(1))) {
+    if (page_size > 0 && color == BufferAssignment::kPagingColor) {
       // Check that all buffers that are assigned fit in the page size. This is
       // a requirement for multi-page buffer assignment.
       absl::c_for_each(buffers_to_assign_sequentially, [&](const auto& pair) {
         absl::c_for_each(pair.second, [&](const HloValue* hlo_value) {
-          if ((hlo_value->shape().has_layout()
-                   ? hlo_value->shape().layout().memory_space()
-                   : 0) == color &&
+          if (hlo_value->color() == color &&
               !assignment->alias_analysis().ValueLivesOut(*hlo_value)) {
             uint64_t size = assignment->buffer_size_(*hlo_value);
             CHECK_LE(size, page_size)
@@ -3388,12 +3657,15 @@ namespace {
 // maximal liveness in the given heap trace. LogicalBuffers are (stabily)
 // sorted by id.
 std::vector<const HloValue*> ComputePeakMemoryLogicalBuffers(
-    const BufferAllocation& allocation, const HeapSimulatorTrace& heap_trace) {
+    const absl::flat_hash_map<const HloValue*, BufferAllocation::OffsetSize>&
+        assigned_buffers,
+    const HeapSimulatorTrace& heap_trace) {
   // Create a map from LogicalBuffer::Id to LogicalBuffer* for the logical
   // buffers in this allocation.
   absl::flat_hash_map<BufferValue::Id, const HloValue*> id_to_value;
   absl::flat_hash_map<const HloValue*, int64_t> buffer_sizes;
-  for (const auto& pair : allocation.assigned_buffers()) {
+  // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
+  for (const auto& pair : assigned_buffers) {
     const HloValue* value = pair.first;
     const BufferAllocation::OffsetSize& offset_size = pair.second;
     id_to_value[value->id()] = value;
@@ -3480,7 +3752,7 @@ std::vector<const HloValue*> ComputePeakMemoryLogicalBuffers(
     if (delta > 0) {
       InsertOrDie(&live_values, value);
     } else if (delta < 0) {
-      CHECK(ContainsKey(live_values, value));
+      CHECK(live_values.contains(value));
       live_values.erase(value);
     }
     live_size += delta;
@@ -3588,23 +3860,27 @@ absl::Status BufferAssigner::AssignBuffersFromHeapSimulator(
        result.heap_results) {
     BufferAllocation* allocation =
         assignment->NewEmptyAllocation(heap_result.heap_size, color);
-    if (assignment->module().config().page_size_kib() > 0) {
+    if (assignment->module().config().page_size_kib() > 0 &&
+        color == BufferAssignment::kPagingColor) {
       allocation->set_page_id(page_index++);
     }
     for (const auto& [value, chunk] : heap_result.chunk_map) {
       TF_RET_CHECK(
-          opts_.can_use_allocation(value->color(), allocation->color()))
+          opts_.can_use_allocation(value->color(), allocation->color()) ||
+          (opts_.temp_buffer_color == allocation->color() &&
+           value->color() == 0))
           << "Buffer color " << value->color() << " for buffer " << *value
           << " cannot use temp allocation color " << allocation->color() << ".";
       ABSL_RETURN_IF_ERROR(assignment->AddAssignment(allocation, *value,
                                                      chunk.offset, chunk.size));
     }
-    allocation->peak_buffers_ =
-        ComputePeakMemoryLogicalBuffers(*allocation, result.debug_trace);
+    assignment->mutable_values(allocation).peak_buffers =
+        ComputePeakMemoryLogicalBuffers(
+            assignment->assigned_buffers(*allocation), result.debug_trace);
 
-    XLA_VLOG_LINES(2, allocation->ToString());
+    XLA_VLOG_LINES(2, assignment->AllocationToString(*allocation));
 
-    allocation->AddHeapTrace(result.debug_trace);
+    assignment->AddHeapTrace(allocation, result.debug_trace);
   }
   return absl::OkStatus();
 }
@@ -3657,6 +3933,8 @@ BufferAssigner::CreateAssignment(
 
   ABSL_RETURN_IF_ERROR(
       opts_.colorer(&assignment->alias_analysis(), assignment->hlo_ordering()));
+  ABSL_RETURN_IF_ERROR(PrecomputeFixedOffsets(assignment->alias_analysis()));
+  assignment->set_fixed_offset_for_buffer(fixed_offset_for_buffer_);
   VLOG(3) << "After coloring:";
   XLA_VLOG_LINES(3,
                  assignment->alias_analysis().dataflow_analysis().ToString());
@@ -3666,16 +3944,7 @@ BufferAssigner::CreateAssignment(
   ABSL_RETURN_IF_ERROR(GatherComputationsByAllocationType(
       module, &thread_local_computations, &global_computations));
 
-  bool is_fallback_enabled = opts_.enable_fallback;
-  if (opts_.buffer_assignment_algorithm ==
-      buffer_assignment::BufferAssignmentAlgorithmProto::
-          FAST_MERGE_WITH_FALLBACK) {
-    is_fallback_enabled = true;
-    opts_.buffer_assignment_algorithm =
-        buffer_assignment::BufferAssignmentAlgorithmProto::FAST_MERGE;
-  }
-
-  if (!is_fallback_enabled) {
+  if (!opts_.enable_fallback) {
     ABSL_RETURN_IF_ERROR(RunAssignBuffers(
         module, global_computations, thread_local_computations,
         assignment.get(), opts_.buffer_assignment_algorithm,
@@ -3686,6 +3955,7 @@ BufferAssigner::CreateAssignment(
         assignment.get()));
   }
 
+  assignment->set_fixed_offset_for_buffer({});
   XLA_VLOG_LINES(2, assignment->ToString());
   assignment->ComputeSummaryStats();
   XLA_VLOG_LINES(1, assignment->StatsString(alias_info_));
@@ -3698,6 +3968,8 @@ absl::Status BufferAssigner::RunAssignBuffersWithFallback(
     const std::vector<const HloComputation*>& global_computations,
     const std::vector<const HloComputation*>& thread_local_computations,
     BufferAssignment* assignment) {
+  TF_RET_CHECK(!opts_.temp_buffer_color.has_value() ||
+               *opts_.temp_buffer_color == 0);
   // 1. Backup preset assignments for potential fallback. Because the primary
   // assignment run consumes opts_.preset_assignments, we create an identical
   // clone to restore if fallback occurs.
@@ -3790,8 +4062,12 @@ absl::Status BufferAssigner::RunAssignBuffersWithFallback(
   // fits the limit for all colors, or the best per color if none fits.
   for (const BufferAssigner::AssignmentStrategy& strategy :
        assignment_strategies) {
-    LOG(INFO) << "Trying strategy: " << strategy.non_sequential_algorithm
-              << ", " << strategy.sequential_algorithm;
+    const std::string non_sequential_name(
+        NonSequentialAlgorithm::Value_Name(strategy.non_sequential_algorithm));
+    const std::string sequential_name(
+        SequentialAlgorithm::Value_Name(strategy.sequential_algorithm));
+    LOG(INFO) << "Trying strategy: " << non_sequential_name << ", "
+              << sequential_name;
     const absl::flat_hash_set<LogicalBuffer::Color>* colors_to_assign =
         active_colors.has_value() ? &*active_colors : nullptr;
 
@@ -3862,23 +4138,20 @@ absl::Status BufferAssigner::RunAssignBuffersWithFallback(
         if (total_allocated_bytes > adjusted_limit) {
           fallback_colors.insert(color);
           VLOG(1) << "BufferAssignment strategy (non_sequential: "
-                  << strategy.non_sequential_algorithm
-                  << ", sequential: " << strategy.sequential_algorithm
+                  << non_sequential_name << ", sequential: " << sequential_name
                   << ") exceeded memory limit for color " << color << " ("
                   << total_allocated_bytes << " bytes vs limit of "
                   << adjusted_limit << " bytes).";
         } else {
           VLOG(1) << "BufferAssignment strategy (non_sequential: "
-                  << strategy.non_sequential_algorithm
-                  << ", sequential: " << strategy.sequential_algorithm
+                  << non_sequential_name << ", sequential: " << sequential_name
                   << ") did not exceed memory limit for color " << color << " ("
                   << total_allocated_bytes << " bytes vs limit of "
                   << adjusted_limit << " bytes).";
         }
       } else {
         VLOG(1) << "BufferAssignment strategy (non_sequential: "
-                << strategy.non_sequential_algorithm
-                << ", sequential: " << strategy.sequential_algorithm
+                << non_sequential_name << ", sequential: " << sequential_name
                 << ") did not set memory limit for color " << color
                 << ". Fallback not triggered.";
       }
@@ -4007,8 +4280,8 @@ absl::Status BufferAssigner::RunAssignBuffers(
   // performed after all buffers have been assigned, and after maybe_live_out
   // is marked, since it is used to determine whether an allocation contains
   // temporary buffers or not.
-  ABSL_RETURN_IF_ERROR(assignment->CombineTempAllocations(
-      opts_.temp_buffer_color, opts_.fixed_offset));
+  ABSL_RETURN_IF_ERROR(
+      assignment->CombineTempAllocations(opts_.temp_buffer_color));
   return absl::OkStatus();
 }
 
@@ -4045,9 +4318,16 @@ PeakMemorySizes AllocateStaticBuffers(BufferMap& buffers,
   int64_t padded_memory = 0;
   int64_t unpadded_memory = 0;
   for (const auto& alloc : proto.buffer_allocations()) {
-    if (alloc.is_thread_local() ||
-        (!alloc.is_entry_computation_parameter() && !alloc.is_constant() &&
-         !alloc.maybe_live_out())) {
+    if (alloc.is_thread_local()) {
+      continue;
+    }
+    if (alloc.is_persistent()) {
+      padded_memory += alloc.size();
+      unpadded_memory += alloc.size();
+      continue;
+    }
+    if (!alloc.is_entry_computation_parameter() && !alloc.is_constant() &&
+        !alloc.maybe_live_out()) {
       continue;
     }
     Buffer* largest_buffer = nullptr;
@@ -4140,7 +4420,7 @@ int64_t ComputeIndefiniteAllocationsInBytes(const BufferAssignmentProto& proto,
       continue;
     }
     if (alloc.is_entry_computation_parameter() || alloc.is_constant() ||
-        alloc.maybe_live_out()) {
+        alloc.is_persistent() || alloc.maybe_live_out()) {
       indefinite_allocations_bytes += alloc.size();
     }
   }
@@ -4161,7 +4441,14 @@ absl::StatusOr<PeakMemorySizes> ComputePeakMemoryImpl(
 
   for (const HeapSimulatorTrace& trace : proto.heap_simulator_traces()) {
     for (const HeapSimulatorTrace::Event& event : trace.events()) {
-      Buffer* buffer = buffers.id_to_buffer[event.buffer_id()];
+      auto buffer_it = buffers.id_to_buffer.find(event.buffer_id());
+      if (buffer_it == buffers.id_to_buffer.end()) {
+        return Internal(
+            "HeapSimulatorTrace event references unknown buffer_id %d "
+            "(instruction: %s)",
+            event.buffer_id(), event.instruction_name());
+      }
+      Buffer* buffer = buffer_it->second;
       switch (event.kind()) {
         case HeapSimulatorTrace::Event::ALLOC:
           buffer->ref_count++;
@@ -4183,9 +4470,23 @@ absl::StatusOr<PeakMemorySizes> ComputePeakMemoryImpl(
           break;
         }
         case HeapSimulatorTrace::Event::SHARE_WITH: {
-          Buffer* root = buffers.id_to_buffer[event.share_with_canonical_id()];
+          auto root_it =
+              buffers.id_to_buffer.find(event.share_with_canonical_id());
+          if (root_it == buffers.id_to_buffer.end()) {
+            return Internal(
+                "HeapSimulatorTrace SHARE_WITH event references unknown "
+                "share_with_canonical_id %d (instruction: %s)",
+                event.share_with_canonical_id(), event.instruction_name());
+          }
+          Buffer* root = root_it->second;
           while (root->underlying) {
             root = root->underlying;
+          }
+          if (buffer == root) {
+            return Internal(
+                "HeapSimulatorTrace SHARE_WITH event creates self-sharing "
+                "for buffer_id %d (instruction: %s)",
+                event.buffer_id(), event.instruction_name());
           }
           buffer->underlying = root;
           if (++root->ref_count == 1) {

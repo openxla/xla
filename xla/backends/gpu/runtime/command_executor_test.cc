@@ -27,22 +27,26 @@ limitations under the License.
 
 #include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/command.h"
+#include "xla/backends/gpu/runtime/command_buffer_requests.h"
 #include "xla/backends/gpu/runtime/command_state.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/runtime/thunk_test_utils.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/execution_graph.h"
 #include "xla/runtime/resource_use.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/gpu/scoped_command_buffer_annotation.h"
 #include "xla/stream_executor/mock_command_buffer.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/tsl/profiler/backends/cpu/annotation_stack.h"
@@ -95,6 +99,39 @@ class FakeCmd : public Command {
   bool requires_warmup_;
 };
 
+class FakeRecordedCommand final : public se::CommandBuffer::Command {};
+
+class DependencyRecordingCmd final : public Command {
+ public:
+  explicit DependencyRecordingCmd(
+      std::vector<std::vector<const se::CommandBuffer::Command*>>*
+          recorded_dependencies)
+      : recorded_dependencies_(recorded_dependencies) {}
+
+  absl::StatusOr<const se::CommandBuffer::Command*> Record(
+      const Thunk::ExecuteParams&, const RecordParams&, RecordAction action,
+      se::CommandBuffer*) override {
+    const auto* create = std::get_if<RecordCreate>(&action);
+    if (create == nullptr) {
+      return absl::InternalError("Expected command-buffer create action");
+    }
+    recorded_dependencies_->emplace_back(create->dependencies.begin(),
+                                         create->dependencies.end());
+    return &recorded_command_;
+  }
+
+  const se::CommandBuffer::Command* recorded_command() const {
+    return &recorded_command_;
+  }
+
+  BufferUses buffer_uses() const override { return {}; }
+
+ private:
+  std::vector<std::vector<const se::CommandBuffer::Command*>>*
+      recorded_dependencies_;
+  FakeRecordedCommand recorded_command_;
+};
+
 // Convenience aliases for synchronization modes.
 constexpr auto kSerialize = CommandExecutor::SynchronizationMode::kSerialize;
 constexpr auto kConcurrent = CommandExecutor::SynchronizationMode::kConcurrent;
@@ -132,7 +169,7 @@ class NestingCmd : public FakeCmd {
 
 TEST(CommandExecutorTest, EmptySequenceDoesNotRequireWarmup) {
   ASSERT_OK_AND_ASSIGN(auto executor, CommandExecutor::Create({}, kSerialize));
-  EXPECT_FALSE(executor.requires_warmup());
+  EXPECT_FALSE(executor.requires_warmup({}));
 }
 
 TEST(CommandExecutorTest, RequiresWarmup) {
@@ -143,7 +180,7 @@ TEST(CommandExecutorTest, RequiresWarmup) {
                               requires_warmup);
     ASSERT_OK_AND_ASSIGN(auto executor, CommandExecutor::Create(
                                             std::move(commands), kSerialize));
-    EXPECT_EQ(executor.requires_warmup(), requires_warmup);
+    EXPECT_EQ(executor.requires_warmup({}), requires_warmup);
   }
 }
 
@@ -154,8 +191,73 @@ TEST(CommandExecutorTest, RequiresWarmupInNestedCommands) {
     commands.Emplace<NestingCmd>(&nested);
     ASSERT_OK_AND_ASSIGN(auto executor, CommandExecutor::Create(
                                             std::move(commands), kSerialize));
-    EXPECT_EQ(executor.requires_warmup(), requires_warmup);
+    EXPECT_EQ(executor.requires_warmup({}), requires_warmup);
   }
+}
+
+TEST(CommandExecutorTest, RequiresWarmupWithCommandBufferRequests) {
+  FakeCmd nested({}, nullptr, false, false, /*requires_warmup=*/true);
+  CommandSequence commands;
+  commands.Emplace<FakeCmd>();
+  const Command* top_cmd = commands[0];
+  commands.Emplace<NestingCmd>(&nested);
+  ASSERT_OK_AND_ASSIGN(
+      auto executor, CommandExecutor::Create(std::move(commands), kSerialize));
+  EXPECT_TRUE(executor.requires_warmup({}));
+
+  CommandBufferRequests requests;
+
+  // Overriding nested command true -> false clears warmup requirement.
+  requests.SetRequiresWarmup(&nested, false);
+  EXPECT_FALSE(executor.requires_warmup(requests));
+
+  // Overriding top-level command false -> true requests warmup again.
+  requests.SetRequiresWarmup(top_cmd, true);
+  EXPECT_TRUE(executor.requires_warmup(requests));
+}
+
+TEST(CommandExecutorTest, SerializeRecordUsesLinearPredecessorChain) {
+  std::vector<std::vector<const se::CommandBuffer::Command*>>
+      recorded_dependencies;
+  CommandSequence commands;
+  auto first = std::make_unique<DependencyRecordingCmd>(&recorded_dependencies);
+  const se::CommandBuffer::Command* first_recorded = first->recorded_command();
+  commands.Append(std::move(first));
+  auto second =
+      std::make_unique<DependencyRecordingCmd>(&recorded_dependencies);
+  const se::CommandBuffer::Command* second_recorded =
+      second->recorded_command();
+  commands.Append(std::move(second));
+  commands.Emplace<DependencyRecordingCmd>(&recorded_dependencies);
+
+  ASSERT_OK_AND_ASSIGN(
+      CommandExecutor executor,
+      CommandExecutor::Create(std::move(commands), kSerialize));
+  BufferAllocations allocations({}, /*device_ordinal=*/0,
+                                /*memory_allocator=*/nullptr);
+  ServiceExecutableRunOptions run_options;
+  Thunk::ExecuteParams execute_params = Thunk::ExecuteParams::Create(
+      run_options, allocations, /*stream=*/nullptr,
+      /*command_buffer_trace_stream=*/nullptr,
+      /*collective_params=*/nullptr, /*collective_cliques=*/nullptr,
+      /*collective_memory=*/nullptr);
+  CommandStateManager state_manager;
+  Command::RecordParams record_params{state_manager};
+  ::testing::NiceMock<se::MockCommandBuffer> command_buffer;
+  ON_CALL(command_buffer, state())
+      .WillByDefault(::testing::Return(se::CommandBuffer::State::kCreate));
+  ON_CALL(command_buffer, mode())
+      .WillByDefault(::testing::Return(se::CommandBuffer::Mode::kPrimary));
+
+  ASSERT_OK(executor
+                .RecordCreate(execute_params, record_params, &command_buffer,
+                              /*dependencies=*/{})
+                .status());
+  ASSERT_EQ(recorded_dependencies.size(), 3);
+  EXPECT_THAT(recorded_dependencies[0], ::testing::IsEmpty());
+  EXPECT_THAT(recorded_dependencies[1], ::testing::ElementsAre(first_recorded));
+  EXPECT_THAT(recorded_dependencies[2],
+              ::testing::ElementsAre(second_recorded));
 }
 
 class CommandExecutorUpdateTest : public ::testing::Test {
@@ -164,31 +266,37 @@ class CommandExecutorUpdateTest : public ::testing::Test {
       std::optional<std::vector<BufferAllocation::Index>> updated_allocs,
       std::vector<BufferAllocation::Index> persistent_alloc_indices,
       bool is_initialization, bool requires_update_on_initialize,
-      bool requires_update_on_execute, int expected_update_count) {
-    BufferAllocation allocation(/*index=*/0, /*size=*/1024, /*color=*/0);
+      bool requires_update_on_execute, int expected_update_count,
+      std::vector<BufferAllocation::Index> command_alloc_indices = {0}) {
     Shape shape = ShapeUtil::MakeShape(U8, {100});
-    BufferAllocation::Slice slice(&allocation, /*offset=*/0, /*size=*/100);
+    std::vector<BufferAllocation> command_allocations;
+    command_allocations.reserve(command_alloc_indices.size());
+    Command::BufferUses uses;
+    for (BufferAllocation::Index index : command_alloc_indices) {
+      command_allocations.emplace_back(index, /*size=*/1024, /*color=*/0);
+      uses.push_back(BufferUse::Read(
+          BufferAllocation::Slice(&command_allocations.back(), /*offset=*/0,
+                                  /*size=*/100),
+          shape));
+    }
 
     int update_count = 0;
     CommandSequence commands;
-    commands.Emplace<FakeCmd>(
-        Command::BufferUses{BufferUse::Read(slice, shape)}, &update_count,
-        requires_update_on_initialize, requires_update_on_execute);
+    commands.Emplace<FakeCmd>(std::move(uses), &update_count,
+                              requires_update_on_initialize,
+                              requires_update_on_execute);
     ASSERT_OK_AND_ASSIGN(
         CommandExecutor executor,
         CommandExecutor::Create(std::move(commands), kSerialize));
 
-    std::vector<se::DeviceAddressBase> buffers(2);
+    std::vector<se::DeviceAddressBase> buffers(
+        command_alloc_indices.empty() ? 2 : command_alloc_indices.back() + 2);
     BufferAllocations allocations(buffers, /*device_ordinal=*/0,
                                   /*memory_allocator=*/nullptr);
-    ServiceExecutableRunOptions run_options;
-    Thunk::ExecuteParams execute_params = Thunk::ExecuteParams::Create(
-        run_options, allocations, /*stream=*/nullptr,
-        /*command_buffer_trace_stream=*/nullptr,
-        /*collective_params=*/nullptr, /*collective_cliques=*/nullptr,
-        /*collective_memory=*/nullptr, /*additional_compute_streams=*/{},
-        /*execution_scoped_state=*/nullptr,
-        absl::MakeConstSpan(persistent_alloc_indices));
+    TestThunkParams thunk_params;
+    thunk_params.WithBufferAllocations(&allocations)
+        .WithPersistentAllocIndices(persistent_alloc_indices);
+    Thunk::ExecuteParams execute_params = thunk_params.ExecuteParams();
 
     CommandStateManager state_manager;
     Command::RecordParams create_params{state_manager};
@@ -265,6 +373,39 @@ TEST_F(CommandExecutorUpdateTest, UpdatedAllocationIntersectionControlsUpdate) {
 }
 
 TEST_F(CommandExecutorUpdateTest,
+       MultipleAllocationIntersectionControlsUpdate) {
+  using Index = BufferAllocation::Index;
+  const std::vector<std::pair<std::vector<Index>, int>> cases = {
+      {{1, 3, 5, 7, 9}, 0},  // Interleaved, disjoint lists.
+      {{0}, 1},              // First referenced allocation.
+      {{4}, 1},              // Middle referenced allocation.
+      {{8}, 1},              // Last referenced allocation.
+      {{0, 2, 4, 6, 8}, 1},  // Multiple shared allocations.
+      {{1, 8, 9}, 1},        // Shared allocation after a nonmatch.
+      {{8, 8, 9}, 1},        // Duplicate updated allocation indices.
+  };
+  int case_index = 0;
+  for (const auto& [updated_allocs, expected_count] : cases) {
+    SCOPED_TRACE(case_index++);
+    ExpectUpdateCount(updated_allocs, /*persistent_alloc_indices=*/{9},
+                      /*is_initialization=*/false,
+                      /*requires_update_on_initialize=*/false,
+                      /*requires_update_on_execute=*/false, expected_count,
+                      /*command_alloc_indices=*/{0, 2, 4, 6, 8});
+  }
+}
+
+TEST_F(CommandExecutorUpdateTest, NoBufferUsesSkipRegularCommand) {
+  ExpectUpdateCount(/*updated_allocs=*/std::vector<BufferAllocation::Index>{0},
+                    /*persistent_alloc_indices=*/{1},
+                    /*is_initialization=*/false,
+                    /*requires_update_on_initialize=*/false,
+                    /*requires_update_on_execute=*/false,
+                    /*expected_update_count=*/0,
+                    /*command_alloc_indices=*/{});
+}
+
+TEST_F(CommandExecutorUpdateTest,
        InitializationUpdatePreservesPersistentException) {
   ExpectUpdateCount(/*updated_allocs=*/std::vector<BufferAllocation::Index>{},
                     /*persistent_alloc_indices=*/{1},
@@ -336,12 +477,9 @@ TEST_F(CommandExecutorUpdateTest,
   std::vector<se::DeviceAddressBase> buffers(1);
   BufferAllocations allocations(buffers, /*device_ordinal=*/0,
                                 /*memory_allocator=*/nullptr);
-  ServiceExecutableRunOptions run_options;
-  Thunk::ExecuteParams execute_params = Thunk::ExecuteParams::Create(
-      run_options, allocations, /*stream=*/nullptr,
-      /*command_buffer_trace_stream=*/nullptr,
-      /*collective_params=*/nullptr, /*collective_cliques=*/nullptr,
-      /*collective_memory=*/nullptr);
+  TestThunkParams thunk_params;
+  thunk_params.WithBufferAllocations(&allocations);
+  Thunk::ExecuteParams execute_params = thunk_params.ExecuteParams();
 
   CommandStateManager state_manager;
   Command::RecordParams create_params{state_manager};
@@ -366,6 +504,123 @@ TEST_F(CommandExecutorUpdateTest,
   ASSERT_OK(
       executor.RecordUpdate(execute_params, update_params, &command_buffer));
   EXPECT_EQ(update_annotation, "");
+}
+
+//===----------------------------------------------------------------------===//
+// Command buffer annotation tests
+//===----------------------------------------------------------------------===//
+
+// A command for op `op` that appends the command buffer annotation active
+// while it is recorded to `seen`. Records `nested`, if any, while its own
+// annotation is active, as while and conditional commands record their bodies.
+class AnnotationProbeCmd : public Command {
+ public:
+  AnnotationProbeCmd(absl::string_view op, std::vector<std::string>* seen,
+                     const CommandExecutor* nested = nullptr)
+      : Command(Thunk::Kind::kCommand, MakeThunkInfo(op)),
+        seen_(seen),
+        nested_(nested) {}
+
+  absl::StatusOr<const se::CommandBuffer::Command*> Record(
+      const Thunk::ExecuteParams& execute_params,
+      const RecordParams& record_params, RecordAction action,
+      se::CommandBuffer* command_buffer) override {
+    seen_->emplace_back(
+        se::ScopedCommandBufferAnnotation::GetCurrentAnnotation());
+    if (nested_ != nullptr) {
+      if (std::holds_alternative<RecordCreate>(action)) {
+        ABSL_RETURN_IF_ERROR(nested_
+                                 ->RecordCreate(execute_params, record_params,
+                                                command_buffer,
+                                                /*dependencies=*/{})
+                                 .status());
+      } else {
+        ABSL_RETURN_IF_ERROR(nested_->RecordUpdate(
+            execute_params, record_params, command_buffer));
+      }
+    }
+    return nullptr;
+  }
+
+  BufferUses buffer_uses() const override { return {}; }
+
+  // Updated on every record, so that `RecordUpdate` visits it.
+  bool requires_update_on_execute() const override { return true; }
+
+ private:
+  static ThunkInfo MakeThunkInfo(absl::string_view op) {
+    ThunkInfo info;
+    info.profile_annotation = std::string(op);
+    return info;
+  }
+
+  std::vector<std::string>* seen_;
+  const CommandExecutor* nested_;
+};
+
+// Records `executor` with `RecordCreate` and then `RecordUpdate` into a mock
+// command buffer, inside an annotation root that is `enabled` with annotation
+// "root".
+absl::Status RecordCreateAndUpdate(const CommandExecutor& executor,
+                                   bool enabled) {
+  std::vector<se::DeviceAddressBase> buffers(1);
+  BufferAllocations allocations(buffers, /*device_ordinal=*/0,
+                                /*memory_allocator=*/nullptr);
+  TestThunkParams thunk_params;
+  thunk_params.WithBufferAllocations(&allocations);
+  Thunk::ExecuteParams execute_params = thunk_params.ExecuteParams();
+
+  CommandStateManager state_manager;
+  ::testing::NiceMock<se::MockCommandBuffer> command_buffer;
+  se::CommandBuffer::State command_buffer_state =
+      se::CommandBuffer::State::kCreate;
+  ON_CALL(command_buffer, state()).WillByDefault([&] {
+    return command_buffer_state;
+  });
+  ON_CALL(command_buffer, mode())
+      .WillByDefault(::testing::Return(se::CommandBuffer::Mode::kPrimary));
+
+  auto root = se::ScopedCommandBufferAnnotation::Root(enabled, "root");
+  Command::RecordParams create_params{state_manager};
+  ABSL_RETURN_IF_ERROR(executor
+                           .RecordCreate(execute_params, create_params,
+                                         &command_buffer, /*dependencies=*/{})
+                           .status());
+  command_buffer_state = se::CommandBuffer::State::kUpdate;
+  Command::RecordParams update_params{state_manager};
+  return executor.RecordUpdate(execute_params, update_params, &command_buffer);
+}
+
+TEST(CommandExecutorAnnotationTest,
+     RecordsCommandsAndNestedExecutorsUnderTheirAnnotations) {
+  std::vector<std::string> seen;
+  CommandSequence inner_commands;
+  inner_commands.Emplace<AnnotationProbeCmd>("inner", &seen);
+  ASSERT_OK_AND_ASSIGN(
+      CommandExecutor inner,
+      CommandExecutor::Create(std::move(inner_commands), kSerialize));
+  CommandSequence commands;
+  commands.Emplace<AnnotationProbeCmd>("outer", &seen, &inner);
+  commands.Emplace<AnnotationProbeCmd>("next", &seen);
+  ASSERT_OK_AND_ASSIGN(
+      CommandExecutor executor,
+      CommandExecutor::Create(std::move(commands), kSerialize));
+
+  // With a disabled root, nothing is pushed on either create or update.
+  ASSERT_OK(RecordCreateAndUpdate(executor, /*enabled=*/false));
+  EXPECT_THAT(seen, ::testing::ElementsAre("", "", "", "", "", ""));
+  EXPECT_FALSE(se::ScopedCommandBufferAnnotation::IsActive());
+
+  // With an enabled root, each command and nested executor sees its stacked
+  // frame on create and update, without leaking into sibling commands.
+  seen.clear();
+  ASSERT_OK(RecordCreateAndUpdate(executor, /*enabled=*/true));
+  const std::string outer = "root::Thunk:#hlo_op=outer#";
+  const std::string inner_annotation = outer + "::Thunk:#hlo_op=inner#";
+  const std::string next = "root::Thunk:#hlo_op=next#";
+  EXPECT_THAT(seen, ::testing::ElementsAre(outer, inner_annotation, next, outer,
+                                           inner_annotation, next));
+  EXPECT_EQ(se::ScopedCommandBufferAnnotation::GetCurrentAnnotation(), "");
 }
 
 //===----------------------------------------------------------------------===//

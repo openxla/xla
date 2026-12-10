@@ -24,6 +24,7 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/tests/aot_compatibility/gpu/collective_aot_test_base.h"
+#include "xla/tests/aot_compatibility/gpu/gpu_aot_test_params.h"
 #include "xla/tests/aot_compatibility/test_lib.h"
 #include "xla/tests/literal_test_util.h"
 #include "xla/tsl/platform/test.h"
@@ -42,11 +43,13 @@ constexpr int64_t kNumReplicas = 2;
 class ReductionCollectivesAotTest : public CollectiveAotTestBase {
  protected:
   // Lowers all-reduce through NCCL in every case. CollectiveKernelThunk has its
-  // own target, collective_kernels_aot_test.
+  // own target, collective_kernels_aot_test; CollectiveReduce opts back into
+  // collective-reduce emission below.
   DebugOptions GetDebugOptionsForTest() const override {
     DebugOptions debug_options =
         CollectiveAotTestBase::GetDebugOptionsForTest();
     DisableCollectiveKernels(debug_options);
+    debug_options.set_xla_gpu_experimental_emit_collective_reduce(false);
     return debug_options;
   }
 };

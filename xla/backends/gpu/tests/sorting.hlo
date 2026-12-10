@@ -1,4 +1,4 @@
-// RUN: hlo-opt %s --platform=gpu --stage=llvm-before-optimizations --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --split-input-file | FileCheck --check-prefixes=CHECK,CHECK-%{PTX} %s
+// RUN: hlo-opt %s --platform=gpu --stage=llvm-before-optimizations --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --split-input-file | FileCheck --check-prefixes=CHECK,CHECK-%{PTX},CHECK-%{GPU} --allow-unused-prefixes %s
 
 HloModule TestModule, is_scheduled=true
 
@@ -8,7 +8,7 @@ compare {
   ROOT lt = pred[] compare(p.0.lhs, p.0.rhs), direction=LT
 }
 
-// CHECK:         @shared_0 = private addrspace(3) global [64 x float] undef{{$}}
+// CHECK:         @shared_0 = private addrspace(3) global [64 x float] undef, align 4{{$}}
 // CHECK-LABEL: @sort(
 // CHECK-NOT:     alloca
 // CHECK-PTX:     %[[TID:.*]] = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
@@ -17,20 +17,10 @@ compare {
 // CHECK-GCN:     %[[CTAID:.*]] = call i32 @llvm.amdgcn.workgroup.id.x()
 // CHECK:         %[[BASE_CACHE:.*]] = mul i32 %[[TID]], 4
 // CHECK:         %[[BASE_KEYS:.*]] = mul i32 %[[CTAID]], 3
-// CHECK:         getelementptr inbounds [6 x float], ptr %{{.*}}, i32 0, i32 %[[BASE_KEYS]]
-// CHECK:         getelementptr inbounds [64 x float], ptr addrspacecast (ptr addrspace(3) @shared_0 to ptr), i32 0, i32 %[[BASE_CACHE]]
-// CHECK-PTX:     call void @llvm.nvvm.barrier.cta.sync.aligned.all(i32 0)
-// CHECK-GCN:     call void @llvm.amdgcn.s.barrier
-// CHECK:         xor i32 %[[BASE_CACHE]], 1
-// CHECK:         call i8 @compare_lt(float %{{.*}}, float %{{.*}})
-// CHECK:         xor i32 %{{.*}}, 1
-// CHECK:         call i8 @compare_lt(float %{{.*}}, float %{{.*}})
-// CHECK-PTX:     call void @llvm.nvvm.barrier.cta.sync.aligned.all(i32 0)
-// CHECK-GCN:     call void @llvm.amdgcn.s.barrier
-// CHECK:         xor i32 %{{.*}}, 3
-// CHECK:         call i8 @compare_lt(float %{{.*}}, float %{{.*}})
-// CHECK:         xor i32 %{{.*}}, 3
-// CHECK:         call i8 @compare_lt(float %{{.*}}, float %{{.*}})
+// CHECK:         %[[BASE_KEYS_EXT:.*]] = sext i32 %[[BASE_KEYS]] to i64
+// CHECK:         getelementptr inbounds [4 x i8], ptr %{{.*}}, i64 %[[BASE_KEYS_EXT]]
+// CHECK:         %[[BASE_CACHE_EXT:.*]] = sext i32 %[[BASE_CACHE]] to i64
+// CHECK:         getelementptr inbounds [4 x i8], ptr addrspacecast (ptr addrspace(3) @shared_0 to ptr), i64 %[[BASE_CACHE_EXT]]
 // CHECK-PTX:     call void @llvm.nvvm.barrier.cta.sync.aligned.all(i32 0)
 // CHECK-GCN:     call void @llvm.amdgcn.s.barrier
 // CHECK:         call i8 @compare_lt(float %{{.*}}, float %{{.*}})
@@ -62,16 +52,16 @@ compare {
   ROOT lt = pred[] compare(p.1.lhs, p.1.rhs), direction=LT
 }
 
-// CHECK:         @shared_1 = private addrspace(3) global [64 x i32] undef{{$}}
-// CHECK:         @shared_0 = private addrspace(3) global [64 x float] undef{{$}}
+// CHECK:         @[[$SHARED_F32:shared_[0-9]+]] = private addrspace(3) global [64 x float] undef, align 4{{$}}
+// CHECK:         @[[$SHARED_I32:shared_[0-9]+]] = private addrspace(3) global [64 x i32] undef, align 4{{$}}
 // CHECK-LABEL: @sort(
 // CHECK-NOT:     alloca
 // CHECK-PTX:     call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
 // CHECK-GCN:     call i32 @llvm.amdgcn.workitem.id.x()
 // CHECK-PTX:     call i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()
 // CHECK-GCN:     call i32 @llvm.amdgcn.workgroup.id.x()
-// CHECK:         getelementptr inbounds [64 x i32], ptr addrspacecast (ptr addrspace(3) @shared_1 to ptr)
-// CHECK:         getelementptr inbounds [64 x float], ptr addrspacecast (ptr addrspace(3) @shared_0 to ptr)
+// CHECK:         getelementptr inbounds [4 x i8], ptr addrspacecast (ptr addrspace(3) @[[$SHARED_I32]] to ptr)
+// CHECK:         getelementptr inbounds [4 x i8], ptr addrspacecast (ptr addrspace(3) @[[$SHARED_F32]] to ptr)
 // CHECK-PTX:     call void @llvm.nvvm.barrier.cta.sync.aligned.all(i32 0)
 // CHECK-GCN:     call void @llvm.amdgcn.s.barrier
 // CHECK:         call i8 @compare_lt(i32 %{{.*}}, i32 %{{.*}}, float %{{.*}}, float %{{.*}})
@@ -106,23 +96,43 @@ compare {
 }
 
 ENTRY main {
-  param0 = f64[2, 2048] parameter(0)
-  param1 = f64[2, 2048] parameter(1)
-  param2 = f64[2, 2048] parameter(2)
-  param3 = f64[2, 2048] parameter(3)
-  ROOT sort = (f64[2, 2048], f64[2, 2048], f64[2, 2048], f64[2, 2048]) sort(param0, param1, param2, param3), dimensions={1}, to_apply=compare
+  param0 = f64[80, 2048] parameter(0)
+  param1 = f64[80, 2048] parameter(1)
+  param2 = f64[80, 2048] parameter(2)
+  param3 = f64[80, 2048] parameter(3)
+  ROOT sort = (f64[80, 2048], f64[80, 2048], f64[80, 2048], f64[80, 2048]) sort(param0, param1, param2, param3), dimensions={1}, to_apply=compare
 }
 // The tile size is bounded by shared memory per block: 49152 bytes on the CUDA
 // specs gives 1024 elements per operand, 65536 bytes or more on ROCm gives 2048.
-// CHECK-PTX-DAG: @shared_0 = private addrspace(3) global [1024 x double] undef{{$}}
-// CHECK-PTX-DAG: @shared_1 = private addrspace(3) global [1024 x double] undef{{$}}
-// CHECK-PTX-DAG: @shared_2 = private addrspace(3) global [1024 x double] undef{{$}}
-// CHECK-PTX-DAG: @shared_3 = private addrspace(3) global [1024 x double] undef{{$}}
-// CHECK-GCN-DAG: @shared_0 = private addrspace(3) global [2048 x double] undef{{$}}
-// CHECK-GCN-DAG: @shared_1 = private addrspace(3) global [2048 x double] undef{{$}}
-// CHECK-GCN-DAG: @shared_2 = private addrspace(3) global [2048 x double] undef{{$}}
-// CHECK-GCN-DAG: @shared_3 = private addrspace(3) global [2048 x double] undef{{$}}
+// On Hopper+ (h100_sxm, b200), a cluster of 2 blocks sorts all 2048 elements in
+// a single kernel using DSMEM and cluster barriers.
+// CHECK-PTX-DAG: @shared_0 = private addrspace(3) global [1024 x double] undef, align 8{{$}}
+// CHECK-PTX-DAG: @shared_1 = private addrspace(3) global [1024 x double] undef, align 8{{$}}
+// CHECK-PTX-DAG: @shared_2 = private addrspace(3) global [1024 x double] undef, align 8{{$}}
+// CHECK-PTX-DAG: @shared_3 = private addrspace(3) global [1024 x double] undef, align 8{{$}}
+// CHECK-GCN-DAG: @shared_0 = private addrspace(3) global [2048 x double] undef, align 8{{$}}
+// CHECK-GCN-DAG: @shared_1 = private addrspace(3) global [2048 x double] undef, align 8{{$}}
+// CHECK-GCN-DAG: @shared_2 = private addrspace(3) global [2048 x double] undef, align 8{{$}}
+// CHECK-GCN-DAG: @shared_3 = private addrspace(3) global [2048 x double] undef, align 8{{$}}
+// CHECK-a100_pcie_80-LABEL: @sort__2(
+// CHECK-a100_pcie_80-LABEL: @sort__1(
+// CHECK-a6000-LABEL: @sort__2(
+// CHECK-a6000-LABEL: @sort__1(
+// CHECK-h100_sxm-NOT: @sort__1(
+// CHECK-b200-NOT: @sort__1(
 // CHECK-LABEL: @sort(
+// CHECK-a100_pcie_80-NOT: llvm.nvvm.mapa
+// CHECK-a6000-NOT: llvm.nvvm.mapa
+// CHECK-h100_sxm: call range(i32 0, 2) i32 @llvm.nvvm.read.ptx.sreg.cluster.ctaid.x()
+// CHECK-h100_sxm: call void @llvm.nvvm.barrier.cluster.arrive.aligned()
+// CHECK-h100_sxm: call void @llvm.nvvm.barrier.cluster.wait.aligned()
+// CHECK-h100_sxm: call ptr addrspace(7) @llvm.nvvm.mapa.shared.cluster(ptr addrspace(3) @shared_0, i32 %{{.*}})
+// CHECK-h100_sxm: "nvvm.cluster_dim"="2,1,1"
+// CHECK-b200: call range(i32 0, 2) i32 @llvm.nvvm.read.ptx.sreg.cluster.ctaid.x()
+// CHECK-b200: call void @llvm.nvvm.barrier.cluster.arrive.aligned()
+// CHECK-b200: call void @llvm.nvvm.barrier.cluster.wait.aligned()
+// CHECK-b200: call ptr addrspace(7) @llvm.nvvm.mapa.shared.cluster(ptr addrspace(3) @shared_0, i32 %{{.*}})
+// CHECK-b200: "nvvm.cluster_dim"="2,1,1"
 
 // -----
 
@@ -139,8 +149,227 @@ ENTRY main {
   ROOT sort = f64[3072] sort(param0), dimensions={0}, to_apply=compare
 }
 
-// The sort dimension fits in a single partial tile, so only the bounds checked
-// compare loop is emitted: 78 xor masks with 2 comparisons each.
+// The sort dimension fits in a single partial tile, so only the rolled bounds
+// checked compare loop body is emitted (2 comparisons per step): 1 rolled flip
+// step and 1 rolled inner merge step = 2 steps (4 calls).
 // CHECK-LABEL: @sort(
-// CHECK-COUNT-156: call i8 @compare_lt(
-// CHECK-NOT:       call i8 @compare_lt(
+// CHECK-COUNT-4: call i8 @compare_lt(
+// CHECK-NOT:     call i8 @compare_lt(
+
+// -----
+
+HloModule TestModule, is_scheduled=true
+
+compare {
+  p.0.lhs = f32[] parameter(0)
+  p.0.rhs = f32[] parameter(1)
+  ROOT lt = pred[] compare(p.0.lhs, p.0.rhs), direction=LT
+}
+
+ENTRY main {
+  param0 = f32[40, 16384] parameter(0)
+  ROOT sort = f32[40, 16384] sort(param0), dimensions={1}, to_apply=compare
+}
+
+// 14 stages with tile_size 4096. Without clusters (a100, a6000, ROCm), launches
+// 5 unique kernels (@sort__4 .. @sort). On Hopper+ (h100_sxm, b200), a 2-block
+// cluster covers 13 stages (cluster_tile_size 8192), deduplicated to 3 unique
+// kernels (@sort__2, @sort__1, @sort).
+// CHECK-a100_pcie_80-LABEL:    @sort__4(
+// CHECK-a100_pcie_80-NOT:      llvm.nvvm.mapa
+// CHECK-a100_pcie_80-NOT:      nvvm.cluster_dim
+// CHECK-a6000-LABEL:           @sort__4(
+// CHECK-a6000-NOT:             llvm.nvvm.mapa
+// CHECK-a6000-NOT:             nvvm.cluster_dim
+// CHECK-GCN-LABEL:             @sort__4(
+// CHECK-h100_sxm-NOT:          @sort__3(
+// CHECK-h100_sxm-LABEL:        @sort__2(
+// CHECK-h100_sxm:              llvm.nvvm.barrier.cluster.arrive.aligned()
+// CHECK-h100_sxm-COUNT-2:      call i8 @compare_lt
+// CHECK-h100_sxm:              llvm.nvvm.barrier.cluster.arrive.aligned()
+// CHECK-h100_sxm-COUNT-24:     call i8 @compare_lt
+// CHECK-h100_sxm-NOT:          call i8 @compare_lt
+// CHECK-h100_sxm-LABEL:        @sort__1(
+// CHECK-h100_sxm-LABEL:        @sort(
+// CHECK-h100_sxm:              llvm.nvvm.read.ptx.sreg.cluster.ctaid.x()
+// CHECK-h100_sxm-COUNT-58:     call i8 @compare_lt
+// CHECK-h100_sxm:              llvm.nvvm.barrier.cluster.arrive.aligned()
+// CHECK-h100_sxm-COUNT-4:      call i8 @compare_lt
+// CHECK-h100_sxm-NOT:          call i8 @compare_lt
+// CHECK-h100_sxm:              "nvvm.cluster_dim"="2,1,1"
+// CHECK-b200-NOT:              @sort__3(
+// CHECK-b200-LABEL:            @sort__2(
+// CHECK-b200:                  llvm.nvvm.barrier.cluster.arrive.aligned()
+// CHECK-b200-COUNT-2:          call i8 @compare_lt
+// CHECK-b200:                  llvm.nvvm.barrier.cluster.arrive.aligned()
+// CHECK-b200-COUNT-24:         call i8 @compare_lt
+// CHECK-b200-NOT:              call i8 @compare_lt
+// CHECK-b200-LABEL:            @sort__1(
+// CHECK-b200-LABEL:            @sort(
+// CHECK-b200:                  llvm.nvvm.read.ptx.sreg.cluster.ctaid.x()
+// CHECK-b200-COUNT-58:         call i8 @compare_lt
+// CHECK-b200:                  llvm.nvvm.barrier.cluster.arrive.aligned()
+// CHECK-b200-COUNT-4:          call i8 @compare_lt
+// CHECK-b200-NOT:              call i8 @compare_lt
+// CHECK-b200:                  "nvvm.cluster_dim"="2,1,1"
+
+// -----
+
+HloModule TestModule, is_scheduled=true
+
+compare {
+  p.0.lhs = f32[] parameter(0)
+  p.0.rhs = f32[] parameter(1)
+  ROOT lt = pred[] compare(p.0.lhs, p.0.rhs), direction=LT
+}
+
+ENTRY main {
+  param0 = f32[40, 14848] parameter(0)
+  ROOT sort = f32[40, 14848] sort(param0), dimensions={1}, to_apply=compare
+}
+
+// Non-power-of-2 multi-tile sort splits per-tile so full tiles run the
+// unrolled fast path while the trailing partial tile stays rolled. On Hopper+
+// (h100_sxm, b200), 4 active tiles launch in 2-block clusters (3 unique
+// kernels) and keep the full-tile fast path on tiles 0..2.
+// CHECK-a100_pcie_80-LABEL:    @sort__4(
+// CHECK-a100_pcie_80-NOT:      llvm.nvvm.mapa
+// CHECK-a100_pcie_80-NOT:      nvvm.cluster_dim
+// CHECK-a6000-LABEL:           @sort__4(
+// CHECK-a6000-NOT:             llvm.nvvm.mapa
+// CHECK-a6000-NOT:             nvvm.cluster_dim
+// CHECK-GCN-LABEL:             @sort__4(
+// CHECK-h100_sxm-NOT:          @sort__3(
+// CHECK-h100_sxm-LABEL:        @sort__2(
+// CHECK-h100_sxm-COUNT-30:     call i8 @compare_lt
+// CHECK-h100_sxm-NOT:          call i8 @compare_lt
+// CHECK-h100_sxm-LABEL:        @sort__1(
+// CHECK-h100_sxm-LABEL:        @sort(
+// CHECK-h100_sxm-COUNT-70:     call i8 @compare_lt
+// CHECK-h100_sxm-NOT:          call i8 @compare_lt
+// CHECK-h100_sxm:              ret void
+// CHECK-h100_sxm:              "nvvm.cluster_dim"="2,1,1"
+// CHECK-b200-NOT:              @sort__3(
+// CHECK-b200-LABEL:            @sort__2(
+// CHECK-b200-COUNT-30:         call i8 @compare_lt
+// CHECK-b200-NOT:              call i8 @compare_lt
+// CHECK-b200-LABEL:            @sort__1(
+// CHECK-b200-LABEL:            @sort(
+// CHECK-b200-COUNT-70:         call i8 @compare_lt
+// CHECK-b200-NOT:              call i8 @compare_lt
+// CHECK-b200:                  ret void
+// CHECK-b200:                  "nvvm.cluster_dim"="2,1,1"
+
+// -----
+
+HloModule TestModule, is_scheduled=true
+
+compare {
+  p.0.lhs = f32[] parameter(0)
+  p.0.rhs = f32[] parameter(1)
+  ROOT lt = pred[] compare(p.0.lhs, p.0.rhs), direction=LT
+}
+
+ENTRY main {
+  param0 = f32[16384] parameter(0)
+  ROOT sort = f32[16384] sort(param0), dimensions={0}, to_apply=compare
+}
+
+// 4 unclustered tiles <= SM core_count (132 on H100, 148 on B200): clustering
+// is skipped, launching 5 unique kernels (initial 12 intra-tile stages, global
+// steps, and reused trailing intra-tile merge).
+// CHECK-NOT:      @sort__5(
+// CHECK-LABEL:    @sort__4(
+// CHECK-LABEL:    @sort__3(
+// CHECK-LABEL:    @sort__2(
+// CHECK-COUNT-24: call i8 @compare_lt
+// CHECK-LABEL:    @sort__1(
+// CHECK-LABEL:    @sort(
+// CHECK-COUNT-58: call i8 @compare_lt
+// CHECK-NOT:      call i8 @compare_lt
+// CHECK-NOT:      llvm.nvvm.mapa
+// CHECK-NOT:      nvvm.cluster_dim
+
+// -----
+
+HloModule TestModule, is_scheduled=true
+
+compare {
+  p.0.lhs = f32[] parameter(0)
+  p.0.rhs = f32[] parameter(1)
+  ROOT lt = pred[] compare(p.0.lhs, p.0.rhs), direction=LT
+}
+
+ENTRY main {
+  param0 = f32[40, 12800] parameter(0)
+  ROOT sort = f32[40, 12800] sort(param0), dimensions={1}, to_apply=compare
+}
+
+// 4 tiles x 40 = 160 blocks (> core_count) and even tile count, but 3584 / 16384
+// = 21.9% element-level out-of-bounds padding (> 12.5%): clustering is skipped
+// and non-power-of-2 tiles split into unrolled full tiles + rolled partial tile.
+// CHECK-LABEL:    @sort__4(
+// CHECK-LABEL:    @sort__3(
+// CHECK-LABEL:    @sort__2(
+// CHECK-COUNT-26: call i8 @compare_lt
+// CHECK-NOT:      call i8 @compare_lt
+// CHECK-LABEL:    @sort__1(
+// CHECK-LABEL:    @sort(
+// CHECK-COUNT-62: call i8 @compare_lt
+// CHECK-NOT:      call i8 @compare_lt
+// CHECK:          ret void
+// CHECK-NOT:      llvm.nvvm.mapa
+// CHECK-NOT:      nvvm.cluster_dim
+
+// -----
+
+// The first two sort fusions are identical and share one kernel. The third one
+// has another iota dimension and gets its own.
+// CHECK-COUNT-2: define {{ptx_kernel|amdgpu_kernel}} void
+// CHECK-NOT:     define {{ptx_kernel|amdgpu_kernel}} void
+
+HloModule SortKernelReuse, is_scheduled=true
+
+compare {
+  p.0.lhs = s32[] parameter(0)
+  p.0.rhs = s32[] parameter(1)
+  p.1.lhs = s32[] parameter(2)
+  p.1.rhs = s32[] parameter(3)
+  lt_key = pred[] compare(p.0.lhs, p.0.rhs), direction=LT
+  eq_key = pred[] compare(p.0.lhs, p.0.rhs), direction=EQ
+  lt_idx = pred[] compare(p.1.lhs, p.1.rhs), direction=LT
+  ROOT res = pred[] select(eq_key, lt_idx, lt_key)
+}
+
+sort_fusion.0 {
+  p0 = s32[4,64]{1,0} parameter(0)
+  iota = s32[4,64]{1,0} iota(), iota_dimension=1
+  ROOT sort = (s32[4,64]{1,0}, s32[4,64]{1,0}) sort(p0, iota),
+      dimensions={1}, to_apply=compare
+}
+
+sort_fusion.1 {
+  p0 = s32[4,64]{1,0} parameter(0)
+  iota = s32[4,64]{1,0} iota(), iota_dimension=1
+  ROOT sort = (s32[4,64]{1,0}, s32[4,64]{1,0}) sort(p0, iota),
+      dimensions={1}, to_apply=compare
+}
+
+sort_fusion.2 {
+  p0 = s32[4,64]{1,0} parameter(0)
+  iota = s32[4,64]{1,0} iota(), iota_dimension=0
+  ROOT sort = (s32[4,64]{1,0}, s32[4,64]{1,0}) sort(p0, iota),
+      dimensions={1}, to_apply=compare
+}
+
+ENTRY main {
+  p0 = s32[4,64]{1,0} parameter(0)
+  p1 = s32[4,64]{1,0} parameter(1)
+  p2 = s32[4,64]{1,0} parameter(2)
+  f0 = (s32[4,64]{1,0}, s32[4,64]{1,0}) fusion(p0), kind=kCustom, calls=sort_fusion.0
+  f1 = (s32[4,64]{1,0}, s32[4,64]{1,0}) fusion(p1), kind=kCustom, calls=sort_fusion.1
+  f2 = (s32[4,64]{1,0}, s32[4,64]{1,0}) fusion(p2), kind=kCustom, calls=sort_fusion.2
+  ROOT t = ((s32[4,64]{1,0}, s32[4,64]{1,0}),
+            (s32[4,64]{1,0}, s32[4,64]{1,0}),
+            (s32[4,64]{1,0}, s32[4,64]{1,0})) tuple(f0, f1, f2)
+}

@@ -21,6 +21,7 @@ limitations under the License.
 #include <memory>
 #include <ostream>
 #include <string>
+#include <vector>
 
 #include "absl/base/attributes.h"
 #include "absl/base/macros.h"
@@ -65,10 +66,7 @@ class Tile {
   // Returns a TileProto representation of the Tile.
   TileProto ToProto() const;
 
-  bool operator==(const Tile& other) const {
-    return dimensions() == other.dimensions();
-  }
-  bool operator!=(const Tile& other) const { return !(*this == other); }
+  bool operator==(const Tile& other) const = default;
 
   // Prints the Tile in the following format:
   // (dimension_1,dimension_2,...).
@@ -116,7 +114,7 @@ class Tile {
   absl::InlinedVector<int64_t, 2> dimensions_;
 };
 
-using TileVector = absl::InlinedVector<Tile, 3>;
+using TileVector = absl::InlinedVector<Tile, 1>;
 
 // Describes how data is split between different memories. Each SplitConfig
 // object represents a split in one dimension. Each SplitConfig is associated
@@ -146,11 +144,7 @@ class SplitConfig {
   // Returns a SplitConfigProto representation of the SplitConfig.
   SplitConfigProto ToProto() const;
 
-  bool operator==(const SplitConfig& other) const {
-    return dimension() == other.dimension() &&
-           split_indices() == other.split_indices();
-  }
-  bool operator!=(const SplitConfig& other) const { return !(*this == other); }
+  bool operator==(const SplitConfig& other) const = default;
 
   // Formats this SplitConfig as "(dimension:split_indices)".
   // For example, (0:512,1024) means that dimension 0 is split into three
@@ -335,7 +329,6 @@ class Layout {
   };
 
   bool operator==(const Layout& other) const;
-  bool operator!=(const Layout& other) const { return !(*this == other); }
 
   // Methods for accessing the minor-to-major array.
   ABSL_DEPRECATE_AND_INLINE()
@@ -498,7 +491,7 @@ class Layout {
 
   // The split configurations of the shape, which describes how the storage of
   // the tensor is split between different physical memories.
-  absl::InlinedVector<SplitConfig, 1> split_configs_;
+  std::vector<SplitConfig> split_configs_;
 
   // The shape is padded at the end to a multiple of, in terms of number of
   // elements, this value. This is useful when tiling does not bring the shape

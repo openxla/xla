@@ -637,9 +637,6 @@ class HloComputation {
   bool operator==(const HloComputation& other) const {
     return Equal(other, true);
   }
-  bool operator!=(const HloComputation& other) const {
-    return !(*this == other);
-  }
 
   // Replaces old instruction with newly created instruction. Removes old
   // instruction from computation. Updates uses and root instruction.
@@ -917,6 +914,15 @@ class HloComputation {
   // Returns true iff this computation can be inlined as a single instruction.
   bool CanExpandIntoSingleInstruction() const;
 
+  // Returns true iff:
+  //   1. This is a main-thread async computation.
+  //   2. It is not a collectives group computation (unique caller with
+  //      kCollectiveGroupMarkerAttr frontend attribute).
+  // Such computations are either 'AsyncBarrierComputations' that must only
+  // contain {parameter, gte, root} instructions, or are async computations
+  // that must only contain {parameter, root} instructions.
+  bool IsRestrictedAsyncComputation() const;
+
   // A comparator that orders computations by their unique IDs. This is used
   // for determinism.
   struct UniqueIdComparator {
@@ -964,14 +970,16 @@ class HloComputation {
   bool IsEntryInstUnboundedDynamic() const;
 
   // Backend config accessors for HloComputation.
-  template <typename ConfigProto, EnableIfProto<ConfigProto>* = nullptr>
+  template <typename ConfigProto>
+    requires IsProtoMessage<ConfigProto>
   absl::StatusOr<ConfigProto> backend_config() const {
     ConfigProto proto;
     ABSL_RETURN_IF_ERROR(backend_config_->GetProto(&proto));
     return proto;
   }
 
-  template <typename ConfigProto, EnableIfProto<ConfigProto>* = nullptr>
+  template <typename ConfigProto>
+    requires IsProtoMessage<ConfigProto>
   absl::Status MutateBackendConfig(
       const std::function<absl::Status(ConfigProto*)>& fn) {
     if (backend_config_.use_count() > 1) {
@@ -1159,9 +1167,6 @@ class HloComputation {
     }
     bool operator==(const NeighborIterator& other) const {
       return it_ == other.it_;
-    }
-    bool operator!=(const NeighborIterator& other) const {
-      return it_ != other.it_;
     }
 
    private:

@@ -97,18 +97,16 @@ struct MismatchDetails {
   // highlighting, the graph view, and tooltips are unaffected.
   bool has_element_level_data = true;
   std::optional<double> diff_score;
+  // The instruction matched its reference. Set with diff_score = 0.0: it
+  // renders green, without a mismatch tooltip or tensor inspector state.
+  bool verified_match = false;
 };
 
 struct TensorKey {
   std::string instruction_name;
   xla::ShapeIndex shape_index;
 
-  bool operator==(const TensorKey& other) const {
-    return instruction_name == other.instruction_name &&
-           shape_index == other.shape_index;
-  }
-
-  bool operator!=(const TensorKey& other) const { return !(*this == other); }
+  bool operator==(const TensorKey& other) const = default;
 
   bool operator<(const TensorKey& other) const {
     if (instruction_name != other.instruction_name) {

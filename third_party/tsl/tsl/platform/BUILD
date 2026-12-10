@@ -709,7 +709,6 @@ cc_library(
     name = "net",
     textual_hdrs = ["net.h"],
     deps = tf_windows_aware_platform_deps("net") + [
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -1038,6 +1037,10 @@ tsl_cc_test(
 cc_library(
     name = "cuda_root_path",
     compatible_with = get_compatible_with_portable(),
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
     textual_hdrs = ["cuda_root_path.h"],
     deps = tf_cuda_root_path_deps(),
 )

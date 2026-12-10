@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "tsl/platform/path.h"
 #include "tsl/platform/protobuf.h"
@@ -299,7 +300,8 @@ TEST(TestLibTest, CompareGPUExecutables_IgnoresBufferAssignmentFields) {
   EXPECT_OK(AOTInterceptionPjrtClient::CompareGPUExecutables(fresh, golden));
 }
 
-TEST(TestLibTest, CompareGPUExecutables_IgnoresOnlyCollectiveKernelCubin) {
+TEST(TestLibTest,
+     CompareGPUExecutables_IgnoresCollectiveKernelCubinAndShmemBytes) {
   auto golden = ParseTextProtoOrDie<HumanReadableAotExecutable>(R"pb(
     gpu_executable {
       thunks {
@@ -311,35 +313,158 @@ TEST(TestLibTest, CompareGPUExecutables_IgnoresOnlyCollectiveKernelCubin) {
       }
     }
   )pb");
-  auto fresh_cubin = ParseTextProtoOrDie<HumanReadableAotExecutable>(R"pb(
+  auto fresh_codegen = ParseTextProtoOrDie<HumanReadableAotExecutable>(R"pb(
     gpu_executable {
       thunks {
         collective_kernel_thunk {
           kernel_name: "collective_kernel"
-          shmem_bytes: 64
+          shmem_bytes: 128
           cubin: "fresh_cubin_that_should_be_ignored"
         }
       }
     }
   )pb");
   EXPECT_OK(
-      AOTInterceptionPjrtClient::CompareGPUExecutables(fresh_cubin, golden));
+      AOTInterceptionPjrtClient::CompareGPUExecutables(fresh_codegen, golden));
 
-  // Fields next to the cubin that the runtime acts on are still compared.
-  auto fresh_shmem = ParseTextProtoOrDie<HumanReadableAotExecutable>(R"pb(
+  // Non-codegen fields next to the cubin that the runtime acts on are still
+  // compared.
+  auto fresh_kernel_name = ParseTextProtoOrDie<HumanReadableAotExecutable>(R"pb(
     gpu_executable {
       thunks {
         collective_kernel_thunk {
-          kernel_name: "collective_kernel"
-          shmem_bytes: 128
+          kernel_name: "other_collective_kernel"
+          shmem_bytes: 64
           cubin: "golden_cubin"
         }
       }
     }
   )pb");
+  EXPECT_THAT(AOTInterceptionPjrtClient::CompareGPUExecutables(
+                  fresh_kernel_name, golden),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("kernel_name")));
+}
+
+TEST(TestLibTest, CompareGPUExecutables_IgnoresCollectiveKernelCodegenParams) {
+  constexpr absl::string_view kGolden = R"pb(
+    gpu_executable {
+      thunks {
+        collective_kernel_thunk {
+          kernel_name: "collective_kernel"
+          launch_dimensions { block_counts { coordinates { x: 32 y: 1 z: 1 } } }
+          use_pdl: false
+          kernel_spec {
+            scratch_buffers {
+              size_bytes: 256
+              symmetric_memory_type: SYMMETRIC_MEMORY_TYPE_LOAD_STORE_ACCESSIBLE
+              should_memzero: true
+              should_double_buffer: true
+            }
+            argument_descriptors { type: KERNEL_ARG_TYPE_RUNTIME_RANK }
+            invocation_count_increment: 2
+            device_sync_count: false
+          }
+        }
+      }
+    }
+  )pb";
+  const auto golden = ParseTextProtoOrDie<HumanReadableAotExecutable>(kGolden);
+  auto compare_with = [&](absl::string_view from, absl::string_view to) {
+    return AOTInterceptionPjrtClient::CompareGPUExecutables(
+        ParseTextProtoOrDie<HumanReadableAotExecutable>(
+            absl::StrReplaceAll(kGolden, {{from, to}})),
+        golden);
+  };
+  EXPECT_OK(compare_with("x: 32", "x: 128"));
+  EXPECT_OK(compare_with("size_bytes: 256", "size_bytes: 1536"));
+  EXPECT_OK(compare_with("invocation_count_increment: 2",
+                         "invocation_count_increment: 1"));
+
+  // Runtime mode switches and non-ignored kernel_spec fields stay compared.
+  auto fails_on = [](absl::string_view field) {
+    return StatusIs(absl::StatusCode::kInternal, HasSubstr(field));
+  };
+  EXPECT_THAT(compare_with("use_pdl: false", "use_pdl: true"),
+              fails_on("use_pdl"));
+  EXPECT_THAT(compare_with("should_memzero: true", "should_memzero: false"),
+              fails_on("should_memzero"));
   EXPECT_THAT(
-      AOTInterceptionPjrtClient::CompareGPUExecutables(fresh_shmem, golden),
-      StatusIs(absl::StatusCode::kInternal, HasSubstr("shmem_bytes")));
+      compare_with("should_double_buffer: true", "should_double_buffer: false"),
+      fails_on("should_double_buffer"));
+  EXPECT_THAT(
+      compare_with("device_sync_count: false", "device_sync_count: true"),
+      fails_on("device_sync_count"));
+  EXPECT_THAT(compare_with("KERNEL_ARG_TYPE_RUNTIME_RANK",
+                           "KERNEL_ARG_TYPE_INVOCATION_COUNT"),
+              fails_on("argument_descriptors"));
+  EXPECT_THAT(compare_with("SYMMETRIC_MEMORY_TYPE_LOAD_STORE_ACCESSIBLE",
+                           "SYMMETRIC_MEMORY_TYPE_XLA_RENDEZVOUS"),
+              fails_on("symmetric_memory_type"));
+}
+
+TEST(TestLibTest, CompareGPUExecutables_IgnoresHostSpecificHostExecuteFields) {
+  constexpr absl::string_view kGolden = R"pb(
+    gpu_executable {
+      thunks {
+        host_execute_start_thunk {
+          executable_proto {
+            hlo_module { name: "offloaded" id: 2 }
+            aot_compilation_result {
+              hlo_module { hlo_module { name: "golden_optimized" id: 3 } }
+              thunk_sequence {
+                thunks {
+                  info { module_id: 3 }
+                  kernel_thunk { kernel_name: "subtract_kernel" }
+                }
+              }
+              object_files { contents: "golden_code" name: "golden.o" }
+              target_machine_options {
+                cpu: "sapphirerapids"
+                features: "+avx512f"
+              }
+            }
+          }
+        }
+      }
+    }
+  )pb";
+  auto golden = ParseTextProtoOrDie<HumanReadableAotExecutable>(kGolden);
+  // Differs in the module ids, the CPU-optimized module, the machine code and
+  // the target CPU.
+  auto fresh = ParseTextProtoOrDie<HumanReadableAotExecutable>(R"pb(
+    gpu_executable {
+      thunks {
+        host_execute_start_thunk {
+          executable_proto {
+            hlo_module { name: "offloaded" id: 12 }
+            aot_compilation_result {
+              hlo_module { hlo_module { name: "fresh_optimized" id: 13 } }
+              thunk_sequence {
+                thunks {
+                  info { module_id: 13 }
+                  kernel_thunk { kernel_name: "subtract_kernel" }
+                }
+              }
+              object_files { contents: "fresh_code_1" name: "fresh_1.o" }
+              object_files { contents: "fresh_code_0" name: "fresh_0.o" }
+              target_machine_options {
+                cpu: "emeraldrapids"
+                features: "+avx512f,+amx-tile"
+              }
+            }
+          }
+        }
+      }
+    }
+  )pb");
+  EXPECT_OK(AOTInterceptionPjrtClient::CompareGPUExecutables(fresh, golden));
+
+  // The embedded CPU thunks are still compared.
+  auto fresh_kernel_name = ParseTextProtoOrDie<HumanReadableAotExecutable>(
+      absl::StrReplaceAll(kGolden, {{"subtract_kernel", "divide_kernel"}}));
+  EXPECT_THAT(AOTInterceptionPjrtClient::CompareGPUExecutables(
+                  fresh_kernel_name, golden),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("kernel_name")));
 }
 
 TEST(TestLibTest, CompareGPUExecutables_IgnoresHloModule) {
@@ -601,10 +726,9 @@ class CompareGPUExecutablesDebugOptionsTest
 // not cause a mismatch.
 TEST_P(CompareGPUExecutablesDebugOptionsTest, IgnoresCompileOnlyFields) {
   constexpr int kCompileOnlyFields[] = {
-      DebugOptions::kXlaGpuExperimentalAutotuneBackendsFieldNumber,
+      DebugOptions::kXlaConfigAssignerBackendsFieldNumber,
       DebugOptions::kXlaGpuExperimentalDeterministicOpsTritonFieldNumber,
       DebugOptions::kXlaGpuExperimentalEnableConvFusionFieldNumber,
-      DebugOptions::kXlaGpuExperimentalGemmFusionV2FieldNumber,
       DebugOptions::kXlaGpuUnsupportedUseCrossHostOneShotKernelFieldNumber,
   };
   DebugOptions fresh_options;

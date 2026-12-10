@@ -35,7 +35,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk_id.h"
 #include "xla/backends/gpu/runtime/thunk_pass_pipeline.h"
 #include "xla/backends/gpu/runtime/while_thunk.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/xla.pb.h"
@@ -116,7 +116,8 @@ class CommandBufferAsyncConversionTest : public testing::Test {
     options.set_xla_gpu_command_buffer_scheduling_mode(DebugOptions::LHS);
     se::DeviceDescription device = TestGpuDeviceInfo::RTXA6000DeviceInfo();
     RejectingAllocator allocator;
-    return CommandBufferConversionPass("test", /*devices_in_process=*/1)
+    return CommandBufferConversionPass("test", /*devices_in_process=*/1,
+                                       /*slice_size=*/0)
         .Run(&thunks, options, /*hlo_module=*/nullptr, device, allocator);
   }
 
@@ -430,6 +431,15 @@ TEST_F(CommandBufferAsyncConversionTest, DuplicateOutstandingStart) {
                                       Thunk::kAsyncDone, Thunk::kAsyncDone,
                                       Thunk::kCommandBuffer));
   }
+}
+
+TEST_F(CommandBufferAsyncConversionTest, KeepsLocalityDomainRegionUncaptured) {
+  ThunkSequence thunks;
+  auto* start = Start(thunks, /*convertible=*/true, LocalityDomainStreamId(0));
+  Done(thunks, start);
+  ASSERT_OK_AND_ASSIGN(bool changed, Convert(thunks));
+  EXPECT_FALSE(changed);
+  EXPECT_THAT(thunks, ThunkKindsAre(Thunk::kAsyncStart, Thunk::kAsyncDone));
 }
 
 }  // namespace

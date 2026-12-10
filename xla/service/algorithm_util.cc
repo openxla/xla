@@ -251,11 +251,14 @@ bool IsSupportedByCudnn(PrecisionConfig::Algorithm algorithm) {
   }
 }
 
-bool IsSupportedByElementalIrEmitter(PrecisionConfig::Algorithm algorithm) {
+bool IsSupportedByElementalDotEmitter(PrecisionConfig::Algorithm algorithm) {
   switch (algorithm) {
     // Probably more can be added.
     case PrecisionConfig::ALG_DOT_BF16_BF16_F32:
+    case PrecisionConfig::ALG_DOT_F16_F16_F16:
+    case PrecisionConfig::ALG_DOT_F16_F16_F32:
     case PrecisionConfig::ALG_DOT_F32_F32_F32:
+    case PrecisionConfig::ALG_DOT_F64_F64_F64:
     case PrecisionConfig::ALG_UNSET:
       return true;
     default:

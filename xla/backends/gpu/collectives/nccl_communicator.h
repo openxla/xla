@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/functional/function_ref.h"
@@ -38,12 +39,14 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
 #include "xla/backends/gpu/collectives/gxl_communicator.h"
 #include "xla/backends/gpu/collectives/nccl_types.h"
+#include "xla/backends/gpu/runtime/ffi_kernel_registry.h"
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/core/collectives/registered_memory.h"
 #include "xla/core/collectives/symmetric_memory.h"
 #include "xla/debug_options_flags.h"
+#include "xla/ffi/api/kernel_c_api.h"
 #include "xla/ffi/api/record_c_api.h"
 #include "xla/future.h"
 #include "xla/stream_executor/command_buffer.h"
@@ -73,6 +76,7 @@ struct NcclCapabilities {
   bool supports_device_comm;
   bool supports_one_sided_comm;
   bool supports_gin;
+  bool supports_cft;
   std::optional<int> lsa_size;
 
   // Reason one-sided comm is not supported, cached at construction. Empty
@@ -110,6 +114,19 @@ class NcclCommunicator : public GpuCommunicator {
   NcclCommunicator& operator=(const NcclCommunicator&) = delete;
   NcclCommunicator& operator=(NcclCommunicator&&) = delete;
 
+  // Creates a child communicator. All ranks in the parent communicator must
+  // call concurrently and outside an NCCL group. Create() must still wait
+  // for the child's readiness before use.
+  //
+  // A blocking split publishes the child handle before returning. For a
+  // nonblocking split, this method waits for the parent to publish the child
+  // handle.
+  //
+  // The parent mutex is held for the whole split. The wait for a nonblocking
+  // split has no timeout, and only Abort() can interrupt it.
+  absl::StatusOr<ncclComm_t> Split(int color, int key,
+                                   ncclConfig_t config) const;
+
   absl::Status Abort() final;
   absl::Status HealthCheck() const final;
   absl::StatusOr<size_t> NumRanks() const final;
@@ -141,6 +158,11 @@ class NcclCommunicator : public GpuCommunicator {
 
   absl::StatusOr<std::unique_ptr<SymmetricMemory>> CreateSymmetricMemory(
       se::DeviceAddressBase addr, bool symmetric_window) final;
+
+  absl::StatusOr<std::shared_ptr<SymmetricMemory>> AcquireSymmetricMemory(
+      se::DeviceAddressBase addr, bool symmetric_window) final;
+
+  void ReleaseSymmetricMemory(se::DeviceAddressBase addr) final;
 
   Future<> GroupExecute(absl::AnyInvocable<absl::Status() &&> group) final;
 
@@ -212,6 +234,8 @@ class NcclCommunicator : public GpuCommunicator {
                    std::shared_ptr<NcclCommState> comm,
                    std::unique_ptr<tsl::Executor> executor,
                    std::shared_ptr<CancellationToken> cancel);
+
+  void ClearCachedSymmetricMemories();
 
   absl::Status GroupLaunch(absl::FunctionRef<absl::Status()> group);
 
@@ -311,6 +335,7 @@ class NcclCommunicator : public GpuCommunicator {
 
   struct CrossDeviceBarrierParams {
     se::gpu::MultiGpuBarrierWithNcclKernel::KernelType& kernel;
+    const XLA_FFI_Kernel* ffi_kernel;
     size_t num_ranks;
     RankId rank;
     SymmetricMemory* sym_mem;
@@ -377,6 +402,9 @@ class NcclCommunicator : public GpuCommunicator {
   bool is_cross_device_barrier_initiated_ ABSL_GUARDED_BY(barrier_mu_) = false;
   se::gpu::MultiGpuBarrierWithNcclKernel::KernelType
       cross_device_barrier_kernel_ ABSL_GUARDED_BY(barrier_mu_);
+  // Safe with CommandBufferThunk: cached command buffers are tied to the
+  // GpuClique and cleared before ~NcclCommunicator frees the barrier kernel.
+  ScopedFfiKernel cross_device_barrier_ffi_kernel_ ABSL_GUARDED_BY(barrier_mu_);
   tsl::TiedRef<se::MemoryAllocation> tied_cross_device_barrier_signal_value_
       ABSL_GUARDED_BY(barrier_mu_);
   tsl::TiedRef<se::MemoryAllocation> tied_cross_device_barrier_signal_
@@ -389,6 +417,18 @@ class NcclCommunicator : public GpuCommunicator {
       ABSL_GUARDED_BY(semaphore_mu_);
   tsl::TiedRef<SymmetricMemory> tied_clique_symmetric_memory_
       ABSL_GUARDED_BY(semaphore_mu_);
+
+  struct CachedSymmetricMemory {
+    std::shared_ptr<SymmetricMemory> memory;
+    bool symmetric_window;
+  };
+
+  absl::Mutex cached_symmetric_memories_mu_;
+
+  // Symmetric memory registrations returned by `AcquireSymmetricMemory`, keyed
+  // by the registered base address.
+  absl::flat_hash_map<void*, CachedSymmetricMemory> cached_symmetric_memories_
+      ABSL_GUARDED_BY(cached_symmetric_memories_mu_);
 };
 
 //===----------------------------------------------------------------------===//
@@ -413,6 +453,8 @@ class NcclDeviceCommunicator : public GpuDeviceCommunicator {
   // Returns the size of the load/store accessible communication.
   int64_t lsa_size() const final { return dev_comm_.lsaSize; };
 
+  int32_t granted_cft_caps() const final { return granted_cft_caps_; }
+
   std::string ToString() const final;
 
   se::PackedKernelArg PackKernelArg() const final;
@@ -421,12 +463,13 @@ class NcclDeviceCommunicator : public GpuDeviceCommunicator {
   NcclDeviceCommunicator(std::shared_ptr<NcclCommState> parent_comm,
                          se::StreamExecutor* stream_executor,
                          std::shared_ptr<tsl::Executor> executor,
-                         ncclDevComm dev_comm);
+                         ncclDevComm dev_comm, int32_t granted_cft_caps);
 
   std::shared_ptr<NcclCommState> parent_comm_;
   se::StreamExecutor* stream_executor_;
   std::shared_ptr<tsl::Executor> executor_;
   ncclDevComm dev_comm_;
+  int32_t granted_cft_caps_ = 0;
 };
 
 }  // namespace xla::gpu
