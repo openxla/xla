@@ -42,6 +42,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
+#include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -82,6 +83,14 @@ using ::testing::Property;
 using ::testing::StartsWith;
 using ::testing::StrEq;
 using ::testing::UnorderedElementsAre;
+
+// Test only predicate matching custom call target "passthrough"; production
+// code has no special handling for this target name.
+//
+// REQUIRES: `inst` is not null.
+bool IsTestPassthroughCustomCall(const HloInstruction* inst) {
+  return inst->IsCustomCall("passthrough");
+}
 
 class AsyncRematerializationTest : public RematerializationTestBase {
  protected:
@@ -179,7 +188,8 @@ class RecomputeAndCompressHloRematerializationTest
           on_rematerialized = nullptr,
       HloRematerialization::RematerializationSizes* sizes = nullptr,
       const AliasInfo* alias_info = nullptr,
-      const absl::flat_hash_set<absl::string_view>& execution_threads = {}) {
+      const absl::flat_hash_set<absl::string_view>& execution_threads = {},
+      HloDataflowAnalysis::PassthroughPredicate is_passthrough = nullptr) {
     TF_EXPECT_OK(verifier().Run(module).status());
     if (!module->has_schedule()) {
       HloMemoryScheduler scheduler(&alias_info_, [](const BufferValue& buffer) {
@@ -209,6 +219,7 @@ class RecomputeAndCompressHloRematerializationTest
         /*async_computation_parallelism=*/{},
         /*remat_algorithm=*/remat_algorithm);
     options.alias_info = alias_info;
+    options.is_passthrough = std::move(is_passthrough);
     HloRematerialization::RematerializationSizes sizes_local;
     HloRematerialization::RematerializationSizes& sizes_ref =
         sizes != nullptr ? *sizes : sizes_local;
@@ -1167,9 +1178,9 @@ class CompressingRematerializationTest : public RematerializationTestBase {
     return result;
   }
 
-  absl::StatusOr<bool> RunHloRematerialization(int64_t memory_limit_bytes,
-                                               HloModule* module,
-                                               int64_t min_remat_size = 0) {
+  absl::StatusOr<bool> RunHloRematerialization(
+      int64_t memory_limit_bytes, HloModule* module, int64_t min_remat_size = 0,
+      HloDataflowAnalysis::PassthroughPredicate is_passthrough = nullptr) {
     TF_EXPECT_OK(verifier().Run(module).status());
     HloRematerialization::RematerializationModeConfig config(
         /*recompute=*/false, /*compress=*/true, /*host_offload=*/false);
@@ -1183,6 +1194,7 @@ class CompressingRematerializationTest : public RematerializationTestBase {
         min_remat_size, ChooseCompactLayoutForShape,
         /*host_memory_offload_config=*/std::nullopt,
         /*async_computation_parallelism=*/{});
+    options.is_passthrough = std::move(is_passthrough);
     HloRematerialization::RematerializationSizes sizes;
     HloRematerialization remat(options, sizes);
     return remat.Run(module);
@@ -1361,11 +1373,91 @@ ENTRY %entry {
               op::Reduce(op::Copy(op::Copy(broadcast)), op::Constant()));
 }
 
+// Compression only rewires direct HLO users, so a placed passthrough with an
+// unplaced indirect user must prevent compressing the producer buffer.
+TEST_F(CompressingRematerializationTest,
+       PassthroughIndirectUseBlocksCompression) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule fusion, is_scheduled=true
+
+%add_float {
+  %x = f32[] parameter(0)
+  %y = f32[] parameter(1)
+  ROOT %add = f32[] add(f32[] %x, f32[] %y)
+}
+
+ENTRY %entry {
+  %param.0 = f32[] parameter(0)
+  %constant = f32[] constant(0)
+  %broadcast.0 = f32[64,2]{1,0} broadcast(f32[] %param.0), dimensions={}
+  %m = f32[64,2]{1,0} custom-call(%broadcast.0), custom_call_target="passthrough"
+  %negate = f32[64,2]{1,0} negate(f32[64,2]{1,0} %broadcast.0)
+  %reduce.0 = f32[] reduce(f32[64,2]{1,0} %negate, f32[] %constant), dimensions={1, 0}, to_apply=%add_float
+  %reduce.indirect = f32[] reduce(f32[64,2]{1,0} %m, f32[] %constant), dimensions={1, 0}, to_apply=%add_float
+  %reduce.direct = f32[] reduce(f32[64,2]{1,0} %broadcast.0, f32[] %constant), dimensions={1, 0}, to_apply=%add_float
+  %add = f32[] add(f32[] %reduce.0, f32[] %reduce.indirect)
+  ROOT %add.2 = f32[] add(f32[] %add, f32[] %reduce.direct)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunHloRematerialization(
+                           /*memory_limit_bytes=*/30 * 1024, module.get(),
+                           /*min_remat_size=*/0, IsTestPassthroughCustomCall));
+  EXPECT_FALSE(changed);
+  const HloInstruction* broadcast =
+      module->entry_computation()->GetInstructionWithName("broadcast.0");
+  EXPECT_EQ(
+      module->entry_computation()->GetInstructionWithName("m")->operand(0),
+      broadcast);
+  EXPECT_EQ(module->entry_computation()
+                ->GetInstructionWithName("reduce.direct")
+                ->operand(0),
+            broadcast);
+}
+
+// An unplaced zero user side effecting passthrough marks the producer buffer as
+// having indirect uses so compression does not retarget it onto a copy.
+TEST_F(CompressingRematerializationTest,
+       ZeroUserSideEffectingPassthroughBlocksCompression) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule fusion, is_scheduled=true
+
+%add_float {
+  %x = f32[] parameter(0)
+  %y = f32[] parameter(1)
+  ROOT %add = f32[] add(f32[] %x, f32[] %y)
+}
+
+ENTRY %entry {
+  %param.0 = f32[] parameter(0)
+  %constant = f32[] constant(0)
+  %broadcast.0 = f32[64,2]{1,0} broadcast(f32[] %param.0), dimensions={}
+  %negate = f32[64,2]{1,0} negate(f32[64,2]{1,0} %broadcast.0)
+  %reduce.0 = f32[] reduce(f32[64,2]{1,0} %negate, f32[] %constant), dimensions={1, 0}, to_apply=%add_float
+  %m = f32[64,2]{1,0} custom-call(%broadcast.0), custom_call_target="passthrough", custom_call_has_side_effect=true
+  %reduce.1 = f32[] reduce(f32[64,2]{1,0} %broadcast.0, f32[] %constant), dimensions={1, 0}, to_apply=%add_float
+  ROOT %add = f32[] add(f32[] %reduce.0, f32[] %reduce.1)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunHloRematerialization(
+                           /*memory_limit_bytes=*/30 * 1024, module.get(),
+                           /*min_remat_size=*/0, IsTestPassthroughCustomCall));
+  EXPECT_FALSE(changed);
+  const HloInstruction* broadcast =
+      module->entry_computation()->GetInstructionWithName("broadcast.0");
+  EXPECT_EQ(
+      module->entry_computation()->GetInstructionWithName("m")->operand(0),
+      broadcast);
+}
+
 class OffloadingRematerializationTest : public RematerializationTestBase {
  protected:
-  absl::StatusOr<bool> RunHloRematerialization(int64_t memory_limit_bytes,
-                                               HloModule* module,
-                                               int64_t min_remat_size = 0) {
+  absl::StatusOr<bool> RunHloRematerialization(
+      int64_t memory_limit_bytes, HloModule* module, int64_t min_remat_size = 0,
+      HloDataflowAnalysis::PassthroughPredicate is_passthrough = nullptr) {
     TF_EXPECT_OK(verifier().Run(module).status());
     if (!module->has_schedule()) {
       HloMemoryScheduler scheduler(&alias_info_, [](const BufferValue& buffer) {
@@ -1393,6 +1485,7 @@ class OffloadingRematerializationTest : public RematerializationTestBase {
         min_remat_size, /*compact_shape_function=*/nullptr,
         host_memory_offload_config,
         /*async_computation_parallelism=*/{});
+    options.is_passthrough = std::move(is_passthrough);
     HloRematerialization::RematerializationSizes sizes;
     HloRematerialization remat(options, sizes);
     return remat.Run(module);
@@ -1646,6 +1739,49 @@ ENTRY MyModule {
       instruction_sequence.instructions().back(),
       op::Add(op::Add(res_9_matcher, op::AsyncDone(op::AsyncStart(res_3))),
               res_3));
+}
+
+// An unplaced zero user side effecting passthrough prevents host offloading
+// res_3 so the passthrough is not retargeted onto copy_done_to_device.
+TEST_F(OffloadingRematerializationTest,
+       ZeroUserSideEffectingPassthroughBlocksHostOffload) {
+  constexpr absl::string_view hlo_string = R"hlo(
+HloModule MyModule, is_scheduled=true, entry_computation_layout={(f32[1024]{0}, f32[1024]{0})->f32[1024]{0}}
+
+ENTRY MyModule {
+  param_0 = f32[1024]{0} parameter(0)
+  param_1 = f32[1024]{0} parameter(1)
+  res_3 = f32[1024]{0} add(param_0, param_1)
+  res_4 = f32[1024]{0} tanh(res_3)
+  res_5 = f32[1024]{0} tanh(res_4)
+  res_6 = f32[1024]{0} tanh(res_5)
+  res_7 = f32[1024]{0} add(res_6, res_6)
+  res_8 = f32[1024]{0} add(res_7, res_5)
+  res_9 = f32[1024]{0} add(res_8, res_4)
+  m = f32[1024]{0} custom-call(res_3), custom_call_target="passthrough", custom_call_has_side_effect=true
+  res_10 = f32[1024]{0} add(res_9, res_3)
+  ROOT res_11 = f32[1024]{0} tanh(res_10)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+
+  SetCopyToHostSpeed(4.0 * 1024);
+  SetCopyFromHostSpeed(4.0 * 1024);
+  SetFlopsPerSecond(2 * 1024);
+  SetTranscendentalsPerSecond(2 * 1024);
+
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunHloRematerialization(
+                           /*memory_limit_bytes=*/10 * 1024, module.get(),
+                           /*min_remat_size=*/0, IsTestPassthroughCustomCall));
+  EXPECT_TRUE(changed);
+  ASSERT_TRUE(module->has_schedule());
+
+  const HloInstruction* res_3 = FindInstruction(module.get(), "res_3");
+  const HloInstruction* m = FindInstruction(module.get(), "m");
+  const HloInstruction* res_10 = FindInstruction(module.get(), "res_10");
+  EXPECT_EQ(m->operand(0), res_3);
+  EXPECT_EQ(res_10->operand(1), res_3);
 }
 
 class IndirectUseTest : public RecomputeAndCompressHloRematerializationTest,
@@ -2897,23 +3033,24 @@ class RematWithAliasInfoTest
   absl::StatusOr<bool> Run(
       HloModule* module, int64_t memory_limit_bytes, int block_size_limit = 1,
       HloRematerialization::RematerializationSizes* sizes = nullptr,
-      const absl::flat_hash_set<absl::string_view>& execution_threads = {}) {
+      const absl::flat_hash_set<absl::string_view>& execution_threads = {},
+      HloDataflowAnalysis::PassthroughPredicate is_passthrough = nullptr) {
     ABSL_ASSIGN_OR_RETURN(
-        bool changed,
-        RunHloRematerialization(memory_limit_bytes, module,
-                                /*min_remat_size=*/0, GetParam(),
-                                block_size_limit, /*on_rematerialized=*/nullptr,
-                                sizes, &alias_info_, execution_threads));
+        bool changed, RunHloRematerialization(
+                          memory_limit_bytes, module,
+                          /*min_remat_size=*/0, GetParam(), block_size_limit,
+                          /*on_rematerialized=*/nullptr, sizes, &alias_info_,
+                          execution_threads, std::move(is_passthrough)));
     TF_EXPECT_OK(verifier().Run(module).status());
     return changed;
   }
 
   // Expects that no reader of `value_name` (at `value_index`) runs after
   // `writer_name`, which overwrites its storage.
-  void ExpectNoReadAfterOverwrite(HloComputation* computation,
-                                  absl::string_view value_name,
-                                  absl::string_view writer_name,
-                                  const ShapeIndex& value_index = {}) {
+  void ExpectNoReadAfterOverwrite(
+      HloComputation* computation, absl::string_view value_name,
+      absl::string_view writer_name, const ShapeIndex& value_index = {},
+      HloDataflowAnalysis::PassthroughPredicate is_passthrough = nullptr) {
     const HloInstruction* value =
         computation->GetInstructionWithName(value_name);
     const HloInstruction* writer =
@@ -2921,8 +3058,9 @@ class RematWithAliasInfoTest
     ASSERT_NE(value, nullptr);
     ASSERT_NE(writer, nullptr);
     const HloModule& module = *computation->parent();
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
-                         HloAliasAnalysis::Run(&module, &alias_info_));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloAliasAnalysis> alias_analysis,
+        HloAliasAnalysis::Run(&module, &alias_info_, is_passthrough));
     ASSERT_EQ(&alias_analysis->GetUniqueBufferAt(value, value_index),
               &alias_analysis->GetUniqueBufferAt(writer));
     absl::flat_hash_map<const HloInstruction*, int64_t> position;
@@ -3662,6 +3800,295 @@ ENTRY %entry {
   EXPECT_THAT(saved_copy, op::Copy(op::GetTupleElement(op::Parameter(0), 0)));
   EXPECT_THAT(saved_copy->control_successors(), Contains(dus_fusion));
   ExpectNoReadAfterOverwrite(true_branch, "h", "dus_fusion");
+}
+
+// %dus updates %x in place through passthrough %m. Recomputing %r after %dus
+// must read a copy of %x saved before %dus.
+TEST_P(RematWithAliasInfoTest,
+       PassthroughBetweenProducerAndInPlaceWriterTriggersSavedCopy) {
+  const std::string hlo_string = EntryModule(R"(
+  %param = f32[1024]{0} parameter(0)
+  %upd = f32[16]{0} parameter(1)
+  %zero_idx = s32[] constant(0)
+  %zero = f32[] constant(0)
+  %x = f32[1024]{0} copy(%param)
+  %r = f32[4096]{0} concatenate(%x, %x, %x, %x), dimensions={0}
+  %m = f32[1024]{0} custom-call(%x), custom_call_target="passthrough"
+  %dus = f32[1024]{0} dynamic-update-slice(%m, %upd, %zero_idx)
+  %dus_sum = f32[] reduce(%dus, %zero), dimensions={0}, to_apply=%add_f32
+  %peak = f32[8192]{0} custom-call(%dus_sum), custom_call_target="Peak"
+  %sum = f32[] custom-call(%peak), custom_call_target="Sink"
+  %r_late = f32[] reduce(%r, %sum), dimensions={0}, to_apply=%add_f32
+  ROOT %out = f32[] negate(%r_late))");
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  HloComputation* entry = module->entry_computation();
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       Run(module.get(), 42 * 1024, /*block_size_limit=*/1,
+                           /*sizes=*/nullptr, /*execution_threads=*/{},
+                           IsTestPassthroughCustomCall));
+  EXPECT_TRUE(changed);
+  const HloInstruction* r_remat =
+      entry->GetInstructionWithName("r_late")->operand(0);
+  EXPECT_EQ(r_remat->name(), "r.remat");
+  const HloInstruction* saved = r_remat->operand(0);
+  EXPECT_THAT(saved, op::Copy(op::Copy(op::Parameter(0))));
+  EXPECT_THAT(r_remat->operands(), Each(saved));
+  EXPECT_THAT(saved->control_successors(),
+              Contains(entry->GetInstructionWithName("dus")));
+  ExpectNoReadAfterOverwrite(entry, "x", "dus", {},
+                             IsTestPassthroughCustomCall);
+}
+
+// A passthrough wrapping the while body root tuple must not hide that %h_next
+// overwrites %h; %r.remat must save %h before %h_next.
+TEST_P(RematWithAliasInfoTest,
+       PassthroughOnWhileBodyRootSavesCarryBeforeWriter) {
+  constexpr absl::string_view hlo_string = R"hlo(
+HloModule m, is_scheduled=true
+
+%add_f32 (a: f32[], b: f32[]) -> f32[] {
+  %a = f32[] parameter(0)
+  %b = f32[] parameter(1)
+  ROOT %add = f32[] add(%a, %b)
+}
+
+%body (p: (f32[1024]{0}, f32[])) -> (f32[1024]{0}, f32[]) {
+  %p = (f32[1024]{0}, f32[]) parameter(0)
+  %h = f32[1024]{0} get-tuple-element(%p), index=0
+  %acc = f32[] get-tuple-element(%p), index=1
+  %r = f32[4096]{0} concatenate(%h, %h, %h, %h), dimensions={0}
+  %r_slice = f32[1024]{0} slice(%r), slice={[0:1024]}
+  %two = f32[] constant(2)
+  %two_b = f32[1024]{0} broadcast(%two), dimensions={}
+  %h_next = f32[1024]{0} multiply(%r_slice, %two_b)
+  %peak = f32[9216]{0} custom-call(%h_next), custom_call_target="Peak"
+  %sum = f32[] custom-call(%peak), custom_call_target="Sink"
+  %red = f32[] reduce(%r, %sum), dimensions={0}, to_apply=%add_f32
+  %acc_next = f32[] add(%acc, %red)
+  %root_tuple = (f32[1024]{0}, f32[]) tuple(%h_next, %acc_next)
+  ROOT %m_root = (f32[1024]{0}, f32[]) custom-call(%root_tuple), custom_call_target="passthrough"
+}
+
+%cond (p: (f32[1024]{0}, f32[])) -> pred[] {
+  %p = (f32[1024]{0}, f32[]) parameter(0)
+  ROOT %c = pred[] constant(true)
+}
+
+ENTRY %entry {
+  %x = f32[1024]{0} parameter(0)
+  %cx = f32[1024]{0} copy(%x)
+  %z = f32[] constant(0)
+  %cz = f32[] copy(%z)
+  %init = (f32[1024]{0}, f32[]) tuple(%cx, %cz)
+  %w = (f32[1024]{0}, f32[]) while(%init), condition=%cond, body=%body
+  ROOT %out = f32[] get-tuple-element(%w), index=1
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  HloComputation* body = module->GetComputationWithName("body");
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       Run(module.get(), 46 * 1024, /*block_size_limit=*/1,
+                           /*sizes=*/nullptr, /*execution_threads=*/{},
+                           IsTestPassthroughCustomCall));
+  EXPECT_TRUE(changed);
+  const HloInstruction* r_remat =
+      body->GetInstructionWithName("red")->operand(0);
+  EXPECT_EQ(r_remat->name(), "r.remat");
+  const HloInstruction* saved = r_remat->operand(0);
+  EXPECT_THAT(saved, op::Copy(op::GetTupleElement(op::Parameter(0), 0)));
+  EXPECT_THAT(r_remat->operands(), Each(saved));
+  EXPECT_THAT(saved->control_successors(),
+              Contains(body->GetInstructionWithName("h_next")));
+  ExpectNoReadAfterOverwrite(body, "h", "h_next", {},
+                             IsTestPassthroughCustomCall);
+}
+
+// A passthrough on %h_next feeding the while body root tuple must attribute the
+// carry overwrite to %h_next rather than to the passthrough after it.
+TEST_P(RematWithAliasInfoTest,
+       PassthroughOnWhileBodyCarryElementSavesBeforeWriter) {
+  constexpr absl::string_view hlo_string = R"hlo(
+HloModule m, is_scheduled=true
+
+%add_f32 (a: f32[], b: f32[]) -> f32[] {
+  %a = f32[] parameter(0)
+  %b = f32[] parameter(1)
+  ROOT %add = f32[] add(%a, %b)
+}
+
+%body (p: (f32[1024]{0}, f32[])) -> (f32[1024]{0}, f32[]) {
+  %p = (f32[1024]{0}, f32[]) parameter(0)
+  %h = f32[1024]{0} get-tuple-element(%p), index=0
+  %acc = f32[] get-tuple-element(%p), index=1
+  %r = f32[4096]{0} concatenate(%h, %h, %h, %h), dimensions={0}
+  %r_slice = f32[1024]{0} slice(%r), slice={[0:1024]}
+  %two = f32[] constant(2)
+  %two_b = f32[1024]{0} broadcast(%two), dimensions={}
+  %h_next = f32[1024]{0} multiply(%r_slice, %two_b)
+  %m_h = f32[1024]{0} custom-call(%h_next), custom_call_target="passthrough"
+  %peak = f32[9216]{0} custom-call(%m_h), custom_call_target="Peak"
+  %sum = f32[] custom-call(%peak), custom_call_target="Sink"
+  %red = f32[] reduce(%r, %sum), dimensions={0}, to_apply=%add_f32
+  %acc_next = f32[] add(%acc, %red)
+  ROOT %root = (f32[1024]{0}, f32[]) tuple(%m_h, %acc_next)
+}
+
+%cond (p: (f32[1024]{0}, f32[])) -> pred[] {
+  %p = (f32[1024]{0}, f32[]) parameter(0)
+  ROOT %c = pred[] constant(true)
+}
+
+ENTRY %entry {
+  %x = f32[1024]{0} parameter(0)
+  %cx = f32[1024]{0} copy(%x)
+  %z = f32[] constant(0)
+  %cz = f32[] copy(%z)
+  %init = (f32[1024]{0}, f32[]) tuple(%cx, %cz)
+  %w = (f32[1024]{0}, f32[]) while(%init), condition=%cond, body=%body
+  ROOT %out = f32[] get-tuple-element(%w), index=1
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  HloComputation* body = module->GetComputationWithName("body");
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       Run(module.get(), 46 * 1024, /*block_size_limit=*/1,
+                           /*sizes=*/nullptr, /*execution_threads=*/{},
+                           IsTestPassthroughCustomCall));
+  EXPECT_TRUE(changed);
+  const HloInstruction* r_remat =
+      body->GetInstructionWithName("red")->operand(0);
+  EXPECT_EQ(r_remat->name(), "r.remat");
+  const HloInstruction* saved = r_remat->operand(0);
+  EXPECT_THAT(saved, op::Copy(op::GetTupleElement(op::Parameter(0), 0)));
+  EXPECT_THAT(saved->control_successors(),
+              Contains(body->GetInstructionWithName("h_next")));
+  ExpectNoReadAfterOverwrite(body, "h", "h_next", {},
+                             IsTestPassthroughCustomCall);
+}
+
+// %r reads %x through passthrough %m while %dus overwrites %x in place.
+// Recomputing %r after %dus must read a copy saved before %dus.
+TEST_P(RematWithAliasInfoTest,
+       PassthroughBetweenProducerAndRematerializedReaderSavesCopy) {
+  const std::string hlo_string = EntryModule(R"(
+  %param = f32[1024]{0} parameter(0)
+  %upd = f32[16]{0} parameter(1)
+  %zero_idx = s32[] constant(0)
+  %zero = f32[] constant(0)
+  %x = f32[1024]{0} copy(%param)
+  %m = f32[1024]{0} custom-call(%x), custom_call_target="passthrough"
+  %r = f32[4096]{0} concatenate(%m, %m, %m, %m), dimensions={0}
+  %dus = f32[1024]{0} dynamic-update-slice(%x, %upd, %zero_idx)
+  %dus_sum = f32[] reduce(%dus, %zero), dimensions={0}, to_apply=%add_f32
+  %peak = f32[8192]{0} custom-call(%dus_sum), custom_call_target="Peak"
+  %sum = f32[] custom-call(%peak), custom_call_target="Sink"
+  %r_late = f32[] reduce(%r, %sum), dimensions={0}, to_apply=%add_f32
+  ROOT %out = f32[] negate(%r_late))");
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  HloComputation* entry = module->entry_computation();
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       Run(module.get(), 42 * 1024, /*block_size_limit=*/1,
+                           /*sizes=*/nullptr, /*execution_threads=*/{},
+                           IsTestPassthroughCustomCall));
+  EXPECT_TRUE(changed);
+  const HloInstruction* r_remat =
+      entry->GetInstructionWithName("r_late")->operand(0);
+  EXPECT_EQ(r_remat->name(), "r.remat");
+  const HloInstruction* saved = r_remat->operand(0);
+  EXPECT_THAT(saved, op::Copy(op::CustomCall(op::Copy(op::Parameter(0)))));
+  EXPECT_THAT(r_remat->operands(), Each(saved));
+  EXPECT_THAT(saved->control_successors(),
+              Contains(entry->GetInstructionWithName("dus")));
+  ExpectNoReadAfterOverwrite(entry, "x", "dus", {},
+                             IsTestPassthroughCustomCall);
+  ExpectNoReadAfterOverwrite(entry, "m", "dus", {},
+                             IsTestPassthroughCustomCall);
+}
+
+// An unplaced zero user side effecting passthrough blocks recomputing its
+// producer so the passthrough is never retargeted onto a remat clone.
+TEST_P(RematWithAliasInfoTest,
+       ZeroUserSideEffectingPassthroughBlocksProducerRemat) {
+  const std::string hlo_string = EntryModule(R"(
+  %s = f32[] parameter(0)
+  %zero = f32[] constant(0)
+  %p = f32[4096]{0} broadcast(%s), dimensions={}
+  %use_1 = f32[] reduce(%p, %zero), dimensions={0}, to_apply=%add_f32
+  %peak = f32[8192]{0} custom-call(%use_1), custom_call_target="Peak"
+  %sum = f32[] custom-call(%peak), custom_call_target="Sink"
+  %m = f32[4096]{0} custom-call(%p), custom_call_target="passthrough", custom_call_has_side_effect=true
+  %use_2 = f32[] reduce(%p, %sum), dimensions={0}, to_apply=%add_f32
+  ROOT %out = f32[] negate(%use_2))");
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  HloComputation* entry = module->entry_computation();
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       Run(module.get(), 40 * 1024, /*block_size_limit=*/1,
+                           /*sizes=*/nullptr, /*execution_threads=*/{},
+                           IsTestPassthroughCustomCall));
+  EXPECT_FALSE(changed);
+  const HloInstruction* p = entry->GetInstructionWithName("p");
+  EXPECT_EQ(entry->GetInstructionWithName("m")->operand(0), p);
+  EXPECT_EQ(entry->GetInstructionWithName("use_2")->operand(0), p);
+}
+
+// A passthrough forwards its operand buffer without allocating a second buffer,
+// so peak memory does not double count %p when both %p and %m are live across
+// %peak.
+TEST_P(RematWithAliasInfoTest, PassthroughDoesNotDoubleCountMemory) {
+  const std::string hlo_string = EntryModule(R"(
+  %s = f32[] parameter(0)
+  %zero = f32[] constant(0)
+  %p = f32[4096]{0} broadcast(%s), dimensions={}
+  %m = f32[4096]{0} custom-call(%p), custom_call_target="passthrough"
+  %peak = f32[4096]{0} custom-call(%zero), custom_call_target="Peak"
+  %sum = f32[] custom-call(%peak), custom_call_target="Sink"
+  %use_m = f32[] reduce(%m, %sum), dimensions={0}, to_apply=%add_f32
+  %use_p = f32[] reduce(%p, %use_m), dimensions={0}, to_apply=%add_f32
+  ROOT %out = f32[] negate(%use_p))");
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  HloRematerialization::RematerializationSizes sizes;
+  constexpr int64_t kMemoryLimitBytes = 36 * 1024;
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      Run(module.get(), kMemoryLimitBytes, /*block_size_limit=*/1, &sizes,
+          /*execution_threads=*/{}, IsTestPassthroughCustomCall));
+  EXPECT_FALSE(changed);
+  EXPECT_LE(sizes.before_bytes, kMemoryLimitBytes);
+}
+
+// A passthrough wrapping a callee tuple root must not treat an unused tuple
+// element as live in the caller; %unused dies before %peak instead of staying
+// live until %c.
+TEST_P(RematWithAliasInfoTest,
+       PassthroughRootInCalleeDoesNotKeepUnusedOperandLive) {
+  const std::string hlo_string = EntryModule(R"(
+  %s = f32[] parameter(0)
+  %zero = f32[] constant(0)
+  %used = f32[4096]{0} broadcast(%s), dimensions={}
+  %unused = f32[4096]{0} broadcast(%s), dimensions={}
+  %use_unused_early = f32[] reduce(%unused, %zero), dimensions={0}, to_apply=%add_f32
+  %peak = f32[4096]{0} custom-call(%use_unused_early), custom_call_target="Peak"
+  %sum = f32[] custom-call(%peak), custom_call_target="Sink"
+  %c = (f32[4096]{0}, f32[4096]{0}) call(%used, %unused), to_apply=%callee
+  %g0 = f32[4096]{0} get-tuple-element(%c), index=0
+  %use_g0 = f32[] reduce(%g0, %sum), dimensions={0}, to_apply=%add_f32
+  ROOT %out = f32[] negate(%use_g0))",
+                                             R"(
+%callee (fp0: f32[4096], fp1: f32[4096]) -> (f32[4096], f32[4096]) {
+  %fp0 = f32[4096]{0} parameter(0)
+  %fp1 = f32[4096]{0} parameter(1)
+  %pair = (f32[4096]{0}, f32[4096]{0}) tuple(%fp0, %fp1)
+  ROOT %m_root = (f32[4096]{0}, f32[4096]{0}) custom-call(%pair), custom_call_target="passthrough"
+})");
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  HloRematerialization::RematerializationSizes sizes;
+  constexpr int64_t kMemoryLimitBytes = 36 * 1024;
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      Run(module.get(), kMemoryLimitBytes, /*block_size_limit=*/1, &sizes,
+          /*execution_threads=*/{}, IsTestPassthroughCustomCall));
+  EXPECT_FALSE(changed);
+  EXPECT_LE(sizes.before_bytes, kMemoryLimitBytes);
 }
 
 INSTANTIATE_TEST_SUITE_P(

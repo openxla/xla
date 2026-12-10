@@ -255,7 +255,8 @@ bool PositionIsUsed(const HloInstruction* instruction,
        dataflow_analysis.GetValueSet(instruction, shape_idx).values()) {
     for (const HloUse& use : value->GetUses()) {
       if (use.instruction == root &&
-          (root->opcode() == HloOpcode::kTuple ||
+          (dataflow_analysis.IsPassthrough(root) ||
+           root->opcode() == HloOpcode::kTuple ||
            ((root->opcode() == HloOpcode::kGetTupleElement ||
              root->opcode() == HloOpcode::kCopy) &&
             !use.operand_index.empty()))) {
@@ -448,7 +449,11 @@ UsesList GetUsers(const HloRematInstructionList& instruction_list,
       HloRematItem* user_item = nullptr;
 
       auto record_use = [&](int64_t op_idx) {
-        if (is_unsupported_indirect) {
+        // Treat passthrough instructions as indirect uses even when they have
+        // no downstream users (such as side effecting metadata markers) so
+        // recomputation, compression, and host offload never detach them from
+        // their producer or violate MemoryUsageTracker invariants.
+        if (is_unsupported_indirect || dataflow_analysis.IsPassthrough(user)) {
           *has_indirect_users = true;
         }
         if (user_item == nullptr) {
@@ -1253,6 +1258,8 @@ absl::Status MemoryUsageTracker::AddCompressInstructions(
   // Update the original item's only output buffer.
   BufferId original_buffer_id = original_item->buffers_output[0];
   Buffer& original_buffer = buffers_.at(original_buffer_id);
+  TF_RET_CHECK(!original_buffer.has_indirect_uses)
+      << original_buffer.ToString();
   auto [placed_users, unplaced_users] =
       GetPlacedAndUnplacedUsers(original_buffer.users);
   // Update the list of users to only be placed_users.
@@ -1469,6 +1476,8 @@ absl::Status MemoryUsageTracker::AddHostOffloadCopyInstructions(
   CHECK_EQ(original_item->buffers_output.size(), 1);
   BufferId original_buffer_id = original_item->buffers_output[0];
   Buffer& original_buffer = buffers_.at(original_buffer_id);
+  TF_RET_CHECK(!original_buffer.has_indirect_uses)
+      << original_buffer.ToString();
   auto [placed_users, unplaced_users] =
       GetPlacedAndUnplacedUsers(original_buffer.users);
 
@@ -1783,8 +1792,11 @@ std::optional<int64_t> MemoryUsageTracker::GetCostOfCompression(
   }
 
   const Buffer& output_buffer = buffers_.at(candidate_item->buffers_output[0]);
+  // Skip buffers with indirect uses because CompressInstruction only rewires
+  // direct HLO users while AddCompressInstructions moves all unplaced buffer
+  // users onto the uncompressed copy.
   if (!candidate_item->placed || candidate_item == in_progress_item_ ||
-      output_buffer.live_out) {
+      output_buffer.live_out || output_buffer.has_indirect_uses) {
     return {};
   }
 
@@ -2971,7 +2983,7 @@ absl::Status HloRematerialization::UpdateDataflowAnalysis(HloModule* module) {
             /*execution_threads=*/{},
             /*propagate_through_calls=*/false,
             /*precompute_uses=*/[](const HloValue&) { return true; },
-            /*propagate_through_control_flow=*/false));
+            /*propagate_through_control_flow=*/false, options_.is_passthrough));
   }
   return absl::OkStatus();
 }
@@ -2990,7 +3002,8 @@ absl::Status HloRematerialization::ComputeValueOverwriters(
     return absl::OkStatus();
   }
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
-                        HloAliasAnalysis::Run(module, options_.alias_info));
+                        HloAliasAnalysis::Run(module, options_.alias_info,
+                                              options_.is_passthrough));
   absl::flat_hash_map<const HloInstruction*, int64_t> position;
   for (const HloComputation* computation : module->computations()) {
     if (!module->schedule().is_computation_scheduled(computation)) {
