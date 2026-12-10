@@ -38,6 +38,7 @@ gpu_device_info {
   rocm_compute_capability {
     gcn_arch_name: "gfx1250"
   }
+  compile_time_toolkit_version: "7.14.0"
 }
 platform_name: "ROCM"
 device_description_str: "GFX1250"

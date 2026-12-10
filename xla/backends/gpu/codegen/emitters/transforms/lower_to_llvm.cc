@@ -38,6 +38,7 @@ limitations under the License.
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Dialect/AMDGPU/IR/AMDGPUDialectDecl.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMArithOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMAttrs.h"
 #include "mlir/Dialect/LLVMIR/LLVMCallOps.h"
@@ -381,6 +382,37 @@ class FmaToLLVM : public mlir::ConvertOpToLLVMPattern<mlir::math::FmaOp> {
   }
 };
 
+// Lowers a cluster-scoped `gpu.barrier` to `llvm.amdgcn.s.cluster.barrier`
+// between cluster-scoped release and acquire fences, as HIP does. The cluster
+// barrier expects one signal per workgroup: LLVM lowers the intrinsic to a
+// workgroup barrier followed by a signal from a single wave, whereas the
+// default GPUToROCDL lowering signals it from every wave.
+class ClusterBarrierToAMDGPU
+    : public mlir::ConvertOpToLLVMPattern<mlir::gpu::BarrierOp> {
+ public:
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  mlir::LogicalResult matchAndRewrite(
+      mlir::gpu::BarrierOp op, OpAdaptor adaptor,
+      mlir::ConversionPatternRewriter& rewriter) const override {
+    if (op.getScope() != mlir::gpu::BarrierScope::Cluster ||
+        op.getAddressSpaces().has_value()) {
+      return rewriter.notifyMatchFailure(
+          op, "not a cluster barrier that fences all memory");
+    }
+    mlir::Location loc = op.getLoc();
+    mlir::LLVM::FenceOp::create(rewriter, loc,
+                                mlir::LLVM::AtomicOrdering::release, "cluster");
+    mlir::LLVM::CallIntrinsicOp::create(
+        rewriter, loc, rewriter.getStringAttr("llvm.amdgcn.s.cluster.barrier"),
+        mlir::ValueRange{});
+    mlir::LLVM::FenceOp::create(rewriter, loc,
+                                mlir::LLVM::AtomicOrdering::acquire, "cluster");
+    rewriter.eraseOp(op);
+    return mlir::success();
+  }
+};
+
 class LowerToLLVMPass : public impl::LowerToLLVMPassBase<LowerToLLVMPass> {
  public:
   using LowerToLLVMPassBase::LowerToLLVMPassBase;
@@ -441,6 +473,10 @@ class LowerToLLVMPass : public impl::LowerToLLVMPassBase<LowerToLLVMPass> {
               converter, "llvm.amdgcn.tanh", benefit);
           patterns.add<TranscendentalBF16ToAMDGPU<mlir::math::Log2Op>>(
               converter, "llvm.amdgcn.log", benefit);
+        }
+        // Wins over the default gpu.barrier lowering for cluster barriers.
+        if (rocm_cc->has_cluster_support()) {
+          patterns.add<ClusterBarrierToAMDGPU>(converter, benefit);
         }
         target.addIllegalDialect<mlir::amdgpu::AMDGPUDialect>();
       } else if (gpu_cc_.IsOneAPI()) {

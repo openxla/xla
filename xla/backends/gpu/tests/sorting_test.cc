@@ -526,6 +526,40 @@ TEST_F(SortingTest, SortFusionWithPartialClusterFullTiles) {
   EXPECT_TRUE(RunAndCompareNoHloPasses(hlo_text, ErrorSpec{0, 0}));
 }
 
+// Tests a key-iota sort in 2-block clusters that also form on GPUs with
+// up to 256 cores (320 blocks), with a trailing cluster of one full and one
+// partial tile. The first kernel writes the iota values.
+TEST_F(SortingTest, SortFusionKeyIotaWithClusters) {
+  const char* hlo_text = R"(
+    HloModule module
+
+    compare {
+      p.0.lhs = s32[] parameter(0)
+      p.0.rhs = s32[] parameter(1)
+      p.1.lhs = s32[] parameter(2)
+      p.1.rhs = s32[] parameter(3)
+      lt_key = pred[] compare(p.0.lhs, p.0.rhs), direction=LT
+      eq_key = pred[] compare(p.0.lhs, p.0.rhs), direction=EQ
+      lt_idx = pred[] compare(p.1.lhs, p.1.rhs), direction=LT
+      ROOT res = pred[] select(eq_key, lt_idx, lt_key)
+    }
+
+    sort_fusion {
+      p0 = s32[80, 14848]{1, 0} parameter(0)
+      iota = s32[80, 14848]{1, 0} iota(), iota_dimension=1
+      ROOT sort = (s32[80, 14848]{1, 0}, s32[80, 14848]{1, 0})
+          sort(p0, iota), dimensions={1}, is_stable=false, to_apply=compare
+    }
+
+    ENTRY main {
+      p0 = s32[80, 14848]{1, 0} parameter(0)
+      ROOT fusion = (s32[80, 14848]{1, 0}, s32[80, 14848]{1, 0})
+          fusion(p0), kind=kCustom, calls=sort_fusion
+    }
+  )";
+  EXPECT_TRUE(RunAndCompareNoHloPasses(hlo_text, ErrorSpec{0, 0}));
+}
+
 TEST_F(SortingTest, SortFusionMultiStageWithPartialTile) {
   const char* hlo_text = R"(
     HloModule module
@@ -595,15 +629,36 @@ INSTANTIATE_TEST_SUITE_P(
         // (2560).
         ClusterSortCase{"PartialLastTile", "f32", "f32[40, 14848]{1, 0}"},
         // Trailing cluster with one partial tile (2560) and one out-of-bounds
-        // peer block (14 * 4096 + 2560 = 59904, 8.6% cluster padding).
+        // peer block (14 * 4096 + 2560 = 59904: 16 blocks for 15 tiles, 8.6%
+        // cluster padding).
         ClusterSortCase{"PartialTileWithOobPeer", "f32",
                         "f32[12, 59904]{1, 0}"},
-        // Single partial cluster per row (full_clusters_bound == 0, exact 12.5%
-        // padding) sorting along a non-minor dimension.
+        // Single partial cluster per row (full_clusters_bound == 0: 2 blocks
+        // for 2 tiles, exact 12.5% cluster padding) sorting along a non-minor
+        // dimension.
         ClusterSortCase{"SinglePartialClusterNonMinor", "f32",
                         "f32[80, 7168]{0, 1}"},
         // Sub-byte (s4) clustered sort exceeding Hopper/Blackwell SM counts.
-        ClusterSortCase{"SubByte", "s4", "s4[128, 8192]{1,0:E(4)}"}),
+        ClusterSortCase{"SubByte", "s4", "s4[128, 8192]{1,0:E(4)}"},
+        // The cases below launch more than 256 blocks, so on gfx1250 (256
+        // CUs), whose blocks exchange elements through the output buffer
+        // instead of DSMEM, their clusters run in more than one wave.
+        // Full clusters and three merge kernels, each starting with a
+        // cross-block step.
+        ClusterSortCase{"MergeKernelsManyBlocks", "f32",
+                        "f32[20, 65536]{1, 0}"},
+        // Trailing cluster with one full tile and one partial tile.
+        ClusterSortCase{"PartialLastTileManyBlocks", "f32",
+                        "f32[80, 14848]{1, 0}"},
+        // Trailing cluster with one partial tile (2560) and an out-of-bounds
+        // peer block (10 * 4096 + 2560 = 43520: 12 blocks for 11 tiles, 11.5%
+        // cluster padding).
+        ClusterSortCase{"PartialTileWithOobPeerManyBlocks", "f32",
+                        "f32[24, 43520]{1, 0}"},
+        // Single partial cluster per row along a non-minor dimension.
+        ClusterSortCase{"SinglePartialClusterNonMinorManyBlocks", "f32",
+                        "f32[160, 7168]{0, 1}"},
+        ClusterSortCase{"SubByteManyBlocks", "s4", "s4[136, 8192]{1,0:E(4)}"}),
     [](const ::testing::TestParamInfo<ClusterSortCase>& info) {
       return info.param.name;
     });

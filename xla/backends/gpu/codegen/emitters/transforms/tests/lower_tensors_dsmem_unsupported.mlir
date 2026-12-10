@@ -42,7 +42,7 @@ func.func @cluster_dsmem_extract_unsupported(%cta: index, %idx: index) -> f32 {
 
 func.func @cluster_sync_unsupported() -> tensor<4xf32> {
   %shared = xla_gpu.allocate_shared : tensor<4xf32>
-  // expected-error @+1 {{cluster-scoped sync_threads is only supported on Hopper+ CUDA GPUs}}
+  // expected-error @+1 {{cluster-scoped sync_threads requires a GPU with clusters (Hopper+ CUDA GPUs or ROCm GPUs with workgroup clusters)}}
   %sync = xla_gpu.sync_threads scope <cluster> %shared : tensor<4xf32>
   return %sync : tensor<4xf32>
 }
