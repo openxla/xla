@@ -252,6 +252,17 @@ TEST(CudaComputeCapabilityTest, GenerationNumericTest) {
   EXPECT_TRUE(CudaComputeCapability(8, 0).IsAtLeastAmpere());
 }
 
+TEST(CudaComputeCapabilityTest, Rubin) {
+  EXPECT_TRUE(CudaComputeCapability::Rubin().IsRubin());
+  EXPECT_FALSE(CudaComputeCapability::Blackwell().IsRubin());
+  CudaComputeCapability accelerated = CudaComputeCapability::Rubin();
+  accelerated.feature_extension =
+      CudaComputeCapability::FeatureExtension::kAcceleratedFeatures;
+  EXPECT_TRUE(accelerated.IsRubin());
+  EXPECT_EQ(CudaComputeCapability::Rubin(), CudaComputeCapability(10, 7));
+  EXPECT_EQ(CudaComputeCapability::Rubin().GetPtxAsTargetName(), "sm_107");
+}
+
 TEST(CudaComputeCapabilityTest, ComparisonTest) {
   using FeatureExtension = CudaComputeCapability::FeatureExtension;
 

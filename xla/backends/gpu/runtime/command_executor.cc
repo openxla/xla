@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -47,7 +46,8 @@ limitations under the License.
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/execution_graph.h"
 #include "xla/runtime/resource_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
+#include "xla/stream_executor/gpu/scoped_command_buffer_annotation.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
@@ -404,12 +404,18 @@ CommandExecutor::RecordCreate(
     Command* command = commands_[id];
 
     std::optional<tsl::profiler::ScopedAnnotation> annotation =
-        GetKernelAnnotation(command->profile_annotation());
+        GetInstructionAnnotation(command->profile_annotation());
 
     // Skip recording collective commands if mock collectives are enabled.
     if (execute_params.mock_collectives && command->IsCollective()) {
       continue;
     }
+
+    // Builds the annotation only while telemetry recording is on: this runs
+    // for every command on every record.
+    stream_executor::ScopedCommandBufferAnnotation cb_annotation([&] {
+      return GetInstructionAnnotationString(command->profile_annotation());
+    });
 
     std::vector<const se::CommandBuffer::Command*> command_dependencies =
         Dependencies(record_params, command_buffer, id, record_id);
@@ -477,9 +483,7 @@ absl::Status CommandExecutor::RecordUpdate(
   }
 
   // Check if command `id` has to be updated based on the buffer allocations
-  // that changed since the last call to `Record`. We keep intersection vector
-  // outside of a lambda to avoid repeated heap allocations on every call.
-  std::vector<BufferAllocation::Index> alloc_intersection;
+  // that changed since the last call to `Record`.
   auto skip_command_update = [&](CommandId id) {
     // If we don't know what allocations changed since the last call to
     // `Record` we must always update the command.
@@ -513,11 +517,13 @@ absl::Status CommandExecutor::RecordUpdate(
           << "Command allocs must be sorted: "
           << absl::StrJoin(cmd_allocs_indices_[id], ", ");
 
-      alloc_intersection.clear();
-      absl::c_set_intersection(cmd_allocs_indices_[id],
-                               *record_params.updated_allocs,
-                               std::back_inserter(alloc_intersection));
-      if (alloc_intersection.empty()) {
+      // Stop at the first updated allocation instead of materializing the
+      // complete intersection. Both allocation lists are sorted.
+      if (absl::c_none_of(cmd_allocs_indices_[id],
+                          [&](BufferAllocation::Index index) {
+                            return absl::c_binary_search(
+                                *record_params.updated_allocs, index);
+                          })) {
         return true;
       }
     }
@@ -565,9 +571,19 @@ absl::Status CommandExecutor::RecordUpdate(
       continue;
     }
 
-    std::optional<tsl::profiler::ScopedAnnotation> annotation =
-        GetKernelAnnotation(command->profile_annotation());
-
+    // Do not push a per-command ScopedAnnotation during in-place parameter
+    // updates: unchanged-buffer commands are skipped above (leaving update-time
+    // NVTX attribution incomplete even when CUPTI tracks
+    // cuGraphExec*NodeSetParams), while full node attribution uses RecordCreate
+    // (or --cuda-graph-trace=node:nvtx-precapture for cudaProfilerStart).
+    // Commands that rebuild a child graph on RecordUpdate (TracedCommand cache
+    // misses, direct TraceCommandBufferFactory::Create callers, and
+    // HostExecuteStartThunk::Record) still push their annotation locally.
+    // Builds the annotation only while telemetry recording is on: this runs
+    // for every command on every record.
+    stream_executor::ScopedCommandBufferAnnotation cb_annotation([&] {
+      return GetInstructionAnnotationString(command->profile_annotation());
+    });
     Command::RecordUpdate record_action{recorded_commands[id]};
     ABSL_ASSIGN_OR_RETURN(
         recorded_commands[id],

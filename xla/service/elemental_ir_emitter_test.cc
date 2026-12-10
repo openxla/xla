@@ -13,8 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/elemental_ir_emitter.h"
-
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -99,7 +97,8 @@ using FloatTypes =
     ::testing::Types<bfloat16, tsl::float4_e2m1fn, tsl::float8_e3m4,
                      tsl::float8_e4m3, tsl::float8_e4m3b11fnuz,
                      tsl::float8_e4m3fn, tsl::float8_e4m3fnuz, tsl::float8_e5m2,
-                     tsl::float8_e5m2fnuz, tsl::float8_e8m0fnu>;
+                     tsl::float8_e5m2fnuz, tsl::float8_e5m3fnu,
+                     tsl::float8_e8m0fnu>;
 
 TYPED_TEST_SUITE(ElementalIrEmitterExecutionTypedTest, FloatTypes);
 
@@ -480,6 +479,7 @@ TYPED_TEST(ElementalIrEmitterExecutionTypedTest, IotaFloat) {
 TYPED_TEST(ElementalIrEmitterExecutionTypedTest, BatchDotFloat) {
   auto tname = this->TypeName();
   if (std::is_same<TypeParam, tsl::float4_e2m1fn>() ||
+      std::is_same<TypeParam, tsl::float8_e5m3fnu>() ||
       std::is_same<TypeParam, tsl::float8_e8m0fnu>()) {
     GTEST_SKIP() << "Skipping test for type " << tname;
   }
@@ -668,6 +668,23 @@ ENTRY main {
   Literal base = LiteralUtil::CreateR1<uint64_t>({3, 5, 3, 5});
   Literal exponent = LiteralUtil::CreateR1<uint64_t>(
       {1ull << 63, 1ull << 63, (1ull << 63) + 1, (1ull << 63) + 1});
+  RunTest(hlo_text, {&base, &exponent});
+}
+
+TEST_F(ElementalIrEmitterExecutionTest, IntegerPowEvenBaseExponentGeBitWidth) {
+  const std::string hlo_text = R"(
+HloModule IntegerPowEvenBaseExponentGeBitWidth
+
+ENTRY main {
+  base = s32[8]{0} parameter(0)
+  exponent = s32[8]{0} parameter(1)
+  ROOT power = s32[8]{0} power(base, exponent)
+}
+)";
+
+  Literal base = LiteralUtil::CreateR1<int32_t>({0, 0, 2, -2, 0, 2, -2, 0});
+  Literal exponent =
+      LiteralUtil::CreateR1<int32_t>({1, 32, 32, 33, 64, 64, 65, 1});
   RunTest(hlo_text, {&base, &exponent});
 }
 

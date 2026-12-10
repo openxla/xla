@@ -25,6 +25,8 @@ limitations under the License.
 #include <vector>
 
 #include "absl/log/check.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/array.h"
@@ -44,8 +46,8 @@ class AxisRef;
 // - device_assignment_.dimensions() represents the axis sizes.
 // - device_assignment_.array() represents the list of device IDs.
 //
-// For maximal mesh, axes_names is empty and device_assignment_ contains the
-// single device id.
+// For single-device mesh, axes_names is empty and device_assignment_ contains
+// the single device id.
 //
 // Example: device_assignment {{3, 0, 2}, {1, 4, 5}} with axes names
 // {"data", "model"} represents the mesh ["data"=2, "model"=3].
@@ -54,7 +56,7 @@ class Mesh {
   // Empty mesh
   explicit Mesh() = default;
 
-  // Maximal Mesh
+  // Single-device Mesh
   explicit Mesh(int64_t device_id) : device_assignment_(device_id) {}
 
   // Constructs an iota device assignment mesh with given axes sizes and names.
@@ -74,22 +76,20 @@ class Mesh {
                  std::move(device_assignment))),
              axes_names) {}
 
-  explicit Mesh(TileAssignment device_assignment,
-                absl::Span<const absl::string_view> axes_names);
+  // Constructs a mesh with the given `device_assignment` and `axes_names`,
+  // returning an error if the mesh is invalid.
+  static absl::StatusOr<Mesh> TryCreate(
+      TileAssignment device_assignment,
+      absl::Span<const absl::string_view> axes_names);
 
-  // Returns whether this mesh is a maximal-sharding mesh.
+  // Returns whether this mesh is a single-device mesh.
   //
-  // A maximal-sharding mesh contains an empty axis list and a single device id.
-  bool IsMaximal() const {
+  // A single-device mesh contains an empty axis list and a single device id.
+  bool IsSingleDevice() const {
     return axes_names_.empty() && device_assignment_.num_elements() == 1;
   }
 
-  bool operator==(const Mesh& other) const {
-    return device_assignment_ == other.device_assignment_ &&
-           axes_names_ == other.axes_names_;
-  }
-
-  bool operator!=(const Mesh& other) const { return !(*this == other); }
+  bool operator==(const Mesh& other) const = default;
 
   bool DeviceAssignmentEquals(const Mesh& other) const {
     return device_assignment_ == other.device_assignment_;
@@ -99,7 +99,8 @@ class Mesh {
 
   MeshProto ToProto() const;
 
-  static Mesh FromProto(const MeshProto& proto);
+  // Returns an error if `proto` does not describe a valid mesh.
+  static absl::StatusOr<Mesh> FromProto(const MeshProto& proto);
 
   const TileAssignment& device_assignment() const { return device_assignment_; }
   absl::Span<const std::string> axis_names() const { return axes_names_; }
@@ -116,6 +117,9 @@ class Mesh {
   bool ContainsAllMeshAxesInOrder(absl::Span<const AxisRef> axes) const;
 
  private:
+  explicit Mesh(TileAssignment device_assignment,
+                absl::Span<const absl::string_view> axes_names);
+
   absl::Status Validate();
   // Dimensions of the `device_assignment_` array correspond to the axes of the
   // mesh.
@@ -134,6 +138,8 @@ class AxisRef {
     int64_t pre_size;
     int64_t size;
     int64_t next_pre_size() const { return pre_size * size; }
+
+    bool operator==(const SubAxis& other) const = default;
 
     template <typename H>
     friend H AbslHashValue(H h, const SubAxis& s) {
@@ -155,21 +161,7 @@ class AxisRef {
     return sub_axis_info_.has_value() ? sub_axis_info_->pre_size : 1;
   }
 
-  bool operator==(const xla::AxisRef& other) const {
-    if (mesh_axis_index_ != other.mesh_axis_index_) {
-      return false;
-    }
-    if (sub_axis_info_.has_value() != other.sub_axis_info_.has_value()) {
-      return false;
-    }
-    if (sub_axis_info_.has_value()) {
-      return sub_axis_info_->pre_size == other.sub_axis_info_->pre_size &&
-             sub_axis_info_->size == other.sub_axis_info_->size;
-    }
-    return true;
-  }
-
-  bool operator!=(const xla::AxisRef& other) const { return !(*this == other); }
+  bool operator==(const xla::AxisRef& other) const = default;
 
   bool operator<(const AxisRef& other) const {
     if (mesh_axis_index_ != other.mesh_axis_index_) {
@@ -197,7 +189,9 @@ class AxisRef {
 
   AxisRefProto ToProto() const;
 
-  static AxisRef FromProto(const AxisRefProto& proto);
+  // Returns an error if `proto` has a negative mesh axis index or an invalid
+  // sub-axis. The mesh axis index is not checked against a mesh.
+  static absl::StatusOr<AxisRef> FromProto(const AxisRefProto& proto);
 
   bool CanCoexistWithoutOverlap(const AxisRef& other) const;
 
@@ -234,6 +228,10 @@ class AxisRef {
 
   // Validates that the given mesh is compatible for this axis ref.
   absl::Status Validate(const Mesh& mesh) const;
+
+  // Validates that a sub-axis has pre_size >= 1, size > 1, and that
+  // pre_size * size does not overflow int64_t.
+  static absl::Status ValidateSubAxis(int64_t pre_size, int64_t size);
 
   int64_t mesh_axis_index() const { return mesh_axis_index_; }
   std::optional<SubAxis> sub_axis_info() const { return sub_axis_info_; }

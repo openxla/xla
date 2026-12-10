@@ -266,7 +266,7 @@ class Shape {
   // Precondition: this is an array shape or a buffer shape.
   PrimitiveType element_type() const {
     if (const auto* const state = if_buffer_state()) {
-      return state->buffer_shape->element_type();
+      return state->buffer_shape->element_type_;
     }
     return element_type_;
   }
@@ -526,7 +526,6 @@ class Shape {
 
   // Test that all fields of the shape are the same, equivalent to Equal().
   bool operator==(const Shape& other) const { return Equal()(*this, other); }
-  bool operator!=(const Shape& other) const { return !(*this == other); }
 
   template <typename H, bool kIsLayoutSensitive = true>
   static H Hash(H h, const Shape& s) {

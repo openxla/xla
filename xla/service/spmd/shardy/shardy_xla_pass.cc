@@ -16,7 +16,6 @@ limitations under the License.
 #include "xla/service/spmd/shardy/shardy_xla_pass.h"
 
 #include <cstdint>
-#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <string>
@@ -44,7 +43,9 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"
 #include "re2/re2.h"
 #include "shardy/common/file_utils.h"
+#include "shardy/dialect/sdy/transforms/common/partitioner_stage.h"
 #include "shardy/dialect/sdy/transforms/common/propagation_options.h"
+#include "shardy/dialect/sdy/transforms/export/utils.h"
 #include "shardy/dialect/sdy/transforms/propagation/passes.h"
 #include "tsl/platform/path.h"
 #include "tsl/platform/platform.h"
@@ -52,14 +53,21 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/ir/stack_frames.h"
+#include "xla/hlo/parallel/hlo_parallel_utils.h"
+#include "xla/hlo/pass/hlo_pass_context.h"
+#include "xla/hlo/pass/hlo_pass_interface.h"
+#include "xla/hlo/pass/hlo_pass_options.h"
+#include "xla/hlo/pass/hlo_pass_registry.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/hlo/transforms/simplifiers/tuple_simplifier.h"
 #include "xla/hlo/translate/stablehlo.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/layout.h"
-#include "xla/map_util.h"
+#include "xla/layout_util.h"
 #include "xla/service/computation_layout.h"
+#include "xla/service/dump.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/spmd/shardy/constants.h"
 #include "xla/service/spmd/shardy/sdy_round_trip/pipelines.h"
@@ -72,8 +80,6 @@ limitations under the License.
 #include "xla/status_macros.h"
 #include "xla/tsl/framework/mlir/status_scoped_diagnostic_handler.h"
 #include "xla/tsl/platform/env.h"
-#include "xla/tsl/platform/errors.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -109,7 +115,7 @@ absl::Status createFromProtoAndReplaceComputations(
     CHECK_NE(computation.get(), nullptr);
     const int64_t computationId = computationProto.id();
     CHECK_NE(computationId, -1);
-    CHECK(!ContainsKey(idToComputation, computationId));
+    CHECK(!idToComputation.contains(computationId));
     idToComputation[computationId] = computation.get();
     if (computationId == proto.entry_computation_id()) {
       CHECK_EQ(entryComputation, nullptr);
@@ -142,6 +148,7 @@ absl::Status createFromProtoAndReplaceComputations(
   ABSL_ASSIGN_OR_RETURN(StackFrames stack_frames,
                         StackFrames::FromProto(proto.stack_frame_index()));
   module->set_stack_frames(std::move(stack_frames));
+
   return absl::OkStatus();
 }
 
@@ -219,6 +226,53 @@ ComputationLayout getFlattenedComputationLayout(
   return flattenedComputationLayout;
 }
 
+// Updates the entry computation layout of `hloModule` after Shardy device-local
+// code generation by copying layouts from `oldLayout` to the new local program
+// shape and canonicalizing layouts for any parameter or output whose shape
+// changed during partitioning.
+absl::Status updateEntryComputationLayout(HloModule* hloModule,
+                                          const ComputationLayout& oldLayout) {
+  ProgramShape newProgramShape =
+      hloModule->entry_computation()->ComputeProgramShape();
+
+  // Record which parameters changed shape and copy the original parameter
+  // layouts onto the new local parameter shapes.
+  mlir::SmallVector<bool> updateParametersLayout(
+      newProgramShape.parameters_size());
+  for (int64_t i = 0; i < newProgramShape.parameters_size(); ++i) {
+    const Shape& oldParamShape = oldLayout.parameter_shape(i);
+    Shape* newParamShape = newProgramShape.mutable_parameters(i);
+    updateParametersLayout[i] =
+        !Shape::Equal().IgnoreLayout()(oldParamShape, *newParamShape);
+    ABSL_RETURN_IF_ERROR(
+        LayoutUtil::CopyLayoutBetweenShapes(oldParamShape, newParamShape));
+  }
+
+  // Record which outputs changed shape and copy the original result layout onto
+  // the new local result shape.
+  const Shape& oldResultShape = oldLayout.result_shape();
+  Shape* newResultShape = newProgramShape.mutable_result();
+  mlir::SmallVector<bool> updateOutputLayout;
+  if (newResultShape->IsTuple()) {
+    updateOutputLayout.reserve(newResultShape->tuple_shapes().size());
+    for (int64_t i = 0; i < newResultShape->tuple_shapes().size(); ++i) {
+      updateOutputLayout.push_back(!Shape::Equal().IgnoreLayout()(
+          oldResultShape.tuple_shapes(i), newResultShape->tuple_shapes(i)));
+    }
+  } else {
+    updateOutputLayout.push_back(
+        !Shape::Equal().IgnoreLayout()(oldResultShape, *newResultShape));
+  }
+  ABSL_RETURN_IF_ERROR(
+      LayoutUtil::CopyLayoutBetweenShapes(oldResultShape, newResultShape));
+  *hloModule->mutable_entry_computation_layout() =
+      ComputationLayout(newProgramShape, /*ignore_layouts=*/false);
+
+  // Give the changed parameter and output shapes canonical layouts.
+  return hlo_sharding_util::CanonicalizeLayoutAfterShardingPropagation(
+      hloModule, updateOutputLayout, updateParametersLayout);
+}
+
 // Returns the corresponding parameter number and index dependent on whether the
 // returned HLO module will have a single tuple level tuple.
 // - If `useTupleArgs` is true, then the param number will be 0 since there is
@@ -246,10 +300,11 @@ std::pair<int64_t, ShapeIndex> getFlattenedParamNumberAndIndex(
 // parameter.
 HloInputOutputAliasConfig getFlattenedInputOutputAliasConfig(
     const HloInputOutputAliasConfig& inputOutputAliasConfig,
+    const Shape& flattenedOutputShape,
     const OriginalParamIndexToFlattenedNum& originalParamIndexToFlattenedNum,
     bool useTupleArgs) {
   HloInputOutputAliasConfig flattenedInputOutputAliasConfig(
-      getFlattenedShape(inputOutputAliasConfig.shape()));
+      flattenedOutputShape);
   int64_t resultIndex = 0;
   ShapeUtil::ForEachLeafShape(
       inputOutputAliasConfig.shape(),
@@ -302,11 +357,21 @@ void removeFrontendAttributes(HloModule* hloModule,
   hloModule->set_frontend_attributes(feAttrs);
 }
 
-std::string getShardyDirIfShouldDump(const DebugOptions& debugOptions,
+std::string getShardyDirIfShouldDump(const HloModule& hloModule,
                                      absl::string_view passName,
                                      bool isShardyVerbose) {
+  const DebugOptions& debugOptions = hloModule.config().debug_options();
+  if (!debugOptions.xla_enable_dumping()) {
+    return "";
+  }
   std::string shardyDir = debugOptions.xla_dump_to();
-  if (shardyDir.empty() || isShardyVerbose) {
+  if (shardyDir.empty()) {
+    return "";
+  }
+  if (!DumpingEnabledForHloModule(hloModule)) {
+    return "";
+  }
+  if (isShardyVerbose) {
     return shardyDir;
   }
   absl::string_view regex = debugOptions.xla_dump_hlo_pass_re();
@@ -320,7 +385,6 @@ absl::Status runShardingPropagation(HloModule* hloModule,
                                     mlir::ModuleOp mlirModule,
                                     bool importMhloShardings,
                                     mlir::sdy::PropagationOptions options,
-                                    bool enableNativeNonFlatSupport,
                                     absl::string_view passName) {
   VLOG(1) << "Using Shardy for XLA SPMD propagation.";
 
@@ -328,30 +392,34 @@ absl::Status runShardingPropagation(HloModule* hloModule,
   bool isShardyVerbose =
       absl::StrContains(debugOptions.xla_dump_hlo_pass_re(), kShardyVerbose);
   std::string shardyDir =
-      getShardyDirIfShouldDump(debugOptions, passName, isShardyVerbose);
+      getShardyDirIfShouldDump(*hloModule, passName, isShardyVerbose);
 
   if (shardyDir == "sponge") {
-    shardyDir = getenv("TEST_UNDECLARED_OUTPUTS_DIR");
-    if (shardyDir.empty()) {
-      LOG(WARNING) << "\"sponge\" specified as dump directory but "
-                      "TEST_UNDECLARED_OUTPUTS_DIR is not set!";
-    } else {
+    if (tsl::io::GetTestUndeclaredOutputsDir(&shardyDir) &&
+        !shardyDir.empty()) {
       LOG(INFO) << "Shardy dump directory is sponge on undeclared outputs dir: "
                 << shardyDir;
+    } else {
+      shardyDir.clear();
+      LOG(WARNING) << "\"sponge\" specified as dump directory but "
+                      "TEST_UNDECLARED_OUTPUTS_DIR is not set!";
     }
   }
 
   if (isShardyVerbose) {
-    options.debugPropagationEdgeSharding = true;
-    options.debugShardingOrigins = true;
+    options.verifySingleMeshConsistency = true;
   }
 
   if (!shardyDir.empty()) {
+    if (isShardyVerbose) {
+      options.debugPropagationEdgeSharding = true;
+      options.debugShardingOrigins = true;
+    }
     shardyDir =
         tsl::io::JoinPath(shardyDir, "shardy", uniqueModuleName(*hloModule));
     LOG(INFO) << "Using Shardy output directory: " << shardyDir;
+    ABSL_RETURN_IF_ERROR(tsl::Env::Default()->RecursivelyCreateDir(shardyDir));
   }
-  ABSL_RETURN_IF_ERROR(tsl::Env::Default()->RecursivelyCreateDir(shardyDir));
   // MLIR pipeline: (1) import, (2) Shardy, and (3) export.
 
   bool enableVerifier = false;
@@ -409,8 +477,7 @@ absl::Status runShardingPropagation(HloModule* hloModule,
     // This branch is in production.
     addSdyRoundTripImportPipeline(pm, /*enableConstantImport=*/true,
                                   /*liftAndDedupMeshes=*/true,
-                                  enableHloShardingV3,
-                                  enableNativeNonFlatSupport);
+                                  enableHloShardingV3);
   }
 
   // NOTE: if we are using auto-spmd, we will use conservative propagation
@@ -418,10 +485,16 @@ absl::Status runShardingPropagation(HloModule* hloModule,
   options.dumpDirectory = shardyDir;
   options.conservativePropagation = hloModule->use_auto_spmd_partitioning();
   options.enableAutoPartitioning = hloModule->use_auto_spmd_partitioning();
-  options.enableNativeNonFlatSupport = enableNativeNonFlatSupport;
   mlir::sdy::addPropagationPipeline(pm, dumpIndex, options);
 
+  bool shardyGeneratesDeviceCode =
+      !options.avoidExportForPartitioning &&
+      !options.enablePerInstructionPartitioning &&
+      options.partitionerStage ==
+          mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
   xla::sdy::StablehloExportPipelineOptions stablehloExportPipelineOptions;
+  stablehloExportPipelineOptions.addMissingShardingToControlFlow =
+      !shardyGeneratesDeviceCode;
   stablehloExportPipelineOptions.enableHloShardingV3 = enableHloShardingV3;
   stablehloExportPipelineOptions.exportAllReduceScatter =
       debugOptions.xla_sdy_export_all_reduce_scatter();
@@ -444,14 +517,15 @@ absl::StatusOr<bool> eraseInlineableAttrForShardyManualComputations(
       if (instruction->opcode() == HloOpcode::kCall &&
           absl::StrContains(instruction->to_apply()->name(),
                             sdy::kManualComputationFuncName.str())) {
-        auto it =
-            instruction->frontend_attributes().map().find(kXlaInlineableAttr);
-        if (it != instruction->frontend_attributes().map().end()) {
-          absl::string_view value = it->second;
-          TF_RET_CHECK(value == "false" || value == "xla_late" ||
+        if (std::optional<std::string> inlineable =
+                instruction->get_frontend_attribute(
+                    parallel::kInlineableAttr)) {
+          absl::string_view value = *inlineable;
+          TF_RET_CHECK(value == "false" ||
+                       value == parallel::kXlaLateInlinePolicy ||
                        value == "auto")
               << "Unexpected inlineable attribute value: " << value;
-          instruction->erase_frontend_attribute(kXlaInlineableAttr);
+          instruction->erase_frontend_attribute(parallel::kInlineableAttr);
           // TODO(b/436603025). CallInliner do not inline the Shardy related
           // manual computations based on the callee name. We have to rename the
           // callee to a name such that it can be inlined. If we can remove the
@@ -509,10 +583,8 @@ absl::StatusOr<bool> ShardyXLA::RunImpl(
                                     useTupleArgs);
   OriginalParamIndexToFlattenedNum originalParamIndexToFlattenedNum =
       getOriginalParamIndexToFlattenedNum(hloModule);
-  HloInputOutputAliasConfig flattenedInputOutputAliasConfig =
-      getFlattenedInputOutputAliasConfig(hloModule->input_output_alias_config(),
-                                         originalParamIndexToFlattenedNum,
-                                         useTupleArgs);
+  HloInputOutputAliasConfig oldInputOutputAliasConfig =
+      hloModule->input_output_alias_config();
   HloBufferDonorConfig flattenedBufferDonorsConfig =
       getFlattenedBufferDonorsConfig(hloModule->buffer_donor_config(),
                                      originalParamIndexToFlattenedNum,
@@ -521,9 +593,9 @@ absl::StatusOr<bool> ShardyXLA::RunImpl(
   if (runSdyShardingPropagation) {
     propagationOptions.replicaCount = hloModule->config().replica_count();
     propagationOptions.partitionCount = hloModule->config().num_partitions();
-    ABSL_RETURN_IF_ERROR(runShardingPropagation(
-        hloModule, mlirModule.get(), importMhloShardings, propagationOptions,
-        enableNativeNonFlatSupport, name()));
+    ABSL_RETURN_IF_ERROR(runShardingPropagation(hloModule, mlirModule.get(),
+                                                importMhloShardings,
+                                                propagationOptions, name()));
   }
 
   // TODO(b/431836696): Remove once issue is fixed.
@@ -545,18 +617,47 @@ absl::StatusOr<bool> ShardyXLA::RunImpl(
   // root instructions. We use the TupleSimplifier as a temporary solution.
   CHECK_OK(TupleSimplifier().Run(hloModule));
 
-  // Restore entry computation layout.
-  *hloModule->mutable_entry_computation_layout() =
-      std::move(flattenedEntryComputationLayout);
-  hloModule->set_input_output_alias_config(
-      std::move(flattenedInputOutputAliasConfig));
+  hloModule->set_input_output_alias_config(getFlattenedInputOutputAliasConfig(
+      oldInputOutputAliasConfig,
+      hloModule->entry_computation()->root_instruction()->shape(),
+      originalParamIndexToFlattenedNum, useTupleArgs));
   hloModule->set_buffer_donor_config(std::move(flattenedBufferDonorsConfig));
 
-  ABSL_RETURN_IF_ERROR(
-      hlo_sharding_util::CanonicalizeLayoutAfterShardingPropagation(
-          hloModule,
-          hloModule->config().allow_spmd_sharding_propagation_to_output(),
-          hloModule->config().allow_spmd_sharding_propagation_to_parameters()));
+  if (runSdyShardingPropagation &&
+      mlir::sdy::shardyGeneratesDeviceCode(propagationOptions)) {
+    const HloModuleProto& proto = hloProto.hlo_module();
+    if (proto.has_spmd_output_sharding()) {
+      ABSL_ASSIGN_OR_RETURN(
+          HloSharding hlo_sharding,
+          HloSharding::FromProto(proto.spmd_output_sharding()));
+      hloModule->set_spmd_output_sharding(std::move(hlo_sharding));
+    }
+    if (!proto.spmd_parameters_shardings().empty() ||
+        proto.has_spmd_output_sharding()) {
+      std::vector<HloSharding> param_shardings;
+      param_shardings.reserve(proto.spmd_parameters_shardings_size());
+      for (const auto& sharding_proto : proto.spmd_parameters_shardings()) {
+        ABSL_ASSIGN_OR_RETURN(HloSharding sharding,
+                              HloSharding::FromProto(sharding_proto));
+        param_shardings.push_back(std::move(sharding));
+      }
+      hloModule->set_spmd_parameters_shardings(std::move(param_shardings));
+    }
+
+    ABSL_RETURN_IF_ERROR(updateEntryComputationLayout(
+        hloModule, flattenedEntryComputationLayout));
+  } else {
+    // Restore entry computation layout.
+    *hloModule->mutable_entry_computation_layout() =
+        std::move(flattenedEntryComputationLayout);
+
+    ABSL_RETURN_IF_ERROR(
+        hlo_sharding_util::CanonicalizeLayoutAfterShardingPropagation(
+            hloModule,
+            hloModule->config().allow_spmd_sharding_propagation_to_output(),
+            hloModule->config()
+                .allow_spmd_sharding_propagation_to_parameters()));
+  }
 
   // We don't fully replace the HLO module, so it will continue to have the
   // temporary frontend attributes. So clean them up as XLA won't need them.
@@ -566,6 +667,24 @@ absl::StatusOr<bool> ShardyXLA::RunImpl(
 
   return true;
 }
+
+namespace {
+
+class ShardyXLAFactory : public HloPassFactory {
+ public:
+  absl::string_view name() const override { return "shardy-xla"; }
+
+  absl::StatusOr<std::unique_ptr<HloPassInterface>> Create(
+      const HloPassContext&, const HloPassOptions& options) const override {
+    return std::make_unique<ShardyXLA>(
+        options.Get<bool>("run_sharding_propagation").value_or(true));
+  }
+};
+
+const HloPassFactory* const kShardyXLARegistration =
+    RegisterHloPassFactory<ShardyXLAFactory>();
+
+}  // namespace
 
 }  // namespace sdy
 }  // namespace xla

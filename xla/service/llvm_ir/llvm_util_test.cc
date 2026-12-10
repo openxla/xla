@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/service/llvm_ir/llvm_util.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <memory>
@@ -49,6 +50,71 @@ std::vector<const llvm::Instruction*> InstructionOrder(
     order.push_back(&inst);
   }
   return order;
+}
+
+TEST(CloneModuleToContextTest, ClonesIntoDestinationContext) {
+  llvm::LLVMContext src_context;
+  llvm::SMDiagnostic diagnostic;
+  std::unique_ptr<llvm::Module> src =
+      llvm::parseAssemblyString(R"(
+    @g = internal constant i32 7
+    define i32 @f() {
+      %v = load i32, ptr @g
+      ret i32 %v
+    }
+  )",
+                                diagnostic, src_context);
+  ASSERT_NE(src, nullptr) << diagnostic.getMessage().str();
+
+  llvm::LLVMContext dst_context;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<llvm::Module> clone,
+                       CloneModuleToContext(*src, dst_context, "clone"));
+  EXPECT_EQ(clone->getModuleIdentifier(), "clone");
+  EXPECT_EQ(&clone->getContext(), &dst_context);
+  llvm::Function* f = clone->getFunction("f");
+  ASSERT_NE(f, nullptr);
+  EXPECT_EQ(&f->getReturnType()->getContext(), &dst_context);
+  EXPECT_EQ(DumpToString(*f), DumpToString(*src->getFunction("f")));
+}
+
+TEST(SetAllowContractOnFpArithmeticTest, SkipsFunctionsWithNoFpContractAttr) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic diagnostic;
+  std::unique_ptr<llvm::Module> module =
+      llvm::parseAssemblyString(R"(
+    define float @contractable(float %a, float %b, float %c) {
+      %mul = fmul float %a, %b
+      %add = fadd float %mul, %c
+      %sub = fsub float %add, %a
+      %div = fdiv float %sub, %b
+      ret float %div
+    }
+    define float @uncontractable(float %a, float %b, float %c) {
+      %mul = fmul float %a, %b
+      %add = fadd float %mul, %c
+      %sub = fsub float %add, %a
+      ret float %sub
+    }
+  )",
+                                diagnostic, context);
+  ASSERT_NE(module, nullptr) << diagnostic.getMessage().str();
+
+  llvm::Function* contractable = module->getFunction("contractable");
+  llvm::Function* uncontractable = module->getFunction("uncontractable");
+  ASSERT_NE(contractable, nullptr);
+  ASSERT_NE(uncontractable, nullptr);
+  uncontractable->addFnAttr(kNoFpContractAttr);
+
+  SetAllowContractOnFpArithmetic(*module);
+
+  EXPECT_TRUE(FindInstruction(*contractable, "mul")->hasAllowContract());
+  EXPECT_TRUE(FindInstruction(*contractable, "add")->hasAllowContract());
+  EXPECT_TRUE(FindInstruction(*contractable, "sub")->hasAllowContract());
+  EXPECT_FALSE(FindInstruction(*contractable, "div")->hasAllowContract());
+
+  EXPECT_FALSE(FindInstruction(*uncontractable, "mul")->hasAllowContract());
+  EXPECT_FALSE(FindInstruction(*uncontractable, "add")->hasAllowContract());
+  EXPECT_FALSE(FindInstruction(*uncontractable, "sub")->hasAllowContract());
 }
 
 struct SinkFMulTestCase {

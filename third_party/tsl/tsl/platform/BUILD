@@ -175,7 +175,6 @@ cc_library(
     srcs = ["numbers.cc"],
     hdrs = ["numbers.h"],
     deps = [
-        ":stringpiece",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
@@ -710,7 +709,6 @@ cc_library(
     name = "net",
     textual_hdrs = ["net.h"],
     deps = tf_windows_aware_platform_deps("net") + [
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -1039,6 +1037,10 @@ tsl_cc_test(
 cc_library(
     name = "cuda_root_path",
     compatible_with = get_compatible_with_portable(),
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
     textual_hdrs = ["cuda_root_path.h"],
     deps = tf_cuda_root_path_deps(),
 )
@@ -1212,10 +1214,13 @@ tsl_cc_test(
     srcs = ["unbounded_work_queue_test.cc"],
     deps = [
         ":blocking_counter",
+        ":platform",
+        ":platform_port",
         ":random",
+        ":thread_annotations",
         ":unbounded_work_queue",
-        "@com_google_absl//absl/memory",
         "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
         "@xla//xla/tsl/platform:env",
         "@xla//xla/tsl/platform:test",
@@ -1463,7 +1468,6 @@ tsl_cc_test(
     deps = [
         ":numbers",
         "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
         "@xla//xla/tsl/platform:test",
         "@xla//xla/tsl/platform:types",

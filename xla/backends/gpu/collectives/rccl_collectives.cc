@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <cstdint>
 #include <cstdlib>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -50,6 +49,7 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/rccl_communicator.h"
 #include "xla/backends/gpu/collectives/rccl_errors.h"
 #include "xla/backends/gpu/collectives/rccl_group.h"
+#include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/core/collectives/clique_id.h"
 #include "xla/core/collectives/clique_key.h"
 #include "xla/core/collectives/collectives.h"
@@ -59,7 +59,6 @@ limitations under the License.
 #include "xla/pjrt/distributed/key_value_store_interface.h"
 #include "xla/runtime/device_id.h"
 #include "xla/runtime/process_id.h"
-#include "xla/service/gpu/gpu_executable_run_options.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/platform/env.h"
@@ -279,8 +278,8 @@ RcclCollectives::CreateCommunicatorsWithCancel(
     for (size_t i = 0; i < ranks.size(); ++i) {
       pool.Schedule([&, i]() {
         absl::StatusOr<std::unique_ptr<RcclCommunicator>> comm =
-            RcclCommunicator::Create(std::bind(make_comm, i), cancel,
-                                     gpu_config.async_execution);
+            RcclCommunicator::Create([&make_comm, i] { return make_comm(i); },
+                                     cancel, gpu_config.async_execution);
         if (!comm.ok()) {
           absl::call_once(once, [&] { status = comm.status(); });
           return;
@@ -340,8 +339,8 @@ RcclCollectives::SplitCommunicatorsWithCancel(
     for (size_t i = 0; i < comms.size(); ++i) {
       pool.Schedule([&, i]() {
         absl::StatusOr<std::unique_ptr<RcclCommunicator>> comm =
-            RcclCommunicator::Create(std::bind(make_comm, i), cancel,
-                                     gpu_config.async_execution);
+            RcclCommunicator::Create([&make_comm, i] { return make_comm(i); },
+                                     cancel, gpu_config.async_execution);
         if (!comm.ok()) {
           absl::call_once(once, [&] { status = comm.status(); });
           return;

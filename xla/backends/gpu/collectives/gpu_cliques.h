@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/pjrt/distributed/coordination/coordination_service.pb.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/lockable.h"
+#include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/types.h"  // IWYU pragma: keep
 
@@ -84,7 +85,7 @@ class AcquiredCliquesMap
 // appropriately sized thread pool to avoid deadlocks). Implementation relies on
 // the rendezvous mechanism to ensure that all participants join clique
 // acquisition, with a rendezvous key derived from the clique key.
-absl::StatusOr<std::shared_ptr<LockableGpuClique::Lock>> AcquireGpuClique(
+absl::StatusOr<std::shared_ptr<LockableGpuClique::Lock>> AcquireClique(
     GpuCollectives* collectives, se::StreamExecutor* device, RunId run_id,
     const GpuCliqueKey& clique_key,
     absl::Span<const std::vector<GlobalDeviceId>> device_groups,
@@ -98,16 +99,35 @@ absl::StatusOr<std::shared_ptr<LockableGpuClique::Lock>> AcquireGpuClique(
 absl::Status CheckCliqueIsNotStale(const GpuCliqueKey& clique_key);
 
 // Updates the global set of task state information. This function aborts and
-// invalidates all cliques that were created via AcquireGpuClique with
-// incarnations that have become stale.
+// invalidates all cliques that were created via AcquireClique with incarnations
+// that have become stale.
 absl::Status UpdateGlobalProcessInfo(
     absl::Span<xla::coordination::TaskInfo> infos);
 
-// Aborts local GPU collectives by driving the official AbortOnFailure path with
-// a task-failure state. Safe to call from the HangWatchdog thread; execution
-// threads unwind via CancellationToken.
-absl::Status AbortCollectivesOnTaskFailure(int failed_task_id,
-                                           const absl::Status& error);
+// Aborts all GPU cliques acquired by the process and cancels pending clique
+// initializations. Concurrent calls don't wait for the abort in progress and
+// return immediately.
+absl::Status AbortAllCliques();
+
+// Marks `failed_task_id` as failed in the global task state and aborts all
+// cliques that include its incarnation. No-op if the global task state is not
+// known yet.
+absl::Status AbortTaskCliques(int failed_task_id, absl::Status error);
+
+// Drops the symmetric memory cached for base address `addr.opaque()` on the
+// communicators of all live GPU cliques that run on `device_id`. Only the base
+// address is matched: `addr.size()` is ignored, and windows that merely overlap
+// `addr` are not released. Meant to be called when the allocator frees `addr`.
+// Thread-safe, and doesn't wait for the process clique lock, but may block
+// until pending work on the affected communicators finishes. Doesn't extend
+// the lifetime of any clique.
+//
+// Unlike `AllocatorMemoryRegistration`, which registers allocator ranges
+// eagerly and tracks the registrations itself, symmetric windows are acquired
+// lazily by collectives, so the allocator can't know which cliques hold them
+// and the release goes to all cliques.
+void ReleaseSymmetricMemory(LocalDeviceId device_id,
+                            se::DeviceAddressBase addr);
 
 namespace internal {
 // Destroys all cliques that were acquired for the given process. This is

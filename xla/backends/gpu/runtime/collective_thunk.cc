@@ -35,7 +35,10 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "tsl/profiler/lib/scoped_annotation.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
+#include "xla/backends/gpu/runtime/annotation.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_execution.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/collective_thunk.pb.h"
@@ -51,10 +54,10 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/collective_ops_utils.h"
-#include "xla/service/computation_placer.h"
-#include "xla/service/gpu/buffer_allocations.h"
+#include "xla/service/device_assignment.h"
 #include "xla/service/rendezvous.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
@@ -97,6 +100,7 @@ bool IsTypeSupportedBy(PrimitiveType element_type, Thunk::Kind reduction_op) {
       // they involve actual computation and not just data movement.
     case F8E5M2FNUZ:
     case F8E4M3FNUZ:
+    case F8E5M3FNU:
     case F8E8M0FNU:
       return !IsReductionCollective(reduction_op);
     default:
@@ -422,14 +426,6 @@ absl::Status CollectiveThunk::Prepare(const PrepareParams& params) {
   return PrepareCollective(params, clique_key);
 }
 
-absl::Status CollectiveThunk::Initialize(const InitializeParams& params) {
-  ABSL_ASSIGN_OR_RETURN(
-      GpuCliqueKey clique_key,
-      GetGpuCliqueKey(*params.collective_params, config().replica_groups,
-                      config().group_mode, communication_id_));
-  return InitializeCollective(params, clique_key);
-}
-
 absl::Status CollectiveThunk::FirstCallRendezvous(
     const ExecuteParams& params, const GpuCliqueKey& clique_key,
     absl::string_view label, RendezvousFlag& flag) {
@@ -506,13 +502,18 @@ absl::StatusOr<const se::CommandBuffer::Command*> CollectiveThunk::Record(
       execute_params,
       [&](const GpuCliqueKey& clique_key, Communicator& comm) -> absl::Status {
         ABSL_ASSIGN_OR_RETURN(
-            nested_cmd, se::TraceCommandBufferFactory::Create(
-                            execute_params.stream->parent(),
-                            execute_params.command_buffer_trace_stream,
-                            [&](se::Stream* stream) {
-                              return RunCollective(execute_params, clique_key,
-                                                   *stream, comm);
-                            }));
+            nested_cmd,
+            se::TraceCommandBufferFactory::Create(
+                execute_params.stream->parent(),
+                execute_params.command_buffer_trace_stream,
+                [&](se::Stream* stream) {
+                  std::optional<tsl::profiler::ScopedAnnotation> annotation =
+                      std::holds_alternative<RecordUpdate>(record_action)
+                          ? GetInstructionAnnotation(profile_annotation())
+                          : std::nullopt;
+                  return RunCollective(execute_params, clique_key, *stream,
+                                       comm);
+                }));
         return absl::OkStatus();
       }));
 
@@ -551,7 +552,7 @@ absl::StatusOr<GpuCliqueKey> CollectiveThunk::GetCliqueKey(
 std::string CollectiveThunk::GetDeviceString(
     const CollectiveParams& collective_params) {
   GlobalDeviceId global_device_id = collective_params.global_device_id;
-  DeviceAssignment::LogicalID logical_id =
+  LogicalDeviceId logical_id =
       collective_params.device_assn->LogicalIdForDevice(global_device_id)
           .value();
   return absl::StrFormat("(r%d, p%d) : GlobalID %d, ord %d",

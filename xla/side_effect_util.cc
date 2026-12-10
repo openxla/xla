@@ -15,6 +15,13 @@ limitations under the License.
 
 #include "xla/side_effect_util.h"
 
+#include <array>
+
+#include "absl/base/no_destructor.h"
+#include "absl/container/flat_hash_set.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/span.h"
+
 namespace xla {
 
 const char kXlaHostTransferRendezvousNameAttr[] =
@@ -72,6 +79,8 @@ const char kXlaCollectiveStreamAnnotation[] = "collective";
 const char kCollectiveCommunicationDomainAttr[] =
     "collective_communication_domain";
 
+const char kXlaLocalityDomainStreamAnnotationPrefix[] = "locality_domain:";
+
 const char kXlaCollectiveMatmulAttr[] = "_xla_collective_matmul";
 
 const char kXlaCollectiveMatmulLhsAg[] = "lhs_ag";
@@ -88,13 +97,28 @@ const char kXlaSchedulingGroupIdAttr[] = "_scheduling_group_id";
 
 const char kXlaNoOpSchedulingGroup[] = "noop";
 
+const char kXlaSchedulingGroupDeepPipelineAttr[] =
+    "_scheduling_group_deep_pipeline";
+
 const char kMustFuseAttr[] = "MUST_FUSE";
 
 const char kFuseLimitAttr[] = "FUSE_LIMIT";
 
 const char kMaximalFuseAttr[] = "MAXIMAL_FUSE";
 
+const char kBufferingLevelAttr[] = "buffering_level";
+
+const char kOutputWindowBoundsAttr[] = "output_window_bounds";
+
+const char kKernelWindowBoundsAttr[] = "kernel_window_bounds";
+
+const char kScopedVmemLimitKibAttr[] = "scoped_vmem_limit_kib";
+
+const char kIntegerAttr[] = "integer";
+
 const char kXlaCseSafeZeroOperandAttr[] = "_xla_cse_safe_zero_operand";
+
+const char kXlaTpuNativeBf16Attr[] = "_xla_tpu_native_bf16";
 
 const char kCollectiveGroupKeyAttr[] = "collective_group_key";
 
@@ -119,5 +143,32 @@ const char kIsPipelineableAttr[] = "is_pipelineable";
 const char kXlaLoopUnrollAttr[] = "_xla_loop_unroll_strategy";
 
 const char kSpmdGeneratedAttr[] = "is_spmd_generated";
+
+absl::Span<const absl::string_view> AllowedWindowConfigFrontendAttributes() {
+  static const std::array<absl::string_view, 3> kAllowed = {
+      kBufferingLevelAttr, kOutputWindowBoundsAttr, kKernelWindowBoundsAttr};
+  return kAllowed;
+}
+
+absl::Span<const absl::string_view> AllowedIntegerConfigFrontendAttributes() {
+  static const std::array<absl::string_view, 1> kAllowed = {kIntegerAttr};
+  return kAllowed;
+}
+
+const absl::flat_hash_set<absl::string_view>& AllowedCallFrontendAttributes() {
+  static const absl::NoDestructor<absl::flat_hash_set<absl::string_view>>
+      kAllowed([] {
+        absl::flat_hash_set<absl::string_view> attrs = {
+            kMustFuseAttr, kScopedVmemLimitKibAttr, kXlaTpuNativeBf16Attr};
+        const absl::Span<const absl::string_view> window_attrs =
+            AllowedWindowConfigFrontendAttributes();
+        attrs.insert(window_attrs.begin(), window_attrs.end());
+        const absl::Span<const absl::string_view> integer_attrs =
+            AllowedIntegerConfigFrontendAttributes();
+        attrs.insert(integer_attrs.begin(), integer_attrs.end());
+        return attrs;
+      }());
+  return *kAllowed;
+}
 
 }  // namespace xla

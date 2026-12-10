@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <type_traits>
 #include <vector>
@@ -37,7 +38,6 @@ limitations under the License.
 #include "xla/hlo/builder/lib/arithmetic.h"
 #include "xla/hlo/builder/lib/constants.h"
 #include "xla/hlo/builder/lib/loops.h"
-#include "xla/hlo/builder/lib/math_impl.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/primitive_util.h"
@@ -53,7 +53,7 @@ namespace {
 // Evaluate the polynomial given `x` and coefficients in decreasing order.
 template <typename FP>
 XlaOp EvaluatePolynomial(XlaOp x, absl::Span<const FP> coefficients) {
-  static_assert(std::is_floating_point<FP>::value,
+  static_assert(std::is_floating_point_v<FP>,
                 "Template-argument 'FP' must be a floating-point type");
   if (coefficients.empty()) {
     return ScalarLike(x, FP(0.0));
@@ -70,7 +70,7 @@ XlaOp EvaluatePolynomial(XlaOp x, absl::Span<const FP> coefficients) {
 // order.
 template <typename FP>
 XlaOp EvaluateChebyshevPolynomial(XlaOp x, absl::Span<const FP> coefficients) {
-  static_assert(std::is_floating_point<FP>::value,
+  static_assert(std::is_floating_point_v<FP>,
                 "Template-argument 'FP' must be a floating-point type");
   XlaOp b0 = ScalarLike(x, 0.0);
   XlaOp b1 = ScalarLike(x, 0.0);
@@ -212,6 +212,23 @@ XlaOp IsNegZero(XlaOp operand) {
     }
   });
 }
+
+namespace {
+
+// Unlike a comparison with zero, reading the sign bit is not affected by
+// flushing subnormals to zero.
+XlaOp SignBitIsSet(XlaOp operand) {
+  auto& b = *operand.builder();
+  return b.ReportErrorOrReturn([&]() -> absl::StatusOr<XlaOp> {
+    ABSL_ASSIGN_OR_RETURN(Shape shape, b.GetShape(operand));
+    PrimitiveType int_type = primitive_util::SignedIntegralTypeForBitWidth(
+        primitive_util::BitWidth(shape.element_type()));
+    XlaOp bits = BitcastConvertType(operand, int_type);
+    return Lt(bits, ScalarLike(bits, 0));
+  });
+}
+
+}  // namespace
 
 XlaOp Square(XlaOp operand) { return operand * operand; }
 
@@ -531,10 +548,10 @@ XlaOp Lgamma(XlaOp input) {
     XlaOp one_half = ScalarLike(input, 0.5);
     XlaOp one = ScalarLike(input, 1);
 
-    XlaOp pi = ScalarLike(input, M_PI);
-    XlaOp log_pi = ScalarLike(input, std::log(M_PI));
+    XlaOp pi = ScalarLike(input, std::numbers::pi);
+    XlaOp log_pi = ScalarLike(input, std::log(std::numbers::pi));
     XlaOp log_sqrt_two_pi =
-        ScalarLike(input, (std::log(2) + std::log(M_PI)) / 2);
+        ScalarLike(input, (std::log(2) + std::log(std::numbers::pi)) / 2);
 
     XlaOp lanczos_gamma_plus_one_half = ScalarLike(input, kLanczosGamma + 0.5);
     XlaOp log_lanczos_gamma_plus_one_half =
@@ -668,7 +685,7 @@ XlaOp Digamma(XlaOp input) {
     XlaOp one_half = ScalarLike(input, 0.5);
     XlaOp one = ScalarLike(input, 1);
 
-    XlaOp pi = ScalarLike(input, M_PI);
+    XlaOp pi = ScalarLike(input, std::numbers::pi);
 
     XlaOp lanczos_gamma = ScalarLike(input, kLanczosGamma);
     XlaOp lanczos_gamma_plus_one_half = ScalarLike(input, kLanczosGamma + 0.5);
@@ -713,14 +730,18 @@ XlaOp Digamma(XlaOp input) {
         y - pi * Cos(pi * reduced_input) / Sin(pi * reduced_input);
     XlaOp real_result = Select(need_to_reflect, reflection, y);
 
-    // Digamma has poles at zero and at the negative integers. The two one-sided
-    // limits agree at zero, so return -inf there; at the negative integers they
-    // disagree, so return nan. This matches the eager CPU kernel in
-    // tensorflow/core/kernels/cwise_ops.h.
+    // Digamma has poles at zero and at the negative integers. At zero the limit
+    // is -inf from the right and +inf from the left, so the sign of the zero
+    // picks the side; at the negative integers nothing picks a side, so return
+    // nan. This matches the eager CPU kernel in
+    // tensorflow/core/kernels/cwise_ops.h. With FTZ, a negative subnormal also
+    // compares equal to zero, so the side comes from the sign bit.
     XlaOp is_negative_integer = And(Lt(input, zero), Eq(input, Floor(input)));
-    XlaOp result = Select(
-        Eq(input, zero),
-        FullLike(input, -std::numeric_limits<float>::infinity()), real_result);
+    XlaOp inf_at_zero =
+        Select(SignBitIsSet(input),
+               FullLike(input, std::numeric_limits<float>::infinity()),
+               FullLike(input, -std::numeric_limits<float>::infinity()));
+    XlaOp result = Select(Eq(input, zero), inf_at_zero, real_result);
     return Select(is_negative_integer,
                   FullLike(input, std::numeric_limits<float>::quiet_NaN()),
                   result);
@@ -1111,22 +1132,28 @@ XlaOp RandomGammaGrad(XlaOp a, XlaOp x) {
 XlaOp Igammac(XlaOp a, XlaOp x) {
   auto& b = *a.builder();
   auto doit = [&b](XlaOp a, XlaOp x, PrimitiveType type) -> XlaOp {
-    XlaOp out_of_range = Or(Le(x, ScalarLike(x, 0)), Le(a, ScalarLike(a, 0)));
+    XlaOp is_nan = Or(IsNan(a), IsNan(x));
+    XlaOp x_is_zero = Eq(x, ScalarLike(x, 0));
+    XlaOp x_is_infinity =
+        Eq(x, ScalarLike(x, std::numeric_limits<float>::infinity()));
+    // Same domain as Igamma: x < 0 or a <= 0 is a domain error (NaN), while
+    // x == 0 is a valid boundary where igammac(a, 0) = 1.
+    XlaOp domain_error = Or(Lt(x, ScalarLike(x, 0)), Le(a, ScalarLike(a, 0)));
     XlaOp use_igamma = Or(Lt(x, ScalarLike(x, 1)), Lt(x, a));
     XlaOp ax = a * Log(x) - x - Lgamma(a);
     XlaOp underflow = Lt(ax, -Log(MaxFiniteValue(&b, type)));
-    XlaOp enabled = Not(Or(out_of_range, underflow));
+    XlaOp enabled = Not(Or(Or(Or(x_is_zero, domain_error), underflow), is_nan));
     ax = Exp(ax);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
     XlaOp result =
         Select(use_igamma,
                ScalarLike(a, 1) - IgammaSeries<VALUE>(
                                       ax, x, a, And(enabled, use_igamma), type),
                IgammacContinuedFraction<VALUE>(
                    ax, x, a, And(enabled, Not(use_igamma)), type));
-    XlaOp x_is_infinity =
-        Eq(x, ScalarLike(x, std::numeric_limits<float>::infinity()));
+    result = Select(x_is_zero, FullLike(result, 1), result);
     result = Select(x_is_infinity, ZerosLike(result), result);
-    return Select(out_of_range, FullLike(a, 1), result);
+    return Select(Or(domain_error, is_nan), FullLike(a, nan), result);
   };
   return b.ReportErrorOrReturn([&]() -> absl::StatusOr<XlaOp> {
     ABSL_ASSIGN_OR_RETURN(auto a_shape, b.GetShape(a));
@@ -1171,66 +1198,14 @@ XlaOp RoundToEven(XlaOp x) {
 
 // Trigonometric functions.
 
-// acos(x) = 2 * atan(sqrt(1 - x^2) / (1 + x)) if x != -1
-//           pi                                if x == -1
-// For complex:
-// acos(x) = -(i * log(x + i * sqrt((1 + x) * (1 - x))))
-XlaOp Acos(XlaOp x, const std::optional<ResultAccuracy>& result_accuracy,
-           bool expand) {
-  if (!expand) {
-    return x.builder()->UnaryOp(HloOpcode::kAcos, x, result_accuracy);
-  }
-  XlaBuilder* b = x.builder();
-  return b->ReportErrorOrReturn([&]() -> absl::StatusOr<XlaOp> {
-    ABSL_ASSIGN_OR_RETURN(auto shape, b->GetShape(x));
-
-    if (primitive_util::IsComplexType(shape.element_type())) {
-      auto one = ScalarLike(x, 1);
-      auto imag_one = Complex(
-          Zero(b, primitive_util::ComplexComponentType(shape.element_type())),
-          One(b, primitive_util::ComplexComponentType(shape.element_type())));
-
-      auto result =
-          Neg(imag_one * Log(x + imag_one * Sqrt((one + x) * (one - x))));
-      return result;
-    }
-    return Select(Ne(x, FullLike(x, -1)),
-                  ScalarLike(x, 2.0) * Atan2(Sqrt(ScalarLike(x, 1.0) - x * x),
-                                             ScalarLike(x, 1.0) + x),
-                  FullLike(x, M_PI));
-  });
+// Computes the arc cosine of 'x'.
+XlaOp Acos(XlaOp x, const std::optional<ResultAccuracy>& result_accuracy) {
+  return x.builder()->UnaryOp(HloOpcode::kAcos, x, result_accuracy);
 }
 
-// asin(x) = 2 * atan(x / (1 + sqrt(1 - x^2)))
-XlaOp Asin(XlaOp x, const std::optional<ResultAccuracy>& result_accuracy,
-           bool expand) {
-  if (!expand) {
-    return x.builder()->UnaryOp(HloOpcode::kAsin, x, result_accuracy);
-  }
-  XlaBuilder* b = x.builder();
-  auto do_it = [&](XlaOp z) -> absl::StatusOr<XlaOp> {
-    ABSL_ASSIGN_OR_RETURN(auto shape, b->GetShape(z));
-    auto elem_ty = shape.element_type();
-    switch (elem_ty) {
-      case C128:
-        return math_impl::AsinComplex<double>(z);
-      case C64:
-        return math_impl::AsinComplex<float>(z);
-      case F64:
-        return math_impl::AsinReal<double>(z);
-      case F32:
-        return math_impl::AsinReal<float>(z);
-        // todo(pearu): add implementations for BF16 and F16 to avoid
-        // the upcast below
-      default:
-        return InvalidArgument("Asin got unsupported element type %s",
-                               PrimitiveType_Name(elem_ty));
-    }
-  };
-  // These upcasts are not strictly necessary on all platforms to get within our
-  // error tolerances, so we could relax this if it ever mattered.
-  return DoWithUpcastToF32(
-      x, {}, [&](XlaOp x) { return b->ReportErrorOrReturn(do_it(x)); });
+// Computes the arc sine of 'x'.
+XlaOp Asin(XlaOp x, const std::optional<ResultAccuracy>& result_accuracy) {
+  return x.builder()->UnaryOp(HloOpcode::kAsin, x, result_accuracy);
 }
 
 XlaOp Atan(XlaOp x) { return Atan2(x, ScalarLike(x, 1.0)); }
@@ -1374,85 +1349,14 @@ XlaOp Atanh(XlaOp x, const std::optional<ResultAccuracy>& result_accuracy,
   });
 }
 
-// Cosh(x) = (e^x + e^-x) / 2
-//         = e^(x + log(1/2)) + e^(-x + log(1/2)).
-//
-// The second formulation avoids overflowing when e^x = inf but (e^x)/2 is not
-// inf.
-//
-// This incorrectly overflows to inf for two f32 input values, namely
-// +/-89.4159851, due to rounding error when computing x +/- log(1/2).  The
-// correct answer of 3.40281961e+38 (0x7f7fffec) is very close to max-float, so
-// we deem this acceptable.
-XlaOp Cosh(XlaOp x, const std::optional<ResultAccuracy>& result_accuracy,
-           bool expand) {
-  if (!expand) {
-    return x.builder()->UnaryOp(HloOpcode::kCosh, x, result_accuracy);
-  }
-  XlaBuilder* b = x.builder();
-  auto do_it = [&](XlaOp x) -> absl::StatusOr<XlaOp> {
-    ABSL_ASSIGN_OR_RETURN(auto shape, b->GetShape(x));
-
-    auto log_one_half = Log(ScalarLike(x, 0.5));
-    auto result = Exp(x + log_one_half) + Exp(-x + log_one_half);
-    if (primitive_util::IsComplexType(shape.element_type())) {
-      return result;
-    }
-
-    // Cosh(x) has a minimum value of 1.0 near 0.0, clamp to 1.0 to handle
-    // rounding errors in Exp().
-    return Max(result, ScalarLike(result, 1.0));
-  };
-  return DoWithUpcastToF32(x, {BF16, F16}, [&](XlaOp x) {
-    return b->ReportErrorOrReturn(do_it(x));
-  });
+// Computes the hyperbolic cosine of 'x'.
+XlaOp Cosh(XlaOp x, const std::optional<ResultAccuracy>& result_accuracy) {
+  return x.builder()->UnaryOp(HloOpcode::kCosh, x, result_accuracy);
 }
 
-// Sinh(x) = (e^x - e^-x) / 2
-//         = e^(x + log(1/2)) - e^(-x + log(1/2)).
-//
-// The second formulation avoids overflowing when e^x = inf but (e^x)/2 is not
-// inf.
-//
-// This incorrectly overflows to +/-inf for two f32 input values, namely
-// +/-89.4159851, due to rounding error when computing x +/- log(1/2).  The
-// correct answer of 3.40281961e+38 (0x7f7fffec) is very close to max-float, so
-// we deem this acceptable.
-XlaOp Sinh(XlaOp x, const std::optional<ResultAccuracy>& result_accuracy,
-           bool expand) {
-  if (!expand) {
-    return x.builder()->UnaryOp(HloOpcode::kSinh, x, result_accuracy);
-  }
-  XlaBuilder* b = x.builder();
-  auto do_it = [&](XlaOp x) -> absl::StatusOr<XlaOp> {
-    ABSL_ASSIGN_OR_RETURN(auto shape, b->GetShape(x));
-    auto one_half = ScalarLike(x, 0.5);
-    auto log_one_half = Log(ScalarLike(x, 0.5));
-    auto large_sinh_result = Exp(x + log_one_half) - Exp(-x + log_one_half);
-
-    if (primitive_util::IsComplexType(shape.element_type())) {
-      return large_sinh_result;
-    }
-
-    // Here we use e^x = e^(x / 2) * e^(x / 2). This avoids overflow for large
-    // values of x.
-
-    // For smaller x, we get unwanted cancellations of e^x - e^-x, resulting in
-    // 0.
-    // Rewrite this to avoid that. We use expm1(x) because that preserves the
-    // first order term of the taylor series of e^x.
-    // (e^(x) - e^(-x)) / 2. =
-    // (e^(x) - 1 + 1 - e^(-x)) / 2.
-    // (expm1(x) + (e^(x) - 1) / e^x) / 2.
-    // (expm1(x) + expm1(x) / (expm1(x) + 1)) / 2.
-    auto expm1 = Expm1(x);
-    auto one = ScalarLike(x, 1.);
-    auto small_sinh_result = one_half * (expm1 + expm1 / (expm1 + one));
-    return Select(Lt(Abs(x), one), small_sinh_result, large_sinh_result);
-  };
-  return DoWithUpcastToF32(x, {BF16, F16}, [&](XlaOp x) {
-    return b->ReportErrorOrReturn(do_it(x));
-  });
+// Computes the hyperbolic sine of 'x'.
+XlaOp Sinh(XlaOp x, const std::optional<ResultAccuracy>& result_accuracy) {
+  return x.builder()->UnaryOp(HloOpcode::kSinh, x, result_accuracy);
 }
 
 XlaOp MaybeConjugate(XlaOp x, bool conjugate) {
@@ -1901,11 +1805,12 @@ XlaOp RegularizedIncompleteBeta(XlaOp a, XlaOp b, XlaOp x) {
       m = ConvertElementType(m, element_type);
       auto one = FullLike(a, 1.0);
       auto two = FullLike(a, 2.0);
-      // Partial numerator terms.
+      // Partial numerator terms, computed as products of ratios so that the
+      // intermediate products don't overflow for large a or b.
       auto even_numerator =
-          -(a + m) * (a + b + m) * x / ((a + two * m) * (a + two * m + one));
+          -((a + m) / (a + two * m)) * ((a + b + m) / (a + two * m + one)) * x;
       auto odd_numerator =
-          m * (b - m) * x / ((a + two * m - one) * (a + two * m));
+          (m / (a + two * m - one)) * ((b - m) / (a + two * m)) * x;
       auto one_numerator = ScalarLike(x, 1.0);
       auto numerator = Select(iteration_is_even, even_numerator, odd_numerator);
       return std::vector<XlaOp>{
@@ -2013,7 +1918,7 @@ XlaOp Polygamma(XlaOp n, XlaOp x) {
     // use reduced_x = x + |floor(x + 0.5)|, shifted into [-0.5, 0.5].  All
     // g_n formulas are periodic in x with period 1, so g_n(reduced_x) ==
     // g_n(x).
-    XlaOp pi = ScalarLike(x, M_PI);
+    XlaOp pi = ScalarLike(x, std::numbers::pi);
     XlaOp reduced_x = x + Abs(Floor(x + ScalarLike(x, 0.5)));
     XlaOp pix_r = pi * reduced_x;
     XlaOp s = Sin(pix_r);
@@ -2124,7 +2029,10 @@ XlaOp Zeta(XlaOp x, XlaOp q) {
     neg_power = Pow(acc, Neg(x));
 
     // Calculating `I`.
-    XlaOp I = neg_power * acc / (x - ScalarLike(acc, 1.));
+    // Compute acc^(1-x) directly rather than as acc^-x * acc: the latter
+    // underflows to 0 for large acc, and is 0 * inf = NaN for acc = inf.
+    XlaOp x_minus_one = x - ScalarLike(acc, 1.);
+    XlaOp I = Pow(acc, Neg(x_minus_one)) / x_minus_one;
 
     // Calculating the rest of the formula – `T`.
     // Use Horner's rule for this.

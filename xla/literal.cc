@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/literal.h"
 
 #include <algorithm>
+#include <bit>
 #include <climits>
 #include <complex>
 #include <cstdint>
@@ -44,7 +45,7 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "hwy//highway.h"
+#include "hwy/highway.h"
 #include "tsl/platform/mem.h"
 #include "tsl/platform/ml_dtypes.h"
 #include "xla/index_util.h"
@@ -75,7 +76,7 @@ namespace {
 using absl::StrCat;
 using primitive_util::NativeTypeOf;
 
-constexpr bool kLittleEndian = __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__;
+constexpr bool kLittleEndian = std::endian::native == std::endian::little;
 
 // Converts between little and big endian.
 //
@@ -100,14 +101,15 @@ bool LiteralProtoHasValues(const LiteralProto& proto) {
          proto.s64s_size() || !proto.u1s().empty() || !proto.u2s().empty() ||
          !proto.u4s().empty() || !proto.u8s().empty() ||
          !proto.u16s().empty() || proto.u32s_size() || proto.u64s_size() ||
-         !proto.f4e2m1fns().empty() || !proto.f8e8m0fnus().empty() ||
+         !proto.f4e2m1fns().empty() || !proto.f6e3m2fns().empty() ||
+         !proto.f6e2m3fns().empty() || !proto.f8e8m0fnus().empty() ||
          !proto.f8e5m2s().empty() || !proto.f8e4m3s().empty() ||
          !proto.f8e4m3fns().empty() || !proto.f8e4m3b11fnuzs().empty() ||
          !proto.f8e5m2fnuzs().empty() || !proto.f8e4m3fnuzs().empty() ||
-         !proto.f8e3m4s().empty() || !proto.f16s().empty() ||
-         !proto.bf16s().empty() || proto.f32s_size() || proto.f64s_size() ||
-         proto.c64s_size() || proto.c128s_size() || proto.preds_size() ||
-         proto.tuple_literals_size();
+         !proto.f8e3m4s().empty() || !proto.f8e5m3fnus().empty() ||
+         !proto.f16s().empty() || !proto.bf16s().empty() || proto.f32s_size() ||
+         proto.f64s_size() || proto.c64s_size() || proto.c128s_size() ||
+         proto.preds_size() || proto.tuple_literals_size();
 }
 
 // Lazy getter for the interned scalar shape in static storage. We reuse this
@@ -436,6 +438,59 @@ absl::StatusOr<std::string> LiteralBase::SerializeAsString(
   return result;
 }
 
+namespace {
+
+// Returns a typed Span view over a Literal or Piece buffer for byte-width
+// dispatched operations, preserving the same guardrails as `data<NativeT>()`
+// while checking byte-width equality instead of exact PrimitiveType identity.
+template <typename NativeT, typename HolderT>
+absl::Span<const NativeT> RawData(const HolderT& holder) {
+  const Shape& shape = [&]() -> const Shape& {
+    if constexpr (std::is_base_of_v<LiteralBase, HolderT>) {
+      return holder.shape();
+    } else {
+      return holder.subshape();
+    }
+  }();
+  DCHECK(shape.IsArray()) << __func__
+                          << " is only supported for dense arrays: " << shape;
+  DCHECK(!shape.has_layout() || shape.layout().element_size_in_bits() == 0)
+      << __func__
+      << " is not supported for layouts with custom bit size: " << shape;
+  DCHECK_EQ(primitive_util::ByteWidth(shape.element_type()), sizeof(NativeT))
+      << "Attempting to access " << sizeof(NativeT)
+      << "-byte type, but literal element type is "
+      << PrimitiveType_Name(shape.element_type());
+  return absl::Span<const NativeT>(
+      tsl::safe_reinterpret_cast<const NativeT*>(holder.untyped_data()),
+      holder.element_count());
+}
+
+template <typename NativeT, typename HolderT>
+absl::Span<NativeT> RawData(HolderT& holder) {
+  const Shape& shape = [&]() -> const Shape& {
+    if constexpr (std::is_base_of_v<LiteralBase, HolderT>) {
+      return holder.shape();
+    } else {
+      return holder.subshape();
+    }
+  }();
+  DCHECK(shape.IsArray()) << __func__
+                          << " is only supported for dense arrays: " << shape;
+  DCHECK(!shape.has_layout() || shape.layout().element_size_in_bits() == 0)
+      << __func__
+      << " is not supported for layouts with custom bit size: " << shape;
+  DCHECK_EQ(primitive_util::ByteWidth(shape.element_type()), sizeof(NativeT))
+      << "Attempting to access " << sizeof(NativeT)
+      << "-byte type, but literal element type is "
+      << PrimitiveType_Name(shape.element_type());
+  return absl::Span<NativeT>(
+      tsl::safe_reinterpret_cast<NativeT*>(holder.untyped_data()),
+      holder.element_count());
+}
+
+}  // namespace
+
 template <typename NativeT>
 absl::Status MutableLiteralBase::CopySliceFromInternal(
     const LiteralBase& src_literal, absl::Span<const int64_t> src_base,
@@ -445,9 +500,8 @@ absl::Status MutableLiteralBase::CopySliceFromInternal(
     return IndexUtil::MultidimensionalIndexToLinearIndex(shape, multi_index);
   };
 
-  // `this->` is needed to workaround MSVC bug: #16882
-  NativeT* dest_data = this->data<NativeT>().data();
-  const NativeT* src_data = src_literal.data<NativeT>().data();
+  NativeT* dest_data = RawData<NativeT>(*this).data();
+  const NativeT* src_data = RawData<NativeT>(src_literal).data();
   if (src_literal.shape().dimensions().size() == 0 ||
       shape().dimensions().size() == 0) {
     // If any of the two shapes are scalars, just assign the value once.
@@ -683,10 +737,12 @@ void LiteralBase::Piece::CopyElementsWithDynamicBound(
   if (ShapeUtil::IsZeroElementArray(dest_shape)) {
     return;
   }
+  absl::Span<NativeT> dest_data = RawData<NativeT>(*this);
+  absl::Span<const NativeT> src_data = RawData<NativeT>(src);
   if (dest_shape.dimensions().size() == 1) {
     // Fast path for rank 1 arrays.
     int64_t count = std::min(GetDynamicSize(0), src.GetDynamicSize(0));
-    std::copy_n(src.data<NativeT>().begin(), count, data<NativeT>().begin());
+    std::copy_n(src_data.begin(), count, dest_data.begin());
     return;
   }
   std::vector<int64_t> index(dest_shape.dimensions().size());
@@ -701,10 +757,10 @@ void LiteralBase::Piece::CopyElementsWithDynamicBound(
     if (out_of_bound) {
       continue;
     }
-    data<NativeT>()[IndexUtil::MultidimensionalIndexToLinearIndex(dest_shape,
-                                                                  index)] =
-        src.data<NativeT>()[IndexUtil::MultidimensionalIndexToLinearIndex(
-            src_shape, index)];
+    dest_data[IndexUtil::MultidimensionalIndexToLinearIndex(dest_shape,
+                                                            index)] =
+        src_data[IndexUtil::MultidimensionalIndexToLinearIndex(src_shape,
+                                                               index)];
   } while (IndexUtil::BumpIndices(bound_shape, absl::MakeSpan(index)));
 }
 
@@ -739,15 +795,14 @@ absl::Status LiteralBase::Piece::CopyFrom(const LiteralBase::Piece& src,
     // If the layouts are equal it's faster just to memcpy.
     memcpy(buffer(), src.buffer(), src.size_bytes_dense());
   } else {
-    std::vector<int64_t> origin(subshape().dimensions().size(), 0);
-    primitive_util::ArrayTypeSwitch(
+    primitive_util::ByteWidthTypeSwitch(
         [&](auto primitive_type_constant) {
           using NativeT = NativeTypeOf<primitive_type_constant>;
           if (only_dynamic_bound) {
             CopyElementsWithDynamicBound<NativeT>(src);
           } else {
-            CopyElementsBetween<NativeT>(this->data<NativeT>(),
-                                         src.data<NativeT>(), subshape(),
+            CopyElementsBetween<NativeT>(RawData<NativeT>(*this),
+                                         RawData<NativeT>(src), subshape(),
                                          src.subshape());
           }
         },
@@ -875,7 +930,7 @@ absl::Status MutableLiteralBase::CopySliceFrom(
   TF_RET_CHECK(src_literal.shape().dimensions().size() == src_base.size());
   TF_RET_CHECK(shape().dimensions().size() == dest_base.size());
 
-  return primitive_util::ArrayTypeSwitch(
+  return primitive_util::ByteWidthTypeSwitch(
       [&](auto primitive_type_constant) -> absl::Status {
         using NativeT = NativeTypeOf<primitive_type_constant>;
         return CopySliceFromInternal<NativeT>(src_literal, src_base, dest_base,
@@ -894,18 +949,27 @@ void MutableLiteralBase::PopulateR1(const tsl::core::Bitmap& values) {
   }
 }
 
-void MutableLiteralBase::PopulateInplaceInternal(
+absl::Status MutableLiteralBase::PopulateInplaceInternal(
     absl::FunctionRef<void(void*, absl::Span<const int64_t>, int)> populator,
-    bool parallel) {
+    bool parallel, PrimitiveType element_type) {
   const Shape& this_shape = shape();
+  TF_RET_CHECK(this_shape.IsArray())
+      << __func__ << " is only supported for dense arrays: " << this_shape;
+  if (element_type != PRIMITIVE_TYPE_INVALID) {
+    TF_RET_CHECK(this_shape.element_type() == element_type)
+        << "Failing to populate literal with element type "
+        << primitive_util::LowercasePrimitiveTypeName(this_shape.element_type())
+        << " using data of type "
+        << primitive_util::LowercasePrimitiveTypeName(element_type);
+  }
   const int64_t rank = this_shape.dimensions().size();
-  DCHECK(this_shape.IsArray());
   char* const dest_base = static_cast<char*>(untyped_data());
   if (rank > 0) {
     StrideConfig stride_config(this_shape, this_shape, this_shape.dimensions());
     const int64_t primitive_size =
         ShapeUtil::ByteSizeOfPrimitiveType(shape().element_type());
     const int64_t num_elements = ShapeUtil::ElementsIn(shape());
+    parallel = parallel && num_elements > 32;
     // If we are rank-1 and we are `parallel`, it is better to use a smaller
     // `step` than what `StrideConfig` does: stick the entire dimension in the
     // inner-most loop.
@@ -957,17 +1021,30 @@ void MutableLiteralBase::PopulateInplaceInternal(
     // For scalars.
     populator(dest_base, {}, /*thread_id=*/-1);
   }
+  return absl::OkStatus();
 }
 
-void MutableLiteralBase::PopulateLinearInplaceInternal(
-    absl::FunctionRef<void(void*, int64_t, int)> populator, bool parallel) {
+absl::Status MutableLiteralBase::PopulateLinearInplaceInternal(
+    absl::FunctionRef<void(void*, int64_t, int)> populator, bool parallel,
+    PrimitiveType element_type) {
   const Shape& this_shape = shape();
+  TF_RET_CHECK(this_shape.IsArray())
+      << __func__ << " is only supported for dense arrays: " << this_shape;
+  if (element_type != PRIMITIVE_TYPE_INVALID) {
+    TF_RET_CHECK(this_shape.element_type() == element_type)
+        << "Failing to populate literal with element type "
+        << primitive_util::LowercasePrimitiveTypeName(this_shape.element_type())
+        << " using data of type "
+        << primitive_util::LowercasePrimitiveTypeName(element_type);
+  }
   const int64_t rank = this_shape.dimensions().size();
-  DCHECK(this_shape.IsArray());
   char* const dest_base = static_cast<char*>(untyped_data());
 
   const int64_t num_elements = ShapeUtil::ElementsIn(shape());
-  if (num_elements == 0) return;
+  if (num_elements == 0) {
+    return absl::OkStatus();
+  }
+  parallel = parallel && num_elements > 32;
 
   if (rank > 0) {
     // Compute initialization function partitioning.
@@ -1020,6 +1097,7 @@ void MutableLiteralBase::PopulateLinearInplaceInternal(
     // For scalars.
     populator(dest_base, 0, /*thread_id=*/-1);
   }
+  return absl::OkStatus();
 }
 
 Literal LiteralBase::Relayout(const Layout& new_layout,
@@ -1154,6 +1232,13 @@ absl::StatusOr<Literal> BroadcastHelper(const LiteralBase& src,
 
   auto src_minor_to_major = LayoutUtil::MinorToMajor(src_shape);
   auto result_minor_to_major = LayoutUtil::MinorToMajor(result_shape);
+  const int64_t minor_dim =
+      result_minor_to_major.empty() ? 0 : result_minor_to_major[0];
+  const int64_t inner_broadcast_size =
+      result_minor_to_major.empty() ? 1 : broadcast_shape.dimensions(minor_dim);
+  if (!result_minor_to_major.empty()) {
+    broadcast_shape.set_dimensions(minor_dim, 1);
+  }
 
   ShapeUtil::ForEachIndex(src_shape, [&](absl::Span<const int64_t> src_index) {
     // Linear index into the source literal.
@@ -1176,10 +1261,15 @@ absl::StatusOr<Literal> BroadcastHelper(const LiteralBase& src,
           IndexUtil::MultidimensionalIndexToLinearIndex(
               result_shape, result_minor_to_major, broadcast_index_span);
 
-      // Move one element from src_linear_index in source to
-      // result_linear_index in dest
-      memcpy(result_data + PRIMITIVE_SIZE * result_linear_index,
-             source_data + PRIMITIVE_SIZE * src_linear_index, PRIMITIVE_SIZE);
+      char* dst = result_data + PRIMITIVE_SIZE * result_linear_index;
+      const char* src_elem = source_data + PRIMITIVE_SIZE * src_linear_index;
+      if constexpr (PRIMITIVE_SIZE == 1) {
+        memset(dst, *src_elem, inner_broadcast_size);
+      } else if constexpr (PRIMITIVE_SIZE > 1) {
+        for (int64_t k = 0; k < inner_broadcast_size; ++k) {
+          memcpy(dst + k * PRIMITIVE_SIZE, src_elem, PRIMITIVE_SIZE);
+        }
+      }
     } while (IndexUtil::BumpIndices(broadcast_shape, broadcast_index_span));
 
     return true;
@@ -1307,12 +1397,15 @@ void SliceInternal(const LiteralBase& src_literal,
                    Literal& result_literal) {
   const Shape& result_shape = result_literal.shape();
   DimensionVector new_indices(result_shape.dimensions().size());
-  CHECK_OK(
-      result_literal.Populate<NativeT>([&](absl::Span<const int64_t> indices) {
+  absl::Span<const NativeT> src_data = RawData<NativeT>(src_literal);
+  CHECK_OK(result_literal.PopulateInplace(
+      [&](void* dest, absl::Span<const int64_t> indices) {
         for (int64_t i = 0; i < result_shape.dimensions().size(); ++i) {
           new_indices[i] = indices[i] + start_indices[i];
         }
-        return src_literal.Get<NativeT>(new_indices);
+        *static_cast<NativeT*>(dest) =
+            src_data[IndexUtil::MultidimensionalIndexToLinearIndex(
+                src_literal.shape(), new_indices)];
       }));
   for (int64_t dnum = 0; dnum < src_literal.shape().dimensions().size();
        ++dnum) {
@@ -1345,7 +1438,7 @@ Literal LiteralBase::Slice(absl::Span<const int64_t> start_indices,
       LayoutUtil::MinorToMajor(shape()));
   ShapeUtil::CopyDynamicDimensions(&result_shape, shape());
   Literal result_literal(result_shape);
-  primitive_util::ArrayTypeSwitch(
+  primitive_util::ByteWidthTypeSwitch(
       [&](auto primitive_type_constant) -> void {
         using NativeT = NativeTypeOf<primitive_type_constant>;
         return SliceInternal<NativeT>(*this, start_indices, result_literal);
@@ -1751,9 +1844,14 @@ void LiteralBase::EachCellAsString(
 
 namespace {
 
+template <typename NativeSrcT>
+using ConvertSrcStorageType =
+    std::conditional_t<std::is_same_v<NativeSrcT, bool>, uint8_t, NativeSrcT>;
+
 template <typename NativeSrcT, typename NativeDestT>
-void ConvertBetweenNativeTypes(absl::Span<const NativeSrcT> src_data,
-                               void* dst_base) {
+void ConvertBetweenNativeTypes(
+    absl::Span<const ConvertSrcStorageType<NativeSrcT>> src_data,
+    void* dst_base) {
   static_assert(!std::is_same_v<NativeSrcT, NativeDestT>);
   auto converter = [](NativeSrcT src) -> NativeDestT {
     // C++ [conv.bool]p1:
@@ -1804,8 +1902,14 @@ void ConvertBetweenNativeTypes(absl::Span<const NativeSrcT> src_data,
   };
 
   NativeDestT* dest_data = static_cast<NativeDestT*>(dst_base);
-  for (const NativeSrcT& src : src_data) {
-    *(dest_data++) = converter(src);
+  for (const ConvertSrcStorageType<NativeSrcT>& raw_src : src_data) {
+    if constexpr (std::is_same_v<NativeSrcT, bool>) {
+      // Normalize raw PRED bytes (e.g., from bitcast-convert) before converting
+      // so we never load a non-{0, 1} byte as a C++ bool.
+      *(dest_data++) = converter(raw_src != 0);
+    } else {
+      *(dest_data++) = converter(raw_src);
+    }
   }
 }
 
@@ -1815,8 +1919,14 @@ absl::Status ConvertIfDestTypeMatches(const LiteralBase& src_literal,
   DCHECK(dst_literal.shape().IsArray());
   using NativeSrcT = NativeTypeOf<kSrcType>;
   // Pass raw data Span/pointers to called template methods to avoid duplicating
-  // the Literal method calls to many time which hurts code size.
-  auto src_data = src_literal.data<NativeSrcT>();
+  // the Literal method calls too many times, which hurts code size.
+  absl::Span<const ConvertSrcStorageType<NativeSrcT>> src_data = [&]() {
+    if constexpr (kSrcType == PRED) {
+      return RawData<uint8_t>(src_literal);
+    } else {
+      return src_literal.data<NativeSrcT>();
+    }
+  }();
   void* dst_base = dst_literal.untyped_data();
   DCHECK_EQ(src_data.size(), dst_literal.element_count());
   return primitive_util::ArrayTypeSwitch(
@@ -1869,6 +1979,26 @@ absl::StatusOr<Literal> ConvertSwitch(const LiteralBase& literal,
 absl::StatusOr<Literal> LiteralBase::Convert(
     PrimitiveType primitive_dest_type) const {
   return ConvertSwitch(*this, primitive_dest_type);
+}
+
+bool LiteralBase::IsLosslesslyConvertibleTo(
+    PrimitiveType primitive_dest_type) const {
+  if (!shape().IsArray()) {
+    return false;
+  }
+  PrimitiveType orig_type = shape().element_type();
+  if (orig_type == primitive_dest_type) {
+    return true;
+  }
+  absl::StatusOr<Literal> converted = Convert(primitive_dest_type);
+  if (!converted.ok()) {
+    return false;
+  }
+  absl::StatusOr<Literal> roundtripped = converted->Convert(orig_type);
+  if (!roundtripped.ok()) {
+    return false;
+  }
+  return *this == *roundtripped;
 }
 
 absl::StatusOr<Literal> LiteralBase::BitcastConvert(
@@ -1989,8 +2119,17 @@ template <typename NativeT>
 bool LiteralBase::Piece::EqualElementsInternal(
     const LiteralBase::Piece& other, std::vector<int64_t>* multi_index) const {
   if (multi_index->size() == subshape().dimensions().size()) {
-    const NativeT value = Get<NativeT>(*multi_index);
-    const NativeT other_value = other.Get<NativeT>(*multi_index);
+    const NativeT& value =
+        RawData<NativeT>(*this)[IndexUtil::MultidimensionalIndexToLinearIndex(
+            subshape(), *multi_index)];
+    const NativeT& other_value =
+        RawData<NativeT>(other)[IndexUtil::MultidimensionalIndexToLinearIndex(
+            other.subshape(), *multi_index)];
+    if constexpr (sizeof(NativeT) == 1) {
+      if (subshape().element_type() == PRED) {
+        return (value != 0) == (other_value != 0);
+      }
+    }
     // The EqualElements function uses memcmp to compare two literals that have
     // the same shape (including the layout!). This can be seen as a "fast path"
     // comparison. This function on the other hand performs an elementwise
@@ -2078,7 +2217,7 @@ bool LiteralBase::Piece::EqualElements(const LiteralBase::Piece& other) const {
   }
 
   std::vector<int64_t> multi_index;
-  return primitive_util::ArrayTypeSwitch(
+  return primitive_util::ByteWidthTypeSwitch(
       [&](auto primitive_type_constant) -> bool {
         using NativeSrcT = NativeTypeOf<primitive_type_constant>;
         return EqualElementsInternal<NativeSrcT>(other, &multi_index);
@@ -2181,6 +2320,8 @@ inline constexpr bool is_padding_free_v<tsl::float8_e4m3fnuz> = true;
 template <>
 inline constexpr bool is_padding_free_v<tsl::float8_e3m4> = true;
 template <>
+inline constexpr bool is_padding_free_v<tsl::float8_e5m3fnu> = true;
+template <>
 inline constexpr bool is_padding_free_v<tsl::float8_e8m0fnu> = true;
 
 template <>
@@ -2250,11 +2391,11 @@ bool Literal::Piece::IsAll(const Literal& scalar) const {
   CHECK(subshape().IsArray())
       << __func__ << " is only supported for dense arrays: " << subshape();
   CHECK_EQ(subshape().element_type(), scalar.shape().element_type());
-  return primitive_util::ArrayTypeSwitch(
+  return primitive_util::ByteWidthTypeSwitch(
       [&](auto primitive_type_constant) -> bool {
         using NativeT = NativeTypeOf<primitive_type_constant>;
-        return AllElementsEqualValue(this->data<NativeT>(),
-                                     scalar.GetFirstElement<NativeT>());
+        return AllElementsEqualValue(RawData<NativeT>(*this),
+                                     RawData<NativeT>(scalar).at(0));
       },
       subshape().element_type());
 }
@@ -2567,6 +2708,18 @@ void LiteralBase::Piece::WriteToProto(LiteralProto* proto) const {
                           data<tsl::float4_e2m1fn>().data()),
                       size_bytes_dense());
       break;
+    case F6E3M2FN:
+      *proto->mutable_f6e3m2fns() =
+          std::string(tsl::safe_reinterpret_cast<const char*>(
+                          data<tsl::float6_e3m2fn>().data()),
+                      size_bytes_dense());
+      break;
+    case F6E2M3FN:
+      *proto->mutable_f6e2m3fns() =
+          std::string(tsl::safe_reinterpret_cast<const char*>(
+                          data<tsl::float6_e2m3fn>().data()),
+                      size_bytes_dense());
+      break;
     case F8E5M2:
       *proto->mutable_f8e5m2s() =
           std::string(tsl::safe_reinterpret_cast<const char*>(
@@ -2607,6 +2760,12 @@ void LiteralBase::Piece::WriteToProto(LiteralProto* proto) const {
       *proto->mutable_f8e3m4s() =
           std::string(tsl::safe_reinterpret_cast<const char*>(
                           data<tsl::float8_e3m4>().data()),
+                      size_bytes_dense());
+      break;
+    case F8E5M3FNU:
+      *proto->mutable_f8e5m3fnus() =
+          std::string(tsl::safe_reinterpret_cast<const char*>(
+                          data<tsl::float8_e5m3fnu>().data()),
                       size_bytes_dense());
       break;
     case F8E8M0FNU:
@@ -2794,6 +2953,18 @@ absl::Status LiteralBase::Piece::CopyFromProto(const LiteralProto& proto) {
       memcpy(untyped_data(), s.data(), s.size());
       break;
     }
+    case F6E3M2FN: {
+      const std::string& s(proto.f6e3m2fns());
+      TF_RET_CHECK(s.size() == size_bytes_dense());
+      memcpy(untyped_data(), s.data(), s.size());
+      break;
+    }
+    case F6E2M3FN: {
+      const std::string& s(proto.f6e2m3fns());
+      TF_RET_CHECK(s.size() == size_bytes_dense());
+      memcpy(untyped_data(), s.data(), s.size());
+      break;
+    }
     case F8E5M2: {
       const std::string& s(proto.f8e5m2s());
       TF_RET_CHECK(data<tsl::float8_e5m2>().size() * sizeof(tsl::float8_e5m2) ==
@@ -2843,6 +3014,14 @@ absl::Status LiteralBase::Piece::CopyFromProto(const LiteralProto& proto) {
     case F8E3M4: {
       const std::string& s(proto.f8e3m4s());
       TF_RET_CHECK(data<tsl::float8_e3m4>().size() * sizeof(tsl::float8_e3m4) ==
+                   s.size());
+      memcpy(untyped_data(), s.data(), s.size());
+      break;
+    }
+    case F8E5M3FNU: {
+      const std::string& s(proto.f8e5m3fnus());
+      TF_RET_CHECK(data<tsl::float8_e5m3fnu>().size() *
+                       sizeof(tsl::float8_e5m3fnu) ==
                    s.size());
       memcpy(untyped_data(), s.data(), s.size());
       break;

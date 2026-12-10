@@ -42,10 +42,21 @@ namespace {
 
 namespace m = ::xla::match;
 
+using ::testing::AllOf;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 using ::testing::IsEmpty;
+using ::testing::Not;
 
 MATCHER_P(InstructionAdaptorName, name, "") { return arg.name() == name; }
+
+std::vector<HloOpcode> PostOrderOpcodes(const HloFusionAdaptor& fusion) {
+  std::vector<HloOpcode> opcodes;
+  for (const HloInstructionAdaptor& instr : fusion.MakeInstructionPostOrder()) {
+    opcodes.push_back(instr.opcode());
+  }
+  return opcodes;
+}
 
 class HloTraversalTest : public HloHardwareIndependentTestBase {};
 
@@ -570,9 +581,148 @@ TEST_F(HloTraversalTest, MakeInstructionsPostOrder_TwoMultiOutputFusions) {
 
   auto nodes = fusion->MakeInstructionPostOrder();
   EXPECT_THAT(nodes, ElementsAre(InstructionAdaptorName("mul"),
-                                 InstructionAdaptorName("reduce.1"),
                                  InstructionAdaptorName("neg"),
-                                 InstructionAdaptorName("reduce.2")));
+                                 InstructionAdaptorName("reduce.2"),
+                                 InstructionAdaptorName("reduce.1")));
+}
+
+TEST_F(HloTraversalTest, MakeInstructionsPostOrder_MatchesMergedFusion) {
+  // The post order of a producer-consumer adaptor must be the post order of
+  // the merged fusion: the producer's `neg` comes after `exp`, where the
+  // consumer first reads the producer (`p1.2`).
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    computation1 {
+      p0.1 = f32[128] parameter(0)
+      ROOT neg = f32[128] negate(p0.1)
+    }
+
+    computation2 {
+      p0.2 = f32[128] parameter(0)
+      p1.2 = f32[128] parameter(1)
+      exp = f32[128] exponential(p0.2)
+      mul = f32[128] multiply(exp, p1.2)
+      log = f32[128] log(p0.2)
+      ROOT add = f32[128] add(mul, log)
+    }
+
+    ENTRY entry {
+      p0.3 = f32[128] parameter(0)
+      fusion1 = f32[128] fusion(p0.3), kind=kLoop, calls=computation1
+      ROOT fusion2 = f32[128] fusion(p0.3, fusion1), kind=kLoop, calls=computation2
+    })"));
+  HloInstruction* producer =
+      module->entry_computation()->GetInstructionWithName("fusion1");
+  HloInstruction* consumer =
+      module->entry_computation()->GetInstructionWithName("fusion2");
+  std::vector<HloOpcode> producer_consumer_opcodes = PostOrderOpcodes(
+      *HloFusionAdaptor::ForProducerConsumer(producer, consumer));
+  consumer->MergeFusionInstruction(producer);
+
+  EXPECT_EQ(producer_consumer_opcodes,
+            PostOrderOpcodes(*HloFusionAdaptor::ForInstruction(consumer)));
+}
+
+TEST_F(HloTraversalTest,
+       MakeInstructionsPostOrder_MatchesMergedMultiOutputProducer) {
+  // The consumer reads the second output of the producer first, so the merged
+  // fusion has `neg` and its reduce before `mul` and its reduce.
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    accumulate {
+      p0.0 = f32[] parameter(0)
+      p1.0 = f32[] parameter(1)
+      ROOT add = f32[] add(p0.0, p1.0)
+    }
+
+    computation1 {
+      p0.1 = f32[] parameter(0)
+      p1.1 = f32[128] parameter(1)
+      mul = f32[128] multiply(p1.1, p1.1)
+      reduce.1 = f32[] reduce(mul, p0.1), dimensions={0}, to_apply=accumulate
+      neg = f32[128] negate(p1.1)
+      reduce.2 = f32[] reduce(neg, p0.1), dimensions={0}, to_apply=accumulate
+      ROOT tuple.1 = (f32[], f32[]) tuple(reduce.1, reduce.2)
+    }
+
+    computation2 {
+      p0.2 = f32[] parameter(0)
+      p1.2 = f32[] parameter(1)
+      ROOT add = f32[] add(p0.2, p1.2)
+    }
+
+    ENTRY entry {
+      p0.3 = f32[] parameter(0)
+      p1.3 = f32[128] parameter(1)
+      fusion1 = (f32[], f32[]) fusion(p0.3, p1.3), kind=kLoop, calls=computation1
+      gte0 = f32[] get-tuple-element(fusion1), index=0
+      gte1 = f32[] get-tuple-element(fusion1), index=1
+      ROOT fusion2 = f32[] fusion(gte1, gte0), kind=kLoop, calls=computation2
+    })"));
+  HloInstruction* producer =
+      module->entry_computation()->GetInstructionWithName("fusion1");
+  HloInstruction* consumer =
+      module->entry_computation()->GetInstructionWithName("fusion2");
+  std::vector<HloOpcode> producer_consumer_opcodes = PostOrderOpcodes(
+      *HloFusionAdaptor::ForProducerConsumer(producer, consumer));
+  consumer->MergeFusionInstructionIntoMultiOutput(producer);
+
+  EXPECT_EQ(producer_consumer_opcodes,
+            PostOrderOpcodes(*HloFusionAdaptor::ForInstruction(consumer)));
+}
+
+TEST_F(HloTraversalTest,
+       MakeInstructionsPostOrder_ExtraProducerOutputsDifferFromMergedFusion) {
+  // Known limit: `reduce.1` and `reduce.2` are kept only for users outside
+  // the consumer. The adaptor lists them by output index, but the merged
+  // fusion appends them in reverse order.
+  // TODO(b/502910372): Make the orders match before tiling such fusions.
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    accumulate {
+      p0.0 = f32[] parameter(0)
+      p1.0 = f32[] parameter(1)
+      ROOT add = f32[] add(p0.0, p1.0)
+    }
+
+    computation1 {
+      p0.1 = f32[] parameter(0)
+      p1.1 = f32[128] parameter(1)
+      mul = f32[128] multiply(p1.1, p1.1)
+      reduce.1 = f32[] reduce(mul, p0.1), dimensions={0}, to_apply=accumulate
+      neg = f32[128] negate(p1.1)
+      reduce.2 = f32[] reduce(neg, p0.1), dimensions={0}, to_apply=accumulate
+      abs = f32[128] abs(p1.1)
+      ROOT tuple.1 = (f32[128], f32[], f32[]) tuple(abs, reduce.1, reduce.2)
+    }
+
+    computation2 {
+      p0.2 = f32[128] parameter(0)
+      ROOT exp = f32[128] exponential(p0.2)
+    }
+
+    ENTRY entry {
+      p0.3 = f32[] parameter(0)
+      p1.3 = f32[128] parameter(1)
+      fusion1 = (f32[128], f32[], f32[]) fusion(p0.3, p1.3), kind=kLoop, calls=computation1
+      gte0 = f32[128] get-tuple-element(fusion1), index=0
+      gte1 = f32[] get-tuple-element(fusion1), index=1
+      gte2 = f32[] get-tuple-element(fusion1), index=2
+      fusion2 = f32[128] fusion(gte0), kind=kLoop, calls=computation2
+      ROOT t = (f32[128], f32[], f32[]) tuple(fusion2, gte1, gte2)
+    })"));
+  HloInstruction* producer =
+      module->entry_computation()->GetInstructionWithName("fusion1");
+  HloInstruction* consumer =
+      module->entry_computation()->GetInstructionWithName("fusion2");
+
+  EXPECT_THAT(
+      PostOrderOpcodes(*HloFusionAdaptor::ForProducerConsumer(
+          producer, consumer, /*with_extra_outputs=*/true)),
+      ElementsAre(HloOpcode::kAbs, HloOpcode::kExp, HloOpcode::kMultiply,
+                  HloOpcode::kReduce, HloOpcode::kNegate, HloOpcode::kReduce));
+  consumer->MergeFusionInstructionIntoMultiOutput(producer);
+  EXPECT_THAT(PostOrderOpcodes(*HloFusionAdaptor::ForInstruction(consumer)),
+              ElementsAre(HloOpcode::kAbs, HloOpcode::kExp, HloOpcode::kNegate,
+                          HloOpcode::kReduce, HloOpcode::kMultiply,
+                          HloOpcode::kReduce));
 }
 
 TEST_F(HloTraversalTest, GetRootsForProducerConsumerFusion) {
@@ -788,6 +938,94 @@ TEST_F(HloTraversalTest, DoNotResolveIntoNestedFusions) {
                                fusion_adaptor.get());
   EXPECT_THAT(negate.GetOperands(),
               ElementsAre(InstructionAdaptorName("fusion.2")));
+}
+
+TEST_F(HloTraversalTest, ForSubgraph) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    computation {
+      p0 = f32[8] parameter(0)
+      p1 = f32[8] parameter(1)
+      neg = f32[8] negate(p0)
+      p0_p1 = f32[8] add(p0, p1)
+      add = f32[8] add(neg, p0_p1)
+      exp = f32[8] exponential(add)
+      ROOT mul = f32[8] multiply(exp, neg)
+    }
+    ENTRY entry {
+      a = f32[8] parameter(0)
+      b = f32[8] parameter(1)
+      ROOT fusion = f32[8] fusion(a, b), kind=kLoop, calls=computation
+    })"));
+  auto* comp = module->GetComputationWithName("computation");
+  auto get = [&](absl::string_view n) {
+    return comp->GetInstructionWithName(n);
+  };
+  const HloInstruction* a = comp->FusionInstruction()->operand(0);
+  const HloInstruction* b = comp->FusionInstruction()->operand(1);
+  auto by_name = [](absl::string_view n) { return InstructionAdaptorName(n); };
+
+  // Stop at boundary `add`; excluded users must not leak into `neg` or `p0`.
+  auto sub = HloFusionAdaptor::ForSubgraph({get("mul")}, {get("add")});
+  auto op = [&](absl::string_view n) { return sub->GetInstruction(get(n)); };
+  EXPECT_FALSE(sub->ContainsInstruction(get("add")));
+  EXPECT_FALSE(sub->ContainsInstruction(get("p1")));
+  EXPECT_THAT(sub->GetRoots(), ElementsAre(by_name("mul")));
+  EXPECT_THAT(
+      PostOrderOpcodes(*sub),
+      ElementsAre(HloOpcode::kNegate, HloOpcode::kExp, HloOpcode::kMultiply));
+  EXPECT_THAT(sub->GetParameters(), ElementsAre(a, get("add")));
+  EXPECT_THAT(op("neg").GetUsers(), ElementsAre(by_name("mul")));
+  EXPECT_THAT(op("p0").GetUsers(), ElementsAre(by_name("neg")));
+  EXPECT_THAT(op("exp").GetOperands(), ElementsAre(by_name("add")));
+  std::vector<absl::string_view> visited;
+  HloBfsConsumersFirstTraversal(sub->GetRoots(), *sub, [&](auto node) {
+    visited.push_back(node.name());
+    return TraversalResult::kAdvance;
+  });
+  EXPECT_THAT(visited, ElementsAre("mul", "exp", "neg"));
+  visited.clear();
+  sub->ForEach([&](HloInstructionAdaptor n) { visited.push_back(n.name()); });
+  EXPECT_THAT(visited, ElementsAre("neg", "exp", "mul"));
+
+  auto leaf = HloFusionAdaptor::ForSubgraph({get("add")}, {get("add")});
+  EXPECT_THAT(leaf->GetRoots(), ElementsAre(by_name("add")));
+  EXPECT_THAT(leaf->MakeInstructionPostOrder(), IsEmpty());
+  EXPECT_THAT(leaf->GetParameters(), ElementsAre(get("add")));
+  auto param_root = HloFusionAdaptor::ForSubgraph({get("p0")}, {});
+  EXPECT_THAT(param_root->MakeInstructionPostOrder(), IsEmpty());
+  EXPECT_THAT(param_root->GetParameters(), ElementsAre(a));
+  auto multi =
+      HloFusionAdaptor::ForSubgraph({get("neg"), get("add")}, {get("p0")});
+  EXPECT_THAT(multi->GetParameters(), ElementsAre(a, b));
+  EXPECT_THAT(multi->GetInstruction(get("p0")).GetUsers(),
+              ElementsAre(by_name("neg"), by_name("p0_p1")));
+  EXPECT_THAT(multi->ToString(), AllOf(HasSubstr("neg ="), HasSubstr("add ="),
+                                       Not(HasSubstr("exp ="))));
+}
+
+TEST_F(HloTraversalTest, ForSubgraphForEachSkipsTuples) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    computation {
+      p0 = f32[8] parameter(0)
+      p1 = f32[8] parameter(1)
+      tuple = (f32[8], f32[8]) tuple(p0, p1)
+      gte = f32[8] get-tuple-element(tuple), index=0
+      ROOT neg = f32[8] negate(gte)
+    }
+    ENTRY entry {
+      a = f32[8] parameter(0)
+      b = f32[8] parameter(1)
+      ROOT fusion = f32[8] fusion(a, b), kind=kLoop, calls=computation
+    })"));
+  const HloInstruction* neg =
+      module->GetComputationWithName("computation")->root_instruction();
+  auto sub = HloFusionAdaptor::ForSubgraph({neg}, {});
+  EXPECT_THAT(PostOrderOpcodes(*sub),
+              ElementsAre(HloOpcode::kTuple, HloOpcode::kGetTupleElement,
+                          HloOpcode::kNegate));
+  std::vector<absl::string_view> visited;
+  sub->ForEach([&](HloInstructionAdaptor n) { visited.push_back(n.name()); });
+  EXPECT_THAT(visited, ElementsAre("neg"));
 }
 
 }  // namespace

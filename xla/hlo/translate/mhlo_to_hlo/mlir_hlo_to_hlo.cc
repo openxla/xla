@@ -63,6 +63,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/Operation.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/UseDefLists.h"
 #include "mlir/IR/Value.h"
@@ -113,6 +114,7 @@ limitations under the License.
 #include "xla/service/spmd/shardy/utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/side_effect_util.h"
 #include "xla/status_macros.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
@@ -128,6 +130,10 @@ using ::int64_t;
 constexpr char kAggregateToTopk[] = "aggregate_to_topk";
 constexpr char kApiVersion[] = "api_version";
 constexpr char kApproxTopK[] = "ApproxTopK";
+constexpr char kAsyncDynamicUpdateSliceDone[] =
+    "xla.async_dynamic_update_slice_done";
+constexpr char kAsyncDynamicUpdateSliceStart[] =
+    "xla.async_dynamic_update_slice_start";
 constexpr char kSparseActivationsUnstack[] = "SparseActivationsUnstack";
 constexpr char kSparseActivationsUnstackInterleaved[] =
     "SparseActivationsUnstackInterleaved";
@@ -953,18 +959,6 @@ static xla::ResultAccuracy Convert_result_accuracy(
   return result_accuracy;
 }
 
-// Returns an OpSharding proto from the "sharding" attribute of the op. If the
-// op doesn't have a sharding attribute or the sharding attribute is invalid,
-// returns std::nullopt.
-static std::optional<xla::OpSharding> CreateOpShardingFromAttribute(
-    mlir::Operation* op) {
-  auto shardingAttr = op->getAttrOfType<mlir::StringAttr>(xla::kMhloSharding);
-  if (!shardingAttr) {
-    return std::nullopt;
-  }
-  return xla::ConvertSharding(shardingAttr.getValue());
-}
-
 // Returns a FrontendAttributes proto from the "frontend_attributes" attribute
 // of the op. An empty FrontendAttributes proto is returned if an op does not
 // have frontend attributes.
@@ -1047,52 +1041,6 @@ static bool SomeOptionalShardingsAreSet(
                       });
 }
 
-// Extracts argument and result shardings from function.
-static void ExtractShardingsFromFunction(
-    mlir::func::FuncOp function,
-    llvm::SmallVectorImpl<std::optional<xla::OpSharding>>* arg_shardings,
-    llvm::SmallVectorImpl<std::optional<xla::OpSharding>>* ret_shardings,
-    bool is_entry_function) {
-  arg_shardings->resize(function.getNumArguments(),
-                        std::optional<xla::OpSharding>());
-  auto module = function->getParentOfType<mlir::ModuleOp>();
-  std::optional<mlir::DictionaryAttr> sdy_meshes =
-      xla::sdy::tryGetFrontendAttr<mlir::DictionaryAttr>(
-          module, xla::sdy::kMeshesRoundTripAttr);
-
-  for (int i = 0, end = function.getNumArguments(); i < end; ++i) {
-    if (auto sharding = function.getArgAttrOfType<mlir::StringAttr>(
-            i, xla::kMhloSharding)) {
-      (*arg_shardings)[i] = xla::ConvertSharding(sharding.getValue());
-      // Due to limitations with accurately getting OpShardings from manual
-      // computation bodies with Shardy shardings, only extract OpShardings from
-      // the entry function for now. This is ok since only the entry function
-      // uses the extracted OpShardings to modify layouts/create reshapes, other
-      // functions just use the OpShardings to populate the HloInstructionProto
-      // sharding field.
-    } else if (is_entry_function) {
-      if (auto sharding = xla::ExtractShardyArgShardingFromFrontendAttrs(
-              function, i, sdy_meshes)) {
-        (*arg_shardings)[i] = sharding;
-      }
-    }
-  }
-
-  ret_shardings->resize(function.getNumResults(),
-                        std::optional<xla::OpSharding>());
-  for (int i = 0, end = function.getNumResults(); i < end; ++i) {
-    if (auto sharding = function.getResultAttrOfType<mlir::StringAttr>(
-            i, xla::kMhloSharding)) {
-      (*ret_shardings)[i] = xla::ConvertSharding(sharding.getValue());
-    } else if (is_entry_function) {
-      if (auto sharding = xla::ExtractShardyResultShardingFromFrontendAttrs(
-              function, i, sdy_meshes)) {
-        (*ret_shardings)[i] = sharding;
-      }
-    }
-  }
-}
-
 // Creates a tuple sharding with the given shardings if at least one is present.
 //
 // Adds replicated shardings for any missing tuple shardings.
@@ -1133,6 +1081,9 @@ xla::XlaOp CreateTupleIfMultipleOps(
   }
   xla::XlaScopedShardingAssignment scoped_sharding(
       builder, CreateTupleSharding(shardings));
+  // Operand-packing tuple must not inherit the op's frontend attributes.
+  xla::XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
+      builder, xla::FrontendAttributes());
   return Tuple(builder, ops);
 }
 
@@ -1190,14 +1141,17 @@ class ConvertToHloModule {
   explicit ConvertToHloModule(mlir::ModuleOp module,
                               xla::XlaBuilder& module_builder,
                               MlirToHloConversionOptions options)
-      : module_(module), module_builder_(module_builder), options_(options) {}
+      : module_(module),
+        symbol_table_(module),
+        module_builder_(module_builder),
+        options_(options) {}
 
   // Perform the lowering to XLA. This function returns failure if an error was
   // encountered.
   //
   // TODO(hinsu): Check for dynamic shapes and exit instead of crashing.
   LogicalResult Run() {
-    auto main = module_.lookupSymbol<mlir::func::FuncOp>(kMain);
+    mlir::func::FuncOp main = LookUpSymbol(kMain);
     if (!main) {
       return module_.emitError(
           "conversion requires module with `main` function");
@@ -1218,13 +1172,29 @@ class ConvertToHloModule {
   LogicalResult RunOnFunction(mlir::func::FuncOp f);
 
   absl::StatusOr<::xla::HloModuleProto> ConsumeMainProto() {
-    auto main = module_.lookupSymbol<mlir::func::FuncOp>(kMain);
+    mlir::func::FuncOp main = LookUpSymbol(kMain);
     // This is an invariant check as Run returns failure if there is no main
     // function and so the main proto shouldn't be consumed in that case.
     TF_RET_CHECK(main) << "requires module to have main function";
     ABSL_ASSIGN_OR_RETURN(xla::XlaComputation computation,
                           module_builder_.Build(lowered_computation_[main]));
     return std::move(*computation.mutable_proto());
+  }
+
+  // Returns or creates a cached OpSharding from a StringAttr.
+  std::optional<xla::OpSharding> GetOrCreateOpSharding(
+      mlir::StringAttr sharding_attr) {
+    if (!sharding_attr) {
+      return std::nullopt;
+    }
+    auto it = sharding_cache_.find(sharding_attr);
+    if (it != sharding_cache_.end()) {
+      return it->second;
+    }
+    std::optional<xla::OpSharding> sharding =
+        xla::ConvertSharding(sharding_attr.getValue());
+    sharding_cache_.try_emplace(sharding_attr, sharding);
+    return sharding;
   }
 
   // Lower a `mlir::Region` to a `XlaComputation`
@@ -1237,6 +1207,19 @@ class ConvertToHloModule {
       llvm::ArrayRef<std::optional<xla::OpSharding>> ret_shardings = {},
       llvm::ArrayRef<std::optional<xla::OriginalValueProto>>
           arg_original_value_protos = {});
+
+  // Sets the execution thread of `computation` to that of `func`.
+  LogicalResult SetExecutionThreadFromFunction(
+      mlir::func::FuncOp func, xla::XlaComputationId computation) {
+    auto thread = func->getAttrOfType<mlir::StringAttr>(xla::kExecutionThread);
+    // An empty execution thread is the main thread.
+    absl::Status status = xla::internal::XlaBuilderFriend::SetExecutionThread(
+        &module_builder_, computation, thread ? thread.str() : "");
+    if (!status.ok()) {
+      return func.emitError(xla::ToStringRef(status.message()));
+    }
+    return success();
+  }
 
   std::optional<xla::OriginalValueProto> GetOriginalValue(mlir::Value value);
 
@@ -1303,8 +1286,11 @@ class ConvertToHloModule {
 
   // Look up a symbol with the specified name, returning null if no such name
   // exists.
+  func::FuncOp LookUpSymbol(llvm::StringRef name) {
+    return symbol_table_.lookup<mlir::func::FuncOp>(name);
+  }
   func::FuncOp LookUpSymbol(FlatSymbolRefAttr symbol) {
-    return module_.lookupSymbol<mlir::func::FuncOp>(symbol);
+    return LookUpSymbol(symbol.getValue());
   }
 
   // Get Reference to lowered XLA computation for a function.
@@ -1338,8 +1324,9 @@ class ConvertToHloModule {
       llvm::ArrayRef<std::optional<xla::OpSharding>> arg_shardings,
       llvm::SmallVectorImpl<xla::Shape>* arg_shapes);
 
-  // The module being lowered.
+  // The module being lowered and its cached symbol table.
   mlir::ModuleOp module_;
+  mlir::SymbolTable symbol_table_;
 
   // The top-level XlaBuilder.
   xla::XlaBuilder& module_builder_;
@@ -1358,12 +1345,85 @@ class ConvertToHloModule {
 
   // Conversion options
   MlirToHloConversionOptions options_;
+
+  // Cache of parsed OpSharding protos keyed by interned StringAttr pointer.
+  llvm::DenseMap<mlir::StringAttr, std::optional<xla::OpSharding>>
+      sharding_cache_;
 };
 
 }  // namespace
 }  // namespace mlir
 
 namespace {
+
+// Returns an OpSharding proto from the "sharding" attribute of the op. If the
+// op doesn't have a sharding attribute or the sharding attribute is invalid,
+// returns std::nullopt.
+std::optional<xla::OpSharding> CreateOpShardingFromAttribute(
+    mlir::Operation* op, mlir::ConvertToHloModule* converter = nullptr) {
+  auto shardingAttr = op->getAttrOfType<mlir::StringAttr>(xla::kMhloSharding);
+  if (!shardingAttr) {
+    return std::nullopt;
+  }
+  if (converter != nullptr) {
+    return converter->GetOrCreateOpSharding(shardingAttr);
+  }
+  return xla::ConvertSharding(shardingAttr.getValue());
+}
+
+// Extracts argument and result shardings from function.
+void ExtractShardingsFromFunction(
+    mlir::func::FuncOp function,
+    llvm::SmallVectorImpl<std::optional<xla::OpSharding>>* arg_shardings,
+    llvm::SmallVectorImpl<std::optional<xla::OpSharding>>* ret_shardings,
+    bool is_entry_function, mlir::ConvertToHloModule* converter = nullptr) {
+  arg_shardings->resize(function.getNumArguments(),
+                        std::optional<xla::OpSharding>());
+  auto module = function->getParentOfType<mlir::ModuleOp>();
+  std::optional<mlir::DictionaryAttr> sdy_meshes =
+      xla::sdy::tryGetFrontendAttr<mlir::DictionaryAttr>(
+          module, xla::sdy::kMeshesRoundTripAttr);
+
+  for (int i = 0, end = function.getNumArguments(); i < end; ++i) {
+    if (auto sharding = function.getArgAttrOfType<mlir::StringAttr>(
+            i, xla::kMhloSharding)) {
+      if (converter != nullptr) {
+        (*arg_shardings)[i] = converter->GetOrCreateOpSharding(sharding);
+      } else {
+        (*arg_shardings)[i] = xla::ConvertSharding(sharding.getValue());
+      }
+      // Due to limitations with accurately getting OpShardings from manual
+      // computation bodies with Shardy shardings, only extract OpShardings from
+      // the entry function for now. This is ok since only the entry function
+      // uses the extracted OpShardings to modify layouts/create reshapes, other
+      // functions just use the OpShardings to populate the HloInstructionProto
+      // sharding field.
+    } else if (is_entry_function) {
+      if (auto sharding = xla::ExtractShardyArgShardingFromFrontendAttrs(
+              function, i, sdy_meshes)) {
+        (*arg_shardings)[i] = sharding;
+      }
+    }
+  }
+
+  ret_shardings->resize(function.getNumResults(),
+                        std::optional<xla::OpSharding>());
+  for (int i = 0, end = function.getNumResults(); i < end; ++i) {
+    if (auto sharding = function.getResultAttrOfType<mlir::StringAttr>(
+            i, xla::kMhloSharding)) {
+      if (converter != nullptr) {
+        (*ret_shardings)[i] = converter->GetOrCreateOpSharding(sharding);
+      } else {
+        (*ret_shardings)[i] = xla::ConvertSharding(sharding.getValue());
+      }
+    } else if (is_entry_function) {
+      if (auto sharding = xla::ExtractShardyResultShardingFromFrontendAttrs(
+              function, i, sdy_meshes)) {
+        (*ret_shardings)[i] = sharding;
+      }
+    }
+  }
+}
 
 struct OpLoweringContext {
   llvm::DenseMap<mlir::Value, xla::XlaOp>* values;
@@ -1445,7 +1505,12 @@ bool SimplyReturnedOp(mlir::Operation* op) {
 void BuildGetTupleElementsForTupleResults(
     mlir::Operation* op, xla::XlaOp tuple, xla::XlaBuilder* builder,
     llvm::DenseMap<mlir::Value, xla::XlaOp>& values,
-    unsigned num_implicit_results = 0) {
+    unsigned num_implicit_results = 0,
+    const xla::FrontendAttributes& frontend_attributes = {}) {
+  // Result GTEs must not inherit the op's frontend attributes unless explicitly
+  // specified.
+  xla::XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
+      builder, frontend_attributes);
   const std::optional<xla::OpSharding>& sharding = builder->sharding();
   if (sharding.has_value()) {
     bool is_tuple_sharding = sharding->type() == xla::OpSharding::TUPLE;
@@ -1685,6 +1750,9 @@ LogicalResult ExportXlaOp(SendOp op, OpLoweringContext ctx) {
   if (operands.size() == 1) {
     operand = operands[0];
   } else {
+    // Operand-packing tuple must not inherit the op's frontend attributes.
+    xla::XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
+        ctx.builder, xla::FrontendAttributes());
     operand = Tuple(ctx.builder, operands);
   }
 
@@ -1807,6 +1875,10 @@ LogicalResult ExportXlaOp(RecvOp op, OpLoweringContext ctx) {
         Convert_channel_handle(op.getChannelHandle()), op.getIsHostTransfer());
   }
 
+  // Result GTEs must not inherit the op's frontend attributes.
+  xla::XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
+      ctx.builder, xla::FrontendAttributes());
+
   xla::XlaOp data_tuple_element;
   {
     xla::XlaScopedShardingAssignment sharding_scope(ctx.builder, data_sharding);
@@ -1858,6 +1930,10 @@ LogicalResult ExportXlaOp(InfeedOp op, OpLoweringContext ctx) {
   xla::Shape data_shape = xla::ShapeUtil::MakeTupleShape(subshapes);
   auto xla_result = xla::InfeedWithToken(token, data_shape,
                                          std::string(op.getInfeedConfig()));
+  // Result GTEs must not inherit the op's frontend attributes.
+  xla::XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
+      ctx.builder, xla::FrontendAttributes());
+
   std::optional<xla::OpSharding> data_sharding = ctx.builder->sharding();
   ctx.builder->ClearSharding();
   std::optional<xla::OpSharding> last_sharding;
@@ -1908,6 +1984,9 @@ LogicalResult ExportXlaOp(OutfeedOp op, OpLoweringContext ctx) {
   {
     xla::XlaScopedShardingAssignment scoped_sharding(
         ctx.builder, CreateTupleSharding(GetXlaOpShardings(operands)));
+    // Operand-packing tuple must not inherit the op's frontend attributes.
+    xla::XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
+        ctx.builder, xla::FrontendAttributes());
     operand = Tuple(ctx.builder, operands);
   }
 
@@ -1945,7 +2024,14 @@ LogicalResult ExportXlaOp(OptimizationBarrierOp op, OpLoweringContext ctx) {
     value_map[op.getOperation()->getResult(0)] =
         xla::OptimizationBarrier(operands[0]);
   } else {
-    auto result = xla::OptimizationBarrier(Tuple(ctx.builder, operands));
+    xla::XlaOp tuple;
+    {
+      // Operand-packing tuple must not inherit the op's frontend attributes.
+      xla::XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
+          ctx.builder, xla::FrontendAttributes());
+      tuple = Tuple(ctx.builder, operands);
+    }
+    auto result = xla::OptimizationBarrier(tuple);
     BuildGetTupleElementsForTupleResults(op, result, ctx);
   }
 
@@ -2242,6 +2328,9 @@ LogicalResult ExportXlaOp(WhileOp op, OpLoweringContext ctx) {
 
   xla::XlaOp operand = operands[0];
   if (operands.size() > 1) {
+    // Operand-packing tuple must not inherit the op's frontend attributes.
+    xla::XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
+        ctx.builder, xla::FrontendAttributes());
     operand = Tuple(ctx.builder, operands);
   }
 
@@ -2577,6 +2666,9 @@ mlir::LogicalResult ExportXlaOp(mlir::stablehlo::CompareOp op,
       case mlir::stablehlo::ComparisonType::UNSIGNED:
         order = xla::ComparisonOrder::kTotal;
         break;
+      case mlir::stablehlo::ComparisonType::WEAKORDER:
+        order = xla::ComparisonOrder::kWeak;
+        break;
       case mlir::stablehlo::ComparisonType::NOTYPE:
         LOG(FATAL) << "Unreachable";
     }
@@ -2626,11 +2718,126 @@ LogicalResult ExportXlaOp(CompositeOp, OpLoweringContext) {
   return failure();
 }
 
+// Converts the `xla.async_dynamic_update_slice_start` and
+// `xla.async_dynamic_update_slice_done` custom calls into an HLO `kAsyncStart`
+// / `kAsyncDone` pair wrapping a `dynamic-update-slice` computation.
+//
+// Why custom calls: `stablehlo.async_start` accepts a `dynamic_update_slice`
+// body, but `ExportXlaOp(AsyncStartOp)` below only exports collective bodies,
+// and frontends such as JAX emit their async collectives through paired custom
+// calls rather than `stablehlo.async_start`. These custom calls follow that
+// convention.
+//
+// Lowering:
+// - `xla.async_dynamic_update_slice_start(operand, update, idx_0, ...)` becomes
+//   a `kAsyncStart` whose result is the bundle
+//   `((operand, update, idx_0, ...), output, s32[])`. Element `{1}` (the
+//   updated array) is aliased to operand 0 via
+//   `output_to_operand_aliasing={{1}: (0, {})}` so the update happens in place.
+// - `xla.async_dynamic_update_slice_done(bundle)` becomes the matching
+//   `kAsyncDone`, which returns the updated array.
+
+// Builds the `DynamicUpdateSlice` computation wrapped by the `kAsyncStart`.
+// Parameter 0 is the array being updated, parameter 1 is the update slice, and
+// parameters 2..N-1 are the scalar start indices, one per dimension.
+absl::StatusOr<xla::XlaComputationId>
+BuildAsyncDynamicUpdateSliceSubComputation(
+    xla::XlaBuilder* builder, absl::Span<const xla::Shape> operand_shapes) {
+  std::unique_ptr<xla::XlaBuilder> sub_builder =
+      builder->CreateSubBuilder("async_dynamic_update_slice");
+  xla::XlaOp p0 = xla::Parameter(sub_builder.get(), 0, operand_shapes[0], "p0");
+  xla::XlaOp p1 = xla::Parameter(sub_builder.get(), 1, operand_shapes[1], "p1");
+  std::vector<xla::XlaOp> p_indices;
+  p_indices.reserve(operand_shapes.size() - 2);
+  for (size_t i = 2; i < operand_shapes.size(); ++i) {
+    p_indices.push_back(
+        xla::Parameter(sub_builder.get(), static_cast<int64_t>(i),
+                       operand_shapes[i], absl::StrCat("idx_", i - 2)));
+  }
+  xla::XlaOp dus_root = xla::DynamicUpdateSlice(p0, p1, p_indices);
+  return sub_builder->BuildSubComputation(dus_root);
+}
+
+template <typename CustomCallOpTy>
+LogicalResult ExportAsyncDynamicUpdateSliceStart(
+    CustomCallOpTy op, OpLoweringContext ctx, llvm::ArrayRef<xla::XlaOp> args) {
+  if (args.size() < 3 || op.getInputs().size() < 3 || op.getNumResults() != 1) {
+    return op.emitOpError() << kAsyncDynamicUpdateSliceStart
+                            << " requires at least 3 operands "
+                               "(operand, update, and start_indices); got "
+                            << args.size();
+  }
+
+  std::vector<xla::Shape> operand_shapes;
+  operand_shapes.reserve(op.getInputs().size());
+  for (auto operand_val : op.getInputs()) {
+    operand_shapes.push_back(xla::TypeToShape(operand_val.getType()));
+  }
+
+  auto computation_id_or =
+      BuildAsyncDynamicUpdateSliceSubComputation(ctx.builder, operand_shapes);
+  if (!computation_id_or.ok()) {
+    return op.emitOpError() << "failed to build async DUS subcomputation: "
+                            << computation_id_or.status().message();
+  }
+  xla::XlaComputationId computation = *computation_id_or;
+
+  // Async bundle: ((operand, update, idx_0, ...), output, s32[] context).
+  xla::Shape input_shape = xla::ShapeUtil::MakeTupleShape(operand_shapes);
+  xla::Shape output_shape = operand_shapes[0];
+  xla::Shape start_shape = xla::ShapeUtil::MakeTupleShape(
+      {input_shape, output_shape, xla::ShapeUtil::MakeShape(xla::S32, {})});
+
+  // Alias the output (bundle element {1}) to operand 0 so the update is done
+  // in place.
+  std::vector<std::pair<xla::ShapeIndex, std::pair<int64_t, xla::ShapeIndex>>>
+      aliasing = {{{1}, {0, {}}}};
+
+  auto& value_map = *ctx.values;
+  value_map[op.getResult(0)] = xla::internal::XlaBuilderFriend::BuildAsyncStart(
+      ctx.builder, absl::Span<const xla::XlaOp>(args.data(), args.size()),
+      xla::HloInstruction::kMainExecutionThread, computation, start_shape,
+      aliasing);
+  return success();
+}
+
+template <typename CustomCallOpTy>
+LogicalResult ExportAsyncDynamicUpdateSliceDone(
+    CustomCallOpTy op, OpLoweringContext ctx, llvm::ArrayRef<xla::XlaOp> args) {
+  if (args.empty() || op.getNumResults() != 1) {
+    return op.emitOpError()
+           << kAsyncDynamicUpdateSliceDone << " requires at least 1 operand";
+  }
+  auto& value_map = *ctx.values;
+  xla::Shape out_shape = xla::TypeToShape(op.getResult(0).getType());
+  value_map[op.getResult(0)] = xla::internal::XlaBuilderFriend::BuildAsyncDone(
+      ctx.builder, args[0], out_shape);
+  return success();
+}
+
+template <typename CustomCallOpTy>
+LogicalResult ExportAsyncDynamicUpdateSlice(CustomCallOpTy op,
+                                            OpLoweringContext ctx,
+                                            llvm::ArrayRef<xla::XlaOp> args) {
+  if (op.getCallTargetName() == kAsyncDynamicUpdateSliceStart) {
+    return ExportAsyncDynamicUpdateSliceStart(op, ctx, args);
+  }
+  if (op.getCallTargetName() == kAsyncDynamicUpdateSliceDone) {
+    return ExportAsyncDynamicUpdateSliceDone(op, ctx, args);
+  }
+  return failure();
+}
+
 LogicalResult ExportXlaOp(CustomCallOp op, OpLoweringContext ctx) {
   auto& value_map = *ctx.values;
   llvm::SmallVector<xla::XlaOp> args;
   if (failed(GetTuple(op, op.getInputs(), ctx, args))) {
     return failure();
+  }
+
+  if (op.getCallTargetName() == kAsyncDynamicUpdateSliceStart ||
+      op.getCallTargetName() == kAsyncDynamicUpdateSliceDone) {
+    return ExportAsyncDynamicUpdateSlice(op, ctx, args);
   }
 
   // Specially handle custom_calls from StableHLO that need stability guarantees
@@ -3024,26 +3231,31 @@ LogicalResult ExportXlaOp(CustomCallOp op, OpLoweringContext ctx) {
     literal_ptr = &*literal;
   }
 
+  std::string call_target_name(op.getCallTargetName());
   auto aliasInfo = xla::ConvertOutputOperandAliasing<
       mlir::stablehlo::OutputOperandAliasAttr>(op.getOutputOperandAliases());
-  // Pin and Unpin are the boundary to transition into or out of a buffer
-  // chain and their operands and results are not different types. XLA/HLO
-  // requires alias info for Pin and Unpin custom calls, such as to support
-  // copy insertion to add the needed copies of the Pin operand and the Unpin
-  // result. We keep this detail within XLA/HLO and do not require StableHLO
-  // users to add alias of different types to theses custom calls.
-  if (absl::string_view(op.getCallTargetName()) ==
-          xla::kUnpinCustomCallTarget ||
-      absl::string_view(op.getCallTargetName()) == xla::kPinCustomCallTarget) {
+  if (!aliasInfo.ok()) {
+    return failure();
+  }
+  // Pin, Unpin, FanIn, and FanOut transition into, out of, or across buffer
+  // chains. FanIn aliases its single result to operand 0 ({{}: (0, {})}).
+  // FanOut aliases output 0 (anchor buffer) to operand 0 ({{0}: (0, {})}),
+  // leaving outputs 1..N unaliased so they can be precolored to kView.
+  if (call_target_name == xla::kUnpinCustomCallTarget ||
+      call_target_name == xla::kPinCustomCallTarget ||
+      call_target_name == xla::kFanInCustomCallTarget) {
     aliasInfo = {std::make_pair(
         xla::ShapeIndex(),
+        std::make_pair(static_cast<int64_t>(0), xla::ShapeIndex()))};
+  } else if (call_target_name == xla::kFanOutCustomCallTarget) {
+    aliasInfo = {std::make_pair(
+        xla::ShapeIndex({0}),
         std::make_pair(static_cast<int64_t>(0), xla::ShapeIndex()))};
   }
   auto output_operand_aliasing = absl::MakeSpan(*aliasInfo);
 
   auto custom_call_schedule = xla::SCHEDULE_NONE;
 
-  std::string call_target_name(op.getCallTargetName());
   xla::Shape result_shape;
   if (op->getNumResults() == 1) {
     result_shape = xla::TypeToShape(op.getResult(0).getType());
@@ -3130,20 +3342,63 @@ LogicalResult ExportXlaOp(CustomCallOp op, OpLoweringContext ctx) {
 
   if (op->getNumResults() == 1 && !return_tuple) {
     value_map[op.getResult(0)] = custom_call;
-  } else if (op.getCallTargetName() ==
-                 xla::sdy::kGlobalToLocalShapeCallTargetName ||
-             op.getCallTargetName() ==
-                 xla::sdy::kLocalToGlobalShapeCallTargetName) {
-    // ShardyXLA has the hlo -> stablehlo -> hlo round trip. These
-    // get-tuple-elements do not need to hold the frontend attributes.
-    xla::XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
-        ctx.builder, xla::FrontendAttributes());
-    BuildGetTupleElementsForTupleResults(op, custom_call, ctx);
   } else {
     BuildGetTupleElementsForTupleResults(op, custom_call, ctx);
   }
 
   return success();
+}
+
+static xla::BlockScalingConfig ConvertBlockScalingConfig(
+    mlir::stablehlo::BlockScalingConfigAttr attr) {
+  xla::BlockScalingConfig config;
+  if (!attr) {
+    return config;
+  }
+  auto convert_side =
+      [](mlir::stablehlo::TensorBlockScalingConfigAttr side,
+         xla::BlockScalingConfig::TensorBlockScalingConfig* out) {
+        out->set_scale_idx(side.getScaleIdx());
+        if (side.getZeroIdx()) {
+          out->set_zero_idx(*side.getZeroIdx());
+        }
+        out->mutable_strides()->Assign(side.getStrides().begin(),
+                                       side.getStrides().end());
+        out->mutable_steps()->Assign(side.getSteps().begin(),
+                                     side.getSteps().end());
+        out->mutable_block_sizes()->Assign(side.getBlockSizes().begin(),
+                                           side.getBlockSizes().end());
+      };
+  if (attr.getLhs()) {
+    convert_side(attr.getLhs(), config.mutable_lhs());
+  }
+  if (attr.getRhs()) {
+    convert_side(attr.getRhs(), config.mutable_rhs());
+  }
+  return config;
+}
+
+static xla::SparsityConfig ConvertSparsityConfig(
+    mlir::stablehlo::SparsityConfigAttr attr) {
+  xla::SparsityConfig config;
+  if (!attr) {
+    return config;
+  }
+  auto convert_side = [](mlir::stablehlo::TensorSparsityConfigAttr side,
+                         xla::SparsityConfig::TensorSparsityConfig* out) {
+    out->set_num_non_zero(side.getNumNonZero());
+    out->set_block_size(side.getBlockSize());
+    out->set_dimension(side.getDimension());
+    out->set_stride(side.getStride());
+    out->set_idx(side.getIdx());
+  };
+  if (attr.getLhs()) {
+    convert_side(attr.getLhs(), config.mutable_lhs());
+  }
+  if (attr.getRhs()) {
+    convert_side(attr.getRhs(), config.mutable_rhs());
+  }
+  return config;
 }
 
 LogicalResult ExportXlaOp(mlir::stablehlo::DotGeneralOp op,
@@ -3173,9 +3428,22 @@ LogicalResult ExportXlaOp(mlir::stablehlo::DotGeneralOp op,
     }
     precision_config->set_algorithm(algorithm.value());
   }
+  std::vector<xla::XlaOp> ext_ops;
+  ext_ops.reserve(op.getExtOperands().size());
+  for (mlir::Value v : op.getExtOperands()) {
+    xla::XlaOp ext_op;
+    if (failed(GetXlaOp(v, value_map, &ext_op, op))) {
+      return mlir::failure();
+    }
+    ext_ops.push_back(ext_op);
+  }
+
+  auto s_cfg = ConvertSparsityConfig(op.getSparsityConfigAttr());
+  auto b_cfg = ConvertBlockScalingConfig(op.getBlockScalingConfigAttr());
   auto xlaOp = xla::DotGeneral(
       lhs, rhs, Convert_dot_dimension_numbers(op.getDotDimensionNumbers()),
-      Unwrap(precision_config), preferred_element_type);
+      Unwrap(precision_config), preferred_element_type, ext_ops, &s_cfg,
+      &b_cfg);
 
   value_map[op] = xlaOp;
   return mlir::success();
@@ -3610,6 +3878,12 @@ LogicalResult ExportXlaOp(AsyncStartOp op, OpLoweringContext ctx) {
     return success();
   }
 
+  // Runs on the thread of the enclosing function, like the wrapped computation.
+  auto thread = op->getParentOfType<mlir::func::FuncOp>()
+                    ->getAttrOfType<mlir::StringAttr>(xla::kExecutionThread);
+  std::string execution_thread =
+      thread ? thread.str() : xla::HloInstruction::kMainExecutionThread;
+
   // AllToAll
   if (auto all_to_all = dyn_cast<AllToAllOp>(collective)) {
     xla::XlaComputationId computation;
@@ -3625,8 +3899,7 @@ LogicalResult ExportXlaOp(AsyncStartOp op, OpLoweringContext ctx) {
         xla::ShapeUtil::MakeTupleShape({input_shape, output_shape});
     (*ctx.values)[op.getResult()] =
         xla::internal::XlaBuilderFriend::BuildAsyncStart(
-            ctx.builder, {operand}, xla::HloInstruction::kMainExecutionThread,
-            computation, start_shape);
+            ctx.builder, {operand}, execution_thread, computation, start_shape);
     return success();
   }
 
@@ -3645,8 +3918,7 @@ LogicalResult ExportXlaOp(AsyncStartOp op, OpLoweringContext ctx) {
         xla::ShapeUtil::MakeTupleShape({input_shape, output_shape});
     (*ctx.values)[op.getResult()] =
         xla::internal::XlaBuilderFriend::BuildAsyncStart(
-            ctx.builder, {operand}, xla::HloInstruction::kMainExecutionThread,
-            computation, start_shape);
+            ctx.builder, {operand}, execution_thread, computation, start_shape);
     return success();
   }
 
@@ -3665,8 +3937,7 @@ LogicalResult ExportXlaOp(AsyncStartOp op, OpLoweringContext ctx) {
         xla::ShapeUtil::MakeTupleShape({input_shape, output_shape});
     (*ctx.values)[op.getResult()] =
         xla::internal::XlaBuilderFriend::BuildAsyncStart(
-            ctx.builder, {operand}, xla::HloInstruction::kMainExecutionThread,
-            computation, start_shape);
+            ctx.builder, {operand}, execution_thread, computation, start_shape);
     return success();
   }
 
@@ -3879,6 +4150,11 @@ LogicalResult ExportXlaOp(mhlo::AsyncStartOp op, OpLoweringContext ctx) {
             &all_reduce_op.getComputation(), computation))) {
       return failure();
     }
+    // The all-reduce-start is emitted in the caller, so its reducer runs there.
+    if (failed(ctx.converter->SetExecutionThreadFromFunction(
+            op->getParentOfType<mlir::func::FuncOp>(), computation))) {
+      return failure();
+    }
     if (operands.size() != 1) {
       return failure();
     }
@@ -3922,6 +4198,9 @@ LogicalResult ExportXlaOp(mhlo::AsyncStartOp op, OpLoweringContext ctx) {
     if (operands.size() == 2) {
       operand = operands[0];
     } else {
+      // Operand-packing tuple must not inherit the op's frontend attributes.
+      xla::XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
+          ctx.builder, xla::FrontendAttributes());
       operand =
           Tuple(ctx.builder, absl::Span<const xla::XlaOp>(operands).subspan(
                                  0, operands.size() - 1));
@@ -4173,34 +4452,16 @@ LogicalResult ExportXlaOp(RaggedDotOp op, OpLoweringContext ctx) {
   return mlir::success();
 }
 
-LogicalResult ExportXlaOp(DomainOp op, OpLoweringContext ctx) {
-  auto& valueMap = *ctx.values;
-
-  xla::Shape shape = xla::TypeToShape(op.getResult().getType());
-  xla::XlaOp operand;
-  if (failed(GetXlaOp(op.getOperand(), valueMap, &operand, op))) {
-    return failure();
-  }
-
-  auto entry = xla::ConvertSharding(op.getEntryMetadata());
-  if (!entry) {
-    return failure();
-  }
-  auto exit = xla::ConvertSharding(op.getExitMetadata());
-  if (!exit) {
-    return failure();
-  }
-
-  valueMap[op] = xla::internal::XlaBuilderFriend::BuildDomain(
-      ctx.builder, operand, *exit, *entry, shape);
-  return success();
-}
-
 LogicalResult ExportXlaOp(CustomCallOp op, OpLoweringContext ctx) {
   auto& value_map = *ctx.values;
   llvm::SmallVector<xla::XlaOp> args;
   if (failed(GetTuple(op, op.getInputs(), ctx, args))) {
     return failure();
+  }
+
+  if (op.getCallTargetName() == kAsyncDynamicUpdateSliceStart ||
+      op.getCallTargetName() == kAsyncDynamicUpdateSliceDone) {
+    return stablehlo::ExportAsyncDynamicUpdateSlice(op, ctx, args);
   }
 
   // Specially handle custom_calls from StableHLO that need stability guarantees
@@ -4593,15 +4854,25 @@ LogicalResult ExportXlaOp(CustomCallOp op, OpLoweringContext ctx) {
     literal_ptr = &*literal;
   }
 
+  std::string call_target_name(op.getCallTargetName());
   auto aliasInfo =
       xla::ConvertOutputOperandAliasing<mlir::mhlo::OutputOperandAliasAttr>(
           op.getOutputOperandAliases());
-  // XLA/HLO requires alias info for Pin and Unpin custom calls.
-  if (absl::string_view(op.getCallTargetName()) ==
-          xla::kUnpinCustomCallTarget ||
-      absl::string_view(op.getCallTargetName()) == xla::kPinCustomCallTarget) {
+  if (!aliasInfo.ok()) {
+    return failure();
+  }
+  // XLA/HLO requires alias info for Pin, Unpin, FanIn, and FanOut custom calls.
+  // FanIn aliases its single result to operand 0 ({{}: (0, {})}).
+  // FanOut aliases output 0 (anchor buffer) to operand 0 ({{0}: (0, {})}).
+  if (call_target_name == xla::kUnpinCustomCallTarget ||
+      call_target_name == xla::kPinCustomCallTarget ||
+      call_target_name == xla::kFanInCustomCallTarget) {
     aliasInfo = {std::make_pair(
         xla::ShapeIndex(),
+        std::make_pair(static_cast<int64_t>(0), xla::ShapeIndex()))};
+  } else if (call_target_name == xla::kFanOutCustomCallTarget) {
+    aliasInfo = {std::make_pair(
+        xla::ShapeIndex({0}),
         std::make_pair(static_cast<int64_t>(0), xla::ShapeIndex()))};
   }
   auto output_operand_aliasing = absl::MakeSpan(*aliasInfo);
@@ -4611,7 +4882,6 @@ LogicalResult ExportXlaOp(CustomCallOp op, OpLoweringContext ctx) {
     return failure();
   }
 
-  std::string call_target_name(op.getCallTargetName());
   xla::Shape result_shape;
   if (op->getNumResults() == 1) {
     result_shape = xla::TypeToShape(op.getResult(0).getType());
@@ -4692,15 +4962,6 @@ LogicalResult ExportXlaOp(CustomCallOp op, OpLoweringContext ctx) {
 
   if (op->getNumResults() == 1 && !return_tuple) {
     value_map[op.getResult(0)] = custom_call;
-  } else if (op.getCallTargetName() ==
-                 xla::sdy::kGlobalToLocalShapeCallTargetName ||
-             op.getCallTargetName() ==
-                 xla::sdy::kLocalToGlobalShapeCallTargetName) {
-    // ShardyXLA has the hlo -> stablehlo -> hlo round trip. These
-    // get-tuple-elements do not need to hold the frontend attributes.
-    xla::XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
-        ctx.builder, xla::FrontendAttributes());
-    BuildGetTupleElementsForTupleResults(op, custom_call, ctx);
   } else {
     BuildGetTupleElementsForTupleResults(op, custom_call, ctx);
   }
@@ -4820,6 +5081,19 @@ LogicalResult ExportXlaOp(BitcastOp op, OpLoweringContext ctx) {
 
 template <typename Op,
           xla::XlaOp OpFunc(xla::XlaOp,
+                            const std::optional<xla::ResultAccuracy>&)>
+LogicalResult ExportElementwiseXlaOp(Op op, OpLoweringContext ctx) {
+  auto& value_map = *ctx.values;
+  xla::XlaOp operand;
+  if (failed(GetXlaOp(op.getOperand(), value_map, &operand, op))) {
+    return failure();
+  }
+  value_map[op] = OpFunc(operand, /*result_accuracy=*/std::nullopt);
+  return success();
+}
+
+template <typename Op,
+          xla::XlaOp OpFunc(xla::XlaOp,
                             const std::optional<xla::ResultAccuracy>&, bool)>
 LogicalResult ExportElementwiseXlaOp(Op op, OpLoweringContext ctx) {
   auto& value_map = *ctx.values;
@@ -4833,26 +5107,13 @@ LogicalResult ExportElementwiseXlaOp(Op op, OpLoweringContext ctx) {
 }
 
 LogicalResult ExportXlaOp(AsinOp op, OpLoweringContext ctx) {
-  auto& value_map = *ctx.values;
-  xla::XlaOp operand;
-  if (failed(GetXlaOp(op.getOperand(), value_map, &operand, op))) {
-    return failure();
-  }
-  value_map[op] =
-      xla::Asin(operand, /*result_accuracy=*/std::nullopt, /*expand=*/false);
-  return success();
+  return ExportElementwiseXlaOp<AsinOp, xla::Asin>(op, ctx);
 }
 
 LogicalResult ExportXlaOp(AsinhOp op, OpLoweringContext ctx) {
-  auto& value_map = *ctx.values;
-  xla::XlaOp operand;
-  if (failed(GetXlaOp(op.getOperand(), value_map, &operand, op))) {
-    return failure();
-  }
-  value_map[op] =
-      xla::Asinh(operand, /*result_accuracy=*/std::nullopt, /*expand=*/false);
-  return success();
+  return ExportElementwiseXlaOp<AsinhOp, xla::Asinh>(op, ctx);
 }
+
 LogicalResult ExportXlaOp(MulhiOp op, OpLoweringContext ctx) {
   auto& value_map = *ctx.values;
   xla::XlaOp lhs;
@@ -4872,25 +5133,11 @@ LogicalResult ExportXlaOp(AcosOp op, OpLoweringContext ctx) {
 }
 
 LogicalResult ExportXlaOp(CoshOp op, OpLoweringContext ctx) {
-  auto& value_map = *ctx.values;
-  xla::XlaOp operand;
-  if (failed(GetXlaOp(op.getOperand(), value_map, &operand, op))) {
-    return failure();
-  }
-  value_map[op] =
-      xla::Cosh(operand, /*result_accuracy=*/std::nullopt, /*expand=*/false);
-  return success();
+  return ExportElementwiseXlaOp<CoshOp, xla::Cosh>(op, ctx);
 }
 
 LogicalResult ExportXlaOp(SinhOp op, OpLoweringContext ctx) {
-  auto& value_map = *ctx.values;
-  xla::XlaOp operand;
-  if (failed(GetXlaOp(op.getOperand(), value_map, &operand, op))) {
-    return failure();
-  }
-  value_map[op] =
-      xla::Sinh(operand, /*result_accuracy=*/std::nullopt, /*expand=*/false);
-  return success();
+  return ExportElementwiseXlaOp<SinhOp, xla::Sinh>(op, ctx);
 }
 
 LogicalResult ExportXlaOp(AcoshOp op, OpLoweringContext ctx) {
@@ -5174,6 +5421,12 @@ LogicalResult ConvertToHloModule::LowerStablehloCompositeCall(
           /*implicit_operands=*/{}))) {
     return failure();
   }
+  if (failed(SetExecutionThreadFromFunction(
+          module_.lookupSymbol<mlir::func::FuncOp>(
+              composite_op.getDecomposition()),
+          computation))) {
+    return failure();
+  }
 
   std::string composite_attributes;
   llvm::raw_string_ostream(composite_attributes)
@@ -5186,10 +5439,8 @@ LogicalResult ConvertToHloModule::LowerStablehloCompositeCall(
   // Use GetTupleElement for multiple outputs
   unsigned num_results = composite_op.getNumResults();
   if (num_results > 1) {
-    for (unsigned i = 0; i != num_results; ++i) {
-      value_map[composite_op.getResult(i)] =
-          xla::GetTupleElement(composite_call, i);
-    }
+    BuildGetTupleElementsForTupleResults(composite_op, composite_call, builder,
+                                         value_map);
   } else if (num_results == 1) {
     value_map[composite_op.getResult(0)] = composite_call;
   }
@@ -5240,6 +5491,10 @@ LogicalResult ConvertToHloModule::LowerCompositeCall(
           /*implicit_operands=*/{}))) {
     return failure();
   }
+  if (failed(SetExecutionThreadFromFunction(
+          cast<mlir::func::FuncOp>(block.getParentOp()), computation))) {
+    return failure();
+  }
 
   std::string composite_attributes;
   llvm::raw_string_ostream(composite_attributes)
@@ -5252,10 +5507,8 @@ LogicalResult ConvertToHloModule::LowerCompositeCall(
   // Use GetTupleElement for multiple outputs
   unsigned num_results = composite_op.getNumResults();
   if (num_results > 1) {
-    for (unsigned i = 0; i != num_results; ++i) {
-      value_map[composite_op.getResult(i)] =
-          xla::GetTupleElement(composite_call, i);
-    }
+    BuildGetTupleElementsForTupleResults(composite_op, composite_call, builder,
+                                         value_map);
   } else if (num_results == 1) {
     value_map[composite_op.getResult(0)] = composite_call;
   }
@@ -5285,7 +5538,7 @@ LogicalResult ConvertToHloModule::LowerConstant(
   }
 
   xla::XlaScopedShardingAssignment scoped_sharding(
-      builder, CreateOpShardingFromAttribute(inst));
+      builder, CreateOpShardingFromAttribute(inst, this));
   auto constant = xla::ConstantLiteral(builder, literal_or.value());
   auto& value_map = *value_lowering;
   value_map[inst->getResult(0)] = constant;
@@ -5546,11 +5799,10 @@ LogicalResult ConvertToHloModule::LowerFunctionCall(
     ConvertToHloModule::ValueLoweringMap* value_lowering,
     mlir::StackFrameIndexBuilder* stack_frame_indexes_builder) {
   xla::XlaScopedShardingAssignment scoped_sharding(
-      builder, CreateOpShardingFromAttribute(call_op));
+      builder, CreateOpShardingFromAttribute(call_op, this));
 
   auto& value_map = *value_lowering;
-  mlir::func::FuncOp callee =
-      module_.lookupSymbol<mlir::func::FuncOp>(call_op.getCallee());
+  mlir::func::FuncOp callee = LookUpSymbol(call_op.getCallee());
   if (failed(RunOnFunction(callee))) {
     return failure();
   }
@@ -5591,8 +5843,15 @@ LogicalResult ConvertToHloModule::LowerFunctionCall(
   // Use GetTupleElement for multiple outputs
   unsigned num_results = call_op.getNumResults();
   if (num_results > 1) {
+    xla::FrontendAttributes gte_fe_attrs;
+    if (auto it = fe_attrs.map().find(xla::kXlaComputeTypeAttr);
+        it != fe_attrs.map().end() && it->second == xla::kXlaComputeTypeHost) {
+      (*gte_fe_attrs.mutable_map())[xla::kXlaComputeTypeAttr] =
+          xla::kXlaComputeTypeHost;
+    }
     BuildGetTupleElementsForTupleResults(call_op, call_result, builder,
-                                         value_map);
+                                         value_map, /*num_implicit_results=*/0,
+                                         gte_fe_attrs);
   } else if (num_results == 1) {
     value_map[call_op.getResult(0)] = call_result;
   }
@@ -5600,7 +5859,7 @@ LogicalResult ConvertToHloModule::LowerFunctionCall(
 }
 
 LogicalResult ConvertToHloModule::RunOnFunction(mlir::func::FuncOp f) {
-  if (lowered_computation_.count(f)) {
+  if (lowered_computation_.contains(f)) {
     return success();
   }
   if (!llvm::hasSingleElement(f)) {
@@ -5674,7 +5933,7 @@ LogicalResult ConvertToHloModule::RunOnFunction(mlir::func::FuncOp f) {
     }
   }
   ExtractShardingsFromFunction(f, &arg_shardings, &ret_shardings,
-                               entry_function);
+                               entry_function, this);
   xla::XlaComputationId computation;
   if (failed(LowerBasicBlockAsFunction(
           &f.front(), builder.get(), entry_function, false,
@@ -5777,6 +6036,8 @@ LogicalResult ConvertToHloModule::SetEntryTupleShardings(
     xla::OpSharding sharding;
     sharding.set_type(xla::OpSharding::TUPLE);
     for (const auto& arg_sharding : llvm::enumerate(arg_shardings)) {
+      int64_t leaf_count =
+          xla::ShapeUtil::GetLeafCount((*arg_shapes)[arg_sharding.index()]);
       if (arg_sharding.value().has_value()) {
         auto hlo_sharding = xla::HloSharding::FromProto(*arg_sharding.value());
         if (!hlo_sharding.ok()) {
@@ -5792,12 +6053,30 @@ LogicalResult ConvertToHloModule::SetEntryTupleShardings(
           return block->getParentOp()->emitError() << status.message();
         }
 
-        *sharding.add_tuple_shardings() = *arg_sharding.value();
+        if (!arg_sharding.value()->has_named_sharding() &&
+            arg_sharding.value()->type() == xla::OpSharding::TUPLE) {
+          if (leaf_count > 0) {
+            for (const xla::OpSharding& subsharding :
+                 arg_sharding.value()->tuple_shardings()) {
+              *sharding.add_tuple_shardings() = subsharding;
+            }
+          }
+        } else {
+          for (int64_t i = 0; i < leaf_count; ++i) {
+            *sharding.add_tuple_shardings() = *arg_sharding.value();
+          }
+        }
       } else {
         xla::OpSharding fallback_sharding;
         fallback_sharding.set_type(xla::OpSharding::REPLICATED);
-        *sharding.add_tuple_shardings() = fallback_sharding;
+        for (int64_t i = 0; i < leaf_count; ++i) {
+          *sharding.add_tuple_shardings() = fallback_sharding;
+        }
       }
+    }
+    if (sharding.tuple_shardings().empty()) {
+      // HloSharding::RequiredLeaves returns 1 for an empty tuple shape.
+      sharding.add_tuple_shardings()->set_type(xla::OpSharding::REPLICATED);
     }
 
     builder->SetSharding(sharding);
@@ -6094,7 +6373,9 @@ LogicalResult ConvertToHloModule::LowerRegionAsComputation(
           implicit_operands, implicit_results))) {
     return failure();
   }
-  return success();
+  // Nested computations run on the execution thread of their caller.
+  return SetExecutionThreadFromFunction(
+      region->getParentOfType<mlir::func::FuncOp>(), func);
 }
 
 // Runs the PrepareForExport pass on the ModuleOp.
@@ -6203,8 +6484,10 @@ absl::Status ConvertMlirHloToHlo(mlir::ModuleOp module,
   }
   if (auto spmd_output_sharding = module->getAttrOfType<mlir::StringAttr>(
           xla::kMhloSpmdOutputSharding)) {
-    *hlo_module.mutable_spmd_output_sharding() =
-        *xla::ConvertSharding(spmd_output_sharding.getValue());
+    if (std::optional<xla::OpSharding> sharding =
+            converter.GetOrCreateOpSharding(spmd_output_sharding)) {
+      *hlo_module.mutable_spmd_output_sharding() = *std::move(sharding);
+    }
   }
   if (auto input_output_alias =
           module->getAttrOfType<mlir::ArrayAttr>(xla::kMhloInputOutputAlias)) {
@@ -6215,9 +6498,33 @@ absl::Status ConvertMlirHloToHlo(mlir::ModuleOp module,
   }
   if (auto spmd_parameters_sharding = module->getAttrOfType<mlir::ArrayAttr>(
           xla::kMhloSpmdParametersShardings)) {
-    for (const auto& sharding : spmd_parameters_sharding.getValue()) {
-      *hlo_module.add_spmd_parameters_shardings() = *xla::ConvertSharding(
-          mlir::cast<mlir::StringAttr>(sharding).getValue());
+    if (options.use_tuple_args && !spmd_parameters_sharding.empty()) {
+      xla::OpSharding* tuple_sharding =
+          hlo_module.add_spmd_parameters_shardings();
+      tuple_sharding->set_type(xla::OpSharding::TUPLE);
+      for (const auto& sharding : spmd_parameters_sharding.getValue()) {
+        std::optional<xla::OpSharding> param_sharding =
+            converter.GetOrCreateOpSharding(
+                mlir::cast<mlir::StringAttr>(sharding));
+        if (param_sharding) {
+          if (param_sharding->type() == xla::OpSharding::TUPLE) {
+            for (const auto& element : param_sharding->tuple_shardings()) {
+              *tuple_sharding->add_tuple_shardings() = element;
+            }
+          } else {
+            *tuple_sharding->add_tuple_shardings() = *std::move(param_sharding);
+          }
+        }
+      }
+    } else {
+      for (const auto& sharding : spmd_parameters_sharding.getValue()) {
+        if (std::optional<xla::OpSharding> param_sharding =
+                converter.GetOrCreateOpSharding(
+                    mlir::cast<mlir::StringAttr>(sharding))) {
+          *hlo_module.add_spmd_parameters_shardings() =
+              *std::move(param_sharding);
+        }
+      }
     }
   }
   if (auto xla_entry_computation_parameter_layout =

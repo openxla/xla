@@ -18,6 +18,7 @@ syntax = "proto3";
 package xla.gpu;
 
 import "xla/backends/gpu/codegen/kernels/custom_kernel.proto";
+import "xla/backends/gpu/core/launch_dimensions.proto";
 import "xla/backends/gpu/runtime/collective_kernel_thunk.proto";
 import "xla/backends/gpu/runtime/collective_thunk.proto";
 import "xla/backends/gpu/runtime/convolution_filter_thunk.proto";
@@ -30,10 +31,9 @@ import "xla/ffi/execution_state.proto";
 import "xla/service/buffer_assignment.proto";
 import "xla/service/gpu/backend_configs.proto";
 import "xla/service/gpu/gpu_conv_runner.proto";
-import "xla/service/gpu/gpu_norm_runner.proto";
-import "xla/service/gpu/launch_dimensions.proto";
 import "xla/service/hlo.proto";
 import "xla/service/shaped_slice.proto";
+import "xla/stream_executor/gpu/blas_lt_matmul_algorithm.proto";
 import "xla/stream_executor/gpu/gpu_blas_lt.proto";
 import "xla/stream_executor/gpu/tma_metadata.proto";
 import "xla/stream_executor/launch_dim.proto";
@@ -70,6 +70,7 @@ message AsyncStartThunkProto {
     uint64 communication_stream_id = 5;
     // 0 = D2H (device_to_host_stream), 1 = H2D (host_to_device_stream).
     uint64 memcpy_stream_id = 6;
+    uint64 locality_domain_stream_id = 7;
   }
 
   reserved 2;
@@ -99,6 +100,9 @@ message KernelThunkProto {
   repeated bool written = 2;
   string kernel_name = 3;
   LaunchDimensionsProto launch_dimensions = 4;
+  // Deprecated: cluster dimensions are now stored in
+  // LaunchDimensionsProto.cluster_dims. Kept for AOT compatibility; can be
+  // removed and reserved in June 2027.
   optional stream_executor.ClusterDimProto cluster_dim = 5;
   int64 shmem_bytes = 6;
   optional stream_executor.gpu.TmaMetadataProto tma_metadata = 7;
@@ -136,6 +140,14 @@ message CudnnThunkProto {
   repeated bool output_args = 4;
   optional int64 sdpa_dropout_seed = 3;
   bool should_memzero = 5;
+  CudnnTargetDeviceProto target_device = 6;
+}
+
+// The device a serialized cuDNN graph was compiled for.
+message CudnnTargetDeviceProto {
+  int32 core_count = 1;
+  // Serialized cuDNN DeviceProperties
+  string serialized_device_properties = 2;
 }
 
 message HostSendThunkProto {
@@ -144,13 +156,15 @@ message HostSendThunkProto {
   int64 channel_id = 3;
   map<string, string> frontend_attrs = 4;
   optional int64 device_constraint = 5;
-  uint64 async_events_unique_id = 6;
+  reserved 6;
+  reserved "async_events_unique_id";
 }
 
 message HostSendDoneThunkProto {
   int64 channel_id = 1;
   optional int64 device_constraint = 2;
-  uint64 async_events_unique_id = 3;
+  reserved 3;
+  reserved "async_events_unique_id";
   ShapedSliceProto buffer = 4;
 }
 
@@ -160,13 +174,15 @@ message HostRecvThunkProto {
   int64 channel_id = 3;
   map<string, string> frontend_attrs = 4;
   optional int64 device_constraint = 5;
-  uint64 async_events_unique_id = 6;
+  reserved 6;
+  reserved "async_events_unique_id";
 }
 
 message HostRecvDoneThunkProto {
   int64 channel_id = 1;
   optional int64 device_constraint = 2;
-  uint64 async_events_unique_id = 3;
+  reserved 3;
+  reserved "async_events_unique_id";
   ShapedSliceProto buffer = 4;
 }
 
@@ -194,6 +210,10 @@ message DynamicSliceFusionThunkProto {
       MULTIPLY = 5;
       COMPARE = 6;
       SELECT = 7;
+      DIVIDE = 8;
+      REMAINDER = 9;
+      MINIMUM = 10;
+      MAXIMUM = 11;
     }
 
     enum CompareDirection {
@@ -269,6 +289,9 @@ message OutfeedThunkProto {
   repeated ShapedSliceProto source_slices = 1;
 }
 
+// Deprecated: Kept for AOT backward compatibility; deserialized into
+// CustomCallThunk targeting "__gpu$TopK".
+// TODO: Remove this thunk type on Apr 30, 2027
 message SelectKThunkProto {
   repeated xla.buffer_assignment.BufferAllocationSliceProto args = 1;
   uint32 batch_size = 3;
@@ -302,6 +325,22 @@ message CublasLtMatmulThunkProto {
   optional ShapedSliceProto d_amax = 15;
   optional ShapedSliceProto workspace = 16;
   int64 autotune_workspace_size = 17;
+  optional stream_executor.gpu.BlasLtMatmulAlgorithmProto algorithm_proto = 20;
+  bool require_exact_algorithm = 21;
+}
+
+message GpuNormDescriptorProto {
+  xla.gpu.CudnnNormBackendConfig backend_config = 1;
+  xla.ShapeProto x_shape = 2;
+  xla.ShapeProto scale_shape = 3;
+  optional xla.ShapeProto bias_shape = 4;
+  xla.ShapeProto y_or_dx_shape = 5;
+  optional xla.ShapeProto expectation_shape = 6;
+  optional xla.ShapeProto norm_factor_shape = 7;
+  optional xla.ShapeProto dy_shape = 8;
+  optional xla.ShapeProto dscale_shape = 9;
+  optional xla.ShapeProto dbias_shape = 10;
+  optional xla.ShapeProto scratch_shape = 11;
 }
 
 message NormThunkProto {
@@ -422,6 +461,7 @@ message RaggedAllToAllThunkProto {
   bool use_device_kernel = 13;
   bool allow_fallback_to_nccl = 14;
   bool enable_gxl = 15;
+  float fabric_cost_weight = 16;
 }
 
 message CollectivePermuteThunkProto {
@@ -480,6 +520,11 @@ message RngSeedThunkProto {
   xla.buffer_assignment.BufferAllocationSliceProto dest_buffer = 1;
 }
 
+message RngGetAndUpdateStateThunkProto {
+  xla.buffer_assignment.BufferAllocationSliceProto dest_buffer = 1;
+  int64 delta = 2;
+}
+
 message ThunkProto {
   ThunkInfoProto thunk_info = 1;
 
@@ -500,7 +545,7 @@ message ThunkProto {
     HostExecuteStartThunkProto host_execute_start_thunk = 16;
     HostExecuteDoneThunkProto host_execute_done_thunk = 17;
     MemzeroThunkProto memzero_thunk = 19;
-    SelectKThunkProto select_k_thunk = 20;
+    SelectKThunkProto select_k_thunk = 20 [deprecated = true];
     InfeedThunkProto infeed_thunk = 21;
     CublasLtMatmulThunkProto cublas_lt_matmul_thunk = 22;
     OutfeedThunkProto outfeed_thunk = 23;
@@ -531,6 +576,7 @@ message ThunkProto {
     DynamicSliceFusionThunkProto dynamic_slice_fusion_thunk = 60;
     RngSeedThunkProto rng_seed_thunk = 61;
     CollectiveReduceThunkProto collective_reduce_thunk = 62;
+    RngGetAndUpdateStateThunkProto rng_get_and_update_state_thunk = 63;
   }
 
   reserved 10, 18, 37, 48, 49, 50, 51, 52, 53, 54, 55, 56;

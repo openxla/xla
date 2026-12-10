@@ -23,7 +23,6 @@ limitations under the License.
 
 #include "absl/container/inlined_vector.h"
 #include "absl/status/status.h"
-#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/Hashing.h"
@@ -34,9 +33,6 @@ limitations under the License.
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/Support/LogicalResult.h"
-#include "xla/python/ifrt/ir/sharding_param.pb.h"
-#include "xla/python/ifrt/serdes_default_version_accessor.h"
-#include "xla/python/ifrt/serdes_version.h"
 
 namespace xla {
 namespace ifrt {
@@ -112,9 +108,7 @@ class ShardingParam {
     mlir::LogicalResult verify(
         llvm::function_ref<mlir::InFlightDiagnostic()> emit_error) const;
 
-    bool operator==(const MinorToMajor& other) const {
-      return permutation == other.permutation && axis_sizes == other.axis_sizes;
-    }
+    bool operator==(const MinorToMajor& other) const = default;
 
     // Produces a flat list of device ids according to the permutation.
     void ToDeviceList(absl::InlinedVector<int, 4>& out_devices) const;
@@ -128,18 +122,9 @@ class ShardingParam {
 
   static mlir::FailureOr<ShardingParam> Parse(mlir::AsmParser& ods_parser);
 
-  // Parses V1 of ShardingParam. This method is meant to be used in the VIFRT
-  // dialect to parse versioned ShardingParams.
-  static mlir::FailureOr<ShardingParam> ParseV1(mlir::AsmParser& ods_parser);
-
   // Parses V2 of ShardingParam. This method is meant to be used in the VIFRT
   // dialect to parse versioned ShardingParams.
   static mlir::FailureOr<ShardingParam> ParseV2(mlir::AsmParser& ods_parser);
-
-  // Prints V1 of ShardingParam. This method is meant to be used in the VIFRT
-  // dialect to print versioned ShardingParams.
-  static void PrintV1(mlir::AsmPrinter& ods_printer,
-                      const ShardingParam& sharding);
 
   // Prints V2 of ShardingParam. This method is meant to be used in the VIFRT
   // dialect to print versioned ShardingParams.
@@ -150,7 +135,7 @@ class ShardingParam {
   mlir::LogicalResult verify(
       llvm::function_ref<mlir::InFlightDiagnostic()> emit_error) const;
 
-  // Verifies if the sharding can be applied to the array.
+  // Verifies if a validated sharding can be applied to the array.
   mlir::LogicalResult CanApplyTo(
       llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
       mlir::RankedTensorType shape, llvm::ArrayRef<int> device_ids) const;
@@ -170,15 +155,7 @@ class ShardingParam {
   // Returns the indices of unreduced mesh axes.
   llvm::ArrayRef<int> unreduced_axes() const { return unreduced_axes_; }
 
-  bool operator==(const ShardingParam& other) const {
-    return dim_shards_ == other.dim_shards_ &&
-           minor_to_major_ == other.minor_to_major_ &&
-           unreduced_axes_ == other.unreduced_axes_;
-  }
-
-  bool operator!=(const ShardingParam& other) const {
-    return !(*this == other);
-  }
+  bool operator==(const ShardingParam& other) const = default;
 
   llvm::hash_code hash_value() const {
     return llvm::hash_combine(
@@ -199,23 +176,6 @@ class ShardingParam {
   }
 
   std::string DebugString() const;
-
-  // Converts this sharding param to a protobuf.
-  absl::Status ToProto(
-      ShardingParamProto& proto,
-      SerDesVersion version = SerDesDefaultVersionAccessor::Get()) const;
-
-  // Returns a `ShardingParamProto` representation.
-  absl::StatusOr<ShardingParamProto> ToProto(
-      SerDesVersion version = SerDesDefaultVersionAccessor::Get()) const {
-    ShardingParamProto proto;
-    ABSL_RETURN_IF_ERROR(ToProto(proto, version));
-    return proto;
-  }
-
-  // Constructs `ShardingParam` from `ShardingParamProto`.
-  static absl::StatusOr<ShardingParam> FromProto(
-      const ShardingParamProto& proto);
 
  private:
   std::vector<int64_t> dim_shards_;

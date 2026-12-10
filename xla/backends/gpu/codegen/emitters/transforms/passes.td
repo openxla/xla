@@ -102,7 +102,9 @@ def OptimizeLoopsPass :
 
   let options = [
     Option<"max_unroll_factor_", "max_unroll_factor", "int", /*default=*/"0",
-           "Maximum unroll factor.">
+           "Maximum unroll factor.">,
+    Option<"only_inner_loops_", "only_inner_loops", "bool", /*default=*/"false",
+           "Only unroll loops nested inside another scf.for loop.">
   ];
 }
 
@@ -122,6 +124,38 @@ def LowerXlaSharedPass :
   ];
 }
 
+def LowerTensorsPass : Pass<"xla-gpu-lower-tensors", "mlir::ModuleOp"> {
+  let summary = "Lowers tensors to LLVM pointers and loads/stores for GPU.";
+
+  let description = [{
+    Lowers tensors and GPU-specific tensor operations to LLVM for XLA:GPU. We
+    cannot use the memref lowerings because they are not compatible with XLA's
+    ABI.
+  }];
+
+  let dependentDialects = [
+    "mlir::LLVM::LLVMDialect",
+    "mlir::NVVM::NVVMDialect",
+    "mlir::ROCDL::ROCDLDialect",
+    "mlir::arith::ArithDialect",
+    "mlir::complex::ComplexDialect",
+    "mlir::func::FuncDialect",
+    "mlir::gpu::GPUDialect",
+    "mlir::scf::SCFDialect",
+    "mlir::tensor::TensorDialect",
+    "mlir::vector::VectorDialect",
+    "xla::XlaDialect",
+  ];
+
+  let options = [
+    Option<"gpu_compute_capability_", "gpu_compute_capability", "std::string",
+           /*default=*/"",
+           "Serialized stream_executor::GpuComputeCapabilityProto.">,
+    Option<"l2_cache_size_", "l2_cache_size", "int64_t", /*default=*/"0",
+           "L2 cache size in bytes.">,
+  ];
+}
+
 def InsertPDLPass : Pass<"xla-gpu-insert-pdl", "mlir::ModuleOp"> {
   let summary = "Inserts programmatic dependent launch (PDL) ops.";
   let description = [{
@@ -132,6 +166,14 @@ def InsertPDLPass : Pass<"xla-gpu-insert-pdl", "mlir::ModuleOp"> {
     "mlir::func::FuncDialect",
     "mlir::scf::SCFDialect",
     "mlir::cf::ControlFlowDialect",
+  ];
+}
+
+def LowerPdlWaitPass : Pass<"xla-gpu-lower-pdl-wait", "mlir::ModuleOp"> {
+  let summary = "Lowers xla_gpu.pdl_wait to NVVM griddepcontrol.";
+  let dependentDialects = [
+    "xla::gpu::XlaGpuDialect",
+    "mlir::NVVM::NVVMDialect",
   ];
 }
 
@@ -163,6 +205,85 @@ def PromoteShuffleToDPPPass
     "mlir::gpu::GPUDialect",
     "mlir::arith::ArithDialect",
     "mlir::amdgpu::AMDGPUDialect",
+  ];
+}
+
+def VirtualizeSubKernelPass
+    : Pass<"xla-gpu-virtualize-sub-kernel", "mlir::ModuleOp"> {
+  let summary = "Virtualizes a lowered LLVM/NVVM sub-kernel for horizontal fusion.";
+
+  let description = [{
+    Transforms a lowered sub-kernel module (in the `llvm` and `nvvm` dialects)
+    into a virtualized sub-kernel ready to be spliced into a horizontal fusion
+    launcher module:
+      1. Strips trailing scratch pointer arguments when the entry function has
+         more arguments than `expected_num_tensor_args`.
+      2. Appends `%rel_bid_i32 : i32` to the entry function signature.
+      3. Replaces `nvvm.read.ptx.sreg.ctaid.{x,y,z}` and `nctaid.{x,y,z}` ops
+         using `%rel_bid_i32` (clamping to `[0, total_blocks - 1]` with
+         `llvm.intr.umin`, assuming the caller guards
+         `%rel_bid_i32 < total_blocks`, and delinearizing for 2D/3D grids).
+      4. Replaces `nvvm.read.ptx.sreg.tid.{x,y,z}` and `ntid.{x,y,z}` ops
+         from 1D `tid.x` (clamping to `[0, sub_threads - 1]` with
+         `llvm.intr.umin`, assuming the caller guards `tid.x < sub_threads`, and
+         delinearizing for 2D/3D thread blocks).
+      5. Rewrites 0-operand `nvvm.barrier` ops to partial-CTA
+         `nvvm.barrier id = 0 number_of_threads = %sub_threads` when the
+         sub-kernel uses fewer threads than `max_threads`.
+      6. Packs private `addrspace(3)` globals into 16-byte-aligned byte offsets
+         of external `@global_smem` and records the sub-kernel's total shared
+         memory requirement in `"xla.shared_memory_bytes"` on the module.
+  }];
+
+  let dependentDialects = [
+    "mlir::LLVM::LLVMDialect",
+    "mlir::NVVM::NVVMDialect",
+  ];
+
+  let options = [
+    Option<"entry_function_name_", "entry_function_name", "std::string",
+           /*default=*/"\"\"", "Name of the sub-kernel entry function.">,
+    Option<"expected_num_tensor_args_", "expected_num_tensor_args", "int64_t",
+           /*default=*/"-1",
+           "Expected number of tensor pointer arguments (-1 to keep all).">,
+    Option<"block_dim_x_", "block_dim_x", "int64_t", /*default=*/"1",
+           "Sub-kernel grid dimension X.">,
+    Option<"block_dim_y_", "block_dim_y", "int64_t", /*default=*/"1",
+           "Sub-kernel grid dimension Y.">,
+    Option<"block_dim_z_", "block_dim_z", "int64_t", /*default=*/"1",
+           "Sub-kernel grid dimension Z.">,
+    Option<"thread_dim_x_", "thread_dim_x", "int64_t", /*default=*/"1",
+           "Sub-kernel thread dimension X.">,
+    Option<"thread_dim_y_", "thread_dim_y", "int64_t", /*default=*/"1",
+           "Sub-kernel thread dimension Y.">,
+    Option<"thread_dim_z_", "thread_dim_z", "int64_t", /*default=*/"1",
+           "Sub-kernel thread dimension Z.">,
+    Option<"max_threads_", "max_threads", "int64_t", /*default=*/"1",
+           "Outer horizontal kernel thread count per block.">,
+    Option<"warp_size_", "warp_size", "int64_t", /*default=*/"32",
+           "Hardware warp size.">,
+  ];
+}
+
+def VectorizeLoadsAndStoresPass
+    : Pass<"xla-gpu-vectorize-loads-stores", "mlir::func::FuncOp"> {
+  let summary = "Vectorizes loads and stores.";
+
+  let description = [{
+    Rewrites tensor.extract and tensor.insert ops inside loops to their vector
+    equivalents (vector.transfer_read and vector.transfer_write + vector.extract
+    and vector.insert).
+  }];
+
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::vector::VectorDialect",
+  ];
+
+  let options = [
+    Option<"gpu_compute_capability_", "gpu_compute_capability", "std::string",
+           /*default=*/"",
+           "Serialized stream_executor::GpuComputeCapabilityProto.">,
   ];
 }
 

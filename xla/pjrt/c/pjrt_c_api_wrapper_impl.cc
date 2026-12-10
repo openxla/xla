@@ -55,6 +55,7 @@ limitations under the License.
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/layout.h"
+#include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
@@ -108,6 +109,7 @@ static PJRT_Device* GetCDevice(const PJRT_Client* client,
 }
 static char kLocalStateKey = 0;
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 static PJRT_Memory_LocalState* GetLocalState(PJRT_Memory* memory) {
   if (!memory || !memory->vtable || !memory->vtable->get_user_data) {
     return nullptr;
@@ -444,6 +446,7 @@ class CApiKeyValueStore : public xla::KeyValueStoreInterface {
         c_put_callback_(c_put_callback),
         put_user_arg_(put_user_arg) {}
 
+  ABSL_ATTRIBUTE_NO_SANITIZE_CFI
   absl::StatusOr<std::string> Get(absl::string_view key,
                                   absl::Duration timeout) override {
     PJRT_CallbackError callback_error =
@@ -467,6 +470,7 @@ class CApiKeyValueStore : public xla::KeyValueStoreInterface {
     return result;
   }
 
+  ABSL_ATTRIBUTE_NO_SANITIZE_CFI
   absl::StatusOr<std::string> TryGet(absl::string_view key) override {
     PJRT_CallbackError callback_error =
         [](PJRT_Error_Code code, const char* message, size_t message_size) {
@@ -497,6 +501,7 @@ class CApiKeyValueStore : public xla::KeyValueStoreInterface {
     return nullptr;
   }
 
+  ABSL_ATTRIBUTE_NO_SANITIZE_CFI
   absl::Status Set(absl::string_view key, absl::string_view value) override {
     PJRT_CallbackError callback_error =
         [](PJRT_Error_Code code, const char* message, size_t message_size) {
@@ -547,6 +552,7 @@ std::shared_ptr<xla::KeyValueStoreInterface> ToCppKeyValueStore(
 
 // ---------------------------------- Errors -----------------------------------
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 void PJRT_Error_Destroy(PJRT_Error_Destroy_Args* args) {
   absl::Status struct_size_check = ActualStructSizeIsGreaterOrEqual(
       "PJRT_Error_Destroy_Args", PJRT_Error_Destroy_Args_STRUCT_SIZE,
@@ -560,6 +566,7 @@ void PJRT_Error_Destroy(PJRT_Error_Destroy_Args* args) {
   }
 }
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 void PJRT_Error_Message(PJRT_Error_Message_Args* args) {
   absl::Status struct_size_check = ActualStructSizeIsGreaterOrEqual(
       "PJRT_Error_Message_Args", PJRT_Error_Message_Args_STRUCT_SIZE,
@@ -573,6 +580,7 @@ void PJRT_Error_Message(PJRT_Error_Message_Args* args) {
   }
 }
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PJRT_Error* PJRT_Error_GetCode(PJRT_Error_GetCode_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_Error_GetCode_Args", PJRT_Error_GetCode_Args_STRUCT_SIZE,
@@ -581,6 +589,7 @@ PJRT_Error* PJRT_Error_GetCode(PJRT_Error_GetCode_Args* args) {
   return nullptr;
 }
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PJRT_Error* PJRT_Error_ForEachPayload(PJRT_Error_ForEachPayload_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_Error_ForEachPayload_Args",
@@ -721,29 +730,13 @@ PJRT_Error* PJRT_Client_UpdateGlobalProcessInfo(
       "PJRT_Client_UpdateGlobalProcessInfo_Args",
       PJRT_Client_UpdateGlobalProcessInfo_Args_STRUCT_SIZE, args->struct_size));
 
-  auto translate_state = [](PJRT_ProcessState state) {
-    switch (state) {
-      case PJRT_ProcessState_kUnspecified:
-        return xla::coordination::TaskState::UNSPECIFIED;
-      case PJRT_ProcessState_kUninitialized:
-        return xla::coordination::TaskState::UNINITIALIZED;
-      case PJRT_ProcessState_kDisconnected:
-        return xla::coordination::TaskState::DISCONNECTED;
-      case PJRT_ProcessState_kConnected:
-        return xla::coordination::TaskState::CONNECTED;
-      case PJRT_ProcessState_kError:
-        return xla::coordination::TaskState::ERROR;
-    }
-    LOG(FATAL) << "Unexpected PJRT_ProcessState " << state;
-  };
-
   std::vector<xla::coordination::TaskInfo> infos;
   for (int i = 0; i < args->num_process_infos; ++i) {
     PJRT_ProcessInfo* p = &args->process_infos[i];
     xla::coordination::TaskInfo info;
     info.set_task_id(p->task_id);
     info.set_incarnation(p->incarnation_id);
-    info.set_state(translate_state(p->state));
+    info.set_state(pjrt::PjRtProcessStateToTaskState(p->state));
     info.set_error_code(p->error_code);
     info.set_error_message(
         absl::string_view(p->error_message, p->error_message_size));
@@ -1332,7 +1325,8 @@ PJRT_Error* PJRT_Client_CreateErrorBuffer(
     PJRT_Client_CreateErrorBuffer_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_Client_CreateErrorBuffer_Args",
-      PJRT_Client_CreateErrorBuffer_Args_STRUCT_SIZE, args->struct_size));
+      PJRT_STRUCT_SIZE(PJRT_Client_CreateErrorBuffer_Args, num_payload),
+      args->struct_size));
 
   absl::Status error = absl::Status(
       pjrt::PjrtErrorCodeToStatusCode(args->error_code),
@@ -1355,12 +1349,41 @@ PJRT_Error* PJRT_Client_CreateErrorBuffer(
   PJRT_ASSIGN_OR_RETURN(
       xla::Shape shape,
       pjrt::BuildXlaShapeFromC(args->shape_element_type, args->shape_dims,
-                               args->shape_num_dims, args->shape_layout));
+                               args->shape_num_dims, /*layout=*/nullptr));
+  xla::LayoutUtil::SetToDefaultLayout(&shape);
+
+  std::optional<xla::Layout> cpp_layout;
+  const xla::Layout* device_layout = nullptr;
+  if (args->struct_size >=
+          PJRT_STRUCT_SIZE(PJRT_Client_CreateErrorBuffer_Args, device_layout) &&
+      args->device_layout != nullptr) {
+    switch (args->device_layout->type) {
+      case PJRT_Buffer_MemoryLayout_Type::PJRT_Buffer_MemoryLayout_Type_Tiled: {
+        PJRT_ASSIGN_OR_RETURN(cpp_layout,
+                              ConvertToLayout(args->device_layout->tiled));
+        break;
+      }
+      case PJRT_Buffer_MemoryLayout_Type::
+          PJRT_Buffer_MemoryLayout_Type_Strides: {
+        PJRT_RETURN_IF_ERROR(absl::InvalidArgumentError(
+            "PJRT_Buffer_MemoryLayout_Type_Strides is not supported to be "
+            "converted to a xla::Layout."));
+        break;
+      }
+      default: {
+        PJRT_RETURN_IF_ERROR(absl::InvalidArgumentError(
+            absl::StrCat("Unexpected PJRT_Buffer_MemoryLayout_Type type: ",
+                         args->device_layout->type)));
+      }
+    }
+    device_layout = &*cpp_layout;
+  }
 
   PJRT_ASSIGN_OR_RETURN(
       auto error_buffer,
       args->client->client->CreateErrorBuffer(
-          error, shape, xla::PjRtMemorySpace::FromC(args->memory)));
+          error, shape, xla::PjRtMemorySpace::FromC(args->memory),
+          device_layout));
 
   args->buffer = new PJRT_Buffer{std::move(error_buffer), args->client};
   return nullptr;
@@ -1528,24 +1551,35 @@ PJRT_Error* PJRT_Client_BufferFromHostBuffer(
 
 PJRT_Error* PJRT_Client_CreateViewOfDeviceBuffer(
     PJRT_Client_CreateViewOfDeviceBuffer_Args* args) {
+  PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
+      "PJRT_Client_CreateViewOfDeviceBuffer_Args",
+      PJRT_STRUCT_SIZE(PJRT_Client_CreateViewOfDeviceBuffer_Args, buffer),
+      args->struct_size));
   PJRT_ASSIGN_OR_RETURN(xla::Shape shape,
                         pjrt::BuildXlaShapeFromC(args->element_type, args->dims,
                                                  args->num_dims, args->layout));
   std::function<void()> on_delete_callback;
   if (args->on_delete_callback != nullptr) {
-    on_delete_callback = [on_delete_callback = args->on_delete_callback,
-                          user_arg = args->on_delete_callback_arg,
-                          device_buffer_ptr = args->device_buffer_ptr]() {
-      on_delete_callback(device_buffer_ptr, user_arg);
+    struct OnDeleteCallback {
+      decltype(args->on_delete_callback) callback;
+      void* user_arg;
+      void* device_buffer_ptr;
+      ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()() const {
+        callback(device_buffer_ptr, user_arg);
+      }
     };
+    on_delete_callback =
+        OnDeleteCallback{args->on_delete_callback, args->on_delete_callback_arg,
+                         args->device_buffer_ptr};
   }
   std::optional<std::intptr_t> stream = std::nullopt;
   if (reinterpret_cast<void*>(args->stream) != nullptr) {
     stream = args->stream;
   }
   std::unique_ptr<xla::PjRtBuffer> buffer;
-  bool has_memory_space = args->struct_size >=
-                          PJRT_Client_CreateViewOfDeviceBuffer_Args_STRUCT_SIZE;
+  bool has_memory_space =
+      args->struct_size >=
+      PJRT_STRUCT_SIZE(PJRT_Client_CreateViewOfDeviceBuffer_Args, memory);
   xla::PjRtMemorySpace* memory_space = nullptr;
   if (has_memory_space && args->memory != nullptr) {
     memory_space = xla::PjRtMemorySpace::FromC(args->memory);
@@ -1557,9 +1591,23 @@ PJRT_Error* PJRT_Client_CreateViewOfDeviceBuffer(
         absl::InvalidArgumentError("PJRT_Client_CreateViewOfDeviceBuffer "
                                    "requires either a device or a memory"));
   }
-  PJRT_ASSIGN_OR_RETURN(buffer, args->client->client->CreateViewOfDeviceBuffer(
-                                    args->device_buffer_ptr, shape,
-                                    memory_space, on_delete_callback, stream));
+  bool is_mutable =
+      args->struct_size >=
+          PJRT_STRUCT_SIZE(PJRT_Client_CreateViewOfDeviceBuffer_Args,
+                           is_mutable) &&
+      args->is_mutable;
+  if (is_mutable) {
+    PJRT_ASSIGN_OR_RETURN(buffer,
+                          args->client->client->CreateViewOfDeviceBuffer(
+                              args->device_buffer_ptr, shape, memory_space,
+                              std::move(on_delete_callback), stream,
+                              /*is_mutable=*/true));
+  } else {
+    PJRT_ASSIGN_OR_RETURN(buffer,
+                          args->client->client->CreateViewOfDeviceBuffer(
+                              args->device_buffer_ptr, shape, memory_space,
+                              std::move(on_delete_callback), stream));
+  }
   args->buffer = new PJRT_Buffer{std::move(buffer), args->client};
   return nullptr;
 }
@@ -1732,51 +1780,7 @@ PJRT_Error* PJRT_Device_MemoryStats(PJRT_Device_MemoryStats_Args* args) {
       args->struct_size));
   PJRT_ASSIGN_OR_RETURN(tsl::AllocatorStats stats,
                         args->device->device->GetAllocatorStats());
-
-  args->bytes_in_use = stats.bytes_in_use;
-
-  args->peak_bytes_in_use_is_set = true;
-  args->peak_bytes_in_use = stats.peak_bytes_in_use;
-  args->num_allocs_is_set = true;
-  args->num_allocs = stats.num_allocs;
-  args->largest_alloc_size_is_set = true;
-  args->largest_alloc_size = stats.largest_alloc_size;
-
-  args->bytes_limit_is_set = stats.bytes_limit.has_value();
-  if (stats.bytes_limit) {
-    args->bytes_limit = *stats.bytes_limit;
-  }
-
-  args->bytes_reserved_is_set = true;
-  args->bytes_reserved = stats.bytes_reserved;
-  args->peak_bytes_reserved_is_set = true;
-  args->peak_bytes_reserved = stats.peak_bytes_reserved;
-
-  args->bytes_reservable_limit_is_set =
-      stats.bytes_reservable_limit.has_value();
-  if (stats.bytes_reservable_limit) {
-    args->bytes_reservable_limit = *stats.bytes_reservable_limit;
-  }
-
-  args->largest_free_block_bytes_is_set = true;
-  args->largest_free_block_bytes = stats.largest_free_block_bytes;
-
-  args->pool_bytes_is_set = stats.pool_bytes.has_value();
-  if (stats.pool_bytes) {
-    args->pool_bytes = *stats.pool_bytes;
-  }
-
-  args->peak_pool_bytes_is_set = stats.peak_pool_bytes.has_value();
-  if (stats.peak_pool_bytes) {
-    args->peak_pool_bytes = *stats.peak_pool_bytes;
-  }
-
-  if (args->struct_size >= PJRT_STRUCT_SIZE(PJRT_Device_MemoryStats_Args,
-                                            peak_allocated_bytes_is_set)) {
-    args->peak_allocated_bytes_is_set = true;
-    args->peak_allocated_bytes = stats.peak_allocated_bytes;
-  }
-
+  pjrt::PopulatePjRtDeviceMemoryStats(stats, args);
   return nullptr;
 }
 
@@ -1921,10 +1925,12 @@ PJRT_Error* PJRT_LoadedExecutable_AddressableDeviceLogicalIds(
       PJRT_LoadedExecutable_AddressableDeviceLogicalIds_Args_STRUCT_SIZE,
       args->struct_size));
 
+  PJRT_RETURN_IF_ERROR(
+      args->executable->addressable_device_logical_ids.status());
   args->num_addressable_device_logical_ids =
-      args->executable->addressable_device_logical_ids.size();
+      args->executable->addressable_device_logical_ids->size();
   args->addressable_device_logical_ids =
-      args->executable->addressable_device_logical_ids.data();
+      args->executable->addressable_device_logical_ids->data();
   return nullptr;
 }
 
@@ -2193,29 +2199,33 @@ PJRT_Error* PJRT_LoadedExecutable_IsDeleted(
 
 static xla::SendCallback CSendCallbackToCpp(
     const PJRT_SendCallbackInfo& c_callback) {
+  struct SendCallback {
+    void* user_arg;
+    decltype(c_callback.send_callback) callback;
+    ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status operator()(
+        const xla::PjRtTransferMetadata& unused_metadata, xla::PjRtChunk input,
+        size_t total_size_in_bytes, bool done) const {
+      PJRT_Chunk c_chunk = ConvertFromCppChunk(std::move(input));
+      // PJRT_CallbackError creates PJRT_Error in the implementation, but
+      // using the caller's callback status code & message. This way, the
+      // caller avoids creating PJRT_Error itself, and the PJRT_Error is
+      // fully managed in the implementation layer.
+      PJRT_CallbackError c_callback_error =
+          [](PJRT_Error_Code code, const char* message, size_t message_size) {
+            return StatusToPjRtError(
+                absl::Status(static_cast<absl::StatusCode>(code),
+                             std::string(message, message_size)));
+          };
+
+      return PjrtErrorToStatus(callback(&c_chunk, &c_callback_error,
+                                        total_size_in_bytes, done, user_arg));
+    }
+  };
   return xla::SendCallback{
       c_callback.channel_id,
       // Transfer metadata is unused because PJRT C API doesn't support
       // use_major_to_minor_data_layout_for_callbacks = false
-      [user_arg = c_callback.user_arg, callback = c_callback.send_callback](
-          const xla::PjRtTransferMetadata& unused_metadata,
-          xla::PjRtChunk input, size_t total_size_in_bytes,
-          bool done) -> absl::Status {
-        PJRT_Chunk c_chunk = ConvertFromCppChunk(std::move(input));
-        // PJRT_CallbackError creates PJRT_Error in the implementation, but
-        // using the caller's callback status code & message. This way, the
-        // caller avoids creating PJRT_Error itself, and the PJRT_Error is
-        // fully managed in the implementation layer.
-        PJRT_CallbackError c_callback_error =
-            [](PJRT_Error_Code code, const char* message, size_t message_size) {
-              return StatusToPjRtError(
-                  absl::Status(static_cast<absl::StatusCode>(code),
-                               std::string(message, message_size)));
-            };
-
-        return PjrtErrorToStatus(callback(&c_chunk, &c_callback_error,
-                                          total_size_in_bytes, done, user_arg));
-      }};
+      SendCallback{c_callback.user_arg, c_callback.send_callback}};
 }
 
 // Create new libtpu C++ callbacks that calls C API callback with converted
@@ -2235,19 +2245,24 @@ static void CSendCallbackListsToCpp(
 
 static xla::RecvCallback CRecvCallbackToCpp(
     const PJRT_RecvCallbackInfo& c_callback) {
+  struct RecvCallback {
+    void* user_arg;
+    decltype(c_callback.recv_callback) callback;
+    ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()(
+        const xla::PjRtTransferMetadata& unused_metadata,
+        std::unique_ptr<xla::CopyToDeviceStream> stream) const {
+      auto c_stream = std::make_unique<PJRT_CopyToDeviceStream>();
+      c_stream->stream = std::move(stream);
+      // The callback takes the ownership of the stream and will be
+      // responsible for calling its deleter.
+      callback(c_stream.release(), user_arg);
+    }
+  };
   return xla::RecvCallback{
       c_callback.channel_id,
       // Transfer metadata is unused because PJRT C API doesn't support
       // use_major_to_minor_data_layout_for_callbacks = false
-      [user_arg = c_callback.user_arg, callback = c_callback.recv_callback](
-          const xla::PjRtTransferMetadata& unused_metadata,
-          std::unique_ptr<xla::CopyToDeviceStream> stream) {
-        auto c_stream = std::make_unique<PJRT_CopyToDeviceStream>();
-        c_stream->stream = std::move(stream);
-        // The callback takes the ownership of the stream and will be
-        // responsible for calling its deleter.
-        callback(c_stream.release(), user_arg);
-      }};
+      RecvCallback{c_callback.user_arg, c_callback.recv_callback}};
 }
 
 static void CRecvCallbackListsToCpp(
@@ -2265,27 +2280,31 @@ static void CRecvCallbackListsToCpp(
 
 static xla::HloOutputCallback CHloOutputCallbackToCpp(
     const PJRT_HloOutputCallbackInfo& c_callback) {
+  struct HloOutputCallback {
+    void* user_arg;
+    decltype(c_callback.callback) callback;
+    ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()(
+        int64_t replica_id, int64_t partition_id,
+        absl::Span<std::shared_ptr<const xla::Literal> const> literals) const {
+      for (int i = 0; i < literals.size(); ++i) {
+        const auto lit = literals[i];
+        if (lit != nullptr) {
+          absl::Span<const int64_t> dims = lit->shape().dimensions();
+          callback(replica_id, partition_id, lit->untyped_data(), dims.data(),
+                   dims.size(),
+                   pjrt::ConvertToPjRtBufferType(lit->shape().element_type()),
+                   i, user_arg);
+        } else {
+          callback(replica_id, partition_id, nullptr, nullptr, 0,
+                   PJRT_Buffer_Type::PJRT_Buffer_Type_INVALID, i, user_arg);
+        }
+      }
+    }
+  };
   xla::HloOutputCallback cb;
   cb.callback_id = c_callback.callback_id;
   cb.num_operands = c_callback.num_operands;
-  cb.callback =
-      [user_arg = c_callback.user_arg, callback = c_callback.callback](
-          int64_t replica_id, int64_t partition_id,
-          absl::Span<std::shared_ptr<const xla::Literal> const> literals) {
-        for (int i = 0; i < literals.size(); ++i) {
-          const auto lit = literals[i];
-          if (lit != nullptr) {
-            absl::Span<const int64_t> dims = lit->shape().dimensions();
-            callback(replica_id, partition_id, lit->untyped_data(), dims.data(),
-                     dims.size(),
-                     pjrt::ConvertToPjRtBufferType(lit->shape().element_type()),
-                     i, user_arg);
-          } else {
-            callback(replica_id, partition_id, nullptr, nullptr, 0,
-                     PJRT_Buffer_Type::PJRT_Buffer_Type_INVALID, i, user_arg);
-          }
-        }
-      };
+  cb.callback = HloOutputCallback{c_callback.user_arg, c_callback.callback};
   return cb;
 }
 
@@ -2298,20 +2317,40 @@ static void CHloOutputCallbacksToCpp(
   }
 }
 
-static std::vector<std::vector<xla::PjRtBuffer*>> Convert2DCBuffersToCppBuffers(
-    PJRT_Buffer* const* const* c_lists, size_t outer_size, size_t inner_size) {
-  std::vector<std::vector<xla::PjRtBuffer*>> cpp_lists;
+// Populates per-device C++ argument buffer lists in place inside an
+// InlinedVector so multi-device launches up to 8 devices avoid an outer
+// std::vector heap allocation.
+static void Populate2DCppBuffers(
+    PJRT_Buffer* const* const* c_lists, size_t outer_size, size_t inner_size,
+    absl::InlinedVector<std::vector<xla::PjRtBuffer*>, 8>& cpp_lists) {
   cpp_lists.reserve(outer_size);
-  for (int i = 0; i < outer_size; ++i) {
+  for (size_t i = 0; i < outer_size; ++i) {
     // Since this function gets called very frequently, we initialize the inner
     // vector with the correct size to avoid resizing and maximize performance.
-    cpp_lists.emplace_back(inner_size);
-    auto& inner_list = cpp_lists.back();
-    for (int j = 0; j < inner_size; ++j) {
-      inner_list[j] = c_lists[i][j]->buffer.get();
+    auto& inner_list = cpp_lists.emplace_back(inner_size);
+    if (inner_size == 0 || c_lists == nullptr) {
+      continue;
+    }
+    PJRT_Buffer* const* c_list = c_lists[i];
+    for (size_t j = 0; j < inner_size; ++j) {
+      inner_list[j] = c_list[j]->buffer.get();
     }
   }
-  return cpp_lists;
+}
+
+// Unpacks single-device C buffer pointers directly into a flat 16-element
+// InlinedVector for the execute_device path.
+static void Populate1DCppBuffers(
+    PJRT_Buffer* const* const* c_lists, size_t num_args,
+    absl::InlinedVector<xla::PjRtBuffer*, 16>& cpp_list) {
+  if (num_args == 0 || c_lists == nullptr) {
+    return;
+  }
+  cpp_list.resize(num_args);
+  PJRT_Buffer* const* c_list = c_lists[0];
+  for (size_t i = 0; i < num_args; ++i) {
+    cpp_list[i] = c_list[i]->buffer.get();
+  }
 }
 
 PJRT_Error* PJRT_LoadedExecutable_Execute(
@@ -2368,6 +2407,8 @@ PJRT_Error* PJRT_LoadedExecutable_Execute(
         args->options->use_major_to_minor_data_layout_for_callbacks;
   }
   if (args->options->num_non_donatable_input_indices > 0) {
+    options.non_donatable_input_indices.reserve(
+        args->options->num_non_donatable_input_indices);
     for (int i = 0; i < args->options->num_non_donatable_input_indices; ++i) {
       options.non_donatable_input_indices.insert(
           args->options->non_donatable_input_indices[i]);
@@ -2380,35 +2421,38 @@ PJRT_Error* PJRT_LoadedExecutable_Execute(
     options.incarnations.insert({task_id, xla::IncarnationId(incarnation_id)});
   }
 
-  std::vector<std::vector<xla::PjRtBuffer*>> cpp_argument_lists =
-      Convert2DCBuffersToCppBuffers(args->argument_lists, args->num_devices,
-                                    args->num_args);
-
-  // Set send/recv callbacks in ExecuteOptions. The callbacks
-  // should call the C callbacks provided by the caller.
-  auto cpp_send_callbacks =
-      std::make_shared<std::vector<std::vector<xla::SendCallback>>>();
+  // Set send/recv/hlo_output callbacks in ExecuteOptions. The shared_ptrs are
+  // only allocated when the corresponding callbacks are present, avoiding three
+  // heap allocations per execute call in the common case without callbacks.
+  std::shared_ptr<std::vector<std::vector<xla::SendCallback>>>
+      cpp_send_callbacks = nullptr;
   if (args->options->num_send_ops > 0) {
+    cpp_send_callbacks =
+        std::make_shared<std::vector<std::vector<xla::SendCallback>>>();
     CSendCallbackListsToCpp(args->options->send_callbacks, args->num_devices,
                             args->options->num_send_ops, *cpp_send_callbacks);
     options.send_callbacks = *cpp_send_callbacks;
     CHECK_EQ(options.send_callbacks.size(), args->num_devices);
   }
 
-  auto cpp_recv_callbacks =
-      std::make_shared<std::vector<std::vector<xla::RecvCallback>>>();
+  std::shared_ptr<std::vector<std::vector<xla::RecvCallback>>>
+      cpp_recv_callbacks = nullptr;
   if (args->options->num_recv_ops > 0) {
+    cpp_recv_callbacks =
+        std::make_shared<std::vector<std::vector<xla::RecvCallback>>>();
     CRecvCallbackListsToCpp(args->options->recv_callbacks, args->num_devices,
                             args->options->num_recv_ops, *cpp_recv_callbacks);
     options.recv_callbacks = *cpp_recv_callbacks;
     CHECK_EQ(options.recv_callbacks.size(), args->num_devices);
   }
 
-  auto cpp_hlo_output_callbacks =
-      std::make_shared<std::vector<xla::HloOutputCallback>>();
+  std::shared_ptr<std::vector<xla::HloOutputCallback>>
+      cpp_hlo_output_callbacks = nullptr;
   if (args->options->struct_size >=
       PJRT_STRUCT_SIZE(PJRT_ExecuteOptions, num_hlo_output_callbacks)) {
     if (args->options->num_hlo_output_callbacks > 0) {
+      cpp_hlo_output_callbacks =
+          std::make_shared<std::vector<xla::HloOutputCallback>>();
       CHloOutputCallbacksToCpp(args->options->hlo_output_callbacks,
                                args->options->num_hlo_output_callbacks,
                                *cpp_hlo_output_callbacks);
@@ -2417,10 +2461,13 @@ PJRT_Error* PJRT_LoadedExecutable_Execute(
   }
 
   if (args->execute_device == nullptr) {
+    absl::InlinedVector<std::vector<xla::PjRtBuffer*>, 8> cpp_argument_lists;
+    Populate2DCppBuffers(args->argument_lists, args->num_devices,
+                         args->num_args, cpp_argument_lists);
     std::vector<std::vector<std::unique_ptr<xla::PjRtBuffer>>> cpp_buffer_lists;
     if (args->device_complete_events != nullptr ||
-        !cpp_send_callbacks->empty() || !cpp_recv_callbacks->empty() ||
-        !cpp_hlo_output_callbacks->empty() || execute_context) {
+        cpp_send_callbacks != nullptr || cpp_recv_callbacks != nullptr ||
+        cpp_hlo_output_callbacks != nullptr || execute_context != nullptr) {
       std::optional<std::vector<xla::Future<>>> returned_futures;
       returned_futures.emplace();
       PJRT_ASSIGN_OR_RETURN(cpp_buffer_lists,
@@ -2431,8 +2478,8 @@ PJRT_Error* PJRT_LoadedExecutable_Execute(
       // We assume that these OnReady callbacks will fire even if
       // returned_futures is destroyed first. This is true for the
       // AsyncValue-based implementation of Future.
-      if (!cpp_send_callbacks->empty() || !cpp_recv_callbacks->empty() ||
-          !cpp_hlo_output_callbacks->empty() || options.context) {
+      if (cpp_send_callbacks != nullptr || cpp_recv_callbacks != nullptr ||
+          cpp_hlo_output_callbacks != nullptr || options.context != nullptr) {
         for (int i = 0; i < returned_futures->size(); ++i) {
           (*returned_futures)[i].OnReady(
               [cpp_send_callbacks, cpp_recv_callbacks, cpp_hlo_output_callbacks,
@@ -2470,36 +2517,47 @@ PJRT_Error* PJRT_LoadedExecutable_Execute(
           "num_devices=%i",
           args->num_devices));
     }
-    if (!cpp_send_callbacks->empty() || !cpp_recv_callbacks->empty()) {
+    if (cpp_send_callbacks != nullptr || cpp_recv_callbacks != nullptr) {
       return StatusToPjRtError(xla::Unimplemented(
           "PJRT_Executable_Execute doesn't support using send/recv callbacks "
           "with `execute_device`."));
     }
 
+    absl::InlinedVector<xla::PjRtBuffer*, 16> cpp_argument_list;
+    Populate1DCppBuffers(args->argument_lists, args->num_args,
+                         cpp_argument_list);
+
     std::vector<std::unique_ptr<xla::PjRtBuffer>> cpp_buffer_list;
     std::optional<xla::Future<>> returned_future;
-    bool fill_future = args->device_complete_events != nullptr;
+    bool fill_future = args->device_complete_events != nullptr ||
+                       cpp_hlo_output_callbacks != nullptr ||
+                       execute_context != nullptr;
     PJRT_ASSIGN_OR_RETURN(
         xla::CompileOptions compile_options,
         args->executable->get()->GetExecutable()->GetCompileOptions());
     if (compile_options.compile_portable_executable) {
-      PJRT_ASSIGN_OR_RETURN(
-          cpp_buffer_list,
-          args->executable->get()->ExecutePortable(
-              cpp_argument_lists[0], args->execute_device->device, options,
-              returned_future, fill_future));
+      PJRT_ASSIGN_OR_RETURN(cpp_buffer_list,
+                            args->executable->get()->ExecutePortable(
+                                cpp_argument_list, args->execute_device->device,
+                                options, returned_future, fill_future));
     } else {
-      PJRT_ASSIGN_OR_RETURN(
-          cpp_buffer_list,
-          args->executable->get()->ExecuteSharded(
-              cpp_argument_lists[0], args->execute_device->device, options,
-              returned_future, fill_future));
+      PJRT_ASSIGN_OR_RETURN(cpp_buffer_list,
+                            args->executable->get()->ExecuteSharded(
+                                cpp_argument_list, args->execute_device->device,
+                                options, returned_future, fill_future));
     }
     for (int i = 0; i < cpp_buffer_list.size(); ++i) {
       args->output_lists[0][i] = new PJRT_Buffer{std::move(cpp_buffer_list[i]),
                                                  args->executable->client};
     }
-    if (fill_future) {
+    if (cpp_hlo_output_callbacks != nullptr || execute_context != nullptr) {
+      returned_future->OnReady(
+          [cpp_hlo_output_callbacks, execute_context](absl::Status status) {
+            // Keep C++ callbacks and execute context alive until execution
+            // completes on the device.
+          });
+    }
+    if (args->device_complete_events != nullptr) {
       args->device_complete_events[0] =
           new PJRT_Event{std::move((*returned_future))};
     }
@@ -2991,6 +3049,7 @@ PJRT_Error* PJRT_Buffer_IncreaseExternalReferenceCount(
   PJRT_ASSIGN_OR_RETURN(
       std::unique_ptr<xla::PjRtBuffer::ExternalReference> external_reference,
       args->buffer->buffer->AcquireExternalReference());
+  absl::MutexLock lock(args->buffer->mu);
   args->buffer->external_references.push_back(std::move(external_reference));
   return nullptr;
 }
@@ -3002,14 +3061,21 @@ PJRT_Error* PJRT_Buffer_DecreaseExternalReferenceCount(
       PJRT_Buffer_DecreaseExternalReferenceCount_Args_STRUCT_SIZE,
       args->struct_size));
 
-  if (!args->buffer->external_references.empty()) {
+  // Destroy external_reference outside args->buffer->mu to avoid holding it
+  // while acquiring the underlying buffer lock.
+  std::unique_ptr<xla::PjRtBuffer::ExternalReference> external_reference;
+  {
+    absl::MutexLock lock(args->buffer->mu);
+    if (args->buffer->external_references.empty()) {
+      absl::Status status = xla::InvalidArgument(
+          "Attempting to decrease reference on a buffer with zero reference "
+          "count.");
+      return StatusToPjRtError(std::move(status));
+    }
+    external_reference = std::move(args->buffer->external_references.back());
     args->buffer->external_references.pop_back();
-    return nullptr;
   }
-  absl::Status status = xla::InvalidArgument(
-      "Attempting to decrease reference on a buffer with zero reference "
-      "count.");
-  return StatusToPjRtError(std::move(status));
+  return nullptr;
 }
 
 PJRT_Error* PJRT_Buffer_OpaqueDeviceMemoryDataPointer(
@@ -3160,16 +3226,18 @@ PJRT_Error* PJRT_Event_OnReady(PJRT_Event_OnReady_Args* args) {
       "PJRT_Event_OnReady", PJRT_Event_OnReady_Args_STRUCT_SIZE,
       args->struct_size));
 
-  PJRT_Event_OnReadyCallback callback = args->callback;
-  void* user_arg = args->user_arg;
-  auto impl_callback = [callback, user_arg](absl::Status status) -> void {
-    PJRT_Error* error = nullptr;
-    if (!status.ok()) {
-      error = StatusToPjRtError(status);
+  struct OnReadyCallback {
+    PJRT_Event_OnReadyCallback callback;
+    void* user_arg;
+    ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()(absl::Status status) const {
+      PJRT_Error* error = nullptr;
+      if (!status.ok()) {
+        error = StatusToPjRtError(status);
+      }
+      callback(error, user_arg);
     }
-    callback(error, user_arg);
   };
-  args->event->future.OnReady(impl_callback);
+  args->event->future.OnReady(OnReadyCallback{args->callback, args->user_arg});
   return nullptr;
 }
 
@@ -3290,10 +3358,10 @@ PJRT_Error* PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace(
       PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace_Args_STRUCT_SIZE,  // NOLINT (whitespace/line_length)
       args->struct_size));
 
-  xla::PrimitiveType element_type =
-      pjrt::ConvertFromPjRtBufferType(args->element_type);
-  xla::Shape input_shape =
-      xla::ShapeUtil::MakeShape(element_type, {args->dims, args->num_dims});
+  PJRT_ASSIGN_OR_RETURN(
+      xla::Shape input_shape,
+      pjrt::BuildXlaShapeFromC(args->element_type, args->dims, args->num_dims,
+                               /*layout=*/nullptr));
 
   const xla::Layout* layout_ptr = nullptr;
   xla::Layout layout;
@@ -3359,7 +3427,7 @@ PJRT_Error* PJRT_Compile(PJRT_Compile_Args* args) {
 
   PJRT_ASSIGN_OR_RETURN(auto module_or_hlo, ParsePjrtProgram(args->program));
   PJRT_ASSIGN_OR_RETURN(
-      std::unique_ptr<xla::PjRtExecutable> executable,
+      xla::PjRtExecutableRef executable,
       std::visit(absl::Overload{
                      [&](xla::MaybeOwningMlirModule module) {
                        return PjRtCompile(options, std::move(module),
@@ -3577,6 +3645,10 @@ static std::vector<PJRT_NamedValue> PopulatePjrtAttributes(
       cur_attribute.type = PJRT_NamedValue_Type::PJRT_NamedValue_kInt64;
       cur_attribute.int64_value = *int_value;
       cur_attribute.value_size = 1;
+    } else if (const bool* bool_value = std::get_if<bool>(&value)) {
+      cur_attribute.type = PJRT_NamedValue_Type::PJRT_NamedValue_kBool;
+      cur_attribute.bool_value = *bool_value;
+      cur_attribute.value_size = 1;
     } else {
       // Do not allow other types (such as
       // PJRT_NamedValue::PJRT_NamedValue_kFloat) since device attributes
@@ -3614,6 +3686,7 @@ static void PopulatePjrtClientDevices(PJRT_Client* c_client) {
            c_client->client->addressable_device_count());
 }
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 static void PopulatePjrtClientMemories(PJRT_Client* c_client) {
   absl::Span<xla::PjRtMemorySpace* const> memory_spaces =
       c_client->client->memory_spaces();
@@ -3742,8 +3815,7 @@ PJRT_Client::PJRT_Client(const PJRT_Api* api,
       client(std::move(cpp_client)),
       topology(pjrt::GetStatusOrTopologyDescription(*client)) {}
 
-PJRT_Executable::PJRT_Executable(
-    std::shared_ptr<xla::PjRtExecutable> shared_executable)
+PJRT_Executable::PJRT_Executable(xla::PjRtExecutableRef shared_executable)
     : shared_executable(std::move(shared_executable)),
       fingerprint(this->shared_executable->FingerprintExecutable()) {
   executable = this->shared_executable.get();
@@ -3756,15 +3828,19 @@ PJRT_Executable::PJRT_Executable(xla::PjRtExecutable* unowned_executable)
 static void PopulatePjrtExecutableAddressableDeviceLogicalIds(
     PJRT_LoadedExecutable* executable) {
   CHECK(executable->client != nullptr) << ": client was null";
-  absl::Span<const xla::PjRtLoadedExecutable::LogicalDeviceIds> cpp_ids =
-      executable->get()->addressable_device_logical_ids();
+  absl::StatusOr<absl::Span<const xla::PjRtLoadedExecutable::LogicalDeviceIds>>
+      cpp_ids = executable->get()->addressable_device_logical_ids();
+  if (!cpp_ids.ok()) {
+    executable->addressable_device_logical_ids = cpp_ids.status();
+    return;
+  }
 
-  std::vector<PJRT_LogicalDeviceIds>& exec_ids =
-      executable->addressable_device_logical_ids;
-  exec_ids.reserve(cpp_ids.size());
-  for (const auto& id : cpp_ids) {
+  std::vector<PJRT_LogicalDeviceIds> exec_ids;
+  exec_ids.reserve(cpp_ids->size());
+  for (const auto& id : *cpp_ids) {
     exec_ids.push_back(PJRT_LogicalDeviceIds{id.replica, id.partition});
   }
+  executable->addressable_device_logical_ids = std::move(exec_ids);
 }
 
 PJRT_LoadedExecutable::PJRT_LoadedExecutable(

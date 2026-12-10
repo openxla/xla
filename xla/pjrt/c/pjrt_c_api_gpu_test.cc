@@ -59,6 +59,8 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_gpu_internal.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
 #include "xla/pjrt/c/pjrt_c_api_layouts_extension.h"
+#include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
+#include "xla/pjrt/c/pjrt_c_api_raw_buffer_external.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/c/pjrt_c_api_test.h"
 #include "xla/pjrt/c/pjrt_c_api_test_base.h"
@@ -157,6 +159,7 @@ TEST_F(PjrtCApiGpuTest, CreateViewOfDeviceBuffer) {
   create_view_args.layout = &(c_layout_data.c_layout);
   create_view_args.device = device_args.device;
   create_view_args.memory = nullptr;
+  create_view_args.is_mutable = false;
   std::function<void()> on_delete_callback = []() mutable {};
   create_view_args.on_delete_callback_arg =
       new std::function(on_delete_callback);
@@ -199,6 +202,26 @@ TEST_F(PjrtCApiGpuTest, CreateViewOfDeviceBuffer) {
   EXPECT_TRUE(xla::LiteralTestUtil::Equal(
       xla::LiteralUtil::CreateR1<float>(float_data), *literal));
 }
+
+TEST_F(PjrtCApiGpuTest, DeviceGetAttributesIncludesDmaBufSupported) {
+  ASSERT_GE(client_->addressable_devices.size(), 1);
+  PJRT_Device_GetAttributes_Args args;
+  args.struct_size = PJRT_Device_GetAttributes_Args_STRUCT_SIZE;
+  args.extension_start = nullptr;
+  args.device = client_->addressable_devices[0];
+  PJRT_Error* const error = api_->PJRT_Device_GetAttributes(&args);
+  ASSERT_THAT(error, IsNull()) << GetErrorMessage(error, api_);
+  absl::Cleanup delete_attrs = [&] {
+    args.attributes_deleter(args.device_attributes);
+  };
+
+  absl::flat_hash_map<std::string, xla::PjRtValueType> attributes =
+      ConvertFromPjRtNamedValueList(args.attributes, args.num_attributes);
+  const auto it = attributes.find("dma_buf_supported");
+  ASSERT_NE(it, attributes.end());
+  EXPECT_NE(std::get_if<bool>(&it->second), nullptr);
+}
+
 class PjrtCApiGpuTransferManagerTest : public PjrtCApiGpuTest {
  public:
   ~PjrtCApiGpuTransferManagerTest() override {
@@ -285,6 +308,152 @@ class PjrtCApiGpuExecutableTest : public PjrtCApiGpuTest {
 
   ~PjrtCApiGpuExecutableTest() override { executable_.reset(); }
 };
+
+class PjrtCApiGpuRawBufferTest : public PjrtCApiGpuTest {
+ protected:
+  void SetUp() override {
+    extension_ = pjrt::FindExtension<PJRT_RawBuffer_Extension>(
+        api_, PJRT_Extension_Type::PJRT_Extension_Type_RawBuffer);
+    ASSERT_NE(extension_, nullptr);
+  }
+
+  ~PjrtCApiGpuRawBufferTest() override {
+    for (PJRT_RawBuffer* raw_buffer : raw_buffers_) {
+      PjRtCApiRawBuffer_Destroy(api_, extension_, raw_buffer);
+    }
+  }
+
+  // Returns a raw alias of `buffer`. The fixture destroys the alias.
+  absl::StatusOr<PJRT_RawBuffer*> CreateRawAlias(PJRT_Buffer* buffer) {
+    absl::StatusOr<PJRT_RawBuffer*> raw_buffer =
+        PjRtCApiBuffer_CreateRawAliasOfBuffer(api_, extension_, buffer);
+    if (raw_buffer.ok()) {
+      raw_buffers_.push_back(*raw_buffer);
+    }
+    return raw_buffer;
+  }
+
+  PJRT_RawBuffer_Extension* extension_ = nullptr;
+  std::vector<PJRT_RawBuffer*> raw_buffers_;
+};
+
+TEST_F(PjrtCApiGpuRawBufferTest, GetOnDeviceSizeInBytes) {
+  std::vector<float> float_data(256);
+  absl::c_iota(float_data, 41.0f);
+  xla::Shape shape = xla::ShapeUtil::MakeShape(xla::F32, {256});
+  auto [buffer, buffer_future] = create_buffer_from_data(float_data, shape);
+  ASSERT_OK(buffer_future.Await());
+  ASSERT_OK_AND_ASSIGN(PJRT_RawBuffer * raw_buffer,
+                       CreateRawAlias(buffer.get()));
+
+  EXPECT_EQ(
+      PjRtCApiRawBuffer_GetOnDeviceSizeInBytes(api_, extension_, raw_buffer),
+      float_data.size() * sizeof(float));
+}
+
+TEST_F(PjrtCApiGpuRawBufferTest, GetMemorySpace) {
+  auto [buffer, buffer_future] = create_iota_buffer();
+  ASSERT_OK(buffer_future.Await());
+  ASSERT_OK_AND_ASSIGN(PJRT_RawBuffer * raw_buffer,
+                       CreateRawAlias(buffer.get()));
+
+  EXPECT_NE(PjRtCApiRawBuffer_GetMemorySpace(api_, extension_, raw_buffer),
+            nullptr);
+}
+
+TEST_F(PjrtCApiGpuRawBufferTest, CopyToAndFromDevice) {
+  std::vector<float> float_data(1024);
+  absl::c_iota(float_data, 41.0f);
+  xla::Shape shape = xla::ShapeUtil::MakeShape(xla::F32, {1024});
+  auto [buffer, buffer_future] = create_buffer_from_data(float_data, shape);
+  ASSERT_OK(buffer_future.Await());
+  ASSERT_OK_AND_ASSIGN(PJRT_RawBuffer * raw_buffer,
+                       CreateRawAlias(buffer.get()));
+
+  // Overwrites elements [256, 512) and reads back two ranges.
+  constexpr int64_t kChunkElements = 256;
+  constexpr int64_t kChunkBytes = kChunkElements * sizeof(float);
+  std::vector<float> src(kChunkElements);
+  absl::c_iota(src, 2000.0f);
+  std::vector<float> overwritten(kChunkElements);
+  std::vector<float> untouched(kChunkElements);
+  EXPECT_OK(PjRtCApiRawBuffer_CopyRawHostToDevice(
+                api_, extension_, raw_buffer, src.data(),
+                /*offset=*/kChunkBytes, kChunkBytes)
+                .Await());
+  EXPECT_OK(PjRtCApiRawBuffer_CopyRawDeviceToHost(
+                api_, extension_, raw_buffer, overwritten.data(),
+                /*offset=*/kChunkBytes, kChunkBytes)
+                .Await());
+  EXPECT_OK(PjRtCApiRawBuffer_CopyRawDeviceToHost(
+                api_, extension_, raw_buffer, untouched.data(),
+                /*offset=*/3 * kChunkBytes, kChunkBytes)
+                .Await());
+
+  EXPECT_EQ(overwritten, src);
+  EXPECT_THAT(untouched,
+              ElementsAreArray(float_data.begin() + 3 * kChunkElements,
+                               float_data.end()));
+}
+
+// A view of device memory that the client did not allocate is how a caller
+// hands another framework's GPU tensor to PJRT.
+TEST_F(PjrtCApiGpuRawBufferTest, CopyFromViewOfDeviceBuffer) {
+  auto [buffer, buffer_future] = create_iota_buffer();
+  ASSERT_OK(buffer_future.Await());
+  PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args device_buffer_ptr_args;
+  device_buffer_ptr_args.struct_size =
+      PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args_STRUCT_SIZE;
+  device_buffer_ptr_args.extension_start = nullptr;
+  device_buffer_ptr_args.buffer = buffer.get();
+  ASSERT_THAT(
+      api_->PJRT_Buffer_OpaqueDeviceMemoryDataPointer(&device_buffer_ptr_args),
+      IsNull());
+  PJRT_Buffer_Device_Args device_args;
+  device_args.struct_size = PJRT_Buffer_Device_Args_STRUCT_SIZE;
+  device_args.extension_start = nullptr;
+  device_args.buffer = buffer.get();
+  ASSERT_THAT(api_->PJRT_Buffer_Device(&device_args), IsNull());
+
+  xla::Shape shape = xla::ShapeUtil::MakeShape(xla::F32, {4});
+  pjrt::BufferMemoryLayoutData c_layout_data;
+  ASSERT_OK_AND_ASSIGN(c_layout_data,
+                       pjrt::ConvertToBufferMemoryLayoutData(shape.layout()));
+  PJRT_Client_CreateViewOfDeviceBuffer_Args create_view_args;
+  create_view_args.struct_size =
+      PJRT_Client_CreateViewOfDeviceBuffer_Args_STRUCT_SIZE;
+  create_view_args.extension_start = nullptr;
+  create_view_args.client = client_;
+  create_view_args.device_buffer_ptr = device_buffer_ptr_args.device_memory_ptr;
+  create_view_args.dims = shape.dimensions().data();
+  create_view_args.num_dims = shape.dimensions().size();
+  create_view_args.element_type =
+      pjrt::ConvertToPjRtBufferType(shape.element_type());
+  create_view_args.layout = &(c_layout_data.c_layout);
+  create_view_args.device = device_args.device;
+  create_view_args.memory = nullptr;
+  create_view_args.is_mutable = false;
+  create_view_args.on_delete_callback = nullptr;
+  create_view_args.on_delete_callback_arg = nullptr;
+  create_view_args.stream = reinterpret_cast<intptr_t>(nullptr);
+  ASSERT_THAT(api_->PJRT_Client_CreateViewOfDeviceBuffer(&create_view_args),
+              IsNull());
+  std::unique_ptr<PJRT_Buffer, ::pjrt::PJRT_BufferDeleter> view_buffer(
+      create_view_args.buffer, ::pjrt::MakeBufferDeleter(api_));
+  ASSERT_OK_AND_ASSIGN(PJRT_RawBuffer * raw_buffer,
+                       CreateRawAlias(view_buffer.get()));
+
+  std::vector<float> dst(4);
+  EXPECT_OK(PjRtCApiRawBuffer_CopyRawDeviceToHost(api_, extension_, raw_buffer,
+                                                  dst.data(), /*offset=*/0,
+                                                  dst.size() * sizeof(float))
+                .Await());
+
+  // create_iota_buffer() holds {41, 42, 43, 44}.
+  std::vector<float> expected(4);
+  absl::c_iota(expected, 41.0f);
+  EXPECT_EQ(dst, expected);
+}
 
 TEST_F(PjrtCApiGpuExecutableTest, GetCompiledMemoryStats) {
   auto executable = PjrtCApiTestBase::GetExecutable(executable_.get(), api_);
@@ -713,6 +882,9 @@ TEST(PjrtCApiGpuAllocatorTest, ValidOptionsParsing) {
     if (allocator_option == "bfc" || allocator_option == "cuda_async") {
       options["memory_fraction"] = 0.5f;
     }
+    if (allocator_option == "bfc") {
+      options["memory_fraction_policy"] = static_cast<std::string>("0.5-0.9");
+    }
     if (allocator_option == "cuda_async") {
       options["preallocate"] = true;
     }
@@ -778,6 +950,66 @@ TEST(PjrtCApiGpuAllocatorTest, InvalidAllocatorOptionsParsing) {
                   "Allocator invalid_allocator not supported for PJRT GPU "
                   "plugin. Supported allocator options are: 'default', "
                   "'platform', 'bfc', 'cuda_async', 'vmm' and 'address'."));
+
+  PJRT_Error_Destroy_Args error_destroy_args;
+  error_destroy_args.struct_size = PJRT_Error_Destroy_Args_STRUCT_SIZE;
+  error_destroy_args.extension_start = nullptr;
+  error_destroy_args.error = error;
+
+  api->PJRT_Error_Destroy(&error_destroy_args);
+}
+
+TEST(PjrtCApiGpuAllocatorTest, MemoryFractionPolicies) {
+  const PJRT_Api* api = GetPjrtApi();
+  for (const char* policy : {"0.01", "0.01+", "0.01-0.02", "0.01-0.01"}) {
+    SCOPED_TRACE(policy);
+    absl::flat_hash_map<std::string, xla::PjRtValueType> options = {
+        {"allocator", std::string("bfc")},
+        {"visible_devices", std::vector<int64_t>{0}},
+        {"memory_fraction_policy", std::string(policy)},
+    };
+    ASSERT_OK_AND_ASSIGN(std::vector<PJRT_NamedValue> c_options,
+                         ConvertToPjRtNamedValueList(options));
+    PJRT_Client_Create_Args create_args = {};
+    create_args.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
+    create_args.create_options = c_options.data();
+    create_args.num_options = c_options.size();
+    std::unique_ptr<PJRT_Error, PJRT_ErrorDeleter> error(
+        api->PJRT_Client_Create(&create_args), MakeErrorDeleter(api));
+    std::unique_ptr<PJRT_Client, PJRT_ClientDeleter> client(
+        create_args.client, MakeClientDeleter(api));
+    ASSERT_EQ(error, nullptr) << GetErrorMessage(error.get(), api);
+    ASSERT_NE(client, nullptr);
+  }
+}
+
+TEST(PjrtCApiGpuAllocatorTest, InvalidMemoryFractionPolicyRejected) {
+  auto api = GetPjrtApi();
+  absl::flat_hash_map<std::string, xla::PjRtValueType> options = {
+      {"allocator", static_cast<std::string>("bfc")},
+      {"memory_fraction_policy", static_cast<std::string>("0.9-0.5")},
+  };
+  ASSERT_OK_AND_ASSIGN(std::vector<PJRT_NamedValue> c_options,
+                       ::pjrt::ConvertToPjRtNamedValueList(options));
+  PJRT_Client_Create_Args create_arg;
+  create_arg.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
+  create_arg.extension_start = nullptr;
+  create_arg.client = nullptr;
+  create_arg.create_options = c_options.data();
+  create_arg.num_options = c_options.size();
+  create_arg.kv_get_callback = nullptr;
+  create_arg.kv_get_user_arg = nullptr;
+  create_arg.kv_try_get_callback = nullptr;
+  create_arg.kv_try_get_user_arg = nullptr;
+  create_arg.kv_put_callback = nullptr;
+  create_arg.kv_put_user_arg = nullptr;
+  PJRT_Error* error = api->PJRT_Client_Create(&create_arg);
+  EXPECT_NE(error, nullptr);
+  EXPECT_THAT(::pjrt::PjrtErrorToStatus(error, api),
+              absl_testing::StatusIs(
+                  absl::StatusCode::kInvalidArgument,
+                  HasSubstr("memory_fraction_policy: Invalid memory fraction "
+                            "\"0.9-0.5\"")));
 
   PJRT_Error_Destroy_Args error_destroy_args;
   error_destroy_args.struct_size = PJRT_Error_Destroy_Args_STRUCT_SIZE;
@@ -970,9 +1202,10 @@ TEST(PjrtCApiGpuExtensionTest,
   PJRT_Error* error = api->PJRT_Client_Create(&create_arg);
   EXPECT_EQ(error, nullptr) << GetErrorMessage(error, api);
 
-  auto* gpu_client = absl::down_cast<xla::PjRtStreamExecutorRawClient*>(
+  auto* gpu_client =
       absl::down_cast<xla::CommonPjRtClient*>(create_arg.client->client.get())
-          ->raw_client());
+          ->raw_client()
+          ->down_cast<xla::PjRtStreamExecutorRawClient>();
   std::vector<float> data(4, 0.0f);
   EXPECT_TRUE(gpu_client->ShouldStageHostToDeviceTransfers(
       data.data(), sizeof(float) * data.size()));
@@ -1011,9 +1244,10 @@ TEST(PjrtCApiGpuExtensionTest,
   PJRT_Error* error = api->PJRT_Client_Create(&create_arg);
   EXPECT_EQ(error, nullptr) << GetErrorMessage(error, api);
 
-  auto* gpu_client = absl::down_cast<xla::PjRtStreamExecutorRawClient*>(
+  auto* gpu_client =
       absl::down_cast<xla::CommonPjRtClient*>(create_arg.client->client.get())
-          ->raw_client());
+          ->raw_client()
+          ->down_cast<xla::PjRtStreamExecutorRawClient>();
   std::vector<float> data(4, 0.0f);
   EXPECT_FALSE(gpu_client->ShouldStageHostToDeviceTransfers(
       data.data(), sizeof(float) * data.size()));
@@ -1059,31 +1293,63 @@ TEST(PJRTGpuDeviceTopologyTest, CreateGpuTopology) {
   EXPECT_EQ(destroy_error, nullptr) << GetErrorMessage(destroy_error, pjrt_api);
 }
 
+TEST(PJRTGpuDeviceTopologyTest, CreateGpuTopologyWithVisibleDevices) {
+  const PJRT_Api* pjrt_api = gpu_plugin::GetGpuPjrtApi();
+
+  absl::flat_hash_map<std::string, xla::PjRtValueType> options = {
+      {"visible_devices", std::vector<int64_t>{0}},
+  };
+  ASSERT_OK_AND_ASSIGN(std::vector<PJRT_NamedValue> c_options,
+                       ::pjrt::ConvertToPjRtNamedValueList(options));
+
+  PJRT_TopologyDescription_Create_Args args;
+  args.struct_size = PJRT_TopologyDescription_Create_Args_STRUCT_SIZE;
+  args.extension_start = nullptr;
+  args.topology = nullptr;
+  args.num_options = c_options.size();
+  args.create_options = c_options.data();
+
+  PJRT_Error* error = pjrt_api->PJRT_TopologyDescription_Create(&args);
+  ASSERT_EQ(error, nullptr) << GetErrorMessage(error, pjrt_api);
+
+  ASSERT_NE(args.topology, nullptr);
+  EXPECT_EQ(args.topology->topology->DeviceDescriptions().size(), 1);
+
+  PJRT_TopologyDescription_Destroy_Args destroy_args;
+  destroy_args.struct_size = PJRT_TopologyDescription_Destroy_Args_STRUCT_SIZE;
+  destroy_args.extension_start = nullptr;
+  destroy_args.topology = args.topology;
+  PJRT_Error* destroy_error =
+      pjrt_api->PJRT_TopologyDescription_Destroy(&destroy_args);
+  EXPECT_EQ(destroy_error, nullptr) << GetErrorMessage(destroy_error, pjrt_api);
+}
+
 constexpr char const* kTargetConfigString = R"(gpu_device_info {
   threads_per_block_limit: 1024
   threads_per_warp: 32
   shared_memory_per_block: 49152
-  shared_memory_per_core: 98304
+  shared_memory_per_core: 167936
   threads_per_core_limit: 2048
-  core_count: 80
+  core_count: 108
   fpus_per_core: 64
   block_dim_limit_x: 2147483647
   block_dim_limit_y: 65535
   block_dim_limit_z: 65535
-  memory_bandwidth: 898048000000
-  l2_cache_size: 6291456
-  clock_rate_ghz: 1.53
-  device_memory_size: 34072559616
-  shared_memory_per_block_optin: 98304
+  memory_bandwidth: 2039040000000
+  l2_cache_size: 41943040
+  clock_rate_ghz: 1.41
+  device_memory_size: 85100068864
+  shared_memory_per_block_optin: 166912
   cuda_compute_capability {
-    major: 7
+    major: 8
   }
   registers_per_core_limit: 65536
   registers_per_block_limit: 65536
   dnn_version: "9.3.0"
 }
 platform_name: "CUDA"
-device_description_str: "Tesla V100-SXM2-32GB"
+device_description_str: "NVIDIA A100-SXM4-80GB"
+runtime_version { major: 13 minor: 4 patch: 0 }
 )";
 
 constexpr char const* kHostTargetMachineOptionsString =
@@ -1098,8 +1364,8 @@ TEST(PJRTGpuDeviceTopologyTest, CreateExplicitGpuTopologyAndTargetConfig) {
       {"host_target_machine_options",
        static_cast<std::string>(kHostTargetMachineOptionsString)},
   };
-  TF_ASSERT_OK_AND_ASSIGN(std::vector<PJRT_NamedValue> c_options,
-                          ::pjrt::ConvertToPjRtNamedValueList(options));
+  ASSERT_OK_AND_ASSIGN(std::vector<PJRT_NamedValue> c_options,
+                       ::pjrt::ConvertToPjRtNamedValueList(options));
 
   PJRT_TopologyDescription_Create_Args args;
   args.struct_size = PJRT_TopologyDescription_Create_Args_STRUCT_SIZE;
@@ -1122,10 +1388,11 @@ TEST(PJRTGpuDeviceTopologyTest, CreateExplicitGpuTopologyAndTargetConfig) {
               (pjrt_topology->topology->platform_id() == xla::OneapiId() &&
                pjrt_topology->topology->platform_name() == xla::OneapiName()));
 
+  EXPECT_EQ(pjrt_topology->topology->platform_version(), "cuda 13040");
   EXPECT_EQ(pjrt_topology->topology->ProcessCount().value(), 16 * 2);
   EXPECT_EQ(pjrt_topology->topology->DeviceDescriptions().size(), 16 * 2 * 4);
   EXPECT_EQ(pjrt_topology->topology->DeviceDescriptions()[0]->device_kind(),
-            "Tesla V100-SXM2-32GB");
+            "NVIDIA A100-SXM4-80GB");
   for (int i = 0; i < pjrt_topology->topology->DeviceDescriptions().size() - 1;
        ++i) {
     EXPECT_EQ(pjrt_topology->topology->DeviceDescriptions()[i]->id(), i);
@@ -1254,7 +1521,7 @@ TEST(PJRTGpuDeviceTopologyTest, GetDefaultLayout) {
 void TestCustomCallV2() {}
 
 TEST(PjrtCApiGpuExtensionTest, CustomCallUntyped) {
-  PJRT_Gpu_Register_Custom_Call_Args args;
+  PJRT_Gpu_Register_Custom_Call_Args args{};
   args.struct_size = PJRT_Gpu_Register_Custom_Call_Args_STRUCT_SIZE;
   std::string function_name = "untyped_function_name";
   args.function_name = function_name.c_str();
@@ -1287,7 +1554,7 @@ TEST(PjrtCApiGpuExtensionTest, CustomCallTyped) {
   static constexpr auto* noop = +[] { return xla::ffi::Error::Success(); };
   XLA_FFI_DEFINE_HANDLER(kNoop, noop, xla::ffi::Ffi::Bind());
 
-  PJRT_Gpu_Register_Custom_Call_Args args;
+  PJRT_Gpu_Register_Custom_Call_Args args{};
   args.struct_size = PJRT_Gpu_Register_Custom_Call_Args_STRUCT_SIZE;
   std::string function_name = "typed_function_name";
   args.function_name = function_name.c_str();
@@ -1331,7 +1598,7 @@ TEST(PjrtCApiGpuExtensionTest, CustomCallTypedWithTraits) {
   static constexpr auto* noop = +[] { return xla::ffi::Error::Success(); };
   XLA_FFI_DEFINE_HANDLER(kNoop, noop, xla::ffi::Ffi::Bind());
 
-  PJRT_Gpu_Register_Custom_Call_Args args;
+  PJRT_Gpu_Register_Custom_Call_Args args{};
   args.struct_size = PJRT_Gpu_Register_Custom_Call_Args_STRUCT_SIZE;
   std::string function_name = "typed_function_name_with_traits";
   args.function_name = function_name.c_str();
@@ -1364,7 +1631,7 @@ TEST(PjrtCApiGpuExtensionTest, CustomCallPreV3StructSizeIgnoresTraits) {
   static constexpr auto* noop = +[] { return xla::ffi::Error::Success(); };
   XLA_FFI_DEFINE_HANDLER(kNoop, noop, xla::ffi::Ffi::Bind());
 
-  PJRT_Gpu_Register_Custom_Call_Args args;
+  PJRT_Gpu_Register_Custom_Call_Args args{};
   // Pre-v3 args struct size: `traits` is not part of the struct the caller
   // passed, so custom_call must not read it (treats it as 0) even though the
   // field happens to be set in memory below.
@@ -1394,12 +1661,80 @@ TEST(PjrtCApiGpuExtensionTest, CustomCallPreV3StructSizeIgnoresTraits) {
             0);
 }
 
+TEST(PjrtCApiGpuExtensionTest, CustomCallTypedWithRecord) {
+  static constexpr auto* noop = +[] { return xla::ffi::Error::Success(); };
+  XLA_FFI_DEFINE_HANDLER(kExecute, noop, xla::ffi::Ffi::Bind());
+  XLA_FFI_DEFINE_HANDLER(kRecord, noop, xla::ffi::Ffi::BindRecord());
+
+  PJRT_Gpu_Register_Custom_Call_Args args{};
+  args.struct_size = PJRT_Gpu_Register_Custom_Call_Args_STRUCT_SIZE;
+  std::string function_name = "typed_function_name_with_record";
+  args.function_name = function_name.c_str();
+  args.function_name_size = function_name.size();
+  args.api_version = 1;
+  args.handler_execute = reinterpret_cast<void*>(kExecute);
+  args.handler_record = reinterpret_cast<void*>(kRecord);
+  args.traits = XLA_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE;
+
+  const PJRT_Api* api = GetPjrtApi();
+  const PJRT_Gpu_Custom_Call* ext = FindGpuCustomCallExtension(api);
+  ASSERT_NE(ext, nullptr);
+  ASSERT_GE(ext->base.struct_size,
+            PJRT_STRUCT_SIZE(PJRT_Gpu_Custom_Call, custom_call_handles_record));
+  ASSERT_TRUE(ext->custom_call_handles_record);
+  PJRT_Error* error = ext->custom_call(&args);
+  ASSERT_EQ(error, nullptr) << GetErrorMessage(error, api);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto registration,
+      xla::ffi::FindHandler(function_name, stream_executor::GpuPlatformName()));
+  EXPECT_EQ(registration.bundle.execute, kExecute);
+  EXPECT_EQ(registration.bundle.record, kRecord);
+  EXPECT_EQ(registration.metadata.traits &
+                XLA_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE,
+            XLA_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE);
+}
+
+TEST(PjrtCApiGpuExtensionTest, CustomCallPreV4StructSizeIgnoresRecord) {
+  static constexpr auto* noop = +[] { return xla::ffi::Error::Success(); };
+  XLA_FFI_DEFINE_HANDLER(kExecute, noop, xla::ffi::Ffi::Bind());
+  XLA_FFI_DEFINE_HANDLER(kRecord, noop, xla::ffi::Ffi::BindRecord());
+
+  PJRT_Gpu_Register_Custom_Call_Args args{};
+  args.struct_size =
+      PJRT_STRUCT_SIZE(PJRT_Gpu_Register_Custom_Call_Args, traits);
+  std::string function_name = "typed_function_name_pre_v4_record";
+  args.function_name = function_name.c_str();
+  args.function_name_size = function_name.size();
+  args.api_version = 1;
+  args.handler_execute = reinterpret_cast<void*>(kExecute);
+  // This field is outside the caller's declared struct size and must be
+  // ignored.
+  args.handler_record = reinterpret_cast<void*>(kRecord);
+  args.traits = XLA_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE;
+
+  const PJRT_Api* api = GetPjrtApi();
+  const PJRT_Gpu_Custom_Call* ext = FindGpuCustomCallExtension(api);
+  ASSERT_NE(ext, nullptr);
+  PJRT_Error* error = ext->custom_call(&args);
+  ASSERT_EQ(error, nullptr) << GetErrorMessage(error, api);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto registration,
+      xla::ffi::FindHandler(function_name, stream_executor::GpuPlatformName()));
+  EXPECT_EQ(registration.bundle.execute, kExecute);
+  EXPECT_EQ(registration.bundle.record, nullptr);
+  EXPECT_EQ(registration.metadata.traits &
+                XLA_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE,
+            XLA_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE);
+}
+
 // The legacy (api_version 0) registry cannot carry traits, so a non-zero
 // traits value is ignored rather than rejected -- real callers (e.g. the JAX
 // CUDA plugin) register untyped handlers with traits set, and erroring would
 // break their plugin initialization.
 TEST(PjrtCApiGpuExtensionTest, CustomCallUntypedIgnoresTraits) {
-  PJRT_Gpu_Register_Custom_Call_Args args;
+  PJRT_Gpu_Register_Custom_Call_Args args{};
   args.struct_size = PJRT_Gpu_Register_Custom_Call_Args_STRUCT_SIZE;
   std::string function_name = "untyped_function_name_with_traits";
   args.function_name = function_name.c_str();
@@ -1427,7 +1762,7 @@ TEST(PjrtCApiGpuExtensionTest,
   static constexpr auto* noop = +[] { return xla::ffi::Error::Success(); };
   XLA_FFI_DEFINE_HANDLER(kNoop, noop, xla::ffi::Ffi::Bind());
 
-  PJRT_Gpu_Register_Custom_Call_Args args;
+  PJRT_Gpu_Register_Custom_Call_Args args{};
   args.struct_size = PJRT_Gpu_Register_Custom_Call_Args_STRUCT_SIZE;
   std::string function_name = "duplicate_fn_with_conflicting_traits";
   args.function_name = function_name.c_str();

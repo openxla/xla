@@ -39,7 +39,7 @@ limitations under the License.
 #include "xla/core/collectives/rank_id.h"
 #include "xla/hlo/ir/collective_op_group_mode.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/stream.h"
@@ -62,11 +62,6 @@ SendThunk::SendThunk(ThunkInfo thunk_info, const P2PConfig& config,
     : CollectiveThunk(Thunk::kSend, thunk_info, {buffer}, CommunicationId(1)),
       config_(config),
       hlo_name_(instr_name) {}
-
-absl::Status SendThunk::Initialize(const InitializeParams& params) {
-  ABSL_RETURN_IF_ERROR(CollectiveThunk::Initialize(params));
-  return absl::OkStatus();
-}
 
 absl::StatusOr<const se::CommandBuffer::Command*> SendThunk::Record(
     const ExecuteParams& execute_params, const RecordParams& record_params,

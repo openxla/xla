@@ -20,12 +20,15 @@ limitations under the License.
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_module_metadata.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/stack_frames.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/hlo_verifier.h"
@@ -35,7 +38,9 @@ limitations under the License.
 namespace xla {
 namespace {
 
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::UnorderedElementsAre;
 using ::tsl::testing::IsOkAndHolds;
 using ::tsl::testing::StatusIs;
 
@@ -487,6 +492,164 @@ ENTRY shared_entry {
   HloVerifier verifier(/*layout_sensitive=*/false,
                        /*allow_mixed_precision=*/false);
   EXPECT_TRUE(verifier.Run(main_module.get()).status().ok());
+}
+
+TEST_F(HloModuleStitcherTest, StitcherPreservesMetadataAndInternsStackFrames) {
+  const char* main_hlo_string = R"(
+HloModule main
+
+FileNames
+1 "main.py"
+
+FunctionNames
+1 "outer_fn"
+
+FileLocations
+1 {file_name_id=1 function_name_id=1 line=10 end_line=10 column=1 end_column=5}
+
+StackFrames
+1 {file_location_id=1 parent_frame_id=1}
+
+ENTRY main {
+  param0 = f32[100] parameter(0)
+  ROOT custom-call = f32[100] custom-call(param0),
+    custom_call_target="_xla_multi_module_call",
+    backend_config="optimized_sub_module",
+    api_version=API_VERSION_TYPED_FFI,
+    frontend_attributes={inlineable="false"},
+    metadata={op_name="outer_call" stack_frame_id=1}
+}
+)";
+
+  const char* sub_hlo_string = R"(
+HloModule optimized_sub_module
+
+FileNames
+1 "main.py"
+2 "sub.py"
+
+FunctionNames
+1 "outer_fn"
+2 "inner_fn"
+
+FileLocations
+1 {file_name_id=1 function_name_id=1 line=10 end_line=10 column=1 end_column=5}
+2 {file_name_id=2 function_name_id=2 line=20 end_line=20 column=1 end_column=5}
+
+StackFrames
+1 {file_location_id=1 parent_frame_id=1}
+2 {file_location_id=2 parent_frame_id=2}
+
+ENTRY sub_entry {
+  param0 = f32[100] parameter(0)
+  ROOT add = f32[100] add(param0, param0),
+    metadata={op_name="inner_add" stack_frame_id=2}
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto main_module,
+                       ParseAndReturnVerifiedModule(main_hlo_string));
+  ASSERT_OK_AND_ASSIGN(auto sub_module,
+                       ParseAndReturnVerifiedModule(sub_hlo_string));
+
+  absl::flat_hash_map<std::string, HloModule*> optimized_modules;
+  optimized_modules["optimized_sub_module"] = sub_module.get();
+
+  HloModuleStitcher stitcher(optimized_modules);
+  EXPECT_THAT(stitcher.Run(main_module.get()),
+              absl_testing::IsOkAndHolds(true));
+
+  HloInstruction* root_call =
+      main_module->entry_computation()->root_instruction();
+  ASSERT_EQ(root_call->opcode(), HloOpcode::kCall);
+  EXPECT_EQ(root_call->metadata().op_name(), "outer_call");
+  EXPECT_EQ(root_call->metadata().stack_frame_id(), 1);
+
+  HloInstruction* stitched_add = root_call->to_apply()->root_instruction();
+  StackFrameId add_frame_id{stitched_add->metadata().stack_frame_id()};
+  EXPECT_EQ(add_frame_id, StackFrameId{2});
+  HloStackFrame add_frame =
+      main_module->stack_frames().GetStackFrame(add_frame_id);
+  EXPECT_EQ(add_frame.file_name, "sub.py");
+  EXPECT_EQ(add_frame.function_name, "inner_fn");
+  EXPECT_EQ(add_frame.line, 20);
+  EXPECT_EQ(add_frame.parent_frame_id, StackFrameId{1});
+}
+
+TEST_F(HloModuleStitcherTest, StitcherPreservesControlDependencies) {
+  constexpr absl::string_view kMainHlo = R"hlo(
+HloModule main_module
+
+ENTRY main {
+  p0 = f32[4,8]{1,0} parameter(0)
+  pred_op = f32[4,8]{1,0} negate(p0)
+  call_same = f32[4,8]{1,0} custom-call(p0),
+      custom_call_target="_xla_multi_module_call",
+      backend_config="sub_same_layout",
+      control-predecessors={pred_op}
+  call_relayout = f32[4,8]{1,0} custom-call(p0),
+      custom_call_target="_xla_multi_module_call",
+      backend_config="sub_other_layout",
+      control-predecessors={pred_op}
+  succ_op = f32[4,8]{1,0} add(p0, p0),
+      control-predecessors={call_same, call_relayout}
+  ROOT out = (f32[4,8]{1,0}, f32[4,8]{1,0}, f32[4,8]{1,0}, f32[4,8]{1,0})
+      tuple(pred_op, call_same, call_relayout, succ_op)
+}
+)hlo";
+
+  constexpr absl::string_view kSubSameHlo = R"hlo(
+HloModule sub_same_layout
+
+ENTRY sub_entry {
+  p = f32[4,8]{1,0} parameter(0)
+  ROOT r = f32[4,8]{1,0} add(p, p)
+}
+)hlo";
+
+  constexpr absl::string_view kSubOtherHlo = R"hlo(
+HloModule sub_other_layout
+
+ENTRY sub_entry {
+  p = f32[4,8]{0,1} parameter(0)
+  ROOT r = f32[4,8]{0,1} add(p, p)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> main_module,
+                       ParseAndReturnVerifiedModule(kMainHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> sub_same,
+                       ParseAndReturnVerifiedModule(kSubSameHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> sub_other,
+                       ParseAndReturnVerifiedModule(kSubOtherHlo));
+
+  absl::flat_hash_map<std::string, HloModule*> optimized_modules = {
+      {"sub_same_layout", sub_same.get()},
+      {"sub_other_layout", sub_other.get()},
+  };
+
+  HloModuleStitcher stitcher(optimized_modules);
+  EXPECT_THAT(stitcher.Run(main_module.get()),
+              absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* root =
+      main_module->entry_computation()->root_instruction();
+  const HloInstruction* pred_op = root->operand(0);
+  const HloInstruction* stitched_same = root->operand(1);
+  const HloInstruction* stitched_relayout_copy = root->operand(2);
+  const HloInstruction* succ_op = root->operand(3);
+
+  ASSERT_EQ(stitched_same->opcode(), HloOpcode::kCall);
+  ASSERT_EQ(stitched_relayout_copy->opcode(), HloOpcode::kCopy);
+  const HloInstruction* stitched_relayout_call =
+      stitched_relayout_copy->operand(0);
+  ASSERT_EQ(stitched_relayout_call->opcode(), HloOpcode::kCall);
+
+  EXPECT_THAT(stitched_same->control_predecessors(), ElementsAre(pred_op));
+  EXPECT_THAT(stitched_relayout_call->control_predecessors(),
+              ElementsAre(pred_op));
+  EXPECT_THAT(succ_op->control_predecessors(),
+              UnorderedElementsAre(stitched_same, stitched_relayout_copy));
 }
 
 }  // namespace

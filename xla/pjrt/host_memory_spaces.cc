@@ -25,7 +25,7 @@ limitations under the License.
 namespace xla {
 
 UnpinnedHostMemorySpace::UnpinnedHostMemorySpace(int id, PjRtDevice* device)
-    : id_(id), device_(device) {
+    : id_(id), device_(device), capi_delegator_(this, device, kKindId) {
   DCHECK(device_ != nullptr && device_->client() != nullptr);
   auto* client = device_->client();
   debug_string_ = absl::StrFormat(
@@ -40,7 +40,7 @@ const int UnpinnedHostMemorySpace::kKindId = []() {
 }();
 
 PinnedHostMemorySpace::PinnedHostMemorySpace(int id, PjRtDevice* device)
-    : id_(id), device_(device) {
+    : id_(id), device_(device), capi_delegator_(this, device, kKindId) {
   DCHECK(device_ != nullptr && device_->client() != nullptr);
   auto* client = device_->client();
   debug_string_ =
@@ -55,7 +55,7 @@ const int PinnedHostMemorySpace::kKindId = []() {
 }();
 
 CpuDeviceMemorySpace::CpuDeviceMemorySpace(int id, PjRtDevice* device)
-    : id_(id), device_(device) {
+    : id_(id), device_(device), capi_delegator_(this, device, kKindId) {
   DCHECK(device_ != nullptr && device_->client() != nullptr);
   auto* client = device_->client();
   debug_string_ =
@@ -66,6 +66,21 @@ CpuDeviceMemorySpace::CpuDeviceMemorySpace(int id, PjRtDevice* device)
 
 const int CpuDeviceMemorySpace::kKindId = []() {
   uint32_t kind_id = tsl::Fingerprint32(CpuDeviceMemorySpace::kKind);
+  return static_cast<int>(kind_id);
+}();
+
+SwapMemorySpace::SwapMemorySpace(int id, PjRtDevice* device)
+    : id_(id), device_(device), capi_delegator_(this, device, kKindId) {
+  DCHECK(device_ != nullptr && device_->client() != nullptr);
+  PjRtClient* client = device_->client();
+  debug_string_ =
+      absl::StrFormat("SwapMemorySpace(id=%i, process_index=%i, client=%s)",
+                      id_, client->process_index(), client->platform_name());
+  to_string_ = absl::StrFormat("SWAP_%i", id_);
+}
+
+const int SwapMemorySpace::kKindId = []() {
+  uint32_t kind_id = tsl::Fingerprint32(SwapMemorySpace::kKind);
   return static_cast<int>(kind_id);
 }();
 

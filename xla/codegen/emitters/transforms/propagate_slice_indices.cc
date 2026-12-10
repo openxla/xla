@@ -18,6 +18,7 @@ limitations under the License.
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Support/LLVM.h"
+#include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/transforms/passes.h"
 
 namespace xla {
@@ -44,8 +45,6 @@ void PropagateSliceIndicesPass::runOnOperation() {
   }
 
   if (!entry) {
-    getOperation()->emitOpError("No entry function found.");
-    signalPassFailure();
     return;
   }
 
@@ -59,8 +58,24 @@ void PropagateSliceIndicesPass::runOnOperation() {
         if (auto index = entry.getArgAttr(i, "xla.slice_index")) {
           func.setArgAttr(i, "xla.slice_index", index);
         }
-        if (auto invariant = entry.getArgAttr(i, "xla.invariant")) {
-          func.setArgAttr(i, "xla.invariant", invariant);
+        if (auto invariant = entry.getArgAttr(i, kXlaInvariantAttr)) {
+          func.setArgAttr(i, kXlaInvariantAttr, invariant);
+        }
+        if (auto aliased = entry.getArgAttr(i, kXlaAliasedAttr)) {
+          func.setArgAttr(i, kXlaAliasedAttr, aliased);
+        }
+        if (auto streamed_once = entry.getArgAttr(i, kXlaStreamedOnceAttr)) {
+          func.setArgAttr(i, kXlaStreamedOnceAttr, streamed_once);
+        }
+        if (auto not_broadcast = entry.getArgAttr(i, kXlaNotBroadcastAttr)) {
+          func.setArgAttr(i, kXlaNotBroadcastAttr, not_broadcast);
+        }
+        if (auto read_elsewhere = entry.getArgAttr(i, kXlaReadElsewhereAttr)) {
+          func.setArgAttr(i, kXlaReadElsewhereAttr, read_elsewhere);
+        }
+        if (auto piecewise_reads =
+                entry.getArgAttr(i, kXlaPiecewiseReadsAttr)) {
+          func.setArgAttr(i, kXlaPiecewiseReadsAttr, piecewise_reads);
         }
       } else {
         break;

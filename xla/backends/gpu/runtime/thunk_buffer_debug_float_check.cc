@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -31,7 +32,6 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -41,12 +41,13 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "tsl/platform/path.h"
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/backends/gpu/runtime/buffer_debug_log.pb.h"
 #include "xla/backends/gpu/runtime/buffer_debug_log_entry_metadata_store.h"
 #include "xla/backends/gpu/runtime/buffer_debug_log_structs.h"
 #include "xla/backends/gpu/runtime/buffers_float_check_thunk.h"
 #include "xla/backends/gpu/runtime/custom_call_thunk.h"
+#include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk_buffer_debug_filter.h"
@@ -63,8 +64,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/literal.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/gpu_constants.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/shaped_slice.h"
@@ -165,9 +165,9 @@ absl::Status BackupBuffers(size_t num_buffers, se::Stream* stream,
                          xla::ffi::match::Buffer().WithShapeOf(active_buf)));
 
     if (active_buf.size_bytes() == 0) continue;
-    se::DeviceMemoryBase active_ptr(
+    stream_executor::DeviceAddressBase active_ptr(
         const_cast<void*>(active_buf.untyped_data()), active_buf.size_bytes());
-    se::DeviceMemoryBase backup_ptr(
+    stream_executor::DeviceAddressBase backup_ptr(
         const_cast<void*>(backup_buf.untyped_data()), backup_buf.size_bytes());
     ABSL_RETURN_IF_ERROR(
         stream->Memcpy(&backup_ptr, active_ptr, active_buf.size_bytes()));
@@ -236,14 +236,14 @@ absl::Status DumpHloSnapshot(
               if (backup_buf.size_bytes() < any_buf.size_bytes()) {
                 return absl::InternalError("Backup buffer size mismatch");
               }
-              se::DeviceMemoryBase backup_ptr(
+              stream_executor::DeviceAddressBase backup_ptr(
                   const_cast<void*>(backup_buf.untyped_data()),
                   backup_buf.size_bytes());
               ABSL_RETURN_IF_ERROR(stream->Memcpy(literal.untyped_data(index),
                                                   backup_ptr,
                                                   any_buf.size_bytes()));
             } else {
-              se::DeviceMemoryBase active_ptr(
+              stream_executor::DeviceAddressBase active_ptr(
                   const_cast<void*>(any_buf.untyped_data()),
                   any_buf.size_bytes());
               ABSL_RETURN_IF_ERROR(stream->Memcpy(literal.untyped_data(index),
@@ -399,7 +399,7 @@ absl::StatusOr<std::unique_ptr<Thunk>> WrapWithSyncDumpThunk(
     ThunkPassBufferAllocator& allocator,
     const absl::flat_hash_map<absl::string_view, const HloInstruction*>&
         hlo_instruction_map,
-    BufferAllocation* absl_nullable global_backup_alloc) {
+    BufferAllocation* absl_nullable global_backup_alloc, int devices_per_host) {
   if (thunk->buffer_uses().empty()) {
     VLOG(3) << "Skipping sync dump wrapping for thunk "
             << thunk->thunk_info().thunk_id << ": no buffers used";
@@ -484,9 +484,9 @@ absl::StatusOr<std::unique_ptr<Thunk>> WrapWithSyncDumpThunk(
           .Ctx<xla::ffi::Stream>()
           .Arg<ffi::BufferR1<U8>>()
           .RemainingArgs()
-          .To(absl::bind_front(FloatCheckCrashDump, profile_annotation,
-                               std::move(backup_index_map), instr,
-                               std::move(operand_slices)));
+          .To(std::bind_front(FloatCheckCrashDump, profile_annotation,
+                              std::move(backup_index_map), instr,
+                              std::move(operand_slices)));
 
   ABSL_ASSIGN_OR_RETURN(
       auto dump_thunk,
@@ -502,7 +502,7 @@ absl::StatusOr<std::unique_ptr<Thunk>> WrapWithSyncDumpThunk(
     CustomCallThunk::OwnedHandlerBundle backup_bundle{};
     backup_bundle.execute =
         xla::ffi::Ffi::Bind().Ctx<xla::ffi::Stream>().RemainingArgs().To(
-            absl::bind_front(BackupBuffers, inout_buffers.size()));
+            std::bind_front(BackupBuffers, inout_buffers.size()));
 
     std::vector<NullableShapedSlice> backup_operands;
     backup_operands.reserve(inout_buffers.size() * 2);
@@ -530,7 +530,7 @@ absl::StatusOr<std::unique_ptr<Thunk>> WrapWithSyncDumpThunk(
 
   auto check_thunk = std::make_unique<BuffersDebugFloatCheckThunk>(
       Thunk::ThunkInfo(), checked_thunk_info, log_slice, tmp_slice,
-      std::move(buffers_to_check), metadata_store);
+      std::move(buffers_to_check), metadata_store, devices_per_host);
   sequence.push_back(std::move(check_thunk));
   sequence.push_back(std::move(dump_thunk));
 
@@ -542,7 +542,7 @@ absl::StatusOr<std::unique_ptr<Thunk>> WrapWithFloatCheckThunk(
     std::unique_ptr<Thunk> thunk, BufferAllocation::Slice log_slice,
     const Thunk& predecessor_thunk, Thunk& successor_thunk,
     std::shared_ptr<BufferDebugLogEntryMetadataStore> metadata_store,
-    ThunkPassBufferAllocator& allocator) {
+    ThunkPassBufferAllocator& allocator, int devices_per_host) {
   if (thunk->buffer_uses().empty()) {
     VLOG(1) << "No buffers in thunk " << thunk->thunk_info().thunk_id
             << ", skipping";
@@ -571,7 +571,8 @@ absl::StatusOr<std::unique_ptr<Thunk>> WrapWithFloatCheckThunk(
   auto buffer_debug_float_check_thunk =
       std::make_unique<BuffersDebugFloatCheckThunk>(
           Thunk::ThunkInfo(), thunk_ptr->thunk_info(), log_slice, tmp_slice,
-          std::move(buffers_to_check), std::move(metadata_store));
+          std::move(buffers_to_check), std::move(metadata_store),
+          devices_per_host);
   thunk_and_checks.push_back(std::move(buffer_debug_float_check_thunk));
   auto wrapped_thunk = std::make_unique<SequentialThunk>(
       Thunk::ThunkInfo(), std::move(thunk_and_checks));
@@ -785,7 +786,7 @@ CreateBufferDebugFloatCheckThunk(
           .Ctx<xla::ffi::Stream>()
           .Ctx<xla::ffi::CalledComputation>()
           .Arg<ffi::BufferR1<U8>>()
-          .To(absl::bind_front(BufferDebugFloatCheck, metadata_store));
+          .To(std::bind_front(BufferDebugFloatCheck, metadata_store));
   return CustomCallThunk::Create(
       Thunk::ThunkInfo(), "xla_gpu_buffer_debug_float_check",
       std::move(float_check_bundle),
@@ -800,7 +801,7 @@ CreateOutputBuffersCheckThunk(
     const std::vector<ShapedSlice>& module_output_slices,
     BufferAllocation::Slice log_slice,
     std::shared_ptr<BufferDebugLogEntryMetadataStore> metadata_store,
-    ThunkPassBufferAllocator& allocator) {
+    ThunkPassBufferAllocator& allocator, int devices_per_host) {
   if (!debug_options.xla_gpu_experimental_thunk_buffer_debug_module_outputs()) {
     return nullptr;
   }
@@ -836,7 +837,7 @@ CreateOutputBuffersCheckThunk(
 
   return std::make_unique<BuffersDebugFloatCheckThunk>(
       Thunk::ThunkInfo(), checked_thunk_info, log_slice, tmp_slice,
-      std::move(buffers_to_check), metadata_store);
+      std::move(buffers_to_check), metadata_store, devices_per_host);
 }
 
 // Allocates a single global scratch buffer to be shared sequentially by all
@@ -877,7 +878,7 @@ absl::Status RunFloatCheckPassInternal(
     ThunkSequence* thunk_sequence, const DebugOptions& debug_options,
     const HloModule* absl_nonnull hlo_module,
     const std::vector<ShapedSlice>& module_output_slices,
-    ThunkPassBufferAllocator& allocator) {
+    ThunkPassBufferAllocator& allocator, int devices_per_host) {
   const bool dump_mode =
       debug_options.xla_gpu_detect_nan() == DebugOptions::DETECTION_MODE_DUMP ||
       debug_options.xla_gpu_detect_inf() == DebugOptions::DETECTION_MODE_DUMP;
@@ -918,7 +919,7 @@ absl::Status RunFloatCheckPassInternal(
       }
       return WrapWithSyncDumpThunk(std::move(thunk), metadata_store, log_slice,
                                    hlo_module, allocator, hlo_instruction_map,
-                                   global_backup_alloc);
+                                   global_backup_alloc, devices_per_host);
     };
     ABSL_RETURN_IF_ERROR(thunk_sequence->TransformNested(transform_callback));
 
@@ -941,16 +942,16 @@ absl::Status RunFloatCheckPassInternal(
     return WrapWithFloatCheckThunk(
         std::move(thunk), log_slice,
         /*predecessor_thunk=*/*buffer_debug_init_thunk,
-        /*successor_thunk=*/*buffer_debug_dump_thunk, metadata_store,
-        allocator);
+        /*successor_thunk=*/*buffer_debug_dump_thunk, metadata_store, allocator,
+        devices_per_host);
   };
 
   ABSL_RETURN_IF_ERROR(thunk_sequence->TransformNested(transform_callback));
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<BuffersDebugFloatCheckThunk> output_buffers_check_thunk,
-      CreateOutputBuffersCheckThunk(debug_options, hlo_module,
-                                    module_output_slices, log_slice,
-                                    metadata_store, allocator));
+      CreateOutputBuffersCheckThunk(
+          debug_options, hlo_module, module_output_slices, log_slice,
+          metadata_store, allocator, devices_per_host));
 
   thunk_sequence->reserve(thunk_sequence->size() + 3);
   thunk_sequence->insert(thunk_sequence->begin(),

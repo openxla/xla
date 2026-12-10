@@ -44,13 +44,7 @@ class FunctionLibrary {
   using Kernel = XLA_CPU_Kernel;
 
   // Comparator functor for `sort` operation.
-  //
-  // TODO(ezhulenev): We rely on legacy IrEmitter to emit comparator
-  // functions, and we use legacy compute function ABI. We should emit a
-  // much simpler comparator function that only takes compared values.
-  using Comparator = void(bool* result, const void* run_options,
-                          const void** params, const void* buffer_table,
-                          const void* status, const void* prof_counters);
+  using Comparator = bool(const void** data);
 
   virtual ~FunctionLibrary() = default;
 
@@ -63,12 +57,14 @@ class FunctionLibrary {
     std::string name;
   };
 
-  template <typename F, std::enable_if_t<std::is_function_v<F>>* = nullptr>
+  template <typename F>
+    requires std::is_function_v<F>
   static Symbol Sym(absl::string_view name) {
     return Symbol{GetTypeId<F>(), std::string(name)};
   }
 
-  template <typename F, std::enable_if_t<std::is_function_v<F>>* = nullptr>
+  template <typename F>
+    requires std::is_function_v<F>
   absl::StatusOr<F*> ResolveFunction(absl::string_view name) {
     ABSL_ASSIGN_OR_RETURN(void* ptr, ResolveFunction(GetTypeId<F>(), name));
     return reinterpret_cast<F*>(ptr);  // NOLINT
@@ -83,7 +79,8 @@ class FunctionLibrary {
 
  private:
   // Returns a type id for a given function type.
-  template <typename F, std::enable_if_t<std::is_function_v<F>>* = nullptr>
+  template <typename F>
+    requires std::is_function_v<F>
   static TypeId GetTypeId() {
     static const TypeId id = GetNextTypeId();
     return id;

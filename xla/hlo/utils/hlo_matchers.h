@@ -18,6 +18,8 @@ limitations under the License.
 
 #include <optional>
 #include <string>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 
 #include "absl/strings/string_view.h"
@@ -337,7 +339,7 @@ HLO_MATCHER(CopyDone);
 HLO_MATCHER(CopyStart);
 HLO_MATCHER(Cosh);
 HLO_MATCHER(Divide);
-HLO_MATCHER(Domain);
+HLO_MATCHER(DotGeneral);
 HLO_MATCHER(DynamicSlice);
 HLO_MATCHER(DynamicUpdateSlice);
 HLO_MATCHER(Erf);
@@ -496,11 +498,8 @@ inline ::testing::Matcher<const ::xla::HloInstruction*> CustomCall(
 // This overload of CustomCall(A, B, C, ...) exists iff A is not convertible to
 // ::testing::Matcher<std::string>.  In that case, we want to prefer the
 // overload above.
-template <
-    typename FirstM, typename... M,
-    typename Dummy = typename std::enable_if<
-        !std::is_convertible<FirstM, ::testing::Matcher<std::string>>::value,
-        void>::type*>
+template <typename FirstM, typename... M>
+  requires(!std::is_convertible_v<FirstM, ::testing::Matcher<std::string>>)
 inline ::testing::Matcher<const ::xla::HloInstruction*> CustomCall(
     FirstM operands_first, M... operands_rest) {
   return ::testing::MakeMatcher(new ::xla::testing::HloMatcher(
@@ -643,6 +642,17 @@ std::vector<const HloInstruction*> Pointers(const Container& container) {
   result.reserve(container.size());
   for (const auto& entry : container) result.push_back(entry.get());
   return result;
+}
+
+MATCHER_P(HloInstructionHasName, name, "") {
+  return ::testing::ExplainMatchResult(
+      ::testing::Property("name", &HloInstruction::name, name), *arg,
+      result_listener);
+}
+
+MATCHER(HloInstructionHasName, "") {
+  return ::testing::ExplainMatchResult(HloInstructionHasName(std::get<1>(arg)),
+                                       std::get<0>(arg), result_listener);
 }
 
 }  // namespace testing

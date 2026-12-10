@@ -22,6 +22,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/attributes.h"
+#include "absl/base/nullability.h"
 #include "absl/log/check.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -59,7 +60,7 @@ enum class ArrayCopySemantics : int {
   kDonateInput,
 };
 
-using ArrayRef = tsl::RCReference<Array>;
+using ArrayRef = absl_nonnull tsl::RCReference<Array>;
 
 // Represents a single logical array from one or more sharded buffers.
 // Implementations must be thread-safe.
@@ -83,10 +84,12 @@ class Array : public RTTIExtends<Array, Value> {
   virtual const Sharding& sharding() const = 0;
   virtual ShardingRef shared_ptr_sharding() const = 0;
   // The device memory layout for each shard of the Array. All shards are
-  // assumed to have the same layout. `nullptr` indicates a default layout; the
-  // user can obtain a concrete layout by calling
-  // `Client::GetDefaultPjRtLayout()`.
-  virtual absl::StatusOr<std::shared_ptr<const xla::PjRtLayout>> pjrt_layout()
+  // assumed to have the same layout. `nullptr` indicates either a default
+  // layout (in which case the user can obtain a concrete layout by calling
+  // `Client::GetDefaultPjRtLayout()`) or a dtype that has no `PjRtLayout`
+  // (e.g., `DType::kString`, in which case `Client::GetDefaultPjRtLayout()`
+  // returns `UnimplementedError`).
+  virtual absl_nullable std::shared_ptr<const xla::PjRtLayout> pjrt_layout()
       const = 0;
   virtual LayoutRef layout() const = 0;
 

@@ -26,6 +26,7 @@ limitations under the License.
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/memory_allocation.h"
 #include "xla/stream_executor/memory_reservation.h"
+#include "xla/stream_executor/rocm/rocm_vmm_allocator.h"
 #include "xla/stream_executor/stream_executor.h"
 
 namespace stream_executor::gpu {
@@ -37,11 +38,19 @@ class RocmMemoryReservation : public MemoryReservation {
  public:
   // Reserves a virtual address range of at least `size` bytes using
   // hipMemAddressReserve. StreamExecutor is used only for context activation.
+  //
+  // `options` must match the allocations mapped into this range: the handle
+  // type feeds the granularity the two are padded to.
   static absl::StatusOr<std::unique_ptr<RocmMemoryReservation>> Create(
-      StreamExecutor* executor, uint64_t size);
+      StreamExecutor* executor, uint64_t size,
+      const RocmVmmAllocator::Options& options = {});
 
   // Returns the base address and padded size of the reserved virtual range.
   DeviceAddressBase address() const override;
+
+  // The mapping granularity reported by hipMemGetAllocationGranularity;
+  // mapping offsets and sizes must be multiples of it.
+  size_t granularity() const override { return granularity_; }
 
   ~RocmMemoryReservation() override;
 
@@ -55,7 +64,7 @@ class RocmMemoryReservation : public MemoryReservation {
 
  private:
   explicit RocmMemoryReservation(StreamExecutor* executor, char* ptr,
-                                 uint64_t size);
+                                 uint64_t size, size_t granularity);
 
   absl::Status Map(size_t reservation_offset, size_t allocation_offset,
                    size_t size, MemoryAllocation& allocation) override;
@@ -70,6 +79,7 @@ class RocmMemoryReservation : public MemoryReservation {
   // null check is purely defensive.
   char* ptr_;
   uint64_t size_;
+  size_t granularity_;
   // Bytes currently mapped into the reservation. Kept in sync by Map()/UnMap()
   // so the destructor can skip a redundant hipMemUnmap when the ScopedMapping
   // that owns the mapping has already unmapped the range (which would otherwise

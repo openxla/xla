@@ -18,6 +18,7 @@ limitations under the License.
 #include <exception>
 #include <variant>
 
+#include "absl/base/attributes.h"
 #include "absl/base/optimization.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -67,6 +68,7 @@ struct BackendVisitor {
         gpu.cpu_target_machine_options,
         gpu.computation_streams,
         gpu.communication_streams,
+        gpu.command_buffer_requests,
     };
   }
 };
@@ -83,16 +85,17 @@ static XLA_FFI_InvokeContext CreateExecutionContext(
                                           context.state_context.initialize},
       context.called_computation,
       internal::ScopedExecutionContext::GetCallExecutionContext(context),
+      context.custom_options,
+      /*encoded_custom_options=*/nullptr,
       context.extension_start};
 }
 
 template <typename Handler>
-static absl::StatusOr<XLA_FFI_Future*> Invoke(const XLA_FFI_Api* api,
-                                              Handler& handler,
-                                              CallFrame& call_frame,
-                                              const InvokeContext& context,
-                                              ExecutionStage stage) {
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI static absl::StatusOr<XLA_FFI_Future*> Invoke(
+    const XLA_FFI_Api* api, Handler& handler, CallFrame& call_frame,
+    const InvokeContext& context, ExecutionStage stage) {
   XLA_FFI_InvokeContext ctx = CreateExecutionContext(context);
+
   XLA_FFI_CallFrame ffi_call_frame =
       call_frame.Build(api, &ctx, static_cast<XLA_FFI_ExecutionStage>(stage));
 
@@ -117,7 +120,7 @@ static absl::StatusOr<XLA_FFI_Future*> Invoke(const XLA_FFI_Api* api,
   if (error != nullptr) {
     DCHECK_EQ(ffi_call_frame.future, nullptr)
         << "Error must not be used together with a future";
-    return TakeStatus(error);
+    return TakeError(error);
   }
 
   return ffi_call_frame.future;
@@ -210,13 +213,13 @@ absl::StatusOr<XLA_FFI_Metadata> GetMetadata(const XLA_FFI_Api* api,
     return Unknown("Fetching XLA FFI metadata failed: %s", e.what());
   }
   if (error != nullptr) {
-    return TakeStatus(error);
+    return TakeError(error);
   }
   return metadata;
 }
 
-absl::StatusOr<XLA_FFI_Metadata> GetMetadata(const XLA_FFI_Api* api,
-                                             XLA_FFI_Handler* handler) {
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<XLA_FFI_Metadata> GetMetadata(
+    const XLA_FFI_Api* api, XLA_FFI_Handler* handler) {
   XLA_FFI_Metadata metadata = PrepareMetadata();
   XLA_FFI_Metadata_Extension extension = PrepareMetadataExtension(&metadata);
   XLA_FFI_CallFrame call_frame = PrepareMetadataCallFrame(api, &extension);
@@ -227,7 +230,7 @@ absl::StatusOr<XLA_FFI_Metadata> GetMetadata(const XLA_FFI_Api* api,
     return Unknown("Fetching XLA FFI metadata failed: %s", e.what());
   }
   if (error != nullptr) {
-    return TakeStatus(error);
+    return TakeError(error);
   }
   return metadata;
 }

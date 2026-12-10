@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/log/log_sink_registry.h"
 #include "absl/types/span.h"
 #include "tsl/platform/path.h"
+#include "xla/backends/cpu/codegen/ir_compiler.h"
 #include "xla/client/client_library.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/client/local_client.h"
@@ -34,6 +35,8 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
 #include "xla/service/cpu/cpu_aot_loader.h"
+#include "xla/service/cpu/executable.pb.h"
+#include "xla/service/cpu/orc_function_library_loader.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/shaped_buffer.h"
 #include "xla/tsl/platform/env.h"
@@ -42,6 +45,8 @@ limitations under the License.
 namespace xla {
 namespace xla_compile {
 namespace {
+
+using ::testing::StartsWith;
 
 TEST(XlaCompileTest, LoadCpuExecutable) {
   std::string path = tsl::io::JoinPath(tsl::testing::XlaSrcRoot(), "service",
@@ -98,13 +103,20 @@ TEST(XlaCompileTest, LoadAotResultWithDefinedTargetFeatures) {
   ASSERT_OK(
       tsl::ReadFileToString(tsl::Env::Default(), path, &serialized_aot_result));
 
-  ASSERT_OK_AND_ASSIGN(auto result, cpu::CpuAotLoader::LoadAotCompilationResult(
-                                        serialized_aot_result));
+  ASSERT_OK_AND_ASSIGN(
+      auto result, cpu::CpuAotLoader::LoadAotCompilationResult(
+                       serialized_aot_result, cpu::LoadFunctionLibraryWithOrc));
   const auto& opts = static_cast<cpu::CpuAotCompilationResult*>(result.get())
                          ->proto()
                          .target_machine_options();
 
-  EXPECT_EQ(opts.features(), "+avx2,+fma");
+  if (cpu::IrCompiler::HostMsanEnabled()) {
+    // Under msan, xla_aot_compile_cpu instruments the generated code, which
+    // appends the workarounds from IrCompiler::MsanTargetFeatureOverrides.
+    EXPECT_THAT(opts.features(), StartsWith("+avx2,+fma"));
+  } else {
+    EXPECT_EQ(opts.features(), "+avx2,+fma");
+  }
 }
 
 TEST(XlaCompileTest, LoadAotResultWithTuningOptions) {
@@ -145,7 +157,8 @@ TEST(XlaCompileTest, LoadAotResultWithTuningOptions) {
   auto cleanup = absl::MakeCleanup([&sink] { absl::RemoveLogSink(&sink); });
 
   ASSERT_OK_AND_ASSIGN(auto result,
-                       cpu::CpuAotLoader::LoadAotCompilationResult(proto));
+                       cpu::CpuAotLoader::LoadAotCompilationResult(
+                           proto, cpu::LoadFunctionLibraryWithOrc));
   EXPECT_FALSE(sink.has_unexpected_error());
 }
 

@@ -253,6 +253,7 @@ cc_library(
         "//xla/tsl/platform:types",
         "//xla/tsl/util:sorted_range",
         "//xla/tsl/util:stats_calculator_portable",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log",
@@ -260,6 +261,7 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@tsl//tsl/platform:fingerprint",
+        "@tsl//tsl/platform:protobuf",
         "@tsl//tsl/profiler/lib:context_types",
         "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
     ],
@@ -282,6 +284,7 @@ tsl_cc_test(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
+        "@com_google_protobuf//:arena",
         "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
     ],
 )
@@ -499,6 +502,7 @@ tsl_cc_test(
         ":xplane_builder",
         ":xplane_schema",
         ":xplane_test_utils",
+        ":xplane_utils",
         ":xplane_visitor",
         "//xla/tsl/platform:test",
         "@com_google_googletest//:gtest_main",
@@ -531,8 +535,11 @@ tsl_cc_test(
         ":session_manager",
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
+        "@tsl//tsl/profiler/protobuf:profiler_options_proto_cc",
     ],
 )
 

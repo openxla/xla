@@ -17,7 +17,6 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,7 +25,8 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/ffi/ffi.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -35,7 +35,6 @@ limitations under the License.
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_client_options.h"
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_pjrt_client.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu/stream_executor_util.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/stream_executor/kernel.h"
@@ -111,8 +110,7 @@ absl::Status IllegalAccess(se::Stream* stream, KernelHolder* holder) {
         gpu::CreateKernel("IllegalAccess", 0, kPtx, stream->parent(), 0));
   }
   return gpu::ExecuteKernelOnStream(*holder->kernel, {},
-                                    xla::gpu::LaunchDimensions(1, 1),
-                                    std::nullopt, stream);
+                                    xla::gpu::LaunchDimensions(1, 1), stream);
 }
 
 XLA_FFI_DEFINE_HANDLER(

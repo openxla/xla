@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/collectives/nccl_symmetric_memory.h"
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
@@ -29,6 +30,7 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/nccl_errors.h"
 #include "xla/backends/gpu/collectives/nccl_types.h"
 #include "xla/core/collectives/rank_id.h"
+#include "xla/core/collectives/symmetric_memory.h"
 #include "xla/future.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/stream_executor.h"
@@ -54,7 +56,6 @@ void LogInterconnectStatus(stream_executor::StreamExecutor* stream_executor) {
     return;
   }
 
-  std::string interconnect_status = "Unknown (Failed to get status)";
   absl::StatusOr<std::string> interconnect_status_or =
       stream_executor->GetInterconnectStatus();
   if (!interconnect_status_or.ok()) {
@@ -71,14 +72,19 @@ void LogInterconnectStatus(stream_executor::StreamExecutor* stream_executor) {
 NcclSymmetricMemory::NcclSymmetricMemory(
     std::shared_ptr<NcclCommState> comm_state, ncclWindow_t win,
     stream_executor::DeviceAddressBase addr,
-    std::shared_ptr<tsl::Executor> executor)
-    : comm_state_(comm_state), win_(win), addr_(addr), executor_(executor) {}
+    std::shared_ptr<tsl::Executor> executor, bool symmetric_window)
+    : comm_state_(std::move(comm_state)),
+      win_(win),
+      addr_(addr),
+      executor_(std::move(executor)),
+      symmetric_window_(symmetric_window) {}
 
 absl::StatusOr<std::unique_ptr<NcclSymmetricMemory>>
 NcclSymmetricMemory::Create(std::shared_ptr<NcclCommState> comm_state,
                             stream_executor::DeviceAddressBase addr,
                             const std::shared_ptr<tsl::Executor> executor,
-                            stream_executor::StreamExecutor* stream_executor) {
+                            stream_executor::StreamExecutor* stream_executor,
+                            bool symmetric_window) {
   if (comm_state == nullptr) {
     return absl::InvalidArgumentError("NCCL comm_state is null.");
   }
@@ -91,11 +97,26 @@ NcclSymmetricMemory::Create(std::shared_ptr<NcclCommState> comm_state,
     if (comm == nullptr) {
       return absl::InvalidArgumentError("NCCL comm is null.");
     }
+    // Difference between NCCL_WIN_COLL_SYMMETRIC and NCCL_WIN_DEFAULT is purely
+    // semantic.
+    // With NCCL_WIN_COLL_SYMMETRIC user should guarantee that logical memory
+    // under the window is symmetrical at all participants. This allows NCCL to
+    // run copy engine and RMA symmetrical kernels. We are using currently
+    // NCCL_WIN_DEFAULT by default to disable these kernels because XLA runtime
+    // might cache window handlers, which causes NCCL to incorrectly choose a
+    // symmetric kernel on a default non-symmetric memory, just because another
+    // executable cached a window handler.
+    int win_flags =
+        symmetric_window ? NCCL_WIN_COLL_SYMMETRIC : NCCL_WIN_DEFAULT;
     VLOG(3) << absl::StrFormat(
-        "Create NCCL symmetric memory on comm=%p from: ptr=%p; size=%ld", comm,
-        addr.opaque(), addr.size());
+        "Create NCCL symmetric memory on comm=%p from: ptr=%p; size=%ld; "
+        "win_flags=%d",
+        comm, addr.opaque(), addr.size(), win_flags);
     nccl_status = ncclCommWindowRegister(comm, addr.opaque(), addr.size(), &win,
-                                         NCCL_WIN_COLL_SYMMETRIC);
+                                         win_flags);
+    if (nccl_status == ncclSuccess && win != nullptr && symmetric_window) {
+      ++comm_state->num_symmetric_windows;
+    }
   }
 
   if (nccl_status != ncclSuccess) {
@@ -111,8 +132,8 @@ NcclSymmetricMemory::Create(std::shared_ptr<NcclCommState> comm_state,
         "CUMEM is unavailable on fractional/virtualized GPU slices).");
   }
 
-  return absl::WrapUnique(
-      new NcclSymmetricMemory(comm_state, win, addr, executor));
+  return absl::WrapUnique(new NcclSymmetricMemory(
+      std::move(comm_state), win, addr, executor, symmetric_window));
 }
 
 NcclSymmetricMemory::~NcclSymmetricMemory() {
@@ -126,8 +147,15 @@ NcclSymmetricMemory::~NcclSymmetricMemory() {
                 "Destroy %v with addr=%p, size=%ld executor=%p", *this,
                 addr_.opaque(), addr_.size(), executor_.get());
             absl::MutexLock lock(comm_state_->mutex);
-            XLA_NCCL_LOG_IF_ERROR(
-                ncclCommWindowDeregister(comm_state_->comm, win_));
+            if (comm_state_->comm == nullptr) {
+              return absl::OkStatus();
+            }
+            ncclResult_t nccl_status =
+                ncclCommWindowDeregister(comm_state_->comm, win_);
+            if (nccl_status == ncclSuccess && symmetric_window_) {
+              --comm_state_->num_symmetric_windows;
+            }
+            XLA_NCCL_LOG_IF_ERROR(nccl_status);
             return absl::OkStatus();
           },
           executor_)
@@ -143,7 +171,6 @@ stream_executor::DeviceAddressBase NcclSymmetricMemory::addr() const {
 
 absl::StatusOr<stream_executor::DeviceAddressBase>
 NcclSymmetricMemory::multimem_addr() const {
-#if (NCCL_VERSION_CODE >= 22900) || defined(USE_NCCL_HOST_API)
   if (win_ == nullptr) {
     return absl::FailedPreconditionError(
         "Cannot get multimem address from null NCCL window.");
@@ -153,14 +180,12 @@ NcclSymmetricMemory::multimem_addr() const {
   if (multimem != nullptr) {
     return stream_executor::DeviceAddressBase(multimem, addr_.size());
   }
-#endif
   return absl::UnimplementedError(
       "Multimem not supported on this NCCL version or device");
 }
 
 absl::StatusOr<stream_executor::DeviceAddressBase>
 NcclSymmetricMemory::peer_addr(RankId peer) const {
-#if (NCCL_VERSION_CODE >= 22902) || defined(USE_NCCL_HOST_API)
   if (win_ == nullptr) {
     return absl::FailedPreconditionError(
         "Cannot get peer address from null NCCL window.");
@@ -174,11 +199,56 @@ NcclSymmetricMemory::peer_addr(RankId peer) const {
   return absl::FailedPreconditionError(absl::StrFormat(
       "Peer rank %d is not load/store accessible from this rank",
       peer.value()));
+}
+
+// NOLINTBEGIN(misc-include-cleaner): comes from <nccl_device.h>.
+absl::StatusOr<SymmetricMemory::CftHandle>
+NcclSymmetricMemory::multimem_cft_handle() const {
+  if (win_ == nullptr) {
+    return absl::FailedPreconditionError(
+        "Cannot get multimem CFT handle from null NCCL window.");
+  }
+  absl::MutexLock lock(comm_state_->mutex);
+  if (comm_state_->comm == nullptr) {
+    return absl::FailedPreconditionError(
+        "Cannot get multimem CFT handle from a destroyed NCCL communicator.");
+  }
+#if NCCL_VERSION_CODE >= 23100
+  ncclCftLeId le_id = 0;
+  size_t le_offset = 0;
+  XLA_NCCL_RETURN_IF_ERROR(
+      ncclGetMultimemDeviceLeInfo(win_, 0, &le_id, &le_offset));
+  return SymmetricMemory::CftHandle{le_id, le_offset};
 #else
   return absl::UnimplementedError(
-      "Peer address requires ncclGetPeerDevicePointer (NCCL >= 2.29.2)");
+      "Multimem CFT handle requires ncclGetMultimemDeviceLeInfo "
+      "(NCCL >= 2.31.0)");
 #endif
 }
+
+absl::StatusOr<SymmetricMemory::CftHandle> NcclSymmetricMemory::peer_cft_handle(
+    RankId peer) const {
+  if (win_ == nullptr) {
+    return absl::FailedPreconditionError(
+        "Cannot get peer CFT handle from null NCCL window.");
+  }
+  absl::MutexLock lock(comm_state_->mutex);
+  if (comm_state_->comm == nullptr) {
+    return absl::FailedPreconditionError(
+        "Cannot get peer CFT handle from a destroyed NCCL communicator.");
+  }
+#if NCCL_VERSION_CODE >= 23100
+  ncclCftLeId le_id = 0;
+  size_t le_offset = 0;
+  XLA_NCCL_RETURN_IF_ERROR(
+      ncclGetPeerDeviceLeInfo(win_, 0, peer.value(), &le_id, &le_offset));
+  return SymmetricMemory::CftHandle{le_id, le_offset};
+#else
+  return absl::UnimplementedError(
+      "Peer CFT handle requires ncclGetPeerDeviceLeInfo (NCCL >= 2.31.0)");
+#endif
+}
+// NOLINTEND(misc-include-cleaner)
 
 std::string NcclSymmetricMemory::ToString() const {
   absl::MutexLock lock(comm_state_->mutex);

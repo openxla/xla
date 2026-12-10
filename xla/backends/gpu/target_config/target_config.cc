@@ -18,11 +18,16 @@ limitations under the License.
 #include <cstddef>
 #include <string>
 
+#include "absl/base/const_init.h"
+#include "absl/base/no_destructor.h"
+#include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "google/protobuf/text_format.h"
 #include "xla/backends/gpu/target_config/embed_gpu_specs.h"
 #include "xla/status_macros.h"
@@ -84,11 +89,26 @@ absl::StatusOr<absl::string_view> GetEmbeddedGpuTargetConfigData(
     case GpuModel::MI200:
       filename = "mi200.txtpb";
       break;
+    case GpuModel::MI300:
+      filename = "mi300.txtpb";
+      break;
+    case GpuModel::MI350:
+      filename = "mi350.txtpb";
+      break;
+    case GpuModel::MI450:
+      filename = "mi450.txtpb";
+      break;
+    case GpuModel::GFX1250_STRICT:
+      filename = "gfx1250_strict.txtpb";
+      break;
     case GpuModel::P100:
       filename = "p100.txtpb";
       break;
     case GpuModel::PVC:
       filename = "pvc.txtpb";
+      break;
+    case GpuModel::VR_NVL72:
+      filename = "vr_nvl72.txtpb";
       break;
     case GpuModel::V100:
       filename = "v100.txtpb";
@@ -121,6 +141,20 @@ absl::StatusOr<absl::string_view> GetEmbeddedGpuTargetConfigData(
 
 absl::StatusOr<stream_executor::GpuTargetConfigProto> GetGpuTargetConfig(
     GpuModel gpu_model) {
+  using GpuModelTargetConfigMap =
+      absl::flat_hash_map<GpuModel, stream_executor::GpuTargetConfigProto>;
+
+  static absl::Mutex mu(absl::kConstInit);
+  static absl::NoDestructor<GpuModelTargetConfigMap> cache ABSL_GUARDED_BY(mu);
+
+  {
+    absl::MutexLock lock(mu);
+    auto it = cache->find(gpu_model);
+    if (it != cache->end()) {
+      return it->second;
+    }
+  }
+
   ABSL_ASSIGN_OR_RETURN(absl::string_view gpu_spec,
                         GetEmbeddedGpuTargetConfigData(gpu_model));
 
@@ -130,6 +164,12 @@ absl::StatusOr<stream_executor::GpuTargetConfigProto> GetGpuTargetConfig(
         "Failed to parse GpuTargetConfigProto from embedded data for: ",
         gpu_model));
   }
+
+  {
+    absl::MutexLock lock(mu);
+    cache->emplace(gpu_model, config);
+  }
+
   return config;
 }
 
@@ -139,12 +179,6 @@ GpuTargetConfig::GpuTargetConfig(se::StreamExecutor* s)
       platform_name(s->GetPlatform()->Name()),
       device_description_str(s->GetDeviceDescription().name()) {}
 
-bool GpuTargetConfig::operator==(const GpuTargetConfig& other) const {
-  return platform_name == other.platform_name &&
-         device_description_str == other.device_description_str &&
-         device_description == other.device_description;
-}
-
 absl::StatusOr<GpuTargetConfig> GpuTargetConfig::FromProto(
     const se::GpuTargetConfigProto& proto) {
   GpuTargetConfig target_config;
@@ -153,7 +187,12 @@ absl::StatusOr<GpuTargetConfig> GpuTargetConfig::FromProto(
       se::DeviceDescription::FromProto(proto.gpu_device_info()));
   target_config.platform_name = proto.platform_name();
   target_config.device_description_str = proto.device_description_str();
-  if (!target_config.device_description_str.empty()) {
+  // Fall back to device_description_str for legacy protos that omit
+  // gpu_device_info.name (or leave it at kUndefinedString).
+  if ((target_config.device_description.name().empty() ||
+       target_config.device_description.name() ==
+           se::DeviceDescription::kUndefinedString) &&
+      !target_config.device_description_str.empty()) {
     target_config.device_description.set_name(
         target_config.device_description_str);
   }

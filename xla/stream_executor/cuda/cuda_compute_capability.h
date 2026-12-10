@@ -139,6 +139,11 @@ struct CudaComputeCapability {
                                  FeatureExtension::kFamilyCompatibleFeatures};
   }
 
+  // Represents the baseline Rubin architecture with compute capability 10.7.
+  constexpr static CudaComputeCapability Rubin() {
+    return CudaComputeCapability{kBlackwell, 7, FeatureExtension::kNone};
+  }
+
   // Returns true if the compute capability is at least
   // `other_major.other_minor`. It is equivalent to
   // this->SupportsAllFeaturesOf(CudaComputeCapability{other_major,
@@ -187,6 +192,10 @@ struct CudaComputeCapability {
     return major == CudaComputeCapabilities::kBlackwell;
   }
 
+  bool IsRubin() const {
+    return major == Rubin().major && minor == Rubin().minor;
+  }
+
   // TensorCore 5th Generation Family Instructions (tcgen05)
   // are available on SM 10.0, 10.3, and 11.0 but not on SM 12.0.
   bool HasTcgen05() const {
@@ -223,16 +232,8 @@ struct CudaComputeCapability {
   // not guaranteed to follow any standard and should only be used for logging.
   std::string ToString() const;
 
-  friend bool operator==(const CudaComputeCapability& lhs,
-                         const CudaComputeCapability& rhs) {
-    return std::tie(lhs.major, lhs.minor, lhs.feature_extension) ==
-           std::tie(rhs.major, rhs.minor, rhs.feature_extension);
-  }
-
-  friend bool operator!=(const CudaComputeCapability& lhs,
-                         const CudaComputeCapability& rhs) {
-    return !(lhs == rhs);
-  }
+  friend constexpr bool operator==(const CudaComputeCapability&,
+                                   const CudaComputeCapability&) = default;
 
   CudaComputeCapabilityProto ToProto() const;
 

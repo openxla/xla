@@ -29,6 +29,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/primitive_util.h"
 #include "xla/util.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace {
@@ -39,14 +40,31 @@ absl::StatusOr<bool> RunOnComputation(HloComputation& computation) {
   for (HloInstruction* instruction : computation.MakeInstructionPostOrder()) {
     HloInstruction* input = instruction;
     size_t convert_chain_length = 0;
+    bool has_8_bit_intermediate = false;
 
     while (input->opcode() == HloOpcode::kConvert &&
            primitive_util::IsFloatingPointType(input->shape().element_type())) {
+      if (input != instruction) {
+        has_8_bit_intermediate |=
+            primitive_util::BitWidth(input->shape().element_type()) <= 8;
+      }
       input = input->mutable_operand(0);
       ++convert_chain_length;
     }
 
     if (convert_chain_length < 2) {
+      continue;
+    }
+    // Chains of wider floating-point types (>8-bit) through an <=8-bit float
+    // (e.g. FP8, FP4, FP8xN dot emulation) are deliberate quantization, not
+    // excess precision, so keep them.
+    auto is_wider_float = [](PrimitiveType type) {
+      return primitive_util::IsFloatingPointType(type) &&
+             primitive_util::BitWidth(type) > 8;
+    };
+    if (has_8_bit_intermediate &&
+        is_wider_float(instruction->shape().element_type()) &&
+        is_wider_float(input->shape().element_type())) {
       continue;
     }
 

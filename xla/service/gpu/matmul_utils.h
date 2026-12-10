@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_SERVICE_GPU_MATMUL_UTILS_H_
 #define XLA_SERVICE_GPU_MATMUL_UTILS_H_
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -29,6 +30,7 @@ limitations under the License.
 #include "xla/autotuning.pb.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/layout.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/blas.h"
@@ -59,6 +61,16 @@ absl::StatusOr<bool> IsMatrixMultiplicationTooSmallForRewriting(
 // emitters cannot handle some dots, e.g., i8[] x i8[] -> i32[] dots,
 // so we need to always use cuBLAS or Triton for those.
 bool IsDotSupportedByClassicalEmitters(const HloInstruction& dot);
+
+// Returns true if GEMMs require the contracting dimensions of both operands of
+// `dot` to be physically minor (s8 x s8 -> s32, and FP8 before Blackwell).
+bool DotRequiresMinorContractingDims(
+    const HloInstruction& dot, const se::GpuComputeCapability& gpu_version);
+
+// Returns true if the most minor physical dimensions of `layout` are exactly
+// `contracting_dims`.
+bool AreContractingDimsMinor(const Layout& layout,
+                             absl::Span<const int64_t> contracting_dims);
 
 // Returns the accumulator type for the given dot instruction (either extracted
 // from the dot algorithm or inferred from the output type).
@@ -220,7 +232,8 @@ struct TritonGemmConfig {
                              int num_stages, int num_warps, int num_ctas = 1,
                              bool is_tma_allowed = false,
                              bool is_warp_specialization_allowed = false,
-                             int waves_per_eu = 0, int group_size = 1)
+                             int waves_per_eu = 0, int group_size = 1,
+                             int mfma_size = 0, int kpack = 1)
       : block_m(block_m),
         block_n(block_n),
         block_k(block_k),
@@ -230,7 +243,9 @@ struct TritonGemmConfig {
         is_tma_allowed(is_tma_allowed),
         is_warp_specialization_allowed(is_warp_specialization_allowed),
         waves_per_eu(waves_per_eu),
-        group_size(group_size) {}
+        group_size(group_size),
+        mfma_size(mfma_size),
+        kpack(kpack) {}
   // LINT.IfChange
   int block_m = 0;
   int block_n = 0;
@@ -248,6 +263,12 @@ struct TritonGemmConfig {
   // Tile reordering group size for L2 locality (1 = no reordering).
   // Only applicable to ragged-dot (group-GEMM) fusions.
   int group_size = 1;
+  // AMD MFMA MN instruction size, 0 = auto or 16. Ignored on WMMA and on
+  // non-ROCm targets.
+  int mfma_size = 0;
+  // AMD MFMA K packing factor, 1 or 2. Ignored on WMMA, gfx950 and non-ROCm
+  // targets.
+  int kpack = 1;
   // LINT.ThenChange(//tensorflow/compiler/xla/autotuning.proto)
 
   // When adding new members, please update all methods, such as ToTuple,
@@ -262,7 +283,7 @@ struct TritonGemmConfig {
     return std::make_tuple(block_m, block_n, block_k, num_stages, num_warps,
                            num_ctas, is_tma_allowed,
                            is_warp_specialization_allowed, waves_per_eu,
-                           group_size);
+                           group_size, mfma_size, kpack);
   }
 
  public:
@@ -274,13 +295,8 @@ struct TritonGemmConfig {
 
   std::string ToString() const;
 
-  bool operator==(const TritonGemmConfig& other) const {
-    return ToTuple() == other.ToTuple();
-  }
-
-  bool operator<(const TritonGemmConfig& other) const {
-    return ToTuple() < other.ToTuple();
-  }
+  std::strong_ordering operator<=>(const TritonGemmConfig& other) const =
+      default;
 
   template <typename H>
   friend H AbslHashValue(H h, const TritonGemmConfig& config) {

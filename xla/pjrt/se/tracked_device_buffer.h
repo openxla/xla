@@ -91,6 +91,12 @@ class RawSEDeviceMemory {
     return BufferSequencingEventRef();
   }
 
+  // Records the definition event now if it has not been recorded yet.
+  virtual absl::Status MaterializeDefinitionEvent(
+      AsyncWorkRunner* async_work_runner) const {
+    return absl::OkStatus();
+  }
+
  private:
   se::DeviceAddressBase value_;
 };
@@ -102,7 +108,11 @@ class ForeignRawSEDeviceMemory : public RawSEDeviceMemory {
       : RawSEDeviceMemory(value),
         on_delete_callback_(std::move(on_delete_callback)) {}
 
-  ~ForeignRawSEDeviceMemory() override { std::move(on_delete_callback_)(); }
+  ~ForeignRawSEDeviceMemory() override {
+    if (on_delete_callback_) {
+      std::move(on_delete_callback_)();
+    }
+  }
 
   void UnsafeReleaseMemory() override {
     LOG(FATAL) << "ForeignRawSEDeviceMemory cannot be donated.";

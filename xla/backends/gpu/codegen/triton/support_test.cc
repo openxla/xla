@@ -67,101 +67,6 @@ using ::testing::HasSubstr;
 using ::testing::Not;
 using ::xla::xtile::BlockLevelParameters;
 
-// Returns true if the given `opcode` supports the given `type` with respect to
-// HLO semantics. This is completely independent of the what Triton supports or
-// what the hardware supports.
-//
-// This function is used to decide what test combinations are generated. Without
-// it we would need to generate all combinations and skip invalid ones. Because
-// there are a lot of invalid combinations the test output will be very noisy.
-// A slightly more robust alternative would be to call the HLO verifier
-// directly, but that works at the level of an HLO instruction, which we don't
-// have at the time we're deciding what tests to generate.
-bool DoesOpSupportType(HloOpcode opcode, PrimitiveType type) {
-  namespace pu = ::xla::primitive_util;
-
-  switch (opcode) {
-    case HloOpcode::kAnd:
-    case HloOpcode::kOr:
-    case HloOpcode::kXor:
-    case HloOpcode::kNot:
-      return type == PRED || pu::IsIntegralType(type);
-    case HloOpcode::kAtan2:
-    case HloOpcode::kCos:
-    case HloOpcode::kExp:
-    case HloOpcode::kExpm1:
-    case HloOpcode::kLog:
-    case HloOpcode::kLog1p:
-    case HloOpcode::kRsqrt:
-    case HloOpcode::kSin:
-    case HloOpcode::kSqrt:
-    case HloOpcode::kTan:
-    case HloOpcode::kTanh:
-    case HloOpcode::kReal:
-    case HloOpcode::kImag:
-    case HloOpcode::kLogistic:
-    case HloOpcode::kCholesky:
-    case HloOpcode::kTriangularSolve:
-      return pu::IsFloatingPointType(type) || pu::IsComplexType(type);
-    case HloOpcode::kAcos:
-    case HloOpcode::kAcosh:
-    case HloOpcode::kAsinh:
-    case HloOpcode::kAtanh:
-    case HloOpcode::kSinh:
-    case HloOpcode::kAsin:
-    case HloOpcode::kCbrt:
-    case HloOpcode::kCosh:
-    case HloOpcode::kErf:
-    case HloOpcode::kFloor:
-    case HloOpcode::kCeil:
-    case HloOpcode::kIsFinite:
-    case HloOpcode::kRoundNearestAfz:
-    case HloOpcode::kRoundNearestEven:
-    case HloOpcode::kReducePrecision:
-      return pu::IsFloatingPointType(type);
-    case HloOpcode::kClz:
-    case HloOpcode::kShiftRightArithmetic:
-    case HloOpcode::kShiftRightLogical:
-    case HloOpcode::kShiftLeft:
-    case HloOpcode::kPopulationCount:
-      return pu::IsIntegralType(type);
-    case HloOpcode::kAbs:
-    case HloOpcode::kSign:
-      return pu::IsSignedIntegralType(type) || pu::IsFloatingPointType(type) ||
-             pu::IsComplexType(type);
-    case HloOpcode::kPower:
-    case HloOpcode::kDivide:
-    case HloOpcode::kRemainder:
-    case HloOpcode::kSubtract:
-    case HloOpcode::kIota:
-      return type != PRED;
-    case HloOpcode::kNegate:
-      return type != PRED && type != F8E8M0FNU;
-    case HloOpcode::kRng:
-      return !pu::IsComplexType(type);
-    case HloOpcode::kComplex:
-      return type == F32 || type == F64;
-    case HloOpcode::kDot:
-      return type != PRED;
-    case HloOpcode::kScaledDot:
-      return type == F8E4M3FN || type == F4E2M1FN || type == F8E5M2 ||
-             type == BF16 || type == F8E8M0FNU || type == S8;
-    case HloOpcode::kBatchNormInference:
-    case HloOpcode::kBatchNormTraining:
-    case HloOpcode::kBatchNormGrad:
-    case HloOpcode::kStochasticConvert:
-      return pu::IsFloatingPointType(type);
-    default:
-      // Returning true by default ensures that newly added ops are not
-      // skipped.
-      return true;
-  }
-}
-
-std::string TilingParametersToString(bool tiling_propagation_enabled) {
-  return tiling_propagation_enabled ? "_ExperimentalTiling" : "_SymbolicTiling";
-}
-
 std::vector<xla::PrimitiveType> AllOpSupportedTypes(HloOpcode opcode) {
   std::vector<xla::PrimitiveType> result;
   absl::c_copy_if(AllXlaDataTypes(), std::back_inserter(result),
@@ -217,38 +122,6 @@ auto AllTestCombinationsForOpcodes(absl::Span<const HloOpcode> opcodes) {
   return ::testing::ValuesIn(test_combinations);
 };
 
-auto AllTestCombinationsForOpcodesWithTiling(
-    absl::Span<const HloOpcode> opcodes) {
-  std::vector<
-      std::tuple<PrimitiveType, HloOpcode, se::GpuComputeCapability, bool>>
-      test_combinations;
-  for (PrimitiveType data_type : AllXlaDataTypes()) {
-    for (HloOpcode opcode : opcodes) {
-      if (DoesOpSupportType(opcode, data_type)) {
-        for (se::GpuComputeCapability cc : AllDevicesToTest()) {
-          test_combinations.push_back({data_type, opcode, cc, false});
-          test_combinations.push_back({data_type, opcode, cc, true});
-        }
-      }
-    }
-  }
-  return ::testing::ValuesIn(test_combinations);
-};
-
-std::string SupportTestTypeAndOpcodeAndDeviceAndTilingToString(
-    const ::testing::TestParamInfo<
-        std::tuple<PrimitiveType, HloOpcode, se::GpuComputeCapability, bool>>&
-        info) {
-  return absl::StrCat(
-      SupportTestTypeAndOpcodeAndDeviceToString(
-          ::testing::TestParamInfo<
-              std::tuple<PrimitiveType, HloOpcode, se::GpuComputeCapability>>(
-              {std::get<0>(info.param), std::get<1>(info.param),
-               std::get<2>(info.param)},
-              info.index)),
-      TilingParametersToString(std::get<3>(info.param)));
-}
-
 // Expected failure mode of the Triton lowering.
 enum class ExpectedFailMode {
   // Denotes a graceful failure, e.g. a verifier failure, or an absl::Status.
@@ -271,15 +144,11 @@ class SupportTest : public HloHardwareIndependentTestBase,
               return ParseAndReturnVerifiedModule(hlo_text);
             }) {}
 
-  virtual bool EnableTilingPropagation() const = 0;
-
   DebugOptions GetDebugOptionsForTest() const override {
     auto options = HloHardwareIndependentTestBase::GetDebugOptionsForTest();
     // It's necessary to set this manually, because it's disabled in optimized
     // builds and there are some ASAN builds that run on TAP with -c opt.
     options.set_xla_gpu_llvm_verification_level(1);
-    options.set_xla_gpu_experimental_enable_tiling_propagation(
-        EnableTilingPropagation());
     return options;
   }
 
@@ -409,19 +278,7 @@ class SupportTest : public HloHardwareIndependentTestBase,
   }
 };
 
-class SupportTestWithTilingParam : public SupportTest,
-                                   public ::testing::WithParamInterface<bool> {
- public:
-  bool EnableTilingPropagation() const override { return GetParam(); }
-};
-
-INSTANTIATE_TEST_SUITE_P(SupportTestWithTilingParamTestSuite,
-                         SupportTestWithTilingParam, ::testing::Bool(),
-                         [](const ::testing::TestParamInfo<bool>& info) {
-                           return TilingParametersToString(info.param);
-                         });
-
-TEST_P(SupportTestWithTilingParam, IsTritonSupportedComputationSkipsRootTuple) {
+TEST_F(SupportTest, IsTritonSupportedComputationSkipsRootTuple) {
   const std::string kHlo = R"(
   HloModule m
   ENTRY main {
@@ -435,21 +292,43 @@ TEST_P(SupportTestWithTilingParam, IsTritonSupportedComputationSkipsRootTuple) {
       *module->entry_computation(), se::CudaComputeCapability::Hopper()));
 }
 
-class SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam
-    : public SupportTest,
-      public ::testing::WithParamInterface<std::tuple<
-          PrimitiveType, HloOpcode, se::GpuComputeCapability, bool>> {
- public:
-  bool EnableTilingPropagation() const override {
-    return std::get<3>(GetParam());
+// TODO(b/593322743): Remove this test along with
+// `IsTritonSupportedInstructionForFusion` once PriorityFusion can fuse shift
+// ops without severely regressing compile time (verify b/592705587).
+TEST_F(SupportTest, IsTritonSupportedInstructionForFusionDisallowsShiftOps) {
+  constexpr absl::string_view kHlo = R"(
+  HloModule m
+  ENTRY main {
+    p0 = u32[16] parameter(0)
+    p1 = u32[16] parameter(1)
+    shl = u32[16] shift-left(p0, p1)
+    srl = u32[16] shift-right-logical(p0, p1)
+    sra = u32[16] shift-right-arithmetic(p0, p1)
+    add = u32[16] add(p0, p1)
+    ROOT res = (u32[16], u32[16], u32[16], u32[16]) tuple(shl, srl, sra, add)
+  })";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const se::GpuComputeCapability cc = se::CudaComputeCapability::Hopper();
+  for (absl::string_view name : {"shl", "srl", "sra"}) {
+    const HloInstruction* instr = FindInstruction(module.get(), name);
+    ASSERT_NE(instr, nullptr);
+    EXPECT_TRUE(IsTritonSupportedInstruction(*instr, cc));
+    EXPECT_FALSE(IsTritonSupportedInstructionForFusion(*instr, cc));
   }
-};
+  const HloInstruction* add = FindInstruction(module.get(), "add");
+  ASSERT_NE(add, nullptr);
+  EXPECT_TRUE(IsTritonSupportedInstructionForFusion(*add, cc));
+}
 
-using BitcastOrReshapeTest =
-    SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+class SupportTestWithTypeAndOpcodeAndDeviceParam
+    : public SupportTest,
+      public ::testing::WithParamInterface<
+          std::tuple<PrimitiveType, HloOpcode, se::GpuComputeCapability>> {};
+
+using BitcastOrReshapeTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(BitcastOrReshapeTest, IsTritonSupportedBitcastOrReshape) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   parameter_0 = $0[1,16,4] parameter(0)
@@ -462,7 +341,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(BitcastOrReshapeTest, IsTritonSupported0DBitcastOrReshape) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   parameter_0 = $0[1,1,1] parameter(0)
@@ -479,13 +358,13 @@ constexpr std::array kTestedOpsBitcastReshape = {HloOpcode::kBitcast,
 
 INSTANTIATE_TEST_SUITE_P(
     BitcastOrReshapeTestSuite, BitcastOrReshapeTest,
-    AllTestCombinationsForOpcodesWithTiling(kTestedOpsBitcastReshape),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+    AllTestCombinationsForOpcodes(kTestedOpsBitcastReshape),
+    SupportTestTypeAndOpcodeAndDeviceToString);
 
-using PadTest = SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using PadTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(PadTest, IsTritonSupportedHighPad) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   p0 = $0[4, 4] parameter(0)
@@ -499,7 +378,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(PadTest, IsTritonSupportedInteriorPad) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   p0 = $0[4] parameter(0)
@@ -513,7 +392,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(PadTest, IsTritonSupportedLowPad) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   p0 = $0[4] parameter(0)
@@ -529,12 +408,12 @@ ENTRY triton_computation {
 constexpr std::array kTestedOpsPad = {HloOpcode::kPad};
 
 INSTANTIATE_TEST_SUITE_P(PadTestSuite, PadTest,
-                         AllTestCombinationsForOpcodesWithTiling(kTestedOpsPad),
-                         SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+                         AllTestCombinationsForOpcodes(kTestedOpsPad),
+                         SupportTestTypeAndOpcodeAndDeviceToString);
 
-TEST_F(HloHardwareIndependentTestBase, PadOutsideGemmFusionIsRejected) {
+TEST_F(HloHardwareIndependentTestBase, PadOutsideFusionIsAllowed) {
   const std::string kHlo = R"(
-HloModule PadOutsideGemmFusion
+HloModule PadOutsideFusion
 
 ENTRY main {
   p0 = f32[4, 4] parameter(0)
@@ -546,13 +425,10 @@ ENTRY main {
   const HloInstruction* pad = module->entry_computation()->root_instruction();
   auto decision = IsTritonSupportedInstruction(
       *pad, se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
-  EXPECT_FALSE(decision);
-  EXPECT_THAT(
-      decision.Explain(),
-      ::testing::HasSubstr("Pads are only supported within GEMM fusions"));
+  EXPECT_TRUE(decision) << decision.Explain();
 }
 
-TEST_F(HloHardwareIndependentTestBase, PadInsideGenericTritonFusionIsRejected) {
+TEST_F(HloHardwareIndependentTestBase, PadInsideGenericTritonFusionIsAllowed) {
   const std::string kHlo = R"(
 HloModule PadInsideGenericTritonFusion
 
@@ -577,10 +453,7 @@ ENTRY main {
   const HloInstruction* pad = comp->root_instruction();
   auto decision = IsTritonSupportedInstruction(
       *pad, se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
-  EXPECT_FALSE(decision);
-  EXPECT_THAT(
-      decision.Explain(),
-      ::testing::HasSubstr("Pads are only supported within GEMM fusions"));
+  EXPECT_TRUE(decision) << decision.Explain();
 }
 
 TEST_F(HloHardwareIndependentTestBase, PadInsideGemmFusionIsAllowed) {
@@ -611,11 +484,10 @@ ENTRY main {
   EXPECT_TRUE(decision);
 }
 
-using UnaryElementwiseTest =
-    SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using UnaryElementwiseTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(UnaryElementwiseTest, IsTritonSupportedUnaryElementwise) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kDefaultHloTemplate = R"(
 ENTRY triton_computation {
   parameter_0 = $0[33,68] parameter(0)
@@ -706,21 +578,17 @@ constexpr std::array kTestedOpsUnaryElementwise = {
 
 INSTANTIATE_TEST_SUITE_P(
     UnaryElementwiseTestSuite, UnaryElementwiseTest,
-    AllTestCombinationsForOpcodesWithTiling(kTestedOpsUnaryElementwise),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+    AllTestCombinationsForOpcodes(kTestedOpsUnaryElementwise),
+    SupportTestTypeAndOpcodeAndDeviceToString);
 
 class ConvertTest
     : public SupportTest,
-      public ::testing::WithParamInterface<std::tuple<
-          PrimitiveType, PrimitiveType, se::GpuComputeCapability, bool>> {
- public:
-  bool EnableTilingPropagation() const override {
-    return std::get<3>(GetParam());
-  }
+      public ::testing::WithParamInterface<
+          std::tuple<PrimitiveType, PrimitiveType, se::GpuComputeCapability>> {
 };
 
 TEST_P(ConvertTest, Convert) {
-  auto [data_type_in, data_type_out, cc, tiling] = GetParam();
+  auto [data_type_in, data_type_out, cc] = GetParam();
 
   const std::string hlo_text = absl::Substitute(
       R"(
@@ -737,14 +605,8 @@ ENTRY triton_computation {
           hlo_text, data_type_in,  // The type provided here is irrelevant.
           HloOpcode::kConvert));
 
-  // The two variables below are only needed prior to C++20 as capturing
-  // structured bindings is not supported.
-  // TODO(b/328238952): remove this indirection after XLA moves to C++20.
-  PrimitiveType captured_in = data_type_in;
-  PrimitiveType captured_out = data_type_out;
-
   auto any_is = [=](PrimitiveType compare) {
-    return captured_in == compare || captured_out == compare;
+    return data_type_in == compare || data_type_out == compare;
   };
 
   bool crashes_on_failure = false;
@@ -778,29 +640,17 @@ ENTRY triton_computation {
 
 constexpr std::array kTestedOpsConvert = {HloOpcode::kConvert};
 
-std::string ConvertTestParamToString(
-    const ::testing::TestParamInfo<std::tuple<
-        PrimitiveType, PrimitiveType, se::GpuComputeCapability, bool>>& data) {
-  auto [type_in, type_out, cc, tiling] = data.param;
-  return absl::StrCat(primitive_util::LowercasePrimitiveTypeName(type_in), "_",
-                      primitive_util::LowercasePrimitiveTypeName(type_out), "_",
-                      ComputeCapabilityToString(cc),
-                      TilingParametersToString(tiling));
-}
-
 INSTANTIATE_TEST_SUITE_P(
     ConvertTestSuite, ConvertTest,
     ::testing::Combine(::testing::ValuesIn(AllXlaDataTypes()),
                        ::testing::ValuesIn(AllXlaDataTypes()),
-                       ::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    ConvertTestParamToString);
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTwoTypesAndDeviceToString);
 
-using BinaryElementwiseTest =
-    SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using BinaryElementwiseTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(BinaryElementwiseTest, IsTritonSupportedBinaryElementwise) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   parameter_0 = $0[11,63] parameter(0)
@@ -829,21 +679,13 @@ ENTRY triton_computation {
          data_type == PrimitiveType::F8E4M3FN)) {
       fail_mode = ExpectedFailMode::kCrash;
     }
-  } else {
-    if (((opcode == HloOpcode::kMaximum || opcode == HloOpcode::kMinimum) &&
-         (data_type == PrimitiveType::F8E5M2 ||
-          data_type == PrimitiveType::F8E4M3FN ||
-          data_type == PrimitiveType::F8E5M2FNUZ ||
-          data_type == PrimitiveType::F8E4M3FNUZ))) {
-      fail_mode = ExpectedFailMode::kCrash;
-    }
   }
 
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 32}, cc, fail_mode);
 }
 
 TEST_P(BinaryElementwiseTest, IsTritonSupportedBinaryElementwise0D) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   parameter_0 = $0[] parameter(0)
@@ -870,14 +712,6 @@ ENTRY triton_computation {
         (data_type == PrimitiveType::BF16 || data_type == PrimitiveType::F16 ||
          data_type == PrimitiveType::F8E5M2 ||
          data_type == PrimitiveType::F8E4M3FN)) {
-      fail_mode = ExpectedFailMode::kCrash;
-    }
-  } else {
-    if (((opcode == HloOpcode::kMaximum || opcode == HloOpcode::kMinimum) &&
-         (data_type == PrimitiveType::F8E5M2 ||
-          data_type == PrimitiveType::F8E4M3FN ||
-          data_type == PrimitiveType::F8E5M2FNUZ ||
-          data_type == PrimitiveType::F8E4M3FNUZ))) {
       fail_mode = ExpectedFailMode::kCrash;
     }
   }
@@ -910,14 +744,13 @@ constexpr std::array kTestedOpsBinaryElementwise = {
 
 INSTANTIATE_TEST_SUITE_P(
     BinaryElementwiseTestSuite, BinaryElementwiseTest,
-    AllTestCombinationsForOpcodesWithTiling(kTestedOpsBinaryElementwise),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+    AllTestCombinationsForOpcodes(kTestedOpsBinaryElementwise),
+    SupportTestTypeAndOpcodeAndDeviceToString);
 
-using TernaryElementwiseTest =
-    SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using TernaryElementwiseTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(TernaryElementwiseTest, IsTritonSupportedTernaryElementwise) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   parameter_0 = $2[13,63] parameter(0)
@@ -934,30 +767,18 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(TestedInstruction ti, ParseTemplateAndGetInstruction(
                                                  hlo_text, data_type, opcode));
 
-  bool skip_failure_branch_to_avoid_crash = false;
-  if (cc.IsRocm()) {
-    skip_failure_branch_to_avoid_crash =
-        (opcode == HloOpcode::kClamp || opcode == HloOpcode::kSelect) &&
-        (data_type == PrimitiveType::F8E5M2 ||
-         data_type == PrimitiveType::F8E4M3FN ||
-         data_type == PrimitiveType::F8E5M2FNUZ ||
-         data_type == PrimitiveType::F8E4M3FNUZ);
-  }
-
-  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 32}, cc,
-                 skip_failure_branch_to_avoid_crash ? ExpectedFailMode::kCrash
-                                                    : ExpectedFailMode::kFail);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 32}, cc);
 }
 
-constexpr std::array kTestedOpsTernaryElementwise = {HloOpcode::kSelect,
-                                                     HloOpcode::kClamp};
+constexpr std::array kTestedOpsTernaryElementwise = {
+    HloOpcode::kSelect, HloOpcode::kClamp, HloOpcode::kFma};
 
 INSTANTIATE_TEST_SUITE_P(
     TernaryElementwiseTestSuite, TernaryElementwiseTest,
-    AllTestCombinationsForOpcodesWithTiling(kTestedOpsTernaryElementwise),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+    AllTestCombinationsForOpcodes(kTestedOpsTernaryElementwise),
+    SupportTestTypeAndOpcodeAndDeviceToString);
 
-using ReduceTest = SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using ReduceTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 static absl::string_view init_value(PrimitiveType dtype) {
   if (dtype == C64 || dtype == C128) {
@@ -970,7 +791,7 @@ static absl::string_view init_value(PrimitiveType dtype) {
 }
 
 TEST_P(ReduceTest, IsTritonSupportedReduction) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = absl::Substitute(R"(
 add {
   Arg_0 = $$0[] parameter(0)
@@ -988,15 +809,7 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
       ParseTemplateAndGetInstruction(kHloTestTemplate, data_type, opcode));
-  bool crashes_on_failure = data_type == PrimitiveType::F8E4M3FN ||
-                            data_type == PrimitiveType::F8E5M2;
-  if (cc.IsRocm()) {
-    crashes_on_failure |= data_type == PrimitiveType::F8E5M2FNUZ ||
-                          data_type == PrimitiveType::F8E4M3FNUZ;
-  }
-  RunSupportTest(
-      std::move(ti), /*output_tile_sizes=*/{1}, cc,
-      crashes_on_failure ? ExpectedFailMode::kCrash : ExpectedFailMode::kFail);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
 TEST_P(ReduceTest, IsTritonSupportedReductionWithMultidimensionalTile) {
@@ -1021,7 +834,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(ReduceTest, MultidimensionReductionIsSupported) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = absl::Substitute(R"(
 add {
   Arg_0 = $$0[] parameter(0)
@@ -1039,10 +852,6 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
       ParseTemplateAndGetInstruction(kHloTestTemplate, data_type, opcode));
-  if (!tiling) {
-    EXPECT_FALSE(IsTritonSupportedInstruction(ti.Instruction(), cc));
-    return;
-  }
   if (!IsTritonSupportedInstruction(ti.Instruction(), cc)) {
     return;
   }
@@ -1050,7 +859,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(ReduceTest, IsTritonSupportedReduceWithNonLastReduceDimension) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = absl::Substitute(R"(
 add {
   Arg_0 = $$0[] parameter(0)
@@ -1068,20 +877,12 @@ ENTRY triton_computation {
       TestedInstruction ti,
       ParseTemplateAndGetInstruction(kHloTestTemplate, data_type, opcode));
 
-  bool crashes_on_failure = data_type == PrimitiveType::F8E4M3FN ||
-                            data_type == PrimitiveType::F8E5M2;
-  if (cc.IsRocm()) {
-    crashes_on_failure |= data_type == PrimitiveType::F8E5M2FNUZ ||
-                          data_type == PrimitiveType::F8E4M3FNUZ;
-  }
-  RunSupportTest(
-      std::move(ti), /*output_tile_sizes=*/{1}, cc,
-      crashes_on_failure ? ExpectedFailMode::kCrash : ExpectedFailMode::kFail);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
 TEST_P(ReduceTest,
        UnsupportedReduceWithMoreThanOneOperandsFailsGracefullyWithTriton) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = absl::Substitute(R"(
 add {
   Arg_0 = $$0[] parameter(0)
@@ -1130,7 +931,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(ReduceTest, UnsupportedReductionComputationFailsGracefullyWithTriton) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = absl::Substitute(R"(
 custom_call {
   Arg_0 = $$0[] parameter(0)
@@ -1151,15 +952,40 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
+TEST_F(SupportTest, ParameterOnlyReducerFailsGracefullyWithTriton) {
+  const std::string kHloTestTemplate = R"(
+take_last {
+  p0 = f32[] parameter(0)
+  ROOT p1 = f32[] parameter(1)
+}
+
+ENTRY triton_computation {
+  p0 = f32[4, 8] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT reduce = f32[4] reduce(p0, p1), dimensions={1}, to_apply=take_last
+})";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(kHloTestTemplate, F32,
+                                                      HloOpcode::kReduce));
+  const se::GpuComputeCapability cc = DefaultDeviceForTesting();
+  CodegenDecision decision = IsTritonSupportedInstruction(ti.Instruction(), cc);
+  EXPECT_FALSE(decision);
+  EXPECT_THAT(decision.Explain(),
+              ::testing::HasSubstr(
+                  "Reduction computation that just returns a parameter is not "
+                  "supported"));
+  // The emitter has to reject the computation as well: a padded tile must not
+  // silently reduce to the init value.
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
+}
+
 constexpr std::array kTestedOpsReduction = {HloOpcode::kReduce};
 
-INSTANTIATE_TEST_SUITE_P(
-    ReduceTestSuite, ReduceTest,
-    AllTestCombinationsForOpcodesWithTiling(kTestedOpsReduction),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(ReduceTestSuite, ReduceTest,
+                         AllTestCombinationsForOpcodes(kTestedOpsReduction),
+                         SupportTestTypeAndOpcodeAndDeviceToString);
 
-using ReductionComputationTest =
-    SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using ReductionComputationTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 // The test below tests what kind of binary element-wise operations are
 // supported within a reduction's computation.
@@ -1167,7 +993,7 @@ using ReductionComputationTest =
 // Note that there is a difference in what is supported inside the reduction
 // computation and in regular HLO. See triton_support.cc for more details.
 TEST_P(ReductionComputationTest, DifferentBinaryOps) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = absl::Substitute(
       R"(
 reduce_computation {
@@ -1213,20 +1039,13 @@ std::vector<HloOpcode> ExcludeOps(absl::Span<const HloOpcode> all_ops,
   return ret;
 }
 
-INSTANTIATE_TEST_SUITE_P(ReductionComputationTestSuite,
-                         ReductionComputationTest,
-                         AllTestCombinationsForOpcodesWithTiling(
-                             ExcludeOps(kTestedOpsBinaryElementwise,
-                                        {HloOpcode::kCompare})),
-                         SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(
+    ReductionComputationTestSuite, ReductionComputationTest,
+    AllTestCombinationsForOpcodes(ExcludeOps(kTestedOpsBinaryElementwise,
+                                             {HloOpcode::kCompare})),
+    SupportTestTypeAndOpcodeAndDeviceToString);
 
-class ScanTest
-    : public SupportTest,
-      public ::testing::WithParamInterface<
-          std::tuple<PrimitiveType, HloOpcode, se::GpuComputeCapability>> {
- public:
-  bool EnableTilingPropagation() const override { return true; }
-};
+using ScanTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(ScanTest, IsTritonSupportedScan) {
   auto [data_type, opcode, cc] = GetParam();
@@ -1249,15 +1068,7 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
       ParseTemplateAndGetInstruction(kHloTestTemplate, data_type, opcode));
-  bool crashes_on_failure = data_type == PrimitiveType::F8E4M3FN ||
-                            data_type == PrimitiveType::F8E5M2;
-  if (cc.IsRocm()) {
-    crashes_on_failure |= data_type == PrimitiveType::F8E5M2FNUZ ||
-                          data_type == PrimitiveType::F8E4M3FNUZ;
-  }
-  RunSupportTest(
-      std::move(ti), /*output_tile_sizes=*/{1}, cc,
-      crashes_on_failure ? ExpectedFailMode::kCrash : ExpectedFailMode::kFail);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
 constexpr std::array kTestedOpsScan = {HloOpcode::kScan};
@@ -1266,17 +1077,17 @@ INSTANTIATE_TEST_SUITE_P(ScanTestSuite, ScanTest,
                          AllTestCombinationsForOpcodes(kTestedOpsScan),
                          SupportTestTypeAndOpcodeAndDeviceToString);
 
-// Negative tests for CanTritonHandleScan forbid conditions.
+// Tests for CanTritonHandleScan.
 class ScanSupportTest : public SupportTest {
  public:
-  bool EnableTilingPropagation() const override { return true; }
-
-  void ExpectScanNotSupported(absl::string_view entry_hlo,
+  void ExpectScanNotSupported(absl::string_view expected_reason,
+                              absl::string_view entry_hlo,
                               absl::string_view combiner_hlo = R"(
   add {
     Arg_0 = f32[] parameter(0)
     Arg_1 = f32[] parameter(1)
-    ROOT add = f32[] add(Arg_0, Arg_1)
+    add = f32[] add(Arg_0, Arg_1)
+    ROOT t = (f32[], f32[]) tuple(add, add)
   })") {
     ASSERT_OK_AND_ASSIGN(auto module,
                          xla::ParseAndReturnUnverifiedModule(
@@ -1285,13 +1096,45 @@ class ScanSupportTest : public SupportTest {
         module->entry_computation()->root_instruction();
     const HloInstruction* scan =
         root->opcode() == HloOpcode::kScan ? root : root->operand(0);
-    EXPECT_FALSE(IsTritonSupportedInstruction(
-        *scan, se::CudaComputeCapability::Hopper()));
+    CodegenDecision decision = IsTritonSupportedInstruction(
+        *scan, se::CudaComputeCapability::Hopper());
+    EXPECT_FALSE(decision);
+    EXPECT_THAT(decision.Explain(), HasSubstr(expected_reason));
+  }
+
+  // Parses a bf16 scan whose combiner, named `combiner`, is `combiner_hlo`.
+  absl::StatusOr<TestedInstruction> ParseScanWithCombiner(
+      absl::string_view combiner_hlo) {
+    constexpr absl::string_view kEntryHlo = R"(
+  ENTRY triton_computation {
+    param = bf16[127] parameter(0)
+    init = bf16[] constant(0)
+    scan = (bf16[127], bf16[]) scan(param, init), dimensions={0},
+      to_apply=combiner, num_carries=1, is_associative=true
+    ROOT gte = bf16[127] get-tuple-element(scan), index=0
+  })";
+    return ParseTemplateAndGetInstruction(
+        absl::StrCat(combiner_hlo, "\n", kEntryHlo), PRIMITIVE_TYPE_INVALID,
+        HloOpcode::kScan);
+  }
+
+  // Expects that the scan with `combiner_hlo` is forbidden because it is not
+  // additive, and that the emitter rejects it as well.
+  void ExpectNonAdditiveScanNotSupported(absl::string_view combiner_hlo) {
+    ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                         ParseScanWithCombiner(combiner_hlo));
+    CodegenDecision decision = IsTritonSupportedInstruction(
+        ti.Instruction(), se::CudaComputeCapability::Ampere());
+    EXPECT_FALSE(decision);
+    EXPECT_THAT(decision.Explain(),
+                HasSubstr("Only additive scans are supported in Triton."));
+    RunSupportTest(std::move(ti), /*output_tile_sizes=*/{},
+                   se::CudaComputeCapability::Ampere());
   }
 };
 
 TEST_F(ScanSupportTest, ScanMustReturnTuple) {
-  ExpectScanNotSupported(R"(
+  ExpectScanNotSupported("Scan must return a tuple.", R"(
   ENTRY main {
     param = f32[10] parameter(0)
     init = f32[] constant(0)
@@ -1300,19 +1143,34 @@ TEST_F(ScanSupportTest, ScanMustReturnTuple) {
   })");
 }
 
-TEST_F(ScanSupportTest, ReverseScanNotSupported) {
-  ExpectScanNotSupported(R"(
-  ENTRY main {
+TEST_F(ScanSupportTest, ReverseScanSupported) {
+  constexpr absl::string_view kHloText = R"(
+  add {
+    Arg_0 = f32[] parameter(0)
+    Arg_1 = f32[] parameter(1)
+    add = f32[] add(Arg_0, Arg_1)
+    ROOT t = (f32[], f32[]) tuple(add, add)
+  }
+
+  ENTRY triton_computation {
     param = f32[10] parameter(0)
     init = f32[] constant(0)
     scan = (f32[10], f32[]) scan(param, init), dimensions={0}, to_apply=add,
       num_carries=1, is_associative=true, is_reverse=true
     ROOT gte = f32[10] get-tuple-element(scan), index=0
-  })");
+  })";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(
+                           kHloText, PRIMITIVE_TYPE_INVALID, HloOpcode::kScan));
+  EXPECT_TRUE(IsTritonSupportedInstruction(
+      ti.Instruction(), se::CudaComputeCapability::Hopper()));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{},
+                 se::CudaComputeCapability::Hopper());
 }
 
 TEST_F(ScanSupportTest, MultiInputScanNotSupported) {
-  ExpectScanNotSupported(R"(
+  ExpectScanNotSupported(
+      "Only single-input, single-carry scans are supported in Triton.", R"(
   ENTRY main {
     p0 = f32[10] parameter(0)
     p1 = f32[10] parameter(1)
@@ -1321,7 +1179,7 @@ TEST_F(ScanSupportTest, MultiInputScanNotSupported) {
       to_apply=add, num_carries=1, is_associative=true
     ROOT gte = f32[10] get-tuple-element(scan), index=0
   })",
-                         R"(
+      R"(
   add {
     Arg_0 = f32[] parameter(0)
     Arg_1 = f32[] parameter(1)
@@ -1333,7 +1191,8 @@ TEST_F(ScanSupportTest, MultiInputScanNotSupported) {
 }
 
 TEST_F(ScanSupportTest, MultiCarryScanNotSupported) {
-  ExpectScanNotSupported(R"(
+  ExpectScanNotSupported(
+      "Only single-input, single-carry scans are supported in Triton.", R"(
   ENTRY main {
     p0 = f32[10] parameter(0)
     init0 = f32[] constant(0)
@@ -1342,7 +1201,7 @@ TEST_F(ScanSupportTest, MultiCarryScanNotSupported) {
       to_apply=add, num_carries=2, is_associative=true
     ROOT gte = f32[10] get-tuple-element(scan), index=0
   })",
-                         R"(
+      R"(
   add {
     Arg_0 = f32[] parameter(0)
     Arg_1 = f32[] parameter(1)
@@ -1354,7 +1213,8 @@ TEST_F(ScanSupportTest, MultiCarryScanNotSupported) {
 }
 
 TEST_F(ScanSupportTest, NonAssociativeScanNotSupported) {
-  ExpectScanNotSupported(R"(
+  ExpectScanNotSupported("Triton requires the scan combiner to be associative.",
+                         R"(
   ENTRY main {
     param = f32[10] parameter(0)
     init = f32[] constant(0)
@@ -1364,10 +1224,137 @@ TEST_F(ScanSupportTest, NonAssociativeScanNotSupported) {
   })");
 }
 
-using TransposeTest = SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+TEST_F(ScanSupportTest, ScanOverNonLastDimensionSupported) {
+  constexpr absl::string_view kHloText = R"(
+  add {
+    Arg_0 = f32[8] parameter(0)
+    Arg_1 = f32[8] parameter(1)
+    add = f32[8] add(Arg_0, Arg_1)
+    ROOT t = (f32[8], f32[8]) tuple(add, add)
+  }
+
+  ENTRY triton_computation {
+    param = f32[16,8] parameter(0)
+    init = f32[8] parameter(1)
+    scan = (f32[16,8], f32[8]) scan(param, init), dimensions={0}, to_apply=add,
+      num_carries=1, is_associative=true
+    ROOT gte = f32[16,8] get-tuple-element(scan), index=0
+  })";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(
+                           kHloText, PRIMITIVE_TYPE_INVALID, HloOpcode::kScan));
+  EXPECT_TRUE(IsTritonSupportedInstruction(
+      ti.Instruction(), se::CudaComputeCapability::Hopper()));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{8},
+                 se::CudaComputeCapability::Hopper());
+}
+
+TEST_F(ScanSupportTest, FloatNormalizedAdditiveScanSupported) {
+  // FloatNormalization produces this combiner for bf16 scans on Ampere.
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti, ParseScanWithCombiner(R"(
+  combiner {
+    Arg_0 = bf16[] parameter(0)
+    Arg_1 = bf16[] parameter(1)
+    c0 = f32[] convert(Arg_0)
+    c1 = f32[] convert(Arg_1)
+    add = f32[] add(c0, c1)
+    out = bf16[] convert(add)
+    ROOT t = (bf16[], bf16[]) tuple(out, out)
+  })"));
+  EXPECT_TRUE(IsTritonSupportedInstruction(
+      ti.Instruction(), se::CudaComputeCapability::Ampere()));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{},
+                 se::CudaComputeCapability::Ampere());
+}
+
+TEST_F(ScanSupportTest, NonAdditiveScanNotSupported) {
+  ExpectNonAdditiveScanNotSupported(R"(
+  combiner {
+    Arg_0 = bf16[] parameter(0)
+    Arg_1 = bf16[] parameter(1)
+    max = bf16[] maximum(Arg_0, Arg_1)
+    ROOT t = (bf16[], bf16[]) tuple(max, max)
+  })");
+}
+
+TEST_F(ScanSupportTest, FloatNormalizedNonAdditiveScanNotSupported) {
+  ExpectNonAdditiveScanNotSupported(R"(
+  combiner {
+    Arg_0 = bf16[] parameter(0)
+    Arg_1 = bf16[] parameter(1)
+    c0 = f32[] convert(Arg_0)
+    c1 = f32[] convert(Arg_1)
+    max = f32[] maximum(c0, c1)
+    out = bf16[] convert(max)
+    ROOT t = (bf16[], bf16[]) tuple(out, out)
+  })");
+}
+
+TEST_F(ScanSupportTest, ScanWithCarryDifferentFromOutputNotSupported) {
+  ExpectNonAdditiveScanNotSupported(R"(
+  combiner {
+    Arg_0 = bf16[] parameter(0)
+    Arg_1 = bf16[] parameter(1)
+    sum = bf16[] add(Arg_0, Arg_1)
+    carry = bf16[] add(sum, Arg_0)
+    ROOT t = (bf16[], bf16[]) tuple(sum, carry)
+  })");
+}
+
+TEST_F(ScanSupportTest, ScanWithNonParameterAddOperandNotSupported) {
+  ExpectNonAdditiveScanNotSupported(R"(
+  combiner {
+    Arg_0 = bf16[] parameter(0)
+    Arg_1 = bf16[] parameter(1)
+    square = bf16[] multiply(Arg_0, Arg_0)
+    add = bf16[] add(square, Arg_1)
+    ROOT t = (bf16[], bf16[]) tuple(add, add)
+  })");
+}
+
+TEST_F(ScanSupportTest, ScanWithMixedParameterTypesNotSupported) {
+  // The add operands are converted parameters, so only the type check fails.
+  ExpectScanNotSupported("Only additive scans are supported in Triton.", R"(
+  ENTRY main {
+    param = bf16[10] parameter(0)
+    init = f32[] constant(0)
+    scan = (f32[10], f32[]) scan(param, init), dimensions={0}, to_apply=add,
+      num_carries=1, is_associative=true
+    ROOT gte = f32[10] get-tuple-element(scan), index=0
+  })",
+                         R"(
+  add {
+    Arg_0 = bf16[] parameter(0)
+    Arg_1 = f32[] parameter(1)
+    c0 = f32[] convert(Arg_0)
+    c1 = f32[] convert(Arg_1)
+    add = f32[] add(c0, c1)
+    out = f32[] convert(add)
+    ROOT t = (f32[], f32[]) tuple(out, out)
+  })");
+}
+
+TEST_F(ScanSupportTest, ScanWithoutOutputNotSupported) {
+  ExpectScanNotSupported("Only additive scans are supported in Triton.", R"(
+  ENTRY main {
+    param = f32[10] parameter(0)
+    init = f32[] constant(0)
+    ROOT scan = (f32[]) scan(param, init), dimensions={0}, to_apply=add,
+      num_carries=1, is_associative=true
+  })",
+                         R"(
+  add {
+    Arg_0 = f32[] parameter(0)
+    Arg_1 = f32[] parameter(1)
+    add = f32[] add(Arg_0, Arg_1)
+    ROOT t = (f32[]) tuple(add)
+  })");
+}
+
+using TransposeTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(TransposeTest, LoadTranspose3D) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   parameter_0 = $0[125,127,37] parameter(0)
@@ -1382,39 +1369,19 @@ ENTRY triton_computation {
 
 constexpr std::array kTestedOpsTranspose = {HloOpcode::kTranspose};
 
-INSTANTIATE_TEST_SUITE_P(
-    TransposeTestSuite, TransposeTest,
-    AllTestCombinationsForOpcodesWithTiling(kTestedOpsTranspose),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(TransposeTestSuite, TransposeTest,
+                         AllTestCombinationsForOpcodes(kTestedOpsTranspose),
+                         SupportTestTypeAndOpcodeAndDeviceToString);
 
 class SupportTestWithTypeAndDeviceParam
     : public SupportTest,
       public ::testing::WithParamInterface<
           std::tuple<PrimitiveType, se::GpuComputeCapability>> {};
 
-class SupportTestWithTypeAndDeviceAndTilingParam
-    : public SupportTest,
-      public ::testing::WithParamInterface<
-          std::tuple<PrimitiveType, se::GpuComputeCapability, bool>> {
- public:
-  bool EnableTilingPropagation() const override {
-    return std::get<2>(GetParam());
-  }
-};
-
-std::string SupportTestTypeAndDeviceAndTilingToString(
-    const ::testing::TestParamInfo<
-        std::tuple<PrimitiveType, se::GpuComputeCapability, bool>>& data) {
-  auto [type, cc, tiling] = data.param;
-  return absl::StrCat(primitive_util::LowercasePrimitiveTypeName(type), "_",
-                      ComputeCapabilityToString(cc),
-                      TilingParametersToString(tiling));
-}
-
-using SliceTest = SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using SliceTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(SliceTest, ContinuousSlice) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = (R"(
 ENTRY triton_computation {
   p = $0[128,32] parameter(0)
@@ -1428,7 +1395,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(SliceTest, NonContinuousSliceWhereStrideDividesOffsetEvenly) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = (R"(
 ENTRY triton_computation {
   p = f32[16,16,32] parameter(0)
@@ -1442,7 +1409,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(SliceTest, NonContinuousSliceWhereStrideDoesNotDivideOffsetEvenly) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = (R"(
 ENTRY triton_computation {
   p = f32[16,16,32] parameter(0)
@@ -1457,38 +1424,19 @@ ENTRY triton_computation {
 
 constexpr std::array kTestedOpsSlice = {HloOpcode::kSlice};
 
-INSTANTIATE_TEST_SUITE_P(
-    SliceTestSuite, SliceTest,
-    AllTestCombinationsForOpcodesWithTiling(kTestedOpsSlice),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(SliceTestSuite, SliceTest,
+                         AllTestCombinationsForOpcodes(kTestedOpsSlice),
+                         SupportTestTypeAndOpcodeAndDeviceToString);
 
 class SupportTestWithDeviceParam
     : public SupportTest,
       public ::testing::WithParamInterface<se::GpuComputeCapability> {};
 
-class SupportTestWithDeviceAndTilingParam
-    : public SupportTest,
-      public ::testing::WithParamInterface<
-          std::tuple<se::GpuComputeCapability, bool>> {
- public:
-  bool EnableTilingPropagation() const override {
-    return std::get<1>(GetParam());
-  }
-};
-
-std::string SupportTestDeviceAndTilingToString(
-    const ::testing::TestParamInfo<std::tuple<se::GpuComputeCapability, bool>>&
-        data) {
-  auto [cc, tiling] = data.param;
-  return absl::StrCat(ComputeCapabilityToString(cc),
-                      TilingParametersToString(tiling));
-}
-
-using ConcatenateDeviceTest = SupportTestWithDeviceAndTilingParam;
+using ConcatenateDeviceTest = SupportTestWithDeviceParam;
 
 TEST_P(ConcatenateDeviceTest,
        TritonDoesNotSupportConcatenateOfUnnestedParameters) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   p0 = $0[18,128,20] parameter(0)
@@ -1502,10 +1450,10 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 64, 1}, cc);
 }
 
-TEST_P(ConcatenateDeviceTest, TritonDoesNotSupportUnalignedConcatenate) {
-  auto [cc, tiling] = GetParam();
-  // Operand 0 has size 63 along concat dim (1), which is not divisible by 64.
-  // Operand 1 has size 128 (aligned).
+TEST_P(ConcatenateDeviceTest, TritonSupportsConcatenateOfOddSizedOperand) {
+  auto cc = GetParam();
+  // Operand 0 has an odd size (63) along concat dim (1), so only a tile size of
+  // 1 along that dimension keeps every tile inside one operand.
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   p0 = $0[18,63,20] parameter(0)
@@ -1515,19 +1463,33 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
                        ParseTemplateAndGetInstruction(kHloTestTemplate, F32,
                                                       HloOpcode::kConcatenate));
-  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 64, 1}, cc);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 1, 1}, cc);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    ConcatenateTestSuite, ConcatenateDeviceTest,
-    ::testing::Combine(::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestDeviceAndTilingToString);
+TEST_P(ConcatenateDeviceTest, TritonSupportsSub64AlignedConcatenate) {
+  auto cc = GetParam();
+  // Operand 0 has size 24 along concat dim (1), which is divisible by 8 (though
+  // not 64). With a compatible tile size (8 along concat dim), tiling succeeds.
+  const std::string kHloTestTemplate = R"(
+ENTRY triton_computation {
+  p0 = $0[18,24,20] parameter(0)
+  p1 = $0[18,128,20] parameter(1)
+  ROOT concatenate = $0[18,152,20] concatenate(p0, p1), dimensions={1}
+})";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(kHloTestTemplate, F32,
+                                                      HloOpcode::kConcatenate));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 8, 1}, cc);
+}
 
-using ConcatenateTest = SupportTestWithTypeAndDeviceAndTilingParam;
+INSTANTIATE_TEST_SUITE_P(ConcatenateTestSuite, ConcatenateDeviceTest,
+                         ::testing::ValuesIn(AllDevicesToTest()),
+                         SupportTestDeviceToString);
+
+using ConcatenateTest = SupportTestWithTypeAndDeviceParam;
 
 TEST_P(ConcatenateTest, IsTritonSupportedConcatenate) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   p0 = $0[128] parameter(0)
@@ -1546,14 +1508,86 @@ constexpr std::array kTestedOpsConcatenate = {HloOpcode::kConcatenate};
 INSTANTIATE_TEST_SUITE_P(
     ConcatenateTestSuite, ConcatenateTest,
     ::testing::Combine(::testing::ValuesIn(AllXlaDataTypes()),
-                       ::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestTypeAndDeviceAndTilingToString);
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTypeAndDeviceToString);
 
-using CollectiveTest = SupportTestWithTypeAndDeviceAndTilingParam;
+using DynamicSliceTest = SupportTestWithTypeAndDeviceParam;
+
+TEST_P(DynamicSliceTest, OperandTypes) {
+  auto [data_type, cc] = GetParam();
+  const std::string kHloTestTemplate = R"(
+ENTRY triton_computation {
+  operand = $0[256,256] parameter(0)
+  start_1 = s32[] parameter(1)
+  start_2 = s32[] constant(0)
+  ROOT dynamic_slice_op = $0[32,256] dynamic-slice(operand, start_1, start_2),
+                          dynamic_slice_sizes={32,256}
+})";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti, ParseTemplateAndGetInstruction(
+                                                 kHloTestTemplate, data_type,
+                                                 HloOpcode::kDynamicSlice));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{2, 4}, cc);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DynamicSliceTestSuite, DynamicSliceTest,
+    ::testing::Combine(::testing::ValuesIn(AllXlaDataTypes()),
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTypeAndDeviceToString);
+
+using DynamicSliceOffsetTypesTest = SupportTestWithTypeAndDeviceParam;
+
+TEST_P(DynamicSliceOffsetTypesTest, DynamicSlice2D) {
+  auto [data_type, cc] = GetParam();
+  const std::string kHloTestTemplate = R"(
+ENTRY triton_computation {
+  operand = f32[256,256] parameter(0)
+  start_1 = $0[] parameter(1)
+  start_2 = $0[] parameter(2)
+  ROOT dynamic_slice_op = f32[32,64] dynamic-slice(operand, start_1, start_2),
+                          dynamic_slice_sizes={32,64}
+})";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti, ParseTemplateAndGetInstruction(
+                                                 kHloTestTemplate, data_type,
+                                                 HloOpcode::kDynamicSlice));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{2, 4}, cc);
+}
+
+constexpr std::array kTestedOpsDynamicSlice = {HloOpcode::kDynamicSlice};
+
+// Dynamic slices whose offset is computed and shared between several slices.
+TEST_F(SupportTest, DynamicSlicesWithSharedComputedOffset) {
+  const std::string kHloTestTemplate = R"(
+ENTRY triton_computation {
+  p0 = s32[64] parameter(0)
+  p1 = s32[64] parameter(1)
+  p2 = u32[1] parameter(2)
+  convert = s32[1] convert(p2)
+  c16 = s32[1] constant({16})
+  multiply = s32[1] multiply(convert, c16)
+  offset = s32[] bitcast(multiply)
+  ds0 = s32[16] dynamic-slice(p0, offset), dynamic_slice_sizes={16}
+  ds1 = s32[16] dynamic-slice(p1, offset), dynamic_slice_sizes={16}
+  ROOT add = s32[16] add(ds0, ds1)
+})";
+  ASSERT_OK_AND_ASSIGN(
+      TestedInstruction ti,
+      ParseTemplateAndGetInstruction(kHloTestTemplate, PRIMITIVE_TYPE_INVALID,
+                                     HloOpcode::kDynamicSlice));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{16},
+                 DefaultDeviceForTesting());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DynamicSliceOffsetTypesTestSuite, DynamicSliceOffsetTypesTest,
+    ::testing::Combine(::testing::Values(S8, S16, S32, S64, U8, U16, U32, U64),
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTypeAndDeviceToString);
+
+using CollectiveTest = SupportTestWithTypeAndDeviceParam;
 
 TEST_P(CollectiveTest, IsTritonSupportedAllGather) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   input = $0[128,64] parameter(0)
@@ -1567,7 +1601,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(CollectiveTest, IsTritonSupportedAllGatherStartAndDone) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   input = $0[128,32] parameter(0)
@@ -1583,7 +1617,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(CollectiveTest, IsTritonSupportedAllReduce) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 apply_op {
   x = $0[] parameter(0)
@@ -1602,8 +1636,23 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{2, 2}, cc);
 }
 
+TEST_P(CollectiveTest, IsTritonSupportedAllToAll) {
+  auto [data_type, cc] = GetParam();
+  const std::string kHloTestTemplate = R"(
+ENTRY triton_computation {
+  input = $0[128,64] parameter(0)
+  ROOT all-to-all = $0[128,64] all-to-all(input),
+    replica_groups={{0,1}}, dimensions={1},
+    backend_config={"collective_backend_config":{"kernel_strategy":"KERNEL_STRATEGY_TRITON_ONE_SHOT"}}
+})";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(
+                           kHloTestTemplate, data_type, HloOpcode::kAllToAll));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{2, 2}, cc);
+}
+
 TEST_P(CollectiveTest, UnsupportedAllToAllFailsGracefullyWithTriton) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   input = $0[128,32] parameter(0)
@@ -1616,7 +1665,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(CollectiveTest, UnsupportedCollectivePermuteFailsGracefullyWithTriton) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   a = $0[128,32] parameter(0)
@@ -1632,7 +1681,7 @@ ENTRY triton_computation {
 
 TEST_P(CollectiveTest,
        UnsupportedCollectivePermuteStartAndDoneFailGracefullyWithTriton) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   // 'collective-permute-start' and 'collective-permute-done' need to be tested
   // together, since the HLO verifier relies on one directly consuming the
   // other.
@@ -1658,7 +1707,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(CollectiveTest, UnsupportedReduceScatterFailsGracefullyWithTriton) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 apply_op {
   lhs = $0[] parameter(0)
@@ -1682,7 +1731,7 @@ TEST_P(CollectiveTest,
   // 'async-start', 'async-update', and 'async-done' need to be tested together,
   // since the HLO verifier requires 'async-start' and 'async-done' to always
   // appear together within a module.
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 async_computation {
   ROOT p0 = $0[10] parameter(0)
@@ -1714,7 +1763,7 @@ ENTRY triton_computation {
 
 TEST_P(CollectiveTest,
        UnsupportedCollectiveBroadcastFailsGracefullyWithTriton) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   input = $0[128,32] parameter(0)
@@ -1728,7 +1777,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(CollectiveTest, UnsupportedReplicaIdFailsGracefullyWithTriton) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   ROOT replica_id = u32[] replica-id()
@@ -1741,7 +1790,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(CollectiveTest, UnsupportedPartitionIdFailsGracefullyWithTriton) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   ROOT partition_id = u32[] partition-id()
@@ -1754,7 +1803,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(CollectiveTest, UnsupportedRaggedAllToAllFailsGracefullyWithTriton) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   input = $0[128,32] parameter(0)
@@ -1800,14 +1849,13 @@ constexpr std::array kTestedOpsCollectives = {
 INSTANTIATE_TEST_SUITE_P(
     CollectiveTestSuite, CollectiveTest,
     ::testing::Combine(::testing::ValuesIn(AllXlaDataTypes()),
-                       ::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestTypeAndDeviceAndTilingToString);
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTypeAndDeviceToString);
 
-using BroadcastTest = SupportTestWithTypeAndDeviceAndTilingParam;
+using BroadcastTest = SupportTestWithTypeAndDeviceParam;
 
 TEST_P(BroadcastTest, Broadcast) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   input = $0[35,131] parameter(0)
@@ -1824,14 +1872,13 @@ constexpr std::array kTestedOpsBroadcast = {HloOpcode::kBroadcast};
 INSTANTIATE_TEST_SUITE_P(
     BroadcastTestSuite, BroadcastTest,
     ::testing::Combine(::testing::ValuesIn(AllXlaDataTypes()),
-                       ::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestTypeAndDeviceAndTilingToString);
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTypeAndDeviceToString);
 
-using ParameterTest = SupportTestWithTypeAndDeviceAndTilingParam;
+using ParameterTest = SupportTestWithTypeAndDeviceParam;
 
 TEST_P(ParameterTest, Parameter) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   std::string hlo_test_template =
       R"(
 ENTRY triton_computation {
@@ -1855,16 +1902,15 @@ constexpr std::array kTestedOpsParameter = {HloOpcode::kParameter};
 INSTANTIATE_TEST_SUITE_P(
     ParameterTestSuite, ParameterTest,
     ::testing::Combine(::testing::ValuesIn(AllXlaDataTypes()),
-                       ::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestTypeAndDeviceAndTilingToString);
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTypeAndDeviceToString);
 
-using ConstantTest = SupportTestWithTypeAndDeviceAndTilingParam;
+using ConstantTest = SupportTestWithTypeAndDeviceParam;
 
 TEST_P(ConstantTest, ConstantEffectiveScalar) {
   // The IsTritonSupportedReduction effectively tests the scalar constant
   // support.
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = absl::Substitute(R"(
 ENTRY triton_computation {
   ROOT const = $$0[1,1] constant({{$0}})
@@ -1880,7 +1926,7 @@ ENTRY triton_computation {
 TEST_P(ConstantTest, Constant2D) {
   // The IsTritonSupportedReduction effectively tests the scalar constant
   // support.
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = absl::Substitute(R"(
 ENTRY triton_computation {
   ROOT const = $$0[3,3] constant({{$0,$0,$0},{$0,$0,$0},{$0,$0,$0}})
@@ -1898,14 +1944,13 @@ constexpr std::array kTestedOpsConstant = {HloOpcode::kConstant};
 INSTANTIATE_TEST_SUITE_P(
     ConstantTestSuite, ConstantTest,
     ::testing::Combine(::testing::ValuesIn(AllXlaDataTypes()),
-                       ::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestTypeAndDeviceAndTilingToString);
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTypeAndDeviceToString);
 
-using IotaTest = SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using IotaTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(IotaTest, Iota2D) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   ROOT input = $0[35,131] iota(), iota_dimension=0
@@ -1918,15 +1963,14 @@ ENTRY triton_computation {
 
 constexpr std::array kTestedOpsIota = {HloOpcode::kIota};
 
-INSTANTIATE_TEST_SUITE_P(
-    IotaTestSuite, IotaTest,
-    AllTestCombinationsForOpcodesWithTiling(kTestedOpsIota),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(IotaTestSuite, IotaTest,
+                         AllTestCombinationsForOpcodes(kTestedOpsIota),
+                         SupportTestTypeAndOpcodeAndDeviceToString);
 
-using RngTest = SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using RngTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(RngTest, Rng) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   low = $0[] parameter(0)
@@ -1942,13 +1986,13 @@ ENTRY triton_computation {
 constexpr std::array kTestedOpsRng = {HloOpcode::kRng};
 
 INSTANTIATE_TEST_SUITE_P(RngTestSuite, RngTest,
-                         AllTestCombinationsForOpcodesWithTiling(kTestedOpsRng),
-                         SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+                         AllTestCombinationsForOpcodes(kTestedOpsRng),
+                         SupportTestTypeAndOpcodeAndDeviceToString);
 
-using RngBitGeneratorTest = SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using RngBitGeneratorTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(RngBitGeneratorTest, RngBitGenerator) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   state = u64[2] parameter(0)
@@ -1963,13 +2007,13 @@ ENTRY triton_computation {
 
 INSTANTIATE_TEST_SUITE_P(
     RngBitGeneratorTestSuite, RngBitGeneratorTest,
-    AllTestCombinationsForOpcodesWithTiling({HloOpcode::kRngBitGenerator}),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+    AllTestCombinationsForOpcodes({HloOpcode::kRngBitGenerator}),
+    SupportTestTypeAndOpcodeAndDeviceToString);
 
-using RngGetAndUpdateStateTest = SupportTestWithDeviceAndTilingParam;
+using RngGetAndUpdateStateTest = SupportTestWithDeviceParam;
 
 TEST_P(RngGetAndUpdateStateTest, RngGetAndUpdateState) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   ROOT root = u64[2]{0} rng-get-and-update-state(), delta=4096
@@ -1981,16 +2025,15 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    RngGetAndUpdateStateTestSuite, RngGetAndUpdateStateTest,
-    ::testing::Combine(::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(RngGetAndUpdateStateTestSuite,
+                         RngGetAndUpdateStateTest,
+                         ::testing::ValuesIn(AllDevicesToTest()),
+                         SupportTestDeviceToString);
 
-using ComplexTest = SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using ComplexTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(ComplexTest, Complex) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
 
   const std::string kF32HloTestTemplate = R"(
 ENTRY triton_computation {
@@ -2013,15 +2056,14 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{16, 32}, cc);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    ComplexTestSuite, ComplexTest,
-    AllTestCombinationsForOpcodesWithTiling({HloOpcode::kComplex}),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(ComplexTestSuite, ComplexTest,
+                         AllTestCombinationsForOpcodes({HloOpcode::kComplex}),
+                         SupportTestTypeAndOpcodeAndDeviceToString);
 
-using ConditionalTest = SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using ConditionalTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(ConditionalTest, Conditional) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 true_branch {
   p_true = $0[10] parameter(0)
@@ -2046,13 +2088,13 @@ ENTRY triton_computation {
 
 INSTANTIATE_TEST_SUITE_P(
     ConditionalTestSuite, ConditionalTest,
-    AllTestCombinationsForOpcodesWithTiling({HloOpcode::kConditional}),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+    AllTestCombinationsForOpcodes({HloOpcode::kConditional}),
+    SupportTestTypeAndOpcodeAndDeviceToString);
 
-using WhileTest = SupportTestWithDeviceAndTilingParam;
+using WhileTest = SupportTestWithDeviceParam;
 // TODO: b/363981282 - Add tests for more data types.
 TEST_P(WhileTest, While) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 body {
   constant = s32[] constant(1)
@@ -2075,16 +2117,14 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{}, cc);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    WhileTestSuite, WhileTest,
-    ::testing::Combine(::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(WhileTestSuite, WhileTest,
+                         ::testing::ValuesIn(AllDevicesToTest()),
+                         SupportTestDeviceToString);
 
-using CallTest = SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using CallTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(CallTest, Call) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 called_computation {
   p = $0[10] parameter(0)
@@ -2101,16 +2141,14 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    CallTestSuite, CallTest,
-    AllTestCombinationsForOpcodesWithTiling({HloOpcode::kCall}),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(CallTestSuite, CallTest,
+                         AllTestCombinationsForOpcodes({HloOpcode::kCall}),
+                         SupportTestTypeAndOpcodeAndDeviceToString);
 
-using BatchNormInferenceTest =
-    SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using BatchNormInferenceTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(BatchNormInferenceTest, BatchNormInference) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   operand = $0[4,8,16,32] parameter(0)
@@ -2129,14 +2167,13 @@ ENTRY triton_computation {
 
 INSTANTIATE_TEST_SUITE_P(
     BatchNormInferenceSuite, BatchNormInferenceTest,
-    AllTestCombinationsForOpcodesWithTiling({HloOpcode::kBatchNormInference}),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+    AllTestCombinationsForOpcodes({HloOpcode::kBatchNormInference}),
+    SupportTestTypeAndOpcodeAndDeviceToString);
 
-using BatchNormTrainingTest =
-    SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using BatchNormTrainingTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(BatchNormTrainingTest, BatchNormTraining) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   operand = $0[4,8,16,32] parameter(0)
@@ -2154,13 +2191,13 @@ ENTRY triton_computation {
 
 INSTANTIATE_TEST_SUITE_P(
     BatchNormTrainingSuite, BatchNormTrainingTest,
-    AllTestCombinationsForOpcodesWithTiling({HloOpcode::kBatchNormTraining}),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+    AllTestCombinationsForOpcodes({HloOpcode::kBatchNormTraining}),
+    SupportTestTypeAndOpcodeAndDeviceToString);
 
-using BatchNormGradTest = SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using BatchNormGradTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(BatchNormGradTest, BatchNormGrad) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   operand = $0[4,8,16,32] parameter(0)
@@ -2180,33 +2217,13 @@ ENTRY triton_computation {
 
 INSTANTIATE_TEST_SUITE_P(
     BatchNormGradSuite, BatchNormGradTest,
-    AllTestCombinationsForOpcodesWithTiling({HloOpcode::kBatchNormGrad}),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+    AllTestCombinationsForOpcodes({HloOpcode::kBatchNormGrad}),
+    SupportTestTypeAndOpcodeAndDeviceToString);
 
-using DomainTest = SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
-
-TEST_P(DomainTest, Domain) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
-  const std::string kHloTestTemplate = R"(
-ENTRY triton_computation {
-  operand = $0[] parameter(0)
-  ROOT domain_op = $0[] domain(operand), domain={kind="sharding", entry={maximal device=0}, exit={maximal device=1}}
-})";
-  ASSERT_OK_AND_ASSIGN(
-      TestedInstruction ti,
-      ParseTemplateAndGetInstruction(kHloTestTemplate, data_type, opcode));
-  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{}, cc);
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    DomainSuite, DomainTest,
-    AllTestCombinationsForOpcodesWithTiling({HloOpcode::kDomain}),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
-
-using GetDimensionSizeTest = SupportTestWithDeviceAndTilingParam;
+using GetDimensionSizeTest = SupportTestWithDeviceParam;
 
 TEST_P(GetDimensionSizeTest, GetDimensionSize) {
-  const auto [cc, tiling] = GetParam();
+  const auto cc = GetParam();
 
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
@@ -2220,16 +2237,14 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{}, cc);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    GetDimensionSizeSuite, GetDimensionSizeTest,
-    ::testing::Combine(::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(GetDimensionSizeSuite, GetDimensionSizeTest,
+                         ::testing::ValuesIn(AllDevicesToTest()),
+                         SupportTestDeviceToString);
 
-using ReverseTest = SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using ReverseTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(ReverseTest, Reverse) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   operand = $0[16,32] parameter(0)
@@ -2241,40 +2256,31 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{4, 8}, cc);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    ReverseSuite, ReverseTest,
-    AllTestCombinationsForOpcodesWithTiling({HloOpcode::kReverse}),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(ReverseSuite, ReverseTest,
+                         AllTestCombinationsForOpcodes({HloOpcode::kReverse}),
+                         SupportTestTypeAndOpcodeAndDeviceToString);
 
-class DotTestTiling : public SupportTest,
-                      public ::testing::WithParamInterface<bool> {
- public:
-  bool EnableTilingPropagation() const override { return GetParam(); }
-};
-using DotTestSimple = DotTestTiling;
+using DotTestSimple = SupportTest;
 using DotTest = SupportTest;
 
 class DotTypesTest
     : public SupportTest,
-      public ::testing::WithParamInterface<std::tuple<
-          PrimitiveType, PrimitiveType, se::GpuComputeCapability, bool>> {
+      public ::testing::WithParamInterface<
+          std::tuple<PrimitiveType, PrimitiveType, se::GpuComputeCapability>> {
  public:
-  bool EnableTilingPropagation() const override {
-    return std::get<3>(GetParam());
-  }
   static std::string ParamToString(
       const ::testing::TestParamInfo<DotTypesTest::ParamType>& data) {
-    auto [result_type, input_type, cc, tiling] = data.param;
-    return absl::StrCat(
-        primitive_util::LowercasePrimitiveTypeName(result_type), "_",
-        primitive_util::LowercasePrimitiveTypeName(input_type), "_",
-        ComputeCapabilityToString(cc), TilingParametersToString(tiling));
+    auto [result_type, input_type, cc] = data.param;
+    return absl::StrCat(primitive_util::LowercasePrimitiveTypeName(result_type),
+                        "_",
+                        primitive_util::LowercasePrimitiveTypeName(input_type),
+                        "_", ComputeCapabilityToString(cc));
   };
 };
 
 TEST_P(DotTypesTest, Dot) {
   // Testing B[] = dot(A[], A[]).
-  auto [result_type, input_type, cc, tiling] = GetParam();
+  auto [result_type, input_type, cc] = GetParam();
 
   ExpectedFailMode fail_mode = ExpectedFailMode::kFail;
   if (input_type == F8E4M3FN || result_type == F8E4M3FN) {
@@ -2316,30 +2322,26 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Combine(
         ::testing::ValuesIn(AllOpSupportedTypes(HloOpcode::kDot)),
         ::testing::ValuesIn(AllOpSupportedTypes(HloOpcode::kDot)),
-        ::testing::ValuesIn(AllDevicesToTest()), ::testing::Bool()),
+        ::testing::ValuesIn(AllDevicesToTest())),
     DotTypesTest::ParamToString);
 
 class MixedF8DotTest
     : public SupportTest,
-      public ::testing::WithParamInterface<std::tuple<
-          PrimitiveType, PrimitiveType, se::GpuComputeCapability, bool>> {
+      public ::testing::WithParamInterface<
+          std::tuple<PrimitiveType, PrimitiveType, se::GpuComputeCapability>> {
  public:
-  bool EnableTilingPropagation() const override {
-    return std::get<3>(GetParam());
-  }
-
   static std::string ParamToString(
       const ::testing::TestParamInfo<ParamType>& info) {
-    auto [lhs_type, rhs_type, cc, tiling] = info.param;
-    return absl::StrCat(
-        primitive_util::LowercasePrimitiveTypeName(lhs_type), "_",
-        primitive_util::LowercasePrimitiveTypeName(rhs_type), "_",
-        ComputeCapabilityToString(cc), TilingParametersToString(tiling));
+    auto [lhs_type, rhs_type, cc] = info.param;
+    return absl::StrCat(primitive_util::LowercasePrimitiveTypeName(lhs_type),
+                        "_",
+                        primitive_util::LowercasePrimitiveTypeName(rhs_type),
+                        "_", ComputeCapabilityToString(cc));
   }
 };
 
 TEST_P(MixedF8DotTest, MixedF8Dot) {
-  auto [lhs_type, rhs_type, cc, tiling] = GetParam();
+  auto [lhs_type, rhs_type, cc] = GetParam();
   if (lhs_type == rhs_type) {
     GTEST_SKIP() << "Skipping same-type tests, covered by DotTypesTest";
   }
@@ -2372,11 +2374,10 @@ INSTANTIATE_TEST_SUITE_P(
     MixedF8DotTestSuite, MixedF8DotTest,
     ::testing::Combine(::testing::Values(F8E5M2, F8E4M3FN),
                        ::testing::Values(F8E5M2, F8E4M3FN),
-                       ::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
+                       ::testing::ValuesIn(AllDevicesToTest())),
     MixedF8DotTest::ParamToString);
 
-TEST_P(DotTestSimple, MixedFnuzF8DotIsSupportedOnRocmAndRejectedOnCuda) {
+TEST_F(DotTestSimple, MixedFnuzF8DotIsSupportedOnRocmAndRejectedOnCuda) {
   const std::string kHloTestTemplate = R"(
 triton_computation {
   p0 = f8e4m3fnuz[128,256] parameter(0)
@@ -2402,7 +2403,7 @@ triton_computation {
                  se::GpuComputeCapability(se::CudaComputeCapability::Hopper()));
 }
 
-TEST_P(DotTestSimple, SingleBatchDim) {
+TEST_F(DotTestSimple, SingleBatchDim) {
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   p0 = $0[16,128,256] parameter(0)
@@ -2420,7 +2421,7 @@ ENTRY triton_computation {
                  DefaultDeviceForTesting());
 }
 
-TEST_P(DotTestSimple, MultipleNonContractingDimensions) {
+TEST_F(DotTestSimple, MultipleNonContractingDimensions) {
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   p0 = $0[16,128,256] parameter(0)
@@ -2437,7 +2438,7 @@ ENTRY triton_computation {
                  DefaultDeviceForTesting());
 }
 
-TEST_P(DotTestSimple, MultipleContractingDimensions) {
+TEST_F(DotTestSimple, MultipleContractingDimensions) {
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   p0 = $0[128,16,256] parameter(0)
@@ -2455,7 +2456,7 @@ ENTRY triton_computation {
                  DefaultDeviceForTesting());
 }
 
-TEST_P(DotTestSimple, NonDefaultDimensionOrder_kmkn) {
+TEST_F(DotTestSimple, NonDefaultDimensionOrder_kmkn) {
   // Multiplying as [k, m] x [k, n] = [m, n].
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
@@ -2474,7 +2475,7 @@ ENTRY triton_computation {
                  DefaultDeviceForTesting());
 }
 
-TEST_P(DotTestSimple, NonDefaultDimensionOrder_mknk) {
+TEST_F(DotTestSimple, NonDefaultDimensionOrder_mknk) {
   // Muliplying as [m, k] x [n, k] = [m, n].
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
@@ -2493,34 +2494,26 @@ ENTRY triton_computation {
                  DefaultDeviceForTesting());
 }
 
-INSTANTIATE_TEST_SUITE_P(DotTestSuiteSimple, DotTestSimple, ::testing::Bool(),
-                         ::testing::PrintToStringParamName());
-
 class DotPrecisionTest
     : public DotTest,
-      public ::testing::WithParamInterface<std::tuple<
-          PrimitiveType, PrecisionConfig::Precision, PrecisionConfig::Precision,
-          se::GpuComputeCapability, bool>> {
- public:
-  bool EnableTilingPropagation() const override {
-    return std::get<4>(GetParam());
-  }
-};
+      public ::testing::WithParamInterface<
+          std::tuple<PrimitiveType, PrecisionConfig::Precision,
+                     PrecisionConfig::Precision, se::GpuComputeCapability>> {};
 
 std::string OperandPrecisionTestName(
     const ::testing::TestParamInfo<
         std::tuple<PrimitiveType, PrecisionConfig::Precision,
-                   PrecisionConfig::Precision, se::GpuComputeCapability, bool>>&
+                   PrecisionConfig::Precision, se::GpuComputeCapability>>&
         data) {
-  auto [type, lhs_precision, rhs_precision, cc, tiling] = data.param;
-  return absl::StrCat(
-      primitive_util::LowercasePrimitiveTypeName(type), "_",
-      PrecisionToString(lhs_precision), "_", PrecisionToString(rhs_precision),
-      "_", ComputeCapabilityToString(cc), TilingParametersToString(tiling));
+  auto [type, lhs_precision, rhs_precision, cc] = data.param;
+  return absl::StrCat(primitive_util::LowercasePrimitiveTypeName(type), "_",
+                      PrecisionToString(lhs_precision), "_",
+                      PrecisionToString(rhs_precision), "_",
+                      ComputeCapabilityToString(cc));
 }
 
 TEST_P(DotPrecisionTest, OperandPrecision) {
-  auto [data_type, lhs_precision, rhs_precision, cc, tiling] = GetParam();
+  auto [data_type, lhs_precision, rhs_precision, cc] = GetParam();
   std::string hlo_text = absl::Substitute(
       R"(
 ENTRY triton_computation {
@@ -2560,33 +2553,27 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::ValuesIn(AllOpSupportedTypes(HloOpcode::kDot)),
         ::testing::ValuesIn(kOperandPrecisions),
         ::testing::ValuesIn(kOperandPrecisions),
-        ::testing::ValuesIn(AllDevicesToTest()), ::testing::Bool()),
+        ::testing::ValuesIn(AllDevicesToTest())),
     OperandPrecisionTestName);
 
 class DotPrecisionAlgorithmTest
     : public DotTest,
       public ::testing::WithParamInterface<
           std::tuple<PrimitiveType, PrecisionConfig::Algorithm,
-                     se::GpuComputeCapability, bool>> {
- public:
-  bool EnableTilingPropagation() const override {
-    return std::get<3>(GetParam());
-  }
-};
+                     se::GpuComputeCapability>> {};
 
 std::string DotPrecisionAlgorithmTestName(
-    const ::testing::TestParamInfo<
-        std::tuple<PrimitiveType, PrecisionConfig::Algorithm,
-                   se::GpuComputeCapability, bool>>& data) {
-  auto [type, algorigthm, cc, tiling] = data.param;
+    const ::testing::TestParamInfo<std::tuple<
+        PrimitiveType, PrecisionConfig::Algorithm, se::GpuComputeCapability>>&
+        data) {
+  auto [type, algorigthm, cc] = data.param;
   return absl::StrCat(primitive_util::LowercasePrimitiveTypeName(type), "_",
                       AlgorithmToString(algorigthm), "_",
-                      ComputeCapabilityToString(cc),
-                      TilingParametersToString(tiling));
+                      ComputeCapabilityToString(cc));
 }
 
 TEST_P(DotPrecisionAlgorithmTest, Algorithm) {
-  auto [data_type, algorithm, cc, tiling] = GetParam();
+  auto [data_type, algorithm, cc] = GetParam();
   std::string hlo_text =
       absl::Substitute(R"(
 ENTRY triton_computation {
@@ -2626,20 +2613,14 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Combine(
         ::testing::ValuesIn(AllOpSupportedTypes(HloOpcode::kDot)),
         ::testing::ValuesIn(AllPrecisionAlgorithms()),
-        ::testing::ValuesIn(AllDevicesToTest()), ::testing::Bool()),
+        ::testing::ValuesIn(AllDevicesToTest())),
     DotPrecisionAlgorithmTestName);
 
-class ScaledDotTest
-    : public SupportTest,
-      public ::testing::WithParamInterface<std::tuple<PrimitiveType, bool>> {
- public:
-  bool EnableTilingPropagation() const override {
-    return std::get<1>(GetParam());
-  }
-};
+class ScaledDotTest : public SupportTest,
+                      public ::testing::WithParamInterface<PrimitiveType> {};
 
 TEST_P(ScaledDotTest, ScaledDotOperandTypes) {
-  auto [type, tiling] = GetParam();
+  auto type = GetParam();
   const std::string kHloTestTemplate = R"(
 HloModule ScaledDotOperandTypes
 
@@ -2662,7 +2643,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(ScaledDotTest, ScaledDotScaleTypes) {
-  auto [type, tiling] = GetParam();
+  auto type = GetParam();
   const std::string kHloTestTemplate = R"(
 HloModule ScaledDotOperandTypes
 
@@ -2686,16 +2667,12 @@ ENTRY triton_computation {
 
 std::string ScaledDotTestName(
     const ::testing::TestParamInfo<ScaledDotTest::ParamType>& info) {
-  auto [type, tiling] = info.param;
-  return absl::StrCat(primitive_util::LowercasePrimitiveTypeName(type),
-                      TilingParametersToString(tiling));
+  return std::string(primitive_util::LowercasePrimitiveTypeName(info.param));
 }
 
 INSTANTIATE_TEST_SUITE_P(
     ScaledDotTest, ScaledDotTest,
-    ::testing::Combine(
-        ::testing::ValuesIn(AllOpSupportedTypes(HloOpcode::kScaledDot)),
-        ::testing::Bool()),
+    ::testing::ValuesIn(AllOpSupportedTypes(HloOpcode::kScaledDot)),
     ScaledDotTestName);
 
 TEST_F(HloHardwareIndependentTestBase, ScaledDotPreAmpereIsRejected) {
@@ -2719,7 +2696,93 @@ ENTRY triton_computation {
       *dot, se::GpuComputeCapability(se::CudaComputeCapability::Volta())));
 }
 
-TEST_P(SupportTestWithTilingParam, NestedFusionsAreRejected) {
+TEST_F(HloHardwareIndependentTestBase, ScaledDotBlock16IsRejectedOnBlackwell) {
+  struct TestCase {
+    absl::string_view lhs;
+    absl::string_view rhs;
+    absl::string_view lhs_scale;
+    absl::string_view rhs_scale;
+    bool allowed_on_blackwell;
+  };
+  constexpr TestCase kCases[] = {
+      {"f4e2m1fn[128,256]", "f4e2m1fn[128,256]", "f8e4m3fn[128,16]",
+       "f8e4m3fn[128,16]", /*allowed_on_blackwell=*/true},
+      {"f4e2m1fn[128,256]", "f4e2m1fn[128,256]", "f8e4m3fn[128,16]",
+       "f8e8m0fnu[128,8]", /*allowed_on_blackwell=*/false},
+      {"f4e2m1fn[128,256]", "f4e2m1fn[128,256]", "f8e8m0fnu[128,8]",
+       "f8e4m3fn[128,16]", /*allowed_on_blackwell=*/false},
+      {"f4e2m1fn[128,256]", "f4e2m1fn[128,256]", "f8e8m0fnu[128,16]",
+       "f8e8m0fnu[128,16]", /*allowed_on_blackwell=*/false},
+      {"f8e4m3fn[128,256]", "f8e4m3fn[128,256]", "f8e8m0fnu[128,16]",
+       "f8e8m0fnu[128,8]", /*allowed_on_blackwell=*/false},
+      {"f4e2m1fn[128,256]", "f4e2m1fn[128,256]", "f8e8m0fnu[128,8]",
+       "f8e8m0fnu[128,8]", /*allowed_on_blackwell=*/true},
+  };
+  for (const TestCase& tc : kCases) {
+    std::string hlo =
+        absl::Substitute(R"hlo(
+      ENTRY e {
+        lhs = $0 parameter(0)
+        rhs = $1 parameter(1)
+        lhs_scale = $2 parameter(2)
+        rhs_scale = $3 parameter(3)
+        ROOT dot = bf16[128,128] scaled-dot(lhs, rhs, lhs_scale, rhs_scale),
+            lhs_contracting_dims={1}, rhs_contracting_dims={1}
+      })hlo",
+                         tc.lhs, tc.rhs, tc.lhs_scale, tc.rhs_scale);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo));
+    const HloInstruction* dot = module->entry_computation()->root_instruction();
+    CodegenDecision blackwell = IsTritonSupportedInstruction(
+        *dot, se::GpuComputeCapability(se::CudaComputeCapability::Blackwell()));
+    EXPECT_EQ(blackwell.IsAllowed(), tc.allowed_on_blackwell) << hlo;
+    if (!tc.allowed_on_blackwell) {
+      EXPECT_THAT(blackwell.Explain(), HasSubstr("block-16"));
+    }
+    EXPECT_TRUE(
+        IsTritonSupportedInstruction(
+            *dot, se::GpuComputeCapability(se::CudaComputeCapability::Hopper()))
+            .IsAllowed())
+        << hlo;
+  }
+}
+
+// Triton cannot lower F8E4M3FN conversions before sm89.
+class ScaledDotF8E4M3FNTest
+    : public SupportTest,
+      public ::testing::WithParamInterface<se::GpuComputeCapability> {};
+
+TEST_P(ScaledDotF8E4M3FNTest, MixedWithBF16) {
+  const std::string kHloTestTemplate = R"(
+HloModule ScaledDotF8E4M3FNMixedWithBF16
+
+ENTRY triton_computation {
+  lhs = f8e4m3fn[16, 32] parameter(0)
+  lhs_scale = f8e8m0fnu[16, 1] parameter(1)
+  rhs = $0[32, 16] parameter(2)
+  rhs_scale = f8e8m0fnu[] constant(1)
+  rhs_scale_broadcast = f8e8m0fnu[1, 16] broadcast(rhs_scale), dimensions={}
+  ROOT dot = f32[16, 16] scaled-dot(lhs, rhs, lhs_scale, rhs_scale_broadcast),
+      lhs_contracting_dims={1},
+      rhs_contracting_dims={0},
+      backend_config={sizes:[16]}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(kHloTestTemplate, BF16,
+                                                      HloOpcode::kScaledDot));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{16, 16}, GetParam(),
+                 ExpectedFailMode::kFailOrCrash);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ScaledDotF8E4M3FNTestSuite, ScaledDotF8E4M3FNTest,
+    ::testing::Values(
+        se::GpuComputeCapability(se::CudaComputeCapability::Ampere()),
+        se::GpuComputeCapability(se::CudaComputeCapability(8, 9)),
+        se::GpuComputeCapability(se::CudaComputeCapability::Hopper())));
+
+TEST_F(SupportTest, NestedFusionsAreRejected) {
   // Nested fusions are not supported by xtile emitter.
   absl::string_view hlo_text = R"(
 lhs {
@@ -2758,16 +2821,12 @@ ENTRY entry {
 
 class BitcastConvertTest
     : public SupportTest,
-      public ::testing::WithParamInterface<std::tuple<
-          PrimitiveType, PrimitiveType, se::GpuComputeCapability, bool>> {
- public:
-  bool EnableTilingPropagation() const override {
-    return std::get<3>(GetParam());
-  }
+      public ::testing::WithParamInterface<
+          std::tuple<PrimitiveType, PrimitiveType, se::GpuComputeCapability>> {
 };
 
 TEST_P(BitcastConvertTest, BitcastConvert) {
-  auto [data_type_in, data_type_out, cc, tiling] = GetParam();
+  auto [data_type_in, data_type_out, cc] = GetParam();
 
   if (primitive_util::IsComplexType(data_type_in) !=
       primitive_util::IsComplexType(data_type_out)) {
@@ -2820,7 +2879,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(BitcastConvertTest, BitcastConvertDisguisedAsBitcast) {
-  auto [data_type_in, data_type_out, cc, tiling] = GetParam();
+  auto [data_type_in, data_type_out, cc] = GetParam();
 
   if (primitive_util::IsComplexType(data_type_in) !=
       primitive_util::IsComplexType(data_type_out)) {
@@ -2873,25 +2932,23 @@ ENTRY triton_computation {
 
 std::string BitcastConvertTestName(
     const ::testing::TestParamInfo<BitcastConvertTest::ParamType>& info) {
-  auto [in_type, out_type, cc, tiling] = info.param;
+  auto [in_type, out_type, cc] = info.param;
   return absl::StrCat(primitive_util::LowercasePrimitiveTypeName(in_type), "_",
                       primitive_util::LowercasePrimitiveTypeName(out_type), "_",
-                      ComputeCapabilityToString(cc),
-                      TilingParametersToString(tiling));
+                      ComputeCapabilityToString(cc));
 }
 
 INSTANTIATE_TEST_SUITE_P(
     BitcastConvertSuite, BitcastConvertTest,
     ::testing::Combine(::testing::ValuesIn(AllXlaDataTypes()),
                        ::testing::ValuesIn(AllXlaDataTypes()),
-                       ::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
+                       ::testing::ValuesIn(AllDevicesToTest())),
     BitcastConvertTestName);
 
-using AddDependencyTest = SupportTestWithDeviceAndTilingParam;
+using AddDependencyTest = SupportTestWithDeviceParam;
 
 TEST_P(AddDependencyTest, AddDependency) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   param = f32[10] parameter(0)
@@ -2905,16 +2962,14 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    AddDependencySuite, AddDependencyTest,
-    ::testing::Combine(::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(AddDependencySuite, AddDependencyTest,
+                         ::testing::ValuesIn(AllDevicesToTest()),
+                         SupportTestDeviceToString);
 
-using AfterAllTest = SupportTestWithDeviceAndTilingParam;
+using AfterAllTest = SupportTestWithDeviceParam;
 
 TEST_P(AfterAllTest, AfterAll) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   token0 = token[] after-all()
@@ -2928,16 +2983,14 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{}, cc);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    AfterAllSuite, AfterAllTest,
-    ::testing::Combine(::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(AfterAllSuite, AfterAllTest,
+                         ::testing::ValuesIn(AllDevicesToTest()),
+                         SupportTestDeviceToString);
 
-using TupleTest = SupportTestWithDeviceAndTilingParam;
+using TupleTest = SupportTestWithDeviceParam;
 
 TEST_P(TupleTest, Tuple) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   p0 = f32[10] parameter(0)
@@ -2952,16 +3005,14 @@ ENTRY triton_computation {
                                     /*output_tile_sizes=*/{{1}, {1}}, cc);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    TupleSuite, TupleTest,
-    ::testing::Combine(::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(TupleSuite, TupleTest,
+                         ::testing::ValuesIn(AllDevicesToTest()),
+                         SupportTestDeviceToString);
 
-using GetTupleElementTest = SupportTestWithDeviceAndTilingParam;
+using GetTupleElementTest = SupportTestWithDeviceParam;
 
 TEST_P(GetTupleElementTest, GetTupleElement) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   tuple_op = (f32[10], s32[5]) parameter(0)
@@ -2974,16 +3025,14 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    GetTupleElementSuite, GetTupleElementTest,
-    ::testing::Combine(::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(GetTupleElementSuite, GetTupleElementTest,
+                         ::testing::ValuesIn(AllDevicesToTest()),
+                         SupportTestDeviceToString);
 
-using CustomCallTest = SupportTestWithDeviceAndTilingParam;
+using CustomCallTest = SupportTestWithDeviceParam;
 
 TEST_P(CustomCallTest, CustomCall) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   parameter = f32[10] parameter(0)
@@ -2996,25 +3045,18 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    CustomCallSuite, CustomCallTest,
-    ::testing::Combine(::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(CustomCallSuite, CustomCallTest,
+                         ::testing::ValuesIn(AllDevicesToTest()),
+                         SupportTestDeviceToString);
 
 class CholeskyTest
     : public SupportTest,
       public ::testing::WithParamInterface<
-          // The bool parameter is used to parametrize the lower=?, and tiling.
-          std::tuple<PrimitiveType, se::GpuComputeCapability, bool, bool>> {
- public:
-  bool EnableTilingPropagation() const override {
-    return std::get<3>(GetParam());
-  }
-};
+          // The bool parameter is used to parametrize the lower=?.
+          std::tuple<PrimitiveType, se::GpuComputeCapability, bool>> {};
 
 TEST_P(CholeskyTest, Cholesky) {
-  auto [data_type, cc, lower, tiling] = GetParam();
+  auto [data_type, cc, lower] = GetParam();
 
   const std::string kHloTestTemplate = absl::Substitute(
       R"(
@@ -3032,42 +3074,33 @@ ENTRY triton_computation {
 
 std::string CholeskyTestName(
     const ::testing::TestParamInfo<
-        std::tuple<PrimitiveType, se::GpuComputeCapability, bool, bool>>&
-        data) {
-  const auto [data_type, cc, lower, tiling] = data.param;
+        std::tuple<PrimitiveType, se::GpuComputeCapability, bool>>& data) {
+  const auto [data_type, cc, lower] = data.param;
   return absl::StrCat(primitive_util::LowercasePrimitiveTypeName(data_type),
-                      "_", ComputeCapabilityToString(cc), "_", lower,
-                      tiling ? "_TilingPropagation" : "_SymbolicAnalysis");
+                      "_", ComputeCapabilityToString(cc), "_", lower);
 }
 
 INSTANTIATE_TEST_SUITE_P(
     CholeskySuite, CholeskyTest,
     ::testing::Combine(
         ::testing::ValuesIn(AllOpSupportedTypes(HloOpcode::kCholesky)),
-        ::testing::ValuesIn(AllDevicesToTest()), ::testing::Bool(),
-        ::testing::Bool()),
+        ::testing::ValuesIn(AllDevicesToTest()), ::testing::Bool()),
     CholeskyTestName);
 
 class TriangularSolveParamTest
     : public SupportTest,
-      public ::testing::WithParamInterface<std::tuple<
-          PrimitiveType, se::GpuComputeCapability, bool /*lower*/,
-          bool /*unit_diagonal*/,
-          TriangularSolveOptions::Transpose /*transpose_a*/, bool /*tiling*/>> {
+      public ::testing::WithParamInterface<
+          std::tuple<PrimitiveType, se::GpuComputeCapability, bool /*lower*/,
+                     bool /*unit_diagonal*/,
+                     TriangularSolveOptions::Transpose /*transpose_a*/>> {
  public:
-  bool EnableTilingPropagation() const override {
-    return std::get<5>(GetParam());
-  }
-
   static std::string ParamToString(
       const ::testing::TestParamInfo<ParamType>& info) {
-    auto [data_type, cc, lower, unit_diagonal, transpose_a, tiling] =
-        info.param;
+    auto [data_type, cc, lower, unit_diagonal, transpose_a] = info.param;
     return absl::StrCat(primitive_util::LowercasePrimitiveTypeName(data_type),
                         "_", ComputeCapabilityToString(cc), "_lower", lower,
                         "_unitdiag", unit_diagonal, "_",
-                        TriangularSolveOptions::Transpose_Name(transpose_a),
-                        TilingParametersToString(tiling));
+                        TriangularSolveOptions::Transpose_Name(transpose_a));
   }
 };
 
@@ -3080,13 +3113,11 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::Bool(),  // unit_diagonal
         ::testing::ValuesIn({TriangularSolveOptions::NO_TRANSPOSE,
                              TriangularSolveOptions::TRANSPOSE,
-                             TriangularSolveOptions::ADJOINT}),
-        ::testing::Bool()  // tiling
-        ),
+                             TriangularSolveOptions::ADJOINT})),
     TriangularSolveParamTest::ParamToString);
 
 TEST_P(TriangularSolveParamTest, TriangularSolveLeftSideTrue) {
-  auto [data_type, cc, lower, unit_diagonal, transpose_a, tiling] = GetParam();
+  auto [data_type, cc, lower, unit_diagonal, transpose_a] = GetParam();
 
   const std::string hlo_text = absl::Substitute(
       R"(
@@ -3107,7 +3138,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(TriangularSolveParamTest, TriangularSolveLeftSideFalse) {
-  auto [data_type, cc, lower, unit_diagonal, transpose_a, tiling] = GetParam();
+  auto [data_type, cc, lower, unit_diagonal, transpose_a] = GetParam();
 
   const std::string hlo_text = absl::Substitute(
       R"(
@@ -3127,10 +3158,10 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), {1, 1, 2}, cc);
 }
 
-using FftTest = SupportTestWithTypeAndDeviceAndTilingParam;
+using FftTest = SupportTestWithTypeAndDeviceParam;
 
 TEST_P(FftTest, FFT) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
 
   const std::string hlo_text = R"(
 ENTRY triton_computation {
@@ -3146,7 +3177,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(FftTest, IFFT) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
 
   const std::string hlo_text = R"(
 ENTRY triton_computation {
@@ -3162,7 +3193,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(FftTest, RFFT) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string complex_data_type_str =
       primitive_util::LowercasePrimitiveTypeName(data_type);
   // Real type matching the complex type for real -> complex conversion.
@@ -3186,7 +3217,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(FftTest, IRFFT) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string complex_data_type_str =
       primitive_util::LowercasePrimitiveTypeName(data_type);
   // Real type matching the complex type for complex -> real conversion.
@@ -3215,14 +3246,13 @@ INSTANTIATE_TEST_SUITE_P(
     // complex <-> real conversion, the real type can be directly inferred from
     // the complex type (C64 <-> F32, C128 <-> F64).
     ::testing::Combine(::testing::ValuesIn({C64, C128}),
-                       ::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestTypeAndDeviceAndTilingToString);
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTypeAndDeviceToString);
 
-using CopyStartDoneTest = SupportTestWithTypeAndDeviceAndTilingParam;
+using CopyStartDoneTest = SupportTestWithTypeAndDeviceParam;
 
 TEST_P(CopyStartDoneTest, CopyStartDone) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   parameter = $0[10,10,10] parameter(0)
@@ -3246,14 +3276,13 @@ constexpr std::array kTestedOpsCopy = {HloOpcode::kCopyStart,
 INSTANTIATE_TEST_SUITE_P(
     CopyStartDoneSuite, CopyStartDoneTest,
     ::testing::Combine(::testing::ValuesIn(AllXlaDataTypes()),
-                       ::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestTypeAndDeviceAndTilingToString);
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTypeAndDeviceToString);
 
-using InfeedTest = SupportTestWithTypeAndDeviceAndTilingParam;
+using InfeedTest = SupportTestWithTypeAndDeviceParam;
 
 TEST_P(InfeedTest, Infeed) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   token0 = token[] after-all()
@@ -3269,14 +3298,13 @@ ENTRY triton_computation {
 INSTANTIATE_TEST_SUITE_P(
     InfeedSuite, InfeedTest,
     ::testing::Combine(::testing::ValuesIn(AllXlaDataTypes()),
-                       ::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestTypeAndDeviceAndTilingToString);
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTypeAndDeviceToString);
 
-using OutfeedTest = SupportTestWithTypeAndDeviceAndTilingParam;
+using OutfeedTest = SupportTestWithTypeAndDeviceParam;
 
 TEST_P(OutfeedTest, Outfeed) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   data = $0[10] parameter(0)
@@ -3289,10 +3317,10 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{}, cc);
 }
 
-using MapTest = SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using MapTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(MapTest, Map) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
 
   // Note: the test is only relevant for datatypes supported by kAdd op.
   const std::string kHloTestTemplate = R"(
@@ -3311,22 +3339,20 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{4, 8}, cc);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    MapSuite, MapTest,
-    AllTestCombinationsForOpcodesWithTiling({HloOpcode::kMap}),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(MapSuite, MapTest,
+                         AllTestCombinationsForOpcodes({HloOpcode::kMap}),
+                         SupportTestTypeAndOpcodeAndDeviceToString);
 
 INSTANTIATE_TEST_SUITE_P(
     OutfeedSuite, OutfeedTest,
     ::testing::Combine(::testing::ValuesIn(AllXlaDataTypes()),
-                       ::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestTypeAndDeviceAndTilingToString);
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTypeAndDeviceToString);
 
-using SortTest = SupportTestWithTypeAndOpcodeAndDeviceAndTilingParam;
+using SortTest = SupportTestWithTypeAndOpcodeAndDeviceParam;
 
 TEST_P(SortTest, Sort) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
 
   const std::string kHloTestTemplate = R"(
 compare {
@@ -3346,7 +3372,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(SortTest, KeyValueSort) {
-  auto [data_type, opcode, cc, tiling] = GetParam();
+  auto [data_type, opcode, cc] = GetParam();
 
   const std::string kHloTestTemplate = R"(
 compare {
@@ -3369,15 +3395,14 @@ ENTRY triton_computation {
                                     /*output_tile_sizes=*/{{2, 4}, {2, 4}}, cc);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    SortSuite, SortTest,
-    AllTestCombinationsForOpcodesWithTiling({HloOpcode::kSort}),
-    SupportTestTypeAndOpcodeAndDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(SortSuite, SortTest,
+                         AllTestCombinationsForOpcodes({HloOpcode::kSort}),
+                         SupportTestTypeAndOpcodeAndDeviceToString);
 
-using RecvOpsTest = SupportTestWithTypeAndDeviceAndTilingParam;
+using RecvOpsTest = SupportTestWithTypeAndDeviceParam;
 
 TEST_P(RecvOpsTest, RecvAndRecvDone) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
   ENTRY triton_computation {
     token0 = token[] after-all()
@@ -3401,14 +3426,13 @@ constexpr std::array kTestedOpsRecv = {HloOpcode::kRecv, HloOpcode::kRecvDone};
 INSTANTIATE_TEST_SUITE_P(
     RecvOpsSuite, RecvOpsTest,
     ::testing::Combine(::testing::ValuesIn(AllXlaDataTypes()),
-                       ::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestTypeAndDeviceAndTilingToString);
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTypeAndDeviceToString);
 
-using SendOpsTest = SupportTestWithTypeAndDeviceAndTilingParam;
+using SendOpsTest = SupportTestWithTypeAndDeviceParam;
 
 TEST_P(SendOpsTest, SendAndSendDone) {
-  auto [data_type, cc, tiling] = GetParam();
+  auto [data_type, cc] = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   data = $0[10] parameter(0)
@@ -3433,22 +3457,17 @@ constexpr std::array kTestedOpsSend = {HloOpcode::kSend, HloOpcode::kSendDone};
 INSTANTIATE_TEST_SUITE_P(
     SendOpsSuite, SendOpsTest,
     ::testing::Combine(::testing::ValuesIn(AllXlaDataTypes()),
-                       ::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestTypeAndDeviceAndTilingToString);
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTypeAndDeviceToString);
 
 class StochasticConvertTest
     : public SupportTest,
-      public ::testing::WithParamInterface<std::tuple<
-          PrimitiveType, PrimitiveType, se::GpuComputeCapability, bool>> {
- public:
-  bool EnableTilingPropagation() const override {
-    return std::get<3>(GetParam());
-  }
+      public ::testing::WithParamInterface<
+          std::tuple<PrimitiveType, PrimitiveType, se::GpuComputeCapability>> {
 };
 
 TEST_P(StochasticConvertTest, StochasticConvert) {
-  auto [operand_type, new_element_type, cc, tiling] = GetParam();
+  auto [operand_type, new_element_type, cc] = GetParam();
 
   PrimitiveType random_type = primitive_util::UnsignedIntegralTypeForBitWidth(
       primitive_util::BitWidth(operand_type));
@@ -3478,12 +3497,11 @@ ENTRY triton_computation {
 
 std::string StochasticConvertTestName(
     const ::testing::TestParamInfo<StochasticConvertTest::ParamType>& info) {
-  auto [operand_type, new_element_type, cc, tiling] = info.param;
+  auto [operand_type, new_element_type, cc] = info.param;
   return absl::StrCat(
       primitive_util::LowercasePrimitiveTypeName(operand_type), "_",
       primitive_util::LowercasePrimitiveTypeName(new_element_type), "_",
-      ComputeCapabilityToString(cc),
-      tiling ? "_TilingPropagation" : "_SymbolicAnalysis");
+      ComputeCapabilityToString(cc));
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -3492,30 +3510,24 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::ValuesIn(AllOpSupportedTypes(
             HloOpcode::kStochasticConvert)),     // Operand type.
         ::testing::ValuesIn(AllXlaDataTypes()),  // New element type.
-        ::testing::ValuesIn(AllDevicesToTest()), ::testing::Bool()),
+        ::testing::ValuesIn(AllDevicesToTest())),
     StochasticConvertTestName);
 
 class TopKTest
     : public SupportTest,
       public ::testing::WithParamInterface<
-          std::tuple<PrimitiveType, se::GpuComputeCapability, bool, bool>> {
- public:
-  bool EnableTilingPropagation() const override {
-    return std::get<3>(GetParam());
-  }
-};
+          std::tuple<PrimitiveType, se::GpuComputeCapability, bool>> {};
 
 std::string ParamToStringTopK(
     const ::testing::TestParamInfo<TopKTest::ParamType>& info) {
-  auto [data_type, cc, largest, tiling] = info.param;
+  auto [data_type, cc, largest] = info.param;
   return absl::StrCat(PrimitiveType_Name(data_type), "_",
                       ComputeCapabilityToString(cc), "_",
-                      largest ? "largest" : "smallest",
-                      tiling ? "_TilingPropagation" : "_SymbolicAnalysis");
+                      largest ? "largest" : "smallest");
 }
 
 TEST_P(TopKTest, TopK) {
-  auto [data_type, cc, largest, tiling] = GetParam();
+  auto [data_type, cc, largest] = GetParam();
   const std::string kHloTestTemplate = absl::Substitute(
       R"(
 ENTRY triton_computation {
@@ -3535,24 +3547,18 @@ INSTANTIATE_TEST_SUITE_P(
     TopKSuite, TopKTest,
     ::testing::Combine(
         ::testing::ValuesIn(AllOpSupportedTypes(HloOpcode::kTopK)),
-        ::testing::ValuesIn(AllDevicesToTest()), ::testing::Bool(),
-        ::testing::Bool()),
+        ::testing::ValuesIn(AllDevicesToTest()), ::testing::Bool()),
     ParamToStringTopK);
 
 class ConvolutionTestFullParametrization
     : public SupportTest,
-      public ::testing::WithParamInterface<std::tuple<
-          PrimitiveType, PrecisionConfig::Precision, PrecisionConfig::Precision,
-          se::GpuComputeCapability, bool>> {
- public:
-  bool EnableTilingPropagation() const override {
-    return std::get<4>(GetParam());
-  }
-};
+      public ::testing::WithParamInterface<
+          std::tuple<PrimitiveType, PrecisionConfig::Precision,
+                     PrecisionConfig::Precision, se::GpuComputeCapability>> {};
 
 // Test a basic convolution (NHWC layout)
 TEST_P(ConvolutionTestFullParametrization, IsTritonSupportedConvNHWC) {
-  auto [data_type, input_precision, kernel_precision, cc, tiling] = GetParam();
+  auto [data_type, input_precision, kernel_precision, cc] = GetParam();
   const std::string kHloTestTemplate = absl::Substitute(
       R"(
 ENTRY triton_computation {
@@ -3572,7 +3578,7 @@ ENTRY triton_computation {
 
 // Test a convolution with NCHW layout
 TEST_P(ConvolutionTestFullParametrization, IsTritonSupportedConvNCHW) {
-  auto [data_type, input_precision, kernel_precision, cc, tiling] = GetParam();
+  auto [data_type, input_precision, kernel_precision, cc] = GetParam();
   const std::string kHloTestTemplate = absl::Substitute(
       R"(
 ENTRY triton_computation {
@@ -3596,14 +3602,14 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::ValuesIn(AllOpSupportedTypes(HloOpcode::kConvolution)),
         ::testing::ValuesIn(kOperandPrecisions),
         ::testing::ValuesIn(kOperandPrecisions),
-        ::testing::ValuesIn(AllDevicesToTest()), ::testing::Bool()),
+        ::testing::ValuesIn(AllDevicesToTest())),
     OperandPrecisionTestName);
 
-using ConvolutionTestCcOnly = SupportTestWithDeviceAndTilingParam;
+using ConvolutionTestCcOnly = SupportTestWithDeviceParam;
 
 // Test a convolution with stride > 1
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvStrided) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   input = f16[1,5,6,2] parameter(0)  // N=1, H=5, W=6, C_in=2
@@ -3620,7 +3626,7 @@ ENTRY triton_computation {
 
 // Test a convolution with kernel dilation > 1
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvDilated) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   input = f16[1,5,6,2] parameter(0)  // N=1, H=5, W=6, C_in=2
@@ -3637,7 +3643,7 @@ ENTRY triton_computation {
 
 // Test a depthwise convolution
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvDepthwise) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   input = f16[1,5,6,2] parameter(0)    // N=1, H=5, W=6, C_in=1
@@ -3656,7 +3662,7 @@ ENTRY triton_computation {
 
 // Test a convolution with batch_group_count > 1
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvBatchGrouped) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   input = f16[4,5,6,2] parameter(0)  // N=4, H=5, W=6, C_in=2
@@ -3674,7 +3680,7 @@ ENTRY triton_computation {
 
 // Test a convolution with lhs_dilation > 1
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvLhsDilation) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   input = f16[1,5,6,2] parameter(0)  // N=1, H=5, W=6, C_in=2
@@ -3691,7 +3697,7 @@ ENTRY triton_computation {
 
 // Test a convolution with asymmetric padding
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvAsymmetricPadding) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   input = f16[1,5,6,2] parameter(0)  // N=1, H=5, W=6, C_in=2
@@ -3708,7 +3714,7 @@ ENTRY triton_computation {
 
 // Test a general grouped convolution (1 < feature_group_count < Cin)
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvGeneralGrouped) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   input = f16[1,5,6,4] parameter(0)  // N=1, H=5, W=6, C_in=4
@@ -3728,7 +3734,7 @@ ENTRY triton_computation {
 // dims, requiring padding.
 TEST_P(ConvolutionTestCcOnly,
        IsTritonSupportedConvKernelLargerThanInputPadded) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   input = f16[1,2,2,2] parameter(0)  // N=1, H=2, W=2, C_in=2
@@ -3744,7 +3750,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvDifferentWindowPadding) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   input = f16[1,5,6,2] parameter(0)  // N=1, H=5, W=6, C_in=2
@@ -3760,7 +3766,7 @@ ENTRY triton_computation {
 }
 
 TEST_P(ConvolutionTestCcOnly, IsTritonSupportedConvDifferentWindowSize) {
-  auto [cc, tiling] = GetParam();
+  auto cc = GetParam();
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   input = f16[1,5,6,2] parameter(0)  // N=1, H=5, W=6, C_in=2
@@ -3775,11 +3781,9 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 2, 2, 1}, cc);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    ConvolutionTestSuiteCcOnly, ConvolutionTestCcOnly,
-    ::testing::Combine(::testing::ValuesIn(AllDevicesToTest()),
-                       ::testing::Bool()),
-    SupportTestDeviceAndTilingToString);
+INSTANTIATE_TEST_SUITE_P(ConvolutionTestSuiteCcOnly, ConvolutionTestCcOnly,
+                         ::testing::ValuesIn(AllDevicesToTest()),
+                         SupportTestDeviceToString);
 
 // This denotes opcodes that are explicitly not supported by the generic Triton
 // emitter, and have also not been tested at all in the support test. If you
@@ -3790,8 +3794,8 @@ INSTANTIATE_TEST_SUITE_P(
 constexpr std::array kUnsupportedOps = {
     // clang-format off
     // go/keep-sorted start
+    HloOpcode::kDotGeneral,
     HloOpcode::kDynamicReshape,
-    HloOpcode::kDynamicSlice,
     HloOpcode::kDynamicUpdateSlice,
     HloOpcode::kExp2,
     HloOpcode::kGather,
@@ -3828,6 +3832,7 @@ absl::flat_hash_set<HloOpcode> AllTestedOpcodes() {
   ret.insert(kTestedOpsScan.begin(), kTestedOpsScan.end());
   ret.insert(kTestedOpsSlice.begin(), kTestedOpsSlice.end());
   ret.insert(kTestedOpsConcatenate.begin(), kTestedOpsConcatenate.end());
+  ret.insert(kTestedOpsDynamicSlice.begin(), kTestedOpsDynamicSlice.end());
   ret.insert(kTestedOpsTranspose.begin(), kTestedOpsTranspose.end());
   ret.insert(kTestedOpsCollectives.begin(), kTestedOpsCollectives.end());
   ret.insert(kTestedOpsBroadcast.begin(), kTestedOpsBroadcast.end());
@@ -3853,7 +3858,6 @@ absl::flat_hash_set<HloOpcode> AllTestedOpcodes() {
   ret.emplace(HloOpcode::kConditional);
   ret.emplace(HloOpcode::kConvolution);
   ret.emplace(HloOpcode::kCustomCall);
-  ret.emplace(HloOpcode::kDomain);
   ret.emplace(HloOpcode::kDot);
   ret.emplace(HloOpcode::kFft);
   ret.emplace(HloOpcode::kFusion);

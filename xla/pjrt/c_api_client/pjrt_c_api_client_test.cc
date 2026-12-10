@@ -20,6 +20,7 @@ limitations under the License.
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
@@ -43,6 +44,11 @@ limitations under the License.
 #include "xla/future.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/builder/xla_computation.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
@@ -50,6 +56,7 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_cpu_internal.h"
+#include "xla/pjrt/c/pjrt_c_api_helpers.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/mlir_to_hlo.h"
 #include "xla/pjrt/pjrt_api.h"
@@ -59,6 +66,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/service/device_assignment.h"
+#include "xla/service/hlo.pb.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tests/literal_test_util.h"
@@ -69,12 +77,17 @@ limitations under the License.
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/types.h"
 #include "xla/util.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::Contains;
+using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::HasSubstr;
+using ::testing::Pair;
+using ::testing::VariantWith;
 
 namespace xla {
 namespace {
@@ -148,7 +161,9 @@ TEST(PjRtCApiClientTest, CreateErrorBuffer) {
 
   absl::Status error = absl::InternalError("Test Error");
   error.SetPayload("test_key", absl::Cord("test_payload_value"));
-  Shape shape = ShapeUtil::MakeShape(S32, {2, 3});
+  Shape shape = ShapeUtil::MakeShapeWithDenseLayout(S32, {2, 3}, {0, 1});
+  Layout default_layout = LayoutUtil::MakeDescendingLayout(2);
+  Layout custom_layout = LayoutUtil::MakeAscendingLayout(2);
 
   ASSERT_OK_AND_ASSIGN(
       auto error_buffer,
@@ -159,6 +174,36 @@ TEST(PjRtCApiClientTest, CreateErrorBuffer) {
   EXPECT_THAT(awaited_status.message(), HasSubstr("Test Error"));
   EXPECT_EQ(awaited_status.GetPayload("test_key"),
             absl::Cord("test_payload_value"));
+  EXPECT_EQ(error_buffer->layout()->xla_layout(), default_layout);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto custom_layout_error_buffer,
+      client->CreateErrorBuffer(error, shape, client->memory_spaces()[0],
+                                &custom_layout));
+  EXPECT_EQ(custom_layout_error_buffer->layout()->xla_layout(), custom_layout);
+
+  Layout invalid_layout = LayoutUtil::MakeLayout({0});
+  EXPECT_THAT(client->CreateErrorBuffer(
+                  error, shape, client->memory_spaces()[0], &invalid_layout),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  EXPECT_THAT(
+      client->CreateErrorBuffer(error, ShapeUtil::MakeTupleShape({shape}),
+                                client->memory_spaces()[0]),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  Shape token_shape = ShapeUtil::MakeTokenShape();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> token_error_buffer,
+                       client->CreateErrorBuffer(error, token_shape,
+                                                 client->memory_spaces()[0]));
+  EXPECT_EQ(token_error_buffer->on_device_shape(), token_shape);
+  EXPECT_THAT(token_error_buffer->GetReadyFuture().Await(),
+              absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                     HasSubstr("Test Error")));
+  EXPECT_THAT(
+      client->CreateErrorBuffer(error, token_shape, client->memory_spaces()[0],
+                                &custom_layout),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(PjRtCApiClientTest, ConcurrentGetReadyFuture) {
@@ -207,6 +252,45 @@ TEST(PjRtCApiClientTest, ConcurrentGetReadyFuture) {
     }
     blocking_counter.Wait();
   }
+}
+
+TEST(PjRtCApiClientTest, ConcurrentAcquireExternalReference) {
+  SetUpCpuPjRtApi();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetCApiClient("cpu"));
+
+  std::vector<int32_t> data{1, 2, 3, 4};
+  Shape shape = ShapeUtil::MakeShape(S32, {4});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostBuffer(
+          data.data(), shape.element_type(), shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall, nullptr,
+          client->memory_spaces()[0], /*device_layout=*/nullptr));
+  ASSERT_OK(buffer->GetReadyFuture().Await());
+
+  constexpr int kNumThreads = 8;
+  constexpr int kNumIterations = 1000;
+  tsl::thread::ThreadPool thread_pool(
+      tsl::Env::Default(), "ConcurrentAcquireExternalReference", kNumThreads);
+
+  absl::BlockingCounter blocking_counter(kNumThreads);
+  for (int i = 0; i < kNumThreads; ++i) {
+    thread_pool.Schedule([&]() {
+      for (int j = 0; j < kNumIterations; ++j) {
+        if (absl::StatusOr<std::unique_ptr<PjRtBuffer::ExternalReference>> ref =
+                buffer->AcquireExternalReference();
+            ref.ok()) {
+          EXPECT_NE((*ref)->OpaqueDeviceMemoryDataPointer(), nullptr);
+        } else {
+          EXPECT_OK(ref);
+        }
+      }
+      blocking_counter.DecrementCount();
+    });
+  }
+  blocking_counter.Wait();
 }
 
 TEST(PjRtCApiClientTest, GetReadyFutureDeletedBuffer) {
@@ -525,6 +609,66 @@ TEST(PjRtClientTest, CreateViewAndCopyToDeviceAsyncExternalCpuOnly) {
                                      *literal));
 }
 
+TEST(PjRtClientTest, CreateViewOfDeviceBufferMutabilityCpuOnly) {
+  SetUpCpuPjRtApi();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetCApiClient("cpu"));
+  static constexpr char kProgram[] = R"(
+HloModule DonateView, input_output_alias={ {}: (0, {}, may-alias) }
+
+ENTRY DonateView() -> f32[2, 2] {
+  %param = f32[2, 2] parameter(0)
+  %one = f32[] constant(1.0)
+  %one_bcast = f32[2, 2] broadcast(%one), dimensions={}
+  ROOT %result = f32[2, 2] add(%param, %one_bcast)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnUnverifiedModule(kProgram, {}));
+  XlaComputation xla_computation(hlo_module->ToProto());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                       client->CompileAndLoad(xla_computation, {}));
+
+  Shape shape = ShapeUtil::MakeShape(F32, {2, 2});
+  Literal expected = LiteralUtil::CreateR2<float>({{2.0f, 3.0f}, {4.0f, 5.0f}});
+
+  // Default (is_mutable=false) does not mutate caller memory on donation.
+  alignas(cpu::MinAlign()) std::array<float, 4> immutable_data = {1.0f, 2.0f,
+                                                                  3.0f, 4.0f};
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> immutable_buffer,
+      client->CreateViewOfDeviceBuffer(immutable_data.data(), shape,
+                                       client->memory_spaces()[0],
+                                       /*on_delete_callback=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> immutable_result,
+      executable->Execute({{immutable_buffer.get()}}, /*options=*/{}));
+  ASSERT_EQ(immutable_result.size(), 1);
+  ASSERT_EQ(immutable_result[0].size(), 1);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> immutable_literal,
+                       immutable_result[0][0]->ToLiteral().Await());
+  EXPECT_EQ(*immutable_literal, expected);
+  EXPECT_THAT(immutable_data, ElementsAre(1.0f, 2.0f, 3.0f, 4.0f));
+
+  // Explicit is_mutable=true mutates caller memory in place on donation.
+  alignas(cpu::MinAlign()) std::array<float, 4> mutable_data = {1.0f, 2.0f,
+                                                                3.0f, 4.0f};
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> mutable_buffer,
+      client->CreateViewOfDeviceBuffer(
+          mutable_data.data(), shape, client->memory_spaces()[0],
+          /*on_delete_callback=*/nullptr, /*stream=*/std::nullopt,
+          /*is_mutable=*/true));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> mutable_result,
+      executable->Execute({{mutable_buffer.get()}}, /*options=*/{}));
+  ASSERT_EQ(mutable_result.size(), 1);
+  ASSERT_EQ(mutable_result[0].size(), 1);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> mutable_literal,
+                       mutable_result[0][0]->ToLiteral().Await());
+  EXPECT_EQ(*mutable_literal, expected);
+  EXPECT_THAT(mutable_data, ElementsAre(2.0f, 3.0f, 4.0f, 5.0f));
+}
+
 TEST(PjRtClientTest, CompileUsesStableHloVersion) {
   SetUpCpuPjRtApi();
   ASSERT_OK_AND_ASSIGN(const PJRT_Api* c_api, pjrt::PjrtApi("cpu"));
@@ -552,6 +696,66 @@ TEST(PjRtClientTest, CompileUsesStableHloVersion) {
           MaybeOwningMlirModule(std::move(context), std::move(module)),
           CompileOptions()));
   const_cast<PJRT_Api*>(c_api)->PJRT_Client_Compile = PJRT_Client_Compile_Orig;
+}
+
+TEST(PjRtClientTest, CompilerCompileWithoutClientUsesStableHloVersion) {
+  const PJRT_Api* c_api = ::pjrt::cpu_plugin::GetCpuPjrtApi();
+  ASSERT_NE(c_api, nullptr);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       WrapClientAroundCApi(c_api));
+  ASSERT_OK_AND_ASSIGN(const PjRtTopologyDescription* topology,
+                       client->GetTopologyDescription());
+  ASSERT_NE(topology, nullptr);
+  PJRT_Api custom_c_api = *c_api;
+  custom_c_api.PJRT_Compile = [](PJRT_Compile_Args* args) -> PJRT_Error* {
+    mlir::vhlo::Version version = mlir::vhlo::Version::getCurrentVersion();
+    std::string version_string = absl::StrFormat(
+        "%d.%d.%d", version.getMajor(), version.getMinor(), version.getPatch());
+    EXPECT_TRUE(llvm::StringRef(args->program->code, args->program->code_size)
+                    .contains(version_string));
+    return ::pjrt::cpu_plugin::GetCpuPjrtApi()->PJRT_Compile(args);
+  };
+  PjRtCApiCompiler compiler(&custom_c_api);
+  constexpr char kProgram[] = "func.func @main() {return}";
+  auto context = std::make_unique<mlir::MLIRContext>();
+  ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
+                       ParseMlirModuleString(kProgram, *context));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtExecutableRef executable,
+      compiler.Compile(
+          CompileOptions(),
+          MaybeOwningMlirModule(std::move(context), std::move(module)),
+          *topology, /*client=*/nullptr));
+  EXPECT_NE(executable, nullptr);
+}
+
+TEST(PjRtClientTest,
+     CompilerAsPhaseCompilerReturnsNullptrWithoutCallbacksOrExtension) {
+  // No callbacks registered for phased compilation, so exercises that path.
+  const PJRT_Api* c_api = ::pjrt::cpu_plugin::GetCpuPjrtApi();
+  ASSERT_NE(c_api, nullptr);
+
+  {
+    PjRtCApiCompiler compiler(c_api);
+    EXPECT_EQ(compiler.AsPhaseCompiler(), nullptr);
+    const PjRtCApiCompiler& const_compiler = compiler;
+    EXPECT_EQ(const_compiler.AsPhaseCompiler(), nullptr);
+  }
+
+  // Try a client with no extensions at all.
+  PJRT_Api c_api_no_extension = *c_api;
+  c_api_no_extension.extension_start = nullptr;
+
+  {
+    PjRtCApiCompiler compiler(&c_api_no_extension);
+    EXPECT_EQ(compiler.AsPhaseCompiler(), nullptr);
+    const PjRtCApiCompiler& const_compiler = compiler;
+    EXPECT_EQ(const_compiler.AsPhaseCompiler(), nullptr);
+  }
+
+  // Test a totally null compiler.
+  PjRtCApiCompiler null_compiler(nullptr);
+  EXPECT_EQ(null_compiler.AsPhaseCompiler(), nullptr);
 }
 
 TEST(PjRtClientTest, CompileWorksInplace) {
@@ -582,7 +786,7 @@ TEST(PjRtClientTest, CompileMlirModule) {
   ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
                        ParseMlirModuleString(kProgram, *context));
   CompileOptions options;
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtExecutable> executable,
+  ASSERT_OK_AND_ASSIGN(PjRtExecutableRef executable,
                        client->Compile(MaybeOwningMlirModule(std::move(context),
                                                              std::move(module)),
                                        options));
@@ -601,7 +805,7 @@ TEST(PjRtClientTest, CompileXlaComputation) {
   ASSERT_OK_AND_ASSIGN(XlaComputation computation, builder.Build(add));
 
   CompileOptions options;
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtExecutable> executable,
+  ASSERT_OK_AND_ASSIGN(PjRtExecutableRef executable,
                        client->Compile(computation, options));
   EXPECT_NE(executable.get(), nullptr);
 }
@@ -615,7 +819,7 @@ TEST(PjRtCApiClientTest, LoadExecutable) {
   ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
                        ParseMlirModuleString(kProgram, *context));
   CompileOptions options;
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtExecutable> executable,
+  ASSERT_OK_AND_ASSIGN(PjRtExecutableRef executable,
                        client->Compile(MaybeOwningMlirModule(std::move(context),
                                                              std::move(module)),
                                        options));
@@ -641,7 +845,7 @@ TEST(PjRtCApiClientTest, LoadSameExecutableTwice) {
   ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
                        ParseMlirModuleString(kProgram, *context));
   CompileOptions options;
-  ASSERT_OK_AND_ASSIGN(const std::shared_ptr<PjRtExecutable> executable,
+  ASSERT_OK_AND_ASSIGN(const PjRtExecutableRef executable,
                        client->Compile(MaybeOwningMlirModule(std::move(context),
                                                              std::move(module)),
                                        options));
@@ -938,6 +1142,43 @@ TEST(PjRtClientTest, BufferFromLiteralInt4) {
               ElementsAreArray(literal.data<s4>()));
 }
 
+TEST(PjRtCApiClientTest, BufferFromHostLiteralAndBufferToken) {
+  SetUpCpuPjRtApi();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetCApiClient("cpu"));
+  PjRtMemorySpace* const memory_space = client->memory_spaces()[0];
+
+  const xla::Literal token_literal = xla::LiteralUtil::CreateToken();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostLiteral(token_literal, memory_space));
+  EXPECT_EQ(buffer->element_type(), TOKEN);
+  EXPECT_EQ(buffer->on_device_shape(), xla::ShapeUtil::MakeTokenShape());
+  EXPECT_THAT(buffer->GetReadyFuture().Await(), absl_testing::IsOk());
+  EXPECT_THAT(buffer->GetOnDeviceSizeInBytes(),
+              absl_testing::IsOkAndHolds(size_t{0}));
+
+  bool on_done_called = false;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> raw_token_buffer,
+      client->BufferFromHostBuffer(
+          /*data=*/nullptr, TOKEN, /*dims=*/{}, /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/
+          [&on_done_called]() { on_done_called = true; }, memory_space,
+          /*device_layout=*/nullptr));
+  EXPECT_TRUE(on_done_called);
+  EXPECT_EQ(raw_token_buffer->on_device_shape(),
+            xla::ShapeUtil::MakeTokenShape());
+  EXPECT_THAT(raw_token_buffer->GetReadyFuture().Await(), absl_testing::IsOk());
+
+  const xla::Literal tuple_literal =
+      xla::LiteralUtil::MakeTupleOwned(xla::LiteralUtil::CreateR0<int32_t>(1));
+  EXPECT_THAT(client->BufferFromHostLiteral(tuple_literal, memory_space),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     ::testing::HasSubstr("array or token")));
+}
+
 TEST(PjRtCApiClientTest, AsyncHostToDeviceTransferManagerTransferLiteral) {
   SetUpCpuPjRtApi();
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
@@ -1061,36 +1302,6 @@ ENTRY Identity() -> f32[2, 2] {
   EXPECT_THAT(poison_result, IsOkAndHolds(false));
 }
 
-TEST(PjRtCApiClientTest, AddressableDeviceLogicalIds) {
-  SetUpCpuPjRtApi();
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
-                       GetCApiClient("cpu"));
-  ASSERT_GT(client->addressable_devices().size(), 1);
-
-  XlaBuilder builder("Identity");
-  Shape shape = ShapeUtil::MakeShape(S32, {2, 3});
-  XlaOp input = Parameter(&builder, 0, shape, "input");
-  XlaComputation computation = builder.Build(input).value();
-
-  DeviceAssignment device_assignment(1, 2);
-  device_assignment(0, 0) = 0;
-  device_assignment(0, 1) = 1;
-
-  CompileOptions options;
-  options.executable_build_options.set_device_assignment(device_assignment);
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
-                       client->CompileAndLoad(computation, options));
-
-  absl::Span<const PjRtLoadedExecutable::LogicalDeviceIds> logical_ids =
-      executable->addressable_device_logical_ids();
-  ASSERT_EQ(logical_ids.size(), 2);
-  EXPECT_EQ(logical_ids[0].replica, 0);
-  EXPECT_EQ(logical_ids[0].partition, 0);
-  EXPECT_EQ(logical_ids[1].replica, 0);
-  EXPECT_EQ(logical_ids[1].partition, 1);
-}
-
 TEST(PjRtCApiClientTest, Bitcast) {
   SetUpCpuPjRtApi();
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
@@ -1151,6 +1362,20 @@ TEST(PjRtCApiClientTest, MakeCanonicalShapeForMemorySpace) {
   EXPECT_TRUE(canonical_shape_specific.has_layout());
   EXPECT_EQ(canonical_shape_specific.layout().minor_to_major(),
             specific_layout.minor_to_major());
+
+  Shape token_shape = ShapeUtil::MakeTokenShape();
+  EXPECT_THAT(topology->MakeCanonicalShapeForMemorySpace(
+                  /*memory_space_kind_id=*/0, token_shape, /*layout=*/nullptr),
+              IsOkAndHolds(token_shape));
+  EXPECT_THAT(topology->MakeCanonicalShapeForMemorySpace(
+                  /*memory_space_kind_id=*/0, token_shape, &specific_layout),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  EXPECT_THAT(
+      topology->MakeCanonicalShapeForMemorySpace(
+          /*memory_space_kind_id=*/0, ShapeUtil::MakeTupleShape({input_shape}),
+          /*layout=*/nullptr),
+      StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(PjRtCApiClientTest, IsCApi) {
@@ -1158,6 +1383,99 @@ TEST(PjRtCApiClientTest, IsCApi) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
                        GetCApiClient("cpu"));
   EXPECT_TRUE(client->IsCApi());
+}
+
+TEST(PjRtCApiClientTest, GetHloModulesAllowsTrimmedConstantLiteral) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(R"(
+HloModule TrimmedConstant
+ENTRY main() -> f32[4] {
+  ROOT %c = f32[4] constant({1, 2, 3, 4})
+})"));
+  HloModuleProtoWithConfig proto = module->ToProtoWithConfig();
+  bool cleared = false;
+  for (HloComputationProto& comp :
+       *proto.mutable_hlo_module()->mutable_computations()) {
+    for (HloInstructionProto& inst : *comp.mutable_instructions()) {
+      if (inst.opcode() == HloOpcodeString(HloOpcode::kConstant)) {
+        inst.clear_literal();
+        cleared = true;
+      }
+    }
+  }
+  ASSERT_TRUE(cleared);
+
+  std::string serialized_proto = proto.SerializeAsString();
+
+  PJRT_Api mock_api = *::pjrt::cpu_plugin::GetCpuPjrtApi();
+  mock_api.PJRT_Executable_Destroy =
+      +[](PJRT_Executable_Destroy_Args* /*args*/) -> PJRT_Error* {
+    return nullptr;
+  };
+  mock_api.PJRT_Executable_OptimizedProgram =
+      +[](PJRT_Executable_OptimizedProgram_Args* args) -> PJRT_Error* {
+    const std::string* serialized_proto =
+        reinterpret_cast<const std::string*>(args->executable);
+    args->program->format = ::pjrt::kHloWithConfigFormat.data();
+    args->program->format_size = ::pjrt::kHloWithConfigFormat.size();
+    args->program->code_size = serialized_proto->size();
+    if (args->program->code != nullptr) {
+      std::memcpy(args->program->code, serialized_proto->data(),
+                  serialized_proto->size());
+    }
+    return nullptr;
+  };
+
+  PjRtCApiExecutable executable(
+      &mock_api, reinterpret_cast<PJRT_Executable*>(&serialized_proto));
+  ASSERT_OK_AND_ASSIGN(std::vector<std::shared_ptr<HloModule>> modules,
+                       executable.GetHloModules());
+  ASSERT_EQ(modules.size(), 1);
+  const HloInstruction* root =
+      modules[0]->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kConstant);
+  EXPECT_FALSE(Cast<HloConstantInstruction>(root)->HasLiteral());
+}
+
+TEST(PjRtCApiClientTest, DeviceAttributesSupportBool) {
+  static PJRT_Api mock_api = *::pjrt::cpu_plugin::GetCpuPjrtApi();
+  mock_api.PJRT_Device_GetAttributes =
+      +[](PJRT_Device_GetAttributes_Args* args) -> PJRT_Error* {
+    static constexpr char kTrueName[] = "bool_true";
+    static constexpr char kFalseName[] = "bool_false";
+    static const std::array<PJRT_NamedValue, 2> kAttrs = []() {
+      PJRT_NamedValue attr_true{};
+      attr_true.struct_size = PJRT_NamedValue_STRUCT_SIZE;
+      attr_true.name = kTrueName;
+      attr_true.name_size = sizeof(kTrueName) - 1;
+      attr_true.type = PJRT_NamedValue_Type::PJRT_NamedValue_kBool;
+      attr_true.bool_value = true;
+      attr_true.value_size = 1;
+
+      PJRT_NamedValue attr_false{};
+      attr_false.struct_size = PJRT_NamedValue_STRUCT_SIZE;
+      attr_false.name = kFalseName;
+      attr_false.name_size = sizeof(kFalseName) - 1;
+      attr_false.type = PJRT_NamedValue_Type::PJRT_NamedValue_kBool;
+      attr_false.bool_value = false;
+      attr_false.value_size = 1;
+      return std::array<PJRT_NamedValue, 2>{attr_true, attr_false};
+    }();
+    args->num_attributes = kAttrs.size();
+    args->attributes = kAttrs.data();
+    args->device_attributes = nullptr;
+    args->attributes_deleter = +[](PJRT_Device_Attributes*) {};
+    return nullptr;
+  };
+
+  ASSERT_OK(pjrt::SetPjrtApi("cpu_bool_attrs_test", &mock_api));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetCApiClient("cpu_bool_attrs_test"));
+  ASSERT_GE(client->devices().size(), 1);
+  EXPECT_THAT(client->devices()[0]->Attributes(),
+              Contains(Pair("bool_true", VariantWith<bool>(true))));
+  EXPECT_THAT(client->devices()[0]->Attributes(),
+              Contains(Pair("bool_false", VariantWith<bool>(false))));
 }
 
 }  // namespace

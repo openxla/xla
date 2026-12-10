@@ -441,8 +441,15 @@ ModuleAnnotation::ModuleAnnotation(const HloModule& mod)
 }
 
 #if GOOGLE_CUDA
-static nvtxPayloadSchemaEntry_t SchemaEntry(uint64_t type, const char* name,
-                                            uint64_t offset) {
+enum struct SchemaIndex { FIRST, OTHER };
+template <uint64_t offset, SchemaIndex index = SchemaIndex::OTHER>
+static nvtxPayloadSchemaEntry_t SchemaEntry(uint64_t type, const char* name) {
+  // https://github.com/NVIDIA/NVTX/blob/v3.6.0/c/include/nvtx3/nvToolsExtPayload.h#L966-L972
+  // A zero offset in a schema entry that is not the first one is interpreted as
+  // a request to compute the offset implicitly
+  static_assert(
+      index == SchemaIndex::FIRST || offset != 0,
+      "A schema entry with zero offset must be the first schema entry");
   nvtxPayloadSchemaEntry_t r{};
   r.type = type;
   r.name = name;
@@ -493,13 +500,14 @@ uint64_t ModuleAnnotation::NvtxSchemaId() {
       return 0;
     }
     const std::array<nvtxPayloadSchemaEntry_t, 3> schema = {
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Name", offsetof(ModuleAnnotation, module_name_)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_INT32, "Unique ID",
-                    offsetof(ModuleAnnotation, module_id_)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Common source locations",
-                    offsetof(ModuleAnnotation, common_src_locations_))};
+        SchemaEntry<offsetof(ModuleAnnotation, module_name_),
+                    SchemaIndex::FIRST>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE, "Name"),
+        SchemaEntry<offsetof(ModuleAnnotation, module_id_)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_INT32, "Unique ID"),
+        SchemaEntry<offsetof(ModuleAnnotation, common_src_locations_)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Common source locations")};
     const nvtxPayloadSchemaAttr_t schemaAttr = {
 #if defined(NVTX_PAYLOAD_SCHEMA_ATTR_NAME)
         /* .fieldMask = */ NVTX_PAYLOAD_SCHEMA_ATTR_NAME |
@@ -554,6 +562,18 @@ static std::string MakeInstructionTitle(absl::string_view prefix,
                          ",unique_hlo_op_id=", inst.unique_id());
   }
 
+  // The scheduler's cost estimate, if the compiler recorded one
+  // (xla_gpu_collect_cost_model_stats).
+  const OpMetadata& metadata = inst.metadata();
+  if (metadata.scheduler_cost_us() != 0 ||
+      !metadata.scheduler_cost_source().empty()) {
+    absl::StrAppend(&title,
+                    ",scheduler_cost_us=", metadata.scheduler_cost_us());
+  }
+  if (!metadata.scheduler_cost_source().empty()) {
+    absl::StrAppend(
+        &title, ",scheduler_cost_source=", metadata.scheduler_cost_source());
+  }
   title.push_back('#');
   return title;
 }
@@ -615,6 +635,8 @@ InstructionAnnotation::InstructionAnnotation(
       }),
       RegisterLazyString(
           [&] { return "\n" + CalledInstructionsAsString(inst); }),
+      inst.metadata().scheduler_cost_us(),
+      RegisterOptionalString(inst.metadata().scheduler_cost_source()),
   };
   if (annotation_level < TraceAnnotationLevel::kDetailed) {
     xprof_name_str_ = nvtx_name_str_;
@@ -672,13 +694,20 @@ ModuleAnnotations::ModuleAnnotations(absl::string_view module_name,
 uint64_t InstructionAnnotation::Basic::NvtxSchemaId() {
   static std::uint64_t schema_id = []() -> std::uint64_t {
 #if GOOGLE_CUDA
-    const std::array<nvtxPayloadSchemaEntry_t, 3> schema = {
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Source locations", offsetof(Basic, src_locations)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "HLO", offsetof(Basic, hlo_dump)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Called HLO", offsetof(Basic, called_hlo_dump))};
+    const std::array<nvtxPayloadSchemaEntry_t, 5> schema = {
+        SchemaEntry<offsetof(Basic, hlo_dump), SchemaIndex::FIRST>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE, "HLO"),
+        SchemaEntry<offsetof(Basic, src_locations)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Source locations"),
+        SchemaEntry<offsetof(Basic, called_hlo_dump)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Called HLO"),
+        SchemaEntry<offsetof(Basic, scheduler_cost_us)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_FLOAT, "Scheduler cost (us)"),
+        SchemaEntry<offsetof(Basic, scheduler_cost_source)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Scheduler cost source")};
     return RegisterStaticSchema("XlaInstruction", schema, sizeof(Basic));
 #else
     return 0;
@@ -691,29 +720,39 @@ uint64_t InstructionAnnotation::Detailed::NvtxSchemaId() {
   static std::uint64_t schema_id = []() -> std::uint64_t {
 #if GOOGLE_CUDA
     constexpr uint64_t kBasicOffset = offsetof(Detailed, basic);
-    const std::array<nvtxPayloadSchemaEntry_t, 10> schema = {
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Source locations",
-                    kBasicOffset + offsetof(Basic, src_locations)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "HLO", kBasicOffset + offsetof(Basic, hlo_dump)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Called HLO",
-                    kBasicOffset + offsetof(Basic, called_hlo_dump)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "HLO name", offsetof(Detailed, hlo_op_name)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_INT64, "HLO unique ID",
-                    offsetof(Detailed, hlo_op_id)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Framework op type", offsetof(Detailed, op_type)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Framework op name", offsetof(Detailed, op_name)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Source file", offsetof(Detailed, source_file)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_INT32, "Source line",
-                    offsetof(Detailed, source_line)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Output shape", offsetof(Detailed, output_shape))};
+    const std::array<nvtxPayloadSchemaEntry_t, 12> schema = {
+        SchemaEntry<kBasicOffset + offsetof(Basic, hlo_dump),
+                    SchemaIndex::FIRST>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE, "HLO"),
+        SchemaEntry<kBasicOffset + offsetof(Basic, src_locations)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Source locations"),
+        SchemaEntry<kBasicOffset + offsetof(Basic, called_hlo_dump)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Called HLO"),
+        SchemaEntry<offsetof(Detailed, hlo_op_name)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE, "HLO name"),
+        SchemaEntry<offsetof(Detailed, hlo_op_id)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_INT64, "HLO unique ID"),
+        SchemaEntry<offsetof(Detailed, op_type)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Framework op type"),
+        SchemaEntry<offsetof(Detailed, op_name)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Framework op name"),
+        SchemaEntry<offsetof(Detailed, source_file)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Source file"),
+        SchemaEntry<offsetof(Detailed, source_line)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_INT32, "Source line"),
+        SchemaEntry<offsetof(Detailed, output_shape)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Output shape"),
+        SchemaEntry<kBasicOffset + offsetof(Basic, scheduler_cost_us)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_FLOAT, "Scheduler cost (us)"),
+        SchemaEntry<kBasicOffset + offsetof(Basic, scheduler_cost_source)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Scheduler cost source")};
     return RegisterStaticSchema("XlaInstructionDetailed", schema,
                                 sizeof(Detailed));
 #else
@@ -729,51 +768,58 @@ uint64_t InstructionAnnotation::Collective::NvtxSchemaId() {
     constexpr uint64_t kDetailedOffset = offsetof(Collective, detailed);
     constexpr uint64_t kBasicOffset =
         kDetailedOffset + offsetof(Detailed, basic);
-    const std::array<nvtxPayloadSchemaEntry_t, 17> schema = {
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Source locations",
-                    kBasicOffset + offsetof(Basic, src_locations)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "HLO", kBasicOffset + offsetof(Basic, hlo_dump)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Called HLO",
-                    kBasicOffset + offsetof(Basic, called_hlo_dump)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "HLO name",
-                    kDetailedOffset + offsetof(Detailed, hlo_op_name)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_INT64, "HLO unique ID",
-                    kDetailedOffset + offsetof(Detailed, hlo_op_id)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Framework op type",
-                    kDetailedOffset + offsetof(Detailed, op_type)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Framework op name",
-                    kDetailedOffset + offsetof(Detailed, op_name)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Source file",
-                    kDetailedOffset + offsetof(Detailed, source_file)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_INT32, "Source line",
-                    kDetailedOffset + offsetof(Detailed, source_line)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Output shape",
-                    kDetailedOffset + offsetof(Detailed, output_shape)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Replica groups", offsetof(Collective, replica_groups)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_UINT8, "Is pipelined",
-                    offsetof(Collective, is_pipelined)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_UINT8, "Is SPMD generated",
-                    offsetof(Collective, is_spmd_generated)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Collective group key",
-                    offsetof(Collective, collective_group_key)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Combiner key", offsetof(Collective, combiner_key)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Scheduling group ID",
-                    offsetof(Collective, scheduling_group_id)),
-        SchemaEntry(NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
-                    "Stream annotation",
-                    offsetof(Collective, stream_annotation))};
+    const std::array<nvtxPayloadSchemaEntry_t, 19> schema = {
+        SchemaEntry<kBasicOffset + offsetof(Basic, hlo_dump),
+                    SchemaIndex::FIRST>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE, "HLO"),
+        SchemaEntry<kBasicOffset + offsetof(Basic, src_locations)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Source locations"),
+        SchemaEntry<kBasicOffset + offsetof(Basic, called_hlo_dump)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Called HLO"),
+        SchemaEntry<kDetailedOffset + offsetof(Detailed, hlo_op_name)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE, "HLO name"),
+        SchemaEntry<kDetailedOffset + offsetof(Detailed, hlo_op_id)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_INT64, "HLO unique ID"),
+        SchemaEntry<kDetailedOffset + offsetof(Detailed, op_type)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Framework op type"),
+        SchemaEntry<kDetailedOffset + offsetof(Detailed, op_name)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Framework op name"),
+        SchemaEntry<kDetailedOffset + offsetof(Detailed, source_file)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Source file"),
+        SchemaEntry<kDetailedOffset + offsetof(Detailed, source_line)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_INT32, "Source line"),
+        SchemaEntry<kDetailedOffset + offsetof(Detailed, output_shape)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Output shape"),
+        SchemaEntry<kBasicOffset + offsetof(Basic, scheduler_cost_us)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_FLOAT, "Scheduler cost (us)"),
+        SchemaEntry<kBasicOffset + offsetof(Basic, scheduler_cost_source)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Scheduler cost source"),
+        SchemaEntry<offsetof(Collective, replica_groups)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Replica groups"),
+        SchemaEntry<offsetof(Collective, is_pipelined)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_UINT8, "Is pipelined"),
+        SchemaEntry<offsetof(Collective, is_spmd_generated)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_UINT8, "Is SPMD generated"),
+        SchemaEntry<offsetof(Collective, collective_group_key)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Collective group key"),
+        SchemaEntry<offsetof(Collective, combiner_key)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Combiner key"),
+        SchemaEntry<offsetof(Collective, scheduling_group_id)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Scheduling group ID"),
+        SchemaEntry<offsetof(Collective, stream_annotation)>(
+            NVTX_PAYLOAD_ENTRY_TYPE_NVTX_REGISTERED_STRING_HANDLE,
+            "Stream annotation")};
     return RegisterStaticSchema("XlaCollectiveDetailed", schema,
                                 sizeof(Collective));
 #else
@@ -814,6 +860,18 @@ ModuleAnnotations::ModuleAnnotations(const HloModule& mod,
 
 namespace {
 thread_local const ModuleAnnotations* current_annotations = nullptr;
+
+// Returns the pre-built annotation of `profile_annotation` in the current
+// module's annotations, or nullptr if there is none.
+const InstructionAnnotation* FindInstructionAnnotation(
+    absl::string_view profile_annotation) {
+  if (current_annotations == nullptr) {
+    return nullptr;
+  }
+  auto iter = current_annotations->instructions.find(profile_annotation);
+  return iter == current_annotations->instructions.end() ? nullptr
+                                                         : &iter->second;
+}
 }  // namespace
 
 ScopedModuleAnnotations::ScopedModuleAnnotations(
@@ -824,24 +882,40 @@ ScopedModuleAnnotations::~ScopedModuleAnnotations() {
   current_annotations = restore_;
 }
 
+const ModuleAnnotations* GetCurrentModuleAnnotations() {
+  return current_annotations;
+}
+
 std::optional<ScopedAnnotation> GetInstructionAnnotation(
     absl::string_view profile_annotation) {
   if (profile_annotation.empty()) {
-    return {};
+    return std::nullopt;
   }
-  if (current_annotations) {
-    // Have a set of pre-prepared instruction annotations to use
-    const auto iter =
-        current_annotations->instructions.find(profile_annotation);
-    if (iter != current_annotations->instructions.end()) {
-      // Have a pre-prepared annotation, use it
-      return std::optional<ScopedAnnotation>{
-          std::in_place, [&] { return iter->second.xprof_name(); },
-          [&]() -> const InstructionAnnotation& { return iter->second; }};
-    }
+  if (!ScopedAnnotation::IsEnabled() &&
+      tsl::profiler::DefaultProfilerDomain() == nullptr) {
+    return std::nullopt;
+  }
+  if (const InstructionAnnotation* instruction =
+          FindInstructionAnnotation(profile_annotation)) {
+    // Have a pre-prepared annotation, use it
+    return std::optional<ScopedAnnotation>{
+        std::in_place, [&] { return instruction->xprof_name(); },
+        [&]() -> const InstructionAnnotation& { return *instruction; }};
   }
   return std::optional<ScopedAnnotation>{
       [&] { return absl::StrFormat("Thunk:#hlo_op=%s#", profile_annotation); }};
+}
+
+std::string GetInstructionAnnotationString(
+    absl::string_view profile_annotation) {
+  if (profile_annotation.empty()) {
+    return "";
+  }
+  if (const InstructionAnnotation* instruction =
+          FindInstructionAnnotation(profile_annotation)) {
+    return std::string(instruction->xprof_name());
+  }
+  return absl::StrFormat("Thunk:#hlo_op=%s#", profile_annotation);
 }
 
 }  // namespace xla::gpu

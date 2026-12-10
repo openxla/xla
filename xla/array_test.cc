@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -361,6 +362,33 @@ TEST(ArrayTest, Fill) {
   }
 }
 
+template <typename T>
+concept CanFillRandomUniform =
+    requires(Array<T> arr, T v) { arr.FillRandomUniform(v, v); };
+
+TEST(ArrayTest, FillRandomUniform) {
+  static_assert(CanFillRandomUniform<int8_t>);
+  static_assert(CanFillRandomUniform<float>);
+  static_assert(!CanFillRandomUniform<std::string>);
+
+  Array<int8_t> ints({64});
+  ints.FillRandomUniform(-50, 50, /*seed=*/42);
+  for (int8_t v : ints) {
+    EXPECT_GE(v, -50);
+    EXPECT_LE(v, 50);
+  }
+
+  Array<float> floats({64});
+  floats.FillRandomUniform(0.0f, 1.0f, /*seed=*/42);
+  bool has_fractional = false;
+  for (float v : floats) {
+    EXPECT_GE(v, 0.0f);
+    EXPECT_LE(v, 1.0f);
+    has_fractional |= (v > 0.0f && v < 1.0f);
+  }
+  EXPECT_TRUE(has_fractional);
+}
+
 TEST(ArrayTest, DataPointer) {
   Array<int> arr{{1, 2, 3}, {4, 5, 6}};
   EXPECT_EQ(arr.data()[0], 1);
@@ -477,6 +505,50 @@ TEST(ArrayTest, ReshapeWithLowerRank) {
   EXPECT_EQ(arr.num_dimensions(), 1);
   EXPECT_EQ(arr.dim(0), 24);
   EXPECT_EQ(arr.num_elements(), 24);
+}
+
+// 3 * 6148914691236517206 == 2^64 + 2, which wraps around to 2 in int64_t.
+constexpr int64_t kWrapsToTwo = 6148914691236517206;
+
+TEST(ArrayDeathTest, CtorRejectsOverflowingDims) {
+  const std::vector<int64_t> dims = {3, kWrapsToTwo};
+  EXPECT_DEATH(Array<int64_t> arr(dims),
+               "Product of array dimensions overflows");
+  EXPECT_DEATH(Array<int64_t> arr(dims, int64_t{0}),
+               "Product of array dimensions overflows");
+}
+
+TEST(ArrayDeathTest, CtorRejectsOverflowingDimsWithZeroDim) {
+  const std::vector<int64_t> dims = {0, 3, kWrapsToTwo};
+  EXPECT_DEATH(Array<int64_t> arr(dims),
+               "Product of array dimensions overflows");
+}
+
+TEST(ArrayDeathTest, CtorRejectsNegativeDims) {
+  const std::vector<int64_t> dims = {-2, -3};
+  EXPECT_DEATH(Array<int64_t> arr(dims),
+               "Array dimensions must be non-negative");
+}
+
+TEST(ArrayDeathTest, ReshapeRejectsOverflowingDims) {
+  Array<int64_t> arr({2});
+  const std::vector<int64_t> new_dims = {3, kWrapsToTwo};
+  EXPECT_DEATH(arr.Reshape(new_dims), "Product of array dimensions overflows");
+}
+
+TEST(ArrayDeathTest, FlattenedValuesCtorChecksCountBeforeAllocating) {
+  // A mismatch must be detected without attempting an 8 EB allocation.
+  const std::vector<int64_t> dims = {1000000000, 1000000000};
+  const std::vector<int64_t> values = {0, 1};
+  EXPECT_DEATH(Array<int64_t> arr(dims, absl::MakeConstSpan(values)),
+               "Number of elements must match the product of array dimensions");
+}
+
+TEST(ArrayTest, CtorAcceptsZeroDimWithLargeDims) {
+  const std::vector<int64_t> dims = {0, std::numeric_limits<int64_t>::max()};
+  Array<int64_t> arr(dims);
+  EXPECT_EQ(arr.num_elements(), 0);
+  EXPECT_EQ(arr.dim(1), std::numeric_limits<int64_t>::max());
 }
 
 }  // namespace

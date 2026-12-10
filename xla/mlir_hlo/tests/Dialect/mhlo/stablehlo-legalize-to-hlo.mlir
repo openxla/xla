@@ -145,6 +145,18 @@ func.func @attr_comparison_type_unsigned(%arg0: tensor<f32>, %arg1: tensor<f32>)
 
 // -----
 
+// CHECK-LABEL: "attr_comparison_type_weak_order"
+func.func @attr_comparison_type_weak_order(%arg0: tensor<f32>, %arg1: tensor<f32>) -> tensor<i1> {
+  %0 = "stablehlo.compare"(%arg0, %arg1) {
+    comparison_direction = #stablehlo<comparison_direction EQ>,
+    // CHECK: compare_type = #mhlo<comparison_type WEAKORDER>,
+    compare_type = #stablehlo<comparison_type WEAKORDER>
+  } : (tensor<f32>, tensor<f32>) -> tensor<i1>
+  func.return %0 : tensor<i1>
+}
+
+// -----
+
 // CHECK-LABEL: "attr_custom_call_api_version_unspecified"
 func.func @attr_custom_call_api_version_unspecified(%arg0: tensor<f32>) -> tensor<f32> {
   %0 = "stablehlo.custom_call"(%arg0) {
@@ -1213,6 +1225,52 @@ func.func @op_dot_general_algorithm_fp8x4(%arg0: tensor<8x8x16xbf16>, %arg1: ten
 
 // -----
 
+// CHECK-LABEL: "op_dot_general_block_scaling_and_sparsity"
+func.func @op_dot_general_block_scaling_and_sparsity(%arg0: tensor<2x64x64xbf16>, %arg1: tensor<2x256x64xbf16>, %scale: tensor<2x64x2xf8E8M0FNU>, %indices: tensor<2x64x16xi8>) -> tensor<2x64x64xbf16> {
+  //      CHECK: "mhlo.dot_general"([[ARG0:%arg[0-9]+]], [[ARG1:%arg[0-9]+]], [[SCALE:%arg[0-9]+]], [[INDICES:%arg[0-9]+]]) <{
+  // CHECK-SAME:   block_scaling_config = #mhlo.block_scaling_config<lhs = <scale_idx = 2, strides = [1, 1, 32], steps = [1, 1, 16], block_sizes = [1, 1, 32]>>,
+  // CHECK-SAME:   dot_dimension_numbers = #mhlo.dot<
+  // CHECK-SAME:     lhs_batching_dimensions = [0],
+  // CHECK-SAME:     rhs_batching_dimensions = [0],
+  // CHECK-SAME:     lhs_contracting_dimensions = [2],
+  // CHECK-SAME:     rhs_contracting_dimensions = [1]
+  // CHECK-SAME:   >,
+  // CHECK-SAME:   sparsity_config = #mhlo.sparsity_config<lhs = <num_non_zero = 1, block_size = 4, dimension = 2, stride = 1, idx = 3>>
+  // CHECK-SAME: }> : (tensor<2x64x64xbf16>, tensor<2x256x64xbf16>, tensor<2x64x2xf8E8M0FNU>, tensor<2x64x16xi8>) -> tensor<2x64x64xbf16>
+  %0 = "stablehlo.dot_general"(%arg0, %arg1, %scale, %indices) {
+    dot_dimension_numbers = #stablehlo.dot<
+      lhs_batching_dimensions = [0],
+      lhs_contracting_dimensions = [2],
+      rhs_batching_dimensions = [0],
+      rhs_contracting_dimensions = [1]
+    >,
+    block_scaling_config = #stablehlo.block_scaling_config<lhs = <scale_idx = 2, strides = [1, 1, 32], steps = [1, 1, 16], block_sizes = [1, 1, 32]>>,
+    sparsity_config = #stablehlo.sparsity_config<lhs = <num_non_zero = 1, block_size = 4, dimension = 2, stride = 1, idx = 3>>
+  } : (tensor<2x64x64xbf16>, tensor<2x256x64xbf16>, tensor<2x64x2xf8E8M0FNU>, tensor<2x64x16xi8>) -> tensor<2x64x64xbf16>
+  func.return %0 : tensor<2x64x64xbf16>
+}
+
+// -----
+
+// CHECK-LABEL: "op_dot_general_zero_point_and_rhs_configs"
+func.func @op_dot_general_zero_point_and_rhs_configs(%arg0: tensor<2x4x8xf32>, %arg1: tensor<2x2x4xf32>, %lhs_scale: tensor<2x4x2xf32>, %lhs_zero: tensor<2x4x2xf32>, %rhs_scale: tensor<2x1x4xf32>, %indices: tensor<2x2x4xi16>) -> tensor<2x4x4xf32> {
+  //      CHECK: "mhlo.dot_general"([[ARG0:%arg[0-9]+]], [[ARG1:%arg[0-9]+]], [[LHS_SCALE:%arg[0-9]+]], [[LHS_ZERO:%arg[0-9]+]], [[RHS_SCALE:%arg[0-9]+]], [[INDICES:%arg[0-9]+]]) <{
+  // CHECK-SAME:   block_scaling_config = #mhlo.block_scaling_config<lhs = <scale_idx = 2, zero_idx = 3>, rhs = <scale_idx = 4>>,
+  // CHECK-SAME:   sparsity_config = #mhlo.sparsity_config<rhs = <num_non_zero = 1, block_size = 4, dimension = 1, stride = 2, idx = 5>>
+  %0 = "stablehlo.dot_general"(%arg0, %arg1, %lhs_scale, %lhs_zero, %rhs_scale, %indices) {
+    dot_dimension_numbers = #stablehlo.dot<
+      lhs_batching_dimensions = [0],
+      lhs_contracting_dimensions = [2],
+      rhs_batching_dimensions = [0],
+      rhs_contracting_dimensions = [1]
+    >,
+    block_scaling_config = #stablehlo.block_scaling_config<lhs = <scale_idx = 2, zero_idx = 3>, rhs = <scale_idx = 4>>,
+    sparsity_config = #stablehlo.sparsity_config<rhs = <num_non_zero = 1, block_size = 4, dimension = 1, stride = 2, idx = 5>>
+  } : (tensor<2x4x8xf32>, tensor<2x2x4xf32>, tensor<2x4x2xf32>, tensor<2x4x2xf32>, tensor<2x1x4xf32>, tensor<2x2x4xi16>) -> tensor<2x4x4xf32>
+  func.return %0 : tensor<2x4x4xf32>
+}
+
+// -----
 // CHECK-LABEL: "op_dot"
 func.func @op_dot(%arg0: tensor<8x16xf32>, %arg1: tensor<16x8xf32>) -> tensor<8x8xf32> {
   //      CHECK: "mhlo.dot"([[ARG0:%arg[0-9]+]], [[ARG1:%arg[0-9]+]]) <{
@@ -1408,6 +1466,15 @@ func.func @quantized_op_floor(%arg0: tensor<!quant.uniform<i8:f32, 0.00391329082
   // CHECK: "mhlo.floor"([[ARG0:%arg[0-9]+]]) : (tensor<!quant.uniform<i8:f32, 0.0039132908278820561:-128>>) -> tensor<!quant.uniform<i8:f32, 0.0039132908278820561:-128>>
   %0 = "stablehlo.floor"(%arg0) : (tensor<!quant.uniform<i8:f32, 0.0039132908278820561:-128>>) -> tensor<!quant.uniform<i8:f32, 0.0039132908278820561:-128>>
   func.return %0 : tensor<!quant.uniform<i8:f32, 0.0039132908278820561:-128>>
+}
+
+// -----
+
+// CHECK-LABEL: "op_fma"
+func.func @op_fma(%arg0: tensor<3xf32>, %arg1: tensor<3xf32>, %arg2: tensor<3xf32>) -> tensor<3xf32> {
+  // CHECK: "mhlo.fma"([[ARG0:%arg[0-9]+]], [[ARG1:%arg[0-9]+]], [[ARG2:%arg[0-9]+]]) : (tensor<3xf32>, tensor<3xf32>, tensor<3xf32>) -> tensor<3xf32>
+  %0 = "stablehlo.fma"(%arg0, %arg1, %arg2) : (tensor<3xf32>, tensor<3xf32>, tensor<3xf32>) -> tensor<3xf32>
+  func.return %0 : tensor<3xf32>
 }
 
 // -----
@@ -2786,6 +2853,24 @@ func.func @op_unary_einsum_deprecated(%arg0: tensor<8x16xf32>) -> tensor<8xf32> 
     einsum_config = "ab->a"
   } : (tensor<8x16xf32>) -> tensor<8xf32>
   func.return %0 : tensor<8xf32>
+}
+
+// -----
+
+// CHECK-LABEL: "op_exp2"
+func.func @op_exp2(%arg0: tensor<f32>) -> tensor<f32> {
+  // CHECK: "mhlo.exp2"([[ARG0:%arg[0-9]+]]) : (tensor<f32>) -> tensor<f32>
+  %0 = "stablehlo.exp2"(%arg0) : (tensor<f32>) -> tensor<f32>
+  func.return %0 : tensor<f32>
+}
+
+// -----
+
+// CHECK-LABEL: "op_log2"
+func.func @op_log2(%arg0: tensor<f32>) -> tensor<f32> {
+  // CHECK: "mhlo.log2"([[ARG0:%arg[0-9]+]]) : (tensor<f32>) -> tensor<f32>
+  %0 = "stablehlo.log2"(%arg0) : (tensor<f32>) -> tensor<f32>
+  func.return %0 : tensor<f32>
 }
 
 // -----

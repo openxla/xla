@@ -45,6 +45,7 @@ namespace stream_executor {
 namespace gpu {
 
 class HostCallbackRegistry;
+class GreenContext;
 
 enum class CudaStreamType {
   // Regular execution stream.
@@ -100,14 +101,23 @@ class CudaStream : public StreamCommon {
       const CUgraphEdgeData* dependency_data, size_t num_dependencies,
       CUstreamCaptureMode mode);
 
+  // If `green_context` is non-null, the underlying CUstream is created inside
+  // that green context (scoping launches to its SM partition) instead of on the
+  // executor's primary context. The GreenContext must outlive the stream.
   static absl::StatusOr<std::unique_ptr<CudaStream>> Create(
       CudaExecutor* executor,
       std::optional<std::variant<StreamPriority, int>> priority,
-      CudaStreamType type = CudaStreamType::kDefault);
+      CudaStreamType type = CudaStreamType::kDefault,
+      const GreenContext* green_context = nullptr);
 
   ~CudaStream() override;
 
   CUstream stream_handle() const { return stream_handle_; }
+
+  // Returns the green context used to create this stream, or nullptr for an
+  // ordinary CUDA stream. Capture streams inherit this exact context from
+  // their source stream.
+  const GreenContext* green_context() const { return green_context_; }
 
   // RAII Handle for capturing a CUDA graph.
   // Captures must be ended manually for errors to be propagated.
@@ -144,7 +154,8 @@ class CudaStream : public StreamCommon {
  private:
   CudaStream(CudaExecutor* executor, CudaEvent completed_event,
              std::optional<std::variant<StreamPriority, int>> priority,
-             CUstream stream_handle, CudaStreamType type);
+             CUstream stream_handle, CudaStreamType type,
+             const GreenContext* green_context);
 
   absl::Status RecordCompletedEvent();
 
@@ -158,6 +169,7 @@ class CudaStream : public StreamCommon {
   CudaEvent completed_event_;
   CUstream stream_handle_;
   CudaStreamType type_;
+  const GreenContext* green_context_;
 
   absl::once_flag capture_stream_once_;
   absl::StatusOr<std::unique_ptr<CudaStream>> capture_stream_{

@@ -16,15 +16,16 @@
 load("@local_config_cuda//cuda:build_defs.bzl", "cuda_library")
 load("@local_config_rocm//rocm:build_defs.bzl", "if_rocm_is_configured")
 load("//xla:xla.default.bzl", "xla_cc_test")
-load("//xla/tests:build_defs.bzl", "xla_test")
+load(
+    "//xla/tests:build_defs.bzl",
+    "AMD_GPU_DEFAULT_BACKENDS",
+    "NVIDIA_GPU_DEFAULT_BACKENDS",
+    "xla_test",
+)
 load(
     "//xla/tsl:tsl.bzl",
     "if_google",
     "internal_visibility",
-)
-load(
-    "//xla/tsl:tsl.default.bzl",
-    "get_compatible_with_portable",
 )
 load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
 load("//xla/tsl/platform/default:cuda_build_defs.bzl", "if_cuda_is_configured", "if_cuda_newer_than")
@@ -218,7 +219,7 @@ xla_test(
     name = "cupti_error_manager_test",
     size = "small",
     srcs = ["cupti_error_manager_test.cc"],
-    backends = ["gpu"],
+    backends = NVIDIA_GPU_DEFAULT_BACKENDS,
     tags = [
         "cuda-only",
         "no_mac",
@@ -246,6 +247,16 @@ cuda_library(
     tags = ["cuda-only"],
     visibility = ["//visibility:public"],
     deps = [
+        "//xla/stream_executor/cuda:cuda_status",
+        "//xla/tsl/cuda",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/debugging:leak_check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_for_library",
         "@local_config_cuda//cuda:cuda_headers",
         "@local_config_cuda//cuda:cuda_runtime",
@@ -285,24 +296,29 @@ xla_test(
     name = "cupti_tracer_test",
     size = "small",
     srcs = ["cupti_tracer_test.cc"],
-    backends = ["gpu"],
+    backends = NVIDIA_GPU_DEFAULT_BACKENDS,
     tags = [
         "cuda-only",
         "no_mac",
     ],
     deps = [
         ":cuda_test",
+        ":cupti_buffer_events",
         ":cupti_collector",
         ":cupti_error_manager",
         ":cupti_interface",
         ":cupti_tracer",
         ":cupti_wrapper",
         ":mock_cupti",
+        "//xla/stream_executor/cuda:cuda_graph_annotation_registry",
         "//xla/tsl/profiler/utils:time_utils",
         "//xla/tsl/profiler/utils:xplane_schema",
         "//xla/tsl/profiler/utils:xplane_utils",
+        "@com_google_absl//absl/base:log_severity",
+        "@com_google_absl//absl/log:scoped_mock_log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
         "@local_config_cuda//cuda:cuda_headers",
         "@local_config_cuda//cuda:cupti_headers",
@@ -351,6 +367,7 @@ cc_library(
         ":cupti_marker_data_parser",
         ":cupti_pm_sampler_factory",
         ":cupti_utils",
+        "//xla/stream_executor/cuda:cuda_graph_annotation_registry",
         "//xla/tsl/platform:env",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:statusor",
@@ -543,6 +560,54 @@ cc_library(
     ],
 )
 
+xla_cc_test(
+    name = "rocm_tracer_utils_test",
+    size = "small",
+    srcs = ["rocm_tracer_utils_test.cc"],
+    deps = [
+        ":rocm_tracer_utils",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# No ROCm dependency and no rocm-only tag, so the test runs on any machine.
+cc_library(
+    name = "rocm_tracer_options_utils",
+    srcs = ["rocm_tracer_options_utils.cc"],
+    hdrs = ["rocm_tracer_options_utils.h"],
+    deps = [
+        ":rocm_tracer_utils",
+        "//xla/tsl/profiler/utils:profiler_options_util",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@tsl//tsl/profiler/protobuf:profiler_options_proto_cc",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
+    ],
+)
+
+xla_cc_test(
+    name = "rocm_tracer_options_utils_test",
+    size = "small",
+    srcs = ["rocm_tracer_options_utils_test.cc"],
+    # Read by EveryCuptiKeyIsRecognized.
+    data = ["cupti_tracer_options_utils.cc"],
+    deps = [
+        ":rocm_tracer_options_utils",
+        ":rocm_tracer_utils",
+        "//xla/tsl/platform:env",
+        "//xla/tsl/platform:test",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+        "@tsl//tsl/platform:path",
+        "@tsl//tsl/profiler/protobuf:profiler_options_proto_cc",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
+    ],
+)
+
 cc_library(
     name = "rocm_collector",
     srcs = ["rocm_collector.cc"],
@@ -603,7 +668,6 @@ cc_library(
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/types:optional",
         "@com_google_absl//absl/types:span",
         "@local_config_rocm//rocm:rocm_headers",  # buildcleaner: keep
         "@local_config_rocm//rocm:rocprofiler_sdk",  # buildcleaner: keep
@@ -615,18 +679,21 @@ xla_test(
     name = "rocm_tracer_test",
     size = "small",
     srcs = ["rocm_tracer_test.cc"],
-    backends = ["gpu"],
+    backends = AMD_GPU_DEFAULT_BACKENDS,
     tags = ["rocm-only"],
     deps = [
         ":rocm_collector",
         ":rocm_tracer",
         ":rocm_tracer_utils",
-        "//xla/tsl/lib/core:status_test_util",
         "//xla/tsl/platform:env_time",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
         "@local_config_rocm//rocm:hip",  # buildcleaner: keep
@@ -728,6 +795,7 @@ cc_library(
         ":cupti_interface",
         ":cupti_pm_sampler_utils",
         ":cupti_utils",
+        "//xla/stream_executor/cuda:cuda_graph_annotation_registry",
         "//xla/tsl/cuda",
         "//xla/tsl/cuda:cupti",
         "//xla/tsl/platform:env",
@@ -739,6 +807,7 @@ cc_library(
         "//xla/tsl/profiler/utils:xplane_builder",
         "//xla/tsl/profiler/utils:xplane_schema",
         "//xla/tsl/profiler/utils:xplane_utils",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:fixed_array",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -893,7 +962,10 @@ cc_library(
 
 xla_cc_test(
     name = "cupti_buffer_events_test",
-    srcs = ["cupti_buffer_events_test.cc"],
+    srcs = ["cupti_buffer_events_test.cc"] + if_cuda_newer_than(
+        "13_4",
+        ["cupti_buffer_events_cuda_13040_test.cc"],
+    ),
     tags = [
         "cuda-only",
         "gpu",
@@ -904,6 +976,7 @@ xla_cc_test(
         ":cupti_buffer_events",
         ":cupti_collector",  # buildcleaner: keep
         ":cupti_utils",
+        ":mock_cupti",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
         "@local_config_cuda//cuda:cupti_headers",
@@ -923,6 +996,7 @@ xla_cc_test(
         ":cupti_buffer_events",
         ":cupti_collector",
         ":cupti_utils",
+        "//xla/stream_executor/cuda:cuda_graph_annotation_registry",
         "//xla/tsl/profiler/utils:xplane_builder",
         "//xla/tsl/profiler/utils:xplane_schema",
         "//xla/tsl/profiler/utils:xplane_utils",
@@ -952,7 +1026,7 @@ xla_test(
     name = "nvtx_with_cuda_kernels_test",
     size = "small",
     srcs = ["nvtx_with_cuda_kernels_test.cc"],
-    backends = ["gpu"],
+    backends = NVIDIA_GPU_DEFAULT_BACKENDS,
     tags = [
         "cuda-only",
         "no_mac",
@@ -1023,26 +1097,5 @@ cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/strings",
         "@local_config_cuda//cuda:cuda_headers",
-    ],
-)
-
-cc_library(
-    name = "cuda_graph_topology_mapper",
-    srcs = ["cuda_graph_topology_mapper.cc"],
-    hdrs = ["cuda_graph_topology_mapper.h"],
-    compatible_with = get_compatible_with_portable(),
-    deps = [
-        "//xla/tsl/platform:logging",
-        "@com_google_absl//absl/container:flat_hash_map",
-    ],
-)
-
-xla_cc_test(
-    name = "cuda_graph_topology_mapper_test",
-    srcs = ["cuda_graph_topology_mapper_test.cc"],
-    deps = [
-        ":cuda_graph_topology_mapper",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_googletest//:gtest_main",
     ],
 )

@@ -65,8 +65,9 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/ragged_all_to_all_thunk.h"
 #include "xla/backends/gpu/runtime/recv_thunk.h"
 #include "xla/backends/gpu/runtime/replica_id_thunk.h"
+#include "xla/backends/gpu/runtime/rng_get_and_update_state_thunk.h"
 #include "xla/backends/gpu/runtime/rng_seed_thunk.h"
-#include "xla/backends/gpu/runtime/select_k_thunk.h"
+#include "xla/backends/gpu/runtime/select_k_thunk_proto_deserialization.h"
 #include "xla/backends/gpu/runtime/send_thunk.h"
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
@@ -74,12 +75,13 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/triangular_solve_thunk.h"
 #include "xla/backends/gpu/runtime/while_thunk.h"
 #include "xla/hlo/ir/hlo_module.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
+#include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/stream_executor.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
+#include "xla/xla.pb.h"
 
 namespace xla::gpu {
 
@@ -108,21 +110,24 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProtoImpl(
     absl::Span<const BufferAllocation> buffer_allocations,
     const HloModule* absl_nullable hlo_module, absl::string_view platform_name,
     HostExecuteAsyncEventsMap& host_executable_async_events_map,
-    HostSendRecvAsyncEventsMap& host_send_recv_async_events_map,
+    std::shared_ptr<HostSendRecvAsyncEvents>& host_send_recv_async_events,
     AsyncExecutionMap& async_execution_map,
+    std::shared_ptr<RngState>& rng_state,
     const se::GpuComputeCapability& gpu_compute_capability,
     const std::optional<stream_executor::KernelLoaderSpec::SymbolResolver>&
         symbol_resolver,
     const std::optional<xla::cpu::TargetMachineOptions>&
-        cpu_target_machine_options) {
+        cpu_target_machine_options,
+    const std::optional<GpuTopology>& gpu_topology,
+    const DebugOptions& runtime_debug_options) {
   ABSL_ASSIGN_OR_RETURN(Thunk::ThunkInfo thunk_info,
                         Thunk::ThunkInfo::FromProto(thunk_proto.thunk_info()));
   auto deserializer = [&](const ThunkProto& thunk_proto) {
     return DeserializeThunkProtoImpl(
         thunk_proto, buffer_allocations, hlo_module, platform_name,
-        host_executable_async_events_map, host_send_recv_async_events_map,
-        async_execution_map, gpu_compute_capability, symbol_resolver,
-        cpu_target_machine_options);
+        host_executable_async_events_map, host_send_recv_async_events,
+        async_execution_map, rng_state, gpu_compute_capability, symbol_resolver,
+        cpu_target_machine_options, gpu_topology, runtime_debug_options);
   };
 
   switch (thunk_proto.impl_case()) {
@@ -146,13 +151,15 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProtoImpl(
           std::move(thunk_info), thunk_proto.device_to_device_copy_thunk(),
           buffer_allocations);
     case ThunkProto::kWhileThunk:
-      return WhileThunk::FromProto(std::move(thunk_info),
-                                   thunk_proto.while_thunk(),
-                                   buffer_allocations, deserializer);
+      return WhileThunk::FromProto(
+          std::move(thunk_info), thunk_proto.while_thunk(), buffer_allocations,
+          deserializer,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0);
     case ThunkProto::kConditionalThunk:
-      return ConditionalThunk::FromProto(std::move(thunk_info),
-                                         thunk_proto.conditional_thunk(),
-                                         buffer_allocations, deserializer);
+      return ConditionalThunk::FromProto(
+          std::move(thunk_info), thunk_proto.conditional_thunk(),
+          buffer_allocations, deserializer,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0);
     case ThunkProto::kGemmThunk:
       return GemmThunk::FromProto(std::move(thunk_info),
                                   thunk_proto.gemm_thunk(), buffer_allocations);
@@ -161,9 +168,9 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProtoImpl(
           std::move(thunk_info), thunk_proto.triangular_solve_thunk(),
           buffer_allocations);
     case ThunkProto::kKernelThunk:
-      return KernelThunk::FromProto(std::move(thunk_info),
-                                    thunk_proto.kernel_thunk(),
-                                    buffer_allocations);
+      return KernelThunk::FromProto(
+          std::move(thunk_info), thunk_proto.kernel_thunk(), buffer_allocations,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0);
     case ThunkProto::kReplicaIdThunk:
       return ReplicaIdThunk::FromProto(std::move(thunk_info),
                                        thunk_proto.replica_id_thunk(),
@@ -186,22 +193,25 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProtoImpl(
     case ThunkProto::kCublasLtMatmulThunk:
       return CublasLtMatmulThunk::FromProto(
           std::move(thunk_info), thunk_proto.cublas_lt_matmul_thunk(),
-          buffer_allocations);
+          buffer_allocations, runtime_debug_options);
     case ThunkProto::kNormThunk:
-      return NormThunk::FromProto(std::move(thunk_info),
-                                  thunk_proto.norm_thunk(), buffer_allocations);
+      return NormThunk::FromProto(
+          std::move(thunk_info), thunk_proto.norm_thunk(), buffer_allocations,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0);
     case ThunkProto::kConvolutionThunk:
-      return ConvolutionThunk::FromProto(std::move(thunk_info),
-                                         thunk_proto.convolution_thunk(),
-                                         buffer_allocations);
+      return ConvolutionThunk::FromProto(
+          std::move(thunk_info), thunk_proto.convolution_thunk(),
+          buffer_allocations,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0);
     case ThunkProto::kConvolutionReorderThunk: {
       return ConvolutionReorderThunk::FromProto(
           std::move(thunk_info), thunk_proto.convolution_reorder_thunk(),
           buffer_allocations);
     }
     case ThunkProto::kFftThunk:
-      return FftThunk::FromProto(std::move(thunk_info), thunk_proto.fft_thunk(),
-                                 buffer_allocations);
+      return FftThunk::FromProto(
+          std::move(thunk_info), thunk_proto.fft_thunk(), buffer_allocations,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0);
     case ThunkProto::kMemset32BitValueThunk:
       return Memset32BitValueThunk::FromProto(
           std::move(thunk_info), thunk_proto.memset32bit_value_thunk(),
@@ -212,10 +222,10 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProtoImpl(
               absl::Span<const BufferAllocation> custom_allocations) {
             return DeserializeThunkProtoImpl(
                 thunk_proto, custom_allocations, hlo_module, platform_name,
-                host_executable_async_events_map,
-                host_send_recv_async_events_map, async_execution_map,
-                gpu_compute_capability, symbol_resolver,
-                cpu_target_machine_options);
+                host_executable_async_events_map, host_send_recv_async_events,
+                async_execution_map, rng_state, gpu_compute_capability,
+                symbol_resolver, cpu_target_machine_options, gpu_topology,
+                runtime_debug_options);
           };
       return DynamicSliceFusionV2Thunk::FromProto(
           std::move(thunk_info), thunk_proto.dynamic_slice_fusion_thunk(),
@@ -235,39 +245,49 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProtoImpl(
     case ThunkProto::kHostExecuteStartThunk:
       return HostExecuteStartThunk::FromProto(
           std::move(thunk_info), thunk_proto.host_execute_start_thunk(),
-          buffer_allocations, host_executable_async_events_map);
+          buffer_allocations, host_executable_async_events_map,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0);
     case ThunkProto::kHostExecuteDoneThunk:
       return HostExecuteDoneThunk::FromProto(
           std::move(thunk_info), thunk_proto.host_execute_done_thunk(),
-          buffer_allocations, host_executable_async_events_map);
+          buffer_allocations, host_executable_async_events_map,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0);
+    // TODO: Remove this case on Apr 30, 2027
     case ThunkProto::kSelectKThunk:
-      return SelectKThunk::FromProto(std::move(thunk_info),
-                                     thunk_proto.select_k_thunk(),
-                                     buffer_allocations);
+      return DeserializeSelectKThunkProto(
+          std::move(thunk_info), thunk_proto.select_k_thunk(),
+          buffer_allocations, platform_name, gpu_compute_capability);
     case ThunkProto::kHostSendThunk:
       return HostSendThunk::FromProto(
           std::move(thunk_info), thunk_proto.host_send_thunk(),
-          buffer_allocations, host_send_recv_async_events_map);
+          buffer_allocations, host_send_recv_async_events,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0);
     case ThunkProto::kHostSendDoneThunk:
       return HostSendDoneThunk::FromProto(
           std::move(thunk_info), thunk_proto.host_send_done_thunk(),
-          buffer_allocations, host_send_recv_async_events_map);
+          buffer_allocations, host_send_recv_async_events,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0);
     case ThunkProto::kHostRecvThunk:
       return HostRecvThunk::FromProto(
           std::move(thunk_info), thunk_proto.host_recv_thunk(),
-          buffer_allocations, host_send_recv_async_events_map);
+          buffer_allocations, host_send_recv_async_events,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0);
     case ThunkProto::kHostRecvDoneThunk:
       return HostRecvDoneThunk::FromProto(
           std::move(thunk_info), thunk_proto.host_recv_done_thunk(),
-          buffer_allocations, host_send_recv_async_events_map);
+          buffer_allocations, host_send_recv_async_events,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0);
     case ThunkProto::kOutfeedThunk:
       return OutfeedThunk::FromProto(std::move(thunk_info),
                                      thunk_proto.outfeed_thunk(),
                                      buffer_allocations);
     case ThunkProto::kCustomKernelThunk:
-      return CustomKernelThunk::FromProto(std::move(thunk_info),
-                                          thunk_proto.custom_kernel_thunk(),
-                                          buffer_allocations, symbol_resolver);
+      return CustomKernelThunk::FromProto(
+          std::move(thunk_info), thunk_proto.custom_kernel_thunk(),
+          buffer_allocations,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_process()
+                                   : 0,
+          symbol_resolver);
     case ThunkProto::kAllGatherThunk:
       return AllGatherThunk::FromProto(std::move(thunk_info),
                                        thunk_proto.all_gather_thunk(),
@@ -281,13 +301,15 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProtoImpl(
                                            thunk_proto.reduce_scatter_thunk(),
                                            buffer_allocations);
     case ThunkProto::kAllToAllThunk:
-      return AllToAllThunk::FromProto(std::move(thunk_info),
-                                      thunk_proto.all_to_all_thunk(),
-                                      buffer_allocations);
+      return AllToAllThunk::FromProto(
+          std::move(thunk_info), thunk_proto.all_to_all_thunk(),
+          buffer_allocations,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0);
     case ThunkProto::kRaggedAllToAllThunk:
       return RaggedAllToAllThunk::FromProto(
           std::move(thunk_info), thunk_proto.ragged_all_to_all_thunk(),
-          buffer_allocations);
+          buffer_allocations,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0);
     case ThunkProto::kCollectivePermuteThunk:
       return CollectivePermuteThunk::FromProto(
           std::move(thunk_info), thunk_proto.collective_permute_thunk(),
@@ -301,11 +323,13 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProtoImpl(
     case ThunkProto::kCollectiveBroadcastThunk:
       return CollectiveBroadcastThunk::FromProto(
           std::move(thunk_info), thunk_proto.collective_broadcast_thunk(),
-          buffer_allocations);
+          buffer_allocations,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0);
     case ThunkProto::kCollectiveReduceThunk:
       return CollectiveReduceThunk::FromProto(
           std::move(thunk_info), thunk_proto.collective_reduce_thunk(),
-          buffer_allocations);
+          buffer_allocations,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0);
     case ThunkProto::kCollectiveGroupThunk:
       return CollectiveGroupThunk::FromProto(
           std::move(thunk_info), thunk_proto.collective_group_thunk(),
@@ -313,11 +337,14 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProtoImpl(
     case ThunkProto::kCollectiveKernelThunk:
       return CollectiveKernelThunk::FromProto(
           std::move(thunk_info), thunk_proto.collective_kernel_thunk(),
-          buffer_allocations);
+          buffer_allocations,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_process()
+                                   : 0);
     case ThunkProto::kAsyncStartThunk:
-      return AsyncStartThunk::FromProto(std::move(thunk_info),
-                                        thunk_proto.async_start_thunk(),
-                                        deserializer, async_execution_map);
+      return AsyncStartThunk::FromProto(
+          std::move(thunk_info), thunk_proto.async_start_thunk(), deserializer,
+          async_execution_map,
+          gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0);
     case ThunkProto::kAsyncDoneThunk:
       return AsyncDoneThunk::FromProto(std::move(thunk_info),
                                        thunk_proto.async_done_thunk(),
@@ -326,6 +353,21 @@ absl::StatusOr<std::unique_ptr<Thunk>> DeserializeThunkProtoImpl(
       return RngSeedThunk::FromProto(std::move(thunk_info),
                                      thunk_proto.rng_seed_thunk(),
                                      buffer_allocations);
+    case ThunkProto::kRngGetAndUpdateStateThunk: {
+      std::shared_ptr<RngState> state = rng_state;
+      if (state == nullptr) {
+        state = std::make_shared<RngState>(
+            gpu_topology.has_value() ? gpu_topology->num_devices_per_host()
+                                     : 0);
+      }
+      ABSL_ASSIGN_OR_RETURN(std::unique_ptr<RngGetAndUpdateStateThunk> thunk,
+                            RngGetAndUpdateStateThunk::FromProto(
+                                std::move(thunk_info),
+                                thunk_proto.rng_get_and_update_state_thunk(),
+                                buffer_allocations, state));
+      rng_state = std::move(state);
+      return thunk;
+    }
     default:
       std::optional<absl::string_view> unsupported_thunk_type =
           GetStoredThunkTypeName(thunk_proto);
@@ -350,22 +392,26 @@ absl::StatusOr<ThunkSequence> DeserializeThunkSequenceProto(
     absl::Span<const BufferAllocation> buffer_allocations,
     const HloModule* absl_nullable hlo_module, absl::string_view platform_name,
     const se::GpuComputeCapability& gpu_compute_capability,
+    const std::optional<GpuTopology>& gpu_topology,
+    const DebugOptions& runtime_debug_options,
     const std::optional<stream_executor::KernelLoaderSpec::SymbolResolver>&
         symbol_resolver,
     const std::optional<xla::cpu::TargetMachineOptions>&
         cpu_target_machine_options) {
   HostExecuteAsyncEventsMap host_executable_async_events_map;
-  HostSendRecvAsyncEventsMap host_send_recv_async_events_map;
+  std::shared_ptr<HostSendRecvAsyncEvents> host_send_recv_async_events;
   AsyncExecutionMap async_execution_map;
+  std::shared_ptr<RngState> rng_state;
   ThunkSequence sequence;
   for (const ThunkProto& thunk_proto : thunk_sequence_proto.thunks()) {
     ABSL_ASSIGN_OR_RETURN(
         std::unique_ptr<Thunk> thunk,
         DeserializeThunkProtoImpl(
             thunk_proto, buffer_allocations, hlo_module, platform_name,
-            host_executable_async_events_map, host_send_recv_async_events_map,
-            async_execution_map, gpu_compute_capability, symbol_resolver,
-            cpu_target_machine_options));
+            host_executable_async_events_map, host_send_recv_async_events,
+            async_execution_map, rng_state, gpu_compute_capability,
+            symbol_resolver, cpu_target_machine_options, gpu_topology,
+            runtime_debug_options));
     sequence.push_back(std::move(thunk));
   }
   return sequence;

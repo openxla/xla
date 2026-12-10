@@ -27,9 +27,11 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "google/protobuf/arena.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/tsl/platform/types.h"
@@ -1398,6 +1400,318 @@ TEST(XplaneUtilsTest, MergeXSpaceRemapsPlaneStatRefValue) {
     plane_stats.emplace_back(stat.Name(), stat.StrOrRefValue());
   });
   EXPECT_THAT(plane_stats, ElementsAre(Pair("device_vendor", "Google")));
+}
+
+// Adds an XEventMetadata named "fusion.1" with the given stats and optional
+// display_name, like the TPU trace converter does for each (program_id,
+// symbol_id) and derived async op.
+XEventMetadata* AddFusionMetadata(XPlaneBuilder& plane, int64_t program_id,
+                                  int64_t symbol_id, absl::string_view tf_op,
+                                  absl::string_view display_name = "") {
+  XEventMetadata* metadata = plane.CreateEventMetadata();
+  metadata->set_name("fusion.1");
+  if (!display_name.empty()) {
+    metadata->set_display_name(display_name);
+  }
+  XStatsBuilder<XEventMetadata> stats(metadata, &plane);
+  stats.AddStatValue(
+      *plane.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kProgramId)),
+      program_id);
+  stats.AddStatValue(
+      *plane.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kSymbolId)),
+      symbol_id);
+  stats.AddStatValue(
+      *plane.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kTfOp)), tf_op);
+  return metadata;
+}
+
+TEST(XplaneUtilsTest, MergeXSpaceKeepsEventMetadataWithSameNameApart) {
+  auto to = std::make_unique<XSpace>();
+  auto from = std::make_unique<XSpace>();
+  {
+    XPlaneBuilder plane(to->add_planes());
+    plane.SetName("p1");
+    XLineBuilder line = plane.GetOrCreateLine(1);
+    line.AddEvent(*AddFusionMetadata(plane, /*program_id=*/1, /*symbol_id=*/10,
+                                     "program1/MatMul"))
+        .SetOffsetNs(10);
+  }
+  {
+    XPlaneBuilder plane(from->add_planes());
+    plane.SetName("p1");
+    // Make the stat metadata IDs of `from` differ from those of `to`.
+    plane.GetOrCreateStatMetadata("padding");
+    XLineBuilder line = plane.GetOrCreateLine(1);
+    // Same op name as in `to`, but a different op of a different program.
+    line.AddEvent(*AddFusionMetadata(plane, /*program_id=*/2, /*symbol_id=*/20,
+                                     "program2/Conv"))
+        .SetOffsetNs(20);
+    // Same op name and stats as in `to`, but a different display_name (as for
+    // a derived async op).
+    line.AddEvent(*AddFusionMetadata(plane, /*program_id=*/1, /*symbol_id=*/10,
+                                     "program1/MatMul", "fusion.1.done"))
+        .SetOffsetNs(30);
+    // The same op as in `to`.
+    line.AddEvent(*AddFusionMetadata(plane, /*program_id=*/1, /*symbol_id=*/10,
+                                     "program1/MatMul"))
+        .SetOffsetNs(40);
+  }
+
+  MergeXSpace(std::move(from), to.get());
+
+  ASSERT_EQ(to->planes_size(), 1);
+  XPlaneVisitor plane = CreateTfXPlaneVisitor(&to->planes(0));
+  int num_fusion_metadata = 0;
+  plane.ForEachEventMetadata([&](const XEventMetadataVisitor& metadata) {
+    if (metadata.Name() == "fusion.1") {
+      ++num_fusion_metadata;
+    }
+  });
+  EXPECT_EQ(num_fusion_metadata, 3);
+  std::vector<std::string> events;
+  plane.ForEachLine([&](const XLineVisitor& line) {
+    line.ForEachEvent([&](const XEventVisitor& event) {
+      std::vector<std::string> fields;
+      if (event.HasDisplayName()) {
+        fields.push_back(absl::StrCat("display_name=", event.DisplayName()));
+      }
+      event.Metadata().ForEachStat([&](const XStatVisitor& stat) {
+        fields.push_back(absl::StrCat(stat.Name(), "=", stat.ToString()));
+      });
+      events.push_back(absl::StrJoin(fields, ","));
+    });
+  });
+  EXPECT_THAT(
+      events,
+      ElementsAre("program_id=1,symbol_id=10,tf_op=program1/MatMul",
+                  "program_id=2,symbol_id=20,tf_op=program2/Conv",
+                  "display_name=fusion.1.done,program_id=1,symbol_id=10,"
+                  "tf_op=program1/MatMul",
+                  "program_id=1,symbol_id=10,tf_op=program1/MatMul"));
+}
+
+TEST(XplaneUtilsTest, MergeXSpaceDoesNotAssignEventMetadataIdZero) {
+  auto to = std::make_unique<XSpace>();
+  auto from = std::make_unique<XSpace>();
+  {
+    XPlaneBuilder p1(to->add_planes());
+    p1.SetName("p1");
+    // `to` has stat metadata, but no event metadata yet.
+    p1.GetOrCreateStatMetadata("stat");
+  }
+  {
+    XPlaneBuilder p2(from->add_planes());
+    p2.SetName("p1");
+    p2.GetOrCreateLine(1).AddEvent(*p2.GetOrCreateEventMetadata("event"));
+  }
+
+  MergeXSpace(std::move(from), to.get());
+
+  ASSERT_EQ(to->planes_size(), 1);
+  const XPlane& merged = to->planes(0);
+  // ID 0 is the default metadata_id of an XEvent, so it must not be assigned.
+  EXPECT_FALSE(merged.event_metadata().contains(0));
+  ASSERT_EQ(merged.lines_size(), 1);
+  ASSERT_EQ(merged.lines(0).events_size(), 1);
+  const int64_t metadata_id = merged.lines(0).events(0).metadata_id();
+  EXPECT_EQ(metadata_id, 1);
+  ASSERT_TRUE(merged.event_metadata().contains(metadata_id));
+  EXPECT_EQ(merged.event_metadata().at(metadata_id).name(), "event");
+}
+
+TEST(XplaneUtilsTest, MergeXSpaceRawPointerTest) {
+  XSpace to;
+  XSpace from;
+
+  to.add_hostnames("host1");
+  from.add_hostnames("host2");
+
+  {
+    XPlaneBuilder p1(to.add_planes());
+    p1.SetName("p1");
+    XLineBuilder l1 = p1.GetOrCreateLine(1);
+    XEventBuilder e1 = l1.AddEvent(*p1.GetOrCreateEventMetadata("e1"));
+    e1.SetOffsetNs(10);
+    e1.SetDurationNs(10);
+  }
+  {
+    XPlaneBuilder p2(from.add_planes());
+    p2.SetName("p1");
+    XLineBuilder l2 = p2.GetOrCreateLine(2);
+    XEventBuilder e2 = l2.AddEvent(*p2.GetOrCreateEventMetadata("e2"));
+    e2.SetOffsetNs(20);
+    e2.SetDurationNs(20);
+  }
+
+  MergeXSpace(&from, &to);
+
+  EXPECT_THAT(to.hostnames(), UnorderedElementsAre("host1", "host2"));
+  ASSERT_EQ(to.planes_size(), 1);
+  EXPECT_EQ(to.planes(0).name(), "p1");
+  EXPECT_EQ(to.planes(0).lines_size(), 2);
+}
+
+TEST(XplaneUtilsTest, MergeXSpaceSameArenaTest) {
+  google::protobuf::Arena arena;
+  auto* to = google::protobuf::Arena::Create<XSpace>(&arena);
+  auto* from = google::protobuf::Arena::Create<XSpace>(&arena);
+
+  {
+    XPlaneBuilder p1(to->add_planes());
+    p1.SetName("p1");
+    XLineBuilder l1 = p1.GetOrCreateLine(1);
+    XEventBuilder e1 = l1.AddEvent(*p1.GetOrCreateEventMetadata("e1"));
+    e1.SetOffsetNs(10);
+  }
+  {
+    XPlaneBuilder p2(from->add_planes());
+    p2.SetName("p1");
+    XLineBuilder l1 = p2.GetOrCreateLine(1);
+    XEventBuilder e1 = l1.AddEvent(*p2.GetOrCreateEventMetadata("e2"));
+    e1.SetOffsetNs(15);
+    XLineBuilder l2 = p2.GetOrCreateLine(2);
+    XEventBuilder e2 = l2.AddEvent(*p2.GetOrCreateEventMetadata("e3"));
+    e2.SetOffsetNs(20);
+  }
+
+  const XEvent* from_e1_ptr = &from->planes(0).lines(0).events(0);
+  const XLine* from_l2_ptr = &from->planes(0).lines(1);
+
+  MergeXSpace(from, to);
+
+  ASSERT_EQ(to->planes_size(), 1);
+  ASSERT_EQ(to->planes(0).lines_size(), 2);
+  ASSERT_EQ(to->planes(0).lines(0).events_size(), 2);
+  EXPECT_EQ(&to->planes(0).lines(0).events(1), from_e1_ptr);
+  EXPECT_EQ(&to->planes(0).lines(1), from_l2_ptr);
+  EXPECT_EQ(to->planes(0).lines(1).events_size(), 1);
+  EXPECT_EQ(from->planes_size(), 0);
+}
+
+TEST(XplaneUtilsTest, MergeXSpaceMixedHeapAndArenaTest) {
+  google::protobuf::Arena arena;
+  auto* to = google::protobuf::Arena::Create<XSpace>(&arena);
+  XSpace heap_from;
+  auto* arena_from = google::protobuf::Arena::Create<XSpace>(&arena);
+
+  {
+    XPlaneBuilder p1(heap_from.add_planes());
+    p1.SetName("p1");
+    XLineBuilder l1 = p1.GetOrCreateLine(1);
+    XEventBuilder e1 = l1.AddEvent(*p1.GetOrCreateEventMetadata("e1"));
+    e1.SetOffsetNs(10);
+  }
+  {
+    XPlaneBuilder p2(arena_from->add_planes());
+    p2.SetName("p1");
+    XLineBuilder l1 = p2.GetOrCreateLine(1);
+    XEventBuilder e1 = l1.AddEvent(*p2.GetOrCreateEventMetadata("e2"));
+    e1.SetOffsetNs(20);
+    XLineBuilder l2 = p2.GetOrCreateLine(2);
+    XEventBuilder e2 = l2.AddEvent(*p2.GetOrCreateEventMetadata("e3"));
+    e2.SetOffsetNs(30);
+  }
+
+  // Merging heap_from into arena-allocated `to` adds a heap-allocated XPlane
+  // owned by `arena` (where `to_plane->GetArena() == nullptr`). A subsequent
+  // merge from `arena_from` on the same arena must safely copy submessages
+  // into the heap-allocated plane/line without corrupting arena ownership.
+  MergeXSpace(&heap_from, to);
+  MergeXSpace(arena_from, to);
+
+  ASSERT_EQ(to->planes_size(), 1);
+  ASSERT_EQ(to->planes(0).lines_size(), 2);
+  EXPECT_EQ(to->planes(0).lines(0).events_size(), 2);
+  EXPECT_EQ(to->planes(0).lines(1).events_size(), 1);
+}
+
+TEST(XplaneUtilsTest, MergeXSpaceDifferentArenasTest) {
+  google::protobuf::Arena arena1;
+  google::protobuf::Arena arena2;
+  auto* to = google::protobuf::Arena::Create<XSpace>(&arena1);
+  auto* from = google::protobuf::Arena::Create<XSpace>(&arena2);
+
+  {
+    XPlaneBuilder p1(to->add_planes());
+    p1.SetName("p1");
+    XLineBuilder l1 = p1.GetOrCreateLine(1);
+    XEventBuilder e1 = l1.AddEvent(*p1.GetOrCreateEventMetadata("e1"));
+    e1.SetOffsetNs(10);
+  }
+  {
+    XPlaneBuilder p2(from->add_planes());
+    p2.SetName("p1");
+    XLineBuilder l1 = p2.GetOrCreateLine(1);
+    XEventBuilder e1 = l1.AddEvent(*p2.GetOrCreateEventMetadata("e2"));
+    e1.SetOffsetNs(20);
+  }
+
+  MergeXSpace(from, to);
+
+  ASSERT_EQ(to->planes_size(), 1);
+  ASSERT_EQ(to->planes(0).lines_size(), 1);
+  EXPECT_EQ(to->planes(0).lines(0).events_size(), 2);
+}
+
+TEST(XplaneUtilsTest, MergeXSpaceSelfMergeIsNoOp) {
+  XSpace space;
+  {
+    XPlaneBuilder p1(space.add_planes());
+    p1.SetName("p1");
+    XLineBuilder l1 = p1.GetOrCreateLine(1);
+    XEventBuilder e1 = l1.AddEvent(*p1.GetOrCreateEventMetadata("e1"));
+    e1.SetOffsetNs(10);
+  }
+
+  MergeXSpace(&space, &space);
+
+  ASSERT_EQ(space.planes_size(), 1);
+  ASSERT_EQ(space.planes(0).lines_size(), 1);
+  EXPECT_EQ(space.planes(0).lines(0).events_size(), 1);
+}
+
+TEST(XplaneUtilsTest, MergeXSpacePreservesOrderAndLineNames) {
+  XSpace to;
+  XSpace from;
+
+  {
+    XPlane* p1 = to.add_planes();
+    p1->set_name("p1");
+    XLine* l1 = p1->add_lines();
+    l1->set_id(1);
+  }
+  {
+    XPlane* p1 = from.add_planes();
+    p1->set_name("p1");
+    XLine* l1 = p1->add_lines();
+    l1->set_id(1);
+    l1->set_name("thread_1");
+    l1->set_display_name("Thread 1");
+    XLine* l2 = p1->add_lines();
+    l2->set_id(2);
+    XLine* l3 = p1->add_lines();
+    l3->set_id(3);
+
+    XPlane* p2 = from.add_planes();
+    p2->set_name("p2");
+    XPlane* p3 = from.add_planes();
+    p3->set_name("p3");
+  }
+
+  MergeXSpace(&from, &to);
+
+  ASSERT_EQ(to.planes_size(), 3);
+  EXPECT_EQ(to.planes(0).name(), "p1");
+  EXPECT_EQ(to.planes(1).name(), "p2");
+  EXPECT_EQ(to.planes(2).name(), "p3");
+
+  const XPlane& merged_p1 = to.planes(0);
+  ASSERT_EQ(merged_p1.lines_size(), 3);
+  EXPECT_EQ(merged_p1.lines(0).id(), 1);
+  EXPECT_EQ(merged_p1.lines(0).name(), "thread_1");
+  EXPECT_EQ(merged_p1.lines(0).display_name(), "Thread 1");
+  EXPECT_EQ(merged_p1.lines(1).id(), 2);
+  EXPECT_EQ(merged_p1.lines(2).id(), 3);
 }
 
 TEST(XplaneUtilsTest, RemoveNonExistentLine) {

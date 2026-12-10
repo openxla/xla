@@ -21,8 +21,6 @@ limitations under the License.
 #include <cstdint>
 #include <cstring>
 #include <functional>
-#include <iterator>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -48,11 +46,10 @@ limitations under the License.
 #include "riegeli/bytes/reader.h"
 #include "riegeli/messages/parse_message.h"
 #include "tsl/platform/denormal.h"
-#include "tsl/platform/fingerprint.h"
-#include "tsl/platform/protobuf.h"
 #include "tsl/platform/setround.h"
 #include "tsl/profiler/lib/traceme.h"
 #include "xla/array.h"
+#include "xla/backends/cpu/alignment.h"
 #include "xla/backends/cpu/collectives/cpu_collectives.h"
 #include "xla/backends/cpu/constant_allocation.h"
 #include "xla/backends/cpu/runtime/buffer_allocations.h"
@@ -72,22 +69,24 @@ limitations under the License.
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/literal.h"
-#include "xla/literal_util.h"
+#include "xla/mlir_hlo/mhlo/transforms/passes.h"
+#include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/common_pjrt_client.h"
 #include "xla/pjrt/compiled_memory_stats.h"
 #include "xla/pjrt/cpu/abstract_cpu_buffer.h"
 #include "xla/pjrt/cpu/cpu_async_execution_tracker.h"
 #include "xla/pjrt/cpu/cpu_device_memory.h"
-#include "xla/pjrt/cpu/cpu_event.h"
 #include "xla/pjrt/cpu/execution_stream_event_map.h"
 #include "xla/pjrt/cpu/raw_buffer.h"
+#include "xla/pjrt/cpu_event.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/pjrt/device_event_utils.h"
 #include "xla/pjrt/dump/dump.h"
 #include "xla/pjrt/dynamic_shapes.h"
 #include "xla/pjrt/host_callback.h"
+#include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/host_memory_spaces.h"
-#include "xla/pjrt/host_to_device_transfer_manager.h"
+#include "xla/pjrt/infer_dispatch_info.h"
 #include "xla/pjrt/layout_mode.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/mlir_to_hlo.h"
@@ -102,10 +101,12 @@ limitations under the License.
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology_description.h"
 #include "xla/pjrt/proto/compile_options.pb.h"
 #include "xla/pjrt/raw_buffer.h"
+#include "xla/pjrt/raw_pjrt_client.h"
 #include "xla/pjrt/semaphore.h"
+#include "xla/pjrt/swap_raw_buffer.h"
 #include "xla/pjrt/thread_pool_async_work_runner.h"
 #include "xla/pjrt/utils.h"
-#include "xla/primitive_util.h"
+#include "xla/runtime/chip_id.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/compiled_module.h"
@@ -126,7 +127,6 @@ limitations under the License.
 #include "xla/service/llvm_ir/llvm_command_line_options.h"
 #include "xla/service/maybe_owning_device_address.h"
 #include "xla/shape.h"
-#include "xla/shape_layout.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/tsl/concurrency/async_value.h"
@@ -152,6 +152,39 @@ static int CpuDeviceCount() {
 }
 
 namespace {
+
+// Wraps an Eigen::ThreadPoolInterface so that every scheduled task executes
+// with denormal flushing disabled (ScopedDontFlushDenormal).
+class DontFlushDenormalThreadPool final : public Eigen::ThreadPoolInterface {
+ public:
+  explicit DontFlushDenormalThreadPool(Eigen::ThreadPoolInterface* pool)
+      : pool_(pool) {}
+
+  void Schedule(std::function<void()> fn) override {
+    pool_->Schedule([fn = std::move(fn)]() {
+      tsl::port::ScopedDontFlushDenormal dont_flush;
+      fn();
+    });
+  }
+
+  void ScheduleWithHint(std::function<void()> fn, int start, int end) override {
+    pool_->ScheduleWithHint(
+        [fn = std::move(fn)]() {
+          tsl::port::ScopedDontFlushDenormal dont_flush;
+          fn();
+        },
+        start, end);
+  }
+
+  void Cancel() override { pool_->Cancel(); }
+
+  int NumThreads() const override { return pool_->NumThreads(); }
+
+  int CurrentThreadId() const override { return pool_->CurrentThreadId(); }
+
+ private:
+  Eigen::ThreadPoolInterface* pool_;
+};
 
 std::optional<int32_t> GetCpuDeviceOrdinal(
     const DeviceAssignment& device_assignment, int process_index) {
@@ -288,9 +321,15 @@ absl::StatusOr<MlirCompilationSetup> SetupMlirCompilation(
   ABSL_RETURN_IF_ERROR(MlirToXlaComputation(
       module.mlir_module(), xla_computation,
       /*use_tuple_args=*/options.parameter_is_tupled_arguments,
-      /*return_tuple=*/false, &exec_build_options));
+      /*return_tuple=*/false, &exec_build_options,
+      mlir::mhlo::getCpuChloToHighLevelMhloOptions()));
   xla_computation.mutable_proto()->set_pjrt_id(module_id);
   setup.computation = std::move(xla_computation);
+
+  ABSL_ASSIGN_OR_RETURN(std::vector<MemorySpaceColor> arg_memory_spaces,
+                        GetArgMemoryKinds(module.mlir_module()));
+  ABSL_ASSIGN_OR_RETURN(std::vector<MemorySpaceColor> out_memory_spaces,
+                        GetOutputMemoryKinds(module.mlir_module()));
 
   if (options.argument_layouts) {
     setup.delegate_to_xla_compile = true;
@@ -301,10 +340,6 @@ absl::StatusOr<MlirCompilationSetup> SetupMlirCompilation(
                         GetArgLayoutModes(module.mlir_module()));
   ABSL_ASSIGN_OR_RETURN(std::vector<LayoutMode> out_layout_modes,
                         GetOutputLayoutModes(module.mlir_module()));
-  ABSL_ASSIGN_OR_RETURN(std::vector<MemorySpaceColor> arg_memory_spaces,
-                        GetArgMemoryKinds(module.mlir_module()));
-  ABSL_ASSIGN_OR_RETURN(std::vector<MemorySpaceColor> out_memory_spaces,
-                        GetOutputMemoryKinds(module.mlir_module()));
 
   module = MaybeOwningMlirModule();
 
@@ -356,7 +391,8 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetPjRtCpuClient(
     topology = std::make_unique<CpuTopologyDescription>(
         xla::CpuPlatformId(), xla::CpuPlatformName(), xla::CpuPlatformVersion(),
         CpuTopology(cpu_topology_devices,
-                    cpu::TargetMachineOptions(GetDebugOptionsFromFlags())));
+                    cpu::TargetMachineOptions(GetDebugOptionsFromFlags())),
+        options.enable_swap_memory_space);
   } else {
     topology = std::make_unique<CpuTopologyDescription>(*options.topology);
     if (topology->cpu_topology().number_of_devices() != cpu_device_count) {
@@ -365,13 +401,21 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetPjRtCpuClient(
           "cpu_device_count (%d)",
           topology->cpu_topology().number_of_devices(), cpu_device_count);
     }
+    if (topology->enable_swap_memory_space() !=
+        options.enable_swap_memory_space) {
+      return InvalidArgument(
+          "enable_swap_memory_space in topology (%d) does not match "
+          "CpuClientOptions (%d)",
+          topology->enable_swap_memory_space(),
+          options.enable_swap_memory_space);
+    }
   }
 
   auto raw_client = std::make_unique<PjRtCpuRawClient>(
       std::move(allocator), std::move(options.collectives), num_threads,
       options.asynchronous, options.max_transpose_threads,
       std::move(options.customize_hlo_module_config), cpu_device_count,
-      options.max_inflight_computations_per_device);
+      options.max_inflight_computations_per_device, options.intra_op_device);
 
   return CreatePjRtCpuClient(std::move(raw_client), std::move(topology),
                              options.process_id);
@@ -435,34 +479,87 @@ MakeLocalDeviceStates(int cpu_device_count, int max_inflight_computations) {
   return results;
 }
 
+namespace {
+
+class CpuHostMemoryAllocator final : public HostMemoryAllocator {
+ public:
+  explicit CpuHostMemoryAllocator(
+      std::shared_ptr<CpuDeviceMemory::Allocator> allocator)
+      : allocator_(std::move(allocator)) {}
+
+  OwnedPtr Allocate(size_t size, const AllocateOptions& options) override {
+    if (size == 0) {
+      return nullptr;
+    }
+    absl::StatusOr<std::unique_ptr<CpuDeviceMemory::RawMemory>> raw =
+        allocator_->Allocate(size, cpu::MinAlign());
+    if (!raw.ok() || *raw == nullptr) {
+      return nullptr;
+    }
+    CpuDeviceMemory::RawMemory* released = raw->release();
+    uint8_t* ptr = static_cast<uint8_t*>(released->base());
+    return OwnedPtr(ptr,
+                    Deleter{
+                        [](void*, void* arg) {
+                          delete static_cast<CpuDeviceMemory::RawMemory*>(arg);
+                        },
+                        released,
+                    });
+  }
+
+ private:
+  // Underlying CPU memory allocator.
+  std::shared_ptr<CpuDeviceMemory::Allocator> allocator_;
+};
+
+}  // namespace
+
 PjRtCpuRawClient::PjRtCpuRawClient(
     std::shared_ptr<CpuDeviceMemory::Allocator> allocator,
     std::shared_ptr<cpu::CpuCollectives> collectives, size_t num_threads,
     bool asynchronous, int max_transpose_threads,
     std::function<void(HloModuleConfig&)> customize_hlo_module_config,
-    int cpu_device_count, int max_inflight_computations)
+    int cpu_device_count, int max_inflight_computations,
+    const Eigen::ThreadPoolDevice* intra_op_device)
     : local_device_states_(
           MakeLocalDeviceStates(cpu_device_count, max_inflight_computations)),
       allocator_(std::move(allocator)),
+      host_memory_allocator_(
+          std::make_unique<CpuHostMemoryAllocator>(allocator_)),
       collectives_(std::move(collectives)),
       asynchronous_(asynchronous),
       max_transpose_threads_(max_transpose_threads),
       last_collective_launch_event_(
           tsl::MakeAvailableAsyncValueRef<CpuEvent>()),
       customize_hlo_module_config_(std::move(customize_hlo_module_config)),
-      eigen_intraop_pool_(new tsl::thread::ThreadPool(
-          tsl::Env::Default(), GetThreadOptions(), "XLAEigen",
-          std::min(num_threads, kMaxIntraOpThreads))),
-      eigen_intraop_device_(
-          new Eigen::ThreadPoolDevice(eigen_intraop_pool_->AsEigenThreadPool(),
-                                      eigen_intraop_pool_->NumThreads())),
+      intraop_device_(intra_op_device),
       compile_thread_pool_(std::make_unique<tsl::thread::ThreadPool>(
           tsl::Env::Default(), GetThreadOptions(), "XLACompile", num_threads)),
       execute_work_runner_(std::make_unique<ThreadPoolAsyncWorkRunner>(
           tsl::Env::Default(), "XLAExecute", num_threads, GetThreadOptions())),
       async_work_runner_(std::make_unique<ThreadPoolAsyncWorkRunner>(
           tsl::Env::Default(), "XLAPjRtCpuClient", num_threads,
-          GetThreadOptions())) {}
+          GetThreadOptions())) {
+  if (intraop_device_ == nullptr) {
+    eigen_intraop_pool_ = std::make_unique<tsl::thread::ThreadPool>(
+        tsl::Env::Default(), GetThreadOptions(), "XLAEigen",
+        std::min(num_threads, kMaxIntraOpThreads));
+    eigen_intraop_device_ = std::make_unique<Eigen::ThreadPoolDevice>(
+        eigen_intraop_pool_->AsEigenThreadPool(),
+        eigen_intraop_pool_->NumThreads());
+    intraop_device_ = eigen_intraop_device_.get();
+  }
+  CHECK(intraop_device_ != nullptr);
+  if (intraop_device_->getPool() != nullptr) {
+    dont_flush_eigen_intraop_pool_ =
+        std::make_unique<DontFlushDenormalThreadPool>(
+            intraop_device_->getPool());
+    dont_flush_eigen_intraop_device_ =
+        std::make_unique<Eigen::ThreadPoolDevice>(
+            dont_flush_eigen_intraop_pool_.get(),
+            intraop_device_->numThreads());
+  }
+}
 
 PjRtCpuRawClient::~PjRtCpuRawClient() = default;
 
@@ -480,10 +577,10 @@ PjRtPluginAttributes GetDefaultCpuPluginAttributes() {
   return attrs;
 }
 
-std::unique_ptr<CommonPjRtClientImpl> CreatePjRtCpuClient(
+std::unique_ptr<CommonPjRtClient> CreatePjRtCpuClient(
     std::unique_ptr<PjRtCpuRawClient> raw_client,
     std::shared_ptr<const CpuTopologyDescription> topology, int process_id) {
-  auto client = std::make_unique<CommonPjRtClientImpl>(
+  auto client = std::make_unique<CommonPjRtClient>(
       xla::CpuPlatformId(), std::string(xla::CpuPlatformName()),
       std::string(xla::CpuPlatformVersion()), process_id, topology,
       std::move(raw_client), /*kv_store=*/nullptr,
@@ -492,6 +589,8 @@ std::unique_ptr<CommonPjRtClientImpl> CreatePjRtCpuClient(
   std::vector<std::unique_ptr<PjRtDevice>> generic_devices;
   generic_devices.reserve(topology->cpu_topology().number_of_devices());
   std::vector<std::unique_ptr<PjRtMemorySpace>> memory_spaces;
+  const bool enable_swap_memory_space = topology->enable_swap_memory_space();
+  const int num_memory_spaces = enable_swap_memory_space ? 4 : 3;
 
   for (const auto& topology_device : topology->cpu_topology().devices()) {
     auto description = std::make_unique<CpuDeviceDescription>(
@@ -501,25 +600,32 @@ std::unique_ptr<CommonPjRtClientImpl> CreatePjRtCpuClient(
         LocalChipId(topology_device.local_device_id),
         topology_device.process_id == process_id, client.get());
     if (device->IsAddressable()) {
-      const int id = device->id();
+      const int id = device->global_device_id().value();
 
       // The first attached memory space is returned as the default by
       // CommonPjRtDevice, so attach the device memory space first.
-      auto cpu_device_memory_space =
-          std::make_unique<CpuDeviceMemorySpace>(id * 3 + 0, device.get());
+      auto cpu_device_memory_space = std::make_unique<CpuDeviceMemorySpace>(
+          id * num_memory_spaces + 0, device.get());
       device->AttachMemorySpace(cpu_device_memory_space.get(),
                                 /*is_default=*/true);
       memory_spaces.push_back(std::move(cpu_device_memory_space));
 
-      auto pinned_memory_space =
-          std::make_unique<PinnedHostMemorySpace>(id * 3 + 1, device.get());
+      auto pinned_memory_space = std::make_unique<PinnedHostMemorySpace>(
+          id * num_memory_spaces + 1, device.get());
       device->AttachMemorySpace(pinned_memory_space.get());
       memory_spaces.push_back(std::move(pinned_memory_space));
 
-      auto unpinned_memory_space =
-          std::make_unique<UnpinnedHostMemorySpace>(id * 3 + 2, device.get());
+      auto unpinned_memory_space = std::make_unique<UnpinnedHostMemorySpace>(
+          id * num_memory_spaces + 2, device.get());
       device->AttachMemorySpace(unpinned_memory_space.get());
       memory_spaces.push_back(std::move(unpinned_memory_space));
+
+      if (enable_swap_memory_space) {
+        auto swap_memory_space = std::make_unique<SwapMemorySpace>(
+            id * num_memory_spaces + 3, device.get());
+        device->AttachMemorySpace(swap_memory_space.get());
+        memory_spaces.push_back(std::move(swap_memory_space));
+      }
     }
     generic_devices.push_back(std::move(device));
   }
@@ -701,9 +807,15 @@ PjRtCpuExecutable::Deserialize(riegeli::Any<riegeli::Reader*> reader,
 }
 
 tsl::AsyncValueRef<PjRtExecutable> PjRtCpuRawClient::ToAsyncExecutable(
-    std::shared_ptr<PjRtExecutable> executable) const {
+    PjRtExecutableRef executable) const {
   return tsl::MakeAvailableAsyncValueRef(
       std::static_pointer_cast<PjRtCpuExecutable>(executable));
+}
+
+std::pair<tsl::AsyncValueRef<PjRtExecutable>,
+          PjRtRawClient::PjRtFulfillAsyncExecutableCallback>
+PjRtCpuRawClient::CreateLinkedExecutablePromise() const {
+  return CreateLinkedExecutablePromiseForType<PjRtCpuExecutable>();
 }
 
 static absl::StatusOr<std::unique_ptr<xla::Executable>> JitCompile(
@@ -795,12 +907,10 @@ absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> PjRtCpuRawClient::Compile(
                          std::move(options), topology, process_index);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-PjRtCpuRawClient::CompileAheadOfTime(const XlaComputation& computation,
-                                     CompileOptions options,
-                                     const CpuTopologyDescription& topology,
-                                     int process_index,
-                                     const AotCompilationOptions& aot_options) {
+absl::StatusOr<PjRtExecutableRef> PjRtCpuRawClient::CompileAheadOfTime(
+    const XlaComputation& computation, CompileOptions options,
+    const CpuTopologyDescription& topology, int process_index,
+    const AotCompilationOptions& aot_options) {
   std::vector<const Shape*> argument_layout_pointers;
   ABSL_RETURN_IF_ERROR(ResolveXlaComputationLayouts(computation, options,
                                                     argument_layout_pointers));
@@ -996,9 +1106,8 @@ PjRtCpuRawClient::CompileInternal(
     CompileOptions&& options, const CpuTopologyDescription& topology,
     int process_index, const AotCompilationOptions* absl_nullable aot_options) {
   std::optional<int> num_threads = std::nullopt;
-  if (eigen_intraop_device() != nullptr &&
-      eigen_intraop_device()->getPool() != nullptr) {
-    num_threads = eigen_intraop_device()->getPool()->NumThreads();
+  if (eigen_intraop_device() != nullptr) {
+    num_threads = eigen_intraop_device()->numThreads();
   }
   CpuCompilationParams params;
   params.layout_canonicalization_callback =
@@ -1030,7 +1139,7 @@ absl::StatusOr<CompiledMemoryStats> PjRtCpuExecutable::GetCompiledMemoryStats()
   memory_stats.generated_code_size_in_bytes = SizeOfGeneratedCodeInBytes();
   memory_stats.serialized_buffer_assignment = proto.SerializeAsString();
   memory_stats.PopulateBufferStatsFromAllocations(
-      cpu_executable_->GetAllocations());
+      cpu_executable_->GetAllocations(), &buffer_assignment);
   HloModuleProto hlo_module_proto = cpu_executable_->module().ToProto();
   ABSL_ASSIGN_OR_RETURN(auto peak_memories,
                         ComputePeakMemorySizes(proto, hlo_module_proto));
@@ -1057,40 +1166,71 @@ PjRtCpuRawClient::CreateLinkedEventPromise(LocalDeviceId local_device_id,
       std::move(definition_event));
 }
 
+namespace {
+
+absl::Status ValidateCpuSwapMemorySpace(const PJRT_Memory* memory_space,
+                                        size_t num_local_devices) {
+  if (memory_space->local_device_id < 0 ||
+      memory_space->local_device_id >= num_local_devices) {
+    return InvalidArgument("Invalid local_device_id %d for swap memory space.",
+                           memory_space->local_device_id);
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
 absl::StatusOr<PjRtRawBufferRef> PjRtCpuRawClient::ImportForeignMemory(
-    PjRtMemorySpace* memory_space, void* device_ptr, size_t size,
-    absl::AnyInvocable<void() &&> on_delete_callback, bool is_mutable) {
-  return CpuRawBuffer::ImportForeignMemory(device_ptr,
-                                           std::move(on_delete_callback), size,
-                                           memory_space, is_mutable);
+    PJRT_Memory* memory_space, void* device_ptr, size_t size,
+    PjRtOnceCallbackRef on_delete_callback, bool is_mutable) {
+  if (memory_space->memory_kind_id == SwapMemorySpace::kKindId) {
+    return absl::UnimplementedError(
+        "ImportForeignMemory is not supported for swap memory space.");
+  }
+  return CpuRawBuffer::ImportForeignMemory(
+      device_ptr, ToAnyInvocable(std::move(on_delete_callback)), size,
+      memory_space, is_mutable, async_work_runner());
 }
 
 absl::StatusOr<PjRtRawBufferRef> PjRtCpuRawClient::AllocateRawBuffer(
-    PjRtMemorySpace* memory_space, size_t on_device_bytes_count,
-    bool retry_on_oom, tsl::AsyncValueRef<bool> allocate_after) {
-  CHECK(allocate_after == nullptr)
+    PJRT_Memory* memory_space, size_t on_device_bytes_count, bool retry_on_oom,
+    PjRtDeviceEventRef allocate_after) {
+  CHECK(!allocate_after)
       << "allocate_after is not supported for PjRtCpuRawClient.";
+  if (memory_space->memory_kind_id == SwapMemorySpace::kKindId) {
+    ABSL_RETURN_IF_ERROR(
+        ValidateCpuSwapMemorySpace(memory_space, local_device_states_.size()));
+    return SwapRawBuffer::Allocate(this, memory_space, on_device_bytes_count);
+  }
   return xla::CpuRawBuffer::Allocate(memory_space, on_device_bytes_count,
-                                     *allocator_);
+                                     async_work_runner(), *allocator_);
 }
 
 absl::StatusOr<PjRtRawBufferRef> PjRtCpuRawClient::AllocateRawBufferForExecute(
-    PjRtMemorySpace* memory_space, size_t on_device_bytes_count,
+    PJRT_Memory* memory_space, size_t on_device_bytes_count,
     bool retry_on_oom) {
+  if (memory_space->memory_kind_id == SwapMemorySpace::kKindId) {
+    return InvalidArgument(
+        "Cannot allocate swap memory space buffer for execution.");
+  }
   return tsl::MakeRef<CpuRawBuffer>(memory_space,
                                     CpuDeviceMemory::CreateDelayedMemory(),
                                     on_device_bytes_count,
-                                    /*owns_buffer=*/true);
+                                    /*is_mutable=*/true, async_work_runner());
 }
 
-absl::StatusOr<std::pair<PjRtRawBufferRef,
-                         CommonPjRtClient::PjRtFulfillAliasRawBufferCallback>>
-PjRtCpuRawClient::CreateRawBufferChannel(PjRtMemorySpace* memory_space,
+absl::StatusOr<
+    std::pair<PjRtRawBufferRef, PjRtFulfillAliasRawBufferCallbackRef>>
+PjRtCpuRawClient::CreateRawBufferChannel(PJRT_Memory* memory_space,
                                          size_t on_device_bytes_count) {
+  if (memory_space->memory_kind_id == SwapMemorySpace::kKindId) {
+    return absl::InvalidArgumentError(
+        "CreateRawBufferChannel is not supported for swap memory space.");
+  }
   auto buffer_promise = tsl::MakeIndirectAsyncValue();
   auto raw_buffer = tsl::MakeRef<CpuRawBuffer>(
       memory_space, tsl::AsyncValueRef<CpuDeviceMemory>(buffer_promise),
-      on_device_bytes_count, /*is_mutable=*/true);
+      on_device_bytes_count, /*is_mutable=*/true, async_work_runner());
 
   auto buffer_promise_cb =
       [buffer_promise = std::move(buffer_promise), memory_space](
@@ -1099,11 +1239,10 @@ PjRtCpuRawClient::CreateRawBufferChannel(PjRtMemorySpace* memory_space,
       buffer_promise->SetError(raw_buffer.status());
       return raw_buffer.status();
     }
-    if (memory_space != (*raw_buffer)->memory_space()) {
+    if (memory_space != (*raw_buffer)->c_memory_space()) {
       auto status = absl::InvalidArgumentError(absl::StrFormat(
-          "Memory space mismatch when forwarding raw buffers: %s vs %s",
-          memory_space->DebugString(),
-          (*raw_buffer)->memory_space()->DebugString()));
+          "Memory space mismatch when forwarding raw buffers: %p vs %p",
+          memory_space, (*raw_buffer)->c_memory_space()));
       buffer_promise->SetError(status);
       return status;
     }
@@ -1117,7 +1256,9 @@ PjRtCpuRawClient::CreateRawBufferChannel(PjRtMemorySpace* memory_space,
     return absl::OkStatus();
   };
 
-  return std::make_pair(std::move(raw_buffer), std::move(buffer_promise_cb));
+  return std::make_pair(
+      std::move(raw_buffer),
+      MakeFulfillAliasRawBufferCallback(std::move(buffer_promise_cb)));
 }
 
 PjRtCpuExecutable::PjRtCpuExecutable(
@@ -1180,6 +1321,8 @@ PjRtCpuExecutable::PjRtCpuExecutable(
                                          CpuDeviceMemorySpace::kKindId);
   }
 
+  fingerprint_ = cpu_executable_->module().GetFingerprint128();
+
   const auto& computation_layout =
       cpu_executable_->module().entry_computation_layout();
   if (computation_layout.parameter_count() == 0) {
@@ -1209,13 +1352,6 @@ PjRtCpuExecutable::PjRtCpuExecutable(
               .size);
     }
   }
-
-  // Compute fingerprint of the executable from the HloModule.
-  tsl::Fprint128 fingerprint = tsl::Fingerprint128(fingerprint_);
-  fingerprint = tsl::FingerprintCat128(
-      tsl::Fingerprint128(fingerprint_),
-      tsl::Fingerprint128(cpu_executable_->module().ToString()));
-  fingerprint_ = absl::StrCat(fingerprint.low64, fingerprint.high64);
 }
 
 namespace {
@@ -1360,8 +1496,35 @@ CreateBufferTable(const BufferAssignment& assignment,
   return std::move(buffer_table);
 }
 
-tsl::RCReference<PjRtExecutableLoadState> PjRtCpuRawClient::MakeLoadState() {
+absl::StatusOr<PjRtExecutableLoadStateRef> PjRtCpuRawClient::MakeLoadState(
+    const LoadOptions& load_options) {
   return tsl::MakeRef<CpuExecutableLoadState>(this);
+}
+
+absl::StatusOr<std::shared_ptr<const DeviceAssignment>>
+CpuExecutableLoadState::GetDeviceAssignment(PjRtExecutable* pjrt_executable,
+                                            int process_index) {
+  absl::MutexLock lock(mu_);
+  if (device_assignment_.has_value()) {
+    return *device_assignment_;
+  }
+  auto* executable = absl::down_cast<PjRtCpuExecutable*>(pjrt_executable);
+  CompileOptions compile_options = executable->compile_options();
+  ABSL_RETURN_IF_ERROR(compile_options.ApplyAllOptionOverrides());
+
+  int num_replicas;
+  int num_partitions;
+  std::shared_ptr<DeviceAssignment> device_assignment;
+  ABSL_RETURN_IF_ERROR(ParseDeviceAssignmentCompileOptions(
+      compile_options.compile_portable_executable,
+      &compile_options.executable_build_options,
+      [executable, process_index](int num_replicas, int num_partitions) {
+        return executable->topology_->GetDefaultDeviceAssignment(
+            process_index, num_replicas, std::nullopt, num_partitions, nullptr);
+      },
+      &num_replicas, &num_partitions, &device_assignment));
+  device_assignment_ = std::move(device_assignment);
+  return *device_assignment_;
 }
 
 absl::StatusOr<std::unique_ptr<PjRtRawLoadedExecutable>>
@@ -1372,22 +1535,29 @@ CpuExecutableLoadState::LoadRawExecutable(
   auto result = std::make_unique<CpuPjRtRawLoadedExecutable>(run_id);
   result->executable_ = absl::down_cast<PjRtCpuExecutable*>(&executable.get());
   result->raw_client_ = raw_client_;
+  result->logical_device_id_ = {device_and_assign.replica,
+                                device_and_assign.partition};
+  ABSL_ASSIGN_OR_RETURN(
+      std::shared_ptr<const DeviceAssignment> device_assignment,
+      GetDeviceAssignment(&executable.get(), device_and_assign.process_index));
+  if (device_assignment == nullptr) {
+    auto single_device_assignment = std::make_shared<DeviceAssignment>(1, 1);
+    (*single_device_assignment)(0, 0) =
+        device_and_assign.global_device_id.value();
+    device_assignment = std::move(single_device_assignment);
+    result->logical_device_id_ = {0, 0};
+  }
   int num_addressable_devices = 0;
-  if (device_and_assign.device_assignment != nullptr) {
-    for (int r = 0; r < device_and_assign.device_assignment->replica_count();
-         ++r) {
-      for (int p = 0;
-           p < device_and_assign.device_assignment->computation_count(); ++p) {
-        GlobalDeviceId device_id((*device_and_assign.device_assignment)(r, p));
-        if (UnpackCpuProcessIndex(device_id) ==
-            device_and_assign.process_index) {
-          ++num_addressable_devices;
-        }
+  for (int r = 0; r < device_assignment->replica_count(); ++r) {
+    for (int p = 0; p < device_assignment->computation_count(); ++p) {
+      GlobalDeviceId device_id((*device_assignment)(r, p));
+      if (UnpackCpuProcessIndex(device_id) == device_and_assign.process_index) {
+        ++num_addressable_devices;
       }
     }
   }
   result->num_addressable_devices_ = num_addressable_devices;
-  result->device_assignment_ = std::move(device_and_assign.device_assignment);
+  result->device_assignment_ = std::move(device_assignment);
   result->local_device_id_ = device_and_assign.local_device_id;
   result->global_device_id_ = device_and_assign.global_device_id;
   return result;
@@ -1501,20 +1671,8 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
           input_buffers, buffer_alloc, buffer_alloc_and_copy, tuple_index_table,
           output_leaf_buffers, executable_->output_indices_);
 
-  // The choice of where we wait is arbitrary; the reason for the wait is
-  // pacing to avoid problems such as memory fragmentation and running ahead
-  // too far, not for correctness. Placing it before the executable launch
-  // allows the inputs for the next executable to be fetched even if the
-  // launch is delayed.
-  auto compute_reservation = std::make_unique<Semaphore::ScopedReservation>(
-      local_device_state->max_inflight_computations_semaphore().ScopedAcquire(
-          1));
-
   ExecutableRunOptions run_options;
   run_options.set_run_id(run_id_);
-  // Need to keep device_assignment alive until execution completes.
-  run_options.set_device_assignment(device_assignment_.get());
-  run_options.set_intra_op_thread_pool(raw_client->eigen_intraop_device());
   run_options.set_rng_seed(options.seed);
 
   auto cpu_run_options = std::make_unique<cpu::CpuExecutableRunOptions>();
@@ -1524,6 +1682,35 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
       options.context == nullptr
           ? nullptr
           : dynamic_cast<const CpuExecuteContext*>(options.context);
+
+  bool ftz = !cpu_executable->has_module() ||
+             cpu_executable->module().config().debug_options().xla_cpu_ftz();
+
+  const Eigen::ThreadPoolDevice* override_intra_op_device =
+      cpu_execute_context != nullptr
+          ? cpu_execute_context->intra_op_thread_pool()
+          : nullptr;
+  std::unique_ptr<DontFlushDenormalThreadPool> wrapped_override_pool;
+  std::unique_ptr<Eigen::ThreadPoolDevice> wrapped_override_device;
+  const Eigen::ThreadPoolDevice* intra_op_device = nullptr;
+  if (override_intra_op_device != nullptr) {
+    if (!ftz && override_intra_op_device->getPool() != nullptr) {
+      wrapped_override_pool = std::make_unique<DontFlushDenormalThreadPool>(
+          override_intra_op_device->getPool());
+      wrapped_override_device = std::make_unique<Eigen::ThreadPoolDevice>(
+          wrapped_override_pool.get(), override_intra_op_device->numThreads());
+      intra_op_device = wrapped_override_device.get();
+    } else {
+      intra_op_device = override_intra_op_device;
+    }
+  } else {
+    intra_op_device = ftz ? raw_client->eigen_intraop_device()
+                          : raw_client->dont_flush_eigen_intraop_device();
+  }
+  if (intra_op_device != nullptr && intra_op_device->getPool() != nullptr) {
+    run_options.set_intra_op_thread_pool(intra_op_device);
+  }
+
   if (cpu_execute_context != nullptr &&
       cpu_execute_context->process_index().has_value()) {
     run_options.set_device_ordinal(
@@ -1533,6 +1720,16 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
   } else {
     run_options.set_device_ordinal(global_device_id_.value());
   }
+  if (run_options.device_ordinal() != global_device_id_.value() &&
+      executable_->compile_options().compile_portable_executable) {
+    // A portable executable's singleton assignment follows the execution's
+    // process-index override.
+    auto assignment = std::make_shared<DeviceAssignment>(1, 1);
+    (*assignment)(0, 0) = run_options.device_ordinal();
+    device_assignment_ = std::move(assignment);
+  }
+  run_options.set_device_assignment(device_assignment_.get(),
+                                    logical_device_id_);
   if (cpu_execute_context != nullptr &&
       cpu_execute_context->collectives() != nullptr) {
     cpu_run_options->set_collectives(cpu_execute_context->collectives());
@@ -1584,15 +1781,41 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
   } else if (options.execution_mode ==
              ExecuteOptions::ExecutionMode::kSynchronous) {
     execute_inline = true;
+    // A synchronous execution waits for its inputs on the calling thread
+    // instead of running asynchronously. Programs with host callbacks run this
+    // way, so nothing can be queued behind one while its callbacks run. Multi
+    // device launches still dispatch asynchronously: they run on the async
+    // work runner, which may have to run the copies they wait for, and
+    // CommonPjRtLoadedExecutable::Execute waits for them instead. A dispatch
+    // from inside a host callback does not wait either: its inputs may come
+    // from computations queued behind the program running the callback.
+    if (!is_a_collective_launch && !ThisThreadIsInsideHostCallback()) {
+      bool inputs_ok = true;
+      for (size_t i = 0; i < input_deps.size(); ++i) {
+        BlockUntilReady(input_deps[i]);
+        inputs_ok &= i < num_control_deps || !input_deps[i].GetErrorIfPresent();
+      }
+      if (inputs_ok) {
+        input_deps.Clear();
+      }
+    }
   }
 
-  auto execute_thunks = [cpu_executable, buffer_table = std::move(buffer_table),
-                         eigen_device = raw_client->eigen_intraop_device(),
-                         run_options = std::move(run_options)]()
+  auto execute_thunks =
+      [cpu_executable, buffer_table = std::move(buffer_table),
+       wrapped_override_pool = std::move(wrapped_override_pool),
+       wrapped_override_device = std::move(wrapped_override_device),
+       run_options = std::move(run_options), ftz]() mutable
       -> absl::StatusOr<tsl::AsyncValueRef<cpu::Thunk::ExecuteEvent>> {
     // Set denormal and rounding behavior to match the default TF
-    // ThreadPool behavior.
-    tsl::port::ScopedFlushDenormal flush;
+    // ThreadPool behavior, unless xla_cpu_ftz is disabled.
+    std::optional<tsl::port::ScopedFlushDenormal> flush;
+    std::optional<tsl::port::ScopedDontFlushDenormal> dont_flush;
+    if (ftz) {
+      flush.emplace();
+    } else {
+      dont_flush.emplace();
+    }
     tsl::port::ScopedSetRound round(FE_TONEAREST);
 
     ABSL_RETURN_IF_ERROR(buffer_table.status());
@@ -1618,6 +1841,9 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
 
     cpu::BufferAllocations allocations(buffer_device_mem);
 
+    const Eigen::ThreadPoolDevice* intra_op_thread_pool =
+        run_options.intra_op_thread_pool();
+
     ABSL_ASSIGN_OR_RETURN(
         cpu::Thunk::CollectiveExecuteParams collective_params,
         cpu::Thunk::CollectiveExecuteParams::Create(&run_options));
@@ -1626,24 +1852,18 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
         cpu::Thunk::CustomCallExecuteParams custom_call_execute_params,
         cpu::Thunk::CustomCallExecuteParams::Create(&run_options));
 
-    std::optional<cpu::Thunk::YnnParams> ynn_params;
-    if (cpu_executable->has_ynn_fusions()) {
-      ABSL_ASSIGN_OR_RETURN(ynn_params,
-                            cpu::Thunk::YnnParams::Create(&run_options));
-    }
-
-    cpu::ThreadPoolTaskRunner task_runner(
-        run_options.intra_op_thread_pool()->getPool());
+    cpu::ThreadPoolTaskRunner task_runner(intra_op_thread_pool != nullptr
+                                              ? intra_op_thread_pool->getPool()
+                                              : nullptr);
 
     cpu::Thunk::ExecuteParams execute_params = {
         cpu_executable->function_library(),
         &allocations,
         cpu::GetXfeedManager(run_options.device_ordinal()),
-        run_options.intra_op_thread_pool(),
+        intra_op_thread_pool,
         &task_runner,
         &collective_params,
         &custom_call_execute_params,
-        ynn_params ? &*ynn_params : nullptr,
         run_options.run_id().ToInt(),
         run_options.device_ordinal(),
         cpu::Thunk::ExecuteSession(cpu::Thunk::ExecuteSession::kMaxWorkers,
@@ -1686,6 +1906,18 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
     returned_future_can_be_set_event.SetStateConcrete();
   } else {
     // Asynchronously call generated function.
+    // Only asynchronous executions are paced, to avoid problems such as memory
+    // fragmentation and running ahead too far; correctness does not depend on
+    // it. Synchronous multi device launches get here too and take no units. A
+    // dispatch from inside a host callback takes none either: the computations
+    // holding them may be queued behind the computation that runs the
+    // callback, so waiting for a unit can deadlock.
+    const bool paced =
+        options.execution_mode != ExecuteOptions::ExecutionMode::kSynchronous &&
+        !ThisThreadIsInsideHostCallback();
+    auto compute_reservation = std::make_unique<Semaphore::ScopedReservation>(
+        local_device_state->max_inflight_computations_semaphore().ScopedAcquire(
+            paced ? 1 : 0));
     if (!is_a_collective_launch) {
       // This is a non-parallel computation. Set the execute event as the new
       // last enqueue event.

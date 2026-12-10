@@ -23,7 +23,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/tsl/util/proto/parse_text_proto.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
 
@@ -156,7 +156,8 @@ TEST(ConvolutionThunkTest, ProtoRoundTrip) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<ConvolutionThunk> thunk,
       ConvolutionThunk::FromProto(thunk_info, proto.convolution_thunk(),
-                                  buffer_allocations));
+                                  buffer_allocations,
+                                  /*devices_per_host=*/1));
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
   EXPECT_THAT(round_trip_proto, EqualsProto(proto));
 }

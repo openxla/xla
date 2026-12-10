@@ -50,10 +50,12 @@ limitations under the License.
 #include "xla/hlo/builder/sharding_builder.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
+#include "xla/hlo/ir/hlo_module_metadata.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_original_value.h"
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/ir/replica_group.h"
+#include "xla/hlo/ir/stack_frames.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/literal.h"
@@ -153,6 +155,14 @@ absl::Status NormalizeAndAssignSharing(HloInstructionProto* instr,
   return absl::OkStatus();
 }
 
+// Builds a Tuple without inheriting the builder's current frontend attributes.
+XlaOp TupleWithoutFrontendAttributes(XlaBuilder* builder,
+                                     absl::Span<const XlaOp> operands) {
+  XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
+      builder, FrontendAttributes());
+  return Tuple(builder, operands);
+}
+
 }  // namespace
 
 namespace internal {
@@ -209,6 +219,34 @@ XlaOp XlaBuilderFriend::BuildAsyncStart(XlaBuilder* builder,
     instr.set_async_execution_thread(execution_thread);
     ABSL_RETURN_IF_ERROR(
         builder->AddCalledComputation(called_computation, instr));
+    return builder->AddInstruction(std::move(instr), HloOpcode::kAsyncStart,
+                                   operands);
+  });
+  return start_op;
+}
+
+XlaOp XlaBuilderFriend::BuildAsyncStart(
+    XlaBuilder* builder, absl::Span<const XlaOp> operands,
+    std::string execution_thread, XlaComputationId called_computation,
+    const Shape& shape,
+    absl::Span<const std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
+        output_operand_aliasing) {
+  auto start_op = builder->ReportErrorOrReturn([&]() -> absl::StatusOr<XlaOp> {
+    HloInstructionProto instr;
+    *instr.mutable_shape() = shape.ToProto();
+    instr.set_async_execution_thread(execution_thread);
+    ABSL_RETURN_IF_ERROR(
+        builder->AddCalledComputation(called_computation, instr));
+    for (const auto& pair : output_operand_aliasing) {
+      OutputOperandAliasing* aliasing = instr.add_output_operand_aliasing();
+      aliasing->set_operand_index(pair.second.first);
+      for (int64_t index : pair.second.second) {
+        aliasing->add_operand_shape_index(index);
+      }
+      for (int64_t index : pair.first) {
+        aliasing->add_output_shape_index(index);
+      }
+    }
     return builder->AddInstruction(std::move(instr), HloOpcode::kAsyncStart,
                                    operands);
   });
@@ -366,19 +404,6 @@ XlaOp XlaBuilderFriend::BuildBitcast(XlaBuilder* builder, XlaOp operand,
     HloInstructionProto instr;
     *instr.mutable_shape() = shape.ToProto();
     return builder->AddInstruction(std::move(instr), HloOpcode::kBitcast,
-                                   {operand});
-  });
-}
-
-XlaOp XlaBuilderFriend::BuildDomain(XlaBuilder* builder, XlaOp operand,
-                                    const OpSharding entry,
-                                    const OpSharding exit, const Shape& shape) {
-  return builder->ReportErrorOrReturn([&]() -> absl::StatusOr<XlaOp> {
-    HloInstructionProto instr;
-    *instr.mutable_domain_entry_sharding() = entry;
-    *instr.mutable_domain_exit_sharding() = exit;
-    *instr.mutable_shape() = shape.ToProto();
-    return builder->AddInstruction(std::move(instr), HloOpcode::kDomain,
                                    {operand});
   });
 }
@@ -896,11 +921,20 @@ absl::StatusOr<XlaComputationId> XlaBuilder::BuildSubComputation(
   c.computation = std::move(proto);
   c.input_output_aliases = std::move(input_output_aliases_);
   c.buffer_donors = std::move(buffer_donors_);
+  // Only entries imported with a stack frame index reference stack_frames_;
+  // this builder's own computation (`proto`), computations of nested
+  // sub-builders, and imports without an index carry caller-owned ids.
+  absl::flat_hash_map<StackFrameId, StackFrameId> interned_frames;
   for (auto& entry : embedded_) {
+    if (entry.second.uses_builder_stack_frames) {
+      parent_builder_->InternStackFrameIds(
+          stack_frames_, entry.second.computation, interned_frames);
+    }
     auto [it, inserted] = parent_builder_->embedded_.emplace(
         entry.first, std::move(entry.second));
     TF_RET_CHECK(inserted) << "Duplicate computation id: " << entry.first;
   }
+  stack_frames_ = StackFrames();
   return XlaComputationId(id);
 }
 
@@ -935,6 +969,10 @@ absl::StatusOr<XlaComputation> XlaBuilder::Build(
         input_output_aliases_, buffer_donors_));
   }
   module->add_computations()->Swap(&entry);
+  if (!stack_frames_.empty()) {
+    *module->mutable_stack_frame_index() = stack_frames_.proto();
+    stack_frames_ = StackFrames();
+  }
   embedded_.clear();
   return std::move(computation);
 }
@@ -958,6 +996,10 @@ absl::StatusOr<XlaComputation> XlaBuilder::Build(XlaComputationId entry_id) {
   }
   for (auto& e : embedded_) {
     module.add_computations()->Swap(&e.second.computation);
+  }
+  if (!stack_frames_.empty()) {
+    *module.mutable_stack_frame_index() = stack_frames_.proto();
+    stack_frames_ = StackFrames();
   }
   embedded_.clear();
   return XlaComputation(std::move(module));
@@ -2268,7 +2310,11 @@ absl::StatusOr<XlaOp> XlaBuilder::DotGeneralInternal(
   }
   std::vector<XlaOp> operands = {lhs, rhs};
   operands.insert(operands.end(), ext_operands.begin(), ext_operands.end());
-  return AddInstruction(std::move(instr), HloOpcode::kDot, operands);
+  // Sparse and block scaled dots are kDotGeneral; kDot stays binary.
+  return AddInstruction(
+      std::move(instr),
+      ext_operands.empty() ? HloOpcode::kDot : HloOpcode::kDotGeneral,
+      operands);
 }
 
 XlaOp ScaledDot(const XlaOp lhs, const XlaOp rhs, const XlaOp lhs_scale,
@@ -2703,6 +2749,10 @@ absl::StatusOr<XlaOp> XlaBuilder::CholeskyInternal(const Shape& shape, XlaOp a,
   *instr.mutable_shape() = shape.ToProto();
 
   return AddInstruction(std::move(instr), HloOpcode::kCholesky, {a});
+}
+
+XlaOp XlaBuilder::Fma(XlaOp a, XlaOp b, XlaOp c) {
+  return TernaryOp(HloOpcode::kFma, a, b, c);
 }
 
 XlaOp XlaBuilder::Infeed(const Shape& shape, const std::string& config) {
@@ -3599,6 +3649,9 @@ XlaOp XlaBuilder::AllReduceImpl(XlaOp operand, XlaComputationId computation,
       if (operand_shape->tuple_shapes().size() == 0) {
         return Unimplemented("0 element tuple AllReduce is not supported");
       }
+      // Operand-unpacking GTEs must not inherit the op's frontend attributes.
+      XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
+          this, FrontendAttributes());
       for (int i = 0; i < operand_shape->tuple_shapes().size(); ++i) {
         if (operand_shape->tuple_shapes(i).element_type() !=
             operand_shape->tuple_shapes(0).element_type()) {
@@ -3653,7 +3706,8 @@ XlaOp XlaBuilder::AllReduceImpl(XlaOp operand, XlaComputationId computation,
       // For a single-element tuple, wrap the result into a tuple.
       TF_RET_CHECK(operand_shapes.size() == 1);
       TF_RET_CHECK(ShapeUtil::Compatible(*operand_shapes[0], inferred_shape));
-      return Tuple({all_reduce});
+      // Result-wrapping tuple must not inherit the op's frontend attributes.
+      return TupleWithoutFrontendAttributes(this, {all_reduce});
     }
     return all_reduce;
   });
@@ -3689,6 +3743,9 @@ XlaOp XlaBuilder::AllGatherImpl(XlaOp operand, int64_t all_gather_dimension,
       if (operand_shape->tuple_shapes().size() == 0) {
         return Unimplemented("0 element tuple AllGather is not supported");
       }
+      // Operand-unpacking GTEs must not inherit the op's frontend attributes.
+      XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
+          this, FrontendAttributes());
       for (int i = 0; i < operand_shape->tuple_shapes().size(); ++i) {
         operand_shapes.push_back(&operand_shape->tuple_shapes(i));
         operands.push_back(GetTupleElement(operand, i));
@@ -3934,6 +3991,13 @@ absl::StatusOr<Shape> InferScanShape(
   final_shapes.reserve(num_outputs + num_carries);
   for (int i = 0; i < num_outputs; ++i) {
     Shape output_element_shape = scan_result_shapes[i];
+    if (scan_dimension < 0 ||
+        scan_dimension >
+            static_cast<int64_t>(output_element_shape.dimensions().size())) {
+      return InvalidArgument(
+          "Scan dimension %d out of bounds for output %d with shape %s",
+          scan_dimension, i, ShapeUtil::HumanString(output_element_shape));
+    }
     // Create array shape by inserting scan_dimension_size at scan_dimension
     std::vector<int64_t> dims(output_element_shape.dimensions().begin(),
                               output_element_shape.dimensions().end());
@@ -4376,6 +4440,9 @@ XlaOp XlaBuilder::ReduceScatterWithDeviceList(
       if (operand_shape->tuple_shapes().size() == 0) {
         return Unimplemented("0 element tuple ReduceScatter is not supported");
       }
+      // Operand-unpacking GTEs must not inherit the op's frontend attributes.
+      XlaScopedFrontendAttributesAssignment frontend_attributes_scope(
+          this, FrontendAttributes());
       for (int i = 0; i < operand_shape->tuple_shapes().size(); ++i) {
         if (operand_shape->tuple_shapes(i).element_type() !=
             operand_shape->tuple_shapes(0).element_type()) {
@@ -4468,25 +4535,26 @@ XlaOp XlaBuilder::AllToAllArray(
         const Shape all_to_all_shape,
         ShapeInference::InferAllToAllShape(*operand_shape, split_dimension,
                                            concat_dimension, split_count));
-    HloInstructionProto instr;
-    *instr.mutable_shape() = operand_shape->ToProto();
-    if (replica_groups.num_replica_groups() == 0) {
-      auto* group = instr.add_replica_groups();
-      for (int64_t i = 0; i < split_count; ++i) {
-        group->add_replica_ids(i);
+    auto build_all_to_all = [&](XlaOp input) -> absl::StatusOr<XlaOp> {
+      ABSL_ASSIGN_OR_RETURN(const Shape* input_shape, GetShapePtr(input));
+      HloInstructionProto instr;
+      *instr.mutable_shape() = input_shape->ToProto();
+      if (replica_groups.num_replica_groups() == 0) {
+        auto* group = instr.add_replica_groups();
+        for (int64_t i = 0; i < split_count; ++i) {
+          group->add_replica_ids(i);
+        }
+      } else {
+        PopulateDeviceList(&instr, replica_groups);
       }
-    } else {
-      PopulateDeviceList(&instr, replica_groups);
-    }
-    instr.add_dimensions(split_dimension);
-    if (channel_id.has_value()) {
-      instr.set_channel_id(channel_id->handle());
-    }
-    ABSL_ASSIGN_OR_RETURN(
-        XlaOp all_to_all,
-        AddInstruction(std::move(instr), HloOpcode::kAllToAll, {operand}));
+      instr.add_dimensions(split_dimension);
+      if (channel_id.has_value()) {
+        instr.set_channel_id(channel_id->handle());
+      }
+      return AddInstruction(std::move(instr), HloOpcode::kAllToAll, {input});
+    };
     if (split_dimension == concat_dimension) {
-      return all_to_all;
+      return build_all_to_all(operand);
     }
     DimensionVector sizes;
     const bool is_unbounded = operand_shape->is_unbounded_dynamic();
@@ -4524,6 +4592,7 @@ XlaOp XlaBuilder::AllToAllArray(
       }
     }
 
+    XlaOp reshaped_operand;
     if (is_unbounded) {
       std::vector<bool> dynamic_dimensions;
       absl::c_transform(
@@ -4533,11 +4602,13 @@ XlaOp XlaBuilder::AllToAllArray(
           const Shape shape,
           ShapeUtil::MakeValidatedShape(all_to_all_shape.element_type(), sizes,
                                         dynamic_dimensions));
-      all_to_all =
-          MhloDynamicReshape(all_to_all, ConcatInDim(dynamic_sizes, 0), shape);
+      reshaped_operand =
+          MhloDynamicReshape(operand, ConcatInDim(dynamic_sizes, 0), shape);
     } else {
-      all_to_all = Reshape(all_to_all, sizes);
+      reshaped_operand = Reshape(operand, sizes);
     }
+
+    ABSL_ASSIGN_OR_RETURN(XlaOp all_to_all, build_all_to_all(reshaped_operand));
 
     std::vector<int64_t> permutation;
     const auto rank = operand_shape->dimensions().size();
@@ -5351,7 +5422,7 @@ absl::StatusOr<XlaComputation> XlaBuilder::BuildConstantSubGraph(
 
   // Add related ops to the computation.
   for (int64_t id : related_ops) {
-    if (substitutions.find(id) != substitutions.end()) {
+    if (substitutions.contains(id)) {
       // Skip adding this instruction; we will replace references to it with the
       // substitution instruction's id.
       continue;
@@ -5394,6 +5465,12 @@ absl::StatusOr<XlaComputation> XlaBuilder::BuildConstantSubGraph(
     }
   }
   *module->add_computations() = std::move(entry);
+  // The imported computations copied above reference this builder's stack
+  // frame table. Copy rather than move it: the builder is still in use after
+  // this call.
+  if (!stack_frames_.empty()) {
+    *module->mutable_stack_frame_index() = stack_frames_.proto();
+  }
   if (VLOG_IS_ON(4)) {
     VLOG(4) << "Constant computation:\n" << module->DebugString();
   }
@@ -5556,11 +5633,60 @@ absl::StatusOr<XlaOp> XlaBuilder::AddOpWithShape(
   return AddInstruction(std::move(instr), opcode, operands);
 }
 
+StackFrameId XlaBuilder::InternStackFrame(
+    const StackFrames& source, StackFrameId id,
+    absl::flat_hash_map<StackFrameId, StackFrameId>& interned) {
+  if (!id.valid() || id.value > source.proto().stack_frames_size()) {
+    return StackFrameId{};  // Unset or dangling: drop it.
+  }
+  if (auto it = interned.find(id); it != interned.end()) {
+    return it->second;
+  }
+  HloStackFrame frame = source.GetStackFrame(id);
+  frame.parent_frame_id =
+      InternStackFrame(source, frame.parent_frame_id, interned);
+  StackFrameId interned_id = stack_frames_.AddStackFrame(frame);
+  interned[id] = interned_id;
+  return interned_id;
+}
+
+void XlaBuilder::InternStackFrameIds(
+    const StackFrames& source, HloComputationProto& computation,
+    absl::flat_hash_map<StackFrameId, StackFrameId>& interned) {
+  for (HloInstructionProto& instruction : *computation.mutable_instructions()) {
+    const int id = instruction.metadata().stack_frame_id();
+    if (id != 0) {
+      instruction.mutable_metadata()->set_stack_frame_id(
+          InternStackFrame(source, StackFrameId{id}, interned).value);
+    }
+  }
+}
+
 XlaComputationId XlaBuilder::AddSubComputation(
     const XlaComputation& computation) {
   if (!GetCurrentStatus().ok()) {
     return XlaComputationId();
   }
+  // Carry over the source location table of the imported computation, so that
+  // the stack_frame_ids referenced by its instructions remain resolvable in
+  // the module built by this builder. Computations without a table are left
+  // untouched: any ids they carry were set via SetOpMetadata and refer to a
+  // caller-owned table.
+  std::optional<StackFrames> imported_frames;
+  if (computation.proto().stack_frame_index().stack_frames_size() > 0) {
+    absl::StatusOr<StackFrames> frames =
+        StackFrames::FromProto(computation.proto().stack_frame_index());
+    if (frames.ok()) {
+      imported_frames = *std::move(frames);
+    } else {
+      // Interning against an empty table drops the ids rather than leaving
+      // them dangling.
+      LOG(WARNING) << "Dropping invalid stack frame index of computation "
+                   << computation.name() << ": " << frames.status();
+      imported_frames.emplace();
+    }
+  }
+  absl::flat_hash_map<StackFrameId, StackFrameId> interned_frames;
   absl::flat_hash_map<int64_t, int64_t> remapped_ids;
   std::vector<HloComputationProto> imported_computations;
   imported_computations.reserve(computation.proto().computations_size());
@@ -5579,6 +5705,9 @@ XlaComputationId XlaBuilder::AddSubComputation(
       instruction.set_name(UniquifyInstructionName(instruction.name()));
       instruction.set_id(
           HloInstruction::CalculateUniqueId(computation_id, instruction.id()));
+    }
+    if (imported_frames.has_value()) {
+      InternStackFrameIds(*imported_frames, new_computation, interned_frames);
     }
     new_computation.set_root_id(HloInstruction::CalculateUniqueId(
         computation_id, new_computation.root_id()));
@@ -5616,7 +5745,11 @@ XlaComputationId XlaBuilder::AddSubComputation(
           {imported_computation.instructions(i).id(), imported_instruction});
     }
     embedded_.emplace(computation_id,
-                      Subcomputation{std::move(imported_computation), {}, {}});
+                      Subcomputation{std::move(imported_computation),
+                                     {},
+                                     {},
+                                     /*uses_builder_stack_frames=*/
+                                     imported_frames.has_value()});
   }
   return XlaComputationId(
       remapped_ids.at(computation.proto().entry_computation_id()));
@@ -6431,9 +6564,10 @@ XlaOp AllGatherTuple(absl::Span<const XlaOp> operands,
                      const std::optional<Layout>& layout,
                      const std::optional<bool> use_global_device_ids) {
   CHECK(!operands.empty());
-  return operands[0].builder()->AllGather(
-      operands[0].builder()->Tuple(operands), all_gather_dimension, shard_count,
-      replica_groups, channel_id, layout, use_global_device_ids);
+  XlaBuilder* builder = operands[0].builder();
+  return builder->AllGather(TupleWithoutFrontendAttributes(builder, operands),
+                            all_gather_dimension, shard_count, replica_groups,
+                            channel_id, layout, use_global_device_ids);
 }
 
 XlaOp CrossReplicaSum(const XlaOp operand,
@@ -6479,9 +6613,10 @@ XlaOp AllReduceTuple(absl::Span<const XlaOp> operands,
                      const std::optional<Shape>& shape_with_layout,
                      const std::optional<bool> use_global_device_ids) {
   CHECK(!operands.empty());
-  return operands[0].builder()->AllReduce(
-      operands[0].builder()->Tuple(operands), computation, replica_groups,
-      channel_id, shape_with_layout, use_global_device_ids);
+  XlaBuilder* builder = operands[0].builder();
+  return builder->AllReduce(TupleWithoutFrontendAttributes(builder, operands),
+                            computation, replica_groups, channel_id,
+                            shape_with_layout, use_global_device_ids);
 }
 
 XlaOp ReduceScatter(const XlaOp operand, XlaComputationId computation,
@@ -6792,6 +6927,8 @@ XlaOp TopK(XlaOp operand, int64_t k, bool largest, bool is_stable) {
 XlaOp Clamp(const XlaOp min, const XlaOp operand, const XlaOp max) {
   return min.builder()->Clamp(min, operand, max);
 }
+
+XlaOp Fma(XlaOp a, XlaOp b, XlaOp c) { return a.builder()->Fma(a, b, c); }
 
 XlaOp Map(XlaBuilder* builder, absl::Span<const XlaOp> operands,
           XlaComputationId computation, absl::Span<const int64_t> dimensions,
@@ -7149,9 +7286,10 @@ XlaOp AllGatherTupleWithDeviceList(
     const std::optional<Layout>& layout,
     std::optional<bool> use_global_device_ids) {
   CHECK(!operands.empty());
-  return operands[0].builder()->AllGatherWithDeviceList(
-      operands[0].builder()->Tuple(operands), all_gather_dimension, shard_count,
-      replica_groups, channel_id, layout, use_global_device_ids);
+  XlaBuilder* builder = operands[0].builder();
+  return builder->AllGatherWithDeviceList(
+      TupleWithoutFrontendAttributes(builder, operands), all_gather_dimension,
+      shard_count, replica_groups, channel_id, layout, use_global_device_ids);
 }
 
 XlaOp AllReduceWithDeviceList(const XlaOp operand,
@@ -7182,9 +7320,10 @@ XlaOp AllReduceTupleWithDeviceList(
     const std::optional<Shape>& shape_with_layout,
     std::optional<bool> use_global_device_ids) {
   CHECK(!operands.empty());
-  return operands[0].builder()->AllReduceWithDeviceList(
-      operands[0].builder()->Tuple(operands), computation, replica_groups,
-      channel_id, shape_with_layout, use_global_device_ids);
+  XlaBuilder* builder = operands[0].builder();
+  return builder->AllReduceWithDeviceList(
+      TupleWithoutFrontendAttributes(builder, operands), computation,
+      replica_groups, channel_id, shape_with_layout, use_global_device_ids);
 }
 
 XlaOp AllReduceTupleWithDeviceList(

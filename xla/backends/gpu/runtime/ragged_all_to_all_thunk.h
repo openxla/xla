@@ -24,23 +24,23 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/base/thread_annotations.h"
-#include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
+#include "xla/backends/gpu/collectives/gpu_communicator.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
+#include "xla/backends/gpu/runtime/per_device_state.h"
+#include "xla/backends/gpu/runtime/ragged_all_to_all.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/symmetric_memory.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_allocator.h"
@@ -83,6 +83,12 @@ struct RaggedAllToAllConfig {
 
   // Whether the GXL backend is enabled for this ragged all-to-all operation.
   bool enable_gxl = false;
+
+  // Empirical weight applied to the (hbm_bw / fabric_bw) ratio when
+  // computing remote-peer cost for per-CTA scheduling in the device kernel.
+  // Higher value => higher remote-write cost => more CTAs on remote work.
+  // 0 (default) uses the arch-fitted value in RaggedAllToAllComputeCostWeights.
+  float fabric_cost_weight = 0.0f;
 };
 
 // Contains the values that are passed between host threads with rendezvous.
@@ -99,11 +105,31 @@ struct RaggedAllToAllRendezvousValue {
   }
 };
 
+// Ragged-all-to-all kernel strategy selected for a device in
+// RaggedAllToAllThunk::Initialize. The same selection drives resource
+// allocation in Initialize and kernel dispatch in Record and RunCollective.
+enum class RaggedAllToAllKernelStrategy {
+  // No strategy selected in Initialize. Use the device kernel, GXL, or the
+  // NCCL fallback.
+  kNone,
+  // Kernel on symmetric memory, synchronized with the NCCL multi-GPU barrier.
+  // Requires all ranks to be in the same fast-interconnect domain.
+  kSymmetricMemory,
+  // Kernel using peer access, synchronized with barrier signal buffers that
+  // are exchanged via rendezvous. Requires all ranks to be local and peer
+  // access to be enabled for the clique.
+  kPeerAccess,
+};
+
 struct RaggedAllToAllStreamState {
-  int device_ordinal;
-  RankId rank;
+  int device_ordinal = 0;
+  RankId rank = RankId(0);
   std::optional<int64_t> lsa_size;
-  GpuCliqueKey clique_key;
+  GpuCliqueKey clique_key{{}, 0};
+
+  // Kernel strategy selected during Initialize.
+  RaggedAllToAllKernelStrategy kernel_strategy =
+      RaggedAllToAllKernelStrategy::kNone;
 
   // Host memory allocations for ragged metadata.
   absl::InlinedVector<std::unique_ptr<se::MemoryAllocation>, 8>
@@ -127,6 +153,10 @@ struct RaggedAllToAllStreamState {
   // peers.
   std::shared_ptr<std::vector<RaggedAllToAllRendezvousValue>> participants;
 
+  // Pre-loaded symmetric-memory kernel for the NCCL one-shot path.
+  RaggedAllToAllWithSymmetricMemoryKernelType sym_mem_kernel;
+
+  RaggedAllToAllStreamState() = default;
   RaggedAllToAllStreamState(int device_ordinal, RankId rank,
                             GpuCliqueKey clique_key)
       : device_ordinal(device_ordinal),
@@ -140,9 +170,11 @@ class RaggedAllToAllThunk : public CollectiveThunk {
  public:
   RaggedAllToAllThunk(ThunkInfo thunk_info,
                       const HloRaggedAllToAllInstruction* instr,
-                      std::vector<Buffer> buffers, bool p2p_memcpy_enabled);
+                      std::vector<Buffer> buffers, bool p2p_memcpy_enabled,
+                      int devices_per_host);
   RaggedAllToAllThunk(ThunkInfo thunk_info, const RaggedAllToAllConfig& config,
-                      std::vector<CollectiveThunk::Buffer> buffers);
+                      std::vector<CollectiveThunk::Buffer> buffers,
+                      int devices_per_host);
 
   // Returns whether the given instruction can be lowered to a nccl
   // ragged-all-to-all call.
@@ -152,6 +184,16 @@ class RaggedAllToAllThunk : public CollectiveThunk {
 
   CollectiveCliqueRequests::CliqueRequirements GetCliqueRequirements(
       const GpuCliqueKey& clique_key, const PrepareParams& params) override;
+
+  bool IsTracedCommand() const override {
+    return !IsSymmetricMemoryKernelSupported();
+  }
+  bool requires_update_on_initialize() const override {
+    return !IsSymmetricMemoryKernelSupported();
+  }
+  bool requires_warmup() const override {
+    return !IsSymmetricMemoryKernelSupported();
+  }
 
   absl::Status Initialize(const InitializeParams& params) override;
 
@@ -211,7 +253,10 @@ class RaggedAllToAllThunk : public CollectiveThunk {
   GpuDeviceCommunicator::Requirements DeviceKernelLsaDevCommRequirements(
       int core_count) const {
     GpuDeviceCommunicator::Requirements requirements;
-    requirements.lsa_barrier_count = device_kernel_barrier_count(core_count);
+    const int32_t c = device_kernel_barrier_count(core_count);
+    requirements.lsa_barrier_count = c;
+    requirements.cft_caps = GpuDeviceCommunicator::kGpuCftCapUnicast;
+    requirements.cft_barrier_count = c;
     return requirements;
   }
 
@@ -224,15 +269,22 @@ class RaggedAllToAllThunk : public CollectiveThunk {
     requirements.rail_gin_barrier_count = c;
     requirements.gin_signal_count = c;
     requirements.gin_connection_full = true;
+    requirements.cft_caps = GpuDeviceCommunicator::kGpuCftCapUnicast;
+    requirements.cft_barrier_count = c;
     return requirements;
   }
 
   // Returns true if one shot kernel is supported
   bool IsOneShotKernelSupported() const;
 
+  // Returns true if the symmetric-memory kernel with NCCL multi-GPU barrier is
+  // supported.
+  bool IsSymmetricMemoryKernelSupported() const;
+
   static absl::StatusOr<std::unique_ptr<RaggedAllToAllThunk>> FromProto(
       ThunkInfo thunk_info, const RaggedAllToAllThunkProto& thunk_proto,
-      absl::Span<const BufferAllocation> buffer_allocations);
+      absl::Span<const BufferAllocation> buffer_allocations,
+      int devices_per_host);
 
   absl::StatusOr<ThunkProto> ToProto() const override;
 
@@ -253,6 +305,12 @@ class RaggedAllToAllThunk : public CollectiveThunk {
  private:
   bool is_local(int device_count) const;
 
+  // Selects the kernel strategy for the given device state. Must be called
+  // after `state.lsa_size` is set.
+  RaggedAllToAllKernelStrategy SelectKernelStrategy(
+      const RaggedAllToAllStreamState& state, int local_device_count,
+      bool peer_access_enabled) const;
+
   const RaggedAllToAllConfig config_;
 
   // Floor on the launch grid so small shapes still get some parallelism.
@@ -260,13 +318,7 @@ class RaggedAllToAllThunk : public CollectiveThunk {
   // Initialize / Run time via device_kernel_barrier_count().
   static constexpr int32_t kMinDeviceKernelCtaCount = 8;
 
-  mutable absl::Mutex mutex_;
-  absl::flat_hash_map<se::StreamExecutor*,
-                      std::unique_ptr<RaggedAllToAllStreamState>>
-      per_stream_states_ ABSL_GUARDED_BY(mutex_);
-
-  absl::StatusOr<RaggedAllToAllStreamState*> InitializeOnce(
-      const InitializeParams& params);
+  PerDeviceState<RaggedAllToAllStreamState> per_device_states_;
 };
 
 // Executes the rendezvous to exchange buffer addresses and barrier signal
@@ -300,9 +352,10 @@ absl::Status RunOneShotRaggedAllToAll(
 // requiring Event-based coordination, enabling compatibility with CUDA Graphs.
 absl::Status RunOneShotRaggedAllToAllWithNccl(
     const GpuCliqueKey& clique_key, se::Stream& stream, RankId rank,
-    GpuCommunicator* comm, SymmetricMemory* output_sym_mem,
-    size_t output_sym_offset, int64_t num_total_updates, int64_t num_input_rows,
-    int64_t num_row_elements, absl::Span<DeviceBufferPair const> buffers);
+    GpuCommunicator* comm, RaggedAllToAllWithSymmetricMemoryKernelType& kernel,
+    SymmetricMemory* output_sym_mem, size_t output_sym_offset,
+    int64_t num_total_updates, int64_t num_input_rows, int64_t num_row_elements,
+    absl::Span<DeviceBufferPair const> buffers);
 
 }  // namespace gpu
 }  // namespace xla

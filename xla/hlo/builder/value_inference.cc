@@ -221,9 +221,10 @@ enum PostorderDFSNodeType {
   kConstantLowerBound,
   // This node is about figuring out whether a value is dynamic.
   kValueIsDynamic,
-  // This node is about figuring out whether a bound value is dynamic. It's
-  // similar to kValueIsDynamic, but views shape bound as static values.
-  kBoundIsDynamic,
+  // These nodes are about figuring out whether a bound value is dynamic. They
+  // are similar to kValueIsDynamic, but view shape bounds as static values.
+  kUpperBoundIsDynamic,
+  kLowerBoundIsDynamic,
 };
 
 std::string PostorderDFSNodeTypeToString(PostorderDFSNodeType type) {
@@ -236,9 +237,16 @@ std::string PostorderDFSNodeTypeToString(PostorderDFSNodeType type) {
       return "kConstantLowerBound";
     case kValueIsDynamic:
       return "kValueIsDynamic";
-    case kBoundIsDynamic:
-      return "kBoundIsDynamic";
+    case kUpperBoundIsDynamic:
+      return "kUpperBoundIsDynamic";
+    case kLowerBoundIsDynamic:
+      return "kLowerBoundIsDynamic";
   }
+}
+
+bool IsBoundDynamism(PostorderDFSNodeType type) {
+  return type == PostorderDFSNodeType::kUpperBoundIsDynamic ||
+         type == PostorderDFSNodeType::kLowerBoundIsDynamic;
 }
 
 struct InferenceContext {
@@ -276,6 +284,9 @@ struct InferenceContext {
   // when we analyze true_computation, the `caller_operand_handlers` will be
   // [op].
   std::vector<int64_t> caller_operand_handles;
+
+  friend bool operator==(const InferenceContext&,
+                         const InferenceContext&) = default;
 };
 
 // Each node in the postorder traversal tree may depend on traversing the
@@ -442,13 +453,7 @@ struct PostorderDFSVisitor {
       return h;
     }
 
-    friend bool operator==(const CacheKey& lhs, const CacheKey& rhs) {
-      return lhs.handle == rhs.handle &&
-             lhs.context.shape_index == rhs.context.shape_index &&
-             lhs.context.caller_operand_handles ==
-                 rhs.context.caller_operand_handles &&
-             lhs.type == rhs.type;
-    }
+    friend bool operator==(const CacheKey&, const CacheKey&) = default;
   };
 
   HloEvaluator& evaluator;
@@ -476,6 +481,21 @@ PostorderDFSNode CreateAllDynamicResult(const Shape& shape,
           return CreatePredLiteral(true, shape);
         }
       });
+}
+
+absl::StatusOr<Literal> EvaluateMinMaxBoundWithOptionalOperand(
+    HloEvaluator& evaluator, HloOpcode opcode, const Literal& lhs_bound,
+    const Literal& lhs_bound_is_dynamic, const Literal& rhs_bound,
+    const Literal& rhs_bound_is_dynamic) {
+  ABSL_ASSIGN_OR_RETURN(
+      Literal binary_bound,
+      evaluator.EvaluateElementwiseBinaryOp(opcode, lhs_bound, rhs_bound));
+  ABSL_ASSIGN_OR_RETURN(
+      Literal rhs_or_binary_bound,
+      evaluator.EvaluateElementwiseTernaryOp(
+          HloOpcode::kSelect, lhs_bound_is_dynamic, rhs_bound, binary_bound));
+  return evaluator.EvaluateElementwiseTernaryOp(
+      HloOpcode::kSelect, rhs_bound_is_dynamic, lhs_bound, rhs_or_binary_bound);
 }
 
 }  // namespace
@@ -696,6 +716,24 @@ absl::StatusOr<PostorderDFSNode> PostorderDFSVisitor::AnalyzeUpperBound(
                 HloOpcode::kMaximum, lower_bound_abs, upper_bound_abs);
           });
     }
+    case HloOpcode::kMinimum: {
+      // upper-bound(min(lhs, rhs)) can use either operand's upper bound.
+      return PostorderDFSNode()
+          .AddDependency(root->operand_ids(0),
+                         PostorderDFSNodeType::kConstantUpperBound, context)
+          .AddDependency(root->operand_ids(0),
+                         PostorderDFSNodeType::kUpperBoundIsDynamic, context)
+          .AddDependency(root->operand_ids(1),
+                         PostorderDFSNodeType::kConstantUpperBound, context)
+          .AddDependency(root->operand_ids(1),
+                         PostorderDFSNodeType::kUpperBoundIsDynamic, context)
+          .AddVisit(
+              [this](absl::Span<Literal> operands) -> absl::StatusOr<Literal> {
+                return EvaluateMinMaxBoundWithOptionalOperand(
+                    evaluator, HloOpcode::kMinimum, operands[0], operands[1],
+                    operands[2], operands[3]);
+              });
+    }
     case HloOpcode::kSort: {
       auto dfs = PostorderDFSNode();
       InferenceContext dep_context = context;
@@ -868,6 +906,24 @@ absl::StatusOr<PostorderDFSNode> PostorderDFSVisitor::AnalyzeLowerBound(
                 HloOpcode::kMinimum, lower_bound_abs, upper_bound_abs);
           });
     }
+    case HloOpcode::kMaximum: {
+      // lower-bound(max(lhs, rhs)) can use either operand's lower bound.
+      return PostorderDFSNode()
+          .AddDependency(root->operand_ids(0),
+                         PostorderDFSNodeType::kConstantLowerBound, context)
+          .AddDependency(root->operand_ids(0),
+                         PostorderDFSNodeType::kLowerBoundIsDynamic, context)
+          .AddDependency(root->operand_ids(1),
+                         PostorderDFSNodeType::kConstantLowerBound, context)
+          .AddDependency(root->operand_ids(1),
+                         PostorderDFSNodeType::kLowerBoundIsDynamic, context)
+          .AddVisit(
+              [this](absl::Span<Literal> operands) -> absl::StatusOr<Literal> {
+                return EvaluateMinMaxBoundWithOptionalOperand(
+                    evaluator, HloOpcode::kMaximum, operands[0], operands[1],
+                    operands[2], operands[3]);
+              });
+    }
     case HloOpcode::kNegate: {
       // lower-bound(negate(operand)) = negate(upper-bound(operand))
       return PostorderDFSNode()
@@ -946,6 +1002,7 @@ absl::StatusOr<PostorderDFSNode> PostorderDFSVisitor::AnalyzeConstant(
     case HloOpcode::kSubtract:
     case HloOpcode::kCos:
     case HloOpcode::kSin:
+    case HloOpcode::kTan:
     case HloOpcode::kNegate:
     case HloOpcode::kAbs:
     case HloOpcode::kDivide: {
@@ -1037,10 +1094,20 @@ absl::StatusOr<PostorderDFSNode> PostorderDFSVisitor::AnalyzeIsDynamic(
                         handle_to_instruction(handle));
   ABSL_ASSIGN_OR_RETURN(HloOpcode opcode, StringToHloOpcode(root->opcode()));
   PostorderDFSNode result;
-  for (auto operand_id : root->operand_ids()) {
+  for (int64_t i = 0; i < root->operand_ids_size(); ++i) {
     InferenceContext dep_context = context;
     dep_context.shape_index = {};
-    result.AddDependency(operand_id, type, dep_context);
+    PostorderDFSNodeType operand_type = type;
+    // Match the opposite-bound dependencies used by the bound evaluators.
+    if (IsBoundDynamism(type) &&
+        (opcode == HloOpcode::kNegate ||
+         ((opcode == HloOpcode::kSubtract || opcode == HloOpcode::kDivide) &&
+          i == 1))) {
+      operand_type = type == PostorderDFSNodeType::kUpperBoundIsDynamic
+                         ? PostorderDFSNodeType::kLowerBoundIsDynamic
+                         : PostorderDFSNodeType::kUpperBoundIsDynamic;
+    }
+    result.AddDependency(root->operand_ids(i), operand_type, dep_context);
   }
   switch (opcode) {
     case HloOpcode::kGetDimensionSize: {
@@ -1050,7 +1117,7 @@ absl::StatusOr<PostorderDFSNode> PostorderDFSVisitor::AnalyzeIsDynamic(
                             handle_to_instruction(operand_handle));
       return PostorderDFSNode().AddVisit(
           [operand_proto, dimension, type]() -> absl::StatusOr<Literal> {
-            if (type == PostorderDFSNodeType::kBoundIsDynamic) {
+            if (IsBoundDynamism(type)) {
               // The bound of dynamic dimension is not dynamic.
               return LiteralUtil::CreateR0<bool>(false);
             }
@@ -1083,7 +1150,7 @@ absl::StatusOr<PostorderDFSNode> PostorderDFSVisitor::AnalyzeIsDynamic(
               !all_operands_values_static,
               ShapeUtil::GetSubshape(root_shape, context.shape_index));
         }
-        CHECK(type == PostorderDFSNodeType::kBoundIsDynamic);
+        CHECK(IsBoundDynamism(type));
         // The condition for bounds are more relaxed than values. If we know the
         // bounds of each element [B0, B1... Bn], all results have the same
         // bound
@@ -1138,7 +1205,26 @@ absl::StatusOr<PostorderDFSNode> PostorderDFSVisitor::AnalyzeIsDynamic(
             return CreatePredLiteral(any_dynamic_operand, root_shape);
           });
     }
-    case HloOpcode::kAbs:
+    case HloOpcode::kAbs: {
+      if (!IsBoundDynamism(type)) {
+        return result.AddVisit([](Literal operand) { return operand; });
+      }
+      // Both abs bound evaluators use both endpoints of the operand.
+      InferenceContext dep_context = context;
+      dep_context.shape_index = {};
+      return PostorderDFSNode()
+          .AddDependency(root->operand_ids(0),
+                         PostorderDFSNodeType::kLowerBoundIsDynamic,
+                         dep_context)
+          .AddDependency(root->operand_ids(0),
+                         PostorderDFSNodeType::kUpperBoundIsDynamic,
+                         dep_context)
+          .AddVisit([this](Literal lower_dynamic,
+                           Literal upper_dynamic) -> absl::StatusOr<Literal> {
+            return evaluator.EvaluateElementwiseBinaryOp(
+                HloOpcode::kOr, lower_dynamic, upper_dynamic);
+          });
+    }
     case HloOpcode::kRoundNearestAfz:
     case HloOpcode::kRoundNearestEven:
     case HloOpcode::kBitcast:
@@ -1174,9 +1260,8 @@ absl::StatusOr<PostorderDFSNode> PostorderDFSVisitor::AnalyzeIsDynamic(
     case HloOpcode::kAtan2:
     case HloOpcode::kDivide:
     case HloOpcode::kComplex:
-    case HloOpcode::kMaximum:
-    case HloOpcode::kMinimum:
     case HloOpcode::kMultiply:
+    case HloOpcode::kMulhi:
     case HloOpcode::kPower:
     case HloOpcode::kRemainder:
     case HloOpcode::kSubtract:
@@ -1194,6 +1279,22 @@ absl::StatusOr<PostorderDFSNode> PostorderDFSVisitor::AnalyzeIsDynamic(
             .WithOpCode(HloOpcode::kOr)
             .Evaluate();
       });
+    }
+    case HloOpcode::kMaximum:
+    case HloOpcode::kMinimum: {
+      return result.AddVisit(
+          [opcode, type,
+           this](absl::Span<Literal> operands) -> absl::StatusOr<Literal> {
+            HloOpcode mask_opcode = HloOpcode::kOr;
+            if ((opcode == HloOpcode::kMinimum &&
+                 type == PostorderDFSNodeType::kUpperBoundIsDynamic) ||
+                (opcode == HloOpcode::kMaximum &&
+                 type == PostorderDFSNodeType::kLowerBoundIsDynamic)) {
+              mask_opcode = HloOpcode::kAnd;
+            }
+            return evaluator.EvaluateElementwiseBinaryOp(
+                mask_opcode, operands[0], operands[1]);
+          });
     }
     case HloOpcode::kTuple:
     case HloOpcode::kTranspose:
@@ -1495,7 +1596,7 @@ absl::StatusOr<PostorderDFSNode> PostorderDFSVisitor::AnalyzeIsDynamic(
       if (root->custom_call_target() == "SetBound") {
         return PostorderDFSNode().AddVisit(
             [type, root]() -> absl::StatusOr<Literal> {
-              if (type == PostorderDFSNodeType::kBoundIsDynamic) {
+              if (IsBoundDynamism(type)) {
                 ABSL_ASSIGN_OR_RETURN(Shape root_shape,
                                       Shape::FromProto(root->shape()));
                 return CreatePredLiteral(false, root_shape);
@@ -1639,7 +1740,8 @@ absl::StatusOr<Literal> PostorderDFSVisitor::PostOrderDFSVisit(
                               AnalyzeUpperBound(item.handle, item.context));
         break;
       }
-      case PostorderDFSNodeType::kBoundIsDynamic:
+      case PostorderDFSNodeType::kUpperBoundIsDynamic:
+      case PostorderDFSNodeType::kLowerBoundIsDynamic:
       case PostorderDFSNodeType::kValueIsDynamic: {
         VLOG(1) << "value is dynamic";
         ABSL_ASSIGN_OR_RETURN(
@@ -1863,9 +1965,10 @@ absl::StatusOr<OptionalLiteral> ValueInference::AnalyzeConstant(
   }
   switch (mode) {
     case ValueInferenceMode::kLowerBound: {
-      ABSL_ASSIGN_OR_RETURN(Literal mask,
-                            visitor.PostOrderDFSVisit(
-                                handle, PostorderDFSNodeType::kBoundIsDynamic));
+      ABSL_ASSIGN_OR_RETURN(
+          Literal mask,
+          visitor.PostOrderDFSVisit(
+              handle, PostorderDFSNodeType::kLowerBoundIsDynamic));
       if (mask.IsAll(1)) {
         // Everything is dynamic, no need to do constant inference.
         return OptionalLiteral(CreateGarbageLiteral(op_shape), std::move(mask));
@@ -1878,9 +1981,10 @@ absl::StatusOr<OptionalLiteral> ValueInference::AnalyzeConstant(
       return OptionalLiteral(std::move(value), std::move(mask));
     }
     case ValueInferenceMode::kUpperBound: {
-      ABSL_ASSIGN_OR_RETURN(Literal mask,
-                            visitor.PostOrderDFSVisit(
-                                handle, PostorderDFSNodeType::kBoundIsDynamic));
+      ABSL_ASSIGN_OR_RETURN(
+          Literal mask,
+          visitor.PostOrderDFSVisit(
+              handle, PostorderDFSNodeType::kUpperBoundIsDynamic));
       if (mask.IsAll(1)) {
         // Everything is dynamic, no need to do constant inference.
         return OptionalLiteral(CreateGarbageLiteral(op_shape), std::move(mask));

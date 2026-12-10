@@ -24,6 +24,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/no_destructor.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -36,6 +37,8 @@ limitations under the License.
 #include "riegeli/bytes/string_writer.h"
 #include "tsl/platform/path.h"
 #include "tsl/platform/protobuf.h"
+#include "xla/backends/gpu/runtime/collective_kernel_thunk.pb.h"
+#include "xla/debug_options_runtime_fields.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/layout.h"
 #include "xla/literal.h"
@@ -84,8 +87,30 @@ const tsl::protobuf::FieldDescriptor* FieldByPath(
   return field;
 }
 
+// Returns every DebugOptions field outside `RuntimeDebugOptionsFieldNumbers()`,
+// including fields added in future: fields that cannot change how a loaded
+// executable behaves, so a difference in them is not a compatibility break.
+absl::Span<const tsl::protobuf::FieldDescriptor* const>
+NonRuntimeDebugOptionsFields() {
+  static const absl::NoDestructor<
+      std::vector<const tsl::protobuf::FieldDescriptor*>>
+      kFields([] {
+        const tsl::protobuf::Descriptor* descriptor =
+            DebugOptions::descriptor();
+        std::vector<const tsl::protobuf::FieldDescriptor*> fields;
+        for (int i = 0; i < descriptor->field_count(); ++i) {
+          const tsl::protobuf::FieldDescriptor* field = descriptor->field(i);
+          if (!IsRuntimeDebugOptionsField(field->number())) {
+            fields.push_back(field);
+          }
+        }
+        return fields;
+      }());
+  return *kFields;
+}
+
 // Runs the structural comparison shared by all backends. `extra_ignored_fields`
-// adds to the common, backend-agnostic ignore list.
+// adds backend-specific fields to the common ignore list.
 absl::Status CompareStructurally(
     const HumanReadableAotExecutable& fresh,
     const HumanReadableAotExecutable& golden,
@@ -94,6 +119,8 @@ absl::Status CompareStructurally(
   tsl::protobuf::util::MessageDifferencer differencer;
   differencer.set_message_field_comparison(
       tsl::protobuf::util::MessageDifferencer::EQUIVALENT);
+  // Only report real differences, not the (long) list of ignored fields.
+  differencer.set_report_ignores(false);
 
   std::vector<const tsl::protobuf::FieldDescriptor*> ignored_fields = {
       ExecutableAndOptionsProto::descriptor()->FindFieldByName(
@@ -103,6 +130,18 @@ absl::Status CompareStructurally(
   };
   ignored_fields.insert(ignored_fields.end(), extra_ignored_fields.begin(),
                         extra_ignored_fields.end());
+  // Both debug_options copies (compile options and HLO module config) are
+  // `DebugOptions`, so only their runtime fields are compared. This is a no-op
+  // on CPU, which still ignores debug_options entirely.
+  const absl::Span<const tsl::protobuf::FieldDescriptor* const>
+      non_runtime_debug_options_fields = NonRuntimeDebugOptionsFields();
+  ignored_fields.insert(ignored_fields.end(),
+                        non_runtime_debug_options_fields.begin(),
+                        non_runtime_debug_options_fields.end());
+  // `xla_dump_to` is a runtime field, but its path is host-specific, so this
+  // check ignores the field entirely.
+  ignored_fields.push_back(DebugOptions::descriptor()->FindFieldByNumber(
+      DebugOptions::kXlaDumpToFieldNumber));
   for (const auto* field : ignored_fields) {
     CHECK(field != nullptr)
         << "AOTInterceptionPjrtClient: a proto field descriptor to ignore was "
@@ -230,19 +269,40 @@ absl::string_view AOTInterceptionPjrtClient::PlatformSubdir(
 absl::Status AOTInterceptionPjrtClient::CompareGPUExecutables(
     const HumanReadableAotExecutable& fresh,
     const HumanReadableAotExecutable& golden) {
-  // The ignored fields hold backend machine code and device-specific details.
-  //
-  // TODO(b/528258781): Debug options are ignored wholesale. Work out which
-  // flags actually affect the artifact and should be compared, versus which are
-  // host- or run-specific noise (dump paths, cache dirs), and ignore only
-  // those.
+  // The ignored fields hold backend machine code, device-specific details and
+  // the optimized HLO module. Both debug_options copies are compared on their
+  // runtime fields only, except `xla_dump_to`.
   return CompareStructurally(
       fresh, golden,
       {
+          // The runtime still reads the HLO module (constants, called
+          // computations), but nearly every compiler change rewrites it, so
+          // comparing it costs a golden update per change. The thunks and the
+          // module `config` are still compared. Also ignores the CPU-optimized
+          // module embedded in HostExecuteStartThunk.
+          FieldByPath(gpu::GpuExecutableProto::descriptor(),
+                      {"hlo_module_with_config", "hlo_module"}),
           gpu::GpuExecutableProto::descriptor()->FindFieldByName("binary"),
           gpu::GpuExecutableProto::descriptor()->FindFieldByName("asm_text"),
+          // The XLA:CPU executable embedded in HostExecuteStartThunk holds the
+          // compile host's machine code and CPU name and features.
+          cpu::CompilationResultProto::descriptor()->FindFieldByName(
+              "object_files"),
+          cpu::CompilationResultProto::descriptor()->FindFieldByName(
+              "target_machine_options"),
+          // Module ids come from a process-wide counter. IgnoreField applies
+          // per message type, so this ignores HloModuleProto.id everywhere.
+          FieldByPath(gpu::GpuExecutableProto::descriptor(),
+                      {"thunks", "host_execute_start_thunk", "executable_proto",
+                       "hlo_module", "id"}),
+          FieldByPath(cpu::CompilationResultProto::descriptor(),
+                      {"thunk_sequence", "thunks", "info", "module_id"}),
           gpu::GpuExecutableProto::descriptor()->FindFieldByName(
               "buffer_allocations"),
+          gpu::GpuExecutableProto::descriptor()->FindFieldByName(
+              "buffer_assignment"),
+          gpu::GpuExecutableProto::descriptor()->FindFieldByName(
+              "buffer_allocations_debug_summary"),
           gpu::GpuExecutableProto::descriptor()->FindFieldByName(
               "gpu_compute_capability"),
           // Non-deterministic kernel binaries in custom-kernel thunks. Both
@@ -251,9 +311,23 @@ absl::Status AOTInterceptionPjrtClient::CompareGPUExecutables(
               "ptx"),
           stream_executor::KernelLoaderSpecProto::descriptor()->FindFieldByName(
               "cubin"),
-          ExecutableBuildOptionsProto::descriptor()->FindFieldByName(
-              "debug_options"),
-          HloModuleConfigProto::descriptor()->FindFieldByName("debug_options"),
+          // Opaque collective-kernel binary and its compiler-computed dynamic
+          // shared-memory size, same as the KernelLoaderSpecProto payloads
+          // above.
+          gpu::CollectiveKernelThunkProto::descriptor()->FindFieldByName(
+              "cubin"),
+          gpu::CollectiveKernelThunkProto::descriptor()->FindFieldByName(
+              "shmem_bytes"),
+          // Per-kernel launch and scratch-buffer settings chosen by the
+          // compiler. Older runtimes already handle any value for these fields,
+          // while mode switches and any newly added kernel_spec fields stay
+          // compared.
+          gpu::CollectiveKernelThunkProto::descriptor()->FindFieldByName(
+              "launch_dimensions"),
+          gpu::ScratchBufferSpecProto::descriptor()->FindFieldByName(
+              "size_bytes"),
+          gpu::CollectiveKernelSpecProto::descriptor()->FindFieldByName(
+              "invocation_count_increment"),
           stream_executor::ExecutableAbiVersionProto::CudaPlatformVersion::
               descriptor()
                   ->FindFieldByName("cuda_toolkit_version"),
@@ -263,6 +337,13 @@ absl::Status AOTInterceptionPjrtClient::CompareGPUExecutables(
           stream_executor::ExecutableAbiVersionProto::CudaPlatformVersion::
               descriptor()
                   ->FindFieldByName("cub_version"),
+          // GpuTopology embeds the compile host's driver/toolkit/CPU details.
+          // Only the topology shape (partitions/hosts/devices) is stable across
+          // hosts of the same arch.
+          FieldByPath(gpu::GpuExecutableProto::descriptor(),
+                      {"gpu_topology", "gpu_target_config"}),
+          FieldByPath(gpu::GpuExecutableProto::descriptor(),
+                      {"gpu_topology", "host_target_machine_options"}),
       });
 }
 
@@ -270,7 +351,7 @@ absl::Status AOTInterceptionPjrtClient::CompareGoldenCPUExecutable(
     const HumanReadableAotExecutable& fresh,
     const HumanReadableAotExecutable& golden) {
   // The ignored fields hold compiled machine code, host-specific target details
-  // and debug options, which are host- or run-specific noise.
+  // and, for now, both debug_options copies.
   return CompareStructurally(
       fresh, golden,
       {
@@ -280,6 +361,10 @@ absl::Status AOTInterceptionPjrtClient::CompareGoldenCPUExecutable(
               "target_machine_options"),
           cpu::CompilationResultProto::descriptor()->FindFieldByName(
               "data_layout"),
+          // TODO(b/567825028): Debug options are still ignored entirely on CPU,
+          // and the CPU golden predates current DebugOptions defaults. Compare
+          // the runtime fields here too once the runtime field list is audited
+          // for CPU completeness and the golden is regenerated.
           ExecutableBuildOptionsProto::descriptor()->FindFieldByName(
               "debug_options"),
           HloModuleConfigProto::descriptor()->FindFieldByName("debug_options"),
@@ -451,9 +536,8 @@ AOTInterceptionPjrtClient::PackArtifactForInnerClient() {
   return serialized;
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-AOTInterceptionPjrtClient::Compile(const XlaComputation& computation,
-                                   CompileOptions options) {
+absl::StatusOr<PjRtExecutableRef> AOTInterceptionPjrtClient::Compile(
+    const XlaComputation& computation, CompileOptions options) {
   switch (mode_) {
     case AOTTestMode::kBackwardsCompatibility: {
       VLOG(1) << "AOTInterceptionPjrtClient: Intercepting Compile in "
@@ -465,7 +549,7 @@ AOTInterceptionPjrtClient::Compile(const XlaComputation& computation,
       VLOG(1) << "AOTInterceptionPjrtClient: Calling "
                  "inner_client_->DeserializeExecutable.";
       ABSL_ASSIGN_OR_RETURN(
-          std::unique_ptr<PjRtExecutable> exec,
+          PjRtExecutableRef exec,
           inner_client_->DeserializeExecutable(serialized, std::move(options)),
           _ << BackwardsCompatibilityHint(artifact_path_,
                                           inner_client_->platform_name()));
@@ -476,7 +560,7 @@ AOTInterceptionPjrtClient::Compile(const XlaComputation& computation,
       ApplyAotDeterminismDebugOptions(
           *options.executable_build_options.mutable_debug_options());
       ABSL_ASSIGN_OR_RETURN(
-          std::unique_ptr<PjRtExecutable> exec,
+          PjRtExecutableRef exec,
           inner_client_->Compile(computation, std::move(options)));
       TF_RET_CHECK(exec != nullptr) << "Compile() returned nullptr";
       ABSL_RETURN_IF_ERROR(mode_ == AOTTestMode::kUpdateGolden
@@ -591,14 +675,14 @@ AOTInterceptionPjrtClient::GetDefaultDeviceAssignment(
       num_replicas, num_replicas_per_slice, num_partitions, multi_slice_config);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
+absl::StatusOr<PjRtExecutableRef>
 AOTInterceptionPjrtClient::DeserializeExecutable(
     absl::string_view serialized, std::optional<CompileOptions> options) {
   return inner_client_->DeserializeExecutable(serialized, std::move(options));
 }
 
 absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>>
-AOTInterceptionPjrtClient::Load(std::shared_ptr<PjRtExecutable> executable,
+AOTInterceptionPjrtClient::Load(PjRtExecutableRef executable,
                                 const LoadOptions& load_options) {
   return inner_client_->Load(std::move(executable), load_options);
 }

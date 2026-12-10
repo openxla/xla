@@ -112,12 +112,14 @@ NativeRefT HostDigamma(NativeRefT x) {
   if (x <= 0) {
     double floor = std::floor(x);
     if (x == floor) {
-      // digamma has a pole at zero and at every negative integer. The two
-      // one-sided limits agree at zero, so the value there is -inf (this also
-      // covers -0.0); at the negative integers they disagree, so the value is
-      // nan. This matches Digamma in xla/hlo/builder/lib/math.cc.
+      // digamma has a pole at zero and at every negative integer. At zero the
+      // limit is -inf from the right and +inf from the left, so the sign of
+      // the zero picks the side; at the negative integers nothing picks a
+      // side, so the value is nan. This matches Digamma in
+      // xla/hlo/builder/lib/math.cc.
       if (x == 0) {
-        return -std::numeric_limits<double>::infinity();
+        return std::signbit(x) ? std::numeric_limits<double>::infinity()
+                               : -std::numeric_limits<double>::infinity();
       }
       return std::numeric_limits<double>::quiet_NaN();
     }
@@ -129,7 +131,7 @@ NativeRefT HostDigamma(NativeRefT x) {
       if (reflection > 0.5) {
         reflection = x - (floor + 1.0f);
       }
-      reflection = M_PI / std::tan(M_PI * reflection);
+      reflection = std::numbers::pi / std::tan(std::numbers::pi * reflection);
     }
     x = 1 - x;
   }
@@ -158,20 +160,20 @@ NativeRefT HostDigamma(NativeRefT x) {
   return static_cast<NativeRefT>(result - reflection);
 }
 
-#define DEFINE_UNARY_TEST_OP(NAME, ENQUEUE, EVALUATE)        \
-  template <PrimitiveType T>                                 \
-  class NAME final : public UnaryTestOp<T> {                 \
-   public:                                                   \
-    using Traits = UnaryTestOp<T>::Traits;                   \
-    using Test = UnaryTestOp<T>::Test;                       \
-                                                             \
-    explicit NAME(Test* test) : UnaryTestOp<T>(test) {}      \
-    ~NAME() override {}                                      \
-                                                             \
-    Traits::EnqueueOp EnqueueOp() const override ENQUEUE;    \
-                                                             \
-    Traits::EvaluateOp EvaluateOp() const override EVALUATE; \
-  };                                                         \
+#define DEFINE_UNARY_TEST_OP(NAME, ENQUEUE, EVALUATE)                 \
+  template <PrimitiveType T>                                          \
+  class NAME final : public UnaryTestOp<T> {                          \
+   public:                                                            \
+    using Traits = typename UnaryTestOp<T>::Traits;                   \
+    using Test = typename UnaryTestOp<T>::Test;                       \
+                                                                      \
+    explicit NAME(Test* test) : UnaryTestOp<T>(test) {}               \
+    ~NAME() override {}                                               \
+                                                                      \
+    typename Traits::EnqueueOp EnqueueOp() const override ENQUEUE;    \
+                                                                      \
+    typename Traits::EvaluateOp EvaluateOp() const override EVALUATE; \
+  };                                                                  \
   static_assert(true, "")
 
 DEFINE_UNARY_TEST_OP(
@@ -183,6 +185,16 @@ DEFINE_UNARY_TEST_OP(
     ExpOp, { return [](XlaOp x) { return Exp(x); }; }, { return std::exp; });
 DEFINE_UNARY_TEST_OP(
     Expm1Op, { return [](XlaOp x) { return Expm1(x); }; },
+    { return std::expm1; });
+DEFINE_UNARY_TEST_OP(
+    Expm1HighestOp,
+    {
+      return [](XlaOp x) {
+        ResultAccuracy accuracy;
+        accuracy.set_mode(ResultAccuracy::HIGHEST);
+        return Expm1(x, accuracy);
+      };
+    },
     { return std::expm1; });
 DEFINE_UNARY_TEST_OP(
     LogisticOp, { return [](XlaOp x) { return Logistic(x); }; },
@@ -198,7 +210,12 @@ DEFINE_UNARY_TEST_OP(
     { return +[](Traits::NativeRefT x) { return std::exp2(x); }; });
 DEFINE_UNARY_TEST_OP(
     RsqrtOp, { return [](XlaOp x) { return Rsqrt(x); }; },
-    { return +[](Traits::NativeRefT x) { return 1 / std::sqrt(x); }; });
+    {
+      return +[](typename Traits::NativeRefT x) {
+        return static_cast<typename Traits::NativeRefT>(
+            1.0 / std::sqrt(static_cast<double>(x)));
+      };
+    });
 DEFINE_UNARY_TEST_OP(
     SqrtOp, { return [](XlaOp x) { return Sqrt(x); }; }, { return std::sqrt; });
 DEFINE_UNARY_TEST_OP(
@@ -213,9 +230,21 @@ DEFINE_UNARY_TEST_OP(
     AtanhOp, { return [](XlaOp x) { return Atanh(x); }; },
     { return std::atanh; });
 DEFINE_UNARY_TEST_OP(
-    AcosOp, { return [](XlaOp x) { return Acos(x); }; }, { return std::acos; });
+    AcosOp, { return [](XlaOp x) { return Acos(x); }; },
+    {
+      return +[](typename Traits::NativeRefT x) {
+        return static_cast<typename Traits::NativeRefT>(
+            std::acos(static_cast<double>(x)));
+      };
+    });
 DEFINE_UNARY_TEST_OP(
-    AsinOp, { return [](XlaOp x) { return Asin(x); }; }, { return std::asin; });
+    AsinOp, { return [](XlaOp x) { return Asin(x); }; },
+    {
+      return +[](typename Traits::NativeRefT x) {
+        return static_cast<typename Traits::NativeRefT>(
+            std::asin(static_cast<double>(x)));
+      };
+    });
 DEFINE_UNARY_TEST_OP(AtanOp, { return Atan; }, { return std::atan; });
 DEFINE_UNARY_TEST_OP(
     CoshOp, { return [](XlaOp x) { return Cosh(x); }; }, { return std::cosh; });

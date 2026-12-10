@@ -447,42 +447,6 @@ class ShapeUtil {
   static bool IsEffectivelyMostMajorDimension(const Shape& shape,
                                               int64_t dimension);
 
-  // In this case, we care about transposes that permute dimensions of a shape
-  // that can be viewed as several logical components in the order of major to
-  // minor. As an example, let's consider a 0-2-1 transpose:
-  //
-  // If a shape can be viewed as three logical components 0-1-2 in the order of
-  // major to minor, a 0-2-1-transpose changes the order of such logical
-  // components to 0-2-1. We call the shape being transposed the input shape and
-  // the transposed shape the output shape. The logical view of the input/output
-  // shapes for the transpose are called the 0-1-2/0-2-1 shapes or the
-  // normalized shapes. The original input/output shapes are called unnormalized
-  // shapes.
-  //
-  // 'output_shape' should have the default layout (enforced by the caller).
-  //
-  // 'dimensions' specifies the kind of the unnormalized transpose and defines
-  // the permutation of the input shape that will result in the provided output
-  // shape. So to compute the input shape, we need to apply the inverse
-  // permutation of 'dimensions'.
-  //
-  // 'permutation' is an output parameter and specifies the kind of the
-  // normalized transpose.
-  //
-  // The method returns the dimensions for the normalized transpose shape.
-  //
-  // Example: Suppose the unnormalized output shape is [32, 1, 10, 11], and
-  // 'dimensions' is set to {3, 1, 0, 2}. This means the corresponding input
-  // shape is [10, 1, 11, 32]. The normalized output shape is [32, 110] with
-  // 'permutation' set to {1,0}.
-  // Note: the method fails if the input shape or the output shape has a
-  // non-monotonic layout.
-  static absl::StatusOr<absl::InlinedVector<int64_t, 3>>
-  GetNormalizedLogicalTransposeShape(
-      const Shape& input_shape, const Shape& output_shape,
-      absl::Span<int64_t const> dimensions,
-      absl::InlinedVector<int64_t, 3>& permutation);
-
   // Returns an empty tuple shape. Can be used as a sentinel Shape value.
   static Shape MakeNil() { return Shape(std::vector<Shape>{}); }
 
@@ -583,12 +547,6 @@ class ShapeUtil {
   static absl::StatusOr<Shape> MakeValidatedShapeWithSparseLayout(
       PrimitiveType element_type, absl::Span<const int64_t> dimensions,
       absl::Span<const int64_t> minor_to_major);
-
-  // Constructs a new shape with the given dimension `dim` as the most major
-  // dimension in the layout. If the shape does not have a layout, assumes a
-  // default layout. If the shape is a tuple, apply this to all the leaf shapes
-  // of the tuple.
-  static Shape MoveDimToMajor(const Shape& shape, int64_t dim);
 
   // Returns the same shape except with all dimensions set to be static.
   [[nodiscard]] static Shape MakeShapeWithStaticDimensions(const Shape& shape);
@@ -724,19 +682,13 @@ class ShapeUtil {
   //
   //   void fn(const Shape& subshape, const ShapeIndex& index), or
   //   void fn(Shape* subshape, const ShapeIndex& index) (mutable version)
-  template <typename Fn>
-  static void ForEachSubshape(const Shape& shape, Fn&& fn) {
-    return ForEachMutableSubshape(
-        const_cast<Shape*>(&shape),
-        [&](Shape* subshape, const ShapeIndex& index) {
-          fn(*const_cast<const Shape*>(subshape), index);
-        });
-  }
-  template <typename Fn>
-  static void ForEachMutableSubshape(Shape* shape, Fn&& fn) {
-    ShapeIndex index;
-    ForEachMutableSubshapeHelper(shape, std::forward<Fn>(fn), &index);
-  }
+  using VisitorFunction = absl::FunctionRef<void(const Shape& /*subshape*/,
+                                                 const ShapeIndex& /*index*/)>;
+  using MutableVisitorFunction =
+      absl::FunctionRef<void(Shape* /*subshape*/, const ShapeIndex& /*index*/)>;
+
+  static void ForEachSubshape(const Shape& shape, VisitorFunction fn);
+  static void ForEachMutableSubshape(Shape* shape, MutableVisitorFunction fn);
 
   // Calls the given visitor function for each leaf subshape of the given shape.
   // Subshapes are visited in DFS pre-order starting with the entire shape
@@ -746,27 +698,15 @@ class ShapeUtil {
   //
   //   absl::Status fn(const Shape& subshape, const ShapeIndex& index)
   //   void fn(Shape* subshape, const ShapeIndex& index) (mutable version)
-  template <typename Fn>
-  static absl::Status ForEachLeafShapeWithStatus(const Shape& shape, Fn&& fn) {
-    return ForEachSubshapeWithStatus(
-        shape,
-        [&](const Shape& subshape, const ShapeIndex& index) -> absl::Status {
-          if (IsLeafIndex(shape, index)) {
-            ABSL_RETURN_IF_ERROR(fn(subshape, index));
-          }
-          return absl::OkStatus();
-        });
-  }
-  template <typename Fn>
-  static absl::Status ForEachMutableLeafShapeWithStatus(Shape* shape, Fn&& fn) {
-    return ForEachMutableSubshapeWithStatus(
-        shape, [&](Shape* subshape, const ShapeIndex& index) -> absl::Status {
-          if (IsLeafIndex(*shape, index)) {
-            ABSL_RETURN_IF_ERROR(fn(subshape, index));
-          }
-          return absl::OkStatus();
-        });
-  }
+  using StatusVisitorFunction = absl::FunctionRef<absl::Status(
+      const Shape& /*subshape*/, const ShapeIndex& /*index*/)>;
+  using MutableStatusVisitorFunction = absl::FunctionRef<absl::Status(
+      Shape* /*subshape*/, const ShapeIndex& /*index*/)>;
+
+  static absl::Status ForEachLeafShapeWithStatus(const Shape& shape,
+                                                 StatusVisitorFunction fn);
+  static absl::Status ForEachMutableLeafShapeWithStatus(
+      Shape* shape, MutableStatusVisitorFunction fn);
 
   // Calls the given visitor function for each leaf subshape of the given shape.
   // Subshapes are visited in DFS pre-order starting with the entire shape
@@ -775,22 +715,8 @@ class ShapeUtil {
   // The visitor function must have the signature
   //   void fn(const Shape& subshape, const ShapeIndex& index)
   //   void fn(Shape* subshape, const ShapeIndex& index) (mutable version)
-  template <typename Fn>
-  static void ForEachLeafShape(const Shape& shape, Fn&& fn) {
-    ForEachLeafShapeWithStatus(shape, [&](const Shape& subshape,
-                                          const ShapeIndex& index) {
-      fn(subshape, index);
-      return absl::OkStatus();
-    }).IgnoreError();
-  }
-  template <typename Fn>
-  static void ForEachMutableLeafShape(Shape* shape, Fn&& fn) {
-    ForEachMutableLeafShapeWithStatus(shape, [&](Shape* subshape,
-                                                 const ShapeIndex& index) {
-      fn(subshape, index);
-      return absl::OkStatus();
-    }).IgnoreError();
-  }
+  static void ForEachLeafShape(const Shape& shape, VisitorFunction fn);
+  static void ForEachMutableLeafShape(Shape* shape, MutableVisitorFunction fn);
 
   // Variants of ForEach(Mutable)Subshape which propagate absl::Status from the
   // visitor function.
@@ -801,20 +727,10 @@ class ShapeUtil {
   //   absl::Status fn(Shape* subshape, const ShapeIndex& index) (mutable
   //   version)
   //
-  template <typename Fn>
-  static absl::Status ForEachSubshapeWithStatus(const Shape& shape, Fn&& fn) {
-    return ForEachMutableSubshapeWithStatus(
-        const_cast<Shape*>(&shape),
-        [&](Shape* subshape, const ShapeIndex& index) -> absl::Status {
-          return fn(*const_cast<const Shape*>(subshape), index);
-        });
-  }
-  template <typename Fn>
-  static absl::Status ForEachMutableSubshapeWithStatus(Shape* shape, Fn&& fn) {
-    ShapeIndex index;
-    return ForEachMutableSubshapeWithStatusHelper(shape, std::forward<Fn>(fn),
-                                                  &index);
-  }
+  static absl::Status ForEachSubshapeWithStatus(const Shape& shape,
+                                                StatusVisitorFunction fn);
+  static absl::Status ForEachMutableSubshapeWithStatus(
+      Shape* shape, MutableStatusVisitorFunction fn);
 
   // Calls the given visitor function for each subshape of the given shape.
   // Subshapes are visited in DFS post-order starting with the entire shape
@@ -824,19 +740,9 @@ class ShapeUtil {
   //
   //   void fn(const Shape& subshape, const ShapeIndex& index), or
   //   void fn(Shape* subshape, const ShapeIndex& index) (mutable version)
-  template <typename Fn>
-  static void ForEachSubshapePostOrder(const Shape& shape, Fn&& fn) {
-    ForEachMutableSubshapePostOrder(
-        const_cast<Shape*>(&shape),
-        [&](Shape* subshape, const ShapeIndex& index) {
-          fn(*const_cast<const Shape*>(subshape), index);
-        });
-  }
-  template <typename Fn>
-  static void ForEachMutableSubshapePostOrder(Shape* shape, Fn&& fn) {
-    ShapeIndex index;
-    ForEachMutableSubshapePostOrderHelper(shape, std::forward<Fn>(fn), &index);
-  }
+  static void ForEachSubshapePostOrder(const Shape& shape, VisitorFunction fn);
+  static void ForEachMutableSubshapePostOrder(Shape* shape,
+                                              MutableVisitorFunction fn);
 
   // Variants of ForEach(Mutable)SubshapePostOrder which propagate absl::Status
   // from the visitor function.
@@ -847,22 +753,10 @@ class ShapeUtil {
   //   absl::Status fn(Shape* subshape, const ShapeIndex& index) (mutable
   //   version)
   //
-  template <typename Fn>
-  static absl::Status ForEachSubshapePostOrderWithStatus(const Shape& shape,
-                                                         Fn&& fn) {
-    return ForEachMutableSubshapePostOrderWithStatus(
-        const_cast<Shape*>(&shape),
-        [&](Shape* subshape, const ShapeIndex& index) -> absl::Status {
-          return fn(*const_cast<const Shape*>(subshape), index);
-        });
-  }
-  template <typename Fn>
-  static absl::Status ForEachMutableSubshapePostOrderWithStatus(Shape* shape,
-                                                                Fn&& fn) {
-    ShapeIndex index;
-    return ForEachMutableSubshapePostOrderWithStatusHelper(
-        shape, std::forward<Fn>(fn), &index);
-  }
+  static absl::Status ForEachSubshapePostOrderWithStatus(
+      const Shape& shape, StatusVisitorFunction fn);
+  static absl::Status ForEachMutableSubshapePostOrderWithStatus(
+      Shape* shape, MutableStatusVisitorFunction fn);
 
   // Returns true if `shape` (which must be an array) with degenerate dimensions
   // (dimensions with bound 1).
@@ -1234,79 +1128,26 @@ class ShapeUtil {
  private:
   // Helper for ForEachSubshape which visits the subshapes of the given shape in
   // DFS pre-order starting with the index.
-  template <typename Fn>
-  static void ForEachMutableSubshapeHelper(Shape* shape, Fn&& fn,
-                                           ShapeIndex* index) {
-    fn(shape, *index);
-    if (Shape::TupleState* tuple = shape->if_tuple_state()) {
-      Shape* tuple_shape = tuple->tuple_shapes.data();
-      int64_t tuple_count = tuple->tuple_shapes.size();
-      index->push_back(0);
-      for (int64_t i = 0; i < tuple_count;
-           ++i, ++tuple_shape, ++index->back()) {
-        ForEachMutableSubshapeHelper(tuple_shape, fn, index);
-      }
-      index->pop_back();
-    }
-  }
+  template <typename ShapeT, typename Fn>
+  static void ForEachSubshapeHelper(ShapeT* shape, Fn&& fn, ShapeIndex* index);
 
   // Helper for ForEachSubshapeWithStatus which visits the subshapes of the
   // given shape in DFS pre-order starting with the index.
-  template <typename Fn>
-  static absl::Status ForEachMutableSubshapeWithStatusHelper(
-      Shape* shape, Fn&& fn, ShapeIndex* index) {
-    ABSL_RETURN_IF_ERROR(fn(shape, *index));
-    if (Shape::TupleState* tuple = shape->if_tuple_state()) {
-      Shape* tuple_shape = tuple->tuple_shapes.data();
-      int64_t tuple_count = tuple->tuple_shapes.size();
-      index->push_back(0);
-      for (int64_t i = 0; i < tuple_count;
-           ++i, ++tuple_shape, ++index->back()) {
-        ABSL_RETURN_IF_ERROR(
-            ForEachMutableSubshapeWithStatusHelper(tuple_shape, fn, index));
-      }
-      index->pop_back();
-    }
-    return absl::OkStatus();
-  }
+  template <typename ShapeT, typename Fn>
+  static absl::Status ForEachSubshapeWithStatusHelper(ShapeT* shape, Fn&& fn,
+                                                      ShapeIndex* index);
 
   // Helper for ForEachSubshapePostOrder which visits the subshapes of the given
   // shape in DFS post-order.
-  template <typename Fn>
-  static void ForEachMutableSubshapePostOrderHelper(Shape* shape, Fn&& fn,
-                                                    ShapeIndex* index) {
-    if (Shape::TupleState* tuple = shape->if_tuple_state()) {
-      Shape* tuple_shape = tuple->tuple_shapes.data();
-      int64_t tuple_count = tuple->tuple_shapes.size();
-      index->push_back(0);
-      for (int64_t i = 0; i < tuple_count;
-           ++i, ++tuple_shape, ++index->back()) {
-        ForEachMutableSubshapePostOrderHelper(tuple_shape, fn, index);
-      }
-      index->pop_back();
-    }
-    fn(shape, *index);
-  }
+  template <typename ShapeT, typename Fn>
+  static void ForEachSubshapePostOrderHelper(ShapeT* shape, Fn&& fn,
+                                             ShapeIndex* index);
 
   // Helper for ForEachSubshapePostOrderWithStatus which visits the subshapes of
   // the given shape in DFS post-order.
-  template <typename Fn>
-  static absl::Status ForEachMutableSubshapePostOrderWithStatusHelper(
-      Shape* shape, Fn&& fn, ShapeIndex* index) {
-    if (Shape::TupleState* tuple = shape->if_tuple_state()) {
-      Shape* tuple_shape = tuple->tuple_shapes.data();
-      int64_t tuple_count = tuple->tuple_shapes.size();
-      index->push_back(0);
-      for (int64_t i = 0; i < tuple_count;
-           ++i, ++tuple_shape, ++index->back()) {
-        ABSL_RETURN_IF_ERROR(ForEachMutableSubshapePostOrderWithStatusHelper(
-            tuple_shape, fn, index));
-      }
-      index->pop_back();
-    }
-    ABSL_RETURN_IF_ERROR(fn(shape, *index));
-    return absl::OkStatus();
-  }
+  template <typename ShapeT, typename Fn>
+  static absl::Status ForEachSubshapePostOrderWithStatusHelper(
+      ShapeT* shape, Fn&& fn, ShapeIndex* index);
 
   // Keeps track of the iteration state for the ForEach...Internal routines
   struct ForEachState {

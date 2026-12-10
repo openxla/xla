@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -25,13 +26,12 @@ limitations under the License.
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/backends/gpu/runtime/buffer_debug_log.pb.h"
 #include "xla/backends/gpu/runtime/buffer_debug_log_entry_metadata_store.h"
 #include "xla/backends/gpu/runtime/buffer_debug_log_structs.h"
@@ -49,7 +49,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/dump.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
@@ -83,7 +83,8 @@ namespace {
 std::unique_ptr<Thunk> WrapWithChecksumThunk(
     std::unique_ptr<Thunk> thunk, BufferAllocation::Slice log_slice,
     const Thunk& predecessor_thunk, Thunk& successor_thunk,
-    std::shared_ptr<BufferDebugLogEntryMetadataStore> metadata_store) {
+    std::shared_ptr<BufferDebugLogEntryMetadataStore> metadata_store,
+    int devices_per_host) {
   const auto& thunk_buffers = thunk->buffer_uses();
   if (thunk_buffers.empty()) {
     return thunk;
@@ -112,7 +113,8 @@ std::unique_ptr<Thunk> WrapWithChecksumThunk(
         std::make_unique<BuffersDebugChecksumThunk>(
             Thunk::ThunkInfo(), log_slice, thunk->thunk_info().thunk_id,
             std::move(buffers_to_check_before),
-            /*runs_before_checked_thunk=*/true, metadata_store);
+            /*runs_before_checked_thunk=*/true, metadata_store,
+            devices_per_host);
     thunk_and_checks.push_back(std::move(buffer_debug_before_thunk));
   }
 
@@ -123,7 +125,7 @@ std::unique_ptr<Thunk> WrapWithChecksumThunk(
     auto buffer_debug_after_thunk = std::make_unique<BuffersDebugChecksumThunk>(
         Thunk::ThunkInfo(), log_slice, thunk_ptr->thunk_info().thunk_id,
         std::move(buffers_to_check_after),
-        /*runs_before_checked_thunk=*/false, metadata_store);
+        /*runs_before_checked_thunk=*/false, metadata_store, devices_per_host);
     thunk_and_checks.push_back(std::move(buffer_debug_after_thunk));
   }
 
@@ -203,7 +205,7 @@ absl::StatusOr<std::unique_ptr<CustomCallThunk>> CreateBufferDebugDumpThunk(
           .Ctx<xla::ffi::Stream>()
           .Ctx<xla::ffi::CalledComputation>()
           .Arg<ffi::BufferR1<U8>>()
-          .To(absl::bind_front(DumpBufferDebugChecksumLog, metadata_store));
+          .To(std::bind_front(DumpBufferDebugChecksumLog, metadata_store));
   return CustomCallThunk::Create(
       Thunk::ThunkInfo(), "xla_gpu_buffer_debug_log_dump",
       std::move(dump_bundle),
@@ -218,7 +220,7 @@ absl::Status RunChecksumPassInternal(
     ThunkSequence* thunk_sequence, const DebugOptions& debug_options,
     const HloModule* absl_nonnull hlo_module,
     const std::vector<ShapedSlice>& module_output_slices,
-    ThunkPassBufferAllocator& allocator) {
+    ThunkPassBufferAllocator& allocator, int devices_per_host) {
   std::shared_ptr<BufferDebugLogEntryMetadataStore> metadata_store =
       std::make_shared<BufferDebugLogEntryMetadataStore>();
 
@@ -243,7 +245,7 @@ absl::Status RunChecksumPassInternal(
     return WrapWithChecksumThunk(std::move(thunk), log_slice,
                                  /*predecessor_thunk=*/*buffer_debug_init_thunk,
                                  /*successor_thunk=*/*buffer_debug_dump_thunk,
-                                 metadata_store);
+                                 metadata_store, devices_per_host);
   };
 
   ABSL_RETURN_IF_ERROR(thunk_sequence->TransformNested(transform_callback));
@@ -258,7 +260,7 @@ absl::Status RunChecksumPassInternal(
     }
     output_buffers_check_thunk = std::make_unique<BuffersDebugChecksumThunk>(
         Thunk::ThunkInfo(), log_slice, ThunkId{0}, std::move(buffers_to_check),
-        /*runs_before_checked_thunk=*/false, metadata_store);
+        /*runs_before_checked_thunk=*/false, metadata_store, devices_per_host);
   }
 
   thunk_sequence->reserve(thunk_sequence->size() + 3);

@@ -26,8 +26,11 @@ def XlaGpuDialect : Dialect {
   }];
 
   let cppNamespace = "::xla::gpu";
-  let useDefaultAttributePrinterParser = 1;
-  let useDefaultTypePrinterParser = 1;
+  let dependentDialects = [
+    "mlir::gpu::GPUDialect",
+  ];
+  let useDefaultOperationRegistration = 1;
+  let hasInitializer = 0;
 }
 
 #endif // XLA_BACKENDS_GPU_CODEGEN_EMITTERS_IR_XLA_GPU_DIALECT_TD

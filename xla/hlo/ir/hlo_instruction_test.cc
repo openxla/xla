@@ -26,7 +26,10 @@ limitations under the License.
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/hash/hash.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/comparison_util.h"
 #include "xla/frontend_attributes.h"
@@ -48,14 +51,20 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/side_effect_util.h"
 #include "xla/tsl/lib/core/status_test_util.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
+using ::testing::Each;
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::Not;
+using ::testing::Property;
+using ::testing::UnorderedElementsAre;
 
 using HloInstructionTest = HloHardwareIndependentTestBase;
 
@@ -487,13 +496,44 @@ TEST_F(HloInstructionTest, SetFrontendAttributes) {
   EXPECT_EQ(instr.get_frontend_attribute("key2").value(), "value2");
 }
 
+TEST_F(HloInstructionTest, HasFrontendAttribute) {
+  HloConstantInstruction instr(ShapeUtil::MakeShape(U32, {3, 2}));
+  EXPECT_FALSE(instr.has_frontend_attribute("key1"));
+  EXPECT_FALSE(instr.has_any_frontend_attribute({"key1", "key2"}));
+  EXPECT_FALSE(instr.has_any_frontend_attribute({}));
+
+  instr.set_frontend_attribute("key1", "value1");
+  EXPECT_TRUE(instr.has_frontend_attribute("key1"));
+  EXPECT_FALSE(instr.has_frontend_attribute("key2"));
+
+  EXPECT_TRUE(instr.has_any_frontend_attribute({"key1", "key2"}));
+  EXPECT_TRUE(instr.has_any_frontend_attribute({"key2", "key1"}));
+  EXPECT_FALSE(instr.has_any_frontend_attribute({"key2", "key3"}));
+  EXPECT_FALSE(instr.has_any_frontend_attribute({}));
+}
+
+TEST_F(HloInstructionTest, EraseFrontendAttribute) {
+  HloConstantInstruction instr(ShapeUtil::MakeShape(U32, {3, 2}));
+  EXPECT_FALSE(instr.erase_frontend_attribute("key1"));
+  EXPECT_FALSE(instr.has_frontend_attributes());
+
+  instr.set_frontend_attribute("key1", "value1");
+  instr.set_frontend_attribute("key2", "value2");
+  EXPECT_TRUE(instr.erase_frontend_attribute("key1"));
+  EXPECT_FALSE(instr.erase_frontend_attribute("key1"));
+  EXPECT_FALSE(instr.has_frontend_attribute("key1"));
+  EXPECT_EQ(instr.get_frontend_attribute("key2").value(), "value2");
+}
+
 TEST_F(HloInstructionTest, AddFrontendAttributes) {
   HloConstantInstruction instr(ShapeUtil::MakeShape(U32, {3, 2}));
   instr.add_frontend_attribute("key1", "value1");
   FrontendAttributes attributes;
   attributes.mutable_map()->insert({"key1", "value2"});
   attributes.mutable_map()->insert({"key2", "value2"});
-  instr.add_frontend_attributes(attributes);
+  EXPECT_EQ(instr.add_frontend_attributes(attributes), 1)
+      << "only key2 should be added";
+  EXPECT_EQ(instr.add_frontend_attributes(attributes), 0);
   EXPECT_EQ(instr.get_frontend_attribute("key1").value(), "value1")
       << "key1 should not be overwritten";
   EXPECT_EQ(instr.get_frontend_attribute("key2").value(), "value2");
@@ -501,29 +541,50 @@ TEST_F(HloInstructionTest, AddFrontendAttributes) {
 
 TEST_F(HloInstructionTest, DisjointReadWriteRegionsAttributes) {
   HloConstantInstruction instr(ShapeUtil::MakeShape(U32, {3, 2}));
-  EXPECT_FALSE(HasDisjointReadWriteRegionsAttr(&instr));
-  EXPECT_FALSE(HasDisjointReadWriteRegionsAttr(nullptr));
-  SetDisjointReadWriteRegionsAttr(nullptr);  // Should be a no-op and not crash.
+  EXPECT_FALSE(frontend::HasDisjointReadWriteRegionsAttr(&instr));
+  EXPECT_FALSE(frontend::HasDisjointReadWriteRegionsAttr(nullptr));
+  frontend::SetDisjointReadWriteRegionsAttr(
+      nullptr);  // Should be a no-op and not crash.
 
-  SetDisjointReadWriteRegionsAttr(&instr);
-  EXPECT_TRUE(HasDisjointReadWriteRegionsAttr(&instr));
+  frontend::SetDisjointReadWriteRegionsAttr(&instr);
+  EXPECT_TRUE(frontend::HasDisjointReadWriteRegionsAttr(&instr));
 
   // Test different key variations and case-insensitive values.
-  for (absl::string_view key :
-       {kXlaDisjointReadWriteRegions, "xla.disjoint_read_write_regions"}) {
+  for (absl::string_view key : {frontend::kXlaDisjointReadWriteRegions,
+                                "xla.disjoint_read_write_regions"}) {
     for (absl::string_view val : {"true", "True", "1", "yes", "YES"}) {
       HloConstantInstruction test_instr(ShapeUtil::MakeShape(U32, {3, 2}));
       test_instr.set_frontend_attribute(key, val);
-      EXPECT_TRUE(HasDisjointReadWriteRegionsAttr(&test_instr))
+      EXPECT_TRUE(frontend::HasDisjointReadWriteRegionsAttr(&test_instr))
           << "Failed for key: " << key << " and val: " << val;
     }
     for (absl::string_view val : {"false", "0", "no", "invalid", ""}) {
       HloConstantInstruction test_instr(ShapeUtil::MakeShape(U32, {3, 2}));
       test_instr.set_frontend_attribute(key, val);
-      EXPECT_FALSE(HasDisjointReadWriteRegionsAttr(&test_instr))
+      EXPECT_FALSE(frontend::HasDisjointReadWriteRegionsAttr(&test_instr))
           << "Expected false for key: " << key << " and val: " << val;
     }
   }
+
+  frontend::EraseDisjointReadWriteRegionsAttr(nullptr);
+  HloConstantInstruction empty_instr(ShapeUtil::MakeShape(U32, {3, 2}));
+  frontend::EraseDisjointReadWriteRegionsAttr(&empty_instr);
+  EXPECT_FALSE(empty_instr.has_frontend_attributes());
+
+  HloConstantInstruction erase_instr(ShapeUtil::MakeShape(U32, {3, 2}));
+  erase_instr.set_frontend_attribute(frontend::kXlaDisjointReadWriteRegions,
+                                     "true");
+  erase_instr.set_frontend_attribute("xla.disjoint_read_write_regions", "true");
+  erase_instr.set_frontend_attribute("other_attr", "keep");
+  frontend::EraseDisjointReadWriteRegionsAttr(&erase_instr);
+  EXPECT_FALSE(frontend::HasDisjointReadWriteRegionsAttr(&erase_instr));
+  EXPECT_EQ(erase_instr.get_frontend_attribute(
+                frontend::kXlaDisjointReadWriteRegions),
+            std::nullopt);
+  EXPECT_EQ(
+      erase_instr.get_frontend_attribute("xla.disjoint_read_write_regions"),
+      std::nullopt);
+  EXPECT_EQ(erase_instr.get_frontend_attribute("other_attr"), "keep");
 }
 
 TEST_F(HloInstructionTest, CustomCallInstructionStorage) {
@@ -654,6 +715,28 @@ ENTRY main {
   ASSERT_EQ(cp->opcode(), HloOpcode::kCollectivePermute);
   auto clone = cp->CloneWithNewOperands(cp->shape(), cp->operands());
   EXPECT_EQ(clone->operand_count(), 2);
+}
+
+TEST_F(HloInstructionTest, CloneCallPreservesIsComposite) {
+  constexpr absl::string_view kHlo = R"(
+HloModule main
+
+decomposition {
+  ROOT p = f32[2] parameter(0)
+}
+
+ENTRY main {
+  arg = f32[2] parameter(0)
+  ROOT call = f32[2] call(arg), to_apply=decomposition, is_composite=true, frontend_attributes={composite.name="foo.bar"}
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloInstruction* call = module->entry_computation()->root_instruction();
+  ASSERT_EQ(call->opcode(), HloOpcode::kCall);
+  ASSERT_TRUE(call->is_composite());
+  auto clone = call->CloneWithNewOperands(call->shape(), call->operands());
+  EXPECT_TRUE(clone->is_composite());
 }
 
 TEST_F(HloInstructionTest, PrintCompareOpWorksIfDead) {
@@ -891,6 +974,154 @@ TEST_F(HloInstructionTest, PrecisionConfigMethodConsistency) {
   EXPECT_TRUE(dot->SupportsPrecisionConfig());
 }
 
+TEST_F(HloInstructionTest, IdenticalTreatsEmptyAndDefaultPrecisionConfigEqual) {
+  // Guard against new fields being added to PrecisionConfig without updating
+  // PrecisionConfigsIdentical and HashPrecisionConfig.
+  EXPECT_EQ(PrecisionConfig::descriptor()->field_count(), 2)
+      << "PrecisionConfig changed; update PrecisionConfigsIdentical, "
+         "HashPrecisionConfig, and this test.";
+
+  const Shape mat_shape = ShapeUtil::MakeShape(F32, {2, 2});
+  std::unique_ptr<HloInstruction> lhs =
+      HloInstruction::CreateParameter(0, mat_shape, "lhs");
+  std::unique_ptr<HloInstruction> rhs =
+      HloInstruction::CreateParameter(1, mat_shape, "rhs");
+  std::unique_ptr<HloInstruction> group_sizes =
+      HloInstruction::CreateParameter(2, ShapeUtil::MakeShape(S32, {1}), "gs");
+  std::unique_ptr<HloInstruction> lhs_scale =
+      HloInstruction::CreateParameter(3, mat_shape, "lhs_scale");
+  std::unique_ptr<HloInstruction> rhs_scale =
+      HloInstruction::CreateParameter(4, mat_shape, "rhs_scale");
+
+  PrecisionConfig empty_pc;
+  PrecisionConfig default_pc;
+  default_pc.add_operand_precision(PrecisionConfig::DEFAULT);
+  default_pc.add_operand_precision(PrecisionConfig::DEFAULT);
+
+  PrecisionConfig high_short_pc;
+  high_short_pc.add_operand_precision(PrecisionConfig::HIGH);
+  PrecisionConfig high_padded_pc;
+  high_padded_pc.add_operand_precision(PrecisionConfig::HIGH);
+  high_padded_pc.add_operand_precision(PrecisionConfig::DEFAULT);
+  PrecisionConfig default_high_pc;
+  default_high_pc.add_operand_precision(PrecisionConfig::DEFAULT);
+  default_high_pc.add_operand_precision(PrecisionConfig::HIGH);
+
+  PrecisionConfig algo_empty_pc;
+  algo_empty_pc.set_algorithm(PrecisionConfig::ALG_DOT_BF16_BF16_F32);
+  PrecisionConfig algo_default_pc = default_pc;
+  algo_default_pc.set_algorithm(PrecisionConfig::ALG_DOT_BF16_BF16_F32);
+
+  DotDimensionNumbers dnums;
+  dnums.add_lhs_contracting_dimensions(1);
+  dnums.add_rhs_contracting_dimensions(0);
+
+  // kDot
+  std::unique_ptr<HloInstruction> dot_empty = HloInstruction::CreateDot(
+      mat_shape, lhs.get(), rhs.get(), dnums, empty_pc);
+  std::unique_ptr<HloInstruction> dot_default = HloInstruction::CreateDot(
+      mat_shape, lhs.get(), rhs.get(), dnums, default_pc);
+  std::unique_ptr<HloInstruction> dot_high_short = HloInstruction::CreateDot(
+      mat_shape, lhs.get(), rhs.get(), dnums, high_short_pc);
+  std::unique_ptr<HloInstruction> dot_high_padded = HloInstruction::CreateDot(
+      mat_shape, lhs.get(), rhs.get(), dnums, high_padded_pc);
+  std::unique_ptr<HloInstruction> dot_default_high = HloInstruction::CreateDot(
+      mat_shape, lhs.get(), rhs.get(), dnums, default_high_pc);
+  std::unique_ptr<HloInstruction> dot_algo_empty = HloInstruction::CreateDot(
+      mat_shape, lhs.get(), rhs.get(), dnums, algo_empty_pc);
+  std::unique_ptr<HloInstruction> dot_algo_default = HloInstruction::CreateDot(
+      mat_shape, lhs.get(), rhs.get(), dnums, algo_default_pc);
+
+  EXPECT_TRUE(dot_empty->Identical(*dot_default));
+  EXPECT_TRUE(dot_default->Identical(*dot_empty));
+  EXPECT_EQ(absl::HashOf(*dot_empty), absl::HashOf(*dot_default));
+  EXPECT_TRUE(dot_high_short->Identical(*dot_high_padded));
+  EXPECT_EQ(absl::HashOf(*dot_high_short), absl::HashOf(*dot_high_padded));
+  EXPECT_FALSE(dot_empty->Identical(*dot_high_padded));
+  EXPECT_FALSE(dot_high_padded->Identical(*dot_default_high));
+  EXPECT_FALSE(dot_empty->Identical(*dot_algo_empty));
+  EXPECT_TRUE(dot_algo_empty->Identical(*dot_algo_default));
+  EXPECT_EQ(absl::HashOf(*dot_algo_empty), absl::HashOf(*dot_algo_default));
+
+  // kDotGeneral
+  auto dot_gen_empty = std::make_unique<HloDotGeneralInstruction>(
+      mat_shape, std::vector<HloInstruction*>{lhs.get(), rhs.get()}, dnums,
+      empty_pc, SparsityConfig(), BlockScalingConfig());
+  auto dot_gen_default = std::make_unique<HloDotGeneralInstruction>(
+      mat_shape, std::vector<HloInstruction*>{lhs.get(), rhs.get()}, dnums,
+      default_pc, SparsityConfig(), BlockScalingConfig());
+  auto dot_gen_high_short = std::make_unique<HloDotGeneralInstruction>(
+      mat_shape, std::vector<HloInstruction*>{lhs.get(), rhs.get()}, dnums,
+      high_short_pc, SparsityConfig(), BlockScalingConfig());
+  auto dot_gen_high = std::make_unique<HloDotGeneralInstruction>(
+      mat_shape, std::vector<HloInstruction*>{lhs.get(), rhs.get()}, dnums,
+      high_padded_pc, SparsityConfig(), BlockScalingConfig());
+  EXPECT_TRUE(dot_gen_empty->Identical(*dot_gen_default));
+  EXPECT_EQ(absl::HashOf(*dot_gen_empty), absl::HashOf(*dot_gen_default));
+  EXPECT_TRUE(dot_gen_high_short->Identical(*dot_gen_high));
+  EXPECT_EQ(absl::HashOf(*dot_gen_high_short), absl::HashOf(*dot_gen_high));
+  EXPECT_FALSE(dot_gen_empty->Identical(*dot_gen_high));
+
+  // kConvolution
+  Window window;
+  ConvolutionDimensionNumbers conv_dnums;
+  std::unique_ptr<HloInstruction> conv_empty = HloInstruction::CreateConvolve(
+      mat_shape, {lhs.get(), rhs.get()}, /*feature_group_count=*/1,
+      /*batch_group_count=*/1, window, conv_dnums, empty_pc);
+  std::unique_ptr<HloInstruction> conv_default = HloInstruction::CreateConvolve(
+      mat_shape, {lhs.get(), rhs.get()}, /*feature_group_count=*/1,
+      /*batch_group_count=*/1, window, conv_dnums, default_pc);
+  std::unique_ptr<HloInstruction> conv_high = HloInstruction::CreateConvolve(
+      mat_shape, {lhs.get(), rhs.get()}, /*feature_group_count=*/1,
+      /*batch_group_count=*/1, window, conv_dnums, high_padded_pc);
+  EXPECT_TRUE(conv_empty->Identical(*conv_default));
+  EXPECT_EQ(absl::HashOf(*conv_empty), absl::HashOf(*conv_default));
+  EXPECT_FALSE(conv_empty->Identical(*conv_high));
+
+  // kCustomCall
+  std::unique_ptr<HloInstruction> cc_empty = HloInstruction::CreateCustomCall(
+      mat_shape, {lhs.get(), rhs.get()}, "my_target");
+  std::unique_ptr<HloInstruction> cc_default = HloInstruction::CreateCustomCall(
+      mat_shape, {lhs.get(), rhs.get()}, "my_target");
+  *cc_default->mutable_precision_config() = default_pc;
+  std::unique_ptr<HloInstruction> cc_high = HloInstruction::CreateCustomCall(
+      mat_shape, {lhs.get(), rhs.get()}, "my_target");
+  *cc_high->mutable_precision_config() = high_padded_pc;
+  EXPECT_TRUE(cc_empty->Identical(*cc_default));
+  EXPECT_EQ(absl::HashOf(*cc_empty), absl::HashOf(*cc_default));
+  EXPECT_FALSE(cc_empty->Identical(*cc_high));
+
+  // kRaggedDot
+  RaggedDotDimensionNumbers ragged_dnums;
+  *ragged_dnums.mutable_dot_dimension_numbers() = dnums;
+  auto rdot_empty = std::make_unique<HloRaggedDotInstruction>(
+      mat_shape, lhs.get(), rhs.get(), group_sizes.get(), ragged_dnums,
+      empty_pc);
+  auto rdot_default = std::make_unique<HloRaggedDotInstruction>(
+      mat_shape, lhs.get(), rhs.get(), group_sizes.get(), ragged_dnums,
+      default_pc);
+  auto rdot_high = std::make_unique<HloRaggedDotInstruction>(
+      mat_shape, lhs.get(), rhs.get(), group_sizes.get(), ragged_dnums,
+      high_padded_pc);
+  EXPECT_TRUE(rdot_empty->Identical(*rdot_default));
+  EXPECT_EQ(absl::HashOf(*rdot_empty), absl::HashOf(*rdot_default));
+  EXPECT_FALSE(rdot_empty->Identical(*rdot_high));
+
+  // kScaledDot
+  auto sdot_empty = std::make_unique<HloScaledDotInstruction>(
+      mat_shape, lhs.get(), rhs.get(), lhs_scale.get(), rhs_scale.get(), dnums,
+      empty_pc);
+  auto sdot_default = std::make_unique<HloScaledDotInstruction>(
+      mat_shape, lhs.get(), rhs.get(), lhs_scale.get(), rhs_scale.get(), dnums,
+      default_pc);
+  auto sdot_high = std::make_unique<HloScaledDotInstruction>(
+      mat_shape, lhs.get(), rhs.get(), lhs_scale.get(), rhs_scale.get(), dnums,
+      high_padded_pc);
+  EXPECT_TRUE(sdot_empty->Identical(*sdot_default));
+  EXPECT_EQ(absl::HashOf(*sdot_empty), absl::HashOf(*sdot_default));
+  EXPECT_FALSE(sdot_empty->Identical(*sdot_high));
+}
+
 TEST_F(HloInstructionTest, DetachFromOperandsWithDuplicateOperands) {
   auto module = CreateNewVerifiedModule();
   HloComputation::Builder builder("main");
@@ -1024,6 +1255,171 @@ ENTRY main {
   EXPECT_EQ(cloned_done->async_chain_start(), cloned_start);
 }
 
+TEST_F(HloInstructionTest, AsyncChainStartThroughWhileBodyWithTwoCallers) {
+  // Passes can briefly leave a cloned while next to the original, so the body
+  // has two while callers. The chain must still resolve through either one.
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+async_comp {
+  p0 = f32[2,4] parameter(0)
+  ROOT neg = f32[2,4] negate(p0)
+}
+
+body {
+  p = (s32[], ((f32[2,4]), f32[2,4], s32[])) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  state = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=1
+  done = f32[2,4] call-done(state)
+  one = s32[] constant(1)
+  next = s32[] add(i, one)
+  ROOT t = (s32[], ((f32[2,4]), f32[2,4], s32[])) tuple(next, state)
+}
+
+cond {
+  p = (s32[], ((f32[2,4]), f32[2,4], s32[])) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  n = s32[] constant(4)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+ENTRY main {
+  p0 = f32[2,4] parameter(0)
+  zero = s32[] constant(0)
+  start = ((f32[2,4]), f32[2,4], s32[]) call-start(p0), to_apply=async_comp
+  init = (s32[], ((f32[2,4]), f32[2,4], s32[])) tuple(zero, start)
+  w0 = (s32[], ((f32[2,4]), f32[2,4], s32[])) while(init), condition=cond, body=body
+  w1 = (s32[], ((f32[2,4]), f32[2,4], s32[])) while(init), condition=cond, body=body
+  ROOT r = ((s32[], ((f32[2,4]), f32[2,4], s32[])), (s32[], ((f32[2,4]), f32[2,4], s32[]))) tuple(w0, w1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHlo));
+  auto* start =
+      Cast<HloAsyncInstruction>(FindInstruction(module.get(), "start"));
+  auto* done = Cast<HloAsyncInstruction>(FindInstruction(module.get(), "done"));
+  ASSERT_EQ(done->parent()->caller_instructions(HloOpcode::kWhile).size(), 2);
+
+  EXPECT_EQ(done->async_chain_start(), start);
+  ASSERT_NE(done->async_wrapped_instruction(), nullptr);
+  EXPECT_EQ(done->async_wrapped_instruction(),
+            start->async_wrapped_instruction());
+  EXPECT_FALSE(done->HasSideEffect());
+}
+
+TEST_F(HloInstructionTest, AsyncChainStartThroughRebuiltContextTuple) {
+  // Two async dynamic slices (`small` of shape f32[2,4] and `big` of shape
+  // f32[4,4]) read the same input buffer `buf`. Before entering the while loop,
+  // `big`'s async context tuple `ctx` is rebuilt from individual elements:
+  //   - Element 0 (`ops`, the input operand subtuple) takes `buf` through
+  //     `small`'s operand slot `{0, 0}`, which aliases the same `buf`.
+  //   - Elements 1 and 2 (`big_out` and `big_flag`) come from `big`.
+  // Both HloVerifier (via TraceAsyncDataflow) and HloAsyncInstruction chain
+  // queries must pair `done` inside the while body with `big`, and `small_done`
+  // (separated by an opt-barrier to exercise the non-direct forward walk) with
+  // `small`.
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+slice_big {
+  p0 = f32[8,4] parameter(0)
+  i0 = s32[] parameter(1)
+  z0 = s32[] parameter(2)
+  ROOT ds = f32[4,4] dynamic-slice(p0, i0, z0), dynamic_slice_sizes={4,4}
+}
+
+slice_small {
+  p0 = f32[8,4] parameter(0)
+  i0 = s32[] parameter(1)
+  z0 = s32[] parameter(2)
+  ROOT ds = f32[2,4] dynamic-slice(p0, i0, z0), dynamic_slice_sizes={2,4}
+}
+
+body {
+  p = (s32[], ((f32[8,4], s32[], s32[]), f32[4,4], s32[])) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  state = ((f32[8,4], s32[], s32[]), f32[4,4], s32[]) get-tuple-element(p), index=1
+  state_ops = (f32[8,4], s32[], s32[]) get-tuple-element(state), index=0
+  body_buf = f32[8,4] get-tuple-element(state_ops), index=0
+  done = f32[4,4] async-done(state)
+  zero = s32[] constant(0)
+  one = s32[] constant(1)
+  next = s32[] add(i, one)
+  next_big = ((f32[8,4], s32[], s32[]), f32[4,4], s32[]) async-start(body_buf, next, zero), calls=slice_big
+  ROOT t = (s32[], ((f32[8,4], s32[], s32[]), f32[4,4], s32[])) tuple(next, next_big)
+}
+
+cond {
+  p = (s32[], ((f32[8,4], s32[], s32[]), f32[4,4], s32[])) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  n = s32[] constant(4)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+ENTRY main {
+  buf = f32[8,4] parameter(0)
+  zero = s32[] constant(0)
+  two = s32[] constant(2)
+  small = ((f32[8,4], s32[], s32[]), f32[2,4], s32[]) async-start(buf, two, zero), calls=slice_small
+  big = ((f32[8,4], s32[], s32[]), f32[4,4], s32[]) async-start(buf, zero, zero), calls=slice_big
+  small_ops = (f32[8,4], s32[], s32[]) get-tuple-element(small), index=0
+  small_buf = f32[8,4] get-tuple-element(small_ops), index=0
+  big_ops = (f32[8,4], s32[], s32[]) get-tuple-element(big), index=0
+  big_i = s32[] get-tuple-element(big_ops), index=1
+  big_z = s32[] get-tuple-element(big_ops), index=2
+  ops = (f32[8,4], s32[], s32[]) tuple(small_buf, big_i, big_z)
+  big_out = f32[4,4] get-tuple-element(big), index=1
+  big_flag = s32[] get-tuple-element(big), index=2
+  ctx = ((f32[8,4], s32[], s32[]), f32[4,4], s32[]) tuple(ops, big_out, big_flag)
+  init = (s32[], ((f32[8,4], s32[], s32[]), f32[4,4], s32[])) tuple(zero, ctx)
+  w = (s32[], ((f32[8,4], s32[], s32[]), f32[4,4], s32[])) while(init), condition=cond, body=body
+  epi_state = ((f32[8,4], s32[], s32[]), f32[4,4], s32[]) get-tuple-element(w), index=1
+  epi_done = f32[4,4] async-done(epi_state)
+  small_barrier = ((f32[8,4], s32[], s32[]), f32[2,4], s32[]) opt-barrier(small)
+  small_done = f32[2,4] async-done(small_barrier)
+  ROOT r = (f32[2,4], f32[4,4]) tuple(small_done, epi_done)
+}
+)";
+
+  // ParseAndReturnVerifiedModule runs HloVerifier, checking that HloParser and
+  // ShapeVerifier::CheckAsyncDoneOperands also resolve `done` and `epi_done` to
+  // `slice_big` (f32[4,4]) rather than `slice_small` (f32[2,4]).
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* small =
+      Cast<HloAsyncInstruction>(FindInstruction(module.get(), "small"));
+  auto* small_done =
+      Cast<HloAsyncInstruction>(FindInstruction(module.get(), "small_done"));
+  auto* big = Cast<HloAsyncInstruction>(FindInstruction(module.get(), "big"));
+  auto* next_big =
+      Cast<HloAsyncInstruction>(FindInstruction(module.get(), "next_big"));
+  auto* done = Cast<HloAsyncInstruction>(FindInstruction(module.get(), "done"));
+  auto* epi_done =
+      Cast<HloAsyncInstruction>(FindInstruction(module.get(), "epi_done"));
+
+  // 1. Backward walk from `done` inside the while body traces `state -> p ->
+  //    init -> ctx`: it must skip the shared operand in `ctx` element 0 and
+  //    resolve to the prologue `big` (`slice_big`, {4,4}), never `small`.
+  EXPECT_EQ(done->async_chain_start(), big);
+  EXPECT_EQ(done->async_wrapped_computation(),
+            big->async_wrapped_computation());
+  ASSERT_NE(done->async_wrapped_instruction(), nullptr);
+  EXPECT_EQ(done->async_wrapped_instruction(),
+            big->async_wrapped_instruction());
+
+  // 2. Backward walk from the post loop epilogue `epi_done` in ENTRY traces
+  //    `w#1 -> body ROOT t#1 -> next_big`.
+  EXPECT_EQ(epi_done->async_chain_start(), next_big);
+  EXPECT_EQ(epi_done->async_wrapped_computation(),
+            next_big->async_wrapped_computation());
+
+  // 3. Forward walk from `small` across `small_barrier` in ENTRY must pair
+  //    `small` with `small_done` and not get diverted into `w` along `{0, 0}`.
+  EXPECT_EQ(small->async_chain_done(), small_done);
+  EXPECT_EQ(small_done->async_chain_start(), small);
+}
+
 TEST_F(HloInstructionTest, AsyncPredicates) {
   const char* const kHlo = R"(
 HloModule async_predicates_test
@@ -1082,7 +1478,7 @@ ENTRY main {
           {non_async,
            {/*is_producer=*/false, /*is_start=*/false, /*is_done=*/false,
             /*is_consumer=*/false}},
-      };
+  };
 
   for (const auto& [instr, expected] : tests) {
     EXPECT_EQ(instr->IsAsyncProducer(), expected.is_producer)
@@ -1122,6 +1518,245 @@ TEST_F(HloInstructionTest, CompareProtoRoundTripWithOrder) {
   EXPECT_EQ(compare_clone->order(), ComparisonOrder::kTotal);
 }
 
+TEST_F(HloInstructionTest, CreateFromProtoRejectsInvalidOriginalValueIndex) {
+  constexpr absl::string_view kHloString = R"(
+HloModule OriginalValueShapeIndex
+
+ENTRY %main (p0: f32[], p1: f32[]) -> (f32[], f32[]) {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  ROOT %tuple = (f32[], f32[]) tuple(%p0, %p1), origin={({"p0"}, {"p1"})}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloString));
+  HloModuleProto proto = module->ToProto();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> roundtrip_module,
+                       HloModule::CreateFromProto(proto, module->config()));
+  EXPECT_NE(roundtrip_module->entry_computation()
+                ->root_instruction()
+                ->original_value(),
+            nullptr);
+
+  OriginalValueElementProto* element = nullptr;
+  for (HloInstructionProto& instruction :
+       *proto.mutable_computations(0)->mutable_instructions()) {
+    if (instruction.has_original_value()) {
+      element = instruction.mutable_original_value()->mutable_elements(0);
+    }
+  }
+  ASSERT_NE(element, nullptr);
+  ASSERT_EQ(element->shape_index_size(), 1);
+
+  // The tuple has only two elements.
+  element->set_shape_index(0, 2);
+  EXPECT_THAT(
+      HloModule::CreateFromProto(proto, module->config()),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             HasSubstr("has shape index {2} that is invalid")));
+
+  // The elements of the tuple are not tuples.
+  element->set_shape_index(0, 0);
+  element->add_shape_index(0);
+  EXPECT_THAT(HloModule::CreateFromProto(proto, module->config()),
+              absl_testing::StatusIs(
+                  absl::StatusCode::kInvalidArgument,
+                  HasSubstr("has shape index {0,0} that is invalid")));
+}
+
+TEST_F(HloInstructionTest, CreateFromProtoRejectsInvalidDeviceList) {
+  std::unique_ptr<HloInstruction> operand = HloInstruction::CreateParameter(
+      0, ShapeUtil::MakeShape(F32, {2}), "operand");
+  absl::flat_hash_map<int64_t, HloInstruction*> instruction_map = {
+      {0, operand.get()}};
+
+  HloInstructionProto proto;
+  proto.set_opcode("all-gather");
+  proto.set_name("ag");
+  *proto.mutable_shape() = ShapeUtil::MakeShape(F32, {4}).ToProto();
+  proto.add_operand_ids(0);
+  proto.add_dimensions(0);
+
+  IotaReplicaGroupListProto* iota_proto =
+      proto.mutable_iota_collective_device_list();
+  iota_proto->set_num_replica_groups(2);
+  iota_proto->set_num_devices_per_group(2);
+  iota_proto->add_iota_reshape_dims(3);
+  iota_proto->add_iota_transpose_perm(0);
+  EXPECT_THAT(HloInstruction::CreateFromProto(proto, instruction_map),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Product of iota reshape_dims")));
+
+  proto.clear_iota_collective_device_list();
+  MeshAxesReplicaGroupListProto* mesh_axes_proto =
+      proto.mutable_mesh_axes_replica_group_list();
+  auto* axis = mesh_axes_proto->mutable_mesh()->add_axes();
+  axis->set_name("a");
+  axis->set_size(2);
+  mesh_axes_proto->add_axes()->set_mesh_axis_index(1);
+  EXPECT_THAT(
+      HloInstruction::CreateFromProto(proto, instruction_map),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Axis index must be less than number of axes")));
+}
+
+// Deserializes an in-place collective-permute proto with `operand_count`
+// operands and the given flat `slice_sizes`, and returns the slice sizes of the
+// resulting instruction. The buffer operands have shape `buffer_shape` and the
+// start indices operands have shape `indices_shape`.
+absl::StatusOr<std::vector<std::vector<int64_t>>>
+InPlaceCollectivePermuteSliceSizesFromProto(
+    const Shape& buffer_shape, const Shape& indices_shape,
+    const std::vector<int64_t>& slice_sizes, int operand_count = 4) {
+  const Shape operand_shapes[] = {buffer_shape, buffer_shape, indices_shape,
+                                  indices_shape};
+  HloInstructionProto proto;
+  proto.set_opcode("collective-permute");
+  proto.set_name("permute");
+  *proto.mutable_shape() = buffer_shape.ToProto();
+  std::vector<std::unique_ptr<HloInstruction>> operands;
+  absl::flat_hash_map<int64_t, HloInstruction*> instruction_map;
+  for (int i = 0; i < operand_count; ++i) {
+    operands.push_back(
+        HloInstruction::CreateParameter(i, operand_shapes[i], "operand"));
+    instruction_map[i] = operands.back().get();
+    proto.add_operand_ids(i);
+  }
+  for (int64_t slice_size : slice_sizes) {
+    proto.add_dynamic_slice_sizes(slice_size);
+  }
+  absl::StatusOr<std::unique_ptr<HloInstruction>> permute =
+      HloInstruction::CreateFromProto(proto, instruction_map);
+  if (!permute.ok()) {
+    return permute.status();
+  }
+  return (*permute)->dynamic_slice_sizes_list();
+}
+
+TEST_F(HloInstructionTest, InPlaceCollectivePermuteFromProto) {
+  const Shape buffer = ShapeUtil::MakeShape(F32, {8, 8});
+  const Shape buffers = ShapeUtil::MakeTupleShape({buffer, buffer});
+  const Shape index = ShapeUtil::MakeShape(S32, {});
+  const Shape indices = ShapeUtil::MakeTupleShape({index, index});
+  const Shape two_indices = ShapeUtil::MakeTupleShape({indices, indices});
+
+  // One buffer with one slice.
+  EXPECT_THAT(
+      InPlaceCollectivePermuteSliceSizesFromProto(buffer, indices, {1, 2}),
+      IsOkAndHolds(ElementsAre(ElementsAre(1, 2))));
+
+  // One buffer with two slices.
+  EXPECT_THAT(InPlaceCollectivePermuteSliceSizesFromProto(buffer, two_indices,
+                                                          {1, 2, 3, 4}),
+              IsOkAndHolds(ElementsAre(ElementsAre(1, 2), ElementsAre(3, 4))));
+
+  // Two buffers with one slice each.
+  EXPECT_THAT(InPlaceCollectivePermuteSliceSizesFromProto(buffers, two_indices,
+                                                          {1, 2, 3, 4}),
+              IsOkAndHolds(ElementsAre(ElementsAre(1, 2), ElementsAre(3, 4))));
+
+  // Two buffers with two slices each.
+  EXPECT_THAT(
+      InPlaceCollectivePermuteSliceSizesFromProto(
+          buffers, ShapeUtil::MakeTupleShape({two_indices, two_indices}),
+          {1, 2, 3, 4, 5, 6, 7, 8}),
+      IsOkAndHolds(ElementsAre(ElementsAre(1, 2), ElementsAre(3, 4),
+                               ElementsAre(5, 6), ElementsAre(7, 8))));
+}
+
+TEST_F(HloInstructionTest, MalformedInPlaceCollectivePermuteFromProto) {
+  const Shape buffer = ShapeUtil::MakeShape(F32, {8, 8});
+  const Shape buffers = ShapeUtil::MakeTupleShape({buffer, buffer});
+  const Shape index = ShapeUtil::MakeShape(S32, {});
+  const Shape indices = ShapeUtil::MakeTupleShape({index, index});
+  const Shape two_indices = ShapeUtil::MakeTupleShape({indices, indices});
+  const Shape nil = ShapeUtil::MakeNil();
+  const auto internal_error = [](absl::string_view message) {
+    return StatusIs(absl::StatusCode::kInternal, HasSubstr(message));
+  };
+
+  // Too few operands.
+  EXPECT_THAT(InPlaceCollectivePermuteSliceSizesFromProto(
+                  buffer, indices, {1, 2}, /*operand_count=*/3),
+              internal_error("should have 4 operands but sees 3"));
+
+  // Fewer slice sizes than the operand shapes require.
+  constexpr absl::string_view kTooFewSliceSizes =
+      "proto_index < proto.dynamic_slice_sizes_size()";
+  EXPECT_THAT(InPlaceCollectivePermuteSliceSizesFromProto(buffer, indices, {1}),
+              internal_error(kTooFewSliceSizes));
+  EXPECT_THAT(InPlaceCollectivePermuteSliceSizesFromProto(buffer, two_indices,
+                                                          {1, 2, 3}),
+              internal_error(kTooFewSliceSizes));
+  EXPECT_THAT(InPlaceCollectivePermuteSliceSizesFromProto(
+                  buffer, ShapeUtil::MakeTupleShape({nil, nil}), {1}),
+              internal_error(kTooFewSliceSizes));
+  EXPECT_THAT(InPlaceCollectivePermuteSliceSizesFromProto(buffers, two_indices,
+                                                          {1, 2, 3}),
+              internal_error(kTooFewSliceSizes));
+  EXPECT_THAT(
+      InPlaceCollectivePermuteSliceSizesFromProto(
+          buffers, ShapeUtil::MakeTupleShape({two_indices, two_indices}),
+          {1, 2, 3, 4, 5, 6, 7}),
+      internal_error(kTooFewSliceSizes));
+
+  // Start indices that are not non-empty tuples.
+  constexpr absl::string_view kInvalidStartIndices = "invalid start indices";
+  EXPECT_THAT(
+      InPlaceCollectivePermuteSliceSizesFromProto(buffer, index, {1, 2}),
+      internal_error(kInvalidStartIndices));
+  EXPECT_THAT(InPlaceCollectivePermuteSliceSizesFromProto(buffer, nil, {1, 2}),
+              internal_error(kInvalidStartIndices));
+  EXPECT_THAT(InPlaceCollectivePermuteSliceSizesFromProto(buffers, indices,
+                                                          {1, 2, 3, 4}),
+              internal_error(kInvalidStartIndices));
+  EXPECT_THAT(InPlaceCollectivePermuteSliceSizesFromProto(
+                  buffers, ShapeUtil::MakeTupleShape({nil, nil}), {1, 2, 3, 4}),
+              internal_error(kInvalidStartIndices));
+
+  // Start indices for fewer buffers than there are (both single-slice and
+  // multi-slice).
+  EXPECT_THAT(InPlaceCollectivePermuteSliceSizesFromProto(
+                  buffers, ShapeUtil::MakeTupleShape({indices}), {1, 2, 3, 4}),
+              internal_error(kInvalidStartIndices));
+  EXPECT_THAT(InPlaceCollectivePermuteSliceSizesFromProto(
+                  buffers, ShapeUtil::MakeTupleShape({two_indices}),
+                  {1, 2, 3, 4, 5, 6, 7, 8}),
+              internal_error(kInvalidStartIndices));
+
+  // Mismatched slice counts or nesting across buffers.
+  EXPECT_THAT(InPlaceCollectivePermuteSliceSizesFromProto(
+                  buffers,
+                  ShapeUtil::MakeTupleShape(
+                      {ShapeUtil::MakeTupleShape({indices}), two_indices}),
+                  {1, 2, 3, 4, 5, 6}),
+              internal_error(kInvalidStartIndices));
+  EXPECT_THAT(InPlaceCollectivePermuteSliceSizesFromProto(
+                  buffers,
+                  ShapeUtil::MakeTupleShape(
+                      {two_indices, ShapeUtil::MakeTupleShape({indices})}),
+                  {1, 2, 3, 4, 5, 6}),
+              internal_error(kInvalidStartIndices));
+  EXPECT_THAT(InPlaceCollectivePermuteSliceSizesFromProto(
+                  buffers, ShapeUtil::MakeTupleShape({indices, two_indices}),
+                  {1, 2, 3, 4, 5, 6}),
+              internal_error(kInvalidStartIndices));
+
+  // Surplus dynamic_slice_sizes entries.
+  EXPECT_THAT(
+      InPlaceCollectivePermuteSliceSizesFromProto(buffer, indices, {1, 2, 3}),
+      internal_error("invalid dynamic slice sizes"));
+
+  // Buffers that are not arrays.
+  EXPECT_THAT(InPlaceCollectivePermuteSliceSizesFromProto(
+                  ShapeUtil::MakeTokenShape(), indices, {1, 2}),
+              internal_error("invalid input buffer"));
+  EXPECT_THAT(InPlaceCollectivePermuteSliceSizesFromProto(
+                  ShapeUtil::MakeTupleShape({buffers}),
+                  ShapeUtil::MakeTupleShape({indices}), {1, 2}),
+              internal_error("invalid input buffers"));
+}
+
 TEST_F(HloInstructionTest,
        AsyncUpdatePreservesOutputToOperandAliasingRoundTrip) {
   constexpr absl::string_view kHloString = R"(
@@ -1156,5 +1791,540 @@ ENTRY %main (p0: f32[10]) -> f32[10] {
             async_update->output_operand_aliasing());
 }
 
+TEST_F(HloInstructionTest,
+       CreateFromProtoPreservesCalledComputationForAsyncUpdateAndDone) {
+  constexpr absl::string_view kHloString = R"hlo(
+HloModule CrossBoundaryAsyncRoundTrip
+
+%async_computation (param_0: f32[10]) -> f32[10] {
+  %param_0 = f32[10] parameter(0)
+  ROOT %neg = f32[10] negate(%param_0)
+}, execution_thread="custom_thread"
+
+ENTRY %main (ctx0: ((f32[10]), f32[10], u32[]), ctx1: ((f32[10]), f32[10], u32[]), p: f32[10]) -> (((f32[10]), f32[10], u32[]), f32[10], f32[10]) {
+  %ctx0 = ((f32[10]), f32[10], u32[]) parameter(0)
+  %ctx1 = ((f32[10]), f32[10], u32[]) parameter(1)
+  %p = f32[10] parameter(2)
+  %cross_update = ((f32[10]), f32[10], u32[]) async-update(%ctx0), calls=%async_computation
+  %cross_done = f32[10] async-done(%ctx1), calls=%async_computation
+  %same_start = ((f32[10]), f32[10], u32[]) async-start(%p), calls=%async_computation, async_execution_thread="custom_thread"
+  %same_update = ((f32[10]), f32[10], u32[]) async-update(%same_start)
+  %same_done = f32[10] async-done(%same_update)
+  ROOT %out = (((f32[10]), f32[10], u32[]), f32[10], f32[10]) tuple(%cross_update, %cross_done, %same_done)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHloString));
+
+  HloModuleProto proto = module->ToProto();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> roundtrip_module,
+                       HloModule::CreateFromProto(proto, module->config()));
+
+  const HloComputation* rt_async_comp =
+      roundtrip_module->GetComputationWithName("async_computation");
+  ASSERT_NE(rt_async_comp, nullptr);
+
+  const HloInstruction* rt_cross_update =
+      FindInstruction(roundtrip_module.get(), "cross_update");
+  ASSERT_NE(rt_cross_update, nullptr);
+  EXPECT_THAT(rt_cross_update->called_computations(),
+              ElementsAre(rt_async_comp));
+  EXPECT_EQ(rt_cross_update->async_wrapped_computation(), rt_async_comp);
+  EXPECT_EQ(rt_cross_update->async_wrapped_opcode(), HloOpcode::kNegate);
+  EXPECT_EQ(rt_cross_update->async_execution_thread(), "custom_thread");
+
+  const HloInstruction* rt_cross_done =
+      FindInstruction(roundtrip_module.get(), "cross_done");
+  ASSERT_NE(rt_cross_done, nullptr);
+  EXPECT_THAT(rt_cross_done->called_computations(), ElementsAre(rt_async_comp));
+  EXPECT_EQ(rt_cross_done->async_wrapped_computation(), rt_async_comp);
+  EXPECT_EQ(rt_cross_done->async_wrapped_opcode(), HloOpcode::kNegate);
+  EXPECT_EQ(rt_cross_done->async_execution_thread(), "custom_thread");
+
+  const HloInstruction* rt_same_update =
+      FindInstruction(roundtrip_module.get(), "same_update");
+  ASSERT_NE(rt_same_update, nullptr);
+  EXPECT_THAT(rt_same_update->called_computations(), IsEmpty());
+  EXPECT_EQ(rt_same_update->async_wrapped_computation(), rt_async_comp);
+
+  const HloInstruction* rt_same_done =
+      FindInstruction(roundtrip_module.get(), "same_done");
+  ASSERT_NE(rt_same_done, nullptr);
+  EXPECT_THAT(rt_same_done->called_computations(), IsEmpty());
+  EXPECT_EQ(rt_same_done->async_wrapped_computation(), rt_async_comp);
+}
+
+TEST_F(HloInstructionTest,
+       CreateFromProtoRejectsMultipleCalledComputationsForAsyncUpdateAndDone) {
+  constexpr absl::string_view kHloString = R"hlo(
+HloModule InvalidAsyncCalledComputations
+
+%async_computation (param_0: f32[10]) -> f32[10] {
+  %param_0 = f32[10] parameter(0)
+  ROOT %neg = f32[10] negate(%param_0)
+}
+
+ENTRY %main (ctx0: ((f32[10]), f32[10], u32[]), ctx1: ((f32[10]), f32[10], u32[])) -> (((f32[10]), f32[10], u32[]), f32[10]) {
+  %ctx0 = ((f32[10]), f32[10], u32[]) parameter(0)
+  %ctx1 = ((f32[10]), f32[10], u32[]) parameter(1)
+  %cross_update = ((f32[10]), f32[10], u32[]) async-update(%ctx0), calls=%async_computation
+  %cross_done = f32[10] async-done(%ctx1), calls=%async_computation
+  ROOT %out = (((f32[10]), f32[10], u32[]), f32[10]) tuple(%cross_update, %cross_done)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHloString));
+
+  for (absl::string_view target_name : {"cross_update", "cross_done"}) {
+    HloModuleProto proto = module->ToProto();
+    bool mutated = false;
+    for (auto& comp : *proto.mutable_computations()) {
+      for (auto& inst : *comp.mutable_instructions()) {
+        if (inst.name() == target_name) {
+          ASSERT_EQ(inst.called_computation_ids_size(), 1);
+          inst.add_called_computation_ids(inst.called_computation_ids(0));
+          mutated = true;
+        }
+      }
+    }
+    ASSERT_TRUE(mutated);
+    EXPECT_THAT(HloModule::CreateFromProto(proto, module->config()),
+                StatusIs(absl::StatusCode::kInternal,
+                         HasSubstr("at most one called computation")));
+  }
+}
+
+TEST_F(HloInstructionTest,
+       CreateFromProtoRejectsMalformedAsyncCalledComputationsWithoutCrashing) {
+  constexpr absl::string_view kHloString = R"hlo(
+HloModule MalformedAsyncCalledComputations
+
+%async_computation (param_0: f32[10]) -> f32[10] {
+  %param_0 = f32[10] parameter(0)
+  ROOT %neg = f32[10] negate(%param_0)
+}
+
+ENTRY %main (ctx0: ((f32[10]), f32[10], u32[])) -> f32[10] {
+  %ctx0 = ((f32[10]), f32[10], u32[]) parameter(0)
+  %update0 = ((f32[10]), f32[10], u32[]) async-update(%ctx0), calls=%async_computation
+  %update1 = ((f32[10]), f32[10], u32[]) async-update(%update0)
+  ROOT %done = f32[10] async-done(%update1)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHloString));
+
+  // Case 1: Upstream async-update has no wrapped computation, while a
+  // downstream async-update or async-done explicitly attaches one.
+  for (absl::string_view downstream_name : {"update1", "done"}) {
+    HloModuleProto proto = module->ToProto();
+    int64_t async_comp_id = -1;
+    bool cleared_update0 = false;
+    bool set_downstream = false;
+    for (auto& comp : *proto.mutable_computations()) {
+      for (auto& inst : *comp.mutable_instructions()) {
+        if (inst.name() == "update0") {
+          ASSERT_EQ(inst.called_computation_ids_size(), 1);
+          async_comp_id = inst.called_computation_ids(0);
+          inst.clear_called_computation_ids();
+          cleared_update0 = true;
+        }
+      }
+    }
+    ASSERT_TRUE(cleared_update0);
+    for (auto& comp : *proto.mutable_computations()) {
+      for (auto& inst : *comp.mutable_instructions()) {
+        if (inst.name() == downstream_name) {
+          inst.add_called_computation_ids(async_comp_id);
+          set_downstream = true;
+        }
+      }
+    }
+    ASSERT_TRUE(set_downstream);
+    EXPECT_THAT(HloModule::CreateFromProto(proto, module->config()),
+                StatusIs(absl::StatusCode::kInternal,
+                         HasSubstr("should have nullptr")));
+  }
+
+  // Case 2: 64-bit called_computation_id whose lower 32 bits match an existing
+  // computation ID must be rejected cleanly instead of throwing out_of_range.
+  {
+    HloModuleProto proto = module->ToProto();
+    bool mutated = false;
+    for (auto& comp : *proto.mutable_computations()) {
+      for (auto& inst : *comp.mutable_instructions()) {
+        if (inst.name() == "update0") {
+          ASSERT_EQ(inst.called_computation_ids_size(), 1);
+          int64_t valid_id = inst.called_computation_ids(0);
+          inst.set_called_computation_ids(0, valid_id | (int64_t{1} << 32));
+          mutated = true;
+        }
+      }
+    }
+    ASSERT_TRUE(mutated);
+    EXPECT_THAT(HloModule::CreateFromProto(proto, module->config()),
+                StatusIs(absl::StatusCode::kInternal,
+                         HasSubstr("references invalid computation id")));
+  }
+}
+
+TEST_F(HloInstructionTest, DefuseRelaysControlDependencies) {
+  constexpr absl::string_view kHloString = R"(
+HloModule DefuseControlDeps
+
+%fused_comp (p: f32[8]) -> f32[8] {
+  %p = f32[8] parameter(0)
+  %cp = f32[8] copy(%p)
+  ROOT %bc = f32[8] bitcast(%cp)
+}
+
+ENTRY %main (x: f32[8], y: f32[8]) -> f32[8] {
+  %x = f32[8] parameter(0)
+  %y = f32[8] parameter(1)
+  %ctrl_pred = f32[8] negate(%y)
+  %fus = f32[8] fusion(%x), kind=kLoop, calls=%fused_comp, control-predecessors={%ctrl_pred}
+  ROOT %out = f32[8] add(%fus, %ctrl_pred), control-predecessors={%fus}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloString));
+  HloComputation* entry = module->entry_computation();
+  HloInstruction* ctrl_pred = entry->GetInstructionWithName("ctrl_pred");
+  HloInstruction* fus = entry->GetInstructionWithName("fus");
+  HloInstruction* out = entry->GetInstructionWithName("out");
+  ASSERT_OK(fus->Defuse());
+  HloInstruction* defused_root = out->mutable_operand(0);
+  ASSERT_EQ(defused_root->opcode(), HloOpcode::kBitcast);
+  HloInstruction* defused_copy = defused_root->mutable_operand(0);
+  ASSERT_EQ(defused_copy->opcode(), HloOpcode::kCopy);
+  EXPECT_THAT(defused_copy->control_predecessors(),
+              ::testing::ElementsAre(ctrl_pred));
+  EXPECT_THAT(out->control_predecessors(),
+              ::testing::ElementsAre(defused_root));
+}
+
+TEST_F(HloInstructionTest, DefusePreservesControlDependencies) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+fused {
+  p = f32[8,16] parameter(0)
+  c = f32[8,16] copy(p)
+  ROOT b = f32[128] bitcast(c)
+}
+
+ENTRY e {
+  p0 = f32[8,16] parameter(0)
+  before = f32[8,16] negate(p0)
+  fus = f32[128] fusion(p0), kind=kLoop, calls=fused, control-predecessors={before}
+  after = f32[8,16] exponential(p0), control-predecessors={fus}
+  ROOT t = (f32[8,16], f32[128], f32[8,16]) tuple(before, fus, after)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  HloInstruction* fus = FindInstruction(module.get(), "fus");
+  HloInstruction* before = FindInstruction(module.get(), "before");
+  HloInstruction* after = FindInstruction(module.get(), "after");
+  ASSERT_OK(fus->Defuse());
+
+  HloInstruction* root = module->entry_computation()->root_instruction();
+  HloInstruction* defused_root = root->mutable_operand(1);
+  ASSERT_EQ(defused_root->opcode(), HloOpcode::kBitcast);
+  HloInstruction* defused_copy = defused_root->mutable_operand(0);
+  ASSERT_EQ(defused_copy->opcode(), HloOpcode::kCopy);
+  EXPECT_THAT(before->control_successors(),
+              ::testing::UnorderedElementsAre(defused_copy, defused_root));
+  EXPECT_THAT(defused_root->control_successors(),
+              ::testing::ElementsAre(after));
+}
+
+TEST_F(HloInstructionTest, NestedAsyncStartPreservesExecutionThread) {
+  constexpr absl::string_view kHloString = R"(
+HloModule NestedAsyncThreads
+
+%inner_comp (p0: f32[8]) -> f32[8] {
+  %p0 = f32[8] parameter(0)
+  ROOT %neg = f32[8] negate(%p0)
+}, execution_thread="inner_thread"
+
+%fused_comp (fp0: f32[8]) -> f32[8] {
+  %fp0 = f32[8] parameter(0)
+  %inner_start = ((f32[8]), f32[8]) call-start(%fp0),
+    to_apply=%inner_comp, async_execution_thread="inner_thread"
+  %inner_done = f32[8] call-done(%inner_start)
+  ROOT %add = f32[8] add(%fp0, %inner_done)
+}
+
+%outer_async_comp (ap0: f32[8]) -> f32[8] {
+  %ap0 = f32[8] parameter(0)
+  ROOT %fus = f32[8] fusion(%ap0), kind=kCustom, calls=%fused_comp
+}
+
+ENTRY %main (x: f32[8]) -> f32[8] {
+  %x = f32[8] parameter(0)
+  %outer_start = ((f32[8]), f32[8]) async-start(%x), calls=%outer_async_comp
+  ROOT %outer_done = f32[8] async-done(%outer_start)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloString));
+
+  auto verify_threads = [](const HloModule& m) {
+    const HloInstruction* outer_done =
+        m.entry_computation()->root_instruction();
+    const HloInstruction* outer_start = outer_done->operand(0);
+    EXPECT_EQ(outer_start->async_execution_thread(),
+              HloInstruction::kMainExecutionThread);
+    EXPECT_EQ(outer_start->async_wrapped_computation()->execution_thread(),
+              HloInstruction::kMainExecutionThread);
+
+    const HloInstruction* fus = outer_start->async_wrapped_instruction();
+    const HloComputation* fused_comp = fus->fused_instructions_computation();
+    EXPECT_EQ(fused_comp->execution_thread(),
+              HloInstruction::kMainExecutionThread);
+
+    const HloInstruction* inner_done =
+        fused_comp->root_instruction()->operand(1);
+    const HloInstruction* inner_start = inner_done->operand(0);
+    EXPECT_EQ(inner_start->async_execution_thread(), "inner_thread");
+    EXPECT_EQ(inner_done->async_execution_thread(), "inner_thread");
+    EXPECT_EQ(inner_start->async_wrapped_computation()->execution_thread(),
+              "inner_thread");
+    EXPECT_EQ(inner_start->async_wrapped_instruction()
+                  ->to_apply()
+                  ->execution_thread(),
+              "inner_thread");
+  };
+
+  verify_threads(*module);
+
+  std::unique_ptr<HloModule> cloned = module->Clone();
+  verify_threads(*cloned);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> roundtrip,
+      HloModule::CreateFromProto(module->ToProto(), module->config()));
+  verify_threads(*roundtrip);
+
+  HloInstruction* cloned_fus = cloned->entry_computation()
+                                   ->root_instruction()
+                                   ->mutable_operand(0)
+                                   ->async_wrapped_instruction();
+  Cast<HloCallableInstruction>(cloned_fus)
+      ->RecursivelySetComputationsThreadName("parallel");
+  EXPECT_EQ(cloned_fus->fused_instructions_computation()->execution_thread(),
+            "parallel");
+  const HloInstruction* cloned_inner_start =
+      cloned_fus->fused_instructions_computation()
+          ->root_instruction()
+          ->operand(1)
+          ->operand(0);
+  EXPECT_EQ(cloned_inner_start->async_execution_thread(), "inner_thread");
+  EXPECT_EQ(cloned_inner_start->async_wrapped_computation()->execution_thread(),
+            "inner_thread");
+
+  HloInstruction* outer_done = module->entry_computation()->root_instruction();
+  HloInstruction* outer_start = outer_done->mutable_operand(0);
+  outer_start->set_async_execution_thread("parallel");
+  outer_done->set_async_execution_thread("parallel");
+  EXPECT_EQ(outer_start->async_wrapped_instruction()
+                ->fused_instructions_computation()
+                ->execution_thread(),
+            "parallel");
+  const HloInstruction* inner_start = outer_start->async_wrapped_instruction()
+                                          ->fused_instructions_computation()
+                                          ->root_instruction()
+                                          ->operand(1)
+                                          ->operand(0);
+  EXPECT_EQ(inner_start->async_execution_thread(), "inner_thread");
+  EXPECT_EQ(inner_start->async_wrapped_computation()->execution_thread(),
+            "inner_thread");
+}
+
+TEST_F(HloInstructionTest, ReplaceAllUsesWithDifferentShapeAllUsers) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[4] parameter(0)
+  p1 = f32[2,2] parameter(1)
+  n0 = f32[4] negate(p0)
+  n1 = f32[4] negate(p0)
+  n2 = f32[4] negate(p0)
+  n3 = f32[4] negate(p0)
+  n4 = f32[4] negate(p0)
+  ROOT t = (f32[4], f32[4], f32[4], f32[4], f32[4]) tuple(n0, n1, n2, n3, n4)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHlo));
+  HloComputation* entry = module->entry_computation();
+  HloInstruction* p0 = entry->parameter_instruction(0);
+  HloInstruction* p1 = entry->parameter_instruction(1);
+  HloInstruction* n0 = FindInstruction(module.get(), "n0");
+  HloInstruction* n1 = FindInstruction(module.get(), "n1");
+  HloInstruction* n2 = FindInstruction(module.get(), "n2");
+  HloInstruction* n3 = FindInstruction(module.get(), "n3");
+  HloInstruction* n4 = FindInstruction(module.get(), "n4");
+  const std::vector<HloInstruction*> all_users = {n0, n1, n2, n3, n4};
+
+  ASSERT_OK(p0->ReplaceAllUsesWithDifferentShape(p1));
+  EXPECT_THAT(p0->users(), IsEmpty());
+  EXPECT_THAT(p1->users(), UnorderedElementsAre(n0, n1, n2, n3, n4));
+  EXPECT_THAT(all_users,
+              Each(Property(&HloInstruction::operands, ElementsAre(p1))));
+}
+
+TEST_F(HloInstructionTest, ReplaceAllUsesWithDifferentShapeSpanSubsetOfUsers) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[4] parameter(0)
+  p1 = f32[2,2] parameter(1)
+  n0 = f32[4] negate(p0)
+  n1 = f32[4] negate(p0)
+  n2 = f32[4] negate(p0)
+  n3 = f32[4] negate(p0)
+  n4 = f32[4] negate(p0)
+  ROOT t = (f32[4], f32[4], f32[4], f32[4], f32[4]) tuple(n0, n1, n2, n3, n4)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHlo));
+  HloComputation* entry = module->entry_computation();
+  HloInstruction* p0 = entry->parameter_instruction(0);
+  HloInstruction* p1 = entry->parameter_instruction(1);
+  HloInstruction* n0 = FindInstruction(module.get(), "n0");
+  HloInstruction* n1 = FindInstruction(module.get(), "n1");
+  HloInstruction* n2 = FindInstruction(module.get(), "n2");
+  HloInstruction* n3 = FindInstruction(module.get(), "n3");
+  HloInstruction* n4 = FindInstruction(module.get(), "n4");
+
+  ASSERT_OK(p0->ReplaceAllUsesWithDifferentShape({n0, n1}, p1));
+  EXPECT_THAT(p0->users(), UnorderedElementsAre(n2, n3, n4));
+  EXPECT_THAT(p1->users(), UnorderedElementsAre(n0, n1));
+  EXPECT_THAT(std::vector<HloInstruction*>({n0, n1}),
+              Each(Property(&HloInstruction::operands, ElementsAre(p1))));
+  EXPECT_THAT(std::vector<HloInstruction*>({n2, n3, n4}),
+              Each(Property(&HloInstruction::operands, ElementsAre(p0))));
+}
+
+TEST_F(HloInstructionTest, ReplaceAllUsesWithDifferentShapeSpanManyUsers) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[4] parameter(0)
+  p1 = f32[2,2] parameter(1)
+  n0 = f32[4] negate(p0)
+  n1 = f32[4] negate(p0)
+  n2 = f32[4] negate(p0)
+  n3 = f32[4] negate(p0)
+  n4 = f32[4] negate(p0)
+  ROOT t = (f32[4], f32[4], f32[4], f32[4], f32[4]) tuple(n0, n1, n2, n3, n4)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHlo));
+  HloComputation* entry = module->entry_computation();
+  HloInstruction* p0 = entry->parameter_instruction(0);
+  HloInstruction* p1 = entry->parameter_instruction(1);
+  HloInstruction* n0 = FindInstruction(module.get(), "n0");
+  HloInstruction* n1 = FindInstruction(module.get(), "n1");
+  HloInstruction* n2 = FindInstruction(module.get(), "n2");
+  HloInstruction* n3 = FindInstruction(module.get(), "n3");
+  HloInstruction* n4 = FindInstruction(module.get(), "n4");
+  const std::vector<HloInstruction*> all_users = {n0, n1, n2, n3, n4};
+
+  ASSERT_OK(p0->ReplaceAllUsesWithDifferentShape(p0->users(), p1));
+  EXPECT_THAT(p0->users(), IsEmpty());
+  EXPECT_THAT(p1->users(), UnorderedElementsAre(n0, n1, n2, n3, n4));
+  EXPECT_THAT(all_users,
+              Each(Property(&HloInstruction::operands, ElementsAre(p1))));
+}
+
+TEST_F(HloInstructionTest, DefuseMultiOperandFusion) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+fused_comp {
+  fp0 = f32[4] parameter(0)
+  fp1 = f32[4] parameter(1)
+  fp2 = f32[4] parameter(2)
+  fadd = f32[4] add(fp0, fp1)
+  ftup = (f32[4], f32[4], f32[4]) tuple(fadd, fp1, fp2)
+  fgte = f32[4] get-tuple-element(ftup), index=2
+  ROOT froot = ((f32[4], f32[4], f32[4]), f32[4]) tuple(ftup, fgte)
+}
+
+ENTRY e {
+  p0 = f32[4] parameter(0)
+  p1 = f32[4] parameter(1)
+  p2 = f32[4] parameter(2)
+  ROOT fus = ((f32[4], f32[4], f32[4]), f32[4]) fusion(p0, p1, p2), kind=kLoop, calls=fused_comp
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* entry = module->entry_computation();
+  HloInstruction* p0 = entry->parameter_instruction(0);
+  HloInstruction* p1 = entry->parameter_instruction(1);
+  HloInstruction* p2 = entry->parameter_instruction(2);
+  HloInstruction* fus = entry->root_instruction();
+
+  ASSERT_OK(fus->Defuse());
+
+  HloInstruction* defused_root = entry->root_instruction();
+  ASSERT_EQ(defused_root->opcode(), HloOpcode::kTuple);
+  ASSERT_EQ(defused_root->operand_count(), 2);
+
+  const HloInstruction* defused_ftup = defused_root->operand(0);
+  const HloInstruction* defused_fgte = defused_root->operand(1);
+  ASSERT_EQ(defused_ftup->opcode(), HloOpcode::kTuple);
+  ASSERT_EQ(defused_fgte->opcode(), HloOpcode::kGetTupleElement);
+  EXPECT_THAT(defused_fgte->operands(), ::testing::ElementsAre(defused_ftup));
+
+  ASSERT_EQ(defused_ftup->operand_count(), 3);
+  const HloInstruction* defused_fadd = defused_ftup->operand(0);
+  EXPECT_EQ(defused_fadd->opcode(), HloOpcode::kAdd);
+  EXPECT_THAT(defused_fadd->operands(), ::testing::ElementsAre(p0, p1));
+  EXPECT_THAT(defused_ftup->operands(),
+              ::testing::ElementsAre(defused_fadd, p1, p2));
+}
+
+TEST_F(HloInstructionTest, FuseInstructionRemovesDuplicateOperandSlots) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+fused_comp {
+  p0 = f32[8] parameter(0)
+  p1 = f32[8] parameter(1)
+  p2 = f32[8] parameter(2)
+  sum = f32[8] add(p0, p1)
+  ROOT out = f32[8] multiply(sum, p2)
+}
+
+ENTRY e {
+  p0 = f32[8] parameter(0)
+  p1 = f32[8] parameter(1)
+  neg = f32[8] negate(p0)
+  ROOT fusion = f32[8] fusion(neg, neg, p1), kind=kLoop, calls=fused_comp
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* entry = module->entry_computation();
+  HloInstruction* neg = FindInstruction(module.get(), "neg");
+  HloInstruction* fusion = entry->root_instruction();
+
+  fusion->FuseInstruction(neg);
+  ASSERT_OK(entry->RemoveInstruction(neg));
+
+  EXPECT_THAT(fusion->operands(), ElementsAre(entry->parameter_instruction(1),
+                                              entry->parameter_instruction(0)));
+  const HloInstruction* root = fusion->fused_expression_root();
+  EXPECT_EQ(root->operand(1), fusion->fused_parameter(0));
+  EXPECT_EQ(root->operand(0)->operand(0), root->operand(0)->operand(1));
+  EXPECT_EQ(root->operand(0)->operand(0)->opcode(), HloOpcode::kNegate);
+}
 }  // namespace
 }  // namespace xla

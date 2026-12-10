@@ -34,6 +34,7 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -66,6 +67,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/transforms/passes.h"
 #include "xla/codegen/xtile/codegen/dot_algorithms.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
+#include "xla/codegen/xtile/ir/xtile_ops.h"
 #include "xla/hlo/translate/mhlo_to_hlo/attribute_exporter.h"
 #include "xla/service/algorithm_util.h"
 #include "xla/tsl/platform/errors.h"
@@ -367,9 +369,12 @@ class LowerReduce : public mlir::OpRewritePattern<stablehlo::ReduceOp> {
 
     mlir::IRMapping combine_mapping;
     for (std::size_t i = 0; i < num_inputs; ++i) {
-      combine_mapping.map(old_block.getArgument(i), res_tensors[i]);
+      // Argument i is the accumulator, argument num_inputs + i is the current
+      // element. The tt.reduce result plays the role of the element here, the
+      // init value the role of the accumulator.
+      combine_mapping.map(old_block.getArgument(i), broadcasted_inits[i]);
       combine_mapping.map(old_block.getArgument(num_inputs + i),
-                          broadcasted_inits[i]);
+                          res_tensors[i]);
     }
 
     for (mlir::Operation& body_op : old_block.without_terminator()) {
@@ -468,7 +473,8 @@ class LowerReduce : public mlir::OpRewritePattern<stablehlo::ReduceOp> {
       }
 
       triton_reduce_op = ttir::ReduceOp::create(
-          rewriter, op.getLoc(), step_result_types, current_vals, axis);
+          rewriter, op.getLoc(), step_result_types, current_vals, axis,
+          ttir::InThreadReductionAttr{});
 
       BuildTritonReduceBlock(op, old_block, triton_reduce_op.getCombineOp(),
                              rewriter);
@@ -558,6 +564,10 @@ struct TritonPrecisionSpec {
   ::xla::PrecisionConfig::Algorithm algorithm;
   // Encodes `tt.dot`'s `inputPrecision` attribute.
   ttir::InputPrecision ttir_input_precision;
+  mlir::stablehlo::Precision lhs_operand_precision =
+      mlir::stablehlo::Precision::DEFAULT;
+  mlir::stablehlo::Precision rhs_operand_precision =
+      mlir::stablehlo::Precision::DEFAULT;
 };
 
 mlir::Type ElementType(mlir::Value v) { return mlir::getElementTypeOrSelf(v); }
@@ -580,10 +590,13 @@ absl::StatusOr<Value> EmitDotAlgUnset(
   Value acc = dot_operands.accumulator;
 
   int max_num_imprecise_acc = 0;
-  if (ElementType(lhs).isFloat(8) || ElementType(rhs).isFloat(8)) {
-    // For fp8 dots, disable accumulator promotion to mimick cuBLAS. It may make
-    // sense to enable frequent accumulator promotion at higher matmul
-    // precisions set in the config.
+  if ((ElementType(lhs).isFloat(8) || ElementType(rhs).isFloat(8)) &&
+      precision_spec.lhs_operand_precision !=
+          mlir::stablehlo::Precision::HIGHEST &&
+      precision_spec.rhs_operand_precision !=
+          mlir::stablehlo::Precision::HIGHEST) {
+    // For fp8 dots with default precision, disable accumulator promotion to
+    // mimic cuBLAS fast accumulation; HIGHEST keeps max_num_imprecise_acc = 0.
     max_num_imprecise_acc = std::numeric_limits<int>::max();
   }
 
@@ -601,10 +614,13 @@ absl::StatusOr<Value> EmitRegularDot(
   Value rhs = dot_operands.rhs;
 
   int max_num_imprecise_acc = 0;
-  if (ElementType(lhs).isFloat(8) || ElementType(rhs).isFloat(8)) {
-    // For fp8 dots, disable accumulator promotion to mimick cuBLAS. It may make
-    // sense to enable frequent accumulator promotion at higher matmul
-    // precisions set in the config.
+  if ((ElementType(lhs).isFloat(8) || ElementType(rhs).isFloat(8)) &&
+      precision_spec.lhs_operand_precision !=
+          mlir::stablehlo::Precision::HIGHEST &&
+      precision_spec.rhs_operand_precision !=
+          mlir::stablehlo::Precision::HIGHEST) {
+    // For fp8 dots with default precision, disable accumulator promotion to
+    // mimic cuBLAS fast accumulation; HIGHEST keeps max_num_imprecise_acc = 0.
     max_num_imprecise_acc = std::numeric_limits<int>::max();
   }
 
@@ -958,8 +974,8 @@ LogicalResult RewriteDotGeneralToTritonDot(mlir::PatternRewriter& rewriter,
     ttir_input_precision = InferFpDotPrecision(precision_spec);
   }
 
-  TritonPrecisionSpec triton_precision_spec{*hlo_algorithm,
-                                            ttir_input_precision};
+  TritonPrecisionSpec triton_precision_spec{
+      *hlo_algorithm, ttir_input_precision, lhs_precision, rhs_precision};
   absl::StatusOr<Value> triton_dot_op =
       (*algorithm_emitter)(builder, dot_operands, triton_precision_spec);
   if (!triton_dot_op.ok()) {
@@ -1030,6 +1046,128 @@ class LowerDotGeneral : public mlir::OpRewritePattern<stablehlo::DotGeneralOp> {
   bool warp_specialization_allowed_;
 };
 
+// Reverses `value` along dimension `dim` using a butterfly network
+// (https://en.wikipedia.org/wiki/Butterfly_network) of XOR-reductions, similar
+// to `tl.flip` in Triton's `triton/language/standard.py`.
+//
+// `value` must have a RankedTensorType with a signless integer element type and
+// a power-of-2 dimension size >= 2 along `dim` (with 0 <= dim < rank). The
+// returned value has the same type as `value`.
+Value EmitReverseAlongDim(mlir::ImplicitLocOpBuilder& builder, Value value,
+                          int64_t dim) {
+  auto tensor_type = mlir::cast<RankedTensorType>(value.getType());
+  Type int_type = tensor_type.getElementType();
+  ArrayRef<int64_t> shape = tensor_type.getShape();
+  unsigned steps = llvm::Log2_64(shape[dim]);
+
+  // Split dimension `dim` of size 2^steps into `steps` dimensions of size 2.
+  SmallVector<int64_t> expanded_shape;
+  expanded_shape.reserve(shape.size() - 1 + steps);
+  expanded_shape.append(shape.begin(), shape.begin() + dim);
+  expanded_shape.append(steps, 2);
+  expanded_shape.append(shape.begin() + dim + 1, shape.end());
+
+  RankedTensorType expanded_type =
+      RankedTensorType::get(expanded_shape, int_type);
+  if (expanded_type != tensor_type) {
+    value = ttir::ReshapeOp::create(builder, expanded_type, value);
+  }
+
+  // Swap [a, b] -> [b, a] along each binary axis via y = y ^ xor_reduce(y).
+  Location loc = builder.getLoc();
+  for (unsigned i = 0; i < steps; ++i) {
+    int32_t axis = static_cast<int32_t>(dim + i);
+    auto reduce_op = ttir::ReduceOp::create(builder, ValueRange{value}, axis);
+    {
+      mlir::OpBuilder::InsertionGuard guard(builder);
+      mlir::Block* block = builder.createBlock(
+          &reduce_op.getCombineOp(), reduce_op.getCombineOp().begin(),
+          {int_type, int_type}, {loc, loc});
+      Value combined = arith::XOrIOp::create(builder, block->getArgument(0),
+                                             block->getArgument(1));
+      ttir::ReduceReturnOp::create(builder, combined);
+    }
+    Value reduced = reduce_op.getResult().front();
+    Value broadcasted;
+    if (expanded_shape.size() == 1) {
+      broadcasted = ttir::SplatOp::create(builder, expanded_type, reduced);
+    } else {
+      Value expanded = ttir::ExpandDimsOp::create(builder, reduced, axis);
+      broadcasted = ttir::BroadcastOp::create(builder, expanded_type, expanded);
+    }
+    value = arith::XOrIOp::create(builder, value, broadcasted);
+  }
+
+  if (expanded_type != tensor_type) {
+    value = ttir::ReshapeOp::create(builder, tensor_type, value);
+  }
+  return value;
+}
+
+class LowerReverse : public mlir::OpRewritePattern<stablehlo::ReverseOp> {
+ public:
+  using OpRewritePattern::OpRewritePattern;
+
+ private:
+  mlir::LogicalResult matchAndRewrite(
+      stablehlo::ReverseOp op, mlir::PatternRewriter& rewriter) const override {
+    mlir::ImplicitLocOpBuilder builder(op.getLoc(), rewriter);
+    Value operand = op.getOperand();
+    RankedTensorType tensor_type = op.getType();
+
+    Type elem_type = tensor_type.getElementType();
+    if (elem_type.isUnsignedInteger()) {
+      return rewriter.notifyMatchFailure(
+          op, "unsigned integer types are not supported");
+    }
+    ArrayRef<int64_t> shape = tensor_type.getShape();
+    SmallVector<int64_t> dims_to_flip;
+    for (int64_t dim : op.getDimensions()) {
+      if (shape[dim] == 1) {
+        continue;
+      }
+      if (shape[dim] < 2 || !llvm::isPowerOf2_64(shape[dim])) {
+        return rewriter.notifyMatchFailure(
+            op, "reverse dimension size must be a power of 2");
+      }
+      dims_to_flip.push_back(dim);
+    }
+    if (dims_to_flip.empty()) {
+      rewriter.replaceOp(op, operand);
+      return mlir::success();
+    }
+
+    unsigned bitwidth = elem_type.getIntOrFloatBitWidth();
+    if (bitwidth != 1 && bitwidth != 8 && bitwidth != 16 && bitwidth != 32 &&
+        bitwidth != 64) {
+      return rewriter.notifyMatchFailure(
+          op, "unsupported element bitwidth for reverse");
+    }
+
+    // Use a signless integer type of width >= 8 so XOR-reductions are bit-exact
+    // (preserving NaNs, -0.0, infinities) and avoid i1 shuffle issues.
+    Type int_type = rewriter.getIntegerType(bitwidth == 1 ? 8 : bitwidth);
+    RankedTensorType int_tensor_type = tensor_type.clone(int_type);
+    Value value = operand;
+    if (bitwidth == 1) {
+      value = arith::ExtUIOp::create(builder, int_tensor_type, value);
+    } else if (elem_type != int_type) {
+      value = ttir::BitcastOp::create(builder, int_tensor_type, value);
+    }
+
+    for (int64_t dim : dims_to_flip) {
+      value = EmitReverseAlongDim(builder, value, dim);
+    }
+    if (bitwidth == 1) {
+      value = arith::TruncIOp::create(builder, tensor_type, value);
+    } else if (elem_type != int_type) {
+      value = ttir::BitcastOp::create(builder, tensor_type, value);
+    }
+    rewriter.replaceOp(op, value);
+    return mlir::success();
+  }
+};
+
 class LowerAllGather : public mlir::OpRewritePattern<stablehlo::AllGatherOp> {
  public:
   using OpRewritePattern::OpRewritePattern;
@@ -1039,6 +1177,18 @@ class LowerAllGather : public mlir::OpRewritePattern<stablehlo::AllGatherOp> {
       stablehlo::AllGatherOp op,
       mlir::PatternRewriter& rewriter) const override {
     return ::xla::gpu::RewriteAllGather(op, rewriter);
+  }
+};
+
+class LowerAllToAll : public mlir::OpRewritePattern<stablehlo::AllToAllOp> {
+ public:
+  using OpRewritePattern::OpRewritePattern;
+
+ private:
+  mlir::LogicalResult matchAndRewrite(
+      stablehlo::AllToAllOp op,
+      mlir::PatternRewriter& rewriter) const override {
+    return ::xla::gpu::RewriteAllToAll(op, rewriter);
   }
 };
 
@@ -1054,6 +1204,19 @@ class LowerAllReduce : public mlir::OpRewritePattern<stablehlo::AllReduceOp> {
   }
 };
 
+class LowerReduceScatter
+    : public mlir::OpRewritePattern<::xla::xtile::ReduceScatterOp> {
+ public:
+  using OpRewritePattern::OpRewritePattern;
+
+ private:
+  mlir::LogicalResult matchAndRewrite(
+      ::xla::xtile::ReduceScatterOp op,
+      mlir::PatternRewriter& rewriter) const override {
+    return ::xla::gpu::RewriteReduceScatter(op, rewriter);
+  }
+};
+
 class StableHLOLowerToTritonPass
     : public impl::StableHLOLowerToTritonPassBase<StableHLOLowerToTritonPass> {
  public:
@@ -1066,7 +1229,8 @@ class StableHLOLowerToTritonPass
     {
       mlir::RewritePatternSet patterns(mlir_context);
       patterns.add<LowerTranspose, LowerIotaToMakeRange, LowerBroadcastInDim,
-                   LowerReduce, LowerReshape, LowerAllGather, LowerAllReduce>(
+                   LowerReduce, LowerReshape, LowerReverse, LowerAllGather,
+                   LowerAllToAll, LowerAllReduce, LowerReduceScatter>(
           mlir_context);
       patterns.add<CanonicalizeDotGeneral>(mlir_context);
       patterns.add<LowerDotGeneral>(mlir_context, warp_specialization_allowed_);

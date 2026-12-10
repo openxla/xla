@@ -19,8 +19,9 @@ load("@bazel_skylib//rules:expand_template.bzl", "expand_template")
 # copybara:comment_begin(oss-only)
 load("@llvm_linux_x86_64//:version.bzl", _llvm_version = "VERSION")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@xla//third_party/rules_python/python:py_binary.bzl", "py_binary")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
-load("//xla:pytype.bzl", "pytype_strict_binary", "pytype_strict_library")
 load("//xla/tsl:tsl.bzl", "if_oss")
 
 _LLVM_REPO_NAME = "llvm{}_linux_x86_64".format(_llvm_version)
@@ -33,9 +34,10 @@ package(
     licenses = ["notice"],
 )
 
-pytype_strict_library(
+py_library(
     name = "change_detector",
     srcs = ["change_detector.py"],
+    type_checking = True,
 )
 
 py_test(
@@ -48,9 +50,10 @@ py_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "bazel_diff",
     srcs = ["bazel_diff.py"],
+    type_checking = True,
     deps = [
         ":change_detector",
     ],
@@ -67,24 +70,64 @@ py_test(
     ],
 )
 
-pytype_strict_binary(
-    name = "build",
+py_library(
+    name = "bep_annotations",
+    srcs = ["bep_annotations.py"],
+    type_checking = True,
+)
+
+py_test(
+    name = "bep_annotations_test",
+    srcs = ["bep_annotations_test.py"],
+    deps = [
+        ":bep_annotations",
+        "@absl_py//absl/testing:absltest",
+    ],
+)
+
+py_library(
+    name = "build_lib",
     srcs = ["build.py"],
+    type_checking = True,
     deps = [
         ":bazel_diff",
+        ":bep_annotations",
         ":change_detector",
     ],
 )
 
-pytype_strict_library(
+py_binary(
+    name = "build",
+    srcs = ["build.py"],
+    type_checking = True,
+    deps = [
+        ":bazel_diff",
+        ":bep_annotations",
+        ":change_detector",
+    ],
+)
+
+py_test(
+    name = "build_test",
+    srcs = ["build_test.py"],
+    deps = [
+        ":bep_annotations",
+        ":build_lib",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_library(
     name = "clang_tidy_diff_lib",
     srcs = ["clang_tidy_diff.py"],
+    type_checking = True,
     deps = [
         "//build_tools/lint:diff_parser",
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "clang_tidy_diff",
     srcs = ["clang_tidy_diff.py"],
     data = if_oss([
@@ -92,6 +135,7 @@ pytype_strict_binary(
     ]),
     main = "clang_tidy_diff.py",
     tags = ["manual"],
+    type_checking = True,
     deps = [
         ":clang_tidy_diff_lib",
     ],
@@ -178,4 +222,24 @@ sh_binary(
 sh_binary(
     name = "run_clang_tidy",
     srcs = ["run_clang_tidy.sh"],
+)
+
+sh_binary(
+    name = "asan_wrapper",
+    srcs = ["asan_wrapper.sh"],
+    data = if_oss([
+        "@{}//:bin/llvm-symbolizer".format(_LLVM_REPO_NAME),  # buildifier: disable=platform-specific-binaries
+        "@{}//:distro_libs".format(_LLVM_REPO_NAME),  # buildifier: disable=platform-specific-binaries
+        "@{}//:rt_asan".format(_LLVM_REPO_NAME),  # buildifier: disable=platform-specific-binaries
+    ]),
+    tags = [
+        "manual",
+        "notap",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+sh_binary(
+    name = "run_asan",
+    srcs = ["run_asan.sh"],
 )

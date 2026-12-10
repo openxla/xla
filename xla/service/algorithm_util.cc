@@ -251,11 +251,14 @@ bool IsSupportedByCudnn(PrecisionConfig::Algorithm algorithm) {
   }
 }
 
-bool IsSupportedByElementalIrEmitter(PrecisionConfig::Algorithm algorithm) {
+bool IsSupportedByElementalDotEmitter(PrecisionConfig::Algorithm algorithm) {
   switch (algorithm) {
     // Probably more can be added.
     case PrecisionConfig::ALG_DOT_BF16_BF16_F32:
+    case PrecisionConfig::ALG_DOT_F16_F16_F16:
+    case PrecisionConfig::ALG_DOT_F16_F16_F32:
     case PrecisionConfig::ALG_DOT_F32_F32_F32:
+    case PrecisionConfig::ALG_DOT_F64_F64_F64:
     case PrecisionConfig::ALG_UNSET:
       return true;
     default:
@@ -289,6 +292,10 @@ bool IsSupportedDotAlgorithmOnGpu(
 
   const bool is_sycl = gpu_compute_capability.IsOneAPI();
 
+  const bool has_nanoo_fp8_support =
+      gpu_compute_capability.IsRocm() &&
+      gpu_compute_capability.rocm_compute_capability()->has_nanoo_fp8_support();
+
   switch (algorithm) {
     case PrecisionConfig::ALG_DOT_ANY_F8_ANY_F8_F32:
     case PrecisionConfig::ALG_DOT_ANY_F8_ANY_F8_F32_FAST_ACCUM:
@@ -297,7 +304,8 @@ bool IsSupportedDotAlgorithmOnGpu(
       }
       if (output_storage_type != BF16 && output_storage_type != F16 &&
           output_storage_type != F32 && output_storage_type != F8E4M3FN &&
-          output_storage_type != F8E5M2) {
+          output_storage_type != F8E5M2 && output_storage_type != F8E4M3FNUZ &&
+          output_storage_type != F8E5M2FNUZ) {
         return false;
       }
       // Other F8 types are actually not supported by NVIDIA GPUs.
@@ -309,7 +317,25 @@ bool IsSupportedDotAlgorithmOnGpu(
           (rhs_storage_type == F8E5M2 || rhs_storage_type == F8E4M3FN)) {
         return true;
       }
+      // FNUZ types support (ROCm)
+      if (has_nanoo_fp8_support) {
+        if (lhs_storage_type == F8E5M2FNUZ && rhs_storage_type == F8E4M3FNUZ) {
+          return true;
+        }
+        if (lhs_storage_type == F8E4M3FNUZ &&
+            (rhs_storage_type == F8E5M2FNUZ ||
+             rhs_storage_type == F8E4M3FNUZ)) {
+          return true;
+        }
+      }
       return false;
+    case PrecisionConfig::ALG_DOT_BF16_BF16_FP8X3:
+    case PrecisionConfig::ALG_DOT_BF16_BF16_FP8X4:
+      // DotAlgorithmRewriter lowers these to F8E4M3FN dots run by cuBLASLt.
+      return is_cuda_ge_ada &&
+             (lhs_storage_type == BF16 || lhs_storage_type == F32) &&
+             (rhs_storage_type == BF16 || rhs_storage_type == F32) &&
+             (output_storage_type == BF16 || output_storage_type == F32);
     case PrecisionConfig::ALG_DOT_F16_F16_F32:
       return lhs_storage_type == rhs_storage_type && lhs_storage_type == F16 &&
              (output_storage_type == F16 || output_storage_type == F32);

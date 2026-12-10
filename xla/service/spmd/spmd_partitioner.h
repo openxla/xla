@@ -42,6 +42,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/ir/replica_group.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
+#include "xla/hlo/pass/hlo_pass_options.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/literal.h"
 #include "xla/service/call_graph.h"
@@ -82,7 +83,7 @@ struct SpmdPartitionerOptions {
   bool bidirectional_windowed_einsum = false;
 
   // Whether the entry computations' signature could change after partitioning.
-  bool allow_module_signature_change = false;
+  bool allow_module_signature_change = true;
 
   // Whether the entry computations' layout signature could change after
   // partitioning.
@@ -150,6 +151,9 @@ struct SpmdPartitionerOptions {
   bool need_resolve_conflicts = true;
 };
 
+SpmdPartitionerOptions SpmdPartitionerOptionsFromHloPassOptions(
+    const HloPassOptions& options);
+
 // Class to wrap the computation builder to capture information during SPMD
 // transformation.
 class SpmdBuilder : public HloComputation::Builder {
@@ -171,6 +175,8 @@ class SpmdBuilder : public HloComputation::Builder {
     visiting_hlo_ = hlo;
     instructions_[hlo];
   }
+
+  const HloInstruction* visiting_hlo() const { return visiting_hlo_; }
 
   // Wrapper of queries to broadcast_dims_.
   std::optional<const absl::flat_hash_set<int64_t>*> BroadcastDimsForCreatedHlo(
@@ -241,6 +247,9 @@ struct SPMDCollectiveOpsCreator {
       const CollectiveDeviceListBase& partition_subgroups, int64_t channel_id,
       int64_t all_gather_dimension)>
       create_all_gather;
+
+  ~SPMDCollectiveOpsCreator();
+  SPMDCollectiveOpsCreator& operator=(const SPMDCollectiveOpsCreator&);
 };
 
 // Create a default SPMDCollectiveOpsCreator.
@@ -398,7 +407,8 @@ class SpmdPartitioner : public HloModulePass {
       }
     }
     return hlo->opcode() == HloOpcode::kInfeed ||
-           hlo->opcode() == HloOpcode::kOutfeed;
+           hlo->opcode() == HloOpcode::kOutfeed ||
+           hlo->opcode() == HloOpcode::kRngGetAndUpdateState;
   }
 
   // Preprocesses the graph to simplify some communication patterns. E.g., merge
@@ -446,11 +456,18 @@ class PartitionedHlo {
   };
   // A cache for resharding each partitioned HLO.
   struct ReshardCache {
+    struct WindowReshardCacheEntry {
+      HloSharding sharding;
+      Window window;
+      const HloInstruction* pad_value;
+      bool mask_invalid_region;
+      bool force_mask_in_compact;
+      absl::flat_hash_map<std::string, std::string> frontend_attributes;
+      WindowedInputShardReturnValue result;
+    };
     struct PerHloCache {
       absl::flat_hash_map<HloSharding, PartitionedHlo> reshard_cache;
-      std::vector<
-          std::tuple<HloSharding, Window, WindowedInputShardReturnValue>>
-          window_reshard_cache;
+      std::vector<WindowReshardCacheEntry> window_reshard_cache;
     };
     // Use absl::node_hash_map for pointer stability.
     absl::node_hash_map<HloInstruction*, PerHloCache> per_hlo_cache;
@@ -460,6 +477,13 @@ class PartitionedHlo {
         groupd_caches;
   };
   struct PartitioningState {
+    PartitioningState();
+    ~PartitioningState();
+    PartitioningState(const PartitioningState&);
+    PartitioningState(PartitioningState&&) noexcept;
+    PartitioningState& operator=(const PartitioningState&);
+    PartitioningState& operator=(PartitioningState&&) noexcept;
+
     SpmdBuilder* b;
     HloModule* module;
     int64_t num_replicas;
@@ -469,23 +493,15 @@ class PartitionedHlo {
     ReshardCache* reshard_cache;
     SpmdPartitioner* partitioner;
   };
-  PartitionedHlo(HloInstruction* hlo, Shape base_shape, PartitioningState state)
-      : hlo_(hlo), base_shape_(base_shape), state_(std::move(state)) {}
+  PartitionedHlo(HloInstruction* hlo, Shape base_shape,
+                 PartitioningState state);
+  ~PartitionedHlo();
+  PartitionedHlo(PartitionedHlo&& other) noexcept;
+  PartitionedHlo(const PartitionedHlo& other);
+  PartitionedHlo& operator=(PartitionedHlo&& other) noexcept;
+  PartitionedHlo& operator=(const PartitionedHlo& other);
 
-  PartitionedHlo(PartitionedHlo&& other) = default;
-  PartitionedHlo(const PartitionedHlo& other) = default;
-
-  PartitionedHlo& operator=(PartitionedHlo&& other) = default;
-  PartitionedHlo& operator=(const PartitionedHlo& other) = default;
-
-  PartitionedHlo CloneWithNewHlo(HloInstruction* hlo) const {
-    PartitionedHlo new_phlo = *this;
-    new_phlo.hlo_ = hlo;
-    if (!hlo->has_sharding() && hlo_->has_sharding()) {
-      hlo->copy_sharding(hlo_);
-    }
-    return new_phlo;
-  }
+  PartitionedHlo CloneWithNewHlo(HloInstruction* hlo) const;
 
   // Reshards the current SPMD instruction to a new sharding with optional
   // specified pad value used during resharding. Could only modify the reshard
@@ -579,40 +595,47 @@ class PartitionedHlo {
   // Try to perform complicated reshard handling by splitting a big reshard into
   // multiple reshards using that can be handled directly.
   std::optional<PartitionedHlo> TryComplexReshardHandling(
-      const HloSharding& target) const;
+      const HloSharding& target,
+      const std::optional<Literal>& pad_value = std::nullopt) const;
 
   // Helper function to reshard the tensor using AllToAll (instead of the
   // default of Replicate followed by Slice).
   PartitionedHlo ReshardWithAllToAll(
       const HloSharding& target,
       absl::Span<const std::pair<int64_t, int64_t>> source_target_dims,
-      bool try_multiple_source_target_dims = true) const;
+      bool try_multiple_source_target_dims = true,
+      const std::optional<Literal>& pad_value = std::nullopt) const;
 
   // Called by ReshardWithAllToAll if try_multiple_source_target_dims is true.
   // Try to handle multiple source and target dims in a single AllToAll.
   PartitionedHlo TryMultipleSourceTargetDims(
       const HloSharding& target,
-      absl::Span<const std::pair<int64_t, int64_t>> source_target_dims) const;
+      absl::Span<const std::pair<int64_t, int64_t>> source_target_dims,
+      const std::optional<Literal>& pad_value = std::nullopt) const;
 
   // Helper function to reshard the tensor using CollectivePermute.
   PartitionedHlo ReshardWithCollectivePermute(const HloSharding& target) const;
 
   // Helper function to reshard to partial replicate using AllGather.
   std::optional<PartitionedHlo> ReshardToPartialReplicateWithAllGather(
-      const HloSharding& target) const;
+      const HloSharding& target,
+      const std::optional<Literal>& pad_value = std::nullopt) const;
 
   // Helper function to reshard from partial replicate using DynamicSlice.
   std::optional<PartitionedHlo> ReshardFromPartialReplicateWithDynamicSlice(
-      const HloSharding& target) const;
+      const HloSharding& target,
+      const std::optional<Literal>& pad_value = std::nullopt) const;
 
   // Helper function to reshard from partial replicate using AllToAll.
   std::optional<PartitionedHlo> ReshardPartialReplicateWithAllToAll(
-      const HloSharding& target) const;
+      const HloSharding& target,
+      const std::optional<Literal>& pad_value = std::nullopt) const;
 
   // Helper function to reshard when manual subgroup status differs between
   // source and target.
   std::optional<PartitionedHlo> TryReshardWithManualSubgroup(
-      const HloSharding& target) const;
+      const HloSharding& target,
+      const std::optional<Literal>& pad_value = std::nullopt) const;
 
   // SPMD instruction.
   HloInstruction* hlo_;
@@ -753,9 +776,11 @@ class SpmdPartitioningVisitor : public DfsHloVisitorWithDefault {
   absl::Status HandleReshape(HloInstruction* hlo) override;
   absl::Status HandleReverse(HloInstruction* hlo) override;
   absl::Status HandleRng(HloInstruction* hlo) override;
+  absl::Status HandleRngGetAndUpdateState(HloInstruction* hlo) override;
   absl::Status HandleScan(HloInstruction* hlo) override;
   absl::Status HandleScatter(HloInstruction* hlo) override;
   absl::Status HandleSelectAndScatter(HloInstruction* hlo) override;
+  absl::Status HandleShuffle(HloInstruction* hlo) override;
   absl::Status HandleSlice(HloInstruction* hlo) override;
   absl::Status HandleSort(HloInstruction* hlo) override;
   absl::Status HandleTranspose(HloInstruction* hlo) override;
@@ -786,7 +811,7 @@ class SpmdPartitioningVisitor : public DfsHloVisitorWithDefault {
 
   // Returns the PartitionedHlo that corresponds to the original hlo.
   PartitionedHlo& GetPartitionedHlo(const HloInstruction* hlo) {
-    CHECK_EQ(partitioned_instructions_.count(hlo), 1);
+    CHECK(partitioned_instructions_.contains(hlo));
     return partitioned_instructions_.find(hlo)->second;
   }
 
@@ -795,12 +820,7 @@ class SpmdPartitioningVisitor : public DfsHloVisitorWithDefault {
                          PartitionedHlo&& partitioned_hlo);
 
   // Convenient wrapper that creates PartitionedHlo from `new_hlo`.
-  void SetPartitionedHlo(const HloInstruction* hlo, HloInstruction* new_hlo) {
-    new_hlo->set_sharding(hlo->sharding());
-    SetPartitionedHlo(
-        hlo, PartitionedHlo(new_hlo, hlo->shape(), MakePartitioningState()));
-    changed_ = true;
-  }
+  void SetPartitionedHlo(const HloInstruction* hlo, HloInstruction* new_hlo);
 
   // Convenient wrapper that creates PartitionedHlo from the result of the func
   // and maps it to the given original hlo.
@@ -977,16 +997,45 @@ class SpmdPartitioningVisitor : public DfsHloVisitorWithDefault {
       HloInstruction* hlo, const HloInstruction* input_tensor,
       const HloInstruction* update_tensor);
 
+  // Writes `piece_update_tensor` into `current_input` at `piece_dus_starts`.
+  // `current_input` is the partitioned `hlo->shape()`, or, if `region_shape`
+  // is given, a region of it with that (unpartitioned) shape, which the
+  // starts are then relative to.
   absl::StatusOr<HloInstruction*> ProcessUpdatePiece(
       HloInstruction* hlo, const HloInstruction* input_tensor,
       const HloInstruction* piece_update_tensor,
-      std::vector<int64_t> piece_dus_starts, HloInstruction* current_input);
+      std::vector<int64_t> piece_dus_starts, HloInstruction* current_input,
+      const Shape* region_shape = nullptr);
 
   absl::StatusOr<HloInstruction*> ProcessUpdatePieceExtractOperand(
       HloInstruction* hlo, const HloInstruction* input_tensor,
       const HloInstruction* piece_update_tensor,
       std::vector<int64_t> piece_dus_starts, HloInstruction* current_input,
       HloInstruction* zeroElemOp);
+
+  // For an update that is a chain of single-use elementwise ops over slices
+  // (and scalar broadcasts), builds the chain at the shard shape of the
+  // target directly from the slices' operands, as
+  // ProcessUpdatePieceExtractOperand does for a single slice: a slice at the
+  // update's own window then costs no communication at all, and the rows
+  // outside the window are computed and masked away. Returns nullptr when a
+  // leaf cannot be expanded; `any_comm_free` reports whether some slice was
+  // expanded without communication.
+  absl::StatusOr<HloInstruction*> ExpandElementwiseUpdate(
+      HloInstruction* hlo, const HloInstruction* input_tensor,
+      const HloInstruction* update,
+      const std::vector<int64_t>& piece_dus_starts,
+      HloInstruction* current_input, HloInstruction* zeroElemOp,
+      const absl::flat_hash_set<const HloInstruction*>& chain,
+      absl::flat_hash_map<const HloInstruction*, HloInstruction*>& memo,
+      bool* any_comm_free);
+
+  // Whether expanding `slice` to the target of `hlo` at `piece_dus_starts`
+  // moves no data between shards (it is aligned with the window on every
+  // partitioned dimension).
+  bool IsSliceExpansionCommunicationFree(
+      const HloInstruction* hlo, const HloInstruction* leaf,
+      const std::vector<int64_t>& piece_dus_starts) const;
 
   // Handler for operations with no conflicts.
   // go/keep-sorted start

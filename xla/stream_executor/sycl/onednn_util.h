@@ -22,6 +22,7 @@ limitations under the License.
 #include "dnnl.hpp"
 #include "dnnl_sycl.hpp"
 #include "tsl/platform/str_util.h"
+#include "xla/tsl/protobuf/dnn.pb.h"
 #include "xla/tsl/util/env_var.h"
 #include "xla/xla_data.pb.h"
 
@@ -34,7 +35,14 @@ dnnl::memory::dims ComputeRowMajorStrides(
     const dnnl::memory::dims& dims_tf_order);
 
 // Thread-safe cache of oneDNN engines per SYCL queue.
+// TODO(intel-tf): Look up the engine by the queue's device ordinal with
+// GetEngineForDevice, so compile time and run time share one engine per device.
 dnnl::engine FindOrCreateEngine(::sycl::queue* stream);
+
+// Returns the oneDNN engine for a device in the SYCL device pool, on the
+// pool's shared context. The compiler sizes workspaces with it, so it sees the
+// same device and context as the engine of a stream on that device.
+absl::StatusOr<dnnl::engine> GetEngineForDevice(int device_ordinal);
 
 // Reads XLA_FP32_MATH_MODE environment variable (fp32/tf32/bf32).
 // Returns corresponding dnnl::fpmath_mode. Fatal error if unsupported.
@@ -49,6 +57,10 @@ dnnl::memory CreateDnnlMemory(const dnnl::memory::desc& md,
 // Converts XLA primitive type to oneDNN data type.
 absl::StatusOr<dnnl::memory::data_type> ToOneDnnDataType(
     xla::PrimitiveType xla_type);
+
+// Converts DNN protobuf data type to oneDNN data type.
+absl::StatusOr<dnnl::memory::data_type> ToOneDnnDataType(
+    dnn::DataType dnn_type);
 }  // namespace sycl
 }  // namespace stream_executor
 #endif  // XLA_STREAM_EXECUTOR_SYCL_ONEDNN_UTIL_H_

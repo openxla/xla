@@ -37,9 +37,9 @@ limitations under the License.
 
 namespace xla {
 
+// Satisfied if `T` is a protobuf message type.
 template <typename T>
-using EnableIfProto = typename std::enable_if_t<
-    std::is_base_of<tsl::protobuf::Message, T>::value>;
+concept IsProtoMessage = std::is_base_of_v<tsl::protobuf::Message, T>;
 
 // Returns a string representation of a proto in the format used by
 // HloInstruction::raw_backend_config_string.
@@ -75,18 +75,16 @@ class BackendConfigWrapper {
   BackendConfigWrapper() = default;
   explicit BackendConfigWrapper(std::string raw_string);
   explicit BackendConfigWrapper(const tsl::protobuf::Message& proto)
-      : proto_(CloneBackendConfigProto(&proto)) {}
+      : proto_(CloneBackendConfigProto(&proto)), empty_(proto_ == nullptr) {}
   BackendConfigWrapper(const BackendConfigWrapper& other) {
     absl::MutexLock other_lock{other.mutex_};
     proto_ = CloneBackendConfigProto(other.proto_.get());
     raw_string_ = other.raw_string_;
+    empty_ = proto_ == nullptr && raw_string_.empty();
   }
 
   BackendConfigWrapper& operator=(BackendConfigWrapper&& other);
   bool operator==(const BackendConfigWrapper& other) const;
-  bool operator!=(const BackendConfigWrapper& other) const {
-    return !(*this == other);
-  }
 
   // Returns a reference to the raw string that corresponds to this backend
   // config.
@@ -104,22 +102,13 @@ class BackendConfigWrapper {
   }
   absl::Status GetProto(tsl::protobuf::Message* output_proto) const;
 
-  // Type trait to check if a type has the mutable_custom_call_metadata method.
-  template <typename T, typename = void>
-  struct has_mutable_custom_call_metadata : std::false_type {};
-
-  template <typename T>
-  struct has_mutable_custom_call_metadata<
-      T,
-      std::void_t<decltype(std::declval<T>().mutable_custom_call_metadata())>>
-      : std::true_type {};
-
   // Applies a function `fn` to the underlying proto. The function receives a
   // mutable pointer to a proto of type `ConfigProto`.
   //
   // If there is no proto initialized, will try to initialize from the
   // raw_string_. If raw_string_ is also empty, will return an error.
-  template <typename ConfigProto, EnableIfProto<ConfigProto>* = nullptr>
+  template <typename ConfigProto>
+    requires IsProtoMessage<ConfigProto>
   absl::Status ApplyFnOnProto(
       const std::function<absl::Status(ConfigProto*)>& fn) {
     absl::WriterMutexLock lock{mutex_};
@@ -135,7 +124,9 @@ class BackendConfigWrapper {
         // If the proto is unparsable, move the raw string to the custom call
         // metadata field. This preserves the original string for lowering
         // emitters that might depend on it.
-        if constexpr (has_mutable_custom_call_metadata<ConfigProto>::value) {
+        if constexpr (requires(ConfigProto* config) {
+                        config->mutable_custom_call_metadata();
+                      }) {
           auto* custom_call_metadata = proto->mutable_custom_call_metadata();
           custom_call_metadata->set_metadata(raw_string_);
           VLOG(1) << "Moving the unparsable backend config " << raw_string_
@@ -153,10 +144,7 @@ class BackendConfigWrapper {
     return status;
   }
 
-  bool empty() const {
-    absl::MutexLock lock{mutex_};
-    return proto_ == nullptr && raw_string_.empty();
-  }
+  bool empty() const { return empty_; }
 
  private:
   const std::string& GetRawStringWithoutMutex() const
@@ -172,6 +160,11 @@ class BackendConfigWrapper {
   mutable std::unique_ptr<tsl::protobuf::Message> proto_
       ABSL_GUARDED_BY(mutex_);
   mutable std::string raw_string_ ABSL_GUARDED_BY(mutex_);
+  // Cached emptiness state. Because none of the lazy-caching or mutation
+  // methods (GetRawString, GetProto, ApplyFnOnProto) can transition a wrapper
+  // between empty and non-empty, this only changes during construction and
+  // move-assignment and can be read without locking `mutex_`.
+  bool empty_ = true;
 };
 
 class HloInstruction;

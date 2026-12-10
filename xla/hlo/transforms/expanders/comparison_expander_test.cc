@@ -23,6 +23,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "xla/comparison_util.h"
 #include "xla/hlo/evaluator/hlo_evaluator.h"
@@ -33,6 +34,7 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/tests/literal_test_util.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace {
@@ -116,6 +118,54 @@ ENTRY main {
   EXPECT_EQ(root->opcode(), HloOpcode::kCompare);
   EXPECT_EQ(root->comparison_direction(), ComparisonDirection::kLt);
   EXPECT_EQ(root->comparison_order(), ComparisonOrder::kPartial);
+}
+
+TEST_F(ComparisonExpanderTest, ExtraFilterSkipsExpansion) {
+  constexpr absl::string_view kHloText = R"(
+HloModule test
+ENTRY main {
+  p0 = f32[8] parameter(0)
+  p1 = f32[8] parameter(1)
+  ROOT cmp = pred[8] compare(p0, p1), direction=LT, order=WEAK
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnVerifiedModule(kHloText));
+  ComparisonExpander expander(
+      /*expand_via_upcast=*/{},
+      /*extra_filter=*/[](const HloInstruction* instr) {
+        return instr->comparison_order() != ComparisonOrder::kWeak;
+      });
+  TF_ASSERT_OK_AND_ASSIGN(bool changed, expander.Run(module.get()));
+  EXPECT_FALSE(changed);
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_EQ(root->opcode(), HloOpcode::kCompare);
+  EXPECT_EQ(root->comparison_order(), ComparisonOrder::kWeak);
+}
+
+TEST_F(ComparisonExpanderTest, ExpandTotalOrderUnsignedFloat) {
+  constexpr absl::string_view kHloText = R"(
+HloModule test
+ENTRY main {
+  p0 = f8e5m3fnu[8] parameter(0)
+  p1 = f8e5m3fnu[8] parameter(1)
+  ROOT cmp = pred[8] compare(p0, p1), direction=LT, order=TOTAL
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnVerifiedModule(kHloText));
+  ComparisonExpander expander;
+  TF_ASSERT_OK_AND_ASSIGN(bool changed, expander.Run(module.get()));
+  EXPECT_TRUE(changed);
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_EQ(root->opcode(), HloOpcode::kCompare);
+  EXPECT_EQ(root->comparison_direction(), ComparisonDirection::kLt);
+  EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kBitcastConvert);
+  EXPECT_EQ(root->operand(0)->shape().element_type(), U8);
+  EXPECT_EQ(root->operand(1)->opcode(), HloOpcode::kBitcastConvert);
+  EXPECT_EQ(root->operand(1)->shape().element_type(), U8);
 }
 
 }  // namespace

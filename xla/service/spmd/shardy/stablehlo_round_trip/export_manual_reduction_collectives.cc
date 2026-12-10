@@ -24,10 +24,13 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/strings/string_view.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/CommandLine.h"
+#include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -115,14 +118,26 @@ Value createFullyManualComputation(
     std::function<Value(mlir::BlockArgument arg, OpBuilder& blockBuilder,
                         RankedTensorType paddedGlobalType)>
         bodyPopulator) {
-  SmallVector<mlir::StringAttr> manualAxes;
-  manualAxes.reserve(mesh.getAxes().size());
+  SmallVector<AxisRefAttr> allMeshAxes;
+  allMeshAxes.reserve(mesh.getAxes().size());
   for (sdy::MeshAxisAttr axis : mesh.getAxes()) {
-    manualAxes.push_back(builder.getStringAttr(axis.getName()));
+    allMeshAxes.push_back(
+        AxisRefAttr::get(builder.getContext(), axis.getName()));
   }
+  SmallVector<AxisRefAttr> boundManualAxes;
+  if (mlir::Block* block = builder.getInsertionBlock()) {
+    for (mlir::Operation* parentOp = block->getParentOp(); parentOp != nullptr;
+         parentOp = parentOp->getParentOp()) {
+      if (auto parentManual = mlir::dyn_cast<ManualComputationOp>(parentOp)) {
+        llvm::append_range(boundManualAxes, parentManual.getManualAxes());
+      }
+    }
+  }
+  SmallVector<AxisRefAttr> manualAxes =
+      sdy::getAxisSetDiff(allMeshAxes, boundManualAxes, mesh);
   TensorShardingAttr inSharding = sdy::getOrCreateSharding(input, mesh);
   if (!unreducedAxes.empty()) {
-    inSharding = inSharding.replaceUnreducedAxes(unreducedAxes);
+    inSharding = inSharding.replaceUnreducedAxes(unreducedAxes, reductionOp);
   }
 
   auto globalType = mlir::dyn_cast<RankedTensorType>(input.getType());
@@ -139,8 +154,8 @@ Value createFullyManualComputation(
     auto scalarType = RankedTensorType::get({}, globalType.getElementType());
     Value paddingVal = stablehlo::ConstantOp::create(
         builder, loc, mlir::DenseElementsAttr::get(scalarType, identityAttr));
-    manualInput = sdy::padHighSideToType(builder, loc, input, paddedGlobalType,
-                                         inSharding, paddingVal);
+    manualInput = sdy::padHighSideToType(loc, input, paddedGlobalType,
+                                         inSharding, builder, paddingVal);
   }
 
   auto op =
@@ -158,8 +173,8 @@ Value createFullyManualComputation(
       bodyPopulator(block.addArgument(localType, input.getLoc()), blockBuilder,
                     paddedGlobalType));
 
-  return sdy::sliceHighSideToType(builder, loc, op.getResult(0), globalType,
-                                  outSharding);
+  return sdy::sliceHighSideToType(loc, op.getResult(0), globalType, outSharding,
+                                  builder);
 }
 
 void convertAllReduce(sdy::AllReduceOp op, int64_t channelId,
@@ -315,45 +330,49 @@ void convertShardedToUnreduced(sdy::ShardedToUnreducedOp op,
         RankedTensorType outputType =
             outSharding.getLocalTensorType(paddedGlobalType, mesh);
 
-        Value zero = stablehlo::ConstantOp::create(
-            blockBuilder, loc,
-            blockBuilder.getZeroAttr(outputType.getElementType()));
+        Value zero = sdy::createZeroConstant(
+            loc, RankedTensorType::get({}, outputType.getElementType()),
+            blockBuilder);
         Value broadcast = stablehlo::BroadcastOp::create(
             blockBuilder, loc, outputType, zero, outputType.getShape());
 
         auto [axisCoordinates, axisSizes] =
             getAxesCoordinateAndSize(blockBuilder, loc, mesh);
 
+        bool useI64 = sdy::requires64BitIndex(outputType);
+        RankedTensorType offsetType = RankedTensorType::get(
+            {}, sdy::getIndexOrOffsetType(blockBuilder, useI64));
         SmallVector<Value> offsets;
         offsets.reserve(outputType.getRank());
-        Value zeroOffset = stablehlo::ConstantOp::create(
-            blockBuilder, loc, blockBuilder.getI32IntegerAttr(0));
+        Value zeroOffset =
+            sdy::createScalarIntConstant(loc, offsetType, 0, blockBuilder);
         for (int64_t dim = 0; dim < outputType.getRank(); ++dim) {
           if (op.getAxes()[dim].empty()) {
             offsets.push_back(zeroOffset);
             continue;
           }
 
-          Value offset, prevAxisSize;
+          Value offset;
           for (AxisRefAttr axis : op.getAxes()[dim].getValue()) {
             CHECK(!axis.getSubAxisInfo()) << "Sub-axes not supported in "
                                              "ShardedToUnreducedOp.";
             StringRef axisName = axis.getName();
-            if (prevAxisSize == nullptr) {
+            if (offset == nullptr) {
               offset = axisCoordinates[axisName];
             } else {
               offset = stablehlo::MulOp::create(blockBuilder, loc, offset,
-                                                prevAxisSize);
+                                                axisSizes[axisName]);
               offset = stablehlo::AddOp::create(blockBuilder, loc, offset,
                                                 axisCoordinates[axisName]);
             }
-
-            prevAxisSize = axisSizes[axisName];
           }
 
-          Value localDimSize = stablehlo::ConstantOp::create(
-              blockBuilder, loc,
-              blockBuilder.getI32IntegerAttr(inputType.getDimSize(dim)));
+          if (useI64) {
+            offset = stablehlo::ConvertOp::create(blockBuilder, loc, offsetType,
+                                                  offset);
+          }
+          Value localDimSize = sdy::createScalarIntConstant(
+              loc, offsetType, inputType.getDimSize(dim), blockBuilder);
           offset =
               stablehlo::MulOp::create(blockBuilder, loc, offset, localDimSize);
           offsets.push_back(offset);
@@ -403,8 +422,9 @@ void convertReplicatedToUnreduced(sdy::ReplicatedToUnreducedOp op,
         CHECK(pred != nullptr) << "No replicated-to-unreduced axes.";
 
         RankedTensorType type = mlir::cast<RankedTensorType>(arg.getType());
-        Value zeroVal = stablehlo::ConstantOp::create(
-            blockBuilder, loc, blockBuilder.getZeroAttr(type.getElementType()));
+        Value zeroVal = sdy::createZeroConstant(
+            loc, RankedTensorType::get({}, type.getElementType()),
+            blockBuilder);
         Value zeroBroadcast = stablehlo::BroadcastOp::create(
             blockBuilder, loc, type, zeroVal, type.getShape());
         return stablehlo::SelectOp::create(blockBuilder, loc, pred, arg,
@@ -441,7 +461,8 @@ void syncInOutUnreducedAxes(mlir::Operation* op) {
   }
 
   sdy::setSharding(
-      input, inSharding.replaceUnreducedAxes(outSharding.getUnreducedAxes()));
+      input, inSharding.replaceUnreducedAxes(outSharding.getUnreducedAxes(),
+                                             outSharding.getReductionOp()));
 }
 
 class StablehloExportManualReductionCollectivesPass

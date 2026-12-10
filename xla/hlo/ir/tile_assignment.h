@@ -18,6 +18,8 @@ limitations under the License.
 
 #include <array>
 #include <atomic>
+#include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
@@ -25,7 +27,6 @@ limitations under the License.
 #include <optional>
 #include <ostream>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -34,6 +35,7 @@ limitations under the License.
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/array.h"
@@ -56,6 +58,8 @@ class IotaTileAssignment {
   // Create a trivial (i.e. the device array is a trivial iota without reshape
   // and transpose) IotaTileAssignment with given dimensions.
   static IotaTileAssignment Create(absl::Span<const int64_t> dims);
+  static absl::StatusOr<IotaTileAssignment> TryCreate(
+      absl::Span<const int64_t> dims);
   // Creates an IotaTileAssignment canonicalizing `reshape_dims` and
   // `transpose_perm`. More specifically the tile assignment array is as if it
   // is produced by the following numpy code:
@@ -75,14 +79,31 @@ class IotaTileAssignment {
   static IotaTileAssignment Create(absl::Span<const int64_t> dims,
                                    absl::Span<const int64_t> reshape_dims,
                                    absl::Span<const int> transpose_perm);
+  static absl::StatusOr<IotaTileAssignment> TryCreate(
+      absl::Span<const int64_t> dims, absl::Span<const int64_t> reshape_dims,
+      absl::Span<const int> transpose_perm);
   static IotaTileAssignment Create(absl::Span<const int64_t> dims,
                                    const MeshProto::IotaTransform& transform);
+  // Same as above, but returns an error if `transform` is invalid for `dims`.
+  static absl::StatusOr<IotaTileAssignment> TryCreate(
+      absl::Span<const int64_t> dims,
+      const MeshProto::IotaTransform& transform);
 
   ~IotaTileAssignment() = default;
   IotaTileAssignment(const IotaTileAssignment& other);
-  IotaTileAssignment(IotaTileAssignment&& other) = default;
+  IotaTileAssignment(IotaTileAssignment&& other) noexcept
+      : ndims_(std::exchange(other.ndims_, 0)),
+        reshape_ndims_(std::exchange(other.reshape_ndims_, 0)),
+        storage_(std::move(other.storage_)) {}
   IotaTileAssignment& operator=(const IotaTileAssignment& other);
-  IotaTileAssignment& operator=(IotaTileAssignment&& other) = default;
+  IotaTileAssignment& operator=(IotaTileAssignment&& other) noexcept {
+    if (this != &other) {
+      ndims_ = std::exchange(other.ndims_, 0);
+      reshape_ndims_ = std::exchange(other.reshape_ndims_, 0);
+      storage_ = std::move(other.storage_);
+    }
+    return *this;
+  }
 
   bool operator==(const IotaTileAssignment& other) const {
     return dims() == other.dims() && reshape_dims() == other.reshape_dims() &&
@@ -130,8 +151,8 @@ class IotaTileAssignment {
 
  private:
   friend class TileAssignment;
-  static constexpr int kPerDimBytes = sizeof(int64_t);
-  static constexpr int kPerReshapeDimBytes = sizeof(int64_t) + sizeof(int);
+  static constexpr size_t kPerDimBytes = sizeof(int64_t);
+  static constexpr size_t kPerReshapeDimBytes = sizeof(int64_t) + sizeof(int);
 
   explicit IotaTileAssignment(absl::Span<const int64_t> dims,
                               absl::Span<const int64_t> reshape_dims,
@@ -156,8 +177,9 @@ class IotaTileAssignment {
         const_cast<const IotaTileAssignment*>(this)->transpose_perm_ptr());
   }
 
-  int size_bytes() const {
-    return ndims_ * kPerDimBytes + reshape_ndims_ * kPerReshapeDimBytes;
+  size_t size_bytes() const {
+    return static_cast<size_t>(ndims_) * kPerDimBytes +
+           static_cast<size_t>(reshape_ndims_) * kPerReshapeDimBytes;
   }
   int32_t ndims_;
   int32_t reshape_ndims_;
@@ -202,14 +224,10 @@ class TileAssignment {
   TileAssignment& operator=(TileAssignment&& other);
 
   bool operator==(const TileAssignment& other) const;
-  bool operator!=(const TileAssignment& other) const {
-    return !operator==(other);
-  }
   // Methods that mirrors those of xla::Array<int64_t>.
   template <typename... Dims>
-  typename std::enable_if_t<array_impl::pack_is_integral<Dims...>::value,
-                            int64_t>
-  operator()(Dims... dims) const {
+    requires(std::integral<Dims> && ...)
+  int64_t operator()(Dims... dims) const {
     DCHECK_EQ(sizeof...(dims), num_dimensions());
     std::array<int64_t, sizeof...(dims)> indexes{
         {static_cast<int64_t>(dims)...}};

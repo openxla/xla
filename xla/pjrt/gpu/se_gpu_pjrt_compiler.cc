@@ -115,8 +115,8 @@ absl::StatusOr<stream_executor::StreamExecutor*> GetStreamExecutor(
   const auto* gpu_client = dynamic_cast<const CommonPjRtClient*>(client);
   if (gpu_client != nullptr) {
     if (const auto* raw_gpu_client =
-            dynamic_cast<const PjRtStreamExecutorRawClient*>(
-                gpu_client->raw_client())) {
+            gpu_client->raw_client()
+                ->down_cast<const PjRtStreamExecutorRawClient>()) {
       return raw_gpu_client->client()->backend().default_stream_executor();
     }
   }
@@ -188,38 +188,35 @@ absl::StatusOr<GpuTopology> GetTopologyWithTargetConfig(
 }
 }  // namespace
 
-static absl::StatusOr<std::unique_ptr<PjRtExecutable>> CrossCompile(
+static absl::StatusOr<PjRtExecutableRef> CrossCompile(
     CommonPjRtClient* client, MaybeOwningMlirModule module,
     CompileOptions options, const PjRtTopologyDescription& target_topology) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                         client->GetTopologyDescription());
   PjRtStreamExecutorRawClient* raw_client = nullptr;
   if (client) {
-    raw_client =
-        dynamic_cast<PjRtStreamExecutorRawClient*>(client->raw_client());
+    raw_client = client->raw_client()->down_cast<PjRtStreamExecutorRawClient>();
   }
   return raw_client->CrossCompile(
       std::move(module), std::move(options), client->process_index(),
       client->key_value_store(), topology, target_topology);
 }
 
-static absl::StatusOr<std::unique_ptr<PjRtExecutable>> CrossCompile(
+static absl::StatusOr<PjRtExecutableRef> CrossCompile(
     CommonPjRtClient* client, const XlaComputation& computation,
     CompileOptions options, const PjRtTopologyDescription& target_topology) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                         client->GetTopologyDescription());
   PjRtStreamExecutorRawClient* raw_client = nullptr;
   if (client) {
-    raw_client =
-        dynamic_cast<PjRtStreamExecutorRawClient*>(client->raw_client());
+    raw_client = client->raw_client()->down_cast<PjRtStreamExecutorRawClient>();
   }
   return raw_client->CrossCompile(
       computation, std::move(options), client->process_index(),
       client->key_value_store(), topology, target_topology);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-StreamExecutorGpuCompiler::Compile(
+absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
     CompileOptions options, const XlaComputation& computation,
     const PjRtTopologyDescription& topology, PjRtClient* client,
     LayoutCanonicalizationCallback layout_callback) {
@@ -267,7 +264,7 @@ StreamExecutorGpuCompiler::Compile(
     LOG_EVERY_N(INFO, 60) << "Early exit after layout assignment is enabled. "
                              "Note that this is always "
                              "a deviceless compilation.";
-  } else if (client != nullptr) {
+  } else if (se_client != nullptr) {
     ABSL_ASSIGN_OR_RETURN(stream_executor::StreamExecutor * stream_executor,
                           GetStreamExecutor(client));
     gpu::GpuTargetConfig local_gpu_target_config(stream_executor);
@@ -321,15 +318,16 @@ StreamExecutorGpuCompiler::Compile(
       .mutable_debug_options()
       .set_xla_pjrt_allow_auto_layout_in_hlo(true);
   UpdateEntryComputationLayout(
-      hlo_module.get(), std::bind(&Compiler::DefaultDeviceShapeRepresentation,
-                                  gpu_compiler, std::placeholders::_1));
+      hlo_module.get(),
+      std::bind_front(&Compiler::DefaultDeviceShapeRepresentation,
+                      gpu_compiler));
   DumpHloModuleIfEnabled(*hlo_module, kBeforeOptimizationsDumpName);
 
   AotCompilationOptions aot_options(gpu_compiler->PlatformId());
   aot_options.set_gpu_topology(xla_gpu_topology);
   aot_options.set_run_backend_only(
       options.executable_build_options.run_backend_only());
-  if (client != nullptr) {
+  if (se_client != nullptr) {
     ABSL_ASSIGN_OR_RETURN(stream_executor::StreamExecutor * stream_executor,
                           GetStreamExecutor(client));
     aot_options.set_executor(stream_executor);
@@ -383,20 +381,16 @@ StreamExecutorGpuCompiler::Compile(
       /*default_memory_kind=*/StreamExecutorGpuHbmMemorySpace::kKind);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-StreamExecutorGpuCompiler::Compile(CompileOptions options,
-                                   const XlaComputation& computation,
-                                   const PjRtTopologyDescription& topology,
-                                   PjRtClient* client) {
+absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
+    CompileOptions options, const XlaComputation& computation,
+    const PjRtTopologyDescription& topology, PjRtClient* client) {
   return Compile(std::move(options), computation, topology, client,
                  /*layout_callback=*/nullptr);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-StreamExecutorGpuCompiler::Compile(CompileOptions options,
-                                   MaybeOwningMlirModule module,
-                                   const PjRtTopologyDescription& topology,
-                                   PjRtClient* client) {
+absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
+    CompileOptions options, MaybeOwningMlirModule module,
+    const PjRtTopologyDescription& topology, PjRtClient* client) {
   absl::StatusOr<GpuTopology> topology_with_target_config =
       GetTopologyWithTargetConfig(topology, options);
 
@@ -408,12 +402,12 @@ StreamExecutorGpuCompiler::Compile(CompileOptions options,
     ABSL_RETURN_IF_ERROR(
         IsValidTopologyAndClientForCompile(topology, se_client));
     ABSL_ASSIGN_OR_RETURN(
-        std::unique_ptr<PjRtExecutable> executable,
+        PjRtExecutableRef executable,
         CrossCompile(se_client, std::move(module), options, topology));
     return executable;
   }
 
-  if (topology_with_target_config.ok() && client != nullptr) {
+  if (topology_with_target_config.ok() && se_client != nullptr) {
     ABSL_ASSIGN_OR_RETURN(stream_executor::StreamExecutor * stream_executor,
                           GetStreamExecutor(client));
     gpu::GpuTargetConfig local_gpu_target_config(stream_executor);
@@ -436,6 +430,11 @@ StreamExecutorGpuCompiler::Compile(CompileOptions options,
       /*exec_build_options=*/&options.executable_build_options,
       mlir::mhlo::getGpuChloToHighLevelMhloOptions()));
 
+  ABSL_ASSIGN_OR_RETURN(std::vector<MemorySpaceColor> arg_memory_spaces,
+                        GetArgMemoryKinds(module.mlir_module()));
+  ABSL_ASSIGN_OR_RETURN(std::vector<MemorySpaceColor> out_memory_spaces,
+                        GetOutputMemoryKinds(module.mlir_module()));
+
   // If the compile options specify argument layout, then let's
   // fall back to using the options to determine layouts.
   if (options.argument_layouts) {
@@ -449,10 +448,6 @@ StreamExecutorGpuCompiler::Compile(CompileOptions options,
                         GetArgLayoutModes(module.mlir_module()));
   ABSL_ASSIGN_OR_RETURN(std::vector<LayoutMode> out_layout_modes,
                         GetOutputLayoutModes(module.mlir_module()));
-  ABSL_ASSIGN_OR_RETURN(std::vector<MemorySpaceColor> arg_memory_spaces,
-                        GetArgMemoryKinds(module.mlir_module()));
-  ABSL_ASSIGN_OR_RETURN(std::vector<MemorySpaceColor> out_memory_spaces,
-                        GetOutputMemoryKinds(module.mlir_module()));
 
   // MLIR module no longer required - release any memory if owned.
   module = MaybeOwningMlirModule();
@@ -505,11 +500,12 @@ StreamExecutorGpuCompiler::DeserializePjRtTopologyDescription(
   return StreamExecutorGpuTopologyDescription::FromProto(proto);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
+absl::StatusOr<PjRtExecutableRef>
 StreamExecutorGpuCompiler::DeserializeExecutable(
     const PjRtTopologyDescription& topology,
     riegeli::Any<riegeli::Reader*> reader,
-    std::optional<CompileOptions>&& options) {
+    std::optional<CompileOptions>&& options,
+    const DeserializeExecutableOptions& deserialize_options) {
   return StreamExecutorExecutable::Deserialize(std::move(reader), topology,
                                                std::move(options));
 }

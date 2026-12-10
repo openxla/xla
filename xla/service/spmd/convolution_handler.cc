@@ -28,7 +28,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
-#include "xla/hlo/ir/replica_group.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/literal_util.h"
 #include "xla/service/dot_as_convolution_util.h"
@@ -39,7 +38,6 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 #include "xla/window_util.h"
 #include "xla/xla_data.pb.h"
@@ -92,16 +90,17 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionWithBatchGroupCount(
     lhs_to_rhs_indices[rhs_to_lhs_indices[i]] = i;
   }
 
-  // Map LHS indices to output indices.
-  std::vector<int64_t> lhs_to_output_indices(
-      lhs.base_shape().dimensions().size(), -1);
-  lhs_to_output_indices[dnums.input_batch_dimension()] =
-      dnums.output_feature_dimension();
-  lhs_to_output_indices[dnums.input_feature_dimension()] =
-      dnums.output_batch_dimension();
+  // Map output indices to LHS indices (TransposeSharding expects target to
+  // source dimension mapping).
+  std::vector<int64_t> output_to_lhs_indices(
+      output_base_shape.dimensions().size());
+  output_to_lhs_indices[dnums.output_feature_dimension()] =
+      dnums.input_batch_dimension();
+  output_to_lhs_indices[dnums.output_batch_dimension()] =
+      dnums.input_feature_dimension();
   for (int64_t i = 0; i < dnums.input_spatial_dimensions_size(); ++i) {
-    lhs_to_output_indices[dnums.input_spatial_dimensions(i)] =
-        dnums.output_spatial_dimensions(i);
+    output_to_lhs_indices[dnums.output_spatial_dimensions(i)] =
+        dnums.input_spatial_dimensions(i);
   }
 
   // Align LHS or RHS to other operand if input batch dim or kernel output
@@ -130,7 +129,7 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionWithBatchGroupCount(
   }
   // Align output sharding after LHS and RHS sharding are consistent.
   auto aligned_output_sharding = hlo_sharding_util::TransposeSharding(
-      lhs.sharding(), lhs_to_output_indices);
+      lhs.sharding(), output_to_lhs_indices);
 
   // Create partitioned convolution.
   ABSL_ASSIGN_OR_RETURN(auto sharded_conv,
@@ -183,16 +182,17 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionWithFeatureGroupCount(
     lhs_to_rhs_indices[rhs_to_lhs_indices[i]] = i;
   }
 
-  // Align LHS indices to output.
-  std::vector<int64_t> lhs_to_output_indices(
+  // Map output indices to LHS indices (TransposeSharding expects target to
+  // source dimension mapping).
+  std::vector<int64_t> output_to_lhs_indices(
       output_base_shape.dimensions().size());
-  lhs_to_output_indices[dnums.input_feature_dimension()] =
-      dnums.output_feature_dimension();
-  lhs_to_output_indices[dnums.input_batch_dimension()] =
-      dnums.output_batch_dimension();
+  output_to_lhs_indices[dnums.output_feature_dimension()] =
+      dnums.input_feature_dimension();
+  output_to_lhs_indices[dnums.output_batch_dimension()] =
+      dnums.input_batch_dimension();
   for (int64_t i = 0; i < dnums.input_spatial_dimensions_size(); ++i) {
-    lhs_to_output_indices[dnums.input_spatial_dimensions(i)] =
-        dnums.output_spatial_dimensions(i);
+    output_to_lhs_indices[dnums.output_spatial_dimensions(i)] =
+        dnums.input_spatial_dimensions(i);
   }
 
   // Align LHS or RHS if input_feature_dim or kernel_output_feature_dim is
@@ -223,7 +223,7 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionWithFeatureGroupCount(
 
   // Align output sharding after LHS and RHS sharding are consistent.
   auto aligned_output_sharding = hlo_sharding_util::TransposeSharding(
-      lhs.sharding(), lhs_to_output_indices);
+      lhs.sharding(), output_to_lhs_indices);
 
   ABSL_ASSIGN_OR_RETURN(auto sharded_conv,
                         create_sharded_conv(lhs, rhs, b, conv_window));
@@ -269,11 +269,18 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnRHS(
 
   auto unsupported_sharding = [&](const HloSharding& lhs_sharding,
                                   const HloSharding& rhs_sharding) {
-    // We currently don't support partitioning input batch or output feature
-    // dimensions.
-    return ShardCountAtDim(lhs_sharding, dnums.input_batch_dimension()) != 1 ||
-           ShardCountAtDim(rhs_sharding,
-                           dnums.kernel_output_feature_dimension()) != 1;
+    if (ShardCountAtDim(lhs_sharding, dnums.input_batch_dimension()) != 1 ||
+        ShardCountAtDim(rhs_sharding,
+                        dnums.kernel_output_feature_dimension()) != 1) {
+      return true;
+    }
+    if (original_hlo->feature_group_count() > 1) {
+      return ShardCountAtDim(lhs_sharding, dnums.input_feature_dimension()) !=
+                 1 ||
+             ShardCountAtDim(rhs_sharding,
+                             dnums.kernel_input_feature_dimension()) != 1;
+    }
+    return false;
   };
 
   if (ShapeSizeInBytes(lhs.base_shape()) < ShapeSizeInBytes(rhs.base_shape())) {
@@ -288,20 +295,6 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnRHS(
     }
     lhs = lhs.PadWithZero();
     rhs = rhs.Reshard(aligned_rhs_sharding).PadWithZero();
-  }
-
-  if (original_hlo->feature_group_count() > 1 &&
-      (ShardCountAtDim(lhs.sharding(), dnums.input_feature_dimension()) > 1 ||
-       ShardCountAtDim(rhs.sharding(),
-                       dnums.kernel_output_feature_dimension()) > 1)) {
-    return nullptr;
-  }
-
-  if (original_hlo->batch_group_count() > 1 &&
-      (ShardCountAtDim(lhs.sharding(), dnums.input_batch_dimension()) > 1 ||
-       ShardCountAtDim(rhs.sharding(),
-                       dnums.kernel_output_feature_dimension()) > 1)) {
-    return nullptr;
   }
 
   // Reshard RHS so that each shard computes the partial sum of the full
@@ -326,10 +319,14 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnRHS(
   std::vector<int64_t> lhs_shard_sizes(dnums.input_spatial_dimensions_size());
   std::vector<int64_t> rhs_shard_sizes(dnums.input_spatial_dimensions_size());
 
+  std::vector<int64_t> all_reduce_dims;
   for (int64_t i = 0; i < dnums.input_spatial_dimensions_size(); ++i) {
     int64_t lhs_dimension = dnums.input_spatial_dimensions(i);
     int64_t rhs_dimension = dnums.kernel_spatial_dimensions(i);
     int64_t shard_count = ShardCountAtDim(rhs.sharding(), rhs_dimension);
+    if (shard_count > 1) {
+      all_reduce_dims.push_back(rhs_dimension);
+    }
     const auto& wd = conv_window.dimensions(i);
     if (wd.base_dilation() != 1 || wd.window_reversal()) {
       return nullptr;
@@ -342,6 +339,16 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnRHS(
     shard_counts[i] = shard_count;
     lhs_shard_sizes[i] = lhs_shard_size;
     rhs_shard_sizes[i] = rhs_shard_size;
+  }
+
+  if (original_hlo->feature_group_count() == 1 &&
+      ShardCountAtDim(rhs.sharding(), dnums.kernel_input_feature_dimension()) >
+          1) {
+    all_reduce_dims.push_back(dnums.kernel_input_feature_dimension());
+  }
+
+  if (all_reduce_dims.empty()) {
+    return nullptr;
   }
 
   std::vector<OffsetCalculation> left_halo_size_functions(
@@ -476,11 +483,11 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnRHS(
         left_halo_size_functions[dim].Calculate(0);
     int64_t shard_size_with_halo = new_window.dimensions(i).size();
 
-    // offset_on_padded_shape and padded_full_shape_size are needed only if
-    // we want to mask out-of-range values in ExchangeHaloAndGetValidData().
-    // Since the default value for both the collective-permute is zero and
-    // also we call PadWithValue() on both operands at the beginning, we
-    // don't need to mask here.
+    // Non compact ExchangeHalo fills non destination collective permute cores
+    // with zero, and PadWithZero() already zeroed uneven shard padding, so
+    // mask_invalid_region is false. Compact halo exchange reuses live operand
+    // or collective permute slices for padding shards, so force_mask_in_compact
+    // must be true.
     //
     // TODO(hyoulkee): Consider removing one of the two PadWithValue() calls
     // if it's always safe.
@@ -500,7 +507,7 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnRHS(
         offset_on_padded_shape.Calculate(partition_ordinals[dim], b), zero,
         partition_ordinals[dim], collective_ops_creator,
         lhs.state().next_channel_id, b,
-        /*mask_invalid_region=*/false);
+        /*mask_invalid_region=*/false, /*force_mask_in_compact=*/true);
     if (!concat) {
       return nullptr;
     }
@@ -515,10 +522,11 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnRHS(
           new_window));
 
   HloInstruction* result = conv;
-  if (!conv->frontend_attributes().map().contains(sdy::kHasUnreducedAxes)) {
-    result = collective_ops_creator.create_all_reduce(
-        b, conv, MakeBinaryAdd(original_hlo->shape().element_type(), module),
-        CollectiveDeviceList(), (*lhs.state().next_channel_id)++);
+  if (!conv->has_frontend_attribute(sdy::kHasUnreducedAxes)) {
+    result = lhs.state().partitioner->AllReduceAlongShardingDims(
+        b, conv, rhs.sharding(), lhs.state().next_channel_id, all_reduce_dims,
+        collective_ops_creator,
+        MakeBinaryAdd(original_hlo->shape().element_type(), module));
   }
   // Set sharding on the result as it is created without a sharding.
   result->set_sharding(HloSharding::Replicate());
@@ -567,15 +575,6 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnLHS(
       reversed_rhs_dims.push_back(dnums.kernel_spatial_dimensions(i));
     }
   }
-  if (!reversed_rhs_dims.empty()) {
-    // Make the reversed dims left-padded to prepare for window reversal.
-    auto left_padded_rhs = HaloExchangeToPadOnLeft(rhs, reversed_rhs_dims);
-    if (left_padded_rhs == nullptr) {
-      return nullptr;
-    }
-    left_padded_rhs->set_sharding(rhs.sharding());
-    rhs = PartitionedHlo(left_padded_rhs, rhs.base_shape(), rhs.state());
-  }
   // Consider window reversal when resharding RHS or LHS. Note: this will not
   // reverse the data in the shard. We use window reversal to do that.
   auto aligned_rhs_sharding = hlo_sharding_util::ReverseSharding(
@@ -587,9 +586,18 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnLHS(
 
   auto unsupported_sharding = [&](const HloSharding& lhs_sharding,
                                   const HloSharding& rhs_sharding) {
-    return ShardCountAtDim(lhs_sharding, dnums.input_batch_dimension()) != 1 ||
-           ShardCountAtDim(rhs_sharding,
-                           dnums.kernel_output_feature_dimension()) != 1;
+    if (ShardCountAtDim(lhs_sharding, dnums.input_batch_dimension()) != 1 ||
+        ShardCountAtDim(rhs_sharding,
+                        dnums.kernel_output_feature_dimension()) != 1) {
+      return true;
+    }
+    if (original_hlo->feature_group_count() > 1) {
+      return ShardCountAtDim(lhs_sharding, dnums.input_feature_dimension()) !=
+                 1 ||
+             ShardCountAtDim(rhs_sharding,
+                             dnums.kernel_input_feature_dimension()) != 1;
+    }
+    return false;
   };
 
   if (ShapeSizeInBytes(lhs.base_shape()) < ShapeSizeInBytes(rhs.base_shape())) {
@@ -597,28 +605,24 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnLHS(
       return nullptr;
     }
     lhs = lhs.Reshard(aligned_lhs_sharding).PadWithZero();
-    rhs = rhs.PadWithZero(reversed_rhs_dims);
   } else {
     if (unsupported_sharding(lhs.sharding(), aligned_rhs_sharding)) {
       return nullptr;
     }
     lhs = lhs.PadWithZero();
-    rhs = rhs.Reshard(aligned_rhs_sharding).PadWithZero(reversed_rhs_dims);
+    rhs = rhs.Reshard(aligned_rhs_sharding);
   }
-
-  if (original_hlo->feature_group_count() > 1 &&
-      (ShardCountAtDim(lhs.sharding(), dnums.input_feature_dimension()) > 1 ||
-       ShardCountAtDim(rhs.sharding(),
-                       dnums.kernel_output_feature_dimension()) > 1)) {
-    return nullptr;
+  if (!reversed_rhs_dims.empty()) {
+    // Pad the reversed dims on the left to prepare for window reversal.
+    HloInstruction* left_padded_rhs =
+        HaloExchangeToPadOnLeft(rhs, reversed_rhs_dims);
+    if (left_padded_rhs == nullptr) {
+      return nullptr;
+    }
+    left_padded_rhs->set_sharding(rhs.sharding());
+    rhs = PartitionedHlo(left_padded_rhs, rhs.base_shape(), rhs.state());
   }
-
-  if (original_hlo->batch_group_count() > 1 &&
-      (ShardCountAtDim(lhs.sharding(), dnums.input_batch_dimension()) > 1 ||
-       ShardCountAtDim(rhs.sharding(),
-                       dnums.kernel_output_feature_dimension()) > 1)) {
-    return nullptr;
-  }
+  rhs = rhs.PadWithZero(reversed_rhs_dims);
   // Reshard LHS by exchanging halo such that each shard computes the partial
   // sum of the full shape result, and add AllReduce.
   //
@@ -640,10 +644,14 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnLHS(
   std::vector<int64_t> shard_counts(dnums.input_spatial_dimensions_size());
   std::vector<int64_t> lhs_shard_sizes(dnums.input_spatial_dimensions_size());
   std::vector<int64_t> rhs_shard_sizes(dnums.input_spatial_dimensions_size());
+  std::vector<int64_t> all_reduce_dims;
   for (int64_t i = 0; i < dnums.input_spatial_dimensions_size(); ++i) {
     int64_t lhs_dimension = dnums.input_spatial_dimensions(i);
     int64_t rhs_dimension = dnums.kernel_spatial_dimensions(i);
     int64_t shard_count = ShardCountAtDim(lhs.sharding(), lhs_dimension);
+    if (shard_count > 1) {
+      all_reduce_dims.push_back(lhs_dimension);
+    }
     const auto& wd = window.dimensions(i);
     if (wd.base_dilation() != 1) {
       // TODO(wangtao): support parallel dim if it is replicate here.
@@ -657,6 +665,15 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnLHS(
     shard_counts[i] = shard_count;
     lhs_shard_sizes[i] = lhs_shard_size;
     rhs_shard_sizes[i] = rhs_shard_size;
+  }
+
+  if (original_hlo->feature_group_count() == 1 &&
+      ShardCountAtDim(lhs.sharding(), dnums.input_feature_dimension()) > 1) {
+    all_reduce_dims.push_back(dnums.input_feature_dimension());
+  }
+
+  if (all_reduce_dims.empty()) {
+    return nullptr;
   }
 
   std::vector<OffsetCalculation> left_halo_size_functions(
@@ -711,11 +728,11 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnLHS(
     new_window.mutable_dimensions(i)->set_padding_high(0);
     new_window.mutable_dimensions(i)->set_size(rhs_shard_size);
 
-    // offset_on_padded_shape and padded_full_shape_size are needed only if
-    // we want to mask out-of-range values in ExchangeHaloAndGetValidData().
-    // Since the default value for both the collective-permute is zero and
-    // also we call PadWithValue() on both operands at the beginning, we
-    // don't need to mask here.
+    // Non compact ExchangeHalo fills non destination collective permute cores
+    // with zero, and PadWithZero() already zeroed uneven shard padding, so
+    // mask_invalid_region is false. Compact halo exchange reuses live operand
+    // or collective permute slices for padding shards, so force_mask_in_compact
+    // must be true.
     //
     // TODO(hyoulkee): Consider removing one of the two PadWithValue() calls
     // if it's always safe.
@@ -732,7 +749,7 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnLHS(
         offset_on_padded_shape.Calculate(partition_ordinals[dim], b), zero,
         partition_ordinals[dim], lhs.state().collective_ops_creator,
         lhs.state().next_channel_id, b,
-        /*mask_invalid_region=*/false);
+        /*mask_invalid_region=*/false, /*force_mask_in_compact=*/true);
     if (!concat) {
       return nullptr;
     }
@@ -745,10 +762,11 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnLHS(
           PartitionedHlo(lhs_with_halo, lhs.base_shape(), lhs.state()), rhs, b,
           new_window));
   HloInstruction* result = conv;
-  if (!conv->frontend_attributes().map().contains(sdy::kHasUnreducedAxes)) {
-    result = lhs.state().collective_ops_creator.create_all_reduce(
-        b, conv, MakeBinaryAdd(output_base_shape.element_type(), module),
-        CollectiveDeviceList(), (*lhs.state().next_channel_id)++);
+  if (!conv->has_frontend_attribute(sdy::kHasUnreducedAxes)) {
+    result = lhs.state().partitioner->AllReduceAlongShardingDims(
+        b, conv, lhs.sharding(), lhs.state().next_channel_id, all_reduce_dims,
+        lhs.state().collective_ops_creator,
+        MakeBinaryAdd(output_base_shape.element_type(), module));
   }
   // Set sharding on `result` (whether `conv` or `all_reduce`), as `conv` is
   // created without a sharding and `PartitionedHlo::Reshard` requires one.
@@ -780,8 +798,11 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionTiledOutput(
     return nullptr;
   }
 
+  // With batch_group_count > 1, input_batch packs (batch_group, output_batch),
+  // so sharding output_batch cannot transpose directly onto input_batch.
   if (original_hlo->batch_group_count() > 1 &&
-      (ShardCountAtDim(lhs.sharding(), dnums.input_batch_dimension()) > 1 ||
+      (ShardCountAtDim(output_sharding, dnums.output_batch_dimension()) > 1 ||
+       ShardCountAtDim(lhs.sharding(), dnums.input_batch_dimension()) > 1 ||
        ShardCountAtDim(rhs.sharding(),
                        dnums.kernel_output_feature_dimension()) > 1)) {
     return nullptr;
@@ -843,9 +864,14 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionTiledOutput(
     CHECK(ShapeUtil::Compatible(shard_shape, sharded_conv->shape()));
     return sharded_conv;
   }
+  std::vector<HloInstruction*> output_slice_indices(
+      output_base_shape.dimensions().size());
+  for (int64_t i = 0; i < output_base_shape.dimensions().size(); ++i) {
+    output_slice_indices[input_to_output_indices[i]] =
+        (*resharded_operand_and_window->dynamic_slice_index_on_output)[i];
+  }
   return b->AddInstruction(HloInstruction::CreateDynamicSlice(
-      shard_shape, sharded_conv,
-      *resharded_operand_and_window->dynamic_slice_index_on_output,
+      shard_shape, sharded_conv, output_slice_indices,
       shard_shape.dimensions()));
 }
 
@@ -941,6 +967,12 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> CreateShardedConvolution(
         conv_dnums.input_spatial_dimensions(dim.spatial_dim)));
     wd->set_stride(std::max<int64_t>(1, wd->size() - 1));
     wd->set_base_dilation(wd->size());
+    // Clear padding, window dilation, and window reversal from alternative
+    // SpatialIsBatch forms when rewriting to the unpadded stride form.
+    wd->set_padding_low(0);
+    wd->set_padding_high(0);
+    wd->set_window_dilation(1);
+    wd->set_window_reversal(false);
   }
   for (const auto& dim : dot_dnums.contracting_dims) {
     if (dim.spatial_dim < 0) {
@@ -955,6 +987,17 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> CreateShardedConvolution(
       continue;
     }
     auto wd = window.mutable_dimensions(dim.spatial_dim);
+    // Keep dot padding only while the LHS spatial dimension has size 1;
+    // spatial LHS resharding already materialized padding into sharded_lhs_hlo
+    // and conv_window.
+    if (sharded_lhs_hlo->shape().dimensions(
+            conv_dnums.input_spatial_dimensions(dim.spatial_dim)) != 1) {
+      const WindowDimension& new_wd = conv_window.dimensions(dim.spatial_dim);
+      wd->set_size(new_wd.size());
+      wd->set_padding_high(new_wd.padding_high());
+      wd->set_padding_low(new_wd.padding_low());
+      continue;
+    }
     wd->set_size(sharded_rhs_hlo->shape().dimensions(
         conv_dnums.kernel_spatial_dimensions(dim.spatial_dim)));
     wd->set_padding_high(wd->size() - 1);

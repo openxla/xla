@@ -123,17 +123,26 @@ auto SqueezeElements(ContainerT&& elements, ArrayRef<uint32_t> squeeze_dims) {
 
 // Returns a new tensor type with the given dimensions removed.
 RankedTensorType SqueezeTensorType(RankedTensorType type,
-                                   ArrayRef<uint32_t> squeeze_dims) {
+                                   ArrayRef<uint32_t> squeeze_dims,
+                                   Attribute dst_encoding_hint = {}) {
   SmallVector<int64_t> shape = SqueezeElements(type.getShape(), squeeze_dims);
   Attribute encoding = type.getEncoding();
   if (encoding) {
     auto inferLayoutInterface =
         cast<DialectInferLayoutInterface>(&encoding.getDialect());
+    Attribute dst_encoding;
     [[maybe_unused]] LogicalResult result =
-        inferLayoutInterface->inferReshapeOpEncoding(
-            type.getShape(), encoding, shape, encoding, /*allowReorder=*/false,
-            /*loc=*/std::nullopt);
+        inferLayoutInterface->inferReshapeOpEncoding(type.getShape(), encoding,
+                                                     shape, dst_encoding,
+                                                     /*loc=*/std::nullopt);
     CHECK(succeeded(result));
+    if (dst_encoding_hint &&
+        succeeded(inferLayoutInterface->verifyLayoutsAreEqual(
+            shape, dst_encoding, dst_encoding_hint, /*loc=*/std::nullopt))) {
+      encoding = dst_encoding_hint;
+    } else {
+      encoding = dst_encoding;
+    }
   }
   return RankedTensorType::get(shape, type.getElementType(), encoding);
 }
@@ -141,11 +150,15 @@ RankedTensorType SqueezeTensorType(RankedTensorType type,
 // Returns a new tensor value with the given dimensions removed.
 // Low dimensions are squeezed first.
 Value SqueezeTensorValue(PatternRewriter& rewriter, Value value,
-                         ArrayRef<uint32_t> squeeze_dims) {
+                         ArrayRef<uint32_t> squeeze_dims,
+                         Attribute dst_encoding_hint = {}) {
   CHECK(absl::c_is_sorted(squeeze_dims));
   for (uint32_t i = 0; i < squeeze_dims.size(); ++i) {
     uint32_t dim = squeeze_dims[i] - i;
-    Type type = SqueezeTensorType(cast<RankedTensorType>(value.getType()), dim);
+    Attribute hint =
+        (i + 1 == squeeze_dims.size()) ? dst_encoding_hint : Attribute();
+    Type type =
+        SqueezeTensorType(cast<RankedTensorType>(value.getType()), dim, hint);
     value = SqueezeDimsOp::create(rewriter, value.getLoc(), type, value, dim);
   }
   return value;
@@ -189,7 +202,7 @@ LogicalResult SqueezeInsertTile(::xla::xtile::InsertTileOp op,
 // Extracts unit dimensions from the tt.reshape operand and prepends them as
 // squeeze_dims.
 LogicalResult SqueezeReshapeOperand(ReshapeOp op, PatternRewriter& rewriter) {
-  if (op.getAllowReorderAttr() || op.getEfficientLayoutAttr()) {
+  if (op.getEfficientLayoutAttr()) {
     return rewriter.notifyMatchFailure(op, "Unsupported reshape.");
   }
   auto squeeze_dims = GetDimsToSqueeze(op.getSrc().getType());
@@ -197,7 +210,12 @@ LogicalResult SqueezeReshapeOperand(ReshapeOp op, PatternRewriter& rewriter) {
     return rewriter.notifyMatchFailure(op, "No unit dimensions.");
   }
 
-  Value value = SqueezeTensorValue(rewriter, op.getSrc(), squeeze_dims);
+  Attribute hint;
+  if (SqueezeElements(op.getSrc().getType().getShape(), squeeze_dims) ==
+      op.getType().getShape()) {
+    hint = op.getType().getEncoding();
+  }
+  Value value = SqueezeTensorValue(rewriter, op.getSrc(), squeeze_dims, hint);
   rewriter.modifyOpInPlace(op, [&]() { op.setOperand(value); });
   return success();
 }
@@ -205,7 +223,7 @@ LogicalResult SqueezeReshapeOperand(ReshapeOp op, PatternRewriter& rewriter) {
 // Extracts unit dimensions from the tt.reshape result and appends them as
 // expand_dims.
 LogicalResult ExpandReshapeResult(ReshapeOp op, PatternRewriter& rewriter) {
-  if (op.getAllowReorderAttr() || op.getEfficientLayoutAttr()) {
+  if (op.getEfficientLayoutAttr()) {
     return rewriter.notifyMatchFailure(op, "Unsupported reshape.");
   }
   auto expand_dims = GetDimsToSqueeze(op.getType());
@@ -257,6 +275,9 @@ class PushSqueezeDimsUpThroughElementwise final
     state.addAttributes(op->getAttrs());
     Operation* new_op = rewriter.create(state);
     ReplaceOpWithExpandDimsOf(rewriter, op, new_op->getResults(), *axis);
+    // All uses now refer to the replacement. Side-effecting elementwise ops
+    // cannot be left for dead-code elimination: that would execute them twice.
+    rewriter.eraseOp(op);
     return success();
   }
 };
@@ -367,12 +388,77 @@ LogicalResult PushSqueezeDimsUpThroughReduce(SqueezeDimsOp op,
     operands.push_back(SqueezeTensorValue(rewriter, operand, squeeze_axis));
   }
 
-  auto new_reduce = ReduceOp::create(rewriter, reduce.getLoc(), op.getType(),
-                                     operands, reduce_axis);
+  auto new_reduce =
+      ReduceOp::create(rewriter, reduce.getLoc(), op.getType(), operands,
+                       reduce_axis, reduce.getInThreadReductionAttr());
   rewriter.cloneRegionBefore(reduce->getRegion(0), new_reduce->getRegion(0),
                              new_reduce->getRegion(0).begin());
   ReplaceOpWithExpandDimsOf(rewriter, reduce, new_reduce->getResult(0),
                             op.getAxis());
+  return success();
+}
+
+// Reduces along the only non-unit dimension to scalars. Otherwise the reduction
+// keeps its unit dimensions while its producers get squeezed, and Triton
+// converts the whole operand to the reduction's layout through shared memory.
+// Example:
+//   %1 = tt.reduce(%0) axis=1 : tensor<1x8xf32> -> tensor<1xf32>
+// is rewritten to:
+//   %1 = squeeze_dims %0, axis=0 : tensor<1x8xf32> -> tensor<8xf32>
+//   %2 = tt.reduce(%1) axis=0 : tensor<8xf32> -> f32
+//   %3 = tt.splat %2 : f32 -> tensor<1xf32>
+LogicalResult SqueezeReduceToScalar(ReduceOp op, PatternRewriter& rewriter) {
+  RankedTensorType type = op.getInputTypes().front();
+  if (type.getRank() < 2) {
+    return rewriter.notifyMatchFailure(op, "Expected operands of rank >= 2.");
+  }
+
+  SmallVector<uint32_t> squeeze_dims;
+  for (auto [dim, size] : llvm::enumerate(type.getShape())) {
+    if (dim == op.getAxis()) {
+      continue;
+    }
+    if (size != 1) {
+      return rewriter.notifyMatchFailure(op, "Expected unit non-reduced dims.");
+    }
+    squeeze_dims.push_back(dim);
+  }
+
+  SmallVector<Value> operands;
+  operands.reserve(op.getOperands().size());
+  for (Value operand : op.getOperands()) {
+    operands.push_back(SqueezeTensorValue(rewriter, operand, squeeze_dims));
+  }
+  auto new_reduce =
+      ReduceOp::create(rewriter, op.getLoc(), op.getElementTypes(), operands,
+                       /*axis=*/uint32_t{0}, op.getInThreadReductionAttr());
+  rewriter.cloneRegionBefore(op->getRegion(0), new_reduce->getRegion(0),
+                             new_reduce->getRegion(0).begin());
+
+  SmallVector<Value> results;
+  results.reserve(op.getNumResults());
+  for (auto [result, scalar] :
+       llvm::zip_equal(op.getResults(), new_reduce.getResults())) {
+    results.push_back(
+        SplatOp::create(rewriter, op.getLoc(), result.getType(), scalar));
+  }
+  rewriter.replaceOp(op, results);
+  return success();
+}
+
+// Folds squeeze_dims into tt.splat.
+// Example:
+//   %1 = tt.splat %0 : f32 -> tensor<1x1xf32>
+//   %2 = squeeze_dims %1, axis=0 : tensor<1x1xf32> -> tensor<1xf32>
+// is rewritten to:
+//   %2 = tt.splat %0 : f32 -> tensor<1xf32>
+LogicalResult FoldSqueezeDimsOfSplat(SqueezeDimsOp op,
+                                     PatternRewriter& rewriter) {
+  auto splat = op.getSrc().getDefiningOp<SplatOp>();
+  if (!splat) {
+    return rewriter.notifyMatchFailure(op, "Expected splat producer.");
+  }
+  rewriter.replaceOpWithNewOp<SplatOp>(op, op.getType(), splat.getSrc());
   return success();
 }
 
@@ -390,16 +476,19 @@ LogicalResult PushSqueezeDimsUpThroughExpandDims(SqueezeDimsOp op,
     return rewriter.notifyMatchFailure(op, "Expected expand_dims producer.");
   }
 
-  if (expand_dims.getSrc().getType() == op.getType()) {
+  uint32_t expand_axis = expand_dims.getAxis();
+  uint32_t squeeze_axis = op.getAxis();
+  if (expand_axis == squeeze_axis ||
+      expand_dims.getSrc().getType().getRank() == 1) {
+    if (expand_dims.getSrc().getType() != op.getType()) {
+      return rewriter.notifyMatchFailure(
+          op, "Cannot fold when source and result types differ.");
+    }
     rewriter.replaceOp(op, expand_dims.getSrc());
     return success();
   }
 
   // Swap: squeeze_dims(expand_dims) -> expand_dims(squeeze_dims)
-  uint32_t expand_axis = expand_dims.getAxis();
-  uint32_t squeeze_axis = op.getAxis();
-  CHECK_NE(expand_axis, squeeze_axis);
-
   squeeze_axis -= squeeze_axis > expand_axis;
   expand_axis -= expand_axis > squeeze_axis;
 
@@ -543,6 +632,8 @@ class TritonXLASqueezeDimsPass
     patterns.add(PushSqueezeDimsUpIntoIf);
     patterns.add(PushSqueezeDimsUpThroughJoin);
     patterns.add(PushSqueezeDimsUpThroughReduce);
+    patterns.add(SqueezeReduceToScalar);
+    patterns.add(FoldSqueezeDimsOfSplat);
     patterns.add(PushSqueezeDimsUpThroughTrans);
     patterns.add(ReorderSqueezeDims);
     patterns.add(PushSqueezeDimsUpThroughMask);

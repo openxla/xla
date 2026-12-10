@@ -52,6 +52,7 @@ limitations under the License.
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #include "xla/backends/gpu/codegen/triton/ir/triton_xla_ops.h"
+#include "xla/backends/gpu/codegen/triton/lowering_util.h"
 #include "xla/backends/gpu/codegen/triton/transforms/passes.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 
@@ -305,8 +306,7 @@ class ExtSIInt4ToInt8Pattern : public OpConversionPattern<ma::ExtSIOp> {
       hi_lo = mt::TransOp::create(r, loc, hi_lo, trans_attr);
     }
     auto unpacked_type = input_type.clone(r.getI8Type());
-    r.replaceOpWithNewOp<mt::ReshapeOp>(ext_si_op, unpacked_type, hi_lo,
-                                        /*allow_reorder=*/false);
+    r.replaceOpWithNewOp<mt::ReshapeOp>(ext_si_op, unpacked_type, hi_lo);
 
     return success();
   }
@@ -365,8 +365,7 @@ class ExtSIInt4ToInt8Pattern : public OpConversionPattern<ma::ExtSIOp> {
       hi_lo = mt::TransOp::create(r, loc, hi_lo, trans_attr);
     }
 
-    r.replaceOpWithNewOp<mt::ReshapeOp>(si_to_fp_op, bf16_type, hi_lo,
-                                        /*allow_reorder=*/false);
+    r.replaceOpWithNewOp<mt::ReshapeOp>(si_to_fp_op, bf16_type, hi_lo);
     return success();
   }
 
@@ -482,7 +481,6 @@ absl::StatusOr<int> GetPackedDimension(MLIRContext* ctx,
     }
 
     // Make sure the packed dimension is not dynamic and has a stride of 1.
-    auto offsets = extract_op.getStaticOffsets();
     auto sizes = extract_op.getStaticSizes();
     auto strides = extract_op.getStaticStrides();
 
@@ -492,6 +490,7 @@ absl::StatusOr<int> GetPackedDimension(MLIRContext* ctx,
           "dynamic shapes, tile strides, and tile sizes not supported");
     }
 
+    SmallVector<OpFoldResult> mixed_offsets = extract_op.getMixedOffsets();
     for (auto dim : extract_op.getSrcLayout()) {
       if (extract_op.getSrcShape()[dim] == 1) {
         continue;
@@ -504,9 +503,15 @@ absl::StatusOr<int> GetPackedDimension(MLIRContext* ctx,
         return absl::InvalidArgumentError(
             "Minor-most non-unit dimension has odd size.");
       }
-      if (!ShapedType::isDynamic(offsets[dim]) && offsets[dim] % 2 != 0) {
+      if (auto attr = dyn_cast<Attribute>(mixed_offsets[dim])) {
+        if (cast<IntegerAttr>(attr).getInt() % 2 != 0) {
+          return absl::InvalidArgumentError(
+              "Minor-most non-unit dimension has odd offset.");
+        }
+      } else if (!::xla::gpu::triton::IsGuaranteedDivisible(
+                     cast<Value>(mixed_offsets[dim]), 2)) {
         return absl::InvalidArgumentError(
-            "Minor-most non-unit dimension has odd offset.");
+            "Minor-most non-unit dimension offset is not provably even.");
       }
       std::optional<llvm::SmallDenseSet<unsigned>> optional_mask =
           computeRankReductionMask(sizes, extract_op.getType().getShape());

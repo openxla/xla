@@ -43,7 +43,6 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/StorageUniquer.h"
 #include "mlir/Support/TypeID.h"
-#include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/hlo/analysis/symbolic_map_serialization.h"
 
 namespace xla {
@@ -718,38 +717,31 @@ int64_t SymbolicExpr::Evaluate(
   }
 }
 
-std::optional<int64_t> SafeEvaluateSymbolicExpr(
-    SymbolicExpr expr, absl::Span<int64_t const> dims,
-    absl::Span<int64_t const> syms) {
-  if (!expr) {
+std::optional<int64_t> SymbolicExpr::SafeEvaluate(
+    absl::Span<const int64_t> variable_values) const {
+  if (!*this) {
     return std::nullopt;
   }
-  if (expr.GetType() == SymbolicExprType::kVariable) {
-    int64_t num_dims = dims.size();
-    if (IsSymbol(expr, num_dims)) {
-      int64_t sym_index = GetSymbolIndex(expr, num_dims);
-      if (sym_index < 0 || sym_index >= syms.size()) {
-        return std::nullopt;
-      }
-      return syms[sym_index];
-    }
-    int64_t dim_index = GetDimensionIndex(expr, num_dims);
-    if (dim_index < 0 || dim_index >= dims.size()) {
-      return std::nullopt;
-    }
-    return dims[dim_index];
+  if (GetType() == SymbolicExprType::kVariable) {
+    int64_t var_id = GetValue();
+    CHECK(var_id >= 0 && var_id < variable_values.size())
+        << "SafeEvaluate has not provided a value for VariableID " << var_id
+        << " (variable_values.size() = " << variable_values.size() << ").";
+    return variable_values[var_id];
   }
-  if (expr.GetType() == SymbolicExprType::kConstant) {
-    return expr.GetValue();
+  if (GetType() == SymbolicExprType::kConstant) {
+    return GetValue();
   }
-  auto lhs = SafeEvaluateSymbolicExpr(expr.GetLHS(), dims, syms);
-  auto rhs = SafeEvaluateSymbolicExpr(expr.GetRHS(), dims, syms);
-  if (!lhs || !rhs) return std::nullopt;
+  std::optional<int64_t> lhs = GetLHS().SafeEvaluate(variable_values);
+  std::optional<int64_t> rhs = GetRHS().SafeEvaluate(variable_values);
+  if (!lhs || !rhs) {
+    return std::nullopt;
+  }
 
   int64_t result;
   bool result_division_is_undefined =
-      rhs == 0 || (lhs == std::numeric_limits<int64_t>::min() && rhs == -1);
-  switch (expr.GetType()) {
+      *rhs == 0 || (*lhs == std::numeric_limits<int64_t>::min() && *rhs == -1);
+  switch (GetType()) {
     case SymbolicExprType::kAdd:
       if (llvm::AddOverflow(*lhs, *rhs, result)) {
         return std::nullopt;
@@ -776,21 +768,42 @@ std::optional<int64_t> SafeEvaluateSymbolicExpr(
     case SymbolicExprType::kMin:
       return std::make_optional(std::min(*lhs, *rhs));
     default:
-      LOG(FATAL) << "Unknown binary op: " << static_cast<int>(expr.GetType());
+      LOG(FATAL) << "Unknown binary op: " << static_cast<int>(GetType());
   }
 }
 
 SymbolicExpr SymbolicExpr::ReplaceVariables(
     absl::Span<const SymbolicExpr> substitutions) const {
+  return ReplaceDimsAndSymbols(substitutions);
+}
+
+SymbolicExpr SymbolicExpr::ReplaceDimsAndSymbols(
+    absl::Span<const SymbolicExpr> dim_replacements,
+    absl::Span<const SymbolicExpr> sym_replacements,
+    std::optional<int64_t> num_old_dims,
+    std::optional<int64_t> num_new_dims) const {
+  int64_t old_dims = num_old_dims.value_or(dim_replacements.size());
+  int64_t new_dims = num_new_dims.value_or(old_dims);
+  CHECK_LE(dim_replacements.size(), old_dims);
+
   mlir::MLIRContext* ctx = GetContext();
   switch (GetType()) {
     case SymbolicExprType::kConstant:
       return *this;
     case SymbolicExprType::kVariable: {
       const VariableID var_id = GetValue();
-      if (var_id >= 0 && var_id < substitutions.size() &&
-          substitutions[var_id]) {
-        return substitutions[var_id];
+      if (var_id < old_dims) {
+        return (var_id >= 0 && var_id < dim_replacements.size() &&
+                dim_replacements[var_id])
+                   ? dim_replacements[var_id]
+                   : *this;
+      }
+      const int64_t sym_id = var_id - old_dims;
+      if (sym_id < sym_replacements.size() && sym_replacements[sym_id]) {
+        return sym_replacements[sym_id];
+      }
+      if (sym_replacements.empty() && new_dims != old_dims) {
+        return CreateSymbolicVariable(new_dims + sym_id, ctx);
       }
       return *this;
     }
@@ -801,8 +814,10 @@ SymbolicExpr SymbolicExpr::ReplaceVariables(
     case SymbolicExprType::kMod:
     case SymbolicExprType::kMax:
     case SymbolicExprType::kMin: {
-      SymbolicExpr new_lhs = GetLHS().ReplaceVariables(substitutions);
-      SymbolicExpr new_rhs = GetRHS().ReplaceVariables(substitutions);
+      SymbolicExpr new_lhs = GetLHS().ReplaceDimsAndSymbols(
+          dim_replacements, sym_replacements, old_dims, new_dims);
+      SymbolicExpr new_rhs = GetRHS().ReplaceDimsAndSymbols(
+          dim_replacements, sym_replacements, old_dims, new_dims);
       if (new_lhs == GetLHS() && new_rhs == GetRHS()) {
         return *this;
       }
@@ -811,53 +826,6 @@ SymbolicExpr SymbolicExpr::ReplaceVariables(
     default:
       LOG(FATAL) << "Substitute not implemented for this type.";
   }
-}
-
-SymbolicExpr SymbolicExpr::ReplaceDims(
-    absl::Span<const SymbolicExpr> dim_replacements) const {
-  return ReplaceVariables(dim_replacements);
-}
-
-SymbolicExpr SymbolicExpr::ReplaceDims(
-    absl::Span<const SymbolicExpr> dim_replacements, int64_t current_num_dims,
-    int64_t new_num_dims, int64_t num_symbols) const {
-  CHECK_LE(dim_replacements.size(), current_num_dims);
-  if (current_num_dims == new_num_dims) {
-    return ReplaceDims(dim_replacements);
-  }
-
-  llvm::SmallVector<SymbolicExpr> all_replacements;
-  int64_t num_dims_to_replace = dim_replacements.size();
-  all_replacements.reserve(current_num_dims + num_symbols);
-  all_replacements.append(dim_replacements.begin(), dim_replacements.end());
-  for (int64_t i = 0; i < current_num_dims - num_dims_to_replace; ++i) {
-    all_replacements.push_back(
-        CreateSymbolicVariable(i + num_dims_to_replace, GetContext()));
-  }
-  for (int64_t i = 0; i < num_symbols; ++i) {
-    all_replacements.push_back(
-        CreateSymbolicVariable(new_num_dims + i, GetContext()));
-  }
-  return ReplaceVariables(all_replacements);
-}
-
-SymbolicExpr SymbolicExpr::ReplaceSymbols(
-    absl::Span<const SymbolicExpr> sym_replacements, int64_t num_dims) const {
-  llvm::SmallVector<SymbolicExpr> dim_replacements;
-  dim_replacements.reserve(num_dims);
-  for (int64_t i = 0; i < num_dims; ++i) {
-    dim_replacements.push_back(CreateSymbolicVariable(i, GetContext()));
-  }
-  return ReplaceDimsAndSymbols(dim_replacements, sym_replacements);
-}
-
-SymbolicExpr SymbolicExpr::ReplaceDimsAndSymbols(
-    absl::Span<const SymbolicExpr> dim_replacements,
-    absl::Span<const SymbolicExpr> symbol_replacements) const {
-  llvm::SmallVector<SymbolicExpr> replacements;
-  replacements.append(dim_replacements.begin(), dim_replacements.end());
-  replacements.append(symbol_replacements.begin(), symbol_replacements.end());
-  return ReplaceVariables(replacements);
 }
 
 SymbolicExpr SymbolicExpr::Replace(SymbolicExpr expr,
@@ -891,9 +859,24 @@ SymbolicExpr SymbolicExpr::Replace(
 }
 
 bool SymbolicExpr::IsFunctionOfVariable(VariableID var_id) const {
-  llvm::DenseSet<VariableID> used_vars;
-  GetUsedVariables(used_vars);
-  return used_vars.contains(var_id);
+  if (!*this) {
+    return false;
+  }
+  switch (GetType()) {
+    case SymbolicExprType::kConstant:
+      return false;
+    case SymbolicExprType::kVariable:
+      return GetValue() == var_id;
+    case SymbolicExprType::kAdd:
+    case SymbolicExprType::kMul:
+    case SymbolicExprType::kFloorDiv:
+    case SymbolicExprType::kCeilDiv:
+    case SymbolicExprType::kMod:
+    case SymbolicExprType::kMin:
+    case SymbolicExprType::kMax:
+      return GetLHS().IsFunctionOfVariable(var_id) ||
+             GetRHS().IsFunctionOfVariable(var_id);
+  }
 }
 
 void SymbolicExpr::GetUsedVariables(
@@ -1067,12 +1050,12 @@ static absl::Mutex& getSymbolicExprStorageMutex() {
 void RegisterSymbolicExprStorage(mlir::MLIRContext* mlir_context) {
   CHECK(mlir_context != nullptr);
   auto* uniquer = &mlir_context->getAffineUniquer();
-  {
-    absl::MutexLock lock(getSymbolicExprStorageMutex());
-    if (!uniquer->isParametricStorageInitialized(
-            mlir::TypeID::get<SymbolicExprStorage>())) {
-      uniquer->registerParametricStorageType<SymbolicExprStorage>();
-    }
+  mlir::TypeID id = mlir::TypeID::get<SymbolicExprStorage>();
+  absl::MutexLockMaybe lock(mlir_context->isMultithreadingEnabled()
+                                ? &getSymbolicExprStorageMutex()
+                                : nullptr);
+  if (!uniquer->isParametricStorageInitialized(id)) {
+    uniquer->registerParametricStorageType<SymbolicExprStorage>();
   }
 }
 

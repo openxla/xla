@@ -30,16 +30,18 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_format.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/command.h"
-#include "xla/backends/gpu/runtime/lock_free_kernel_cache.h"
+#include "xla/backends/gpu/runtime/kernel_thunk_utils.h"
+#include "xla/backends/gpu/runtime/per_device_state.h"
 #include "xla/backends/gpu/runtime/print_buffer_contents.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
+#include "xla/backends/gpu/runtime/zeroed_outputs.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
-#include "xla/service/gpu/launch_dimensions.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/gpu/stream_executor_util.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
@@ -61,9 +63,9 @@ namespace gpu {
 KernelThunk::KernelThunk(Thunk::ThunkInfo thunk_info, std::string kernel_name,
                          const emitters::KernelArguments& kernel_arguments,
                          LaunchDimensions launch_dimensions,
-                         std::optional<se::ClusterDim> cluster_dim,
                          int64_t shmem_bytes,
                          stream_executor::gpu::TmaMetadata tma_metadata,
+                         int devices_per_host,
                          std::vector<int64_t> zeroed_output_buffer_indices,
                          bool use_pdl)
     : Command(Kind::kKernel, std::move(thunk_info)),
@@ -72,17 +74,14 @@ KernelThunk::KernelThunk(Thunk::ThunkInfo thunk_info, std::string kernel_name,
       zeroed_output_buffer_indices_(std::move(zeroed_output_buffer_indices)),
       kernel_name_(std::move(kernel_name)),
       launch_dimensions_(std::move(launch_dimensions)),
-      cluster_dim_(std::move(cluster_dim)),
       shmem_bytes_(shmem_bytes),
       tma_metadata_(std::move(tma_metadata)),
-      use_pdl_(use_pdl) {}
+      use_pdl_(use_pdl),
+      device_states_(devices_per_host) {}
 
 std::string KernelThunk::ToString(int indent) const {
-  return absl::StrFormat(
-      "kernel=%s, profile_annotation=%s, launch dimensions=%s, cluster_dim=%s",
-      kernel_name_, thunk_info().profile_annotation,
-      launch_dimensions_.ToString(),
-      cluster_dim_.has_value() ? cluster_dim_->ToString() : "nullopt");
+  return KernelThunkToString(kernel_name_, thunk_info().profile_annotation,
+                             launch_dimensions_, shmem_bytes_, use_pdl_);
 }
 
 absl::StatusOr<ThunkProto> KernelThunk::ToProto() const {
@@ -97,8 +96,11 @@ absl::StatusOr<ThunkProto> KernelThunk::ToProto() const {
   }
   kernel_proto->set_kernel_name(kernel_name_);
   *kernel_proto->mutable_launch_dimensions() = launch_dimensions_.ToProto();
-  if (cluster_dim_) {
-    *kernel_proto->mutable_cluster_dim() = cluster_dim_->ToProto();
+  // Forward-compatibility dual-write for runtimes up to 2 weeks older.
+  // TODO(akuegel): Remove after December 3, 2026.
+  if (launch_dimensions_.cluster_dims().has_value()) {
+    *kernel_proto->mutable_cluster_dim() =
+        launch_dimensions_.cluster_dims()->ToProto();
   }
   kernel_proto->set_shmem_bytes(shmem_bytes_);
   kernel_proto->set_use_pdl(use_pdl_);
@@ -112,14 +114,30 @@ absl::StatusOr<ThunkProto> KernelThunk::ToProto() const {
 
 absl::StatusOr<std::unique_ptr<KernelThunk>> KernelThunk::FromProto(
     ThunkInfo thunk_info, const KernelThunkProto& proto,
-    absl::Span<const BufferAllocation> buffer_allocations) {
+    absl::Span<const BufferAllocation> buffer_allocations,
+    int devices_per_host) {
   ABSL_ASSIGN_OR_RETURN(LaunchDimensions launch_dimensions,
                         LaunchDimensions::FromProto(proto.launch_dimensions()));
-  std::optional<stream_executor::ClusterDim> cluster_dim;
+  // Backward-compatibility fallback for legacy AOT-compiled kernels without
+  // LaunchDimensionsProto.cluster_dims.
+  // Can be removed in June 2027 (6 months after dual-writing in ToProto ends).
   if (proto.has_cluster_dim()) {
     ABSL_ASSIGN_OR_RETURN(
-        cluster_dim.emplace(),
+        stream_executor::ClusterDim legacy_cluster_dim,
         stream_executor::ClusterDim::FromProto(proto.cluster_dim()));
+    if (launch_dimensions.cluster_dims().has_value()) {
+      if (*launch_dimensions.cluster_dims() != legacy_cluster_dim) {
+        return absl::InvalidArgumentError(absl::StrFormat(
+            "Mismatched cluster dimensions between launch_dimensions (%s) and "
+            "legacy cluster_dim (%s).",
+            launch_dimensions.cluster_dims()->ToString(),
+            legacy_cluster_dim.ToString()));
+      }
+    } else {
+      launch_dimensions = LaunchDimensions(
+          launch_dimensions.block_counts(),
+          launch_dimensions.thread_counts_per_block(), legacy_cluster_dim);
+    }
   }
 
   if (proto.written().size() != proto.args().size() ||
@@ -152,15 +170,16 @@ absl::StatusOr<std::unique_ptr<KernelThunk>> KernelThunk::FromProto(
 
   return std::make_unique<KernelThunk>(
       thunk_info, proto.kernel_name(),
-      emitters::KernelArguments(std::move(arguments)), launch_dimensions,
-      cluster_dim, proto.shmem_bytes(), tma_metadata,
-      std::move(zeroed_output_buffer_indices), proto.use_pdl());
+      emitters::KernelArguments(std::move(arguments)),
+      std::move(launch_dimensions), proto.shmem_bytes(), tma_metadata,
+      devices_per_host, std::move(zeroed_output_buffer_indices),
+      proto.use_pdl());
 }
 
 /*static*/ std::unique_ptr<KernelThunk> KernelThunk::MakeKernelThunk(
     std::string kernel_name, absl::Span<const ShapedSlice> args,
     absl::Span<const BufferUse::MemoryAccess> args_access,
-    LaunchDimensions dims, int64_t shmem_bytes,
+    LaunchDimensions dims, int64_t shmem_bytes, int devices_per_host,
     stream_executor::gpu::TmaMetadata tma_metadata) {
   std::vector<emitters::KernelArgument> kernel_args;
   kernel_args.reserve(args.size());
@@ -172,33 +191,38 @@ absl::StatusOr<std::unique_ptr<KernelThunk>> KernelThunk::FromProto(
   return std::make_unique<KernelThunk>(
       Thunk::ThunkInfo(), std::move(kernel_name),
       emitters::KernelArguments(std::move(kernel_args)), std::move(dims),
-      /*cluster_dim=*/std::nullopt, shmem_bytes, std::move(tma_metadata));
+      shmem_bytes, std::move(tma_metadata), devices_per_host);
 }
 
 absl::Status KernelThunk::Initialize(const InitializeParams& params) {
-  return kernel_cache_
-      .GetOrCreate(
-          params.executor,
-          [&params, this]() -> absl::StatusOr<std::unique_ptr<se::Kernel>> {
-            if (!params.src.binary.empty()) {
-              return CreateKernel(kernel_name_, args_.size(), params.src.binary,
-                                  params.executor, shmem_bytes_, use_pdl_);
-            }
-            return CreateKernel(kernel_name_, args_.size(), params.src.text,
-                                params.executor, shmem_bytes_, use_pdl_);
-          })
-      .status();
+  return device_states_.GetOrCreateAndInitialize(
+      params.executor->device_ordinal(),
+      [&](KernelState* state) -> absl::Status {
+        if (!params.src.binary.empty()) {
+          ABSL_ASSIGN_OR_RETURN(
+              state->kernel,
+              CreateKernel(kernel_name_, args_.size(), params.src.binary,
+                           params.executor, shmem_bytes_, use_pdl_));
+        } else {
+          ABSL_ASSIGN_OR_RETURN(
+              state->kernel,
+              CreateKernel(kernel_name_, args_.size(), params.src.text,
+                           params.executor, shmem_bytes_, use_pdl_));
+        }
+        return absl::OkStatus();
+      });
 }
 
 absl::StatusOr<KernelThunk::KernelWithArgs> KernelThunk::GetKernelAndArgs(
     const BufferAllocations& buffer_allocations,
     se::StreamExecutor* executor) const {
-  se::Kernel* kernel = kernel_cache_.Find(executor);
-  if (kernel == nullptr) {
+  KernelState* state = device_states_.Find(executor->device_ordinal());
+  if (state == nullptr || state->kernel == nullptr) {
     return absl::InternalError(absl::StrFormat(
         "Kernel not loaded for executor (Initialize() not called): %s",
         kernel_name_));
   }
+  se::Kernel* kernel = state->kernel.get();
   absl::InlinedVector<se::KernelArg, 4> kernel_args;
   kernel_args.reserve(args_.size());
   for (int idx = 0; idx < args_.size(); ++idx) {
@@ -225,15 +249,15 @@ absl::Status KernelThunk::ExecuteOnStream(const ExecuteParams& params) {
   se::Stream* stream = params.stream;
   se::StreamExecutor* executor = stream->parent();
 
+  ABSL_ASSIGN_OR_RETURN(auto kernel_with_args,
+                        GetKernelAndArgs(*params.buffer_allocations, executor));
+  auto& [kernel, kernel_args] = kernel_with_args;
+
   for (int64_t index : zeroed_output_buffer_indices_) {
     se::DeviceAddressBase address =
         params.buffer_allocations->GetDeviceAddress(args_[index].slice);
     ABSL_RETURN_IF_ERROR(stream->MemZero(&address, address.size()));
   }
-
-  ABSL_ASSIGN_OR_RETURN(auto kernel_with_args,
-                        GetKernelAndArgs(*params.buffer_allocations, executor));
-  auto& [kernel, kernel_args] = kernel_with_args;
 
   int device_ordinal = executor->device_ordinal();
   XLA_VLOG_DEVICE(3, device_ordinal) << "Launching " << kernel->name();
@@ -245,7 +269,7 @@ absl::Status KernelThunk::ExecuteOnStream(const ExecuteParams& params) {
   return ExecuteKernelOnStream(
       *kernel,
       absl::Span<se::KernelArg>(kernel_args.data(), kernel_args.size()),
-      launch_dimensions_, cluster_dim_, stream);
+      launch_dimensions_, stream);
 }
 
 absl::StatusOr<const se::CommandBuffer::Command*> KernelThunk::Record(
@@ -260,17 +284,34 @@ absl::StatusOr<const se::CommandBuffer::Command*> KernelThunk::Record(
   auto& [kernel, kernel_args] = kernel_with_args;
   auto packed_args = se::PackKernelArgs(kernel_args, shmem_bytes_);
 
+  std::vector<se::DeviceAddressBase> zeroed_outputs;
+  zeroed_outputs.reserve(zeroed_output_buffer_indices_.size());
+  for (int64_t index : zeroed_output_buffer_indices_) {
+    zeroed_outputs.push_back(
+        execute_params.buffer_allocations->GetDeviceAddress(
+            args_[index].slice));
+  }
+  ABSL_ASSIGN_OR_RETURN(ZeroedOutputs zeroed,
+                        RecordZeroedOutputs(this, record_params, record_action,
+                                            command_buffer, zeroed_outputs));
+
   if (auto* create = std::get_if<RecordCreate>(&record_action)) {
-    return command_buffer->CreateLaunch(
-        launch_dimensions_.thread_counts_per_block(),
-        launch_dimensions_.block_counts(), cluster_dim_, *kernel, *packed_args,
-        create->dependencies, priority());
+    ABSL_ASSIGN_OR_RETURN(
+        const se::CommandBuffer::Command* command,
+        command_buffer->CreateLaunch(
+            launch_dimensions_.thread_counts_per_block(),
+            launch_dimensions_.block_counts(),
+            launch_dimensions_.cluster_dims(), *kernel, *packed_args,
+            zeroed.dependencies(create->dependencies), priority()));
+    ABSL_RETURN_IF_ERROR(AttachZeroedOutputs(
+        this, record_params, command_buffer, command, std::move(zeroed)));
+    return command;
   }
   if (auto* update = std::get_if<RecordUpdate>(&record_action)) {
     ABSL_RETURN_IF_ERROR(command_buffer->UpdateLaunch(
         update->command, launch_dimensions_.thread_counts_per_block(),
-        launch_dimensions_.block_counts(), cluster_dim_, *kernel,
-        *packed_args));
+        launch_dimensions_.block_counts(), launch_dimensions_.cluster_dims(),
+        *kernel, *packed_args));
     return update->command;
   }
   return Internal("Invalid record action");

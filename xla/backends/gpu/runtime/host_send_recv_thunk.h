@@ -20,20 +20,17 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
-#include <utility>
 
-#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
-#include "xla/backends/gpu/runtime/host_async_thunk.h"
+#include "xla/backends/gpu/runtime/per_device_state.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/device_id.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/event.h"
@@ -67,6 +64,9 @@ namespace xla::gpu {
 // runtime, as it has name conflict.
 class HostSendRecvAsyncEvents {
  public:
+  explicit HostSendRecvAsyncEvents(int devices_per_host = 0)
+      : device_events_(devices_per_host) {}
+
   // Emplace a new send/recv completion event.
   absl::Status Emplace(se::StreamExecutor* executor, int32_t channel_id,
                        tsl::AsyncValueRef<std::unique_ptr<se::Event>> event);
@@ -76,30 +76,31 @@ class HostSendRecvAsyncEvents {
       se::StreamExecutor* executor, int32_t channel_id);
 
  private:
-  using Key = std::pair<se::StreamExecutor*, /*channel_id=*/int64_t>;
+  // Not internally synchronized. Relies on the caller serializing host-side
+  // thunk execution per device (e.g., PJRT per-device execute_thread).
+  struct DeviceEvents {
+    absl::flat_hash_map</*channel_id=*/int64_t,
+                        tsl::AsyncValueRef<std::unique_ptr<se::Event>>>
+        events;
+  };
 
-  absl::Mutex mutex_;
-  absl::flat_hash_map<Key, tsl::AsyncValueRef<std::unique_ptr<se::Event>>>
-      events_ ABSL_GUARDED_BY(mutex_);
+  PerDeviceState<DeviceEvents> device_events_;
 };
-
-// A map from a unique id to a shared pointer to HostSendRecvAsyncEvents.
-// This is used to match the pairs of HostSend/Recv and HostSend/RecvDone thunks
-// during deserialization.
-using HostSendRecvAsyncEventsMap =
-    absl::flat_hash_map<AsyncEventsUniqueId,
-                        std::shared_ptr<HostSendRecvAsyncEvents>>;
 
 //===----------------------------------------------------------------------===//
 // HostSendThunk
 //===----------------------------------------------------------------------===//
 
-class HostSendThunk : public HostAsyncThunk {
+class HostSendThunk : public Thunk {
  public:
+  // Deserializes a `HostSendThunk`, lazily allocating `async_events` (using
+  // `devices_per_host`) if null or reusing the existing instance so all host
+  // send/recv thunks share one `HostSendRecvAsyncEvents`.
   static absl::StatusOr<std::unique_ptr<HostSendThunk>> FromProto(
       ThunkInfo thunk_info, const HostSendThunkProto& proto,
       absl::Span<const BufferAllocation> allocations,
-      HostSendRecvAsyncEventsMap& async_events_map);
+      std::shared_ptr<HostSendRecvAsyncEvents>& async_events,
+      int devices_per_host = 0);
 
   HostSendThunk(ThunkInfo thunk_info, ShapedSlice buffer, int64_t channel_id,
                 std::shared_ptr<HostSendRecvAsyncEvents> events,
@@ -116,9 +117,7 @@ class HostSendThunk : public HostAsyncThunk {
 
   absl::StatusOr<ThunkProto> ToProto() const override;
 
-  std::optional<AsyncEventsUniqueId> GetAsyncEventsUniqueId() const override;
-
-  bool IsAsyncStart() const override { return events_ != nullptr; }
+  const HostSendRecvAsyncEvents* async_events() const { return events_.get(); }
 
  private:
   ShapedSlice slice_;
@@ -134,12 +133,15 @@ class HostSendThunk : public HostAsyncThunk {
 // HostSendDoneThunk
 //===----------------------------------------------------------------------===//
 
-class HostSendDoneThunk : public HostAsyncThunk {
+class HostSendDoneThunk : public Thunk {
  public:
+  // Lazily allocates `async_events` (using `devices_per_host`) if null or
+  // reuses the existing shared instance; see `HostSendThunk::FromProto`.
   static absl::StatusOr<std::unique_ptr<HostSendDoneThunk>> FromProto(
       ThunkInfo thunk_info, const HostSendDoneThunkProto& proto,
       absl::Span<const BufferAllocation> allocations,
-      HostSendRecvAsyncEventsMap& async_events_map);
+      std::shared_ptr<HostSendRecvAsyncEvents>& async_events,
+      int devices_per_host = 0);
 
   HostSendDoneThunk(ThunkInfo thunk_info, std::optional<ShapedSlice> slice,
                     int64_t channel_id,
@@ -160,9 +162,7 @@ class HostSendDoneThunk : public HostAsyncThunk {
 
   absl::StatusOr<ThunkProto> ToProto() const override;
 
-  std::optional<AsyncEventsUniqueId> GetAsyncEventsUniqueId() const override;
-
-  bool IsAsyncDone() const override { return events_ != nullptr; }
+  const HostSendRecvAsyncEvents* async_events() const { return events_.get(); }
 
  private:
   int64_t channel_id_;
@@ -175,12 +175,15 @@ class HostSendDoneThunk : public HostAsyncThunk {
 //===----------------------------------------------------------------------===//
 // HostRecvThunk
 //===----------------------------------------------------------------------===//
-class HostRecvThunk : public HostAsyncThunk {
+class HostRecvThunk : public Thunk {
  public:
+  // Lazily allocates `async_events` (using `devices_per_host`) if null or
+  // reuses the existing shared instance; see `HostSendThunk::FromProto`.
   static absl::StatusOr<std::unique_ptr<HostRecvThunk>> FromProto(
       ThunkInfo thunk_info, const HostRecvThunkProto& proto,
       absl::Span<const BufferAllocation> allocations,
-      HostSendRecvAsyncEventsMap& async_events_map);
+      std::shared_ptr<HostSendRecvAsyncEvents>& async_events,
+      int devices_per_host = 0);
 
   HostRecvThunk(ThunkInfo thunk_info, Shape shape,
                 BufferAllocation::Slice buffer, int64_t channel_id,
@@ -198,9 +201,7 @@ class HostRecvThunk : public HostAsyncThunk {
 
   absl::StatusOr<ThunkProto> ToProto() const override;
 
-  std::optional<AsyncEventsUniqueId> GetAsyncEventsUniqueId() const override;
-
-  bool IsAsyncStart() const override { return events_ != nullptr; }
+  const HostSendRecvAsyncEvents* async_events() const { return events_.get(); }
 
  private:
   Shape shape_;
@@ -217,12 +218,15 @@ class HostRecvThunk : public HostAsyncThunk {
 // HostRecvDoneThunk
 //===----------------------------------------------------------------------===//
 
-class HostRecvDoneThunk : public HostAsyncThunk {
+class HostRecvDoneThunk : public Thunk {
  public:
+  // Lazily allocates `async_events` (using `devices_per_host`) if null or
+  // reuses the existing shared instance; see `HostSendThunk::FromProto`.
   static absl::StatusOr<std::unique_ptr<HostRecvDoneThunk>> FromProto(
       ThunkInfo thunk_info, const HostRecvDoneThunkProto& proto,
       absl::Span<const BufferAllocation> allocations,
-      HostSendRecvAsyncEventsMap& async_events_map);
+      std::shared_ptr<HostSendRecvAsyncEvents>& async_events,
+      int devices_per_host = 0);
 
   HostRecvDoneThunk(ThunkInfo thunk_info, std::optional<ShapedSlice> slice,
                     int64_t channel_id,
@@ -243,9 +247,7 @@ class HostRecvDoneThunk : public HostAsyncThunk {
 
   absl::StatusOr<ThunkProto> ToProto() const override;
 
-  std::optional<AsyncEventsUniqueId> GetAsyncEventsUniqueId() const override;
-
-  bool IsAsyncDone() const override { return events_ != nullptr; }
+  const HostSendRecvAsyncEvents* async_events() const { return events_.get(); }
 
  private:
   int64_t channel_id_;

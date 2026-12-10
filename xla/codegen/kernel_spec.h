@@ -20,16 +20,13 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "absl/container/flat_hash_set.h"
-#include "absl/container/inlined_vector.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "xla/runtime/work_cluster.h"
 #include "xla/runtime/work_dimensions.h"
 #include "xla/runtime/work_group.h"
-#include "xla/runtime/work_item.h"
-#include "xla/service/buffer_assignment.h"
 #include "xla/service/shaped_slice.h"
 
 namespace xla {
@@ -52,6 +49,8 @@ class KernelSpec {
              absl::flat_hash_set<int64_t> invariant_arguments,
              std::optional<size_t> scratch_bytes = std::nullopt);
 
+  virtual ~KernelSpec() = default;
+
   // Get the backend specific name of the kernel. This may be used to identify
   // the kernel in the backend specific runtime.
   absl::string_view name() const { return name_; }
@@ -69,15 +68,9 @@ class KernelSpec {
   // underlying hardware, and how to use them for perfrormance optimization.
   WorkDimensions work_dimensions() const { return work_dimensions_; }
 
-  NumWorkClusters num_workclusters() const {
-    return work_dimensions_.num_work_clusters;
-  }
-
   NumWorkGroups num_workgroups() const {
     return work_dimensions_.num_work_groups;
   }
-
-  NumWorkItems num_workitems() const { return work_dimensions_.num_work_items; }
 
   // Requested amount of scratch bytes for the kernel (backed by backend
   // specific memory, i.e. on GPU this is shared memory, on CPU it can runtime

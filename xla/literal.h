@@ -19,6 +19,7 @@ limitations under the License.
 #include <algorithm>
 #include <climits>
 #include <complex>
+#include <concepts>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -86,7 +87,6 @@ class LiteralBase {
   bool operator==(const LiteralBase& other) const {
     return Equal(other, false);
   }
-  bool operator!=(const LiteralBase& other) const { return !(*this == other); }
 
   // Compares two literals with optional layout sensitivity. If you use
   // literals in a hash map, together with AbslHashValue or Hash defined below,
@@ -253,8 +253,8 @@ class LiteralBase {
   //
   // Precondition: must be an array.
   template <typename T>
-  typename std::enable_if<std::numeric_limits<T>::is_specialized, bool>::type
-  IsEqualAt(absl::Span<const int64_t> multi_index, T value) const {
+    requires std::numeric_limits<T>::is_specialized
+  bool IsEqualAt(absl::Span<const int64_t> multi_index, T value) const {
     if (auto as_s64 = GetIntegralAsS64(multi_index)) {
       return *as_s64 == value;
     }
@@ -437,7 +437,7 @@ class LiteralBase {
       absl::Span<const int64_t> minor_to_major =
           subshape.layout().minor_to_major();
       DimensionVector elem_index(subshape.dimensions().size());
-      absl::Span<int64_t> elem_index_span(elem_index.data(), elem_index.size());
+      absl::Span<int64_t> elem_index_span = absl::MakeSpan(elem_index);
       int64_t bytes_hashed = 0;
       while (bytes_hashed < bytes_to_hash) {
         int64_t offset =
@@ -475,6 +475,11 @@ class LiteralBase {
   // Converts this literal to another primitive type. Returns an error if the
   // conversion is not possible. This literal must be array-shaped.
   absl::StatusOr<Literal> Convert(PrimitiveType primitive_dest_type) const;
+
+  // Returns whether this literal can be converted to `primitive_dest_type` and
+  // back to its original type without losing any information. Returns false for
+  // non-array literals.
+  bool IsLosslesslyConvertibleTo(PrimitiveType primitive_dest_type) const;
 
   // Clones the underlying buffers into a new Literal.
   Literal Clone() const;
@@ -1415,56 +1420,22 @@ class MutableLiteralBase : public LiteralBase {
   template <typename NativeT>
   void PopulateR4FromArray4D(const Array4D<NativeT>& values);
 
-  // Collection of type aliases for static type checking Literal::Populate(.*)
-  // functions defined below. We rely on templates to be able to inline
-  // generator and populator functions into the call sites.
-
-  template <typename NativeT, typename Generator>
-  using IsGenerator = std::enable_if_t<std::is_convertible_v<
-      NativeT, std::invoke_result_t<Generator, absl::Span<const int64_t>>>>;
-
-  template <typename NativeT, typename Generator>
-  using IsParallelGenerator = std::enable_if_t<std::is_convertible_v<
-      NativeT,
-      std::invoke_result_t<Generator, absl::Span<const int64_t>, int>>>;
-
-  template <typename Populator>
-  using IsPopulator = std::enable_if_t<
-      std::is_invocable_v<Populator, void*, absl::Span<const int64_t>>>;
-
-  template <typename Populator>
-  using IsParallelPopulator = std::enable_if_t<
-      std::is_invocable_v<Populator, void*, absl::Span<const int64_t>, int>>;
-
-  template <typename NativeT, typename Generator>
-  using IsLinearGenerator = std::enable_if_t<
-      std::is_convertible_v<NativeT, std::invoke_result_t<Generator, int64_t>>>;
-
-  template <typename NativeT, typename Generator>
-  using IsLinearParallelGenerator = std::enable_if_t<std::is_convertible_v<
-      NativeT, std::invoke_result_t<Generator, int64_t, int>>>;
-
-  template <typename Populator>
-  using IsLinearPopulator =
-      std::enable_if_t<std::is_invocable_v<Populator, void*, int64_t>>;
-
-  template <typename Populator>
-  using IsLinearParallelPopulator =
-      std::enable_if_t<std::is_invocable_v<Populator, void*, int64_t, int>>;
-
   // Populates literal values by calling the generator function for every cell
   // in this literal object.
   //
   // This literal must have a dense layout.
-  template <typename NativeT, typename Generator,
-            IsGenerator<NativeT, Generator>* = nullptr>
+  template <typename NativeT, typename Generator>
+    requires std::is_convertible_v<
+        NativeT, std::invoke_result_t<Generator, absl::Span<const int64_t>>>
   absl::Status Populate(Generator&& generator);
 
   // A parallel version of Populate(). This can be used if the generator is
   // thread-safe and the values for the shape's different elements are
   // independent.
-  template <typename NativeT, typename Generator,
-            IsParallelGenerator<NativeT, Generator>* = nullptr>
+  template <typename NativeT, typename Generator>
+    requires std::is_convertible_v<
+        NativeT,
+        std::invoke_result_t<Generator, absl::Span<const int64_t>, int>>
   absl::Status PopulateParallel(Generator&& generator);
 
   // Similar to Populate() but takes a populator function that allows caller
@@ -1474,31 +1445,37 @@ class MutableLiteralBase : public LiteralBase {
   // that we can avoid templatizing the method for better code size.
   //
   // This literal must have a dense layout.
-  template <typename Populator, IsPopulator<Populator>* = nullptr>
+  template <typename Populator>
+    requires std::invocable<Populator, void*, absl::Span<const int64_t>>
   absl::Status PopulateInplace(Populator&& populator);
 
   // A parallel version of PopulateInplace(). This can be used if the generator
   // is thread-safe and the values for the shape's different elements are
   // independent.
-  template <typename Populator, IsParallelPopulator<Populator>* = nullptr>
+  template <typename Populator>
+    requires std::invocable<Populator, void*, absl::Span<const int64_t>, int>
   absl::Status PopulateInplaceParallel(Populator&& populator);
 
   // Overload of Populate() that takes a linear index generator.
-  template <typename NativeT, typename Generator,
-            IsLinearGenerator<NativeT, Generator>* = nullptr>
+  template <typename NativeT, typename Generator>
+    requires std::is_convertible_v<NativeT,
+                                   std::invoke_result_t<Generator, int64_t>>
   absl::Status PopulateLinear(Generator&& generator);
 
   // Overload of PopulateParallel() that takes a linear index generator.
-  template <typename NativeT, typename Generator,
-            IsLinearParallelGenerator<NativeT, Generator>* = nullptr>
+  template <typename NativeT, typename Generator>
+    requires std::is_convertible_v<
+        NativeT, std::invoke_result_t<Generator, int64_t, int>>
   absl::Status PopulateLinearParallel(Generator&& generator);
 
   // Overload of PopulateInplace() that takes a linear index generator.
-  template <typename Populator, IsLinearPopulator<Populator>* = nullptr>
+  template <typename Populator>
+    requires std::invocable<Populator, void*, int64_t>
   absl::Status PopulateLinearInplace(Populator&& populator);
 
   // Overload of PopulateInplaceParallel() that takes a linear index generator.
-  template <typename Populator, IsLinearParallelPopulator<Populator>* = nullptr>
+  template <typename Populator>
+    requires std::invocable<Populator, void*, int64_t, int>
   absl::Status PopulateLinearInplaceParallel(Populator&& populator);
 
   // Fills this literal with the given value.
@@ -1543,16 +1520,17 @@ class MutableLiteralBase : public LiteralBase {
   // Implementation details shared between Populate() and PopulateParallel().
   template <typename NativeT, typename Generator>
   absl::Status PopulateInternal(Generator&& generator, bool parallel);
-  void PopulateInplaceInternal(
+  absl::Status PopulateInplaceInternal(
       absl::FunctionRef<void(void*, absl::Span<const int64_t>, int)> populator,
-      bool parallel);
+      bool parallel, PrimitiveType element_type = PRIMITIVE_TYPE_INVALID);
 
   // Implementation details shared between PopulateLinear() and
   // PopulateLinearParallel().
   template <typename NativeT, typename Generator>
   absl::Status PopulateLinearInternal(Generator&& generator, bool parallel);
-  void PopulateLinearInplaceInternal(
-      absl::FunctionRef<void(void*, int64_t, int)> populator, bool parallel);
+  absl::Status PopulateLinearInplaceInternal(
+      absl::FunctionRef<void(void*, int64_t, int)> populator, bool parallel,
+      PrimitiveType element_type = PRIMITIVE_TYPE_INVALID);
 
   friend class LiteralBase;
   friend class MutableBorrowingLiteral;
@@ -1934,19 +1912,21 @@ template <typename NativeT>
 NativeT LiteralBase::Piece::GetLinear(int64_t linear_index) const {
   DCHECK(subshape().IsArray())
       << __func__ << " is only supported for dense arrays: " << subshape();
-  DCHECK_LT(linear_index, element_count()) << "linear_index out of bounds";
-  if (subshape().element_type() == PRED) {
-    return static_cast<NativeT>(buffer()[linear_index] ? true : false);
+  DCHECK_LT(linear_index, data<NativeT>().size())
+      << "linear_index out of bounds";
+  if constexpr (std::is_same_v<NativeT, bool>) {
+    return buffer()[linear_index] != 0;
   }
-  return data<NativeT>().data()[linear_index];
+  return tsl::safe_reinterpret_cast<const NativeT*>(buffer())[linear_index];
 }
 
 template <typename NativeT>
 void LiteralBase::Piece::SetLinear(int64_t linear_index, NativeT value) {
   DCHECK(subshape().IsArray())
       << __func__ << " is only supported for dense arrays: " << subshape();
-  DCHECK_LT(linear_index, element_count()) << "linear_index out of bounds";
-  data<NativeT>().data()[linear_index] = value;
+  DCHECK_LT(linear_index, data<NativeT>().size())
+      << "linear_index out of bounds";
+  tsl::safe_reinterpret_cast<NativeT*>(buffer())[linear_index] = value;
 }
 
 template <typename NativeT>
@@ -2189,127 +2169,93 @@ void MutableLiteralBase::PopulateR4FromArray4D(const Array4D<NativeT>& values) {
 template <typename NativeT, typename Generator>
 absl::Status MutableLiteralBase::PopulateInternal(Generator&& generator,
                                                   bool parallel) {
-  const Shape& this_shape = shape();
-  DCHECK(this_shape.IsArray());
-  TF_RET_CHECK(this_shape.element_type() ==
-               primitive_util::NativeToPrimitiveType<NativeT>())
-      << "Failing to populate literal with element type "
-      << primitive_util::LowercasePrimitiveTypeName(this_shape.element_type())
-      << " using data of type "
-      << primitive_util::LowercasePrimitiveTypeName(
-             primitive_util::NativeToPrimitiveType<NativeT>());
-  PopulateInplaceInternal(
+  return PopulateInplaceInternal(
       [&](void* dest, absl::Span<const int64_t> indices, int thread_id) {
         *static_cast<NativeT*>(dest) = generator(indices, thread_id);
       },
-      parallel);
-  return absl::OkStatus();
+      parallel, primitive_util::NativeToPrimitiveType<NativeT>());
 }
 
-template <typename NativeT, typename Generator,
-          MutableLiteralBase::IsGenerator<NativeT, Generator>*>
+template <typename NativeT, typename Generator>
+  requires std::is_convertible_v<
+      NativeT, std::invoke_result_t<Generator, absl::Span<const int64_t>>>
 absl::Status MutableLiteralBase::Populate(Generator&& generator) {
-  TF_RET_CHECK(shape().IsArray())
-      << __func__ << " is only supported for dense arrays: " << shape();
   return PopulateInternal<NativeT>(
       [&](absl::Span<const int64_t> indexes, int /*thread_id*/) {
         return generator(indexes);
       },
       /*parallel=*/false);
 }
-template <typename NativeT, typename Generator,
-          MutableLiteralBase::IsParallelGenerator<NativeT, Generator>*>
+template <typename NativeT, typename Generator>
+  requires std::is_convertible_v<
+      NativeT, std::invoke_result_t<Generator, absl::Span<const int64_t>, int>>
 absl::Status MutableLiteralBase::PopulateParallel(Generator&& generator) {
-  TF_RET_CHECK(shape().IsArray())
-      << __func__ << " is only supported for dense arrays: " << shape();
-  return PopulateInternal<NativeT>(generator,
-                                   /*parallel=*/element_count() > 32);
+  return PopulateInternal<NativeT>(std::forward<Generator>(generator),
+                                   /*parallel=*/true);
 }
 
 template <typename NativeT, typename Generator>
 absl::Status MutableLiteralBase::PopulateLinearInternal(Generator&& generator,
                                                         bool parallel) {
-  const Shape& this_shape = shape();
-  DCHECK(this_shape.IsArray());
-  TF_RET_CHECK(this_shape.element_type() ==
-               primitive_util::NativeToPrimitiveType<NativeT>())
-      << "Failing to populate literal with element type "
-      << primitive_util::LowercasePrimitiveTypeName(this_shape.element_type())
-      << " using data of type "
-      << primitive_util::LowercasePrimitiveTypeName(
-             primitive_util::NativeToPrimitiveType<NativeT>());
-  PopulateLinearInplaceInternal(
+  return PopulateLinearInplaceInternal(
       [&](void* dest, int64_t linear_index, int thread_id) {
         *static_cast<NativeT*>(dest) = generator(linear_index, thread_id);
       },
-      parallel);
-  return absl::OkStatus();
+      parallel, primitive_util::NativeToPrimitiveType<NativeT>());
 }
 
-template <typename NativeT, typename Generator,
-          MutableLiteralBase::IsLinearGenerator<NativeT, Generator>*>
+template <typename NativeT, typename Generator>
+  requires std::is_convertible_v<NativeT,
+                                 std::invoke_result_t<Generator, int64_t>>
 absl::Status MutableLiteralBase::PopulateLinear(Generator&& generator) {
-  TF_RET_CHECK(shape().IsArray())
-      << __func__ << " is only supported for dense arrays: " << shape();
   return PopulateLinearInternal<NativeT>(
       [&](int64_t linear_index, int /*thread_id*/) {
         return generator(linear_index);
       },
       /*parallel=*/false);
 }
-template <typename NativeT, typename Generator,
-          MutableLiteralBase::IsLinearParallelGenerator<NativeT, Generator>*>
+template <typename NativeT, typename Generator>
+  requires std::is_convertible_v<NativeT,
+                                 std::invoke_result_t<Generator, int64_t, int>>
 absl::Status MutableLiteralBase::PopulateLinearParallel(Generator&& generator) {
-  TF_RET_CHECK(shape().IsArray())
-      << __func__ << " is only supported for dense arrays: " << shape();
   return PopulateLinearInternal<NativeT>(std::forward<Generator>(generator),
-                                         /*parallel=*/element_count() > 32);
+                                         /*parallel=*/true);
 }
 
-template <typename Populator, MutableLiteralBase::IsPopulator<Populator>*>
+template <typename Populator>
+  requires std::invocable<Populator, void*, absl::Span<const int64_t>>
 absl::Status MutableLiteralBase::PopulateInplace(Populator&& populator) {
-  TF_RET_CHECK(shape().IsArray())
-      << __func__ << " is only supported for dense arrays: " << shape();
-  PopulateInplaceInternal(
+  return PopulateInplaceInternal(
       [&](void* dest, absl::Span<const int64_t> indexes, int /*thread_id*/) {
         return populator(dest, indexes);
       },
       /*parallel=*/false);
-  return absl::OkStatus();
 }
 
-template <typename Populator,
-          MutableLiteralBase::IsParallelPopulator<Populator>*>
+template <typename Populator>
+  requires std::invocable<Populator, void*, absl::Span<const int64_t>, int>
 absl::Status MutableLiteralBase::PopulateInplaceParallel(
     Populator&& populator) {
-  TF_RET_CHECK(shape().IsArray())
-      << __func__ << " is only supported for dense arrays: " << shape();
-  PopulateInplaceInternal(std::forward<Populator>(populator),
-                          /*parallel=*/element_count() > 32);
-  return absl::OkStatus();
+  return PopulateInplaceInternal(std::forward<Populator>(populator),
+                                 /*parallel=*/true);
 }
 
-template <typename Populator, MutableLiteralBase::IsLinearPopulator<Populator>*>
+template <typename Populator>
+  requires std::invocable<Populator, void*, int64_t>
 absl::Status MutableLiteralBase::PopulateLinearInplace(Populator&& populator) {
-  TF_RET_CHECK(shape().IsArray())
-      << __func__ << " is only supported for dense arrays: " << shape();
-  PopulateLinearInplaceInternal(
+  return PopulateLinearInplaceInternal(
       [&](void* dest, int64_t linear_index, int /*thread_id*/) {
         return populator(dest, linear_index);
       },
       /*parallel=*/false);
-  return absl::OkStatus();
 }
 
-template <typename Populator,
-          MutableLiteralBase::IsLinearParallelPopulator<Populator>*>
+template <typename Populator>
+  requires std::invocable<Populator, void*, int64_t, int>
 absl::Status MutableLiteralBase::PopulateLinearInplaceParallel(
     Populator&& populator) {
-  TF_RET_CHECK(shape().IsArray())
-      << __func__ << " is only supported for dense arrays: " << shape();
-  PopulateLinearInplaceInternal(std::forward<Populator>(populator),
-                                /*parallel=*/element_count() > 32);
-  return absl::OkStatus();
+  return PopulateLinearInplaceInternal(std::forward<Populator>(populator),
+                                       /*parallel=*/true);
 }
 
 template <typename NativeT>

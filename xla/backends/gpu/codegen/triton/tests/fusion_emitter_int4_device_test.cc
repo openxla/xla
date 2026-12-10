@@ -18,7 +18,6 @@ limitations under the License.
 
 #include <memory>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -42,10 +41,8 @@ namespace xla {
 namespace gpu {
 namespace {
 
-class TritonTestBase : public HloInterpreterReferenceMixin<HloPjRtGpuTestBase> {
+class TritonTest : public HloInterpreterReferenceMixin<HloPjRtGpuTestBase> {
  public:
-  virtual bool EnableTilingPropagation() const = 0;
-
   DebugOptions GetDebugOptionsForTest() const override {
     DebugOptions debug_options = HloPjRtGpuTestBase::GetDebugOptionsForTest();
     // Do not fall back to cuBLAS, we are testing Triton.
@@ -55,24 +52,9 @@ class TritonTestBase : public HloInterpreterReferenceMixin<HloPjRtGpuTestBase> {
     debug_options.set_xla_gpu_gemm_rewrite_size_threshold(0);
     debug_options
         .set_xla_gpu_experimental_enable_subchannel_dequantisation_fusion(true);
-    debug_options.set_xla_gpu_experimental_enable_tiling_propagation(
-        EnableTilingPropagation());
     return debug_options;
   }
 };
-
-class TritonTest : public TritonTestBase,
-                   public ::testing::WithParamInterface<bool> {
- public:
-  bool EnableTilingPropagation() const override { return GetParam(); }
-};
-
-INSTANTIATE_TEST_SUITE_P(TritonTestWithTilingParam, TritonTest,
-                         ::testing::Bool(),
-                         [](const ::testing::TestParamInfo<bool>& info) {
-                           return info.param ? "ExperimentalTiling"
-                                             : "SymbolicTiling";
-                         });
 
 // The following tests are for the channel and subchannel dequantization
 // fusions. We run the fused version to avoid the HLO passes and prove that
@@ -83,7 +65,7 @@ INSTANTIATE_TEST_SUITE_P(TritonTestWithTilingParam, TritonTest,
 //   broadcast -> multiply -> bitcast -> dot.
 // 2. The case where we do:
 //   broadcast -> reshape -> multiply -> dot.
-TEST_P(TritonTest, FuseChannelDequantizationFused) {
+TEST_F(TritonTest, FuseChannelDequantizationFused) {
   // This test is a channel dequantization fusion of the form:
   //   param(1) -> bitcast -> broadcast -> multiply -> bitcast -> dot.
   // In a nested fusion, the parameter bitcast can be hoisted out of the fusion,
@@ -122,7 +104,7 @@ ENTRY entry_computation {
       kHloText, ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
 }
 
-TEST_P(TritonTest, FuseSubchannelDequantizationWithTranspose) {
+TEST_F(TritonTest, FuseSubchannelDequantizationWithTranspose) {
   constexpr absl::string_view kHloText = R"(
     HloModule FuseSubchannelDequantizationWithTranspose
 
@@ -150,37 +132,27 @@ TEST_P(TritonTest, FuseSubchannelDequantizationWithTranspose) {
     }
   )";
   ASSERT_OK_AND_ASSIGN(auto module, GetOptimizedModule(kHloText));
-  std::string pattern =
-      R"(
+  // Check that the transpose of the scales and the broadcast are fused into
+  // the Triton GEMM together with the dequantization multiply. Depending on
+  // the GEMM fusion version, the multiply consumes the broadcast either
+  // directly or through a bitcast to the dot operand shape. On some devices
+  // (e.g. A100) bf16 multiply is not supported, so there is an additional
+  // convert to f32 in between.
+  constexpr absl::string_view kPattern = R"(
     CHECK:    %[[transpose:.*]] = bf16[2,64,8]{2,1,0} transpose(
     CHECK:    %[[broadcast:.*]] = {{.*}} broadcast(%[[transpose]])
-    CHECK-PTX: multiply({{.*}}, %[[broadcast]])
-    CHECK-GCN: %[[convert:.*]] = f32[2,64,8,256]{3,2,1,0} convert(%[[broadcast]])
-    CHECK-GCN: multiply({{.*}}, %[[convert]])
+    CHECK:    multiply(
     CHECK:    ENTRY
     CHECK:    __triton
   )";
-  if (device_description().cuda_compute_capability().IsAmpere()) {
-    // On A100, multiply with bf16 is not supported, so we have an additional
-    // convert op that we need to match.
-    pattern =
-        R"(
-    CHECK:    %[[transpose:.*]] = bf16[2,64,8]{2,1,0} transpose(
-    CHECK:    %[[broadcast:.*]] = {{.*}} broadcast(%[[transpose]])
-    CHECK:    %[[convert:.*]] = {{.*}} convert(%[[broadcast]])
-    CHECK:    multiply({{.*}}, %[[convert]])
-    CHECK:    ENTRY
-    CHECK:    __triton
-  )";
-  }
-  EXPECT_THAT(RunFileCheck(module->ToString(), pattern),
+  EXPECT_THAT(RunFileCheck(module->ToString(), kPattern),
               absl_testing::IsOkAndHolds(true));
 
   EXPECT_TRUE(RunAndCompareNoHloPasses(
       std::move(module), ErrorSpec{/*aabs=*/1e-2, /*arel=*/1e-2}));
 }
 
-TEST_P(TritonTest, FuseSubchannelDequantization) {
+TEST_F(TritonTest, FuseSubchannelDequantization) {
   // This test is a Subchannel Dequantization fusion.
   // We run the non-fused version with the goal to fail if an hlo rewrite broke
   // the dequantization logic. The case where we do:
@@ -221,7 +193,7 @@ TEST_P(TritonTest, FuseSubchannelDequantization) {
 // options.set_print_backend_config(true);
 // std::cout << "Dumping module: " << module->ToString(options) << std::endl;
 
-TEST_P(TritonTest, FuseChannelDequantization) {
+TEST_F(TritonTest, FuseChannelDequantization) {
   // This test is a Channel Dequantization fusion.
   // We run the non-fused version with the goal to fail if an hlo rewrite broke
   // the dequantization logic. The case where we do:
@@ -259,7 +231,7 @@ TEST_P(TritonTest, FuseChannelDequantization) {
       std::move(module), ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
 }
 
-TEST_P(TritonTest, FuseSubchannelDequantizationFused) {
+TEST_F(TritonTest, FuseSubchannelDequantizationFused) {
   // This test is a Subchannel Dequantization fusion.
   // We run the fused version to avoid the hlo passes.
   // The case where we do:
@@ -301,7 +273,7 @@ ENTRY main {
       kHloText, ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
 }
 
-TEST_P(TritonTest, FuseBroadcastBitcastMultiplyInPrologue) {
+TEST_F(TritonTest, FuseBroadcastBitcastMultiplyInPrologue) {
   // This test is a Subchannel Dequantization fusion.
   constexpr absl::string_view kHloText = R"(
     HloModule FuseBroadcastBitcastMultiplyInPrologue
@@ -336,7 +308,7 @@ TEST_P(TritonTest, FuseBroadcastBitcastMultiplyInPrologue) {
       std::move(module), ErrorSpec{/*aabs=*/1e-5, /*arel=*/1e-5}));
 }
 
-TEST_P(TritonTest, DotWithInt4WeightsOnLhsFusedWithMultiplyByChannelScales) {
+TEST_F(TritonTest, DotWithInt4WeightsOnLhsFusedWithMultiplyByChannelScales) {
   constexpr absl::string_view kHloText = R"(
 HloModule DotWithI4WeightsOnLhsFusedWithMultiplyByChannelScales
 
@@ -371,7 +343,7 @@ ENTRY main {
       kHloText, ErrorSpec{/*aabs=*/1e-5, /*arel=*/1e-5}));
 }
 
-TEST_P(TritonTest, FuseMultiplyInPrologue) {
+TEST_F(TritonTest, FuseMultiplyInPrologue) {
   constexpr absl::string_view kHloText = R"(
     HloModule FuseMultiplyInPrologue
 
@@ -401,7 +373,7 @@ TEST_P(TritonTest, FuseMultiplyInPrologue) {
 }
 
 // TODO(b/449140429): Re-enable this test.
-TEST_P(TritonTest, DISABLED_FuseMultiplyInEpilogue) {
+TEST_F(TritonTest, DISABLED_FuseMultiplyInEpilogue) {
   constexpr absl::string_view kHloText = R"(
     HloModule FuseMultiplyInEpilogue
 
@@ -427,7 +399,7 @@ TEST_P(TritonTest, DISABLED_FuseMultiplyInEpilogue) {
               absl_testing::IsOkAndHolds(true));
 }
 
-TEST_P(TritonTest, NonstandardLayoutInt4) {
+TEST_F(TritonTest, NonstandardLayoutInt4) {
   if (device_description().cuda_compute_capability().IsBlackwell()) {
     GTEST_SKIP() << "Skipping flaky test for Blackwell GPUs (b/476375458).";
   }
@@ -485,16 +457,11 @@ struct I4TestParams {
 };
 
 class ParametrizedTritonTest
-    : public TritonTestBase,
-      public ::testing::WithParamInterface<std::tuple<I4TestParams, bool>> {
- public:
-  bool EnableTilingPropagation() const override {
-    return std::get<1>(GetParam());
-  }
-};
+    : public TritonTest,
+      public ::testing::WithParamInterface<I4TestParams> {};
 
 TEST_P(ParametrizedTritonTest, Int4WeightsOnTheLhs) {
-  const I4TestParams& i4_params = std::get<0>(GetParam());
+  const I4TestParams& i4_params = GetParam();
   if (i4_params.HasBatchDim()) {
     GTEST_SKIP() << "2d test ignores batch dim case.";
   }
@@ -532,7 +499,7 @@ ENTRY entry_computation {
 }
 
 TEST_P(ParametrizedTritonTest, Int4WeightsOnTheLhsWithBatchDim) {
-  const I4TestParams& i4_params = std::get<0>(GetParam());
+  const I4TestParams& i4_params = GetParam();
   if (!i4_params.HasBatchDim()) {
     GTEST_SKIP() << "3d test ignores 2d case.";
   }
@@ -569,7 +536,7 @@ ENTRY entry_computation {
 }
 
 TEST_P(ParametrizedTritonTest, Int4WeightsOnTheRhs) {
-  const I4TestParams& i4_params = std::get<0>(GetParam());
+  const I4TestParams& i4_params = GetParam();
   if (i4_params.HasBatchDim()) {
     GTEST_SKIP() << "2d test ignores batch dim case.";
   }
@@ -645,16 +612,11 @@ std::vector<I4TestParams> Int4TestCases() {
   };
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    ParametrizedTritonTest, ParametrizedTritonTest,
-    ::testing::Combine(::testing::ValuesIn(Int4TestCases()), ::testing::Bool()),
-    [](const ::testing::TestParamInfo<std::tuple<I4TestParams, bool>>& info) {
-      return absl::StrCat(
-          std::get<0>(info.param).name,
-          std::get<1>(info.param) ? "ExperimentalTiling" : "SymbolicTiling");
-    });
+INSTANTIATE_TEST_SUITE_P(ParametrizedTritonTest, ParametrizedTritonTest,
+                         ::testing::ValuesIn(Int4TestCases()),
+                         I4TestParams::ToString);
 
-TEST_P(TritonTest, NonstandardLayoutWithManyNonContractingDims) {
+TEST_F(TritonTest, NonstandardLayoutWithManyNonContractingDims) {
   constexpr absl::string_view kHloText = R"(
     HloModule NonstandardLayoutWithManyNonContractingDims
 
@@ -673,11 +635,11 @@ TEST_P(TritonTest, NonstandardLayoutWithManyNonContractingDims) {
       std::move(module), ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-2}));
 }
 
-TEST_P(TritonTest, NonstandardLayoutWithManyNonContractingDimsReversedLayout) {
-  if (device_description().cuda_compute_capability().IsBlackwell()) {
-    GTEST_SKIP() << "Skipping flaky test for Blackwell GPUs (b/476375458).";
-  }
-  // We cannot do triton_gemm and we use cuBLAS instead.
+TEST_F(TritonTest, NonstandardLayoutWithManyNonContractingDimsReversedLayout) {
+  // The minor (packed) dimension of the S4 operand becomes the major part of
+  // the merged non-contracting dimension, so it cannot be tiled in Triton and
+  // the int4 unpacking has to stay out of the Triton fusion.
+  // Confirm that it can still be compiled and run.
   constexpr absl::string_view kHloText = R"(
     HloModule NonstandardLayoutWithManyNonContractingDimsReversedLayout
 
@@ -689,14 +651,10 @@ TEST_P(TritonTest, NonstandardLayoutWithManyNonContractingDimsReversedLayout) {
     }
   )";
 
-  ASSERT_OK_AND_ASSIGN(auto module, GetOptimizedModule(kHloText));
-  EXPECT_THAT(RunFileCheck(module->ToString(), "CHECK: __triton"),
-              absl_testing::IsOkAndHolds(true));
-  EXPECT_TRUE(RunAndCompareNoHloPasses(
-      std::move(module), ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
+  EXPECT_TRUE(RunAndCompare(kHloText, ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
 }
 
-TEST_P(TritonTest, RejectTritonFusionForWithMinorBatchDim) {
+TEST_F(TritonTest, RejectTritonFusionForWithMinorBatchDim) {
   constexpr absl::string_view kHloText = R"(
     HloModule RejectTritonFusionForWithMinorBatchDim
 
@@ -716,7 +674,7 @@ TEST_P(TritonTest, RejectTritonFusionForWithMinorBatchDim) {
               absl_testing::IsOkAndHolds(true));
 }
 
-TEST_P(TritonTest, LHSWithMinorDimEqualTo1) {
+TEST_F(TritonTest, LHSWithMinorDimEqualTo1) {
   // We prove that triton can handle int4 dot with non contracting dim size
   // equal to 1 on the left-hand side.
   constexpr absl::string_view kHloText = R"(
@@ -747,7 +705,7 @@ ENTRY main {
       kHloText, ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
 }
 
-TEST_P(TritonTest, RHSWithMinorDimEqualTo1) {
+TEST_F(TritonTest, RHSWithMinorDimEqualTo1) {
   // We prove that triton can handle int4 dot with non contracting dim size
   // equal to 1 on the right-hand side.
   constexpr absl::string_view kHloText = R"(
@@ -778,7 +736,7 @@ ENTRY main {
       kHloText, ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
 }
 
-TEST_P(TritonTest, LHSNonMinorContractingDim) {
+TEST_F(TritonTest, LHSNonMinorContractingDim) {
   // We prove that triton can handle int4 dot with non minor
   // lhs_contracting_dim.
   constexpr absl::string_view kHloText = R"(
@@ -808,7 +766,7 @@ ENTRY main {
       kHloText, ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
 }
 
-TEST_P(TritonTest, LHSMinorContractingDim) {
+TEST_F(TritonTest, LHSMinorContractingDim) {
   // We prove that triton can handle int4 dot with minor lhs_contracting_dim.
   constexpr absl::string_view kHloText = R"(
 HloModule LHSMinorContractingDim
@@ -837,7 +795,7 @@ ENTRY main {
       kHloText, ErrorSpec{/*aabs=*/1e-2, /*arel=*/1e-2}));
 }
 
-TEST_P(TritonTest, RHSTestWithNotMinorContractingDim) {
+TEST_F(TritonTest, RHSTestWithNotMinorContractingDim) {
   constexpr absl::string_view kHloText = R"(
 HloModule RHSTestWithNotMinorContractingDim
 
@@ -865,7 +823,7 @@ ENTRY main {
       kHloText, ErrorSpec{/*aabs=*/1e-2, /*arel=*/1e-2}));
 }
 
-TEST_P(TritonTest, RHSTestWithMinorContractingDim) {
+TEST_F(TritonTest, RHSTestWithMinorContractingDim) {
   constexpr absl::string_view kHloText = R"(
 triton_computation {
   p0 = bf16[8,1024]{1,0} parameter(0)

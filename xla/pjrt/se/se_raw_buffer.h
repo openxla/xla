@@ -18,11 +18,13 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/common_pjrt_client.h"
 #include "xla/pjrt/device_event.h"
@@ -70,7 +72,7 @@ class PjRtStreamExecutorDeviceEventPromise : public PjRtDeviceEventPromise {
 class PjRtStreamExecutorRawBuffer : public CommonPjRtRawBufferImpl {
  public:
   PjRtStreamExecutorRawBuffer(
-      PjRtStreamExecutorRawClient* client, PjRtMemorySpace* memory_space,
+      PjRtStreamExecutorRawClient* client, PJRT_Memory* memory_space,
       LocalDeviceState* local_device,
       tsl::AsyncValueRef<RawSEDeviceMemory> device_buffer, size_t buffer_size)
       : client_(client),
@@ -79,7 +81,7 @@ class PjRtStreamExecutorRawBuffer : public CommonPjRtRawBufferImpl {
         device_buffer_(device_buffer),
         buffer_size_(buffer_size) {}
 
-  PjRtMemorySpace* memory_space() const override { return memory_space_; }
+  PJRT_Memory* c_memory_space() const override { return memory_space_; }
 
   LocalDeviceState* local_device() const { return local_device_; }
 
@@ -90,8 +92,7 @@ class PjRtStreamExecutorRawBuffer : public CommonPjRtRawBufferImpl {
   }
 
   void* GetHostPointer() const override {
-    return client_->IsOnCpu(memory_space()) ? device_buffer_->opaque()
-                                            : nullptr;
+    return client_->IsOnCpu(memory_space_) ? device_buffer_->opaque() : nullptr;
   }
 
   void* OpaqueDeviceMemoryDataPointer() const override {
@@ -108,7 +109,19 @@ class PjRtStreamExecutorRawBuffer : public CommonPjRtRawBufferImpl {
       void* dst, int64_t offset, int64_t transfer_size,
       PjRtDeviceEventRefVector dependencies) override;
 
+  std::optional<absl::StatusOr<PjRtDeviceEventRef>>
+  CopyChunksFromHostToDeviceAndReturnEvent(
+      absl::Span<const absl::Span<const uint8_t>> chunks,
+      PjRtDeviceEventRefVector dependencies) override;
+
+  std::optional<absl::StatusOr<PjRtDeviceEventRef>>
+  CopyChunksFromDeviceToHostAndReturnEvent(
+      absl::Span<const absl::Span<uint8_t>> chunks,
+      PjRtDeviceEventRefVector dependencies) override;
+
   absl::StatusOr<PjRtDeviceEventRef> MakeAllocationReadyEvent() override;
+
+  tsl::AsyncValueRef<ExternalDmaAccess> AcquireExternalDmaAccess() override;
 
   absl::StatusOr<PjRtRawBufferRef> Slice(int64_t offset, int64_t size) override;
 
@@ -132,7 +145,7 @@ class PjRtStreamExecutorRawBuffer : public CommonPjRtRawBufferImpl {
 
  private:
   PjRtStreamExecutorRawClient* client_;
-  PjRtMemorySpace* memory_space_;
+  PJRT_Memory* memory_space_;
   LocalDeviceState* local_device_;
   tsl::AsyncValueRef<RawSEDeviceMemory> device_buffer_;
   size_t buffer_size_;

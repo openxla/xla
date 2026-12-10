@@ -46,6 +46,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/runtime/device_id.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
@@ -114,15 +115,17 @@ class TfPjRtBuffer : public PjRtBuffer {
   Future<> GetReadyFuture() override { return wrapped_->GetReadyFuture(); }
   bool IsOnCpu() const override { return wrapped_->IsOnCpu(); }
 
-  // Not thread-safe. The caller should promises to have some external
-  // synchronization that ensures that all uses of the buffer have completed
-  // (and a thread synchronization has occurred that involves all the necessary
-  // memory barriers) before this method is called.
-  void DestroyWrappedBuffer() { wrapped_.reset(nullptr); }
+  // Destroys the wrapped PjRtBuffer and untracks this buffer from TfPjRtClient.
+  // Synchronizes with TfPjRtClient::DestroyWrappedBuffersAndClient() and
+  // ~TfPjRtBuffer(), but callers must still ensure no other uses of the buffer
+  // run concurrently.
+  void DestroyWrappedBuffer();
 
  private:
+  friend class TfPjRtClient;
   TfPjRtClient* client_;
   std::unique_ptr<PjRtBuffer> wrapped_;
+  int mutex_id_ = -1;
 };
 
 // Wrapper for PjRtLoadedExecutable that wraps and unwraps argument and result
@@ -143,10 +146,6 @@ class TfPjRtExecutable : public PjRtLoadedExecutable {
   }
   const DeviceAssignment& device_assignment() const override {
     return wrapped_->device_assignment();
-  }
-  absl::Span<const LogicalDeviceIds> addressable_device_logical_ids()
-      const override {
-    return wrapped_->addressable_device_logical_ids();
   }
   absl::Span<PjRtDevice* const> addressable_devices() const override {
     return wrapped_->addressable_devices();
@@ -181,6 +180,14 @@ class TfPjRtExecutable : public PjRtLoadedExecutable {
 
   void Delete() override { return wrapped_->Delete(); }
   bool IsDeleted() const override { return wrapped_->IsDeleted(); }
+
+  PjRtExecutable* GetExecutable() const override {
+    return wrapped_->GetExecutable();
+  }
+
+  absl::StatusOr<CompiledMemoryStats> GetCompiledMemoryStats() const override {
+    return wrapped_->GetCompiledMemoryStats();
+  }
 
   absl::StatusOr<std::string> SerializeExecutable() const override {
     return wrapped_->SerializeExecutable();
@@ -299,12 +306,14 @@ class TfPjRtClient : public PjRtClient {
     return WrapBuffer(
         wrapped_->BufferFromHostLiteral(literal, memory_space, device_layout));
   }
+  using PjRtClient::CreateViewOfDeviceBuffer;
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> CreateViewOfDeviceBuffer(
       void* device_ptr, const Shape& shape, PjRtMemorySpace* memory_space,
       std::function<void()> on_delete_callback,
-      std::optional<std::intptr_t> stream) override {
+      std::optional<std::intptr_t> stream, bool is_mutable) override {
     return WrapBuffer(wrapped_->CreateViewOfDeviceBuffer(
-        device_ptr, shape, memory_space, on_delete_callback, stream));
+        device_ptr, shape, memory_space, std::move(on_delete_callback), stream,
+        is_mutable));
   }
   absl::StatusOr<std::uintptr_t> UnsafeBufferPointer(
       PjRtBuffer* buffer) override {
@@ -352,14 +361,23 @@ class TfPjRtClient : public PjRtClient {
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> WrapExecutable(
       absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> to_wrap);
 
+  friend class TfPjRtBuffer;
+  void UntrackAndDestroyBuffer(TfPjRtBuffer* buffer);
+
   std::unique_ptr<PjRtClient> wrapped_;
 
-  absl::flat_hash_map<int, int> mutex_id_from_device_id_;
+  absl::flat_hash_map<GlobalDeviceId, int> mutex_id_from_device_id_;
+
+  absl::Mutex destroy_mu_;
 
   // Depending on `sizeof(absl::flat_hash_set<TfPjRtBuffer*>)`, might need to
   // add some padding to the struct.
   struct DeviceBuffers {
+    absl::Mutex track_mu;
+    bool track_closed ABSL_GUARDED_BY(track_mu) = false;
     absl::Mutex mu;
+    bool destroyed ABSL_GUARDED_BY(mu) = false;
+    int active_destroys ABSL_GUARDED_BY(mu) = 0;
     absl::flat_hash_set<TfPjRtBuffer*> alive_buffers ABSL_GUARDED_BY(mu);
   };
   std::vector<DeviceBuffers> alive_buffers_;

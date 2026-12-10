@@ -39,13 +39,13 @@ load("//third_party/dlpack:workspace.bzl", dlpack = "repo")
 load("//third_party/ducc:workspace.bzl", ducc = "repo")
 load("//third_party/eigen3:workspace.bzl", eigen3 = "repo")
 load("//third_party/farmhash:workspace.bzl", farmhash = "repo")
+load("//third_party/flatbuffers:workspace.bzl", flatbuffers = "repo")
 load("//third_party/fmt:workspace.bzl", fmt = "repo")
 load("//third_party/FP16:workspace.bzl", FP16 = "repo")
 load("//third_party/fxdiv:workspace.bzl", fxdiv = "repo")
 load("//third_party/gemmlowp:workspace.bzl", gemmlowp = "repo")
 load("//third_party/gloo:workspace.bzl", gloo = "repo")
 load("//third_party/gpus:rocm_configure.bzl", "rocm_configure")
-load("//third_party/gutil:workspace.bzl", gutil = "repo")
 load("//third_party/highway:workspace.bzl", highway = "repo")
 load("//third_party/highwayhash:workspace.bzl", highwayhash = "repo")
 load("//third_party/hwloc:workspace.bzl", hwloc = "repo")
@@ -54,6 +54,7 @@ load("//third_party/kleidiai:workspace.bzl", kleidiai = "repo")
 load("//third_party/libdrm:workspace.bzl", libdrm = "repo")
 load("//third_party/llvm:workspace.bzl", llvm = "repo")
 load("//third_party/llvm_openmp:workspace.bzl", llvm_openmp = "repo")
+load("//third_party/lz4:workspace.bzl", lz4 = "repo")
 load("//third_party/mkl_dnn:workspace.bzl", onednn = "repo")
 load("//third_party/mpitrampoline:workspace.bzl", mpitrampoline = "repo")
 load("//third_party/nanobind:workspace.bzl", nanobind = "repo")
@@ -82,7 +83,6 @@ load("//third_party/slinky:workspace.bzl", slinky = "repo")
 load("//third_party/spdlog:workspace.bzl", spdlog = "repo")
 load("//third_party/sqlite:workspace.bzl", sqlite = "repo")
 load("//third_party/stablehlo:workspace.bzl", stablehlo = "repo")
-load("//third_party/system_libpci:workspace.bzl", system_libpci = "repo")
 load("//third_party/tensor_ir:workspace.bzl", tensor_ir = "repo")
 load("//third_party/tensorrt:tensorrt_configure.bzl", "tensorrt_configure")
 load("//third_party/tensorrt:workspace.bzl", tensorrt = "repo")
@@ -110,13 +110,15 @@ def _initialize_third_party():
     ducc()
     eigen3()
     farmhash()
+
+    # Only needed in WORKSPACE builds; bzlmod uses the BCR module.
+    flatbuffers()
     fmt()
     fxdiv()
     riegeli()
     brotli()
     gemmlowp()
     gloo()
-    gutil()
     highway()
     highwayhash()
     hwloc()
@@ -124,6 +126,9 @@ def _initialize_third_party():
     kleidiai()
     libdrm()
     llvm_openmp()
+
+    # Only needed in WORKSPACE builds; bzlmod uses the BCR module.
+    lz4()
     ml_dtypes()
     mpitrampoline()
     nanobind()
@@ -144,7 +149,6 @@ def _initialize_third_party():
     rmm()
     robin_map()
     rdma_core()
-    system_libpci()  # ROCm CI image's pciutils headers (used by @roc_mori//:libpci).
     roc_mori()  # MORI: hermetic Bazel build from GitHub tarball + BUILD overlays.
     rocm_device_libs()
     shardy()
@@ -349,7 +353,6 @@ def _tf_repositories():
         patch_file = [
             "//third_party/googletest:googletest.patch",
             "//third_party/googletest:0001-Add-ASSERT_OK-EXPECT_OK-ASSERT_OK_AND_ASSIGN-macros.patch",
-            "//third_party/googletest:0002-Rename-dependencies-for-workspace.bzl-build.patch",
         ],
         urls = tf_mirror_urls("https://github.com/google/googletest/archive/28e9d1f26771c6517c3b4be10254887673c940189.zip"),
         repo_mapping = {
@@ -382,13 +385,13 @@ def _tf_repositories():
 
     tf_http_archive(
         name = "grpc",
-        sha256 = "41b695614b26652ff9e97ce50cfd4a6c7a3d45a9fe598d1454407746499bbf2c",
-        strip_prefix = "grpc-1.81.0",
+        sha256 = "c0abd89d9870cb61e3ba83fdd4acf7ab2726156a3975c94689a654a3e0ce9918",
+        strip_prefix = "grpc-1.83.2",
         patch_file = ["//third_party/grpc:grpc.patch"],
         repo_mapping = {
             "@com_github_grpc_grpc": "@grpc",
         },
-        urls = tf_mirror_urls("https://github.com/grpc/grpc/archive/refs/tags/v1.81.0.tar.gz"),
+        urls = tf_mirror_urls("https://github.com/grpc/grpc/archive/refs/tags/v1.83.2.tar.gz"),
     )
 
     # Load the raw llvm-project.  llvm does not have build rules set up by default,
@@ -419,11 +422,10 @@ def _tf_repositories():
 
     tf_http_archive(
         name = "boringssl",
-        sha256 = "9dc53f851107eaf87b391136d13b815df97ec8f76dadb487b58b2fc45e624d2c",
-        strip_prefix = "boringssl-c00d7ca810e93780bd0c8ee4eea28f4f2ea4bcdc",
+        sha256 = "2df2b287f3406a3d2f7f51dccb82cffbddf6cf981811e8edcfffe8fbf02c3ac4",
+        strip_prefix = "boringssl-0.20261105.0",
         system_build_file = "//third_party:boringssl.BUILD",
-        patch_file = ["//third_party:boringssl.patch"],
-        urls = tf_mirror_urls("https://github.com/google/boringssl/archive/c00d7ca810e93780bd0c8ee4eea28f4f2ea4bcdc.tar.gz"),
+        urls = tf_mirror_urls("https://github.com/google/boringssl/archive/refs/tags/0.20261105.0.tar.gz"),
     )
 
     tf_http_archive(

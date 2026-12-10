@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "xla/pjrt/distributed/coordination/coordination_service_agent.h"
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -184,8 +186,13 @@ TEST_F(CoordinationServiceAgentTest, GetKeyValue_Simple_Success) {
   kv->set_key(test_key);
   kv->set_value(test_value);
   ON_CALL(*GetClient(), GetKeyValueAsync(_, _, _, _))
-      .WillByDefault(DoAll(SetArgPointee<2>(mocked_response),
-                           InvokeArgument<3>(absl::OkStatus())));
+      .WillByDefault(DoAll(
+          WithArgs<0>([](tsl::CallOptions* call_opts) {
+            EXPECT_EQ(call_opts->GetTimeout(),
+                      absl::ToInt64Milliseconds(absl::InfiniteDuration()));
+          }),
+          SetArgPointee<2>(mocked_response),
+          InvokeArgument<3>(absl::OkStatus())));
   // Initialize coordination agent.
   InitializeAgent();
 
@@ -359,6 +366,20 @@ TEST_F(CoordinationServiceAgentTest, IncrementKeyValue_Simple_Success) {
   InitializeAgent();
   auto result = agent_->IncrementKeyValue(test_key, 1);
   EXPECT_THAT(result, absl_testing::IsOkAndHolds(11));
+}
+
+TEST_F(CoordinationServiceAgentTest, IncrementKeyValue_InvalidValue_Fails) {
+  constexpr absl::string_view test_key = "test_key";
+  IncrementKeyValueResponse mocked_response;
+  auto kv = mocked_response.mutable_kv();
+  kv->set_key(test_key);
+  kv->set_value("not_an_int");
+  ON_CALL(*GetClient(), IncrementKeyValueAsync(_, _, _))
+      .WillByDefault(DoAll(SetArgPointee<1>(mocked_response),
+                           InvokeArgument<2>(absl::OkStatus())));
+  InitializeAgent();
+  absl::StatusOr<int64_t> result = agent_->IncrementKeyValue(test_key, 1);
+  EXPECT_THAT(result, absl_testing::StatusIs(absl::StatusCode::kInternal));
 }
 
 TEST_F(CoordinationServiceAgentTest, GetKeyValueDir_Simple_Success) {

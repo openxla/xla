@@ -35,6 +35,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology_description.h"
+#include "xla/pjrt/proto/topology_description.pb.h"
 
 namespace xla::cpu {
 namespace {
@@ -54,12 +55,12 @@ PjRtCpuRawClient* GetRawClient(PjRtClient* client) {
   if (!common_client) {
     return nullptr;
   }
-  return dynamic_cast<PjRtCpuRawClient*>(common_client->raw_client());
+  return common_client->raw_client()->down_cast<PjRtCpuRawClient>();
 }
 
 }  // namespace
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> CpuPjRtCompiler::Compile(
+absl::StatusOr<PjRtExecutableRef> CpuPjRtCompiler::Compile(
     CompileOptions options, const XlaComputation& computation,
     const PjRtTopologyDescription& topology, PjRtClient* client) {
   ABSL_ASSIGN_OR_RETURN(const CpuTopologyDescription* cpu_topology,
@@ -72,10 +73,10 @@ absl::StatusOr<std::unique_ptr<PjRtExecutable>> CpuPjRtCompiler::Compile(
   ABSL_ASSIGN_OR_RETURN(
       auto executable,
       CompileCpuExecutable(computation, std::move(options), *cpu_topology));
-  return std::unique_ptr<PjRtExecutable>(std::move(executable));
+  return PjRtExecutableRef(std::move(executable));
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> CpuPjRtCompiler::Compile(
+absl::StatusOr<PjRtExecutableRef> CpuPjRtCompiler::Compile(
     CompileOptions options, MaybeOwningMlirModule module,
     const PjRtTopologyDescription& topology, PjRtClient* client) {
   ABSL_ASSIGN_OR_RETURN(const CpuTopologyDescription* cpu_topology,
@@ -88,7 +89,7 @@ absl::StatusOr<std::unique_ptr<PjRtExecutable>> CpuPjRtCompiler::Compile(
   ABSL_ASSIGN_OR_RETURN(
       auto executable, CompileCpuExecutable(std::move(module),
                                             std::move(options), *cpu_topology));
-  return std::unique_ptr<PjRtExecutable>(std::move(executable));
+  return PjRtExecutableRef(std::move(executable));
 }
 
 absl::StatusOr<std::unique_ptr<PjRtTopologyDescription>>
@@ -102,11 +103,11 @@ CpuPjRtCompiler::DeserializePjRtTopologyDescription(
   return CpuTopologyDescription::FromProto(proto);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-CpuPjRtCompiler::DeserializeExecutable(
+absl::StatusOr<PjRtExecutableRef> CpuPjRtCompiler::DeserializeExecutable(
     const PjRtTopologyDescription& topology,
     riegeli::Any<riegeli::Reader*> reader,
-    std::optional<CompileOptions>&& options) {
+    std::optional<CompileOptions>&& options,
+    const DeserializeExecutableOptions& deserialize_options) {
   ABSL_ASSIGN_OR_RETURN(auto* cpu_topology, GetCpuTopology(topology));
   return PjRtCpuExecutable::Deserialize(std::move(reader), *cpu_topology,
                                         std::move(options));

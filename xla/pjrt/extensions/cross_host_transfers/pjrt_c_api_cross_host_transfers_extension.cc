@@ -16,14 +16,18 @@ limitations under the License.
 #include "xla/pjrt/extensions/cross_host_transfers/pjrt_c_api_cross_host_transfers_extension.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/base/attributes.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -33,6 +37,7 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/c/pjrt_c_api_wrapper_impl.h"
 #include "xla/pjrt/pjrt_client.h"
+#include "xla/runtime/device_id.h"
 #include "xla/shape.h"
 
 namespace pjrt {
@@ -70,45 +75,54 @@ xla::PjRtCrossHostRecvNotifier CCrossHostRecvNotifierToCpp(
     const PJRT_Transfers_CrossHostRecvNotifierInfo& c_notifier,
     std::shared_ptr<CrossHostRecvSharedState> shared_state,
     bool allow_cancel_notifier) {
-  return [user_arg = c_notifier.user_arg, notifier = c_notifier.notifier,
-          shared_state = std::move(shared_state), allow_cancel_notifier](
-             absl::StatusOr<xla::PjRtCrossHostRecvState> recv_state) {
-    if (!recv_state.ok()) {
-      auto error = StatusToPjRtError(recv_state.status());
-      notifier(error, nullptr, nullptr, 0, user_arg, nullptr, nullptr);
-      DestroyPjRtError(error);
-      return;
-    }
+  struct RecvNotifier {
+    void* user_arg;
+    decltype(c_notifier.notifier) notifier;
+    std::shared_ptr<CrossHostRecvSharedState> shared_state;
+    bool allow_cancel_notifier;
 
-    shared_state->cancel_notifier_fn =
-        [cpp_cancel_notifier = std::move(recv_state->cancel_notifier)](
+    ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()(
+        absl::StatusOr<xla::PjRtCrossHostRecvState> recv_state) const {
+      if (!recv_state.ok()) {
+        auto error = StatusToPjRtError(recv_state.status());
+        notifier(error, nullptr, nullptr, 0, user_arg, nullptr, nullptr);
+        DestroyPjRtError(error);
+        return;
+      }
+
+      shared_state->cancel_notifier_fn =
+          [cpp_cancel_notifier = std::move(recv_state->cancel_notifier)](
+              const char* serialized_descriptor,
+              size_t serialized_descriptor_size, PJRT_Error_Code error_code,
+              const char* error_message, size_t error_message_size,
+              PJRT_Transfers_CrossHostOnCanceledCallback on_canceled,
+              void* on_canceled_user_arg) {
+            std::string serialized_descriptor_str(serialized_descriptor,
+                                                  serialized_descriptor_size);
+            std::string error_message_str(error_message, error_message_size);
+            absl::Status state(pjrt::PjrtErrorCodeToStatusCode(error_code),
+                               error_message_str);
+            struct OnCanceled {
+              void* user_arg;
+              PJRT_Transfers_CrossHostOnCanceledCallback on_canceled;
+              ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()(
+                  absl::Status status) const {
+                auto error = StatusToPjRtError(status);
+                on_canceled(error, user_arg);
+                DestroyPjRtError(error);
+              }
+            };
+            return cpp_cancel_notifier(
+                std::move(serialized_descriptor_str), std::move(state),
+                OnCanceled{on_canceled_user_arg, on_canceled});
+          };
+      struct CancelNotifier {
+        ABSL_ATTRIBUTE_NO_SANITIZE_CFI static void Call(
             const char* serialized_descriptor,
-            size_t serialized_descriptor_size, PJRT_Error_Code error_code,
+            size_t serialized_descriptor_size, PJRT_Error_Code error,
             const char* error_message, size_t error_message_size,
             PJRT_Transfers_CrossHostOnCanceledCallback on_canceled,
-            void* on_canceled_user_arg) {
-          std::string serialized_descriptor_str(serialized_descriptor,
-                                                serialized_descriptor_size);
-          std::string error_message_str(error_message, error_message_size);
-          absl::Status state(pjrt::PjrtErrorCodeToStatusCode(error_code),
-                             error_message_str);
-          auto cpp_on_canceled = [user_arg = on_canceled_user_arg,
-                                  on_canceled =
-                                      on_canceled](absl::Status status) {
-            auto error = StatusToPjRtError(status);
-            on_canceled(error, user_arg);
-            DestroyPjRtError(error);
-          };
-          return cpp_cancel_notifier(std::move(serialized_descriptor_str),
-                                     std::move(state),
-                                     std::move(cpp_on_canceled));
-        };
-    PJRT_Transfers_CrossHostSendCancelNotifier cancel_notifier =
-        [](const char* serialized_descriptor, size_t serialized_descriptor_size,
-           PJRT_Error_Code error, const char* error_message,
-           size_t error_message_size,
-           PJRT_Transfers_CrossHostOnCanceledCallback on_canceled,
-           void* on_canceled_user_arg, void* user_arg) {
+            void* on_canceled_user_arg, void* user_arg) {
           if (user_arg == nullptr) {
             if (on_canceled != nullptr) {
               on_canceled(nullptr, on_canceled_user_arg);
@@ -120,36 +134,72 @@ xla::PjRtCrossHostRecvNotifier CCrossHostRecvNotifierToCpp(
                                     serialized_descriptor_size, error,
                                     error_message, error_message_size,
                                     on_canceled, on_canceled_user_arg);
-        };
-    void* cancel_notifier_user_arg =
-        allow_cancel_notifier ? shared_state.get() : nullptr;
+        }
+      };
+      PJRT_Transfers_CrossHostSendCancelNotifier cancel_notifier =
+          &CancelNotifier::Call;
+      void* cancel_notifier_user_arg =
+          allow_cancel_notifier ? shared_state.get() : nullptr;
 
-    // Convert serialized descriptors to char*.
-    std::vector<xla::PjRtCrossHostRecvDescriptors>& descriptors =
-        recv_state->descriptors;
-    std::vector<size_t> descriptors_sizes;
-    descriptors_sizes.reserve(descriptors.size());
-    std::vector<const char*> serialized_descriptors;
-    serialized_descriptors.reserve(descriptors.size());
-    for (int i = 0; i < descriptors.size(); ++i) {
-      serialized_descriptors.push_back(
-          descriptors[i].serialized_descriptors.front().c_str());
-      descriptors_sizes.push_back(
-          descriptors[i].serialized_descriptors.front().size());
+      // Convert serialized descriptors to char*.
+      std::vector<xla::PjRtCrossHostRecvDescriptors>& descriptors =
+          recv_state->descriptors;
+      std::vector<size_t> descriptors_sizes;
+      descriptors_sizes.reserve(descriptors.size());
+      std::vector<const char*> serialized_descriptors;
+      serialized_descriptors.reserve(descriptors.size());
+      for (int i = 0; i < descriptors.size(); ++i) {
+        serialized_descriptors.push_back(
+            descriptors[i].serialized_descriptors.front().c_str());
+        descriptors_sizes.push_back(
+            descriptors[i].serialized_descriptors.front().size());
+      }
+      notifier(nullptr, serialized_descriptors.data(), descriptors_sizes.data(),
+               descriptors.size(), user_arg, cancel_notifier,
+               cancel_notifier_user_arg);
     }
-    notifier(nullptr, serialized_descriptors.data(), descriptors_sizes.data(),
-             descriptors.size(), user_arg, cancel_notifier,
-             cancel_notifier_user_arg);
   };
+  return RecvNotifier{c_notifier.user_arg, c_notifier.notifier,
+                      std::move(shared_state), allow_cancel_notifier};
 }
+
+absl::StatusOr<absl::flat_hash_map<xla::TaskId, xla::IncarnationId>>
+IncarnationsFromC(size_t num_tasks, const int* task_ids,
+                  const int64_t* incarnation_ids) {
+  absl::flat_hash_map<xla::TaskId, xla::IncarnationId> incarnations;
+  if (num_tasks == 0) {
+    return incarnations;
+  }
+  if (task_ids == nullptr || incarnation_ids == nullptr) {
+    return absl::InvalidArgumentError(
+        "task_ids and incarnation_ids must be non-null when num_tasks > 0");
+  }
+  incarnations.reserve(num_tasks);
+  for (size_t i = 0; i < num_tasks; ++i) {
+    // Duplicate task ids keep the first incarnation, matching execute.
+    incarnations.insert(
+        {xla::TaskId(task_ids[i]), xla::IncarnationId(incarnation_ids[i])});
+  }
+  return incarnations;
+}
+
 }  // namespace
 
 PJRT_Error* PJRT_Transfers_PJRT_Client_CrossHostReceiveBuffers(
     PJRT_Transfers_PJRT_Client_CrossHostReceiveBuffers_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_Transfers_PJRT_Client_CrossHostReceiveBuffers_Args",
-      PJRT_Transfers_PJRT_Client_CrossHostReceiveBuffers_Args_STRUCT_SIZE,
+      PJRT_STRUCT_SIZE(PJRT_Transfers_PJRT_Client_CrossHostReceiveBuffers_Args,
+                       buffers),
       args->struct_size));
+  absl::flat_hash_map<xla::TaskId, xla::IncarnationId> incarnations;
+  if (args->struct_size >=
+      PJRT_STRUCT_SIZE(PJRT_Transfers_PJRT_Client_CrossHostReceiveBuffers_Args,
+                       incarnation_ids)) {
+    PJRT_ASSIGN_OR_RETURN(incarnations,
+                          IncarnationsFromC(args->num_tasks, args->task_ids,
+                                            args->incarnation_ids));
+  }
 
   std::vector<xla::Shape> shapes;
   shapes.reserve(args->num_shapes);
@@ -175,7 +225,7 @@ PJRT_Error* PJRT_Transfers_PJRT_Client_CrossHostReceiveBuffers(
   PJRT_ASSIGN_OR_RETURN(std::vector<std::unique_ptr<xla::PjRtBuffer>> buffers,
                         args->client->client->CrossHostReceiveBuffers(
                             args->device->device, shapes, src_global_device_ids,
-                            std::move(transfer_keys)));
+                            std::move(transfer_keys), std::move(incarnations)));
 
   for (int i = 0; i < buffers.size(); ++i) {
     args->buffers[i] = new PJRT_Buffer{std::move(buffers[i]), args->client};
@@ -202,10 +252,19 @@ PJRT_Error* PJRT_Transfers_PJRT_Client_CrossHostSendBuffers(
     transfer_keys.push_back(args->transfer_keys[i]);
   }
 
-  PJRT_ASSIGN_OR_RETURN(
-      std::vector<tsl::Future<>> send_futures,
-      args->client->client->CrossHostSendBuffers(buffers, dst_global_device_ids,
-                                                 std::move(transfer_keys)));
+  absl::flat_hash_map<xla::TaskId, xla::IncarnationId> incarnations;
+  if (args->struct_size >=
+      PJRT_STRUCT_SIZE(PJRT_Transfers_PJRT_Client_CrossHostSendBuffers_Args,
+                       incarnation_ids)) {
+    PJRT_ASSIGN_OR_RETURN(incarnations,
+                          IncarnationsFromC(args->num_tasks, args->task_ids,
+                                            args->incarnation_ids));
+  }
+
+  PJRT_ASSIGN_OR_RETURN(std::vector<tsl::Future<>> send_futures,
+                        args->client->client->CrossHostSendBuffers(
+                            buffers, dst_global_device_ids,
+                            std::move(transfer_keys), std::move(incarnations)));
 
   for (int i = 0; i < buffers.size(); ++i) {
     args->send_events[i] = new PJRT_Event{std::move(send_futures[i])};
@@ -344,6 +403,7 @@ PJRT_Error* PJRT_Transfers_PJRT_Client_MakeCrossHostReceiveBuffers(
   return nullptr;
 }
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 void PJRT_Transfers_PJRT_Buffer_CopyToRemoteDevice(
     PJRT_Transfers_PJRT_Buffer_CopyToRemoteDevice_Args* args) {
 #if PJRT_API_CROSS_HOST_TRANSFERS_EXTENSION_VERSION < 5
@@ -384,11 +444,19 @@ void PJRT_Transfers_PJRT_Buffer_CopyToRemoteDevice(
       } else {
         promise.Set(status);
       }
-      destructor(descriptor, size);
+      struct DestroyDescriptor {
+        ABSL_ATTRIBUTE_NO_SANITIZE_CFI static void Call(
+            PJRT_Transfers_DescriptorDestructor destructor, char** descriptor,
+            size_t* size) {
+          destructor(descriptor, size);
+        }
+      };
+      DestroyDescriptor::Call(destructor, descriptor, size);
     });
 
-    future.GetReadyFuture().OnReady([event = args->event](absl::Status status) {
-      CHECK_OK(status);
+    // The descriptor may be an error, which cancels the transfer (see
+    // `PjRtBuffer::CopyToRemoteDevice`), so the event is destroyed either way.
+    future.GetReadyFuture().OnReady([event = args->event](absl::Status) {
       PJRT_Event_Destroy_Args destroy_args;
       destroy_args.struct_size = PJRT_Event_Destroy_Args_STRUCT_SIZE;
       destroy_args.extension_start = nullptr;
@@ -399,13 +467,18 @@ void PJRT_Transfers_PJRT_Buffer_CopyToRemoteDevice(
   }
 #endif
 
+  struct OnDone {
+    void* user_arg;
+    decltype(args->on_done.on_done) on_done;
+    ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()(
+        absl::Status status, bool sends_were_enqueued) const {
+      auto error = StatusToPjRtError(status);
+      on_done(error, sends_were_enqueued, user_arg);
+      DestroyPjRtError(error);
+    }
+  };
   xla::PjRtBuffer::RemoteSendCallback on_done =
-      [user_arg = args->on_done.user_arg, on_done = args->on_done.on_done](
-          absl::Status status, bool sends_were_enqueued) {
-        auto error = StatusToPjRtError(status);
-        on_done(error, sends_were_enqueued, user_arg);
-        DestroyPjRtError(error);
-      };
+      OnDone{args->on_done.user_arg, args->on_done.on_done};
 
   args->buffer->buffer->CopyToRemoteDevice(future, on_done);
 }

@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/hash/hash_testing.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_original_value_util.h"
+#include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/statusor.h"
@@ -391,6 +392,56 @@ ENTRY main {
   EXPECT_EQ(tuple->original_value()->ToString(), "({\"p0\"}, {})");
 }
 
+TEST_F(OriginalValueHloTest, CreateFromInstructionToken) {
+  const char* hlo_string = R"(
+HloModule test
+
+ENTRY main {
+  p_tokens = (token[], token[]) parameter(0)
+  after_all = token[] after-all()
+  infeed = (f32[], token[]) infeed(after_all)
+  gte_data = f32[] get-tuple-element(infeed), index=0
+  gte_token = token[] get-tuple-element(infeed), index=1
+  token_only_tuple = (token[], token[]) tuple(after_all, gte_token)
+  ROOT tuple_with_token = (f32[], token[]) tuple(gte_data, gte_token)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  HloInstruction* p_tokens = FindInstruction(module.get(), "p_tokens");
+  HloInstruction* after_all = FindInstruction(module.get(), "after_all");
+  HloInstruction* infeed = FindInstruction(module.get(), "infeed");
+  HloInstruction* gte_data = FindInstruction(module.get(), "gte_data");
+  HloInstruction* gte_token = FindInstruction(module.get(), "gte_token");
+  HloInstruction* token_only_tuple =
+      FindInstruction(module.get(), "token_only_tuple");
+  HloInstruction* tuple_with_token =
+      FindInstruction(module.get(), "tuple_with_token");
+
+  p_tokens->set_original_value(OriginalValue::CreateFromInstruction(p_tokens));
+  after_all->set_original_value(
+      OriginalValue::CreateFromInstruction(after_all));
+  infeed->set_original_value(OriginalValue::CreateFromInstruction(infeed));
+  gte_data->set_original_value(OriginalValue::CreateFromInstruction(gte_data));
+  gte_token->set_original_value(
+      OriginalValue::CreateFromInstruction(gte_token));
+  token_only_tuple->set_original_value(
+      OriginalValue::CreateFromInstruction(token_only_tuple));
+  tuple_with_token->set_original_value(
+      OriginalValue::CreateFromInstruction(tuple_with_token));
+
+  EXPECT_EQ(p_tokens->original_value(), nullptr);
+  EXPECT_EQ(after_all->original_value(), nullptr);
+  ASSERT_NE(infeed->original_value(), nullptr);
+  EXPECT_EQ(infeed->original_value()->ToString(), "({\"infeed\" {0}}, {})");
+  ASSERT_NE(gte_data->original_value(), nullptr);
+  EXPECT_EQ(gte_data->original_value()->ToString(), "{\"infeed\" {0}}");
+  EXPECT_EQ(gte_token->original_value(), nullptr);
+  EXPECT_EQ(token_only_tuple->original_value(), nullptr);
+  ASSERT_NE(tuple_with_token->original_value(), nullptr);
+  EXPECT_EQ(tuple_with_token->original_value()->ToString(),
+            "({\"infeed\" {0}}, {})");
+}
+
 TEST_F(OriginalValueHloTest, CopyOriginalValue) {
   const char* hlo_string = R"(
 HloModule test
@@ -726,6 +777,73 @@ ENTRY main {
       CopyOriginalValue(root, dest, old_to_new),
       "Incompatible OriginalValue subtree when mapping from old_idx 0 to "
       "new_idx 0");
+}
+
+TEST_F(OriginalValueHloTest, AppendEmptyElementsToOriginalValue) {
+  const char* hlo_string = R"(
+HloModule test
+
+ENTRY main {
+  ROOT p0 = (f32[], f32[]) parameter(0), origin={({"a"}, {"b"}),["call"]}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo_string));
+  HloInstruction* p0 = FindInstruction(module.get(), "p0");
+  *p0->mutable_shape()->add_tuple_shapes() = ShapeUtil::MakeScalarShape(S32);
+  *p0->mutable_shape()->add_tuple_shapes() = ShapeUtil::MakeScalarShape(S32);
+
+  AppendEmptyElementsToOriginalValue(p0);
+
+  ASSERT_NE(p0->original_value(), nullptr);
+  EXPECT_EQ(p0->original_value()->ToString(),
+            R"(({"a"}, {"b"}, {}, {}),["call"])");
+}
+
+TEST_F(OriginalValueHloTest,
+       AppendEmptyElementsToOriginalValueIgnoresNonAppendedShape) {
+  const char* hlo_string = R"(
+HloModule test
+
+ENTRY main {
+  ROOT p0 = (f32[], f32[]) parameter(0), origin={({"a"}, {"b"})}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo_string));
+  HloInstruction* p0 = FindInstruction(module.get(), "p0");
+  // Insert a tuple element at the front, so the existing elements no longer
+  // match the leading elements of the shape.
+  *p0->mutable_shape() = ShapeUtil::MakeTupleShape(
+      {ShapeUtil::MakeTupleShape({ShapeUtil::MakeScalarShape(S32)}),
+       ShapeUtil::MakeScalarShape(F32), ShapeUtil::MakeScalarShape(F32)});
+  const std::shared_ptr<OriginalValue> old_original_value =
+      p0->original_value();
+
+  AppendEmptyElementsToOriginalValue(p0);
+
+  EXPECT_EQ(p0->original_value(), old_original_value);
+}
+
+TEST_F(OriginalValueHloTest, AppendEmptyElementsToOriginalValueNoOp) {
+  const char* hlo_string = R"(
+HloModule test
+
+ENTRY main {
+  p0 = (f32[], f32[]) parameter(0), origin={({"a"}, {"b"})}
+  ROOT p1 = (f32[], f32[]) parameter(1)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  HloInstruction* p0 = FindInstruction(module.get(), "p0");
+  HloInstruction* p1 = FindInstruction(module.get(), "p1");
+  const std::shared_ptr<OriginalValue> old_original_value =
+      p0->original_value();
+
+  // The shapes were not widened, and `p1` has no original value.
+  AppendEmptyElementsToOriginalValue(p0);
+  AppendEmptyElementsToOriginalValue(p1);
+
+  EXPECT_EQ(p0->original_value(), old_original_value);
+  EXPECT_EQ(p1->original_value(), nullptr);
 }
 
 }  // namespace

@@ -291,6 +291,7 @@ PartitionedComputation::PartitionedComputation(
   }
 
   subgraphs_.reserve(functions.size());
+  absl::flat_hash_set<std::string> used_names;
   for (auto&& [function_id, instructions] : llvm::enumerate(functions)) {
     std::vector<const HloInstruction*> roots;
     std::vector<IndexingMap> root_indexing;
@@ -327,11 +328,17 @@ PartitionedComputation::PartitionedComputation(
                                 first_root_shape->dimensions().end()};
 
     CHECK(!roots.empty()) << "No roots found";
-    std::string name = llvm_ir::SanitizeFunctionName(absl::StrCat(
+    const std::string base_name = llvm_ir::SanitizeFunctionName(absl::StrCat(
         roots.front()->parent()->name(), "_",
         absl::StrJoin(roots, "_", [](std::string* out, const auto* root) {
           absl::StrAppend(out, root->name());
         })));
+    // Distinct HLO names can be equal after sanitization (e.g.
+    // `dynamic-slice.4` and `dynamic_slice.4`), so make the names unique.
+    std::string name = base_name;
+    for (int suffix = 1; !used_names.insert(name).second; ++suffix) {
+      name = absl::StrCat(base_name, "_", suffix);
+    }
     subgraphs_.push_back(Subgraph{
         /* .name = */ std::move(name),
         /* .instructions = */ {instructions.begin(), instructions.end()},
@@ -494,33 +501,33 @@ mlir::func::FuncOp CreateSubgraphMlirFunction(
   llvm::SmallVector<mlir::DictionaryAttr> arg_attrs;
   // We support the entry computation here for convenience of testing. The entry
   // computation is never code generated here.
-  if (computation->IsFusionComputation() || computation->IsEntryComputation()) {
-    for (auto* param : computation->parameter_instructions()) {
-      parameter_types.push_back(TensorShapeToMlirType(param->shape(), b));
-      arg_attrs.emplace_back();
-    }
-    for (int64_t size : subgraph.index_ranges) {
-      parameter_types.push_back(b.getIndexType());
-      arg_attrs.emplace_back(mlir::DictionaryAttr::get(
-          b.getContext(),
-          {b.getNamedAttr("xla.range", b.getIndexArrayAttr({0, size - 1}))}));
-    }
+  const bool is_fusion_or_entry =
+      computation->IsFusionComputation() || computation->IsEntryComputation();
+  for (const HloInstruction* param : computation->parameter_instructions()) {
+    parameter_types.push_back(is_fusion_or_entry
+                                  ? TensorShapeToMlirType(param->shape(), b)
+                                  : element_type(param->shape()));
+    arg_attrs.emplace_back();
+  }
+  for (int64_t size : subgraph.index_ranges) {
+    parameter_types.push_back(b.getIndexType());
+    arg_attrs.emplace_back(mlir::DictionaryAttr::get(
+        b.getContext(),
+        {b.getNamedAttr("xla.range", b.getIndexArrayAttr({0, size - 1}))}));
+  }
 
-    // Populate arguments for injected parameters (values that are computed
-    // outside the function and are passed into it).
-    int operand_offset = parameter_types.size();
-    parameter_types.resize(operand_offset + subgraph.num_injected_values);
-    arg_attrs.resize(parameter_types.size());
+  // Populate arguments for injected parameters (values that are computed
+  // outside the function and are passed into it).
+  int operand_offset = parameter_types.size();
+  parameter_types.resize(operand_offset + subgraph.num_injected_values);
+  arg_attrs.resize(parameter_types.size());
 
-    for (auto [value, start] : subgraph.injected_value_starts) {
-      for (int index = 0; index < Arity(value->shape()); ++index) {
-        parameter_types[operand_offset + start + index] =
-            element_type(TupleShape(value->shape(), index));
-      }
-    }
-  } else {
-    for (auto* param : computation->parameter_instructions()) {
-      parameter_types.push_back(element_type(param->shape()));
+  // Each value writes only its own slots, so iteration order does not matter.
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (auto [value, start] : subgraph.injected_value_starts) {
+    for (int index = 0; index < Arity(value->shape()); ++index) {
+      parameter_types[operand_offset + start + index] =
+          element_type(TupleShape(value->shape(), index));
     }
   }
   auto ty = b.getFunctionType(parameter_types, result_types);

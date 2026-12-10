@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "google/protobuf/text_format.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/profiler/plugin/plugin_tracer_impl.h"
@@ -47,6 +48,8 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_layouts_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_memory_descriptions_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_profiler_extension.h"
+#include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
+#include "xla/pjrt/c/pjrt_c_api_raw_buffer_internal.h"
 #include "xla/pjrt/c/pjrt_c_api_shardings_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/c/pjrt_c_api_stream_extension.h"
@@ -55,6 +58,7 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_xla_transform_internal.h"
 #include "xla/pjrt/extensions/abi_version/gpu_abi_version_extension.h"
 #include "xla/pjrt/extensions/cross_host_transfers/pjrt_c_api_cross_host_transfers_extension.h"
+#include "xla/pjrt/gpu/allocator_config.h"
 #include "xla/pjrt/gpu/gpu_helpers.h"
 #include "xla/pjrt/gpu/se_gpu_pjrt_client.h"
 #include "xla/pjrt/gpu/se_gpu_topology_description.h"
@@ -63,7 +67,6 @@ limitations under the License.
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_device_description.h"
 #include "xla/pjrt/pjrt_executable.h"
-#include "xla/pjrt/plugin/xla_gpu/xla_gpu_allocator_config.h"
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_client_options.h"
 #include "xla/python/custom_call_batch_partitioner.h"
 #include "xla/python/custom_partition_callback.h"
@@ -93,6 +96,20 @@ namespace gpu_plugin {
 
 const PJRT_Api* GetGpuPjrtApi();
 
+namespace {
+
+std::optional<std::set<int>> GetVisibleDevicesFromOptions(
+    const absl::flat_hash_map<std::string, xla::PjRtValueType>& options) {
+  auto it = options.find("visible_devices");
+  if (it == options.end()) {
+    return std::nullopt;
+  }
+  const auto& vec = std::get<std::vector<int64_t>>(it->second);
+  return std::set<int>(vec.begin(), vec.end());
+}
+
+}  // namespace
+
 PJRT_Error* PJRT_Client_Create(PJRT_Client_Create_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_Client_Create_Args", PJRT_Client_Create_Args_STRUCT_SIZE,
@@ -107,7 +124,11 @@ PJRT_Error* PJRT_Client_Create(PJRT_Client_Create_Args* args) {
           {"allocator", PJRT_NamedValue_Type::PJRT_NamedValue_kString},
           {"memory_fraction", PJRT_NamedValue_Type::PJRT_NamedValue_kFloat},
           {"preallocate", PJRT_NamedValue_Type::PJRT_NamedValue_kBool},
+          {"memory_fraction_policy",
+           PJRT_NamedValue_Type::PJRT_NamedValue_kString},
           {"collective_memory_size",
+           PJRT_NamedValue_Type::PJRT_NamedValue_kInt64},
+          {"locality_domain_memory_size",
            PJRT_NamedValue_Type::PJRT_NamedValue_kInt64},
           {"visible_devices", PJRT_NamedValue_Type::PJRT_NamedValue_kInt64List},
           {"node_id", PJRT_NamedValue_Type::PJRT_NamedValue_kInt64},
@@ -116,6 +137,8 @@ PJRT_Error* PJRT_Client_Create(PJRT_Client_Create_Args* args) {
            PJRT_NamedValue_Type::PJRT_NamedValue_kBool},
           {"abort_collectives_on_failure",
            PJRT_NamedValue_Type::PJRT_NamedValue_kBool},
+          {"abort_collectives_timeout",
+           PJRT_NamedValue_Type::PJRT_NamedValue_kString},
           {"use_tfrt_gpu_client", PJRT_NamedValue_Type::PJRT_NamedValue_kBool},
           {"enable_mock_nccl", PJRT_NamedValue_Type::PJRT_NamedValue_kBool},
           {"mock_gpu_topology", PJRT_NamedValue_Type::PJRT_NamedValue_kString},
@@ -165,12 +188,29 @@ PJRT_Error* PJRT_Client_Create(PJRT_Client_Create_Args* args) {
       it != create_options.end()) {
     allocator_config.collective_memory_size = std::get<int64_t>(it->second);
   }
-  std::optional<std::set<int>> visible_devices;
-  if (auto it = create_options.find("visible_devices");
+  if (auto it = create_options.find("memory_fraction_policy");
       it != create_options.end()) {
-    const auto& vec = std::get<std::vector<int64_t>>(it->second);
-    visible_devices.emplace(vec.begin(), vec.end());
+    // Full grammar ("0.75", "0.75+", "0.75-0.85"); wins over the float.
+    absl::StatusOr<xla::MemFraction> fraction =
+        xla::ParseMemFraction(std::get<std::string>(it->second));
+    if (!fraction.ok()) {
+      return StatusToPjRtError(absl::InvalidArgumentError(absl::StrFormat(
+          "memory_fraction_policy: %s", fraction.status().message())));
+    }
+    allocator_config.memory_fraction_policy = *fraction;
   }
+  if (auto it = create_options.find("locality_domain_memory_size");
+      it != create_options.end()) {
+    int64_t locality_domain_memory_size = std::get<int64_t>(it->second);
+    if (locality_domain_memory_size < 0) {
+      return StatusToPjRtError(absl::InvalidArgumentError(absl::StrFormat(
+          "locality_domain_memory_size must be non-negative, got %d",
+          locality_domain_memory_size)));
+    }
+    allocator_config.locality_domain_memory_size = locality_domain_memory_size;
+  }
+  std::optional<std::set<int>> visible_devices =
+      GetVisibleDevicesFromOptions(create_options);
   int node_id = 0;
   if (auto it = create_options.find("node_id"); it != create_options.end()) {
     node_id = std::get<int64_t>(it->second);
@@ -188,6 +228,15 @@ PJRT_Error* PJRT_Client_Create(PJRT_Client_Create_Args* args) {
   if (auto it = create_options.find("abort_collectives_on_failure");
       it != create_options.end()) {
     abort_collectives_on_failure = std::get<bool>(it->second);
+  }
+  absl::Duration abort_collectives_timeout = absl::InfiniteDuration();
+  if (auto it = create_options.find("abort_collectives_timeout");
+      it != create_options.end()) {
+    const auto& timeout = std::get<std::string>(it->second);
+    if (!absl::ParseDuration(timeout, &abort_collectives_timeout)) {
+      return StatusToPjRtError(absl::InvalidArgumentError(absl::StrFormat(
+          "Failed to parse abort_collectives_timeout: %s", timeout)));
+    }
   }
   bool use_tfrt_gpu_client = false;
   if (auto it = create_options.find("use_tfrt_gpu_client");
@@ -227,6 +276,7 @@ PJRT_Error* PJRT_Client_Create(PJRT_Client_Create_Args* args) {
   options.should_stage_host_to_device_transfers =
       should_stage_host_to_device_transfers;
   options.abort_collectives_on_failure = abort_collectives_on_failure;
+  options.abort_collectives_timeout = abort_collectives_timeout;
   options.use_tfrt_gpu_client = use_tfrt_gpu_client;
   options.enable_mock_nccl = enable_mock_nccl;
   options.mock_gpu_topology = mock_gpu_topology;
@@ -307,9 +357,11 @@ absl::StatusOr<TargetConfigAndDevices> GetTargetConfigFromOptions(
   if (target_config_proto.has_value()) {
     return {{*target_config_proto, *host_target_machine_options, {}}};
   }
-  ABSL_ASSIGN_OR_RETURN(xla::LocalClient * xla_client,
-                        xla::GetGpuXlaClient(/*platform_name=*/std::nullopt,
-                                             /*allowed_devices=*/std::nullopt));
+  ABSL_ASSIGN_OR_RETURN(
+      xla::LocalClient * xla_client,
+      xla::GetGpuXlaClient(
+          /*platform_name=*/std::nullopt,
+          /*allowed_devices=*/GetVisibleDevicesFromOptions(options)));
   stream_executor::StreamExecutor* executor =
       xla_client->backend().default_stream_executor();
   std::vector<int> device_ids;
@@ -384,6 +436,8 @@ PJRT_Error* PJRT_GpuDeviceTopology_Create(
   PJRT_ASSIGN_OR_RETURN(
       auto gpu_target_config,
       xla::Compiler::GpuTargetConfig::FromProto(target_config_proto));
+  const std::string platform_version =
+      xla::GetGpuPlatformVersion(gpu_target_config.device_description);
 
   PJRT_ASSIGN_OR_RETURN(
       auto host_target_machine_options,
@@ -410,7 +464,7 @@ PJRT_Error* PJRT_GpuDeviceTopology_Create(
   }
   auto pjrt_topology =
       std::make_unique<xla::StreamExecutorGpuTopologyDescription>(
-          platform_id, platform_name, std::move(gpu_topology),
+          platform_id, platform_name, platform_version, std::move(gpu_topology),
           absl::flat_hash_map<std::string, xla::PjRtDeviceAttribute>{
               {"target_config", std::move(target_config_attr)},
               {"host_target_machine_options",
@@ -554,7 +608,8 @@ PJRT_Stream_Extension stream{
 };
 
 static PJRT_Error* RegisterCustomCall(PJRT_Gpu_Register_Custom_Call_Args* args,
-                                      XLA_FFI_Handler_Traits traits) {
+                                      XLA_FFI_Handler_Traits traits,
+                                      XLA_FFI_Handler* record) {
   std::string function_name(args->function_name, args->function_name_size);
   switch (args->api_version) {
     case 0:
@@ -573,7 +628,8 @@ static PJRT_Error* RegisterCustomCall(PJRT_Gpu_Register_Custom_Call_Args* args,
                   reinterpret_cast<XLA_FFI_Handler*>(args->handler_instantiate),
                   reinterpret_cast<XLA_FFI_Handler*>(args->handler_prepare),
                   reinterpret_cast<XLA_FFI_Handler*>(args->handler_initialize),
-                  reinterpret_cast<XLA_FFI_Handler*>(args->handler_execute)},
+                  reinterpret_cast<XLA_FFI_Handler*>(args->handler_execute),
+                  record},
               traits)));
     default:
       return StatusToPjRtError(absl::UnimplementedError(
@@ -596,7 +652,14 @@ PJRT_Error* PJRT_Gpu_Register_Custom_Call(
       PJRT_STRUCT_SIZE(PJRT_Gpu_Register_Custom_Call_Args, traits)) {
     traits = args->traits;
   }
-  return RegisterCustomCall(args, traits);
+  // `handler_record` was appended in extension v4; honor it when the caller's
+  // struct covers it, otherwise default to nullptr (pre-v4 callers omit it).
+  XLA_FFI_Handler* record = nullptr;
+  if (args->struct_size >=
+      PJRT_STRUCT_SIZE(PJRT_Gpu_Register_Custom_Call_Args, handler_record)) {
+    record = reinterpret_cast<XLA_FFI_Handler*>(args->handler_record);
+  }
+  return RegisterCustomCall(args, traits, record);
 }
 
 const PJRT_Api* GetGpuPjrtApi() {
@@ -608,6 +671,7 @@ const PJRT_Api* GetGpuPjrtApi() {
       },
       /*custom_call=*/PJRT_Gpu_Register_Custom_Call,
       /*custom_call_handles_traits=*/true,
+      /*custom_call_handles_record=*/true,
   };
 
   static PJRT_Layouts_Extension layouts_extension =
@@ -629,8 +693,11 @@ const PJRT_Api* GetGpuPjrtApi() {
   static PJRT_Xla_Transform_Extension xla_transform_extension =
       pjrt::CreateXlaTransformExtension(&shardings_extension.base);
 
+  static PJRT_RawBuffer_Extension raw_buffer_extension =
+      pjrt::CreateRawBufferExtension(&xla_transform_extension.base);
+
   static PJRT_AbiVersion_Extension abi_version_extension =
-      pjrt::CreateGpuAbiVersionExtension(&xla_transform_extension.base);
+      pjrt::CreateGpuAbiVersionExtension(&raw_buffer_extension.base);
 
   static const PJRT_Api pjrt_api = pjrt::CreatePjrtApi(
       pjrt::gpu_plugin::PJRT_Client_Create,

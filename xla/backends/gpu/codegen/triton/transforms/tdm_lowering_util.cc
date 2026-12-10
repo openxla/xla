@@ -34,6 +34,8 @@ limitations under the License.
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #include "xla/backends/gpu/codegen/triton/lowering_util.h"
+#include "xla/codegen/emitters/ir/xla_ops.h"
+#include "xla/hlo/analysis/interval.h"
 #include "xla/service/decision.h"
 
 namespace mlir::triton::xla {
@@ -56,7 +58,7 @@ SmallVector<int64_t> GetSingletonTileDims(
                           ArrayRef<int64_t> tile_sizes,
                           ArrayRef<int64_t> tile_strides,
                           ArrayRef<int64_t> minor_to_major_layout,
-                          int64_t element_bit_width) {
+                          ValueRange tile_offsets, int64_t element_bit_width) {
   if (!allow_tdm) {
     return ::xla::Decision::Forbid("TDM is disabled.");
   }
@@ -96,6 +98,27 @@ SmallVector<int64_t> GetSingletonTileDims(
   if (tile_sizes[*minor_survivor] * element_bit_width < kMinPadIntervalBits) {
     return ::xla::Decision::Forbid(
         "surviving minor-most dim spans fewer than 2 dwords.");
+  }
+  // Singleton dims are folded into the base pointer and escape the hardware
+  // bounds check, so their offsets must be provably in bounds. Non-singleton
+  // dims must still have provably non-negative offsets because AMD TDM clamps
+  // negative offsets to zero extent.
+  CHECK_EQ(tile_offsets.size(), tile_sizes.size());
+  for (auto [dim, size] : llvm::enumerate(tile_sizes)) {
+    if (size == 1) {
+      if (!xtriton::IsGuaranteedInBounds(tile_offsets[dim], size,
+                                         /*tile_stride=*/1,
+                                         original_shape[dim])) {
+        return ::xla::Decision::Forbid(
+            "singleton tile dim offset is not provably in bounds.");
+      }
+      continue;
+    }
+    std::optional<::xla::Interval> range = ::xla::GetRange(tile_offsets[dim]);
+    if (!range.has_value() || !range->IsFeasible() || range->lower < 0) {
+      return ::xla::Decision::Forbid(
+          "tile dim offset is not provably non-negative.");
+    }
   }
   return ::xla::Decision::Allow();
 }

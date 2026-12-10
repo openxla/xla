@@ -24,6 +24,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -34,7 +35,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ExecutionEngine/Orc/ThreadSafeModule.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
@@ -43,6 +43,7 @@ limitations under the License.
 #include "llvm/Linker/Linker.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/TargetParser/Triple.h"
 #include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
 #include "mlir/Conversion/ComplexToStandard/ComplexToStandard.h"
 #include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
@@ -55,10 +56,12 @@ limitations under the License.
 #include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMAttrs.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/Dialect/LLVMIR/Transforms/InlinerInterfaceImpl.h"
+#include "mlir/Dialect/LLVMIR/Transforms/Passes.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -84,55 +87,61 @@ limitations under the License.
 #include "stablehlo/transforms/Passes.h"
 #include "tsl/platform/platform.h"
 #include "xla/backends/gpu/codegen/emitters/ir/xla_gpu_ops.h"
+#include "xla/backends/gpu/codegen/emitters/nontemporal_hints.h"
+#include "xla/backends/gpu/codegen/emitters/transforms/lower_to_llvm.h"
+#include "xla/backends/gpu/codegen/emitters/transforms/nontemporal_hint_targets.h"
 #include "xla/backends/gpu/codegen/emitters/transforms/passes.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
+#include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
+#include "xla/backends/gpu/codegen/target_util.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
+#include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/target_lowering/ptx_version_util.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
+#include "xla/codegen/emitters/computation_fingerprint.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
+#include "xla/codegen/emitters/elemental_hlo_to_mlir.h"
 #include "xla/codegen/emitters/ir/xla_dialect.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_api_builder.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
-#include "xla/codegen/emitters/transforms/lower_to_llvm_gpu.h"
 #include "xla/codegen/emitters/transforms/pass_pipelines.h"
 #include "xla/codegen/emitters/transforms/passes.h"
 #include "xla/codegen/ir_printing.h"
-#include "xla/codegen/kernel_definition.h"
-#include "xla/codegen/kernel_spec.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/frontend_attributes.h"
 #include "xla/future.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
+#include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
+#include "xla/primitive_util.h"
 #include "xla/runtime/work_dimensions.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/dump.h"
-#include "xla/service/gpu/gpu_constants.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/ir_emitter_context.h"
-#include "xla/service/gpu/kernel_reuse_cache.h"
-#include "xla/service/gpu/launch_dimensions.h"
-#include "xla/service/gpu/llvm_gpu_backend/ptx_version_util.h"
-#include "xla/service/gpu/target_util.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
-#include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/framework/mlir/status_scoped_diagnostic_handler.h"
-#include "xla/tsl/platform/errors.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -234,6 +243,12 @@ std::unique_ptr<mlir::MLIRContext> CreateMlirContext() {
   // compiling XLA executables concurrently (e.g. during auto-tuning).
   auto mlir_context = std::make_unique<mlir::MLIRContext>(
       mlir::MLIRContext::Threading::DISABLED);
+  // Constructing MLIRContext with Threading::DISABLED does not disable
+  // threading on affineUniquer (which is default-constructed with threading
+  // enabled). Explicitly calling disableMultithreading() disables locking on
+  // affineUniquer as well.
+  mlir_context->disableMultithreading();
+  RegisterSymbolicExprStorage(mlir_context.get());
   mlir_context->getDiagEngine().registerHandler(DiagnosticHandler);
   return mlir_context;
 }
@@ -277,7 +292,9 @@ MlirKernelEmitter::MaybeSplitGridDimensionX(uint64_t num_threads_x,
     dimx = (num_blocks_x + dimy - 1) >> nzeros;
     if (dimx <= limit.x) {
       // We have an extra requirement on ROCM to check
-      if (!is_rocm || dimx * num_threads_x <= rocm_limit) break;
+      if (!is_rocm || dimx * num_threads_x <= rocm_limit) {
+        break;
+      }
     }
   }
   VLOG(1) << num_blocks_x << " splitting as: " << dimx << "x" << dimy
@@ -296,9 +313,11 @@ Value MlirKernelEmitter::EmitWorkGroupId(mlir::ImplicitLocOpBuilder& builder,
   return block_id;
 }
 
-Value MlirKernelEmitter::EmitBlockId(mlir::ImplicitLocOpBuilder& builder,
-                                     int dim) const {
-  const auto counts = launch_dimensions().block_counts();
+namespace {
+
+Value EmitBlockIdForLaunch(mlir::ImplicitLocOpBuilder& builder,
+                           const LaunchDimensions& launch_dims, int dim) {
+  const auto counts = launch_dims.block_counts();
   int64_t count = dim == 0 ? counts.x : dim == 1 ? counts.y : counts.z;
   auto block_id = mlir::gpu::BlockIdOp::create(
       builder, static_cast<mlir::gpu::Dimension>(dim));
@@ -306,9 +325,9 @@ Value MlirKernelEmitter::EmitBlockId(mlir::ImplicitLocOpBuilder& builder,
   return block_id;
 }
 
-Value MlirKernelEmitter::EmitThreadId(mlir::ImplicitLocOpBuilder& builder,
-                                      int dim) const {
-  const auto counts = launch_dimensions().thread_counts_per_block();
+Value EmitThreadIdForLaunch(mlir::ImplicitLocOpBuilder& builder,
+                            const LaunchDimensions& launch_dims, int dim) {
+  const auto counts = launch_dims.thread_counts_per_block();
   int64_t count = dim == 0 ? counts.x : dim == 1 ? counts.y : counts.z;
   auto thread_id = mlir::gpu::ThreadIdOp::create(
       builder, static_cast<mlir::gpu::Dimension>(dim));
@@ -316,140 +335,307 @@ Value MlirKernelEmitter::EmitThreadId(mlir::ImplicitLocOpBuilder& builder,
   return thread_id;
 }
 
+}  // namespace
+
+Value MlirKernelEmitter::EmitBlockId(mlir::ImplicitLocOpBuilder& builder,
+                                     int dim) const {
+  return EmitBlockIdForLaunch(builder, launch_dimensions(), dim);
+}
+
+Value MlirKernelEmitter::EmitThreadId(mlir::ImplicitLocOpBuilder& builder,
+                                      int dim) const {
+  return EmitThreadIdForLaunch(builder, launch_dimensions(), dim);
+}
+
+llvm::SmallVector<Value> MlirKernelEmitter::EmitThreadAndBlockIds(
+    mlir::ImplicitLocOpBuilder& builder, const LaunchDimensions& launch_dims) {
+  auto& b = builder;
+  return {EmitThreadIdForLaunch(b, launch_dims, 0),
+          EmitThreadIdForLaunch(b, launch_dims, 1),
+          EmitThreadIdForLaunch(b, launch_dims, 2),
+          EmitBlockIdForLaunch(b, launch_dims, 0),
+          EmitBlockIdForLaunch(b, launch_dims, 1),
+          EmitBlockIdForLaunch(b, launch_dims, 2)};
+}
+
 llvm::SmallVector<Value> MlirKernelEmitter::EmitThreadAndBlockIds(
     mlir::ImplicitLocOpBuilder& builder) const {
-  auto& b = builder;
-  return {EmitThreadId(b, 0), EmitThreadId(b, 1), EmitThreadId(b, 2),
-          EmitBlockId(b, 0),  EmitBlockId(b, 1),  EmitBlockId(b, 2)};
+  return EmitThreadAndBlockIds(builder, launch_dimensions());
 }
 
-xla::Future<KernelDefinition<LlvmKernelSource>>
-MlirKernelFusion::EmitLlvmModule(const HloFusionInstruction& fusion,
-                                 const std::string& kernel_name,
-                                 IrEmitterContext& parent_context) const {
-  return CreateLLVMModule(parent_context.gpu_device_info(), fusion, kernel_name,
-                          &parent_context.buffer_assignment(),
-                          parent_context.kernel_compiler(),
-                          parent_context.BorrowMlirContext())
-      .Map([target_triple = parent_context.target_triple(),
-            buffer_assignment = &parent_context.buffer_assignment(),
-            &gpu_device_info = parent_context.gpu_device_info(), kernel_name,
-            launch_dims = launch_dimensions(),
-            data_layout = parent_context.data_layout(),
-            fusion = &fusion](LlvmKernelSource source)
-               -> absl::StatusOr<KernelDefinition<LlvmKernelSource>> {
-        llvm::orc::ThreadSafeModule safe_module =
-            std::move(source).thread_safe_module();
-        llvm::Module* module = safe_module.getModuleUnlocked();
-
-        auto* kernel_func = module->getFunction(kernel_name);
-
-        AddRanges(kernel_func, launch_dims, module);
-
-        module->setDataLayout(data_layout);
-        module->setTargetTriple(target_triple);
-
-        llvm::IRBuilder<> builder(module->getContext());
-        AnnotateFunctionAsGpuKernel(module, kernel_func, &builder);
-        ABSL_RETURN_IF_ERROR(AnnotateKernelLaunchDimensions(
-            gpu_device_info, launch_dims, kernel_func, module));
-
-        ABSL_ASSIGN_OR_RETURN(
-            KernelSpec kernel_spec,
-            emitters::GetKernelSpec(kernel_name, *fusion, buffer_assignment,
-                                    launch_dims.AsWorkDimensions()));
-        return KernelDefinition<LlvmKernelSource>(
-            std::move(kernel_spec), LlvmKernelSource{std::move(safe_module)});
-      });
+absl::Status AnnotateMlirKernelLlvmModule(
+    const se::DeviceDescription& gpu_device_info,
+    const LaunchDimensions& launch_dims, absl::string_view kernel_name,
+    absl::string_view data_layout, const llvm::Triple& target_triple,
+    llvm::Module* module) {
+  llvm::Function* kernel_func = module->getFunction(kernel_name);
+  TF_RET_CHECK(kernel_func != nullptr)
+      << "Kernel " << kernel_name << " not found in LLVM module";
+  for (llvm::Function& func : *module) {
+    if (!func.isDeclaration()) {
+      AddRanges(&func, launch_dims, module);
+    }
+  }
+  module->setDataLayout(data_layout);
+  module->setTargetTriple(target_triple);
+  llvm::IRBuilder<> builder(module->getContext());
+  AnnotateFunctionAsGpuKernel(module, kernel_func, &builder);
+  return AnnotateKernelLaunchDimensions(gpu_device_info, launch_dims,
+                                        kernel_func, module);
 }
+
+namespace {
+
+// Whether the ROCm non-temporal hints are enabled and `device` gets some.
+bool NontemporalHintsEnabled(const HloFusionInstruction& fusion,
+                             const se::DeviceDescription& device) {
+  if (!fusion.GetModule()
+           ->config()
+           .debug_options()
+           .xla_gpu_enable_nontemporal_hints()) {
+    return false;
+  }
+  const NontemporalHintTargets targets =
+      GetNontemporalHintTargets(device.gpu_compute_capability());
+  return targets.loads || targets.stores;
+}
+
+}  // namespace
 
 AsyncThunkSequence MlirKernelFusion::Emit(
-    IrEmitterContext& ir_emitter_context,
+    ThunkEmitterContext& thunk_emitter_context,
     const HloFusionInstruction& fusion) const {
   VLOG(4) << "Fusion: " << fusion.fused_instructions_computation()->ToString();
-  ABSL_ASSIGN_OR_RETURN(auto args, emitters::KernelArguments::Create(
-                                       ir_emitter_context.buffer_assignment(),
-                                       GetDefaultBufferAlignment(), &fusion));
-  auto [future_entry, cached] = ir_emitter_context.kernel_cache().GetWithStatus(
-      fusion.fused_instructions_computation(), args.args(),
-      /*discriminator=*/"MlirKernelFusion",
-      [&]() -> xla::Future<KernelReuseCache::Entry> {
-        std::string kernel_name = ir_emitter_context.GetSanitizedUniqueName(
-            std::string(fusion.name()));
-        return EmitLlvmModule(fusion, kernel_name, ir_emitter_context)
-            .Map([&ir_emitter_context, &fusion,
-                  kernel_name = std::move(kernel_name)](
-                     KernelDefinition<LlvmKernelSource> kernel_def) mutable
-                     -> xla::Future<KernelReuseCache::Entry> {
-              KernelSpec spec = kernel_def.spec();
-              ABSL_ASSIGN_OR_RETURN(
-                  LaunchDimensions launch_dims,
-                  LaunchDimensions::FromWorkDimensions(spec.work_dimensions()));
-
-              bool use_pdl =
-                  IsPdlEnabled(fusion.GetModule()->config().debug_options(),
-                               ir_emitter_context.gpu_compute_capability());
-
-              return ir_emitter_context.kernel_compiler()
-                  ->CompileToTargetBinary(std::move(kernel_def).TakeSource())
-                  .Map([kernel_name = std::move(kernel_name),
-                        launch_dims = std::move(launch_dims),
-                        use_pdl](const std::vector<uint8_t>& cubin) mutable {
-                    KernelReuseCache::Entry entry{
-                        kernel_name, launch_dims, std::nullopt,
-                        /*shmem_bytes=*/0,
-                        std::make_shared<const std::vector<uint8_t>>(cubin)};
-
-                    entry.use_pdl = use_pdl;
-                    return entry;
-                  });
-            });
-      });
+  ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments args,
+                        emitters::KernelArguments::Create(
+                            thunk_emitter_context.buffer_assignment(),
+                            GetDefaultBufferAlignment(), &fusion));
+  // The hints depend on which operands other instructions read, which the
+  // fused computation and the arguments do not capture.
+  std::string discriminator = "MlirKernelFusion";
+  if (NontemporalHintsEnabled(fusion,
+                              thunk_emitter_context.gpu_device_info())) {
+    absl::StrAppend(&discriminator, ",nontemporal_hints,read_elsewhere=");
+    for (bool read_elsewhere : ComputeReadElsewhere(
+             fusion,
+             &thunk_emitter_context.buffer_assignment().dataflow_analysis())) {
+      discriminator += read_elsewhere ? '1' : '0';
+    }
+  }
+  std::string fingerprint = emitters::GetComputationFingerprint(
+      fusion.fused_instructions_computation(), args.args(), discriminator);
+  auto [future_entry, cached] =
+      thunk_emitter_context.kernel_cache().GetWithStatus(
+          fingerprint, args, [&]() -> xla::Future<KernelReuseCache::Entry> {
+            std::string kernel_name =
+                thunk_emitter_context.GetSanitizedUniqueName(
+                    std::string(fusion.name()));
+            BorrowedMlirContext borrowed_context =
+                thunk_emitter_context.BorrowMlirContext();
+            ABSL_ASSIGN_OR_RETURN(
+                MlirKernelSource source,
+                EmitMlirSource(thunk_emitter_context.gpu_device_info(), fusion,
+                               kernel_name,
+                               &thunk_emitter_context.buffer_assignment(),
+                               **borrowed_context));
+            bool use_pdl =
+                IsPdlEnabled(fusion.GetModule()->config().debug_options(),
+                             thunk_emitter_context.gpu_compute_capability());
+            GpuKernelSpec spec(kernel_name, launch_dimensions(), args,
+                               /*scratch_bytes=*/std::nullopt, use_pdl);
+            MlirKernelDefinition kernel_def(spec, std::move(source));
+            return thunk_emitter_context.kernel_compiler()
+                ->CompileToTargetBinary(std::move(kernel_def), fingerprint,
+                                        std::move(borrowed_context),
+                                        *fusion.GetModule(),
+                                        emitter_->unroll_factor())
+                .Map([spec =
+                          std::move(spec)](std::vector<uint8_t> cubin) mutable {
+                  KernelReuseCache::Entry entry{
+                      std::string{spec.name()}, spec.launch_dimensions(),
+                      /*shmem_bytes=*/0,
+                      std::make_shared<const std::vector<uint8_t>>(
+                          std::move(cubin))};
+                  entry.use_pdl = spec.use_pdl();
+                  return entry;
+                });
+          });
   Thunk::ThunkInfo thunk_info = Thunk::ThunkInfo::WithProfileAnnotation(
-      &fusion, ir_emitter_context.GetNextThunkId());
+      &fusion, thunk_emitter_context.GetNextThunkId());
   bool kernel_cached = cached;
   return future_entry.Map(
-      [&fusion, thunk_info = std::move(thunk_info), args = std::move(args),
-       kernel_cached](const KernelReuseCache::Entry& entry) mutable
+      [&fusion, thunk_info = std::move(thunk_info), kernel_cached,
+       devices_in_process =
+           thunk_emitter_context.gpu_topology().num_devices_per_process()](
+          const KernelReuseCache::Kernel& entry) mutable
           -> absl::StatusOr<ThunkSequence> {
         if (kernel_cached) {
-          VLOG(3) << "Reuse: " << fusion.name() << " -> " << entry.kernel_name;
+          VLOG(3) << "Reuse: " << fusion.name() << " -> " << entry.spec.name();
         }
         ABSL_ASSIGN_OR_RETURN(
             CustomKernel custom_kernel,
-            kernel::CreateSharedCubinCustomKernel(
-                entry.kernel_name, entry.binary, args.args().size(),
-                entry.launch_dimensions.block_counts(),
-                entry.launch_dimensions.thread_counts_per_block(),
-                entry.shmem_bytes));
+            kernel::CreateSharedCubinCustomKernel(entry.spec, entry.binary));
 
         return ThunkSequence::Of<CustomKernelThunk>(
-            thunk_info, std::move(custom_kernel), args, entry.use_pdl);
+            thunk_info, std::move(custom_kernel), entry.spec.kernel_arguments(),
+            devices_in_process, entry.spec.use_pdl());
       });
 }
 
-xla::Future<LlvmKernelSource> MlirKernelFusion::CreateLLVMModule(
+namespace {
+
+bool IsSupportedGpuFmaType(PrimitiveType type,
+                           const se::GpuComputeCapability& gpu_cc) {
+  switch (type) {
+    case F32:
+    case F64:
+      return true;
+    case F16: {
+      if (gpu_cc.IsRocm()) {
+        return true;
+      }
+      const auto* cuda_cc = gpu_cc.cuda_compute_capability();
+      return cuda_cc != nullptr && cuda_cc->IsAtLeast(5, 3);
+    }
+    case BF16: {
+      if (const auto* cuda_cc = gpu_cc.cuda_compute_capability()) {
+        return cuda_cc->IsAtLeastAmpere();
+      }
+      if (const auto* rocm_cc = gpu_cc.rocm_compute_capability()) {
+        return rocm_cc->gfx1250();
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+absl::Status CheckSupportedGpuFmaOps(const HloComputation& computation,
+                                     const se::GpuComputeCapability& gpu_cc) {
+  for (const HloInstruction* instr : computation.instructions()) {
+    if (instr->opcode() == HloOpcode::kFma) {
+      PrimitiveType type = instr->shape().element_type();
+      if (!IsSupportedGpuFmaType(type, gpu_cc)) {
+        return absl::UnimplementedError(
+            absl::StrCat("Fma is not supported for element type ",
+                         primitive_util::LowercasePrimitiveTypeName(type),
+                         " on GPU target ", gpu_cc.ToString()));
+      }
+    }
+    for (const HloComputation* called : instr->called_computations()) {
+      ABSL_RETURN_IF_ERROR(CheckSupportedGpuFmaOps(*called, gpu_cc));
+    }
+  }
+  return absl::OkStatus();
+}
+
+// Marks xla.piecewise_reads on operand args whose lines a load reads in pieces.
+void AnnotatePiecewiseReads(mlir::ModuleOp module,
+                            absl::string_view entry_function_name,
+                            const HloFusionInstruction& fusion,
+                            const se::DeviceDescription& device,
+                            const MlirKernelEmitter& emitter,
+                            mlir::MLIRContext* mlir_context) {
+  const HloFusionAnalysis* analysis = emitter.fusion_analysis();
+  auto entry = module.lookupSymbol<mlir::func::FuncOp>(
+      llvm::StringRef(entry_function_name.data(), entry_function_name.size()));
+  if (!entry) {
+    return;
+  }
+  // Scatter operands have no indexing maps (see ComputeOperandReads).
+  const bool has_scatter = absl::c_any_of(
+      fusion.fused_instructions(), HloPredicateIsOp<HloOpcode::kScatter>);
+  std::vector<const HloInstruction*> operands(fusion.operands().begin(),
+                                              fusion.operands().end());
+  llvm::SmallVector<IndexingMap, 4> logical_to_linearized =
+      MapLogicalToLinearizedPhysicalShape(operands, mlir_context);
+  GroupedByOpIndexingMap thread_id_to_operand;
+  const int64_t num_roots =
+      analysis != nullptr && !has_scatter ? analysis->fusion_root_count() : 0;
+  for (int64_t root = 0; root < num_roots; ++root) {
+    const std::optional<std::vector<IndexingMap>> hero_maps =
+        emitter.ComputeThreadIdToInputIndexing(root, mlir_context);
+    if (!hero_maps.has_value()) {
+      continue;
+    }
+    GetThreadIdToInputMemoryLayoutsMaps(
+        analysis->fusion(), *hero_maps, analysis->fusion_hero(root), operands,
+        logical_to_linearized, mlir_context, thread_id_to_operand);
+  }
+  mlir::Builder builder(mlir_context);
+  const int64_t num_args = entry.getNumArguments();
+  for (int64_t i = 0; i < static_cast<int64_t>(operands.size()) && i < num_args;
+       ++i) {
+    const Shape& shape = operands[i]->shape();
+    if (!shape.IsArray()) {
+      continue;
+    }
+    // Byte offsets do not locate sub-byte elements.
+    if (primitive_util::IsSubByteNonPredType(shape.element_type())) {
+      entry.setArgAttr(i, emitters::kXlaPiecewiseReadsAttr,
+                       builder.getUnitAttr());
+      continue;
+    }
+    // Without a map (e.g. epilogue side inputs, scatter) the reads are unknown.
+    auto it = thread_id_to_operand.find(operands[i]);
+    if (it == thread_id_to_operand.end()) {
+      entry.setArgAttr(i, emitters::kXlaPiecewiseReadsAttr,
+                       builder.getUnitAttr());
+      continue;
+    }
+    const int64_t element_bytes =
+        ShapeUtil::ByteSizeOfPrimitiveType(shape.element_type());
+    for (const IndexingMap& map : it->second) {
+      if (map.IsUndefined() ||
+          ReadsLinesInPieces(map, device.threads_per_warp(), element_bytes,
+                             ShapeUtil::ByteSizeOf(shape))) {
+        entry.setArgAttr(i, emitters::kXlaPiecewiseReadsAttr,
+                         builder.getUnitAttr());
+        break;
+      }
+    }
+  }
+}
+
+}  // namespace
+
+absl::StatusOr<MlirKernelSource> MlirKernelFusion::EmitMlirSource(
     const se::DeviceDescription& device, const HloFusionInstruction& fusion,
     const std::string& entry_function_name,
-    const BufferAssignment* buffer_assignment, KernelCompiler* kernel_compiler,
-    BorrowedMlirContext borrowed_context) const {
-  mlir::MLIRContext* mlir_context = borrowed_context->get();
+    const BufferAssignment* buffer_assignment,
+    mlir::MLIRContext& mlir_context) const {
+  ABSL_RETURN_IF_ERROR(
+      CheckSupportedGpuFmaOps(*fusion.fused_instructions_computation(),
+                              device.gpu_compute_capability()));
 
-  mlir_context->appendDialectRegistry(MlirKernelEmitter::GetDialectRegistry());
-  mlir_context->loadAllAvailableDialects();
+  mlir_context.appendDialectRegistry(MlirKernelEmitter::GetDialectRegistry());
+  mlir_context.loadAllAvailableDialects();
 
   ABSL_ASSIGN_OR_RETURN(MlirKernelSource source,
-                        emitter_->Emit(mlir_context, fusion,
+                        emitter_->Emit(&mlir_context, fusion,
                                        entry_function_name, buffer_assignment));
 
-  if (DoesPdlLaunch(fusion)) {
-    source.module()->setAttr(kXlaPdlLaunch, mlir::UnitAttr::get(mlir_context));
+  if (frontend::DoesPdlLaunch(fusion)) {
+    source.module()->setAttr(frontend::kXlaPdlLaunch,
+                             mlir::UnitAttr::get(&mlir_context));
   }
 
-  return kernel_compiler->CompileMlirToLlvm(
-      device, *fusion.GetModule(), entry_function_name,
-      emitter_->unroll_factor(), std::move(source),
-      std::move(borrowed_context));
+  // Facts for the ROCm non-temporal hints.
+  if (NontemporalHintsEnabled(fusion, device)) {
+    AnnotateNontemporalHintFacts(source.module(), entry_function_name, fusion,
+                                 buffer_assignment != nullptr
+                                     ? &buffer_assignment->dataflow_analysis()
+                                     : nullptr,
+                                 emitter_->WritesOutputsContiguously()
+                                     ? OutputContiguity::kContiguous
+                                     : OutputContiguity::kNonContiguous);
+    if (GetNontemporalHintTargets(device.gpu_compute_capability()).loads) {
+      AnnotatePiecewiseReads(source.module(), entry_function_name, fusion,
+                             device, *emitter_, &mlir_context);
+    }
+  }
+  return source;
 }
 
 absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>>
@@ -457,9 +643,8 @@ MlirKernelEmitter::CreateMLIRModule(
     MLIRContext& mlir_context, const HloFusionInstruction& fusion,
     const std::string& entry_function_name,
     const BufferAssignment* buffer_assignment) const {
-  mlir::OpBuilder builder(&mlir_context);
-  auto loc = mlir::NameLoc::get(builder.getStringAttr(fusion.name()));
-  mlir::OwningOpRef<mlir::ModuleOp> module = llvm_ir::CreateMlirModuleOp(loc);
+  mlir::OwningOpRef<mlir::ModuleOp> module = llvm_ir::CreateMlirModuleOp(
+      emitters::GetInstructionLocation(fusion, &mlir_context));
 
   ABSL_ASSIGN_OR_RETURN(mlir::func::FuncOp entry_func,
                         emitters::EmitKernelApi(
@@ -587,7 +772,21 @@ void AddLoopTransformationPasses(mlir::OpPassManager& pm,
   // opportunities for LICM. This would not be necessary if LICM also moved
   // instructions over ifs.
   pm.addPass(mlir::createLoopInvariantCodeMotionPass());
-  pm.addNestedPass<FuncOp>(emitters::createVectorizeLoadsAndStoresPass(device));
+  pm.addNestedPass<FuncOp>(
+      createVectorizeLoadsAndStoresPass(device.gpu_compute_capability()));
+  // Unroll inner loops (such as small reduction loops in kLoop fusions) first
+  // so that any outer unroll loop becomes the innermost loop, exposing
+  // unit-stride accesses for a second vectorization pass before unrolling
+  // remaining outer loops.
+  OptimizeLoopsPassOptions inner_optimize_loops_options;
+  inner_optimize_loops_options.max_unroll_factor_ = max_unroll_factor;
+  inner_optimize_loops_options.only_inner_loops_ = true;
+  pm.addNestedPass<FuncOp>(
+      createOptimizeLoopsPass(inner_optimize_loops_options));
+  pm.addPass(mlir::createCanonicalizerPass());
+  pm.addPass(mlir::createCSEPass());
+  pm.addNestedPass<FuncOp>(
+      createVectorizeLoadsAndStoresPass(device.gpu_compute_capability()));
   OptimizeLoopsPassOptions optimize_loops_options;
   optimize_loops_options.max_unroll_factor_ = max_unroll_factor;
   pm.addNestedPass<FuncOp>(createOptimizeLoopsPass(optimize_loops_options));
@@ -598,8 +797,9 @@ void AddLoopTransformationPasses(mlir::OpPassManager& pm,
 void AddLoweringPasses(mlir::OpPassManager& pm,
                        const se::DeviceDescription& device) {
   pm.addNestedPass<FuncOp>(emitters::createConvertPureCallOpsPass());
-  pm.addPass(emitters::createLowerTensorsPass(device));
-  pm.addPass(emitters::createLowerPdlWaitPass());
+  pm.addPass(createLowerTensorsPass(device.gpu_compute_capability(),
+                                    device.l2_cache_size()));
+  pm.addPass(createLowerPdlWaitPass());
   pm.addPass(mlir::createConvertComplexToStandardPass());
   pm.addPass(emitters::createMergePointersToSameSlicePass());
 
@@ -656,15 +856,15 @@ void AddLoweringPasses(mlir::OpPassManager& pm,
     pm.addPass(createPromoteShuffleToDPPPass());
   }
 
-  pm.addPass(emitters::createLowerToLLVMGPUPass(device));
+  pm.addPass(createLowerToLLVMPass(device.gpu_compute_capability(),
+                                   device.threads_per_warp()));
   pm.addPass(mlir::createReconcileUnrealizedCastsPass());
 }
 
-absl::StatusOr<LlvmKernelSource> CompileMlirToLlvm(
+absl::StatusOr<MlirKernelSource> CompileMlirToLlvmDialect(
     const se::DeviceDescription& device, const HloModule& hlo_module,
-    const std::string& entry_function_name, int unroll_factor,
+    absl::string_view entry_function_name, int unroll_factor,
     mlir::MLIRContext& mlir_context, MlirKernelSource source) {
-  auto llvm_context = std::make_unique<llvm::LLVMContext>();
   mlir::OwningOpRef<mlir::ModuleOp> module = std::move(source).TakeModule();
 
   mlir::PassManager pm(module->getContext());
@@ -684,9 +884,29 @@ absl::StatusOr<LlvmKernelSource> CompileMlirToLlvm(
     pm.addPass(createInsertPDLPass());
   }
   AddLoweringPasses(pm, device);
+  if (emitters::IsLineInfoEnabled(hlo_module.config().debug_options())) {
+    mlir::LLVM::DIScopeForLLVMFuncOpPassOptions di_options;
+    di_options.emissionKind = mlir::LLVM::DIEmissionKind::DebugDirectivesOnly;
+    pm.addPass(mlir::LLVM::createDIScopeForLLVMFuncOpPass(di_options));
+  }
 
   ABSL_RETURN_IF_ERROR(
       RunPassPipeline(module.get(), hlo_module, pm, entry_function_name));
+
+  return MlirKernelSource(nullptr, std::move(module));
+}
+
+absl::StatusOr<LlvmKernelSource> CompileMlirToLlvm(
+    const se::DeviceDescription& device, const HloModule& hlo_module,
+    const std::string& entry_function_name, int unroll_factor,
+    mlir::MLIRContext& mlir_context, MlirKernelSource source) {
+  ABSL_ASSIGN_OR_RETURN(
+      MlirKernelSource lowered_source,
+      CompileMlirToLlvmDialect(device, hlo_module, entry_function_name,
+                               unroll_factor, mlir_context, std::move(source)));
+  auto llvm_context = std::make_unique<llvm::LLVMContext>();
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      std::move(lowered_source).TakeModule();
 
   auto llvm_module = mlir::translateModuleToLLVMIR(module.get(), *llvm_context);
   TF_RET_CHECK(llvm_module != nullptr)

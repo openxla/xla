@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_topology_description_registry.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_device_description.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology.h"
+#include "xla/pjrt/plugin/xla_cpu/cpu_topology.pb.h"
 #include "xla/primitive_util.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/computation_placer.h"
@@ -64,11 +65,13 @@ REGISTER_PJRT_TOPOLOGY_DESERIALIZER(
 
 CpuTopologyDescription::CpuTopologyDescription(
     PjRtPlatformId platform_id, absl::string_view platform_name,
-    absl::string_view platform_version, const CpuTopology& cpu_topology)
+    absl::string_view platform_version, const CpuTopology& cpu_topology,
+    bool enable_swap_memory_space)
     : platform_id_(platform_id),
       platform_name_(platform_name),
       platform_version_(platform_version),
-      cpu_topology_(cpu_topology) {}
+      cpu_topology_(cpu_topology),
+      enable_swap_memory_space_(enable_swap_memory_space) {}
 
 absl::StatusOr<Layout> CpuTopologyDescription::GetDefaultLayout(
     PrimitiveType element_type, absl::Span<const int64_t> dims) const {
@@ -112,15 +115,31 @@ absl::StatusOr<absl::string_view> CpuTopologyDescription::KindIdToKind(
   if (kind == CpuDeviceMemorySpace::kKindId) {
     return CpuDeviceMemorySpace::kKind;
   }
+  if (kind == SwapMemorySpace::kKindId) {
+    return SwapMemorySpace::kKind;
+  }
   return absl::InvalidArgumentError(
       absl::StrCat("Unknown memory kind ID: ", kind));
 }
 
 absl::Span<const int> CpuTopologyDescription::GetMemorySpaceKindIds() const {
+  if (enable_swap_memory_space_) {
+    static const int kCpuMemorySpaceKindIdsWithSwap[] = {
+        CpuDeviceMemorySpace::kKindId, PinnedHostMemorySpace::kKindId,
+        UnpinnedHostMemorySpace::kKindId, SwapMemorySpace::kKindId};
+    return absl::MakeConstSpan(kCpuMemorySpaceKindIdsWithSwap);
+  }
   static const int kCpuMemorySpaceKindIds[] = {
       CpuDeviceMemorySpace::kKindId, PinnedHostMemorySpace::kKindId,
       UnpinnedHostMemorySpace::kKindId};
   return absl::MakeConstSpan(kCpuMemorySpaceKindIds);
+}
+
+bool CpuTopologyDescription::IsMemorySpaceOnCpu(
+    int memory_space_kind_id) const {
+  // Swap buffers are transfer-only and do not expose a contiguous host pointer
+  // for `PjRtBuffer::IsOnCpu()` zero-copy / direct host-access paths.
+  return memory_space_kind_id != SwapMemorySpace::kKindId;
 }
 
 absl::StatusOr<xla::Shape>
@@ -131,8 +150,14 @@ CpuTopologyDescription::MakeCanonicalShapeForMemorySpace(
 }
 
 absl::StatusOr<uint64_t> CpuTopologyDescription::Fingerprint() const {
+  CpuTopologyProto proto = cpu_topology_.ToProto();
+  // Exclude `process_index` so homogeneous workers in a multi-process CPU job
+  // compute the same topology fingerprint.
+  for (CpuTopologyProto::CpuDevice& device : *proto.mutable_cpu_devices()) {
+    device.clear_process_index();
+  }
   std::string result;
-  if (!tsl::SerializeToStringDeterministic(cpu_topology_.ToProto(), &result)) {
+  if (!tsl::SerializeToStringDeterministic(proto, &result)) {
     return absl::InternalError("Failed to serialize cpu_topology");
   }
   return tsl::Fingerprint64(result);
@@ -233,21 +258,44 @@ CpuTopologyDescription::FromProto(
 
 absl::StatusOr<xla::Shape> MakeDefaultCpuBufferShape(
     xla::Shape shape, const xla::Layout* layout) {
-  if (layout) {
+  if (shape.IsToken()) {
+    if (layout != nullptr) {
+      return absl::InvalidArgumentError(
+          "Layout is not supported for token shapes.");
+    }
+    return shape;
+  }
+  if (!shape.IsArray()) {
+    return InvalidArgument(
+        "MakeDefaultCpuBufferShape only supports array or token shapes, got %s",
+        shape.ToString());
+  }
+  shape.clear_layout();
+  xla::LayoutUtil::SetToDefaultLayout(&shape);
+  ABSL_RETURN_IF_ERROR(xla::ShapeUtil::ValidateShape(shape));
+  if (layout != nullptr) {
+    ABSL_RETURN_IF_ERROR(
+        xla::LayoutUtil::ValidateLayoutForShape(*layout, shape));
     shape.mutable_layout()->mutable_minor_to_major()->assign(
         layout->minor_to_major().begin(), layout->minor_to_major().end());
-  } else {
-    xla::LayoutUtil::SetToDefaultLayout(&shape);
   }
   auto element_type = shape.element_type();
   if (primitive_util::IsSubByteNonPredType(element_type)) {
     shape.mutable_layout()->set_element_size_in_bits(
         primitive_util::BitWidth(element_type));
   }
-  if (layout && *layout != shape.layout()) {
-    return absl::UnimplementedError(absl::StrCat(
-        "Unsupported layout used for PjRt CPU buffers: ", layout->ToString(),
-        " (original) vs. ", shape.ToString(), " (canonicalized)"));
+  if (layout != nullptr) {
+    xla::Layout canonical_input = *layout;
+    if (canonical_input.element_size_in_bits() == 0 &&
+        primitive_util::IsSubByteNonPredType(element_type)) {
+      canonical_input.set_element_size_in_bits(
+          primitive_util::BitWidth(element_type));
+    }
+    if (canonical_input != shape.layout()) {
+      return absl::UnimplementedError(absl::StrCat(
+          "Unsupported layout used for PjRt CPU buffers: ", layout->ToString(),
+          " (original) vs. ", shape.ToString(), " (canonicalized)"));
+    }
   }
   return shape;
 }

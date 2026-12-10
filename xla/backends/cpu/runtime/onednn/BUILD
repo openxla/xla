@@ -17,6 +17,7 @@ load("//xla/tsl:tsl.bzl", "tsl_copts")
 load("//xla/tsl:tsl.default.bzl", "get_compatible_with_portable")
 load(
     "//xla/tsl/mkl:graph.bzl",
+    "onednn_cc_library",
     "onednn_cc_test",
     "onednn_graph_cc_library",
     "onednn_graph_cc_test",
@@ -40,10 +41,10 @@ onednn_graph_cc_library(
     name = "onednn_interop",
     hdrs = ["onednn_interop.h"],
     compatible_with = get_compatible_with_portable(),
+    copts = tsl_copts(),
     deps = [
         "//xla:util",
         "//xla/tsl/mkl:onednn",
-        "//xla/tsl/platform:logging",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
@@ -69,7 +70,7 @@ onednn_graph_cc_library(
         "//xla/backends/cpu/runtime:thunk",
         "//xla/runtime:buffer_use",
         "//xla/runtime:object_pool",
-        "//xla/service:buffer_assignment",
+        "//xla/service:buffer_allocation",
         "//xla/stream_executor:device_address",
         "//xla/tsl/concurrency:async_value",
         "//xla/tsl/mkl:onednn",
@@ -104,6 +105,7 @@ cc_library(
         "//xla/backends/cpu/runtime:work_queue",
         "//xla/tsl/concurrency:async_value",
         "//xla/tsl/mkl:onednn",
+        "//xla/tsl/platform:logging",
         "@eigen_archive//:eigen3",
     ],
 )
@@ -132,7 +134,7 @@ onednn_graph_cc_test(
     ],
 )
 
-cc_library(
+onednn_cc_library(
     name = "onednn_op_thunk",
     srcs = ["onednn_op_thunk.cc"],
     hdrs = ["onednn_op_thunk.h"],
@@ -143,7 +145,7 @@ cc_library(
         "//xla:shape_util",
         "//xla/backends/cpu/runtime:thunk",
         "//xla/runtime:buffer_use",
-        "//xla/service:buffer_assignment",
+        "//xla/service:buffer_allocation",
         "//xla/service/cpu:onednn_config_proto_cc",
         "//xla/service/cpu:onednn_convolution",
         "//xla/service/cpu:onednn_layer_norm",
@@ -155,7 +157,6 @@ cc_library(
         "//xla/tsl/mkl:onednn",
         "//xla/tsl/platform:logging",
         "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:dynamic_annotations",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/memory",
@@ -164,7 +165,6 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
-        "@eigen_archive//:eigen3",
     ],
 )
 

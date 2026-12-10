@@ -15,7 +15,12 @@
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//xla:xla.default.bzl", "xla_cc_test")
-load("//xla/tests:build_defs.bzl", "xla_test")
+load(
+    "//xla/tests:build_defs.bzl",
+    "AMD_GPU_ANY_BACKEND",
+    "INTEL_GPU_ANY_BACKEND",
+    "xla_test",
+)
 load("//xla/tsl:tsl.bzl", "if_google", "internal_visibility")
 load("//xla/tsl:tsl.default.bzl", "get_compatible_with_portable")
 load("//xla/tsl/util:cc_embed_data.bzl", "cc_embed_data")
@@ -66,11 +71,15 @@ cc_library(
         "//xla/stream_executor:stream_executor_h",
         "//xla/tsl/platform:env",
         "//xla/tsl/platform:statusor",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
         "@com_google_protobuf//:protobuf",
     ],
 )
@@ -92,6 +101,18 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "cudnn_device_props_json",
+    srcs = ["cudnn_device_props_json.cc"],
+    hdrs = ["cudnn_device_props_json.h"],
+    compatible_with = get_compatible_with_portable() + if_google(["//buildenv/target:libtpu"]),
+    deps = [
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor:dnn",
+        "@com_google_absl//absl/strings:str_format",
+    ],
+)
+
+cc_library(
     name = "cudnn_device_props",
     srcs = ["cudnn_device_props.cc"],
     hdrs = ["cudnn_device_props.h"],
@@ -101,11 +122,36 @@ cc_library(
         "gpu",
     ],
     deps = [
+        ":cudnn_device_props_json",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor/cuda:cudnn_frontend_helpers",
         "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:str_format",
         "@cudnn_frontend_archive//:cudnn_frontend",
+    ],
+)
+
+cc_library(
+    name = "cudnn_device_props_test_util",
+    testonly = True,
+    srcs = ["cudnn_device_props_test_util.cc"],
+    hdrs = ["cudnn_device_props_test_util.h"],
+    compatible_with = get_compatible_with_portable(),
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
+    visibility = internal_visibility([
+        "//xla:friends",
+    ]),
+    deps = [
+        ":cudnn_device_props",
+        "//xla/stream_executor:device_description",
+        "//xla/tsl/platform:test",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_for_library",
+        "@cudnn_frontend_archive//:cudnn_frontend",
+        "@jsoncpp_git//:jsoncpp",
     ],
 )
 
@@ -129,19 +175,20 @@ xla_test(
     ],
     tags = ["cuda-only"],
     deps = [
-        ":cudnn_device_props",
+        ":cudnn_device_props_test_util",
+        ":target_config",
         "//xla/service:platform_util",
         "//xla/stream_executor:device_description",
+        "//xla/stream_executor:device_description_proto_cc",
         "//xla/stream_executor:platform",
         "//xla/stream_executor:platform_manager",
         "//xla/stream_executor:stream_executor_h",
         "//xla/tsl/platform:test",
-        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
-        "@cudnn_frontend_archive//:cudnn_frontend",
-        "@jsoncpp_git//:jsoncpp",
     ],
 )
 
@@ -155,8 +202,10 @@ cc_library(
         ":__subpackages__",
     ]),
     deps = [
+        ":target_config",
         "//xla/service:gpu_topology",
         "//xla/service:gpu_topology_proto_cc",
+        "//xla/stream_executor:device_description",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -173,6 +222,7 @@ xla_cc_test(
         ":target_config",
         "//xla/service:gpu_topology",
         "//xla/service:gpu_topology_proto_cc",
+        "//xla/stream_executor:device_description",
         "//xla/stream_executor/cuda:cuda_compute_capability_proto_cc",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
@@ -188,6 +238,11 @@ xla_test(
         "b200": ["full"],
         "gb200": ["full"],
         "gb300": ["full"],
+        # TODO(b/568743647): Re-enable when fixed.
+        "vr_nvl72": [
+            "broken",
+            "full",
+        ],
     },
     backends = [
         "p100",
@@ -197,8 +252,9 @@ xla_test(
         "b200",
         "gb200",
         "gb300",
-        "amdgpu_any",
-        "intelgpu_any",
+        "vr_nvl72",
+        AMD_GPU_ANY_BACKEND,
+        INTEL_GPU_ANY_BACKEND,
     ],
     data = [":all_gpu_specs"],
     tags = [

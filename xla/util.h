@@ -56,7 +56,6 @@ limitations under the License.
 #include "xla/packing.h"
 #include "xla/status_macros.h"
 #include "xla/tsl/lib/math/math_util.h"
-#include "xla/tsl/platform/errors.h"  // IWYU pragma: keep
 #include "xla/tsl/platform/logging.h"
 #include "xla/tsl/util/safe_reinterpret_cast.h"
 #include "xla/types.h"
@@ -467,6 +466,9 @@ std::string RoundTripFpToString(tsl::float8_e5m2fnuz value);
 // Returns a string which can losslessly round trip to a float8 E4M3FNUZ.
 std::string RoundTripFpToString(tsl::float8_e4m3fnuz value);
 
+// Returns a string which can losslessly round trip to a float8 E5M3FNU.
+std::string RoundTripFpToString(tsl::float8_e5m3fnu value);
+
 // Returns a string which can losslessly round trip to a float8 E3M4.
 std::string RoundTripFpToString(tsl::float8_e3m4 value);
 
@@ -692,6 +694,12 @@ auto SignAndMagnitude(T x) {
 }
 
 template <>
+inline auto SignAndMagnitude(tsl::float8_e5m3fnu x) {
+  uint8_t x_bits = Eigen::numext::bit_cast<uint8_t>(x);
+  return std::make_pair(static_cast<uint8_t>(0), x_bits);
+}
+
+template <>
 inline auto SignAndMagnitude(tsl::float8_e8m0fnu x) {
   uint8_t x_bits = Eigen::numext::bit_cast<uint8_t>(x);
   return std::make_pair(static_cast<uint8_t>(0), x_bits);
@@ -709,6 +717,11 @@ template <typename T>
 auto ToSignMagnitude(T input) {
   auto [sign, magnitude] = SignAndMagnitude(input);
   return SignAndMagnitudeToTwosComplement(sign, magnitude);
+}
+
+template <>
+inline auto ToSignMagnitude(tsl::float8_e5m3fnu input) {
+  return Eigen::numext::bit_cast<uint8_t>(input);
 }
 
 template <>

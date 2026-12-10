@@ -32,7 +32,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/core/collectives/communicator.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/stream.h"
 
 namespace xla {
@@ -46,7 +46,6 @@ class RecvThunk : public CollectiveThunk {
             const Buffer& buffer);
   RecvThunk(ThunkInfo thunk_info, const P2PConfig& config, const Buffer& buffer,
             absl::string_view instr_name);
-  absl::Status Initialize(const InitializeParams& params) override;
 
   static absl::StatusOr<std::unique_ptr<RecvThunk>> FromProto(
       ThunkInfo thunk_info, const RecvThunkProto& thunk_proto,

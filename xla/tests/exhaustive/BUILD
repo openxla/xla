@@ -16,8 +16,15 @@
 # Description:
 #   Computationally expensive, exhaustive tests for XLA
 
-load("//xla/tests:build_defs.bzl", "GPU_BACKENDS", "xla_test")
+load(
+    "//xla/tests:build_defs.bzl",
+    "AMD_GPU_ANY_BACKEND",
+    "GPU_BACKENDS",
+    "NVIDIA_GPU_ANY_BACKEND",
+    "xla_test",
+)
 load("//xla/tests/exhaustive:build_defs.bzl", "exhaustive_xla_test")
+load("//xla/tsl:tsl.bzl", "if_oss")
 load("//xla/tsl:tsl.default.bzl", "filegroup", "get_compatible_with_portable")
 load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
 
@@ -87,7 +94,6 @@ cc_library(
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/meta:type_traits",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
@@ -134,12 +140,12 @@ exhaustive_xla_test(
     backend_tags = {
         gpu: ["notsan"]
         for gpu in GPU_BACKENDS
-        if gpu != "nvgpu_any" and gpu != "amdgpu_any"
+        if gpu not in [AMD_GPU_ANY_BACKEND] + if_oss([NVIDIA_GPU_ANY_BACKEND])
     },
     backends = ["cpu"] + [
         gpu
         for gpu in GPU_BACKENDS
-        if gpu != "nvgpu_any" and gpu != "amdgpu_any"
+        if gpu not in [AMD_GPU_ANY_BACKEND] + if_oss([NVIDIA_GPU_ANY_BACKEND])
     ],
     # Partition goal is to get under ~5 minute execution time without needlessly
     # reserving hardware for each shard.
@@ -186,21 +192,20 @@ xla_test(
     # Nvidia close-sourced libraries are not TSAN friendly, but are doing their
     # own synchronization. This can lead to TSAN false positives that are hard
     # to track down.
-    backend_tags = {
+    backend_tags = {gpu: [
+        "notsan",
+    ] for gpu in GPU_BACKENDS} | {
         "h100": [
             "full",
             "notsan",
         ],
-        "gpu": [
-            "notsan",
-        ],
-        "gb200": ["broken"],  # TODO(b/505945608): re-enable when fixed.
-        "gb300": ["broken"],  # TODO(b/505944727): re-enable when fixed.
+        "gb200": ["broken"],
+        "gb300": ["broken"],
     },
     backends = ["cpu"] + [
         gpu
         for gpu in GPU_BACKENDS
-        if gpu != "nvgpu_any" and gpu != "amdgpu_any"
+        if gpu not in [AMD_GPU_ANY_BACKEND] + if_oss([NVIDIA_GPU_ANY_BACKEND])
     ],
     shard_count = 50,
     tags = [
@@ -244,12 +249,12 @@ exhaustive_xla_test(
     backend_tags = {
         gpu: ["notsan"]
         for gpu in GPU_BACKENDS
-        if gpu != "nvgpu_any" and gpu != "amdgpu_any"
+        if gpu not in [AMD_GPU_ANY_BACKEND] + if_oss([NVIDIA_GPU_ANY_BACKEND])
     },
     backends = ["cpu"] + [
         gpu
         for gpu in GPU_BACKENDS
-        if gpu != "nvgpu_any" and gpu != "amdgpu_any"
+        if gpu not in [AMD_GPU_ANY_BACKEND] + if_oss([NVIDIA_GPU_ANY_BACKEND])
     ],
     # Partition goal is to get under ~5 minute execution time without needlessly
     # reserving hardware for each shard.

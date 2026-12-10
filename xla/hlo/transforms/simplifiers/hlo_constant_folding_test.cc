@@ -314,6 +314,66 @@ TEST_F(HloConstantFoldingTest, DoesNotFoldLargePad) {
               GmockMatch(m::Pad(m::Constant(), m::Constant())));
 }
 
+// The evaluator cannot evaluate an elementwise operation whose operands have
+// different element types, so such an operation must be left unfolded.
+TEST_F(HloConstantFoldingTest, DoesNotFoldMixedPrecisionElementwise) {
+  const char* const kModule = R"(
+  HloModule m
+
+  ENTRY r {
+    a = f16[4] constant({1, 2, 3, 4})
+    b = f32[4] constant({1, 2, 3, 4})
+    ROOT add = f32[4] add(a, b)
+  })";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kModule));
+  HloConstantFolding const_folder;
+  ASSERT_OK_AND_ASSIGN(bool result, const_folder.Run(module.get()));
+  EXPECT_FALSE(result);
+
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Add(m::Constant(), m::Constant())));
+}
+
+TEST_F(HloConstantFoldingTest, ConstantFoldShuffleRotate) {
+  const char* const kModuleStr = R"(
+    HloModule fold_shuffle
+
+    ENTRY r {
+      vec = f32[5]{0} constant({1.0, 2.0, 3.0, 4.0, 5.0})
+      ROOT const = f32[5]{0} shuffle(vec), dimensions={0}, mode=rotate,
+        shifts={2}
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+  HloConstantFolding const_folder;
+  EXPECT_THAT(const_folder.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Constant()));
+  EXPECT_EQ(module->entry_computation()->root_instruction()->literal(),
+            LiteralUtil::CreateR1<float>({3.0f, 4.0f, 5.0f, 1.0f, 2.0f}));
+}
+
+TEST_F(HloConstantFoldingTest, ConstantFoldShuffleRotateWithoutFloatArith) {
+  const char* const kModuleStr = R"(
+    HloModule fold_shuffle_no_float_arith
+
+    ENTRY r {
+      vec = f32[5]{0} constant({1.0, 2.0, 3.0, 4.0, 5.0})
+      ROOT const = f32[5]{0} shuffle(vec), dimensions={0}, mode=rotate,
+        shifts={2}
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+  HloConstantFolding::Options options;
+  options.fold_float_arithmetic = false;
+  HloConstantFolding const_folder(options);
+  EXPECT_THAT(const_folder.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Constant()));
+  EXPECT_EQ(module->entry_computation()->root_instruction()->literal(),
+            LiteralUtil::CreateR1<float>({3.0f, 4.0f, 5.0f, 1.0f, 2.0f}));
+}
+
 TEST_F(HloConstantFoldingTest, DoesNotFoldPadBroadcast) {
   const char* const kConstantFoldPadBroadcast = R"(
   HloModule ConstantFoldLargePad

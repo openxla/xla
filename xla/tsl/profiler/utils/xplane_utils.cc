@@ -24,6 +24,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
@@ -32,6 +33,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "tsl/platform/fingerprint.h"
+#include "tsl/platform/protobuf.h"
 #include "tsl/profiler/lib/context_types.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xla/tsl/platform/types.h"
@@ -199,8 +201,10 @@ void MergeXSpaceTopLevelMetadata(const XSpace& from, XSpace* to) {
 
 using MetadataIdMap = absl::flat_hash_map<int64_t, int64_t>;
 
-// Fills `id_map`, which translates the IDs of `from_metadata` (e.g. the event
-// or stat metadata of a plane) into IDs of `to_metadata`.
+// Fills `id_map`, which translates the IDs of `from_metadata` into IDs of
+// `to_metadata`. Only suitable for metadata that is identified by its name
+// within a plane, i.e. XStatMetadata; event metadata is handled by
+// BuildEventMetadataMap.
 //
 // Named entries are deduplicated by name. Entries whose name `to_metadata` does
 // not have yet, and all unnamed entries (which cannot be matched by name, and
@@ -208,14 +212,9 @@ using MetadataIdMap = absl::flat_hash_map<int64_t, int64_t>;
 // new sequential IDs, in ascending order of their source IDs. Both maps are
 // walked in key order because protobuf maps iterate in an unspecified order,
 // which would make the assigned IDs nondeterministic.
-//
-// Returns the IDs of the copied entries in `to_metadata`. The copies still
-// reference the IDs of the source plane; the caller remaps those once all maps
-// are complete.
 template <typename MetadataMap>
-std::vector<int64_t> BuildSingleMetadataMap(const MetadataMap& from_metadata,
-                                            MetadataMap* to_metadata,
-                                            MetadataIdMap* id_map) {
+void BuildSingleMetadataMap(const MetadataMap& from_metadata,
+                            MetadataMap* to_metadata, MetadataIdMap* id_map) {
   absl::flat_hash_map<absl::string_view, int64_t> to_by_name;
   int64_t next_id = 1;
   for (const auto& [id, metadata] : tsl::KeySortedRange(*to_metadata)) {
@@ -224,7 +223,6 @@ std::vector<int64_t> BuildSingleMetadataMap(const MetadataMap& from_metadata,
     }
     next_id = std::max(next_id, id + 1);
   }
-  std::vector<int64_t> copied_ids;
   for (const auto& [from_id, from_meta] : tsl::KeySortedRange(from_metadata)) {
     if (!from_meta.name().empty()) {
       auto [it, inserted] = to_by_name.try_emplace(from_meta.name(), next_id);
@@ -237,10 +235,8 @@ std::vector<int64_t> BuildSingleMetadataMap(const MetadataMap& from_metadata,
     metadata = from_meta;
     metadata.set_id(next_id);
     (*id_map)[from_id] = next_id;
-    copied_ids.push_back(next_id);
     ++next_id;
   }
-  return copied_ids;
 }
 
 // Remaps the stat metadata IDs referenced by `stat` (its metadata_id and, for
@@ -257,35 +253,154 @@ void RemapStat(XStat* stat, const MetadataIdMap& stat_map) {
   }
 }
 
+// Returns true if `a` and `b` reference the same stat metadata ID and hold the
+// same value.
+bool StatsAreEqual(const XStat& a, const XStat& b) {
+  if (a.metadata_id() != b.metadata_id() || a.value_case() != b.value_case()) {
+    return false;
+  }
+  switch (a.value_case()) {
+    case XStat::kDoubleValue:
+      return a.double_value() == b.double_value();
+    case XStat::kUint64Value:
+      return a.uint64_value() == b.uint64_value();
+    case XStat::kInt64Value:
+      return a.int64_value() == b.int64_value();
+    case XStat::kStrValue:
+      return a.str_value() == b.str_value();
+    case XStat::kBytesValue:
+      return a.bytes_value() == b.bytes_value();
+    case XStat::kRefValue:
+      return a.ref_value() == b.ref_value();
+    case XStat::VALUE_NOT_SET:
+      return true;
+  }
+  return false;
+}
+
+// Identifies an XEventMetadata within a plane by its name, display_name,
+// metadata, and stats. Unlike stat metadata, event metadata is not identified
+// by its name alone: e.g. the TPU trace converter creates one XEventMetadata
+// per (program_id, symbol_id), so ops of different programs can have the same
+// name (the HLO text) and only differ in their stats, and derived async ops
+// share their start op's name and stats and only differ in their display_name.
+//
+// Holds non-owning views into an XEventMetadata, which must outlive the key
+// and not be modified while the key is in use. `stats` must reference the stat
+// metadata IDs of the plane that the key is used for.
+struct EventMetadataKey {
+  absl::string_view name;
+  absl::string_view display_name;
+  absl::string_view metadata;
+  const tsl::protobuf::RepeatedPtrField<XStat>* stats;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const EventMetadataKey& key) {
+    h = H::combine(std::move(h), key.name, key.display_name, key.stats->size());
+    for (const XStat& stat : *key.stats) {
+      // `key.metadata` and string/bytes stat values (e.g. serialized HLO
+      // protos) are only compared by operator==, to avoid hashing large values
+      // on every merge.
+      h = H::combine(std::move(h), stat.metadata_id(), stat.value_case(),
+                     stat.double_value(), stat.uint64_value(),
+                     stat.int64_value(), stat.ref_value());
+    }
+    return h;
+  }
+
+  friend bool operator==(const EventMetadataKey& a, const EventMetadataKey& b) {
+    return a.name == b.name && a.display_name == b.display_name &&
+           a.metadata == b.metadata &&
+           absl::c_equal(*a.stats, *b.stats, StatsAreEqual);
+  }
+};
+
+// Fills `event_map`, which translates the event metadata IDs of `from_plane`
+// into IDs of `to_plane`. `stat_map` must already be complete.
+//
+// Named event metadata is only reused if its name, display_name, metadata, and
+// stats (remapped with `stat_map`) all match, so that events never pick up the
+// attributes or stats of other events that merely share their name. All other
+// entries, including all unnamed ones, are moved into `to_plane` under new
+// sequential IDs, in ascending order of their source IDs, with their stats and
+// children remapped to the IDs of `to_plane`. Both maps are walked in key order
+// because protobuf maps iterate in an unspecified order, which would make the
+// assigned IDs nondeterministic.
+//
+// To avoid copying stats (which can hold large values such as serialized HLO
+// protos), the event metadata of `from_plane` is consumed: its stats are
+// remapped in place, and the entries that `to_plane` does not have yet are
+// moved out of it.
+void BuildEventMetadataMap(const MetadataIdMap& stat_map, XPlane* from_plane,
+                           XPlane* to_plane, MetadataIdMap* event_map) {
+  auto& to_metadata = *to_plane->mutable_event_metadata();
+  // The keys point into `to_metadata`, whose elements have stable addresses.
+  absl::flat_hash_map<EventMetadataKey, int64_t> to_by_key;
+  int64_t next_id = 1;
+  for (const auto& [id, metadata] : tsl::KeySortedRange(to_metadata)) {
+    if (!metadata.name().empty()) {
+      to_by_key.try_emplace(
+          EventMetadataKey{metadata.name(), metadata.display_name(),
+                           metadata.metadata(), &metadata.stats()},
+          id);
+    }
+    next_id = std::max(next_id, id + 1);
+  }
+  std::vector<int64_t> copied_ids;
+  for (auto& [from_id, from_meta] :
+       tsl::KeySortedRange(*from_plane->mutable_event_metadata())) {
+    for (XStat& stat : *from_meta.mutable_stats()) {
+      RemapStat(&stat, stat_map);
+    }
+    const bool named = !from_meta.name().empty();
+    if (named) {
+      if (auto it = to_by_key.find(
+              EventMetadataKey{from_meta.name(), from_meta.display_name(),
+                               from_meta.metadata(), &from_meta.stats()});
+          it != to_by_key.end()) {
+        (*event_map)[from_id] = it->second;
+        continue;
+      }
+    }
+    XEventMetadata& metadata = to_metadata[next_id];
+    metadata = std::move(from_meta);
+    metadata.set_id(next_id);
+    if (named) {
+      to_by_key.try_emplace(
+          EventMetadataKey{metadata.name(), metadata.display_name(),
+                           metadata.metadata(), &metadata.stats()},
+          next_id);
+    }
+    (*event_map)[from_id] = next_id;
+    copied_ids.push_back(next_id);
+    ++next_id;
+  }
+  // Children can only be remapped once `event_map` is complete, as they may
+  // reference event metadata that is copied after their parent.
+  for (int64_t id : copied_ids) {
+    for (int64_t& child_id : *to_metadata.at(id).mutable_child_id()) {
+      if (auto it = event_map->find(child_id); it != event_map->end()) {
+        child_id = it->second;
+      }
+    }
+  }
+}
+
 struct MetadataIdMaps {
   MetadataIdMap event_map;
   MetadataIdMap stat_map;
 };
 
 // Builds remapping tables for both Event and Stat metadata IDs between
-// `from_plane` and `to_plane`, copying missing metadata into `to_plane`.
-MetadataIdMaps BuildMetadataIdMaps(const XPlane& from_plane, XPlane* to_plane) {
+// `from_plane` and `to_plane`, moving missing metadata into `to_plane`. The
+// event metadata of `from_plane` is consumed (see BuildEventMetadataMap).
+MetadataIdMaps BuildMetadataIdMaps(XPlane* from_plane, XPlane* to_plane) {
   MetadataIdMaps maps;
-  BuildSingleMetadataMap(from_plane.stat_metadata(),
+  // Stat metadata first: `stat_map` is needed to match and remap the stats
+  // stored on the event metadata.
+  BuildSingleMetadataMap(from_plane->stat_metadata(),
                          to_plane->mutable_stat_metadata(), &maps.stat_map);
-  const std::vector<int64_t> copied_event_ids = BuildSingleMetadataMap(
-      from_plane.event_metadata(), to_plane->mutable_event_metadata(),
-      &maps.event_map);
-  // The copied event metadata can only be remapped once both maps are
-  // complete: its stats reference stat metadata, and its children reference
-  // event metadata that may be copied after it.
-  auto& to_event_metadata = *to_plane->mutable_event_metadata();
-  for (int64_t id : copied_event_ids) {
-    XEventMetadata& metadata = to_event_metadata.at(id);
-    for (XStat& stat : *metadata.mutable_stats()) {
-      RemapStat(&stat, maps.stat_map);
-    }
-    for (int64_t& child_id : *metadata.mutable_child_id()) {
-      if (auto it = maps.event_map.find(child_id); it != maps.event_map.end()) {
-        child_id = it->second;
-      }
-    }
-  }
+  BuildEventMetadataMap(maps.stat_map, from_plane, to_plane, &maps.event_map);
   return maps;
 }
 
@@ -303,11 +418,33 @@ void RemapEventMetadata(XEvent* event, const MetadataIdMap& event_map,
   }
 }
 
+// Extracts all elements from a RepeatedPtrField in forward order using
+// arena-aware extraction when `same_arena` is true.
+template <typename T>
+std::vector<T*> ExtractRepeatedPtrField(protobuf::RepeatedPtrField<T>* field,
+                                        bool same_arena) {
+  const int size = field->size();
+  std::vector<T*> elements(size);
+  if (same_arena) {
+    field->UnsafeArenaExtractSubrange(0, size, elements.data());
+  } else {
+    field->ExtractSubrange(0, size, elements.data());
+  }
+  return elements;
+}
+
 // Aligns the starting timestamps of two lines, offset-shifts event start times
 // to preserve relative timeline positions, and zero-copy transfers events from
 // the source line to the target line.
-void MergeLine(std::unique_ptr<XLine> from_line, XLine* to_line,
-               const MetadataIdMap& event_map, const MetadataIdMap& stat_map) {
+void MergeLine(XLine* from_line, XLine* to_line, const MetadataIdMap& event_map,
+               const MetadataIdMap& stat_map) {
+  if (to_line->name().empty() && !from_line->name().empty()) {
+    to_line->set_name(from_line->name());
+  }
+  if (to_line->display_name().empty() && !from_line->display_name().empty()) {
+    to_line->set_display_name(from_line->display_name());
+  }
+
   // Align timestamps
   const int64_t to_start = to_line->timestamp_ns();
   const int64_t from_start = from_line->timestamp_ns();
@@ -324,18 +461,17 @@ void MergeLine(std::unique_ptr<XLine> from_line, XLine* to_line,
     }
   }
 
+  const bool same_arena = (from_line->GetArena() != nullptr &&
+                           from_line->GetArena() == to_line->GetArena());
   const int num_to_events = to_line->events_size();
-  // Move events preserving their relative order by first releasing into a
-  // temporary LIFO stack.
-  std::vector<XEvent*> events_to_move;
-  events_to_move.reserve(from_line->events_size());
-  while (!from_line->events().empty()) {
-    events_to_move.push_back(from_line->mutable_events()->ReleaseLast());
-  }
-  for (auto it = events_to_move.rbegin(); it != events_to_move.rend(); ++it) {
-    XEvent* event = *it;
+  for (XEvent* event :
+       ExtractRepeatedPtrField(from_line->mutable_events(), same_arena)) {
     RemapEventMetadata(event, event_map, stat_map);
-    to_line->mutable_events()->AddAllocated(event);
+    if (same_arena) {
+      to_line->mutable_events()->UnsafeArenaAddAllocated(event);
+    } else {
+      to_line->mutable_events()->AddAllocated(event);
+    }
   }
   to_line->set_duration_ps(
       std::max(to_line->duration_ps(), from_line->duration_ps()));
@@ -367,36 +503,44 @@ void MergeLine(std::unique_ptr<XLine> from_line, XLine* to_line,
 void MergePlaneLines(XPlane* from_plane, XPlane* to_plane,
                      const MetadataIdMap& event_map,
                      const MetadataIdMap& stat_map) {
+  const bool same_arena = (from_plane->GetArena() != nullptr &&
+                           from_plane->GetArena() == to_plane->GetArena());
   absl::flat_hash_map<int64_t, XLine*> to_lines;
   for (int i = 0; i < to_plane->lines_size(); ++i) {
     XLine* l = to_plane->mutable_lines(i);
     to_lines[l->id()] = l;
   }
 
-  while (!from_plane->lines().empty()) {
-    std::unique_ptr<XLine> from_line(
-        from_plane->mutable_lines()->ReleaseLast());
+  for (XLine* from_line :
+       ExtractRepeatedPtrField(from_plane->mutable_lines(), same_arena)) {
     auto line_it = to_lines.find(from_line->id());
 
     if (line_it == to_lines.end()) {
       for (XEvent& event : *from_line->mutable_events()) {
         RemapEventMetadata(&event, event_map, stat_map);
       }
-      to_plane->mutable_lines()->AddAllocated(from_line.release());
+      to_lines[from_line->id()] = from_line;
+      if (same_arena) {
+        to_plane->mutable_lines()->UnsafeArenaAddAllocated(from_line);
+      } else {
+        to_plane->mutable_lines()->AddAllocated(from_line);
+      }
     } else {
-      MergeLine(std::move(from_line), line_it->second, event_map, stat_map);
+      MergeLine(from_line, line_it->second, event_map, stat_map);
+      if (!same_arena) {
+        delete from_line;
+      }
     }
   }
 }
 
 // High-level orchestrator to merge a source plane into a target plane.
-void MergePlane(std::unique_ptr<XPlane> from_plane, XPlane* to_plane) {
+void MergePlane(XPlane* from_plane, XPlane* to_plane) {
   // Remap metadata IDs
-  const MetadataIdMaps id_maps = BuildMetadataIdMaps(*from_plane, to_plane);
+  const MetadataIdMaps id_maps = BuildMetadataIdMaps(from_plane, to_plane);
 
   // Merge lines and events
-  MergePlaneLines(from_plane.get(), to_plane, id_maps.event_map,
-                  id_maps.stat_map);
+  MergePlaneLines(from_plane, to_plane, id_maps.event_map, id_maps.stat_map);
 
   // Merge plane-level stats
   absl::flat_hash_set<int64_t> existing_plane_stats;
@@ -1011,13 +1155,16 @@ bool IsDevicePlane(const XPlane& plane) {
          IsCustomPlane(plane);
 }
 
-void MergeXSpace(std::unique_ptr<XSpace> from, XSpace* to) {
-  if (!from) {
+void MergeXSpace(XSpace* from, XSpace* to) {
+  if (!from || !to || from == to) {
     return;
   }
 
   // 1. Merge top-level data
   MergeXSpaceTopLevelMetadata(*from, to);
+
+  const bool same_arena =
+      (from->GetArena() != nullptr && from->GetArena() == to->GetArena());
 
   absl::flat_hash_map<absl::string_view, XPlane*> to_planes;
   for (int i = 0; i < to->planes_size(); ++i) {
@@ -1026,16 +1173,31 @@ void MergeXSpace(std::unique_ptr<XSpace> from, XSpace* to) {
   }
 
   // 2. Process planes
-  while (!from->planes().empty()) {
-    std::unique_ptr<XPlane> from_plane(from->mutable_planes()->ReleaseLast());
+  for (XPlane* from_plane :
+       ExtractRepeatedPtrField(from->mutable_planes(), same_arena)) {
     auto it = to_planes.find(from_plane->name());
 
     if (it == to_planes.end()) {
-      to->mutable_planes()->AddAllocated(from_plane.release());
+      to_planes[from_plane->name()] = from_plane;
+      if (same_arena) {
+        to->mutable_planes()->UnsafeArenaAddAllocated(from_plane);
+      } else {
+        to->mutable_planes()->AddAllocated(from_plane);
+      }
     } else {
-      MergePlane(std::move(from_plane), it->second);
+      MergePlane(from_plane, it->second);
+      if (!same_arena) {
+        delete from_plane;
+      }
     }
   }
+}
+
+void MergeXSpace(std::unique_ptr<XSpace> from, XSpace* to) {
+  if (!from) {
+    return;
+  }
+  MergeXSpace(from.get(), to);
 }
 
 }  // namespace profiler

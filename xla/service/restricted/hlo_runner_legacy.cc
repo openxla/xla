@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "unsupported/Eigen/CXX11/Tensor"
+#include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/executable_run_options.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -39,7 +40,6 @@ limitations under the License.
 #include "xla/service/computation_layout.h"
 #include "xla/service/computation_placer.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/gpu_executable_run_options.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_util.h"
 #include "xla/service/hlo_runner_interface.h"
@@ -847,8 +847,9 @@ ServiceExecutableRunOptions HloRunnerLegacy::GetServiceRunOptionsForDevice(
     run_options.set_device_assignment(device_assignment);
   }
   run_options.set_run_id(run_id);
-  return ServiceExecutableRunOptions(run_options,
-                                     backend().StreamBorrowerWithPriority());
+  return ServiceExecutableRunOptions(
+      run_options, backend().StreamBorrowerWithPriority(),
+      backend().LocalityDomainStreamBorrowerWithPriority());
 }
 
 Backend& HloRunnerLegacy::backend() { return *backend_; }

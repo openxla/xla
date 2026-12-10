@@ -34,10 +34,12 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/cpu/ffi.h"
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/ffi/ffi.h"
+#include "xla/custom_options.h"
 #include "xla/executable_run_options.h"
 #include "xla/ffi/api/api.h"
 #include "xla/ffi/api/c_api.h"
@@ -547,6 +549,21 @@ TEST(FfiTest, AttrsAsDictionary) {
   TF_ASSERT_OK(status);
 }
 
+TEST(FfiTest, CustomOptionsAsDictionary) {
+  xla::CustomOptions options(
+      {{"i64", int64_t{42}}, {"str", std::string("value")}});
+  auto call_frame = CallFrameBuilder(0, 0).Build();
+  auto handler = Ffi::Bind().Ctx<CustomOptions>().To([](Dictionary options) {
+    EXPECT_THAT(options.get<int64_t>("i64"), absl_testing::IsOkAndHolds(42));
+    EXPECT_THAT(options.get<absl::string_view>("str"),
+                absl_testing::IsOkAndHolds("value"));
+    return absl::OkStatus();
+  });
+  InvokeContext context;
+  context.custom_options = &options;
+  EXPECT_OK(Invoke(Api(), *handler, call_frame, context));
+}
+
 TEST(FfiTest, DictionaryAttr) {
   AttributesMap dict0;
   dict0.try_emplace("i32", 42);
@@ -751,6 +768,31 @@ TEST(FfiTest, TypedAndRankedBufferArgument) {
     auto status = Invoke(Api(), *handler, call_frame);
     TF_ASSERT_OK(status);
   }
+}
+
+TEST(FfiTest, BufferSizeBytes) {
+  std::vector<uint8_t> storage(16);
+  se::DeviceAddressBase memory(storage.data(), storage.size());
+
+  CallFrameBuilder builder(/*num_args=*/4, /*num_rets=*/0);
+  builder.AddBufferArg(memory, PrimitiveType::F32, /*dims=*/{3});
+  builder.AddBufferArg(memory, PrimitiveType::PRED, /*dims=*/{3});
+  builder.AddBufferArg(memory, PrimitiveType::S4, /*dims=*/{3});
+  builder.AddBufferArg(memory, PrimitiveType::U2, /*dims=*/{5});
+  auto call_frame = builder.Build();
+
+  auto fn = [](AnyBuffer f32, AnyBuffer pred, AnyBuffer s4,
+               Buffer<PrimitiveType::U2> u2) {
+    EXPECT_EQ(f32.size_bytes(), 12);
+    EXPECT_EQ(pred.size_bytes(), 3);
+    EXPECT_EQ(s4.size_bytes(), 2);
+    EXPECT_EQ(s4.device_memory().size(), 2);
+    EXPECT_EQ(u2.size_bytes(), 2);
+    return absl::OkStatus();
+  };
+
+  auto handler = Ffi::BindTo(fn);
+  TF_ASSERT_OK(Invoke(Api(), *handler, call_frame));
 }
 
 TEST(FfiTest, BufferMatchingComposesPatterns) {
@@ -1426,7 +1468,7 @@ TEST(FfiTest, DuplicateHandlerTraits) {
   XLA_FFI_DEFINE_HANDLER(NoOp2, noop, Ffi::Bind(),
                          {Traits::kCmdBufferCompatible});
   XLA_FFI_REGISTER_HANDLER(GetXlaFfiApi(), "duplicate-traits", "Host", NoOp1);
-  auto status = TakeStatus(Ffi::RegisterStaticHandler(
+  auto status = TakeError(Ffi::RegisterStaticHandler(
       GetXlaFfiApi(), "duplicate-traits", "Host", NoOp2));
   EXPECT_TRUE(
       absl::StrContains(status.message(), "Duplicate FFI handler registration"))
@@ -1434,29 +1476,86 @@ TEST(FfiTest, DuplicateHandlerTraits) {
       << status.message() << "\n";
 }
 
-TEST(FfiTest, DuplicateHandlerAddress) {
-  static constexpr auto* noop1 = +[] { return absl::OkStatus(); };
-  static constexpr auto* noop2 = +[] { return absl::OkStatus(); };
-  XLA_FFI_DEFINE_HANDLER(NoOp1, noop1, Ffi::Bind());
-  XLA_FFI_DEFINE_HANDLER(NoOp2, noop2, Ffi::Bind());
-  XLA_FFI_REGISTER_HANDLER(GetXlaFfiApi(), "duplicate-address", "Host", NoOp1);
-  auto status = TakeStatus(Ffi::RegisterStaticHandler(
-      GetXlaFfiApi(), "duplicate-address", "Host", NoOp2));
-  EXPECT_TRUE(
-      absl::StrContains(status.message(), "Duplicate FFI handler registration"))
-      << "status.message():\n"
-      << status.message() << "\n";
+TEST(FfiTest, RegisterRecordHandlerImpliesCmdBufferCompatible) {
+  static constexpr auto* noop = +[] { return absl::OkStatus(); };
+  XLA_FFI_DEFINE_HANDLER(ExecuteNoOp, noop, Ffi::BindExecute());
+  XLA_FFI_DEFINE_HANDLER(RecordNoOp, noop, Ffi::BindRecord());
+
+  XLA_FFI_REGISTER_HANDLER(GetXlaFfiApi(), "record-implies-cmd-buffer", "Host",
+                           XLA_FFI_Handler_Bundle{nullptr, nullptr, nullptr,
+                                                  ExecuteNoOp, RecordNoOp});
+
+  ASSERT_OK_AND_ASSIGN(auto registration,
+                       FindHandler("record-implies-cmd-buffer", "Host"));
+  EXPECT_EQ(registration.bundle.execute, ExecuteNoOp);
+  EXPECT_EQ(registration.bundle.record, RecordNoOp);
+  EXPECT_TRUE(IsCommandBufferCompatible(registration.metadata));
 }
 
-TEST(FfiTest, AllowRegisterDuplicateWhenEqual) {
-  static constexpr auto* noop = +[] { return absl::OkStatus(); };
-  XLA_FFI_DEFINE_HANDLER(NoOp, noop, Ffi::Bind());
-  XLA_FFI_REGISTER_HANDLER(GetXlaFfiApi(), "duplicate-when-equal", "Host",
-                           NoOp);
-  auto status = TakeStatus(Ffi::RegisterStaticHandler(
-      GetXlaFfiApi(), "duplicate-when-equal", "Host", NoOp));
-  TF_ASSERT_OK(status);
+class FfiStageRegistrationTest
+    : public ::testing::TestWithParam<ExecutionStage> {
+ protected:
+  static constexpr auto* kNoOp1 = +[] { return absl::OkStatus(); };
+  static constexpr auto* kNoOp2 = +[] { return absl::OkStatus(); };
+
+  static XLA_FFI_Handler_Bundle MakeBundle(ExecutionStage stage,
+                                           XLA_FFI_Handler* handler,
+                                           XLA_FFI_Handler* default_execute) {
+    return stage == ExecutionStage::kExecute
+               ? XLA_FFI_Handler_Bundle{nullptr, nullptr, nullptr, handler,
+                                        nullptr}
+               : XLA_FFI_Handler_Bundle{nullptr, nullptr, nullptr,
+                                        default_execute, handler};
+  }
+};
+
+TEST_P(FfiStageRegistrationTest, DuplicateAddressAndEquality) {
+  ExecutionStage stage = GetParam();
+  XLA_FFI_DEFINE_HANDLER(DefaultExecute, kNoOp1, Ffi::BindExecute());
+  XLA_FFI_DEFINE_HANDLER(Handler1, kNoOp1, Ffi::Bind());
+  XLA_FFI_DEFINE_HANDLER(Handler2, kNoOp2, Ffi::Bind());
+
+  std::string name = absl::StrCat("dup-addr-", static_cast<int>(stage));
+  XLA_FFI_Handler_Bundle b1 = MakeBundle(stage, Handler1, DefaultExecute);
+  XLA_FFI_Handler_Bundle b2 = MakeBundle(stage, Handler2, DefaultExecute);
+
+  ASSERT_OK(
+      TakeError(Ffi::RegisterStaticHandler(GetXlaFfiApi(), name, "Host", b1)));
+  EXPECT_OK(
+      TakeError(Ffi::RegisterStaticHandler(GetXlaFfiApi(), name, "Host", b1)));
+  EXPECT_THAT(
+      TakeError(Ffi::RegisterStaticHandler(GetXlaFfiApi(), name, "Host", b2)),
+      ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                               HasSubstr("with different bundle addresses")));
 }
+
+TEST_P(FfiStageRegistrationTest, IncompatibleApiVersion) {
+  ExecutionStage stage = GetParam();
+  XLA_FFI_DEFINE_HANDLER(DefaultExecute, kNoOp1, Ffi::BindExecute());
+
+  static constexpr XLA_FFI_Handler* kBadVersion =
+      +[](XLA_FFI_CallFrame* call_frame) -> XLA_FFI_Error* {
+    auto* ext = reinterpret_cast<XLA_FFI_Metadata_Extension*>(
+        call_frame->extension_start);
+    ext->metadata->api_version = XLA_FFI_Api_Version{
+        XLA_FFI_Api_Version_STRUCT_SIZE, nullptr, /*major=*/99, /*minor=*/0};
+    return nullptr;
+  };
+
+  std::string name = absl::StrCat("bad-ver-", static_cast<int>(stage));
+  XLA_FFI_Handler_Bundle bundle =
+      MakeBundle(stage, kBadVersion, DefaultExecute);
+
+  EXPECT_THAT(TakeError(Ffi::RegisterStaticHandler(GetXlaFfiApi(), name, "Host",
+                                                   bundle)),
+              ::absl_testing::StatusIs(
+                  absl::StatusCode::kInvalidArgument,
+                  HasSubstr("handler's API version (99.0) is incompatible")));
+}
+
+INSTANTIATE_TEST_SUITE_P(Stages, FfiStageRegistrationTest,
+                         ::testing::Values(ExecutionStage::kExecute,
+                                           ExecutionStage::kRecord));
 
 TEST(FfiTest, AsyncHandler) {
   tsl::thread::ThreadPool pool(tsl::Env::Default(), "ffi-test", 2);

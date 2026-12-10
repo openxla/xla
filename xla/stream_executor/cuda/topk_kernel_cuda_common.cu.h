@@ -139,6 +139,29 @@ struct Descending {
     V idx;
   };
 
+  static __device__ __forceinline__ OrderedKey ToOrdered(T x) {
+    return details::OrderedTraits<T>::ToOrdered(x);
+  }
+  static __device__ __forceinline__ T FromOrdered(OrderedKey x) {
+    return details::OrderedTraits<T>::FromOrdered(x);
+  }
+
+  __device__ __forceinline__ static bool cmp(const KVT& lhs, const KVT& rhs) {
+    return lhs.key == rhs.key ? lhs.idx < rhs.idx : lhs.key > rhs.key;
+  }
+};
+
+template <typename T, typename V>
+struct PartialOrderDescending {
+  using OrderedKey = T;
+  struct KVT {
+    OrderedKey key;
+    V idx;
+  };
+
+  static __device__ __forceinline__ OrderedKey ToOrdered(T x) { return x; }
+  static __device__ __forceinline__ T FromOrdered(OrderedKey x) { return x; }
+
   __device__ __forceinline__ static bool cmp(const KVT& lhs, const KVT& rhs) {
     return lhs.key == rhs.key ? lhs.idx < rhs.idx : lhs.key > rhs.key;
   }
@@ -220,7 +243,7 @@ struct TopK {
   using Trait = Traits<KT, VT>;
   using KVT = typename Trait::KVT;
 
-  __device__ TopK(void* buffer, int num_outputs)
+  __device__ __forceinline__ TopK(void* buffer, int num_outputs)
       : buffer_(reinterpret_cast<KVT*>(buffer)), num_outputs_(num_outputs) {}
 
   __device__ __forceinline__ uint32_t Idx(uint32_t i) {
@@ -228,12 +251,12 @@ struct TopK {
   }
 
   // Compute a per-warp topk of a slice of data.
-  __device__ void PerWarpTopK(KT* key, int n) {
+  __device__ __forceinline__ void PerWarpTopK(KT* key, int n) {
     KVT tmp[K];
     // TODO(doak): Use bitonic sort.
 #pragma unroll
     for (int i = 0; i < K; i++) {
-      tmp[i] = {details::OrderedTraits<KT>::ToOrdered(key[Idx(i)]), VT(Idx(i))};
+      tmp[i] = {Trait::ToOrdered(key[Idx(i)]), VT(Idx(i))};
     }
 #pragma unroll
     for (int i = 0; i < K; i++) {
@@ -249,8 +272,7 @@ struct TopK {
     constexpr uint32_t WarpSize = WAVEFRONT_SIZE;
 
     for (int idx = K; idx < n; idx++) {
-      KVT kv{details::OrderedTraits<KT>::ToOrdered(key[Idx(idx)]),
-             VT(Idx(idx))};
+      KVT kv{Trait::ToOrdered(key[Idx(idx)]), VT(Idx(idx))};
       Push(tmp, kv);
     }
     Reduce(tmp, WarpSize);
@@ -267,14 +289,16 @@ struct TopK {
 
   // Merge the per-warp topks into a single topk. The final data is written to
   // `keys` and `idxs`
-  __device__ void MergeTopKs(KT* keys, uint32_t* idxs) {
+  __device__ __forceinline__ void MergeTopKs(KT* keys, uint32_t* idxs) {
     constexpr uint32_t WarpSize = WAVEFRONT_SIZE;
-    KVT tmp[K];
+    // Synchronize all warps before warp 0 reads per-warp results from
+    // `buffer_`.
+    __syncthreads();
     // We only use one warp for this step.
     if (threadIdx.x >= WarpSize) {
       return;
     }
-    __syncthreads();
+    KVT tmp[K];
 #pragma unroll
     for (int i = 0; i < K; i++) {
       tmp[i] = buffer_[i * WarpSize + threadIdx.x];
@@ -284,7 +308,7 @@ struct TopK {
       return;
     }
     for (int i = 0; i < num_outputs_; ++i) {
-      keys[i] = details::OrderedTraits<KT>::FromOrdered(tmp[i].key);
+      keys[i] = Trait::FromOrdered(tmp[i].key);
       idxs[i] = tmp[i].idx;
     }
   }
@@ -345,10 +369,29 @@ __launch_bounds__(stream_executor::gpu::kTopKMaxThreadsPerBlock, 1) __global__
     void Run(KT* data, int n, KT* result, uint32_t* result_idxs, int k) {
   TopK<K, KT, VT> obj(shmem, k);
 
-  const uint32_t bidx = blockIdx.x;
-  auto in = data + n * bidx;
-  auto vals_out = result + k * bidx;
-  auto idxs_out = result_idxs + k * bidx;
+  const size_t bidx = blockIdx.x;
+  auto in = data + static_cast<size_t>(n) * bidx;
+  auto vals_out = result + static_cast<size_t>(k) * bidx;
+  auto idxs_out = result_idxs + static_cast<size_t>(k) * bidx;
+  int slice_size = n / blockDim.x;
+  if (threadIdx.x < n % blockDim.x) {
+    slice_size++;
+  }
+
+  obj.PerWarpTopK(in, slice_size);
+  obj.MergeTopKs(vals_out, idxs_out);
+}
+
+template <size_t K, typename KT, typename VT>
+__launch_bounds__(stream_executor::gpu::kTopKMaxThreadsPerBlock, 1) __global__
+    void RunPartialOrder(KT* data, int n, KT* result, uint32_t* result_idxs,
+                         int k) {
+  TopK<K, KT, VT, PartialOrderDescending> obj(shmem, k);
+
+  const size_t bidx = blockIdx.x;
+  auto in = data + static_cast<size_t>(n) * bidx;
+  auto vals_out = result + static_cast<size_t>(k) * bidx;
+  auto idxs_out = result_idxs + static_cast<size_t>(k) * bidx;
   int slice_size = n / blockDim.x;
   if (threadIdx.x < n % blockDim.x) {
     slice_size++;
@@ -359,8 +402,8 @@ __launch_bounds__(stream_executor::gpu::kTopKMaxThreadsPerBlock, 1) __global__
 }
 
 #define KERNEL_TRAIT(K_VAL, TYPE, VT) \
-  stream_executor::gpu::TopKKernel<K_VAL, TYPE, VT>
-#define REGISTER_TOPK_KERNEL(K_VAL, TYPE, VT)                                 \
+  stream_executor::gpu::TopKTotalOrderKernel<K_VAL, TYPE, VT>
+#define REGISTER_TOPK_TOTAL_ORDER_KERNEL(K_VAL, TYPE, VT)                     \
   GPU_KERNEL_REGISTRY_REGISTER_KERNEL_STATICALLY(                             \
       TopKKernelCuda_K##K_VAL##_##TYPE##_##VT, KERNEL_TRAIT(K_VAL, TYPE, VT), \
       stream_executor::cuda::kCudaPlatformId, ([](size_t arity) {             \
@@ -373,6 +416,25 @@ __launch_bounds__(stream_executor::gpu::kTopKMaxThreadsPerBlock, 1) __global__
   KERNEL_SYMBOL_REGISTRY_REGISTER_SYMBOL_STATICALLY(                          \
       topk_k##K_VAL##_##TYPE##_##VT, stream_executor::cuda::kCudaPlatformId,  \
       (&Run<K_VAL, TYPE, VT>));
+
+#define PARTIAL_ORDER_KERNEL_TRAIT(K_VAL, TYPE, VT) \
+  stream_executor::gpu::TopKPartialOrderKernel<K_VAL, TYPE, VT>
+#define REGISTER_TOPK_PARTIAL_ORDER_KERNEL(K_VAL, TYPE, VT)               \
+  GPU_KERNEL_REGISTRY_REGISTER_KERNEL_STATICALLY(                         \
+      TopKPartialOrderKernelCuda_K##K_VAL##_##TYPE##_##VT,                \
+      PARTIAL_ORDER_KERNEL_TRAIT(K_VAL, TYPE, VT),                        \
+      stream_executor::cuda::kCudaPlatformId, ([](size_t arity) {         \
+        return stream_executor::KernelLoaderSpec::                        \
+            CreateSerializableInProcessSymbolSpec(                        \
+                /*persistent_kernel_name=*/"topk_partial_order_k" #K_VAL  \
+                                           "_" #TYPE "_" #VT,             \
+                absl::bit_cast<void*>(&RunPartialOrder<K_VAL, TYPE, VT>), \
+                "topk_partial_order_k" #K_VAL "_" #TYPE "_" #VT, arity);  \
+      }));                                                                \
+  KERNEL_SYMBOL_REGISTRY_REGISTER_SYMBOL_STATICALLY(                      \
+      topk_partial_order_k##K_VAL##_##TYPE##_##VT,                        \
+      stream_executor::cuda::kCudaPlatformId,                             \
+      (&RunPartialOrder<K_VAL, TYPE, VT>));
 
 }  // namespace stream_executor::cuda
 

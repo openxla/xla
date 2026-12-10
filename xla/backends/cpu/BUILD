@@ -36,6 +36,19 @@ package_group(
     ],
 )
 
+cc_library(
+    name = "alias_info",
+    hdrs = ["alias_info.h"],
+    deps = [
+        ":custom_fusion_configs",
+        "//xla:shape_util",
+        "//xla/hlo/analysis:alias_info",
+        "//xla/hlo/ir:hlo",
+        "//xla/service/cpu:backend_config_proto_cc",
+        "@com_google_absl//absl/status:statusor",
+    ],
+)
+
 filegroup(
     name = "xla_cpu_runtime_hdrs",
     srcs = [
@@ -79,6 +92,17 @@ cc_library(
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_library(
+    name = "export_hlo",
+    hdrs = ["export_hlo.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [
+        "//xla/hlo/ir:hlo",
+        "//xla/service/cpu:executable_proto_cc",
+        "@com_google_absl//absl/strings:string_view",
     ],
 )
 
@@ -179,6 +203,7 @@ cc_library(
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/functional:any_invocable",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:str_format",
@@ -236,6 +261,7 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:TargetParser",
+        "@tsl//tsl/platform:platform_port",
     ],
 )
 
@@ -253,6 +279,7 @@ xla_cc_test(
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:TargetParser",
+        "@tsl//tsl/platform:platform_port",
     ],
 )
 
@@ -269,7 +296,6 @@ cc_library(
         "//xla/service:buffer_assignment",
         "//xla/stream_executor:device_address",
         "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",

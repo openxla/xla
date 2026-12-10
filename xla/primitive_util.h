@@ -79,6 +79,9 @@ bool HasNegativeZero(PrimitiveType type);
 // Returns whether the type has a value for positive zero.
 bool HasPositiveZero(PrimitiveType type);
 
+// Returns whether the type can represent negative values.
+bool IsSigned(PrimitiveType type);
+
 // Returns the XLA primitive type (eg, F32) corresponding to the given
 // template parameter native type (eg, float). Doesn't compile if the native
 // type has no corresponding primitive type.
@@ -236,6 +239,11 @@ constexpr PrimitiveType NativeToPrimitiveType<tsl::float8_e5m2fnuz>() {
 template <>
 constexpr PrimitiveType NativeToPrimitiveType<tsl::float8_e4m3fnuz>() {
   return F8E4M3FNUZ;
+}
+
+template <>
+constexpr PrimitiveType NativeToPrimitiveType<tsl::float8_e5m3fnu>() {
+  return F8E5M3FNU;
 }
 
 template <>
@@ -410,6 +418,11 @@ struct PrimitiveTypeToNative<F8E4M3FNUZ> {
 };
 
 template <>
+struct PrimitiveTypeToNative<F8E5M3FNU> {
+  using type = tsl::float8_e5m3fnu;
+};
+
+template <>
 struct PrimitiveTypeToNative<F8E3M4> {
   using type = tsl::float8_e3m4;
 };
@@ -457,13 +470,22 @@ constexpr bool IsF6Type(PrimitiveType type) {
 constexpr bool IsF8Type(PrimitiveType type) {
   return type == F8E5M2 || type == F8E4M3 || type == F8E4M3FN ||
          type == F8E4M3B11FNUZ || type == F8E5M2FNUZ || type == F8E4M3FNUZ ||
-         type == F8E3M4 || type == F8E8M0FNU;
+         type == F8E5M3FNU || type == F8E3M4 || type == F8E8M0FNU;
 }
 
 // Returns true if the given primitive type is a floating-point type.
 constexpr bool IsFloatingPointType(PrimitiveType type) {
   return type == F16 || type == F32 || type == F64 || type == BF16 ||
          IsF8Type(type) || IsF6Type(type) || IsMXType(type);
+}
+
+// Returns true if `type` is a floating-point type with `exponent_bits` exponent
+// bits and `mantissa_bits` explicit mantissa bits (excluding the implicit
+// leading bit).
+inline bool HasFloatingPointPrecision(PrimitiveType type, int exponent_bits,
+                                      int mantissa_bits) {
+  return IsFloatingPointType(type) && exponent_bits == ExponentWidth(type) &&
+         mantissa_bits == SignificandWidth(type) - 1;
 }
 
 // Returns true if the given primitive type is a complex type.
@@ -604,6 +626,9 @@ constexpr decltype(auto) FloatingPointTypeSwitch(F&& f, PrimitiveType type) {
       case F8E5M2FNUZ:
         return std::forward<F>(f)(
             PrimitiveTypeConstant<PrimitiveType::F8E5M2FNUZ>());
+      case F8E5M3FNU:
+        return std::forward<F>(f)(
+            PrimitiveTypeConstant<PrimitiveType::F8E5M3FNU>());
       case F8E8M0FNU:
         return std::forward<F>(f)(
             PrimitiveTypeConstant<PrimitiveType::F8E8M0FNU>());
@@ -711,6 +736,7 @@ constexpr void FloatingPointTypeForEach(F&& f) {
   std::forward<F>(f)(PrimitiveTypeConstant<PrimitiveType::F8E4M3FNUZ>());
   std::forward<F>(f)(PrimitiveTypeConstant<PrimitiveType::F8E5M2>());
   std::forward<F>(f)(PrimitiveTypeConstant<PrimitiveType::F8E5M2FNUZ>());
+  std::forward<F>(f)(PrimitiveTypeConstant<PrimitiveType::F8E5M3FNU>());
   std::forward<F>(f)(PrimitiveTypeConstant<PrimitiveType::F8E8M0FNU>());
   std::forward<F>(f)(PrimitiveTypeConstant<PrimitiveType::F16>());
   std::forward<F>(f)(PrimitiveTypeConstant<PrimitiveType::BF16>());
@@ -818,6 +844,32 @@ inline constexpr int StorageBitWidth(PrimitiveType type) {
 // if the type is not an array type.
 inline constexpr int ByteWidth(PrimitiveType type) {
   return internal::WidthForType<internal::kByteWidths>(type);
+}
+
+// If `type` is an array type, returns the result of applying polymorphic
+// functor f on a canonical PrimitiveTypeConstant<kType> value with the same
+// ByteWidth(type) (U8 for 1-byte, U16 for 2-byte, U32 for 4-byte, U64 for
+// 8-byte, and C128 for 16-byte types); otherwise crashes.
+template <typename F>
+constexpr decltype(auto) ByteWidthTypeSwitch(F&& f, PrimitiveType type) {
+  if (ABSL_PREDICT_TRUE(IsArrayType(type))) {
+    switch (ByteWidth(type)) {
+      case 1:
+        return std::forward<F>(f)(PrimitiveTypeConstant<PrimitiveType::U8>());
+      case 2:
+        return std::forward<F>(f)(PrimitiveTypeConstant<PrimitiveType::U16>());
+      case 4:
+        return std::forward<F>(f)(PrimitiveTypeConstant<PrimitiveType::U32>());
+      case 8:
+        return std::forward<F>(f)(PrimitiveTypeConstant<PrimitiveType::U64>());
+      case 16:
+        return std::forward<F>(f)(PrimitiveTypeConstant<PrimitiveType::C128>());
+      default:
+        LOG(FATAL) << "Unexpected byte width " << ByteWidth(type)
+                   << " for type " << type;
+    }
+  }
+  LOG(FATAL) << "Not an array data type " << type;
 }
 
 // Returns the primitive type for the unsigned integral type with the given

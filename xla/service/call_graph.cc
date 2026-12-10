@@ -36,7 +36,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
-#include "xla/map_util.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
@@ -75,7 +74,7 @@ absl::string_view CallGraphNode::ToString() const {
 void CallGraphNode::AddCallerCallSite(const CallSite& caller_callsite) {
   caller_callsites_.push_back(caller_callsite);
   HloComputation* caller = caller_callsite.instruction()->parent();
-  if (!ContainsKey(caller_set_, caller)) {
+  if (!caller_set_.contains(caller)) {
     callers_.push_back(caller);
     caller_set_.insert(caller);
   }
@@ -97,7 +96,7 @@ void CallGraphNode::AddCallSiteForInstruction(
     for (auto* callee : callsites_.back().called_computations()) {
       if (HloInstruction::IsThreadIncluded(callee->execution_thread(),
                                            execution_threads) &&
-          !ContainsKey(callee_set_, callee)) {
+          !callee_set_.contains(callee)) {
         callees_.push_back(callee);
         callee_set_.insert(callee);
       }
@@ -124,7 +123,7 @@ CallGraphNode& CallGraph::GetNode(const HloComputation* computation) {
 bool CallGraph::DominatesHelper(
     const HloComputation* a, const HloComputation* b,
     absl::flat_hash_set<const HloComputation*>* visited) const {
-  if (a == b || ContainsKey(*visited, b)) {
+  if (a == b || visited->contains(b)) {
     // The call graph is guaranteed to be acyclic so any previously visited node
     // we encounter was already determined to be dominated.
     return true;
@@ -297,9 +296,14 @@ std::unique_ptr<CallGraph> CallGraph::Build(
     call_graph->nodes_.emplace_back(computation);
 
     // Add all callsites in this computation.
-    for (HloInstruction* instruction : computation->instructions()) {
-      call_graph->nodes_.back().AddCallSiteForInstruction(instruction,
-                                                          execution_threads);
+    if (computation->HasCalledComputations()) {
+      for (const HloInstructionInfo& instruction :
+           computation->instructions_with_info()) {
+        if (HloInstruction::MightHaveCalledComputations(instruction.opcode())) {
+          call_graph->nodes_.back().AddCallSiteForInstruction(
+              instruction.get(), execution_threads);
+        }
+      }
     }
   }
 
@@ -463,6 +467,10 @@ std::vector<HloInstruction*> CallGraph::GetComputationCallers(
 std::pair<HloInstruction*, HloInstruction*>
 CallGraph::NearestAncestorsInSameComputation(HloInstruction* a,
                                              HloInstruction* b) const {
+  if (a != nullptr && b != nullptr && a->parent() != nullptr &&
+      a->parent() == b->parent()) {
+    return {a, b};
+  }
   // Lambda which returns the next instruction in the callee->caller chain in
   // the call graph. This is the unique instruction which calls the computation
   // containing 'instruction'. If more than one instruction calls the
@@ -472,6 +480,11 @@ CallGraph::NearestAncestorsInSameComputation(HloInstruction* a,
     const CallGraphNode& node = GetNode(instruction->parent());
     if (node.caller_callsites().size() != 1) {
       if (instruction->parent()->IsAsyncComputation()) {
+        for (const CallSite& callsite : node.caller_callsites()) {
+          if (callsite.instruction()->opcode() == HloOpcode::kAsyncStart) {
+            return callsite.instruction();
+          }
+        }
         return node.caller_callsites()[0].instruction();
       }
       return nullptr;
@@ -483,25 +496,19 @@ CallGraph::NearestAncestorsInSameComputation(HloInstruction* a,
   // element.
   HloInstruction* a_ancestor = a;
   HloInstruction* b_ancestor = b;
-  int a_depth = GetNode(a->parent()).depth();
-  int b_depth = GetNode(b->parent()).depth();
 
   // Advance a_ancestor (b_ancestor) up the call chain until the call depth of
-  // a_ancestor or b_ancestor are the same. Necessarily each call to next_caller
-  // reduces the depth by exactly one.
-  if (a_depth > b_depth) {
-    for (int i = 0; i < a_depth - b_depth; ++i) {
+  // a_ancestor or b_ancestor are the same. Compare depths dynamically at each
+  // step because a loop-crossing async computation may have caller callsites at
+  // different depths (e.g., kAsyncStart in ENTRY and kAsyncDone in while_body).
+  while (a_ancestor != nullptr && b_ancestor != nullptr &&
+         GetNode(a_ancestor->parent()).depth() !=
+             GetNode(b_ancestor->parent()).depth()) {
+    if (GetNode(a_ancestor->parent()).depth() >
+        GetNode(b_ancestor->parent()).depth()) {
       a_ancestor = next_caller(a_ancestor);
-      if (a_ancestor == nullptr) {
-        return {nullptr, nullptr};
-      }
-    }
-  } else if (b_depth > a_depth) {
-    for (int i = 0; i < b_depth - a_depth; ++i) {
+    } else {
       b_ancestor = next_caller(b_ancestor);
-      if (b_ancestor == nullptr) {
-        return {nullptr, nullptr};
-      }
     }
   }
 

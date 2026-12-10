@@ -28,13 +28,13 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_format.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_broadcast_thunk.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/collective_thunk_multigpu_test_utils.h"
 #include "xla/backends/gpu/runtime/thunk.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/device_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_address.h"
@@ -92,7 +92,7 @@ static CollectiveBroadcastThunk MakeThunk(
   bool has_dynamic_root = (alloc_root != nullptr);
   return CollectiveBroadcastThunk(
       Thunk::ThunkInfo(), MakeCollectiveBroadcastConfig(has_dynamic_root),
-      buffers, has_dynamic_root);
+      buffers, /*devices_per_host=*/kNumDevices, has_dynamic_root);
 }
 
 using DeviceTestSlot = CollectiveThunkMultiGpuTestState;

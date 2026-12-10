@@ -17,6 +17,7 @@ limitations under the License.
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -37,7 +38,6 @@ limitations under the License.
 
 namespace hipblaslt_ext {
 class GroupedGemm;
-struct UserArguments;
 }  // namespace hipblaslt_ext
 
 namespace stream_executor {
@@ -110,14 +110,15 @@ class BlasLt : public gpu::BlasLt {
     RegularMatmulPlan(const BlasLt& blas_lt, MatmulDesc&& op_desc,
                       MatrixLayout&& a_desc, MatrixLayout&& b_desc,
                       MatrixLayout&& c_desc, MatrixLayout&& d_desc,
-                      bool must_swap_operands)
+                      bool must_swap_operands, bool has_d_scale)
         : blas_lt_(blas_lt),
           op_desc_(std::move(op_desc)),
           a_desc_(std::move(a_desc)),
           b_desc_(std::move(b_desc)),
           c_desc_(std::move(c_desc)),
           d_desc_(std::move(d_desc)),
-          must_swap_operands_(must_swap_operands) {}
+          must_swap_operands_(must_swap_operands),
+          has_d_scale_(has_d_scale) {}
 
     ~RegularMatmulPlan() override = default;
 
@@ -133,6 +134,7 @@ class BlasLt : public gpu::BlasLt {
       if (palgo == nullptr) {
         return absl::InternalError("Invalid algorithm type!");
       }
+      absl::MutexLock lock(plan_mu_);
       algorithm_ = *palgo;
       workspace_size_ = algorithm.workspace_size;
       return absl::OkStatus();
@@ -140,15 +142,19 @@ class BlasLt : public gpu::BlasLt {
 
    private:
     const BlasLt& blas_lt_;
-    MatmulDesc op_desc_;
+    MatmulDesc op_desc_ ABSL_GUARDED_BY(plan_mu_);
     MatrixLayout a_desc_;
     MatrixLayout b_desc_;
     MatrixLayout c_desc_;
     MatrixLayout d_desc_;
     alignas(16) std::array<uint8_t, kMaxScaleBytes> alpha_, beta_;
     bool must_swap_operands_;
-    mutable std::optional<hipblasLtMatmulAlgo_t> algorithm_;
-    size_t workspace_size_ = 0;
+    bool has_d_scale_;
+    mutable absl::Mutex plan_mu_ ABSL_ACQUIRED_BEFORE(blas_lt_.rocroller_mu_,
+                                                      blas_lt_.mu_);
+    mutable std::optional<hipblasLtMatmulAlgo_t> algorithm_
+        ABSL_GUARDED_BY(plan_mu_);
+    size_t workspace_size_ ABSL_GUARDED_BY(plan_mu_) = 0;
   };  // class RegularMatmulPlan
 
   class GroupedMatmulPlan : public gpu::BlasLt::MatmulPlan {
@@ -172,22 +178,42 @@ class BlasLt : public gpu::BlasLt {
       if (palgo == nullptr) {
         return absl::InternalError("Invalid algorithm type!");
       }
+      absl::MutexLock lock(plan_mu_);
       algorithm_ = *palgo;
       algorithm_dirty_ = true;
       return absl::OkStatus();
     }
 
    private:
+    // Transposes, data types and compute type shared by all GEMMs in the
+    // group, kept here rather than read back from hipblaslt_ext::GroupedGemm,
+    // whose getter returns a std::vector.
+    struct ProblemType {
+      hipblasOperation_t op_a;
+      hipblasOperation_t op_b;
+      hipDataType type_a;
+      hipDataType type_b;
+      hipDataType type_c;
+      hipDataType type_d;
+      hipblasComputeType_t compute_type;
+    };
+
     absl::Status DoInitialize(blas::ComputationType compute_type,
                               Epilogue epilogue);
 
     const BlasLt& blas_lt_;
     gpu::GroupedGemmConfig cfg_;
     Epilogue epilogue_ = Epilogue::kDefault;
-    std::unique_ptr<hipblaslt_ext::GroupedGemm> grouped_gemm_;
-    mutable std::optional<hipblasLtMatmulAlgo_t> algorithm_;
-    mutable bool algorithm_dirty_ = false;
-    mutable DeviceAddressBase saved_address_workspace_{};
+    ProblemType problem_type_{};
+    mutable absl::Mutex plan_mu_ ABSL_ACQUIRED_BEFORE(blas_lt_.rocroller_mu_,
+                                                      blas_lt_.mu_);
+    std::unique_ptr<hipblaslt_ext::GroupedGemm> grouped_gemm_
+        ABSL_GUARDED_BY(plan_mu_);
+    mutable std::optional<hipblasLtMatmulAlgo_t> algorithm_
+        ABSL_GUARDED_BY(plan_mu_);
+    mutable bool algorithm_dirty_ ABSL_GUARDED_BY(plan_mu_) = false;
+    mutable DeviceAddressBase saved_address_workspace_
+        ABSL_GUARDED_BY(plan_mu_){};
     // Saved default activation parameters from hipBLASLt
     int32_t activation_type_ = 0;
     int8_t bias_type_ = 0;
@@ -244,7 +270,20 @@ class BlasLt : public gpu::BlasLt {
       const gpu::GemmConfig& cfg, Epilogue epilogue) const;
 
   StreamExecutor* executor_;
-  mutable absl::Mutex mu_;
+  // Serializes hipBLASLt calls (heuristic queries and matmul executions) that
+  // may route to RocRoller, whose per-handle kernel cache lacks internal
+  // locking.
+  //
+  // Lock order: plan_mu_ -> rocroller_mu_ -> mu_.
+  // Plans acquire plan_mu_ first to serialize per-plan descriptor and algorithm
+  // state updates, then optionally rocroller_mu_ for RocRoller-routed calls,
+  // and finally mu_ for handle access and matmul execution.
+  mutable absl::Mutex rocroller_mu_;
+  // Protects handle_ and serializes hipBLASLt handle mutations and matmul
+  // executions. Released during heuristic queries (which can take ~1 s on first
+  // load) so concurrent executions are not blocked; see rocroller_mu_ above for
+  // the full lock order.
+  mutable absl::Mutex mu_ ABSL_ACQUIRED_AFTER(rocroller_mu_);
   Owned<hipblasLtHandle_t> handle_ ABSL_GUARDED_BY(mu_);
 };
 

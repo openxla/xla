@@ -22,6 +22,7 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "absl/base/attributes.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -31,6 +32,7 @@ limitations under the License.
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/status.h"
 #include "xla/tsl/protobuf/error_codes.pb.h"
+#include "xla/tsl/util/no_cfi_call.h"
 
 namespace pjrt {
 
@@ -41,7 +43,7 @@ PJRT_ErrorDeleter MakeErrorDeleter(const PJRT_Api* api) {
     destroy_args.extension_start = nullptr;
     destroy_args.error = error;
 
-    api->PJRT_Error_Destroy(&destroy_args);
+    tsl::NoCfiCall(api->PJRT_Error_Destroy, &destroy_args);
   };
 }
 
@@ -50,7 +52,8 @@ PJRT_Error_Code GetErrorCode(const PJRT_Error* error, const PJRT_Api* api) {
   args.struct_size = PJRT_Error_GetCode_Args_STRUCT_SIZE;
   args.extension_start = nullptr;
   args.error = error;
-  pjrt::LogFatalIfPjrtError(api->PJRT_Error_GetCode(&args), api);
+  pjrt::LogFatalIfPjrtError(tsl::NoCfiCall(api->PJRT_Error_GetCode, &args),
+                            api);
   return args.code;
 }
 
@@ -127,7 +130,7 @@ absl::string_view GetPjrtErrorMessage(const PJRT_Error* error,
   message_args.struct_size = PJRT_Error_Message_Args_STRUCT_SIZE;
   message_args.extension_start = nullptr;
   message_args.error = error;
-  api->PJRT_Error_Message(&message_args);
+  tsl::NoCfiCall(api->PJRT_Error_Message, &message_args);
   return absl::string_view(message_args.message, message_args.message_size);
 }
 
@@ -159,7 +162,8 @@ absl::Status PjrtErrorToStatus(const PJRT_Error* error, const PJRT_Api* api) {
                                                          std::move(value_cord));
       };
       args.user_arg = &status;
-      pjrt::LogFatalIfPjrtError(api->PJRT_Error_ForEachPayload(&args), api);
+      pjrt::LogFatalIfPjrtError(
+          tsl::NoCfiCall(api->PJRT_Error_ForEachPayload, &args), api);
     }
   }
   return status;
@@ -188,18 +192,23 @@ struct PJRT_Error_Impl : public PJRT_Error {
                              PJRT_Error_PayloadVisitor visitor,
                              void* user_arg) {
     const PJRT_Error_Impl* impl = static_cast<const PJRT_Error_Impl*>(error);
-    impl->status.ForEachPayload(
-        [&](absl::string_view key, const absl::Cord& value) {
-          std::optional<absl::string_view> value_view = value.TryFlat();
-          if (value_view.has_value()) {
-            visitor(key.data(), key.size(), value_view->data(),
-                    value_view->size(), user_arg);
-          } else {
-            std::string value_str(value);
-            visitor(key.data(), key.size(), value_str.data(), value_str.size(),
-                    user_arg);
-          }
-        });
+    struct PayloadVisitor {
+      PJRT_Error_PayloadVisitor visitor;
+      void* user_arg;
+      ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()(
+          absl::string_view key, const absl::Cord& value) const {
+        std::optional<absl::string_view> value_view = value.TryFlat();
+        if (value_view.has_value()) {
+          visitor(key.data(), key.size(), value_view->data(),
+                  value_view->size(), user_arg);
+        } else {
+          std::string value_str(value);
+          visitor(key.data(), key.size(), value_str.data(), value_str.size(),
+                  user_arg);
+        }
+      }
+    };
+    impl->status.ForEachPayload(PayloadVisitor{visitor, user_arg});
   }
 };
 
@@ -213,6 +222,7 @@ static constexpr PJRT_Error_FunctionTable kBuiltinErrorVTable = {
     /*for_each_payload=*/PJRT_Error_Impl::ForEachPayload,
 };
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 absl::Status PjrtErrorToStatus(PJRT_Error* error) {
   if (error == nullptr) {
     return absl::OkStatus();
@@ -229,6 +239,19 @@ absl::Status PjrtErrorToStatus(PJRT_Error* error) {
   PJRT_Error_Code code = error->vtable->get_code(error);
   absl::Status status(PjrtErrorCodeToStatusCode(code),
                       absl::string_view(message, message_size));
+  if (error->vtable->struct_size >=
+          PJRT_STRUCT_SIZE(PJRT_Error_FunctionTable, for_each_payload) &&
+      error->vtable->for_each_payload != nullptr) {
+    error->vtable->for_each_payload(
+        error,
+        +[](const char* key, size_t key_size, const char* value,
+            size_t value_size, void* user_arg) {
+          static_cast<absl::Status*>(user_arg)->SetPayload(
+              absl::string_view(key, key_size),
+              absl::Cord(absl::string_view(value, value_size)));
+        },
+        &status);
+  }
   error->vtable->destroy(error);
   return status;
 }
@@ -243,6 +266,7 @@ PJRT_Error* StatusToPjRtError(absl::Status s) {
   return impl;
 }
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 void DestroyPjRtError(PJRT_Error* error) {
   if (error == nullptr) {
     return;

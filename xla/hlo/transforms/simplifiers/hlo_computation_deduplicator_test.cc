@@ -22,6 +22,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/strings/string_view.h"
@@ -30,6 +31,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -40,11 +42,13 @@ namespace {
 
 class HloComputationDeduplicatorTest : public HloHardwareIndependentTestBase {
  protected:
-  std::vector<std::string> RunDeduplicatePass(const absl::string_view text,
-                                              bool expect_true) {
+  std::vector<std::string> RunDeduplicatePass(
+      const absl::string_view text, bool expect_true,
+      bool deduplicate_large_computations = false) {
     std::unique_ptr<HloModule> module =
         ParseAndReturnVerifiedModule(text).value();
-    HloComputationDeduplicator dedup;
+    HloComputationDeduplicator dedup(/*mark_fusion_duplications=*/false,
+                                     deduplicate_large_computations);
     bool changed = dedup.Run(module.get()).value();
     EXPECT_EQ(changed, expect_true);
     std::vector<std::string> computation_names;
@@ -480,6 +484,10 @@ TEST_F(HloComputationDeduplicatorTest, DontRemoveRegionLargeConstant) {
   }
   EXPECT_EQ(region_b_count, 1);
   EXPECT_EQ(computation_names.size(), 3);
+
+  computation_names = RunDeduplicatePass(
+      text, /*expect_true=*/true, /*deduplicate_large_computations=*/true);
+  EXPECT_EQ(computation_names.size(), 2);
 }
 
 TEST_F(HloComputationDeduplicatorTest, DontRemoveRegionBDifferentcomp) {
@@ -635,6 +643,13 @@ TEST_F(HloComputationDeduplicatorTest, LargeSubComputationTest) {
   EXPECT_FALSE(changed);
   std::vector<HloComputation*> computations = module->MakeComputationSorted();
   EXPECT_EQ(computations.size(), (total_regions + 1));
+
+  HloComputationDeduplicator dedup_large(
+      /*mark_fusion_duplications=*/false,
+      /*deduplicate_large_computations=*/true);
+  ASSERT_OK_AND_ASSIGN(changed, dedup_large.Run(module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_EQ(module->MakeComputationSorted().size(), 2);
 }
 
 TEST_F(HloComputationDeduplicatorTest, DontDeduplicateReduceAllReduce) {
@@ -716,6 +731,102 @@ ENTRY entry {
   EXPECT_EQ(fusion0->metadata().deduplicated_name(), "fusion.0");
   EXPECT_EQ(fusion1->metadata().deduplicated_name(), "fusion.0");
   EXPECT_EQ(fusion2->metadata().deduplicated_name(), "fusion.0");
+}
+
+TEST_F(HloComputationDeduplicatorTest,
+       DontRemoveRegionConstantExceedingInt32Max) {
+  const Shape scalar_shape = ShapeUtil::MakeScalarShape(U8);
+  const Shape large_const_shape = ShapeUtil::MakeShape(U8, {int64_t{1} << 31});
+  std::unique_ptr<HloModule> module = CreateNewVerifiedModule();
+  std::vector<HloComputation*> regions;
+  for (int i = 0; i < 2; ++i) {
+    HloComputation::Builder builder("region_" + std::to_string(i));
+    HloInstruction* p0 = builder.AddInstruction(
+        HloInstruction::CreateParameter(0, scalar_shape, "p0"));
+    ASSERT_OK_AND_ASSIGN(
+        Literal large_literal,
+        Literal::Make(large_const_shape, /*allocate_arrays=*/false));
+    builder.AddInstruction(
+        HloInstruction::CreateConstant(std::move(large_literal)));
+    builder.AddInstruction(
+        HloInstruction::CreateBinary(scalar_shape, HloOpcode::kAdd, p0, p0));
+    regions.push_back(module->AddEmbeddedComputation(builder.Build()));
+  }
+
+  HloComputation::Builder entry("main");
+  HloInstruction* arg = entry.AddInstruction(
+      HloInstruction::CreateParameter(0, scalar_shape, "arg"));
+  HloInstruction* call0 = entry.AddInstruction(
+      HloInstruction::CreateCall(scalar_shape, {arg}, regions[0]));
+  HloInstruction* call1 = entry.AddInstruction(
+      HloInstruction::CreateCall(scalar_shape, {arg}, regions[1]));
+  entry.AddInstruction(HloInstruction::CreateBinary(
+      scalar_shape, HloOpcode::kAdd, call0, call1));
+  module->AddEntryComputation(entry.Build());
+
+  HloComputationDeduplicator dedup;
+  ASSERT_OK_AND_ASSIGN(bool changed, dedup.Run(module.get()));
+  EXPECT_FALSE(changed);
+  EXPECT_EQ(module->computation_count(), 3);
+}
+
+TEST_F(HloComputationDeduplicatorTest, DontDeduplicateCallTargetWithWhileBody) {
+  const absl::string_view text = R"(
+  HloModule m
+
+  callee {
+    p = f32[] parameter(0)
+    ROOT n = f32[] negate(p)
+  }
+
+  body {
+    p = f32[] parameter(0)
+    ROOT n = f32[] negate(p)
+  }
+
+  cond {
+    p = f32[] parameter(0)
+    z = f32[] constant(0)
+    ROOT c = pred[] compare(p, z), direction=GT
+  }
+
+  ENTRY e {
+    p0 = f32[] parameter(0)
+    call = f32[] call(p0), to_apply=callee, frontend_attributes={inlineable="false"}
+    ROOT w = f32[] while(call), condition=cond, body=body
+  }
+  )";
+
+  // Merging would give one computation with a call and a while caller,
+  // which HloDataflowAnalysis rejects.
+  auto computation_names = RunDeduplicatePass(text, /*expect_true=*/false);
+  EXPECT_EQ(computation_names.size(), 4);
+  EXPECT_THAT(computation_names, ::testing::IsSupersetOf({"callee", "body"}));
+}
+
+TEST_F(HloComputationDeduplicatorTest, DeduplicateIdenticalCallTargets) {
+  const absl::string_view text = R"(
+  HloModule m
+
+  callee_a {
+    p = f32[] parameter(0)
+    ROOT n = f32[] negate(p)
+  }
+
+  callee_b {
+    p = f32[] parameter(0)
+    ROOT n = f32[] negate(p)
+  }
+
+  ENTRY e {
+    p0 = f32[] parameter(0)
+    call_a = f32[] call(p0), to_apply=callee_a, frontend_attributes={inlineable="false"}
+    ROOT call_b = f32[] call(call_a), to_apply=callee_b, frontend_attributes={inlineable="false"}
+  }
+  )";
+
+  auto computation_names = RunDeduplicatePass(text, /*expect_true=*/true);
+  EXPECT_EQ(computation_names.size(), 2);
 }
 
 }  // namespace

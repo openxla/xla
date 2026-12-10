@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/pjrt/device_event_utils.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/raw_buffer.h"
+#include "xla/shape.h"
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/concurrency/ref_count.h"
@@ -404,6 +405,20 @@ void CommonPjRtBuffer::ScopedHold::ConfirmDonation() {
   SetState(kDonated);
 }
 
+CommonPjRtBuffer::DonatedBufferInfo
+CommonPjRtBuffer::ScopedHold::ConfirmDonationReturningBufferInfo() {
+  CHECK(ok());
+  CHECK_EQ(type(), kDonation);
+  DonatedBufferInfo info{
+      /*raw_buffer=*/buffer()->raw_buffer(),
+      /*shape=*/std::make_shared<const Shape>(parent()->on_device_shape()),
+      /*memory_space=*/parent()->memory_space(),
+  };
+  parent()->ConfirmDonation(buffer());
+  SetState(kDonated);
+  return info;
+}
+
 void CommonPjRtBuffer::ConfirmDonation(
     AbstractTrackedDeviceBuffer* device_buffer) {
   absl::MutexLock lock(mu_);
@@ -554,25 +569,19 @@ void AbstractTrackedDeviceBuffer::AddUsageEvent(PjRtDeviceEventRef event) {
         }
       }
     }
-    usage_events_.push_back(event);
-    return;
+    // An event whose stream is not known yet, e.g. the source usage event of a
+    // copy whose promise is fulfilled later, can't be merged above. It falls
+    // through so that the trimming below keeps such events from accumulating
+    // for the lifetime of the buffer.
   }
 
   // Trim ready events in order to avoid dynamic allocation as much as possible.
   // The cost will be amortized because a typical vector implementation grows
   // the capacity superlinearly.
   if (usage_events_.size() + 1 > usage_events_.capacity()) {
-    int i = 0;
-    while (i < usage_events_.size()) {
-      auto& ev = usage_events_.at(i);
-      if (ev.async_value()->IsAvailable()) {
-        using std::swap;
-        swap(ev, usage_events_.back());
-        usage_events_.pop_back();
-        continue;
-      }
-      ++i;
-    }
+    absl::erase_if(usage_events_, [](const PjRtDeviceEventRef& ev) {
+      return ev.state() != PJRT_DeviceEvent_State_Unavailable;
+    });
   }
   usage_events_.push_back(std::move(event));
 }

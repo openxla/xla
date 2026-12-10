@@ -21,6 +21,7 @@ limitations under the License.
 #include <memory>
 #include <ostream>
 #include <string>
+#include <vector>
 
 #include "absl/base/attributes.h"
 #include "absl/base/macros.h"
@@ -52,7 +53,8 @@ class Tile {
     Tile tile;
     tile.dimensions_.reserve(tile_proto.dimensions_size());
     for (int64_t dimension : tile_proto.dimensions()) {
-      TF_RET_CHECK(dimension >= 0);
+      TF_RET_CHECK(dimension >= 0 || dimension == kCombineDimension ||
+                   dimension == kMatchDimension);
       tile.add_dimensions(dimension);
     }
     return tile;
@@ -64,17 +66,15 @@ class Tile {
   // Returns a TileProto representation of the Tile.
   TileProto ToProto() const;
 
-  bool operator==(const Tile& other) const {
-    return dimensions() == other.dimensions();
-  }
-  bool operator!=(const Tile& other) const { return !(*this == other); }
+  bool operator==(const Tile& other) const = default;
 
   // Prints the Tile in the following format:
   // (dimension_1,dimension_2,...).
   // For example, (*,*,2,*,8) means that the tile has 2 dimensions, and the
   // dimension sizes are 2 and 8. '*' means the corresponding dimension in
   // the shape should be combined with the next more minor dimension before
-  // tiling.
+  // tiling. 'd' means the tile dimension size matches the corresponding
+  // dimension in the shape.
   void Print(Printer* printer) const;
   std::string ToString() const;
 
@@ -99,6 +99,11 @@ class Tile {
   static constexpr int64_t kCombineDimension =
       std::numeric_limits<int64_t>::min();
 
+  // This dimension size means the tile dimension size matches the corresponding
+  // dimension in the shape.
+  static constexpr int64_t kMatchDimension =
+      std::numeric_limits<int64_t>::min() + 1;
+
   template <typename H>
   friend H AbslHashValue(H h, const Tile& t) {
     return H::combine(std::move(h), t.dimensions_);
@@ -109,7 +114,7 @@ class Tile {
   absl::InlinedVector<int64_t, 2> dimensions_;
 };
 
-using TileVector = absl::InlinedVector<Tile, 3>;
+using TileVector = absl::InlinedVector<Tile, 1>;
 
 // Describes how data is split between different memories. Each SplitConfig
 // object represents a split in one dimension. Each SplitConfig is associated
@@ -139,11 +144,7 @@ class SplitConfig {
   // Returns a SplitConfigProto representation of the SplitConfig.
   SplitConfigProto ToProto() const;
 
-  bool operator==(const SplitConfig& other) const {
-    return dimension() == other.dimension() &&
-           split_indices() == other.split_indices();
-  }
-  bool operator!=(const SplitConfig& other) const { return !(*this == other); }
+  bool operator==(const SplitConfig& other) const = default;
 
   // Formats this SplitConfig as "(dimension:split_indices)".
   // For example, (0:512,1024) means that dimension 0 is split into three
@@ -328,7 +329,6 @@ class Layout {
   };
 
   bool operator==(const Layout& other) const;
-  bool operator!=(const Layout& other) const { return !(*this == other); }
 
   // Methods for accessing the minor-to-major array.
   ABSL_DEPRECATE_AND_INLINE()
@@ -491,7 +491,7 @@ class Layout {
 
   // The split configurations of the shape, which describes how the storage of
   // the tensor is split between different physical memories.
-  absl::InlinedVector<SplitConfig, 1> split_configs_;
+  std::vector<SplitConfig> split_configs_;
 
   // The shape is padded at the end to a multiple of, in terms of number of
   // elements, this value. This is useful when tiling does not bring the shape

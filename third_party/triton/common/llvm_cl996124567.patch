@@ -1,0 +1,47 @@
+--- a/third_party/amd/lib/TritonAMDGPUToLLVM/TritonGPUToLLVM.cpp
++++ b/third_party/amd/lib/TritonAMDGPUToLLVM/TritonGPUToLLVM.cpp
+@@ -209,16 +209,16 @@ struct ConvertTritonAMDGPUToLLVM
+     mlir::triton::AMD::populateWarpIdOpToLLVMPattern(typeConverter, targetInfo,
+                                                      patterns, commonBenefit);
+ 
+-    FailureOr<mlir::amdgpu::Chipset> maybeChipset =
+-        mlir::amdgpu::Chipset::parse(targetInfo.getBaseArch());
+-    if (failed(maybeChipset)) {
++    FailureOr<mlir::ROCDL::TargetInfo> maybeTargetInfo =
++        mlir::ROCDL::TargetInfo::get(targetInfo.getBaseArch());
++    if (failed(maybeTargetInfo)) {
+       emitError(UnknownLoc::get(&getContext()),
+                 "Invalid AMDGPU chipset name: " + this->gfxArch);
+       return signalPassFailure();
+     }
+     // Native lowering patterns
+     mlir::populateGpuToROCDLConversionPatterns(
+-        typeConverter, patterns, mlir::gpu::amd::HIP, *maybeChipset);
++        typeConverter, patterns, mlir::gpu::amd::HIP, *maybeTargetInfo);
+ 
+     mlir::cf::populateControlFlowToLLVMConversionPatterns(typeConverter,
+                                                           patterns);
+
+--- a/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonAMDGPUToLLVM/ConvertProtonGPUToLLVM.cpp
++++ b/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonAMDGPUToLLVM/ConvertProtonGPUToLLVM.cpp
+@@ -69,15 +69,15 @@ struct ConvertProtonAMDGPUToLLVM
+                                                        tritonTargetInfo);
+     mlir::arith::populateArithToLLVMConversionPatterns(typeConverter, patterns);
+ 
+-    FailureOr<mlir::amdgpu::Chipset> maybeChipset =
+-        mlir::amdgpu::Chipset::parse(this->gfxArch);
+-    if (failed(maybeChipset)) {
++    FailureOr<mlir::ROCDL::TargetInfo> maybeTargetInfo =
++        mlir::ROCDL::TargetInfo::get(this->gfxArch);
++    if (failed(maybeTargetInfo)) {
+       emitError(UnknownLoc::get(&getContext()),
+                 "Invalid AMDGPU chipset name: " + this->gfxArch);
+       return signalPassFailure();
+     }
+     mlir::populateGpuToROCDLConversionPatterns(
+-        typeConverter, patterns, mlir::gpu::amd::HIP, *maybeChipset);
++        typeConverter, patterns, mlir::gpu::amd::HIP, *maybeTargetInfo);
+     mlir::cf::populateControlFlowToLLVMConversionPatterns(typeConverter,
+                                                           patterns);
+     auto convTarget = ProtonLLVMConversionTarget(*context);
+

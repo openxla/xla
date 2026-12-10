@@ -44,8 +44,6 @@ limitations under the License.
 #include "xla/service/hlo_module_config.h"
 #include "xla/status_macros.h"
 
-// NOLINTBEGIN(clang-diagnostic-pre-c++20-compat)
-
 namespace xla::parallel {
 namespace {
 
@@ -270,7 +268,9 @@ absl::StatusOr<std::unique_ptr<HloModuleSplit>> CreateHloModuleSplit(
     mapped_call_instruction->set_to_apply(replacement);
   }
 
-  entry_computation->SetAndSanitizeName(kEntryName);
+  // A computation cloned into the split, such as a fusion, can already be named
+  // `kEntryName`. Consumers find the entry by pointer, so a suffix is safe.
+  submodule->SetAndUniquifyComputationName(entry_computation, kEntryName);
   computation_map.insert({computation, entry_computation});
 
   VLOG(3) << submodule->ToString();
@@ -360,5 +360,3 @@ absl::StatusOr<const HloComputation*> HloModuleSplitGroup::GetClonedComputation(
 }
 
 }  // namespace xla::parallel
-
-// NOLINTEND(clang-diagnostic-pre-c++20-compat)

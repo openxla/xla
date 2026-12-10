@@ -40,7 +40,8 @@ class NcclSymmetricMemory final : public SymmetricMemory {
       std::shared_ptr<NcclCommState> comm_state,
       stream_executor::DeviceAddressBase addr,
       std::shared_ptr<tsl::Executor> executor,
-      stream_executor::StreamExecutor* stream_executor);
+      stream_executor::StreamExecutor* stream_executor,
+      bool symmetric_window = false);
 
   stream_executor::DeviceAddressBase addr() const final;
   absl::StatusOr<stream_executor::DeviceAddressBase> multimem_addr()
@@ -48,6 +49,10 @@ class NcclSymmetricMemory final : public SymmetricMemory {
 
   absl::StatusOr<stream_executor::DeviceAddressBase> peer_addr(
       RankId peer) const final;
+
+  absl::StatusOr<CftHandle> multimem_cft_handle() const final;
+
+  absl::StatusOr<CftHandle> peer_cft_handle(RankId peer) const final;
 
   ncclWindow_t win() const { return win_; }
 
@@ -58,12 +63,14 @@ class NcclSymmetricMemory final : public SymmetricMemory {
  private:
   NcclSymmetricMemory(std::shared_ptr<NcclCommState> comm_state,
                       ncclWindow_t win, stream_executor::DeviceAddressBase addr,
-                      std::shared_ptr<tsl::Executor> executor);
+                      std::shared_ptr<tsl::Executor> executor,
+                      bool symmetric_window);
 
   std::shared_ptr<NcclCommState> comm_state_;
   ncclWindow_t win_;
   stream_executor::DeviceAddressBase addr_;
   std::shared_ptr<tsl::Executor> executor_;
+  bool symmetric_window_;
 };
 
 }  // namespace xla::gpu

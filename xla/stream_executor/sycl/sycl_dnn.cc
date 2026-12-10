@@ -15,14 +15,18 @@ limitations under the License.
 
 #include "xla/stream_executor/sycl/sycl_dnn.h"
 
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <utility>
+
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "dnnl.hpp"
-#include "xla/service/gpu/gpu_conv_runner.h"
-#include "xla/stream_executor/device_memory.h"
+#include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/dnn.h"
 #include "xla/stream_executor/platform/initialize.h"
 #include "xla/stream_executor/plugin_registry.h"
@@ -50,16 +54,132 @@ absl::StatusOr<dnn::VersionInfo> OnednnSupport::GetVersion() {
   return GetOnednnVersion();
 }
 
-absl::Status OnednnSupport::DoConvolveWithGpuConfig(
-    Stream* stream, const xla::gpu::GpuConvConfig& config,
-    absl::Span<const DeviceMemoryBase> operand_se_buffers,
-    DeviceMemoryBase result_se_buffer, ScratchAllocator* scratch_allocator) {
+namespace {
+class OnednnConvRunner : public dnn::ConvRunner {
+ public:
+  explicit OnednnConvRunner(OneDnnConvPrimitiveDesc onednn_conv_primitive_desc)
+      : onednn_conv_primitive_desc_(std::move(onednn_conv_primitive_desc)) {}
+  std::string ToString() const override { return "OnednnConvRunner"; }
+
+  size_t GetWorkspaceSize() const override {
+    return onednn_conv_primitive_desc_.workspace.total_size;
+  }
+
+  absl::StatusOr<dnn::AlgorithmDesc> ToAlgorithmDesc() const override {
+    return dnn::AlgorithmDesc(-1, false, GetWorkspaceSize());
+  }
+
+  absl::Status operator()(Stream* stream,
+                          dnn::ProfileResult* output_profile_result,
+                          DeviceAddressBase scratch_memory,
+                          DeviceAddressBase input_data,
+                          DeviceAddressBase filter_data,
+                          DeviceAddressBase output_data) const override {
+    // TODO(intel-tf): Create the oneDNN primitives once in the runner to
+    // avoid per-call primitive creation.
+    ABSL_ASSIGN_OR_RETURN(
+        auto onednn_conv_primitive,
+        CreateOneDnnConvPrimitive(
+            onednn_conv_primitive_desc_, stream,
+            OnednnConvBufferPointers{const_cast<void*>(input_data.opaque()),
+                                     const_cast<void*>(filter_data.opaque()),
+                                     const_cast<void*>(output_data.opaque())},
+            scratch_memory));
+    // The scratchpad and pre-packed filter live in the XLA-owned workspace,
+    // so the primitive can be released as soon as it is enqueued.
+    return DoOneDnnConv(onednn_conv_primitive);
+  }
+
+ private:
+  OneDnnConvPrimitiveDesc onednn_conv_primitive_desc_;
+};
+
+class OnednnFusedConvRunner : public dnn::FusedConvRunner {
+ public:
+  explicit OnednnFusedConvRunner(
+      OneDnnConvPrimitiveDesc onednn_conv_primitive_desc)
+      : onednn_conv_primitive_desc_(std::move(onednn_conv_primitive_desc)) {}
+  std::string ToString() const override { return "OnednnFusedConvRunner"; }
+
+  size_t GetWorkspaceSize() const override {
+    return onednn_conv_primitive_desc_.workspace.total_size;
+  }
+
+  absl::StatusOr<dnn::AlgorithmDesc> ToAlgorithmDesc() const override {
+    return dnn::AlgorithmDesc(-1, false, GetWorkspaceSize());
+  }
+
+  absl::Status operator()(Stream* stream,
+                          dnn::ProfileResult* output_profile_result,
+                          DeviceAddressBase scratch_memory,
+                          DeviceAddressBase input_data,
+                          DeviceAddressBase filter_data,
+                          DeviceAddressBase side_input_data,
+                          DeviceAddressBase bias_data,
+                          DeviceAddressBase output_data) const override {
+    // TODO(intel-tf): Create the oneDNN primitives once in the runner to
+    // avoid per-call primitive creation.
+    ABSL_ASSIGN_OR_RETURN(auto onednn_conv_primitive,
+                          CreateOneDnnConvPrimitive(
+                              onednn_conv_primitive_desc_, stream,
+                              OnednnConvBufferPointers{
+                                  const_cast<void*>(input_data.opaque()),
+                                  const_cast<void*>(filter_data.opaque()),
+                                  const_cast<void*>(output_data.opaque()),
+                                  const_cast<void*>(bias_data.opaque()),
+                                  const_cast<void*>(side_input_data.opaque())},
+                              scratch_memory));
+    // The scratchpad and pre-packed filter live in the XLA-owned workspace,
+    // so the primitive can be released as soon as it is enqueued.
+    return DoOneDnnConv(onednn_conv_primitive);
+  }
+
+ private:
+  OneDnnConvPrimitiveDesc onednn_conv_primitive_desc_;
+};
+}  // namespace
+
+absl::StatusOr<std::unique_ptr<const dnn::ConvRunner>>
+OnednnSupport::ConvolveRunnerFromDesc(
+    Stream* stream, const dnn::AlgorithmDesc& algorithm_desc,
+    dnn::ConvolutionKind kind, dnn::DataType input_type,
+    dnn::DataType output_type, const dnn::BatchDescriptor& input_descriptor,
+    const dnn::FilterDescriptor& filter_descriptor,
+    const dnn::BatchDescriptor& output_descriptor,
+    const dnn::ConvolutionDescriptor& convolution_descriptor) {
   ABSL_ASSIGN_OR_RETURN(
-      auto onednn_primitive,
-      CreateOneDnnConvPrimitive(config, operand_se_buffers, result_se_buffer,
-                                stream, scratch_allocator));
-  ABSL_RETURN_IF_ERROR(DoOnednnConv(onednn_primitive));
-  return absl::OkStatus();
+      OneDnnConvPrimitiveDesc primitive_desc,
+      CreateOneDnnConvPrimitiveDesc(
+          OneDnnConvConfig{kind, input_type, output_type, input_descriptor,
+                           filter_descriptor, output_descriptor,
+                           convolution_descriptor},
+          stream));
+  return std::make_unique<OnednnConvRunner>(std::move(primitive_desc));
+}
+
+absl::StatusOr<std::unique_ptr<const dnn::FusedConvRunner>>
+OnednnSupport::FusedConvolveRunnerFromDesc(
+    Stream* stream, const dnn::AlgorithmDesc& algorithm_desc,
+    dnn::ConvolutionKind kind, dnn::DataType element_type,
+    dnn::DataType bias_type, dnn::DataType output_type, double conv_scale,
+    double side_input_scale, double leakyrelu_alpha,
+    const dnn::BatchDescriptor& input_descriptor,
+    const dnn::FilterDescriptor& filter_descriptor,
+    const dnn::BatchDescriptor& bias_descriptor,
+    const dnn::BatchDescriptor& output_descriptor,
+    const dnn::ConvolutionDescriptor& convolution_descriptor,
+    dnn::ActivationMode activation_mode) {
+  ABSL_ASSIGN_OR_RETURN(
+      OneDnnConvPrimitiveDesc primitive_desc,
+      CreateOneDnnConvPrimitiveDesc(
+          OneDnnConvConfig{
+              kind, element_type, output_type, input_descriptor,
+              filter_descriptor, output_descriptor, convolution_descriptor,
+              conv_scale,
+              OneDnnConvConfig::Fusion{activation_mode, side_input_scale,
+                                       leakyrelu_alpha}},
+          stream));
+  return std::make_unique<OnednnFusedConvRunner>(std::move(primitive_desc));
 }
 
 void initialize_onednn() {

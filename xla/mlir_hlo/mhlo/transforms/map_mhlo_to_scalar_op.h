@@ -17,6 +17,7 @@ limitations under the License.
 #define MLIR_HLO_MHLO_TRANSFORMS_MAP_MHLO_TO_SCALAR_OP_H
 
 #include <cstdint>
+#include <numbers>
 #include <optional>
 #include <type_traits>
 
@@ -496,6 +497,60 @@ inline Value mapMhloOpToStdScalarOp<mhlo::CompareOp>(
       assert(predicate.has_value() && "expected valid comparison direction");
       return arith::CmpIOp::create(*b, loc, *predicate, lhsInt, rhsInt);
     }
+    if (adaptor.getCompareType() &&
+        *adaptor.getCompareType() == mhlo::ComparisonType::WEAKORDER) {
+      // Weak order treats -0.0 == +0.0 and orders all NaNs equal and > +Inf.
+      switch (comparisonDirection) {
+        case mhlo::ComparisonDirection::LE: {
+          Value ole = arith::CmpFOp::create(*b, loc, arith::CmpFPredicate::OLE,
+                                            lhs, rhs);
+          Value rhsNan = arith::CmpFOp::create(
+              *b, loc, arith::CmpFPredicate::UNO, rhs, rhs);
+          return arith::OrIOp::create(*b, loc, ole, rhsNan);
+        }
+        case mhlo::ComparisonDirection::GE: {
+          Value oge = arith::CmpFOp::create(*b, loc, arith::CmpFPredicate::OGE,
+                                            lhs, rhs);
+          Value lhsNan = arith::CmpFOp::create(
+              *b, loc, arith::CmpFPredicate::UNO, lhs, lhs);
+          return arith::OrIOp::create(*b, loc, oge, lhsNan);
+        }
+        case mhlo::ComparisonDirection::LT: {
+          Value ult = arith::CmpFOp::create(*b, loc, arith::CmpFPredicate::ULT,
+                                            lhs, rhs);
+          Value lhsOrd = arith::CmpFOp::create(
+              *b, loc, arith::CmpFPredicate::ORD, lhs, lhs);
+          return arith::AndIOp::create(*b, loc, ult, lhsOrd);
+        }
+        case mhlo::ComparisonDirection::GT: {
+          Value ugt = arith::CmpFOp::create(*b, loc, arith::CmpFPredicate::UGT,
+                                            lhs, rhs);
+          Value rhsOrd = arith::CmpFOp::create(
+              *b, loc, arith::CmpFPredicate::ORD, rhs, rhs);
+          return arith::AndIOp::create(*b, loc, ugt, rhsOrd);
+        }
+        case mhlo::ComparisonDirection::EQ: {
+          Value oeq = arith::CmpFOp::create(*b, loc, arith::CmpFPredicate::OEQ,
+                                            lhs, rhs);
+          Value lhsNan = arith::CmpFOp::create(
+              *b, loc, arith::CmpFPredicate::UNO, lhs, lhs);
+          Value rhsNan = arith::CmpFOp::create(
+              *b, loc, arith::CmpFPredicate::UNO, rhs, rhs);
+          Value bothNan = arith::AndIOp::create(*b, loc, lhsNan, rhsNan);
+          return arith::OrIOp::create(*b, loc, oeq, bothNan);
+        }
+        case mhlo::ComparisonDirection::NE: {
+          Value une = arith::CmpFOp::create(*b, loc, arith::CmpFPredicate::UNE,
+                                            lhs, rhs);
+          Value lhsOrd = arith::CmpFOp::create(
+              *b, loc, arith::CmpFPredicate::ORD, lhs, lhs);
+          Value rhsOrd = arith::CmpFOp::create(
+              *b, loc, arith::CmpFPredicate::ORD, rhs, rhs);
+          Value anyOrd = arith::OrIOp::create(*b, loc, lhsOrd, rhsOrd);
+          return arith::AndIOp::create(*b, loc, une, anyOrd);
+        }
+      }
+    }
     std::optional<arith::CmpFPredicate> predicate =
         getCmpPredicate<arith::CmpFPredicate>(comparisonDirection,
                                               /*is_signed=*/true);
@@ -510,15 +565,21 @@ inline Value mapMhloOpToStdScalarOp<mhlo::CompareOp>(
 
 static bool HasDefaultMantissaBits(Type type, uint32_t mantissa_bits) {
   if (auto float_ty = mlir::dyn_cast<FloatType>(type)) {
-    return float_ty.getFPMantissaWidth() == mantissa_bits;
+    // Significand width includes the implicit extra bit.
+    return float_ty.getFPMantissaWidth() - 1 == mantissa_bits;
   }
   return false;
 }
 
 static bool HasDefaultExponentBits(Type type, uint32_t exponent_bits) {
   if (auto float_ty = mlir::dyn_cast<FloatType>(type)) {
-    return float_ty.getWidth() - float_ty.getFPMantissaWidth() - 1 ==
-           exponent_bits;
+    // getFPMantissaWidth() returns the significand width, which includes the
+    // implicit leading bit.
+    uint32_t mantissa_bits = float_ty.getFPMantissaWidth() - 1;
+    uint32_t sign_bits =
+        llvm::APFloat::semanticsHasSignedRepr(float_ty.getFloatSemantics()) ? 1
+                                                                            : 0;
+    return float_ty.getWidth() - mantissa_bits - sign_bits == exponent_bits;
   }
   return false;
 }
@@ -644,8 +705,8 @@ inline Value mapMhloOpToStdScalarOp<mhlo::Exp2Op>(
   }
   auto complexTy = mlir::cast<ComplexType>(type);
   auto floatTy = complexTy.getElementType();
-  Value ln2 =
-      arith::ConstantOp::create(*b, loc, b->getFloatAttr(floatTy, M_LN2));
+  Value ln2 = arith::ConstantOp::create(
+      *b, loc, b->getFloatAttr(floatTy, std::numbers::ln2));
   Value re = complex::ReOp::create(*b, loc, floatTy, adaptor.getOperand());
   Value im = complex::ImOp::create(*b, loc, floatTy, adaptor.getOperand());
   Value scaled = complex::CreateOp::create(
@@ -667,8 +728,8 @@ inline Value mapMhloOpToStdScalarOp<mhlo::Log2Op>(
   auto complexTy = mlir::cast<ComplexType>(type);
   auto floatTy = complexTy.getElementType();
   Value logZ = complex::LogOp::create(*b, loc, adaptor.getOperand());
-  Value oneOverLn2 =
-      arith::ConstantOp::create(*b, loc, b->getFloatAttr(floatTy, M_LOG2E));
+  Value oneOverLn2 = arith::ConstantOp::create(
+      *b, loc, b->getFloatAttr(floatTy, std::numbers::log2e));
   Value re = complex::ReOp::create(*b, loc, floatTy, logZ);
   Value im = complex::ImOp::create(*b, loc, floatTy, logZ);
   return complex::CreateOp::create(
@@ -713,8 +774,8 @@ inline Value mapConvertOpToStdScalarOp(Location loc, ArrayRef<Type> targetTypes,
     auto dst = mlir::cast<FloatType>(targetType);
     if (sourceType.getIntOrFloatBitWidth() == dst.getWidth()) {
       // There are no ops for conversions between floats of equal width, so we
-      // go through the next-larger standard type.
-      sourceType = dst.getWidth() == 8 ? b->getF16Type() : b->getF32Type();
+      // go through f32 (f16 is too narrow for e.g. f8E5M3FNU and f8E8M0FNU).
+      sourceType = b->getF32Type();
       mlir::Type extType = sourceType;
       if (mlir::ShapedType shapedType =
               mlir::dyn_cast<mlir::ShapedType>(src.getType())) {
@@ -952,6 +1013,39 @@ inline Value mapMhloOpToStdScalarOp<mhlo::ClampOp>(
                                              attributes, b);
 }
 
+template <>
+inline Value mapMhloOpToStdScalarOp<mhlo::FmaOp>(
+    Location loc, ArrayRef<Type> /*resultTypes*/, ArrayRef<Type> argTypes,
+    mhlo::FmaOp::Adaptor adaptor, ArrayRef<NamedAttribute> /*attributes*/,
+    OpBuilder* b) {
+  if (!isa<FloatType>(getElementTypeOrSelf(argTypes.front()))) {
+    return nullptr;
+  }
+  Value a = adaptor.getA();
+  Value bVal = adaptor.getB();
+  Value c = adaptor.getC();
+  return ::mlir::math::FmaOp::create(*b, loc, a, bVal, c);
+}
+
+template <>
+inline Value mapMhloOpToStdScalarOp<mhlo::MulhiOp>(
+    Location loc, ArrayRef<Type> /*resultTypes*/, ArrayRef<Type> argTypes,
+    mhlo::MulhiOp::Adaptor adaptor, ArrayRef<NamedAttribute> /*attributes*/,
+    OpBuilder* b) {
+  Type originalType = getElementTypeOrSelf(argTypes.front());
+  if (!isa<IntegerType>(originalType)) {
+    return nullptr;
+  }
+  if (originalType.isUnsignedInteger()) {
+    return ::mlir::arith::MulUIExtendedOp::create(*b, loc, adaptor.getLhs(),
+                                                  adaptor.getRhs())
+        .getHigh();
+  }
+  return ::mlir::arith::MulSIExtendedOp::create(*b, loc, adaptor.getLhs(),
+                                                adaptor.getRhs())
+      .getHigh();
+}
+
 template <typename U, typename S>
 inline Value makeSafeIntDiv(ImplicitLocOpBuilder& lb, bool isUnsigned,
                             Value lhs, Value rhs, Value returnedOnZero,
@@ -1144,28 +1238,35 @@ inline Value mapMhloOpToStdScalarOp<mhlo::PowOp>(
   auto originalBase = adaptor.getLhs();
   auto originalExponent = adaptor.getRhs();
 
-  Value accum =
-      scf::ForOp::create(
-          lb, lowerBound, upperBound, step,
-          SmallVector<Value>({one, originalBase, originalExponent}),
-          [&](OpBuilder& b, Location, Value /*v*/, ValueRange iters) {
-            Value accum = iters[0];
-            Value base = iters[1];
-            Value exponent = iters[2];
+  auto forOp = scf::ForOp::create(
+      lb, lowerBound, upperBound, step,
+      SmallVector<Value>({one, originalBase, originalExponent}),
+      [&](OpBuilder& b, Location, Value /*v*/, ValueRange iters) {
+        Value accum = iters[0];
+        Value base = iters[1];
+        Value exponent = iters[2];
 
-            Value condition = arith::CmpIOp::create(
-                b, loc, arith::CmpIPredicate::eq,
-                ::mlir::arith::AndIOp::create(b, loc, exponent, one), one);
-            Value multiplied =
-                ::mlir::arith::MulIOp::create(b, loc, accum, base);
-            accum = ::mlir::arith::SelectOp::create(b, loc, condition,
-                                                    multiplied, accum);
-            base = ::mlir::arith::MulIOp::create(b, loc, base, base);
-            exponent = ::mlir::arith::ShRUIOp::create(b, loc, exponent, one);
-            scf::YieldOp::create(b, loc,
-                                 SmallVector<Value>({accum, base, exponent}));
-          })
-          .getResult(0);
+        Value condition = arith::CmpIOp::create(
+            b, loc, arith::CmpIPredicate::eq,
+            ::mlir::arith::AndIOp::create(b, loc, exponent, one), one);
+        Value multiplied = ::mlir::arith::MulIOp::create(b, loc, accum, base);
+        accum = ::mlir::arith::SelectOp::create(b, loc, condition, multiplied,
+                                                accum);
+        base = ::mlir::arith::MulIOp::create(b, loc, base, base);
+        exponent = ::mlir::arith::ShRUIOp::create(b, loc, exponent, one);
+        scf::YieldOp::create(b, loc,
+                             SmallVector<Value>({accum, base, exponent}));
+      });
+  Value accum = forOp.getResult(0);
+  Value remainingExponent = forOp.getResult(2);
+  Value exponentNonZero = arith::CmpIOp::create(lb, arith::CmpIPredicate::ne,
+                                                remainingExponent, zero);
+  Value baseIsEven = arith::CmpIOp::create(
+      lb, arith::CmpIPredicate::eq,
+      ::mlir::arith::AndIOp::create(lb, originalBase, one), zero);
+  accum = ::mlir::arith::SelectOp::create(
+      lb, ::mlir::arith::AndIOp::create(lb, exponentNonZero, baseIsEven), zero,
+      accum);
 
   if (IsUnsignedIntegerType{}(getElementTypeOrSelf(argTypes.front()))) {
     return accum;

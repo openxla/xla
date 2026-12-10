@@ -36,6 +36,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/blocking_counter.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/client/executable_build_options.h"
@@ -56,6 +57,8 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tests/literal_test_util.h"
+#include "xla/tsl/platform/env.h"
+#include "xla/tsl/platform/threadpool.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
@@ -168,7 +171,7 @@ TEST_F(PjrtCApiTest, ClientProcessIndex) {
           .extension_start = nullptr,
           .client = client_,
           .process_index = -1,
-      };
+  };
   PJRT_Error* error = api_->PJRT_Client_ProcessIndex(&process_index_args);
   CHECK_EQ(error, nullptr);
 
@@ -208,7 +211,7 @@ TEST_F(PjrtCApiTest, LookupDevice) {
           .client = client_,
           .id = 0,
           .device = nullptr,
-      };
+  };
 
   PJRT_Error* lookup_device_error =
       api_->PJRT_Client_LookupDevice(&lookup_device_args);
@@ -226,7 +229,7 @@ TEST_F(PjrtCApiTest, LookupAddressableDevice) {
           .client = client_,
           .local_hardware_id = 0,
           .addressable_device = nullptr,
-      };
+  };
 
   PJRT_Error* lookup_addressable_device_error =
       api_->PJRT_Client_LookupAddressableDevice(
@@ -462,7 +465,8 @@ TEST_F(PjrtCApiTest, CompileXlaComputation) {
   device_assignment(0, 0) = 0;
   xla::DeviceAssignmentProto proto;
   device_assignment.Serialize(&proto);
-  std::string device_assignment_str = proto.SerializeAsString();
+  [[maybe_unused]] std::string device_assignment_str =
+      proto.SerializeAsString();
   std::string options_str = BuildSingleDeviceCompileOptionStr();
   args.compile_options = options_str.c_str();
   args.compile_options_size = options_str.size();
@@ -532,7 +536,8 @@ TEST_F(PjrtCApiTest, CompileInvalidProgramFormat) {
   device_assignment(0, 0) = 0;
   xla::DeviceAssignmentProto proto;
   device_assignment.Serialize(&proto);
-  std::string device_assignment_str = proto.SerializeAsString();
+  [[maybe_unused]] std::string device_assignment_str =
+      proto.SerializeAsString();
   std::string options_str = BuildSingleDeviceCompileOptionStr();
   args.compile_options = options_str.c_str();
   args.compile_options_size = options_str.size();
@@ -567,9 +572,9 @@ TEST_F(PjrtCApiTest, PluginAttributes) {
     auto [_, did_not_exist_yet] = names.insert(args.attributes[i].name);
     EXPECT_TRUE(did_not_exist_yet);
   }
-  EXPECT_TRUE(names.find("xla_version") != names.end());
-  EXPECT_TRUE(names.find("stablehlo_current_version") != names.end());
-  EXPECT_TRUE(names.find("stablehlo_minimum_version") != names.end());
+  EXPECT_TRUE(names.contains("xla_version"));
+  EXPECT_TRUE(names.contains("stablehlo_current_version"));
+  EXPECT_TRUE(names.contains("stablehlo_minimum_version"));
 }
 
 // --------------------------------- Devices -----------------------------------
@@ -590,7 +595,7 @@ TEST_F(PjrtCApiTest, DeviceProcessIndex) {
           .device_description =
               ::pjrt::GetDeviceDescription(api_, GetClientDevices()[0]),
           .process_index = -1,
-      };
+  };
   PJRT_Error* error = api_->PJRT_DeviceDescription_ProcessIndex(&args);
   ASSERT_EQ(error, nullptr);
   // For single process, it should match client process index
@@ -628,7 +633,7 @@ TEST_F(PjrtCApiTest, DeviceDescriptionAndMemoryDescriptionss) {
           .struct_size = PJRT_Device_GetDescription_Args_STRUCT_SIZE,
           .extension_start = nullptr,
           .device = GetClientDevices()[0],
-      };
+  };
   PJRT_Error* error = api_->PJRT_Device_GetDescription(&get_description);
   EXPECT_EQ(error, nullptr);
 
@@ -779,6 +784,56 @@ TEST_F(PjrtCApiBufferTest, IncreaseAndDecreaseReferenceCount) {
       api_->PJRT_Buffer_DecreaseExternalReferenceCount(
           &decrease_reference_count_args);
   EXPECT_EQ(decrease_reference_error, nullptr);
+}
+
+TEST_F(PjrtCApiBufferTest, ConcurrentIncreaseAndDecreaseReferenceCount) {
+  constexpr int kNumThreads = 8;
+  constexpr int kNumIterations = 1000;
+  tsl::thread::ThreadPool thread_pool(
+      tsl::Env::Default(), "ConcurrentIncreaseAndDecreaseReferenceCount",
+      kNumThreads);
+
+  absl::BlockingCounter blocking_counter(kNumThreads);
+  for (int i = 0; i < kNumThreads; ++i) {
+    thread_pool.Schedule([&]() {
+      for (int j = 0; j < kNumIterations; ++j) {
+        PJRT_Buffer_IncreaseExternalReferenceCount_Args
+            increase_reference_count_args;
+        increase_reference_count_args.struct_size =
+            PJRT_Buffer_IncreaseExternalReferenceCount_Args_STRUCT_SIZE;
+        increase_reference_count_args.extension_start = nullptr;
+        increase_reference_count_args.buffer = buffer_.get();
+        auto increase_error =
+            ToUniquePtr(api_->PJRT_Buffer_IncreaseExternalReferenceCount(
+                &increase_reference_count_args));
+        EXPECT_EQ(increase_error, nullptr);
+
+        PJRT_Buffer_DecreaseExternalReferenceCount_Args
+            decrease_reference_count_args;
+        decrease_reference_count_args.struct_size =
+            PJRT_Buffer_DecreaseExternalReferenceCount_Args_STRUCT_SIZE;
+        decrease_reference_count_args.extension_start = nullptr;
+        decrease_reference_count_args.buffer = buffer_.get();
+        auto decrease_error =
+            ToUniquePtr(api_->PJRT_Buffer_DecreaseExternalReferenceCount(
+                &decrease_reference_count_args));
+        EXPECT_EQ(decrease_error, nullptr);
+      }
+      blocking_counter.DecrementCount();
+    });
+  }
+  blocking_counter.Wait();
+
+  PJRT_Buffer_DecreaseExternalReferenceCount_Args args;
+  args.struct_size =
+      PJRT_Buffer_DecreaseExternalReferenceCount_Args_STRUCT_SIZE;
+  args.extension_start = nullptr;
+  args.buffer = buffer_.get();
+  auto error =
+      ToUniquePtr(api_->PJRT_Buffer_DecreaseExternalReferenceCount(&args));
+  ASSERT_NE(error, nullptr);
+  absl::Status status = ::pjrt::PjrtErrorToStatus(error.get(), api_);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
 }
 
 TEST_F(PjrtCApiBufferTest, DecreaseReferenceCountReturnsError) {
@@ -1531,7 +1586,7 @@ TEST_F(PjrtCAbiTestBase, FieldOffsetsAndSizes) {
           {"PJRT_TopologyDescription_GetMemorySpaceKindIds",
            {offsetof(PJRT_Api, PJRT_TopologyDescription_GetMemorySpaceKindIds),
             sizeof(PJRT_Api::PJRT_TopologyDescription_GetMemorySpaceKindIds)}},
-      };
+  };
   ASSERT_EQ(api_->pjrt_api_version.major_version, PJRT_API_MAJOR);
   ASSERT_EQ(api_->pjrt_api_version.minor_version, PJRT_API_MINOR);
   const auto offsets_and_sizes =

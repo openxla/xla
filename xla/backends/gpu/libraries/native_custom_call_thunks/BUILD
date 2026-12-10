@@ -38,6 +38,8 @@ package_group(
         "//xla:native_custom_call_handler_allowlist",
     ],
     packages = [
+        # Embedded CUDA CUB radix sort native custom-call handler.
+        "//xla/backends/gpu/libraries/cub",
         # Demonstrator / test-only handler.
         "//xla/backends/gpu/libraries/native_custom_call_thunks/...",
     ],
@@ -48,7 +50,7 @@ cc_library(
     hdrs = ["native_custom_call_emitter_context.h"],
     visibility = internal_visibility([
         ":handler_allowlist",
-        "//xla/service/gpu:__pkg__",
+        "//xla/backends/gpu/thunk_emitter:__pkg__",
     ]),
     deps = [
         "//xla:shape_util",
@@ -66,12 +68,30 @@ cc_library(
 )
 
 cc_library(
+    name = "native_custom_call_scratch_context",
+    hdrs = ["native_custom_call_scratch_context.h"],
+    visibility = internal_visibility([
+        ":handler_allowlist",
+        "//xla/backends/gpu/hlo/transforms:__pkg__",
+    ]),
+    deps = [
+        "//xla:xla_proto_cc",
+        "//xla/ffi:attributes",
+        "//xla/service:gpu_topology",
+        "//xla/stream_executor:device_description",
+        "@com_google_absl//absl/status:statusor",
+    ],
+)
+
+cc_library(
     name = "native_custom_call_handler_registry",
     srcs = ["native_custom_call_handler_registry.cc"],
     hdrs = ["native_custom_call_handler_registry.h"],
     visibility = ["//xla:internal"],
     deps = [
         ":native_custom_call_emitter_context",
+        ":native_custom_call_scratch_context",
+        "//xla:shape_util",
         "//xla/backends/gpu/runtime:thunk",
         "//xla/hlo/ir:hlo",
         "@com_google_absl//absl/base:no_destructor",
@@ -103,8 +123,12 @@ cc_library(
     visibility = [":handler_allowlist"],
     deps = [
         ":native_custom_call_emitter_context",
+        ":native_custom_call_handler_registry",
         "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/codegen:gpu_kernel_spec",
         "//xla/backends/gpu/codegen/kernels:custom_kernel",
+        "//xla/backends/gpu/core:launch_dimensions",
         "//xla/backends/gpu/runtime:custom_kernel_thunk",
         "//xla/backends/gpu/runtime:thunk",
         "//xla/codegen/emitters:kernel_arguments",
@@ -119,6 +143,7 @@ cc_library(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -136,6 +161,7 @@ cc_library(
         "//xla:status_macros",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/ffi:ffi_attributes_from_backend_config",
+        "//xla/backends/gpu/runtime:gpu_constants",
         "//xla/backends/gpu/runtime:thunk",
         "//xla/backends/gpu/runtime:thunk_id",
         "//xla/backends/gpu/target_config",
@@ -150,7 +176,6 @@ cc_library(
         "//xla/service:gpu_topology",
         "//xla/service:logical_buffer",
         "//xla/service:shaped_slice",
-        "//xla/service/gpu:gpu_constants",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:device_description_proto_cc",
         "@com_google_absl//absl/memory",
@@ -217,6 +242,8 @@ xla_cc_test(
         ":native_custom_call_emitter_context",
         ":native_custom_call_handler_registration",
         ":native_custom_call_handler_registry",
+        ":native_custom_call_scratch_context",
+        "//xla:shape_util",
         "//xla/backends/gpu/runtime:thunk",
         "//xla/hlo/ir:hlo",
         "@com_google_absl//absl/status",

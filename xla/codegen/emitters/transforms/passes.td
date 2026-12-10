@@ -75,7 +75,6 @@ def FlattenTensorsPass : Pass<"xla-flatten-tensors", "mlir::ModuleOp"> {
   let dependentDialects = [
     "mlir::func::FuncDialect",
     "mlir::tensor::TensorDialect",
-    "xla::gpu::XlaGpuDialect",
     "xla::XlaDialect",
   ];
 }
@@ -98,33 +97,10 @@ def ExpandFloatOpsPass : Pass<"xla-expand-float-ops", "mlir::ModuleOp"> {
   let options = [
     Option<"approximate_tanh_", "approximate_tanh", "bool", /*default=*/"true",
            "Use built-in MLIR approximation for tanh.">,
-  ];
-}
-
-def LowerTensorsPass : Pass<"xla-lower-tensors", "mlir::ModuleOp"> {
-  let summary = "Lowers tensors to llvm pointers and loads/stores.";
-
-  let description = [{
-      Lowers tensors to LLVM. We cannot use the memref lowerings because they
-      are not compatible with XLA's ABI.
-  }];
-
-  let dependentDialects = [
-    "mlir::LLVM::LLVMDialect",
-    "mlir::func::FuncDialect",
-    "mlir::gpu::GPUDialect",
-    "mlir::scf::SCFDialect",
-    "mlir::tensor::TensorDialect",
-    "xla::gpu::XlaGpuDialect",
-    "xla::XlaDialect",
-    "mlir::vector::VectorDialect",
-    "mlir::ROCDL::ROCDLDialect",
-  ];
-  let options = [
-    Option<"gpu_device_info_", "gpu_device_info", "std::string", /*default=*/"",
-           "Serialized stream_executor::GPUDeviceInfo proto.">,
-    Option<"target_type_", "target_type", "std::string", /*default=*/"\"gpu\"",
-           "Whether the pass targets a 'cpu' or 'gpu'. If 'cpu', gpu_device_info_ must be empty.">,
+    Option<"expand_f8_conversions_", "expand_f8_conversions", "bool",
+           /*default=*/"true",
+           "Expand 8-bit float truncf/extf inline instead of deferring to "
+           "the XLA intrinsic library.">,
   ];
 }
 
@@ -133,9 +109,9 @@ def LowerXlaToScfPass :
   let summary = "Lowers xla to SCF.";
 
   let dependentDialects = [
-    "mlir::gpu::GPUDialect", "mlir::LLVM::LLVMDialect", "mlir::scf::SCFDialect",
-    "mlir::tensor::TensorDialect", "xla::gpu::XlaGpuDialect",
-    "xla::XlaDialect", "mlir::vector::VectorDialect",
+    "mlir::LLVM::LLVMDialect", "mlir::scf::SCFDialect",
+    "mlir::tensor::TensorDialect",
+    "xla::XlaDialect",
   ];
 
   let options = [
@@ -156,7 +132,6 @@ def LowerXlaLoopsToScfPass : Pass<
   let dependentDialects = [
     "mlir::scf::SCFDialect",
     "mlir::tensor::TensorDialect",
-    "xla::gpu::XlaGpuDialect",
     "xla::XlaDialect",
   ];
 }
@@ -275,28 +250,6 @@ def UnswitchLoopsPass :
   ];
 }
 
-def VectorizeLoadsAndStoresPass :
-   Pass<"xla-vectorize-loads-stores", "mlir::func::FuncOp"> {
-  let summary = "Vectorizes loads and stores.";
-
-  let description = [{
-    Rewrites tensor.extract and tensor.insert ops inside loops to their vector
-    equivalents (vector.transfer_read and vector.transfer_write + vector.extract
-    and vector.insert).
-  }];
-
-  let dependentDialects = [
-    "mlir::vector::VectorDialect",
-  ];
-
-  let options = [
-    Option<"gpu_device_info_", "gpu_device_info", "std::string", /*default=*/"",
-           "Serialized stream_executor::GPUDeviceInfo proto.">,
-    Option<"target_type_", "target_type", "std::string", /*default=*/"\"gpu\"",
-           "Whether the pass targets a 'cpu' or 'gpu'. If 'cpu', gpu_device_info_ must be empty.">,
-  ];
-}
-
 def SafeIntegerArithmeticPass : Pass<"xla-safe-integer-arithmetic"> {
   let summary = "Make integer arithmetics safe.";
 
@@ -318,14 +271,6 @@ def ExpandIntegerPowerPass : Pass<"xla-expand-integer-power"> {
     "mlir::arith::ArithDialect",
     "mlir::math::MathDialect",
     "mlir::scf::SCFDialect",
-  ];
-}
-
-def LowerPdlWaitPass : Pass<"xla-lower-pdl-wait", "mlir::ModuleOp"> {
-  let summary = "Lowers xla_gpu.pdl_wait to NVVM griddepcontrol.";
-  let dependentDialects = [
-    "xla::gpu::XlaGpuDialect",
-    "mlir::NVVM::NVVMDialect",
   ];
 }
 

@@ -89,11 +89,25 @@ TEST(DebugOptions, CommandBufferUpdateModeDefaultsToAlwaysUpdate) {
       DebugOptions::ALWAYS_UPDATE);
 }
 
-TEST(DebugOptions, SchedulerMemoryFencingDefaultsToDisabled) {
+TEST(DebugOptions, CommandBufferKeepCollectivesOutOfOutputsIsUnsetByDefault) {
+  // Unset lets the GPU compiler enable it only with collective command buffers
+  // and the SKIP_TEMP or SKIP_PROFILED update mode.
+  DebugOptions options = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_FALSE(
+      options.has_xla_gpu_command_buffer_keep_collectives_out_of_outputs());
+  EXPECT_FALSE(
+      options.xla_gpu_command_buffer_keep_collectives_out_of_outputs());
+}
+
+TEST(DebugOptions,
+     SchedulerMemoryFencingDefaultsToAutomaticWithOneSlackWindow) {
   EXPECT_EQ(
       DefaultDebugOptionsIgnoringFlags()
           .xla_gpu_experimental_scheduler_memory_fencing_threshold_bytes(),
-      -1);
+      0);
+  EXPECT_EQ(DefaultDebugOptionsIgnoringFlags()
+                .xla_gpu_experimental_scheduler_memory_fencing_slack_windows(),
+            1);
 }
 
 TEST(DebugOptions, CommandBufferUpdateModesParseFromFlags) {
@@ -114,6 +128,67 @@ TEST(DebugOptions, CommandBufferUpdateModesParseFromFlags) {
 
     EXPECT_EQ(options.xla_gpu_command_buffer_update_mode(), expected);
   }
+}
+
+TEST(DebugOptions, TempBufferModeDefaultsToIsolateTempsFromNonDonatedOutputs) {
+  EXPECT_EQ(DefaultDebugOptionsIgnoringFlags()
+                .xla_gpu_experimental_temp_buffer_mode(),
+            DebugOptions::ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS);
+}
+
+struct TempBufferModeFlagTestParam {
+  std::string name;
+  std::string flag_value;
+  DebugOptions::TempBufferMode expected;
+};
+
+class TempBufferModeFlagTest
+    : public ::testing::TestWithParam<TempBufferModeFlagTestParam> {};
+
+TEST_P(TempBufferModeFlagTest, ParsesFromFlags) {
+  int* pargc;
+  std::vector<char*>* pargv;
+  ResetFlagsFromEnvForTesting("XLA_FLAGS", &pargc, &pargv);
+  std::string flag =
+      "--xla_gpu_experimental_temp_buffer_mode=" + GetParam().flag_value;
+  tsl::setenv("XLA_FLAGS", flag.c_str(), 1);
+
+  DebugOptions proto_options;
+  DebugOptions options = GetDebugOptionsFromProtoAndFlags(&proto_options);
+
+  EXPECT_EQ(options.xla_gpu_experimental_temp_buffer_mode(),
+            GetParam().expected);
+  tsl::unsetenv("XLA_FLAGS");
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DebugOptions, TempBufferModeFlagTest,
+    ::testing::Values(
+        TempBufferModeFlagTestParam{"TempsMayShareOutputs",
+                                    "TEMPS_MAY_SHARE_OUTPUTS",
+                                    DebugOptions::TEMPS_MAY_SHARE_OUTPUTS},
+        TempBufferModeFlagTestParam{
+            "IsolateTempsFromAllOutputs", "ISOLATE_TEMPS_FROM_ALL_OUTPUTS",
+            DebugOptions::ISOLATE_TEMPS_FROM_ALL_OUTPUTS},
+        TempBufferModeFlagTestParam{
+            "IsolateTempsFromNonDonatedOutputs",
+            "ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS",
+            DebugOptions::ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS},
+        TempBufferModeFlagTestParam{
+            "IsolateTempsFromNonDonatedOutputsLowercase",
+            "isolate_temps_from_non_donated_outputs",
+            DebugOptions::ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS}),
+    [](const ::testing::TestParamInfo<TempBufferModeFlagTestParam>& info) {
+      return info.param.name;
+    });
+
+TEST(DebugOptions, TempBufferModeUnspecifiedRejectedByFlags) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> args = {
+      "--xla_gpu_experimental_temp_buffer_mode=TEMP_BUFFER_MODE_UNSPECIFIED"};
+  EXPECT_FALSE(tsl::Flags::Parse(args, flags));
 }
 
 TEST(DebugOptions, RemovedCommandBufferUpdateModesRejectedByTextProto) {
@@ -245,6 +320,12 @@ TEST(DebugOptions, CollectiveKernelsFlagUnderscoreAllGather) {
               ElementsAre(DebugOptions::COLLECTIVE_KERNEL_ALL_GATHER));
 }
 
+TEST(DebugOptions, CollectiveKernelsFlagAllToAll) {
+  DebugOptions opts = ParseCollectiveKernelsFlag("ALL_TO_ALL");
+  EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(),
+              ElementsAre(DebugOptions::COLLECTIVE_KERNEL_ALL_TO_ALL));
+}
+
 TEST(DebugOptions, CollectiveKernelsFlagBothHyphenated) {
   DebugOptions opts = ParseCollectiveKernelsFlag("ALL_REDUCE,ALL_GATHER");
   EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(),
@@ -263,6 +344,25 @@ TEST(DebugOptions, CollectiveKernelsFlagShortEnumNameUppercase) {
   DebugOptions opts = ParseCollectiveKernelsFlag("ALL_REDUCE");
   EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(),
               ElementsAre(DebugOptions::COLLECTIVE_KERNEL_ALL_REDUCE));
+}
+
+TEST(DebugOptions, CollectiveKernelsFlagAllCollectives) {
+  DebugOptions opts = ParseCollectiveKernelsFlag("ALL_COLLECTIVES");
+  EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(),
+              ElementsAre(DebugOptions::COLLECTIVE_KERNEL_ALL_COLLECTIVES));
+}
+
+TEST(DebugOptions, CollectiveKernelsFlagLowercaseAllCollectives) {
+  DebugOptions opts = ParseCollectiveKernelsFlag("all_collectives");
+  EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(),
+              ElementsAre(DebugOptions::COLLECTIVE_KERNEL_ALL_COLLECTIVES));
+}
+
+TEST(DebugOptions, CollectiveKernelsFlagFullEnumNameAllCollectives) {
+  DebugOptions opts =
+      ParseCollectiveKernelsFlag("COLLECTIVE_KERNEL_ALL_COLLECTIVES");
+  EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(),
+              ElementsAre(DebugOptions::COLLECTIVE_KERNEL_ALL_COLLECTIVES));
 }
 
 TEST(DebugOptions, CollectiveKernelsFlagEmptyDisablesAll) {
@@ -481,5 +581,167 @@ TEST(DebugOptions, DeduplicateBackendConfigsMinSizeFlagsParsing) {
   EXPECT_EQ(opts.xla_deduplicate_backend_configs_min_size(), 128);
 }
 
+TEST(DebugOptions, DeterministicOpsTriton) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_EQ(opts.xla_gpu_experimental_deterministic_ops_triton(),
+            DebugOptions::DETERMINISTIC_OPS_TRITON_MODE_OFF);
+
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  auto parse = [&](std::string value) {
+    std::vector<std::string> args = {
+        "--xla_gpu_experimental_deterministic_ops_triton=" + value};
+    return tsl::Flags::Parse(args, flags);
+  };
+
+  EXPECT_TRUE(parse("unchecked"));
+  EXPECT_EQ(opts.xla_gpu_experimental_deterministic_ops_triton(),
+            DebugOptions::DETERMINISTIC_OPS_TRITON_MODE_UNCHECKED);
+
+  EXPECT_TRUE(parse("off"));
+  EXPECT_EQ(opts.xla_gpu_experimental_deterministic_ops_triton(),
+            DebugOptions::DETERMINISTIC_OPS_TRITON_MODE_OFF);
+
+  EXPECT_FALSE(parse("unset"));
+  EXPECT_FALSE(parse("invalid"));
+}
+
+TEST(DebugOptions, AutotuneCacheRequireStrictCodegenMatchDefaultIsFalse) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_FALSE(opts.xla_autotune_cache_require_strict_codegen_match());
+}
+
+TEST(DebugOptions, AutotuneCacheRequireStrictCodegenMatchFlagsParsing) {
+  DebugOptions opts;
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> flag_args = {
+      "--xla_autotune_cache_require_strict_codegen_match=true"};
+  EXPECT_TRUE(tsl::Flags::Parse(flag_args, flags));
+  EXPECT_TRUE(opts.xla_autotune_cache_require_strict_codegen_match());
+}
+
+TEST(DebugOptions,
+     ExperimentalUseAutotuneCacheAlsoForDeterministicOpsDefaultIsFalse) {
+  const DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  const bool use_cache =
+      opts.xla_gpu_experimental_use_autotune_cache_also_for_deterministic_ops();
+  EXPECT_FALSE(use_cache);
+}
+
+TEST(DebugOptions,
+     ExperimentalUseAutotuneCacheAlsoForDeterministicOpsFlagsParsing) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> flag_args = {
+      "--xla_gpu_experimental_use_autotune_cache_also_for_deterministic_ops="
+      "true"};
+  EXPECT_TRUE(tsl::Flags::Parse(flag_args, flags));
+  const bool use_cache =
+      opts.xla_gpu_experimental_use_autotune_cache_also_for_deterministic_ops();
+  EXPECT_TRUE(use_cache);
+}
+
+TEST(DebugOptions, ResetFlagValuesPreservesCudaDataDirFromEnv) {
+  // Allocates the process-wide flags before the reset under test.
+  (void)GetDebugOptionsFromFlags();
+  tsl::setenv("XLA_FLAGS", "--xla_gpu_cuda_data_dir=/custom/cuda/dir", 1);
+
+  ResetFlagValues();
+  ParseDebugOptionFlagsFromEnv(/*reset_envvar=*/true);
+
+  EXPECT_EQ(GetDebugOptionsFromFlags().xla_gpu_cuda_data_dir(),
+            "/custom/cuda/dir");
+
+  tsl::unsetenv("XLA_FLAGS");
+  ResetFlagValues();
+  ParseDebugOptionFlagsFromEnv(/*reset_envvar=*/true);
+}
+TEST(DebugOptions, XlaCpuMaxIsaDefaultIsEmpty) {
+  EXPECT_EQ(DefaultDebugOptionsIgnoringFlags().xla_cpu_max_isa(), "");
+}
+
+TEST(DebugOptions, ExecutionWarnStuckTimeoutFlagsParsing) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_EQ(opts.xla_gpu_execution_warn_stuck_timeout(), "");
+  EXPECT_EQ(opts.xla_gpu_device_execution_warn_stuck_timeout(), "");
+
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> flag_args = {
+      "--xla_gpu_execution_warn_stuck_timeout=15s",
+      "--xla_gpu_device_execution_warn_stuck_timeout=30s"};
+  EXPECT_TRUE(tsl::Flags::Parse(flag_args, flags));
+  EXPECT_EQ(opts.xla_gpu_execution_warn_stuck_timeout(), "15s");
+  EXPECT_EQ(opts.xla_gpu_device_execution_warn_stuck_timeout(), "30s");
+
+  std::vector<std::string> inf_args = {
+      "--xla_gpu_execution_warn_stuck_timeout=inf",
+      "--xla_gpu_device_execution_warn_stuck_timeout=inf"};
+  EXPECT_TRUE(tsl::Flags::Parse(inf_args, flags));
+  EXPECT_EQ(opts.xla_gpu_execution_warn_stuck_timeout(), "inf");
+  EXPECT_EQ(opts.xla_gpu_device_execution_warn_stuck_timeout(), "inf");
+
+  std::vector<std::string> empty_args = {
+      "--xla_gpu_execution_warn_stuck_timeout=",
+      "--xla_gpu_device_execution_warn_stuck_timeout="};
+  EXPECT_TRUE(tsl::Flags::Parse(empty_args, flags));
+  EXPECT_EQ(opts.xla_gpu_execution_warn_stuck_timeout(), "");
+  EXPECT_EQ(opts.xla_gpu_device_execution_warn_stuck_timeout(), "");
+
+  std::vector<std::string> zero_args = {
+      "--xla_gpu_execution_warn_stuck_timeout=0s",
+      "--xla_gpu_device_execution_warn_stuck_timeout=0s"};
+  EXPECT_TRUE(tsl::Flags::Parse(zero_args, flags));
+  EXPECT_EQ(opts.xla_gpu_execution_warn_stuck_timeout(), "0s");
+  EXPECT_EQ(opts.xla_gpu_device_execution_warn_stuck_timeout(), "0s");
+
+  for (const std::string& invalid : {"not_a_duration", "-5s", "-inf"}) {
+    std::vector<std::string> invalid_warn_args = {
+        "--xla_gpu_device_execution_warn_stuck_timeout=" + invalid};
+    EXPECT_FALSE(tsl::Flags::Parse(invalid_warn_args, flags)) << invalid;
+    std::vector<std::string> invalid_terminate_args = {
+        "--xla_gpu_execution_terminate_timeout=" + invalid};
+    EXPECT_FALSE(tsl::Flags::Parse(invalid_terminate_args, flags)) << invalid;
+  }
+}
+
+TEST(DebugOptions, DefaultToAlgDotBf16ExplicitlySetIndicator) {
+  int* pargc;
+  std::vector<char*>* pargv;
+  ResetFlagsFromEnvForTesting("XLA_FLAGS", &pargc, &pargv);
+  tsl::unsetenv("XLA_FLAGS");
+
+  DebugOptions default_opts = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_FALSE(default_opts.xla_gpu_default_to_alg_dot_bf16_bf16_f32());
+  EXPECT_FALSE(default_opts.has_xla_gpu_unsupported_explicit_bf16_default());
+  EXPECT_FALSE(default_opts.xla_gpu_unsupported_explicit_bf16_default());
+
+  {
+    ResetFlagsFromEnvForTesting("XLA_FLAGS", &pargc, &pargv);
+    tsl::setenv("XLA_FLAGS", "--xla_gpu_default_to_alg_dot_bf16_bf16_f32=true",
+                1);
+    DebugOptions proto_opts = DefaultDebugOptionsIgnoringFlags();
+    DebugOptions opts = GetDebugOptionsFromProtoAndFlags(&proto_opts);
+    EXPECT_TRUE(opts.xla_gpu_default_to_alg_dot_bf16_bf16_f32());
+    EXPECT_TRUE(opts.has_xla_gpu_unsupported_explicit_bf16_default());
+    EXPECT_TRUE(opts.xla_gpu_unsupported_explicit_bf16_default());
+  }
+
+  {
+    ResetFlagsFromEnvForTesting("XLA_FLAGS", &pargc, &pargv);
+    tsl::setenv("XLA_FLAGS", "--xla_gpu_default_to_alg_dot_bf16_bf16_f32=false",
+                1);
+    DebugOptions proto_opts = DefaultDebugOptionsIgnoringFlags();
+    DebugOptions opts = GetDebugOptionsFromProtoAndFlags(&proto_opts);
+    EXPECT_FALSE(opts.xla_gpu_default_to_alg_dot_bf16_bf16_f32());
+    EXPECT_TRUE(opts.has_xla_gpu_unsupported_explicit_bf16_default());
+    EXPECT_TRUE(opts.xla_gpu_unsupported_explicit_bf16_default());
+  }
+
+  tsl::unsetenv("XLA_FLAGS");
+  ResetFlagsFromEnvForTesting("XLA_FLAGS", &pargc, &pargv);
+}
 }  // namespace
 }  // namespace xla

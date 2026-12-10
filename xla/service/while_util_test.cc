@@ -17,12 +17,15 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -32,9 +35,11 @@ limitations under the License.
 #include "xla/hlo/testlib/test.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/hlo/utils/hlo_matchers.h"
+#include "xla/literal_util.h"
 #include "xla/shape.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/util.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace {
@@ -456,6 +461,51 @@ ENTRY main {
               op::Add(op::GetTupleElement(), op::Constant()));
 }
 
+TEST_F(WhileUtilTest, IncrementTripCountS64) {
+  constexpr absl::string_view hlo = R"(
+HloModule main
+
+body {
+  param.0 = (s64[], s64[]) parameter(0)
+  gte.0 = s64[] get-tuple-element(param.0), index=0
+  gte.1 = s64[] get-tuple-element(param.0), index=1
+  one.0 = s64[] constant(1)
+  add.0 = s64[] add(gte.0, one.0)
+  ROOT tuple.0 = (s64[], s64[]) tuple(add.0, gte.1)
+}
+
+cond {
+  param.0 = (s64[], s64[]) parameter(0)
+  gte.0 = s64[] get-tuple-element(param.0), index=0
+  gte.1 = s64[] get-tuple-element(param.0), index=1
+  minus-one.0 = s64[] constant(-1)
+  add.0 = s64[] add(gte.1, minus-one.0)
+  ROOT compare.0 = pred[] compare(gte.0, add.0), direction=LT
+}
+
+ENTRY main {
+  param.0 = (s64[], s64[]) parameter(0)
+  ROOT while = (s64[], s64[]) while(param.0), condition=cond, body=body
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+  const HloComputation* main = module->GetComputationWithName("main");
+  const HloInstruction* while_instr = main->root_instruction();
+  constexpr int64_t kLargeIncrement = int64_t{1} << 32;
+  EXPECT_OK(WhileUtil::IncrementWhileLoopTripCount(
+      *while_instr, /*increment=*/kLargeIncrement));
+  EXPECT_OK(module->Verify());
+
+  const HloComputation* cond = module->GetComputationWithName("cond");
+  EXPECT_THAT(
+      cond->root_instruction()->operand(0),
+      ::testing::AllOf(op::Shape("s64[]"),
+                       op::Add(op::GetTupleElement(),
+                               op::Constant(LiteralUtil::CreateR0<int64_t>(
+                                   -kLargeIncrement)))));
+}
+
 TEST_F(WhileUtilTest, IsUpdatedBufferWriteOnly) {
   const char* const hlo_string = R"(
 HloModule ModuleWithWriteOnly
@@ -704,6 +754,90 @@ ENTRY entry {
   EXPECT_THAT(
       result.while_body_live_in_values[0]->original_value()->original_array({}),
       ::testing::Optional(::testing::Eq(OriginalArray{"p2"})));
+}
+
+TEST_F(WhileUtilTest, IncrementTripCountGuards) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main
+c0 {
+  p = (s32[], s32[]) parameter(0)
+  i = get-tuple-element(p), index=0
+  ROOT c = compare(i, s32[] constant(6)), direction=LT
+}
+step_two_body {
+  p = (s32[], s32[]) parameter(0)
+  i = get-tuple-element(p), index=0
+  acc = get-tuple-element(p), index=1
+  ROOT r = tuple(add(i, s32[] constant(2)), add(acc, add(i, s32[] constant(1))))
+}
+nested_body {
+  p = (s32[], (s32[])) parameter(0)
+  i = get-tuple-element(p), index=0
+  nested = get-tuple-element(p), index=1
+  ROOT r = tuple(add(i, s32[] constant(1)), nested)
+}
+nested_cond {
+  p = (s32[], (s32[])) parameter(0)
+  nested = get-tuple-element(p), index=1
+  inner = get-tuple-element(nested), index=0
+  ROOT c = compare(inner, s32[] constant(4)), direction=LT
+}
+c2 {
+  p = (s32[], s32[]) parameter(0)
+  i = get-tuple-element(p), index=0
+  ROOT c = compare(i, s32[] constant(4)), direction=LT
+}
+dup_gte_body {
+  p = (s32[], s32[]) parameter(0)
+  i0 = get-tuple-element(p), index=0
+  acc0 = get-tuple-element(p), index=1
+  i1 = get-tuple-element(p), index=0
+  ROOT r = tuple(add(i1, s32[] constant(1)), add(acc0, i0))
+}
+c3 {
+  p = (s32[], s32[]) parameter(0)
+  i = get-tuple-element(p), index=0
+  ROOT c = compare(i, s32[] constant(4)), direction=LT
+}
+aliased_cc_body {
+  p = (s32[], s32[]) parameter(0)
+  i = get-tuple-element(p), index=0
+  acc = get-tuple-element(p), index=1
+  ROOT r = (s32[], s32[]) custom-call(add(i, s32[] constant(1)), acc), custom_call_target="step_mark", output_to_operand_aliasing={{0}: (0, {}), {1}: (1, {})}
+}
+unaliased_cc_body {
+  p = (s32[], s32[]) parameter(0)
+  i = get-tuple-element(p), index=0
+  acc = get-tuple-element(p), index=1
+  ROOT r = (s32[], s32[]) custom-call(add(i, s32[] constant(1)), acc), custom_call_target="opaque"
+}
+ENTRY main {
+  p0 = (s32[], s32[]) parameter(0)
+  p1 = (s32[], (s32[])) parameter(1)
+  w0 = (s32[], s32[]) while(p0), condition=c0, body=step_two_body
+  w1 = (s32[], (s32[])) while(p1), condition=nested_cond, body=nested_body
+  w2 = (s32[], s32[]) while(p0), condition=c2, body=dup_gte_body
+  w3 = (s32[], s32[]) while(p0), condition=c3, body=aliased_cc_body
+  w4 = (s32[], s32[]) while(p0), condition=c0, body=unaliased_cc_body
+  ROOT out = tuple(w0, w1, w2, w3, w4)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  using ::absl_testing::StatusIs;
+  using ::testing::HasSubstr;
+  auto step = [&](absl::string_view name, int64_t inc) {
+    return WhileUtil::IncrementWhileLoopTripCount(
+        *FindInstruction(module.get(), name), inc);
+  };
+  EXPECT_THAT(step("w0", -1), StatusIs(absl::StatusCode::kInvalidArgument,
+                                       HasSubstr("by one")));
+  EXPECT_THAT(step("w1", -1), StatusIs(absl::StatusCode::kInvalidArgument,
+                                       HasSubstr("unmodified")));
+  EXPECT_OK(step("w2", 1));
+  EXPECT_OK(step("w3", -1));
+  EXPECT_THAT(step("w4", -1), StatusIs(absl::StatusCode::kInvalidArgument,
+                                       HasSubstr("Could not match")));
 }
 
 }  // namespace

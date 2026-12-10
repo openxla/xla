@@ -1,17 +1,23 @@
-# Copyright 2026 The OpenXLA Authors.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-# ==============================================================================
+--- a/python/test/unit/tools/test_disasm.py
++++ b/python/test/unit/tools/test_disasm.py
+@@ -26,7 +26,7 @@ def test_extract_handles_large_instruction_offsets(monkeypatch):
+     # cuobjdump widens instruction offsets to 5+ hex digits past 64 KiB.
+     # Make sure the parser keeps consuming instructions instead of stopping at
+     # /*10000*/.
+-    def fake_check_output(cmd):
++    def fake_check_output(cmd, env=None):
+         assert cmd == ["/fake/cuobjdump", "-sass", "fake.cubin"]
+         return b"""Function : test_kernel
+ .headerflags    @"EF_CUDA_SM103 EF_CUDA_PTX_SM(EF_CUDA_SM103)"
+@@ -37,6 +37,7 @@ def test_extract_handles_large_instruction_offsets(monkeypatch):
+ """
+ 
+     monkeypatch.setattr(disasm, "path_to_cuobjdump", lambda: "/fake/cuobjdump")
++    monkeypatch.setattr(disasm, "path_to_nvdisasm", lambda: "/fake/nvdisasm")
+     monkeypatch.setattr(disasm.subprocess, "check_output", fake_check_output)
+ 
+     sass = disasm.extract("fake.cubin", None)
+
 --- a/python/triton/tools/disasm.py
 +++ b/python/triton/tools/disasm.py
 @@ -79,13 +79,19 @@ def path_to_cuobjdump():

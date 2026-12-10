@@ -15,6 +15,7 @@ limitations under the License.*/
 #ifndef XLA_BACKENDS_GPU_RUNTIME_COLLECTIVE_KERNEL_THUNK_H_
 #define XLA_BACKENDS_GPU_RUNTIME_COLLECTIVE_KERNEL_THUNK_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -22,35 +23,39 @@ limitations under the License.*/
 #include <utility>
 #include <vector>
 
-#include "absl/base/thread_annotations.h"
-#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/collective_kernel_thunk.pb.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/command.h"
+#include "xla/backends/gpu/runtime/per_device_state.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/traced_command.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/symmetric_memory.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/launch_dimensions.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_handle.h"
-#include "xla/stream_executor/gpu/all_reduce_kernel.h"
 #include "xla/stream_executor/kernel.h"
 #include "xla/stream_executor/kernel_args.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/tsl/util/tied_ref.h"
 
 namespace xla::gpu {
+
+// Symmetric memory of a kLoadStoreAccessible IO parameter and the parameter's
+// byte offset inside it, cached from the last initialization.
+struct CachedIoSymmetricMemory {
+  std::weak_ptr<SymmetricMemory> memory;
+  size_t offset = 0;
+};
 
 // A thunk that runs single-host collective operations in a single shot.
 // Assumes multiple devices are present, but all on the same host.
@@ -66,9 +71,6 @@ namespace xla::gpu {
 // must be set.
 class CollectiveKernelThunk : public TracedCommand {
  public:
-  static constexpr auto kMaxNumExecutors =
-      ::stream_executor::gpu::kMaxNumAllReduceInputPtrs;
-
   CollectiveKernelThunk(
       ThunkInfo info, CollectiveConfig collective_config,  //
       CollectiveKernelSpec kernel_spec,                    //
@@ -76,6 +78,7 @@ class CollectiveKernelThunk : public TracedCommand {
       bool is_collective_kernel_enabled,                   //
       absl::string_view kernel_name,                       //
       LaunchDimensions launch_dimensions,                  //
+      int devices_in_process,                              //
       int32_t shmem_bytes = 0,                             //
       std::optional<std::vector<uint8_t>> cubin = std::nullopt,
       bool use_pdl = false)
@@ -88,9 +91,8 @@ class CollectiveKernelThunk : public TracedCommand {
         cubin_(std::move(cubin)),
         shmem_bytes_(shmem_bytes),
         buffers_(std::move(buffers)),
-        use_pdl_(use_pdl) {
-    per_stream_state_.reserve(kMaxNumExecutors);
-  }
+        per_device_state_(devices_in_process),
+        use_pdl_(use_pdl) {}
 
   const CollectiveKernelSpec& kernel_spec() const { return kernel_spec_; }
 
@@ -102,6 +104,8 @@ class CollectiveKernelThunk : public TracedCommand {
   LaunchDimensions launch_dimensions() const { return launch_dimensions_; }
 
   bool use_pdl() const { return use_pdl_; }
+  std::string ToString(int indent) const override;
+
   const std::optional<std::vector<uint8_t>>& cubin() const { return cubin_; }
 
   // Returns the reason why the collective kernel is not supported.
@@ -144,21 +148,12 @@ class CollectiveKernelThunk : public TracedCommand {
 
   static absl::StatusOr<std::unique_ptr<CollectiveKernelThunk>> FromProto(
       ThunkInfo thunk_info, const CollectiveKernelThunkProto& thunk_proto,
-      absl::Span<const BufferAllocation> buffer_allocations);
+      absl::Span<const BufferAllocation> buffer_allocations,
+      int devices_in_process);
 
   absl::StatusOr<ThunkProto> ToProto() const override;
 
  private:
-  // We use a double buffering strategy for the buffers.
-  // See docs on struct StreamState for more details.
-  static constexpr int64_t kNumBuffers = 2;
-
-  // Per-executor scratch memory.
-  struct StreamMemory {
-    std::vector<se::DeviceAddressHandle> scratch_allocations;
-    std::vector<tsl::TiedRef<SymmetricMemory>> scratch_symmetric_memories;
-  };
-
   // Per-executor state that needs to be synchronized for access.
   struct StreamState {
     int device_ordinal = 0;
@@ -166,18 +161,38 @@ class CollectiveKernelThunk : public TracedCommand {
 
     // Pointer to the collective kernel metadata on device.
     se::DeviceAddressBase metadata;
+    // Host copy of the device peer pointer table. Filled once by rendezvous,
+    // or rewritten whenever the kLoadStoreAccessible symmetric memory changes.
+    std::vector<void*> param_to_peers_ptrs;
 
     // Kernel entry for the stream executor.
     std::unique_ptr<se::Kernel> kernel;
     uint32_t invocation_count = 0;
 
+    // Single combined allocation backing all scratch buffer slices.
+    se::DeviceAddressHandle scratch_allocation;
+    // Last host snapshot copied into the metadata block's IO pointer table.
+    std::vector<const void*> last_io_table_ptrs;
+    // Aligned sub-slices within `scratch_allocation`, one per
+    // `kernel_spec_.scratch_buffers` entry.
+    std::vector<se::DeviceAddressBase> scratch_slices;
+    tsl::TiedRef<SymmetricMemory> scratch_symmetric_memory;
+    // Symmetric memories of the kLoadStoreAccessible IO parameters from the
+    // last initialization, by row. Used to skip rebuilding the peer pointer
+    // table when the IO buffers did not move.
+    std::vector<CachedIoSymmetricMemory> io_symmetric_memories;
+
     // Constructor to make OSS builds happy.
     StreamState() = default;
     StreamState(int device_ordinal_arg, RankId rank_arg,
-                std::unique_ptr<se::Kernel> kernel_arg)
+                std::unique_ptr<se::Kernel> kernel_arg,
+                se::DeviceAddressHandle scratch_allocation_arg,
+                std::vector<se::DeviceAddressBase> scratch_slices_arg)
         : device_ordinal(device_ordinal_arg),
           rank(rank_arg),
-          kernel(std::move(kernel_arg)) {}
+          kernel(std::move(kernel_arg)),
+          scratch_allocation(std::move(scratch_allocation_arg)),
+          scratch_slices(std::move(scratch_slices_arg)) {}
   };
 
   // Returns the input size in bytes for the collective.
@@ -218,13 +233,9 @@ class CollectiveKernelThunk : public TracedCommand {
   // Reference to the buffer related information required for the collective.
   std::vector<CollectiveThunk::Buffer> buffers_;
 
-  // Guard access to the stream state across different threads (which control
+  // Per-device state and scratch memory across different threads (which control
   // different streams).
-  absl::Mutex mutex_;
-  absl::flat_hash_map<se::StreamExecutor*, std::unique_ptr<StreamState>>
-      per_stream_state_ ABSL_GUARDED_BY(mutex_);
-  absl::flat_hash_map<se::StreamExecutor*, std::unique_ptr<StreamMemory>>
-      per_stream_memory_ ABSL_GUARDED_BY(mutex_);
+  PerDeviceState<StreamState> per_device_state_;
 
   // Programmatic Dependent Launch.
   const bool use_pdl_;

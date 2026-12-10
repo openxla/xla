@@ -25,7 +25,7 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/backends/cpu/runtime/thunk.pb.h"
 #include "xla/runtime/resource_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/shape.h"
 
 namespace xla::cpu {
@@ -42,6 +42,9 @@ DeserializeSliceShapeFromProto(
 InfoProto ThunkInfoToProto(const Thunk::Info& info);
 
 absl::StatusOr<Thunk::Info> ThunkInfoFromProto(const InfoProto& proto);
+
+absl::StatusOr<Resource::Kind> ResourceKindFromProto(
+    const ResourceProto& proto);
 
 absl::StatusOr<std::shared_ptr<Resource>> CreateResourceFromProto(
     const ResourceProto& proto);

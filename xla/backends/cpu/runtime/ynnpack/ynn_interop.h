@@ -21,7 +21,6 @@ limitations under the License.
 #include "absl/base/optimization.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
-#include "xla/tsl/platform/logging.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 #include "ynnpack/include/ynnpack.h"
@@ -38,14 +37,6 @@ namespace xla::cpu {
     if (!s.ok()) {                            \
       return s;                               \
     }                                         \
-  } while (0)
-
-#define YNN_LOG_IF_ERROR(expr)                         \
-  do {                                                 \
-    absl::Status s = YnnStatusToStatus(expr);          \
-    if (!s.ok()) {                                     \
-      LOG(ERROR) << "YNNPACK operation failed: " << s; \
-    }                                                  \
   } while (0)
 
 // Converts YNNPACK status to absl::Status.
@@ -87,16 +78,16 @@ namespace internal {
 struct YnnDeleter {
   void operator()(ynn_subgraph* subgraph) { ynn_delete_subgraph(subgraph); }
   void operator()(ynn_runtime* runtime) { ynn_delete_runtime(runtime); }
-  void operator()(ynn_threadpool* threadpool) {
-    ynn_delete_threadpool(threadpool);
-  }
 };
 
 }  // namespace internal
 
 using YnnSubgraph = std::unique_ptr<ynn_subgraph, internal::YnnDeleter>;
 using YnnRuntime = std::unique_ptr<ynn_runtime, internal::YnnDeleter>;
-using YnnThreadpool = std::unique_ptr<ynn_threadpool, internal::YnnDeleter>;
+// Uses a function-pointer deleter instead of `internal::YnnDeleter` to match
+// `Thunk::YnnParams::Threadpool`, which cannot depend on YNNPACK headers.
+using YnnThreadpool =
+    std::unique_ptr<ynn_threadpool, void (*)(ynn_threadpool*)>;
 
 absl::StatusOr<YnnSubgraph> CreateYnnSubgraph(
     absl::FunctionRef<ynn_status(ynn_subgraph_t*)> builder);

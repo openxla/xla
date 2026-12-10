@@ -19,24 +19,13 @@ limitations under the License.
 #include <memory>
 #include <string>
 
-#include "mlir/Dialect/LLVMIR/NVVMDialect.h"   // IWYU pragma: keep
-#include "mlir/Dialect/LLVMIR/ROCDLDialect.h"  // IWYU pragma: keep
 #include "mlir/Pass/Pass.h"
-
-namespace stream_executor {
-class DeviceDescription;
-}  // namespace stream_executor
 
 namespace xla {
 namespace emitters {
 
 #define GEN_PASS_DECL
 #include "xla/codegen/emitters/transforms/passes.h.inc"
-
-std::unique_ptr<mlir::Pass> createLowerTensorsPass(
-    const stream_executor::DeviceDescription& device_description);
-std::unique_ptr<mlir::Pass> createVectorizeLoadsAndStoresPass(
-    const stream_executor::DeviceDescription& device_description);
 
 #define GEN_PASS_REGISTRATION
 #include "xla/codegen/emitters/transforms/passes.h.inc"

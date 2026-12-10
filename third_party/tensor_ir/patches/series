@@ -1,3 +1,8 @@
+tileiras_path_override.patch
+cuda_tile_test_fixes.patch
 unused_variable.patch
-symbol_op_interface.patch
-pow_op.patch
+llvm_compat.patch
+deterministic_tile_sort.patch
+llvm_cl1014096632.patch
+llvm_cl1017850910.patch
+sm107_support.patch

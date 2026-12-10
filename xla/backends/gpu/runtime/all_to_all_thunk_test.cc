@@ -39,6 +39,7 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/collectives/gpu_cliques.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_execution.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
@@ -47,20 +48,22 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/command_state.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
+#include "xla/backends/gpu/runtime/thunk_test_utils.h"
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/future.h"
+#include "xla/layout.h"
 #include "xla/runtime/device_id.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/device_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/device_address_handle.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/stream_executor/semantic_version.h"
@@ -98,33 +101,37 @@ class FakeGpuCommunicator : public GpuCommunicator {
  public:
   absl::Status LaunchAllReduce(se::DeviceAddressBase, se::DeviceAddressBase,
                                PrimitiveType, size_t, ReductionKind,
-                               const Executor&) override {
+                               const Executor&, bool) override {
     return absl::UnimplementedError("unused");
   }
 
   absl::Status LaunchBroadcast(se::DeviceAddressBase, se::DeviceAddressBase,
-                               PrimitiveType, size_t, RankId,
-                               const Executor&) override {
+                               PrimitiveType, size_t, RankId, const Executor&,
+                               bool) override {
     return absl::UnimplementedError("unused");
   }
 
   absl::Status LaunchReduceScatter(se::DeviceAddressBase, se::DeviceAddressBase,
                                    PrimitiveType, size_t, ReductionKind,
-                                   const Executor&) override {
+                                   const Executor&, bool) override {
     return absl::UnimplementedError("unused");
   }
 
   absl::Status LaunchAllGather(se::DeviceAddressBase, se::DeviceAddressBase,
-                               PrimitiveType, size_t,
-                               const Executor&) override {
+                               PrimitiveType, size_t, const Executor&,
+                               bool) override {
     return absl::UnimplementedError("unused");
   }
 
   absl::Status LaunchAllToAll(absl::InlinedVector<se::DeviceAddressBase, 4>,
                               absl::InlinedVector<se::DeviceAddressBase, 4>,
-                              PrimitiveType, size_t, const Executor&) override {
-    return absl::UnimplementedError("unused");
+                              PrimitiveType, size_t, const Executor&,
+                              bool is_rma) override {
+    last_is_rma_ = is_rma;
+    return absl::OkStatus();
   }
+
+  std::optional<bool> last_is_rma() const { return last_is_rma_; }
 
   absl::Status LaunchCollectivePermute(se::DeviceAddressBase,
                                        se::DeviceAddressBase, PrimitiveType,
@@ -192,6 +199,9 @@ class FakeGpuCommunicator : public GpuCommunicator {
   absl::StatusOr<size_t> NumRanks() const override { return size_t{1}; }
   absl::StatusOr<size_t> CurrentRank() override { return size_t{0}; }
   std::string ToString() const override { return "fake gpu communicator"; }
+
+ private:
+  std::optional<bool> last_is_rma_;
 };
 
 // Test-only subclass that bypasses NCCL in RunCollective only. The command
@@ -201,7 +211,7 @@ class MemzeroAllToAllThunk : public AllToAllThunk {
   MemzeroAllToAllThunk(Thunk::ThunkInfo thunk_info, AllToAllConfig config,
                        std::vector<CollectiveThunk::Buffer> buffers)
       : AllToAllThunk(std::move(thunk_info), config, std::move(buffers),
-                      /*p2p_memcpy_enabled=*/false) {}
+                      /*p2p_memcpy_enabled=*/false, /*devices_per_host=*/1) {}
 
  protected:
   absl::Status RunCollective(const ExecuteParams& params, const GpuCliqueKey&,
@@ -242,7 +252,7 @@ TEST(CollectiveThunkTest, ProtoRoundTrip) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<AllToAllThunk> thunk,
       AllToAllThunk::FromProto(thunk_info, proto.all_to_all_thunk(),
-                               buffer_allocations));
+                               buffer_allocations, /*devices_per_host=*/1));
 
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
 
@@ -349,12 +359,12 @@ TEST(AllToAllThunkTest, RecordCommandBufferCreate) {
   BufferAllocations allocations({src, dst}, 0, &allocator);
 
   ASSERT_OK(FillDeviceBuffer(*stream, dst, length, 1.0f));
-  Thunk::ExecuteParams execute_params = Thunk::ExecuteParams::Create(
-      collective_state.run_options, allocations, stream.get(),
-      /*command_buffer_trace_stream=*/stream.get(),
-      &*collective_state.collective_params,
-      &collective_state.collective_cliques,
-      /*collective_memory=*/nullptr);
+  TestThunkParams thunk_params(executor, &allocations, stream.get());
+  thunk_params.WithRunOptions(&collective_state.run_options)
+      .WithCommandBufferTraceStream(stream.get())
+      .WithCollectiveParams(&*collective_state.collective_params)
+      .WithCollectiveCliques(&collective_state.collective_cliques);
+  Thunk::ExecuteParams execute_params = thunk_params.ExecuteParams();
 
   CommandStateManager state;
   Command::RecordParams record_params = {state};
@@ -408,12 +418,12 @@ TEST(AllToAllThunkTest, RecordCommandBufferUpdate) {
 
   ASSERT_OK(FillDeviceBuffer(*stream, dst1, length, 1.0f));
   BufferAllocations allocations1({src1, dst1}, 0, &allocator);
-  Thunk::ExecuteParams params1 = Thunk::ExecuteParams::Create(
-      collective_state.run_options, allocations1, stream.get(),
-      /*command_buffer_trace_stream=*/stream.get(),
-      &*collective_state.collective_params,
-      &collective_state.collective_cliques,
-      /*collective_memory=*/nullptr);
+  TestThunkParams thunk_params(executor, &allocations1, stream.get());
+  thunk_params.WithRunOptions(&collective_state.run_options)
+      .WithCommandBufferTraceStream(stream.get())
+      .WithCollectiveParams(&*collective_state.collective_params)
+      .WithCollectiveCliques(&collective_state.collective_cliques);
+  Thunk::ExecuteParams params1 = thunk_params.ExecuteParams();
 
   CommandStateManager state;
   Command::RecordParams record_params = {state};
@@ -436,12 +446,8 @@ TEST(AllToAllThunkTest, RecordCommandBufferUpdate) {
 
   ASSERT_OK(FillDeviceBuffer(*stream, dst2, length, 2.0f));
   BufferAllocations allocations2({src2, dst2}, 0, &allocator);
-  Thunk::ExecuteParams params2 = Thunk::ExecuteParams::Create(
-      collective_state.run_options, allocations2, stream.get(),
-      /*command_buffer_trace_stream=*/stream.get(),
-      &*collective_state.collective_params,
-      &collective_state.collective_cliques,
-      /*collective_memory=*/nullptr);
+  Thunk::ExecuteParams params2 =
+      thunk_params.WithBufferAllocations(&allocations2).ExecuteParams();
 
   std::vector<BufferAllocation::Index> updated_allocs = {0, 1};
   Command::RecordParams record_params2 = {state, std::move(updated_allocs)};
@@ -459,6 +465,59 @@ TEST(AllToAllThunkTest, RecordCommandBufferUpdate) {
   ASSERT_OK_AND_ASSIGN(std::vector<float> output2,
                        ReadDeviceBuffer(*stream, dst2, length));
   EXPECT_THAT(output2, ::testing::Each(0.0f));
+}
+
+TEST(AllToAllThunkTest, RunAllToAllSetsIsRmaFromBufferMemorySpace) {
+  se::StreamExecutor* executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, executor->CreateStream());
+
+  constexpr int64_t kElementCount = 4;
+  se::DeviceAddressHandle src_buffer(
+      executor, executor->AllocateArray<float>(kElementCount));
+  se::DeviceAddressHandle dst_buffer(
+      executor, executor->AllocateArray<float>(kElementCount));
+  ASSERT_FALSE(src_buffer.address().is_null());
+  ASSERT_FALSE(dst_buffer.address().is_null());
+
+  auto make_pair = [&](int64_t src_space, int64_t dst_space) {
+    return DeviceBufferPair{
+        /*element_type=*/F32,
+        /*element_count=*/kElementCount,
+        /*source_buffer=*/src_buffer.address(),
+        /*destination_buffer=*/dst_buffer.address(),
+        /*source_memory_space=*/src_space,
+        /*destination_memory_space=*/dst_space,
+    };
+  };
+
+  FakeGpuCommunicator comm;
+
+  // Default memory space buffers must pass `is_rma = false`.
+  std::vector<DeviceBufferPair> default_space_buffers = {
+      make_pair(Layout::kDefaultMemorySpace, Layout::kDefaultMemorySpace)};
+  EXPECT_OK(RunAllToAll(/*has_split_dimension=*/true, default_space_buffers,
+                        *stream, comm));
+  EXPECT_EQ(comm.last_is_rma(), false);
+
+  // Mixed memory spaces must pass `is_rma = false`.
+  std::vector<DeviceBufferPair> mixed_buffers = {
+      make_pair(Layout::kCollectiveMemorySpace, Layout::kCollectiveMemorySpace),
+      make_pair(Layout::kCollectiveMemorySpace, Layout::kDefaultMemorySpace),
+  };
+  EXPECT_OK(
+      RunAllToAll(/*has_split_dimension=*/false, mixed_buffers, *stream, comm));
+  EXPECT_EQ(comm.last_is_rma(), false);
+
+  // Only when all buffers have both source and destination in S(7) should
+  // `is_rma` be `true`.
+  std::vector<DeviceBufferPair> collective_space_buffers = {make_pair(
+      Layout::kCollectiveMemorySpace, Layout::kCollectiveMemorySpace)};
+  EXPECT_OK(RunAllToAll(/*has_split_dimension=*/true, collective_space_buffers,
+                        *stream, comm));
+  EXPECT_EQ(comm.last_is_rma(), true);
+  EXPECT_OK(RunAllToAll(/*has_split_dimension=*/false, collective_space_buffers,
+                        *stream, comm));
+  EXPECT_EQ(comm.last_is_rma(), true);
 }
 
 }  // namespace

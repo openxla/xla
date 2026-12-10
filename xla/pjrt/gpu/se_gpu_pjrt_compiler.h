@@ -59,11 +59,11 @@ class StreamExecutorGpuCompiler : public PjRtCompiler {
   // Setting CompileOptions.TargetConfig field will trigger deviceless
   // compilation, which will not query the GPU attached to the machine.
   // In this case, the `client` argument could be left as `nullptr`.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, const XlaComputation& computation,
       const PjRtTopologyDescription& topology, PjRtClient* client) override;
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, MaybeOwningMlirModule module,
       const PjRtTopologyDescription& topology, PjRtClient* client) override;
 
@@ -71,10 +71,11 @@ class StreamExecutorGpuCompiler : public PjRtCompiler {
   DeserializePjRtTopologyDescription(
       const std::string& serialized_topology) override;
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutable(
+  absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       const PjRtTopologyDescription& topology,
       riegeli::Any<riegeli::Reader*> reader,
-      std::optional<CompileOptions>&& options) override;
+      std::optional<CompileOptions>&& options,
+      const DeserializeExecutableOptions& deserialize_options) override;
 
   PjRtPlatformId pjrt_platform_id() const { return pjrt_platform_id_; }
 
@@ -89,7 +90,7 @@ class StreamExecutorGpuCompiler : public PjRtCompiler {
           const HloModule& module)>;
 
   // Helper function for Compile above.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, const XlaComputation& computation,
       const PjRtTopologyDescription& topology, PjRtClient* client,
       LayoutCanonicalizationCallback layout_callback);

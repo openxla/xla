@@ -381,12 +381,12 @@ INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(CoshOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(CosineOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(CrossReplicaSumOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(DivOp)
-INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(DomainOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(ErfOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(ExpOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(Exp2Op)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(Expm1Op)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(FloorOp)
+INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(FmaOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(LogOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(Log1pOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(Log2Op)
@@ -911,7 +911,46 @@ LogicalResult DotOp::verify() {
 // DotGeneralOp
 //===----------------------------------------------------------------------===//
 
+namespace {
+
+std::optional<hlo::DotSparsityDim> getDotSparsityDim(
+    TensorSparsityConfigAttr sp) {
+  if (!sp) return std::nullopt;
+  return hlo::DotSparsityDim{sp.getDimension(), sp.getNumNonZero(),
+                             sp.getBlockSize()};
+}
+
+std::optional<hlo::DotBlockScaling> getDotBlockScaling(
+    TensorBlockScalingConfigAttr scaling) {
+  if (!scaling) return std::nullopt;
+  return hlo::DotBlockScaling{scaling.getScaleIdx(), scaling.getZeroIdx(),
+                              scaling.getStrides(), scaling.getSteps(),
+                              scaling.getBlockSizes()};
+}
+
+std::optional<hlo::DotSparsity> getDotSparsity(TensorSparsityConfigAttr sp) {
+  if (!sp) return std::nullopt;
+  return hlo::DotSparsity{sp.getNumNonZero(), sp.getBlockSize(),
+                          sp.getDimension(), sp.getStride(), sp.getIdx()};
+}
+
+}  // namespace
+
 LogicalResult DotGeneralOp::verify() {
+  BlockScalingConfigAttr scaling = getBlockScalingConfigAttr();
+  SparsityConfigAttr sparsity = getSparsityConfigAttr();
+  DotDimensionNumbersAttr dims = getDotDimensionNumbersAttr();
+  if (failed(hlo::verifyDotGeneralExtensions(
+          getLoc(), getLhs(), getRhs(), getExtOperands(),
+          dims.getLhsContractingDimensions(),
+          dims.getRhsContractingDimensions(), static_cast<bool>(scaling),
+          scaling ? getDotBlockScaling(scaling.getLhs()) : std::nullopt,
+          scaling ? getDotBlockScaling(scaling.getRhs()) : std::nullopt,
+          static_cast<bool>(sparsity),
+          sparsity ? getDotSparsity(sparsity.getLhs()) : std::nullopt,
+          sparsity ? getDotSparsity(sparsity.getRhs()) : std::nullopt))) {
+    return failure();
+  }
   bool isDefaultPrecisionConfig =
       !getPrecisionConfig().has_value() ||
       llvm::all_of(getPrecisionConfig().value(), [](Attribute attr) {
@@ -930,13 +969,12 @@ LogicalResult DotGeneralOp::verify() {
   }
 
   return hlo::verifyDotGeneralOp(
-      getLoc(), getLhs(), getRhs(),
-      getDotDimensionNumbersAttr().getLhsBatchingDimensions(),
-      getDotDimensionNumbersAttr().getRhsBatchingDimensions(),
-      getDotDimensionNumbersAttr().getLhsContractingDimensions(),
-      getDotDimensionNumbersAttr().getRhsContractingDimensions(),
-      getPrecisionConfig(), isDefaultPrecisionConfig, hasAlgorithmSpecified,
-      getResult());
+      getLoc(), getLhs(), getRhs(), dims.getLhsBatchingDimensions(),
+      dims.getRhsBatchingDimensions(), dims.getLhsContractingDimensions(),
+      dims.getRhsContractingDimensions(), getPrecisionConfig(),
+      isDefaultPrecisionConfig, hasAlgorithmSpecified, getResult(),
+      sparsity ? getDotSparsityDim(sparsity.getLhs()) : std::nullopt,
+      sparsity ? getDotSparsityDim(sparsity.getRhs()) : std::nullopt);
 }
 
 LogicalResult DotGeneralOp::reifyReturnTypeShapes(
@@ -4540,6 +4578,11 @@ LogicalResult ScanOp::inferReturnTypeComponents(
     SmallVector<int64_t> shape(resultType.getShape().begin(),
                                resultType.getShape().end());
     if (i < numOuputs) {
+      if (dim < 0 || dim > static_cast<int64_t>(shape.size())) {
+        return emitOptionalError(
+            location, "scan dimension is out of bounds for terminator operand ",
+            i);
+      }
       shape.insert(std::next(shape.begin(), dim), dimSize);
     }
     inferredReturnShapes.emplace_back(shape, resultType.getElementType());
@@ -6353,7 +6396,10 @@ LogicalResult CompareOp::inferReturnTypeComponents(
     mlir::PropertyRef properties, RegionRange regions,
     SmallVectorImpl<ShapedTypeComponents>& inferredReturnShapes) {
   CompareOp::Adaptor adaptor(operands, attributes, properties, regions);
-  return hlo::inferCompareOp(context, location, adaptor.getLhs(),
+  std::optional<StringRef> compareType;
+  if (auto attr = adaptor.getCompareType())
+    compareType = stringifyComparisonType(*attr);
+  return hlo::inferCompareOp(context, location, adaptor.getLhs(), compareType,
                              inferredReturnShapes);
 }
 
@@ -6450,6 +6496,12 @@ OpFoldResult CompareOp::fold(FoldAdaptor adaptor) {
   }
 
   if (!operands[0] || !operands[1]) {
+    return {};
+  }
+
+  if (isa<FloatType>(opElType) && getCompareType() &&
+      *getCompareType() != ComparisonType::NOTYPE &&
+      *getCompareType() != ComparisonType::FLOAT) {
     return {};
   }
 
@@ -7120,11 +7172,9 @@ static void printStruct(AsmPrinter& printer, StringRef name,
   printer << "<";
   StringRef separator = "";
   // Fold expression to print each entry in the parameter pack.
-  // TODO(mhlo-team): this can be simplified when TF moves to C++17.
-  using unused = int[];
-  (void)unused{0, (printField(printer, std::get<0>(printFields),
-                              std::get<1>(printFields), separator),
-                   0)...};
+  (printField(printer, std::get<0>(printFields), std::get<1>(printFields),
+              separator),
+   ...);
   printer << ">";
 }
 

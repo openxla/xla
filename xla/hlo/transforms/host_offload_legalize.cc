@@ -35,20 +35,17 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
-#include "tsl/platform/errors.h"
-#include "tsl/platform/statusor.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/service/call_graph.h"
-#include "xla/service/hlo_value.h"
 #include "xla/service/host_offload_utils.h"
 #include "xla/service/memory_annotations.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 
 namespace xla {
@@ -113,9 +110,7 @@ struct InstructionAndIndex {
   int index;
   InstructionAndIndex(HloInstruction* instruction, int index)
       : instruction(instruction), index(index) {}
-  bool operator==(const InstructionAndIndex& other) const {
-    return instruction == other.instruction && index == other.index;
-  }
+  bool operator==(const InstructionAndIndex& other) const = default;
 };
 
 // Walk up in the chain of memory offloaded instructions. absl::Status not-ok
@@ -476,27 +471,22 @@ absl::StatusOr<std::pair<Shape, Shape>> GetNewShapesAfterBitcastSameRank(
       // This is a pure transposing bitcast where other layout properties are
       // preserved.
       VLOG(2) << "Bitcast is a transposing bitcast: " << bitcast->ToString();
-      // We now need to identify the permutation of dimensions and apply the
-      // same tranpose to the before & after shapes of the copy.
-      std::vector<int> permutation(before_layout.minor_to_major().size());
+      // Map each logical dimension in before_layout to the logical dimension at
+      // the same physical minor to major slot in after_layout.
+      std::vector<int64_t> dim_map(before_layout.minor_to_major().size());
       const auto before_minor_to_major = before_layout.minor_to_major();
       const auto after_minor_to_major = after_layout.minor_to_major();
       for (int i = 0; i < before_minor_to_major.size(); ++i) {
-        // Find the index of this item in the after layout.
-        const int j = std::distance(
-            after_minor_to_major.begin(),
-            absl::c_find(after_minor_to_major, before_minor_to_major[i]));
-        permutation[i] = j;
+        dim_map[before_minor_to_major[i]] = after_minor_to_major[i];
       }
-      // Now that the permutation is known, apply it to the shape before and
-      // after the copy.
-      auto apply_permutation = [&permutation](Shape& new_shape,
-                                              const Shape& original_shape) {
-        DimensionVector& major_to_minor =
+      // Remap the layouts of the shapes before and after the copy.
+      auto apply_permutation = [&dim_map](Shape& new_shape,
+                                          const Shape& original_shape) {
+        DimensionVector& minor_to_major =
             *new_shape.mutable_layout()->mutable_minor_to_major();
-        for (int i = 0; i < permutation.size(); ++i) {
-          major_to_minor[i] =
-              original_shape.layout().minor_to_major(permutation[i]);
+        for (int i = 0; i < dim_map.size(); ++i) {
+          minor_to_major[i] =
+              dim_map[original_shape.layout().minor_to_major(i)];
         }
       };
       Shape new_shape_before_copy = shape_before_copy;
@@ -562,7 +552,7 @@ absl::Status MoveCopyDown(
     const InstructionAndIndex& copy_to_move_instruction_and_index,
     const CallGraph* call_graph,
     absl::flat_hash_set<HloInstruction*>& processed_annotations,
-    absl::flat_hash_set<HloInstruction*>& to_remove) {
+    absl::flat_hash_set<HloInstruction*>& to_remove, HloModulePass* pass) {
   HloInstruction* copy_to_move = copy_to_move_instruction_and_index.instruction;
   VLOG(5) << "Moving copy: " << copy_to_move->ToString();
   struct InstructionAndShapes {
@@ -613,18 +603,27 @@ absl::Status MoveCopyDown(
         shape_after_copy = new_shapes.second;
       } else if (instruction->opcode() == HloOpcode::kSlice ||
                  instruction->opcode() == HloOpcode::kDynamicSlice) {
-        // Since we're moving the copy over a Slice/DynamicSlice, we need to
-        // change the shape of the copy to match the shape of the result of the
-        // Slice/DynamicSlice. We want to maintain the layout of
-        // shape_after_copy though.
-        Shape new_copy_shape = instruction->shape();
-        *new_copy_shape.mutable_layout() = shape_after_copy.layout();
+        // Sinking the layout-changing copy past a Slice/DynamicSlice
+        // (slice(copy(x)) -> copy(slice(x))) shrinks both the pre-copy slice
+        // output (shape_before_copy) and the sunk copy output
+        // (shape_after_copy) to the slice result dimensions. Preserve each
+        // layout and call UpdateLayout to recompute dimension-dependent
+        // attributes (e.g., tiling) for the sliced shape.
+        Shape new_shape_before_copy = instruction->shape();
+        *new_shape_before_copy.mutable_layout() = shape_before_copy.layout();
+        pass->UpdateLayout(&new_shape_before_copy);
+        shape_before_copy = new_shape_before_copy;
+
+        Shape new_shape_after_copy = instruction->shape();
+        *new_shape_after_copy.mutable_layout() = shape_after_copy.layout();
+        pass->UpdateLayout(&new_shape_after_copy);
         VLOG(2) << absl::StreamFormat(
             " Encountered %s \"%s\", updating shape after copy from "
             "%s to %s",
             HloOpcodeString(instruction->opcode()), instruction->name(),
-            shape_after_copy.ToString(true), new_copy_shape.ToString(true));
-        shape_after_copy = new_copy_shape;
+            shape_after_copy.ToString(true),
+            new_shape_after_copy.ToString(true));
+        shape_after_copy = new_shape_after_copy;
       }
 
       // Update the shape of this instruction as if the copy never happened.
@@ -717,6 +716,9 @@ absl::Status MoveCopyDown(
               memory_annotations::kMoveToHostCustomCallTarget));
           *update_slice->mutable_shape()->mutable_layout() =
               instruction->shape().layout();
+          // The DUS layout was chosen for the full buffer. Recompute
+          // dimension-dependent attributes (e.g., tiling) for the update shape.
+          pass->UpdateLayout(update_slice->mutable_shape());
           HloInstruction* new_copy =
               update_slice->AddInstruction(HloInstruction::CreateUnary(
                   update_slice->shape(), HloOpcode::kCopy,
@@ -781,7 +783,7 @@ bool ShouldMoveCopyDown(HloInstruction* copy_to_move,
 absl::StatusOr<bool> ProcessAnnotationForCopyMovement(
     HloInstruction* instruction, const CallGraph* call_graph,
     absl::flat_hash_set<HloInstruction*>& processed_annotations,
-    absl::flat_hash_set<HloInstruction*>& to_remove) {
+    absl::flat_hash_set<HloInstruction*>& to_remove, HloModulePass* pass) {
   VLOG(2) << "Walking down graph starting at instruction "
           << instruction->name();
   if (instruction->IsRoot()) {
@@ -946,7 +948,8 @@ absl::StatusOr<bool> ProcessAnnotationForCopyMovement(
     HloInstruction* copy_to_move = copy_to_move_and_index.instruction;
     if (ShouldMoveCopyDown(copy_to_move, *call_graph)) {
       ABSL_RETURN_IF_ERROR(MoveCopyDown(copy_to_move_and_index, call_graph,
-                                        processed_annotations, to_remove));
+                                        processed_annotations, to_remove,
+                                        pass));
       changed = true;
     } else {
       // We should not move this copy down; maybe we can move it up. For now, we
@@ -973,7 +976,7 @@ absl::StatusOr<bool> ProcessAnnotationForCopyMovement(
 // Fixes layout changing copies in between on the path to users.
 absl::StatusOr<bool> FixupInterveningCopies(
     const std::vector<HloInstruction*>& starting_instructions,
-    const CallGraph* call_graph) {
+    const CallGraph* call_graph, HloModulePass* pass) {
   absl::flat_hash_set<HloInstruction*> processed_annotations;
   absl::flat_hash_set<HloInstruction*> annotations_to_remove;
   bool changed = false;
@@ -984,10 +987,15 @@ absl::StatusOr<bool> FixupInterveningCopies(
     ABSL_ASSIGN_OR_RETURN(bool changed_annotation_for_copy_movement,
                           ProcessAnnotationForCopyMovement(
                               instruction, call_graph, processed_annotations,
-                              annotations_to_remove));
+                              annotations_to_remove, pass));
     changed |= changed_annotation_for_copy_movement;
   }
-  for (HloInstruction* instruction : annotations_to_remove) {
+  // Sort by unique id so instruction removal (and operand users_ swap-and-pop)
+  // happens in a deterministic order.
+  std::vector<HloInstruction*> sorted_annotations_to_remove(
+      annotations_to_remove.begin(), annotations_to_remove.end());
+  absl::c_sort(sorted_annotations_to_remove, HloPtrComparator{});
+  for (HloInstruction* instruction : sorted_annotations_to_remove) {
     ABSL_RETURN_IF_ERROR(instruction->parent()->RemoveInstruction(instruction));
   }
   return changed;
@@ -1043,7 +1051,7 @@ absl::StatusOr<bool> HostOffloadLegalize::RunImpl(
   std::unique_ptr<CallGraph> call_graph = CallGraph::Build(module);
   ABSL_ASSIGN_OR_RETURN(
       bool changed_intervening_copies,
-      FixupInterveningCopies(starting_instructions, call_graph.get()));
+      FixupInterveningCopies(starting_instructions, call_graph.get(), this));
   changed |= changed_intervening_copies;
 
   return changed;

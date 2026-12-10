@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/hlo/transforms/bfloat16_propagation.h"
 
-#include <array>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -30,7 +29,6 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "tsl/platform/errors.h"
 #include "tsl/platform/logging.h"
 #include "tsl/platform/statusor.h"
 #include "xla/hlo/analysis/alias_info.h"
@@ -70,6 +68,50 @@ bool IsAssociativeScan(const HloInstruction* hlo) {
   return Cast<HloScanInstruction>(hlo)->is_associative() == TRI_STATE_TRUE;
 }
 
+// Returns true for ops that only move buffers between tuple shapes and never
+// compute on them. Their operand and output precisions are tied per element,
+// not per instruction, so the per-instruction SupportsMixedPrecisions answer
+// says nothing about them.
+bool IsTupleForwarder(const HloInstruction* hlo) {
+  return hlo->opcode() == HloOpcode::kTuple ||
+         hlo->opcode() == HloOpcode::kGetTupleElement;
+}
+
+// Returns true if every array leaf of `shape` has element type `type`. Stops
+// at the first leaf that does not.
+bool AllArrayLeavesHaveType(const Shape& shape, PrimitiveType type) {
+  if (shape.IsTuple()) {
+    return absl::c_all_of(shape.tuple_shapes(), [type](const Shape& subshape) {
+      return AllArrayLeavesHaveType(subshape, type);
+    });
+  }
+  return shape.IsArray() && shape.element_type() == type;
+}
+
+// Returns the output shape index of `use.instruction` that reads the operand
+// value at `use` when the op forwards operand precision to its output
+// (EffectiveOperandPrecisionIsOutputPrecision). Tuple and tuple-shaped
+// all-reduce prefix the operand number; get-tuple-element strips its tuple
+// index; every other op reads the same index it was given.
+ShapeIndex ForwardedOutputIndex(const HloUse& use) {
+  ShapeIndex use_output_index;
+  if (use.instruction->opcode() == HloOpcode::kTuple ||
+      (use.instruction->opcode() == HloOpcode::kAllReduce &&
+       use.instruction->shape().IsTuple())) {
+    use_output_index.push_back(use.operand_number);
+    for (int64_t i : use.operand_index) {
+      use_output_index.push_back(i);
+    }
+  } else if (use.instruction->opcode() == HloOpcode::kGetTupleElement) {
+    for (int64_t i = 1; i < use.operand_index.size(); ++i) {
+      use_output_index.push_back(use.operand_index[i]);
+    }
+  } else {
+    use_output_index = use.operand_index;
+  }
+  return use_output_index;
+}
+
 }  // namespace
 
 BFloat16Propagation::BFloat16Propagation(const FloatSupport* bfloat16_support,
@@ -81,8 +123,40 @@ BFloat16Propagation::BFloat16Propagation(const FloatSupport* bfloat16_support,
 void BFloat16Propagation::DetermineFusionComputationPrecision(
     HloInstruction* fusion) {
   CHECK_EQ(fusion->opcode(), HloOpcode::kFusion);
-  if (!bfloat16_support_->SupportsMixedPrecisions(*fusion)) {
-    return;
+  if (!SupportsMixedPrecisionsCached(fusion)) {
+    bool has_f32_output = false;
+    bool has_bf16_output = false;
+    ShapeUtil::ForEachSubshape(fusion->shape(), [&](const Shape& subshape,
+                                                    const ShapeIndex& index) {
+      if (!subshape.IsArray()) {
+        return;
+      }
+      PrimitiveType effective_type = subshape.element_type() == F32
+                                         ? OutputTypeAfterChange(fusion, index)
+                                         : subshape.element_type();
+      if (effective_type == BF16) {
+        has_bf16_output = true;
+      } else if (effective_type == F32) {
+        has_f32_output = true;
+      }
+    });
+    if (!has_bf16_output || has_f32_output) {
+      // Keep the fusion homogeneous (see the class comment): if only some
+      // outputs were marked BF16, revert them. This is safe although its
+      // users were already visited: only the resolve pass reads its output
+      // marks, and it also reconciles its operands and any values aliasing
+      // its outputs.
+      if (has_bf16_output) {
+        ShapeUtil::ForEachSubshape(
+            fusion->shape(),
+            [&](const Shape& subshape, const ShapeIndex& index) {
+              if (subshape.IsArray() && subshape.element_type() == F32) {
+                AddToOrRemoveFromBF16ChangeSet(fusion, index, F32);
+              }
+            });
+      }
+      return;
+    }
   }
 
   // We are depending on the fusion node itself having already been analyzed
@@ -342,38 +416,76 @@ void BFloat16Propagation::DetermineAsyncComputationsPrecision(
 void BFloat16Propagation::DetermineCalledComputationsPrecision(
     HloInstruction* call) {
   CHECK_EQ(call->opcode(), HloOpcode::kCall);
+  HloComputation* callee = call->to_apply();
+  if (computations_visited_in_backward_pass_.contains(callee)) {
+    return;
+  }
 
-  auto root = call->to_apply()->root_instruction();
+  auto root = callee->root_instruction();
   ShapeUtil::ForEachSubshape(
       root->shape(), [&](const Shape& subshape, const ShapeIndex& index) {
         if (subshape.element_type() != F32) {
           return;
         }
-        if (OutputTypeAfterChange(call, index) == BF16) {
+        const bool all_callers_bf16 =
+            AllUsersConsumeBF16(*call, index) &&
+            absl::c_all_of(
+                callee->caller_instructions(), [&](HloInstruction* caller) {
+                  return !included_computations_.contains(caller->parent()) ||
+                         (caller->opcode() == HloOpcode::kCall &&
+                          OutputTypeAfterChange(caller, index) == BF16);
+                });
+        if (all_callers_bf16) {
           AddToOrRemoveFromBF16ChangeSet(root, index, BF16);
           VLOG(2) << "Called computation root " << root->ToString()
                   << " at shape index " << index
                   << " changed to BF16 precision for call " << call->ToString();
+        } else {
+          // When callers of a shared callee disagree on precision, we keep the
+          // callee shared (cloning would invalidate dataflow_) and the wider
+          // precision (F32) always wins over BF16: if any caller needs F32,
+          // keep the callee root and all callers in F32 (likewise, in the
+          // forward F32 constraint pass, any caller passing an F32 operand
+          // pushes the shared callee parameter and all callers' operands to
+          // F32).
+          AddToOrRemoveFromBF16ChangeSet(root, index, F32);
+          for (HloInstruction* caller : callee->caller_instructions()) {
+            if (caller->opcode() == HloOpcode::kCall &&
+                included_computations_.contains(caller->parent())) {
+              AddToOrRemoveFromBF16ChangeSet(caller, index, F32);
+            }
+          }
         }
       });
-  auto insts = call->to_apply()->MakeInstructionPostOrder();
+  auto insts = callee->MakeInstructionPostOrder();
   for (auto inst_it = insts.rbegin(); inst_it != insts.rend(); ++inst_it) {
     DetermineInstructionPrecision(*inst_it, /*skip_parameters=*/false);
   }
-  computations_visited_in_backward_pass_.insert(call->to_apply());
+  computations_visited_in_backward_pass_.insert(callee);
 }
 
 bool BFloat16Propagation::AllUsersConsumeBF16(const HloInstruction& hlo,
                                               const ShapeIndex& index) const {
+  return AllUsersConsumeBF16Impl(hlo, index,
+                                 /*bf16_fusion_param_positions=*/nullptr);
+}
+
+bool BFloat16Propagation::AllUsersConsumeBF16Impl(
+    const HloInstruction& hlo, const ShapeIndex& index,
+    const absl::flat_hash_set<HloPosition>* bf16_fusion_param_positions) const {
   // If the subshape isn't floating point then none of the users will be BF16.
   const Shape& subshape = ShapeUtil::GetSubshape(hlo.shape(), index);
   if (subshape.element_type() != BF16 && subshape.element_type() != F32) {
     return false;
   }
 
+  const HloCallBoundaryOptions boundary_options(
+      /*include_calls_in=*/true, /*include_control_flow_in=*/true,
+      /*include_fusions_in=*/true, /*include_associative_scans_in=*/true,
+      &execution_threads_);
   const HloValueSet& value_set = dataflow_->GetValueSet(&hlo, index);
   for (const HloValue* value : value_set.values()) {
-    if (ContainsKey(values_that_must_be_kept_as_f32_, value)) {
+    if (values_that_must_be_kept_as_f32_.contains(value)) {
       return false;
     }
     // Check the uses against the value's original type. Using the type
@@ -382,9 +494,17 @@ bool BFloat16Propagation::AllUsersConsumeBF16(const HloInstruction& hlo,
     if (value->shape().element_type() == BF16) {
       continue;
     }
+    if (bf16_fusion_param_positions != nullptr) {
+      const HloInstruction* fusion_root = hlo.parent()->root_instruction();
+      for (const HloPosition& pos : value->positions()) {
+        if (pos.instruction == fusion_root &&
+            OutputTypeAfterChange(pos.instruction, pos.index) != BF16) {
+          return false;
+        }
+      }
+    }
     for (const HloUse& use : value->GetUses()) {
-      if (!ContainsKey(instructions_visited_in_backward_pass_,
-                       use.instruction)) {
+      if (!instructions_visited_in_backward_pass_.contains(use.instruction)) {
         // We don't know yet whether use.instruction will consume BF16 since it
         // hasn't been visited. Although we visit instructions in reverse
         // topological order, this is still possible because there may be
@@ -402,68 +522,47 @@ bool BFloat16Propagation::AllUsersConsumeBF16(const HloInstruction& hlo,
       // necessary, e.g., the output has been changed to BF16 if it propagates
       // precision, or a called computation's parameters have been changed to
       // BF16 for fusions or whiles.
-      if (use.instruction->opcode() == HloOpcode::kFusion) {
-        auto* fused_parameter =
-            use.instruction->fused_parameter(use.operand_number);
-        if (OutputTypeAfterChange(fused_parameter, use.operand_index) != BF16) {
-          return false;
-        }
-        continue;
-      } else if (use.instruction->opcode() == HloOpcode::kWhile) {
-        auto* cond_parameter =
-            use.instruction->while_condition()->parameter_instruction(
-                use.operand_number);
-        if (OutputTypeAfterChange(cond_parameter, use.operand_index) != BF16) {
-          return false;
-        }
-        auto* body_parameter =
-            use.instruction->while_body()->parameter_instruction(
-                use.operand_number);
-        if (OutputTypeAfterChange(body_parameter, use.operand_index) != BF16) {
-          return false;
-        }
-        continue;
-      } else if (use.instruction->opcode() == HloOpcode::kConditional) {
-        auto* cond_parameter =
-            use.instruction->branch_computation(use.operand_number - 1)
-                ->parameter_instruction(0);
-        if (OutputTypeAfterChange(cond_parameter, use.operand_index) != BF16) {
-          return false;
-        }
-        continue;
-      } else if (use.instruction->opcode() == HloOpcode::kAsyncStart &&
-                 HloInstruction::IsThreadIncluded(
-                     use.instruction->async_execution_thread(),
-                     execution_threads_)) {
-        HloComputation* wrapped_comp =
-            use.instruction->async_wrapped_computation();
-        if (wrapped_comp == nullptr) {
-          return false;
-        }
-        auto* async_parameter =
-            wrapped_comp->parameter_instruction(use.operand_number);
-        if (OutputTypeAfterChange(async_parameter, use.operand_index) != BF16) {
-          return false;
-        }
-        continue;
-      } else if (use.instruction->opcode() == HloOpcode::kCall) {
-        auto* call_parameter =
-            use.instruction->to_apply()->parameter_instruction(
-                use.operand_number);
-        if (OutputTypeAfterChange(call_parameter, use.operand_index) != BF16) {
-          return false;
-        }
-        continue;
-      } else if (IsAssociativeScan(use.instruction)) {
-        auto* body_parameter =
-            use.instruction->to_apply()->parameter_instruction(
-                use.operand_number);
-        if (OutputTypeAfterChange(body_parameter, use.operand_index) != BF16) {
-          return false;
-        }
-        continue;
-      } else if (use.instruction->opcode() == HloOpcode::kAsyncDone) {
+      if (use.instruction->opcode() == HloOpcode::kAsyncDone) {
         // async-done consumes whatever async-start gives it.
+        continue;
+      }
+      if (use.instruction->opcode() == HloOpcode::kAsyncStart &&
+          HloInstruction::IsThreadIncluded(
+              use.instruction->async_execution_thread(), execution_threads_) &&
+          use.instruction->async_wrapped_computation() == nullptr) {
+        return false;
+      }
+      bool handled_by_call = false;
+      bool call_params_consume_bf16 = true;
+      HloDataflowPropagation::ForEachCalledParameter(
+          use.instruction, use.operand_number,
+          [&](HloInstruction* param) {
+            handled_by_call = true;
+            if (bf16_fusion_param_positions != nullptr &&
+                use.instruction->opcode() == HloOpcode::kFusion) {
+              if (!FusionParameterConsumesBF16(param, use.operand_index,
+                                               *bf16_fusion_param_positions)) {
+                call_params_consume_bf16 = false;
+              }
+              return;
+            }
+            if (!instructions_visited_in_backward_pass_.contains(param)) {
+              // A kCall callee may be deferred until its last caller; for any
+              // other op, an unvisited parameter was skipped and stays F32.
+              if (use.instruction->opcode() != HloOpcode::kCall) {
+                call_params_consume_bf16 = false;
+              }
+              return;
+            }
+            if (OutputTypeAfterChange(param, use.operand_index) != BF16) {
+              call_params_consume_bf16 = false;
+            }
+          },
+          boundary_options);
+      if (handled_by_call) {
+        if (!call_params_consume_bf16) {
+          return false;
+        }
         continue;
       }
       if (use.instruction->opcode() == HloOpcode::kBitcast &&
@@ -480,33 +579,12 @@ bool BFloat16Propagation::AllUsersConsumeBF16(const HloInstruction& hlo,
       // supply BF16 also as the input. In the backward pass, the users shapes
       // should have already been processed.
       if (bfloat16_support_->EffectiveOperandPrecisionIsOutputPrecision(
-              *use.instruction, use.operand_number)) {
-        if (use.instruction->opcode() == HloOpcode::kTuple ||
-            (use.instruction->opcode() == HloOpcode::kAllReduce &&
-             use.instruction->shape().IsTuple())) {
-          ShapeIndex use_output_index{use.operand_number};
-          for (int64_t i : use.operand_index) {
-            use_output_index.push_back(i);
-          }
-          if (OutputTypeAfterChange(use.instruction, use_output_index) ==
+              *use.instruction, use.operand_number) &&
+          OutputTypeAfterChange(
+              use.instruction,
+              HloDataflowPropagation::GetForwardedUseOutputIndex(use)) ==
               BF16) {
-            continue;
-          }
-        } else if (use.instruction->opcode() == HloOpcode::kGetTupleElement) {
-          ShapeIndex use_output_index;
-          for (int64_t i = 1; i < use.operand_index.size(); ++i) {
-            use_output_index.push_back(use.operand_index[i]);
-          }
-          if (OutputTypeAfterChange(use.instruction, use_output_index) ==
-              BF16) {
-            continue;
-          }
-        } else {
-          if (OutputTypeAfterChange(use.instruction, use.operand_index) ==
-              BF16) {
-            continue;
-          }
-        }
+        continue;
       }
       return false;
     }
@@ -589,9 +667,8 @@ void BFloat16Propagation::DetermineInstructionPrecision(HloInstruction* hlo,
     // Associative scan bodies are constructed alongside the scan op and not
     // shared with any other caller, so we never need to postpone processing
     // them (unlike kWhile/kCall whose called computations may have multiple
-    // callers). Assert the single-caller invariant rather than relying on the
-    // pre-existing caller_counts_ map (which is currently never populated).
-    CHECK_EQ(hlo->to_apply()->caller_instructions().size(), 1u)
+    // callers).
+    CHECK_EQ(caller_counts_[hlo->to_apply()], 1)
         << "Associative scan body has multiple callers: "
         << hlo->to_apply()->name();
   }
@@ -613,10 +690,14 @@ void BFloat16Propagation::DetermineInstructionPrecision(HloInstruction* hlo,
     return;
   }
 
-  if (hlo->opcode() == HloOpcode::kCall &&
-      caller_counts_[hlo->to_apply()] > 1) {
-    postpone_processing_called_computations = true;
-    return;
+  if (hlo->opcode() == HloOpcode::kCall) {
+    // Wait until all callers have been visited (so we know whether they all
+    // want BF16) before propagating into the callee.
+    HloComputation* callee = hlo->to_apply();
+    const int64_t visited_callers = ++visited_call_counts_[callee];
+    if (visited_callers < caller_counts_[callee]) {
+      postpone_processing_called_computations = true;
+    }
   }
 
   // Prevent root instructions from having their output modified by recording
@@ -647,11 +728,14 @@ void BFloat16Propagation::DetermineInstructionPrecision(HloInstruction* hlo,
     return;
   }
 
-  if (!ContainsKey(consider_using_bfloat16_, hlo)) {
+  if (!consider_using_bfloat16_.contains(hlo)) {
     return;
   }
 
-  if (!bfloat16_support_->SupportsLowPrecisionOutput(*hlo)) {
+  // Base FloatSupport rejects kParameter, but subcomputation parameters can
+  // still become BF16 (skip_parameters above already guards entry ones).
+  if (!bfloat16_support_->SupportsLowPrecisionOutput(*hlo) &&
+      hlo->opcode() != HloOpcode::kParameter) {
     return;
   }
 
@@ -668,18 +752,77 @@ void BFloat16Propagation::DetermineInstructionPrecision(HloInstruction* hlo,
       });
 }
 
+bool BFloat16Propagation::KeepsNonMixedPrecisionOpHomogeneous(
+    const HloInstruction* hlo) {
+  if (SupportsMixedPrecisionsCached(hlo) || IsTupleForwarder(hlo)) {
+    return false;
+  }
+  if (hlo->opcode() == HloOpcode::kFusion) {
+    return true;  // FloatNormalization skips fusions.
+  }
+  // A bare op qualifies if it is array-shaped, has no called computations,
+  // and has an F32/BF16 operand and an operand FloatNormalization could not
+  // convert (see the class comment).
+  if (hlo->shape().IsTuple() || !hlo->called_computations().empty()) {
+    return false;
+  }
+  if (absl::c_none_of(hlo->operands(), [](const HloInstruction* operand) {
+        return ShapeUtil::HasPrimitiveType(operand->shape(), F32) ||
+               ShapeUtil::HasPrimitiveType(operand->shape(), BF16);
+      })) {
+    return false;
+  }
+  for (int64_t i = 0; i < hlo->operand_count(); ++i) {
+    if (!bfloat16_support_->CanConvertOperandToLowPrecision(*hlo, i)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool BFloat16Propagation::InstructionIsCandidateForBF16Output(
     HloInstruction* hlo) {
-  if (!bfloat16_support_->SupportsMixedPrecisions(*hlo) &&
-      hlo->opcode() != HloOpcode::kTuple &&
-      hlo->opcode() != HloOpcode::kGetTupleElement &&
-      hlo->opcode() != HloOpcode::kDomain &&
-      hlo->shape().element_type() != BF16) {
+  if (!SupportsMixedPrecisionsCached(hlo) && !IsTupleForwarder(hlo) &&
+      !AllArrayLeavesHaveType(hlo->shape(), BF16)) {
+    // The op must stay homogeneous, so its output can only become BF16 if
+    // every operand forwards precision and is a candidate itself (a
+    // tuple/get-tuple-element/domain always is). An op this pass keeps
+    // homogeneous gets the looser check below, as the resolve pass pins it to
+    // F32 if any F32 operand stays F32 (see the class comment).
+    const bool kept_homogeneous_here =
+        KeepsNonMixedPrecisionOpHomogeneousCached(hlo);
     for (int64_t i = 0; i < hlo->operand_count(); ++i) {
-      if (!bfloat16_support_->EffectiveOperandPrecisionIsOutputPrecision(*hlo,
-                                                                         i) ||
-          !ContainsKey(consider_using_bfloat16_, hlo->operand(i))) {
-        return false;
+      const HloInstruction* operand = hlo->operand(i);
+      if (kept_homogeneous_here) {
+        const Shape& operand_shape = operand->shape();
+        if (!ShapeUtil::HasPrimitiveType(operand_shape, F32) &&
+            !ShapeUtil::HasPrimitiveType(operand_shape, BF16)) {
+          // Operands this pass never touches (indices, predicates, other
+          // float widths) do not take part in the homogeneity requirement.
+          // This is the same filter AddValueSeedsAndUseEdges applies when
+          // building the constraint graph.
+          continue;
+        }
+        // A fusion forwards operand precision through its fused parameters
+        // rather than through EffectiveOperandPrecisionIsOutputPrecision (which
+        // is false for kFusion); the operand check below covers it directly.
+        if (hlo->opcode() != HloOpcode::kFusion &&
+            !bfloat16_support_->EffectiveOperandPrecisionIsOutputPrecision(*hlo,
+                                                                           i)) {
+          return false;
+        }
+        // An operand without an F32 leaf (one that is BF16 already) cannot pin
+        // the op to F32, whether or not its producer is a candidate.
+        if (ShapeUtil::HasPrimitiveType(operand_shape, F32) &&
+            !consider_using_bfloat16_.contains(operand)) {
+          return false;
+        }
+      } else {
+        if (!bfloat16_support_->EffectiveOperandPrecisionIsOutputPrecision(*hlo,
+                                                                           i) ||
+            !consider_using_bfloat16_.contains(operand)) {
+          return false;
+        }
       }
     }
   }
@@ -699,8 +842,6 @@ bool BFloat16Propagation::InstructionIsCandidateForBF16Output(
 void BFloat16Propagation::BuildF32ConstraintGraph(HloModule* module) {
   const std::vector<HloComputation*> computations =
       module->MakeComputationPostOrder(execution_threads_);
-  included_computations_ = absl::flat_hash_set<const HloComputation*>(
-      computations.begin(), computations.end());
 
   // The seeds depend on the push index, so build it first.
   BuildCallBoundaryPushIndex(computations);
@@ -751,48 +892,21 @@ void BFloat16Propagation::AddPushableRoot(HloInstruction* call_site,
 
 void BFloat16Propagation::BuildCallBoundaryPushIndex(
     absl::Span<HloComputation* const> computations) {
+  const HloCallBoundaryOptions boundary_options(
+      /*include_calls_in=*/true, /*include_control_flow_in=*/true,
+      /*include_fusions_in=*/true, /*include_associative_scans_in=*/true,
+      &execution_threads_);
   for (HloComputation* computation : computations) {
     for (HloInstruction* hlo : computation->instructions()) {
-      switch (hlo->opcode()) {
-        case HloOpcode::kFusion:
-          AddPushableParams(hlo->fused_instructions_computation(),
-                            hlo->operands());
-          AddPushableRoot(hlo, hlo->fused_instructions_computation());
-          break;
-        case HloOpcode::kWhile:
-          AddPushableParams(hlo->while_condition(), hlo->operands());
-          AddPushableParams(hlo->while_body(), hlo->operands());
-          AddPushableRoot(hlo, hlo->while_body());
-          break;
-        case HloOpcode::kScan:
-          if (IsAssociativeScan(hlo)) {
-            AddPushableParams(hlo->to_apply(), hlo->operands());
-            AddPushableRoot(hlo, hlo->to_apply());
-          }
-          break;
-        case HloOpcode::kConditional:
-          for (int64_t i = 0; i < hlo->branch_count(); ++i) {
-            AddPushableParams(hlo->branch_computation(i),
-                              {hlo->mutable_operand(i + 1)});
-            AddPushableRoot(hlo, hlo->branch_computation(i));
-          }
-          break;
-        case HloOpcode::kAsyncStart:
-          if (HloInstruction::IsThreadIncluded(hlo->async_execution_thread(),
-                                               execution_threads_) &&
-              hlo->async_wrapped_computation() != nullptr) {
-            AddPushableParams(hlo->async_wrapped_computation(),
-                              hlo->operands());
-            AddPushableRoot(hlo, hlo->async_wrapped_computation());
-          }
-          break;
-        case HloOpcode::kCall:
-          AddPushableParams(hlo->to_apply(), hlo->operands());
-          AddPushableRoot(hlo, hlo->to_apply());
-          break;
-        default:
-          break;
-      }
+      HloDataflowPropagation::ForEachCallBoundary(
+          hlo,
+          [&](const HloCallBoundary& boundary) {
+            AddPushableParams(boundary.callee, boundary.caller_operands);
+            if (boundary.root_feeds_callsite) {
+              AddPushableRoot(hlo, boundary.callee);
+            }
+          },
+          boundary_options);
     }
   }
 }
@@ -908,74 +1022,47 @@ void BFloat16Propagation::AddValueSeedsAndUseEdges(const HloValue* value) {
 
 void BFloat16Propagation::AddEdgesForUse(const HloValue* value,
                                          const HloUse& use) {
-  if (!ContainsKey(instructions_visited_in_backward_pass_, use.instruction)) {
+  if (!instructions_visited_in_backward_pass_.contains(use.instruction)) {
     return;  // AllUsersConsumeBF16 skips unvisited users.
   }
   if (use.instruction->HasSideEffectNoRecurse()) {
     static_f32_seed_values_.push_back(value);
     return;
   }
+  // Homogeneity edge: an F32 operand pins an op this pass keeps homogeneous as
+  // a whole (see the class comment and ConstrainNonMixedPrecisionOpToF32).
+  // SupportsMixedPrecisions is per op, so this also holds for an operand that
+  // only feeds an integer output of a fusion.
+  if (KeepsNonMixedPrecisionOpHomogeneousCached(use.instruction)) {
+    value_to_non_mixed_precision_users_[value].push_back(use.instruction);
+  }
   auto add_reader = [&](HloInstruction* instruction, const ShapeIndex& index) {
     use_edges_[HloPosition{instruction, index}].push_back(value);
   };
   // Uses of called computations read the callee parameter position.
-  bool handled = true;
-  switch (use.instruction->opcode()) {
-    case HloOpcode::kFusion:
-      add_reader(use.instruction->fused_parameter(use.operand_number),
-                 use.operand_index);
-      break;
-    case HloOpcode::kWhile:
-      add_reader(use.instruction->while_condition()->parameter_instruction(
-                     use.operand_number),
-                 use.operand_index);
-      add_reader(use.instruction->while_body()->parameter_instruction(
-                     use.operand_number),
-                 use.operand_index);
-      break;
-    case HloOpcode::kConditional:
-      if (use.operand_number > 0) {
-        add_reader(use.instruction->branch_computation(use.operand_number - 1)
-                       ->parameter_instruction(0),
-                   use.operand_index);
-      }
-      break;
-    case HloOpcode::kAsyncStart:
-      if (HloInstruction::IsThreadIncluded(
-              use.instruction->async_execution_thread(), execution_threads_)) {
-        HloComputation* wrapped_comp =
-            use.instruction->async_wrapped_computation();
-        if (wrapped_comp == nullptr) {
-          // AllUsersConsumeBF16 statically fails such uses.
-          static_f32_seed_values_.push_back(value);
-          return;
-        }
-        add_reader(wrapped_comp->parameter_instruction(use.operand_number),
-                   use.operand_index);
-      } else {
-        handled = false;
-      }
-      break;
-    case HloOpcode::kCall:
-      add_reader(use.instruction->to_apply()->parameter_instruction(
-                     use.operand_number),
-                 use.operand_index);
-      break;
-    case HloOpcode::kScan:
-      if (IsAssociativeScan(use.instruction)) {
-        add_reader(use.instruction->to_apply()->parameter_instruction(
-                       use.operand_number),
-                   use.operand_index);
-      } else {
-        handled = false;
-      }
-      break;
-    case HloOpcode::kAsyncDone:
-      break;  // async-done consumes whatever async-start gives it.
-    default:
-      handled = false;
-      break;
+  if (use.instruction->opcode() == HloOpcode::kAsyncDone) {
+    return;  // async-done consumes whatever async-start gives it.
   }
+  if (use.instruction->opcode() == HloOpcode::kAsyncStart &&
+      HloInstruction::IsThreadIncluded(
+          use.instruction->async_execution_thread(), execution_threads_) &&
+      use.instruction->async_wrapped_computation() == nullptr) {
+    // AllUsersConsumeBF16 statically fails such uses.
+    static_f32_seed_values_.push_back(value);
+    return;
+  }
+  const HloCallBoundaryOptions boundary_options(
+      /*include_calls_in=*/true, /*include_control_flow_in=*/true,
+      /*include_fusions_in=*/true, /*include_associative_scans_in=*/true,
+      &execution_threads_);
+  bool handled = false;
+  HloDataflowPropagation::ForEachCalledParameter(
+      use.instruction, use.operand_number,
+      [&](HloInstruction* param) {
+        handled = true;
+        add_reader(param, use.operand_index);
+      },
+      boundary_options);
   if (handled) {
     return;
   }
@@ -994,21 +1081,8 @@ void BFloat16Propagation::AddEdgesForUse(const HloValue* value,
     return;
   }
   // Forwarding users read their own output position.
-  ShapeIndex use_output_index;
-  if (use.instruction->opcode() == HloOpcode::kTuple ||
-      (use.instruction->opcode() == HloOpcode::kAllReduce &&
-       use.instruction->shape().IsTuple())) {
-    use_output_index.push_back(use.operand_number);
-    for (int64_t i : use.operand_index) {
-      use_output_index.push_back(i);
-    }
-  } else if (use.instruction->opcode() == HloOpcode::kGetTupleElement) {
-    for (int64_t i = 1; i < use.operand_index.size(); ++i) {
-      use_output_index.push_back(use.operand_index[i]);
-    }
-  } else {
-    use_output_index = use.operand_index;
-  }
+  ShapeIndex use_output_index =
+      HloDataflowPropagation::GetForwardedUseOutputIndex(use);
   // What the user reads as depends on the read position's type. An original
   // F32 array can go either way, so it becomes an edge. A tuple (variadic
   // sort, tuple shaped collectives) or non BF16 array (widening convert) can
@@ -1060,6 +1134,43 @@ void BFloat16Propagation::ConstrainPositionToF32(const HloPosition& position) {
   position_queue_.push_back(position);
 }
 
+void BFloat16Propagation::ConstrainNonMixedPrecisionOpToF32(
+    HloInstruction* hlo) {
+  if (!f32_non_mixed_precision_ops_.insert(hlo).second) {
+    return;
+  }
+  ShapeUtil::ForEachSubshape(
+      hlo->shape(), [&](const Shape& subshape, const ShapeIndex& index) {
+        if (subshape.IsArray() && subshape.element_type() == F32) {
+          ConstrainPositionToF32(HloPosition{hlo, index});
+        }
+      });
+  if (hlo->opcode() != HloOpcode::kFusion) {
+    return;
+  }
+  // A fusion also pins all of its F32 operands and fused parameters: the
+  // backward pass may have marked a fused parameter BF16 because its readers
+  // only take it at low precision (a dot, say), and only the resolve pass finds
+  // out that the fusion stays F32.
+  for (int64_t i = 0; i < hlo->operand_count(); ++i) {
+    const HloInstruction* operand = hlo->operand(i);
+    HloInstruction* fused_parameter = hlo->fused_parameter(i);
+    ShapeUtil::ForEachSubshape(
+        operand->shape(), [&](const Shape& subshape, const ShapeIndex& index) {
+          if (!subshape.IsArray() || subshape.element_type() != F32) {
+            return;
+          }
+          for (const HloValue* value :
+               dataflow_->GetValueSet(operand, index).values()) {
+            if (value->shape().element_type() == F32) {
+              ConstrainValueToF32(value);
+            }
+          }
+          ConstrainPositionToF32(HloPosition{fused_parameter, index});
+        });
+  }
+}
+
 void BFloat16Propagation::PropagateFromValue(const HloValue* value) {
   for (const HloPosition& position : value->positions()) {
     ConstrainPositionToF32(position);
@@ -1068,6 +1179,12 @@ void BFloat16Propagation::PropagateFromValue(const HloValue* value) {
   if (it != value_to_inplace_outputs_.end()) {
     for (const HloPosition& position : it->second) {
       ConstrainPositionToF32(position);
+    }
+  }
+  auto non_mixed_it = value_to_non_mixed_precision_users_.find(value);
+  if (non_mixed_it != value_to_non_mixed_precision_users_.end()) {
+    for (HloInstruction* user : non_mixed_it->second) {
+      ConstrainNonMixedPrecisionOpToF32(user);
     }
   }
 }
@@ -1088,6 +1205,13 @@ void BFloat16Propagation::PropagateFromPosition(const HloPosition& position) {
   }
   if (!subshape.IsArray() || subshape.element_type() != F32) {
     return;  // Only F32 subshapes can read as F32.
+  }
+  // An F32 output leaf of a non-mixed fusion pins the whole fusion, including
+  // its other output leaves (the sibling edge). A bare op this pass keeps
+  // homogeneous is array-shaped, so its node would only pin this leaf again.
+  if (instr->opcode() == HloOpcode::kFusion &&
+      KeepsNonMixedPrecisionOpHomogeneousCached(instr)) {
+    ConstrainNonMixedPrecisionOpToF32(instr);
   }
   // The values whose AllUsersConsumeBF16 check reads this position.
   auto readers_it = use_edges_.find(position);
@@ -1162,7 +1286,23 @@ void BFloat16Propagation::PropagateF32Constraints() {
   }
 }
 
-void BFloat16Propagation::MaterializeResolvedPrecisions(HloModule* module) {
+absl::flat_hash_set<const HloComputation*>
+BFloat16Propagation::MaterializeResolvedPrecisions(HloModule* module) {
+  absl::flat_hash_set<const HloComputation*> fusions_with_reverted_ops;
+  auto record_reverted_fusion_op = [&](const HloInstruction* hlo) {
+    if (hlo->opcode() == HloOpcode::kParameter && !hlo->IsRoot()) {
+      return;
+    }
+    for (const HloComputation* comp = hlo->parent();
+         comp != nullptr && comp->IsFusionComputation();) {
+      if (!fusions_with_reverted_ops.insert(comp).second) {
+        break;
+      }
+      const HloInstruction* fusion_inst = comp->FusionInstruction();
+      comp = fusion_inst != nullptr ? fusion_inst->parent() : nullptr;
+    }
+  };
+
   for (HloComputation* computation :
        module->MakeComputationPostOrder(execution_threads_)) {
     for (HloInstruction* hlo : computation->MakeInstructionPostOrder()) {
@@ -1173,16 +1313,147 @@ void BFloat16Propagation::MaterializeResolvedPrecisions(HloModule* module) {
           return;  // Only originally-F32 positions can change to BF16.
         }
         const bool must_be_f32 = f32_positions_.contains({hlo, index});
+        const bool was_bf16 = OutputTypeAfterChange(hlo, index) == BF16;
         if (!adjusted && !bf16_pushable_positions_.contains({hlo, index})) {
           // Nothing may mark this position BF16, but an F32 push still
           // removes a BF16 mark introduced by the backward pass.
           if (must_be_f32) {
+            if (was_bf16) {
+              record_reverted_fusion_op(hlo);
+            }
             AddToOrRemoveFromBF16ChangeSet(hlo, index, F32);
           }
           return;
         }
+        if (must_be_f32 && was_bf16) {
+          record_reverted_fusion_op(hlo);
+        }
         AddToOrRemoveFromBF16ChangeSet(hlo, index, must_be_f32 ? F32 : BF16);
       });
+    }
+  }
+  return fusions_with_reverted_ops;
+}
+
+bool BFloat16Propagation::FusionParameterConsumesBF16(
+    HloInstruction* fp, const ShapeIndex& index,
+    const absl::flat_hash_set<HloPosition>& bf16_fusion_param_positions) const {
+  if (!bf16_fusion_param_positions.contains(HloPosition{fp, index})) {
+    return false;
+  }
+  const HloInstruction* enclosing_fusion = fp->parent()->FusionInstruction();
+  if (enclosing_fusion != nullptr &&
+      f32_non_mixed_precision_ops_.contains(enclosing_fusion)) {
+    return false;
+  }
+  return AllUsersConsumeBF16Impl(*fp, index, &bf16_fusion_param_positions);
+}
+
+void BFloat16Propagation::RevertPostResolveFusionInternalBF16Changes(
+    HloInstruction* fusion,
+    const absl::flat_hash_set<const HloComputation*>& fusions_with_reverted_ops,
+    absl::flat_hash_set<HloPosition>& bf16_fusion_param_positions) {
+  auto has_changes = [this](HloInstruction* inst) {
+    auto it = changes_to_bf16_.find(inst);
+    return it != changes_to_bf16_.end() && !it->second.empty();
+  };
+
+  auto operand_provides_bf16 = [&](HloInstruction* operand) {
+    if (has_changes(operand)) {
+      return true;
+    }
+    if (operand->opcode() != HloOpcode::kParameter) {
+      return false;
+    }
+    bool provides_bf16 = false;
+    ShapeUtil::ForEachSubshape(
+        operand->shape(), [&](const Shape& subshape, const ShapeIndex& index) {
+          if (!provides_bf16 && subshape.IsArray() &&
+              FusionParameterConsumesBF16(operand, index,
+                                          bf16_fusion_param_positions)) {
+            provides_bf16 = true;
+          }
+        });
+    return provides_bf16;
+  };
+
+  HloInstruction* root =
+      fusion->fused_instructions_computation()->root_instruction();
+  absl::flat_hash_set<const HloValue*> changed_root_buffers;
+
+  auto root_changes_it = changes_to_bf16_.find(root);
+  if (root_changes_it != changes_to_bf16_.end()) {
+    // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+    for (const auto& entry : root_changes_it->second) {
+      for (const HloValue* value :
+           dataflow_->GetValueSet(root, entry.second).values()) {
+        changed_root_buffers.insert(value);
+      }
+    }
+  }
+
+  auto aliases_changed_root_buffer = [this, &changed_root_buffers](
+                                         const HloInstruction* inst) {
+    bool aliasing = false;
+    ShapeUtil::ForEachSubshape(inst->shape(), [&](const Shape& subshape,
+                                                  const ShapeIndex& index) {
+      if (aliasing || subshape.element_type() != F32) {
+        return;
+      }
+      aliasing = absl::c_any_of(dataflow_->GetValueSet(inst, index).values(),
+                                IsValueIn(changed_root_buffers));
+    });
+    return aliasing;
+  };
+
+  for (HloInstruction* inst :
+       fusion->fused_instructions_computation()->MakeInstructionPostOrder()) {
+    if (inst->opcode() == HloOpcode::kParameter) {
+      continue;
+    }
+    const bool aliases_bf16_root = aliases_changed_root_buffer(inst);
+    if (inst->opcode() == HloOpcode::kFusion) {
+      bool parameter_reverted = false;
+      for (int64_t i = 0; i < inst->operand_count(); ++i) {
+        if (operand_provides_bf16(inst->mutable_operand(i))) {
+          continue;
+        }
+        HloInstruction* fused_parameter = inst->fused_parameter(i);
+        if (has_changes(fused_parameter)) {
+          changes_to_bf16_.erase(fused_parameter);
+          parameter_reverted = true;
+        }
+        ShapeUtil::ForEachSubshape(
+            fused_parameter->shape(),
+            [&](const Shape& subshape, const ShapeIndex& index) {
+              if (subshape.IsArray() &&
+                  bf16_fusion_param_positions.erase(
+                      HloPosition{fused_parameter, index}) > 0) {
+                parameter_reverted = true;
+              }
+            });
+      }
+      const bool revert_nested_fusion =
+          !aliases_bf16_root && has_changes(inst) &&
+          absl::c_none_of(inst->operands(), operand_provides_bf16);
+      if (revert_nested_fusion) {
+        changes_to_bf16_.erase(inst);
+        changes_to_bf16_.erase(inst->fused_expression_root());
+        RevertPostResolveFusionInternalBF16Changes(
+            inst, fusions_with_reverted_ops, bf16_fusion_param_positions);
+        continue;
+      }
+      if (parameter_reverted || fusions_with_reverted_ops.contains(
+                                    inst->fused_instructions_computation())) {
+        RevertPostResolveFusionInternalBF16Changes(
+            inst, fusions_with_reverted_ops, bf16_fusion_param_positions);
+      }
+    }
+    if (aliases_bf16_root || !has_changes(inst)) {
+      continue;
+    }
+    if (absl::c_none_of(inst->operands(), operand_provides_bf16)) {
+      changes_to_bf16_.erase(inst);
     }
   }
 }
@@ -1191,7 +1462,49 @@ void BFloat16Propagation::ResolveInconsistencyOfAliasingBuffers(
     HloModule* module) {
   BuildF32ConstraintGraph(module);
   PropagateF32Constraints();
-  MaterializeResolvedPrecisions(module);
+
+  // Snapshot which fusion parameter positions were marked BF16 in the backward
+  // pass before MaterializeResolvedPrecisions applies caller-side F32 pushes.
+  // A fusion parameter pushed to F32 only because its caller operand is F32
+  // still crosses the fusion boundary via an entry convert when its internal
+  // uses still consume BF16.
+  absl::flat_hash_set<HloPosition> bf16_fusion_param_positions;
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (const auto& [inst, subshape_map] : changes_to_bf16_) {
+    if (inst->opcode() == HloOpcode::kParameter &&
+        inst->parent()->IsFusionComputation()) {
+      // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+      for (const auto& [subshape, index] : subshape_map) {
+        bf16_fusion_param_positions.insert(HloPosition{inst, index});
+      }
+    }
+  }
+
+  const absl::flat_hash_set<const HloComputation*> fusions_with_reverted_ops =
+      MaterializeResolvedPrecisions(module);
+  if (fusions_with_reverted_ops.empty()) {
+    return;
+  }
+
+  // If F32 resolution reverted a non-parameter op or root inside a fusion back
+  // to F32, undo any internal BF16 changes that no longer cross the fusion
+  // boundary.
+  const std::vector<HloComputation*> computations =
+      module->MakeComputationPostOrder(execution_threads_);
+  for (auto comp_it = computations.rbegin(); comp_it != computations.rend();
+       ++comp_it) {
+    if ((*comp_it)->IsFusionComputation()) {
+      continue;
+    }
+    for (HloInstruction* inst : (*comp_it)->MakeInstructionPostOrder()) {
+      if (inst->opcode() == HloOpcode::kFusion &&
+          fusions_with_reverted_ops.contains(
+              inst->fused_instructions_computation())) {
+        RevertPostResolveFusionInternalBF16Changes(
+            inst, fusions_with_reverted_ops, bf16_fusion_param_positions);
+      }
+    }
+  }
 }
 
 absl::Status BFloat16Propagation::ResolveInconsistentFusions(
@@ -1323,14 +1636,17 @@ absl::StatusOr<bool> BFloat16Propagation::RunImpl(
   computations_visited_in_backward_pass_.clear();
   values_that_must_be_kept_as_f32_.clear();
   caller_counts_.clear();
+  visited_call_counts_.clear();
   changes_to_bf16_.clear();
   value_queue_.clear();
   position_queue_.clear();
   f32_values_.clear();
   f32_positions_.clear();
+  f32_non_mixed_precision_ops_.clear();
   included_computations_.clear();
   use_edges_.clear();
   value_to_inplace_outputs_.clear();
+  value_to_non_mixed_precision_users_.clear();
   static_f32_seed_values_.clear();
   static_f32_seed_positions_.clear();
   bf16_pushable_positions_.clear();
@@ -1339,11 +1655,25 @@ absl::StatusOr<bool> BFloat16Propagation::RunImpl(
   scan_carry_edges_.clear();
   keep_precision_unchanged_cache_.clear();
   inplace_input_output_pairs_cache_.clear();
+  non_mixed_precision_homogeneous_cache_.clear();
+  supports_mixed_precisions_cache_.clear();
   changed_ = false;
   execution_threads_ = execution_threads;
 
   auto computations_topological_order =
       module->MakeComputationPostOrder(execution_threads_);
+  // Record which computations are in scope for this run and count how many
+  // call sites each one has, so the backward pass can recognize shared callees.
+  included_computations_ = absl::flat_hash_set<const HloComputation*>(
+      computations_topological_order.begin(),
+      computations_topological_order.end());
+  for (auto computation : computations_topological_order) {
+    for (auto inst : computation->instructions()) {
+      for (auto called_comp : inst->called_computations()) {
+        ++caller_counts_[called_comp];
+      }
+    }
+  }
 
   // Before running the propagation pass, we insert copies (kConvert to the same
   // type) of F32 inputs to while loops. This prevents other uses of the same
@@ -1407,7 +1737,7 @@ absl::StatusOr<bool> BFloat16Propagation::RunImpl(
   // propagation in reverse topological order.
   for (auto comp_it = computations_topological_order.rbegin();
        comp_it != computations_topological_order.rend(); ++comp_it) {
-    if (ContainsKey(computations_visited_in_backward_pass_, *comp_it)) {
+    if (computations_visited_in_backward_pass_.contains(*comp_it)) {
       continue;
     }
     auto insts = (*comp_it)->MakeInstructionPostOrder();
@@ -1442,9 +1772,8 @@ absl::StatusOr<bool> BFloat16Propagation::RunImpl(
           inst->parent()->DeepCopyInstructionWithCustomCopier(
               inst, [&](HloInstruction* leaf, const ShapeIndex& leaf_index,
                         HloComputation* comp) {
-                if (!ContainsKey(change.second,
-                                 ShapeUtil::GetMutableSubshape(
-                                     inst->mutable_shape(), leaf_index))) {
+                if (!change.second.contains(ShapeUtil::GetMutableSubshape(
+                        inst->mutable_shape(), leaf_index))) {
                   return leaf;
                 }
                 auto converted_shape =
@@ -1563,7 +1892,7 @@ PrimitiveType BFloat16Propagation::OutputTypeAfterChange(
   if (it == changes_to_bf16_.end()) {
     return type_on_hlo;
   }
-  return ContainsKey(it->second, subshape) ? BF16 : F32;
+  return it->second.contains(subshape) ? BF16 : F32;
 }
 
 void BFloat16Propagation::AddToOrRemoveFromBF16ChangeSet(
@@ -1592,6 +1921,28 @@ bool BFloat16Propagation::ShouldKeepPrecisionUnchangedCached(
   }
   const bool result = ShouldKeepPrecisionUnchanged(inst);
   keep_precision_unchanged_cache_.emplace(inst, result);
+  return result;
+}
+
+bool BFloat16Propagation::SupportsMixedPrecisionsCached(
+    const HloInstruction* hlo) {
+  auto it = supports_mixed_precisions_cache_.find(hlo);
+  if (it != supports_mixed_precisions_cache_.end()) {
+    return it->second;
+  }
+  const bool result = bfloat16_support_->SupportsMixedPrecisions(*hlo);
+  supports_mixed_precisions_cache_.emplace(hlo, result);
+  return result;
+}
+
+bool BFloat16Propagation::KeepsNonMixedPrecisionOpHomogeneousCached(
+    const HloInstruction* hlo) {
+  auto it = non_mixed_precision_homogeneous_cache_.find(hlo);
+  if (it != non_mixed_precision_homogeneous_cache_.end()) {
+    return it->second;
+  }
+  const bool result = KeepsNonMixedPrecisionOpHomogeneous(hlo);
+  non_mixed_precision_homogeneous_cache_.emplace(hlo, result);
   return result;
 }
 

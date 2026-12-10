@@ -30,13 +30,15 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/emitters/transpose.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
 #include "xla/backends/gpu/codegen/sort.h"
+#include "xla/backends/gpu/codegen/tensor_ir/fusion.h"
+#include "xla/backends/gpu/codegen/thread_block_specialized.h"
 #include "xla/backends/gpu/codegen/triton/fusion.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/ir_emission_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/layout_util.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/shape.h"
 
@@ -106,6 +108,10 @@ std::unique_ptr<FusionInterface> GetFusionEmitter(
       return std::make_unique<TritonFusion>(analysis);
     case HloFusionAnalysis::EmitterFusionKind::kCuDnn:
       return std::make_unique<CuDnnFusion>(analysis);
+    case HloFusionAnalysis::EmitterFusionKind::kTensorIr:
+      return std::make_unique<TensorIrFusion>();
+    case HloFusionAnalysis::EmitterFusionKind::kThreadBlockSpecialized:
+      return std::make_unique<ThreadBlockSpecializedFusion>(analysis);
   }
 }
 

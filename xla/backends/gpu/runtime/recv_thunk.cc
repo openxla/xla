@@ -39,8 +39,9 @@ limitations under the License.
 #include "xla/hlo/ir/collective_op_group_mode.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/runtime/device_id.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/computation_placer.h"
+#include "xla/runtime/logical_device_id.h"
+#include "xla/service/buffer_allocation.h"
+#include "xla/service/device_assignment.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/util.h"
@@ -62,11 +63,6 @@ RecvThunk::RecvThunk(ThunkInfo thunk_info, const P2PConfig& config,
     : CollectiveThunk(Thunk::kRecv, thunk_info, {buffer}, CommunicationId(1)),
       config_(config),
       hlo_name_(instr_name) {}
-
-absl::Status RecvThunk::Initialize(const InitializeParams& params) {
-  ABSL_RETURN_IF_ERROR(CollectiveThunk::Initialize(params));
-  return absl::OkStatus();
-}
 
 absl::StatusOr<std::unique_ptr<RecvThunk>> RecvThunk::FromProto(
     ThunkInfo thunk_info, const RecvThunkProto& thunk_proto,
@@ -157,7 +153,7 @@ absl::Status RecvThunk::RunCollective(const ExecuteParams& params,
   GlobalDeviceId global_device_id = params.collective_params->global_device_id;
 
   ABSL_ASSIGN_OR_RETURN(
-      const DeviceAssignment::LogicalID current_logical_id,
+      const LogicalDeviceId current_logical_id,
       params.collective_params->device_assn->LogicalIdForDevice(
           global_device_id));
   const int64_t current_id =

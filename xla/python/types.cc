@@ -39,6 +39,7 @@ limitations under the License.
 #include "xla/layout.h"
 #include "xla/literal.h"
 #include "xla/pjrt/exceptions.h"
+#include "xla/python/bytes_dtype.h"
 #include "xla/python/ifrt/dtype.h"
 #include "xla/python/nb_numpy.h"
 #include "xla/python/pjrt_ifrt/pjrt_dtype.h"
@@ -71,6 +72,7 @@ struct CustomDtypes {
   nb_dtype float8_e4m3fnuz;
   nb_dtype float8_e5m2;
   nb_dtype float8_e5m2fnuz;
+  nb_dtype float8_e5m3fnu;
   nb_dtype float8_e8m0fnu;
   std::optional<nb_dtype> int1;
   nb_dtype int2;
@@ -103,6 +105,8 @@ const CustomDtypes& GetCustomDtypes() {
         nb_dtype::from_args(ml_dtypes.attr("float8_e4m3fnuz"));
     dtypes->float8_e5m2fnuz =
         nb_dtype::from_args(ml_dtypes.attr("float8_e5m2fnuz"));
+    dtypes->float8_e5m3fnu =
+        nb_dtype::from_args(ml_dtypes.attr("float8_e5m3fnu"));
     dtypes->float8_e8m0fnu =
         nb_dtype::from_args(ml_dtypes.attr("float8_e8m0fnu"));
     dtypes->int4 = nb_dtype::from_args(ml_dtypes.attr("int4"));
@@ -122,6 +126,11 @@ const CustomDtypes& GetCustomDtypes() {
 }  // namespace
 
 absl::StatusOr<PrimitiveType> DtypeToPrimitiveType(const nb_dtype& np_type) {
+  if (!PyArray_ISNBO(np_type.byteorder())) {
+    return InvalidArgument(
+        "Non-native byte order for NumPy dtype %s (byteorder '%c')",
+        nb::cast<absl::string_view>(nb::repr(np_type)), np_type.byteorder());
+  }
   static auto& builtin_dtypes =
       *new absl::flat_hash_map<std::tuple<char, char, int>, PrimitiveType>({
           {{'?', 'b', 1}, PRED},
@@ -175,6 +184,7 @@ absl::StatusOr<PrimitiveType> DtypeToPrimitiveType(const nb_dtype& np_type) {
     map->emplace(custom_dtypes.float8_e4m3fnuz, F8E4M3FNUZ);
     map->emplace(custom_dtypes.float8_e5m2, F8E5M2);
     map->emplace(custom_dtypes.float8_e5m2fnuz, F8E5M2FNUZ);
+    map->emplace(custom_dtypes.float8_e5m3fnu, F8E5M3FNU);
     map->emplace(custom_dtypes.float8_e8m0fnu, F8E8M0FNU);
     if (custom_dtypes.int1.has_value()) {
       map->emplace(custom_dtypes.int1.value(), S1);
@@ -266,6 +276,8 @@ absl::StatusOr<nb_dtype> PrimitiveTypeToNbDtype(PrimitiveType type) {
       return custom_dtypes.float8_e5m2;
     case F8E5M2FNUZ:
       return custom_dtypes.float8_e5m2fnuz;
+    case F8E5M3FNU:
+      return custom_dtypes.float8_e5m3fnu;
     case F8E8M0FNU:
       return custom_dtypes.float8_e8m0fnu;
       break;
@@ -363,6 +375,8 @@ absl::StatusOr<nb_dtype> IfrtDtypeToNbDtype(ifrt::DType dtype) {
       return custom_dtypes.float8_e5m2;
     case ifrt::DType::kF8E5M2FNUZ:
       return custom_dtypes.float8_e5m2fnuz;
+    case ifrt::DType::kF8E5M3FNU:
+      return custom_dtypes.float8_e5m3fnu;
     case ifrt::DType::kF8E8M0FNU:
       return custom_dtypes.float8_e8m0fnu;
     case ifrt::DType::kString:
@@ -373,6 +387,8 @@ absl::StatusOr<nb_dtype> IfrtDtypeToNbDtype(ifrt::DType dtype) {
       // and is also consistent with TensorFlow's tensor -> ndarray conversion
       // logic (see `TF_DataType_to_PyArray_TYPE`).
       return to_nb_dtype(NPY_OBJECT);
+    case ifrt::DType::kBytes:
+      return BytesDType();
     default:
       break;
   }
@@ -380,9 +396,12 @@ absl::StatusOr<nb_dtype> IfrtDtypeToNbDtype(ifrt::DType dtype) {
 }
 
 absl::StatusOr<ifrt::DType> DtypeToIfRtDType(const nb_dtype& dtype) {
-  // String does not have a corresponding XLA primitive type.
+  // String and bytes do not have a corresponding XLA primitive type.
   if (dtype.kind() == 'T') {
     return ifrt::DType(ifrt::DType::kString);
+  }
+  if (IsBytesDType(dtype)) {
+    return ifrt::DType(ifrt::DType::kBytes);
   }
   ABSL_ASSIGN_OR_RETURN(auto primitive_type, DtypeToPrimitiveType(dtype));
   return ifrt::ToDType(primitive_type);
@@ -436,6 +455,7 @@ const NumpyScalarTypes& GetNumpyScalarTypes() {
     dtypes->np_float8_e5m2 = nb::object(ml_dtypes.attr("float8_e5m2"));
     dtypes->np_float8_e4m3fnuz = nb::object(ml_dtypes.attr("float8_e4m3fnuz"));
     dtypes->np_float8_e5m2fnuz = nb::object(ml_dtypes.attr("float8_e5m2fnuz"));
+    dtypes->np_float8_e5m3fnu = nb::object(ml_dtypes.attr("float8_e5m3fnu"));
     dtypes->np_float8_e8m0fnu = nb::object(ml_dtypes.attr("float8_e8m0fnu"));
     dtypes->np_float16 = nb::object(numpy.attr("float16"));
     dtypes->np_float32 = nb::object(numpy.attr("float32"));
@@ -537,17 +557,14 @@ absl::StatusOr<nb::object> LiteralToPython(
   xla::Literal& m = *literal;
   if (m.shape().IsTuple()) {
     std::vector<Literal> elems = m.DecomposeTuple();
-    std::vector<nb::object> arrays(elems.size());
+    nb::tuple_builder result(elems.size());
     for (int i = 0; i < elems.size(); ++i) {
       ABSL_ASSIGN_OR_RETURN(
-          arrays[i],
+          nb::object array,
           LiteralToPython(std::make_unique<Literal>(std::move(elems[i]))));
+      result.put(std::move(array));
     }
-    nb::tuple result = nb::steal<nb::tuple>(PyTuple_New(elems.size()));
-    for (int i = 0; i < elems.size(); ++i) {
-      PyTuple_SET_ITEM(result.ptr(), i, arrays[i].release().ptr());
-    }
-    return result;
+    return result.commit();
   }
   TF_RET_CHECK(m.shape().IsArray());
 
@@ -560,11 +577,11 @@ absl::StatusOr<nb::object> LiteralToPython(
 }
 
 nb::tuple MutableSpanToNbTuple(absl::Span<nb::object> xs) {
-  nb::tuple out = nb::steal<nb::tuple>(PyTuple_New(xs.size()));
-  for (int i = 0; i < xs.size(); ++i) {
-    PyTuple_SET_ITEM(out.ptr(), i, xs[i].release().ptr());
+  nb::tuple_builder out(xs.size());
+  for (nb::object& x : xs) {
+    out.put(std::move(x));
   }
-  return out;
+  return out.commit();
 }
 
 std::optional<CastToArrayResult> CastToArray(nb::handle h) {

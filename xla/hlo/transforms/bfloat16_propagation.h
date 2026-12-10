@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/linked_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -62,6 +63,26 @@ namespace xla {
 // specification in terms of mixed precision, so the backend may not support an
 // HLO that has mixed precision produced by this pass. To address this issue,
 // run FloatNormalization with the same FloatSupport after this pass.
+//
+// FloatNormalization cannot always do that for an op whose
+// FloatSupport::SupportsMixedPrecisions is false. It skips kFusion (and a few
+// other opcodes, such as bitcast and bitcast-convert) entirely. For any other
+// bare op it only converts the *operands* down to BF16 when the op has no
+// called computations and FloatSupport::CanConvertOperandToLowPrecision holds
+// for every operand; otherwise it restores the F32 output.
+// This pass therefore keeps two kinds of non-mixed ops homogeneous itself (see
+// KeepsNonMixedPrecisionOpHomogeneous): fusions, and array-shaped bare ops
+// without called computations that have an F32/BF16 operand and an operand
+// FloatNormalization could not convert (such as a gather's integer indices).
+// If this pass left such a bare op mixed, FloatNormalization would only flip
+// it back to F32, or leave it mixed if it skips the opcode. Either kind only
+// becomes BF16 together with all of its F32 operands, and if any F32 output
+// leaf of a non-mixed fusion must stay F32, so must all of its F32 output
+// leaves, operands and fused parameters (see
+// ConstrainNonMixedPrecisionOpToF32). So this pass never introduces mixed
+// precision in a non-mixed fusion. Every other non-mixed op is deliberately
+// left to FloatNormalization, which converts the operands of an op like an
+// all-gather, so that the op itself still runs in BF16.
 //
 // 2) In general, mixed precision may break the assumptions of some other HLO
 // passes even if the specific backend supports the individual HLOs. Such
@@ -165,6 +186,10 @@ class BFloat16Propagation : public HloModulePass {
   void DetermineAsyncComputationsPrecision(HloInstruction* async_start);
 
   // Special handling in the opportunity-finding pass for called computations.
+  // When a callee is shared across multiple kCall sites, it is visited once
+  // after its last caller without cloning (which would invalidate dataflow_);
+  // whenever callers disagree on an output or parameter precision, the wider
+  // precision (F32) always wins over BF16.
   //
   // Precondition: hlo->opcode() == kCall
   void DetermineCalledComputationsPrecision(HloInstruction* call);
@@ -183,12 +208,17 @@ class BFloat16Propagation : public HloModulePass {
   // Functions called by the final inconsistency resolving pass.
   //
   // The resolving pass runs a single BFS over the F32 constraint graph. Its
-  // nodes are the HLO values and positions of the module; an edge u -> v
-  // means "if u must be F32, then v must be F32":
-  //  * A value constrains its positions and the in-place output positions
-  //    aliased with it.
+  // nodes are the HLO values and positions of the module, plus one op node per
+  // instruction KeepsNonMixedPrecisionOpHomogeneous holds for, since such an op
+  // is homogeneous as a whole. An edge u -> v means "if u must be F32, then v
+  // must be F32":
+  //  * A value constrains its positions, the in-place output positions
+  //    aliased with it, and the op nodes of its users.
   //  * A position constrains the values whose AllUsersConsumeBF16 check
-  //    reads it, and the F32 values it aliases.
+  //    reads it, and the F32 values it aliases. An F32 output leaf of a fusion
+  //    also constrains the fusion's op node, if it has one.
+  //  * An op node constrains the op's F32 output leaves and, for a fusion, its
+  //    F32 operand values and fused parameters.
   //  * A call site position constrains the same position of the roots it
   //    calls; an operand position constrains the same position of the
   //    parameters called with it. These edges are called pushes.
@@ -249,6 +279,12 @@ class BFloat16Propagation : public HloModulePass {
   void ConstrainValueToF32(const HloValue* value);
   void ConstrainPositionToF32(const HloPosition& position);
 
+  // Records that `hlo`'s op node must be F32 and, the first time, follows its
+  // edges right away: constrains every F32 output leaf of `hlo` and, for a
+  // fusion, every F32 operand value and fused parameter. Requires
+  // KeepsNonMixedPrecisionOpHomogeneous(hlo).
+  void ConstrainNonMixedPrecisionOpToF32(HloInstruction* hlo);
+
   // Constrains the targets of the dequeued node's outgoing edges.
   void PropagateFromValue(const HloValue* value);
   void PropagateFromPosition(const HloPosition& position);
@@ -259,7 +295,25 @@ class BFloat16Propagation : public HloModulePass {
   void PushAcrossCallBoundaries(const HloPosition& position);
 
   // Makes every adjustable F32 position BF16 iff the BFS did not reach it.
-  void MaterializeResolvedPrecisions(HloModule* module);
+  // Returns the fusion computations (and any enclosing fusion computations)
+  // where a non-parameter op or root had a tentative BF16 mark reverted to F32.
+  absl::flat_hash_set<const HloComputation*> MaterializeResolvedPrecisions(
+      HloModule* module);
+
+  // Returns whether fusion parameter `fp` at `index` was marked BF16 in the
+  // backward pass and all of its internal uses and root aliases inside its
+  // fusion still consume BF16 after F32 constraint resolution.
+  bool FusionParameterConsumesBF16(HloInstruction* fp, const ShapeIndex& index,
+                                   const absl::flat_hash_set<HloPosition>&
+                                       bf16_fusion_param_positions) const;
+
+  // Reverts fusion-internal BF16 changes that no longer cross the fusion
+  // boundary after F32 constraint resolution reverted an internal op or root.
+  void RevertPostResolveFusionInternalBF16Changes(
+      HloInstruction* fusion,
+      const absl::flat_hash_set<const HloComputation*>&
+          fusions_with_reverted_ops,
+      absl::flat_hash_set<HloPosition>& bf16_fusion_param_positions);
 
   // ***************************
   // Functions called after changes in changes_to_bf16_ are applied.
@@ -289,9 +343,16 @@ class BFloat16Propagation : public HloModulePass {
   // Functions called and state used by two or more passes.
 
   // Returns whether all uses of the given HloInstruction can consume BF16
-  // input.
+  // input. When `bf16_fusion_param_positions` is non-null, evaluates a fusion
+  // parameter after F32 constraint resolution by checking root aliases and
+  // recursing into nested fusion parameters rather than reading caller-pushed
+  // parameter marks.
   bool AllUsersConsumeBF16(const HloInstruction& hlo,
                            const ShapeIndex& index) const;
+  bool AllUsersConsumeBF16Impl(const HloInstruction& hlo,
+                               const ShapeIndex& index,
+                               const absl::flat_hash_set<HloPosition>*
+                                   bf16_fusion_param_positions) const;
 
   // Memoized ShouldKeepPrecisionUnchanged. Valid while shapes are
   // unmutated; the loop that applies changes_to_bf16_ in RunImpl must call
@@ -301,6 +362,20 @@ class BFloat16Propagation : public HloModulePass {
   // Memoized AliasInfo::GetInPlaceInputOutputPairs.
   const std::vector<std::pair<HloOperandIndex, ShapeIndex>>&
   GetInPlaceInputOutputPairsCached(const HloInstruction* hlo);
+
+  // Returns whether this pass, rather than a subsequent FloatNormalization, is
+  // responsible for keeping `hlo`'s F32/BF16 operands and outputs at one
+  // precision; see the class comment.
+  bool KeepsNonMixedPrecisionOpHomogeneous(const HloInstruction* hlo);
+
+  // Memoized FloatSupport::SupportsMixedPrecisions. Valid while the module is
+  // unmutated. A backend's SupportsMixedPrecisions can walk a whole fused
+  // computation, so caching avoids repeated traversals across passes.
+  bool SupportsMixedPrecisionsCached(const HloInstruction* hlo);
+
+  // Memoized KeepsNonMixedPrecisionOpHomogeneous. Valid while shapes are
+  // unmutated.
+  bool KeepsNonMixedPrecisionOpHomogeneousCached(const HloInstruction* hlo);
 
   // The output element type of the HLO at the given shape index after changes
   // in changes_to_bf16_ are applied.
@@ -323,11 +398,13 @@ class BFloat16Propagation : public HloModulePass {
   absl::flat_hash_set<const HloComputation*> included_computations_;
 
   // BFS state: the nodes that must be F32, and the queues of nodes whose
-  // edges have not been followed yet.
+  // edges have not been followed yet. Op nodes are not queued:
+  // ConstrainNonMixedPrecisionOpToF32 follows their edges right away.
   std::deque<const HloValue*> value_queue_;
   std::deque<HloPosition> position_queue_;
   absl::flat_hash_set<const HloValue*> f32_values_;
   absl::flat_hash_set<HloPosition> f32_positions_;
+  absl::flat_hash_set<const HloInstruction*> f32_non_mixed_precision_ops_;
 
   // Position -> values whose AllUsersConsumeBF16 check reads it (see
   // AddEdgesForUse).
@@ -336,6 +413,11 @@ class BFloat16Propagation : public HloModulePass {
   // Value -> in-place output positions aliased with it.
   absl::flat_hash_map<const HloValue*, std::vector<HloPosition>>
       value_to_inplace_outputs_;
+
+  // Value -> its users for which KeepsNonMixedPrecisionOpHomogeneous is true,
+  // whose op nodes it constrains.
+  absl::flat_hash_map<const HloValue*, std::vector<HloInstruction*>>
+      value_to_non_mixed_precision_users_;
 
   // The BFS seeds. A value: defining position unmarked and not pushable, a
   // statically failing use, or pinned by the backward pass. A position:
@@ -370,9 +452,22 @@ class BFloat16Propagation : public HloModulePass {
                       std::vector<std::pair<HloOperandIndex, ShapeIndex>>>
       inplace_input_output_pairs_cache_;
 
+  // Cache for KeepsNonMixedPrecisionOpHomogeneousCached. Valid while the
+  // module is unmutated.
+  absl::flat_hash_map<const HloInstruction*, bool>
+      non_mixed_precision_homogeneous_cache_;
+
+  // Cache for SupportsMixedPrecisionsCached. Valid while the module is
+  // unmutated.
+  absl::flat_hash_map<const HloInstruction*, bool>
+      supports_mixed_precisions_cache_;
+
   // Mapping from each HloComputation to the number of callers to it in the
   // module. Populated at the beginning of this pass.
   absl::flat_hash_map<const HloComputation*, int64_t> caller_counts_;
+
+  // Number of kCall sites visited so far per callee in the backward pass.
+  absl::flat_hash_map<const HloComputation*, int64_t> visited_call_counts_;
 
   // We first store the potential F32-to-BF16 changes to changes_to_bf16_, which
   // are subject to further adjustment, then finally applied to the HLOs. This
@@ -381,7 +476,10 @@ class BFloat16Propagation : public HloModulePass {
   //
   // For each HloInstruction, changes_to_bf16_ stores the affected buffers in
   // the output as a map from in-place pointers to subshapes to shape indices.
-  absl::flat_hash_map<HloInstruction*, absl::flat_hash_map<Shape*, ShapeIndex>>
+  // Use linked_hash_map so applying changes in RunImpl() is deterministic
+  // (insertion order) rather than depending on pointer hash-map iteration.
+  absl::linked_hash_map<HloInstruction*,
+                        absl::flat_hash_map<Shape*, ShapeIndex>>
       changes_to_bf16_;
 
   // Whether the last processed HLO module has been changed by this pass.

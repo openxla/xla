@@ -128,6 +128,37 @@ TEST_F(ComputationPartitionerTest, SimpleConcatenate) {
   EXPECT_THAT(computation.subgraphs(), SizeIs(1));
 }
 
+TEST_F(ComputationPartitionerTest, SubgraphNamesAreUniqueAfterSanitization) {
+  // `dynamic-slice.4` and `dynamic_slice.4` both sanitize to `dynamic_slice_4`.
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    HloModule test_module
+    fused_computation {
+      %p0 = f32[8] parameter(0)
+      %p1 = s32[] parameter(1)
+      %p2 = s32[] parameter(2)
+      %dynamic-slice.4 = f32[1] dynamic-slice(%p0, %p1), dynamic_slice_sizes={1}
+      %dynamic_slice.4 = f32[1] dynamic-slice(%p0, %p2), dynamic_slice_sizes={1}
+      ROOT %concat = f32[2] concatenate(%dynamic-slice.4, %dynamic_slice.4),
+          dimensions={0}
+    })"));
+
+  auto* fusion = module->GetComputationWithName("fused_computation");
+  ASSERT_NE(fusion, nullptr);
+  PartitionedComputation computation(
+      fusion, &mlir_context_, [](const HloInstruction* instr) {
+        return instr->opcode() == HloOpcode::kDynamicSlice;
+      });
+
+  EXPECT_EQ(computation
+                .FindSubgraph(fusion->GetInstructionWithName("dynamic-slice.4"))
+                .name,
+            "fused_computation_dynamic_slice_4_1");
+  EXPECT_EQ(computation
+                .FindSubgraph(fusion->GetInstructionWithName("dynamic_slice.4"))
+                .name,
+            "fused_computation_dynamic_slice_4");
+}
+
 TEST_F(ComputationPartitionerTest, DiamondConcatenate) {
   auto module = ParseAndReturnVerifiedModule(R"(
     HloModule test_module
@@ -502,6 +533,38 @@ TEST_F(ComputationPartitionerTest, ScaleAndTranslateSamplerE2ETest) {
   ASSERT_NE(fusion, nullptr);
   PartitionedComputation computation(fusion, &mlir_context_);
   EXPECT_EQ(computation.subgraphs().size(), 1);
+}
+
+TEST_F(ComputationPartitionerTest, EmbeddedComputationSubgraphWithIndexRanges) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    HloModule test_module
+    compare {
+      p0 = s32[] parameter(0)
+      p1 = s32[] parameter(1)
+      bcast = s32[3] broadcast(p0), dimensions={}
+      c = s32[1] constant({1})
+      dus = s32[3] dynamic-update-slice(bcast, c, p1)
+      slice0 = s32[1] slice(dus), slice={[0:1]}
+      slice1 = s32[1] slice(dus), slice={[1:2]}
+      v0 = s32[] reshape(slice0)
+      v1 = s32[] reshape(slice1)
+      ROOT lt = pred[] compare(v0, v1), direction=LT
+    }
+    ENTRY main {
+      x = s32[4] parameter(0)
+      ROOT sorted = s32[4] sort(x), dimensions={0}, to_apply=compare
+    })"));
+
+  auto* compare = module->GetComputationWithName("compare");
+  ASSERT_NE(compare, nullptr);
+  PartitionedComputation computation(compare, &mlir_context_);
+  mlir::ImplicitLocOpBuilder builder(mlir::UnknownLoc::get(&mlir_context_),
+                                     &mlir_context_);
+  const auto& dus_subgraph =
+      computation.FindSubgraph(compare->GetInstructionWithName("dus"));
+  EXPECT_EQ(PrintAndErase(CreateSubgraphMlirFunction(dus_subgraph, builder)),
+            "func.func private @compare_dus(i32, i32, "
+            "index {xla.range = [0 : index, 2 : index]}) -> i32");
 }
 
 }  // namespace

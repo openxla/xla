@@ -36,18 +36,18 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_executor.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/backends/gpu/runtime/while_loop.h"
-#include "xla/backends/gpu/transforms/dynamic_slice_fusion.h"
 #include "xla/comparison_util.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/buffer_allocations.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/command_buffer.h"
@@ -176,10 +176,10 @@ std::string DynamicSliceFusionV2Thunk::ToString(int indent) const {
 
 absl::Status DynamicSliceFusionV2Thunk::Prepare(const PrepareParams& params) {
   if (!params.buffer_allocations) {
-    if (command_executor_.has_value()) {
-      ABSL_RETURN_IF_ERROR(command_executor_->Prepare(params));
+    if (!executor_.thunks().empty() || !command_executor_.has_value()) {
+      return executor_.Prepare(params);
     }
-    return executor_.Prepare(params);
+    return command_executor_->Prepare(params);
   }
 
   // Embedded thunks and commands use synthetic embedded allocation indices
@@ -193,19 +193,19 @@ absl::Status DynamicSliceFusionV2Thunk::Prepare(const PrepareParams& params) {
   PrepareParams embedded_params = params;
   embedded_params.buffer_allocations = &embedded_allocs;
 
-  if (command_executor_.has_value()) {
-    ABSL_RETURN_IF_ERROR(command_executor_->Prepare(embedded_params));
+  if (!executor_.thunks().empty() || !command_executor_.has_value()) {
+    return executor_.Prepare(embedded_params);
   }
-  return executor_.Prepare(embedded_params);
+  return command_executor_->Prepare(embedded_params);
 }
 
 absl::Status DynamicSliceFusionV2Thunk::Initialize(
     const InitializeParams& params) {
   if (!params.buffer_allocations) {
-    if (command_executor_.has_value()) {
-      ABSL_RETURN_IF_ERROR(command_executor_->Initialize(params));
+    if (!executor_.thunks().empty() || !command_executor_.has_value()) {
+      return executor_.Initialize(params);
     }
-    return executor_.Initialize(params);
+    return command_executor_->Initialize(params);
   }
 
   // Embedded thunks and commands use synthetic embedded allocation indices
@@ -219,10 +219,10 @@ absl::Status DynamicSliceFusionV2Thunk::Initialize(
   InitializeParams embedded_params = params;
   embedded_params.buffer_allocations = &embedded_allocs;
 
-  if (command_executor_.has_value()) {
-    ABSL_RETURN_IF_ERROR(command_executor_->Initialize(embedded_params));
+  if (!executor_.thunks().empty() || !command_executor_.has_value()) {
+    return executor_.Initialize(embedded_params);
   }
-  return executor_.Initialize(embedded_params);
+  return command_executor_->Initialize(embedded_params);
 }
 
 absl::Status DynamicSliceFusionV2Thunk::VerifyBufferAssignment(
@@ -544,8 +544,7 @@ using OffsetExprProto = DynamicSliceFusionThunkProto::OffsetExprProto;
 
 static OffsetExprProto::Kind OffsetExprKindToProto(const Offset::Expr& expr) {
   return std::visit(
-      [](const auto& e) -> OffsetExprProto::Kind {
-        using T = std::decay_t<decltype(e)>;
+      []<typename T>(const T& e) -> OffsetExprProto::Kind {
         if constexpr (std::is_same_v<T, Offset::Expr::Constant>) {
           return OffsetExprProto::CONSTANT;
         } else if constexpr (std::is_same_v<T, Offset::Expr::Parameter>) {
@@ -556,6 +555,14 @@ static OffsetExprProto::Kind OffsetExprKindToProto(const Offset::Expr& expr) {
           return OffsetExprProto::SUBTRACT;
         } else if constexpr (std::is_same_v<T, Offset::Expr::Multiply>) {
           return OffsetExprProto::MULTIPLY;
+        } else if constexpr (std::is_same_v<T, Offset::Expr::Divide>) {
+          return OffsetExprProto::DIVIDE;
+        } else if constexpr (std::is_same_v<T, Offset::Expr::Remainder>) {
+          return OffsetExprProto::REMAINDER;
+        } else if constexpr (std::is_same_v<T, Offset::Expr::Minimum>) {
+          return OffsetExprProto::MINIMUM;
+        } else if constexpr (std::is_same_v<T, Offset::Expr::Maximum>) {
+          return OffsetExprProto::MAXIMUM;
         } else if constexpr (std::is_same_v<T, Offset::Expr::Compare>) {
           return OffsetExprProto::COMPARE;
         } else if constexpr (std::is_same_v<T, Offset::Expr::Select>) {
@@ -612,8 +619,7 @@ static OffsetExprProto OffsetExprToProto(const Offset::Expr& expr) {
   OffsetExprProto proto;
   proto.set_kind(OffsetExprKindToProto(expr));
   std::visit(
-      [&](const auto& e) {
-        using T = std::decay_t<decltype(e)>;
+      [&]<typename T>(const T& e) {
         if constexpr (std::is_same_v<T, Offset::Expr::Constant>) {
           proto.set_value(e.value);
         } else if constexpr (std::is_same_v<T, Offset::Expr::Parameter>) {
@@ -668,6 +674,18 @@ static absl::StatusOr<Offset::Expr> OffsetExprFromProto(
     case OffsetExprProto::MULTIPLY:
       ABSL_RETURN_IF_ERROR(VerifyOperandCount(proto, 2));
       return Offset::Multiply(std::move(args[0]), std::move(args[1]));
+    case OffsetExprProto::DIVIDE:
+      ABSL_RETURN_IF_ERROR(VerifyOperandCount(proto, 2));
+      return Offset::Divide(std::move(args[0]), std::move(args[1]));
+    case OffsetExprProto::REMAINDER:
+      ABSL_RETURN_IF_ERROR(VerifyOperandCount(proto, 2));
+      return Offset::Remainder(std::move(args[0]), std::move(args[1]));
+    case OffsetExprProto::MINIMUM:
+      ABSL_RETURN_IF_ERROR(VerifyOperandCount(proto, 2));
+      return Offset::Minimum(std::move(args[0]), std::move(args[1]));
+    case OffsetExprProto::MAXIMUM:
+      ABSL_RETURN_IF_ERROR(VerifyOperandCount(proto, 2));
+      return Offset::Maximum(std::move(args[0]), std::move(args[1]));
     case OffsetExprProto::COMPARE: {
       ABSL_RETURN_IF_ERROR(VerifyOperandCount(proto, 2));
       ABSL_ASSIGN_OR_RETURN(

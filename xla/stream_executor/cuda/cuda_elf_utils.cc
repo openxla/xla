@@ -253,42 +253,86 @@ std::optional<ParsedCudaElf> ParseCudaElf(absl::Span<const uint8_t> candidate) {
   return parsed;
 }
 
+// Iterates over all entries in a CUDA fatbinary container, invoking
+// `callback(entry)` for each valid entry until the container ends or a
+// malformed entry is encountered. Returns false if `fatbin` does not start with
+// a valid fatbinary header whose header_size fits within `fatbin`.
+template <typename Callback>
+bool ForEachFatEntry(absl::Span<const uint8_t> fatbin, Callback&& callback) {
+  std::optional<FatHeader> fat_header = ParseFatHeader(fatbin);
+  if (!fat_header.has_value() || fat_header->header_size > fatbin.size()) {
+    return false;
+  }
+  const size_t header_size = static_cast<size_t>(fat_header->header_size);
+  const size_t entries_size = std::min(
+      static_cast<size_t>(fat_header->fat_size), fatbin.size() - header_size);
+  absl::Span<const uint8_t> entries = fatbin.subspan(header_size, entries_size);
+
+  while (!entries.empty()) {
+    std::optional<ParsedFatEntry> entry = ParseFatEntry(entries);
+    if (!entry.has_value() || entry->total_size == 0) {
+      break;
+    }
+    callback(*entry);
+    entries = entries.subspan(entry->total_size);
+  }
+  return true;
+}
+
+CudaComputeCapability::FeatureExtension DecodeFatbinFeatureExtension(
+    uint64_t flags) {
+  if ((flags & kFatbinFlagAccelerated) != 0) {
+    return CudaComputeCapability::FeatureExtension::kAcceleratedFeatures;
+  }
+  if ((flags & kFatbinFlagFamilyCompatible) != 0) {
+    return CudaComputeCapability::FeatureExtension::kFamilyCompatibleFeatures;
+  }
+  return CudaComputeCapability::FeatureExtension::kNone;
+}
+
+std::optional<CudaComputeCapability> ParseFatEntryComputeCapability(
+    const FatEntryHeader& header) {
+  if (header.arch < 10) {
+    return std::nullopt;
+  }
+  return CudaComputeCapability(static_cast<int>(header.arch / 10),
+                               static_cast<int>(header.arch % 10),
+                               DecodeFatbinFeatureExtension(header.flags));
+}
+
 // Result of parsing the entries within a CUDA fatbinary container.
 struct FatbinContainerEntries {
   std::vector<ParsedCudaElf> elfs;
   std::vector<std::string> compressed_archs;
 };
 
-// Iterates through all entries in a fatbinary container entries region,
-// collecting valid CUDA ELF images and names of compressed architectures.
-FatbinContainerEntries ParseContainerEntries(
-    absl::Span<const uint8_t> entries) {
+// Iterates through all entries in a fatbinary container, collecting valid CUDA
+// ELF images and names of compressed architectures.
+FatbinContainerEntries ParseContainerEntries(absl::Span<const uint8_t> fatbin) {
   FatbinContainerEntries result;
-  while (!entries.empty()) {
-    std::optional<ParsedFatEntry> entry = ParseFatEntry(entries);
-    if (!entry.has_value() || entry->total_size == 0) {
-      break;
+  ForEachFatEntry(fatbin, [&](const ParsedFatEntry& entry) {
+    if (entry.header.kind != kFatbinKindElf &&
+        entry.header.kind != kFatbinKindElfAlt) {
+      return;
     }
-
-    if (entry->header.kind == kFatbinKindElf ||
-        entry->header.kind == kFatbinKindElfAlt) {
-      if ((entry->header.flags & kFatbinFlagCompressed) != 0 ||
-          entry->header.compressed_size != 0) {
-        std::string comp_arch = absl::StrFormat("sm_%d", entry->header.arch);
-        if (absl::c_find(result.compressed_archs, comp_arch) ==
-            result.compressed_archs.end()) {
-          result.compressed_archs.push_back(comp_arch);
-        }
-      } else if (IsCudaElf(entry->payload)) {
-        std::optional<ParsedCudaElf> elf = ParseCudaElf(entry->payload);
-        if (elf.has_value()) {
-          result.elfs.push_back(*elf);
-        }
+    if ((entry.header.flags & kFatbinFlagCompressed) != 0 ||
+        entry.header.compressed_size != 0) {
+      std::optional<CudaComputeCapability> entry_cc =
+          ParseFatEntryComputeCapability(entry.header);
+      std::string comp_arch = entry_cc.has_value()
+                                  ? entry_cc->GetPtxAsTargetName()
+                                  : absl::StrFormat("sm_%d", entry.header.arch);
+      if (absl::c_find(result.compressed_archs, comp_arch) ==
+          result.compressed_archs.end()) {
+        result.compressed_archs.push_back(std::move(comp_arch));
+      }
+    } else if (IsCudaElf(entry.payload)) {
+      std::optional<ParsedCudaElf> elf = ParseCudaElf(entry.payload);
+      if (elf.has_value()) {
+        result.elfs.push_back(*elf);
       }
     }
-
-    entries = entries.subspan(entry->total_size);
-  }
+  });
   return result;
 }
 
@@ -326,19 +370,11 @@ absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArch(
   if (IsFatbin(fatbin)) {
     // 1. CUDA fatbinary container. All target architectures for this
     // compilation unit are stored as entries within this single container.
-    auto fat_header = ParseFatHeader(fatbin);
-    if (fat_header.has_value() && fat_header->header_size <= fatbin.size()) {
-      const size_t header_size = static_cast<size_t>(fat_header->header_size);
-      const size_t payload_size = static_cast<size_t>(fat_header->fat_size);
-      const size_t entries_size =
-          std::min(payload_size, fatbin.size() - header_size);
-      FatbinContainerEntries container =
-          ParseContainerEntries(fatbin.subspan(header_size, entries_size));
-      compressed_archs = std::move(container.compressed_archs);
-      for (const ParsedCudaElf& elf : container.elfs) {
-        if (update_best_matching_cubin(elf)) {
-          return *best_cubin;
-        }
+    FatbinContainerEntries container = ParseContainerEntries(fatbin);
+    compressed_archs = std::move(container.compressed_archs);
+    for (const ParsedCudaElf& elf : container.elfs) {
+      if (update_best_matching_cubin(elf)) {
+        return *best_cubin;
       }
     }
   } else if (IsCudaElf(fatbin)) {
@@ -379,6 +415,44 @@ absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArch(
   return absl::NotFoundError(absl::StrFormat(
       "No CUBIN for %s found in fatbinary. Found architectures: [%s].",
       cc.GetPtxAsTargetName(), absl::StrJoin(found_archs, ", ")));
+}
+
+namespace {
+
+template <typename KindPredicate>
+absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinArchsByKind(
+    absl::Span<const uint8_t> fatbin, KindPredicate&& matches_kind) {
+  std::vector<CudaComputeCapability> archs;
+  const bool valid = ForEachFatEntry(fatbin, [&](const ParsedFatEntry& entry) {
+    if (!matches_kind(entry.header.kind)) {
+      return;
+    }
+    std::optional<CudaComputeCapability> cc =
+        ParseFatEntryComputeCapability(entry.header);
+    if (cc.has_value() && absl::c_find(archs, *cc) == archs.end()) {
+      archs.push_back(*cc);
+    }
+  });
+  if (!valid) {
+    return absl::InvalidArgumentError(
+        "Input is not a valid CUDA fatbinary container");
+  }
+  return archs;
+}
+
+}  // namespace
+
+absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinPtxArchs(
+    absl::Span<const uint8_t> fatbin) {
+  return ParseFatbinArchsByKind(
+      fatbin, [](uint16_t kind) { return kind == kFatbinKindPtx; });
+}
+
+absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinCubinArchs(
+    absl::Span<const uint8_t> fatbin) {
+  return ParseFatbinArchsByKind(fatbin, [](uint16_t kind) {
+    return kind == kFatbinKindElf || kind == kFatbinKindElfAlt;
+  });
 }
 
 namespace {
@@ -521,10 +595,11 @@ absl::StatusOr<CudaKernelFuncAttributes> ParseFuncAttributesFromCubin(
 
   const size_t section_table_bytes =
       static_cast<size_t>(header.e_shnum) * sizeof(Elf64_Shdr);
+  // Section headers are read via std::memcpy below, so e_shoff does not need
+  // 8-byte alignment (e.g. CUDA 13.5 ptxas can emit e_shoff % 8 == 2).
   if (header.e_shentsize != sizeof(Elf64_Shdr) ||
       header.e_shstrndx >= header.e_shnum || header.e_shoff > cubin.size() ||
-      section_table_bytes > cubin.size() - header.e_shoff ||
-      header.e_shoff % alignof(Elf64_Shdr) != 0) {
+      section_table_bytes > cubin.size() - header.e_shoff) {
     return absl::InvalidArgumentError("CUBIN has an invalid section table");
   }
 

@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
@@ -564,6 +565,129 @@ TEST_F(HostOffloadUtilsTest, SortTupleSuccessorsAndPredecessorsTest) {
   std::vector<InstructionAndShapeIndex> expected_pred_sort1 = {
       InstructionAndShapeIndex(main_p1, {})};
   EXPECT_EQ(pred_sort1, expected_pred_sort1);
+}
+
+TEST_F(HostOffloadUtilsTest,
+       CustomCallTupleAliasingSuccessorsAndPredecessorsTest) {
+  absl::string_view hlo_string = R"hlo(
+    HloModule my_module
+    ENTRY main {
+      dev_param = s32[1,128] parameter(0)
+      host_param = s32[4,1,128] parameter(1)
+      cc = (s32[1,128], s32[4,1,128]) custom-call(dev_param, host_param),
+          custom_call_target="tpu_custom_call",
+          output_to_operand_aliasing={{0}: (0, {}), {1}: (1, {})}
+      gte0 = s32[1,128] get-tuple-element(cc), index=0
+      ROOT gte1 = s32[4,1,128] get-tuple-element(cc), index=1
+    }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  std::unique_ptr<CallGraph> call_graph = CallGraph::Build(module.get());
+  HloInstruction* host_param = FindInstruction(module.get(), "host_param");
+  ASSERT_NE(host_param, nullptr);
+  HloInstruction* cc = FindInstruction(module.get(), "cc");
+  ASSERT_NE(cc, nullptr);
+  HloInstruction* gte1 = FindInstruction(module.get(), "gte1");
+  ASSERT_NE(gte1, nullptr);
+
+  // Successor of host_param (operand 1) is {cc, {1}}, not {cc, {}}.
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<InstructionAndShapeIndex> succ_host,
+      GetSuccessors(InstructionAndShapeIndex(host_param, {}), *call_graph));
+  EXPECT_THAT(succ_host, ElementsAre(InstructionAndShapeIndex(cc, {1})));
+
+  // Successor of {cc, {1}} is gte1 with shape_index {}, not gte0.
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<InstructionAndShapeIndex> succ_cc1,
+      GetSuccessors(InstructionAndShapeIndex(cc, {1}), *call_graph));
+  EXPECT_THAT(succ_cc1, ElementsAre(InstructionAndShapeIndex(gte1, {})));
+
+  // Predecessor of {cc, {1}} is {host_param, {}}.
+  std::vector<InstructionAndShapeIndex> pred_cc1 =
+      GetPredecessors(InstructionAndShapeIndex(cc, {1}), *call_graph);
+  EXPECT_THAT(pred_cc1, ElementsAre(InstructionAndShapeIndex(host_param, {})));
+}
+
+TEST_F(HostOffloadUtilsTest,
+       CustomCallNonTupleAliasingSuccessorsAndPredecessorsTest) {
+  absl::string_view hlo_string = R"hlo(
+    HloModule my_module
+    ENTRY main {
+      host_param = s32[4,1,128] parameter(0)
+      ROOT cc = s32[4,1,128] custom-call(host_param),
+          custom_call_target="tpu_custom_call",
+          output_to_operand_aliasing={{}: (0, {})}
+    }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  std::unique_ptr<CallGraph> call_graph = CallGraph::Build(module.get());
+  HloInstruction* host_param = FindInstruction(module.get(), "host_param");
+  ASSERT_NE(host_param, nullptr);
+  HloInstruction* cc = FindInstruction(module.get(), "cc");
+  ASSERT_NE(cc, nullptr);
+
+  // Successor of host_param (non-tuple aliased output) is {cc, {}}.
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<InstructionAndShapeIndex> succ_host,
+      GetSuccessors(InstructionAndShapeIndex(host_param, {}), *call_graph));
+  EXPECT_THAT(succ_host, ElementsAre(InstructionAndShapeIndex(cc, {})));
+
+  // Predecessor of {cc, {}} is {host_param, {}}.
+  std::vector<InstructionAndShapeIndex> pred_cc =
+      GetPredecessors(InstructionAndShapeIndex(cc, {}), *call_graph);
+  EXPECT_THAT(pred_cc, ElementsAre(InstructionAndShapeIndex(host_param, {})));
+}
+
+TEST_F(HostOffloadUtilsTest, MultipleCallersGetPredecessorsDeterministicOrder) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule my_module
+
+callee {
+  x = f32[8] parameter(0)
+  ROOT r = f32[8] copy(x)
+}
+
+ENTRY main {
+  p0 = f32[8] parameter(0)
+  p1 = f32[8] parameter(1)
+  p2 = f32[8] parameter(2)
+  p3 = f32[8] parameter(3)
+  p4 = f32[8] parameter(4)
+  p5 = f32[8] parameter(5)
+  c0 = f32[8] call(p0), to_apply=callee
+  c1 = f32[8] call(p1), to_apply=callee
+  c2 = f32[8] call(p2), to_apply=callee
+  c3 = f32[8] call(p3), to_apply=callee
+  c4 = f32[8] call(p4), to_apply=callee
+  c5 = f32[8] call(p5), to_apply=callee
+  ROOT out = (f32[8], f32[8], f32[8], f32[8], f32[8], f32[8]) tuple(c0, c1, c2, c3, c4, c5)
+}
+)hlo";
+
+  std::vector<std::unique_ptr<HloModule>> modules;
+  constexpr int kNumRuns = 16;
+  modules.reserve(kNumRuns);
+  for (int i = 0; i < kNumRuns; ++i) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+    std::unique_ptr<CallGraph> call_graph = CallGraph::Build(module.get());
+    HloInstruction* x = FindInstruction(module.get(), "x");
+    ASSERT_NE(x, nullptr);
+    std::vector<InstructionAndShapeIndex> preds =
+        GetPredecessors(InstructionAndShapeIndex(x, {}), *call_graph);
+    EXPECT_THAT(
+        preds,
+        ElementsAre(
+            InstructionAndShapeIndex(FindInstruction(module.get(), "p0"), {}),
+            InstructionAndShapeIndex(FindInstruction(module.get(), "p1"), {}),
+            InstructionAndShapeIndex(FindInstruction(module.get(), "p2"), {}),
+            InstructionAndShapeIndex(FindInstruction(module.get(), "p3"), {}),
+            InstructionAndShapeIndex(FindInstruction(module.get(), "p4"), {}),
+            InstructionAndShapeIndex(FindInstruction(module.get(), "p5"), {})));
+    modules.push_back(std::move(module));
+  }
 }
 
 }  // namespace

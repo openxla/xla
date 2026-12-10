@@ -51,7 +51,7 @@ limitations under the License.
 #include "xla/ffi/invoke.h"
 #include "xla/primitive_util.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/custom_call_status.h"
 #include "xla/service/custom_call_status_internal.h"
 #include "xla/service/custom_call_target_registry.h"
@@ -357,7 +357,8 @@ tsl::AsyncValueRef<Thunk::ExecuteEvent> CustomCallThunk::CallTypedFFI(
       ffi::InvokeContext::CpuContext{custom_call_params->intra_op_thread_pool},
       ffi::InvokeContext::StateContext{execution_state_.get()},
       /*called_computation=*/nullptr,
-      custom_call_params->ffi_execution_context};
+      custom_call_params->ffi_execution_context,
+      params.custom_options};
 
   ffi::HandlerRegistration& handler = std::get<1>(target_);
   auto future = ffi::InvokeAsync(ffi::GetXlaFfiApi(), handler.bundle.execute,

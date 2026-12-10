@@ -18,6 +18,7 @@ limitations under the License.
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -25,7 +26,6 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
 #include "absl/container/inlined_vector.h"
-#include "absl/functional/bind_front.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/memory/memory.h"
@@ -36,6 +36,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/backends/cpu/runtime/ynnpack/ynn_interop.h"
+#include "xla/backends/cpu/runtime/ynnpack/ynn_threadpool.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/stream_executor/device_address.h"
@@ -251,7 +252,7 @@ YnnFusionThunk::YnnFusionThunk(Options options, Info info,
       results_(std::move(results)),
       builder_(std::move(builder)),
       ynn_executable_pool_(
-          absl::bind_front(&YnnFusionThunk::CreateYnnExecutable, this)) {}
+          std::bind_front(&YnnFusionThunk::CreateYnnExecutable, this)) {}
 
 YnnFusionThunk::YnnFusionThunk(Options options, Info info,
                                const HloInstruction* hlo,
@@ -268,7 +269,7 @@ YnnFusionThunk::YnnFusionThunk(Options options, Info info,
       captured_arguments_ids_(captured_arguments_ids.begin(),
                               captured_arguments_ids.end()),
       ynn_executable_pool_(
-          absl::bind_front(&YnnFusionThunk::CreateYnnExecutable, this)) {}
+          std::bind_front(&YnnFusionThunk::CreateYnnExecutable, this)) {}
 
 YnnFusionThunk::~YnnFusionThunk() = default;
 
@@ -285,8 +286,12 @@ YnnFusionThunk::BufferUses YnnFusionThunk::buffer_uses() const {
 }
 
 const YnnThreadpool& GetYnnThreadpool(const Thunk::ExecuteParams& params) {
-  static absl::NoDestructor<YnnThreadpool> no_threadpool(nullptr);
-  return params.ynn_params ? params.ynn_params->threadpool : *no_threadpool;
+  static absl::NoDestructor<YnnThreadpool> no_threadpool(nullptr, nullptr);
+  if (params.intra_op_threadpool == nullptr) {
+    return *no_threadpool;
+  }
+  return params.ynn_params.GetOrCreateThreadpool(
+      [&] { return CreateYnnThreadpool(params.intra_op_threadpool); });
 }
 
 tsl::AsyncValueRef<YnnFusionThunk::ExecuteEvent> YnnFusionThunk::Execute(

@@ -27,6 +27,9 @@ load(
 )
 load(
     "//xla/tests:build_defs.bzl",
+    "AMD_GPU_DEFAULT_BACKENDS",
+    "GPU_DEFAULT_BACKENDS",
+    "NVIDIA_GPU_ANY_BACKEND",
     "xla_test",
 )
 load(
@@ -60,6 +63,35 @@ package(
 package_group(
     name = "friends",
     packages = stream_executor_gpu_friends(),
+)
+
+cc_library(
+    name = "locality_domain_memory",
+    srcs = ["locality_domain_memory.cc"],
+    hdrs = ["locality_domain_memory.h"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@tsl//tsl/platform:fingerprint",
+    ],
+)
+
+xla_cc_test(
+    name = "locality_domain_memory_test",
+    srcs = ["locality_domain_memory_test.cc"],
+    deps = [
+        ":locality_domain_memory",
+        "//xla/tsl/platform:statusor",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+        "@tsl//tsl/platform:fingerprint",
+    ],
 )
 
 cc_library(
@@ -113,56 +145,6 @@ xla_cc_test(
         ":context_map",
         "@com_google_googletest//:gtest_main",
         "@tsl//tsl/platform:test",
-    ],
-)
-
-cc_library(
-    name = "scoped_command_buffer_annotation",
-    srcs = ["scoped_command_buffer_annotation.cc"],
-    hdrs = ["scoped_command_buffer_annotation.h"],
-    deps = [
-        "@com_google_absl//absl/strings",
-    ],
-)
-
-cc_library(
-    name = "gpu_command_buffer_listener",
-    srcs = ["gpu_command_buffer_listener.cc"],
-    hdrs = ["gpu_command_buffer_listener.h"],
-    deps = [
-        ":gpu_command_buffer",
-        "@com_google_absl//absl/strings",
-    ],
-)
-
-cc_library(
-    name = "gpu_command_buffer_listener_test_helper",
-    testonly = True,
-    hdrs = ["gpu_command_buffer_listener_test_helper.h"],
-    deps = [
-        ":gpu_command_buffer_listener",
-    ],
-)
-
-xla_cc_test(
-    name = "gpu_command_buffer_listener_test",
-    srcs = ["gpu_command_buffer_listener_test.cc"],
-    deps = [
-        ":gpu_command_buffer",
-        ":gpu_command_buffer_listener",
-        ":gpu_command_buffer_listener_test_helper",
-        "@com_google_absl//absl/strings",
-        "@com_google_googletest//:gtest_main",
-    ],
-)
-
-xla_cc_test(
-    name = "scoped_command_buffer_annotation_test",
-    srcs = ["scoped_command_buffer_annotation_test.cc"],
-    deps = [
-        ":scoped_command_buffer_annotation",
-        "//xla/tsl/platform:env",
-        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -250,9 +232,16 @@ cc_library(
 )
 
 cc_library(
+    name = "dma_buf",
+    srcs = ["dma_buf.cc"],
+    hdrs = ["dma_buf.h"],
+)
+
+cc_library(
     name = "gpu_executor_header",
     hdrs = ["gpu_executor.h"],
     deps = [
+        ":dma_buf",
         ":multicast_memory",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:platform",
@@ -290,10 +279,7 @@ cc_library(
     visibility = internal_visibility([
         "//xla/tsl:internal",
     ]),
-    deps = [
-        "@com_google_absl//absl/status",
-        "@tsl//tsl/platform:status",
-    ] + if_static(
+    deps = ["@com_google_absl//absl/status"] + if_static(
         [":gpu_init_impl"],
     ),
 )
@@ -339,6 +325,7 @@ cc_library(
     hdrs = ["gpu_asm_opts.h"],
     visibility = internal_visibility([
         "//third_party/py/jax/jaxlib/cuda:__subpackages__",
+        "//tensorflow/compiler/mlir/tools/kernel_gen:__subpackages__",
         "//xla/service/gpu:__subpackages__",
         "//xla/stream_executor:__subpackages__",
         "//tensorflow/core/kernels:__subpackages__",
@@ -382,12 +369,12 @@ cc_library(
 xla_test(
     name = "gpu_hsaco_bundle_test",
     srcs = ["gpu_hsaco_bundle_test.cc"],
-    backends = ["gpu"],
+    backends = AMD_GPU_DEFAULT_BACKENDS,
     tags = ["rocm-only"],
     deps = [
         ":asm_compiler",
         "//xla:debug_options_flags",
-        "//xla/service/gpu/llvm_gpu_backend:amdgpu_backend",
+        "//xla/backends/gpu/target_lowering:amdgpu_backend",
         "//xla/stream_executor:platform",
         "//xla/stream_executor:platform_manager",
         "//xla/stream_executor:stream_executor_h",
@@ -452,7 +439,7 @@ cc_library(
 xla_test(
     name = "redzone_allocator_test",
     srcs = ["redzone_allocator_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     # TODO(intel-tf): Implement redzone allocator for oneAPI and enable this test.
     tags = ["no-oneapi"],
     deps = [
@@ -505,7 +492,7 @@ cc_library(
 xla_test(
     name = "gpu_cudamallocasync_allocator_test",
     srcs = ["gpu_cudamallocasync_allocator_test.cc"],
-    backends = ["nvgpu_any"],
+    backends = [NVIDIA_GPU_ANY_BACKEND],
     tags = ["cuda-only"],
     deps = [
         ":gpu_cudamallocasync_allocator",
@@ -515,7 +502,9 @@ xla_test(
         "//xla/stream_executor:stream_executor_h",
         "//xla/stream_executor/cuda:cuda_platform",
         "//xla/tsl/framework:device_id",
+        "@com_google_absl//absl/base:log_severity",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/log:scoped_mock_log",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
@@ -524,14 +513,48 @@ xla_test(
     ],
 )
 
+tf_proto_library(
+    name = "blas_lt_matmul_algorithm_proto",
+    srcs = ["blas_lt_matmul_algorithm.proto"],
+    deps = [
+        "//xla/stream_executor/cuda:cublas_lt_matmul_algorithm_proto",
+    ],
+)
+
+cc_library(
+    name = "blas_lt_matmul_algorithm",
+    srcs = ["blas_lt_matmul_algorithm.cc"],
+    hdrs = ["blas_lt_matmul_algorithm.h"],
+    deps = [
+        ":blas_lt_matmul_algorithm_proto_cc",
+        "//xla/stream_executor/cuda:cublas_lt_matmul_algorithm",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+    ],
+)
+
+xla_cc_test(
+    name = "blas_lt_matmul_algorithm_test",
+    srcs = ["blas_lt_matmul_algorithm_test.cc"],
+    deps = [
+        ":blas_lt_matmul_algorithm",
+        ":blas_lt_matmul_algorithm_proto_cc",
+        "//xla/stream_executor/cuda:cublas_lt_matmul_algorithm",
+        "//xla/tsl/util/proto:proto_matchers",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_protobuf//:protobuf",
+    ],
+)
+
 cc_library(
     name = "gpu_blas_lt",
     srcs = ["gpu_blas_lt.cc"],
     hdrs = ["gpu_blas_lt.h"],
     deps = [
+        ":blas_lt_matmul_algorithm",
         ":gpu_blas_lt_proto_cc",
         "//xla:shape_util",
-        "//xla:status_macros",
         "//xla:types",
         "//xla:util",
         "//xla:xla_data_proto_cc",
@@ -539,14 +562,11 @@ cc_library(
         "//xla/stream_executor:blas",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:device_description",
-        "//xla/stream_executor:platform",
         "//xla/stream_executor:scratch_allocator",
         "//xla/stream_executor:stream",
         "//xla/stream_executor:stream_executor_h",
-        "//xla/stream_executor/cuda:cuda_platform_id",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/protobuf:dnn_proto_cc",
-        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/functional:any_invocable",
@@ -555,9 +575,8 @@ cc_library(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/types:span",
-        "@tsl//tsl/platform:statusor",
         "@tsl//tsl/platform:tensor_float_32_hdr_lib",
     ] + if_static([
         "@tsl//tsl/platform:tensor_float_32_utils",
@@ -673,7 +692,7 @@ xla_cc_test(
 xla_test(
     name = "gpu_kernel_test",
     srcs = ["gpu_kernel_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     # TODO(intel-tf): Enable this test once oneAPI fatbin is supported for :gpu_test_kernels.
     tags = ["no-oneapi"],
     deps = [
@@ -711,7 +730,7 @@ xla_test(
 xla_test(
     name = "gpu_command_buffer_test",
     srcs = ["gpu_command_buffer_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     # TODO(intel-tf): Implement gpu command buffer for oneAPI and enable this test.
     tags = ["no-oneapi"],
     deps = [
@@ -720,6 +739,7 @@ xla_test(
         "//xla/stream_executor:command_buffer",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:kernel",
+        "//xla/stream_executor:kernel_args",
         "//xla/stream_executor:kernel_spec",
         "//xla/stream_executor:launch_dim",
         "//xla/stream_executor:platform",
@@ -738,6 +758,7 @@ xla_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",
@@ -747,7 +768,7 @@ xla_test(
 xla_test(
     name = "memcpy_test",
     srcs = ["memcpy_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla/service:platform_util",
         "//xla/stream_executor:device_address",
@@ -767,7 +788,7 @@ xla_test(
     name = "stream_search_test",
     size = "small",
     srcs = ["stream_search_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
         "//xla/service:platform_util",
         "//xla/stream_executor:platform",
@@ -787,8 +808,9 @@ xla_test(
     name = "gpu_executor_test",
     size = "small",
     srcs = ["gpu_executor_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     deps = [
+        ":gpu_executor_header",
         "//xla/service:platform_util",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:device_description",
@@ -997,7 +1019,7 @@ cc_library(
 xla_test(
     name = "repeat_buffer_kernel_test",
     srcs = ["repeat_buffer_kernel_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     disabled_backends = [],
     # TODO(intel-tf): Implement repeat buffer kernel for oneAPI and enable this test.
     tags = ["no-oneapi"],
@@ -1041,7 +1063,6 @@ xla_cc_test(
         ":elf_section_extraction",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/base",
-        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
     ],
@@ -1069,7 +1090,7 @@ cc_library(
 xla_test(
     name = "buffer_debug_log_test",
     srcs = ["buffer_debug_log_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     # TODO(intel-tf): Implement buffer debug log for oneAPI and enable this test.
     tags = ["no-oneapi"],
     deps = [
@@ -1105,7 +1126,7 @@ cc_library(
 xla_test(
     name = "buffer_debug_xor_checksum_kernel_test",
     srcs = ["buffer_debug_xor_checksum_kernel_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     tags = ["no-oneapi"],
     deps = [
         ":buffer_debug_log",
@@ -1151,7 +1172,7 @@ cc_library(
 xla_test(
     name = "buffer_debug_float_check_kernel_test",
     srcs = ["buffer_debug_float_check_kernel_test.cc"],
-    backends = ["gpu"],
+    backends = GPU_DEFAULT_BACKENDS,
     tags = ["no-oneapi"],
     deps = [
         ":buffer_debug_float_check_kernel",
@@ -1211,5 +1232,25 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_for_library",
+    ],
+)
+
+cc_library(
+    name = "scoped_command_buffer_annotation",
+    srcs = ["scoped_command_buffer_annotation.cc"],
+    hdrs = ["scoped_command_buffer_annotation.h"],
+    deps = [
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+xla_cc_test(
+    name = "scoped_command_buffer_annotation_test",
+    srcs = ["scoped_command_buffer_annotation_test.cc"],
+    deps = [
+        ":scoped_command_buffer_annotation",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
     ],
 )

@@ -15,6 +15,8 @@
 
 load("@bazel_skylib//rules:expand_template.bzl", "expand_template")
 load("@local_config_sycl//sycl:build_defs.bzl", "sycl_library")
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
 _CMAKE_COMMON_LIST = {
     "#cmakedefine CCL_PRODUCT_STATUS": "#define CCL_PRODUCT_STATUS",
@@ -39,6 +41,17 @@ cc_import(
     name = "mpi",
     hdrs = glob(["deps/mpi/include/**/*.h"]),
     shared_library = "deps/mpi/lib/libmpi.so.12",
+    visibility = ["//visibility:public"],
+)
+
+# oneCCL 2022.2.0 defaults to the OFI transport (CCL_ATL_TRANSPORT=ofi)
+# and no longer falls back on MPI when libfabric cannot be loaded. oneCCL
+# dopen() libfabric.so.1 at runtime. Therefore, use cc_import instead of
+# cc_library for ofi.
+cc_import(
+    name = "ofi",
+    hdrs = glob(["deps/ofi/include/**/*.h"]),
+    shared_library = "deps/ofi/lib/libfabric.so.1",
     visibility = ["//visibility:public"],
 )
 
@@ -94,19 +107,13 @@ cc_library(
     ],
 )
 
-cc_library(
-    name = "ofi",
-    hdrs = glob([
-        "deps/ofi/include/**/*.h",
-    ]),
-    includes = [
-        "deps/ofi/include",
-    ],
-)
-
 sycl_library(
     name = "oneccl_v1",
     srcs = glob([
+        "src/proxy/proxy.cpp",
+        "src/proxy/proxy_func.cpp",
+        "src/proxy/proxy_staging.cpp",
+        "src/proxy/host_initiated/cmd_persistent_kernel.cpp",
         "src/atl/*.cpp",
         "src/atl/mpi/*.cpp",
         "src/atl/ofi/*.cpp",

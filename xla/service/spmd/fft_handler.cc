@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -94,17 +95,19 @@ std::optional<HloInstruction*> PadEachPartitionWithHaloExchange(
       OffsetCalculation(MultiplyAddDivideOffsetCalculation(
           size_padded_per_partition - size_per_partition, 0, 1));
   auto slice_shape = concat->shape();
-  slice_shape.set_dimensions(concat->shape().dimensions().size() - 1,
-                             size_padded_per_partition);
-  auto zero_s32 =
-      b->AddInstruction(HloInstruction::CreateConstant(LiteralUtil::Zero(S32)));
-  std::vector<HloInstruction*> slice_offsets(
-      concat->shape().dimensions().size(), zero_s32);
+  int64_t last_dim = concat->shape().dimensions().size() - 1;
+  slice_shape.set_dimensions(last_dim, size_padded_per_partition);
   auto partition_ordinals =
       MakeTiledPartitionOrdinals(sharding, partition_id, b);
-  slice_offsets[concat->shape().dimensions().size() - 1] =
+  HloInstruction* last_offset =
       start_offset_on_padded_concat_calculation.Calculate(
-          partition_ordinals[concat->shape().dimensions().size() - 1], b);
+          partition_ordinals[last_dim], b);
+  PrimitiveType offset_type = last_offset->shape().element_type();
+  auto zero = b->AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::Zero(offset_type)));
+  std::vector<HloInstruction*> slice_offsets(
+      concat->shape().dimensions().size(), zero);
+  slice_offsets[last_dim] = last_offset;
   return b->AddInstruction(HloInstruction::CreateDynamicSlice(
       slice_shape, concat, slice_offsets, slice_shape.dimensions()));
 }
@@ -184,9 +187,11 @@ HloInstruction* GetCorrectionFactor(HloInstruction* hlo, int64_t num_partitions,
     return b->AddInstruction(std::move(to_add));
   };
   int64_t per_replica_size = hlo->shape().dimensions().back();
-  auto constant_factor = CreateR0WithType(
-      hlo->shape().element_type(),
-      complex128(0, -2.0 * M_PI / (num_partitions * per_replica_size)), b);
+  auto constant_factor =
+      CreateR0WithType(hlo->shape().element_type(),
+                       complex128(0, -2.0 * std::numbers::pi /
+                                         (num_partitions * per_replica_size)),
+                       b);
   constant_factor = add_hlo(HloInstruction::CreateBroadcast(
       hlo->shape(), constant_factor, /*broadcast_dimensions=*/{}));
   auto converted_partition_id = add_hlo(HloInstruction::CreateConvert(
@@ -263,9 +268,9 @@ HloInstruction* GetFinalFftUsingCollectivePermute(
     num_partitions) dest_transform += factor * source_transform
     where dtype matches the FFT element type.
   */
-  auto constant_factor =
-      CreateR0WithType(hlo->shape().element_type(),
-                       complex128(0, -2.0 * M_PI / num_partitions), &body_b);
+  auto constant_factor = CreateR0WithType(
+      hlo->shape().element_type(),
+      complex128(0, -2.0 * std::numbers::pi / num_partitions), &body_b);
 
   constant_factor = body_b.AddInstruction(HloInstruction::CreateBinary(
       constant_factor->shape(), HloOpcode::kMultiply, constant_factor,

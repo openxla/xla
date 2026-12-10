@@ -17,10 +17,13 @@ limitations under the License.
 #define XLA_BACKENDS_CPU_CODEGEN_FUSION_EMITTER_H_
 
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/codegen/device_spec.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/kernel_definition.h"
 #include "xla/codegen/mlir_kernel_source.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/buffer_assignment.h"
 
@@ -31,7 +34,11 @@ emitters::KernelArguments::BufferAlignment GetDefaultBufferAlignment();
 absl::StatusOr<KernelDefinition<MlirKernelSource>> EmitFusionKernel(
     mlir::MLIRContext& mlir_context, const HloFusionInstruction& fusion,
     const BufferAssignment* buffer_assignment, bool use_unique_c_name,
-    bool enable_tiled_emitter);
+    bool enable_tiled_emitter, const CpuDeviceSpec& cpu_device_spec);
+
+absl::StatusOr<MlirKernelSource> EmitSortComparator(
+    mlir::MLIRContext& mlir_context, const HloComputation& comparator,
+    absl::string_view comparator_name);
 
 }  // namespace xla::cpu
 

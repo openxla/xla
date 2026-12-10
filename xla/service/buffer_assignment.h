@@ -20,7 +20,6 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <iosfwd>
 #include <memory>
 #include <optional>
 #include <set>
@@ -28,12 +27,14 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
@@ -43,6 +44,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/utils/hlo_live_range.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/buffer_assignment.pb.h"
 #include "xla/service/buffer_value.h"
 #include "xla/service/call_graph.h"
@@ -68,414 +70,49 @@ absl::Status GatherComputationsByAllocationType(
     std::vector<const HloComputation*>* thread_local_computations,
     std::vector<const HloComputation*>* global_computations);
 
-// This class abstracts an allocation of contiguous memory which can hold the
-// values described by LogicalBuffers. Each LogicalBuffer occupies a subrange
-// of the allocation, represented by a Slice. A single BufferAllocation may hold
-// LogicalBuffers with disjoint liveness, which may have overlapping Slices. A
-// single BufferAllocation may also hold LogicalBuffers with overlapping
-// liveness, which must have disjoint Slices.
-//
-// The abstraction includes information required by the backends for allocation,
-// use, and deallocation of the buffer. This includes the LogicalBuffers which
-// are held in this allocation through the execution of the computation.
-class BufferAllocation {
- public:
-  // Holds a unique identifier for each allocation. Values are assigned
-  // contiguously and can be used as array indexes.
-  using Index = int64_t;
-
-  BufferAllocation(Index index, int64_t size, LogicalBuffer::Color color)
-      : index_(index),
-        size_(size),
-        color_(color),
-        page_id_(0),
-        is_thread_local_(false),
-        is_tuple_(false),
-        is_entry_computation_parameter_(false),
-        is_parameter_aliased_with_output_(false),
-        maybe_live_out_(false),
-        is_constant_(false) {}
-
-  BufferAllocation(const BufferAllocation&) = default;
-  BufferAllocation& operator=(const BufferAllocation&) = default;
-  BufferAllocation(BufferAllocation&&) = default;
-  BufferAllocation& operator=(BufferAllocation&&) = default;
-
-  // Returns the index of this allocation.
-  Index index() const { return index_; }
-
-  // Whether this allocation is used in a parallel calling context such as
-  // inside of a map or reduce computation. Such allocations need to be thread
-  // local.
-  bool is_thread_local() const { return is_thread_local_; }
-  void set_is_thread_local(bool is_thread_local) {
-    is_thread_local_ = is_thread_local;
-  }
-
-  // Whether this allocation can be used by more than one logical buffer.
-  bool is_reusable() const {
-    // We do not reuse thread-local buffers for now, because they are
-    // dynamically allocated and their lifetimes are hard to compute.
-    //
-    // TODO(b/34669761): Don't reuse tuple buffers because the GPU backend
-    // assumes longer buffer liveness than indicated by the analysis.
-    return !is_thread_local() && !is_tuple();
-  }
-
-  // Whether this allocation is read-only i.e. backed by memory we cannot write
-  // to.
-  bool is_readonly() const {
-    // Entry parameters are generally readonly, except when they are aliased
-    // with any output.
-    return (is_entry_computation_parameter() &&
-            !is_parameter_aliased_with_output_) ||
-           is_constant();
-  }
-
-  bool is_tuple() const { return is_tuple_; }
-  void set_is_tuple(bool is_tuple) { is_tuple_ = is_tuple; }
-
-  // Whether this allocation holds a LogicalBuffer from a parameter of the entry
-  // computation. These buffers have lifetimes which may be longer than the
-  // XLA computation.
-  bool is_entry_computation_parameter() const {
-    return is_entry_computation_parameter_;
-  }
-
-  bool is_parameter_aliased_with_output() const {
-    return is_parameter_aliased_with_output_;
-  }
-
-  // Whether this allocation holds a constant.  On the CPU and GPU backends
-  // constant allocations are not allocated dynamically, instead we resolve
-  // references to these buffer allocations to a global in the readonly section
-  // of the binary.
-  bool is_constant() const { return is_constant_; }
-
-  // If this allocation holds a Buffer from a parameter of the entry
-  // computation, this methods returns the parameter number. CHECKs otherwise.
-  int64_t parameter_number() const {
-    CHECK(is_entry_computation_parameter_);
-    return parameter_number_;
-  }
-
-  // If this allocation is for a parameter of the entry computation, this
-  // function returns which subshape of the parameter the allocation is for.
-  const ShapeIndex& param_shape_index() const {
-    CHECK(is_entry_computation_parameter_);
-    return param_shape_index_;
-  }
-
-  // Returns whether this allocation is assigned a LogicalBuffer which may
-  // be live out of the entry computation.
-  bool maybe_live_out() const { return maybe_live_out_; }
-
-  void set_maybe_live_out(bool value) { maybe_live_out_ = value; }
-
-  // Returns the size of the allocation. Necessarily this must be at least as
-  // large as any LogicalBuffer assigned to this allocation.
-  int64_t size() const { return size_; }
-
-  // Returns the color of the allocation. Only logical buffers with a matching
-  // color can reside in this allocation.
-  LogicalBuffer::Color color() const { return color_; }
-
-  void set_color(LogicalBuffer::Color color) { color_ = color; }
-  struct OffsetSize {
-    int64_t offset = 0;
-    int64_t size = 0;
-  };
-
-  // Returns the page id of the allocation. This is only used for multi-page
-  // buffer assignment.
-  int64_t page_id() const { return page_id_; }
-
-  // Sets the page id of the allocation. This is only used for multi-page
-  // buffer assignment.
-  void set_page_id(int64_t page) { page_id_ = page; }
-
-  // Access to the logical buffers assigned to this allocation, and their
-  // associated logical offsets and sizes.
-  const absl::flat_hash_map<const HloValue*, OffsetSize>& assigned_buffers()
-      const {
-    return assigned_buffers_;
-  }
-
-  // A Slice represents a contiguous portion of a memory allocation. It is used
-  // to identify the memory range that a LogicalBuffer corresponds to.
-  class Slice {
-   public:
-    Slice() = default;
-    Slice(const BufferAllocation* allocation, int64_t offset, int64_t size,
-          PrimitiveType element_type = PrimitiveType::PRIMITIVE_TYPE_INVALID)
-        : allocation_(allocation),
-          offset_(offset),
-          size_(size),
-          element_type_(element_type) {}
-
-    Slice(const Slice&) = default;
-    Slice& operator=(const Slice&) = default;
-    Slice(Slice&&) = default;
-    Slice& operator=(Slice&&) = default;
-
-    const BufferAllocation* allocation() const { return allocation_; }
-    Index index() const { return allocation_->index(); }
-    int64_t offset() const { return offset_; }
-    int64_t size() const { return size_; }
-    bool empty() const { return size_ == 0; }
-    PrimitiveType element_type() const { return element_type_; }
-
-    bool operator==(const Slice& other) const {
-      if (allocation_ == nullptr || other.allocation_ == nullptr) {
-        return other.allocation_ == allocation_;
-      }
-      // We don't compare element_type_ because it's not always set, and it's
-      // not relevant for the comparison here.
-      return index() == other.index() && offset_ == other.offset_ &&
-             size_ == other.size_;
-    }
-    bool operator!=(const Slice& other) const { return !(*this == other); }
-    bool operator<(const Slice& other) const {
-      if (index() != other.index()) {
-        return index() < other.index();
-      }
-      if (offset_ != other.offset_) {
-        return offset_ < other.offset_;
-      }
-      return size_ < other.size_;
-    }
-
-    // Returns true iff this slice's memory range has a non-empty intersection
-    // with the other slice's memory range.
-    bool OverlapsWith(const Slice& other) const {
-      const int64_t end = offset_ + size_;
-      const int64_t other_end = other.offset_ + other.size_;
-      return index() == other.index() && offset_ < other_end &&
-             end > other.offset_;
-    }
-
-    bool Contains(const Slice& other) const {
-      const int64_t end = offset_ + size_;
-      const int64_t other_end = other.offset_ + other.size_;
-      return index() == other.index() && offset_ <= other.offset_ &&
-             other_end <= end;
-    }
-
-    template <typename H>
-    friend H AbslHashValue(H h, const Slice& s) {
-      return H::combine(std::move(h), s.index(), s.offset(), s.size());
-    }
-
-    std::string ToString() const;
-
-    absl::StatusOr<xla::buffer_assignment::BufferAllocationSliceProto> ToProto()
-        const;
-
-    static absl::StatusOr<BufferAllocation::Slice> FromProto(
-        const xla::buffer_assignment::BufferAllocationSliceProto& proto,
-        absl::Span<const BufferAllocation> buffer_allocations);
-
-    template <typename Sink>
-    friend void AbslStringify(Sink& sink, const Slice& slice) {
-      absl::Format(&sink, "%v", slice.ToString());
-    }
-
-   private:
-    // The BufferAllocation that this slice is a part of. The allocation object
-    // is not owned by this slice and must outlive it.
-    const BufferAllocation* allocation_ = nullptr;
-    int64_t offset_ = 0;
-    int64_t size_ = 0;
-    PrimitiveType element_type_ = PrimitiveType::PRIMITIVE_TYPE_INVALID;
-  };
-
-  // GetSlice returns the Slice of contiguous memory that holds the value
-  // described by the given 'buffer'.
-  // REQUIRES: 'buffer' must be assigned to this allocation.
-  Slice GetSlice(const HloValue& buffer) const;
-
-  std::string ToString() const;
-  std::string ToShortString(bool human_readable_size = false) const;
-  std::string ValuesToString() const;
-
-  // The function returns memory usage report for the values belonging to the
-  // buffer allocation. The values are grouped by their offset in the
-  // allocation. The groups are sorted by the max size(Z-A) of the values in the
-  // group. Percentile and more_than_k are used to control the number of groups
-  // being reported.
-  std::string MemoryUsageReport(const std::string& prefix,
-                                float percentile = 0.05,
-                                int64_t more_than_k = 50,
-                                bool print_shape_layout = false) const;
-
-  BufferAllocationProto ToProto() const;
-  static BufferAllocation FromProto(const BufferAllocationProto&);
-
-  // Whether the buffer is a parameter to or live out of the entry computation.
-  bool IsInputOrOutput() const {
-    return is_entry_computation_parameter() || maybe_live_out();
-  }
-
-  // Whether the buffer is a temporary buffer allocated before
-  // Executable::ExecuteOnStream.
-  bool IsPreallocatedTempBuffer() const {
-    // Parameters do not need temporary buffers.
-    return !is_entry_computation_parameter() &&
-           // LogicalBuffers that maybe pointed to by the output should live out
-           // of the computation.
-           !maybe_live_out() &&
-           // Thread-local buffers are allocated using `alloca`s.
-           !is_thread_local() &&
-           // Constant buffers are allocated as global values.
-           !is_constant();
-  }
-
-  // Add a heap trace which was used to assign slices to logical buffers in this
-  // allocation. A single BufferAllocation may include multiple heap traces
-  // in the case of the temporary block where there is a heap trace per
-  // computation.
-  void AddHeapTrace(const HeapSimulatorTrace& heap_trace) {
-    heap_traces_.push_back(heap_trace);
-    heap_traces_.back().set_buffer_allocation_index(index());
-  }
-
-  // Return the set of heap traces used to assign slices to logical buffers in
-  // this allocation.
-  std::vector<HeapSimulatorTrace> HeapTraces() const { return heap_traces_; }
-
-  // Returns the LogicalBuffers which are live at the point of peak memory usage
-  // for this allocation. The point of peak memory usage is the point at which
-  // the total size of all live logical buffers is maximal. If peak memory is
-  // reached at multiple points, the set of logical buffers live at the earliest
-  // maximal point is returned. The vector is stably sorted by
-  // BufferValue::Index.
-  const std::vector<const HloValue*>& PeakMemoryLogicalBuffers() const {
-    return peak_buffers_;
-  }
-
-  // Returns the buffers placed in this allocation whose own color differs from
-  // the allocation color, i.e. buffers that reused this allocation's free space
-  // when CanUseAllocation allows cross-color reuse (e.g. GPU S(0) temps placed
-  // in an S(1) allocation).
-  //
-  // These buffers are deliberately NOT among the peak-driving buffers reported
-  // by PeakMemoryLogicalBuffers, which come from the heap trace that sized this
-  // allocation. They are carved into pre-existing holes and never grew the
-  // allocation, so they are not part of its sizing attribution (this says
-  // nothing about whether they happen to be live at the allocation's peak).
-  const std::vector<const HloValue*>& CrossColorBuffers() const {
-    return cross_color_buffers_;
-  }
-
-  // Get the number of bytes lost to fragmentation. This is equal to the
-  // difference between the size of the allocation and the size of the maximal
-  // live set.
-  int64_t fragmentation_bytes() const { return fragmentation_bytes_; }
-
-  bool operator==(const BufferAllocation& other) const {
-    return index_ == other.index_;
-  }
-  bool operator!=(const BufferAllocation& other) const {
-    return !(*this == other);
-  }
-  bool operator<(const BufferAllocation& other) const {
-    return index() < other.index();
-  }
-
-  void set_entry_computation_parameter(int64_t parameter_number,
-                                       ShapeIndex param_shape_index,
-                                       bool parameter_aliased_with_output) {
-    is_entry_computation_parameter_ = true;
-    is_parameter_aliased_with_output_ = parameter_aliased_with_output;
-    parameter_number_ = parameter_number;
-    param_shape_index_ = std::move(param_shape_index);
-  }
-
-  void set_constant(bool is_constant) { is_constant_ = is_constant; }
-
- private:
-  // Only BufferAssigner and BufferAssignment can modify BufferAllocation.
-  friend class BufferAssigner;
-  friend class BufferAssignment;
-
-  // Adds a LogicalBuffer to the set assigned to this buffer.
-  absl::Status AddAssignment(const HloValue& buffer, int64_t offset,
-                             int64_t size);
-
-  void set_index(Index index) { index_ = index; }
-  void set_size(int64_t size) { size_ = size; }
-
-  // The index of the allocation in the BufferAssignment.
-  Index index_;
-
-  // Size of the allocation in bytes.
-  int64_t size_;
-
-  // Color of the allocation.
-  LogicalBuffer::Color color_;
-
-  // The page id of the allocation, indicating in which page of a multi-page
-  // assignment this allocation is located. Only set for multi-page buffer
-  // assignment. If multi-page buffer assignment is not used this field will be
-  // set to 0.
-  int64_t page_id_;
-
-  // If this allocation holds an entry computation parameter, this field
-  // indicates the index (starting from 0) of the parameter.
-  int64_t parameter_number_ = 0;
-
-  // Whether this buffer needs to be thread-local.
-  bool is_thread_local_ : 1;
-
-  // Whether this buffer holds a tuple.
-  bool is_tuple_ : 1;
-
-  // Whether this allocation holds an entry computation parameter. Entry
-  // computation parameters are special because they have lifetimes which may
-  // outlast the computation.
-  bool is_entry_computation_parameter_ : 1;
-
-  // Whether this entry computation parameter is aliased with output.
-  bool is_parameter_aliased_with_output_ : 1;
-
-  // Whether the allocation contains a LogicalBuffer which may be live-out of
-  // the entry computation. Note that this flag is conservatively computed by
-  // TuplePointsToAnalysis.  That is, an allocation marked `maybe_live_out_`
-  // might not actually escape.
-  bool maybe_live_out_ : 1;
-
-  // See comment on the is_constant() accessor.
-  bool is_constant_ : 1;
-
-  // If this buffer is for an entry computation parameter, which subshape of the
-  // parameter is it for?
-  ShapeIndex param_shape_index_;
-
-  // Mapping from the set of buffers assigned to this allocation to their
-  // logical offsets and sizes.
-  absl::flat_hash_map<const HloValue*, OffsetSize> assigned_buffers_;
-
-  int64_t fragmentation_bytes_ = 0;
-  std::vector<HeapSimulatorTrace> heap_traces_;
-
-  // Set of buffers live at the point of peak memory usage for this allocation;
-  // i.e. the buffers that drove the allocation's size.
-  std::vector<const HloValue*> peak_buffers_;
-
-  // Buffers placed in this allocation whose own color differs from the
-  // allocation color (placed into pre-existing holes by cross-color reuse,
-  // without growing the allocation).
-  std::vector<const HloValue*> cross_color_buffers_;
-};
-
-// Add stream operators for nicer output of CHECK/RET_CHECK failures.
-std::ostream& operator<<(std::ostream& out, const BufferAllocation& buffer);
-std::ostream& operator<<(std::ostream& out, const BufferAllocation::Slice& s);
-
 // This class encapsulates an assignment of the LogicalBuffers in an XLA
 // module to a set of BufferAllocations.
 class BufferAssignment {
  public:
+  // Default memory space color eligible for multi page buffer assignment when
+  // `HloModuleConfig::page_size_kib() > 0`. Other colors keep a single
+  // combined temporary allocation and do not receive virtual page IDs.
+  static constexpr LogicalBuffer::Color kPagingColor = 0;
+
+  struct ValueLiveRange {
+    int64_t start;
+    int64_t end;
+    constexpr ValueLiveRange() : start(-1), end(-1) {}
+    constexpr ValueLiveRange(int64_t start, int64_t end)
+        : start(start), end(end) {}
+  };
+
+  // Per-allocation HloValue state and heap traces, stored in
+  // `allocation_values_` indexed by `BufferAllocation::index()`.
+  struct AllocationValues {
+    absl::flat_hash_map<const HloValue*, BufferAllocation::OffsetSize>
+        assigned_buffers;
+    std::vector<const HloValue*> assigned_values;
+    std::vector<ValueLiveRange> assigned_live_ranges;
+    std::vector<HeapSimulatorTrace> heap_traces;
+    std::vector<const HloValue*> peak_buffers;
+    std::vector<const HloValue*> cross_color_buffers;
+    bool has_must_not_live_out_value = false;
+    size_t must_not_live_out_checked_count = 0;
+    // Common byte offset of all assigned buffers when
+    // `all_buffers_at_same_offset` is true.
+    int64_t common_offset = 0;
+    bool all_buffers_at_same_offset = true;
+    bool has_zero_fixed_offset_buffer = false;
+    // True if any fixed-offset buffer in this allocation has a non-zero
+    // required offset or was placed at a non-zero actual offset.
+    bool has_nonzero_fixed_offset_buffer = false;
+    bool has_non_fixed_offset_buffer = false;
+    bool has_fixed_offset_buffer() const {
+      return has_zero_fixed_offset_buffer || has_nonzero_fixed_offset_buffer;
+    }
+  };
+
   // This is a think wrapper around BufferIsolationConfig. Please see the
   // documentation for BufferIsolationConfig for details on how buffer isolation
   // works. hlo_value_compare is the concrete implementation of the HloValue
@@ -486,20 +123,40 @@ class BufferAssignment {
     buffer_assignment::BufferIsolationConfig config;
   };
 
+  struct LiveRangeInterferenceOptions {
+    // Unary predicate: returns true if this HloValue has custom interference
+    // rules and should bypass HeapSimulator interval packing.
+    // Bypassing HeapSimulator ensures that buffers subject to custom rules
+    // are assigned sequentially where pairwise interference overrides can be
+    // evaluated.
+    std::function<bool(const HloAliasAnalysis&, const HloValue&)>
+        has_custom_interference;
+
+    // Symmetric binary predicate: returns true/false to override interference
+    // between lhs and rhs when their HLO live ranges overlap, or std::nullopt
+    // to fall back to default analysis.
+    // Must be symmetric: interferes(alias_analysis, a, b) ==
+    // interferes(alias_analysis, b, a).
+    // Only consulted when standard HLO live range analysis indicates that lhs
+    // and rhs overlap; ignored when their HLO live ranges do not overlap.
+    // Returning true forces interference (preventing allocation reuse), while
+    // returning false forces non-interference (enabling allocation reuse).
+    //
+    // Invariant: If interferes(alias_analysis, a, b) returns a non-nullopt
+    // value, has_custom_interference(alias_analysis, a) and
+    // has_custom_interference(alias_analysis, b) must both return true.
+    std::function<std::optional<bool>(const HloAliasAnalysis&, const HloValue&,
+                                      const HloValue&)>
+        interferes;
+  };
+
   // Returns the vector containing all buffer allocations in this assignment.
   const std::vector<BufferAllocation>& Allocations() const {
     return allocations_;
   }
 
   // Moves out the allocations, consuming the BufferAssignment.
-  // Note that this also clears references from the allocations to this
-  // BufferAssignment, since they are no longer valid.
   std::vector<BufferAllocation> TakeAllocations() && {
-    for (auto& allocation : allocations_) {
-      allocation.assigned_buffers_.clear();
-      allocation.peak_buffers_.clear();
-      allocation.cross_color_buffers_.clear();
-    }
     return std::move(allocations_);
   }
 
@@ -528,9 +185,46 @@ class BufferAssignment {
   const BufferAllocation& GetAssignedAllocation(
       const HloBuffer& hlo_buffer) const;
 
+  // Access to the logical buffers assigned to `allocation`, and their
+  // associated logical offsets and sizes.
+  const absl::flat_hash_map<const HloValue*, BufferAllocation::OffsetSize>&
+  assigned_buffers(const BufferAllocation& allocation) const {
+    return values(allocation).assigned_buffers;
+  }
+
+  // Returns the Slice of contiguous memory assigned to `value`.
+  // REQUIRES: `value` must be assigned an allocation.
+  BufferAllocation::Slice GetAssignedSlice(const HloValue& value) const;
+
+  // Returns the LogicalBuffers which are live at the point of peak memory usage
+  // for `allocation`. The point of peak memory usage is the point at which the
+  // total size of all live logical buffers is maximal. If peak memory is
+  // reached at multiple points, the set of logical buffers live at the earliest
+  // maximal point is returned. The vector is stably sorted by BufferValue::Id.
+  const std::vector<const HloValue*>& PeakMemoryLogicalBuffers(
+      const BufferAllocation& allocation) const {
+    return values(allocation).peak_buffers;
+  }
+
+  // Returns the buffers placed in `allocation` whose own color differs from the
+  // allocation color, i.e. buffers that reused the allocation's free space when
+  // CanUseAllocation allows cross-color reuse (e.g. GPU S(0) temps placed in an
+  // S(1) allocation).
+  //
+  // These buffers are deliberately NOT among the peak-driving buffers reported
+  // by PeakMemoryLogicalBuffers, which come from the heap trace that sized the
+  // allocation. They are carved into pre-existing holes and never grew the
+  // allocation, so they are not part of its sizing attribution (this says
+  // nothing about whether they happen to be live at the allocation's peak).
+  const std::vector<const HloValue*>& CrossColorBuffers(
+      const BufferAllocation& allocation) const {
+    return values(allocation).cross_color_buffers;
+  }
+
   // Returns the allocation with the given index. CHECKs if no allocation exists
   // with the given index.
   const BufferAllocation& GetAllocation(BufferAllocation::Index index) const;
+  BufferAllocation* GetMutableAllocation(BufferAllocation::Index index);
 
   // Returns the allocation with the given instruction and shape index. nullptr
   // if no allocation exists.
@@ -621,11 +315,22 @@ class BufferAssignment {
 
   // Is in use by many compilers to dump the buffer-assignment info.
   std::string ToString() const;
+  std::string AllocationToString(const BufferAllocation& allocation) const;
   std::string ValuesToString() const;
 
   // Returns a memory usage report with the list of buffer allocations ordered
   // by the size(Z-A) and the values assigned to each buffer allocation.
   std::string MemoryUsageReport(float percentile = 0.05,
+                                int64_t more_than_k = 50,
+                                bool print_shape_layout = false) const;
+  // Returns a memory usage report for the values assigned to `allocation`. The
+  // values are grouped by their offset in the allocation. The groups are sorted
+  // by the max size(Z-A) of the values in the group. Percentile and more_than_k
+  // are used to control the number of groups being reported. Every line of the
+  // report starts with `prefix`.
+  std::string MemoryUsageReport(const BufferAllocation& allocation,
+                                absl::string_view prefix,
+                                float percentile = 0.05,
                                 int64_t more_than_k = 50,
                                 bool print_shape_layout = false) const;
   // Verbose string tailored to debugging OOMs, includes the Hlo op metadata for
@@ -663,6 +368,8 @@ class BufferAssignment {
     int64_t parameter_allocation_bytes = 0;
     int64_t constant_allocation_count = 0;
     int64_t constant_allocation_bytes = 0;
+    int64_t persistent_allocation_count = 0;
+    int64_t persistent_allocation_bytes = 0;
     int64_t maybe_live_out_allocation_count = 0;
     int64_t maybe_live_out_allocation_bytes = 0;
     int64_t preallocated_temp_allocation_count = 0;
@@ -689,29 +396,144 @@ class BufferAssignment {
   // cache.
   void ClearAllocations() {
     allocations_.clear();
+    allocation_values_.clear();
     temp_allocation_total_size_ = 0;
-    allocation_index_for_value_.clear();
+    std::fill(allocation_index_for_value_id_.begin(),
+              allocation_index_for_value_id_.end(), -1);
+    num_assigned_values_ = 0;
+    fragmentation_bytes_by_color_.clear();
     stats_ = Stats();
   }
+
+  // Encapsulates the state of the buffer assignment.
+  struct State {
+    std::vector<BufferAllocation> allocations;
+    std::vector<AllocationValues> allocation_values;
+    int64_t temp_allocation_total_size = 0;
+    std::vector<BufferAllocation::Index> allocation_index_for_value_id;
+    size_t num_assigned_values = 0;
+    absl::btree_map<LogicalBuffer::Color, int64_t> fragmentation_bytes_by_color;
+    Stats stats;
+  };
+
+  // Takes a snapshot of the current state.
+  State GetState() const {
+    return {allocations_,
+            allocation_values_,
+            temp_allocation_total_size_,
+            allocation_index_for_value_id_,
+            num_assigned_values_,
+            fragmentation_bytes_by_color_,
+            stats_};
+  }
+
+  // Restores the state from a snapshot.
+  void RestoreState(State state) {
+    allocations_ = std::move(state.allocations);
+    allocation_values_ = std::move(state.allocation_values);
+    temp_allocation_total_size_ = state.temp_allocation_total_size;
+    allocation_index_for_value_id_ =
+        std::move(state.allocation_index_for_value_id);
+    num_assigned_values_ = state.num_assigned_values;
+    fragmentation_bytes_by_color_ =
+        std::move(state.fragmentation_bytes_by_color);
+    stats_ = state.stats;
+  }
+
+  // Replaces allocations and fragmentation stats for `colors` with those from
+  // `state`, leaving all other colors untouched.
+  void RestoreStateForColors(
+      const State& state,
+      const absl::flat_hash_set<LogicalBuffer::Color>& colors);
+
+  // Clears only the buffer allocations belonging to `colors`.
+  void ClearAllocationsForColors(
+      const absl::flat_hash_set<LogicalBuffer::Color>& colors);
 
   // Creates and returns a new BufferAllocation, with no assigned
   // LogicalBuffers. Ownership is maintained internally.
   BufferAllocation* NewEmptyAllocation(int64_t size,
                                        LogicalBuffer::Color color);
 
+  // Creates and appends an executable scoped persistent BufferAllocation of
+  // `size` bytes in the default memory space, initialized with `initial_data`
+  // (or zero initialized when empty). Because `allocations_` is a
+  // `std::vector`, every call to `AddPersistentAllocation` must complete before
+  // retaining any `BufferAllocation*` or `BufferAllocation::Slice` from
+  // `Allocations()` or an earlier `AddPersistentAllocation` call.
+  //
+  // REQUIRES:
+  // - `size > 0`
+  // - `initial_data.empty() || initial_data.size() == size`
+  absl::StatusOr<BufferAllocation*> AddPersistentAllocation(
+      int64_t size, std::vector<uint8_t> initial_data = {});
+
   int64_t HloBufferSize(const HloBuffer& buffer) {
-    auto [it, inserted] = cached_buffer_sizes_.try_emplace(buffer.id());
-    if (inserted) {
-      it->second = buffer.ComputeSize(buffer_size_);
+    DCHECK_GE(buffer.id(), 0);
+    DCHECK_LT(static_cast<size_t>(buffer.id()), cached_buffer_sizes_.size());
+    int64_t& cached_size = cached_buffer_sizes_[buffer.id()];
+    if (cached_size == kUncomputedBufferSize) {
+      cached_size = buffer.ComputeSize(buffer_size_);
     }
-    return it->second;
+    return cached_size;
   }
 
+  ValueLiveRange GetValueLiveRange(HloValue::Id value_id) const {
+    if (value_id >= 0 &&
+        static_cast<size_t>(value_id) < live_ranges_by_value_id_.size()) {
+      return live_ranges_by_value_id_[value_id];
+    }
+    return {};
+  }
+
+  bool BufferLivesOut(const HloBuffer& buffer) const {
+    DCHECK_GE(buffer.id(), 0);
+    DCHECK_LT(static_cast<size_t>(buffer.id()), buffer_lives_out_.size());
+    return buffer_lives_out_[buffer.id()] != 0;
+  }
+
+  bool ValueLivesOut(const HloValue& value) const {
+    DCHECK_GE(value.id(), 0);
+    DCHECK_LT(static_cast<size_t>(value.id()), value_lives_out_.size());
+    return value_lives_out_[value.id()] != 0;
+  }
+
+  size_t num_buffer_ids() const { return cached_buffer_sizes_.size(); }
+
  private:
+  static constexpr int64_t kUncomputedBufferSize = -2;
+  static constexpr int8_t kMustNotLiveOutUncomputed = -1;
+  static constexpr int8_t kMustNotLiveOutFalse = 0;
+  static constexpr int8_t kMustNotLiveOutTrue = 1;
+
   // Only BufferAssigner can build or modify BufferAssignments.
   friend class BufferAssigner;
   friend class DefaultBufferAllocationsManagerForComputationsWithoutOrdering;
   friend class FastMergeBufferAllocationsManagerForComputationsWithoutOrdering;
+
+  const AllocationValues& values(const BufferAllocation& a) const {
+    CHECK_GE(a.index(), 0);
+    CHECK_LT(a.index(), allocation_values_.size());
+    return allocation_values_[a.index()];
+  }
+  AllocationValues& mutable_values(BufferAllocation* a) {
+    CHECK_NE(a, nullptr);
+    CHECK_GE(a->index(), 0);
+    CHECK_LT(a->index(), allocation_values_.size());
+    return allocation_values_[a->index()];
+  }
+
+  void AddHeapTrace(BufferAllocation* allocation,
+                    HeapSimulatorTrace heap_trace) {
+    AllocationValues& vals = mutable_values(allocation);
+    vals.heap_traces.push_back(std::move(heap_trace));
+    vals.heap_traces.back().set_buffer_allocation_index(allocation->index());
+  }
+
+  absl::Status AddAssignmentToAllocation(BufferAllocation* allocation,
+                                         const HloValue& buffer, int64_t offset,
+                                         int64_t size,
+                                         ValueLiveRange live_range = {});
 
   BufferAssignment(const HloModule* module,
                    std::unique_ptr<HloOrdering> hlo_ordering,
@@ -731,12 +553,68 @@ class BufferAssignment {
     // -1 means no constraint.
     multiheap_size_constraint_per_heap_ =
         (raw_value == -1) ? UINT64_MAX : raw_value;
+    InitCaches();
+  }
+
+  void InitCaches();
+
+  using MustNotLiveOutFn = std::function<bool(
+      const HloAliasAnalysis&, const HloInstruction*, const ShapeIndex&)>;
+
+  bool ValueMustNotLiveOut(const HloValue& value,
+                           const MustNotLiveOutFn& pred) {
+    DCHECK_GE(value.id(), 0);
+    DCHECK_LT(static_cast<size_t>(value.id()), value_must_not_live_out_.size());
+    int8_t& cached = value_must_not_live_out_[value.id()];
+    if (cached == kMustNotLiveOutUncomputed) {
+      cached = pred(*alias_analysis_, value.instruction(), value.index())
+                   ? kMustNotLiveOutTrue
+                   : kMustNotLiveOutFalse;
+    }
+    return cached == kMustNotLiveOutTrue;
+  }
+
+  bool BufferMustNotLiveOut(const HloBuffer& buffer,
+                            const MustNotLiveOutFn& pred) {
+    DCHECK_GE(buffer.id(), 0);
+    DCHECK_LT(static_cast<size_t>(buffer.id()),
+              buffer_must_not_live_out_.size());
+    int8_t& cached = buffer_must_not_live_out_[buffer.id()];
+    if (cached == kMustNotLiveOutUncomputed) {
+      bool result = false;
+      for (const HloValue* value : buffer.values()) {
+        if (ValueMustNotLiveOut(*value, pred)) {
+          result = true;
+          break;
+        }
+      }
+      cached = result ? kMustNotLiveOutTrue : kMustNotLiveOutFalse;
+    }
+    return cached == kMustNotLiveOutTrue;
+  }
+
+  bool AllocationHasMustNotLiveOut(BufferAllocation* allocation,
+                                   const MustNotLiveOutFn& pred) {
+    AllocationValues& vals = mutable_values(allocation);
+    if (vals.has_must_not_live_out_value) {
+      return true;
+    }
+    while (vals.must_not_live_out_checked_count < vals.assigned_values.size()) {
+      const HloValue* value =
+          vals.assigned_values[vals.must_not_live_out_checked_count++];
+      if (ValueMustNotLiveOut(*value, pred)) {
+        vals.has_must_not_live_out_value = true;
+        return true;
+      }
+    }
+    return false;
   }
 
   // Helper that calls NewEmptyAllocation and AddAssignment in one call,
   // creating an allocation containing a single LogicalBuffer.
   absl::StatusOr<BufferAllocation*> NewAllocation(const HloBuffer& buffer,
-                                                  int64_t size);
+                                                  int64_t size,
+                                                  int64_t offset = 0);
 
   // Adds a LogicalBuffer to the set assigned to the given allocation.
   absl::Status AddAssignment(BufferAllocation* allocation,
@@ -749,11 +627,15 @@ class BufferAssignment {
 
   // Mutable accessors for allocations.
   BufferAllocation* GetMutableAssignedAllocation(const HloBuffer& buffer);
-  BufferAllocation* GetMutableAllocation(BufferAllocation::Index index);
 
   // Combines allocations of temporary buffers into one big BufferAllocation.
   absl::Status CombineTempAllocations(
       std::optional<BufferValue::Color> temp_buffer_color);
+
+  void set_fixed_offset_for_buffer(
+      absl::Span<const std::optional<int64_t>> fixed_offset_for_buffer) {
+    fixed_offset_for_buffer_ = fixed_offset_for_buffer;
+  }
 
   // Computes stats for the assignment, to be retrieved by GetStats.
   void ComputeSummaryStats();
@@ -764,15 +646,29 @@ class BufferAssignment {
 
   // The vector of buffer allocations. Indexed by BufferAllocation::Index.
   std::vector<BufferAllocation> allocations_;
+  std::vector<AllocationValues> allocation_values_;
+  // Non-owning view into BufferAssigner::fixed_offset_for_buffer_, populated
+  // only during BufferAssigner::CreateAssignment and cleared before return.
+  absl::Span<const std::optional<int64_t>> fixed_offset_for_buffer_;
 
   // The total size of all temporary buffers.
   int64_t temp_allocation_total_size_ = 0;
 
   uint64_t multiheap_size_constraint_per_heap_;
 
-  // Maps Buffers to the index of the BufferAllocation which holds the buffer.
-  absl::flat_hash_map<const HloValue*, BufferAllocation::Index>
-      allocation_index_for_value_;
+  // Maps HloValue::Id to the index of the BufferAllocation which holds the
+  // buffer (-1 if unassigned).
+  std::vector<BufferAllocation::Index> allocation_index_for_value_id_;
+  size_t num_assigned_values_ = 0;
+
+  // Maps HloValue::Id to its live range bounds.
+  std::vector<ValueLiveRange> live_ranges_by_value_id_;
+
+  // Precomputed live-out flags and lazy must_not_live_out caches indexed by ID.
+  std::vector<uint8_t> buffer_lives_out_;
+  std::vector<uint8_t> value_lives_out_;
+  std::vector<int8_t> value_must_not_live_out_;
+  std::vector<int8_t> buffer_must_not_live_out_;
 
   // Points to the associated HloModule. The module is not owned by this class
   // and must outlive this BufferAssignment.
@@ -792,7 +688,9 @@ class BufferAssignment {
 
   Stats stats_;
 
-  absl::flat_hash_map<HloBuffer::Id, int64_t> cached_buffer_sizes_;
+  absl::btree_map<LogicalBuffer::Color, int64_t> fragmentation_bytes_by_color_;
+
+  std::vector<int64_t> cached_buffer_sizes_;
 
   BufferAssignment(const BufferAssignment&) = delete;
   BufferAssignment& operator=(const BufferAssignment&) = delete;
@@ -852,6 +750,14 @@ class BufferAllocationsManagerForComputationsWithoutOrdering {
 // A class which constructs a buffer assignment.
 class BufferAssigner {
  public:
+  // Specifies the buffer assignment algorithms for
+  // AssignBuffersForGlobalComputations and AssignBuffersWithSequentialOrdering.
+  struct AssignmentStrategy {
+    buffer_assignment::AssignmentAlgorithmForComputationsWithoutOrderingProto::
+        Value non_sequential_algorithm;
+    buffer_assignment::BufferAssignmentAlgorithmProto::Value
+        sequential_algorithm;
+  };
   friend class BufferAssignmentTest;
   using Colorer =
       std::function<absl::Status(HloAliasAnalysis*, const HloOrdering&)>;
@@ -870,6 +776,10 @@ class BufferAssigner {
       BufferValue::Color buffer_color, BufferValue::Color allocation_color)>;
 
   using MustNotLiveOut = std::function<bool(
+      const HloAliasAnalysis&, const HloInstruction*, const ShapeIndex&)>;
+  using LiveRangeInterferenceOptions =
+      BufferAssignment::LiveRangeInterferenceOptions;
+  using FixedOffset = std::function<std::optional<int64_t>(
       const HloAliasAnalysis&, const HloInstruction*, const ShapeIndex&)>;
 
   // The order in which to process buffers during buffer assignment.
@@ -895,6 +805,17 @@ class BufferAssigner {
     // live out of a computation.
     std::optional<MustNotLiveOut> must_not_live_out;
 
+    // If true, keeps non-live-out buffers out of non-parameter-aliased
+    // maybe_live_out allocations (and vice versa).
+    bool isolate_temps_from_non_donated_outputs = false;
+
+    // Optional callbacks to override live-range interference analysis between
+    // two buffer values (e.g. for target-specific concurrency or barriers).
+    std::optional<LiveRangeInterferenceOptions> live_range_interference_options;
+
+    // Optional callback returning a required fixed offset for a buffer
+    // position.
+    std::optional<FixedOffset> fixed_offset;
     // Description of any buffer offsets that are already set by an earlier
     // pass.
     std::unique_ptr<memory_space_assignment::PresetAssignments>
@@ -915,12 +836,12 @@ class BufferAssigner {
     buffer_assignment::AssignmentAlgorithmForComputationsWithoutOrderingProto::
         Value assignment_algorithm_for_computations_without_ordering =
             buffer_assignment::
-                AssignmentAlgorithmForComputationsWithoutOrderingProto::DEFAULT;
+                AssignmentAlgorithmForComputationsWithoutOrderingProto::SPATIAL;
 
     buffer_assignment::AssignmentAlgorithmForComputationsWithoutOrderingProto::
         Value fallback_algorithm_for_computations_without_ordering =
             buffer_assignment::
-                AssignmentAlgorithmForComputationsWithoutOrderingProto::DEFAULT;
+                AssignmentAlgorithmForComputationsWithoutOrderingProto::SPATIAL;
 
     // Color of "view" buffers that are pointer stand-ins aliasing into another
     // allocation (see memory_space_assignment::Options::dus_view_color for the
@@ -938,13 +859,46 @@ class BufferAssigner {
         fallback_algorithm =
             buffer_assignment::BufferAssignmentAlgorithmProto::DEFAULT;
 
-    // If true, evaluate memory usage and fallback to DEFAULT algorithm.
+    // If true, the memory usage of each color is checked against its limit,
+    // and the colors that exceed it are reassigned with fallback algorithms.
+    // The best assignment of each color is kept.
+    //
+    // The fallbacks are tried in this order:
+    //  1. FAST_MERGE falls back to FAST_SPLIT.
+    //  2. The algorithms that may use more memory than BEST_OF_SPATIAL_TEMPORAL
+    //     are replaced with the fallback ones:
+    //     * For computations without a sequential ordering, FAST_MERGE is
+    //       replaced with
+    //       `fallback_algorithm_for_computations_without_ordering`.
+    //     * For the other computations, FAST_MERGE, FAST_SPLIT, SPATIAL and
+    //       TEMPORAL are replaced with `fallback_algorithm`.
+    //
+    // A DEFAULT `fallback_algorithm` tries SPATIAL and then TEMPORAL. This is
+    // equivalent to BEST_OF_SPATIAL_TEMPORAL, but skips TEMPORAL if SPATIAL
+    // fits.
+    //
+    // For example, with the default fallback algorithms, the
+    // {without ordering, sequential} algorithms {FAST_MERGE, FAST_MERGE} fall
+    // back to:
+    //  * {FAST_MERGE, FAST_SPLIT},
+    //  * {SPATIAL, SPATIAL},
+    //  * {SPATIAL, TEMPORAL}.
     bool enable_fallback = false;
 
     // Optional callback to return the memory limit for a given buffer color.
     // If set and returns > 0, the returned limit is used instead of the
     // default module config's device memory size.
     std::function<int64_t(LogicalBuffer::Color)> color_memory_limit;
+
+    // Whether a buffer color supports fast buffer assignment (FAST_MERGE /
+    // FAST_SPLIT); unsupported colors use the DEFAULT algorithm.
+    std::function<bool(LogicalBuffer::Color)> supports_fast_buffer_assignment =
+        [](LogicalBuffer::Color) { return true; };
+
+    // If true, allows input-output aliased entry computation parameter
+    // allocations to be used for temporary HloBuffers, before the final output
+    // is written.
+    bool allow_reusing_aliased_entry_params_for_temp = true;
   };
 
   static std::unique_ptr<BufferAllocationsManagerForComputationsWithoutOrdering>
@@ -1007,6 +961,10 @@ class BufferAssigner {
 
   // Tries to assign the given instruction to the given buffer. Returns if the
   // assignment was successful.
+  //
+  // REQUIRES: When `opts_.fixed_offset` is set, `CreateAssignment` must have
+  // been called for `assignment->alias_analysis()` to populate the
+  // precomputed fixed-offset tables.
   absl::StatusOr<bool> MaybeAssignBuffer(BufferAllocation* allocation,
                                          const HloBuffer& buffer,
                                          BufferAssignment* assignment);
@@ -1017,6 +975,17 @@ class BufferAssigner {
                          LogicalBuffer::Color color) const;
 
  private:
+  // Assigns buffers of `colors_to_assign` (all colors if null) in three steps:
+  //  1. AssignBuffersForGlobalComputations with `non_sequential_algorithm`,
+  //     which also collects the temp buffers of sequentially ordered
+  //     computations,
+  //  2. heap simulation of the collected buffers with `sequential_algorithm`
+  //     (AssignBuffersWithSequentialOrdering),
+  //  3. thread-local computations, live-out marking and
+  //     CombineTempAllocations.
+  // If `precomputed_sequential_buffers` is set, step 1 is skipped and step 2
+  // uses the given buffers instead. The caller must have already run step 1 on
+  // `assignment`.
   absl::Status RunAssignBuffers(
       const HloModule* module,
       const std::vector<const HloComputation*>& global_computations,
@@ -1026,7 +995,12 @@ class BufferAssigner {
           sequential_algorithm,
       buffer_assignment::
           AssignmentAlgorithmForComputationsWithoutOrderingProto::Value
-              non_sequential_algorithm);
+              non_sequential_algorithm,
+      const absl::flat_hash_set<LogicalBuffer::Color>* colors_to_assign =
+          nullptr,
+      const absl::flat_hash_map<const HloComputation*,
+                                absl::flat_hash_set<const HloValue*>>*
+          precomputed_sequential_buffers = nullptr);
 
   absl::Status RunAssignBuffersWithFallback(
       const HloModule* module,
@@ -1034,44 +1008,67 @@ class BufferAssigner {
       const std::vector<const HloComputation*>& thread_local_computations,
       BufferAssignment* assignment);
 
-  // is modified to reflect the new buffer assignments. If is_thread_local is
-  // true, then all assigned buffers have the is_thread_local flag set to
-  // true.
-  absl::Status AssignBuffersForComputations(
+  // Assigns buffers for the given global computations. `assignment` is modified
+  // to reflect the new buffer assignments. Temporary buffers for computations
+  // with sequential ordering are collected in `buffers_to_assign_sequentially`
+  // for later heap simulation.
+  absl::Status AssignBuffersForGlobalComputations(
       const std::vector<const HloComputation*>& computations,
-      bool is_thread_local,
       absl::flat_hash_map<const HloComputation*,
                           absl::flat_hash_set<const HloValue*>>*
           buffers_to_assign_sequentially,
       BufferAssignment* assignment,
       buffer_assignment::
           AssignmentAlgorithmForComputationsWithoutOrderingProto::Value
-              algorithm);
+              algorithm,
+      const absl::flat_hash_set<LogicalBuffer::Color>* colors_to_assign =
+          nullptr);
 
-  // Returns true if buffer's live range interferences with buffer2's.
+  // Assigns dedicated thread-local buffers for the given thread-local
+  // computations. `assignment` is modified to reflect the new buffer
+  // assignments.
+  absl::Status AssignBuffersForThreadLocalComputations(
+      const std::vector<const HloComputation*>& computations,
+      BufferAssignment* assignment);
+
+  // Returns true if buffer1's live range interferes with buffer2's.
   bool LiveRangeInterferes(const HloValue* buffer1,
-                           const HloLiveRange::LiveRangeBounds& live_range1,
+                           BufferAssignment::ValueLiveRange live_range1,
                            const HloValue* buffer2,
-                           const HloLiveRange::LiveRangeBounds& live_range2,
+                           BufferAssignment::ValueLiveRange live_range2,
                            BufferAssignment* assignment);
+
+  // Returns true if any value in `hlo_buffer` has a live range that interferes
+  // with a value already assigned to `allocation`. Requires a total-order
+  // scheduled module.
+  bool HasLiveRangeInterference(const BufferAllocation& allocation,
+                                const HloBuffer& hlo_buffer,
+                                BufferAssignment* assignment);
 
   // Assigns pre-set assignments, if provided. These assignments will be added
   // to assigned_buffers and skip buffer allocation.
   absl::Status AssignPresetBuffers(
       absl::flat_hash_set<const HloBuffer*>* assigned_buffers,
-      BufferAssignment* assignment);
+      BufferAssignment* assignment,
+      const absl::flat_hash_set<LogicalBuffer::Color>* colors_to_assign =
+          nullptr);
 
-  // Assigns HloBuffers that require dedicated allocations upfront (constants,
-  // entry parameters, thread-local, tuples).
+  // Handles HloBuffers that represent DUS views or constants. Returns true if
+  // the buffer was handled (either allocated as a constant or skipped).
+  absl::StatusOr<bool> AssignViewOrConstantBuffer(const HloBuffer* hlo_buffer,
+                                                  BufferAssignment* assignment);
+
+  // Assigns HloBuffers that require dedicated allocations upfront (views,
+  // constants, entry parameters, tuples).
   absl::StatusOr<bool> AssignSpecialHloBuffer(
-      const HloBuffer* hlo_buffer, bool is_thread_local,
+      const HloBuffer* hlo_buffer,
       BufferAllocationsManagerForComputationsWithoutOrdering*
           allocation_manager,
       BufferAssignment* assignment);
 
   // Assigns a single hlo buffer to an HLO allocation.
   absl::Status AssignSingleHloBuffer(
-      const HloBuffer* hlo_buffer, bool is_thread_local,
+      const HloBuffer* hlo_buffer,
       absl::flat_hash_map<const HloComputation*,
                           absl::flat_hash_set<const HloValue*>>*
           buffers_to_assign_sequentially,
@@ -1149,8 +1146,23 @@ class BufferAssigner {
   SplitBuffersByColor(
       const absl::flat_hash_set<const HloValue*>& buffers) const;
 
+  // Precomputes required fixed offsets for all HloBuffers in `alias_analysis`
+  // when `opts_.fixed_offset` is set. Validates that aliased HloValues in the
+  // same HloBuffer do not have conflicting or negative fixed-offset
+  // requirements, and leaves the precomputed table empty when no buffer
+  // requires a fixed offset.
+  absl::Status PrecomputeFixedOffsets(const HloAliasAnalysis& alias_analysis);
+
+  std::optional<int64_t> GetRequiredFixedOffset(
+      const HloBuffer& hlo_buffer) const;
+
   const AliasInfo* alias_info_;
   Options opts_;
+
+  // Dense table of precomputed fixed offsets indexed by HloBuffer::Id.
+  // Populated once in CreateAssignment when at least one buffer has a fixed
+  // offset; empty otherwise (serving as an O(1) fast-path guard).
+  std::vector<std::optional<int64_t>> fixed_offset_for_buffer_;
 
   BufferAssigner(const BufferAssigner&) = delete;
   BufferAssigner& operator=(const BufferAssigner&) = delete;

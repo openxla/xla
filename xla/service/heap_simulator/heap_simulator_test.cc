@@ -257,7 +257,7 @@ using CallSequence = std::vector<std::pair<std::string, const HloValue*>>;
 class HeapCallRecorder : public HeapAlgorithm<HloValue> {
  public:
   explicit HeapCallRecorder(CallSequence* calls) : calls_(calls) {}
-  ~HeapCallRecorder() override {}
+  ~HeapCallRecorder() override = default;
 
   void Alloc(const HloValue* buffer, int64_t size) override {
     calls_->emplace_back(kAlloc, buffer);
@@ -442,8 +442,8 @@ class HeapSimulatorTracker {
 
 class HeapSimulatorTest : public HloHardwareIndependentTestBase {
  protected:
-  HeapSimulatorTest() {}
-  ~HeapSimulatorTest() override {}
+  HeapSimulatorTest() = default;
+  ~HeapSimulatorTest() override = default;
 
   // Shapes for use in the examples.
   Shape f32scalar_ = ShapeUtil::MakeShape(xla::F32, {});
@@ -531,6 +531,41 @@ TEST_F(HeapSimulatorTest, MultiplyAdd) {
       {kFinish, nullptr},
   });
   tracker.ExpectSharedBuffers(add, {}, mul, {});
+}
+
+TEST_F(HeapSimulatorTest,
+       CannotShareOperandWhenSecondaryBitcastPositionCannotShare) {
+  const char* const hlo_text = R"(
+HloModule CannotShareOperandWhenSecondaryBitcastPositionCannotShare
+
+fused_add {
+  p0 = f32[4] parameter(0)
+  p1 = f32[1,4] parameter(1)
+  rev = f32[1,4] reverse(p1), dimensions={1}
+  bc_rev = f32[4] bitcast(rev)
+  ROOT add = f32[4] add(p0, bc_rev)
+}
+
+ENTRY main {
+  param = f32[4] parameter(0)
+  mul = f32[4] negate(param)
+  bc = f32[1,4] bitcast(mul)
+  fusion = f32[4] fusion(mul, bc), kind=kLoop, calls=fused_add
+  ROOT out = f32[4] exponential(fusion)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  HloInstruction* param = FindInstruction(module.get(), "param");
+  HloInstruction* mul = FindInstruction(module.get(), "mul");
+  HloInstruction* bc = FindInstruction(module.get(), "bc");
+  HloInstruction* fusion = FindInstruction(module.get(), "fusion");
+  HloInstruction* out = FindInstruction(module.get(), "out");
+
+  HeapSimulatorTracker tracker(std::move(module),
+                               {param, mul, bc, fusion, out});
+  EXPECT_NE(tracker.OffsetAt(mul, {}), tracker.OffsetAt(fusion, {}));
+  EXPECT_EQ(tracker.OffsetAt(fusion, {}), tracker.OffsetAt(out, {}));
 }
 
 class CanShareWithSameShapeAliasInfo : public AliasInfo {
@@ -1035,7 +1070,7 @@ class HeapAlgorithmTestBase : public ::testing::Test {
     buffer_h_ = DummyBufferValue();
     buffer_i_ = DummyBufferValue();
   }
-  ~HeapAlgorithmTestBase() override {}
+  ~HeapAlgorithmTestBase() override = default;
 
   const HloValue* buffer_a_;
   const HloValue* buffer_b_;

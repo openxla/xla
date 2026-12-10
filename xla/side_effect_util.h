@@ -16,6 +16,10 @@ limitations under the License.
 #ifndef XLA_SIDE_EFFECT_UTIL_H_
 #define XLA_SIDE_EFFECT_UTIL_H_
 
+#include "absl/container/flat_hash_set.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/span.h"
+
 namespace xla {
 
 // XLA frontend attribute name which specifies the rendezvous name.
@@ -79,6 +83,7 @@ extern const char kXlaBufferPlacementParam[];
 // XLA frontend attribute for stream annotation.
 extern const char kXlaStreamAnnotationAttr[];
 extern const char kXlaCollectiveStreamAnnotation[];
+extern const char kXlaLocalityDomainStreamAnnotationPrefix[];
 
 // XLA frontend attribute for selecting a collective communication domain.
 extern const char kCollectiveCommunicationDomainAttr[];
@@ -100,6 +105,13 @@ extern const char kXlaMultiRecvCountAttr[];
 extern const char kXlaSchedulingGroupIdAttr[];
 // XLA frontend attribute value for a group that will not actually be scheduled.
 extern const char kXlaNoOpSchedulingGroup[];
+// XLA frontend attribute that puts the scheduling group of an instruction in
+// deep pipelining mode (value "true"). Data-dependent members of such a group
+// (e.g. a collective and the computation consuming its result) may be merged
+// into a single deep-pipelined operation by the backend, so the group may
+// contain data dependencies. The mode applies to the whole group as soon as
+// one member carries it.
+extern const char kXlaSchedulingGroupDeepPipelineAttr[];
 
 // XLA frontend attributes for specifying fusion directives.
 // MUST_FUSE: all ops labeled so should form as single fusion,
@@ -112,7 +124,30 @@ extern const char kXlaNoOpSchedulingGroup[];
 extern const char kMustFuseAttr[];
 extern const char kMaximalFuseAttr[];
 extern const char kFuseLimitAttr[];
+extern const char kBufferingLevelAttr[];
+extern const char kOutputWindowBoundsAttr[];
+extern const char kKernelWindowBoundsAttr[];
+extern const char kScopedVmemLimitKibAttr[];
+extern const char kIntegerAttr[];
 extern const char kXlaCseSafeZeroOperandAttr[];
+
+// XLA:TPU frontend attribute that opts a fusion into native packed bf16
+// emission whatever the global bf16 emission mode. It applies to the whole
+// fusion: one fused instruction carrying it with value "true" opts in every
+// bf16 op that XLA fuses with it. On a call it propagates to the callee.
+extern const char kXlaTpuNativeBf16Attr[];
+
+// Returns the allowlist of frontend attribute names that configure window
+// bounds or buffering.
+absl::Span<const absl::string_view> AllowedWindowConfigFrontendAttributes();
+
+// Returns the allowlist of frontend attribute names that configure integer
+// execution.
+absl::Span<const absl::string_view> AllowedIntegerConfigFrontendAttributes();
+
+// Returns the allowlist of fusion and backend configuration frontend attribute
+// names propagated from call instructions to their callees.
+const absl::flat_hash_set<absl::string_view>& AllowedCallFrontendAttributes();
 
 // Frontend attribute asking XLA to launch and schedule independent collectives
 // with the same nonempty value as one group. Groups may mix operation types;

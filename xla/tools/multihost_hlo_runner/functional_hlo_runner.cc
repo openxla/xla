@@ -15,8 +15,11 @@ limitations under the License.
 
 #include "xla/tools/multihost_hlo_runner/functional_hlo_runner.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -26,27 +29,28 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/btree_map.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/random/random.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "mlir/Dialect/Func/Extensions/AllExtensions.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
-#include "tsl/profiler/lib/profiler_session.h"
-#include "tsl/profiler/protobuf/profiler_options.pb.h"
-#include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/debug_options_flags.h"
 #include "xla/future.h"
@@ -72,6 +76,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/primitive_util.h"
+#include "xla/runtime/device_id.h"
 #include "xla/runtime/large_hlo_snapshot_serialization/serialization.h"
 #include "xla/service/computation_layout.h"
 #include "xla/service/device_assignment.h"
@@ -87,10 +92,8 @@ limitations under the License.
 #include "xla/tools/hlo_control_flow_flattening.h"
 #include "xla/tools/multihost_hlo_runner/hlo_input_output_format.h"
 #include "xla/tsl/platform/env.h"
-#include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/file_system.h"
 #include "xla/tsl/platform/file_system_helper.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/tsl/util/fixed_option_set_flag.h"
 #include "xla/util.h"
@@ -377,7 +380,7 @@ absl::StatusOr<PerDeviceLiteralVecType> FetchAndLogOutput(
   CHECK(!output_buffers.empty());
   bool device_0_is_local = false;
   for (PjRtDevice* device : GetLocalDevices(client)) {
-    if (device->id() == 0) {
+    if (device->global_device_id().value() == 0) {
       device_0_is_local = true;
     }
   }
@@ -388,11 +391,13 @@ absl::StatusOr<PerDeviceLiteralVecType> FetchAndLogOutput(
   size_t num_pending_transfers = 0;
 
   absl::Status issue_status = [&]() -> absl::Status {
+    absl::Status ready_status;
     for (int i = 0; i < output_buffers.size(); ++i) {
       if (output_buffers[i].empty()) {
         continue;
       }
-      const int device_id = output_buffers[i][0]->device()->id();
+      const int device_id =
+          output_buffers[i][0]->device()->global_device_id().value();
       std::vector<Literal>& output_slice = outputs[device_id];
       if (module_output_mode == ModuleOutputMode::kReturnOutputs ||
           (module_output_mode == ModuleOutputMode::kReturnDevice0Outputs &&
@@ -425,11 +430,11 @@ absl::StatusOr<PerDeviceLiteralVecType> FetchAndLogOutput(
                 "All outputs from a given vector of outputs should be for the "
                 "same device");
           }
-          ABSL_RETURN_IF_ERROR(buffer->GetReadyFuture().Await());
+          ready_status.Update(buffer->GetReadyFuture().Await());
         }
       }
     }
-    return absl::OkStatus();
+    return ready_status;
   }();
 
   // The ToLiteral callbacks above reference `outputs`, `mu`, `status` and
@@ -448,7 +453,7 @@ absl::StatusOr<PerDeviceLiteralVecType> FetchAndLogOutput(
        (module_output_mode == ModuleOutputMode::kReturnDevice0Outputs &&
         device_0_is_local))) {
     for (const PjRtDevice* device : GetLocalDevices(client)) {
-      int device_id = device->id();
+      int device_id = device->global_device_id().value();
       if (module_output_mode == ModuleOutputMode::kReturnDevice0Outputs &&
           device_id != 0) {
         continue;
@@ -596,28 +601,80 @@ absl::StatusOr<PerDeviceLiteralVecType> RunInternal(
   futures.emplace();
   std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> device_buffers;
   std::vector<std::vector<PjRtBuffer*>> argument_ptrs;
+  size_t argument_preparation_step = 0;
 
+  auto prepare_arguments_on_device = [&]() -> absl::Status {
+    const size_t current_step = argument_preparation_step++;
+    {
+      XLA_SCOPED_LOGGING_TIMER("FunctionalHloRunner::CreateArgumentsOnDevice");
+      device_buffers.clear();
+      argument_ptrs.clear();
+      ABSL_ASSIGN_OR_RETURN(
+          device_buffers, create_argument_buffers_on_device(flatten_arguments));
+      absl::Status ready_status;
+      for (const std::vector<std::unique_ptr<PjRtBuffer>>& per_device_buffers :
+           device_buffers) {
+        for (const std::unique_ptr<PjRtBuffer>& buffer : per_device_buffers) {
+          if (buffer != nullptr) {
+            ready_status.Update(buffer->GetReadyFuture().Await());
+          }
+        }
+      }
+      ABSL_RETURN_IF_ERROR(ready_status);
+      argument_ptrs = CreateArgumentPointersFromDeviceBuffers(device_buffers);
+    }
+    if (running_options.after_arguments_ready_callback != nullptr) {
+      XLA_SCOPED_LOGGING_TIMER(
+          "FunctionalHloRunner::AfterArgumentsReadyCallback");
+      ABSL_RETURN_IF_ERROR(
+          running_options.after_arguments_ready_callback(current_step));
+    }
+    return absl::OkStatus();
+  };
+
+  auto refresh_argument_ptrs = [&]() -> absl::Status {
+    if (running_options.recreate_buffers_between_repeats) {
+      return prepare_arguments_on_device();
+    }
+    switch (parameter_type) {
+      case ParameterType::kOneTupleOfArrays:
+        argument_ptrs = CreateArgumentPointersBasedOnAliasing(
+            output_buffers, device_buffers,
+            get_output_index_for_one_tuple_of_arrays);
+        break;
+      case ParameterType::kOneListOfArrays:
+        argument_ptrs = CreateArgumentPointersBasedOnAliasing(
+            output_buffers, device_buffers,
+            get_output_index_for_one_list_of_arrays);
+        break;
+      case ParameterType::kOther:
+        argument_ptrs = CreateArgumentPointersFromDeviceBuffers(device_buffers);
+        break;
+    }
+    return absl::OkStatus();
+  };
+
+  if (running_options.total_run_time != nullptr) {
+    *running_options.total_run_time = absl::ZeroDuration();
+  }
   bool has_active_profiler_session = false;
   for (int repeat = 0; repeat < running_options.num_repeats; ++repeat) {
     const bool is_last_repeat = (repeat == running_options.num_repeats - 1);
     const bool profile_current_repeat =
         (running_options.profiler != nullptr) &&
         (repeat >= running_options.num_repeats -
-                       running_options.num_repeats_with_profiler);
+                       running_options.num_repeats_with_profiler) &&
+        (!running_options.multipass_profiling || is_last_repeat);
+
+    if (repeat == 0 || running_options.recreate_buffers_between_repeats) {
+      VLOG(1) << "Creating argument buffers. repeat = " << repeat;
+      ABSL_RETURN_IF_ERROR(prepare_arguments_on_device());
+    }
 
     VLOG(1) << "FunctionalHloRunner: ExecuteOnDevices started (repeat = "
             << repeat << ").";
     {
       XLA_SCOPED_LOGGING_TIMER("FunctionalHloRunner::ExecuteOnDevices");
-
-      if (repeat == 0 || running_options.recreate_buffers_between_repeats) {
-        VLOG(1) << "Creating argument buffers. repeat = " << repeat;
-        device_buffers.clear();
-        argument_ptrs.clear();
-        ABSL_ASSIGN_OR_RETURN(device_buffers, create_argument_buffers_on_device(
-                                                  flatten_arguments));
-        argument_ptrs = CreateArgumentPointersFromDeviceBuffers(device_buffers);
-      }
       execute_options.launch_id = repeat + 1 + running_options.base_run_id;
       if (running_options.execution_profiles != nullptr) {
         execute_options.execution_profile =
@@ -629,17 +686,57 @@ absl::StatusOr<PerDeviceLiteralVecType> RunInternal(
         running_options.profiler->CreateSession();
         has_active_profiler_session = true;
       }
-      futures->clear();
-      ABSL_ASSIGN_OR_RETURN(
-          output_buffers,
-          executable->Execute(argument_ptrs, execute_options, futures));
-      for (auto& future : *futures) {
-        ABSL_RETURN_IF_ERROR(future.Await());
-      }
+      auto execute_once = [&]() -> absl::Status {
+        futures->clear();
+        const absl::Time execute_start = absl::Now();
+        ABSL_ASSIGN_OR_RETURN(
+            std::vector<std::vector<std::unique_ptr<PjRtBuffer>>>
+                new_output_buffers,
+            executable->Execute(argument_ptrs, execute_options, futures));
+        absl::Status execute_status;
+        for (Future<>& future : *futures) {
+          execute_status.Update(future.Await());
+        }
+        if (running_options.total_run_time != nullptr) {
+          *running_options.total_run_time += absl::Now() - execute_start;
+        }
+        ABSL_RETURN_IF_ERROR(execute_status);
+        output_buffers = std::move(new_output_buffers);
+        return absl::OkStatus();
+      };
 
+      if (running_options.multipass_profiling && profile_current_repeat) {
+        bool executed_in_multipass = false;
+        while (true) {
+          ABSL_ASSIGN_OR_RETURN(bool need_more_pass,
+                                running_options.profiler->NeedMorePasses());
+          if (!need_more_pass) {
+            break;
+          }
+          if (executed_in_multipass) {
+            ABSL_RETURN_IF_ERROR(refresh_argument_ptrs());
+          }
+          running_options.profiler->StartPass();
+          running_options.profiler->PushRange("hlo_runner_pass");
+          absl::Cleanup end_pass = [&] {
+            running_options.profiler->PopRange();
+            running_options.profiler->StopPass();
+          };
+          ABSL_RETURN_IF_ERROR(execute_once());
+          executed_in_multipass = true;
+        }
+        if (!executed_in_multipass) {
+          ABSL_RETURN_IF_ERROR(execute_once());
+        }
+      } else {
+        ABSL_RETURN_IF_ERROR(execute_once());
+      }
+      // Close any active profiler session before recreating argument buffers on
+      // the next repeat so input generation and H2D/ICI buffer loading are
+      // never recorded inside an active profile.
       const bool upload_active_profiler_session =
           running_options.recreate_profiler_session_between_repeats ||
-          is_last_repeat;
+          running_options.recreate_buffers_between_repeats || is_last_repeat;
       if (has_active_profiler_session && upload_active_profiler_session) {
         XLA_SCOPED_LOGGING_TIMER("FunctionalHloRunner::XProfUpload");
         running_options.profiler->UploadSession();
@@ -648,23 +745,8 @@ absl::StatusOr<PerDeviceLiteralVecType> RunInternal(
     }
     VLOG(1) << "FunctionalHloRunner: ExecuteOnDevices succeeded (repeat = "
             << repeat << ")";
-    if (!is_last_repeat) {
-      switch (parameter_type) {
-        case ParameterType::kOneTupleOfArrays:
-          argument_ptrs = CreateArgumentPointersBasedOnAliasing(
-              output_buffers, device_buffers,
-              get_output_index_for_one_tuple_of_arrays);
-          break;
-        case ParameterType::kOneListOfArrays:
-          argument_ptrs = CreateArgumentPointersBasedOnAliasing(
-              output_buffers, device_buffers,
-              get_output_index_for_one_list_of_arrays);
-          break;
-        case ParameterType::kOther:
-          argument_ptrs =
-              CreateArgumentPointersFromDeviceBuffers(device_buffers);
-          break;
-      }
+    if (!is_last_repeat && !running_options.recreate_buffers_between_repeats) {
+      ABSL_RETURN_IF_ERROR(refresh_argument_ptrs());
     }
   }
 
@@ -675,25 +757,145 @@ absl::StatusOr<PerDeviceLiteralVecType> RunInternal(
   return results;
 }
 
-// Creates argument buffers based on the given arguments map. Note that the
-// arguments might be invalid when arguments are destructed.
+// Returns true if `src_buffer` (created from `src_literal` at parameter index
+// `src_arg_i`) has identical static array shape, minor-to-major host layout,
+// executable parameter layout, memory space kind, and raw host payload bytes as
+// `dst_literal`, making it safe to clone via `PjRtBuffer::CopyToMemorySpace`.
+bool CanCloneArgumentBuffer(
+    const Literal& src_literal, int src_arg_i, PjRtBuffer* src_buffer,
+    const Literal& dst_literal, const Layout& dst_layout,
+    PjRtMemorySpace* dst_memory_space,
+    absl::Span<const Layout> executable_parameter_layouts) {
+  const int64_t dst_byte_size = dst_literal.size_bytes();
+  if (src_buffer == nullptr ||
+      src_arg_i >= executable_parameter_layouts.size() ||
+      !src_literal.shape().IsArrayExcludingBuffer() ||
+      !src_literal.shape().is_static() ||
+      src_literal.size_bytes() != dst_byte_size) {
+    return false;
+  }
+  PjRtMemorySpace* src_memory_space = src_buffer->memory_space();
+  if (src_memory_space == nullptr || dst_memory_space == nullptr ||
+      src_memory_space->kind_id() != dst_memory_space->kind_id()) {
+    return false;
+  }
+  if (executable_parameter_layouts[src_arg_i] != dst_layout ||
+      !Shape::Equal().MinorToMajorOnlyInLayout()(src_literal.shape(),
+                                                 dst_literal.shape())) {
+    return false;
+  }
+  const char* src_ptr = static_cast<const char*>(src_literal.untyped_data());
+  const char* dst_ptr = static_cast<const char*>(dst_literal.untyped_data());
+  return src_ptr == dst_ptr ||
+         std::memcmp(src_ptr, dst_ptr, static_cast<size_t>(dst_byte_size)) == 0;
+}
+
+// Attempts to create the device buffer for `(device_idx, arg_i)` by cloning an
+// already-transferred buffer via `PjRtBuffer::CopyToMemorySpace`, avoiding
+// redundant host-to-device DMA transfers and host-side layout relinearization.
+//
+// Search order:
+//   1. Earlier parameters (`0 .. arg_i - 1`) on peer devices (`peer_idx !=
+//      device_idx`) residing in a different `PjRtMemorySpace`. Rotating the
+//      starting peer offset by `arg_i` forms a 1-to-1 ring across devices for
+//      repeated layer weights while reading from buffers created in earlier
+//      parameter iterations rather than chaining off in-flight copies at
+//      `arg_i`.
+//   2. Parameter `arg_i` on peer devices (`peer_idx != device_idx`) residing in
+//      a different `PjRtMemorySpace`, covering the primary-to-replica fan-out
+//      when a distinct tensor variant is first loaded at `arg_i`.
+//   3. When `allow_same_memory_space_clone` is true (disabled on TPU, where
+//      intra-chip `CopyToMemorySpace` bounces through host DRAM via D2H + H2D),
+//      earlier parameters (`0 .. arg_i - 1`) on `device_idx` residing in the
+//      same `dst_memory_space`.
+//
+// Returns `nullptr` if no matching source buffer exists or if the backend does
+// not implement `CopyToMemorySpace` for the target memory space.
+std::unique_ptr<PjRtBuffer> TryCloneArgumentBuffer(
+    size_t device_idx, size_t arg_i, const Literal& dst_literal,
+    const Layout& dst_layout, PjRtMemorySpace* dst_memory_space,
+    absl::Span<const std::vector<const Literal*>> per_device_arguments,
+    absl::Span<const std::vector<std::unique_ptr<PjRtBuffer>>> argument_buffers,
+    absl::Span<const Layout> executable_parameter_layouts,
+    bool allow_same_memory_space_clone) {
+  const size_t num_devices = argument_buffers.size();
+  if (num_devices > 1) {
+    const size_t peer_count = num_devices - 1;
+    const size_t base_offset = (arg_i % peer_count) + 1;
+    for (size_t prev_i = 0; prev_i < arg_i; ++prev_i) {
+      for (size_t step = 0; step < peer_count; ++step) {
+        const size_t offset = ((base_offset - 1 + step) % peer_count) + 1;
+        const size_t peer_idx = (device_idx + offset) % num_devices;
+        PjRtBuffer* src_buf = argument_buffers[peer_idx][prev_i].get();
+        if (src_buf == nullptr || src_buf->memory_space() == dst_memory_space ||
+            !CanCloneArgumentBuffer(*per_device_arguments[peer_idx][prev_i],
+                                    prev_i, src_buf, dst_literal, dst_layout,
+                                    dst_memory_space,
+                                    executable_parameter_layouts)) {
+          continue;
+        }
+        absl::StatusOr<std::unique_ptr<PjRtBuffer>> cloned =
+            src_buf->CopyToMemorySpace(dst_memory_space);
+        if (!cloned.ok()) {
+          return nullptr;
+        }
+        return *std::move(cloned);
+      }
+    }
+    for (size_t offset = 1; offset < num_devices; ++offset) {
+      const size_t peer_idx = (device_idx + offset) % num_devices;
+      PjRtBuffer* src_buf = argument_buffers[peer_idx][arg_i].get();
+      if (src_buf == nullptr || src_buf->memory_space() == dst_memory_space ||
+          !CanCloneArgumentBuffer(*per_device_arguments[peer_idx][arg_i], arg_i,
+                                  src_buf, dst_literal, dst_layout,
+                                  dst_memory_space,
+                                  executable_parameter_layouts)) {
+        continue;
+      }
+      absl::StatusOr<std::unique_ptr<PjRtBuffer>> cloned =
+          src_buf->CopyToMemorySpace(dst_memory_space);
+      if (!cloned.ok()) {
+        return nullptr;
+      }
+      return *std::move(cloned);
+    }
+  }
+
+  if (allow_same_memory_space_clone) {
+    for (size_t prev_i = 0; prev_i < arg_i; ++prev_i) {
+      PjRtBuffer* src_buf = argument_buffers[device_idx][prev_i].get();
+      if (src_buf == nullptr || src_buf->memory_space() != dst_memory_space ||
+          !CanCloneArgumentBuffer(*per_device_arguments[device_idx][prev_i],
+                                  prev_i, src_buf, dst_literal, dst_layout,
+                                  dst_memory_space,
+                                  executable_parameter_layouts)) {
+        continue;
+      }
+      absl::StatusOr<std::unique_ptr<PjRtBuffer>> cloned =
+          src_buf->CopyToMemorySpace(dst_memory_space);
+      if (!cloned.ok()) {
+        return nullptr;
+      }
+      return *std::move(cloned);
+    }
+  }
+  return nullptr;
+}
+
+// Creates argument buffers from non-owning host `Literal*` views aligned with
+// `executable->addressable_devices()`. Callers must keep all referenced host
+// `Literal`s alive until this function returns (which awaits every created
+// buffer's ready future before returning, including on error).
 absl::StatusOr<std::vector<std::vector<std::unique_ptr<PjRtBuffer>>>>
-CopyArgumentsToDevice(PjRtClient& client,
-                      const PjRtLoadedExecutable* executable,
-                      const PerDeviceLiteralVecType& arguments,
-                      const RunningOptions& running_options,
-                      bool flattened_arguments,
-                      bool clone_device0_arguments = false) {
+CopyArgumentsToDevice(
+    PjRtClient& client, const PjRtLoadedExecutable* executable,
+    absl::Span<const std::vector<const Literal*>> per_device_arguments,
+    const RunningOptions& running_options, bool flattened_arguments) {
   const bool log_input = running_options.log_input_output();
   absl::Span<PjRtDevice* const> addressable_devices =
       executable->addressable_devices();
   size_t num_addressable_devices = addressable_devices.size();
-  if (!clone_device0_arguments && num_addressable_devices != arguments.size()) {
-    return InvalidArgument(
-        "The number of provided arguments (%v) does not match the number of "
-        "logical devices (%v).",
-        arguments.size(), num_addressable_devices);
-  }
+  TF_RET_CHECK(per_device_arguments.size() == num_addressable_devices);
   std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> argument_buffers;
   argument_buffers.resize(num_addressable_devices);
 
@@ -757,53 +959,144 @@ CopyArgumentsToDevice(PjRtClient& client,
     return device_buffers;
   };
 
-  absl::Span<const PjRtLoadedExecutable::LogicalDeviceIds>
-      addressable_device_logical_ids =
-          executable->addressable_device_logical_ids();
   ABSL_ASSIGN_OR_RETURN(std::vector<std::shared_ptr<HloModule>> hlo_modules,
                         executable->GetHloModules());
+  CHECK_EQ(hlo_modules.size(), 1);
+  HloModule* module = hlo_modules.front().get();
 
-  for (int i = 0; i < num_addressable_devices; ++i) {
-    PjRtDevice* curr_device = addressable_devices[i];
-    int curr_device_id = curr_device->id();
-    // 'source_device' determines where we get the input literal from.
-    PjRtDevice* source_device =
-        addressable_devices[clone_device0_arguments ? 0 : i];
-    int source_device_id = source_device->id();
-    if (!arguments.contains(source_device_id)) {
-      return InvalidArgument(
-          "The provided argument map does not contain arguments "
-          "for device: %d",
-          curr_device_id);
+  absl::Status status = [&]() -> absl::Status {
+    if (num_addressable_devices == 0) {
+      return absl::OkStatus();
     }
+    constexpr int64_t kMinDeviceCloneBytes = 64 * 1024;      // 64 KiB
+    constexpr int64_t kMaxPendingTransferBytes = 2LL << 30;  // 2 GiB
+    int64_t pending_transfer_bytes = 0;
+    std::vector<PjRtBuffer*> pending_buffers;
 
-    const std::vector<Literal>& curr_device_arguments =
-        arguments.at(source_device_id);
+    // On TPU, `CopyToMemorySpace` within the same `PjRtMemorySpace` has no
+    // intra-chip HBM-to-HBM path and bounces through host DRAM (`D2H + H2D`),
+    // which is strictly slower than transferring directly from the host
+    // `Literal` while polluting device DMA queues. Cross-device TPU copies use
+    // direct ICI.
+    const bool allow_same_memory_space_clone =
+        (client.platform_id() != TpuId());
 
-    int executable_idx = hlo_modules.size() == 1
-                             ? 0
-                             : addressable_device_logical_ids[i].partition;
-    HloModule* module = hlo_modules[executable_idx].get();
-
-    argument_buffers[i].reserve(curr_device_arguments.size());
-    for (int arg_i = 0; arg_i < curr_device_arguments.size(); ++arg_i) {
-      const Literal& literal = curr_device_arguments[arg_i];
-      if (log_input) {
-        LOG(INFO) << "device_id=" << curr_device_id
-                  << ", input = " << literal.ToString();
+    const size_t num_args = per_device_arguments[0].size();
+    for (size_t i = 0; i < num_addressable_devices; ++i) {
+      if (per_device_arguments[i].size() != num_args) {
+        return InvalidArgument(
+            "Argument count mismatch on device %d: expected %v, got %v.",
+            addressable_devices[i]->global_device_id().value(), num_args,
+            per_device_arguments[i].size());
       }
-      ABSL_ASSIGN_OR_RETURN(
-          std::unique_ptr<PjRtBuffer> argument_buffer,
-          buffer_from_host_literal(module, curr_device, arg_i, literal));
-      argument_buffers[i].push_back(std::move(argument_buffer));
+      argument_buffers[i].resize(num_args);
     }
-  }
+
+    // Iterate outer over parameters and rotate the starting primary device
+    // whenever an uncloned host-to-device transfer is issued so PCIe H2D
+    // bandwidth and outbound cross-device ICI fan-out are distributed evenly
+    // across local devices rather than bottlenecked on device 0.
+    size_t next_primary_device = 0;
+    for (size_t arg_i = 0; arg_i < num_args; ++arg_i) {
+      const size_t start_dev = next_primary_device % num_addressable_devices;
+      for (size_t step = 0; step < num_addressable_devices; ++step) {
+        const size_t i = (start_dev + step) % num_addressable_devices;
+        PjRtDevice* curr_device = addressable_devices[i];
+        const Literal& literal = *per_device_arguments[i][arg_i];
+        if (log_input) {
+          LOG(INFO) << "device_id=" << curr_device->global_device_id().value()
+                    << ", input = " << literal.ToString();
+        }
+        std::unique_ptr<PjRtBuffer> argument_buffer;
+        if (literal.shape().IsArrayExcludingBuffer() &&
+            literal.shape().is_static() &&
+            literal.size_bytes() >= kMinDeviceCloneBytes &&
+            arg_i < executable_parameter_layouts.size()) {
+          ABSL_ASSIGN_OR_RETURN(PjRtMemorySpace * memory_space,
+                                argument_memory_space(module, curr_device,
+                                                      static_cast<int>(arg_i)));
+          argument_buffer = TryCloneArgumentBuffer(
+              i, arg_i, literal, executable_parameter_layouts[arg_i],
+              memory_space, per_device_arguments, argument_buffers,
+              executable_parameter_layouts, allow_same_memory_space_clone);
+        }
+        if (argument_buffer == nullptr) {
+          ABSL_ASSIGN_OR_RETURN(
+              argument_buffer,
+              buffer_from_host_literal(module, curr_device,
+                                       static_cast<int>(arg_i), literal));
+          ++next_primary_device;
+        }
+        PjRtBuffer* created_ptr = argument_buffer.get();
+        argument_buffers[i][arg_i] = std::move(argument_buffer);
+        pending_buffers.push_back(created_ptr);
+        if (literal.shape().IsArrayExcludingBuffer()) {
+          pending_transfer_bytes += std::max<int64_t>(0, literal.size_bytes());
+        }
+        // Periodically drain in-flight transfers every 2 GiB so pinned host
+        // staging buffers do not accumulate unboundedly on models with many
+        // large parameters.
+        if (pending_transfer_bytes >= kMaxPendingTransferBytes) {
+          for (PjRtBuffer* pending_buf : pending_buffers) {
+            ABSL_RETURN_IF_ERROR(pending_buf->GetReadyFuture().Await());
+          }
+          pending_buffers.clear();
+          pending_transfer_bytes = 0;
+        }
+      }
+    }
+    return absl::OkStatus();
+  }();
+
+  // BufferFromHostLiteral transfers read directly from the host `Literal`s in
+  // `per_device_arguments` until each buffer's ready future completes, so every
+  // created buffer must be awaited before returning (including on error, since
+  // callers such as CreateArgumentsOnDevice own the literals in their local
+  // stack frame).
   for (const auto& device_argument_buffers : argument_buffers) {
     for (const auto& device_buffer : device_argument_buffers) {
-      ABSL_RETURN_IF_ERROR(device_buffer->GetReadyFuture().Await());
+      if (device_buffer != nullptr) {
+        status.Update(device_buffer->GetReadyFuture().Await());
+      }
     }
   }
+  ABSL_RETURN_IF_ERROR(status);
   return argument_buffers;
+}
+
+// Creates argument buffers from the given per-device argument map keyed by
+// global device ID, awaiting all host-to-device transfers before returning.
+absl::StatusOr<std::vector<std::vector<std::unique_ptr<PjRtBuffer>>>>
+CopyArgumentsToDevice(PjRtClient& client,
+                      const PjRtLoadedExecutable* executable,
+                      const PerDeviceLiteralVecType& arguments,
+                      const RunningOptions& running_options,
+                      bool flattened_arguments) {
+  absl::Span<PjRtDevice* const> addressable_devices =
+      executable->addressable_devices();
+  if (addressable_devices.size() != arguments.size()) {
+    return InvalidArgument(
+        "The number of provided arguments (%v) does not match the number of "
+        "logical devices (%v).",
+        arguments.size(), addressable_devices.size());
+  }
+  std::vector<std::vector<const Literal*>> per_device_arguments(
+      addressable_devices.size());
+  for (size_t i = 0; i < addressable_devices.size(); ++i) {
+    int device_id = addressable_devices[i]->global_device_id().value();
+    auto it = arguments.find(device_id);
+    if (it == arguments.end()) {
+      return InvalidArgument(
+          "The provided argument map does not contain arguments for device: %d",
+          device_id);
+    }
+    per_device_arguments[i].reserve(it->second.size());
+    for (const Literal& literal : it->second) {
+      per_device_arguments[i].push_back(&literal);
+    }
+  }
+  return CopyArgumentsToDevice(client, executable, per_device_arguments,
+                               running_options, flattened_arguments);
 }
 
 // Creates uninitialized arguments to run the given executable.
@@ -814,26 +1107,18 @@ CreateUninitializedArgumentsOnDevice(PjRtClient& client,
                                      bool flatten_arguments = false) {
   absl::Span<PjRtDevice* const> addressable_devices =
       executable->addressable_devices();
-  absl::Span<const PjRtLoadedExecutable::LogicalDeviceIds>
-      addressable_device_logical_ids =
-          executable->addressable_device_logical_ids();
   ABSL_ASSIGN_OR_RETURN(std::vector<std::shared_ptr<HloModule>> hlo_modules,
                         executable->GetHloModules());
   VLOG(1) << "FunctionalHloRunner: local_executable count = "
           << hlo_modules.size();
+  CHECK_EQ(hlo_modules.size(), 1);
+  const HloModule& hlo_module = *hlo_modules.front();
 
   LOG(INFO) << "Starting argument buffer shape calculation.";
   PerDeviceShapeVecType argument_shapes_per_device;
-  // This must be true, based on the comment on
-  // PjRtLoadedExecutable::addressable_devices().
-  CHECK_EQ(addressable_devices.size(), addressable_device_logical_ids.size());
   for (int i = 0; i < static_cast<int>(addressable_devices.size()); ++i) {
     VLOG(3) << "Calculating fake argument shapes for device " << i;
     PjRtDevice* device = addressable_devices[i];
-    int executable_idx = hlo_modules.size() == 1
-                             ? 0
-                             : addressable_device_logical_ids[i].partition;
-    const HloModule& hlo_module = *hlo_modules[executable_idx];
 
     std::vector<Shape> argument_shapes;
     if (flatten_arguments) {
@@ -848,7 +1133,8 @@ CreateUninitializedArgumentsOnDevice(PjRtClient& client,
       argument_shapes = GetArgumentShapes(hlo_module);
     }
 
-    argument_shapes_per_device[device->id()] = std::move(argument_shapes);
+    argument_shapes_per_device[device->global_device_id().value()] =
+        std::move(argument_shapes);
   }
 
   LOG(INFO) << "Starting argument buffer allocation.";
@@ -859,19 +1145,26 @@ CreateUninitializedArgumentsOnDevice(PjRtClient& client,
   for (int i = 0; i < static_cast<int>(addressable_devices.size()); ++i) {
     VLOG(3) << "Allocating fake arguments for device " << i;
     PjRtDevice* device = addressable_devices[i];
-    ABSL_ASSIGN_OR_RETURN(PjRtMemorySpace * memory_space,
+    ABSL_ASSIGN_OR_RETURN(PjRtMemorySpace * default_memory_space,
                           device->default_memory_space());
 
-    CHECK(argument_shapes_per_device.contains(device->id()));
+    const int device_id = device->global_device_id().value();
+    CHECK(argument_shapes_per_device.contains(device_id));
     const std::vector<Shape>& argument_shapes =
-        argument_shapes_per_device.at(device->id());
+        argument_shapes_per_device.at(device_id);
     std::vector<std::unique_ptr<PjRtBuffer>> argument_buffers;
     argument_buffers.reserve(argument_shapes.size());
 
     for (const Shape& shape : argument_shapes) {
       if (running_options.log_input_output()) {
-        LOG(INFO) << "device_id=" << device->id()
+        LOG(INFO) << "device_id=" << device_id
                   << ", input = " << shape.ToString();
+      }
+      PjRtMemorySpace* memory_space = default_memory_space;
+      if (shape.has_layout() &&
+          shape.layout().memory_space() == Layout::kHostMemorySpace) {
+        ABSL_ASSIGN_OR_RETURN(memory_space, device->memory_space_by_kind(
+                                                PinnedHostMemorySpace::kKind));
       }
 
       ABSL_ASSIGN_OR_RETURN(
@@ -885,14 +1178,48 @@ CreateUninitializedArgumentsOnDevice(PjRtClient& client,
   }
   LOG(INFO) << "Allocated argument buffers: " << buffer_count;
 
+  absl::Status status;
   for (const auto& argument_buffers : argument_buffers_per_device) {
     for (const auto& buffer : argument_buffers) {
-      ABSL_RETURN_IF_ERROR(buffer->GetReadyFuture().Await());
+      status.Update(buffer->GetReadyFuture().Await());
     }
   }
+  ABSL_RETURN_IF_ERROR(status);
   LOG(INFO) << "Argument buffers are ready.";
 
   return argument_buffers_per_device;
+}
+
+// Sums the host `Literal` byte sizes across all static array leaf subshapes of
+// `module`'s entry computation parameters, using `entry_computation_layout()`
+// when present (matching `MakeFakeArguments`).
+int64_t ComputeModuleParameterHostBytes(const HloModule& module) {
+  int64_t total_bytes = 0;
+  const HloModuleConfig& module_config = module.config();
+  const HloInstruction::InstructionVector& params =
+      module.entry_computation()->parameter_instructions();
+  for (int i = 0; i < params.size(); ++i) {
+    const Shape& param_shape = (module_config.has_entry_computation_layout() &&
+                                module_config.entry_computation_layout()
+                                    .parameter_layout(i)
+                                    .shape()
+                                    .is_static())
+                                   ? module_config.entry_computation_layout()
+                                         .parameter_layout(i)
+                                         .shape()
+                                   : params[i]->shape();
+    ShapeUtil::ForEachSubshape(param_shape, [&](const Shape& subshape,
+                                                const ShapeIndex& /*index*/) {
+      if (subshape.IsArrayExcludingBuffer() && subshape.is_static()) {
+        const int64_t bytes =
+            ShapeUtil::ByteSizeOf(ShapeUtil::DeviceShapeToHostShape(subshape));
+        if (bytes > 0) {
+          total_bytes += bytes;
+        }
+      }
+    });
+  }
+  return total_bytes;
 }
 
 // Creates fake arguments to run the given executable.
@@ -912,29 +1239,52 @@ CreateArgumentsOnDevice(PjRtClient& client,
       absl::Seconds(5),
       absl::StrFormat("Argument initialization is slow. Consider changing "
                       "--hlo_argument_mode."));
+  const absl::Time init_start = absl::Now();
 
   absl::Span<PjRtDevice* const> addressable_devices =
       executable->addressable_devices();
   size_t num_addressable_devices = addressable_devices.size();
 
-  PerDeviceLiteralVecType per_device_argument_literals;
-  absl::Span<const PjRtLoadedExecutable::LogicalDeviceIds>
-      addressable_device_logical_ids =
-          executable->addressable_device_logical_ids();
   ABSL_ASSIGN_OR_RETURN(std::vector<std::shared_ptr<HloModule>> hlo_modules,
                         executable->GetHloModules());
   VLOG(1) << "FunctionalHloRunner: local_executable count = "
           << hlo_modules.size();
+  CHECK_EQ(hlo_modules.size(), 1);
+  HloModule* my_hlo_module = hlo_modules.front().get();
 
-  const bool kUseRandomInputs = running_options.module_argument_mode ==
-                                    ModuleArgumentMode::kUseRandomInputs ||
-                                running_options.module_argument_mode ==
-                                    ModuleArgumentMode::kUseSharedRandomInputs;
-  const bool kUseSharedInputs =
+  const bool use_random_inputs = running_options.module_argument_mode ==
+                                     ModuleArgumentMode::kUseRandomInputs ||
+                                 running_options.module_argument_mode ==
+                                     ModuleArgumentMode::kUseSharedRandomInputs;
+  // Scale the minimum cached tensor size with total module parameter footprint
+  // (up to 16 MiB on multi-GiB models) so small per-layer tensors such as MoE
+  // router gates and quantization/norm scales stay independent across layers
+  // while bulk FFN/attention weights remain cached.
+  constexpr int64_t kMinCachedArgumentBytesFloor = 64LL << 10;  // 64 KiB
+  constexpr int64_t kMaxCachedArgumentBytesFloor = 16LL << 20;  // 16 MiB
+  const int64_t min_cached_argument_bytes =
+      use_random_inputs
+          ? std::clamp<int64_t>(
+                ComputeModuleParameterHostBytes(*my_hlo_module) / 256,
+                kMinCachedArgumentBytesFloor, kMaxCachedArgumentBytesFloor)
+          : kMinCachedArgumentBytesFloor;
+  // When engine == nullptr under kUseRandomInputs, MakeFakeArguments creates a
+  // fresh default seeded std::minstd_rand0 on each device iteration, producing
+  // identical literals across all addressable devices. Share device 0's
+  // generated literals across addressable devices in that case.
+  const bool use_shared_inputs =
       running_options.module_argument_mode ==
           ModuleArgumentMode::kUseSharedRandomInputs ||
       running_options.module_argument_mode ==
-          ModuleArgumentMode::kUseZerosAsInput;
+          ModuleArgumentMode::kUseZerosAsInput ||
+      (running_options.module_argument_mode ==
+           ModuleArgumentMode::kUseRandomInputs &&
+       engine == nullptr);
+  const bool uses_fake_arguments =
+      running_options.module_argument_mode !=
+          ModuleArgumentMode::kUseRandomNormalInputs &&
+      running_options.module_argument_mode !=
+          ModuleArgumentMode::kUseDeviceIdAsInput;
   absl::BitGen rd;
 
   std::optional<std::normal_distribution<double>> random_dist;
@@ -947,21 +1297,26 @@ CreateArgumentsOnDevice(PjRtClient& client,
   std::function<double(std::minstd_rand0*)> float_generator =
       [&](std::minstd_rand0* engine) { return (*random_dist)(*engine); };
 
-  for (int i = 0; i < num_addressable_devices; ++i) {
+  if (flatten_arguments && num_addressable_devices > 0) {
+    ABSL_RETURN_IF_ERROR(EnsureSingleTupleForFlattening(*my_hlo_module));
+  }
+
+  std::optional<FakeArgumentsGenerator> fake_args_generator;
+  if (uses_fake_arguments && num_addressable_devices > 0) {
+    ABSL_ASSIGN_OR_RETURN(fake_args_generator,
+                          FakeArgumentsGenerator::Create(*my_hlo_module));
+  }
+
+  const size_t num_unique_devices =
+      use_shared_inputs ? std::min<size_t>(1, num_addressable_devices)
+                        : num_addressable_devices;
+  std::vector<std::vector<std::shared_ptr<const Literal>>>
+      owned_argument_literals(num_unique_devices);
+  for (size_t i = 0; i < num_unique_devices; ++i) {
     VLOG(3) << "Creating fake arguments for device " << i;
-    LiteralVec& argument_literals =
-        per_device_argument_literals[addressable_devices[i]->id()];
-    int executable_idx = hlo_modules.size() == 1
-                             ? 0
-                             : addressable_device_logical_ids[i].partition;
-    HloModule* my_hlo_module = hlo_modules[executable_idx].get();
-    if (flatten_arguments) {
-      ABSL_RETURN_IF_ERROR(EnsureSingleTupleForFlattening(*my_hlo_module));
-    }
-    if (running_options.module_argument_mode ==
-            ModuleArgumentMode::kUseRandomNormalInputs ||
-        running_options.module_argument_mode ==
-            ModuleArgumentMode::kUseDeviceIdAsInput) {
+    std::vector<std::shared_ptr<const Literal>>& argument_literals =
+        owned_argument_literals[i];
+    if (!uses_fake_arguments) {
       const auto params =
           my_hlo_module->entry_computation()->parameter_instructions();
       if (flatten_arguments) {
@@ -993,8 +1348,9 @@ CreateArgumentsOnDevice(PjRtClient& client,
         } else {
           ABSL_ASSIGN_OR_RETURN(
               argument_literal_j,
-              MakeFakeLiteralWithSameValue(params[j]->shape(),
-                                           addressable_devices[i]->id()));
+              MakeFakeLiteralWithSameValue(
+                  params[j]->shape(),
+                  addressable_devices[i]->global_device_id().value()));
         }
         ShapeUtil::ForEachSubshape(
             argument_literal_j.shape(),
@@ -1011,40 +1367,47 @@ CreateArgumentsOnDevice(PjRtClient& client,
           std::vector<Literal> decomposed_argument_literals =
               argument_literal_j.DecomposeTuple();
           for (auto& literal : decomposed_argument_literals) {
-            argument_literals.push_back(std::move(literal));
+            argument_literals.push_back(
+                std::make_shared<const Literal>(std::move(literal)));
           }
         } else {
-          argument_literals.push_back(std::move(argument_literal_j));
+          argument_literals.push_back(
+              std::make_shared<const Literal>(std::move(argument_literal_j)));
         }
       }
     } else {
       FakeArgumentsOptions options;
       options.engine = engine;
-      options.pseudo_random = kUseRandomInputs;
-      if (flatten_arguments) {
-        ABSL_ASSIGN_OR_RETURN(LiteralVec tupled_argument_literals,
-                              MakeFakeArguments(my_hlo_module, options));
-        CHECK_EQ(tupled_argument_literals.size(), 1);
-        CHECK(tupled_argument_literals.front().shape().IsTuple());
-        argument_literals = tupled_argument_literals.front().DecomposeTuple();
-      } else {
-        ABSL_ASSIGN_OR_RETURN(argument_literals,
-                              MakeFakeArguments(my_hlo_module, options));
-      }
-      if (kUseSharedInputs) {
-        break;
-      }
+      options.pseudo_random = use_random_inputs;
+      options.cache_arguments = use_random_inputs;
+      options.min_cached_argument_bytes = min_cached_argument_bytes;
+      ABSL_ASSIGN_OR_RETURN(
+          argument_literals,
+          flatten_arguments
+              ? fake_args_generator->MakeFlattenedSharedArguments(options)
+              : fake_args_generator->MakeSharedArguments(options));
     }
   }
 
-  if (kUseSharedInputs) {
-    return CopyArgumentsToDevice(client, executable,
-                                 per_device_argument_literals, running_options,
-                                 flatten_arguments,
-                                 /*clone_device0_arguments=*/true);
+  std::vector<std::vector<const Literal*>> per_device_arguments(
+      num_addressable_devices);
+  for (size_t i = 0; i < num_addressable_devices; ++i) {
+    const std::vector<std::shared_ptr<const Literal>>& source_literals =
+        owned_argument_literals[use_shared_inputs ? 0 : i];
+    per_device_arguments[i].reserve(source_literals.size());
+    for (const std::shared_ptr<const Literal>& literal : source_literals) {
+      per_device_arguments[i].push_back(literal.get());
+    }
   }
-  return CopyArgumentsToDevice(client, executable, per_device_argument_literals,
-                               running_options, flatten_arguments);
+
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> device_buffers,
+      CopyArgumentsToDevice(client, executable, per_device_arguments,
+                            running_options, flatten_arguments));
+  const double elapsed_secs = absl::ToDoubleSeconds(absl::Now() - init_start);
+  LOG(INFO) << "Initialized and loaded arguments on " << num_addressable_devices
+            << " addressable device(s) in " << elapsed_secs << "s.";
+  return device_buffers;
 }
 
 // Creates an ExecutableBuildOptions using the specified ExecutionOptions.
@@ -1093,8 +1456,16 @@ absl::StatusOr<ExecutionOptions> LoadExecutionOptions(absl::string_view path) {
   return execution_options;
 }
 
-absl::StatusOr<CompileOptions> CreateCompileOptions(
-    const PjRtClient& client,
+namespace {
+
+// Shared implementation of the `CreateCompileOptions` overloads. A client or a
+// topology is only needed for `device_count` (used to infer the number of
+// replicas and partitions) and `get_default_device_assignment`.
+absl::StatusOr<CompileOptions> CreateCompileOptionsInternal(
+    int device_count,
+    absl::FunctionRef<absl::StatusOr<DeviceAssignment>(int num_replicas,
+                                                       int num_partitions)>
+        get_default_device_assignment,
     const FunctionalHloRunner::RawCompileOptions& raw_options, int task_id,
     int num_nodes, std::shared_ptr<xla::KeyValueStoreInterface> kv_store) {
   CompileOptions compile_options;
@@ -1173,9 +1544,8 @@ absl::StatusOr<CompileOptions> CreateCompileOptions(
       compile_options.executable_build_options;
   ReplicasAndPartitions replicas_and_partitions =
       FunctionalHloRunner::GetReplicasAndPartitions(
-          raw_options.execution_options, client.device_count(),
-          raw_options.num_replicas, raw_options.num_partitions,
-          raw_options.num_slices.value_or(1));
+          raw_options.execution_options, device_count, raw_options.num_replicas,
+          raw_options.num_partitions, raw_options.num_slices.value_or(1));
   build_options.set_num_replicas(replicas_and_partitions.replicas);
   build_options.set_num_partitions(replicas_and_partitions.partitions);
   build_options.set_process_index(task_id);
@@ -1192,8 +1562,8 @@ absl::StatusOr<CompileOptions> CreateCompileOptions(
       !raw_options.num_slices.has_value()) {
     ABSL_ASSIGN_OR_RETURN(
         DeviceAssignment device_assignment,
-        client.GetDefaultDeviceAssignment(replicas_and_partitions.replicas,
-                                          replicas_and_partitions.partitions));
+        get_default_device_assignment(replicas_and_partitions.replicas,
+                                      replicas_and_partitions.partitions));
     build_options.set_device_assignment(device_assignment);
   }
   DebugOptions& debug_options = *build_options.mutable_debug_options();
@@ -1220,6 +1590,35 @@ absl::StatusOr<CompileOptions> CreateCompileOptions(
       break;
   }
   return compile_options;
+}
+
+}  // namespace
+
+absl::StatusOr<CompileOptions> CreateCompileOptions(
+    const PjRtClient& client,
+    const FunctionalHloRunner::RawCompileOptions& raw_options, int task_id,
+    int num_nodes, std::shared_ptr<xla::KeyValueStoreInterface> kv_store) {
+  return CreateCompileOptionsInternal(
+      client.device_count(),
+      [&](int num_replicas, int num_partitions) {
+        return client.GetDefaultDeviceAssignment(num_replicas, num_partitions);
+      },
+      raw_options, task_id, num_nodes, std::move(kv_store));
+}
+
+absl::StatusOr<CompileOptions> CreateCompileOptions(
+    const PjRtTopologyDescription& topology,
+    const FunctionalHloRunner::RawCompileOptions& raw_options, int task_id,
+    int num_nodes, std::shared_ptr<xla::KeyValueStoreInterface> kv_store) {
+  return CreateCompileOptionsInternal(
+      topology.DeviceDescriptions().size(),
+      [&](int num_replicas, int num_partitions) {
+        return topology.GetDefaultDeviceAssignment(
+            /*process_index=*/task_id, num_replicas,
+            /*num_replicas_per_slice=*/std::nullopt, num_partitions,
+            /*multi_slice_config=*/nullptr);
+      },
+      raw_options, task_id, num_nodes, std::move(kv_store));
 }
 
 // Dumps the output literals to the specified path.
@@ -1428,7 +1827,7 @@ absl::StatusOr<FunctionalHloRunner::PerDeviceLiteralVecType> LoadAndRun(
     }
 
     for (int i = 0; i < hlo_module_and_arguments.arguments.size(); ++i) {
-      loaded_arguments[client.devices()[i]->id()] =
+      loaded_arguments[client.devices()[i]->global_device_id().value()] =
           std::move(hlo_module_and_arguments.arguments[i]);
     }
     hlo_module = std::move(hlo_module_and_arguments.hlo_module);
@@ -1439,10 +1838,13 @@ absl::StatusOr<FunctionalHloRunner::PerDeviceLiteralVecType> LoadAndRun(
     std::string serialized_executable;
     ABSL_RETURN_IF_ERROR(tsl::ReadFileToString(
         tsl::Env::Default(), std::string(hlo_file), &serialized_executable));
-    ABSL_ASSIGN_OR_RETURN(
-        std::unique_ptr<PjRtLoadedExecutable> executable,
-        client.LoadSerializedExecutable(serialized_executable, compile_options,
-                                        LoadOptions()));
+    std::unique_ptr<PjRtLoadedExecutable> executable;
+    {
+      XLA_SCOPED_LOGGING_TIMER("FunctionalHloRunner::LoadSerializedExecutable");
+      ABSL_ASSIGN_OR_RETURN(executable, client.LoadSerializedExecutable(
+                                            serialized_executable,
+                                            compile_options, LoadOptions()));
+    }
     return Run(client, executable.get(), *final_arguments, running_options,
                engine);
   }
@@ -1490,6 +1892,114 @@ absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> LoadAndCompile(
                                       preproc_options, compile_options);
 }
 
+absl::Status VerifyExecutableFingerprintAcrossProcesses(
+    KeyValueStoreInterface& kv_store, absl::string_view key_prefix,
+    int process_index, int process_count, absl::string_view fingerprint,
+    absl::Duration timeout) {
+  if (process_index < 0 || process_index >= process_count) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Process index %d is out of range for %d processes.",
+                        process_index, process_count));
+  }
+  ABSL_RETURN_IF_ERROR(
+      kv_store.Set(absl::StrCat(key_prefix, process_index), fingerprint));
+
+  // Maps each fingerprint to the processes that reported it.
+  absl::btree_map<std::string, std::vector<int>> processes_by_fingerprint;
+  const absl::Time deadline = absl::Now() + timeout;
+  for (int i = 0; i < process_count; ++i) {
+    if (i == process_index) {
+      processes_by_fingerprint[std::string(fingerprint)].push_back(i);
+      continue;
+    }
+    absl::StatusOr<std::string> other_fingerprint =
+        kv_store.Get(absl::StrCat(key_prefix, i),
+                     std::max(deadline - absl::Now(), absl::ZeroDuration()));
+    if (!other_fingerprint.ok()) {
+      return absl::Status(
+          other_fingerprint.status().code(),
+          absl::StrFormat("Failed to get the executable fingerprint of process "
+                          "%d, which might have failed to compile: %s",
+                          i, other_fingerprint.status().message()));
+    }
+    processes_by_fingerprint[*std::move(other_fingerprint)].push_back(i);
+  }
+
+  if (processes_by_fingerprint.size() == 1) {
+    return absl::OkStatus();
+  }
+  if (processes_by_fingerprint.contains("")) {
+    LOG(WARNING) << "Not all processes could fingerprint their executable, so "
+                    "we can't tell whether they compiled the same executable.";
+    return absl::OkStatus();
+  }
+  std::vector<std::string> fingerprint_descriptions;
+  fingerprint_descriptions.reserve(processes_by_fingerprint.size());
+  for (const auto& [other_fingerprint, processes] : processes_by_fingerprint) {
+    fingerprint_descriptions.push_back(
+        absl::StrFormat("%s on process(es) %s", other_fingerprint,
+                        absl::StrJoin(processes, ", ")));
+  }
+  return absl::FailedPreconditionError(absl::StrFormat(
+      "The processes compiled different executables (fingerprints: %s). "
+      "Running them would likely hang because the processes can issue "
+      "collectives in a different order. A common cause is autotuning with "
+      "--xla_gpu_shard_autotuning=false, since then each process picks its "
+      "own configs. Compare the optimized HLO of the processes (e.g. with "
+      "--xla_dump_to) to find the difference. This check can be disabled with "
+      "verify_executable_fingerprint_across_processes.",
+      absl::StrJoin(fingerprint_descriptions, "; ")));
+}
+
+namespace {
+
+// Processes can finish compiling at very different times (e.g. because of
+// autotuning), so we use the same generous timeout as the exchange of sharded
+// autotuning results.
+constexpr absl::Duration kExecutableFingerprintTimeout = absl::Hours(24);
+
+// Verifies that all processes compiled the same executable if this is enabled
+// and the compile options contain a key-value store and more than one process.
+//
+// This assumes that all processes compile the same modules in the same order
+// (and not concurrently), so that the n-th verification refers to the same
+// module on all processes.
+absl::Status MaybeVerifyExecutableFingerprintAcrossProcesses(
+    const PjRtClient& client, const PjRtLoadedExecutable& executable,
+    const PreprocessingOptions& preproc_options,
+    const CompileOptions& compile_options) {
+  const ExecutableBuildOptions& build_options =
+      compile_options.executable_build_options;
+  if (!preproc_options.verify_executable_fingerprint_across_processes ||
+      build_options.key_value_store() == nullptr ||
+      build_options.process_count() <= 1) {
+    return absl::OkStatus();
+  }
+  // Keys can't be overwritten, so every verification uses its own keys.
+  static std::atomic<int64_t> next_verification_id{0};
+  const int64_t verification_id = next_verification_id.fetch_add(1);
+
+  std::string fingerprint;
+  if (absl::StatusOr<std::string> result = executable.FingerprintExecutable();
+      result.ok()) {
+    fingerprint = *std::move(result);
+  } else {
+    LOG(WARNING) << "Failed to fingerprint the executable: " << result.status();
+  }
+  LOG(INFO) << "Executable fingerprint of process " << client.process_index()
+            << ": " << fingerprint;
+  // Callers don't always set the process index in the build options, so we
+  // take it from the client.
+  return VerifyExecutableFingerprintAcrossProcesses(
+      *build_options.key_value_store(),
+      absl::StrCat("functional_hlo_runner/executable_fingerprint/",
+                   verification_id, "/"),
+      client.process_index(), build_options.process_count(), fingerprint,
+      kExecutableFingerprintTimeout);
+}
+
+}  // namespace
+
 absl::StatusOr<FunctionalHloRunner::PerDeviceLiteralVecType> CompileAndRun(
     PjRtClient& client, const PreprocessingOptions& preproc_options,
     const CompileOptions& compile_options,
@@ -1510,6 +2020,8 @@ absl::StatusOr<FunctionalHloRunner::PerDeviceLiteralVecType> CompileAndRun(
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<PjRtLoadedExecutable> executable,
       client.CompileAndLoad(std::move(module), compile_options));
+  ABSL_RETURN_IF_ERROR(MaybeVerifyExecutableFingerprintAcrossProcesses(
+      client, *executable, preproc_options, compile_options));
 
   return Run(client, executable.get(), arguments, running_options, engine);
 }
@@ -1561,8 +2073,21 @@ absl::StatusOr<CompileOptions> CompleteCompileOptions(
     const HloModule& hlo_module, CompileOptions compile_options,
     const PreprocessingOptions& preproc_options) {
   ParameterType parameter_type = GetParameterType(hlo_module);
+  const ExecutableBuildOptions& build_options =
+      compile_options.executable_build_options;
+  // JAX defers the tupling of large argument lists to the ShardyXLA pass via
+  // the `xla.sdy.use_tuple_args` frontend attribute (see mlir_to_hlo.cc), so a
+  // module with flat parameters compiles to an executable with a single tuple
+  // parameter whenever that pass runs, i.e. Shardy is enabled and HLO passes
+  // are not skipped.
+  const bool inputs_will_be_rewritten_as_tuple =
+      build_options.use_shardy_partitioner() &&
+      !build_options.run_backend_only() &&
+      !build_options.debug_options().xla_disable_all_hlo_passes() &&
+      hlo_module.frontend_attributes().map().contains("xla.sdy.use_tuple_args");
   compile_options.parameter_is_tupled_arguments =
-      (parameter_type == ParameterType::kOneTupleOfArrays);
+      parameter_type == ParameterType::kOneTupleOfArrays ||
+      inputs_will_be_rewritten_as_tuple;
   if (preproc_options.force_auto_layout) {
     XlaComputation computation(hlo_module.ToProto());
     ABSL_ASSIGN_OR_RETURN(ProgramShape program_shape,
@@ -1595,10 +2120,10 @@ namespace {
 // StableHLO mlir::Module or to XlaComputation and calls the compile_function
 // which should take either of these as input.
 template <typename R, typename T>
-absl::StatusOr<std::unique_ptr<R>> ConvertAndCallCompiler(
-    bool compile_as_stablehlo, HloModule* hlo_module, T&& compile_function) {
-  auto compile_and_log =
-      [&](auto&& module) -> absl::StatusOr<std::unique_ptr<R>> {
+absl::StatusOr<R> ConvertAndCallCompiler(bool compile_as_stablehlo,
+                                         HloModule* hlo_module,
+                                         T&& compile_function) {
+  auto compile_and_log = [&](auto&& module) -> absl::StatusOr<R> {
     VLOG(1) << "FunctionalHloRunner: compilation started.";
     ABSL_ASSIGN_OR_RETURN(
         auto result, compile_function(std::forward<decltype(module)>(module)));
@@ -1635,14 +2160,19 @@ absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Compile(
       CompileOptions modified_compile_options,
       CompleteCompileOptions(*hlo_module, compile_options, preproc_options));
 
-  return ConvertAndCallCompiler<PjRtLoadedExecutable>(
-      preproc_options.compile_as_stablehlo, hlo_module, [&](auto&& module) {
-        return client.CompileAndLoad(std::forward<decltype(module)>(module),
-                                     modified_compile_options);
-      });
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<PjRtLoadedExecutable> executable,
+      ConvertAndCallCompiler<std::unique_ptr<PjRtLoadedExecutable>>(
+          preproc_options.compile_as_stablehlo, hlo_module, [&](auto&& module) {
+            return client.CompileAndLoad(std::forward<decltype(module)>(module),
+                                         modified_compile_options);
+          }));
+  ABSL_RETURN_IF_ERROR(MaybeVerifyExecutableFingerprintAcrossProcesses(
+      client, *executable, preproc_options, modified_compile_options));
+  return executable;
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+absl::StatusOr<PjRtExecutableRef> Compile(
     PjRtClient& client, HloModule* hlo_module,
     const PreprocessingOptions& preproc_options,
     const CompileOptions& compile_options,
@@ -1657,7 +2187,7 @@ absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
       CompileOptions modified_compile_options,
       CompleteCompileOptions(*hlo_module, compile_options, preproc_options));
 
-  return ConvertAndCallCompiler<PjRtExecutable>(
+  return ConvertAndCallCompiler<PjRtExecutableRef>(
       preproc_options.compile_as_stablehlo, hlo_module, [&](auto&& module) {
         return PjRtCompile(modified_compile_options,
                            std::forward<decltype(module)>(module), topology,
@@ -1692,11 +2222,10 @@ absl::StatusOr<FunctionalHloRunner::PerDeviceLiteralVecType> Run(
                                    running_options,
                                    /*flattened_arguments=*/true);
     }
-    // If the per-device argument is not a single tuple, we ignore the
-    // flatten_tupled_arguments parameter and assume the provided arguments have
-    // already been flattened.
+    // If the per-device argument is not a single tuple, we assume the provided
+    // arguments have already been flattened.
     return CopyArgumentsToDevice(client, executable, arguments, running_options,
-                                 /*flattened_arguments=*/false);
+                                 /*flattened_arguments=*/true);
   };
   return RunInternal(client, executable, create_argument_buffers_on_device,
                      running_options);
@@ -1780,58 +2309,6 @@ absl::StatusOr<ResolveTopologyResult> ResolveTopology(
 }
 
 }  // namespace FunctionalHloRunner
-
-HLORunnerProfiler::HLORunnerProfiler(absl::string_view dump_path,
-                                     bool keep_xspace)
-    : dump_path_(dump_path), keep_xspace_(keep_xspace) {}
-
-absl::StatusOr<std::unique_ptr<HLORunnerProfiler>> HLORunnerProfiler::Create(
-    absl::string_view dump_path, bool keep_xspace) {
-  if (dump_path.empty()) {
-    return absl::InvalidArgumentError(
-        "Please provide a valid dump path to save XSpace results to disk.");
-  }
-  return std::make_unique<HLORunnerProfiler>(dump_path, keep_xspace);
-}
-
-void HLORunnerProfiler::CreateSession() {
-  auto options = tsl::ProfilerSession::DefaultOptions();
-  session_ = tsl::ProfilerSession::Create(options);
-}
-
-void HLORunnerProfiler::UploadSession() {
-  xspace_ = std::make_unique<tensorflow::profiler::XSpace>();
-  // Stops the ProfilerSession
-  CHECK_OK(session_->CollectData(xspace_.get()));
-
-  CHECK(!dump_path_.empty());
-
-  std::string unique_dump_path = dump_path_;
-  if (session_index_ > 0) {
-    absl::string_view stem = dump_path_;
-    absl::string_view suffix = "";
-    const std::string::size_type dot_pos = dump_path_.rfind('.');
-    const std::string::size_type slash_pos = dump_path_.rfind('/');
-    if (dot_pos != std::string::npos &&
-        (slash_pos == std::string::npos || dot_pos > slash_pos)) {
-      suffix = stem.substr(dot_pos);
-      stem = stem.substr(0, dot_pos);
-    }
-    unique_dump_path = absl::StrCat(stem, "_", session_index_, suffix);
-  }
-  ++session_index_;
-
-  LOG(INFO) << "Saving xspace result to " << unique_dump_path;
-  // Save in binary format to create xprof sessions and extract device stats.
-  CHECK_OK(WriteBinaryProto(tsl::Env::Default(), unique_dump_path, *xspace_));
-  if (!keep_xspace_) {
-    xspace_ = nullptr;
-  }
-}
-
-const tensorflow::profiler::XSpace* HLORunnerProfiler::GetXSpace() {
-  return xspace_.get();
-}
 
 void AddShardingAnnotationsToSpmdPartitionedModule(HloModule* hlo_module) {
   auto set_manual_sharding = [](HloInstruction* hlo) {

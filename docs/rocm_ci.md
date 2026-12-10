@@ -92,8 +92,11 @@ The `xla` job is *not* gated on `github.base_ref == 'main'`; the `jax` job is.
 This means the JAX suite only runs for PRs targeted at `main`, while the XLA
 suite runs for any PR plus `workflow_dispatch`.
 
-`timeout-minutes` is set at the job level, with a tighter `timeout-minutes: 60`
-(XLA single-GPU, JAX) or 80 (XLA CPU suite) on each test step.
+`timeout-minutes: 50` is set at the job level, with a tighter
+`timeout-minutes: 45` (XLA single-GPU, JAX) or 30 (XLA CPU suite) on each test
+step. On pull requests, `rocm-config` runs `change_detector.py` to skip
+unaffected `jax`/`xla` jobs before allocating GPU runners, and `bazel_diff.py`
+restricts the XLA test steps to impacted targets via `--target_pattern_file`.
 
 ## XLA CI job
 
@@ -122,8 +125,7 @@ build:ci_rocm_cpu --strategy=TestRunner=local
 ```
 
 A third config, `ci_multi_gpu`, exists in the bazelrc but is not currently
-triggered from `rocm_ci.yml` — it is used by the standalone helper
-`run_xla_multi_gpu.sh` on hosts with ≥4 GPUs.
+triggered from `rocm_ci.yml`.
 
 ### Tag filtering
 
@@ -265,18 +267,8 @@ The XLA single-GPU step in `rocm_ci.yml` uses essentially this approach by
 passing `--internal_spawn_scheduler --strategy=TestRunner=dynamic` directly on
 the command line on top of `--config=rocm_rbe`.
 
-The third "umbrella" config, `rocm_ci`, is loaded via:
-
-```
-# rocm_xla_ci.bazelrc
-try-import /usertools/rocm.bazelrc
-try-import %workspace%/build_tools/rocm/rocm_xla.bazelrc
-```
-
-`/usertools/rocm.bazelrc` is provided by the AMD-built Docker image (it encodes
-the host's ROCm install paths); the in-tree bazelrc is layered on top.
-`--config=rocm_ci` therefore means "use the in-image ROCm toolchain plus the
-in-tree XLA configs".
+`build_tools/rocm/rocm_xla_ci.bazelrc`, the `--bazelrc` the CI scripts pass,
+imports `build_tools/rocm/rocm_xla.bazelrc`, which defines the configs above.
 
 ## GPU locking
 
@@ -339,24 +331,9 @@ the affected test actions to re-run.
 
 ## Standalone helpers
 
-Three scripts in `build_tools/rocm/` are designed to be run by hand against a
-local AMD machine and follow the same conventions as CI:
-
--   **`run_xla.sh`** — single-GPU XLA test sweep. Detects GPU count via
-    `rocm-smi`, computes `N_TEST_JOBS = TF_GPU_COUNT * TF_TESTS_PER_GPU`, pulls
-    `gfx*` ID from `rocminfo` to set `TF_ROCM_AMDGPU_TARGETS`, and invokes
-    `bazel test --config=rocm_ci --config=xla_sgpu …` with a similar tag filter
-    recipe as CI (though they differ slightly in implementation details). Uses
-    `--run_under=//build_tools/ci:parallel_gpu_execute` (the CUDA-style
-    wrapper).
--   **`run_xla_multi_gpu.sh`** — multi-GPU XLA test sweep. Requires
-    `TF_GPU_COUNT ≥ 4`, otherwise it exits silently. Uses `--config=xla_mgpu`,
-    sets `NCCL_MAX_NCHANNELS=1`, and notably does *not* pass
-    `--run_under=//build_tools/ci:parallel_gpu_execute` — collective tests need
-    to see all the GPUs at once, so per-test GPU pinning would break them.
--   **`run_xla_ci_build.sh`** — the in-tree legacy version of what the CI now
-    fetches from `ROCm/xla`. Useful as documentation for how `--config=…`
-    arguments map to tag filters.
+`build_tools/rocm/run_xla_ci_build.sh`, the script CI runs, can also be run
+by hand against a local AMD machine; it shows how `--config=…` arguments map to
+tag filters.
 
 These three exist for AMD developers reproducing CI behaviour locally.
 
@@ -371,7 +348,7 @@ The runner pool and container for this job are:
 
 ```yaml
 {
-  pool: "linux-x86-n2-16",
+  pool: "linux-x86-n4-16",
   container: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest",
   name: "XLA Linux x86 GPU ROCm",
   repo: "openxla/xla",
@@ -415,24 +392,22 @@ Build(
     *plus* an explicit `"gpu"` include, since `build.py` does not have the
     `rocm_tag_filters.sh` script in scope.
 
-`build.py` is just a config-as-data factory: it emits three Bazel commands per
-build — dry-run (`--nobuild`) retry, real build, and `bazel analyze-profile
-profile.json.gz`:
+`build.py` is just a config-as-data factory: it emits the Bazel build/test
+command per build (followed by `bazel analyze-profile profile.json.gz` in
+`execute_build_commands`):
 
 ```python
-def commands(self) -> List[List[str]]:
+def commands(self, target_pattern_file: Optional[str] = None) -> List[List[str]]:
     cmds = []
     cmds.extend(self.extra_setup_commands)
-    if not (macos_build or windows_build):
-      cmds.append(retry(self.bazel_command(subcommand="build",
-                                           extra_options=("--nobuild",))))
-    cmds.append(self.bazel_command(subcommand=self.subcommand))
-    cmds.append(["bazel", "analyze-profile", "profile.json.gz"])
+    cmds.append(
+        self.bazel_command(
+            subcommand=self.subcommand,
+            target_pattern_file=target_pattern_file,
+        )
+    )
     return cmds
 ```
-
-The dry-run-then-build pattern allows retrying transient package-fetch failures
-without rebuilding.
 
 This phase ensures compilation regressions are caught even if GPU runners are
 unavailable.
@@ -476,7 +451,7 @@ PR commit
    │       │
    │       └─► XLA Linux x86 GPU ROCm
    │             └─► build_tools/ci/build.py
-   │                   └─► bazel build (nobuild → real)
+   │                   └─► bazel build
    │                         configs: warnings + rbe_linux_cpu +
    │                                  rocm_clang_hermetic
    │                         tag filter: rocm_tag_filter (compile-only)
@@ -508,9 +483,6 @@ If anything fails:
 -   An EngFlow link (`https://wardite.cluster.engflow.com/invocation/<UUID>`) is
     printed by Bazel; it is the canonical place to look at action logs, cache
     hits, and per-test stdout.
--   Profile data goes to `/tf/pkg/profile.json.gz` (this path is hardcoded in
-    the AMD scripts; the container `--tmpfs` plus the `/tf/pkg` directory is
-    where Bazel writes timing data for `bazel analyze-profile`).
 -   `lscpu` and `rocminfo` output are at the top of each job log, which is often
     enough to triage "is the GPU actually visible to the container".
 

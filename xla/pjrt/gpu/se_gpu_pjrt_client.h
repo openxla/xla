@@ -32,18 +32,21 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "tsl/platform/numa.h"
 #include "xla/backends/gpu/collectives/allocator_memory_registration.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/collectives/gpu_cliques.h"
+#include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/client/local_client.h"
 #include "xla/executable_run_options.h"
 #include "xla/future.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/layout.h"
+#include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/pjrt/distributed/coordination/coordination_service.pb.h"
 #include "xla/pjrt/distributed/key_value_store_interface.h"
+#include "xla/pjrt/gpu/allocator_config.h"
+#include "xla/pjrt/gpu/gpu_dma_buf_cache.h"
 #include "xla/pjrt/gpu/se_gpu_topology_description.h"
 #include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
@@ -51,15 +54,14 @@ limitations under the License.
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
-#include "xla/pjrt/plugin/xla_gpu/xla_gpu_allocator_config.h"
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_client_options.h"
 #include "xla/pjrt/raw_buffer.h"
 #include "xla/pjrt/se/buffer_sequencing_event.h"
 #include "xla/pjrt/se/local_device_state.h"
 #include "xla/pjrt/se/pjrt_stream_executor_client.h"
 #include "xla/pjrt/se/se_raw_buffer.h"
+#include "xla/pjrt/se/tracked_device_buffer.h"
 #include "xla/runtime/device_id.h"
-#include "xla/service/gpu/gpu_executable_run_options.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/gpu_topology.pb.h"
 #include "xla/shape.h"
@@ -91,6 +93,7 @@ class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
       LocalClient* client,
       std::unique_ptr<HostMemoryAllocator> host_memory_allocator,
       bool should_stage_host_to_device_transfers,
+      bool confidential_computing_enabled,
       std::unique_ptr<AsyncWorkRunner> async_work_runner,
       se::StreamExecutor* executor = nullptr,
       std::shared_ptr<KeyValueStoreInterface> kv_store = nullptr,
@@ -98,25 +101,24 @@ class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
       bool abort_collectives_on_failure = false,
       std::unique_ptr<gpu::GpuExecutableRunOptions> gpu_run_options = nullptr,
       std::shared_ptr<gpu::AllocatorMemoryRegistration> memory_registration =
-          nullptr)
+          nullptr,
+      tsl::RCReference<const GpuMultiSliceConfig> multi_slice_config = {},
+      std::shared_ptr<GpuDmaBufCache> dma_buf_cache = nullptr)
       : PjRtStreamExecutorRawClient(
-            std::move(local_device_states), std::move(allocator), client,
-            std::move(host_memory_allocator),
+            platform_id, std::move(local_device_states), std::move(allocator),
+            client, std::move(host_memory_allocator),
             should_stage_host_to_device_transfers, std::move(async_work_runner),
-            executor, std::move(gpu_run_options)),
-        platform_id_(platform_id),
+            executor, std::move(gpu_run_options),
+            confidential_computing_enabled, std::move(multi_slice_config)),
         kv_store_(std::move(kv_store)),
         cache_fabric_handles_(cache_fabric_handles),
         abort_collectives_on_failure_(abort_collectives_on_failure),
-        memory_registration_(std::move(memory_registration)) {}
+        memory_registration_(std::move(memory_registration)),
+        dma_buf_cache_(dma_buf_cache != nullptr
+                           ? std::move(dma_buf_cache)
+                           : std::make_shared<GpuDmaBufCache>()) {}
 
-  std::optional<std::shared_ptr<KeyValueStoreInterface>> key_value_store()
-      const override {
-    if (!kv_store_) {
-      return std::nullopt;
-    }
-    return kv_store_;
-  }
+  ~StreamExecutorGpuRawClient() override;
 
   void ScheduleRemoteSend(LocalDeviceId local_device_id, int memory_kind_id,
                           PjRtRawBufferRef raw_buffer,
@@ -135,10 +137,16 @@ class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
       std::vector<CommonPjRtClient::CrossHostTransferSpec> transfer_specs)
       override;
 
+  tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess>
+  AcquireExternalDmaAccess(
+      LocalDeviceState* local_device, const PJRT_Memory* memory_space,
+      tsl::AsyncValueRef<RawSEDeviceMemory> device_buffer) override;
+
   void UpdateCompileOptionsTopology(const PjRtTopologyDescription& topology,
                                     CompileOptions* options) const override;
 
-  void UpdateGlobalProcessInfo(absl::Span<xla::coordination::TaskInfo> infos);
+  void UpdateGlobalProcessInfo(
+      absl::Span<xla::coordination::TaskInfo> infos) override;
 
   absl::StatusOr<std::unique_ptr<PjRtRuntimeAbiVersion>> RuntimeAbiVersion()
       const override;
@@ -146,6 +154,8 @@ class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
   void RecordMemoryStats(LocalDeviceState* local_device_state) override;
 
  private:
+  class RemoteSendBatcher;
+
   void ScheduleTransfersOnLocalDevice(
       LocalDeviceState* local_device_state, GlobalDeviceId device_id,
       tsl::AsyncValueRef<BufferSequencingEvent> transfer_event,
@@ -162,8 +172,6 @@ class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
   absl::StatusOr<std::shared_ptr<se::DeviceAddressBase>>
   GetOrImportFabricHandle(se::StreamExecutor* executor,
                           absl::string_view fabric_handle);
-
-  PjRtPlatformId platform_id_;
 
   std::shared_ptr<KeyValueStoreInterface> kv_store_;
   // Whether to cache fabric handles. Exporting and importing fabric handles can
@@ -185,6 +193,12 @@ class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
       imported_fabric_handles_ ABSL_GUARDED_BY(mu_);
 
   std::shared_ptr<gpu::AllocatorMemoryRegistration> memory_registration_;
+
+  // Caches exported Linux dma-buf fds per suballocator chunk.
+  std::shared_ptr<GpuDmaBufCache> dma_buf_cache_;
+
+  // Coalesces sender-side KV store completion signals per transfer batch.
+  std::shared_ptr<RemoteSendBatcher> remote_send_batcher_ ABSL_GUARDED_BY(mu_);
 };
 
 absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
@@ -209,9 +223,18 @@ absl::Status ExchangeEmptyStreamExecutorGpuTopology(
     absl::Duration get_global_topology_timeout = absl::Minutes(5));
 
 // Creates allocator memory registration and adds the required suballocator
-// visitors to `allocator_config`.
+// visitors to `allocator_config`. Returns nullptr when registration is off or
+// the pool is not preallocated.
 std::shared_ptr<gpu::AllocatorMemoryRegistration>
 CreateAllocatorMemoryRegistration(GpuAllocatorConfig* allocator_config);
+
+// Memory fraction the BFC allocator is built with: the client's resolved
+// policy unless --xla_gpu_memory_fraction_policy is set, pinned to a
+// FixedMemFraction (with a warning) when
+// --xla_gpu_enable_nccl_user_buffers_in_default_space requires a fixed arena
+// for the shared spatial pool. Fails if the flag does not parse.
+absl::StatusOr<MemFraction> ResolveBfcMemFraction(
+    const GpuAllocatorConfig& allocator_config);
 
 }  // namespace xla
 

@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/pass/hlo_pass_registry.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
@@ -124,6 +125,11 @@ std::optional<MovableCluster> FindMovableClusterAtBodyRoot(
                 << " multiple collective permutes";
         return std::nullopt;
       }
+      if (visiting->operand_count() != 1) {
+        VLOG(2) << "Cannot move: " << visiting->name()
+                << " unsupported collective permute arity";
+        return std::nullopt;
+      }
       cluster.collective_permute = visiting;
       continue;
     }
@@ -144,6 +150,11 @@ std::optional<MovableCluster> FindMovableClusterAtBodyRoot(
 }
 
 absl::flat_hash_set<int64_t> FindIndicesUnusedAfterLoop(HloInstruction* loop) {
+  // A root while returns its entire tuple from the enclosing computation, even
+  // when users() is empty or only extracts a subset of elements.
+  if (loop->IsRoot()) {
+    return {};
+  }
   absl::flat_hash_set<int64_t> indices;
   int64_t count = loop->shape().tuple_shapes().size();
   for (int64_t i = 0; i < count; ++i) {
@@ -322,5 +333,13 @@ absl::StatusOr<bool> CollectivePermuteMotion::RunImpl(
   }
   return changed;
 }
+
+namespace {
+
+const HloPassFactory* const kCollectivePermuteMotionRegistration =
+    RegisterHloPassFactory<DefaultHloPassFactory<CollectivePermuteMotion>>(
+        "collective-permute-motion");
+
+}  // namespace
 
 }  // namespace xla

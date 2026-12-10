@@ -105,8 +105,55 @@ TEST(GpuCollectivesTest, SplitCommunicators) {
   ASSERT_OK_AND_ASSIGN(
       auto split_comms,
       SplitCommunicators(executors, comms, {kD0, kD1}, /*blocking=*/true));
-  EXPECT_TRUE(split_comms[0]->platform_comm().handle);
-  EXPECT_TRUE(split_comms[1]->platform_comm().handle);
+  EXPECT_NE(split_comms[0]->platform_comm().handle, nullptr);
+  EXPECT_NE(split_comms[1]->platform_comm().handle, nullptr);
+}
+
+// Verifies that nonblocking splits return non-null child communicators.
+TEST(GpuCollectivesTest, SplitCommunicatorsNonblocking) {
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       PlatformUtil::GetPlatform("gpu"));
+
+  if (platform->VisibleDeviceCount() < 2) {
+    GTEST_SKIP() << "Test requires at least 2 GPUs";
+  }
+
+  ASSERT_OK_AND_ASSIGN(std::vector<se::StreamExecutor*> executors,
+                       CreateExecutors(platform, 2));
+
+  ASSERT_OK_AND_ASSIGN(auto comms, CreateCommunicators(executors, {kD0, kD1},
+                                                       /*blocking=*/false));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto split_comms,
+      SplitCommunicators(executors, comms, {kD0, kD1}, /*blocking=*/false));
+  EXPECT_NE(split_comms[0]->platform_comm().handle, nullptr);
+  EXPECT_NE(split_comms[1]->platform_comm().handle, nullptr);
+  EXPECT_OK(split_comms[0]->HealthCheck());
+  EXPECT_OK(split_comms[1]->HealthCheck());
+}
+
+// Verifies that splitting an aborted parent fails before calling into NCCL.
+TEST(GpuCollectivesTest, SplitAbortedCommunicatorsFails) {
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       PlatformUtil::GetPlatform("gpu"));
+
+  if (platform->VisibleDeviceCount() < 2) {
+    GTEST_SKIP() << "Test requires at least 2 GPUs";
+  }
+
+  ASSERT_OK_AND_ASSIGN(std::vector<se::StreamExecutor*> executors,
+                       CreateExecutors(platform, 2));
+
+  ASSERT_OK_AND_ASSIGN(auto comms, CreateCommunicators(executors, {kD0, kD1},
+                                                       /*blocking=*/false));
+  ASSERT_OK(comms[0]->Abort());
+  ASSERT_OK(comms[1]->Abort());
+
+  EXPECT_THAT(
+      SplitCommunicators(executors, comms, {kD0, kD1}, /*blocking=*/false),
+      absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition,
+                             testing::HasSubstr("Cannot split an aborted")));
 }
 
 TEST(GpuCollectivesTest, GroupLaunchMultipleCommunicators) {
@@ -167,17 +214,18 @@ TEST(GpuCollectivesTest, GroupLaunchMultipleCommunicators) {
     GpuCollectives::Executor executor2(streams[2].get());
     GpuCollectives::Executor executor3(streams[3].get());
 
-    ABSL_RETURN_IF_ERROR(
-        comms01[0]->LaunchAllReduce(send_buffers[0], recv_buffers[0], F32,
-                                    kCount, ReductionKind::SUM, executor0));
-    ABSL_RETURN_IF_ERROR(
-        comms01[1]->LaunchAllReduce(send_buffers[1], recv_buffers[1], F32,
-                                    kCount, ReductionKind::SUM, executor1));
-    ABSL_RETURN_IF_ERROR(
-        comms23[0]->LaunchAllReduce(send_buffers[2], recv_buffers[2], F32,
-                                    kCount, ReductionKind::SUM, executor2));
+    ABSL_RETURN_IF_ERROR(comms01[0]->LaunchAllReduce(
+        send_buffers[0], recv_buffers[0], F32, kCount, ReductionKind::SUM,
+        executor0, /*is_rma=*/false));
+    ABSL_RETURN_IF_ERROR(comms01[1]->LaunchAllReduce(
+        send_buffers[1], recv_buffers[1], F32, kCount, ReductionKind::SUM,
+        executor1, /*is_rma=*/false));
+    ABSL_RETURN_IF_ERROR(comms23[0]->LaunchAllReduce(
+        send_buffers[2], recv_buffers[2], F32, kCount, ReductionKind::SUM,
+        executor2, /*is_rma=*/false));
     return comms23[1]->LaunchAllReduce(send_buffers[3], recv_buffers[3], F32,
-                                       kCount, ReductionKind::SUM, executor3);
+                                       kCount, ReductionKind::SUM, executor3,
+                                       /*is_rma=*/false);
   }));
 
   std::vector<std::array<float, kCount>> expected = {
@@ -287,6 +335,13 @@ TEST(GpuCollectivesTest, CreateSymmetricMemoryOnDifferentComms) {
                        CreateCommunicators(executors.first(2), {kD0, kD1}));
   ASSERT_OK_AND_ASSIGN(auto comms23,
                        CreateCommunicators(executors.last(2), {kD2, kD3}));
+
+  auto supports_device_comm = [](auto& c) { return c->SupportsDeviceComm(); };
+  if (!absl::c_all_of(comms0123, supports_device_comm) ||
+      !absl::c_all_of(comms01, supports_device_comm) ||
+      !absl::c_all_of(comms23, supports_device_comm)) {
+    GTEST_SKIP() << "GPU communicators do not support symmetric memory";
+  }
 
   ASSERT_OK_AND_ASSIGN(auto allocators, CreateMemoryAllocators(executors));
   ASSERT_OK_AND_ASSIGN(auto allocs_vec, Allocate(allocators, 1024));
@@ -471,11 +526,13 @@ TEST(GpuCollectivesTest, PutAndWaitSignal) {
   tsl::thread::ThreadPool pool(tsl::Env::Default(), "collectives", 2);
   tsl::Executor& exec = *pool.AsExecutor();
 
-  auto fsymm_send = CreateSymmetricMemory(exec, comms, send_allocs);
+  auto fsymm_send = CreateSymmetricMemory(exec, comms, send_allocs,
+                                          /*symmetric_window=*/true);
   ASSERT_OK_AND_ASSIGN(auto symm_send,
                        AwaitSymmetricMemory(std::move(fsymm_send)));
 
-  auto fsymm_recv = CreateSymmetricMemory(exec, comms, recv_allocs);
+  auto fsymm_recv = CreateSymmetricMemory(exec, comms, recv_allocs,
+                                          /*symmetric_window=*/true);
   ASSERT_OK_AND_ASSIGN(auto symm_recv,
                        AwaitSymmetricMemory(std::move(fsymm_recv)));
 
@@ -581,11 +638,13 @@ TEST(GpuCollectivesTest, PutAndWaitSignals) {
   tsl::thread::ThreadPool pool(tsl::Env::Default(), "collectives", 4);
   tsl::Executor& exec = *pool.AsExecutor();
 
-  auto fsymm_send = CreateSymmetricMemory(exec, comms, send_allocs);
+  auto fsymm_send = CreateSymmetricMemory(exec, comms, send_allocs,
+                                          /*symmetric_window=*/true);
   ASSERT_OK_AND_ASSIGN(auto symm_send,
                        AwaitSymmetricMemory(std::move(fsymm_send)));
 
-  auto fsymm_recv = CreateSymmetricMemory(exec, comms, recv_allocs);
+  auto fsymm_recv = CreateSymmetricMemory(exec, comms, recv_allocs,
+                                          /*symmetric_window=*/true);
   ASSERT_OK_AND_ASSIGN(auto symm_recv,
                        AwaitSymmetricMemory(std::move(fsymm_recv)));
 
@@ -684,10 +743,8 @@ TEST(GpuCollectivesTest, AllocatorMemoryRegistrationRegistersWithClique) {
   ASSERT_OK(registration->RegisterWithClique(clique));
 }
 
-// Smoke test for the MORI backbone: creates a MORI communicator and exercises
-// MoriCollectives::Allocate/Deallocate. MORI is a ROCm-only backend and the
-// current implementation is bindings-free (stubbed), so this only verifies the
-// plumbing is reachable and does not crash.
+// Smoke test for the MORI backend: creates MORI communicators over the global
+// clique and allocates from every device's symmetric heap.
 TEST(GpuCollectivesTest, MoriCreateCommunicatorAndAllocate) {
   ASSERT_OK_AND_ASSIGN(se::Platform * platform,
                        PlatformUtil::GetPlatform("gpu"));
@@ -700,6 +757,10 @@ TEST(GpuCollectivesTest, MoriCreateCommunicatorAndAllocate) {
   if (platform->VisibleDeviceCount() < 4) {
     GTEST_SKIP() << "Test requires at least 4 GPUs";
   }
+
+  // MORI's CCO backend requires the SDMA copy path. Enable it unless the
+  // environment already overrides it, before MORI is resolved/initialized.
+  tsl::setenv("MORI_ENABLE_SDMA", "1", /*overwrite=*/0);
 
   auto* mori = xla::gpu::GpuCollectives::Resolve("ROCM", "mori");
   ASSERT_NE(mori, nullptr);
@@ -714,12 +775,14 @@ TEST(GpuCollectivesTest, MoriCreateCommunicatorAndAllocate) {
   ASSERT_OK_AND_ASSIGN(size_t num_ranks, comms[0]->NumRanks());
   EXPECT_EQ(num_ranks, 4u);
 
-  // Exercise Allocate/Deallocate wiring. The bindings-free stubs are inert
-  // (Allocate returns an error, Deallocate is unimplemented), so we only verify
-  // the calls are reachable and do not crash.
-  auto buffer_or = mori->Allocate(1024);
-  void* buffer = buffer_or.ok() ? *buffer_or : nullptr;
-  ASSERT_OK(mori->Deallocate(buffer));
+  // MoriCollectives::Allocate uses the current device's facade, and every PE
+  // must issue the same allocation sequence, so allocate once per device.
+  for (se::StreamExecutor* executor : executors) {
+    auto activate_context = executor->Activate();
+    ASSERT_OK_AND_ASSIGN(void* buffer, mori->Allocate(1024));
+    EXPECT_NE(buffer, nullptr);
+    ASSERT_OK(mori->Deallocate(buffer));
+  }
 }
 
 }  // namespace

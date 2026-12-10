@@ -324,14 +324,16 @@ class AsyncValue {
   // safely cast to `T`. This means it is useful mainly as a debugging aid for
   // use in assert() etc.
 
-  template <typename T, std::enable_if_t<internal::kMaybeBase<T>>* = nullptr>
+  template <typename T>
+    requires internal::kMaybeBase<T>
   bool IsTypeIdCompatible() const {
     // We can't do a GetTypeId<T> in this case because `T` might be an abstract
     // class.  So we conservatively return true.
     return true;
   }
 
-  template <typename T, std::enable_if_t<!internal::kMaybeBase<T>>* = nullptr>
+  template <typename T>
+    requires(!internal::kMaybeBase<T>)
   bool IsTypeIdCompatible() const {
     return GetTypeId<T>() == type_id_;
   }
@@ -940,7 +942,9 @@ inline AsyncValue* AsyncValue::AddRef(uint32_t count) {
     // We try hard to make the fast path for non-refcounted async values to be
     // as fast as possible. It's ok if we mispredict this branch, because atomic
     // operations below are order of magnitude more expensive.
-    if (ABSL_PREDICT_TRUE(!is_refcounted_)) return this;
+    if (ABSL_PREDICT_TRUE(!is_refcounted_)) {
+      return this;
+    }
   }
 
   if (ABSL_PREDICT_FALSE(count == 0)) {
@@ -965,7 +969,9 @@ inline void AsyncValue::DropRef(uint32_t count) {
     // We try hard to make the fast path for non-refcounted async values to be
     // as fast as possible. It's ok if we mispredict this branch, because atomic
     // operations below are order of magnitude more expensive.
-    if (ABSL_PREDICT_TRUE(!is_refcounted_)) return;
+    if (ABSL_PREDICT_TRUE(!is_refcounted_)) {
+      return;
+    }
   }
 
   if (ABSL_PREDICT_FALSE(count == 0)) {

@@ -31,6 +31,7 @@ limitations under the License.
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/log/vlog_is_on.h"
@@ -43,6 +44,7 @@ limitations under the License.
 #include "tsl/platform/platform.h"
 #include "tsl/profiler/lib/profiler_lock.h"
 #include "tsl/profiler/lib/traceme.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/runtime/async_execution.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/collective_group_thunk.h"
@@ -59,7 +61,6 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk_pass_pipeline.h"
 #include "xla/backends/gpu/runtime/while_thunk.h"
-#include "xla/backends/gpu/transforms/collectives/collective_ops_utils.h"
 #include "xla/ffi/ffi_registry.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/stream_executor/device_description.h"
@@ -100,7 +101,7 @@ std::optional<DebugOptions::CollectiveOpType> GetCollectiveOpType(
 
 CommandBufferConfig GetCommandBufferConfig(
     const DebugOptions& debug_options, const se::DeviceDescription& device_info,
-    const HloModule* hlo_module) {
+    int64_t num_local_devices) {
   absl::flat_hash_set<DebugOptions::CommandBufferCmdType> commands;
   for (auto cmd_type : debug_options.xla_gpu_enable_command_buffer()) {
     commands.insert(static_cast<DebugOptions::CommandBufferCmdType>(cmd_type));
@@ -119,12 +120,6 @@ CommandBufferConfig GetCommandBufferConfig(
     }
   } else {
     enabled_collectives.set(DebugOptions::ALLCOLLECTIVES);
-  }
-
-  // Extract slice_size (partition_size) from HloModule config if available.
-  int64_t num_local_devices = 0;
-  if (hlo_module != nullptr) {
-    num_local_devices = hlo_module->config().partition_size();
   }
 
   CommandBufferConfig config{
@@ -213,6 +208,13 @@ std::optional<DebugOptions::CommandBufferCmdType> GetCommandBufferCmdType(
       return DebugOptions::FUSION;
     case Thunk::kCollectiveKernel:
       return DebugOptions::COLLECTIVES_KERNEL;
+    case Thunk::kRaggedAllToAll: {
+      const auto& ra2a_thunk = static_cast<const RaggedAllToAllThunk&>(thunk);
+      if (ra2a_thunk.IsSymmetricMemoryKernelSupported()) {
+        return DebugOptions::COLLECTIVES_KERNEL;
+      }
+      return DebugOptions::COLLECTIVES;
+    }
     case Thunk::kWhile:
       return DebugOptions::WHILE;
     case Thunk::kConditional:
@@ -226,7 +228,6 @@ std::optional<DebugOptions::CommandBufferCmdType> GetCommandBufferCmdType(
     case Thunk::kCollectivePermute:
     case Thunk::kCollectiveReduce:
     case Thunk::kGroup:
-    case Thunk::kRaggedAllToAll:
     case Thunk::kReduceScatter:
     case Thunk::kRecv:
     case Thunk::kSend:
@@ -236,7 +237,6 @@ std::optional<DebugOptions::CommandBufferCmdType> GetCommandBufferCmdType(
     case Thunk::kConvolution:
       return DebugOptions::CONVOLUTION;
     case Thunk::kCustomCall:
-    case Thunk::kSelectK:
       return DebugOptions::CUSTOM_CALL;
     case Thunk::kCublasLtMatmul:
       return DebugOptions::CUBLASLT;
@@ -250,6 +250,8 @@ std::optional<DebugOptions::CommandBufferCmdType> GetCommandBufferCmdType(
 
 bool ThunkSequenceIsConvertible(const ThunkSequence& thunks,
                                 const CommandBufferConfig& config);
+bool LocalitySequenceIsStreamCapturable(const ThunkSequence& thunks,
+                                        const CommandBufferConfig& config);
 size_t CheckAsyncRegion(absl::Span<const std::unique_ptr<Thunk>> thunks,
                         const CommandBufferConfig& config);
 
@@ -338,7 +340,12 @@ bool IsConvertible(const RaggedAllToAllThunk& ra2a_thunk,
   }
 
   // 2. Check kernel support (types, limits)
-  if (!ra2a_thunk.IsOneShotKernelSupported()) {
+  int64_t slice_size = config.num_local_devices;
+  if (ra2a_thunk.IsSymmetricMemoryKernelSupported()) {
+    slice_size = ra2a_thunk.ragged_all_to_all_config()
+                     .fast_interconnect_slice_size_override.value_or(
+                         config.num_local_devices);
+  } else if (!ra2a_thunk.IsOneShotKernelSupported()) {
     return false;
   }
 
@@ -346,15 +353,14 @@ bool IsConvertible(const RaggedAllToAllThunk& ra2a_thunk,
   // If we know the slice size (devices per node), we MUST verify that
   // the collective is local. If it spans across nodes, the one-shot
   // kernel (and P2P) cannot be used.
-  if (config.num_local_devices > 0) {
+  if (slice_size > 0) {
     bool is_local = IsAllReplicasLocal(
-        config.num_local_devices,
-        ra2a_thunk.ragged_all_to_all_config().config.replica_groups,
+        slice_size, ra2a_thunk.ragged_all_to_all_config().config.replica_groups,
         ra2a_thunk.ragged_all_to_all_config().config.group_mode);
     if (!is_local) {
       VLOG(2) << "Skipping RaggedAllToAll Command Buffer conversion: "
                  "Operation requires multi-host communication "
-              << "(num_local_devices=" << config.num_local_devices
+              << "(num_local_devices=" << slice_size
               << "), but one-shot kernel only supports "
                  "local (intra-node) cliques.";
       return false;
@@ -390,6 +396,10 @@ static bool IsConvertible(
 // operation. This requires that all nested thunks are convertible.
 static bool IsConvertible(const AsyncStartThunk& async_start_thunk,
                           const CommandBufferConfig& config) {
+  if (async_start_thunk.execution_stream_id().is_locality_domain()) {
+    return LocalitySequenceIsStreamCapturable(async_start_thunk.thunks(),
+                                              config);
+  }
   return ThunkSequenceIsConvertible(async_start_thunk.thunks(), config);
 }
 
@@ -460,6 +470,47 @@ bool IsConvertible(const Thunk& thunk, const CommandBufferConfig& config) {
         static_cast<const CollectiveGroupThunk&>(thunk).thunks(), config);
   }
   return true;
+}
+
+bool IsLocalityStreamCapturable(const Thunk& thunk,
+                                const CommandBufferConfig& config) {
+  if (thunk.kind() == Thunk::kSequential) {
+    return LocalitySequenceIsStreamCapturable(
+        static_cast<const SequentialThunk&>(thunk).thunks(), config);
+  }
+
+  // Locality regions with nested async execution are rejected separately.
+  if (thunk.kind() == Thunk::kAsyncStart || thunk.kind() == Thunk::kAsyncDone ||
+      !IsConvertible(thunk, config)) {
+    return false;
+  }
+
+  // Conservatively allow only thunk kinds whose eager execution paths are
+  // known to support CUDA stream capture and cross-execution graph reuse.
+  // Other kinds leave the complete locality region on the op-by-op path.
+  switch (thunk.kind()) {
+    case Thunk::kKernel:
+    case Thunk::kCustomKernel:
+    case Thunk::kCopy:
+    case Thunk::kGemm:
+    case Thunk::kCublasLtMatmul:
+    case Thunk::kCuDnn:
+    case Thunk::kConvolution:
+      return true;
+    case Thunk::kCustomCall:
+      // IsConvertible verifies that this is a typed FFI custom call whose
+      // registration explicitly declares command-buffer compatibility.
+      return dynamic_cast<const CustomCallThunk*>(&thunk) != nullptr;
+    default:
+      return false;
+  }
+}
+
+bool LocalitySequenceIsStreamCapturable(const ThunkSequence& thunks,
+                                        const CommandBufferConfig& config) {
+  return absl::c_all_of(thunks, [&](const std::unique_ptr<Thunk>& thunk) {
+    return IsLocalityStreamCapturable(*thunk, config);
+  });
 }
 
 bool ThunkSequenceIsConvertible(const ThunkSequence& thunks,
@@ -610,6 +661,166 @@ size_t AsyncJoinEnd(absl::Span<const std::unique_ptr<Thunk>> thunks,
   return thunks.size();
 }
 
+absl::Status ValidateLocalityAsyncRegions(const ThunkSequence& sequence) {
+  absl::flat_hash_set<uint64_t> locality_start_ids;
+  absl::flat_hash_set<uint64_t> seen_starts;
+  absl::flat_hash_set<uint64_t> seen_dones;
+
+  // Visits one logical thunk sequence, flattening only SequentialThunk
+  // containers. Async and control-flow bodies have independent start/done
+  // pairing scopes and are validated separately below.
+  auto visit_top_level =
+      [&](auto&& self, const ThunkSequence& thunks,
+          absl::FunctionRef<absl::Status(const Thunk*)> visit) -> absl::Status {
+    for (const std::unique_ptr<Thunk>& thunk : thunks) {
+      if (thunk->kind() == Thunk::kSequential) {
+        ABSL_RETURN_IF_ERROR(self(
+            self, static_cast<const SequentialThunk*>(thunk.get())->thunks(),
+            visit));
+      } else {
+        ABSL_RETURN_IF_ERROR(visit(thunk.get()));
+      }
+    }
+    return absl::OkStatus();
+  };
+
+  // First walk: identify all locality starts in this sequence, reject duplicate
+  // IDs, and reject locality regions nested in another async body (or any async
+  // start nested inside a locality region). The one-child-graph locality model
+  // cannot represent those nested stream scopes without losing affinity.
+  ABSL_RETURN_IF_ERROR(visit_top_level(
+      visit_top_level, sequence, [&](const Thunk* thunk) -> absl::Status {
+        if (thunk->kind() != Thunk::kAsyncStart) {
+          return absl::OkStatus();
+        }
+        const auto* start = static_cast<const AsyncStartThunk*>(thunk);
+
+        // A locality region must contain only synchronous nested work. Any
+        // nested async start would require another execution stream that is not
+        // available while tracing on the locality Green Context stream. Recurse
+        // into DynamicSliceFusionV2Thunk explicitly because it does not expose
+        // its embedded thunk sequence through Thunk::WalkNested.
+        auto walk_async_body = [&](auto&& self,
+                                   const ThunkSequence& body) -> absl::Status {
+          return body.WalkNested([&](const Thunk* nested) -> absl::Status {
+            if (nested->kind() == Thunk::kDynamicSliceFusion) {
+              return self(self,
+                          static_cast<const DynamicSliceFusionV2Thunk*>(nested)
+                              ->thunks());
+            }
+            if (nested->kind() != Thunk::kAsyncStart) {
+              return absl::OkStatus();
+            }
+            const auto* nested_start =
+                static_cast<const AsyncStartThunk*>(nested);
+            if (start->execution_stream_id().is_locality_domain()) {
+              return InvalidArgument(
+                  "Locality-domain async region %d contains nested async "
+                  "start %d on stream %v; nested async regions are "
+                  "unsupported",
+                  start->async_execution_id().value(),
+                  nested_start->async_execution_id().value(),
+                  nested_start->execution_stream_id());
+            }
+
+            // Locality regions also must not be embedded in another async
+            // body, because they cannot be paired reliably in the parent
+            // command graph.
+            if (nested_start->execution_stream_id().is_locality_domain()) {
+              return InvalidArgument(
+                  "Nested locality-domain async region %d is unsupported",
+                  nested_start->async_execution_id().value());
+            }
+            return absl::OkStatus();
+          });
+        };
+        ABSL_RETURN_IF_ERROR(walk_async_body(walk_async_body, start->thunks()));
+
+        if (start->execution_stream_id().is_locality_domain()) {
+          uint64_t id = start->async_execution_id().value();
+          if (!locality_start_ids.insert(id).second) {
+            return InvalidArgument(
+                "Duplicate locality-domain async start id %d", id);
+          }
+        }
+        return absl::OkStatus();
+      }));
+
+  // Second walk: validate the ordering and uniqueness of matching done thunks.
+  // Generic numeric/communication async pairs are ignored unless their ID
+  // belongs to one of the locality starts collected above.
+  ABSL_RETURN_IF_ERROR(visit_top_level(
+      visit_top_level, sequence, [&](const Thunk* thunk) -> absl::Status {
+        if (thunk->kind() == Thunk::kAsyncStart) {
+          const auto* start = static_cast<const AsyncStartThunk*>(thunk);
+          uint64_t id = start->async_execution_id().value();
+          if (locality_start_ids.contains(id)) {
+            seen_starts.insert(id);
+          }
+          return absl::OkStatus();
+        }
+        if (thunk->kind() != Thunk::kAsyncDone) {
+          return absl::OkStatus();
+        }
+
+        uint64_t id = static_cast<const AsyncDoneThunk*>(thunk)
+                          ->async_execution_id()
+                          .value();
+        if (!locality_start_ids.contains(id)) {
+          return absl::OkStatus();
+        }
+        if (!seen_starts.contains(id)) {
+          return InvalidArgument(
+              "Locality-domain async done id %d precedes its start", id);
+        }
+        if (!seen_dones.insert(id).second) {
+          return InvalidArgument("Duplicate locality-domain async done id %d",
+                                 id);
+        }
+        return absl::OkStatus();
+      }));
+
+  // Every locality start must have exactly one matching done in this sequence.
+  // A missing done would leave the parent graph without a join point for the
+  // locality child branch.
+  std::vector<uint64_t> sorted_start_ids(locality_start_ids.begin(),
+                                         locality_start_ids.end());
+  absl::c_sort(sorted_start_ids);
+  for (uint64_t id : sorted_start_ids) {
+    if (!seen_dones.contains(id)) {
+      return InvalidArgument("Unpaired locality-domain async start id %d", id);
+    }
+  }
+
+  // Final walk: recursively validate independent thunk sequences hidden inside
+  // control-flow and embedded-executor thunks. Pairing is checked within each
+  // condition, body, branch, or embedded sequence rather than across their
+  // boundaries.
+  ABSL_RETURN_IF_ERROR(visit_top_level(
+      visit_top_level, sequence, [&](const Thunk* thunk) -> absl::Status {
+        if (thunk->kind() == Thunk::kWhile) {
+          const auto* while_thunk = static_cast<const WhileThunk*>(thunk);
+          ABSL_RETURN_IF_ERROR(ValidateLocalityAsyncRegions(
+              while_thunk->condition_executor().thunks()));
+          return ValidateLocalityAsyncRegions(
+              while_thunk->body_executor().thunks());
+        }
+        if (thunk->kind() == Thunk::kConditional) {
+          const auto* conditional = static_cast<const ConditionalThunk*>(thunk);
+          for (const auto& branch : conditional->branch_executors()) {
+            ABSL_RETURN_IF_ERROR(ValidateLocalityAsyncRegions(branch.thunks()));
+          }
+        }
+        if (thunk->kind() == Thunk::kDynamicSliceFusion) {
+          const auto* dynamic_slice =
+              static_cast<const DynamicSliceFusionV2Thunk*>(thunk);
+          return ValidateLocalityAsyncRegions(dynamic_slice->thunks());
+        }
+        return absl::OkStatus();
+      }));
+  return absl::OkStatus();
+}
+
 absl::StatusOr<CommandExecutor::SynchronizationMode> GetSynchronizationMode(
     DebugOptions::CommandBufferSchedulingMode scheduling_mode) {
   switch (scheduling_mode) {
@@ -627,11 +838,24 @@ absl::StatusOr<CommandExecutor::SynchronizationMode> GetSynchronizationMode(
   }
 }
 
+// The two options are independent: telemetry only records annotations while
+// command buffers are recorded or updated, and graph nodes appear in a profile
+// only if command buffers also stay enabled during profiling.
+CommandBufferThunkOptions CommandBufferThunkOptionsFrom(
+    const DebugOptions& debug_options) {
+  CommandBufferThunkOptions options;
+  options.enable_command_buffers_during_profiling =
+      debug_options.xla_enable_command_buffers_during_profiling();
+  options.enable_command_buffer_telemetry =
+      debug_options.xla_gpu_enable_command_buffer_telemetry();
+  return options;
+}
+
 absl::StatusOr<std::unique_ptr<CommandBufferThunk>>
 ConvertThunksToCommandBuffer(
     ThunkSequence thunks_to_convert,
     CommandExecutor::SynchronizationMode synchronization_mode,
-    const DebugOptions& debug_options) {
+    const DebugOptions& debug_options, int devices_in_process) {
   bool enable_loop_unroll = debug_options.xla_gpu_command_buffer_unroll_loops();
   ABSL_ASSIGN_OR_RETURN(
       CommandExecutor cmd_executor,
@@ -666,10 +890,10 @@ ConvertThunksToCommandBuffer(
                    absl::StrAppend(out, thunk->thunk_info().profile_annotation);
                  });
   return std::make_unique<CommandBufferThunk>(
-      std::move(cmd_executor), std::move(thunk_info),
+      std::move(cmd_executor), std::move(thunk_info), devices_in_process,
       std::make_unique<SequentialThunk>(Thunk::ThunkInfo(),
                                         std::move(thunks_to_convert)),
-      debug_options.xla_enable_command_buffers_during_profiling());
+      CommandBufferThunkOptionsFrom(debug_options));
 }
 
 int64_t CountCommandBufferSize(ThunkSequence& thunks) {
@@ -686,15 +910,43 @@ int64_t CountCommandBufferSize(ThunkSequence& thunks) {
   return std::max<int64_t>(thunks.size(), count);
 }
 
+bool ContainsCompleteLocalityAsyncRegion(const ThunkSequence& thunks) {
+  absl::flat_hash_set<uint64_t> locality_starts;
+  for (const std::unique_ptr<Thunk>& thunk : thunks) {
+    if (thunk->kind() != Thunk::kAsyncStart) {
+      continue;
+    }
+    const auto* start = static_cast<const AsyncStartThunk*>(thunk.get());
+    if (start->execution_stream_id().is_locality_domain()) {
+      locality_starts.insert(start->async_execution_id().value());
+    }
+  }
+  for (const std::unique_ptr<Thunk>& thunk : thunks) {
+    if (thunk->kind() != Thunk::kAsyncDone) {
+      continue;
+    }
+    uint64_t id = static_cast<const AsyncDoneThunk*>(thunk.get())
+                      ->async_execution_id()
+                      .value();
+    if (locality_starts.contains(id)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 absl::Status FlushCommandBuffer(
     CommandExecutor::SynchronizationMode synchronization_mode,
-    const DebugOptions& debug_options,
+    const DebugOptions& debug_options, int devices_in_process,
     ThunkSequence& current_command_buffer_thunks, ThunkSequence& new_thunks,
     bool& changed) {
   // If we don't have enough thunks to form a command buffer, we just add
   // them to the new thunks sequence as is.
-  if (CountCommandBufferSize(current_command_buffer_thunks) <
-      std::max(1, debug_options.xla_gpu_graph_min_graph_size())) {
+  bool contains_locality_region =
+      ContainsCompleteLocalityAsyncRegion(current_command_buffer_thunks);
+  if (!contains_locality_region &&
+      CountCommandBufferSize(current_command_buffer_thunks) <
+          std::max(1, debug_options.xla_gpu_graph_min_graph_size())) {
     if (VLOG_IS_ON(2)) {
       for (const auto& thunk : current_command_buffer_thunks) {
         VLOG(2) << "Thunk kind " << Thunk::KindToString(thunk->kind())
@@ -713,7 +965,8 @@ absl::Status FlushCommandBuffer(
   ABSL_ASSIGN_OR_RETURN(
       auto cmd_buffer_thunk,
       ConvertThunksToCommandBuffer(std::move(current_command_buffer_thunks),
-                                   synchronization_mode, debug_options));
+                                   synchronization_mode, debug_options,
+                                   devices_in_process));
   current_command_buffer_thunks.clear();
 
   // Check that the command buffer thunk is not empty
@@ -757,6 +1010,7 @@ absl::StatusOr<bool> CommandBufferConversionPass::Run(
     const HloModule* absl_nullable hlo_module,
     const se::DeviceDescription& device_info,
     ThunkPassBufferAllocator& allocator) {
+  ABSL_RETURN_IF_ERROR(ValidateLocalityAsyncRegions(*thunk_sequence));
   return RunImpl(thunk_sequence, debug_options, hlo_module, device_info,
                  allocator, /*open_async_streams=*/{});
 }
@@ -770,7 +1024,7 @@ absl::StatusOr<bool> CommandBufferConversionPass::RunImpl(
   tsl::profiler::TraceMe traceme("CommandBufferConversionPass");
 
   CommandBufferConfig config =
-      GetCommandBufferConfig(debug_options, device_info, hlo_module);
+      GetCommandBufferConfig(debug_options, device_info, slice_size_);
   VLOG(1) << "Module " << module_name_
           << " CommandBufferConfig: " << config.ToString();
   ABSL_ASSIGN_OR_RETURN(
@@ -784,9 +1038,9 @@ absl::StatusOr<bool> CommandBufferConversionPass::RunImpl(
   ThunkSequence new_thunks;
 
   auto flush_command_buffer = [&]() -> absl::Status {
-    return FlushCommandBuffer(synchronization_mode, debug_options,
-                              current_command_buffer_thunks, new_thunks,
-                              changed);
+    return FlushCommandBuffer(
+        synchronization_mode, debug_options, devices_in_process_,
+        current_command_buffer_thunks, new_thunks, changed);
   };
 
   auto& original_thunks = *thunk_sequence;

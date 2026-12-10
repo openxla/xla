@@ -54,13 +54,7 @@ class ExecutionUnitDescription {
     // need to multiply this number by 2 in their calculations.
     int32_t ops_per_clock = 0;
 
-    bool operator==(const RateInfo& rhs) const {
-      return units_per_core == rhs.units_per_core &&
-             clock_rate_ghz == rhs.clock_rate_ghz &&
-             ops_per_clock == rhs.ops_per_clock;
-    }
-
-    bool operator!=(const RateInfo& rhs) const { return !(*this == rhs); }
+    friend bool operator==(const RateInfo&, const RateInfo&) = default;
   };
 
   // Sets or overwrites the `RateInfo` for a specific `dtype`.
@@ -83,13 +77,8 @@ class ExecutionUnitDescription {
   static absl::StatusOr<ExecutionUnitDescription> FromProto(
       const ExecutionUnitDescriptionProto& proto);
 
-  bool operator==(const ExecutionUnitDescription& other) const {
-    return rate_infos_ == other.rate_infos_;
-  }
-
-  bool operator!=(const ExecutionUnitDescription& other) const {
-    return !(*this == other);
-  }
+  friend bool operator==(const ExecutionUnitDescription&,
+                         const ExecutionUnitDescription&) = default;
 
  private:
   absl::flat_hash_map<xla::PrimitiveType, RateInfo> rate_infos_;
@@ -163,15 +152,8 @@ class GpuComputeCapability {
   static absl::StatusOr<GpuComputeCapability> FromProto(
       const GpuComputeCapabilityProto& proto);
 
-  friend bool operator==(const GpuComputeCapability& lhs,
-                         const GpuComputeCapability& rhs) {
-    return lhs.compute_capability_ == rhs.compute_capability_;
-  }
-
-  friend bool operator!=(const GpuComputeCapability& lhs,
-                         const GpuComputeCapability& rhs) {
-    return !(lhs == rhs);
-  }
+  friend bool operator==(const GpuComputeCapability&,
+                         const GpuComputeCapability&) = default;
 
  private:
   std::variant<CudaComputeCapability, RocmComputeCapability,
@@ -193,13 +175,8 @@ struct DeviceInterconnectInfo {
            cluster_uuid != "00000000-0000-0000-0000-000000000000";
   }
 
-  bool operator==(const DeviceInterconnectInfo& other) const {
-    return active_links == other.active_links &&
-           cluster_uuid == other.cluster_uuid && clique_id == other.clique_id;
-  }
-  bool operator!=(const DeviceInterconnectInfo& other) const {
-    return !(*this == other);
-  }
+  friend bool operator==(const DeviceInterconnectInfo&,
+                         const DeviceInterconnectInfo&) = default;
 
   DeviceInterconnectInfoProto ToProto() const {
     DeviceInterconnectInfoProto proto;
@@ -472,6 +449,11 @@ class DeviceDescription {
   uint64_t collective_memory_granularity() const {
     return collective_memory_granularity_;
   }
+  int locality_domain_count() const { return locality_domain_count_; }
+
+  bool confidential_computing_enabled() const {
+    return confidential_computing_enabled_;
+  }
 
   ABSL_DEPRECATE_AND_INLINE() GpuDeviceInfoProto ToGpuProto() const {
     return ToProto();
@@ -484,9 +466,6 @@ class DeviceDescription {
       const GpuDeviceInfoProto& proto);
 
   bool operator==(const DeviceDescription& other) const;
-  bool operator!=(const DeviceDescription& other) const {
-    return !(*this == other);
-  }
 
   // For string values that are not available via the underlying platform, this
   // value will be provided.
@@ -593,6 +572,10 @@ class DeviceDescription {
   void set_collective_memory_granularity(uint64_t value) {
     collective_memory_granularity_ = value;
   }
+  void set_confidential_computing_enabled(bool value) {
+    confidential_computing_enabled_ = value;
+  }
+  void set_locality_domain_count(int value) { locality_domain_count_ = value; }
 
   void set_device_interconnect_info(DeviceInterconnectInfo info) {
     interconnect_info_ = std::move(info);
@@ -683,6 +666,8 @@ class DeviceDescription {
 
   DeviceInterconnectInfo interconnect_info_;
   uint64_t collective_memory_granularity_ = 0;
+  bool confidential_computing_enabled_ = false;
+  int locality_domain_count_ = 0;
 
   // Please keep the fields in sync with the proto.
   // LINT.ThenChange(//tensorflow/compiler/xla/stream_executor/device_description.proto)

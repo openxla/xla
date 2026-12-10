@@ -37,6 +37,7 @@ limitations under the License.
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
@@ -69,6 +70,7 @@ limitations under the License.
 #include "xla/tsl/lib/io/zlib_inputstream.h"
 #include "xla/tsl/lib/io/zlib_outputbuffer.h"
 #include "xla/tsl/platform/env.h"
+#include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/file_system.h"
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/util.h"
@@ -164,6 +166,9 @@ ExecuteOptions UpdateOrCreateDefaultExecuteOptions(
     out_options.hlo_output_callbacks =
         replicated_execute_options.hlo_output_callbacks;
   }
+
+  // Always enable strict shape checking.
+  out_options.strict_shape_checking = true;
   return out_options;
 }
 
@@ -217,7 +222,7 @@ absl::StatusOr<PjRtMemorySpace* absl_nonnull> GetMemorySpaceFromLayout(
   }
   TF_RET_CHECK(memory_space != nullptr)
       << "Memory space " << layout.memory_space()
-      << " does not exist on device " << device->id();
+      << " does not exist on device " << device->global_device_id();
   return memory_space;
 }
 
@@ -226,7 +231,7 @@ class HloRunnerExecutable : public OpaqueExecutable {
   // Construct an internal executable with a PjRt executable that requires
   // loading prior to execution.
   HloRunnerExecutable(const HloRunner* absl_nonnull creator,
-                      std::unique_ptr<PjRtExecutable> executable)
+                      PjRtExecutableRef executable)
       : OpaqueExecutable(creator), executable_(std::move(executable)) {}
   // Construct an internal executable with a pre-loaded PjRt executable. This
   // only exists to support PjRt clients that do not implement Compile() and
@@ -266,7 +271,7 @@ class HloRunnerExecutable : public OpaqueExecutable {
   // If the executable is loaded, executable_ is null and loaded_executable_ is
   // non-null. The executable is loaded if and only if required, and is cached
   // thereafter.
-  std::unique_ptr<PjRtExecutable> executable_;
+  PjRtExecutableRef executable_;
   std::unique_ptr<PjRtLoadedExecutable> loaded_executable_;
 };
 
@@ -389,17 +394,6 @@ HloRunner::TransferLiteralsToDefaultDevice(
   return TransferLiteralsToDevice(layouts, literals, device);
 }
 
-absl::StatusOr<std::vector<std::unique_ptr<PjRtBuffer>>>
-HloRunner::TransferLiteralsToDefaultDevice(
-    absl::Span<const Literal* const> literals) {
-  std::vector<ShapeLayout> layouts;
-  layouts.reserve(literals.size());
-  for (const Literal* literal : literals) {
-    layouts.push_back(ShapeLayout(literal->shape()));
-  }
-  return TransferLiteralsToDefaultDevice(layouts, literals);
-}
-
 absl::StatusOr<Literal> HloRunner::TransferLiteralsFromDevice(
     absl::Span<const std::unique_ptr<PjRtBuffer>> output_buffers,
     const bool untuple_result) {
@@ -447,13 +441,11 @@ HloRunner::ExecuteWithDeviceBuffers(
                         HloRunnerExecutable::TryUnwrap(*this, executable));
 
   HloRunnerInterface::ReplicatedExecuteOptions replicated_execute_options;
-  ExecuteOptions new_execute_options = UpdateOrCreateDefaultExecuteOptions(
-      replicated_execute_options, execute_options != nullptr
-                                      ? std::make_optional(*execute_options)
-                                      : std::nullopt);
-  if (execute_options == nullptr) {
-    new_execute_options.strict_shape_checking = true;
-  }
+  const ExecuteOptions new_execute_options =
+      UpdateOrCreateDefaultExecuteOptions(
+          replicated_execute_options, execute_options != nullptr
+                                          ? std::make_optional(*execute_options)
+                                          : std::nullopt);
 
   ABSL_ASSIGN_OR_RETURN(
       PjRtLoadedExecutable * pjrt_executable,
@@ -490,7 +482,6 @@ HloRunner::ExecuteWithExecutable(OpaqueExecutable* executable,
   HloRunnerInterface::ReplicatedExecuteOptions replicated_execute_options;
   ExecuteOptions execute_options =
       UpdateOrCreateDefaultExecuteOptions(replicated_execute_options);
-  execute_options.strict_shape_checking = true;
 
   std::vector<absl::StatusOr<Literal>> results;
   results.reserve(num_repeats);
@@ -517,7 +508,7 @@ absl::StatusOr<std::unique_ptr<OpaqueExecutable>> HloRunner::CreateExecutable(
 
   // Attempt to compile without loading. If that fails, fall back to compile +
   // load functionality instead.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> pjrt_executable =
+  absl::StatusOr<PjRtExecutableRef> pjrt_executable =
       pjrt_client_->Compile(computation, compile_options);
   if (pjrt_executable.ok()) {
     return std::make_unique<HloRunnerExecutable>(this,
@@ -542,7 +533,7 @@ HloRunner::DeserializeExecutable(const absl::string_view serialized) const {
   // handling the default case where it is not present. The options are
   // serialized with the executable and we can read them from there.
   // Remove this comment once the bug is closed.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> pjrt_executable =
+  absl::StatusOr<PjRtExecutableRef> pjrt_executable =
       pjrt_client_->DeserializeExecutable(serialized, /*options=*/std::nullopt);
   if (pjrt_executable.ok()) {
     return std::make_unique<HloRunnerExecutable>(this,
@@ -643,6 +634,10 @@ absl::StatusOr<std::vector<Literal>> HloRunner::ExecuteReplicated(
           tsl::thread::ThreadPool pool(tsl::Env::Default(), "replicas",
                                        options.num_devices);
           for (int64_t i = 0; i < options.num_devices; ++i) {
+            if (!id_to_device_ptr[i]->IsAddressable()) {
+              per_replica_results[i].emplace();
+              continue;
+            }
             for (const PjRtBuffer* const buffer : argument_buffer_slices[i]) {
               TF_RET_CHECK(buffer != nullptr);
             }
@@ -677,13 +672,29 @@ absl::StatusOr<std::vector<Literal>> HloRunner::ExecuteReplicated(
         }
         // Aggregate results.
         std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> results;
+        std::vector<std::string> failure_messages;
+        absl::Status first_failure_status = absl::OkStatus();
         for (int64_t i = 0; i < options.num_devices; ++i) {
           absl::StatusOr<std::vector<std::unique_ptr<PjRtBuffer>>>&
               replica_result = per_replica_results[i];
           if (!replica_result.ok()) {
-            return replica_result.status();
+            first_failure_status.Update(replica_result.status());
+            failure_messages.push_back(
+                absl::StrFormat("%s: %s", id_to_device_ptr[i]->DebugString(),
+                                replica_result.status().message()));
+          } else {
+            results.push_back(*std::move(replica_result));
           }
-          results.push_back(*std::move(replica_result));
+        }
+        if (!failure_messages.empty()) {
+          if (failure_messages.size() == 1) {
+            return first_failure_status;
+          }
+          return tsl::errors::CreateWithUpdatedMessage(
+              first_failure_status,
+              absl::StrCat("Execution failed on ", failure_messages.size(),
+                           " devices:\n\n",
+                           absl::StrJoin(failure_messages, "\n\n")));
         }
         return results;
       },
@@ -710,15 +721,20 @@ absl::StatusOr<std::vector<Literal>> HloRunner::ExecuteReplicatedImpl(
   TF_RET_CHECK(device_assignment != nullptr);
 
   std::vector<PjRtDevice*> id_to_device_ptr(options.num_devices, nullptr);
-  std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> argument_buffer_slices;
-  argument_buffer_slices.reserve(options.num_devices);
+  std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> argument_buffer_slices(
+      options.num_devices);
   std::vector<bool> is_tuple_result(options.num_devices, false);
+  bool has_addressable_device = false;
   for (int64_t i = 0; i < options.num_devices; ++i) {
     // Amortize device lookup.
     ABSL_ASSIGN_OR_RETURN(PjRtDevice* const device_ptr,
                           pjrt_client_->LookupDevice(
                               DeviceIdForInvocation(*device_assignment, i)));
     id_to_device_ptr[i] = device_ptr;
+    if (!device_ptr->IsAddressable()) {
+      continue;
+    }
+    has_addressable_device = true;
 
     // Get the entry layout.
     OpaqueExecutable* const wrapped_executable = executable_provider(i);
@@ -735,10 +751,14 @@ absl::StatusOr<std::vector<Literal>> HloRunner::ExecuteReplicatedImpl(
       replica_argument_ptrs.push_back(argument_provider(i, arg_index));
     }
     ABSL_ASSIGN_OR_RETURN(
-        std::vector<std::unique_ptr<PjRtBuffer>> replica_buffers,
+        argument_buffer_slices[i],
         TransferLiteralsToDevice(ecl.parameter_layouts(), replica_argument_ptrs,
                                  device_ptr));
-    argument_buffer_slices.push_back(std::move(replica_buffers));
+  }
+  if (!has_addressable_device) {
+    LOG(WARNING) << "None of the " << options.num_devices
+                 << " replicas in the device assignment are addressable by "
+                    "this process; returning placeholder results.";
   }
 
   // Handle infeed and outfeed.
@@ -756,6 +776,9 @@ absl::StatusOr<std::vector<Literal>> HloRunner::ExecuteReplicatedImpl(
   }
   if (has_infeed) {
     for (int64_t i = 0; i < options.num_devices; ++i) {
+      if (!id_to_device_ptr[i]->IsAddressable()) {
+        continue;
+      }
       pool->Schedule(
           [device = id_to_device_ptr[i],
            &infeed_literal = *ABSL_DIE_IF_NULL(options.infeed_values[i]),
@@ -780,6 +803,9 @@ absl::StatusOr<std::vector<Literal>> HloRunner::ExecuteReplicatedImpl(
       options.outfeed_values->resize(options.num_devices);
     }
     for (int64_t i = 0; i < options.num_devices; ++i) {
+      if (!id_to_device_ptr[i]->IsAddressable()) {
+        continue;
+      }
       pool->Schedule([i, device = id_to_device_ptr[i],
                       outfeed_values = options.outfeed_values,
                       outfeed_shape = options.outfeed_shape,
@@ -815,14 +841,14 @@ absl::StatusOr<std::vector<Literal>> HloRunner::ExecuteReplicatedImpl(
                        execute_options));
   VLOG(1) << "Replicated execution terminated";
 
-  // Get the result from execution.
-  std::vector<Literal> result_literals;
-  result_literals.reserve(options.num_devices);
+  // Get the result from execution for locally addressable devices.
+  std::vector<Literal> result_literals(options.num_devices);
   for (int64_t i = 0; i < options.num_devices; ++i) {
-    ABSL_ASSIGN_OR_RETURN(
-        Literal literal,
-        TransferLiteralsFromDevice(result_buffers[i], is_tuple_result[i]));
-    result_literals.push_back(std::move(literal));
+    if (id_to_device_ptr[i]->IsAddressable()) {
+      ABSL_ASSIGN_OR_RETURN(
+          result_literals[i],
+          TransferLiteralsFromDevice(result_buffers[i], is_tuple_result[i]));
+    }
   }
 
   // Join infeed and outfeed threads, if they exist. The thread pool's threads

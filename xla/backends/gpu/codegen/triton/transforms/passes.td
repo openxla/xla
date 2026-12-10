@@ -192,6 +192,8 @@ def TritonXLALowerXTilePass :
   let dependentDialects = [
     "mlir::func::FuncDialect",
     "mlir::memref::MemRefDialect",
+    "mlir::scf::SCFDialect",
+    "mlir::triton::gpu::TritonGPUDialect",
     "mlir::triton::xla::XlaTritonDialect",
     "triton::TritonDialect",
   ];
@@ -232,8 +234,6 @@ def TritonXLAMathToLibdevicePass
     "triton::TritonDialect"
   ];
   let options = [
-    Option<"libdevice_path_", "libdevice_path", "std::string", "",
-           "Path to the libdevice library.">,
     Option<"triple_string_", "triple", "std::string", "",
            "Device triple string.">,
   ];
@@ -255,6 +255,7 @@ def ArithFP8ConversionToTritonPass
   let summary =
     "Converts arith extf and truncf operations to their Triton equivalent.";
   let dependentDialects = [
+    "::mlir::math::MathDialect",
     "::mlir::triton::TritonDialect",
   ];
 }
@@ -264,6 +265,7 @@ def UnsupportedElementwiseToTritonPass
     "Converts unsupported elementwise operations to their Triton equivalent.";
   let dependentDialects = [
     "::mlir::arith::ArithDialect",
+    "::mlir::math::MathDialect",
   ];
 }
 
@@ -299,6 +301,34 @@ def TritonXLAFoldReshapeAroundForLoopPass
   let dependentDialects = [
     "::mlir::scf::SCFDialect",
     "::mlir::triton::TritonDialect"
+  ];
+}
+
+def TritonXLACollapseContiguousMinorDimsPass
+    : Pass<"triton-xla-collapse-contiguous-minor-dims", "mlir::ModuleOp"> {
+  let summary = "Collapse contiguous minor dims of triton_xla extract/insert ops.";
+  let description = [{
+    Collapses contiguous minor source/destination dimensions of
+    `triton_xla.extract` and `triton_xla.insert` ops when the minor dimension is
+    fully extracted/inserted, enabling 128-bit vectorization of small (<16
+    bytes) minor dimensions in Triton. Inserts a `tt.reshape` between the
+    collapsed and original tile shapes when needed.
+
+    Preconditions (assuming m = rank - 1, i.e. the minormost dimension):
+    - Default row-major layout on the merged dimensions
+      (layout[0] == rank - 1 and layout[1] == layout[0] - 1).
+    - Full minor tile (sizes[m] == shape[m]).
+    - Zero minor offset (offsets[m] == 0).
+    - Unit strides on both dimensions (strides[m] == 1 and strides[m - 1] == 1).
+    - Merged dimension and constant merged offset do not exceed INT32_MAX.
+
+    Gate:
+    - Minor tile size is less than 128 bits (sizes[m] * bit_width < 128).
+  }];
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::triton::TritonDialect",
+    "::xla::XlaDialect",
   ];
 }
 

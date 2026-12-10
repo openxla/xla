@@ -29,12 +29,13 @@ limitations under the License.
 #include "absl/container/fixed_array.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "tsl/platform/mem.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/backends/cpu/runtime/thread_pool_task_runner.h"
+#include "xla/custom_options.h"
 #include "xla/ffi/execution_context.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/cpu/executable.pb.h"
+#include "xla/service/cpu/function_library_loader.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/executable.h"
 #include "xla/shape.h"
@@ -56,9 +57,10 @@ class NanoRtExecutable {
       std::optional<ProgramShape> program_shape = std::nullopt);
 
   // Creates a new instance of the NanoRtExecutable from an AOT compilation
-  // result.
+  // result using `function_library_loader` to load compiled kernels.
   static absl::StatusOr<std::unique_ptr<NanoRtExecutable>> Create(
       CompilationResultProto aot_compilation_result,
+      FunctionLibraryLoader function_library_loader,
       std::optional<ProgramShape> program_shape = std::nullopt);
 
   // NanoRtExecutable can be asynchronous and return unavailable async value
@@ -90,6 +92,9 @@ class NanoRtExecutable {
 
     ExecuteOptions& set_ffi_context(const ffi::ExecutionContext* ffi_context);
 
+    ExecuteOptions& set_custom_options(
+        std::shared_ptr<const CustomOptions> custom_options);
+
     ExecuteOptions& set_launch_id(int32_t launch_id);
 
     ExecuteOptions& set_local_device_id(LocalDeviceId local_device_id);
@@ -105,6 +110,9 @@ class NanoRtExecutable {
     DeviceAssignment* device_assignment() const { return device_assignment_; }
     int32_t launch_id() const { return launch_id_; }
     const ffi::ExecutionContext* ffi_context() const { return ffi_context_; }
+    const std::shared_ptr<const CustomOptions>& custom_options() const {
+      return custom_options_;
+    }
 
    private:
     const Eigen::ThreadPoolDevice* intra_op_thread_pool_;
@@ -120,6 +128,7 @@ class NanoRtExecutable {
     // hosts, the launch IDs may be used by the runtime to detect the mismatch.
     int32_t launch_id_;
     const ffi::ExecutionContext* ffi_context_;
+    std::shared_ptr<const CustomOptions> custom_options_;
   };
 
   // A non-owning read-only view into the XLA executable's argument buffer.
@@ -164,21 +173,48 @@ class NanoRtExecutable {
   template <size_t n>
   class ManagedTemp {
    public:
-    explicit ManagedTemp(size_t size) : data_(size) {
+    explicit ManagedTemp(size_t size)
+        : data_(CeilOfRatio(size, Align())), size_(size) {
       ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(data_.data(), data_.memsize());
+      // Keep the rounded chunk tail inaccessible beyond the requested size.
+      AnnotateMemory(data_.memsize(), size_);
+    }
+
+    ~ManagedTemp() {
+      // Restore the full chunk extent before FixedArray destroys its storage.
+      AnnotateMemory(size_, data_.memsize());
     }
 
     ManagedTemp(const ManagedTemp&) = delete;
     ManagedTemp& operator=(const ManagedTemp&) = delete;
 
-    PreallocatedTemp data() { return absl::MakeSpan(data_); }
+    PreallocatedTemp data() {
+      return absl::MakeSpan(reinterpret_cast<std::byte*>(data_.data()), size_);
+    }
 
    private:
     friend class NanoRtExecutable;
-    using Allocator =
-        tsl::port::AlignedAllocator<std::byte,
-                                    static_cast<std::align_val_t>(Align())>;
-    alignas(Align()) absl::FixedArray<std::byte, n, Allocator> data_;
+
+    struct alignas(Align()) AlignedChunk {
+      std::byte data[Align()];
+    };
+
+    static constexpr size_t CeilOfRatio(size_t num, size_t div) {
+      return num / div + (num % div != 0);
+    }
+
+    void AnnotateMemory(size_t old_size, size_t new_size) {
+      if (size_ != 0) {
+        [[maybe_unused]] std::byte* begin =
+            reinterpret_cast<std::byte*>(data_.data());
+        [[maybe_unused]] std::byte* end = begin + data_.memsize();
+        ABSL_ANNOTATE_CONTIGUOUS_CONTAINER(begin, end, begin + old_size,
+                                           begin + new_size);
+      }
+    }
+
+    absl::FixedArray<AlignedChunk, CeilOfRatio(n, Align())> data_;
+    size_t size_;
   };
 
   tsl::AsyncValueRef<ExecuteEvent> Execute(absl::Span<const Argument> arguments,

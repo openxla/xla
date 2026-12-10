@@ -103,10 +103,6 @@ bool operator==(const HLORTVar& lhs, const HLORTVar& rhs) {
          lhs.map == rhs.map;
 }
 
-inline bool operator!=(const HLORTVar& lhs, const HLORTVar& rhs) {
-  return !(lhs == rhs);
-}
-
 std::optional<int64_t> GetIntOrSplatIntValue(mlir::Attribute attr) {
   if (auto int_attr = mlir::dyn_cast<mlir::IntegerAttr>(attr)) {
     return int_attr.getInt();
@@ -860,17 +856,18 @@ HloInstructionIndexing ComputeOutputToInputConvolutionOpIndexing(
   SmallVector<SymbolicExpr> input_exprs(rank);
   int64_t current_num_dims = spatial_rank;
   int64_t new_num_dims = rank;
-  int64_t num_symbols = input_spatial_indexing.GetRangeVars().size();
   for (int i = 0; i < spatial_rank; ++i) {
     input_exprs[dnums.input_spatial_dimensions(i)] =
-        input_spatial_indexing.GetSymbolicMap().GetResult(i).ReplaceDims(
-            replacement_dims, current_num_dims, new_num_dims, num_symbols);
+        input_spatial_indexing.GetSymbolicMap()
+            .GetResult(i)
+            .ReplaceDimsAndSymbols(replacement_dims, {}, current_num_dims,
+                                   new_num_dims);
   }
   llvm::MapVector<SymbolicExpr, Interval> input_constraints;
   for (const auto& [key, val] :
        input_spatial_indexing.GetSymbolicConstraints()) {
-    input_constraints[key.ReplaceDims(replacement_dims, current_num_dims,
-                                      new_num_dims, num_symbols)] = val;
+    input_constraints[key.ReplaceDimsAndSymbols(
+        replacement_dims, {}, current_num_dims, new_num_dims)] = val;
   }
   std::vector<Interval> bounds = input_spatial_indexing.GetDimensionBounds();
   for (int i = 0; i < spatial_rank; ++i) {
@@ -1822,6 +1819,11 @@ IndexingMap ComputeEpilogueInputToOutputIndexing(
   CHECK(!chain.empty()) << "There is no use chain from parent to root";
   OperandIndexing root_indexing(
       CreateIdentityMap(epilogue_parent.shape(), mlir_context));
+  // Simplify the identity map so that the result is in canonical form even if
+  // the chain is trivial (parent == root). Otherwise, e.g. size-1 dimensions
+  // would be folded to constants only when there is a non-trivial epilogue,
+  // making semantically equal indexings compare unequal.
+  root_indexing.Simplify();
   for (int i = 1; i < chain.size(); ++i) {
     const auto& producer = chain[i - 1].instruction();
     const auto& user = chain[i].instruction();
@@ -1900,10 +1902,6 @@ void OperandIndexing::VerifyOrDie() const {
 
 bool operator==(const OperandIndexing& lhs, const OperandIndexing& rhs) {
   return lhs.map_ == rhs.map_ && absl::c_equal(lhs.rt_vars_, rhs.rt_vars_);
-}
-
-bool operator==(const RuntimeVarIndexing& lhs, const RuntimeVarIndexing& rhs) {
-  return lhs.map == rhs.map && lhs.instruction_ref == rhs.instruction_ref;
 }
 
 OperandIndexing ComposeOperandIndexing(const OperandIndexing& first,

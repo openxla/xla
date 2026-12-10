@@ -28,6 +28,7 @@ limitations under the License.
 #include <random>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -131,11 +132,11 @@ class LiteralUtilTest : public ::testing::Test {
 template <typename T>
 class LiteralUtilFloatTest : public LiteralUtilTest {};
 
-using FloatTypes = ::testing::Types<float, half, bfloat16, tsl::float4_e2m1fn,
-                                    tsl::float8_e3m4, tsl::float8_e4m3,
-                                    tsl::float8_e4m3b11fnuz, tsl::float8_e4m3fn,
-                                    tsl::float8_e4m3fnuz, tsl::float8_e5m2,
-                                    tsl::float8_e5m2fnuz, tsl::float8_e8m0fnu>;
+using FloatTypes = ::testing::Types<
+    float, half, bfloat16, tsl::float4_e2m1fn, tsl::float8_e3m4,
+    tsl::float8_e4m3, tsl::float8_e4m3b11fnuz, tsl::float8_e4m3fn,
+    tsl::float8_e4m3fnuz, tsl::float8_e5m2, tsl::float8_e5m2fnuz,
+    tsl::float8_e5m3fnu, tsl::float8_e8m0fnu>;
 
 class FloatTypeNames {
  public:
@@ -952,6 +953,60 @@ TEST_F(LiteralUtilTest, MaterializeSparseOperandInvalidConfigReturnsError) {
                          dimension: 1 block_size: 4 num_non_zero: 2 stride: 1
                        )pb"))
                    .ok());
+}
+
+TEST_F(LiteralUtilTest, MaterializeSparseOperandStridedReturnsDense) {
+  ASSERT_OK_AND_ASSIGN(
+      Literal dense,
+      MaterializeSparseOperand(
+          LiteralUtil::CreateR2<float>({{1.0f, 2.0f, 3.0f, 4.0f}}),
+          LiteralUtil::CreateR2<int32_t>({{0, 3, 1, 2}}),
+          tsl::proto_testing::ParseTextProtoOrDie<
+              SparsityConfig::TensorSparsityConfig>(R"pb(
+            dimension: 1
+            block_size: 4
+            num_non_zero: 1
+            stride: 2
+          )pb")));
+  Literal expected = LiteralUtil::CreateFromDimensions(F32, {1, 16});
+  expected.PopulateWithValue(0.0f);
+  expected.Set<float>({0, 0}, 1.0f);
+  expected.Set<float>({0, 7}, 2.0f);
+  expected.Set<float>({0, 10}, 3.0f);
+  expected.Set<float>({0, 13}, 4.0f);
+  EXPECT_EQ(dense, expected);
+}
+
+TEST_F(LiteralUtilTest, MaterializeSparseOperandInvalidStrideReturnsError) {
+  absl::StatusOr<Literal> non_divisible = MaterializeSparseOperand(
+      LiteralUtil::CreateR2<float>({{1.0f, 2.0f, 3.0f}}),
+      LiteralUtil::CreateR2<int32_t>({{0, 1, 2}}),
+      tsl::proto_testing::ParseTextProtoOrDie<
+          SparsityConfig::TensorSparsityConfig>(R"pb(
+        dimension: 1
+        block_size: 4
+        num_non_zero: 1
+        stride: 2
+      )pb"));
+  EXPECT_EQ(non_divisible.status().code(), absl::StatusCode::kInternal);
+  EXPECT_THAT(non_divisible.status().message(),
+              ::testing::HasSubstr("must be a multiple of stride"));
+
+  // Proto3 scalar `stride` defaults to 0 when unset; reject non positive
+  // strides explicitly to guard against division by zero.
+  absl::StatusOr<Literal> zero_stride =
+      MaterializeSparseOperand(LiteralUtil::CreateR2<float>({{1.0f, 2.0f}}),
+                               LiteralUtil::CreateR2<int32_t>({{0, 1}}),
+                               tsl::proto_testing::ParseTextProtoOrDie<
+                                   SparsityConfig::TensorSparsityConfig>(R"pb(
+                                 dimension: 1
+                                 block_size: 4
+                                 num_non_zero: 1
+                                 stride: 0
+                               )pb"));
+  EXPECT_EQ(zero_stride.status().code(), absl::StatusCode::kInternal);
+  EXPECT_THAT(zero_stride.status().message(),
+              ::testing::HasSubstr("stride must be strictly positive"));
 }
 
 TEST_F(LiteralUtilTest, IsAllFloat) {
@@ -2049,6 +2104,24 @@ TEST_F(LiteralUtilTest, ConvertIfTypesMatch) {
   EXPECT_EQ(c128.Convert(S32).status().code(), tsl::error::UNIMPLEMENTED);
 }
 
+TEST_F(LiteralUtilTest, ConvertFromNonStandardPred) {
+  Literal raw_u8 = LiteralUtil::CreateR1<uint8_t>({0, 1, 2, 255});
+  ASSERT_OK_AND_ASSIGN(Literal pred,
+                       raw_u8.BitcastConvert(ShapeUtil::MakeShape(PRED, {4})));
+
+  ASSERT_OK_AND_ASSIGN(Literal to_u8, pred.Convert(U8));
+  EXPECT_EQ(to_u8, LiteralUtil::CreateR1<uint8_t>({0, 1, 1, 1}));
+
+  ASSERT_OK_AND_ASSIGN(Literal to_s8, pred.Convert(S8));
+  EXPECT_EQ(to_s8, LiteralUtil::CreateR1<int8_t>({0, 1, 1, 1}));
+
+  ASSERT_OK_AND_ASSIGN(Literal to_s32, pred.Convert(S32));
+  EXPECT_EQ(to_s32, LiteralUtil::CreateR1<int32_t>({0, 1, 1, 1}));
+
+  ASSERT_OK_AND_ASSIGN(Literal to_f32, pred.Convert(F32));
+  EXPECT_EQ(to_f32, LiteralUtil::CreateR1<float>({0.0f, 1.0f, 1.0f, 1.0f}));
+}
+
 TEST_F(LiteralUtilTest, ConvertFromF4E2M1FN) {
   // Raw F4 inputs.
   Literal f4 = LiteralUtil::CreateR1<tsl::float4_e2m1fn>({
@@ -2693,6 +2766,12 @@ TEST_F(LiteralUtilTest, ProtoRoundTrip) {
   using e2m1 = tsl::float4_e2m1fn;
   auto vector_f4e2m1fn =
       LiteralUtil::CreateR1<e2m1>({e2m1{1.0}, e2m1{2.0}, e2m1{-3.0}});
+  using e3m2 = tsl::float6_e3m2fn;
+  auto vector_f6e3m2fn =
+      LiteralUtil::CreateR1<e3m2>({e3m2{1.25}, e3m2{2.0}, e3m2{-3.0}});
+  using e2m3 = tsl::float6_e2m3fn;
+  auto vector_f6e2m3fn =
+      LiteralUtil::CreateR1<e2m3>({e2m3{1.125}, e2m3{2.0}, e2m3{-3.0}});
   using e5 = tsl::float8_e5m2;
   auto vector_f8e5m2 =
       LiteralUtil::CreateR1<e5>({e5{10.0}, e5{20.0}, e5{-32.0}});
@@ -2713,6 +2792,9 @@ TEST_F(LiteralUtilTest, ProtoRoundTrip) {
       LiteralUtil::CreateR1<e4f>({e4f{10.0}, e4f{20.0}, e4f{-30.0}});
   using e3 = tsl::float8_e3m4;
   auto vector_f8e3m4 = LiteralUtil::CreateR1<e3>({e3{2.5}, e3{5.0}, e3{-8.0}});
+  using e5m3 = tsl::float8_e5m3fnu;
+  auto vector_f8e5m3fnu =
+      LiteralUtil::CreateR1<e5m3>({e5m3{1.0}, e5m3{2.5}, e5m3{10.0}});
   using e8m0 = tsl::float8_e8m0fnu;
   auto vector_f8e8m0fnu =
       LiteralUtil::CreateR1<e8m0>({e8m0{1.0}, e8m0{2.0}, e8m0{4.0}});
@@ -2737,6 +2819,8 @@ TEST_F(LiteralUtilTest, ProtoRoundTrip) {
   EXPECT_EQ(vector_c128, to_from_proto(vector_c128));
   EXPECT_EQ(vector_bfloat16, to_from_proto(vector_bfloat16));
   EXPECT_EQ(vector_f4e2m1fn, to_from_proto(vector_f4e2m1fn));
+  EXPECT_EQ(vector_f6e3m2fn, to_from_proto(vector_f6e3m2fn));
+  EXPECT_EQ(vector_f6e2m3fn, to_from_proto(vector_f6e2m3fn));
   EXPECT_EQ(vector_f8e3m4, to_from_proto(vector_f8e3m4));
   EXPECT_EQ(vector_f8e4m3, to_from_proto(vector_f8e4m3));
   EXPECT_EQ(vector_f8e4m3b11, to_from_proto(vector_f8e4m3b11));
@@ -2744,6 +2828,7 @@ TEST_F(LiteralUtilTest, ProtoRoundTrip) {
   EXPECT_EQ(vector_f8e4m3fnuz, to_from_proto(vector_f8e4m3fnuz));
   EXPECT_EQ(vector_f8e5m2, to_from_proto(vector_f8e5m2));
   EXPECT_EQ(vector_f8e5m2fnuz, to_from_proto(vector_f8e5m2fnuz));
+  EXPECT_EQ(vector_f8e5m3fnu, to_from_proto(vector_f8e5m3fnu));
   EXPECT_EQ(vector_f8e8m0fnu, to_from_proto(vector_f8e8m0fnu));
   EXPECT_EQ(matrix_pred, to_from_proto(matrix_pred));
   EXPECT_EQ(vector_s4, to_from_proto(vector_s4));
@@ -2992,6 +3077,25 @@ TEST_F(LiteralUtilTest, BroadcastVectorToMatrix1) {
                         /*dimensions=*/{1}));
   EXPECT_EQ(broadcasted_literal,
             LiteralUtil::CreateR2<int64_t>({{1, 2}, {1, 2}}));
+}
+
+TEST_F(LiteralUtilTest, BroadcastVectorAlongMinorDimColumnMajorAndUint8) {
+  Literal u8_vec = LiteralUtil::CreateR1<uint8_t>({7, 42});
+  ASSERT_OK_AND_ASSIGN(
+      Literal u8_out,
+      u8_vec.Broadcast(/*result_shape=*/ShapeUtil::MakeShape(U8, {2, 4}),
+                       /*dimensions=*/{0}));
+  EXPECT_EQ(u8_out,
+            LiteralUtil::CreateR2<uint8_t>({{7, 7, 7, 7}, {42, 42, 42, 42}}));
+
+  Literal s64_vec = LiteralUtil::CreateR1<int64_t>({10, 20, 30});
+  Shape col_major = ShapeUtil::MakeShapeWithDenseLayout(
+      S64, {2, 3}, /*minor_to_major=*/{0, 1});
+  ASSERT_OK_AND_ASSIGN(Literal col_major_out,
+                       s64_vec.Broadcast(col_major, /*dimensions=*/{1}));
+  EXPECT_EQ(col_major_out,
+            LiteralUtil::CreateR2WithLayout<int64_t>(
+                {{10, 20, 30}, {10, 20, 30}}, LayoutUtil::MakeLayout({0, 1})));
 }
 
 TEST_F(LiteralUtilTest, BroadcastVectorToMatrixWithZeroDim) {
@@ -3500,8 +3604,8 @@ class LiteralSerializationTest : public ::testing::Test,
          {PRED,          S4,       U4,         S8,       U8,         S16,
           U16,           S32,      U32,        S64,      U64,        F16,
           F32,           F64,      BF16,       F4E2M1FN, F8E3M4,     F8E4M3,
-          F8E4M3B11FNUZ, F8E4M3FN, F8E4M3FNUZ, F8E5M2,   F8E5M2FNUZ, F8E8M0FNU,
-          C64,           C128}) {
+          F8E4M3B11FNUZ, F8E4M3FN, F8E4M3FNUZ, F8E5M2,   F8E5M2FNUZ, F8E5M3FNU,
+          F8E8M0FNU,     C64,      C128}) {
       for (const DimensionVector& dimensions : {
                DimensionVector{},
                DimensionVector{0},
@@ -3859,6 +3963,55 @@ TEST_F(LiteralUtilTest, MakeFakeLiteralF8E8M0FNU) {
   }
 }
 
+TEST_F(LiteralUtilTest, MakeFakeLiteralInitializesDynamicSizes) {
+  std::minstd_rand0 engine(42);
+  Shape shape = ShapeUtil::MakeShape(F32, {2, 10}, {false, true});
+  ASSERT_OK_AND_ASSIGN(
+      Literal literal,
+      MakeFakeLiteral(shape, &engine, /*limit=*/std::nullopt,
+                      /*is_sorted=*/false, /*no_duplicates=*/false,
+                      /*use_large_range=*/false,
+                      /*max_bits_of_precision=*/std::nullopt,
+                      /*index_alignment=*/std::nullopt,
+                      /*index_known_zeroes=*/std::nullopt,
+                      /*float_generator=*/nullptr, /*interval=*/std::nullopt));
+  EXPECT_EQ(literal.GetDynamicSize(1), 10);
+
+  ASSERT_OK_AND_ASSIGN(Literal no_engine_literal,
+                       MakeFakeLiteral(shape, /*pseudo_random=*/false,
+                                       /*use_large_range=*/false));
+  EXPECT_EQ(no_engine_literal.GetDynamicSize(1), 10);
+
+  // Non-array shapes must pass through untouched.
+  ASSERT_OK_AND_ASSIGN(Literal token_literal,
+                       MakeFakeLiteral(ShapeUtil::MakeTokenShape(),
+                                       /*pseudo_random=*/false,
+                                       /*use_large_range=*/false));
+  EXPECT_TRUE(token_literal.shape().IsToken());
+
+  // Unbounded dynamic dimensions and bounds above INT32_MAX must be rejected.
+  Shape unbounded_shape =
+      ShapeUtil::MakeShape(F32, {0, Shape::kUnboundedSize}, {false, true});
+  EXPECT_EQ(
+      MakeFakeLiteral(unbounded_shape, /*pseudo_random=*/false).status().code(),
+      absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      MakeFakeLiteral(unbounded_shape, /*pseudo_random=*/true).status().code(),
+      absl::StatusCode::kInvalidArgument);
+
+  Shape int32_overflow_bound_shape = ShapeUtil::MakeShape(
+      F32, {0, int64_t{std::numeric_limits<int32_t>::max()} + 1},
+      {false, true});
+  EXPECT_EQ(MakeFakeLiteral(int32_overflow_bound_shape, /*pseudo_random=*/false)
+                .status()
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(MakeFakeLiteral(int32_overflow_bound_shape, /*pseudo_random=*/true)
+                .status()
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
 template <typename FloatT>
 void VerifyMakeFakeLiteralInterval(const ConstraintInterval& interval,
                                    double expected_min, double expected_max,
@@ -3959,6 +4112,306 @@ TEST_F(LiteralUtilTest, MakeFakeLiteralIntegralBounds) {
 
   // Signed 8-bit with out-of-range bounds
   VerifyMakeFakeLiteralLimit<int8_t>({-500, 500}, -128, 127);
+}
+
+// Verifies that parallel population of N = 65537 elements (>= 2 * 16384)
+// produces the exact same sequence and final engine state as sequential inline
+// chunks in [16384, 32768).
+template <typename NativeT>
+void VerifyParallelMatchesInlineChunks(PrimitiveType type,
+                                       bool use_large_range) {
+  constexpr int64_t kTotalElements = 65537;
+  constexpr int64_t kChunkSizes[] = {16384, 16384, 16384, 16385};
+
+  std::minstd_rand0 parallel_engine(42);
+  Shape full_shape = ShapeUtil::MakeShape(type, {kTotalElements});
+  ASSERT_OK_AND_ASSIGN(
+      Literal parallel_lit,
+      MakeFakeLiteral(full_shape, &parallel_engine, /*limit=*/std::nullopt,
+                      /*is_sorted=*/false, /*no_duplicates=*/false,
+                      use_large_range, /*max_bits_of_precision=*/std::nullopt,
+                      /*index_alignment=*/std::nullopt,
+                      /*index_known_zeroes=*/std::nullopt,
+                      /*float_generator=*/nullptr));
+
+  std::minstd_rand0 sequential_engine(42);
+  absl::Span<const NativeT> parallel_data = parallel_lit.data<NativeT>();
+  int64_t offset = 0;
+  for (int64_t chunk_size : kChunkSizes) {
+    Shape chunk_shape = ShapeUtil::MakeShape(type, {chunk_size});
+    ASSERT_OK_AND_ASSIGN(
+        Literal chunk_lit,
+        MakeFakeLiteral(chunk_shape, &sequential_engine, /*limit=*/std::nullopt,
+                        /*is_sorted=*/false, /*no_duplicates=*/false,
+                        use_large_range, /*max_bits_of_precision=*/std::nullopt,
+                        /*index_alignment=*/std::nullopt,
+                        /*index_known_zeroes=*/std::nullopt,
+                        /*float_generator=*/nullptr));
+    absl::Span<const NativeT> chunk_data = chunk_lit.data<NativeT>();
+    for (int64_t i = 0; i < chunk_size; ++i) {
+      if constexpr (std::is_floating_point_v<NativeT>) {
+        if (std::isnan(parallel_data[offset + i])) {
+          ASSERT_TRUE(std::isnan(chunk_data[i]))
+              << "type=" << PrimitiveType_Name(type) << " idx=" << (offset + i);
+          continue;
+        }
+      }
+      ASSERT_EQ(parallel_data[offset + i], chunk_data[i])
+          << "type=" << PrimitiveType_Name(type)
+          << " large_range=" << use_large_range << " idx=" << (offset + i);
+    }
+    offset += chunk_size;
+  }
+  EXPECT_EQ(parallel_engine(), sequential_engine())
+      << "Final engine state mismatch for " << PrimitiveType_Name(type)
+      << " large_range=" << use_large_range;
+}
+
+template <typename ComplexT, typename ComponentT>
+void VerifyComplexParallelMatchesInlineChunks(PrimitiveType complex_type,
+                                              PrimitiveType component_type,
+                                              bool use_large_range) {
+  constexpr int64_t kTotalElements = 65537;
+  constexpr int64_t kChunkSizes[] = {16384, 16384, 16384, 16385};
+
+  std::minstd_rand0 parallel_engine(42);
+  Shape full_shape = ShapeUtil::MakeShape(complex_type, {kTotalElements});
+  ASSERT_OK_AND_ASSIGN(
+      Literal parallel_lit,
+      MakeFakeLiteral(full_shape, &parallel_engine, /*limit=*/std::nullopt,
+                      /*is_sorted=*/false, /*no_duplicates=*/false,
+                      use_large_range, /*max_bits_of_precision=*/std::nullopt));
+
+  // PopulateWithComplexData populates all N real elements first and then all N
+  // imaginary elements. Reconstruct both halves via inline chunks in
+  // [16384, 32768).
+  std::minstd_rand0 sequential_engine(42);
+  std::vector<ComponentT> expected_real;
+  std::vector<ComponentT> expected_imag;
+  expected_real.reserve(kTotalElements);
+  expected_imag.reserve(kTotalElements);
+  for (std::vector<ComponentT>* dst : {&expected_real, &expected_imag}) {
+    for (int64_t chunk_size : kChunkSizes) {
+      ASSERT_OK_AND_ASSIGN(
+          Literal chunk_lit,
+          MakeFakeLiteral(ShapeUtil::MakeShape(component_type, {chunk_size}),
+                          &sequential_engine, /*limit=*/std::nullopt,
+                          /*is_sorted=*/false, /*no_duplicates=*/false,
+                          use_large_range,
+                          /*max_bits_of_precision=*/std::nullopt));
+      absl::Span<const ComponentT> chunk_data = chunk_lit.data<ComponentT>();
+      dst->insert(dst->end(), chunk_data.begin(), chunk_data.end());
+    }
+  }
+
+  absl::Span<const ComplexT> parallel_data = parallel_lit.data<ComplexT>();
+  int64_t equal_real_imag_count = 0;
+  for (int64_t i = 0; i < kTotalElements; ++i) {
+    ASSERT_EQ(parallel_data[i], ComplexT(expected_real[i], expected_imag[i]))
+        << "type=" << PrimitiveType_Name(complex_type)
+        << " large_range=" << use_large_range << " idx=" << i;
+    if (parallel_data[i].real() == parallel_data[i].imag()) {
+      ++equal_real_imag_count;
+    }
+  }
+  EXPECT_LT(equal_real_imag_count, 16)
+      << "type=" << PrimitiveType_Name(complex_type)
+      << " large_range=" << use_large_range;
+  EXPECT_EQ(parallel_engine(), sequential_engine())
+      << "Final engine state mismatch for " << PrimitiveType_Name(complex_type)
+      << " large_range=" << use_large_range;
+}
+
+// Verifies that parallel partitioned population (triggered at >= 32,768
+// elements) produces the exact same values and final RNG state as sequential
+// single-partition chunks across all supported primitive types.
+TEST_F(LiteralUtilTest, MakeFakeLiteralParallelMatchesSequentialAcrossTypes) {
+  for (bool use_large_range : {false, true}) {
+    VerifyParallelMatchesInlineChunks<bool>(PRED, use_large_range);
+    VerifyParallelMatchesInlineChunks<s4>(S4, use_large_range);
+    VerifyParallelMatchesInlineChunks<u4>(U4, use_large_range);
+    VerifyParallelMatchesInlineChunks<int8_t>(S8, use_large_range);
+    VerifyParallelMatchesInlineChunks<uint8_t>(U8, use_large_range);
+    VerifyParallelMatchesInlineChunks<int16_t>(S16, use_large_range);
+    VerifyParallelMatchesInlineChunks<uint16_t>(U16, use_large_range);
+    VerifyParallelMatchesInlineChunks<int32_t>(S32, use_large_range);
+    VerifyParallelMatchesInlineChunks<uint32_t>(U32, use_large_range);
+    VerifyParallelMatchesInlineChunks<int64_t>(S64, use_large_range);
+    VerifyParallelMatchesInlineChunks<uint64_t>(U64, use_large_range);
+    VerifyParallelMatchesInlineChunks<tsl::float4_e2m1fn>(F4E2M1FN,
+                                                          use_large_range);
+    VerifyParallelMatchesInlineChunks<tsl::float8_e4m3fn>(F8E4M3FN,
+                                                          use_large_range);
+    VerifyParallelMatchesInlineChunks<tsl::float8_e5m2>(F8E5M2,
+                                                        use_large_range);
+    VerifyParallelMatchesInlineChunks<half>(F16, use_large_range);
+    VerifyParallelMatchesInlineChunks<bfloat16>(BF16, use_large_range);
+    VerifyParallelMatchesInlineChunks<float>(F32, use_large_range);
+    VerifyParallelMatchesInlineChunks<double>(F64, use_large_range);
+    VerifyComplexParallelMatchesInlineChunks<complex64, float>(C64, F32,
+                                                               use_large_range);
+    VerifyComplexParallelMatchesInlineChunks<complex128, double>(
+        C128, F64, use_large_range);
+  }
+}
+
+// Verifies that `S4` random generation samples all 16 valid 4-bit signed values
+// in `[-8, 7]`.
+TEST_F(LiteralUtilTest, MakeFakeLiteralSubByteS4CoversAllValues) {
+  constexpr int64_t kCount = 65536;
+  std::minstd_rand0 engine(1);
+
+  ASSERT_OK_AND_ASSIGN(
+      Literal s4_lit,
+      MakeFakeLiteral(ShapeUtil::MakeShape(S4, {kCount}), &engine,
+                      /*limit=*/std::nullopt, /*is_sorted=*/false,
+                      /*no_duplicates=*/false, /*use_large_range=*/true,
+                      /*max_bits_of_precision=*/std::nullopt));
+  int s4_seen_mask = 0;
+  absl::Span<const s4> s4_data = s4_lit.data<s4>();
+  for (int64_t i = 0; i < s4_data.size(); ++i) {
+    const int iv = static_cast<int>(s4_data[i]);
+    ASSERT_GE(iv, -8) << "idx=" << i;
+    ASSERT_LE(iv, 7) << "idx=" << i;
+    s4_seen_mask |= (1 << (iv + 8));
+  }
+  EXPECT_EQ(s4_seen_mask, 0xFFFF);
+}
+
+// Verifies that `PRED` random generation produces a balanced distribution of
+// `true` and `false` values.
+TEST_F(LiteralUtilTest, MakeFakeLiteralPredIsBalanced) {
+  constexpr int64_t kCount = 65536;
+  std::minstd_rand0 engine(1);
+
+  ASSERT_OK_AND_ASSIGN(
+      Literal pred_lit,
+      MakeFakeLiteral(ShapeUtil::MakeShape(PRED, {kCount}), &engine,
+                      /*limit=*/std::nullopt, /*is_sorted=*/false,
+                      /*no_duplicates=*/false, /*use_large_range=*/false,
+                      /*max_bits_of_precision=*/std::nullopt));
+  int64_t true_count = 0;
+  for (bool b : pred_lit.data<bool>()) {
+    true_count += b ? 1 : 0;
+  }
+  EXPECT_GT(true_count, 31000);
+  EXPECT_LT(true_count, 34536);
+}
+
+// Verifies that passing a layoutless shape to `MakeFakeLiteral` assigns the
+// default layout before allocating and populating the returned `Literal`.
+TEST_F(LiteralUtilTest, MakeFakeLiteralAssignsDefaultLayoutWhenLayoutless) {
+  constexpr int64_t kCount = 65536;
+  std::minstd_rand0 engine(1);
+
+  Shape layoutless = ShapeUtil::MakeShape(F32, {kCount});
+  LayoutUtil::ClearLayout(&layoutless);
+  ASSERT_OK_AND_ASSIGN(
+      Literal layoutless_lit,
+      MakeFakeLiteral(layoutless, &engine, /*limit=*/std::nullopt,
+                      /*is_sorted=*/false, /*no_duplicates=*/false,
+                      /*use_large_range=*/false,
+                      /*max_bits_of_precision=*/std::nullopt));
+  EXPECT_TRUE(layoutless_lit.shape().has_layout());
+}
+
+// Verifies that `ConstraintInterval` with `exclude_zero=true` never emits zero
+// after narrowing to `BF16` and matches single-partition chunks identically.
+TEST_F(LiteralUtilTest, MakeFakeLiteralExcludeZeroMatchesInlineChunks) {
+  constexpr int64_t kCount = 65536;
+
+  ConstraintInterval non_zero_interval(-1e-3, 1e-3, /*exclude_zero=*/true);
+  std::minstd_rand0 parallel_eng(7);
+  ASSERT_OK_AND_ASSIGN(
+      Literal bf16_full,
+      MakeFakeLiteral(ShapeUtil::MakeShape(BF16, {kCount}), &parallel_eng,
+                      /*limit=*/std::nullopt, /*is_sorted=*/false,
+                      /*no_duplicates=*/false, /*use_large_range=*/false,
+                      /*max_bits_of_precision=*/std::nullopt,
+                      /*index_alignment=*/std::nullopt,
+                      /*index_known_zeroes=*/std::nullopt,
+                      /*float_generator=*/nullptr, non_zero_interval));
+  bool saw_pos = false;
+  bool saw_neg = false;
+  absl::Span<const bfloat16> bf16_data = bf16_full.data<bfloat16>();
+  for (int64_t i = 0; i < bf16_data.size(); ++i) {
+    const float fv = static_cast<float>(bf16_data[i]);
+    ASSERT_NE(fv, 0.0f) << "idx=" << i;
+    saw_pos |= (fv > 0.0f);
+    saw_neg |= (fv < 0.0f);
+  }
+  EXPECT_TRUE(saw_pos);
+  EXPECT_TRUE(saw_neg);
+
+  std::minstd_rand0 seq_eng(7);
+  for (int c = 0; c < 4; ++c) {
+    ASSERT_OK_AND_ASSIGN(
+        Literal chunk,
+        MakeFakeLiteral(ShapeUtil::MakeShape(BF16, {16384}), &seq_eng,
+                        /*limit=*/std::nullopt, /*is_sorted=*/false,
+                        /*no_duplicates=*/false, /*use_large_range=*/false,
+                        /*max_bits_of_precision=*/std::nullopt,
+                        /*index_alignment=*/std::nullopt,
+                        /*index_known_zeroes=*/std::nullopt,
+                        /*float_generator=*/nullptr, non_zero_interval));
+    for (int i = 0; i < 16384; ++i) {
+      ASSERT_EQ(bf16_data[c * 16384 + i], chunk.data<bfloat16>()[i])
+          << "chunk=" << c << " idx=" << i;
+    }
+  }
+  EXPECT_EQ(parallel_eng(), seq_eng());
+}
+
+// Verifies that wide `F64` intervals such as `[-1e308, 1e308]` sample via the
+// overflow-safe convex interpolation `SampleUniformDouble(min_d, max_d)`
+// without producing `Inf` or collapsing to `high`.
+TEST_F(LiteralUtilTest, MakeFakeLiteralWideF64BoundsDoNotOverflow) {
+  constexpr int64_t kCount = 65536;
+
+  ConstraintInterval wide_f64_interval(-1e308, 1e308, /*exclude_zero=*/false);
+  std::minstd_rand0 f64_eng(13);
+  ASSERT_OK_AND_ASSIGN(
+      Literal f64_lit,
+      MakeFakeLiteral(ShapeUtil::MakeShape(F64, {kCount}), &f64_eng,
+                      /*limit=*/std::nullopt, /*is_sorted=*/false,
+                      /*no_duplicates=*/false, /*use_large_range=*/false,
+                      /*max_bits_of_precision=*/std::nullopt,
+                      /*index_alignment=*/std::nullopt,
+                      /*index_known_zeroes=*/std::nullopt,
+                      /*float_generator=*/nullptr, wide_f64_interval));
+  int64_t neg_count = 0;
+  int64_t clamped_max_count = 0;
+  absl::Span<const double> f64_data = f64_lit.data<double>();
+  for (int64_t i = 0; i < f64_data.size(); ++i) {
+    const double d = f64_data[i];
+    ASSERT_TRUE(std::isfinite(d)) << "idx=" << i;
+    neg_count += (d < 0.0) ? 1 : 0;
+    clamped_max_count += (d == 1e308) ? 1 : 0;
+  }
+  EXPECT_GT(neg_count, 30000);
+  EXPECT_LT(neg_count, 35536);
+  EXPECT_LT(clamped_max_count, 64);
+}
+
+TEST_F(LiteralUtilTest, IsLosslesslyConvertibleTo) {
+  EXPECT_TRUE(
+      LiteralUtil::CreateR0<float>(1.0f).IsLosslesslyConvertibleTo(F32));
+  EXPECT_TRUE(
+      LiteralUtil::CreateR0<float>(1.0f).IsLosslesslyConvertibleTo(BF16));
+  EXPECT_TRUE(
+      LiteralUtil::CreateR0<float>(-std::numeric_limits<float>::infinity())
+          .IsLosslesslyConvertibleTo(BF16));
+  EXPECT_FALSE(LiteralUtil::CreateR0<float>(-std::numeric_limits<float>::max())
+                   .IsLosslesslyConvertibleTo(BF16));
+  EXPECT_FALSE(
+      LiteralUtil::CreateR0<float>(0.1f).IsLosslesslyConvertibleTo(BF16));
+  EXPECT_TRUE(
+      LiteralUtil::CreateR0<int32_t>(127).IsLosslesslyConvertibleTo(S8));
+  EXPECT_FALSE(
+      LiteralUtil::CreateR0<int32_t>(128).IsLosslesslyConvertibleTo(S8));
+  Literal scalar = LiteralUtil::CreateR0<float>(1.0f);
+  Literal tuple = LiteralUtil::MakeTuple({&scalar});
+  EXPECT_FALSE(tuple.IsLosslesslyConvertibleTo(BF16));
 }
 
 }  // namespace

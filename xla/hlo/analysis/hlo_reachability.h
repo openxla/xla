@@ -177,6 +177,19 @@ class HloReachabilityMap {
   void Replace(const HloInstruction* original,
                const HloInstruction* replacement);
 
+  // Number of 64 bit words per instruction reachability bitvector.
+  size_t words_per_bitset() const { return words_per_bitset_; }
+
+  // Unions `source`'s reachability bitvector into `dst` (sized to
+  // `words_per_bitset()`), returning true if any bit in `dst` changed.
+  bool OrReachabilityInto(Index source, absl::Span<uint64_t> dst) const {
+    DCHECK_GE(source, 0);
+    DCHECK_LT((static_cast<size_t>(source) + 1) * words_per_bitset_,
+              total_words_);
+    DCHECK_EQ(dst.size(), words_per_bitset_);
+    return BitSet(dst.data(), dst.size()).OrUpdate(BitSetFromIndex(source));
+  }
+
  private:
   // A BitSet is a view over a contiguous region of member that holds a bitset
   // as an array of words.
@@ -295,12 +308,17 @@ class HloReachabilityMap {
       absl::Span<Word> bspan(other.ptr_, other.NumWords());
       return aspan == bspan;
     }
-    bool operator!=(const BitSet& other) const { return !(*this == other); }
 
    private:
     Word* ptr_;
     size_t words_;  // Number of bits in the set.
   };
+
+  // Allocates the matrix for `instructions`. Without `should_fill_with_zeros`
+  // the rows hold whatever the allocator returns and every row must be written
+  // before it is read; Build does that and skips a full pass over the matrix.
+  HloReachabilityMap(absl::Span<const HloInstruction* const> instructions,
+                     bool should_fill_with_zeros);
 
   BitSet BitSetFromIndex(Index i) const {
     const uint64_t block = i >> kRowsPerAllocationPowerLog2;

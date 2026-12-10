@@ -50,9 +50,9 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_original_value.h"
+#include "xla/hlo/transforms/call_inliner.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
-#include "xla/service/call_inliner.h"
 #include "xla/service/dynamic_window_utils.h"
 #include "xla/service/hlo_creation_utils.h"
 #include "xla/service/hlo_value.h"
@@ -189,6 +189,8 @@ class DynamicDimensionInferenceVisitor : public DfsHloRewriteVisitor {
 
   absl::Status HandleReverse(HloInstruction* hlo) override;
 
+  absl::Status HandleShuffle(HloInstruction* hlo) override;
+
   absl::Status HandleSelectAndScatter(HloInstruction* hlo) override;
 
   absl::Status HandleGetTupleElement(HloInstruction* hlo) override;
@@ -216,8 +218,6 @@ class DynamicDimensionInferenceVisitor : public DfsHloRewriteVisitor {
   absl::Status HandleScatter(HloInstruction* hlo) override;
 
   absl::Status HandleMap(HloInstruction* hlo) override;
-
-  absl::Status HandleDomain(HloInstruction* hlo) override;
 
   absl::Status HandleOptimizationBarrier(HloInstruction* hlo) override;
 
@@ -1138,11 +1138,6 @@ absl::Status DynamicDimensionInferenceVisitor::PassThroughDynamicDimension(
   return absl::OkStatus();
 }
 
-absl::Status DynamicDimensionInferenceVisitor::HandleDomain(
-    HloInstruction* hlo) {
-  return PassThroughDynamicDimension(hlo);
-}
-
 absl::Status DynamicDimensionInferenceVisitor::HandleOptimizationBarrier(
     HloInstruction* hlo) {
   return PassThroughDynamicDimension(hlo);
@@ -1888,6 +1883,27 @@ absl::Status DynamicDimensionInferenceVisitor::HandleReverse(
   return PassThroughDynamicDimension(hlo);
 }
 
+absl::Status DynamicDimensionInferenceVisitor::HandleShuffle(
+    HloInstruction* hlo) {
+  if (!CanInfer(hlo)) {
+    return absl::OkStatus();
+  }
+  return ForEachOperandDynamicDimension(
+      hlo,
+      [&](HloInstruction* /*operand*/, ShapeIndex /*index*/, int64_t dimension,
+          int64_t /*operand_index*/,
+          HloInstruction* dynamic_size) -> absl::Status {
+        if (absl::c_linear_search(hlo->dimensions(), dimension)) {
+          return Unimplemented(
+              "Dynamic dimension propagation on shuffled dimension %d of %s is "
+              "not supported",
+              dimension, hlo->ToString());
+        }
+        SetDynamicSize(hlo, {}, dimension, dynamic_size);
+        return absl::OkStatus();
+      });
+}
+
 absl::Status DynamicDimensionInferenceVisitor::HandleGather(
     HloInstruction* hlo) {
   if (!CanInfer(hlo)) {
@@ -2313,6 +2329,13 @@ absl::Status DynamicDimensionInferenceVisitor::HandleWhile(
       }));
   if (operands_to_add.empty()) {
     return absl::OkStatus();
+  }
+  // The dynamic sizes are passed through the loop as extra tuple elements,
+  // which requires tuple-shaped loop state.
+  if (!original_shape.IsTuple()) {
+    return Unimplemented(
+        "Dynamic dimension in non-tuple while loop state is not supported: %s",
+        hlo->ToString());
   }
 
   HloInstruction* old_tuple_operand = hlo->mutable_operand(0);

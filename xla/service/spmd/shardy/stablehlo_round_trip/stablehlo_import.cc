@@ -18,7 +18,6 @@ limitations under the License.
 #include <cstdint>
 #include <iterator>
 #include <memory>
-#include <numeric>
 #include <optional>
 #include <string>
 #include <vector>
@@ -26,6 +25,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/DenseMap.h"
@@ -66,9 +66,9 @@ limitations under the License.
 #include "xla/mlir_hlo/stablehlo_ext/transforms/passes.h"
 #include "xla/service/spmd/shardy/constants.h"
 #include "xla/service/spmd/shardy/sdy_round_trip/pipelines.h"
+#include "xla/service/spmd/shardy/stablehlo_round_trip/sharding_import_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
-#include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -85,13 +85,11 @@ using ::mlir::OpBuilder;
 using ::mlir::OperationPass;
 using ::mlir::Pass;
 using ::mlir::PassWrapper;
-using ::mlir::ShapedType;
 using ::mlir::SmallVector;
 using ::mlir::StringAttr;
 using ::mlir::StringRef;
 using ::mlir::func::FuncOp;
 
-using ::mlir::sdy::attributeToString;
 using ::mlir::sdy::AxisRefAttr;
 using ::mlir::sdy::DimensionShardingAttr;
 using ::mlir::sdy::kShardingAttr;
@@ -155,9 +153,9 @@ absl::flat_hash_set<xla::HloSharding> collectXlaHloShardings(
 
 struct MeshAxesAndIds {
   SmallVector<MeshAxisAttr> namedAxes;
-  // The device ids for maximal shardings sorted in ascending order
+  // The device ids for single-device shardings sorted in ascending order
   // without duplicates.
-  SmallVector<int64_t> maximalDeviceIds;
+  SmallVector<int64_t> singleDeviceIds;
   std::vector<int64_t> meshDeviceIds;
 };
 
@@ -165,7 +163,7 @@ MeshAxesAndIds findMeshAxesAndIds(
     const absl::flat_hash_set<xla::HloSharding>& oldShardings,
     mlir::MLIRContext* context) {
   MeshAxesAndIds result;
-  auto& [namedAxes, maximalDeviceIds, meshDeviceIds] = result;
+  auto& [namedAxes, singleDeviceIds, meshDeviceIds] = result;
 
   const xla::NamedSharding* firstNamedSharding = nullptr;
   for (const xla::HloSharding& hloSharding : oldShardings) {
@@ -192,12 +190,12 @@ MeshAxesAndIds findMeshAxesAndIds(
 
   // Find common axes of old shardings.
   SmallVector<int64_t> axes;
-  llvm::SmallDenseSet<int64_t> maximalDeviceIdSet;
+  llvm::SmallDenseSet<int64_t> singleDeviceIdSet;
   for (const xla::HloSharding& hloSharding : oldShardings) {
-    // If the sharding is a maximal sharding, we do not need to find common
-    // axes but add the device id to `deviceIdsForMaximalMesh`.
+    // If the sharding is a single-device sharding, we do not need to find
+    // common axes but add the device id to `deviceIdsForSingleDeviceMesh`.
     if (hloSharding.IsSingleDevice()) {
-      maximalDeviceIdSet.insert(hloSharding.GetUniqueDevice());
+      singleDeviceIdSet.insert(hloSharding.GetUniqueDevice());
       continue;
     }
 
@@ -243,13 +241,13 @@ MeshAxesAndIds findMeshAxesAndIds(
     }
   }
 
-  maximalDeviceIds = llvm::to_vector(maximalDeviceIdSet);
-  llvm::sort(maximalDeviceIds);
+  singleDeviceIds = llvm::to_vector(singleDeviceIdSet);
+  llvm::sort(singleDeviceIds);
   return result;
 }
 
 // Collect shardings with the attr name kXlaShardingAttr. Find common axes for
-// these shardings and device ids for maximal shardings.
+// these shardings and device ids for single-device shardings.
 MeshAxesAndIds findMeshAxesAndIds(ModuleOp moduleOp) {
   // Collect old shardings in the format of xla::HloSharding.
   const absl::flat_hash_set<xla::HloSharding> oldShardings =
@@ -323,7 +321,7 @@ std::string convertToSdySharding(const xla::OpSharding& opSharding,
 // `globalMesh`.
 TensorShardingAttr convertToSdySharding(
     const xla::HloSharding& hloSharding, MeshAttr globalMesh,
-    const SmallDenseMap<int64_t, StringRef>& deviceIdToMaximalMeshName,
+    const SmallDenseMap<int64_t, StringRef>& deviceIdToSingleDeviceMeshName,
     int64_t rank, bool openDims, bool inlineMesh) {
   mlir::MLIRContext* ctx = globalMesh.getContext();
 
@@ -406,18 +404,18 @@ TensorShardingAttr convertToSdySharding(
                                    reductionOp);
   }
 
-  // If the sharding is a maximal sharding, return a fully closed sharding.
-  // The exact sharding does not matter since the tensor can only exist on one
-  // device.
+  // If the sharding is a single-device sharding, return a fully closed
+  // sharding. The exact sharding does not matter since the tensor can only
+  // exist on one device.
   if (hloSharding.IsSingleDevice()) {
     if (inlineMesh) {
       return TensorShardingAttr::getFullyClosed(
           ctx, /*rank=*/0,
-          MeshAttr::getMaximal(ctx, hloSharding.GetUniqueDevice()));
+          MeshAttr::getSingleDevice(ctx, hloSharding.GetUniqueDevice()));
     }
     return TensorShardingAttr::getFullyClosed(
         ctx, /*rank=*/0,
-        deviceIdToMaximalMeshName.lookup(hloSharding.GetUniqueDevice()));
+        deviceIdToSingleDeviceMeshName.lookup(hloSharding.GetUniqueDevice()));
   }
   CHECK(!hloSharding.IsTuple());
 
@@ -459,74 +457,11 @@ TensorShardingAttr convertToSdySharding(
   CHECK(result.has_value())
       << "tile assignment: " << hloSharding.tile_assignment().ToString();
 
-  // 1. Create a mapping from local axis to global axis refs.
-  CHECK_EQ(Product(result->local_mesh), globalMesh.getTotalSize());
-  SmallVector<SmallVector<AxisRefAttr>> localAxisIndexToGlobalAxes;
-  localAxisIndexToGlobalAxes.reserve(result->local_mesh.size());
-  ArrayRef<MeshAxisAttr> remainingGlobalAxes = globalMesh.getAxes();
-  int64_t globalAxisPreSize = 1;
-  for (int64_t localAxisRemainingSize : result->local_mesh) {
-    SmallVector<AxisRefAttr>& globalAxes =
-        localAxisIndexToGlobalAxes.emplace_back();
-    // The local axis size can correspond to multiple global axes or sub-axes.
-    while (localAxisRemainingSize > 1) {
-      CHECK(!remainingGlobalAxes.empty());
-      int64_t globalAxisRemainingSize =
-          remainingGlobalAxes.front().getSize() / globalAxisPreSize;
-      if (globalAxisRemainingSize == 1) {
-        remainingGlobalAxes = remainingGlobalAxes.drop_front();
-        globalAxisPreSize = 1;
-        continue;
-      }
-      int64_t gcd = std::gcd(localAxisRemainingSize, globalAxisRemainingSize);
-      CHECK_NE(gcd, 1) << "Incompatible local and global axis sizes: "
-                       << localAxisRemainingSize << " vs "
-                       << globalAxisRemainingSize;
-      StringRef globalAxisName = remainingGlobalAxes.front().getName();
-      if (gcd == globalAxisRemainingSize && globalAxisPreSize == 1) {
-        // The full global axis is used.
-        globalAxes.push_back(AxisRefAttr::get(ctx, globalAxisName));
-      } else {
-        // We use a sub-axis of the global axis.
-        globalAxes.push_back(
-            AxisRefAttr::get(ctx, globalAxisName, globalAxisPreSize, gcd));
-      }
-      globalAxisPreSize *= gcd;
-      localAxisRemainingSize /= gcd;
-    }
-  }
-
-  // 2. Create a mapping from dim and nested sub-dim to local axis index.
-  SmallVector<SmallVector<int64_t>> dimToSubDimToLocalAxisIndex(rank);
-  for (auto [localAxisIndex, subDimInfo] : llvm::enumerate(result->sub_dims)) {
-    if (subDimInfo.tile_dim_index >= rank) {
-      // This is the last tile dimension that is replicated.
-      continue;
-    }
-    SmallVector<int64_t>& subDimToLocalAxisIndex =
-        dimToSubDimToLocalAxisIndex[subDimInfo.tile_dim_index];
-    if (subDimInfo.tile_sub_dim_index >= subDimToLocalAxisIndex.size()) {
-      subDimToLocalAxisIndex.resize(subDimInfo.tile_sub_dim_index + 1);
-    }
-    subDimToLocalAxisIndex[subDimInfo.tile_sub_dim_index] = localAxisIndex;
-  }
-
-  // 3. Finally, create the new sharding by flattening
-  // `dimToSubDimToLocalAxisIndex` and replacing each local axis index with the
-  // corresponding global axes in `localAxisIndexToGlobalAxes`.
-  SmallVector<DimensionShardingAttr> dimShardings;
-  dimShardings.reserve(rank);
-  for (ArrayRef<int64_t> subDimToLocalAxisIndex : dimToSubDimToLocalAxisIndex) {
-    SmallVector<AxisRefAttr> axes;
-    // We iterate the sub dims in the reverse order since they are minor to
-    // major.
-    for (int64_t localAxisIndex : llvm::reverse(subDimToLocalAxisIndex)) {
-      absl::c_copy(localAxisIndexToGlobalAxes[localAxisIndex],
-                   std::back_inserter(axes));
-    }
-    dimShardings.push_back(
-        DimensionShardingAttr::get(ctx, axes, /*is_closed=*/!openDims));
-  }
+  absl::StatusOr<TileFactorizationResult> factorized =
+      factorizeTileAssignmentToSdy(*result, globalMesh, rank,
+                                   openDims ? ShardingDimClosedness::kOpen
+                                            : ShardingDimClosedness::kClosed);
+  CHECK_OK(factorized.status());
 
   SmallVector<AxisRefAttr> replicatedAxes;
   SmallVector<AxisRefAttr> unreducedAxes;
@@ -536,10 +471,10 @@ TensorShardingAttr convertToSdySharding(
       if (subgroupIndex < hloSharding.subgroup_types().size()) {
         auto subgroupType = hloSharding.subgroup_types()[subgroupIndex];
         if (subgroupType == xla::OpSharding::REPLICATED) {
-          absl::c_copy(localAxisIndexToGlobalAxes[localAxisIndex],
+          absl::c_copy(factorized->localAxisIndexToGlobalAxes[localAxisIndex],
                        std::back_inserter(replicatedAxes));
         } else if (subgroupType == xla::OpSharding::UNREDUCED) {
-          absl::c_copy(localAxisIndexToGlobalAxes[localAxisIndex],
+          absl::c_copy(factorized->localAxisIndexToGlobalAxes[localAxisIndex],
                        std::back_inserter(unreducedAxes));
         }
       }
@@ -562,12 +497,12 @@ TensorShardingAttr convertToSdySharding(
   }
 
   if (inlineMesh) {
-    return TensorShardingAttr::get(ctx, globalMesh, dimShardings,
+    return TensorShardingAttr::get(ctx, globalMesh, factorized->dimShardings,
                                    replicatedAxes, unreducedAxes, reductionOp);
   }
   return TensorShardingAttr::get(ctx, StringAttr::get(ctx, kGlobalMeshName),
-                                 dimShardings, replicatedAxes, unreducedAxes,
-                                 reductionOp);
+                                 factorized->dimShardings, replicatedAxes,
+                                 unreducedAxes, reductionOp);
 }
 
 namespace {
@@ -591,7 +526,7 @@ bool shouldOpenDims(ArrayRef<bool> allowPropagationToTensors, int64_t index) {
 // Convert the shardings in `funcOp` from kXlaShardingAttr into kShardingAttr.
 LogicalResult importShardings(
     FuncOp funcOp, MeshAttr globalMesh,
-    const SmallDenseMap<int64_t, StringRef>& deviceIdToMaximalMeshName,
+    const SmallDenseMap<int64_t, StringRef>& deviceIdToSingleDeviceMeshName,
     ArrayRef<bool> allowPropagationToArgs,
     ArrayRef<bool> allowPropagationToResults, bool inlineMesh) {
   for (auto [argNum, argType] : llvm::enumerate(funcOp.getArgumentTypes())) {
@@ -601,7 +536,7 @@ LogicalResult importShardings(
           argNum, kShardingAttr,
           convertToSdySharding(
               parseShardingFromString(oldSharding), globalMesh,
-              deviceIdToMaximalMeshName, mlir::sdy::getTensorRank(argType),
+              deviceIdToSingleDeviceMeshName, mlir::sdy::getTensorRank(argType),
               shouldOpenDims(allowPropagationToArgs, argNum), inlineMesh));
       funcOp.removeArgAttr(argNum, kXlaShardingAttr);
     }
@@ -614,7 +549,7 @@ LogicalResult importShardings(
           resNum, kShardingAttr,
           convertToSdySharding(
               parseShardingFromString(oldSharding), globalMesh,
-              deviceIdToMaximalMeshName, mlir::sdy::getTensorRank(resType),
+              deviceIdToSingleDeviceMeshName, mlir::sdy::getTensorRank(resType),
               shouldOpenDims(allowPropagationToResults, resNum), inlineMesh));
       funcOp.removeResultAttr(
           resNum, StringAttr::get(funcOp.getContext(), kXlaShardingAttr));
@@ -632,14 +567,14 @@ LogicalResult importShardings(
       if (op->getNumResults() == 0) {
         const xla::HloSharding& leafSharding = flatHloSharding.front();
         newShardings.push_back(convertToSdySharding(
-            leafSharding, globalMesh, deviceIdToMaximalMeshName,
+            leafSharding, globalMesh, deviceIdToSingleDeviceMeshName,
             /*rank=*/0, /*openDims=*/false, inlineMesh));
       } else {
         newShardings.reserve(op->getNumResults());
         for (const auto& [resHloSharding, resType] :
              llvm::zip_equal(flatHloSharding, op->getResultTypes())) {
           newShardings.push_back(convertToSdySharding(
-              resHloSharding, globalMesh, deviceIdToMaximalMeshName,
+              resHloSharding, globalMesh, deviceIdToSingleDeviceMeshName,
               mlir::sdy::getTensorRank(resType),
               /*openDims=*/false, inlineMesh));
         }
@@ -663,12 +598,13 @@ class ImportShardingsPass
         allowPropagationToResults(allowPropagationToResults),
         inlineMesh(inlineMesh) {}
 
+ protected:
   void runOnOperation() final {
     ModuleOp moduleOp = getOperation();
 
-    auto [namedAxes, deviceIdsForMaximalMesh, meshDeviceIds] =
+    auto [namedAxes, deviceIdsForSingleDeviceMesh, meshDeviceIds] =
         findMeshAxesAndIds(moduleOp);
-    if (namedAxes.empty() && deviceIdsForMaximalMesh.empty()) {
+    if (namedAxes.empty() && deviceIdsForSingleDeviceMesh.empty()) {
       // There are no shardings in the `moduleOp`.
       return;
     }
@@ -686,15 +622,16 @@ class ImportShardingsPass
     symbolTable.insert(MeshOp::create(opBuilder, moduleOp.getLoc(),
                                       kGlobalMeshName, globalMesh));
 
-    SmallDenseMap<int64_t, StringRef> deviceIdToMaximalMeshName;
-    for (int64_t deviceId : deviceIdsForMaximalMesh) {
-      // Create a mesh name with its deviceId as a suffix for each maximal mesh.
-      std::string meshName = absl::StrCat("maximal_mesh_", deviceId);
-      auto meshOp =
-          MeshOp::create(opBuilder, moduleOp.getLoc(), meshName,
-                         MeshAttr::getMaximal(moduleOp.getContext(), deviceId));
+    SmallDenseMap<int64_t, StringRef> deviceIdToSingleDeviceMeshName;
+    for (int64_t deviceId : deviceIdsForSingleDeviceMesh) {
+      // Create a mesh name with its deviceId as a suffix for each single-device
+      // mesh.
+      std::string meshName = absl::StrCat("single_device_", deviceId);
+      auto meshOp = MeshOp::create(
+          opBuilder, moduleOp.getLoc(), meshName,
+          MeshAttr::getSingleDevice(moduleOp.getContext(), deviceId));
       symbolTable.insert(meshOp);
-      deviceIdToMaximalMeshName[deviceId] = meshOp.getSymName();
+      deviceIdToSingleDeviceMeshName[deviceId] = meshOp.getSymName();
     }
 
     for (FuncOp funcOp : moduleOp.getOps<FuncOp>()) {
@@ -702,7 +639,7 @@ class ImportShardingsPass
       // only to the main/entry function.
       bool isMain = funcOp.getSymName() == "main";
       if (mlir::failed(importShardings(
-              funcOp, globalMesh, deviceIdToMaximalMeshName,
+              funcOp, globalMesh, deviceIdToSingleDeviceMeshName,
               isMain ? allowPropagationToArgs : ArrayRef<bool>(),
               isMain ? allowPropagationToResults : ArrayRef<bool>(),
               inlineMesh))) {
@@ -711,6 +648,7 @@ class ImportShardingsPass
     }
   }
 
+ public:
   StringRef getArgument() const override { return "xla-sdy-import-shardings"; }
 
   StringRef getDescription() const override {

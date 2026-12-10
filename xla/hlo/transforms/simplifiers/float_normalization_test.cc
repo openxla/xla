@@ -75,6 +75,9 @@ class TestFloatSupport : public FloatSupport {
       // Test that only the first operand of kDot supports low-precision.
       return operand_index == 0;
     }
+    if (hlo.opcode() == HloOpcode::kReducePrecision) {
+      return FloatSupport::SupportsLowPrecisionOperand(hlo, operand_index);
+    }
     return false;
   }
 
@@ -85,6 +88,9 @@ class TestFloatSupport : public FloatSupport {
         hlo.opcode() == HloOpcode::kGetTupleElement ||
         hlo.opcode() == HloOpcode::kAllToAll) {
       return true;
+    }
+    if (hlo.opcode() == HloOpcode::kReducePrecision) {
+      return FloatSupport::SupportsLowPrecisionOutput(hlo);
     }
     return false;
   }
@@ -614,6 +620,64 @@ m {
   EXPECT_FALSE(Normalize(module.get(), S4));
 }
 
+TEST_P(FloatNormalizationExcessPrecisionTest,
+       SubByteIntWraparoundPreservesNarrowingConvert) {
+  for (absl::string_view op_line :
+       {"res = s4[16] multiply(p0, p0)", "res = s4[16] abs(p0)",
+        "res = s4[16] iota(), iota_dimension=0"}) {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> s4_mod,
+        ParseAndReturnVerifiedModule(absl::Substitute(
+            "HloModule m\nENTRY main {\np0 = s4[16] parameter(0)\n$0\n"
+            "ROOT c = s8[16] convert(res)\n}\n",
+            op_line)));
+    EXPECT_TRUE(Normalize(s4_mod.get(), S4, S8));
+    EXPECT_THAT(s4_mod->entry_computation()->root_instruction(),
+                GmockMatch(m::Convert(m::Convert(m::Op().WithShape(S8, {16}))
+                                          .WithShape(S4, {16}))
+                               .WithShape(S8, {16})));
+  }
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> u4_mod,
+      ParseAndReturnVerifiedModule(
+          "HloModule m\nENTRY main {\np0 = u4[4] parameter(0)\n"
+          "inv = u4[4] not(p0)\nROOT out = (u8[4], u4[4]) tuple(u8[4]"
+          " convert(inv), inv)\n}\n"));
+  EXPECT_TRUE(Normalize(u4_mod.get(), U4, U8));
+  EXPECT_THAT(
+      u4_mod->entry_computation()->root_instruction(),
+      GmockMatch(m::Tuple(
+          m::Convert(m::Convert(m::Not().WithShape(U8, {4})).WithShape(U4, {4}))
+              .WithShape(U8, {4}),
+          m::Convert(m::Not().WithShape(U8, {4})).WithShape(U4, {4}))));
+}
+
+TEST_P(FloatNormalizationExcessPrecisionTest,
+       SubByteIntDataMovementElidesNarrowingConvert) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnVerifiedModule(
+          "HloModule m\nENTRY main {\nx = s8[4,8] parameter(0)\n"
+          "w = s4[4,8] parameter(1)\nwt = s4[8,4] transpose(w),"
+          " dimensions={1,0}\nwt_s8 = s8[8,4] convert(wt)\n"
+          "ROOT d = s8[4,4] dot(x, wt_s8), lhs_contracting_dims={1},"
+          " rhs_contracting_dims={0}\n}\n"));
+  EXPECT_TRUE(Normalize(module.get(), S4, S8));
+  auto expected_rhs =
+      m::Transpose(m::Convert(m::Parameter(1)).WithShape(S8, {4, 8}))
+          .WithShape(S8, {8, 4});
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  if (GetParam()) {
+    EXPECT_THAT(root, GmockMatch(m::Dot(m::Parameter(0), expected_rhs)));
+  } else {
+    EXPECT_THAT(root,
+                GmockMatch(m::Dot(
+                    m::Parameter(0),
+                    m::Convert(m::Convert(expected_rhs).WithShape(S4, {8, 4}))
+                        .WithShape(S8, {8, 4}))));
+  }
+}
+
 TEST_P(FloatNormalizationF8Test, ResolveIfUnsupportedF8) {
   PrimitiveType f8_type = GetParam();
   constexpr absl::string_view kHlo = R"(
@@ -909,6 +973,128 @@ TEST_P(FloatNormalizationExcessPrecisionTest, BF16DotTuple) {
         module->entry_computation()->root_instruction(),
         GmockMatch(m::Tuple(m::Convert(m::Convert(m::Dot())), m::Convert())));
   }
+}
+
+TEST_P(FloatNormalizationF8Test, IdentityReducePrecisionNotNormalized) {
+  PrimitiveType f8_type = GetParam();
+  constexpr absl::string_view kHlo = R"(
+HloModule main
+
+ENTRY main {
+  a = $0[2,4] parameter(0)
+  ROOT rp = $0[2,4] reduce-precision(a), exponent_bits=$1, mantissa_bits=$2
+}
+)";
+  absl::string_view f8_type_name =
+      xla::primitive_util::LowercasePrimitiveTypeName(f8_type);
+  int exponent_bits = xla::primitive_util::ExponentWidth(f8_type);
+  int mantissa_bits = xla::primitive_util::SignificandWidth(f8_type) - 1;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(absl::Substitute(
+                           kHlo, f8_type_name, exponent_bits, mantissa_bits)));
+
+  EXPECT_FALSE(Normalize(module.get(), f8_type, F16));
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kReducePrecision);
+  EXPECT_EQ(
+      module->entry_computation()->root_instruction()->shape().element_type(),
+      f8_type);
+}
+
+TEST_P(FloatNormalizationF8Test, NonIdentityReducePrecisionNormalized) {
+  PrimitiveType f8_type = GetParam();
+  constexpr absl::string_view kHlo = R"(
+HloModule main
+
+ENTRY main {
+  a = $0[2,4] parameter(0)
+  ROOT rp = $0[2,4] reduce-precision(a), exponent_bits=1, mantissa_bits=1
+}
+)";
+  absl::string_view f8_type_name =
+      xla::primitive_util::LowercasePrimitiveTypeName(f8_type);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnVerifiedModule(absl::Substitute(kHlo, f8_type_name)));
+
+  EXPECT_TRUE(Normalize(module.get(), f8_type, F16));
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kConvert);
+  EXPECT_EQ(module->entry_computation()
+                ->root_instruction()
+                ->operand(0)
+                ->shape()
+                .element_type(),
+            F16);
+}
+
+TEST_P(FloatNormalizationExcessPrecisionTest,
+       IdentityReducePrecisionPreventsExcessPrecision) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule reduce_precision_excess_precision
+
+    ENTRY main {
+      p0 = f8e4m3fn[2,4] parameter(0)
+      mul = f8e4m3fn[2,4] multiply(p0, p0)
+      rp = f8e4m3fn[2,4] reduce-precision(mul), exponent_bits=4, mantissa_bits=3
+      ROOT out = f16[2,4] convert(rp)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  EXPECT_TRUE(Normalize(module.get(), F8E4M3FN, F16));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Convert(m::ReducePrecision(m::Convert(m::Multiply()))
+                                .WithShape(F8E4M3FN, {2, 4}))));
+}
+
+TEST_P(FloatNormalizationExcessPrecisionTest,
+       F8MultiplyFollowedByF32ConvertSkipsNarrowingConvert) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule f8_to_f32_excess_precision
+
+    ENTRY main {
+      p0 = f8e4m3fn[2,4] parameter(0)
+      mul = f8e4m3fn[2,4] multiply(p0, p0)
+      ROOT out = f32[2,4] convert(mul)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  EXPECT_TRUE(Normalize(module.get(), F8E4M3FN, F16));
+  const bool allow_excess_precision = GetParam();
+  if (allow_excess_precision) {
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                GmockMatch(m::Convert(m::Multiply().WithShape(F16, {2, 4}))
+                               .WithShape(F32, {2, 4})));
+  } else {
+    EXPECT_THAT(
+        module->entry_computation()->root_instruction(),
+        GmockMatch(m::Convert(m::Convert(m::Multiply().WithShape(F16, {2, 4}))
+                                  .WithShape(F8E4M3FN, {2, 4}))
+                       .WithShape(F32, {2, 4})));
+  }
+}
+
+TEST_F(FloatNormalizationTest, S4PopulationCountNotNormalized) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule s4_popcnt
+
+    ENTRY main {
+      p0 = s4[4] parameter(0)
+      ROOT out = s4[4] popcnt(p0)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  FloatSupport s4_support(S4, S8);
+  FloatNormalization normalization(&s4_support);
+  EXPECT_THAT(normalization.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kPopulationCount);
+  EXPECT_EQ(
+      module->entry_computation()->root_instruction()->shape().element_type(),
+      S4);
 }
 
 }  // namespace

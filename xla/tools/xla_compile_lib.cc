@@ -41,7 +41,10 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "tsl/platform/path.h"
+#include "xla/backends/cpu/export_hlo.h"
 #include "xla/backends/cpu/target_machine_options.h"
+#include "xla/backends/gpu/core/autotuner/autotuner_cache.h"
+#include "xla/backends/gpu/export_hlo.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -49,15 +52,12 @@ limitations under the License.
 #include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
-#include "xla/pjrt/stream_executor_executable.h"
+#include "xla/pjrt/se/stream_executor_executable.h"
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
 #include "xla/service/cpu/cpu_compiler.h"
 #include "xla/service/cpu/cpu_symbol_repository.h"
-#include "xla/service/cpu/export_hlo.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/autotuning/autotuner_cache.h"
-#include "xla/service/gpu/export_hlo.h"
 #include "xla/service/gpu/gpu_symbol_repository.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
@@ -172,6 +172,19 @@ static absl::StatusOr<std::string> CompileGpuExecutable(
                             GetStreamExecutor(platform, 0));
 
       aot_options.set_executor(stream_executor);
+    } else {
+      // Needed to make existing paths that compile CuDNN FMHA custom calls
+      // pass.
+      // TODO(b/505264161): Remove this when the flag is enabled by default.
+      DebugOptions& debug_options =
+          hlo_module->mutable_config().mutable_debug_options();
+      const DebugOptions::CudnnDevicelessCompilationMode mode =
+          debug_options.xla_gpu_cudnn_deviceless_compilation_mode();
+      if (mode == DebugOptions::CUDNN_DEVICELESS_COMPILATION_UNSET ||
+          mode == DebugOptions::CUDNN_DEVICELESS_COMPILATION_DISABLED) {
+        debug_options.set_xla_gpu_cudnn_deviceless_compilation_mode(
+            DebugOptions::CUDNN_DEVICELESS_COMPILATION_AUTO);
+      }
     }
 
     // We need the optimized module, so we call RunHloPasses ourselves above.
@@ -232,7 +245,8 @@ absl::StatusOr<std::string> CompileExecutable(
     std::optional<Compiler::GpuTargetConfig> gpu_target_config,
     std::optional<Compiler::CpuTargetConfig> cpu_target_config,
     int32_t num_partitions, int32_t num_replicas, CompilationResult& result,
-    absl::string_view target_platform_version, bool use_attached_device) {
+    absl::string_view target_platform_version, bool use_attached_device,
+    const CpuSanitizerOptions& cpu_sanitizer_options) {
   if (backend == BackendType::kCpu) {
     if (num_replicas > 1) {
       hlo_module->mutable_config().set_replica_count(num_replicas);
@@ -245,7 +259,8 @@ absl::StatusOr<std::string> CompileExecutable(
       target_options = cpu_target_config->cpu_target_machine_options;
     }
     return AotCompileCpuExecutable(std::move(hlo_module),
-                                   std::move(target_options), &result);
+                                   std::move(target_options), &result,
+                                   cpu_sanitizer_options);
   }
   return CompileGpuExecutable(std::move(hlo_module),
                               std::move(gpu_target_config), result,
@@ -613,7 +628,8 @@ absl::Status XlaCompileMain(const XlaCompileOptions& options) {
       std::move(hlo_module), backend, std::move(gpu_cfg), std::move(cpu_cfg),
       num_partitions, num_replicas, compilation_result,
       options.gpu_options.target_platform_version,
-      options.gpu_options.use_attached_device);
+      options.gpu_options.use_attached_device,
+      options.cpu_options.sanitizer_options);
   *compilation_result.mutable_status() = tsl::StatusToProto(result.status());
   if (!result.ok()) {
     return result.status();

@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/cpu/alias_info.h"
 #include "xla/backends/cpu/buffer_allocation_info.h"
 #include "xla/backends/cpu/buffer_allocation_info_util.h"
 #include "xla/backends/cpu/constant_allocation.h"
@@ -38,7 +39,6 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/thunk.pb.h"
 #include "xla/backends/cpu/runtime/thunk_proto_serdes.h"
 #include "xla/backends/cpu/target_machine_options.h"
-#include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/service/buffer_assignment.h"
@@ -70,6 +70,21 @@ CpuAotCompilationOptions::~CpuAotCompilationOptions() = default;
 
 se::Platform::Id CpuAotCompilationOptions::PlatformId() const {
   return se::host::kHostPlatformId;
+}
+
+void StripPayloadFromLiteralProto(HloProto& proto) {
+  auto* module = proto.mutable_hlo_module();
+  for (auto& computation : *module->mutable_computations()) {
+    for (auto& instruction : *computation.mutable_instructions()) {
+      // Keep the literal shape so memory usage of the HLO module can still be
+      // estimated, but drop the literal data.
+      if (instruction.has_literal()) {
+        LiteralProto literal;
+        *literal.mutable_shape() = instruction.literal().shape();
+        *instruction.mutable_literal() = std::move(literal);
+      }
+    }
+  }
 }
 
 absl::StatusOr<std::unique_ptr<CpuAotCompilationResult>>
@@ -146,6 +161,22 @@ CpuAotCompilationResult::CpuAotCompilationResult(
 
 absl::StatusOr<std::unique_ptr<Executable>>
 CpuAotCompilationResult::LoadExecutable() && {
+  const bool embed_ir_in_executable =
+      proto_.hlo_module().config().debug_options().xla_embed_ir_in_executable();
+  return std::move(*this).LoadExecutableImpl(embed_ir_in_executable);
+}
+
+absl::StatusOr<std::unique_ptr<Executable>>
+CpuAotCompilationResult::LoadExecutable(
+    se::Platform::Id platform_id,
+    const se::DeviceDescription& device_description,
+    const DebugOptions& debug_options) && {
+  return std::move(*this).LoadExecutableImpl(
+      debug_options.xla_embed_ir_in_executable());
+}
+
+absl::StatusOr<std::unique_ptr<Executable>>
+CpuAotCompilationResult::LoadExecutableImpl(bool embed_ir_in_executable) && {
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<HloModule> module,
       HloModule::CreateFromProtoWithConfig(proto_.hlo_module()));
@@ -159,7 +190,7 @@ CpuAotCompilationResult::LoadExecutable() && {
       };
 
   // Recreate BufferAssignment from proto.
-  AliasInfo alias_info;
+  CpuAliasInfo alias_info;
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<BufferAssignment> buffer_assignment,
                         BufferAssignment::FromProto(
                             proto_.buffer_assignment(), module.get(),
@@ -194,23 +225,23 @@ CpuAotCompilationResult::LoadExecutable() && {
                             std::move(*thunks), std::move(constants),
                             target_machine_options, proto_.data_layout()));
 
-  // Dump computation proto state and buffer assignment for
-  // GetCompiledMemoryStats results.
-  auto hlo_proto = std::make_unique<HloProto>();
-  *hlo_proto->mutable_hlo_module() = cpu_executable->module().ToProto();
-  *hlo_proto->mutable_buffer_assignment() =
-      cpu_executable->buffer_assignment().ToProto();
-  cpu_executable->set_hlo_proto(std::move(hlo_proto));
+  // Match CpuCompiler: embed the HloProto only when requested. Snapshot
+  // dumping also dereferences hlo_proto(), so attach it then as well.
+  const bool dump_snapshots = cpu_executable->dumping_snapshot();
+  if (embed_ir_in_executable || dump_snapshots) {
+    auto hlo_proto = std::make_unique<HloProto>();
+    *hlo_proto->mutable_hlo_module() = cpu_executable->module().ToProto();
+    *hlo_proto->mutable_buffer_assignment() =
+        cpu_executable->buffer_assignment().ToProto();
+    // Snapshots must be replayable, so keep literal payloads when dumping.
+    if (!dump_snapshots) {
+      StripPayloadFromLiteralProto(*hlo_proto);
+    }
+    cpu_executable->set_buffer_assignment_proto(hlo_proto->buffer_assignment());
+    cpu_executable->set_hlo_proto(std::move(hlo_proto));
+  }
 
   return cpu_executable;
-}
-
-absl::StatusOr<std::unique_ptr<Executable>>
-CpuAotCompilationResult::LoadExecutable(
-    se::Platform::Id platform_id,
-    const se::DeviceDescription& device_description,
-    const DebugOptions& debug_options) && {
-  return std::move((*this)).LoadExecutable();
 }
 
 }  // namespace xla::cpu

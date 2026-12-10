@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_PJRT_SE_EVENT_POOL_H_
 #define XLA_PJRT_SE_EVENT_POOL_H_
 
+#include <compare>
 #include <cstdint>
 #include <memory>
 #include <stack>
@@ -23,7 +24,6 @@ limitations under the License.
 #include "absl/base/thread_annotations.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
-#include "xla/pjrt/async_work_runner.h"
 #include "xla/stream_executor/event.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
@@ -47,12 +47,9 @@ class EventPool {
     // ThenAllocateAndRecordEvent on the same stream can be compared to see
     // which was recorded earlier on that stream.
     // Valid sequence numbers are > 0.
-    inline bool operator<(const Handle& rhs) const {
-      return sequence_number_ < rhs.sequence_number_;
+    std::strong_ordering operator<=>(const Handle& rhs) const {
+      return sequence_number_ <=> rhs.sequence_number_;
     }
-    inline bool operator>(const Handle& rhs) const { return rhs < *this; }
-    inline bool operator<=(const Handle& rhs) const { return !(*this > rhs); }
-    inline bool operator>=(const Handle& rhs) const { return !(*this < rhs); }
 
     se::Event* event() const { return event_.get(); }
     uint64_t sequence_number() const { return sequence_number_; }
@@ -82,13 +79,11 @@ class EventPool {
   // such as cudaStreamWaitEvent capture the state of the event at the time of
   // the host-side call and are not affected by a later host-side
   // cudaEventRecord.
-  absl::StatusOr<Handle> ThenAllocateAndRecordEvent(
-      AsyncWorkRunner* async_work_runner, se::Stream* stream);
+  absl::StatusOr<Handle> ThenAllocateAndRecordEvent(se::Stream* stream);
 
   // Version of ThenAllocateAndRecordEvent split into two phases; this is
   // sometimes helpful if we want to avoid failures by preallocating events.
-  absl::StatusOr<Handle> AllocateEvent(AsyncWorkRunner* async_work_runner,
-                                       se::StreamExecutor* executor);
+  absl::StatusOr<Handle> AllocateEvent(se::StreamExecutor* executor);
   void ThenRecordEvent(se::Stream* stream, EventPool::Handle& handle);
 
  private:

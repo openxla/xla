@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -48,12 +49,12 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/ir/replica_group.h"
+#include "xla/hlo/transforms/sharding_propagation.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/literal_util.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/dot_as_convolution_util.h"
 #include "xla/service/shape_inference.h"
-#include "xla/service/sharding_propagation.h"
 #include "xla/service/spmd/convolution_handler.h"
 #include "xla/service/spmd/custom_call_handler.h"
 #include "xla/service/spmd/shardy/constants.h"
@@ -160,7 +161,7 @@ class CreateShardedDotFunctor final
     HloInstruction* sharded_dot = b->AddInstruction(HloInstruction::CreateDot(
         sharded_dot_shape, l, r, dot_->dot_dimension_numbers(),
         dot_->precision_config()));
-    if (dot_->frontend_attributes().map().contains(sdy::kHasUnreducedAxes)) {
+    if (dot_->has_frontend_attribute(sdy::kHasUnreducedAxes)) {
       sharded_dot->add_frontend_attribute(sdy::kHasUnreducedAxes, "true");
     }
     return sharded_dot;
@@ -198,8 +199,9 @@ absl::Status SpmdPartitioningVisitor::HandleDot(HloInstruction* hlo) {
 
 absl::Status SpmdPartitioningVisitor::HandleDotWithoutConflicts(
     HloInstruction* hlo) {
-  PartitionedHlo& lhs = GetPartitionedHlo(hlo->operand(0));
-  PartitionedHlo& rhs = GetPartitionedHlo(hlo->operand(1));
+  // Bind by value so local padding or copying does not mutate cached operands.
+  PartitionedHlo lhs = GetPartitionedHlo(hlo->operand(0));
+  PartitionedHlo rhs = GetPartitionedHlo(hlo->operand(1));
   if (lhs.hlo() == rhs.hlo()) {
     rhs = MakeACopyAndReturnItsPartitionedHlo(rhs, builder());
   }
@@ -224,7 +226,7 @@ absl::Status SpmdPartitioningVisitor::HandleDotWithoutConflicts(
   Shape pshape = MakePartitionedShape(hlo->shape(), hlo->sharding());
   HloInstruction* phlo = b_.AddInstruction(HloInstruction::CreateDot(
       pshape, lhs.hlo(), rhs.hlo(), dot_dnums, hlo->precision_config()));
-  if (hlo->frontend_attributes().map().contains(sdy::kHasUnreducedAxes)) {
+  if (hlo->has_frontend_attribute(sdy::kHasUnreducedAxes)) {
     phlo->add_frontend_attribute(sdy::kHasUnreducedAxes, "true");
   }
 
@@ -289,20 +291,20 @@ void UpdateDDNums(DotDimensionNumbers* new_ddnums, int64_t reshaped_dim,
                   bool lhs) {
   auto update_dims =
       [&reshaped_dim](tsl::protobuf::RepeatedField<int64_t>* dims) {
-        bool add_reshaped_dim = false;
-        if (absl::c_linear_search(*dims, reshaped_dim)) {
-          add_reshaped_dim = true;
+        std::optional<int64_t> insert_pos;
+        if (auto it = absl::c_find(*dims, reshaped_dim); it != dims->end()) {
+          insert_pos = it - dims->begin();
         }
         for (int64_t& dim : *dims) {
           if (reshaped_dim <= dim) {
             dim += 1;
           }
         }
-        if (add_reshaped_dim) {
+        if (insert_pos.has_value()) {
           dims->Add(reshaped_dim);
-          // Sort the dimensions (assumes they were sorted before the addition)
-          for (int64_t i = dims->size() - 1;
-               i >= 1 && dims->at(i) < dims->at(i - 1); i--) {
+          // Contracting and batch dimensions pair by list position, so insert
+          // at the original position rather than sorting by dimension index.
+          for (int64_t i = dims->size() - 1; i > *insert_pos; --i) {
             dims->SwapElements(i - 1, i);
           }
         }
@@ -549,12 +551,13 @@ std::optional<WindowedEinsumConfig> GetWindowedEinsumConfiguration(
           PartitionedHlo(partitioned_rhs->hlo(), partitioned_rhs->base_shape(),
                          partitioned_rhs->state());
 
-      // Check if contracting dimension sharding requires lhs/rhs resharding.
-      if (RequiresTransposeSharding(lhs->sharding(), rhs->sharding(),
-                                    dims_mapping.contracting_dims) &&
-          rhs_sharding_transposed_to_match_lhs.has_value() &&
-          lhs_sharding_transposed_to_match_rhs.has_value()) {
-        if (ShapeSizeInBytes(lhs->shape()) < ShapeSizeInBytes(rhs->shape())) {
+      // Check if contracting dimension sharding requires lhs/rhs resharding due
+      // to differing dimension shard counts or device order.
+      if (rhs_sharding_transposed_to_match_lhs.has_value() &&
+          lhs_sharding_transposed_to_match_rhs.has_value() &&
+          lhs_sharding != *rhs_sharding_transposed_to_match_lhs) {
+        if (ShapeSizeInBytes(new_lhs.hlo()->shape()) <
+            ShapeSizeInBytes(new_rhs.hlo()->shape())) {
           new_lhs = new_lhs.Reshard(*rhs_sharding_transposed_to_match_lhs);
         } else {
           new_rhs = new_rhs.Reshard(*lhs_sharding_transposed_to_match_rhs);
@@ -930,11 +933,12 @@ absl::StatusOr<HloInstruction*> EmitWindowedDotGeneral(
     rhs = rhs.PadWithZero();
   }
 
-  // Check if contracting dimension sharding requires lhs/rhs resharding.
-  if (RequiresTransposeSharding(lhs.hlo()->sharding(), rhs.hlo()->sharding(),
-                                dims_mapping.contracting_dims) &&
+  // Check if contracting dimension sharding requires lhs/rhs resharding due to
+  // differing dimension shard counts or device order.
+  if (operands_sharded_at_contracting_dims &&
       rhs_sharding_transposed_to_match_lhs.has_value() &&
-      lhs_sharding_transposed_to_match_rhs.has_value()) {
+      lhs_sharding_transposed_to_match_rhs.has_value() &&
+      lhs.sharding() != *rhs_sharding_transposed_to_match_lhs) {
     if (ShapeSizeInBytes(lhs.hlo()->shape()) <
         ShapeSizeInBytes(rhs.hlo()->shape())) {
       lhs = lhs.Reshard(*rhs_sharding_transposed_to_match_lhs).PadWithZero();
@@ -1958,10 +1962,9 @@ absl::StatusOr<HloInstruction*> PartitionBaseCaseBeforePartialMatch(
            partitioned_hlo_maybe_mx.hlo()->opcode() == HloOpcode::kBitcast ||
            partitioned_hlo_maybe_mx.hlo()->opcode() == HloOpcode::kTranspose;
   };
-  const auto& attrs = original_hlo->frontend_attributes().map();
   bool should_skip_windowed_einsum =
-      attrs.contains(kXlaCollectiveMatmulAttr) &&
-      attrs.at(kXlaCollectiveMatmulAttr) == kXlaCollectiveMatmulNone;
+      original_hlo->get_frontend_attribute(kXlaCollectiveMatmulAttr) ==
+      kXlaCollectiveMatmulNone;
   if (!should_skip_windowed_einsum &&
       options.disable_ag_rewrite_for_multiple_consumers) {
     auto lhs_operand =
@@ -2629,20 +2632,6 @@ absl::StatusOr<HloInstruction*> PartitionDotGroupOnNonContractingImpl(
     partially_replicated_other.set_sharding(other_grouped->sharding);
   } else if (other_grouped && !other.sharding().IsReplicated()) {
     HloSharding target_sharding = UngroupSharding(*other_grouped);
-    GroupedSharding target_group_sharding =
-        hlo_sharding_util::GroupShardingOnDims(target_sharding,
-                                               other_grouped->group_dims);
-    const bool device_group_match = hlo_sharding_util::DeviceGroupsAreMatch(
-        target_group_sharding, *other_grouped, /*ignore_group_order=*/false);
-
-    // Do not reshard for partial replicate if device group are matched.
-    // There is a reshard to partial replicate right after this reshard. If
-    // the device ids within each partial replicate group is the same, no need
-    // to reshard here.
-    if (!other.sharding().ReplicateOnLastTileDim() || !device_group_match) {
-      other = other.Reshard(target_sharding);
-    }
-
     DimensionVector dims_to_replicate = other_grouped->group_dims;
     for (auto it = dims_to_replicate.begin(); it != dims_to_replicate.end();) {
       if (*it >= other.base_shape().dimensions().size()) {
@@ -2650,6 +2639,17 @@ absl::StatusOr<HloInstruction*> PartitionDotGroupOnNonContractingImpl(
       } else {
         ++it;
       }
+    }
+
+    // Skip resharding to target_sharding when other is already partially
+    // replicated and replicating dims_to_replicate directly yields the same
+    // partial replicate device groups.
+    if (!other.sharding().ReplicateOnLastTileDim() ||
+        hlo_sharding_util::PartiallyReplicateTiledShardingOnDims(
+            other.sharding(), dims_to_replicate) !=
+            hlo_sharding_util::PartiallyReplicateTiledShardingOnDims(
+                target_sharding, dims_to_replicate)) {
+      other = other.Reshard(target_sharding);
     }
 
     partially_replicated_other =
@@ -2749,15 +2749,20 @@ GetDotGroupPartitionContractingOutputShardings(
                  output_sharding, lhs_grouped.device_groups)) {
     output_slice_dims = std::move(*found_dims);
     if (!output_slice_dims.empty()) {
-      // FindMatchingPartitionedDimsForGrouping already makes sure the groups
-      // are compatible with LHS/RHS. We avoid AlignGroupsWith/UngroupSharding
-      // because that could change the group order causing a reshard with
-      // collective-permute, which is unnecessary since these groups will be
-      // all-reduced upon anyway for contracting-dim sharding.
+      // Align within group device order to lhs_grouped while preserving group
+      // order when all groups share a single within group permutation.
       auto grouped = hlo_sharding_util::GroupShardingOnDims(output_sharding,
                                                             output_slice_dims);
-      inner_output_sharding = grouped.sharding;
-      outer_output_tmp_sharding = output_sharding;
+      if (auto aligned = AlignGroupsWithIfCompatible(
+              grouped, lhs_grouped, /*ignore_group_order=*/true)) {
+        inner_output_sharding = std::move(aligned->sharding);
+        outer_output_tmp_sharding = output_sharding;
+      } else {
+        grouped = AlignGroupsWith(std::move(grouped), lhs_grouped,
+                                  /*ignore_group_order=*/true);
+        outer_output_tmp_sharding = UngroupSharding(grouped);
+        inner_output_sharding = std::move(grouped.sharding);
+      }
     }
   } else if (!output_sharding.IsReplicated()) {
     if (output_lhs_non_contracting_partitions == group_count) {
@@ -2789,12 +2794,9 @@ GetDotGroupPartitionContractingOutputShardings(
   if (output_slice_dims_out) {
     if (output_sharding.ReplicateOnLastTileDim()) {
       // Remove the replication group dim.
-      output_slice_dims.erase(
-          std::remove_if(output_slice_dims.begin(), output_slice_dims.end(),
-                         [&](int64_t dim) {
-                           return dim == output_base_shape.dimensions().size();
-                         }),
-          output_slice_dims.end());
+      std::erase_if(output_slice_dims, [&](int64_t dim) {
+        return dim == output_base_shape.dimensions().size();
+      });
     }
     (*output_slice_dims_out) = std::move(output_slice_dims);
   }
@@ -2934,13 +2936,10 @@ absl::StatusOr<HloInstruction*> PartitionDotGroupOnContractingImpl(
           [&](const PartitionedHloMaybeMX& l, const PartitionedHloMaybeMX& r,
               SpmdBuilder* b,
               const Window& conv_window) -> absl::StatusOr<HloInstruction*> {
-    // inner_creator will become create_sharded_dot's operator() target. Call
-    // create_sharded_dot's original CreateSharded function here by setting
-    // call_custom_create_sharded to false.
-    ABSL_ASSIGN_OR_RETURN(
-        auto inner_dot,
-        create_sharded_dot(l, r, b, conv_window,
-                           /*call_custom_create_sharded=*/false));
+    // Invoke create_sharded_dot with custom creation enabled so nested
+    // contracting groups chain any outer custom creator instead of dropping it.
+    ABSL_ASSIGN_OR_RETURN(HloInstruction * inner_dot,
+                          create_sharded_dot(l, r, b, conv_window));
     HloInstruction* result = inner_dot;
     if (!output_slice_dims.empty()) {
       // Create an AllReduce along slice dims first to allow a reduce-scatter.
@@ -3009,9 +3008,10 @@ absl::StatusOr<HloInstruction*> PartitionDotGroupOnContractingImpl(
   }
   int new_num_windowed_loops = windowed_dot_general_loops->size();
 
-  // create_sharded_dot's operator() will call inner_creator instead of
-  // its CreateSharded function.
-  create_sharded_dot.SetCustomCreateSharded(std::move(inner_creator));
+  // Pass a copy with inner_creator installed so recursive PartitionDot calls
+  // neither overwrite create_sharded_dot in place nor leak on null fallbacks.
+  CreateShardedFunctor next_create_sharded_dot = create_sharded_dot;
+  next_create_sharded_dot.SetCustomCreateSharded(std::move(inner_creator));
 
   ABSL_ASSIGN_OR_RETURN(
       auto inner_dot,
@@ -3022,7 +3022,7 @@ absl::StatusOr<HloInstruction*> PartitionDotGroupOnContractingImpl(
                        rhs, GetPerGroupBaseShape(rhs_grouped, rhs.base_shape()),
                        inner_state),
                    inner_output_base_shape, inner_output_sharding, dims_mapping,
-                   num_partitions / group_count, create_sharded_dot,
+                   num_partitions / group_count, next_create_sharded_dot,
                    conv_window, module, original_hlo, options, b,
                    windowed_dot_general_loops, visitor));
 
@@ -4308,7 +4308,12 @@ absl::StatusOr<HloInstruction*> PartitionDot(
     }
   }
 
-  if (dims_mapping.conv_spatial_dims.empty()) {
+  // Grouped convolutions cannot treat input_batch/output_batch or
+  // input_feature/output_feature as plain dot non-contracting dims.
+  if (dims_mapping.conv_spatial_dims.empty() &&
+      (original_hlo->opcode() != HloOpcode::kConvolution ||
+       (original_hlo->feature_group_count() == 1 &&
+        original_hlo->batch_group_count() == 1))) {
     return ReshardLHSRHSToMatchOutputSharding(lhs, rhs, output_sharding,
                                               dims_mapping, create_sharded_dot,
                                               conv_window, b);
@@ -4382,8 +4387,35 @@ absl::Status SpmdPartitioningVisitor::HandleDotHelper(
           HloSharding::V3ToV2Sharding(v2_output_sharding.named_sharding());
     }
 
-    PartitionedHloMX lhs_mx(lhs_operand, lhs_scale);
-    PartitionedHloMX rhs_mx(rhs_operand, rhs_scale);
+    // The sharded block-scaled dot infers the block size from the shard shapes,
+    // so each shard along the contracting dimension must hold whole blocks.
+    // Check against both scales since PartitionDot may reshard one operand to
+    // the other's contracting sharding. Otherwise, replicate that dimension.
+    const int64_t k_dim = lhs_operand.base_shape().dimensions().size() - 1;
+    const int64_t k = lhs_operand.base_shape().dimensions(k_dim);
+    auto holds_whole_blocks = [&](const PartitionedHlo& scale,
+                                  int64_t k_shards) {
+      const int64_t scale_k = scale.base_shape().dimensions(k_dim);
+      return scale_k > 0 && k % scale_k == 0 && scale_k % k_shards == 0;
+    };
+    auto reshard_to_whole_blocks = [&](const PartitionedHlo& operand) {
+      if (!operand.sharding().IsTiled()) {
+        return operand;
+      }
+      const int64_t k_shards = ShardCountAtDim(operand.sharding(), k_dim);
+      if (k_shards == 1 || (holds_whole_blocks(lhs_scale, k_shards) &&
+                            holds_whole_blocks(rhs_scale, k_shards))) {
+        return operand;
+      }
+      return operand.Reshard(
+          hlo_sharding_util::PartiallyReplicateTiledShardingOnDims(
+              operand.sharding(), {k_dim}));
+    };
+    const PartitionedHlo lhs = reshard_to_whole_blocks(lhs_operand);
+    const PartitionedHlo rhs = reshard_to_whole_blocks(rhs_operand);
+
+    PartitionedHloMX lhs_mx(lhs, lhs_scale.Reshard(lhs.sharding()));
+    PartitionedHloMX rhs_mx(rhs, rhs_scale.Reshard(rhs.sharding()));
 
     ABSL_ASSIGN_OR_RETURN(
         partitioned_dot,
@@ -4461,7 +4493,7 @@ FindInputNodesIfOnlyDependOnSmallOperands(HloInstruction* hlo) {
   while (!worklist.empty()) {
     auto inst = worklist.back();
     worklist.pop_back();
-    if (nodes_found.count(inst) > 0) {
+    if (nodes_found.contains(inst)) {
       continue;
     }
     if (inst->opcode() == HloOpcode::kBroadcast ||
@@ -4493,6 +4525,44 @@ FindInputNodesIfOnlyDependOnSmallOperands(HloInstruction* hlo) {
   return {std::move(nodes_found), std::move(new_operands)};
 }
 
+// Mutates `tuple` in-place by replacing the operand at `replaced_index` with
+// `new_operands[0]` and appending the remaining `new_operands` at the end.
+absl::Status ReplaceAndAppendTupleElements(
+    HloInstruction* tuple, int64_t replaced_index,
+    absl::Span<HloInstruction* const> new_operands) {
+  CHECK_EQ(tuple->opcode(), HloOpcode::kTuple);
+  CHECK_GE(replaced_index, 0);
+  CHECK_LT(replaced_index, tuple->operand_count());
+  CHECK(!new_operands.empty());
+  ABSL_RETURN_IF_ERROR(
+      tuple->ReplaceOperandWithDifferentShape(replaced_index, new_operands[0]));
+  ShapeUtil::UpdateTupleShape(new_operands[0]->shape(), replaced_index,
+                              tuple->mutable_shape());
+  tuple->AppendOperands(new_operands.subspan(1));
+  for (const HloInstruction* op : new_operands.subspan(1)) {
+    ShapeUtil::AppendShapeToTuple(op->shape(), tuple->mutable_shape());
+  }
+  return absl::OkStatus();
+}
+
+// Updates `loop`'s input tuple in-place by replacing the operand at
+// `replaced_index` with `new_operands[0]` and appending the remaining
+// `new_operands` at the end. Updates the tuple shapes on `loop` and its
+// condition and body parameters.
+absl::Status ReplaceWhileLoopInputTupleElements(
+    HloInstruction* loop, int64_t replaced_index,
+    absl::Span<HloInstruction* const> new_operands) {
+  HloInstruction* input_tuple = loop->mutable_operand(0);
+  ABSL_RETURN_IF_ERROR(
+      ReplaceAndAppendTupleElements(input_tuple, replaced_index, new_operands));
+  for (HloInstruction* tuple :
+       {loop, loop->while_condition()->parameter_instruction(0),
+        loop->while_body()->parameter_instruction(0)}) {
+    *tuple->mutable_shape() = input_tuple->shape();
+  }
+  return absl::OkStatus();
+}
+
 // Moves a cluster of memory-reducing nodes into the windowed dot-general loop
 // on contracting dimensions. Such a loop has a dynamic slice on the
 // non-windowed operand. If we move the input nodes into the loop, the
@@ -4520,49 +4590,50 @@ absl::Status SinkInputNodesIntoWindowedDotGeneralLoopOnContractingDimensions(
   if (to_sink.empty()) {
     return absl::OkStatus();
   }
-  auto computation = loop->parent();
-  // Replace the old operand with a tuple of the found small operands.
-  auto new_input_subtuple =
-      computation->AddInstruction(HloInstruction::CreateTuple(new_operands));
-  ABSL_RETURN_IF_ERROR(input_tuple->ReplaceOperandWithDifferentShape(
-      non_windowed_operand_index, new_input_subtuple));
-
+  if (new_operands.empty()) {
+    new_operands.push_back(
+        loop->parent()->AddInstruction(HloInstruction::CreateConstant(
+            LiteralUtil::Zero(old_operand->shape().element_type()))));
+  }
   auto body = loop->while_body();
   auto body_param = body->parameter_instruction(0);
-  auto old_body_param_users = body_param->users();
-  // Update all tuple shapes.
-  for (auto tuple : std::vector<HloInstruction*>{
-           input_tuple, loop, loop->while_condition()->parameter_instruction(0),
-           body_param, body->root_instruction()}) {
-    *ShapeUtil::GetMutableSubshape(tuple->mutable_shape(),
-                                   {non_windowed_operand_index}) =
-        new_input_subtuple->shape();
+  // Collect old_operand_gtes before creating new GTEs at
+  // non_windowed_operand_index.
+  std::vector<HloInstruction*> old_operand_gtes;
+  for (HloInstruction* u : body_param->users()) {
+    if (u->opcode() == HloOpcode::kGetTupleElement &&
+        u->tuple_index() == non_windowed_operand_index) {
+      old_operand_gtes.push_back(u);
+    }
   }
-  // Now update the loop body.
-  auto new_operand_tuple_inside =
-      body->AddInstruction(HloInstruction::CreateGetTupleElement(
-          new_input_subtuple->shape(), body_param, non_windowed_operand_index));
-  ABSL_RETURN_IF_ERROR(
-      body->root_instruction()->ReplaceOperandWithDifferentShape(
-          non_windowed_operand_index, new_operand_tuple_inside));
+  const int64_t new_operands_start_index = input_tuple->operand_count();
+  // Replace the old operand at non_windowed_operand_index with new_operands[0]
+  // and append the remaining small operands as flat elements at the end of the
+  // loop tuple.
+  ABSL_RETURN_IF_ERROR(ReplaceWhileLoopInputTupleElements(
+      loop, non_windowed_operand_index, new_operands));
 
   // Create nodes inside the loop body.
   std::vector<HloInstruction*> worklist;
   absl::flat_hash_map<const HloInstruction*, HloInstruction*> outside_to_inside;
   auto add_users_if_available = [&](HloInstruction* inst) {
     for (auto u : inst->users()) {
-      if (outside_to_inside.count(u) == 0 && to_sink.count(u) > 0 &&
+      if (!outside_to_inside.contains(u) && to_sink.contains(u) &&
           absl::c_all_of(u->operands(), [&](const HloInstruction* o) {
-            return outside_to_inside.count(o) > 0;
+            return outside_to_inside.contains(o);
           })) {
         worklist.push_back(u);
       }
     }
   };
+  std::vector<HloInstruction*> new_operand_gtes_inside(new_operands.size());
   for (int64_t i = 0; i < new_operands.size(); ++i) {
-    outside_to_inside[new_operands[i]] =
+    const int64_t tuple_index = (i == 0) ? non_windowed_operand_index
+                                         : (new_operands_start_index + i - 1);
+    new_operand_gtes_inside[i] =
         body->AddInstruction(HloInstruction::CreateGetTupleElement(
-            new_operands[i]->shape(), new_operand_tuple_inside, i));
+            new_operands[i]->shape(), body_param, tuple_index));
+    outside_to_inside[new_operands[i]] = new_operand_gtes_inside[i];
     add_users_if_available(new_operands[i]);
   }
   // HLOs to sink without operands.
@@ -4592,14 +4663,16 @@ absl::Status SinkInputNodesIntoWindowedDotGeneralLoopOnContractingDimensions(
         inst->CloneWithNewOperands(inst->shape(), inst_new_operands));
     add_users_if_available(inst);
   }
-  TF_RET_CHECK(outside_to_inside.count(old_operand) > 0);
-  for (auto ou : old_body_param_users) {
-    if (ou->opcode() == HloOpcode::kGetTupleElement &&
-        ou->tuple_index() == non_windowed_operand_index) {
-      ABSL_RETURN_IF_ERROR(
-          ou->ReplaceAllUsesWith(outside_to_inside[old_operand]));
-      ABSL_RETURN_IF_ERROR(body->RemoveInstruction(ou));
-    }
+  TF_RET_CHECK(outside_to_inside.contains(old_operand));
+
+  ABSL_RETURN_IF_ERROR(ReplaceAndAppendTupleElements(body->root_instruction(),
+                                                     non_windowed_operand_index,
+                                                     new_operand_gtes_inside));
+
+  for (HloInstruction* ou : old_operand_gtes) {
+    ABSL_RETURN_IF_ERROR(
+        ou->ReplaceAllUsesWith(outside_to_inside[old_operand]));
+    ABSL_RETURN_IF_ERROR(body->RemoveInstruction(ou));
   }
   return absl::OkStatus();
 }
@@ -4649,10 +4722,11 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
     HloInstruction* loop) {
   CHECK_EQ(loop->user_count(), 1);
   // There should be a single direct user of the while loop, which is the
-  // gte for element 2, i.e., the dot output.
+  // gte for the dot output.
   auto* user_gte = loop->users().front();
   CHECK_EQ(user_gte->opcode(), HloOpcode::kGetTupleElement);
-  CHECK_EQ(user_gte->tuple_index(), 2);
+  const int64_t old_output_index = user_gte->tuple_index();
+  CHECK_EQ(old_output_index, 2);
   auto* computation = loop->parent();
 
   // Find the reduce outputs and the input nodes they depend on, if input
@@ -4678,7 +4752,7 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
   while (!worklist.empty()) {
     auto* inst = worklist.back();
     worklist.pop_back();
-    if (to_move.count(inst) > 0) {
+    if (to_move.contains(inst)) {
       continue;
     }
     // We only support reduces with simple reduction function, since we may
@@ -4706,7 +4780,7 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
       // nodes already in to_move and nodes with small operands.
       bool can_include = true;
       for (auto* operand : inst->operands()) {
-        if (to_move.count(operand) > 0) {
+        if (to_move.contains(operand)) {
           continue;
         }
         auto find_result = FindInputNodesIfOnlyDependOnSmallOperands(operand);
@@ -4789,34 +4863,20 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
     }
     auto* broadcast =
         computation->AddInstruction(HloInstruction::CreateBroadcast(
-            padded_out_shape,
-            computation->AddInstruction(HloInstruction::CreateConstant(
-                LiteralUtil::Zero(out->shape().element_type()))),
-            {}));
+            padded_out_shape, out->mutable_operand(1), {}));
     new_operands.push_back(broadcast);
   }
 
-  auto* input_tuple = loop->mutable_operand(0);
-  // Create the new input subtuple that contains the small operands and the
-  // reduce-shape result buffers.
-  auto* new_input_subtuple =
-      computation->AddInstruction(HloInstruction::CreateTuple(new_operands));
+  const int64_t new_operands_start_index = loop->operand(0)->operand_count();
+  // Replace the old output slot with new_operands[0] and append the remaining
+  // small operands and reduce-shape result buffers as flat elements at the end
+  // of the loop tuple.
   ABSL_RETURN_IF_ERROR(
-      input_tuple->ReplaceOperandWithDifferentShape(2, new_input_subtuple));
+      ReplaceWhileLoopInputTupleElements(loop, old_output_index, new_operands));
   auto* body = loop->while_body();
   auto* body_param = body->parameter_instruction(0);
   auto* body_root = body->root_instruction();
   CHECK_EQ(body_root->opcode(), HloOpcode::kTuple);
-  // Update tuple shapes.
-  for (auto* tuple : std::vector<HloInstruction*>{
-           input_tuple, loop, loop->while_condition()->parameter_instruction(0),
-           body_param, body_root}) {
-    *ShapeUtil::GetMutableSubshape(tuple->mutable_shape(), {2}) =
-        new_input_subtuple->shape();
-  }
-  auto* new_loop_input =
-      body->AddInstruction(HloInstruction::CreateGetTupleElement(
-          new_input_subtuple->shape(), body_param, 2));
 
   // Represents a cluster that's associated to a single dynamic-update-slice op,
   // which should be moved to inside of the windowed dot-general loop. There
@@ -4834,7 +4894,7 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
   // The elementwise nodes will be created with sliced shape. The original
   // loop output corresponds to the dynamic-update-slice's update slice.
   {
-    HloInstruction* dus = body_root->mutable_operand(2);
+    HloInstruction* dus = body_root->mutable_operand(old_output_index);
     while (dus->opcode() == HloOpcode::kDynamicUpdateSlice) {
       motion_clusters.emplace_back();
       motion_clusters.back().dus = dus;
@@ -4856,10 +4916,10 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
   worklist.clear();
   auto add_users_if_available = [&](HloInstruction* inst) {
     for (auto* u : inst->users()) {
-      if (base_motion_cluster.outside_to_inside.count(u) == 0 &&
-          to_move.count(u) > 0 &&
+      if (!base_motion_cluster.outside_to_inside.contains(u) &&
+          to_move.contains(u) &&
           absl::c_all_of(u->operands(), [&](const HloInstruction* o) {
-            return base_motion_cluster.outside_to_inside.count(o) > 0;
+            return base_motion_cluster.outside_to_inside.contains(o);
           })) {
         worklist.push_back(u);
       }
@@ -4867,9 +4927,11 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
   };
 
   for (int64_t i = 0; i < new_operands.size(); ++i) {
+    const int64_t tuple_index =
+        (i == 0) ? old_output_index : (new_operands_start_index + i - 1);
     auto* operand_gte =
         body->AddInstruction(HloInstruction::CreateGetTupleElement(
-            new_operands[i]->shape(), new_loop_input, i));
+            new_operands[i]->shape(), body_param, tuple_index));
     for (MotionCluster& motion_cluster : motion_clusters) {
       motion_cluster.outside_to_inside[new_operands[i]] = operand_gte;
     }
@@ -4946,10 +5008,10 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
   while (!worklist.empty()) {
     auto* inst = worklist.back();
     worklist.pop_back();
-    if (absl::c_all_of(
-            motion_clusters, [inst](const MotionCluster& motion_cluster) {
-              return motion_cluster.outside_to_inside.count(inst) > 0;
-            })) {
+    if (absl::c_all_of(motion_clusters,
+                       [inst](const MotionCluster& motion_cluster) {
+                         return motion_cluster.outside_to_inside.contains(inst);
+                       })) {
       continue;
     }
     if (inst->opcode() == HloOpcode::kBroadcast) {
@@ -5017,17 +5079,29 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
       }
       // Mask off invalid data in collapsed dimensions.
       for (int64_t dim : dims_to_mask) {
+        int64_t dim_size = reduce_outside->operand(0)->shape().dimensions(dim);
+        HloInstruction* slice_offset = slice_offsets[dim];
+        PrimitiveType index_type =
+            (dim_size >= std::numeric_limits<int32_t>::max() ||
+             padded_shape.dimensions(dim) >=
+                 std::numeric_limits<int32_t>::max() ||
+             slice_offset->shape().element_type() == S64)
+                ? S64
+                : S32;
         auto* iota = body->AddInstruction(HloInstruction::CreateIota(
-            ShapeUtil::ChangeElementType(operand0->shape(), S32), dim));
+            ShapeUtil::ChangeElementType(operand0->shape(), index_type), dim));
+        if (slice_offset->shape().element_type() != index_type) {
+          slice_offset = body->AddInstruction(HloInstruction::CreateConvert(
+              ShapeUtil::MakeShape(index_type, {}), slice_offset));
+        }
         auto* add = body->AddInstruction(HloInstruction::CreateBinary(
             iota->shape(), HloOpcode::kAdd, iota,
             body->AddInstruction(HloInstruction::CreateBroadcast(
-                iota->shape(), slice_offsets[dim], {}))));
+                iota->shape(), slice_offset, {}))));
         auto* limit = body->AddInstruction(HloInstruction::CreateBroadcast(
             iota->shape(),
-            body->AddInstruction(
-                HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(
-                    reduce_outside->operand(0)->shape().dimensions(dim)))),
+            body->AddInstruction(HloInstruction::CreateConstant(
+                LiteralUtil::CreateR0(index_type, dim_size))),
             {}));
         auto* compare = body->AddInstruction(HloInstruction::CreateCompare(
             ShapeUtil::ChangeElementType(iota->shape(), PRED), add, limit,
@@ -5071,22 +5145,20 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
   }
 
   // Body output.
-  auto* new_output_inside =
-      body->AddInstruction(HloInstruction::CreateTuple(new_outputs_inside));
-  ABSL_RETURN_IF_ERROR(
-      body_root->ReplaceOperandWithDifferentShape(2, new_output_inside));
+  ABSL_RETURN_IF_ERROR(ReplaceAndAppendTupleElements(
+      body_root, old_output_index, new_outputs_inside));
   ABSL_RETURN_IF_ERROR(
       body->RemoveInstructionAndUnusedOperands(base_motion_cluster.dus));
   // Replace uses of the reduces outside the loop.
-  auto* new_output_gte =
-      computation->AddInstruction(HloInstruction::CreateGetTupleElement(
-          new_output_inside->shape(), loop, 2));
   for (int64_t i = 0; i < reduce_outputs.size(); ++i) {
     int64_t index_in_operand = new_operands.size() - reduce_outputs.size() + i;
+    const int64_t tuple_index =
+        (index_in_operand == 0)
+            ? old_output_index
+            : (new_operands_start_index + index_in_operand - 1);
     auto* new_output =
         computation->AddInstruction(HloInstruction::CreateGetTupleElement(
-            new_outputs_inside[index_in_operand]->shape(), new_output_gte,
-            index_in_operand));
+            new_outputs_inside[index_in_operand]->shape(), loop, tuple_index));
     if (!ShapeUtil::Compatible(new_output->shape(),
                                reduce_outputs[i]->shape())) {
       new_output = computation->AddInstruction(HloInstruction::CreateSlice(

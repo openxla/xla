@@ -17,6 +17,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -29,7 +30,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/while_thunk.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/xla_data.pb.h"
@@ -76,6 +77,7 @@ TEST(ThunkWalkTest, CommandBufferThunk) {
   Thunk* sequential_thunk_ptr = sequential_thunk.get();
 
   CommandBufferThunk command_buffer_thunk(CommandExecutor(), Thunk::ThunkInfo(),
+                                          /*devices_in_process=*/1,
                                           std::move(sequential_thunk));
   EXPECT_THAT(GetAllThunks(&command_buffer_thunk),
               UnorderedElementsAre(thunk_ptr, &command_buffer_thunk,
@@ -96,7 +98,8 @@ TEST(ThunkWalkTest, ConditionalThunk) {
   std::vector<ThunkSequence> branch_thunks;
   branch_thunks.push_back(std::move(thunk_sequence));
   ConditionalThunk conditional_thunk(Thunk::ThunkInfo(), {slice, shape},
-                                     std::move(branch_thunks));
+                                     std::move(branch_thunks),
+                                     /*devices_per_host=*/1);
 
   EXPECT_THAT(GetAllThunks(&conditional_thunk),
               UnorderedElementsAre(thunk_ptr, &conditional_thunk));
@@ -117,7 +120,8 @@ TEST(ThunkWalkTest, WhileThunk) {
 
   WhileThunk while_thunk(Thunk::ThunkInfo(), BufferAllocation::Slice(),
                          std::move(condition_thunk_sequence),
-                         std::move(body_thunk_sequence));
+                         std::move(body_thunk_sequence),
+                         /*trip_count=*/std::nullopt, /*devices_per_host=*/1);
 
   EXPECT_THAT(
       GetAllThunks(&while_thunk),

@@ -16,9 +16,10 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_RUNTIME_COLLECTIVE_CLIQUE_REQUESTS_H_
 #define XLA_BACKENDS_GPU_RUNTIME_COLLECTIVE_CLIQUE_REQUESTS_H_
 
+#include <compare>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
-#include <tuple>
 #include <vector>
 
 #include "absl/container/btree_set.h"
@@ -38,23 +39,25 @@ namespace xla::gpu {
 // initialize stage.
 class CollectiveCliqueRequests {
  public:
+  static constexpr int64_t kMaxCliqueSemaphores =
+      GpuCommunicator::kMaxCliqueSemaphores;
+  static constexpr int64_t kMaxCollectiveIds =
+      GpuCommunicator::kMaxCollectiveIds;
+
   // Allows to request additional barrier with acquired cliques.
   struct BarrierRequirements {
     template <typename Sink>
     friend void AbslStringify(Sink& sink, const BarrierRequirements& reqs) {
-      absl::Format(&sink, "{use_cross_device_barrier: %d}",
-                   reqs.use_cross_device_barrier);
+      absl::Format(&sink,
+                   "{use_cross_device_barrier: %d, use_barrier_semaphores: %d}",
+                   reqs.use_cross_device_barrier, reqs.use_barrier_semaphores);
     }
 
-    bool operator==(const BarrierRequirements& other) const {
-      return other.use_cross_device_barrier == use_cross_device_barrier;
-    }
-
-    bool operator<(const BarrierRequirements& other) const {
-      return use_cross_device_barrier < other.use_cross_device_barrier;
-    }
+    std::strong_ordering operator<=>(const BarrierRequirements& other) const =
+        default;
 
     bool use_cross_device_barrier = false;
+    bool use_barrier_semaphores = false;
   };
 
   // For each requested clique key, we also assign a monotonically increasing
@@ -112,6 +115,9 @@ class CollectiveCliqueRequests {
 
     // Requirements for GXL.
     bool use_gxl_requested = false;
+
+    // Requirements for barrier semaphores.
+    bool use_barrier_semaphores = false;
   };
 
   // An extra set of requirements for the collective clique. When XLA runtime

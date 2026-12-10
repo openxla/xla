@@ -16,10 +16,10 @@ limitations under the License.
 #include "xla/service/gpu/stream_executor_util.h"
 
 #include <algorithm>
+#include <concepts>
 #include <cstdint>
 #include <iterator>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
 #include <random>
@@ -32,7 +32,8 @@ limitations under the License.
 
 #include "Eigen/Core"
 #include "absl/algorithm/container.h"
-#include "absl/base/const_init.h"
+#include "absl/base/no_destructor.h"
+#include "absl/base/optimization.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -46,12 +47,13 @@ limitations under the License.
 #include "tsl/profiler/lib/traceme.h"
 #include "tsl/profiler/lib/traceme_encode.h"
 #include "xla/autotuning.pb.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/runtime/per_device_state.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/data_type.h"
@@ -344,21 +346,19 @@ FindVectorizedFeatureDims(const ConvolutionDimensionNumbers& dnums,
 
 // Returns a mutex that can be used to lock the given stream executor.
 absl::Mutex& GetGpuMutex(const se::StreamExecutor* stream_exec) {
-  static absl::Mutex mu(absl::kConstInit);
-  // se::Platform*s are global singletons guaranteed to live forever.
-  static auto* mutexes =
-      new std::map<std::pair<const se::Platform*, /*device_ordinal*/ int64_t>,
-                   absl::Mutex>();
-
-  absl::MutexLock global_lock(mu);
-  auto it = mutexes
-                ->emplace(std::piecewise_construct,
-                          std::make_tuple(stream_exec->GetPlatform(),
-                                          stream_exec->device_ordinal()),
-                          std::make_tuple())
-                .first;
-
-  return it->second;
+  // Pre-allocate 16 slots to cover standard multi-GPU host topologies
+  // (typically 8 or 16 GPUs per host) with O(1) flat vector indexing. Ordinals
+  // >= 16 fall back to PerDeviceState's dynamic copy-on-write storage.
+  static absl::NoDestructor<PerDeviceState<absl::Mutex>> mutexes(
+      /*num_devices=*/16);
+  int device_ordinal = stream_exec->device_ordinal();
+  if (ABSL_PREDICT_FALSE(device_ordinal < 0)) {
+    static absl::NoDestructor<absl::Mutex> fallback_mu;
+    return *fallback_mu;
+  }
+  absl::StatusOr<absl::Mutex*> mu = mutexes->GetOrCreate(device_ordinal);
+  CHECK_OK(mu.status());
+  return **mu;
 }
 
 absl::StatusOr<std::unique_ptr<se::Kernel>> CreateKernel(
@@ -396,10 +396,10 @@ absl::StatusOr<std::unique_ptr<se::Kernel>> CreateKernel(
   return kernel;
 }
 
-absl::Status ExecuteKernelOnStream(
-    se::Kernel& kernel, absl::Span<const se::KernelArg> args,
-    const LaunchDimensions& dims,
-    const std::optional<se::ClusterDim>& cluster_dim, se::Stream* stream) {
+absl::Status ExecuteKernelOnStream(se::Kernel& kernel,
+                                   absl::Span<const se::KernelArg> args,
+                                   const LaunchDimensions& dims,
+                                   se::Stream* stream) {
   TraceMe trace([] { return TraceMeEncode("ExecuteKernelOnStream", {}); },
                 /*level=*/TraceMeLevel::kVerbose);
 
@@ -415,20 +415,17 @@ absl::Status ExecuteKernelOnStream(
   }
 
   return kernel.Launch(dims.thread_counts_per_block(), dims.block_counts(),
-                       cluster_dim, stream, *kernel_args);
+                       dims.cluster_dims(), stream, *kernel_args);
 }
 
 // Unimplemented for integers yet.
 template <typename T, typename Generator>
-typename std::enable_if<std::is_integral<T>::value,
-                        T>::type static UniformDistribution(T lhs, T rhs,
-                                                            Generator* gen) =
-    delete;
+  requires std::integral<T>
+static T UniformDistribution(T lhs, T rhs, Generator* gen) = delete;
 
 template <typename T, typename Generator>
-typename std::enable_if<std::is_floating_point<T>::value,
-                        T>::type static UniformDistribution(T lhs, T rhs,
-                                                            Generator* gen) {
+  requires std::floating_point<T>
+static T UniformDistribution(T lhs, T rhs, Generator* gen) {
   return std::uniform_real_distribution<T>(lhs, rhs)(*gen);
 }
 
@@ -579,20 +576,6 @@ absl::StatusOr<CudnnConvKind> CudnnConvKindFromProto(
       break;
   }
   return Internal("Unexpected convolution kind");
-}
-
-absl::StatusOr<se::dnn::NormKind> GetDNNNormKindFromCudnnNormKind(
-    CudnnNormKind kind) {
-  switch (kind) {
-    case CudnnNormKind::kLayerForwardInfer:
-      return se::dnn::LAYER_FWD_INFER;
-    case CudnnNormKind::kLayerForwardTrain:
-      return se::dnn::LAYER_FWD_TRAIN;
-    case CudnnNormKind::kLayerBackward:
-      return se::dnn::LAYER_BWD;
-    default:
-      return Internal("Unexpected norm kind");
-  }
 }
 
 absl::StatusOr<se::dnn::FMHAMaskKind> GetDNNFmhaMaskKindFromCudnnFmhaMaskKind(
