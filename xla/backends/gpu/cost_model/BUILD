@@ -622,6 +622,7 @@ xla_cc_test(
         ":gpu_performance_model_base",
         "//xla:shape_util",
         "//xla:util",
+        "//xla:xla_data_proto_cc",
         "//xla/backends/core:mlir_context_pool",
         "//xla/codegen/tiling:tile",
         "//xla/codegen/tiling:tiled_hlo",
