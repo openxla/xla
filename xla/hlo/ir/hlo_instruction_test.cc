@@ -1420,6 +1420,75 @@ ENTRY main {
   EXPECT_EQ(small_done->async_chain_start(), small);
 }
 
+TEST_F(HloInstructionTest, AsyncChainStartThroughSequentialWhileLoops) {
+  // Memoizing visited (instruction, ShapeIndex) states keeps backward traversal
+  // linear across sequential passthrough while loops instead of branching twice
+  // per loop (through both the body root and init operand).
+  constexpr int kNumLoops = 32;
+  std::string hlo = R"(
+HloModule test
+
+cond {
+  p = (((f32[4]), f32[4], s32[])) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+)";
+  for (int i = 0; i < kNumLoops; ++i) {
+    const std::string idx = std::to_string(i);
+    hlo += "\nbody_" + idx + " {\n";
+    hlo += "  p = (((f32[4]), f32[4], s32[])) parameter(0)\n";
+    hlo += "  x = ((f32[4]), f32[4], s32[]) get-tuple-element(p), index=0\n";
+    hlo += "  ROOT t = (((f32[4]), f32[4], s32[])) tuple(x)\n";
+    hlo += "}\n";
+  }
+  hlo += "\nENTRY main {\n  x0 = ((f32[4]), f32[4], s32[]) parameter(0)\n";
+  for (int i = 0; i < kNumLoops; ++i) {
+    const std::string cur = std::to_string(i);
+    const std::string next = std::to_string(i + 1);
+    hlo += "  t" + cur + " = (((f32[4]), f32[4], s32[])) tuple(x" + cur + ")\n";
+    hlo += "  w" + cur + " = (((f32[4]), f32[4], s32[])) while(t" + cur +
+           "), condition=cond, body=body_" + cur + "\n";
+    hlo += "  x" + next + " = ((f32[4]), f32[4], s32[]) get-tuple-element(w" +
+           cur + "), index=0\n";
+  }
+  hlo += "  ROOT done = f32[4] async-done(x" + std::to_string(kNumLoops) +
+         ")\n}\n";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(hlo));
+  auto* done = Cast<HloAsyncInstruction>(FindInstruction(module.get(), "done"));
+  EXPECT_EQ(done->async_chain_start(), nullptr);
+}
+
+TEST_F(HloInstructionTest, AsyncChainNextSkipsIndependentAsyncStart) {
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+comp {
+  p0 = f32[8,4] parameter(0)
+  ROOT neg = f32[8,4] negate(p0)
+}
+
+ENTRY main {
+  buf = f32[8,4] parameter(0)
+  start = ((f32[8,4]), f32[8,4], s32[]) async-start(buf), calls=comp
+  barrier = ((f32[8,4]), f32[8,4], s32[]) opt-barrier(start)
+  done = f32[8,4] async-done(barrier), calls=comp
+  ops = (f32[8,4]) get-tuple-element(start), index=0
+  shared_buf = f32[8,4] get-tuple-element(ops), index=0
+  other_start = ((f32[8,4]), f32[8,4], s32[]) async-start(shared_buf), calls=comp
+  other_done = f32[8,4] async-done(other_start), calls=comp
+  ROOT r = (f32[8,4], f32[8,4]) tuple(done, other_done)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* start =
+      Cast<HloAsyncInstruction>(FindInstruction(module.get(), "start"));
+  auto* done = Cast<HloAsyncInstruction>(FindInstruction(module.get(), "done"));
+  EXPECT_EQ(start->async_chain_next(), done);
+}
+
 TEST_F(HloInstructionTest, AsyncPredicates) {
   const char* const kHlo = R"(
 HloModule async_predicates_test
