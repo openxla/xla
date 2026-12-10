@@ -2073,9 +2073,14 @@ struct OpVerifiers : private DialectBindings {
       return op.emitOpError("Offsets must be a memref or vector type");
     }
 
-    if (MemRefType sem_ty = getMemRefType(op.getSemaphore());
-        sem_ty.getRank() != 0) {
-      return op.emitOpError("Semaphore must be rank 0");
+    for (TypedValue<MemRefType> sem :
+         {op.getSourceSemaphore(), op.getTargetSemaphore()}) {
+      if (sem != nullptr && sem.getType().getRank() != 0) {
+        return op.emitOpError("Semaphore must be rank 0");
+      }
+    }
+    if (is_gather && op.getSourceSemaphore() != nullptr) {
+      return op.emitOpError("Source semaphores are unsupported for gathers");
     }
 
     if (is_gather) {
@@ -2111,16 +2116,29 @@ struct OpVerifiers : private DialectBindings {
   }
 
   static FailureOr<bool> isGather(WaitIndirectDMAOp op) {
-    return isIndirectDMAGather(*op.getOperation(), op.getSrc(), op.getDst());
+    return isIndirectDMAGather(*op.getOperation(), op.getSource(),
+                               op.getTarget());
   }
 
   template <typename WaitIndirectDMAOpT>
   static LogicalResult verifyWaitIndirectDMAOp(WaitIndirectDMAOpT op) {
-    MemRefType sem_type = getMemRefType(op.getSemaphore());
-    if (sem_type.getRank() != 0) {
-      return op.emitOpError("Indirect DMA wait semaphore must be rank 0");
+    for (TypedValue<MemRefType> sem :
+         {op.getSourceSemaphore(), op.getTargetSemaphore()}) {
+      if (sem != nullptr && sem.getType().getRank() != 0) {
+        return op.emitOpError("Indirect DMA wait semaphore must be rank 0");
+      }
     }
-    return isGather(op);
+    FAILUREOR_ASSIGN_OR_RETURN(bool is_gather, isGather(op));
+    if (is_gather) {
+      if (op.getSourceSemaphore() != nullptr) {
+        return op.emitOpError("Source semaphores are unsupported for gathers");
+      }
+      if (!op.getWaitTarget()) {
+        return op.emitOpError(
+            "Awaiting source read completion is unsupported for gathers");
+      }
+    }
+    return success();
   }
 
   template <typename RegionOpT>

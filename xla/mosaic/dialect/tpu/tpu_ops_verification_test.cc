@@ -1770,7 +1770,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({1024, 256, 128}, MemorySpace::kHbm),
       /*target=*/AllocaI32({64, 256, 128}, MemorySpace::kVmem),
       /*offsets=*/AllocaI32({64}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -1783,7 +1784,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({1024, 256, 128}, MemorySpace::kVmemShared),
       /*target=*/AllocaI32({64, 256, 128}, MemorySpace::kVmem),
       /*offsets=*/AllocaI32({64}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -1796,7 +1798,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
       /*target=*/AllocaI32({64, 128}, MemorySpace::kVmem),
       /*offsets=*/AllocaI32({64}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -1809,7 +1812,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({1024}, MemorySpace::kHbm),
       /*target=*/AllocaI32({128}, MemorySpace::kVmem),
       /*offsets=*/AllocaI32({128}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -1825,7 +1829,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
       /*target=*/AllocaI32({64, 128}, MemorySpace::kVmem),
       /*offsets=*/AllocaI32({64}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/offset_filter,
       /*add=*/false);
 
@@ -1841,7 +1846,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({1024, 32, 128}, MemorySpace::kHbm),
       /*target=*/AllocaI32({8, 32, 128}, MemorySpace::kVmem),
       /*offsets=*/vector_of_offsets,
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -1854,7 +1860,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({64, 128}, MemorySpace::kVmem),
       /*target=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
       /*offsets=*/AllocaI32({64}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/AllocaDMASemaphore(),
+      /*target_semaphore=*/nullptr,
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -1867,7 +1874,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({64, 128}, MemorySpace::kVmem),
       /*target=*/AllocaI32({1024, 128}, MemorySpace::kVmemShared),
       /*offsets=*/AllocaI32({64}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/AllocaDMASemaphore(),
+      /*target_semaphore=*/nullptr,
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -1880,7 +1888,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({1, 128}, MemorySpace::kVmem),
       /*target=*/AllocaI32({1, 1024}, MemorySpace::kHbm),
       /*offsets=*/AllocaI32({1, 128}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/AllocaDMASemaphore(),
+      /*target_semaphore=*/nullptr,
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -1896,7 +1905,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({16, 32, 128}, MemorySpace::kVmem),
       /*target=*/AllocaI32({1024, 32, 128}, MemorySpace::kHbm),
       /*offsets=*/vector_of_offsets,
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/AllocaDMASemaphore(),
+      /*target_semaphore=*/nullptr,
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -1910,7 +1920,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*target=*/AllocaI32({5, 128}, MemorySpace::kVmem),
       /*offsets=*/
       ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -1924,7 +1935,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*target=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
       /*offsets=*/
       ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/AllocaDMASemaphore(),
+      /*target_semaphore=*/nullptr,
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -1938,7 +1950,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*target=*/AllocaI32({9, 128}, MemorySpace::kVmem),
       /*offsets=*/
       ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -1956,7 +1969,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*target=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
       /*offsets=*/
       ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/AllocaDMASemaphore(),
+      /*target_semaphore=*/nullptr,
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -1974,7 +1988,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*target=*/AllocaI32({0, 128}, MemorySpace::kVmem),
       /*offsets=*/
       ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -1998,7 +2013,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*target=*/dynamic_target,
       /*offsets=*/
       ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2022,7 +2038,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*target=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
       /*offsets=*/
       ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/AllocaDMASemaphore(),
+      /*target_semaphore=*/nullptr,
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2040,7 +2057,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*target=*/AllocaI32({}, MemorySpace::kVmem),
       /*offsets=*/
       ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2057,7 +2075,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*target=*/AllocaI32({1024}, MemorySpace::kHbm),
       /*offsets=*/
       ConstantI32Vector(/*shape=*/{8}, /*values=*/{0, 1, 2, 3, 4, 5, 6, 7}),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/AllocaDMASemaphore(),
+      /*target_semaphore=*/nullptr,
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2073,7 +2092,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({1024}, MemorySpace::kHbm),
       /*target=*/AllocaI32({}, MemorySpace::kVmem),
       /*offsets=*/AllocaI32({8}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2089,7 +2109,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({}, MemorySpace::kVmem),
       /*target=*/AllocaI32({1024}, MemorySpace::kHbm),
       /*offsets=*/AllocaI32({8}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/AllocaDMASemaphore(),
+      /*target_semaphore=*/nullptr,
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2105,7 +2126,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({64, 128}, MemorySpace::kVmem),
       /*target=*/AllocaI32({1024, 128}, MemorySpace::kVmemShared),
       /*offsets=*/AllocaI32({64}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/AllocaDMASemaphore(),
+      /*target_semaphore=*/nullptr,
       /*offset_filter=*/nullptr,
       /*add=*/true);
 
@@ -2126,7 +2148,8 @@ TEST_F(TpuOpsVerificationTest, IndirectDmaOnUnsupportedCore) {
         /*source=*/AllocaI32({1024, 256, 128}, MemorySpace::kHbm),
         /*target=*/AllocaI32({64, 32, 128}, MemorySpace::kVmem),
         /*offsets=*/AllocaI32({64, 32}, MemorySpace::kVmem),
-        /*semaphore=*/AllocaDMASemaphore(),
+        /*source_semaphore=*/nullptr,
+        /*target_semaphore=*/AllocaDMASemaphore(),
         /*offset_filter=*/nullptr,
         /*add=*/false);
 
@@ -2147,7 +2170,8 @@ TEST_F(TpuOpsVerificationTest, IndirectDmaOnUnsupportedTc) {
       /*source=*/AllocaI32({1024, 256, 128}, MemorySpace::kHbm),
       /*target=*/AllocaI32({64, 32, 128}, MemorySpace::kVmem),
       /*offsets=*/AllocaI32({64, 32}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2166,7 +2190,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
                                              MemorySpace::kVmem))
           .getMemref(),
       /*offsets=*/AllocaI32({64, 32}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2180,7 +2205,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest, IndirectDmaWithoutLocalMem) {
       /*source=*/AllocaI32({1024, 256, 128}, MemorySpace::kHbm),
       /*target=*/AllocaI32({64, 32, 128}, MemorySpace::kHbm),
       /*offsets=*/AllocaI32({64, 32}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2195,7 +2221,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest, IndirectDmaOffsetsNotInVmem) {
       /*source=*/AllocaI32({1024, 256, 128}, MemorySpace::kHbm),
       /*target=*/AllocaI32({64, 32, 128}, MemorySpace::kVmem),
       /*offsets=*/AllocaI32({64, 32}, MemorySpace::kHbm),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2208,7 +2235,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest, IndirectDma1DSemaphore) {
       /*source=*/AllocaI32({1024, 256, 128}, MemorySpace::kHbm),
       /*target=*/AllocaI32({64, 32, 128}, MemorySpace::kVmem),
       /*offsets=*/AllocaI32({64, 32}, MemorySpace::kVmem),
-      /*semaphore=*/
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/
       Create<tpu::AllocaSemaphoreOp>(
           GetMemRefType({1}, DMASemaphoreType::get(builder().getContext()),
                         MemorySpace::kSemaphoreMem))
@@ -2226,7 +2254,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
       /*target=*/AllocaI32({16, 128}, MemorySpace::kVmem),
       /*offsets=*/AllocaI32({}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2241,7 +2270,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
       /*target=*/AllocaI32({1, 64, 32, 128}, MemorySpace::kVmem),
       /*offsets=*/AllocaI32({1, 64, 32}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2257,7 +2287,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
       /*target=*/AllocaI32({64, 32, 128}, MemorySpace::kVmem),
       /*offsets=*/AllocaI32({64, 32}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2273,7 +2304,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({64, 128}, MemorySpace::kHbm),
       /*target=*/AllocaI32({1, 32, 128}, MemorySpace::kVmem),
       /*offsets=*/AllocaI32({1, 32}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2289,7 +2321,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
       /*target=*/AllocaI32({512, 128}, MemorySpace::kVmem),
       /*offsets=*/AllocaI32({64}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2309,7 +2342,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({1024, 32, 128}, MemorySpace::kHbm),
       /*target=*/AllocaI32({512, 32, 128}, MemorySpace::kVmem),
       /*offsets=*/vector_of_offsets,
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2325,7 +2359,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({1024, 512}, MemorySpace::kHbm),
       /*target=*/AllocaI32({64, 128}, MemorySpace::kVmem),
       /*offsets=*/AllocaI32({64}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2344,7 +2379,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({512, 128}, MemorySpace::kVmem),
       /*target=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
       /*offsets=*/AllocaI32({64}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/AllocaDMASemaphore(),
+      /*target_semaphore=*/nullptr,
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2361,7 +2397,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({64, 128}, MemorySpace::kVmem),
       /*target=*/AllocaI32({1024, 512}, MemorySpace::kHbm),
       /*offsets=*/AllocaI32({64}, MemorySpace::kVmem),
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/AllocaDMASemaphore(),
+      /*target_semaphore=*/nullptr,
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2383,7 +2420,8 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
       /*source=*/AllocaI32({8, 32, 128}, MemorySpace::kVmem),
       /*target=*/AllocaI32({1024, 96, 512}, MemorySpace::kHbm),
       /*offsets=*/vector_of_offsets,
-      /*semaphore=*/AllocaDMASemaphore(),
+      /*source_semaphore=*/AllocaDMASemaphore(),
+      /*target_semaphore=*/nullptr,
       /*offset_filter=*/nullptr,
       /*add=*/false);
 
@@ -2410,9 +2448,11 @@ TEST_F(TpuOpsVerificationTest, IndirectDmaWaitOnUnsupportedCoreInvalid) {
         CoreTypeAttr::get(builder().getContext(), unsupported_core));
     builder().setInsertionPointToStart(func_op.addEntryBlock());
     auto wait = Create<WaitIndirectDMAOp>(
-        /*semaphore=*/AllocaDMASemaphore(),
-        /*src=*/AllocaI32({1024, 256, 128}, MemorySpace::kHbm),
-        /*dst=*/AllocaI32({64, 256, 128}, MemorySpace::kVmem));
+        /*source=*/AllocaI32({1024, 256, 128}, MemorySpace::kHbm),
+        /*target=*/AllocaI32({64, 256, 128}, MemorySpace::kVmem),
+        /*source_semaphore=*/nullptr,
+        /*target_semaphore=*/AllocaDMASemaphore(),
+        /*wait_target=*/true);
 
     ASSERT_THAT(VerifyOp(wait),
                 StatusIs(_, HasSubstr("Wait indirect DMA is supported only on "
@@ -2423,9 +2463,11 @@ TEST_F(TpuOpsVerificationTest, IndirectDmaWaitOnUnsupportedCoreInvalid) {
 TEST_F(TpuOpsVectorSubcoreVerificationTest,
        IndirectDmaWaitGatherVerificationWorks) {
   auto wait = Create<WaitIndirectDMAOp>(
-      /*semaphore=*/AllocaDMASemaphore(),
-      /*src=*/AllocaI32({1024, 256, 128}, MemorySpace::kHbm),
-      /*dst=*/AllocaI32({64, 256, 128}, MemorySpace::kVmem));
+      /*source=*/AllocaI32({1024, 256, 128}, MemorySpace::kHbm),
+      /*target=*/AllocaI32({64, 256, 128}, MemorySpace::kVmem),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
+      /*wait_target=*/true);
 
   ASSERT_OK(VerifyOp(wait));
 }
@@ -2492,9 +2534,11 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest, SortResultTypeMismatch) {
 TEST_F(TpuOpsVectorSubcoreVerificationTest,
        IndirectDmaWaitScatterVerificationWorks) {
   auto wait = Create<WaitIndirectDMAOp>(
-      /*semaphore=*/AllocaDMASemaphore(),
       /*source=*/AllocaI32({64, 32, 128}, MemorySpace::kVmem),
-      /*target=*/AllocaI32({1024, 256, 128}, MemorySpace::kVmemShared));
+      /*target=*/AllocaI32({1024, 256, 128}, MemorySpace::kVmemShared),
+      /*source_semaphore=*/AllocaDMASemaphore(),
+      /*target_semaphore=*/nullptr,
+      /*wait_target=*/false);
 
   ASSERT_OK(VerifyOp(wait));
 }
@@ -2502,9 +2546,11 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
 TEST_F(TpuOpsVectorSubcoreVerificationTest,
        IndirectDmaWaitWithoutLocalMemInvalid) {
   auto wait = Create<WaitIndirectDMAOp>(
-      /*semaphore=*/AllocaDMASemaphore(),
-      /*src=*/AllocaI32({1024, 256, 128}, MemorySpace::kHbm),
-      /*dst=*/AllocaI32({64, 256, 128}, MemorySpace::kHbm));
+      /*source=*/AllocaI32({1024, 256, 128}, MemorySpace::kHbm),
+      /*target=*/AllocaI32({64, 256, 128}, MemorySpace::kHbm),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
+      /*wait_target=*/true);
 
   ASSERT_THAT(
       VerifyOp(wait),
@@ -2515,16 +2561,99 @@ TEST_F(TpuOpsVectorSubcoreVerificationTest,
 TEST_F(TpuOpsVectorSubcoreVerificationTest,
        IndirectDmaWaitInvalidSemaphoreRank) {
   auto wait = Create<WaitIndirectDMAOp>(
-      /*semaphore=*/Create<tpu::AllocaSemaphoreOp>(
+      /*source=*/AllocaI32({64, 32, 128}, MemorySpace::kVmem),
+      /*target=*/AllocaI32({1024, 256, 128}, MemorySpace::kVmemShared),
+      /*source_semaphore=*/
+      Create<tpu::AllocaSemaphoreOp>(
           GetMemRefType({8}, DMASemaphoreType::get(builder().getContext()),
                         MemorySpace::kSemaphoreMem))
           .getResult(),
-      /*source=*/AllocaI32({64, 32, 128}, MemorySpace::kVmem),
-      /*target=*/AllocaI32({1024, 256, 128}, MemorySpace::kVmemShared));
+      /*target_semaphore=*/nullptr,
+      /*wait_target=*/false);
 
   ASSERT_THAT(
       VerifyOp(wait),
       StatusIs(_, HasSubstr("Indirect DMA wait semaphore must be rank 0")));
+}
+
+TEST_F(TpuOpsVectorSubcoreVerificationTest,
+       IndirectDmaWithoutSemaphoresVerificationWorks) {
+  Value hbm = AllocaI32({1024, 128}, MemorySpace::kHbm);
+  Value vmem = AllocaI32({64, 128}, MemorySpace::kVmem);
+  Value offsets = AllocaI32({64}, MemorySpace::kVmem);
+  for (auto [source, target] : {std::pair(hbm, vmem), std::pair(vmem, hbm)}) {
+    SCOPED_TRACE(source == hbm ? "gather" : "scatter");
+    auto dma = Create<EnqueueIndirectDMAOp>(
+        source, target, offsets, /*source_semaphore=*/nullptr,
+        /*target_semaphore=*/nullptr, /*offset_filter=*/nullptr,
+        /*add=*/false);
+    EXPECT_OK(VerifyOp(dma));
+    auto wait = Create<WaitIndirectDMAOp>(source, target,
+                                          /*source_semaphore=*/nullptr,
+                                          /*target_semaphore=*/nullptr,
+                                          /*wait_target=*/true);
+    EXPECT_OK(VerifyOp(wait));
+  }
+}
+
+TEST_F(TpuOpsVectorSubcoreVerificationTest,
+       IndirectDmaScatterWithBothSemaphoresVerificationWorks) {
+  Value source = AllocaI32({64, 128}, MemorySpace::kVmem);
+  Value target = AllocaI32({1024, 128}, MemorySpace::kHbm);
+  Value source_semaphore = AllocaDMASemaphore();
+  Value target_semaphore = AllocaDMASemaphore();
+  auto dma = Create<EnqueueIndirectDMAOp>(
+      source, target, /*offsets=*/AllocaI32({64}, MemorySpace::kVmem),
+      source_semaphore, target_semaphore, /*offset_filter=*/nullptr,
+      /*add=*/false);
+  ASSERT_OK(VerifyOp(dma));
+  for (bool wait_target : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "wait_target=" << wait_target);
+    auto wait = Create<WaitIndirectDMAOp>(source, target, source_semaphore,
+                                          target_semaphore, wait_target);
+    EXPECT_OK(VerifyOp(wait));
+  }
+}
+
+TEST_F(TpuOpsVectorSubcoreVerificationTest,
+       IndirectDmaGatherWithSourceSemaphoreInvalid) {
+  auto dma = Create<EnqueueIndirectDMAOp>(
+      /*source=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
+      /*target=*/AllocaI32({64, 128}, MemorySpace::kVmem),
+      /*offsets=*/AllocaI32({64}, MemorySpace::kVmem),
+      /*source_semaphore=*/AllocaDMASemaphore(),
+      /*target_semaphore=*/nullptr,
+      /*offset_filter=*/nullptr,
+      /*add=*/false);
+  ASSERT_THAT(VerifyOp(dma),
+              StatusIs(_, HasSubstr("Source semaphores are unsupported for "
+                                    "gathers")));
+}
+
+TEST_F(TpuOpsVectorSubcoreVerificationTest,
+       IndirectDmaWaitGatherWithSourceSemaphoreInvalid) {
+  auto wait = Create<WaitIndirectDMAOp>(
+      /*source=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
+      /*target=*/AllocaI32({64, 128}, MemorySpace::kVmem),
+      /*source_semaphore=*/AllocaDMASemaphore(),
+      /*target_semaphore=*/nullptr,
+      /*wait_target=*/true);
+  ASSERT_THAT(VerifyOp(wait),
+              StatusIs(_, HasSubstr("Source semaphores are unsupported for "
+                                    "gathers")));
+}
+
+TEST_F(TpuOpsVectorSubcoreVerificationTest,
+       IndirectDmaWaitGatherSourceInvalid) {
+  auto wait = Create<WaitIndirectDMAOp>(
+      /*source=*/AllocaI32({1024, 128}, MemorySpace::kHbm),
+      /*target=*/AllocaI32({64, 128}, MemorySpace::kVmem),
+      /*source_semaphore=*/nullptr,
+      /*target_semaphore=*/AllocaDMASemaphore(),
+      /*wait_target=*/false);
+  ASSERT_THAT(VerifyOp(wait),
+              StatusIs(_, HasSubstr("Awaiting source read completion is "
+                                    "unsupported for gathers")));
 }
 TEST_F(TpuOpsVerificationTest, ReduceOpVerificationWorks) {
   Value input = ConstantF32Vector(/*shape=*/{100, 200}, /*values=*/{1.0f});

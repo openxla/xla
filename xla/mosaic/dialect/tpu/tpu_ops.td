@@ -1680,19 +1680,24 @@ def TPU_EnqueueDMAOp : TPU_Op<"enqueue_dma", [AttrSizedOperandSegments]> {
 // Each active offset selects a slice of shape `[s0, ..., sm]` (which can be
 // elemental).
 //
-// source          : Memref to copy from.
-// target          : Memref to copy to.
-// offsets         : Gather or scatter offsets.
-// semaphore       : Semaphore to wait on; receive semaphore for scatter, send semaphore for gather.
-// add             : If true, add source values to target values. Otherwise, overwrite.
-// offset_filter   : If set, don't write values at offsets whose value is equal to
-//                   the filter value.
-def TPU_EnqueueIndirectDMAOp : TPU_Op<"enqueue_indirect_dma"> {
+// source           : Memref to copy from.
+// target           : Memref to copy to.
+// offsets          : Gather or scatter offsets.
+// source_semaphore : Semaphore that tracks reads of the source. Only supported
+//                    for scatters.
+// target_semaphore : Semaphore that tracks writes to the target. If the
+//                    semaphore of a transfer is not provided, the compiler
+//                    allocates and manages one.
+// add              : If true, add source values to target values. Otherwise, overwrite.
+// offset_filter    : If set, don't write values at offsets whose value is equal to
+//                    the filter value.
+def TPU_EnqueueIndirectDMAOp : TPU_Op<"enqueue_indirect_dma", [AttrSizedOperandSegments]> {
   let arguments = (ins
     AnyMemRef:$source,
     AnyMemRef:$target,
     AnyTypeOf<[MemRefOf<[I32]>, VectorOfRankAndType<[1], [I32]>]>:$offsets,
-    MemRefOf<[TPU_DMASemaphoreType]>:$semaphore,
+    Optional<MemRefOf<[TPU_DMASemaphoreType]>>:$source_semaphore,
+    Optional<MemRefOf<[TPU_DMASemaphoreType]>>:$target_semaphore,
     Optional<I32>:$offset_filter,
     DefaultValuedAttr<BoolAttr, "false">:$add
   );
@@ -1701,7 +1706,8 @@ def TPU_EnqueueIndirectDMAOp : TPU_Op<"enqueue_indirect_dma"> {
     `target` `(` $target `:` type($target) `)`
     `offsets` `(` $offsets `:` type($offsets) `)`
     (`offset_filter` `(` $offset_filter^ `)`)?
-    `semaphore` `(` $semaphore `:` type($semaphore) `)`
+    (`source_semaphore` `(` $source_semaphore^ `:` type($source_semaphore) `)`)?
+    (`target_semaphore` `(` $target_semaphore^ `:` type($target_semaphore) `)`)?
     prop-dict attr-dict
   }];
   let hasCustomVerifier = 1;
@@ -1762,23 +1768,31 @@ def TPU_WaitDMAOp : TPU_Op<"wait_dma", [AttrSizedOperandSegments]> {
   let hasCustomVerifier = 1;
 }
 
-// Like tpu.wait_dma2, but for indirect DMAs.
+// Like tpu.wait_dma, but for indirect DMAs.
 //
 // The number of bytes to wait for is determined based on the size of the
-// destination memref in a gather, and the size of the source memref in a
-// scatter. The op differentiates between gather and scatter based on the memory
-// spaces of the source and destination memrefs.
-def TPU_WaitIndirectDMAOp : TPU_Op<"wait_indirect_dma"> {
+// target memref in a gather, and the size of the source memref in a scatter.
+// The op differentiates between gather and scatter based on the memory spaces
+// of the source and target memrefs. The semaphores must match the ones passed
+// to `tpu.enqueue_indirect_dma`.
+//
+// wait_target : If true, waits until the writes to the target have completed.
+//               If false, waits until the source has been read. `false` is
+//               only supported for scatters.
+def TPU_WaitIndirectDMAOp : TPU_Op<"wait_indirect_dma", [AttrSizedOperandSegments]> {
   let arguments = (ins
-    MemRefOf<[TPU_DMASemaphoreType]>:$semaphore,
-    AnyMemRef:$src,
-    AnyMemRef:$dst
+    AnyMemRef:$source,
+    AnyMemRef:$target,
+    Optional<MemRefOf<[TPU_DMASemaphoreType]>>:$source_semaphore,
+    Optional<MemRefOf<[TPU_DMASemaphoreType]>>:$target_semaphore,
+    BoolAttr:$wait_target
   );
   let assemblyFormat = [{
-    `semaphore` `(` $semaphore `:` type($semaphore) `)`
-    `src` `(` $src `:` type($src) `)`
-    `dst` `(` $dst `:` type($dst) `)`
-    attr-dict
+    `source` `(` $source `:` type($source) `)`
+    `target` `(` $target `:` type($target) `)`
+    (`source_semaphore` `(` $source_semaphore^ `:` type($source_semaphore) `)`)?
+    (`target_semaphore` `(` $target_semaphore^ `:` type($target_semaphore) `)`)?
+    prop-dict attr-dict
   }];
   let hasCustomVerifier = 1;
 }
