@@ -3012,6 +3012,30 @@ absl::StatusOr<HloInstruction*> PartitionDotGroupOnContractingImpl(
   // neither overwrite create_sharded_dot in place nor leak on null fallbacks.
   CreateShardedFunctor next_create_sharded_dot = create_sharded_dot;
   next_create_sharded_dot.SetCustomCreateSharded(std::move(inner_creator));
+  // Bidirectional windowed einsum builds raw dot/convolve ops and bypasses
+  // custom creators, dropping outer contracting reductions and output slices.
+  SpmdPartitionerOptions inner_options = options;
+  inner_options.bidirectional_windowed_einsum = false;
+  // Slicing an outer output_slice_dim inside an all gather windowed loop slices
+  // each sub window and interleaves elements across outer contracting groups.
+  auto slices_sharded_dim = [&](const auto& dims, const HloSharding& sharding,
+                                auto op_dim) {
+    return absl::c_any_of(dims, [&](const auto& d) {
+      return op_dim(d) >= 0 && ShardCountAtDim(sharding, op_dim(d)) > 1 &&
+             absl::c_linear_search(output_slice_dims, d.output);
+    });
+  };
+  if (slices_sharded_dim(dims_mapping.lhs_non_contracting_dims,
+                         lhs_grouped.sharding, [](auto d) { return d.lhs; }) ||
+      slices_sharded_dim(dims_mapping.rhs_non_contracting_dims,
+                         rhs_grouped.sharding, [](auto d) { return d.rhs; }) ||
+      slices_sharded_dim(dims_mapping.batch_dims, lhs_grouped.sharding,
+                         [](auto d) { return d.lhs; }) ||
+      slices_sharded_dim(dims_mapping.batch_dims, rhs_grouped.sharding,
+                         [](auto d) { return d.rhs; })) {
+    inner_options.enable_windowed_einsum_for_all_gather = false;
+    inner_options.partial_windowed_einsum = false;
+  }
 
   ABSL_ASSIGN_OR_RETURN(
       auto inner_dot,
@@ -3023,7 +3047,7 @@ absl::StatusOr<HloInstruction*> PartitionDotGroupOnContractingImpl(
                        inner_state),
                    inner_output_base_shape, inner_output_sharding, dims_mapping,
                    num_partitions / group_count, next_create_sharded_dot,
-                   conv_window, module, original_hlo, options, b,
+                   conv_window, module, original_hlo, inner_options, b,
                    windowed_dot_general_loops, visitor));
 
   // Reenables the inner reshard if there is an inner dot and no actual
