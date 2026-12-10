@@ -1231,5 +1231,154 @@ ENTRY main {
   EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(false));
 }
 
+TEST_F(HorizontalFusionTest, SharedMemoryOccupancyLimitsWaveBudget) {
+  // RTX A6000: 84 SMs, 100 KiB shared memory/SM (99 KiB opt-in/block),
+  // 1536 threads/SM.
+  // Triton dot: f32[256, 2048] with output_tiles=[128, 64], K=64, num_stages=2,
+  // num_warps=4 (128 threads/block) -> 2 * 32 = 64 blocks, estimated shmem =
+  // (128*64 + 64*64) * 4 * 2 = 96 KiB -> 1 active block/SM (84 blocks/wave).
+  // Paired with a 40-block loop fusion: 64 + 40 = 104 > 84 blocks (> 1 wave),
+  // even though thread-only occupancy would allow 12 * 84 = 1008 blocks/wave.
+  constexpr absl::string_view kHlo = R"(
+HloModule m, is_scheduled=true
+
+fused_dot {
+  p0 = f32[256,256]{1,0} parameter(0)
+  p1 = f32[256,2048]{1,0} parameter(1)
+  ROOT dot = f32[256,2048]{1,0} dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    backend_config={"sizes":["64"]}
+}
+
+fused_loop {
+  p0 = f32[40,128]{1,0} parameter(0)
+  ROOT neg = f32[40,128]{1,0} negate(p0)
+}
+
+ENTRY main {
+  p0 = f32[256,256]{1,0} parameter(0)
+  p1 = f32[256,2048]{1,0} parameter(1)
+  p2 = f32[40,128]{1,0} parameter(2)
+  f0 = f32[256,2048]{1,0} fusion(p0, p1), kind=kCustom, calls=fused_dot,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton_nested_gemm_fusion",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["128","64"]}],
+        "num_warps":"4",
+        "num_ctas":1,
+        "num_stages":2
+      }
+    }}
+  f1 = f32[40,128]{1,0} fusion(p2), kind=kLoop, calls=fused_loop
+  ROOT out = (f32[256,2048]{1,0}, f32[40,128]{1,0}) tuple(f0, f1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module_default,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HorizontalFusion default_pass(device_info_);
+  EXPECT_THAT(default_pass.Run(module_default.get()), IsOkAndHolds(false));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module_two_waves,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HorizontalFusion two_wave_pass(device_info_,
+                                 HorizontalFusion::Options{/*max_waves=*/2.0});
+  EXPECT_THAT(two_wave_pass.Run(module_two_waves.get()), IsOkAndHolds(true));
+  EXPECT_OK(module_two_waves->schedule().Verify());
+}
+
+TEST_F(HorizontalFusionTest, FusesHighShmemTritonDotWhenFitsInOneWave) {
+  // RTX A6000: 84 SMs, 100 KiB shared memory/SM (99 KiB opt-in/block) ->
+  // 1 block/SM (84 blocks/wave) for the 96 KiB Triton dot.
+  // Triton dot: f32[256, 1024] with output_tiles=[128, 64], num_stages=2 ->
+  // 2 * 16 = 32 blocks. Paired with a 40-block loop fusion: 32 + 40 = 72 <= 84.
+  constexpr absl::string_view kHlo = R"(
+HloModule m, is_scheduled=true
+
+fused_dot {
+  p0 = f32[256,256]{1,0} parameter(0)
+  p1 = f32[256,1024]{1,0} parameter(1)
+  ROOT dot = f32[256,1024]{1,0} dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    backend_config={"sizes":["64"]}
+}
+
+fused_loop {
+  p0 = f32[40,128]{1,0} parameter(0)
+  ROOT neg = f32[40,128]{1,0} negate(p0)
+}
+
+ENTRY main {
+  p0 = f32[256,256]{1,0} parameter(0)
+  p1 = f32[256,1024]{1,0} parameter(1)
+  p2 = f32[40,128]{1,0} parameter(2)
+  f0 = f32[256,1024]{1,0} fusion(p0, p1), kind=kCustom, calls=fused_dot,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton_nested_gemm_fusion",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["128","64"]}],
+        "num_warps":"4",
+        "num_ctas":1,
+        "num_stages":2
+      }
+    }}
+  f1 = f32[40,128]{1,0} fusion(p2), kind=kLoop, calls=fused_loop
+  ROOT out = (f32[256,1024]{1,0}, f32[40,128]{1,0}) tuple(f0, f1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HorizontalFusion pass(device_info_);
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_OK(module->schedule().Verify());
+}
+
+TEST_F(HorizontalFusionTest, RejectsTritonFusionExceedingSharedMemoryLimit) {
+  // RTX A6000 opt-in shared memory limit is 99 KiB/block.
+  // With output_tiles=[128, 64], K=64, num_stages=4, estimated shmem is
+  // (128*64 + 64*64) * 4 * 4 = 192 KiB > 99 KiB, so the cost model returns
+  // Infinite() and the fusion must be rejected even though total blocks fit.
+  constexpr absl::string_view kHlo = R"(
+HloModule m, is_scheduled=true
+
+fused_dot {
+  p0 = f32[256,256]{1,0} parameter(0)
+  p1 = f32[256,1024]{1,0} parameter(1)
+  ROOT dot = f32[256,1024]{1,0} dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    backend_config={"sizes":["64"]}
+}
+
+fused_loop {
+  p0 = f32[40,128]{1,0} parameter(0)
+  ROOT neg = f32[40,128]{1,0} negate(p0)
+}
+
+ENTRY main {
+  p0 = f32[256,256]{1,0} parameter(0)
+  p1 = f32[256,1024]{1,0} parameter(1)
+  p2 = f32[40,128]{1,0} parameter(2)
+  f0 = f32[256,1024]{1,0} fusion(p0, p1), kind=kCustom, calls=fused_dot,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton_nested_gemm_fusion",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["128","64"]}],
+        "num_warps":"4",
+        "num_ctas":1,
+        "num_stages":4
+      }
+    }}
+  f1 = f32[40,128]{1,0} fusion(p2), kind=kLoop, calls=fused_loop
+  ROOT out = (f32[256,1024]{1,0}, f32[40,128]{1,0}) tuple(f0, f1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HorizontalFusion pass(device_info_);
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(false));
+}
+
 }  // namespace
 }  // namespace xla::gpu
