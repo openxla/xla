@@ -722,6 +722,7 @@ cc_library(
         ":pjrt_layout",
         ":utils",
         "//xla:debug_options_flags",
+        "//xla:future",
         "//xla:literal",
         "//xla:shape_util",
         "//xla:util",
@@ -763,6 +764,7 @@ xla_cc_test(
     srcs = ["pjrt_executable_test.cc"],
     deps = [
         ":pjrt_executable",
+        "//xla:future",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
@@ -777,6 +779,7 @@ xla_cc_test(
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
     ],
 )

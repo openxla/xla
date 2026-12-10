@@ -1297,7 +1297,7 @@ PJRT_Error* PJRT_Client_CreateUninitializedBuffer(
     PJRT_Client_CreateUninitializedBuffer_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_Client_CreateUninitializedBuffer_Args",
-      PJRT_Client_CreateUninitializedBuffer_Args_STRUCT_SIZE,
+      PJRT_STRUCT_SIZE(PJRT_Client_CreateUninitializedBuffer_Args, buffer),
       args->struct_size));
 
   PJRT_ASSIGN_OR_RETURN(
@@ -1306,16 +1306,27 @@ PJRT_Error* PJRT_Client_CreateUninitializedBuffer(
                                args->shape_num_dims, args->shape_layout));
 
   xla::PjRtMemorySpace* memory_space;
-  if (args->device) {
+  if (args->device != nullptr) {
     PJRT_ASSIGN_OR_RETURN(memory_space,
                           args->device->device->default_memory_space());
-  } else {
+  } else if (args->memory != nullptr) {
     memory_space = xla::PjRtMemorySpace::FromC(args->memory);
+  } else {
+    return StatusToPjRtError(absl::InvalidArgumentError(
+        "PJRT_Client_CreateUninitializedBuffer requires either a device or a "
+        "memory."));
+  }
+
+  int64_t execution_stream_id = 0;
+  if (args->struct_size >=
+      PJRT_STRUCT_SIZE(PJRT_Client_CreateUninitializedBuffer_Args,
+                       execution_stream_id)) {
+    execution_stream_id = args->execution_stream_id;
   }
 
   std::unique_ptr<xla::PjRtBuffer> buffer;
   PJRT_ASSIGN_OR_RETURN(buffer, args->client->client->CreateUninitializedBuffer(
-                                    shape, memory_space));
+                                    shape, memory_space, execution_stream_id));
 
   args->buffer = new PJRT_Buffer{std::move(buffer), args->client};
   return nullptr;
@@ -1455,7 +1466,8 @@ PJRT_Error* PJRT_Client_BufferFromHostBuffer(
     PJRT_Client_BufferFromHostBuffer_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_Client_BufferFromHostBuffer_Args",
-      PJRT_Client_BufferFromHostBuffer_Args_STRUCT_SIZE, args->struct_size));
+      PJRT_STRUCT_SIZE(PJRT_Client_BufferFromHostBuffer_Args, buffer),
+      args->struct_size));
 
   absl::Span<const int64_t> dims =
       absl::Span<const int64_t>(args->dims, args->num_dims);
@@ -1494,54 +1506,35 @@ PJRT_Error* PJRT_Client_BufferFromHostBuffer(
   absl::AnyInvocable<void() &&> on_done_with_host_buffer =
       [promise = std::move(promise)]() mutable { promise.Set(); };
 
-  std::unique_ptr<xla::PjRtBuffer> buffer;
-  bool has_layout_and_memory = layout.has_value() && args->memory != nullptr;
-  bool has_layout_and_no_memory = layout.has_value() && args->memory == nullptr;
-  bool has_memory_and_no_layout =
-      !layout.has_value() && args->memory != nullptr;
-  if (has_layout_and_memory) {
-    PJRT_ASSIGN_OR_RETURN(
-        buffer,
-        args->client->client->BufferFromHostBuffer(
-            args->data, ::pjrt::ConvertFromPjRtBufferType(args->type), dims,
-            byte_strides,
-            ::pjrt::ConvertFromPjRtHostBufferSemantics(
-                args->host_buffer_semantics),
-            std::move(on_done_with_host_buffer),
-            xla::PjRtMemorySpace::FromC(args->memory), &layout.value()));
-  } else if (has_layout_and_no_memory) {
-    PJRT_ASSIGN_OR_RETURN(xla::PjRtMemorySpace * memory_space,
-                          args->device->device->default_memory_space());
-    PJRT_ASSIGN_OR_RETURN(
-        buffer, args->client->client->BufferFromHostBuffer(
-                    args->data, ::pjrt::ConvertFromPjRtBufferType(args->type),
-                    dims, byte_strides,
-                    ::pjrt::ConvertFromPjRtHostBufferSemantics(
-                        args->host_buffer_semantics),
-                    std::move(on_done_with_host_buffer), memory_space,
-                    &layout.value()));
-  } else if (has_memory_and_no_layout) {
-    PJRT_ASSIGN_OR_RETURN(
-        buffer, args->client->client->BufferFromHostBuffer(
-                    args->data, ::pjrt::ConvertFromPjRtBufferType(args->type),
-                    dims, byte_strides,
-                    ::pjrt::ConvertFromPjRtHostBufferSemantics(
-                        args->host_buffer_semantics),
-                    std::move(on_done_with_host_buffer),
-                    xla::PjRtMemorySpace::FromC(args->memory),
-                    /*device_layout=*/nullptr));
-  } else {
-    PJRT_ASSIGN_OR_RETURN(xla::PjRtMemorySpace * memory_space,
-                          args->device->device->default_memory_space());
-    PJRT_ASSIGN_OR_RETURN(
-        buffer, args->client->client->BufferFromHostBuffer(
-                    args->data, ::pjrt::ConvertFromPjRtBufferType(args->type),
-                    dims, byte_strides,
-                    ::pjrt::ConvertFromPjRtHostBufferSemantics(
-                        args->host_buffer_semantics),
-                    std::move(on_done_with_host_buffer), memory_space,
-                    /*device_layout=*/nullptr));
+  int64_t execution_stream_id = 0;
+  if (args->struct_size >=
+      PJRT_STRUCT_SIZE(PJRT_Client_BufferFromHostBuffer_Args,
+                       execution_stream_id)) {
+    execution_stream_id = args->execution_stream_id;
   }
+
+  xla::PjRtMemorySpace* memory_space = nullptr;
+  if (args->memory != nullptr) {
+    memory_space = xla::PjRtMemorySpace::FromC(args->memory);
+  } else if (args->device != nullptr) {
+    PJRT_ASSIGN_OR_RETURN(memory_space,
+                          args->device->device->default_memory_space());
+  } else {
+    return StatusToPjRtError(absl::InvalidArgumentError(
+        "PJRT_Client_BufferFromHostBuffer requires either a device or a "
+        "memory."));
+  }
+  const xla::Layout* device_layout = layout.has_value() ? &*layout : nullptr;
+
+  std::unique_ptr<xla::PjRtBuffer> buffer;
+  PJRT_ASSIGN_OR_RETURN(
+      buffer, args->client->client->BufferFromHostBuffer(
+                  args->data, ::pjrt::ConvertFromPjRtBufferType(args->type),
+                  dims, byte_strides,
+                  ::pjrt::ConvertFromPjRtHostBufferSemantics(
+                      args->host_buffer_semantics),
+                  std::move(on_done_with_host_buffer), memory_space,
+                  device_layout, execution_stream_id));
 
   args->buffer = new PJRT_Buffer{std::move(buffer), args->client};
   args->done_with_host_buffer = new PJRT_Event{std::move(future)};
@@ -2389,6 +2382,41 @@ PJRT_Error* PJRT_LoadedExecutable_Execute(
     options.custom_options = std::make_shared<const xla::CustomOptions>(
         ConvertFromPjRtNamedValueList(args->options->custom_options,
                                       args->options->num_custom_options));
+  }
+
+  if (args->options->struct_size >=
+      PJRT_STRUCT_SIZE(PJRT_ExecuteOptions, execution_stream_id)) {
+    options.execution_stream_id = args->options->execution_stream_id;
+  }
+
+  if (args->options->struct_size >=
+          PJRT_STRUCT_SIZE(PJRT_ExecuteOptions, num_wait_events) &&
+      args->options->num_wait_events > 0) {
+    if (args->options->wait_events == nullptr) {
+      return StatusToPjRtError(absl::InvalidArgumentError(
+          "PJRT_ExecuteOptions.wait_events is null with non-zero "
+          "num_wait_events."));
+    }
+    options.wait_events.reserve(args->options->num_wait_events);
+    for (size_t i = 0; i < args->options->num_wait_events; ++i) {
+      PJRT_Event* event = args->options->wait_events[i];
+      if (event == nullptr) {
+        return StatusToPjRtError(absl::InvalidArgumentError(
+            absl::StrCat("PJRT_ExecuteOptions.wait_events[", i, "] is null.")));
+      }
+      if (!event->future.IsValid()) {
+        return StatusToPjRtError(absl::InvalidArgumentError(absl::StrCat(
+            "PJRT_ExecuteOptions.wait_events[", i, "] is invalid.")));
+      }
+      options.wait_events.push_back(event->future);
+    }
+  }
+
+  if (args->options->struct_size >=
+      PJRT_STRUCT_SIZE(PJRT_ExecuteOptions, engine_target)) {
+    PJRT_ASSIGN_OR_RETURN(
+        options.engine_target,
+        pjrt::ConvertFromPjRtEngineTarget(args->options->engine_target));
   }
 
   options.multi_slice_config = nullptr;

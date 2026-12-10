@@ -168,6 +168,11 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI PJRT_Error* DestroyExecuteContext(
   return api->PJRT_ExecuteContext_Destroy(args);
 }
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI PJRT_Error* CreatePjrtEvent(
+    const PJRT_Api* api, PJRT_Event_Create_Args* args) {
+  return api->PJRT_Event_Create(args);
+}
+
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI PJRT_Error* SetPjrtEvent(
     const PJRT_Api* api, PJRT_Event_Set_Args* args) {
   return api->PJRT_Event_Set(args);
@@ -953,18 +958,33 @@ absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> PjRtCApiClient::Load(
       std::make_unique<PjRtCApiLoadedExecutable>(this, loaded_c_exec));
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 absl::StatusOr<std::unique_ptr<PjRtBuffer>>
 PjRtCApiClient::CreateUninitializedBuffer(const Shape& shape,
                                           PjRtMemorySpace* memory_space) {
+  return CreateUninitializedBuffer(shape, memory_space,
+                                   /*execution_stream_id=*/0);
+}
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
+absl::StatusOr<std::unique_ptr<PjRtBuffer>>
+PjRtCApiClient::CreateUninitializedBuffer(const Shape& shape,
+                                          PjRtMemorySpace* memory_space,
+                                          int64_t execution_stream_id) {
   if (pjrt_c_api()->pjrt_api_version.major_version == 0 &&
       pjrt_c_api()->pjrt_api_version.minor_version < 69) {
     return absl::UnimplementedError(
         "PJRT_Client_CreateUninitializedBuffer available in this version of "
         "the PjRT plugin");
   }
+  if (execution_stream_id != 0 &&
+      pjrt_c_api()->pjrt_api_version.major_version == 0 &&
+      pjrt_c_api()->pjrt_api_version.minor_version < 121) {
+    return absl::UnimplementedError(
+        "PJRT_Client_CreateUninitializedBuffer with non-zero "
+        "execution_stream_id requires PJRT C API version 0.121 or higher.");
+  }
 
-  PJRT_Client_CreateUninitializedBuffer_Args args;
+  PJRT_Client_CreateUninitializedBuffer_Args args{};
   args.struct_size = PJRT_Client_CreateUninitializedBuffer_Args_STRUCT_SIZE;
   args.extension_start = nullptr;
   args.client = c_client_.get();
@@ -984,6 +1004,7 @@ PjRtCApiClient::CreateUninitializedBuffer(const Shape& shape,
   }
 
   args.memory = absl::down_cast<PjRtCApiMemorySpace*>(memory_space)->c_memory();
+  args.execution_stream_id = execution_stream_id;
 
   RETURN_STATUS_IF_PJRT_ERROR(
       c_api_->PJRT_Client_CreateUninitializedBuffer(&args), c_api_);
@@ -1201,7 +1222,7 @@ PjRtCApiClient::BufferFromHostBufferInternalImpl(
     HostBufferSemantics host_buffer_semantics,
     absl::AnyInvocable<void() &&> on_done_with_host_buffer,
     std::variant<PjRtDevice*, PjRtMemorySpace*> device_or_memory,
-    const Layout* device_layout) {
+    const Layout* device_layout, int64_t execution_stream_id) {
   if (host_buffer_semantics != HostBufferSemantics::kImmutableOnlyDuringCall &&
       host_buffer_semantics != HostBufferSemantics::kImmutableZeroCopy &&
       host_buffer_semantics !=
@@ -1212,8 +1233,14 @@ PjRtCApiClient::BufferFromHostBufferInternalImpl(
         "HostBufferSemantics::kImmutableZeroCopy and "
         "HostBufferSemantics::kImmutableUntilTransferCompletes.");
   }
+  if (execution_stream_id != 0 && c_api_->pjrt_api_version.major_version == 0 &&
+      c_api_->pjrt_api_version.minor_version < 121) {
+    return absl::UnimplementedError(
+        "PJRT_Client_BufferFromHostBuffer with non-zero execution_stream_id "
+        "requires PJRT C API version 0.121 or higher.");
+  }
 
-  PJRT_Client_BufferFromHostBuffer_Args args;
+  PJRT_Client_BufferFromHostBuffer_Args args{};
   args.struct_size = PJRT_Client_BufferFromHostBuffer_Args_STRUCT_SIZE;
   args.extension_start = nullptr;
   args.client = c_client_.get();
@@ -1252,6 +1279,7 @@ PjRtCApiClient::BufferFromHostBufferInternalImpl(
                       std::get<PjRtMemorySpace*>(device_or_memory))
                       ->c_memory();
   }
+  args.execution_stream_id = execution_stream_id;
 
   RETURN_STATUS_IF_PJRT_ERROR(c_api_->PJRT_Client_BufferFromHostBuffer(&args),
                               c_api_);
@@ -1277,6 +1305,20 @@ PjRtCApiClient::BufferFromHostBuffer(
     HostBufferSemantics host_buffer_semantics,
     absl::AnyInvocable<void() &&> on_done_with_host_buffer,
     PjRtMemorySpace* memory_space, const Layout* device_layout) {
+  return BufferFromHostBuffer(
+      data, type, dims, byte_strides, host_buffer_semantics,
+      std::move(on_done_with_host_buffer), memory_space, device_layout,
+      /*execution_stream_id=*/0);
+}
+
+absl::StatusOr<std::unique_ptr<PjRtBuffer>>
+PjRtCApiClient::BufferFromHostBuffer(
+    const void* data, PrimitiveType type, absl::Span<int64_t const> dims,
+    std::optional<absl::Span<int64_t const>> byte_strides,
+    HostBufferSemantics host_buffer_semantics,
+    absl::AnyInvocable<void() &&> on_done_with_host_buffer,
+    PjRtMemorySpace* memory_space, const Layout* device_layout,
+    int64_t execution_stream_id) {
   int64_t traceme_context_id = pjrt::GetTracemeContextId(pjrt_c_api());
   tsl::profiler::TraceMeConsumer consumer(
       [&dims, &type]() {
@@ -1291,7 +1333,8 @@ PjRtCApiClient::BufferFromHostBuffer(
       tsl::profiler::ContextType::kPjrtLibraryCall, traceme_context_id);
   return BufferFromHostBufferInternalImpl(
       data, type, dims, byte_strides, host_buffer_semantics,
-      std::move(on_done_with_host_buffer), memory_space, device_layout);
+      std::move(on_done_with_host_buffer), memory_space, device_layout,
+      execution_stream_id);
 }
 
 absl::StatusOr<std::unique_ptr<PjRtBuffer>>
@@ -1330,7 +1373,8 @@ PjRtCApiClient::BufferFromHostLiteral(const LiteralSlice& literal,
       literal.untyped_data(), literal.shape().element_type(),
       literal.shape().dimensions(), strides,
       HostBufferSemantics::kImmutableUntilTransferCompletes,
-      /*on_done_with_host_buffer=*/nullptr, memory_space, device_layout);
+      /*on_done_with_host_buffer=*/nullptr, memory_space, device_layout,
+      /*execution_stream_id=*/0);
 }
 
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI
@@ -3444,7 +3488,8 @@ PjRtCApiLoadedExecutable::GetCommonExecuteArgs(
     std::vector<int64_t>& non_donatable_input_indices_storage,
     std::vector<int>& task_ids_storage,
     std::vector<int64_t>& incarnation_ids_storage,
-    std::vector<PJRT_NamedValue>& c_custom_options) const {
+    std::vector<PJRT_NamedValue>& c_custom_options,
+    WaitEventsStorage& wait_events_storage) const {
   bool using_host_callbacks =
       !options.send_callbacks.empty() || !options.recv_callbacks.empty();
   PJRT_LoadedExecutable_Execute_Args args;
@@ -3487,6 +3532,81 @@ PjRtCApiLoadedExecutable::GetCommonExecuteArgs(
                                                 options.custom_options->map()));
     args.options->custom_options = c_custom_options.data();
     args.options->num_custom_options = c_custom_options.size();
+  }
+
+  const PJRT_Api* c_api = pjrt_c_api();
+  const bool has_stream_wait_engine_fields =
+      c_api->pjrt_api_version.major_version > 0 ||
+      c_api->pjrt_api_version.minor_version >= 121;
+  if (has_stream_wait_engine_fields) {
+    args.options->execution_stream_id = options.execution_stream_id;
+    ABSL_ASSIGN_OR_RETURN(
+        args.options->engine_target,
+        pjrt::ConvertToPjRtEngineTarget(options.engine_target));
+    if (!options.wait_events.empty()) {
+      if (c_api->PJRT_Event_Create == nullptr ||
+          c_api->PJRT_Event_Set == nullptr) {
+        return absl::UnimplementedError(
+            "PJRT_ExecuteOptions.wait_events requires PJRT_Event_Create and "
+            "PJRT_Event_Set.");
+      }
+      for (size_t i = 0; i < options.wait_events.size(); ++i) {
+        if (!options.wait_events[i].IsValid()) {
+          return absl::InvalidArgumentError(
+              absl::StrCat("ExecuteOptions.wait_events[", i, "] is invalid."));
+        }
+      }
+      for (const Future<>& wait_event : options.wait_events) {
+        if (wait_event.IsKnownReady() && wait_event.Await().ok()) {
+          continue;
+        }
+        if (wait_events_storage.raw_events.empty()) {
+          wait_events_storage.raw_events.reserve(options.wait_events.size());
+          wait_events_storage.owned_events.reserve(options.wait_events.size());
+        }
+        PJRT_Event_Create_Args event_args{};
+        event_args.struct_size = PJRT_Event_Create_Args_STRUCT_SIZE;
+        RETURN_STATUS_IF_PJRT_ERROR(CreatePjrtEvent(c_api, &event_args), c_api);
+        if (event_args.event == nullptr) {
+          return absl::InternalError(
+              "PJRT_Event_Create succeeded with a null event.");
+        }
+        std::shared_ptr<PJRT_Event> shared_event(event_args.event,
+                                                 pjrt::MakeEventDeleter(c_api));
+        wait_events_storage.raw_events.push_back(shared_event.get());
+        wait_events_storage.owned_events.push_back(shared_event);
+        wait_event.OnReady([c_api, shared_event = std::move(shared_event)](
+                               absl::Status status) {
+          PJRT_Event_Set_Args set_args{};
+          set_args.struct_size = PJRT_Event_Set_Args_STRUCT_SIZE;
+          set_args.event = shared_event.get();
+          set_args.error_code = pjrt::StatusCodeToPjrtErrorCode(status.code());
+          set_args.error_message = status.message().data();
+          set_args.error_message_size = status.message().size();
+          pjrt::LogFatalIfPjrtError(SetPjrtEvent(c_api, &set_args), c_api);
+        });
+      }
+      if (!wait_events_storage.raw_events.empty()) {
+        args.options->wait_events = wait_events_storage.raw_events.data();
+        args.options->num_wait_events = wait_events_storage.raw_events.size();
+      }
+    }
+  } else {
+    if (options.execution_stream_id != 0) {
+      return absl::UnimplementedError(
+          "PJRT_ExecuteOptions.execution_stream_id requires PJRT C API "
+          "version 0.121 or higher.");
+    }
+    if (!options.wait_events.empty()) {
+      return absl::UnimplementedError(
+          "PJRT_ExecuteOptions.wait_events requires PJRT C API version 0.121 "
+          "or higher.");
+    }
+    if (options.engine_target != ExecuteOptions::EngineTarget::kDefault) {
+      return absl::UnimplementedError(
+          "PJRT_ExecuteOptions.engine_target requires PJRT C API version 0.121 "
+          "or higher.");
+    }
   }
 
   // If the executable has no addressable devices, `num_args` cannot be
@@ -3599,6 +3719,7 @@ PjRtCApiLoadedExecutable::Execute(
   std::vector<int> task_ids_storage;
   std::vector<int64_t> incarnation_ids_storage;
   std::vector<PJRT_NamedValue> c_custom_options;
+  WaitEventsStorage wait_events_storage;
   std::vector<PJRT_Buffer**> c_arguments;
   std::optional<std::vector<PJRT_Event*>> device_complete_events;
   if (returned_futures.has_value()) {
@@ -3627,7 +3748,7 @@ PjRtCApiLoadedExecutable::Execute(
           argument_handles, options, c_options, c_argument_lists_storage,
           c_arguments, device_complete_events, *callback_data,
           non_donatable_input_indices_storage, task_ids_storage,
-          incarnation_ids_storage, c_custom_options));
+          incarnation_ids_storage, c_custom_options, wait_events_storage));
 
   // Allocates memory for output. `c_output_lists_storage` and `c_output_lists`
   // need to stay alive during the call of `PJRT_LoadedExecutable_Execute`.
@@ -3695,6 +3816,7 @@ PjRtCApiLoadedExecutable::ExecuteWithSingleDevice(
   std::vector<int> task_ids_storage;
   std::vector<int64_t> incarnation_ids_storage;
   std::vector<PJRT_NamedValue> c_custom_options;
+  WaitEventsStorage wait_events_storage;
   std::vector<PJRT_Buffer**> c_arguments;
   std::optional<std::vector<PJRT_Event*>> device_complete_events;
   if (fill_future) {
@@ -3710,7 +3832,7 @@ PjRtCApiLoadedExecutable::ExecuteWithSingleDevice(
           argument_handles_vec, options, c_options, c_argument_lists_storage,
           c_arguments, device_complete_events, *callback_data,
           non_donatable_input_indices_storage, task_ids_storage,
-          incarnation_ids_storage, c_custom_options));
+          incarnation_ids_storage, c_custom_options, wait_events_storage));
 
   // Allocates memory for output. `c_output_lists_storage` and `c_output_lists`
   // need to stay alive during the call of `PJRT_LoadedExecutable_Execute`.

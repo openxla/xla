@@ -485,6 +485,7 @@ class CommonPjRtClient : public PjRtClient {
     return use_stream_based_compaction_;
   }
 
+  using PjRtClient::BufferFromHostBuffer;
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> BufferFromHostBuffer(
       const void* data, PrimitiveType type, absl::Span<int64_t const> dims,
       std::optional<absl::Span<int64_t const>> byte_strides,
@@ -674,6 +675,7 @@ class CommonPjRtClient : public PjRtClient {
                                                 on_device_bytes_count);
   }
 
+  using PjRtClient::CreateUninitializedBuffer;
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> CreateUninitializedBuffer(
       const Shape& shape, PjRtMemorySpace* memory_space) override;
 

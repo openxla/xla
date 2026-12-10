@@ -25,7 +25,9 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/strings/str_cat.h"
 #include "xla/client/executable_build_options.h"
+#include "xla/future.h"
 #include "xla/pjrt/proto/compile_options.pb.h"
 #include "xla/pjrt/proto/executable_metadata.pb.h"
 #include "xla/pjrt/proto/execute_options.pb.h"
@@ -177,6 +179,37 @@ TEST(ExecuteOptionsTest, SendRecvNotSupported) {
       absl_testing::StatusIs(
           absl::StatusCode::kUnimplemented,
           "ExecuteOptions with send/recv calbacks is not serializable"));
+}
+
+TEST(ExecuteOptionsTest, StreamWaitEventsAndEngineTargetDefaults) {
+  ExecuteOptions options;
+  EXPECT_EQ(options.execution_stream_id, 0);
+  EXPECT_TRUE(options.wait_events.empty());
+  EXPECT_EQ(options.engine_target, ExecuteOptions::EngineTarget::kDefault);
+  EXPECT_EQ(absl::StrCat(ExecuteOptions::EngineTarget::kDefault), "default");
+  EXPECT_EQ(absl::StrCat(ExecuteOptions::EngineTarget::kTensorCore),
+            "tensorcore");
+  EXPECT_EQ(absl::StrCat(ExecuteOptions::EngineTarget::kSparseCore),
+            "sparsecore");
+}
+
+TEST(ExecuteOptionsTest, WaitEventsNotSerializable) {
+  ExecuteOptions options;
+  options.wait_events.push_back(Future<>(absl::OkStatus()));
+  EXPECT_THAT(options.ToProto(),
+              absl_testing::StatusIs(
+                  absl::StatusCode::kUnimplemented,
+                  "ExecuteOptions with wait_events is not serializable"));
+}
+
+TEST(ExecuteOptionsTest, NonDefaultEngineTargetNotSerializable) {
+  ExecuteOptions options;
+  options.engine_target = ExecuteOptions::EngineTarget::kSparseCore;
+  EXPECT_THAT(
+      options.ToProto(),
+      absl_testing::StatusIs(
+          absl::StatusCode::kUnimplemented,
+          "ExecuteOptions with non-default engine_target is not serializable"));
 }
 
 TEST(ExecuteOptionsTest, ApplyOptionsCanParseStringsAndEnums) {

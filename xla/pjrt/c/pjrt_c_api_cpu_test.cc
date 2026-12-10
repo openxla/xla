@@ -19,6 +19,7 @@ limitations under the License.
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_test.h"
@@ -460,6 +461,408 @@ TEST(PjRtCApiCpuTest, ExecuteSingleAndMultiDevicePaths) {
   ASSERT_NE(single_ctx_out_ptrs[0], nullptr);
   EXPECT_EQ(ctx.ReadBuffer(single_ctx_out_ptrs[0]), expected);
   DestroyBuffer(ctx.api, single_ctx_out_ptrs[0]);
+}
+
+PJRT_Error_Code GetErrorCodeAndDestroy(const PJRT_Api* api, PJRT_Error* error,
+                                       std::string* message_out = nullptr) {
+  PJRT_Error_GetCode_Args code_args{};
+  code_args.struct_size = PJRT_Error_GetCode_Args_STRUCT_SIZE;
+  code_args.error = error;
+  EXPECT_EQ(api->PJRT_Error_GetCode(&code_args), nullptr);
+  if (message_out != nullptr) {
+    PJRT_Error_Message_Args msg_args{};
+    msg_args.struct_size = PJRT_Error_Message_Args_STRUCT_SIZE;
+    msg_args.error = error;
+    api->PJRT_Error_Message(&msg_args);
+    message_out->assign(msg_args.message, msg_args.message_size);
+  }
+  PJRT_Error_Destroy_Args destroy_args{};
+  destroy_args.struct_size = PJRT_Error_Destroy_Args_STRUCT_SIZE;
+  destroy_args.error = error;
+  api->PJRT_Error_Destroy(&destroy_args);
+  return code_args.code;
+}
+
+PJRT_Event* CreateEvent(const PJRT_Api* api) {
+  PJRT_Event_Create_Args create_args{};
+  create_args.struct_size = PJRT_Event_Create_Args_STRUCT_SIZE;
+  EXPECT_EQ(api->PJRT_Event_Create(&create_args), nullptr);
+  EXPECT_NE(create_args.event, nullptr);
+  return create_args.event;
+}
+
+void SetEvent(const PJRT_Api* api, PJRT_Event* event, PJRT_Error_Code code,
+              const char* message = "") {
+  PJRT_Event_Set_Args set_args{};
+  set_args.struct_size = PJRT_Event_Set_Args_STRUCT_SIZE;
+  set_args.event = event;
+  set_args.error_code = code;
+  set_args.error_message = message;
+  set_args.error_message_size = strlen(message);
+  EXPECT_EQ(api->PJRT_Event_Set(&set_args), nullptr);
+}
+
+bool IsEventReady(const PJRT_Api* api, PJRT_Event* event) {
+  PJRT_Event_IsReady_Args ready_args{};
+  ready_args.struct_size = PJRT_Event_IsReady_Args_STRUCT_SIZE;
+  ready_args.event = event;
+  EXPECT_EQ(api->PJRT_Event_IsReady(&ready_args), nullptr);
+  return ready_args.is_ready;
+}
+
+void DestroyEvent(const PJRT_Api* api, PJRT_Event* event) {
+  if (event == nullptr) {
+    return;
+  }
+  PJRT_Event_Destroy_Args destroy_args{};
+  destroy_args.struct_size = PJRT_Event_Destroy_Args_STRUCT_SIZE;
+  destroy_args.event = event;
+  EXPECT_EQ(api->PJRT_Event_Destroy(&destroy_args), nullptr);
+}
+
+TEST(PjRtCApiCpuTest, ExecuteWaitEventsRoundTrip) {
+  CpuCApiTestContext ctx;
+  ASSERT_NO_FATAL_FAILURE(ctx.SetUp());
+
+  PJRT_Buffer* arg_ptrs[1] = {ctx.input_buffer};
+  PJRT_Buffer* const* arg_lists[1] = {arg_ptrs};
+  const std::array<float, 4> expected = {11.0f, 21.0f, 31.0f, 41.0f};
+
+  // 1. User-created PJRT_Event gates execution until signaled.
+  PJRT_Event* gate = CreateEvent(ctx.api);
+  PJRT_ExecuteOptions options1 = ctx.MakeValidExecuteOptions();
+  options1.wait_events = &gate;
+  options1.num_wait_events = 1;
+
+  PJRT_Buffer* out1_ptrs[1] = {nullptr};
+  PJRT_Buffer** out1_lists[1] = {out1_ptrs};
+  PJRT_Event* exec1_event = nullptr;
+  PJRT_LoadedExecutable_Execute_Args args1 =
+      ctx.MakeValidExecuteArgs(&options1, arg_lists, out1_lists);
+  args1.device_complete_events = &exec1_event;
+  ASSERT_EQ(ctx.api->PJRT_LoadedExecutable_Execute(&args1), nullptr);
+  ASSERT_NE(exec1_event, nullptr);
+  EXPECT_FALSE(IsEventReady(ctx.api, exec1_event));
+
+  // 2. Round-trip exec1's own PJRT_Event directly as wait_events to exec2.
+  PJRT_ExecuteOptions options2 = ctx.MakeValidExecuteOptions();
+  options2.wait_events = &exec1_event;
+  options2.num_wait_events = 1;
+
+  PJRT_Buffer* out2_ptrs[1] = {nullptr};
+  PJRT_Buffer** out2_lists[1] = {out2_ptrs};
+  PJRT_Event* exec2_event = nullptr;
+  PJRT_LoadedExecutable_Execute_Args args2 =
+      ctx.MakeValidExecuteArgs(&options2, arg_lists, out2_lists);
+  args2.device_complete_events = &exec2_event;
+  ASSERT_EQ(ctx.api->PJRT_LoadedExecutable_Execute(&args2), nullptr);
+  ASSERT_NE(exec2_event, nullptr);
+  // Caller may destroy wait events immediately after Execute returns.
+  DestroyEvent(ctx.api, exec1_event);
+  EXPECT_FALSE(IsEventReady(ctx.api, exec2_event));
+
+  SetEvent(ctx.api, gate, PJRT_Error_Code_OK);
+  DestroyEvent(ctx.api, gate);
+  AwaitAndDestroyEvent(ctx.api, exec2_event);
+  EXPECT_EQ(ctx.ReadBuffer(out1_ptrs[0]), expected);
+  EXPECT_EQ(ctx.ReadBuffer(out2_ptrs[0]), expected);
+  DestroyBuffer(ctx.api, out1_ptrs[0]);
+  DestroyBuffer(ctx.api, out2_ptrs[0]);
+
+  // 3. Round-trip copy events (done_with_host_buffer and ready event).
+  PJRT_Client_BufferFromHostBuffer_Args copy_args{};
+  copy_args.struct_size = PJRT_Client_BufferFromHostBuffer_Args_STRUCT_SIZE;
+  copy_args.client = ctx.client;
+  copy_args.data = ctx.host_input.data();
+  copy_args.type = PJRT_Buffer_Type_F32;
+  copy_args.dims = &ctx.dim;
+  copy_args.num_dims = 1;
+  copy_args.host_buffer_semantics =
+      PJRT_HostBufferSemantics_kImmutableOnlyDuringCall;
+  copy_args.device = ctx.device;
+  copy_args.execution_stream_id = 3;
+  ASSERT_EQ(ctx.api->PJRT_Client_BufferFromHostBuffer(&copy_args), nullptr);
+
+  PJRT_Buffer_ReadyEvent_Args ready_event_args{};
+  ready_event_args.struct_size = PJRT_Buffer_ReadyEvent_Args_STRUCT_SIZE;
+  ready_event_args.buffer = copy_args.buffer;
+  ASSERT_EQ(ctx.api->PJRT_Buffer_ReadyEvent(&ready_event_args), nullptr);
+
+  PJRT_Event* copy_waits[2] = {copy_args.done_with_host_buffer,
+                               ready_event_args.event};
+  PJRT_ExecuteOptions options3 = ctx.MakeValidExecuteOptions();
+  options3.wait_events = copy_waits;
+  options3.num_wait_events = 2;
+
+  PJRT_Buffer* out3_ptrs[1] = {nullptr};
+  PJRT_Buffer** out3_lists[1] = {out3_ptrs};
+  PJRT_Event* exec3_event = nullptr;
+  PJRT_LoadedExecutable_Execute_Args args3 =
+      ctx.MakeValidExecuteArgs(&options3, arg_lists, out3_lists);
+  args3.device_complete_events = &exec3_event;
+  ASSERT_EQ(ctx.api->PJRT_LoadedExecutable_Execute(&args3), nullptr);
+  DestroyEvent(ctx.api, copy_args.done_with_host_buffer);
+  DestroyEvent(ctx.api, ready_event_args.event);
+  AwaitAndDestroyEvent(ctx.api, exec3_event);
+  EXPECT_EQ(ctx.ReadBuffer(out3_ptrs[0]), expected);
+  DestroyBuffer(ctx.api, out3_ptrs[0]);
+  DestroyBuffer(ctx.api, copy_args.buffer);
+
+  // 4. Failed wait event aborts execution and reports error on completion.
+  PJRT_Event* fail_gate = CreateEvent(ctx.api);
+  PJRT_ExecuteOptions fail_options = ctx.MakeValidExecuteOptions();
+  fail_options.wait_events = &fail_gate;
+  fail_options.num_wait_events = 1;
+
+  PJRT_Buffer* fail_out_ptrs[1] = {nullptr};
+  PJRT_Buffer** fail_out_lists[1] = {fail_out_ptrs};
+  PJRT_Event* fail_exec_event = nullptr;
+  PJRT_LoadedExecutable_Execute_Args fail_args =
+      ctx.MakeValidExecuteArgs(&fail_options, arg_lists, fail_out_lists);
+  fail_args.device_complete_events = &fail_exec_event;
+  ASSERT_EQ(ctx.api->PJRT_LoadedExecutable_Execute(&fail_args), nullptr);
+
+  SetEvent(ctx.api, fail_gate, PJRT_Error_Code_FAILED_PRECONDITION,
+           "wait failed");
+  DestroyEvent(ctx.api, fail_gate);
+
+  PJRT_Event_Await_Args await_fail{};
+  await_fail.struct_size = PJRT_Event_Await_Args_STRUCT_SIZE;
+  await_fail.event = fail_exec_event;
+  PJRT_Error* await_err = ctx.api->PJRT_Event_Await(&await_fail);
+  ASSERT_NE(await_err, nullptr);
+  std::string err_msg;
+  EXPECT_EQ(GetErrorCodeAndDestroy(ctx.api, await_err, &err_msg),
+            PJRT_Error_Code_INTERNAL);
+  EXPECT_NE(err_msg.find("wait failed"), std::string::npos) << err_msg;
+  DestroyEvent(ctx.api, fail_exec_event);
+  DestroyBuffer(ctx.api, fail_out_ptrs[0]);
+
+  // 4b. Already-ready failed wait_event propagates error at execution.
+  PJRT_Event* pre_failed_gate = CreateEvent(ctx.api);
+  SetEvent(ctx.api, pre_failed_gate, PJRT_Error_Code_FAILED_PRECONDITION,
+           "already failed");
+  PJRT_ExecuteOptions pre_fail_options = ctx.MakeValidExecuteOptions();
+  pre_fail_options.wait_events = &pre_failed_gate;
+  pre_fail_options.num_wait_events = 1;
+  PJRT_Buffer* pre_fail_out_ptrs[1] = {nullptr};
+  PJRT_Buffer** pre_fail_out_lists[1] = {pre_fail_out_ptrs};
+  PJRT_Event* pre_fail_exec_event = nullptr;
+  PJRT_LoadedExecutable_Execute_Args pre_fail_args = ctx.MakeValidExecuteArgs(
+      &pre_fail_options, arg_lists, pre_fail_out_lists);
+  pre_fail_args.device_complete_events = &pre_fail_exec_event;
+  ASSERT_EQ(ctx.api->PJRT_LoadedExecutable_Execute(&pre_fail_args), nullptr);
+  DestroyEvent(ctx.api, pre_failed_gate);
+
+  PJRT_Event_Await_Args await_pre_fail{};
+  await_pre_fail.struct_size = PJRT_Event_Await_Args_STRUCT_SIZE;
+  await_pre_fail.event = pre_fail_exec_event;
+  PJRT_Error* pre_fail_err = ctx.api->PJRT_Event_Await(&await_pre_fail);
+  ASSERT_NE(pre_fail_err, nullptr);
+  std::string pre_fail_msg;
+  EXPECT_EQ(GetErrorCodeAndDestroy(ctx.api, pre_fail_err, &pre_fail_msg),
+            PJRT_Error_Code_INTERNAL);
+  EXPECT_NE(pre_fail_msg.find("already failed"), std::string::npos)
+      << pre_fail_msg;
+  DestroyEvent(ctx.api, pre_fail_exec_event);
+  DestroyBuffer(ctx.api, pre_fail_out_ptrs[0]);
+
+  // 5. Invalid wait_events arguments are refused at issue.
+  PJRT_ExecuteOptions null_array_opts = ctx.MakeValidExecuteOptions();
+  null_array_opts.wait_events = nullptr;
+  null_array_opts.num_wait_events = 1;
+  PJRT_Buffer* err_out_ptrs[1] = {nullptr};
+  PJRT_Buffer** err_out_lists[1] = {err_out_ptrs};
+  PJRT_LoadedExecutable_Execute_Args null_array_args =
+      ctx.MakeValidExecuteArgs(&null_array_opts, arg_lists, err_out_lists);
+  PJRT_Error* err = ctx.api->PJRT_LoadedExecutable_Execute(&null_array_args);
+  ASSERT_NE(err, nullptr);
+  EXPECT_EQ(GetErrorCodeAndDestroy(ctx.api, err),
+            PJRT_Error_Code_INVALID_ARGUMENT);
+
+  PJRT_Event* null_elem = nullptr;
+  PJRT_ExecuteOptions null_elem_opts = ctx.MakeValidExecuteOptions();
+  null_elem_opts.wait_events = &null_elem;
+  null_elem_opts.num_wait_events = 1;
+  PJRT_LoadedExecutable_Execute_Args null_elem_args =
+      ctx.MakeValidExecuteArgs(&null_elem_opts, arg_lists, err_out_lists);
+  err = ctx.api->PJRT_LoadedExecutable_Execute(&null_elem_args);
+  ASSERT_NE(err, nullptr);
+  EXPECT_EQ(GetErrorCodeAndDestroy(ctx.api, err),
+            PJRT_Error_Code_INVALID_ARGUMENT);
+}
+
+TEST(PjRtCApiCpuTest, ExecuteOrdersByExecutionStreamId) {
+  CpuCApiTestContext ctx;
+  ASSERT_NO_FATAL_FAILURE(ctx.SetUp());
+
+  PJRT_Buffer* arg_ptrs[1] = {ctx.input_buffer};
+  PJRT_Buffer* const* arg_lists[1] = {arg_ptrs};
+  const std::array<float, 4> expected = {11.0f, 21.0f, 31.0f, 41.0f};
+
+  // Hold stream 1 behind an unset wait event.
+  PJRT_Event* stream1_gate = CreateEvent(ctx.api);
+  PJRT_ExecuteOptions s1_first_opts = ctx.MakeValidExecuteOptions();
+  s1_first_opts.execution_stream_id = 1;
+  s1_first_opts.wait_events = &stream1_gate;
+  s1_first_opts.num_wait_events = 1;
+
+  PJRT_Buffer* s1_out1[1] = {nullptr};
+  PJRT_Buffer** s1_out1_lists[1] = {s1_out1};
+  PJRT_Event* s1_ev1 = nullptr;
+  PJRT_LoadedExecutable_Execute_Args s1_args1 =
+      ctx.MakeValidExecuteArgs(&s1_first_opts, arg_lists, s1_out1_lists);
+  s1_args1.device_complete_events = &s1_ev1;
+  ASSERT_EQ(ctx.api->PJRT_LoadedExecutable_Execute(&s1_args1), nullptr);
+
+  // A second launch on stream 1 has no wait_events of its own, yet must wait
+  // for the earlier stream-1 launch.
+  PJRT_ExecuteOptions s1_second_opts = ctx.MakeValidExecuteOptions();
+  s1_second_opts.execution_stream_id = 1;
+
+  PJRT_Buffer* s1_out2[1] = {nullptr};
+  PJRT_Buffer** s1_out2_lists[1] = {s1_out2};
+  PJRT_Event* s1_ev2 = nullptr;
+  PJRT_LoadedExecutable_Execute_Args s1_args2 =
+      ctx.MakeValidExecuteArgs(&s1_second_opts, arg_lists, s1_out2_lists);
+  s1_args2.device_complete_events = &s1_ev2;
+  ASSERT_EQ(ctx.api->PJRT_LoadedExecutable_Execute(&s1_args2), nullptr);
+
+  // A launch on stream 2 completes without waiting for blocked stream 1.
+  PJRT_ExecuteOptions s2_opts = ctx.MakeValidExecuteOptions();
+  s2_opts.execution_stream_id = 2;
+
+  PJRT_Buffer* s2_out[1] = {nullptr};
+  PJRT_Buffer** s2_out_lists[1] = {s2_out};
+  PJRT_Event* s2_ev = nullptr;
+  PJRT_LoadedExecutable_Execute_Args s2_args =
+      ctx.MakeValidExecuteArgs(&s2_opts, arg_lists, s2_out_lists);
+  s2_args.device_complete_events = &s2_ev;
+  ASSERT_EQ(ctx.api->PJRT_LoadedExecutable_Execute(&s2_args), nullptr);
+
+  AwaitAndDestroyEvent(ctx.api, s2_ev);
+  EXPECT_EQ(ctx.ReadBuffer(s2_out[0]), expected);
+  DestroyBuffer(ctx.api, s2_out[0]);
+
+  // Stream 1's second launch is still blocked behind stream 1's first launch.
+  EXPECT_FALSE(IsEventReady(ctx.api, s1_ev1));
+  EXPECT_FALSE(IsEventReady(ctx.api, s1_ev2));
+
+  SetEvent(ctx.api, stream1_gate, PJRT_Error_Code_OK);
+  DestroyEvent(ctx.api, stream1_gate);
+
+  AwaitAndDestroyEvent(ctx.api, s1_ev1);
+  AwaitAndDestroyEvent(ctx.api, s1_ev2);
+  EXPECT_EQ(ctx.ReadBuffer(s1_out1[0]), expected);
+  EXPECT_EQ(ctx.ReadBuffer(s1_out2[0]), expected);
+  DestroyBuffer(ctx.api, s1_out1[0]);
+  DestroyBuffer(ctx.api, s1_out2[0]);
+}
+
+TEST(PjRtCApiCpuTest, ExecuteRejectsUnsupportedEngineTarget) {
+  CpuCApiTestContext ctx;
+  ASSERT_NO_FATAL_FAILURE(ctx.SetUp());
+
+  PJRT_Buffer* arg_ptrs[1] = {ctx.input_buffer};
+  PJRT_Buffer* const* arg_lists[1] = {arg_ptrs};
+
+  for (PJRT_EngineTarget target :
+       {PJRT_EngineTarget_kTensorCore, PJRT_EngineTarget_kSparseCore,
+        static_cast<PJRT_EngineTarget>(3)}) {
+    PJRT_ExecuteOptions options = ctx.MakeValidExecuteOptions();
+    options.engine_target = target;
+    PJRT_Buffer* out_ptrs[1] = {nullptr};
+    PJRT_Buffer** out_lists[1] = {out_ptrs};
+    PJRT_LoadedExecutable_Execute_Args args =
+        ctx.MakeValidExecuteArgs(&options, arg_lists, out_lists);
+    PJRT_Error* err = ctx.api->PJRT_LoadedExecutable_Execute(&args);
+    ASSERT_NE(err, nullptr);
+    EXPECT_EQ(GetErrorCodeAndDestroy(ctx.api, err),
+              PJRT_Error_Code_INVALID_ARGUMENT);
+    EXPECT_EQ(out_ptrs[0], nullptr);
+  }
+}
+
+TEST(PjRtCApiCpuTest, TruncatedStructSizeBackwardsCompatibility) {
+  CpuCApiTestContext ctx;
+  ASSERT_NO_FATAL_FAILURE(ctx.SetUp());
+
+  // 1. Old BufferFromHostBuffer_Args without execution_stream_id.
+  PJRT_Client_BufferFromHostBuffer_Args buf_args{};
+  buf_args.struct_size =
+      PJRT_STRUCT_SIZE(PJRT_Client_BufferFromHostBuffer_Args, buffer);
+  buf_args.client = ctx.client;
+  buf_args.data = ctx.host_input.data();
+  buf_args.type = PJRT_Buffer_Type_F32;
+  buf_args.dims = &ctx.dim;
+  buf_args.num_dims = 1;
+  buf_args.host_buffer_semantics =
+      PJRT_HostBufferSemantics_kImmutableOnlyDuringCall;
+  buf_args.device = ctx.device;
+  buf_args.execution_stream_id = 77;  // Must be ignored due to struct_size.
+  ASSERT_EQ(ctx.api->PJRT_Client_BufferFromHostBuffer(&buf_args), nullptr);
+  AwaitAndDestroyEvent(ctx.api, buf_args.done_with_host_buffer);
+  ASSERT_NE(buf_args.buffer, nullptr);
+
+  // 2. Old CreateUninitializedBuffer_Args without execution_stream_id.
+  PJRT_Client_CreateUninitializedBuffer_Args uninit_args{};
+  uninit_args.struct_size =
+      PJRT_STRUCT_SIZE(PJRT_Client_CreateUninitializedBuffer_Args, buffer);
+  uninit_args.client = ctx.client;
+  uninit_args.shape_dims = &ctx.dim;
+  uninit_args.shape_num_dims = 1;
+  uninit_args.shape_element_type = PJRT_Buffer_Type_F32;
+  uninit_args.device = ctx.device;
+  uninit_args.execution_stream_id = 88;  // Must be ignored due to struct_size.
+  ASSERT_EQ(ctx.api->PJRT_Client_CreateUninitializedBuffer(&uninit_args),
+            nullptr);
+  ASSERT_NE(uninit_args.buffer, nullptr);
+  DestroyBuffer(ctx.api, uninit_args.buffer);
+
+  // 3. Old PJRT_ExecuteOptions without v0.121 fields: trailing poisoned fields
+  // must be ignored so execution succeeds cleanly.
+  PJRT_ExecuteOptions old_options = ctx.MakeValidExecuteOptions();
+  old_options.struct_size =
+      PJRT_STRUCT_SIZE(PJRT_ExecuteOptions, num_custom_options);
+  old_options.execution_stream_id = 42;
+  old_options.wait_events = nullptr;
+  old_options.num_wait_events = 99;
+  old_options.engine_target = PJRT_EngineTarget_kSparseCore;
+
+  PJRT_Buffer* arg_ptrs[1] = {buf_args.buffer};
+  PJRT_Buffer* const* arg_lists[1] = {arg_ptrs};
+  PJRT_Buffer* out_ptrs[1] = {nullptr};
+  PJRT_Buffer** out_lists[1] = {out_ptrs};
+  PJRT_LoadedExecutable_Execute_Args exec_args =
+      ctx.MakeValidExecuteArgs(&old_options, arg_lists, out_lists);
+  ASSERT_EQ(ctx.api->PJRT_LoadedExecutable_Execute(&exec_args), nullptr);
+  const std::array<float, 4> expected = {11.0f, 21.0f, 31.0f, 41.0f};
+  EXPECT_EQ(ctx.ReadBuffer(out_ptrs[0]), expected);
+  DestroyBuffer(ctx.api, out_ptrs[0]);
+  DestroyBuffer(ctx.api, buf_args.buffer);
+
+  // 4. Null device and null memory are rejected cleanly with INVALID_ARGUMENT.
+  PJRT_Client_BufferFromHostBuffer_Args null_h2d = buf_args;
+  null_h2d.struct_size = PJRT_Client_BufferFromHostBuffer_Args_STRUCT_SIZE;
+  null_h2d.device = nullptr;
+  null_h2d.memory = nullptr;
+  null_h2d.buffer = nullptr;
+  null_h2d.done_with_host_buffer = nullptr;
+  PJRT_Error* err = ctx.api->PJRT_Client_BufferFromHostBuffer(&null_h2d);
+  ASSERT_NE(err, nullptr);
+  EXPECT_EQ(GetErrorCodeAndDestroy(ctx.api, err),
+            PJRT_Error_Code_INVALID_ARGUMENT);
+
+  PJRT_Client_CreateUninitializedBuffer_Args null_uninit = uninit_args;
+  null_uninit.struct_size =
+      PJRT_Client_CreateUninitializedBuffer_Args_STRUCT_SIZE;
+  null_uninit.device = nullptr;
+  null_uninit.memory = nullptr;
+  null_uninit.buffer = nullptr;
+  err = ctx.api->PJRT_Client_CreateUninitializedBuffer(&null_uninit);
+  ASSERT_NE(err, nullptr);
+  EXPECT_EQ(GetErrorCodeAndDestroy(ctx.api, err),
+            PJRT_Error_Code_INVALID_ARGUMENT);
 }
 
 }  // namespace

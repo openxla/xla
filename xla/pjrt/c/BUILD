@@ -910,6 +910,7 @@ xla_cc_test(
         "//xla:future",
         "//xla:shape_util",
         "//xla/pjrt:pjrt_common",
+        "//xla/pjrt:pjrt_executable",
         "//xla/pjrt/distributed:in_memory_key_value_store",
         "//xla/tsl/distributed_runtime:call_options",
         "//xla/tsl/lib/core:status_test_util",

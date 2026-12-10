@@ -746,6 +746,14 @@ class PjRtClient {
         "CreateUninitializedBuffer is not supported.");
   }
 
+  // Creates a buffer in the given memory space without initializing or copying
+  // any data, associated with `execution_stream_id` (0 for the default stream).
+  virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> CreateUninitializedBuffer(
+      const Shape& shape, PjRtMemorySpace* memory_space,
+      int64_t execution_stream_id) {
+    return CreateUninitializedBuffer(shape, memory_space);
+  }
+
   // Allocates a new buffer in `memory_space`, to be populated by an external
   // write. A null `device_layout` selects the default layout, and any layout in
   // `shape` is ignored.
@@ -988,6 +996,20 @@ class PjRtClient {
         "BufferFromHostBuffer with PjRtMemorySpace is not implemented on "
         "platform: ",
         platform_name()));
+  }
+
+  // Overload of BufferFromHostBuffer that associates the transfer with
+  // `execution_stream_id` (0 for the default stream).
+  virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> BufferFromHostBuffer(
+      const void* data, PrimitiveType type, absl::Span<int64_t const> dims,
+      std::optional<absl::Span<int64_t const>> byte_strides,
+      HostBufferSemantics host_buffer_semantics,
+      absl::AnyInvocable<void() &&> on_done_with_host_buffer,
+      PjRtMemorySpace* memory_space, const Layout* device_layout,
+      int64_t execution_stream_id) {
+    return BufferFromHostBuffer(
+        data, type, dims, byte_strides, host_buffer_semantics,
+        std::move(on_done_with_host_buffer), memory_space, device_layout);
   }
   virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> BufferFromHostBuffer(
       const void* data, PrimitiveType type, absl::Span<int64_t const> dims,

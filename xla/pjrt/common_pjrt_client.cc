@@ -3992,11 +3992,25 @@ absl::Status CommonPjRtLoadedExecutable::ExecutePrepare(
   // fails with OOM.
   launch_args.device = device;
   DeviceAndAssignment device_and_assign;
+  PjRtMemorySpace* default_memory_space_ptr = nullptr;
   if (absl::StatusOr<PjRtMemorySpace*> default_memory_space =
           device->default_memory_space();
       default_memory_space.ok()) {
+    default_memory_space_ptr = *default_memory_space;
     device_and_assign.default_memory_space =
-        (*default_memory_space)->ToCApiPtr();
+        default_memory_space_ptr->ToCApiPtr();
+  }
+  if (!options.wait_events.empty()) {
+    if (default_memory_space_ptr == nullptr) {
+      return InvalidArgument(
+          "Device %s has no default memory space for wait_events.",
+          device->DebugString());
+    }
+    for (size_t i = 0; i < options.wait_events.size(); ++i) {
+      if (!options.wait_events[i].IsValid()) {
+        return InvalidArgument("ExecuteOptions.wait_events[%u] is invalid.", i);
+      }
+    }
   }
   device_and_assign.local_device_id = device->local_device_id();
   device_and_assign.global_device_id = device->global_device_id();
@@ -4015,7 +4029,8 @@ absl::Status CommonPjRtLoadedExecutable::ExecutePrepare(
   // This also ensures that the returned `execute_event` dominates all inputs'
   // events, and thus output buffer only need to contain `execute_event` as the
   // single definition event.
-  launch_args.extra_deps.reserve(argument_handles.size());
+  launch_args.extra_deps.reserve(argument_handles.size() +
+                                 options.wait_events.size());
   launch_args.control_deps.reserve(argument_handles.size());
 
   bool is_error = false;
@@ -4087,6 +4102,17 @@ absl::Status CommonPjRtLoadedExecutable::ExecutePrepare(
       launch_args.executable,
       LoadRawExecutable(*effective_options, host_callback_idx, run_id,
                         std::move(device_and_assign), attempt));
+  for (const Future<>& wait_event : options.wait_events) {
+    // Already-succeeded wait events require no device-side wait; failed or
+    // pending events must propagate through `extra_deps`.
+    if (wait_event.IsKnownReady() && wait_event.Await().ok()) {
+      continue;
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        PjRtDeviceEventRef wait_device_event,
+        client()->CreateDeviceEvent(default_memory_space_ptr, wait_event));
+    launch_args.extra_deps.push_back(std::move(wait_device_event));
+  }
   launch_args.options = effective_options;
   launch_args.is_predetermined_error = is_error;
   launch_args.output_leaf_buffers = std::move(output_leaf_buffers);

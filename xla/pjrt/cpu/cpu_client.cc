@@ -1535,6 +1535,11 @@ CpuExecutableLoadState::LoadRawExecutable(
     tsl::AsyncValueRef<PjRtExecutable> executable,
     const ExecuteOptions& options, size_t host_callback_idx, xla::RunId run_id,
     DeviceAndAssignment device_and_assign, int attempt) {
+  if (options.engine_target != ExecuteOptions::EngineTarget::kDefault) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Unsupported engine_target '", options.engine_target,
+        "' for CPU execution; only the default engine target is supported."));
+  }
   auto result = std::make_unique<CpuPjRtRawLoadedExecutable>(run_id);
   result->executable_ = absl::down_cast<PjRtCpuExecutable*>(&executable.get());
   result->raw_client_ = raw_client_;

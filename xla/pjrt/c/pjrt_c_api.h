@@ -118,7 +118,7 @@ PJRT_DEFINE_STRUCT_TRAITS(PJRT_Extension_Base, next);
 // Changes include:
 // * Adding a new field to the PJRT_Api or argument structs
 // * Renaming a method or argument (doesn't affect ABI)
-#define PJRT_API_MINOR 120
+#define PJRT_API_MINOR 121
 
 // The plugin should set the major_version and minor_version of
 // PJRT_Api.pjrt_api_version to be the `PJRT_API_MAJOR` and `PJRT_API_MINOR` in
@@ -1134,8 +1134,12 @@ struct PJRT_Client_CreateUninitializedBuffer_Args {
   // Output device buffer. The caller is responsible for calling
   // PJRT_Buffer_Destroy.
   PJRT_Buffer* buffer;  // out
+
+  // Execution stream ID to associate with this allocation. Default is 0.
+  int64_t execution_stream_id;
 };
-PJRT_DEFINE_STRUCT_TRAITS(PJRT_Client_CreateUninitializedBuffer_Args, buffer);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_Client_CreateUninitializedBuffer_Args,
+                          execution_stream_id);
 
 typedef PJRT_Error* PJRT_Client_CreateUninitializedBuffer(
     PJRT_Client_CreateUninitializedBuffer_Args* args);
@@ -1260,8 +1264,12 @@ struct PJRT_Client_BufferFromHostBuffer_Args {
   // Output device buffer. The caller is responsible for calling
   // PJRT_Buffer_Destroy.
   PJRT_Buffer* buffer;  // out
+
+  // Execution stream ID to associate with this transfer. Default is 0.
+  int64_t execution_stream_id;
 };
-PJRT_DEFINE_STRUCT_TRAITS(PJRT_Client_BufferFromHostBuffer_Args, buffer);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_Client_BufferFromHostBuffer_Args,
+                          execution_stream_id);
 
 // Asynchronously copies a buffer stored on host to device memory.
 typedef PJRT_Error* PJRT_Client_BufferFromHostBuffer(
@@ -2005,6 +2013,13 @@ PJRT_DEFINE_STRUCT_TRAITS(PJRT_HloOutputCallbackInfo, num_operands);
 
 typedef struct PJRT_MultiSlice_Config PJRT_MultiSlice_Config;
 
+// Target execution engine for a launch or execution queue.
+typedef enum {
+  PJRT_EngineTarget_kDefault = 0,
+  PJRT_EngineTarget_kTensorCore = 1,
+  PJRT_EngineTarget_kSparseCore = 2,
+} PJRT_EngineTarget;
+
 struct PJRT_ExecuteOptions {
   size_t struct_size;
   PJRT_Extension_Base* extension_start;
@@ -2067,8 +2082,19 @@ struct PJRT_ExecuteOptions {
   // values if it needs to store them.
   const PJRT_NamedValue* custom_options;
   size_t num_custom_options;
+  // Identifies the series of executions that must execute in program order.
+  // Executions with different stream IDs may run concurrently. Default is 0.
+  int64_t execution_stream_id;
+  // Explicit events that must complete before this execution starts. The caller
+  // retains ownership of the array and each `PJRT_Event*`, which only need to
+  // remain valid for the duration of the Execute call.
+  PJRT_Event* const* wait_events;
+  size_t num_wait_events;
+  // Target execution engine for this launch. Default is
+  // `PJRT_EngineTarget_kDefault` (0).
+  PJRT_EngineTarget engine_target;
 };
-PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExecuteOptions, num_custom_options);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExecuteOptions, engine_target);
 
 struct PJRT_LoadedExecutable_Execute_Args {
   size_t struct_size;

@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
@@ -381,6 +382,38 @@ xla::PjRtClient::HostBufferSemantics ConvertFromPjRtHostBufferSemantics(
       return xla::PjRtClient::HostBufferSemantics::kImmutableZeroCopy;
     case PJRT_HostBufferSemantics::PJRT_HostBufferSemantics_kMutableZeroCopy:
       return xla::PjRtClient::HostBufferSemantics::kMutableZeroCopy;
+  }
+}
+
+absl::StatusOr<PJRT_EngineTarget> ConvertToPjRtEngineTarget(
+    xla::ExecuteOptions::EngineTarget engine_target) {
+  switch (engine_target) {
+    case xla::ExecuteOptions::EngineTarget::kDefault:
+      return PJRT_EngineTarget::PJRT_EngineTarget_kDefault;
+    case xla::ExecuteOptions::EngineTarget::kTensorCore:
+      return PJRT_EngineTarget::PJRT_EngineTarget_kTensorCore;
+    case xla::ExecuteOptions::EngineTarget::kSparseCore:
+      return PJRT_EngineTarget::PJRT_EngineTarget_kSparseCore;
+  }
+  return absl::InvalidArgumentError(
+      absl::StrCat("Unknown xla::ExecuteOptions::EngineTarget value: ",
+                   static_cast<int>(engine_target)));
+}
+
+absl::StatusOr<xla::ExecuteOptions::EngineTarget> ConvertFromPjRtEngineTarget(
+    PJRT_EngineTarget engine_target) {
+  int raw_target = 0;
+  std::memcpy(&raw_target, &engine_target, sizeof(engine_target));
+  switch (raw_target) {
+    case PJRT_EngineTarget::PJRT_EngineTarget_kDefault:
+      return xla::ExecuteOptions::EngineTarget::kDefault;
+    case PJRT_EngineTarget::PJRT_EngineTarget_kTensorCore:
+      return xla::ExecuteOptions::EngineTarget::kTensorCore;
+    case PJRT_EngineTarget::PJRT_EngineTarget_kSparseCore:
+      return xla::ExecuteOptions::EngineTarget::kSparseCore;
+    default:
+      return absl::InvalidArgumentError(
+          absl::StrCat("Unknown PJRT_EngineTarget value: ", raw_target));
   }
 }
 

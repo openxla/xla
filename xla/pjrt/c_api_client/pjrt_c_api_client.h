@@ -460,8 +460,12 @@ class PjRtCApiClient : public PjRtClient {
                            std::optional<CompileOptions> options,
                            const LoadOptions& load_options) override;
 
+  using PjRtClient::CreateUninitializedBuffer;
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> CreateUninitializedBuffer(
       const Shape& shape, PjRtMemorySpace* memory_space) override;
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> CreateUninitializedBuffer(
+      const Shape& shape, PjRtMemorySpace* memory_space,
+      int64_t execution_stream_id) override;
 
   absl::StatusOr<
       std::pair<std::unique_ptr<PjRtBuffer>, PjRtFulfillAliasBufferCallback>>
@@ -483,12 +487,20 @@ class PjRtCApiClient : public PjRtClient {
       std::optional<absl::Span<const std::optional<Layout>>> device_layouts,
       PjRtMemorySpace* memory_space) override;
 
+  using PjRtClient::BufferFromHostBuffer;
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> BufferFromHostBuffer(
       const void* data, PrimitiveType type, absl::Span<int64_t const> dims,
       std::optional<absl::Span<int64_t const>> byte_strides,
       HostBufferSemantics host_buffer_semantics,
       absl::AnyInvocable<void() &&> on_done_with_host_buffer,
       PjRtMemorySpace* memory_space, const Layout* device_layout) override;
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> BufferFromHostBuffer(
+      const void* data, PrimitiveType type, absl::Span<int64_t const> dims,
+      std::optional<absl::Span<int64_t const>> byte_strides,
+      HostBufferSemantics host_buffer_semantics,
+      absl::AnyInvocable<void() &&> on_done_with_host_buffer,
+      PjRtMemorySpace* memory_space, const Layout* device_layout,
+      int64_t execution_stream_id) override;
 
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> BufferFromHostLiteral(
       const LiteralSlice& literal, PjRtMemorySpace* memory_space,
@@ -602,7 +614,7 @@ class PjRtCApiClient : public PjRtClient {
       HostBufferSemantics host_buffer_semantics,
       absl::AnyInvocable<void() &&> on_done_with_host_buffer,
       std::variant<PjRtDevice*, PjRtMemorySpace*> device_or_memory,
-      const Layout* device_layout);
+      const Layout* device_layout, int64_t execution_stream_id);
 
   const PJRT_Api* c_api_;
   std::unique_ptr<PJRT_Client, ::pjrt::PJRT_ClientDeleter> c_client_;
@@ -999,6 +1011,11 @@ class PjRtCApiLoadedExecutable : public PjRtLoadedExecutable {
   absl::StatusOr<std::vector<PJRT_Buffer**>> InitializeOutputLists(
       std::vector<std::vector<PJRT_Buffer*>>& c_output_lists_storage) const;
 
+  struct WaitEventsStorage {
+    std::vector<PJRT_Event*> raw_events;
+    std::vector<std::shared_ptr<PJRT_Event>> owned_events;
+  };
+
   // Gets common Execute_Args for use in various Execute* functions.
   // device_complete_events in the return is set if the input
   // device_complete_events has value.
@@ -1012,7 +1029,8 @@ class PjRtCApiLoadedExecutable : public PjRtLoadedExecutable {
       std::vector<int64_t>& non_donatable_input_indices_storage,
       std::vector<int>& task_ids_storage,
       std::vector<int64_t>& incarnation_ids_storage,
-      std::vector<PJRT_NamedValue>& c_custom_options) const;
+      std::vector<PJRT_NamedValue>& c_custom_options,
+      WaitEventsStorage& wait_events_storage) const;
 
   absl::StatusOr<std::vector<std::unique_ptr<PjRtBuffer>>>
   ExecuteWithSingleDevice(absl::Span<PjRtBuffer* const> argument_handles,

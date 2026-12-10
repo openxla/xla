@@ -157,7 +157,7 @@ PjrtCApiTestBase::CreateBufferFromHostBufferArgs(
     const std::vector<float>& data, const xla::Shape& shape,
     const xla::PjRtClient::HostBufferSemantics host_buffer_semantics,
     PJRT_Device* device) {
-  PJRT_Client_BufferFromHostBuffer_Args args;
+  PJRT_Client_BufferFromHostBuffer_Args args{};
   args.struct_size = PJRT_Client_BufferFromHostBuffer_Args_STRUCT_SIZE;
   args.extension_start = nullptr;
 
@@ -230,7 +230,7 @@ PjrtCApiTestBase::create_buffer_from_data(const std::vector<float>& float_data,
 std::unique_ptr<PJRT_Buffer, ::pjrt::PJRT_BufferDeleter>
 PjrtCApiTestBase::create_uninitialized_buffer(const xla::Shape& shape,
                                               PJRT_Device* device) {
-  PJRT_Client_CreateUninitializedBuffer_Args args;
+  PJRT_Client_CreateUninitializedBuffer_Args args{};
   args.struct_size = PJRT_Client_CreateUninitializedBuffer_Args_STRUCT_SIZE;
   args.extension_start = nullptr;
   args.client = client_;
