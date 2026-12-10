@@ -2955,6 +2955,70 @@ TEST_F(BufferAssignmentTest, PresetAssignmentsRemapsHeapTraceBufferIds) {
 }
 
 TEST_F(BufferAssignmentTest,
+       PreservesAsyncReservationWhenRemappingPresetTrace) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule preset
+ENTRY main {
+  p = f32[100] parameter(0)
+  workspace = f32[100]{0:S(1)} negate(p)
+  outside = f32[100]{0:S(1)} abs(workspace)
+  ROOT result = f32[100] add(outside, p)
+}
+)"));
+  ASSERT_OK_AND_ASSIGN(
+      auto dataflow, HloDataflowAnalysis::Run(*module, /*ssa_form=*/true,
+                                              /*bitcast_defines_value=*/false));
+  auto* workspace = FindInstruction(module.get(), "workspace");
+  auto* outside = FindInstruction(module.get(), "outside");
+  for (bool nested_acquisitions : {false, true}) {
+    PresetAssignments preset;
+    auto* info = preset.assignment_information_for_space(1);
+    info->size = 800;
+    preset.add_chunk({workspace, {}},
+                     HeapSimulator::Chunk::FromOffsetSize(0, 400));
+    preset.add_chunk({outside, {}},
+                     HeapSimulator::Chunk::FromOffsetSize(400, 400));
+    auto add_lifetime = [&](HloInstruction* instruction) {
+      const auto id = dataflow->GetUniqueValueAt(instruction, {}).id();
+      info->buffer_id_to_position[id] = HloPosition{instruction, {}};
+      AddHeapTraceEvent(info, HeapSimulatorTrace::Event::ALLOC, id,
+                        instruction);
+      if (nested_acquisitions) {
+        AddHeapTraceEvent(info, HeapSimulatorTrace::Event::ALLOC, id,
+                          instruction);
+        AddHeapTraceEvent(info, HeapSimulatorTrace::Event::FREE, id,
+                          instruction);
+      }
+      AddHeapTraceEvent(info, HeapSimulatorTrace::Event::FREE, id, instruction);
+    };
+    HeapSimulatorTrace& original = info->heap_simulator_trace;
+    add_lifetime(outside);
+    auto* region = original.add_async_reservations();
+    region->set_size(400);
+    region->set_first_local_event(original.events_size());
+    add_lifetime(workspace);
+    region->set_local_event_count(original.events_size() -
+                                  region->first_local_event());
+    add_lifetime(outside);
+    region->set_end_event(original.events_size());
+
+    auto assignment = RunBufferAssignmentWithPresetAssignments(
+        module.get(), preset.ClonePresetAssignments());
+    BufferAssignmentProto proto = assignment->ToProto();
+    ASSERT_EQ(proto.heap_simulator_traces_size(), 1);
+    const auto& remapped = proto.heap_simulator_traces(0);
+    ASSERT_EQ(remapped.async_reservations_size(), 1);
+    EXPECT_EQ(remapped.async_reservations(0).first_local_event(), 2);
+    EXPECT_EQ(remapped.async_reservations(0).local_event_count(), 2);
+    EXPECT_EQ(remapped.async_reservations(0).end_event(), 6);
+    ASSERT_OK_AND_ASSIGN(auto peak, ComputePeakMemory(proto));
+    *proto.mutable_heap_simulator_traces(0) = original;
+    ASSERT_OK_AND_ASSIGN(auto original_peak, ComputePeakMemory(proto));
+    EXPECT_EQ(peak, original_peak);
+  }
+}
+
+TEST_F(BufferAssignmentTest,
        PresetAssignmentsRemapsWhilePhiHeapTraceBufferIds) {
   WhilePhiRemapTestModule tm = BuildWhilePhiRemapTestModule();
 
@@ -6316,6 +6380,131 @@ template <typename T>
 inline T ValueOrDie(absl::StatusOr<T> status) {
   CHECK(status.ok());
   return *status;
+}
+
+TEST(ComputePeakMemoryTest, AsyncReservationExcludesPaddingFromUnpaddedPeak) {
+  HloModuleProto hlo;
+  HloComputationProto* computation = hlo.add_computations();
+  BufferAssignmentProto proto;
+  HeapSimulatorTrace* trace = proto.add_heap_simulator_traces();
+  auto add_buffer = [&](int id, int padded, int unpadded) {
+    auto* buffer = proto.add_logical_buffers();
+    buffer->set_id(id);
+    buffer->mutable_defined_at()->set_instruction_id(id);
+    buffer->set_size(padded);
+    SetUnpaddedSize(computation, id, unpadded);
+  };
+  auto add_event = [&](HeapSimulatorTrace::Event::Kind kind, int id) {
+    auto* event = trace->add_events();
+    event->set_kind(kind);
+    event->set_buffer_id(id);
+  };
+  auto add_reservation = [&](int local_start, int end, int size) {
+    auto* reservation = trace->add_async_reservations();
+    reservation->set_first_local_event(local_start);
+    reservation->set_local_event_count(2);
+    reservation->set_end_event(end);
+    reservation->set_size(size);
+  };
+
+  add_buffer(1, /*padded=*/96, /*unpadded=*/65);
+  add_buffer(2, /*padded=*/48, /*unpadded=*/33);
+  add_buffer(3, /*padded=*/32, /*unpadded=*/32);
+  add_buffer(4, /*padded=*/128, /*unpadded=*/128);
+  // Preset remapping can give a local value the same ID as a live parent value.
+  add_event(HeapSimulatorTrace::Event::ALLOC, 1);
+  add_event(HeapSimulatorTrace::Event::ALLOC, 1);
+  add_event(HeapSimulatorTrace::Event::FREE, 1);
+  add_event(HeapSimulatorTrace::Event::ALLOC, 2);
+  add_event(HeapSimulatorTrace::Event::FREE, 2);
+  add_event(HeapSimulatorTrace::Event::ALLOC, 3);
+  add_event(HeapSimulatorTrace::Event::FREE, 3);
+  add_event(HeapSimulatorTrace::Event::FREE, 1);
+  add_event(HeapSimulatorTrace::Event::ALLOC, 4);
+  add_event(HeapSimulatorTrace::Event::FREE, 4);
+  add_reservation(/*local_start=*/1, /*end=*/6, /*size=*/128);
+  add_reservation(/*local_start=*/3, /*end=*/7, /*size=*/64);
+
+  // Both regions are live when buffer 3 is allocated. Buffer 4 is allocated
+  // after they end and must be counted on its own.
+  ASSERT_OK_AND_ASSIGN(PeakMemorySizes peak,
+                       ComputePeakMemorySizes(proto, hlo));
+  EXPECT_EQ(peak.padded, 96 + 128 + 64 + 32);
+  EXPECT_EQ(peak.unpadded, 65 + 65 + 33 + 32);
+}
+
+TEST(ComputePeakMemoryTest, RejectsReservationEndingInsideLocalEvents) {
+  BufferAssignmentProto proto;
+  HeapSimulatorTrace* trace = proto.add_heap_simulator_traces();
+  auto* buffer = proto.add_logical_buffers();
+  buffer->set_id(1);
+  buffer->set_size(1);
+  for (int i = 0; i < 2; ++i) {
+    auto* alloc = trace->add_events();
+    alloc->set_kind(HeapSimulatorTrace::Event::ALLOC);
+    alloc->set_buffer_id(1);
+    auto* free = trace->add_events();
+    free->set_kind(HeapSimulatorTrace::Event::FREE);
+    free->set_buffer_id(1);
+    auto* reservation = trace->add_async_reservations();
+    reservation->set_first_local_event(2 * i);
+    reservation->set_local_event_count(2);
+    reservation->set_end_event(4);
+    reservation->set_size(1);
+  }
+  // An end at the next region's start or the final boundary is allowed.
+  trace->mutable_async_reservations(0)->set_end_event(2);
+  ASSERT_OK_AND_ASSIGN(const int64_t first_peak, ComputePeakMemory(proto));
+  EXPECT_EQ(first_peak, 1);
+  trace->mutable_async_reservations(0)->set_end_event(4);
+  ASSERT_OK_AND_ASSIGN(const int64_t last_peak, ComputePeakMemory(proto));
+  EXPECT_EQ(last_peak, 2);
+
+  trace->mutable_async_reservations(0)->set_end_event(3);
+  EXPECT_THAT(
+      ComputePeakMemory(proto),
+      absl_testing::StatusIs(absl::StatusCode::kInternal,
+                             HasSubstr("ends inside a local event range")));
+}
+
+TEST(ComputePeakMemoryTest, PaddedOnlyValidatesLocalBufferReferences) {
+  BufferAssignmentProto proto;
+  auto* buffer = proto.add_logical_buffers();
+  buffer->set_id(1);
+  buffer->set_size(1);
+  auto* trace = proto.add_heap_simulator_traces();
+  auto* event = trace->add_events();
+  event->set_kind(HeapSimulatorTrace::Event::ALLOC);
+  event->set_buffer_id(2);
+  auto* free = trace->add_events();
+  free->set_kind(HeapSimulatorTrace::Event::FREE);
+  free->set_buffer_id(1);
+  auto* reservation = trace->add_async_reservations();
+  reservation->set_first_local_event(0);
+  reservation->set_local_event_count(2);
+  reservation->set_end_event(2);
+  reservation->set_size(8);
+
+  EXPECT_THAT(ComputePeakMemory(proto),
+              absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                     HasSubstr("unknown buffer_id 2")));
+  event->set_kind(HeapSimulatorTrace::Event::SHARE_WITH);
+  event->set_buffer_id(1);
+  event->set_share_with_canonical_id(3);
+  EXPECT_THAT(
+      ComputePeakMemory(proto),
+      absl_testing::StatusIs(absl::StatusCode::kInternal,
+                             HasSubstr("unknown share_with_canonical_id 3")));
+
+  event->set_share_with_canonical_id(1);
+  EXPECT_THAT(ComputePeakMemory(proto),
+              absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                     HasSubstr("creates self-sharing")));
+
+  event->set_kind(HeapSimulatorTrace::Event::ALLOC);
+  event->clear_share_with_canonical_id();
+  ASSERT_OK_AND_ASSIGN(const int64_t peak, ComputePeakMemory(proto));
+  EXPECT_EQ(peak, 8);
 }
 
 TEST(ComputePeakMemoryTest, SimpleAllocation) {
