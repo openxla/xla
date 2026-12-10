@@ -23,6 +23,7 @@ limitations under the License.
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -30,7 +31,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "Eigen/Core"
 #include "absl/algorithm/container.h"
 #include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
@@ -41,9 +41,9 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "Eigen/Core"
 #include "rocm/include/miopen/miopen.h"
 #include "rocm/rocm_config.h"
-#include "tsl/platform/hash.h"
 #include "xla/stream_executor/activate_context.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_allocator.h"
@@ -62,6 +62,7 @@ limitations under the License.
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/util/determinism.h"
 #include "xla/tsl/util/env_var.h"
+#include "tsl/platform/hash.h"
 
 namespace {
 
@@ -228,7 +229,7 @@ class MIOpenHandle {
  public:
   // Takes ownership of the executor context and the lock to access MIOpen
   // using handle.
-  MIOpenHandle(StreamExecutor* executor, std::unique_ptr<absl::MutexLock> lock,
+  MIOpenHandle(StreamExecutor* executor, std::unique_lock<absl::Mutex> lock,
                miopenHandle_t handle)
       : context_(executor->Activate()),
         lock_(std::move(lock)),
@@ -240,7 +241,7 @@ class MIOpenHandle {
 
  private:
   std::unique_ptr<ActivateContext> context_;
-  std::unique_ptr<absl::MutexLock> lock_;
+  std::unique_lock<absl::Mutex> lock_;
   miopenHandle_t handle_;  // Not owned.
 };
 
@@ -425,7 +426,7 @@ class MIOpenAccess {
   // therefore a bad idea (performance wise) to call any MIOpen APIs that
   // enqueue work in the stream.
   MIOpenHandle GetHandle(StreamExecutor* executor, Stream* stream) {
-    auto lock = std::make_unique<absl::MutexLock>(&mutex_);
+    std::unique_lock<absl::Mutex> lock(mutex_);
     mutex_.AssertHeld();
     hipStream_t hip_stream =
         stream ? static_cast<hipStream_t>(
@@ -3710,36 +3711,6 @@ absl::Status MIOpenSupport::DoBatchNormalizationBackwardImpl(
   return absl::OkStatus();
 }
 
-absl::Status MIOpenSupport::DoFusedConvolve(
-    Stream* stream, dnn::DataType input_type, dnn::DataType side_input_type,
-    dnn::DataType bias_type, dnn::DataType output_type,
-    const dnn::BatchDescriptor& conv_input_descriptor,
-    DeviceAddressBase conv_input_data, double conv_input_scale,
-    const dnn::FilterDescriptor& filter_descriptor,
-    DeviceAddressBase filter_data,
-    const dnn::ConvolutionDescriptor& convolution_descriptor,
-    DeviceAddressBase side_input_data, double side_input_scale,
-    const dnn::BatchDescriptor& bias_descriptor, DeviceAddressBase biases,
-    dnn::ActivationMode activation_mode,
-    const dnn::BatchDescriptor& output_descriptor,
-    DeviceAddressBase output_data, ScratchAllocator* scratch_allocator,
-    const dnn::AlgorithmConfig& algorithm_config,
-    dnn::ProfileResult* output_profile_result) {
-  return absl::UnimplementedError("fused convolve not implemented yet");
-}
-
-bool MIOpenSupport::DoTransformTensor(Stream* stream,
-                                      const dnn::BatchDescriptor& input_desc,
-                                      dnn::DataType input_type,
-                                      const DeviceAddressBase& input_data,
-                                      const dnn::BatchDescriptor& output_desc,
-                                      dnn::DataType output_type, float scale,
-                                      DeviceAddressBase* output_data) {
-  // ROCM TODO implement this operation
-  LOG(ERROR) << "transform tensor not implemented yet";
-  return false;
-}
-
 absl::Status MIOpenSupport::DoPoolForward(
     dnn::DataType element_type, Stream* stream,
     const dnn::PoolingDescriptor& pooling_dimensions,
@@ -4148,7 +4119,8 @@ class RocmFusedConvRunner : public dnn::FusedConvRunner {
             stream_executor::gpu::ToString(status));
       }
 
-      constexpr bool miopenFusionPlanGetWorkSpaceSize_is_broken = true;
+      constexpr bool miopenFusionPlanGetWorkSpaceSize_is_broken =
+          TF_ROCM_VERSION < 71400;
 
       if (miopenFusionPlanGetWorkSpaceSize_is_broken) {
         return absl::InternalError("Cannot reliably query workspace size");
