@@ -58,7 +58,7 @@ class CuDnnFusionCompiler : public HloModulePass {
       const HloFusionInstruction& hlo);
 
   // Returns candidate cuDNN execution plan IDs for `hlo`, at most
-  // `debug_options.xla_gpu_cudnn_gemm_max_plans()` of them. When
+  // `debug_options.xla_gpu_cudnn_max_plans()` of them. When
   // `debug_options.xla_gpu_use_runtime_fusion()` is false and no engine filter
   // (determinism, TF32 off, command buffer, tensor IR) is active, only the
   // top-ranked runtime-compiled plan is kept.

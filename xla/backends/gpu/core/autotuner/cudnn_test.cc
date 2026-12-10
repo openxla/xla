@@ -471,7 +471,7 @@ TEST_F(CudnnBackendTest,
       *hlo_module->entry_computation()->root_instruction();
 
   DebugOptions debug_options = debug_options_;
-  debug_options.set_xla_gpu_cudnn_gemm_max_plans(5);
+  debug_options.set_xla_gpu_cudnn_max_plans(5);
   debug_options.set_xla_gpu_use_runtime_fusion(false);
   CudnnBackend capped_backend(stream_executor_, &debug_options, &compiler_,
                               &target_config_);

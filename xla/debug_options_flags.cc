@@ -515,7 +515,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   // xprof with command buffers.
   opts.set_xla_enable_command_buffers_during_profiling(false);
 
-  opts.set_xla_gpu_cudnn_gemm_max_plans(5);
+  opts.set_xla_gpu_cudnn_max_plans(5);
 
   opts.set_xla_gpu_pgle_accuracy_checker(
       DebugOptions::PGLE_STRICTNESS_LEVEL_WARN);
@@ -3519,11 +3519,11 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "op-by-op mode."));
 
     flag_list->push_back(tsl::Flag(
-        "xla_gpu_cudnn_gemm_max_plans",
-        int32_setter_for(&DebugOptions::set_xla_gpu_cudnn_gemm_max_plans),
-        debug_options->xla_gpu_cudnn_gemm_max_plans(),
+        "xla_gpu_cudnn_max_plans",
+        int32_setter_for(&DebugOptions::set_xla_gpu_cudnn_max_plans),
+        debug_options->xla_gpu_cudnn_max_plans(),
         "Limit for the number of kernel configurations (plans) to use during "
-        "autotuning of cuDNN GEMM fusions."));
+        "autotuning of cuDNN fusions."));
 
     flag_list->push_back(tsl::Flag(
         "xla_gpu_cudnn_deviceless_compilation_mode",
