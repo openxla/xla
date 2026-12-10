@@ -69,11 +69,6 @@ class DirectAllReduceThunk : public AllReduceReduceScatterThunkBase {
 
   bool RequiresRendezvous() const override { return true; }
 
-  absl::StatusOr<bool> SupportsLaunchCompletion(
-      const ExecuteParams& params) const override {
-    return !buffers().empty();
-  }
-
   // Set once the thunk has been handed a launch event.
   std::atomic<bool> received_launch_event_{false};
 
@@ -348,8 +343,13 @@ static absl::Status RunWithLaunchEvent(
       executor->GetOrConstructResource<LaunchEventPool>(executor));
   params.launch_ordering = &launch_ordering;
 
+  // Only communicators that support launch completion take a launch event.
+  ABSL_ASSIGN_OR_RETURN(bool supports_launch_completion,
+                        thunk->SupportsLaunchCompletion(params));
+
   ABSL_RETURN_IF_ERROR(ExecuteOnStreamAndBlock(*thunk, params));
-  if (!thunk->received_launch_event_.load(std::memory_order_acquire)) {
+  if (supports_launch_completion &&
+      !thunk->received_launch_event_.load(std::memory_order_acquire)) {
     return absl::InternalError("Thunk was not handed a launch event");
   }
   ABSL_RETURN_IF_ERROR(slot.stream->BlockHostUntilDone());
