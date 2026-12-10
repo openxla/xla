@@ -61,6 +61,7 @@ limitations under the License.
 #include "xla/layout_util.h"
 #include "xla/literal_util.h"
 #include "xla/service/buffer_value.h"
+#include "xla/service/hlo_buffer.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -1295,12 +1296,317 @@ TEST_F(WhileCopyInsertionTest,
       module->entry_computation()->root_instruction()->operand(0)->operand(0);
   const HloInstruction* init = while_hlo->operand(0);
   ASSERT_EQ(init->opcode(), HloOpcode::kTuple);
-  EXPECT_THAT(through_rewraps(init->operand(0)), op::Negate());
+  const HloInstruction* copy0 = through_rewraps(init->operand(0));
+  ASSERT_THAT(copy0, op::Copy());
+  EXPECT_THAT(through_rewraps(copy0->operand(0)), op::Negate());
   EXPECT_THAT(through_rewraps(init->operand(1)),
               op::GetTupleElement(op::While()));
   const HloInstruction* copy = through_rewraps(init->operand(2));
   ASSERT_THAT(copy, op::Copy());
   EXPECT_THAT(through_rewraps(copy->operand(0)), op::Broadcast());
+}
+
+TEST_F(WhileCopyInsertionTest,
+       DisableWhileLoopCopiesSharedConstantScalarAcrossLoops) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule SharedConstantScalarAcrossLoops
+%cond1 (s: (s32[], s32[])) -> pred[] {
+  %s = (s32[], s32[]) parameter(0)
+  %i = s32[] get-tuple-element(%s), index=0
+  %lim = s32[] constant(4)
+  ROOT %cmp = pred[] compare(%i, %lim), direction=LT
+}
+%body1 (s: (s32[], s32[])) -> (s32[], s32[]) {
+  %s = (s32[], s32[]) parameter(0)
+  %i = s32[] get-tuple-element(%s), index=0
+  %a = s32[] get-tuple-element(%s), index=1
+  %one = s32[] constant(1)
+  %i_next = s32[] add(%i, %one)
+  %a_next = s32[] add(%a, %i)
+  ROOT %out = (s32[], s32[]) tuple(%i_next, %a_next)
+}
+%cond2 (s: (s32[], s32[])) -> pred[] {
+  %s = (s32[], s32[]) parameter(0)
+  %i = s32[] get-tuple-element(%s), index=0
+  %lim = s32[] constant(4)
+  ROOT %cmp = pred[] compare(%i, %lim), direction=LT
+}
+%body2 (s: (s32[], s32[])) -> (s32[], s32[]) {
+  %s = (s32[], s32[]) parameter(0)
+  %i = s32[] get-tuple-element(%s), index=0
+  %a = s32[] get-tuple-element(%s), index=1
+  %one = s32[] constant(1)
+  %i_next = s32[] add(%i, %one)
+  %a_next = s32[] add(%a, %i)
+  ROOT %out = (s32[], s32[]) tuple(%i_next, %a_next)
+}
+ENTRY %main (x: s32[]) -> (s32[], s32[]) {
+  %x = s32[] parameter(0)
+  %c0 = s32[] constant(0)
+  %init1 = (s32[], s32[]) tuple(%c0, %x)
+  %w1 = (s32[], s32[]) while(%init1), condition=%cond1, body=%body1,
+      frontend_attributes={xla_disable_while_loop_copies="true"}
+  %a1 = s32[] get-tuple-element(%w1), index=1
+  %init2 = (s32[], s32[]) tuple(%c0, %a1)
+  %w2 = (s32[], s32[]) while(%init2), condition=%cond2, body=%body2,
+      frontend_attributes={xla_disable_while_loop_copies="true"}
+  %a2 = s32[] get-tuple-element(%w2), index=1
+  ROOT %res = (s32[], s32[]) tuple(%a2, %c0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  InsertCopies(module.get());
+
+  ASSERT_OK_AND_ASSIGN(auto alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  const HloBuffer& c0 =
+      alias_analysis->GetUniqueBufferAt(FindInstruction(module.get(), "c0"));
+  const HloBuffer& w1 = alias_analysis->GetUniqueBufferAt(
+      FindInstruction(module.get(), "w1"), {0});
+  const HloBuffer& w2 = alias_analysis->GetUniqueBufferAt(
+      FindInstruction(module.get(), "w2"), {0});
+  const HloBuffer& root_c0 = alias_analysis->GetUniqueBufferAt(
+      module->entry_computation()->root_instruction(), {1});
+  EXPECT_NE(c0.id(), w1.id());
+  EXPECT_NE(c0.id(), w2.id());
+  EXPECT_NE(w1.id(), w2.id());
+  EXPECT_NE(root_c0.id(), w1.id());
+  EXPECT_NE(root_c0.id(), w2.id());
+  EXPECT_EQ(CountCopies(*module->GetComputationWithName("body1")), 0);
+  EXPECT_EQ(CountCopies(*module->GetComputationWithName("body2")), 0);
+}
+
+TEST_F(WhileCopyInsertionTest,
+       DisableWhileLoopCopiesBareComputedScalarWhileSharedWithRoot) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule BareComputedScalarWhile
+%cond (i: s32[]) -> pred[] {
+  %i = s32[] parameter(0)
+  %lim = s32[] constant(4)
+  ROOT %cmp = pred[] compare(%i, %lim), direction=LT
+}
+%body (i: s32[]) -> s32[] {
+  %i = s32[] parameter(0)
+  %one = s32[] constant(1)
+  ROOT %i_next = s32[] add(%i, %one)
+}
+ENTRY %main (p0: s32[], p1: s32[]) -> (s32[], s32[]) {
+  %p0 = s32[] parameter(0)
+  %p1 = s32[] parameter(1)
+  %start = s32[] add(%p0, %p1)
+  %loop = s32[] while(%start), condition=%cond, body=%body,
+      frontend_attributes={xla_disable_while_loop_copies="true"}
+  ROOT %res = (s32[], s32[]) tuple(%loop, %start)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  InsertCopies(module.get());
+
+  ASSERT_OK_AND_ASSIGN(auto alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  const HloBuffer& loop =
+      alias_analysis->GetUniqueBufferAt(FindInstruction(module.get(), "loop"));
+  EXPECT_NE(
+      alias_analysis->GetUniqueBufferAt(FindInstruction(module.get(), "start"))
+          .id(),
+      loop.id());
+  EXPECT_NE(alias_analysis
+                ->GetUniqueBufferAt(
+                    module->entry_computation()->root_instruction(), {1})
+                .id(),
+            loop.id());
+}
+
+TEST_F(WhileCopyInsertionTest, DisableWhileLoopCopiesNestedLoopLocalConstant) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule NestedLoopLocalConstant
+%inner_cond (i: s32[]) -> pred[] {
+  %i = s32[] parameter(0)
+  %lim = s32[] constant(4)
+  ROOT %cmp = pred[] compare(%i, %lim), direction=LT
+}
+%inner_body (i: s32[]) -> s32[] {
+  %i = s32[] parameter(0)
+  %one = s32[] constant(1)
+  ROOT %i_next = s32[] add(%i, %one)
+}
+%outer_cond (s: (s32[], s32[])) -> pred[] {
+  %s = (s32[], s32[]) parameter(0)
+  %o = s32[] get-tuple-element(%s), index=0
+  %lim = s32[] constant(3)
+  ROOT %cmp = pred[] compare(%o, %lim), direction=LT
+}
+%outer_body (s: (s32[], s32[])) -> (s32[], s32[]) {
+  %s = (s32[], s32[]) parameter(0)
+  %o = s32[] get-tuple-element(%s), index=0
+  %acc = s32[] get-tuple-element(%s), index=1
+  %c0_inner = s32[] constant(0)
+  %inner = s32[] while(%c0_inner), condition=%inner_cond, body=%inner_body,
+      frontend_attributes={xla_disable_while_loop_copies="true"}
+  %acc_next = s32[] add(%acc, %inner)
+  %one = s32[] constant(1)
+  %o_next = s32[] add(%o, %one)
+  ROOT %out = (s32[], s32[]) tuple(%o_next, %acc_next)
+}
+ENTRY %main () -> s32[] {
+  %c0 = s32[] constant(0)
+  %init = (s32[], s32[]) tuple(%c0, %c0)
+  %outer = (s32[], s32[]) while(%init), condition=%outer_cond, body=%outer_body,
+      frontend_attributes={xla_disable_while_loop_copies="true"}
+  ROOT %res = s32[] get-tuple-element(%outer), index=1
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  InsertCopies(module.get());
+
+  ASSERT_OK_AND_ASSIGN(auto alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  const HloInstruction* inner = FindInstruction(module.get(), "inner");
+  // c0_inner must still be copied so later outer iterations start at 0.
+  EXPECT_NE(alias_analysis
+                ->GetUniqueBufferAt(FindInstruction(module.get(), "c0_inner"))
+                .id(),
+            alias_analysis->GetUniqueBufferAt(inner).id());
+  EXPECT_THAT(inner->operand(0), op::Copy(op::Constant()));
+}
+
+TEST_F(WhileCopyInsertionTest,
+       DisableWhileLoopCopiesPrologueAsyncStartAndUpdateScalars) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule PrologueAsyncStartAndUpdateScalars
+%ds (b: f32[8,8], r: s32[], c: s32[]) -> f32[4,4] {
+  %b = f32[8,8] parameter(0)
+  %r = s32[] parameter(1)
+  %c = s32[] parameter(2)
+  ROOT %out = f32[4,4] dynamic-slice(%b, %r, %c), dynamic_slice_sizes={4,4}
+}
+%Body (s: (s32[], f32[8,8], s32[], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]))) ->
+      (s32[], f32[8,8], s32[], ((f32[8,8], s32[], s32[]), f32[4,4], s32[])) {
+  %s = (s32[], f32[8,8], s32[], ((f32[8,8], s32[], s32[]), f32[4,4], s32[])) parameter(0)
+  %i = s32[] get-tuple-element(%s), index=0
+  %buf = f32[8,8] get-tuple-element(%s), index=1
+  %col = s32[] get-tuple-element(%s), index=2
+  %tok = ((f32[8,8], s32[], s32[]), f32[4,4], s32[]) get-tuple-element(%s), index=3
+  %slice = f32[4,4] async-done(%tok)
+  %one = s32[] constant(1)
+  %next_i = s32[] add(%i, %one)
+  %next_s = ((f32[8,8], s32[], s32[]), f32[4,4], s32[])
+      async-start(%buf, %next_i, %col), calls=%ds
+  %next_tok = ((f32[8,8], s32[], s32[]), f32[4,4], s32[]) async-update(%next_s)
+  ROOT %out = (s32[], f32[8,8], s32[], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]))
+      tuple(%next_i, %buf, %col, %next_tok)
+}
+%Cond (s: (s32[], f32[8,8], s32[], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]))) -> pred[] {
+  %s = (s32[], f32[8,8], s32[], ((f32[8,8], s32[], s32[]), f32[4,4], s32[])) parameter(0)
+  %i = s32[] get-tuple-element(%s), index=0
+  %lim = s32[] constant(4)
+  ROOT %cmp = pred[] compare(%i, %lim), direction=LT
+}
+ENTRY %main (buf: f32[8,8]) -> (s32[], s32[]) {
+  %buf = f32[8,8] parameter(0)
+  %row0 = s32[] constant(0)
+  %col_zero = s32[] constant(0)
+  %prologue_start = ((f32[8,8], s32[], s32[]), f32[4,4], s32[])
+      async-start(%buf, %row0, %col_zero), calls=%ds
+  %prologue = ((f32[8,8], s32[], s32[]), f32[4,4], s32[]) async-update(%prologue_start)
+  %init = (s32[], f32[8,8], s32[], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]))
+      tuple(%row0, %buf, %col_zero, %prologue)
+  %while = (s32[], f32[8,8], s32[], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]))
+      while(%init), condition=%Cond, body=%Body,
+      frontend_attributes={xla_disable_while_loop_copies="true"}
+  %out_i = s32[] get-tuple-element(%while), index=0
+  ROOT %res = (s32[], s32[]) tuple(%out_i, %row0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  InsertCopies(module.get());
+
+  ASSERT_OK_AND_ASSIGN(auto alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  const HloInstruction* prologue_start =
+      FindInstruction(module.get(), "prologue_start");
+  const HloInstruction* next_i = FindInstruction(module.get(), "next_i");
+  // Copy modified row0, leave unmodified col_zero alone.
+  EXPECT_THAT(prologue_start->operand(1), op::Copy(op::Constant()));
+  EXPECT_EQ(prologue_start->operand(2),
+            FindInstruction(module.get(), "col_zero"));
+  EXPECT_NE(
+      alias_analysis->GetUniqueBufferAt(FindInstruction(module.get(), "row0"))
+          .id(),
+      alias_analysis->GetUniqueBufferAt(next_i).id());
+  EXPECT_EQ(CountCopies(*module->GetComputationWithName("Body")), 0);
+}
+
+TEST_F(WhileCopyInsertionTest,
+       DisableWhileLoopCopiesDeeplyNestedScalarCollectivePermuteStart) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule NestedTupleScalarCollectivePermuteStart
+%Body (s: (s32[], (s32[], ((f32[], f32[]))))) ->
+      (s32[], (s32[], ((f32[], f32[])))) {
+  %s = (s32[], (s32[], ((f32[], f32[])))) parameter(0)
+  %i = s32[] get-tuple-element(%s), index=0
+  %w1 = (s32[], ((f32[], f32[]))) get-tuple-element(%s), index=1
+  %sib = s32[] get-tuple-element(%w1), index=0
+  %w2 = ((f32[], f32[])) get-tuple-element(%w1), index=1
+  %cp_tok = (f32[], f32[]) get-tuple-element(%w2), index=0
+  %done = f32[] collective-permute-done(%cp_tok)
+  %one = s32[] constant(1)
+  %next_i = s32[] add(%i, %one)
+  %next_sib = s32[] add(%sib, %one)
+  %f1 = f32[] constant(1.0)
+  %next_val = f32[] add(%done, %f1)
+  %next_cp = (f32[], f32[]) collective-permute-start(%next_val),
+      source_target_pairs={{0,1}}
+  %next_w2 = ((f32[], f32[])) tuple(%next_cp)
+  %next_w1 = (s32[], ((f32[], f32[]))) tuple(%next_sib, %next_w2)
+  ROOT %out = (s32[], (s32[], ((f32[], f32[])))) tuple(%next_i, %next_w1)
+}
+%Cond (s: (s32[], (s32[], ((f32[], f32[]))))) -> pred[] {
+  %s = (s32[], (s32[], ((f32[], f32[])))) parameter(0)
+  %i = s32[] get-tuple-element(%s), index=0
+  %lim = s32[] constant(4)
+  ROOT %cmp = pred[] compare(%i, %lim), direction=LT
+}
+ENTRY %main (x: f32[]) -> (f32[], s32[], f32[], s32[]) {
+  %x = f32[] parameter(0)
+  %c0 = s32[] constant(0)
+  %prologue = (f32[], f32[]) collective-permute-start(%x),
+      source_target_pairs={{0,1}}
+  %w2 = ((f32[], f32[])) tuple(%prologue)
+  %w1 = (s32[], ((f32[], f32[]))) tuple(%c0, %w2)
+  %init = (s32[], (s32[], ((f32[], f32[])))) tuple(%c0, %w1)
+  %while = (s32[], (s32[], ((f32[], f32[])))) while(%init),
+      condition=%Cond, body=%Body,
+      frontend_attributes={xla_disable_while_loop_copies="true"}
+  %out_w1 = (s32[], ((f32[], f32[]))) get-tuple-element(%while), index=1
+  %out_sib = s32[] get-tuple-element(%out_w1), index=0
+  %out_w2 = ((f32[], f32[])) get-tuple-element(%out_w1), index=1
+  %out_tok = (f32[], f32[]) get-tuple-element(%out_w2), index=0
+  %final_done = f32[] collective-permute-done(%out_tok)
+  ROOT %res = (f32[], s32[], f32[], s32[]) tuple(%final_done, %out_sib, %x, %c0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  CopyInsertion copy_insertion(&alias_info_);
+  ASSERT_OK(copy_insertion.Run(module.get()).status());
+  ASSERT_OK(verifier().Run(module.get()).status());
+
+  ASSERT_OK_AND_ASSIGN(auto alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  const HloInstruction* while_hlo = FindInstruction(module.get(), "while");
+  EXPECT_EQ(FindInstruction(module.get(), "prologue")->user_count(), 1);
+  EXPECT_NE(
+      alias_analysis->GetUniqueBufferAt(FindInstruction(module.get(), "x"))
+          .id(),
+      alias_analysis
+          ->GetUniqueBufferAt(FindInstruction(module.get(), "next_val"))
+          .id());
+  const HloBuffer& c0 =
+      alias_analysis->GetUniqueBufferAt(FindInstruction(module.get(), "c0"));
+  EXPECT_NE(c0.id(), alias_analysis->GetUniqueBufferAt(while_hlo, {0}).id());
+  EXPECT_NE(c0.id(), alias_analysis->GetUniqueBufferAt(while_hlo, {1, 0}).id());
+  EXPECT_NE(alias_analysis->GetUniqueBufferAt(while_hlo, {0}).id(),
+            alias_analysis->GetUniqueBufferAt(while_hlo, {1, 0}).id());
 }
 
 // Tests Copy Insertion when a while feeds another while
