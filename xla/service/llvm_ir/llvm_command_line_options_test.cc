@@ -17,11 +17,16 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/Debug.h"
+#include "llvm/Support/raw_ostream.h"
+#include "xla/tsl/platform/env.h"
 
 namespace xla::llvm_ir {
 namespace {
@@ -89,6 +94,37 @@ TEST(LLVMCommandLineOptionsLockTest,
   {
     LLVMCommandLineOptionsLock lock(client_options);
     EXPECT_EQ(test_option.getValue(), 42);
+  }
+}
+
+TEST(LLVMCommandLineOptionsLockTest, DoesNotRaceWithConcurrentDebugFlagReads) {
+  // Register the test option before parsing it on the writer thread.
+  llvm::cl::opt<int>& test_option = GetTestIntOption();
+  std::atomic<bool> stop{false};
+  std::unique_ptr<tsl::Thread> writer(tsl::Env::Default()->StartThread(
+      tsl::ThreadOptions(), "llvm_cl_writer", [&] {
+        const std::vector<std::string> opts_a = {
+            "-xla-test-llvm-cl-int-option=1"};
+        const std::vector<std::string> opts_b = {
+            "-xla-test-llvm-cl-int-option=2"};
+        bool toggle = false;
+        while (!stop.load(std::memory_order_relaxed)) {
+          LLVMCommandLineOptionsLock lock(toggle ? opts_a : opts_b);
+          toggle = !toggle;
+        }
+      }));
+
+  for (int i = 0; i < 100000; ++i) {
+    DEBUG_WITH_TYPE("xla-llvm-cl-test", llvm::dbgs() << "debug\n");
+  }
+
+  stop.store(true, std::memory_order_relaxed);
+  writer.reset();
+
+  // Verify that switching to empty options still resets previously set options.
+  {
+    LLVMCommandLineOptionsLock lock(/*client_options=*/{});
+    EXPECT_EQ(test_option.getValue(), 0);
   }
 }
 
