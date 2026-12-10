@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <ios>
 #include <memory>
 #include <optional>
 #include <string>
