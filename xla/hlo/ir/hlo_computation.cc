@@ -2128,6 +2128,14 @@ absl::StatusOr<bool> HloComputation::ReplaceInstructionWithDifferentShape(
         old_instruction->frontend_attributes());
   }
 
+  // Preserve result_accuracy on newly added unary replacements that support it,
+  // without mutating an existing live upstream instruction.
+  if (old_instruction->has_result_accuracy() &&
+      !new_instruction->has_result_accuracy() && new_instruction->IsDead() &&
+      IsUnaryOpWithResultAccuracy(new_instruction->opcode())) {
+    new_instruction->set_result_accuracy(old_instruction->result_accuracy());
+  }
+
   new_instruction->CopyOriginalValue(old_instruction);
 
   // Like the metadata above, if the user didn't specify any sharding
