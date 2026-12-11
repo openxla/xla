@@ -1786,7 +1786,7 @@ void SortComputationsByContent(std::vector<HloComputation*>* computations,
     return fingerprint_map.GetFingerprint(a) <
            fingerprint_map.GetFingerprint(b);
   };
-  absl::c_sort(*computations, cmp);
+  absl::c_stable_sort(*computations, cmp);
 }
 
 }  // anonymous namespace
