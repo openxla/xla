@@ -42,8 +42,6 @@ limitations under the License.
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/DebugStringHelper.h"
-#include "tsl/platform/cpu_info.h"
-#include "tsl/profiler/lib/traceme.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/backends/cpu/codegen/computation_kernel_arguments.h"
 #include "xla/backends/cpu/codegen/emitters/pad_to_static_kernel_emitter.h"
@@ -129,6 +127,8 @@ limitations under the License.
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/cpu_info.h"
+#include "tsl/profiler/lib/traceme.h"
 
 #ifdef XLA_ONEDNN
 #include "xla/backends/cpu/runtime/onednn/onednn_op_thunk.h"
@@ -1362,6 +1362,11 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCustomCallThunk(
   auto custom_call = Cast<HloCustomCallInstruction>(instruction);
 
   auto custom_call_target = custom_call->custom_call_target();
+  if (custom_call_target == kPinCustomCallTarget ||
+      custom_call_target == kUnpinCustomCallTarget ||
+      custom_call_target == kCreateBufferCustomCallTarget) {
+    return ThunkSequence::Empty();
+  }
   if (custom_call_target == "PadToStatic") {
     return EmitPadToStaticThunk(instruction);
   }
