@@ -76,6 +76,15 @@ bool ContainsPointwiseNode(const nlohmann::json& graph,
   return false;
 }
 
+nlohmann::json FindTensor(const nlohmann::json& graph, absl::string_view name) {
+  for (const auto& t : graph["tensors"]) {
+    if (t.value("name", "") == name) {
+      return t;
+    }
+  }
+  return nlohmann::json();
+}
+
 class CudnnFusionCompilerConstTest
     : public HloPjRtGpuTestBase,
       public ::testing::WithParamInterface<PrimitiveType> {
@@ -769,6 +778,99 @@ TEST_F(CudnnFusionCompilerConstTest, Fp8ToPredConvertReturnsUnimplemented) {
   EXPECT_THAT(CuDnnFusionCompiler::GetAvailablePlanCount(
                   stream_executor()->AsDnn(),
                   stream_executor()->GetDeviceDescription(), *fusion),
+              StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       CompilesConvolutionWithUnnormalizedDnumsAndLayouts) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_unnormalized {
+    p0 = f32[2,4,5,5]{1,3,2,0} parameter(0)
+    p1 = f32[3,3,4,8]{2,1,0,3} parameter(1)
+    p2 = f32[2,5,5,8]{3,2,1,0} parameter(2)
+    conv = f32[2,5,5,8]{3,2,1,0} convolution(p0, p1),
+      window={size=3x3 pad=1_1x1_1}, dim_labels=bf01_01io->b01f,
+      convolution_kind=fprop
+    ROOT add = f32[2,5,5,8]{3,2,1,0} add(conv, p2)
+  }
+
+  ENTRY e {
+    p0 = f32[2,4,5,5]{1,3,2,0} parameter(0)
+    p1 = f32[3,3,4,8]{2,1,0,3} parameter(1)
+    p2 = f32[2,5,5,8]{3,2,1,0} parameter(2)
+    ROOT _ = f32[2,5,5,8]{3,2,1,0} fusion(p0, p1, p2),
+      kind=kCustom, calls=fusion_unnormalized,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  // Sizes and strides in cuDNN order: N, C, H, W (K, C, R, S for the kernel).
+  EXPECT_EQ(FindTensor(graph, "p0")["dim"], nlohmann::json({2, 4, 5, 5}));
+  EXPECT_EQ(FindTensor(graph, "p0")["stride"], nlohmann::json({100, 1, 20, 4}));
+  EXPECT_EQ(FindTensor(graph, "p1")["dim"], nlohmann::json({8, 4, 3, 3}));
+  EXPECT_EQ(FindTensor(graph, "p1")["stride"], nlohmann::json({36, 1, 12, 4}));
+  EXPECT_EQ(FindTensor(graph, "p2")["dim"], nlohmann::json({2, 8, 5, 5}));
+  EXPECT_EQ(FindTensor(graph, "p2")["stride"], nlohmann::json({200, 1, 40, 8}));
+  EXPECT_EQ(FindTensor(graph, "add")["dim"], nlohmann::json({2, 8, 5, 5}));
+  EXPECT_EQ(FindTensor(graph, "add")["stride"],
+            nlohmann::json({200, 1, 40, 8}));
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       CompilesConvolutionPrologueConvertsWithUnnormalizedDnums) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_convert {
+    p0 = f16[2,4,5,5]{1,3,2,0} parameter(0)
+    p1 = f16[3,3,4,8]{2,1,0,3} parameter(1)
+    c0 = f32[2,4,5,5]{1,3,2,0} convert(p0)
+    c1 = f32[3,3,4,8]{2,1,0,3} convert(p1)
+    conv = f32[2,5,5,8]{3,2,1,0} convolution(c0, c1),
+      window={size=3x3 pad=1_1x1_1}, dim_labels=bf01_01io->b01f,
+      convolution_kind=fprop
+    ROOT out = f16[2,5,5,8]{3,2,1,0} convert(conv)
+  }
+
+  ENTRY e {
+    p0 = f16[2,4,5,5]{1,3,2,0} parameter(0)
+    p1 = f16[3,3,4,8]{2,1,0,3} parameter(1)
+    ROOT _ = f16[2,5,5,8]{3,2,1,0} fusion(p0, p1),
+      kind=kCustom, calls=fusion_convert,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  EXPECT_EQ(FindTensor(graph, "p0")["dim"], nlohmann::json({2, 4, 5, 5}));
+  EXPECT_EQ(FindTensor(graph, "p0")["stride"], nlohmann::json({100, 1, 20, 4}));
+  EXPECT_EQ(FindTensor(graph, "p1")["dim"], nlohmann::json({8, 4, 3, 3}));
+  EXPECT_EQ(FindTensor(graph, "p1")["stride"], nlohmann::json({36, 1, 12, 4}));
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       RejectsSharedOperandWithDifferingDimNumbers) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_shared {
+    p0 = f32[2,4,4,4]{1,3,2,0} parameter(0)
+    p1 = f32[3,3,4,4]{2,1,0,3} parameter(1)
+    conv = f32[2,4,4,4]{3,2,1,0} convolution(p0, p1),
+      window={size=3x3 pad=1_1x1_1}, dim_labels=bf01_01io->b01f,
+      convolution_kind=fprop
+    ROOT add = f32[2,4,4,4]{3,2,1,0} add(conv, p0)
+  }
+
+  ENTRY e {
+    p0 = f32[2,4,4,4]{1,3,2,0} parameter(0)
+    p1 = f32[3,3,4,4]{2,1,0,3} parameter(1)
+    ROOT _ = f32[2,4,4,4]{3,2,1,0} fusion(p0, p1),
+      kind=kCustom, calls=fusion_shared,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(CompileAndGetCudnnGraph(stream_executor(), *hlo_module),
               StatusIs(absl::StatusCode::kUnimplemented));
 }
 
