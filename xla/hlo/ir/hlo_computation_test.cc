@@ -30,8 +30,10 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_print_options.h"
@@ -711,6 +713,31 @@ TEST_F(HLOComputationTest, RemoveInstructionClearsParameterSlot) {
   ASSERT_NE(p1, nullptr);
   ASSERT_OK(comp->ForceRemoveInstruction(p1));
   EXPECT_EQ(comp->parameter_instruction(1), nullptr);
+}
+
+TEST_F(HLOComputationTest, RemoveConstantWithDroppedLiteral) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+    ENTRY main {
+      dead = f32[2,2] constant({{1, 2}, {3, 4}})
+      replacement = pred[] constant(true)
+      ROOT root = f32[2,2] constant({{5, 6}, {7, 8}})
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHlo));
+  HloComputation* entry = module->entry_computation();
+  auto* dead =
+      Cast<HloConstantInstruction>(entry->GetInstructionWithName("dead"));
+  dead->DropLiteral();
+  ASSERT_OK(entry->RemoveInstruction(dead));
+
+  auto* root = Cast<HloConstantInstruction>(entry->root_instruction());
+  root->DropLiteral();
+  HloInstruction* replacement = entry->GetInstructionWithName("replacement");
+  ASSERT_OK(entry->ReplaceInstructionWithDifferentShape(root, replacement));
+  EXPECT_EQ(entry->root_instruction(), replacement);
+  EXPECT_EQ(entry->instruction_count(), 1);
 }
 
 std::vector<std::unique_ptr<HloComputation>> MakeNestedComputationChain(
