@@ -178,6 +178,7 @@ xla_cc_test(
     srcs = ["pad_to_static_kernel_emitter_test.cc"],
     deps = [
         ":pad_to_static_kernel_emitter",
+        "//third_party/gloop/util/gtl:c_memcpy",
         "//xla:debug_options_flags",
         "//xla:types",
         "//xla/backends/cpu:target_machine_options",
@@ -206,6 +207,7 @@ xla_cc_test(
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
@@ -252,6 +254,7 @@ xla_cc_test(
     srcs = ["slice_to_dynamic_kernel_emitter_test.cc"],
     deps = [
         ":slice_to_dynamic_kernel_emitter",
+        "//third_party/gloop/util/gtl:c_memcpy",
         "//xla:debug_options_flags",
         "//xla:types",
         "//xla/backends/cpu:target_machine_options",
@@ -280,6 +283,7 @@ xla_cc_test(
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",

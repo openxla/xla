@@ -41,6 +41,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "third_party/gloop/util/gtl/c_memcpy.h"
 #include "xla/backends/gpu/libraries/cub/cub_sort_planner.h"
 #include "xla/backends/gpu/libraries/cub/cub_sort_policy.h"
 #include "xla/backends/gpu/libraries/cub/cub_sort_types.h"
@@ -1354,7 +1355,7 @@ std::vector<uint8_t> MakeTestFatbin(
   std::vector<uint8_t> fatbin(sizeof(header) + entries.size());
   std::memcpy(fatbin.data(), &header, sizeof(header));
   if (!entries.empty()) {
-    std::memcpy(fatbin.data() + sizeof(header), entries.data(), entries.size());
+    gtl::c_memcpy(absl::MakeSpan(fatbin).subspan(sizeof(header)), entries);
   }
   return fatbin;
 }

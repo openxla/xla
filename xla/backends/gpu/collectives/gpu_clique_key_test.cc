@@ -27,6 +27,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/container/btree_map.h"
+#include "third_party/gloop/util/gtl/c_memcmp.h"
 #include "xla/core/collectives/clique_id.h"
 #include "xla/runtime/device_id.h"
 #include "xla/tsl/platform/test.h"
@@ -162,7 +163,7 @@ TEST(GpuCliqueIdGettersTest, Data) {
   std::fill(id.begin(), id.end(), 0x01);
   id[128] = 0;
   CliqueId clique_id(id.data());
-  EXPECT_EQ(std::memcmp(clique_id.data().data(), id.data(), 128), 0);
+  EXPECT_EQ(gtl::c_memcmp(clique_id.data(), id, 128), 0);
 }
 
 TEST(GpuCliqueIdStringTest, ToString) {
