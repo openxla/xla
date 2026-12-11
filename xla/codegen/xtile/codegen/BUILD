@@ -144,11 +144,6 @@ cc_library(
     ],
 )
 
-alias(
-    name = "experimental_fusion_emitter",
-    actual = ":fusion_emitter",
-)
-
 cc_library(
     name = "dot_algorithms",
     srcs = ["dot_algorithms.cc"],
