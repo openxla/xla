@@ -27,6 +27,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -37,6 +38,7 @@ limitations under the License.
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
+#include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -54,6 +56,7 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/hlo/utils/hlo_matchers.h"
 #include "xla/hlo/utils/hlo_query.h"
+#include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/hlo_module_config.h"
@@ -6322,6 +6325,7 @@ ENTRY entry {
           /*should_allow_loop_variant_parameter_in_chain=*/HloPredicateTrue)
           .value());
   XLA_VLOG_LINES(1, module->ToString());
+  bool checked_outer_body = false;
   for (HloComputation* computation : module->MakeComputationPostOrder()) {
     if (computation->IsEntryComputation()) {
       continue;
@@ -6339,10 +6343,904 @@ ENTRY entry {
     if (ag_instr == nullptr || while_instr == nullptr) {
       continue;
     }
+    checked_outer_body = true;
     auto reachability_map = HloReachabilityMap::Build(computation);
     EXPECT_FALSE(reachability_map->IsReachable(while_instr, ag_instr));
     EXPECT_FALSE(reachability_map->IsReachable(ag_instr, while_instr));
+    // Verify the projected j_next (root operand 2) reads j (parameter index 2),
+    // not i (parameter index 0).
+    const HloInstruction* j_next = computation->root_instruction()->operand(2);
+    bool depends_on_j = false;
+    bool depends_on_i = false;
+    for (const HloInstruction* instruction : computation->instructions()) {
+      if (instruction->opcode() == HloOpcode::kGetTupleElement &&
+          instruction->operand(0)->opcode() == HloOpcode::kParameter) {
+        if (instruction->tuple_index() == 2 &&
+            reachability_map->IsReachable(instruction, j_next)) {
+          depends_on_j = true;
+        }
+        if (instruction->tuple_index() == 0 &&
+            reachability_map->IsReachable(instruction, j_next)) {
+          depends_on_i = true;
+        }
+      }
+    }
+    EXPECT_TRUE(depends_on_j);
+    EXPECT_FALSE(depends_on_i);
   }
+  EXPECT_TRUE(checked_outer_body);
+}
+
+TEST_F(CollectivePipelinerTest,
+       ProjectNestedLoopCounterUsesInnerInitWhenOuterIndex0IsNotScalarInt) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+inner_cond {
+  p = (s32[], f32[1024], f32[1024]) parameter(0)
+  k = s32[] get-tuple-element(p), index=0
+  c10 = s32[] constant(10)
+  ROOT cmp = pred[] compare(k, c10), direction=LT
+}
+
+inner_body {
+  p = (s32[], f32[1024], f32[1024]) parameter(0)
+  k = s32[] get-tuple-element(p), index=0
+  d = f32[1024] get-tuple-element(p), index=1
+  accum = f32[1024] get-tuple-element(p), index=2
+  c3 = s32[] constant(3)
+  k_next = s32[] add(k, c3)
+  accum_next = f32[1024] add(accum, d)
+  ROOT res = (s32[], f32[1024], f32[1024]) tuple(k_next, d, accum_next)
+}
+
+while_cond {
+  p = (f32[1024], s32[], s32[], f32[1024], f32[1024]) parameter(0)
+  i = s32[] get-tuple-element(p), index=1
+  c5 = s32[] constant(5)
+  ROOT cmp = pred[] compare(i, c5), direction=LT
+}
+
+while_body {
+  p = (f32[1024], s32[], s32[], f32[1024], f32[1024]) parameter(0)
+  data = f32[1024] get-tuple-element(p), index=0
+  i = s32[] get-tuple-element(p), index=1
+  j = s32[] get-tuple-element(p), index=2
+  ag_carried = f32[1024] get-tuple-element(p), index=3
+  accum_in = f32[1024] get-tuple-element(p), index=4
+
+  ag_input = f32[256] dynamic-slice(data, j), dynamic_slice_sizes={256}
+  ag = f32[1024] all-gather(ag_input), dimensions={0}, replica_groups={{0,1,2,3}}
+
+  inner_init = (s32[], f32[1024], f32[1024]) tuple(j, ag_carried, accum_in)
+  inner_while = (s32[], f32[1024], f32[1024]) while(inner_init), condition=inner_cond, body=inner_body
+  j_next = s32[] get-tuple-element(inner_while), index=0
+  accum_out = f32[1024] get-tuple-element(inner_while), index=2
+
+  i_next = s32[] add(i, s32[] constant(1))
+  ROOT res = (f32[1024], s32[], s32[], f32[1024], f32[1024]) tuple(data, i_next, j_next, ag, accum_out)
+}
+
+ENTRY entry {
+  p0 = f32[1024] parameter(0)
+  c0 = s32[] constant(0)
+  zeros = f32[1024] broadcast(f32[] constant(0.0)), dimensions={}
+  init = (f32[1024], s32[], s32[], f32[1024], f32[1024]) tuple(p0, c0, c0, zeros, zeros)
+  ROOT main_while = (f32[1024], s32[], s32[], f32[1024], f32[1024]) while(init), condition=while_cond, body=while_body
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string, config_));
+  ASSERT_THAT(
+      RunOptimizer(
+          module.get(), /*last_run=*/true, 0, /*pipeline_use_tree=*/true,
+          /*process_different_sized_ops=*/true,
+          collective_pipeliner_utils::PipeliningDirection::kBackward,
+          IsAllGather, HloPredicateTrue, HloPredicateTrue,
+          /*should_allow_loop_variant_parameter_in_chain=*/HloPredicateTrue),
+      absl_testing::IsOkAndHolds(true));
+
+  bool checked_outer_body = false;
+  for (HloComputation* computation : module->MakeComputationPostOrder()) {
+    if (computation->IsEntryComputation()) {
+      continue;
+    }
+    HloInstruction* ag_instr = nullptr;
+    HloInstruction* while_instr = nullptr;
+    for (HloInstruction* instruction : computation->instructions()) {
+      if (instruction->opcode() == HloOpcode::kAllGather) {
+        ag_instr = instruction;
+      }
+      if (instruction->opcode() == HloOpcode::kWhile) {
+        while_instr = instruction;
+      }
+    }
+    if (ag_instr == nullptr || while_instr == nullptr) {
+      continue;
+    }
+    checked_outer_body = true;
+    auto reachability_map = HloReachabilityMap::Build(computation);
+    EXPECT_FALSE(reachability_map->IsReachable(while_instr, ag_instr));
+    EXPECT_FALSE(reachability_map->IsReachable(ag_instr, while_instr));
+    const HloInstruction* j_next = computation->root_instruction()->operand(2);
+    bool depends_on_j = false;
+    bool depends_on_other_param = false;
+    for (const HloInstruction* instruction : computation->instructions()) {
+      if (instruction->opcode() == HloOpcode::kGetTupleElement &&
+          instruction->operand(0)->opcode() == HloOpcode::kParameter &&
+          reachability_map->IsReachable(instruction, j_next)) {
+        if (instruction->tuple_index() == 2) {
+          depends_on_j = true;
+        } else {
+          depends_on_other_param = true;
+        }
+      }
+    }
+    EXPECT_TRUE(depends_on_j);
+    EXPECT_FALSE(depends_on_other_param);
+  }
+  EXPECT_TRUE(checked_outer_body);
+}
+
+TEST_F(CollectivePipelinerTest, ProjectNestedLoopCounterUsesConstantInnerInit) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+inner_cond {
+  p = (s32[], f32[1024], f32[1024]) parameter(0)
+  k = s32[] get-tuple-element(p), index=0
+  c10 = s32[] constant(10)
+  ROOT cmp = pred[] compare(k, c10), direction=LT
+}
+
+inner_body {
+  p = (s32[], f32[1024], f32[1024]) parameter(0)
+  k = s32[] get-tuple-element(p), index=0
+  d = f32[1024] get-tuple-element(p), index=1
+  accum = f32[1024] get-tuple-element(p), index=2
+  c3 = s32[] constant(3)
+  k_next = s32[] add(k, c3)
+  accum_next = f32[1024] add(accum, d)
+  ROOT res = (s32[], f32[1024], f32[1024]) tuple(k_next, d, accum_next)
+}
+
+while_cond {
+  p = (s32[], f32[1024], s32[], f32[1024], f32[1024]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  c5 = s32[] constant(5)
+  ROOT cmp = pred[] compare(i, c5), direction=LT
+}
+
+while_body {
+  p = (s32[], f32[1024], s32[], f32[1024], f32[1024]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  data = f32[1024] get-tuple-element(p), index=1
+  j = s32[] get-tuple-element(p), index=2
+  ag_carried = f32[1024] get-tuple-element(p), index=3
+  accum_in = f32[1024] get-tuple-element(p), index=4
+
+  ag_input = f32[256] dynamic-slice(data, j), dynamic_slice_sizes={256}
+  ag = f32[1024] all-gather(ag_input), dimensions={0}, replica_groups={{0,1,2,3}}
+
+  c3 = s32[] constant(3)
+  inner_init = (s32[], f32[1024], f32[1024]) tuple(c3, ag_carried, accum_in)
+  inner_while = (s32[], f32[1024], f32[1024]) while(inner_init), condition=inner_cond, body=inner_body
+  j_next = s32[] get-tuple-element(inner_while), index=0
+  accum_out = f32[1024] get-tuple-element(inner_while), index=2
+
+  i_next = s32[] add(i, s32[] constant(1))
+  ROOT res = (s32[], f32[1024], s32[], f32[1024], f32[1024]) tuple(i_next, data, j_next, ag, accum_out)
+}
+
+ENTRY entry {
+  p0 = f32[1024] parameter(0)
+  c0 = s32[] constant(0)
+  zeros = f32[1024] broadcast(f32[] constant(0.0)), dimensions={}
+  init = (s32[], f32[1024], s32[], f32[1024], f32[1024]) tuple(c0, p0, c0, zeros, zeros)
+  ROOT main_while = (s32[], f32[1024], s32[], f32[1024], f32[1024]) while(init), condition=while_cond, body=while_body
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string, config_));
+  ASSERT_THAT(
+      RunOptimizer(
+          module.get(), /*last_run=*/true, 0, /*pipeline_use_tree=*/true,
+          /*process_different_sized_ops=*/true,
+          collective_pipeliner_utils::PipeliningDirection::kBackward,
+          IsAllGather, HloPredicateTrue, HloPredicateTrue,
+          /*should_allow_loop_variant_parameter_in_chain=*/HloPredicateTrue),
+      absl_testing::IsOkAndHolds(true));
+
+  bool checked_outer_body = false;
+  for (HloComputation* computation : module->MakeComputationPostOrder()) {
+    if (computation->IsEntryComputation()) {
+      continue;
+    }
+    HloInstruction* ag_instr = nullptr;
+    HloInstruction* while_instr = nullptr;
+    for (HloInstruction* instruction : computation->instructions()) {
+      if (instruction->opcode() == HloOpcode::kAllGather) {
+        ag_instr = instruction;
+      }
+      if (instruction->opcode() == HloOpcode::kWhile) {
+        while_instr = instruction;
+      }
+    }
+    if (ag_instr == nullptr || while_instr == nullptr) {
+      continue;
+    }
+    checked_outer_body = true;
+    auto reachability_map = HloReachabilityMap::Build(computation);
+    EXPECT_FALSE(reachability_map->IsReachable(while_instr, ag_instr));
+    EXPECT_FALSE(reachability_map->IsReachable(ag_instr, while_instr));
+    const HloInstruction* j_next = computation->root_instruction()->operand(2);
+    // Constant init (c3) must not depend on the outer loop parameter.
+    EXPECT_FALSE(reachability_map->IsReachable(
+        computation->parameter_instruction(0), j_next));
+  }
+  EXPECT_TRUE(checked_outer_body);
+}
+
+TEST_F(CollectivePipelinerTest, DoNotProjectNestedLoopCounterWithLeCondition) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+inner_cond {
+  p = (s32[], f32[1024], f32[1024]) parameter(0)
+  k = s32[] get-tuple-element(p), index=0
+  c10 = s32[] constant(10)
+  ROOT cmp = pred[] compare(k, c10), direction=LE
+}
+
+inner_body {
+  p = (s32[], f32[1024], f32[1024]) parameter(0)
+  k = s32[] get-tuple-element(p), index=0
+  d = f32[1024] get-tuple-element(p), index=1
+  accum = f32[1024] get-tuple-element(p), index=2
+  c1 = s32[] constant(1)
+  k_next = s32[] add(k, c1)
+  accum_next = f32[1024] add(accum, d)
+  ROOT res = (s32[], f32[1024], f32[1024]) tuple(k_next, d, accum_next)
+}
+
+while_cond {
+  p = (s32[], f32[1024], s32[], f32[1024], f32[1024]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  c5 = s32[] constant(5)
+  ROOT cmp = pred[] compare(i, c5), direction=LT
+}
+
+while_body {
+  p = (s32[], f32[1024], s32[], f32[1024], f32[1024]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  data = f32[1024] get-tuple-element(p), index=1
+  j = s32[] get-tuple-element(p), index=2
+  ag_carried = f32[1024] get-tuple-element(p), index=3
+  accum_in = f32[1024] get-tuple-element(p), index=4
+
+  ag_input = f32[256] dynamic-slice(data, j), dynamic_slice_sizes={256}
+  ag = f32[1024] all-gather(ag_input), dimensions={0}, replica_groups={{0,1,2,3}}
+
+  inner_init = (s32[], f32[1024], f32[1024]) tuple(j, ag_carried, accum_in)
+  inner_while = (s32[], f32[1024], f32[1024]) while(inner_init), condition=inner_cond, body=inner_body
+  j_next = s32[] get-tuple-element(inner_while), index=0
+  accum_out = f32[1024] get-tuple-element(inner_while), index=2
+
+  i_next = s32[] add(i, s32[] constant(1))
+  ROOT res = (s32[], f32[1024], s32[], f32[1024], f32[1024]) tuple(i_next, data, j_next, ag, accum_out)
+}
+
+ENTRY entry {
+  p0 = f32[1024] parameter(0)
+  c0 = s32[] constant(0)
+  zeros = f32[1024] broadcast(f32[] constant(0.0)), dimensions={}
+  init = (s32[], f32[1024], s32[], f32[1024], f32[1024]) tuple(c0, p0, c0, zeros, zeros)
+  ROOT main_while = (s32[], f32[1024], s32[], f32[1024], f32[1024]) while(init), condition=while_cond, body=while_body
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string, config_));
+  ASSERT_THAT(
+      RunOptimizer(
+          module.get(), /*last_run=*/true, 0, /*pipeline_use_tree=*/true,
+          /*process_different_sized_ops=*/true,
+          collective_pipeliner_utils::PipeliningDirection::kBackward,
+          IsAllGather, HloPredicateTrue, HloPredicateTrue,
+          /*should_allow_loop_variant_parameter_in_chain=*/HloPredicateTrue),
+      absl_testing::IsOkAndHolds(true));
+
+  bool checked_outer_body = false;
+  for (HloComputation* computation : module->MakeComputationPostOrder()) {
+    if (computation->IsEntryComputation()) {
+      continue;
+    }
+    HloInstruction* ag_instr = nullptr;
+    HloInstruction* while_instr = nullptr;
+    for (HloInstruction* instruction : computation->instructions()) {
+      if (instruction->opcode() == HloOpcode::kAllGather) {
+        ag_instr = instruction;
+      }
+      if (instruction->opcode() == HloOpcode::kWhile) {
+        while_instr = instruction;
+      }
+    }
+    if (ag_instr == nullptr || while_instr == nullptr) {
+      continue;
+    }
+    checked_outer_body = true;
+    const HloInstruction* j_next = computation->root_instruction()->operand(2);
+    ASSERT_EQ(j_next->opcode(), HloOpcode::kGetTupleElement);
+    EXPECT_EQ(j_next->operand(0), while_instr);
+    EXPECT_EQ(j_next->tuple_index(), 0);
+  }
+  EXPECT_TRUE(checked_outer_body);
+}
+
+TEST_F(CollectivePipelinerTest,
+       DoNotProjectNestedLoopCounterWithStaticLeCondition) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+inner_cond {
+  p = (s32[], f32[1024], f32[1024]) parameter(0)
+  k = s32[] get-tuple-element(p), index=0
+  c10 = s32[] constant(10)
+  ROOT cmp = pred[] compare(k, c10), direction=LE
+}
+
+inner_body {
+  p = (s32[], f32[1024], f32[1024]) parameter(0)
+  k = s32[] get-tuple-element(p), index=0
+  d = f32[1024] get-tuple-element(p), index=1
+  accum = f32[1024] get-tuple-element(p), index=2
+  c1 = s32[] constant(1)
+  k_next = s32[] add(k, c1)
+  accum_next = f32[1024] add(accum, d)
+  ROOT res = (s32[], f32[1024], f32[1024]) tuple(k_next, d, accum_next)
+}
+
+while_cond {
+  p = (s32[], f32[1024], s32[], f32[1024], f32[1024]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  c5 = s32[] constant(5)
+  ROOT cmp = pred[] compare(i, c5), direction=LT
+}
+
+while_body {
+  p = (s32[], f32[1024], s32[], f32[1024], f32[1024]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  data = f32[1024] get-tuple-element(p), index=1
+  j = s32[] get-tuple-element(p), index=2
+  ag_carried = f32[1024] get-tuple-element(p), index=3
+  accum_in = f32[1024] get-tuple-element(p), index=4
+
+  ag_input = f32[256] dynamic-slice(data, j), dynamic_slice_sizes={256}
+  ag = f32[1024] all-gather(ag_input), dimensions={0}, replica_groups={{0,1,2,3}}
+
+  c0 = s32[] constant(0)
+  inner_init = (s32[], f32[1024], f32[1024]) tuple(c0, ag_carried, accum_in)
+  inner_while = (s32[], f32[1024], f32[1024]) while(inner_init), condition=inner_cond, body=inner_body
+  j_next = s32[] get-tuple-element(inner_while), index=0
+  accum_out = f32[1024] get-tuple-element(inner_while), index=2
+
+  i_next = s32[] add(i, s32[] constant(1))
+  ROOT res = (s32[], f32[1024], s32[], f32[1024], f32[1024]) tuple(i_next, data, j_next, ag, accum_out)
+}
+
+ENTRY entry {
+  p0 = f32[1024] parameter(0)
+  c0 = s32[] constant(0)
+  zeros = f32[1024] broadcast(f32[] constant(0.0)), dimensions={}
+  init = (s32[], f32[1024], s32[], f32[1024], f32[1024]) tuple(c0, p0, c0, zeros, zeros)
+  ROOT main_while = (s32[], f32[1024], s32[], f32[1024], f32[1024]) while(init), condition=while_cond, body=while_body
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string, config_));
+  ASSERT_THAT(
+      RunOptimizer(
+          module.get(), /*last_run=*/true, 0, /*pipeline_use_tree=*/true,
+          /*process_different_sized_ops=*/true,
+          collective_pipeliner_utils::PipeliningDirection::kBackward,
+          IsAllGather, HloPredicateTrue, HloPredicateTrue,
+          /*should_allow_loop_variant_parameter_in_chain=*/HloPredicateTrue),
+      absl_testing::IsOkAndHolds(true));
+
+  bool checked_outer_body = false;
+  for (HloComputation* computation : module->MakeComputationPostOrder()) {
+    if (computation->IsEntryComputation()) {
+      continue;
+    }
+    HloInstruction* ag_instr = nullptr;
+    HloInstruction* while_instr = nullptr;
+    for (HloInstruction* instruction : computation->instructions()) {
+      if (instruction->opcode() == HloOpcode::kAllGather) {
+        ag_instr = instruction;
+      }
+      if (instruction->opcode() == HloOpcode::kWhile) {
+        while_instr = instruction;
+      }
+    }
+    if (ag_instr == nullptr || while_instr == nullptr) {
+      continue;
+    }
+    checked_outer_body = true;
+    const HloInstruction* j_next = computation->root_instruction()->operand(2);
+    ASSERT_EQ(j_next->opcode(), HloOpcode::kGetTupleElement);
+    EXPECT_EQ(j_next->operand(0), while_instr);
+    EXPECT_EQ(j_next->tuple_index(), 0);
+  }
+  EXPECT_TRUE(checked_outer_body);
+}
+
+TEST_F(CollectivePipelinerTest,
+       DoNotProjectNestedLoopCounterWithMismatchedCondOrRank1Scalar) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+inner_cond {
+  p = (s32[], s32[], s32[1], f32[1024], f32[1024]) parameter(0)
+  m = s32[] get-tuple-element(p), index=1
+  c10 = s32[] constant(10)
+  ROOT cmp = pred[] compare(m, c10), direction=LT
+}
+
+inner_body {
+  p = (s32[], s32[], s32[1], f32[1024], f32[1024]) parameter(0)
+  k = s32[] get-tuple-element(p), index=0
+  m = s32[] get-tuple-element(p), index=1
+  r = s32[1] get-tuple-element(p), index=2
+  d = f32[1024] get-tuple-element(p), index=3
+  accum = f32[1024] get-tuple-element(p), index=4
+  c1 = s32[] constant(1)
+  c2 = s32[] constant(2)
+  c1_r1 = s32[1] constant({1})
+  k_next = s32[] add(k, c1)
+  m_next = s32[] add(m, c2)
+  r_next = s32[1] add(r, c1_r1)
+  accum_next = f32[1024] add(accum, d)
+  ROOT res = (s32[], s32[], s32[1], f32[1024], f32[1024]) tuple(k_next, m_next, r_next, d, accum_next)
+}
+
+while_cond {
+  p = (s32[], f32[1024], s32[], s32[1], f32[1024], f32[1024]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  c5 = s32[] constant(5)
+  ROOT cmp = pred[] compare(i, c5), direction=LT
+}
+
+while_body {
+  p = (s32[], f32[1024], s32[], s32[1], f32[1024], f32[1024]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  data = f32[1024] get-tuple-element(p), index=1
+  j = s32[] get-tuple-element(p), index=2
+  r_in = s32[1] get-tuple-element(p), index=3
+  ag_carried = f32[1024] get-tuple-element(p), index=4
+  accum_in = f32[1024] get-tuple-element(p), index=5
+
+  ag_input = f32[256] dynamic-slice(data, j), dynamic_slice_sizes={256}
+  ag = f32[1024] all-gather(ag_input), dimensions={0}, replica_groups={{0,1,2,3}}
+
+  c0 = s32[] constant(0)
+  inner_init = (s32[], s32[], s32[1], f32[1024], f32[1024]) tuple(j, c0, r_in, ag_carried, accum_in)
+  inner_while = (s32[], s32[], s32[1], f32[1024], f32[1024]) while(inner_init), condition=inner_cond, body=inner_body
+  j_next = s32[] get-tuple-element(inner_while), index=0
+  r_next = s32[1] get-tuple-element(inner_while), index=2
+  accum_out = f32[1024] get-tuple-element(inner_while), index=4
+
+  i_next = s32[] add(i, s32[] constant(1))
+  ROOT res = (s32[], f32[1024], s32[], s32[1], f32[1024], f32[1024]) tuple(i_next, data, j_next, r_next, ag, accum_out)
+}
+
+ENTRY entry {
+  p0 = f32[1024] parameter(0)
+  c0 = s32[] constant(0)
+  c0_r1 = s32[1] constant({0})
+  zeros = f32[1024] broadcast(f32[] constant(0.0)), dimensions={}
+  init = (s32[], f32[1024], s32[], s32[1], f32[1024], f32[1024]) tuple(c0, p0, c0, c0_r1, zeros, zeros)
+  ROOT main_while = (s32[], f32[1024], s32[], s32[1], f32[1024], f32[1024]) while(init), condition=while_cond, body=while_body
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string, config_));
+  ASSERT_THAT(
+      RunOptimizer(
+          module.get(), /*last_run=*/true, 0, /*pipeline_use_tree=*/true,
+          /*process_different_sized_ops=*/true,
+          collective_pipeliner_utils::PipeliningDirection::kBackward,
+          IsAllGather, HloPredicateTrue, HloPredicateTrue,
+          /*should_allow_loop_variant_parameter_in_chain=*/HloPredicateTrue),
+      absl_testing::IsOkAndHolds(true));
+
+  bool checked_outer_body = false;
+  for (HloComputation* computation : module->MakeComputationPostOrder()) {
+    if (computation->IsEntryComputation()) {
+      continue;
+    }
+    HloInstruction* ag_instr = nullptr;
+    HloInstruction* while_instr = nullptr;
+    for (HloInstruction* instruction : computation->instructions()) {
+      if (instruction->opcode() == HloOpcode::kAllGather) {
+        ag_instr = instruction;
+      }
+      if (instruction->opcode() == HloOpcode::kWhile) {
+        while_instr = instruction;
+      }
+    }
+    if (ag_instr == nullptr || while_instr == nullptr) {
+      continue;
+    }
+    checked_outer_body = true;
+    // Index 0 (k) is not tested by inner_cond (which tests index 1), and
+    // index 2 (r) is rank-1 s32[1]; neither may be projected.
+    const HloInstruction* j_next = computation->root_instruction()->operand(2);
+    const HloInstruction* r_next = computation->root_instruction()->operand(3);
+    ASSERT_EQ(j_next->opcode(), HloOpcode::kGetTupleElement);
+    EXPECT_EQ(j_next->operand(0), while_instr);
+    EXPECT_EQ(j_next->tuple_index(), 0);
+    ASSERT_EQ(r_next->opcode(), HloOpcode::kGetTupleElement);
+    EXPECT_EQ(r_next->operand(0), while_instr);
+    EXPECT_EQ(r_next->tuple_index(), 2);
+  }
+  EXPECT_TRUE(checked_outer_body);
+}
+
+TEST_F(CollectivePipelinerTest,
+       ProjectNestedLoopCounterPreservesControlDependencies) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+inner_cond {
+  p = (s32[], f32[1024], f32[1024]) parameter(0)
+  k = s32[] get-tuple-element(p), index=0
+  c10 = s32[] constant(10)
+  ROOT cmp = pred[] compare(k, c10), direction=LT
+}
+
+inner_body {
+  p = (s32[], f32[1024], f32[1024]) parameter(0)
+  k = s32[] get-tuple-element(p), index=0
+  d = f32[1024] get-tuple-element(p), index=1
+  accum = f32[1024] get-tuple-element(p), index=2
+  c1 = s32[] constant(1)
+  k_next = s32[] add(k, c1)
+  accum_next = f32[1024] add(accum, d)
+  ROOT res = (s32[], f32[1024], f32[1024]) tuple(k_next, d, accum_next)
+}
+
+while_cond {
+  p = (s32[], f32[1024], s32[], f32[1024], f32[1024]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  c5 = s32[] constant(5)
+  ROOT cmp = pred[] compare(i, c5), direction=LT
+}
+
+while_body {
+  p = (s32[], f32[1024], s32[], f32[1024], f32[1024]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  data = f32[1024] get-tuple-element(p), index=1
+  j = s32[] get-tuple-element(p), index=2
+  ag_carried = f32[1024] get-tuple-element(p), index=3
+  accum_in = f32[1024] get-tuple-element(p), index=4
+
+  ag_input = f32[256] dynamic-slice(data, j), dynamic_slice_sizes={256}
+  ag = f32[1024] all-gather(ag_input), dimensions={0}, replica_groups={{0,1,2,3}}
+
+  inner_init = (s32[], f32[1024], f32[1024]) tuple(j, ag_carried, accum_in)
+  inner_while = (s32[], f32[1024], f32[1024]) while(inner_init), condition=inner_cond, body=inner_body
+  j_next = s32[] get-tuple-element(inner_while), index=0, control-predecessors={data}
+  accum_out = f32[1024] get-tuple-element(inner_while), index=2
+
+  i_next = s32[] add(i, s32[] constant(1))
+  ROOT res = (s32[], f32[1024], s32[], f32[1024], f32[1024]) tuple(i_next, data, j_next, ag, accum_out)
+}
+
+ENTRY entry {
+  p0 = f32[1024] parameter(0)
+  c0 = s32[] constant(0)
+  zeros = f32[1024] broadcast(f32[] constant(0.0)), dimensions={}
+  init = (s32[], f32[1024], s32[], f32[1024], f32[1024]) tuple(c0, p0, c0, zeros, zeros)
+  ROOT main_while = (s32[], f32[1024], s32[], f32[1024], f32[1024]) while(init), condition=while_cond, body=while_body
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string, config_));
+  ASSERT_THAT(
+      RunOptimizer(
+          module.get(), /*last_run=*/true, 0, /*pipeline_use_tree=*/true,
+          /*process_different_sized_ops=*/true,
+          collective_pipeliner_utils::PipeliningDirection::kBackward,
+          IsAllGather, HloPredicateTrue, HloPredicateTrue,
+          /*should_allow_loop_variant_parameter_in_chain=*/HloPredicateTrue),
+      absl_testing::IsOkAndHolds(true));
+
+  bool checked_outer_body = false;
+  for (HloComputation* computation : module->MakeComputationPostOrder()) {
+    if (computation->IsEntryComputation()) {
+      continue;
+    }
+    HloInstruction* ag_instr = nullptr;
+    HloInstruction* while_instr = nullptr;
+    for (HloInstruction* instruction : computation->instructions()) {
+      if (instruction->opcode() == HloOpcode::kAllGather) {
+        ag_instr = instruction;
+      }
+      if (instruction->opcode() == HloOpcode::kWhile) {
+        while_instr = instruction;
+      }
+    }
+    if (ag_instr == nullptr || while_instr == nullptr) {
+      continue;
+    }
+    checked_outer_body = true;
+    const HloInstruction* j_next = computation->root_instruction()->operand(2);
+    EXPECT_NE(j_next->opcode(), HloOpcode::kGetTupleElement);
+    EXPECT_THAT(j_next->control_predecessors(),
+                UnorderedElementsAre(op::GetTupleElement(op::Parameter(0), 1)));
+  }
+  EXPECT_TRUE(checked_outer_body);
+}
+
+TEST_F(CollectivePipelinerTest, DoNotProjectNestedLoopCounterWhenStepMayWrap) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+inner_cond {
+  p = (s32[], f32[1024], f32[1024]) parameter(0)
+  k = s32[] get-tuple-element(p), index=0
+  cmax = s32[] constant(2147483647)
+  ROOT cmp = pred[] compare(k, cmax), direction=LT
+}
+
+inner_body {
+  p = (s32[], f32[1024], f32[1024]) parameter(0)
+  k = s32[] get-tuple-element(p), index=0
+  d = f32[1024] get-tuple-element(p), index=1
+  accum = f32[1024] get-tuple-element(p), index=2
+  c2 = s32[] constant(2)
+  k_next = s32[] add(k, c2)
+  accum_next = f32[1024] add(accum, d)
+  ROOT res = (s32[], f32[1024], f32[1024]) tuple(k_next, d, accum_next)
+}
+
+while_cond {
+  p = (s32[], f32[1024], s32[], f32[1024], f32[1024]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  c5 = s32[] constant(5)
+  ROOT cmp = pred[] compare(i, c5), direction=LT
+}
+
+while_body {
+  p = (s32[], f32[1024], s32[], f32[1024], f32[1024]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  data = f32[1024] get-tuple-element(p), index=1
+  j = s32[] get-tuple-element(p), index=2
+  ag_carried = f32[1024] get-tuple-element(p), index=3
+  accum_in = f32[1024] get-tuple-element(p), index=4
+
+  ag_input = f32[256] dynamic-slice(data, j), dynamic_slice_sizes={256}
+  ag = f32[1024] all-gather(ag_input), dimensions={0}, replica_groups={{0,1,2,3}}
+
+  inner_init = (s32[], f32[1024], f32[1024]) tuple(j, ag_carried, accum_in)
+  inner_while = (s32[], f32[1024], f32[1024]) while(inner_init), condition=inner_cond, body=inner_body
+  j_next = s32[] get-tuple-element(inner_while), index=0
+  accum_out = f32[1024] get-tuple-element(inner_while), index=2
+
+  i_next = s32[] add(i, s32[] constant(1))
+  ROOT res = (s32[], f32[1024], s32[], f32[1024], f32[1024]) tuple(i_next, data, j_next, ag, accum_out)
+}
+
+ENTRY entry {
+  p0 = f32[1024] parameter(0)
+  c0 = s32[] constant(0)
+  zeros = f32[1024] broadcast(f32[] constant(0.0)), dimensions={}
+  init = (s32[], f32[1024], s32[], f32[1024], f32[1024]) tuple(c0, p0, c0, zeros, zeros)
+  ROOT main_while = (s32[], f32[1024], s32[], f32[1024], f32[1024]) while(init), condition=while_cond, body=while_body
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string, config_));
+  ASSERT_THAT(
+      RunOptimizer(
+          module.get(), /*last_run=*/true, 0, /*pipeline_use_tree=*/true,
+          /*process_different_sized_ops=*/true,
+          collective_pipeliner_utils::PipeliningDirection::kBackward,
+          IsAllGather, HloPredicateTrue, HloPredicateTrue,
+          /*should_allow_loop_variant_parameter_in_chain=*/HloPredicateTrue),
+      absl_testing::IsOkAndHolds(true));
+
+  bool checked_outer_body = false;
+  for (HloComputation* computation : module->MakeComputationPostOrder()) {
+    if (computation->IsEntryComputation()) {
+      continue;
+    }
+    HloInstruction* ag_instr = nullptr;
+    HloInstruction* while_instr = nullptr;
+    for (HloInstruction* instruction : computation->instructions()) {
+      if (instruction->opcode() == HloOpcode::kAllGather) {
+        ag_instr = instruction;
+      }
+      if (instruction->opcode() == HloOpcode::kWhile) {
+        while_instr = instruction;
+      }
+    }
+    if (ag_instr == nullptr || while_instr == nullptr) {
+      continue;
+    }
+    checked_outer_body = true;
+    const HloInstruction* j_next = computation->root_instruction()->operand(2);
+    ASSERT_EQ(j_next->opcode(), HloOpcode::kGetTupleElement);
+    EXPECT_EQ(j_next->operand(0), while_instr);
+    EXPECT_EQ(j_next->tuple_index(), 0);
+  }
+  EXPECT_TRUE(checked_outer_body);
+}
+
+TEST_F(CollectivePipelinerTest,
+       ProjectNestedLoopCounterEvaluatesSignedOverflowAndCommutativeOps) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+inner_cond {
+  p = (s8[], f32[4], f32[4]) parameter(0)
+  k = s8[] get-tuple-element(p), index=0
+  c101 = s8[] constant(101)
+  ROOT cmp = pred[] compare(c101, k), direction=GT
+}
+
+inner_body {
+  p = (s8[], f32[4], f32[4]) parameter(0)
+  k = s8[] get-tuple-element(p), index=0
+  d = f32[4] get-tuple-element(p), index=1
+  accum = f32[4] get-tuple-element(p), index=2
+  c3 = s8[] constant(3)
+  k_next = s8[] add(c3, k)
+  accum_next = f32[4] add(accum, d)
+  ROOT res = (s8[], f32[4], f32[4]) tuple(k_next, d, accum_next)
+}
+
+while_cond {
+  p = (s32[], f32[4], s8[], f32[4], f32[4]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  c5 = s32[] constant(5)
+  ROOT cmp = pred[] compare(i, c5), direction=LT
+}
+
+while_body {
+  p = (s32[], f32[4], s8[], f32[4], f32[4]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  data = f32[4] get-tuple-element(p), index=1
+  j = s8[] get-tuple-element(p), index=2
+  ag_carried = f32[4] get-tuple-element(p), index=3
+  accum_in = f32[4] get-tuple-element(p), index=4
+
+  j_s32 = s32[] convert(j)
+  ag_input = f32[1] dynamic-slice(data, j_s32), dynamic_slice_sizes={1}
+  ag = f32[4] all-gather(ag_input), dimensions={0}, replica_groups={{0,1,2,3}}
+
+  inner_init = (s8[], f32[4], f32[4]) tuple(j, ag_carried, accum_in)
+  inner_while = (s8[], f32[4], f32[4]) while(inner_init), condition=inner_cond, body=inner_body
+  j_next = s8[] get-tuple-element(inner_while), index=0
+  accum_out = f32[4] get-tuple-element(inner_while), index=2
+
+  i_next = s32[] add(i, s32[] constant(1))
+  ROOT res = (s32[], f32[4], s8[], f32[4], f32[4]) tuple(i_next, data, j_next, ag, accum_out)
+}
+
+ENTRY entry {
+  p0 = f32[4] parameter(0)
+  c0 = s32[] constant(0)
+  c0_s8 = s8[] constant(0)
+  zeros = f32[4] broadcast(f32[] constant(0.0)), dimensions={}
+  init = (s32[], f32[4], s8[], f32[4], f32[4]) tuple(c0, p0, c0_s8, zeros, zeros)
+  ROOT main_while = (s32[], f32[4], s8[], f32[4], f32[4]) while(init), condition=while_cond, body=while_body
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> orig_module,
+                       ParseAndReturnVerifiedModule(hlo_string, config_));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string, config_));
+  ASSERT_THAT(
+      RunOptimizer(
+          module.get(), /*last_run=*/true, 0, /*pipeline_use_tree=*/true,
+          /*process_different_sized_ops=*/true,
+          collective_pipeliner_utils::PipeliningDirection::kBackward,
+          IsAllGather, HloPredicateTrue, HloPredicateTrue,
+          /*should_allow_loop_variant_parameter_in_chain=*/HloPredicateTrue),
+      absl_testing::IsOkAndHolds(true));
+
+  HloComputation* orig_body = orig_module->GetComputationWithName("while_body");
+  ASSERT_NE(orig_body, nullptr);
+  const HloInstruction* orig_j_next = orig_body->root_instruction()->operand(2);
+  const HloInstruction* orig_j = orig_body->GetInstructionWithName("j");
+  const HloInstruction* orig_ag_carried =
+      orig_body->GetInstructionWithName("ag_carried");
+  const HloInstruction* orig_accum_in =
+      orig_body->GetInstructionWithName("accum_in");
+  ASSERT_NE(orig_j, nullptr);
+  ASSERT_NE(orig_ag_carried, nullptr);
+  ASSERT_NE(orig_accum_in, nullptr);
+
+  bool checked_outer_body = false;
+  for (HloComputation* computation : module->MakeComputationPostOrder()) {
+    if (computation->IsEntryComputation()) {
+      continue;
+    }
+    HloInstruction* ag_instr = nullptr;
+    HloInstruction* while_instr = nullptr;
+    for (HloInstruction* instruction : computation->instructions()) {
+      if (instruction->opcode() == HloOpcode::kAllGather) {
+        ag_instr = instruction;
+      }
+      if (instruction->opcode() == HloOpcode::kWhile) {
+        while_instr = instruction;
+      }
+    }
+    if (ag_instr == nullptr || while_instr == nullptr) {
+      continue;
+    }
+    checked_outer_body = true;
+    auto reachability_map = HloReachabilityMap::Build(computation);
+    EXPECT_FALSE(reachability_map->IsReachable(while_instr, ag_instr));
+    EXPECT_FALSE(reachability_map->IsReachable(ag_instr, while_instr));
+
+    const HloInstruction* j_next = computation->root_instruction()->operand(2);
+    EXPECT_FALSE(reachability_map->IsReachable(while_instr, j_next));
+
+    const HloInstruction* j_gte = nullptr;
+    for (const HloInstruction* instruction : computation->instructions()) {
+      if (instruction->opcode() == HloOpcode::kGetTupleElement &&
+          instruction->operand(0)->opcode() == HloOpcode::kParameter &&
+          instruction->tuple_index() == 2 &&
+          reachability_map->IsReachable(instruction, j_next)) {
+        j_gte = instruction;
+        break;
+      }
+    }
+    ASSERT_NE(j_gte, nullptr);
+
+    struct EvalCase {
+      int8_t init_val;
+      int8_t expected_val;
+    };
+    const Literal zeros =
+        LiteralUtil::CreateR1<float>({0.0f, 0.0f, 0.0f, 0.0f});
+    for (const EvalCase& tc : std::vector<EvalCase>{
+             {-128, 103}, {-127, 101}, {100, 103}, {101, 101}, {110, 110}}) {
+      const Literal init_lit = LiteralUtil::CreateR0<int8_t>(tc.init_val);
+      const Literal expected_lit =
+          LiteralUtil::CreateR0<int8_t>(tc.expected_val);
+
+      HloEvaluator orig_evaluator;
+      ASSERT_OK_AND_ASSIGN(
+          Literal orig_result,
+          orig_evaluator.Evaluate(
+              orig_j_next, /*precomputed_analyses=*/{},
+              /*recursively_evaluate_nonconstant_operands=*/true,
+              {{orig_j, &init_lit},
+               {orig_ag_carried, &zeros},
+               {orig_accum_in, &zeros}}));
+      EXPECT_EQ(orig_result, expected_lit);
+
+      HloEvaluator projected_evaluator;
+      ASSERT_OK_AND_ASSIGN(
+          Literal projected_result,
+          projected_evaluator.Evaluate(
+              j_next, /*precomputed_analyses=*/{},
+              /*recursively_evaluate_nonconstant_operands=*/true,
+              {{j_gte, &init_lit}}));
+      EXPECT_EQ(projected_result, orig_result);
+    }
+  }
+  EXPECT_TRUE(checked_outer_body);
 }
 
 TEST_F(CollectivePipelinerTest, ForwardSinkWithNegatedConstantIndex) {
