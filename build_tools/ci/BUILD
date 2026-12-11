@@ -19,9 +19,8 @@ load("@bazel_skylib//rules:expand_template.bzl", "expand_template")
 # copybara:comment_begin(oss-only)
 load("@llvm_linux_x86_64//:version.bzl", _llvm_version = "VERSION")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
-load("@xla//third_party/rules_python/python:py_binary.bzl", "py_binary")
-load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
+load("//xla:pytype.bzl", "pytype_strict_binary", "pytype_strict_library")
 load("//xla/tsl:tsl.bzl", "if_oss")
 
 _LLVM_REPO_NAME = "llvm{}_linux_x86_64".format(_llvm_version)
@@ -34,10 +33,9 @@ package(
     licenses = ["notice"],
 )
 
-py_library(
+pytype_strict_library(
     name = "change_detector",
     srcs = ["change_detector.py"],
-    type_checking = True,
 )
 
 py_test(
@@ -51,10 +49,9 @@ py_test(
     ],
 )
 
-py_library(
+pytype_strict_library(
     name = "bazel_diff",
     srcs = ["bazel_diff.py"],
-    type_checking = True,
     deps = [
         ":change_detector",
     ],
@@ -72,10 +69,9 @@ py_test(
     ],
 )
 
-py_library(
+pytype_strict_library(
     name = "bep_annotations",
     srcs = ["bep_annotations.py"],
-    type_checking = True,
 )
 
 py_test(
@@ -88,10 +84,9 @@ py_test(
     ],
 )
 
-py_library(
+pytype_strict_library(
     name = "build_lib",
     srcs = ["build.py"],
-    type_checking = True,
     deps = [
         ":bazel_diff",
         ":bep_annotations",
@@ -99,10 +94,9 @@ py_library(
     ],
 )
 
-py_binary(
+pytype_strict_binary(
     name = "build",
     srcs = ["build.py"],
-    type_checking = True,
     deps = [
         ":bazel_diff",
         ":bep_annotations",
@@ -122,16 +116,15 @@ py_test(
     ],
 )
 
-py_library(
+pytype_strict_library(
     name = "clang_tidy_diff_lib",
     srcs = ["clang_tidy_diff.py"],
-    type_checking = True,
     deps = [
         "//build_tools/lint:diff_parser",
     ],
 )
 
-py_binary(
+pytype_strict_binary(
     name = "clang_tidy_diff",
     srcs = ["clang_tidy_diff.py"],
     data = if_oss([
@@ -139,7 +132,6 @@ py_binary(
     ]),
     main = "clang_tidy_diff.py",
     tags = ["manual"],
-    type_checking = True,
     deps = [
         ":clang_tidy_diff_lib",
     ],
