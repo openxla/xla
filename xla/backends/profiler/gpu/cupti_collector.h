@@ -156,6 +156,10 @@ class CuptiTraceCollector {
                                        uint32_t correlation_id,
                                        int64_t stream_id) {}
 
+  std::optional<uint64_t> tracing_end_time_ns() const {
+    return tracing_end_time_ns_;
+  }
+
  private:
   AnnotationMap annotation_map_;
   std::optional<uint64_t> tracing_end_time_ns_;

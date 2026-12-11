@@ -57,6 +57,7 @@ namespace test {
 namespace {
 
 using ::absl_testing::IsOk;
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::stream_executor::gpu::CudaGraphAnnotationRegistry;
 using ::testing::_;
@@ -112,7 +113,7 @@ class CuptiTracerTest : public ::testing::Test {
     return options;
   }
 
-  void ExpectSuccessfulV1KernelTrace(CUpti_SubscriberHandle subscriber) {
+  void ExpectV1KernelTraceEnable(CUpti_SubscriberHandle subscriber) {
     const int resource_cb_count = IsCudaNewEnoughForGraphTraceTest() ? 5 : 0;
     EXPECT_CALL(*mock_,
                 EnableCallback(1, subscriber, CUPTI_CB_DOMAIN_RESOURCE, _))
@@ -130,6 +131,14 @@ class CuptiTracerTest : public ::testing::Test {
         .WillOnce(Return(CUPTI_SUCCESS));
     EXPECT_CALL(*mock_, ActivityEnable(CUPTI_ACTIVITY_KIND_KERNEL))
         .WillOnce(Return(CUPTI_SUCCESS));
+  }
+
+  void ExpectV1KernelTraceDisable(CUpti_SubscriberHandle subscriber,
+                                  uint64_t end_timestamp = 100) {
+    const int resource_cb_count = IsCudaNewEnoughForGraphTraceTest() ? 5 : 0;
+    EXPECT_CALL(*mock_, GetTimestamp(_))
+        .WillOnce(
+            DoAll(SetArgPointee<0>(end_timestamp), Return(CUPTI_SUCCESS)));
     EXPECT_CALL(*mock_,
                 EnableCallback(0, subscriber, CUPTI_CB_DOMAIN_RESOURCE, _))
         .Times(resource_cb_count)
@@ -144,6 +153,12 @@ class CuptiTracerTest : public ::testing::Test {
         .WillOnce(Return(CUPTI_SUCCESS));
     EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
         .WillOnce(Return(CUPTI_SUCCESS));
+  }
+
+  void ExpectSuccessfulV1KernelTrace(CUpti_SubscriberHandle subscriber,
+                                     uint64_t end_timestamp = 100) {
+    ExpectV1KernelTraceEnable(subscriber);
+    ExpectV1KernelTraceDisable(subscriber, end_timestamp);
   }
 
   void ExpectV2ResourceCallbacks(CUpti_SubscriberHandle subscriber,
@@ -1298,6 +1313,8 @@ TEST_P(CuptiEnvironmentActivityErrorV1Test, SkipsEnvironmentAndKeepsKernel) {
       .WillOnce(Invoke(cupti_wrapper_.get(), &CuptiWrapper::GetResultString));
   EXPECT_CALL(*mock_, ActivityEnable(CUPTI_ACTIVITY_KIND_KERNEL))
       .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, GetTimestamp(_))
+      .WillOnce(DoAll(SetArgPointee<0>(100), Return(CUPTI_SUCCESS)));
   EXPECT_CALL(*mock_,
               EnableCallback(0, subscriber, CUPTI_CB_DOMAIN_RESOURCE, _))
       .Times(resource_cb_count)
@@ -1373,6 +1390,81 @@ TEST_F(CuptiTracerTest,
   EXPECT_THAT(cupti_tracer_->Enable(options, cupti_collector_.get()),
               StatusIs(absl::StatusCode::kPermissionDenied));
   EXPECT_TRUE(CuptiDisabled());
+}
+
+TEST_F(CuptiTracerTest,
+       V1DisableCapturesEndTimeBeforeActivityFlushAndFinalize) {
+  EXPECT_FALSE(CuptiDisabled());
+
+  auto* const subscriber =
+      reinterpret_cast<CUpti_SubscriberHandle>(uintptr_t{1});
+  ::testing::InSequence in_sequence;
+  EXPECT_CALL(*mock_, Subscribe(_, _, _))
+      .WillOnce(DoAll(SetArgPointee<0>(subscriber), Return(CUPTI_SUCCESS)));
+  ExpectSuccessfulV1KernelTrace(subscriber, /*end_timestamp=*/12345);
+  EXPECT_CALL(*mock_, Finalize()).WillOnce(Return(CUPTI_SUCCESS));
+
+  CuptiTracerOptions options = KernelTraceOptions();
+  options.prefer_cupti_v2 = false;
+  options.cupti_finalize = true;
+  EnableProfiling(options);
+  DisableProfiling();
+
+  EXPECT_THAT(cupti_collector_->GetTracingEndTimeNs(), IsOkAndHolds(12345));
+  EXPECT_FALSE(CuptiDisabled());
+}
+
+TEST_F(CuptiTracerTest,
+       V1GetTimestampFailureTriggersSingleTeardownAndLeavesEndTimeUnset) {
+  EXPECT_FALSE(CuptiDisabled());
+
+  auto* const subscriber =
+      reinterpret_cast<CUpti_SubscriberHandle>(uintptr_t{1});
+  const int resource_cb_count = IsCudaNewEnoughForGraphTraceTest() ? 5 : 0;
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
+                       HasSubstr("cuptiGetResultString: ignored")))
+      .Times(0);
+  EXPECT_CALL(
+      log, Log(absl::LogSeverity::kWarning, _,
+               ::testing::AllOf(
+                   HasSubstr("Unable to read a CUPTI V1 tracing end timestamp"),
+                   ::testing::Not(HasSubstr("ERROR-WHEN-GETTING-NAME")))))
+      .Times(1);
+  ::testing::InSequence in_sequence;
+  EXPECT_CALL(*mock_, Subscribe(_, _, _))
+      .WillOnce(DoAll(SetArgPointee<0>(subscriber), Return(CUPTI_SUCCESS)));
+  ExpectV1KernelTraceEnable(subscriber);
+  EXPECT_CALL(*mock_, GetTimestamp(_))
+      .WillOnce(Return(CUPTI_ERROR_INVALID_PARAMETER));
+  EXPECT_CALL(*mock_, GetResultString(CUPTI_ERROR_INVALID_PARAMETER, _))
+      .WillOnce(Invoke(cupti_wrapper_.get(), &CuptiWrapper::GetResultString));
+  // CuptiErrorManager runs its LIFO undo stack once during GetTimestamp().
+  EXPECT_CALL(*mock_, ActivityDisable(CUPTI_ACTIVITY_KIND_KERNEL))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, EnableCallback(0, subscriber, CUPTI_CB_DOMAIN_DRIVER_API,
+                                     CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_,
+              EnableCallback(0, subscriber, CUPTI_CB_DOMAIN_RESOURCE, _))
+      .Times(resource_cb_count)
+      .WillRepeatedly(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, Unsubscribe(subscriber)).WillOnce(Return(CUPTI_SUCCESS));
+
+  CuptiTracerOptions options = KernelTraceOptions();
+  options.prefer_cupti_v2 = false;
+  options.cupti_finalize = true;
+  EnableProfiling(options);
+  log.StartCapturingLogs();
+  DisableProfiling();
+  log.StopCapturingLogs();
+
+  EXPECT_TRUE(CuptiDisabled());
+  EXPECT_TRUE(cupti_tracer_->IsAvailable());
+  EXPECT_THAT(
+      cupti_collector_->GetTracingEndTimeNs(),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               HasSubstr("CUPTI tracing end timestamp is unavailable")));
 }
 }  // namespace
 }  // namespace test
