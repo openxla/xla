@@ -1884,8 +1884,9 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceSingleChunk) {
     ASSERT_EQ(gather.chunk_size(), 16);
 
     Shape dst_shape = ShapeUtil::MakeShape(S32, {4});
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> sliced_buffer,
-                         src_buffer->CopySlice(gather, dst_shape));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PjRtBuffer> sliced_buffer,
+        src_buffer->CopySlice(gather, dst_shape, memory_space));
     EXPECT_EQ(sliced_buffer->on_device_shape(), dst_shape);
     EXPECT_EQ(sliced_buffer->memory_space(), memory_space);
 
@@ -1930,8 +1931,9 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceMultiChunkWithTranspose) {
     ASSERT_GT(gather.num_chunks(), 1);
 
     Shape dst_shape = ShapeUtil::MakeShape(S32, {2, 2});
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> sliced_buffer,
-                         src_buffer->CopySlice(gather, dst_shape));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PjRtBuffer> sliced_buffer,
+        src_buffer->CopySlice(gather, dst_shape, memory_space));
     EXPECT_EQ(sliced_buffer->on_device_shape(), dst_shape);
     EXPECT_EQ(sliced_buffer->memory_space(), memory_space);
 
@@ -1968,7 +1970,7 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceZeroSizedGather) {
 
   Shape dst_shape = ShapeUtil::MakeShape(S32, {0});
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> sliced_buffer,
-                       src_buffer->CopySlice(gather, dst_shape));
+                       src_buffer->CopySlice(gather, dst_shape, pinned_space));
   EXPECT_EQ(sliced_buffer->on_device_shape(), dst_shape);
   ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> result_literal,
                        sliced_buffer->ToLiteral().Await());
@@ -2003,8 +2005,9 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceDelayedReadiness) {
   StridedGather gather(spec);
 
   Shape dst_shape = ShapeUtil::MakeShape(S32, {2});
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> sliced_buffer,
-                       blocked_buffer->CopySlice(gather, dst_shape));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> sliced_buffer,
+      blocked_buffer->CopySlice(gather, dst_shape, pinned_space));
 
   Future<> ready_future = sliced_buffer->GetReadyFuture();
   EXPECT_FALSE(ready_future.IsReady());
@@ -2045,8 +2048,9 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceControlDependencyError) {
   StridedGather gather(spec);
 
   Shape dst_shape = ShapeUtil::MakeShape(S32, {2});
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> sliced_buffer,
-                       blocked_buffer->CopySlice(gather, dst_shape));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> sliced_buffer,
+      blocked_buffer->CopySlice(gather, dst_shape, pinned_space));
 
   Future<> ready_future = sliced_buffer->GetReadyFuture();
   EXPECT_FALSE(ready_future.IsReady());
@@ -2084,7 +2088,7 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceInvalidArgument) {
     };
     StridedGather gather(spec);
     Shape dst_shape = ShapeUtil::MakeShape(S32, {1});
-    EXPECT_THAT(buffer->CopySlice(gather, dst_shape),
+    EXPECT_THAT(buffer->CopySlice(gather, dst_shape, pinned_space),
                 ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
@@ -2099,7 +2103,7 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceInvalidArgument) {
     };
     StridedGather gather(spec);
     Shape dst_shape = ShapeUtil::MakeShape(S32, {1});
-    EXPECT_THAT(buffer->CopySlice(gather, dst_shape),
+    EXPECT_THAT(buffer->CopySlice(gather, dst_shape, pinned_space),
                 ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
@@ -2115,7 +2119,7 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceInvalidArgument) {
     StridedGather gather(spec);
     Shape mismatched_dst_shape =
         ShapeUtil::MakeShape(S32, {2});  // 8 bytes != 4 bytes
-    EXPECT_THAT(buffer->CopySlice(gather, mismatched_dst_shape),
+    EXPECT_THAT(buffer->CopySlice(gather, mismatched_dst_shape, pinned_space),
                 ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
@@ -2131,9 +2135,64 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceInvalidArgument) {
     };
     StridedGather gather(spec);
     Shape dst_shape = ShapeUtil::MakeShape(S32, {1});
-    EXPECT_THAT(buffer->CopySlice(gather, dst_shape),
+    EXPECT_THAT(buffer->CopySlice(gather, dst_shape, pinned_space),
                 ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
   }
+}
+
+TEST(PjRtCpuClientTest, CopySliceWithNullMemorySpaceReturnsInvalidArgument) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetPjRtCpuClient(CpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_space,
+      client->addressable_devices().front()->memory_space_by_kind(
+          PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buffer,
+                       client->CreateUninitializedBuffer(
+                           ShapeUtil::MakeShape(S32, {4}), pinned_space));
+  StridedGather::Spec spec = {
+      .element_size = 4,
+      .counts = {1},
+      .src_byte_offset = 0,
+      .src_byte_size = 16,
+      .src_byte_strides = {4},
+  };
+
+  EXPECT_THAT(
+      buffer->CopySlice(StridedGather(spec), ShapeUtil::MakeShape(S32, {1}),
+                        /*dst_memory_space=*/nullptr),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("null")));
+}
+
+TEST(PjRtCpuClientTest,
+     CopySliceWithCrossClientMemorySpaceReturnsInvalidArgument) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetPjRtCpuClient(CpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> other_client,
+                       GetPjRtCpuClient(CpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_space,
+      client->addressable_devices().front()->memory_space_by_kind(
+          PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * other_pinned_space,
+      other_client->addressable_devices().front()->memory_space_by_kind(
+          PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buffer,
+                       client->CreateUninitializedBuffer(
+                           ShapeUtil::MakeShape(S32, {4}), pinned_space));
+  StridedGather::Spec spec = {
+      .element_size = 4,
+      .counts = {1},
+      .src_byte_offset = 0,
+      .src_byte_size = 16,
+      .src_byte_strides = {4},
+  };
+
+  EXPECT_THAT(
+      buffer->CopySlice(StridedGather(spec), ShapeUtil::MakeShape(S32, {1}),
+                        other_pinned_space),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("same client")));
 }
 
 TEST(PjRtCpuClientTest, PjRtBufferUpdateSliceSingleChunk) {
@@ -2509,6 +2568,216 @@ TEST(PjRtCpuClientTest, PjRtBufferUpdateSliceInvalidArgument) {
     EXPECT_THAT(target_buffer->UpdateSlice(valid_gather, slice_buffer.get()),
                 ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
   }
+}
+
+TEST(PjRtCpuClientTest, PjRtBufferUpdateSliceRejectsCrossClientSlice) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetPjRtCpuClient(CpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> other_client,
+                       GetPjRtCpuClient(CpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_space,
+      client->addressable_devices().front()->memory_space_by_kind(
+          PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * other_pinned_space,
+      other_client->addressable_devices().front()->memory_space_by_kind(
+          PinnedHostMemorySpace::kKind));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> target_buffer,
+                       client->CreateUninitializedBuffer(
+                           ShapeUtil::MakeShape(S32, {3}), pinned_space));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> other_slice,
+                       other_client->CreateUninitializedBuffer(
+                           ShapeUtil::MakeShape(S32, {1}), other_pinned_space));
+
+  StridedGather::Spec spec = {
+      .element_size = sizeof(int32_t),
+      .counts = {1},
+      .src_byte_offset = 0,
+      .src_byte_size = 3 * sizeof(int32_t),
+      .src_byte_strides = {sizeof(int32_t)},
+  };
+  EXPECT_THAT(
+      target_buffer->UpdateSlice(StridedGather(spec), other_slice.get()),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("same client")));
+  EXPECT_FALSE(target_buffer->IsDeleted());
+}
+
+class PjRtCpuCrossMemorySliceTest
+    : public ::testing::TestWithParam<
+          std::pair<absl::string_view, absl::string_view>> {};
+
+TEST_P(PjRtCpuCrossMemorySliceTest, CopySliceAcrossMemorySpaces) {
+  const auto [src_kind, dst_kind] = GetParam();
+  CpuClientOptions options;
+  options.enable_swap_memory_space = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetPjRtCpuClient(std::move(options)));
+  PjRtDevice* device = client->addressable_devices().front();
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * src_space,
+                       device->memory_space_by_kind(src_kind));
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * dst_space,
+                       device->memory_space_by_kind(dst_kind));
+
+  Literal src_literal =
+      LiteralUtil::CreateR2<int32_t>({{10, 11, 12}, {20, 21, 22}});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> src_buffer,
+      client->BufferFromHostLiteral(src_literal, src_space,
+                                    /*device_layout=*/nullptr));
+
+  StridedGather::Spec spec = {
+      .element_size = 2 * sizeof(int32_t),
+      .counts = {2},
+      .src_byte_offset = sizeof(int32_t),
+      .src_byte_size = 6 * sizeof(int32_t),
+      .src_byte_strides = {3 * sizeof(int32_t)},
+  };
+  Shape dst_shape = ShapeUtil::MakeShape(S32, {2, 2});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> sliced,
+      src_buffer->CopySlice(StridedGather(spec), dst_shape, dst_space));
+  EXPECT_EQ(sliced->memory_space(), dst_space);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> result,
+                       sliced->ToLiteral().Await());
+  EXPECT_THAT(result->data<int32_t>(), ElementsAre(11, 12, 21, 22));
+}
+
+TEST_P(PjRtCpuCrossMemorySliceTest, UpdateSliceAcrossMemorySpaces) {
+  const auto [src_kind, dst_kind] = GetParam();
+  CpuClientOptions options;
+  options.enable_swap_memory_space = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetPjRtCpuClient(std::move(options)));
+  PjRtDevice* device = client->addressable_devices().front();
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * slice_space,
+                       device->memory_space_by_kind(src_kind));
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * target_space,
+                       device->memory_space_by_kind(dst_kind));
+
+  Literal target_literal =
+      LiteralUtil::CreateR2<int32_t>({{10, 11, 12}, {20, 21, 22}});
+  Literal slice_literal = LiteralUtil::CreateR2<int32_t>({{81, 82}, {91, 92}});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> target_buffer,
+      client->BufferFromHostLiteral(target_literal, target_space,
+                                    /*device_layout=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> slice_buffer,
+      client->BufferFromHostLiteral(slice_literal, slice_space,
+                                    /*device_layout=*/nullptr));
+
+  StridedGather::Spec spec = {
+      .element_size = 2 * sizeof(int32_t),
+      .counts = {2},
+      .src_byte_offset = sizeof(int32_t),
+      .src_byte_size = 6 * sizeof(int32_t),
+      .src_byte_strides = {3 * sizeof(int32_t)},
+  };
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> updated,
+      target_buffer->UpdateSlice(StridedGather(spec), slice_buffer.get()));
+  EXPECT_TRUE(target_buffer->IsDeleted());
+  EXPECT_FALSE(slice_buffer->IsDeleted());
+  EXPECT_EQ(updated->memory_space(), target_space);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> result,
+                       updated->ToLiteral().Await());
+  EXPECT_THAT(result->data<int32_t>(), ElementsAre(10, 81, 82, 20, 91, 92));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    CrossMemorySpacePairs, PjRtCpuCrossMemorySliceTest,
+    ::testing::Values(
+        std::make_pair(PinnedHostMemorySpace::kKind,
+                       UnpinnedHostMemorySpace::kKind),
+        std::make_pair(UnpinnedHostMemorySpace::kKind,
+                       PinnedHostMemorySpace::kKind),
+        std::make_pair(PinnedHostMemorySpace::kKind, SwapMemorySpace::kKind),
+        std::make_pair(SwapMemorySpace::kKind, PinnedHostMemorySpace::kKind),
+        std::make_pair(UnpinnedHostMemorySpace::kKind, SwapMemorySpace::kKind),
+        std::make_pair(SwapMemorySpace::kKind, UnpinnedHostMemorySpace::kKind),
+        std::make_pair(CpuDeviceMemorySpace::kKind, SwapMemorySpace::kKind),
+        std::make_pair(SwapMemorySpace::kKind, CpuDeviceMemorySpace::kKind)),
+    [](const ::testing::TestParamInfo<PjRtCpuCrossMemorySliceTest::ParamType>&
+           info) {
+      return std::string(info.param.first) + "_to_" +
+             std::string(info.param.second);
+    });
+
+TEST(PjRtCpuClientTest, CopySliceAcrossAddressableDevices) {
+  CpuClientOptions options;
+  options.cpu_device_count = 2;
+  options.enable_swap_memory_space = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetPjRtCpuClient(std::move(options)));
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * dev0_pinned,
+                       client->addressable_devices()[0]->memory_space_by_kind(
+                           PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * dev1_swap,
+                       client->addressable_devices()[1]->memory_space_by_kind(
+                           SwapMemorySpace::kKind));
+  Literal src_literal = LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> src,
+      client->BufferFromHostLiteral(src_literal, dev0_pinned,
+                                    /*device_layout=*/nullptr));
+  StridedGather::Spec spec = {
+      .element_size = 2 * sizeof(int32_t),
+      .counts = {1},
+      .src_byte_offset = sizeof(int32_t),
+      .src_byte_size = 4 * sizeof(int32_t),
+      .src_byte_strides = {2 * sizeof(int32_t)},
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> copied,
+      src->CopySlice(StridedGather(spec), ShapeUtil::MakeShape(S32, {2}),
+                     dev1_swap));
+
+  EXPECT_EQ(copied->memory_space(), dev1_swap);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> copied_literal,
+                       copied->ToLiteral().Await());
+  EXPECT_THAT(copied_literal->data<int32_t>(), ElementsAre(2, 3));
+}
+
+TEST(PjRtCpuClientTest, UpdateSliceAcrossAddressableDevices) {
+  CpuClientOptions options;
+  options.cpu_device_count = 2;
+  options.enable_swap_memory_space = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetPjRtCpuClient(std::move(options)));
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * dev0_pinned,
+                       client->addressable_devices()[0]->memory_space_by_kind(
+                           PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * dev1_swap,
+                       client->addressable_devices()[1]->memory_space_by_kind(
+                           SwapMemorySpace::kKind));
+  Literal target_literal = LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> target,
+      client->BufferFromHostLiteral(target_literal, dev0_pinned,
+                                    /*device_layout=*/nullptr));
+  Literal patch_literal = LiteralUtil::CreateR1<int32_t>({20, 30});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> patch,
+      client->BufferFromHostLiteral(patch_literal, dev1_swap,
+                                    /*device_layout=*/nullptr));
+  StridedGather::Spec spec = {
+      .element_size = 2 * sizeof(int32_t),
+      .counts = {1},
+      .src_byte_offset = sizeof(int32_t),
+      .src_byte_size = 4 * sizeof(int32_t),
+      .src_byte_strides = {2 * sizeof(int32_t)},
+  };
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> updated,
+                       target->UpdateSlice(StridedGather(spec), patch.get()));
+
+  EXPECT_EQ(updated->memory_space(), dev0_pinned);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> updated_literal,
+                       updated->ToLiteral().Await());
+  EXPECT_THAT(updated_literal->data<int32_t>(), ElementsAre(1, 20, 30, 4));
 }
 
 class CountingThreadPool : public Eigen::ThreadPoolInterface {
