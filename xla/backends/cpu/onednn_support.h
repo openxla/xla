@@ -38,6 +38,18 @@ using dnnl::graph::op;
 bool IsOneDnnSupportedDType(PrimitiveType dtype,
                             const TargetMachineFeatures* cpu_features);
 
+enum class HostBf16DotSupport {
+  kUnsupported,
+  kSupported,
+};
+
+bool IsOneDnnSupportedDotDType(PrimitiveType dtype,
+                               const TargetMachineFeatures* cpu_features,
+                               HostBf16DotSupport host_bf16_dot_support);
+
+bool IsOneDnnSupportedDotDType(PrimitiveType dtype,
+                               const TargetMachineFeatures* cpu_features);
+
 // Returns true if the shape doesn't have a layout or the layout is descending.
 bool IsOneDnnSupportedLayout(const Shape& shape);
 

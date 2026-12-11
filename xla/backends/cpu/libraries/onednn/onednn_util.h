@@ -37,6 +37,20 @@ limitations under the License.
 namespace xla {
 namespace cpu {
 
+constexpr bool IsBf16DotSupportedForIsa(dnnl::cpu_isa isa) {
+  // Under oneDNN's threadpool runtime, BF16 matmul (brgemm_matmul) requires
+  // avx512_core_bf16 or avx2_vnni_2; older AVX-512 CPUs such as Skylake-X and
+  // Ice Lake (avx512_core / avx512_core_vnni) fall back to ref:any. Non-dot
+  // ops (e.g., conv, softmax, layernorm) still have JIT BF16 emulation on
+  // avx512_core, so this stricter check applies only to dots.
+  auto has = [isa](dnnl::cpu_isa tier) {
+    const unsigned mask = static_cast<unsigned>(tier);
+    return (static_cast<unsigned>(isa) & mask) == mask;
+  };
+  return has(dnnl::cpu_isa::avx512_core_bf16) ||
+         has(dnnl::cpu_isa::avx2_vnni_2);
+}
+
 inline bool IsSupportedType(xla::PrimitiveType dtype) {
   using tsl::port::CPUFeature;
   // TODO(intel-tf): Enable more types.
@@ -69,6 +83,16 @@ inline bool IsSupportedType(xla::PrimitiveType dtype) {
       return false;
   }
   return false;
+}
+
+inline bool IsSupportedDotType(xla::PrimitiveType dtype) {
+  if (!IsSupportedType(dtype)) {
+    return false;
+  }
+  if (dtype != BF16) {
+    return true;
+  }
+  return IsBf16DotSupportedForIsa(dnnl::get_effective_cpu_isa());
 }
 
 inline bool HasAMXTile() {

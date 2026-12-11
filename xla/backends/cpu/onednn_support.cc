@@ -71,6 +71,27 @@ bool IsOneDnnSupportedDType(PrimitiveType dtype,
   }
 }
 
+bool IsOneDnnSupportedDotDType(PrimitiveType dtype,
+                               const TargetMachineFeatures* cpu_features,
+                               HostBf16DotSupport host_bf16_dot_support) {
+  if (dtype == BF16) {
+    return host_bf16_dot_support == HostBf16DotSupport::kSupported ||
+           (cpu_features != nullptr && cpu_features->has_avx512bf16());
+  }
+  return IsOneDnnSupportedDType(dtype, cpu_features);
+}
+
+bool IsOneDnnSupportedDotDType(PrimitiveType dtype,
+                               const TargetMachineFeatures* cpu_features) {
+  if (dtype != BF16) {
+    return IsOneDnnSupportedDType(dtype, cpu_features);
+  }
+  return IsOneDnnSupportedDotDType(dtype, cpu_features,
+                                   IsSupportedDotType(BF16)
+                                       ? HostBf16DotSupport::kSupported
+                                       : HostBf16DotSupport::kUnsupported);
+}
+
 bool IsOneDnnSupportedLayout(const Shape& shape) {
   return !shape.has_layout() || LayoutUtil::HasDescendingLayout(shape.layout());
 }
@@ -97,7 +118,7 @@ absl::StatusOr<bool> IsDotSupportedByOneDnn(
       lhs_shape.element_type() != out_shape.element_type()) {
     return false;
   }
-  if (!IsOneDnnSupportedDType(out_shape.element_type(), cpu_features)) {
+  if (!IsOneDnnSupportedDotDType(out_shape.element_type(), cpu_features)) {
     return false;
   }
 

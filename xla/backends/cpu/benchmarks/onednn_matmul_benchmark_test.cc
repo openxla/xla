@@ -57,7 +57,7 @@ static void BM_oneDNN_MM(benchmark::State& state) {
   if (dtype == F32) {
     p0 = *LiteralUtil::CreateRandomLiteral<F32>(lhs_shape, &engine, 1.0f, 0.1f);
     p1 = *LiteralUtil::CreateRandomLiteral<F32>(rhs_shape, &engine, 1.0f, 0.1f);
-  } else if (dtype == BF16 && IsSupportedType(BF16)) {
+  } else if (dtype == BF16 && IsSupportedDotType(BF16)) {
     p0 =
         *LiteralUtil::CreateRandomLiteral<BF16>(lhs_shape, &engine, 1.0f, 0.1f);
     p1 =
