@@ -1915,11 +1915,15 @@ absl::Status AlgebraicSimplifierVisitor::HandleBitcastConvert(
     HloInstruction* bitcast) {
   auto operand = bitcast->mutable_operand(0);
 
-  // In a chain of BitcastConverts, only keep the last one.
+  // In a chain of BitcastConverts, only keep the last one if that is valid.
   if (HloOpcode::kBitcastConvert == operand->opcode()) {
-    return ReplaceWithNewInstruction(
-        bitcast, HloInstruction::CreateBitcastConvert(
-                     bitcast->shape(), operand->mutable_operand(0)));
+    absl::StatusOr<Shape> shape = ShapeInference::InferBitcastConvertShape(
+        operand->operand(0)->shape(), bitcast->shape().element_type());
+    if (shape.ok() && ShapeUtil::Compatible(*shape, bitcast->shape())) {
+      return ReplaceWithNewInstruction(
+          bitcast, HloInstruction::CreateBitcastConvert(
+                       bitcast->shape(), operand->mutable_operand(0)));
+    }
   }
 
   ABSL_ASSIGN_OR_RETURN(bool replaced,
@@ -2754,7 +2758,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
   }
 
   // (A / B) / (C / D)  =>  (A / B)*(D / C) => (A * D) / (B * C)
-  if (Match(divide, m::Divide(m::Divide(m::Op(&a), m::Op(&b)),
+  if (ShouldReassociateDivide() &&
+      Match(divide, m::Divide(m::Divide(m::Op(&a), m::Op(&b)),
                               m::Divide(m::Op(&c), m::Op(&d))))) {
     ABSL_ASSIGN_OR_RETURN(auto a_times_d,
                           MakeBinaryHlo(HloOpcode::kMultiply, a, d));
@@ -2767,7 +2772,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
   }
 
   // (A / B) / C => A / (B * C)
-  if (Match(divide, m::Divide(m::Divide(m::Op(&a), m::Op(&b)), m::Op(&c)))) {
+  if (ShouldReassociateDivide() &&
+      Match(divide, m::Divide(m::Divide(m::Op(&a), m::Op(&b)), m::Op(&c)))) {
     ABSL_ASSIGN_OR_RETURN(auto b_times_c,
                           MakeBinaryHlo(HloOpcode::kMultiply, b, c));
     ABSL_ASSIGN_OR_RETURN(auto new_divide,
@@ -2776,7 +2782,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
   }
 
   // A / (B / C) => (A*C) / B
-  if (Match(divide, m::Divide(m::Op(&a), m::Divide(m::Op(&b), m::Op(&c))))) {
+  if (ShouldReassociateDivide() &&
+      Match(divide, m::Divide(m::Op(&a), m::Divide(m::Op(&b), m::Op(&c))))) {
     ABSL_ASSIGN_OR_RETURN(auto a_times_c,
                           MakeBinaryHlo(HloOpcode::kMultiply, a, c));
     ABSL_ASSIGN_OR_RETURN(auto new_divide,
@@ -10654,9 +10661,13 @@ absl::Status AlgebraicSimplifierVisitor::HandleTranspose(
     }
   }
 
-  // Replace transpose with a reshape if more than one degenerate method is
+  // Replace transpose with a reshape if only degenerate dimensions are
   // permuted.
-  if (OnlyPermutesDegenerateDims(transpose->shape(), transpose->dimensions())) {
+  bool can_replace_with_reshape =
+      !options_.is_layout_sensitive() ||
+      ReshapeIsBitcast(operand->shape(), transpose->shape());
+  if (can_replace_with_reshape &&
+      OnlyPermutesDegenerateDims(transpose->shape(), transpose->dimensions())) {
     return ReplaceWithNewInstruction(
         transpose, HloInstruction::CreateReshape(
                        transpose->shape(), transpose->mutable_operand(0)));

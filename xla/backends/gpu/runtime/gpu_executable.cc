@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/base/log_severity.h"
 #include "absl/base/nullability.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
@@ -60,13 +61,18 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/collective_memory_cache.h"
 #include "xla/backends/gpu/runtime/collective_memory_requests.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
+#include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_buffer_conversion_pass.h"
 #include "xla/backends/gpu/runtime/command_buffer_requests.h"
+#include "xla/backends/gpu/runtime/command_buffer_thunk.h"
+#include "xla/backends/gpu/runtime/dynamic_slice_fusion_v2_thunk.h"
 #include "xla/backends/gpu/runtime/execution_stream_id.h"
 #include "xla/backends/gpu/runtime/gpu_executable_buffer_allocator.h"
 #include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/backends/gpu/runtime/gpu_module_globals.h"
+#include "xla/backends/gpu/runtime/launch_ordering.h"
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
+#include "xla/backends/gpu/runtime/stream_executor_util.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_buffer_debug_pass.h"
@@ -91,7 +97,6 @@ limitations under the License.
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/gpu_executable.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/stream_executor_util.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
@@ -297,22 +302,11 @@ ProvisionLocalityDomainStreams(
 using ::tsl::profiler::ScopedAnnotation;
 
 // Returns the number of additional streams to allocate for a `GpuExecutable`.
-static GpuExecutable::NumAdditionalStreams GetNumAdditionalStreams(
-    ThunkExecutor& executor, const DebugOptions& opts) {
-  // First initialize based on what was requested via the DebugOptions.
-  int compute = opts.xla_gpu_executable_num_compute_streams();
-  int comm = opts.xla_gpu_executable_num_communication_streams();
-
-  // Clamp explicitly requested stream counts to non-negative values.
-  compute = std::max(0, compute);
-  comm = std::max(0, comm);
-  bool need_d2h_stream = false;
-  bool need_h2d_stream = false;
-  absl::flat_hash_set<LocalityDomainStreamId> locality_domains;
-
-  // Then traverse all thunks to see if anyone requested more streams. This
-  // also sizes sparse collective-domain stream pools from their assigned IDs.
-  for (const auto& thunk : executor.thunks()) {
+static void CollectAdditionalStreams(
+    const ThunkSequence& thunks, int& compute, int& comm, bool& need_d2h_stream,
+    bool& need_h2d_stream,
+    absl::flat_hash_set<LocalityDomainStreamId>& locality_domains) {
+  for (const auto& thunk : thunks) {
     thunk->Walk([&](Thunk* nested) {
       if (auto* async_start = dynamic_cast<AsyncStartThunk*>(nested)) {
         ExecutionStreamId id = async_start->execution_stream_id();
@@ -329,9 +323,87 @@ static GpuExecutable::NumAdditionalStreams GetNumAdditionalStreams(
         } else if (id.is_locality_domain()) {
           locality_domains.insert(id.locality_domain_id());
         }
+      } else if (nested->kind() == Thunk::kDynamicSliceFusion) {
+        // DynamicSliceFusionV2Thunk hides embedded thunks from Thunk::Walk.
+        const auto& dynamic_slice =
+            static_cast<const DynamicSliceFusionV2Thunk&>(*nested);
+        CollectAdditionalStreams(dynamic_slice.thunks(), compute, comm,
+                                 need_d2h_stream, need_h2d_stream,
+                                 locality_domains);
       }
     });
   }
+}
+
+// Returns true if any collective or collective kernel thunk executes inside a
+// `CommandBufferThunk`, recursing into `DynamicSliceFusionV2Thunk` whose
+// embedded thunks are hidden from `Thunk::Walk`.
+static bool ContainsCollectiveInCommandBuffer(const ThunkSequence& thunks,
+                                              bool in_command_buffer = false) {
+  for (const std::unique_ptr<Thunk>& thunk : thunks) {
+    bool found = false;
+    auto check_thunk = [&](const Thunk* node, bool inside_cmd_buffer) {
+      if (found) {
+        return;
+      }
+      if (inside_cmd_buffer &&
+          (node->IsCollective() || node->kind() == Thunk::kCollectiveKernel)) {
+        found = true;
+        return;
+      }
+      if (node->kind() == Thunk::kDynamicSliceFusion) {
+        const auto& dynamic_slice =
+            static_cast<const DynamicSliceFusionV2Thunk&>(*node);
+        if (ContainsCollectiveInCommandBuffer(dynamic_slice.thunks(),
+                                              inside_cmd_buffer)) {
+          found = true;
+        }
+      }
+    };
+    thunk->Walk([&](const Thunk* nested) {
+      if (found) {
+        return;
+      }
+      if (!in_command_buffer && nested->kind() == Thunk::kCommandBuffer) {
+        nested->Walk([&](const Thunk* cmd_thunk) {
+          check_thunk(cmd_thunk, /*inside_cmd_buffer=*/true);
+        });
+        static_cast<const CommandBufferThunk&>(*nested)
+            .WalkCommands([&](const Command* cmd) {
+              cmd->Walk([&](const Thunk* cmd_thunk) {
+                check_thunk(cmd_thunk, /*inside_cmd_buffer=*/true);
+              });
+              return absl::OkStatus();
+            })
+            .IgnoreError();
+      } else {
+        check_thunk(nested, in_command_buffer);
+      }
+    });
+    if (found) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static GpuExecutable::NumAdditionalStreams GetNumAdditionalStreams(
+    ThunkExecutor& executor, const DebugOptions& opts) {
+  // First initialize based on what was requested via the DebugOptions.
+  int compute = opts.xla_gpu_executable_num_compute_streams();
+  int comm = opts.xla_gpu_executable_num_communication_streams();
+
+  // Clamp explicitly requested stream counts to non-negative values.
+  compute = std::max(0, compute);
+  comm = std::max(0, comm);
+  bool need_d2h_stream = false;
+  bool need_h2d_stream = false;
+  absl::flat_hash_set<LocalityDomainStreamId> locality_domains;
+
+  // Then traverse all thunks to see if anyone requested more streams. This
+  // also sizes sparse collective-domain stream pools from their assigned IDs.
+  CollectAdditionalStreams(executor.thunks(), compute, comm, need_d2h_stream,
+                           need_h2d_stream, locality_domains);
 
   std::vector<LocalityDomainStreamId> sorted_locality_domains(
       locality_domains.begin(), locality_domains.end());
@@ -535,13 +607,42 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
       params.gpu_topology.has_value()
           ? std::max<int64_t>(params.gpu_topology->slice_size(), 0)
           : module_config_metadata->slice_size;
+  // Ensure thunk passes observe explicit launch ordering if either load-time
+  // or module-config debug options enable it (e.g., in GpuExecutable::FromProto
+  // when compiled with launch ordering and loaded with default flags).
+  const bool explicit_launch_ordering =
+      params.debug_options.xla_gpu_experimental_explicit_launch_ordering() ||
+      module_config_metadata->debug_options
+          .xla_gpu_experimental_explicit_launch_ordering();
+  DebugOptions thunk_pass_debug_options = params.debug_options;
+  if (explicit_launch_ordering) {
+    thunk_pass_debug_options.set_xla_gpu_experimental_explicit_launch_ordering(
+        true);
+  }
   ABSL_RETURN_IF_ERROR(RunThunkPasses(
-      params.debug_options, params.device_description, seq_thunk.get(),
+      thunk_pass_debug_options, params.device_description, seq_thunk.get(),
       params.debug_module.get(), module_output_slices, allocator,
       devices_per_host, slice_size));
   // Extract modified thunks back into a ThunkExecutor.
   auto executor =
       std::make_unique<ThunkExecutor>(std::move(seq_thunk->thunks()));
+
+  // A collective inside a command buffer records no launch event.
+  if (explicit_launch_ordering) {
+    if (absl::c_linear_search(
+            params.debug_options.xla_gpu_enable_command_buffer(),
+            DebugOptions::COLLECTIVES)) {
+      return absl::InvalidArgumentError(
+          "xla_gpu_experimental_explicit_launch_ordering does not order "
+          "collectives inside command buffers, remove COLLECTIVES from "
+          "xla_gpu_enable_command_buffer");
+    }
+    if (ContainsCollectiveInCommandBuffer(executor->thunks())) {
+      return absl::InvalidArgumentError(
+          "xla_gpu_experimental_explicit_launch_ordering does not order "
+          "collectives inside command buffers");
+    }
+  }
 
   // Precompute if collectives should use minimal resource once, as it can be
   // expensive because it requires whole HLO module traversal.
@@ -1102,6 +1203,7 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
         persistent_alloc_indices,
         &command_buffer_requests,
         &ffi_kernel_registry};
+    initialize_params.locality_domain_streams = locality_domain_streams;
 
     tsl::profiler::TraceMe trace_initialize("Thunks::Initialize");
     ABSL_RETURN_IF_ERROR(thunk_executor.Initialize(initialize_params));
@@ -1117,6 +1219,23 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
         RendezvousAfterInitialization(*run_options, debug_options));
   }
 
+  // A backend that records no launch event has nothing to order.
+  std::optional<LaunchOrdering> launch_ordering;
+  if (debug_options.xla_gpu_experimental_explicit_launch_ordering()) {
+    ABSL_ASSIGN_OR_RETURN(bool records_launch_completion,
+                          collective_cliques.SupportsLaunchCompletion(
+                              collective_params.global_device_id));
+    if (records_launch_completion) {
+      se::StreamExecutor* device = main_stream->parent();
+      launch_ordering.emplace(
+          device->GetOrConstructResource<LaunchEventPool>(device));
+    } else {
+      tsl::profiler::TraceMe::InstantActivity([] {
+        return "LaunchOrderingDisabled: backend records no launch event";
+      });
+    }
+  }
+
   // Prepare parameters for thunks execution.
   Thunk::ExecuteParams execute_params = Thunk::ExecuteParams::Create(
       *run_options, buffer_allocations, main_stream,
@@ -1124,6 +1243,8 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
       &collective_memory, std::move(compute_streams.streams),
       &execution_scoped_state, persistent_alloc_indices,
       std::move(locality_domain_streams));
+  execute_params.launch_ordering =
+      launch_ordering ? &*launch_ordering : nullptr;
 
   // device_to_host_stream/host_to_device_stream above come from run_options,
   // which are only populated when running through PJRT. Fall back to a
@@ -1156,9 +1277,23 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
     }
   }
 
+  // Retire borrowed launch events while all borrowed streams are still alive,
+  // even if execution returns early or runs asynchronously on the GPU.
+  absl::Cleanup retire_launch_ordering = [&] {
+    if (launch_ordering.has_value()) {
+      absl::Status status = launch_ordering->Retire();
+      if (!status.ok()) {
+        LOG(ERROR) << "Failed to retire launch ordering events: " << status;
+      }
+    }
+  };
+
   XLA_VLOG_DEVICE(1, run_options->device_ordinal())
       << "Start GpuExecutable::ExecuteOnStream module: " << module_name;
   ABSL_RETURN_IF_ERROR(thunk_executor.ExecuteOnStream(execute_params));
+  if (launch_ordering.has_value()) {
+    ABSL_RETURN_IF_ERROR(launch_ordering->Retire());
+  }
   tracker.reset();
   XLA_VLOG_DEVICE(1, run_options->device_ordinal())
       << "End GpuExecutable::ExecuteOnStream module: " << module_name;
@@ -1676,7 +1811,7 @@ absl::Status GpuExecutable::ExecuteThunks(
   ScopedModuleAnnotations module_annotations(&module_annotations_);
 
   Thunk::ExecutableSource executable_source = {"", binary_,
-                                               dnn_compiled_graphs_};
+                                               &dnn_compiled_graphs_};
 
   se::StreamExecutor* executor = run_options->stream()->parent();
 
@@ -1882,6 +2017,10 @@ GpuExecutable::ModuleConfigMetadataFromProto(
     metadata.debug_options.set_xla_gpu_experimental_nccl_window_symmetric(
         load_time_debug_options.xla_gpu_experimental_nccl_window_symmetric());
   }
+  if (load_time_debug_options.xla_gpu_experimental_explicit_launch_ordering()) {
+    metadata.debug_options.set_xla_gpu_experimental_explicit_launch_ordering(
+        true);
+  }
 
   metadata.slice_size = config.partition_size();
 
@@ -1947,6 +2086,11 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
           .set_xla_gpu_experimental_nccl_window_symmetric(
               params.debug_options
                   .xla_gpu_experimental_nccl_window_symmetric());
+    }
+    if (params.debug_options.xla_gpu_experimental_explicit_launch_ordering()) {
+      params.debug_module->mutable_config()
+          .mutable_debug_options()
+          .set_xla_gpu_experimental_explicit_launch_ordering(true);
     }
   }
 

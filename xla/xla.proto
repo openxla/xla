@@ -506,9 +506,9 @@ message DebugOptions {
     CUDNN_DEVICELESS_COMPILATION_ALWAYS = 3;
   }
 
-  // Controls CUB sort behavior during deviceless GPU compilation. CUB sort
-  // needs a scratch buffer whose size is usually queried from a live device.
-  // Deviceless compilation relies on pre-computed lookups instead.
+  // Deprecated: CUDA CUB sort scratch sizing is now computed in pure C++ from
+  // the target compute capability without lookup tables, so DevicelessCubMode
+  // and xla_gpu_deviceless_cub_mode are no-ops.
   enum DevicelessCubMode {
     DEVICELESS_CUB_UNSET = 0;
     // Disable CUB rewrites entirely in deviceless mode; fallback to slower
@@ -564,7 +564,11 @@ message DebugOptions {
   optional CudnnDevicelessCompilationMode
       xla_gpu_cudnn_deviceless_compilation_mode = 505;
 
-  optional DevicelessCubMode xla_gpu_deviceless_cub_mode = 483;
+  // Deprecated: CUDA CUB sort scratch sizing is now computed in pure C++ from
+  // the target compute capability without lookup tables, so this option is a
+  // no-op.
+  optional DevicelessCubMode xla_gpu_deviceless_cub_mode = 483
+      [deprecated = true];
 
   // Limits the thunk buffer debug instrumentation to specific thunks.
   optional ThunkBufferDebugFilter
@@ -577,7 +581,7 @@ message DebugOptions {
   // Enable NCCL symmetric buffers for specific collectives and sizes.
   // Example:
   // --xla_gpu_use_symmetric_memory_for_collectives=allreduce:1024:0,alltoall:1024,allgather
-  repeated CollectiveFilter xla_gpu_use_symmetric_memory_for_collectives = 595;
+  repeated CollectiveFilter xla_gpu_use_symmetric_memory_for_collectives = 597;
 
   // Preferred autotuner backend. If set and the preferred backend generates
   // valid configs for an instruction, the autotuner will pick a config from
@@ -779,6 +783,8 @@ message DebugOptions {
   // Limit for the number of kernel configurations (plans) to use during
   // autotuning of cuDNN GEMM fusions. The more - the slower the autotuning
   // but potentially higher the performance.
+  // TODO(b/593053204): Rename to xla_gpu_cudnn_max_plans; this limit applies to
+  // all cuDNN fusions (GEMM, convolution, and others), not only GEMMs.
   optional int32 xla_gpu_cudnn_gemm_max_plans = 318;
 
   // Allows using the dot precision algorithm `ALG_DOT_BF16_BF16_F32 for f32 dot
@@ -1054,6 +1060,10 @@ message DebugOptions {
 
   // Specifies the distance threshold in ScheduleAwareCollectiveOpsCSE
   optional int64 xla_gpu_experimental_collective_cse_distance_threshold = 374;
+
+  // Experimental: rewrite supported Triton collective fusions into generic peer
+  // ops. Temporary; removed once the chain lands.
+  optional bool xla_gpu_experimental_collective_peer_op_rewrites = 596;
 
   // Path to experimental collective perf tables.
   optional string xla_gpu_experimental_collective_perf_table_path = 377;
@@ -1546,8 +1556,9 @@ message DebugOptions {
   // xla.autotuner.AutotuneCache rather than xla.AutotuneResults.
   optional bool xla_gpu_use_new_autotune_cache_format = 515;
 
-  // An option to enable using cuDNN runtime compiled fusion kernels which is
-  // available and recommended for Ampere+ GPUs.
+  // Enables cuDNN runtime-compiled fusion kernels in the legacy conv pipeline
+  // and autotuning across all runtime-compiled plans of cuDNN fusions. When
+  // false, cuDNN fusions autotune only the top-ranked runtime-compiled plan.
   optional bool xla_gpu_use_runtime_fusion = 181;
 
   // If true, will verify that the numerical results of Triton fusions match
@@ -2154,7 +2165,14 @@ message DebugOptions {
   }
   optional TempBufferMode xla_gpu_experimental_temp_buffer_mode = 593;
 
-  // Next id: 596
+  // Kernels issued after a collective wait until the collective kernel is
+  // dispatched, so no device runs compute ahead of a collective its peers wait
+  // for. Covers NCCL, ragged all-to-all and XLA collective kernels and needs
+  // NCCL 2.32 and driver 12.3. Not collective permute, send, recv or command
+  // buffers.
+  optional bool xla_gpu_experimental_explicit_launch_ordering = 595;
+
+  // Next id: 598
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

@@ -39,10 +39,11 @@ limitations under the License.
 #include "tsl/profiler/lib/traceme.h"
 #include "xla/backends/gpu/runtime/annotation.h"
 #include "xla/backends/gpu/runtime/event_pool.h"
+#include "xla/backends/gpu/runtime/launch_ordering.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/while_loop.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/event.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
@@ -85,14 +86,39 @@ absl::Status ThunkExecutor::Initialize(const Thunk::InitializeParams& params) {
   return absl::OkStatus();
 }
 
+absl::Status ThunkExecutor::ExecuteOnStreamWithoutTracking(
+    const Thunk::ExecuteParams& params) {
+  struct RestoreTrackers {
+    ProgressTracker* progress = ScopedProgressTracker::installed;
+    ScopedDefinitionTracker::DefinitionTracker* definition =
+        ScopedDefinitionTracker::installed;
+    ~RestoreTrackers() {
+      ScopedProgressTracker::installed = progress;
+      ScopedDefinitionTracker::installed = definition;
+    }
+  } restore_trackers;
+  ScopedProgressTracker::installed = nullptr;
+  ScopedDefinitionTracker::installed = nullptr;
+  return ExecuteOnStream(params);
+}
+
 absl::Status ThunkExecutor::ExecuteOnStream(
     const Thunk::ExecuteParams& params) {
+  return ExecuteOnStream(params, [](const Thunk&) { return true; });
+}
+
+absl::Status ThunkExecutor::ExecuteOnStream(
+    const Thunk::ExecuteParams& params,
+    absl::FunctionRef<bool(const Thunk&)> filter) {
   auto* progress_tracker = ScopedProgressTracker::installed;
   auto* definition_tracker = ScopedDefinitionTracker::installed;
   int32_t device_ordinal = params.stream->parent()->device_ordinal();
 
   for (size_t i = 0; i < thunks_.size(); ++i) {
     const std::unique_ptr<Thunk>& thunk = thunks_[i];
+    if (!filter(*thunk)) {
+      continue;
+    }
     tsl::profiler::TraceMe trace(thunk->profile_annotation());
 
     std::optional<tsl::profiler::ScopedAnnotation> annotation =
@@ -123,6 +149,11 @@ absl::Status ThunkExecutor::ExecuteOnStream(
     XLA_VLOG_DEVICE(1, device_ordinal) << absl::StreamFormat(
         "[thunk=%d/%d] Start ThunkExecutor::ExecuteOnStream: %s (%v)%v", i,
         thunks_.size(), thunk->profile_annotation(), thunk->kind(), loop_nest);
+
+    if (LaunchOrdering* ordering = params.launch_ordering) {
+      ABSL_RETURN_IF_ERROR(ordering->WaitForLaunchEvents(
+          params.stream, thunk->profile_annotation()));
+    }
 
     // Execute thunk and launch "work" on the GPU stream.
     ABSL_RETURN_IF_ERROR(thunk->ExecuteOnStream(params));

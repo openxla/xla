@@ -5679,7 +5679,14 @@ absl::StatusOr<PartitionedHlo> SliceUpdatePieceSource(
         HandleSliceHelper(new_shape, slice_starts, slice_limits, slice_strides,
                           result_sharding, replacement, result_sharding, b));
   }
-  CHECK_NE(final_operand.first, nullptr);
+  if (final_operand.first == nullptr) {
+    HloInstruction* sliced = b->AddInstruction(
+        HloInstruction::CreateSlice(new_shape, replacement.Replicate().hlo(),
+                                    slice_starts, slice_limits, slice_strides));
+    sliced->set_sharding(HloSharding::Replicate());
+    return PartitionedHlo(sliced, new_shape, replacement.state())
+        .Reshard(result_sharding);
+  }
   return final_operand.second;
 }
 
@@ -5823,8 +5830,6 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
     std::optional<SliceDesc> sd = DescribeSliceLeaf(leaf);
     if (sd.has_value()) {
       bool slice_expand_eligible = true;
-      const xla::HloDynamicUpdateSliceInstruction* dus =
-          DynCast<HloDynamicUpdateSliceInstruction>(hlo);
 
       bool needs_slice = false;
       bool needs_pad = false;
@@ -6077,14 +6082,10 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
               break;
             }
             if (ShardCountAtDim(hlo->sharding(), i) > 1) {
-              // A concatenate handled through this path has no
-              // dynamic-update-slice; the piece's own start is what the
-              // index would say.
-              int64_t dus_start = dus != nullptr ? dus->operand(i + 2)
-                                                       ->literal()
-                                                       .GetIntegralAsS64({})
-                                                       .value()
-                                                 : piece_dus_starts[i];
+              // Use the current piece start offset rather than the outer DUS
+              // index so concatenate sub pieces and full size dims reflect
+              // their actual placement.
+              int64_t dus_start = piece_dus_starts[i];
               int64_t slice_start = sd->starts[i];
               if (absl::c_linear_search(reverse_dims, i)) {
                 slice_start = sd->source->shape().dimensions(i) - sd->limits[i];
@@ -6212,7 +6213,9 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
             }
           }
         }
-        CHECK_EQ(newOperand->shape(), current_input->shape());
+        TF_RET_CHECK(
+            ShapeUtil::Compatible(newOperand->shape(), current_input->shape()))
+            << newOperand->shape() << " vs. " << current_input->shape();
       }
     }
   }
@@ -6743,6 +6746,30 @@ absl::Status SpmdPartitioningVisitor::HandleReverse(HloInstruction* hlo) {
   return absl::OkStatus();
 }
 
+absl::Status SpmdPartitioningVisitor::HandleShuffle(HloInstruction* hlo) {
+  auto* shuffle = Cast<HloShuffleInstruction>(hlo);
+  if (shuffle->mode() != ShuffleMode::kRotate ||
+      shuffle->sharding().IsReplicatedOrSingleDevice() ||
+      (shuffle->operand(0)->has_sharding() &&
+       shuffle->operand(0)->sharding().IsReplicated())) {
+    return DefaultAction(hlo);
+  }
+  const HloSharding& sharding = shuffle->sharding();
+  for (int64_t dim : shuffle->dimensions()) {
+    TF_RET_CHECK(sharding.dimension(dim) == 1 ||
+                 shuffle->shape().dimensions(dim) == 0)
+        << "Shuffle (mode " << ShuffleModeToString(shuffle->mode())
+        << ") along sharded dimension " << dim
+        << " should have been preprocessed into custom call: "
+        << hlo->ToString();
+  }
+  PartitionedHlo operand =
+      GetPartitionedHlo(shuffle->operand(0)).Reshard(shuffle->sharding());
+  SetPartitionedHlo(hlo, b_.AddInstruction(hlo->CloneWithNewOperands(
+                             operand.hlo()->shape(), {operand.hlo()})));
+  return absl::OkStatus();
+}
+
 absl::Status SpmdPartitioningVisitor::HandleWhile(HloInstruction* hlo) {
   const HloSharding& sharding = hlo->sharding();
   HloInstruction* whileOp = b_.AddInstruction(HloInstruction::CreateWhile(
@@ -7166,11 +7193,9 @@ absl::Status SpmdPartitioningVisitor::HandleSelectAndScatter(
       MakeTiledPartitionOrdinals(hlo->sharding(), state.partition_id, &b_);
 
   // The first window for each dimension that overlaps with the shard area.
-  std::vector<MultiplyAddDivideOffsetCalculation> first_window(
-      hlo->shape().dimensions().size());
+  std::vector<OffsetCalculation> first_window(hlo->shape().dimensions().size());
   // The first window for each dimension that goes beyond with the shard area.
-  std::vector<MultiplyAddDivideOffsetCalculation> limit_window(
-      hlo->shape().dimensions().size());
+  std::vector<OffsetCalculation> limit_window(hlo->shape().dimensions().size());
   std::vector<OffsetCalculation> data_left_halo_sizes(
       hlo->shape().dimensions().size());
   std::vector<OffsetCalculation> data_right_halo_sizes(
@@ -7199,39 +7224,50 @@ absl::Status SpmdPartitioningVisitor::HandleSelectAndScatter(
     if (wd.stride() > wd.size()) {
       wd.set_size(wd.stride());
     }
+    // Use floor division when padding_low is negative so negative non multiple
+    // numerators do not truncate toward zero and produce negative left halos.
+    auto window_offset = [&](int64_t mult, int64_t offset, int64_t div) {
+      if (wd.padding_low() < 0 && offset < 0 && div > 1) {
+        int64_t r = offset % div;
+        int64_t q = offset / div - (r < 0 ? 1 : 0);
+        return MultiplyAddDivideOffsetCalculation(mult, r < 0 ? r + div : r,
+                                                  div) +
+               MultiplyAddDivideOffsetCalculation(0, q, 1);
+      }
+      return OffsetCalculation(
+          MultiplyAddDivideOffsetCalculation(mult, offset, div));
+    };
     // shard_size * i < stride * k - pad_low + window_size  =>
     //   k > (shard_size * i + pad_low - window_size) / stride  =>
     //   first_k == (shard_size * i + pad_low - window_size + stride) / stride
-    first_window[i] = MultiplyAddDivideOffsetCalculation(
-        unpadded_data_shard_shape.dimensions(i),
-        wd.padding_low() - wd.size() + wd.stride(), wd.stride());
+    first_window[i] =
+        window_offset(unpadded_data_shard_shape.dimensions(i),
+                      wd.padding_low() - wd.size() + wd.stride(), wd.stride());
     // shard_size * (i + 1) <= stride * k - pad_low  =>
     //   k >= (shard_size * i + shard_size + pad_low) / stride  =>
     //   limit_k == (shard_size * i + shard_size + pad_low + stride - 1) /
     //     stride
-    limit_window[i] = MultiplyAddDivideOffsetCalculation(
-        unpadded_data_shard_shape.dimensions(i),
-        unpadded_data_shard_shape.dimensions(i) + wd.padding_low() +
-            wd.stride() - 1,
-        wd.stride());
+    limit_window[i] = window_offset(unpadded_data_shard_shape.dimensions(i),
+                                    unpadded_data_shard_shape.dimensions(i) +
+                                        wd.padding_low() + wd.stride() - 1,
+                                    wd.stride());
     source_left_halo_sizes[i] =
-        MultiplyAddDivideOffsetCalculation(
-            unpadded_source_shard_shape.dimensions(i), 0, 1) -
+        OffsetCalculation(MultiplyAddDivideOffsetCalculation(
+            unpadded_source_shard_shape.dimensions(i), 0, 1)) -
         first_window[i];
     source_right_halo_sizes[i] =
-        limit_window[i] - MultiplyAddDivideOffsetCalculation(
+        limit_window[i] - OffsetCalculation(MultiplyAddDivideOffsetCalculation(
                               unpadded_source_shard_shape.dimensions(i),
-                              unpadded_source_shard_shape.dimensions(i), 1);
+                              unpadded_source_shard_shape.dimensions(i), 1));
+    OffsetCalculation stride_offset(
+        MultiplyAddDivideOffsetCalculation(0, wd.stride(), 1));
     data_left_halo_sizes[i] =
         OffsetCalculation(MultiplyAddDivideOffsetCalculation(
             unpadded_data_shard_shape.dimensions(i), wd.padding_low(), 1)) -
-        OffsetCalculation(
-            HloOpcode::kMultiply, first_window[i],
-            MultiplyAddDivideOffsetCalculation(0, wd.stride(), 1));
+        OffsetCalculation(HloOpcode::kMultiply, first_window[i], stride_offset);
     data_right_halo_sizes[i] =
-        OffsetCalculation(
-            HloOpcode::kMultiply, limit_window[i],
-            MultiplyAddDivideOffsetCalculation(0, wd.stride(), 1)) -
+        OffsetCalculation(HloOpcode::kMultiply, limit_window[i],
+                          stride_offset) -
         OffsetCalculation(MultiplyAddDivideOffsetCalculation(
             unpadded_data_shard_shape.dimensions(i),
             unpadded_data_shard_shape.dimensions(i) + wd.stride() +
@@ -7583,48 +7619,46 @@ static HloInstruction* PropagateMetadata(
 SPMDCollectiveOpsCreator GetDefaultCollectiveOpsCreator(int64_t num_partitions,
                                                         int64_t num_replicas) {
   SPMDCollectiveOpsCreator result = {
-      .create_partition_id =
-          [](SpmdBuilder* b) {
-            return b->AddInstruction(HloInstruction::CreatePartitionId());
-          },
-      .create_all_reduce =
-          [num_replicas, num_partitions](
-              SpmdBuilder* b, HloInstruction* operand,
-              HloComputation* reduction,
-              const CollectiveDeviceListBase& device_list, int64_t channel_id) {
-            if (std::optional<MeshAxesReplicaGroupList> expanded_mesh_axes =
-                    TryExpandingMeshAxesDeviceList(device_list, num_replicas,
-                                                   num_partitions)) {
-              HloComputation* reduction_clone =
-                  reduction->parent()->AddComputationAndUnifyNamesAndIds(
-                      reduction->Clone(), false);
-              return PropagateMetadata(
-                  {operand}, b->AddInstruction(HloInstruction::CreateAllReduce(
-                                 operand->shape(), {operand}, reduction_clone,
-                                 std::make_shared<MeshAxesReplicaGroupList>(
-                                     *expanded_mesh_axes),
-                                 /*constrain_layout=*/false, channel_id,
-                                 /*use_global_device_ids=*/true)));
-            }
-            if (std::optional<IotaReplicaGroupList> expanded =
-                    TryExpandingPartitionGroupList(device_list, num_replicas,
-                                                   num_partitions)) {
-              HloComputation* reduction_clone =
-                  reduction->parent()->AddComputationAndUnifyNamesAndIds(
-                      reduction->Clone(), false);
-              return PropagateMetadata(
-                  {operand},
-                  b->AddInstruction(HloInstruction::CreateAllReduce(
-                      operand->shape(), {operand}, reduction_clone,
-                      std::make_shared<IotaReplicaGroupList>(*expanded),
-                      /*constrain_layout=*/false, channel_id,
-                      /*use_global_device_ids=*/true)));
-            }
-            return PropagateMetadata(
-                {operand}, CreateAllReduceListsOfLists(
-                               num_replicas, num_partitions, b, operand,
-                               reduction, device_list, channel_id));
-          },
+      .create_partition_id = [](SpmdBuilder* b) {
+        return b->AddInstruction(HloInstruction::CreatePartitionId());
+      },
+      .create_all_reduce = [num_replicas, num_partitions](
+                               SpmdBuilder* b, HloInstruction* operand,
+                               HloComputation* reduction,
+                               const CollectiveDeviceListBase& device_list,
+                               int64_t channel_id) {
+        if (std::optional<MeshAxesReplicaGroupList> expanded_mesh_axes =
+                TryExpandingMeshAxesDeviceList(device_list, num_replicas,
+                                               num_partitions)) {
+          HloComputation* reduction_clone =
+              reduction->parent()->AddComputationAndUnifyNamesAndIds(
+                  reduction->Clone(), false);
+          return PropagateMetadata(
+              {operand}, b->AddInstruction(HloInstruction::CreateAllReduce(
+                             operand->shape(), {operand}, reduction_clone,
+                             std::make_shared<MeshAxesReplicaGroupList>(
+                                 *expanded_mesh_axes),
+                             /*constrain_layout=*/false, channel_id,
+                             /*use_global_device_ids=*/true)));
+        }
+        if (std::optional<IotaReplicaGroupList> expanded =
+                TryExpandingPartitionGroupList(device_list, num_replicas,
+                                               num_partitions)) {
+          HloComputation* reduction_clone =
+              reduction->parent()->AddComputationAndUnifyNamesAndIds(
+                  reduction->Clone(), false);
+          return PropagateMetadata(
+              {operand}, b->AddInstruction(HloInstruction::CreateAllReduce(
+                             operand->shape(), {operand}, reduction_clone,
+                             std::make_shared<IotaReplicaGroupList>(*expanded),
+                             /*constrain_layout=*/false, channel_id,
+                             /*use_global_device_ids=*/true)));
+        }
+        return PropagateMetadata(
+            {operand}, CreateAllReduceListsOfLists(num_replicas, num_partitions,
+                                                   b, operand, reduction,
+                                                   device_list, channel_id));
+      },
       .create_collective_permute =
           [num_partitions](
               SpmdBuilder* b, HloInstruction* operand,
@@ -7652,85 +7686,83 @@ SPMDCollectiveOpsCreator GetDefaultCollectiveOpsCreator(int64_t num_partitions,
                 b->AddInstruction(HloInstruction::CreateCollectivePermute(
                     operand->shape(), operand, src_dst_pairs, channel_id)));
           },
-      .create_all_to_all =
-          [num_replicas, num_partitions](
-              SpmdBuilder* b, absl::Span<HloInstruction* const> operands,
-              const CollectiveDeviceListBase& device_list, int64_t channel_id,
-              std::optional<int64_t> split_dimension) {
-            std::vector<Shape> shapes;
-            shapes.reserve(operands.size());
-            for (const auto* operand : operands) {
-              shapes.push_back(operand->shape());
-            }
-            Shape output_shape;
-            if (shapes.size() == 1) {
-              output_shape = shapes[0];
-            } else {
-              auto status_or_shape = ShapeUtil::MakeValidatedTupleShape(shapes);
-              CHECK_OK(status_or_shape.status());
-              output_shape = *status_or_shape;
-            }
+      .create_all_to_all = [num_replicas, num_partitions](
+                               SpmdBuilder* b,
+                               absl::Span<HloInstruction* const> operands,
+                               const CollectiveDeviceListBase& device_list,
+                               int64_t channel_id,
+                               std::optional<int64_t> split_dimension) {
+        std::vector<Shape> shapes;
+        shapes.reserve(operands.size());
+        for (const auto* operand : operands) {
+          shapes.push_back(operand->shape());
+        }
+        Shape output_shape;
+        if (shapes.size() == 1) {
+          output_shape = shapes[0];
+        } else {
+          auto status_or_shape = ShapeUtil::MakeValidatedTupleShape(shapes);
+          CHECK_OK(status_or_shape.status());
+          output_shape = *status_or_shape;
+        }
 
-            if (std::optional<MeshAxesReplicaGroupList> expanded_mesh_axes =
-                    TryExpandingMeshAxesDeviceList(device_list, num_replicas,
-                                                   num_partitions)) {
-              return PropagateMetadata(
-                  operands, b->AddInstruction(HloInstruction::CreateAllToAll(
-                                output_shape, operands,
-                                std::make_shared<MeshAxesReplicaGroupList>(
-                                    *expanded_mesh_axes),
-                                /*constrain_layout=*/false, channel_id,
-                                split_dimension)));
-            }
-            if (std::optional<IotaReplicaGroupList> expanded =
-                    TryExpandingPartitionGroupList(device_list, num_replicas,
-                                                   num_partitions)) {
-              return PropagateMetadata(
-                  operands,
-                  b->AddInstruction(HloInstruction::CreateAllToAll(
-                      output_shape, operands,
-                      std::make_shared<IotaReplicaGroupList>(*expanded),
-                      /*constrain_layout=*/false, channel_id,
-                      split_dimension)));
-            }
-            return PropagateMetadata(
-                operands,
-                CreateAllToAllListsOfLists(b, operands, device_list, channel_id,
-                                           split_dimension));
-          },
-      .create_all_gather =
-          [num_replicas, num_partitions](
-              SpmdBuilder* b, HloInstruction* operand, const Shape& ag_shape,
-              const CollectiveDeviceListBase& device_list, int64_t channel_id,
-              int64_t all_gather_dimension) {
-            if (std::optional<MeshAxesReplicaGroupList> expanded_mesh_axes =
-                    TryExpandingMeshAxesDeviceList(device_list, num_replicas,
-                                                   num_partitions)) {
-              return PropagateMetadata(
-                  {operand}, b->AddInstruction(HloInstruction::CreateAllGather(
-                                 ag_shape, {operand}, all_gather_dimension,
-                                 std::make_shared<MeshAxesReplicaGroupList>(
-                                     *expanded_mesh_axes),
-                                 /*constrain_layout=*/false, channel_id,
-                                 /*use_global_device_ids=*/true)));
-            }
-            if (std::optional<IotaReplicaGroupList> expanded =
-                    TryExpandingPartitionGroupList(device_list, num_replicas,
-                                                   num_partitions)) {
-              return PropagateMetadata(
-                  {operand},
-                  b->AddInstruction(HloInstruction::CreateAllGather(
-                      ag_shape, {operand}, all_gather_dimension,
-                      std::make_shared<IotaReplicaGroupList>(*expanded),
-                      /*constrain_layout=*/false, channel_id,
-                      /*use_global_device_ids=*/true)));
-            }
-            return PropagateMetadata(
-                {operand},
-                CreateAllGatherListsOfLists(num_replicas, num_partitions, b,
-                                            operand, ag_shape, device_list,
-                                            channel_id, all_gather_dimension));
-          },
+        if (std::optional<MeshAxesReplicaGroupList> expanded_mesh_axes =
+                TryExpandingMeshAxesDeviceList(device_list, num_replicas,
+                                               num_partitions)) {
+          return PropagateMetadata(
+              operands,
+              b->AddInstruction(HloInstruction::CreateAllToAll(
+                  output_shape, operands,
+                  std::make_shared<MeshAxesReplicaGroupList>(
+                      *expanded_mesh_axes),
+                  /*constrain_layout=*/false, channel_id, split_dimension)));
+        }
+        if (std::optional<IotaReplicaGroupList> expanded =
+                TryExpandingPartitionGroupList(device_list, num_replicas,
+                                               num_partitions)) {
+          return PropagateMetadata(
+              operands,
+              b->AddInstruction(HloInstruction::CreateAllToAll(
+                  output_shape, operands,
+                  std::make_shared<IotaReplicaGroupList>(*expanded),
+                  /*constrain_layout=*/false, channel_id, split_dimension)));
+        }
+        return PropagateMetadata(
+            operands, CreateAllToAllListsOfLists(b, operands, device_list,
+                                                 channel_id, split_dimension));
+      },
+      .create_all_gather = [num_replicas, num_partitions](
+                               SpmdBuilder* b, HloInstruction* operand,
+                               const Shape& ag_shape,
+                               const CollectiveDeviceListBase& device_list,
+                               int64_t channel_id,
+                               int64_t all_gather_dimension) {
+        if (std::optional<MeshAxesReplicaGroupList> expanded_mesh_axes =
+                TryExpandingMeshAxesDeviceList(device_list, num_replicas,
+                                               num_partitions)) {
+          return PropagateMetadata(
+              {operand}, b->AddInstruction(HloInstruction::CreateAllGather(
+                             ag_shape, {operand}, all_gather_dimension,
+                             std::make_shared<MeshAxesReplicaGroupList>(
+                                 *expanded_mesh_axes),
+                             /*constrain_layout=*/false, channel_id,
+                             /*use_global_device_ids=*/true)));
+        }
+        if (std::optional<IotaReplicaGroupList> expanded =
+                TryExpandingPartitionGroupList(device_list, num_replicas,
+                                               num_partitions)) {
+          return PropagateMetadata(
+              {operand}, b->AddInstruction(HloInstruction::CreateAllGather(
+                             ag_shape, {operand}, all_gather_dimension,
+                             std::make_shared<IotaReplicaGroupList>(*expanded),
+                             /*constrain_layout=*/false, channel_id,
+                             /*use_global_device_ids=*/true)));
+        }
+        return PropagateMetadata(
+            {operand}, CreateAllGatherListsOfLists(
+                           num_replicas, num_partitions, b, operand, ag_shape,
+                           device_list, channel_id, all_gather_dimension));
+      },
   };
   return result;
 }
@@ -8404,23 +8436,43 @@ absl::Status SpmdPartitioner::PreprocessHlos(
           }
         }
       }
+      while (std::optional<RotateRightPatternMatch> match =
+                 FindRotateRightPattern(hlo)) {
+        HloInstruction* to_rotate =
+            (hlo->opcode() == HloOpcode::kConcatenate)
+                ? SkipCopyOperands(hlo->mutable_operand(0))->mutable_operand(0)
+                : hlo->mutable_operand(0);
+
+        HloInstruction* comm_rotate = computation->AddInstruction(
+            CreateCustomCallSPMDInternal_RotateRight(to_rotate, match->dim,
+                                                     match->amount));
+        comm_rotate->set_metadata(hlo->metadata());
+        comm_rotate->set_sharding(hlo->sharding());
+
+        if (match->rotate_dim_idx < 0) {
+          // A concat pattern expresses a rotation in a single dimension, so we
+          // replace it with the rotate right.
+          ABSL_RETURN_IF_ERROR(hlo->ReplaceAllUsesWith(comm_rotate));
+          ABSL_RETURN_IF_ERROR(
+              computation->RemoveInstructionAndUnusedOperands(hlo));
+          hlo = comm_rotate;
+          break;
+        }
+        // Preserve control predecessors so the collective cannot hoist ahead of
+        // hlo's control dependencies.
+        for (HloInstruction* ctrl_pred : hlo->control_predecessors()) {
+          ABSL_RETURN_IF_ERROR(ctrl_pred->AddControlDependencyTo(comm_rotate));
+        }
+        // Peel only the matched dimension; leave remaining rotate dimensions
+        // on hlo for later iterations or local execution.
+        ABSL_RETURN_IF_ERROR(hlo->ReplaceOperandWith(0, comm_rotate));
+        ABSL_ASSIGN_OR_RETURN(hlo,
+                              PopRotateDimension(hlo, match->rotate_dim_idx));
+      }
       if (hlo->opcode() == HloOpcode::kConcatenate) {
         const int64_t dim = hlo->concatenate_dimension();
         if (hlo->sharding().dimension(dim) == 1) {
           continue;
-        }
-
-        if (std::optional<int64_t> amount = FindRotateRightPattern(hlo)) {
-          HloInstruction* lhs = SkipCopyOperands(hlo->mutable_operand(0));
-          HloInstruction* to_rotate = lhs->mutable_operand(0);
-          HloInstruction* rotate = computation->AddInstruction(
-              CreateCustomCallSPMDInternal_RotateRight(to_rotate, dim,
-                                                       *amount));
-          rotate->set_metadata(hlo->metadata());
-          rotate->set_sharding(hlo->sharding());
-          ABSL_RETURN_IF_ERROR(hlo->ReplaceAllUsesWith(rotate));
-          ABSL_RETURN_IF_ERROR(
-              computation->RemoveInstructionAndUnusedOperands(hlo));
         }
 
         if (std::optional<PadWithWrapPattern> pad_pattern =

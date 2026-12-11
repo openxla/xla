@@ -49,6 +49,7 @@ limitations under the License.
 #include "tsl/platform/path.h"
 #include "tsl/profiler/lib/scoped_annotation.h"
 #include "tsl/profiler/lib/traceme.h"
+#include "xla/backends/gpu/core/metrics.h"
 #include "xla/backends/gpu/gpu_compiler.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/nvptx_alias_info.h"
@@ -75,7 +76,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/pass/hlo_pass_fix.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
-#include "xla/hlo/transforms/call_inliner.h"
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
 #include "xla/hlo/transforms/simplifiers/convert_mover.h"
 #include "xla/hlo/transforms/simplifiers/float_normalization.h"
@@ -89,7 +89,6 @@ limitations under the License.
 #include "xla/service/dump.h"
 #include "xla/service/float_support.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/metrics.h"
 #include "xla/service/gpu/target_constants.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -145,27 +144,20 @@ class ConvBfloat16Support : public FloatSupport {
 
 class MatmulBfloat16Support : public FloatSupport {
  public:
-  explicit MatmulBfloat16Support(
-      const se::CudaComputeCapability& cuda_compute_capability)
-      : FloatSupport(BF16),
-        is_matmul_bf16_supported_(cuda_compute_capability.IsAtLeast(
-            se::CudaComputeCapability::kAmpere)) {}
+  MatmulBfloat16Support() : FloatSupport(BF16) {}
 
   bool SupportsLowPrecisionOperand(const HloInstruction& hlo,
                                    int64_t operand_index) const override {
-    return (hlo.opcode() != HloOpcode::kDot) || is_matmul_bf16_supported_;
+    return hlo.opcode() != HloOpcode::kDot;
   }
 
   bool SupportsLowPrecisionOutput(const HloInstruction& hlo) const override {
-    return (hlo.opcode() != HloOpcode::kDot) || is_matmul_bf16_supported_;
+    return hlo.opcode() != HloOpcode::kDot;
   }
 
   bool SupportsMixedPrecisions(const HloInstruction& hlo) const override {
     return true;
   }
-
- private:
-  bool is_matmul_bf16_supported_;
 };
 
 }  // namespace
@@ -188,8 +180,10 @@ absl::Status NVPTXCompiler::OptimizeHloConvolutionCanonicalization(
   pipeline.AddPass<FloatNormalization>(&conv_bf16_support);
 
   // Convert unsupported bf16 matmuls to f32.
-  MatmulBfloat16Support matmul_bf16_support(*cuda_compute_capability);
-  pipeline.AddPass<FloatNormalization>(&matmul_bf16_support);
+  MatmulBfloat16Support matmul_bf16_support;
+  if (!cuda_compute_capability->IsAtLeast(se::CudaComputeCapability::kAmpere)) {
+    pipeline.AddPass<FloatNormalization>(&matmul_bf16_support);
+  }
 
   if (!hlo_module->config()
            .debug_options()
@@ -217,10 +211,8 @@ absl::Status NVPTXCompiler::OptimizeHloConvolutionCanonicalization(
       pipeline.AddPass<CudnnPadForConvolutions>(*cuda_compute_capability);
     }
   }
-  // The conv padding/vectorization passes which we need to get rid of.  They
-  // also leave behind unnecessary tuple/get-tuple-element pairs that
-  // TupleSimplifier fixes.
-  pipeline.AddPass<CallInliner>();
+  // ConvPaddingLegalization and CudnnPadForConvolutions leave behind
+  // unnecessary tuple/get-tuple-element pairs that TupleSimplifier fixes.
   pipeline.AddPass<TupleSimplifier>();
 
   AlgebraicSimplifierOptions algsimp_options = GetAlgebraicSimplifierOptions(
@@ -234,10 +226,9 @@ absl::Status NVPTXCompiler::OptimizeHloConvolutionCanonicalization(
            .debug_options()
            .xla_gpu_experimental_disable_binary_libraries()) {
     // CudnnSimplifyPadding gets rid of some padding introduced by
-    // CudnnPadForConvolutions and used by CudnnVectorizeConvolutions.  The
-    // pattern-matches in this pass need to be run after inlining and
-    // simplifying tuples from CudnnVectorizeConvolutions.  We also need to run
-    // algsimp to e.g. clean up unnecessary nop `convert`s.
+    // CudnnPadForConvolutions.  The pattern-matches in this pass need to be
+    // run after simplifying tuples.  We also need to run algsimp to e.g. clean
+    // up unnecessary nop `convert`s.
     pipeline.AddPass<CudnnSimplifyPadding>();
   }
 

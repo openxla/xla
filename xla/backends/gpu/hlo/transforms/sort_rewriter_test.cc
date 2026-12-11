@@ -41,10 +41,10 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/service/hlo_runner_interface.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_pjrt_test_base.h"
 #include "xla/tsl/platform/statusor.h"
@@ -713,7 +713,7 @@ ENTRY %main {
           {TestGpuDeviceInfo::B200SXMDeviceInfo(), {"f16", "0,4096", 1}},
           {TestGpuDeviceInfo::B200SXMDeviceInfo(), {"f64", "0,16384", 1}},
           {TestGpuDeviceInfo::AMDMI210DeviceInfo(), {"f32", "20000,1", 1}},
-      };
+  };
 
   for (const auto& [device_info, shape_case] : cases) {
     const auto& [type, dims, sort_dim] = shape_case;

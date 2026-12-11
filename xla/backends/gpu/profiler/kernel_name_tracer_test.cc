@@ -31,6 +31,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_buffer_thunk.h"
@@ -40,7 +41,6 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk_test_utils.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
@@ -189,7 +189,7 @@ void LaunchCommandBufferThunk(stream_executor::StreamExecutor* executor,
                            executor->GetPlatform()->Name()));
   TestThunkParams thunk_params(executor, &allocations, stream);
   thunk_params.WithExecutableSource(
-      Thunk::ExecutableSource{/*text=*/"", fatbin, /*dnn_compiled_graphs=*/{}});
+      Thunk::ExecutableSource{/*text=*/"", fatbin});
   ASSERT_THAT(thunk.Initialize(thunk_params.InitializeParams()), IsOk());
 
   thunk_params.WithCommandBufferTraceStream(stream).WithPersistentAllocIndices(

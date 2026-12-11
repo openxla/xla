@@ -47,6 +47,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/cudnn_fusion_utils.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_gemm_dimensions.h"
 #include "xla/backends/gpu/hlo/utils/conv_utils.h"
+#include "xla/backends/gpu/hlo/utils/determinism.h"
 #include "xla/codegen/emitters/computation_fingerprint.h"
 #include "xla/comparison_util.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
@@ -65,7 +66,6 @@ limitations under the License.
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/cudnn_support_utils.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/stream_executor_util.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/matmul_indexing_utils.h"
 #include "xla/shape.h"
@@ -89,6 +89,11 @@ namespace {
 
 namespace fe = cudnn_frontend;
 namespace graph = fe::graph;
+
+bool IsAmaxRoot(const HloInstruction& root) {
+  return root.IsRoot() && root.opcode() == HloOpcode::kTuple &&
+         root.operand(1)->opcode() == HloOpcode::kReduce;
+}
 
 inline std::optional<fe::PointwiseMode_t> GetElementwiseMode(
     const HloInstruction& instruction, bool is_conv) {
@@ -1723,6 +1728,59 @@ absl::StatusOr<int> CuDnnFusionCompiler::GetAvailablePlanCount(
   return std::min(
       static_cast<int32_t>(graph.Graph().get_execution_plan_count()),
       hlo.GetModule()->config().debug_options().xla_gpu_cudnn_gemm_max_plans());
+}
+
+absl::StatusOr<std::vector<int>> CuDnnFusionCompiler::GetAvailablePlanIds(
+    se::dnn::DnnSupport* dnn_support,
+    const se::DeviceDescription& gpu_device_info,
+    const HloFusionInstruction& hlo, const DebugOptions& debug_options) {
+  ABSL_ASSIGN_OR_RETURN(se::gpu::CudnnGraph graph,
+                        PrepareGraph(dnn_support, gpu_device_info, hlo));
+  const int total_plans =
+      static_cast<int>(graph.Graph().get_execution_plan_count());
+  const int max_plans = std::min(
+      total_plans, std::max(0, debug_options.xla_gpu_cudnn_gemm_max_plans()));
+  std::vector<int> plan_ids;
+  plan_ids.reserve(max_plans);
+
+  // Unless runtime fusion is enabled, keep only the top-ranked
+  // runtime-compiled (NVRTC) plan, since each one costs a full NVRTC
+  // compilation.
+  //
+  // Engine filters applied in CudnnGraph::Prepare only mark plans as barred;
+  // barred plans keep their index and cannot be detected here. A barred plan
+  // could then take the single runtime-compiled slot, so the cap is not
+  // applied while any filter is active.
+  // TODO(b/593354570): Skip barred plans via a per-plan support check in
+  // cudnn_frontend and remove this workaround.
+  const se::EngineOptions engine_options = GetEngineOptions(hlo);
+  const bool has_engine_filters =
+      engine_options.require_determinism || !engine_options.allow_tf32 ||
+      engine_options.require_command_buffer || engine_options.force_tensor_ir;
+  const bool cap_runtime_compiled_plans =
+      !debug_options.xla_gpu_use_runtime_fusion() && !has_engine_filters;
+  bool kept_runtime_compiled_plan = false;
+  for (int plan_id = 0;
+       plan_id < total_plans && static_cast<int>(plan_ids.size()) < max_plans;
+       ++plan_id) {
+    if (cap_runtime_compiled_plans) {
+      std::vector<cudnn_frontend::BehaviorNote_t> notes;
+      const bool is_runtime_compiled =
+          graph.Graph()
+              .get_behavior_notes_for_plan_at_index(plan_id, notes)
+              .is_good() &&
+          absl::c_linear_search(
+              notes, cudnn_frontend::BehaviorNote_t::RUNTIME_COMPILATION);
+      if (is_runtime_compiled) {
+        if (kept_runtime_compiled_plan) {
+          continue;
+        }
+        kept_runtime_compiled_plan = true;
+      }
+    }
+    plan_ids.push_back(plan_id);
+  }
+  return plan_ids;
 }
 
 absl::StatusOr<bool> CuDnnFusionCompiler::IsSupportedNonGemmFusion(

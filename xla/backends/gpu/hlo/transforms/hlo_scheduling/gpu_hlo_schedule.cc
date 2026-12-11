@@ -59,6 +59,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/hlo_scheduling/gpu_latency_hiding_scheduler.h"
 #include "xla/backends/gpu/hlo/transforms/pgle_accuracy_checker.h"
 #include "xla/backends/gpu/hlo/transforms/scheduling_instruction_annotator.h"
+#include "xla/backends/gpu/hlo/utils/flag_utils.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
@@ -79,7 +80,6 @@ limitations under the License.
 #include "xla/service/buffer_value.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/flag_utils.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
@@ -360,7 +360,7 @@ ProfiledInstructionsProto FilterWithFingerprint(
     auto* new_cost = merged_result.add_costs();
     double average = data.accumulated_cost / data.count;
     new_cost->set_cost_us(average);
-    new_cost->set_name(std::string(name));
+    new_cost->set_name(name);
   }
 
   return merged_result;

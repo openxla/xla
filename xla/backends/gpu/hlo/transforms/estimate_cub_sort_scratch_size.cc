@@ -25,10 +25,10 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/libraries/cub/cub_sort_planner.h"
-#include "xla/backends/gpu/libraries/cub/cub_sort_utils.h"
 #include "xla/ffi/api/c_api.h"
 #include "xla/ffi/call_frame.h"
 #include "xla/ffi/execution_state.h"
@@ -41,7 +41,9 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/cublas_cudnn.h"
+#include "xla/service/hlo.pb.h"
 #include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/tsl/platform/logging.h"
@@ -49,9 +51,46 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
+namespace {
+
+absl::Status CreateCubSortCustomCall(HloCustomCallInstruction* custom_call,
+                                     int64_t scratch_size,
+                                     absl::string_view ffi_target,
+                                     bool descending, int64_t batch_size) {
+  if (scratch_size < 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "CUB sort scratch size must be non-negative, got %d.", scratch_size));
+  }
+  Shape new_shape = custom_call->shape();
+  const int64_t expected_tuple_size = custom_call->operand_count() + 1;
+  if (!new_shape.IsTuple() ||
+      static_cast<int64_t>(new_shape.tuple_shapes().size()) !=
+          expected_tuple_size) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Expected CUB sort custom call output shape to be a tuple of size %d, "
+        "got %s.",
+        expected_tuple_size, new_shape.ToString()));
+  }
+  new_shape.mutable_tuple_shapes()->back() =
+      ShapeUtil::MakeShape(U8, {scratch_size});
+  HloInstruction* new_custom_call =
+      custom_call->AddInstruction(HloInstruction::CreateCustomCall(
+          new_shape, absl::MakeSpan(custom_call->operands()), ffi_target));
+  auto* new_cc = Cast<HloCustomCallInstruction>(new_custom_call);
+  new_cc->set_api_version(CustomCallApiVersion::API_VERSION_TYPED_FFI);
+  std::string backend_config =
+      absl::StrFormat("{descending = %s, batch_size = %d : i64}",
+                      descending ? "true" : "false", batch_size);
+  new_custom_call->set_raw_backend_config_string(backend_config);
+  new_custom_call->SetupDerivedInstruction(custom_call);
+  ABSL_RETURN_IF_ERROR(
+      custom_call->parent()->ReplaceInstructionWithDifferentShape(
+          custom_call, new_custom_call));
+  return absl::OkStatus();
+}
 
 // Invokes the FFI instantiate handler to compute the scratch buffer size.
-static absl::StatusOr<int64_t> InvokeInstantiateHandlerAndGetScratchSize(
+absl::StatusOr<int64_t> InvokeInstantiateHandlerAndGetScratchSize(
     const ffi::HandlerRegistration& registration, ffi::CallFrame call_frame) {
   ffi::ExecutionState state;
   ffi::InvokeContext context{};
@@ -65,13 +104,33 @@ static absl::StatusOr<int64_t> InvokeInstantiateHandlerAndGetScratchSize(
   return *scratch_size_ptr;
 }
 
+}  // namespace
+
 absl::Status EstimateCubSortScratchSize::RunOnSortInstruction(
     HloCustomCallInstruction* custom_call) {
   CHECK_EQ(custom_call->custom_call_target(),
            kCubDeviceRadixSortUnassignedScratchSizeTarget);
 
+  if (custom_call->operand_count() != 1 && custom_call->operand_count() != 2) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Expected 1 or 2 operands for %s, got %d.",
+                        kCubDeviceRadixSortUnassignedScratchSizeTarget,
+                        custom_call->operand_count()));
+  }
+
   const Shape& key_shape = custom_call->operand(0)->shape();
+  if (!key_shape.IsArray()) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Expected array key operand for %s, got %s.",
+        kCubDeviceRadixSortUnassignedScratchSizeTarget, key_shape.ToString()));
+  }
   bool is_pairs = custom_call->operand_count() == 2;
+  if (is_pairs && !custom_call->operand(1)->shape().IsArray()) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Expected array value operand for %s, got %s.",
+                        kCubDeviceRadixSortUnassignedScratchSizeTarget,
+                        custom_call->operand(1)->shape().ToString()));
+  }
 
   // Read sort direction from SortOptions backend config.
   ABSL_ASSIGN_OR_RETURN(SortOptions sort_options,

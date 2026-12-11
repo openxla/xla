@@ -130,10 +130,10 @@ TEST(DebugOptions, CommandBufferUpdateModesParseFromFlags) {
   }
 }
 
-TEST(DebugOptions, TempBufferModeDefaultsToTempsMayShareOutputs) {
+TEST(DebugOptions, TempBufferModeDefaultsToIsolateTempsFromNonDonatedOutputs) {
   EXPECT_EQ(DefaultDebugOptionsIgnoringFlags()
                 .xla_gpu_experimental_temp_buffer_mode(),
-            DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
+            DebugOptions::ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS);
 }
 
 struct TempBufferModeFlagTestParam {
@@ -415,6 +415,17 @@ TEST(DebugOptions, CollectiveKernelsFlagIncrementalRemove) {
   }
   EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(),
               ElementsAre(DebugOptions::COLLECTIVE_KERNEL_ALL_GATHER));
+}
+
+TEST(DebugOptions, CollectivePeerOpRewritesFlagDefaultAndParsing) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_FALSE(opts.xla_gpu_experimental_collective_peer_op_rewrites());
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> flag_args = {
+      "--xla_gpu_experimental_collective_peer_op_rewrites=true"};
+  EXPECT_TRUE(tsl::Flags::Parse(flag_args, flags));
+  EXPECT_TRUE(opts.xla_gpu_experimental_collective_peer_op_rewrites());
 }
 
 TEST(DebugOptions, CollectiveKernelsFlagNoDuplicates) {

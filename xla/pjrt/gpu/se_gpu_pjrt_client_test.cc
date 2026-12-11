@@ -86,6 +86,7 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/parse_flags_from_env.h"
 #include "xla/pjrt/abstract_tracked_device_buffer.h"
+#include "xla/pjrt/common_pjrt_client.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/pjrt/gpu/allocator_config.h"
 #include "xla/pjrt/gpu/se_gpu_topology_description.h"
@@ -122,6 +123,8 @@ limitations under the License.
 #include "xla/pjrt/gpu/vmm_allocator_gate.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/cuda/cuda_device_address_vmm_allocator.h"
+#include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu/locality_domain_memory.h"
 #elif TENSORFLOW_USE_ROCM
 #include "xla/pjrt/gpu/vmm_allocator_gate.h"
 #include "xla/stream_executor/rocm/rocm_device_address_vmm_allocator.h"
@@ -423,6 +426,130 @@ TEST(StreamExecutorGpuClientTest, MemorySpacesUniqueIds) {
   }
 }
 
+#if GOOGLE_CUDA
+PjRtStreamExecutorRawClient* GetSeRawClient(PjRtClient* client) {
+  return absl::down_cast<CommonPjRtClient*>(client)
+      ->raw_client()
+      ->down_cast<PjRtStreamExecutorRawClient>();
+}
+
+bool IsUnavailableLocalityIntegrationStatus(const absl::Status& status) {
+  return absl::IsFailedPrecondition(status) || absl::IsUnimplemented(status) ||
+         absl::IsNotFound(status);
+}
+
+TEST(StreamExecutorGpuClientTest, LocalityDomainPoolsComeOutOfDefaultBudget) {
+  GpuClientOptions options = GetTestLocalityDomainGpuClientOptions();
+  // Without preallocation the collective pool is separate from the default
+  // pool, so its cap can be checked independently.
+  options.allocator_config.preallocate = false;
+  absl::StatusOr<std::unique_ptr<PjRtClient>> client =
+      GetStreamExecutorGpuClient(options);
+  if (!client.ok() && IsUnavailableLocalityIntegrationStatus(client.status())) {
+    GTEST_SKIP() << "Locality-domain pools are unavailable: "
+                 << client.status();
+  }
+  ASSERT_OK(client.status());
+  PjRtStreamExecutorRawClient* raw_client = GetSeRawClient(client->get());
+  const LocalDeviceId local_device_id =
+      (*client)->addressable_devices()[0]->local_device_id();
+  LocalDeviceState* local_device_state =
+      raw_client->device_state(local_device_id);
+  ASSERT_NE(local_device_state, nullptr);
+  se::StreamExecutor* executor = local_device_state->executor();
+  int64_t free_memory = 0;
+  int64_t total_memory = 0;
+  ASSERT_TRUE(executor->DeviceMemoryUsage(&free_memory, &total_memory));
+  constexpr int64_t kGpuMemoryLimitGranularity = 2 * 1024 * 1024;
+
+  const int domain_count =
+      executor->GetDeviceDescription().locality_domain_count();
+  se::DeviceAddressAllocator* allocator = raw_client->allocator();
+  ASSERT_NE(allocator, nullptr);
+  for (int domain = 0; domain < domain_count; ++domain) {
+    ASSERT_OK_AND_ASSIGN(int64_t memory_space,
+                         se::gpu::EncodeLocalityDomainMemorySpace(domain));
+    ASSERT_OK_AND_ASSIGN(
+        se::ScopedDeviceAddress<uint8_t> allocated,
+        allocator->Allocate(executor->device_ordinal(), /*size=*/1024,
+                            /*retry_on_failure=*/false, memory_space));
+    EXPECT_FALSE(allocated->is_null());
+    // An allocation larger than the fixed pool size must fail.
+    EXPECT_THAT(allocator->Allocate(executor->device_ordinal(),
+                                    kTestLocalityDomainMemorySize + 1024,
+                                    /*retry_on_failure=*/false, memory_space),
+                StatusIs(absl::StatusCode::kResourceExhausted));
+  }
+
+  const double memory_fraction = options.allocator_config.memory_fraction;
+  const size_t default_budget = total_memory * memory_fraction;
+  const int64_t min_reserved_bytes =
+      domain_count * static_cast<int64_t>(kTestLocalityDomainMemorySize);
+  ASSERT_OK_AND_ASSIGN(tsl::AllocatorStats default_stats,
+                       raw_client->GetAllocatorStats(local_device_id));
+  EXPECT_LE(default_stats.bytes_limit,
+            RoundUpTo<int64_t>(default_budget - min_reserved_bytes,
+                               kGpuMemoryLimitGranularity));
+  EXPECT_GT(default_stats.bytes_limit, 0);
+}
+
+TEST(StreamExecutorGpuClientTest,
+     LocalityDomainReservationsExceedingBudgetFailClientCreation) {
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       PlatformUtil::GetPlatform("CUDA"));
+  ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+  const int domain_count =
+      executor->GetDeviceDescription().locality_domain_count();
+  if (domain_count < 2) {
+    GTEST_SKIP() << "Requires a GPU with at least two locality domains";
+  }
+  int64_t free_memory = 0;
+  int64_t total_memory = 0;
+  ASSERT_TRUE(executor->DeviceMemoryUsage(&free_memory, &total_memory));
+
+  // Reservations that each domain can hold physically, but that are twice the
+  // default pool budget.
+  GpuClientOptions options = GetTestLocalityDomainGpuClientOptions();
+  options.allocator_config.memory_fraction =
+      0.5 * domain_count * kTestLocalityDomainMemorySize / total_memory;
+  EXPECT_THAT(GetStreamExecutorGpuClient(options),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("exceeds the default pool budget")));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     OversizedLocalityDomainReservationFailsClientCreation) {
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       PlatformUtil::GetPlatform("CUDA"));
+  ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+  if (executor->GetDeviceDescription().locality_domain_count() < 2) {
+    GTEST_SKIP() << "Requires a GPU with at least two locality domains";
+  }
+  int64_t free_memory = 0;
+  int64_t total_memory = 0;
+  ASSERT_TRUE(executor->DeviceMemoryUsage(&free_memory, &total_memory));
+
+  // No single domain can hold the whole device's memory.
+  GpuClientOptions options = GetTestLocalityDomainGpuClientOptions();
+  options.allocator_config.locality_domain_memory_size = total_memory;
+  EXPECT_THAT(GetStreamExecutorGpuClient(options),
+              StatusIs(absl::StatusCode::kResourceExhausted,
+                       HasSubstr("Could not reserve")));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     LocalityDomainMemorySizeRequiresBfcAllocator) {
+  GpuClientOptions options = GetTestLocalityDomainGpuClientOptions();
+  options.allocator_config.kind = GpuAllocatorConfig::Kind::kCudaAsync;
+  EXPECT_THAT(GetStreamExecutorGpuClient(options),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("only supported by the BFC allocator")));
+}
+
+#endif  // GOOGLE_CUDA
+
 TEST(StreamExecutorGpuClientTest, NumaNode) {
   TF_ASSERT_OK_AND_ASSIGN(
       auto client, GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
@@ -435,6 +562,42 @@ TEST(StreamExecutorGpuClientTest, NumaNode) {
     const int64_t* value = std::get_if<int64_t>(&it->second);
     ASSERT_NE(value, nullptr);
     EXPECT_NE(*value, tsl::port::kNUMANoAffinity);
+  }
+}
+
+TEST(StreamExecutorGpuClientTest, DmaBufSupportedAttribute) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  ASSERT_GE(client->devices().size(), 1);
+
+  const Shape shape = ShapeUtil::MakeShape(S32, {1024});
+  for (PjRtDevice* const device : client->devices()) {
+    EXPECT_FALSE(
+        device->description().Attributes().contains("dma_buf_supported"));
+    const auto it = device->Attributes().find("dma_buf_supported");
+    ASSERT_NE(it, device->Attributes().end());
+    const bool* const dma_buf_supported = std::get_if<bool>(&it->second);
+    ASSERT_NE(dma_buf_supported, nullptr);
+
+    if (device->IsAddressable()) {
+      ASSERT_OK_AND_ASSIGN(PjRtMemorySpace* const device_space,
+                           device->default_memory_space());
+      ASSERT_OK_AND_ASSIGN(
+          std::unique_ptr<PjRtBuffer> buffer,
+          client->CreateUninitializedBuffer(shape, device_space));
+      ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef raw_buffer,
+                           PjRtRawBuffer::CreateRawAliasOfBuffer(buffer.get()));
+      tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess> access =
+          raw_buffer->AcquireExternalDmaAccess();
+      tsl::BlockUntilReady(access);
+      if (*dma_buf_supported) {
+        EXPECT_TRUE(access.IsConcrete()) << access.GetError();
+      } else {
+        ASSERT_TRUE(access.IsError());
+        EXPECT_THAT(access.GetError(),
+                    StatusIs(absl::StatusCode::kUnimplemented));
+      }
+    }
   }
 }
 

@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/base/log_severity.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/scoped_mock_log.h"
+#include "absl/numeric/int128.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
@@ -48,18 +49,25 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/collectives/gpu_cliques.h"
 #include "xla/backends/gpu/collectives/loopback_collectives.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion.h"
+#include "xla/backends/gpu/runtime/all_reduce_thunk.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
+#include "xla/backends/gpu/runtime/collective_thunk.h"
+#include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_buffer_cmd_emitter.h"
 #include "xla/backends/gpu/runtime/command_buffer_thunk.h"
 #include "xla/backends/gpu/runtime/command_executor.h"
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/device_to_device_copy_thunk.h"
+#include "xla/backends/gpu/runtime/dynamic_slice_fusion_v2_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_executable_buffer_allocator.h"
 #include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/backends/gpu/runtime/gpu_module_globals.h"
 #include "xla/backends/gpu/runtime/kernel_thunk.h"
+#include "xla/backends/gpu/runtime/rng_get_and_update_state_thunk.h"
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
@@ -86,7 +94,6 @@ limitations under the License.
 #include "xla/service/executable.h"
 #include "xla/service/gpu/dense_data_intermediate.h"
 #include "xla/service/gpu/gpu_executable.pb.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/logical_buffer.h"
@@ -112,6 +119,7 @@ limitations under the License.
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/stream_executor/stream_executor_address_allocator.h"
 #include "xla/stream_executor/sycl/oneapi_compute_capability.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/env.h"
@@ -2836,6 +2844,227 @@ TEST_F(GpuExecutableTest, RejectsNegativeExecutionTimeoutInDebugOptions) {
         exec->ExecuteAsyncOnStream(&run_opts, std::vector<ExecutionInput>{}),
         absl_testing::StatusIs(absl::StatusCode::kInternal));
   }
+}
+
+void CheckRngGetAndUpdateStateProtoRoundTrip(
+    const se::DeviceDescription& device_desc, se::Platform::Id platform_id,
+    bool include_gpu_topology) {
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       se::PlatformManager::PlatformWithId(platform_id));
+  ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> stream,
+                       executor->CreateStream());
+  se::StreamExecutorAddressAllocator allocator(executor);
+
+  // One 32 byte live out allocation holding two consecutive u64[2] outputs,
+  // written by a top level thunk and a nested SequentialThunk thunk.
+  constexpr int64_t kStateSizeBytes =
+      RngGetAndUpdateStateThunk::kStateSizeBytes;
+  constexpr int64_t kDelta0 = 65536;
+  constexpr int64_t kDelta1 = 131072;
+  GpuExecutable::Params params;
+  params.module_name = "rng_get_and_update_state_round_trip";
+  *params.program_shape.mutable_result() = ShapeUtil::MakeShape(U64, {4});
+  BufferAllocation out_alloc(/*index=*/0, /*size=*/32, /*color=*/0);
+  out_alloc.set_maybe_live_out(true);
+  params.allocations.push_back(out_alloc);
+  params.output_info[{}] =
+      GpuExecutable::OutputInfo{/*allocation_index=*/0, /*passthrough=*/false,
+                                /*alias_config=*/std::nullopt};
+
+  BufferAllocation::Slice slice0(&params.allocations[0], 0, kStateSizeBytes);
+  BufferAllocation::Slice slice1(&params.allocations[0], kStateSizeBytes,
+                                 kStateSizeBytes);
+  auto rng_state = std::make_shared<RngState>(/*num_devices=*/1);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<RngGetAndUpdateStateThunk> thunk0,
+                       RngGetAndUpdateStateThunk::Create(
+                           ThunkInfoWithId(1), slice0, kDelta0, rng_state));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<RngGetAndUpdateStateThunk> thunk1,
+                       RngGetAndUpdateStateThunk::Create(
+                           ThunkInfoWithId(2), slice1, kDelta1, rng_state));
+  ThunkSequence nested;
+  nested.push_back(std::move(thunk1));
+  ThunkSequence root;
+  root.push_back(std::move(thunk0));
+  root.Emplace<SequentialThunk>(ThunkInfoWithId(3), std::move(nested));
+
+  params.executable = std::make_unique<ThunkExecutor>(std::move(root));
+  params.device_description = device_desc;
+  params.debug_options = GetDebugOptionsFromFlags();
+  params.enable_debug_info_manager = false;
+  SetDummyBufferAssignment(params);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<GpuExecutable> original,
+                       GpuExecutable::Create(std::move(params)));
+  ASSERT_OK_AND_ASSIGN(GpuExecutableProto proto, original->ToProto());
+  if (!include_gpu_topology) {
+    proto.clear_gpu_topology();
+  }
+
+  auto run_and_read = [&](GpuExecutable& exec, int run_id)
+      -> absl::StatusOr<std::pair<absl::uint128, absl::uint128>> {
+    DeviceAssignment device_assn(/*replica_count=*/1, /*computation_count=*/1);
+    device_assn(0, 0) = executor->device_ordinal();
+    ExecutableRunOptions run_options;
+    run_options.set_stream(stream.get());
+    run_options.set_allocator(&allocator);
+    run_options.set_device_ordinal(executor->device_ordinal());
+    run_options.set_device_assignment(&device_assn);
+    run_options.set_run_id(RunId(run_id));
+    ServiceExecutableRunOptions service_opts(run_options);
+    ABSL_ASSIGN_OR_RETURN(ExecutionOutput out,
+                          exec.ExecuteAsyncOnStream(
+                              &service_opts, std::vector<ExecutionInput>{}));
+    uint64_t words[4] = {};
+    ABSL_RETURN_IF_ERROR(
+        stream->Memcpy(words, out.Result().root_buffer(), sizeof(words)));
+    ABSL_RETURN_IF_ERROR(stream->BlockHostUntilDone());
+    return std::make_pair(absl::MakeUint128(words[1], words[0]),
+                          absl::MakeUint128(words[3], words[2]));
+  };
+
+  // Verify round trip execution and that separate FromProto calls do not share
+  // RngState.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutable> loaded_a,
+      GpuExecutable::FromProto(proto, device_desc, platform->Name(),
+                               GetDebugOptionsFromFlags()));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutable> loaded_b,
+      GpuExecutable::FromProto(proto, device_desc, platform->Name(),
+                               GetDebugOptionsFromFlags()));
+
+  constexpr uint64_t kStep = static_cast<uint64_t>(kDelta0 + kDelta1);
+  ASSERT_OK_AND_ASSIGN(auto a_run0, run_and_read(*loaded_a, 100));
+  EXPECT_EQ(a_run0.first, RngState::kInitialValue);
+  EXPECT_EQ(a_run0.second,
+            RngState::kInitialValue + static_cast<uint64_t>(kDelta0));
+
+  ASSERT_OK_AND_ASSIGN(auto a_run1, run_and_read(*loaded_a, 101));
+  EXPECT_EQ(a_run1.first, RngState::kInitialValue + kStep);
+  EXPECT_EQ(a_run1.second,
+            RngState::kInitialValue + kStep + static_cast<uint64_t>(kDelta0));
+
+  ASSERT_OK_AND_ASSIGN(auto b_run0, run_and_read(*loaded_b, 200));
+  EXPECT_EQ(b_run0.first, RngState::kInitialValue);
+  EXPECT_EQ(b_run0.second,
+            RngState::kInitialValue + static_cast<uint64_t>(kDelta0));
+}
+
+TEST_F(GpuExecutableTest,
+       RngGetAndUpdateStateThunkRoundTripsThroughProtoWithGpuTopology) {
+  CheckRngGetAndUpdateStateProtoRoundTrip(device_description(),
+                                          stream_executor_platform_id(),
+                                          /*include_gpu_topology=*/true);
+}
+
+TEST_F(GpuExecutableTest,
+       RngGetAndUpdateStateThunkRoundTripsThroughProtoWithoutGpuTopology) {
+  CheckRngGetAndUpdateStateProtoRoundTrip(device_description(),
+                                          stream_executor_platform_id(),
+                                          /*include_gpu_topology=*/false);
+}
+
+TEST_F(GpuExecutableTest,
+       ExplicitLaunchOrderingExcludesCollectiveKernelInFromProto) {
+  const auto proto = ParseTextProtoOrDie<GpuExecutableProto>(R"pb(
+    module_name: "test_module"
+    buffer_assignment {}
+    buffer_allocations_debug_summary: "dummy"
+    gpu_compute_capability: {
+      cuda_compute_capability: { major: 9 minor: 0 feature_extension: NONE }
+    }
+    hlo_module_with_config {
+      config {
+        debug_options { xla_gpu_experimental_explicit_launch_ordering: true }
+      }
+    }
+    thunks {
+      thunk_info { thunk_id: 1 }
+      collective_kernel_thunk {
+        collective_config {}
+        kernel_spec {}
+        launch_dimensions {
+          block_counts { coordinates { x: 1 y: 1 z: 1 } }
+          thread_counts_per_block { coordinates { x: 1 y: 1 z: 1 } }
+        }
+        collective_kernel_enabled: true
+        kernel_name: "k"
+      }
+    }
+  )pb");
+
+  se::DeviceDescription device_desc;
+  device_desc.set_gpu_compute_capability(
+      se::GpuComputeCapability{se::CudaComputeCapability::Hopper()});
+  device_desc.set_driver_version({12, 3, 0});
+  device_desc.set_runtime_version({12, 3, 0});
+
+  DebugOptions load_time_debug_options = GetDebugOptionsFromFlags();
+  load_time_debug_options.set_xla_gpu_graph_min_graph_size(1);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutable> executable,
+      GpuExecutable::FromProto(proto, device_desc, "CUDA",
+                               load_time_debug_options, std::nullopt));
+  for (const std::unique_ptr<Thunk>& thunk :
+       executable->thunk_executor().thunks()) {
+    EXPECT_NE(thunk->kind(), Thunk::kCommandBuffer);
+  }
+}
+
+TEST_F(GpuExecutableTest,
+       ExplicitLaunchOrderingRejectsDynamicSliceCollectiveInCommandBuffer) {
+  using ::testing::HasSubstr;
+  DebugOptions debug_options = GetDebugOptionsFromFlags();
+  debug_options.set_xla_gpu_experimental_explicit_launch_ordering(true);
+
+  BufferAllocation alloc(0, 1024, 0);
+  ThunkSequence embedded_thunks;
+  embedded_thunks.Emplace<AllReduceThunk>(
+      Thunk::ThunkInfo(), AllReduceConfig{},
+      std::vector<CollectiveThunk::Buffer>{});
+  ThunkSequence cmd_thunks;
+  cmd_thunks.Emplace<DynamicSliceFusionV2Thunk>(
+      Thunk::ThunkInfo(),
+      /*parameters=*/std::vector<DynamicSliceFusion::Parameter>{},
+      /*results=*/std::vector<DynamicSliceFusion::Result>{},
+      /*parameter_buffers=*/std::vector<BufferAllocation::Slice>{},
+      /*result_buffers=*/std::vector<BufferAllocation::Slice>{},
+      /*embedded_allocations=*/std::vector<BufferAllocation>{},
+      std::move(embedded_thunks));
+
+  ASSERT_OK_AND_ASSIGN(
+      CommandExecutor cmd_executor,
+      CommandExecutor::Create(
+          CommandSequence{}, CommandExecutor::SynchronizationMode::kSerialize));
+  ThunkSequence top_thunks;
+  top_thunks.Emplace<CommandBufferThunk>(
+      std::move(cmd_executor), Thunk::ThunkInfo(),
+      /*devices_in_process=*/1,
+      std::make_unique<SequentialThunk>(Thunk::ThunkInfo(),
+                                        std::move(cmd_thunks)));
+
+  GpuExecutable::Params params;
+  params.executable = std::make_unique<ThunkExecutor>(std::move(top_thunks));
+  params.debug_options = debug_options;
+  SetDummyBufferAssignment(params);
+  params.module_name = "test_dynamic_slice_collective_in_cmd_buffer";
+  se::DeviceDescription device_description;
+  device_description.set_gpu_compute_capability(
+      se::GpuComputeCapability{se::CudaComputeCapability::Hopper()});
+  device_description.set_driver_version({12, 3, 0});
+  device_description.set_runtime_version({12, 3, 0});
+  params.device_description = device_description;
+  params.enable_debug_info_manager = false;
+  params.debug_module =
+      std::make_unique<HloModule>(params.module_name, HloModuleConfig());
+  params.debug_module->mutable_config().set_debug_options(debug_options);
+
+  EXPECT_THAT(GpuExecutable::Create(std::move(params)),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     HasSubstr("command buffers")));
 }
 
 int64_t BufferSizeBytes(const BufferValue& buffer) {

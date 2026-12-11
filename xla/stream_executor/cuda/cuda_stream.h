@@ -115,7 +115,8 @@ class CudaStream : public StreamCommon {
   CUstream stream_handle() const { return stream_handle_; }
 
   // Returns the green context used to create this stream, or nullptr for an
-  // ordinary CUDA stream.
+  // ordinary CUDA stream. Capture streams inherit this exact context from
+  // their source stream.
   const GreenContext* green_context() const { return green_context_; }
 
   // RAII Handle for capturing a CUDA graph.
@@ -163,6 +164,11 @@ class CudaStream : public StreamCommon {
                             const std::optional<ClusterDim>& cluster_dims,
                             void* function, absl::string_view name, void** args,
                             int64_t shmem_bytes, bool use_pdl) override;
+  absl::Status LaunchKernelWithCompletionEvent(
+      const ThreadDim& thread_dims, const BlockDim& block_dims,
+      const std::optional<ClusterDim>& cluster_dims, void* function,
+      absl::string_view name, void** args, int64_t shmem_bytes, bool use_pdl,
+      Event* launch_completion_event) override;
 
   StreamExecutor* executor_;
   CudaEvent completed_event_;
