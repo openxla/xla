@@ -1,0 +1,16 @@
+// RUN: gpu_fusion_to_mlir %s | emitters_opt -xla-test-optimize \
+// RUN:   -xla-gpu-test-transform-loops \
+// RUN:   | FileCheck %s --implicit-check-not=tensor.extract \
+// RUN:     --implicit-check-not=tensor.insert
+// RUN: gpu_test_correctness %s
+// RUN: cpu_test_correctness %s
+
+fusion {
+  param0 = f32[16,16000] parameter(0)
+  param1 = f32[1,16000] parameter(1)
+  ROOT concat = f32[17,16000] concatenate(param0, param1), dimensions={0}
+}
+// CHECK: vector.transfer_read {{.*}} : tensor<256000xf32>, vector<4xf32>
+// CHECK: vector.transfer_write {{.*}} : vector<4xf32>, tensor<272000xf32>
+// CHECK: vector.transfer_read {{.*}} : tensor<16000xf32>, vector<4xf32>
+// CHECK: vector.transfer_write {{.*}} : vector<4xf32>, tensor<272000xf32>

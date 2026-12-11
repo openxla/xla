@@ -15,7 +15,9 @@ limitations under the License.
 
 #include "xla/codegen/emitters/concatenate_kernel_emitter.h"
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <iterator>
@@ -32,6 +34,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -147,16 +150,92 @@ const Shape& ConcatenateFusionKernelEmitter::GetIndexingShape(
 
 int ConcatenateFusionKernelEmitter::GetValidUnrollFactor(
     const HloFusionSpec& fusion_spec, int max_unroll_factor) {
-  auto& concat = fusion_spec.fusion_hero(0).instruction();
-  int unroll_factor = max_unroll_factor;
-  int64_t dim = concat.concatenate_dimension();
+  if (max_unroll_factor <= 1) {
+    return max_unroll_factor;
+  }
+  const HloInstruction& concat = fusion_spec.fusion_hero(0).instruction();
+  const int64_t dim = concat.concatenate_dimension();
+
+  // Baseline unroll factor from operand sizes along the concatenate dimension.
+  int64_t operand_unroll = max_unroll_factor;
   for (const HloInstruction* operand : concat.operands()) {
-    if (unroll_factor == 1) {
+    const int64_t dim_size = operand->shape().dimensions(dim);
+    if (dim_size < 0) {
       return 1;
     }
-    unroll_factor = std::gcd(unroll_factor, operand->shape().dimensions(dim));
+    if (operand_unroll > 1) {
+      operand_unroll = std::gcd<int64_t>(operand_unroll, dim_size);
+    }
   }
-  return unroll_factor;
+  if (operand_unroll == max_unroll_factor) {
+    return static_cast<int>(operand_unroll);
+  }
+
+  const Shape& concat_shape = concat.shape();
+  const Shape& largest_shape = GetIndexingShape(fusion_spec);
+
+  // Unrolling runs along the minor-to-major layout of `largest_shape` and
+  // writes slices into `concat_shape`. When both layouts share the same
+  // minor-to-major prefix up to `dim`, walk the dimensions more minor than
+  // `dim` from minor-most outward:
+  // - While each minor dimension divides the remaining unroll budget
+  //   (`max_unroll_factor / inner_factor`), fold it into `inner_factor`.
+  // - At the first minor dimension that does not divide the remaining budget,
+  //   fold only `gcd(remaining, minor_dim_size)` and stop growing
+  //   `inner_factor`, since crossing a non-dividing minor boundary mid-vector
+  //   blocks indexing simplification and vectorization. Keep checking later
+  //   minor dims before `dim` for layout mismatches or non-positive sizes.
+  // - Never return less than `operand_unroll` so shapes with non-dividing minor
+  //   dims and divisible concat dims (e.g. `[N, 4, 3] + [N, 64, 3]`) keep their
+  //   existing unrolling and vectorized largest-operand reads.
+  if (!concat_shape.has_layout() || !largest_shape.has_layout()) {
+    return static_cast<int>(operand_unroll);
+  }
+  absl::Span<const int64_t> concat_minor_to_major =
+      LayoutUtil::MinorToMajor(concat_shape);
+  absl::Span<const int64_t> largest_minor_to_major =
+      LayoutUtil::MinorToMajor(largest_shape);
+  if (concat_minor_to_major.size() != largest_minor_to_major.size()) {
+    return static_cast<int>(operand_unroll);
+  }
+
+  int64_t inner_factor = 1;
+  bool can_extend_to_outer_dims = true;
+  for (size_t i = 0; i < concat_minor_to_major.size(); ++i) {
+    if (concat_minor_to_major[i] != largest_minor_to_major[i]) {
+      return static_cast<int>(operand_unroll);
+    }
+    if (concat_minor_to_major[i] == dim) {
+      break;
+    }
+    const int64_t minor_dim_size =
+        concat_shape.dimensions(concat_minor_to_major[i]);
+    if (minor_dim_size <= 0) {
+      return 1;
+    }
+    if (can_extend_to_outer_dims) {
+      const int64_t remaining = max_unroll_factor / inner_factor;
+      inner_factor *= std::gcd<int64_t>(remaining, minor_dim_size);
+      if (minor_dim_size > remaining || remaining % minor_dim_size != 0) {
+        can_extend_to_outer_dims = false;
+      }
+    }
+  }
+
+  if (!can_extend_to_outer_dims || inner_factor == 1) {
+    return static_cast<int>(std::max(operand_unroll, inner_factor));
+  }
+
+  int64_t unroll_factor = max_unroll_factor;
+  for (const HloInstruction* operand : concat.operands()) {
+    if (unroll_factor <= operand_unroll) {
+      return static_cast<int>(operand_unroll);
+    }
+    const int64_t dim_gcd = std::gcd<int64_t>(unroll_factor / inner_factor,
+                                              operand->shape().dimensions(dim));
+    unroll_factor = inner_factor * dim_gcd;
+  }
+  return static_cast<int>(std::max(operand_unroll, unroll_factor));
 }
 
 bool ConcatenateFusionKernelEmitter::CanEmitFastCpuCopy(
