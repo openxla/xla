@@ -1,6 +1,7 @@
 # Description: GPU-specific XLA tests. For example, codegen tests that
 # verify the IR emitted.
 
+load("@config_rocm_hipcc//rocm:build_defs.bzl", "rocm_library")
 load("@local_config_cuda//cuda:build_defs.bzl", "cuda_library")
 load("@local_config_rocm//rocm:build_defs.bzl", "if_rocm_is_configured")
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
@@ -1399,6 +1400,26 @@ cuda_library(
     alwayslink = True,  # static kernel registration
 )
 
+rocm_library(
+    name = "collective_ops_ffi_kernels_rocm",
+    testonly = True,
+    srcs = ["collective_ops_ffi_kernels_rocm.cu.cc"],
+    linkstatic = True,
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
+    deps = [
+        ":collective_ops_ffi_kernels",
+        "//xla/stream_executor:kernel_spec",
+        "//xla/stream_executor/gpu:gpu_kernel_registry",
+        "//xla/stream_executor/rocm:rocm_platform_id",
+        "@com_google_absl//absl/base",
+        "@local_config_rocm//rocm:rocm_headers",
+    ],
+    alwayslink = True,  # static kernel registration
+)
+
 xla_test(
     name = "collective_ops_ffi_kernels_test",
     srcs = ["collective_ops_ffi_kernels_test.cc"],
@@ -1448,7 +1469,10 @@ xla_test(
     name = "collective_ops_ffi_test",
     srcs = ["collective_ops_ffi_test.cc"] + if_cuda_is_configured(
         ["collective_ops_ffi_communicator_cuda.cc"],
-        ["collective_ops_ffi_communicator_default.cc"],
+        if_rocm_is_configured(
+            ["collective_ops_ffi_communicator_rocm.cc"],
+            ["collective_ops_ffi_communicator_default.cc"],
+        ),
     ),
     backend_env = {
         AMD_GPU_ANY_BACKEND: {
@@ -1532,6 +1556,12 @@ xla_test(
         "@com_google_absl//absl/base",
         "@local_config_cuda//cuda:cuda_headers",
         "@local_config_nccl//:nccl",
+    ]) + if_rocm_is_configured([
+        ":collective_ops_ffi_kernels_rocm",
+        "@com_google_absl//absl/base",
+        "@local_config_rocm//rocm:hip",
+        "@local_config_rocm//rocm:rccl",
+        "@local_config_rocm//rocm:rocm_headers",
     ]),
 )
 
