@@ -34,6 +34,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/cuda/cuda_elf_utils.h"
+#include "xla/tsl/util/maybe_owning_span.h"
 
 namespace stream_executor::cuda {
 namespace {
@@ -131,10 +132,19 @@ absl::StatusOr<CudaRuntimeKernel> FindCudaRuntimeKernel(
   ABSL_ASSIGN_OR_RETURN(FatbinAndName fatbin_and_name,
                         GetKernelRegistry().FindFatbinAndName(host_fun));
   ABSL_ASSIGN_OR_RETURN(
-      absl::Span<const uint8_t> cubin,
+      tsl::MaybeOwningSpan<uint8_t> cubin,
       FindCubinForArch(fatbin_and_name.fatbin, compute_capability),
       _ << " for kernel '" << fatbin_and_name.name << "'");
-  return CudaRuntimeKernel{cubin, fatbin_and_name.name};
+  if (std::optional<absl::Span<const uint8_t>> borrowed = cubin.borrowed();
+      borrowed.has_value()) {
+    return CudaRuntimeKernel{*borrowed, fatbin_and_name.name};
+  }
+  // Decompressed CUBINs are owned by `cubin` and cannot outlive this call as a
+  // non-owning Span. This restriction will be lifted in the next change, which
+  // caches decompressed CUBINs in the kernel registry.
+  return absl::NotFoundError(absl::StrFormat(
+      "Compressed CUBIN for kernel '%s' requires registry caching",
+      fatbin_and_name.name));
 }
 
 absl::StatusOr<CudaKernelFuncAttributes> FindCudaRuntimeKernelFuncAttributes(
@@ -142,10 +152,10 @@ absl::StatusOr<CudaKernelFuncAttributes> FindCudaRuntimeKernelFuncAttributes(
   ABSL_ASSIGN_OR_RETURN(FatbinAndName fatbin_and_name,
                         GetKernelRegistry().FindFatbinAndName(host_fun));
   ABSL_ASSIGN_OR_RETURN(
-      absl::Span<const uint8_t> cubin,
+      tsl::MaybeOwningSpan<uint8_t> cubin,
       FindCubinForArch(fatbin_and_name.fatbin, compute_capability),
       _ << " for kernel '" << fatbin_and_name.name << "'");
-  return ParseFuncAttributesFromCubin(cubin, fatbin_and_name.name,
+  return ParseFuncAttributesFromCubin(cubin.span(), fatbin_and_name.name,
                                       compute_capability);
 }
 
