@@ -201,11 +201,19 @@ Registry CreateRegistry() {
 #if defined(__APPLE__) || defined(__s390x__)
   registry["__truncsfhf2"] = SymbolAddress(__truncsfhf2);
   registry["__extendhfsf2"] = SymbolAddress(__extendhfsf2);
-#elif defined(__powerpc__)
-  // LLVM lowers F16 conversions on PowerPC to these libcalls, which use the
-  // same uint16_t ABI as __gnu_f2h_ieee and __gnu_h2f_ieee.
-  registry["__truncsfhf2"] = SymbolAddress(__gnu_f2h_ieee);
-  registry["__extendhfsf2"] = SymbolAddress(__gnu_h2f_ieee);
+#elif defined(__powerpc__) || \
+    (defined(__x86_64__) && (defined(__clang__) || !defined(_WIN32)))
+  // LLVM lowers F16 conversions to these libcalls on PowerPC, and on x86-64
+  // when the target has no F16C (e.g. --xla_cpu_max_isa=SSE4_2). Their ABI
+  // matches XlaF16ABIType (builtin_fp16.h): uint16_t on PowerPC, and an F16
+  // value in an XMM register on x86-64. MSVC and MinGW GCC are excluded: MSVC
+  // does not define __x86_64__ and its XlaF16ABIType is uint16_t, and GCC
+  // passes _Float16 outside XMM registers on x86-64 MinGW (GCC PR 115054).
+  // Map them to XLA's strong conversions, not to the weak
+  // __gnu_f2h_ieee / __gnu_h2f_ieee: compiler-rt may replace those with its
+  // integer-signature definitions.
+  registry["__truncsfhf2"] = SymbolAddress(__xla_cpu_runtime_f32_to_f16);
+  registry["__extendhfsf2"] = SymbolAddress(__xla_cpu_runtime_f16_to_f32);
 #endif
 
 #ifdef __APPLE__
