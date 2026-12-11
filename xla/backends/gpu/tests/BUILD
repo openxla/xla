@@ -1450,6 +1450,20 @@ xla_test(
         ["collective_ops_ffi_communicator_cuda.cc"],
         ["collective_ops_ffi_communicator_default.cc"],
     ),
+    backend_env = {
+        AMD_GPU_ANY_BACKEND: {
+            # RCCL only reports symmetricSupport (and therefore only backs a
+            # genuinely symmetric window) when NCCL_CUMEM_ENABLE=1, which on
+            # ROCm defaults to 0.
+            "NCCL_CUMEM_ENABLE": "1",
+            # RCCL can only register VMM-backed buffers as symmetric windows,
+            # and spatial partitioning sub-allocates collective memory out of a
+            # plain allocation. The allocator is built with the client, before
+            # any per-test DebugOptions apply, so this has to come from the
+            # environment.
+            "XLA_FLAGS": "--xla_gpu_enable_allocator_spatial_partitioning=false",
+        },
+    },
     backend_tags = {gpu: [
         "multi_gpu",
     ] for gpu in GPU_BACKENDS} | {

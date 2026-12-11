@@ -92,6 +92,12 @@ class CollectiveOpsE2ETestBase : public gpu::HloPjRtGpuTestBase {
     return Capability().IsCuda() &&
            Capability().cuda_compute_capability()->IsAtLeastAmpere();
   }
+
+  // NCCL backs symmetric memory windows on Hopper and newer; RCCL backs them on
+  // any supported AMD GPU.
+  bool SupportsSymmetricMemory() const {
+    return IsHopperAndHigher() || Capability().IsRocm();
+  }
 };
 
 // E2E tests for collective ops. These will generally verify some HLO transform

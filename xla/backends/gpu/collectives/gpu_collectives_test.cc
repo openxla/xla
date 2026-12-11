@@ -25,7 +25,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/algorithm/container.h"
 #include "absl/container/btree_map.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -43,6 +42,7 @@ limitations under the License.
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/core/collectives/registered_memory.h"
+#include "xla/core/collectives/symmetric_memory.h"
 #include "xla/future.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/platform_util.h"
@@ -65,6 +65,27 @@ static constexpr GlobalDeviceId kD0(0);
 static constexpr GlobalDeviceId kD1(1);
 static constexpr GlobalDeviceId kD2(2);
 static constexpr GlobalDeviceId kD3(3);
+
+// Symmetric memory registration is optional: a communicator whose backend has
+// no window registration at all reports Unimplemented, and one whose device or
+// clique cannot back a load/store accessible window reports FailedPrecondition.
+// Neither is a test failure.
+bool SymmetricMemoryUnavailable(const absl::Status& status) {
+  return status.code() == absl::StatusCode::kFailedPrecondition ||
+         status.code() == absl::StatusCode::kUnimplemented;
+}
+
+// A macro is used so that the GTEST_SKIP()'s `return` exits the enclosing
+// test body.
+#define SKIP_IF_SYMMETRIC_MEMORY_UNAVAILABLE(status)                 \
+  do {                                                               \
+    const absl::Status& _s = (status);                               \
+    if (SymmetricMemoryUnavailable(_s)) {                            \
+      GTEST_SKIP() << "Symmetric memory is not available for these " \
+                      "communicators: "                              \
+                   << _s;                                            \
+    }                                                                \
+  } while (0)
 
 TEST(GpuCollectivesTest, CreateWithMultipleIds) {
   ASSERT_OK_AND_ASSIGN(se::Platform * platform,
@@ -269,10 +290,6 @@ TEST(GpuCollectivesTest, CreateSymmetricMemory) {
   EXPECT_TRUE(comms[0]->platform_comm().handle);
   EXPECT_TRUE(comms[1]->platform_comm().handle);
 
-  if (!absl::c_all_of(comms, [](auto& c) { return c->SupportsDeviceComm(); })) {
-    GTEST_SKIP() << "GPU communicators do not support symmetric memory";
-  }
-
   ASSERT_OK_AND_ASSIGN(auto allocators, CreateMemoryAllocators(executors));
   ASSERT_OK_AND_ASSIGN(auto allocs, Allocate(allocators, 1024));
 
@@ -282,8 +299,10 @@ TEST(GpuCollectivesTest, CreateSymmetricMemory) {
   tsl::Executor& exec = *pool.AsExecutor();
 
   // Register allocated buffers as symmetric memory.
-  auto fsymm = CreateSymmetricMemory(exec, comms, allocs);
-  ASSERT_OK_AND_ASSIGN(auto symm, AwaitSymmetricMemory(std::move(fsymm)));
+  absl::StatusOr<std::vector<std::unique_ptr<SymmetricMemory>>> symm =
+      AwaitSymmetricMemory(CreateSymmetricMemory(exec, comms, allocs));
+  SKIP_IF_SYMMETRIC_MEMORY_UNAVAILABLE(symm.status());
+  ASSERT_OK(symm);
 }
 
 TEST(GpuCollectivesTest, CreateRegisteredMemory) {
@@ -336,13 +355,6 @@ TEST(GpuCollectivesTest, CreateSymmetricMemoryOnDifferentComms) {
   ASSERT_OK_AND_ASSIGN(auto comms23,
                        CreateCommunicators(executors.last(2), {kD2, kD3}));
 
-  auto supports_device_comm = [](auto& c) { return c->SupportsDeviceComm(); };
-  if (!absl::c_all_of(comms0123, supports_device_comm) ||
-      !absl::c_all_of(comms01, supports_device_comm) ||
-      !absl::c_all_of(comms23, supports_device_comm)) {
-    GTEST_SKIP() << "GPU communicators do not support symmetric memory";
-  }
-
   ASSERT_OK_AND_ASSIGN(auto allocators, CreateMemoryAllocators(executors));
   ASSERT_OK_AND_ASSIGN(auto allocs_vec, Allocate(allocators, 1024));
   auto allocs = absl::MakeSpan(allocs_vec);
@@ -356,9 +368,10 @@ TEST(GpuCollectivesTest, CreateSymmetricMemoryOnDifferentComms) {
   // groups of communicators from the same physical memory.
 
   // Create symmetric memory on [0,1,2,3].
-  auto fsymm0123 = CreateSymmetricMemory(exec, comms0123, allocs);
-  ASSERT_OK_AND_ASSIGN(auto symm0123,
-                       AwaitSymmetricMemory(std::move(fsymm0123)));
+  absl::StatusOr<std::vector<std::unique_ptr<SymmetricMemory>>> symm0123 =
+      AwaitSymmetricMemory(CreateSymmetricMemory(exec, comms0123, allocs));
+  SKIP_IF_SYMMETRIC_MEMORY_UNAVAILABLE(symm0123.status());
+  ASSERT_OK(symm0123);
 
   // Create symmetric memory on [0,1].
   auto fsymm01 = CreateSymmetricMemory(exec, comms01, allocs.first(2));
