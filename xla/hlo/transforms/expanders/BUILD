@@ -185,6 +185,28 @@ cc_library(
     ],
 )
 
+xla_cc_test(
+    name = "qr_expander_test",
+    srcs = ["qr_expander_test.cc"],
+    deps = [
+        ":qr_expander",
+        "//xla:array2d",
+        "//xla:error_spec",
+        "//xla:literal",
+        "//xla:literal_util",
+        "//xla:types",
+        "//xla/hlo/evaluator:hlo_evaluator",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/tests:literal_test_util",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "eigh_expander",
     srcs = ["eigh_expander.cc"],
