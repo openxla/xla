@@ -137,6 +137,17 @@ TEST_P(SingleDeviceShardingSpecTest, Disassemble) {
   }
 }
 
+TEST_P(OpaqueShardingSpecTest, CreateWithInvalidNumShards) {
+  EXPECT_THAT(OpaqueShardingSpec::CreateIfValid(0),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("requires at least 1 shard")));
+  EXPECT_THAT(OpaqueShardingSpec::CreateIfValid(-1),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("requires at least 1 shard")));
+  EXPECT_DEATH((void)OpaqueShardingSpec::Create(0),
+               "requires at least 1 shard");
+}
+
 TEST_P(OpaqueShardingSpecTest, IsFullyReplicated) {
   ShardingSpecRef sharding = OpaqueShardingSpec::Create(2);
   EXPECT_FALSE(sharding->IsFullyReplicated());
@@ -216,6 +227,17 @@ TEST_P(OpaqueShardingSpecTest, Hash) {
   }));
 }
 
+TEST_P(ConcreteShardingSpecTest, CreateWithEmptyShardShapes) {
+  EXPECT_THAT(
+      ConcreteShardingSpec::CreateIfValid(Shape({0}), /*shard_shapes=*/{},
+                                          /*index_domains=*/std::nullopt),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("requires at least 1 shard shape")));
+  EXPECT_DEATH((void)ConcreteShardingSpec::Create(Shape({0}),
+                                                  /*shard_shapes=*/{}),
+               "requires at least 1 shard shape");
+}
+
 TEST_P(ConcreteShardingSpecTest, IsFullyReplicated) {
   std::vector<Shape> shard_shapes{Shape({10}), Shape({20})};
   ShardingSpecRef sharding =
@@ -241,6 +263,17 @@ TEST_P(ConcreteShardingSpecTest, GetShardShapeFailure) {
       absl_testing::StatusIs(
           tsl::error::INVALID_ARGUMENT,
           HasSubstr("ConcreteShardingSpec does not have a fixed shard shape")));
+  EXPECT_THAT(
+      sharding->GetShardShape(Shape({40})),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("ConcreteShardingSpec does not have a fixed shard shape")));
+
+  ShardingSpecRef fixed_sharding =
+      ConcreteShardingSpec::Create(Shape({30}), {Shape({15}), Shape({15})});
+  EXPECT_THAT(fixed_sharding->GetShardShape(Shape({40})),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("has a shard shape for shape")));
 }
 
 TEST_P(ConcreteShardingSpecTest, HasSamePartitioning) {
@@ -294,8 +327,8 @@ TEST_P(ConcreteShardingSpecTest, HasSamePartitioning) {
         *sharding_with_index_domains1));
 
     std::vector<IndexDomain> index_domains1 = {
-        IndexDomain(Index({5}), Shape({10})),
-        IndexDomain(Index({15}), Shape({20})),
+        IndexDomain(Index({20}), Shape({10})),
+        IndexDomain(Index({0}), Shape({20})),
     };
     ShardingSpecRef sharding_with_different_index_domains =
         ConcreteShardingSpec::Create(Shape({30}), shard_shapes0,
@@ -371,6 +404,69 @@ TEST_P(ConcreteShardingSpecTest, DisassembleFailsForUnexpectedShape) {
                   HasSubstr("ConcreteShardingSpec can only disassemble")));
 }
 
+TEST_P(ConcreteShardingSpecTest, InvalidIndexDomains) {
+  // Size mismatch is rejected at construction.
+  EXPECT_THAT(
+      ConcreteShardingSpec::CreateIfValid(
+          Shape({30}), /*shard_shapes=*/{Shape({10}), Shape({20})},
+          /*index_domains=*/
+          std::vector<IndexDomain>{IndexDomain(Index({0}), Shape({10}))}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("index_domains size (1) to match "
+                         "shard_shapes size (2)")));
+  EXPECT_DEATH(
+      (void)ConcreteShardingSpec::Create(
+          Shape({30}), /*shard_shapes=*/{Shape({10}), Shape({20})},
+          /*index_domains=*/
+          std::vector<IndexDomain>{IndexDomain(Index({0}), Shape({10}))}),
+      "index_domains size \\(1\\) to match shard_shapes size \\(2\\)");
+
+  // Mismatched index_domains[0].shape() vs. shard_shapes[0].
+  EXPECT_THAT(
+      ConcreteShardingSpec::CreateIfValid(
+          Shape({30}), /*shard_shapes=*/{Shape({10}), Shape({20})},
+          /*index_domains=*/
+          std::vector<IndexDomain>{IndexDomain(Index({0}), Shape({15})),
+                                   IndexDomain(Index({10}), Shape({20}))}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("does not match shard_shapes")));
+
+  // Out-of-bounds index_domain ([15, 35) exceeds Shape({30})).
+  EXPECT_THAT(
+      ConcreteShardingSpec::CreateIfValid(
+          Shape({30}), /*shard_shapes=*/{Shape({10}), Shape({20})},
+          /*index_domains=*/
+          std::vector<IndexDomain>{IndexDomain(Index({5}), Shape({10})),
+                                   IndexDomain(Index({15}), Shape({20}))}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("is not contained within shape")));
+
+  // Mismatched number of dimensions between index_domains and logical shape.
+  EXPECT_THAT(
+      ConcreteShardingSpec::CreateIfValid(
+          Shape({30}), /*shard_shapes=*/{Shape({5, 6}), Shape({5, 6})},
+          /*index_domains=*/
+          std::vector<IndexDomain>{IndexDomain(Index({0, 0}), Shape({5, 6})),
+                                   IndexDomain(Index({0, 0}), Shape({5, 6}))}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("mismatched numbers of dimensions")));
+
+  // Querying IndexDomains/UniqueIndexDomains with a different shape.
+  ASSERT_OK_AND_ASSIGN(
+      ShardingSpecRef valid_spec,
+      ConcreteShardingSpec::CreateIfValid(
+          Shape({30}), /*shard_shapes=*/{Shape({10}), Shape({20})},
+          /*index_domains=*/
+          std::vector<IndexDomain>{IndexDomain(Index({0}), Shape({10})),
+                                   IndexDomain(Index({10}), Shape({20}))}));
+  EXPECT_THAT(valid_spec->IndexDomains(Shape({40})),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("has index domains for shape")));
+  EXPECT_THAT(valid_spec->UniqueIndexDomains(Shape({40})),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("has index domains for shape")));
+}
+
 TEST_P(ConcreteShardingSpecTest, IndexDomains) {
   std::vector<Shape> shard_shapes = {Shape({1}), Shape({2})};
   std::vector<IndexDomain> index_domains{
@@ -444,8 +540,8 @@ TEST_P(ConcreteShardingSpecTest, Hash) {
       IndexDomain(Index({10}), Shape({20})),
   };
   std::vector<IndexDomain> index_domains1 = {
-      IndexDomain(Index({5}), Shape({10})),
-      IndexDomain(Index({15}), Shape({20})),
+      IndexDomain(Index({20}), Shape({10})),
+      IndexDomain(Index({0}), Shape({20})),
   };
   EXPECT_TRUE(absl::VerifyTypeImplementsAbslHashCorrectly({
       *ConcreteShardingSpec::Create(Shape({30}), {Shape({10}), Shape({20})}),
@@ -458,11 +554,36 @@ TEST_P(ConcreteShardingSpecTest, Hash) {
   }));
 }
 
+TEST_P(ConcreteEvenShardingSpecTest, CreateWithInvalidNumShards) {
+  EXPECT_THAT(ConcreteEvenShardingSpec::CreateIfValid(
+                  /*num_shards=*/0, Shape({0}), Shape({0}),
+                  /*is_fully_replicated=*/false),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("requires at least 1 shard")));
+  EXPECT_DEATH((void)ConcreteEvenShardingSpec::Create(
+                   /*num_shards=*/-2, Shape({0}), Shape({0}),
+                   /*is_fully_replicated=*/false),
+               "requires at least 1 shard");
+}
+
+TEST_P(ConcreteEvenShardingSpecTest,
+       CreateFailsWhenFullyReplicatedWithMismatchedShardShape) {
+  EXPECT_THAT(ConcreteEvenShardingSpec::CreateIfValid(
+                  /*num_shards=*/2, Shape({30}), Shape({15}),
+                  /*is_fully_replicated=*/true),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("requires shape == shard_shape")));
+  EXPECT_DEATH((void)ConcreteEvenShardingSpec::Create(
+                   /*num_shards=*/2, Shape({30}), Shape({15}),
+                   /*is_fully_replicated=*/true),
+               "requires shape == shard_shape");
+}
+
 TEST_P(ConcreteEvenShardingSpecTest, IsFullyReplicated) {
   {
     // Fully replicated.
     ShardingSpecRef sharding = ConcreteEvenShardingSpec::Create(
-        /*num_shards=*/2, Shape({30}), Shape({15}),
+        /*num_shards=*/2, Shape({30}), Shape({30}),
         /*is_fully_replicated=*/true);
     EXPECT_TRUE(sharding->IsFullyReplicated());
   }
@@ -478,7 +599,7 @@ TEST_P(ConcreteEvenShardingSpecTest, IsFullyReplicated) {
 TEST_P(ConcreteEvenShardingSpecTest, GetShardShape) {
   ShardingSpecRef sharding = ConcreteEvenShardingSpec::Create(
       /*num_shards=*/2, Shape({30}), Shape({15}),
-      /*is_fully_replicated=*/true);
+      /*is_fully_replicated=*/false);
   EXPECT_THAT(sharding->GetShardShape(Shape({30})),
               absl_testing::IsOkAndHolds(Shape({15})));
   EXPECT_THAT(
@@ -493,42 +614,45 @@ TEST_P(ConcreteEvenShardingSpecTest, GetShardShape) {
 TEST_P(ConcreteEvenShardingSpecTest, HasSamePartitioning) {
   ShardingSpecRef sharding0 = ConcreteEvenShardingSpec::Create(
       /*num_shards=*/2, Shape({30}), Shape({15}),
-      /*is_fully_replicated=*/true);
+      /*is_fully_replicated=*/false);
 
   EXPECT_TRUE(sharding0->HasSamePartitioning(*sharding0));
   {
     ShardingSpecRef sharding1 = ConcreteEvenShardingSpec::Create(
         /*num_shards=*/2, Shape({30}), Shape({15}),
-        /*is_fully_replicated=*/true);
+        /*is_fully_replicated=*/false);
     EXPECT_TRUE(sharding0->HasSamePartitioning(*sharding1));
   }
   // Different number of shards.
   {
     ShardingSpecRef sharding1 = ConcreteEvenShardingSpec::Create(
         /*num_shards=*/3, Shape({30}), Shape({15}),
-        /*is_fully_replicated=*/true);
+        /*is_fully_replicated=*/false);
     EXPECT_FALSE(sharding0->HasSamePartitioning(*sharding1));
   }
   // Difference shape.
   {
     ShardingSpecRef sharding1 = ConcreteEvenShardingSpec::Create(
         /*num_shards=*/2, Shape({45}), Shape({15}),
-        /*is_fully_replicated=*/true);
+        /*is_fully_replicated=*/false);
     EXPECT_FALSE(sharding0->HasSamePartitioning(*sharding1));
   }
   // Different shard shape.
   {
     ShardingSpecRef sharding1 = ConcreteEvenShardingSpec::Create(
         /*num_shards=*/2, Shape({30}), Shape({10}),
-        /*is_fully_replicated=*/true);
+        /*is_fully_replicated=*/false);
     EXPECT_FALSE(sharding0->HasSamePartitioning(*sharding1));
   }
   // Different is_fully_replicated.
   {
-    ShardingSpecRef sharding1 = ConcreteEvenShardingSpec::Create(
-        /*num_shards=*/2, Shape({30}), Shape({15}),
+    ShardingSpecRef replicated = ConcreteEvenShardingSpec::Create(
+        /*num_shards=*/2, Shape({30}), Shape({30}),
+        /*is_fully_replicated=*/true);
+    ShardingSpecRef non_replicated = ConcreteEvenShardingSpec::Create(
+        /*num_shards=*/2, Shape({30}), Shape({30}),
         /*is_fully_replicated=*/false);
-    EXPECT_FALSE(sharding0->HasSamePartitioning(*sharding1));
+    EXPECT_FALSE(replicated->HasSamePartitioning(*non_replicated));
   }
 }
 

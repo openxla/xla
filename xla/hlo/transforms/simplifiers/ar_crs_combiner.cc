@@ -23,6 +23,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
@@ -263,7 +264,7 @@ std::optional<HloInstruction*> ArCrsCombiner::ConditionalFromBodyParameter(
 std::optional<std::vector<HloInstruction*>> ArCrsCombiner::GetAllTuples(
     HloInstruction* instruction,
     absl::flat_hash_set<HloInstruction*>* visited) {
-  if (visited->find(instruction) != visited->end()) {
+  if (visited->contains(instruction)) {
     return std::vector<HloInstruction*>();
   }
   visited->insert(instruction);
@@ -460,7 +461,7 @@ void ArCrsCombiner::GroupAllReducesById(HloModule* module) {
       if (maybe_pair) {
         auto pair = *maybe_pair;
         int64_t ar_id = *(instruction->channel_id());
-        if (discarded_ar_ids.find(ar_id) != discarded_ar_ids.end()) {
+        if (discarded_ar_ids.contains(ar_id)) {
           continue;
         }
         auto it = crs_reserved_map_.find(pair.crs);
@@ -469,7 +470,7 @@ void ArCrsCombiner::GroupAllReducesById(HloModule* module) {
           // Since there is another AR paired with CRS,
           // all_reduce_map_[prev_ar_id] should exist, but
           // all_reduce_map_[ar_id] shouldn't.
-          CHECK(all_reduce_map_.find(ar_id) == all_reduce_map_.end());
+          CHECK(!all_reduce_map_.contains(ar_id));
           CHECK_NE(prev_ar_id, ar_id);
           auto prev_pair = all_reduce_map_[prev_ar_id].back();
           int64_t prev_distance = prev_pair.distance;
@@ -488,7 +489,7 @@ void ArCrsCombiner::GroupAllReducesById(HloModule* module) {
             discarded_ar_ids.insert(ar_id);
           }
         } else {
-          if (all_reduce_map_.find(ar_id) != all_reduce_map_.end()) {
+          if (all_reduce_map_.contains(ar_id)) {
             int64_t prev_distance = all_reduce_map_[ar_id].back().distance;
             CHECK_EQ(prev_distance, pair.distance)
                 << "All ARs with the same AR ID must have the same distance "
@@ -582,8 +583,17 @@ absl::StatusOr<bool> ArCrsCombiner::RewriteGraph() {
   if (all_reduce_map_.empty()) {
     return false;
   }
-  for (const auto& it : all_reduce_map_) {
-    auto pairs_vec = it.second;
+  // Sort map keys so graph rewriting and operand users_ swap-and-pop removals
+  // happen in a deterministic order.
+  std::vector<int64_t> sorted_ar_ids;
+  sorted_ar_ids.reserve(all_reduce_map_.size());
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (const auto& [ar_id, unused_pairs] : all_reduce_map_) {
+    sorted_ar_ids.push_back(ar_id);
+  }
+  absl::c_sort(sorted_ar_ids);
+  for (int64_t ar_id : sorted_ar_ids) {
+    const std::vector<ArCrsPair>& pairs_vec = all_reduce_map_.at(ar_id);
     for (auto pair : pairs_vec) {
       auto all_reduce = pair.ar;
       auto parent_computation = all_reduce->parent();

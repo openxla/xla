@@ -32,16 +32,16 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/command.h"
-#include "xla/backends/gpu/runtime/command_buffer_requests.h"
 #include "xla/backends/gpu/runtime/command_state.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
+#include "xla/backends/gpu/runtime/thunk_test_utils.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
-#include "xla/service/gpu/launch_dimensions.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/service/shaped_slice.h"
@@ -88,26 +88,26 @@ TEST(CustomKernelThunkTest, ToStringIncludesPdlOnlyWhenEnabled) {
   EXPECT_EQ(thunk.ToString(0),
             "kernel=name, profile_annotation=test_kernel_profiler, "
             "launch dimensions=blocks: {3, 2, 1}, threads/block: {4, 5, 6}, "
-            "cluster_dim=nullopt, shmem_bytes=42");
+            "shmem_bytes=42");
 
   GpuKernelSpec clustered_kernel_spec{
       "clustered_name",
-      LaunchDimensions{se::BlockDim(6, 4, 2), se::ThreadDim(8, 10, 12)},
+      LaunchDimensions{se::BlockDim(6, 4, 2), se::ThreadDim(8, 10, 12),
+                       se::ClusterDim(2, 2, 2)},
       emitters::KernelArguments{std::vector<emitters::KernelArgument>{}},
-      /*scratch_bytes=*/84,
-      false,
-      {},
-      se::ClusterDim(2, 2, 2)};
+      /*scratch_bytes=*/84};
   CustomKernel clustered_kernel(
       clustered_kernel_spec,
       se::KernelLoaderSpec::CreateCudaPtxInMemorySpec(
           /*ptx=*/"", /*kernel_name=*/"clustered_name", /*arity=*/0));
   CustomKernelThunk pdl_thunk(thunk_info, clustered_kernel, kernel_arguments,
                               /*devices_in_process=*/1, /*use_pdl=*/true);
+  EXPECT_EQ(pdl_thunk.launch_dimensions().cluster_dims(),
+            se::ClusterDim(2, 2, 2));
   EXPECT_EQ(pdl_thunk.ToString(0),
             "kernel=clustered_name, profile_annotation=test_kernel_profiler, "
             "launch dimensions=blocks: {6, 4, 2}, threads/block: {8, 10, 12}, "
-            "cluster_dim=ClusterDim{2, 2, 2}, shmem_bytes=84, use_pdl=true");
+            "cluster: {2, 2, 2}, shmem_bytes=84, use_pdl=true");
 }
 
 TEST(CustomKernelThunkTest, BufferUsesReturnsCorrectBuffers) {
@@ -191,15 +191,37 @@ TEST(CustomKernelThunkTest, ToProto) {
         thunk_info { profile_annotation: "profile_annotation" thunk_id: 42 }
         custom_kernel_thunk {
           custom_kernel {
-            name: "name"
             kernel_spec {
-              kernel_name: "kernel_name"
               ptx { data: "PTX" }
               arity: 1
+              kernel_name: "kernel_name"
             }
-            block_dims { coordinates { x: 3, y: 2, z: 1 } }
-            thread_dims { coordinates { x: 4, y: 5, z: 6 } }
-            shared_memory_bytes: 42
+            spec {
+              name: "name"
+              launch_dimensions {
+                block_counts { coordinates { x: 3, y: 2, z: 1 } }
+                thread_counts_per_block { coordinates { x: 4, y: 5, z: 6 } }
+              }
+              kernel_arguments {
+                args {
+                  shape {
+                    element_type: F32
+                    dimensions: 512
+                    layout {
+                      minor_to_major: 0
+                      tail_padding_alignment_in_elements: 1
+                    }
+                    is_dynamic_dimension: false
+                  }
+                  slice { size: 512 }
+                  aliased: true
+                  alignment: 1
+                  written: true
+                  invariant: true
+                }
+              }
+              scratch_bytes: 42
+            }
           }
           args {
             slice { buffer_allocation_index: 0, offset: 0, size: 512 }
@@ -337,18 +359,13 @@ TEST(CustomKernelThunkTest, RecordCommandBuffer) {
   se::StreamExecutorAddressAllocator allocator(executor);
   BufferAllocations buffer_allocations({a_dev, b_dev, c_dev}, 0, &allocator);
 
-  CommandBufferRequests command_buffer_requests;
-  Thunk::InitializeParams init_params(&command_buffer_requests);
-  init_params.executor = executor;
-  init_params.buffer_allocations = &buffer_allocations;
-  init_params.stream = stream.get();
-  ASSERT_OK(thunk->Initialize(init_params));
-
   ServiceExecutableRunOptions run_options;
   run_options.mutable_run_options()->set_stream(stream.get());
-  auto execute_params = Thunk::ExecuteParams::Create(
-      run_options, buffer_allocations, stream.get(), nullptr, nullptr, nullptr,
-      nullptr, {});
+  TestThunkParams thunk_params(executor, &buffer_allocations, stream.get());
+  thunk_params.WithRunOptions(&run_options);
+  ASSERT_OK(thunk->Initialize(thunk_params.InitializeParams()));
+
+  auto execute_params = thunk_params.ExecuteParams();
 
   CommandStateManager state;
   Command::RecordParams record_params = {state};
@@ -398,18 +415,13 @@ TEST(CustomKernelThunkTest, RecordCommandBufferUpdate) {
   se::StreamExecutorAddressAllocator allocator(executor);
   BufferAllocations buffer_allocations({a_dev, b_dev, c_dev}, 0, &allocator);
 
-  CommandBufferRequests command_buffer_requests;
-  Thunk::InitializeParams init_params(&command_buffer_requests);
-  init_params.executor = executor;
-  init_params.buffer_allocations = &buffer_allocations;
-  init_params.stream = stream.get();
-  ASSERT_OK(thunk->Initialize(init_params));
-
   ServiceExecutableRunOptions run_options;
   run_options.mutable_run_options()->set_stream(stream.get());
-  auto execute_params = Thunk::ExecuteParams::Create(
-      run_options, buffer_allocations, stream.get(), nullptr, nullptr, nullptr,
-      nullptr, {});
+  TestThunkParams thunk_params(executor, &buffer_allocations, stream.get());
+  thunk_params.WithRunOptions(&run_options);
+  ASSERT_OK(thunk->Initialize(thunk_params.InitializeParams()));
+
+  auto execute_params = thunk_params.ExecuteParams();
 
   CommandStateManager state;
   Command::RecordParams record_params = {state};
@@ -476,18 +488,13 @@ TEST(CustomKernelThunkTest, RecordCommandBufferUpdateWithNewOutputBuffer) {
   se::StreamExecutorAddressAllocator allocator(executor);
 
   BufferAllocations alloc1({a_dev, b_dev, c_dev}, 0, &allocator);
-  CommandBufferRequests command_buffer_requests;
-  Thunk::InitializeParams init_params(&command_buffer_requests);
-  init_params.executor = executor;
-  init_params.buffer_allocations = &alloc1;
-  init_params.stream = stream.get();
-  ASSERT_OK(thunk->Initialize(init_params));
-
   ServiceExecutableRunOptions run_options;
   run_options.mutable_run_options()->set_stream(stream.get());
-  auto execute_params1 =
-      Thunk::ExecuteParams::Create(run_options, alloc1, stream.get(), nullptr,
-                                   nullptr, nullptr, nullptr, {});
+  TestThunkParams thunk_params(executor, &alloc1, stream.get());
+  thunk_params.WithRunOptions(&run_options);
+  ASSERT_OK(thunk->Initialize(thunk_params.InitializeParams()));
+
+  auto execute_params1 = thunk_params.ExecuteParams();
 
   CommandStateManager state;
   Command::RecordParams record_params = {state};
@@ -510,8 +517,7 @@ TEST(CustomKernelThunkTest, RecordCommandBufferUpdateWithNewOutputBuffer) {
   // Update to use c2_dev as the output buffer.
   BufferAllocations alloc2({a_dev, b_dev, c2_dev}, 0, &allocator);
   auto execute_params2 =
-      Thunk::ExecuteParams::Create(run_options, alloc2, stream.get(), nullptr,
-                                   nullptr, nullptr, nullptr, {});
+      thunk_params.WithBufferAllocations(&alloc2).ExecuteParams();
 
   ASSERT_OK(command_buffer->Update());
   ASSERT_OK_AND_ASSIGN(
@@ -567,18 +573,13 @@ TEST(CustomKernelThunkTest, ExecuteOnStreamZeroed) {
   se::StreamExecutorAddressAllocator allocator(executor);
   BufferAllocations buffer_allocations({a_dev, b_dev, c_dev}, 0, &allocator);
 
-  CommandBufferRequests command_buffer_requests;
-  Thunk::InitializeParams init_params(&command_buffer_requests);
-  init_params.executor = executor;
-  init_params.buffer_allocations = &buffer_allocations;
-  init_params.stream = stream.get();
-  ASSERT_OK(thunk->Initialize(init_params));
-
   ServiceExecutableRunOptions run_options;
   run_options.mutable_run_options()->set_stream(stream.get());
-  auto execute_params = Thunk::ExecuteParams::Create(
-      run_options, buffer_allocations, stream.get(), nullptr, nullptr, nullptr,
-      nullptr, {});
+  TestThunkParams thunk_params(executor, &buffer_allocations, stream.get());
+  thunk_params.WithRunOptions(&run_options);
+  ASSERT_OK(thunk->Initialize(thunk_params.InitializeParams()));
+
+  auto execute_params = thunk_params.ExecuteParams();
 
   ASSERT_OK(thunk->ExecuteOnStream(execute_params));
 
@@ -617,18 +618,13 @@ TEST(CustomKernelThunkTest, RecordCommandBufferZeroed) {
   se::StreamExecutorAddressAllocator allocator(executor);
   BufferAllocations buffer_allocations({a_dev, b_dev, c_dev}, 0, &allocator);
 
-  CommandBufferRequests command_buffer_requests;
-  Thunk::InitializeParams init_params(&command_buffer_requests);
-  init_params.executor = executor;
-  init_params.buffer_allocations = &buffer_allocations;
-  init_params.stream = stream.get();
-  ASSERT_OK(thunk->Initialize(init_params));
-
   ServiceExecutableRunOptions run_options;
   run_options.mutable_run_options()->set_stream(stream.get());
-  auto execute_params = Thunk::ExecuteParams::Create(
-      run_options, buffer_allocations, stream.get(), nullptr, nullptr, nullptr,
-      nullptr, {});
+  TestThunkParams thunk_params(executor, &buffer_allocations, stream.get());
+  thunk_params.WithRunOptions(&run_options);
+  ASSERT_OK(thunk->Initialize(thunk_params.InitializeParams()));
+
+  auto execute_params = thunk_params.ExecuteParams();
 
   CommandStateManager state;
   Command::RecordParams record_params = {state};
@@ -679,18 +675,13 @@ TEST(CustomKernelThunkTest, RecordCommandBufferUpdateZeroed) {
   se::StreamExecutorAddressAllocator allocator(executor);
   BufferAllocations buffer_allocations({a_dev, b_dev, c_dev}, 0, &allocator);
 
-  CommandBufferRequests command_buffer_requests;
-  Thunk::InitializeParams init_params(&command_buffer_requests);
-  init_params.executor = executor;
-  init_params.buffer_allocations = &buffer_allocations;
-  init_params.stream = stream.get();
-  ASSERT_OK(thunk->Initialize(init_params));
-
   ServiceExecutableRunOptions run_options;
   run_options.mutable_run_options()->set_stream(stream.get());
-  auto execute_params = Thunk::ExecuteParams::Create(
-      run_options, buffer_allocations, stream.get(), nullptr, nullptr, nullptr,
-      nullptr, {});
+  TestThunkParams thunk_params(executor, &buffer_allocations, stream.get());
+  thunk_params.WithRunOptions(&run_options);
+  ASSERT_OK(thunk->Initialize(thunk_params.InitializeParams()));
+
+  auto execute_params = thunk_params.ExecuteParams();
 
   CommandStateManager state;
   Command::RecordParams record_params = {state};
@@ -778,18 +769,16 @@ TEST(CustomKernelThunkTest, RecordCommandBufferTwoRecordingsZeroed) {
   BufferAllocations allocations_0_new({a0, b0_new, c0}, 0, &allocator);
   BufferAllocations allocations_1_new({a1, b1_new, c1}, 0, &allocator);
 
-  CommandBufferRequests command_buffer_requests;
-  Thunk::InitializeParams init_params(&command_buffer_requests);
-  init_params.executor = executor;
-  init_params.buffer_allocations = &allocations_0;
-  init_params.stream = stream.get();
-  ASSERT_OK(thunk->Initialize(init_params));
-
   ServiceExecutableRunOptions run_options;
   run_options.mutable_run_options()->set_stream(stream.get());
+  TestThunkParams thunk_params(executor, &allocations_0, stream.get());
+  thunk_params.WithRunOptions(&run_options);
+  ASSERT_OK(thunk->Initialize(thunk_params.InitializeParams()));
+
+  Thunk::ExecuteParams base_params = thunk_params.ExecuteParams();
   auto params_for = [&](const BufferAllocations& allocations) {
-    return Thunk::ExecuteParams::Create(run_options, allocations, stream.get(),
-                                        nullptr, nullptr, nullptr, nullptr, {});
+    return Thunk::ExecuteParams::CloneWithNewAllocations(base_params,
+                                                         allocations);
   };
 
   CommandStateManager state;
@@ -876,9 +865,9 @@ TEST(CustomKernelThunkTest, RecordFailsWithoutInitialize) {
   BufferAllocations buffer_allocations({a_dev, b_dev, c_dev}, 0, &allocator);
   ServiceExecutableRunOptions run_options;
   run_options.mutable_run_options()->set_stream(stream.get());
-  auto execute_params = Thunk::ExecuteParams::Create(
-      run_options, buffer_allocations, stream.get(), nullptr, nullptr, nullptr,
-      nullptr, {});
+  TestThunkParams thunk_params(executor, &buffer_allocations, stream.get());
+  thunk_params.WithRunOptions(&run_options);
+  auto execute_params = thunk_params.ExecuteParams();
 
   CommandStateManager state;
   Command::RecordParams record_params = {state};
@@ -946,9 +935,9 @@ TEST(CustomKernelThunkTest, ExecuteFailsWithoutInitialize) {
   BufferAllocations buffer_allocations({a_dev, b_dev, c_dev}, 0, &allocator);
   ServiceExecutableRunOptions run_options;
   run_options.mutable_run_options()->set_stream(stream.get());
-  auto execute_params = Thunk::ExecuteParams::Create(
-      run_options, buffer_allocations, stream.get(), nullptr, nullptr, nullptr,
-      nullptr, {});
+  TestThunkParams thunk_params(executor, &buffer_allocations, stream.get());
+  thunk_params.WithRunOptions(&run_options);
+  auto execute_params = thunk_params.ExecuteParams();
 
   auto status = thunk.ExecuteOnStream(execute_params);
   EXPECT_FALSE(status.ok());

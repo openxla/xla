@@ -27,8 +27,8 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/cuda/cuda_platform.h"
 #include "xla/stream_executor/device_address.h"
@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/platform/test.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla::gpu::kernel {
 namespace {
@@ -139,15 +140,12 @@ TEST(PtxCustomKernelTest, GetPtxCustomKernelWithClusterDim) {
                        platform.ExecutorForDevice(0));
   GpuKernelSpec spec{
       "AddI32",
-      LaunchDimensions{se::BlockDim(4), se::ThreadDim(1)},
+      LaunchDimensions{se::BlockDim(4), se::ThreadDim(1), se::ClusterDim(2)},
       emitters::KernelArguments{std::vector<emitters::KernelArgument>{
           emitters::KernelArgument{Shape{S32, {}}},
           emitters::KernelArgument{Shape{S32, {}}},
           emitters::KernelArgument{Shape{S32, {}}}}},
-      byte_length,
-      false,
-      {},
-      se::ClusterDim(2)};
+      byte_length};
   ASSERT_OK_AND_ASSIGN(CustomKernel custom_kernel,
                        GetPtxCustomKernel(spec, kAddI32KernelPtx));
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Kernel> kernel,

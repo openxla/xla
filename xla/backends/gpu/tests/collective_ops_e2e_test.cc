@@ -34,6 +34,7 @@ limitations under the License.
 #include "absl/log/log_sink.h"
 #include "absl/log/log_sink_registry.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
@@ -41,8 +42,8 @@ limitations under the License.
 #include "absl/strings/substitute.h"
 #include "absl/types/span.h"
 #include "xla/array.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/collective_domain.h"
 #include "xla/backends/gpu/tests/collective_ops_e2e_test_base.h"
-#include "xla/backends/gpu/transforms/collectives/collective_domain.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -1968,6 +1969,197 @@ TEST_P(CollectivesModeOps, CombinedCollectivePermuteInWhileLoop) {
   LiteralTestUtil::ExpectR1Equal<float>({11.0, 11.0}, r1[1]);
 }
 
+// Collectives and compute in a while loop under explicit launch ordering.
+TEST_F(CollectiveOpsTestE2E, ExplicitLaunchOrderingWhileLoopWithCollectives) {
+  const absl::string_view kModuleStr = R"(
+  HloModule test
+
+  add {
+    x = u32[] parameter(0)
+    y = u32[] parameter(1)
+    ROOT sum = u32[] add(x, y)
+  }
+
+  body {
+    param = (u32[], u32[2]) parameter(0)
+    i = u32[] get-tuple-element(param), index=0
+    data = u32[2] get-tuple-element(param), index=1
+    replica = u32[] replica-id()
+    replica_bcast = u32[2] broadcast(replica), dimensions={}
+    shifted = u32[2] add(data, replica_bcast)
+    reduced = u32[2] all-reduce(shifted), replica_groups={{0,1}}, to_apply=add
+    weighted = u32[2] multiply(data, replica_bcast)
+    weighted_twice = u32[4] concatenate(weighted, weighted), dimensions={0}
+    permuted = u32[2] collective-permute(shifted), source_target_pairs={{0,1},{1,0}}
+    mixed = u32[2] add(permuted, reduced)
+    gathered = u32[4] all-gather(mixed), dimensions={0}, replica_groups={{0,1}}
+    gathered_weighted = u32[8] all-gather(weighted_twice), dimensions={0}, replica_groups={{0,1}}
+    sliced = u32[2] slice(gathered), slice={[1:3]}
+    floor = u32[2] slice(gathered_weighted), slice={[4:6]}
+    next = u32[2] maximum(sliced, floor)
+    one = u32[] constant(1)
+    i_next = u32[] add(i, one)
+    ROOT tuple = (u32[], u32[2]) tuple(i_next, next)
+  }
+
+  cond {
+    param = (u32[], u32[2]) parameter(0)
+    i = u32[] get-tuple-element(param), index=0
+    limit = u32[] constant(4)
+    ROOT lt = pred[] compare(i, limit), direction=LT
+  }
+
+  ENTRY test_computation {
+    zero = u32[] constant(0)
+    init_data = u32[2] broadcast(zero), dimensions={}
+    init = (u32[], u32[2]) tuple(zero, init_data)
+    loop = (u32[], u32[2]) while(init), condition=cond, body=body
+    ROOT result = u32[2] get-tuple-element(loop), index=1
+  }
+  )";
+  const int64_t kNumReplicas = 2;
+  ASSERT_GE(device_count(), kNumReplicas)
+      << "Test requires at least " << kNumReplicas << " devices";
+
+  HloModuleConfig config =
+      GetModuleConfigForTest(/*replica_count=*/kNumReplicas);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_explicit_launch_ordering(true);
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kModuleStr, config));
+  ASSERT_OK_AND_ASSIGN(ExecutionResult execution_result,
+                       ExecuteReplicated(std::move(module)));
+
+  // Each iteration adds the replica id to data, all-reduces that, permutes it
+  // to the other replica, adds both, all-gathers, keeps elements 1 and 2 but at
+  // least data times replica id from a larger second all-gather, combined too.
+  const std::vector<Literal>& results = execution_result.results;
+  ASSERT_EQ(results.size(), kNumReplicas);
+  LiteralTestUtil::ExpectR1Equal<uint32_t>({50, 70}, results[0]);
+  LiteralTestUtil::ExpectR1Equal<uint32_t>({50, 70}, results[1]);
+}
+
+// The members of a collectives group each record a launch event.
+TEST_F(CollectiveOpsTestE2E, ExplicitLaunchOrderingCollectivesGroup) {
+  const absl::string_view kModuleStr = R"(
+  HloModule collective_group_repro, replica_count=2
+  add {
+    lhs = f32[] parameter(0)
+    rhs = f32[] parameter(1)
+    ROOT sum = f32[] add(lhs, rhs)
+  }
+  grouped_collectives {
+    p0 = f32[16] parameter(0)
+    p1 = f32[16] parameter(1)
+    ar = f32[16] all-reduce(p0), replica_groups={{0,1}}, to_apply=add
+    ag = f32[32] all-gather(p1), dimensions={0}, replica_groups={{0,1}}
+    ROOT out = (f32[16], f32[32]) tuple(ar, ag)
+  }
+  ENTRY main {
+    p0 = f32[16] parameter(0)
+    p1 = f32[16] parameter(1)
+    start = ((f32[16], f32[16]), (f32[16], f32[32])) async-start(p0, p1),
+      calls=grouped_collectives, frontend_attributes={_collectives_group=""}
+    ROOT done = (f32[16], f32[32]) async-done(start)
+  }
+  )";
+  ASSERT_GE(device_count(), 2);
+  HloModuleConfig config = GetModuleConfigForTest(/*replica_count=*/2);
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_explicit_launch_ordering(true);
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kModuleStr, config));
+
+  Literal ones = LiteralUtil::CreateFull<float>({16}, 1);
+  std::vector<std::vector<Literal*>> args(2, {&ones, &ones});
+  ASSERT_OK_AND_ASSIGN(ExecutionResult execution_result,
+                       ExecuteReplicated(std::move(module), args));
+  ASSERT_EQ(execution_result.results.size(), 2);
+  for (Literal& result : execution_result.results) {
+    std::vector<Literal> parts = result.DecomposeTuple();
+    LiteralTestUtil::ExpectR1Equal<float>(std::vector<float>(16, 2), parts[0]);
+    LiteralTestUtil::ExpectR1Equal<float>(std::vector<float>(32, 1), parts[1]);
+  }
+}
+
+// A collective inside a command buffer cannot record a launch event.
+TEST_F(CollectiveOpsTestE2E,
+       ExplicitLaunchOrderingRejectsCollectivesInCommandBuffers) {
+  using ::testing::HasSubstr;
+  const absl::string_view kModuleStr = R"(
+  HloModule test
+
+  add {
+    x = u32[] parameter(0)
+    y = u32[] parameter(1)
+    ROOT sum = u32[] add(x, y)
+  }
+
+  ENTRY test_computation {
+    replica = u32[] replica-id()
+    data = u32[2] broadcast(replica), dimensions={}
+    reduced = u32[2] all-reduce(data), replica_groups={{0,1}}, to_apply=add
+    ROOT doubled = u32[2] add(reduced, reduced)
+  }
+  )";
+  const int64_t kNumReplicas = 2;
+  ASSERT_GE(device_count(), kNumReplicas)
+      << "Test requires at least " << kNumReplicas << " devices";
+
+  HloModuleConfig config =
+      GetModuleConfigForTest(/*replica_count=*/kNumReplicas);
+  DebugOptions& debug_options = config.mutable_debug_options();
+  debug_options.set_xla_gpu_experimental_explicit_launch_ordering(true);
+  debug_options.add_xla_gpu_enable_command_buffer(DebugOptions::COLLECTIVES);
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kModuleStr, config));
+  EXPECT_THAT(ExecuteReplicated(std::move(module)).status(),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     HasSubstr("command buffer")));
+}
+
+// Explicit launch ordering leaves collective kernels outside command buffers
+// even though COLLECTIVES_KERNEL is enabled by default.
+TEST_F(CollectiveOpsTestE2E,
+       ExplicitLaunchOrderingWithDefaultCommandBufferCollectivesKernel) {
+  const absl::string_view kModuleStr = R"(
+  HloModule test
+
+  add {
+    x = u32[] parameter(0)
+    y = u32[] parameter(1)
+    ROOT sum = u32[] add(x, y)
+  }
+
+  ENTRY test_computation {
+    replica = u32[] replica-id()
+    data = u32[2] broadcast(replica), dimensions={}
+    reduced = u32[2] all-reduce(data), replica_groups={{0,1}}, to_apply=add
+    ROOT doubled = u32[2] add(reduced, reduced)
+  }
+  )";
+  const int64_t kNumReplicas = 2;
+  ASSERT_GE(device_count(), kNumReplicas)
+      << "Test requires at least " << kNumReplicas << " devices";
+
+  HloModuleConfig config =
+      GetModuleConfigForTest(/*replica_count=*/kNumReplicas);
+  DebugOptions& debug_options = config.mutable_debug_options();
+  debug_options.set_xla_gpu_experimental_explicit_launch_ordering(true);
+  debug_options.add_xla_gpu_experimental_use_collective_kernels(
+      DebugOptions::COLLECTIVE_KERNEL_ALL_REDUCE);
+  debug_options.set_xla_gpu_graph_min_graph_size(1);
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kModuleStr, config));
+  ASSERT_OK_AND_ASSIGN(ExecutionResult execution_result,
+                       ExecuteReplicated(std::move(module)));
+  const std::vector<Literal>& results = execution_result.results;
+  ASSERT_EQ(results.size(), kNumReplicas);
+  LiteralTestUtil::ExpectR1Equal<uint32_t>({2, 2}, results[0]);
+  LiteralTestUtil::ExpectR1Equal<uint32_t>({2, 2}, results[1]);
+}
+
 INSTANTIATE_TEST_SUITE_P(AsyncCollectiveOps, AsyncCollectiveOps,
                          ::testing::Combine(::testing::Bool(),
                                             ::testing::Bool()),
@@ -3265,6 +3457,70 @@ ENTRY entry {
   EXPECT_EQ(all_gather->shape().element_type(), BF16);
 }
 
+TEST_F(CollectiveOpsTestE2E, AllGatherConvertWithAbsMaxReduction) {
+  // The output of the all-gather is converted to a narrower type and reduced
+  // to its maximum absolute value. The reduction is replaced with an
+  // all-reduce and the narrow type is gathered. The all-gather is large enough
+  // for its narrowing to make up for the all-reduce.
+  absl::string_view kModuleStr = R"(
+HloModule module
+max {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT max = f32[] maximum(a, b)
+}
+
+ENTRY entry {
+  replica_id = u32[] replica-id()
+  replica_id_f32 = f32[] convert(replica_id)
+  replica_id_bcast = f32[2] broadcast(replica_id_f32), dimensions={}
+  base = f32[2] constant({1., -2.})
+  step = f32[2] constant({3., -6.})
+  offset = f32[2] multiply(step, replica_id_bcast)
+  row = f32[2] add(base, offset)
+  shard = f32[3145728,2] broadcast(row), dimensions={1}
+  all-gather = f32[6291456,2] all-gather(shard), dimensions={0}
+  convert = bf16[6291456,2] convert(all-gather)
+  rows = bf16[2,2] slice(convert), slice={[0:6291456:6291455], [0:2]}
+  abs = f32[6291456,2] abs(all-gather)
+  init = f32[] constant(-inf)
+  amax = f32[] reduce(abs, init), dimensions={0,1}, to_apply=max
+  ROOT tuple = (bf16[2,2], f32[]) tuple(rows, amax)
+}
+)";
+
+  const int64_t kNumReplicas = 2;
+  if (device_count() < kNumReplicas) {
+    GTEST_SKIP() << "Test requires at least " << kNumReplicas << " devices ("
+                 << device_count() << " available)";
+  }
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kModuleStr, kNumReplicas));
+  ASSERT_OK_AND_ASSIGN(ExecutionResult execution_result,
+                       ExecuteReplicated(std::move(module)));
+
+  const HloModule* hlo_module = execution_result.optimized_module;
+  const HloInstruction* all_gather =
+      FindInstruction(hlo_module, HloOpcode::kAllGather);
+  ASSERT_THAT(all_gather, NotNull());
+  EXPECT_EQ(all_gather->operand(0)->shape().element_type(), BF16);
+  EXPECT_THAT(FindInstruction(hlo_module, HloOpcode::kAllReduce), NotNull());
+
+  // The rows of the shards are {1, -2} and {4, -8}, so the maximum absolute
+  // value is 8. The first and the last row of the gathered rows are returned.
+  std::vector<Literal>& results = execution_result.results;
+  ASSERT_EQ(results.size(), kNumReplicas);
+  for (Literal& result : results) {
+    std::vector<Literal> tuple_results = result.DecomposeTuple();
+    LiteralTestUtil::ExpectR2Equal<bfloat16>(
+        {{static_cast<bfloat16>(1.), static_cast<bfloat16>(-2.)},
+         {static_cast<bfloat16>(4.), static_cast<bfloat16>(-8.)}},
+        tuple_results[0]);
+    LiteralTestUtil::ExpectR0Equal<float>(8., tuple_results[1]);
+  }
+}
+
 TEST_F(CollectiveOpsTestE2E, NoErrorOnDuplicateChannelId) {
   absl::string_view kModuleReplicatedStr = R"(
 HloModule pjit__unnamed_wrapped_function_, entry_computation_layout={(f32[4,32,128]{2,1,0})->(f32[4,32,128]{2,1,0}, f32[4,32,128]{2,1,0})}, num_partitions=4
@@ -3690,10 +3946,10 @@ TEST_F(CollectiveOpsTestE2E, AllGatherOnChangedDimensionIsCorrect) {
                        test_runner().HloModuleFromWrapped(executable.get()));
   const HloInstruction* root = module->entry_computation()->root_instruction();
 
-  EXPECT_THAT(root,
-              GmockMatch(m::Fusion(m::AllGather(m::Bitcast(m::Constant())))));
+  EXPECT_THAT(root, GmockMatch(m::Fusion(
+                        m::Bitcast(m::AllGather(m::Bitcast(m::Constant()))))));
   EXPECT_THAT(root->fused_expression_root(),
-              GmockMatch(m::Transpose(m::Bitcast(m::Parameter()))));
+              GmockMatch(m::Transpose(m::Parameter())));
 
   ASSERT_OK_AND_ASSIGN(std::vector<Literal> results,
                        ExecuteReplicated(executable.get(), {{}, {}}));

@@ -16,7 +16,6 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
-#include <numeric>
 #include <optional>
 #include <string>
 #include <utility>
@@ -74,10 +73,7 @@ struct HloOpInstance {
   std::string name_and_fingerprint;
   int64_t instance_id;
 
-  bool operator==(const HloOpInstance& other) const {
-    return name_and_fingerprint == other.name_and_fingerprint &&
-           instance_id == other.instance_id;
-  }
+  bool operator==(const HloOpInstance& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const HloOpInstance& op_instance) {

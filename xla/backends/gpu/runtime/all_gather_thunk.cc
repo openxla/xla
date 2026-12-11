@@ -22,32 +22,36 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/types/span.h"
-#include "tsl/platform/casts.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/collectives/gpu_collectives.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
 #include "xla/backends/gpu/collectives/gxl_communicator.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
+#include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_memory.h"
 #include "xla/backends/gpu/runtime/collective_memory_requests.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/collective_thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
-#include "xla/backends/gpu/transforms/collectives/collective_ops_utils.h"
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/future.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/util.h"
@@ -193,6 +197,28 @@ absl::StatusOr<ThunkProto> AllGatherThunk::ToProto() const {
   return proto;
 }
 
+absl::StatusOr<bool> AllGatherThunk::SupportsLaunchCompletion(
+    const ExecuteParams& params) const {
+  if (absl::c_any_of(buffers(), [](const Buffer& b) { return b.IsRMA(); })) {
+    return false;
+  }
+  ABSL_ASSIGN_OR_RETURN(GpuCliqueKey clique_key, GetCliqueKey(params));
+  if (use_symmetric_memory() && clique_key.is_local()) {
+    return false;
+  }
+  if (buffers().size() == 1 && config_.enable_gxl) {
+    ABSL_ASSIGN_OR_RETURN(
+        Communicator * comm,
+        params.collective_cliques->GetComm(
+            clique_key, params.collective_params->global_device_id));
+    if (absl::down_cast<GpuCommunicator*>(comm)->gxl_communicator() !=
+        nullptr) {
+      return false;
+    }
+  }
+  return CommSupportsLaunchCompletion(params, buffers());
+}
+
 absl::Status AllGatherThunk::RunCollective(const ExecuteParams& params,
                                            const GpuCliqueKey& clique_key,
                                            se::Stream& stream,
@@ -225,23 +251,36 @@ absl::Status AllGatherThunk::RunCollective(const ExecuteParams& params,
           device_buffers[0].element_count, rank.value().value());
     }
   }
-  return xla::gpu::RunAllGather(device_buffers, stream, comm);
+  return xla::gpu::RunAllGather(device_buffers, stream, comm, [&] {
+    return params.TakeLaunchEvent(this, &stream);
+  });
 }
 
-absl::Status RunAllGather(std::vector<DeviceBufferPair>& buffers,
-                          se::Stream& stream, Communicator& comm) {
+absl::Status RunAllGather(
+    std::vector<DeviceBufferPair>& buffers, se::Stream& stream,
+    Communicator& comm,
+    absl::FunctionRef<absl::StatusOr<se::Event*>()> take_launch_event) {
   int device_ordinal = stream.parent()->device_ordinal();
   XLA_VLOG_DEVICE(3, device_ordinal) << "Performing all-gather";
   auto* gpu_comm = absl::down_cast<GpuCommunicator*>(&comm);
-  Future<> future = gpu_comm->GroupExecute([&]() -> absl::Status {
-    for (DeviceBufferPair& buffer : buffers) {
-      ABSL_RETURN_IF_ERROR(gpu_comm->LaunchAllGather(
-          buffer.source_buffer, buffer.destination_buffer, buffer.element_type,
-          buffer.element_count, GpuCollectives::On(stream), buffer.IsRMA()));
+  // RMA/Copy-Engine collectives do not record launch-completion events.
+  const bool has_rma = absl::c_any_of(
+      buffers, [](const DeviceBufferPair& b) { return b.IsRMA(); });
+  auto effective_take_launch_event = [&]() -> absl::StatusOr<se::Event*> {
+    if (has_rma) {
+      return nullptr;
     }
-    return absl::OkStatus();
-  });
-  ABSL_RETURN_IF_ERROR(future.Await());
+    return take_launch_event();
+  };
+  ABSL_RETURN_IF_ERROR(
+      LaunchInGroups(*gpu_comm, buffers, effective_take_launch_event,
+                     [&](int64_t i, se::Event* event) -> absl::Status {
+                       DeviceBufferPair& buffer = buffers[i];
+                       return gpu_comm->LaunchAllGather(
+                           buffer.source_buffer, buffer.destination_buffer,
+                           buffer.element_type, buffer.element_count,
+                           GpuCollectives::On(stream, event), buffer.IsRMA());
+                     }));
   XLA_VLOG_DEVICE(3, device_ordinal) << "Done performing all-gather";
   return absl::OkStatus();
 }

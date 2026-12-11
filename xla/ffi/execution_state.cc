@@ -65,6 +65,7 @@ absl::StatusOr<void*> ExecutionState::Get(TypeId type_id) const {
 
   return state_.get();
 }
+
 absl::StatusOr<ExecutionStateProto> ExecutionState::ToProto() const {
   if (state_ == nullptr) {
     return ExecutionStateProto();

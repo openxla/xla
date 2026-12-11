@@ -23,10 +23,13 @@ limitations under the License.
 #include <numeric>
 #include <vector>
 
+#include "absl/hash/hash_testing.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
+#include "tsl/platform/protobuf.h"
+#include "xla/pjrt/proto/strided_gather.pb.h"
 #include "xla/pjrt/transpose.h"
 
 namespace xla {
@@ -380,6 +383,137 @@ TEST(StridedGatherBoundsTest, NegativeStride) {
   EXPECT_THAT(
       gather.ValidateBounds(16),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("byte stride")));
+}
+
+TEST(StridedGatherEqualityAndHashTest, SupportsEqualityAndAbslHash) {
+  // Two raw specs that canonicalize to the same StridedGather.
+  const StridedGather::Spec unmerged_spec = {
+      /*element_size=*/4,
+      /*counts=*/{1, 2, 2, 3},
+      /*src_byte_offset=*/8,
+      /*src_byte_size=*/200,
+      /*src_byte_strides=*/{200, 40, 12, 4},
+  };
+  const StridedGather::Spec canonical_spec = {
+      /*element_size=*/24,
+      /*counts=*/{2},
+      /*src_byte_offset=*/8,
+      /*src_byte_size=*/200,
+      /*src_byte_strides=*/{40},
+  };
+  const StridedGather::Spec different_offset_spec = {
+      /*element_size=*/24,
+      /*counts=*/{2},
+      /*src_byte_offset=*/16,
+      /*src_byte_size=*/200,
+      /*src_byte_strides=*/{40},
+  };
+  const StridedGather::Spec empty_spec = {
+      /*element_size=*/0,
+      /*counts=*/{0},
+      /*src_byte_offset=*/0,
+      /*src_byte_size=*/-1,
+      /*src_byte_strides=*/{0},
+  };
+
+  EXPECT_TRUE(absl::VerifyTypeImplementsAbslHashCorrectly({
+      unmerged_spec,
+      canonical_spec,
+      different_offset_spec,
+      empty_spec,
+  }));
+  EXPECT_EQ(StridedGather(unmerged_spec), StridedGather(canonical_spec));
+  EXPECT_NE(StridedGather(canonical_spec),
+            StridedGather(different_offset_spec));
+  EXPECT_TRUE(absl::VerifyTypeImplementsAbslHashCorrectly({
+      StridedGather(unmerged_spec),
+      StridedGather(canonical_spec),
+      StridedGather(different_offset_spec),
+      StridedGather(empty_spec),
+  }));
+}
+
+TEST(StridedGatherProtoTest, ToProtoAndFromProto) {
+  // Multi-axis strided gather round-trips cleanly.
+  const StridedGather strided(StridedGather::Spec{
+      /*element_size=*/24,
+      /*counts=*/{2, 3},
+      /*src_byte_offset=*/8,
+      /*src_byte_size=*/512,
+      /*src_byte_strides=*/{128, 32},
+  });
+  const StridedGatherProto strided_proto = strided.ToProto();
+  EXPECT_EQ(strided_proto.element_size(), 24);
+  EXPECT_THAT(strided_proto.counts(), ElementsAreArray({2, 3}));
+  EXPECT_EQ(strided_proto.src_byte_offset(), 8);
+  EXPECT_EQ(strided_proto.src_byte_size(), 512);
+  EXPECT_THAT(strided_proto.src_byte_strides(), ElementsAreArray({128, 32}));
+  EXPECT_EQ(StridedGather::FromProto(strided_proto), strided);
+
+  // Contiguous gather omits counts and strides.
+  const StridedGather contiguous(StridedGather::Spec{
+      /*element_size=*/64,
+      /*counts=*/{},
+      /*src_byte_offset=*/16,
+      /*src_byte_size=*/128,
+      /*src_byte_strides=*/{},
+  });
+  const StridedGatherProto contiguous_proto = contiguous.ToProto();
+  EXPECT_TRUE(contiguous_proto.counts().empty());
+  EXPECT_TRUE(contiguous_proto.src_byte_strides().empty());
+  EXPECT_EQ(StridedGather::FromProto(contiguous_proto), contiguous);
+
+  // Empty gather with src_byte_size == 0 leaves wire fields empty.
+  const StridedGather empty_zero(StridedGather::Spec{
+      /*element_size=*/0,
+      /*counts=*/{},
+      /*src_byte_offset=*/0,
+      /*src_byte_size=*/0,
+      /*src_byte_strides=*/{},
+  });
+  const StridedGatherProto empty_zero_proto = empty_zero.ToProto();
+  EXPECT_EQ(empty_zero_proto.ByteSizeLong(), 0);
+  EXPECT_EQ(StridedGather::FromProto(empty_zero_proto), empty_zero);
+
+  // Empty gather with non-zero source buffer preserves src_byte_size == -1.
+  const StridedGather empty_non_zero(StridedGather::Spec{
+      /*element_size=*/0,
+      /*counts=*/{},
+      /*src_byte_offset=*/0,
+      /*src_byte_size=*/64,
+      /*src_byte_strides=*/{},
+  });
+  const StridedGatherProto empty_non_zero_proto = empty_non_zero.ToProto();
+  EXPECT_EQ(empty_non_zero_proto.src_byte_size(), -1);
+  EXPECT_TRUE(empty_non_zero_proto.counts().empty());
+  EXPECT_TRUE(empty_non_zero_proto.src_byte_strides().empty());
+  EXPECT_EQ(StridedGather::FromProto(empty_non_zero_proto), empty_non_zero);
+
+  // In-place `ToProto(StridedGatherProto*)` clears pre-existing fields.
+  StridedGatherProto reused_proto = strided_proto;
+  empty_zero.ToProto(&reused_proto);
+  EXPECT_EQ(reused_proto.ByteSizeLong(), 0);
+  EXPECT_EQ(StridedGather::FromProto(reused_proto), empty_zero);
+
+  // Uncanonicalized proto fields are canonicalized on FromProto.
+  StridedGatherProto uncanonical;
+  ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        element_size: 8
+        counts: [ 2, 1, 3 ]
+        src_byte_offset: 8
+        src_byte_size: 200
+        src_byte_strides: [ 40, 99, 8 ]
+      )pb",
+      &uncanonical));
+  EXPECT_EQ(StridedGather::FromProto(uncanonical),
+            StridedGather(StridedGather::Spec{
+                /*element_size=*/24,
+                /*counts=*/{2},
+                /*src_byte_offset=*/8,
+                /*src_byte_size=*/200,
+                /*src_byte_strides=*/{40},
+            }));
 }
 
 }  // namespace

@@ -48,6 +48,8 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_layouts_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_memory_descriptions_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_profiler_extension.h"
+#include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
+#include "xla/pjrt/c/pjrt_c_api_raw_buffer_internal.h"
 #include "xla/pjrt/c/pjrt_c_api_shardings_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/c/pjrt_c_api_stream_extension.h"
@@ -94,6 +96,20 @@ namespace gpu_plugin {
 
 const PJRT_Api* GetGpuPjrtApi();
 
+namespace {
+
+std::optional<std::set<int>> GetVisibleDevicesFromOptions(
+    const absl::flat_hash_map<std::string, xla::PjRtValueType>& options) {
+  auto it = options.find("visible_devices");
+  if (it == options.end()) {
+    return std::nullopt;
+  }
+  const auto& vec = std::get<std::vector<int64_t>>(it->second);
+  return std::set<int>(vec.begin(), vec.end());
+}
+
+}  // namespace
+
 PJRT_Error* PJRT_Client_Create(PJRT_Client_Create_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_Client_Create_Args", PJRT_Client_Create_Args_STRUCT_SIZE,
@@ -111,6 +127,8 @@ PJRT_Error* PJRT_Client_Create(PJRT_Client_Create_Args* args) {
           {"memory_fraction_policy",
            PJRT_NamedValue_Type::PJRT_NamedValue_kString},
           {"collective_memory_size",
+           PJRT_NamedValue_Type::PJRT_NamedValue_kInt64},
+          {"locality_domain_memory_size",
            PJRT_NamedValue_Type::PJRT_NamedValue_kInt64},
           {"visible_devices", PJRT_NamedValue_Type::PJRT_NamedValue_kInt64List},
           {"node_id", PJRT_NamedValue_Type::PJRT_NamedValue_kInt64},
@@ -181,12 +199,18 @@ PJRT_Error* PJRT_Client_Create(PJRT_Client_Create_Args* args) {
     }
     allocator_config.memory_fraction_policy = *fraction;
   }
-  std::optional<std::set<int>> visible_devices;
-  if (auto it = create_options.find("visible_devices");
+  if (auto it = create_options.find("locality_domain_memory_size");
       it != create_options.end()) {
-    const auto& vec = std::get<std::vector<int64_t>>(it->second);
-    visible_devices.emplace(vec.begin(), vec.end());
+    int64_t locality_domain_memory_size = std::get<int64_t>(it->second);
+    if (locality_domain_memory_size < 0) {
+      return StatusToPjRtError(absl::InvalidArgumentError(absl::StrFormat(
+          "locality_domain_memory_size must be non-negative, got %d",
+          locality_domain_memory_size)));
+    }
+    allocator_config.locality_domain_memory_size = locality_domain_memory_size;
   }
+  std::optional<std::set<int>> visible_devices =
+      GetVisibleDevicesFromOptions(create_options);
   int node_id = 0;
   if (auto it = create_options.find("node_id"); it != create_options.end()) {
     node_id = std::get<int64_t>(it->second);
@@ -333,9 +357,11 @@ absl::StatusOr<TargetConfigAndDevices> GetTargetConfigFromOptions(
   if (target_config_proto.has_value()) {
     return {{*target_config_proto, *host_target_machine_options, {}}};
   }
-  ABSL_ASSIGN_OR_RETURN(xla::LocalClient * xla_client,
-                        xla::GetGpuXlaClient(/*platform_name=*/std::nullopt,
-                                             /*allowed_devices=*/std::nullopt));
+  ABSL_ASSIGN_OR_RETURN(
+      xla::LocalClient * xla_client,
+      xla::GetGpuXlaClient(
+          /*platform_name=*/std::nullopt,
+          /*allowed_devices=*/GetVisibleDevicesFromOptions(options)));
   stream_executor::StreamExecutor* executor =
       xla_client->backend().default_stream_executor();
   std::vector<int> device_ids;
@@ -667,8 +693,11 @@ const PJRT_Api* GetGpuPjrtApi() {
   static PJRT_Xla_Transform_Extension xla_transform_extension =
       pjrt::CreateXlaTransformExtension(&shardings_extension.base);
 
+  static PJRT_RawBuffer_Extension raw_buffer_extension =
+      pjrt::CreateRawBufferExtension(&xla_transform_extension.base);
+
   static PJRT_AbiVersion_Extension abi_version_extension =
-      pjrt::CreateGpuAbiVersionExtension(&xla_transform_extension.base);
+      pjrt::CreateGpuAbiVersionExtension(&raw_buffer_extension.base);
 
   static const PJRT_Api pjrt_api = pjrt::CreatePjrtApi(
       pjrt::gpu_plugin::PJRT_Client_Create,

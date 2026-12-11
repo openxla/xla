@@ -21,7 +21,9 @@ include "mlir/IR/OpBase.td"
 include "mlir/IR/SymbolInterfaces.td"
 include "mlir/IR/OpAsmInterface.td"
 include "mlir/Interfaces/CallInterfaces.td"
+include "mlir/Interfaces/DestinationStyleOpInterface.td"
 include "mlir/Interfaces/InferTypeOpInterface.td"
+include "mlir/Interfaces/LoopLikeInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 include "mlir/Interfaces/ControlFlowInterfaces.td"
 include "xla/codegen/emitters/ir/xla_dialect.td"
@@ -31,10 +33,43 @@ class XLA_Op<string mnemonic, list<Trait> traits = []> :
       Op<XlaDialect, mnemonic, traits> {
 }
 
+def XLA_AtomicStoreOp : XLA_Op<"atomic_store",
+    [NoMemoryEffect,
+     DestinationStyleOpInterface,
+     TypesMatchWith<"result type matches dest type",
+                    "dest", "result", "$_self">,
+     TypesMatchWith<"value type matches dest element type",
+                    "dest", "value",
+                    "mlir::cast<mlir::ShapedType>($_self).getElementType()">,
+     DeclareOpInterfaceMethods<OpAsmOpInterface, ["getAsmResultNames"]>
+  ]> {
+  let summary = "Atomically stores an element into a tensor.";
+
+  let description = [{
+    Atomically writes `$value` into `$dest[$indices]` and returns the updated
+    destination tensor.
+  }];
+
+  let arguments = (ins AnyType:$value, AnyStaticShapeTensor:$dest,
+                       Variadic<Index>:$indices);
+  let results = (outs AnyStaticShapeTensor:$result);
+
+  let extraClassDeclaration = [{
+    mlir::MutableOperandRange getDpsInitsMutable() { return getDestMutable(); }
+  }];
+
+  let assemblyFormat = [{
+    $value `into` $dest `[` $indices `]` attr-dict `:` type($dest)
+  }];
+  let hasVerifier = 1;
+}
+
 def XLA_AtomicRMWOp : XLA_Op<"atomic_rmw",
-    [Pure,
+    [RecursiveMemoryEffects,
+     DestinationStyleOpInterface,
      TypesMatchWith<"result type matches type of dest",
                     "input", "result", "$_self">,
+     DeclareOpInterfaceMethods<LoopLikeOpInterface, ["getLoopRegions"]>,
      DeclareOpInterfaceMethods<OpAsmOpInterface, ["getAsmResultNames"]>
   ]> {
   let summary = "Atomically updates an element of a tensor.";
@@ -44,8 +79,8 @@ def XLA_AtomicRMWOp : XLA_Op<"atomic_rmw",
     writes back the result.
   }];
 
-  let arguments = (ins AnyRankedTensor:$input, Variadic<Index>:$indices);
-  let results = (outs AnyRankedTensor:$result);
+  let arguments = (ins AnyStaticShapeTensor:$input, Variadic<Index>:$indices);
+  let results = (outs AnyStaticShapeTensor:$result);
   // The region takes the current value in the tensor as an argument and yields
   // the updated value.
   let regions = (region SizedRegion<1>:$computation);
@@ -58,15 +93,20 @@ def XLA_AtomicRMWOp : XLA_Op<"atomic_rmw",
   ];
 
   let extraClassDeclaration = [{
+    mlir::MutableOperandRange getDpsInitsMutable() { return getInputMutable(); }
     mlir::Block* getBody() { return &getComputation().front(); }
     mlir::OpBuilder getBodyBuilder() {
-      return mlir::OpBuilder(getBody(), std::prev(getBody()->end()));
+      mlir::Block* body = getBody();
+      return body->mightHaveTerminator()
+                 ? mlir::OpBuilder::atBlockTerminator(body)
+                 : mlir::OpBuilder::atBlockEnd(body);
     }
     // The value stored in tensor[ivs].
     mlir::Value getCurrentValue() {
       return getRegion().getArgument(0);
     }
   }];
+  let hasCanonicalizer = 1;
   let hasFolder = 1;
   let hasVerifier = 1;
 
@@ -76,7 +116,7 @@ def XLA_AtomicRMWOp : XLA_Op<"atomic_rmw",
 }
 
 def XLA_YieldOp : XLA_Op<"yield", [
-    ParentOneOf<["::xla::AtomicRMWOp", "::xla::LoopOp"]>,
+    Pure, ParentOneOf<["::xla::AtomicRMWOp", "::xla::LoopOp"]>,
     ReturnLike, Terminator]> {
   let summary = "Terminator for atomic_rmw ops.";
   let arguments = (ins Variadic<AnyType>:$result);
@@ -170,7 +210,7 @@ def XLA_PredicatedExtractOp : XLA_Op<"predicated_extract",
 }
 
 def XLA_CopySliceOp : XLA_Op<"copy_slice",
-    [Pure, AttrSizedOperandSegments,
+    [Pure, AttrSizedOperandSegments, DestinationStyleOpInterface,
      TypesMatchWith<"result type matches dest type", "dest", "result", "$_self">]> {
   let summary = "Copies a contiguous slice from one tensor to another.";
   let description = [{
@@ -184,6 +224,9 @@ def XLA_CopySliceOp : XLA_Op<"copy_slice",
                        Variadic<Index>:$dest_indices,
                        I64Attr:$num_elements);
   let results = (outs AnyRankedTensor:$result);
+  let extraClassDeclaration = [{
+    mlir::MutableOperandRange getDpsInitsMutable() { return getDestMutable(); }
+  }];
   let assemblyFormat = [{
     $src `[` $src_indices `]` `into` $dest `[` $dest_indices `]`
     `count` `(` $num_elements `)` attr-dict `:` type($src) `into` type($dest)
@@ -284,7 +327,7 @@ def ApplyIndexingOp : XLA_Op<"apply_indexing", [Pure]> {
 }
 
 def LoopOp : XLA_Op<"loop", [
-    AttrSizedOperandSegments, Pure,
+    AttrSizedOperandSegments, RecursiveMemoryEffects, RecursivelySpeculatable,
     DeclareOpInterfaceMethods<OpAsmOpInterface,
       ["getAsmBlockArgumentNames", "getAsmResultNames"]>,
     SingleBlockImplicitTerminator<"xla::YieldOp">
@@ -387,6 +430,7 @@ def GetDynamicDimSizeOp : XLA_Op<"get_dynamic_dim_size", [
 
 def SetDynamicDimSizeOp : XLA_Op<"set_dynamic_dim_size", [
     Pure,
+    DestinationStyleOpInterface,
     TypesMatchWith<"result type matches tensor type", "tensor", "result",
                    "$_self">
   ]> {
@@ -400,6 +444,11 @@ def SetDynamicDimSizeOp : XLA_Op<"set_dynamic_dim_size", [
   }];
   let arguments = (ins AnyStaticShapeTensor:$tensor, I32:$size, I64Attr:$dim);
   let results = (outs AnyStaticShapeTensor:$result);
+  let extraClassDeclaration = [{
+    mlir::MutableOperandRange getDpsInitsMutable() {
+      return getTensorMutable();
+    }
+  }];
 
   let assemblyFormat = "$size `into` $tensor `[` $dim `]` attr-dict `:` type($tensor)";
   let hasVerifier = 1;

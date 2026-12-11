@@ -21,7 +21,6 @@ limitations under the License.
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
 #include <iterator>
 #include <memory>
 #include <new>
@@ -441,8 +440,7 @@ class NanoArray final : public NanoValue<NanoArray, ifrt::Array> {
     return array_spec_.sharding;
   }
 
-  absl::StatusOr<std::shared_ptr<const PjRtLayout>> pjrt_layout()
-      const override {
+  absl_nullable std::shared_ptr<const PjRtLayout> pjrt_layout() const override {
     return array_spec_.layout;
   }
 
@@ -718,8 +716,7 @@ class ShardedNanoArray final : public NanoValue<ShardedNanoArray, ifrt::Array> {
     return array_spec_.sharding;
   }
 
-  absl::StatusOr<std::shared_ptr<const PjRtLayout>> pjrt_layout()
-      const override {
+  absl_nullable std::shared_ptr<const PjRtLayout> pjrt_layout() const override {
     return array_spec_.layout;
   }
 
@@ -951,6 +948,15 @@ class NanoExecutable final
   absl::StatusOr<ExecuteResult> Execute(
       absl::Span<ifrt::ArrayRef> args, const ExecuteOptions& options,
       std::optional<ifrt::DeviceListRef> devices) override {
+    if (options.fill_recovery_future) {
+      return absl::UnimplementedError(
+          "NanoExecutable does not support fill_recovery_future");
+    }
+    if (devices.has_value() &&
+        (*devices == nullptr || **devices != *devices_)) {
+      return InvalidArgument(
+          "Cannot execute with devices that differ from the bound devices");
+    }
     if (ABSL_PREDICT_FALSE(args.size() != input_shardings_.size())) {
       return InvalidArgument(
           "Number of arguments %d is not what executable expects %d",

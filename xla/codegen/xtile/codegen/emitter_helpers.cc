@@ -15,9 +15,13 @@ limitations under the License.
 
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -32,19 +36,26 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/bit.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/MathExtras.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/IR/ArithAttributes.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Location.h"
+#include "mlir/IR/OpDefinition.h"
+#include "mlir/IR/Operation.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
@@ -52,6 +63,7 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "xla/codegen/emitters/elemental_hlo_to_mlir.h"
+#include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/tiling/reshape_analysis.h"
 #include "xla/codegen/tiling/tile.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
@@ -74,6 +86,7 @@ limitations under the License.
 #include "xla/mlir_hlo/mhlo/transforms/transformation_helpers.h"
 #include "xla/primitive_util.h"
 #include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/types.h"
@@ -108,23 +121,48 @@ bool ArePowersOfTwo(ArrayRef<int64_t> values) {
 // Emit a value as Index clamped to [lower, upper].
 Value EmitClampedIndex(mlir::ImplicitLocOpBuilder& b, Value value,
                        int64_t lower, int64_t upper) {
+  CHECK_LE(lower, upper) << "Index clamp requires lower <= upper, got ["
+                         << lower << ", " << upper << "].";
   // `lower` and `upper` may not fit in the type of `value`, e.g. an s8 offset
   // into a dimension of size 300 has `upper` = 299. The constants are built in
   // the type of `value` and would be truncated silently, so in that case
-  // extend `value` to 64 bits first. XLA signed integers are signless here and
-  // are sign-extended. Unsigned integers are not supported by the arith ops
-  // below and are rejected by the Triton support checks for runtime variables.
-  if (auto int_type = mlir::dyn_cast<mlir::IntegerType>(value.getType());
-      int_type && int_type.isSignless() && int_type.getWidth() < 64 &&
-      (!llvm::isIntN(int_type.getWidth(), lower) ||
-       !llvm::isIntN(int_type.getWidth(), upper))) {
-    value = ma::ExtSIOp::create(b, b.getI64Type(), value);
+  // extend `value` to 64 bits first. Note that we check signed `isIntN` even
+  // for unsigned offsets because `arith.index_cast` sign-extends operands
+  // narrower than `index`: if `upper` fits in `u8` (e.g. 192) but not signed
+  // `i8`, keeping `i8` would sign-extend the clamped value to a negative index.
+  Value clamped_index;
+  auto int_type = mlir::dyn_cast<mlir::IntegerType>(value.getType());
+  if (int_type && int_type.isUnsignedInteger()) {
+    CHECK_GE(upper, 0)
+        << "Unsigned index clamp requires non-negative upper bound.";
+    lower = std::max<int64_t>(0, lower);
+    value = UnsignedIntegerToSignlessInteger(b, value);
+    if (int_type.getWidth() < 64 &&
+        (!llvm::isIntN(int_type.getWidth(), lower) ||
+         !llvm::isIntN(int_type.getWidth(), upper))) {
+      value = ma::ExtUIOp::create(b, b.getI64Type(), value);
+    }
+    clamped_index = value;
+    if (lower > 0) {
+      clamped_index = ma::MaxUIOp::create(
+          b, clamped_index, CreateConst(b, clamped_index.getType(), lower));
+    }
+    clamped_index = ma::MinUIOp::create(
+        b, clamped_index, CreateConst(b, clamped_index.getType(), upper));
+  } else {
+    if (int_type && int_type.isSignless() && int_type.getWidth() < 64 &&
+        (!llvm::isIntN(int_type.getWidth(), lower) ||
+         !llvm::isIntN(int_type.getWidth(), upper))) {
+      value = ma::ExtSIOp::create(b, b.getI64Type(), value);
+    }
+    clamped_index =
+        ma::MaxSIOp::create(b, value, CreateConst(b, value.getType(), lower));
+    clamped_index = ma::MinSIOp::create(b, clamped_index,
+                                        CreateConst(b, value.getType(), upper));
   }
-  Value clamped_index =
-      ma::MaxSIOp::create(b, value, CreateConst(b, value.getType(), lower));
-  clamped_index = ma::MinSIOp::create(b, clamped_index,
-                                      CreateConst(b, value.getType(), upper));
-  return ma::IndexCastOp::create(b, b.getIndexType(), clamped_index);
+  auto index_cast = ma::IndexCastOp::create(b, b.getIndexType(), clamped_index);
+  index_cast->setAttr("xla.range", b.getIndexArrayAttr({lower, upper}));
+  return index_cast;
 }
 
 // Emit code corresponding to a fusion instruction somehow nested within the
@@ -638,13 +676,65 @@ absl::StatusOr<PrimitiveType> GetPrimitiveType(Type t) {
 }
 
 Type StorageType(Type t) {
-  if (auto i = mlir::dyn_cast<mlir::IntegerType>(t); i && i.getWidth() == 1) {
-    return i.get(i.getContext(), 8, i.getSignedness());
-  }
   if (mlir::isa<mlir::Float4E2M1FNType>(t)) {
     return mlir::IntegerType::get(t.getContext(), 8);
   }
   return t;
+}
+
+Type MemoryStorageType(Type elem_type) {
+  if (elem_type.isInteger(1)) {
+    return mlir::IntegerType::get(elem_type.getContext(), 8);
+  }
+  return elem_type;
+}
+
+bool IsI1MemRef(Type type) {
+  auto memref_type = mlir::dyn_cast<mlir::MemRefType>(type);
+  return memref_type && memref_type.getElementType().isInteger(1);
+}
+
+bool HasUnlegalizedI1Storage(mlir::Operation* op) {
+  if (auto entry = mlir::dyn_cast<EntryFuncOp>(op)) {
+    return llvm::any_of(entry.getArgumentTypes(), IsI1MemRef);
+  }
+  if (auto select = mlir::dyn_cast<SelectBufferOp>(op)) {
+    return IsI1MemRef(select.getType());
+  }
+  if (auto cast = mlir::dyn_cast<mlir::memref::ReinterpretCastOp>(op)) {
+    return IsI1MemRef(cast.getSource().getType()) || IsI1MemRef(cast.getType());
+  }
+  if (auto tiled = mlir::dyn_cast<TiledBufferInterface>(op)) {
+    return tiled.getBuffer().getType().getElementType().isInteger(1) ||
+           tiled.getTile().getType().getElementType().isInteger(1);
+  }
+  return false;
+}
+
+TensorValue UnpackFromMemoryStorage(mlir::OpBuilder& b, mlir::Location loc,
+                                    TensorValue storage_value,
+                                    Type logical_elem_type) {
+  if (!logical_elem_type.isInteger(1)) {
+    return storage_value;
+  }
+  Value zero = ma::ConstantOp::create(
+      b, loc,
+      mlir::DenseElementsAttr::get(storage_value.getType(),
+                                   b.getI8IntegerAttr(0)));
+  return mlir::cast<TensorValue>(
+      ma::CmpIOp::create(b, loc, ma::CmpIPredicate::ne, storage_value, zero)
+          .getResult());
+}
+
+TensorValue PackToMemoryStorage(mlir::OpBuilder& b, mlir::Location loc,
+                                TensorValue logical_value) {
+  mlir::RankedTensorType type = logical_value.getType();
+  if (!type.getElementType().isInteger(1)) {
+    return logical_value;
+  }
+  return mlir::cast<TensorValue>(
+      ma::ExtUIOp::create(b, loc, type.clone(b.getI8Type()), logical_value)
+          .getResult());
 }
 
 Type GetSignlessType(Type t) {
@@ -736,13 +826,9 @@ absl::StatusOr<Value> EmitElementwise(mlir::ImplicitLocOpBuilder& b,
                                             OnesLike(b, inputs[0].getType()));
     case HloOpcode::kNegate:
       return mlir::stablehlo::NegOp::create(b, inputs[0]);
+    case HloOpcode::kSign:
+      return mlir::stablehlo::SignOp::create(b, inputs[0]);
     case HloOpcode::kConvert: {
-      // TODO(b/480995909): Remove this once JAX does not rely on convert from
-      // PRED to U8 not clamping the value to the [0, 1] range.
-      if (hlo.operand(0)->shape().element_type() == PRED &&
-          hlo.shape().element_type() == U8) {
-        return absl::InvalidArgumentError("Unsupported PRED to U8 conversion.");
-      }
       ABSL_ASSIGN_OR_RETURN(
           Type dst_ty, PrimitiveTypeToMlirType(b, hlo.shape().element_type()));
       return Cast(b, inputs[0], dst_ty);
@@ -792,6 +878,14 @@ absl::StatusOr<Value> EmitElementwise(mlir::ImplicitLocOpBuilder& b,
       return mlir::stablehlo::OrOp::create(b, inputs[0], inputs[1]);
     case HloOpcode::kXor:
       return mlir::stablehlo::XorOp::create(b, inputs[0], inputs[1]);
+    case HloOpcode::kShiftLeft:
+      return mlir::stablehlo::ShiftLeftOp::create(b, inputs[0], inputs[1]);
+    case HloOpcode::kShiftRightLogical:
+      return mlir::stablehlo::ShiftRightLogicalOp::create(b, inputs[0],
+                                                          inputs[1]);
+    case HloOpcode::kShiftRightArithmetic:
+      return mlir::stablehlo::ShiftRightArithmeticOp::create(b, inputs[0],
+                                                             inputs[1]);
     case HloOpcode::kDivide:
       return mlir::stablehlo::DivOp::create(b, inputs[0], inputs[1]);
     case HloOpcode::kCompare:
@@ -941,28 +1035,9 @@ Value Bitcast(mlir::ImplicitLocOpBuilder& b, Value value, Type type) {
 
   auto minor_to_major_layout =
       llvm::to_vector(LayoutUtil::MinorToMajor(logical_shape));
-  SmallVector<Value> replica_id_offsets;
-  SmallVector<Value> replica_id_bounds;
-  if (!tiled_hlo.tile().replica_ids().empty()) {
-    llvm::SmallVector<SymbolicExpr> offset_exprs;
-    llvm::SmallVector<SymbolicExpr> bound_exprs;
-    offset_exprs.reserve(tiled_hlo.tile().replica_ids().size());
-    bound_exprs.reserve(tiled_hlo.tile().replica_ids().size());
-    for (const auto& replica_id : tiled_hlo.tile().replica_ids()) {
-      offset_exprs.push_back(replica_id.offset);
-      bound_exprs.push_back(replica_id.upper_bound);
-    }
-    ABSL_ASSIGN_OR_RETURN(mlir::SmallVector<mlir::Value> evaluated_offsets,
-                          emitter_ctx.EvaluateTilingParameters(offset_exprs));
-    ABSL_ASSIGN_OR_RETURN(mlir::SmallVector<mlir::Value> evaluated_bounds,
-                          emitter_ctx.EvaluateTilingParameters(bound_exprs));
-    replica_id_offsets = std::move(evaluated_offsets);
-    replica_id_bounds = std::move(evaluated_bounds);
-  }
   return TileInfo(std::move(storage_offsets), std::move(storage_tile_strides),
                   std::move(storage_shape), std::move(storage_tile_sizes),
-                  std::move(minor_to_major_layout), storage_type,
-                  std::move(replica_id_offsets), std::move(replica_id_bounds));
+                  std::move(minor_to_major_layout), storage_type);
 }
 
 absl::StatusOr<TensorValue> EmitParameterExtract(mlir::ImplicitLocOpBuilder& b,
@@ -1151,8 +1226,28 @@ absl::StatusOr<Type> GetMlirType(
   return PrimitiveTypeToMlirType(b, type, gpu_cc);
 }
 
+std::optional<RootPeerBufferInfo> GetRootPeerBufferInfo(
+    const gpu::TilingSpace& tiling_space, const HloInstruction& root_hlo) {
+  for (int64_t dim = 0;
+       dim < static_cast<int64_t>(root_hlo.shape().dimensions().size());
+       ++dim) {
+    const gpu::TilingSpace::DimensionInfo& dim_info =
+        tiling_space.GetDimensionInfo(root_hlo, dim);
+    if (dim_info.peer_dim.has_value() &&
+        dim_info.peer_dim->mode ==
+            gpu::TilingSpace::PeerIndexing::kPerPeerBuffer) {
+      gpu::TiledDimId replica_dim_id = dim_info.peer_dim->dim_id;
+      return RootPeerBufferInfo{
+          dim, replica_dim_id,
+          tiling_space.dimensions()[replica_dim_id.value()].dimension_size};
+    }
+  }
+  return std::nullopt;
+}
+
 absl::StatusOr<SmallVector<Type>> GetFnArgTypes(
     mlir::ImplicitLocOpBuilder& b, const HloFusionInstruction& fusion,
+    const CollectiveEntrySpec& collective_spec,
     const std::optional<GpuComputeCapability>& gpu_cc) {
   SmallVector<Type> fn_arg_types;
 
@@ -1167,7 +1262,19 @@ absl::StatusOr<SmallVector<Type>> GetFnArgTypes(
   }
 
   // Add result types.
-  for (const auto& [index, shape] : ShapeUtil::GetLeafShapes(fusion.shape())) {
+  const auto leaf_shapes = ShapeUtil::GetLeafShapes(fusion.shape());
+  TF_RET_CHECK(collective_spec.peer_table_results.empty() ||
+               collective_spec.peer_table_results.size() == leaf_shapes.size());
+  for (int64_t result_idx = 0;
+       result_idx < static_cast<int64_t>(leaf_shapes.size()); ++result_idx) {
+    const Shape& shape = leaf_shapes[result_idx].shape;
+    if (!collective_spec.peer_table_results.empty() &&
+        collective_spec.peer_table_results[result_idx]) {
+      TF_RET_CHECK(collective_spec.world_size > 0);
+      fn_arg_types.push_back(
+          mlir::MemRefType::get({collective_spec.world_size}, b.getI64Type()));
+      continue;
+    }
     ABSL_ASSIGN_OR_RETURN(
         Type ir_type, PrimitiveTypeToMlirType(b, shape.element_type(), gpu_cc));
     ABSL_ASSIGN_OR_RETURN(mlir::MemRefType memref_type,
@@ -1175,34 +1282,6 @@ absl::StatusOr<SmallVector<Type>> GetFnArgTypes(
     fn_arg_types.push_back(memref_type);
   }
   return fn_arg_types;
-}
-
-absl::Status CheckConcatenateOperands(
-    const HloConcatenateInstruction& hlo_concat, int64_t concat_dim_tile_size) {
-  if (concat_dim_tile_size <= 0) {
-    return absl::InternalError(absl::StrCat(
-        "Invalid tile size for concatenate dimension: ", concat_dim_tile_size));
-  }
-  int64_t concatenate_dimension = hlo_concat.concatenate_dimension();
-  int64_t num_operands = hlo_concat.operands().size();
-  for (const auto [index, operand] : llvm::enumerate(hlo_concat.operands())) {
-    int64_t operand_concat_dim_size =
-        operand->shape().dimensions(concatenate_dimension);
-    // The last operand does not have to be a multiple of the tile size, since
-    // we can pad it.
-    if (index != num_operands - 1 &&
-        operand_concat_dim_size % concat_dim_tile_size != 0) {
-      // Sanity check: concatenation dimension should be divisible by the tile
-      // size for each but last operand. This is not a fundamental limitation,
-      // but this lowering will emit incorrect code if this does not hold---so
-      // we gate against it explicitly.
-      return absl::FailedPreconditionError(absl::StrCat(
-          "Expected the tile size of the concatenation dimension of operand ",
-          operand->ToString(), "to divide the dimension size exactly, but got",
-          operand_concat_dim_size, " % ", concat_dim_tile_size, " != 0"));
-    }
-  }
-  return absl::OkStatus();
 }
 
 absl::StatusOr<TensorValue> EmitTiledReshape(mlir::ImplicitLocOpBuilder& b,
@@ -1301,6 +1380,210 @@ absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
   mlir::stablehlo::ReturnOp::create(b, SmallVector<Value>({result}));
   b.setInsertionPointAfter(reduction);
   return absl::OkStatus();
+}
+
+namespace {
+bool IsDim0Major(const Shape& shape) {
+  return shape.layout().minor_to_major().empty() ||
+         shape.layout().minor_to_major().back() == 0;
+}
+}  // namespace
+
+absl::StatusOr<Value> ComputePeerScratchOffset(
+    mlir::ImplicitLocOpBuilder& b, const PeerScratchOffsetParams& params) {
+  const Shape& shape = params.shape;
+  const int64_t elem_bytes = primitive_util::ByteWidth(shape.element_type());
+  TF_RET_CHECK(!primitive_util::IsSubByteNonPredType(shape.element_type()) &&
+               ShapeUtil::ByteSizeOf(shape) ==
+                   ShapeUtil::ElementsIn(shape) * elem_bytes)
+      << "Sub-byte peer op element type is not supported: " << shape.ToString();
+  const bool dim0_major = IsDim0Major(shape);
+  TF_RET_CHECK(!dim0_major || params.block_index)
+      << "A scratch offset with dim 0 major needs block_index to pick the GPU "
+         "slice.";
+  if (!dim0_major && !params.kernel_epoch.has_value()) {
+    return Value{};
+  }
+  const int64_t world_size = shape.dimensions(0);
+  const int64_t slice_elems = ShapeUtil::ElementsIn(shape) / world_size;
+  MLIRContext* ctx = b.getContext();
+  std::vector<IndexingMap::Variable> dvars;
+  SmallVector<Value> args;
+  SymbolicExpr expr = CreateSymbolicConstant(0, ctx);
+  if (dim0_major) {
+    args.push_back(params.block_index);
+    dvars.emplace_back(Interval{0, world_size - 1}, "block_index");
+    expr = expr + CreateDimExpr(dvars.size() - 1, ctx) * slice_elems;
+  }
+  if (params.kernel_epoch.has_value()) {
+    const int64_t half_stride =
+        xla::RoundUpTo<int64_t>(ShapeUtil::ByteSizeOf(shape),
+                                params.scratch_buffer_alignment_bytes) /
+        elem_bytes;
+    args.push_back(*params.kernel_epoch);
+    // Assumes 64-bit index arithmetic so (epoch - 1) mod 2 simplifies safely
+    // up to INT32_MAX.
+    dvars.emplace_back(Interval{1, std::numeric_limits<int32_t>::max()},
+                       "epoch");
+    expr =
+        expr + ((CreateDimExpr(dvars.size() - 1, ctx) - 1) % 2) * half_stride;
+  }
+  IndexingMap imap(SymbolicMap::Get(ctx, dvars.size(), 0, {expr}), dvars, {},
+                   {});
+  imap.Simplify();
+  llvm::SmallBitVector removed = imap.RemoveUnusedVars();
+  if (imap.GetSymbolicMap().GetResult(0) == CreateSymbolicConstant(0, ctx)) {
+    return Value{};
+  }
+  SmallVector<Value> used;
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (removed.empty() || !removed[i]) {
+      used.push_back(args[i]);
+    }
+  }
+  return xla::ApplyIndexingOp::create(b, used, imap).getResult(0);
+}
+
+namespace {
+
+absl::StatusOr<Value> CastPreloadedScratch(mlir::ImplicitLocOpBuilder& b,
+                                           Value buffer,
+                                           mlir::MemRefType buf_memref_ty,
+                                           Value buf_offset) {
+  if (!buf_offset && buffer.getType() == buf_memref_ty) {
+    return buffer;
+  }
+  SmallVector<int64_t> strides;
+  int64_t static_offset = 0;
+  TF_RET_CHECK(mlir::succeeded(
+      buf_memref_ty.getStridesAndOffset(strides, static_offset)));
+  mlir::OpFoldResult off = buf_offset ? mlir::OpFoldResult(buf_offset)
+                                      : mlir::OpFoldResult(b.getIndexAttr(0));
+  auto cast_ty = mlir::MemRefType::get(
+      buf_memref_ty.getShape(), buf_memref_ty.getElementType(),
+      mlir::StridedLayoutAttr::get(
+          b.getContext(), buf_offset ? mlir::ShapedType::kDynamic : 0, strides),
+      buf_memref_ty.getMemorySpace());
+  return mlir::memref::ReinterpretCastOp::create(
+             b, cast_ty, buffer, off,
+             mlir::getAsIndexOpFoldResult(b.getContext(),
+                                          buf_memref_ty.getShape()),
+             mlir::getAsIndexOpFoldResult(b.getContext(), strides))
+      .getResult();
+}
+
+Value SelectFlatScratchBuffer(mlir::ImplicitLocOpBuilder& b,
+                              xtile::EntryFuncOp fn,
+                              const FlatScratchTable& flat,
+                              mlir::MemRefType buf_memref_ty, Value peer,
+                              int64_t world_size, Value buf_offset) {
+  Value ws = mlir::arith::ConstantIndexOp::create(b, world_size);
+  Value slot =
+      flat.dynamic_slot_offset.has_value()
+          ? (flat.slot == 0
+                 ? *flat.dynamic_slot_offset
+                 : Value(mlir::arith::AddIOp::create(
+                       b, mlir::arith::ConstantIndexOp::create(b, flat.slot),
+                       *flat.dynamic_slot_offset)))
+          : Value(mlir::arith::ConstantIndexOp::create(b, flat.slot));
+  Value table_idx = mlir::arith::AddIOp::create(
+      b, peer, mlir::arith::MulIOp::create(b, slot, ws));
+  return xtile::SelectBufferOp::create(
+      b, buf_memref_ty, fn.getScratchBuffers()[0], table_idx, buf_offset);
+}
+
+absl::Status Verify(xtile::EntryFuncOp fn, const PeerTile& tile) {
+  TF_RET_CHECK(fn.getHasRank()) << "Entry func must have has_rank";
+  const Shape& shape = tile.shape;
+  TF_RET_CHECK(shape.IsArray() && shape.is_static() &&
+               !shape.dimensions().empty() && shape.dimensions(0) > 0)
+      << "Shape must be a non-empty static array: " << shape.ToString();
+  const int64_t rank = static_cast<int64_t>(shape.dimensions().size());
+  TF_RET_CHECK(tile.tile_type && tile.tile_type.getRank() == rank)
+      << "Tile must match buffer rank " << rank << ", got " << tile.tile_type;
+  TF_RET_CHECK(tile.tile_type.getDimSize(0) == 1)
+      << "Tile must cover 1 GPU on dim 0, got " << tile.tile_type;
+  TF_RET_CHECK(static_cast<int64_t>(tile.tile_offsets.size()) == rank)
+      << "Expected " << rank << " tile offsets";
+  TF_RET_CHECK(static_cast<int64_t>(tile.tile_strides.size()) == rank)
+      << "Expected " << rank << " tile strides";
+  TF_RET_CHECK(!tile.kernel_epoch.has_value() ||
+               tile.scratch_buffer_alignment_bytes > 0);
+  const int64_t world_size = shape.dimensions(0);
+  mlir::Value sig = fn.getSignalBuffer();
+  auto sig_ty = sig ? mlir::dyn_cast<mlir::MemRefType>(sig.getType())
+                    : mlir::MemRefType{};
+  TF_RET_CHECK(sig_ty && sig_ty.getRank() == 1 &&
+               sig_ty.getDimSize(0) == world_size)
+      << "Entry func signal buffer dim 0 must match world_size " << world_size;
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::pair<Value, SmallVector<Value>>> PreparePeerScratch(
+    mlir::ImplicitLocOpBuilder& b, xtile::EntryFuncOp fn, const PeerTile& tile,
+    const ScratchSource& source, bool is_send) {
+  ABSL_RETURN_IF_ERROR(Verify(fn, tile));
+  const Shape& shape = tile.shape;
+  const int64_t world_size = shape.dimensions(0);
+  const bool dim0_major = IsDim0Major(shape);
+  Value peer = is_send ? tile.tile_offsets[0] : fn.getRank();
+  Value block_index = is_send ? Value(fn.getRank()) : tile.tile_offsets[0];
+  Shape view_shape = shape;
+  SmallVector<Value> buf_offsets{
+      dim0_major ? Value(mlir::arith::ConstantIndexOp::create(b, 0))
+                 : block_index};
+  buf_offsets.append(tile.tile_offsets.begin() + 1, tile.tile_offsets.end());
+  if (dim0_major) {
+    view_shape.set_dimensions(0, 1);
+  }
+  ABSL_ASSIGN_OR_RETURN(
+      Value buf_offset,
+      ComputePeerScratchOffset(b, {.shape = shape,
+                                   .block_index = block_index,
+                                   .kernel_epoch = tile.kernel_epoch,
+                                   .scratch_buffer_alignment_bytes =
+                                       tile.scratch_buffer_alignment_bytes}));
+  ABSL_ASSIGN_OR_RETURN(
+      mlir::MemRefType buf_memref_ty,
+      GetMemRefType(view_shape, tile.tile_type.getElementType()));
+  Value target_memref;
+  if (const auto* pre = std::get_if<PreloadedScratch>(&source)) {
+    ABSL_ASSIGN_OR_RETURN(
+        target_memref,
+        CastPreloadedScratch(b, pre->buffer, buf_memref_ty, buf_offset));
+  } else if (const auto* tbl = std::get_if<ScratchTable>(&source)) {
+    target_memref = xtile::SelectBufferOp::create(
+        b, buf_memref_ty, fn.getScratchBuffers()[tbl->slot], peer, buf_offset);
+  } else {
+    target_memref =
+        SelectFlatScratchBuffer(b, fn, std::get<FlatScratchTable>(source),
+                                buf_memref_ty, peer, world_size, buf_offset);
+  }
+  return std::make_pair(target_memref, std::move(buf_offsets));
+}
+
+}  // namespace
+
+absl::Status EmitPeerSend(mlir::ImplicitLocOpBuilder& b, xtile::EntryFuncOp fn,
+                          const PeerTile& tile, const ScratchSource& source,
+                          TensorValue value) {
+  ABSL_ASSIGN_OR_RETURN(
+      auto access, PreparePeerScratch(b, fn, tile, source, /*is_send=*/true));
+  xtile::InsertTileOp::create(b, value, access.first, access.second,
+                              tile.tile_type.getShape(), tile.tile_strides);
+  return absl::OkStatus();
+}
+
+absl::StatusOr<TensorValue> EmitPeerReceive(mlir::ImplicitLocOpBuilder& b,
+                                            xtile::EntryFuncOp fn,
+                                            const PeerTile& tile,
+                                            const ScratchSource& source) {
+  ABSL_ASSIGN_OR_RETURN(
+      auto access, PreparePeerScratch(b, fn, tile, source, /*is_send=*/false));
+  return xtile::ExtractTileOp::create(b, tile.tile_type, access.first,
+                                      access.second, tile.tile_type.getShape(),
+                                      tile.tile_strides)
+      .getResult();
 }
 
 }  // namespace xla::xtile

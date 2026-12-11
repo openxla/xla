@@ -19,6 +19,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,9 +44,7 @@ struct SourceTargetPair {
   int64_t target;
   SourceTargetPair() = default;
   SourceTargetPair(int64_t s, int64_t t) : source(s), target(t) {}
-  bool operator==(const SourceTargetPair& other) const {
-    return source == other.source && target == other.target;
-  }
+  bool operator==(const SourceTargetPair& other) const = default;
 };
 
 inline constexpr char kSendRecvSourceTargetPairsAttr[] =
@@ -85,11 +84,11 @@ class SourceTargetPairs {
 
   static absl::StatusOr<SourceTargetPairs> FromInstruction(
       const HloInstruction* instruction) {
-    auto source_target_pairs = instruction->frontend_attributes().map().find(
-        kSendRecvSourceTargetPairsAttr);
-    if (source_target_pairs != instruction->frontend_attributes().map().end()) {
+    if (std::optional<std::string> source_target_pairs =
+            instruction->get_frontend_attribute(
+                kSendRecvSourceTargetPairsAttr)) {
       ABSL_ASSIGN_OR_RETURN(SourceTargetPairs res,
-                            FromString(source_target_pairs->second));
+                            FromString(*source_target_pairs));
       return res;
     }
     return Internal(
@@ -127,9 +126,7 @@ class SourceTargetPairs {
     return pairs_[i];
   }
 
-  bool operator==(const SourceTargetPairs& other) const {
-    return pairs_ == other.pairs_;
-  }
+  bool operator==(const SourceTargetPairs& other) const = default;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const SourceTargetPairs& pairs) {

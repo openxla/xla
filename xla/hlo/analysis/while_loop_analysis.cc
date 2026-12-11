@@ -106,11 +106,8 @@ struct ReachingParameter {
   friend H AbslHashValue(H h, const ReachingParameter& p) {
     return H::combine(std::move(h), p.parameter_number, p.tuple_index);
   }
-  friend bool operator==(const ReachingParameter& a,
-                         const ReachingParameter& b) {
-    return a.parameter_number == b.parameter_number &&
-           a.tuple_index == b.tuple_index;
-  }
+  friend bool operator==(const ReachingParameter&,
+                         const ReachingParameter&) = default;
 };
 
 struct HelperState {
@@ -121,9 +118,7 @@ struct HelperState {
   friend H AbslHashValue(H h, const HelperState& s) {
     return H::combine(std::move(h), s.instr, s.tuple_index);
   }
-  friend bool operator==(const HelperState& a, const HelperState& b) {
-    return a.instr == b.instr && a.tuple_index == b.tuple_index;
-  }
+  friend bool operator==(const HelperState&, const HelperState&) = default;
 };
 
 }  // namespace
@@ -934,7 +929,6 @@ optional<Range> MatchLoopRangeWithKnownValues(
                /*is_linear=*/true};
 }
 
-// NOLINTBEGIN(clang-diagnostic-pre-c++20-compat)
 optional<int64_t> MatchTrivialLoopInductionStep(const HloInstruction* while_op,
                                                 int64_t indvar_tuple_idx) {
   // Check that `i` goes as `i += k` in the while body where k is a natural
@@ -999,7 +993,6 @@ optional<int64_t> MatchTrivialLoopTripCount(const HloInstruction* while_op,
             << indvar_init.ToString();
     return nullopt;
   }
-  // NOLINTEND(clang-diagnostic-pre-c++20-compat)
 
   optional<int64_t> step =
       MatchTrivialLoopInductionStep(while_op, indvar_tuple_idx);

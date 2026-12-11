@@ -48,6 +48,23 @@ def rocm_info():
         ),
     )
 
+def rocm_toolkit_path_defines():
+    """Returns `local_defines` that set TF_ROCM_TOOLKIT_PATH.
+
+    The path is an absolute host path (for hermetic ROCm it lies in the bazel
+    output base), so it is kept out of rocm_config.h and passed only to the
+    targets that need it, via `local_defines`, so that it does not become part
+    of the cache key of every action that includes rocm_config.h.
+    """
+    return select({
+        "@local_config_rocm//rocm:build_hermetic": [
+            'TF_ROCM_TOOLKIT_PATH=\\"%{rocm_toolkit_path}\\"',
+        ],
+        "//conditions:default": [
+            'TF_ROCM_TOOLKIT_PATH=\\"%{rocm_install_path}\\"',
+        ],
+    })
+
 # Macros for building ROCm code.
 def if_rocm(if_true, if_false = []):
     """Shorthand for select()'ing on whether we're building with ROCm.
@@ -107,24 +124,32 @@ def get_rbe_amdgpu_pool(is_single_gpu = False):
     return "%{single_gpu_rbe_pool}" if is_single_gpu else "%{multi_gpu_rbe_pool}"
 
 def rocm_lib_import(name, interface_library, data, deps):
+    tags = [
+        "gpu",
+        "rocm-only",
+    ]
     cc_import(
         name = name + "_interface",
-        shared_library = interface_library,
+        interface_library = interface_library,
+        system_provided = True,
+        tags = tags,
         visibility = ["//visibility:private"],
     )
     cc_library(
         name = name + "_libs",
         data = data,
-        deps = deps,
+        tags = tags,
         visibility = ["//visibility:private"],
+        deps = deps,
     )
     cc_library(
         name = name,
+        tags = tags,
+        visibility = ["//visibility:public"],
         deps = [
             ":{}_interface".format(name),
             ":{}_libs".format(name),
             ":rocm_headers_includes",
             ":rocm_rpath",
         ],
-        visibility = ["//visibility:public"],
     )

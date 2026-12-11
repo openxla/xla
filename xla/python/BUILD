@@ -1,5 +1,6 @@
+load("@xla//third_party/rules_python/python:py_binary.bzl", "py_binary")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
-load("//xla:pytype.bzl", "pytype_strict_binary", "pytype_strict_library")
 load(
     "//xla:xla.default.bzl",
     "xla_cc_test",
@@ -41,9 +42,10 @@ exports_files(
     visibility = [":friends"],
 )
 
-pytype_strict_library(
+py_library(
     name = "xla_client",
     srcs = ["xla_client.py"],
+    type_checking = True,
     visibility = internal_visibility(XLA_PYTHON_XLA_CLIENT_USERS),
     deps = if_google([
         ":_hlo_pass",
@@ -57,9 +59,10 @@ pytype_strict_library(
     ]),
 )
 
-pytype_strict_library(
+py_library(
     name = "xla_extension",
     srcs = ["xla_extension.py"],
+    type_checking = True,
     visibility = internal_visibility(XLA_PYTHON_XLA_EXTENSION_USERS),
     deps = if_google([
         ":_hlo",
@@ -86,6 +89,7 @@ py_test(
     main = "status_casters_test.py",
     strict_deps = True,
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":status_casters_ext",
         "@absl_py//absl/testing:absltest",
@@ -112,6 +116,66 @@ cc_library(
 )
 
 cc_library(
+    name = "bytes_dtype",
+    srcs = ["bytes_dtype.cc"],
+    hdrs = ["bytes_dtype.h"],
+    compatible_with = [],
+    copts = [
+        "-fexceptions",
+        "-fno-strict-aliasing",
+    ],
+    features = ["-use_header_modules"],
+    visibility = internal_visibility([":friends"]),
+    deps = [
+        ":nb_numpy",
+        ":safe_static_init",
+        "//third_party/py/numpy:headers",
+        "//xla/tsl/python/lib/core:numpy",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings:cord",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@nanobind",
+        "@rules_python//python/cc:current_py_cc_headers",  # buildcleaner: keep
+    ],
+)
+
+tsl_pybind_extension(
+    name = "bytes_dtype_test_ext",
+    testonly = 1,
+    srcs = ["bytes_dtype_test_ext.cc"],
+    deps = [
+        ":bytes_dtype",
+        ":nb_numpy",
+        ":types",
+        "//xla/python/ifrt",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:cord",
+        "@com_google_absl//absl/strings:cord_test_helpers",
+        "@com_google_absl//absl/strings:string_view",
+        "@nanobind",
+        "@rules_python//python/cc:current_py_cc_headers",  # buildcleaner: keep
+    ],
+)
+
+py_test(
+    name = "bytes_dtype_test",
+    srcs = ["bytes_dtype_test.py"],
+    main = "bytes_dtype_test.py",
+    strict_deps = True,
+    tags = ["no_oss"],
+    type_checking = False,
+    deps = [
+        ":bytes_dtype_test_ext",
+        "//third_party/py/numpy",
+        "@absl_py//absl/testing:absltest",
+        "@ml_dtypes_py//ml_dtypes",  # buildcleaner: keep
+    ] + xla_py_test_deps(),
+)
+
+cc_library(
     name = "types",
     srcs = ["types.cc"],
     hdrs = [
@@ -126,6 +190,7 @@ cc_library(
     features = ["-use_header_modules"],
     visibility = internal_visibility([":friends"]),
     deps = [
+        ":bytes_dtype",
         ":nb_numpy",
         ":safe_static_init",
         ":strides",
@@ -195,6 +260,7 @@ cc_library(
         "//xla/hlo/ir:hlo",
         "//xla/service:custom_call_sharding_helper",
         "//xla/service/spmd:spmd_partitioner",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings:string_view",
     ],
@@ -209,20 +275,21 @@ cc_library(
     visibility = internal_visibility([":friends"]),
     deps = [
         "//xla:debug_options_flags",
+        "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
         "//xla/hlo/builder:xla_computation",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/pass:hlo_pass_pipeline",
+        "//xla/hlo/transforms:call_inliner",
         "//xla/pjrt:mlir_to_hlo",
         "//xla/pjrt/c:pjrt_c_api_custom_partitioner_extension_hdrs",
         "//xla/pjrt/c:pjrt_c_api_hdrs",
-        "//xla/pjrt/c:pjrt_c_api_helpers",
-        "//xla/service:call_inliner",
+        "//xla/pjrt/c:pjrt_c_api_status_utils",
         "//xla/service:custom_call_sharding_helper",
+        "//xla/service:hlo_module_config",
         "//xla/service/spmd:spmd_partitioner",
-        "//xla/tsl/platform:errors",
-        "//xla/tsl/platform:statusor",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -231,6 +298,7 @@ cc_library(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -281,11 +349,11 @@ nanobind_pywrap_extension(
     visibility = [":friends"],
     deps = [
         "//xla/hlo/pass:hlo_pass",
+        "//xla/hlo/transforms:call_inliner",
         "//xla/hlo/transforms/simplifiers:flatten_call_graph",
         "//xla/hlo/transforms/simplifiers:hlo_dce",
         "//xla/hlo/transforms/simplifiers:tuple_simplifier",
         "//xla/pjrt:status_casters",
-        "//xla/service:call_inliner",
         "@nanobind",
     ],
 )
@@ -415,9 +483,10 @@ nanobind_pywrap_extension(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "posprocess_ops_stub",
     srcs = ["posprocess_ops_stub.py"],
+    type_checking = True,
     visibility = ["//visibility:private"],
     deps = [
         "@absl_py//absl:app",
@@ -563,6 +632,7 @@ py_test(
         "no_oss",
         "optonly",
     ],
+    type_checking = False,
     deps =
         if_google([
             "//third_party/py/jax",
@@ -592,6 +662,7 @@ nanobind_pywrap_extension(
     deps = [
         "//xla/backends/gpu/target_config",
         "//xla/pjrt:exceptions",
+        "//xla/service:gpu_topology",
         "@nanobind",
     ],
 )
@@ -789,6 +860,7 @@ py_test(
     main = "xla_compiler_test.py",
     strict_deps = True,
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":xla_extension",
         "//third_party/py/numpy",
@@ -819,6 +891,7 @@ py_test(
     name = "xla_transform_test",
     srcs = ["xla_transform_test.py"],
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":xla_extension",
         ":xla_transform",
@@ -833,11 +906,14 @@ py_test(
     main = "xla_hlo_test.py",
     strict_deps = True,
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":_hlo",
         ":xla_client",
         "@absl_py//absl/logging",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
-    ] + xla_py_test_deps(),
+    ] + if_google([
+        "//xla/service:hlo_pb2",
+    ]) + xla_py_test_deps(),
 )

@@ -17,7 +17,7 @@ limitations under the License.
 #define XLA_STREAM_EXECUTOR_GPU_BLAS_LT_MATMUL_ALGORITHM_H_
 
 #include <cstdint>
-#include <tuple>
+#include <optional>
 #include <variant>
 
 #include "absl/status/statusor.h"
@@ -35,15 +35,14 @@ struct BlasLtMatmulAlgorithm {
   int64_t library_version = 0;
   Algorithm algorithm;
 
-  bool operator==(const BlasLtMatmulAlgorithm& other) const {
-    return std::tie(library_version, algorithm) ==
-           std::tie(other.library_version, other.algorithm);
-  }
-  bool operator!=(const BlasLtMatmulAlgorithm& other) const {
-    return !(*this == other);
-  }
+  friend bool operator==(const BlasLtMatmulAlgorithm&,
+                         const BlasLtMatmulAlgorithm&) = default;
 
-  static absl::StatusOr<BlasLtMatmulAlgorithm> FromProto(
+  // Returns std::nullopt if `proto` holds no algorithm this build knows: none
+  // is set, or it is a kind added by a newer XLA. Callers then use the
+  // heuristic algorithm index, or fail if
+  // `xla_gpu_require_exact_blas_lt_algorithm` is set.
+  static absl::StatusOr<std::optional<BlasLtMatmulAlgorithm>> FromProto(
       const BlasLtMatmulAlgorithmProto& proto);
   BlasLtMatmulAlgorithmProto ToProto() const;
 };

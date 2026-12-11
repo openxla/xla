@@ -30,6 +30,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/casts.h"
+#include "absl/base/config.h"  // IWYU pragma: keep
 #include "absl/container/inlined_vector.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -40,6 +41,7 @@ limitations under the License.
 #include "xla/array2d.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/backends/cpu/nanort/nanort_executable.h"
+#include "xla/custom_options.h"
 #include "xla/ffi/execution_context.h"
 #include "xla/ffi/ffi.h"
 #include "xla/ffi/ffi_api.h"
@@ -58,6 +60,7 @@ limitations under the License.
 #include "xla/service/computation_placer.h"
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
 #include "xla/service/cpu/cpu_executable.h"
+#include "xla/service/cpu/orc_function_library_loader.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
@@ -68,6 +71,10 @@ limitations under the License.
 #include "xla/tsl/platform/test_benchmark.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
+
+#ifdef ABSL_HAVE_MEMORY_SANITIZER
+#include <sanitizer/msan_interface.h>
+#endif
 
 #define EIGEN_USE_THREADS
 
@@ -91,6 +98,7 @@ absl::StatusOr<std::unique_ptr<NanoRtExecutable>> GetExecutable(
     CpuAotCompilationResult* aot_compilation_result =
         absl::down_cast<CpuAotCompilationResult*>(exported.get());
     return NanoRtExecutable::Create(aot_compilation_result->proto(),
+                                    LoadFunctionLibraryWithOrc,
                                     executable->program_shape());
   }
 
@@ -459,6 +467,7 @@ TEST_P(NanoRtClientTest, YnnFusionUsesIntraOpThreadPool) {
         absl::down_cast<CpuAotCompilationResult*>(exported.get());
     TF_ASSERT_OK_AND_ASSIGN(
         executable, NanoRtExecutable::Create(aot_compilation_result->proto(),
+                                             LoadFunctionLibraryWithOrc,
                                              executable->program_shape()));
   }
 
@@ -613,6 +622,79 @@ TEST_P(NanoRtClientTest, CustomCallTest) {
   EXPECT_EQ(result, 3.0f);
 }
 
+static absl::Status ReadCustomOptions(
+    ffi::Dictionary custom_options,
+    ffi::Result<ffi::BufferR0<PrimitiveType::S64>> out) {
+  if (custom_options.empty()) {
+    out->typed_data()[0] = -1;
+    return absl::OkStatus();
+  }
+  ABSL_ASSIGN_OR_RETURN(int64_t step, custom_options.get<int64_t>("step"));
+  ABSL_ASSIGN_OR_RETURN(absl::string_view tag,
+                        custom_options.get<absl::string_view>("tag"));
+  out->typed_data()[0] = step + static_cast<int64_t>(tag.size());
+  return absl::OkStatus();
+}
+
+XLA_FFI_DEFINE_HANDLER(kReadCustomOptions, ReadCustomOptions,
+                       ffi::Ffi::Bind()
+                           .Ctx<ffi::CustomOptions>()
+                           .Ret<ffi::BufferR0<PrimitiveType::S64>>());
+
+XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(),
+                         "__xla_nanort_test$$read_custom_options", "Host",
+                         kReadCustomOptions);
+
+TEST_P(NanoRtClientTest, CustomCallCustomOptionsTest) {
+  constexpr absl::string_view kModuleStr = R"(
+    HloModule module
+
+    ENTRY custom_call {
+      c0 = s64[] custom-call(),
+        custom_call_target="__xla_nanort_test$$read_custom_options",
+        api_version=API_VERSION_TYPED_FFI
+      c1 = s64[] custom-call(),
+        custom_call_target="__xla_nanort_test$$read_custom_options",
+        api_version=API_VERSION_TYPED_FFI
+      ROOT sum = s64[] add(c0, c1)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kModuleStr));
+  XlaComputation computation(module->ToProto());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<NanoRtExecutable> executable,
+                       GetExecutable(computation, GetParam()));
+
+  alignas(32) int64_t result = 0;
+  Results results = {{&result, 1}};
+  NanoRtExecutable::ManagedTemp<64> temp(executable->temp_buffer_size());
+
+  // Unset custom_options passes an empty dictionary to FFI handlers.
+  {
+    auto event = executable->Execute({}, results, temp);
+    tsl::BlockUntilReady(event);
+    ASSERT_TRUE(event.IsConcrete());
+    EXPECT_EQ(result, -2);
+  }
+
+  // Per-execution custom_options are retained across async thunk execution even
+  // after the caller drops its own ExecuteOptions / shared_ptr.
+  Eigen::ThreadPool tp(2);
+  Eigen::ThreadPoolDevice device(&tp, tp.NumThreads());
+  tsl::AsyncValueRef<NanoRtExecutable::ExecuteEvent> event;
+  {
+    NanoRtExecutable::ExecuteOptions execute_options;
+    execute_options.set_intra_op_thread_pool(&device);
+    execute_options.set_custom_options(
+        std::make_shared<CustomOptions>(CustomOptions::Map{
+            {"step", int64_t{40}}, {"tag", std::string("vreduce")}}));
+    event = executable->Execute({}, results, temp, execute_options);
+  }
+  tsl::BlockUntilReady(event);
+  ASSERT_TRUE(event.IsConcrete());
+  EXPECT_EQ(result, 2 * (40 + 7));
+}
+
 TEST_P(NanoRtClientTest, ProgramShapeTestInt4) {
   constexpr absl::string_view kModuleStr = R"(
     HloModule int4_function
@@ -724,6 +806,59 @@ TEST_P(NanoRtClientTest, SharedRngGetAndUpdateStateAcrossOps) {
       run0_first_ran_first = first_ran_first;
     }
   }
+}
+
+TEST_P(NanoRtClientTest, MsanTracksPoisonThroughKernel) {
+#ifndef ABSL_HAVE_MEMORY_SANITIZER
+  GTEST_SKIP() << "This test requires an msan build";
+#else
+  constexpr absl::string_view kModuleStr = R"(
+    HloModule msan_shadow_test
+
+    ENTRY e {
+      p0 = f32[4] parameter(0)
+      p1 = f32[4] parameter(1)
+      ROOT sum = f32[4] add(p0, p1)
+    }
+  )";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(kModuleStr));
+  XlaComputation computation(module->ToProto());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<NanoRtExecutable> executable,
+                       GetExecutable(computation, GetParam()));
+
+  alignas(cpu::MinAlign()) float p0[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  // Unlike __msan_poison, __msan_allocated_memory also sets the origin.
+  __msan_allocated_memory(&p0[2], 2 * sizeof(float));
+
+  alignas(cpu::MinAlign()) float p1[4] = {10.0f, 20.0f, 30.0f, 40.0f};
+  alignas(cpu::MinAlign()) float result[4] = {};
+  // Poison without an origin, so the kernel must write every element's shadow.
+  __msan_poison(result, sizeof(result));
+
+  Arguments arguments = {{p0, 4}, {p1, 4}};
+  Results results = {{result, 4}};
+
+  auto event = executable->Execute(arguments, results, {});
+  tsl::BlockUntilReady(event);
+  ASSERT_TRUE(event.IsConcrete());
+
+  EXPECT_EQ(__msan_test_shadow(&result[0], 2 * sizeof(float)), -1)
+      << "result[0..1] should be initialized";
+  EXPECT_EQ(result[0], 11.0f);
+  EXPECT_EQ(result[1], 22.0f);
+
+  EXPECT_EQ(__msan_test_shadow(&result[2], sizeof(float)), 0)
+      << "result[2] should be poisoned";
+  EXPECT_EQ(__msan_test_shadow(&result[3], sizeof(float)), 0)
+      << "result[3] should be poisoned";
+
+  if (__msan_get_track_origins() > 0) {
+    EXPECT_NE(__msan_get_origin(&result[2]), 0u);
+    EXPECT_NE(__msan_get_origin(&result[3]), 0u);
+  }
+#endif
 }
 
 INSTANTIATE_TEST_SUITE_P(NanoRtClientTestSuite, NanoRtClientTest,

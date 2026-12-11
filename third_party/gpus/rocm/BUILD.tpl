@@ -71,6 +71,10 @@ cc_library(
     ],
     include_prefix = "rocm",
     strip_include_prefix = "rocm_config",
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 cc_library(
@@ -80,10 +84,18 @@ cc_library(
     ],
     include_prefix = "rocm",
     strip_include_prefix = "rocm_config_hermetic",
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 cc_library(
     name = "rocm_config",
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
     visibility = ["//visibility:public"],
     deps = select({
         ":build_hermetic": [
@@ -105,6 +117,10 @@ cc_library(
         allow_empty = True,
     ),
     strip_include_prefix = rocm_path("include/hipccl"),
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 # This target is required to
@@ -122,6 +138,10 @@ cc_library(
         ":rocm_libhipcxx_includes",
         "@xla//third_party/libdrm:drm_headers",
     ],
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 cc_library(
@@ -137,6 +157,10 @@ cc_library(
     deps = [
         ":rocm_config",
         ":rocm_headers_includes",
+    ],
+    tags = [
+        "gpu",
+        "rocm-only",
     ],
 )
 
@@ -160,6 +184,10 @@ cc_library(
         "//conditions:default": _ROCM_STAGED_RPATHS + ["-Wl,-rpath,/opt/rocm/lib"],
     }),
     visibility = ["//visibility:public"],
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 alias(
@@ -189,6 +217,10 @@ rocm_lib_import(
 filegroup(
     name = "hsa_rocr_libs_data",
     srcs = glob([rocm_path("lib/libhsa-runtime64.so*")]),
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 cc_library(
@@ -197,6 +229,10 @@ cc_library(
     deps = [
         ":rocprofiler_register_libs",
         ":system_libs",
+    ],
+    tags = [
+        "gpu",
+        "rocm-only",
     ],
 )
 
@@ -211,6 +247,10 @@ cc_library(
     deps = [
         ":amd_comgr_libs",
         ":hsa_rocr_libs",
+    ],
+    tags = [
+        "gpu",
+        "rocm-only",
     ],
 )
 
@@ -227,6 +267,10 @@ cc_library(
     deps = [
         ":system_libs",
     ],
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 filegroup(
@@ -236,11 +280,19 @@ filegroup(
             rocm_path("lib/librocprofiler-register.so*"),
         ],
     ),
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 cc_library(
     name = "rocprofiler_register_libs",
     data = [":rocprofiler_register_libs_data"],
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 rocm_lib_import(
@@ -285,6 +337,10 @@ cc_library(
         ":hip_runtime_libs",
         ":hiprtc_libs",
     ],
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 rocm_lib_import(
@@ -306,17 +362,26 @@ cc_library(
     deps = [
         ":hip_runtime_libs",
     ],
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 cc_library(
     name = "rocm_core_libs",
     data = glob([rocm_path("lib/librocm-core.so*")]),
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 rocm_lib_import(
     name = "miopen",
     data = glob([
         rocm_path("lib/libMIOpen.so*"),
+        rocm_path("lib/libMIOpen_private.so*"),
     ]) + glob([
         rocm_path("share/miopen/db/{}*".format(arch))
         for arch in rocm_gpu_architectures()
@@ -380,6 +445,10 @@ cc_import(
     name = "hsakmt",
     static_library = rocm_path("lib/libhsakmt.a"),
     visibility = ["//visibility:public"],
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 rocm_lib_import(
@@ -400,6 +469,10 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":rocm_headers_includes",
+    ],
+    tags = [
+        "gpu",
+        "rocm-only",
     ],
 )
 
@@ -428,6 +501,10 @@ cc_library(
         ":rocblas_libs",
         ":roctx_libs",
     ],
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 cc_library(
@@ -435,6 +512,10 @@ cc_library(
     data = glob([
         rocm_path("lib/libroctx64.so*"),
     ]),
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 rocm_lib_import(
@@ -556,6 +637,10 @@ filegroup(
             rocm_path("lib/rocm_sysdeps/share/terminfo/**"),
         ],
     ),
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 # rocm_sysdeps only exists in TheRock-based ROCm distributions. ROCm's own
@@ -563,6 +648,9 @@ filegroup(
 # that link a sysdeps library directly (see :drm, :drm_amdgpu, :numa). As with
 # /opt/rocm/lib in :rocm_rpath, the /opt/rocm entry lets binaries run outside
 # runfiles against a local TheRock install; it is skipped on classic ROCm.
+# Also rocm_path_type=multiple is not rooted at /opt/rocm, so that flag embeds the
+# host directories from TF_ROCM_MULTIPLE_PATHS and TF_ROCM_SYSDEPS_PATHS
+# instead of /opt/rocm/lib/rocm_sysdeps/lib.
 cc_library(
     name = "system_libs",
     data = [":system_libs_data"],
@@ -571,54 +659,75 @@ cc_library(
         ":build_hermetic": [
             "-Wl,-rpath,{}/lib/rocm_sysdeps/lib".format(_ROCM.rocm_runfiles_path),
         ],
+        ":multiple_rocm_paths": [
+            "-Wl,-rpath,{}/lib/rocm_sysdeps/lib".format(_ROCM.rocm_runfiles_path),
+        ] + _ROCM_HOST_LIB_RPATHS,
         "//conditions:default": [
             "-Wl,-rpath,{}/lib/rocm_sysdeps/lib".format(_ROCM.rocm_runfiles_path),
             "-Wl,-rpath,/opt/rocm/lib/rocm_sysdeps/lib",
         ],
     }),
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 # System libraries needed by consumers like MORI's libhsakmt.a (drm/numa
-# symbols), exposed as real link targets (not just runtime data). On TheRock
-# 7.10+ they resolve to the copies bundled under lib/rocm_sysdeps/lib. Classic
-# ROCm 7.2.x does not ship rocm_sysdeps, so those installs also pass -ldrm etc.
-# to the host linker.
-_USE_HOST_SYSDEPS = _ROCM.rocm_version < 71000
+# symbols), exposed as real link targets (not just runtime data). Link the
+# copy under lib/rocm_sysdeps/lib when the glob finds it (TheRock 7.10+, or
+# any older tree staged from TF_ROCM_SYSDEPS_PATHS). When that glob is empty,
+# pass -ldrm / -ldrm_amdgpu / -lnuma through to the host linker.
+_DRM_LIBS = glob(
+    [rocm_path("lib/rocm_sysdeps/lib/libdrm.so")],
+    allow_empty = True,
+)
+_DRM_AMDGPU_LIBS = glob(
+    [rocm_path("lib/rocm_sysdeps/lib/libdrm_amdgpu.so")],
+    allow_empty = True,
+)
+_NUMA_LIBS = glob(
+    [rocm_path("lib/rocm_sysdeps/lib/libnuma.so")],
+    allow_empty = True,
+)
 
 cc_library(
     name = "drm",
-    srcs = glob(
-        [rocm_path("lib/rocm_sysdeps/lib/libdrm.so")],
-        allow_empty = True,
-    ),
+    srcs = _DRM_LIBS,
     data = [":system_libs_data"],
-    linkopts = ["-ldrm"] if _USE_HOST_SYSDEPS else [],
+    linkopts = ["-ldrm"] if not _DRM_LIBS else [],
     visibility = ["//visibility:public"],
     deps = [":system_libs"],
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 cc_library(
     name = "drm_amdgpu",
-    srcs = glob(
-        [rocm_path("lib/rocm_sysdeps/lib/libdrm_amdgpu.so")],
-        allow_empty = True,
-    ),
+    srcs = _DRM_AMDGPU_LIBS,
     data = [":system_libs_data"],
-    linkopts = ["-ldrm_amdgpu"] if _USE_HOST_SYSDEPS else [],
+    linkopts = ["-ldrm_amdgpu"] if not _DRM_AMDGPU_LIBS else [],
     visibility = ["//visibility:public"],
     deps = [":system_libs"],
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 cc_library(
     name = "numa",
-    srcs = glob(
-        [rocm_path("lib/rocm_sysdeps/lib/libnuma.so")],
-        allow_empty = True,
-    ),
+    srcs = _NUMA_LIBS,
     data = [":system_libs_data"],
-    linkopts = ["-lnuma"] if _USE_HOST_SYSDEPS else [],
+    linkopts = ["-lnuma"] if not _NUMA_LIBS else [],
     visibility = ["//visibility:public"],
     deps = [":system_libs"],
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 filegroup(
@@ -637,6 +746,10 @@ filegroup(
         allow_empty = True,
     ) + [":system_libs_data"],
     visibility = ["//visibility:public"],
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 filegroup(
@@ -649,6 +762,10 @@ filegroup(
         ":system_libs_data",
     ],
     visibility = ["//visibility:public"],
+    tags = [
+        "gpu",
+        "rocm-only",
+    ],
 )
 
 platform(

@@ -28,6 +28,7 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_device_event.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/tsl/concurrency/async_value.h"
+#include "xla/tsl/util/no_cfi_call.h"
 
 namespace xla {
 namespace internal {
@@ -48,7 +49,8 @@ const PJRT_DeviceEvent_FunctionTable* GetBuiltinAsyncValueCApiFunctionTable() {
       +[](void* device_event, PJRT_DeviceEvent_AndThen callback,
           void* user_arg) {
         reinterpret_cast<tsl::AsyncValue*>(device_event)
-            ->AndThen([callback, user_arg]() { callback(user_arg); });
+            ->AndThen(
+                [callback, user_arg]() { tsl::NoCfiCall(callback, user_arg); });
       },
       /*get_error_if_present=*/
       +[](void* device_event, PJRT_Error_Code* code, const char** message,
@@ -88,13 +90,13 @@ PJRT_DeviceEvent_State ToPjrtDeviceEventState(tsl::AsyncValue::State state) {
 
 void PjRtDeviceEventPtr::IncRef() const {
   if (event_.device_event != nullptr && event_.vtable != nullptr) {
-    event_.vtable->inc_ref(event_.device_event);
+    tsl::NoCfiCall(event_.vtable->inc_ref, event_.device_event);
   }
 }
 
 void PjRtDeviceEventPtr::DecRef() const {
   if (event_.device_event != nullptr && event_.vtable != nullptr) {
-    event_.vtable->dec_ref(event_.device_event);
+    tsl::NoCfiCall(event_.vtable->dec_ref, event_.device_event);
   }
 }
 
@@ -119,8 +121,8 @@ std::optional<absl::Status> PjRtDeviceEventPtr::GetErrorIfPresent() const {
   PJRT_Error_Code code;
   const char* message = nullptr;
   size_t message_size = 0;
-  if (event_.vtable->get_error_if_present(event_.device_event, &code, &message,
-                                          &message_size)) {
+  if (tsl::NoCfiCall(event_.vtable->get_error_if_present, event_.device_event,
+                     &code, &message, &message_size)) {
     return absl::Status(static_cast<absl::StatusCode>(code),
                         absl::string_view(message, message_size));
   }
@@ -131,7 +133,7 @@ PJRT_DeviceEvent_State PjRtDeviceEventPtr::state() const {
   if (event_.device_event == nullptr || event_.vtable == nullptr) {
     LOG(FATAL) << "state() called on invalid PjRtDeviceEventPtr.";
   }
-  return event_.vtable->get_state(event_.device_event);
+  return tsl::NoCfiCall(event_.vtable->get_state, event_.device_event);
 }
 
 std::optional<PjRtDeviceEventPtr::DefinitionStreamInfo>
@@ -140,8 +142,8 @@ PjRtDeviceEventPtr::GetDefinitionStream() const {
     return std::nullopt;
   }
   uint64_t sequence_number = 0;
-  intptr_t stream = event_.vtable->get_definition_stream(event_.device_event,
-                                                         &sequence_number);
+  intptr_t stream = tsl::NoCfiCall(event_.vtable->get_definition_stream,
+                                   event_.device_event, &sequence_number);
   if (stream == 0) {
     return std::nullopt;
   }
@@ -225,14 +227,14 @@ PjRtDeviceEventPromiseRef PjRtDeviceEventPromiseRef::TakeRef(
 PjRtDeviceEventPromiseRef PjRtDeviceEventPromiseRef::FormRef(
     PJRT_DeviceEventPromise* promise) {
   if (promise != nullptr) {
-    promise->vtable->inc_ref(promise);
+    tsl::NoCfiCall(promise->vtable->inc_ref, promise);
   }
   return PjRtDeviceEventPromiseRef(promise);
 }
 
 PjRtDeviceEventPromiseRef::~PjRtDeviceEventPromiseRef() {
   if (promise_ != nullptr) {
-    promise_->vtable->dec_ref(promise_);
+    tsl::NoCfiCall(promise_->vtable->dec_ref, promise_);
   }
 }
 
@@ -240,7 +242,7 @@ PjRtDeviceEventPromiseRef::PjRtDeviceEventPromiseRef(
     const PjRtDeviceEventPromiseRef& other)
     : promise_(other.promise_) {
   if (promise_ != nullptr) {
-    promise_->vtable->inc_ref(promise_);
+    tsl::NoCfiCall(promise_->vtable->inc_ref, promise_);
   }
 }
 
@@ -248,11 +250,11 @@ PjRtDeviceEventPromiseRef& PjRtDeviceEventPromiseRef::operator=(
     const PjRtDeviceEventPromiseRef& other) {
   if (this != &other) {
     if (promise_ != nullptr) {
-      promise_->vtable->dec_ref(promise_);
+      tsl::NoCfiCall(promise_->vtable->dec_ref, promise_);
     }
     promise_ = other.promise_;
     if (promise_ != nullptr) {
-      promise_->vtable->inc_ref(promise_);
+      tsl::NoCfiCall(promise_->vtable->inc_ref, promise_);
     }
   }
   return *this;
@@ -268,7 +270,7 @@ PjRtDeviceEventPromiseRef& PjRtDeviceEventPromiseRef::operator=(
     PjRtDeviceEventPromiseRef&& other) noexcept {
   if (this != &other) {
     if (promise_ != nullptr) {
-      promise_->vtable->dec_ref(promise_);
+      tsl::NoCfiCall(promise_->vtable->dec_ref, promise_);
     }
     promise_ = other.promise_;
     other.promise_ = nullptr;
@@ -277,20 +279,21 @@ PjRtDeviceEventPromiseRef& PjRtDeviceEventPromiseRef::operator=(
 }
 
 PjRtDeviceEventPtr PjRtDeviceEventPromiseRef::event() const {
-  return PjRtDeviceEventPtr(promise_->vtable->event(promise_));
+  return PjRtDeviceEventPtr(tsl::NoCfiCall(promise_->vtable->event, promise_));
 }
 
 void PjRtDeviceEventPromiseRef::Set(PjRtDeviceEventRef event) const {
-  promise_->vtable->set(promise_, std::move(event).release().ToC());
+  tsl::NoCfiCall(promise_->vtable->set, promise_,
+                 std::move(event).release().ToC());
 }
 
 void PjRtDeviceEventPromiseRef::SetError(absl::Status s) const {
   PJRT_Error* error = pjrt::StatusToPjRtError(std::move(s));
-  promise_->vtable->set_error(promise_, error);
+  tsl::NoCfiCall(promise_->vtable->set_error, promise_, error);
 }
 
 void PjRtDeviceEventPromiseRef::SetReady() const {
-  promise_->vtable->set_ready(promise_);
+  tsl::NoCfiCall(promise_->vtable->set_ready, promise_);
 }
 
 static void DestroyDeviceEventVectorData(PJRT_DeviceEvent* data) {
@@ -365,7 +368,7 @@ void PjRtDeviceEventRefVector::reserve(size_t new_cap) {
     new_data[i] = vector_.data[i];
   }
   if (vector_.destroy != nullptr) {
-    vector_.destroy(vector_.data);
+    tsl::NoCfiCall(vector_.destroy, vector_.data);
   }
   vector_.data = new_data;
   vector_.capacity = new_cap;
@@ -377,7 +380,7 @@ void PjRtDeviceEventRefVector::Clear() {
     PjRtDeviceEventPtr(vector_.data[i]).DecRef();
   }
   if (vector_.destroy != nullptr) {
-    vector_.destroy(vector_.data);
+    tsl::NoCfiCall(vector_.destroy, vector_.data);
   }
   vector_ = {nullptr, 0, 0, nullptr};
 }

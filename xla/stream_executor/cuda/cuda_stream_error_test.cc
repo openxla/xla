@@ -25,8 +25,8 @@ limitations under the License.
 #include "absl/status/status_matchers.h"  // IWYU pragma: keep
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "xla/service/gpu/launch_dimensions.h"
-#include "xla/service/gpu/stream_executor_util.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/runtime/stream_executor_util.h"
 #include "xla/stream_executor/cuda/cuda_executor.h"
 #include "xla/stream_executor/cuda/cuda_platform_id.h"
 #include "xla/stream_executor/cuda/cuda_stream.h"
@@ -78,9 +78,8 @@ TEST_F(CudaStreamTest, StreamErrorPropagatesToCallback) {
       tsl::MakePromise<>();
   auto& promise = promise_and_future.first;
   auto& future = promise_and_future.second;
-  EXPECT_THAT(xla::gpu::ExecuteKernelOnStream(*kernel, {},
-                                              xla::gpu::LaunchDimensions(1, 1),
-                                              std::nullopt, stream.get()),
+  EXPECT_THAT(xla::gpu::ExecuteKernelOnStream(
+                  *kernel, {}, xla::gpu::LaunchDimensions(1, 1), stream.get()),
               absl_testing::IsOk());
   EXPECT_THAT(stream->DoHostCallbackWithStatus(
                   [&promise]() {
@@ -114,9 +113,8 @@ TEST_F(CudaStreamTest, StreamSuccessPropagatesToCallback) {
       tsl::MakePromise<>();
   auto& promise = promise_and_future.first;
   auto& future = promise_and_future.second;
-  EXPECT_THAT(xla::gpu::ExecuteKernelOnStream(*kernel, {},
-                                              xla::gpu::LaunchDimensions(1, 1),
-                                              std::nullopt, stream.get()),
+  EXPECT_THAT(xla::gpu::ExecuteKernelOnStream(
+                  *kernel, {}, xla::gpu::LaunchDimensions(1, 1), stream.get()),
               absl_testing::IsOk());
   EXPECT_THAT(stream->DoHostCallbackWithStatus(
                   [&promise]() {

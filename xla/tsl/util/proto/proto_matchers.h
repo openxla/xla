@@ -230,7 +230,6 @@ class ProtoMatcher {
     }
     // StreamFormat() doesn't work with some versions of protobuf, so we need
     // to convert expected_proto_ to a string manually.
-    std::string expected_proto_str;
     if constexpr (std::is_same_v<ExpectedProto, std::string>) {
       *os << expected_proto_;
     } else {
@@ -248,8 +247,8 @@ class ProtoMatcher {
 }  // namespace internal
 
 // Returns a matcher that matches a proto that equals the given proto.
-template <typename Proto, typename = std::enable_if_t<std::is_base_of_v<
-                              ::tsl::protobuf::Message, Proto>>>
+template <typename Proto>
+  requires std::is_base_of_v<::tsl::protobuf::Message, Proto>
 inline auto EqualsProto(Proto proto) {
   return internal::ProtoMatcher<Proto>(
       std::move(proto), ::tsl::protobuf::util::MessageDifferencer::EQUAL);
@@ -263,8 +262,8 @@ inline auto EqualsProto(absl::string_view proto) {
 }
 
 // Returns a matcher that matches a proto that is equivalent to the given proto.
-template <typename Proto, typename = std::enable_if_t<std::is_base_of_v<
-                              ::tsl::protobuf::Message, Proto>>>
+template <typename Proto>
+  requires std::is_base_of_v<::tsl::protobuf::Message, Proto>
 inline auto EquivToProto(Proto proto) {
   return internal::ProtoMatcher<Proto>(
       std::move(proto), ::tsl::protobuf::util::MessageDifferencer::EQUIVALENT);

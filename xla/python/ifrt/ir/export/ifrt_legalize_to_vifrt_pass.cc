@@ -233,18 +233,16 @@ class IfrtToVifrtTypeConverter : public VifrtTypeConverterBuiltin {
       return {};
     });
     addConversion([&](IfrtArrayType array) -> mlir::Type {
-      mlir::StringAttr memory_kind_attr = array.getMemoryKindAttr();
-      if (!memory_kind_attr) {
-        // Use a default string value to indicate that memory kind was not set.
-        memory_kind_attr =
-            mlir::StringAttr::get(array.getContext(), kVifrtDefaultString);
-      };
-      mlir::StringAttr layout_attr = array.getLayoutAttr();
-      if (!layout_attr) {
-        // Use a default string value to indicate that layout was not set.
-        layout_attr =
-            mlir::StringAttr::get(array.getContext(), kVifrtDefaultString);
-      }
+      // Use `kVifrtDefaultString` for default memory kind / layout so VIFRT
+      // does not carry default string values.
+      mlir::StringAttr memory_kind_attr =
+          array.HasDefaultMemoryKind()
+              ? mlir::StringAttr::get(array.getContext(), kVifrtDefaultString)
+              : array.getMemoryKindAttr();
+      mlir::StringAttr layout_attr =
+          array.HasDefaultLayout()
+              ? mlir::StringAttr::get(array.getContext(), kVifrtDefaultString)
+              : array.getLayoutAttr();
       auto sharding_attr = convertGeneric(array.getShardingAttr(), this);
       if (!sharding_attr) {
         LLVM_DEBUG(llvm::dbgs() << "Failed to convert sharding: "
@@ -265,6 +263,9 @@ class IfrtToVifrtTypeConverter : public VifrtTypeConverterBuiltin {
       } else if (llvm::isa<IfrtStringType>(shape.getElementType())) {
         shape = mlir::RankedTensorType::get(
             shape.getShape(), VifrtStringV1Type::get(array.getContext()));
+      } else if (llvm::isa<IfrtBytesType>(shape.getElementType())) {
+        shape = mlir::RankedTensorType::get(
+            shape.getShape(), VifrtBytesV1Type::get(array.getContext()));
       }
       return VifrtArrayV1Type::get(array.getContext(), shape, sharding_attr,
                                    devices_attr, memory_kind_attr, layout_attr);
@@ -294,21 +295,23 @@ mlir::LogicalResult addDefaultAttrs(
         convertGeneric(ifrt_attr, pattern.getTypeConverter()));
   };
 
-  if constexpr (std::is_same<IfrtOpTy, CopyArraysOp>::value) {
+  if constexpr (std::is_same_v<IfrtOpTy, CopyArraysOp>) {
     if (!ifrt_op.getDonatedAttr()) {
       add_default_attr("donated", builder.getBoolAttr(false));
     }
     if (!ifrt_op.getReuseAttr()) {
       add_default_attr("reuse", builder.getBoolAttr(false));
     }
-  } else if constexpr (std::is_same<IfrtOpTy, ReshardOp>::value ||
-                       std::is_same<IfrtOpTy, RemapArraysOp>::value ||
-                       std::is_same<IfrtOpTy, BitcastArraysOp>::value) {
+  } else if constexpr (std::is_same_v<IfrtOpTy, ReshardOp> ||
+                       std::is_same_v<IfrtOpTy, AssembleOp> ||
+                       std::is_same_v<IfrtOpTy, DisassembleOp> ||
+                       std::is_same_v<IfrtOpTy, RemapArraysOp> ||
+                       std::is_same_v<IfrtOpTy, BitcastArraysOp>) {
     if (!ifrt_op.getDonatedAttr()) {
       add_default_attr("donated", builder.getBoolAttr(false));
     }
-  } else if constexpr (std::is_same<IfrtOpTy, CallOp>::value ||
-                       std::is_same<IfrtOpTy, CallLoadedExecutableOp>::value) {
+  } else if constexpr (std::is_same_v<IfrtOpTy, CallOp> ||
+                       std::is_same_v<IfrtOpTy, CallLoadedExecutableOp>) {
     if (!ifrt_op.getIoAliasesAttr()) {
       add_default_attr("io_aliases", builder.getArrayAttr({}));
     }
@@ -316,7 +319,7 @@ mlir::LogicalResult addDefaultAttrs(
       add_default_attr("donated_input_indices",
                        builder.getDenseI32ArrayAttr({}));
     }
-  } else if constexpr (std::is_same<IfrtOpTy, mlir::func::FuncOp>::value) {
+  } else if constexpr (std::is_same_v<IfrtOpTy, mlir::func::FuncOp>) {
     if (!ifrt_op.getSymVisibilityAttr()) {
       add_default_attr(
           "sym_visibility",
@@ -363,7 +366,7 @@ class IfrtToVifrtOpConverter : public mlir::OpConversionPattern<IfrtOpTy> {
 
     // Special case ops.
     llvm::DenseSet<mlir::StringAttr> already_converted_attrs;
-    if constexpr (std::is_same<IfrtOpTy, CallOp>::value) {
+    if constexpr (std::is_same_v<IfrtOpTy, CallOp>) {
       auto call_op = static_cast<CallOp>(ifrt_op);
       // Convert the callee from SymbolRefAttr to StringAttr so that DCE
       // can remove the atom programs, which have independently legalized to

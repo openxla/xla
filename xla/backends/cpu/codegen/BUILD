@@ -15,7 +15,7 @@
 
 load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
 load("//xla:xla.default.bzl", "xla_cc_test", "xla_internal")
-load("//xla/tsl:tsl.bzl", "internal_visibility", "tsl_copts")
+load("//xla/tsl:tsl.bzl", "if_windows", "internal_visibility", "tsl_copts")
 load(
     "//xla/tsl/platform:build_config_root.bzl",
     "if_llvm_aarch32_available",
@@ -46,15 +46,63 @@ cc_library(
     hdrs = ["builtin_definition_generator.h"],
     copts = tsl_copts(),
     deps = [
-        ":builtin_fp16",
-        ":builtin_pow",
-        "@com_google_absl//absl/base:no_destructor",
-        "@com_google_absl//absl/container:flat_hash_map",
+        ":builtin_symbols",
+        "@com_google_absl//absl/base:config",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/strings:string_view",
         "@llvm-project//llvm:Core",
         "@llvm-project//llvm:OrcJIT",
         "@llvm-project//llvm:OrcShared",
         "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:mlir_c_runner_utils",
+    ],
+)
+
+cc_library(
+    name = "builtin_symbols",
+    srcs = ["builtin_symbols.cc"],
+    hdrs = ["builtin_symbols.h"],
+    copts = tsl_copts(),
+    deps = [
+        ":builtin_atan2",
+        ":builtin_fp16",
+        ":builtin_pow",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/strings:string_view",
+        # Weak fallbacks for __truncsfbf2 and __truncdfbf2. Unlike
+        # mlir_c_runner_utils, it doesn't depend on LLVM.
+        "@llvm-project//mlir:mlir_float16_utils",  # buildcleaner: keep
+        "//xla/backends/cpu/runtime:msan_emulated_tls",
+    ],
+)
+
+xla_cc_test(
+    name = "builtin_symbols_test",
+    srcs = ["builtin_symbols_test.cc"],
+    linkstatic = True,
+    deps = [
+        ":builtin_symbols",
+        "//xla/backends/cpu/runtime:msan_emulated_tls",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "builtin_atan2",
+    srcs = ["builtin_atan2.cc"],
+    hdrs = ["builtin_atan2.h"],
+    deps = ["@com_google_absl//absl/base"],
+)
+
+xla_cc_test(
+    name = "builtin_atan2_test",
+    srcs = ["builtin_atan2_test.cc"],
+    deps = [
+        ":builtin_atan2",
+        "@com_google_absl//absl/base",
+        "@com_google_googletest//:gtest_main",
+        "@tsl//tsl/platform:denormal",
     ],
 )
 
@@ -75,10 +123,32 @@ cc_library(
 )
 
 cc_library(
+    name = "page_committed_memory",
+    srcs = if_windows(
+        ["page_committed_memory_windows.cc"],
+        ["page_committed_memory_default.cc"],
+    ),
+    hdrs = ["page_committed_memory.h"],
+)
+
+xla_cc_test(
+    name = "page_committed_memory_test",
+    srcs = if_windows(
+        ["page_committed_memory_windows_test.cc"],
+        ["page_committed_memory_default_test.cc"],
+    ),
+    deps = [
+        ":page_committed_memory",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "contiguous_section_memory_manager",
     srcs = ["contiguous_section_memory_manager.cc"],
     hdrs = ["contiguous_section_memory_manager.h"],
     deps = [
+        ":page_committed_memory",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@llvm-project//llvm:ExecutionEngine",
@@ -89,6 +159,17 @@ cc_library(
     ],
 )
 
+xla_cc_test(
+    name = "contiguous_section_memory_manager_test",
+    srcs = ["contiguous_section_memory_manager_test.cc"],
+    deps = [
+        ":contiguous_section_memory_manager",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:ExecutionEngine",
+        "@llvm-project//llvm:Support",
+    ],
+)
+
 cc_library(
     name = "cpu_features",
     srcs = ["cpu_features.cc"],
@@ -96,7 +177,6 @@ cc_library(
     deps = [
         "//xla/tsl/platform:logging",
         "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/strings",
         "@llvm-project//llvm:Support",
@@ -137,21 +217,22 @@ cc_library(
     deps = [
         ":kernel_api_ir_builder",
         ":object_buffer_identifier",
-        ":polynomial_approximations",
+        ":target_machine_features",
         "//xla:util",
         "//xla:xla_proto_cc",
         "//xla/backends/cpu:target_machine_options",
+        "//xla/backends/cpu/runtime:msan_emulated_tls",
         "//xla/codegen:intrinsic_lib",
         "//xla/codegen/intrinsic",
         "//xla/codegen/intrinsic:intrinsic_compiler_lib",
         "//xla/service:hlo_module_config",
-        "//xla/service/cpu:backend_config_proto_cc",
         "//xla/service/cpu:cpu_options",
         "//xla/service/cpu:executable_proto_cc",
         "//xla/service/llvm_ir:llvm_util",
         "//xla/tsl/platform:logging",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",
+        "@com_google_absl//absl/base:config",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/log",
@@ -197,7 +278,8 @@ xla_cc_test(
         "//xla:debug_options_flags",
         "//xla:util",
         "//xla/backends/cpu:target_machine_options",
-        "//xla/service/cpu:backend_config_proto_cc",
+        "//xla/codegen/intrinsic/cpp:_cpp_gen_intrinsics",
+        "//xla/service/cpu:cpu_options",
         "//xla/service/cpu:test_header_helper",
         "//xla/service/llvm_ir:llvm_util",
         "//xla/tsl/lib/core:status_test_util",
@@ -233,21 +315,21 @@ cc_library(
         "//xla:status_macros",
         "//xla:util",
         "//xla/backends/cpu/codegen/emitters/ir:xla_cpu",
+        "//xla/backends/cpu/codegen/emitters/transforms:lower_standard_to_llvm_pass",
         "//xla/backends/cpu/codegen/emitters/transforms:passes",
         "//xla/backends/cpu/codegen/tiled/transforms:passes",
+        "//xla/codegen:device_spec",
         "//xla/codegen:ir_printing",
         "//xla/codegen:llvm_kernel_source",
         "//xla/codegen:mlir_kernel_source",
         "//xla/codegen:trace_pass_instrumentation",
         "//xla/codegen/emitters/ir:xla",
         "//xla/codegen/emitters/ir:xla_attrs_inc_gen",
-        "//xla/codegen/emitters/transforms:lower_to_llvm_cpu_pass",
         "//xla/codegen/emitters/transforms:pass_pipelines",
         "//xla/codegen/emitters/transforms:passes",
         "//xla/codegen/xtile/ir:xtile",
         "//xla/codegen/xtile/ir/transforms:passes",
         "//xla/hlo/ir:hlo",
-        "//xla/mlir/tools/mlir_replay/public:compiler_trace_proto_cc",
         "//xla/mlir_hlo",
         "//xla/service:dump",
         "//xla/tsl/framework/mlir:status_scoped_diagnostic_handler",
@@ -364,6 +446,7 @@ xla_cc_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
@@ -392,39 +475,18 @@ cc_library(
 )
 
 cc_library(
-    name = "polynomial_approximations",
-    srcs = ["polynomial_approximations.cc"],
-    hdrs = ["polynomial_approximations.h"],
-    deps = [
-        ":vector_ir_builder",
-        "//xla:xla_data_proto_cc",
-        "//xla/codegen/intrinsic:string_interner",
-        "//xla/codegen/intrinsic:vec_name_mangler",
-        "//xla/service/llvm_ir:llvm_util",
-        "//xla/tsl/platform:logging",
-        "@com_google_absl//absl/strings:string_view",
-        "@llvm-project//llvm:Analysis",
-        "@llvm-project//llvm:Core",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:TransformUtils",
-    ],
-)
-
-cc_library(
     name = "target_machine_features",
     srcs = ["target_machine_features.cc"],
     hdrs = ["target_machine_features.h"],
     deps = [
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
         "//xla/backends/cpu:alignment",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/log:check",
+        "//xla/codegen:device_spec",
+        "//xla/service/llvm_ir:llvm_type_conversion_util",
         "@com_google_absl//absl/strings",
-        "@llvm-project//llvm:Analysis",
+        "@llvm-project//llvm:MC",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:Target",
-        "@llvm-project//llvm:ir_headers",
+        "@llvm-project//llvm:TargetParser",
     ],
 )
 
@@ -438,6 +500,7 @@ cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/strings:string_view",
+        "@llvm-project//llvm:AArch64CodeGen",  # fixdeps: keep
         "@llvm-project//llvm:ARMCodeGen",  # fixdeps: keep
         "@llvm-project//llvm:ExecutionEngine",
         "@llvm-project//llvm:MC",
@@ -453,26 +516,10 @@ xla_cc_test(
     deps = [
         ":target_machine_features",
         ":target_machine_test_base",
+        "//xla/codegen:device_spec",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_library(
-    name = "vector_ir_builder",
-    srcs = ["vector_ir_builder.cc"],
-    hdrs = ["vector_ir_builder.h"],
-    deps = [
-        ":target_machine_features",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/service/llvm_ir:llvm_util",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/types:span",
-        "@llvm-project//llvm:Core",
-        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:Target",
     ],
 )
 
@@ -489,20 +536,14 @@ cc_library(
         "//xla/hlo/ir:hlo",
         "//xla/service:buffer_assignment",
         "//xla/service:hlo_module_config",
-        "//xla/service/llvm_ir:ir_array",
         "//xla/service/llvm_ir:llvm_util",
-        "//xla/tsl/platform:errors",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:ir_headers",
@@ -517,20 +558,11 @@ xla_cc_test(
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/backends/cpu:alignment",
-        "//xla/hlo/analysis:alias_info",
-        "//xla/hlo/analysis:hlo_ordering",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/parser:hlo_parser",
         "//xla/hlo/testlib:filecheck",
-        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/service:buffer_assignment",
-        "//xla/service:buffer_value",
-        "//xla/service:hlo_module_config",
-        "//xla/service:logical_buffer",
-        "//xla/service/cpu:cpu_executable",
-        "//xla/service/llvm_ir:ir_array",
         "//xla/service/llvm_ir:llvm_util",
-        "//xla/tsl/platform:statusor",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
@@ -624,9 +656,12 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
+        "@llvm-project//llvm:BinaryFormat",
         "@llvm-project//llvm:ExecutionEngine",
+        "@llvm-project//llvm:Object",
         "@llvm-project//llvm:OrcJIT",
         "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:TargetParser",
         "@llvm-project//llvm:ir_headers",
     ],
 )
@@ -778,6 +813,7 @@ py_test(
     tags = [
         "no_oss",
     ],
+    type_checking = False,
     deps = [
         "//third_party/py/numpy",
         "//xla/backends/cpu/testlib",
@@ -827,6 +863,78 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "shared_object_linker",
+    srcs = ["shared_object_linker.cc"],
+    hdrs = ["shared_object_linker.h"],
+    compatible_with = [],
+    visibility = internal_visibility([":friends"]),
+    deps = [
+        ":builtin_symbols",
+        ":ir_compiler",
+        "//xla:util",
+        "//xla/backends/cpu:target_machine_options",
+        "//xla/service/cpu:executable_proto_cc",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/container:btree",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:any_span",
+        "@com_google_absl//absl/types:span",
+        "@llvm-project//lld:Common",
+        "@llvm-project//lld:ELF",  # buildcleaner: keep
+        "@llvm-project//llvm:AllTargetsAsmParsers",  # buildcleaner: keep
+        "@llvm-project//llvm:Object",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:Target",
+        "@llvm-project//llvm:TargetParser",
+        "@llvm-project//llvm:ir_headers",
+        "@tsl//tsl/platform:path",
+    ],
+)
+
+xla_cc_test(
+    name = "shared_object_linker_test",
+    srcs = ["shared_object_linker_test.cc"],
+    deps = [
+        ":builtin_symbols",
+        ":ir_compiler",
+        ":kernel_api_ir_builder",
+        ":shared_object_linker",
+        "//xla/backends/cpu:target_machine_options",
+        "//xla/service/cpu:executable_proto_cc",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:AsmParser",
+        "@llvm-project//llvm:BinaryFormat",
+        "@llvm-project//llvm:MC",
+        "@llvm-project//llvm:Object",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:Target",
+        "@llvm-project//llvm:TargetParser",
+        "@llvm-project//llvm:ir_headers",
+    ],
+)
+
+cc_library(
     name = "symbol_name_util",
     srcs = ["symbol_name_util.cc"],
     hdrs = ["symbol_name_util.h"],
@@ -838,12 +946,58 @@ cc_library(
 )
 
 cc_library(
+    name = "work_dimensions_util",
+    srcs = ["work_dimensions_util.cc"],
+    hdrs = ["work_dimensions_util.h"],
+    deps = [
+        "//xla:shape_util",
+        "//xla:util",
+        "//xla/codegen:hlo_fusion_spec",
+        "//xla/codegen:hlo_fusion_utils",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/utils:hlo_traversal",
+        "//xla/runtime:work_cluster",
+        "//xla/runtime:work_dimensions",
+        "//xla/runtime:work_group",
+        "//xla/runtime:work_item",
+        "//xla/runtime:work_tile_size",
+        "//xla/service/cpu:backend_config_proto_cc",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/numeric:bits",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "work_dimensions_util_test",
+    srcs = ["work_dimensions_util_test.cc"],
+    deps = [
+        ":work_dimensions_util",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/runtime:work_dimensions",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "fusion_emitter",
     srcs = ["fusion_emitter.cc"],
     hdrs = ["fusion_emitter.h"],
     deps = [
         ":kernel_api_ir_builder",
         ":symbol_name_util",
+        ":work_dimensions_util",
         "//xla:shape_util",
         "//xla:status_macros",
         "//xla:util",
@@ -851,8 +1005,8 @@ cc_library(
         "//xla/backends/cpu:alignment",
         "//xla/backends/cpu/codegen/emitters:cpu_fusion_emitters",
         "//xla/backends/cpu/codegen/tiled:tiled_fusion_emitter",
+        "//xla/codegen:device_spec",
         "//xla/codegen:hlo_fusion_spec",
-        "//xla/codegen:ir_emission_utils",
         "//xla/codegen:kernel_definition",
         "//xla/codegen:mlir_kernel_source",
         "//xla/codegen/emitters:computation_partitioner",
@@ -866,27 +1020,15 @@ cc_library(
         "//xla/codegen/emitters/ir:xla",
         "//xla/codegen/xtile:block_level_parameters",
         "//xla/hlo/ir:hlo",
-        "//xla/hlo/utils:hlo_traversal",
-        "//xla/runtime:work_cluster",
         "//xla/runtime:work_dimensions",
-        "//xla/runtime:work_group",
-        "//xla/runtime:work_item",
-        "//xla/runtime:work_tile_size",
         "//xla/service:buffer_assignment",
-        "//xla/service/cpu:backend_config_proto_cc",
         "//xla/service/gpu:backend_configs_cc",
         "//xla/service/llvm_ir:llvm_util",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/numeric:bits",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:FuncDialect",
@@ -906,12 +1048,30 @@ xla_cc_test(
 )
 
 py_test(
+    name = "dot_fusion_test",
+    srcs = ["dot_fusion_test.py"],
+    strict_deps = True,
+    tags = [
+        "no_oss",
+    ],
+    type_checking = False,
+    deps = [
+        "//third_party/py/numpy",
+        "//xla/backends/cpu/testlib",
+        "//xla/codegen/testlib",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
     name = "fusion_emitter_test",
     srcs = ["fusion_emitter_test.py"],
     strict_deps = True,
     tags = [
         "no_oss",
     ],
+    type_checking = False,
     deps = [
         "//third_party/py/numpy",
         "//xla/backends/cpu/testlib",

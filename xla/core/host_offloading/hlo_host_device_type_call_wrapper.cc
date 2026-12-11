@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/core/host_offloading/hlo_host_device_type_call_wrapper.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -32,8 +33,8 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
-#include "tsl/platform/casts.h"
 #include "xla/core/host_offloading/annotate_host_compute_offload.h"
+#include "xla/frontend_attributes.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -42,11 +43,11 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/hlo/pass/hlo_pass_options.h"
 #include "xla/hlo/pass/hlo_pass_registry.h"
+#include "xla/hlo/transforms/call_inliner.h"
 #include "xla/hlo/transforms/offloaded_instruction_wrapper.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/hlo/transforms/simplifiers/tuple_simplifier.h"
 #include "xla/service/call_graph.h"
-#include "xla/service/call_inliner.h"
 #include "xla/service/host_offload_utils.h"
 #include "xla/service/memory_annotations.h"
 #include "xla/service/tuple_util.h"
@@ -54,8 +55,6 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/side_effect_util.h"
 #include "xla/status_macros.h"
-#include "xla/tsl/platform/errors.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -69,14 +68,98 @@ bool IsPassThroughShardingOp(const HloInstruction& instr) {
 }
 
 void RemoveComputeTypeFrontendAttribute(HloInstruction& instr) {
-  FrontendAttributes copy_of_frontend_attributes = instr.frontend_attributes();
-  copy_of_frontend_attributes.mutable_map()->erase(kXlaComputeTypeAttr);
-  instr.set_frontend_attributes(copy_of_frontend_attributes);
+  instr.erase_frontend_attribute(kXlaComputeTypeAttr);
 }
 
 void RemoveComputeTypeFrontendAttribute(HloComputation& computation) {
   for (HloInstruction* instr : computation.instructions()) {
     RemoveComputeTypeFrontendAttribute(*instr);
+  }
+}
+
+// Copies missing `latency_metadata` and `scheduler_hint` frontend attributes
+// from `src` onto `dst`. When copying `scheduler_hint`, also copies `src`'s
+// `scheduler_delay_priority` (replacing any preexisting orphan priority on
+// `dst`), or erases any orphan priority on `dst` if `src` has none. Values are
+// copied verbatim and deliberately not validated here: as for attributes set
+// directly on the call, the readers (e.g., `frontend::GetLatencyMetadataNs`)
+// fail loudly on malformed values.
+void CopyMissingSchedulingFrontendAttributes(const HloInstruction& src,
+                                             HloCallInstruction* dst) {
+  if (!src.has_frontend_attributes()) {
+    return;
+  }
+  if (!dst->has_frontend_attribute(frontend::kXlaLatencyMetadata)) {
+    if (std::optional<std::string> latency =
+            src.get_frontend_attribute(frontend::kXlaLatencyMetadata);
+        latency.has_value()) {
+      dst->set_frontend_attribute(frontend::kXlaLatencyMetadata, *latency);
+    }
+  }
+  if (dst->has_frontend_attribute(frontend::kXlaSchedulerHint)) {
+    return;
+  }
+  std::optional<std::string> hint =
+      src.get_frontend_attribute(frontend::kXlaSchedulerHint);
+  if (!hint.has_value()) {
+    return;
+  }
+  dst->set_frontend_attribute(frontend::kXlaSchedulerHint, *hint);
+  if (std::optional<std::string> priority =
+          src.get_frontend_attribute(frontend::kXlaSchedulerDelayPriority);
+      priority.has_value()) {
+    dst->set_frontend_attribute(frontend::kXlaSchedulerDelayPriority,
+                                *priority);
+  } else {
+    dst->erase_frontend_attribute(frontend::kXlaSchedulerDelayPriority);
+  }
+}
+
+// Fills any missing scheduling frontend attributes on `call_instr` from the
+// instructions it wraps (including nested control-flow computations), so
+// annotations carried by wrapped ops survive onto the host call and its
+// downstream async-start/async-done pair even when the offloaded computation's
+// root (e.g., a `get-tuple-element` or pass-through `Sharding` custom call)
+// carries none. Searches computations in BFS order, visiting each computation's
+// instructions in reverse post-order (consumer before producer) so precedence
+// is independent of whether the call was inlined. Existing `latency_metadata`
+// and `scheduler_hint` attributes on `call_instr` are preserved, and the first
+// match wins for each missing attribute rather than combining values across
+// ops.
+void AddMissingSchedulingFrontendAttributes(HloCallInstruction* call_instr) {
+  auto missing_any = [&]() {
+    return !call_instr->has_frontend_attribute(frontend::kXlaLatencyMetadata) ||
+           !call_instr->has_frontend_attribute(frontend::kXlaSchedulerHint);
+  };
+  if (!missing_any()) {
+    return;
+  }
+
+  std::vector<const HloComputation*> worklist = {call_instr->to_apply()};
+  absl::flat_hash_set<const HloComputation*> visited = {call_instr->to_apply()};
+  auto enqueue_control_flow = [&](const HloInstruction& instr) {
+    if (GetInstructionCallContext(instr.opcode()) !=
+        CallContext::kControlFlow) {
+      return;
+    }
+    for (const HloComputation* called : instr.called_computations()) {
+      if (visited.insert(called).second) {
+        worklist.push_back(called);
+      }
+    }
+  };
+
+  for (size_t i = 0; i < worklist.size(); ++i) {
+    const HloComputation* comp = worklist[i];
+    std::vector<HloInstruction*> post_order = comp->MakeInstructionPostOrder();
+    for (auto it = post_order.rbegin(); it != post_order.rend(); ++it) {
+      const HloInstruction* instr = *it;
+      CopyMissingSchedulingFrontendAttributes(*instr, call_instr);
+      if (!missing_any()) {
+        return;
+      }
+      enqueue_control_flow(*instr);
+    }
   }
 }
 
@@ -155,6 +238,7 @@ absl::StatusOr<bool> OffloadHostInstructions(
           offloader_util::RecursivelyClearComputeTypeFrontendAttribute(
               called_computation));
     }
+    AddMissingSchedulingFrontendAttributes(instr_call);
 
     modified = true;
   }
@@ -167,13 +251,12 @@ std::string GetDevicePlacement(const HloInstruction* instr) {
       << "Input " << instr->name() << " must be a device placement annotation";
   CHECK(instr->has_frontend_attributes())
       << "Input " << instr->name() << " must have frontend attributes";
-  const auto& frontend_attribute_map = instr->frontend_attributes().map();
-  auto buffer_placement_it =
-      frontend_attribute_map.find(kXlaBufferPlacementAttr);
-  CHECK(buffer_placement_it != frontend_attribute_map.end())
+  std::optional<std::string> buffer_placement =
+      instr->get_frontend_attribute(kXlaBufferPlacementAttr);
+  CHECK(buffer_placement.has_value())
       << "Input " << instr->name()
       << " must have a buffer placement frontend attribute";
-  return buffer_placement_it->second;
+  return *std::move(buffer_placement);
 }
 
 absl::flat_hash_set<HloInstruction*> CollectAllowedDevicePlacementAnnotations(
@@ -342,9 +425,10 @@ absl::StatusOr<bool> MoveAnnotationsToCallerTuple(
     CHECK_EQ(root_operand->operand_count(), 1)
         << "A device placement annotation must have exactly one operand.";
 
-    // Clone the annotation to each of the callers.
-    for (HloInstruction* caller_instruction :
-         host_computation->caller_instructions()) {
+    // Clone the annotation to each of the callers in deterministic order.
+    auto callers = host_computation->caller_instructions();
+    absl::c_sort(callers, HloPtrComparator{});
+    for (HloInstruction* caller_instruction : callers) {
       HloComputation* caller_computation = caller_instruction->parent();
       for (HloInstruction* caller_user_gte : caller_instruction->users()) {
         if (caller_user_gte->opcode() != HloOpcode::kGetTupleElement) {
@@ -385,9 +469,10 @@ absl::StatusOr<bool> MoveAnnotationToCallerNonTuple(
   CHECK_EQ(root_instr->operand_count(), 1)
       << "A device placement annotation must have exactly one operand.";
 
-  // Clone the annotation to each of the callers.
-  for (HloInstruction* caller_instruction :
-       host_computation->caller_instructions()) {
+  // Clone the annotation to each of the callers in deterministic order.
+  auto callers = host_computation->caller_instructions();
+  absl::c_sort(callers, HloPtrComparator{});
+  for (HloInstruction* caller_instruction : callers) {
     HloComputation* caller_computation = caller_instruction->parent();
     ABSL_RETURN_IF_ERROR(
         CloneAnnotationToDestination(caller_computation, caller_instruction,
@@ -440,16 +525,11 @@ absl::StatusOr<bool> RemoveDevicePlacementAnnotationsFromHostComputations(
     // Check if this computation is a host computation.
     for (const HloInstruction* caller_instruction :
          computation->caller_instructions()) {
-      if (caller_instruction->has_frontend_attributes()) {
-        FrontendAttributes frontend_attributes =
-            caller_instruction->frontend_attributes();
-        if (frontend_attributes.map().contains(kXlaComputeTypeAttr) &&
-            frontend_attributes.map().at(kXlaComputeTypeAttr) ==
-                kXlaComputeTypeHost) {
-          // The computation is a host computation.
-          host_computations.push_back(computation);
-          break;
-        }
+      if (caller_instruction->get_frontend_attribute(kXlaComputeTypeAttr) ==
+          kXlaComputeTypeHost) {
+        // The computation is a host computation.
+        host_computations.push_back(computation);
+        break;
       }
     }
   }

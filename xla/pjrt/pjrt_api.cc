@@ -31,6 +31,7 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/tsl/platform/errors.h"
+#include "xla/tsl/util/no_cfi_call.h"
 
 #if !defined(PLATFORM_WINDOWS)
 #include <dlfcn.h>
@@ -118,7 +119,7 @@ absl::StatusOr<const PJRT_Api*> LoadPjrtPlugin(absl::string_view device_type,
   }
   LOG(INFO) << "GetPjrtApi was found for " << device_type << " at "
             << library_path;
-  const PJRT_Api* api = init_fn();
+  const PJRT_Api* api = tsl::NoCfiCall(init_fn);
   ABSL_RETURN_IF_ERROR(SetPjrtApi(device_type, api));
   return api;
 #endif
@@ -200,8 +201,8 @@ absl::Status InitializePjrtPlugin(absl::string_view device_type) {
   PJRT_Plugin_Initialize_Args args;
   args.struct_size = PJRT_Plugin_Initialize_Args_STRUCT_SIZE;
   args.extension_start = nullptr;
-  RETURN_STATUS_IF_PJRT_ERROR(pjrt_api->PJRT_Plugin_Initialize(&args),
-                              pjrt_api);
+  RETURN_STATUS_IF_PJRT_ERROR(
+      tsl::NoCfiCall(pjrt_api->PJRT_Plugin_Initialize, &args), pjrt_api);
   iter->second.second = true;
   return absl::OkStatus();
 }

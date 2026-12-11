@@ -15,7 +15,6 @@ limitations under the License.
 
 #ifndef XLA_CODEGEN_XTILE_IR_XTILE_OPS
 #define XLA_CODEGEN_XTILE_IR_XTILE_OPS
-include "mlir/Dialect/Bufferization/IR/BufferizableOpInterface.td"
 include "mlir/Interfaces/CallInterfaces.td"
 include "mlir/Interfaces/ControlFlowInterfaces.td"
 include "mlir/Interfaces/FunctionInterfaces.td"
@@ -33,16 +32,7 @@ class XTile_Op<string mnemonic, list<Trait> traits = []> :
       Op<XTileDialect, mnemonic, traits> {
 }
 
-def TiledBufferInterface : OpInterface<"TiledBufferInterface",
-    [DeclareOpInterfaceMethods<BufferizableOpInterface,
-      ["bufferizesToMemoryRead",
-       "bufferizesToMemoryWrite",
-       "bufferizesToAllocation",
-       "getAliasingValues",
-       "getAliasingOpOperands",
-       "isWritable",
-       "bufferize"]>
-    ]> {
+def TiledBufferInterface : OpInterface<"TiledBufferInterface"> {
   let description = [{
 
   }];
@@ -98,8 +88,8 @@ def EntryFuncOp : XTile_Op<"entry_func", [
       `(io_buffers..., scratch_buffers..., signal_buffer, rank, tile_id)`
     For example, on 2 GPUs with 1 input, 1 output, and 1 scratch table:
       `(%in: memref<8xf32>, %out: memref<8xf32>, %scratch: memref<2xi64>, %signal: memref<2xi64>, %rank: index, %tile_id: index)`
-    Here `%scratch` and `%signal` are `memref<2xi64>` tables holding one
-    64-bit device address per GPU. `signal_buffer` and `rank` always come
+    Here `%signal` holds 2 GPU addresses (`memref<2xi64>`); `%scratch` holds
+    2 or `k * 2` entries (flat tables). `signal_buffer` and `rank` always come
     together, and `scratch_buffers` are only allowed when both are present.
   }];
 
@@ -182,7 +172,7 @@ def EntryFuncOp : XTile_Op<"entry_func", [
       return sliceInputOutputBuffers(getArgumentTypes());
     }
 
-    // Peer scratch pointer tables (one memref<Nxi64> per scratch workspace).
+    // Peer scratch tables (memref<Nxi64> or memref<k*Nxi64> flat tables).
     mlir::ArrayRef<mlir::BlockArgument> getScratchBuffers() {
       return sliceScratchBuffers<mlir::BlockArgument>(getBody().getArguments());
     }
@@ -276,6 +266,150 @@ def SelectBufferOp : XTile_Op<"select_buffer", [Pure]> {
   let assemblyFormat = [{
     $source `[` $replica_id `]` (`offset` $offset^)? `:` type($source) `->` type($result) attr-dict
   }];
+  let hasVerifier = 1;
+}
+
+def KernelEpochOp : XTile_Op<"kernel_epoch", [
+    HasParent<"EntryFuncOp">, MemoryEffects<[MemRead, MemWrite]>]> {
+  let summary = "Returns the launch epoch of this program (starts at 1).";
+  let description = [{
+    Returns the launch number: 1 on the first launch, 2 on the second, and so on.
+
+    Example with read_barrier_slot and 2 barriers:
+      launch 1: the barriers write 1 * 2 + 0 = 2, then 1 * 2 + 1 = 3, into this
+                block's slot
+      launch 2: reads 3, so epoch = 3 / 2 + 1 = 2
+
+    - With read_barrier_slot: read back the last value the barriers wrote to
+      this block's own slot, divide by the number of barriers, and add 1.
+      - Only set it when no other GPU writes this GPU's slot. Consumer-symmetric
+        barriers break this (see triton_xla.block_barrier).
+    - Without it: each block keeps its own counter after the barrier slots, at
+      signal_buffers[rank][num_blocks * world_size + pid], and adds 1 to it.
+    - Emitted once, at the start of the entry function.
+    - Reads and writes memory, so the op itself (not its operands) carries the
+      memory effects.
+
+    Examples (2 GPUs):
+
+    ```mlir
+    %e = xtile.kernel_epoch %signal, %rank, %pid <read_barrier_slot> : memref<2xi64>  // read slot
+    %e = xtile.kernel_epoch %signal, %rank, %pid : memref<2xi64>                      // tail counter
+    ```
+  }];
+  let arguments = (ins
+    MemRefRankOf<[I64], [1]>:$signal_buffers,
+    Index:$rank,
+    Index:$pid,
+    UnitAttr:$read_barrier_slot
+  );
+  let results = (outs Index:$epoch);
+  let assemblyFormat = [{
+    $signal_buffers `,` $rank `,` $pid prop-dict attr-dict `:`
+    type($signal_buffers)
+  }];
+  let hasVerifier = 1;
+}
+
+def BarrierOp : XTile_Op<"barrier"> {
+  let summary = "Syncs this program with the matching programs on peer GPUs.";
+  let description = [{
+    Signals matching programs on peer GPUs and waits for their signals so
+    earlier writes are visible to peers after the barrier. Mirrors
+    `triton_xla.block_barrier`; `world_size` is the size of `signal_buffers`.
+
+    The signal value is `epoch * num_barriers + barrier_index`, where `epoch`
+    comes from `xtile.kernel_epoch`, each barrier takes the next index
+    (0, 1, ...), and `num_barriers` is the largest index in the entry function
+    plus 1. For example, with 2 barriers the first launch signals 2, 3 and the
+    second launch signals 4, 5. Signals are 32-bit, so `barrier_index` is below
+    INT32_MAX (so `num_barriers` fits in i32) and `signal_stride * world_size`
+    must fit in i32.
+
+    `barrier_mode` picks the peers (full rules on `triton_xla.block_barrier`):
+    - `symmetric`: `pid` syncs with `pid` on every GPU (`signal_slot` omitted,
+      `signal_stride = 0`).
+    - `consumer_symmetric`, `producer_symmetric`, `pairwise_symmetric`:
+      programs `signal_stride` apart share a tile, identified by `signal_slot`
+      in `[0, world_size)` (`signal_stride > 0` and `signal_slot` required).
+
+    May sit in nested regions (not inside loops, since `barrier_index` is
+    static) and must use the entry function's signal buffer and rank. Barriers
+    on the same program cannot mix `pairwise_symmetric` or `consumer_symmetric`
+    with another mode or a different `signal_stride`. Declares no memory
+    effects (MLIR assumes unknown effects).
+
+    Example (2 GPUs):
+
+    ```mlir
+    xtile.barrier %signal, %rank, %epoch, %slot <barrier_mode =
+        pairwise_symmetric, signal_stride = 8, barrier_index = 0>
+        : memref<2xi64>
+    ```
+  }];
+  let arguments = (ins
+    MemRefRankOf<[I64], [1]>:$signal_buffers,
+    Index:$rank,
+    Index:$epoch,
+    Optional<Index>:$signal_slot,
+    XTile_BarrierModeAttr:$barrier_mode,
+    DefaultValuedOptionalAttr<ConfinedAttr<I32Attr, [IntNonNegative]>, "0">:
+        $signal_stride,
+    ConfinedAttr<I32Attr, [IntNonNegative, IntMaxValue<2147483646>]>:
+        $barrier_index
+  );
+  let results = (outs);
+  let assemblyFormat = [{
+    $signal_buffers `,` $rank `,` $epoch (`,` $signal_slot^)? prop-dict
+    attr-dict `:` type($signal_buffers)
+  }];
+  let hasVerifier = 1;
+}
+
+def PhaseOp : XTile_Op<"phase", [
+    HasParent<"EntryFuncOp">, NoTerminator, RecursiveMemoryEffects,
+    SingleBlock]> {
+  let summary = "One phase of a kernel that runs in stages.";
+  let description = [{
+    Holds the ops of one phase of a staged kernel. Phases pass data to each
+    other only through memory. An `xtile.barrier` goes between two phases when
+    the later one reads what the earlier one wrote on a peer GPU; it orders
+    memory only between the programs synced by its `barrier_mode`.
+
+    Only programs with a pid in `[pid_offset, pid_offset + num_pids)` run the
+    body. The block argument is the phase-local pid, `pid - pid_offset`. For
+    example, with `pid_offset = 8` and `num_pids = 4`, pids in `[8, 12)` run
+    with local pids in `[0, 4)` (e.g., pid `10` gets local pid `2`), while
+    pids in `[0, 8)` and `[12, grid_size)` skip it.
+
+    The body may use values defined above it (buffers, rank, epoch), but it
+    should use the block argument instead of the entry function's pid. Phases
+    sit directly in the entry function, so they never nest. Lowering always
+    inlines the body.
+
+    `output_tiles` (one tile per root) and `num_tiles_per_pid` (tiles per pid
+    in this phase) record the tiling of a tiled phase; both are omitted on
+    barrier phases.
+
+    Example:
+
+    ```mlir
+    xtile.phase <pid_offset = 0, num_pids = 4, output_tiles = [array<i64: 16>], num_tiles_per_pid = 2> {
+    ^bb0(%local_pid: index):
+      ...
+    }
+    ```
+  }];
+  let arguments = (ins
+    ConfinedAttr<I32Attr, [IntNonNegative]>:$pid_offset,
+    ConfinedAttr<I32Attr, [IntPositive]>:$num_pids,
+    OptionalAttr<TypedArrayAttrBase<DenseI64ArrayAttr,
+        "list of tile sizes, one per root">>:$output_tiles,
+    OptionalAttr<ConfinedAttr<I64Attr, [IntPositive]>>:$num_tiles_per_pid
+  );
+  let results = (outs);
+  let regions = (region SizedRegion<1>:$region);
+  let assemblyFormat = "prop-dict $region attr-dict";
   let hasVerifier = 1;
 }
 

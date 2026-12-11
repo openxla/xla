@@ -19,10 +19,12 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_join.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
 #include "xla/shape.h"
@@ -71,7 +73,6 @@ class ShapeTracker {
   // transformations chains can result in the same input/output elements
   // mapping. In this case, this operator will return false.
   bool operator==(const ShapeTracker& other) const;
-  bool operator!=(const ShapeTracker& other) const { return !(*this == other); }
 
   // Sets the element type of input/output shapes.
   void SetElementType(PrimitiveType element_type);
@@ -91,6 +92,68 @@ class ShapeTracker {
   const xla::Shape& input_shape() const { return input_shape_; }
   const xla::Shape& output_shape() const { return output_shape_; }
 
+  // Shape transformations that the tracker records. Each step is applied to
+  // the result of the previous one.
+  struct Reshape {
+    // Target dimensions.
+    std::vector<int64_t> dimensions;
+
+    friend bool operator==(const Reshape&, const Reshape&) = default;
+    template <typename Sink>
+    friend void AbslStringify(Sink& sink, const Reshape& step) {
+      sink.Append("Reshape[");
+      sink.Append(absl::StrJoin(step.dimensions, ","));
+      sink.Append("]");
+    }
+  };
+  struct Transpose {
+    // As in HloTransposeInstruction: output dimension `i` is input dimension
+    // `permutation[i]`.
+    std::vector<int64_t> permutation;
+
+    friend bool operator==(const Transpose&, const Transpose&) = default;
+    template <typename Sink>
+    friend void AbslStringify(Sink& sink, const Transpose& step) {
+      sink.Append("Transpose[");
+      sink.Append(absl::StrJoin(step.permutation, ","));
+      sink.Append("]");
+    }
+  };
+  struct Broadcast {
+    // Target dimensions.
+    std::vector<int64_t> dimensions;
+    // Maps each operand dimension to its index in `dimensions` (matching
+    // HloBroadcastInstruction::dimensions()).
+    std::vector<int64_t> broadcast_dimensions;
+
+    friend bool operator==(const Broadcast&, const Broadcast&) = default;
+    template <typename Sink>
+    friend void AbslStringify(Sink& sink, const Broadcast& step) {
+      sink.Append("Broadcast[");
+      sink.Append(absl::StrJoin(step.dimensions, ","));
+      sink.Append("]{");
+      sink.Append(absl::StrJoin(step.broadcast_dimensions, ","));
+      sink.Append("}");
+    }
+  };
+  // Collapses dimensions (the formal inverse of a broadcast).
+  struct Reduce {
+    // Sorted indices of the dimensions to collapse.
+    std::vector<int64_t> dimensions;
+
+    friend bool operator==(const Reduce&, const Reduce&) = default;
+    template <typename Sink>
+    friend void AbslStringify(Sink& sink, const Reduce& step) {
+      sink.Append("Reduce[");
+      sink.Append(absl::StrJoin(step.dimensions, ","));
+      sink.Append("]");
+    }
+  };
+  using Step = std::variant<Reshape, Transpose, Broadcast, Reduce>;
+
+  // Appends `step`, which is applied to the current output.
+  absl::Status Append(const Step& step);
+
   // Appends operations to the tracker.
   absl::Status AppendTranspose(absl::Span<const int64_t> permutation);
   absl::Status AppendReshape(absl::Span<const int64_t> dimensions);
@@ -107,6 +170,9 @@ class ShapeTracker {
                                absl::Span<const int64_t> broadcast_dimensions);
   // Collapses the specified output dimensions (formal inverse of broadcast).
   absl::Status AppendReduce(absl::Span<const int64_t> dimensions_to_reduce);
+  // Appends a transpose from the logical order of `shape` to its physical
+  // major-to-minor order. No-op if `shape` has no layout.
+  absl::Status AppendLogicalToPhysical(const xla::Shape& shape);
 
   // Appends operation represented by the HLO instruction.
   // Supports transpose, reshape, bitcast, and broadcast.
@@ -129,6 +195,9 @@ class ShapeTracker {
   // whose result matches the current `input_shape()`.
   absl::Status PrependReduce(absl::Span<const int64_t> dimensions,
                              absl::Span<const int64_t> dimensions_to_reduce);
+  // Prepends a transpose from the physical major-to-minor order of `shape` to
+  // its logical order. No-op if `shape` has no layout.
+  absl::Status PrependPhysicalToLogical(const xla::Shape& shape);
 
   // Concatenates another ShapeTracker to this one.
   absl::Status ConcatenateFrom(const ShapeTracker& other);
@@ -180,19 +249,6 @@ class ShapeTracker {
   absl::StatusOr<HloInstruction*> ToInstructionChain(
       HloInstruction* inst, bool avoid_combining_reshapes = true) const;
 
-  struct Step {
-    enum class Type { kReshape, kTranspose, kBroadcast, kReduce };
-    Type type;
-    // For kReshape: target shape dimensions.
-    // For kTranspose: permutation of dimensions.
-    // For kBroadcast: target shape dimensions.
-    // For kReduce: sorted dimension indices to collapse.
-    std::vector<int64_t> dimensions;
-    // For kBroadcast: maps each operand dimension to its index in `dimensions`
-    // (matching HloBroadcastInstruction::dimensions()). Empty for other steps.
-    std::vector<int64_t> broadcast_dimensions = {};
-  };
-
   // Returns the sequence of simplified steps represented by this tracker.
   std::vector<Step> GetSteps(bool avoid_combining_reshapes = true) const;
 
@@ -209,6 +265,11 @@ class ShapeTracker {
 
  private:
   struct SlicePropagationResult;
+
+  // Prepends `step`, which is applied to a tensor with dimensions `input_dims`
+  // and has to produce the current input dimensions. Leaves the tracker
+  // unchanged on error.
+  absl::Status Prepend(const Step& step, absl::Span<const int64_t> input_dims);
 
   absl::StatusOr<std::vector<BufferView>> UnflattenOutputDimensions();
   static void TryFoldProjections(std::vector<BufferView>& projections);
@@ -301,12 +362,7 @@ class ShapeTracker::BufferView {
     return strides_.size() == 1 && strides_[0] == 1 && extents_[0] == 1 &&
            collapsed_strides_.empty();
   }
-  bool operator==(const BufferView& other) const {
-    return strides_ == other.strides_ && extents_ == other.extents_ &&
-           collapsed_strides_ == other.collapsed_strides_ &&
-           collapsed_extents_ == other.collapsed_extents_;
-  }
-  bool operator!=(const BufferView& other) const { return !(*this == other); }
+  friend bool operator==(const BufferView&, const BufferView&) = default;
   absl::Span<const int64_t> strides() const { return strides_; }
   absl::Span<const int64_t> extents() const { return extents_; }
   absl::Span<const int64_t> collapsed_strides() const {

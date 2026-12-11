@@ -42,7 +42,7 @@ struct MosaicSerdePass : public jaxlib::mlir::Pass<MosaicSerdePass, ModuleOp> {
 
   // When this is bumped, we should file a TODO to update the forward-compatible
   // version in tpu_custom_call.py in a month!
-  static constexpr int kVersion = 20;
+  static constexpr int kVersion = 22;
 
   MosaicSerdePass() = default;
 
@@ -62,7 +62,7 @@ struct MosaicSerdePass : public jaxlib::mlir::Pass<MosaicSerdePass, ModuleOp> {
     return *this;
   }
 
-  void runOnOperation();
+  void runOnOperation() override;
 
  protected:
   ::mlir::Pass::Option<bool> serialize{*this, "serialize", llvm::cl::desc("")};

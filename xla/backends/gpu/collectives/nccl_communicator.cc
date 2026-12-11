@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -27,6 +28,7 @@ limitations under the License.
 
 #include "absl/base/casts.h"
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/functional/function_ref.h"
@@ -34,6 +36,8 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
@@ -41,6 +45,7 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "third_party/gpus/cuda/include/cuda.h"
+#include "third_party/gpus/cuda/include/driver_types.h"
 #include "xla/backends/gpu/collectives/cancellation_token.h"
 #include "xla/backends/gpu/collectives/gpu_collectives.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
@@ -50,6 +55,7 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/nccl_symmetric_memory.h"
 #include "xla/backends/gpu/collectives/nccl_types.h"
 #include "xla/backends/gpu/collectives/single_threaded_executor.h"
+#include "xla/backends/gpu/runtime/ffi_kernel_registry.h"
 #include "xla/backends/gpu/runtime/multi_gpu_barrier.h"
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/rank_id.h"
@@ -60,9 +66,13 @@ limitations under the License.
 #include "xla/future.h"
 #include "xla/primitive_util.h"
 #include "xla/stream_executor/command_buffer.h"
+#include "xla/stream_executor/cuda/cuda_event.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/event.h"
+#include "xla/stream_executor/gpu/multi_gpu_barrier_kernel.h"
 #include "xla/stream_executor/kernel_args.h"
 #include "xla/stream_executor/memory_allocation.h"
+#include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/concurrency/executor.h"
@@ -97,10 +107,13 @@ int GetRuntimeNcclVersion() {
 }
 
 // Builds a per-collective configuration that disables symmetric kernels and
-// Copy Engine (CE) paths when buffers are not in the collective memory space.
-// `allow_alg_selection` should be false for collectives like AlltoAll that do
-// not have entries in NCCL's algorithm registry and lower to P2P Send/Recv when
-// CE is not used.
+// Copy Engine (CE) paths when buffers are not in the collective memory space,
+// or when a launch completion event is attached (since CE does not record it).
+// Note: if the NCCL_CTA_POLICY env var forces Zero-CTA, NCCL ignores per-call
+// `config.CTAPolicy` and may route AllGather/AlltoAll via CE; see
+// `SupportsLaunchCompletion()`. `allow_alg_selection` should be false for
+// collectives like AlltoAll that do not have entries in NCCL's algorithm
+// registry and lower to P2P Send/Recv when CE is not used.
 ncclCollConfig_t MakeNonCollectiveMemoryConfig(
     bool allow_alg_selection = true) {
   ncclCollConfig_t config = NCCL_COLLCONFIG_INITIALIZER;
@@ -113,14 +126,25 @@ ncclCollConfig_t MakeNonCollectiveMemoryConfig(
 }
 #endif  // NCCL_VERSION_CODE >= 23200
 
+cudaEvent_t LaunchCompletionEvent(const Communicator::Executor& executor) {
+  se::Event* event =
+      absl::down_cast<const GpuCollectives::Executor&>(executor).launch_event();
+  return event == nullptr
+             ? nullptr
+             : absl::down_cast<se::gpu::CudaEvent*>(event)->GetHandle();
+}
+
 ncclResult_t LaunchNcclAllReduce(const void* sendbuff, void* recvbuff,
                                  size_t count, ncclDataType_t datatype,
                                  ncclRedOp_t op, ncclComm_t comm,
                                  CUstream stream,
-                                 [[maybe_unused]] bool disable_rma) {
+                                 [[maybe_unused]] bool disable_rma,
+                                 [[maybe_unused]] cudaEvent_t launch_event) {
 #if NCCL_VERSION_CODE >= 23200
-  if (disable_rma && GetRuntimeNcclVersion() >= 23200) {
+  if ((disable_rma || launch_event != nullptr) &&
+      GetRuntimeNcclVersion() >= 23200) {
     ncclCollConfig_t config = MakeNonCollectiveMemoryConfig();
+    config.launchCompletionEvent = launch_event;
     return ncclAllReduceConfig(sendbuff, recvbuff, count, datatype, op, comm,
                                stream, &config);
   }
@@ -131,10 +155,13 @@ ncclResult_t LaunchNcclAllReduce(const void* sendbuff, void* recvbuff,
 ncclResult_t LaunchNcclBroadcast(const void* sendbuff, void* recvbuff,
                                  size_t count, ncclDataType_t datatype,
                                  int root, ncclComm_t comm, CUstream stream,
-                                 [[maybe_unused]] bool disable_rma) {
+                                 [[maybe_unused]] bool disable_rma,
+                                 [[maybe_unused]] cudaEvent_t launch_event) {
 #if NCCL_VERSION_CODE >= 23200
-  if (disable_rma && GetRuntimeNcclVersion() >= 23200) {
+  if ((disable_rma || launch_event != nullptr) &&
+      GetRuntimeNcclVersion() >= 23200) {
     ncclCollConfig_t config = MakeNonCollectiveMemoryConfig();
+    config.launchCompletionEvent = launch_event;
     return ncclBroadcastConfig(sendbuff, recvbuff, count, datatype, root, comm,
                                stream, &config);
   }
@@ -146,10 +173,13 @@ ncclResult_t LaunchNcclReduce(const void* sendbuff, void* recvbuff,
                               size_t count, ncclDataType_t datatype,
                               ncclRedOp_t op, int root, ncclComm_t comm,
                               CUstream stream,
-                              [[maybe_unused]] bool disable_rma) {
+                              [[maybe_unused]] bool disable_rma,
+                              [[maybe_unused]] cudaEvent_t launch_event) {
 #if NCCL_VERSION_CODE >= 23200
-  if (disable_rma && GetRuntimeNcclVersion() >= 23200) {
+  if ((disable_rma || launch_event != nullptr) &&
+      GetRuntimeNcclVersion() >= 23200) {
     ncclCollConfig_t config = MakeNonCollectiveMemoryConfig();
+    config.launchCompletionEvent = launch_event;
     return ncclReduceConfig(sendbuff, recvbuff, count, datatype, op, root, comm,
                             stream, &config);
   }
@@ -158,14 +188,16 @@ ncclResult_t LaunchNcclReduce(const void* sendbuff, void* recvbuff,
                     stream);
 }
 
-ncclResult_t LaunchNcclReduceScatter(const void* sendbuff, void* recvbuff,
-                                     size_t recvcount, ncclDataType_t datatype,
-                                     ncclRedOp_t op, ncclComm_t comm,
-                                     CUstream stream,
-                                     [[maybe_unused]] bool disable_rma) {
+ncclResult_t LaunchNcclReduceScatter(
+    const void* sendbuff, void* recvbuff, size_t recvcount,
+    ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm, CUstream stream,
+    [[maybe_unused]] bool disable_rma,
+    [[maybe_unused]] cudaEvent_t launch_event) {
 #if NCCL_VERSION_CODE >= 23200
-  if (disable_rma && GetRuntimeNcclVersion() >= 23200) {
+  if ((disable_rma || launch_event != nullptr) &&
+      GetRuntimeNcclVersion() >= 23200) {
     ncclCollConfig_t config = MakeNonCollectiveMemoryConfig();
+    config.launchCompletionEvent = launch_event;
     return ncclReduceScatterConfig(sendbuff, recvbuff, recvcount, datatype, op,
                                    comm, stream, &config);
   }
@@ -177,10 +209,13 @@ ncclResult_t LaunchNcclReduceScatter(const void* sendbuff, void* recvbuff,
 ncclResult_t LaunchNcclAllGather(const void* sendbuff, void* recvbuff,
                                  size_t sendcount, ncclDataType_t datatype,
                                  ncclComm_t comm, CUstream stream,
-                                 [[maybe_unused]] bool disable_rma) {
+                                 [[maybe_unused]] bool disable_rma,
+                                 [[maybe_unused]] cudaEvent_t launch_event) {
 #if NCCL_VERSION_CODE >= 23200
-  if (disable_rma && GetRuntimeNcclVersion() >= 23200) {
+  if ((disable_rma || launch_event != nullptr) &&
+      GetRuntimeNcclVersion() >= 23200) {
     ncclCollConfig_t config = MakeNonCollectiveMemoryConfig();
+    config.launchCompletionEvent = launch_event;
     return ncclAllGatherConfig(sendbuff, recvbuff, sendcount, datatype, comm,
                                stream, &config);
   }
@@ -188,36 +223,25 @@ ncclResult_t LaunchNcclAllGather(const void* sendbuff, void* recvbuff,
   return ncclAllGather(sendbuff, recvbuff, sendcount, datatype, comm, stream);
 }
 
-#if NCCL_VERSION_CODE >= 22800
 ncclResult_t LaunchNcclAllToAll(const void* sendbuff, void* recvbuff,
                                 size_t count, ncclDataType_t datatype,
                                 ncclComm_t comm, CUstream stream,
-                                [[maybe_unused]] bool disable_rma) {
+                                [[maybe_unused]] bool disable_rma,
+                                [[maybe_unused]] cudaEvent_t launch_event) {
 #if NCCL_VERSION_CODE >= 23200
-  if (disable_rma && GetRuntimeNcclVersion() >= 23200) {
+  if ((disable_rma || launch_event != nullptr) &&
+      GetRuntimeNcclVersion() >= 23200) {
     ncclCollConfig_t config =
         MakeNonCollectiveMemoryConfig(/*allow_alg_selection=*/false);
+    config.launchCompletionEvent = launch_event;
     return ncclAlltoAllConfig(sendbuff, recvbuff, count, datatype, comm, stream,
                               &config);
   }
 #endif
   return ncclAlltoAll(sendbuff, recvbuff, count, datatype, comm, stream);
 }
-#endif  // NCCL_VERSION_CODE >= 22800
-
-void SetDevCommGinConnection(ncclDevCommRequirements& reqs, bool use_gin,
-                             bool gin_connection_full) {
-#if NCCL_VERSION_CODE >= 22907
-  reqs.ginConnectionType = (use_gin && gin_connection_full)
-                               ? NCCL_GIN_CONNECTION_FULL
-                               : NCCL_GIN_CONNECTION_NONE;
-#elif NCCL_VERSION_CODE >= 22900
-  reqs.ginForceEnable = use_gin && gin_connection_full;
-#endif
-}
 
 NcclCapabilities GetCapabilities(std::shared_ptr<NcclCommState> comm_state) {
-#if NCCL_VERSION_CODE >= 22907
   bool support_device_comm = false;
   bool support_one_sided_comm = false;
   bool support_gin = false;
@@ -285,40 +309,19 @@ NcclCapabilities GetCapabilities(std::shared_ptr<NcclCommState> comm_state) {
       /*lsa_size=*/lsa_size,
       /*one_sided_comm_unsupported_reason=*/one_sided_comm_unsupported_reason,
   };
-#elif NCCL_VERSION_CODE >= 22900
-  return {
-      /*supports_device_comm=*/true,
-      /*supports_one_sided_comm=*/false,
-      /*supports_gin=*/false,
-      /*supports_cft=*/false,
-      /*lsa_size=*/std::nullopt,
-      /*one_sided_comm_unsupported_reason=*/
-      absl::StrFormat("NCCL >= 2.29.7 is required (current: %d)",
-                      NCCL_VERSION_CODE),
-  };
-#elif NCCL_VERSION_CODE >= 22800
-  return {
-      /*supports_device_comm=*/true,
-      /*supports_one_sided_comm=*/false,
-      /*supports_gin=*/false,
-      /*supports_cft=*/false,
-      /*lsa_size=*/std::nullopt,
-      /*one_sided_comm_unsupported_reason=*/
-      absl::StrFormat("NCCL >= 2.29.0 is required (current: %d)",
-                      NCCL_VERSION_CODE),
-  };
-#else
-  return {
-      /*supports_device_comm=*/false,
-      /*supports_one_sided_comm=*/false,
-      /*supports_gin=*/false,
-      /*supports_cft=*/false,
-      /*lsa_size=*/std::nullopt,
-      /*one_sided_comm_unsupported_reason=*/
-      absl::StrFormat("NCCL >= 2.29.0 is required (current: %d)",
-                      NCCL_VERSION_CODE),
-  };
-#endif
+}
+
+// Releases a communicator that Create has not published yet. ncclCommAbort
+// stays blocking and completes before it returns. `poll_status` is the
+// caller's poll error, logged if abort fails.
+void AbortUnownedCommunicator(ncclComm_t comm,
+                              const absl::Status& poll_status) {
+  ncclResult_t abort = ncclCommAbort(comm);
+  if (abort != ncclSuccess) {
+    LOG(ERROR) << "Failed to abort NCCL communicator " << comm
+               << " after initialization poll failed: "
+               << ncclGetErrorString(abort) << "; poll status: " << poll_status;
+  }
 }
 
 }  // namespace
@@ -353,6 +356,32 @@ bool NcclCommunicator::SupportsDeviceComm() const {
 
 bool NcclCommunicator::SupportsGin() const {
   return capabilities_.supports_gin;
+}
+
+// Returns true when NCCL_CTA_POLICY forces Zero-CTA execution, which
+// overrides per-call ncclCollConfig_t::CTAPolicy in NCCL and can route
+// AllGather/AlltoAll through Copy Engine without recording launch events.
+bool IsNcclCtaPolicyZeroForced() {
+  const char* policy = std::getenv("NCCL_CTA_POLICY");
+  if (policy == nullptr) {
+    return false;
+  }
+  absl::string_view stripped = absl::StripAsciiWhitespace(policy);
+  return absl::EqualsIgnoreCase(stripped, "zero") ||
+         absl::EqualsIgnoreCase(stripped, "nccl_cta_policy_zero") ||
+         stripped == "2";
+}
+
+// Headers and the soname-loaded library must both have the 2.32 config calls.
+bool NcclCommunicator::SupportsLaunchCompletion() const {
+  static const bool supported = [] {
+    int version = 0;
+    return NCCL_VERSION_CODE >= 23200 &&
+           ncclGetVersion(&version) == ncclSuccess && version >= 23200;
+  }();
+  return supported && !IsNcclCtaPolicyZeroForced() &&
+         stream_executor_->GetDeviceDescription().driver_version() >=
+             se::SemanticVersion{12, 3, 0};
 }
 
 std::optional<int> NcclCommunicator::LsaSize() const {
@@ -408,6 +437,69 @@ NcclCommunicator::CreateSymmetricMemory(se::DeviceAddressBase addr,
       });
 }
 
+absl::StatusOr<std::shared_ptr<SymmetricMemory>>
+NcclCommunicator::AcquireSymmetricMemory(se::DeviceAddressBase addr,
+                                         bool symmetric_window) {
+  // Declared before the lock so that deregistration runs after unlocking.
+  std::shared_ptr<SymmetricMemory> stale;
+  {
+    absl::MutexLock lock(cached_symmetric_memories_mu_);
+    if (cancel_->IsCancelled()) {
+      return FailedPrecondition("NcclCommunicator aborted");
+    }
+    auto it = cached_symmetric_memories_.find(addr.opaque());
+    if (it != cached_symmetric_memories_.end()) {
+      CachedSymmetricMemory& cached = it->second;
+      if (cached.memory->addr() == addr &&
+          cached.symmetric_window == symmetric_window) {
+        return cached.memory;
+      }
+      // NCCL does not allow several windows on the same address, so the stale
+      // window must be deregistered before registering the new one. It can't
+      // be while somebody else still holds it.
+      if (cached.memory.use_count() > 1) {
+        return FailedPrecondition(
+            "Symmetric memory at %p is still in use; cannot re-register it "
+            "with size %d and symmetric_window=%v",
+            addr.opaque(), addr.size(), symmetric_window);
+      }
+      stale = std::move(cached.memory);
+      cached_symmetric_memories_.erase(it);
+    }
+  }
+  stale.reset();
+
+  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<SymmetricMemory> symm,
+                        CreateSymmetricMemory(addr, symmetric_window));
+  // Scoped so `symm` is destroyed outside the lock if cancelled.
+  {
+    absl::MutexLock lock(cached_symmetric_memories_mu_);
+    if (cancel_->IsCancelled()) {
+      return FailedPrecondition("NcclCommunicator aborted");
+    }
+    cached_symmetric_memories_[addr.opaque()] = {symm, symmetric_window};
+  }
+  return symm;
+}
+
+void NcclCommunicator::ReleaseSymmetricMemory(se::DeviceAddressBase addr) {
+  // Declared before the lock so that deregistration runs after unlocking.
+  std::shared_ptr<SymmetricMemory> released;
+  absl::MutexLock lock(cached_symmetric_memories_mu_);
+  if (auto it = cached_symmetric_memories_.find(addr.opaque());
+      it != cached_symmetric_memories_.end()) {
+    released = std::move(it->second.memory);
+    cached_symmetric_memories_.erase(it);
+  }
+}
+
+void NcclCommunicator::ClearCachedSymmetricMemories() {
+  // Declared before the lock so that deregistration runs after unlocking.
+  absl::flat_hash_map<void*, CachedSymmetricMemory> cached;
+  absl::MutexLock lock(cached_symmetric_memories_mu_);
+  cached.swap(cached_symmetric_memories_);
+}
+
 absl::StatusOr<std::unique_ptr<NcclCommunicator>> NcclCommunicator::Create(
     se::StreamExecutor* stream_executor,
     absl::AnyInvocable<absl::StatusOr<ncclComm_t>()> make_comm,
@@ -417,11 +509,14 @@ absl::StatusOr<std::unique_ptr<NcclCommunicator>> NcclCommunicator::Create(
   }
   auto f = [cancel, &make_comm]() -> absl::StatusOr<ncclComm_t> {
     ABSL_ASSIGN_OR_RETURN(ncclComm_t comm, make_comm());
-    if (cancel) {
-      ABSL_RETURN_IF_ERROR(::xla::gpu::PollUntilDone(comm, *cancel));
-    } else {
-      CancellationToken never_cancelled;
-      ABSL_RETURN_IF_ERROR(::xla::gpu::PollUntilDone(comm, never_cancelled));
+    // For a split, make_comm waits for parent completion to publish the child
+    // handle. The child can still be initializing, so wait for its readiness.
+    // No NcclCommunicator owns this comm yet, so a failed poll must abort it
+    // here. ncclCommDestroy can hang while the comm is still ncclInProgress.
+    absl::Status ready = ::xla::gpu::PollUntilDone(comm, *cancel);
+    if (!ready.ok()) {
+      AbortUnownedCommunicator(comm, ready);
+      return ready;
     }
     return comm;
   };
@@ -447,6 +542,8 @@ absl::StatusOr<std::unique_ptr<NcclCommunicator>> NcclCommunicator::Create(
 }
 
 NcclCommunicator::~NcclCommunicator() {
+  ClearCachedSymmetricMemories();
+
   auto f = [this]() -> absl::Status {
     if (comm_ == nullptr) {
       XLA_VLOG_DEVICE(1, stream_executor_->device_ordinal())
@@ -476,7 +573,9 @@ NcclCommunicator::~NcclCommunicator() {
 
     XLA_VLOG_DEVICE(1, stream_executor_->device_ordinal())
         << "Destroy " << description;
-    return XLA_NCCL_STATUS(ncclCommDestroy(comm_->comm));
+    ncclComm_t comm = std::exchange(comm_->comm, nullptr);
+    comm_->num_symmetric_windows = 0;
+    return XLA_NCCL_STATUS(ncclCommDestroy(comm));
   };
 
   if (absl::Status s = Execute(f).Await(); !s.ok()) {
@@ -485,12 +584,70 @@ NcclCommunicator::~NcclCommunicator() {
   }
 }
 
+absl::StatusOr<ncclComm_t> NcclCommunicator::Split(int color, int key,
+                                                   ncclConfig_t config) const {
+  absl::MutexLock lock(comm_->mutex);
+  if (cancel_->IsCancelled()) {
+    return FailedPrecondition("Cannot split an aborted NCCL communicator");
+  }
+  if (comm_->comm == nullptr) {
+    return FailedPrecondition("Cannot split a null NCCL communicator");
+  }
+
+  if (config.blocking) {
+    // A blocking split publishes the child handle before it returns, so no
+    // polling or deferred cleanup is needed.
+    ncclComm_t child = nullptr;
+    XLA_NCCL_RETURN_IF_ERROR(
+        ncclCommSplit(comm_->comm, color, key, &child, &config));
+    return child;
+  }
+
+  // A nonblocking split can publish the child handle after ncclCommSplit
+  // returns. Allocate the output on the heap so it can remain valid if this
+  // method returns an error before completion.
+  auto child = std::make_unique<ncclComm_t>(nullptr);
+  absl::Status status = XLA_NCCL_STATUS(
+      ncclCommSplit(comm_->comm, color, key, child.get(), &config));
+  if (status.ok()) {
+    // Only parent success establishes that the child handle is valid. Abort()
+    // cancels this wait, so a peer that never completes the split cannot
+    // deadlock Abort() on the parent mutex.
+    status = ::xla::gpu::PollUntilDone(comm_->comm, *cancel_);
+  }
+  if (!status.ok()) {
+    // When PollUntilDone returns an error, ncclCommGetAsyncError itself may
+    // have failed. In that case we do not know whether the split completed,
+    // and NCCL might still write to the memory pointed to by `child`.
+    // Leave the output allocated and unread because NCCL may still write
+    // to it.
+    XLA_LOG_DEVICE(WARNING, stream_executor_->device_ordinal())
+        << "Leaking NCCL split output storage after failed split: " << status;
+    (void)child.release();
+    return status;
+  }
+  if (*child == nullptr && color != NCCL_SPLIT_NOCOLOR) {
+    // Parent completion should have published the child handle. Retain the
+    // output conservatively if NCCL violates that completion contract.
+    XLA_LOG_DEVICE(WARNING, stream_executor_->device_ordinal())
+        << "Leaking NCCL split output storage: split reported success but "
+           "the child communicator is null";
+    (void)child.release();
+    return Internal(
+        "NCCL split completed with ncclSuccess, but child communicator is "
+        "null");
+  }
+  // Parent completion publishes the handle. Create() still waits for the
+  // child's readiness before use.
+  return *child;
+}
+
 absl::Status NcclCommunicator::Abort() {
   // By setting the cancellation token all pending collectives scheduled on
   // executor_ will cancel. This will allow the aborting lambda below to run.
   cancel_->Cancel();
 
-  return ExecuteAwait([this]() -> absl::Status {
+  absl::Status status = ExecuteAwait([this]() -> absl::Status {
     XLA_VLOG_DEVICE(1, stream_executor_->device_ordinal())
         << "Abort NCCL communicator: " << *this;
     if (aborted_) {
@@ -500,8 +657,14 @@ absl::Status NcclCommunicator::Abort() {
     // Note that we intentionally don't call PollUntilDone. Once comm_
     // has been aborted, we can no longer safely touch it.
     absl::MutexLock lock(comm_->mutex);
-    return XLA_NCCL_STATUS(ncclCommAbort(comm_->comm));
+    ncclComm_t comm = std::exchange(comm_->comm, nullptr);
+    comm_->num_symmetric_windows = 0;
+    return XLA_NCCL_STATUS(ncclCommAbort(comm));
   });
+
+  ClearCachedSymmetricMemories();
+
+  return status;
 }
 
 absl::Status NcclCommunicator::HealthCheck() const {
@@ -724,7 +887,7 @@ absl::Status NcclCommunicator::LaunchAllReduce(
     ABSL_RETURN_IF_ERROR(XLA_NCCL_STATUS(LaunchNcclAllReduce(
         send_buffer.opaque(), recv_buffer.opaque(), ToNcclCount(dtype, count),
         nccl_dtype, ToNcclReduction(reduction_kind), comm_->comm,
-        AsCudaStream(stream), disable_rma)));
+        AsCudaStream(stream), disable_rma, LaunchCompletionEvent(executor))));
   }
   if (!IsInsideNcclGroupLaunch()) {
     ABSL_RETURN_IF_ERROR(PollUntilDone());
@@ -759,10 +922,10 @@ absl::Status NcclCommunicator::LaunchBroadcast(
                                              .cuda_compute_capability()));
 
     bool disable_rma = !is_rma && comm_->has_symmetric_window();
-    ABSL_RETURN_IF_ERROR(XLA_NCCL_STATUS(
-        LaunchNcclBroadcast(send_buffer.opaque(), recv_buffer.opaque(),
-                            ToNcclCount(dtype, count), nccl_dtype, root.value(),
-                            comm_->comm, AsCudaStream(stream), disable_rma)));
+    ABSL_RETURN_IF_ERROR(XLA_NCCL_STATUS(LaunchNcclBroadcast(
+        send_buffer.opaque(), recv_buffer.opaque(), ToNcclCount(dtype, count),
+        nccl_dtype, root.value(), comm_->comm, AsCudaStream(stream),
+        disable_rma, LaunchCompletionEvent(executor))));
   }
   if (!IsInsideNcclGroupLaunch()) {
     ABSL_RETURN_IF_ERROR(PollUntilDone());
@@ -800,7 +963,7 @@ absl::Status NcclCommunicator::LaunchReduce(
     ABSL_RETURN_IF_ERROR(XLA_NCCL_STATUS(LaunchNcclReduce(
         send_buffer.opaque(), recv_buffer.opaque(), ToNcclCount(dtype, count),
         nccl_dtype, ToNcclReduction(reduction_kind), root.value(), comm_->comm,
-        AsCudaStream(stream), disable_rma)));
+        AsCudaStream(stream), disable_rma, LaunchCompletionEvent(executor))));
   }
   if (!IsInsideNcclGroupLaunch()) {
     ABSL_RETURN_IF_ERROR(PollUntilDone());
@@ -838,7 +1001,7 @@ absl::Status NcclCommunicator::LaunchReduceScatter(
     ABSL_RETURN_IF_ERROR(XLA_NCCL_STATUS(LaunchNcclReduceScatter(
         send_buffer.opaque(), recv_buffer.opaque(), ToNcclCount(dtype, count),
         nccl_dtype, ToNcclReduction(reduction_kind), comm_->comm,
-        AsCudaStream(stream), disable_rma)));
+        AsCudaStream(stream), disable_rma, LaunchCompletionEvent(executor))));
   }
   if (!IsInsideNcclGroupLaunch()) {
     ABSL_RETURN_IF_ERROR(PollUntilDone());
@@ -873,7 +1036,8 @@ absl::Status NcclCommunicator::LaunchAllGather(
     bool disable_rma = !is_rma && comm_->has_symmetric_window();
     ABSL_RETURN_IF_ERROR(XLA_NCCL_STATUS(LaunchNcclAllGather(
         send_buffer.opaque(), recv_buffer.opaque(), ToNcclCount(dtype, count),
-        nccl_dtype, comm_->comm, AsCudaStream(stream), disable_rma)));
+        nccl_dtype, comm_->comm, AsCudaStream(stream), disable_rma,
+        LaunchCompletionEvent(executor))));
   }
   if (!IsInsideNcclGroupLaunch()) {
     ABSL_RETURN_IF_ERROR(PollUntilDone());
@@ -905,6 +1069,13 @@ static std::optional<se::DeviceAddressBase> IsContiguous(
   }
 
   return se::DeviceAddressBase(buffers[0].opaque(), total_size);
+}
+
+bool NcclCommunicator::AllToAllSupportsLaunchCompletion(
+    absl::Span<const se::DeviceAddressBase> send_buffers,
+    absl::Span<const se::DeviceAddressBase> recv_buffers) const {
+  return SupportsLaunchCompletion() && IsContiguous(send_buffers) &&
+         IsContiguous(recv_buffers);
 }
 
 absl::Status NcclCommunicator::LaunchAllToAll(
@@ -962,7 +1133,6 @@ absl::Status NcclCommunicator::LaunchAllToAll(
           dtype, false,
           stream->parent()->GetDeviceDescription().cuda_compute_capability()));
 
-#if NCCL_VERSION_CODE >= 22800
   // If send and receive buffers are contiguous we can use all-to-all API from
   // NCCL directly without launching individual send/recv operations.
   if (send_contiguous && recv_contiguous) {
@@ -972,14 +1142,13 @@ absl::Status NcclCommunicator::LaunchAllToAll(
       XLA_NCCL_RETURN_IF_ERROR(LaunchNcclAllToAll(
           send_contiguous->opaque(), recv_contiguous->opaque(),
           ToNcclCount(dtype, count), nccl_dtype, comm_->comm,
-          AsCudaStream(stream), disable_rma));
+          AsCudaStream(stream), disable_rma, LaunchCompletionEvent(executor)));
     }
     if (!IsInsideNcclGroupLaunch()) {
       ABSL_RETURN_IF_ERROR(PollUntilDone());
     }
     return absl::OkStatus();
   }
-#endif
 
   auto group = [&] {
     for (size_t i = 0; i < send_buffers.size(); ++i) {
@@ -1149,7 +1318,6 @@ absl::Status NcclCommunicator::LaunchPut(se::DeviceAddressBase send_buffer,
     return FailedPrecondition("NcclCommunicator aborted");
   }
 
-#if NCCL_VERSION_CODE >= 22900
   se::Stream* stream = ToStream(executor);
 
   auto& peer_win = absl::down_cast<NcclSymmetricMemory&>(*recv_buffer);
@@ -1165,9 +1333,6 @@ absl::Status NcclCommunicator::LaunchPut(se::DeviceAddressBase send_buffer,
         send_buffer.opaque(), count, ncclInt8, peer.value(), peer_win.win(),
         offset, 0, 0, 0, comm_->comm, AsCudaStream(stream)));
   }
-#else
-  return Unimplemented("Put requires NCCL >= 2.29.0");
-#endif
   if (!IsInsideNcclGroupLaunch()) {
     ABSL_RETURN_IF_ERROR(PollUntilDone());
   }
@@ -1184,7 +1349,6 @@ absl::Status NcclCommunicator::LaunchSignal(RankId peer,
     return FailedPrecondition("NcclCommunicator aborted");
   }
 
-#if NCCL_VERSION_CODE >= 22900
   se::Stream* stream = ToStream(executor);
 
   const auto& nccl_desc = absl::down_cast<const GpuSignalDesc&>(signal_desc);
@@ -1200,9 +1364,6 @@ absl::Status NcclCommunicator::LaunchSignal(RankId peer,
                                         nccl_desc.ctx(), 0, comm_->comm,
                                         AsCudaStream(stream)));
   }
-#else
-  return Unimplemented("Signal requires NCCL >= 2.29.0");
-#endif
   if (!IsInsideNcclGroupLaunch()) {
     ABSL_RETURN_IF_ERROR(PollUntilDone());
   }
@@ -1229,7 +1390,6 @@ absl::Status NcclCommunicator::LaunchWaitSignals(
     return absl::OkStatus();
   }
 
-#if NCCL_VERSION_CODE >= 22900
   se::Stream* stream = ToStream(executor);
 
   std::vector<ncclWaitSignalDesc_t> nccl_descs(peer_wait_descs.size());
@@ -1262,9 +1422,6 @@ absl::Status NcclCommunicator::LaunchWaitSignals(
                                             nccl_descs.data(), comm_->comm,
                                             AsCudaStream(stream)));
   }
-#else
-  return Unimplemented("WaitSignals requires NCCL >= 2.29.0");
-#endif
 
   if (!IsInsideNcclGroupLaunch()) {
     ABSL_RETURN_IF_ERROR(PollUntilDone());
@@ -1293,9 +1450,9 @@ NcclCommunicator::WithCrossDeviceBarrier(Fn&& fn) {
     return FailedPrecondition(
         "Cross device barrier buffers have been released on this communicator");
   }
-  return fn(CrossDeviceBarrierParams{cross_device_barrier_kernel_, num_ranks,
-                                     RankId(current_rank), sym_mem.get(),
-                                     signal_value->address()});
+  return fn(CrossDeviceBarrierParams{
+      cross_device_barrier_kernel_, cross_device_barrier_ffi_kernel_.get(),
+      num_ranks, RankId(current_rank), sym_mem.get(), signal_value->address()});
 }
 
 absl::Status NcclCommunicator::LaunchMultiGpuBarrier(const Executor& executor) {
@@ -1311,8 +1468,8 @@ absl::StatusOr<const XLA_FFI_Command*> NcclCommunicator::RecordMultiGpuBarrier(
     const XLA_FFI_Command* absl_nullable cmd) {
   return WithCrossDeviceBarrier([&](const CrossDeviceBarrierParams& p) {
     return xla::gpu::RecordMultiGpuBarrierWithNccl(
-        p.kernel, record_ctx, p.num_ranks, p.rank, p.sym_mem, p.signal_value,
-        cmd);
+        p.ffi_kernel, record_ctx, p.num_ranks, p.rank, p.sym_mem,
+        p.signal_value, cmd);
   });
 }
 
@@ -1335,8 +1492,13 @@ absl::Status NcclCommunicator::InitializeCrossDeviceBarrier(
   absl::MutexLock lock(barrier_mu_);
   if (!cross_device_barrier_kernel_) {
     ABSL_ASSIGN_OR_RETURN(
-        cross_device_barrier_kernel_,
+        se::gpu::MultiGpuBarrierWithNcclKernel::KernelType kernel,
         xla::gpu::LoadMultiGpuBarrierWithNcclKernel(stream_executor_));
+    ABSL_ASSIGN_OR_RETURN(ScopedFfiKernel ffi_kernel,
+                          xla::gpu::WrapDeviceKernelForFfi(
+                              &*kernel, stream_executor_->device_ordinal()));
+    cross_device_barrier_kernel_ = std::move(kernel);
+    cross_device_barrier_ffi_kernel_ = std::move(ffi_kernel);
   }
   is_cross_device_barrier_initiated_ = true;
   tied_cross_device_barrier_signal_value_ = std::move(tied_signal_value);
@@ -1430,8 +1592,6 @@ Future<T> NcclCommunicator::Execute(
 // NCCL device communicator
 //===----------------------------------------------------------------------===//
 
-#if NCCL_VERSION_CODE >= 22800
-
 NcclDeviceCommunicator::NcclDeviceCommunicator(
     std::shared_ptr<NcclCommState> parent_comm,
     se::StreamExecutor* stream_executor,
@@ -1453,6 +1613,9 @@ NcclDeviceCommunicator::~NcclDeviceCommunicator() {
     auto activation = stream_executor_->Activate();
     {
       absl::MutexLock lock(parent_comm_->mutex);
+      if (parent_comm_->comm == nullptr) {
+        return absl::OkStatus();
+      }
       return XLA_NCCL_STATUS(
           ncclDevCommDestroy(parent_comm_->comm, &dev_comm_));
     }
@@ -1493,19 +1656,21 @@ NcclDeviceCommunicator::CreateFrom(const NcclCommunicator& comm,
 
   ncclDevCommRequirements reqs{};
   memset(&reqs, 0, sizeof(reqs));
-#if NCCL_VERSION_CODE >= 22900
   if (use_gin) {
     reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
     reqs.barrierCount = requirements.barrier_count;
     reqs.railGinBarrierCount = requirements.rail_gin_barrier_count;
     reqs.ginSignalCount = requirements.gin_signal_count;
-    SetDevCommGinConnection(reqs, use_gin, requirements.gin_connection_full);
+    // NOLINTBEGIN(misc-include-cleaner): comes from <nccl_device.h>.
+    reqs.ginConnectionType = requirements.gin_connection_full
+                                 ? NCCL_GIN_CONNECTION_FULL
+                                 : NCCL_GIN_CONNECTION_NONE;
+    // NOLINTEND(misc-include-cleaner)
   } else {
     reqs.size = sizeof(reqs);
     reqs.magic = NCCL_API_MAGIC;
     reqs.version = NCCL_VERSION_CODE;
   }
-#endif
   reqs.lsaBarrierCount = requirements.lsa_barrier_count;
   int32_t granted_cft_caps = 0;
 #if NCCL_VERSION_CODE >= 23200
@@ -1550,7 +1715,5 @@ se::PackedKernelArg NcclDeviceCommunicator::PackKernelArg() const {
     std::memcpy(packed.data(), &dev_comm_, sizeof(ncclDevComm));
   });
 }
-
-#endif  // NCCL_VERSION_CODE >= 22800
 
 }  // namespace xla::gpu

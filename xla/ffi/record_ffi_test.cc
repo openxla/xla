@@ -18,8 +18,11 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
+#include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
@@ -36,11 +39,13 @@ namespace xla::ffi {
 namespace {
 
 using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
 using ::testing::Eq;
 
 static const XLA_FFI_Api* Api() { return GetXlaFfiApi(); }
 
-TEST(FfiTest, RecordStageCreateAndUpdateCommands) {
+TEST(FfiTest, RecordCreateAndUpdateCommands) {
   struct DummyCommand {};
 
   struct RecordState {
@@ -55,9 +60,9 @@ TEST(FfiTest, RecordStageCreateAndUpdateCommands) {
     const XLA_FFI_Command* empty_cmd =
         reinterpret_cast<const XLA_FFI_Command*>(&empty);
 
-    const void* kernel_data = nullptr;
-    int64_t kernel_size = -1;
-    XLA_FFI_SourceFormat format = static_cast<XLA_FFI_SourceFormat>(-1);
+    XLA_FFI_RecordKernel kernel{};
+    XLA_FFI_KernelLaunchParams params{};
+    std::vector<const XLA_FFI_Command*> deps;
 
     bool launch_created = false;
     bool launch_updated = false;
@@ -67,19 +72,21 @@ TEST(FfiTest, RecordStageCreateAndUpdateCommands) {
   };
 
   RecordState state;
-  const void* expected_func_ptr = reinterpret_cast<const void*>(0x12345678);
+  const auto* expected_kernel =
+      reinterpret_cast<const XLA_FFI_Kernel*>(0x87654321);
 
   XLA_FFI_RecordApi dummy_record_api = {
       /*create_launch=*/+[](XLA_FFI_RecordContext* ctx,
-                            const XLA_FFI_KernelSpec* kernel_spec,
-                            const XLA_FFI_KernelLaunchParams*,
-                            const XLA_FFI_Command* const*, uint32_t,
+                            const XLA_FFI_RecordKernel* kernel,
+                            const XLA_FFI_KernelLaunchParams* launch_params,
+                            const XLA_FFI_Command* const* dependencies,
+                            uint32_t num_dependencies,
                             const XLA_FFI_Command** out_command)
                              -> XLA_FFI_Error* {
         auto* s = reinterpret_cast<RecordState*>(ctx);
-        s->kernel_data = kernel_spec->data;
-        s->kernel_size = kernel_spec->size;
-        s->format = kernel_spec->format;
+        s->kernel = *kernel;
+        s->params = *launch_params;
+        s->deps.assign(dependencies, dependencies + num_dependencies);
         *out_command = s->launch_cmd;
         return nullptr;
       },
@@ -114,27 +121,36 @@ TEST(FfiTest, RecordStageCreateAndUpdateCommands) {
         *out_command = s->empty_cmd;
         return nullptr;
       },
+      /*create_memset=*/
+      +[](XLA_FFI_RecordContext*, void*, uint32_t, uint32_t, int64_t,
+          const XLA_FFI_Command* const*, uint32_t,
+          const XLA_FFI_Command**) -> XLA_FFI_Error* { return nullptr; },
+      /*update_memset=*/
+      +[](XLA_FFI_RecordContext*, const XLA_FFI_Command*, void*, uint32_t,
+          uint32_t, int64_t) -> XLA_FFI_Error* { return nullptr; },
   };
 
   auto handler = Ffi::BindRecord().Ctx<Extension<RecordExtension>>().To(
       [&](RecordContext ctx) -> absl::Status {
         RecordAction action = ctx.action();
         if (action == RecordAction::kCreate) {
-          XLA_FFI_LaunchDims dims{{1, 1, 1}, {1, 1, 1}};
-          auto null_cmd = ctx.CreateLaunch(
-              /*kernel_name=*/"null_func", /*kernel_data=*/nullptr,
-              /*kernel_size=*/0, /*format=*/SourceFormat::kFunctionPtr,
-              /*launch_dims=*/dims, /*shared_mem_bytes=*/0,
-              /*uses_pdl=*/false, /*args=*/std::initializer_list<KernelArg>{});
-          EXPECT_THAT(null_cmd, absl_testing::StatusIs(
-                                    absl::StatusCode::kInvalidArgument));
+          auto empty_cmd = ctx.CreateEmptyCommand();
+          if (!empty_cmd.ok()) {
+            return empty_cmd.status();
+          }
+          const XLA_FFI_Command* dep = *empty_cmd;
+          EXPECT_EQ(dep, state.empty_cmd);
+          state.empty_created = true;
 
-          auto launch_cmd = ctx.CreateLaunch(
-              /*kernel_name=*/"dummy_kernel",
-              /*kernel_data=*/expected_func_ptr,
-              /*kernel_size=*/0, /*format=*/SourceFormat::kFunctionPtr,
-              /*launch_dims=*/dims, /*shared_mem_bytes=*/0,
-              /*uses_pdl=*/false, /*args=*/std::initializer_list<KernelArg>{});
+          XLA_FFI_LaunchDims dims{{1, 1, 1}, {1, 1, 1}};
+          std::initializer_list<KernelArg> args{};
+          EXPECT_THAT(ctx.CreateLaunch(/*kernel=*/nullptr, dims,
+                                       /*shared_mem_bytes=*/0, args),
+                      StatusIs(absl::StatusCode::kInvalidArgument));
+
+          auto launch_cmd = ctx.CreateLaunch(expected_kernel, dims,
+                                             /*shared_mem_bytes=*/256, args,
+                                             /*dependencies=*/{dep});
           EXPECT_THAT(launch_cmd, IsOkAndHolds(Eq(state.launch_cmd)));
           state.launch_created = true;
 
@@ -143,10 +159,6 @@ TEST(FfiTest, RecordStageCreateAndUpdateCommands) {
               /*dst=*/&dst, /*src=*/&src, /*size=*/sizeof(int));
           EXPECT_THAT(memcpy_cmd, IsOkAndHolds(Eq(state.memcpy_cmd)));
           state.memcpy_created = true;
-
-          auto empty_cmd = ctx.CreateEmptyCommand();
-          EXPECT_THAT(empty_cmd, IsOkAndHolds(Eq(state.empty_cmd)));
-          state.empty_created = true;
 
           EXPECT_EQ(ctx.commands().size(), 3);
         } else if (action == RecordAction::kUpdate) {
@@ -191,9 +203,10 @@ TEST(FfiTest, RecordStageCreateAndUpdateCommands) {
         Invoke(Api(), *handler, call_frame, context, ExecutionStage::kRecord);
     ASSERT_OK(status);
     EXPECT_TRUE(state.launch_created);
-    EXPECT_EQ(state.kernel_data, expected_func_ptr);
-    EXPECT_EQ(state.kernel_size, 0);
-    EXPECT_EQ(state.format, XLA_FFI_SourceFormat_FUNCTION_PTR);
+    EXPECT_EQ(state.kernel.struct_size, XLA_FFI_RecordKernel_STRUCT_SIZE);
+    EXPECT_EQ(state.kernel.kernel, expected_kernel);
+    EXPECT_EQ(state.params.shared_mem_bytes, 256u);
+    EXPECT_THAT(state.deps, ElementsAre(state.empty_cmd));
     EXPECT_TRUE(state.memcpy_created);
     EXPECT_TRUE(state.empty_created);
     EXPECT_EQ(num_commands, 3);
@@ -225,6 +238,64 @@ TEST(FfiTest, RecordStageCreateAndUpdateCommands) {
   }
 }
 
+TEST(FfiTest, RecordCreateLaunchChecksCapacity) {
+  struct State {
+    int calls = 0;
+    int dummy = 0;
+  } state;
+  const auto* kernel = reinterpret_cast<const XLA_FFI_Kernel*>(0x87654321);
+
+  absl::Status launch_status;
+  auto handler = Ffi::BindRecord().Ctx<Extension<RecordExtension>>().To(
+      [&](RecordContext ctx) -> absl::Status {
+        launch_status = ctx.CreateLaunch(kernel, XLA_FFI_LaunchDims{},
+                                         /*shared_mem_bytes=*/0,
+                                         std::initializer_list<KernelArg>{})
+                            .status();
+        return absl::OkStatus();
+      });
+
+  CallFrameBuilder builder(/*num_args=*/0, /*num_rets=*/0);
+  auto call_frame = builder.Build();
+
+  auto run = [&](const XLA_FFI_RecordApi* api, int64_t max_commands) {
+    const XLA_FFI_Command* commands_storage[1] = {nullptr};
+    int64_t num_commands = 0;
+    XLA_FFI_RecordFrame record_frame = {
+        /*record_ctx=*/reinterpret_cast<XLA_FFI_RecordContext*>(&state),
+        /*api=*/api,
+        /*action=*/XLA_FFI_RecordAction_Create,
+        /*commands=*/commands_storage,
+        /*num_commands=*/&num_commands,
+        /*max_commands=*/max_commands};
+    RecordExtension::CExtension record_frame_ext =
+        BuildRecordCExtension(&record_frame);
+    InvokeContext context;
+    context.extension_start = &record_frame_ext.extension_base;
+    ASSERT_OK(
+        Invoke(Api(), *handler, call_frame, context, ExecutionStage::kRecord));
+  };
+
+  // With no room left, the backend is never called.
+  XLA_FFI_RecordApi api{};
+  api.create_launch =
+      +[](XLA_FFI_RecordContext* ctx, const XLA_FFI_RecordKernel*,
+          const XLA_FFI_KernelLaunchParams*, const XLA_FFI_Command* const*,
+          uint32_t, const XLA_FFI_Command** out_command) -> XLA_FFI_Error* {
+    auto* s = reinterpret_cast<State*>(ctx);
+    ++s->calls;
+    *out_command = reinterpret_cast<const XLA_FFI_Command*>(&s->dummy);
+    return nullptr;
+  };
+  run(&api, /*max_commands=*/0);
+  EXPECT_THAT(launch_status, StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_EQ(state.calls, 0);
+
+  run(&api, /*max_commands=*/1);
+  EXPECT_OK(launch_status);
+  EXPECT_EQ(state.calls, 1);
+}
+
 TEST(FfiTest, RecordExtensionVersionMismatch) {
   auto handler = Ffi::BindRecord().Ctx<Extension<RecordExtension>>().To(
       [&](RecordContext) -> absl::Status { return absl::OkStatus(); });
@@ -246,6 +317,104 @@ TEST(FfiTest, RecordExtensionVersionMismatch) {
   EXPECT_THAT(
       status.message(),
       testing::HasSubstr("Extension version mismatch for RecordExtension"));
+}
+
+TEST(FfiTest, RecordCreateAndUpdateMemset) {
+  struct State {
+    int create_calls = 0;
+    int update_calls = 0;
+    const XLA_FFI_Command* cmd = nullptr;
+    void* dst = nullptr;
+    uint32_t bit_pattern = 0;
+    uint32_t element_size = 0;
+    int64_t size = 0;
+    std::vector<const XLA_FFI_Command*> deps;
+    int dummy = 0;
+  } state;
+  alignas(4) uint8_t buffer[16] = {};
+  const auto* dep_cmd = reinterpret_cast<const XLA_FFI_Command*>(0x2);
+
+  XLA_FFI_RecordApi api{};
+  api.create_memset =
+      +[](XLA_FFI_RecordContext* ctx, void* dst, uint32_t bit_pattern,
+          uint32_t element_size, int64_t size,
+          const XLA_FFI_Command* const* dependencies, uint32_t num_dependencies,
+          const XLA_FFI_Command** out_command) -> XLA_FFI_Error* {
+    auto* s = reinterpret_cast<State*>(ctx);
+    ++s->create_calls;
+    s->dst = dst;
+    s->bit_pattern = bit_pattern;
+    s->element_size = element_size;
+    s->size = size;
+    s->deps.assign(dependencies, dependencies + num_dependencies);
+    *out_command = reinterpret_cast<const XLA_FFI_Command*>(&s->dummy);
+    return nullptr;
+  };
+  api.update_memset =
+      +[](XLA_FFI_RecordContext* ctx, const XLA_FFI_Command* cmd, void* dst,
+          uint32_t bit_pattern, uint32_t element_size,
+          int64_t size) -> XLA_FFI_Error* {
+    auto* s = reinterpret_cast<State*>(ctx);
+    ++s->update_calls;
+    s->cmd = cmd;
+    s->dst = dst;
+    s->bit_pattern = bit_pattern;
+    s->element_size = element_size;
+    s->size = size;
+    return nullptr;
+  };
+
+  const XLA_FFI_Command* commands_storage[1] = {nullptr};
+  int64_t num_commands = 0;
+  XLA_FFI_RecordFrame full_frame = {
+      reinterpret_cast<XLA_FFI_RecordContext*>(&state),
+      &api,
+      XLA_FFI_RecordAction_Create,
+      commands_storage,
+      &num_commands,
+      /*max_commands=*/0};
+  RecordContext full_ctx(Api(), &full_frame);
+  EXPECT_THAT(full_ctx.CreateMemset(buffer, 0, 1, sizeof(buffer)),
+              StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_EQ(state.create_calls, 0);
+
+  XLA_FFI_RecordFrame frame = {reinterpret_cast<XLA_FFI_RecordContext*>(&state),
+                               &api,
+                               XLA_FFI_RecordAction_Create,
+                               commands_storage,
+                               &num_commands,
+                               /*max_commands=*/1};
+  RecordContext ctx(Api(), &frame);
+  EXPECT_THAT(
+      ctx.CreateMemset(buffer, 0, 1, std::numeric_limits<size_t>::max()),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(state.create_calls, 0);
+
+  ASSERT_OK_AND_ASSIGN(
+      const XLA_FFI_Command* cmd,
+      ctx.CreateMemset(buffer, 0xBF800000u, /*element_size_in_bytes=*/4,
+                       sizeof(buffer), {dep_cmd}));
+  EXPECT_EQ(state.create_calls, 1);
+  EXPECT_EQ(state.dst, buffer);
+  EXPECT_EQ(state.bit_pattern, 0xBF800000u);
+  EXPECT_EQ(state.element_size, 4);
+  EXPECT_EQ(state.size, sizeof(buffer));
+  EXPECT_THAT(state.deps, ElementsAre(dep_cmd));
+  EXPECT_EQ(num_commands, 1);
+
+  EXPECT_OK(ctx.UpdateMemset(cmd, &buffer[4], 0x1234u,
+                             /*element_size_in_bytes=*/2, 12));
+  EXPECT_EQ(state.update_calls, 1);
+  EXPECT_EQ(state.cmd, cmd);
+  EXPECT_EQ(state.dst, &buffer[4]);
+  EXPECT_EQ(state.bit_pattern, 0x1234u);
+  EXPECT_EQ(state.element_size, 2);
+  EXPECT_EQ(state.size, 12);
+
+  EXPECT_THAT(
+      ctx.UpdateMemset(cmd, buffer, 0, 1, std::numeric_limits<size_t>::max()),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(state.update_calls, 1);
 }
 
 }  // namespace

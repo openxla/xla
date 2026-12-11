@@ -41,13 +41,15 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/cpu/target_machine_options.h"
-#include "xla/backends/gpu/ffi_collectives.h"
+#include "xla/backends/gpu/ffi/ffi_collectives.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_buffer_requests.h"
 #include "xla/backends/gpu/runtime/command_state.h"
+#include "xla/backends/gpu/runtime/ffi_kernel_registry.h"
 #include "xla/backends/gpu/runtime/record_ffi.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
@@ -55,6 +57,7 @@ limitations under the License.
 #include "xla/executable_run_options.h"
 #include "xla/ffi/api/c_api.h"
 #include "xla/ffi/api/collectives_c_api.h"
+#include "xla/ffi/api/kernel_registry_c_api.h"
 #include "xla/ffi/api/record_api.h"
 #include "xla/ffi/api/record_c_api.h"
 #include "xla/ffi/attribute_map.h"
@@ -66,8 +69,7 @@ limitations under the License.
 #include "xla/ffi/record_ffi.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/primitive_util.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/status_macros.h"
@@ -541,6 +543,12 @@ absl::Status CustomCallThunk::Prepare(const PrepareParams& params) {
   CommandBufferRequests::ScopedCommand scoped_command(
       *params.command_buffer_requests, this);
 
+  // Handlers may register kernels during Prepare.
+  TF_RET_CHECK(params.ffi_kernel_registry != nullptr);
+  TF_RET_CHECK(params.executor != nullptr);
+  KernelRegistrationExtension registration_ext(params.ffi_kernel_registry,
+                                               params.executor, use_pdl_);
+
   if (c_bundle && c_bundle->prepare) {
     return ExecuteFfiHandler(
         run_id, c_bundle->prepare, XLA_FFI_ExecutionStage_PREPARE,
@@ -554,7 +562,7 @@ absl::Status CustomCallThunk::Prepare(const PrepareParams& params) {
         /*command_buffer_requests=*/params.command_buffer_requests,
         /*collective_cliques=*/nullptr,
         /*collective_memory=*/nullptr,
-        /*computation_streams=*/{});
+        /*computation_streams=*/{}, registration_ext.base());
   }
   if (owned_bundle && owned_bundle->prepare) {
     return ExecuteFfiHandler(
@@ -569,7 +577,7 @@ absl::Status CustomCallThunk::Prepare(const PrepareParams& params) {
         /*command_buffer_requests=*/params.command_buffer_requests,
         /*collective_cliques=*/nullptr,
         /*collective_memory=*/nullptr,
-        /*computation_streams=*/{});
+        /*computation_streams=*/{}, registration_ext.base());
   }
 
   return absl::OkStatus();
@@ -597,6 +605,16 @@ absl::Status CustomCallThunk::Initialize(const InitializeParams& params) {
   const RunId run_id =
       params.collective_params ? params.collective_params->run_id : RunId{-1};
 
+  // Handlers may register kernels during Initialize.
+  se::StreamExecutor* executor =
+      params.executor != nullptr
+          ? params.executor
+          : (params.stream != nullptr ? params.stream->parent() : nullptr);
+  TF_RET_CHECK(params.ffi_kernel_registry != nullptr);
+  TF_RET_CHECK(executor != nullptr);
+  KernelRegistrationExtension registration_ext(params.ffi_kernel_registry,
+                                               executor, use_pdl_);
+
   if (c_bundle && c_bundle->initialize) {
     return ExecuteFfiHandler(
         run_id, *c_bundle->initialize, XLA_FFI_ExecutionStage_INITIALIZE,
@@ -607,7 +625,7 @@ absl::Status CustomCallThunk::Initialize(const InitializeParams& params) {
         /*collective_memory_requests=*/nullptr,
         /*command_buffer_requests=*/nullptr, params.collective_cliques,
         params.collective_memory,
-        /*computation_streams=*/{});
+        /*computation_streams=*/{}, registration_ext.base());
   }
   if (owned_bundle && owned_bundle->initialize) {
     return ExecuteFfiHandler(
@@ -620,7 +638,7 @@ absl::Status CustomCallThunk::Initialize(const InitializeParams& params) {
         /*collective_memory_requests=*/nullptr,
         /*command_buffer_requests=*/nullptr, params.collective_cliques,
         params.collective_memory,
-        /*computation_streams=*/{});
+        /*computation_streams=*/{}, registration_ext.base());
   }
   return absl::OkStatus();
 }
@@ -631,6 +649,14 @@ absl::Status CustomCallThunk::ExecuteOnStream(const ExecuteParams& params) {
   const RunId run_id =
       params.collective_params ? params.collective_params->run_id : RunId{-1};
 
+  // Handlers may launch registered kernels during Execute.
+  std::optional<XLA_FFI_KernelRegistry_Extension> launch_ext;
+  const XLA_FFI_Extension* extension_start = nullptr;
+  if (stream != nullptr) {
+    launch_ext = MakeKernelLaunchExtension(stream);
+    extension_start = &launch_ext->extension_base;
+  }
+
   if (const auto* c_bundle = std::get_if<XLA_FFI_Handler_Bundle>(&bundle_)) {
     return ExecuteFfiHandler(
         run_id, c_bundle->execute, XLA_FFI_ExecutionStage_EXECUTE, stream,
@@ -640,7 +666,8 @@ absl::Status CustomCallThunk::ExecuteOnStream(const ExecuteParams& params) {
         /*collective_clique_requests=*/nullptr,
         /*collective_memory_requests=*/nullptr,
         /*command_buffer_requests=*/nullptr, params.collective_cliques,
-        params.collective_memory, params.additional_compute_streams);
+        params.collective_memory, params.additional_compute_streams,
+        extension_start);
   }
   if (const auto* owned_bundle = std::get_if<OwnedHandlerBundle>(&bundle_)) {
     if (!owned_bundle->execute) {
@@ -654,7 +681,8 @@ absl::Status CustomCallThunk::ExecuteOnStream(const ExecuteParams& params) {
         /*collective_clique_requests=*/nullptr,
         /*collective_memory_requests=*/nullptr,
         /*command_buffer_requests=*/nullptr, params.collective_cliques,
-        params.collective_memory, params.additional_compute_streams);
+        params.collective_memory, params.additional_compute_streams,
+        extension_start);
   }
 
   return absl::InternalError("No FFI handler bundle set");
@@ -697,8 +725,8 @@ absl::StatusOr<const se::CommandBuffer::Command*> CustomCallThunk::Record(
     deps.assign(record_create.dependencies.begin(),
                 record_create.dependencies.end());
   }
-  XLA_FFI_RecordContext record_ctx = {command_buffer, executor, std::move(deps),
-                                      use_pdl_};
+  XLA_FFI_RecordContext record_ctx = {command_buffer, executor,
+                                      std::move(deps)};
 
   XLA_FFI_RecordFrame record_frame{&record_ctx,    GetXlaFfiRecordApi(),
                                    action_to_pass, commands_storage,
@@ -715,7 +743,7 @@ absl::StatusOr<const se::CommandBuffer::Command*> CustomCallThunk::Record(
   auto const execute_handler = [&](auto& handler, auto stage) {
     return ExecuteFfiHandler(
         run_id, handler, stage, execute_params.stream,
-        /*execution_scoped_state=*/nullptr,
+        execute_params.execution_scoped_state,
         execute_params.ffi_execution_context, execute_params.custom_options,
         execute_params.buffer_allocations, execute_params.collective_params,
         /*collective_clique_requests=*/nullptr,

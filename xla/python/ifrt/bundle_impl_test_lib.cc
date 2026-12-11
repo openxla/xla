@@ -47,21 +47,30 @@ namespace xla {
 namespace ifrt {
 namespace {
 
+using ::absl_testing::IsOk;
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
+using ::testing::IsEmpty;
+using ::testing::Not;
 using ::testing::SizeIs;
 
-absl::StatusOr<ArrayRef> MakeArbitrarySingleDeviceArray(Client* client) {
-  std::vector<float> data = {1.0f, 2.0f};
+absl::StatusOr<ArrayRef> MakeSingleDeviceF32Array(
+    Client* client, absl::Span<const float> data) {
   Device* const device = client->addressable_devices().at(0);
   ShardingRef sharding = SingleDeviceSharding::Create(device, MemoryKind());
   return client->MakeArrayFromHostBuffer(
-      data.data(), DType(DType::kF32), Shape({2}),
+      data.data(), DType(DType::kF32),
+      Shape({static_cast<int64_t>(data.size())}),
       /*byte_strides=*/std::nullopt, std::move(sharding), /*layout=*/nullptr,
       Client::HostBufferSemantics::kImmutableOnlyDuringCall,
       /*on_done_with_host_buffer=*/nullptr);
+}
+
+absl::StatusOr<ArrayRef> MakeArbitrarySingleDeviceArray(Client* client) {
+  return MakeSingleDeviceF32Array(client, {1.0f, 2.0f});
 }
 
 void CheckArrayContents(Array* lhs, Array* rhs) {
@@ -119,7 +128,10 @@ TEST(BundleImplTest, Roundtrip) {
       BundleRef bundle,
       client->Bundle(absl::MakeSpan(values), ArrayCopySemantics::kReuseInput));
 
+  EXPECT_EQ(bundle->client(), client.get());
   EXPECT_EQ(bundle->num_values(), 2);
+  EXPECT_OK(bundle->GetReadyFuture().Await());
+  EXPECT_FALSE(bundle->DebugString().empty());
 
   ASSERT_OK_AND_ASSIGN(std::vector<ValueRef> retrieved_values,
                        bundle->GetValues(ArrayCopySemantics::kReuseInput));
@@ -861,6 +873,418 @@ TEST(BundleImplTest, CopyArraysWithFewerDestinationDevicesFails) {
 
   EXPECT_THAT(bundle->CopyArrays({1}, specs, ArrayCopySemantics::kAlwaysCopy),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BundleImplTest, GetArraySpecsMatchesBundledArrays) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  Device* const device = client->addressable_devices().at(0);
+  ShardingRef sharding = SingleDeviceSharding::Create(device, MemoryKind());
+  std::vector<float> f32_data = {1.0f, 2.0f};
+  std::vector<int32_t> s32_data = {1, 2, 3, 4, 5, 6};
+  ASSERT_OK_AND_ASSIGN(
+      ArrayRef array0,
+      client->MakeArrayFromHostBuffer(
+          f32_data.data(), DType(DType::kF32), Shape({2}),
+          /*byte_strides=*/std::nullopt, sharding, /*layout=*/nullptr,
+          Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*host_buffer_hold=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(
+      ArrayRef array1,
+      client->MakeArrayFromHostBuffer(
+          s32_data.data(), DType(DType::kS32), Shape({2, 3}),
+          /*byte_strides=*/std::nullopt, sharding, /*layout=*/nullptr,
+          Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*host_buffer_hold=*/nullptr));
+  std::vector<ValueRef> values = {array0, array1};
+  ASSERT_OK_AND_ASSIGN(
+      BundleRef bundle,
+      client->Bundle(absl::MakeSpan(values), ArrayCopySemantics::kReuseInput));
+
+  ASSERT_OK_AND_ASSIGN(absl::Span<const ArraySpec> specs,
+                       bundle->GetArraySpecs());
+
+  ASSERT_THAT(specs, SizeIs(2));
+  EXPECT_EQ(specs[0].dtype, DType(DType::kF32));
+  EXPECT_EQ(specs[0].shape, Shape({2}));
+  EXPECT_EQ(*specs[0].sharding, *sharding);
+  EXPECT_EQ(specs[1].dtype, DType(DType::kS32));
+  EXPECT_EQ(specs[1].shape, Shape({2, 3}));
+  EXPECT_EQ(*specs[1].sharding, *sharding);
+}
+
+TEST(BundleImplTest, DeleteMarksBundleDeletedAndIsIdempotent) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  ASSERT_OK_AND_ASSIGN(ArrayRef array,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  std::vector<ValueRef> values = {array};
+  ASSERT_OK_AND_ASSIGN(
+      BundleRef bundle,
+      client->Bundle(absl::MakeSpan(values), ArrayCopySemantics::kReuseInput));
+
+  EXPECT_FALSE(bundle->IsDeleted());
+  tsl::Future<> future1 = bundle->Delete();
+  tsl::Future<> future2 = bundle->Delete();
+  EXPECT_TRUE(bundle->IsDeleted());
+  EXPECT_OK(future1.Await());
+  EXPECT_OK(future2.Await());
+}
+
+TEST(BundleImplTest, GetReadyFuturePropagatesErrorFromPoisonedArray) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  Device* const device = client->addressable_devices().at(0);
+  ArraySpec error_spec = {
+      /*dtype=*/DType(DType::kF32),
+      /*shape=*/Shape({2}),
+      /*sharding=*/SingleDeviceSharding::Create(device, MemoryKind()),
+  };
+  absl::StatusOr<std::vector<ArrayRef>> poisoned_arrays =
+      client->MakeErrorArrays(absl::InternalError("injected error"),
+                              {error_spec});
+  if (absl::IsUnimplemented(poisoned_arrays.status())) {
+    GTEST_SKIP() << "MakeErrorArrays is not supported.";
+  }
+  ASSERT_OK(poisoned_arrays.status());
+  ASSERT_OK_AND_ASSIGN(ArrayRef healthy_array,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  std::vector<ValueRef> values = {healthy_array, poisoned_arrays->front()};
+  ASSERT_OK_AND_ASSIGN(
+      BundleRef bundle,
+      client->Bundle(absl::MakeSpan(values), ArrayCopySemantics::kReuseInput));
+
+  EXPECT_THAT(bundle->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kInternal));
+}
+
+TEST(BundleImplTest, BundleWithAlwaysCopyFails) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  ASSERT_OK_AND_ASSIGN(ArrayRef array,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  std::vector<ValueRef> values = {array};
+
+  EXPECT_THAT(
+      client->Bundle(absl::MakeSpan(values), ArrayCopySemantics::kAlwaysCopy),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BundleImplTest, ConcatBundlesWithAlwaysCopyFails) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  ASSERT_OK_AND_ASSIGN(ArrayRef array,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  std::vector<ValueRef> values = {array};
+  ASSERT_OK_AND_ASSIGN(
+      BundleRef bundle,
+      client->Bundle(absl::MakeSpan(values), ArrayCopySemantics::kReuseInput));
+  std::vector<BundleRef> bundles = {bundle};
+
+  EXPECT_THAT(client->ConcatBundles(absl::MakeSpan(bundles),
+                                    ArrayCopySemantics::kAlwaysCopy),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BundleImplTest, GetValuesWithAlwaysCopyFails) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  ASSERT_OK_AND_ASSIGN(ArrayRef array,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  std::vector<ValueRef> values = {array};
+  ASSERT_OK_AND_ASSIGN(
+      BundleRef bundle,
+      client->Bundle(absl::MakeSpan(values), ArrayCopySemantics::kReuseInput));
+
+  EXPECT_THAT(bundle->GetValues(ArrayCopySemantics::kAlwaysCopy),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BundleImplTest, EmptyBundleFails) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+
+  EXPECT_THAT(client->Bundle({}, ArrayCopySemantics::kReuseInput),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BundleImplTest, ConcatEmptyBundlesFails) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+
+  EXPECT_THAT(client->ConcatBundles({}, ArrayCopySemantics::kReuseInput),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BundleImplTest, CopyArraysWithMismatchedCopySpecsSizeFails) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  ASSERT_OK_AND_ASSIGN(ArrayRef array0,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  ASSERT_OK_AND_ASSIGN(ArrayRef array1,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  std::vector<ValueRef> values = {array0, array1};
+  ASSERT_OK_AND_ASSIGN(
+      BundleRef bundle,
+      client->Bundle(absl::MakeSpan(values), ArrayCopySemantics::kReuseInput));
+  std::vector<Bundle::CopySpec> specs = {Bundle::CopySpec{}};
+
+  EXPECT_THAT(
+      bundle->CopyArrays({1, 1}, specs, ArrayCopySemantics::kReuseInput),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BundleImplTest, CopyArraysWithNegativeSliceSizeFails) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  ASSERT_OK_AND_ASSIGN(ArrayRef array0,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  ASSERT_OK_AND_ASSIGN(ArrayRef array1,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  std::vector<ValueRef> values = {array0, array1};
+  ASSERT_OK_AND_ASSIGN(
+      BundleRef bundle,
+      client->Bundle(absl::MakeSpan(values), ArrayCopySemantics::kReuseInput));
+  std::vector<Bundle::CopySpec> specs = {Bundle::CopySpec{},
+                                         Bundle::CopySpec{}};
+
+  EXPECT_THAT(
+      bundle->CopyArrays({-1, 3}, specs, ArrayCopySemantics::kReuseInput),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BundleImplTest, CopyArraysWithMismatchedSliceSizesSumFails) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  ASSERT_OK_AND_ASSIGN(ArrayRef array0,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  ASSERT_OK_AND_ASSIGN(ArrayRef array1,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  std::vector<ValueRef> values = {array0, array1};
+  ASSERT_OK_AND_ASSIGN(
+      BundleRef bundle,
+      client->Bundle(absl::MakeSpan(values), ArrayCopySemantics::kReuseInput));
+  std::vector<Bundle::CopySpec> specs = {Bundle::CopySpec{}};
+
+  EXPECT_THAT(bundle->CopyArrays({1}, specs, ArrayCopySemantics::kReuseInput),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BundleImplTest, ReshardArraysWithMismatchedArraySpecsSizeFails) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  ASSERT_OK_AND_ASSIGN(ArrayRef array0,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  ASSERT_OK_AND_ASSIGN(ArrayRef array1,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  std::vector<ValueRef> values = {array0, array1};
+  ASSERT_OK_AND_ASSIGN(
+      BundleRef bundle,
+      client->Bundle(absl::MakeSpan(values), ArrayCopySemantics::kReuseInput));
+  std::vector<ArraySpec> specs = {array0->array_spec()};
+
+  EXPECT_THAT(bundle->ReshardArrays(specs, ArrayCopySemantics::kDonateInput),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_FALSE(bundle->IsDeleted());
+}
+
+TEST(BundleImplTest, SliceWithZeroSliceSizeFails) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  ASSERT_OK_AND_ASSIGN(ArrayRef array0,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  ASSERT_OK_AND_ASSIGN(ArrayRef array1,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  std::vector<ValueRef> values = {array0, array1};
+  ASSERT_OK_AND_ASSIGN(
+      BundleRef bundle,
+      client->Bundle(absl::MakeSpan(values), ArrayCopySemantics::kReuseInput));
+
+  EXPECT_THAT(bundle->Slice({0, 2}, ArrayCopySemantics::kReuseInput),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BundleImplTest, CopyArraysWithZeroSliceSizeFails) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  ASSERT_OK_AND_ASSIGN(ArrayRef array0,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  ASSERT_OK_AND_ASSIGN(ArrayRef array1,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  std::vector<ValueRef> values = {array0, array1};
+  ASSERT_OK_AND_ASSIGN(
+      BundleRef bundle,
+      client->Bundle(absl::MakeSpan(values), ArrayCopySemantics::kReuseInput));
+  std::vector<Bundle::CopySpec> specs = {Bundle::CopySpec{},
+                                         Bundle::CopySpec{}};
+
+  EXPECT_THAT(
+      bundle->CopyArrays({0, 2}, specs, ArrayCopySemantics::kReuseInput),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BundleImplTest, BundleWithDonateInputMarksInputsDeleted) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  ASSERT_OK_AND_ASSIGN(ArrayRef expected0,
+                       MakeSingleDeviceF32Array(client.get(), {1.0f, 2.0f}));
+  ASSERT_OK_AND_ASSIGN(ArrayRef expected1,
+                       MakeSingleDeviceF32Array(client.get(), {3.0f, 4.0f}));
+
+  BundleRef bundle;
+  {
+    ASSERT_OK_AND_ASSIGN(ArrayRef array0,
+                         MakeSingleDeviceF32Array(client.get(), {1.0f, 2.0f}));
+    ASSERT_OK_AND_ASSIGN(ArrayRef array1,
+                         MakeSingleDeviceF32Array(client.get(), {3.0f, 4.0f}));
+    std::vector<ValueRef> values = {array0, array1};
+
+    ASSERT_OK_AND_ASSIGN(bundle,
+                         client->Bundle(absl::MakeSpan(values),
+                                        ArrayCopySemantics::kDonateInput));
+    EXPECT_TRUE(array0->IsDeleted());
+    EXPECT_TRUE(array1->IsDeleted());
+    EXPECT_OK(array0->Delete().Await());
+  }
+
+  ASSERT_OK_AND_ASSIGN(std::vector<ValueRef> retrieved_values,
+                       bundle->GetValues(ArrayCopySemantics::kReuseInput));
+  ASSERT_THAT(retrieved_values, SizeIs(2));
+  CheckArrayContents(cast<Array>(retrieved_values[0].get()), expected0.get());
+  CheckArrayContents(cast<Array>(retrieved_values[1].get()), expected1.get());
+}
+
+TEST(BundleImplTest, ConcatBundlesWithDonateInputMarksBundlesDeleted) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  ASSERT_OK_AND_ASSIGN(ArrayRef expected0,
+                       MakeSingleDeviceF32Array(client.get(), {1.0f, 2.0f}));
+  ASSERT_OK_AND_ASSIGN(ArrayRef expected1,
+                       MakeSingleDeviceF32Array(client.get(), {3.0f, 4.0f}));
+
+  BundleRef concat_bundle;
+  {
+    ASSERT_OK_AND_ASSIGN(ArrayRef array0,
+                         MakeSingleDeviceF32Array(client.get(), {1.0f, 2.0f}));
+    ASSERT_OK_AND_ASSIGN(ArrayRef array1,
+                         MakeSingleDeviceF32Array(client.get(), {3.0f, 4.0f}));
+    std::vector<ValueRef> values0 = {array0};
+    std::vector<ValueRef> values1 = {array1};
+    ASSERT_OK_AND_ASSIGN(BundleRef bundle0,
+                         client->Bundle(absl::MakeSpan(values0),
+                                        ArrayCopySemantics::kDonateInput));
+    ASSERT_OK_AND_ASSIGN(BundleRef bundle1,
+                         client->Bundle(absl::MakeSpan(values1),
+                                        ArrayCopySemantics::kDonateInput));
+    std::vector<BundleRef> bundles = {bundle0, bundle1};
+
+    ASSERT_OK_AND_ASSIGN(
+        concat_bundle, client->ConcatBundles(absl::MakeSpan(bundles),
+                                             ArrayCopySemantics::kDonateInput));
+    EXPECT_TRUE(bundle0->IsDeleted());
+    EXPECT_TRUE(bundle1->IsDeleted());
+    EXPECT_OK(bundle0->Delete().Await());
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<ValueRef> retrieved_values,
+      concat_bundle->GetValues(ArrayCopySemantics::kReuseInput));
+  ASSERT_THAT(retrieved_values, SizeIs(2));
+  CheckArrayContents(cast<Array>(retrieved_values[0].get()), expected0.get());
+  CheckArrayContents(cast<Array>(retrieved_values[1].get()), expected1.get());
+}
+
+TEST(BundleImplTest, GetValuesWithDonateInputMarksBundleDeleted) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  ASSERT_OK_AND_ASSIGN(ArrayRef expected0,
+                       MakeSingleDeviceF32Array(client.get(), {1.0f, 2.0f}));
+  ASSERT_OK_AND_ASSIGN(ArrayRef expected1,
+                       MakeSingleDeviceF32Array(client.get(), {3.0f, 4.0f}));
+
+  std::vector<ValueRef> retrieved_values;
+  {
+    ASSERT_OK_AND_ASSIGN(ArrayRef array0,
+                         MakeSingleDeviceF32Array(client.get(), {1.0f, 2.0f}));
+    ASSERT_OK_AND_ASSIGN(ArrayRef array1,
+                         MakeSingleDeviceF32Array(client.get(), {3.0f, 4.0f}));
+    std::vector<ValueRef> values = {array0, array1};
+    ASSERT_OK_AND_ASSIGN(BundleRef bundle,
+                         client->Bundle(absl::MakeSpan(values),
+                                        ArrayCopySemantics::kDonateInput));
+
+    ASSERT_OK_AND_ASSIGN(retrieved_values,
+                         bundle->GetValues(ArrayCopySemantics::kDonateInput));
+    EXPECT_TRUE(bundle->IsDeleted());
+    EXPECT_OK(bundle->Delete().Await());
+  }
+
+  ASSERT_THAT(retrieved_values, SizeIs(2));
+  CheckArrayContents(cast<Array>(retrieved_values[0].get()), expected0.get());
+  CheckArrayContents(cast<Array>(retrieved_values[1].get()), expected1.get());
+}
+
+TEST(BundleImplTest, SliceWithDonateInputMarksBundleDeleted) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  ASSERT_OK_AND_ASSIGN(ArrayRef expected0,
+                       MakeSingleDeviceF32Array(client.get(), {1.0f, 2.0f}));
+  ASSERT_OK_AND_ASSIGN(ArrayRef expected1,
+                       MakeSingleDeviceF32Array(client.get(), {3.0f, 4.0f}));
+
+  std::vector<BundleRef> slices;
+  {
+    ASSERT_OK_AND_ASSIGN(ArrayRef array0,
+                         MakeSingleDeviceF32Array(client.get(), {1.0f, 2.0f}));
+    ASSERT_OK_AND_ASSIGN(ArrayRef array1,
+                         MakeSingleDeviceF32Array(client.get(), {3.0f, 4.0f}));
+    std::vector<ValueRef> values = {array0, array1};
+    ASSERT_OK_AND_ASSIGN(BundleRef bundle,
+                         client->Bundle(absl::MakeSpan(values),
+                                        ArrayCopySemantics::kDonateInput));
+
+    ASSERT_OK_AND_ASSIGN(
+        slices, bundle->Slice({1, 1}, ArrayCopySemantics::kDonateInput));
+    EXPECT_TRUE(bundle->IsDeleted());
+    EXPECT_OK(bundle->Delete().Await());
+  }
+
+  ASSERT_THAT(slices, SizeIs(2));
+  ASSERT_OK_AND_ASSIGN(std::vector<ValueRef> values0,
+                       slices[0]->GetValues(ArrayCopySemantics::kReuseInput));
+  ASSERT_OK_AND_ASSIGN(std::vector<ValueRef> values1,
+                       slices[1]->GetValues(ArrayCopySemantics::kReuseInput));
+  ASSERT_THAT(values0, SizeIs(1));
+  ASSERT_THAT(values1, SizeIs(1));
+  CheckArrayContents(cast<Array>(values0[0].get()), expected0.get());
+  CheckArrayContents(cast<Array>(values1[0].get()), expected1.get());
+}
+
+TEST(BundleImplTest,
+     CopyArraysWithDonateInputPreservesOutputAfterSourceDestroyed) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  ASSERT_OK_AND_ASSIGN(ArrayRef expected,
+                       MakeSingleDeviceF32Array(client.get(), {1.0f, 2.0f}));
+
+  BundleRef copied_bundle;
+  {
+    ASSERT_OK_AND_ASSIGN(ArrayRef array,
+                         MakeSingleDeviceF32Array(client.get(), {1.0f, 2.0f}));
+    std::vector<ValueRef> values = {array};
+    ASSERT_OK_AND_ASSIGN(BundleRef bundle,
+                         client->Bundle(absl::MakeSpan(values),
+                                        ArrayCopySemantics::kDonateInput));
+    std::vector<Bundle::CopySpec> specs = {Bundle::CopySpec{}};
+
+    ASSERT_OK_AND_ASSIGN(
+        copied_bundle,
+        bundle->CopyArrays({1}, specs, ArrayCopySemantics::kDonateInput));
+    EXPECT_TRUE(bundle->IsDeleted());
+    EXPECT_OK(bundle->Delete().Await());
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<ValueRef> copied_values,
+      copied_bundle->GetValues(ArrayCopySemantics::kReuseInput));
+  ASSERT_THAT(copied_values, SizeIs(1));
+  CheckArrayContents(cast<Array>(copied_values[0].get()), expected.get());
+}
+
+TEST(BundleImplTest, GetReadyFutureOnDeletedBundleFails) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  ASSERT_OK_AND_ASSIGN(ArrayRef array,
+                       MakeArbitrarySingleDeviceArray(client.get()));
+  std::vector<ValueRef> values = {array};
+  ASSERT_OK_AND_ASSIGN(
+      BundleRef bundle,
+      client->Bundle(absl::MakeSpan(values), ArrayCopySemantics::kReuseInput));
+  ASSERT_OK(bundle->GetReadyFuture().Await());
+
+  ASSERT_OK(bundle->Delete().Await());
+
+  EXPECT_THAT(bundle->GetReadyFuture().Await(), Not(IsOk()));
 }
 
 }  // namespace

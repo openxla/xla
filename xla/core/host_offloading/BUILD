@@ -149,6 +149,7 @@ cc_library(
     deps = [
         ":host_offloading_allocator",
         ":host_offloading_buffer",
+        "//xla:custom_options",
         "//xla:shape_tree",
         "//xla:shape_util",
         "//xla/pjrt:pjrt_executable",
@@ -187,6 +188,7 @@ cc_library(
         "//xla/service:computation_placer",
         "//xla/service:hlo_module_config",
         "//xla/service:hlo_proto_cc",
+        "//xla/service/cpu:orc_function_library_loader",
         "//xla/tsl/concurrency:async_value",
         "//xla/tsl/platform:env",
         "//xla/tsl/platform:errors",
@@ -259,6 +261,7 @@ strict_cc_test(
         ":host_offloading_executable_proto_cc",
         ":host_offloading_nanort_executable",
         ":host_offloading_pjrt_executable",
+        "//xla:custom_options",
         "//xla:literal",
         "//xla:literal_util",
         "//xla:shape_tree",
@@ -340,6 +343,7 @@ cc_library(
     compatible_with = get_compatible_with_libtpu_portable(),
     deps = [
         ":annotate_host_compute_offload",
+        "//xla:frontend_attributes",
         "//xla:shape_tree",
         "//xla:shape_util",
         "//xla:side_effect_util",
@@ -351,16 +355,14 @@ cc_library(
         "//xla/hlo/pass:hlo_pass_context",
         "//xla/hlo/pass:hlo_pass_options",
         "//xla/hlo/pass:hlo_pass_registry",
+        "//xla/hlo/transforms:call_inliner",
         "//xla/hlo/transforms:offloaded_instruction_wrapper",
         "//xla/hlo/transforms/simplifiers:hlo_dce",
         "//xla/hlo/transforms/simplifiers:tuple_simplifier",
         "//xla/service:call_graph",
-        "//xla/service:call_inliner",
         "//xla/service:host_offload_utils",
         "//xla/service:memory_annotations_hdr",
         "//xla/service:tuple_util",
-        "//xla/tsl/platform:errors",
-        "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -371,9 +373,25 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
-        "@tsl//tsl/platform:casts",
     ],
     alwayslink = True,
+)
+
+strict_cc_test(
+    name = "hlo_host_device_type_call_wrapper_test",
+    srcs = ["hlo_host_device_type_call_wrapper_test.cc"],
+    deps = [
+        ":hlo_host_device_type_call_wrapper",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/service:memory_annotations_hdr",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
 )
 
 cc_library(

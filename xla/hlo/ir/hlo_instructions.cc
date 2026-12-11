@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/hlo/ir/hlo_instructions.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -30,6 +31,7 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
+#include "absl/hash/hash.h"
 #include "absl/log/check.h"
 #include "absl/log/die_if_null.h"
 #include "absl/log/log.h"
@@ -47,6 +49,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_clone_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instruction_utils.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_original_value.h"
@@ -110,6 +113,50 @@ void PrintPrecisionConfig(HloInstruction::AttributePrinter& printer,
     });
   }
 }
+
+// LINT.IfChange(precision_config)
+// Compares two PrecisionConfigs semantically, treating omitted trailing
+// operand_precision entries as PrecisionConfig::DEFAULT. This keeps
+// IdenticalSlowPath consistent with PrintPrecisionConfig (which omits both
+// empty and all-DEFAULT operand_precision) and HloInstruction::CreateFromProto
+// (which pads operand_precision with DEFAULT).
+bool PrecisionConfigsIdentical(const PrecisionConfig& a,
+                               const PrecisionConfig& b) {
+  if (a.algorithm() != b.algorithm()) {
+    return false;
+  }
+  const int max_size =
+      std::max(a.operand_precision_size(), b.operand_precision_size());
+  for (int i = 0; i < max_size; ++i) {
+    const PrecisionConfig::Precision pa = i < a.operand_precision_size()
+                                              ? a.operand_precision(i)
+                                              : PrecisionConfig::DEFAULT;
+    const PrecisionConfig::Precision pb = i < b.operand_precision_size()
+                                              ? b.operand_precision(i)
+                                              : PrecisionConfig::DEFAULT;
+    if (pa != pb) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Hashes PrecisionConfig consistently with PrecisionConfigsIdentical, ignoring
+// trailing PrecisionConfig::DEFAULT entries in operand_precision.
+absl::HashState HashPrecisionConfig(absl::HashState h,
+                                    const PrecisionConfig& config) {
+  int trimmed_size = config.operand_precision_size();
+  while (trimmed_size > 0 && config.operand_precision(trimmed_size - 1) ==
+                                 PrecisionConfig::DEFAULT) {
+    --trimmed_size;
+  }
+  h = absl::HashState::combine(std::move(h), config.algorithm(), trimmed_size);
+  for (int i = 0; i < trimmed_size; ++i) {
+    h = absl::HashState::combine(std::move(h), config.operand_precision(i));
+  }
+  return h;
+}
+// LINT.ThenChange(//tensorflow/compiler/xla/xla_data.proto:precision_config)
 
 std::string ConvolutionKindToString(ConvolutionKind kind) {
   switch (kind) {
@@ -284,11 +331,21 @@ std::unique_ptr<HloInstruction> HloFftInstruction::CloneWithNewOperandsImpl(
 
 namespace {
 
+// Traces backward through allowed async intermediaries to find an instruction
+// matching `is_target`. `visited` is keyed by `(instr, index)` and never
+// erased on backtrack: every transition depends only on `(instr, index)`, so
+// any state whose subtree returns nullptr cannot reach a target along any later
+// path, while distinct tuple slots on the same instruction (such as
+// loop-carried slot shifts) remain independently reachable.
 HloAsyncInstruction* FindAsyncChainDataflow(
     HloInstruction* instr,
     absl::FunctionRef<bool(const HloInstruction*)> is_target, ShapeIndex index,
-    absl::flat_hash_set<const HloInstruction*>& visited) {
-  if (instr == nullptr || !visited.insert(instr).second) {
+    absl::flat_hash_set<std::pair<const HloInstruction*, ShapeIndex>>&
+        visited) {
+  if (instr == nullptr ||
+      !hlo_instruction_utils::async::async_detail::IsValidReverseShapeIndex(
+          instr->shape(), index) ||
+      !visited.emplace(instr, index).second) {
     return nullptr;
   }
 
@@ -299,30 +356,18 @@ HloAsyncInstruction* FindAsyncChainDataflow(
     return nullptr;
   }
 
-  auto revert_step = [&]() { visited.erase(instr); };
-
   switch (instr->opcode()) {
     case HloOpcode::kGetTupleElement: {
       index.push_back(instr->tuple_index());
-      HloAsyncInstruction* res = FindAsyncChainDataflow(
-          instr->mutable_operand(0), is_target, index, visited);
-      if (res != nullptr) {
-        return res;
-      }
-      revert_step();
-      return nullptr;
+      return FindAsyncChainDataflow(instr->mutable_operand(0), is_target,
+                                    std::move(index), visited);
     }
     case HloOpcode::kTuple:
     case HloOpcode::kOptimizationBarrier: {
       if (instr->opcode() == HloOpcode::kOptimizationBarrier &&
           instr->operand_count() == 1) {
-        HloAsyncInstruction* res = FindAsyncChainDataflow(
-            instr->mutable_operand(0), is_target, index, visited);
-        if (res != nullptr) {
-          return res;
-        }
-        revert_step();
-        return nullptr;
+        return FindAsyncChainDataflow(instr->mutable_operand(0), is_target,
+                                      std::move(index), visited);
       }
       if (index.empty()) {
         // Reaching a kTuple with an empty ShapeIndex means `instr` rebuilds the
@@ -348,42 +393,31 @@ HloAsyncInstruction* FindAsyncChainDataflow(
             return res;
           }
         }
-        revert_step();
         return nullptr;
       }
       int64_t idx = index.back();
       index.pop_back();
       if (idx >= 0 && idx < instr->operand_count()) {
-        HloAsyncInstruction* res = FindAsyncChainDataflow(
-            instr->mutable_operand(idx), is_target, index, visited);
-        if (res != nullptr) {
-          return res;
-        }
+        return FindAsyncChainDataflow(instr->mutable_operand(idx), is_target,
+                                      std::move(index), visited);
       }
-      revert_step();
       return nullptr;
     }
     case HloOpcode::kCopy:
     case HloOpcode::kCustomCall: {
       if (instr->opcode() == HloOpcode::kCustomCall &&
           !instr->IsAllowedAsyncIntermediaryCustomCall()) {
-        revert_step();
         return nullptr;
       }
       if (instr->operand_count() > 0) {
-        HloAsyncInstruction* res = FindAsyncChainDataflow(
-            instr->mutable_operand(0), is_target, index, visited);
-        if (res != nullptr) {
-          return res;
-        }
+        return FindAsyncChainDataflow(instr->mutable_operand(0), is_target,
+                                      std::move(index), visited);
       }
-      revert_step();
       return nullptr;
     }
     case HloOpcode::kParameter: {
       HloComputation* comp = instr->parent();
       if (comp == nullptr) {
-        revert_step();
         return nullptr;
       }
       // A body can have several while callers while a pass holds a widened
@@ -403,13 +437,9 @@ HloAsyncInstruction* FindAsyncChainDataflow(
         }
       }
       if (is_while_body && comp->root_instruction() != nullptr) {
-        HloAsyncInstruction* root_res = FindAsyncChainDataflow(
-            comp->root_instruction(), is_target, index, visited);
-        if (root_res != nullptr) {
-          return root_res;
-        }
+        return FindAsyncChainDataflow(comp->root_instruction(), is_target,
+                                      std::move(index), visited);
       }
-      revert_step();
       return nullptr;
     }
     case HloOpcode::kWhile: {
@@ -422,17 +452,12 @@ HloAsyncInstruction* FindAsyncChainDataflow(
         }
       }
       if (instr->operand_count() > 0) {
-        HloAsyncInstruction* res = FindAsyncChainDataflow(
-            instr->mutable_operand(0), is_target, index, visited);
-        if (res != nullptr) {
-          return res;
-        }
+        return FindAsyncChainDataflow(instr->mutable_operand(0), is_target,
+                                      std::move(index), visited);
       }
-      revert_step();
       return nullptr;
     }
     default: {
-      revert_step();
       return nullptr;
     }
   }
@@ -446,7 +471,7 @@ HloAsyncInstruction* FindAsyncChainProducer(HloInstruction* instr) {
     return Cast<HloAsyncInstruction>(instr);
   }
   ShapeIndex index;
-  absl::flat_hash_set<const HloInstruction*> visited;
+  absl::flat_hash_set<std::pair<const HloInstruction*, ShapeIndex>> visited;
   return FindAsyncChainDataflow(
       instr, [](const HloInstruction* node) { return node->IsAsyncProducer(); },
       index, visited);
@@ -467,7 +492,11 @@ HloAsyncInstruction* FindAsyncChainStart(HloInstruction* instr) {
     instr = instr->mutable_operand(0);
   }
   HloAsyncInstruction* producer = FindAsyncChainProducer(instr);
+  absl::flat_hash_set<const HloInstruction*> visited;
   while (producer != nullptr && producer->opcode() == HloOpcode::kAsyncUpdate) {
+    if (!visited.insert(producer).second) {
+      return nullptr;
+    }
     if (producer->operand_count() == 0 || producer->operand(0) == nullptr) {
       return nullptr;
     }
@@ -596,9 +625,13 @@ HloComputation* HloAsyncInstruction::async_wrapped_computation() const {
   }
   HloAsyncInstruction* producer =
       FindAsyncChainProducer(const_cast<HloInstruction*>(operand(0)));
+  absl::flat_hash_set<const HloInstruction*> visited;
   while (producer != nullptr) {
     if (!producer->called_computations().empty()) {
       return producer->called_computations().front();
+    }
+    if (producer == this || !visited.insert(producer).second) {
+      return nullptr;
     }
     if (producer->operands().empty() || producer->operand(0) == nullptr) {
       break;
@@ -783,8 +816,7 @@ void HloAsyncStartInstruction::PrintExtraAttributesImpl(
   if (options.syntax_sugar_async_ops() &&
       async_wrapped_computation()->CanExpandIntoSingleInstruction()) {
     HloPrintOptions nested_options = options;
-    nested_options.set_print_frontend_attributes(
-        frontend_attributes().map().empty());
+    nested_options.set_print_frontend_attributes(!has_frontend_attributes());
     async_wrapped_instruction()->PrintExtraAttributes(printer, nested_options);
   }
 
@@ -3327,14 +3359,9 @@ HloCallInstruction::HloCallInstruction(const Shape& shape,
   CHECK(decomposition_root != nullptr);
   SetAndSanitizeName(HloOpcodeString(opcode()));
 
-  FrontendAttributes frontend_attributes;
-  frontend_attributes.mutable_map()->insert({"composite.name", name});
-  frontend_attributes.mutable_map()->insert(
-      {"composite.attributes", attributes});
-  frontend_attributes.mutable_map()->insert(
-      {"composite.version", std::to_string(version)});
-
-  add_frontend_attributes(frontend_attributes);
+  add_frontend_attribute("composite.name", name);
+  add_frontend_attribute("composite.attributes", attributes);
+  add_frontend_attribute("composite.version", std::to_string(version));
   set_is_composite(true);
   set_metadata(decomposition_root->metadata());
   CloneAndAppendInstructionIntoCalledComputation(decomposition_root);
@@ -3346,14 +3373,9 @@ HloCallInstruction::HloCallInstruction(
     const std::string& attributes, int64_t version)
     : HloCallableInstruction(HloOpcode::kCall, shape, operands, decomposition,
                              name, attributes, version) {
-  FrontendAttributes frontend_attributes;
-  frontend_attributes.mutable_map()->insert({"composite.name", name});
-  frontend_attributes.mutable_map()->insert(
-      {"composite.attributes", attributes});
-  frontend_attributes.mutable_map()->insert(
-      {"composite.version", std::to_string(version)});
-
-  add_frontend_attributes(frontend_attributes);
+  add_frontend_attribute("composite.name", name);
+  add_frontend_attribute("composite.attributes", attributes);
+  add_frontend_attribute("composite.version", std::to_string(version));
   set_is_composite(true);
 }
 
@@ -3752,8 +3774,8 @@ bool HloConvolutionInstruction::IdenticalSlowPath(
          protobuf_util::HaveSameSerialization(
              convolution_dimension_numbers(),
              casted_other.convolution_dimension_numbers()) &&
-         protobuf_util::HaveSameSerialization(
-             precision_config(), casted_other.precision_config()) &&
+         PrecisionConfigsIdentical(precision_config(),
+                                   casted_other.precision_config()) &&
          protobuf_util::HaveSameSerialization(sparsity_config(),
                                               casted_other.sparsity_config()) &&
          protobuf_util::HaveSameSerialization(
@@ -4141,8 +4163,8 @@ bool HloCustomCallInstruction::IdenticalSlowPath(
       casted_other.output_to_operand_aliasing()) {
     return false;
   }
-  if (!protobuf_util::HaveSameSerialization(precision_config(),
-                                            casted_other.precision_config())) {
+  if (!PrecisionConfigsIdentical(precision_config(),
+                                 casted_other.precision_config())) {
     return false;
   }
 
@@ -4627,6 +4649,13 @@ void HloDotInstruction::PrintExtraAttributesImpl(
   }
 }
 
+void HloDotInstruction::HashAdditionalAttributes(absl::HashState h) const {
+  h = absl::HashState::combine(
+      std::move(h),
+      protobuf_util::ProtobufHashBySerialization(dot_dimension_numbers()));
+  HashPrecisionConfig(std::move(h), precision_config());
+}
+
 bool HloDotInstruction::IdenticalSlowPath(
     const HloInstruction& other,
     absl::FunctionRef<bool(const HloComputation*, const HloComputation*)>
@@ -4634,8 +4663,8 @@ bool HloDotInstruction::IdenticalSlowPath(
   const auto& casted_other = static_cast<const HloDotInstruction&>(other);
   return protobuf_util::HaveSameSerialization(
              dot_dimension_numbers(), casted_other.dot_dimension_numbers()) &&
-         protobuf_util::HaveSameSerialization(
-             precision_config(), casted_other.precision_config()) &&
+         PrecisionConfigsIdentical(precision_config(),
+                                   casted_other.precision_config()) &&
          protobuf_util::HaveSameSerialization(sparsity_config(),
                                               casted_other.sparsity_config()) &&
          protobuf_util::HaveSameSerialization(
@@ -4695,6 +4724,18 @@ void HloDotGeneralInstruction::PrintExtraAttributesImpl(
   }
 }
 
+void HloDotGeneralInstruction::HashAdditionalAttributes(
+    absl::HashState h) const {
+  h = absl::HashState::combine(
+      std::move(h),
+      protobuf_util::ProtobufHashBySerialization(dot_dimension_numbers()));
+  h = HashPrecisionConfig(std::move(h), precision_config());
+  absl::HashState::combine(
+      std::move(h),
+      protobuf_util::ProtobufHashBySerialization(sparsity_config()),
+      protobuf_util::ProtobufHashBySerialization(block_scaling_config()));
+}
+
 bool HloDotGeneralInstruction::IdenticalSlowPath(
     const HloInstruction& other,
     absl::FunctionRef<bool(const HloComputation*, const HloComputation*)>
@@ -4703,8 +4744,8 @@ bool HloDotGeneralInstruction::IdenticalSlowPath(
       static_cast<const HloDotGeneralInstruction&>(other);
   return protobuf_util::HaveSameSerialization(
              dot_dimension_numbers(), casted_other.dot_dimension_numbers()) &&
-         protobuf_util::HaveSameSerialization(
-             precision_config(), casted_other.precision_config()) &&
+         PrecisionConfigsIdentical(precision_config(),
+                                   casted_other.precision_config()) &&
          protobuf_util::HaveSameSerialization(sparsity_config(),
                                               casted_other.sparsity_config()) &&
          protobuf_util::HaveSameSerialization(
@@ -4758,8 +4799,8 @@ bool HloRaggedDotInstruction::IdenticalSlowPath(
   return protobuf_util::HaveSameSerialization(
              ragged_dot_dimension_numbers(),
              casted_other.ragged_dot_dimension_numbers()) &&
-         protobuf_util::HaveSameSerialization(precision_config(),
-                                              casted_other.precision_config());
+         PrecisionConfigsIdentical(precision_config(),
+                                   casted_other.precision_config());
 }
 
 std::unique_ptr<HloInstruction>
@@ -4807,8 +4848,8 @@ bool HloScaledDotInstruction::IdenticalSlowPath(
   const auto& casted_other = static_cast<const HloScaledDotInstruction&>(other);
   return protobuf_util::HaveSameSerialization(
              dot_dimension_numbers(), casted_other.dot_dimension_numbers()) &&
-         protobuf_util::HaveSameSerialization(precision_config(),
-                                              casted_other.precision_config());
+         PrecisionConfigsIdentical(precision_config(),
+                                   casted_other.precision_config());
 }
 
 std::unique_ptr<HloInstruction>

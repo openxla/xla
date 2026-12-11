@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -39,7 +40,6 @@ limitations under the License.
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
-#include "xla/service/gpu/gpu_constants.h"
 #include "xla/service/logical_buffer.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -62,6 +62,14 @@ using KernelArgumentsTest = HloHardwareIndependentTestBase;
 
 int64_t BufferSizeBytes(const BufferValue& buffer) {
   return ShapeUtil::ByteSizeOf(buffer.shape(), sizeof(void*));
+}
+
+KernelArguments::BufferAlignment GetDummyBufferAlignment() {
+  KernelArguments::BufferAlignment buffer_alignment;
+  buffer_alignment.entry_parameter_align_bytes = 1;
+  buffer_alignment.xla_allocated_buffer_align_bytes = 1;
+  buffer_alignment.constant_buffer_align_bytes = 1;
+  return buffer_alignment;
 }
 
 TEST_F(KernelArgumentsTest, GetArgumentBufferSlices) {
@@ -92,7 +100,7 @@ TEST_F(KernelArgumentsTest, GetArgumentBufferSlices) {
 
   ASSERT_OK_AND_ASSIGN(
       auto kernel_arguments,
-      KernelArguments::Create(*assignment, gpu::GetDefaultBufferAlignment(),
+      KernelArguments::Create(*assignment, GetDummyBufferAlignment(),
                               module->entry_computation()->root_instruction()));
 
   // Three arguments, one for each parameter, plus one for the output.
@@ -145,10 +153,7 @@ ENTRY main {
           &alias_info, [](LogicalBuffer::Color) { return 1; },
           std::move(opts)));
 
-  KernelArguments::BufferAlignment buffer_alignment;
-  buffer_alignment.entry_parameter_align_bytes = 1;
-  buffer_alignment.constant_buffer_align_bytes = 1;
-  buffer_alignment.xla_allocated_buffer_align_bytes = 1;
+  KernelArguments::BufferAlignment buffer_alignment = GetDummyBufferAlignment();
 
   // Test 1: Create regular (non-interleaved) arguments for baseline
   ASSERT_OK_AND_ASSIGN(
@@ -210,10 +215,7 @@ ENTRY main {
           &BufferSizeBytes, &alias_info, [](LogicalBuffer::Color) { return 1; },
           std::move(opts)));
 
-  KernelArguments::BufferAlignment buffer_alignment;
-  buffer_alignment.entry_parameter_align_bytes = 1;
-  buffer_alignment.constant_buffer_align_bytes = 1;
-  buffer_alignment.xla_allocated_buffer_align_bytes = 1;
+  KernelArguments::BufferAlignment buffer_alignment = GetDummyBufferAlignment();
 
   // Test 1: Create regular (non-interleaved) arguments for baseline
   ASSERT_OK_AND_ASSIGN(
@@ -280,10 +282,7 @@ ENTRY main {
           &BufferSizeBytes, &alias_info, [](LogicalBuffer::Color) { return 1; },
           std::move(opts)));
 
-  KernelArguments::BufferAlignment buffer_alignment;
-  buffer_alignment.entry_parameter_align_bytes = 1;
-  buffer_alignment.constant_buffer_align_bytes = 1;
-  buffer_alignment.xla_allocated_buffer_align_bytes = 1;
+  KernelArguments::BufferAlignment buffer_alignment = GetDummyBufferAlignment();
 
   // Test case: Output index out of bounds
   // root->operands() = {param0, param0} (2 operands, but same parameter used
@@ -320,10 +319,7 @@ ENTRY main {
           &BufferSizeBytes, &alias_info, [](LogicalBuffer::Color) { return 1; },
           std::move(opts)));
 
-  KernelArguments::BufferAlignment buffer_alignment;
-  buffer_alignment.entry_parameter_align_bytes = 1;
-  buffer_alignment.constant_buffer_align_bytes = 1;
-  buffer_alignment.xla_allocated_buffer_align_bytes = 1;
+  KernelArguments::BufferAlignment buffer_alignment = GetDummyBufferAlignment();
 
   // Test case: Empty interleaved indices should fall back to regular Create
   std::vector<int32_t> empty_indices = {};
@@ -368,7 +364,7 @@ TEST_F(KernelArgumentsTest, UnmanagedArguments) {
 
   ASSERT_OK_AND_ASSIGN(
       auto kernel_arguments,
-      KernelArguments::Create(*assignment, gpu::GetDefaultBufferAlignment(),
+      KernelArguments::Create(*assignment, GetDummyBufferAlignment(),
                               module->entry_computation()->root_instruction(),
                               unmanaged_arguments));
   // 3 managed arguments + 4 unmanaged arguments.
@@ -415,7 +411,7 @@ TEST_F(KernelArgumentsTest,
 
   ASSERT_OK_AND_ASSIGN(
       auto kernel_arguments,
-      KernelArguments::Create(*assignment, gpu::GetDefaultBufferAlignment(),
+      KernelArguments::Create(*assignment, GetDummyBufferAlignment(),
                               module->entry_computation()->root_instruction()));
 
   std::vector<bool> invariant_flags;
@@ -453,7 +449,7 @@ TEST_F(KernelArgumentsTest,
   const std::vector<int32_t> interleaved_output_indices = {1, 3, 5};
   ASSERT_OK_AND_ASSIGN(
       KernelArguments kernel_arguments,
-      KernelArguments::Create(*assignment, gpu::GetDefaultBufferAlignment(),
+      KernelArguments::Create(*assignment, GetDummyBufferAlignment(),
                               module->entry_computation()->root_instruction(),
                               interleaved_output_indices));
 
@@ -491,18 +487,17 @@ TEST_F(KernelArgumentsTest,
 
   const std::vector<int32_t> too_few_indices = {1, 3};
   EXPECT_THAT(
-      KernelArguments::Create(*assignment, gpu::GetDefaultBufferAlignment(),
-                              root, too_few_indices),
+      KernelArguments::Create(*assignment, GetDummyBufferAlignment(), root,
+                              too_few_indices),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("Expected an interleaving index for each of the 3 "
                          "results")));
 
   const std::vector<int32_t> unordered_indices = {1, 5, 3};
-  EXPECT_THAT(
-      KernelArguments::Create(*assignment, gpu::GetDefaultBufferAlignment(),
-                              root, unordered_indices),
-      StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr("must be strictly increasing")));
+  EXPECT_THAT(KernelArguments::Create(*assignment, GetDummyBufferAlignment(),
+                                      root, unordered_indices),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("must be strictly increasing")));
 }
 
 TEST_F(KernelArgumentsTest, SliceProviderCanOverrideBufferAssignment) {
@@ -544,8 +539,7 @@ TEST_F(KernelArgumentsTest, SliceProviderCanOverrideBufferAssignment) {
 
   ASSERT_OK_AND_ASSIGN(
       KernelArguments kernel_arguments,
-      KernelArguments::Create(slice_provider, gpu::GetDefaultBufferAlignment(),
-                              root));
+      KernelArguments::Create(slice_provider, GetDummyBufferAlignment(), root));
 
   ASSERT_THAT(kernel_arguments.args(), SizeIs(3));
   EXPECT_EQ(kernel_arguments.args()[0].slice(), param1_slice);
@@ -568,7 +562,7 @@ TEST_F(KernelArgumentsTest, SliceProviderErrorsArePropagated) {
   };
 
   EXPECT_THAT(
-      KernelArguments::Create(slice_provider, gpu::GetDefaultBufferAlignment(),
+      KernelArguments::Create(slice_provider, GetDummyBufferAlignment(),
                               module->entry_computation()->root_instruction()),
       StatusIs(absl::StatusCode::kNotFound, HasSubstr("no slice for you")));
 }
@@ -594,8 +588,7 @@ TEST_F(KernelArgumentsTest, OperandAndResultIndices) {
 
   ASSERT_OK_AND_ASSIGN(
       KernelArguments kernel_arguments,
-      KernelArguments::Create(*assignment, gpu::GetDefaultBufferAlignment(),
-                              root));
+      KernelArguments::Create(*assignment, GetDummyBufferAlignment(), root));
 
   // Operands come first, then the array leaves of the result shape.
   EXPECT_THAT(kernel_arguments.PositionOfOperand(0), IsOkAndHolds(0));
@@ -635,8 +628,8 @@ TEST_F(KernelArgumentsTest, OperandAndResultPositionsFollowInterleaving) {
   std::vector<int32_t> interleaved_indices = {1, 3};
   ASSERT_OK_AND_ASSIGN(
       KernelArguments kernel_arguments,
-      KernelArguments::Create(*assignment, gpu::GetDefaultBufferAlignment(),
-                              root, interleaved_indices));
+      KernelArguments::Create(*assignment, GetDummyBufferAlignment(), root,
+                              interleaved_indices));
 
   EXPECT_THAT(kernel_arguments.PositionOfOperand(0), IsOkAndHolds(0));
   EXPECT_THAT(kernel_arguments.PositionOfResult({0}), IsOkAndHolds(1));
@@ -664,8 +657,7 @@ TEST_F(KernelArgumentsTest, PositionOfResultOfNonTupleResult) {
 
   ASSERT_OK_AND_ASSIGN(
       KernelArguments kernel_arguments,
-      KernelArguments::Create(*assignment, gpu::GetDefaultBufferAlignment(),
-                              root));
+      KernelArguments::Create(*assignment, GetDummyBufferAlignment(), root));
 
   EXPECT_THAT(kernel_arguments.PositionOfResult({}), IsOkAndHolds(2));
   EXPECT_THAT(kernel_arguments.PositionOfResult({0}),
@@ -728,12 +720,10 @@ TEST_F(KernelArgumentsTest, NonInvariantOperandChangesFingerprint) {
   const HloInstruction* f_ro_1 = root->operand(1);
   ASSERT_OK_AND_ASSIGN(
       KernelArguments ro_args0,
-      KernelArguments::Create(*assignment, gpu::GetDefaultBufferAlignment(),
-                              f_ro_0));
+      KernelArguments::Create(*assignment, GetDummyBufferAlignment(), f_ro_0));
   ASSERT_OK_AND_ASSIGN(
       KernelArguments ro_args1,
-      KernelArguments::Create(*assignment, gpu::GetDefaultBufferAlignment(),
-                              f_ro_1));
+      KernelArguments::Create(*assignment, GetDummyBufferAlignment(), f_ro_1));
   ASSERT_FALSE(ro_args0.args()[0].written());
   EXPECT_NE(GetComputationFingerprint(f_ro_0->fused_instructions_computation(),
                                       ro_args0.args()),
@@ -744,12 +734,10 @@ TEST_F(KernelArgumentsTest, NonInvariantOperandChangesFingerprint) {
   const HloInstruction* f_rw_1 = root->operand(3);
   ASSERT_OK_AND_ASSIGN(
       KernelArguments rw_args0,
-      KernelArguments::Create(*assignment, gpu::GetDefaultBufferAlignment(),
-                              f_rw_0));
+      KernelArguments::Create(*assignment, GetDummyBufferAlignment(), f_rw_0));
   ASSERT_OK_AND_ASSIGN(
       KernelArguments rw_args1,
-      KernelArguments::Create(*assignment, gpu::GetDefaultBufferAlignment(),
-                              f_rw_1));
+      KernelArguments::Create(*assignment, GetDummyBufferAlignment(), f_rw_1));
   ASSERT_TRUE(rw_args0.args()[0].written());
   EXPECT_NE(GetComputationFingerprint(f_rw_0->fused_instructions_computation(),
                                       rw_args0.args()),
@@ -778,8 +766,7 @@ TEST_F(KernelArgumentsTest, PartiallyOverlappingSlicesMarkBothAliased) {
   };
   ASSERT_OK_AND_ASSIGN(
       KernelArguments args,
-      KernelArguments::Create(slice_provider, gpu::GetDefaultBufferAlignment(),
-                              root));
+      KernelArguments::Create(slice_provider, GetDummyBufferAlignment(), root));
   ASSERT_THAT(args.args(), SizeIs(2));
   EXPECT_FALSE(args.args()[0].written());
   EXPECT_TRUE(args.args()[0].aliased());
@@ -825,5 +812,94 @@ TEST_F(KernelArgumentsTest, ProtoRoundTrip) {
   EXPECT_THAT(round_trip_proto, EqualsProto(proto));
 }
 
+TEST_F(KernelArgumentsTest,
+       CreateWithPreconfiguredUnmanagedArgumentsPreservesPositionsAndAttrs) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+    ENTRY main {
+      p0 = f32[4] parameter(0)
+      ROOT r = f32[4] negate(p0)
+    }
+  )"));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  BufferAllocation alloc(/*index=*/0, /*size=*/32, /*color=*/0);
+  auto slice_provider =
+      [&](const HloInstruction& instruction,
+          const ShapeIndex& index) -> absl::StatusOr<BufferAllocation::Slice> {
+    int64_t offset = (&instruction == root) ? 16 : 0;
+    return BufferAllocation::Slice(&alloc, offset, 16);
+  };
+  std::vector<KernelArgument> unmanaged = {
+      KernelArgument(
+          ShapeUtil::MakeShape(U64, {2}),
+          KernelArgument::UnmanagedOptions{/*alignment=*/16, /*written=*/false,
+                                           /*aliased=*/false}),
+      KernelArgument(
+          ShapeUtil::MakeShape(S32, {}),
+          KernelArgument::UnmanagedOptions{/*alignment=*/0, /*written=*/false,
+                                           /*aliased=*/false}),
+  };
+  ASSERT_OK_AND_ASSIGN(
+      KernelArguments args,
+      KernelArguments::Create(slice_provider, GetDummyBufferAlignment(), root,
+                              absl::MakeConstSpan(unmanaged)));
+  EXPECT_THAT(args.PositionOfOperand(0), IsOkAndHolds(0));
+  EXPECT_THAT(args.PositionOfResult({}), IsOkAndHolds(1));
+  ASSERT_THAT(args.args(), SizeIs(4));
+  EXPECT_EQ(args.args()[0].dereferenceable_bytes(), 16);
+  EXPECT_EQ(args.args()[0].slice_index(), 0);
+  auto check_unmanaged = [](const KernelArgument& arg, int64_t deref_bytes,
+                            int64_t alignment) {
+    EXPECT_EQ(arg.kind(), KernelArgument::Kind::kUnmanaged);
+    EXPECT_EQ(arg.dereferenceable_bytes(), deref_bytes);
+    EXPECT_EQ(arg.alignment(), alignment);
+    EXPECT_FALSE(arg.written());
+    EXPECT_FALSE(arg.aliased());
+    EXPECT_EQ(arg.slice_index(), std::nullopt);
+  };
+  check_unmanaged(args.args()[2], /*deref_bytes=*/16, /*alignment=*/16);
+  check_unmanaged(args.args()[3], /*deref_bytes=*/4, /*alignment=*/0);
+  EXPECT_THAT(GetArgumentFingerprint(args.args()), HasSubstr("ux16,ux0"));
+
+  ASSERT_OK_AND_ASSIGN(KernelArgumentsProto proto, args.ToProto());
+  ASSERT_OK_AND_ASSIGN(
+      KernelArguments round_trip,
+      KernelArguments::FromProto(proto, absl::MakeConstSpan(&alloc, 1)));
+  ASSERT_THAT(round_trip.args(), SizeIs(4));
+  EXPECT_EQ(round_trip.args()[0].dereferenceable_bytes(), 16);
+  check_unmanaged(round_trip.args()[2], /*deref_bytes=*/16, /*alignment=*/16);
+  check_unmanaged(round_trip.args()[3], /*deref_bytes=*/4, /*alignment=*/0);
+
+  KernelArgument managed(ShapeUtil::MakeShape(F32, {4}),
+                         BufferAllocation::Slice(&alloc, 0, 16));
+  EXPECT_THAT(KernelArguments::Create(slice_provider, GetDummyBufferAlignment(),
+                                      root, absl::MakeConstSpan(&managed, 1)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BufferAlignmentTest, ForAllocationSelectsAlignmentByAllocationKind) {
+  constexpr KernelArguments::BufferAlignment kAlignment{
+      /*entry_parameter_align_bytes=*/16,
+      /*xla_allocated_buffer_align_bytes=*/256,
+      /*constant_buffer_align_bytes=*/64,
+  };
+
+  BufferAllocation entry_param(/*index=*/0, /*size=*/16, /*color=*/0);
+  entry_param.set_entry_computation_parameter(
+      /*parameter_number=*/0, /*param_shape_index=*/{},
+      /*parameter_aliased_with_output=*/false);
+  EXPECT_EQ(kAlignment.ForAllocation(entry_param), 16);
+
+  BufferAllocation constant(/*index=*/1, /*size=*/16, /*color=*/0);
+  constant.set_constant(true);
+  EXPECT_EQ(kAlignment.ForAllocation(constant), 64);
+
+  BufferAllocation persistent(/*index=*/2, /*size=*/16, /*color=*/0);
+  persistent.set_persistent(true);
+  EXPECT_EQ(kAlignment.ForAllocation(persistent), 256);
+
+  BufferAllocation temporary(/*index=*/3, /*size=*/16, /*color=*/0);
+  EXPECT_EQ(kAlignment.ForAllocation(temporary), 256);
+}
 }  // namespace
 }  // namespace xla::emitters

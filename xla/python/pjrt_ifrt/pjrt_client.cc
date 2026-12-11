@@ -630,6 +630,13 @@ absl::StatusOr<ArrayRef> MakeStringArrayFromHostBuffer(
 
   ABSL_RETURN_IF_ERROR(param_validation);
 
+  const int64_t num_addressable_devices =
+      sharding->devices()->AddressableDeviceList()->size();
+  if (num_addressable_devices == 0) {
+    return InvalidArgument("Cannot copy array to non-addressable device: %v",
+                           sharding->devices());
+  }
+
   auto num_elements = shape.num_elements();
   auto strings = std::make_shared<std::vector<absl::Cord>>();
   strings->reserve(num_elements);
@@ -640,16 +647,19 @@ absl::StatusOr<ArrayRef> MakeStringArrayFromHostBuffer(
   host_buffer_hold.reset();
 
   BasicStringArray::Buffers buffers;
-  buffers.push_back(*strings);
+  buffers.reserve(num_addressable_devices);
+  for (int64_t i = 0; i < num_addressable_devices; ++i) {
+    buffers.push_back(*strings);
+  }
 
   return BasicStringArray::Create(
       client, std::move(shape), std::move(sharding),
       tsl::Future<BasicStringArray::Buffers>(std::move(buffers)),
-      std::move(strings));
+      std::move(strings), dtype);
 }
 
 absl::StatusOr<ArrayRef> AssembleStringArrayFromSingleDeviceStringArrays(
-    PjRtClient* client, Shape shape, ShardingRef sharding,
+    PjRtClient* client, DType dtype, Shape shape, ShardingRef sharding,
     absl::Span<ArrayRef> arrays, ArrayCopySemantics array_copy_semantics,
     SingleDeviceShardSemantics single_device_shard_semantics) {
   if (single_device_shard_semantics == SingleDeviceShardSemantics::kAllShards &&
@@ -745,6 +755,12 @@ absl::StatusOr<ArrayRef> AssembleStringArrayFromSingleDeviceStringArrays(
                           basic_string_array->sharding(), i));
     }
 
+    if (basic_string_array->dtype() != dtype) {
+      return InvalidArgument(
+          "Every input must have expected dtype %v, got %v for shard %d", dtype,
+          basic_string_array->dtype(), i);
+    }
+
     basic_string_array->buffers().OnReady(
         [shard_index = i, buffer_copier](
             absl::StatusOr<BasicStringArray::Buffers> strbuf) mutable {
@@ -754,7 +770,7 @@ absl::StatusOr<ArrayRef> AssembleStringArrayFromSingleDeviceStringArrays(
 
   return BasicStringArray::Create(client, std::move(shape), std::move(sharding),
                                   buffers_future,
-                                  std::move(on_done_with_buffer));
+                                  std::move(on_done_with_buffer), dtype);
 }
 
 // Copies the buffer at the given index in each array to a buffer on the given
@@ -1049,10 +1065,11 @@ absl::StatusOr<ArrayRef> PjRtClient::MakeArrayFromHostBuffer(
     std::optional<absl::Span<const int64_t>> byte_strides, ShardingRef sharding,
     LayoutRef layout, Client::HostBufferSemantics semantics,
     std::shared_ptr<const void> host_buffer_hold) {
-  if (dtype.kind() == DType::kString) {
+  if (dtype.kind() == DType::kString || dtype.kind() == DType::kBytes) {
     if (layout != nullptr) {
       return InvalidArgument(
-          "String arrays do not support custom layouts: layout=%v", *layout);
+          "String/bytes arrays do not support custom layouts: layout=%v",
+          *layout);
     }
     return MakeStringArrayFromHostBuffer(this, data, dtype, shape, byte_strides,
                                          sharding, semantics,
@@ -1159,12 +1176,14 @@ absl::StatusOr<std::vector<ArrayRef>> PjRtClient::MakeErrorArrays(
   std::vector<ArrayRef> arrays;
   arrays.reserve(array_specs.size());
   for (const auto& array_spec : array_specs) {
-    if (array_spec.dtype.kind() == DType::kString) {
-      ABSL_ASSIGN_OR_RETURN(arrays.emplace_back(),
-                            BasicStringArray::Create(
-                                this, array_spec.shape, array_spec.sharding,
-                                tsl::Future<BasicStringArray::Buffers>(error),
-                                /*on_done_with_buffer=*/nullptr));
+    if (array_spec.dtype.kind() == DType::kString ||
+        array_spec.dtype.kind() == DType::kBytes) {
+      ABSL_ASSIGN_OR_RETURN(
+          arrays.emplace_back(),
+          BasicStringArray::Create(
+              this, array_spec.shape, array_spec.sharding,
+              tsl::Future<BasicStringArray::Buffers>(error),
+              /*on_done_with_buffer=*/nullptr, array_spec.dtype));
       continue;
     }
 
@@ -1215,7 +1234,7 @@ absl::StatusOr<std::vector<ArrayRef>> PjRtClient::MakeErrorArrays(
     }
     ABSL_ASSIGN_OR_RETURN(
         arrays.emplace_back(),
-        PjRtArray::Create(this, array_spec.dtype, std::move(shard_shape),
+        PjRtArray::Create(this, array_spec.dtype, array_spec.shape,
                           array_spec.sharding, std::move(buffers),
                           array_spec.layout));
   }
@@ -1241,6 +1260,14 @@ absl::StatusOr<ArrayRef> PjRtClient::AssembleArrayFromSingleDeviceArrays(
           "must be one, but the actual size is %d",
           arrays.size());
     }
+    if (arrays[0]->IsDeleted()) {
+      return InvalidArgument(
+          "Input array 0 has already been deleted or donated");
+    }
+    if (arrays[0]->dtype() != dtype) {
+      return InvalidArgument("Input array 0 has dtype %v, expected %v",
+                             arrays[0]->dtype(), dtype);
+    }
     return arrays[0];
   }
   if (!isa<const SingleDeviceSharding, const OpaqueSharding,
@@ -1264,9 +1291,9 @@ absl::StatusOr<ArrayRef> PjRtClient::AssembleArrayFromSingleDeviceArrays(
         "single-shard arrays: %d vs. %d",
         sharding->devices()->AddressableDeviceList()->size(), arrays.size());
   }
-  if (dtype.kind() == DType::kString) {
+  if (dtype.kind() == DType::kString || dtype.kind() == DType::kBytes) {
     return AssembleStringArrayFromSingleDeviceStringArrays(
-        this, shape, sharding, arrays, array_copy_semantics,
+        this, dtype, shape, sharding, arrays, array_copy_semantics,
         single_device_shard_semantics);
   }
   PjRtArray::PjRtBuffers buffers;
@@ -1278,6 +1305,10 @@ absl::StatusOr<ArrayRef> PjRtClient::AssembleArrayFromSingleDeviceArrays(
           arrays[i]->DebugString());
     }
     auto* array = static_cast<PjRtCompatibleArray*>(arrays[i].get());
+    if (array->IsDeleted()) {
+      return InvalidArgument(
+          "Input array %d has already been deleted or donated", i);
+    }
     if (array->dtype() != dtype) {
       return InvalidArgument(
           "Every input must have the same dtype: %v (shard 0) vs. %v (shard "
@@ -1307,7 +1338,7 @@ absl::StatusOr<ArrayRef> PjRtClient::AssembleArrayFromSingleDeviceArrays(
   // TODO(emilyaf): Remove the following logic once layout is plumbed through.
   std::shared_ptr<const xla::PjRtLayout> layout;
   if (!arrays.empty()) {
-    ABSL_ASSIGN_OR_RETURN(layout, arrays.front()->pjrt_layout());
+    layout = arrays.front()->pjrt_layout();
   }
   return PjRtArray::Create(this, dtype, std::move(shape), std::move(sharding),
                            std::move(buffers), std::move(layout));
@@ -1463,6 +1494,12 @@ PjRtClient::CopyArraysForCrossHost(absl::Span<ArrayRef> arrays,
                                    DeviceListRef dst_devices,
                                    std::optional<MemoryKind> memory_kind,
                                    ArrayCopySemantics semantics) {
+  for (size_t i = 0; i < arrays.size(); ++i) {
+    if (arrays[i]->IsDeleted()) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "CopyArrays input array %d has already been deleted or donated", i));
+    }
+  }
   std::vector<ArrayRef> new_arrays;
   new_arrays.reserve(arrays.size());
   std::vector<std::vector<std::shared_ptr<PjRtBuffer>>> recv_buffers;
@@ -1625,7 +1662,8 @@ PjRtClient::CopyArraysForCrossHost(absl::Span<ArrayRef> arrays,
         ShardingRef new_sharding,
         arrays[i]->shared_ptr_sharding()->WithDeviceAssignment(dst_devices,
                                                                memory_kind));
-    ABSL_ASSIGN_OR_RETURN(auto new_layout, arrays[i]->pjrt_layout());
+    std::shared_ptr<const xla::PjRtLayout> new_layout =
+        arrays[i]->pjrt_layout();
     ABSL_ASSIGN_OR_RETURN(
         new_arrays.emplace_back(),
         PjRtArray::Create(this, arrays[i]->dtype(), arrays[i]->shape(),
@@ -1885,6 +1923,10 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> PjRtClient::BitcastArrays(
       return absl::InvalidArgumentError(
           absl::StrFormat("Array %d is not a PjRtArray", i));
     }
+    if (pjrt_array->IsDeleted()) {
+      return absl::InvalidArgumentError(
+          absl::StrFormat("Array %d has already been deleted or donated", i));
+    }
 
     absl::Span<const std::shared_ptr<PjRtBuffer>> buffers =
         pjrt_array->pjrt_buffers();
@@ -1931,6 +1973,10 @@ tsl::Future<std::vector<uint64_t>> PjRtClient::HashValues(
     if (pjrt_array == nullptr) {
       return absl::UnimplementedError(
           "PjRtClient::HashValues requires PjRtCompatibleArray");
+    }
+    if (pjrt_array->IsDeleted()) {
+      return absl::InvalidArgumentError(
+          absl::StrFormat("Value %d has already been deleted or donated", i));
     }
     if (!pjrt_array->sharding().devices()->IsFullyAddressable()) {
       return absl::UnimplementedError(
@@ -2065,7 +2111,81 @@ absl::StatusOr<tsl::RCReference<Tuple>> PjRtClient::MakeTuple(
 
 absl::StatusOr<BundleRef> PjRtClient::Bundle(absl::Span<ValueRef> values,
                                              ArrayCopySemantics semantics) {
-  return BasicBundle::Create(values, semantics);
+  if (semantics != ArrayCopySemantics::kDonateInput || values.empty()) {
+    return BasicBundle::Create(values, semantics);
+  }
+
+  absl::flat_hash_set<Value*> seen_values;
+  seen_values.reserve(values.size());
+  for (const ValueRef& value : values) {
+    if (value->client() != this) {
+      return absl::InvalidArgumentError("Values must use the same client");
+    }
+    if (value->IsDeleted()) {
+      return absl::FailedPreconditionError(
+          "Value has already been deleted or donated.");
+    }
+    if (!seen_values.insert(value.get()).second) {
+      return absl::InvalidArgumentError(
+          "Duplicate value in Bundle with kDonateInput");
+    }
+    if (!isa<PjRtArray>(value.get()) && !isa<BasicStringArray>(value.get())) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Unsupported value type for Bundle with kDonateInput: ",
+                       value->DebugString()));
+    }
+  }
+
+  std::vector<ValueRef> bundled_values;
+  bundled_values.reserve(values.size());
+  for (ValueRef& value : values) {
+    if (auto* const pjrt_array = dyn_cast<PjRtArray>(value.get())) {
+      PjRtArray::PjRtBuffers out_buffers(pjrt_array->pjrt_buffers().begin(),
+                                         pjrt_array->pjrt_buffers().end());
+      std::shared_ptr<const xla::PjRtLayout> layout = pjrt_array->pjrt_layout();
+      tsl::RCReference<PjRtArray> new_array;
+      if (pjrt_array->has_dynamic_shape()) {
+        ABSL_ASSIGN_OR_RETURN(
+            new_array,
+            PjRtArray::Create(this, pjrt_array->dtype(),
+                              pjrt_array->dynamic_shape(),
+                              pjrt_array->shared_ptr_sharding(),
+                              std::move(out_buffers), std::move(layout)));
+      } else {
+        ABSL_ASSIGN_OR_RETURN(
+            new_array,
+            PjRtArray::Create(this, pjrt_array->dtype(), pjrt_array->shape(),
+                              pjrt_array->shared_ptr_sharding(),
+                              std::move(out_buffers), std::move(layout)));
+      }
+      bundled_values.push_back(std::move(new_array));
+    } else {
+      auto* const string_array = cast<BasicStringArray>(value.get());
+      ABSL_ASSIGN_OR_RETURN(
+          ArrayRef copied_array,
+          string_array->Copy(/*devices=*/std::nullopt,
+                             /*memory_kind=*/std::nullopt,
+                             ArrayCopySemantics::kDonateInput));
+      bundled_values.push_back(std::move(copied_array));
+    }
+  }
+
+  ABSL_ASSIGN_OR_RETURN(BundleRef bundle,
+                        BasicBundle::Create(absl::MakeSpan(bundled_values),
+                                            ArrayCopySemantics::kDonateInput));
+  for (ValueRef& value : values) {
+    if (auto* const pjrt_array = dyn_cast<PjRtArray>(value.get())) {
+      absl::StatusOr<absl::Span<std::shared_ptr<PjRtBuffer>>> in_buffers =
+          pjrt_array->mutable_pjrt_buffers();
+      if (in_buffers.ok()) {
+        for (std::shared_ptr<PjRtBuffer>& buffer : *in_buffers) {
+          buffer.reset();
+        }
+      }
+    }
+    value->Delete();
+  }
+  return bundle;
 }
 
 absl::StatusOr<BundleRef> PjRtClient::ConcatBundles(
@@ -2217,6 +2337,10 @@ PjRtClient::GetDefaultPjRtLayout(DType dtype, absl::Span<const int64_t> dims,
 
   auto layout =
       [&]() -> absl::StatusOr<std::shared_ptr<const xla::PjRtLayout>> {
+    if (dtype.kind() == DType::kString || dtype.kind() == DType::kBytes) {
+      return absl::UnimplementedError(
+          "String/bytes arrays do not support PjRtLayout");
+    }
     static MemoryKind kUnpinnedHostMemoryKind(UnpinnedHostMemorySpace::kKind);
     if (memory_kind == kUnpinnedHostMemoryKind) {
       return std::make_shared<xla::PjRtLayout>(

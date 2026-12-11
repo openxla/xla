@@ -25,6 +25,7 @@ limitations under the License.
 #include <optional>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -384,10 +385,21 @@ class HloModule {
   // Compute and return a topological sort of all computations in the module.
   // The sort is defined like so: if computation A has an instruction which
   // calls computation B, then A will appear after B in the sort.
-  // If `dfs_postorder` is true, the order is a DFS postorder, otherwise it is
-  // any reverse topological sort of the computations. The dfs_postorder is
-  // primarily used for printing an HLO module; it is more expensive to
-  // compute.
+  // If `dfs_postorder` is true, the order is a DFS postorder determined by the
+  // root computation order in `computations()`, each computation's instruction
+  // storage (`local_id_`) order, and each instruction's `called_computations()`
+  // order. It is preserved across `ToProto()` / `CreateFromProto()` round-trips
+  // when `preserve_instruction_ids` is true (the default), because both live
+  // instruction order and relative root order are preserved; when
+  // `preserve_instruction_ids` is false, instructions are reindexed into
+  // `MakeInstructionPostOrder()`, which can change the DFS order unless each
+  // computation's instruction order is already a fixed point of
+  // `MakeInstructionPostOrder()`. Otherwise it returns an online reverse
+  // topological sort whose tie-breaking also depends on prior computation and
+  // edge insertion history. `dfs_postorder` is more expensive to compute, so
+  // pass true only when a consistent order independent of `TopologicalSort`
+  // history is required (e.g., printing, serialization, content sorting, or
+  // analyses whose iteration order affects compiled output).
   std::vector<HloComputation*> MakeComputationPostOrder(
       bool dfs_postorder = false) const {
     return MakeComputationPostOrder({}, dfs_postorder);
@@ -408,9 +420,10 @@ class HloModule {
       bool dfs_postorder = false) const;
 
   // If config().content_aware_computation_sorting() is true, sorts computations
-  // by their contents, otherwise returns MakeComputationPostOrder(). Note that
-  // the sort is potentially expensive, so this should be used only if a
-  // consistent order is required.
+  // by their contents, otherwise returns
+  // MakeComputationPostOrder(/*dfs_postorder=*/true). Note that the sort is
+  // potentially expensive, so this should be used only if a consistent order is
+  // required.
   std::vector<HloComputation*> MakeComputationSorted() const {
     return MakeComputationSorted({});
   }
@@ -436,16 +449,22 @@ class HloModule {
   std::vector<HloComputation*> MakeNonfusionComputations(
       const absl::flat_hash_set<absl::string_view>& execution_threads) const;
 
-  // Same as MakeNonfusionComputations() but sorting computations by content.
-  // Note that the sort is potentially expensive, so this should be used only if
-  // a consistent order is required.
+  // Filters MakeComputationPostOrder(/*dfs_postorder=*/true) to non-fusion
+  // computations, and sorts the result by content if
+  // config().content_aware_computation_sorting() is true (unlike
+  // MakeNonfusionComputations(), which uses `dfs_postorder=false`). Note that
+  // the sort is potentially expensive, so this should be used only if a
+  // consistent order is required.
   std::vector<HloComputation*> MakeNonfusionComputationsSorted() const {
     return MakeNonfusionComputationsSorted({});
   }
   // Same as above but only for specified `execution_threads`. Empty
   // `execution_threads` list means all execution threads are included.
+  // `print_options` controls how computations are fingerprinted for sorting.
   std::vector<HloComputation*> MakeNonfusionComputationsSorted(
-      const absl::flat_hash_set<absl::string_view>& execution_threads) const;
+      const absl::flat_hash_set<absl::string_view>& execution_threads,
+      const HloPrintOptions& print_options =
+          HloPrintOptions::ModuleFingerprint()) const;
 
   // Returns a config for modifications in current module. If the config is
   // shared with other modules, it creates a copy.
@@ -480,6 +499,9 @@ class HloModule {
   // module id.
   HloModule(const std::string& name, HloModuleConfig config,
             std::unique_ptr<CompilationEnvironments> comp_envs, int module_id);
+  std::vector<HloComputation*> MakeComputationSortedInternal(
+      const absl::flat_hash_set<absl::string_view>& execution_threads,
+      const HloPrintOptions& print_options) const;
   void PrintComputations(Printer* printer,
                          const HloPrintOptions& options) const;
   void PrintConfig(Printer* printer, const HloModuleConfig& config) const;
@@ -603,6 +625,10 @@ class HloModule {
       const HloModuleProtoWithConfig& proto,
       BufferAssignmentProto* buffer_assignment_proto,
       bool preserve_instruction_ids = true);
+
+  // Replaces the contents of this module in place with the HloModule described
+  // by `proto`.
+  absl::Status UpdateFromProto(const HloModuleProto& proto);
 
   // Creates and returns an HloModuleConfig with an appropriate program shape
   // for the HLO module in the given proto.
@@ -941,14 +967,16 @@ class HloModule {
   void CanonicalizeStackFrameIds(const StackFrameIndexProto& index_proto);
 
   // Backend config accessors for HloModule.
-  template <typename ConfigProto, EnableIfProto<ConfigProto>* = nullptr>
+  template <typename ConfigProto>
+    requires IsProtoMessage<ConfigProto>
   absl::StatusOr<ConfigProto> backend_config() const {
     ConfigProto proto;
     ABSL_RETURN_IF_ERROR(backend_config_->GetProto(&proto));
     return proto;
   }
 
-  template <typename ConfigProto, EnableIfProto<ConfigProto>* = nullptr>
+  template <typename ConfigProto>
+    requires IsProtoMessage<ConfigProto>
   absl::Status MutateBackendConfig(
       const std::function<absl::Status(ConfigProto*)>& fn) {
     if (backend_config_.use_count() > 1) {

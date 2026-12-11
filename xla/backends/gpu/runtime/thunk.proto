@@ -18,10 +18,12 @@ syntax = "proto3";
 package xla.gpu;
 
 import "xla/backends/gpu/codegen/kernels/custom_kernel.proto";
+import "xla/backends/gpu/core/launch_dimensions.proto";
 import "xla/backends/gpu/runtime/collective_kernel_thunk.proto";
 import "xla/backends/gpu/runtime/collective_thunk.proto";
 import "xla/backends/gpu/runtime/convolution_filter_thunk.proto";
 import "xla/backends/gpu/runtime/copy_thunk.proto";
+import "xla/backends/gpu/runtime/gpu_conv_runner.proto";
 import "xla/backends/gpu/runtime/thunk_kind.proto";
 import "xla/core/collectives/reduction_kind.proto";
 import "xla/core/host_offloading/host_offloading_executable.proto";
@@ -29,9 +31,6 @@ import "xla/ffi/attribute_map.proto";
 import "xla/ffi/execution_state.proto";
 import "xla/service/buffer_assignment.proto";
 import "xla/service/gpu/backend_configs.proto";
-import "xla/service/gpu/gpu_conv_runner.proto";
-import "xla/service/gpu/gpu_norm_runner.proto";
-import "xla/service/gpu/launch_dimensions.proto";
 import "xla/service/hlo.proto";
 import "xla/service/shaped_slice.proto";
 import "xla/stream_executor/gpu/blas_lt_matmul_algorithm.proto";
@@ -101,7 +100,10 @@ message KernelThunkProto {
   repeated bool written = 2;
   string kernel_name = 3;
   LaunchDimensionsProto launch_dimensions = 4;
-  optional stream_executor.ClusterDimProto cluster_dim = 5;
+  // Deprecated: cluster dimensions are now stored in
+  // LaunchDimensionsProto.cluster_dims. Kept for AOT compatibility; can be
+  // removed and reserved in June 2027.
+  optional stream_executor.ClusterDimProto cluster_dim = 5 [deprecated = true];
   int64 shmem_bytes = 6;
   optional stream_executor.gpu.TmaMetadataProto tma_metadata = 7;
   repeated int64 zeroed_output_buffer_indices = 9;
@@ -154,13 +156,15 @@ message HostSendThunkProto {
   int64 channel_id = 3;
   map<string, string> frontend_attrs = 4;
   optional int64 device_constraint = 5;
-  uint64 async_events_unique_id = 6;
+  reserved 6;
+  reserved "async_events_unique_id";
 }
 
 message HostSendDoneThunkProto {
   int64 channel_id = 1;
   optional int64 device_constraint = 2;
-  uint64 async_events_unique_id = 3;
+  reserved 3;
+  reserved "async_events_unique_id";
   ShapedSliceProto buffer = 4;
 }
 
@@ -170,13 +174,15 @@ message HostRecvThunkProto {
   int64 channel_id = 3;
   map<string, string> frontend_attrs = 4;
   optional int64 device_constraint = 5;
-  uint64 async_events_unique_id = 6;
+  reserved 6;
+  reserved "async_events_unique_id";
 }
 
 message HostRecvDoneThunkProto {
   int64 channel_id = 1;
   optional int64 device_constraint = 2;
-  uint64 async_events_unique_id = 3;
+  reserved 3;
+  reserved "async_events_unique_id";
   ShapedSliceProto buffer = 4;
 }
 
@@ -321,6 +327,20 @@ message CublasLtMatmulThunkProto {
   int64 autotune_workspace_size = 17;
   optional stream_executor.gpu.BlasLtMatmulAlgorithmProto algorithm_proto = 20;
   bool require_exact_algorithm = 21;
+}
+
+message GpuNormDescriptorProto {
+  xla.gpu.CudnnNormBackendConfig backend_config = 1;
+  xla.ShapeProto x_shape = 2;
+  xla.ShapeProto scale_shape = 3;
+  optional xla.ShapeProto bias_shape = 4;
+  xla.ShapeProto y_or_dx_shape = 5;
+  optional xla.ShapeProto expectation_shape = 6;
+  optional xla.ShapeProto norm_factor_shape = 7;
+  optional xla.ShapeProto dy_shape = 8;
+  optional xla.ShapeProto dscale_shape = 9;
+  optional xla.ShapeProto dbias_shape = 10;
+  optional xla.ShapeProto scratch_shape = 11;
 }
 
 message NormThunkProto {
@@ -500,6 +520,11 @@ message RngSeedThunkProto {
   xla.buffer_assignment.BufferAllocationSliceProto dest_buffer = 1;
 }
 
+message RngGetAndUpdateStateThunkProto {
+  xla.buffer_assignment.BufferAllocationSliceProto dest_buffer = 1;
+  int64 delta = 2;
+}
+
 message ThunkProto {
   ThunkInfoProto thunk_info = 1;
 
@@ -551,6 +576,7 @@ message ThunkProto {
     DynamicSliceFusionThunkProto dynamic_slice_fusion_thunk = 60;
     RngSeedThunkProto rng_seed_thunk = 61;
     CollectiveReduceThunkProto collective_reduce_thunk = 62;
+    RngGetAndUpdateStateThunkProto rng_get_and_update_state_thunk = 63;
   }
 
   reserved 10, 18, 37, 48, 49, 50, 51, 52, 53, 54, 55, 56;

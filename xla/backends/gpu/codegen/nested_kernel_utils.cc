@@ -23,6 +23,7 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
 #include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMAttrs.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
@@ -34,8 +35,8 @@ limitations under the License.
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LLVM.h"
+#include "xla/backends/gpu/codegen/emitters/transforms/lower_to_llvm.h"
 #include "xla/backends/gpu/codegen/emitters/transforms/passes.h"
-#include "xla/codegen/emitters/transforms/lower_to_llvm_gpu.h"
 #include "xla/codegen/emitters/transforms/passes.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
@@ -58,11 +59,16 @@ absl::Status LowerLauncherModuleToLlvmDialect(
     const stream_executor::DeviceDescription& device_info, bool should_verify) {
   mlir::PassManager pm(launcher_module.getContext());
   pm.enableVerifier(should_verify);
-  pm.addPass(emitters::createLowerTensorsPass(device_info));
+  pm.addPass(createLowerTensorsPass(device_info.gpu_compute_capability()));
   pm.addPass(emitters::createMergePointersToSameSlicePass());
+  // Remove the launcher's block and thread guards that are statically known to
+  // hold, then lower the remaining `xla.apply_indexing` ops to `arith`.
+  pm.addNestedPass<mlir::func::FuncOp>(emitters::createSimplifyArithPass());
+  pm.addPass(emitters::createSimplifyAffinePass());
   pm.addPass(createConvertIndexTypePass());
   pm.addPass(mlir::createSCFToControlFlowPass());
-  pm.addPass(emitters::createLowerToLLVMGPUPass(device_info));
+  pm.addPass(createLowerToLLVMPass(device_info.gpu_compute_capability(),
+                                   device_info.threads_per_warp()));
   pm.addPass(mlir::createReconcileUnrealizedCastsPass());
   tsl::StatusScopedDiagnosticHandler diagnostic_handler(
       launcher_module.getContext());

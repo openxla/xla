@@ -16,6 +16,8 @@ limitations under the License.
 #include "xla/python/ifrt/sharding_spec.h"
 
 #include <array>
+#include <cstddef>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -30,6 +32,7 @@ limitations under the License.
 #include "absl/hash/hash.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -55,7 +58,9 @@ char ConcreteShardingSpec::ID = 0;
 char ConcreteEvenShardingSpec::ID = 0;
 
 ShardingSpec::ShardingSpec(int num_shards, bool is_fully_replicated)
-    : num_shards_(num_shards), is_fully_replicated_(is_fully_replicated) {}
+    : num_shards_(num_shards), is_fully_replicated_(is_fully_replicated) {
+  CHECK_GE(num_shards_, 1);
+}
 
 bool ShardingSpec::operator==(const ShardingSpec& other) const {
   if (this == &other) {
@@ -164,9 +169,22 @@ void SingleDeviceShardingSpec::Hash(absl::HashState state) const {
   absl::HashState::combine(std::move(state), num_shards_);
 }
 
-std::unique_ptr<OpaqueShardingSpec> OpaqueShardingSpec::Create(int num_shards) {
+absl::StatusOr<std::unique_ptr<OpaqueShardingSpec>>
+OpaqueShardingSpec::CreateIfValid(int num_shards) {
+  if (num_shards < 1) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "OpaqueShardingSpec requires at least 1 shard, but got %d",
+        num_shards));
+  }
   return std::unique_ptr<OpaqueShardingSpec>(
       new OpaqueShardingSpec(num_shards));
+}
+
+std::unique_ptr<OpaqueShardingSpec> OpaqueShardingSpec::Create(int num_shards) {
+  absl::StatusOr<std::unique_ptr<OpaqueShardingSpec>> spec =
+      CreateIfValid(num_shards);
+  CHECK_OK(spec);
+  return *std::move(spec);
 }
 
 OpaqueShardingSpec::OpaqueShardingSpec(int num_shards)
@@ -243,21 +261,65 @@ void OpaqueShardingSpec::Hash(absl::HashState state) const {
   absl::HashState::combine(std::move(state), num_shards_);
 }
 
-std::unique_ptr<ConcreteShardingSpec> ConcreteShardingSpec::Create(
+absl::StatusOr<std::unique_ptr<ConcreteShardingSpec>>
+ConcreteShardingSpec::CreateIfValid(
     Shape shape, std::vector<Shape> shard_shapes,
     std::optional<std::vector<xla::ifrt::IndexDomain>> index_domains) {
-  int num_shards = shard_shapes.size();
+  if (shard_shapes.empty()) {
+    return absl::InvalidArgumentError(
+        "ConcreteShardingSpec requires at least 1 shard shape");
+  }
+  if (shard_shapes.size() >
+      static_cast<size_t>(std::numeric_limits<int>::max())) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "ConcreteShardingSpec shard_shapes size %d exceeds INT_MAX",
+        shard_shapes.size()));
+  }
+  if (index_domains.has_value()) {
+    ABSL_RETURN_IF_ERROR(
+        ValidateIndexDomains(shape, shard_shapes, *index_domains));
+  }
+  int num_shards = static_cast<int>(shard_shapes.size());
   return std::unique_ptr<ConcreteShardingSpec>(new ConcreteShardingSpec(
       num_shards, std::move(shape), std::move(shard_shapes),
       std::move(index_domains)));
 }
 
 std::unique_ptr<ConcreteShardingSpec> ConcreteShardingSpec::Create(
+    Shape shape, std::vector<Shape> shard_shapes,
+    std::optional<std::vector<xla::ifrt::IndexDomain>> index_domains) {
+  absl::StatusOr<std::unique_ptr<ConcreteShardingSpec>> spec = CreateIfValid(
+      std::move(shape), std::move(shard_shapes), std::move(index_domains));
+  CHECK_OK(spec);
+  return *std::move(spec);
+}
+
+absl::StatusOr<std::unique_ptr<ConcreteShardingSpec>>
+ConcreteShardingSpec::CreateIfValid(
     DynamicShape dynamic_shape,
     std::vector<DynamicShape> shard_dynamic_shapes) {
-  int num_shards = shard_dynamic_shapes.size();
+  if (shard_dynamic_shapes.empty()) {
+    return absl::InvalidArgumentError(
+        "ConcreteShardingSpec requires at least 1 shard dynamic shape");
+  }
+  if (shard_dynamic_shapes.size() >
+      static_cast<size_t>(std::numeric_limits<int>::max())) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "ConcreteShardingSpec shard_dynamic_shapes size %d exceeds INT_MAX",
+        shard_dynamic_shapes.size()));
+  }
+  int num_shards = static_cast<int>(shard_dynamic_shapes.size());
   return std::unique_ptr<ConcreteShardingSpec>(new ConcreteShardingSpec(
       num_shards, std::move(dynamic_shape), std::move(shard_dynamic_shapes)));
+}
+
+std::unique_ptr<ConcreteShardingSpec> ConcreteShardingSpec::Create(
+    DynamicShape dynamic_shape,
+    std::vector<DynamicShape> shard_dynamic_shapes) {
+  absl::StatusOr<std::unique_ptr<ConcreteShardingSpec>> spec =
+      CreateIfValid(std::move(dynamic_shape), std::move(shard_dynamic_shapes));
+  CHECK_OK(spec);
+  return *std::move(spec);
 }
 
 ConcreteShardingSpec::ConcreteShardingSpec(
@@ -268,20 +330,23 @@ ConcreteShardingSpec::ConcreteShardingSpec(
       shape_(std::move(shape)),
       shard_shapes_(std::move(shard_shapes)),
       index_domains_(std::move(index_domains)) {
-  // If all per-shard shapes are the same, cache this shape for
-  // `GetShardShape()`. Ideally, users should have used
+  // If all provided per-shard shapes are identical, cache this shape for
+  // `GetShardShape()` (when `index_domains_` is present, each entry's shape
+  // already matches `shard_shapes_`). Under partial addressability, this uses
+  // the locally known addressable shards without guessing non-addressable
+  // shards on other processes. Ideally, users should have used
   // `ConcreteEvenShardingSpec` for such a case, but there are existing use
   // cases that instantiate `ConcreteShardingSpec` from a list of per-shard
   // shapes without checking for identical per-shard shapes.
   const auto& static_shard_shapes = std::get<std::vector<Shape>>(shard_shapes_);
-  bool identical = true;
-  for (int i = 1; i < static_shard_shapes.size(); ++i) {
+  bool identical = !static_shard_shapes.empty();
+  for (size_t i = 1; i < static_shard_shapes.size(); ++i) {
     if (static_shard_shapes[i] != static_shard_shapes[0]) {
       identical = false;
       break;
     }
   }
-  if (identical && !static_shard_shapes.empty()) {
+  if (identical) {
     shard_shape_ = static_shard_shapes[0];
   }
 }
@@ -308,17 +373,24 @@ absl::StatusOr<ShardingRef> ConcreteShardingSpec::ToSharding(
         "ConcreteShardingSpec requires %d devices, but received %d devices",
         num_shards(), devices->size()));
   }
+  const size_t num_shard_shapes = has_static_shape()
+                                      ? shard_shapes().size()
+                                      : shard_dynamic_shapes().size();
+  if (num_shard_shapes != num_shards_) {
+    const size_t num_addressable = devices->AddressableDeviceList()->size();
+    if (num_addressable != num_shard_shapes) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "ConcreteShardingSpec requires %d addressable devices, but received "
+          "%d addressable devices",
+          num_shard_shapes, num_addressable));
+    }
+  }
   std::shared_ptr<const ConcreteShardingSpec> spec =
       std::static_pointer_cast<const ConcreteShardingSpec>(
           weak_from_this().lock());
   if (spec == nullptr) {
-    if (has_static_shape()) {
-      spec = ConcreteShardingSpec::Create(shape(), shard_shapes(),
-                                          index_domains());
-    } else {
-      spec =
-          ConcreteShardingSpec::Create(dynamic_shape(), shard_dynamic_shapes());
-    }
+    spec = std::shared_ptr<const ConcreteShardingSpec>(
+        new ConcreteShardingSpec(*this));
   }
   return std::unique_ptr<ConcreteSharding>(
       new ConcreteSharding(std::move(devices), memory_kind, std::move(spec)));
@@ -326,11 +398,17 @@ absl::StatusOr<ShardingRef> ConcreteShardingSpec::ToSharding(
 
 absl::StatusOr<Shape> ConcreteShardingSpec::GetShardShape(
     const Shape& shape) const {
-  if (shard_shape_.has_value()) {
-    return *shard_shape_;
+  if (!shard_shape_.has_value()) {
+    return absl::InvalidArgumentError(
+        "ConcreteShardingSpec does not have a fixed shard shape");
   }
-  return absl::InvalidArgumentError(
-      "ConcreteShardingSpec does not have a fixed shard shape");
+  if (shape != std::get<Shape>(shape_)) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "ConcreteShardingSpec has a shard shape for shape %v, but was "
+        "asked to get a shard shape for shape %v",
+        std::get<Shape>(shape_), shape));
+  }
+  return *shard_shape_;
 }
 
 bool ConcreteShardingSpec::HasSamePartitioning(
@@ -343,7 +421,8 @@ bool ConcreteShardingSpec::HasSamePartitioning(
   if (!other_concrete_sharding_spec) {
     return false;
   }
-  return shape_ == other_concrete_sharding_spec->shape_ &&
+  return num_shards_ == other_concrete_sharding_spec->num_shards_ &&
+         shape_ == other_concrete_sharding_spec->shape_ &&
          shard_shapes_ == other_concrete_sharding_spec->shard_shapes_ &&
          index_domains_ == other_concrete_sharding_spec->index_domains_;
 }
@@ -364,6 +443,12 @@ ConcreteShardingSpec::Disassemble(const Shape& shape) const {
   }
   const std::vector<Shape>& shard_shapes =
       std::get<std::vector<Shape>>(shard_shapes_);
+  if (shard_shapes.size() != num_shards_) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "ConcreteShardingSpec only has %d addressable shard shapes out of %d "
+        "shards",
+        shard_shapes.size(), num_shards_));
+  }
   std::vector<std::pair<Shape, ShardingSpecRef>> result;
   result.reserve(shard_shapes.size());
   for (const auto& shard_shape : shard_shapes) {
@@ -388,6 +473,12 @@ ConcreteShardingSpec::Disassemble(const DynamicShape& dynamic_shape) const {
   }
   const std::vector<DynamicShape>& shard_dynamic_shapes =
       std::get<std::vector<DynamicShape>>(shard_shapes_);
+  if (shard_dynamic_shapes.size() != num_shards_) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "ConcreteShardingSpec only has %d addressable shard dynamic shapes out "
+        "of %d shards",
+        shard_dynamic_shapes.size(), num_shards_));
+  }
   std::vector<std::pair<DynamicShape, ShardingSpecRef>> result;
   result.reserve(shard_dynamic_shapes.size());
   for (const auto& shard_dynamic_shape : shard_dynamic_shapes) {
@@ -396,11 +487,52 @@ ConcreteShardingSpec::Disassemble(const DynamicShape& dynamic_shape) const {
   return result;
 }
 
+absl::Status ConcreteShardingSpec::ValidateIndexDomains(
+    const Shape& shape, absl::Span<const Shape> shard_shapes,
+    absl::Span<const IndexDomain> index_domains) {
+  if (index_domains.size() != shard_shapes.size()) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "ConcreteShardingSpec requires index_domains size (%d) to match "
+        "shard_shapes size (%d)",
+        index_domains.size(), shard_shapes.size()));
+  }
+  const IndexDomain global_domain(shape);
+  for (size_t i = 0; i < index_domains.size(); ++i) {
+    if (index_domains[i].shape() != shard_shapes[i]) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "ConcreteShardingSpec index_domains[%d] shape %v does not match "
+          "shard_shapes[%d] %v",
+          i, index_domains[i].shape(), i, shard_shapes[i]));
+    }
+    ABSL_ASSIGN_OR_RETURN(bool contained,
+                          global_domain.Contains(index_domains[i]));
+    if (!contained) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "ConcreteShardingSpec index_domains[%d] %v is not contained "
+          "within shape %v",
+          i, index_domains[i], shape));
+    }
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<std::vector<IndexDomain>> ConcreteShardingSpec::IndexDomains(
     const Shape& shape) const {
   if (!index_domains_.has_value()) {
     return absl::InvalidArgumentError(
         "ConcreteShardingSpec does not have index domain information");
+  }
+  if (index_domains_->size() != num_shards_) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "ConcreteShardingSpec only has %d addressable index domains out of %d "
+        "shards",
+        index_domains_->size(), num_shards_));
+  }
+  if (this->shape() != shape) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "ConcreteShardingSpec has index domains for shape %v, but was asked "
+        "to get index domains for shape %v",
+        this->shape(), shape));
   }
   return *index_domains_;
 }
@@ -411,7 +543,13 @@ ConcreteShardingSpec::UniqueIndexDomains(const Shape& shape) const {
     return absl::InvalidArgumentError(
         "ConcreteShardingSpec does not have index domain information");
   }
-  if (has_static_shape() && this->shape() != shape) {
+  if (index_domains_->size() != num_shards_) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "ConcreteShardingSpec only has %d addressable index domains out of %d "
+        "shards",
+        index_domains_->size(), num_shards_));
+  }
+  if (this->shape() != shape) {
     return absl::InvalidArgumentError(absl::StrFormat(
         "ConcreteShardingSpec has index domains for shape %v, but was asked "
         "to get unique index domains for shape %v",
@@ -461,6 +599,12 @@ ConcreteShardingSpec::ShardToUniqueIndexDomainIndex() const {
     return absl::InvalidArgumentError(
         "ConcreteShardingSpec does not have index domain information");
   }
+  if (index_domains_->size() != num_shards_) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "ConcreteShardingSpec only has %d addressable index domains out of %d "
+        "shards",
+        index_domains_->size(), num_shards_));
+  }
   absl::call_once(shard_to_unique_index_domain_index_once_, [this] {
     absl::flat_hash_map<IndexDomain, int> domain_to_unique_idx;
     cached_shard_to_unique_index_domain_index_.reserve(index_domains_->size());
@@ -494,11 +638,33 @@ void ConcreteShardingSpec::Hash(absl::HashState state) const {
                            index_domains_);
 }
 
-std::unique_ptr<ConcreteEvenShardingSpec> ConcreteEvenShardingSpec::Create(
-    int num_shards, Shape shape, Shape shard_shape, bool is_fully_replicated) {
+absl::StatusOr<std::unique_ptr<ConcreteEvenShardingSpec>>
+ConcreteEvenShardingSpec::CreateIfValid(int num_shards, Shape shape,
+                                        Shape shard_shape,
+                                        bool is_fully_replicated) {
+  if (num_shards < 1) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "ConcreteEvenShardingSpec requires at least 1 shard, but got %d",
+        num_shards));
+  }
+  if (is_fully_replicated && shape != shard_shape) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "ConcreteEvenShardingSpec with is_fully_replicated=true requires "
+        "shape == shard_shape, but got shape=%v vs. shard_shape=%v",
+        shape, shard_shape));
+  }
   return std::unique_ptr<ConcreteEvenShardingSpec>(new ConcreteEvenShardingSpec(
       num_shards, std::move(shape), std::move(shard_shape),
       is_fully_replicated));
+}
+
+std::unique_ptr<ConcreteEvenShardingSpec> ConcreteEvenShardingSpec::Create(
+    int num_shards, Shape shape, Shape shard_shape, bool is_fully_replicated) {
+  absl::StatusOr<std::unique_ptr<ConcreteEvenShardingSpec>> spec =
+      CreateIfValid(num_shards, std::move(shape), std::move(shard_shape),
+                    is_fully_replicated);
+  CHECK_OK(spec);
+  return *std::move(spec);
 }
 
 ConcreteEvenShardingSpec::ConcreteEvenShardingSpec(int num_shards, Shape shape,
@@ -593,8 +759,7 @@ absl::StatusOr<std::vector<IndexDomain>> ConcreteEvenShardingSpec::IndexDomains(
 
 absl::StatusOr<absl::InlinedVector<ShardingSpec::IndexDomainAndShardIndices, 1>>
 ConcreteEvenShardingSpec::UniqueIndexDomains(const Shape& shape) const {
-  if (!IsFullyReplicated() || this->shape() != shard_shape() ||
-      this->shape() != shape) {
+  if (!IsFullyReplicated() || this->shape() != shape) {
     return absl::InvalidArgumentError(
         "ConcreteEvenShardingSpec does not have index domain information");
   }
@@ -614,7 +779,7 @@ ConcreteEvenShardingSpec::UniqueIndexDomains(const Shape& shape) const {
 
 absl::StatusOr<absl::Span<const int>>
 ConcreteEvenShardingSpec::ShardToUniqueIndexDomainIndex() const {
-  if (!IsFullyReplicated() || this->shape() != shard_shape()) {
+  if (!IsFullyReplicated()) {
     return absl::InvalidArgumentError(
         "ConcreteEvenShardingSpec does not have index domain information");
   }

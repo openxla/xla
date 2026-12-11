@@ -26,11 +26,11 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 
 namespace xla::gpu {
 namespace {
@@ -172,6 +172,23 @@ TEST_F(TransposeFusionTest, StandardTransposeUses256ThreadsOnRocm) {
       GetStandardTransposeNumThreadsPerBlock(
           kF32StandardTransposeHlo, TestGpuDeviceInfo::AMDMI210DeviceInfo()),
       IsOkAndHolds(256));
+}
+
+TEST_F(TransposeFusionTest, PackedTransposeHandlesNonDefaultLayout) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule bf16_packed_transpose_non_default_layout
+  fusion {
+    p0 = bf16[16,2048,32]{2,0,1} parameter(0)
+    ROOT t = bf16[16,32,2048]{2,0,1} transpose(p0), dimensions={0,2,1}
+  }
+  ENTRY main {
+    p0 = bf16[16,2048,32]{2,0,1} parameter(0)
+    ROOT root = bf16[16,32,2048]{2,0,1} fusion(p0), kind=kInput, calls=fusion
+  }
+)hlo";
+  EXPECT_THAT(GetPackedTransposeNumThreadsPerBlock(
+                  kHlo, TestGpuDeviceInfo::B200SXMDeviceInfo()),
+              IsOkAndHolds(128));
 }
 
 }  // namespace

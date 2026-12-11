@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <utility>
+#include <variant>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
@@ -37,6 +38,9 @@ limitations under the License.
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Location.h"
+#include "mlir/IR/Operation.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
@@ -99,14 +103,16 @@ class EmitterContext {
                  const HloFusionInstruction* fusion, mlir::Value pid,
                  mlir::Value tid, gpu::Schedule schedule,
                  xtile::EntryFuncOp entry_func,
-                 const gpu::TiledHloComputation& tiled_computation)
+                 const gpu::TiledHloComputation& tiled_computation,
+                 bool is_cpu = false)
       : b_(b),
         pid_(pid),
         tid_(tid),
         schedule_(std::move(schedule)),
         fusion_(fusion),
         entry_func_(entry_func),
-        tiled_computation_(tiled_computation) {}
+        tiled_computation_(tiled_computation),
+        is_cpu_(is_cpu) {}
 
   mlir::ImplicitLocOpBuilder& b() { return b_; }
   mlir::Value pid() const { return pid_; }
@@ -116,6 +122,7 @@ class EmitterContext {
   const gpu::TiledHloComputation& tiled_computation() const {
     return tiled_computation_;
   }
+  bool is_cpu() const { return is_cpu_; }
 
   // Returns the single result of `tiled_hlo`. Multi-result instructions (e.g.
   // variadic collectives) must be addressed with an explicit result index.
@@ -212,6 +219,7 @@ class EmitterContext {
   const HloFusionInstruction* fusion_ = nullptr;
   xtile::EntryFuncOp entry_func_;
   const gpu::TiledHloComputation& tiled_computation_;
+  bool is_cpu_ = false;
   SequentialDimValueMap sequential_dim_id_to_value_;
   std::optional<ScopedSequentialDimBinding> open_scan_binding_;
   mlir::scf::ForOp open_scan_loop_;
@@ -247,18 +255,7 @@ class TileInfo {
     return minor_to_major_layout_;
   }
 
-  // The replica id offsets if the tensor has a replica dimension.
-  llvm::ArrayRef<mlir::Value> replica_id_offsets() const {
-    return replica_id_offsets_;
-  }
-
-  // The replica id bounds if the tensor has a replica dimension.
-  llvm::ArrayRef<mlir::Value> replica_id_bounds() const {
-    return replica_id_bounds_;
-  }
-
-  // The storage type of the tensor. This could be different from the element
-  // type. e.g. predicates are stored as i8 instead of i1.
+  // Element type of the tensor in XTile SSA tiles.
   mlir::Type storage_type() const { return storage_type_; }
 
  private:
@@ -268,26 +265,19 @@ class TileInfo {
   llvm::SmallVector<int64_t> padded_tile_sizes_;
   llvm::SmallVector<int64_t> minor_to_major_layout_;
   mlir::Type storage_type_;
-  llvm::SmallVector<mlir::Value> replica_id_offsets_;
-  llvm::SmallVector<mlir::Value> replica_id_bounds_;
 
-  TileInfo(llvm::SmallVector<mlir::Value> offsets,             //
-           llvm::SmallVector<int64_t> tile_strides,            //
-           llvm::SmallVector<int64_t> storage_shape,           //
-           llvm::SmallVector<int64_t> padded_tile_sizes,       //
-           llvm::SmallVector<int64_t> minor_to_major_layout,   //
-           mlir::Type storage_type,                            //
-           llvm::SmallVector<mlir::Value> replica_id_offsets,  //
-           llvm::SmallVector<mlir::Value> replica_id_bounds    //
-           )
+  TileInfo(llvm::SmallVector<mlir::Value> offsets,            //
+           llvm::SmallVector<int64_t> tile_strides,           //
+           llvm::SmallVector<int64_t> storage_shape,          //
+           llvm::SmallVector<int64_t> padded_tile_sizes,      //
+           llvm::SmallVector<int64_t> minor_to_major_layout,  //
+           mlir::Type storage_type)
       : offsets_(std::move(offsets)),
         tile_strides_(std::move(tile_strides)),
         storage_shape_(std::move(storage_shape)),
         padded_tile_sizes_(std::move(padded_tile_sizes)),
         minor_to_major_layout_(std::move(minor_to_major_layout)),
-        storage_type_(std::move(storage_type)),
-        replica_id_offsets_(std::move(replica_id_offsets)),
-        replica_id_bounds_(std::move(replica_id_bounds)) {}
+        storage_type_(std::move(storage_type)) {}
 };
 
 // Triton requires that all block dimensions are a power of 2.
@@ -305,7 +295,25 @@ absl::StatusOr<mlir::Type> PrimitiveTypeToMlirType(
 // MLIR type -> XLA type conversions.
 absl::StatusOr<PrimitiveType> GetPrimitiveType(mlir::Type t);
 
+// Element type used for `t` in XTile SSA tiles.
 mlir::Type StorageType(mlir::Type t);
+
+// Byte-addressable element type used for `elem_type` in memory.
+mlir::Type MemoryStorageType(mlir::Type elem_type);
+
+bool IsI1MemRef(mlir::Type type);
+bool HasUnlegalizedI1Storage(mlir::Operation* op);
+
+// Converts `storage_value` from its `MemoryStorageType` representation to
+// `logical_elem_type`.
+TensorValue UnpackFromMemoryStorage(mlir::OpBuilder& b, mlir::Location loc,
+                                    TensorValue storage_value,
+                                    mlir::Type logical_elem_type);
+
+// Converts `logical_value` to its `MemoryStorageType` representation.
+TensorValue PackToMemoryStorage(mlir::OpBuilder& b, mlir::Location loc,
+                                TensorValue logical_value);
+
 mlir::Type GetSignlessType(mlir::Type t);
 
 // Returns whether the scan `combiner` computes a running sum: it has two
@@ -530,8 +538,38 @@ absl::StatusOr<mlir::Type> GetMlirType(
     mlir::ImplicitLocOpBuilder& b, PrimitiveType type,
     const std::optional<stream_executor::GpuComputeCapability>& gpu_cc);
 
+// Per-peer output buffer indexing info for a root HLO instruction.
+//
+// Example:
+//   ag = f32[4,32] all-gather(p0 /*f32[4,8]*/), dimensions={1},
+//     replica_groups={{0,1,2,3},{4,5,6,7}}
+//   ROOT out = f32[4,32] negate(ag)
+//
+//   Tiling space for out: d0 (axis 0), d1 (axis 1), d2 (kReplica, size 4).
+//   Result for out: {collective_dim=1, replica_dim_id=d2, world_size=4}.
+//   Note: collective_dim is the axis in out's shape (where xtile.insert
+//   writes), which matches dimensions={1} through elementwise/GTE ops.
+//   Rank r in its group writes columns [r*8, r*8+8) of axis 1 into every
+//   peer's buffer (peer p = d2).
+struct RootPeerBufferInfo {
+  // Axis of root_hlo.shape() split across ranks (e.g. the gather dimension).
+  int64_t collective_dim;
+  // kReplica tiled dimension; its value selects the peer's output buffer.
+  gpu::TiledDimId replica_dim_id;
+  // Number of peers in one replica group (not the total device count).
+  int64_t world_size;
+};
+
+// Returns per-peer output buffer info if `root_hlo` has a dimension with
+// `PeerIndexing::kPerPeerBuffer` in `tiling_space`.
+std::optional<RootPeerBufferInfo> GetRootPeerBufferInfo(
+    const gpu::TilingSpace& tiling_space, const HloInstruction& root_hlo);
+
 // Collective signature configuration for `xtile::EntryFuncOp`.
 struct CollectiveEntrySpec {
+  // Per-leaf-result mask: true when the result argument is a peer pointer
+  // table (`memref<world_size x i64>`) rather than a local tensor memref.
+  llvm::SmallVector<bool> peer_table_results;
   int32_t num_scratch_buffers = 0;
   bool has_signal_and_rank = false;
   int64_t world_size = 0;
@@ -541,11 +579,8 @@ struct CollectiveEntrySpec {
 // `fusion`.
 absl::StatusOr<llvm::SmallVector<mlir::Type>> GetFnArgTypes(
     mlir::ImplicitLocOpBuilder& b, const HloFusionInstruction& fusion,
+    const CollectiveEntrySpec& collective_spec,
     const std::optional<stream_executor::GpuComputeCapability>& gpu_cc);
-
-// Function to check if the operands of a concatenation are valid for tiling.
-absl::Status CheckConcatenateOperands(
-    const HloConcatenateInstruction& hlo_concat, int64_t concat_dim_tile_size);
 
 absl::StatusOr<TensorValue> EmitTiledReshape(mlir::ImplicitLocOpBuilder& b,
                                              llvm::ArrayRef<int64_t> tile_sizes,
@@ -575,6 +610,82 @@ absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
                                    PrimitiveType element_type,
                                    const HloComputation* reduction_computation,
                                    mlir::Operation* reduction);
+
+// Where a tile goes in a peer scratch buffer.
+struct PeerScratchOffsetParams {
+  const Shape& shape;       // Shape of the whole scratch buffer.
+  mlir::Value block_index;  // GPU slice index; null when dim 0 is not outer.
+  // Launch counter for alternating two buffer copies; nullopt for single copy.
+  std::optional<mlir::Value> kernel_epoch;
+  int64_t scratch_buffer_alignment_bytes;
+};
+
+// Returns how far into a peer's scratch buffer a tile starts, in elements.
+//
+// Example: f32[2,4,8] on 2 GPUs (32 floats/slice, two copies):
+//   copy 0: [ GPU 0: 0..31 ][ GPU 1: 32..63 ]
+//   copy 1: [ GPU 0: 64..95 ][ GPU 1: 96..127 ]
+//  - kernel_epoch = nullopt: one copy, so copy term is 0 (GPU slice only).
+//  - kernel_epoch = epoch: two copies alternating by ((epoch - 1) % 2) * half.
+//  - If dim 0 is outer in memory, adds block_index * slice_elems.
+//  - Returns null Value when both GPU-slice and copy terms are 0.
+absl::StatusOr<mlir::Value> ComputePeerScratchOffset(
+    mlir::ImplicitLocOpBuilder& b, const PeerScratchOffsetParams& params);
+
+// Tile shape and indexing inputs shared by send and receive.
+struct PeerTile {
+  const Shape& shape;                // Full scratch buffer shape, rank >= 1.
+  mlir::RankedTensorType tile_type;  // Tile shape (dim 0 == 1) and dtype.
+  mlir::ValueRange tile_offsets;     // [0] is peer GPU on send / src on read.
+  llvm::ArrayRef<int64_t> tile_strides;
+  std::optional<mlir::Value> kernel_epoch;  // Launch counter if two copies.
+  int64_t scratch_buffer_alignment_bytes;
+};
+
+// Where EmitPeerOp gets the scratch buffer pointer from.
+// Example: 4 GPUs, 2 exchanges (slots 0 and 1).
+//
+// - ScratchTable: one kernel argument per exchange, each a table of 4
+//   pointers, one per GPU.
+//     (%tbl0: memref<4xi64>, %tbl1: memref<4xi64>, ...)
+//     slot 1, GPU 2 -> select_buffer %tbl1[2]
+//
+// - FlatScratchTable: one kernel argument holds every table back to back.
+//     (%tbl: memref<8xi64>, ...)   // [slot 0: gpu 0..3][slot 1: gpu 0..3]
+//     slot 1, GPU 2 -> select_buffer %tbl[1 * 4 + 2]
+//   dynamic_slot_offset is set when one loop handles many same-shaped ops,
+//   so the slot is only known at run time.
+//
+// - PreloadedScratch: not a kernel argument. The scratch pointer was loaded
+//   once at kernel start, so no pointer load is needed here. Used when the
+//   pointer is fixed for the whole block. Not used when one block sends to
+//   several peers, or in same-shape loops.
+struct PreloadedScratch {
+  mlir::Value buffer;
+};
+struct ScratchTable {
+  int64_t slot;
+};
+struct FlatScratchTable {
+  int64_t slot;
+  // Loop variable added to slot when one loop handles many same-shaped ops.
+  std::optional<mlir::Value> dynamic_slot_offset;
+};
+using ScratchSource =
+    std::variant<PreloadedScratch, ScratchTable, FlatScratchTable>;
+
+// Writes value into the peer GPU's scratch buffer (first half of @all_to_all).
+// Example: on 2 GPUs, GPU 0 writes its 1x16x16 tile into slot 0 on GPU 1.
+absl::Status EmitPeerSend(mlir::ImplicitLocOpBuilder& b, xtile::EntryFuncOp fn,
+                          const PeerTile& tile, const ScratchSource& source,
+                          TensorValue value);
+
+// Reads a tile from this GPU's own scratch buffer after the barrier.
+// Example: after the barrier, GPU 1 reads peer 0's 1x16x16 tile from slot 0.
+absl::StatusOr<TensorValue> EmitPeerReceive(mlir::ImplicitLocOpBuilder& b,
+                                            xtile::EntryFuncOp fn,
+                                            const PeerTile& tile,
+                                            const ScratchSource& source);
 }  // namespace xla::xtile
 
 #endif  // XLA_CODEGEN_XTILE_CODEGEN_EMITTER_HELPERS_H_

@@ -150,6 +150,7 @@ class MockGpuCommunicator : public GpuCommunicator {
   MOCK_METHOD(PlatformCommunicatorHandle, platform_comm, (), (const, override));
   MOCK_METHOD(bool, SupportsDeviceComm, (), (const, override));
   MOCK_METHOD(bool, SupportsGin, (), (const, override));
+  MOCK_METHOD(bool, SupportsLaunchCompletion, (), (const, override));
   MOCK_METHOD(std::optional<int>, LsaSize, (), (const, override));
   MOCK_METHOD(se::StreamExecutor*, stream_executor, (), (const, override));
   MOCK_METHOD(GxlCommunicator*, gxl_communicator, (), (const, override));
@@ -164,6 +165,11 @@ class MockGpuCommunicator : public GpuCommunicator {
   MOCK_METHOD(absl::StatusOr<std::unique_ptr<SymmetricMemory>>,
               CreateSymmetricMemory,
               (se::DeviceAddressBase addr, bool symmetric_window), (override));
+  MOCK_METHOD(absl::StatusOr<std::shared_ptr<SymmetricMemory>>,
+              AcquireSymmetricMemory,
+              (se::DeviceAddressBase addr, bool symmetric_window), (override));
+  MOCK_METHOD(void, ReleaseSymmetricMemory, (se::DeviceAddressBase addr),
+              (override));
   MOCK_METHOD(Future<>, GroupExecute,
               (absl::AnyInvocable<absl::Status() &&> group), (override));
   MOCK_METHOD(absl::Status, LaunchAllReduce,

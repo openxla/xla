@@ -14,7 +14,7 @@
 # ==============================================================================
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("//xla/tests:build_defs.bzl", "xla_test")
+load("//xla/tests:build_defs.bzl", "NVIDIA_GPU_DEFAULT_BACKENDS", "xla_test")
 load("//xla/tsl:tsl.bzl", "if_google")
 load("//xla/tsl/platform/default:cuda_build_defs.bzl", "if_cuda_is_configured")
 
@@ -83,9 +83,7 @@ xla_test(
     srcs = ["kernel_name_tracer_test.cc"],
     # There is a leak in CUPTI which triggers the heap checker.
     args = if_google(["--heap_check="]),
-    backends = [
-        "gpu",
-    ],
+    backends = NVIDIA_GPU_DEFAULT_BACKENDS,
     tags = [
         "cuda-only",
     ],
@@ -93,19 +91,18 @@ xla_test(
         ":kernel_name_tracer",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/core:launch_dimensions",
+        "//xla/backends/gpu/runtime:buffer_allocations",
         "//xla/backends/gpu/runtime:command",
-        "//xla/backends/gpu/runtime:command_buffer_requests",
         "//xla/backends/gpu/runtime:command_buffer_thunk",
         "//xla/backends/gpu/runtime:command_executor",
         "//xla/backends/gpu/runtime:kernel_thunk",
         "//xla/backends/gpu/runtime:thunk",
+        "//xla/backends/gpu/runtime:thunk_test_utils",
         "//xla/runtime:buffer_use",
         "//xla/service:buffer_assignment",
-        "//xla/service:executable",
         "//xla/service:platform_util",
         "//xla/service:shaped_slice",
-        "//xla/service/gpu:buffer_allocations",
-        "//xla/service/gpu:launch_dimensions",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:kernel",
         "//xla/stream_executor:launch_dim",
@@ -123,7 +120,6 @@ xla_test(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
 )

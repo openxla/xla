@@ -42,6 +42,7 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
+#include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/backends/gpu/runtime/multi_gpu_barrier.h"
 #include "xla/core/collectives/clique_id.h"
 #include "xla/core/collectives/clique_key.h"
@@ -50,7 +51,6 @@ limitations under the License.
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/symmetric_memory.h"
 #include "xla/runtime/device_id.h"
-#include "xla/service/gpu/gpu_executable_run_options.h"
 #include "xla/service/rendezvous.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_address.h"
@@ -100,6 +100,23 @@ absl::StatusOr<GpuCommunicator*> CollectiveCliques::GetComm(
     return InvalidArgument("Rank not found for device %v", global_device_id);
   }
   return GetComm(clique_key, *rank);
+}
+
+absl::StatusOr<bool> CollectiveCliques::SupportsLaunchCompletion(
+    GlobalDeviceId global_device_id) const {
+  bool found = false;
+  for (const auto& [clique_key, clique] : cliques_map_) {
+    std::optional<RankId> rank = clique_key.rank(global_device_id);
+    if (!rank.has_value()) {
+      continue;
+    }
+    ABSL_ASSIGN_OR_RETURN(GpuCommunicator * comm, GetComm(clique_key, *rank));
+    if (!comm->SupportsLaunchCompletion()) {
+      return false;
+    }
+    found = true;
+  }
+  return found;
 }
 
 absl::StatusOr<GpuDeviceCommunicator*> CollectiveCliques::GetDeviceComm(

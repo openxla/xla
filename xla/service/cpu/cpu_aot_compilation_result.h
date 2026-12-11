@@ -138,18 +138,14 @@ class CpuAotCompilationResult : public CompiledModule {
 
   const CompilationResultProto& proto() const { return proto_; }
 
+  void set_shared_object(SharedObjectProto shared_object) {
+    *proto_.mutable_shared_object() = std::move(shared_object);
+  }
+
   std::vector<absl::string_view> obj_files() const {
     std::vector<absl::string_view> obj_files;
     for (const auto& obj_file : proto_.object_files()) {
       obj_files.push_back(obj_file.contents());
-    }
-    return obj_files;
-  }
-
-  std::vector<ObjFileProto> obj_files_protos() const {
-    std::vector<ObjFileProto> obj_files;
-    for (const auto& obj_file : proto_.object_files()) {
-      obj_files.push_back(obj_file);
     }
     return obj_files;
   }

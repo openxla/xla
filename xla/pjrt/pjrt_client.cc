@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -45,6 +46,7 @@ limitations under the License.
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/tsl/util/no_cfi_call.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -59,11 +61,19 @@ PjRtMemorySpace* PjRtMemorySpace::FromC(PJRT_Memory* c_space) {
   return static_cast<PjRtMemorySpace*>(owner);
 }
 
+namespace {
+
+void InvokeUserDataDtor(void (*dtor)(void*), void* data) {
+  if (dtor != nullptr && data != nullptr) {
+    tsl::NoCfiCall(dtor, data);
+  }
+}
+
+}  // namespace
+
 PjRtMemorySpaceCApiDelegator::~PjRtMemorySpaceCApiDelegator() {
   for (auto& [key, value] : user_data_) {
-    if (value.dtor && value.data) {
-      value.dtor(value.data);
-    }
+    InvokeUserDataDtor(value.dtor, value.data);
   }
 }
 
@@ -85,16 +95,12 @@ void PjRtMemorySpaceCApiDelegator::SetUserDataImpl(PJRT_Memory* memory,
                                                    CApiDtor dtor) {
   auto* d = reinterpret_cast<PjRtMemorySpaceCApiDelegator*>(memory);
   if (key == &PjRtMemorySpace::FromC) {
-    if (dtor && data) {
-      dtor(data);
-    }
+    InvokeUserDataDtor(dtor, data);
     return;
   }
   auto it = d->user_data_.find(key);
   if (it != d->user_data_.end()) {
-    if (it->second.dtor && it->second.data) {
-      it->second.dtor(it->second.data);
-    }
+    InvokeUserDataDtor(it->second.dtor, it->second.data);
   }
   if (data == nullptr) {
     d->user_data_.erase(key);
@@ -258,6 +264,21 @@ Future<> PjRtBuffer::CopyRawToHostFuture(Future<void*> dst, int64_t offset,
                                          int64_t transfer_size) {
   return Future<>(absl::UnimplementedError(
       "PjRtBuffer::CopyRawToHostFuture is not implemented"));
+}
+
+absl::StatusOr<std::unique_ptr<PjRtBuffer::RawBufferUsage>>
+PjRtBuffer::AcquireRawBufferUsage() {
+  return absl::UnimplementedError(
+      "PjRtBuffer::AcquireRawBufferUsage is not implemented");
+}
+
+absl::StatusOr<std::unique_ptr<PjRtBuffer>>
+PjRtClient::CreateBufferFromExternalWrite(
+    const Shape& shape, PjRtMemorySpace* memory_space,
+    absl::FunctionRef<Future<>(PjRtRawBufferRef raw)> cb,
+    const Layout* device_layout) {
+  return absl::UnimplementedError(
+      "PjRtClient::CreateBufferFromExternalWrite is not implemented");
 }
 
 std::string CompiledMemoryStats::DebugString() const {

@@ -19,15 +19,18 @@ limitations under the License.
 #include <cstdint>
 
 #include "absl/status/statusor.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/device_assignment.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
+
+// Maximum number of blocks per grid for the Triton all-to-all kernel.
+inline constexpr int64_t kAllToAllMaxBlocksPerGrid = 64;
 
 // Strategy for performing an all-to-all via the Triton collective kernel
 // backend.
@@ -66,10 +69,10 @@ absl::StatusOr<AllToAllInfo> BuildAllToAllInfo(
 //   [2] remote scratch buffer pointer table (kScratchBuffer, index 1)
 //   [3] signal flags (kScratchBuffer, index 0)
 //   [4] runtime rank (kRuntimeRank)
-// `scratch_memory_type` is used for both scratch buffers.
+// `symmetric_memory_type` is used for both symmetric scratch buffers.
 absl::StatusOr<CollectiveKernelSpec> CreateAllToAllKernelSpec(
     const HloInstruction* instr, const LaunchDimensions& launch_dimensions,
-    SymmetricMemoryType scratch_memory_type);
+    SymmetricMemoryType symmetric_memory_type);
 
 }  // namespace xla::gpu
 

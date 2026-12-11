@@ -802,6 +802,33 @@ TEST_F(DynamicDimensionInferenceTest, WhileTest) {
             nullptr);
 }
 
+TEST_F(DynamicDimensionInferenceTest, NonTupleWhileTest) {
+  // A while whose loop state is a bare array with a dynamic dimension is not
+  // supported; the inference must report that instead of crashing.
+  const char* hlo = R"(
+HloModule module
+
+body {
+  ROOT param = s32[<=4, 2] parameter(0)
+}
+
+condition {
+  param = s32[<=4, 2] parameter(0)
+  ROOT stop = pred[] constant(false)
+}
+
+ENTRY entry {
+  zero = s32[] constant(0)
+  input = s32[4, 2] parameter(0)
+  input_dynamic = s32[<=4, 2] set-dimension-size(input, zero), dimensions={0}
+  ROOT while = s32[<=4, 2] while(input_dynamic), body=body, condition=condition
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo));
+  EXPECT_EQ(RunInference().code(), absl::StatusCode::kUnimplemented);
+}
+
 TEST_F(DynamicDimensionInferenceTest, ConditionalInputTest) {
   // Test the ability to trace into conditional loops.
   auto builder = HloComputation::Builder(TestName());
@@ -1879,6 +1906,51 @@ ENTRY tfcompile.377 {
   ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo));
 
   ASSERT_OK(RunInference());
+}
+
+TEST_F(DynamicDimensionInferenceTest,
+       ShuffleUnshuffledDynamicDimPassesThrough) {
+  const char* hlo = R"(
+HloModule test
+
+ENTRY main {
+  p0 = f32[<=4,8] parameter(0)
+  ROOT shuffle = f32[<=4,8] shuffle(p0), dimensions={1}, mode=rotate, shifts={2}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo));
+  HloInstruction* p0 = module_->entry_computation()->parameter_instruction(0);
+  HloInstruction* size = module_->entry_computation()->AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(3)));
+  HloInstruction* set_size = module_->entry_computation()->AddInstruction(
+      HloInstruction::CreateSetDimensionSize(p0->shape(), p0, size, 0));
+  HloInstruction* shuffle = module_->entry_computation()->root_instruction();
+  ASSERT_OK(shuffle->ReplaceOperandWith(0, set_size));
+
+  ASSERT_OK(RunInference());
+  EXPECT_EQ(inference_->GetDynamicSize(shuffle, {}, 0), size);
+  EXPECT_EQ(inference_->GetDynamicSize(shuffle, {}, 1), nullptr);
+}
+
+TEST_F(DynamicDimensionInferenceTest, ShuffleDynamicShuffledDimUnimplemented) {
+  const char* hlo = R"(
+HloModule test
+
+ENTRY main {
+  p0 = f32[<=4,8] parameter(0)
+  ROOT shuffle = f32[<=4,8] shuffle(p0), dimensions={0}, mode=rotate, shifts={2}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo));
+  HloInstruction* p0 = module_->entry_computation()->parameter_instruction(0);
+  HloInstruction* size = module_->entry_computation()->AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(3)));
+  HloInstruction* set_size = module_->entry_computation()->AddInstruction(
+      HloInstruction::CreateSetDimensionSize(p0->shape(), p0, size, 0));
+  HloInstruction* shuffle = module_->entry_computation()->root_instruction();
+  ASSERT_OK(shuffle->ReplaceOperandWith(0, set_size));
+
+  EXPECT_EQ(RunInference().code(), absl::StatusCode::kUnimplemented);
 }
 
 }  // namespace

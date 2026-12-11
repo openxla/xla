@@ -13,34 +13,39 @@
 # limitations under the License.
 # ============================================================================
 
+load("@xla//third_party/rules_python/python:py_binary.bzl", "py_binary")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
-load("//xla:pytype.bzl", "pytype_strict_binary", "pytype_strict_library")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     licenses = ["notice"],
 )
 
-pytype_strict_library(
+py_library(
     name = "check_contents",
     srcs = ["check_contents.py"],
+    type_checking = True,
     deps = [":diff_parser"],
 )
 
-pytype_strict_library(
+py_library(
     name = "check_header_guards",
     srcs = ["check_header_guards.py"],
+    type_checking = True,
 )
 
-pytype_strict_library(
+py_library(
     name = "diff_parser",
     srcs = ["diff_parser.py"],
+    type_checking = True,
     visibility = ["//visibility:public"],
 )
 
-pytype_strict_library(
+py_library(
     name = "generate_compile_commands",
     srcs = ["generate_compile_commands.py"],
+    type_checking = True,
 )
 
 py_test(
@@ -50,6 +55,7 @@ py_test(
         "testdata/bad_cc.diff",
         "testdata/important_cc.diff",
     ],
+    type_checking = False,
     deps = [
         ":check_contents",
         ":diff_parser",
@@ -66,6 +72,7 @@ py_test(
         "testdata/crosstool.diff",
         "testdata/important_cc.diff",
     ],
+    type_checking = False,
     deps = [
         ":diff_parser",
         "//build_tools:test_utils",
@@ -76,6 +83,7 @@ py_test(
 py_test(
     name = "generate_compile_commands_test",
     srcs = ["generate_compile_commands_test.py"],
+    type_checking = False,
     deps = [
         ":generate_compile_commands",
         "@absl_py//absl/testing:absltest",
@@ -85,39 +93,45 @@ py_test(
 py_test(
     name = "check_header_guards_test",
     srcs = ["check_header_guards_test.py"],
+    type_checking = False,
     deps = [
         ":check_header_guards",
         "@absl_py//absl/testing:absltest",
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "tags",
     srcs = ["tags.py"],
+    type_checking = True,
 )
 
-pytype_strict_library(
+py_library(
     name = "check_dwyu",
     srcs = ["check_dwyu.py"],
+    type_checking = True,
 )
 
 py_test(
     name = "check_dwyu_test",
     srcs = ["check_dwyu_test.py"],
+    type_checking = False,
     deps = [
         ":check_dwyu",
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "run_dwyu",
     srcs = ["run_dwyu.py"],
+    type_checking = True,
 )
 
 py_test(
     name = "run_dwyu_test",
     srcs = ["run_dwyu_test.py"],
     data = ["//:.bant-macros"],  # copybara:comment_replace data = ["//third_party/xla:.bant-macros"],
+    type_checking = False,
     deps = [
         ":check_dwyu",
         ":run_dwyu",

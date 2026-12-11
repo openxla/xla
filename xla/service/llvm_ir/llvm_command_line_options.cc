@@ -30,6 +30,7 @@ limitations under the License.
 #include "llvm/CodeGen/MachinePassRegistry.h"
 #include "llvm/CodeGen/RegAllocRegistry.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/ManagedStatic.h"
 #include "xla/tsl/platform/logging.h"
 
 namespace xla {
@@ -37,16 +38,32 @@ namespace llvm_ir {
 
 namespace {
 
+struct CreateXlaOptionsInitializedSentinel {
+  static void* call() {
+    return new llvm::cl::opt<bool>("xla-llvm-options-initialized",
+                                   llvm::cl::init(false),
+                                   llvm::cl::ReallyHidden);
+  }
+};
+
 // Sentinel option registered in LLVM's global command-line registry so XLA can
 // detect when an external library in the same process (e.g. Triton's
 // ScopedLLVMOptions or LLD) resets LLVM's global options via
-// llvm::cl::ResetAllOptionOccurrences(). Must only be accessed while holding
+// llvm::cl::ResetAllOptionOccurrences(). Wrapped in llvm::ManagedStatic so
+// lazy registration into LLVM's global options map is serialized with LLVM's
+// own lazy cl::opt registrations (e.g. WithColor's -color option) under the
+// ManagedStatic mutex. Must only be accessed while holding
 // LLVMCommandLineOptionsLock::lock_.
 llvm::cl::opt<bool>& GetXlaOptionsInitializedSentinel() {
-  // absl::NoDestructor is not available in OSS XLA.
-  static llvm::cl::opt<bool>* sentinel =
-      new llvm::cl::opt<bool>("xla-llvm-options-initialized",
-                              llvm::cl::init(false), llvm::cl::ReallyHidden);
+  static llvm::ManagedStatic<llvm::cl::opt<bool>,
+                             CreateXlaOptionsInitializedSentinel>
+      sentinel;
+  if (!sentinel.isConstructed()) {
+    // Ensure LLVM's lazy libSupport options are registered under the
+    // ManagedStatic mutex before subsequent ResetAllOptionOccurrences()
+    // iterates the global options map.
+    llvm::cl::getRegisteredOptions();
+  }
   return *sentinel;
 }
 
@@ -114,15 +131,15 @@ LLVMCommandLineOptionsLock::LLVMCommandLineOptionsLock(
       ++idx;
     }
 
-    // Parse the per-context library options into a context that is copied
-    // into each LLVMContext by ApplyLibraryOptions, then parse the options
-    // globally.
-    delete GetActiveLibraryOptions();
-    GetActiveLibraryOptions() = new llvm::cl::LibraryOptionsContext();
+    // Parse the options, setting the library options (most CodeGen, MC,
+    // target and pass options) in a context that ApplyLibraryOptions copies
+    // into each LLVMContext and that TargetMachines read through
+    // GetLibraryOptions(). cl::ParseCommandLineOptions does not recognize
+    // library options. Reset the context in place, so that it outlives the
+    // TargetMachines that point to it.
+    GetActiveLibraryOptions()->assign(llvm::cl::LibraryOptionsContext());
     llvm::cl::ResetAllOptionOccurrences();
     llvm::cl::parseCommandLineOptions(*GetActiveLibraryOptions(), fake_argv);
-    llvm::cl::ResetAllOptionOccurrences();
-    llvm::cl::ParseCommandLineOptions(fake_argv.size(), fake_argv.data());
     GetXlaOptionsInitializedSentinel().setValue(true);
     SyncRegisterAllocatorDefault();
 

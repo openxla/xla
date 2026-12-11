@@ -447,42 +447,6 @@ class ShapeUtil {
   static bool IsEffectivelyMostMajorDimension(const Shape& shape,
                                               int64_t dimension);
 
-  // In this case, we care about transposes that permute dimensions of a shape
-  // that can be viewed as several logical components in the order of major to
-  // minor. As an example, let's consider a 0-2-1 transpose:
-  //
-  // If a shape can be viewed as three logical components 0-1-2 in the order of
-  // major to minor, a 0-2-1-transpose changes the order of such logical
-  // components to 0-2-1. We call the shape being transposed the input shape and
-  // the transposed shape the output shape. The logical view of the input/output
-  // shapes for the transpose are called the 0-1-2/0-2-1 shapes or the
-  // normalized shapes. The original input/output shapes are called unnormalized
-  // shapes.
-  //
-  // 'output_shape' should have the default layout (enforced by the caller).
-  //
-  // 'dimensions' specifies the kind of the unnormalized transpose and defines
-  // the permutation of the input shape that will result in the provided output
-  // shape. So to compute the input shape, we need to apply the inverse
-  // permutation of 'dimensions'.
-  //
-  // 'permutation' is an output parameter and specifies the kind of the
-  // normalized transpose.
-  //
-  // The method returns the dimensions for the normalized transpose shape.
-  //
-  // Example: Suppose the unnormalized output shape is [32, 1, 10, 11], and
-  // 'dimensions' is set to {3, 1, 0, 2}. This means the corresponding input
-  // shape is [10, 1, 11, 32]. The normalized output shape is [32, 110] with
-  // 'permutation' set to {1,0}.
-  // Note: the method fails if the input shape or the output shape has a
-  // non-monotonic layout.
-  static absl::StatusOr<absl::InlinedVector<int64_t, 3>>
-  GetNormalizedLogicalTransposeShape(
-      const Shape& input_shape, const Shape& output_shape,
-      absl::Span<int64_t const> dimensions,
-      absl::InlinedVector<int64_t, 3>& permutation);
-
   // Returns an empty tuple shape. Can be used as a sentinel Shape value.
   static Shape MakeNil() { return Shape(std::vector<Shape>{}); }
 
@@ -583,12 +547,6 @@ class ShapeUtil {
   static absl::StatusOr<Shape> MakeValidatedShapeWithSparseLayout(
       PrimitiveType element_type, absl::Span<const int64_t> dimensions,
       absl::Span<const int64_t> minor_to_major);
-
-  // Constructs a new shape with the given dimension `dim` as the most major
-  // dimension in the layout. If the shape does not have a layout, assumes a
-  // default layout. If the shape is a tuple, apply this to all the leaf shapes
-  // of the tuple.
-  static Shape MoveDimToMajor(const Shape& shape, int64_t dim);
 
   // Returns the same shape except with all dimensions set to be static.
   [[nodiscard]] static Shape MakeShapeWithStaticDimensions(const Shape& shape);

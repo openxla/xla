@@ -32,6 +32,7 @@ limitations under the License.
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/concurrency/ref_count.h"
+#include "xla/tsl/util/no_cfi_call.h"
 
 namespace xla {
 
@@ -60,7 +61,8 @@ PJRT_DeviceEvent_FunctionTable BuildBuiltinDeviceEventCApiFunctionTable() {
       +[](void* device_event, PJRT_DeviceEvent_AndThen callback,
           void* user_arg) {
         reinterpret_cast<tsl::AsyncValue*>(device_event)
-            ->AndThen([callback, user_arg]() { callback(user_arg); });
+            ->AndThen(
+                [callback, user_arg]() { tsl::NoCfiCall(callback, user_arg); });
       },
       /*get_error_if_present=*/
       +[](void* device_event, PJRT_Error_Code* code, const char** message,
@@ -136,7 +138,8 @@ class PjRtDeviceEventPtr {
       delete waiter;
     };
 
-    event_.vtable->and_then(event_.device_event, c_callback, waiter_ptr);
+    tsl::NoCfiCall(event_.vtable->and_then, event_.device_event, c_callback,
+                   waiter_ptr);
   }
 
   template <typename T>
@@ -144,8 +147,8 @@ class PjRtDeviceEventPtr {
     if (event_.device_event == nullptr || event_.vtable == nullptr) {
       return;
     }
-    event_.vtable->and_then(
-        event_.device_event,
+    tsl::NoCfiCall(
+        event_.vtable->and_then, event_.device_event,
         +[](void* user_arg) { static_cast<T*>(user_arg)->DropRef(); },
         tsl::RCReference<T>(ref).release());
   }
@@ -217,6 +220,7 @@ class PjRtDeviceEventPtr {
 class PjRtDeviceEventRef {
  public:
   PjRtDeviceEventRef() = default;
+  PjRtDeviceEventRef(std::nullptr_t) {}  // NOLINT(runtime/explicit)
 
   ~PjRtDeviceEventRef() { reset(); }
 
@@ -244,8 +248,10 @@ class PjRtDeviceEventRef {
 
   template <typename T>
   explicit PjRtDeviceEventRef(tsl::AsyncValueRef<T> value)
-      : ptr_({internal::GetBuiltinDeviceEventCApiFunctionTable<T>(),
-              value.ReleaseRCRef().release()}) {}
+      : ptr_(value ? PjRtDeviceEventPtr(
+                         {internal::GetBuiltinDeviceEventCApiFunctionTable<T>(),
+                          value.ReleaseRCRef().release()})
+                   : PjRtDeviceEventPtr()) {}
 
   PjRtDeviceEventPtr ptr() const { return ptr_; }
   explicit operator PjRtDeviceEventPtr() const { return ptr_; }
@@ -333,6 +339,9 @@ class PjRtDeviceEventPromiseRef {
   static PjRtDeviceEventPromiseRef FormRef(PJRT_DeviceEventPromise* promise);
 
   PJRT_DeviceEventPromise* get() const { return promise_; }
+  PJRT_DeviceEventPromise* release() && {
+    return std::exchange(promise_, nullptr);
+  }
 
   // The underlying AsyncValue.
   PjRtDeviceEventPtr event() const;
@@ -397,6 +406,11 @@ class PjRtDeviceEventRefVector {
   void Clear();
 
   PJRT_DeviceEventVector& ToC() & { return vector_; }
+  PJRT_DeviceEventVector ReleaseToC() && {
+    PJRT_DeviceEventVector out = vector_;
+    vector_ = {nullptr, 0, 0, nullptr};
+    return out;
+  }
   static PjRtDeviceEventRefVector MoveFromC(PJRT_DeviceEventVector* data);
 
  private:
@@ -422,7 +436,10 @@ class PjRtDeviceEventSpan {
   PjRtDeviceEventSpan() = default;
   PjRtDeviceEventSpan(const PjRtDeviceEventRefVector& vec)
       : ptr_(vec.vector_.data), size_(vec.vector_.size) {}
+  PjRtDeviceEventSpan(const PJRT_DeviceEvent* ptr, size_t size)
+      : ptr_(ptr), size_(size) {}
 
+  const PJRT_DeviceEvent* data() const { return ptr_; }
   size_t size() const { return size_; }
   bool empty() const { return size_ == 0; }
 

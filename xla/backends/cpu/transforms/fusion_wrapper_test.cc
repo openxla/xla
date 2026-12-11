@@ -378,8 +378,66 @@ TEST_F(FusionWrapperTest, NaiveDotWithoutTargetMachineFeaturesNotWrapped) {
       wrapper.MustWrapInstruction(*m->entry_computation()->root_instruction()));
 }
 
-TEST_F(FusionWrapperTest, MatrixVectorDotNotWrapped) {
-  // Lowered to the tiled LLVM IR GEMV implementation.
+TEST_F(FusionWrapperTest, MatrixVectorDotWrapped) {
+  static constexpr absl::string_view kGemvCases[] = {
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = f32[64,32] parameter(0)
+          p1 = f32[32] parameter(1)
+          ROOT dot = f32[64] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0}
+        }
+      )hlo",
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = f32[1,32] parameter(0)
+          p1 = f32[32,64] parameter(1)
+          ROOT dot = f32[1,64] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0}
+        }
+      )hlo",
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = f32[4,64,32] parameter(0)
+          p1 = f32[4,32] parameter(1)
+          ROOT dot = f32[4,64] dot(p0, p1),
+            lhs_batch_dims={0}, rhs_batch_dims={0},
+            lhs_contracting_dims={2}, rhs_contracting_dims={1}
+        }
+      )hlo",
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = bf16[64,32] parameter(0)
+          p1 = bf16[32] parameter(1)
+          ROOT dot = bf16[64] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0}
+        }
+      )hlo",
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = s32[64,32] parameter(0)
+          p1 = s32[32] parameter(1)
+          ROOT dot = s32[64] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0}
+        }
+      )hlo",
+  };
+  for (absl::string_view hlo_string : kGemvCases) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                         ParseAndReturnVerifiedModule(hlo_string));
+    FusionWrapper wrapper(&target_machine_features_);
+    EXPECT_TRUE(wrapper.MustWrapInstruction(
+        *m->entry_computation()->root_instruction()))
+        << hlo_string;
+  }
+}
+
+TEST_F(FusionWrapperTest, TiledGemvDotWrappedEvenWhenTiledEmitterDisabled) {
   static constexpr absl::string_view hlo_string = R"hlo(
   HloModule m
     ENTRY e {
@@ -391,13 +449,52 @@ TEST_F(FusionWrapperTest, MatrixVectorDotNotWrapped) {
   )hlo";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
                        ParseAndReturnVerifiedModule(hlo_string));
+  m->mutable_config()
+      .mutable_debug_options()
+      .mutable_xla_backend_extra_options()
+      ->insert({"xla_cpu_disable_tiled_emitter", ""});
   FusionWrapper wrapper(&target_machine_features_);
-  EXPECT_FALSE(
+  EXPECT_TRUE(
       wrapper.MustWrapInstruction(*m->entry_computation()->root_instruction()));
 }
 
+TEST_F(FusionWrapperTest, TiledGemvDotFallbackCasesWrapped) {
+  static constexpr absl::string_view kFallbackCases[] = {
+      // Unsupported dot algorithm for tiled emitter (falls back to loop).
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = f32[64,32] parameter(0)
+          p1 = f32[32] parameter(1)
+          ROOT dot = f32[64] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0},
+            algorithm=dot_tf32_tf32_f32
+        }
+      )hlo",
+      // Unsupported F8 element type for tiled emitter (falls back to loop).
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = f8e5m2[64,32] parameter(0)
+          p1 = f8e5m2[32] parameter(1)
+          ROOT dot = f8e5m2[64] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0}
+        }
+      )hlo",
+  };
+  for (absl::string_view hlo_string : kFallbackCases) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                         ParseAndReturnVerifiedModule(hlo_string));
+    FusionWrapper wrapper(&target_machine_features_);
+    EXPECT_TRUE(wrapper.MustWrapInstruction(
+        *m->entry_computation()->root_instruction()))
+        << hlo_string;
+  }
+}
+
 TEST_F(FusionWrapperTest, MatrixMatrixDotNotWrapped) {
-  // Lowered to the tiled LLVM IR GEMM implementation or to an Eigen call.
+  // With multi-threaded Eigen enabled by default, matrix-matrix dots are
+  // lowered to an Eigen call and not wrapped.
   for (int64_t size : {16, 512}) {
     std::string hlo_string =
         absl::StrFormat(R"hlo(
@@ -419,7 +516,261 @@ TEST_F(FusionWrapperTest, MatrixMatrixDotNotWrapped) {
   }
 }
 
-TEST_F(FusionWrapperTest, NaiveDotWithUnsupportedAlgorithmNotWrapped) {
+struct VerySmallGemmWrapTestCase {
+  absl::string_view name;
+  absl::string_view hlo;
+};
+
+class VerySmallGemmFusionWrapperTest
+    : public FusionWrapperTest,
+      public ::testing::WithParamInterface<VerySmallGemmWrapTestCase> {};
+
+TEST_P(VerySmallGemmFusionWrapperTest, WrappedWithMultiThreadedEigen) {
+  // Canonical GEMMs with max(m, k, n) < 8 are wrapped into fusions for the
+  // tiled emitter even with multi-threaded Eigen enabled by default.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(GetParam().hlo));
+  FusionWrapper wrapper(&target_machine_features_);
+  EXPECT_TRUE(
+      wrapper.MustWrapInstruction(*m->entry_computation()->root_instruction()));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    VerySmallGemmDot, VerySmallGemmFusionWrapperTest,
+    ::testing::Values(
+        VerySmallGemmWrapTestCase{
+            "F32_4x4x4",
+            R"hlo(
+            HloModule m
+              ENTRY e {
+                p0 = f32[4,4] parameter(0)
+                p1 = f32[4,4] parameter(1)
+                ROOT dot = f32[4,4] dot(p0, p1),
+                  lhs_contracting_dims={1}, rhs_contracting_dims={0}
+              }
+            )hlo",
+        },
+        VerySmallGemmWrapTestCase{
+            "F32_5x6x7",
+            R"hlo(
+            HloModule m
+              ENTRY e {
+                p0 = f32[5,6] parameter(0)
+                p1 = f32[6,7] parameter(1)
+                ROOT dot = f32[5,7] dot(p0, p1),
+                  lhs_contracting_dims={1}, rhs_contracting_dims={0}
+              }
+            )hlo",
+        },
+        VerySmallGemmWrapTestCase{
+            "F32_2x7x7",
+            R"hlo(
+            HloModule m
+              ENTRY e {
+                p0 = f32[2,7] parameter(0)
+                p1 = f32[7,7] parameter(1)
+                ROOT dot = f32[2,7] dot(p0, p1),
+                  lhs_contracting_dims={1}, rhs_contracting_dims={0}
+              }
+            )hlo",
+        },
+        VerySmallGemmWrapTestCase{
+            "BF16_6x6x6",
+            R"hlo(
+            HloModule m
+              ENTRY e {
+                p0 = bf16[6,6] parameter(0)
+                p1 = bf16[6,6] parameter(1)
+                ROOT dot = bf16[6,6] dot(p0, p1),
+                  lhs_contracting_dims={1}, rhs_contracting_dims={0}
+              }
+            )hlo",
+        },
+        VerySmallGemmWrapTestCase{
+            "BatchedF32_8x4x4x4",
+            R"hlo(
+            HloModule m
+              ENTRY e {
+                p0 = f32[8,4,4] parameter(0)
+                p1 = f32[8,4,4] parameter(1)
+                ROOT dot = f32[8,4,4] dot(p0, p1),
+                  lhs_batch_dims={0}, rhs_batch_dims={0},
+                  lhs_contracting_dims={2}, rhs_contracting_dims={1}
+              }
+            )hlo",
+        }),
+    [](const ::testing::TestParamInfo<VerySmallGemmWrapTestCase>& info) {
+      return std::string(info.param.name);
+    });
+
+TEST_F(FusionWrapperTest, TiledGemmDotWrapped) {
+  static constexpr absl::string_view kGemmCases[] = {
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = f32[16,32] parameter(0)
+          p1 = f32[32,16] parameter(1)
+          ROOT dot = f32[16,16] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0}
+        }
+      )hlo",
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = f64[16,32] parameter(0)
+          p1 = f64[32,16] parameter(1)
+          ROOT dot = f64[16,16] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0}
+        }
+      )hlo",
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = bf16[16,32] parameter(0)
+          p1 = bf16[32,16] parameter(1)
+          ROOT dot = bf16[16,16] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0}
+        }
+      )hlo",
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = s32[16,32] parameter(0)
+          p1 = s32[32,16] parameter(1)
+          ROOT dot = s32[16,16] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0}
+        }
+      )hlo",
+      // Asymmetric small GEMM that bypasses kNaiveLlvmIr and hits
+      // kTiledLlvmIrGemm.
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = f32[2,8] parameter(0)
+          p1 = f32[8,8] parameter(1)
+          ROOT dot = f32[2,8] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0}
+        }
+      )hlo",
+      // Batched GEMM.
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = f32[4,16,32] parameter(0)
+          p1 = f32[4,32,16] parameter(1)
+          ROOT dot = f32[4,16,16] dot(p0, p1),
+            lhs_batch_dims={0}, rhs_batch_dims={0},
+            lhs_contracting_dims={2}, rhs_contracting_dims={1}
+        }
+      )hlo",
+  };
+  for (absl::string_view hlo_string : kGemmCases) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                         ParseAndReturnVerifiedModule(hlo_string));
+    m->mutable_config().mutable_debug_options().set_xla_cpu_multi_thread_eigen(
+        false);
+    FusionWrapper wrapper(&target_machine_features_);
+    EXPECT_TRUE(wrapper.MustWrapInstruction(
+        *m->entry_computation()->root_instruction()))
+        << hlo_string;
+  }
+
+  // Large GEMM exceeds the kTiledLlvmIrGemm shape cutoff unless forced on.
+  static constexpr absl::string_view kLargeGemmHlo = R"hlo(
+  HloModule m
+    ENTRY e {
+      p0 = f32[512,512] parameter(0)
+      p1 = f32[512,512] parameter(1)
+      ROOT dot = f32[512,512] dot(p0, p1),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(kLargeGemmHlo));
+  m->mutable_config().mutable_debug_options().set_xla_cpu_multi_thread_eigen(
+      false);
+  FusionWrapper wrapper(&target_machine_features_);
+  EXPECT_FALSE(
+      wrapper.MustWrapInstruction(*m->entry_computation()->root_instruction()));
+
+  m->mutable_config()
+      .mutable_debug_options()
+      .mutable_xla_backend_extra_options()
+      ->insert({"xla_force_enable_experimental_llvm_ir_gemm", ""});
+  EXPECT_TRUE(
+      wrapper.MustWrapInstruction(*m->entry_computation()->root_instruction()));
+}
+
+TEST_F(FusionWrapperTest, TiledGemmDotWrappedEvenWhenTiledEmitterDisabled) {
+  static constexpr absl::string_view hlo_string = R"hlo(
+  HloModule m
+    ENTRY e {
+      p0 = f32[16,32] parameter(0)
+      p1 = f32[32,16] parameter(1)
+      ROOT dot = f32[16,16] dot(p0, p1),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  DebugOptions& debug_options = m->mutable_config().mutable_debug_options();
+  debug_options.set_xla_cpu_multi_thread_eigen(false);
+  debug_options.mutable_xla_backend_extra_options()->insert(
+      {"xla_cpu_disable_tiled_emitter", ""});
+  FusionWrapper wrapper(&target_machine_features_);
+  EXPECT_TRUE(
+      wrapper.MustWrapInstruction(*m->entry_computation()->root_instruction()));
+}
+
+TEST_F(FusionWrapperTest, TiledGemmDotFallbackCasesWrapped) {
+  static constexpr absl::string_view kFallbackCases[] = {
+      // Unsupported dot algorithm for tiled emitter.
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = f32[16,32] parameter(0)
+          p1 = f32[32,16] parameter(1)
+          ROOT dot = f32[16,16] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0},
+            algorithm=dot_tf32_tf32_f32
+        }
+      )hlo",
+      // Non-default operand precision.
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = f32[16,32] parameter(0)
+          p1 = f32[32,16] parameter(1)
+          ROOT dot = f32[16,16] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0},
+            operand_precision={highest,highest}
+        }
+      )hlo",
+      // Zero-sized batch dimension.
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = f32[0,16,32] parameter(0)
+          p1 = f32[0,32,16] parameter(1)
+          ROOT dot = f32[0,16,16] dot(p0, p1),
+            lhs_batch_dims={0}, rhs_batch_dims={0},
+            lhs_contracting_dims={2}, rhs_contracting_dims={1}
+        }
+      )hlo",
+  };
+  for (absl::string_view hlo_string : kFallbackCases) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                         ParseAndReturnVerifiedModule(hlo_string));
+    m->mutable_config().mutable_debug_options().set_xla_cpu_multi_thread_eigen(
+        false);
+    FusionWrapper wrapper(&target_machine_features_);
+    EXPECT_TRUE(wrapper.MustWrapInstruction(
+        *m->entry_computation()->root_instruction()))
+        << hlo_string;
+  }
+}
+
+TEST_F(FusionWrapperTest, NaiveDotWithUnsupportedAlgorithmWrapped) {
   static constexpr absl::string_view hlo_string = R"hlo(
   HloModule m
     ENTRY e {
@@ -433,8 +784,39 @@ TEST_F(FusionWrapperTest, NaiveDotWithUnsupportedAlgorithmNotWrapped) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
                        ParseAndReturnVerifiedModule(hlo_string));
   FusionWrapper wrapper(&target_machine_features_);
-  EXPECT_FALSE(
+  EXPECT_TRUE(
       wrapper.MustWrapInstruction(*m->entry_computation()->root_instruction()));
+}
+
+TEST_F(FusionWrapperTest, MixedPrecisionNaiveDotWrapped) {
+  static constexpr absl::string_view kCases[] = {
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = s8[64,32] parameter(0)
+          p1 = s8[32] parameter(1)
+          ROOT dot = s32[64] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0}
+        }
+      )hlo",
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = s8[2,2] parameter(0)
+          p1 = s8[2,2] parameter(1)
+          ROOT dot = s32[2,2] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0}
+        }
+      )hlo",
+  };
+  for (absl::string_view hlo_string : kCases) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                         ParseAndReturnVerifiedModule(hlo_string));
+    FusionWrapper wrapper(&target_machine_features_);
+    EXPECT_TRUE(wrapper.MustWrapInstruction(
+        *m->entry_computation()->root_instruction()))
+        << hlo_string;
+  }
 }
 
 }  // namespace

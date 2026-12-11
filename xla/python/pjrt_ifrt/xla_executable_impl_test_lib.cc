@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/pjrt/compiled_memory_stats.h"
 #include "xla/pjrt/mlir_to_hlo.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/pjrt/pjrt_layout.h"
 #include "xla/python/ifrt/array.h"
 #include "xla/python/ifrt/bundle.h"
 #include "xla/python/ifrt/client.h"
@@ -535,7 +536,9 @@ TEST_P(LoadedExecutableImplTest,
                     absl::MakeSpan(&input_bundle, 1), execute_options));
   }
   ASSERT_OK(result.status.Await());
+  EXPECT_FALSE(input_bundle->IsDeleted());
   ASSERT_THAT(result.outputs, SizeIs(1));
+  EXPECT_EQ(result.outputs[0]->user_context()->Id(), UserContextId(100));
 
   ASSERT_OK_AND_ASSIGN(
       std::vector<ValueRef> retrieved_outputs,
@@ -623,9 +626,13 @@ TEST_P(LoadedExecutableImplTest,
                                                  execute_options));
   }
   ASSERT_OK(result.status.Await());
+  EXPECT_FALSE(input_bundle1->IsDeleted());
+  EXPECT_FALSE(input_bundle2->IsDeleted());
   ASSERT_THAT(result.outputs, SizeIs(2));
   EXPECT_EQ(result.outputs[0]->num_values(), 2);
   EXPECT_EQ(result.outputs[1]->num_values(), 1);
+  EXPECT_EQ(result.outputs[0]->user_context()->Id(), UserContextId(100));
+  EXPECT_EQ(result.outputs[1]->user_context()->Id(), UserContextId(100));
 
   ASSERT_OK_AND_ASSIGN(
       std::vector<ValueRef> retrieved_outputs0,
@@ -692,29 +699,42 @@ TEST_P(LoadedExecutableImplTest, CompileAndExecutePortable) {
 
   TF_ASSERT_OK_AND_ASSIGN(DeviceListRef device_list,
                           client->MakeDeviceList({device}));
-  ExecuteOptions execute_options;
-  execute_options.fill_status = true;
-  LoadedExecutable::ExecuteResult result;
-  {
-    UserContextScope user_context_scope(test_util::MakeUserContext(100));
-    TF_ASSERT_OK_AND_ASSIGN(
-        result,
-        loaded_executable->Execute(absl::MakeSpan(&array, 1), execute_options,
-                                   /*devices=*/std::move(device_list)));
+  for (bool fill_recovery_future : {false, true}) {
+    ExecuteOptions execute_options;
+    execute_options.fill_status = true;
+    execute_options.fill_recovery_future = fill_recovery_future;
+    absl::StatusOr<LoadedExecutable::ExecuteResult> result_or;
+    {
+      UserContextScope user_context_scope(test_util::MakeUserContext(100));
+      result_or = loaded_executable->Execute(
+          absl::MakeSpan(&array, 1), execute_options, /*devices=*/device_list);
+    }
+    if (fill_recovery_future && absl::IsUnimplemented(result_or.status())) {
+      continue;
+    }
+    TF_ASSERT_OK_AND_ASSIGN(LoadedExecutable::ExecuteResult result,
+                            std::move(result_or));
+    TF_ASSERT_OK(result.status.Await());
+    ASSERT_THAT(result.outputs, SizeIs(1));
+    EXPECT_EQ(result.outputs[0]->user_context()->Id(), UserContextId(100));
+    if (fill_recovery_future) {
+      ASSERT_TRUE(result.recovery_future.IsValid());
+      TF_ASSERT_OK_AND_ASSIGN(auto rec_arrays, result.recovery_future.Await());
+      EXPECT_TRUE(rec_arrays.empty());
+    } else {
+      EXPECT_FALSE(result.recovery_future.IsValid());
+    }
+
+    std::vector<float> out_data(6);
+    auto future = result.outputs[0]->CopyToHostBuffer(
+        out_data.data(), /*byte_strides=*/std::nullopt,
+        ArrayCopySemantics::kAlwaysCopy);
+    TF_ASSERT_OK(future.Await());
+
+    std::vector<float> expected_out_data(6);
+    absl::c_iota(expected_out_data, 1);
+    EXPECT_THAT(out_data, ElementsAreArray(expected_out_data));
   }
-  TF_ASSERT_OK(result.status.Await());
-  ASSERT_THAT(result.outputs, SizeIs(1));
-  EXPECT_EQ(result.outputs[0]->user_context()->Id(), UserContextId(100));
-
-  std::vector<float> out_data(6);
-  auto future = result.outputs[0]->CopyToHostBuffer(
-      out_data.data(), /*byte_strides=*/std::nullopt,
-      ArrayCopySemantics::kAlwaysCopy);
-  TF_ASSERT_OK(future.Await());
-
-  std::vector<float> expected_out_data(6);
-  absl::c_iota(expected_out_data, 1);
-  EXPECT_THAT(out_data, ElementsAreArray(expected_out_data));
 }
 
 TEST_P(LoadedExecutableImplTest, ExecuteWithNonPjRtCompatibleArrayArg) {
@@ -743,7 +763,8 @@ TEST_P(LoadedExecutableImplTest, ExecuteWithNonPjRtCompatibleArrayArg) {
   TF_ASSERT_OK_AND_ASSIGN(
       ArrayRef pjrt_incompatible_array,
       BasicStringArray::Create(client.get(), shape, sharding, buffers_future,
-                               /*on_done_with_buffer=*/nullptr));
+                               /*on_done_with_buffer=*/nullptr,
+                               DType(DType::kString)));
 
   ExecuteOptions execute_options;
   execute_options.fill_status = true;
@@ -988,6 +1009,65 @@ module @add_sub {
   }
 }
 
+TEST_P(LoadedExecutableImplTest, DonationDeletesUnaliasedBufferDonor) {
+  static constexpr absl::string_view kModule = R"mlir(
+module @add_three {
+  func.func @main(
+    %arg0: tensor<2x3xi32> {jax.buffer_donor = true},
+    %arg1: tensor<2x3xi32> {jax.buffer_donor = true},
+    %arg2: tensor<2x3xi32> {jax.buffer_donor = true}
+  ) -> tensor<2x3xi32> {
+    %0 = stablehlo.add %arg0, %arg1 : tensor<2x3xi32>
+    %1 = stablehlo.add %0, %arg2 : tensor<2x3xi32>
+    return %1 : tensor<2x3xi32>
+  }
+})mlir";
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  Compiler* const compiler = client->GetDefaultCompiler();
+  Device* const device = client->addressable_devices().front();
+  ASSERT_OK_AND_ASSIGN(
+      LoadedExecutableRef executable,
+      CompileOnDevices(client.get(), compiler, kModule, {device},
+                       /*replicated=*/false, /*serialize=*/GetParam()));
+
+  ShardingRef sharding = SingleDeviceSharding::Create(device, MemoryKind());
+  std::vector<ArrayRef> arrays;
+  for (int i = 0; i < 3; ++i) {
+    std::vector<int32_t> data(6);
+    absl::c_iota(data, 0);
+    ASSERT_OK_AND_ASSIGN(
+        arrays.emplace_back(),
+        client->MakeArrayFromHostBuffer(
+            data.data(), DType(DType::kS32), Shape({2, 3}),
+            /*byte_strides=*/std::nullopt, sharding, /*layout=*/nullptr,
+            Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+            /*host_buffer_hold=*/nullptr));
+  }
+
+  LoadedExecutable::ExecuteOptions execute_options;
+  execute_options.non_donatable_input_indices.insert(2);
+  execute_options.fill_status = true;
+  ASSERT_OK_AND_ASSIGN(
+      LoadedExecutable::ExecuteResult result,
+      executable->Execute(absl::MakeSpan(arrays), execute_options,
+                          /*devices=*/std::nullopt));
+
+  EXPECT_TRUE(arrays[0]->IsDeleted());
+  EXPECT_TRUE(arrays[1]->IsDeleted());
+  EXPECT_FALSE(arrays[2]->IsDeleted());
+  EXPECT_OK(arrays[2]->GetReadyFuture().Await());
+
+  ASSERT_OK(result.status.Await());
+  ASSERT_THAT(result.outputs, SizeIs(1));
+  std::vector<int32_t> output(6);
+  ASSERT_OK(result.outputs[0]
+                ->CopyToHostBuffer(output.data(),
+                                   /*byte_strides=*/std::nullopt,
+                                   ArrayCopySemantics::kAlwaysCopy)
+                .Await());
+  EXPECT_THAT(output, ElementsAre(0, 3, 6, 9, 12, 15));
+}
+
 TEST_P(LoadedExecutableImplTest, DonationOfNonFirstShardMarksArrayDeleted) {
   bool serialize = GetParam();
 
@@ -1187,6 +1267,158 @@ TEST_P(LoadedExecutableImplTest,
       StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST_P(LoadedExecutableImplTest,
+       CompileAndExecuteBundleWithNegativeOutputSliceSizeFails) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+
+  EXPECT_THAT(
+      CompileAndExecuteBundleWithOutputSliceSizes(
+          client.get(), client->GetDefaultCompiler(),
+          client->addressable_devices().at(0),
+          /*serialize=*/GetParam(), /*outputs_bundle_slice_sizes=*/{-1, 4}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_P(LoadedExecutableImplTest,
+       CompileAndExecuteBundleWithZeroOutputSliceSizeFails) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+
+  EXPECT_THAT(
+      CompileAndExecuteBundleWithOutputSliceSizes(
+          client.get(), client->GetDefaultCompiler(),
+          client->addressable_devices().at(0),
+          /*serialize=*/GetParam(), /*outputs_bundle_slice_sizes=*/{0, 3}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_P(LoadedExecutableImplTest,
+       CompileAndExecuteBundleWithZeroOutputsWithoutSliceSizesFails) {
+  static constexpr absl::string_view kModule = R"mlir(
+module @nop {
+  func.func @main() {
+    return
+  }
+})mlir";
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  Compiler* const compiler = client->GetDefaultCompiler();
+  Device* const device = client->addressable_devices().front();
+  ASSERT_OK_AND_ASSIGN(
+      LoadedExecutableRef executable,
+      CompileOnDevices(client.get(), compiler, kModule, {device},
+                       /*replicated=*/false, /*serialize=*/GetParam()));
+  ExecuteOptions execute_options;
+  execute_options.fill_status = true;
+
+  EXPECT_THAT(executable->ExecuteBundle({}, execute_options),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_P(LoadedExecutableImplTest, CompileAndExecuteBundleDoNotFillStatus) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  Compiler* const compiler = client->GetDefaultCompiler();
+  Device* const device = client->addressable_devices().at(0);
+  ASSERT_OK_AND_ASSIGN(
+      LoadedExecutableRef loaded_executable,
+      CompileOnDevices(client.get(), compiler, module_add_one, {device},
+                       /*replicated=*/false,
+                       /*serialize=*/GetParam()));
+  ASSERT_OK_AND_ASSIGN(ArrayRef array,
+                       MakeF32TwoByThreeArray(client.get(), device));
+  std::vector<ValueRef> values = {array};
+  ASSERT_OK_AND_ASSIGN(
+      BundleRef input_bundle,
+      client->Bundle(absl::MakeSpan(values), ArrayCopySemantics::kReuseInput));
+  ExecuteOptions execute_options;
+  execute_options.fill_status = false;
+
+  ASSERT_OK_AND_ASSIGN(LoadedExecutable::ExecuteBundleResult result,
+                       loaded_executable->ExecuteBundle(
+                           absl::MakeSpan(&input_bundle, 1), execute_options));
+  EXPECT_FALSE(result.status.IsValid());
+  ASSERT_THAT(result.outputs, SizeIs(1));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<ValueRef> out_values,
+      result.outputs[0]->GetValues(ArrayCopySemantics::kReuseInput));
+  ASSERT_THAT(out_values, SizeIs(1));
+  auto* const out_array = dyn_cast<Array>(out_values[0].get());
+  ASSERT_NE(out_array, nullptr);
+  std::vector<float> out_data(6);
+  ASSERT_OK(out_array
+                ->CopyToHostBuffer(out_data.data(),
+                                   /*byte_strides=*/std::nullopt,
+                                   ArrayCopySemantics::kAlwaysCopy)
+                .Await());
+  EXPECT_THAT(out_data, ElementsAre(2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f));
+}
+
+TEST_P(LoadedExecutableImplTest, CompileAndExecutePortableWithoutDevicesFails) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  Compiler* const compiler = client->GetDefaultCompiler();
+  ASSERT_OK_AND_ASSIGN(LoadedExecutableRef loaded_executable,
+                       CompileOnDevices(client.get(), compiler, module_add_one,
+                                        /*devices=*/{}, /*replicated=*/false,
+                                        /*serialize=*/GetParam()));
+  Device* const device = client->addressable_devices().at(0);
+  ASSERT_OK_AND_ASSIGN(ArrayRef array,
+                       MakeF32TwoByThreeArray(client.get(), device));
+  ExecuteOptions execute_options;
+  execute_options.fill_status = true;
+
+  EXPECT_THAT(
+      loaded_executable->Execute(absl::MakeSpan(&array, 1), execute_options,
+                                 /*devices=*/std::nullopt),
+      Not(IsOk()));
+}
+
+TEST_P(LoadedExecutableImplTest, ExecuteWithMismatchedDevicesFails) {
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  absl::Span<Device* const> devices = client->addressable_devices();
+  if (devices.size() < 2) {
+    GTEST_SKIP() << "Requires at least 2 addressable devices.";
+  }
+  Compiler* const compiler = client->GetDefaultCompiler();
+  ASSERT_OK_AND_ASSIGN(LoadedExecutableRef loaded_executable,
+                       CompileOnDevices(client.get(), compiler, module_add_one,
+                                        {devices[0]}, /*replicated=*/false,
+                                        /*serialize=*/GetParam()));
+  ASSERT_OK_AND_ASSIGN(ArrayRef array,
+                       MakeF32TwoByThreeArray(client.get(), devices[0]));
+  ASSERT_OK_AND_ASSIGN(DeviceListRef wrong_devices,
+                       client->MakeDeviceList({devices[1]}));
+  ExecuteOptions execute_options;
+  execute_options.fill_status = true;
+
+  EXPECT_THAT(loaded_executable->Execute(absl::MakeSpan(&array, 1),
+                                         execute_options, wrong_devices),
+              Not(IsOk()));
+}
+
+TEST_P(
+    LoadedExecutableImplTest,
+    CompileAndExecuteBundleWithZeroOutputsAndEmptySliceSizesReturnsNoBundles) {
+  static constexpr absl::string_view kModule = R"mlir(
+module @nop {
+  func.func @main() {
+    return
+  }
+})mlir";
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
+  Compiler* const compiler = client->GetDefaultCompiler();
+  Device* const device = client->addressable_devices().front();
+  ASSERT_OK_AND_ASSIGN(
+      LoadedExecutableRef executable,
+      CompileOnDevices(client.get(), compiler, kModule, {device},
+                       /*replicated=*/false, /*serialize=*/GetParam(),
+                       /*outputs_bundle_slice_sizes=*/std::vector<int>{}));
+  ExecuteOptions execute_options;
+  execute_options.fill_status = true;
+
+  ASSERT_OK_AND_ASSIGN(LoadedExecutable::ExecuteBundleResult result,
+                       executable->ExecuteBundle({}, execute_options));
+
+  EXPECT_OK(result.status.Await());
+  EXPECT_THAT(result.outputs, IsEmpty());
+}
 INSTANTIATE_TEST_SUITE_P(
     LoadedExecutableImplTest, LoadedExecutableImplTest,
     /*serialize=*/testing::Bool(),
@@ -1686,6 +1918,17 @@ TEST(ExecutableTest, UnloadedExecutableSerialization) {
   }
   ASSERT_OK(executable);
 
+  EXPECT_THAT((*executable)->GetParameterShardings(), Optional(SizeIs(2)));
+  EXPECT_THAT((*executable)->GetOutputShardings(), Optional(SizeIs(2)));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::shared_ptr<const xla::PjRtLayout>> param_layouts,
+      (*executable)->GetParameterLayouts());
+  EXPECT_THAT(param_layouts, SizeIs(2));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::shared_ptr<const xla::PjRtLayout>> output_layouts,
+      (*executable)->GetOutputLayouts());
+  EXPECT_THAT(output_layouts, SizeIs(2));
+
   absl::StatusOr<std::string> serialized_executable =
       (*executable)->Serialize();
   if (absl::IsUnimplemented(serialized_executable.status())) {
@@ -1707,32 +1950,6 @@ TEST(ExecutableTest, UnloadedExecutableSerialization) {
     ASSERT_TRUE(metadata.parameter_specs(i).has_shape());
     EXPECT_THAT(metadata.parameter_specs(i).shape().dims(), ElementsAre(2, 3));
   }
-}
-
-TEST(ExecutableTest,
-     CompileAndExecuteBundleWithZeroOutputsAndEmptySliceSizesReturnsNoBundles) {
-  static constexpr absl::string_view kModule = R"mlir(
-module @nop {
-  func.func @main() {
-    return
-  }
-})mlir";
-  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Client> client, test_util::GetClient());
-  Compiler* const compiler = client->GetDefaultCompiler();
-  Device* const device = client->addressable_devices().front();
-  ASSERT_OK_AND_ASSIGN(
-      LoadedExecutableRef executable,
-      CompileOnDevices(client.get(), compiler, kModule, {device},
-                       /*replicated=*/false, /*serialize=*/false,
-                       /*outputs_bundle_slice_sizes=*/std::vector<int>{}));
-  ExecuteOptions execute_options;
-  execute_options.fill_status = true;
-
-  ASSERT_OK_AND_ASSIGN(LoadedExecutable::ExecuteBundleResult result,
-                       executable->ExecuteBundle({}, execute_options));
-
-  EXPECT_OK(result.status.Await());
-  EXPECT_THAT(result.outputs, IsEmpty());
 }
 
 }  // namespace

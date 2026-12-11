@@ -78,8 +78,6 @@ class Client final : public RTTIExtends<Client, xla::ifrt::Client> {
       xla::ifrt::ShardingRef sharding, xla::ifrt::LayoutRef layout,
       HostBufferSemantics semantics,
       std::shared_ptr<const void> host_buffer_hold) override;
-  // Expose the base class's `MakeArrayFromHostBuffer` overloads.
-  using xla::ifrt::Client::MakeArrayFromHostBuffer;
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>>
   MakeArraysFromHostBufferShards(
       absl::Span<MakeArraysFromHostBufferShardsSpec> specs,
@@ -238,11 +236,7 @@ class Client final : public RTTIExtends<Client, xla::ifrt::Client> {
     xla::ifrt::MemoryKind memory_kind;
     std::string device_summary;
 
-    bool operator==(const LayoutKey& other) const {
-      return dtype == other.dtype && dims == other.dims &&
-             memory_kind == other.memory_kind &&
-             device_summary == other.device_summary;
-    }
+    bool operator==(const LayoutKey& other) const = default;
 
     template <typename H>
     friend H AbslHashValue(H h, const LayoutKey& key) {

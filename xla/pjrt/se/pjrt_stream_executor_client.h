@@ -29,6 +29,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/casts.h"
+#include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -46,6 +47,7 @@ limitations under the License.
 #include "riegeli/bytes/reader.h"
 #include "tsl/platform/casts.h"
 #include "tsl/platform/numa.h"
+#include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/client/local_client.h"
 #include "xla/executable_run_options.h"
@@ -87,7 +89,6 @@ limitations under the License.
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/computation_placer.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/gpu_executable_run_options.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
@@ -227,12 +228,20 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
     return gpu_run_options_.get();
   }
 
-  AsyncWorkRunner* async_work_runner() const override {
+  AsyncWorkRunner* async_work_runner() const {
     return async_work_runner_.get();
   }
 
   HostMemoryAllocator* GetHostMemoryAllocator() const {
     return host_memory_allocator_.get();
+  }
+
+  PjRtAsyncWorkRunnerInterface* c_async_work_runner() const override {
+    return c_async_work_runner_.get();
+  }
+
+  PjRtHostMemoryAllocatorInterface* c_host_memory_allocator() const override {
+    return c_host_memory_allocator_.get();
   }
 
   int GetNumaNode(LocalDeviceId local_device_id) const override {
@@ -278,7 +287,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
   }
 
   tsl::AsyncValueRef<PjRtExecutable> ToAsyncExecutable(
-      std::shared_ptr<PjRtExecutable> executable) const override;
+      PjRtExecutableRef executable) const override;
 
   std::pair<tsl::AsyncValueRef<PjRtExecutable>,
             PjRtFulfillAsyncExecutableCallback>
@@ -310,14 +319,14 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
 
   absl::StatusOr<PjRtRawBufferRef> AllocateRawBuffer(
       PJRT_Memory* memory_space, size_t on_device_bytes_count,
-      bool retry_on_oom, tsl::AsyncValueRef<bool> allocate_after) override;
+      bool retry_on_oom, PjRtDeviceEventRef allocate_after) override;
 
   absl::StatusOr<PjRtRawBufferRef> AllocateRawBufferForExecute(
       PJRT_Memory* memory_space, size_t on_device_bytes_count,
       bool retry_on_oom) override;
 
-  absl::StatusOr<std::pair<PjRtRawBufferRef,
-                           CommonPjRtClient::PjRtFulfillAliasRawBufferCallback>>
+  absl::StatusOr<
+      std::pair<PjRtRawBufferRef, PjRtFulfillAliasRawBufferCallbackRef>>
   CreateRawBufferChannel(PJRT_Memory* memory_space,
                          size_t on_device_bytes_count) override;
 
@@ -353,6 +362,16 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
       PjRtDeviceEventRefVector transfer_dependencies,
       std::vector<CommonPjRtClient::CrossHostTransferSpec> transfer_specs);
 
+  // Starts one external DMA access for `device_buffer` on `local_device`.
+  // Backends that expose device memory as a Linux dma-buf override this.
+  virtual tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess>
+  AcquireExternalDmaAccess(
+      LocalDeviceState* local_device, const PJRT_Memory* memory_space,
+      tsl::AsyncValueRef<RawSEDeviceMemory> device_buffer) {
+    return tsl::MakeErrorAsyncValueRef(absl::UnimplementedError(
+        "External DMA is not supported by this PjRtStreamExecutorRawClient."));
+  }
+
   absl::StatusOr<PjRtDeviceEventRef> CreateDeviceEvent(
       LocalDeviceId local_device_id, int memory_kind_id,
       Future<> dependency) override;
@@ -364,12 +383,11 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
   absl::Status DmaUnmap(void* data) override;
 
   void LaunchOnDevice(LocalDeviceId device_id,
-                      absl::AnyInvocable<void()> execute_fn) const override;
+                      PjRtOnceCallbackRef execute_fn) const override;
 
   absl::StatusOr<PjRtRawBufferRef> ImportForeignMemory(
       PJRT_Memory* memory_space, void* device_ptr, size_t size,
-      absl::AnyInvocable<void() &&> on_delete_callback,
-      bool is_mutable) override;
+      PjRtOnceCallbackRef on_delete_callback, bool is_mutable) override;
 
   absl::StatusOr<PjRtDeviceEventRef> CreateDeviceEventForStream(
       LocalDeviceId local_device_id, std::intptr_t stream) override;
@@ -387,7 +405,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
       int process_index, const PjRtTopologyDescription& topology,
       CompileOptions* options, bool lookup_addressable_devices);
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> CompileInternal(
+  absl::StatusOr<PjRtExecutableRef> CompileInternal(
       const XlaComputation& computation,
       const std::vector<const Shape*>& argument_layout_pointers,
       LayoutCanonicalizationCallback layout_canonicalization_callback,
@@ -396,7 +414,10 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
       const PjRtTopologyDescription* topology,
       const PjRtTopologyDescription& target_topology, CompileOptions options);
 
-  void Stop() { async_work_runner_.reset(); }
+  void Stop() {
+    async_work_runner_.reset();
+    c_async_work_runner_.reset();
+  }
 
   // Compiles `computation` for `target_topology` using this client's compiler
   // backend.
@@ -409,7 +430,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
   //   space) come from `target_topology`.
   // - Local device ordinals are only looked up when
   //   `topology == &target_topology`.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> CrossCompile(
+  absl::StatusOr<PjRtExecutableRef> CrossCompile(
       const XlaComputation& computation, CompileOptions options,
       int process_index,
       std::optional<std::shared_ptr<KeyValueStoreInterface>> key_value_store,
@@ -417,7 +438,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
       const PjRtTopologyDescription& target_topology);
 
   // Same as above, but compiles `mlir_module`.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> CrossCompile(
+  absl::StatusOr<PjRtExecutableRef> CrossCompile(
       MaybeOwningMlirModule mlir_module, CompileOptions options,
       int process_index,
       std::optional<std::shared_ptr<KeyValueStoreInterface>> key_value_store,
@@ -426,7 +447,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
 
   virtual void RecordMemoryStats(LocalDeviceState* local_device_state) {}
 
-  absl::StatusOr<tsl::RCReference<PjRtExecutableLoadState>> MakeLoadState(
+  absl::StatusOr<PjRtExecutableLoadStateRef> MakeLoadState(
       const LoadOptions& load_options) override;
 
  private:
@@ -437,6 +458,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
 
   // Allocator to be used for staging memory transfers to devices.
   std::unique_ptr<HostMemoryAllocator> host_memory_allocator_;
+  PjRtHostMemoryAllocatorRef c_host_memory_allocator_;
   bool has_custom_host_memory_allocator_ = false;
 
   // Should we always prefer to stage host-to-device transfers via memory
@@ -453,6 +475,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
   absl::flat_hash_map<LocalDeviceId, LocalDeviceState*>
       local_device_states_by_id_;
   tsl::RCReference<const GpuMultiSliceConfig> multi_slice_config_;
+  PjRtAsyncWorkRunnerRef c_async_work_runner_;
   std::unique_ptr<AsyncWorkRunner> async_work_runner_;
 };
 
@@ -509,13 +532,15 @@ absl::StatusOr<DeviceAssignment> DevicesToDeviceAssignment(
 class PjRtStreamExecutorRawLoadedExecutable : public PjRtRawLoadedExecutable {
  public:
   PjRtStreamExecutorRawLoadedExecutable(
-      int replica, int partition, RunId run_id, LocalDeviceId local_device_id,
+      int replica, int partition, size_t host_callback_idx, RunId run_id,
+      LocalDeviceId local_device_id,
       std::shared_ptr<const DeviceAssignment> device_assignment,
       std::shared_ptr<LocalExecutable> executable,
       tsl::AsyncValueRef<StreamExecutorExecutable> se_executable,
       PjRtStreamExecutorRawClient* raw_client)
       : replica_(replica),
         partition_(partition),
+        host_callback_idx_(host_callback_idx),
         run_id_(run_id),
         local_device_id_(local_device_id),
         device_assignment_(std::move(device_assignment)),
@@ -533,6 +558,8 @@ class PjRtStreamExecutorRawLoadedExecutable : public PjRtRawLoadedExecutable {
  private:
   int replica_;
   int partition_;
+  // Index of this device in the send and recv callbacks of ExecuteOptions.
+  size_t host_callback_idx_;
   RunId run_id_;
   LocalDeviceId local_device_id_;
   std::shared_ptr<const DeviceAssignment> device_assignment_;

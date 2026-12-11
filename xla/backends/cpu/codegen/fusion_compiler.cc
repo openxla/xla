@@ -36,6 +36,7 @@ limitations under the License.
 #include "llvm/IR/FMF.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instruction.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/Casting.h"
@@ -92,13 +93,14 @@ limitations under the License.
 #include "tsl/profiler/lib/traceme.h"
 #include "tsl/profiler/lib/traceme_encode.h"
 #include "xla/backends/cpu/codegen/emitters/ir/xla_cpu_dialect.h"
+#include "xla/backends/cpu/codegen/emitters/transforms/lower_standard_to_llvm.h"
 #include "xla/backends/cpu/codegen/emitters/transforms/passes.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/tiled/transforms/passes.h"
+#include "xla/codegen/device_spec.h"
 #include "xla/codegen/emitters/ir/xla_attrs.h.inc"
 #include "xla/codegen/emitters/ir/xla_dialect.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
-#include "xla/codegen/emitters/transforms/lower_to_llvm_cpu.h"
 #include "xla/codegen/emitters/transforms/pass_pipelines.h"
 #include "xla/codegen/emitters/transforms/passes.h"
 #include "xla/codegen/ir_printing.h"
@@ -108,7 +110,6 @@ limitations under the License.
 #include "xla/codegen/xtile/ir/transforms/passes.h"
 #include "xla/codegen/xtile/ir/xtile_dialect.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
-#include "xla/mlir/tools/mlir_replay/public/compiler_trace.pb.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
 #include "xla/service/dump.h"
 #include "xla/status_macros.h"
@@ -127,7 +128,6 @@ emitters::SimplifyArithPassOptions GetSimplifyArithPassOptions(
 }
 
 absl::Status RunPassPipeline(mlir::ModuleOp module, mlir::PassManager& pm,
-                             mlir::interpreter::MlirCompilationTrace* trace,
                              int32_t verification_level) {
   if (VLOG_IS_ON(5)) {
     module.getContext()->disableMultithreading();
@@ -168,6 +168,19 @@ void ApplyFastMathFlags(llvm::Module& llvm_module,
   }
 }
 
+bool HasStackAlloca(const llvm::Module& llvm_module) {
+  for (const llvm::Function& function : llvm_module) {
+    for (const llvm::BasicBlock& basic_block : function) {
+      for (const llvm::Instruction& instruction : basic_block) {
+        if (llvm::isa<llvm::AllocaInst>(instruction)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 std::unique_ptr<::mlir::Pass> CreateConvertMathToLLVMPass() {
   mlir::ConvertMathToLLVMPassOptions options;
   options.approximateLog1p = false;
@@ -187,8 +200,7 @@ std::unique_ptr<::mlir::Pass> CreateInlinerAndCsePass() {
 // Optimizations passes for the "hero" emitters, e.g. loop emitter.
 // It is expected that the input has a simple nested loop structure that works
 // on scalar instructions extracted/inserted from tensor types.
-void AddScalarOptimizationPasses(mlir::OpPassManager& pm,
-                                 int32_t vector_width) {
+void AddScalarOptimizationPasses(mlir::OpPassManager& pm) {
   emitters::RegisterOptimizationPasses(pm);
   pm.addPass(cpu::createAddReductionFastMathFlagsPass());
   pm.addPass(CreateInlinerAndCsePass());
@@ -210,11 +222,6 @@ void AddScalarOptimizationPasses(mlir::OpPassManager& pm,
   // opportunities for LICM. This would not be necessary if LICM also moved
   // instructions over ifs.
   pm.addPass(mlir::createLoopInvariantCodeMotionPass());
-  // TODO(willfroom): Re-enable vectorization once b/431961172 is fixed.
-  // emitters::VectorizeLoadsAndStoresPassOptions vectorize_options;
-  // vectorize_options.target_type_ = "cpu";
-  // pm.addNestedPass<mlir::func::FuncOp>(
-  //     emitters::createVectorizeLoadsAndStoresPass(vectorize_options));
   pm.addPass(mlir::createCanonicalizerPass());
   pm.addPass(mlir::createCSEPass());
   pm.addNestedPass<mlir::func::FuncOp>(cpu::createAddLoopUnrollFlagsPass());
@@ -242,6 +249,7 @@ void AddGenericLoweringPasses(mlir::OpPassManager& pm, bool fast_min_max,
   pm.addNestedPass<mlir::func::FuncOp>(cpu::createExpandFloatOpsPass());
   emitters::ExpandFloatOpsPassOptions expand_float_ops_options;
   expand_float_ops_options.approximate_tanh_ = false;
+  expand_float_ops_options.expand_f8_conversions_ = false;
   pm.addPass(emitters::createExpandFloatOpsPass(expand_float_ops_options));
   pm.addPass(emitters::createEraseDeadFunctionsPass());
   pm.addPass(mlir::createLowerAffinePass());
@@ -251,7 +259,7 @@ void AddGenericLoweringPasses(mlir::OpPassManager& pm, bool fast_min_max,
   pm.addPass(emitters::createLowerXlaIntrinsicLibPass(intrinsic_lib_options));
   pm.addNestedPass<mlir::func::FuncOp>(CreateConvertMathToLLVMPass());
   pm.addPass(mlir::createConvertMathToLibmPass());
-  pm.addPass(emitters::createLowerToLLVMCPUPass());
+  pm.addPass(cpu::createLowerStandardToLLVMPass());
   pm.addPass(mlir::createReconcileUnrealizedCastsPass());
   pm.addPass(mlir::createCanonicalizerPass());
   pm.addPass(mlir::createCSEPass());
@@ -263,14 +271,13 @@ void AddGenericLoweringPasses(mlir::OpPassManager& pm, bool fast_min_max,
 // The resulting IR can then be translated to native LLVM.
 static void AddScalarLoweringPasses(mlir::OpPassManager& pm,
                                     int32_t vector_width, bool fast_min_max,
-                                    absl::string_view cpu_features) {
+                                    absl::string_view cpu_features,
+                                    const CpuDeviceSpec& cpu_device_spec) {
   pm.addNestedPass<mlir::func::FuncOp>(
       emitters::createConvertPureCallOpsPass());
   pm.addPass(cpu::createLowerToLLVMPass(
       cpu::LowerToLLVMPassOptions{/*prefer_vector_width =*/vector_width}));
-  emitters::LowerTensorsPassOptions lower_tensors_options;
-  lower_tensors_options.target_type_ = "cpu";
-  pm.addPass(emitters::createLowerTensorsPass(lower_tensors_options));
+  pm.addPass(cpu::createLowerTensorsPass(cpu_device_spec));
   pm.addPass(mlir::createConvertComplexToStandardPass());
   pm.addPass(emitters::createMergePointersToSameSlicePass());
 
@@ -323,6 +330,7 @@ void AddXtileToVectorPasses(mlir::OpPassManager& pm, int32_t vector_width) {
   pm.addPass(mlir::createCanonicalizerPass());
   pm.addPass(xtile::createStablehloLowerToArithPass());
   pm.addPass(xtile::createLegalizeUnsignedIntegersAsSignlessPass());
+  pm.addPass(xtile::createLegalizeI1StoragePass());
   pm.addPass(cpu::createLegalizeNarrowFloatStoragePass());
   pm.addPass(mlir::createCanonicalizerPass());
   pm.addPass(mlir::createCSEPass());
@@ -334,13 +342,6 @@ void AddXtileToVectorPasses(mlir::OpPassManager& pm, int32_t vector_width) {
       GetSimplifyArithPassOptions(/*fast_min_max=*/false)));
   pm.addPass(mlir::createCanonicalizerPass());
   pm.addPass(mlir::createCSEPass());
-
-  pm.addNestedPass<mlir::func::FuncOp>(
-      mlir::vector::createLowerVectorMultiReductionPass(
-          mlir::vector::VectorMultiReductionLowering::InnerParallel));
-
-  pm.addPass(mlir::createCanonicalizerPass());
-  pm.addPass(mlir::createCSEPass());
 }
 
 // Lowering passes for the tiled emitter.
@@ -349,12 +350,25 @@ void AddXtileToVectorPasses(mlir::OpPassManager& pm, int32_t vector_width) {
 void AddVectorToLLVMPasses(mlir::OpPassManager& pm, bool fast_min_max,
                            int32_t vector_width,
                            absl::string_view cpu_features) {
+  pm.addPass(cpu::createNormalizeVectorContractPass());
+  pm.addNestedPass<mlir::func::FuncOp>(cpu::createHoistGemvReductionPass(
+      cpu::HoistGemvReductionPassOptions{/*vector_width=*/vector_width}));
+  pm.addNestedPass<mlir::func::FuncOp>(
+      mlir::vector::createLowerVectorMultiReductionPass(
+          mlir::vector::VectorMultiReductionLowering::InnerParallel));
+  pm.addPass(cpu::createLowerVectorContractPass());
+
+  pm.addPass(mlir::createCanonicalizerPass());
+  pm.addPass(mlir::createCSEPass());
+
   // Get rid of 0d vectors.
   pm.addPass(cpu::createVectorToScalarPass());
   // Get rid of multi-dimensional vectors.
   pm.addPass(cpu::createUnrollVectorsPass());
   // Get rid of unit dimensions.
   pm.addPass(cpu::createDropVectorUnitDimsPass());
+  pm.addNestedPass<mlir::func::FuncOp>(
+      cpu::createInterchangeReductionLoopPass());
   pm.addPass(mlir::createConvertVectorToSCFPass(
       mlir::VectorTransferToSCFOptions().enableFullUnroll(true)));
   pm.addPass(mlir::createCanonicalizerPass());
@@ -367,6 +381,8 @@ void AddVectorToLLVMPasses(mlir::OpPassManager& pm, bool fast_min_max,
   pm.addPass(cpu::createLowerToLLVMPass(
       cpu::LowerToLLVMPassOptions{/*prefer_vector_width =*/vector_width}));
   mlir::ConvertVectorToLLVMPassOptions options;
+  options.vectorContractLowering =
+      mlir::vector::VectorContractLowering::OuterProduct;
   options.vectorTransposeLowering =
       mlir::vector::VectorTransposeLowering::Shuffle16x16;
   pm.addPass(mlir::createConvertVectorToLLVMPass(options));
@@ -392,13 +408,14 @@ FusionCompiler::FusionCompiler(mlir::MLIRContext* context, Options options,
   bool should_dump_mlir_passes = ShouldLogMLIRFusionPasses(hlo_module_);
 
   // Scalar passes.
-  AddScalarOptimizationPasses(scalar_pass_manager_, options_.vector_width);
+  AddScalarOptimizationPasses(scalar_pass_manager_);
   if (should_dump_mlir_passes) {
     scalar_pass_manager_.addPass(
         std::make_unique<ModuleCallbackPass>(hlo_module_, "post-optimization"));
   }
   AddScalarLoweringPasses(scalar_pass_manager_, options_.vector_width,
-                          options_.fast_min_max, options_.cpu_features);
+                          options_.fast_min_max, options_.cpu_features,
+                          options_.cpu_device_spec);
   scalar_pass_manager_.addInstrumentation(
       std::make_unique<TraceInstrumentation>());
 
@@ -462,7 +479,7 @@ absl::StatusOr<std::unique_ptr<llvm::Module>> FusionCompiler::Compile(
     log_stream.write("\n\n", 2);
   }
   ABSL_RETURN_IF_ERROR(
-      RunPassPipeline(mlir_module, pm, nullptr, options_.verification_level));
+      RunPassPipeline(mlir_module, pm, options_.verification_level));
 
   if (should_dump_mlir_passes) {
     DumpMlirModule(mlir_module, "post-lowering", *hlo_module_);
@@ -515,6 +532,22 @@ absl::StatusOr<std::unique_ptr<llvm::Module>> FusionCompiler::Compile(
 
   if (options_.fast_math_flags.any()) {
     ApplyFastMathFlags(*llvm_module, options_.fast_math_flags);
+  }
+
+  // Uninstrumented XLA:CPU kernels do not clear stale MSan shadow poison on
+  // stack allocas. If LLVM's LoopIdiomRecognizePass turns a stack-to-output
+  // copy loop (e.g. from InterchangeReductionLoopPass) into `memcpy`/`memmove`,
+  // MSan's interceptor copies stale stack poison onto output/temp buffers in
+  // both JIT and AOT binaries linked with MSan. Suppress libcall synthesis on
+  // MSan-enabled modules with stack allocas until kernels are MSan-instrumented
+  // (b/484088899).
+  if (options_.enable_msan && HasStackAlloca(*llvm_module)) {
+    for (llvm::Function& function : *llvm_module) {
+      if (!function.isDeclaration()) {
+        function.addFnAttr("no-builtin-memcpy");
+        function.addFnAttr("no-builtin-memmove");
+      }
+    }
   }
 
   return llvm_module;
