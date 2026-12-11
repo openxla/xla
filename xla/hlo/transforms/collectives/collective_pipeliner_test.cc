@@ -8029,5 +8029,69 @@ ENTRY entry {
                                          /*expect_changed=*/false);
 }
 
+// Accumulation through an optimization barrier around the accumulator, into
+// the same slab every iteration.
+std::string BarrierReadModifyWriteHlo() {
+  std::string hlo(kSameShapeReadModifyWriteHlo);
+  absl::StrReplaceAll(
+      {{"next_i = s32[] add(i, c1)",
+        "next_i = s32[] add(i, c1)\n  c3 = s32[] constant(3)\n"
+        "  idx = s32[] add(c3, c0)\n"
+        "  barrier = f32[4,8,128] opt-barrier(acc)"},
+       {"old = f32[1,8,128] dynamic-slice(acc, i, c0, c0)",
+        "old = f32[1,8,128] dynamic-slice(barrier, idx, c0, c0)"},
+       {"dynamic-update-slice(acc, sum, i, c0, c0)",
+        "dynamic-update-slice(barrier, sum, idx, c0, c0)"}},
+      &hlo);
+  return hlo;
+}
+
+TEST_F(CollectivePipelinerTest, ReadModifyWriteThroughBarrierMatchesReference) {
+  ExpectForwardPipeliningPreservesResult(BarrierReadModifyWriteHlo(),
+                                         HloPredicateFalse,
+                                         SameShapeReadModifyWriteArgs());
+}
+
+// The accumulator behind the barrier is also read directly, and that read
+// feeds the pipelined op, so it stays in the current iteration and would see
+// the slab before the deferred update. This must not be pipelined.
+TEST_F(CollectivePipelinerTest,
+       NoForwardPipeliningOfBarrierReadModifyWriteWithOtherRead) {
+  std::string hlo = BarrierReadModifyWriteHlo();
+  absl::StrReplaceAll({{"g = f32[1,8,128] multiply(xs, xs)",
+                        "other = f32[1,8,128] dynamic-slice(acc, idx, c0, c0), "
+                        "dynamic_slice_sizes={1,8,128}\n"
+                        "  g = f32[1,8,128] multiply(xs, other)"}},
+                      &hlo);
+  ExpectForwardPipeliningPreservesResult(hlo, HloPredicateFalse,
+                                         SameShapeReadModifyWriteArgs(),
+                                         /*expect_changed=*/false);
+}
+
+// The same without a read-modify-write: a direct read of the buffer behind
+// the barrier must also block plain forward pipelining of the update.
+TEST_F(CollectivePipelinerTest,
+       NoForwardPipeliningOfBarrierUpdateWithOtherRead) {
+  std::string hlo = BarrierReadModifyWriteHlo();
+  absl::StrReplaceAll(
+      {{"g = f32[1,8,128] multiply(xs, xs)",
+        "other = f32[1,8,128] dynamic-slice(acc, idx, c0, c0), "
+        "dynamic_slice_sizes={1,8,128}\n"
+        "  g = f32[1,8,128] multiply(xs, other)"},
+       {"  old = f32[1,8,128] dynamic-slice(barrier, idx, c0, c0), "
+        "dynamic_slice_sizes={1,8,128}\n",
+        ""},
+       {"  sum = f32[1,8,128] add(old, ar)\n", ""},
+       {"dynamic-update-slice(barrier, sum, idx",
+        "dynamic-update-slice(barrier, ar, idx"}},
+      &hlo);
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo));
+  EXPECT_THAT(
+      RunReadModifyWriteForwardPipeliner(
+          module.get(), HloPredicateIsOp<HloOpcode::kNegate>, HloPredicateFalse,
+          /*pipeline_read_modify_write_dynamic_update_slices=*/false),
+      absl_testing::IsOkAndHolds(false));
+}
+
 }  // namespace
 }  // namespace xla

@@ -1244,6 +1244,15 @@ WhileLoopAnalysis::IsSupportedDynamicUpdateSlice(
         return std::nullopt;
       }
     }
+    // Only the users of the barrier are checked below, so the barrier must be
+    // the only user of the buffer it wraps: any other read of the buffer would
+    // stay in the current iteration and miss the deferred update.
+    if (to_insert_into != gte_for_insert && gte_for_insert->user_count() != 1) {
+      VLOG(5) << "Skipping " << instr->name()
+              << " because the buffer behind the optimization barrier has "
+                 "other users";
+      return std::nullopt;
+    }
     const HloInstruction* dyn_update_idx = dyn_update->operand(
         dyn_update->first_index_operand_number() + *sliced_dim);
     // Check parameter usage on to_insert_into (which may be an opt-barrier).
