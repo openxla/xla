@@ -74,7 +74,17 @@ class HloParserOptions {
 
   int max_recursion_depth() const { return max_recursion_depth_; }
 
-  static constexpr int kDefaultMaxRecursionDepth = 8192;
+  // The guard counts increments across ParseShape, ParseOperands,
+  // ParseInstructionRhs, ParseLiteral, ParseTupleLiteral and
+  // ParseHloComputation. Measured release frame costs are ~1 KiB per
+  // ParseShape level and ~4 KiB per inline-operand level (2
+  // increments), so 8192 increments needs 8-16 MiB of stack and the
+  // process segfaults before the guard fires on standard 8 MiB
+  // stacks (OSS-Fuzz #390461336). 512 increments bounds worst-case
+  // parser stack use to ~1 MiB while staying far above realistic
+  // HLO nesting; embedders with larger stacks can raise it via
+  // set_max_recursion_depth().
+  static constexpr int kDefaultMaxRecursionDepth = 512;
 
  private:
   bool fill_missing_layouts_ = true;
