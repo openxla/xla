@@ -7975,5 +7975,59 @@ TEST_F(CollectivePipelinerTest, ReadModifyWriteInvariantIndexMatchesReference) {
                                          SameShapeReadModifyWriteArgs());
 }
 
+// The read-modify-write result goes to a different loop-state position than
+// the one it reads from: acc and other swap every iteration. Deferring the
+// write then reads and writes the wrong slabs, so this must not be pipelined.
+TEST_F(CollectivePipelinerTest, NoForwardPipeliningOfRotatedReadModifyWrite) {
+  constexpr absl::string_view kHlo = R"(
+HloModule module
+
+while_cond {
+  param = (s32[], f32[4,8,128], f32[4,8,128], f32[4,8,128]) parameter(0)
+  gte = s32[] get-tuple-element(param), index=0
+  c4 = s32[] constant(4)
+  ROOT cmp = pred[] compare(gte, c4), direction=LT
+}
+
+while_body {
+  param = (s32[], f32[4,8,128], f32[4,8,128], f32[4,8,128]) parameter(0)
+  i = s32[] get-tuple-element(param), index=0
+  acc = f32[4,8,128] get-tuple-element(param), index=1
+  other = f32[4,8,128] get-tuple-element(param), index=2
+  x = f32[4,8,128] get-tuple-element(param), index=3
+  c0 = s32[] constant(0)
+  c1 = s32[] constant(1)
+  c3 = s32[] constant(3)
+  next_i = s32[] add(i, c1)
+  idx = s32[] add(c3, c0)
+  xs = f32[1,8,128] dynamic-slice(x, i, c0, c0), dynamic_slice_sizes={1,8,128}
+  g = f32[1,8,128] multiply(xs, xs)
+  ar = f32[1,8,128] negate(g)
+  old = f32[1,8,128] dynamic-slice(acc, idx, c0, c0), dynamic_slice_sizes={1,8,128}
+  sum = f32[1,8,128] add(old, ar)
+  dus = f32[4,8,128] dynamic-update-slice(acc, sum, idx, c0, c0)
+  ROOT tuple = (s32[], f32[4,8,128], f32[4,8,128], f32[4,8,128]) tuple(next_i, other, dus, x)
+}
+
+ENTRY entry {
+  c0 = s32[] constant(0)
+  p0 = f32[4,8,128] parameter(0)
+  p1 = f32[4,8,128] parameter(1)
+  p2 = f32[4,8,128] parameter(2)
+  tuple = (s32[], f32[4,8,128], f32[4,8,128], f32[4,8,128]) tuple(c0, p0, p1, p2)
+  while = (s32[], f32[4,8,128], f32[4,8,128], f32[4,8,128]) while(tuple), condition=while_cond, body=while_body
+  gte1 = f32[4,8,128] get-tuple-element(while), index=1
+  gte2 = f32[4,8,128] get-tuple-element(while), index=2
+  ROOT out = (f32[4,8,128], f32[4,8,128]) tuple(gte1, gte2)
+}
+)";
+  std::vector<Literal> args;
+  args.push_back(MakeF32R3(4, 8, 128, 0.25f));
+  args.push_back(MakeF32R3(4, 8, 128, 2.0f));
+  args.push_back(MakeF32R3(4, 8, 128, 1.0f));
+  ExpectForwardPipeliningPreservesResult(kHlo, HloPredicateFalse, args,
+                                         /*expect_changed=*/false);
+}
+
 }  // namespace
 }  // namespace xla
