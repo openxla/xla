@@ -276,7 +276,7 @@ TEST_F(PdlLdgTest, DoNonCoherentLoadWhenPrecedentKernelHasNoPdlLaunch) {
                                 R"(
     CHECK-LABEL: .entry triton_gemm
     CHECK-NOT: griddepcontrol.launch_dependents
-    CHECK-LABEL: .entry loop_add_fusion
+    CHECK-LABEL: .entry wrapped_add
     CHECK-NOT: ld.global.b16
     CHECK: ld.global.nc.b16
     CHECK: ld.global.nc.b16
@@ -290,7 +290,7 @@ TEST_F(PdlLdgTest, DoCoherentLoadWhenPrecedentKernelHasPdlLaunch) {
                                 R"(
     CHECK-LABEL: .entry triton_gemm
     CHECK: griddepcontrol.launch_dependents
-    CHECK-LABEL: .entry loop_add_fusion
+    CHECK-LABEL: .entry wrapped_add
     CHECK: ld.global.b16
     CHECK: ld.global.nc.b16
   )");
