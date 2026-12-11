@@ -198,10 +198,33 @@ absl::Status FloatNormalizationVisitor::ChangeOutputTypeThenInsertConvertBack(
   }
 
   bool is_root = computation->root_instruction() == hlo;
+  // xla_allow_excess_precision applies to floating point conversions and to
+  // value preserving integer operations whose from or to operands all satisfy
+  // EffectiveOperandPrecisionIsOutputPrecision (requiring at least one such
+  // operand to exclude generators like kIota, and excluding kAbs, kReduce, and
+  // kReduceWindow because signed kAbs can overflow on minimum values like s4
+  // -8 and called reduction computations can produce out of range values).
+  bool can_elide_convert = primitive_util::IsFloatingPointType(from) &&
+                           primitive_util::IsFloatingPointType(to);
+  if (!can_elide_convert && hlo->opcode() != HloOpcode::kAbs &&
+      hlo->opcode() != HloOpcode::kReduce &&
+      hlo->opcode() != HloOpcode::kReduceWindow) {
+    for (int64_t i = 0; i < hlo->operand_count(); ++i) {
+      PrimitiveType operand_type = hlo->operand(i)->shape().element_type();
+      if (operand_type == from || operand_type == to) {
+        can_elide_convert =
+            float_support_->EffectiveOperandPrecisionIsOutputPrecision(*hlo, i);
+        if (!can_elide_convert) {
+          break;
+        }
+      }
+    }
+  }
   bool allow_excess_precision = computation->parent()
                                     ->config()
                                     .debug_options()
-                                    .xla_allow_excess_precision();
+                                    .xla_allow_excess_precision() &&
+                                can_elide_convert;
 
   ShapeUtil::ForEachMutableSubshape(
       hlo->mutable_shape(), [&](Shape* subshape, const xla::ShapeIndex& index) {
@@ -250,18 +273,31 @@ absl::Status FloatNormalizationVisitor::ChangeOutputTypeThenInsertConvertBack(
     // So we should keep the 'Convert' and replace it after all of the other
     // users has been replaced.
     if (allow_excess_precision && user->opcode() == HloOpcode::kConvert &&
-        user->shape().element_type() == to && to == HighPrecisionType() &&
-        from == LowPrecisionType()) {
-      conversions_to_simplify.push_back(user);
-    } else {
-      ABSL_RETURN_IF_ERROR(hlo->ReplaceUseWithDifferentShape(user, new_hlo));
+        to == HighPrecisionType() && from == LowPrecisionType()) {
+      PrimitiveType user_type = user->shape().element_type();
+      if (user_type == to) {
+        conversions_to_simplify.push_back(user);
+        continue;
+      }
+      if (primitive_util::IsFloatingPointType(from) &&
+          primitive_util::IsFloatingPointType(to) &&
+          primitive_util::IsFloatingPointType(user_type) &&
+          primitive_util::BitWidth(user_type) > primitive_util::BitWidth(to)) {
+        // Keep `user` reading directly from `hlo` (now `to`) instead of
+        // inserting a narrowing `to -> from` convert before a widening convert.
+        continue;
+      }
     }
+    ABSL_RETURN_IF_ERROR(hlo->ReplaceUseWithDifferentShape(user, new_hlo));
   }
   for (auto* convert : conversions_to_simplify) {
     ABSL_RETURN_IF_ERROR(convert->ReplaceAllUsesWith(hlo));
   }
   if (is_root) {
     computation->set_root_instruction(new_hlo, /*accept_different_shape=*/true);
+  } else if (new_hlo != hlo && new_hlo->IsDead() &&
+             new_hlo->opcode() == HloOpcode::kConvert) {
+    ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(new_hlo));
   }
   changed_ = true;
   return absl::OkStatus();

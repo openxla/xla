@@ -147,7 +147,7 @@ absl::StatusOr<bool> RemoveMultiOutputFusionsUnusedOutputs(
   // Any side effecting outputs to be kept.
   HloInstruction* root = computation->root_instruction();
   for (int64_t i = 0; i < root->operand_count(); ++i) {
-    if (used_tuple_elements.count(i) > 0) {
+    if (used_tuple_elements.contains(i)) {
       continue;
     }
     if (root->operand(i)->HasSideEffect()) {
@@ -257,9 +257,8 @@ bool CanRemoveInstruction(
     if (inst == nullptr) {
       return false;
     }
-    auto it =
-        inst->frontend_attributes().map().find(kDceSideEffectFrontendAttribute);
-    return it != inst->frontend_attributes().map().end() && it->second == value;
+    return inst->get_frontend_attribute(kDceSideEffectFrontendAttribute) ==
+           value;
   };
   // Reverse postorder visits async-done before async-start. If "false" is
   // set on async-start, async-done must inspect async_chain_start().

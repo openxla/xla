@@ -24,15 +24,15 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "llvm/ADT/bit.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
-#include "xla/backends/gpu/transforms/collectives/collective_ops_utils.h"
+#include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/primitive_util.h"
 #include "xla/service/device_assignment.h"
-#include "xla/service/gpu/gpu_constants.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
@@ -195,14 +195,17 @@ absl::StatusOr<AllToAllInfo> BuildAllToAllInfo(
 
 absl::StatusOr<CollectiveKernelSpec> CreateAllToAllKernelSpec(
     const HloInstruction* instr, const LaunchDimensions& launch_dimensions,
-    SymmetricMemoryType scratch_memory_type) {
+    SymmetricMemoryType symmetric_memory_type) {
   int64_t group_size = instr->GetModule()->config().replica_count();
   if (!instr->replica_groups().empty() &&
       instr->replica_groups()[0].replica_ids_size() > 0) {
     group_size = instr->replica_groups()[0].replica_ids_size();
   }
 
-  const int64_t num_signal_flags = group_size * launch_dimensions.num_blocks();
+  // Reserve `world_size` barrier slots per block plus 1 trailing counter slot
+  // per block for the local launch epoch (`num_blocks * world_size + pid`).
+  const int64_t num_signal_flags =
+      (group_size + 1) * launch_dimensions.num_blocks();
   const int64_t signal_size = xla::RoundUpTo<uint64_t>(
       num_signal_flags * sizeof(int32_t), kXlaAllocatedBufferAlignBytes);
 
@@ -229,10 +232,10 @@ absl::StatusOr<CollectiveKernelSpec> CreateAllToAllKernelSpec(
            {KernelArgType::kRuntimeRank}},
           /* .sync_count_increment= */ is_one_shot ? 1u : 2u},
       /* .scratch_buffers= */
-      {{signal_size, /*requires_multimem=*/false, scratch_memory_type,
+      {{signal_size, /*requires_multimem=*/false, symmetric_memory_type,
         /*should_memzero=*/true,
         /*should_double_buffer=*/true},
-       {remote_size, /*requires_multimem=*/false, scratch_memory_type,
+       {remote_size, /*requires_multimem=*/false, symmetric_memory_type,
         /*should_memzero=*/false,
         /*should_double_buffer=*/is_one_shot}}};
   return kernel_spec;

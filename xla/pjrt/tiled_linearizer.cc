@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/pjrt/tiled_linearizer.h"
 
 #include <algorithm>
+#include <bit>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -54,8 +55,6 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
-#include "xla/tpu/noncopyable_buffer.h"
-#include "xla/tsl/platform/byte_order.h"
 #include "xla/tsl/util/safe_reinterpret_cast.h"
 #include "xla/types.h"
 #include "xla/util.h"
@@ -64,68 +63,20 @@ limitations under the License.
 namespace xla {
 namespace {
 
-using Buffer = tensorflow::tpu::NoncopyableBuffer;
-
 bool HasLinearLayout(const Layout& layout) {
   return !layout.tiles().empty() &&
          layout.tiles()[0].dimensions() == absl::Span<const int64_t>({1});
 }
 
-template <int N>
-struct ComponentTraits {};
-template <>
-struct ComponentTraits<64> {
-  static constexpr PrimitiveType kFloatingPointComponent = F32;
-  static constexpr PrimitiveType kIntegralComponent = U32;
-};
-template <>
-struct ComponentTraits<128> {
-  static constexpr PrimitiveType kFloatingPointComponent = F64;
-  static constexpr PrimitiveType kIntegralComponent = U64;
-};
-
-template <int N>
-constexpr PrimitiveType ComponentType(const PrimitiveType type) {
-  if (!primitive_util::IsArrayType(type) ||
-      primitive_util::BitWidth(type) != N) {
-    return type;
-  }
-  if (primitive_util::IsComplexType(type)) {
-    return primitive_util::ComplexComponentType(type);
-  }
-  if (primitive_util::IsFloatingPointType(type)) {
-    return ComponentTraits<N>::kFloatingPointComponent;
-  }
-  return ComponentTraits<N>::kIntegralComponent;
-}
-
-template <int N>
-Shape ComponentShape(const Shape& shape) {
-  if (shape.IsTuple()) {
-    std::vector<Shape> component_shapes;
-    component_shapes.reserve(shape.tuple_shapes().size());
-    for (const Shape& tuple_shape : shape.tuple_shapes()) {
-      component_shapes.push_back(ComponentShape<N>(tuple_shape));
-    }
-    return ShapeUtil::MakeTupleShape(component_shapes);
-  }
-  if (!ShapeUtil::ElementHasBitWidth(shape, N)) {
-    return shape;
-  }
-  return ShapeUtil::ChangeElementType(shape,
-                                      ComponentType<N>(shape.element_type()));
-}
-
 constexpr PrimitiveType X64ComponentType(const PrimitiveType x64_type) {
-  return ComponentType<64>(x64_type);
-}
-
-Shape X64ComponentShape(const Shape& shape) {
-  return ComponentShape<64>(shape);
-}
-
-Shape X128ComponentShape(const Shape& shape) {
-  return ComponentShape<128>(shape);
+  if (!primitive_util::IsArrayType(x64_type) ||
+      primitive_util::BitWidth(x64_type) != 64) {
+    return x64_type;
+  }
+  if (primitive_util::IsComplexType(x64_type)) {
+    return primitive_util::ComplexComponentType(x64_type);
+  }
+  return primitive_util::IsFloatingPointType(x64_type) ? F32 : U32;
 }
 
 // All-ones bit-pattern is a quiet NaN for IEEE/OCP float types with NaN
@@ -293,104 +244,6 @@ void CreateGarbageFilledLiteral(const Shape& shape,
 
 namespace {
 
-// Reorders a 4/8/16-bit packed input to the hardware expected layout: For
-// each sublane, split the inputs into four/two parts, then zip four/two
-// elements from the same lane together.
-//
-// `size` represents the number of 32-bit elements that need to be repacked.
-//
-// Precondition: Input size is a multiple of chunk lanes. If source buffer and
-// target buffer aliases, then source_buffer == target_buffer must hold.
-//
-// Example for BF16: "|" is the pack operation for two 16 bits number.
-//
-// Input:  a1  |a2   a3  |a4    ....     a127|a128 (64 elements, 256 bytes)
-//         b1  |b2   b3  |b4    ....     b127|b128 (64 elements, 256 bytes)
-//         c1  |c2   c3  |c4    ....     c127|c128 (64 elements, 256 bytes)
-//         d1  |d2   d3  |d4    ....     d127|d128 (64 elements, 256 bytes)
-//
-// Output: b1  |a1   b2  |a2    ....     b128|a128 (128 elements, 512 bytes)
-//         d1  |c1   d2  |c2    ....     d128|c128 (128 elements, 512 bytes)
-//
-template <int64_t kPackingFactor, int64_t kLaneCount>
-void RepackToHardwareLayout(absl::Span<const uint8_t> source_buffer,
-                            uint32_t* target_buffer, bool set_padding_to_nan) {
-  static_assert(kLaneCount % kPackingFactor == 0,
-                "ChunkLanes not a multiple of kPackingFactor");
-  constexpr int kTpuToCpuExpansionFactor =
-      CeilOfRatio<size_t>(kPackingFactor, sizeof(uint32_t));
-  constexpr int kExpandedLaneCount = kLaneCount * kTpuToCpuExpansionFactor;
-  uint32_t staging_buffer[kExpandedLaneCount];
-  constexpr int kBytesReadPerSublaneWritten = sizeof(staging_buffer);
-  const size_t input_bytes = source_buffer.size();
-  const size_t full_reads = input_bytes / kBytesReadPerSublaneWritten;
-  const size_t partial_bytes_remaining =
-      input_bytes % kBytesReadPerSublaneWritten;
-  bool is_alias = source_buffer.data() ==
-                  tsl::safe_reinterpret_cast<uint8_t*>(target_buffer);
-
-  // Don't leave uninitialized memory if we are in MSAN mode.
-#ifdef MEMORY_SANITIZER
-  set_padding_to_nan = true;
-#endif
-
-  if constexpr (kPackingFactor == 1) {
-    if (!is_alias) {
-      std::memcpy(target_buffer, source_buffer.data(), input_bytes);
-    }
-  } else {
-    for (size_t i = 0; i < full_reads; ++i) {
-      // If inputs are pointer aliases, copy source to staging buffer so we can
-      // modify source/target in place. Compiler actually optimizes the memcpy
-      // away by prefetching a sublane into vector registers.
-      // NOTE: Another way to handle pointer aliases is
-      //
-      // ```
-      // staging = is_alias ? staging_buffer : target_sublane
-      // RepackToHardwareLayoutImpl(source_sublane, staging)
-      // if (is_alias) memcpy(target_sublane, staging_buffer)
-      // ```
-      //
-      // However, compiler does not optimize the memcpy away in this case.
-      if (is_alias) {
-        __builtin_memcpy_inline(staging_buffer,
-                                &source_buffer[kBytesReadPerSublaneWritten * i],
-                                sizeof(staging_buffer));
-      }
-      const uint32_t* staging =
-          is_alias ? staging_buffer
-                   : tsl::safe_reinterpret_cast<const uint32_t*>(
-                         &source_buffer[kBytesReadPerSublaneWritten * i]);
-
-      RepackToHardwareLayoutSublaneHighway<kPackingFactor, kLaneCount>(
-          staging, &target_buffer[kLaneCount * i]);
-    }
-    if (partial_bytes_remaining > 0) {
-      uint8_t* first_uninitialized_byte = std::copy_n(
-          tsl::safe_reinterpret_cast<const uint8_t*>(
-              &source_buffer[kBytesReadPerSublaneWritten * full_reads]),
-          partial_bytes_remaining,
-          tsl::safe_reinterpret_cast<uint8_t*>(staging_buffer));
-      // The caller may want to make sure uninitialized memory does not make it
-      // to the linearized literal. This is important for executable
-      // reproducibility as literals get baked into the TPU program data
-      // segment.
-      if (set_padding_to_nan) {
-        // Fill the rest of the staging buffer with an all-ones bit-pattern.
-        // This bit-pattern is nice because it is a NaN regardless of the width
-        // of the exponent field and as such works with F32, F16, BF16, etc.
-        std::fill_n(first_uninitialized_byte,
-                    kBytesReadPerSublaneWritten - partial_bytes_remaining, -1);
-      } else {
-        std::fill_n(first_uninitialized_byte,
-                    kBytesReadPerSublaneWritten - partial_bytes_remaining, 0);
-      }
-      RepackToHardwareLayoutSublaneHighway<kPackingFactor, kLaneCount>(
-          staging_buffer, &target_buffer[kLaneCount * full_reads]);
-    }
-  }
-}
-
 // Reorders a 4/8/16-bit packed input to the host expected layout. This is the
 // reverse transform of RepackToHardwareLayout
 //
@@ -453,61 +306,168 @@ struct LinearizerCache {
 
 LinearizerCache* linearizer_cache = new LinearizerCache;
 
-absl::InlinedVector<int64_t, 2> GetResolvedTopLevelTiling(
-    const Shape& device_shape) {
-  absl::InlinedVector<int64_t, 2> tiling_vec;
-  if (device_shape.layout().tiles().empty()) {
-    return tiling_vec;
+// Returns true if `tilings` (after appending any implicit `(packing_factor, 1)`
+// subtile) uses an element bit width and sub-byte word packing that
+// `TransposePlan` supports directly; tile dimensions and divisibility are
+// checked by `TransposePlan::Create`.
+bool IsValidSubtilePacking(absl::Span<const TransposePlan::Tiling> tilings,
+                           int64_t byte_width, int bits_per_pack,
+                           int packing_factor) {
+  // Permanent TPU/XLA constraint: `element_size_in_bits` must evenly divide a
+  // 32-bit word (1, 2, 4, 8, 16, or 32).
+  if (bits_per_pack <= 0 || bits_per_pack * packing_factor != 32) {
+    return false;
   }
-  const auto tile_dims = device_shape.layout().tiles(0).dimensions();
-  for (int i = 0; i < tile_dims.size(); ++i) {
-    int64_t dim = tile_dims[i];
-    if (dim == Tile::kMatchDimension) {
-      int64_t minor = tile_dims.size() - 1 - i;
-      if (minor >= device_shape.layout().minor_to_major().size()) {
-        continue;
-      }
-      int64_t logical_dim = device_shape.layout().minor_to_major(minor);
-      int64_t dim_size = device_shape.dimensions(logical_dim);
-      int64_t packing =
-          (device_shape.layout().tiles().size() > 1 &&
-           minor < device_shape.layout().tiles(1).dimensions().size())
-              ? device_shape.layout().tiles(1).dimension(
-                    device_shape.layout().tiles(1).dimensions().size() - 1 -
-                    minor)
-              : 1;
-      dim = RoundUpTo(std::max<int64_t>(dim_size, 1),
-                      std::max<int64_t>(packing, 1));
-    }
-    tiling_vec.push_back(dim);
+  // Native byte-aligned widths (`bf16`/`f16`/`s8`/`u8`/`f8`/`pred`) work with
+  // any valid subtile; widened-in-slot layouts (e.g. `bf16` with `E(32)` or
+  // `s8` with `E(16)`) are rejected because `TransposePlan` does not
+  // widen/narrow between byte widths.
+  if (bits_per_pack == byte_width * CHAR_BIT) {
+    return true;
   }
-  return tiling_vec;
+  // `byte_width == 1` is permanent (XLA stores sub-byte host values unpacked at
+  // 1 byte each). Requiring a full 32-bit word subtile `(32 / bits_per_pack,
+  // 1)` is a current `TransposePlan` limitation because its sub-byte
+  // interleave/deinterleave kernels only pack full 32-bit words.
+  const int64_t expected_subtile[2] = {packing_factor, 1};
+  return byte_width == 1 && bits_per_pack < CHAR_BIT && !tilings.empty() &&
+         tilings.back().tiling == absl::MakeConstSpan(expected_subtile);
+}
+
+// Returns true if an unpacked (`packing_factor == 1`) layout carries a
+// trailing `(k, 1)` (`k > 1`) sub-32-bit packing subtile, which TPU treats as
+// unpacked.
+// TODO(phawkins): Reject invalid `(k, 1)` packing subtiles on unpacked
+// layouts once callers and HLO tests with stray subtiles are cleaned up.
+bool HasUnpackedPackingSubtile(
+    int packing_factor, absl::Span<const TransposePlan::Tiling> tilings) {
+  return packing_factor == 1 && tilings.size() > 1 &&
+         tilings.back().tiling.size() == 2 && tilings.back().tiling[0] > 1 &&
+         tilings.back().tiling[1] == 1;
 }
 
 }  // namespace
+
+/* static */ absl::Status TiledLinearizer::ResolveDeviceTilings(
+    absl::Span<int64_t const> host_dims, int plan_rank, int64_t elem_byte_width,
+    const Layout& device_layout, int bits_per_pack, bool keep_single_1d_tile,
+    absl::InlinedVector<int64_t, 6>& storage,
+    std::vector<TransposePlan::Tiling>& tilings) {
+  absl::Span<const Tile> tiles = device_layout.tiles();
+  const int packing_factor = bits_per_pack > 0 ? 32 / bits_per_pack : 0;
+  const bool is_single_1d_tile =
+      tiles.size() == 1 && tiles[0].dimensions().size() == 1;
+  const bool has_subtile_packing =
+      packing_factor > 1 && !tiles.empty() && !is_single_1d_tile;
+  // Unpacked 1D layouts are treated as flat in both unchunked and chunked
+  // paths (preserving legacy handling of over-ranked/multi-level 1D tiles
+  // such as `f32[N]{0:T(8,128)}`), keeping a single 1D tile like `T(1024)`
+  // only when `keep_single_1d_tile` is set so chunked transfers pad to the
+  // tile boundary.
+  // TODO(phawkins): Honor or reject multi-level and 2D+ tiles on unpacked 1D
+  // layouts instead of silently flattening them.
+  if (plan_rank == 1 && !has_subtile_packing &&
+      !(keep_single_1d_tile && is_single_1d_tile)) {
+    return absl::OkStatus();
+  }
+
+  size_t total_dims = 0;
+  tilings.reserve(tiles.size() + (has_subtile_packing ? 1 : 0));
+  for (const Tile& tile : tiles) {
+    absl::Span<int64_t const> dims = tile.dimensions();
+    tilings.push_back(TransposePlan::Tiling{dims});
+    if (absl::c_linear_search(dims, Tile::kMatchDimension)) {
+      total_dims += dims.size();
+    }
+  }
+
+  const bool infer_subtile =
+      has_subtile_packing &&
+      (tilings.size() == 1 || (plan_rank == 1 && !tilings.empty() &&
+                               tilings.back().tiling.size() == 1));
+  const bool replace_mismatched_subtile =
+      has_subtile_packing && !infer_subtile &&
+      bits_per_pack == elem_byte_width * CHAR_BIT && tilings.size() > 1 &&
+      tilings.back().tiling.size() == 2 && tilings.back().tiling[0] > 1 &&
+      tilings.back().tiling[0] != packing_factor &&
+      tilings.back().tiling[1] == 1;
+  const size_t storage_needed =
+      total_dims + ((infer_subtile || replace_mismatched_subtile) ? 2 : 0);
+  if (storage_needed > 0) {
+    // Reserve once before pushing so earlier spans into `storage` remain valid.
+    storage.reserve(storage_needed);
+  }
+  if (total_dims > 0) {
+    // Resolve innermost to outermost so `kMatchDimension` rounds up to the next
+    // finer tile extent.
+    absl::Span<int64_t const> m2m = device_layout.minor_to_major();
+    for (int t = static_cast<int>(tiles.size()) - 1; t >= 0; --t) {
+      absl::Span<int64_t const> dims = tiles[t].dimensions();
+      if (!absl::c_linear_search(dims, Tile::kMatchDimension)) {
+        continue;
+      }
+      const size_t start = storage.size();
+      for (size_t i = 0; i < dims.size(); ++i) {
+        int64_t d = dims[i];
+        if (d == Tile::kMatchDimension) {
+          const size_t minor = dims.size() - 1 - i;
+          int64_t finer_d = 1;
+          if (t + 1 < static_cast<int>(tiles.size())) {
+            absl::Span<int64_t const> finer = tilings[t + 1].tiling;
+            if (minor < finer.size()) {
+              finer_d = finer[finer.size() - 1 - minor];
+            }
+          }
+          const int64_t extent = minor < m2m.size() ? host_dims[m2m[minor]] : 1;
+          d = RoundUpTo(std::max<int64_t>(extent, 1),
+                        std::max<int64_t>(finer_d, 1));
+        }
+        storage.push_back(d);
+      }
+      tilings[t] =
+          TransposePlan::Tiling{absl::MakeConstSpan(storage).subspan(start)};
+    }
+  }
+
+  // TODO(phawkins): Also validate `bits_per_pack` against `elem_byte_width`
+  // when `!has_subtile_packing` (e.g. `E(32)` widened layouts and single-tile
+  // 1D layouts with mismatched `element_size_in_bits`).
+  if (has_subtile_packing) {
+    if (infer_subtile || replace_mismatched_subtile) {
+      // TODO(phawkins): Require callers to pass `(packing_factor, 1)`
+      // explicitly instead of inferring it on `T(8, 128)` / 1D `T(1024)(128)`
+      // or rewriting mismatched `(k, 1)` subtiles (e.g., legacy HLO tests with
+      // `bf16[...]:T(8,128)(4,1)` where `packing_factor == 2`). Callers with
+      // odd `kMatchDimension` (`d`) extents must pass `(packing_factor, 1)`
+      // explicitly so `ShapeUtil::ArraySize` rounds up to match.
+      storage.push_back(packing_factor);
+      storage.push_back(1);
+      const TransposePlan::Tiling subtile{absl::MakeConstSpan(storage).last(2)};
+      if (infer_subtile) {
+        tilings.push_back(subtile);
+      } else {
+        tilings.back() = subtile;
+      }
+    }
+    if (!IsValidSubtilePacking(tilings, elem_byte_width, bits_per_pack,
+                               packing_factor)) {
+      return absl::UnimplementedError(absl::StrCat(
+          "Unsupported subtile-packed layout: ", device_layout.ToString()));
+    }
+  } else if (plan_rank > 1 &&
+             HasUnpackedPackingSubtile(packing_factor, tilings)) {
+    // TODO(phawkins): Reject stray (k, 1) packing subtiles on unpacked 32-bit
+    // layouts once callers and HLO tests are cleaned up.
+    tilings.pop_back();
+  }
+  return absl::OkStatus();
+}
 
 /* static */ absl::Status TiledLinearizer::LinearizeUsingTransposeInto(
     absl::Span<uint8_t> dest, const void* data, const Shape& host_shape,
     absl::Span<int64_t const> byte_strides, const Layout& device_layout,
     bool set_padding_to_nan, absl::Span<const uint32_t> dynamic_sizes,
     const TiledLinearizer::ParallelismOptions& parallelism_options) {
-  if (host_shape.element_type() == C128) {
-    TF_RET_CHECK(dest.size() % 2 == 0);
-    Shape f64_shape = ShapeUtil::ChangeElementType(host_shape, F64);
-    size_t half_size = dest.size() / 2;
-    ABSL_RETURN_IF_ERROR(LinearizeUsingTransposeInto(
-        dest.subspan(0, half_size), data, f64_shape, byte_strides,
-        device_layout, set_padding_to_nan, dynamic_sizes, parallelism_options));
-    return LinearizeUsingTransposeInto(
-        dest.subspan(half_size),
-        static_cast<const char*>(data) + sizeof(double), f64_shape,
-        byte_strides, device_layout, set_padding_to_nan, dynamic_sizes,
-        parallelism_options);
-  }
-
-  Shape device_shape = host_shape;
-  *(device_shape.mutable_layout()) = device_layout;
-
   int64_t byte_width = primitive_util::ByteWidth(host_shape.element_type());
   int64_t prefix_size =
       dynamic_sizes.empty()
@@ -520,16 +480,54 @@ absl::InlinedVector<int64_t, 2> GetResolvedTopLevelTiling(
   TF_RET_CHECK(reinterpret_cast<uintptr_t>(dest.data()) % alignof(uint32_t) ==
                0);
 
+  absl::Span<const Tile> tiles = device_layout.tiles();
+  const int bits_per_pack =
+      device_layout.element_size_in_bits() != 0
+          ? static_cast<int>(device_layout.element_size_in_bits())
+          : static_cast<int>(std::min<int64_t>(byte_width * 8, 32));
+  const uint8_t pad_byte = set_padding_to_nan ? kPadByte : uint8_t{0};
+  // Contiguous, byte-aligned single-tile 1D layouts (such as
+  // `f32[N]{0:T(1024)}` or SparseCore `bf16[N]{0:T(256)E(16)}`) need no
+  // element reordering. Copy directly up to 64 MiB to skip the
+  // `TransposePlan` cache lookup, mirroring `Delinearize`; larger arrays fall
+  // through to parallelize.
+  static constexpr int64_t kFastPathMaxBytes = int64_t{1} << 26;
+  if (byte_width <= 4 && bits_per_pack == byte_width * CHAR_BIT &&
+      host_shape.dimensions().size() == 1 && tiles.size() == 1 &&
+      tiles[0].dimensions().size() == 1 && byte_strides.size() == 1 &&
+      byte_strides[0] == byte_width) {
+    const int64_t payload_bytes = host_shape.dimensions(0) * byte_width;
+    if (payload_bytes <= kFastPathMaxBytes) {
+      if (prefix_size > 0) {
+        std::memset(dest.data(), pad_byte, prefix_size);
+      }
+      absl::Span<uint8_t> dst = dest.subspan(prefix_size);
+      TF_RET_CHECK(dst.size() >= static_cast<size_t>(payload_bytes));
+      if (payload_bytes > 0) {
+        std::memcpy(dst.data(), data, payload_bytes);
+      }
+      if (dst.size() > static_cast<size_t>(payload_bytes)) {
+        std::memset(dst.data() + payload_bytes, pad_byte,
+                    dst.size() - static_cast<size_t>(payload_bytes));
+      }
+      if (!dynamic_sizes.empty()) {
+        absl::c_copy(dynamic_sizes,
+                     tsl::safe_reinterpret_cast<uint32_t*>(dest.data()));
+      }
+      return absl::OkStatus();
+    }
+  }
+
   int ndim = host_shape.dimensions().size();
 
   absl::InlinedVector<int64_t, 4> input_strides(ndim);
   absl::c_copy(byte_strides, input_strides.begin());
 
   absl::InlinedVector<int64_t, 4> permutation;
-  permutation.reserve(ndim + 1);
+  permutation.reserve(ndim + 2);
 
   absl::Span<int64_t const> dims;
-  absl::InlinedVector<int64_t, 1> tmp_dims;
+  absl::InlinedVector<int64_t, 4> tmp_dims;
   int64_t transpose_byte_width = byte_width;
   TransposePlan::Transformation transformation =
       TransposePlan::Transformation::kNone;
@@ -544,13 +542,11 @@ absl::InlinedVector<int64_t, 2> GetResolvedTopLevelTiling(
       ++ndim;
       dims = tmp_dims;
     }
-  } else {
-    DCHECK_EQ(byte_width, 8);
-
+  } else if (byte_width == 8) {
     // For 8-byte types, change the element size to 4 bytes, add a trailing
     // input dimension [..., 2], and transpose it to an output major dimension.
-    static_assert(tsl::port::kLittleEndian);
-    TF_RET_CHECK(byte_width == 8) << byte_width;
+    static_assert(std::endian::native == std::endian::little);
+    TF_RET_CHECK(device_layout.split_configs().empty());
     // Add a size-1 dimension for scalars, since it becomes a tiled dimension.
     if (ndim == 0) {
       tmp_dims = {1, 2};
@@ -569,6 +565,29 @@ absl::InlinedVector<int64_t, 2> GetResolvedTopLevelTiling(
     if (host_shape.element_type() == F64) {
       transformation = TransposePlan::Transformation::kF64ToEf57;
     }
+  } else {
+    // For C128 (16-byte complex of two F64s), split into four 4-byte components
+    // [..., 2 (real/imag), 2 (hi/lo)] and transpose them to major output
+    // dimensions [2, 2, ...].
+    static_assert(std::endian::native == std::endian::little);
+    TF_RET_CHECK(device_layout.split_configs().empty());
+    TF_RET_CHECK(byte_width == 16 && host_shape.element_type() == C128)
+        << byte_width;
+    if (ndim == 0) {
+      tmp_dims = {1, 2, 2};
+      input_strides = {16, 8, 4};
+      permutation = {1, 2, 0};
+      ++ndim;
+    } else {
+      tmp_dims.assign(host_shape.dimensions().begin(),
+                      host_shape.dimensions().end());
+      tmp_dims.insert(tmp_dims.end(), {2, 2});
+      permutation.insert(permutation.end(), {ndim, ndim + 1});
+      input_strides.insert(input_strides.end(), {8, 4});
+    }
+    transpose_byte_width = 4;
+    dims = tmp_dims;
+    transformation = TransposePlan::Transformation::kF64ToEf57;
   }
 
   absl::Span<int64_t const> minor_to_major = device_layout.minor_to_major();
@@ -576,34 +595,23 @@ absl::InlinedVector<int64_t, 2> GetResolvedTopLevelTiling(
     permutation.push_back(*it);
   }
 
-  // For 1D outputs, callers may omit trailing tile padding in `dest`, so leave
-  // `output_tiling_vec` empty and pad up to `dst.size()` below.
-  absl::InlinedVector<int64_t, 2> output_tiling_vec;
-  if (dims.size() > 1) {
-    output_tiling_vec = GetResolvedTopLevelTiling(device_shape);
-  }
-
-  const auto tiles = device_shape.layout().tiles();
-  const int bits_per_pack = device_layout.element_size_in_bits() != 0
-                                ? device_layout.element_size_in_bits()
-                                : std::min<int64_t>(byte_width * 8, 32);
-  const int packing_factor = 32 / bits_per_pack;
-  const bool has_subtile_packing =
-      packing_factor > 1 &&
-      (tiles.size() > 1 ||
-       (!tiles.empty() && tiles[0].dimensions().size() > 1));
-  const uint8_t pad_byte = set_padding_to_nan ? kPadByte : uint8_t{0};
+  absl::InlinedVector<int64_t, 6> tiling_storage;
+  std::vector<TransposePlan::Tiling> output_tiling;
+  ABSL_RETURN_IF_ERROR(ResolveDeviceTilings(
+      host_shape.dimensions(), static_cast<int>(dims.size()),
+      transpose_byte_width, device_layout, bits_per_pack,
+      /*keep_single_1d_tile=*/false, tiling_storage, output_tiling));
 
   TransposePlan::Options options;
   options.elem_size_in_bytes = transpose_byte_width;
   options.dims = dims;
   options.permutation = permutation;
   options.input_striding = TransposePlan::Striding{input_strides};
-  options.output_tiling = TransposePlan::Tiling{output_tiling_vec};
-  options.transformation = transformation;
-  if (!has_subtile_packing && bits_per_pack < 8) {
+  options.output_tiling = std::move(output_tiling);
+  if (bits_per_pack > 0 && bits_per_pack < 8) {
     options.dest_bits_per_element = bits_per_pack;
   }
+  options.transformation = transformation;
   options.num_threads = parallelism_options.max_parallelism;
   options.tile_padding = pad_byte;
   std::shared_ptr<TransposePlan> plan;
@@ -612,43 +620,34 @@ absl::InlinedVector<int64_t, 2> GetResolvedTopLevelTiling(
     ABSL_ASSIGN_OR_RETURN(plan, linearizer_cache->cache.GetOrCreate(options));
   }
 
-  size_t elements_in_the_packed_data = size_in_bytes / sizeof(uint32_t);
-  // The `data` from host memory has 1 int4 in 1 byte, then we need double size
-  // for `scratch` to support the transpose Execute below. It is then shrunk
-  // when repacking into `dest`.
-  if (has_subtile_packing && bits_per_pack < 8) {
-    elements_in_the_packed_data *= 8 / bits_per_pack;
-  }
-
   if (prefix_size > 0) {
     std::memset(dest.data(), pad_byte, prefix_size);
   }
 
-  std::optional<Buffer> scratch;
-  absl::Span<uint8_t> dst;
-  if (has_subtile_packing && bits_per_pack < 8) {
-    scratch.emplace(elements_in_the_packed_data, /*value=*/std::nullopt,
-                    &tensorflow::tpu::DefaultAllocator);
-    dst = scratch->mutable_data<uint8_t>();
-  } else {
-    dst = dest.subspan(prefix_size);
-  }
+  absl::Span<uint8_t> dst = dest.subspan(prefix_size);
 
   // `TransposePlan` writes and pads the tiled output `[0, tiled_bytes)`. Fill
   // any trailing padding in `dst` beyond that, such as
   // `tail_padding_alignment_in_elements` or 1D padding.
-  size_t tiled_elems = 1;
-  const size_t untiled_dims = dims.size() - output_tiling_vec.size();
-  for (size_t i = 0; i < dims.size(); ++i) {
-    const int64_t tile =
-        i < untiled_dims ? 1 : output_tiling_vec[i - untiled_dims];
-    tiled_elems *= RoundUpTo<int64_t>(dims[permutation[i]], tile);
-  }
+  const size_t tiled_elems = static_cast<size_t>(plan->OutputNumElems());
   const size_t tiled_bytes =
       options.dest_bits_per_element.has_value()
           ? CeilOfRatio<size_t>(tiled_elems * *options.dest_bits_per_element,
                                 CHAR_BIT)
           : tiled_elems * transpose_byte_width;
+  if (byte_width > 4) {
+    const size_t num_planes =
+        static_cast<size_t>(byte_width) / sizeof(uint32_t);
+    const size_t align_bytes =
+        static_cast<size_t>(
+            device_layout.tail_padding_alignment_in_elements()) *
+        sizeof(uint32_t);
+    TF_RET_CHECK((tiled_bytes / num_planes) % align_bytes == 0);
+    if (!tiling_storage.empty()) {
+      // `kMatchDimension` layouts must not carry extra per-plane granule slack.
+      TF_RET_CHECK(dst.size() == tiled_bytes);
+    }
+  }
   TF_RET_CHECK(dst.size() >= tiled_bytes);
   if (dst.size() > tiled_bytes) {
     std::memset(dst.data() + tiled_bytes, pad_byte, dst.size() - tiled_bytes);
@@ -657,34 +656,6 @@ absl::InlinedVector<int64_t, 2> GetResolvedTopLevelTiling(
     plan->Execute(data, dst.data());
   } else {
     parallelism_options.run_plan(*plan, data, dst.data());
-  }
-  // TODO(phawkins): it would be preferable to sink the repacking into the
-  // transpose computation to improve cache locality.
-
-  // TODO(b/188059010, b/194422623): Ideally we want to check LaneCount ==
-  // kTcLaneCount here, but chip variants without TC have zero LaneCount, and
-  // it's not clear what that means.
-  // TODO (b/274171729): For SparseCore currently the data is being packed
-  // linearly.
-  if (has_subtile_packing) {
-    const auto lane_tile_dims =
-        (tiles.size() > 1 ? tiles[tiles.size() - 2] : tiles[0]).dimensions();
-    TF_RET_CHECK(!lane_tile_dims.empty());
-    ABSL_RETURN_IF_ERROR(TcLaneCountSwitch(
-        [&](auto kTcLaneCount) {
-          ElementPackingFactorSwitch<void>(
-              [&](auto kPackingFactor) {
-                if constexpr (kPackingFactor > 1) {
-                  RepackToHardwareLayout<kPackingFactor, kTcLaneCount>(
-                      dst,
-                      tsl::safe_reinterpret_cast<uint32_t*>(
-                          dest.subspan(prefix_size).data()),
-                      set_padding_to_nan);
-                }
-              },
-              packing_factor);
-        },
-        lane_tile_dims.back()));
   }
 
   if (!dynamic_sizes.empty()) {
@@ -695,131 +666,7 @@ absl::InlinedVector<int64_t, 2> GetResolvedTopLevelTiling(
   return absl::OkStatus();
 }
 
-/* static */ absl::Status TiledLinearizer::X64FromTuple(
-    const LiteralSlice& low, const LiteralSlice& high,
-    MutableBorrowingLiteral literal) {
-  tsl::profiler::TraceMe trace_me(
-      [&] {
-        return absl::StrCat("X64FromTuple ",
-                            ShapeUtil::HumanStringWithLayout(literal.shape()));
-      },
-      /*level=*/2);
-  TF_RET_CHECK(ShapeUtil::ElementHasBitWidth(literal.shape(), 64));
-  Shape component_shape = X64ComponentShape(literal.shape());
-  TF_RET_CHECK(ShapeUtil::Compatible(low.shape(), component_shape));
-  TF_RET_CHECK(ShapeUtil::Compatible(high.shape(), component_shape));
-  switch (literal.shape().element_type()) {
-    case C64: {
-      LiteralSlice real = low;
-      LiteralSlice imag = high;
-      ABSL_RETURN_IF_ERROR(
-          literal.Populate<complex64>([&](absl::Span<const int64_t> indices) {
-            return complex64(real.Get<float>(indices),
-                             imag.Get<float>(indices));
-          }));
-      break;
-    }
-    case S64:
-      ABSL_RETURN_IF_ERROR(
-          literal.Populate<int64_t>([&](absl::Span<const int64_t> indices) {
-            return static_cast<int64_t>(
-                low.Get<uint32_t>(indices) +
-                (static_cast<uint64_t>(high.Get<uint32_t>(indices)) << 32));
-          }));
-      break;
-    case U64:
-      ABSL_RETURN_IF_ERROR(
-          literal.Populate<uint64_t>([&](absl::Span<const int64_t> indices) {
-            return low.Get<uint32_t>(indices) +
-                   (static_cast<uint64_t>(high.Get<uint32_t>(indices)) << 32);
-          }));
-      break;
-    case F64:
-      ABSL_RETURN_IF_ERROR(
-          literal.Populate<double>([&](absl::Span<const int64_t> indices) {
-            auto most_significant = low.Get<float>(indices);
-            auto least_significant = high.Get<float>(indices);
-            return double{least_significant} + double{most_significant};
-          }));
-      break;
-    default:
-      return Unimplemented("Unsupported complex type: %s",
-                           PrimitiveType_Name(literal.shape().element_type()));
-  }
-  return absl::OkStatus();
-}
-
-/* static */ absl::Status TiledLinearizer::X128FromTuple(
-    const LiteralSlice& low, const LiteralSlice& high,
-    MutableBorrowingLiteral literal) {
-  tsl::profiler::TraceMe trace_me(
-      [&] {
-        return absl::StrCat("X128FromTuple ",
-                            ShapeUtil::HumanStringWithLayout(literal.shape()));
-      },
-      /*level=*/2);
-  TF_RET_CHECK(ShapeUtil::ElementHasBitWidth(literal.shape(), 128));
-  Shape component_shape = X128ComponentShape(literal.shape());
-  TF_RET_CHECK(component_shape.element_type() == F64);
-  TF_RET_CHECK(ShapeUtil::Compatible(low.shape(), component_shape));
-  TF_RET_CHECK(ShapeUtil::Compatible(high.shape(), component_shape));
-  switch (literal.shape().element_type()) {
-    case C128: {
-      LiteralSlice real = low;
-      LiteralSlice imag = high;
-      ABSL_RETURN_IF_ERROR(
-          literal.Populate<complex128>([&](absl::Span<const int64_t> indices) {
-            return complex128(real.Get<double>(indices),
-                              imag.Get<double>(indices));
-          }));
-      break;
-    }
-    default:
-      return Unimplemented("Unsupported type: %s",
-                           PrimitiveType_Name(literal.shape().element_type()));
-  }
-  return absl::OkStatus();
-}
-
 namespace {
-
-absl::Status DelinearizeComponents(
-    int bitwidth, const Shape& literal_shape, absl::Span<const uint8_t> data,
-    const Layout& device_layout, MutableLiteralBase* literal,
-    const TiledLinearizer::ParallelismOptions& parallelism_options) {
-  Shape device_shape = literal_shape;
-  (*device_shape.mutable_layout()) = device_layout;
-  Shape component_subshape;
-  Shape component_subshape_device;
-  if (bitwidth == 64) {
-    component_subshape = X64ComponentShape(literal_shape);
-    component_subshape_device = X64ComponentShape(device_shape);
-  } else if (bitwidth == 128) {
-    component_subshape = X128ComponentShape(literal_shape);
-    component_subshape_device = X128ComponentShape(device_shape);
-  } else {
-    return absl::InternalError(
-        "Unsupported bitwidth for tuple delinearization.");
-  }
-
-  int64_t component_size_bytes =
-      ShapeUtil::ArraySize(component_subshape_device);
-  Literal low_tmp(component_subshape);
-  Literal high_tmp(component_subshape);
-  ABSL_RETURN_IF_ERROR(TiledLinearizer::Delinearize(
-      low_tmp.shape(), data.subspan(0, component_size_bytes), device_layout,
-      &low_tmp, parallelism_options));
-
-  ABSL_RETURN_IF_ERROR(TiledLinearizer::Delinearize(
-      high_tmp.shape(),
-      data.subspan(component_size_bytes, component_size_bytes), device_layout,
-      &high_tmp, parallelism_options));
-
-  if (bitwidth == 64) {
-    return TiledLinearizer::X64FromTuple(low_tmp, high_tmp, literal);
-  }
-  return TiledLinearizer::X128FromTuple(low_tmp, high_tmp, literal);
-}
 
 template <int kPackingFactor>
 ABSL_ATTRIBUTE_FUNC_ALIGN(64)
@@ -846,156 +693,6 @@ absl::Status
         RepackToHostLayout<kPackingFactor, kLaneCount>(values, output);
       },
       lane_tile_dims.back());
-}
-
-absl::Status DelinearizeUsingTranspose(
-    const Shape& literal_shape, absl::Span<const uint8_t> data,
-    const Layout& device_layout, MutableLiteralBase* literal,
-    const TiledLinearizer::ParallelismOptions& parallelism_options) {
-  tsl::profiler::TraceMe traceme("DelinearizeUsingTranspose");
-  DCHECK_OK(LayoutUtil::ValidateLayoutForShape(device_layout, literal_shape));
-  TF_RET_CHECK(!device_layout.tiles().empty());
-
-#ifndef NDEBUG
-  CreateGarbageFilledLiteral(literal_shape, literal);
-#endif
-
-  // The fast path does not parallelize. Above a certain size it's worth using
-  // the transpose plan to get parallelism.
-  static const int64_t kFastPathMaxBytes = int64_t{1} << 26;
-  int64_t size_bytes = literal->size_bytes();
-
-  const int64_t element_size_in_bits =
-      device_layout.element_size_in_bits() != 0
-          ? device_layout.element_size_in_bits()
-          : ShapeUtil::ByteSizeOfPrimitiveType(literal_shape.element_type()) *
-                CHAR_BIT;
-  int packing_factor = 32 / element_size_in_bits;
-
-  if (packing_factor <= 4 && HasLinearLayout(device_layout) &&
-      Layout::Equal().MinorToMajorOnly()(device_layout,
-                                         literal_shape.layout()) &&
-      size_bytes <= kFastPathMaxBytes) {
-    tsl::profiler::TraceMe trace_me("the memcpy");
-
-    std::memcpy(literal->untyped_data(), data.data(), size_bytes);
-    return absl::OkStatus();
-  }
-
-  auto values = absl::MakeConstSpan(
-      tsl::safe_reinterpret_cast<const uint32_t*>(data.data()),
-      data.size() / sizeof(uint32_t));
-
-  // Fast path for R1 tensors.
-  if (literal_shape.dimensions().size() == 1 &&
-      !HasLinearLayout(device_layout) && size_bytes <= kFastPathMaxBytes) {
-    return ElementPackingFactorSwitch<absl::Status>(
-        [&](auto kPackingFactor) {
-          return DelinearizeR1<kPackingFactor>(literal_shape, values,
-                                               device_layout, literal);
-        },
-        packing_factor);
-  }
-
-  Shape device_shape = literal_shape;
-  *(device_shape.mutable_layout()) = device_layout;
-
-  absl::InlinedVector<int64_t, 4> input_dims(literal_shape.dimensions().size());
-  absl::InlinedVector<int64_t, 4> input_logical_dim_to_physical_dim(
-      input_dims.size());
-  auto dim_it = input_dims.rbegin();
-  int physical_dim = input_dims.size();
-  for (int logical_dim : device_layout.minor_to_major()) {
-    --physical_dim;
-    input_logical_dim_to_physical_dim[logical_dim] = physical_dim;
-    *dim_it = literal_shape.dimensions(logical_dim);
-    ++dim_it;
-  }
-
-  absl::InlinedVector<int64_t, 2> input_tiling_vec =
-      literal_shape.dimensions().size() > 1
-          ? GetResolvedTopLevelTiling(device_shape)
-          : absl::InlinedVector<int64_t, 2>();
-
-  // minor_to_major maps from physical dim to logical dim.
-  // permutation maps from output physical dims to input physical dims.
-  absl::InlinedVector<int64_t, 4> permutation(
-      literal_shape.dimensions().size());
-  auto it = permutation.rbegin();
-  for (int dim : literal_shape.layout().minor_to_major()) {
-    *it = input_logical_dim_to_physical_dim[dim];
-    ++it;
-  }
-
-  int byte_width = primitive_util::ByteWidth(literal_shape.element_type());
-
-  TransposePlan::Options options;
-  options.elem_size_in_bytes = byte_width;
-  options.dims = input_dims;
-  options.permutation = permutation;
-  options.input_tiling = TransposePlan::Tiling{input_tiling_vec};
-  options.output_tiling = TransposePlan::Tiling{};
-  options.transformation = TransposePlan::Transformation::kNone;
-  options.num_threads = parallelism_options.max_parallelism;
-  std::shared_ptr<TransposePlan> plan;
-  {
-    absl::MutexLock lock(linearizer_cache->mu);
-    ABSL_ASSIGN_OR_RETURN(plan, linearizer_cache->cache.GetOrCreate(options));
-  }
-
-  // TODO(phawkins): sink unpacking code into transpose plan.
-  Buffer unpacked_values;
-  const auto tiles = device_shape.layout().tiles();
-  const bool has_subtile_packing =
-      packing_factor > 1 &&
-      (tiles.size() > 1 ||
-       (!tiles.empty() && tiles[0].dimensions().size() > 1));
-  // TODO (b/274171729): For SparseCore currently the data is being packed
-  // linearly.
-  if (has_subtile_packing) {
-    const auto lane_tile_dims =
-        (tiles.size() > 1 ? tiles[tiles.size() - 2] : tiles[0]).dimensions();
-    TF_RET_CHECK(!lane_tile_dims.empty());
-    ABSL_RETURN_IF_ERROR(TcLaneCountSwitch(
-        [&](auto kTcLaneCount) {
-          ElementPackingFactorSwitch<void>(
-              [&](auto kPackingFactor) {
-                if constexpr (kPackingFactor > 1) {
-                  constexpr int kTpuToCpuExpansionFactor =
-                      CeilOfRatio<size_t>(kPackingFactor, sizeof(uint32_t));
-                  unpacked_values =
-                      Buffer(values.size() * kTpuToCpuExpansionFactor *
-                             sizeof(uint32_t));
-                  RepackToHostLayout<kPackingFactor, kTcLaneCount>(
-                      values, unpacked_values.mutable_data<uint8_t>());
-                  values = unpacked_values.const_data<uint32_t>();
-                }
-              },
-              packing_factor);
-        },
-        lane_tile_dims.back()));
-  } else if (const int bits_per_pack = 32 / packing_factor; bits_per_pack < 8) {
-    ElementPackingFactorSwitch<void>(
-        [&](auto kPackingFactor) {
-          if constexpr (kPackingFactor > 4) {
-            constexpr int kTpuToCpuExpansionFactor =
-                CeilOfRatio<size_t>(kPackingFactor, sizeof(uint32_t));
-            unpacked_values = Buffer(values.size() * kTpuToCpuExpansionFactor *
-                                     sizeof(uint32_t));
-            RepackFromSparseCoreLayout<kPackingFactor>(
-                values, unpacked_values.mutable_data<uint8_t>());
-            values = unpacked_values.const_data<uint32_t>();
-          }
-        },
-        packing_factor);
-  }
-
-  if (plan->Parallelism() <= 1) {
-    plan->Execute(values.data(), literal->untyped_data());
-  } else {
-    parallelism_options.run_plan(*plan, values.data(), literal->untyped_data());
-  }
-  return absl::OkStatus();
 }
 
 }  // namespace
@@ -1033,13 +730,166 @@ absl::Status DelinearizeUsingTranspose(
   if (ShapeUtil::IsZeroElementArray(literal_shape)) {
     return absl::OkStatus();
   }
-  const int bitwidth = primitive_util::BitWidth(literal_shape.element_type());
-  if (bitwidth == 64 || bitwidth == 128) {
-    return DelinearizeComponents(bitwidth, literal_shape, data, device_layout,
-                                 literal, parallelism_options);
+  DCHECK_OK(LayoutUtil::ValidateLayoutForShape(device_layout, literal_shape));
+  TF_RET_CHECK(!device_layout.tiles().empty());
+
+#ifndef NDEBUG
+  CreateGarbageFilledLiteral(literal_shape, literal);
+#endif
+
+  // The fast path does not parallelize. Above a certain size it's worth using
+  // the transpose plan to get parallelism.
+  static const int64_t kFastPathMaxBytes = int64_t{1} << 26;
+  int64_t size_bytes = literal->size_bytes();
+  const int64_t byte_width =
+      primitive_util::ByteWidth(literal_shape.element_type());
+
+  const int64_t element_size_in_bits =
+      device_layout.element_size_in_bits() != 0
+          ? device_layout.element_size_in_bits()
+          : ShapeUtil::ByteSizeOfPrimitiveType(literal_shape.element_type()) *
+                CHAR_BIT;
+  const int bits_per_pack =
+      static_cast<int>(std::min<int64_t>(element_size_in_bits, 32));
+  const int packing_factor = bits_per_pack > 0 ? 32 / bits_per_pack : 0;
+
+  absl::Span<const Tile> tiles = device_layout.tiles();
+  const bool is_unpacked_1d = literal_shape.dimensions().size() == 1 &&
+                              tiles.size() == 1 &&
+                              tiles[0].dimensions().size() == 1 &&
+                              element_size_in_bits == byte_width * CHAR_BIT;
+  if (byte_width <= 4 && packing_factor > 0 && packing_factor <= 4 &&
+      (is_unpacked_1d || (HasLinearLayout(device_layout) &&
+                          Layout::Equal().MinorToMajorOnly()(
+                              device_layout, literal_shape.layout()))) &&
+      size_bytes <= kFastPathMaxBytes) {
+    TF_RET_CHECK(data.size() >= static_cast<size_t>(size_bytes));
+    std::memcpy(literal->untyped_data(), data.data(), size_bytes);
+    return absl::OkStatus();
   }
-  return DelinearizeUsingTranspose(literal_shape, data, device_layout, literal,
-                                   parallelism_options);
+
+  // Small packed 1D arrays use DelinearizeR1 to avoid TransposePlan
+  // cache-lookup overhead; larger arrays route through TransposePlan.
+  static constexpr int64_t kR1FastPathMaxBytes = 128 << 10;
+  const int64_t expected_subtile[2] = {packing_factor, 1};
+  // TODO(phawkins): Validate `element_size_in_bits` against `byte_width`,
+  // require outer 1D tile divisibility by `128 * packing_factor`, and check
+  // `data.size()` before calling `DelinearizeR1` (or delete `DelinearizeR1`).
+  if (byte_width <= 4 && element_size_in_bits > 0 &&
+      32 % element_size_in_bits == 0 &&
+      literal_shape.dimensions().size() == 1 &&
+      !HasLinearLayout(device_layout) && size_bytes <= kR1FastPathMaxBytes &&
+      ((tiles.size() == 1 && tiles[0].dimensions().size() == 1) ||
+       (tiles.size() >= 2 &&
+        tiles.back().dimensions() == absl::MakeConstSpan(expected_subtile) &&
+        tiles[tiles.size() - 2].dimensions().size() == 1 &&
+        tiles[tiles.size() - 2].dimensions()[0] == 128))) {
+    auto values = absl::MakeConstSpan(
+        tsl::safe_reinterpret_cast<const uint32_t*>(data.data()),
+        data.size() / sizeof(uint32_t));
+    return ElementPackingFactorSwitch<absl::Status>(
+        [&](auto kPackingFactor) {
+          return DelinearizeR1<kPackingFactor>(literal_shape, values,
+                                               device_layout, literal);
+        },
+        packing_factor);
+  }
+
+  static_assert(std::endian::native == std::endian::little);
+  const int ndim = static_cast<int>(literal_shape.dimensions().size());
+  const int lead_dims = byte_width <= 4 ? 0 : (byte_width == 8 ? 1 : 2);
+  int64_t transpose_byte_width = byte_width;
+  TransposePlan::Transformation transformation =
+      TransposePlan::Transformation::kNone;
+  if (lead_dims > 0) {
+    // Inverse of the H2D 64-bit / 128-bit split: transpose device `[2, ...]`
+    // (or `[2, 2, ...]` for C128) of 4-byte components into host `[..., 2]`
+    // (or `[..., 2, 2]`), converting ef57 float pairs back to F64.
+    TF_RET_CHECK(device_layout.split_configs().empty());
+    TF_RET_CHECK(byte_width == 8 ||
+                 (byte_width == 16 && literal_shape.element_type() == C128))
+        << byte_width;
+    transpose_byte_width = 4;
+    if (literal_shape.element_type() == F64 ||
+        literal_shape.element_type() == C128) {
+      transformation = TransposePlan::Transformation::kEf57ToF64;
+    }
+  }
+
+  absl::InlinedVector<int64_t, 4> input_dims;
+  absl::InlinedVector<int64_t, 4> permutation;
+  if (ndim == 0) {
+    input_dims.assign(lead_dims, 2);
+    input_dims.push_back(1);
+    permutation.push_back(lead_dims);
+    for (int k = 0; k < lead_dims; ++k) {
+      permutation.push_back(k);
+    }
+  } else {
+    input_dims.resize(lead_dims + ndim);
+    permutation.resize(ndim + lead_dims);
+    for (int k = 0; k < lead_dims; ++k) {
+      input_dims[k] = 2;
+      permutation[ndim + k] = k;
+    }
+    absl::InlinedVector<int64_t, 4> logical_to_phys(ndim);
+    int phys_dim = lead_dims + ndim;
+    for (int logical_dim : device_layout.minor_to_major()) {
+      --phys_dim;
+      logical_to_phys[logical_dim] = phys_dim;
+      input_dims[phys_dim] = literal_shape.dimensions(logical_dim);
+    }
+    // minor_to_major maps from physical dim to logical dim.
+    // permutation maps from output physical dims to input physical dims.
+    int out_dim = ndim;
+    for (int dim : literal_shape.layout().minor_to_major()) {
+      permutation[--out_dim] = logical_to_phys[dim];
+    }
+  }
+
+  absl::InlinedVector<int64_t, 6> tiling_storage;
+  std::vector<TransposePlan::Tiling> input_tiling;
+  ABSL_RETURN_IF_ERROR(ResolveDeviceTilings(
+      literal_shape.dimensions(), static_cast<int>(input_dims.size()),
+      transpose_byte_width, device_layout, bits_per_pack,
+      /*keep_single_1d_tile=*/false, tiling_storage, input_tiling));
+
+  TransposePlan::Options options;
+  options.elem_size_in_bytes = transpose_byte_width;
+  options.dims = input_dims;
+  options.permutation = permutation;
+  options.input_tiling = std::move(input_tiling);
+  if (bits_per_pack > 0 && bits_per_pack < 8) {
+    options.src_bits_per_element = bits_per_pack;
+  }
+  options.transformation = transformation;
+  options.num_threads = parallelism_options.max_parallelism;
+  std::shared_ptr<TransposePlan> plan;
+  {
+    absl::MutexLock lock(linearizer_cache->mu);
+    ABSL_ASSIGN_OR_RETURN(plan, linearizer_cache->cache.GetOrCreate(options));
+  }
+  if (lead_dims > 0) {
+    const size_t num_planes = size_t{1} << lead_dims;
+    const size_t tiled_bytes =
+        static_cast<size_t>(plan->InputNumElems()) * transpose_byte_width;
+    const size_t align_bytes =
+        static_cast<size_t>(
+            device_layout.tail_padding_alignment_in_elements()) *
+        sizeof(uint32_t);
+    TF_RET_CHECK((tiled_bytes / num_planes) % align_bytes == 0);
+    TF_RET_CHECK(tiling_storage.empty() ? data.size() >= tiled_bytes
+                                        : data.size() == tiled_bytes);
+  }
+
+  // TODO(phawkins): Check `data.size() >= tiled_bytes` for `lead_dims == 0`
+  // too (pre-existing gap).
+  if (plan->Parallelism() <= 1) {
+    plan->Execute(data.data(), literal->untyped_data());
+  } else {
+    parallelism_options.run_plan(*plan, data.data(), literal->untyped_data());
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace xla

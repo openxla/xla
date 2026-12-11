@@ -42,8 +42,9 @@ limitations under the License.*/
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/collectives/gpu_clique_rendezvous.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
-#include "xla/backends/gpu/runtime/all_reduce.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/annotation.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_kernel_thunk.pb.h"
 #include "xla/backends/gpu/runtime/collective_memory.h"
@@ -53,6 +54,7 @@ limitations under the License.*/
 #include "xla/backends/gpu/runtime/collective_thunk.pb.h"
 #include "xla/backends/gpu/runtime/collective_types.pb.h"
 #include "xla/backends/gpu/runtime/command_state.h"
+#include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/kernel_thunk_utils.h"
 #include "xla/backends/gpu/runtime/per_device_state.h"
 #include "xla/backends/gpu/runtime/thunk.h"
@@ -61,17 +63,15 @@ limitations under the License.*/
 #include "xla/core/collectives/symmetric_memory.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/device_id.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/collective_ops_utils.h"
-#include "xla/service/gpu/buffer_allocations.h"
-#include "xla/service/gpu/gpu_constants.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu/stream_executor_util.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_handle.h"
+#include "xla/stream_executor/gpu/all_reduce_kernel.h"
 #include "xla/stream_executor/gpu/collective_kernel_metadata.h"
 #include "xla/stream_executor/kernel.h"
 #include "xla/stream_executor/kernel_args.h"
@@ -131,19 +131,35 @@ struct PtrFormatter {
   }
 };
 
+bool UsesIoTables(absl::Span<const KernelArgDescriptor> descriptors) {
+  return absl::c_any_of(descriptors, [](const KernelArgDescriptor& desc) {
+    return desc.type == KernelArgType::kInputTable ||
+           desc.type == KernelArgType::kOutputTable;
+  });
+}
+
 // Device layout of the per-stream collective metadata block:
 //   [CollectiveKernelMetadata]
 //   [peer pointer table: num_parameters x num_devices void*]
 //   [multimem addresses: num_parameters void*]   (only if requires_multimem)
+//   [io pointer tables: two 16-byte-aligned tables of num_io_buffers void*]
+//   (only if argument_descriptors contains kInputTable or kOutputTable)
 struct CollectiveMetadataLayout {
   CollectiveMetadataLayout(int64_t num_devices, int64_t num_parameters,
-                           bool requires_multimem)
+                           bool requires_multimem, int64_t num_io_buffers)
       : peers_bytes(num_parameters * num_devices * sizeof(void*)),
-        multimem_bytes(requires_multimem ? num_parameters * sizeof(void*) : 0) {
-  }
+        multimem_bytes(requires_multimem ? num_parameters * sizeof(void*) : 0),
+        io_tables_offset(xla::RoundUpTo<size_t>(
+            sizeof(CollectiveKernelMetadata) + peers_bytes + multimem_bytes,
+            16)),
+        io_table_stride_bytes(
+            xla::RoundUpTo<size_t>(num_io_buffers * sizeof(void*), 16)) {}
 
   size_t total_bytes() const {
-    return sizeof(CollectiveKernelMetadata) + peers_bytes + multimem_bytes;
+    return io_table_stride_bytes > 0
+               ? io_tables_offset + 2 * io_table_stride_bytes
+               : sizeof(CollectiveKernelMetadata) + peers_bytes +
+                     multimem_bytes;
   }
   se::DeviceAddressBase PeersTable(se::DeviceAddressBase block) const {
     return block.GetByteSlice(sizeof(CollectiveKernelMetadata), peers_bytes);
@@ -152,9 +168,14 @@ struct CollectiveMetadataLayout {
     return block.GetByteSlice(sizeof(CollectiveKernelMetadata) + peers_bytes,
                               multimem_bytes);
   }
+  se::DeviceAddressBase IoTables(se::DeviceAddressBase block) const {
+    return block.GetByteSlice(io_tables_offset, 2 * io_table_stride_bytes);
+  }
 
   size_t peers_bytes;
   size_t multimem_bytes;
+  size_t io_tables_offset;
+  size_t io_table_stride_bytes;
 };
 
 absl::Status CopyParamToPeersPtrsToDevice(
@@ -184,7 +205,8 @@ absl::StatusOr<se::DeviceAddressBase> GetParameterDeviceMemoryBase(
   // P1R1 ... P1Rn ... PnRn
   // Where Pn is the parameter index and Rn is the rank.
   return CollectiveMetadataLayout(num_devices, num_parameters,
-                                  /*requires_multimem=*/false)
+                                  /*requires_multimem=*/false,
+                                  /*num_io_buffers=*/0)
       .PeersTable(metadata)
       .GetByteSlice((parameter_index * num_devices) * sizeof(void*),
                     /*size_bytes=*/num_devices * sizeof(void*));
@@ -353,6 +375,7 @@ absl::StatusOr<std::vector<void*>> CollectParamToPeersWithRendezvous(
 
 absl::StatusOr<std::vector<se::KernelArg>> BuildKernelArguments(
     const CollectiveKernelSpec& kernel_spec, const KernelSpecLayout& layout,
+    const CollectiveMetadataLayout& metadata_layout,
     absl::Span<const CollectiveThunk::Buffer> buffers,
     absl::Span<const se::DeviceAddressBase> scratch_slices,
     const BufferAllocations& buffer_allocations, se::DeviceAddressBase metadata,
@@ -423,6 +446,19 @@ absl::StatusOr<std::vector<se::KernelArg>> BuildKernelArguments(
         kernel_args.push_back(peer_buf);
         break;
       }
+      case KernelArgType::kInputTable:
+      case KernelArgType::kOutputTable: {
+        const size_t half_bytes = buffers.size() * sizeof(void*);
+        se::DeviceAddressBase io_tables = metadata_layout.IoTables(metadata);
+        TF_RET_CHECK(metadata_layout.io_table_stride_bytes >= half_bytes &&
+                     io_tables.size() >=
+                         2 * metadata_layout.io_table_stride_bytes);
+        const size_t offset = desc.type == KernelArgType::kInputTable
+                                  ? 0
+                                  : metadata_layout.io_table_stride_bytes;
+        kernel_args.push_back(io_tables.GetByteSlice(offset, half_bytes));
+        break;
+      }
       default:
         return absl::InvalidArgumentError(
             absl::StrCat("Unsupported kernel argument type: ", desc.type));
@@ -443,7 +479,7 @@ absl::StatusOr<std::pair<std::vector<ResolvedSymmetricMemory>, bool>>
 ResolveIoSymmetricMemories(
     const KernelSpecLayout& layout, const GpuCliqueKey& clique_key,
     const CollectiveMemory& collective_memory,
-    absl::Span<const std::weak_ptr<SymmetricMemory>> cached_memories) {
+    absl::Span<const CachedIoSymmetricMemory> cached_memories) {
   const int64_t num_io_params = layout.num_symmetric_io_params;
   std::vector<ResolvedSymmetricMemory> resolved(num_io_params);
   bool all_cached = cached_memories.size() == num_io_params;
@@ -459,7 +495,8 @@ ResolveIoSymmetricMemories(
     auto [weak_sym_mem, offset] =
         collective_memory.FindWeakSymmetricMemory(clique_key, *param.io_slice);
     all_cached = all_cached && !weak_sym_mem.expired() &&
-                 SameOwner(weak_sym_mem, cached_memories[i]);
+                 SameOwner(weak_sym_mem, cached_memories[i].memory) &&
+                 offset == cached_memories[i].offset;
     std::shared_ptr<SymmetricMemory> sym_mem = weak_sym_mem.lock();
     TF_RET_CHECK(sym_mem != nullptr)
         << "Symmetric memory is null for parameter " << i;
@@ -502,12 +539,54 @@ struct CollectiveKernelRecordState : public CommandState {
   absl::flat_hash_map<const se::CommandBuffer::Command*, RecordedCopy>
       launch_to_copy;
 };
+
+absl::StatusOr<KernelArgType> FromProtoType(KernelArgTypeProto type) {
+  switch (type) {
+    case KERNEL_ARG_TYPE_INPUT_BUFFER:
+      return KernelArgType::kInputBuffer;
+    case KERNEL_ARG_TYPE_OUTPUT_BUFFER:
+      return KernelArgType::kOutputBuffer;
+    case KERNEL_ARG_TYPE_RUNTIME_RANK:
+      return KernelArgType::kRuntimeRank;
+    case KERNEL_ARG_TYPE_INVOCATION_COUNT:
+      return KernelArgType::kInvocationCount;
+    case KERNEL_ARG_TYPE_SCRATCH_BUFFER:
+      return KernelArgType::kScratchBuffer;
+    case KERNEL_ARG_TYPE_INPUT_TABLE:
+      return KernelArgType::kInputTable;
+    case KERNEL_ARG_TYPE_OUTPUT_TABLE:
+      return KernelArgType::kOutputTable;
+    case KERNEL_ARG_TYPE_UNSPECIFIED:
+    default:
+      return absl::InvalidArgumentError(
+          absl::StrCat("Invalid argument type: ", type));
+  }
+}
+
+KernelArgTypeProto ToProtoType(KernelArgType type) {
+  switch (type) {
+    case KernelArgType::kInputBuffer:
+      return KERNEL_ARG_TYPE_INPUT_BUFFER;
+    case KernelArgType::kOutputBuffer:
+      return KERNEL_ARG_TYPE_OUTPUT_BUFFER;
+    case KernelArgType::kRuntimeRank:
+      return KERNEL_ARG_TYPE_RUNTIME_RANK;
+    case KernelArgType::kInvocationCount:
+      return KERNEL_ARG_TYPE_INVOCATION_COUNT;
+    case KernelArgType::kScratchBuffer:
+      return KERNEL_ARG_TYPE_SCRATCH_BUFFER;
+    case KernelArgType::kInputTable:
+      return KERNEL_ARG_TYPE_INPUT_TABLE;
+    case KernelArgType::kOutputTable:
+      return KERNEL_ARG_TYPE_OUTPUT_TABLE;
+  }
+  return KERNEL_ARG_TYPE_UNSPECIFIED;
+}
 }  // namespace
 
 std::string CollectiveKernelThunk::ToString(int indent) const {
   return KernelThunkToString(kernel_name_, thunk_info().profile_annotation,
-                             launch_dimensions_, /*cluster_dim=*/std::nullopt,
-                             shmem_bytes_, use_pdl_);
+                             launch_dimensions_, shmem_bytes_, use_pdl_);
 }
 
 absl::Status CollectiveKernelThunk::IsSupported(
@@ -585,6 +664,11 @@ absl::Status CollectiveKernelThunk::Prepare(const PrepareParams& params) {
             << "Invalid scratch buffer argument index: "
             << desc.index.value_or(-999);
         break;
+      case KernelArgType::kInputTable:
+      case KernelArgType::kOutputTable:
+        TF_RET_CHECK(!desc.index.has_value())
+            << "IO table argument must not have an index.";
+        break;
       default:
         break;
     }
@@ -595,6 +679,13 @@ absl::Status CollectiveKernelThunk::Prepare(const PrepareParams& params) {
                  layout.Any(SymmetricMemoryType::kLoadStoreAccessible)))
       << "A kernel spec must not mix kXlaRendezvous and kLoadStoreAccessible "
          "buffers.";
+  const bool uses_io_tables =
+      UsesIoTables(kernel_spec_.codegen_config.argument_descriptors);
+  if (uses_io_tables) {
+    TF_RET_CHECK(!buffers_.empty()) << "IO tables need at least one buffer.";
+    TF_RET_CHECK(!kernel_spec_.codegen_config.copy_input_to_scratch)
+        << "IO tables do not support copy_input_to_scratch.";
+  }
 
   ABSL_ASSIGN_OR_RETURN(
       std::vector<std::vector<GlobalDeviceId>> device_groups,
@@ -627,6 +718,8 @@ absl::Status CollectiveKernelThunk::Prepare(const PrepareParams& params) {
       ABSL_RETURN_IF_ERROR(check_multimem_spec(spec));
       if (spec.symmetric_memory_type ==
           SymmetricMemoryType::kLoadStoreAccessible) {
+        TF_RET_CHECK(!uses_io_tables)
+            << "IO tables only support local IO buffers.";
         const BufferAllocation::Slice& slice =
             is_input ? buffer.source_buffer.slice
                      : buffer.destination_buffer.slice;
@@ -669,8 +762,11 @@ absl::Status CollectiveKernelThunk::Initialize(const InitializeParams& params) {
   const int64_t num_devices = clique_key.num_devices();
   const KernelSpecLayout layout = BuildKernelSpecLayout(kernel_spec_, buffers_);
   const int64_t num_parameters = layout.symmetric_params.size();
-  const CollectiveMetadataLayout metadata_layout(num_devices, num_parameters,
-                                                 layout.AnyMultimem());
+  const bool uses_io_tables =
+      UsesIoTables(kernel_spec_.codegen_config.argument_descriptors);
+  const CollectiveMetadataLayout metadata_layout(
+      num_devices, num_parameters, layout.AnyMultimem(),
+      uses_io_tables ? buffers_.size() : 0);
 
   ABSL_RETURN_IF_ERROR(per_device_state_.GetOrCreateAndInitialize(
       params.executor->device_ordinal(),
@@ -737,6 +833,31 @@ absl::Status CollectiveKernelThunk::Initialize(const InitializeParams& params) {
                                             state->metadata,
                                             state->param_to_peers_ptrs);
       }));
+
+  if (uses_io_tables) {
+    StreamState* state =
+        per_device_state_.Find(params.executor->device_ordinal());
+    TF_RET_CHECK(state != nullptr);
+    TF_RET_CHECK(params.buffer_allocations != nullptr);
+    const size_t stride_ptrs =
+        metadata_layout.io_table_stride_bytes / sizeof(void*);
+    std::vector<const void*> io_ptrs(2 * stride_ptrs, nullptr);
+    for (size_t i = 0; i < buffers_.size(); ++i) {
+      io_ptrs[i] = params.buffer_allocations
+                       ->GetDeviceAddress(buffers_[i].source_buffer.slice)
+                       .opaque();
+      io_ptrs[stride_ptrs + i] =
+          params.buffer_allocations
+              ->GetDeviceAddress(buffers_[i].destination_buffer.slice)
+              .opaque();
+    }
+    if (state->last_io_table_ptrs != io_ptrs) {
+      se::DeviceAddressBase dst = metadata_layout.IoTables(state->metadata);
+      ABSL_RETURN_IF_ERROR(params.stream->Memcpy(
+          &dst, io_ptrs.data(), io_ptrs.size() * sizeof(void*)));
+      state->last_io_table_ptrs = std::move(io_ptrs);
+    }
+  }
 
   if (!layout.Any(SymmetricMemoryType::kLoadStoreAccessible)) {
     return absl::OkStatus();
@@ -807,7 +928,8 @@ absl::Status CollectiveKernelThunk::Initialize(const InitializeParams& params) {
     SymmetricMemory* symmetric_memory = nullptr;
     int64_t offset = 0;
     if (i < layout.num_symmetric_io_params) {
-      state->io_symmetric_memories[i] = io_symmetric_memories[i].memory;
+      state->io_symmetric_memories[i] = {io_symmetric_memories[i].memory,
+                                         io_symmetric_memories[i].offset};
       symmetric_memory = io_symmetric_memories[i].memory.get();
       offset = io_symmetric_memories[i].offset;
     } else {
@@ -879,12 +1001,20 @@ CollectiveKernelThunk::PrepareLaunch(const ExecuteParams& params) {
 
   LaunchPlan plan;
   plan.kernel = state->kernel.get();
+  const KernelSpecLayout spec_layout =
+      BuildKernelSpecLayout(kernel_spec_, buffers_);
+  const CollectiveMetadataLayout metadata_layout(
+      clique_key.num_devices(), spec_layout.symmetric_params.size(),
+      spec_layout.AnyMultimem(),
+      UsesIoTables(kernel_spec_.codegen_config.argument_descriptors)
+          ? buffers_.size()
+          : 0);
   ABSL_ASSIGN_OR_RETURN(
       plan.kernel_args,
-      BuildKernelArguments(
-          kernel_spec_, BuildKernelSpecLayout(kernel_spec_, buffers_), buffers_,
-          state->scratch_slices, *params.buffer_allocations, state->metadata,
-          state->rank, state->invocation_count, clique_key.num_devices()));
+      BuildKernelArguments(kernel_spec_, spec_layout, metadata_layout, buffers_,
+                           state->scratch_slices, *params.buffer_allocations,
+                           state->metadata, state->rank,
+                           state->invocation_count, clique_key.num_devices()));
 
   // For AllGather: copy input buffer → local rank's symmetric scratch buffer
   // before kernel launch. All ranks perform this copy, then the entry barrier
@@ -910,8 +1040,7 @@ absl::Status CollectiveKernelThunk::ExecuteOnStream(
         params.stream->Memcpy(plan.copy_dst, plan.copy_src, plan.copy_size));
   }
   return ExecuteKernelOnStream(*plan.kernel, plan.kernel_args,
-                               launch_dimensions_,
-                               /*cluster_dim=*/std::nullopt, params.stream);
+                               launch_dimensions_, params.stream);
 }
 
 absl::StatusOr<const se::CommandBuffer::Command*> CollectiveKernelThunk::Record(
@@ -962,12 +1091,12 @@ absl::StatusOr<const se::CommandBuffer::Command*> CollectiveKernelThunk::Record(
                             command_buffer->CreateChildCommand(*nested, deps));
       deps = absl::MakeConstSpan(&copy_cmd, 1);
     }
-    ABSL_ASSIGN_OR_RETURN(
-        const se::CommandBuffer::Command* launch_cmd,
-        command_buffer->CreateLaunch(
-            launch_dimensions_.thread_counts_per_block(),
-            launch_dimensions_.block_counts(), /*cluster_dims=*/std::nullopt,
-            *plan.kernel, *packed_args, deps, priority()));
+    ABSL_ASSIGN_OR_RETURN(const se::CommandBuffer::Command* launch_cmd,
+                          command_buffer->CreateLaunch(
+                              launch_dimensions_.thread_counts_per_block(),
+                              launch_dimensions_.block_counts(),
+                              launch_dimensions_.cluster_dims(), *plan.kernel,
+                              *packed_args, deps, priority()));
     if (copy_cmd != nullptr) {
       state->launch_to_copy[launch_cmd] = RecordedCopy{
           copy_cmd, plan.copy_dst->opaque(), plan.copy_src.opaque()};
@@ -993,7 +1122,7 @@ absl::StatusOr<const se::CommandBuffer::Command*> CollectiveKernelThunk::Record(
     }
     ABSL_RETURN_IF_ERROR(command_buffer->UpdateLaunch(
         action.command, launch_dimensions_.thread_counts_per_block(),
-        launch_dimensions_.block_counts(), /*cluster_dims=*/std::nullopt,
+        launch_dimensions_.block_counts(), launch_dimensions_.cluster_dims(),
         *plan.kernel, *packed_args));
     return action.command;
   };
@@ -1066,10 +1195,17 @@ CollectiveKernelThunk::FromProto(
     kernel_spec.codegen_config.argument_descriptors.reserve(
         proto_spec.argument_descriptors_size());
     for (const auto& arg : proto_spec.argument_descriptors()) {
-      TF_RET_CHECK(KernelArgTypeProto_IsValid(arg.type()))
-          << "Invalid argument type: " << arg.type();
       KernelArgDescriptor arg_desc;
-      arg_desc.type = static_cast<KernelArgType>(arg.type());
+      if (arg.named_type() != KERNEL_ARG_TYPE_UNSPECIFIED) {
+        ABSL_ASSIGN_OR_RETURN(arg_desc.type, FromProtoType(arg.named_type()));
+      } else {
+        // Old buggy serialized format. Drop on 2027-06-21.
+        TF_RET_CHECK(arg.type() >= 0 &&
+                     arg.type() <=
+                         static_cast<int>(KernelArgType::kScratchBuffer))
+            << "Invalid argument type: " << arg.type();
+        arg_desc.type = static_cast<KernelArgType>(arg.type());
+      }
       if (arg.has_index()) {
         TF_RET_CHECK(arg.index() >= 0)
             << "Invalid argument index: " << arg.index();
@@ -1128,9 +1264,16 @@ CollectiveKernelThunk::FromProto(
         {KernelArgType::kInvocationCount},
         {KernelArgType::kScratchBuffer, /*index=*/0},
         {KernelArgType::kScratchBuffer, /*index=*/1}};
+    // Use the strategy that the compiler picked for legacy AOT-compiled
+    // kernels: one-shot iff the input is at most 256 KiB.
+    // Can be removed in February 2027, together with this legacy fallback.
+    constexpr int64_t kLegacyMaxOneShotInputSizeBytes = 256 * 1024;
+    const se::gpu::AllReduceStrategy strategy =
+        input_size_bytes > kLegacyMaxOneShotInputSizeBytes
+            ? se::gpu::AllReduceStrategy::kTwoShot
+            : se::gpu::AllReduceStrategy::kOneShot;
     kernel_spec.codegen_config.sync_count_increment =
-        1 + static_cast<uint32_t>(GetAllReduceStrategy(
-                input_size_bytes, group_size, /*is_multimem_enabled=*/false));
+        1 + static_cast<uint32_t>(strategy);
     // Legacy kernels read the host-provided invocation count.
     kernel_spec.codegen_config.device_sync_count = false;
   }
@@ -1196,7 +1339,9 @@ absl::StatusOr<ThunkProto> CollectiveKernelThunk::ToProto() const {
       kernel_spec_.codegen_config.argument_descriptors.size());
   for (const auto& arg : kernel_spec_.codegen_config.argument_descriptors) {
     auto* arg_proto = proto_spec->add_argument_descriptors();
+    // Old buggy serialized format. Drop on 2026-12-21.
     arg_proto->set_type(static_cast<KernelArgTypeProto>(arg.type));
+    arg_proto->set_named_type(ToProtoType(arg.type));
     if (arg.index.has_value()) {
       arg_proto->set_index(arg.index.value());
     }

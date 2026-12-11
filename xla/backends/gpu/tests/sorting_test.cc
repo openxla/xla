@@ -30,7 +30,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
-#include "xla/backends/gpu/transforms/sort_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/sort_rewriter.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -50,6 +50,9 @@ limitations under the License.
 namespace xla {
 namespace gpu {
 namespace {
+
+using ::testing::Values;
+using ::testing::WithParamInterface;
 
 class TypeSupportTest : public HloInterpreterReferenceMixin<HloTestBase>,
                         public ::testing::WithParamInterface<PrimitiveType> {};
@@ -311,6 +314,135 @@ TEST_F(SortingTest, SortFusionWithPartialLastTile) {
   EXPECT_TRUE(RunAndCompareNoHloPasses(hlo_text, ErrorSpec{0, 0}));
 }
 
+class SortKernelReuseTest : public SortingTest,
+                            public WithParamInterface<const char*> {};
+
+// Sorts share kernels when they are identical. Each module has sorts that look
+// alike but need different kernels, so a wrongly shared kernel gives a wrong
+// result here.
+TEST_P(SortKernelReuseTest, SimilarSortsKeepTheirOwnKernels) {
+  EXPECT_TRUE(RunAndCompareNoHloPasses(GetParam(), ErrorSpec{0, 0}));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Modules, SortKernelReuseTest,
+    Values(
+        // fusion.0 and fusion.1 are identical. The others differ from them in
+        // the shape, the iota dimension or the position of the iota operand.
+        R"(
+    HloModule module
+
+    compare {
+      p.0.lhs = s32[] parameter(0)
+      p.0.rhs = s32[] parameter(1)
+      p.1.lhs = s32[] parameter(2)
+      p.1.rhs = s32[] parameter(3)
+      lt_key = pred[] compare(p.0.lhs, p.0.rhs), direction=LT
+      eq_key = pred[] compare(p.0.lhs, p.0.rhs), direction=EQ
+      lt_idx = pred[] compare(p.1.lhs, p.1.rhs), direction=LT
+      ROOT res = pred[] select(eq_key, lt_idx, lt_key)
+    }
+
+    sort_fusion.0 {
+      p0 = s32[3,5000]{1,0} parameter(0)
+      iota = s32[3,5000]{1,0} iota(), iota_dimension=1
+      ROOT sort = (s32[3,5000]{1,0}, s32[3,5000]{1,0}) sort(p0, iota),
+          dimensions={1}, is_stable=true, to_apply=compare
+    }
+
+    sort_fusion.1 {
+      p0 = s32[3,5000]{1,0} parameter(0)
+      iota = s32[3,5000]{1,0} iota(), iota_dimension=1
+      ROOT sort = (s32[3,5000]{1,0}, s32[3,5000]{1,0}) sort(p0, iota),
+          dimensions={1}, is_stable=true, to_apply=compare
+    }
+
+    sort_fusion.2 {
+      p0 = s32[3,700]{1,0} parameter(0)
+      iota = s32[3,700]{1,0} iota(), iota_dimension=1
+      ROOT sort = (s32[3,700]{1,0}, s32[3,700]{1,0}) sort(p0, iota),
+          dimensions={1}, is_stable=true, to_apply=compare
+    }
+
+    sort_fusion.3 {
+      p0 = s32[3,5000]{1,0} parameter(0)
+      iota = s32[3,5000]{1,0} iota(), iota_dimension=0
+      ROOT sort = (s32[3,5000]{1,0}, s32[3,5000]{1,0}) sort(p0, iota),
+          dimensions={1}, is_stable=true, to_apply=compare
+    }
+
+    sort_fusion.4 {
+      p0 = s32[3,5000]{1,0} parameter(0)
+      iota = s32[3,5000]{1,0} iota(), iota_dimension=1
+      ROOT sort = (s32[3,5000]{1,0}, s32[3,5000]{1,0}) sort(iota, p0),
+          dimensions={1}, is_stable=true, to_apply=compare
+    }
+
+    ENTRY main {
+      p0 = s32[3,5000]{1,0} parameter(0)
+      p1 = s32[3,5000]{1,0} parameter(1)
+      p2 = s32[3,700]{1,0} parameter(2)
+      fusion.0 = (s32[3,5000]{1,0}, s32[3,5000]{1,0}) fusion(p0),
+          kind=kCustom, calls=sort_fusion.0
+      fusion.1 = (s32[3,5000]{1,0}, s32[3,5000]{1,0}) fusion(p1),
+          kind=kCustom, calls=sort_fusion.1
+      fusion.2 = (s32[3,700]{1,0}, s32[3,700]{1,0}) fusion(p2),
+          kind=kCustom, calls=sort_fusion.2
+      fusion.3 = (s32[3,5000]{1,0}, s32[3,5000]{1,0}) fusion(p0),
+          kind=kCustom, calls=sort_fusion.3
+      fusion.4 = (s32[3,5000]{1,0}, s32[3,5000]{1,0}) fusion(p1),
+          kind=kCustom, calls=sort_fusion.4
+      keys.0 = s32[3,5000]{1,0} get-tuple-element(fusion.0), index=0
+      indices.0 = s32[3,5000]{1,0} get-tuple-element(fusion.0), index=1
+      keys.1 = s32[3,5000]{1,0} get-tuple-element(fusion.1), index=0
+      indices.1 = s32[3,5000]{1,0} get-tuple-element(fusion.1), index=1
+      keys.2 = s32[3,700]{1,0} get-tuple-element(fusion.2), index=0
+      indices.2 = s32[3,700]{1,0} get-tuple-element(fusion.2), index=1
+      keys.3 = s32[3,5000]{1,0} get-tuple-element(fusion.3), index=0
+      indices.3 = s32[3,5000]{1,0} get-tuple-element(fusion.3), index=1
+      indices.4 = s32[3,5000]{1,0} get-tuple-element(fusion.4), index=0
+      keys.4 = s32[3,5000]{1,0} get-tuple-element(fusion.4), index=1
+      ROOT result = (s32[3,5000]{1,0}, s32[3,5000]{1,0}, s32[3,5000]{1,0},
+          s32[3,5000]{1,0}, s32[3,700]{1,0}, s32[3,700]{1,0}, s32[3,5000]{1,0},
+          s32[3,5000]{1,0}, s32[3,5000]{1,0}, s32[3,5000]{1,0}) tuple(
+          keys.0, indices.0, keys.1, indices.1, keys.2, indices.2, keys.3,
+          indices.3, indices.4, keys.4)
+    }
+  )",
+        // The two comparators differ only in the sign of a constant.
+        R"(
+    HloModule module
+
+    compare_ascending {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      scale = f32[] constant(0.5)
+      scaled_lhs = f32[] multiply(lhs, scale)
+      scaled_rhs = f32[] multiply(rhs, scale)
+      ROOT lt = pred[] compare(scaled_lhs, scaled_rhs), direction=LT
+    }
+
+    compare_descending {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      scale = f32[] constant(-0.5)
+      scaled_lhs = f32[] multiply(lhs, scale)
+      scaled_rhs = f32[] multiply(rhs, scale)
+      ROOT lt = pred[] compare(scaled_lhs, scaled_rhs), direction=LT
+    }
+
+    ENTRY main {
+      p0 = f32[3,64]{1,0} parameter(0)
+      p1 = f32[3,64]{1,0} parameter(1)
+      ascending = f32[3,64]{1,0} sort(p0), dimensions={1},
+          to_apply=compare_ascending
+      descending = f32[3,64]{1,0} sort(p1), dimensions={1},
+          to_apply=compare_descending
+      ROOT result = (f32[3,64]{1,0}, f32[3,64]{1,0}) tuple(
+          ascending, descending)
+    }
+  )"));
+
 // Tests multi-tile bitonic sort when the sort dimension has full tiles and a
 // partial trailing tile across multiple outer stages with iota operands.
 TEST_F(SortingTest, SortFusionWithMultipleTilesAndPartialTile) {
@@ -351,6 +483,49 @@ TEST_F(SortingTest, SortFusionWithMultipleTilesAndPartialTile) {
   EXPECT_TRUE(RunAndCompareNoHloPasses(hlo_text, ErrorSpec{0, 0}));
 }
 
+// Tests multi-tile cluster-synchronized bitonic sort when the sort dimension is
+// a multiple of the per-block tile size (1024 elements for 4 x s64) but not a
+// multiple of the cluster tile size (2048 elements for a cluster of 2 blocks),
+// hitting the 12.5% cluster padding limit (7 tiles / 8 cluster-padded tiles)
+// and leaving a trailing out-of-bounds block in the last cluster.
+TEST_F(SortingTest, SortFusionWithPartialClusterFullTiles) {
+  const char* hlo_text = R"(
+    HloModule module
+
+    compare {
+      p.0.lhs = s64[] parameter(0)
+      p.0.rhs = s64[] parameter(1)
+      p.1.lhs = s64[] parameter(2)
+      p.1.rhs = s64[] parameter(3)
+      p.2.lhs = s64[] parameter(4)
+      p.2.rhs = s64[] parameter(5)
+      p.3.lhs = s64[] parameter(6)
+      p.3.rhs = s64[] parameter(7)
+      lt_key = pred[] compare(p.0.lhs, p.0.rhs), direction=LT
+      eq_key = pred[] compare(p.0.lhs, p.0.rhs), direction=EQ
+      lt_idx = pred[] compare(p.1.lhs, p.1.rhs), direction=LT
+      ROOT res = pred[] select(eq_key, lt_idx, lt_key)
+    }
+
+    sort_fusion {
+      p0 = s64[25, 7168]{1, 0} parameter(0)
+      iota = s64[25, 7168]{1, 0} iota(), iota_dimension=1
+      ROOT sort = (s64[25, 7168]{1, 0}, s64[25, 7168]{1, 0},
+                   s64[25, 7168]{1, 0}, s64[25, 7168]{1, 0})
+          sort(p0, iota, iota, iota), dimensions={1}, is_stable=true,
+          to_apply=compare
+    }
+
+    ENTRY main {
+      p0 = s64[25, 7168]{1, 0} parameter(0)
+      ROOT fusion = (s64[25, 7168]{1, 0}, s64[25, 7168]{1, 0},
+                     s64[25, 7168]{1, 0}, s64[25, 7168]{1, 0})
+          fusion(p0), kind=kCustom, calls=sort_fusion
+    }
+  )";
+  EXPECT_TRUE(RunAndCompareNoHloPasses(hlo_text, ErrorSpec{0, 0}));
+}
+
 TEST_F(SortingTest, SortFusionMultiStageWithPartialTile) {
   const char* hlo_text = R"(
     HloModule module
@@ -374,6 +549,64 @@ TEST_F(SortingTest, SortFusionMultiStageWithPartialTile) {
   )";
   EXPECT_TRUE(RunAndCompareNoHloPasses(hlo_text, ErrorSpec{0, 0}));
 }
+
+struct ClusterSortCase {
+  std::string name;
+  std::string elem_type;
+  std::string shape;
+};
+
+class ClusterSortFusionTest : public HloInterpreterReferenceMixin<HloTestBase>,
+                              public WithParamInterface<ClusterSortCase> {};
+
+TEST_P(ClusterSortFusionTest, SortsCorrectly) {
+  constexpr absl::string_view kHloTemplate = R"(
+    HloModule module
+
+    compare {
+      p.0.lhs = $0[] parameter(0)
+      p.0.rhs = $0[] parameter(1)
+      ROOT lt = pred[] compare(p.0.lhs, p.0.rhs), direction=LT
+    }
+
+    sort_fusion {
+      p0 = $1 parameter(0)
+      ROOT sort = $1 sort(p0), dimensions={1}, to_apply=compare
+    }
+
+    ENTRY main {
+      p0 = $1 parameter(0)
+      ROOT fusion = $1 fusion(p0), kind=kCustom, calls=sort_fusion
+    }
+  )";
+  const ClusterSortCase& test_case = GetParam();
+  std::string hlo_text =
+      absl::Substitute(kHloTemplate, test_case.elem_type, test_case.shape);
+  EXPECT_TRUE(RunAndCompareNoHloPasses(hlo_text, ErrorSpec{0, 0}));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , ClusterSortFusionTest,
+    Values(
+        // Trailing partial tile with a single element (tail_tile_stages == 0).
+        ClusterSortCase{"SingleElementTrailingTile", "f32",
+                        "f32[12, 61441]{1, 0}"},
+        // Trailing cluster with one full tile (4096) and one partial tile
+        // (2560).
+        ClusterSortCase{"PartialLastTile", "f32", "f32[40, 14848]{1, 0}"},
+        // Trailing cluster with one partial tile (2560) and one out-of-bounds
+        // peer block (14 * 4096 + 2560 = 59904, 8.6% cluster padding).
+        ClusterSortCase{"PartialTileWithOobPeer", "f32",
+                        "f32[12, 59904]{1, 0}"},
+        // Single partial cluster per row (full_clusters_bound == 0, exact 12.5%
+        // padding) sorting along a non-minor dimension.
+        ClusterSortCase{"SinglePartialClusterNonMinor", "f32",
+                        "f32[80, 7168]{0, 1}"},
+        // Sub-byte (s4) clustered sort exceeding Hopper/Blackwell SM counts.
+        ClusterSortCase{"SubByte", "s4", "s4[128, 8192]{1,0:E(4)}"}),
+    [](const ::testing::TestParamInfo<ClusterSortCase>& info) {
+      return info.param.name;
+    });
 
 // Test that verifies the IgnoreMemorySpace option works correctly
 TEST_F(SortingTest, LayoutsInShapesEqualWithIgnoreMemorySpace) {

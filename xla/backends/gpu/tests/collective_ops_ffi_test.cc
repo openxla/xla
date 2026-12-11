@@ -21,6 +21,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -28,7 +29,9 @@ limitations under the License.
 #include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "absl/synchronization/blocking_counter.h"
@@ -40,7 +43,7 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/gpu_cliques.h"
 #include "xla/backends/gpu/collectives/gpu_collectives.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_execution.h"
@@ -58,6 +61,7 @@ limitations under the License.
 #include "xla/ffi/api/collectives_c_api.h"
 #include "xla/ffi/collectives_ffi.h"
 #include "xla/ffi/ffi.h"
+#include "xla/ffi/ffi_interop.h"
 #include "xla/future.h"
 #include "xla/literal.h"
 #include "xla/runtime/device_id.h"
@@ -75,6 +79,8 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
+using ::testing::Bool;
+using ::testing::Combine;
 using ::testing::Values;
 
 // Defined in `collective_ops_ffi_communicator_{cuda,default}.cc` and selected
@@ -105,11 +111,18 @@ struct SynchronizationSignals {
 
 absl::NoDestructor<std::unique_ptr<SynchronizationSignals>> global_signals;
 
-class CollectiveOpsTestFFI : public CollectiveOpsE2ETestBase {
+// Base fixture for the FFI collective tests. Every module the test parses gets
+// `xla_gpu_experimental_cache_nccl_window_in_communicator` set to
+// `cache_windows_in_communicator`.
+// TODO(b/576523277): Drop the parameter once caching on communicators is the
+// only mode.
+class CollectiveOpsTestFFIBase : public CollectiveOpsE2ETestBase {
  public:
-  CollectiveOpsTestFFI()
+  explicit CollectiveOpsTestFFIBase(bool cache_windows_in_communicator)
       : CollectiveOpsE2ETestBase(/*memory_size=*/32 * kMB,
-                                 /*collectives_memory_size=*/32 * kMB) {}
+                                 /*collectives_memory_size=*/32 * kMB),
+        cache_windows_in_communicator_(cache_windows_in_communicator) {}
+
   void SetUp() override {
     CollectiveOpsE2ETestBase::SetUp();
     *global_signals =
@@ -119,8 +132,44 @@ class CollectiveOpsTestFFI : public CollectiveOpsE2ETestBase {
   void TearDown() override {
     CollectiveOpsE2ETestBase::TearDown();
     global_signals->reset();
+    // Cliques and the symmetric windows cached on their communicators outlive
+    // a test. Destroy them so that tests that run in the other mode do not see
+    // windows registered in this one.
+    internal::DestroyAcquiredCliques();
   }
+
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options =
+        CollectiveOpsE2ETestBase::GetDebugOptionsForTest();
+    debug_options.set_xla_gpu_experimental_cache_nccl_window_in_communicator(
+        cache_windows_in_communicator_);
+    return debug_options;
+  }
+
+  bool cache_windows_in_communicator() const {
+    return cache_windows_in_communicator_;
+  }
+
+ private:
+  const bool cache_windows_in_communicator_;
 };
+
+// Parameterized over whether symmetric windows are cached on communicators.
+class CollectiveOpsTestFFI : public CollectiveOpsTestFFIBase,
+                             public ::testing::WithParamInterface<bool> {
+ public:
+  CollectiveOpsTestFFI() : CollectiveOpsTestFFIBase(GetParam()) {}
+};
+
+static std::string WindowCacheModeName(bool cache_windows_in_communicator) {
+  return cache_windows_in_communicator ? "CommunicatorWindowCache"
+                                       : "ExecutableWindowCache";
+}
+
+INSTANTIATE_TEST_SUITE_P(WindowCacheModes, CollectiveOpsTestFFI, Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return WindowCacheModeName(info.param);
+                         });
 
 static constexpr int64_t kNumReplicas = 2;
 
@@ -311,6 +360,14 @@ static absl::Status PreparePeerAllReduce(
 }
 
 namespace {
+struct RawCollectives : ffi::Collectives {
+  using Type = const XLA_FFI_Collectives_Extension*;
+
+  static Type Create(const XLA_FFI_Api*, const CExtension* extension) {
+    return extension;
+  }
+};
+
 std::vector<std::vector<int64_t>> PublicApiReplicaGroups() {
   std::vector<int64_t> ids;
   ids.reserve(kNumReplicas);
@@ -342,6 +399,60 @@ absl::Status PublicApiAllReduce(se::Stream* stream, ffi::BufferR0<U32> src,
   return CommunicatorAllReduceU32(
       stream, communicator, src.device_memory().opaque(),
       dst->device_memory().opaque(), src.element_count());
+}
+
+absl::Status PreparePublicApiCommunicatorRank(ffi::Communicator comm) {
+  return comm.RequestCommunicator(ffi::GroupMode::kFlattenedId, {{1, 0}},
+                                  /*communication_id=*/0);
+}
+
+absl::Status CheckPublicApiCommunicatorRank(
+    se::Stream* stream, ffi::Result<ffi::BufferR0<S32>> rank,
+    ffi::Communicator comm, const XLA_FFI_Collectives_Extension* extension) {
+  ABSL_ASSIGN_OR_RETURN(
+      ffi::CommunicatorWithRankInfo info,
+      comm.GetCommunicatorWithRankInfo(ffi::GroupMode::kFlattenedId, {{1, 0}},
+                                       /*communication_id=*/0));
+  TF_RET_CHECK(info.communicator != nullptr);
+  EXPECT_EQ(info.size, kNumReplicas);
+
+  const int64_t ids[] = {1, 0};
+  XLA_FFI_ReplicaGroup group{ids, 2};
+  XLA_FFI_Communicator_Get_Args args = {};
+  args.group_mode = XLA_FFI_GROUP_FLATTENED_ID;
+  args.groups = &group;
+  args.num_groups = 1;
+  args.rank = -1;
+  args.size = -1;
+  args.struct_size =
+      XLA_FFI_STRUCT_SIZE(XLA_FFI_Communicator_Get_Args, communicator);
+  ABSL_RETURN_IF_ERROR(
+      ffi::TakeError(extension->get_communicator(extension, &args)));
+  EXPECT_EQ(args.communicator, info.communicator);
+  EXPECT_EQ(args.rank, -1);
+  EXPECT_EQ(args.size, -1);
+
+  for (size_t struct_size : {
+           XLA_FFI_STRUCT_SIZE(XLA_FFI_Communicator_Get_Args, communicator) - 1,
+           XLA_FFI_STRUCT_SIZE(XLA_FFI_Communicator_Get_Args, size) - 1,
+       }) {
+    SCOPED_TRACE(struct_size);
+    args.struct_size = struct_size;
+    args.communicator = nullptr;
+    args.rank = -1;
+    args.size = -1;
+    EXPECT_THAT(ffi::TakeError(extension->get_communicator(extension, &args)),
+                absl_testing::StatusIs(
+                    absl::StatusCode::kInvalidArgument,
+                    ::testing::HasSubstr(
+                        "Unexpected XLA_FFI_Communicator_Get_Args size")));
+    EXPECT_EQ(args.communicator, nullptr);
+    EXPECT_EQ(args.rank, -1);
+    EXPECT_EQ(args.size, -1);
+  }
+  se::DeviceAddressBase output = rank->device_memory();
+  return stream->Memset32(&output, static_cast<uint32_t>(info.rank),
+                          output.size());
 }
 
 absl::Status PreparePublicApiWindow(ffi::BufferR0<U32> src,
@@ -472,16 +583,23 @@ absl::Status PreparePublicApiWindowNonZeroOffset(
 absl::Status PublicApiGetWindowNonZeroOffset(
     ffi::BufferR1<U32> src, ffi::Result<ffi::BufferR1<U32>> dst,
     ffi::Communicator comm) {
-  constexpr size_t kExpectedOffset = sizeof(uint32_t);
-  const void* mid =
-      static_cast<const char*>(src.device_memory().opaque()) + kExpectedOffset;
   ABSL_ASSIGN_OR_RETURN(
-      ffi::WindowLookup lookup,
+      ffi::WindowLookup base_lookup,
+      comm.GetWindow(ffi::GroupMode::kFlattenedId, PublicApiReplicaGroups(),
+                     /*communication_id=*/0, src.device_memory().opaque()));
+  TF_RET_CHECK(base_lookup.window != nullptr);
+
+  constexpr size_t kOffsetDelta = sizeof(uint32_t);
+  const void* mid =
+      static_cast<const char*>(src.device_memory().opaque()) + kOffsetDelta;
+  ABSL_ASSIGN_OR_RETURN(
+      ffi::WindowLookup mid_lookup,
       comm.GetWindow(ffi::GroupMode::kFlattenedId, PublicApiReplicaGroups(),
                      /*communication_id=*/0, mid));
-  TF_RET_CHECK(lookup.window != nullptr);
-  TF_RET_CHECK(lookup.offset == kExpectedOffset)
-      << "Expected offset " << kExpectedOffset << ", got " << lookup.offset;
+  TF_RET_CHECK(mid_lookup.window == base_lookup.window);
+  TF_RET_CHECK(mid_lookup.offset == base_lookup.offset + kOffsetDelta)
+      << "Expected offset " << (base_lookup.offset + kOffsetDelta) << ", got "
+      << mid_lookup.offset;
   return absl::OkStatus();
 }
 }  // namespace
@@ -906,6 +1024,18 @@ XLA_FFI_DEFINE_HANDLER(kPublicApiAllReduce, PublicApiAllReduce,
                            .Ret<ffi::BufferR0<U32>>()  // dst
                            .Ctx<ffi::Extension<ffi::Collectives>>());
 
+XLA_FFI_DEFINE_HANDLER(
+    kPreparePublicApiCommunicatorRank, PreparePublicApiCommunicatorRank,
+    ffi::Ffi::BindPrepare().Ctx<ffi::Extension<ffi::Collectives>>());
+
+XLA_FFI_DEFINE_HANDLER(kCheckPublicApiCommunicatorRank,
+                       CheckPublicApiCommunicatorRank,
+                       ffi::Ffi::Bind()
+                           .Ctx<ffi::Stream>()
+                           .Ret<ffi::BufferR0<S32>>()
+                           .Ctx<ffi::Extension<ffi::Collectives>>()
+                           .Ctx<ffi::Extension<RawCollectives>>());
+
 XLA_FFI_DEFINE_HANDLER(kPreparePublicApiWindow, PreparePublicApiWindow,
                        ffi::Ffi::BindPrepare()
                            .Arg<ffi::BufferR0<U32>>()  // src
@@ -1104,6 +1234,15 @@ XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(),
                              /*prepare=*/kPreparePublicApiAllReduce,
                              /*initialize=*/nullptr,
                              /*execute=*/kPublicApiAllReduce,
+                         });
+
+XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(),
+                         "__xla_test$$public_api_communicator_rank", "gpu",
+                         XLA_FFI_Handler_Bundle{
+                             /*instantiate=*/nullptr,
+                             /*prepare=*/kPreparePublicApiCommunicatorRank,
+                             /*initialize=*/nullptr,
+                             /*execute=*/kCheckPublicApiCommunicatorRank,
                          });
 
 // Register handler bundle for the public collectives FFI window test.
@@ -1329,7 +1468,7 @@ XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(),
                              /*execute=*/kCmdBufferSymPeerAllReduce,
                          });
 
-TEST_F(CollectiveOpsTestFFI, AllReduce) {
+TEST_P(CollectiveOpsTestFFI, AllReduce) {
   if (device_count() < kNumReplicas) {
     GTEST_SKIP() << "Test requires at least " << kNumReplicas << " devices ("
                  << device_count() << " available)";
@@ -1371,7 +1510,7 @@ TEST_F(CollectiveOpsTestFFI, AllReduce) {
   }
 }
 
-TEST_F(CollectiveOpsTestFFI, PublicApiAllReduce) {
+TEST_P(CollectiveOpsTestFFI, PublicApiAllReduce) {
   if (!Capability().IsCuda()) {
     GTEST_SKIP() << "Communicator all-reduce is not implemented for this "
                     "platform";
@@ -1410,7 +1549,35 @@ TEST_F(CollectiveOpsTestFFI, PublicApiAllReduce) {
   }
 }
 
-TEST_F(CollectiveOpsTestFFI, PublicApiWindow) {
+TEST_P(CollectiveOpsTestFFI, PublicApiCommunicatorRankWithReversedGroup) {
+  if (device_count() < kNumReplicas) {
+    GTEST_SKIP() << "Test requires at least " << kNumReplicas << " devices ("
+                 << device_count() << " available)";
+  }
+
+  constexpr absl::string_view hlo_string = R"hlo(
+      HloModule m, replica_count=2
+      ENTRY test_computation {
+        ROOT rank = s32[] custom-call(),
+          custom_call_target="__xla_test$$public_api_communicator_rank",
+          api_version=API_VERSION_TYPED_FFI
+      }
+    )hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(hlo_string, kNumReplicas));
+  ASSERT_OK_AND_ASSIGN(ExecutionResult execution_result,
+                       ExecuteReplicated(std::move(module),
+                                         /*arguments=*/std::vector<Literal*>(),
+                                         /*run_hlo_passes=*/false));
+  ASSERT_EQ(execution_result.results.size(), kNumReplicas);
+  for (int32_t replica = 0; replica < kNumReplicas; ++replica) {
+    LiteralTestUtil::ExpectR0Equal<int32_t>(kNumReplicas - 1 - replica,
+                                            execution_result.results[replica]);
+  }
+}
+
+TEST_P(CollectiveOpsTestFFI, PublicApiWindow) {
   if (!Capability().IsCuda()) {
     GTEST_SKIP() << "Window peer all-reduce is not implemented for this "
                     "platform";
@@ -1452,7 +1619,7 @@ TEST_F(CollectiveOpsTestFFI, PublicApiWindow) {
   }
 }
 
-TEST_F(CollectiveOpsTestFFI, PublicApiWindowRequiresCommunicatorRequest) {
+TEST_P(CollectiveOpsTestFFI, PublicApiWindowRequiresCommunicatorRequest) {
   if (!Capability().IsCuda()) {
     GTEST_SKIP() << "Window peer all-reduce is not implemented for this "
                     "platform";
@@ -1487,7 +1654,7 @@ TEST_F(CollectiveOpsTestFFI, PublicApiWindowRequiresCommunicatorRequest) {
               ::testing::HasSubstr("request_communicator"));
 }
 
-TEST_F(CollectiveOpsTestFFI, PublicApiRequestWindowRequiresPrepareStage) {
+TEST_P(CollectiveOpsTestFFI, PublicApiRequestWindowRequiresPrepareStage) {
   if (!Capability().IsCuda()) {
     GTEST_SKIP() << "Window peer all-reduce is not implemented for this "
                     "platform";
@@ -1522,7 +1689,7 @@ TEST_F(CollectiveOpsTestFFI, PublicApiRequestWindowRequiresPrepareStage) {
               ::testing::HasSubstr("prepare stage"));
 }
 
-TEST_F(CollectiveOpsTestFFI, PublicApiGetWindowFailsInPrepareStage) {
+TEST_P(CollectiveOpsTestFFI, PublicApiGetWindowFailsInPrepareStage) {
   if (!Capability().IsCuda()) {
     GTEST_SKIP() << "Window peer all-reduce is not implemented for this "
                     "platform";
@@ -1557,7 +1724,7 @@ TEST_F(CollectiveOpsTestFFI, PublicApiGetWindowFailsInPrepareStage) {
               ::testing::HasSubstr("collective memory is acquired"));
 }
 
-TEST_F(CollectiveOpsTestFFI, PublicApiGetWindowUnregisteredBufferIsNotFound) {
+TEST_P(CollectiveOpsTestFFI, PublicApiGetWindowUnregisteredBufferIsNotFound) {
   if (!Capability().IsCuda()) {
     GTEST_SKIP() << "Window peer all-reduce is not implemented for this "
                     "platform";
@@ -1594,7 +1761,7 @@ TEST_F(CollectiveOpsTestFFI, PublicApiGetWindowUnregisteredBufferIsNotFound) {
               ::testing::HasSubstr("No symmetric memory registered"));
 }
 
-TEST_F(CollectiveOpsTestFFI, PublicApiGetWindowReturnsNonZeroOffset) {
+TEST_P(CollectiveOpsTestFFI, PublicApiGetWindowReturnsNonZeroOffset) {
   if (!Capability().IsCuda()) {
     GTEST_SKIP() << "Window peer all-reduce is not implemented for this "
                     "platform";
@@ -1632,8 +1799,16 @@ TEST_F(CollectiveOpsTestFFI, PublicApiGetWindowReturnsNonZeroOffset) {
   ASSERT_EQ(results.size(), kNumReplicas);
 }
 
-class AllReduceTest : public CollectiveOpsTestFFI,
-                      public ::testing::WithParamInterface<absl::string_view> {
+// Parameterized over the kernel variant ("blocked" or "delayed") and over
+// whether symmetric windows are cached on communicators.
+class AllReduceTest : public CollectiveOpsTestFFIBase,
+                      public ::testing::WithParamInterface<
+                          std::tuple<absl::string_view, bool>> {
+ public:
+  AllReduceTest() : CollectiveOpsTestFFIBase(std::get<1>(GetParam())) {}
+
+ protected:
+  static absl::string_view Variant() { return std::get<0>(GetParam()); }
 };
 
 TEST_P(AllReduceTest, DeviceAllReduce) {
@@ -1658,7 +1833,7 @@ TEST_P(AllReduceTest, DeviceAllReduce) {
         ROOT out = u32[] copy(all-reduce)
       }
     )",
-                                            GetParam());
+                                            Variant());
 
   ASSERT_OK_AND_ASSIGN(auto module,
                        ParseAndReturnVerifiedModule(hlo_string, kNumReplicas));
@@ -1701,7 +1876,7 @@ TEST_P(AllReduceTest, PeerAllReduce) {
           api_version=API_VERSION_TYPED_FFI
       }
     )",
-                                            GetParam());
+                                            Variant());
 
   ASSERT_OK_AND_ASSIGN(auto module,
                        ParseAndReturnVerifiedModule(hlo_string, kNumReplicas));
@@ -1745,7 +1920,7 @@ TEST_P(AllReduceTest, SymMulticastAllReduce) {
         ROOT out = u32[] copy(all-reduce)
       }
     )",
-                                            GetParam());
+                                            Variant());
 
   ASSERT_OK_AND_ASSIGN(auto module,
                        ParseAndReturnVerifiedModule(hlo_string, kNumReplicas));
@@ -1789,7 +1964,7 @@ TEST_P(AllReduceTest, SymPeerAllReduce) {
         ROOT out = u32[] copy(all-reduce)
       }
     )",
-                                            GetParam());
+                                            Variant());
 
   ASSERT_OK_AND_ASSIGN(auto module,
                        ParseAndReturnVerifiedModule(hlo_string, kNumReplicas));
@@ -1812,14 +1987,16 @@ TEST_P(AllReduceTest, SymPeerAllReduce) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    AllReduceTests, AllReduceTest, Values("blocked", "delayed"),
-    [](const ::testing::TestParamInfo<absl::string_view>& info) {
-      return std::string(info.param);
+    AllReduceTests, AllReduceTest,
+    Combine(Values("blocked", "delayed"), Bool()),
+    [](const ::testing::TestParamInfo<AllReduceTest::ParamType>& info) {
+      return absl::StrCat(std::get<0>(info.param), "_",
+                          WindowCacheModeName(std::get<1>(info.param)));
     });
 
 // Same as DeviceAllReduce, but uses frontend_attributes to specify memory
 // spaces instead of hardcoded S(7).
-TEST_F(CollectiveOpsTestFFI, DeviceAllReduceWithFrontendAttributes) {
+TEST_P(CollectiveOpsTestFFI, DeviceAllReduceWithFrontendAttributes) {
   if (device_count() < kNumReplicas) {
     GTEST_SKIP() << "Test requires at least " << kNumReplicas << " devices ("
                  << device_count() << " available)";
@@ -1865,7 +2042,7 @@ TEST_F(CollectiveOpsTestFFI, DeviceAllReduceWithFrontendAttributes) {
   }
 }
 
-TEST_F(CollectiveOpsTestFFI, MultiGpuBarrier) {
+TEST_P(CollectiveOpsTestFFI, MultiGpuBarrier) {
   if (device_count() < kNumReplicas) {
     GTEST_SKIP() << "Test requires at least " << kNumReplicas << " devices ("
                  << device_count() << " available)";
@@ -1910,7 +2087,7 @@ TEST_F(CollectiveOpsTestFFI, MultiGpuBarrier) {
 // buffers.
 using StaleSymmetricWindowTest = CollectiveOpsTestFFI;
 
-TEST_F(StaleSymmetricWindowTest, CommandBufferRerecordsAfterCliqueDestroyed) {
+TEST_P(StaleSymmetricWindowTest, CommandBufferRerecordsAfterCliqueDestroyed) {
   if (device_count() < kNumReplicas) {
     GTEST_SKIP() << "Test requires at least " << kNumReplicas << " devices ("
                  << device_count() << " available)";
@@ -2023,5 +2200,10 @@ TEST_F(StaleSymmetricWindowTest, CommandBufferRerecordsAfterCliqueDestroyed) {
     LiteralTestUtil::ExpectR0Equal<uint32_t>(expected, replay[d]);
   }
 }
+
+INSTANTIATE_TEST_SUITE_P(WindowCacheModes, StaleSymmetricWindowTest, Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return WindowCacheModeName(info.param);
+                         });
 
 }  // namespace xla::gpu

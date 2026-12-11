@@ -23,8 +23,10 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/attributes.h"
+#include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/cord.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
@@ -71,7 +73,8 @@ class BasicStringArray final : public RTTIExtends<BasicStringArray, Array> {
   // in `sharding`.
   static absl::StatusOr<tsl::RCReference<BasicStringArray>> Create(
       Client* client, Shape shape, ShardingRef sharding,
-      tsl::Future<Buffers> buffers, OnDoneWithBuffer on_done_with_buffer);
+      tsl::Future<Buffers> buffers, OnDoneWithBuffer on_done_with_buffer,
+      DType dtype);
 
   ~BasicStringArray() override;
 
@@ -94,7 +97,7 @@ class BasicStringArray final : public RTTIExtends<BasicStringArray, Array> {
     return array_spec_.sharding;
   }
 
-  absl::StatusOr<std::shared_ptr<const xla::PjRtLayout>> pjrt_layout()
+  absl_nullable std::shared_ptr<const xla::PjRtLayout> pjrt_layout()
       const override;
   LayoutRef layout() const override;
 
@@ -139,7 +142,7 @@ class BasicStringArray final : public RTTIExtends<BasicStringArray, Array> {
 
   BasicStringArray(Client* client, Shape shape, ShardingRef sharding,
                    tsl::Future<Buffers> buffers, tsl::Future<> ready_future,
-                   OnDoneWithBuffer on_done_with_buffer);
+                   OnDoneWithBuffer on_done_with_buffer, DType dtype);
 
   // Internal implementation of delete.
   void DeleteInternal() ABSL_LOCKS_EXCLUDED(mu_);

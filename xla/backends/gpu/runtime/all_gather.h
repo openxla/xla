@@ -21,11 +21,12 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "llvm/ADT/SmallVector.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/device_assignment.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/xla_data.pb.h"
@@ -43,10 +44,14 @@ std::vector<PrimitiveType> SupportedAllGatherTypes(
 // The number is somewhat arbitrary and should be revisited.
 inline constexpr int64_t kAllGatherMaxBlocksPerGrid = 128;
 
-// Optimal threshold for one-shot all-gather in bytes for the collective kernel,
-// applied to the gathered output buffer size.
-// Base on the experimental results.
-inline constexpr int64_t kMaxAllGatherSizeBytes = 32 * 1024 * 1024;  // 32 MB
+// Maximum gathered output size in bytes for Triton all-gather.
+inline constexpr int64_t kMaxAllGatherSizeBytes = 128 * 1024 * 1024;  // 128 MB
+
+// Synchronization strategy for the Triton all-gather kernel.
+enum class AllGatherStrategy {
+  kOneShot,
+  kTwoShot,
+};
 
 // Maximum number of operands supported by the variadic Triton all-gather
 // kernel.
@@ -57,6 +62,9 @@ inline constexpr int64_t kAllGatherMaxNumOperands = 16;
 struct AllGatherInfo {
   int64_t num_devices;
   int64_t max_output_elements;
+  int64_t num_warps;
+  std::vector<llvm::SmallVector<int64_t>> output_tiles;
+  AllGatherStrategy all_gather_strategy;
 };
 
 // Constructs an AllGatherInfo object for the given all-gather instruction.
@@ -67,18 +75,27 @@ absl::StatusOr<AllGatherInfo> BuildAllGatherInfo(
     const DeviceAssignment* device_assignment);
 
 // Creates a CollectiveKernelSpec describing the resource requirements of a
-// Triton all-gather kernel with N operands. The kernel argument layout matches
-// all-reduce:
+// Triton all-gather kernel with N operands.
+//
+// Kernel argument layout for one-shot (3N + 2 args, matches all-reduce):
 //   [0, N)      local input buffers (kInputBuffer, index i)
-//   [N, 2N)     output buffers (kOutputBuffer, index i)
-//   [2N + i]    remote scratch buffer pointer table of operand i
-//               (kScratchBuffer, index 1 + i)
+//   [N, 2N)     local output buffers (kOutputBuffer, index i)
+//   [2N, 3N)    remote scratch pointer tables (kScratchBuffer, index 1 + i)
 //   [3N]        signal flags (kScratchBuffer, index 0)
 //   [3N + 1]    runtime rank (kRuntimeRank)
-// `scratch_memory_type` is used for all scratch buffers.
+//
+// Kernel argument layout for two-shot (2N + 2 args, no scratch buffers):
+//   [0, N)      local input buffers (kInputBuffer, index i)
+//   [N, 2N)     remote output pointer tables (kOutputBuffer, index i)
+//   [2N]        signal flags (kScratchBuffer, index 0)
+//   [2N + 1]    runtime rank (kRuntimeRank)
+//
+// `symmetric_memory_type` is used for collective symmetric buffers (signal
+// flags, plus remote scratch buffers for one-shot or output buffers for
+// two-shot).
 absl::StatusOr<CollectiveKernelSpec> CreateAllGatherKernelSpec(
     const HloInstruction* instr, const LaunchDimensions& launch_dimensions,
-    SymmetricMemoryType scratch_memory_type);
+    SymmetricMemoryType symmetric_memory_type);
 
 }  // namespace xla::gpu
 

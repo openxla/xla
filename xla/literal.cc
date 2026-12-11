@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/literal.h"
 
 #include <algorithm>
+#include <bit>
 #include <climits>
 #include <complex>
 #include <cstdint>
@@ -75,7 +76,7 @@ namespace {
 using absl::StrCat;
 using primitive_util::NativeTypeOf;
 
-constexpr bool kLittleEndian = __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__;
+constexpr bool kLittleEndian = std::endian::native == std::endian::little;
 
 // Converts between little and big endian.
 //
@@ -100,14 +101,15 @@ bool LiteralProtoHasValues(const LiteralProto& proto) {
          proto.s64s_size() || !proto.u1s().empty() || !proto.u2s().empty() ||
          !proto.u4s().empty() || !proto.u8s().empty() ||
          !proto.u16s().empty() || proto.u32s_size() || proto.u64s_size() ||
-         !proto.f4e2m1fns().empty() || !proto.f8e8m0fnus().empty() ||
+         !proto.f4e2m1fns().empty() || !proto.f6e3m2fns().empty() ||
+         !proto.f6e2m3fns().empty() || !proto.f8e8m0fnus().empty() ||
          !proto.f8e5m2s().empty() || !proto.f8e4m3s().empty() ||
          !proto.f8e4m3fns().empty() || !proto.f8e4m3b11fnuzs().empty() ||
          !proto.f8e5m2fnuzs().empty() || !proto.f8e4m3fnuzs().empty() ||
-         !proto.f8e3m4s().empty() || !proto.f16s().empty() ||
-         !proto.bf16s().empty() || proto.f32s_size() || proto.f64s_size() ||
-         proto.c64s_size() || proto.c128s_size() || proto.preds_size() ||
-         proto.tuple_literals_size();
+         !proto.f8e3m4s().empty() || !proto.f8e5m3fnus().empty() ||
+         !proto.f16s().empty() || !proto.bf16s().empty() || proto.f32s_size() ||
+         proto.f64s_size() || proto.c64s_size() || proto.c128s_size() ||
+         proto.preds_size() || proto.tuple_literals_size();
 }
 
 // Lazy getter for the interned scalar shape in static storage. We reuse this
@@ -1842,9 +1844,14 @@ void LiteralBase::EachCellAsString(
 
 namespace {
 
+template <typename NativeSrcT>
+using ConvertSrcStorageType =
+    std::conditional_t<std::is_same_v<NativeSrcT, bool>, uint8_t, NativeSrcT>;
+
 template <typename NativeSrcT, typename NativeDestT>
-void ConvertBetweenNativeTypes(absl::Span<const NativeSrcT> src_data,
-                               void* dst_base) {
+void ConvertBetweenNativeTypes(
+    absl::Span<const ConvertSrcStorageType<NativeSrcT>> src_data,
+    void* dst_base) {
   static_assert(!std::is_same_v<NativeSrcT, NativeDestT>);
   auto converter = [](NativeSrcT src) -> NativeDestT {
     // C++ [conv.bool]p1:
@@ -1895,8 +1902,14 @@ void ConvertBetweenNativeTypes(absl::Span<const NativeSrcT> src_data,
   };
 
   NativeDestT* dest_data = static_cast<NativeDestT*>(dst_base);
-  for (const NativeSrcT& src : src_data) {
-    *(dest_data++) = converter(src);
+  for (const ConvertSrcStorageType<NativeSrcT>& raw_src : src_data) {
+    if constexpr (std::is_same_v<NativeSrcT, bool>) {
+      // Normalize raw PRED bytes (e.g., from bitcast-convert) before converting
+      // so we never load a non-{0, 1} byte as a C++ bool.
+      *(dest_data++) = converter(raw_src != 0);
+    } else {
+      *(dest_data++) = converter(raw_src);
+    }
   }
 }
 
@@ -1906,8 +1919,14 @@ absl::Status ConvertIfDestTypeMatches(const LiteralBase& src_literal,
   DCHECK(dst_literal.shape().IsArray());
   using NativeSrcT = NativeTypeOf<kSrcType>;
   // Pass raw data Span/pointers to called template methods to avoid duplicating
-  // the Literal method calls to many time which hurts code size.
-  auto src_data = src_literal.data<NativeSrcT>();
+  // the Literal method calls too many times, which hurts code size.
+  absl::Span<const ConvertSrcStorageType<NativeSrcT>> src_data = [&]() {
+    if constexpr (kSrcType == PRED) {
+      return RawData<uint8_t>(src_literal);
+    } else {
+      return src_literal.data<NativeSrcT>();
+    }
+  }();
   void* dst_base = dst_literal.untyped_data();
   DCHECK_EQ(src_data.size(), dst_literal.element_count());
   return primitive_util::ArrayTypeSwitch(
@@ -1960,6 +1979,26 @@ absl::StatusOr<Literal> ConvertSwitch(const LiteralBase& literal,
 absl::StatusOr<Literal> LiteralBase::Convert(
     PrimitiveType primitive_dest_type) const {
   return ConvertSwitch(*this, primitive_dest_type);
+}
+
+bool LiteralBase::IsLosslesslyConvertibleTo(
+    PrimitiveType primitive_dest_type) const {
+  if (!shape().IsArray()) {
+    return false;
+  }
+  PrimitiveType orig_type = shape().element_type();
+  if (orig_type == primitive_dest_type) {
+    return true;
+  }
+  absl::StatusOr<Literal> converted = Convert(primitive_dest_type);
+  if (!converted.ok()) {
+    return false;
+  }
+  absl::StatusOr<Literal> roundtripped = converted->Convert(orig_type);
+  if (!roundtripped.ok()) {
+    return false;
+  }
+  return *this == *roundtripped;
 }
 
 absl::StatusOr<Literal> LiteralBase::BitcastConvert(
@@ -2280,6 +2319,8 @@ template <>
 inline constexpr bool is_padding_free_v<tsl::float8_e4m3fnuz> = true;
 template <>
 inline constexpr bool is_padding_free_v<tsl::float8_e3m4> = true;
+template <>
+inline constexpr bool is_padding_free_v<tsl::float8_e5m3fnu> = true;
 template <>
 inline constexpr bool is_padding_free_v<tsl::float8_e8m0fnu> = true;
 
@@ -2667,6 +2708,18 @@ void LiteralBase::Piece::WriteToProto(LiteralProto* proto) const {
                           data<tsl::float4_e2m1fn>().data()),
                       size_bytes_dense());
       break;
+    case F6E3M2FN:
+      *proto->mutable_f6e3m2fns() =
+          std::string(tsl::safe_reinterpret_cast<const char*>(
+                          data<tsl::float6_e3m2fn>().data()),
+                      size_bytes_dense());
+      break;
+    case F6E2M3FN:
+      *proto->mutable_f6e2m3fns() =
+          std::string(tsl::safe_reinterpret_cast<const char*>(
+                          data<tsl::float6_e2m3fn>().data()),
+                      size_bytes_dense());
+      break;
     case F8E5M2:
       *proto->mutable_f8e5m2s() =
           std::string(tsl::safe_reinterpret_cast<const char*>(
@@ -2707,6 +2760,12 @@ void LiteralBase::Piece::WriteToProto(LiteralProto* proto) const {
       *proto->mutable_f8e3m4s() =
           std::string(tsl::safe_reinterpret_cast<const char*>(
                           data<tsl::float8_e3m4>().data()),
+                      size_bytes_dense());
+      break;
+    case F8E5M3FNU:
+      *proto->mutable_f8e5m3fnus() =
+          std::string(tsl::safe_reinterpret_cast<const char*>(
+                          data<tsl::float8_e5m3fnu>().data()),
                       size_bytes_dense());
       break;
     case F8E8M0FNU:
@@ -2894,6 +2953,18 @@ absl::Status LiteralBase::Piece::CopyFromProto(const LiteralProto& proto) {
       memcpy(untyped_data(), s.data(), s.size());
       break;
     }
+    case F6E3M2FN: {
+      const std::string& s(proto.f6e3m2fns());
+      TF_RET_CHECK(s.size() == size_bytes_dense());
+      memcpy(untyped_data(), s.data(), s.size());
+      break;
+    }
+    case F6E2M3FN: {
+      const std::string& s(proto.f6e2m3fns());
+      TF_RET_CHECK(s.size() == size_bytes_dense());
+      memcpy(untyped_data(), s.data(), s.size());
+      break;
+    }
     case F8E5M2: {
       const std::string& s(proto.f8e5m2s());
       TF_RET_CHECK(data<tsl::float8_e5m2>().size() * sizeof(tsl::float8_e5m2) ==
@@ -2943,6 +3014,14 @@ absl::Status LiteralBase::Piece::CopyFromProto(const LiteralProto& proto) {
     case F8E3M4: {
       const std::string& s(proto.f8e3m4s());
       TF_RET_CHECK(data<tsl::float8_e3m4>().size() * sizeof(tsl::float8_e3m4) ==
+                   s.size());
+      memcpy(untyped_data(), s.data(), s.size());
+      break;
+    }
+    case F8E5M3FNU: {
+      const std::string& s(proto.f8e5m3fnus());
+      TF_RET_CHECK(data<tsl::float8_e5m3fnu>().size() *
+                       sizeof(tsl::float8_e5m3fnu) ==
                    s.size());
       memcpy(untyped_data(), s.data(), s.size());
       break;

@@ -32,6 +32,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/tests/gpu_pjrt_codegen_test.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -40,7 +41,6 @@ limitations under the License.
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/launch_dim.h"
@@ -315,13 +315,23 @@ TEST_F(PadToStaticTest, VerifySubByteS4LlvmIr) {
     }
   )hlo";
   EXPECT_OK(CompileAndVerifyIr(kHlo,
-                               R"(
+                               IsBuiltWithRocm() ? R"(
     CHECK-LABEL: @pts(
     CHECK: ptrtoint ptr
     CHECK: add i64 %{{.*}}, 3
     CHECK: load i32, ptr %{{.*}}, align 1
     CHECK: store i32
-    CHECK: cmpxchg ptr
+    CHECK: load atomic i32, ptr %[[ELEM_ADDR:.*]] syncscope("agent-one-as") monotonic, align 4
+    CHECK: cmpxchg ptr %[[ELEM_ADDR]], i32 %{{.*}}, i32 %{{.*}} syncscope("agent-one-as") monotonic monotonic
+  )"
+                                                 : R"(
+    CHECK-LABEL: @pts(
+    CHECK: ptrtoint ptr
+    CHECK: add i64 %{{.*}}, 3
+    CHECK: load i32, ptr %{{.*}}, align 1
+    CHECK: store i32
+    CHECK: load atomic i32, ptr %[[ELEM_ADDR:.*]] unordered, align 4
+    CHECK: cmpxchg ptr %[[ELEM_ADDR]], i32 %{{.*}}, i32 %{{.*}} monotonic monotonic
   )",
                                /*match_optimized_ir=*/false,
                                /*run_optimization_passes=*/false));

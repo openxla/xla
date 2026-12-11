@@ -29,22 +29,24 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/command_state.h"
 #include "xla/backends/gpu/runtime/device_to_device_copy_thunk.h"
 #include "xla/backends/gpu/runtime/execution_stream_id.h"
+#include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/memset_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/backends/gpu/runtime/thunk_id.h"
 #include "xla/backends/gpu/runtime/thunk_test_utils.h"
 #include "xla/debug_options_flags.h"
 #include "xla/executable_run_options.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
-#include "xla/service/gpu/gpu_executable.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/service_executable_run_options.h"
@@ -60,9 +62,13 @@ limitations under the License.
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/stream_executor/stream_executor_address_allocator.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
 namespace {
+
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
 
 class RecordingThunk : public Thunk {
  public:
@@ -345,6 +351,7 @@ TEST(AsyncThunkTest, LocalityDomainStreamSelection) {
   ThunkSequence nested = ThunkSequence::Of<RecordingThunk>(&executed_stream);
   AsyncStartThunk start(std::move(info), LocalityDomainStreamId(3),
                         std::move(nested), /*devices_per_host=*/1);
+  AsyncDoneThunk done(Thunk::ThunkInfo(), start.async_execution());
 
   se::StreamExecutorAddressAllocator allocator(executor);
   BufferAllocations allocations({}, 0, &allocator);
@@ -356,7 +363,34 @@ TEST(AsyncThunkTest, LocalityDomainStreamSelection) {
   Thunk::ExecuteParams params = thunk_params.ExecuteParams();
 
   ASSERT_OK(start.ExecuteOnStream(params));
+  ASSERT_OK(done.ExecuteOnStream(params));
   EXPECT_EQ(executed_stream, locality_stream.get());
+}
+
+TEST(AsyncThunkTest, LocalityDomainPrepareRejectsCommunicationThunks) {
+  ASSERT_OK_AND_ASSIGN(auto executor, CreateExecutor());
+  se::StreamExecutorAddressAllocator allocator(executor);
+  BufferAllocations allocations({}, 0, &allocator);
+  TestThunkParams thunk_params(executor, &allocations);
+  Thunk::PrepareParams params = thunk_params.PrepareParams();
+
+  se::Stream* executed_stream = nullptr;
+  AsyncStartThunk compute_only(
+      Thunk::ThunkInfo(), LocalityDomainStreamId(0),
+      ThunkSequence::Of<RecordingThunk>(&executed_stream),
+      /*devices_per_host=*/1);
+  ASSERT_OK(compute_only.Prepare(params));
+
+  ThunkSequence nested;
+  nested.push_back(std::make_unique<AsyncStartThunk>(
+      Thunk::ThunkInfo(), CommunicationStreamId(0), ThunkSequence{},
+      /*devices_per_host=*/1));
+  AsyncStartThunk with_communication(Thunk::ThunkInfo(),
+                                     LocalityDomainStreamId(0),
+                                     std::move(nested), /*devices_per_host=*/1);
+  EXPECT_THAT(with_communication.Prepare(params),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("unsupported communication thunk")));
 }
 
 TEST(AsyncThunkTest,

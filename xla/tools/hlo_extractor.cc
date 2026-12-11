@@ -17,9 +17,9 @@ limitations under the License.
 
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
+#include "xla/hlo/transforms/call_inliner.h"
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
-#include "xla/service/call_inliner.h"
 #include "xla/tsl/platform/errors.h"
 
 #ifndef _WIN32
@@ -409,7 +409,7 @@ void ComputeBoundary(const HloInstruction* root, int64_t limit,
       continue;
     }
     for (const HloInstruction* operand : hlo->operands()) {
-      if (visited.count(operand)) {
+      if (visited.contains(operand)) {
         continue;
       }
       const bool in_same_async_chain =

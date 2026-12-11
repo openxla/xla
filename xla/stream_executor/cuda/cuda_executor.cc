@@ -22,12 +22,17 @@ limitations under the License.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <variant>
+
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 #include "absl/algorithm/container.h"
 #include "absl/base/call_once.h"
@@ -37,7 +42,6 @@ limitations under the License.
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
-#include "absl/numeric/int128.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -56,7 +60,6 @@ limitations under the License.
 #include "third_party/gpus/cuda/include/cuda_runtime_api.h"
 #include "third_party/gpus/cuda/include/driver_types.h"
 #include "third_party/gpus/cuda/nvml/include/nvml.h"
-#include "tsl/platform/fingerprint.h"
 #include "tsl/platform/numa.h"
 #include "tsl/platform/numbers.h"
 #include "xla/backends/gpu/collectives/gpu_collectives.h"
@@ -95,6 +98,7 @@ limitations under the License.
 #include "xla/stream_executor/generic_memory_allocator.h"
 #include "xla/stream_executor/gpu/context.h"
 #include "xla/stream_executor/gpu/core_info.h"
+#include "xla/stream_executor/gpu/dma_buf.h"
 #include "xla/stream_executor/gpu/gpu_executor.h"
 #include "xla/stream_executor/gpu/multicast_memory.h"
 #include "xla/stream_executor/gpu/read_numa_node.h"
@@ -611,11 +615,12 @@ class ScopedPushContext final {
   absl::Status status_;
 };
 
-// If true, host memory is registered in a context shared by all executors (see
-// GetHostMemoryRegisterContext) instead of the primary contexts. Off by
-// default: the shared context costs device memory (a few hundred MiB), and it's
-// only needed to avoid deadlocks when host memory is unregistered while
-// collectives are in flight.
+// If true (the default), host memory is registered in a context shared by all
+// executors (see GetHostMemoryRegisterContext) instead of the primary contexts.
+// This avoids deadlocks when host memory is unregistered while collectives are
+// in flight. The shared context costs device memory (about 400 MiB on the
+// device it's created on), so set this to false to register host memory in
+// the primary contexts instead.
 constexpr absl::string_view kRegisterHostMemoryInSharedContextEnvVar =
     "XLA_CUDA_REGISTER_HOST_MEMORY_IN_SHARED_CONTEXT";
 
@@ -668,12 +673,12 @@ absl::StatusOr<CUcontext> CreateHostMemoryRegisterContext(CUdevice device) {
 // Returns the context that host memory is registered in, or nullptr to register
 // it in the calling executor's primary context.
 //
-// If kRegisterHostMemoryInSharedContextEnvVar is set, the first call creates
-// the shared context, which all executors then use for the life of the process.
-// One context is enough: the memory is registered as portable, so every context
-// treats it as pinned, and unregistering it only waits for the shared context,
-// whichever context the caller has current. If the shared context can't be
-// created, all executors use their primary contexts.
+// Unless kRegisterHostMemoryInSharedContextEnvVar is false, the first call
+// creates the shared context, which all executors then use for the life of the
+// process. One context is enough: the memory is registered as portable, so
+// every context treats it as pinned, and unregistering it only waits for the
+// shared context, whichever context the caller has current. If the shared
+// context can't be created, all executors use their primary contexts.
 //
 // The shared context is created on `device`, the device of the executor making
 // the first call. In PjRt that is always the client's first device, since
@@ -683,14 +688,13 @@ absl::StatusOr<CUcontext> CreateHostMemoryRegisterContext(CUdevice device) {
 // never a GPU that this process doesn't use.
 CUcontext GetHostMemoryRegisterContext(CUdevice device) {
   static const CUcontext context = [device]() -> CUcontext {
-    bool enabled = false;
+    bool enabled = true;
     if (absl::Status status =
             tsl::ReadBoolFromEnvVar(kRegisterHostMemoryInSharedContextEnvVar,
-                                    /*default_val=*/false, &enabled);
+                                    /*default_val=*/true, &enabled);
         !status.ok()) {
       LOG(WARNING) << "Ignoring " << kRegisterHostMemoryInSharedContextEnvVar
                    << ": " << status;
-      return nullptr;
     }
     if (!enabled) {
       return nullptr;
@@ -758,6 +762,38 @@ absl::StatusOr<bool> IsMulticastSupported(CUdevice device) {
       cuDeviceGetAttribute(&is_multicast_supported,
                            CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED, device)));
   return is_multicast_supported;
+}
+
+absl::StatusOr<bool> IsDmaBufSupported(CUdevice device) {
+#if defined(__linux__)
+  constexpr bool kIsLinux = true;
+#else
+  constexpr bool kIsLinux = false;
+#endif
+  if constexpr (!kIsLinux) {
+    return false;
+  }
+  int is_supported = 0;
+  CUresult result = cuDeviceGetAttribute(
+      &is_supported, CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, device);
+  if (result == CUDA_ERROR_NOT_SUPPORTED ||
+      result == CUDA_ERROR_INVALID_VALUE) {
+    return false;
+  }
+  ABSL_RETURN_IF_ERROR(cuda::ToStatus(result));
+  return is_supported != 0;
+}
+
+absl::StatusOr<uint64_t> GetHostPageSize() {
+#if defined(__linux__)
+  const int64_t page_size_raw = sysconf(_SC_PAGESIZE);
+  if (page_size_raw <= 0) {
+    return absl::InternalError("Failed to query host page size.");
+  }
+  return static_cast<uint64_t>(page_size_raw);
+#else
+  return absl::UnimplementedError("dma-buf export is only supported on Linux.");
+#endif
 }
 
 absl::StatusOr<CUmulticastObjectProp> CreateMulticastObjectProperties(
@@ -1144,6 +1180,48 @@ absl::StatusOr<DeviceAddressBase> CudaExecutor::ImportFabricHandle(
       handle));
 }
 
+absl::StatusOr<DmaBuf> CudaExecutor::ExportDmaBuf(
+    const DeviceAddressBase& address) const {
+  if (!is_dma_buf_supported_) {
+    return absl::UnimplementedError(
+        "dma-buf export is not supported on this CUDA device.");
+  }
+  if (address.opaque() == nullptr || address.size() == 0) {
+    return absl::InvalidArgumentError(
+        "Cannot export dma-buf for empty device address range.");
+  }
+
+  ABSL_ASSIGN_OR_RETURN(const uint64_t page_size, GetHostPageSize());
+  const uint64_t addr =
+      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(address.opaque()));
+  const uint64_t aligned_addr = xla::RoundDownTo<uint64_t>(addr, page_size);
+  const uint64_t offset = addr - aligned_addr;
+  if (address.size() >
+      std::numeric_limits<uint64_t>::max() - offset - (page_size - 1)) {
+    return absl::InvalidArgumentError("Device address range size overflow.");
+  }
+  const uint64_t aligned_size =
+      xla::RoundUpTo<uint64_t>(offset + address.size(), page_size);
+
+  ScopedActivateContext activation(cuda_context_);
+  int fd = -1;
+  CUresult result = cuMemGetHandleForAddressRange(
+      &fd, static_cast<CUdeviceptr>(aligned_addr), aligned_size,
+      CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, /*flags=*/0);
+  if (result == CUDA_ERROR_NOT_SUPPORTED) {
+    return absl::UnimplementedError(
+        absl::StrCat("cuMemGetHandleForAddressRange not supported: ",
+                     cuda::ToStatus(result).message()));
+  }
+  if (result == CUDA_ERROR_INVALID_VALUE) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("cuMemGetHandleForAddressRange invalid value: ",
+                     cuda::ToStatus(result).message()));
+  }
+  ABSL_RETURN_IF_ERROR(cuda::ToStatus(result));
+  return DmaBuf(fd, offset, aligned_size);
+}
+
 absl::StatusOr<std::unique_ptr<MemoryAllocator>>
 CudaExecutor::CreateMemoryAllocator(MemorySpace type) {
   if (type == MemorySpace::kUnified) {
@@ -1218,6 +1296,7 @@ absl::Status CudaExecutor::Init() {
   }
 
   ABSL_ASSIGN_OR_RETURN(is_multicast_supported_, IsMulticastSupported(device_));
+  ABSL_ASSIGN_OR_RETURN(is_dma_buf_supported_, IsDmaBufSupported(device_));
   ABSL_ASSIGN_OR_RETURN(CudaContext * context,
                         CudaContext::Create(device_ordinal(), device_));
   cuda_context_ = context;
@@ -1508,9 +1587,6 @@ absl::Status CudaExecutor::UpdateMaxDynamicSharedMemoryBytes(
                            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                            shared_memory_bytes),
         "Failed to set CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES"));
-    ABSL_RETURN_IF_ERROR(cuda::ToStatus(
-        cuFuncSetCacheConfig(gpu_function, CU_FUNC_CACHE_PREFER_SHARED),
-        "Failed to set CU_FUNC_CACHE_PREFER_SHARED"));
     *current_max_bytes = shared_memory_bytes;
   }
   return absl::OkStatus();
@@ -1539,68 +1615,6 @@ absl::StatusOr<ModuleHandle> CudaExecutor::LoadModule(
 bool CudaExecutor::UnloadModule(ModuleHandle module_handle) {
   absl::MutexLock lock{in_memory_modules_mu_};
   return UnloadGpuBinary(module_handle);
-}
-
-namespace {
-absl::uint128 Fingerprint128(const absl::string_view s) {
-  auto fp = tsl::Fingerprint128(s);
-  return absl::MakeUint128(fp.high64, fp.low64);
-}
-
-}  // namespace
-
-absl::StatusOr<std::shared_ptr<DeviceAddressBase>>
-CudaExecutor::CreateOrShareConstant(Stream* stream,
-                                    absl::Span<const uint8_t> content) {
-  absl::MutexLock lock{shared_constants_mu_};
-  // We assume all constants are uniquely identified by this hash. In the
-  // (highly unlikely) event of a hash collision, the program will likely crash
-  // (because the cached constant that will be returned by mistake is unlikely
-  // to have the correct size).
-  absl::uint128 fingerprint = Fingerprint128(absl::string_view(
-      reinterpret_cast<const char*>(content.data()), content.size()));
-  // Must insert nullptr first to get an iterator to the insertion point.
-  auto insert_result = shared_constants_.insert(
-      {fingerprint, std::weak_ptr<DeviceAddressBase>()});
-  auto it = insert_result.first;
-  bool was_already_in_cache = !insert_result.second;
-  std::shared_ptr<DeviceAddressBase> shared_constant;
-
-  if (was_already_in_cache) {
-    shared_constant = it->second.lock();
-  }
-
-  if (shared_constant == nullptr) {
-    // Either the constant wasn't found in the cache, or it was but its
-    // weak_ptr had expired.
-    auto new_constant = std::make_unique<DeviceAddressBase>(
-        Allocate(content.size(), /*memory_space=*/0));
-    if (new_constant->opaque() == nullptr) {
-      return absl::InternalError(absl::StrFormat(
-          "Failed to allocate %d bytes for new constant", content.size()));
-    }
-
-    ABSL_RETURN_IF_ERROR(
-        stream->Memcpy(new_constant.get(), content.data(), content.size()));
-    absl::Status status = stream->BlockHostUntilDone();
-    if (!status.ok()) {
-      Deallocate(new_constant.get());
-      status.Update(absl::InternalError(absl::StrFormat(
-          "Memcpy to device address %p failed", new_constant->opaque())));
-      return status;
-    }
-
-    // Capturing 'this' in the custom deleter means this executor must
-    // outlive all shared uses of this constant.
-    shared_constant = std::shared_ptr<DeviceAddressBase>(
-        new_constant.release(), [this](DeviceAddressBase* p) {
-          Deallocate(p);
-          delete p;
-        });
-    it->second = std::weak_ptr<DeviceAddressBase>(shared_constant);
-  }
-
-  return shared_constant;
 }
 
 DeviceAddressBase CudaExecutor::AllocateAndTrack(MemoryAllocator& allocator,
@@ -1895,8 +1909,9 @@ absl::StatusOr<std::unique_ptr<Stream>> CudaExecutor::CreateStream(
 
 absl::StatusOr<std::unique_ptr<CudaStream>> CudaExecutor::CreateStream(
     std::optional<std::variant<StreamPriority, int>> priority,
-    CudaStreamType type) {
-  ABSL_ASSIGN_OR_RETURN(auto stream, CudaStream::Create(this, priority, type));
+    CudaStreamType type, const GreenContext* green_context) {
+  ABSL_ASSIGN_OR_RETURN(
+      auto stream, CudaStream::Create(this, priority, type, green_context));
   absl::MutexLock l(alive_gpu_streams_mu_);
   alive_gpu_streams_[stream->stream_handle()] = stream.get();
   return std::move(stream);

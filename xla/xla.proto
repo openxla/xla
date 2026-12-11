@@ -18,7 +18,7 @@ syntax = "proto3";
 package xla;
 
 import "google/protobuf/any.proto";
-import "xla/backends/autotuner/backends.proto";
+import "xla/backends/core/autotuner/backends.proto";
 import "xla/service/hlo.proto";
 import "xla/xla_data.proto";
 
@@ -250,6 +250,10 @@ message DebugOptions {
   // XLA:CPU optimization preset.
   optional CpuOptPreset xla_cpu_opt_preset = 467;
 
+  // When true, XLA:CPU bundles all compiled kernels into a single shared
+  // object.
+  optional bool xla_cpu_aot_emit_shared_object = 594;
+
   // The number of seconds to wait before terminating a rendezvous call
   optional int32 xla_cpu_collective_call_terminate_timeout_seconds = 417;
 
@@ -260,8 +264,9 @@ message DebugOptions {
   // The number of seconds to wait before terminating a collective.
   optional int32 xla_cpu_collective_timeout_seconds = 438;
 
-  // Use region analysis in copy insertion pass.
-  optional bool xla_cpu_copy_insertion_use_region_analysis = 337;
+  // DEPRECATED: region analysis is always used in copy insertion.
+  optional bool xla_cpu_copy_insertion_use_region_analysis = 337
+      [deprecated = true];
 
   // Sets how often we verify the emitted modules. Higher "levels mean
   // more frequent verification. Currently supported: 0, 1.
@@ -501,9 +506,9 @@ message DebugOptions {
     CUDNN_DEVICELESS_COMPILATION_ALWAYS = 3;
   }
 
-  // Controls CUB sort behavior during deviceless GPU compilation. CUB sort
-  // needs a scratch buffer whose size is usually queried from a live device.
-  // Deviceless compilation relies on pre-computed lookups instead.
+  // Deprecated: CUDA CUB sort scratch sizing is now computed in pure C++ from
+  // the target compute capability without lookup tables, so DevicelessCubMode
+  // and xla_gpu_deviceless_cub_mode are no-ops.
   enum DevicelessCubMode {
     DEVICELESS_CUB_UNSET = 0;
     // Disable CUB rewrites entirely in deviceless mode; fallback to slower
@@ -559,7 +564,11 @@ message DebugOptions {
   optional CudnnDevicelessCompilationMode
       xla_gpu_cudnn_deviceless_compilation_mode = 505;
 
-  optional DevicelessCubMode xla_gpu_deviceless_cub_mode = 483;
+  // Deprecated: CUDA CUB sort scratch sizing is now computed in pure C++ from
+  // the target compute capability without lookup tables, so this option is a
+  // no-op.
+  optional DevicelessCubMode xla_gpu_deviceless_cub_mode = 483
+      [deprecated = true];
 
   // Limits the thunk buffer debug instrumentation to specific thunks.
   optional ThunkBufferDebugFilter
@@ -670,8 +679,14 @@ message DebugOptions {
   // Default: 0 (use library default).
   optional int64 xla_gpu_blas_max_algorithms = 523;
 
-  // If true, each fusion instruction will have a cost model runtime estimate in
-  // backend config after compilation.
+  // If true, record cost model estimates in the compiled HLO:
+  // - each fusion instruction gets cost model runtime estimates in the
+  //   `reification_cost` field of its backend config;
+  // - each instruction scheduled by the latency hiding scheduler gets the cost
+  //   estimate that the scheduler used, and the estimator that produced it, in
+  //   the `scheduler_cost_us` and `scheduler_cost_source` fields of its
+  //   metadata (which, unlike the backend config, every instruction has and
+  //   fingerprints ignore).
   optional bool xla_gpu_collect_cost_model_stats = 240;
 
   // Maximum number of instructions to be combined in collective combiners.
@@ -713,10 +728,13 @@ message DebugOptions {
   // in the CollectivesRegistry.
   optional string xla_gpu_collectives_implementation = 468;
 
-  // With COLLECTIVES in `xla_gpu_enable_command_buffer` and the SKIP_TEMP or
-  // SKIP_PROFILED update mode, keeps buffers of collectives that may be
-  // recorded into command buffers out of output allocations, so the
-  // collectives are not re-recorded on every execution. Costs temp memory.
+  // Keeps buffers of collectives that may be recorded into command buffers out
+  // of output allocations, so the collectives are not re-recorded on every
+  // execution. Costs temp memory.
+  // When not set, it is enabled automatically if COLLECTIVES is in
+  // `xla_gpu_enable_command_buffer` and the update mode is SKIP_TEMP or
+  // SKIP_PROFILED, and disabled otherwise. An explicit value always takes
+  // priority in every configuration.
   optional bool xla_gpu_command_buffer_keep_collectives_out_of_outputs = 572;
 
   optional CommandBufferSchedulingMode xla_gpu_command_buffer_scheduling_mode =
@@ -730,7 +748,9 @@ message DebugOptions {
   // See CommandBufferUpdateMode for details.
   optional CommandBufferUpdateMode xla_gpu_command_buffer_update_mode = 469;
 
-  optional bool xla_gpu_copy_insertion_use_region_analysis = 236;
+  // DEPRECATED: region analysis is always used in copy insertion.
+  optional bool xla_gpu_copy_insertion_use_region_analysis = 236
+      [deprecated = true];
 
   // Crashes the program when any kind of verification fails, instead of just
   // logging the failures. One example is cross checking of convolution results
@@ -760,6 +780,8 @@ message DebugOptions {
   // Limit for the number of kernel configurations (plans) to use during
   // autotuning of cuDNN GEMM fusions. The more - the slower the autotuning
   // but potentially higher the performance.
+  // TODO(b/593053204): Rename to xla_gpu_cudnn_max_plans; this limit applies to
+  // all cuDNN fusions (GEMM, convolution, and others), not only GEMMs.
   optional int32 xla_gpu_cudnn_gemm_max_plans = 318;
 
   // Allows using the dot precision algorithm `ALG_DOT_BF16_BF16_F32 for f32 dot
@@ -770,6 +792,11 @@ message DebugOptions {
   // we expect this to change at a later point.
   optional bool xla_gpu_default_to_alg_dot_bf16_bf16_f32 = 441;
 
+  // Internal indicator set to true when
+  // --xla_gpu_default_to_alg_dot_bf16_bf16_f32 is explicitly passed via XLA
+  // flags.
+  optional bool xla_gpu_unsupported_explicit_bf16_default = 589;
+
   // Guarantees run-to-run determinism.
   // This flag disables autotuning and selects the first __valid__ autotune
   // config.
@@ -779,6 +806,10 @@ message DebugOptions {
 
   // If set to true XLA:GPU invokes `ptxas` with -O0 (default is -O3).
   optional bool xla_gpu_disable_gpuasm_optimizations = 103;
+
+  // Layout normalization is being removed from XLA:GPU. This flag is for
+  // development only: XLA may fail or produce suboptimal code when it is set.
+  optional bool xla_gpu_disable_layout_normalization = 592;
 
   // DotMerger pass threshold size to be used in MB.
   // This pass merges dots that are too small to achieve good occupancy with
@@ -988,6 +1019,23 @@ message DebugOptions {
   // time running on the device.
   optional string xla_gpu_device_execution_terminate_timeout = 553;
 
+  // Time duration to wait before logging a warning (and progress-tracker dump,
+  // if enabled) that a single host-side XLA:GPU execution has not finished.
+  // Does not terminate the process.
+  //
+  // Uses the same duration string format as
+  // xla_gpu_execution_terminate_timeout. Empty or "inf" disables the warning.
+  optional string xla_gpu_execution_warn_stuck_timeout = 585;
+
+  // Time duration to wait before logging a warning (and progress-tracker dump,
+  // if enabled) that enqueued XLA:GPU device work has not completed after host
+  // dispatch. Does not terminate the process.
+  //
+  // Uses the same duration string format as
+  // xla_gpu_device_execution_terminate_timeout. Empty or "inf" disables the
+  // warning.
+  optional string xla_gpu_device_execution_warn_stuck_timeout = 586;
+
   optional bool xla_gpu_exhaustive_tiling_search = 219;
 
   // If true, autotune all fusions with block level emitter.
@@ -1127,10 +1175,6 @@ message DebugOptions {
   // the heuristic.
   optional int32 xla_gpu_experimental_force_split_k = 472;
 
-  // Enable GEMM fusion v2 pass for building Triton fusions.
-  // TODO(b/487920266): Remove this flag entirely.
-  optional bool xla_gpu_experimental_gemm_fusion_v2 = 475 [deprecated = true];
-
   // Controls max unroll factor on Blackwell architectures. This is also
   // guarded with a heuristic, but the heuristic is not perfect, so changing
   // this flag can cause both performance improvements and performance
@@ -1140,6 +1184,11 @@ message DebugOptions {
   // Register NCCL windows with NCCL_WIN_COLL_SYMMETRIC instead of
   // NCCL_WIN_DEFAULT.
   optional bool xla_gpu_experimental_nccl_window_symmetric = 561;
+
+  // Cache NCCL symmetric windows on the GPU communicator, registered once for
+  // the whole underlying device allocation, instead of per executable and per
+  // buffer.
+  optional bool xla_gpu_experimental_cache_nccl_window_in_communicator = 590;
 
   // For sub-byte dot operands, layout them along contracting dimensions.
   optional bool xla_gpu_experimental_pack_dot_operands_along_k_dimension = 362;
@@ -1200,6 +1249,11 @@ message DebugOptions {
   // flags or deviceless cudnn compilation works by default.
   optional bool
       xla_gpu_experimental_use_autotune_cache_also_for_deterministic_ops = 566;
+
+  // If true, lower supported kRaggedDot ops not handled by cuDNN or hipBLASLt
+  // through the experimental Triton (XTile) backend instead of expanding them
+  // to dense dots.
+  optional bool xla_gpu_experimental_triton_ragged_dot = 587;
 
   // Experimental: filter specifying which collective operations should use
   // custom kernels (e.g. Triton one-shot / two-shot) instead of NCCL.
@@ -1494,8 +1548,9 @@ message DebugOptions {
   // xla.autotuner.AutotuneCache rather than xla.AutotuneResults.
   optional bool xla_gpu_use_new_autotune_cache_format = 515;
 
-  // An option to enable using cuDNN runtime compiled fusion kernels which is
-  // available and recommended for Ampere+ GPUs.
+  // Enables cuDNN runtime-compiled fusion kernels in the legacy conv pipeline
+  // and autotuning across all runtime-compiled plans of cuDNN fusions. When
+  // false, cuDNN fusions autotune only the top-ranked runtime-compiled plan.
   optional bool xla_gpu_use_runtime_fusion = 181;
 
   // If true, will verify that the numerical results of Triton fusions match
@@ -1972,8 +2027,8 @@ message DebugOptions {
   // If true, the block-level (Triton) tiling search also enumerates tile sizes
   // for reduction dimensions, i.e. reductions may be emitted as a loop over
   // tiles.
-  // TODO(b/534676634): Only fusions with a single reduce over a single
-  // dimension are tiled for now; extend to the other cases.
+  // TODO(b/534676634): Only reductions over a single dimension are tiled for
+  // now.
   optional bool xla_gpu_experimental_enable_reduction_dimension_tiling = 558;
 
   // When true, autotune cache lookup requires the entire codegen environment
@@ -1984,7 +2039,9 @@ message DebugOptions {
 
   // Lowers eligible associative kScan instructions to Triton fusions
   // (ScanRewriterTriton).
-  optional bool xla_gpu_experimental_enable_triton_scan = 562;
+  // TODO(b/469020791): Remove this flag.
+  optional bool xla_gpu_experimental_enable_triton_scan = 562
+      [deprecated = true];
 
   // If true, enables experimental thread-block specialized horizontal fusion of
   // independent small-grid GPU kernels.
@@ -2042,6 +2099,13 @@ message DebugOptions {
   // Use xla_gpu_cublas_fallback to allow/disallow fallback to cuBLAS.
   optional string xla_gpu_override_triton_configs_file = 578;
 
+  // The following autotune cache fields replace their deprecated xla_gpu_*
+  // counterparts. They are intentionally left unset by default: readers use a
+  // new field only when it is set and otherwise fall back to the deprecated
+  // one. The defaults move to these fields once the deprecated ones are
+  // removed.
+  // TODO(b/519059655): Set defaults when the xla_gpu_* fields are removed.
+
   // File to write autotune cache results to. It will be a binary file unless
   // the name ends with .txt or .textproto.
   optional string xla_dump_autotune_cache_to = 579;
@@ -2060,7 +2124,40 @@ message DebugOptions {
   // cache miss.
   optional bool xla_fail_on_autotune_cache_miss = 583;
 
-  // Next id: 584
+  // If true, enables RAFT select_k Radix paths for U64-packed stable TopK.
+  // TODO(b/409009349): Remove this flag.
+  optional bool xla_gpu_experimental_enable_raft_u64_radix = 584
+      [deprecated = true];
+
+  optional string xla_gpu_compileiq_db_path = 588;
+
+  // Non-temporal cache hints for MLIR kernels on gfx942 (MI300) and gfx950
+  // (MI350). Default false.
+  optional bool xla_gpu_enable_nontemporal_hints = 591;
+
+  // Controls whether temporary buffers may share `maybe_live_out` output
+  // allocations during GPU buffer assignment. Output buffers get new addresses
+  // across executions, so sharing them with temporaries forces command buffers
+  // (CUDA graphs) to update and re-capture unrelated ops on every step. Keeping
+  // temporaries in the temp heap avoids these updates. May increase peak device
+  // memory usage.
+  enum TempBufferMode {
+    TEMP_BUFFER_MODE_UNSPECIFIED = 0;
+    // Allow temporary buffers to share output allocations.
+    TEMPS_MAY_SHARE_OUTPUTS = 1;
+    // Keep temporary buffers out of all `maybe_live_out` allocations, including
+    // parameter-aliased (`input_output_alias`) outputs.
+    ISOLATE_TEMPS_FROM_ALL_OUTPUTS = 2;
+    // Keep temporary buffers out of non-donated `maybe_live_out` allocations
+    // while preserving temp reuse in donated (`input_output_alias`) outputs,
+    // whose addresses are assumed stable across steps. If a `kMayAlias`
+    // donation is declined at runtime, a fresh copy is allocated and temps
+    // sharing it will still trigger command-buffer updates.
+    ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS = 3;
+  }
+  optional TempBufferMode xla_gpu_experimental_temp_buffer_mode = 593;
+
+  // Next id: 595
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.
@@ -2200,6 +2297,7 @@ message DebugOptions {
   reserved "xla_gpu_gemm_autotuner_override_file";
   reserved "xla_gpu_override_gemm_autotuner";
   reserved "xla_gpu_experimental_enable_fusion_block_level_rewriter";
+  reserved "xla_gpu_experimental_gemm_fusion_v2";
 
   reserved 5, 63, 80, 93, 94, 98, 117, 130, 133, 134, 139, 141, 143, 152, 156,
       158, 160, 161, 162, 165, 167, 168, 169, 171, 172, 173, 176, 177, 178, 179,
@@ -2209,7 +2307,7 @@ message DebugOptions {
       278, 279, 281, 282, 286, 292, 295, 298, 299, 300, 302, 303, 309, 313, 314,
       316, 319, 320, 325, 326, 332, 334, 346, 352, 354, 355, 358, 361, 367, 369,
       371, 376, 385, 388, 389, 394, 396, 398, 402, 413, 420, 423, 430, 434, 435,
-      442, 443, 445, 446, 450, 456, 458, 464, 477, 480;
+      442, 443, 445, 446, 450, 456, 458, 464, 475, 477, 480;
 }
 
 // Contains flags which affects the GPU compilation result.

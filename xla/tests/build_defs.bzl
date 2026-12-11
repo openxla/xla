@@ -27,12 +27,15 @@ load(
     "//xla/tests:backend_defs.bzl",
     _ALL_BACKENDS = "ALL_BACKENDS",
     _ALL_HARDWARE_BACKENDS = "ALL_HARDWARE_BACKENDS",
+    _AMD_GPU_ANY_BACKEND = "AMD_GPU_ANY_BACKEND",
     _AMD_GPU_DEFAULT_BACKENDS = "AMD_GPU_DEFAULT_BACKENDS",
     _DEFAULT_BACKENDS = "DEFAULT_BACKENDS",
     _DEFAULT_DISABLED_BACKENDS = "DEFAULT_DISABLED_BACKENDS",
     _GPU_BACKENDS = "GPU_BACKENDS",
     _GPU_DEFAULT_BACKENDS = "GPU_DEFAULT_BACKENDS",
+    _INTEL_GPU_ANY_BACKEND = "INTEL_GPU_ANY_BACKEND",
     _INTEL_GPU_DEFAULT_BACKENDS = "INTEL_GPU_DEFAULT_BACKENDS",
+    _NVIDIA_GPU_ANY_BACKEND = "NVIDIA_GPU_ANY_BACKEND",
     _NVIDIA_GPU_BACKENDS = "NVIDIA_GPU_BACKENDS",
     _NVIDIA_GPU_DEFAULT_BACKENDS = "NVIDIA_GPU_DEFAULT_BACKENDS",
     _prepare_gpu_backend_data = "prepare_gpu_backend_data",
@@ -49,11 +52,14 @@ load("//xla/tsl/platform/default:cuda_build_defs.bzl", "is_cuda_configured")
 visibility(DEFAULT_LOAD_VISIBILITY)
 
 ALL_HARDWARE_BACKENDS = _ALL_HARDWARE_BACKENDS
+AMD_GPU_ANY_BACKEND = _AMD_GPU_ANY_BACKEND
 AMD_GPU_DEFAULT_BACKENDS = _AMD_GPU_DEFAULT_BACKENDS
 DEFAULT_DISABLED_BACKENDS = _DEFAULT_DISABLED_BACKENDS
 GPU_BACKENDS = _GPU_BACKENDS
 GPU_DEFAULT_BACKENDS = _GPU_DEFAULT_BACKENDS
+INTEL_GPU_ANY_BACKEND = _INTEL_GPU_ANY_BACKEND
 INTEL_GPU_DEFAULT_BACKENDS = _INTEL_GPU_DEFAULT_BACKENDS
+NVIDIA_GPU_ANY_BACKEND = _NVIDIA_GPU_ANY_BACKEND
 NVIDIA_GPU_BACKENDS = _NVIDIA_GPU_BACKENDS
 NVIDIA_GPU_DEFAULT_BACKENDS = _NVIDIA_GPU_DEFAULT_BACKENDS
 prepare_gpu_backend_data = _prepare_gpu_backend_data
@@ -91,6 +97,7 @@ def xla_test(
         env = {},
         backend_tags = {},
         backend_args = {},
+        backend_env = {},
         backend_kwargs = {},
         linkstatic = None,
         fail_if_no_test_linked = True,
@@ -164,6 +171,8 @@ def xla_test(
         use for that target.
       backend_args: A dict mapping backend name to list of additional args to
         use for that target.
+      backend_env: A dict mapping backend name to dict of additional env vars to
+        use for that target.
       backend_kwargs: A dict mapping backend name to list of additional keyword
         arguments to pass to strict_cc_test. Only use for kwargs that don't have a
         dedicated argument, like setting per-backend flaky or timeout attributes.
@@ -188,9 +197,9 @@ def xla_test(
     if not backends:
         backends = _DEFAULT_BACKENDS
 
-    # Expand "gpu" backend name to specific GPU backends and update tags.
+    # Add vendor-specific GPU tags and disable backends that don't meet device requirements.
     backends, disabled_backends, backend_tags, backend_args = \
-        prepare_gpu_backend_data(backends, disabled_backends, backend_tags, backend_args, tags)
+        prepare_gpu_backend_data(backends, disabled_backends, backend_tags, backend_args)
 
     backends = [
         backend
@@ -277,7 +286,11 @@ def xla_test(
         modifiers = backend.split("_")
         device = modifiers.pop(0)
 
-        this_backend_env = dict(env)
+        merged_user_env = dict(env)
+        for k, v in backend_env.get(backend, {}).items():
+            merged_user_env[k] = v
+
+        this_backend_env = dict(merged_user_env)
         for k, v in {
             "XLA_TEST_DEVICE": device,
             "XLA_TEST_DEVICE_TYPE": device_type_for_env,
@@ -286,7 +299,7 @@ def xla_test(
             this_backend_env[k] = v
 
         if not use_legacy_runtime:
-            if "XLA_ALLOW_GET_DEFAULT_PLATFORM" in env:
+            if "XLA_ALLOW_GET_DEFAULT_PLATFORM" in merged_user_env:
                 fail("XLA_ALLOW_GET_DEFAULT_PLATFORM should not be set multiple times.")
             this_backend_env["XLA_ALLOW_GET_DEFAULT_PLATFORM"] = "false"
 
@@ -307,7 +320,7 @@ def xla_test(
 
         if backend == "cpu" and test_cpu_fast_compile:
             fast_compile_test_name = test_name + "_fast_compile"
-            fast_compile_env = dict(env)
+            fast_compile_env = dict(merged_user_env)
             for k, v in {
                 "XLA_TEST_DEVICE": device,
                 "XLA_TEST_DEVICE_TYPE": device_type_for_env,
@@ -315,7 +328,7 @@ def xla_test(
             }.items():
                 fast_compile_env[k] = v
             if not use_legacy_runtime:
-                if "XLA_ALLOW_GET_DEFAULT_PLATFORM" in env:
+                if "XLA_ALLOW_GET_DEFAULT_PLATFORM" in merged_user_env:
                     fail("XLA_ALLOW_GET_DEFAULT_PLATFORM should not be set multiple times.")
                 fast_compile_env["XLA_ALLOW_GET_DEFAULT_PLATFORM"] = "false"
             if "XLA_FLAGS" in fast_compile_env:

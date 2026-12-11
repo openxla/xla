@@ -32,7 +32,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "xla/autotuning.pb.h"
-#include "xla/backends/gpu/transforms/dot_algorithm_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -477,9 +477,8 @@ int64_t GetLeadingDim(const MatrixLayout& layout, int64_t row_dim,
     vector_bias_shape = gemm->operand(vector_bias_index)->shape();
   }
 
-  auto attributes = gemm->frontend_attributes().map();
-  bool grad_x = (attributes["grad_x"] == "true");
-  bool grad_y = (attributes["grad_y"] == "true");
+  bool grad_x = gemm->get_frontend_attribute("grad_x") == "true";
+  bool grad_y = gemm->get_frontend_attribute("grad_y") == "true";
 
   absl::StatusOr<GemmConfig> gemm_config = GemmConfig::For(
       lhs_shape, dot_dims.lhs_batch_dimensions(),
@@ -1099,13 +1098,17 @@ absl::StatusOr<se::gpu::BlasLt::Epilogue> AsBlasLtEpilogue(
   TF_RET_CHECK(proto.mfma_size() <= std::min(proto.block_m(), proto.block_n()))
       << "mfma_size " << proto.mfma_size() << " exceeds the " << proto.block_m()
       << "x" << proto.block_n() << " tile";
+  // kpack == 0 in old protos (field absent) is treated as 1.
+  TF_RET_CHECK(proto.kpack() >= 0 && proto.kpack() <= 2)
+      << "kpack must be 0, 1 or 2, got " << proto.kpack();
 
   return TritonGemmConfig(
       proto.block_m(), proto.block_n(), proto.block_k(), proto.num_stages(),
       proto.num_warps(), proto.num_ctas(), proto.is_tma_allowed(),
       proto.is_warp_specialization_allowed(), proto.waves_per_eu(),
       /*group_size=*/std::max(static_cast<int64_t>(1), proto.group_size()),
-      proto.mfma_size());
+      proto.mfma_size(),
+      /*kpack=*/std::max(static_cast<int64_t>(1), proto.kpack()));
 }
 
 AutotuneResult::TritonGemmKey TritonGemmConfig::ToProto() const {
@@ -1121,6 +1124,10 @@ AutotuneResult::TritonGemmKey TritonGemmConfig::ToProto() const {
   key.set_waves_per_eu(waves_per_eu);
   key.set_group_size(group_size);
   key.set_mfma_size(mfma_size);
+  // Leave the default unset so non-ROCm and kpack-1 keys stay unchanged.
+  if (kpack != 1) {
+    key.set_kpack(kpack);
+  }
   return key;
 }
 
@@ -1131,7 +1138,7 @@ std::string TritonGemmConfig::ToString() const {
       ",num_ctas:", num_ctas, ",is_tma_allowed:", is_tma_allowed,
       ",is_warp_specialization_allowed:", is_warp_specialization_allowed,
       ",waves_per_eu:", waves_per_eu, ",group_size:", group_size,
-      ",mfma_size:", mfma_size, "}");
+      ",mfma_size:", mfma_size, ",kpack:", kpack, "}");
 }
 
 absl::StatusOr<bool> IsMatrixMultiplicationTooSmallForRewriting(

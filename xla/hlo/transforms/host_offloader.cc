@@ -45,12 +45,12 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/transforms/simplifiers/hlo_cse.h"
 #include "xla/layout.h"
 #include "xla/literal_util.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/computation_layout.h"
 #include "xla/service/hlo_buffer.h"
-#include "xla/service/hlo_cse.h"
 #include "xla/service/hlo_value.h"
 #include "xla/service/host_offload_utils.h"
 #include "xla/service/memory_annotations.h"
@@ -282,10 +282,10 @@ absl::StatusOr<bool> HostOffloader::WalkDownHostMemoryOffloadPaths(
       starting_instruction_and_index.shape_index.ToString(),
       insert_copy_before);
   bool changed = false;
-  absl::flat_hash_set<HloInstruction*> mth_custom_calls_to_remove;
-  absl::flat_hash_set<HloInstruction*> slices_to_dynamify;
-  absl::flat_hash_set<HloInstruction*> custom_calls_to_insert_copies_before;
-  absl::flat_hash_set<HloInstruction*> x64_split_instructions;
+  HloInstructionSet mth_custom_calls_to_remove;
+  HloInstructionSet slices_to_dynamify;
+  HloInstructionSet custom_calls_to_insert_copies_before;
+  HloInstructionSet x64_split_instructions;
   std::vector<InstructionAndShapeIndex> buffers_to_set_to_host_memory;
   // std::vector<HloInstruction*> move_to_host_dynamic_update_slices;
   HloInstruction* starting_instruction =

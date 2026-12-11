@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/reduce_scatter.h"
 #include "xla/backends/gpu/target_config/target_config.h"
@@ -40,7 +41,6 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
@@ -301,7 +301,7 @@ TEST_F(BuildReduceScatterInfoTest, FailsWhenInputAndOutputLayoutsDoNotMatch) {
 TEST_F(BuildReduceScatterInfoTest,
        VariadicChecksSizePerOperandAndUsesMaxElements) {
   // 8 MB + 16 MB = 24 MB total input across operands, but each operand is <=
-  // the 16 MB per-operand limit, and `num_output_elements` is the maximum
+  // the 32 MB per-operand limit, and `num_output_elements` is the maximum
   // across operands (2M elements from the second operand).
   constexpr absl::string_view kModuleStr = R"(
   HloModule test
@@ -458,23 +458,23 @@ TEST_F(BuildReduceScatterInfoTest, FailsForMoreThanMaxOperands) {
 }
 
 TEST_F(BuildReduceScatterInfoTest, FailsForLargeInputs) {
-  // 4 * 1024 * 1024 F32 output elements * 2 devices = 32 MB input > 16 MB
+  // 8 * 1024 * 1024 F32 output elements * 2 devices = 64 MB input > 32 MB
   // limit -> unimplemented.
-  EXPECT_THAT(BuildInfo(F32, /*num_output_elements=*/4 * 1024 * 1024,
+  EXPECT_THAT(BuildInfo(F32, /*num_output_elements=*/8 * 1024 * 1024,
                         HloOpcode::kAdd, /*replica_groups=*/{0, 1}),
               StatusIs(absl::StatusCode::kUnimplemented,
                        HasSubstr("only supported for small inputs")));
 }
 
-TEST_F(BuildReduceScatterInfoTest, SucceedsFor16MBInput) {
-  // 2 * 1024 * 1024 F32 output elements * 2 devices = 16 MB input == 16 MB
+TEST_F(BuildReduceScatterInfoTest, SucceedsFor32MBInput) {
+  // 4 * 1024 * 1024 F32 output elements * 2 devices = 32 MB input == 32 MB
   // limit -> ok.
   EXPECT_THAT(
-      BuildInfo(F32, /*num_output_elements=*/2 * 1024 * 1024, HloOpcode::kAdd,
+      BuildInfo(F32, /*num_output_elements=*/4 * 1024 * 1024, HloOpcode::kAdd,
                 /*replica_groups=*/{0, 1}),
       IsOkAndHolds(AllOf(
           Field(&ReduceScatterInfo::num_devices, 2),
-          Field(&ReduceScatterInfo::num_output_elements, 2 * 1024 * 1024))));
+          Field(&ReduceScatterInfo::num_output_elements, 4 * 1024 * 1024))));
 }
 
 TEST_F(BuildReduceScatterInfoTest, CreateReduceScatterKernelSpec) {
@@ -497,7 +497,7 @@ TEST_F(BuildReduceScatterInfoTest, CreateReduceScatterKernelSpec) {
       module.get(), HloOpcode::kReduceScatter);
   ASSERT_OK_AND_ASSIGN(
       CollectiveKernelSpec spec,
-      CreateReduceScatterKernelSpec(instr, LaunchDimensions(4, 128),
+      CreateReduceScatterKernelSpec(instr, LaunchDimensions(64, 128),
                                     SymmetricMemoryType::kXlaRendezvous));
   EXPECT_FALSE(spec.codegen_config.copy_input_to_scratch);
   EXPECT_EQ(spec.codegen_config.sync_count_increment, 1u);
@@ -550,7 +550,7 @@ TEST_F(BuildReduceScatterInfoTest, CreateReduceScatterKernelSpecVariadic) {
       module.get(), HloOpcode::kReduceScatter);
   ASSERT_OK_AND_ASSIGN(
       CollectiveKernelSpec spec,
-      CreateReduceScatterKernelSpec(instr, LaunchDimensions(4, 128),
+      CreateReduceScatterKernelSpec(instr, LaunchDimensions(64, 128),
                                     SymmetricMemoryType::kXlaRendezvous));
   ASSERT_EQ(spec.codegen_config.input_buffer_specs.size(), 2);
   ASSERT_EQ(spec.codegen_config.output_buffer_specs.size(), 2);
@@ -579,6 +579,8 @@ TEST_F(BuildReduceScatterInfoTest, CreateReduceScatterKernelSpecVariadic) {
   EXPECT_EQ(spec.codegen_config.argument_descriptors[7].type,
             KernelArgType::kRuntimeRank);
   ASSERT_EQ(spec.scratch_buffers.size(), 3);
+  // 2 ranks + 1 per-block epoch slot, across 64 blocks.
+  EXPECT_EQ(spec.scratch_buffers[0].size_bytes, 3 * 64 * sizeof(int32_t));
   EXPECT_EQ(spec.scratch_buffers[1].size_bytes, 1024 * sizeof(float));
   EXPECT_EQ(spec.scratch_buffers[2].size_bytes, 8192 * sizeof(float));
 }

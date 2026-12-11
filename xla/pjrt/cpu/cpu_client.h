@@ -51,9 +51,10 @@ limitations under the License.
 #include "xla/pjrt/compiled_memory_stats.h"
 #include "xla/pjrt/cpu/cpu_async_execution_tracker.h"
 #include "xla/pjrt/cpu/cpu_device_memory.h"
-#include "xla/pjrt/cpu/cpu_event.h"
 #include "xla/pjrt/cpu/execution_stream_event_map.h"
+#include "xla/pjrt/cpu_event.h"
 #include "xla/pjrt/device_event.h"
+#include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
@@ -65,6 +66,7 @@ limitations under the License.
 #include "xla/pjrt/semaphore.h"
 #include "xla/pjrt/thread_pool_async_work_runner.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/compiler.h"
 #include "xla/service/cpu/cpu_executable.h"
@@ -116,6 +118,10 @@ class PjRtCpuRawClient : public PjRtRawClient {
 
   CpuDeviceMemory::Allocator* allocator() const { return allocator_.get(); }
 
+  HostMemoryAllocator* GetHostMemoryAllocator() const override {
+    return host_memory_allocator_.get();
+  }
+
   ThreadPoolAsyncWorkRunner* async_work_runner() const override {
     return async_work_runner_.get();
   }
@@ -132,6 +138,10 @@ class PjRtCpuRawClient : public PjRtRawClient {
     return intraop_device_;
   }
 
+  const Eigen::ThreadPoolDevice* dont_flush_eigen_intraop_device() const {
+    return dont_flush_eigen_intraop_device_.get();
+  }
+
   cpu::CpuCollectives* collectives() const { return collectives_.get(); }
 
   bool asynchronous() const { return asynchronous_; }
@@ -144,14 +154,14 @@ class PjRtCpuRawClient : public PjRtRawClient {
 
   absl::StatusOr<PjRtRawBufferRef> AllocateRawBuffer(
       PJRT_Memory* memory_space, size_t on_device_bytes_count,
-      bool retry_on_oom, tsl::AsyncValueRef<bool> allocate_after) override;
+      bool retry_on_oom, PjRtDeviceEventRef allocate_after) override;
 
   absl::StatusOr<PjRtRawBufferRef> AllocateRawBufferForExecute(
       PJRT_Memory* memory_space, size_t on_device_bytes_count,
       bool retry_on_oom) override;
 
-  absl::StatusOr<std::pair<PjRtRawBufferRef,
-                           CommonPjRtClient::PjRtFulfillAliasRawBufferCallback>>
+  absl::StatusOr<
+      std::pair<PjRtRawBufferRef, PjRtFulfillAliasRawBufferCallbackRef>>
   CreateRawBufferChannel(PJRT_Memory* memory_space,
                          size_t on_device_bytes_count) override;
 
@@ -165,13 +175,12 @@ class PjRtCpuRawClient : public PjRtRawClient {
 
   absl::StatusOr<PjRtRawBufferRef> ImportForeignMemory(
       PJRT_Memory* memory_space, void* device_ptr, size_t size,
-      absl::AnyInvocable<void() &&> on_delete_callback,
-      bool is_mutable) override;
+      PjRtOnceCallbackRef on_delete_callback, bool is_mutable) override;
 
   // TODO(b/403584258): PJRT wants to have just one simple Compile API. When the
   // CPU runtime stops supporting the legacy runtime we will unify our compile
   // paths better and this will be redundant.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> CompileAheadOfTime(
+  absl::StatusOr<PjRtExecutableRef> CompileAheadOfTime(
       const XlaComputation& computation, CompileOptions options,
       const CpuTopologyDescription& topology, int process_index,
       const AotCompilationOptions& aot_options);
@@ -186,13 +195,13 @@ class PjRtCpuRawClient : public PjRtRawClient {
       int process_index, CompileOptions&& options);
 
   tsl::AsyncValueRef<PjRtExecutable> ToAsyncExecutable(
-      std::shared_ptr<PjRtExecutable> executable) const override;
+      PjRtExecutableRef executable) const override;
 
   std::pair<tsl::AsyncValueRef<PjRtExecutable>,
             PjRtFulfillAsyncExecutableCallback>
   CreateLinkedExecutablePromise() const override;
 
-  absl::StatusOr<tsl::RCReference<PjRtExecutableLoadState>> MakeLoadState(
+  absl::StatusOr<PjRtExecutableLoadStateRef> MakeLoadState(
       const LoadOptions& load_options) override;
 
   absl::StatusOr<bool> PoisonExecution(LocalDeviceId local_device_id,
@@ -261,6 +270,9 @@ class PjRtCpuRawClient : public PjRtRawClient {
   // A memory allocator used to allocate host memory for PjRtBuffers, and
   // temporary allocations passed to XLA:CPU executable.
   std::shared_ptr<CpuDeviceMemory::Allocator> allocator_;
+  // Adapter exposing `allocator_` through `HostMemoryAllocator` for swap
+  // memory space chunk allocations.
+  std::unique_ptr<HostMemoryAllocator> host_memory_allocator_;
 
   std::shared_ptr<cpu::CpuCollectives> collectives_;
 
@@ -300,6 +312,8 @@ class PjRtCpuRawClient : public PjRtRawClient {
   // destruction guarantees that all scheduled tasks are completed. Otherwise,
   // we might get use-after-free races when dispatched executables try to access
   // the member variables of this class that are already destroyed.
+  std::unique_ptr<Eigen::ThreadPoolInterface> dont_flush_eigen_intraop_pool_;
+  std::unique_ptr<Eigen::ThreadPoolDevice> dont_flush_eigen_intraop_device_;
   std::unique_ptr<tsl::thread::ThreadPool> eigen_intraop_pool_;
   std::unique_ptr<Eigen::ThreadPoolDevice> eigen_intraop_device_;
   const Eigen::ThreadPoolDevice* intraop_device_ = nullptr;
@@ -336,6 +350,7 @@ class CpuPjRtRawLoadedExecutable : public PjRtRawLoadedExecutable {
 
   const PjRtCpuExecutable* executable_;
   std::shared_ptr<const DeviceAssignment> device_assignment_;
+  LogicalDeviceId logical_device_id_;
   size_t num_addressable_devices_;
   LocalDeviceId local_device_id_;
   GlobalDeviceId global_device_id_;

@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "xla/hlo/builder/value_inference.h"
 
+#include <gmock/gmock.h>
+
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -994,6 +996,16 @@ class ConstValueInferenceTest : public ValueInferenceTest {
     return literal;
   }
 };
+
+TEST_F(ConstValueInferenceTest, TanOfConstant) {
+  XlaBuilder b(TestName());
+  XlaOp tan = Tan(ConstantR0<float>(&b, 1.0f));
+
+  ASSERT_OK_AND_ASSIGN(OptionalLiteral value,
+                       ComputeConstantValueLiteral(tan, &b));
+  EXPECT_THAT(value.Get<float>({}),
+              ::testing::Optional(::testing::FloatEq(1.5574077f)));
+}
 
 TEST_F(ConstValueInferenceTest, ConstValuePassThroughSetBound) {
   XlaBuilder b(TestName());

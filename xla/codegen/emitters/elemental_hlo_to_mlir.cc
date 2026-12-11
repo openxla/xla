@@ -91,6 +91,7 @@ limitations under the License.
 #include "xla/service/algorithm_util.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -120,6 +121,39 @@ using mlir::scf::YieldOp;
 namespace arith = ::mlir::arith;
 namespace mhlo = ::mlir::mhlo;
 namespace scf = ::mlir::scf;
+
+using OperandProvider = std::function<absl::StatusOr<SmallVector<Value, 1>>(
+    const HloInstruction* instr, int index, ValueRange indices)>;
+
+// Same as EmitLoopNest, but the body building function can return an error
+// which gets returned from EmitLoopNestWithStatus.
+absl::StatusOr<ValueRange> EmitLoopNestWithStatus(
+    ImplicitLocOpBuilder& b, ValueRange dim_values, ValueRange iter_args_inits,
+    const IndexingMap& indexing_map,
+    mlir::function_ref<absl::StatusOr<SmallVector<Value>>(
+        ValueRange /*iter_args*/, ValueRange /*dim_values*/,
+        ValueRange /*symbol_values*/)>
+        create_body) {
+  absl::Status status = absl::OkStatus();
+
+  auto result = EmitLoopNest(
+      b, dim_values, iter_args_inits, indexing_map,
+      [&](ValueRange iter_args, ValueRange dim_values,
+          ValueRange symbol_values) -> SmallVector<Value> {
+        auto body_result = create_body(iter_args, dim_values, symbol_values);
+        if (!body_result.ok()) {
+          status = std::move(body_result.status());
+          return ValueRange{};
+        }
+
+        return std::move(body_result.value());
+      });
+
+  if (!status.ok()) {
+    return status;
+  }
+  return result;
+}
 
 // HLO opcodes that we never support.
 static auto& kUnsupportedOps =
@@ -527,6 +561,18 @@ absl::StatusOr<Value> EmitMulAdd(Value lhs, Value rhs, Value accumulator,
                                arith::MulIOp::create(b, lhs, rhs));
 }
 
+mlir::Type GetAccumulatorType(const HloInstruction* instr,
+                              mlir::Type result_element_type,
+                              ImplicitLocOpBuilder& b) {
+  if (result_element_type.isBF16() ||
+      (result_element_type.isF16() &&
+       instr->precision_config().algorithm() ==
+           PrecisionConfig::ALG_DOT_F16_F16_F32)) {
+    return b.getF32Type();
+  }
+  return result_element_type;
+}
+
 absl::StatusOr<SmallVector<Value, 1>> EmitDotLoop(
     const HloInstruction* instr, ValueRange indices,
     const OperandProvider& operand_provider, ImplicitLocOpBuilder& b,
@@ -541,7 +587,7 @@ absl::StatusOr<SmallVector<Value, 1>> EmitDotLoop(
       indexing.indexing_maps.at(1).begin()->map();
 
   const mlir::Type accumulator_type =
-      result_element_type.isBF16() ? b.getF32Type() : result_element_type;
+      GetAccumulatorType(instr, result_element_type, b);
   Value accum_init_value;
   if (auto complex_ty = mlir::dyn_cast<mlir::ComplexType>(accumulator_type)) {
     // For complex, build real-zero and imag-zero separately:
@@ -598,8 +644,8 @@ absl::StatusOr<SmallVector<Value, 1>> EmitDotLoop(
                         EmitLoopNestWithStatus(b, indices, {accum_init_value},
                                                lhs_indexing_map, body));
   TF_RET_CHECK(results.size() == 1);
-  if (result_element_type.isBF16()) {
-    return {{arith::TruncFOp::create(b, b.getBF16Type(), results.front())}};
+  if (accumulator_type != result_element_type) {
+    return {{EmitFloatCast(results.front(), result_element_type, b)}};
   }
   return {{results.front()}};
 }
@@ -927,9 +973,15 @@ absl::StatusOr<SmallVector<Value, 1>> EmitConvert(
       return {{out}};
     }
   }
+  if (instr->operand(0)->shape().element_type() == PRED) {
+    Value i1 = mlir::arith::CmpIOp::create(
+        builder, mlir::arith::CmpIPredicate::ne, in,
+        mlir::arith::ConstantIntOp::create(builder, in.getType(), 0));
+    in = mlir::arith::ExtUIOp::create(builder, builder.getI8Type(), i1);
+  }
   auto out = mhlo::MhloOpToStdScalarOp::mapConvertOpToStdScalarOp(
       builder.getLoc(), result_type_with_sign, result_element_type, arg_types,
-      operands, /*attributes=*/{}, &builder);
+      {in}, /*attributes=*/{}, &builder);
   return {{out}};
 }
 
@@ -959,11 +1011,39 @@ absl::StatusOr<SmallVector<Value, 1>> EmitCompare(
     const HloInstruction* instr, llvm::ArrayRef<mlir::Type> arg_types,
     ValueRange operands, ImplicitLocOpBuilder& builder) {
   auto* context = builder.getContext();
+  PrimitiveType element_type = instr->operand(0)->shape().element_type();
   auto direction = mhlo::symbolizeComparisonDirection(
       ComparisonDirectionToString(instr->comparison_direction()));
   mhlo::CompareOp::Properties properties;
   properties.comparison_direction =
       mhlo::ComparisonDirectionAttr::get(context, direction.value());
+  if (primitive_util::IsFloatingPointType(element_type)) {
+    switch (instr->comparison_order()) {
+      case ComparisonOrder::kPartial:
+        properties.compare_type =
+            mhlo::ComparisonTypeAttr::get(context, mhlo::ComparisonType::FLOAT);
+        break;
+      case ComparisonOrder::kTotal:
+        if (!primitive_util::HasNegativeZero(element_type)) {
+          return absl::UnimplementedError(absl::StrCat(
+              "TOTAL comparison order requires ComparisonExpander for ",
+              PrimitiveType_Name(element_type)));
+        }
+        properties.compare_type = mhlo::ComparisonTypeAttr::get(
+            context, mhlo::ComparisonType::TOTALORDER);
+        break;
+      case ComparisonOrder::kWeak:
+        properties.compare_type = mhlo::ComparisonTypeAttr::get(
+            context, mhlo::ComparisonType::WEAKORDER);
+        break;
+    }
+  } else if (primitive_util::IsComplexType(element_type) &&
+             instr->comparison_order() != ComparisonOrder::kPartial) {
+    return absl::UnimplementedError(
+        absl::StrCat(ComparisonOrderToString(instr->comparison_order()),
+                     " comparison order is not supported for ",
+                     PrimitiveType_Name(element_type)));
+  }
   auto result_types = llvm::to_vector(mlir::TypeRange{builder.getI1Type()});
   auto i1 = mhlo::MhloOpToStdScalarOp::mapOpOfType<mhlo::CompareOp>(
       builder.getLoc(), result_types, arg_types,
@@ -1447,9 +1527,7 @@ class SubgraphConverter {
         emit_source_locations_(IsLineInfoEnabled(
             computation.computation().parent()->config().debug_options())),
         provide_operand_fn_(
-            std::bind(std::mem_fn(&SubgraphConverter::ProvideOperand), this,
-                      std::placeholders::_1, std::placeholders::_2,
-                      std::placeholders::_3)) {}
+            std::bind_front(&SubgraphConverter::ProvideOperand, this)) {}
 
   absl::StatusOr<SmallVector<Value>> Convert();
   absl::StatusOr<SmallVector<Value>> ProvideOperand(const HloInstruction* instr,
@@ -1890,34 +1968,6 @@ ValueRange EmitLoopNest(ImplicitLocOpBuilder& b, ValueRange dim_values,
   }
   return EmitLoopNestImpl(b, dim_values, iter_args_inits, indexing_map,
                           create_body, vectorize);
-}
-
-absl::StatusOr<ValueRange> EmitLoopNestWithStatus(
-    ImplicitLocOpBuilder& b, ValueRange dim_values, ValueRange iter_args_inits,
-    const IndexingMap& indexing_map,
-    mlir::function_ref<absl::StatusOr<SmallVector<Value>>(
-        ValueRange /*iter_args*/, ValueRange /*dim_values*/,
-        ValueRange /*symbol_values*/)>
-        create_body) {
-  absl::Status status = absl::OkStatus();
-
-  auto result = EmitLoopNest(
-      b, dim_values, iter_args_inits, indexing_map,
-      [&](ValueRange iter_args, ValueRange dim_values,
-          ValueRange symbol_values) -> SmallVector<Value> {
-        auto body_result = create_body(iter_args, dim_values, symbol_values);
-        if (!body_result.ok()) {
-          status = std::move(body_result.status());
-          return ValueRange{};
-        }
-
-        return std::move(body_result.value());
-      });
-
-  if (!status.ok()) {
-    return status;
-  }
-  return result;
 }
 
 Value ClampIndex(Value index, bool is_unsigned, int64_t high,

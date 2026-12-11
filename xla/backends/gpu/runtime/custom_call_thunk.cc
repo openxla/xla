@@ -41,7 +41,8 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/cpu/target_machine_options.h"
-#include "xla/backends/gpu/ffi_collectives.h"
+#include "xla/backends/gpu/ffi/ffi_collectives.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
@@ -68,8 +69,7 @@ limitations under the License.
 #include "xla/ffi/record_ffi.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/primitive_util.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/status_macros.h"
@@ -547,7 +547,7 @@ absl::Status CustomCallThunk::Prepare(const PrepareParams& params) {
   TF_RET_CHECK(params.ffi_kernel_registry != nullptr);
   TF_RET_CHECK(params.executor != nullptr);
   KernelRegistrationExtension registration_ext(params.ffi_kernel_registry,
-                                               params.executor);
+                                               params.executor, use_pdl_);
 
   if (c_bundle && c_bundle->prepare) {
     return ExecuteFfiHandler(
@@ -613,7 +613,7 @@ absl::Status CustomCallThunk::Initialize(const InitializeParams& params) {
   TF_RET_CHECK(params.ffi_kernel_registry != nullptr);
   TF_RET_CHECK(executor != nullptr);
   KernelRegistrationExtension registration_ext(params.ffi_kernel_registry,
-                                               executor);
+                                               executor, use_pdl_);
 
   if (c_bundle && c_bundle->initialize) {
     return ExecuteFfiHandler(
@@ -725,8 +725,8 @@ absl::StatusOr<const se::CommandBuffer::Command*> CustomCallThunk::Record(
     deps.assign(record_create.dependencies.begin(),
                 record_create.dependencies.end());
   }
-  XLA_FFI_RecordContext record_ctx = {command_buffer, executor, std::move(deps),
-                                      use_pdl_};
+  XLA_FFI_RecordContext record_ctx = {command_buffer, executor,
+                                      std::move(deps)};
 
   XLA_FFI_RecordFrame record_frame{&record_ctx,    GetXlaFfiRecordApi(),
                                    action_to_pass, commands_storage,
@@ -743,7 +743,7 @@ absl::StatusOr<const se::CommandBuffer::Command*> CustomCallThunk::Record(
   auto const execute_handler = [&](auto& handler, auto stage) {
     return ExecuteFfiHandler(
         run_id, handler, stage, execute_params.stream,
-        /*execution_scoped_state=*/nullptr,
+        execute_params.execution_scoped_state,
         execute_params.ffi_execution_context, execute_params.custom_options,
         execute_params.buffer_allocations, execute_params.collective_params,
         /*collective_clique_requests=*/nullptr,

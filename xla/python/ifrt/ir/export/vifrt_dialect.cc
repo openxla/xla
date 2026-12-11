@@ -46,6 +46,7 @@ limitations under the License.
 #include "xla/python/ifrt/ir/constants.h"
 #include "xla/python/ifrt/ir/export/vifrt_bytecode.h"
 #include "xla/python/ifrt/ir/sharding_param.h"
+#include "xla/python/ifrt/shape.h"
 
 namespace xla {
 namespace ifrt {
@@ -291,17 +292,22 @@ mlir::LogicalResult VifrtArrayV1Type::verify(
   }
   int64_t num_elements = 1;
   for (int64_t dim : shape.getShape()) {
-    if (__builtin_mul_overflow(num_elements, dim, &num_elements)) {
+    if (dim == 0) {
+      continue;
+    }
+    if (__builtin_mul_overflow(num_elements, dim, &num_elements) ||
+        num_elements > Shape::kMaxNumElements) {
       return emitError()
-             << "Array shape element count overflows 64-bit signed integer: "
-             << shape;
+             << "Array shape element count exceeds maximum supported elements ("
+             << Shape::kMaxNumElements << "): " << shape;
     }
   }
   if (llvm::isa<VifrtTokenV1Type>(shape.getElementType())) {
     if (!shape.getShape().empty()) {
       return emitError() << "Token type cannot have non-empty shape";
     }
-  } else if (!llvm::isa<VifrtStringV1Type>(shape.getElementType()) &&
+  } else if (!llvm::isa<VifrtStringV1Type, VifrtBytesV1Type>(
+                 shape.getElementType()) &&
              shape.getElementType().getDialect().getNamespace() !=
                  mlir::BuiltinDialect::getDialectNamespace()) {
     return emitError() << "Unsupported array element type: "
@@ -348,10 +354,7 @@ VifrtDialect::VifrtDialect(mlir::MLIRContext* context)
 #define GET_TYPEDEF_LIST
 #include "xla/python/ifrt/ir/export/vifrt_types.cc.inc"
       >();
-  addOperations<
-#define GET_OP_LIST
-#include "xla/python/ifrt/ir/export/vifrt_ops.cc.inc"
-      >();
+  registerVifrtDialectOperations(this);
 }
 
 mlir::Type VifrtDialect::parseType(mlir::DialectAsmParser& parser) const {

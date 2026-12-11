@@ -41,27 +41,28 @@ limitations under the License.
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "google/protobuf/text_format.h"
+#include "google/protobuf/unknown_field_set.h"
+#include "xla/backends/gpu/hlo/transforms/gemm_rewriter.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_state.h"
+#include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/backends/gpu/runtime/thunk_id.h"
 #include "xla/backends/gpu/runtime/thunk_test_utils.h"
-#include "xla/backends/gpu/transforms/gemm_rewriter.h"
 #include "xla/error_spec.h"
 #include "xla/executable_run_options.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/compiler.h"
 #include "xla/service/executable.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/buffer_allocations.h"
 #include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/gpu_executable.h"
 #include "xla/service/gpu/matmul_utils.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/platform_util.h"
@@ -1165,6 +1166,43 @@ TEST_F(CublasLtMatmulThunkCmdBufTest,
       CublasLtMatmulThunk::FromProto(Thunk::ThunkInfo(), invalid_proto,
                                      allocations, fallback_options));
   EXPECT_OK(fallback_thunk->ExecuteOnStream(*params_));
+}
+
+// An algorithm_proto whose algorithm kind this build does not know (added by a
+// newer XLA, so it parses as an unknown field) loads like a missing one: the
+// heuristic algorithm index runs, or require-exact reports it.
+TEST_F(CublasLtMatmulThunkCmdBufTest, UnknownAlgorithmProtoKindFallsBack) {
+  ASSERT_OK_AND_ASSIGN(ThunkProto thunk_proto, thunk_->ToProto());
+  std::vector<BufferAllocation> allocations = {alloc_a_, alloc_b_, alloc_c_,
+                                               alloc_d_, alloc_workspace_};
+  CublasLtMatmulThunkProto proto = thunk_proto.cublas_lt_matmul_thunk();
+  se::gpu::BlasLtMatmulAlgorithmProto* algorithm_proto =
+      proto.mutable_algorithm_proto();
+  algorithm_proto->set_library_version(1);
+  algorithm_proto->GetReflection()
+      ->MutableUnknownFields(algorithm_proto)
+      ->AddLengthDelimited(/*number=*/15, /*value=*/"\x08\x05");
+
+  DebugOptions exact_options;
+  exact_options.set_xla_gpu_require_exact_blas_lt_algorithm(true);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Thunk> exact_thunk,
+      CublasLtMatmulThunk::FromProto(Thunk::ThunkInfo(), proto, allocations,
+                                     exact_options));
+  EXPECT_THAT(exact_thunk->ExecuteOnStream(*params_),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  DebugOptions fallback_options;
+  fallback_options.set_xla_gpu_require_exact_blas_lt_algorithm(false);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Thunk> fallback_thunk,
+      CublasLtMatmulThunk::FromProto(Thunk::ThunkInfo(), proto, allocations,
+                                     fallback_options));
+  ASSERT_OK(fallback_thunk->ExecuteOnStream(*params_));
+  ASSERT_OK(stream_->BlockHostUntilDone());
+  std::vector<float> dst(6, 0);
+  ASSERT_OK(stream_->Memcpy(dst.data(), d_buf_, kDLength));
+  EXPECT_EQ(dst, std::vector<float>({11, 11, 11, 27, 27, 27}));
 }
 
 }  // namespace

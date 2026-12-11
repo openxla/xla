@@ -44,8 +44,10 @@ limitations under the License.
 #include "xla/service/hlo_creation_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/side_effect_util.h"
 #include "xla/status_macros.h"
 #include "xla/util.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 
@@ -256,7 +258,9 @@ const HloInstruction* ReshapeMover::FirstNontrivialRearrange(
 //
 //   * at least one operand is a rearrange, and
 //   * all rearrange operands are equivalent (if there's more than one), and
-//   * we can trivially apply the inverse rearrange to all other operands.
+//   * we can trivially apply the inverse rearrange to all other operands, and
+//   * neither the instruction nor any operand carries an allowed call frontend
+//     attribute.
 bool ReshapeMover::IsReshapeMoveCandidate(HloInstruction* instruction) {
   auto print_no_metadata = HloPrintOptions().set_print_metadata(false);
   VLOG(5) << "** Checking instruction: "
@@ -264,6 +268,17 @@ bool ReshapeMover::IsReshapeMoveCandidate(HloInstruction* instruction) {
 
   // Only perform reshape-move for elementwise instructions.
   if (!instruction->IsElementwise()) {
+    return false;
+  }
+  const auto has_call_attr = [](const HloInstruction* instr) {
+    return instr->has_frontend_attributes() &&
+           absl::c_any_of(
+               instr->frontend_attributes().map(), [](const auto& kv) {
+                 return AllowedCallFrontendAttributes().contains(kv.first);
+               });
+  };
+  if (has_call_attr(instruction) ||
+      absl::c_any_of(instruction->operands(), has_call_attr)) {
     return false;
   }
 
@@ -274,7 +289,9 @@ bool ReshapeMover::IsReshapeMoveCandidate(HloInstruction* instruction) {
   }
   // Do not sink data reordering reshapes or transposes across widening
   // converts unless the source comes from a contraction (so sinking exposes the
-  // convert for contraction epilogue fusion or cast folding), every user of
+  // convert for contraction epilogue fusion or cast folding), the source is a
+  // slice (so sinking keeps the slice adjacent to the convert for fusion
+  // instead of materializing a standalone slice and rearrange), every user of
   // the convert is itself a rearrange (so adjacent rearranges collapse), or
   // every user of the convert is a custom call (which cannot absorb the
   // convert, so sinking lets conversion folding merge the convert into the
@@ -288,6 +305,7 @@ bool ReshapeMover::IsReshapeMoveCandidate(HloInstruction* instruction) {
           primitive_util::BitWidth(instruction->shape().element_type()) &&
       !OnlyInsertsDeletesOrPermutes1SizedDims(rearrange) &&
       !ProducedByContraction(rearrange->operand(0)) &&
+      !HloPredicateIsOp<HloOpcode::kSlice>(rearrange->operand(0)) &&
       !AllUsersAreRearranges(instruction) &&
       !AllUsersAreCustomCalls(instruction)) {
     return false;
@@ -438,7 +456,7 @@ absl::StatusOr<bool> ReshapeMover::TryReshapeMoveOnCandidates(
     removed = false;
     for (auto operand : rearrange_operands) {
       if (absl::c_any_of(operand->users(), [&](HloInstruction* user) {
-            return !candidates->count(user);
+            return !candidates->contains(user);
           })) {
         for (auto* user : operand->users()) {
           removed |= candidates->erase(user) > 0;

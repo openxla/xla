@@ -51,8 +51,9 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/test_utils.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
 #include "xla/backends/gpu/codegen/triton/xtile_test_base.h"
+#include "xla/backends/gpu/gpu_compiler.h"
+#include "xla/backends/gpu/hlo/transforms/composite_rewriter.h"
 #include "xla/backends/gpu/tests/gpu_pjrt_codegen_test.h"
-#include "xla/backends/gpu/transforms/composite_rewriter.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -67,7 +68,6 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/gpu_compiler.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
@@ -463,7 +463,10 @@ ENTRY e {
                          GetOptimizedModule(hlo));
     HloComputation* scaled_dot_computation = GetFirstComputationWithInstruction(
         *optimized_module, HloOpcode::kScaledDot);
-    if (block_size == 16 && GetCudaComputeCapability().IsAtLeastBlackwell()) {
+    bool is_nvfp4 = lhs_type == F4E2M1FN && rhs_type == F4E2M1FN &&
+                    scale_type == F8E4M3FN && block_size == 16;
+    if (block_size == 16 && !is_nvfp4 &&
+        GetCudaComputeCapability().IsAtLeastBlackwell()) {
       EXPECT_EQ(scaled_dot_computation, nullptr);
     } else {
       ASSERT_NE(scaled_dot_computation, nullptr);

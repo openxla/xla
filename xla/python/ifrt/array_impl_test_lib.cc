@@ -454,7 +454,7 @@ TEST(ArrayImplTest, MakeArrayFromHostBufferDefaultLayout) {
             /*host_buffer_hold=*/nullptr));
     TF_ASSERT_OK(array->GetReadyFuture().Await());
 
-    TF_ASSERT_OK_AND_ASSIGN(auto layout, array->pjrt_layout());
+    std::shared_ptr<const xla::PjRtLayout> layout = array->pjrt_layout();
     // `layout` should be either nullptr or a concrete default layout.
     if (layout != nullptr) {
       TF_ASSERT_OK_AND_ASSIGN(auto default_layout,
@@ -673,20 +673,20 @@ TEST(ArrayImplTest, MakeArraysFromHostBufferShardsAndCopyToHostBuffer) {
       /*buffers=*/{
           {{0},
            {data0->data(), dtype, shard_shape, /*byte_strides=*/std::nullopt,
-            /*host_buffer_hold=*/nullptr}},
+            /*hold=*/nullptr}},
           {{1},
            {data1->data(), dtype, shard_shape, /*byte_strides=*/std::nullopt,
-            /*host_buffer_hold=*/nullptr}}},
+            /*hold=*/nullptr}}},
       /*array_spec=*/{dtype, shape, sharding, /*layout=*/nullptr},
   });
   specs.push_back({
       /*buffers=*/{
           {{0},
            {data1->data(), dtype, shard_shape, /*byte_strides=*/std::nullopt,
-            /*host_buffer_hold=*/nullptr}},
+            /*hold=*/nullptr}},
           {{1},
            {data0->data(), dtype, shard_shape, /*byte_strides=*/std::nullopt,
-            /*host_buffer_hold=*/nullptr}}},
+            /*hold=*/nullptr}}},
       /*array_spec=*/{dtype, shape, sharding, /*layout=*/nullptr},
   });
 
@@ -863,14 +863,14 @@ TEST(ArrayImplTest, CopyArraysToHostBufferShardsSingleDevice) {
       /*buffers=*/{
           {{0},
            {data0.data(), dtype, shard_shape, /*byte_strides=*/std::nullopt,
-            /*host_buffer_hold=*/nullptr}}},
+            /*hold=*/nullptr}}},
       /*array_spec=*/{dtype, shape, sharding, /*layout=*/nullptr},
   });
   make_specs.push_back({
       /*buffers=*/{
           {{0},
            {data1.data(), dtype, shard_shape, /*byte_strides=*/std::nullopt,
-            /*host_buffer_hold=*/nullptr}}},
+            /*hold=*/nullptr}}},
       /*array_spec=*/{dtype, shape, sharding, /*layout=*/nullptr},
   });
 
@@ -938,10 +938,10 @@ TEST(ArrayImplTest, CopyArraysToHostBufferShardsMultiDevice) {
       /*buffers=*/{
           {{0},
            {data0.data(), dtype, shard_shape, /*byte_strides=*/std::nullopt,
-            /*host_buffer_hold=*/nullptr}},
+            /*hold=*/nullptr}},
           {{1},
            {data1.data(), dtype, shard_shape, /*byte_strides=*/std::nullopt,
-            /*host_buffer_hold=*/nullptr}}},
+            /*hold=*/nullptr}}},
       /*array_spec=*/{dtype, shape, sharding, /*layout=*/nullptr},
   });
 
@@ -999,7 +999,7 @@ TEST(ArrayImplTest, CopyArraysToHostBufferShardsReplicated) {
       /*buffers=*/{
           {{0, 1},
            {data.data(), dtype, shard_shape, /*byte_strides=*/std::nullopt,
-            /*host_buffer_hold=*/nullptr}}},
+            /*hold=*/nullptr}}},
       /*array_spec=*/{dtype, shape, sharding, /*layout=*/nullptr},
   });
 
@@ -1046,7 +1046,7 @@ absl::StatusOr<std::vector<std::vector<float>>> MakeAndCopyArrayToHost(
         {{i},
          {addressable_shard_data[i].data(), dtype, shard_shape,
           /*byte_strides=*/std::nullopt,
-          /*host_buffer_hold=*/nullptr}});
+          /*hold=*/nullptr}});
   }
 
   std::vector<Client::MakeArraysFromHostBufferShardsSpec> make_specs;
@@ -1145,7 +1145,7 @@ TEST(ArrayImplTest,
                        client->MakeDeviceList(devices));
   ShardingRef sharding = ConcreteSharding::Create(
       std::move(device_list), MemoryKind(), shape,
-      /*shard_shapes=*/{shard_shape},
+      /*shard_shapes=*/{shard_shape, shard_shape},
       /*index_domains=*/
       std::vector<IndexDomain>{IndexDomain(Index({0, 0}), shard_shape),
                                IndexDomain(Index({1, 0}), shard_shape)});
@@ -1181,7 +1181,7 @@ TEST(ArrayImplTest,
                        client->MakeDeviceList(devices));
   ShardingRef sharding = ConcreteSharding::Create(
       std::move(device_list), MemoryKind(), shape,
-      /*shard_shapes=*/{shard_shape, shard_shape},
+      /*shard_shapes=*/{shard_shape, shard_shape, shard_shape, shard_shape},
       /*index_domains=*/
       std::vector<IndexDomain>{IndexDomain(Index({0, 0}), shard_shape),
                                IndexDomain(Index({0, 0}), shard_shape),
@@ -1224,14 +1224,14 @@ TEST(ArrayImplTest, MakeArraysFromHostBufferShardsWithDifferentDevices) {
       /*buffers=*/{
           {{0},
            {data->data(), dtype, shard_shape, /*byte_strides=*/std::nullopt,
-            /*host_buffer_hold=*/nullptr}}},
+            /*hold=*/nullptr}}},
       /*array_spec=*/{dtype, shape, sharding0, /*layout=*/nullptr},
   });
   specs.push_back({
       /*buffers=*/{
           {{0},
            {data->data(), dtype, shard_shape, /*byte_strides=*/std::nullopt,
-            /*host_buffer_hold=*/nullptr}}},
+            /*hold=*/nullptr}}},
       /*array_spec=*/{dtype, shape, sharding1, /*layout=*/nullptr},
   });
 
@@ -1280,14 +1280,14 @@ TEST(ArrayImplTest, MakeArraysFromHostBufferShardsWithDifferentMemoryKinds) {
       /*buffers=*/{
           {{0},
            {data->data(), dtype, shard_shape, /*byte_strides=*/std::nullopt,
-            /*host_buffer_hold=*/nullptr}}},
+            /*hold=*/nullptr}}},
       /*array_spec=*/{dtype, shape, sharding0, /*layout=*/nullptr},
   });
   specs.push_back({
       /*buffers=*/{
           {{0},
            {data->data(), dtype, shard_shape, /*byte_strides=*/std::nullopt,
-            /*host_buffer_hold=*/nullptr}}},
+            /*hold=*/nullptr}}},
       /*array_spec=*/{dtype, shape, sharding1, /*layout=*/nullptr},
   });
 
@@ -1359,7 +1359,7 @@ TEST(ArrayImplTest, MakeArraysFromHostBufferShardsWithLayout) {
 
   TF_ASSERT_OK(array->GetReadyFuture().Await());
 
-  TF_ASSERT_OK_AND_ASSIGN(auto result_layout, array->pjrt_layout());
+  std::shared_ptr<const xla::PjRtLayout> result_layout = array->pjrt_layout();
   ASSERT_NE(result_layout, nullptr);
   EXPECT_EQ(*result_layout, *layout);
 
@@ -1549,20 +1549,20 @@ TEST(ArrayImplTest,
       /*buffers=*/{
           {{0},
            {data_ptr0, dtype, shard_shape, /*byte_strides=*/std::nullopt,
-            /*host_buffer_hold=*/cords0}},
+            /*hold=*/cords0}},
           {{1},
            {data_ptr1, dtype, shard_shape, /*byte_strides=*/std::nullopt,
-            /*host_buffer_hold=*/cords1}}},
+            /*hold=*/cords1}}},
       /*array_spec=*/{dtype, shape, sharding, /*layout=*/nullptr},
   });
   specs.push_back({
       /*buffers=*/{
           {{0},
            {data_ptr1, dtype, shard_shape, /*byte_strides=*/std::nullopt,
-            /*host_buffer_hold=*/cords1}},
+            /*hold=*/cords1}},
           {{1},
            {data_ptr0, dtype, shard_shape, /*byte_strides=*/std::nullopt,
-            /*host_buffer_hold=*/cords0}}},
+            /*hold=*/cords0}}},
       /*array_spec=*/{dtype, shape, sharding, /*layout=*/nullptr},
   });
 
@@ -1576,12 +1576,12 @@ TEST(ArrayImplTest,
 
   // Resetting these references does not necessarily destroy host buffers
   // immediately. The host buffer will be destroyed once the transfer also
-  // finishes and `on_done` is destroyed.
+  // finishes and `hold` is destroyed.
   //
   // There is no need to reset references, but doing so in this test may shorten
   // the lifetime of host buffers and help detect an incorrect API
   // implementation as a form of use-after-free if the implementation destroyed
-  // `on_done` prematurely.
+  // `hold` prematurely.
   cords0 = nullptr;
   cords1 = nullptr;
 
@@ -1884,8 +1884,7 @@ TEST(ArrayImplTest, MakeErrorArraysWithCustomLayout) {
   for (const ArrayRef& array : arrays) {
     EXPECT_THAT(array->GetReadyFuture().Await(),
                 StatusIs(_, HasSubstr("injected error")));
-    ASSERT_OK_AND_ASSIGN(std::shared_ptr<const xla::PjRtLayout> result_layout,
-                         array->pjrt_layout());
+    std::shared_ptr<const xla::PjRtLayout> result_layout = array->pjrt_layout();
     ASSERT_NE(result_layout, nullptr);
     EXPECT_EQ(*result_layout, *layout);
     EXPECT_EQ(array->user_context()->Id(), UserContextId(100));
@@ -2135,6 +2134,63 @@ TEST(ArrayImplTest, CopyToSameDevices) {
   EXPECT_THAT(out_data, ElementsAreArray(data));
 }
 
+TEST(ArrayImplTest, CopyToSameDevicesWithAddressableAndNonAddressableDevice) {
+  TF_ASSERT_OK_AND_ASSIGN(auto client, test_util::GetClient());
+
+  std::vector<Device*> non_addressable_devices =
+      GetNonAddressableDevices(client.get());
+  if (non_addressable_devices.empty()) {
+    GTEST_SKIP() << "Skipping test; needs at least 1 non-addressable device.";
+  }
+
+  DType dtype(DType::kF32);
+  Shape shape({2, 3});
+  std::vector<float> data(6);
+  absl::c_iota(data, 0);
+
+  // The non-addressable device comes first, so the position of the addressable
+  // shard in the device list differs from its position among the shards that
+  // this process holds.
+  std::vector<Device*> devices;
+  devices.reserve(2);
+  devices.push_back(non_addressable_devices.at(0));
+  devices.push_back(client->addressable_devices().at(0));
+  TF_ASSERT_OK_AND_ASSIGN(DeviceListRef device_list,
+                          client->MakeDeviceList(devices));
+  ShardingRef sharding =
+      ConcreteEvenSharding::Create(std::move(device_list), MemoryKind(), shape,
+                                   /*shard_shape=*/shape,
+                                   /*is_fully_replicated=*/true);
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto array,
+      client->MakeArrayFromHostBuffer(
+          data.data(), dtype, shape,
+          /*byte_strides=*/std::nullopt, sharding, /*layout=*/nullptr,
+          Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*host_buffer_hold=*/nullptr));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto new_arrays,
+      client->CopyArrays(absl::MakeSpan(&array, 1), /*devices=*/std::nullopt,
+                         /*memory_kind=*/std::nullopt,
+                         ArrayCopySemantics::kAlwaysCopy));
+  ASSERT_THAT(new_arrays, SizeIs(1));
+  EXPECT_EQ(*new_arrays[0]->sharding().devices(), *sharding->devices());
+
+  TF_ASSERT_OK_AND_ASSIGN(auto shards,
+                          new_arrays[0]->DisassembleIntoSingleDeviceArrays(
+                              ArrayCopySemantics::kReuseInput,
+                              SingleDeviceShardSemantics::kAddressableShards));
+  ASSERT_THAT(shards, SizeIs(1));
+  std::vector<float> out_data(6);
+  auto future = shards[0]->CopyToHostBuffer(out_data.data(),
+                                            /*byte_strides=*/std::nullopt,
+                                            ArrayCopySemantics::kAlwaysCopy);
+  TF_ASSERT_OK(future.Await());
+  EXPECT_THAT(out_data, ElementsAreArray(data));
+}
+
 TEST(ArrayImplTest, BitcastArrays) {
   TF_ASSERT_OK_AND_ASSIGN(auto client, test_util::GetClient());
   if (client->addressable_devices().size() < 2) {
@@ -2201,8 +2257,8 @@ TEST(ArrayImplTest, BitcastArrays) {
   ASSERT_EQ(new_arrays->front()->shape(), new_array_spec.shape);
   ASSERT_EQ(new_arrays->front()->shared_ptr_sharding(),
             new_array_spec.sharding);
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<const PjRtLayout> actual_pjrt_layout,
-                          new_arrays->front()->pjrt_layout());
+  std::shared_ptr<const PjRtLayout> actual_pjrt_layout =
+      new_arrays->front()->pjrt_layout();
   ASSERT_EQ(actual_pjrt_layout, new_array_spec.layout);
 
   // The data in the new array should be retrievable using the new spec.
@@ -2361,11 +2417,11 @@ TEST(ArrayImplTest, FullyReplicatedShardOnPartitionedArrayFails) {
       /*buffers=*/{{{0},
                     {shard0_data.data(), DType(DType::kS32), Shape({2}),
                      /*byte_strides=*/std::nullopt,
-                     /*host_buffer_hold=*/nullptr}},
+                     /*hold=*/nullptr}},
                    {{1},
                     {shard1_data.data(), DType(DType::kS32), Shape({2}),
                      /*byte_strides=*/std::nullopt,
-                     /*host_buffer_hold=*/nullptr}}},
+                     /*hold=*/nullptr}}},
       /*array_spec=*/
       {DType(DType::kS32), Shape({4}), std::move(sharding), /*layout=*/nullptr},
   }};
@@ -2818,7 +2874,7 @@ TEST(ArrayImplTest, CopyPreservesDefaultLayouts) {
                           /*host_buffer_hold=*/nullptr));
       TF_ASSERT_OK(array->GetReadyFuture().Await());
 
-      TF_ASSERT_OK_AND_ASSIGN(auto src_layout, array->pjrt_layout());
+      std::shared_ptr<const xla::PjRtLayout> src_layout = array->pjrt_layout();
       // `layout` should be either nullptr or a concrete default layout.
       if (src_layout != nullptr) {
         TF_ASSERT_OK_AND_ASSIGN(
@@ -2833,7 +2889,8 @@ TEST(ArrayImplTest, CopyPreservesDefaultLayouts) {
                                               std::nullopt, dst_memory->Kind(),
                                               ArrayCopySemantics::kAlwaysCopy));
       ASSERT_THAT(new_arrays, SizeIs(1));
-      TF_ASSERT_OK_AND_ASSIGN(auto dst_layout, new_arrays[0]->pjrt_layout());
+      std::shared_ptr<const xla::PjRtLayout> dst_layout =
+          new_arrays[0]->pjrt_layout();
       // `layout` should be either nullptr or a concrete default layout.
       if (dst_layout != nullptr) {
         TF_ASSERT_OK_AND_ASSIGN(
@@ -3266,16 +3323,16 @@ TEST(ArrayImplTest, CopyArraysWithPartialReuse) {
         /*buffers=*/{
             {{0},
              {data0->data(), dtype, shard_shape, /*byte_strides=*/std::nullopt,
-              /*host_buffer_hold=*/data0}},
+              /*hold=*/data0}},
             {{1},
              {data1->data(), dtype, shard_shape, /*byte_strides=*/std::nullopt,
-              /*host_buffer_hold=*/data1}},
+              /*hold=*/data1}},
             {{2},
              {data2->data(), dtype, shard_shape, /*byte_strides=*/std::nullopt,
-              /*host_buffer_hold=*/data2}},
+              /*hold=*/data2}},
             {{3},
              {data3->data(), dtype, shard_shape, /*byte_strides=*/std::nullopt,
-              /*host_buffer_hold=*/data3}},
+              /*hold=*/data3}},
         },
         /*array_spec=*/{dtype, shape, sharding, /*layout=*/nullptr},
     });
@@ -3700,10 +3757,10 @@ TEST(ArrayImplTest,
   std::vector<Client::MakeArraysFromHostBufferShardsSpec> specs = {{
       /*buffers=*/{{{0},
                     {shard0_data.data(), DType(DType::kF32), Shape({2}),
-                     /*byte_strides=*/std::nullopt, /*on_done=*/nullptr}},
+                     /*byte_strides=*/std::nullopt, /*hold=*/nullptr}},
                    {{1},
                     {shard1_data.data(), DType(DType::kF32), Shape({2}),
-                     /*byte_strides=*/std::nullopt, /*on_done=*/nullptr}}},
+                     /*byte_strides=*/std::nullopt, /*hold=*/nullptr}}},
       /*array_spec=*/
       {DType(DType::kF32), Shape({4}), std::move(partitioned_sharding),
        /*layout=*/nullptr},
@@ -3909,48 +3966,6 @@ TEST(ArrayImplTest, IsDeleted) {
   auto future = array->Delete();
   EXPECT_TRUE(array->IsDeleted());
   TF_EXPECT_OK(future.Await());
-}
-
-TEST(ArrayImplTest, LegacyCallableCleanupShims) {
-  ASSERT_OK_AND_ASSIGN(auto client, test_util::GetClient());
-
-  DType dtype(DType::kF32);
-  Shape shape({2, 3});
-  auto data = std::make_shared<std::vector<float>>(6);
-  absl::c_iota(*data, 0);
-  Device* device = client->addressable_devices().at(0);
-  ShardingRef sharding = SingleDeviceSharding::Create(device, MemoryKind());
-
-  int callback_count = 0;
-  ASSERT_OK_AND_ASSIGN(
-      ArrayRef array,
-      client->MakeArrayFromHostBuffer(
-          data->data(), dtype, shape, /*byte_strides=*/std::nullopt, sharding,
-          /*layout=*/nullptr,
-          Client::HostBufferSemantics::kImmutableOnlyDuringCall,
-          [hold = data, &callback_count]() { ++callback_count; }));
-  EXPECT_EQ(callback_count, 1);
-  EXPECT_EQ(data.use_count(), 1);
-
-  int shard_callback_count = 0;
-  Client::MakeArraysFromHostBufferShardsSpec spec = {
-      /*buffers=*/{{{0},
-                    {data->data(), dtype, shape,
-                     /*byte_strides=*/std::nullopt,
-                     /*on_done=*/
-                     [hold = data, &shard_callback_count]() {
-                       ++shard_callback_count;
-                     }}}},
-      /*array_spec=*/{dtype, shape, sharding, /*layout=*/nullptr},
-  };
-  ASSERT_OK_AND_ASSIGN(
-      std::vector<ArrayRef> shard_arrays,
-      client->MakeArraysFromHostBufferShards(
-          absl::MakeSpan(&spec, 1),
-          Client::HostBufferSemantics::kImmutableOnlyDuringCall));
-  ASSERT_EQ(shard_arrays.size(), 1);
-  EXPECT_EQ(shard_callback_count, 1);
-  EXPECT_EQ(data.use_count(), 1);
 }
 
 }  // namespace

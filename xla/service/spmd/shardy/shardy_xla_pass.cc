@@ -16,7 +16,6 @@ limitations under the License.
 #include "xla/service/spmd/shardy/shardy_xla_pass.h"
 
 #include <cstdint>
-#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <string>
@@ -56,6 +55,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/ir/stack_frames.h"
+#include "xla/hlo/parallel/hlo_parallel_utils.h"
 #include "xla/hlo/pass/hlo_pass_context.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/hlo/pass/hlo_pass_options.h"
@@ -66,8 +66,8 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
-#include "xla/map_util.h"
 #include "xla/service/computation_layout.h"
+#include "xla/service/dump.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/spmd/shardy/constants.h"
 #include "xla/service/spmd/shardy/sdy_round_trip/pipelines.h"
@@ -115,7 +115,7 @@ absl::Status createFromProtoAndReplaceComputations(
     CHECK_NE(computation.get(), nullptr);
     const int64_t computationId = computationProto.id();
     CHECK_NE(computationId, -1);
-    CHECK(!ContainsKey(idToComputation, computationId));
+    CHECK(!idToComputation.contains(computationId));
     idToComputation[computationId] = computation.get();
     if (computationId == proto.entry_computation_id()) {
       CHECK_EQ(entryComputation, nullptr);
@@ -357,11 +357,21 @@ void removeFrontendAttributes(HloModule* hloModule,
   hloModule->set_frontend_attributes(feAttrs);
 }
 
-std::string getShardyDirIfShouldDump(const DebugOptions& debugOptions,
+std::string getShardyDirIfShouldDump(const HloModule& hloModule,
                                      absl::string_view passName,
                                      bool isShardyVerbose) {
+  const DebugOptions& debugOptions = hloModule.config().debug_options();
+  if (!debugOptions.xla_enable_dumping()) {
+    return "";
+  }
   std::string shardyDir = debugOptions.xla_dump_to();
-  if (shardyDir.empty() || isShardyVerbose) {
+  if (shardyDir.empty()) {
+    return "";
+  }
+  if (!DumpingEnabledForHloModule(hloModule)) {
+    return "";
+  }
+  if (isShardyVerbose) {
     return shardyDir;
   }
   absl::string_view regex = debugOptions.xla_dump_hlo_pass_re();
@@ -382,30 +392,34 @@ absl::Status runShardingPropagation(HloModule* hloModule,
   bool isShardyVerbose =
       absl::StrContains(debugOptions.xla_dump_hlo_pass_re(), kShardyVerbose);
   std::string shardyDir =
-      getShardyDirIfShouldDump(debugOptions, passName, isShardyVerbose);
+      getShardyDirIfShouldDump(*hloModule, passName, isShardyVerbose);
 
   if (shardyDir == "sponge") {
-    shardyDir = getenv("TEST_UNDECLARED_OUTPUTS_DIR");
-    if (shardyDir.empty()) {
-      LOG(WARNING) << "\"sponge\" specified as dump directory but "
-                      "TEST_UNDECLARED_OUTPUTS_DIR is not set!";
-    } else {
+    if (tsl::io::GetTestUndeclaredOutputsDir(&shardyDir) &&
+        !shardyDir.empty()) {
       LOG(INFO) << "Shardy dump directory is sponge on undeclared outputs dir: "
                 << shardyDir;
+    } else {
+      shardyDir.clear();
+      LOG(WARNING) << "\"sponge\" specified as dump directory but "
+                      "TEST_UNDECLARED_OUTPUTS_DIR is not set!";
     }
   }
 
   if (isShardyVerbose) {
-    options.debugPropagationEdgeSharding = true;
-    options.debugShardingOrigins = true;
+    options.verifySingleMeshConsistency = true;
   }
 
   if (!shardyDir.empty()) {
+    if (isShardyVerbose) {
+      options.debugPropagationEdgeSharding = true;
+      options.debugShardingOrigins = true;
+    }
     shardyDir =
         tsl::io::JoinPath(shardyDir, "shardy", uniqueModuleName(*hloModule));
     LOG(INFO) << "Using Shardy output directory: " << shardyDir;
+    ABSL_RETURN_IF_ERROR(tsl::Env::Default()->RecursivelyCreateDir(shardyDir));
   }
-  ABSL_RETURN_IF_ERROR(tsl::Env::Default()->RecursivelyCreateDir(shardyDir));
   // MLIR pipeline: (1) import, (2) Shardy, and (3) export.
 
   bool enableVerifier = false;
@@ -504,12 +518,14 @@ absl::StatusOr<bool> eraseInlineableAttrForShardyManualComputations(
           absl::StrContains(instruction->to_apply()->name(),
                             sdy::kManualComputationFuncName.str())) {
         if (std::optional<std::string> inlineable =
-                instruction->get_frontend_attribute(kXlaInlineableAttr)) {
+                instruction->get_frontend_attribute(
+                    parallel::kInlineableAttr)) {
           absl::string_view value = *inlineable;
-          TF_RET_CHECK(value == "false" || value == "xla_late" ||
+          TF_RET_CHECK(value == "false" ||
+                       value == parallel::kXlaLateInlinePolicy ||
                        value == "auto")
               << "Unexpected inlineable attribute value: " << value;
-          instruction->erase_frontend_attribute(kXlaInlineableAttr);
+          instruction->erase_frontend_attribute(parallel::kInlineableAttr);
           // TODO(b/436603025). CallInliner do not inline the Shardy related
           // manual computations based on the callee name. We have to rename the
           // callee to a name such that it can be inlined. If we can remove the

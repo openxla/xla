@@ -46,12 +46,14 @@ limitations under the License.
 #include "xla/stream_executor/gpu/gpu_blas_lt.h"
 #include "xla/stream_executor/gpu/gpu_helpers.h"
 #include "xla/stream_executor/memory_allocation.h"
+#include "xla/stream_executor/rocm/hip_blas_lt_helper.h"
 #include "xla/stream_executor/rocm/hip_blas_utils.h"
 #include "xla/stream_executor/rocm/rocm_blas.h"
 #include "xla/stream_executor/scratch_allocator.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/tsl/util/env_var.h"
 #include "xla/types.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
@@ -244,20 +246,6 @@ static_assert(std::has_virtual_destructor_v<hipblaslt_ext::GroupedGemm>);
 
 }  // namespace hipblaslt_libstdcxx
 
-void GroupGemmUpdateArgs(
-    hipStream_t stream, DeviceAddressBase args, DeviceAddressBase a,
-    DeviceAddressBase b, DeviceAddressBase c, DeviceAddressBase d,
-    DeviceAddressBase bias, DeviceAddressBase group_sizes,
-    uint8_t group_size_bytewidth, uint8_t log2_byte_width_elem_a,
-    uint8_t log2_byte_width_elem_b, uint8_t log2_byte_width_elem_c,
-    uint8_t log2_byte_width_elem_d, uint32_t stride_ragged_dim,
-    uint32_t stride_group_dim, uint32_t c_stride_ragged_dim,
-    uint32_t output_stride_ragged_dim, bool must_swap_operands, uint32_t m,
-    uint32_t n, uint32_t k, uint32_t batch, uint32_t strideA1,
-    uint32_t strideA2, uint32_t strideB1, uint32_t strideB2, uint32_t strideC1,
-    uint32_t strideC2, uint32_t strideD1, uint32_t strideD2,
-    gpu::RaggedDotMode ragged_mode, uint32_t num_gemms, int32_t activation_type,
-    int8_t bias_type, bool has_matrix_bias);
 namespace {
 
 // Upper bound for the heuristic query only, never allocated. Generous on
@@ -322,6 +310,24 @@ static absl::StatusOr<hipblasLtEpilogue_t> AsHipblasLtEpilogue(
       return absl::InternalError("Unsupported epilogue: " +
                                  std::to_string((int)epilogue));
   }
+}
+
+// Whether hipBLASLt may route this GEMM to RocRoller. RocRoller keeps a
+// per-handle kernel cache without internal locking that both the heuristic
+// query and hipblasLtMatmul read and populate.
+bool MayUseRocRoller(gpu::ScaleMode scale_mode) {
+  static const bool kForced = [] {
+    bool enabled = false;
+    absl::Status status = tsl::ReadBoolFromEnvVar(
+        "HIPBLASLT_USE_ROCROLLER", /*default_val=*/false, &enabled);
+    if (!status.ok()) {
+      LOG(WARNING) << "Failed to parse HIPBLASLT_USE_ROCROLLER: " << status
+                   << "; assuming RocRoller may be enabled";
+      return true;
+    }
+    return enabled;
+  }();
+  return kForced || scale_mode == gpu::ScaleMode::kBlockScaling;
 }
 
 }  // namespace
@@ -399,91 +405,101 @@ absl::Status BlasLt::Init() {
 auto BlasLt::RegularMatmulPlan::GetAlgorithms(size_t max_algorithm_count,
                                               size_t max_workspace_size) const
     -> absl::StatusOr<std::vector<MatmulAlgorithm>> {
+  absl::MutexLock plan_lock(plan_mu_);
   max_algorithm_count = std::min(max_algorithm_count, size_t{INT_MAX});
   std::vector<hipblasLtMatmulHeuristicResult_t> results(max_algorithm_count);
+
+  hipblasLtMatmulPreference_t hip_preference;
+  SE_HIPBLAS_RETURN_IF_ERROR(hipblasLtMatmulPreferenceCreate(&hip_preference));
+
+  // Wrap hipblas handle immediately, so it is cleaned up if an error occurs.
+  Owned<hipblasLtMatmulPreference_t> preference(
+      hip_preference, hipblasLtMatmulPreferenceDestroy);
+
+  ABSL_RETURN_IF_ERROR(SetAttr<uint64_t>(
+      hip_preference, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+      max_workspace_size));
+
+  std::unique_ptr<ActivateContext> activation = blas_lt_.executor_->Activate();
+
+  hipblasLtHandle_t handle;
   {
     absl::MutexLock lock(blas_lt_.mu_);
     TF_RET_CHECK(blas_lt_.handle_ != nullptr);
+    handle = blas_lt_.handle_.get();
+  }
 
-    hipblasLtMatmulPreference_t hip_preference;
-    SE_HIPBLAS_RETURN_IF_ERROR(
-        hipblasLtMatmulPreferenceCreate(&hip_preference));
+  // hipBlasLt requires setting the bias pointer (even a dummy one), otherwise
+  // no algorithms can be found for "bias epilogues". This is to be removed
+  // later when this limitation is gone.
+  if (op_desc_.has_bias_epilogue()) {
+    static int64_t dummy_pointer = 0xACEBALL;
+    ABSL_RETURN_IF_ERROR(SetAttr(
+        op_desc_.get(), HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &dummy_pointer));
+  }
 
-    // Wrap hipblas handle immediately, so it is cleaned up if an error occurs.
-    Owned<hipblasLtMatmulPreference_t> preference(
-        hip_preference, hipblasLtMatmulPreferenceDestroy);
-
-    ABSL_RETURN_IF_ERROR(SetAttr<uint64_t>(
-        hip_preference, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-        max_workspace_size));
-
-    std::unique_ptr<ActivateContext> activation =
-        blas_lt_.executor_->Activate();
-
-    // hipBlasLt requires setting the bias pointer (even a dummy one), otherwise
-    // no algorithms can be found for "bias epilogues". This is to be removed
-    // later when this limitation is gone.
-    if (op_desc_.has_bias_epilogue()) {
-      static int64_t dummy_pointer = 0xACEBALL;
-      ABSL_RETURN_IF_ERROR(SetAttr(
-          op_desc_.get(), HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &dummy_pointer));
-    }
-
-    // hipBlasLt requires setting the a/b scale pointer (even a dummy one),
-    // otherwise no algorithms can be found for "a/b scaling". This is to be
-    // removed later when this limitation is gone.
-    switch (op_desc_.scale_mode()) {
-      case gpu::ScaleMode::kNone:
-        break;
-      case gpu::ScaleMode::kTensorScaling: {
-        static int64_t dummy_pointer = 0xACEBALL;
-        ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
-                                     HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-                                     &dummy_pointer));
-        ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
-                                     HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-                                     &dummy_pointer));
-        break;
-      }
-      case gpu::ScaleMode::kBlockScaling: {
-        static int64_t dummy_pointer = 0xACEBALL;
-        ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
-                                     HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-                                     &dummy_pointer));
-        ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
-                                     HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-                                     &dummy_pointer));
-        hipblasLtMatmulMatrixScale_t mx_scale =
-            HIPBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-        ABSL_RETURN_IF_ERROR(SetAttr(
-            op_desc_.get(), HIPBLASLT_MATMUL_DESC_A_SCALE_MODE, mx_scale));
-        ABSL_RETURN_IF_ERROR(SetAttr(
-            op_desc_.get(), HIPBLASLT_MATMUL_DESC_B_SCALE_MODE, mx_scale));
-        break;
-      }
-    }
-
-    // hipBLASLt only returns algorithms that honor D_SCALE_POINTER if it is
-    // set before the heuristic query. Otherwise it may return algorithms that
-    // silently ignore the D scale at execution time.
-    if (has_d_scale_) {
+  // hipBlasLt requires setting the a/b scale pointer (even a dummy one),
+  // otherwise no algorithms can be found for "a/b scaling". This is to be
+  // removed later when this limitation is gone.
+  switch (op_desc_.scale_mode()) {
+    case gpu::ScaleMode::kNone:
+      break;
+    case gpu::ScaleMode::kTensorScaling: {
       static int64_t dummy_pointer = 0xACEBALL;
       ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
-                                   HIPBLASLT_MATMUL_DESC_D_SCALE_POINTER,
+                                   HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER,
                                    &dummy_pointer));
+      ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
+                                   HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                   &dummy_pointer));
+      break;
     }
+    case gpu::ScaleMode::kBlockScaling: {
+      static int64_t dummy_pointer = 0xACEBALL;
+      ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
+                                   HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                   &dummy_pointer));
+      ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
+                                   HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                   &dummy_pointer));
+      hipblasLtMatmulMatrixScale_t mx_scale =
+          HIPBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+      ABSL_RETURN_IF_ERROR(SetAttr(
+          op_desc_.get(), HIPBLASLT_MATMUL_DESC_A_SCALE_MODE, mx_scale));
+      ABSL_RETURN_IF_ERROR(SetAttr(
+          op_desc_.get(), HIPBLASLT_MATMUL_DESC_B_SCALE_MODE, mx_scale));
+      break;
+    }
+  }
 
-    int found_algorithm_count = 0;
-    auto error = hipblasLtMatmulAlgoGetHeuristic(
-        blas_lt_.handle_.get(), op_desc_.get(), a_desc_.get(), b_desc_.get(),
-        c_desc_.get(), d_desc_.get(), preference.get(), max_algorithm_count,
-        results.data(), &found_algorithm_count);
-    if (error != 0) {
-      VLOG(0) << "hipblasLtMatmulAlgoGetHeuristic returned " << (int)error;
-      SE_HIPBLAS_RETURN_IF_ERROR(error);
-    }
-    results.resize(found_algorithm_count);
-  }  // end mutex block
+  // hipBLASLt only returns algorithms that honor D_SCALE_POINTER if it is
+  // set before the heuristic query. Otherwise it may return algorithms that
+  // silently ignore the D scale at execution time.
+  if (has_d_scale_) {
+    static int64_t dummy_pointer = 0xACEBALL;
+    ABSL_RETURN_IF_ERROR(SetAttr(
+        op_desc_.get(), HIPBLASLT_MATMUL_DESC_D_SCALE_POINTER, &dummy_pointer));
+  }
+
+  // The first query per problem type can take ~1 s, so it does not hold mu_:
+  // hipBLASLt only reads the handle there and locks its shared Tensile library
+  // state internally. RocRoller GEMMs serialize on rocroller_mu_ instead.
+  int found_algorithm_count = 0;
+  hipblasStatus_t error;
+  {
+    absl::MutexLockMaybe rocroller_lock(MayUseRocRoller(op_desc_.scale_mode())
+                                            ? &blas_lt_.rocroller_mu_
+                                            : nullptr);
+    error = hipblasLtMatmulAlgoGetHeuristic(
+        handle, op_desc_.get(), a_desc_.get(), b_desc_.get(), c_desc_.get(),
+        d_desc_.get(), preference.get(), max_algorithm_count, results.data(),
+        &found_algorithm_count);
+  }
+  if (error != 0) {
+    VLOG(0) << "hipblasLtMatmulAlgoGetHeuristic returned " << (int)error;
+    SE_HIPBLAS_RETURN_IF_ERROR(error);
+  }
+  results.resize(found_algorithm_count);
 
   std::vector<MatmulAlgorithm> algorithms;
   algorithms.reserve(results.size());
@@ -872,6 +888,7 @@ absl::Status BlasLt::RocBlasGemmPlan::ExecuteOnStream(
 absl::Status BlasLt::RegularMatmulPlan::ExecuteOnStream(
     Stream* stream, const gpu::BlasLt::MemoryArgs& args,
     blas::ProfileResult* profile_result) const {
+  absl::MutexLock plan_lock(plan_mu_);
   if (!algorithm_.has_value()) {
     return absl::InternalError(
         "Algorithm must be set before calling ExecuteOnStream!");
@@ -912,10 +929,11 @@ absl::Status BlasLt::RegularMatmulPlan::ExecuteOnStream(
   }
 
   {
+    absl::MutexLockMaybe rocroller_lock(MayUseRocRoller(op_desc_.scale_mode())
+                                            ? &blas_lt_.rocroller_mu_
+                                            : nullptr);
     absl::MutexLock lock(blas_lt_.mu_);
     TF_RET_CHECK(blas_lt_.handle_ != nullptr);
-    // We must set the bias and aux pointers while holding the mutex, to avoid a
-    // potential race condition from multiple threads sharing the same plan.
     if (op_desc_.has_bias_epilogue() && args.bias != nullptr) {
       ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
                                    HIPBLASLT_MATMUL_DESC_BIAS_POINTER,
@@ -975,32 +993,45 @@ absl::Status BlasLt::RegularMatmulPlan::ExecuteOnStream(
 auto BlasLt::GroupedMatmulPlan::GetAlgorithms(size_t max_algorithm_count,
                                               size_t max_workspace_size) const
     -> absl::StatusOr<std::vector<MatmulAlgorithm>> {
-  absl::MutexLock lock(blas_lt_.mu_);
-
+  absl::MutexLock plan_lock(plan_mu_);
   std::unique_ptr<ActivateContext> activation = blas_lt_.executor_->Activate();
 
   TF_RET_CHECK(grouped_gemm_ != nullptr) << "Grouped GEMM is not initialized";
   grouped_gemm_->setMaxWorkspaceBytes(max_workspace_size);
+  hipblasLtHandle_t handle;
+  {
+    absl::MutexLock lock(blas_lt_.mu_);
+    TF_RET_CHECK(blas_lt_.handle_ != nullptr);
+    handle = blas_lt_.handle_.get();
+  }
 
+  // Not under mu_, as in RegularMatmulPlan::GetAlgorithms: the first
+  // GetAllAlgos call can take several seconds. RocRoller queries serialize on
+  // rocroller_mu_ instead.
   const ProblemType& problem = problem_type_;
   hipblaslt_libstdcxx::Vector<hipblasLtMatmulHeuristicResult_t> heuristicResult;
-  hipblasStatus_t status = hipblaslt_libstdcxx::GetAllAlgos(
-      blas_lt_.handle_.get(), hipblaslt_ext::GemmType::HIPBLASLT_GROUPED_GEMM,
-      problem.op_a, problem.op_b, problem.type_a, problem.type_b,
-      problem.type_c, problem.type_d, problem.compute_type, heuristicResult);
-  SE_HIPBLAS_RETURN_IF_ERROR(status);
-  VLOG(2) << "Total heuristics found: " << heuristicResult.size();
   std::vector<MatmulAlgorithm> algorithms;
   algorithms.reserve(max_algorithm_count);
-  for (hipblasLtMatmulHeuristicResult_t& result : heuristicResult) {
-    if (algorithms.size() >= max_algorithm_count) {
-      break;
-    }
-    size_t workspace_size = 0;
-    if ((result.state == HIPBLAS_STATUS_SUCCESS) &&
-        (grouped_gemm_->isAlgoSupported(result.algo, workspace_size) ==
-         HIPBLAS_STATUS_SUCCESS)) {
-      algorithms.push_back({result.algo, result.workspaceSize});
+  {
+    absl::MutexLockMaybe rocroller_lock(MayUseRocRoller(gpu::ScaleMode::kNone)
+                                            ? &blas_lt_.rocroller_mu_
+                                            : nullptr);
+    hipblasStatus_t status = hipblaslt_libstdcxx::GetAllAlgos(
+        handle, hipblaslt_ext::GemmType::HIPBLASLT_GROUPED_GEMM, problem.op_a,
+        problem.op_b, problem.type_a, problem.type_b, problem.type_c,
+        problem.type_d, problem.compute_type, heuristicResult);
+    SE_HIPBLAS_RETURN_IF_ERROR(status);
+    VLOG(2) << "Total heuristics found: " << heuristicResult.size();
+    for (hipblasLtMatmulHeuristicResult_t& result : heuristicResult) {
+      if (algorithms.size() >= max_algorithm_count) {
+        break;
+      }
+      size_t workspace_size = 0;
+      if ((result.state == HIPBLAS_STATUS_SUCCESS) &&
+          (grouped_gemm_->isAlgoSupported(result.algo, workspace_size) ==
+           HIPBLAS_STATUS_SUCCESS)) {
+        algorithms.push_back({result.algo, result.workspaceSize});
+      }
     }
   }
 
@@ -1091,6 +1122,7 @@ absl::Status BlasLt::GroupedMatmulPlan::DoInitialize(
       AsHipblasDataType(cfg_.type_c), AsHipblasDataType(cfg_.type_d),
       AsHipblasComputeType(compute_type));
 
+  absl::MutexLock plan_lock(plan_mu_);
   absl::MutexLock lock(blas_lt_.mu_);
   problem_type_ = ProblemType{problem.getOpA(),        problem.getOpB(),
                               problem.getTypeA(),      problem.getTypeB(),
@@ -1167,11 +1199,15 @@ absl::StatusOr<BlasLt::MatmulPlanPtr> BlasLt::GetMatmulPlan(
 absl::Status BlasLt::GroupedMatmulPlan::ExecuteOnStream(
     Stream* stream, const MemoryArgs& args,
     blas::ProfileResult* profile_result) const {
+  absl::MutexLock plan_lock(plan_mu_);
   if (!algorithm_.has_value()) {
     return absl::InternalError(
         "Algorithm must be set before calling ExecuteOnStream!");
   }
 
+  absl::MutexLockMaybe rocroller_lock(MayUseRocRoller(gpu::ScaleMode::kNone)
+                                          ? &blas_lt_.rocroller_mu_
+                                          : nullptr);
   absl::MutexLock lock(blas_lt_.mu_);
 
   // The first chunk of the workspace is reserved for userargs.
@@ -1185,7 +1221,7 @@ absl::Status BlasLt::GroupedMatmulPlan::ExecuteOnStream(
     saved_address_workspace_ = args.workspace;
   }
 
-  auto Log2ByteWidth = [](blas::DataType ty) -> uint8_t {
+  auto ByteWidth = [](blas::DataType ty) -> uint32_t {
     switch (ty) {
       case blas::DataType::kInt8:
       case blas::DataType::kF8E5M2:
@@ -1195,19 +1231,19 @@ absl::Status BlasLt::GroupedMatmulPlan::ExecuteOnStream(
       case blas::DataType::kF8E4M3:
       case blas::DataType::kF8E3M4:
       case blas::DataType::kF8E8M0FNU:
-        return 0;
+        return 1;
       case blas::DataType::kBF16:
       case blas::DataType::kHalf:
-        return 1;
+        return 2;
       case blas::DataType::kFloat:
       case blas::DataType::kInt32:
-        return 2;
+        return 4;
       case blas::DataType::kComplexFloat:
       case blas::DataType::kDouble:
       case blas::DataType::kInt64:
-        return 3;
+        return 8;
       case blas::DataType::kComplexDouble:
-        return 4;
+        return 16;
       default:
         LOG(FATAL) << "Unknown DataType " << static_cast<int32_t>(ty);
     }
@@ -1218,11 +1254,6 @@ absl::Status BlasLt::GroupedMatmulPlan::ExecuteOnStream(
     std::swap(a, b);
   }
   const DeviceAddressBase& d_userArgs = args.workspace;
-
-  uint8_t log2_byte_width_elem_a = Log2ByteWidth(cfg_.type_a);
-  uint8_t log2_byte_width_elem_b = Log2ByteWidth(cfg_.type_b);
-  uint8_t log2_byte_width_elem_c = Log2ByteWidth(cfg_.type_c);
-  uint8_t log2_byte_width_elem_d = Log2ByteWidth(cfg_.type_d);
 
   auto group_size_bytewidth =
       (cfg_.ragged_mode != gpu::RaggedDotMode::kRaggedBatch)
@@ -1258,15 +1289,55 @@ absl::Status BlasLt::GroupedMatmulPlan::ExecuteOnStream(
 
   bool has_matrix_bias = (cfg_.beta != 0.0);
 
-  GroupGemmUpdateArgs(
-      hip_stream, d_userArgs, a, b, args.c, args.d, args.bias, args.group_sizes,
-      group_size_bytewidth, log2_byte_width_elem_a, log2_byte_width_elem_b,
-      log2_byte_width_elem_c, log2_byte_width_elem_d, cfg_.stride_ragged_dim,
-      cfg_.stride_group_dim, cfg_.c_stride_ragged_dim,
-      cfg_.output_stride_ragged_dim, cfg_.must_swap_operands, cfg_.m, cfg_.n,
-      cfg_.k, cfg_.batch_count, strideA1, strideA2, strideB1, strideB2,
-      strideC1, strideC2, strideD1, strideD2, cfg_.ragged_mode,
-      cfg_.group_count, activation_type_, bias_type_, has_matrix_bias);
+  // Convert element strides to byte strides. The operand swap is applied first
+  // so each stride is premultiplied by its own operand's element width, which
+  // lets the kernel skip the per-element width shift.
+  uint64_t stride_a_bytes = static_cast<uint64_t>(cfg_.stride_ragged_dim);
+  uint64_t stride_b_bytes = static_cast<uint64_t>(cfg_.stride_group_dim);
+  if (cfg_.must_swap_operands) {
+    std::swap(stride_a_bytes, stride_b_bytes);
+  }
+  stride_a_bytes *= ByteWidth(cfg_.type_a);
+  stride_b_bytes *= ByteWidth(cfg_.type_b);
+  uint64_t c_stride_ragged_dim_bytes =
+      static_cast<uint64_t>(cfg_.c_stride_ragged_dim) * ByteWidth(cfg_.type_c);
+  uint64_t output_stride_ragged_dim_bytes =
+      static_cast<uint64_t>(cfg_.output_stride_ragged_dim) *
+      ByteWidth(cfg_.type_d);
+
+  GroupGemmUpdateArgsParams update_args_params{
+      /*args=*/d_userArgs,
+      /*a=*/a,
+      /*b=*/b,
+      /*c=*/args.c,
+      /*d=*/args.d,
+      /*bias=*/args.bias,
+      /*group_sizes=*/args.group_sizes,
+      /*group_size_bytewidth=*/static_cast<uint8_t>(group_size_bytewidth),
+      stride_a_bytes,
+      stride_b_bytes,
+      c_stride_ragged_dim_bytes,
+      output_stride_ragged_dim_bytes,
+      cfg_.must_swap_operands,
+      /*m=*/static_cast<uint32_t>(cfg_.m),
+      /*n=*/static_cast<uint32_t>(cfg_.n),
+      /*k=*/static_cast<uint32_t>(cfg_.k),
+      /*batch=*/static_cast<uint32_t>(cfg_.batch_count),
+      strideA1,
+      strideA2,
+      strideB1,
+      strideB2,
+      strideC1,
+      strideC2,
+      strideD1,
+      strideD2,
+      cfg_.ragged_mode,
+      /*num_gemms=*/static_cast<uint32_t>(cfg_.group_count),
+      activation_type_,
+      bias_type_,
+      has_matrix_bias,
+  };
+  GroupGemmUpdateArgs(hip_stream, update_args_params);
 
   SE_HIPBLAS_RETURN_IF_ERROR(
       grouped_gemm_->run(d_userArgs.opaque(), hip_stream));
