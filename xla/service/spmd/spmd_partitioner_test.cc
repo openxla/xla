@@ -136,7 +136,8 @@ class SpmdPartitioningTest
   absl::StatusOr<std::unique_ptr<HloModule>> PartitionComputation(
       absl::string_view hlo_module, int64_t num_devices,
       SpmdPartitionerOptions options = SpmdPartitionerOptions(),
-      bool enable_enzyme_opt = false) {
+      bool enable_enzyme_opt = false,
+      bool enable_original_value_recovery_table = false) {
     const auto& [sharding_type, enable_rgv3] = GetParam();
     options.allow_module_signature_change = true;
     auto collective_ops_creator =
@@ -152,6 +153,10 @@ class SpmdPartitioningTest
         enable_rgv3);
     if (enable_enzyme_opt) {
       config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(true);
+    }
+    if (enable_original_value_recovery_table) {
+      config.mutable_debug_options()
+          .set_xla_enable_original_value_recovery_table(true);
     }
     ABSL_ASSIGN_OR_RETURN(auto module,
                           ParseAndReturnVerifiedModule(hlo_module, config));
@@ -24924,8 +24929,11 @@ ENTRY entry {
   ROOT %add = f32[5,1024,1024]{2,1,0} add(%constant.1, %constant.2), sharding={devices=[8,2,1]<=[16]}, origin={{"broadcast.443"}}
 })";
 
-  ASSERT_OK_AND_ASSIGN(auto module,
-                       PartitionComputation(hlo_string, /*num_devices=*/16));
+  ASSERT_OK_AND_ASSIGN(
+      auto module, PartitionComputation(
+                       hlo_string, /*num_devices=*/16, SpmdPartitionerOptions(),
+                       /*enable_enzyme_opt=*/false,
+                       /*enable_original_value_recovery_table=*/true));
   const HloComputation* recovery_computation =
       module->original_value_recovery_table()
           .begin()
@@ -24982,8 +24990,11 @@ ENTRY entry {
   ROOT %add = f32[5,1024,1024]{2,1,0} add(%param.1, %param.2), sharding={devices=[8,2,1]<=[2,4,2]T(2,1,0)}, origin={{"broadcast.443"}}
 })";
 
-  ASSERT_OK_AND_ASSIGN(auto module,
-                       PartitionComputation(hlo_string, /*num_devices=*/16));
+  ASSERT_OK_AND_ASSIGN(
+      auto module, PartitionComputation(
+                       hlo_string, /*num_devices=*/16, SpmdPartitionerOptions(),
+                       /*enable_enzyme_opt=*/false,
+                       /*enable_original_value_recovery_table=*/true));
   const HloComputation* recovery_computation =
       module->original_value_recovery_table()
           .begin()
@@ -25043,14 +25054,36 @@ ENTRY entry {
   ROOT infeed.data = (f32[9,2]{1,0}, f32[2]{0}) get-tuple-element(infeed),
     index=0, sharding={{devices=[2,1]<=[2]}, {replicated}}, origin={({"a"}, {"b"})}
 })";
-  ASSERT_OK_AND_ASSIGN(auto module,
-                       PartitionComputation(hlo_string, /*num_devices=*/2));
+  ASSERT_OK_AND_ASSIGN(
+      auto module, PartitionComputation(
+                       hlo_string, /*num_devices=*/2, SpmdPartitionerOptions(),
+                       /*enable_enzyme_opt=*/false,
+                       /*enable_original_value_recovery_table=*/true));
   EXPECT_EQ(module->original_value_recovery_table().size(), 1);
   EXPECT_EQ(module->original_value_recovery_table().begin()->first.ToString(),
             R"("a")");
   EXPECT_EQ(
       module->original_value_recovery_table().begin()->second.first.ToString(),
       R"("a)" + std::string(kOriginalValuePlaceholderDelimiter) + R"(0")");
+}
+
+TEST_P(SpmdPartitioningTest,
+       OriginalValueRecoveryTableDisabledByDefaultForTupleSharding) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  token0 = token[] after-all(), sharding={maximal device=0}
+  infeed = ((f32[9,2]{1,0}, f32[2]{0}), token[]) infeed(token0),
+    sharding={{devices=[2,1]<=[2]}, {replicated}, {maximal device=0}}
+  ROOT infeed.data = (f32[9,2]{1,0}, f32[2]{0}) get-tuple-element(infeed),
+    index=0, sharding={{devices=[2,1]<=[2]}, {replicated}}, origin={({"a"}, {"b"})}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+  EXPECT_TRUE(module->original_value_recovery_table().empty());
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_EQ(root->original_value(), nullptr);
 }
 
 TEST_P(SpmdPartitioningTest, OriginalValueWithManualSubgroupSharding) {
@@ -25063,8 +25096,11 @@ ENTRY entry {
   ROOT %add = f32[8,1024,1024]{2,1,0} add(%param.1, %param.2), sharding={devices=[2,1,1,2,2]<=[8] last_tile_dims={manual, replicated}}, origin={{"broadcast.443"}}
 })";
 
-  ASSERT_OK_AND_ASSIGN(auto module,
-                       PartitionComputation(hlo_string, /*num_devices=*/8));
+  ASSERT_OK_AND_ASSIGN(
+      auto module, PartitionComputation(
+                       hlo_string, /*num_devices=*/8, SpmdPartitionerOptions(),
+                       /*enable_enzyme_opt=*/false,
+                       /*enable_original_value_recovery_table=*/true));
   EXPECT_EQ(module->original_value_recovery_table().size(), 1);
   const HloComputation* recovery_computation =
       module->original_value_recovery_table()
