@@ -338,6 +338,8 @@ xla_test(
         ":cub_sort_test_utils",
         ":cub_sort_thunk_emitter",
         ":cub_sort_thunk_emitter_registration",
+        "//third_party/gloop/util/gtl:c_memcmp",
+        "//third_party/gloop/util/gtl:c_memcpy",
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
