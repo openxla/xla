@@ -1231,6 +1231,7 @@ WhileLoopAnalysis::IsSupportedDynamicUpdateSlice(
             << to_insert_into->ToString();
     return std::nullopt;
   }
+  bool has_read_modify_write = false;
   // If Level is > 0 then we already did our analysis in the previous
   // iteration for safeness of this index to transform.
   if (level_to_operate_on == 0) {
@@ -1249,7 +1250,6 @@ WhileLoopAnalysis::IsSupportedDynamicUpdateSlice(
     // Its users should only be the DUS itself or, when pipelining forward,
     // dynamic-slices reading the slab the DUS writes (a read-modify-write, e.g.
     // an in-place accumulation into a stacked buffer).
-    bool has_read_modify_write = false;
     if (level_to_operate_on == 0 &&
         !CheckParameterUsageIsCompatible(
             to_insert_into, dyn_update, dyn_update_idx, *sliced_dim,
@@ -1306,6 +1306,18 @@ WhileLoopAnalysis::IsSupportedDynamicUpdateSlice(
   if (!output_idx.has_value()) {
     VLOG(5) << "Skipping " << instr->name()
             << " because couldn't find unique output index for insertion";
+    return std::nullopt;
+  }
+  // The deferred reads and write of a read-modify-write use the slab's loop
+  // state position, so the update must go back to the position it was read
+  // from. A loop that moves the slab to another position is not supported.
+  if (has_read_modify_write &&
+      (gte_for_insert->opcode() != HloOpcode::kGetTupleElement ||
+       gte_for_insert->tuple_index() != *output_idx)) {
+    VLOG(5) << "Skipping " << instr->name()
+            << " because the read-modify-write output goes to loop state "
+               "position "
+            << *output_idx << ", not to the position it reads from";
     return std::nullopt;
   }
   return std::make_pair(*sliced_dim, *output_idx);
