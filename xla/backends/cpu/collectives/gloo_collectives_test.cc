@@ -145,9 +145,11 @@ TEST(GlooCollectives, BroadcastRotatesRootWithThreeRanks) {
         int root = i % 3;
         std::vector<int32_t> input = {100 * i + rank, -rank};
         std::vector<int32_t> output(2);
-        ASSERT_OK(
-            communicator->Broadcast({}, {}, S32, 0, RankId(root), executor)
-                .Await());
+        ASSERT_OK(communicator
+                      ->Broadcast(se::DeviceAddressBase(),
+                                  se::DeviceAddressBase(), S32, 0, RankId(root),
+                                  executor)
+                      .Await());
         const auto send =
             rank == root ? AsDeviceMemory(input) : se::DeviceAddressBase();
         ASSERT_OK(communicator
@@ -172,15 +174,21 @@ TEST(GlooCollectives, BroadcastRejectsInvalidRootAndBuffers) {
                                 /*num_ranks=*/2);
   CpuCollectives::Executor executor(
       MakeRendezvousKey({GlobalDeviceId(0), GlobalDeviceId(1)}), kTimeout);
-  EXPECT_THAT(
-      communicator.Broadcast({}, {}, U8, 0, RankId(-1), executor).Await(),
-      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_THAT(
-      communicator.Broadcast({}, {}, U8, 0, RankId(2), executor).Await(),
-      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_THAT(
-      communicator.Broadcast({}, {}, U8, 1, RankId(0), executor).Await(),
-      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(communicator
+                  .Broadcast(se::DeviceAddressBase(), se::DeviceAddressBase(),
+                             U8, 0, RankId(-1), executor)
+                  .Await(),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(communicator
+                  .Broadcast(se::DeviceAddressBase(), se::DeviceAddressBase(),
+                             U8, 0, RankId(2), executor)
+                  .Await(),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(communicator
+                  .Broadcast(se::DeviceAddressBase(), se::DeviceAddressBase(),
+                             U8, 1, RankId(0), executor)
+                  .Await(),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
   const se::DeviceAddressBase null_buffer(nullptr, 1);
   EXPECT_THAT(
       communicator

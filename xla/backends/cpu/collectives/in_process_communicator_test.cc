@@ -69,12 +69,18 @@ TEST(InProcessCommunicatorTest, BroadcastRejectsDisagreementOnRoot) {
   std::thread peer([&] {
     InProcessCommunicator comm(1, devices.size());
     CpuCollectives::Executor executor(key, absl::Seconds(10));
-    EXPECT_EQ(comm.Broadcast({}, {}, U8, 0, RankId(1), executor).Await().code(),
+    EXPECT_EQ(comm.Broadcast(se::DeviceAddressBase(), se::DeviceAddressBase(),
+                             U8, 0, RankId(1), executor)
+                  .Await()
+                  .code(),
               absl::StatusCode::kInvalidArgument);
   });
   InProcessCommunicator comm(0, devices.size());
   CpuCollectives::Executor executor(key, absl::Seconds(10));
-  EXPECT_EQ(comm.Broadcast({}, {}, U8, 0, RankId(0), executor).Await().code(),
+  EXPECT_EQ(comm.Broadcast(se::DeviceAddressBase(), se::DeviceAddressBase(), U8,
+                           0, RankId(0), executor)
+                .Await()
+                .code(),
             absl::StatusCode::kInvalidArgument);
   peer.join();
 }
