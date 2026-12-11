@@ -13,17 +13,15 @@ limitations under the License.
 
 #include "xla/service/cpu/cpu_compiler.h"
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
-#include "tsl/platform/platform.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
@@ -34,12 +32,56 @@ limitations under the License.
 #include "xla/tests/hlo_pjrt_test_base.h"
 #include "xla/tsl/lib/monitoring/collected_metrics.h"
 #include "xla/tsl/lib/monitoring/collection_registry.h"
+#include "tsl/platform/platform.h"
 
 namespace xla {
 namespace cpu {
 namespace {
 
 using CpuCompilerTest = HloTestBase;
+
+class CpuAllGatherCombiningTest : public HloTestBase {
+ protected:
+  void ExpectAllGathers(int64_t threshold, int64_t expected_gathers,
+                        int64_t expected_operands) {
+    constexpr absl::string_view hlo = R"(
+      HloModule all_gathers
+      ENTRY main {
+        lhs = f32[8] parameter(0)
+        rhs = f32[8] parameter(1)
+        a = f32[16] all-gather(lhs), replica_groups={{0,1}}, dimensions={0}
+        b = f32[16] all-gather(rhs), replica_groups={{0,1}}, dimensions={0}
+        ROOT result = (f32[16], f32[16]) tuple(a, b)
+      }
+    )";
+
+    HloModuleConfig config;
+    config.set_replica_count(2);
+    auto options = GetDebugOptionsForTest();
+    options.set_xla_cpu_all_gather_combine_threshold_bytes(threshold);
+    config.set_debug_options(options);
+    ASSERT_OK_AND_ASSIGN(auto module, GetOptimizedModule(hlo, config));
+    int64_t gather_count = 0;
+    for (const auto* instruction :
+         module->entry_computation()->instructions()) {
+      if (instruction->opcode() == HloOpcode::kAllGather) {
+        ++gather_count;
+        EXPECT_EQ(instruction->operand_count(), expected_operands);
+      }
+    }
+    EXPECT_EQ(gather_count, expected_gathers);
+  }
+};
+
+TEST_F(CpuAllGatherCombiningTest, DisabledLeavesTwoGathers) {
+  ExpectAllGathers(/*threshold=*/0, /*expected_gathers=*/2,
+                   /*expected_operands=*/1);
+}
+
+TEST_F(CpuAllGatherCombiningTest, EnabledCombinesGathers) {
+  ExpectAllGathers(/*threshold=*/1024, /*expected_gathers=*/1,
+                   /*expected_operands=*/2);
+}
 
 using CpuCompilerBufferAssignmentTest = HloHardwareIndependentTestBase;
 

@@ -67,10 +67,6 @@ limitations under the License.
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
-#include "tsl/platform/cpu_info.h"
-#include "tsl/platform/logging.h"  // IWYU pragma: keep
-#include "tsl/profiler/lib/traceme.h"
-#include "tsl/profiler/lib/traceme_encode.h"
 #include "xla/backends/cpu/alias_info.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/backends/cpu/codegen/builtin_definition_generator.h"
@@ -111,6 +107,7 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/hlo/transforms/call_inliner.h"
 #include "xla/hlo/transforms/change_op_data_type.h"
+#include "xla/hlo/transforms/collectives/all_gather_combiner.h"
 #include "xla/hlo/transforms/collectives/all_reduce_promotion.h"
 #include "xla/hlo/transforms/collectives/all_to_all_decomposer.h"
 #include "xla/hlo/transforms/collectives/async_collective_custom_call_rewriter.h"
@@ -238,6 +235,10 @@ limitations under the License.
 #include "xla/util.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/cpu_info.h"
+#include "tsl/platform/logging.h"  // IWYU pragma: keep
+#include "tsl/profiler/lib/traceme.h"
+#include "tsl/profiler/lib/traceme_encode.h"
 
 #ifdef TF_LLVM_X86_AVAILABLE
 #include "llvm/TargetParser/X86TargetParser.h"
@@ -1034,6 +1035,15 @@ absl::Status CpuCompiler::RunHloPassesAfterLayoutAssn(
   constexpr int64_t kCombineBytes = std::numeric_limits<int64_t>::max();
   constexpr int64_t kCombineCount = 256;
   pipeline.AddPass<CpuAllReduceCombiner>(kCombineBytes, kCombineCount);
+  const int64_t all_gather_threshold =
+      module->config()
+          .debug_options()
+          .xla_cpu_all_gather_combine_threshold_bytes();
+  if (all_gather_threshold > 0) {
+    pipeline.AddPass<AllGatherCombiner>(all_gather_threshold,
+                                        /*combine_threshold_count=*/64,
+                                        /*combine_by_dim=*/true);
+  }
   pipeline.AddPass<TupleSimplifier>();
 
   // The LayoutAssignment pass may leave behind kCopy instructions which are
