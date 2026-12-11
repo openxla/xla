@@ -432,6 +432,21 @@ onednn_cc_test(
     ],
 )
 
+onednn_cc_test(
+    name = "onednn_util_test",
+    srcs = ["onednn_util_test.cc"],
+    copts = tsl_copts(),
+    deps = [
+        "//xla:xla_data_proto_cc",
+        "//xla/service/cpu:onednn_memory_util",
+        "//xla/service/cpu:onednn_util",
+        "//xla/tsl/mkl:onednn",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_googletest//:gtest_main",
+        "@tsl//tsl/platform:platform_port",
+    ],
+)
+
 xla_test(
     name = "cpu_copy_test",
     srcs = ["cpu_copy_test.cc"],
