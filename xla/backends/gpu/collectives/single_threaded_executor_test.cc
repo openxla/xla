@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <string>
 
+#include "absl/base/attributes.h"
 #include "absl/synchronization/blocking_counter.h"
 #include "absl/synchronization/notification.h"
 #include "xla/tsl/platform/env.h"
@@ -74,6 +75,40 @@ TEST(SingleThreadedExecutor, FunctionsRunOnOneThread) {
     });
   }
   all_done.Wait();
+}
+
+// Recursively consumes about `depth` * 64 KiB of stack and returns a value
+// that depends on every frame, so the recursion can't be optimized away.
+ABSL_ATTRIBUTE_NOINLINE int ConsumeStack(int depth) {
+  volatile unsigned char buffer[64 * 1024];
+  buffer[0] = static_cast<unsigned char>(depth);
+  buffer[sizeof(buffer) - 1] = static_cast<unsigned char>(depth);
+  if (depth == 0) {
+    return buffer[0];
+  }
+  return ConsumeStack(depth - 1) + buffer[0] + buffer[sizeof(buffer) - 1];
+}
+
+TEST(SingleThreadedExecutor, TasksCanUseALargeStack) {
+  // NCCL communicator creation runs on this executor, and NCCL's topology
+  // search recurses once per GPU, so large cliques need far more stack than the
+  // default thread stack provides. Use 32 MiB, half of the configured stack.
+  constexpr int kDepth = 512;
+  tsl::Env* env = tsl::Env::Default();
+  xla::gpu::SingleThreadedExecutor executor(*env);
+
+  int result = -1;
+  absl::Notification done;
+  executor.Execute([&]() {
+    result = ConsumeStack(kDepth);
+    done.Notify();
+  });
+  done.WaitForNotification();
+  int expected = 0;
+  for (int depth = 1; depth <= kDepth; ++depth) {
+    expected += 2 * static_cast<unsigned char>(depth);
+  }
+  EXPECT_EQ(result, expected);
 }
 
 }  // namespace
