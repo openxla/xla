@@ -7514,5 +7514,456 @@ ENTRY main {
             FindInstruction(module.get(), "c1"));
 }
 
+TEST_F(CopyInsertionTest,
+       PreservesCopyWhenSubstitutionIntroducesIllegalSharing) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule SubstitutionSharingHazards,
+  input_output_alias={
+    {3}: (3, {}, must-alias),
+    {4}: (4, {}, must-alias),
+    {8}: (5, {}, must-alias),
+    {10}: (6, {}, must-alias),
+    {11}: (7, {}, must-alias),
+    {15}: (9, {}, must-alias)
+  }
+
+lt_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT cmp = pred[] compare(lhs, rhs), direction=LT
+}
+
+ENTRY main {
+  p0 = f32[8]{0} parameter(0)
+  p1 = f32[8]{0} parameter(1)
+  u = f32[2]{0} parameter(2)
+  p_sort = f32[8]{0} parameter(3)
+  p_sort_single = f32[8]{0} parameter(4)
+  p_sort_bc = f32[8]{0} parameter(5)
+  p_sort_gte = f32[8]{0} parameter(6)
+  p_sort_single_bc = f32[8]{0} parameter(7)
+  u_2d = f32[1,4]{1,0} parameter(8)
+  p_sort_dup = f32[8]{0} parameter(9)
+  z = s32[] constant(0)
+
+  // Constant copied into an in-place DUS cannot be overwritten in place,
+  // whether direct or forwarded through bitcast or tuple/get-tuple-element.
+  k = f32[8]{0} constant({0, 1, 2, 3, 4, 5, 6, 7})
+  k_read = f32[8]{0} negate(k)
+  c_const = f32[8]{0} copy(k)
+  dus_const = f32[8]{0} dynamic-update-slice(c_const, u, z)
+
+  c_const_bc = f32[8]{0} copy(k)
+  bc_const = f32[2,4]{1,0} bitcast(c_const_bc)
+  dus_const_bc = f32[2,4]{1,0} dynamic-update-slice(bc_const, u_2d, z, z)
+
+  c_const_gte = f32[8]{0} copy(k)
+  tup_const = (f32[8]{0}) tuple(c_const_gte)
+  gte_const = f32[8]{0} get-tuple-element(tup_const), index=0
+  dus_const_gte = f32[8]{0} dynamic-update-slice(gte_const, u, z)
+
+  // Read-only copy of a constant remains removable.
+  c_const_ro = f32[8]{0} copy(k)
+  ro_use = f32[8]{0} add(c_const_ro, p0)
+
+  // Sort requires its shared operand to have no other users, even when the
+  // extra reader is ordered before the copy or wrapped in bitcast/tuple+GTE.
+  sort_read = f32[8]{0} negate(p_sort)
+  c_sort = f32[8]{0} copy(p_sort), control-predecessors={sort_read}
+  sorted = f32[8]{0} sort(c_sort), dimensions={0}, to_apply=lt_f32
+
+  c_sort_single = f32[8]{0} copy(p_sort_single)
+  sorted_single = f32[8]{0} sort(c_sort_single), dimensions={0}, to_apply=lt_f32
+
+  sort_bc_read = f32[8]{0} negate(p_sort_bc)
+  c_sort_bc = f32[8]{0} copy(p_sort_bc), control-predecessors={sort_bc_read}
+  bc_sort = f32[2,4]{1,0} bitcast(c_sort_bc)
+  sorted_bc = f32[2,4]{1,0} sort(bc_sort), dimensions={1}, to_apply=lt_f32
+  sorted_bc_out = f32[8]{0} bitcast(sorted_bc)
+
+  sort_gte_read = f32[8]{0} negate(p_sort_gte)
+  c_sort_gte = f32[8]{0} copy(p_sort_gte), control-predecessors={sort_gte_read}
+  tup_sort = (f32[8]{0}) tuple(c_sort_gte)
+  gte_sort = f32[8]{0} get-tuple-element(tup_sort), index=0
+  sorted_gte = f32[8]{0} sort(gte_sort), dimensions={0}, to_apply=lt_f32
+
+  c_sort_single_bc = f32[8]{0} copy(p_sort_single_bc)
+  bc_sort_single = f32[2,4]{1,0} bitcast(c_sort_single_bc)
+  sorted_single_bc = f32[2,4]{1,0} sort(bc_sort_single), dimensions={1},
+      to_apply=lt_f32
+  sorted_single_bc_out = f32[8]{0} bitcast(sorted_single_bc)
+
+  // Self-update DUS cannot share operand 0 when operand 1 is the same buffer,
+  // including through bitcast wrappers.
+  x_self = f32[8]{0} subtract(p0, p1)
+  c_self = f32[8]{0} copy(x_self)
+  dus_self = f32[8]{0} dynamic-update-slice(c_self, x_self, z)
+
+  x_self_bc = f32[8]{0} multiply(p0, p1)
+  c_self_bc = f32[8]{0} copy(x_self_bc)
+  bc_self_lhs = f32[8]{0} bitcast(c_self_bc)
+  bc_self_rhs = f32[8]{0} bitcast(x_self_bc)
+  dus_self_bc = f32[8]{0} dynamic-update-slice(bc_self_lhs, bc_self_rhs, z)
+
+  // Sort cannot share when `p_sort_dup` appears in two slots of one `tuple`.
+  tup_dup = (f32[8]{0}, f32[8]{0}) tuple(p_sort_dup, p_sort_dup)
+  gte_dup0 = f32[8]{0} get-tuple-element(tup_dup), index=0
+  gte_dup1 = f32[8]{0} get-tuple-element(tup_dup), index=1
+  dup_read = f32[8]{0} negate(gte_dup1)
+  c_sort_dup = f32[8]{0} copy(gte_dup0), control-predecessors={dup_read}
+  sorted_dup = f32[8]{0} sort(c_sort_dup), dimensions={0}, to_apply=lt_f32
+
+  // In-place custom-call aliasing tuple slot `{0}` cannot share when another
+  // operand at a different tuple depth reads the same producer after elision.
+  x_mixed = f32[8]{0} add(p0, p1)
+  c_mixed = f32[8]{0} copy(x_mixed)
+  tup_mixed = (f32[8]{0}, f32[8]{0}) tuple(c_mixed, p1)
+  cc_mixed = f32[8]{0} custom-call(tup_mixed, x_mixed),
+      custom_call_target="MixedDepthInPlace",
+      output_to_operand_aliasing={{}: (0, {0})}
+
+  ROOT out = (f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0},
+              f32[2,4]{1,0}, f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0},
+              f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0},
+              f32[8]{0})
+      tuple(k_read, dus_const, sort_read, sorted, sorted_single, dus_self,
+            dus_const_bc, dus_const_gte, sorted_bc_out, sort_bc_read,
+            sorted_gte, sorted_single_bc_out, sort_gte_read, ro_use,
+            dus_self_bc, sorted_dup, dup_read, cc_mixed)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  const HloDataflowAnalysis& dataflow = alias_analysis->dataflow_analysis();
+  EXPECT_FALSE(dataflow.CanShareOperandBufferWithUser(
+      FindInstruction(module.get(), "bc_const"), {},
+      FindInstruction(module.get(), "dus_const_bc"), {}, &alias_info_,
+      FindInstruction(module.get(), "c_const_bc")));
+  EXPECT_FALSE(dataflow.CanShareOperandBufferWithUser(
+      FindInstruction(module.get(), "gte_const"), {},
+      FindInstruction(module.get(), "dus_const_gte"), {}, &alias_info_,
+      FindInstruction(module.get(), "c_const_gte")));
+  EXPECT_FALSE(dataflow.CanShareOperandBufferWithUser(
+      FindInstruction(module.get(), "bc_self_lhs"), {},
+      FindInstruction(module.get(), "dus_self_bc"), {}, &alias_info_,
+      FindInstruction(module.get(), "c_self_bc")));
+  EXPECT_FALSE(dataflow.CanShareOperandBufferWithUser(
+      FindInstruction(module.get(), "tup_mixed"), {0},
+      FindInstruction(module.get(), "cc_mixed"), {}, &alias_info_,
+      FindInstruction(module.get(), "c_mixed")));
+
+  DependencyHloOrdering ordering(module.get());
+  CopyRemover copy_remover(*module, *alias_analysis, &alias_info_, &ordering,
+                           /*execution_threads=*/{});
+  EXPECT_FALSE(
+      copy_remover.TryElideCopy(FindInstruction(module.get(), "c_const")));
+  EXPECT_FALSE(
+      copy_remover.TryElideCopy(FindInstruction(module.get(), "c_const_bc")));
+  EXPECT_FALSE(
+      copy_remover.TryElideCopy(FindInstruction(module.get(), "c_const_gte")));
+  EXPECT_TRUE(
+      copy_remover.TryElideCopy(FindInstruction(module.get(), "c_const_ro")));
+  EXPECT_FALSE(
+      copy_remover.TryElideCopy(FindInstruction(module.get(), "c_sort")));
+  EXPECT_TRUE(copy_remover.TryElideCopy(
+      FindInstruction(module.get(), "c_sort_single")));
+  EXPECT_FALSE(
+      copy_remover.TryElideCopy(FindInstruction(module.get(), "c_sort_bc")));
+  EXPECT_FALSE(
+      copy_remover.TryElideCopy(FindInstruction(module.get(), "c_sort_gte")));
+  EXPECT_TRUE(copy_remover.TryElideCopy(
+      FindInstruction(module.get(), "c_sort_single_bc")));
+  EXPECT_FALSE(
+      copy_remover.TryElideCopy(FindInstruction(module.get(), "c_sort_dup")));
+  EXPECT_FALSE(
+      copy_remover.TryElideCopy(FindInstruction(module.get(), "c_self")));
+  EXPECT_FALSE(
+      copy_remover.TryElideCopy(FindInstruction(module.get(), "c_self_bc")));
+  EXPECT_FALSE(
+      copy_remover.TryElideCopy(FindInstruction(module.get(), "c_mixed")));
+}
+
+TEST_F(CopyInsertionTest, HandlesAsyncSameInstructionSharing) {
+  // Unused async parameters (where the wrapped root does not use the parameter)
+  // and async-done output uses at `{1, k}` (with `k >= num_parameters`) must
+  // not trigger CHECK failures, while an out-of-place async transpose on an
+  // aliased parameter must retain its copy.
+  constexpr absl::string_view kAsyncEdgeCasesHlo = R"hlo(
+HloModule AsyncUnusedParamAndTupleOutput
+
+async_unused {
+  p0 = f32[8]{0} parameter(0)
+  p1 = f32[8]{0} parameter(1)
+  ROOT res = f32[8]{0} negate(p1)
+}
+
+async_two_out {
+  p0 = f32[8]{0} parameter(0)
+  ROOT cc = (f32[8]{0}, f32[8]{0}) custom-call(p0), custom_call_target="TwoOut"
+}
+
+cond {
+  param = (f32[8]{0}, f32[8]{0}) parameter(0)
+  ROOT gt = pred[] constant(true)
+}
+
+body {
+  param = (f32[8]{0}, f32[8]{0}) parameter(0)
+  p0 = f32[8]{0} get-tuple-element(param), index=0
+  p1 = f32[8]{0} get-tuple-element(param), index=1
+  c0 = f32[8]{0} copy(p0)
+  start0 = ((f32[8]{0}, f32[8]{0}), f32[8]{0}, u32[]) async-start(c0, p1),
+      calls=async_unused
+  r0 = f32[8]{0} async-done(start0)
+  start1 = ((f32[8]{0}), (f32[8]{0}, f32[8]{0}), u32[]) async-start(p1),
+      calls=async_two_out
+  done1 = (f32[8]{0}, f32[8]{0}) async-done(start1)
+  d0 = f32[8]{0} get-tuple-element(done1), index=0
+  d1 = f32[8]{0} get-tuple-element(done1), index=1
+  c_out = f32[8]{0} copy(d1)
+  used = f32[8]{0} add(r0, d0)
+  ROOT out = (f32[8]{0}, f32[8]{0}) tuple(used, c_out)
+}
+
+ENTRY main {
+  init0 = f32[8]{0} parameter(0)
+  init1 = f32[8]{0} parameter(1)
+  t = (f32[8]{0}, f32[8]{0}) tuple(init0, init1)
+  ROOT w = (f32[8]{0}, f32[8]{0}) while(t), condition=cond, body=body
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> edge_mod,
+                       ParseAndReturnVerifiedModule(kAsyncEdgeCasesHlo));
+  CopyInsertion copy_insertion(&alias_info_);
+  EXPECT_OK(copy_insertion.RemoveUnnecessaryCopies(edge_mod.get()));
+
+  constexpr absl::string_view kAsyncTransposeHlo = R"hlo(
+HloModule AsyncTransposeAliasedParam, is_scheduled=true,
+  input_output_alias={ {0}: (0, {}, must-alias) }
+
+async_transpose {
+  p0 = f32[4,4]{1,0} parameter(0)
+  ROOT tr = f32[4,4]{1,0} transpose(p0), dimensions={1,0}
+}
+
+ENTRY main {
+  p0 = f32[4,4]{1,0} parameter(0)
+  c = f32[4,4]{1,0} copy(p0)
+  start = ((f32[4,4]{1,0}), f32[4,4]{1,0}, u32[]) async-start(c),
+      calls=async_transpose
+  done = f32[4,4]{1,0} async-done(start)
+  ROOT out = (f32[4,4]{1,0}) tuple(done)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> tr_mod,
+                       ParseAndReturnVerifiedModule(kAsyncTransposeHlo));
+  ASSERT_OK(copy_insertion.RemoveUnnecessaryCopies(tr_mod.get()));
+  EXPECT_EQ(FindInstruction(tr_mod.get(), "start")->operand(0),
+            FindInstruction(tr_mod.get(), "c"));
+
+  // Forwarded async inputs (through call + bitcast or tuple/GTE) must preserve
+  // copies for both constant operands feeding in-place async updates and
+  // aliased parameters feeding out-of-place async ops.
+  constexpr absl::string_view kAsyncForwardedHlo = R"hlo(
+HloModule AsyncForwardedConstantAndTranspose,
+  input_output_alias={ {2}: (1, {}, must-alias) }
+
+callee_bc_dus {
+  q0 = f32[8]{0} parameter(0)
+  u = f32[1,4]{1,0} parameter(1)
+  z = s32[] constant(0)
+  bc = f32[2,4]{1,0} bitcast(q0)
+  dus = f32[2,4]{1,0} dynamic-update-slice(bc, u, z, z)
+  ROOT out = f32[8]{0} bitcast(dus)
+}
+
+async_bc_dus {
+  p0 = f32[8]{0} parameter(0)
+  u = f32[1,4]{1,0} parameter(1)
+  ROOT res = f32[8]{0} call(p0, u), to_apply=callee_bc_dus
+}
+
+callee_gte_dus {
+  q0 = f32[8]{0} parameter(0)
+  u = f32[1,4]{1,0} parameter(1)
+  z = s32[] constant(0)
+  t = (f32[8]{0}) tuple(q0)
+  g = f32[8]{0} get-tuple-element(t), index=0
+  bc = f32[2,4]{1,0} bitcast(g)
+  dus = f32[2,4]{1,0} dynamic-update-slice(bc, u, z, z)
+  ROOT out = f32[8]{0} bitcast(dus)
+}
+
+async_gte_dus {
+  p0 = f32[8]{0} parameter(0)
+  u = f32[1,4]{1,0} parameter(1)
+  ROOT res = f32[8]{0} call(p0, u), to_apply=callee_gte_dus
+}
+
+callee_bc_tr {
+  q0 = f32[16]{0} parameter(0)
+  bc = f32[4,4]{1,0} bitcast(q0)
+  tr = f32[4,4]{1,0} transpose(bc), dimensions={1,0}
+  ROOT out = f32[16]{0} bitcast(tr)
+}
+
+async_bc_tr {
+  p0 = f32[16]{0} parameter(0)
+  ROOT res = f32[16]{0} call(p0), to_apply=callee_bc_tr
+}
+
+ENTRY main {
+  u = f32[1,4]{1,0} parameter(0)
+  p_alias = f32[16]{0} parameter(1)
+  k = f32[8]{0} constant({0, 1, 2, 3, 4, 5, 6, 7})
+  c_bc = f32[8]{0} copy(k)
+  start_bc = ((f32[8]{0}, f32[1,4]{1,0}), f32[8]{0}, u32[])
+      async-start(c_bc, u), calls=async_bc_dus
+  done_bc = f32[8]{0} async-done(start_bc)
+
+  c_gte = f32[8]{0} copy(k)
+  start_gte = ((f32[8]{0}, f32[1,4]{1,0}), f32[8]{0}, u32[])
+      async-start(c_gte, u), calls=async_gte_dus
+  done_gte = f32[8]{0} async-done(start_gte)
+
+  c_tr = f32[16]{0} copy(p_alias)
+  start_tr = ((f32[16]{0}), f32[16]{0}, u32[]) async-start(c_tr),
+      calls=async_bc_tr
+  done_tr = f32[16]{0} async-done(start_tr)
+
+  ROOT out = (f32[8]{0}, f32[8]{0}, f32[16]{0}) tuple(done_bc, done_gte, done_tr)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> fwd_mod,
+                       ParseAndReturnVerifiedModule(kAsyncForwardedHlo));
+  ASSERT_OK(copy_insertion.RemoveUnnecessaryCopies(fwd_mod.get()));
+  EXPECT_EQ(FindInstruction(fwd_mod.get(), "start_bc")->operand(0),
+            FindInstruction(fwd_mod.get(), "c_bc"));
+  EXPECT_EQ(FindInstruction(fwd_mod.get(), "start_gte")->operand(0),
+            FindInstruction(fwd_mod.get(), "c_gte"));
+  EXPECT_EQ(FindInstruction(fwd_mod.get(), "start_tr")->operand(0),
+            FindInstruction(fwd_mod.get(), "c_tr"));
+}
+
+TEST_F(CopyInsertionTest, RedirectsForcedControlEdgeOffPreExistingElidedCopy) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule PreExistingCopyControlEdge
+
+ENTRY main {
+  p0 = f32[8]{0} parameter(0)
+  p1 = f32[8]{0} parameter(1)
+  u = f32[2]{0} parameter(2)
+  z = s32[] constant(0)
+  x = f32[8]{0} add(p0, p1)
+  reader = f32[8]{0} negate(x)
+  c0 = f32[8]{0} copy(x)
+  dus = f32[8]{0} dynamic-update-slice(c0, u, z)
+  ROOT out = (f32[8]{0}, f32[8]{0}) tuple(reader, dus)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  CopyInsertion copy_insertion(&alias_info_);
+  ASSERT_OK(copy_insertion.Run(module.get()).status());
+  EXPECT_EQ(CountCopies(*module), 0);
+  HloInstruction* reader = FindInstruction(module.get(), "reader");
+  HloInstruction* dus = FindInstruction(module.get(), "dus");
+  EXPECT_EQ(dus->operand(0), FindInstruction(module.get(), "x"));
+  EXPECT_THAT(dus->control_predecessors(), ::testing::ElementsAre(reader));
+}
+
+TEST_F(CopyInsertionTest, RelaysControlDependencyAcrossSubsequentlyElidedCopy) {
+  // Case 1: Pre-existing control predecessor and successor on an elided copy.
+  constexpr absl::string_view kRelayHlo = R"hlo(
+HloModule PreExistingEdgeOnElidedCopy
+
+ENTRY main {
+  p0 = f32[8]{0} parameter(0)
+  p1 = f32[8]{0} parameter(1)
+  u = f32[2]{0} parameter(2)
+  z = s32[] constant(0)
+  x = f32[8]{0} add(p0, p1)
+  reader = f32[8]{0} negate(x)
+  c = f32[8]{0} copy(x), control-predecessors={reader}
+  dus = f32[8]{0} dynamic-update-slice(c, u, z)
+  after = f32[8]{0} add(p0, p0), control-predecessors={c}
+  ROOT out = (f32[8]{0}, f32[8]{0}, f32[8]{0}) tuple(reader, dus, after)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kRelayHlo));
+  CopyInsertion copy_insertion(&alias_info_);
+  ASSERT_OK(copy_insertion.RemoveUnnecessaryCopies(module.get()));
+  HloInstruction* x = FindInstruction(module.get(), "x");
+  HloInstruction* reader = FindInstruction(module.get(), "reader");
+  HloInstruction* dus = FindInstruction(module.get(), "dus");
+  HloInstruction* after = FindInstruction(module.get(), "after");
+  EXPECT_EQ(dus->operand(0), x);
+  DependencyHloOrdering post_ordering(module.get());
+  EXPECT_TRUE(post_ordering.ExecutesBefore(reader, dus));
+  EXPECT_TRUE(post_ordering.ExecutesBefore(reader, after));
+  EXPECT_TRUE(post_ordering.ExecutesBefore(x, after));
+
+  // Case 2: Eliding `c1` commits `reader ->ctrl c2` (updating the cached
+  // reachability map to mark `dus2` reachable from `reader`), and eliding `c2`
+  // afterwards must relay that edge onto `dus2`.
+  constexpr absl::string_view kTwoCopyHlo = R"hlo(
+HloModule TwoCopyChainRelay
+
+ENTRY main {
+  p0 = f32[8]{0} parameter(0)
+  p1 = f32[8]{0} parameter(1)
+  u = f32[2]{0} parameter(2)
+  z = s32[] constant(0)
+  x = f32[8]{0} add(p0, p1)
+  c1 = f32[8]{0} copy(x)
+  reader = f32[8]{0} negate(c1)
+  c2 = f32[8]{0} copy(x)
+  dus2 = f32[8]{0} dynamic-update-slice(c2, u, z)
+  ROOT out = (f32[8]{0}, f32[8]{0}) tuple(reader, dus2)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> two_copy_mod,
+                       ParseAndReturnVerifiedModule(kTwoCopyHlo));
+  ASSERT_OK(copy_insertion.RemoveUnnecessaryCopies(two_copy_mod.get()));
+  HloInstruction* reader2 = FindInstruction(two_copy_mod.get(), "reader");
+  HloInstruction* dus2 = FindInstruction(two_copy_mod.get(), "dus2");
+  EXPECT_EQ(dus2->operand(0), FindInstruction(two_copy_mod.get(), "x"));
+  EXPECT_EQ(reader2->operand(0), FindInstruction(two_copy_mod.get(), "x"));
+  DependencyHloOrdering two_copy_ordering(two_copy_mod.get());
+  EXPECT_TRUE(two_copy_ordering.ExecutesBefore(reader2, dus2));
+}
+
+TEST_F(CopyInsertionTest, DetectsInterceptionAcrossMergedMultiDefinitionUse) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule MultiDefSameInstructionUse, is_scheduled=true,
+  input_output_alias={ {0}: (0, {}, must-alias) }
+
+ENTRY main {
+  p0 = f32[8]{0} parameter(0)
+  p1 = f32[8]{0} parameter(1)
+  u = f32[2]{0} parameter(2)
+  z = s32[] constant(0)
+  c = f32[8]{0} copy(p0)
+  dus = f32[8]{0} dynamic-update-slice(c, u, z)
+  redef = f32[8]{0} negate(p1)
+  both = f32[8]{0} add(p0, redef)
+  ROOT out = (f32[8]{0}, f32[8]{0}, f32[8]{0}) tuple(redef, dus, both)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  SequentialHloOrdering ordering(module->schedule());
+  CopyRemover copy_remover(*module, *alias_analysis, &alias_info_, &ordering,
+                           /*execution_threads=*/{});
+  // `both` uses both `p0` (defined before `dus`) and `redef` (defined after
+  // `dus`) from `p0`'s buffer; deduplicating `both`'s region entry must retain
+  // `p0` so `dus` is recognized as intercepting `p0 -> both`.
+  EXPECT_FALSE(copy_remover.TryElideCopy(FindInstruction(module.get(), "c")));
+}
 }  // namespace
 }  // namespace xla
