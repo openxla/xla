@@ -434,6 +434,7 @@ tsl::AsyncValueRef<NanoRtExecutable::ExecuteEvent> NanoRtExecutable::Execute(
       execute_params.collective_params = &collective_execute_params;
       execute_params.custom_call_params = &custom_call_execute_params;
       execute_params.custom_options = custom_options.get();
+      execute_params.parallel_for_runner = options.parallel_for_runner();
     }
 
     cpu::BufferAllocations allocations;
@@ -472,6 +473,7 @@ tsl::AsyncValueRef<NanoRtExecutable::ExecuteEvent> NanoRtExecutable::Execute(
       executable->function_library(), &allocations,
       /*xfeed=*/nullptr, options.intra_op_thread_pool(), options.task_runner()};
   execute_params.custom_call_params = &custom_call_execute_params;
+  execute_params.parallel_for_runner = options.parallel_for_runner();
   return executable->thunks().Execute(execute_params);
 }
 

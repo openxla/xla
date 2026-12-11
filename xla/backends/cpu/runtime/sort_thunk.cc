@@ -316,31 +316,19 @@ tsl::AsyncValueRef<SortThunk::ExecuteEvent> SortThunk::Execute(
 
   // If work fits in a single chunk or no threadpool, sort sequentially on the
   // caller thread.
-  if (params.intra_op_threadpool == nullptr || num_slices <= grain_slices) {
+  if (!params.HasIntraOpThreadPool() || num_slices <= grain_slices) {
     sort_slice_range(0, num_slices);
     return OkExecuteEvent();
   }
 
   // Use intra-op thread pool to sort slices in parallel.
   int64_t num_tasks = CeilOfRatio(num_slices, grain_slices);
-
-  tsl::CountDownAsyncValueRef<ExecuteEvent> event(num_tasks);
-
-  for (int64_t t = 1; t < num_tasks; ++t) {
-    int64_t start_slice = t * grain_slices;
-    int64_t end_slice = std::min(num_slices, start_slice + grain_slices);
-    params.intra_op_threadpool->getPool()->Schedule(
-        [sort_slice_range, start_slice, end_slice, event]() mutable {
-          sort_slice_range(start_slice, end_slice);
-          event.CountDown();
-        });
-  }
-
-  // Execute the first task in the caller thread.
-  sort_slice_range(0, grain_slices);
-  event.CountDown();
-
-  return event.AsRef();
+  return params.Parallelize(
+      num_tasks, [sort_slice_range, grain_slices, num_slices](size_t t) {
+        int64_t start_slice = static_cast<int64_t>(t) * grain_slices;
+        int64_t end_slice = std::min(num_slices, start_slice + grain_slices);
+        sort_slice_range(start_slice, end_slice);
+      });
 }
 
 SortThunk::BufferUses SortThunk::buffer_uses() const {

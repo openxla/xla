@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "absl/status/statusor.h"
 #include "xla/backends/cpu/collectives/cpu_collectives.h"
+#include "xla/backends/cpu/runtime/parallel_for_runner.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_memory.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology_description.h"
 #include "xla/service/hlo_module_config.h"
@@ -78,6 +79,11 @@ struct CpuClientOptions {
   // Intra-op thread pool device. Optional. If not provided, a default thread
   // pool will be created. Does not take ownership. Must outlive the client.
   const Eigen::ThreadPoolDevice* intra_op_device = nullptr;
+
+  // Optional fork-join parallel runner for intra-op execution. When provided
+  // without `intra_op_device`, the client skips creating the default `XLAEigen`
+  // thread pool. Does not take ownership. Must outlive the client.
+  cpu::ParallelForRunner* parallel_for_runner = nullptr;
 
   // Whether to create a "swap" memory space for each addressable device.
   bool enable_swap_memory_space = false;

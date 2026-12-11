@@ -40,6 +40,7 @@ limitations under the License.
 #include "riegeli/base/any.h"
 #include "riegeli/bytes/reader.h"
 #include "xla/backends/cpu/collectives/cpu_collectives.h"
+#include "xla/backends/cpu/runtime/parallel_for_runner.h"
 #include "xla/executable_run_options.h"
 #include "xla/future.h"
 #include "xla/hlo/builder/xla_computation.h"
@@ -107,7 +108,8 @@ class PjRtCpuRawClient : public PjRtRawClient {
       bool asynchronous, int max_transpose_threads,
       std::function<void(HloModuleConfig&)> customize_hlo_module_config,
       int cpu_device_count, int max_inflight_computations,
-      const Eigen::ThreadPoolDevice* intra_op_device = nullptr);
+      const Eigen::ThreadPoolDevice* intra_op_device = nullptr,
+      cpu::ParallelForRunner* parallel_for_runner = nullptr);
 
   ~PjRtCpuRawClient() override;
 
@@ -148,6 +150,10 @@ class PjRtCpuRawClient : public PjRtRawClient {
 
   const Eigen::ThreadPoolDevice* dont_flush_eigen_intraop_device() const {
     return dont_flush_eigen_intraop_device_.get();
+  }
+
+  cpu::ParallelForRunner* parallel_for_runner() const {
+    return parallel_for_runner_;
   }
 
   cpu::CpuCollectives* collectives() const { return collectives_.get(); }
@@ -328,6 +334,7 @@ class PjRtCpuRawClient : public PjRtRawClient {
   std::unique_ptr<tsl::thread::ThreadPool> eigen_intraop_pool_;
   std::unique_ptr<Eigen::ThreadPoolDevice> eigen_intraop_device_;
   const Eigen::ThreadPoolDevice* intraop_device_ = nullptr;
+  cpu::ParallelForRunner* parallel_for_runner_ = nullptr;
   std::unique_ptr<tsl::thread::ThreadPool> compile_thread_pool_;
   std::unique_ptr<ThreadPoolAsyncWorkRunner> execute_work_runner_;
   std::unique_ptr<ThreadPoolAsyncWorkRunner> async_work_runner_;

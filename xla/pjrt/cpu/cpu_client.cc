@@ -34,6 +34,7 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -53,6 +54,7 @@ limitations under the License.
 #include "xla/backends/cpu/collectives/cpu_collectives.h"
 #include "xla/backends/cpu/constant_allocation.h"
 #include "xla/backends/cpu/runtime/buffer_allocations.h"
+#include "xla/backends/cpu/runtime/parallel_for_runner.h"
 #include "xla/backends/cpu/runtime/thread_pool_task_runner.h"
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/backends/cpu/runtime/thunk_executor.h"
@@ -184,6 +186,27 @@ class DontFlushDenormalThreadPool final : public Eigen::ThreadPoolInterface {
 
  private:
   Eigen::ThreadPoolInterface* pool_;
+};
+
+// Wraps a ParallelForRunner so that every task executes with denormal flushing
+// disabled (ScopedDontFlushDenormal).
+class DontFlushDenormalParallelForRunner final : public cpu::ParallelForRunner {
+ public:
+  explicit DontFlushDenormalParallelForRunner(cpu::ParallelForRunner* inner)
+      : inner_(inner) {}
+
+  int NumThreads() const override { return inner_->NumThreads(); }
+
+  void ParallelFor(uint64_t num_tasks,
+                   absl::FunctionRef<void(uint64_t)> fn) override {
+    inner_->ParallelFor(num_tasks, [&](uint64_t i) {
+      tsl::port::ScopedDontFlushDenormal dont_flush;
+      fn(i);
+    });
+  }
+
+ private:
+  cpu::ParallelForRunner* inner_;
 };
 
 std::optional<int32_t> GetCpuDeviceOrdinal(
@@ -415,7 +438,8 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetPjRtCpuClient(
       std::move(allocator), std::move(options.collectives), num_threads,
       options.asynchronous, options.max_transpose_threads,
       std::move(options.customize_hlo_module_config), cpu_device_count,
-      options.max_inflight_computations_per_device, options.intra_op_device);
+      options.max_inflight_computations_per_device, options.intra_op_device,
+      options.parallel_for_runner);
 
   return CreatePjRtCpuClient(std::move(raw_client), std::move(topology),
                              options.process_id);
@@ -520,7 +544,8 @@ PjRtCpuRawClient::PjRtCpuRawClient(
     bool asynchronous, int max_transpose_threads,
     std::function<void(HloModuleConfig&)> customize_hlo_module_config,
     int cpu_device_count, int max_inflight_computations,
-    const Eigen::ThreadPoolDevice* intra_op_device)
+    const Eigen::ThreadPoolDevice* intra_op_device,
+    cpu::ParallelForRunner* parallel_for_runner)
     : local_device_states_(
           MakeLocalDeviceStates(cpu_device_count, max_inflight_computations)),
       allocator_(std::move(allocator)),
@@ -535,6 +560,7 @@ PjRtCpuRawClient::PjRtCpuRawClient(
           tsl::MakeAvailableAsyncValueRef<CpuEvent>()),
       customize_hlo_module_config_(std::move(customize_hlo_module_config)),
       intraop_device_(intra_op_device),
+      parallel_for_runner_(parallel_for_runner),
       compile_thread_pool_(std::make_unique<tsl::thread::ThreadPool>(
           tsl::Env::Default(), GetThreadOptions(), "XLACompile", num_threads)),
       execute_work_runner_(std::make_unique<ThreadPoolAsyncWorkRunner>(
@@ -543,7 +569,7 @@ PjRtCpuRawClient::PjRtCpuRawClient(
           tsl::Env::Default(), "XLAPjRtCpuClient", num_threads,
           GetThreadOptions())) {
   c_async_work_runner_ = WrapAsyncWorkRunner(async_work_runner_.get());
-  if (intraop_device_ == nullptr) {
+  if (intraop_device_ == nullptr && parallel_for_runner_ == nullptr) {
     eigen_intraop_pool_ = std::make_unique<tsl::thread::ThreadPool>(
         tsl::Env::Default(), GetThreadOptions(), "XLAEigen",
         std::min(num_threads, kMaxIntraOpThreads));
@@ -552,8 +578,7 @@ PjRtCpuRawClient::PjRtCpuRawClient(
         eigen_intraop_pool_->NumThreads());
     intraop_device_ = eigen_intraop_device_.get();
   }
-  CHECK(intraop_device_ != nullptr);
-  if (intraop_device_->getPool() != nullptr) {
+  if (intraop_device_ != nullptr && intraop_device_->getPool() != nullptr) {
     dont_flush_eigen_intraop_pool_ =
         std::make_unique<DontFlushDenormalThreadPool>(
             intraop_device_->getPool());
@@ -1109,7 +1134,9 @@ PjRtCpuRawClient::CompileInternal(
     CompileOptions&& options, const CpuTopologyDescription& topology,
     int process_index, const AotCompilationOptions* absl_nullable aot_options) {
   std::optional<int> num_threads = std::nullopt;
-  if (eigen_intraop_device() != nullptr) {
+  if (parallel_for_runner_ != nullptr) {
+    num_threads = parallel_for_runner_->NumThreads();
+  } else if (eigen_intraop_device() != nullptr) {
     num_threads = eigen_intraop_device()->numThreads();
   }
   CpuCompilationParams params;
@@ -1709,6 +1736,10 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
   } else {
     intra_op_device = ftz ? raw_client->eigen_intraop_device()
                           : raw_client->dont_flush_eigen_intraop_device();
+    if (raw_client->parallel_for_runner() != nullptr) {
+      cpu_run_options->set_parallel_for_runner(
+          raw_client->parallel_for_runner());
+    }
   }
   if (intra_op_device != nullptr && intra_op_device->getPool() != nullptr) {
     run_options.set_intra_op_thread_pool(intra_op_device);
@@ -1855,6 +1886,17 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
         cpu::Thunk::CustomCallExecuteParams custom_call_execute_params,
         cpu::Thunk::CustomCallExecuteParams::Create(&run_options));
 
+    cpu::ParallelForRunner* parallel_for_runner =
+        run_options.cpu_executable_run_options() != nullptr
+            ? run_options.cpu_executable_run_options()->parallel_for_runner()
+            : nullptr;
+    std::optional<DontFlushDenormalParallelForRunner>
+        dont_flush_parallel_for_runner;
+    if (!ftz && parallel_for_runner != nullptr) {
+      dont_flush_parallel_for_runner.emplace(parallel_for_runner);
+      parallel_for_runner = &*dont_flush_parallel_for_runner;
+    }
+
     cpu::ThreadPoolTaskRunner task_runner(intra_op_thread_pool != nullptr
                                               ? intra_op_thread_pool->getPool()
                                               : nullptr);
@@ -1864,7 +1906,7 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
         &allocations,
         cpu::GetXfeedManager(run_options.device_ordinal()),
         intra_op_thread_pool,
-        &task_runner,
+        parallel_for_runner != nullptr ? nullptr : &task_runner,
         &collective_params,
         &custom_call_execute_params,
         run_options.run_id().ToInt(),
@@ -1874,6 +1916,7 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
         static_cast<uint64_t>(static_cast<uint32_t>(run_options.rng_seed())),
         run_options.custom_options(),
     };
+    execute_params.parallel_for_runner = parallel_for_runner;
 
     auto thunks_execute_event =
         cpu_executable->thunks().Execute(execute_params);
