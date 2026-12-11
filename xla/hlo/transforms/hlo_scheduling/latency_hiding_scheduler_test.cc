@@ -4014,11 +4014,11 @@ ENTRY main {
             GetIndex(new_instruction_sequence, "copy-done.0"));
 }
 
-// One offload copies `x` and the other copies `layer1` computed from `x`. Start
-// available values (`parameter`, `get-tuple-element(parameter)`,
-// `broadcast(constant)`, and zero operand `fusion`) do not order the transfers,
-// so the copy dones keep their original order. Nops over produced data and ops
-// pinned by control predecessors still order the copy dones by dependency.
+// One offload copies `x` and the other copies `layer1` computed from `x`.
+// Start available ops and unary nop chains over them do not order the
+// transfers, so the copy dones keep their original order. Nops over produced
+// data, control constrained ops, and side effecting zero operand ops still
+// order the copy dones by dependency.
 TEST_F(LatencyHidingSchedulerTest, OffloadDoneOrderIgnoresStartAvailableData) {
   struct TestCase {
     absl::string_view name;
@@ -4035,6 +4035,11 @@ TEST_F(LatencyHidingSchedulerTest, OffloadDoneOrderIgnoresStartAvailableData) {
        "c = f32[] constant(1.0)\n"
        "  x = f32[16,16]{1,0} broadcast(c), dimensions={}",
        false},
+      {"bitcast_broadcast_constant",
+       "c = f32[] constant(1.0)\n"
+       "  b = f32[256]{0} broadcast(c), dimensions={}\n"
+       "  x = f32[16,16]{1,0} bitcast(b)",
+       false},
       {"zero_operand_fusion",
        "x = f32[16,16]{1,0} fusion(), kind=kLoop, calls=zero_op_fusion", false},
       {"bitcast_of_produced",
@@ -4047,6 +4052,18 @@ TEST_F(LatencyHidingSchedulerTest, OffloadDoneOrderIgnoresStartAvailableData) {
        "  pre = f32[16,16]{1,0} convolution(p, w), dim_labels=bf_io->bf\n"
        "  x = f32[16,16]{1,0} iota(), iota_dimension=0, "
        "control-predecessors={pre}",
+       true},
+      {"control_predecessor_nop",
+       "p = f32[16,16]{1,0} parameter(1)\n"
+       "  c = f32[] constant(1.0)\n"
+       "  pre = f32[16,16]{1,0} convolution(p, w), dim_labels=bf_io->bf\n"
+       "  b = f32[256]{0} broadcast(c), dimensions={}, "
+       "control-predecessors={pre}\n"
+       "  x = f32[16,16]{1,0} bitcast(b)",
+       true},
+      {"side_effecting_zero_operand_custom_call",
+       "x = f32[16,16]{1,0} custom-call(), custom_call_target=\"stateful\", "
+       "custom_call_has_side_effect=true",
        true},
   };
   constexpr absl::string_view kHloTemplate = R"hlo(
