@@ -1370,22 +1370,22 @@ const HloInstruction* GetAsyncStartFromAsyncDone(
   return nullptr;
 }
 
-// Instructions without control predecessors that are zero operand, or nops
-// whose operands are all available from the start.
-absl::flat_hash_set<const HloInstruction*> ComputeAvailableFromStart(
-    absl::Span<const HloInstruction* const> instructions) {
-  absl::flat_hash_set<const HloInstruction*> available;
-  for (const HloInstruction* inst : instructions) {
-    if (inst->control_predecessors().empty() &&
-        (inst->operand_count() == 0 ||
-         IsNopInstruction(inst->opcode(), *inst)) &&
-        absl::c_all_of(inst->operands(), [&](const HloInstruction* operand) {
-          return available.contains(operand);
-        })) {
-      available.insert(inst);
+// Returns true if `inst` is available from computation entry without waiting
+// for produced data: a side effect free zero operand op, or a unary
+// `IsNopInstruction` chain over one, with no control predecessors along the
+// chain.
+bool IsAvailableFromStart(const HloInstruction* inst) {
+  while (inst->control_predecessors().empty()) {
+    if (inst->operand_count() == 0) {
+      return !inst->HasSideEffect();
     }
+    if (inst->operand_count() != 1 ||
+        !IsNopInstruction(inst->opcode(), *inst)) {
+      return false;
+    }
+    inst = inst->operand(0);
   }
-  return available;
+  return false;
 }
 
 // Returns true if a data operand of the async start `x` reaches the async start
@@ -1393,17 +1393,14 @@ absl::flat_hash_set<const HloInstruction*> ComputeAvailableFromStart(
 // The start is the only op of an async chain with data operands (async updates
 // and dones only take the previous op of the chain), and every op of `y`'s
 // chain is reachable through `y`. Operands shared by both starts (e.g. common
-// offsets) do not order the transfers, and neither do instructions in
-// `available_from_start`, which would otherwise relate every two starts reading
-// them.
-bool TransfersEarlierData(
-    const HloInstruction& x, const HloInstruction& y,
-    const HloReachabilityMap& reachability,
-    const absl::flat_hash_set<const HloInstruction*>& available_from_start) {
+// offsets) do not order the transfers, and neither do instructions available
+// from the start, which would otherwise relate every two starts reading them.
+bool TransfersEarlierData(const HloInstruction& x, const HloInstruction& y,
+                          const HloReachabilityMap& reachability) {
   return absl::c_any_of(x.operands(), [&](const HloInstruction* operand) {
-    return !available_from_start.contains(operand) &&
-           !absl::c_linear_search(y.operands(), operand) &&
-           reachability.IsReachable(operand, &y);
+    return !absl::c_linear_search(y.operands(), operand) &&
+           reachability.IsReachable(operand, &y) &&
+           !IsAvailableFromStart(operand);
   });
 }
 
@@ -1749,10 +1746,8 @@ bool ReadySetLt::AIsBetterThanB(DefaultSchedulerCore::ScheduleCandidate& a,
           sched_state.sched_graph->reachability();
       if (auto res = CmpDirectional(
               core_->top_down_scheduling_,
-              TransfersEarlierData(*a_start, *b_start, reachability,
-                                   sched_state.available_from_start),
-              TransfersEarlierData(*b_start, *a_start, reachability,
-                                   sched_state.available_from_start),
+              TransfersEarlierData(*a_start, *b_start, reachability),
+              TransfersEarlierData(*b_start, *a_start, reachability),
               "kAsyncDoneDataDependency", reason)) {
         return *res;
       }
@@ -3090,20 +3085,6 @@ DefaultSchedulerCore::GetSchedulingState() {
   absl::MutexLock lock(&latest_sched_state_mu_);
   return latest_sched_state_;
 }
-
-DefaultSchedulerCore::SchedulingState::SchedulingState(
-    const HloInstructionSequence* instr_sequence,
-    std::shared_ptr<const SchedulingContext>& scheduling_context,
-    const MemoryPressureMetadata* pressure_metadata,
-    const SchedulerConfig& config, std::unique_ptr<HloScheduleGraph> graph)
-    : sched_graph(std::move(graph)),
-      latency_estimator(scheduling_context->GetLatencyEstimator().get()),
-      async_tracker(scheduling_context->GetAsyncTracker().get()),
-      pressure_metadata(pressure_metadata),
-      memory_pressure_tracker(pressure_metadata),
-      available_from_start(
-          ComputeAvailableFromStart(sched_graph->GetOriginalInstrList())),
-      config(config) {}
 
 // Reset the scheduling state to its initial state.
 // This is an optimization for algorithms that require multiple scheduling
