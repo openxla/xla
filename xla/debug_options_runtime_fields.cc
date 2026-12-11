@@ -98,6 +98,7 @@ constexpr int kRuntimeFields[] = {
     DebugOptions::                                                        //
     kXlaGpuExperimentalCacheNcclWindowInCommunicatorFieldNumber,          // 590
     DebugOptions::kXlaGpuExperimentalExplicitLaunchOrderingFieldNumber,   // 595
+    DebugOptions::kXlaGpuUseSymmetricMemoryForCollectivesFieldNumber,     // 597
 };
 
 static_assert(
