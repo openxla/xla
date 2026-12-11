@@ -15,9 +15,6 @@ limitations under the License.
 
 #include "xla/hlo/transforms/collectives/collective_pipeliner.h"
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -26,14 +23,13 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
-#include "absl/base/log_severity.h"
-#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
-#include "absl/log/globals.h"
-#include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -7822,26 +7818,56 @@ TEST_F(CollectivePipelinerTest,
                                          SameShapeReadModifyWriteArgs());
 }
 
-TEST_F(CollectivePipelinerTest,
-       ReadModifyWriteIgnoringReuseOutputBufferIsLogged) {
-  const int old_level = absl::SetVLogLevel("collective_pipeliner", 1);
-  absl::Cleanup restore_vlog_level = [old_level] {
-    absl::SetVLogLevel("collective_pipeliner", old_level);
-  };
-  for (const bool reuse : {true, false}) {
-    SCOPED_TRACE(reuse ? "reuse requested" : "reuse not requested");
-    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
-    EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _,
-                         ::testing::HasSubstr("not reusing the output buffer")))
-        .Times(reuse ? 1 : 0);
-    log.StartCapturingLogs();
-    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(
-                                          kSameShapeReadModifyWriteHlo));
-    EXPECT_THAT(RunReadModifyWriteForwardPipeliner(
-                    module.get(), HloPredicateIsOp<HloOpcode::kNegate>,
-                    reuse ? HloPredicateTrue : HloPredicateFalse),
-                absl_testing::IsOkAndHolds(true));
+// Forward-pipelines `negate` in `hlo` and returns the number of elements of
+// the resulting loop state.
+absl::StatusOr<int64_t> PipelinedLoopStateSize(
+    absl::string_view hlo, HloPredicate reuse_pipelined_op_buffer) {
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                        ParseAndReturnUnverifiedModule(hlo));
+  ABSL_ASSIGN_OR_RETURN(bool changed,
+                        RunReadModifyWriteForwardPipeliner(
+                            module.get(), HloPredicateIsOp<HloOpcode::kNegate>,
+                            reuse_pipelined_op_buffer));
+  if (!changed) {
+    return absl::InternalError("Nothing was pipelined.");
   }
+  const HloInstruction* while_instr = hlo_query::FindInstruction(
+      module->entry_computation(), HloOpcode::kWhile);
+  if (while_instr == nullptr) {
+    return absl::InternalError("No while loop after pipelining.");
+  }
+  return while_instr->shape().tuple_shapes().size();
+}
+
+// Reusing the output buffer slab would clobber the slab that a read-modify-
+// write update re-reads, so the request is ignored: the pipelined op's operand
+// is carried in its own loop state element either way. For a plain
+// dynamic-update-slice the request is honored and saves that element.
+TEST_F(CollectivePipelinerTest, ReadModifyWriteIgnoresReuseOutputBuffer) {
+  // The original 3 elements, the deferred index and the deferred operand.
+  EXPECT_THAT(PipelinedLoopStateSize(kSameShapeReadModifyWriteHlo,
+                                     /*reuse_pipelined_op_buffer=*/
+                                     HloPredicateFalse),
+              absl_testing::IsOkAndHolds(5));
+  EXPECT_THAT(PipelinedLoopStateSize(kSameShapeReadModifyWriteHlo,
+                                     /*reuse_pipelined_op_buffer=*/
+                                     HloPredicateTrue),
+              absl_testing::IsOkAndHolds(5));
+
+  // The same loop without the read: dus(acc, ar, i).
+  const std::string plain_hlo = absl::StrReplaceAll(
+      kSameShapeReadModifyWriteHlo,
+      {{"  old = f32[1,8,128] dynamic-slice(acc, i, c0, c0), "
+        "dynamic_slice_sizes={1,8,128}\n",
+        ""},
+       {"  sum = f32[1,8,128] add(old, ar)\n", ""},
+       {"dynamic-update-slice(acc, sum, i, c0, c0)",
+        "dynamic-update-slice(acc, ar, i, c0, c0)"}});
+  ASSERT_OK_AND_ASSIGN(int64_t plain_without_reuse,
+                       PipelinedLoopStateSize(plain_hlo, HloPredicateFalse));
+  ASSERT_OK_AND_ASSIGN(int64_t plain_with_reuse,
+                       PipelinedLoopStateSize(plain_hlo, HloPredicateTrue));
+  EXPECT_EQ(plain_with_reuse, plain_without_reuse - 1);
 }
 
 // A read-modify-write read whose value is also used by an op that stays in
