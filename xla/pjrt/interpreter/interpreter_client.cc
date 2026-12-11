@@ -498,11 +498,14 @@ absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> InterpreterClient::Load(
       std::dynamic_pointer_cast<InterpreterExecutable>(executable);
 
   auto evaluator = hlo_evaluator_factory_();
-  if (interpreter_executable->hlo_module()) {
-    evaluator->set_use_fast_path(interpreter_executable->hlo_module()
-                                     ->config()
-                                     .debug_options()
-                                     .xla_hlo_evaluator_use_fast_path());
+  // The flag can only turn the fast path on: it defaults to false, so it must
+  // not override a factory that already enabled it.
+  if (interpreter_executable->hlo_module() &&
+      interpreter_executable->hlo_module()
+          ->config()
+          .debug_options()
+          .xla_hlo_evaluator_use_fast_path()) {
+    evaluator->set_use_fast_path(true);
   }
   evaluator->set_custom_call_handler(HandleEvaluatorCustomCall);
 
