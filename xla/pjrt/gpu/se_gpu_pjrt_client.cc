@@ -2634,15 +2634,21 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
         std::move(allocator), tsl::Allocator::kAllocatorAlignment);
   }
 
+  std::unique_ptr<AsyncWorkRunner> async_work_runner;
+  if (options.async_work_runner_factory != nullptr) {
+    ABSL_ASSIGN_OR_RETURN(async_work_runner,
+                          options.async_work_runner_factory());
+  }
+
   auto raw_client = std::make_unique<StreamExecutorGpuRawClient>(
       tsl::Fingerprint64(pjrt_platform_name),
       std::move(devices_and_topology.local_device_states), std::move(allocator),
       xla_client, std::move(host_memory_allocator),
       options.should_stage_host_to_device_transfers,
-      confidential_computing_enabled,
-      /*async_work_runner=*/nullptr, first_executor, kv_store,
-      preallocate_device_memory, options.abort_collectives_on_failure,
-      std::move(gpu_run_options), std::move(memory_registration),
+      confidential_computing_enabled, std::move(async_work_runner),
+      first_executor, kv_store, preallocate_device_memory,
+      options.abort_collectives_on_failure, std::move(gpu_run_options),
+      std::move(memory_registration),
       std::move(devices_and_topology.multi_slice_config),
       std::move(dma_buf_cache));
   VLOG(1) << absl::StreamFormat(
@@ -2706,6 +2712,12 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetSharedStreamExecutorGpuClient(
     }
   }
 
+  std::unique_ptr<AsyncWorkRunner> async_work_runner;
+  if (options.async_work_runner_factory != nullptr) {
+    ABSL_ASSIGN_OR_RETURN(async_work_runner,
+                          options.async_work_runner_factory());
+  }
+
   se::StreamExecutor* first_executor =
       GetFirstExecutor(devices_and_topology.local_device_states);
   auto raw_client = std::make_unique<StreamExecutorGpuRawClient>(
@@ -2713,8 +2725,8 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetSharedStreamExecutorGpuClient(
       std::move(devices_and_topology.local_device_states), std::move(allocator),
       local_client, std::move(host_memory_allocator),
       /*should_stage_host_to_device_transfers=*/true,
-      confidential_computing_enabled,
-      /*async_work_runner=*/nullptr, first_executor, kv_store,
+      confidential_computing_enabled, std::move(async_work_runner),
+      first_executor, kv_store,
       /*cache_fabric_handles=*/false,
       /*abort_collectives_on_failure=*/false, std::move(gpu_run_options),
       /*memory_registration=*/nullptr,

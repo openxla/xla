@@ -16,12 +16,15 @@ limitations under the License.
 #ifndef XLA_PJRT_PLUGIN_XLA_GPU_XLA_GPU_CLIENT_OPTIONS_H_
 #define XLA_PJRT_PLUGIN_XLA_GPU_XLA_GPU_CLIENT_OPTIONS_H_
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
 
+#include "absl/status/statusor.h"
 #include "absl/time/time.h"
+#include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/distributed/key_value_store_interface.h"
 #include "xla/pjrt/gpu/allocator_config.h"
 #include "xla/pjrt/host_memory_allocator.h"
@@ -47,6 +50,17 @@ struct GpuClientOptions {
   // Optional factory for a host memory allocator to use for transfer. Used only
   // if `should_stage_host_to_device_transfers` is true.
   HostMemoryAllocator::Factory host_memory_allocator_factory;
+
+  // Optional factory for the async work runner used for asynchronous host work
+  // (such as H2D/D2H transfer staging and event callbacks). If unset or if it
+  // returns nullptr, a default unbounded work queue runner is created.
+  //
+  // The returned runner must execute tasks asynchronously off the caller
+  // thread, and its destructor must block until all tasks previously submitted
+  // to it have completed and destroyed their captures (the client destroys the
+  // runner before tearing down device states and allocators).
+  std::function<absl::StatusOr<std::unique_ptr<AsyncWorkRunner>>()>
+      async_work_runner_factory;
 
   // kv_store must be non-null if num_nodes > 1.
   std::shared_ptr<KeyValueStoreInterface> kv_store = nullptr;
