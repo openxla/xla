@@ -35,6 +35,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "tsl/profiler/lib/traceme.h"
 #include "xla/backends/cpu/collectives/cpu_clique_key.h"
 #include "xla/backends/cpu/collectives/cpu_cliques.h"
 #include "xla/backends/cpu/collectives/cpu_collectives.h"
@@ -220,9 +221,13 @@ Future<> CollectiveThunk::ExecuteWithCommunicator(
   VLOG(3) << absl::StreamFormat("  rank=%d, key=%s", rank, key.ToString());
 
   CpuCliqueKey clique_key(key.global_devices);
-  ABSL_ASSIGN_OR_RETURN(
-      Communicator * communicator,
-      AcquireCommunicator(collectives, clique_key, RankId(rank)));
+  auto acquire_communicator = [&] {
+    // The thunk executor already traces execution through async completion.
+    // Isolate communicator acquisition so it can be distinguished in a trace.
+    tsl::profiler::TraceMe trace("CpuCollective::AcquireCommunicator");
+    return AcquireCommunicator(collectives, clique_key, RankId(rank));
+  };
+  ABSL_ASSIGN_OR_RETURN(Communicator * communicator, acquire_communicator());
 
   return callback(key, *communicator);
 }
