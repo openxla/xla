@@ -13,8 +13,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+// clang-format off
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+// clang-format on
 
 #include <algorithm>
 #include <string>
@@ -35,8 +37,8 @@ limitations under the License.
 #include "xla/tests/hlo_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_test_base.h"
 #include "xla/tsl/platform/test.h"
-#include "tsl/platform/cpu_info.h"
 #include "xla/xla.pb.h"
+#include "tsl/platform/cpu_info.h"
 
 namespace xla::cpu {
 namespace {
@@ -95,9 +97,10 @@ TEST_P(OneDnnFusionBufferReuseTest, MatmulReluPreservesZeroOperand) {
       {{"$alias",
         alias_zeros ? ", input_output_alias={{}: (2, {}, may-alias)}" : ""},
        {"$zeros",
-        alias_zeros ? "zeros = f32[256,256]{1,0} parameter(2)"
-                    : "zero = f32[] constant(0)\n"
-                      "zeros = f32[256,256]{1,0} broadcast(zero), dimensions={}"}});
+        alias_zeros
+            ? "zeros = f32[256,256]{1,0} parameter(2)"
+            : "zero = f32[] constant(0)\n"
+              "zeros = f32[256,256]{1,0} broadcast(zero), dimensions={}"}});
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
   std::vector<Literal*> arguments = {&lhs, &rhs};
   if (alias_zeros) {
