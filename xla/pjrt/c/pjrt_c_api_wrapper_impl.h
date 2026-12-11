@@ -24,6 +24,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/call_once.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
@@ -194,9 +195,19 @@ struct PJRT_LoadedExecutable {
 
   PJRT_LoadedExecutable(std::shared_ptr<xla::PjRtLoadedExecutable> executable,
                         PJRT_Client* client);
+  PJRT_LoadedExecutable(const PJRT_LoadedExecutable&) = delete;
+  PJRT_LoadedExecutable& operator=(const PJRT_LoadedExecutable&) = delete;
+
+  // Returns whether the executable was compiled as portable, caching the
+  // GetCompileOptions() lookup on first call.
+  absl::StatusOr<bool> IsPortable() const;
 
   const xla::PjRtLoadedExecutable* get() const { return executable.get(); }
   xla::PjRtLoadedExecutable* get() { return executable.get(); }
+
+ private:
+  mutable absl::once_flag is_portable_once;
+  mutable absl::StatusOr<bool> is_portable = false;
 };
 
 struct PJRT_Buffer {
