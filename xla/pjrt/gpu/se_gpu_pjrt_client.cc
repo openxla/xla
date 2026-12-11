@@ -2387,7 +2387,8 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
   attrs.attributes["use_stream_based_compaction"] = true;
   attrs.attributes["dump_on_deserialize"] = true;
   attrs.attributes["should_stage_host_to_device_transfers"] =
-      raw_client->should_stage_host_to_device_transfers();
+      raw_client->should_stage_host_to_device_transfers() &&
+      !raw_client->confidential_computing_enabled();
   auto result = std::make_unique<CommonPjRtClient>(
       tsl::Fingerprint64(platform_name), platform_name, platform_version,
       process_index, std::move(topology), std::move(raw_client),
