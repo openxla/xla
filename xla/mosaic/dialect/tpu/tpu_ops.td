@@ -1061,6 +1061,25 @@ def TPU_MatmulPopFifoOp : TPU_Op<"matmul_pop_fifo"> {
   }];
 }
 
+// Marks the current RHS on MXU `mxu_index` as done so the next matmul on that
+// MXU loads the staged RHS from `matmul_push_rhs`. Call before the loading
+// matmul (normally after the matching `matmul_push_rhs`, though calling before
+// the push is also accepted). Loaded RHS values persist across grid steps,
+// while the staging register must be empty on kernel exit. Only supported on
+// TPU v2, v3, and v4; on TPU v5+ use `load_staged_rhs` on the first matmul
+// instead. `transpose` must match the `transpose` of the corresponding
+// `matmul_push_rhs` (verified on TPU v2-v4; only affects lowering on TPU v4).
+def TPU_MatmulDoneWithRhsOp : TPU_Op<"matmul_done_with_rhs"> {
+  let arguments = (ins
+    I32Attr:$mxu_index,
+    DefaultValuedAttr<BoolAttr, "false">:$transpose
+  );
+  let results = (outs);
+  let assemblyFormat = [{
+    prop-dict attr-dict
+  }];
+}
+
 include "xla/mosaic/dialect/tpu/tpu_matmul_ops.td"
 
 def TPU_ConcatenateOp : TPU_Op<"concatenate", [Pure, InferTypeOpAdaptor]> {
