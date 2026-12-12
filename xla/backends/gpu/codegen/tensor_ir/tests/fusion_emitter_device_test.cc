@@ -727,5 +727,77 @@ ENTRY main {
   EXPECT_TRUE(RunAndCompareNoHloPasses(kHloText, ErrorSpec{1e-5, 1e-5}));
 }
 
+TEST_F(TensorIrCommandBufferTest, RightShiftArithmeticS16) {
+  constexpr absl::string_view kHloText = R"(
+fused_computation {
+  p0 = s16[8,16] parameter(0)
+  p1 = s16[8,16] parameter(1)
+  ROOT result = s16[8,16] shift-right-arithmetic(p0, p1)
+}
+
+ENTRY main {
+  p0 = s16[8,16] parameter(0)
+  c = s16[] constant(1)
+  shifts = s16[8,16] broadcast(s16[] c), dimensions={}
+  ROOT fusion = s16[8,16] fusion(p0, shifts), kind=kCustom, calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__tensorir","tensor_ir_fusion_config":{}}}
+})";
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kHloText, kExactMatch));
+}
+
+TEST_F(TensorIrCommandBufferTest, RightShiftArithmeticU32) {
+  constexpr absl::string_view kHloText = R"(
+fused_computation {
+  p0 = u32[8,16] parameter(0)
+  p1 = u32[8,16] parameter(1)
+  ROOT result = u32[8,16] shift-right-arithmetic(p0, p1)
+}
+
+ENTRY main {
+  p0 = u32[8,16] parameter(0)
+  c = u32[] constant(2)
+  shifts = u32[8,16] broadcast(u32[] c), dimensions={}
+  ROOT fusion = u32[8,16] fusion(p0, shifts), kind=kCustom, calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__tensorir","tensor_ir_fusion_config":{}}}
+})";
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kHloText, kExactMatch));
+}
+
+TEST_F(TensorIrCommandBufferTest, RightShiftLogicalS64) {
+  constexpr absl::string_view kHloText = R"(
+fused_computation {
+  p0 = s64[8,16] parameter(0)
+  p1 = s64[8,16] parameter(1)
+  ROOT result = s64[8,16] shift-right-logical(p0, p1)
+}
+
+ENTRY main {
+  p0 = s64[8,16] parameter(0)
+  c = s64[] constant(3)
+  shifts = s64[8,16] broadcast(s64[] c), dimensions={}
+  ROOT fusion = s64[8,16] fusion(p0, shifts), kind=kCustom, calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__tensorir","tensor_ir_fusion_config":{}}}
+})";
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kHloText, kExactMatch));
+}
+
+TEST_F(TensorIrCommandBufferTest, RightShiftLogicalU32) {
+  constexpr absl::string_view kHloText = R"(
+fused_computation {
+  p0 = u32[8,16] parameter(0)
+  p1 = u32[8,16] parameter(1)
+  ROOT result = u32[8,16] shift-right-logical(p0, p1)
+}
+
+ENTRY main {
+  p0 = u32[8,16] parameter(0)
+  c = u32[] constant(4)
+  shifts = u32[8,16] broadcast(u32[] c), dimensions={}
+  ROOT fusion = u32[8,16] fusion(p0, shifts), kind=kCustom, calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__tensorir","tensor_ir_fusion_config":{}}}
+})";
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kHloText, kExactMatch));
+}
+
 }  // namespace
 }  // namespace xla::gpu
