@@ -39,6 +39,7 @@ limitations under the License.
 #include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/node_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -3337,6 +3338,75 @@ bool ApplyRemappedTraceEvent(
   return true;
 }
 
+// Local event ranges are ordered and disjoint. Reservation lifetimes may
+// overlap, and their exclusive end may be the boundary after the last event.
+absl::Status ValidateAsyncReservations(const HeapSimulatorTrace& trace) {
+  const auto& reservations = trace.async_reservations();
+  int previous_local_end = 0;
+  for (const auto& reservation : reservations) {
+    const int start = reservation.first_local_event();
+    const int count = reservation.local_event_count();
+    const int end = reservation.end_event();
+    TF_RET_CHECK(start >= previous_local_end && count > 0 && end >= start &&
+                 count <= end - start && end <= trace.events_size() &&
+                 reservation.size() > 0)
+        << "Invalid async heap reservation: " << reservation.DebugString();
+    previous_local_end = start + count;
+  }
+  // Replay treats each local range as a single event. An end may coincide
+  // with either boundary of a local range, but may not fall inside it.
+  for (const auto& reservation : reservations) {
+    const int end = reservation.end_event();
+    const auto next = std::upper_bound(
+        reservations.begin(), reservations.end(), end,
+        [](int event, const HeapSimulatorTrace::AsyncReservation& local) {
+          return event < local.first_local_event();
+        });
+    // The reservation's own local range starts before its end.
+    const auto& local = *std::prev(next);
+    TF_RET_CHECK(end == local.first_local_event() ||
+                 end >= local.first_local_event() + local.local_event_count())
+        << "Async heap reservation ends inside a local event range: "
+        << reservation.DebugString();
+  }
+  return absl::OkStatus();
+}
+
+// Replay ordinary events in module order. Each local trace counts as one
+// step that reserves the packed heap until the exclusive end event.
+template <typename ApplyEvent, typename UnpaddedSize, typename ObserveUsage>
+absl::Status WalkHeapTrace(const HeapSimulatorTrace& trace,
+                           ApplyEvent apply_event, UnpaddedSize unpadded_size,
+                           ObserveUsage observe_usage) {
+  ABSL_RETURN_IF_ERROR(ValidateAsyncReservations(trace));
+  absl::flat_hash_map<int, PeakMemorySizes> ending_bytes;
+  int region_index = 0;
+  PeakMemorySizes reserved{};
+  for (int i = 0; i < trace.events_size();) {
+    if (auto end = ending_bytes.find(i); end != ending_bytes.end()) {
+      reserved.padded -= end->second.padded;
+      reserved.unpadded -= end->second.unpadded;
+    }
+    if (region_index < trace.async_reservations_size() &&
+        trace.async_reservations(region_index).first_local_event() == i) {
+      const auto& region = trace.async_reservations(region_index++);
+      const int local_end = i + region.local_event_count();
+      ABSL_ASSIGN_OR_RETURN(int64_t unpadded, unpadded_size(i, local_end));
+      reserved.padded += region.size();
+      reserved.unpadded += unpadded;
+      auto& ending = ending_bytes[region.end_event()];
+      ending.padded += region.size();
+      ending.unpadded += unpadded;
+      i = local_end;
+    } else {
+      ABSL_RETURN_IF_ERROR(apply_event(i));
+      ++i;
+    }
+    observe_usage(i - 1, reserved);
+  }
+  return absl::OkStatus();
+}
+
 // Remaps `buffer_id` and `share_with_canonical_id` in `trace` from preset
 // assignment IDs to current HloValue IDs in `assignment`, validating module
 // membership, shape index, value definition, and `color` via
@@ -3359,10 +3429,21 @@ absl::StatusOr<HeapSimulatorTrace> RemapPresetHeapTrace(
   }
   HeapSimulatorTrace remapped_trace = trace;
   remapped_trace.clear_events();
+  ABSL_RETURN_IF_ERROR(ValidateAsyncReservations(trace));
+  std::vector<int> retained_at_boundary;
+  if (!trace.async_reservations().empty()) {
+    retained_at_boundary.reserve(trace.events_size() + 1);
+    retained_at_boundary.push_back(0);
+  }
   const HloDataflowAnalysis& dataflow = assignment.dataflow_analysis();
   absl::flat_hash_map<int64_t, int64_t> id_cache;
   absl::flat_hash_map<int64_t, RemappedBufferState> states;
-  for (const HeapSimulatorTrace::Event& old_event : trace.events()) {
+  // Local events form independent, balanced traces. Keep their alias state
+  // separate even if remapping collapses a local ID onto an outer ID.
+  absl::flat_hash_map<int64_t, RemappedBufferState> local_states;
+  int region = 0;
+  for (int i = 0; i < trace.events_size(); ++i) {
+    const auto& old_event = trace.events(i);
     HeapSimulatorTrace::Event event = old_event;
     ABSL_ASSIGN_OR_RETURN(int64_t new_buffer_id,
                           ResolvePresetTraceBufferId(
@@ -3377,9 +3458,31 @@ absl::StatusOr<HeapSimulatorTrace> RemapPresetHeapTrace(
                                      buffer_id_to_position, color, dataflow,
                                      *module_instructions, id_cache));
     }
-    if (ApplyRemappedTraceEvent(event, new_canonical_id, states)) {
+    bool is_local = region < trace.async_reservations_size() &&
+                    i >= trace.async_reservations(region).first_local_event();
+    if (ApplyRemappedTraceEvent(event, new_canonical_id,
+                                is_local ? local_states : states)) {
       *remapped_trace.add_events() = std::move(event);
     }
+    if (!retained_at_boundary.empty()) {
+      retained_at_boundary.push_back(remapped_trace.events_size());
+    }
+    if (is_local) {
+      const auto& reservation = trace.async_reservations(region);
+      if (i + 1 ==
+          reservation.first_local_event() + reservation.local_event_count()) {
+        local_states.clear();
+        ++region;
+      }
+    }
+  }
+  for (auto& reservation : *remapped_trace.mutable_async_reservations()) {
+    const int start = reservation.first_local_event();
+    const int local_end = start + reservation.local_event_count();
+    reservation.set_local_event_count(retained_at_boundary[local_end] -
+                                      retained_at_boundary[start]);
+    reservation.set_first_local_event(retained_at_boundary[start]);
+    reservation.set_end_event(retained_at_boundary[reservation.end_event()]);
   }
   return remapped_trace;
 }
@@ -3656,7 +3759,7 @@ namespace {
 // Computes and returns the set of logical buffers live at the point of
 // maximal liveness in the given heap trace. LogicalBuffers are (stabily)
 // sorted by id.
-std::vector<const HloValue*> ComputePeakMemoryLogicalBuffers(
+absl::StatusOr<std::vector<const HloValue*>> ComputePeakMemoryLogicalBuffers(
     const absl::flat_hash_map<const HloValue*, BufferAllocation::OffsetSize>&
         assigned_buffers,
     const HeapSimulatorTrace& heap_trace) {
@@ -3715,53 +3818,68 @@ std::vector<const HloValue*> ComputePeakMemoryLogicalBuffers(
     LOG(FATAL) << "Unknown event kind: " << event.kind();
   };
 
-  // First compute the size of the maximal live set.
-  int64_t max_live_size = 0;
-  int64_t live_size = 0;
+  // Record logical deltas once, including events inside each local trace.
+  std::vector<int64_t> deltas;
+  deltas.reserve(heap_trace.events_size());
   for (const auto& event : heap_trace.events()) {
-    if (!id_to_value.contains(event.buffer_id())) {
-      // Skip as the buffer associated with this trace event is not placed into
-      // this allocation. This can happen when size constraints are given to the
-      // heap simulator.
-      continue;
-    }
-    live_size += memory_delta(event);
-    if (max_live_size < live_size) {
-      max_live_size = live_size;
-    }
+    deltas.push_back(
+        id_to_value.contains(event.buffer_id()) ? memory_delta(event) : 0);
   }
 
-  // Next gather the set of logical buffers live at the earliest point of
-  // maximal live set size.
-  absl::flat_hash_set<const HloValue*> live_values;
-  live_size = 0;
-  num_outstanding_shared_buffers.clear();
-  for (const auto& event : heap_trace.events()) {
-    if (!id_to_value.contains(event.buffer_id())) {
-      // Skip as the buffer associated with this trace event is not placed into
-      // this allocation. This can happen when size constraints are given to the
-      // heap simulator.
-      continue;
-    }
-    const HloValue* value = id_to_value.at(event.buffer_id());
-    int64_t delta = memory_delta(event);
-    // To avoid including buffers that are aliases of each other to the peak
-    // buffers list, only add the buffers that memory_delta returns non-zero
-    // positive sizes. memory_delta returns 0 as the size for the buffer already
-    // has a live alias of itself.
-    if (delta > 0) {
-      InsertOrDie(&live_values, value);
-    } else if (delta < 0) {
-      CHECK(live_values.contains(value));
-      live_values.erase(value);
-    }
-    live_size += delta;
+  int peak_event = -1;
+  int64_t live_size = 0;
+  int64_t max_live_size = 0;
+  ABSL_RETURN_IF_ERROR(WalkHeapTrace(
+      heap_trace,
+      [&](int i) {
+        live_size += deltas[i];
+        return absl::OkStatus();
+      },
+      [](int, int) -> absl::StatusOr<int64_t> { return 0; },
+      [&](int i, PeakMemorySizes reserved) {
+        if (live_size + reserved.padded > max_live_size) {
+          max_live_size = live_size + reserved.padded;
+          peak_event = i;
+        }
+      }));
 
-    if (live_size == max_live_size) {
+  absl::flat_hash_set<const HloValue*> live_values;
+  auto apply_range = [&](int begin, int end) {
+    for (int i = begin; i < end; ++i) {
+      if (deltas[i] > 0) {
+        InsertOrDie(&live_values,
+                    id_to_value.at(heap_trace.events(i).buffer_id()));
+      } else if (deltas[i] < 0) {
+        CHECK_EQ(
+            live_values.erase(id_to_value.at(heap_trace.events(i).buffer_id())),
+            1);
+      }
+    }
+  };
+  // Replay the parent up to its peak. For each reservation still active at
+  // that point, include the logical values at its earliest local peak.
+  int begin = 0;
+  for (const auto& region : heap_trace.async_reservations()) {
+    const int start = region.first_local_event();
+    if (start > peak_event) {
       break;
     }
+    apply_range(begin, start);
+    begin = start + region.local_event_count();
+    if (peak_event < region.end_event()) {
+      int peak_end = start;
+      int64_t local_size = 0, local_peak = 0;
+      for (int i = start; i < begin; ++i) {
+        local_size += deltas[i];
+        if (local_size > local_peak) {
+          local_peak = local_size;
+          peak_end = i + 1;
+        }
+      }
+      apply_range(start, peak_end);
+    }
   }
-  CHECK_EQ(live_size, max_live_size);
+  apply_range(begin, peak_event + 1);
 
   std::vector<const HloValue*> live_values_vector;
   live_values_vector.insert(live_values_vector.end(), live_values.begin(),
@@ -3874,9 +3992,10 @@ absl::Status BufferAssigner::AssignBuffersFromHeapSimulator(
       ABSL_RETURN_IF_ERROR(assignment->AddAssignment(allocation, *value,
                                                      chunk.offset, chunk.size));
     }
-    assignment->mutable_values(allocation).peak_buffers =
+    ABSL_ASSIGN_OR_RETURN(
+        assignment->mutable_values(allocation).peak_buffers,
         ComputePeakMemoryLogicalBuffers(
-            assignment->assigned_buffers(*allocation), result.debug_trace);
+            assignment->assigned_buffers(*allocation), result.debug_trace));
 
     XLA_VLOG_LINES(2, assignment->AllocationToString(*allocation));
 
@@ -4302,10 +4421,11 @@ struct Buffer {
 struct BufferMap {
   explicit BufferMap(
       const BufferAssignmentProto& proto,
-      const absl::flat_hash_map<int64_t, int64_t>& unpadded_sizes) {
+      const absl::flat_hash_map<int64_t, int64_t>* unpadded_sizes) {
     buffers.reserve(proto.logical_buffers_size());
     for (const LogicalBufferProto& b : proto.logical_buffers()) {
-      buffers.push_back(Buffer(b.size(), unpadded_sizes.at(b.id())));
+      buffers.emplace_back(b.size(),
+                           unpadded_sizes ? unpadded_sizes->at(b.id()) : 0);
       id_to_buffer[b.id()] = &buffers.back();
     }
   }
@@ -4429,32 +4549,48 @@ int64_t ComputeIndefiniteAllocationsInBytes(const BufferAssignmentProto& proto,
 
 absl::StatusOr<PeakMemorySizes> ComputePeakMemoryImpl(
     const BufferAssignmentProto& proto,
-    const absl::flat_hash_map<int64_t, int64_t>&
+    const absl::flat_hash_map<int64_t, int64_t>*
         logical_buffer_unpadded_sizes) {
   BufferMap buffers(proto, logical_buffer_unpadded_sizes);
+  auto find_buffer = [&](int64_t id) -> Buffer* {
+    auto it = buffers.id_to_buffer.find(id);
+    return it == buffers.id_to_buffer.end() ? nullptr : it->second;
+  };
 
-  PeakMemorySizes initial_sizes = AllocateStaticBuffers(buffers, proto);
-  int64_t memory = initial_sizes.padded;
-  int64_t unpadded_memory = initial_sizes.unpadded;
-  int64_t peak_memory = memory;
-  int64_t peak_unpadded_memory = unpadded_memory;
+  PeakMemorySizes live = AllocateStaticBuffers(buffers, proto);
+  PeakMemorySizes peak = live;
+  auto record_peak = [&](int /*event*/, PeakMemorySizes reserved) {
+    peak.padded = std::max(peak.padded, live.padded + reserved.padded);
+    peak.unpadded = std::max(peak.unpadded, live.unpadded + reserved.unpadded);
+  };
 
   for (const HeapSimulatorTrace& trace : proto.heap_simulator_traces()) {
-    for (const HeapSimulatorTrace::Event& event : trace.events()) {
-      auto buffer_it = buffers.id_to_buffer.find(event.buffer_id());
-      if (buffer_it == buffers.id_to_buffer.end()) {
+    auto apply_event = [&](int i, PeakMemorySizes& usage,
+                           const auto& get_buffer) -> absl::Status {
+      const HeapSimulatorTrace::Event& event = trace.events(i);
+      Buffer* buffer = get_buffer(event.buffer_id());
+      if (buffer == nullptr) {
         return Internal(
             "HeapSimulatorTrace event references unknown buffer_id %d "
             "(instruction: %s)",
             event.buffer_id(), event.instruction_name());
       }
-      Buffer* buffer = buffer_it->second;
+      Buffer* canonical = nullptr;
+      if (event.kind() == HeapSimulatorTrace::Event::SHARE_WITH) {
+        canonical = get_buffer(event.share_with_canonical_id());
+        if (canonical == nullptr) {
+          return Internal(
+              "HeapSimulatorTrace SHARE_WITH event references unknown "
+              "share_with_canonical_id %d (instruction: %s)",
+              event.share_with_canonical_id(), event.instruction_name());
+        }
+      }
       switch (event.kind()) {
         case HeapSimulatorTrace::Event::ALLOC:
           buffer->ref_count++;
           if (buffer->ref_count == 1) {
-            memory += buffer->size;
-            unpadded_memory += buffer->unpadded_size;
+            usage.padded += buffer->size;
+            usage.unpadded += buffer->unpadded_size;
           }
           break;
         case HeapSimulatorTrace::Event::FREE: {
@@ -4464,21 +4600,13 @@ absl::StatusOr<PeakMemorySizes> ComputePeakMemoryImpl(
           }
           buffer->underlying = nullptr;  // we no longer share the buffer.
           if (--root->ref_count == 0) {
-            memory -= root->size;
-            unpadded_memory -= root->unpadded_size;
+            usage.padded -= root->size;
+            usage.unpadded -= root->unpadded_size;
           }
           break;
         }
         case HeapSimulatorTrace::Event::SHARE_WITH: {
-          auto root_it =
-              buffers.id_to_buffer.find(event.share_with_canonical_id());
-          if (root_it == buffers.id_to_buffer.end()) {
-            return Internal(
-                "HeapSimulatorTrace SHARE_WITH event references unknown "
-                "share_with_canonical_id %d (instruction: %s)",
-                event.share_with_canonical_id(), event.instruction_name());
-          }
-          Buffer* root = root_it->second;
+          Buffer* root = canonical;
           while (root->underlying) {
             root = root->underlying;
           }
@@ -4490,36 +4618,59 @@ absl::StatusOr<PeakMemorySizes> ComputePeakMemoryImpl(
           }
           buffer->underlying = root;
           if (++root->ref_count == 1) {
-            memory += root->size;
-            unpadded_memory += root->unpadded_size;
+            usage.padded += root->size;
+            usage.unpadded += root->unpadded_size;
           }
           break;
         }
         default:
           break;
       }
-      peak_memory = std::max(peak_memory, memory);
-      peak_unpadded_memory = std::max(peak_unpadded_memory, unpadded_memory);
-    }
+      return absl::OkStatus();
+    };
+    // The local values are independent of the enclosing trace. Count their
+    // peak live unpadded bytes, then charge that peak over the reservation's
+    // entire lifetime because the relative stream progress is unknown.
+    auto local_unpadded_size = [&](int begin,
+                                   int end) -> absl::StatusOr<int64_t> {
+      // Preset remapping can map local and enclosing values to the same ID.
+      // Keep local liveness independent, and keep pointers stable for aliases.
+      absl::node_hash_map<int64_t, Buffer> local_buffers;
+      auto find_local_buffer = [&](int64_t id) -> Buffer* {
+        const Buffer* buffer = find_buffer(id);
+        if (buffer == nullptr) {
+          return nullptr;
+        }
+        return &local_buffers
+                    .try_emplace(id, buffer->size, buffer->unpadded_size)
+                    .first->second;
+      };
+      PeakMemorySizes local{};
+      int64_t peak_unpadded = 0;
+      for (int i = begin; i < end; ++i) {
+        ABSL_RETURN_IF_ERROR(apply_event(i, local, find_local_buffer));
+        peak_unpadded = std::max(peak_unpadded, local.unpadded);
+      }
+      TF_RET_CHECK(local.padded == 0 && local.unpadded == 0);
+      return peak_unpadded;
+    };
+    ABSL_RETURN_IF_ERROR(WalkHeapTrace(
+        trace, [&](int i) { return apply_event(i, live, find_buffer); },
+        local_unpadded_size, record_peak));
   }
-  return PeakMemorySizes{peak_memory, peak_unpadded_memory};
+  return peak;
 }
 
 absl::StatusOr<PeakMemorySizes> ComputePeakMemorySizes(
     const BufferAssignmentProto& proto, const HloModuleProto& hlo) {
   ABSL_ASSIGN_OR_RETURN(auto logical_buffer_unpadded_sizes,
                         ComputeLogicalBufferUnpaddedSizes(hlo, proto));
-  return ComputePeakMemoryImpl(proto, logical_buffer_unpadded_sizes);
+  return ComputePeakMemoryImpl(proto, &logical_buffer_unpadded_sizes);
 }
 
 absl::StatusOr<int64_t> ComputePeakMemory(const BufferAssignmentProto& proto) {
-  absl::flat_hash_map<int64_t, int64_t> dummy_unpadded_sizes;
-  // Set these to zero. We don't have an HLO to derive them, and we don't need
-  // them for the (padded) peak memory.
-  for (const LogicalBufferProto& b : proto.logical_buffers()) {
-    dummy_unpadded_sizes[b.id()] = 0;
-  }
-  auto result = ComputePeakMemoryImpl(proto, dummy_unpadded_sizes);
+  auto result =
+      ComputePeakMemoryImpl(proto, /*logical_buffer_unpadded_sizes=*/nullptr);
   if (result.ok()) {
     return result->padded;
   }

@@ -196,11 +196,11 @@ class BufferAssignment {
   // REQUIRES: `value` must be assigned an allocation.
   BufferAllocation::Slice GetAssignedSlice(const HloValue& value) const;
 
-  // Returns the LogicalBuffers which are live at the point of peak memory usage
-  // for `allocation`. The point of peak memory usage is the point at which the
-  // total size of all live logical buffers is maximal. If peak memory is
-  // reached at multiple points, the set of logical buffers live at the earliest
-  // maximal point is returned. The vector is stably sorted by BufferValue::Id.
+  // Returns the logical buffers at the earliest peak of this allocation,
+  // sorted by BufferValue::Id. Each active async reservation contributes its
+  // full packed size when locating the peak. Its attribution uses the values
+  // live at the earliest local peak, since the relative progress of the async
+  // stream and the parent stream is unknown.
   const std::vector<const HloValue*>& PeakMemoryLogicalBuffers(
       const BufferAllocation& allocation) const {
     return values(allocation).peak_buffers;
