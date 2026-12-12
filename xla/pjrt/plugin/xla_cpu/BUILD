@@ -60,6 +60,7 @@ cc_library(
         ":cpu_memory",
         ":cpu_topology_description",
         "//xla/backends/cpu/collectives:cpu_collectives",
+        "//xla/backends/cpu/runtime:parallel_for_runner",
         "//xla/service:hlo_module_config",
         "@com_google_absl//absl/status:statusor",
     ],

@@ -69,6 +69,15 @@ filegroup(
 )
 
 cc_library(
+    name = "parallel_for_runner",
+    hdrs = ["parallel_for_runner.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@com_google_absl//absl/functional:function_ref",
+    ],
+)
+
+cc_library(
     name = "buffer_allocations",
     hdrs = ["buffer_allocations.h"],
     deps = [
@@ -119,6 +128,7 @@ cc_library(
     hdrs = ["kernel.h"],
     deps = [
         ":kernel_c_api",
+        ":parallel_for_runner",
         ":work_queue",
         "//xla:util",
         "//xla/runtime:work_group",
@@ -128,6 +138,7 @@ cc_library(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:span",
         "@eigen_archive//:eigen3",
     ],
@@ -216,6 +227,8 @@ cc_library(
     deps = [
         ":buffer_allocations",
         ":function_library",
+        ":parallel_for_runner",
+        ":work_queue",
         ":xfeed_manager",
         "//xla:executable_run_options",
         "//xla/backends/cpu/collectives:cpu_collectives",
@@ -241,6 +254,7 @@ cc_library(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
+        "@eigen_archive//:eigen3",
         "@tsl//tsl/platform",
         "@tsl//tsl/profiler/lib:traceme_encode",
     ],

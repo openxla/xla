@@ -36,6 +36,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/casts.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
@@ -47,6 +48,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Parser/Parser.h"
 #include "tsl/platform/path.h"
+#include "xla/backends/cpu/runtime/parallel_for_runner.h"
 #include "xla/ffi/ffi.h"
 #include "xla/future.h"
 #include "xla/hlo/builder/xla_computation.h"
@@ -3018,6 +3020,84 @@ ENTRY main {
           << "Flushed at index " << i << " with CpuExecuteContext override";
     }
   }
+}
+
+class CountingParallelForRunner final : public cpu::ParallelForRunner {
+ public:
+  int NumThreads() const override { return 4; }
+  void ParallelFor(uint64_t num_tasks,
+                   absl::FunctionRef<void(uint64_t)> fn) override {
+    call_count_.fetch_add(1, std::memory_order_relaxed);
+    for (uint64_t i = 0; i < num_tasks; ++i) {
+      fn(i);
+    }
+  }
+  int call_count() const { return call_count_.load(std::memory_order_relaxed); }
+
+ private:
+  std::atomic<int> call_count_{0};
+};
+
+TEST(PjRtCpuClientTest, CustomParallelForRunnerInClientOptions) {
+  static constexpr char kProgram[] = R"hlo(
+HloModule ParallelElementwise
+ENTRY main {
+  p0 = f32[524288] parameter(0)
+  ROOT out = f32[524288] add(p0, p0)
+}
+)hlo";
+
+  CountingParallelForRunner runner;
+  CpuClientOptions options;
+  options.asynchronous = false;
+  options.parallel_for_runner = &runner;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(options));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnUnverifiedModule(kProgram, {}));
+  XlaComputation xla_computation(hlo_module->ToProto());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                       client->CompileAndLoad(xla_computation, {}));
+
+  Shape shape = ShapeUtil::MakeShape(F32, {524288});
+  std::vector<float> input_data(524288, 1.0f);
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> input_buffer,
+      client->BufferFromHostBuffer(
+          input_data.data(), shape.element_type(), shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall, nullptr,
+          memory_space, /*device_layout=*/nullptr));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> result,
+      executable->Execute({{input_buffer.get()}}, ExecuteOptions()));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> literal,
+                       result[0][0]->ToLiteral().Await());
+  EXPECT_GT(runner.call_count(), 0);
+  EXPECT_FLOAT_EQ(literal->Get<float>({0}), 2.0f);
+
+  // Per-execution CpuExecuteContext override still takes precedence.
+  int runner_count_before = runner.call_count();
+  CountingThreadPool override_pool(4);
+  Eigen::ThreadPoolDevice override_device(&override_pool,
+                                          override_pool.NumThreads());
+  CpuExecuteContext execute_context;
+  execute_context.set_intra_op_thread_pool(&override_device);
+  ExecuteOptions override_options;
+  override_options.context = &execute_context;
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> override_result,
+      executable->Execute({{input_buffer.get()}}, override_options));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> override_literal,
+                       override_result[0][0]->ToLiteral().Await());
+  EXPECT_GT(override_pool.schedule_count(), 0);
+  EXPECT_EQ(runner.call_count(), runner_count_before);
+  EXPECT_FLOAT_EQ(override_literal->Get<float>({0}), 2.0f);
 }
 
 }  // namespace
