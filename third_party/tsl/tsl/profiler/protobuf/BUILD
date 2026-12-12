@@ -147,4 +147,5 @@ tf_proto_library(
     srcs = ["profiled_instructions.proto"],
     make_default_target_header_only = True,
     visibility = internal_visibility([":friends"]),
+    deps = ["@com_google_protobuf//:any_proto"],
 )

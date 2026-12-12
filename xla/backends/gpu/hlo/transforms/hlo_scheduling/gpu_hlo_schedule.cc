@@ -43,10 +43,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
-#include "tsl/platform/path.h"
-#include "tsl/platform/protobuf.h"
-#include "tsl/profiler/lib/traceme.h"
-#include "tsl/profiler/protobuf/profiled_instructions.pb.h"
+#include "google/protobuf/any.pb.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/analytical_latency_estimator.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
@@ -91,6 +88,10 @@ limitations under the License.
 #include "xla/util.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/path.h"
+#include "tsl/platform/protobuf.h"
+#include "tsl/profiler/lib/traceme.h"
+#include "tsl/profiler/protobuf/profiled_instructions.pb.h"
 
 namespace xla {
 namespace gpu {
@@ -290,6 +291,8 @@ HloInstructionSequence PostprocessorToScheduleSyncCollectives(
   return result;
 }
 
+}  // namespace
+
 // Returns the costs in `profile` that apply to the module whose fingerprint
 // before scheduling is `fingerprint`, named by instruction name alone.
 //
@@ -321,6 +324,10 @@ ProfiledInstructionsProto FilterWithFingerprint(
     auto* new_cost = result.add_costs();
     new_cost->set_cost_us(cost.cost_us());
     new_cost->set_name(new_cost_name);
+    if (cost.has_platform_specific_info()) {
+      *new_cost->mutable_platform_specific_info() =
+          cost.platform_specific_info();
+    }
   }
 
   if (!merge_remat_clones) {
@@ -347,12 +354,19 @@ ProfiledInstructionsProto FilterWithFingerprint(
   struct Data {
     double accumulated_cost = 0.0;
     int64_t count = 0;
+    // The first platform-specific info of the instruction or its clones, which
+    // launch the same kernels.
+    const google::protobuf::Any* platform_specific_info = nullptr;
   };
   absl::flat_hash_map<absl::string_view, Data> costs;
   for (const auto& cost : result.costs()) {
     Data& data = costs[strip_remat_suffix(cost.name())];
     data.accumulated_cost += cost.cost_us();
     data.count++;
+    if (cost.has_platform_specific_info() &&
+        data.platform_specific_info == nullptr) {
+      data.platform_specific_info = &cost.platform_specific_info();
+    }
   }
 
   tensorflow::profiler::ProfiledInstructionsProto merged_result;
@@ -361,10 +375,16 @@ ProfiledInstructionsProto FilterWithFingerprint(
     double average = data.accumulated_cost / data.count;
     new_cost->set_cost_us(average);
     new_cost->set_name(name);
+    if (data.platform_specific_info != nullptr) {
+      *new_cost->mutable_platform_specific_info() =
+          *data.platform_specific_info;
+    }
   }
 
   return merged_result;
 }
+
+namespace {
 
 std::optional<ProfiledInstructionsProto> ProfileFromConfig(
     const HloModuleConfig& config) {
