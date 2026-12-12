@@ -128,7 +128,6 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/dynamic_slice_copy.h"
 #include "xla/backends/gpu/hlo/transforms/dynamic_slice_copy_fusion_async_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.h"
-#include "xla/backends/gpu/hlo/transforms/estimate_cub_scan_scratch_size.h"
 #include "xla/backends/gpu/hlo/transforms/estimate_cub_sort_scratch_size.h"
 #include "xla/backends/gpu/hlo/transforms/explicit_collectives_group_async_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/explicit_stream_annotation_async_wrapper.h"
@@ -2252,8 +2251,6 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
       pipeline.AddPass<EstimateCubSortScratchSize>(
           gpu_target_config.platform_name, gpu_version);
     }
-    pipeline.AddPass<EstimateCubScanScratchSize>(
-        gpu_target_config.platform_name);
     ABSL_RETURN_IF_ERROR(
         pipeline.Run(hlo_module, {HloInstruction::kMainExecutionThread})
             .status());
