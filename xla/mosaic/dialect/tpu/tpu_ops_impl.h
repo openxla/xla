@@ -19,6 +19,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <type_traits>
 #include <vector>
@@ -2623,8 +2624,8 @@ struct OpVerifiers : private DialectBindings {
         }
         if (input_element_type != output_element_type) {
           return op.emitOpError(
-              "Input and output must have the same element type for sum, max "
-              "and min reductions");
+              "Input and output must have the same element type for max and "
+              "min reductions");
         }
         break;
       case ReductionKind::kMaxSI:
@@ -2638,16 +2639,37 @@ struct OpVerifiers : private DialectBindings {
         }
         if (input_element_type != output_element_type) {
           return op.emitOpError(
-              "Input and output must have the same element type for sum, max "
-              "and min reductions");
+              "Input and output must have the same element type for max and "
+              "min reductions");
         }
         break;
       case ReductionKind::kSum:
+        if (input_element_type.isSignlessInteger(1)) {
+          if (!output_element_type.isSignlessInteger(32)) {
+            return op.emitOpError(
+                "sum of i1 mask requires i32 output element type");
+          }
+          const int64_t max_result = std::numeric_limits<int32_t>::max();
+          int64_t num_reduced_elements = 1;
+          for (const int64_t dim : op.getDimensions()) {
+            // Same as num_reduced_elements * size > max_result, without
+            // overflowing.
+            if (input_shape[dim] > max_result / num_reduced_elements) {
+              return op.emitOpError(absl::StrFormat(
+                  "Number of reduced elements exceeds the maximum mask sum "
+                  "result %d representable in i32",
+                  max_result));
+            }
+            num_reduced_elements *= input_shape[dim];
+          }
+          break;
+        }
         // TODO(tlongeri): Might be worth allowing things like bf16 -> f32.
         if (input_element_type != output_element_type) {
           return op.emitOpError(
-              "Input and output must have the same element type for sum, max "
-              "and min reductions");
+                     "non-i1 sum requires matching input and output element "
+                     "types, but got ")
+                 << input_element_type << " -> " << output_element_type;
         }
         break;
     }
