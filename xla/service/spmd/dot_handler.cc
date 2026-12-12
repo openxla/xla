@@ -2912,6 +2912,24 @@ absl::StatusOr<HloInstruction*> PartitionDotGroupOnContractingImpl(
           output_sharding, group_count, output_lhs_non_contracting_partitions,
           output_rhs_non_contracting_partitions, output_batch_partitions,
           &output_slice_dims, &output_replicate_dim_grouped);
+  // Clear output_slice_dims up front when an actually sliced batch dim is
+  // still sharded on an inner operand: inner batch parallel or batch grouping
+  // paths (or InferDotOperandSharding on non contracting grouping) can leave
+  // that dim sharded on the leaf, interleaving local shards if sliced early.
+  if (absl::c_any_of(dims_mapping.batch_dims, [&](const auto& dim) {
+        return dim.output >= 0 &&
+               absl::c_linear_search(output_slice_dims, dim.output) &&
+               ShardCountAtDim(outer_output_tmp_sharding, dim.output) > 1 &&
+               ((dim.lhs >= 0 &&
+                 ShardCountAtDim(lhs_grouped.sharding, dim.lhs) > 1) ||
+                (dim.rhs >= 0 &&
+                 ShardCountAtDim(rhs_grouped.sharding, dim.rhs) > 1));
+      })) {
+    outer_output_tmp_sharding =
+        hlo_sharding_util::PartiallyReplicateTiledShardingOnDims(
+            outer_output_tmp_sharding, output_slice_dims);
+    output_slice_dims.clear();
+  }
   Shape inner_output_base_shape = output_base_shape;
   auto get_non_slice_dims = [&] {
     std::vector<int64_t> non_group_dims;
