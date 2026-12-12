@@ -30,6 +30,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -188,6 +189,28 @@ std::unique_ptr<CommonPjRtDevice> MakePjRtStreamExecutorDevice(
       is_addressable);
 }
 
+class FailingCreateDeviceEventRawClient : public PjRtStreamExecutorRawClient {
+ public:
+  using PjRtStreamExecutorRawClient::PjRtStreamExecutorRawClient;
+
+  void set_fail_create_device_event(bool fail) {
+    fail_create_device_event_.store(fail, std::memory_order_release);
+  }
+
+  absl::StatusOr<PjRtDeviceEventRef> CreateDeviceEvent(
+      LocalDeviceId local_device_id, int memory_kind_id,
+      Future<> dependency) override {
+    if (fail_create_device_event_.load(std::memory_order_acquire)) {
+      return absl::UnimplementedError("injected CreateDeviceEvent failure");
+    }
+    return PjRtStreamExecutorRawClient::CreateDeviceEvent(
+        local_device_id, memory_kind_id, std::move(dependency));
+  }
+
+ private:
+  std::atomic<bool> fail_create_device_event_{false};
+};
+
 absl::StatusOr<std::unique_ptr<CommonPjRtClient>>
 MakeTestPjRtStreamExecutorClient(
     PjRtPlatformId platform_id, std::string platform_name, LocalClient* client,
@@ -201,8 +224,8 @@ MakeTestPjRtStreamExecutorClient(
     bool should_stage_host_to_device_transfers,
     std::unique_ptr<gpu::GpuExecutableRunOptions> gpu_run_options = nullptr,
     std::shared_ptr<KeyValueStoreInterface> kv_store = nullptr,
-    std::optional<LinearizeThrottler::Options> throttler_options =
-        std::nullopt) {
+    std::optional<LinearizeThrottler::Options> throttler_options = std::nullopt,
+    std::optional<bool> broadcast_predetermined_error = std::nullopt) {
   se::StreamExecutor* first_executor = nullptr;
   for (const auto& state : local_device_states) {
     if (state != nullptr && state->compute_stream() != nullptr) {
@@ -210,7 +233,7 @@ MakeTestPjRtStreamExecutorClient(
       break;
     }
   }
-  auto raw_client = std::make_unique<PjRtStreamExecutorRawClient>(
+  auto raw_client = std::make_unique<FailingCreateDeviceEventRawClient>(
       platform_id, std::move(local_device_states), std::move(allocator), client,
       std::move(host_memory_allocator), should_stage_host_to_device_transfers,
       MakeUnboundedAsyncWorkRunner("pjrt_async_work_runner",
@@ -226,6 +249,10 @@ MakeTestPjRtStreamExecutorClient(
   attrs.attributes["dump_on_deserialize"] = true;
   attrs.attributes["should_stage_host_to_device_transfers"] =
       should_stage_host_to_device_transfers;
+  if (broadcast_predetermined_error.has_value()) {
+    attrs.attributes["broadcast_predetermined_error_in_two_phase_launch"] =
+        *broadcast_predetermined_error;
+  }
   auto result = std::make_unique<CommonPjRtClient>(
       platform_id, std::move(platform_name), "<unknown>", process_index,
       std::move(topology), std::move(raw_client), std::move(kv_store),
@@ -286,7 +313,9 @@ absl::StatusOr<std::unique_ptr<CommonPjRtClient>> GetClient(
 // on Host that is `xla_force_host_platform_device_count` (set via XLA_FLAGS
 // on this test target), not VisibleDeviceCount().
 absl::StatusOr<std::unique_ptr<CommonPjRtClient>> GetClientWithDevices(
-    int num_addressable_devices, int num_non_addressable_devices = 0) {
+    int num_addressable_devices, int num_non_addressable_devices = 0,
+    bool schedule_async = false,
+    std::optional<bool> broadcast_predetermined_error = std::nullopt) {
   LocalClient* local_client = xla::ClientLibrary::LocalClientOrDie();
   ABSL_ASSIGN_OR_RETURN(se::Platform * platform,
                         PlatformUtil::GetPlatform("Host"));
@@ -310,7 +339,9 @@ absl::StatusOr<std::unique_ptr<CommonPjRtClient>> GetClientWithDevices(
     local_device_states.emplace_back(std::make_unique<LocalDeviceState>(
         executor, local_client, LocalDeviceState::kSynchronous,
         /*max_inflight_computations=*/32,
-        /*allow_event_reuse=*/false, /*use_callback_stream=*/false));
+        /*allow_event_reuse=*/false, /*use_callback_stream=*/false,
+        /*device_ordinal=*/-1, /*stream_options=*/std::nullopt,
+        schedule_async));
     int local_device_id = local_device_states.back()->local_device_id().value();
     devices.emplace_back(MakePjRtStreamExecutorDevice(
         i, /*is_addressable=*/true, local_device_id,
@@ -335,7 +366,8 @@ absl::StatusOr<std::unique_ptr<CommonPjRtClient>> GetClientWithDevices(
       /*topology=*/std::move(topology), /*allocator=*/nullptr,
       /*host_memory_allocator=*/nullptr,
       /*should_stage_host_to_device_transfers=*/false,
-      /*gpu_run_options=*/nullptr);
+      /*gpu_run_options=*/nullptr, /*kv_store=*/nullptr,
+      /*throttler_options=*/std::nullopt, broadcast_predetermined_error);
 }
 
 absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> ToyExecutable(
@@ -991,6 +1023,253 @@ TEST(PjRtStreamExecutorClientTest, TwoPhaseExecutePrepareFailureSkipsLaunch) {
       << " device(s) across " << kIterations
       << " iterations despite a peer Prepare failure; the two-phase barrier "
          "let a succeeding device past before the failure was recorded.";
+}
+
+absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> MultiDeviceToyExecutable(
+    CommonPjRtClient& client, Shape shape, int num_devices = 2,
+    absl::AnyInvocable<void(XlaBuilder&)> set_up_aliases = [](XlaBuilder&) {}) {
+  CompileOptions compile_options;
+  compile_options.executable_build_options.set_num_replicas(num_devices);
+  DeviceAssignment assignment(num_devices, /*computation_count=*/1);
+  assignment.FillIota(0);
+  compile_options.executable_build_options.set_device_assignment(assignment);
+  return ToyExecutable(client, std::move(shape), std::move(set_up_aliases),
+                       std::move(compile_options));
+}
+
+absl::StatusOr<std::unique_ptr<PjRtBuffer>> MakeErrorBuffer(
+    CommonPjRtClient& client, PjRtMemorySpace* mem, const Shape& shape,
+    absl::Status error) {
+  ABSL_ASSIGN_OR_RETURN(auto txm,
+                        client.CreateBuffersForAsyncHostToDevice({shape}, mem));
+  std::unique_ptr<PjRtBuffer> buf = txm->RetrieveBuffer(0);
+  txm->SetBufferError(0, std::move(error));
+  return buf;
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     TwoPhasePredeterminedErrorPropagatesAndHandlesEdgeCases) {
+  Shape shape = ShapeUtil::MakeScalarShape(F32);
+  auto expect_healthy = [](Future<>& fut, PjRtBuffer& buf) {
+    EXPECT_OK(fut.Await());
+    EXPECT_OK(buf.GetReadyFuture().Await());
+    ASSERT_OK_AND_ASSIGN(auto ref, buf.AcquireExternalReference());
+    EXPECT_NE(ref->OpaqueDeviceMemoryDataPointer(), nullptr);
+  };
+  auto expect_cancelled = [](PjRtBuffer& buf) {
+    EXPECT_THAT(buf.GetReadyFuture().Await(),
+                StatusIs(absl::StatusCode::kCancelled));
+    ASSERT_OK_AND_ASSIGN(auto ref, buf.AcquireExternalReference());
+    EXPECT_EQ(ref->OpaqueDeviceMemoryDataPointer(), nullptr);
+    EXPECT_THAT(buf.ToLiteralSync(), StatusIs(absl::StatusCode::kCancelled));
+  };
+
+  // 1) Default-false client leaves healthy sibling unaffected.
+  {
+    ASSERT_OK_AND_ASSIGN(auto def_client, GetClientWithDevices(2));
+    EXPECT_FALSE(
+        def_client->broadcast_predetermined_error_in_two_phase_launch());
+    ASSERT_OK_AND_ASSIGN(auto exec,
+                         MultiDeviceToyExecutable(*def_client, shape));
+    ASSERT_OK_AND_ASSIGN(
+        auto m0, def_client->addressable_devices()[0]->default_memory_space());
+    ASSERT_OK_AND_ASSIGN(
+        auto m1, def_client->addressable_devices()[1]->default_memory_space());
+    ASSERT_OK_AND_ASSIGN(auto err0,
+                         MakeErrorBuffer(*def_client, m0, shape,
+                                         absl::CancelledError("d0 err")));
+    ASSERT_OK_AND_ASSIGN(auto ok1,
+                         def_client->CreateUninitializedBuffer(shape, m1));
+    std::optional<std::vector<Future<>>> futs = std::vector<Future<>>();
+    ASSERT_OK_AND_ASSIGN(auto res, exec->Execute({{err0.get(), err0.get()},
+                                                  {ok1.get(), ok1.get()}},
+                                                 ExecuteOptions(), futs));
+    EXPECT_THAT((*futs)[0].Await(), StatusIs(absl::StatusCode::kCancelled));
+    ASSERT_NO_FATAL_FAILURE(expect_healthy((*futs)[1], *res[1][0]));
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      auto client,
+      GetClientWithDevices(2, 0, /*schedule_async=*/false,
+                           /*broadcast_predetermined_error=*/true));
+  ASSERT_TRUE(client->supports_two_phase_launch());
+  ASSERT_TRUE(client->broadcast_predetermined_error_in_two_phase_launch());
+  ASSERT_OK_AND_ASSIGN(auto executable,
+                       MultiDeviceToyExecutable(*client, shape));
+  ASSERT_OK_AND_ASSIGN(
+      auto mem0, client->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      auto mem1, client->addressable_devices()[1]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      auto err_buf0, MakeErrorBuffer(*client, mem0, shape,
+                                     absl::CancelledError("d0 clique cancel")));
+  ASSERT_OK_AND_ASSIGN(auto ok_buf1,
+                       client->CreateUninitializedBuffer(shape, mem1));
+
+  // 2) Enabled client broadcasts predetermined error to healthy sibling.
+  std::optional<std::vector<Future<>>> futures = std::vector<Future<>>();
+  ASSERT_OK_AND_ASSIGN(auto results,
+                       executable->Execute({{err_buf0.get(), err_buf0.get()},
+                                            {ok_buf1.get(), ok_buf1.get()}},
+                                           ExecuteOptions(), futures));
+  for (int d = 0; d < 2; ++d) {
+    EXPECT_THAT((*futures)[d].Await(), StatusIs(absl::StatusCode::kCancelled));
+    ASSERT_NO_FATAL_FAILURE(expect_cancelled(*results[d][0]));
+  }
+
+  // 3) Aliased donated input on healthy sibling clears output_leaf_buffers.
+  ASSERT_OK_AND_ASSIGN(
+      auto donated_exec,
+      MultiDeviceToyExecutable(
+          *client, shape, 2, [](XlaBuilder& b) { b.SetUpAlias({0}, 0, {}); }));
+  ASSERT_OK_AND_ASSIGN(
+      auto donated_err0,
+      MakeErrorBuffer(*client, mem0, shape, absl::CancelledError("d0 cancel")));
+  ASSERT_OK_AND_ASSIGN(auto donated_ok1,
+                       client->CreateUninitializedBuffer(shape, mem1));
+  ASSERT_OK_AND_ASSIGN(
+      auto donated_res,
+      donated_exec->Execute({{donated_err0.get(), err_buf0.get()},
+                             {donated_ok1.get(), ok_buf1.get()}},
+                            ExecuteOptions()));
+  EXPECT_TRUE(donated_ok1->IsDeleted());
+  for (int d = 0; d < 2; ++d) {
+    ASSERT_NO_FATAL_FAILURE(expect_cancelled(*donated_res[d][0]));
+  }
+
+  // 4) Phase-1 Prepare failure (failed > 0) preempts predetermined error.
+  ASSERT_OK_AND_ASSIGN(
+      auto wrong_buf1,
+      client->CreateUninitializedBuffer(ShapeUtil::MakeShape(F32, {2}), mem1));
+  std::atomic<int> launch_calls{0};
+  auto* common_exec =
+      tensorflow::down_cast<CommonPjRtLoadedExecutable*>(executable.get());
+  common_exec->SetExecuteLaunchHookForTesting([&](PjRtDevice*) {
+    launch_calls.fetch_add(1, std::memory_order_relaxed);
+  });
+  EXPECT_THAT(executable
+                  ->Execute({{err_buf0.get(), err_buf0.get()},
+                             {wrong_buf1.get(), wrong_buf1.get()}},
+                            ExecuteOptions())
+                  .status(),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(launch_calls.load(), 0);
+  common_exec->SetExecuteLaunchHookForTesting(nullptr);
+
+  // 5) CreateDeviceEvent failure leaves healthy sibling launch_args
+  // uncorrupted.
+  auto* failing_raw =
+      client->raw_client()->down_cast<FailingCreateDeviceEventRawClient>();
+  ASSERT_NE(failing_raw, nullptr);
+  failing_raw->set_fail_create_device_event(true);
+  absl::Cleanup reset_fail = [&] {
+    failing_raw->set_fail_create_device_event(false);
+  };
+  std::optional<std::vector<Future<>>> fail_futs = std::vector<Future<>>();
+  ASSERT_OK_AND_ASSIGN(auto fail_res,
+                       executable->Execute({{err_buf0.get(), err_buf0.get()},
+                                            {ok_buf1.get(), ok_buf1.get()}},
+                                           ExecuteOptions(), fail_futs));
+  EXPECT_THAT((*fail_futs)[0].Await(), StatusIs(absl::StatusCode::kCancelled));
+  ASSERT_NO_FATAL_FAILURE(expect_healthy((*fail_futs)[1], *fail_res[1][0]));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     TwoPhasePendingNullRawBufferAndConcreteErrorPriority) {
+  ASSERT_OK_AND_ASSIGN(
+      auto client,
+      GetClientWithDevices(3, 0, /*schedule_async=*/true,
+                           /*broadcast_predetermined_error=*/true));
+  auto* raw_client =
+      client->raw_client()->down_cast<PjRtStreamExecutorRawClient>();
+  Shape shape = ShapeUtil::MakeScalarShape(F32);
+  ASSERT_OK_AND_ASSIGN(auto executable,
+                       MultiDeviceToyExecutable(*client, shape, 3));
+  std::vector<PjRtMemorySpace*> mems(3);
+  std::vector<std::unique_ptr<PjRtBuffer>> ok_bufs(3);
+  for (int d = 0; d < 3; ++d) {
+    ASSERT_OK_AND_ASSIGN(
+        mems[d], client->addressable_devices()[d]->default_memory_space());
+    ASSERT_OK_AND_ASSIGN(ok_bufs[d],
+                         client->CreateUninitializedBuffer(shape, mems[d]));
+  }
+  ASSERT_OK_AND_ASSIGN(auto err_buf0,
+                       MakeErrorBuffer(*client, mems[0], shape,
+                                       absl::CancelledError("d0 pending err")));
+  ASSERT_OK_AND_ASSIGN(auto concrete0,
+                       MakeErrorBuffer(*client, mems[0], shape,
+                                       absl::DataLossError("concrete input")));
+  ASSERT_OK_AND_ASSIGN(
+      auto concrete1, MakeErrorBuffer(*client, mems[1], shape,
+                                      absl::DataLossError("concrete sibling")));
+
+  // Pause device 0's async dispatch thread so `pending[0][0]` has a null
+  // raw_buffer and a still-Unavailable definition event during Phase 1.
+  absl::Notification gate_entered, gate_release;
+  absl::Cleanup unblock = [&] {
+    if (!gate_release.HasBeenNotified()) {
+      gate_release.Notify();
+    }
+  };
+  raw_client->device_state(LocalDeviceId(0))
+      ->async_dispatch_thread()
+      ->Schedule([&] {
+        gate_entered.Notify();
+        gate_release.WaitForNotification();
+      });
+  gate_entered.WaitForNotification();
+
+  ASSERT_OK_AND_ASSIGN(
+      auto pending, executable->Execute({{err_buf0.get(), err_buf0.get()},
+                                         {ok_bufs[1].get(), ok_bufs[1].get()},
+                                         {ok_bufs[2].get(), ok_bufs[2].get()}},
+                                        ExecuteOptions()));
+
+  // 1) Concrete Error preempts pending Unavailable across siblings & inputs
+  //    (healthy device 2 resolves immediately before gate_release).
+  std::optional<std::vector<Future<>>> sib_futs = std::vector<Future<>>();
+  ASSERT_OK_AND_ASSIGN(
+      auto sib_res,
+      executable->Execute({{pending[0][0].get(), pending[0][0].get()},
+                           {ok_bufs[1].get(), concrete1.get()},
+                           {ok_bufs[2].get(), ok_bufs[2].get()}},
+                          ExecuteOptions(), sib_futs));
+  EXPECT_THAT((*sib_futs)[2].Await(), StatusIs(absl::StatusCode::kDataLoss,
+                                               HasSubstr("concrete sibling")));
+  EXPECT_THAT(
+      sib_res[2][0]->GetReadyFuture().Await(),
+      StatusIs(absl::StatusCode::kDataLoss, HasSubstr("concrete sibling")));
+
+  std::optional<std::vector<Future<>>> in_futs = std::vector<Future<>>();
+  ASSERT_OK_AND_ASSIGN(
+      auto in_res, executable->Execute({{pending[0][0].get(), concrete0.get()},
+                                        {ok_bufs[1].get(), ok_bufs[1].get()},
+                                        {ok_bufs[2].get(), ok_bufs[2].get()}},
+                                       ExecuteOptions(), in_futs));
+  EXPECT_THAT((*in_futs)[2].Await(), StatusIs(absl::StatusCode::kDataLoss,
+                                              HasSubstr("concrete input")));
+  EXPECT_THAT(
+      in_res[2][0]->GetReadyFuture().Await(),
+      StatusIs(absl::StatusCode::kDataLoss, HasSubstr("concrete input")));
+
+  // 2) Pending Unavailable null raw_buffer propagates once resolved.
+  std::optional<std::vector<Future<>>> pend_futs = std::vector<Future<>>();
+  ASSERT_OK_AND_ASSIGN(
+      auto pend_res,
+      executable->Execute({{pending[0][0].get(), pending[0][0].get()},
+                           {ok_bufs[1].get(), ok_bufs[1].get()},
+                           {ok_bufs[2].get(), ok_bufs[2].get()}},
+                          ExecuteOptions(), pend_futs));
+  gate_release.Notify();
+  for (int d = 0; d < 3; ++d) {
+    EXPECT_THAT((*pend_futs)[d].Await(), StatusIs(absl::StatusCode::kCancelled,
+                                                  HasSubstr("d0 pending err")));
+    EXPECT_THAT(
+        pend_res[d][0]->GetReadyFuture().Await(),
+        StatusIs(absl::StatusCode::kCancelled, HasSubstr("d0 pending err")));
+  }
+  (void)(*sib_futs)[0].Await();
+  (void)(*in_futs)[0].Await();
 }
 
 TEST(PjRtStreamExecutorClientTest, CrossHostSendBuffersCleanupAfterFailure) {

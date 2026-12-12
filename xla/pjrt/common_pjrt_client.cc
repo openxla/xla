@@ -2896,7 +2896,8 @@ absl::Status CommonPjRtClient::PrepareArguments(
     absl::InlinedVector<CommonPjRtBuffer::ScopedHold, 4>& device_buffers,
     PjRtDevice* device, int replica, int partition,
     absl::Span<const Shape> parameter_device_shapes, bool& is_error,
-    bool allow_fallback_for_donation) {
+    bool allow_fallback_for_donation,
+    PjRtDeviceEventRef* predetermined_error_event) {
   absl::flat_hash_set<void*> extra_deps_seen;
   absl::flat_hash_set<void*> control_deps_seen;
   if (argument_handles.size() != parameter_device_shapes.size()) {
@@ -3008,14 +3009,26 @@ absl::Status CommonPjRtClient::PrepareArguments(
       };
 
       auto accumulate_definition_events =
-          [&](absl::Span<const PjRtDeviceEventRef> events) {
+          [&](absl::Span<const PjRtDeviceEventRef> events,
+              bool is_error_buffer = false) {
             for (const auto& ev : events) {
               if (ev) {
                 switch (ev.ptr().state()) {
                   case PJRT_DeviceEvent_State_Error:
                     is_error = true;
+                    if (predetermined_error_event != nullptr &&
+                        (!*predetermined_error_event ||
+                         predetermined_error_event->ptr().state() !=
+                             PJRT_DeviceEvent_State_Error)) {
+                      *predetermined_error_event = ev;
+                    }
                     ABSL_FALLTHROUGH_INTENDED;
                   case PJRT_DeviceEvent_State_Unavailable:
+                    if (is_error_buffer &&
+                        predetermined_error_event != nullptr &&
+                        !*predetermined_error_event) {
+                      *predetermined_error_event = ev;
+                    }
                     if (extra_deps_seen.insert(ev.ptr().ToC().device_event)
                             .second) {
                       extra_deps.push_back(ev);
@@ -3084,6 +3097,7 @@ absl::Status CommonPjRtClient::PrepareArguments(
       }
       auto* device_buffer = hold.buffer();
 
+      bool is_error_buffer = false;
       if (device_buffer->raw_buffer()) {
         ABSL_ASSIGN_OR_RETURN(
             PjRtRawBufferRef actual_buffer,
@@ -3091,10 +3105,12 @@ absl::Status CommonPjRtClient::PrepareArguments(
         input_buffers.push_back(std::move(actual_buffer));
       } else {
         is_error = true;
+        is_error_buffer = true;
       }
 
       // Definition events are never modified after buffer construction.
-      accumulate_definition_events(device_buffer->definition_events());
+      accumulate_definition_events(device_buffer->definition_events(),
+                                   is_error_buffer);
       // If we are trying to donate this buffer, we must wait on its usage
       // events as well as its definition events to ensure that all reads on
       // this buffer (e.g., d2h transfer) have been completed before it can be
@@ -4040,7 +4056,10 @@ absl::Status CommonPjRtLoadedExecutable::ExecutePrepare(
       launch_args.extra_deps, launch_args.control_deps,
       launch_args.input_buffers, launch_args.device_buffers, device, replica,
       partition, parameter_device_shapes_, is_error,
-      client()->allow_fallback_for_donation()));
+      client()->allow_fallback_for_donation(),
+      client()->broadcast_predetermined_error_in_two_phase_launch()
+          ? &launch_args.predetermined_error_event
+          : nullptr));
 
   absl::InlinedVector<PjRtRawBufferRef, 4> output_leaf_buffers;
   if (!is_error || !client()->supports_predetermined_error()) {
@@ -4734,6 +4753,29 @@ CommonPjRtLoadedExecutable::ExecutePortableWithDonationRecovery(
                                         *returned_future);
 }
 
+// Builds a Future<> carrying a predetermined-error event's failure status so a
+// sibling device can synthesize a device-local error event without sharing
+// another device's raw event.
+static Future<> MakePredeterminedErrorFuture(PjRtDeviceEventRef event) {
+  if (!event) {
+    return Future<>(absl::InternalError("Unknown predetermined error"));
+  }
+  if (std::optional<absl::Status> error = event.GetErrorIfPresent()) {
+    return Future<>(std::move(*error));
+  }
+  auto [promise, future] = MakePromise<>();
+  PjRtDeviceEventPtr ev_ptr = event.ptr();
+  ev_ptr.AndThen(
+      [promise = std::move(promise), ev = std::move(event)]() mutable {
+        if (std::optional<absl::Status> error = ev.GetErrorIfPresent()) {
+          promise.Set(std::move(*error));
+        } else {
+          promise.Set(absl::InternalError("Unknown predetermined error"));
+        }
+      });
+  return future;
+}
+
 absl::StatusOr<std::vector<std::vector<std::unique_ptr<PjRtBuffer>>>>
 CommonPjRtLoadedExecutable::Execute(
     absl::Span<const std::vector<PjRtBuffer*>> argument_handles,
@@ -4860,6 +4902,9 @@ CommonPjRtLoadedExecutable::Execute(
     int launching = num_addressable_devices;
     int failed = 0;
     absl::Status first_failure_status;
+    bool any_predetermined_error = false;
+    bool has_concrete_predetermined_error = false;
+    PjRtDeviceEventRef shared_predetermined_error_event;
     const bool profiling_requested = options.execution_profile != nullptr;
     // A synchronous execution finishes before Execute returns, so that nothing
     // can be queued behind it while its host callbacks run. PjRt-IFRT runs
@@ -4916,24 +4961,78 @@ CommonPjRtLoadedExecutable::Execute(
               device_options, /*host_callback_idx=*/i, device);
           // Wait for prepare to finish on all cores.
           if (client()->supports_two_phase_launch()) {
-            absl::MutexLock lock(mu);
-            if (!launch_status.ok()) {
-              if (failed == 0) {
-                first_failure_status = launch_status;
+            const bool broadcast_predetermined =
+                client()->broadcast_predetermined_error_in_two_phase_launch();
+            bool propagate_predetermined_error = false;
+            PjRtDeviceEventRef error_event_to_propagate;
+            {
+              absl::MutexLock lock(mu);
+              if (!launch_status.ok()) {
+                if (failed == 0) {
+                  first_failure_status = launch_status;
+                }
+                failed++;
+              } else if (broadcast_predetermined &&
+                         launch_args->is_predetermined_error) {
+                any_predetermined_error = true;
+                if (launch_args->predetermined_error_event) {
+                  const bool is_concrete =
+                      launch_args->predetermined_error_event.state() ==
+                      PJRT_DeviceEvent_State_Error;
+                  if (!shared_predetermined_error_event ||
+                      (is_concrete && !has_concrete_predetermined_error)) {
+                    shared_predetermined_error_event =
+                        launch_args->predetermined_error_event;
+                    has_concrete_predetermined_error = is_concrete;
+                  }
+                }
               }
-              failed++;
+              preparing--;
+              auto done_preparing = [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+                return preparing == 0;
+              };
+              mu.Await(absl::Condition(&done_preparing));
+              if (failed > 0) {
+                // Poison results for all cores.
+                results[i] = first_failure_status;
+                // Abort phase 2 if Prepare fails for any core.
+                --launching;
+                return;
+              }
+              if (broadcast_predetermined && any_predetermined_error &&
+                  !launch_args->is_predetermined_error) {
+                propagate_predetermined_error = true;
+                error_event_to_propagate = shared_predetermined_error_event;
+              }
             }
-            preparing--;
-            auto done_preparing = [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
-              return preparing == 0;
-            };
-            mu.Await(absl::Condition(&done_preparing));
-            if (failed > 0) {
-              // Poison results for all cores.
-              results[i] = first_failure_status;
-              // Abort phase 2 if Prepare fails for any core.
-              --launching;
-              return;
+            // Keep Phase 2 unanimous when one device already observed a
+            // predetermined input error while a sibling still saw healthy or
+            // Unavailable inputs, preventing single-device skips from
+            // deadlocking collectives. Synthesize a device-local error event
+            // outside `mu` before mutating `launch_args` so a failure to create
+            // the local event never leaves `launch_args` corrupted.
+            if (propagate_predetermined_error) {
+              Future<> error_future = MakePredeterminedErrorFuture(
+                  std::move(error_event_to_propagate));
+              absl::StatusOr<PjRtMemorySpace*> mem =
+                  device->default_memory_space();
+              absl::StatusOr<PjRtDeviceEventRef> local_event =
+                  mem.ok() ? client()->CreateDeviceEvent(
+                                 *mem, std::move(error_future))
+                           : mem.status();
+              if (local_event.ok()) {
+                launch_args->is_predetermined_error = true;
+                if (client()->supports_predetermined_error()) {
+                  launch_args->output_leaf_buffers.clear();
+                  launch_args->output_device_shape_override.reset();
+                }
+                launch_args->extra_deps.push_back(std::move(*local_event));
+              } else {
+                LOG(ERROR) << "Failed to synthesize predetermined error event "
+                              "on device "
+                           << device->DebugString() << ": "
+                           << local_event.status();
+              }
             }
           } else {
             // Non-two-phase clients have no barrier to participate in, but
@@ -6928,6 +7027,9 @@ CommonPjRtClient::CommonPjRtClient(
                                   allow_fallback_for_donation_);
   set_bool_attr_from_plugin_attrs("supports_two_phase_launch",
                                   supports_two_phase_launch_);
+  set_bool_attr_from_plugin_attrs(
+      "broadcast_predetermined_error_in_two_phase_launch",
+      broadcast_predetermined_error_in_two_phase_launch_);
   set_bool_attr_from_plugin_attrs("supports_predetermined_error",
                                   supports_predetermined_error_);
   set_bool_attr_from_plugin_attrs("allows_recursion", allows_recursion_);
