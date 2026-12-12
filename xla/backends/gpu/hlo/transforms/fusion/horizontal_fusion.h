@@ -33,11 +33,13 @@ namespace xla::gpu {
 class HorizontalFusion : public HloModulePass {
  public:
   struct Options {
-    // Maximum number of thread waves across all SMs in a horizontal fusion,
-    // where one wave saturates the hardware thread limit per SM. This balances
-    // the number of fused kernels against their sizes: for example, on B200
-    // (2048 threads/SM), one wave fits up to 2 blocks/SM of 1024-thread kernels
-    // or 16 blocks/SM of 128-thread kernels.
+    // Maximum number of hardware waves across all SMs in a horizontal fusion,
+    // where one wave saturates the per-SM occupancy limit (threads, shared
+    // memory, and max blocks/SM). This balances the number of fused kernels
+    // against their resource footprints: for example, on B200 (2048 threads/SM,
+    // 228 KiB shared memory/SM), one wave fits up to 16 blocks/SM of
+    // 128-thread zero-shmem kernels, but only 1 block/SM if a fused kernel
+    // requires >114 KiB of shared memory.
     double max_waves = 1.0;
     // Maximum number of nested kernels in a single horizontal fusion.
     int64_t max_nested_kernels = 8;
