@@ -81,6 +81,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
@@ -290,6 +291,57 @@ class CpuAllocator : public tsl::Allocator {
   void DeallocateRaw(void* ptr) override { return tsl::port::AlignedFree(ptr); }
 };
 
+namespace {
+
+class DeviceAddressHostMemoryAllocator : public HostMemoryAllocator {
+ public:
+  DeviceAddressHostMemoryAllocator(se::DeviceAddressAllocator* allocator,
+                                   int default_device_ordinal)
+      : allocator_(allocator),
+        default_device_ordinal_(default_device_ordinal) {}
+
+  absl_nullable OwnedPtr Allocate(size_t size,
+                                  const AllocateOptions& options) override {
+    if (size == 0) {
+      return nullptr;
+    }
+    int device_ordinal =
+        options.local_device_id.value_or(LocalDeviceId(default_device_ordinal_))
+            .value();
+    absl::StatusOr<se::ScopedDeviceAddress<uint8_t>> buffer =
+        allocator_->Allocate(device_ordinal, size, /*retry_on_failure=*/true,
+                             Layout::kHostMemorySpace);
+    if (!buffer.ok()) {
+      LOG(WARNING) << "Failed to allocate " << size
+                   << " bytes of host memory for device " << device_ordinal
+                   << ": " << buffer.status();
+      return nullptr;
+    }
+    if (buffer->is_null()) {
+      return nullptr;
+    }
+    auto* owned = new se::ScopedDeviceAddress<uint8_t>(std::move(*buffer));
+    return OwnedPtr(
+        static_cast<uint8_t*>(owned->cref().opaque()),
+        Deleter{/*deleter=*/[](void*, void* arg) {
+                  delete static_cast<se::ScopedDeviceAddress<uint8_t>*>(arg);
+                },
+                /*arg=*/owned});
+  }
+
+ private:
+  se::DeviceAddressAllocator* allocator_;
+  int default_device_ordinal_;
+};
+
+}  // namespace
+
+std::unique_ptr<HostMemoryAllocator> CreateDeviceAddressHostMemoryAllocator(
+    se::DeviceAddressAllocator* allocator, int default_device_ordinal) {
+  return std::make_unique<DeviceAddressHostMemoryAllocator>(
+      allocator, default_device_ordinal);
+}
+
 PjRtStreamExecutorRawClient::PjRtStreamExecutorRawClient(
     PjRtPlatformId platform_id,
     std::vector<std::unique_ptr<LocalDeviceState>> local_device_states,
@@ -305,9 +357,12 @@ PjRtStreamExecutorRawClient::PjRtStreamExecutorRawClient(
       owned_allocator_(std::move(allocator)),
       client_(client),
       host_memory_allocator_(std::move(host_memory_allocator)),
-      has_custom_host_memory_allocator_(dynamic_cast<BasicHostMemoryAllocator*>(
-                                            host_memory_allocator_.get()) ==
-                                        nullptr),
+      has_custom_host_memory_allocator_(
+          host_memory_allocator_ != nullptr &&
+          dynamic_cast<BasicHostMemoryAllocator*>(
+              host_memory_allocator_.get()) == nullptr &&
+          dynamic_cast<DeviceAddressHostMemoryAllocator*>(
+              host_memory_allocator_.get()) == nullptr),
       should_stage_host_to_device_transfers_(
           should_stage_host_to_device_transfers),
       confidential_computing_enabled_(confidential_computing_enabled),

@@ -178,6 +178,13 @@ class GpuMultiSliceConfig : public MultiSliceConfig {
   absl::flat_hash_map<GlobalDeviceId, ProcessId> device_to_process_;
 };
 
+// Creates a `HostMemoryAllocator` backed by `allocator`'s per-device
+// `Layout::kHostMemorySpace` pools. Dispatches to `options.local_device_id`
+// when provided, falling back to `default_device_ordinal`. `allocator` must
+// outlive the returned allocator and any buffers allocated from it.
+std::unique_ptr<HostMemoryAllocator> CreateDeviceAddressHostMemoryAllocator(
+    se::DeviceAddressAllocator* allocator, int default_device_ordinal);
+
 class PjRtStreamExecutorRawClient : public PjRtRawClient {
  public:
   explicit PjRtStreamExecutorRawClient(
