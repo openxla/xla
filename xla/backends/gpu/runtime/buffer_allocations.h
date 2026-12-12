@@ -47,8 +47,10 @@ class BufferAllocations {
         device_ordinal_(device_ordinal),
         memory_allocator_(memory_allocator) {}
 
-  BufferAllocations(BufferAllocations&& other) { *this = std::move(other); }
-  BufferAllocations& operator=(BufferAllocations&& other);
+  BufferAllocations(BufferAllocations&& other) noexcept {
+    *this = std::move(other);
+  }
+  BufferAllocations& operator=(BufferAllocations&& other) noexcept;
   BufferAllocations(const BufferAllocations&) = delete;
   BufferAllocations& operator=(const BufferAllocations&) = delete;
 
