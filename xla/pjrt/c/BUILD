@@ -26,7 +26,12 @@ load(
     "xla_cc_binary",
     "xla_cc_test",
 )
-load("//xla/tests:build_defs.bzl", "GPU_DEFAULT_BACKENDS", "xla_test")
+load(
+    "//xla/tests:build_defs.bzl",
+    "AMD_GPU_ANY_BACKEND",
+    "GPU_DEFAULT_BACKENDS",
+    "xla_test",
+)
 load(
     "//xla/tsl:tsl.bzl",
     "if_google",
@@ -828,6 +833,7 @@ cc_library(
 xla_test(
     name = "pjrt_c_api_gpu_test",
     srcs = ["pjrt_c_api_gpu_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 4}},
     backends = GPU_DEFAULT_BACKENDS,
     tags = if_google([
         "config-cuda-only",

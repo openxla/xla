@@ -163,6 +163,7 @@ xla_cc_test(
 xla_test(
     name = "fusion_emitter_device_test",
     srcs = ["fusion_emitter_device_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 3}},
     backends = [
         "a100",
         "h100",
@@ -232,6 +233,7 @@ xla_test(
 xla_test(
     name = "scaled_dot_device_test",
     srcs = ["scaled_dot_device_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     backends = [
         "a100",
         "h100",

@@ -21,6 +21,7 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//xla:xla.default.bzl", "xla_cc_test", "xla_internal")
 load(
     "//xla/tests:build_defs.bzl",
+    "AMD_GPU_ANY_BACKEND",
     "GPU_DEFAULT_BACKENDS",
     "INTEL_GPU_DEFAULT_BACKENDS",
     "xla_test",
@@ -489,6 +490,7 @@ xla_test(
 xla_test(
     name = "gpu_compiler_test",
     srcs = ["gpu_compiler_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 4}},
     backend_tags = {
         "h100": [
             "full",

@@ -19,6 +19,7 @@ load("//xla:xla.default.bzl", "xla_cc_test")
 load(
     "//xla/tests:build_defs.bzl",
     "ALL_HARDWARE_BACKENDS",
+    "AMD_GPU_ANY_BACKEND",
     "generate_backend_suites",
     "get_sc_offload_backend_args",
     "xla_test",
@@ -661,6 +662,7 @@ cc_library(
 xla_test(
     name = "self_adjoint_eig_test",
     srcs = ["self_adjoint_eig_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 2}},
     backends = ALL_HARDWARE_BACKENDS,
     shard_count = 5,
     tags = ["optonly"],
@@ -724,6 +726,7 @@ xla_test(
     srcs = ["svd_test.cc"],
     # TODO(b/579933085): Offloaded SparseCore fusions give wrong results on some TPU hardware.
     backend_args = get_sc_offload_backend_args(enable_sparse_core_fusion_offloading = False),
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 2}},
     backends = ALL_HARDWARE_BACKENDS,
     shard_count = 10,
     tags = ["optonly"],
@@ -776,6 +779,7 @@ cc_library(
 xla_test(
     name = "tridiagonal_test",
     srcs = ["tridiagonal_test.cc"],
+    backend_kwargs = {AMD_GPU_ANY_BACKEND: {"shard_count": 1}},
     backends = ALL_HARDWARE_BACKENDS,
     shard_count = 10,
     tags = ["optonly"],
