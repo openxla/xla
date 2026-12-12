@@ -529,6 +529,44 @@ TEST_F(VerifySubsetOfTritonConstraintsTest, MultiOutputFusionEvaluatedPerRoot) {
   EXPECT_TRUE(decision.IsAllowed()) << decision.Explain();
 }
 
+TEST_F(VerifySubsetOfTritonConstraintsTest, HandlesReplicaDimensions) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    HloModule m
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT add = f32[] add(lhs, rhs)
+    }
+    f {
+      p0 = f32[32,16] parameter(0)
+      ROOT rs = f32[8,16] reduce-scatter(p0),
+        replica_groups={{0,1,2,3}}, dimensions={0}, to_apply=add
+    }
+    ENTRY e {
+      p0 = f32[32,16] parameter(0)
+      ROOT fusion = f32[8,16] fusion(p0), kind=kCustom, calls=f
+    }
+  )"));
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+  ASSERT_OK_AND_ASSIGN(auto space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_EQ(space->num_dimensions(), 3);
+
+  // `GetCandidateTilings` omits `kReplica` dimensions, so `padded_tile_sizes`
+  // has length 2 rather than `space->num_dimensions()` (3).
+  Decision valid_decision =
+      VerifySubsetOfTritonConstraints({8, 16}, *space, device_description_);
+  EXPECT_TRUE(valid_decision.IsAllowed()) << valid_decision.Explain();
+
+  Decision invalid_decision = VerifySubsetOfTritonConstraints(
+      {2048, 2048}, *space, device_description_);
+  EXPECT_TRUE(invalid_decision.IsForbidden());
+  EXPECT_THAT(invalid_decision.Explain(),
+              HasSubstr("Padded tile size product exceeds the maximum number "
+                        "of elements of a Triton tensor"));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

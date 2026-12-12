@@ -373,7 +373,7 @@ class TilingSpace {
   //   first; multi-clause factors follow.
   llvm::SmallVector<ConstraintExpression, 4> constraints_;
 
-  mlir::MLIRContext* mlir_context_;
+  mlir::MLIRContext* mlir_context_ = nullptr;
 
   // Whether the tiling space is symbolic.
   bool is_symbolic_ = true;
