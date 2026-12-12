@@ -24,6 +24,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/cord.h"
+#include "absl/strings/string_view.h"
 #include "xla/python/ifrt/device_list.h"
 #include "xla/python/ifrt/executable.h"
 #include "xla/python/ifrt/executable_serdes.h"
@@ -97,6 +98,25 @@ class Compiler : public RTTIExtends<Compiler, RTTIRoot> {
   virtual tsl::Future<LoadedExecutableRef> DeserializeLoadedExecutable(
       const absl::Cord& serialized,
       absl_nullable std::unique_ptr<DeserializeExecutableOptions> options) = 0;
+
+  // Loads an executable from the runtime's persistent compilation cache using
+  // `cache_key`, an opaque non-empty binary handle (not required to be UTF-8;
+  // format and lifetime are implementation-specific) from `GetCacheKey()`.
+  // Implementations must validate compatibility with the runtime/compiler ABI,
+  // platform, and target devices; `options == nullptr` uses implementation
+  // defaults (or fails with `INVALID_ARGUMENT` if options are required).
+  // Error codes: `NOT_FOUND` (missing, evicted, or lacking reload metadata),
+  // `FAILED_PRECONDITION` (cache unavailable or ABI mismatch),
+  // `INVALID_ARGUMENT` (empty/malformed key or missing/incompatible `options`),
+  // `UNIMPLEMENTED` (unsupported by runtime or requested `options` such as
+  // `loaded_host_callbacks`). Same trusted-input boundary as
+  // `DeserializeLoadedExecutable()`: never pass untrusted keys or cache data.
+  // TODO(hyeontaek): Move executable loading to `Client`.
+  virtual tsl::Future<LoadedExecutableRef> LoadCachedExecutable(
+      absl::string_view cache_key,
+      absl_nullable std::unique_ptr<DeserializeExecutableOptions> options) {
+    return absl::UnimplementedError("LoadCachedExecutable is not implemented.");
+  }
 
   static char ID;  // NOLINT
 };
