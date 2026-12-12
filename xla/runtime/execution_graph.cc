@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -77,8 +78,10 @@ ExecutionGraph::ExecutionGraph(NodesEdges nodes_in_edges,
       source_.push_back(i);
     }
 
-    // Mark nodes with empty out-edges as sink nodes.
-    if (nodes_defs_[i].out_edges.empty()) {
+    // Mark nodes with no outgoing execution edges as sink nodes.
+    if (absl::c_none_of(nodes_defs_[i].out_edges, [](const NodeEdge& edge) {
+          return edge.kind == kExecution;
+        })) {
       sink_.push_back(i);
     }
   }
@@ -87,7 +90,9 @@ ExecutionGraph::ExecutionGraph(NodesEdges nodes_in_edges,
   // completion of the previous node.
   for (NodeId i = 1; i < nodes_defs_.size() && is_sequential_; ++i) {
     is_sequential_ &=
-        (absl::c_count_if(nodes_defs_[i].in_edges, EdgePredicate(i - 1)) != 0);
+        absl::c_any_of(nodes_defs_[i].in_edges, [i](const NodeEdge& edge) {
+          return edge.id == i - 1 && edge.kind == kExecution;
+        });
   }
 
   VLOG(2) << absl::StreamFormat(
@@ -308,48 +313,64 @@ namespace {
 // A state of a DFS traversal for transitive reduction.
 class TransitiveReductionDfsState {
  public:
-  void PushToStack(ExecutionGraph::NodeEdge edge) {
-    if (!visited_[edge.id]) {
-      ++(edge.kind == kExecution ? num_execution_edges_
-                                 : num_scheduling_edges_);
-      stack_.push_back(edge);
-      visited_[edge.id] = true;
+  void PushToStack(ExecutionGraph::NodeEdge edge,
+                   ExecutionGraph::NodeEdge::Kind path_kind) {
+    // A path can only transitively imply its weakest edge guarantee
+    // (kScheduling < kExecution).
+    ExecutionGraph::NodeEdge::Kind kind = std::min(path_kind, edge.kind);
+    VisitState state = VisitStateFor(kind);
+    if (state > visited_[edge.id]) {
+      stack_.push_back(ExecutionGraph::NodeEdge{kind, edge.id});
+      visited_[edge.id] = state;
     }
   }
 
-  void PushToStack(absl::Span<const ExecutionGraph::NodeEdge> edges) {
+  void PushToStack(absl::Span<const ExecutionGraph::NodeEdge> edges,
+                   ExecutionGraph::NodeEdge::Kind path_kind) {
     for (const ExecutionGraph::NodeEdge& edge : edges) {
-      PushToStack(edge);
+      PushToStack(edge, path_kind);
     }
   }
 
   ExecutionGraph::NodeEdge PopFromStack() {
     ExecutionGraph::NodeEdge edge = stack_.back();
-    --(edge.kind == kExecution ? num_execution_edges_ : num_scheduling_edges_);
     stack_.pop_back();
     return edge;
   }
 
   bool Empty() const { return stack_.empty(); }
 
-  void Visited(ExecutionGraph::NodeId id) { visited_[id] = true; }
-  size_t NumVisited() const { return absl::c_count(visited_, true); }
+  void Visited(ExecutionGraph::NodeId id) {
+    if (visited_[id] == VisitState::kUnvisited) {
+      visited_[id] = VisitState::kScheduling;
+    }
+  }
+  size_t NumVisited() const {
+    return absl::c_count_if(
+        visited_, [](VisitState v) { return v != VisitState::kUnvisited; });
+  }
 
   void Clear(size_t num_nodes) {
     stack_.clear();
-    visited_.assign(num_nodes, false);
+    visited_.assign(num_nodes, VisitState::kUnvisited);
   }
 
-  bool num_execution_edges() const { return num_execution_edges_; }
-  bool num_scheduling_edges() const { return num_scheduling_edges_; }
-
  private:
-  std::vector<ExecutionGraph::NodeEdge> stack_;
-  std::vector<bool> visited_;
+  // Strongest path kind via which a node has been reached in the current DFS.
+  // Ordered by strength: kUnvisited < kScheduling < kExecution.
+  enum class VisitState : uint8_t {
+    kUnvisited = 0,
+    kScheduling = 1,
+    kExecution = 2,
+  };
 
-  // The number of execution and scheduling edges currently in the stack.
-  size_t num_execution_edges_ = 0;
-  size_t num_scheduling_edges_ = 0;
+  static VisitState VisitStateFor(ExecutionGraph::NodeEdge::Kind kind) {
+    return kind == kExecution ? VisitState::kExecution
+                              : VisitState::kScheduling;
+  }
+
+  std::vector<ExecutionGraph::NodeEdge> stack_;
+  std::vector<VisitState> visited_;
 };
 
 }  // namespace
@@ -378,7 +399,7 @@ int64_t ExecutionGraph::RunTransitiveReductionAndUpdatePriorities(
       // out nodes as visited to correctly compute node priority below.
       NodeDefBuilder& out_node = builders[out_edge.id];
       state.Visited(out_edge.id);
-      state.PushToStack(out_node.out_edges);
+      state.PushToStack(out_node.out_edges, out_edge.kind);
 
       // Do a round of DFS traversal and delete redundant edges from the
       // `source_node` to the nodes reachable via DFS.
@@ -386,17 +407,12 @@ int64_t ExecutionGraph::RunTransitiveReductionAndUpdatePriorities(
         NodeEdge node_edge = state.PopFromStack();
         NodeDefBuilder& node = builders[node_edge.id];
 
-        // If we reached `node` via a scheduling edge, then we can't remove an
-        // execution edge from the `source_node`, as we might weaker the
-        // execution order and introduce a data race.
-        bool has_scheduling_edge = out_edge.kind == kScheduling ||
-                                   node_edge.kind == kScheduling ||
-                                   state.num_scheduling_edges();
-        NodeEdge::Kind kind = has_scheduling_edge ? kScheduling : kExecution;
-        num_erased_edges += EraseEdge(source_node, node, kind);
+        num_erased_edges += EraseEdge(source_node, node, node_edge.kind);
 
-        // Keep following nodes reachable via `node` out edges.
-        state.PushToStack(node.out_edges);
+        // Keep following nodes reachable via `node` out edges, propagating
+        // the weakest edge kind along the path (kScheduling < kExecution): a
+        // path can only transitively imply its weakest edge guarantee.
+        state.PushToStack(node.out_edges, node_edge.kind);
       }
     }
 

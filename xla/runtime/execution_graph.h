@@ -122,9 +122,7 @@ class ExecutionGraph {
       // If two operations have a scheduling edge between them, then the
       // dependent operation must be scheduled (start execution) after the
       // dependency operation has been scheduled (started execution), without
-      // waiting for it to finish. Currently no `Resource::Kind` uses
-      // `kScheduling`; it is retained for operations whose `Execute()` starts
-      // work in a deterministic order across ranks before returning.
+      // waiting for it to finish.
       kScheduling,
 
       // If two operations have an execution edge between them, then the
@@ -135,16 +133,17 @@ class ExecutionGraph {
       kExecution,
     };
 
-    // Currently all resources map to `kExecution`. `kCollectiveCommunicator`
-    // cannot use `kScheduling` because container operations (such as while
-    // loops and conditionals) may return from `Execute()` before their nested
-    // collectives have started.
+    // `kCollectiveCommunicator` cannot use `kScheduling` because container
+    // operations (such as while loops and conditionals) may return from
+    // `Execute()` before their nested collectives have started.
     static constexpr NodeEdge::Kind KindOf(Resource::Kind resource) {
       switch (resource) {
         case Resource::kToken:
         case Resource::kCollectiveCommunicator:
         case Resource::kRngState:
           return NodeEdge::Kind::kExecution;
+        case Resource::kLaunchOrder:
+          return NodeEdge::Kind::kScheduling;
       }
     }
 
@@ -220,7 +219,7 @@ class ExecutionGraph {
   // Source nodes are the nodes that do not have any in-edges.
   absl::Span<const NodeId> source() const { return source_; }
 
-  // Sink nodes are the nodes that do not have any out-edges.
+  // Sink nodes are the nodes that do not have any outgoing `kExecution` edges.
   absl::Span<const NodeId> sink() const { return sink_; }
 
   // Returns true if a given node id is a source node.
