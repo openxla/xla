@@ -275,8 +275,7 @@ TEST(CppGenIntrinsicsTest, ByvalArgumentIsAdapted) {
     }
   )";
   auto context = std::make_unique<llvm::LLVMContext>();
-  std::unique_ptr<llvm::Module> module =
-      ParseEmbeddedBitcode(*context, std::string(kIr));
+  std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(*context, kIr);
   llvm::FunctionType* type = UnaryType(VecF32(*context, 8));
 
   llvm::Function* fn = GetCppGenFunction(module.get(), "xla.neg.v8f32", type);
@@ -305,8 +304,7 @@ TEST(CppGenIntrinsicsTest, SretReturnIsAdapted) {
     }
   )";
   auto context = std::make_unique<llvm::LLVMContext>();
-  std::unique_ptr<llvm::Module> module =
-      ParseEmbeddedBitcode(*context, std::string(kIr));
+  std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(*context, kIr);
   llvm::FunctionType* type = UnaryType(VecF32(*context, 8));
 
   llvm::Function* fn = GetCppGenFunction(module.get(), "xla.neg.v8f32", type);
@@ -343,7 +341,7 @@ TEST_P(LinkTest, AdaptsMismatchedDeclaration) {
   )";
   auto context = std::make_unique<llvm::LLVMContext>();
   std::unique_ptr<llvm::Module> module =
-      ParseEmbeddedBitcode(*context, std::string(kKernel));
+      ParseEmbeddedBitcode(*context, kKernel);
   CppGenIntrinsicLibrary(absl::Substitute(kLib, GetParam()), "lib")
       .LinkIntoModule(*module);
   EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
@@ -397,7 +395,7 @@ TEST(CppGenIntrinsicsTest, ByvalAtanV4F64InlinesIntoCaller) {
 
   auto context = std::make_unique<llvm::LLVMContext>();
   std::unique_ptr<llvm::Module> module =
-      ParseEmbeddedBitcode(*context, std::string(kKernel));
+      ParseEmbeddedBitcode(*context, kKernel);
   CppGenIntrinsicLibrary(kLib, "lib").LinkIntoModule(*module);
   EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
 
@@ -471,8 +469,7 @@ TEST(CppGenIntrinsicsTest, LinkedFunctionsAreNotContractedAfterInlining) {
   )";
 
   llvm::LLVMContext context;
-  std::unique_ptr<llvm::Module> module =
-      ParseEmbeddedBitcode(context, std::string(kKernel));
+  std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(context, kKernel);
   CppGenIntrinsicLibrary(kLib, "lib").LinkIntoModule(*module);
   EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
 
@@ -546,8 +543,7 @@ TEST(CppGenIntrinsicsTest,
   )";
 
   llvm::LLVMContext context;
-  std::unique_ptr<llvm::Module> module =
-      ParseEmbeddedBitcode(context, std::string(kKernel));
+  std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(context, kKernel);
   CppGenIntrinsicLibrary(kLib, "lib").LinkIntoModule(*module);
   EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
 
@@ -621,7 +617,7 @@ TEST(CppGenIntrinsicsTest, GetCppGenFunctionTagsReachableInternalCallees) {
 
   llvm::LLVMContext context;
   std::unique_ptr<llvm::Module> module =
-      ParseEmbeddedBitcode(context, std::string(kBitcode));
+      ParseEmbeddedBitcode(context, kBitcode);
   llvm::Type* v4f32 = VecF32(context, 4);
   llvm::FunctionType* fn_type =
       llvm::FunctionType::get(v4f32, {v4f32, v4f32, v4f32}, /*isVarArg=*/false);
