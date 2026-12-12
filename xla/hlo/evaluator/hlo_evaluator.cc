@@ -1396,6 +1396,15 @@ HloEvaluator::HloEvaluator(
               typed_visitors_[primitive_type] =
                   std::make_unique<HloEvaluatorTypedVisitor<NativeT, float>>(
                       this);
+            } else if constexpr (primitive_type == C32 ||
+                                 primitive_type == BC32) {
+              typed_visitors_[primitive_type] =
+                  std::make_unique<ConstFunctionVisitor>(
+                      [](const HloInstruction*) {
+                        return Unimplemented(
+                            "HloEvaluator does not support arithmetic on "
+                            "C32/BC32.");
+                      });
             } else {
               typed_visitors_[primitive_type] =
                   std::make_unique<HloEvaluatorTypedVisitor<NativeT>>(this);
@@ -2093,8 +2102,7 @@ absl::Status HloEvaluator::HandleReal(const HloInstruction* real) {
         if constexpr (primitive_util::IsComplexType(primitive_type_constant)) {
           using NativeT = primitive_util::NativeTypeOf<primitive_type_constant>;
           return ElementWiseUnaryOpImpl<typename NativeT::value_type, NativeT>(
-              real,
-              [](NativeT elem_operand) { return std::real(elem_operand); });
+              real, [](NativeT elem_operand) { return elem_operand.real(); });
         }
         LOG(FATAL) << "HandleReal: unknown/unhandled primitive type: "
                    << PrimitiveType_Name(operand->shape().element_type());
@@ -2115,8 +2123,7 @@ absl::Status HloEvaluator::HandleImag(const HloInstruction* imag) {
         if constexpr (primitive_util::IsComplexType(primitive_type_constant)) {
           using NativeT = primitive_util::NativeTypeOf<primitive_type_constant>;
           return ElementWiseUnaryOpImpl<typename NativeT::value_type, NativeT>(
-              imag,
-              [](NativeT elem_operand) { return std::imag(elem_operand); });
+              imag, [](NativeT elem_operand) { return elem_operand.imag(); });
         }
         LOG(FATAL) << "HandleImag: unknown/unhandled primitive type: "
                    << PrimitiveType_Name(operand->shape().element_type());
@@ -6404,6 +6411,20 @@ bool HloEvaluator::TryEvaluateDotFastPathF32(const HloInstruction* dot) {
 
 namespace {
 
+bool UsesStorageComplexType(const HloInstruction* instruction) {
+  auto is_storage_complex = [](const Shape& shape) {
+    return shape.IsArray() &&
+           (shape.element_type() == C32 || shape.element_type() == BC32);
+  };
+  if (is_storage_complex(instruction->shape())) {
+    return true;
+  }
+  return absl::c_any_of(instruction->operands(),
+                        [&](const HloInstruction* operand) {
+                          return is_storage_complex(operand->shape());
+                        });
+}
+
 PrimitiveType GetElementwisePrimitiveType(PrimitiveType type) {
   if (primitive_util::IsSignedIntegralType(type)) {
     return S64;
@@ -7130,6 +7151,10 @@ absl::Status EvaluateScaledDotSlowPathWithLiterals(
 }  // namespace
 
 absl::Status HloEvaluator::HandleConvolution(const HloInstruction* conv) {
+  if (UsesStorageComplexType(conv)) {
+    return Unimplemented(
+        "Convolution evaluation is not supported for C32/BC32.");
+  }
   auto lhs = conv->operand(0);
   auto rhs = conv->operand(1);
   const auto& window = conv->window();
@@ -7312,6 +7337,9 @@ absl::Status HloEvaluator::HandleConvolution(const HloInstruction* conv) {
 }
 
 absl::Status HloEvaluator::HandleDot(const HloInstruction* dot) {
+  if (UsesStorageComplexType(dot)) {
+    return Unimplemented("Dot evaluation is not supported for C32/BC32.");
+  }
   const PrimitiveType result_type = dot->shape().element_type();
   const PrimitiveType elementwise_type =
       GetElementwisePrimitiveType(result_type);
@@ -7394,6 +7422,10 @@ absl::Status HloEvaluator::HandleDot(const HloInstruction* dot) {
 }
 
 absl::Status HloEvaluator::HandleRaggedDot(const HloInstruction* dot) {
+  if (UsesStorageComplexType(dot)) {
+    return Unimplemented(
+        "Ragged dot evaluation is not supported for C32/BC32.");
+  }
   auto lhs = dot->operand(0);
   auto rhs = dot->operand(1);
   auto group_sizes = dot->operand(2);
@@ -7518,6 +7550,10 @@ absl::Status HloEvaluator::HandleDotGeneral(const HloInstruction* dot) {
 }
 
 absl::Status HloEvaluator::HandleScaledDot(const HloInstruction* dot) {
+  if (UsesStorageComplexType(dot)) {
+    return Unimplemented(
+        "Scaled dot evaluation is not supported for C32/BC32.");
+  }
   auto lhs = dot->operand(0);
   auto rhs = dot->operand(1);
   auto lhs_scale = dot->operand(2);

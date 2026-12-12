@@ -5391,6 +5391,14 @@ bool HloParserImpl::CheckParsedValueIsInRange(LocTy loc,
       return true;
     }
 
+    // The printer emits the shortest representation that round-trips; it can be
+    // slightly outside the exact finite range (bfloat16 max prints 3.39e+38).
+    auto v_native = static_cast<LiteralComplexComponentT>(v);
+    double v_converted = static_cast<double>(v_native);
+    if (std::isfinite(v_converted)) {
+      v = v_converted;
+    }
+
     double min = MinMaxFiniteValue<LiteralComplexComponentT>::min();
     double max = MinMaxFiniteValue<LiteralComplexComponentT>::max();
     if (v < min || v > max) {

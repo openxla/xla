@@ -19,7 +19,9 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_format.h"
 #include "tsl/platform/errors.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/layout_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/collective_ops_utils.h"
@@ -28,6 +30,23 @@ limitations under the License.
 #include "xla/shape_util.h"
 
 namespace xla {
+
+absl::Status VerifyNoUnsupportedStorageComplexTypes(
+    const HloModule& module, absl::string_view backend_name) {
+  for (const HloComputation* computation : module.computations()) {
+    for (const HloInstruction* instruction : computation->instructions()) {
+      for (PrimitiveType type : {C32, BC32}) {
+        if (ShapeUtil::HasPrimitiveType(instruction->shape(), type)) {
+          return absl::UnimplementedError(absl::StrFormat(
+              "The XLA %s backend does not support element type %s yet.",
+              backend_name,
+              primitive_util::LowercasePrimitiveTypeName(type)));
+        }
+      }
+    }
+  }
+  return absl::OkStatus();
+}
 
 absl::Status CpuGpuShapeVerifier::Preprocess(HloInstruction* hlo) {
   ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachSubshapeWithStatus(

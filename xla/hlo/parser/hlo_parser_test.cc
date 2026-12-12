@@ -1441,6 +1441,26 @@ ENTRY %CustomCall () -> f32[1,2,3] {
 
 )"
 },
+{
+"ParseC32Literal",
+R"(HloModule ParseC32Literal, entry_computation_layout={()->c32[4]{0}}
+
+ENTRY %ParseC32Literal () -> c32[4] {
+  ROOT %c = c32[4]{0} constant({(1, 2), (-inf, nan), (nan, 2), (2, -nan(0x123))})
+}
+
+)"
+},
+{
+"ParseBC32Literal",
+R"(HloModule ParseBC32Literal, entry_computation_layout={()->bc32[5]{0}}
+
+ENTRY %ParseBC32Literal () -> bc32[5] {
+  ROOT %c = bc32[5]{0} constant({(1, 2), (-inf, nan), (nan, 2), (2, -nan(0x45)), (3.39e+38, -3.39e+38)})
+}
+
+)"
+},
 // Parse c64 literal
 {
 "ParseC64Literal",

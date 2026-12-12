@@ -2475,6 +2475,7 @@ void ConsolidateSymmetricMemoryOptions(DebugOptions& opts) {
 absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
     std::unique_ptr<HloModule> module, se::StreamExecutor* stream_exec,
     const CompileOptions& options) {
+  ABSL_RETURN_IF_ERROR(VerifyNoUnsupportedStorageComplexTypes(*module, "GPU"));
   ConsolidateSymmetricMemoryOptions(
       module->mutable_config().mutable_debug_options());
   const DebugOptions debug_opts = module->config().debug_options();
@@ -2981,6 +2982,7 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
     return absl::StrFormat("XlaCompileBackend:#module=%s,program_id=%d#",
                            module->name(), module->unique_id());
   }};
+  ABSL_RETURN_IF_ERROR(VerifyNoUnsupportedStorageComplexTypes(*module, "GPU"));
 
   if (module->config().has_static_device_assignment()) {
     const DeviceAssignment& da = module->config().static_device_assignment();
@@ -3170,6 +3172,8 @@ GpuCompiler::CompileAheadOfTime(std::unique_ptr<HloModule> hlo_module,
 
   if (options.early_exit_point() !=
       AotCompilationOptions::EarlyExitPoint::kNone) {
+    ABSL_RETURN_IF_ERROR(
+        VerifyNoUnsupportedStorageComplexTypes(*optimized_hlo_module, "GPU"));
     std::vector<std::unique_ptr<CompiledModule>> results;
     results.push_back(std::make_unique<EarlyExitCompilationResult>(
         std::move(optimized_hlo_module)));

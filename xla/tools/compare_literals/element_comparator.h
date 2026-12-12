@@ -95,6 +95,12 @@ struct ValueTraits<std::complex<U>> {
   }
 };
 
+template <>
+struct ValueTraits<complex32> : ValueTraits<complex64> {};
+
+template <>
+struct ValueTraits<bcomplex32> : ValueTraits<complex64> {};
+
 // Element-level comparator and metric accumulator.
 template <typename NativeT>
 class ElementComparator {
