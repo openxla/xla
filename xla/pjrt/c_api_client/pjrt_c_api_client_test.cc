@@ -40,7 +40,6 @@ limitations under the License.
 #include "stablehlo/dialect/Version.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/ffi/ffi.h"
-#include "xla/ffi/ffi_api.h"
 #include "xla/future.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/builder/xla_computation.h"
@@ -55,10 +54,13 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
+#include "xla/pjrt/c/pjrt_c_api_abi_version_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_cpu_internal.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
+#include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/mlir_to_hlo.h"
+#include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_api.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
@@ -1476,6 +1478,124 @@ TEST(PjRtCApiClientTest, DeviceAttributesSupportBool) {
               Contains(Pair("bool_true", VariantWith<bool>(true))));
   EXPECT_THAT(client->devices()[0]->Attributes(),
               Contains(Pair("bool_false", VariantWith<bool>(false))));
+}
+
+TEST(PjRtCApiCompilerTest, GetTargetRuntimeAbiVersionBackwardCompatAndWiring) {
+  // Null PJRT_Api pointer.
+  PjRtCApiCompiler compiler_null_api(/*c_api=*/nullptr);
+  EXPECT_THAT(compiler_null_api.GetTargetRuntimeAbiVersion(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("PJRT_Api is null")));
+
+  // Missing AbiVersion extension.
+  PJRT_Api api_no_ext = *::pjrt::cpu_plugin::GetCpuPjrtApi();
+  api_no_ext.extension_start = nullptr;
+  PjRtCApiCompiler compiler_no_ext(&api_no_ext);
+  EXPECT_THAT(compiler_no_ext.GetTargetRuntimeAbiVersion(),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("AbiVersion extension not implemented")));
+
+  // V1 AbiVersion extension (smaller struct_size without target ABI field).
+  PJRT_AbiVersion_Extension v1_ext{};
+  v1_ext.base.struct_size = PJRT_STRUCT_SIZE(PJRT_AbiVersion_Extension,
+                                             executable_abi_version_from_proto);
+  v1_ext.base.type = PJRT_Extension_Type::PJRT_Extension_Type_AbiVersion;
+  v1_ext.base.next = nullptr;
+  PJRT_Api api_v1 = *::pjrt::cpu_plugin::GetCpuPjrtApi();
+  api_v1.extension_start = &v1_ext.base;
+  PjRtCApiCompiler compiler_v1(&api_v1);
+  EXPECT_THAT(compiler_v1.GetTargetRuntimeAbiVersion(),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("plugin_target_runtime_abi_version")));
+
+  // V2 AbiVersion extension with null callback.
+  PJRT_AbiVersion_Extension v2_null_ext{};
+  v2_null_ext.base.struct_size = PJRT_AbiVersion_Extension_STRUCT_SIZE;
+  v2_null_ext.base.type = PJRT_Extension_Type::PJRT_Extension_Type_AbiVersion;
+  v2_null_ext.base.next = nullptr;
+  v2_null_ext.plugin_target_runtime_abi_version = nullptr;
+  PJRT_Api api_v2_null = *::pjrt::cpu_plugin::GetCpuPjrtApi();
+  api_v2_null.extension_start = &v2_null_ext.base;
+  PjRtCApiCompiler compiler_v2_null(&api_v2_null);
+  EXPECT_THAT(compiler_v2_null.GetTargetRuntimeAbiVersion(),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("plugin_target_runtime_abi_version")));
+
+  // V2 AbiVersion extension with null destroy callback.
+  static bool saw_null_topology = false;
+  static bool destroyed = false;
+  saw_null_topology = false;
+  destroyed = false;
+
+  PJRT_AbiVersion_Extension v2_ext{};
+  v2_ext.base.struct_size = PJRT_AbiVersion_Extension_STRUCT_SIZE;
+  v2_ext.base.type = PJRT_Extension_Type::PJRT_Extension_Type_AbiVersion;
+  v2_ext.base.next = nullptr;
+  v2_ext.runtime_abi_version_platform_id =
+      +[](PJRT_RuntimeAbiVersion_PlatformId_Args* args) -> PJRT_Error* {
+    args->platform_id = 777;
+    return nullptr;
+  };
+  v2_ext.plugin_target_runtime_abi_version =
+      +[](PJRT_Plugin_TargetRuntimeAbiVersion_Args* args) -> PJRT_Error* {
+    saw_null_topology = (args->topology == nullptr);
+    args->abi_version = reinterpret_cast<PJRT_RuntimeAbiVersion*>(0x12345);
+    return nullptr;
+  };
+
+  PJRT_Api api_v2 = *::pjrt::cpu_plugin::GetCpuPjrtApi();
+  api_v2.extension_start = &v2_ext.base;
+  PjRtCApiCompiler compiler_v2(&api_v2);
+  EXPECT_THAT(compiler_v2.GetTargetRuntimeAbiVersion(),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("null runtime_abi_version_destroy")));
+
+  // V2 AbiVersion extension with wired callback.
+  v2_ext.runtime_abi_version_destroy =
+      +[](PJRT_RuntimeAbiVersion_Destroy_Args*) -> PJRT_Error* {
+    destroyed = true;
+    return nullptr;
+  };
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtRuntimeAbiVersion> abi_version,
+                         compiler_v2.GetTargetRuntimeAbiVersion());
+    EXPECT_TRUE(saw_null_topology);
+    EXPECT_EQ(abi_version->platform_id(), 777);
+  }
+  EXPECT_TRUE(destroyed);
+
+  // Null output pointer from plugin callback.
+  v2_ext.plugin_target_runtime_abi_version =
+      +[](PJRT_Plugin_TargetRuntimeAbiVersion_Args* args) -> PJRT_Error* {
+    args->abi_version = nullptr;
+    return nullptr;
+  };
+  EXPECT_THAT(
+      compiler_v2.GetTargetRuntimeAbiVersion(),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("returned nullptr")));
+
+  // Error propagation from plugin callback.
+  v2_ext.plugin_target_runtime_abi_version =
+      +[](PJRT_Plugin_TargetRuntimeAbiVersion_Args*) -> PJRT_Error* {
+    return pjrt::StatusToPjRtError(
+        absl::FailedPreconditionError("runtime abi unavailable"));
+  };
+  EXPECT_THAT(compiler_v2.GetTargetRuntimeAbiVersion(),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("runtime abi unavailable")));
+}
+
+TEST(PjRtCApiTopologyDescriptionTest, ExposesPjRtCApi) {
+  SetUpCpuPjRtApi();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetCApiClient("cpu"));
+  ASSERT_OK_AND_ASSIGN(const PjRtTopologyDescription* topology,
+                       client->GetTopologyDescription());
+  ASSERT_NE(topology, nullptr);
+  const auto* c_api_topology =
+      dynamic_cast<const PjRtCApiTopologyDescription*>(topology);
+  ASSERT_NE(c_api_topology, nullptr);
+  EXPECT_EQ(c_api_topology->pjrt_c_api(), ::pjrt::cpu_plugin::GetCpuPjrtApi());
 }
 
 }  // namespace
