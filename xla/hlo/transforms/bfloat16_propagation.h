@@ -244,7 +244,8 @@ class BFloat16Propagation : public HloModulePass {
   // Registers the parameters of a called computation as push targets of the
   // corresponding call site operands.
   void AddPushableParams(HloComputation* callee,
-                         absl::Span<HloInstruction* const> operands);
+                         absl::Span<HloInstruction* const> operands,
+                         int64_t first_parameter_index = 0);
 
   // Registers the root of a called computation as a push target of the call
   // site.
