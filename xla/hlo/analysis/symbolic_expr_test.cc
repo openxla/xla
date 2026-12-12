@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
@@ -500,6 +501,110 @@ TEST_F(SymbolicExprTest, Hashing) {
   set.insert(add2);
   set.insert(add3);
   EXPECT_EQ(set.size(), 6);
+}
+
+TEST_F(SymbolicExprTest, SharedDagTraversalsAreLinearInUniqueNodes) {
+  // Depth-50 additive diamond has 2^50 unfolded leaves and 51 unique nodes.
+  SymbolicExpr add_dag = v0;
+  for (int i = 0; i < 50; ++i) {
+    add_dag = add_dag + add_dag;
+  }
+  constexpr int64_t kScale = int64_t{1} << 50;
+  EXPECT_EQ(add_dag.Evaluate({3}), 3 * kScale);
+  EXPECT_EQ(add_dag.SafeEvaluate({3}), 3 * kScale);
+  EXPECT_EQ(add_dag.Replace(v0, v1).Evaluate({0, 2}), 2 * kScale);
+  EXPECT_EQ(add_dag.ReplaceDimsAndSymbols({v1}, {}, 2, 2).Evaluate({0, 2}),
+            2 * kScale);
+  EXPECT_TRUE(add_dag.IsFunctionOfVariable(0));
+  EXPECT_FALSE(add_dag.IsFunctionOfVariable(1));
+  EXPECT_FALSE(add_dag < add_dag);
+
+  // Reusing `visited` after a `true` result must not poison repeated queries.
+  llvm::DenseSet<SymbolicExpr> is_fn_visited;
+  SymbolicExpr branch = v0 + v1;
+  EXPECT_TRUE(branch.IsFunctionOfVariable(0, is_fn_visited));
+  EXPECT_TRUE((branch + 1).IsFunctionOfVariable(0, is_fn_visited));
+
+  llvm::DenseSet<VariableID> used_vars;
+  add_dag.GetUsedVariables(used_vars);
+  EXPECT_EQ(used_vars.size(), 1);
+  EXPECT_TRUE(used_vars.contains(0));
+
+  int64_t visited = 0;
+  add_dag.Walk([&](SymbolicExpr) { ++visited; });
+  EXPECT_EQ(visited, 51);
+
+  SymbolicMap map = SymbolicMap::Get(&ctx, 2, 0, {add_dag, add_dag + 1});
+  EXPECT_EQ(map.Evaluate({3, 0}),
+            (llvm::SmallVector<int64_t>{3 * kScale, 3 * kScale + 1}));
+  EXPECT_EQ(map.Replace(v0, v1).Evaluate({0, 2}),
+            (llvm::SmallVector<int64_t>{2 * kScale, 2 * kScale + 1}));
+  EXPECT_TRUE(map.IsFunctionOfDim(0));
+  EXPECT_FALSE(map.IsFunctionOfDim(1));
+
+  // Depth-50 additive diamond over a multiple of 6 exercises memoized
+  // `GetLargestKnownDivisor` without unfolding 2^50 paths.
+  SymbolicExpr even_dag = v0 * 6;
+  for (int i = 0; i < 50; ++i) {
+    even_dag = even_dag + even_dag;
+  }
+  EXPECT_TRUE(even_dag.IsMultipleOf(6));
+  EXPECT_FALSE(even_dag.IsMultipleOf(5));
+}
+
+TEST_F(SymbolicExprTest, CanonicalizeProductOfSymbolicSumsStaysFactored) {
+  // Mirrors symbolic reshape expand-then-collapse tile sizes: product of R
+  // three-term symbolic sums would expand into 3^R monomials if distributed.
+  constexpr int kRank = 24;
+  SymbolicExpr prod = CreateSymbolicConstant(1, &ctx);
+  std::vector<int64_t> values(2 * kRank);
+  int64_t expected = 1;
+  for (int i = 0; i < kRank; ++i) {
+    SymbolicExpr u = CreateSymbolicVariable(2 * i, &ctx);
+    SymbolicExpr o = CreateSymbolicVariable(2 * i + 1, &ctx);
+    prod = prod * (u - o + 1);
+    values[2 * i] = i + 3;
+    values[2 * i + 1] = i + 1;
+    expected *= 3;
+  }
+
+  SymbolicExpr canonical = prod.Canonicalize();
+  EXPECT_EQ(canonical, canonical.Canonicalize());
+  EXPECT_EQ(canonical.Evaluate(values), expected);
+
+  int64_t unique_nodes = 0;
+  canonical.Walk([&](SymbolicExpr) { ++unique_nodes; });
+  EXPECT_LT(unique_nodes, 10 * kRank);
+}
+
+TEST_F(SymbolicExprTest, SharedDagCanonicalizationIsLinearInUniqueNodes) {
+  SymbolicExpr add_dag = v0;
+  for (int i = 0; i < 50; ++i) {
+    add_dag = add_dag + add_dag;
+  }
+  EXPECT_EQ(add_dag.Canonicalize(), v0 * (int64_t{1} << 50));
+
+  // Depth-40 min/max chain exercises O(1) constant-diff canonicalization.
+  SymbolicExpr mm = v0;
+  for (int i = 1; i <= 40; ++i) {
+    mm = (mm - 1).min(100 + i * 8).max(0);
+  }
+  SymbolicExpr mm_canon = mm.Canonicalize();
+  EXPECT_EQ(mm_canon, mm_canon.Canonicalize());
+  EXPECT_EQ(mm_canon.Evaluate({50}), 10);
+}
+
+TEST_F(SymbolicExprTest, HighRankMixedRadixCanonicalizationAndNegation) {
+  constexpr int kRank = 48;
+  SymbolicExpr sum = CreateSymbolicConstant(0, &ctx);
+  SymbolicExpr rem = v0;
+  for (int i = 0; i < kRank; ++i) {
+    int64_t stride = int64_t{1} << (kRank - 1 - i);
+    sum = sum + (rem / stride) * stride;
+    rem = rem % stride;
+  }
+  EXPECT_EQ(sum.Canonicalize(), v0);
+  EXPECT_EQ((-sum).Canonicalize(), v0 * -1);
 }
 
 }  // namespace

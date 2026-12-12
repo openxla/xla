@@ -3723,7 +3723,7 @@ TEST_F(TilePropagationTest,
               IsOkAndHolds(MatchToString(R"(
     0) (tid_0)
          -> offsets [tid_0 * ts_0 * 2 - 1]
-            sizes [tid_0 * ts_0 * 2 - tid_0 * 2 + ts_0 * 2 + 3]
+            sizes [(tid_0 + 1) * (ts_0 - 1) * 2 + 5]
             strides [1]
             upper bounds [15]
     1) (tid_0)
