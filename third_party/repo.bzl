@@ -33,6 +33,18 @@ def _get_env_var(ctx, name):
     else:
         return None
 
+def _repo_name(ctx):
+    """Returns the name the repository was declared with.
+
+    Under Bzlmod, `ctx.attr.name` is the canonical name of the repository
+    (e.g. "+third_party_ext+hwloc"), which never matches the names listed in
+    TF_SYSTEM_LIBS. `ctx.original_name` is the name passed to the repository
+    rule, which is the same name WORKSPACE builds used.
+    """
+    if hasattr(ctx, "original_name"):
+        return ctx.original_name
+    return ctx.attr.name
+
 # Checks if we should use the system lib instead of the bundled one
 def _use_system_lib(ctx, name):
     syslibenv = _get_env_var(ctx, "TF_SYSTEM_LIBS")
@@ -63,7 +75,7 @@ def _tf_http_archive_impl(ctx):
         if patch_file:
             ctx.path(Label(patch_file))
 
-    if _use_system_lib(ctx, ctx.attr.name):
+    if _use_system_lib(ctx, _repo_name(ctx)):
         link_dict.update(_get_link_dict(
             ctx = ctx,
             link_files = ctx.attr.system_link_files,
