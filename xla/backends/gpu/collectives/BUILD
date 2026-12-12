@@ -11,6 +11,7 @@ load("//xla:xla.default.bzl", "xla_cc_test")
 load("//xla/stream_executor:build_defs.bzl", "if_cuda_or_rocm_is_configured")
 load(
     "//xla/tests:build_defs.bzl",
+    "AMD_GPU_ANY_BACKEND",
     "GPU_BACKENDS",
     "GPU_DEFAULT_BACKENDS",
     "NVIDIA_GPU_DEFAULT_BACKENDS",
@@ -468,6 +469,12 @@ cc_library(
 xla_test(
     name = "gpu_collectives_test",
     srcs = ["gpu_collectives_test.cc"],
+    backend_env = {
+        # RCCL only reports symmetricSupport (and therefore only backs a
+        # genuinely symmetric window) when NCCL_CUMEM_ENABLE=1, which on ROCm
+        # defaults to 0. Without it the symmetric memory tests skip.
+        AMD_GPU_ANY_BACKEND: {"NCCL_CUMEM_ENABLE": "1"},
+    },
     backend_tags = {gpu: [
         "multi_gpu",
     ] for gpu in GPU_BACKENDS},
@@ -486,6 +493,7 @@ xla_test(
         "//xla/core/collectives:rank_id",
         "//xla/core/collectives:reduction_kind",
         "//xla/core/collectives:registered_memory",
+        "//xla/core/collectives:symmetric_memory",
         "//xla/runtime:device_id",
         "//xla/service:platform_util",
         "//xla/stream_executor:device_address",
@@ -497,7 +505,6 @@ xla_test(
         "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/tsl/concurrency:executor",
         "//xla/tsl/platform:env",
-        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",

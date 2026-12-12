@@ -1511,10 +1511,6 @@ TEST_P(CollectiveOpsTestFFI, AllReduce) {
 }
 
 TEST_P(CollectiveOpsTestFFI, PublicApiAllReduce) {
-  if (!Capability().IsCuda()) {
-    GTEST_SKIP() << "Communicator all-reduce is not implemented for this "
-                    "platform";
-  }
   if (device_count() < kNumReplicas) {
     GTEST_SKIP() << "Test requires at least " << kNumReplicas << " devices ("
                  << device_count() << " available)";
@@ -1578,16 +1574,12 @@ TEST_P(CollectiveOpsTestFFI, PublicApiCommunicatorRankWithReversedGroup) {
 }
 
 TEST_P(CollectiveOpsTestFFI, PublicApiWindow) {
-  if (!Capability().IsCuda()) {
-    GTEST_SKIP() << "Window peer all-reduce is not implemented for this "
-                    "platform";
-  }
   if (device_count() < kNumReplicas) {
     GTEST_SKIP() << "Test requires at least " << kNumReplicas << " devices ("
                  << device_count() << " available)";
   }
-  if (!IsHopperAndHigher()) {
-    GTEST_SKIP() << "NCCL symmetric memory requires Hopper+";
+  if (!SupportsSymmetricMemory()) {
+    GTEST_SKIP() << "Symmetric memory windows require Hopper+";
   }
 
   constexpr absl::string_view hlo_string = R"hlo(
@@ -1620,10 +1612,6 @@ TEST_P(CollectiveOpsTestFFI, PublicApiWindow) {
 }
 
 TEST_P(CollectiveOpsTestFFI, PublicApiWindowRequiresCommunicatorRequest) {
-  if (!Capability().IsCuda()) {
-    GTEST_SKIP() << "Window peer all-reduce is not implemented for this "
-                    "platform";
-  }
   if (device_count() < kNumReplicas) {
     GTEST_SKIP() << "Test requires at least " << kNumReplicas << " devices ("
                  << device_count() << " available)";
@@ -1655,10 +1643,6 @@ TEST_P(CollectiveOpsTestFFI, PublicApiWindowRequiresCommunicatorRequest) {
 }
 
 TEST_P(CollectiveOpsTestFFI, PublicApiRequestWindowRequiresPrepareStage) {
-  if (!Capability().IsCuda()) {
-    GTEST_SKIP() << "Window peer all-reduce is not implemented for this "
-                    "platform";
-  }
   if (device_count() < kNumReplicas) {
     GTEST_SKIP() << "Test requires at least " << kNumReplicas << " devices ("
                  << device_count() << " available)";
@@ -1690,10 +1674,6 @@ TEST_P(CollectiveOpsTestFFI, PublicApiRequestWindowRequiresPrepareStage) {
 }
 
 TEST_P(CollectiveOpsTestFFI, PublicApiGetWindowFailsInPrepareStage) {
-  if (!Capability().IsCuda()) {
-    GTEST_SKIP() << "Window peer all-reduce is not implemented for this "
-                    "platform";
-  }
   if (device_count() < kNumReplicas) {
     GTEST_SKIP() << "Test requires at least " << kNumReplicas << " devices ("
                  << device_count() << " available)";
@@ -1725,16 +1705,12 @@ TEST_P(CollectiveOpsTestFFI, PublicApiGetWindowFailsInPrepareStage) {
 }
 
 TEST_P(CollectiveOpsTestFFI, PublicApiGetWindowUnregisteredBufferIsNotFound) {
-  if (!Capability().IsCuda()) {
-    GTEST_SKIP() << "Window peer all-reduce is not implemented for this "
-                    "platform";
-  }
   if (device_count() < kNumReplicas) {
     GTEST_SKIP() << "Test requires at least " << kNumReplicas << " devices ("
                  << device_count() << " available)";
   }
-  if (!IsHopperAndHigher()) {
-    GTEST_SKIP() << "NCCL symmetric memory requires Hopper+";
+  if (!SupportsSymmetricMemory()) {
+    GTEST_SKIP() << "Symmetric memory windows require Hopper+";
   }
 
   constexpr absl::string_view hlo_string = R"hlo(
@@ -1762,16 +1738,12 @@ TEST_P(CollectiveOpsTestFFI, PublicApiGetWindowUnregisteredBufferIsNotFound) {
 }
 
 TEST_P(CollectiveOpsTestFFI, PublicApiGetWindowReturnsNonZeroOffset) {
-  if (!Capability().IsCuda()) {
-    GTEST_SKIP() << "Window peer all-reduce is not implemented for this "
-                    "platform";
-  }
   if (device_count() < kNumReplicas) {
     GTEST_SKIP() << "Test requires at least " << kNumReplicas << " devices ("
                  << device_count() << " available)";
   }
-  if (!IsHopperAndHigher()) {
-    GTEST_SKIP() << "NCCL symmetric memory requires Hopper+";
+  if (!SupportsSymmetricMemory()) {
+    GTEST_SKIP() << "Symmetric memory windows require Hopper+";
   }
 
   constexpr absl::string_view hlo_string = R"hlo(
