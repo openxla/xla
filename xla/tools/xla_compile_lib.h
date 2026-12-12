@@ -52,7 +52,23 @@ absl::StatusOr<std::string> CompileExecutable(
     int32_t num_partitions, int32_t num_replicas, CompilationResult& result,
     absl::string_view target_platform_version = "",
     bool use_attached_device = false,
-    const CpuSanitizerOptions& cpu_sanitizer_options = {});
+    const CpuSanitizerOptions& cpu_sanitizer_options = {},
+    std::optional<int32_t> devices_per_host = std::nullopt);
+
+// Host layout of the GPU topology used for deviceless AOT compilation.
+struct DevicelessGpuTopologySizes {
+  int32_t num_hosts_per_partition;
+  int32_t num_devices_per_host;
+};
+
+// Returns the host layout for a deviceless GPU compile. With
+// `devices_per_host` set, the layout is derived the way JIT compilation infers
+// it from the attached devices; otherwise each partition is one host holding
+// its replicas, as before the flag existed. Returns an error if
+// `devices_per_host` is set but not positive.
+absl::StatusOr<DevicelessGpuTopologySizes> GetDevicelessGpuTopologySizes(
+    int32_t num_partitions, int32_t num_replicas,
+    std::optional<int32_t> devices_per_host);
 
 // Merges the measured duration into compilation_result and writes
 // compilation_result to result_output_file in the wire format.
@@ -90,6 +106,10 @@ struct XlaCompileOptions {
     bool use_attached_device = false;
     std::string autotune_results_path;
     std::string target_platform_version;
+    // Number of GPUs on each host, for deviceless AOT compilation. Decides
+    // which collectives count as local to a host. Unset keeps the previous
+    // layout: each partition is one host holding its replicas.
+    std::optional<int32_t> num_devices_per_host;
   };
 
   // CPU-specific options.
