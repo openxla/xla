@@ -2126,6 +2126,7 @@ absl::StatusOr<bool> HloComputation::ReplaceInstructionWithDifferentShape(
       !absl::c_linear_search(old_instruction->operands(), new_instruction)) {
     new_instruction->set_frontend_attributes(
         old_instruction->frontend_attributes());
+    new_instruction->StripStaleWindowBoundsAttrs(*old_instruction);
   }
 
   new_instruction->CopyOriginalValue(old_instruction);

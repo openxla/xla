@@ -615,6 +615,119 @@ TEST_F(HloInstructionTest, DeriveComputeTypeAttribute) {
   EXPECT_FALSE(instr1.has_frontend_attributes());
 }
 
+TEST_F(HloInstructionTest, DeriveWindowBoundsAttributes) {
+  constexpr absl::string_view kHlo = R"(
+HloModule main
+ENTRY main {
+  p0 = f32[8,16] parameter(0)
+  p1 = f32[16,32] parameter(1)
+  p0_half = f32[4,16] parameter(2)
+  p0_bf16 = bf16[8,16] parameter(3)
+  p1_bf16 = bf16[16,32] parameter(4)
+  p0_k8 = f32[8,8] parameter(5)
+  p1_k8 = f32[8,32] parameter(6)
+  dot = f32[8,32] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0},
+      frontend_attributes={output_window_bounds="1,1",kernel_window_bounds="2,1",buffering_level="3",_xla_compute_type="host"}
+  ROOT out = (f32[8,32], f32[4,16], bf16[8,16], bf16[16,32], f32[8,8], f32[8,32])
+      tuple(dot, p0_half, p0_bf16, p1_bf16, p0_k8, p1_k8)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* entry = module->entry_computation();
+  HloInstruction* dot = entry->GetInstructionWithName("dot");
+  HloInstruction* p0 = entry->parameter_instruction(0);
+  HloInstruction* p1 = entry->parameter_instruction(1);
+  HloInstruction* p0_half = entry->parameter_instruction(2);
+  HloInstruction* p0_bf16 = entry->parameter_instruction(3);
+  HloInstruction* p1_bf16 = entry->parameter_instruction(4);
+  HloInstruction* p0_k8 = entry->parameter_instruction(5);
+  HloInstruction* p1_k8 = entry->parameter_instruction(6);
+
+  // Same opcode and compatible shapes (even with a different element type)
+  // preserve window bounds and buffering_level while dropping compute type.
+  HloInstruction* same_shape_dot =
+      dot->AddInstruction(HloInstruction::CreateDot(
+          ShapeUtil::MakeShape(BF16, {8, 32}), p0_bf16, p1_bf16,
+          dot->dot_dimension_numbers(), dot->precision_config()));
+  EXPECT_EQ(same_shape_dot->get_frontend_attribute(kOutputWindowBoundsAttr),
+            "1,1");
+  EXPECT_EQ(same_shape_dot->get_frontend_attribute(kKernelWindowBoundsAttr),
+            "2,1");
+  EXPECT_EQ(same_shape_dot->get_frontend_attribute(kBufferingLevelAttr), "3");
+  EXPECT_FALSE(same_shape_dot->has_frontend_attribute(kXlaComputeTypeAttr));
+
+  // Changing opcode strips window bounds while preserving buffering_level.
+  HloInstruction* different_opcode = dot->AddInstruction(
+      HloInstruction::CreateUnary(dot->shape(), HloOpcode::kNegate, dot));
+  EXPECT_FALSE(different_opcode->has_any_frontend_attribute(
+      {kOutputWindowBoundsAttr, kKernelWindowBoundsAttr}));
+  EXPECT_EQ(different_opcode->get_frontend_attribute(kBufferingLevelAttr), "3");
+
+  // Changing output shape strips window bounds while preserving
+  // buffering_level.
+  HloInstruction* different_output =
+      dot->AddInstruction(HloInstruction::CreateDot(
+          ShapeUtil::MakeShape(F32, {4, 32}), p0_half, p1,
+          dot->dot_dimension_numbers(), dot->precision_config()));
+  EXPECT_FALSE(different_output->has_any_frontend_attribute(
+      {kOutputWindowBoundsAttr, kKernelWindowBoundsAttr}));
+  EXPECT_EQ(different_output->get_frontend_attribute(kBufferingLevelAttr), "3");
+
+  // Changing an operand shape with the same output shape strips window bounds.
+  HloInstruction* different_operand =
+      dot->AddInstruction(HloInstruction::CreateDot(
+          dot->shape(), p0_k8, p1_k8, dot->dot_dimension_numbers(),
+          dot->precision_config()));
+  EXPECT_FALSE(different_operand->has_any_frontend_attribute(
+      {kOutputWindowBoundsAttr, kKernelWindowBoundsAttr}));
+  EXPECT_EQ(different_operand->get_frontend_attribute(kBufferingLevelAttr),
+            "3");
+
+  // CloneWithNewOperands preserves window bounds (and compute type) when
+  // shapes match, and strips window bounds when shapes change.
+  std::unique_ptr<HloInstruction> same_clone =
+      dot->CloneWithNewOperands(dot->shape(), {p0, p1});
+  EXPECT_EQ(same_clone->get_frontend_attribute(kOutputWindowBoundsAttr), "1,1");
+  EXPECT_EQ(same_clone->get_frontend_attribute(kKernelWindowBoundsAttr), "2,1");
+  EXPECT_EQ(same_clone->get_frontend_attribute(kXlaComputeTypeAttr), "host");
+
+  std::unique_ptr<HloInstruction> resized_clone = dot->CloneWithNewOperands(
+      ShapeUtil::MakeShape(F32, {4, 32}), {p0_half, p1});
+  EXPECT_FALSE(resized_clone->has_any_frontend_attribute(
+      {kOutputWindowBoundsAttr, kKernelWindowBoundsAttr}));
+  EXPECT_EQ(resized_clone->get_frontend_attribute(kBufferingLevelAttr), "3");
+  EXPECT_EQ(resized_clone->get_frontend_attribute(kXlaComputeTypeAttr), "host");
+
+  // Elementwise-to-elementwise rewrites with the same output shape keep
+  // output_window_bounds (even with different opcode/arity), while dropping
+  // kernel_window_bounds; changing output shape drops both.
+  HloInstruction* sub = entry->AddInstruction(
+      HloInstruction::CreateBinary(p0->shape(), HloOpcode::kSubtract, p0, p0));
+  sub->set_frontend_attribute(kOutputWindowBoundsAttr, "1,1");
+  sub->set_frontend_attribute(kKernelWindowBoundsAttr, "2,1");
+  sub->set_frontend_attribute(kBufferingLevelAttr, "3");
+
+  HloInstruction* derived_add = sub->AddInstruction(
+      HloInstruction::CreateBinary(p0->shape(), HloOpcode::kAdd, p0, p0));
+  EXPECT_EQ(derived_add->get_frontend_attribute(kOutputWindowBoundsAttr),
+            "1,1");
+  EXPECT_FALSE(derived_add->has_frontend_attribute(kKernelWindowBoundsAttr));
+  EXPECT_EQ(derived_add->get_frontend_attribute(kBufferingLevelAttr), "3");
+
+  HloInstruction* derived_neg = sub->AddInstruction(
+      HloInstruction::CreateUnary(p0->shape(), HloOpcode::kNegate, p0));
+  EXPECT_EQ(derived_neg->get_frontend_attribute(kOutputWindowBoundsAttr),
+            "1,1");
+  EXPECT_FALSE(derived_neg->has_frontend_attribute(kKernelWindowBoundsAttr));
+
+  HloInstruction* resized_add =
+      sub->AddInstruction(HloInstruction::CreateBinary(
+          p0_half->shape(), HloOpcode::kAdd, p0_half, p0_half));
+  EXPECT_FALSE(resized_add->has_any_frontend_attribute(
+      {kOutputWindowBoundsAttr, kKernelWindowBoundsAttr}));
+  EXPECT_EQ(resized_add->get_frontend_attribute(kBufferingLevelAttr), "3");
+}
+
 TEST_F(HloInstructionTest, CloneImplScheduledAsyncOp) {
   constexpr absl::string_view kHlo = R"(
 HloModule main, is_scheduled=true
