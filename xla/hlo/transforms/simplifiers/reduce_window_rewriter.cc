@@ -36,8 +36,10 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instruction_utils.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/hlo/transforms/simplifiers/reduce_window_util.h"
 #include "xla/hlo/utils/hlo_query.h"
@@ -351,12 +353,26 @@ static void SliceOutLastColumn(HloModulePass* pass, int64_t base_length,
   column_shapes.push_back(column_shape);
 }
 
+// Copies metadata and semantic frontend_attributes onto a decomposed scan stage
+// while stripping shape, sharding, and fusion group annotations.
+static void CopyScanAttributes(const HloInstruction* src, HloInstruction* dst) {
+  dst->set_metadata(src->metadata());
+  dst->set_frontend_attributes(src->frontend_attributes());
+  hlo_instruction_utils::UpdateFrontendAttributes(
+      dst, {},
+      {HloSharding::kShardingFrontendAttrName, "xla.sdy.sharding_rule",
+       "xla.sdy.has_unreduced_axes", "output_window_bounds",
+       "input_window_bounds", "kernel_window_bounds", "iteration_bounds",
+       "output_reverse_dimensions", "MUST_FUSE", "MAXIMAL_FUSE", "FUSE_LIMIT"});
+}
+
 static absl::StatusOr<HloInstruction*> RewriteScanAsTreeReduction(
     HloModulePass* pass, int64_t base_length, HloComputation* parent,
     std::vector<HloInstruction*> sources,
     absl::Span<HloInstruction* const> init_values, HloComputation* to_apply,
     const Shape& result_shape, int64_t rank, int64_t scan_dim,
-    int64_t scan_length, bool forward_scan, bool is_exclusive) {
+    int64_t scan_length, bool forward_scan, bool is_exclusive,
+    const HloInstruction* source_hlo) {
   const int64_t last_dim = rank - 1;
 
   // Since we need to tile the scan dimension, it's convenient to have it
@@ -411,6 +427,7 @@ static absl::StatusOr<HloInstruction*> RewriteScanAsTreeReduction(
   HloInstruction* outer_reduce_window = GenerateNewReduceWindowWithTiledInputs(
       base_length, parent, tiled_sources, init_values, to_apply, tiled_shapes,
       forward_scan, result_shape.IsTuple());
+  CopyScanAttributes(source_hlo, outer_reduce_window);
 
   // 4) Slice out the last column.
   // Slice out the last (first if reverse scan) column.
@@ -453,6 +470,7 @@ static absl::StatusOr<HloInstruction*> RewriteScanAsTreeReduction(
           result_shape.IsTuple() ? ShapeUtil::MakeTupleShape(column_shapes)
                                  : column_shapes[0],
           last_cols, init_values, inner_window, to_apply));
+  CopyScanAttributes(source_hlo, inner_reduce_window);
   std::vector<int64_t> exclusive_slice_starts(rank, 0);
   std::vector<int64_t> exclusive_slice_limits =
       SpanToVector(column_shapes[0].dimensions());
@@ -551,6 +569,7 @@ static absl::StatusOr<HloInstruction*> RewriteScanAsTreeReduction(
             reduce_window_util::ShapeAtIndex(outer_reduce_window->shape(),
                                              shape_index),
             map_operands, map_computation));
+        CopyScanAttributes(source_hlo, scan);
         scan = parent->AddInstruction(
             HloInstruction::CreateReshape(source->shape(), scan));
 
@@ -670,7 +689,7 @@ static absl::StatusOr<bool> TryOptimizeCumSumOrProd(
       RewriteScanAsTreeReduction(
           pass, base_length, parent, sources, reduce_window->init_values(),
           reduce_window->to_apply(), reduce_window->shape(), rank, scan_dim,
-          scan_length, forward_scan, is_exclusive));
+          scan_length, forward_scan, is_exclusive, reduce_window));
   ABSL_RETURN_IF_ERROR(reduce_window->ReplaceAllUsesWith(scan));
   ABSL_RETURN_IF_ERROR(parent->RemoveInstruction(reduce_window));
   return true;
@@ -803,6 +822,7 @@ static absl::StatusOr<bool> TryOptimizeAssociativeScan(
 
     result = parent->AddInstruction(HloInstruction::CreateReduceWindow(
         input->shape(), input, init, window, rw_to_apply));
+    CopyScanAttributes(scan, result);
   } else {
     Shape outputs_shape = scan->shape().tuple_shapes(0);
     ABSL_ASSIGN_OR_RETURN(
@@ -810,7 +830,7 @@ static absl::StatusOr<bool> TryOptimizeAssociativeScan(
                                            {init}, rw_to_apply, outputs_shape,
                                            rank, scan_dim, scan_length,
                                            /*forward_scan=*/true,
-                                           /*is_exclusive=*/false));
+                                           /*is_exclusive=*/false, scan));
   }
 
   // Replace carry with init value, users are guaranteed to be dead.

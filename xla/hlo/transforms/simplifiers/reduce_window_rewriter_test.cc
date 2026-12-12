@@ -622,6 +622,64 @@ ENTRY entry (arg: f32[128]) -> f32[128] {
   RunAndFilecheckHloRewrite(hlo, AssociativeScanRewriter{1}, std::nullopt);
 }
 
+TEST_F(ReduceWindowRewriterTest, TreeScanAndAssociativeScanPreserveAttributes) {
+  CheckReduceWindowRewrite(R"hlo(
+HloModule rw_attrs
+
+add_f16 {
+  lhs = f16[] parameter(0)
+  rhs = f16[] parameter(1)
+  ROOT sum = f16[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p = f16[8,256]{1,0} parameter(0)
+  z = f16[] constant(0)
+  ROOT rw = f16[8,256]{1,0} reduce-window(p, z),
+    window={size=1x256 pad=0_0x255_0}, to_apply=add_f16,
+    frontend_attributes={MUST_FUSE="1",allow_excess_precision="false",output_window_bounds="8,256",xla.sdy.sharding="#sdy.sharding<@mesh, [{}, {}]>"},
+    metadata={op_name="cumsum_rw"}
+})hlo",
+                           R"(
+// CHECK: reduce-window({{.*}}), window={size=1x1x128 pad=0_0x0_0x127_0}, to_apply=%{{[^ ]+}}, frontend_attributes={allow_excess_precision="false"}, metadata={op_name="cumsum_rw"}
+// CHECK: reduce-window({{.*}}), window={size=1x2 pad=0_0x2_0}, to_apply=%{{[^ ]+}}, frontend_attributes={allow_excess_precision="false"}, metadata={op_name="cumsum_rw"}
+// CHECK: map({{.*}}), dimensions={0,1,2}, to_apply=%{{[^ ]+}}, frontend_attributes={allow_excess_precision="false"}, metadata={op_name="cumsum_rw"}
+)");
+
+  CheckScanRewrite(R"hlo(
+HloModule scan_attrs
+
+add_f16 {
+  lhs = f16[] parameter(0)
+  rhs = f16[] parameter(1)
+  sum = f16[] add(lhs, rhs)
+  ROOT t = (f16[], f16[]) tuple(sum, sum)
+}
+
+ENTRY main {
+  p_long = f16[256]{0} parameter(0)
+  p_short = f16[64]{0} parameter(1)
+  z = f16[] constant(0)
+  s_long = (f16[256]{0}, f16[]) scan(p_long, z), dimensions={0}, num_carries=1,
+    to_apply=add_f16, is_associative=true,
+    frontend_attributes={MUST_FUSE="1",allow_excess_precision="false",xla.sdy.sharding="#sdy.sharding<@mesh, [{}]>"},
+    metadata={op_name="scan_tree"}
+  s_short = (f16[64]{0}, f16[]) scan(p_short, z), dimensions={0}, num_carries=1,
+    to_apply=add_f16, is_associative=true,
+    frontend_attributes={allow_excess_precision="false",xla.sdy.sharding="#sdy.sharding<@mesh, [{}]>"},
+    metadata={op_name="scan_short"}
+  g_long = f16[256]{0} get-tuple-element(s_long), index=0
+  g_short = f16[64]{0} get-tuple-element(s_short), index=0
+  ROOT out = (f16[256]{0}, f16[64]{0}) tuple(g_long, g_short)
+})hlo",
+                   R"(
+// CHECK: reduce-window({{.*}}), window={size=1x128 pad=0_0x127_0}, to_apply=%{{[^ ]+}}, frontend_attributes={allow_excess_precision="false"}, metadata={op_name="scan_tree"}
+// CHECK: reduce-window({{.*}}), window={size=2 pad=2_0}, to_apply=%{{[^ ]+}}, frontend_attributes={allow_excess_precision="false"}, metadata={op_name="scan_tree"}
+// CHECK: map({{.*}}), dimensions={0,1}, to_apply=%{{[^ ]+}}, frontend_attributes={allow_excess_precision="false"}, metadata={op_name="scan_tree"}
+// CHECK: reduce-window({{.*}}), window={size=64 pad=63_0}, to_apply=%{{[^ ]+}}, frontend_attributes={allow_excess_precision="false"}, metadata={op_name="scan_short"}
+)");
+}
+
 TEST_F(ReduceWindowRewriterTest, NoOptimizeScanOnDynamicDimension) {
   // Regression test for https://github.com/openxla/xla/issues/44944: scans
   // over a dynamic dimension must not be tiled.
