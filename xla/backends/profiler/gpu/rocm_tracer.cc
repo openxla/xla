@@ -21,22 +21,26 @@ limitations under the License.
 
 #include <atomic>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/base/call_once.h"
 #include "absl/base/optimization.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
+#include "rocm/include/hip/hip_runtime_api.h"
 #include "rocm/include/rocprofiler-sdk/agent.h"
 #include "rocm/include/rocprofiler-sdk/buffer.h"
 #include "rocm/include/rocprofiler-sdk/buffer_tracing.h"
@@ -49,11 +53,11 @@ limitations under the License.
 #include "rocm/include/rocprofiler-sdk/marker.h"
 #include "rocm/include/rocprofiler-sdk/registration.h"
 #include "rocm/include/rocprofiler-sdk/rocprofiler.h"
-#include "tsl/platform/abi.h"
 #include "xla/backends/profiler/gpu/rocm_collector.h"
 #include "xla/backends/profiler/gpu/rocm_tracer_utils.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/profiler/backends/cpu/annotation_stack.h"
+#include "tsl/platform/abi.h"
 
 namespace xla {
 namespace profiler {
@@ -157,7 +161,51 @@ bool RocmTracer::IsAvailable() const {
   return ts;
 }
 
+absl::Status RocmTracer::SortAgentsByHipDevice() {
+  absl::call_once(hip_order_once_, [this] {
+    hip_order_status_ = [this]() -> absl::Status {
+      int count = 0;
+      const hipError_t err = hipGetDeviceCount(&count);
+      if (err == hipErrorNoDevice) {
+        count = 0;
+      } else if (err != hipSuccess) {
+        return absl::InternalError(
+            absl::StrCat("hipGetDeviceCount failed: ", hipGetErrorString(err)));
+      }
+      // Only the bus-id string has the PCI function, which tells the
+      // partitions of one GPU apart.
+      std::vector<PciAddress> hip(count);
+      for (int k = 0; k < count; ++k) {
+        char bus_id[64];
+        if (hipDeviceGetPCIBusId(bus_id, sizeof(bus_id), k) != hipSuccess) {
+          return absl::InternalError(
+              absl::StrCat("No PCI bus id for HIP device ", k));
+        }
+        ABSL_ASSIGN_OR_RETURN(hip[k], ParsePciBusId(bus_id));
+      }
+      ABSL_ASSIGN_OR_RETURN(gpu_agents_,
+                            MatchAgentsToHipDevices(gpu_agents_, hip));
+      return absl::OkStatus();
+    }();
+    // ProfilerSession drops start errors unless asked to raise them.
+    LOG_IF(ERROR, !hip_order_status_.ok()) << hip_order_status_;
+  });
+  return hip_order_status_;
+}
+
+uint32_t RocmTracer::HipDeviceOf(rocprofiler_agent_id_t agent) const {
+  for (uint32_t k = 0; k < gpu_agents_.size(); ++k) {
+    if (gpu_agents_[k].id.handle == agent.handle) {
+      return k;
+    }
+  }
+  return RocmTracerEvent::kInvalidDeviceId;
+}
+
 absl::Status RocmTracer::Enable(RocmTraceCollector* collector) {
+  // Before rocprofiler_start_context: the record callbacks read gpu_agents_,
+  // which never changes after this.
+  ABSL_RETURN_IF_ERROR(SortAgentsByHipDevice());
   absl::MutexLock lock(collector_mutex_);
   if (collector_ != nullptr) {
     return absl::AlreadyExistsError("ROCM tracer is already running");
@@ -274,30 +322,31 @@ void RocmTracer::MemcpyEvent(const rocprofiler_record_header_t* hdr,
       trace_event->type = RocmTracerEventType::MemcpyOther;
   }
 #undef OO
-  const auto &src_gpu = agents_[static_cast<uint32_t>(rec.src_agent_id.handle)],
-             &dst_gpu = agents_[static_cast<uint32_t>(rec.dst_agent_id.handle)];
+  constexpr uint32_t kNoGpu = RocmTracerEvent::kInvalidDeviceId;
+  const uint32_t src_gpu = HipDeviceOf(rec.src_agent_id),
+                 dst_gpu = HipDeviceOf(rec.dst_agent_id);
 
   // Assign device_id based on copy direction
   if (trace_event->type == RocmTracerEventType::MemcpyH2D &&
-      dst_gpu.type == ROCPROFILER_AGENT_TYPE_GPU) {
-    trace_event->device_id = dst_gpu.id.handle;  // Destination is GPU
+      dst_gpu != kNoGpu) {
+    trace_event->device_id = dst_gpu;  // Destination is GPU
   } else if (trace_event->type == RocmTracerEventType::MemcpyD2H &&
-             src_gpu.type == ROCPROFILER_AGENT_TYPE_GPU) {
-    trace_event->device_id = src_gpu.id.handle;  // Source is GPU
+             src_gpu != kNoGpu) {
+    trace_event->device_id = src_gpu;  // Source is GPU
   } else if (trace_event->type == RocmTracerEventType::MemcpyD2D) {
     // Prefer destination GPU for D2D
-    trace_event->device_id = dst_gpu.id.handle;
+    trace_event->device_id = dst_gpu;
   } else {
     // Fallback for MemcpyOther or HOST_TO_HOST
-    if (dst_gpu.type == ROCPROFILER_AGENT_TYPE_GPU) {
-      trace_event->device_id = dst_gpu.id.handle;
-    } else if (src_gpu.type == ROCPROFILER_AGENT_TYPE_GPU) {
-      trace_event->device_id = src_gpu.id.handle;
+    if (dst_gpu != kNoGpu) {
+      trace_event->device_id = dst_gpu;
+    } else if (src_gpu != kNoGpu) {
+      trace_event->device_id = src_gpu;
     } else {
       LOG(WARNING) << "No GPU ID available for memory copy operation: "
-                   << trace_event->name << ", src_agent_type=" << src_gpu.type
-                   << ", dst_agent_type=" << dst_gpu.type;
-      trace_event->device_id = 0;  // Invalid ID or default
+                   << trace_event->name << ", src=" << rec.src_agent_id.handle
+                   << ", dst=" << rec.dst_agent_id.handle;
+      trace_event->device_id = kNoGpu;
     }
   }
 
@@ -317,7 +366,7 @@ void RocmTracer::MemcpyEvent(const rocprofiler_record_header_t* hdr,
   trace_event->stream_id = rec.correlation_id.external.value;
   trace_event->memcpy_info = MemcpyDetails{
       .num_bytes = rec.bytes,
-      .destination = static_cast<uint32_t>(dst_gpu.id.handle),
+      .destination = trace_event->device_id,  // As CUPTI does for host copies.
       .async = false,
   };
 
@@ -340,7 +389,7 @@ void RocmTracer::KernelEvent(const rocprofiler_record_header_t* hdr,
   trace_event->name = "??";
   trace_event->start_time_ns = rec.start_timestamp;
   trace_event->end_time_ns = rec.end_timestamp;
-  trace_event->device_id = agents_[kinfo.agent_id.handle].id.handle;
+  trace_event->device_id = HipDeviceOf(kinfo.agent_id);
   trace_event->correlation_id = rec.correlation_id.internal;
   trace_event->annotation =
       annotation_map()->LookUp(trace_event->correlation_id);
@@ -618,17 +667,15 @@ static int stream_external_correlation_callback(
 absl::Status RocmTracer::InitProfiling(void* tool_data) {
   name_info_ = GetCallbackTracingNames();
 
-  // Build an ordered list of GPU agents for use by the profiler collector
-  // (e.g. GetDeviceCapabilities).
-  num_gpus_ = 0;
+  // The SDK's mark is only an estimate, and tool init is too early to call
+  // HIP, so Enable() checks these agents against HIP and sorts them.
   gpu_agents_.clear();
   for (const auto& agent : GetGpuDeviceAgents()) {
     VLOG(1) << "agent id = " << agent.id.handle << ", dev = " << agent.device_id
             << ", name = " << (agent.name ? agent.name : "null");
-    agents_[agent.id.handle] = agent;
-    if (agent.type == ROCPROFILER_AGENT_TYPE_GPU) {
+    if (agent.type == ROCPROFILER_AGENT_TYPE_GPU &&
+        agent.runtime_visibility.hip) {
       gpu_agents_.push_back(agent);
-      num_gpus_++;
     }
   }
 
