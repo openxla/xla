@@ -836,6 +836,9 @@ optional<Range> MatchLoopRangeWithKnownValues(
       return std::nullopt;
     }
     int64_t cond_bound_tuple_idx = while_cond_bound->tuple_index();
+    if (cond_bound_tuple_idx == induction_var_idx) {
+      return std::nullopt;
+    }
     auto it =
         known_values.find(while_op->operand(0)->operand(cond_bound_tuple_idx));
     if (it == known_values.end()) {
@@ -857,19 +860,21 @@ optional<Range> MatchLoopRangeWithKnownValues(
   // If the while loop condition does not support equality, then we need to
   // deduct one from the bound.
   bool while_cond_bound_supports_equality;
-  if (Match(while_cond_root,
-            m::Op().WithComparisonDirection(ComparisonDirection::kLt)) ||
-      Match(while_cond_root,
-            m::Op().WithComparisonDirection(ComparisonDirection::kGt))) {
+  // The induction variable must be on the smaller side: i < N or N > i.
+  auto indvar_at = [&](int64_t operand_index, ComparisonDirection direction) {
+    return Match(while_cond_root,
+                 m::Op().WithComparisonDirection(direction).WithOperand(
+                     operand_index, m::Op().Is(while_cond_indvar)));
+  };
+  if (indvar_at(0, ComparisonDirection::kLt) ||
+      indvar_at(1, ComparisonDirection::kGt)) {
     while_cond_bound_supports_equality = false;
-  } else if (Match(while_cond_root,
-                   m::Op().WithComparisonDirection(ComparisonDirection::kLe)) ||
-             Match(while_cond_root,
-                   m::Op().WithComparisonDirection(ComparisonDirection::kGe))) {
+  } else if (indvar_at(0, ComparisonDirection::kLe) ||
+             indvar_at(1, ComparisonDirection::kGe)) {
     while_cond_bound_supports_equality = true;
   } else {
     VLOG(2) << "Pattern-match failed: while condition comparison is not "
-               "LT, GT, LE, or GE.";
+               "i < N, N > i, i <= N, or N >= i.";
     return nullopt;
   }
   if (!while_cond_bound_supports_equality) {
