@@ -1502,6 +1502,11 @@ class OneDnnPostRewriteVisitor : public DfsHloRewriteVisitor {
 
   absl::Status HandleCustomCall(HloInstruction* custom_call) override {
     HloInstruction* contraction;
+    if (Match(custom_call, OneDnnFusibleInstr(&contraction)) &&
+        (GetWeightsPrepack(contraction) ||
+         (GetUserScratch(contraction) && contraction->shape().IsTuple()))) {
+      return absl::OkStatus();
+    }
     if (Match(custom_call, OneDnnMatmulInstr(&contraction))) {
       auto backend_config = contraction->backend_config<BackendConfig>();
 
@@ -1524,21 +1529,10 @@ class OneDnnPostRewriteVisitor : public DfsHloRewriteVisitor {
 
   template <BackendConfigOneofCase config>
   absl::Status HandleCustomCallInternal(HloInstruction* custom_call) {
-    absl::StatusOr<HloInstruction*> scratch_add =
-        AddScratch<config>(custom_call);
-    if (scratch_add.ok()) {
-      custom_call = *scratch_add;
-      auto aliases = custom_call->output_operand_aliasing();
-      if (!aliases.empty()) {
-        custom_call->set_output_to_operand_aliasing({{{0}, aliases[0].second}});
-      }
-    } else {
-      VLOG(2) << scratch_add.status();
-    }
-    absl::StatusOr<HloInstruction*> weights_prepack =
-        PrepackWeights<config>(custom_call);
-    if (!weights_prepack.ok()) {
-      VLOG(2) << weights_prepack.status();
+    ABSL_ASSIGN_OR_RETURN(custom_call, PrepareContraction<config>(custom_call));
+    auto aliases = custom_call->output_operand_aliasing();
+    if (!aliases.empty()) {
+      custom_call->set_output_to_operand_aliasing({{{0}, aliases[0].second}});
     }
     return absl::OkStatus();
   }
@@ -1551,17 +1545,32 @@ class OneDnnPostRewriteVisitor : public DfsHloRewriteVisitor {
 
   bool GetUserScratch(HloInstruction*);
 
-  // Add scratch for matmul and convolution by changing the result of
-  // custom-call to tuple(result, scratch)
   template <BackendConfigOneofCase config>
-  absl::StatusOr<HloInstruction*> AddScratch(HloInstruction* custom_call) {
-    if (GetUserScratch(custom_call)) {
-      return custom_call;
-    }
+  absl::StatusOr<HloInstruction*> PrepareContraction(
+      HloInstruction* custom_call) {
+    Literal weights;
+    const bool prepack =
+        CanPrepackWeights(custom_call) &&
+        evaluator_.TryEvaluate(custom_call->operand(1), &weights, true);
     ABSL_RETURN_IF_ERROR(SetUserScratch(custom_call, true));
+    if (prepack) {
+      ABSL_RETURN_IF_ERROR(SetWeightsPrepack(custom_call, true));
+    }
+    // Packing flattens the logical RHS. Query scratch and weights before
+    // replacing it.
     auto prim_desc = CreateOneDnnPrimDesc<config>(custom_call);
-    int64_t scratch_size = prim_desc->scratchpad_desc().get_size();
-    Shape scratch_shape = ShapeUtil::MakeShape(U8, {scratch_size});
+    const auto scratch_size = prim_desc->scratchpad_desc().get_size();
+    if (scratch_size >
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return absl::OutOfRangeError(
+          "oneDNN scratchpad exceeds the maximum XLA shape dimension.");
+    }
+    if (prepack) {
+      ABSL_RETURN_IF_ERROR(PrepackWeights<config>(custom_call, weights,
+                                                  prim_desc->weights_desc()));
+    }
+    Shape scratch_shape =
+        ShapeUtil::MakeShape(U8, {static_cast<int64_t>(scratch_size)});
     Shape tuple_shape =
         ShapeUtil::MakeTupleShape({custom_call->shape(), scratch_shape});
     auto new_custom_call = custom_call->AddInstruction(
@@ -1569,47 +1578,23 @@ class OneDnnPostRewriteVisitor : public DfsHloRewriteVisitor {
     HloInstruction* gte =
         new_custom_call->AddInstruction(HloInstruction::CreateGetTupleElement(
             custom_call->shape(), new_custom_call, 0));
-    auto status = ReplaceInstruction(custom_call, gte);
-    if (!status.ok()) {
-      ABSL_RETURN_IF_ERROR(SetUserScratch(custom_call, false));
-      return absl::CancelledError("Adding scratch is unsuccessful.");
-    }
+    ABSL_RETURN_IF_ERROR(ReplaceInstruction(custom_call, gte));
     return new_custom_call;
   }
 
   template <BackendConfigOneofCase config>
-  absl::StatusOr<HloInstruction*> PrepackWeights(HloInstruction* custom_call) {
-    if (GetWeightsPrepack(custom_call)) {
-      return custom_call;
-    }
-    auto weights = custom_call->operand(1);
-    auto weights_shape = weights->shape();
-    Literal weights_literal;
-    if (!(CanPrepackWeights(custom_call) &&
-          evaluator_.TryEvaluate(weights, &weights_literal, true))) {
-      return absl::CancelledError(
-          "Cannot prepack weights. Non-conformable primitive.");
-    }
-    dnnl::memory::desc plain_weights_md =
-        GetSrcWeightMemDesc<config>(custom_call, weights_shape);
-    ABSL_RETURN_IF_ERROR(SetWeightsPrepack(custom_call, true));
-    auto prim_desc = CreateOneDnnPrimDesc<config>(custom_call);
-    auto packed_weights_md = prim_desc->weights_desc();
+  absl::Status PrepackWeights(HloInstruction* custom_call,
+                              Literal& weights_literal,
+                              const dnnl::memory::desc& packed_weights_md) {
+    dnnl::memory::desc plain_weights_md = GetSrcWeightMemDesc<config>(
+        custom_call, custom_call->operand(1)->shape());
     auto packed_weights_shape = MemDescToXlaShapeFlattened(packed_weights_md);
     auto packed_weights_literal = Literal(packed_weights_shape);
     ReorderWeight(plain_weights_md, weights_literal.untyped_data(),
                   packed_weights_md, packed_weights_literal.untyped_data());
     HloInstruction* reordered_weight = custom_call->AddInstruction(
         HloInstruction::CreateConstant(std::move(packed_weights_literal)));
-    auto status =
-        custom_call->ReplaceOperandWithDifferentShape(1, reordered_weight);
-    if (!status.ok()) {
-      ABSL_RETURN_IF_ERROR(SetWeightsPrepack(custom_call, false));
-      return absl::CancelledError(
-          "Cannot replace plain weights with prepacked weights.");
-    } else {
-      return custom_call;
-    }
+    return custom_call->ReplaceOperandWithDifferentShape(1, reordered_weight);
   }
 
   absl::StatusOr<tsl::protobuf::RepeatedField<uint64_t>*> GetOperandTensor(
@@ -1637,6 +1622,10 @@ class OneDnnPostRewriteVisitor : public DfsHloRewriteVisitor {
     reorder_prim.execute(onednn_stream, src_mem, dst_mem);
     // Wait for the reorder to finish before destroying the threadpool.
     onednn_stream.wait();
+#ifndef ENABLE_ONEDNN_OPENMP
+    // The reorder selected the compilation pool size on this thread.
+    OneDnnThreadPool::set_onednn_max_threads(intra_op_parallelism_);
+#endif
   }
 
  private:

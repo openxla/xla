@@ -15,12 +15,25 @@ limitations under the License.
 
 #include <string>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_replace.h"
+#include "oneapi/dnnl/dnnl.hpp"
+#include "oneapi/dnnl/dnnl_threadpool.h"
+#include "tsl/platform/cpu_info.h"
 #include "xla/error_spec.h"
+#include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/test.h"
+#include "xla/service/cpu/backend_config.pb.h"
+#include "xla/backends/cpu/transforms/onednn_contraction_rewriter.h"
+#include "xla/service/cpu/onednn_matmul.h"
 #include "xla/service/cpu/onednn_util.h"
 #include "xla/tests/hlo_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_test_base.h"
+#include "xla/tsl/platform/env.h"
+#include "xla/tsl/platform/threadpool.h"
 
 namespace xla {
 namespace cpu {
@@ -1189,6 +1202,94 @@ TEST_F(MatmulTest, SimpleBiasTestF16_PARAM_F16) {
   MatchOptimizedHlo(matmul_module_str, fused_matmul_bias_);
 }
 
+namespace {
+
+// Match the execution concurrency when querying a descriptor on this thread.
+auto ScopedOneDnnConcurrency(int threads) {
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+  int previous = 0;
+  EXPECT_EQ(dnnl_threadpool_interop_get_max_concurrency(&previous),
+            dnnl_success);
+  EXPECT_EQ(dnnl_threadpool_interop_set_max_concurrency(threads), dnnl_success);
+  return absl::MakeCleanup(
+      [previous] { dnnl_threadpool_interop_set_max_concurrency(previous); });
+#else
+  return absl::MakeCleanup([] {});
+#endif
+}
+
+TEST_F(MatmulTest, FinalizedContractionsArePreserved) {
+  const char* hlo = R"hlo(
+    ENTRY main {
+      x = f32[16,16]{1,0} parameter(0)
+      packed = f32[256] parameter(1)
+      x_t = f32[16,16]{0,1} transpose(x), dimensions={1,0}
+      lhs = f32[16,16]{1,0} copy(x_t)
+      one = f32[] constant(1)
+      w = f32[16,16]{1,0} broadcast(one), dimensions={}
+      with_scratch = (f32[16,16]{1,0}, u8[4096]) custom-call(lhs, w),
+        custom_call_target="__onednn$matmul",
+        backend_config={"onednn_matmul_config":{"optimization_config":{"user_scratchpad":true}}}
+      prepacked = f32[16,16]{1,0} custom-call(lhs, packed),
+        custom_call_target="__onednn$matmul",
+        backend_config={"onednn_matmul_config":{"optimization_config":{"weights_prepacked":true}}}
+      ROOT pair = ((f32[16,16]{1,0}, u8[4096]), f32[16,16]{1,0}) tuple(with_scratch, prepacked)
+    })hlo";
+  auto restore = ScopedOneDnnConcurrency(1);
+  OneDnnContractionRewriter pass(1, nullptr, /*graph_enabled=*/false);
+  ASSERT_OK(
+      RunAndCheckHloRewrite(hlo, &pass, /*expect_change=*/false).status());
+}
+
+TEST_F(MatmulTest, PackedScratchUsesExecutionConcurrency) {
+  if (DNNL_CPU_THREADING_RUNTIME != DNNL_RUNTIME_THREADPOOL) {
+    GTEST_SKIP() << "Requires separate compilation and execution threadpools.";
+  }
+  constexpr int kExecutionThreads = 4;
+  auto restore = ScopedOneDnnConcurrency(kExecutionThreads);
+  using Tag = dnnl::memory::format_tag;
+  const auto bf16 = dnnl::memory::data_type::bf16;
+  dnnl::primitive_attr attr;
+  attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+  const dnnl::memory::desc plain({512, 512}, bf16, Tag::ab);
+  dnnl::matmul::primitive_desc pd(dnnl::engine(dnnl::engine::kind::cpu, 0),
+                                  plain, {{512, 512}, bf16, Tag::any}, plain,
+                                  attr, /*allow_empty=*/true);
+  if (!pd) {
+    GTEST_SKIP() << "oneDNN has no BF16 primitive for this shape.";
+  }
+
+  tsl::thread::ThreadPool compile_pool(tsl::Env::Default(), "compile", 1);
+  OneDnnContractionRewriter pass(kExecutionThreads, &compile_pool,
+                                 /*graph_enabled=*/false);
+  const char* hlo = R"hlo(
+    ENTRY main {
+      x = bf16[512,512] parameter(0)
+      one = bf16[] constant(1)
+      w = bf16[512,512] broadcast(one), dimensions={}
+      first = bf16[512,512] custom-call(x, w), custom_call_target="__onednn$matmul",
+        backend_config={"onednn_matmul_config":{}}
+      ROOT second = bf16[512,512] custom-call(first, w), custom_call_target="__onednn$matmul",
+        backend_config={"onednn_matmul_config":{}}
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, RunAndCheckHloRewrite(hlo, &pass));
+  auto calls = FindInstructions(module.get(), HloOpcode::kCustomCall);
+  ASSERT_EQ(calls.size(), 2);
+  for (const HloInstruction* call : calls) {
+    SCOPED_TRACE(call->name());
+    ASSERT_EQ(call->operand(1)->shape().dimensions().size(), 1);
+    ASSERT_TRUE(call->shape().IsTuple());
+    ASSERT_EQ(call->shape().tuple_shapes().size(), 2);
+    const auto& scratch = call->shape().tuple_shapes(1);
+    ASSERT_EQ(scratch.element_type(), U8);
+    EXPECT_THAT(
+        scratch.dimensions(),
+        ::testing::ElementsAre(::testing::Ge(pd.scratchpad_desc().get_size())));
+  }
+}
+
+}  // namespace
+
 TEST_F(MatmulTest, TestF32NonConstantWeights) {
   const char* matmul_module_str = R"(
   HloModule matmul.test.f32
@@ -1199,13 +1300,31 @@ TEST_F(MatmulTest, TestF32NonConstantWeights) {
     ROOT onednn.matmul.0 = f32[64,256,32] dot(arg.0, arg.1), lhs_contracting_dims={2}, rhs_contracting_dims={0}
   })";
 
+  ASSERT_OK_AND_ASSIGN(auto module, GetOptimizedModule(matmul_module_str));
+  auto calls = FindInstructions(module.get(), HloOpcode::kCustomCall);
+  ASSERT_EQ(calls.size(), 1);
+  HloInstruction* matmul = calls.front();
+  ASSERT_TRUE(matmul->IsCustomCall("__onednn$matmul"));
+  ASSERT_EQ(matmul->operand(1),
+            module->entry_computation()->parameter_instruction(1));
+  ASSERT_TRUE(matmul->shape().IsTuple());
+  ASSERT_EQ(matmul->shape().tuple_shapes().size(), 2);
+  const auto& scratch = matmul->shape().tuple_shapes(1);
+  ASSERT_EQ(scratch.element_type(), U8);
+  ASSERT_OK_AND_ASSIGN(auto config, matmul->backend_config<BackendConfig>());
+  const auto& opts = config.onednn_matmul_config().optimization_config();
+  ASSERT_TRUE(opts.user_scratchpad());
+  ASSERT_FALSE(opts.weights_prepacked());
+  {
+    const int threads = module->config().intra_op_parallelism_threads();
+    auto restore = ScopedOneDnnConcurrency(
+        threads > 0 ? threads : tsl::port::NumSchedulableCPUs());
+    const auto pd = CreateOneDnnPrimDesc<kOnednnMatmulConfig>(matmul);
+    ASSERT_NE(pd, nullptr);
+    ASSERT_THAT(scratch.dimensions(), ::testing::ElementsAre(::testing::Ge(
+                                          pd->scratchpad_desc().get_size())));
+  }
   EXPECT_TRUE(RunAndCompare(matmul_module_str, ErrorSpec{1e-4, 1e-4}));
-  MatchOptimizedHlo(matmul_module_str,
-                    R"(
-  ; CHECK:     %matmul.test.f32
-  ; CHECK-NOT: custom_call_target="__onednn$matmul_reorder",
-  ; CHECK:     custom-call(%{{[a-z,A-Z,0-9,\.]*}}, %arg.1), custom_call_target="__onednn$matmul",
-  )");
 }
 
 TEST_F(MatmulTest, TestF32ConstantWeights) {

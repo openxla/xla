@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/service/cpu/onednn_matmul.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -241,8 +242,13 @@ void ExecuteOneDnnMatMul(OneDnnMatMulConfig matmul_config,
   if (matmul_config.optimization_config().user_scratchpad()) {
     MemrefInfo scratch_minfo(resources.result_memrefs[1].get());
     auto scratchpad_md = matmul_pd->scratchpad_desc();
-    resources.scratch_mem =
-        memory(scratchpad_md, cpu_engine, scratch_minfo.Data());
+    const std::size_t provided_size = scratch_minfo.GetOneDnnDims()[0];
+    // The execution pool can require more scratch than XLA planned.
+    void* scratch_handle = DNNL_MEMORY_ALLOCATE;
+    if (scratchpad_md.get_size() <= provided_size) {
+      scratch_handle = scratch_minfo.Data();
+    }
+    resources.scratch_mem = memory(scratchpad_md, cpu_engine, scratch_handle);
     matmul_args.insert({DNNL_ARG_SCRATCHPAD, resources.scratch_mem});
   }
 
