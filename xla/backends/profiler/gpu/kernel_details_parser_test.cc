@@ -61,6 +61,12 @@ TEST(KernelDetailsParserTest, RejectsMissingOrMalformedDims) {
   EXPECT_FALSE(ParseKernelDetails("regs:16 grid:1,1,1").has_value());
   EXPECT_FALSE(ParseKernelDetails("grid:abc block:1,1,1").has_value());
   EXPECT_FALSE(ParseKernelDetails("grid:1,-1,1 block:1,1,1").has_value());
+  // Unknown dimensions, which the ROCm collector reports as 0.
+  EXPECT_FALSE(ParseKernelDetails("grid:0,1,1 block:1,1,1").has_value());
+  EXPECT_FALSE(ParseKernelDetails("grid:1,1,1 block:0,1,1").has_value());
+  // A product that overflows int64_t.
+  EXPECT_FALSE(ParseKernelDetails("grid:4294967296,4294967296,1 block:1,1,1")
+                   .has_value());
   EXPECT_FALSE(ParseKernelDetails("").has_value());
 }
 

@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/backends/profiler/gpu/kernel_details_parser.h"
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -29,12 +30,15 @@ limitations under the License.
 namespace xla::profiler {
 namespace {
 
-// Returns the product of a comma-separated list of dimensions, e.g. "32,1,1".
+// Returns the product of a comma-separated list of dimensions, e.g. "32,1,1",
+// or nullopt if a dimension is not positive, as when the profiler does not know
+// it, or the product overflows.
 std::optional<int64_t> ParseDimsProduct(absl::string_view dims) {
   int64_t product = 1;
   for (absl::string_view dim : absl::StrSplit(dims, ',')) {
     int64_t value;
-    if (!absl::SimpleAtoi(dim, &value) || value < 0) {
+    if (!absl::SimpleAtoi(dim, &value) || value <= 0 ||
+        product > std::numeric_limits<int64_t>::max() / value) {
       return std::nullopt;
     }
     product *= value;

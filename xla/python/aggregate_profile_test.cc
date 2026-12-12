@@ -170,7 +170,7 @@ TEST(AggregateProfiledInstructionsProtoTest, MergesKernelLaunches) {
       ASSERT_TRUE(cost.platform_specific_info().UnpackTo(&kernels));
       ASSERT_EQ(kernels.kernels_size(), 2);
       EXPECT_EQ(kernels.kernels(0).kernel_name(), "nvjet");
-      // The 100th percentile across the profiles that ran it.
+      // The 100th percentile across the profiles that recorded kernels.
       EXPECT_EQ(kernels.kernels(0).duration_us(), 30);
       EXPECT_EQ(kernels.kernels(0).num_blocks(), 128);
       EXPECT_EQ(kernels.kernels(1).kernel_name(), "reduce");
@@ -184,6 +184,88 @@ TEST(AggregateProfiledInstructionsProtoTest, MergesKernelLaunches) {
       EXPECT_FALSE(cost.has_platform_specific_info());
     }
   }
+}
+
+TEST(AggregateProfiledInstructionsProtoTest,
+     KernelMissingFromAProfileWithKernelsCountsAsZero) {
+  auto add_cost = [](ProfiledInstructionsProto& profile,
+                     std::vector<GpuKernelLaunchProto> kernels) {
+    auto* cost = profile.add_costs();
+    cost->set_name("while");
+    cost->set_cost_us(100);
+    if (!kernels.empty()) {
+      GpuInstructionKernelsProto info;
+      for (GpuKernelLaunchProto& kernel : kernels) {
+        *info.add_kernels() = std::move(kernel);
+      }
+      cost->mutable_platform_specific_info()->PackFrom(info);
+    }
+  };
+
+  std::vector<ProfiledInstructionsProto> profiles(6);
+  add_cost(profiles[0], {Kernel("main", 10), Kernel("aux", 50)});
+  add_cost(profiles[1], {Kernel("main", 10), Kernel("aux", 70)});
+  add_cost(profiles[2], {Kernel("main", 10)});
+  add_cost(profiles[3], {});
+  add_cost(profiles[4], {});
+  add_cost(profiles[5], {});
+
+  auto aux_duration_us = [&](int percentile) {
+    ProfiledInstructionsProto result;
+    AggregateProfiledInstructionsProto(absl::MakeConstSpan(profiles),
+                                       percentile, &result);
+    EXPECT_EQ(result.costs_size(), 1);
+    GpuInstructionKernelsProto kernels;
+    EXPECT_TRUE(result.costs(0).platform_specific_info().UnpackTo(&kernels));
+    EXPECT_EQ(kernels.kernels_size(), 2);
+    EXPECT_EQ(kernels.kernels(1).kernel_name(), "aux");
+    return kernels.kernels(1).duration_us();
+  };
+  // Durations {0, 50, 70}.
+  EXPECT_EQ(aux_duration_us(0), 0);
+  EXPECT_EQ(aux_duration_us(50), 50);
+  EXPECT_EQ(aux_duration_us(100), 70);
+
+  // A kernel that launched in only one of the profiles has a median of 0.
+  profiles[1].clear_costs();
+  add_cost(profiles[1], {Kernel("main", 10)});
+  EXPECT_EQ(aux_duration_us(50), 0);
+  EXPECT_EQ(aux_duration_us(100), 50);
+}
+
+TEST(AggregateProfiledInstructionsProtoTest, KeepsInstructionWithoutKernels) {
+  // Profiles that recorded that the instruction launched no kernels.
+  std::vector<ProfiledInstructionsProto> profiles(2);
+  for (ProfiledInstructionsProto& profile : profiles) {
+    auto* cost = profile.add_costs();
+    cost->set_name("copy");
+    cost->set_cost_us(1);
+    cost->mutable_platform_specific_info()->PackFrom(
+        GpuInstructionKernelsProto());
+  }
+  // A profile that ran the kernel once does not outweigh one that did not.
+  auto* cost = profiles[1].mutable_costs(0);
+  GpuInstructionKernelsProto info;
+  *info.add_kernels() = Kernel("aux", 50);
+  cost->mutable_platform_specific_info()->PackFrom(info);
+
+  ProfiledInstructionsProto result;
+  AggregateProfiledInstructionsProto(absl::MakeConstSpan(profiles), 50,
+                                     &result);
+  ASSERT_EQ(result.costs_size(), 1);
+  GpuInstructionKernelsProto kernels;
+  ASSERT_TRUE(result.costs(0).platform_specific_info().UnpackTo(&kernels));
+  ASSERT_EQ(kernels.kernels_size(), 1);
+  EXPECT_EQ(kernels.kernels(0).duration_us(), 0);
+
+  // With no kernels in any profile, the result still records that.
+  profiles.resize(1);
+  result.Clear();
+  AggregateProfiledInstructionsProto(absl::MakeConstSpan(profiles), 50,
+                                     &result);
+  ASSERT_EQ(result.costs_size(), 1);
+  ASSERT_TRUE(result.costs(0).platform_specific_info().UnpackTo(&kernels));
+  EXPECT_EQ(kernels.kernels_size(), 0);
 }
 
 }  // namespace

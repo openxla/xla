@@ -15,9 +15,6 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/hlo_scheduling/gpu_hlo_schedule.h"
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -29,8 +26,11 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
 #include "absl/base/log_severity.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
 #include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
@@ -38,9 +38,9 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
-#include "google/protobuf/text_format.h"
 #include "mlir/IR/MLIRContext.h"
-#include "tsl/profiler/protobuf/profiled_instructions.pb.h"
+#include "google/protobuf/any.pb.h"
+#include "google/protobuf/text_format.h"
 #include "xla/backends/gpu/gpu_compiler.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/sol_latency_estimator.h"
@@ -72,6 +72,7 @@ limitations under the License.
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/profiler/protobuf/profiled_instructions.pb.h"
 
 namespace xla {
 namespace gpu {
@@ -2954,6 +2955,46 @@ INSTANTIATE_TEST_SUITE_P(GpuHloScheduleParameterizedTest,
                          GpuHloScheduleParameterizedTest,
                          ::testing::Combine(::testing::Bool(),
                                             ::testing::Bool()));
+
+TEST(FilterWithFingerprintTest, KeepsPlatformSpecificInfo) {
+  const std::string fingerprint = "0123456789abcdef0123456789abcdef";
+  const std::string other_fingerprint = "fedcba9876543210fedcba9876543210";
+  tensorflow::profiler::ProfiledInstructionsProto profile;
+  auto add_cost = [&](absl::string_view name,
+                      std::optional<absl::string_view> info) {
+    auto* cost = profile.add_costs();
+    cost->set_name(name);
+    cost->set_cost_us(1.0);
+    if (info.has_value()) {
+      cost->mutable_platform_specific_info()->set_type_url("test");
+      cost->mutable_platform_specific_info()->set_value(*info);
+    }
+  };
+  add_cost(FingerprintedCostName(fingerprint, "dot0"), "dot0");
+  add_cost(FingerprintedCostName(other_fingerprint, "dot0"), "other");
+  add_cost("add0", std::nullopt);
+  // The merged cost keeps the first info of the instruction or its clones.
+  add_cost("ar-start.remat1", std::nullopt);
+  add_cost("ar-start", "original");
+  add_cost("ar-start.remat2", "clone");
+  add_cost("ar-start1.remat1", "first clone");
+  add_cost("ar-start1.remat2", "second clone");
+
+  const tensorflow::profiler::ProfiledInstructionsProto filtered =
+      FilterWithFingerprint(profile, fingerprint);
+  absl::flat_hash_map<std::string, std::optional<std::string>> infos;
+  for (const auto& cost : filtered.costs()) {
+    infos[cost.name()] =
+        cost.has_platform_specific_info()
+            ? std::optional<std::string>(cost.platform_specific_info().value())
+            : std::nullopt;
+  }
+  EXPECT_THAT(infos, ::testing::UnorderedElementsAre(
+                         ::testing::Pair("dot0", "dot0"),
+                         ::testing::Pair("add0", std::nullopt),
+                         ::testing::Pair("ar-start", "original"),
+                         ::testing::Pair("ar-start1", "first clone")));
+}
 
 }  // namespace gpu
 }  // namespace xla

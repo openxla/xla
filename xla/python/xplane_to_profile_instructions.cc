@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -68,6 +69,7 @@ using tsl::profiler::XEventVisitor;
 using tsl::profiler::XLineVisitor;
 using tsl::profiler::XPlaneVisitor;
 using tsl::profiler::XStatVisitor;
+using xla::profiler::GpuInstructionKernelsProto;
 using xla::profiler::GpuKernelCollector;
 using xla::profiler::GpuKernelLaunchProto;
 using xla::profiler::ParseKernelDetails;
@@ -76,6 +78,9 @@ struct HloLatencySpan {
   int64_t start_ps, end_ps;
   // The GPU kernels launched in the span, with their start times.
   std::vector<std::pair<int64_t, GpuKernelLaunchProto>> kernel_launches;
+  // Whether the span launched a kernel whose details could not be parsed, so
+  // `kernel_launches` is incomplete.
+  bool has_unparsed_kernel = false;
 };
 
 struct HloOpInstance {
@@ -105,104 +110,121 @@ struct SumAndTotal {
   double sum = 0.0;
   int64_t total = 0;
   GpuKernelCollector kernels;
+  // Whether the instruction ran on a host whose profile records kernel
+  // details, so that no kernels in `kernels` means it launched none.
+  bool kernels_recorded = false;
+  // Whether some execution launched a kernel whose details could not be
+  // parsed, so `kernels` is incomplete.
+  bool has_unparsed_kernel = false;
 };
 
-// Records the latency of each HLO instruction in `hlo_latency_info`, and the
+// Records the latency of each HLO instruction in `hlo_latency_info`, the
 // modules whose instructions it could not find a fingerprint for in
-// `modules_without_fingerprint`.
+// `modules_without_fingerprint`, and sets `has_kernel_details` if any event
+// carries kernel details.
 void GetXPlaneLatencyInfo(
     const XPlaneVisitor& xplane,
     const absl::flat_hash_map<std::string, HloModuleInfo>& hlo_module_info,
     absl::flat_hash_map<HloOpInstance, HloLatencySpan>* hlo_latency_info,
-    absl::btree_set<std::string>* modules_without_fingerprint) {
+    absl::btree_set<std::string>* modules_without_fingerprint,
+    bool* has_kernel_details) {
   // Iterate events.
   xplane.ForEachLine([hlo_latency_info, &hlo_module_info,
-                      modules_without_fingerprint](const XLineVisitor& xline) {
+                      modules_without_fingerprint,
+                      has_kernel_details](const XLineVisitor& xline) {
     if (xline.DisplayName() == tsl::profiler::kXlaAsyncOpLineName) {
       return;
     }
-    xline.ForEachEvent(
-        [hlo_latency_info, &hlo_module_info,
-         modules_without_fingerprint](const XEventVisitor& xevent) {
-          int64_t event_type =
-              xevent.Type().value_or(HostEventType::kUnknownHostEventType);
-          if (IsInternalEvent(event_type)) return;
-          std::optional<std::string> hlo_name = std::nullopt;
-          std::optional<std::string> hlo_module_name = std::nullopt;
-          std::optional<int64_t> program_id = std::nullopt;
-          std::optional<int64_t> scope_range_id = std::nullopt;
-          std::optional<GpuKernelLaunchProto> kernel_launch = std::nullopt;
+    xline.ForEachEvent([hlo_latency_info, &hlo_module_info,
+                        modules_without_fingerprint,
+                        has_kernel_details](const XEventVisitor& xevent) {
+      int64_t event_type =
+          xevent.Type().value_or(HostEventType::kUnknownHostEventType);
+      if (IsInternalEvent(event_type)) return;
+      std::optional<std::string> hlo_name = std::nullopt;
+      std::optional<std::string> hlo_module_name = std::nullopt;
+      std::optional<int64_t> program_id = std::nullopt;
+      std::optional<int64_t> scope_range_id = std::nullopt;
+      bool has_details = false;
+      std::optional<GpuKernelLaunchProto> kernel_launch = std::nullopt;
 
-          auto for_each_stat = [&](const XStatVisitor& stat) {
-            if (stat.ValueCase() == tsl::profiler::XStat::VALUE_NOT_SET) return;
-            // Store latency information for HLOs.
-            if (stat.Name() == GetStatTypeStr(StatType::kHloOp)) {
-              hlo_name = stat.ToString();
-            }
-            if (stat.Name() == GetStatTypeStr(StatType::kProgramId)) {
-              program_id = stat.IntValue();
-            }
-            if (stat.Name() == GetStatTypeStr(StatType::kHloModule)) {
-              hlo_module_name = stat.ToString();
-            }
-            if (stat.Name() == GetStatTypeStr(StatType::kScopeRangeId)) {
-              scope_range_id = stat.IntValue();
-            }
-            if (stat.Name() == GetStatTypeStr(StatType::kKernelDetails)) {
-              kernel_launch = ParseKernelDetails(stat.StrOrRefValue());
-            }
-          };
-          xevent.Metadata().ForEachStat(for_each_stat);
-          xevent.ForEachStat(for_each_stat);
-          if (!hlo_name.has_value() || !hlo_module_name.has_value()) {
-            return;
-          }
+      auto for_each_stat = [&](const XStatVisitor& stat) {
+        if (stat.ValueCase() == tsl::profiler::XStat::VALUE_NOT_SET) return;
+        // Store latency information for HLOs.
+        if (stat.Name() == GetStatTypeStr(StatType::kHloOp)) {
+          hlo_name = stat.ToString();
+        }
+        if (stat.Name() == GetStatTypeStr(StatType::kProgramId)) {
+          program_id = stat.IntValue();
+        }
+        if (stat.Name() == GetStatTypeStr(StatType::kHloModule)) {
+          hlo_module_name = stat.ToString();
+        }
+        if (stat.Name() == GetStatTypeStr(StatType::kScopeRangeId)) {
+          scope_range_id = stat.IntValue();
+        }
+        if (stat.Name() == GetStatTypeStr(StatType::kKernelDetails)) {
+          has_details = true;
+          kernel_launch = ParseKernelDetails(stat.StrOrRefValue());
+        }
+      };
+      xevent.Metadata().ForEachStat(for_each_stat);
+      xevent.ForEachStat(for_each_stat);
+      if (!hlo_name.has_value() || !hlo_module_name.has_value()) {
+        return;
+      }
 
-          std::string module_key = hlo_module_name.value();
-          if (program_id.has_value()) {
-            module_key = tsl::profiler::HloModuleNameWithProgramId(
-                hlo_module_name.value(), program_id.value());
-          }
-          // Record the cost under the name that the scheduler uses.
-          std::string key = hlo_name.value();
-          if (auto it = hlo_module_info.find(module_key);
-              it != hlo_module_info.end()) {
-            const HloModuleInfo& info = it->second;
-            if (auto name_it = info.scheduling_names.find(key);
-                name_it != info.scheduling_names.end()) {
-              key = name_it->second;
-            }
-            if (info.fingerprint.has_value()) {
-              key = FingerprintedCostName(*info.fingerprint, key);
-            } else {
-              modules_without_fingerprint->insert(module_key);
-            }
-          } else {
-            modules_without_fingerprint->insert(module_key);
-          }
-          // Store the enclosing [start, end] range for device activity with
-          // this fingerprint + name + scope_id. This ensures that ops that
-          // produce >1 activity fragment are accounted for properly, as the
-          // fragments will share a scope_id but separate instances of the op
-          // will not. If there is no scope_range_id, use the timestamp as a
-          // ~unique key to disable merging spans.
-          auto [it, inserted] = hlo_latency_info->try_emplace(
-              HloOpInstance{key, scope_range_id.value_or(xevent.TimestampPs())},
-              HloLatencySpan{xevent.TimestampPs(), xevent.EndTimestampPs()});
-          if (!inserted) {
-            it->second.start_ps =
-                std::min(it->second.start_ps, xevent.TimestampPs());
-            it->second.end_ps =
-                std::max(it->second.end_ps, xevent.EndTimestampPs());
-          }
-          if (kernel_launch.has_value()) {
-            kernel_launch->set_kernel_name(xevent.Name());
-            kernel_launch->set_duration_us(
-                static_cast<double>(xevent.DurationPs()) / 1e6);
-            it->second.kernel_launches.emplace_back(xevent.TimestampPs(),
-                                                    *std::move(kernel_launch));
-          }
-        });
+      std::string module_key = hlo_module_name.value();
+      if (program_id.has_value()) {
+        module_key = tsl::profiler::HloModuleNameWithProgramId(
+            hlo_module_name.value(), program_id.value());
+      }
+      // Record the cost under the name that the scheduler uses.
+      std::string key = hlo_name.value();
+      if (auto it = hlo_module_info.find(module_key);
+          it != hlo_module_info.end()) {
+        const HloModuleInfo& info = it->second;
+        if (auto name_it = info.scheduling_names.find(key);
+            name_it != info.scheduling_names.end()) {
+          key = name_it->second;
+        }
+        if (info.fingerprint.has_value()) {
+          key = FingerprintedCostName(*info.fingerprint, key);
+        } else {
+          modules_without_fingerprint->insert(module_key);
+        }
+      } else {
+        modules_without_fingerprint->insert(module_key);
+      }
+      // Store the enclosing [start, end] range for device activity with
+      // this fingerprint + name + scope_id. This ensures that ops that
+      // produce >1 activity fragment are accounted for properly, as the
+      // fragments will share a scope_id but separate instances of the op
+      // will not. If there is no scope_range_id, use the timestamp as a
+      // ~unique key to disable merging spans.
+      auto [it, inserted] = hlo_latency_info->try_emplace(
+          HloOpInstance{key, scope_range_id.value_or(xevent.TimestampPs())},
+          HloLatencySpan{xevent.TimestampPs(), xevent.EndTimestampPs()});
+      if (!inserted) {
+        it->second.start_ps =
+            std::min(it->second.start_ps, xevent.TimestampPs());
+        it->second.end_ps =
+            std::max(it->second.end_ps, xevent.EndTimestampPs());
+      }
+      if (has_details) {
+        *has_kernel_details = true;
+        if (!kernel_launch.has_value()) {
+          it->second.has_unparsed_kernel = true;
+        }
+      }
+      if (kernel_launch.has_value()) {
+        kernel_launch->set_kernel_name(xevent.Name());
+        kernel_launch->set_duration_us(
+            static_cast<double>(xevent.DurationPs()) / 1e6);
+        it->second.kernel_launches.emplace_back(xevent.TimestampPs(),
+                                                *std::move(kernel_launch));
+      }
+    });
   });
 }
 
@@ -301,10 +323,13 @@ absl::Status ConvertXplaneToProfiledInstructionsProto(
     // Go over each device plane; hlo_latency_info is per-host to avoid
     // assuming scope_range_id is unique across hosts.
     absl::flat_hash_map<HloOpInstance, HloLatencySpan> hlo_latency_info;
+    // Whether the host's profile records kernel details, which profiles made
+    // before they were recorded do not.
+    bool has_kernel_details = false;
     for (const XPlane* device_plane : device_planes) {
       XPlaneVisitor xplane = CreateTfXPlaneVisitor(device_plane);
       GetXPlaneLatencyInfo(xplane, hlo_module_info, &hlo_latency_info,
-                           &modules_without_fingerprint);
+                           &modules_without_fingerprint, &has_kernel_details);
     }
     // Visit executions in time order so that each instruction's kernels are
     // recorded in the order they were first launched.
@@ -313,13 +338,21 @@ absl::Status ConvertXplaneToProfiledInstructionsProto(
     for (auto& [key, span] : hlo_latency_info) {
       spans.emplace_back(&key, &span);
     }
-    absl::c_stable_sort(spans, [](const auto& a, const auto& b) {
-      return a.second->start_ps < b.second->start_ps;
+    // Break ties on the end time and then on the map key, which is unique, so
+    // that the order does not depend on the iteration order of
+    // `hlo_latency_info`.
+    absl::c_sort(spans, [](const auto& a, const auto& b) {
+      return std::tie(a.second->start_ps, a.second->end_ps,
+                      a.first->name_and_fingerprint, a.first->instance_id) <
+             std::tie(b.second->start_ps, b.second->end_ps,
+                      b.first->name_and_fingerprint, b.first->instance_id);
     });
     for (auto& [key, span] : spans) {
       SumAndTotal& stats = duration_stats[key->name_and_fingerprint];
       stats.sum += static_cast<double>(span->end_ps - span->start_ps) / 1e6;
       ++stats.total;
+      stats.kernels_recorded |= has_kernel_details;
+      stats.has_unparsed_kernel |= span->has_unparsed_kernel;
       // Kernels on different streams are visited line by line; add them in
       // launch order.
       absl::c_stable_sort(
@@ -350,6 +383,11 @@ absl::Status ConvertXplaneToProfiledInstructionsProto(
           stats.kernels.Build([&](absl::Span<const double> durations_us) {
             return absl::c_accumulate(durations_us, 0.0) / stats.total;
           }));
+    } else if (stats.kernels_recorded && !stats.has_unparsed_kernel) {
+      // The instruction launched no kernels. Record that,
+      // so that it is not mistaken for a profile without kernel details.
+      cost->mutable_platform_specific_info()->PackFrom(
+          GpuInstructionKernelsProto());
     }
   }
 

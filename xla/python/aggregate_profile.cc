@@ -15,8 +15,11 @@ limitations under the License.
 
 #include "xla/python/aggregate_profile.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -45,6 +48,11 @@ double Percentile(std::vector<double> values, int percentile) {
 struct PlatformSpecificInfo {
   // GPU profiles: the kernels from all profiles.
   profiler::GpuKernelCollector gpu_kernels;
+  // The number of profiles that recorded the kernels of the instruction. A
+  // kernel missing from some of them did not launch there and counts as 0 us.
+  // Profiles that recorded no kernels, e.g. ones made before kernels were
+  // recorded, are not counted.
+  int64_t num_gpu_profiles = 0;
   // Other platforms: the first value seen.
   std::optional<google::protobuf::Any> other;
 };
@@ -56,6 +64,7 @@ void AddPlatformSpecificInfo(const google::protobuf::Any& info,
   if (info.Is<profiler::GpuInstructionKernelsProto>()) {
     profiler::GpuInstructionKernelsProto kernels;
     if (info.UnpackTo(&kernels)) {
+      ++merged->num_gpu_profiles;
       for (const profiler::GpuKernelLaunchProto& kernel : kernels.kernels()) {
         merged->gpu_kernels.Add(kernel);
       }
@@ -97,12 +106,18 @@ void AggregateProfiledInstructionsProto(
     if (it == platform_specific_info.end()) {
       continue;
     }
-    if (!it->second.gpu_kernels.empty()) {
+    if (it->second.num_gpu_profiles > 0) {
       // GPU profiles: like the cost, each kernel's duration is the percentile
-      // across profiles.
+      // across the profiles that recorded the instruction's kernels, with 0 us
+      // for those in which the kernel did not launch.
+      const int64_t num_gpu_profiles = it->second.num_gpu_profiles;
       cost->mutable_platform_specific_info()->PackFrom(
           it->second.gpu_kernels.Build([&](absl::Span<const double> durations) {
-            return Percentile({durations.begin(), durations.end()}, percentile);
+            std::vector<double> values(durations.begin(), durations.end());
+            if (values.size() < static_cast<size_t>(num_gpu_profiles)) {
+              values.resize(num_gpu_profiles, 0.0);
+            }
+            return Percentile(std::move(values), percentile);
           }));
     } else if (it->second.other.has_value()) {
       *cost->mutable_platform_specific_info() = *it->second.other;

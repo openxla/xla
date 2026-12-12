@@ -550,8 +550,36 @@ TEST(XplaneToProfiledInstructionsProtoTest, RecordsKernelLaunches) {
   EXPECT_EQ(fusion->kernels(1).duration_us(), 3);
   EXPECT_EQ(fusion->kernels(1).num_blocks(), 1);
 
-  EXPECT_FALSE(costs["copy"].has_platform_specific_info());
+  // The profile records kernel details, so an instruction without kernels
+  // launched none.
+  std::optional<GpuInstructionKernelsProto> copy = KernelsOf(costs["copy"]);
+  ASSERT_TRUE(copy.has_value());
+  EXPECT_EQ(copy->kernels_size(), 0);
+  // Unknown rather than none.
   EXPECT_FALSE(costs["broken"].has_platform_specific_info());
+}
+
+TEST(XplaneToProfiledInstructionsProtoTest,
+     RecordsNoKernelsWithoutKernelDetails) {
+  XSpace xspace;
+  XPlaneBuilder device_plane(xspace.add_planes());
+  device_plane.SetName(GpuPlaneName(0));
+  XLineBuilder stream = device_plane.GetOrCreateLine(30);
+  stream.SetName("gpu stream 1");
+  // A profile made before kernel details were recorded.
+  AddDeviceEvent(device_plane, stream, "gemm", "nvjet", GetUniqueId(), 100000,
+                 10000, std::nullopt);
+  AddDeviceEvent(device_plane, stream, "copy", "MemcpyD2D", GetUniqueId(),
+                 200000, 1000, std::nullopt);
+
+  tensorflow::profiler::ProfiledInstructionsProto profile_proto;
+  ASSERT_THAT(
+      ConvertXplaneToProfiledInstructionsProto({xspace}, &profile_proto),
+      IsOk());
+  ASSERT_EQ(profile_proto.costs_size(), 2);
+  for (const InstructionCost& cost : profile_proto.costs()) {
+    EXPECT_FALSE(cost.has_platform_specific_info()) << cost.name();
+  }
 }
 
 TEST(XplaneToProfiledInstructionsProtoTest,
@@ -588,7 +616,9 @@ TEST(XplaneToProfiledInstructionsProtoTest,
   ASSERT_TRUE(fusion.has_value());
   ASSERT_EQ(fusion->kernels_size(), 2);
   EXPECT_EQ(fusion->kernels(0).kernel_name(), "wide");
+  EXPECT_DOUBLE_EQ(fusion->kernels(0).duration_us(), 1.0 / 17);
   EXPECT_EQ(fusion->kernels(1).kernel_name(), "reduce");
+  EXPECT_DOUBLE_EQ(fusion->kernels(1).duration_us(), 1);
 }
 
 }  // namespace
