@@ -591,6 +591,53 @@ TEST(XplaneToProfiledInstructionsProtoTest,
 }
 
 TEST(XplaneToProfiledInstructionsProtoTest,
+     RecordsNoKernelsIfAHostLacksKernelDetails) {
+  constexpr absl::string_view kDetails =
+      "regs:32 static_shared:0 dynamic_shared:0 grid:1,1,1 block:128,1,1 "
+      "occ_pct:100";
+  // Returns a host's profile in which "gemm" runs `kernel` for 10 us, and
+  // "copy" launches no kernel.
+  auto host = [&](std::optional<absl::string_view> details) {
+    XSpace xspace;
+    XPlaneBuilder device_plane(xspace.add_planes());
+    device_plane.SetName(GpuPlaneName(0));
+    XLineBuilder stream = device_plane.GetOrCreateLine(30);
+    stream.SetName("gpu stream 1");
+    AddDeviceEvent(device_plane, stream, "gemm", "nvjet", GetUniqueId(), 100000,
+                   10000, details);
+    AddDeviceEvent(device_plane, stream, "copy", "MemcpyD2D", GetUniqueId(),
+                   200000, 1000, std::nullopt);
+    return xspace;
+  };
+
+  // With a host that does not record kernel details, the kernels of its
+  // executions are unknown rather than none.
+  tensorflow::profiler::ProfiledInstructionsProto mixed;
+  ASSERT_THAT(ConvertXplaneToProfiledInstructionsProto(
+                  {host(kDetails), host(std::nullopt)}, &mixed),
+              IsOk());
+  ASSERT_EQ(mixed.costs_size(), 2);
+  for (const InstructionCost& cost : mixed.costs()) {
+    EXPECT_FALSE(cost.has_platform_specific_info()) << cost.name();
+  }
+
+  // With all hosts recording them, they are kept.
+  tensorflow::profiler::ProfiledInstructionsProto recorded;
+  ASSERT_THAT(ConvertXplaneToProfiledInstructionsProto(
+                  {host(kDetails), host(kDetails)}, &recorded),
+              IsOk());
+  absl::flat_hash_map<std::string, InstructionCost> costs =
+      CostsByName(recorded);
+  std::optional<GpuInstructionKernelsProto> gemm = KernelsOf(costs["gemm"]);
+  ASSERT_TRUE(gemm.has_value());
+  ASSERT_EQ(gemm->kernels_size(), 1);
+  EXPECT_EQ(gemm->kernels(0).duration_us(), 10);
+  std::optional<GpuInstructionKernelsProto> copy = KernelsOf(costs["copy"]);
+  ASSERT_TRUE(copy.has_value());
+  EXPECT_EQ(copy->kernels_size(), 0);
+}
+
+TEST(XplaneToProfiledInstructionsProtoTest,
      KeepsKernelLaunchOrderAcrossOverlappingExecutions) {
   XSpace xspace;
   XPlaneBuilder device_plane(xspace.add_planes());

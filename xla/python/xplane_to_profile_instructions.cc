@@ -111,9 +111,9 @@ struct SumAndTotal {
   double sum = 0.0;
   int64_t total = 0;
   GpuKernelCollector kernels;
-  // Whether the instruction ran on a host whose profile records kernel
-  // details, so that no kernels in `kernels` means it launched none.
-  bool kernels_recorded = false;
+  // Whether some execution ran on a host whose profile does not record kernel
+  // details, so its kernels are unknown.
+  bool has_unrecorded_execution = false;
   // Whether some execution launched a kernel whose details could not be
   // parsed, so `kernels` is incomplete.
   bool has_unparsed_kernel = false;
@@ -363,7 +363,7 @@ absl::Status ConvertXplaneToProfiledInstructionsProto(
       SumAndTotal& stats = duration_stats[key->name_and_fingerprint];
       stats.sum += static_cast<double>(span->end_ps - span->start_ps) / 1e6;
       ++stats.total;
-      stats.kernels_recorded |= has_kernel_details;
+      stats.has_unrecorded_execution |= !has_kernel_details;
       stats.has_unparsed_kernel |= span->has_unparsed_kernel;
       auto& launches = kernel_launches[key->name_and_fingerprint];
       for (const auto& [start_ps, launch] : span->kernel_launches) {
@@ -394,7 +394,7 @@ absl::Status ConvertXplaneToProfiledInstructionsProto(
     auto* cost = profiled_instructions_proto->add_costs();
     cost->set_name(name);
     cost->set_cost_us(stats.sum / stats.total);
-    if (stats.has_unparsed_kernel || !stats.kernels_recorded) {
+    if (stats.has_unparsed_kernel || stats.has_unrecorded_execution) {
       // The kernels are incomplete or unknown; an incomplete list would be
       // taken for a complete one.
       continue;
