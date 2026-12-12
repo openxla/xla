@@ -15,13 +15,10 @@ limitations under the License.
 
 #include "xla/stream_executor/cuda/cub_scan_kernel_cuda.h"
 
-#include <cstddef>
 #include <cstdint>
-#include <memory>
 
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
-#include "absl/status/statusor.h"
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/ffi/ffi.h"
@@ -29,7 +26,6 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 XLA_FFI_REGISTER_ENUM_ATTR_DECODING(stream_executor::cuda::CubScanKind);
-XLA_FFI_REGISTER_ENUM_ATTR_DECODING(xla::PrimitiveType);
 
 namespace stream_executor::cuda {
 
@@ -49,20 +45,6 @@ absl::Status CubScanLaunchKernelFfiHandler(
       d_in.element_type(), d_temp_storage->untyped_data(),
       d_temp_storage->size_bytes(), d_in.untyped_data(), d_out->untyped_data(),
       vector_length, row_length, column_length, kind, is_reverse, stream);
-}
-
-absl::StatusOr<std::unique_ptr<int64_t>> CubScanGetScratchSizeFfiHandler(
-    xla::PrimitiveType element_type, int64_t vector_length, int64_t row_length,
-    int64_t column_length, CubScanKind kind, bool is_reverse) {
-  ABSL_ASSIGN_OR_RETURN(
-      size_t temp_bytes,
-      CubScanGetScratchSize(element_type, vector_length, row_length,
-                            column_length, kind, is_reverse));
-  return std::make_unique<int64_t>(temp_bytes);
-}
-
-absl::Status CubScanDummyExecuteFfiHandler() {
-  return absl::InternalError("Dummy execute handler should not be called");
 }
 
 }  // namespace
@@ -85,23 +67,5 @@ XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(),
                          {/*instantiate=*/nullptr, /*prepare=*/nullptr,
                           /*initialize=*/nullptr,
                           /*.execute=*/kCubScanExecute});
-
-XLA_FFI_DEFINE_HANDLER(kCubScanInstantiate, CubScanGetScratchSizeFfiHandler,
-                       ffi::Ffi::BindInstantiate()
-                           .Attr<xla::PrimitiveType>("element_type")
-                           .Attr<int64_t>("vector_length")
-                           .Attr<int64_t>("row_length")
-                           .Attr<int64_t>("column_length")
-                           .Attr<CubScanKind>("kind")
-                           .Attr<bool>("is_reverse"));
-
-XLA_FFI_DEFINE_HANDLER(kCubScanDummyExecute, CubScanDummyExecuteFfiHandler,
-                       ffi::Ffi::Bind());
-
-XLA_FFI_REGISTER_HANDLER(
-    ffi::GetXlaFfiApi(),
-    xla::gpu::kCubDeviceScanUnassignedScratchSizeTarget.data(), "CUDA",
-    {/*.instantiate=*/kCubScanInstantiate, /*prepare=*/nullptr,
-     /*initialize=*/nullptr, /*execute=*/kCubScanDummyExecute});
 
 }  // namespace stream_executor::cuda
