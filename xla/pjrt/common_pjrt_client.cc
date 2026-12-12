@@ -6436,8 +6436,9 @@ CommonPjRtBufferImpl::AcquireExternalReference() {
     }
 
     absl::Status WaitUntilBufferReadyOnStream(std::intptr_t stream) override {
-      return external_reference_.buffer()->WaitUntilBufferReadyOnStream(
-          raw_buffer_->memory_space(), stream);
+      return external_reference_.parent()
+          ->WaitUntilExternalReferenceReadyOnStream(
+              external_reference_, raw_buffer_->memory_space(), stream);
     }
 
     ~ScopedHoldAsExternalReference() override = default;
@@ -6777,6 +6778,7 @@ CommonPjRtBufferImpl::DonateWithControlDependency(Future<> dependency) {
 
 Future<> CommonPjRtBufferImpl::GetReadyFuture() {
   absl::MutexLock lock(mu_);
+  WaitForOutstandingDonationHold();
   if (!device_buffer()) {
     return Future<>(InvalidArgument(
         "GetReadyFuture() called on deleted or donated buffer"));
