@@ -1701,107 +1701,208 @@ HloInstruction* CreateZero(HloComputation* comp, const Shape& shape,
   return zero_constant;
 }
 
-// In a nested loop structure, this calculates the final value of the outer loop
-// induction variable without executing the inner loop. It determines the total
-// number of iterations by computing the ceiling of the distance to the bound
-// i.e.((bound - start + step - 1) / step). It guards against negative
-// iterations by forcing the count to zero if the starting value is already past
-// the bound. Finally, it projects the end state using the formula: final_value
-// = start + (iters * step).
-HloInstruction* ProjectNestedLoopCounter(
-    HloInstruction* inner_while, int64_t t_idx, HloInstruction* loop_param,
-    HloComputation::Builder& body_builder) {
-  const Shape& shape = inner_while->shape().tuple_shapes(t_idx);
-  // Only project scalar integers.
-  if (!ShapeUtil::IsEffectiveScalar(shape) ||
-      !primitive_util::IsIntegralType(shape.element_type())) {
-    return nullptr;
-  }
-
-  int64_t bound_val = 0;
-  int64_t step_val = 0;
-  bool found = false;
-  auto parsed = PatternMatchParseWhileLoop(inner_while);
-  if (parsed && parsed->static_while_loop &&
-      parsed->static_while_loop->induction_var_index == t_idx) {
-    bound_val = parsed->static_while_loop->loop_bound;
-    step_val = parsed->static_while_loop->step_size;
-    found = true;
-  } else {
-    HloInstruction* cond_root =
-        inner_while->while_condition()->root_instruction();
-    if (cond_root->opcode() == HloOpcode::kCompare &&
-        cond_root->operand(1)->opcode() == HloOpcode::kConstant) {
-      std::optional<int64_t> bound =
-          cond_root->operand(1)->literal().GetFirstInteger();
-      if (bound.has_value()) {
-        bound_val = *bound;
-        HloInstruction* update =
-            inner_while->while_body()->root_instruction()->mutable_operand(
-                t_idx);
-        // Look through GTE(Tuple) if necessary for the update
-        while (update->opcode() == HloOpcode::kGetTupleElement &&
-               update->operand(0)->opcode() == HloOpcode::kTuple) {
-          update = update->mutable_operand(0)->mutable_operand(
-              update->tuple_index());
-        }
-        if (update->opcode() == HloOpcode::kAdd &&
-            update->operand(1)->opcode() == HloOpcode::kConstant) {
-          std::optional<int64_t> step =
-              update->operand(1)->literal().GetFirstInteger();
-          if (step.has_value()) {
-            step_val = *step;
-            found = true;
-          }
-        }
-      }
+const HloInstruction* UnwrapTupleGteAndCopy(const HloInstruction* instr) {
+  while (true) {
+    if (instr->opcode() == HloOpcode::kCopy) {
+      instr = instr->operand(0);
+    } else if (instr->opcode() == HloOpcode::kGetTupleElement &&
+               instr->operand(0)->opcode() == HloOpcode::kTuple) {
+      instr = instr->operand(0)->operand(instr->tuple_index());
+    } else {
+      return instr;
     }
   }
-  if (!found || step_val <= 0) {
+}
+
+bool IsParamTupleElement(const HloInstruction* instr,
+                         const HloInstruction* param, int64_t tuple_index) {
+  return instr->opcode() == HloOpcode::kGetTupleElement &&
+         instr->operand(0) == param && instr->tuple_index() == tuple_index;
+}
+
+// Projects the final value of tuple element `t_idx` of `inner_while` in
+// `body_builder` without depending on `inner_while`. Matches rank-0 scalar
+// integer induction variables tested by `k < bound` (or `bound > k`) and
+// updated by `k + step` (or `step + k`) for constant `bound` and `step > 0`
+// where `k + step` cannot wrap past the type's maximum value.
+HloInstruction* ProjectNestedLoopCounter(
+    HloInstruction* inner_while, int64_t t_idx,
+    HloComputation::Builder& body_builder) {
+  if (!inner_while->shape().IsTuple() || t_idx < 0 ||
+      t_idx >= inner_while->shape().tuple_shapes().size()) {
+    return nullptr;
+  }
+  const Shape& shape = inner_while->shape().tuple_shapes(t_idx);
+  // Only project rank-0 scalar integer counters.
+  if (!ShapeUtil::IsScalar(shape) ||
+      !IsSupportedLoopIndexType(shape.element_type())) {
     return nullptr;
   }
 
-  auto bound_literal = CreateLiteralOfShape(shape, bound_val);
-  auto step_literal = CreateLiteralOfShape(shape, step_val);
-  auto step_m1_literal = CreateLiteralOfShape(shape, step_val - 1);
-  auto zero_literal = CreateLiteralOfShape(shape, 0);
-
-  if (!bound_literal.has_value() || !step_literal.has_value() ||
-      !step_m1_literal.has_value() || !zero_literal.has_value()) {
+  HloInstruction* inner_init = inner_while->mutable_operand(0);
+  if (inner_init->opcode() != HloOpcode::kTuple ||
+      t_idx >= inner_init->operand_count()) {
+    return nullptr;
+  }
+  HloInstruction* i_start = inner_init->mutable_operand(t_idx);
+  if (!ShapeUtil::Compatible(i_start->shape(), shape)) {
     return nullptr;
   }
 
-  HloInstruction* i_start = body_builder.AddInstruction(
-      HloInstruction::CreateGetTupleElement(shape, loop_param, t_idx));
+  const HloComputation* inner_cond = inner_while->while_condition();
+  const HloComputation* inner_body = inner_while->while_body();
+  if (inner_cond->num_parameters() != 1 || inner_body->num_parameters() != 1) {
+    return nullptr;
+  }
+
+  const HloInstruction* cond_param = inner_cond->parameter_instruction(0);
+  const HloInstruction* cond_root =
+      UnwrapTupleGteAndCopy(inner_cond->root_instruction());
+  if (cond_root->opcode() != HloOpcode::kCompare) {
+    return nullptr;
+  }
+  const HloInstruction* cond_lhs = UnwrapTupleGteAndCopy(cond_root->operand(0));
+  const HloInstruction* cond_rhs = UnwrapTupleGteAndCopy(cond_root->operand(1));
+  const HloInstruction* bound_instr = nullptr;
+  if (cond_root->comparison_direction() == ComparisonDirection::kLt &&
+      IsParamTupleElement(cond_lhs, cond_param, t_idx) &&
+      cond_rhs->opcode() == HloOpcode::kConstant) {
+    bound_instr = cond_rhs;
+  } else if (cond_root->comparison_direction() == ComparisonDirection::kGt &&
+             cond_lhs->opcode() == HloOpcode::kConstant &&
+             IsParamTupleElement(cond_rhs, cond_param, t_idx)) {
+    bound_instr = cond_lhs;
+  } else {
+    return nullptr;
+  }
+  if (!ShapeUtil::IsScalar(bound_instr->shape()) ||
+      bound_instr->shape().element_type() != shape.element_type()) {
+    return nullptr;
+  }
+  std::optional<int64_t> bound = bound_instr->literal().GetFirstInteger();
+  if (!bound.has_value()) {
+    return nullptr;
+  }
+
+  const HloInstruction* body_param = inner_body->parameter_instruction(0);
+  const HloInstruction* body_root = inner_body->root_instruction();
+  if (body_root->opcode() != HloOpcode::kTuple ||
+      t_idx >= body_root->operand_count()) {
+    return nullptr;
+  }
+  const HloInstruction* update =
+      UnwrapTupleGteAndCopy(body_root->operand(t_idx));
+  if (update->opcode() != HloOpcode::kAdd) {
+    return nullptr;
+  }
+  const HloInstruction* update_lhs = UnwrapTupleGteAndCopy(update->operand(0));
+  const HloInstruction* update_rhs = UnwrapTupleGteAndCopy(update->operand(1));
+  const HloInstruction* step_instr = nullptr;
+  if (IsParamTupleElement(update_lhs, body_param, t_idx) &&
+      update_rhs->opcode() == HloOpcode::kConstant) {
+    step_instr = update_rhs;
+  } else if (IsParamTupleElement(update_rhs, body_param, t_idx) &&
+             update_lhs->opcode() == HloOpcode::kConstant) {
+    step_instr = update_lhs;
+  } else {
+    return nullptr;
+  }
+  if (!ShapeUtil::IsScalar(step_instr->shape()) ||
+      step_instr->shape().element_type() != shape.element_type()) {
+    return nullptr;
+  }
+  std::optional<int64_t> step = step_instr->literal().GetFirstInteger();
+  if (!step.has_value() || *step <= 0) {
+    return nullptr;
+  }
+
+  const int64_t bound_val = *bound;
+  const int64_t step_val = *step;
+
+  // Ensure `k + step` cannot wrap past the type's maximum value when
+  // `k < bound` (i.e. `bound - 1 + step <= max(T)`). This also guarantees
+  // that the unsigned width-W projection arithmetic below cannot overflow.
+  const absl::int128 type_max = primitive_util::IntegralTypeSwitch(
+      [](auto kType) -> absl::int128 {
+        using NativeT = primitive_util::NativeTypeOf<kType>;
+        return static_cast<absl::int128>(std::numeric_limits<NativeT>::max());
+      },
+      shape.element_type());
+  if (static_cast<absl::int128>(bound_val) + (step_val - 1) > type_max) {
+    return nullptr;
+  }
+
+  std::optional<Literal> bound_literal = CreateLiteralOfShape(shape, bound_val);
+  if (!bound_literal.has_value()) {
+    return nullptr;
+  }
+
+  if (step_val == 1) {
+    HloInstruction* bound_hlo = body_builder.AddInstruction(
+        HloInstruction::CreateConstant(std::move(*bound_literal)));
+    return body_builder.AddInstruction(HloInstruction::CreateBinary(
+        shape, HloOpcode::kMaximum, i_start, bound_hlo));
+  }
+
+  // Perform distance/ceiling arithmetic in the matching-width unsigned type so
+  // `bound - i_start + (step - 1)` cannot overflow for negative signed starts.
+  const PrimitiveType unsigned_type =
+      primitive_util::UnsignedIntegralTypeForBitWidth(
+          primitive_util::BitWidth(shape.element_type()));
+  const Shape unsigned_shape = ShapeUtil::MakeShape(unsigned_type, {});
+  std::optional<Literal> step_literal =
+      CreateLiteralOfShape(unsigned_shape, step_val);
+  std::optional<Literal> step_m1_literal =
+      CreateLiteralOfShape(unsigned_shape, step_val - 1);
+  if (!step_literal.has_value() || !step_m1_literal.has_value()) {
+    return nullptr;
+  }
+
   HloInstruction* bound_hlo = body_builder.AddInstruction(
       HloInstruction::CreateConstant(std::move(*bound_literal)));
-  HloInstruction* step_hlo = body_builder.AddInstruction(
-      HloInstruction::CreateConstant(std::move(*step_literal)));
-  HloInstruction* zero_hlo = body_builder.AddInstruction(
-      HloInstruction::CreateConstant(std::move(*zero_literal)));
-
-  HloInstruction* diff =
-      body_builder.AddInstruction(HloInstruction::CreateBinary(
-          shape, HloOpcode::kSubtract, bound_hlo, i_start));
-  HloInstruction* dividend =
-      body_builder.AddInstruction(HloInstruction::CreateBinary(
-          shape, HloOpcode::kAdd, diff,
-          body_builder.AddInstruction(
-              HloInstruction::CreateConstant(std::move(*step_m1_literal)))));
-  HloInstruction* iteration_count =
-      body_builder.AddInstruction(HloInstruction::CreateBinary(
-          shape, HloOpcode::kDivide, dividend, step_hlo));
 
   HloInstruction* past_bound = body_builder.AddInstruction(
       HloInstruction::CreateCompare(ShapeUtil::MakeShape(PRED, {}), i_start,
                                     bound_hlo, ComparisonDirection::kGe));
-  iteration_count = body_builder.AddInstruction(HloInstruction::CreateTernary(
-      shape, HloOpcode::kSelect, past_bound, zero_hlo, iteration_count));
 
-  return body_builder.AddInstruction(HloInstruction::CreateBinary(
-      shape, HloOpcode::kAdd, i_start,
+  HloInstruction* i_start_u = i_start;
+  HloInstruction* bound_u = bound_hlo;
+  if (unsigned_type != shape.element_type()) {
+    i_start_u = body_builder.AddInstruction(
+        HloInstruction::CreateConvert(unsigned_shape, i_start));
+    bound_u = body_builder.AddInstruction(
+        HloInstruction::CreateConvert(unsigned_shape, bound_hlo));
+  }
+
+  HloInstruction* step_u = body_builder.AddInstruction(
+      HloInstruction::CreateConstant(std::move(*step_literal)));
+  HloInstruction* step_m1_u = body_builder.AddInstruction(
+      HloInstruction::CreateConstant(std::move(*step_m1_literal)));
+
+  HloInstruction* diff_u =
       body_builder.AddInstruction(HloInstruction::CreateBinary(
-          shape, HloOpcode::kMultiply, iteration_count, step_hlo))));
+          unsigned_shape, HloOpcode::kSubtract, bound_u, i_start_u));
+  HloInstruction* dividend_u =
+      body_builder.AddInstruction(HloInstruction::CreateBinary(
+          unsigned_shape, HloOpcode::kAdd, diff_u, step_m1_u));
+  HloInstruction* iteration_count_u =
+      body_builder.AddInstruction(HloInstruction::CreateBinary(
+          unsigned_shape, HloOpcode::kDivide, dividend_u, step_u));
+  HloInstruction* delta_u =
+      body_builder.AddInstruction(HloInstruction::CreateBinary(
+          unsigned_shape, HloOpcode::kMultiply, iteration_count_u, step_u));
+  HloInstruction* projected_u =
+      body_builder.AddInstruction(HloInstruction::CreateBinary(
+          unsigned_shape, HloOpcode::kAdd, i_start_u, delta_u));
+
+  HloInstruction* projected = projected_u;
+  if (unsigned_type != shape.element_type()) {
+    projected = body_builder.AddInstruction(
+        HloInstruction::CreateConvert(shape, projected_u));
+  }
+
+  return body_builder.AddInstruction(HloInstruction::CreateTernary(
+      shape, HloOpcode::kSelect, past_bound, i_start, projected));
 }
 
 }  // namespace
@@ -3283,20 +3384,19 @@ static absl::StatusOr<HloInstruction*> TransformLoopBackward(
       auto new_operands =
           MapNewOperands(instr->operands(), while_body_replacement_map);
       if (instr->opcode() == HloOpcode::kGetTupleElement &&
-          instr->operand(0)->opcode() == HloOpcode::kWhile) {
-        cloned_instr = ProjectNestedLoopCounter(instr->mutable_operand(0),
-                                                instr->tuple_index(),
-                                                new_loop_param, body_builder);
+          new_operands[0]->opcode() == HloOpcode::kWhile) {
+        cloned_instr = ProjectNestedLoopCounter(
+            new_operands[0], instr->tuple_index(), body_builder);
       }
 
       if (cloned_instr == nullptr) {
         cloned_instr = body_builder.AddInstruction(
             instr->CloneWithNewOperands(instr->shape(), new_operands));
-        ABSL_RETURN_IF_ERROR(UpdateControlDependencies(
-            instr, cloned_instr, while_body_replacement_map));
         UpdateInstructionChannelId(cloned_instr, next_channel_id,
                                    update_collective_channel_id);
       }
+      ABSL_RETURN_IF_ERROR(UpdateControlDependencies(
+          instr, cloned_instr, while_body_replacement_map));
     }
     if (it != collective_to_move_map.end()) {
       const int64_t tuple_idx =

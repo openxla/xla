@@ -1251,6 +1251,7 @@ xla_cc_test(
     deps = [
         ":collective_pipeliner",
         ":collective_pipeliner_utils",
+        "//xla:literal",
         "//xla:literal_util",
         "//xla:side_effect_util",
         "//xla:util",
@@ -1258,6 +1259,7 @@ xla_cc_test(
         "//xla/hlo/analysis:alias_info",
         "//xla/hlo/analysis:hlo_alias_analysis",
         "//xla/hlo/analysis:hlo_reachability",
+        "//xla/hlo/evaluator:hlo_evaluator",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/parser:hlo_parser",
         "//xla/hlo/pass:hlo_pass",
@@ -1277,6 +1279,7 @@ xla_cc_test(
         "//xla/service:scheduling_annotations_util",
         "//xla/tsl/platform:logging",
         "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
