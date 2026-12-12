@@ -39,6 +39,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
+#include "third_party/gloop/util/gtl/c_memset.h"
 #include "xla/overflow_util.h"
 #include "xla/permutation_util.h"
 #include "xla/types.h"
@@ -817,7 +818,7 @@ class Array {
 
     absl::InlinedVector<size_t, 8> dst_value_index_stack(num_dims);
     absl::InlinedVector<size_t, 8> src_indexes(num_dims);
-    std::memset(src_indexes.data(), 0, num_dims * sizeof(size_t));
+    gtl::c_memset_n(src_indexes, 0, num_dims * sizeof(size_t));
     const size_t src_value_index_end = num_array_elements - 1;
     size_t dst_value_index = 0;
     for (size_t src_value_index = 0;; ++src_value_index) {

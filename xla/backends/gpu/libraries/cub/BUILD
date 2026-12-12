@@ -233,6 +233,7 @@ xla_test(
         ":cub_sort_planner",
         ":cub_sort_policy",
         ":cub_sort_types",
+        "//third_party/gloop/util/gtl:c_memcpy",
         "//xla:types",
         "//xla:util",
         "//xla:xla_data_proto_cc",
