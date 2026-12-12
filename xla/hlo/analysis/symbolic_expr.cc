@@ -48,12 +48,40 @@ limitations under the License.
 namespace xla {
 namespace {
 
-uint64_t GetLargestKnownDivisor(SymbolicExpr expr);
+using DivisorCache = llvm::DenseMap<SymbolicExpr, uint64_t>;
+
+uint64_t GetLargestKnownDivisor(SymbolicExpr expr, DivisorCache& cache);
 
 // Returns the absolute value of n as a uint64_t. This is safe for
 // n = std::numeric_limits<int64_t>::min().
 uint64_t SafeAbs(int64_t n) {
   return n < 0 ? -static_cast<uint64_t>(n) : static_cast<uint64_t>(n);
+}
+
+int64_t EvaluateBinaryOp(SymbolicExprType type, int64_t lhs_value,
+                         int64_t rhs_value) {
+  switch (type) {
+    case SymbolicExprType::kAdd:
+      return lhs_value + rhs_value;
+    case SymbolicExprType::kMul:
+      return lhs_value * rhs_value;
+    case SymbolicExprType::kFloorDiv:
+      return llvm::divideFloorSigned(lhs_value, rhs_value);
+    case SymbolicExprType::kCeilDiv:
+      return llvm::divideCeilSigned(lhs_value, rhs_value);
+    case SymbolicExprType::kMod: {
+      CHECK_NE(rhs_value, 0);
+      // C++'s '%' can be negative. A true modulo is always non-negative.
+      int64_t rem = lhs_value % rhs_value;
+      return rem < 0 ? rem + std::abs(rhs_value) : rem;
+    }
+    case SymbolicExprType::kMax:
+      return std::max(lhs_value, rhs_value);
+    case SymbolicExprType::kMin:
+      return std::min(lhs_value, rhs_value);
+    default:
+      LOG(FATAL) << "Evaluate not implemented for this expression type.";
+  }
 }
 
 // Returns {BASE, COEFF}, where expr is equivalent to BASE * COEFF.
@@ -400,7 +428,9 @@ SymbolicExpr CanonicalizeFloorDiv(SymbolicExpr lhs, SymbolicExpr rhs) {
         const_val = lhs.GetLHS().GetValue();
         other = lhs.GetRHS();
       }
-      if (uint64_t const_d = GetLargestKnownDivisor(other); const_d > 1) {
+      DivisorCache divisor_cache;
+      if (uint64_t const_d = GetLargestKnownDivisor(other, divisor_cache);
+          const_d > 1) {
         int64_t g = std::gcd(const_d, std::abs(divisor));
         int64_t c_div = llvm::divideFloorSigned(const_val, divisor);
         int64_t rem = const_val - c_div * divisor;
@@ -511,46 +541,50 @@ SymbolicExpr CanonicalizeMod(SymbolicExpr lhs, SymbolicExpr rhs) {
   return CreateSymbolicBinaryOp(SymbolicExprType::kMod, lhs, rhs, ctx);
 }
 
-uint64_t GetLargestKnownDivisor(SymbolicExpr expr) {
-  uint64_t lhs_largest = 1;
-  uint64_t rhs_largest = 1;
-  if (expr.IsBinaryOp()) {
-    lhs_largest = GetLargestKnownDivisor(expr.GetLHS());
-    rhs_largest = GetLargestKnownDivisor(expr.GetRHS());
-  }
+uint64_t GetLargestKnownDivisor(SymbolicExpr expr, DivisorCache& cache) {
   switch (expr.GetType()) {
     case SymbolicExprType::kVariable:
       return 1;
     case SymbolicExprType::kConstant:
       return SafeAbs(expr.GetValue());
+    default:
+      break;
+  }
+  if (auto it = cache.find(expr); it != cache.end()) {
+    return it->second;
+  }
+  uint64_t lhs_largest = GetLargestKnownDivisor(expr.GetLHS(), cache);
+  uint64_t result = 1;
+  switch (expr.GetType()) {
     case SymbolicExprType::kAdd:
     case SymbolicExprType::kMod:
     case SymbolicExprType::kMin:
     case SymbolicExprType::kMax:
-      // This is not necessarily correct. For example, (x + 2*x) is clearly
-      // multiple of 3. But this can be solved by canonicalizing the expression
-      // first.
-      return std::gcd(lhs_largest, rhs_largest);
+      // May under-approximate on uncanonicalized sums such as `x + 2*x`.
+      if (lhs_largest != 1) {
+        result =
+            std::gcd(lhs_largest, GetLargestKnownDivisor(expr.GetRHS(), cache));
+      }
+      break;
     case SymbolicExprType::kMul:
-      return lhs_largest * rhs_largest;
+      result = lhs_largest * GetLargestKnownDivisor(expr.GetRHS(), cache);
+      break;
     case SymbolicExprType::kFloorDiv:
     case SymbolicExprType::kCeilDiv: {
       SymbolicExpr rhs = expr.GetRHS();
-      if (rhs.GetType() == SymbolicExprType::kConstant) {
-        int64_t divisor = rhs.GetValue();
-        if (divisor != 0) {
-          uint64_t abs_divisor = SafeAbs(divisor);
-          if (lhs_largest % abs_divisor == 0) {
-            return lhs_largest / abs_divisor;
-          }
+      if (rhs.GetType() == SymbolicExprType::kConstant && rhs.GetValue() != 0) {
+        uint64_t abs_divisor = SafeAbs(rhs.GetValue());
+        if (lhs_largest % abs_divisor == 0) {
+          result = lhs_largest / abs_divisor;
         }
       }
-      return 1;
+      break;
     }
     default:
-      LOG(FATAL) << "Unsupported op_type in GetLargestKnownDivisor: "
-                 << GetBinaryOpString(expr.GetType());
+      LOG(FATAL) << "Unsupported op_type in GetLargestKnownDivisor";
   }
+  cache[expr] = result;
+  return result;
 }
 
 }  // namespace
@@ -626,7 +660,7 @@ int64_t SymbolicExpr::GetValue() const { return impl_->value_; }
 
 bool SymbolicExpr::operator<(const SymbolicExpr& other) const {
   CHECK(*this && other);
-  if (this == &other) {
+  if (*this == other) {
     return false;
   }
   SymbolicExprType lhs_type = GetType();
@@ -683,93 +717,113 @@ std::string SymbolicExpr::ToString(
 
 int64_t SymbolicExpr::Evaluate(
     absl::Span<const int64_t> variable_values) const {
-  int64_t lhs_value = GetLHS() ? GetLHS().Evaluate(variable_values) : 0;
-  int64_t rhs_value = GetRHS() ? GetRHS().Evaluate(variable_values) : 0;
+  llvm::DenseMap<SymbolicExpr, int64_t> cache;
+  return Evaluate(variable_values, cache);
+}
+
+int64_t SymbolicExpr::Evaluate(
+    absl::Span<const int64_t> variable_values,
+    llvm::DenseMap<SymbolicExpr, int64_t>& cache) const {
   switch (GetType()) {
     case SymbolicExprType::kConstant:
       return GetValue();
     case SymbolicExprType::kVariable: {
-      int var_id = GetValue();
-      CHECK(var_id >= 0 && var_id < variable_values.size())
+      int64_t var_id = GetValue();
+      CHECK(var_id >= 0 && static_cast<size_t>(var_id) < variable_values.size())
           << "Evaluate has not provided a value for VariableID " << var_id
           << ".";
       return variable_values[var_id];
     }
-    case SymbolicExprType::kAdd:
-      return lhs_value + rhs_value;
-    case SymbolicExprType::kMul:
-      return lhs_value * rhs_value;
-    case SymbolicExprType::kFloorDiv:
-      return llvm::divideFloorSigned(lhs_value, rhs_value);
-    case SymbolicExprType::kCeilDiv:
-      return llvm::divideCeilSigned(lhs_value, rhs_value);
-    case SymbolicExprType::kMod: {
-      CHECK_NE(rhs_value, 0);
-      // C++'s '%' can be negative. A true modulo is always non-negative.
-      return (lhs_value % rhs_value + std::abs(rhs_value)) % rhs_value;
-    }
-    case SymbolicExprType::kMax:
-      return std::max(lhs_value, rhs_value);
-    case SymbolicExprType::kMin:
-      return std::min(lhs_value, rhs_value);
     default:
-      LOG(FATAL) << "Evaluate not implemented for this expression type.";
+      break;
   }
+  if (auto it = cache.find(*this); it != cache.end()) {
+    return it->second;
+  }
+  int64_t lhs_value = GetLHS().Evaluate(variable_values, cache);
+  int64_t rhs_value = GetRHS().Evaluate(variable_values, cache);
+  int64_t result = EvaluateBinaryOp(GetType(), lhs_value, rhs_value);
+  cache[*this] = result;
+  return result;
 }
 
 std::optional<int64_t> SymbolicExpr::SafeEvaluate(
     absl::Span<const int64_t> variable_values) const {
+  llvm::DenseMap<SymbolicExpr, std::optional<int64_t>> cache;
+  return SafeEvaluate(variable_values, cache);
+}
+
+std::optional<int64_t> SymbolicExpr::SafeEvaluate(
+    absl::Span<const int64_t> variable_values,
+    llvm::DenseMap<SymbolicExpr, std::optional<int64_t>>& cache) const {
   if (!*this) {
     return std::nullopt;
   }
-  if (GetType() == SymbolicExprType::kVariable) {
-    int64_t var_id = GetValue();
-    CHECK(var_id >= 0 && var_id < variable_values.size())
-        << "SafeEvaluate has not provided a value for VariableID " << var_id
-        << " (variable_values.size() = " << variable_values.size() << ").";
-    return variable_values[var_id];
+  switch (GetType()) {
+    case SymbolicExprType::kConstant:
+      return GetValue();
+    case SymbolicExprType::kVariable: {
+      int64_t var_id = GetValue();
+      CHECK(var_id >= 0 && static_cast<size_t>(var_id) < variable_values.size())
+          << "SafeEvaluate has not provided a value for VariableID " << var_id
+          << " (variable_values.size() = " << variable_values.size() << ").";
+      return variable_values[var_id];
+    }
+    default:
+      break;
   }
-  if (GetType() == SymbolicExprType::kConstant) {
-    return GetValue();
-  }
-  std::optional<int64_t> lhs = GetLHS().SafeEvaluate(variable_values);
-  std::optional<int64_t> rhs = GetRHS().SafeEvaluate(variable_values);
-  if (!lhs || !rhs) {
-    return std::nullopt;
+  if (auto it = cache.find(*this); it != cache.end()) {
+    return it->second;
   }
 
-  int64_t result;
-  bool result_division_is_undefined =
-      *rhs == 0 || (*lhs == std::numeric_limits<int64_t>::min() && *rhs == -1);
-  switch (GetType()) {
-    case SymbolicExprType::kAdd:
-      if (llvm::AddOverflow(*lhs, *rhs, result)) {
-        return std::nullopt;
+  std::optional<int64_t> lhs = GetLHS().SafeEvaluate(variable_values, cache);
+  std::optional<int64_t> out;
+  if (lhs.has_value()) {
+    std::optional<int64_t> rhs = GetRHS().SafeEvaluate(variable_values, cache);
+    if (rhs.has_value()) {
+      int64_t result = 0;
+      bool division_undefined =
+          *rhs == 0 ||
+          (*lhs == std::numeric_limits<int64_t>::min() && *rhs == -1);
+      switch (GetType()) {
+        case SymbolicExprType::kAdd:
+          if (!llvm::AddOverflow(*lhs, *rhs, result)) {
+            out = result;
+          }
+          break;
+        case SymbolicExprType::kMul:
+          if (!llvm::MulOverflow(*lhs, *rhs, result)) {
+            out = result;
+          }
+          break;
+        case SymbolicExprType::kFloorDiv:
+          if (!division_undefined) {
+            out = llvm::divideFloorSigned(*lhs, *rhs);
+          }
+          break;
+        case SymbolicExprType::kCeilDiv:
+          if (!division_undefined) {
+            out = llvm::divideCeilSigned(*lhs, *rhs);
+          }
+          break;
+        case SymbolicExprType::kMod:
+          if (*rhs > 0) {
+            out = llvm::mod(*lhs, *rhs);
+          }
+          break;
+        case SymbolicExprType::kMax:
+          out = std::max(*lhs, *rhs);
+          break;
+        case SymbolicExprType::kMin:
+          out = std::min(*lhs, *rhs);
+          break;
+        default:
+          LOG(FATAL) << "Unknown binary op: " << static_cast<int>(GetType());
       }
-      return result;
-    case SymbolicExprType::kMul:
-      if (llvm::MulOverflow(*lhs, *rhs, result)) {
-        return std::nullopt;
-      }
-      return result;
-    case SymbolicExprType::kFloorDiv:
-      return result_division_is_undefined
-                 ? std::nullopt
-                 : std::make_optional(llvm::divideFloorSigned(*lhs, *rhs));
-    case SymbolicExprType::kCeilDiv:
-      return result_division_is_undefined
-                 ? std::nullopt
-                 : std::make_optional(llvm::divideCeilSigned(*lhs, *rhs));
-    case SymbolicExprType::kMod:
-      return *rhs <= 0 ? std::nullopt
-                       : std::make_optional(llvm::mod(*lhs, *rhs));
-    case SymbolicExprType::kMax:
-      return std::make_optional(std::max(*lhs, *rhs));
-    case SymbolicExprType::kMin:
-      return std::make_optional(std::min(*lhs, *rhs));
-    default:
-      LOG(FATAL) << "Unknown binary op: " << static_cast<int>(GetType());
+    }
   }
+  cache[*this] = out;
+  return out;
 }
 
 SymbolicExpr SymbolicExpr::ReplaceVariables(
@@ -785,6 +839,27 @@ SymbolicExpr SymbolicExpr::ReplaceDimsAndSymbols(
   int64_t old_dims = num_old_dims.value_or(dim_replacements.size());
   int64_t new_dims = num_new_dims.value_or(old_dims);
   CHECK_LE(dim_replacements.size(), old_dims);
+  if (dim_replacements.empty() && sym_replacements.empty() &&
+      old_dims == new_dims) {
+    return *this;
+  }
+  llvm::DenseMap<SymbolicExpr, SymbolicExpr> cache;
+  return ReplaceDimsAndSymbols(dim_replacements, sym_replacements, old_dims,
+                               new_dims, cache);
+}
+
+SymbolicExpr SymbolicExpr::ReplaceDimsAndSymbols(
+    absl::Span<const SymbolicExpr> dim_replacements,
+    absl::Span<const SymbolicExpr> sym_replacements,
+    std::optional<int64_t> num_old_dims, std::optional<int64_t> num_new_dims,
+    llvm::DenseMap<SymbolicExpr, SymbolicExpr>& cache) const {
+  int64_t old_dims = num_old_dims.value_or(dim_replacements.size());
+  int64_t new_dims = num_new_dims.value_or(old_dims);
+  CHECK_LE(dim_replacements.size(), old_dims);
+  if (dim_replacements.empty() && sym_replacements.empty() &&
+      old_dims == new_dims) {
+    return *this;
+  }
 
   mlir::MLIRContext* ctx = GetContext();
   switch (GetType()) {
@@ -814,51 +889,114 @@ SymbolicExpr SymbolicExpr::ReplaceDimsAndSymbols(
     case SymbolicExprType::kMod:
     case SymbolicExprType::kMax:
     case SymbolicExprType::kMin: {
-      SymbolicExpr new_lhs = GetLHS().ReplaceDimsAndSymbols(
-          dim_replacements, sym_replacements, old_dims, new_dims);
-      SymbolicExpr new_rhs = GetRHS().ReplaceDimsAndSymbols(
-          dim_replacements, sym_replacements, old_dims, new_dims);
-      if (new_lhs == GetLHS() && new_rhs == GetRHS()) {
-        return *this;
+      if (auto it = cache.find(*this); it != cache.end()) {
+        return it->second;
       }
-      return CreateSymbolicBinaryOp(GetType(), new_lhs, new_rhs, ctx);
+      SymbolicExpr new_lhs = GetLHS().ReplaceDimsAndSymbols(
+          dim_replacements, sym_replacements, old_dims, new_dims, cache);
+      SymbolicExpr new_rhs = GetRHS().ReplaceDimsAndSymbols(
+          dim_replacements, sym_replacements, old_dims, new_dims, cache);
+      SymbolicExpr result =
+          (new_lhs == GetLHS() && new_rhs == GetRHS())
+              ? *this
+              : CreateSymbolicBinaryOp(GetType(), new_lhs, new_rhs, ctx);
+      cache[*this] = result;
+      return result;
     }
     default:
       LOG(FATAL) << "Substitute not implemented for this type.";
   }
 }
 
+namespace {
+
+template <typename LookupFn>
+SymbolicExpr ReplaceImpl(SymbolicExpr current, const LookupFn& lookup,
+                         llvm::DenseMap<SymbolicExpr, SymbolicExpr>& cache) {
+  if (std::optional<SymbolicExpr> direct = lookup(current)) {
+    return *direct;
+  }
+  if (!current.IsBinaryOp()) {
+    return current;
+  }
+  if (auto it = cache.find(current); it != cache.end()) {
+    return it->second;
+  }
+
+  SymbolicExpr lhs = current.GetLHS();
+  SymbolicExpr rhs = current.GetRHS();
+  SymbolicExpr new_lhs = ReplaceImpl(lhs, lookup, cache);
+  SymbolicExpr new_rhs = ReplaceImpl(rhs, lookup, cache);
+  SymbolicExpr result =
+      (new_lhs == lhs && new_rhs == rhs)
+          ? current
+          : CreateSymbolicBinaryOp(current.GetType(), new_lhs, new_rhs,
+                                   current.GetContext());
+  cache[current] = result;
+  return result;
+}
+
+}  // namespace
+
 SymbolicExpr SymbolicExpr::Replace(SymbolicExpr expr,
                                    SymbolicExpr replacement) const {
-  llvm::DenseMap<SymbolicExpr, SymbolicExpr> replacements;
-  replacements[expr] = replacement;
-  return Replace(replacements);
+  if (expr == replacement) {
+    return *this;
+  }
+  llvm::DenseMap<SymbolicExpr, SymbolicExpr> cache;
+  return Replace(expr, replacement, cache);
+}
+
+SymbolicExpr SymbolicExpr::Replace(
+    SymbolicExpr expr, SymbolicExpr replacement,
+    llvm::DenseMap<SymbolicExpr, SymbolicExpr>& cache) const {
+  if (expr == replacement) {
+    return *this;
+  }
+  return ReplaceImpl(
+      *this,
+      [expr, replacement](SymbolicExpr cur) -> std::optional<SymbolicExpr> {
+        if (cur == expr) {
+          return replacement;
+        }
+        return std::nullopt;
+      },
+      cache);
 }
 
 SymbolicExpr SymbolicExpr::Replace(
     const llvm::DenseMap<SymbolicExpr, SymbolicExpr>& replacements) const {
-  auto it = replacements.find(*this);
-  if (it != replacements.end()) {
-    return it->second;
-  }
-
-  if (!IsBinaryOp()) {
+  if (replacements.empty()) {
     return *this;
   }
+  llvm::DenseMap<SymbolicExpr, SymbolicExpr> cache;
+  return Replace(replacements, cache);
+}
 
-  SymbolicExprType type = GetType();
-  SymbolicExpr lhs = GetLHS();
-  SymbolicExpr rhs = GetRHS();
-  SymbolicExpr new_lhs = lhs.Replace(replacements);
-  SymbolicExpr new_rhs = rhs.Replace(replacements);
-
-  if (new_lhs == lhs && new_rhs == rhs) {
+SymbolicExpr SymbolicExpr::Replace(
+    const llvm::DenseMap<SymbolicExpr, SymbolicExpr>& replacements,
+    llvm::DenseMap<SymbolicExpr, SymbolicExpr>& cache) const {
+  if (replacements.empty()) {
     return *this;
   }
-  return CreateSymbolicBinaryOp(type, new_lhs, new_rhs, GetContext());
+  return ReplaceImpl(
+      *this,
+      [&replacements](SymbolicExpr cur) -> std::optional<SymbolicExpr> {
+        if (auto it = replacements.find(cur); it != replacements.end()) {
+          return it->second;
+        }
+        return std::nullopt;
+      },
+      cache);
 }
 
 bool SymbolicExpr::IsFunctionOfVariable(VariableID var_id) const {
+  llvm::DenseSet<SymbolicExpr> visited;
+  return IsFunctionOfVariable(var_id, visited);
+}
+
+bool SymbolicExpr::IsFunctionOfVariable(
+    VariableID var_id, llvm::DenseSet<SymbolicExpr>& visited) const {
   if (!*this) {
     return false;
   }
@@ -874,13 +1012,27 @@ bool SymbolicExpr::IsFunctionOfVariable(VariableID var_id) const {
     case SymbolicExprType::kMod:
     case SymbolicExprType::kMin:
     case SymbolicExprType::kMax:
-      return GetLHS().IsFunctionOfVariable(var_id) ||
-             GetRHS().IsFunctionOfVariable(var_id);
+      if (visited.contains(*this)) {
+        return false;
+      }
+      if (GetLHS().IsFunctionOfVariable(var_id, visited) ||
+          GetRHS().IsFunctionOfVariable(var_id, visited)) {
+        return true;
+      }
+      visited.insert(*this);
+      return false;
   }
 }
 
 void SymbolicExpr::GetUsedVariables(
     llvm::DenseSet<VariableID>& used_vars) const {
+  llvm::DenseSet<SymbolicExpr> visited;
+  GetUsedVariables(used_vars, visited);
+}
+
+void SymbolicExpr::GetUsedVariables(
+    llvm::DenseSet<VariableID>& used_vars,
+    llvm::DenseSet<SymbolicExpr>& visited) const {
   if (!*this) {
     return;
   }
@@ -898,8 +1050,11 @@ void SymbolicExpr::GetUsedVariables(
     case SymbolicExprType::kMod:
     case SymbolicExprType::kMin:
     case SymbolicExprType::kMax:
-      GetLHS().GetUsedVariables(used_vars);
-      GetRHS().GetUsedVariables(used_vars);
+      if (!visited.insert(*this).second) {
+        return;
+      }
+      GetLHS().GetUsedVariables(used_vars, visited);
+      GetRHS().GetUsedVariables(used_vars, visited);
       return;
   }
 }
@@ -1089,6 +1244,13 @@ SymbolicExpr CreateSymbolicBinaryOp(SymbolicExprType type, SymbolicExpr lhs,
       << "We expect a binary operation and two symbolic expressions as "
          "children.";
 
+  // Basic constant folding before allocating binary storage.
+  if (lhs.GetType() == SymbolicExprType::kConstant &&
+      rhs.GetType() == SymbolicExprType::kConstant) {
+    return CreateSymbolicConstant(
+        EvaluateBinaryOp(type, lhs.GetValue(), rhs.GetValue()), mlir_context);
+  }
+
   // Ensure constants are on the RHS for commutative operations.
   if (type == SymbolicExprType::kAdd || type == SymbolicExprType::kMul ||
       type == SymbolicExprType::kMin || type == SymbolicExprType::kMax) {
@@ -1111,13 +1273,7 @@ SymbolicExpr CreateSymbolicBinaryOp(SymbolicExprType type, SymbolicExpr lhs,
     }
   }
 
-  auto result = GetOrCreateSymbolicExpr(type, 0, lhs, rhs, mlir_context);
-  // Basic constant folding.
-  if (lhs.GetType() == SymbolicExprType::kConstant &&
-      rhs.GetType() == SymbolicExprType::kConstant) {
-    return CreateSymbolicConstant(result.Evaluate({}), mlir_context);
-  }
-  return result;
+  return GetOrCreateSymbolicExpr(type, 0, lhs, rhs, mlir_context);
 }
 
 llvm::SmallVector<SymbolicExpr> CreateSymbolicConstantExprs(
@@ -1132,12 +1288,23 @@ llvm::SmallVector<SymbolicExpr> CreateSymbolicConstantExprs(
 
 bool SymbolicExpr::IsMultipleOf(int64_t factor) const {
   CHECK_NE(factor, 0);
-  return GetLargestKnownDivisor(*this) % SafeAbs(factor) == 0;
+  uint64_t abs_factor = SafeAbs(factor);
+  if (abs_factor == 1) {
+    return true;
+  }
+  DivisorCache cache;
+  return GetLargestKnownDivisor(*this, cache) % abs_factor == 0;
 }
 
 void SymbolicExpr::Walk(
     const std::function<void(SymbolicExpr)>& callback) const {
-  if (!*this) {
+  llvm::DenseSet<SymbolicExpr> visited;
+  Walk(callback, visited);
+}
+
+void SymbolicExpr::Walk(const std::function<void(SymbolicExpr)>& callback,
+                        llvm::DenseSet<SymbolicExpr>& visited) const {
+  if (!*this || !visited.insert(*this).second) {
     return;
   }
 
@@ -1152,8 +1319,8 @@ void SymbolicExpr::Walk(
     case SymbolicExprType::kMod:
     case SymbolicExprType::kMin:
     case SymbolicExprType::kMax:
-      GetLHS().Walk(callback);
-      GetRHS().Walk(callback);
+      GetLHS().Walk(callback, visited);
+      GetRHS().Walk(callback, visited);
       break;
   }
   callback(*this);
