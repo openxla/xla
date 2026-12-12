@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/backends/cpu/collectives/gloo_collectives.h"
 
-#include <gmock/gmock.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -30,6 +29,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
@@ -129,6 +129,72 @@ absl::StatusOr<std::vector<uint8_t>> AllReduce(
   ABSL_RETURN_IF_ERROR(event.Await());
 
   return output_buffer;
+}
+
+TEST(GlooCollectives, BroadcastRotatesRootWithThreeRanks) {
+  const std::vector<GlobalDeviceId> devices = {
+      GlobalDeviceId(0), GlobalDeviceId(1), GlobalDeviceId(2)};
+  auto kv_store = std::make_shared<xla::InMemoryKeyValueStore>();
+  tsl::thread::ThreadPool pool(tsl::Env::Default(), "GlooBroadcast", 3);
+  for (int rank = 0; rank < 3; ++rank) {
+    pool.Schedule([&, rank] {
+      ASSERT_OK_AND_ASSIGN(auto communicator,
+                           GetCommunicator(devices, kv_store, rank));
+      CpuCollectives::Executor executor(MakeRendezvousKey(devices), kTimeout);
+      for (int i = 0; i < 6; ++i) {
+        int root = i % 3;
+        std::vector<int32_t> input = {100 * i + rank, -rank};
+        std::vector<int32_t> output(2);
+        ASSERT_OK(communicator
+                      ->Broadcast(se::DeviceAddressBase(),
+                                  se::DeviceAddressBase(), S32, 0, RankId(root),
+                                  executor)
+                      .Await());
+        const auto send =
+            rank == root ? AsDeviceMemory(input) : se::DeviceAddressBase();
+        ASSERT_OK(communicator
+                      ->Broadcast(send, AsDeviceMemory(output), S32,
+                                  output.size(), RankId(root), executor)
+                      .Await());
+        EXPECT_THAT(output, ::testing::ElementsAre(100 * i + root, -root));
+        output = {rank, 100 * i + rank};
+        ASSERT_OK(communicator
+                      ->Broadcast(AsDeviceMemory(output),
+                                  AsDeviceMemory(output), S32, output.size(),
+                                  RankId(root), executor)
+                      .Await());
+        EXPECT_THAT(output, ::testing::ElementsAre(root, 100 * i + root));
+      }
+    });
+  }
+}
+
+TEST(GlooCollectives, BroadcastRejectsInvalidRootAndBuffers) {
+  GlooCommunicator communicator(/*context=*/nullptr, /*rank=*/0,
+                                /*num_ranks=*/2);
+  CpuCollectives::Executor executor(
+      MakeRendezvousKey({GlobalDeviceId(0), GlobalDeviceId(1)}), kTimeout);
+  EXPECT_THAT(communicator
+                  .Broadcast(se::DeviceAddressBase(), se::DeviceAddressBase(),
+                             U8, 0, RankId(-1), executor)
+                  .Await(),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(communicator
+                  .Broadcast(se::DeviceAddressBase(), se::DeviceAddressBase(),
+                             U8, 0, RankId(2), executor)
+                  .Await(),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(communicator
+                  .Broadcast(se::DeviceAddressBase(), se::DeviceAddressBase(),
+                             U8, 1, RankId(0), executor)
+                  .Await(),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  const se::DeviceAddressBase null_buffer(nullptr, 1);
+  EXPECT_THAT(
+      communicator
+          .Broadcast(null_buffer, null_buffer, U8, 1, RankId(0), executor)
+          .Await(),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(GlooCollectives, AllReduce) {
