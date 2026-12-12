@@ -99,6 +99,36 @@ TEST_F(TiledFusionEmitterTest, EvaluatesMultipleCandidates) {
   EXPECT_GT(candidates.size(), 1);
 }
 
+TEST_F(TiledFusionEmitterTest, TilesAcrossSizeOneMinorDimension) {
+  constexpr absl::string_view kHlo = R"hlo(
+    fused_computation {
+      p = f32[1025,1]{1,0} parameter(0)
+      e = f32[1025,1]{1,0} exponential(p)
+      ROOT l = f32[1025,1]{1,0} log-plus-one(e)
+    }
+
+    ENTRY main {
+      p = f32[1025,1]{1,0} parameter(0)
+      ROOT f = f32[1025,1]{1,0} fusion(p), kind=kLoop, calls=fused_computation
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseAndReturnVerifiedModule(kHlo));
+  hlo_module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_cpu_prefer_vector_width(256);
+  ASSERT_OK_AND_ASSIGN(auto buffer_assignment,
+                       RunBufferAssignment(*hlo_module));
+  auto fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+  auto mlir_context = FusionCompiler::CreateContext();
+  TiledEmissionResult result = EmitTiledFusionKernel(
+      *mlir_context, *fusion, buffer_assignment.get(), "f",
+      /*num_work_groups=*/1);
+  ASSERT_OK(result.kernel.status());
+  EXPECT_THAT(result.kernel->source().ToString(),
+              ::testing::HasSubstr("tensor<8x1xf32>"));
+}
+
 }  // namespace
 }  // namespace cpu
 }  // namespace xla
