@@ -20,9 +20,11 @@ limitations under the License.
 
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/cpu/codegen/fusion_compiler.h"
 #include "xla/codegen/tiling/tiling_space.h"
@@ -99,20 +101,30 @@ TEST_F(TiledFusionEmitterTest, EvaluatesMultipleCandidates) {
   EXPECT_GT(candidates.size(), 1);
 }
 
-TEST_F(TiledFusionEmitterTest, TilesAcrossSizeOneMinorDimension) {
-  constexpr absl::string_view kHlo = R"hlo(
+struct PackedArithmeticCase {
+  absl::string_view shape;
+  absl::string_view llvm_type;
+};
+
+class PackedArithmeticTest
+    : public TiledFusionEmitterTest,
+      public ::testing::WithParamInterface<PackedArithmeticCase> {};
+
+TEST_P(PackedArithmeticTest, PreservesContiguousLanesThroughLowering) {
+  const auto& [shape, llvm_type] = GetParam();
+  std::string hlo = absl::StrReplaceAll(R"hlo(
     fused_computation {
-      p = f32[1025,1]{1,0} parameter(0)
-      e = f32[1025,1]{1,0} exponential(p)
-      ROOT l = f32[1025,1]{1,0} log-plus-one(e)
+      p = SHAPE parameter(0)
+      ROOT square = SHAPE multiply(p, p)
     }
 
     ENTRY main {
-      p = f32[1025,1]{1,0} parameter(0)
-      ROOT f = f32[1025,1]{1,0} fusion(p), kind=kLoop, calls=fused_computation
+      p = SHAPE parameter(0)
+      ROOT f = SHAPE fusion(p), kind=kLoop, calls=fused_computation
     }
-  )hlo";
-  ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseAndReturnVerifiedModule(kHlo));
+  )hlo",
+                                        {{"SHAPE", shape}});
+  ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseAndReturnVerifiedModule(hlo));
   hlo_module->mutable_config()
       .mutable_debug_options()
       .set_xla_cpu_prefer_vector_width(256);
@@ -125,9 +137,21 @@ TEST_F(TiledFusionEmitterTest, TilesAcrossSizeOneMinorDimension) {
       *mlir_context, *fusion, buffer_assignment.get(), "f",
       /*num_work_groups=*/1);
   ASSERT_OK(result.kernel.status());
-  EXPECT_THAT(result.kernel->source().ToString(),
-              ::testing::HasSubstr("tensor<8x1xf32>"));
+  FusionCompiler compiler(mlir_context.get(), {.vector_width = 256});
+  ASSERT_OK_AND_ASSIGN(
+      auto kernel, compiler.Compile(std::move(*result.kernel).TakeSource()));
+  EXPECT_THAT(kernel.ToString(),
+              ::testing::ContainsRegex("fmul " + std::string(llvm_type)));
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    TileShapes, PackedArithmeticTest,
+    ::testing::Values(
+        PackedArithmeticCase{"f32[1025,1]{1,0}", "<8 x float>"},
+        PackedArithmeticCase{"f64[1025,1]{1,0}", "<(4|8) x double>"},
+        PackedArithmeticCase{"f32[1025,1,1]{2,1,0}", "<8 x float>"},
+        PackedArithmeticCase{"f32[1,1025]{1,0}", "<8 x float>"},
+        PackedArithmeticCase{"f32[1,1]{1,0}", "float"}));
 
 }  // namespace
 }  // namespace cpu

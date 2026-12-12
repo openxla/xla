@@ -121,13 +121,12 @@ int64_t EvaluateSymbolicCost(
     // A size-one dimension does not affect the memory stride of the next
     // dimension in layout order. Estimate contiguous accesses along the first
     // non-unit dimension so column vectors get the same cost as flat vectors.
-    int64_t minor_dim_idx = LayoutUtil::Minor(shape.layout(), 0);
-    for (int64_t dim : LayoutUtil::MinorToMajor(shape.layout())) {
-      if (shape.dimensions(dim) != 1) {
-        minor_dim_idx = dim;
-        break;
-      }
-    }
+    auto minor_to_major = LayoutUtil::MinorToMajor(shape.layout());
+    auto contiguous = absl::c_find_if(minor_to_major, [&](int64_t dim) {
+      return shape.dimensions(dim) != 1 || shape.is_dynamic_dimension(dim);
+    });
+    // Effective scalars have already returned above.
+    int64_t minor_dim_idx = *contiguous;
 
     // Estimate cost based on cache line hits (touched cache lines).
     // We calculate the number of cache lines needed for the minor dimension,

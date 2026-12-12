@@ -86,6 +86,7 @@ xla_test(
         "//xla/hlo/analysis:alias_info",
         "//xla/hlo/ir:hlo",
         "//xla/service/cpu:cpu_instruction_fusion",
+        "//xla/tests:hlo_interpreter_reference_mixin",
         "//xla/tests:hlo_pjrt_test_base",
         "//xla/tests:literal_test_util",
         "//xla/tsl/platform:test",

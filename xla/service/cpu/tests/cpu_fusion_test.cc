@@ -27,6 +27,7 @@ limitations under the License.
 #include "xla/service/cpu/cpu_instruction_fusion.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/tests/hlo_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_pjrt_test_base.h"
 #include "xla/tests/literal_test_util.h"
 #include "xla/tsl/platform/test.h"
@@ -49,6 +50,23 @@ class CpuFusionTest : public HloTestBase {
     return debug_options;
   }
 };
+
+using CpuFusionExecutionTest = HloInterpreterReferenceMixin<CpuFusionTest>;
+
+TEST_F(CpuFusionExecutionTest, ColumnVectorFusionWithPartialFinalTile) {
+  constexpr char kHlo[] = R"hlo(
+    HloModule column_tail
+    square {
+      p = f32[1025,1]{1,0} parameter(0)
+      ROOT sq = f32[1025,1]{1,0} multiply(p, p)
+    }
+    ENTRY main {
+      p = f32[1025,1]{1,0} parameter(0)
+      ROOT f = f32[1025,1]{1,0} fusion(p), kind=kLoop, calls=square
+    }
+  )hlo";
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{0}));
+}
 
 TEST_F(CpuFusionTest, FuseTwoElementwiseOps) {
   auto builder = HloComputation::Builder(TestName());
