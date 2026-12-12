@@ -46,7 +46,7 @@ XlaOp ConstantR0WithType(XlaBuilder* builder, PrimitiveType type, T value) {
         "Invalid cast from floating point type to %s in ConstantR0WithType.",
         PrimitiveType_Name(type)));
   }
-  if (std::is_same_v<T, complex64> && !primitive_util::IsComplexType(type)) {
+  if (is_complex_v<T> && !primitive_util::IsComplexType(type)) {
     return builder->ReportError(InvalidArgument(
         "Invalid cast from complex type to %s in ConstantR0WithType.",
         PrimitiveType_Name(type)));
@@ -55,7 +55,9 @@ XlaOp ConstantR0WithType(XlaBuilder* builder, PrimitiveType type, T value) {
       [&](auto primitive_type_constant) -> XlaOp {
         if constexpr (primitive_util::IsArrayType(primitive_type_constant)) {
           using NativeT = primitive_util::NativeTypeOf<primitive_type_constant>;
-          return ConstantR0<NativeT>(builder, static_cast<NativeT>(value));
+          if constexpr (!is_complex_v<T> || is_complex_v<NativeT>) {
+            return ConstantR0<NativeT>(builder, static_cast<NativeT>(value));
+          }
         }
         return builder->ReportError(
             InvalidArgument("Invalid type for ConstantR0WithType (%s).",

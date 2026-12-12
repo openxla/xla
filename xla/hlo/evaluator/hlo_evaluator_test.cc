@@ -27,6 +27,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
@@ -468,6 +469,103 @@ TEST_F(HloEvaluatorTest, DoesAddDifferentResultLayout) {
   TestBinaryOp(HloOpcode::kAdd, std::move(expected), std::move(lhs),
                std::move(rhs));
 }
+
+TEST_F(HloEvaluatorTest, AddC32ReturnsError) {
+  auto literal = LiteralUtil::CreateR0<complex32>({half(3.0f), half(4.0f)});
+  EXPECT_THAT(
+      evaluator_.EvaluateElementwiseBinaryOp(HloOpcode::kAdd, literal, literal),
+      absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                             ::testing::HasSubstr("C32")));
+}
+
+TEST_F(HloEvaluatorTest, AddBc32ReturnsError) {
+  auto literal =
+      LiteralUtil::CreateR0<bcomplex32>({bfloat16(3.0f), bfloat16(4.0f)});
+  EXPECT_THAT(
+      evaluator_.EvaluateElementwiseBinaryOp(HloOpcode::kAdd, literal, literal),
+      absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                             ::testing::HasSubstr("BC32")));
+}
+
+TEST_F(HloEvaluatorTest, AbsC32ReturnsError) {
+  auto literal = LiteralUtil::CreateR0<complex32>({half(3.0f), half(4.0f)});
+  EXPECT_THAT(evaluator_.EvaluateElementwiseUnaryOp(HloOpcode::kAbs, literal),
+              StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("C32")));
+}
+
+TEST_F(HloEvaluatorTest, AbsBc32ReturnsError) {
+  auto literal =
+      LiteralUtil::CreateR0<bcomplex32>({bfloat16(3.0f), bfloat16(4.0f)});
+  EXPECT_THAT(evaluator_.EvaluateElementwiseUnaryOp(HloOpcode::kAbs, literal),
+              StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("BC32")));
+}
+
+TEST_F(HloEvaluatorTest, DotLikeOpsWithC32ReturnError) {
+  const std::vector<std::pair<std::string, absl::string_view>> cases = {
+      {"ordinary_dot_c32_result",
+       R"(
+HloModule dot_c32
+ENTRY main {
+  lhs = c32[1,1] constant({{(1, 0)}})
+  rhs = c32[1,1] constant({{(1, 0)}})
+  ROOT d = c32[1,1] dot(lhs, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+)"},
+      {"dot_c32_operands_f32_result",
+       R"(
+HloModule dot_c32_f32
+ENTRY main {
+  lhs = c32[2,2] constant({{(1, 0), (0, 0)}, {(0, 0), (1, 0)}})
+  rhs = c32[2,2] constant({{(1, 0), (0, 0)}, {(0, 0), (1, 0)}})
+  ROOT r = f32[2,2] dot(lhs, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+)"},
+      {"ragged_dot_c32",
+       R"(
+HloModule ragged_dot_c32
+ENTRY main {
+  lhs = c32[4,2] constant({{(1, 0), (2, 0)}, {(3, 0), (4, 0)},
+                           {(5, 0), (6, 0)}, {(7, 0), (8, 0)}})
+  rhs = c32[1,2,3] constant({{{(1, 0), (1, 0), (1, 0)},
+                              {(1, 0), (1, 0), (1, 0)}}})
+  gs = s32[1] constant({4})
+  ROOT rd = c32[4,3] ragged-dot(lhs, rhs, gs),
+      lhs_contracting_dims={1}, rhs_contracting_dims={1},
+      lhs_ragged_dims={0}, rhs_group_dims={0}
+}
+)"},
+      {"convolution_c32_operands_f32_result",
+       R"(
+HloModule conv_c32_f32
+ENTRY main {
+  lhs = c32[1,1,2,2] constant({{{{(1, 0), (1, 0)}, {(1, 0), (1, 0)}}}})
+  rhs = c32[1,1,1,1] constant({{{{(1, 0)}}}})
+  ROOT r = f32[1,1,2,2] convolution(lhs, rhs), window={size=1x1}, dim_labels=bf01_oi01->bf01
+}
+)"},
+      {"scaled_dot_bf16_operands_c32_result",
+       R"(
+HloModule scaled_dot_c32
+ENTRY main {
+  lhs = bf16[2,2] constant({{1, 2}, {3, 4}})
+  rhs = bf16[2,2] constant({{1, 2}, {3, 4}})
+  lhs_scale = bf16[1,1] constant({{1}})
+  rhs_scale = bf16[1,1] constant({{1}})
+  ROOT r = c32[2,2] scaled-dot(lhs, rhs, lhs_scale, rhs_scale),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+)"}};
+  for (const auto& [name, hlo] : cases) {
+    SCOPED_TRACE(name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(hlo));
+    HloEvaluator evaluator;
+    EXPECT_THAT(evaluator.Evaluate(*module, {}),
+                absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                                       ::testing::HasSubstr("C32")));
+  }
+}
+
 // Verifies that HloEvaluator evaluates a HLO instruction that performs
 // element-wise and with 2 operands.
 TEST_P(HloEvaluatorBf16Test, DoesAnd) {
@@ -809,10 +907,60 @@ TEST_F(HloEvaluatorTest, DoesNotR2) {
   TestUnaryOp(HloOpcode::kNot, std::move(expected), std::move(operand));
 }
 
+TEST_F(HloEvaluatorTest, DoesComplexC32) {
+  auto real = LiteralUtil::CreateR1<half>({half(1), half(-100)});
+  auto imag = LiteralUtil::CreateR1<half>({half(0), half(4)});
+  auto expected = LiteralUtil::CreateR1<complex32>(
+      {complex32(1, 0), complex32(-100, 4)});
+  TestBinaryOp(HloOpcode::kComplex, std::move(expected), std::move(real),
+               std::move(imag));
+}
+
+TEST_F(HloEvaluatorTest, DoesComplexBc32) {
+  auto real = LiteralUtil::CreateR1<bfloat16>({bfloat16(1), bfloat16(-100)});
+  auto imag = LiteralUtil::CreateR1<bfloat16>({bfloat16(0), bfloat16(4)});
+  auto expected = LiteralUtil::CreateR1<bcomplex32>(
+      {bcomplex32(1, 0), bcomplex32(-100, 4)});
+  TestBinaryOp(HloOpcode::kComplex, std::move(expected), std::move(real),
+               std::move(imag));
+}
+
+TEST_F(HloEvaluatorTest, DoesRealC32) {
+  auto x = LiteralUtil::CreateR1<complex32>(
+      {complex32(1, 0), complex32(-100, 4)});
+  ASSERT_EQ(x.shape().element_type(), C32);
+  auto expected_real = LiteralUtil::CreateR1<half>({half(1), half(-100)});
+  TestUnaryOp(HloOpcode::kReal, std::move(expected_real), std::move(x));
+}
+
+TEST_F(HloEvaluatorTest, DoesRealBc32) {
+  auto x = LiteralUtil::CreateR1<bcomplex32>(
+      {bcomplex32(1, 0), bcomplex32(-100, 4)});
+  ASSERT_EQ(x.shape().element_type(), BC32);
+  auto expected_real =
+      LiteralUtil::CreateR1<bfloat16>({bfloat16(1), bfloat16(-100)});
+  TestUnaryOp(HloOpcode::kReal, std::move(expected_real), std::move(x));
+}
+
 TEST_F(HloEvaluatorTest, DoesRealC128) {
   auto x = LiteralUtil::CreateR1<complex128>({{1, 0}, {-100, 4}});
   auto expected_real = LiteralUtil::CreateR1<double>({1, -100});
   TestUnaryOp(HloOpcode::kReal, std::move(expected_real), std::move(x));
+}
+
+TEST_F(HloEvaluatorTest, DoesImagC32) {
+  auto x = LiteralUtil::CreateR1<complex32>(
+      {complex32(1, 0), complex32(-100, 4)});
+  auto expected_imag = LiteralUtil::CreateR1<half>({half(0), half(4)});
+  TestUnaryOp(HloOpcode::kImag, std::move(expected_imag), std::move(x));
+}
+
+TEST_F(HloEvaluatorTest, DoesImagBc32) {
+  auto x = LiteralUtil::CreateR1<bcomplex32>(
+      {bcomplex32(1, 0), bcomplex32(-100, 4)});
+  auto expected_imag =
+      LiteralUtil::CreateR1<bfloat16>({bfloat16(0), bfloat16(4)});
+  TestUnaryOp(HloOpcode::kImag, std::move(expected_imag), std::move(x));
 }
 
 TEST_F(HloEvaluatorTest, DoesImagC128) {
