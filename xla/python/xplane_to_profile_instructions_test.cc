@@ -521,6 +521,13 @@ TEST(XplaneToProfiledInstructionsProtoTest, RecordsKernelLaunches) {
   // Unparseable details are ignored rather than recorded as zeros.
   AddDeviceEvent(device_plane, stream, "broken", "k", GetUniqueId(), 400000,
                  1000, "regs:16 grid:abc block:1,1,1");
+  // So are the parsed kernels of an instruction that also launched one with
+  // unparseable details, since the list would be incomplete.
+  int64_t partial_scope = GetUniqueId();
+  AddDeviceEvent(device_plane, stream, "partial", "nvjet", partial_scope,
+                 500000, 1000, kGemmDetails);
+  AddDeviceEvent(device_plane, stream, "partial", "k", partial_scope, 502000,
+                 1000, "regs:16 grid:0,1,1 block:1,1,1");
 
   tensorflow::profiler::ProfiledInstructionsProto profile_proto;
   ASSERT_THAT(
@@ -528,7 +535,7 @@ TEST(XplaneToProfiledInstructionsProtoTest, RecordsKernelLaunches) {
       IsOk());
   absl::flat_hash_map<std::string, InstructionCost> costs =
       CostsByName(profile_proto);
-  ASSERT_EQ(costs.size(), 4);
+  ASSERT_EQ(costs.size(), 5);
 
   std::optional<GpuInstructionKernelsProto> gemm = KernelsOf(costs["gemm"]);
   ASSERT_TRUE(gemm.has_value());
@@ -555,8 +562,9 @@ TEST(XplaneToProfiledInstructionsProtoTest, RecordsKernelLaunches) {
   std::optional<GpuInstructionKernelsProto> copy = KernelsOf(costs["copy"]);
   ASSERT_TRUE(copy.has_value());
   EXPECT_EQ(copy->kernels_size(), 0);
-  // Unknown rather than none.
+  // Unknown rather than none or incomplete.
   EXPECT_FALSE(costs["broken"].has_platform_specific_info());
+  EXPECT_FALSE(costs["partial"].has_platform_specific_info());
 }
 
 TEST(XplaneToProfiledInstructionsProtoTest,
@@ -580,6 +588,43 @@ TEST(XplaneToProfiledInstructionsProtoTest,
   for (const InstructionCost& cost : profile_proto.costs()) {
     EXPECT_FALSE(cost.has_platform_specific_info()) << cost.name();
   }
+}
+
+TEST(XplaneToProfiledInstructionsProtoTest,
+     KeepsKernelLaunchOrderAcrossOverlappingExecutions) {
+  XSpace xspace;
+  XPlaneBuilder device_plane(xspace.add_planes());
+  device_plane.SetName(GpuPlaneName(0));
+  XLineBuilder stream = device_plane.GetOrCreateLine(30);
+  stream.SetName("gpu stream 1");
+  XLineBuilder other_stream = device_plane.GetOrCreateLine(31);
+  other_stream.SetName("gpu stream 2");
+
+  constexpr absl::string_view kDetails =
+      "regs:32 static_shared:0 dynamic_shared:0 grid:1,1,1 block:128,1,1 "
+      "occ_pct:100";
+  // One execution launches "a" and "c", and an overlapping one launches "b"
+  // in between.
+  int64_t first_scope = GetUniqueId();
+  AddDeviceEvent(device_plane, stream, "fusion", "a", first_scope, 100000, 1000,
+                 kDetails);
+  AddDeviceEvent(device_plane, stream, "fusion", "c", first_scope, 300000, 1000,
+                 kDetails);
+  AddDeviceEvent(device_plane, other_stream, "fusion", "b", GetUniqueId(),
+                 200000, 1000, kDetails);
+
+  tensorflow::profiler::ProfiledInstructionsProto profile_proto;
+  ASSERT_THAT(
+      ConvertXplaneToProfiledInstructionsProto({xspace}, &profile_proto),
+      IsOk());
+  ASSERT_EQ(profile_proto.costs_size(), 1);
+  std::optional<GpuInstructionKernelsProto> fusion =
+      KernelsOf(profile_proto.costs(0));
+  ASSERT_TRUE(fusion.has_value());
+  ASSERT_EQ(fusion->kernels_size(), 3);
+  EXPECT_EQ(fusion->kernels(0).kernel_name(), "a");
+  EXPECT_EQ(fusion->kernels(1).kernel_name(), "b");
+  EXPECT_EQ(fusion->kernels(2).kernel_name(), "c");
 }
 
 TEST(XplaneToProfiledInstructionsProtoTest,

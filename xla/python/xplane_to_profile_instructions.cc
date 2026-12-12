@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/profiler/gpu/gpu_kernel_launch.pb.h"
 #include "xla/backends/profiler/gpu/kernel_details_parser.h"
@@ -140,7 +141,9 @@ void GetXPlaneLatencyInfo(
                         has_kernel_details](const XEventVisitor& xevent) {
       int64_t event_type =
           xevent.Type().value_or(HostEventType::kUnknownHostEventType);
-      if (IsInternalEvent(event_type)) return;
+      if (IsInternalEvent(event_type)) {
+        return;
+      }
       std::optional<std::string> hlo_name = std::nullopt;
       std::optional<std::string> hlo_module_name = std::nullopt;
       std::optional<int64_t> program_id = std::nullopt;
@@ -149,7 +152,9 @@ void GetXPlaneLatencyInfo(
       std::optional<GpuKernelLaunchProto> kernel_launch = std::nullopt;
 
       auto for_each_stat = [&](const XStatVisitor& stat) {
-        if (stat.ValueCase() == tsl::profiler::XStat::VALUE_NOT_SET) return;
+        if (stat.ValueCase() == tsl::profiler::XStat::VALUE_NOT_SET) {
+          return;
+        }
         // Store latency information for HLOs.
         if (stat.Name() == GetStatTypeStr(StatType::kHloOp)) {
           hlo_name = stat.ToString();
@@ -347,19 +352,32 @@ absl::Status ConvertXplaneToProfiledInstructionsProto(
              std::tie(b.second->start_ps, b.second->end_ps,
                       b.first->name_and_fingerprint, b.first->instance_id);
     });
+    // The kernels each instruction launched on this host, with their start
+    // times. Executions can overlap, so they are put in launch order across
+    // all executions rather than execution by execution.
+    absl::flat_hash_map<
+        absl::string_view,
+        std::vector<std::pair<int64_t, const GpuKernelLaunchProto*>>>
+        kernel_launches;
     for (auto& [key, span] : spans) {
       SumAndTotal& stats = duration_stats[key->name_and_fingerprint];
       stats.sum += static_cast<double>(span->end_ps - span->start_ps) / 1e6;
       ++stats.total;
       stats.kernels_recorded |= has_kernel_details;
       stats.has_unparsed_kernel |= span->has_unparsed_kernel;
-      // Kernels on different streams are visited line by line; add them in
-      // launch order.
-      absl::c_stable_sort(
-          span->kernel_launches,
-          [](const auto& a, const auto& b) { return a.first < b.first; });
+      auto& launches = kernel_launches[key->name_and_fingerprint];
       for (const auto& [start_ps, launch] : span->kernel_launches) {
-        stats.kernels.Add(launch);
+        launches.emplace_back(start_ps, &launch);
+      }
+    }
+    for (auto& [name, launches] : kernel_launches) {
+      // Ties keep the order of `spans`, which is deterministic.
+      absl::c_stable_sort(launches, [](const auto& a, const auto& b) {
+        return a.first < b.first;
+      });
+      SumAndTotal& stats = duration_stats[name];
+      for (const auto& [start_ps, launch] : launches) {
+        stats.kernels.Add(*launch);
       }
     }
   }
@@ -376,19 +394,19 @@ absl::Status ConvertXplaneToProfiledInstructionsProto(
     auto* cost = profiled_instructions_proto->add_costs();
     cost->set_name(name);
     cost->set_cost_us(stats.sum / stats.total);
-    if (!stats.kernels.empty()) {
-      // Each kernel's time per execution of the instruction, averaged over
-      // all of its executions.
-      cost->mutable_platform_specific_info()->PackFrom(
-          stats.kernels.Build([&](absl::Span<const double> durations_us) {
-            return absl::c_accumulate(durations_us, 0.0) / stats.total;
-          }));
-    } else if (stats.kernels_recorded && !stats.has_unparsed_kernel) {
-      // The instruction launched no kernels. Record that,
-      // so that it is not mistaken for a profile without kernel details.
-      cost->mutable_platform_specific_info()->PackFrom(
-          GpuInstructionKernelsProto());
+    if (stats.has_unparsed_kernel || !stats.kernels_recorded) {
+      // The kernels are incomplete or unknown; an incomplete list would be
+      // taken for a complete one.
+      continue;
     }
+    // Each kernel's time per execution of the instruction, averaged over all
+    // of its executions. An empty list means the instruction launched no
+    // kernels, which is recorded so that it is not mistaken for a profile
+    // without kernel details.
+    cost->mutable_platform_specific_info()->PackFrom(
+        stats.kernels.Build([&](absl::Span<const double> durations_us) {
+          return absl::c_accumulate(durations_us, 0.0) / stats.total;
+        }));
   }
 
   return absl::OkStatus();

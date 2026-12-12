@@ -2956,6 +2956,8 @@ INSTANTIATE_TEST_SUITE_P(GpuHloScheduleParameterizedTest,
                          ::testing::Combine(::testing::Bool(),
                                             ::testing::Bool()));
 
+namespace {
+
 TEST(FilterWithFingerprintTest, KeepsPlatformSpecificInfo) {
   const std::string fingerprint = "0123456789abcdef0123456789abcdef";
   const std::string other_fingerprint = "fedcba9876543210fedcba9876543210";
@@ -2995,6 +2997,8 @@ TEST(FilterWithFingerprintTest, KeepsPlatformSpecificInfo) {
                          ::testing::Pair("ar-start", "original"),
                          ::testing::Pair("ar-start1", "first clone")));
 }
+
+}  // namespace
 
 }  // namespace gpu
 }  // namespace xla
