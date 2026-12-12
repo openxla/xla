@@ -7514,5 +7514,81 @@ ENTRY main {
             FindInstruction(module.get(), "c1"));
 }
 
+// Verifies that `notify_before_eliding_copy` runs immediately before each
+// elided copy is bypassed (with users and control dependencies still intact),
+// and does not fire for copies kept due to interference or
+// `should_skip_removal`.
+TEST_F(CopyInsertionTest, NotifyBeforeElidingCopySeesIntactStateAndSkipsKept) {
+  constexpr absl::string_view kHlo = R"(
+HloModule NotifyBeforeElidingCopy, is_scheduled=true
+
+ENTRY main {
+  p0 = f32[8]{0} parameter(0)
+  u = f32[2]{0} parameter(1)
+  z = s32[] constant(0)
+  a = f32[8]{0} negate(p0)
+  c_elide = f32[8]{0} copy(a), control-predecessors={z}
+  c_skip = f32[8]{0} copy(c_elide)
+  reader = f32[8]{0} tanh(c_skip)
+  c_keep = f32[8]{0} copy(a)
+  dus = f32[8]{0} dynamic-update-slice(c_keep, u, z)
+  a_late = f32[8]{0} abs(a)
+  ROOT out = (f32[8]{0}, f32[8]{0}, f32[8]{0}) tuple(reader, dus, a_late)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  CopyInsertion copy_insertion(&alias_info_, [](const HloInstruction* copy) {
+    return copy->name() == "c_skip";
+  });
+  std::vector<std::string> elided;
+  bool saw_intact_users = false;
+  bool saw_intact_ctrl_dep = false;
+  copy_insertion.set_notify_before_eliding_copy(
+      [&](const HloInstruction* copy) {
+        elided.push_back(std::string(copy->name()));
+        if (copy->name() == "c_elide") {
+          saw_intact_users = copy->user_count() == 1 &&
+                             copy->users()[0]->name() == "c_skip" &&
+                             copy->operand(0)->name() == "a";
+          saw_intact_ctrl_dep = copy->control_predecessors().size() == 1 &&
+                                copy->control_predecessors()[0]->name() == "z";
+        }
+      });
+  ASSERT_OK(copy_insertion.RemoveUnnecessaryCopies(module.get()));
+  EXPECT_THAT(elided, ::testing::ElementsAre("c_elide"));
+  EXPECT_TRUE(saw_intact_users);
+  EXPECT_TRUE(saw_intact_ctrl_dep);
+  EXPECT_EQ(FindInstruction(module.get(), "c_skip")->operand(0)->name(), "a");
+  EXPECT_EQ(FindInstruction(module.get(), "dus")->operand(0)->name(), "c_keep");
+}
+
+// Verifies that `notify_before_eliding_copy` observes an elided root copy while
+// `IsRoot()` is still true, before `ReplaceAllUsesWith` updates the root.
+TEST_F(CopyInsertionTest, NotifyBeforeElidingCopySeesRootCopyBeforeReplace) {
+  constexpr absl::string_view kHlo = R"(
+HloModule NotifyBeforeElidingCopyRoot, is_scheduled=true
+
+ENTRY main {
+  p0 = f32[8]{0} parameter(0)
+  a = f32[8]{0} negate(p0)
+  ROOT c_root = f32[8]{0} copy(a)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  CopyInsertion copy_insertion(&alias_info_);
+  bool saw_root = false;
+  copy_insertion.set_notify_before_eliding_copy(
+      [&](const HloInstruction* copy) {
+        if (copy->name() == "c_root") {
+          saw_root = copy->IsRoot() && copy->operand(0)->name() == "a";
+        }
+      });
+  ASSERT_OK(copy_insertion.RemoveUnnecessaryCopies(module.get()));
+  EXPECT_TRUE(saw_root);
+  EXPECT_EQ(module->entry_computation()->root_instruction()->name(), "a");
+}
+
 }  // namespace
 }  // namespace xla
