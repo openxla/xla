@@ -6376,12 +6376,14 @@ Future<> CommonPjRtBufferImpl::ToLiteralImpl(
           if (generated.IsKnownReady()) {
             copy_literal_async(generated.Await());
           } else {
+            // The executor may run the callback on a thread without the
+            // caller's context, so capture it here.
             generated.OnReady(
                 *common_client->async_work_runner(),
-                [copy_literal_async = std::move(copy_literal_async)](
-                    const absl::StatusOr<MutableLiteralBase*>& value) mutable {
-                  copy_literal_async(value);
-                });
+                tsl::WithCurrentContext(
+                    [copy_literal_async = std::move(copy_literal_async)](
+                        const absl::StatusOr<MutableLiteralBase*>&
+                            value) mutable { copy_literal_async(value); }));
           }
         }
       });
