@@ -42,7 +42,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/optional_ref.h"
-#include "google/protobuf/text_format.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/DataLayout.h"
@@ -56,15 +55,9 @@ limitations under the License.
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/LLVM.h"
+#include "google/protobuf/text_format.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
-#include "tsl/platform/cpu_info.h"
-#include "tsl/platform/numbers.h"
-#include "tsl/platform/path.h"
-#include "tsl/platform/platform.h"
-#include "tsl/platform/protobuf.h"  // IWYU pragma: keep
-#include "tsl/profiler/lib/scoped_annotation.h"
-#include "tsl/profiler/lib/traceme.h"
 #include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
 #include "xla/backends/core/autotuner/in_memory_store.h"
@@ -153,6 +146,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/ragged_all_to_all_canonicalizer.h"
 #include "xla/backends/gpu/hlo/transforms/ragged_all_to_all_decomposer.h"
 #include "xla/backends/gpu/hlo/transforms/ragged_all_to_all_multi_host_decomposer.h"
+#include "xla/backends/gpu/hlo/transforms/ragged_dot_backend_selector.h"
 #include "xla/backends/gpu/hlo/transforms/reduce_scatter_creator.h"
 #include "xla/backends/gpu/hlo/transforms/reduction_degenerate_dim_remover.h"
 #include "xla/backends/gpu/hlo/transforms/reduction_dimension_grouper.h"
@@ -358,6 +352,13 @@ limitations under the License.
 #include "xla/util/split_proto/split_proto_reader.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/cpu_info.h"
+#include "tsl/platform/numbers.h"
+#include "tsl/platform/path.h"
+#include "tsl/platform/platform.h"
+#include "tsl/platform/protobuf.h"  // IWYU pragma: keep
+#include "tsl/profiler/lib/scoped_annotation.h"
+#include "tsl/profiler/lib/traceme.h"
 
 namespace xla {
 namespace gpu {
@@ -816,7 +817,7 @@ absl::Status RunOptimizationPasses(
       DebugOptions::DETECTION_MODE_NONE) {
     pipeline.AddPass<UnstableReductionDetector>();
   }
-  pipeline.AddPass<RaggedDotRewriter>(
+  pipeline.AddPass<RaggedDotBackendSelector>(
       gpu_version,
       se::dnn::VersionInfo(gpu_target_config.device_description.dnn_version()),
       gpu_target_config.device_description.runtime_version(),
@@ -825,6 +826,7 @@ absl::Status RunOptimizationPasses(
         return compiler.IsRaggedDotSupportedByCuDnn(
             ragged_dot, gpu_target_config, stream_exec);
       });
+  pipeline.AddPass<RaggedDotRewriter>();
   pipeline.AddPass<ScaledDotRewriter>(
       [&gpu_target_config, is_deviceless](const HloInstruction* instr) {
         Decision d = IsScaledDotSupportedByBackend(instr, gpu_target_config,
@@ -2039,10 +2041,7 @@ namespace {
 void AddGemmRewriterPasses(HloPassPipeline& pipeline,
                            const DebugOptions& debug_options,
                            const se::GpuComputeCapability gpu_version,
-                           const se::SemanticVersion& toolkit_version,
-                           const se::dnn::VersionInfo& cudnn_version,
-                           std::function<Decision(const HloInstruction*)>
-                               is_supported_by_cudnn_fusion) {
+                           const se::SemanticVersion& toolkit_version) {
   // Adding bias to GEMMs is helpful for skipping kernel launches for `add`
   // operations. However, the bias term can add dependencies between the GEMMs
   // that could otherwise be parallelized. Because of this, we disable bias
@@ -2060,8 +2059,7 @@ void AddGemmRewriterPasses(HloPassPipeline& pipeline,
 
   GemmRewriterOptions fp8_options{GemmRewriterOptions::DType::kFp8Only,
                                   bias_mode};
-  pipeline.AddPass<GemmRewriter>(gpu_version, toolkit_version, fp8_options,
-                                 cudnn_version, is_supported_by_cudnn_fusion);
+  pipeline.AddPass<GemmRewriter>(gpu_version, toolkit_version, fp8_options);
 
   // Rewrite dots with the algorithms that cannot be handled by cublas directly.
   // I.e. transform single dot into a chain of dots with the default algorithm
@@ -2078,8 +2076,7 @@ void AddGemmRewriterPasses(HloPassPipeline& pipeline,
 
   pipeline.AddPass<GemmRewriter>(
       gpu_version, toolkit_version,
-      GemmRewriterOptions{GemmRewriterOptions::DType::kNonFp8Only, bias_mode},
-      cudnn_version, std::move(is_supported_by_cudnn_fusion));
+      GemmRewriterOptions{GemmRewriterOptions::DType::kNonFp8Only, bias_mode});
 }
 }  // namespace
 
@@ -2176,12 +2173,7 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     // Rewrite GEMMs into custom calls.
     AddGemmRewriterPasses(
         pipeline, debug_options, gpu_version,
-        gpu_target_config.device_description.runtime_version(),
-        se::dnn::VersionInfo(
-            gpu_target_config.device_description.dnn_version()),
-        [this, &gpu_target_config, stream_exec](const HloInstruction* r) {
-          return IsRaggedDotSupportedByCuDnn(r, gpu_target_config, stream_exec);
-        });
+        gpu_target_config.device_description.runtime_version());
 
     // Rewrite GEMMs with broadcasted inputs as strided GEMMs.
     pipeline.AddPass<GemmBroadcastFoldingRewriter>();
