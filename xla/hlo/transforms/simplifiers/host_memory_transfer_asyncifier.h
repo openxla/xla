@@ -16,6 +16,8 @@ limitations under the License.
 #define XLA_HLO_TRANSFORMS_SIMPLIFIERS_HOST_MEMORY_TRANSFER_ASYNCIFIER_H_
 
 #include <cstdint>
+#include <functional>
+#include <utility>
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
@@ -37,8 +39,17 @@ them into the async ops. This includes, but is not limited to:
 */
 class HostMemoryTransferAsyncifier : public HloModulePass {
  public:
-  explicit HostMemoryTransferAsyncifier(int64_t host_memory_space_color)
-      : kHostMemorySpaceColor(host_memory_space_color) {}
+  // Optional predicate called on host-to-device DynamicSlice instructions.
+  // When provided and it returns false, the dynamic-slice is decomposed into an
+  // async host-to-device Copy of the host operand followed by an on-device
+  // DynamicSlice instead of converting the DynamicSlice itself to async.
+  explicit HostMemoryTransferAsyncifier(
+      int64_t host_memory_space_color,
+      std::function<bool(const HloInstruction*)>
+          is_host_dynamic_slice_supported_fn = nullptr)
+      : kHostMemorySpaceColor(host_memory_space_color),
+        is_host_dynamic_slice_supported_fn_(
+            std::move(is_host_dynamic_slice_supported_fn)) {}
   ~HostMemoryTransferAsyncifier() override = default;
 
   absl::string_view name() const override {
@@ -52,6 +63,8 @@ class HostMemoryTransferAsyncifier : public HloModulePass {
 
  private:
   const int64_t kHostMemorySpaceColor;
+  std::function<bool(const HloInstruction*)>
+      is_host_dynamic_slice_supported_fn_;
 };
 
 }  // namespace xla
