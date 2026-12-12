@@ -2876,19 +2876,47 @@ absl::Status BufferAssigner::AssignBuffersForGlobalComputations(
   };
 
   std::vector<Comparator> comparators;
-  if (!fixed_offset_for_buffer_.empty()) {
+  auto push_priority_by_size = [&](auto pred) {
     comparators.push_back(
-        [&](const HloBuffer* a, const HloBuffer* b) -> std::optional<bool> {
-          bool a_fixed = has_fixed_offset(a);
-          bool b_fixed = has_fixed_offset(b);
-          if (a_fixed != b_fixed) {
-            return a_fixed > b_fixed;
+        [&, pred = std::move(pred)](const HloBuffer* a,
+                                    const HloBuffer* b) -> std::optional<bool> {
+          bool a_first = pred(a);
+          bool b_first = pred(b);
+          if (a_first != b_first) {
+            return a_first > b_first;
           }
-          if (a_fixed) {
+          if (a_first) {
             return CompareSize(size_of, a, b);
           }
           return std::nullopt;
         });
+  };
+  if (!fixed_offset_for_buffer_.empty()) {
+    push_priority_by_size(has_fixed_offset);
+  }
+  // Buffers with custom interference overrides cannot be delayed to heap
+  // simulation (DelayTemporaryBufferAssignment). Assign them before delayable
+  // temps so a larger temp does not occupy a shared allocation and split off a
+  // smaller custom interference buffer. Skipped under FAST_MERGE, whose sweep
+  // line requires start time order; fallback to SPATIAL still uses this path.
+  absl::flat_hash_set<const HloBuffer*> custom_interference_buffers;
+  if (opts_.live_range_interference_options.has_value() &&
+      algorithm != buffer_assignment::
+                       AssignmentAlgorithmForComputationsWithoutOrderingProto::
+                           FAST_MERGE) {
+    for (const HloBuffer* buffer : sorted_buffers) {
+      if (absl::c_any_of(buffer->values(), [&](const HloValue* value) {
+            return opts_.live_range_interference_options
+                ->has_custom_interference(assignment->alias_analysis(), *value);
+          })) {
+        custom_interference_buffers.insert(buffer);
+      }
+    }
+    if (!custom_interference_buffers.empty()) {
+      push_priority_by_size([&](const HloBuffer* buffer) {
+        return custom_interference_buffers.contains(buffer);
+      });
+    }
   }
   switch (buffer_order) {
     case BufferOrder::kBiggestFirst:

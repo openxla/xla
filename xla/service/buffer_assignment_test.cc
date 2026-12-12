@@ -8359,6 +8359,90 @@ ENTRY main {
 }
 
 TEST_F(BufferAssignmentTest,
+       CustomInterferenceBuffersAssignedBeforeDelayableTemps) {
+  // `temp_during_0` (8 KiB) already sets the sequential heap peak to 8 KiB, so
+  // delaying `temp` (8 KiB, overlapping `call-start.1`) is free. Without
+  // prioritizing custom interference buffers, `temp` steals `call-start.0`'s
+  // 16 KiB allocation and forces `call-start.1` (4 KiB) into an extra 4 KiB
+  // standalone allocation (28 KiB vs 24 KiB).
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main, is_scheduled=true
+
+ENTRY main {
+  call-start.0 = ((), (), (s32[4096]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  temp_during_0 = s32[2048]{0} custom-call(), custom_call_target="AllocateBuffer"
+  call-done.0 = () call-done(call-start.0)
+  temp0_use = s32[1]{0} slice(temp_during_0), slice={[0:1]}
+  temp = s32[2048]{0} custom-call(), custom_call_target="AllocateBuffer"
+  call-start.1 = ((), (), (s32[1024]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.1 = () call-done(call-start.1)
+  temp_use = s32[1]{0} slice(temp), slice={[0:1]}
+  ROOT out = (s32[1]{0}, s32[1]{0}) tuple(temp0_use, temp_use)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  BufferAssigner::Options opts;
+  opts.allocate_buffers_for_constants = true;
+  opts.must_not_live_out = [](const HloAliasAnalysis&,
+                              const HloInstruction* instruction,
+                              const ShapeIndex&) -> bool {
+    return absl::StartsWith(instruction->name(), "call-start");
+  };
+  BufferAssignment::LiveRangeInterferenceOptions live_range_opts;
+  live_range_opts.has_custom_interference = [](const HloAliasAnalysis&,
+                                               const HloValue& value) -> bool {
+    return absl::StartsWith(value.instruction()->name(), "call-start") &&
+           value.index() == ShapeIndex{2, 0};
+  };
+  live_range_opts.interferes = [](const HloAliasAnalysis&, const HloValue& lhs,
+                                  const HloValue& rhs) -> std::optional<bool> {
+    if (absl::StartsWith(lhs.instruction()->name(), "call-start") &&
+        absl::StartsWith(rhs.instruction()->name(), "call-start") &&
+        lhs.index() == ShapeIndex{2, 0} && rhs.index() == ShapeIndex{2, 0}) {
+      return false;
+    }
+    return std::nullopt;
+  };
+  opts.live_range_interference_options = live_range_opts;
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> buffers,
+      BufferAssigner::Run(
+          module.get(),
+          std::make_unique<SequentialHloOrdering>(module->schedule()),
+          &BufferSizeBytes, &alias_info_,
+          [](LogicalBuffer::Color) { return 1; }, std::move(opts)));
+
+  const HloInstruction* call_start0 =
+      module->entry_computation()->GetInstructionWithName("call-start.0");
+  const HloInstruction* call_start1 =
+      module->entry_computation()->GetInstructionWithName("call-start.1");
+
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice slice0,
+                       buffers->GetUniqueSlice(call_start0, ShapeIndex{2, 0}));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice slice1,
+                       buffers->GetUniqueSlice(call_start1, ShapeIndex{2, 0}));
+
+  // Both custom interference buffers share the same offset in the combined temp
+  // allocation, avoiding an extra 4 KiB standalone allocation (24 KiB + small
+  // tuple/slice buffers vs 28 KiB).
+  EXPECT_EQ(slice0.offset(), slice1.offset());
+  int64_t total_temp_bytes = 0;
+  for (const BufferAllocation& alloc : buffers->Allocations()) {
+    if (alloc.IsPreallocatedTempBuffer()) {
+      total_temp_bytes += alloc.size();
+    }
+  }
+  EXPECT_LT(total_temp_bytes, 25 * 1024);
+}
+
+TEST_F(BufferAssignmentTest,
        CustomInterferenceIgnoredWhenLiveRangesDoNotOverlap) {
   constexpr absl::string_view kHlo = R"hlo(
 HloModule main, is_scheduled=true
