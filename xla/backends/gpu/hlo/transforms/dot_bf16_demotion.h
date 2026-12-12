@@ -28,7 +28,7 @@ namespace xla::gpu {
 
 // Losslessly demotes TF32-eligible F32 dots to BF16 within each non-fusion
 // computation when both operands are provably BF16-exact and demoting their
-// producer chains will not duplicate materialized F32 buffers.
+// producer chains will not increase materialized buffer bytes.
 //
 // Runs after simplification (CallInliner/ConditionalSimplifier/HloCSE/HloDCE)
 // and before DotMerger:
@@ -38,6 +38,11 @@ namespace xla::gpu {
 //    `reduce-precision`) and unary value-preserving data-movement chain on top
 //    is demoted (and cached so multiple demotable dots share one BF16 chain)
 //    only if every node on the chain is consumed exclusively by demotable dots.
+//  - Operands whose BF16-exactness flows through control flow or multi-operand
+//    value-preserving ops (`conditional`, `select`, `gather`, `minimum`/
+//    `maximum`, min/max `reduce`, `pad`, `concatenate`, etc.) can be narrowed
+//    with a shared `convert<bf16>` when the connected component of coupled dots
+//    does not increase total materialized operand bytes.
 class DotBf16Demotion : public HloModulePass {
  public:
   explicit DotBf16Demotion(const se::GpuComputeCapability& gpu_version =
