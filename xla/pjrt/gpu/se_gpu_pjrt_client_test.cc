@@ -23,6 +23,7 @@ limitations under the License.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <new>
 #include <numeric>
@@ -90,6 +91,7 @@ limitations under the License.
 #include "xla/pjrt/common_pjrt_client.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/pjrt/gpu/allocator_config.h"
+#include "xla/pjrt/gpu/gpu_helpers.h"
 #include "xla/pjrt/gpu/se_gpu_topology_description.h"
 #include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/host_memory_spaces.h"
@@ -117,13 +119,14 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/mock_stream_executor.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/tsl/platform/env.h"
 #if GOOGLE_CUDA
 #include "xla/pjrt/gpu/vmm_allocator_gate.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/cuda/cuda_device_address_vmm_allocator.h"
-#include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu/locality_domain_memory.h"
 #elif TENSORFLOW_USE_ROCM
 #include "xla/pjrt/gpu/vmm_allocator_gate.h"
@@ -5959,6 +5962,171 @@ TEST(StreamExecutorGpuClientTest,
   ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> h2d_actual,
                        dev_dst->ToLiteral().Await());
   EXPECT_EQ(*h2d_actual, expected);
+}
+
+class ConfidentialComputingStreamExecutor
+    : public ::testing::NiceMock<se::MockStreamExecutor> {
+ public:
+  explicit ConfidentialComputingStreamExecutor(se::StreamExecutor* wrapped)
+      : wrapped_(wrapped),
+        device_description_(wrapped->GetDeviceDescription()) {
+    device_description_.set_confidential_computing_enabled(true);
+
+    ON_CALL(*this, device_ordinal()).WillByDefault([this]() {
+      return wrapped_->device_ordinal();
+    });
+    ON_CALL(*this, numa_node()).WillByDefault([this]() {
+      return wrapped_->numa_node();
+    });
+    ON_CALL(*this, GetDeviceDescription())
+        .WillByDefault(::testing::ReturnRef(device_description_));
+    ON_CALL(*this, GetPlatform()).WillByDefault([this]() {
+      return wrapped_->GetPlatform();
+    });
+    ON_CALL(*this, CreateStream(_))
+        .WillByDefault(
+            [this](
+                std::optional<std::variant<se::StreamPriority, int>> priority) {
+              return wrapped_->CreateStream(priority);
+            });
+    ON_CALL(*this, CreateEvent()).WillByDefault([this]() {
+      return wrapped_->CreateEvent();
+    });
+    ON_CALL(*this, CreateMemoryAllocator(_))
+        .WillByDefault([this](se::MemorySpace memory_space) {
+          return wrapped_->CreateMemoryAllocator(memory_space);
+        });
+    ON_CALL(*this, HostMemoryAllocate(_)).WillByDefault([this](uint64_t size) {
+      return wrapped_->HostMemoryAllocate(size);
+    });
+    ON_CALL(*this, Allocate(_, _))
+        .WillByDefault([this](uint64_t size, int64_t memory_space) {
+          return wrapped_->Allocate(size, memory_space);
+        });
+    ON_CALL(*this, Deallocate(_))
+        .WillByDefault(
+            [this](se::DeviceAddressBase* mem) { wrapped_->Deallocate(mem); });
+    ON_CALL(*this, Activate()).WillByDefault([this]() {
+      return wrapped_->Activate();
+    });
+    ON_CALL(*this, SynchronizeAllActivity()).WillByDefault([this]() {
+      return wrapped_->SynchronizeAllActivity();
+    });
+    ON_CALL(*this, DeviceMemoryUsage(_, _))
+        .WillByDefault([this](int64_t* free, int64_t* total) {
+          return wrapped_->DeviceMemoryUsage(free, total);
+        });
+    ON_CALL(*this, GetMemoryLimitBytes()).WillByDefault([this]() {
+      return wrapped_->GetMemoryLimitBytes();
+    });
+    ON_CALL(*this, DeallocateStream(_))
+        .WillByDefault(
+            [this](se::Stream* stream) { wrapped_->DeallocateStream(stream); });
+  }
+
+  absl::StatusOr<se::MemorySpace> GetPointerMemorySpace(
+      const void* ptr) override {
+    return wrapped_->GetPointerMemorySpace(ptr);
+  }
+
+ private:
+  se::StreamExecutor* wrapped_;
+  se::DeviceDescription device_description_;
+};
+
+std::map<int, std::unique_ptr<LocalDeviceState>> MakeSharedLocalDeviceStates(
+    se::StreamExecutor* executor, LocalClient* local_client) {
+  std::map<int, std::unique_ptr<LocalDeviceState>> local_device_states;
+  local_device_states.emplace(
+      0, std::make_unique<LocalDeviceState>(
+             executor, local_client, LocalDeviceState::kComputeSynchronized,
+             /*max_inflight_computations=*/32, /*allow_event_reuse=*/true,
+             /*use_callback_stream=*/true, /*device_ordinal=*/0));
+  return local_device_states;
+}
+
+TEST(StreamExecutorGpuClientTest,
+     SharedClientAllowsBasicHostMemoryAllocatorUnderConfidentialComputing) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> base_client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  auto* base_raw_client = absl::down_cast<CommonPjRtClient*>(base_client.get())
+                              ->raw_client()
+                              ->down_cast<PjRtStreamExecutorRawClient>();
+  LocalClient* local_client = base_raw_client->client();
+  se::StreamExecutor* executor = base_raw_client->executor();
+  ASSERT_NE(local_client, nullptr);
+  ASSERT_NE(executor, nullptr);
+
+  ConfidentialComputingStreamExecutor cc_executor(executor);
+  ASSERT_OK_AND_ASSIGN(
+      auto gpu_host_allocator,
+      GetGpuHostAllocator(&cc_executor, /*preallocate=*/false));
+  auto host_memory_allocator = std::make_unique<BasicHostMemoryAllocator>(
+      std::move(gpu_host_allocator), tsl::Allocator::kAllocatorAlignment);
+  auto allocator =
+      std::make_unique<se::StreamExecutorAddressAllocator>(&cc_executor);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtClient> shared_client,
+      GetSharedStreamExecutorGpuClient(
+          GetTestGpuClientOptions(), local_client,
+          MakeSharedLocalDeviceStates(&cc_executor, local_client),
+          std::move(allocator), std::move(host_memory_allocator)));
+
+  auto* shared_raw_client =
+      absl::down_cast<CommonPjRtClient*>(shared_client.get())
+          ->raw_client()
+          ->down_cast<PjRtStreamExecutorRawClient>();
+  EXPECT_TRUE(shared_raw_client->confidential_computing_enabled());
+  EXPECT_FALSE(shared_raw_client->has_custom_host_memory_allocator());
+  EXPECT_NE(shared_raw_client->GetHostMemoryAllocator(), nullptr);
+
+  PjRtDevice* device = shared_client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_memory_space,
+      device->memory_space_by_kind(PinnedHostMemorySpace::kKind));
+  const std::vector<int32_t> data = {5, 6, 7, 8};
+  const Shape shape = ShapeUtil::MakeShape(S32, {4});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      shared_client->BufferFromHostBuffer(
+          data.data(), shape.element_type(), shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall, nullptr,
+          pinned_memory_space, /*device_layout=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> literal,
+                       buffer->ToLiteral().Await());
+  EXPECT_TRUE(
+      LiteralTestUtil::Equal(LiteralUtil::CreateR1<int32_t>(data), *literal));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     SharedClientRejectsCustomHostMemoryAllocatorUnderConfidentialComputing) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> base_client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  auto* base_raw_client = absl::down_cast<CommonPjRtClient*>(base_client.get())
+                              ->raw_client()
+                              ->down_cast<PjRtStreamExecutorRawClient>();
+  LocalClient* local_client = base_raw_client->client();
+  se::StreamExecutor* executor = base_raw_client->executor();
+  ASSERT_NE(local_client, nullptr);
+  ASSERT_NE(executor, nullptr);
+
+  ConfidentialComputingStreamExecutor cc_executor(executor);
+  RecordingAllocator::AllocationSet allocations;
+  auto custom_host_memory_allocator = std::make_unique<RecordingAllocator>(
+      allocations, HostMemoryAllocator::Options{});
+  auto allocator =
+      std::make_unique<se::StreamExecutorAddressAllocator>(&cc_executor);
+
+  EXPECT_THAT(
+      GetSharedStreamExecutorGpuClient(
+          GetTestGpuClientOptions(), local_client,
+          MakeSharedLocalDeviceStates(&cc_executor, local_client),
+          std::move(allocator), std::move(custom_host_memory_allocator)),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Custom host memory allocator is not "
+                         "supported")));
 }
 
 }  // namespace
