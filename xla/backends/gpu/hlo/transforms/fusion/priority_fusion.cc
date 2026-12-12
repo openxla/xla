@@ -1145,6 +1145,16 @@ class PriorityFusionQueue {
         return FusionDecision::Forbid(
             "fusion into output of a reduce fusion would create a loop fusion");
       }
+      // The concatenate emitter evaluates a scalar operand on one thread.
+      // Keep reductions of up to a warp of inputs fused to save a launch.
+      if (analysis_fused.emitter_fusion_kind() ==
+              HloFusionAnalysis::EmitterFusionKind::kConcatenate &&
+          ShapeUtil::IsEffectiveScalar(producer->shape()) &&
+          fusion_info_cache_.GetMinReduceInputElements(*producer).value_or(0) >
+              device_info_->threads_per_warp()) {
+        return FusionDecision::Forbid(
+            "the concatenate emitter would serialize a scalar reduction");
+      }
     }
 
     // Avoid cases where we'd create a fusion that hit limitations in ptxas.

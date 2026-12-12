@@ -414,6 +414,36 @@ TEST_F(PriorityFusionTest, DoNotChangeReductionFusionToLoopFusion) {
               absl_testing::IsOkAndHolds(false));
 }
 
+TEST_F(PriorityFusionTest, ScalarReductionIntoConcatenate) {
+  constexpr char kHlo[] = R"hlo(
+    HloModule test_module
+
+    add {
+      lhs = f64[] parameter(0)
+      rhs = f64[] parameter(1)
+      ROOT sum = f64[] add(lhs, rhs)
+    }
+
+    ENTRY main {
+      x = f64[%d]{0} parameter(0)
+      zero = f64[] constant(0)
+      total = f64[] reduce(x, zero), dimensions={0}, to_apply=add
+      tail = f64[1]{0} bitcast(total)
+      ROOT concat = f64[%d]{0} concatenate(x, tail), dimensions={0}
+    }
+  )hlo";
+
+  // The bitcast can fuse with the concatenate, but the reduction should
+  // still use the parallel reduction emitter.
+  using Kind = HloFusionAnalysis::EmitterFusionKind;
+  EXPECT_THAT(RunAndGetFusionKinds(absl::StrFormat(kHlo, 10000, 10001)),
+              UnorderedElementsAre(Kind::kReduction, Kind::kConcatenate));
+
+  // A short reduction can stay in the concatenate kernel.
+  EXPECT_THAT(RunAndGetFusionKinds(absl::StrFormat(kHlo, 32, 33)),
+              ElementsAre(Kind::kConcatenate));
+}
+
 TEST_F(PriorityFusionTest, DoNotFuseTransposeIntoReduce) {
   absl::string_view kHlo = R"(
     HloModule test_module
