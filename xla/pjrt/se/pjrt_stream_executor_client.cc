@@ -99,10 +99,6 @@ limitations under the License.
 #include "riegeli/bytes/cord_reader.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
-#include "tsl/platform/context.h"
-#include "tsl/platform/fingerprint.h"
-#include "tsl/platform/mem.h"
-#include "tsl/profiler/lib/traceme.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/client/local_client.h"
 #include "xla/executable_run_options.h"
@@ -170,6 +166,7 @@ limitations under the License.
 #include "xla/stream_executor/abi/executable_abi_version.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_allocator.h"
+#include "xla/stream_executor/gpu/locality_domain_memory.h"
 #include "xla/stream_executor/integrations/tf_allocator_adapter.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
@@ -183,6 +180,10 @@ limitations under the License.
 #include "xla/util/split_proto/split_executable_and_options_writer.h"
 #include "xla/util/split_proto/split_proto_reader.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/context.h"
+#include "tsl/platform/fingerprint.h"
+#include "tsl/platform/mem.h"
+#include "tsl/profiler/lib/traceme.h"
 
 namespace xla {
 
@@ -384,6 +385,30 @@ void StallStreamOnError(LocalDeviceState* local_device, se::Stream* stream) {
   }
 }
 
+std::optional<int64_t> LocalityDomainMemorySpaceFromKindId(int kind_id) {
+  static const auto* const kKindIdToMemorySpace = []() {
+    auto* map = new absl::flat_hash_map<int, int64_t>();
+    map->reserve(se::gpu::kMaxLocalityDomains);
+    for (int64_t domain = 0; domain < se::gpu::kMaxLocalityDomains; ++domain) {
+      absl::StatusOr<int> domain_kind_id =
+          se::gpu::LocalityDomainMemoryKindId(domain);
+      absl::StatusOr<int64_t> memory_space =
+          se::gpu::EncodeLocalityDomainMemorySpace(domain);
+      CHECK_OK(domain_kind_id);
+      CHECK_OK(memory_space);
+      CHECK(map->emplace(*domain_kind_id, *memory_space).second)
+          << "Duplicate PjRT memory-space kind-id for locality domain "
+          << domain;
+    }
+    return map;
+  }();
+  auto it = kKindIdToMemorySpace->find(kind_id);
+  if (it == kKindIdToMemorySpace->end()) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
 }  // namespace
 
 absl::StatusOr<PjRtRawBufferRef> PjRtStreamExecutorRawClient::AllocateRawBuffer(
@@ -404,9 +429,14 @@ absl::StatusOr<PjRtRawBufferRef> PjRtStreamExecutorRawClient::AllocateRawBuffer(
   ABSL_ASSIGN_OR_RETURN(
       LocalDeviceState * local_device,
       GetLocalDeviceState(LocalDeviceId(memory_space->local_device_id)));
-  auto layout_memory_space = Layout::kDefaultMemorySpace;
+  int64_t layout_memory_space = Layout::kDefaultMemorySpace;
   if (memory_space->memory_kind_id == PinnedHostMemorySpace::kKindId) {
     layout_memory_space = Layout::kHostMemorySpace;
+  } else if (std::optional<int64_t> locality_memory_space =
+                 LocalityDomainMemorySpaceFromKindId(
+                     memory_space->memory_kind_id);
+             locality_memory_space.has_value()) {
+    layout_memory_space = *locality_memory_space;
   } else if (memory_space->memory_kind_id !=
              PjRtStreamExecutorMemorySpace::kDefaultKindId) {
     return absl::InvalidArgumentError(
