@@ -18,7 +18,6 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <type_traits>
 #include <utility>
 
 #include "absl/status/status.h"
