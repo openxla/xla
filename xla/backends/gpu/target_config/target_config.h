@@ -69,6 +69,7 @@ struct GpuTargetConfig {
   std::string ToString() { return ToProto().DebugString(); }
 
   stream_executor::DeviceDescription device_description;
+  stream_executor::TargetGpuComputeCapability target_compute_capability;
   std::string platform_name;
   std::string device_description_str;
 

@@ -19,12 +19,14 @@ limitations under the License.
 
 #include <string>
 
+#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
+#include "xla/stream_executor/sycl/oneapi_compute_capability.h"
 #include "xla/xla_data.pb.h"
 
 namespace stream_executor {
@@ -185,6 +187,58 @@ TEST(GpuComputeCapability, ProtoConversion) {
       GpuComputeCapability::FromProto(
           GpuComputeCapability(RocmComputeCapability("gfx908")).ToProto()),
       IsOkAndHolds(GpuComputeCapability(RocmComputeCapability("gfx908"))));
+}
+
+TEST(TargetGpuComputeCapability, ProtoConversionAndHelpers) {
+  const TargetGpuComputeCapability h100_target(
+      TargetCudaComputeCapability::H100Accelerated());
+  EXPECT_TRUE(h100_target.IsCuda());
+  EXPECT_FALSE(h100_target.IsRocm());
+  EXPECT_FALSE(h100_target.IsOneAPI());
+  EXPECT_EQ(h100_target.ToString(), "9.0a");
+  EXPECT_THAT(TargetGpuComputeCapability::FromProto(h100_target.ToProto()),
+              IsOkAndHolds(h100_target));
+  EXPECT_EQ(h100_target.device_capability(),
+            DeviceGpuComputeCapability(DeviceCudaComputeCapability::Hopper()));
+
+  const TargetGpuComputeCapability rocm_target(RocmComputeCapability("gfx942"));
+  EXPECT_TRUE(rocm_target.IsRocm());
+  EXPECT_EQ(rocm_target.ToString(), "gfx942");
+  EXPECT_THAT(TargetGpuComputeCapability::FromProto(rocm_target.ToProto()),
+              IsOkAndHolds(rocm_target));
+  EXPECT_EQ(rocm_target.device_capability(),
+            DeviceGpuComputeCapability(RocmComputeCapability("gfx942")));
+
+  const TargetGpuComputeCapability oneapi_target(
+      OneAPIComputeCapability::PVC());
+  EXPECT_TRUE(oneapi_target.IsOneAPI());
+  EXPECT_THAT(TargetGpuComputeCapability::FromProto(oneapi_target.ToProto()),
+              IsOkAndHolds(oneapi_target));
+  EXPECT_EQ(oneapi_target.device_capability(),
+            DeviceGpuComputeCapability(OneAPIComputeCapability::PVC()));
+
+  EXPECT_EQ(TargetGpuComputeCapability::DefaultForDevice(
+                DeviceGpuComputeCapability(DeviceCudaComputeCapability(9, 0))),
+            h100_target);
+  EXPECT_EQ(TargetGpuComputeCapability::DefaultForDevice(
+                DeviceGpuComputeCapability(DeviceCudaComputeCapability(11, 0))),
+            TargetGpuComputeCapability(TargetCudaComputeCapability(
+                11, 0,
+                TargetCudaComputeCapability::FeatureExtension::
+                    kAcceleratedFeatures)));
+  EXPECT_EQ(TargetGpuComputeCapability::DefaultForDevice(
+                DeviceGpuComputeCapability(DeviceCudaComputeCapability(12, 0))),
+            TargetGpuComputeCapability(TargetCudaComputeCapability(12, 0)));
+  EXPECT_EQ(TargetGpuComputeCapability::DefaultForDevice(
+                DeviceGpuComputeCapability(RocmComputeCapability("gfx942"))),
+            rocm_target);
+
+  EXPECT_EQ(TargetGpuComputeCapability::FromLegacy(h100_target.ToLegacy()),
+            h100_target);
+
+  GpuComputeCapabilityProto empty_proto;
+  EXPECT_THAT(TargetGpuComputeCapability::FromProto(empty_proto),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(ExecutionUnitDescription, ProtoConversion) {
