@@ -63,6 +63,7 @@ limitations under the License.
 #include "tsl/platform/context.h"
 #include "tsl/platform/cpu_info.h"
 #include "tsl/platform/denormal.h"
+#include "tsl/platform/fingerprint.h"
 #include "tsl/platform/numa.h"
 #include "tsl/profiler/lib/connected_traceme.h"
 #include "tsl/profiler/lib/context_types.h"
@@ -1236,6 +1237,10 @@ absl::Status CommonPjRtClient::Linearize(
 
 absl::StatusOr<DeviceAssignment> CommonPjRtClient::GetDefaultDeviceAssignment(
     int num_replicas, int num_partitions) const {
+  if (multi_slice_config_ != nullptr) {
+    return Unimplemented(
+        "MegaScale devices must be assigned explicitly by jax.");
+  }
   return GetDefaultDeviceAssignment(num_replicas, std::nullopt, num_partitions,
                                     nullptr);
 }
@@ -1246,12 +1251,16 @@ absl::StatusOr<DeviceAssignment> CommonPjRtClient::GetDefaultDeviceAssignment(
     const MultiSliceConfigInterface* multi_slice_config) const {
   ABSL_ASSIGN_OR_RETURN(auto* topology, GetTopologyDescription());
   return topology->GetDefaultDeviceAssignment(
-      process_index(), num_replicas, num_replicas_per_slice, num_partitions,
-      multi_slice_config);
+      slice_local_process_index_, num_replicas, num_replicas_per_slice,
+      num_partitions, multi_slice_config);
 }
 
 absl::StatusOr<PjRtExecutableRef> CommonPjRtClient::Compile(
     const XlaComputation& computation, CompileOptions options) {
+  if (multi_slice_config_ != nullptr &&
+      options.executable_build_options.has_device_assignment()) {
+    options.set_multi_slice_config(multi_slice_config_);
+  }
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                         GetTopologyDescription());
   return PjRtCompile(options, computation, *topology, this);
@@ -1260,6 +1269,10 @@ absl::StatusOr<PjRtExecutableRef> CommonPjRtClient::Compile(
 absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>>
 CommonPjRtClient::CompileAndLoad(const XlaComputation& computation,
                                  CompileOptions options) {
+  if (multi_slice_config_ != nullptr &&
+      options.executable_build_options.has_device_assignment()) {
+    options.set_multi_slice_config(multi_slice_config_);
+  }
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                         GetTopologyDescription());
   ABSL_ASSIGN_OR_RETURN(PjRtExecutableRef executable,
@@ -1269,6 +1282,10 @@ CommonPjRtClient::CompileAndLoad(const XlaComputation& computation,
 
 absl::StatusOr<PjRtExecutableRef> CommonPjRtClient::Compile(
     MaybeOwningMlirModule module, CompileOptions options) {
+  if (multi_slice_config_ != nullptr &&
+      options.executable_build_options.has_device_assignment()) {
+    options.set_multi_slice_config(multi_slice_config_);
+  }
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                         GetTopologyDescription());
   return PjRtCompile(options, std::move(module), *topology, this);
@@ -1277,6 +1294,10 @@ absl::StatusOr<PjRtExecutableRef> CommonPjRtClient::Compile(
 absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>>
 CommonPjRtClient::CompileAndLoad(MaybeOwningMlirModule module,
                                  CompileOptions options) {
+  if (multi_slice_config_ != nullptr &&
+      options.executable_build_options.has_device_assignment()) {
+    options.set_multi_slice_config(multi_slice_config_);
+  }
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                         GetTopologyDescription());
   bool is_async_compile = enable_async_compilation();
@@ -1395,6 +1416,10 @@ CommonPjRtClient::DeserializeExecutableInternal(
     std::optional<CompileOptions> options, bool for_load) {
   tsl::profiler::TraceMe traceme("CommonPjRtClient::DeserializeExecutable");
   VLOG(1) << "CommonPjRtClient::DeserializeExecutable";
+  if (multi_slice_config_ != nullptr && options.has_value() &&
+      options->executable_build_options.has_device_assignment()) {
+    options->set_multi_slice_config(multi_slice_config_);
+  }
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                         GetTopologyDescription());
   DeserializeExecutableOptions deserialize_options;
@@ -1482,7 +1507,7 @@ absl::Status CommonPjRtClient::ResolveAddressableDevices(
       for (int partition = 0; partition < num_partitions; ++partition) {
         int64_t raw_device_id = (*device_assignment)(replica, partition);
         GlobalDeviceId device_id;
-        if (multi_slice_config != nullptr) {
+        if (multi_slice_config != nullptr && multi_slice_config_ == nullptr) {
           ABSL_ASSIGN_OR_RETURN(
               std::optional<GlobalDeviceId> slice_local_device_id,
               multi_slice_config->GetSliceLocalDeviceId(raw_device_id));
@@ -1506,7 +1531,18 @@ absl::Status CommonPjRtClient::ResolveAddressableDevices(
           continue;
         }
 
-        ABSL_ASSIGN_OR_RETURN(PjRtDevice * device, LookupDevice(device_id));
+        PjRtDevice* device = nullptr;
+        if (multi_slice_config == nullptr && multi_slice_config_ != nullptr) {
+          auto it = slice_local_id_to_device_.find(device_id);
+          if (it == slice_local_id_to_device_.end()) {
+            return InvalidArgument(
+                "No matching slice-local device found for device_id %d",
+                device_id.value());
+          }
+          device = it->second;
+        } else {
+          ABSL_ASSIGN_OR_RETURN(device, LookupDevice(device_id));
+        }
         if (device->process_index() != process_index()) {
           VLOG(3) << "Non-local device: " << device_id;
           continue;
@@ -1576,7 +1612,7 @@ CommonPjRtClient::LoadInternal(
         [this, topology, &compile_options](int num_replicas,
                                            int num_partitions) {
           return topology->GetDefaultDeviceAssignment(
-              process_index(), num_replicas,
+              slice_local_process_index_, num_replicas,
               /*num_replicas_per_slice=*/std::nullopt, num_partitions,
               compile_options.multi_slice_config.get());
         },
@@ -4762,7 +4798,7 @@ absl::Status CommonPjRtLoadedExecutable::ExecutePrepare(
   }
   device_and_assign.local_device_id = device->local_device_id();
   device_and_assign.global_device_id = device->global_device_id();
-  device_and_assign.process_index = device->process_index();
+  device_and_assign.process_index = client()->slice_local_process_index();
   if (options.multi_slice_config != nullptr) {
     device_and_assign.slice_id = options.multi_slice_config->SliceId();
   }
@@ -5328,10 +5364,17 @@ CommonPjRtLoadedExecutable::ExecuteSharded(
 absl::StatusOr<std::vector<std::unique_ptr<PjRtBuffer>>>
 CommonPjRtLoadedExecutable::ExecuteShardedImpl(
     absl::Span<PjRtBuffer* const> argument_handles, PjRtDevice* device,
-    const ExecuteOptions& options,
+    const ExecuteOptions& input_options,
     std::optional<tsl::Future<void>>& returned_future, bool fill_future,
     std::vector<CommonPjRtBuffer::DonatedBufferInfo>* donated_buffer_infos)
     const {
+  std::optional<ExecuteOptions> options_storage;
+  if (client_->multi_slice_config() != nullptr) {
+    options_storage = input_options;
+    options_storage->multi_slice_config = client_->multi_slice_config();
+  }
+  const ExecuteOptions& options =
+      options_storage.has_value() ? *options_storage : input_options;
   if (options.multi_slice_config != nullptr) {
     ABSL_RETURN_IF_ERROR(load_state_->SetupMultiSliceConfig(
         GetExecutable(), options.multi_slice_config));
@@ -5529,8 +5572,28 @@ CommonPjRtLoadedExecutable::ExecutePortableWithDonationRecovery(
 absl::StatusOr<std::vector<std::vector<std::unique_ptr<PjRtBuffer>>>>
 CommonPjRtLoadedExecutable::Execute(
     absl::Span<const std::vector<PjRtBuffer*>> argument_handles,
-    const ExecuteOptions& options,
+    const ExecuteOptions& input_options,
     std::optional<std::vector<tsl::Future<void>>>& returned_futures) const {
+  std::optional<ExecuteOptions> options_storage;
+  if (client_->multi_slice_config() != nullptr) {
+    options_storage = input_options;
+    options_storage->multi_slice_config = client_->multi_slice_config();
+    switch (client_->multi_slice_launch_id_mode()) {
+      case MultiSliceLaunchIdMode::kDeviceSetBased:
+        options_storage->launch_id = 0;
+        break;
+      case MultiSliceLaunchIdMode::kOffsetByModuleName:
+        options_storage->launch_id =
+            launch_counter_.fetch_add(1, std::memory_order_acq_rel);
+        break;
+      case MultiSliceLaunchIdMode::kDefault:
+        break;
+    }
+    VLOG(10) << "Multi-slice launch_id rewritten from "
+             << input_options.launch_id << " to " << options_storage->launch_id;
+  }
+  const ExecuteOptions& options =
+      options_storage.has_value() ? *options_storage : input_options;
   if (options.multi_slice_config != nullptr) {
     ABSL_RETURN_IF_ERROR(load_state_->SetupMultiSliceConfig(
         GetExecutable(), options.multi_slice_config));
@@ -7899,8 +7962,12 @@ CommonPjRtClient::CommonPjRtClient(CommonPjRtClientArgs args)
       platform_version_(std::move(args.platform_version)),
       topology_(std::move(args.topology)),
       process_index_(args.process_index),
+      slice_local_process_index_(
+          args.slice_local_process_index.value_or(args.process_index)),
       plugin_attributes_(std::move(args.plugin_attributes)),
       kv_store_(std::move(args.kv_store)),
+      multi_slice_config_(std::move(args.multi_slice_config)),
+      multi_slice_launch_id_mode_(args.multi_slice_launch_id_mode),
       raw_client_(std::move(args.raw_client)),
       owned_async_work_runner_(MaybeWrapAsyncWorkRunner(raw_client_.get())),
       async_work_runner_(
@@ -7986,6 +8053,36 @@ CommonPjRtClient::CommonPjRtClient(CommonPjRtClientArgs args)
 
 CommonPjRtClient::~CommonPjRtClient() { raw_client_->Quiesce(); }
 
+void CommonPjRtLoadedExecutable::InitLaunchCounter() {
+  auto hlo_modules = GetHloModules();
+  if (hlo_modules.ok() && !hlo_modules->empty()) {
+    const std::string module_name = (*hlo_modules)[0]->name();
+    constexpr int32_t kModuleNameFingerprintMask = 1000;
+    constexpr int32_t kModuleNameFingerprintShift = 1000000;
+    launch_counter_.store(
+        ((tsl::Fingerprint64(module_name) % kModuleNameFingerprintMask) *
+         kModuleNameFingerprintShift) +
+            1,
+        std::memory_order_relaxed);
+    LOG(INFO) << "Multi-slice init launch counter for module: " << module_name
+              << " Counter: " << launch_counter_;
+  } else {
+    LOG(WARNING)
+        << "Could not initialize counter with unique value. Using default: "
+        << launch_counter_;
+  }
+}
+
+absl::StatusOr<CompileOptions> CommonPjRtLoadedExecutable::GetCompileOptions()
+    const {
+  ABSL_ASSIGN_OR_RETURN(CompileOptions options,
+                        PjRtLoadedExecutable::GetCompileOptions());
+  if (client_->multi_slice_config() != nullptr) {
+    options.set_multi_slice_config({});
+  }
+  return options;
+}
+
 void CommonPjRtClient::AttachDevices(
     std::vector<std::unique_ptr<PjRtDevice>> devices,
     std::vector<std::unique_ptr<PjRtMemorySpace>> memory_spaces) {
@@ -7997,6 +8094,16 @@ void CommonPjRtClient::AttachDevices(
     CHECK(
         id_to_device_.insert({device->global_device_id(), device.get()}).second)
         << "Duplicate device id: " << device->global_device_id();
+    if (multi_slice_config_ != nullptr) {
+      absl::StatusOr<std::optional<GlobalDeviceId>> slice_local_id =
+          multi_slice_config_->GetSliceLocalDeviceId(
+              device->global_device_id().value());
+      if (slice_local_id.ok() && slice_local_id->has_value()) {
+        CHECK(slice_local_id_to_device_.insert({**slice_local_id, device.get()})
+                  .second)
+            << "Duplicate slice-local device id: " << **slice_local_id;
+      }
+    }
 
     if (device->IsAddressable()) {
       addressable_devices_.push_back(device.get());
