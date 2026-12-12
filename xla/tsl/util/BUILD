@@ -478,6 +478,7 @@ tsl_cc_test(
     srcs = ["tied_ref_test.cc"],
     deps = [
         ":tied_ref",
+        "//xla/tsl/platform:env",
         "//xla/tsl/platform:test",
         "//xla/tsl/platform:test_main",
     ],
