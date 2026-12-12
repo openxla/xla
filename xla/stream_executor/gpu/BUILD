@@ -351,18 +351,14 @@ cc_library(
     deps = [
         "//xla/tsl/platform:env",
         "//xla/tsl/platform:errors",
-        "//xla/tsl/platform:subprocess",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/log:vlog_is_on",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/strings:string_view",
-        "@tsl//tsl/platform:path",
+        "@llvm-project//clang:driver",
+        "@llvm-project//llvm:Support",
     ],
 )
 
@@ -380,13 +376,11 @@ xla_test(
         "//xla/stream_executor:stream_executor_h",
         "//xla/stream_executor/rocm:rocm_platform",  # buildcleaner: keep
         "//xla/tsl/platform:env",
-        "//xla/tsl/platform:rocm_rocdl_path",
         "//xla/tsl/platform:statusor",
         "@com_google_googletest//:gtest_main",  # buildcleaner: keep
         "@llvm-project//llvm:AsmParser",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:ir_headers",
-        "@tsl//tsl/platform:path",
     ],
 )
 

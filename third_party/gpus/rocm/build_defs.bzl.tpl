@@ -21,7 +21,6 @@ def rocm_info():
       rocm_root: ROCm toolkit directory, relative to the `rocm` directory of
         this repository.
       rocm_version: The composite ROCm version number, e.g. 70200 for 7.2.0.
-      rocm_toolkit_path: Absolute path of the ROCm toolkit on the host.
       rocm_lib_paths: Colon-separated host library directories to add to the
         rpath when building against multiple ROCm installations. Empty unless
         TF_ROCM_MULTIPLE_PATHS was set.
@@ -34,7 +33,6 @@ def rocm_info():
     return struct(
         rocm_root = _ROCM_ROOT,
         rocm_version = %{rocm_version_number},
-        rocm_toolkit_path = "%{rocm_toolkit_path}",
         rocm_lib_paths = "%{rocm_lib_paths}",
         rocm_rbe_docker_image = "%{rocm_rbe_docker_image}",
         rocm_rbe_pool = "%{rocm_rbe_pool}",
@@ -47,23 +45,6 @@ def rocm_info():
             _ROCM_ROOT,
         ),
     )
-
-def rocm_toolkit_path_defines():
-    """Returns `local_defines` that set TF_ROCM_TOOLKIT_PATH.
-
-    The path is an absolute host path (for hermetic ROCm it lies in the bazel
-    output base), so it is kept out of rocm_config.h and passed only to the
-    targets that need it, via `local_defines`, so that it does not become part
-    of the cache key of every action that includes rocm_config.h.
-    """
-    return select({
-        "@local_config_rocm//rocm:build_hermetic": [
-            'TF_ROCM_TOOLKIT_PATH=\\"%{rocm_toolkit_path}\\"',
-        ],
-        "//conditions:default": [
-            'TF_ROCM_TOOLKIT_PATH=\\"%{rocm_install_path}\\"',
-        ],
-    })
 
 # Macros for building ROCm code.
 def if_rocm(if_true, if_false = []):

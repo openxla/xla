@@ -26,7 +26,6 @@ limitations under the License.
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/SourceMgr.h"
-#include "tsl/platform/path.h"
 #include "xla/backends/gpu/target_lowering/amdgpu_backend.h"
 #include "xla/debug_options_flags.h"
 #include "xla/stream_executor/gpu/asm_compiler.h"
@@ -34,23 +33,12 @@ limitations under the License.
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/platform/env.h"
-#include "xla/tsl/platform/rocm_rocdl_path.h"
 #include "xla/tsl/platform/statusor.h"
 
 namespace stream_executor {
 namespace {
 
 TEST(GpuHsacoBundleTest, CompileToHsacoThenBundleGpuAsmWorks) {
-  const std::string rocm_root = tsl::RocmRoot();
-  if (rocm_root.empty()) {
-    GTEST_SKIP() << "ROCm root is empty; clang-offload-bundler is unavailable";
-  }
-  const std::string bundler =
-      tsl::io::JoinPath(rocm_root, "llvm/bin/clang-offload-bundler");
-  if (!tsl::Env::Default()->FileExists(bundler).ok()) {
-    GTEST_SKIP() << "clang-offload-bundler not found at " << bundler;
-  }
-
   ASSERT_OK_AND_ASSIGN(Platform * platform,
                        PlatformManager::PlatformWithName("ROCM"));
   ASSERT_GT(platform->VisibleDeviceCount(), 0);
@@ -99,8 +87,7 @@ declare i32 @llvm.amdgcn.workitem.id.x()
   HsacoImage image;
   image.gfx_arch = gfx_arch;
   image.bytes = std::move(hsaco_result.hsaco);
-  ASSERT_OK_AND_ASSIGN(std::vector<uint8_t> bundle,
-                       BundleGpuAsm({image}, rocm_root));
+  ASSERT_OK_AND_ASSIGN(std::vector<uint8_t> bundle, BundleGpuAsm({image}));
   ASSERT_FALSE(bundle.empty());
 }
 
