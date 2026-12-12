@@ -32,6 +32,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -1685,6 +1686,109 @@ TEST(PjRtStreamExecutorClientTest,
       std::move(fulfill_cb), std::move(backing_raw)));
   EXPECT_OK(read_future.Await());
   EXPECT_THAT(dst, ElementsAre(20, 30));
+}
+
+TEST(PjRtStreamExecutorClientTest, LocalDeviceStateConfigurableCopyStreams) {
+  struct ScopedEnv {
+    const char* name;
+    explicit ScopedEnv(const char* name, const char* value) : name(name) {
+      tsl::setenv(name, value, /*overwrite=*/1);
+    }
+    ~ScopedEnv() { tsl::unsetenv(name); }
+  };
+  ScopedEnv d2h_env("XLA_PJRT_GPU_NUM_DEVICE_TO_HOST_STREAMS", "6");
+  ScopedEnv h2d_env("XLA_PJRT_GPU_NUM_HOST_TO_DEVICE_STREAMS", "5");
+
+  LocalClient* local_client = xla::ClientLibrary::LocalClientOrDie();
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       PlatformUtil::GetPlatform("Host"));
+  ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+  LocalDeviceState device_state(
+      executor, local_client, LocalDeviceState::kSynchronous,
+      /*max_inflight_computations=*/32,
+      /*allow_event_reuse=*/false, /*use_callback_stream=*/false);
+
+  absl::flat_hash_set<se::Stream*> d2h_streams;
+  se::Stream* first_d2h = device_state.GetDeviceToHostStream();
+  d2h_streams.insert(first_d2h);
+  for (int i = 1; i < 6; ++i) {
+    d2h_streams.insert(device_state.GetDeviceToHostStream());
+  }
+  EXPECT_EQ(d2h_streams.size(), 6);
+  EXPECT_EQ(device_state.GetDeviceToHostStream(), first_d2h);
+
+  absl::flat_hash_set<se::Stream*> h2d_streams;
+  se::Stream* first_h2d = device_state.GetHostToDeviceStream();
+  EXPECT_EQ(first_h2d, device_state.host_to_device_stream());
+  h2d_streams.insert(first_h2d);
+  for (int i = 1; i < 5; ++i) {
+    h2d_streams.insert(device_state.GetHostToDeviceStream());
+  }
+  EXPECT_EQ(h2d_streams.size(), 5);
+  EXPECT_EQ(device_state.GetHostToDeviceStream(), first_h2d);
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     LocalDeviceStateStreamOptionsCopyStreamsAndValidation) {
+  tsl::unsetenv("XLA_PJRT_GPU_NUM_DEVICE_TO_HOST_STREAMS");
+  tsl::unsetenv("XLA_PJRT_GPU_NUM_HOST_TO_DEVICE_STREAMS");
+
+  LocalClient* local_client = xla::ClientLibrary::LocalClientOrDie();
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       PlatformUtil::GetPlatform("Host"));
+  ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+
+  LocalDeviceState::StreamOptions options;
+  options.num_device_to_host_streams = 2;
+  options.num_host_to_device_streams = 3;
+  LocalDeviceState configured_state(
+      executor, local_client, LocalDeviceState::kSynchronous,
+      /*max_inflight_computations=*/32, /*allow_event_reuse=*/false,
+      /*use_callback_stream=*/false, /*device_ordinal=*/-1, options);
+
+  absl::flat_hash_set<se::Stream*> d2h_streams;
+  se::Stream* first_d2h = configured_state.GetDeviceToHostStream();
+  d2h_streams.insert(first_d2h);
+  d2h_streams.insert(configured_state.GetDeviceToHostStream());
+  EXPECT_EQ(d2h_streams.size(), 2);
+  EXPECT_EQ(configured_state.GetDeviceToHostStream(), first_d2h);
+
+  absl::flat_hash_set<se::Stream*> h2d_streams;
+  se::Stream* first_h2d = configured_state.GetHostToDeviceStream();
+  EXPECT_EQ(first_h2d, configured_state.host_to_device_stream());
+  h2d_streams.insert(first_h2d);
+  for (int i = 1; i < 3; ++i) {
+    h2d_streams.insert(configured_state.GetHostToDeviceStream());
+  }
+  EXPECT_EQ(h2d_streams.size(), 3);
+  EXPECT_EQ(configured_state.GetHostToDeviceStream(), first_h2d);
+
+  // Non-positive StreamOptions counts clamp safely to 1 stream.
+  LocalDeviceState::StreamOptions invalid_options;
+  invalid_options.num_device_to_host_streams = 0;
+  invalid_options.num_host_to_device_streams = -2;
+  LocalDeviceState clamped_state(
+      executor, local_client, LocalDeviceState::kSynchronous,
+      /*max_inflight_computations=*/32, /*allow_event_reuse=*/false,
+      /*use_callback_stream=*/false, /*device_ordinal=*/-1, invalid_options);
+  se::Stream* only_d2h = clamped_state.GetDeviceToHostStream();
+  EXPECT_EQ(clamped_state.GetDeviceToHostStream(), only_d2h);
+  se::Stream* only_h2d = clamped_state.GetHostToDeviceStream();
+  EXPECT_EQ(clamped_state.host_to_device_stream(), only_h2d);
+  EXPECT_EQ(clamped_state.GetHostToDeviceStream(), only_h2d);
+
+  // Out-of-range env values (> INT_MAX) are ignored safely.
+  tsl::setenv("XLA_PJRT_GPU_NUM_HOST_TO_DEVICE_STREAMS", "3000000000",
+              /*overwrite=*/1);
+  LocalDeviceState overflow_state(
+      executor, local_client, LocalDeviceState::kSynchronous,
+      /*max_inflight_computations=*/32, /*allow_event_reuse=*/false,
+      /*use_callback_stream=*/false);
+  tsl::unsetenv("XLA_PJRT_GPU_NUM_HOST_TO_DEVICE_STREAMS");
+  se::Stream* default_h2d = overflow_state.GetHostToDeviceStream();
+  EXPECT_EQ(overflow_state.GetHostToDeviceStream(), default_h2d);
 }
 
 }  // namespace

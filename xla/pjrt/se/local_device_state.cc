@@ -19,6 +19,7 @@ limitations under the License.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -102,6 +103,9 @@ LocalDeviceState::LocalDeviceState(se::StreamExecutor* executor,
   local_device_id_ =
       device_ordinal != -1 ? device_ordinal : executor_->device_ordinal();
 
+  int num_host_to_device_streams =
+      stream_options.has_value() ? stream_options->num_host_to_device_streams
+                                 : kNumHostToDeviceStreams;
   int num_device_to_host_streams =
       stream_options.has_value() ? stream_options->num_device_to_host_streams
                                  : kNumDeviceToHostStreams;
@@ -117,6 +121,34 @@ LocalDeviceState::LocalDeviceState(se::StreamExecutor* executor,
           << ": ready_d2d_stream_fraction=" << ready_d2d_stream_fraction
           << ", num_d2d_streams=" << num_device_to_device_streams
           << ", num_ready_d2d_streams=" << num_ready_d2d_streams_;
+
+  auto read_env_stream_count = [](const char* env_var, int& count) {
+    int64_t env_val = 0;
+    absl::Status env_status = tsl::ReadInt64FromEnvVar(env_var, 0, &env_val);
+    if (!env_status.ok()) {
+      LOG(ERROR) << "Failed to read " << env_var << ": " << env_status;
+    } else if (env_val < 0 || env_val > std::numeric_limits<int>::max()) {
+      LOG(ERROR) << "Ignoring out-of-range " << env_var << "=" << env_val
+                 << "; expected value in [1, "
+                 << std::numeric_limits<int>::max() << "].";
+    } else if (env_val > 0) {
+      count = static_cast<int>(env_val);
+    }
+  };
+  read_env_stream_count("XLA_PJRT_GPU_NUM_HOST_TO_DEVICE_STREAMS",
+                        num_host_to_device_streams);
+  read_env_stream_count("XLA_PJRT_GPU_NUM_DEVICE_TO_HOST_STREAMS",
+                        num_device_to_host_streams);
+  if (num_host_to_device_streams < 1) {
+    LOG(WARNING) << "Invalid num_host_to_device_streams="
+                 << num_host_to_device_streams << "; clamping to 1.";
+    num_host_to_device_streams = 1;
+  }
+  if (num_device_to_host_streams < 1) {
+    LOG(WARNING) << "Invalid num_device_to_host_streams="
+                 << num_device_to_host_streams << "; clamping to 1.";
+    num_device_to_host_streams = 1;
+  }
 
   auto create_stream =
       [executor, &stream_options](
@@ -141,7 +173,13 @@ LocalDeviceState::LocalDeviceState(se::StreamExecutor* executor,
         return stream;
       };
   compute_stream_ = create_stream("Compute");
-  host_to_device_stream_ = create_stream("Host-to-device");
+  host_to_device_streams_.reserve(num_host_to_device_streams);
+  for (int i = 0; i < num_host_to_device_streams; ++i) {
+    host_to_device_streams_.emplace_back(
+        create_stream(num_host_to_device_streams == 1
+                          ? "Host-to-device"
+                          : absl::StrFormat("Host-to-device #%d", i)));
+  }
   if (use_callback_stream) {
     callback_stream_map_ =
         absl::flat_hash_map<se::Stream*, std::unique_ptr<se::Stream>>();
@@ -234,7 +272,7 @@ LocalDeviceState::~LocalDeviceState() {
       callback_stream_map_.reset();
     }
   }
-  host_to_device_stream_.reset();
+  host_to_device_streams_.clear();
   compute_stream_.reset();
 
   // 3. Join callback/cleanup threads to execute all pending tasks.
@@ -258,6 +296,9 @@ absl::Status LocalDeviceState::SynchronizeAllActivity() {
     for (auto& callback_stream : callback_stream_map_.value()) {
       status.Update(callback_stream.second->BlockHostUntilDone());
     }
+  }
+  for (auto& stream : host_to_device_streams_) {
+    status.Update(stream->BlockHostUntilDone());
   }
   for (auto& stream : device_to_host_streams_) {
     status.Update(stream->BlockHostUntilDone());
@@ -324,6 +365,14 @@ absl::Status LocalDeviceState::ThenExecuteCallback(
         worker->Schedule(std::move(callback));
       },
       std::move(error_cb));
+}
+
+se::Stream* LocalDeviceState::GetHostToDeviceStream() {
+  absl::MutexLock lock(mu_);
+  int i = next_host_to_device_stream_;
+  next_host_to_device_stream_ =
+      (next_host_to_device_stream_ + 1) % host_to_device_streams_.size();
+  return host_to_device_streams_.at(i).get();
 }
 
 se::Stream* LocalDeviceState::GetDeviceToHostStream() {
