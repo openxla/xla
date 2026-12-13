@@ -49,7 +49,6 @@ limitations under the License.
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
@@ -64,6 +63,7 @@ limitations under the License.
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "xla/backends/gpu/codegen/triton/ir/triton_xla_ops.h"
 #include "xla/backends/gpu/codegen/triton/lowering_util.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/runtime/all_gather.h"
 #include "xla/backends/gpu/runtime/all_reduce.h"
@@ -76,6 +76,7 @@ limitations under the License.
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
+#include "xla/codegen/xtile/peer_ops.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -85,13 +86,11 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/transforms/simplifiers/tuple_simplifier.h"
 #include "xla/hlo/translate/mhlo_to_hlo/attribute_exporter.h"
-#include "xla/layout_util.h"
 #include "xla/mlir/utils/type_util.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -462,6 +461,16 @@ mlir::Value EmitDoubleBufferIndex(mlir::ImplicitLocOpBuilder& b,
   return arith::AndIOp::create(b, signal_value_i64, one);
 }
 
+// Returns the number of elements in a buffer aligned up to
+// `kXlaAllocatedBufferAlignBytes`.
+int64_t AlignedElementsPerBuffer(int64_t num_elements,
+                                 PrimitiveType element_type) {
+  const int64_t element_size = ShapeUtil::ByteSizeOfPrimitiveType(element_type);
+  const int64_t buffer_size = xla::RoundUpTo<uint64_t>(
+      num_elements * element_size, kXlaAllocatedBufferAlignBytes);
+  return buffer_size / element_size;
+}
+
 // Returns the element offset of the active half (`buffer_index` in {0, 1}) of
 // a double buffer that holds `num_elements` elements of `element_type` per
 // half.
@@ -475,10 +484,8 @@ mlir::Value EmitDoubleBufferOffsetFromIndex(mlir::ImplicitLocOpBuilder& b,
   // divide the buffer size by 2 and then divide by the element size to get
   // the number of elements in the buffer. Its important to do this to make
   // sure that start of the buffers are always aligned to 16 bytes.
-  const int64_t element_size = ShapeUtil::ByteSizeOfPrimitiveType(element_type);
-  const int64_t buffer_size = xla::RoundUpTo<uint64_t>(
-      num_elements * element_size, kXlaAllocatedBufferAlignBytes);
-  const int64_t elements_per_buffer = buffer_size / element_size;
+  const int64_t elements_per_buffer =
+      AlignedElementsPerBuffer(num_elements, element_type);
   mlir::Value elements_per_buffer_op = arith::ConstantOp::create(
       b, i64_type, b.getI64IntegerAttr(elements_per_buffer));
   return arith::MulIOp::create(b, buffer_index, elements_per_buffer_op);
@@ -598,7 +605,10 @@ class ReductionEmitter {
 
   ~ReductionEmitter() = default;
 
-  absl::Status Initialize(bool is_two_shot = false) {
+  // Initializes common emitter state. `slots_per_buffer` sets the number of
+  // aligned operand copies stored in each half of the double buffer.
+  absl::Status Initialize(bool is_two_shot = false,
+                          int64_t slots_per_buffer = 1) {
     CHECK(!initialized_);
     // NB: This must be done before any other IR is emitted so that we can bail
     // out in case it fails.
@@ -635,7 +645,10 @@ class ReductionEmitter {
                             xtile::GetPermutationMinorToMajor(
                                 op_ctx.input_extract.getSource().getType()));
       state.buffer_offset = EmitDoubleBufferOffsetFromIndex(
-          builder_, buffer_index, op_ctx.num_elements, op_ctx.element_type);
+          builder_, buffer_index,
+          AlignedElementsPerBuffer(op_ctx.num_elements, op_ctx.element_type) *
+              slots_per_buffer,
+          op_ctx.element_type);
       operand_states_.push_back(std::move(state));
     }
     initialized_ = true;
@@ -645,13 +658,15 @@ class ReductionEmitter {
   // Returns the active remote buffer of `operand_idx` for the given rank as a
   // memref with the same type as the local input buffer.
   mlir::TypedValue<mlir::MemRefType> GetRemoteBufferMemref(
-      int64_t operand_idx, mlir::Value rank_idx) {
+      int64_t operand_idx, mlir::Value rank_idx,
+      mlir::Value buffer_offset = nullptr) {
     CHECK(initialized_);
     ReductionOperandContext& op_ctx = base_ctx_.operands[operand_idx];
-    const OperandState& state = operand_states_[operand_idx];
     return EmitRemoteBufferMemref(
         builder_, op_ctx.input_extract.getSource().getType(),
-        op_ctx.remote_input_buffers, rank_idx, state.buffer_offset);
+        op_ctx.remote_input_buffers, rank_idx,
+        buffer_offset ? buffer_offset
+                      : operand_states_[operand_idx].buffer_offset);
   }
 
   // Loads a tile of `operand_idx` from `remote_memref`.
@@ -768,7 +783,10 @@ class AllReduceEmitter : public ReductionEmitter {
 
   absl::Status Initialize() {
     ABSL_RETURN_IF_ERROR(ReductionEmitter::Initialize(
-        /*is_two_shot=*/ctx_.strategy == AllReduceStrategy::kTwoShot));
+        /*is_two_shot=*/ctx_.strategy == AllReduceStrategy::kTwoShot,
+        /*slots_per_buffer=*/ctx_.strategy == AllReduceStrategy::kOneShot
+            ? ctx_.world_size
+            : 1));
     subtile_shapes_.reserve(ctx_.operands.size());
     for (int64_t i = 0; i < ctx_.operands.size(); ++i) {
       const ReductionOperandContext& operand = ctx_.operands[i];
@@ -981,19 +999,49 @@ class AllReduceEmitter : public ReductionEmitter {
   mlir::LogicalResult EmitOneShot() {
     CHECK(initialized_);
     const int64_t num_operands = ctx_.operands.size();
+    mlir::Value local_rank = ctx_.xtile_entry_fn.getRank();
+    mlir::Value local_rank_i64 =
+        arith::ExtUIOp::create(builder_, builder_.getI64Type(), device_rank_);
+    mlir::Value world_size_i32 = arith::ConstantOp::create(
+        builder_,
+        builder_.getI32IntegerAttr(static_cast<int32_t>(ctx_.world_size)));
 
-    // 1. CopyPhase: Local tiles to the symmetric buffers for the current
-    // device.
+    // 1. Push phase: write local tiles to slot `local_rank` of every rank's
+    // symmetric buffer (remote peers in rotated order, then local rank).
     for (int64_t i = 0; i < num_operands; ++i) {
       ReductionOperandContext& operand = ctx_.operands[i];
-      EmitCopyToSymmetric(i, operand.input_tile,
-                          operand.input_extract.getOffsets(),
-                          operand.input_extract.getStrides(),
-                          operand.input_tile.getType().getShape());
+      mlir::ValueRange offsets = operand.input_extract.getOffsets();
+      llvm::ArrayRef<int64_t> strides = operand.input_extract.getStrides();
+      llvm::ArrayRef<int64_t> shape = operand.input_tile.getType().getShape();
+      const int64_t slot_stride =
+          AlignedElementsPerBuffer(operand.num_elements, operand.element_type);
+      mlir::Value write_offset = arith::AddIOp::create(
+          builder_, operand_states_[i].buffer_offset,
+          arith::MulIOp::create(
+              builder_, local_rank_i64,
+              arith::ConstantOp::create(
+                  builder_, builder_.getI64IntegerAttr(slot_stride))));
+      auto push_to = [&](mlir::Value dst_rank) {
+        xtile::InsertTileOp::create(
+            builder_, operand.input_tile,
+            GetRemoteBufferMemref(i, dst_rank, write_offset), offsets, shape,
+            strides);
+      };
+      for (int32_t step = 1; step < ctx_.world_size; ++step) {
+        mlir::Value sum = arith::AddIOp::create(
+            builder_, device_rank_,
+            arith::ConstantOp::create(builder_,
+                                      builder_.getI32IntegerAttr(step)));
+        push_to(arith::RemUIOp::create(builder_, sum, world_size_i32));
+      }
+      push_to(local_rank);
     }
-    // 2. Synchronization phase: Wait for all ranks to complete the copy.
+
+    // 2. Synchronization phase: wait for all ranks to complete their pushes.
     EmitSync(signal_value_);
-    // 3. Reduce phase: Load tiles from all ranks and reduce them.
+
+    // 3. Reduce phase: load tiles from all slots of this rank's local
+    // symmetric buffer and reduce them in rank order.
     llvm::SmallVector<mlir::Value, 2> results;
     results.reserve(num_operands);
     for (int64_t i = 0; i < num_operands; ++i) {
@@ -1001,13 +1049,25 @@ class AllReduceEmitter : public ReductionEmitter {
       mlir::ValueRange offsets = operand.input_extract.getOffsets();
       llvm::ArrayRef<int64_t> strides = operand.input_extract.getStrides();
       llvm::ArrayRef<int64_t> shape = operand.input_tile.getType().getShape();
-      xtile::TensorValue accumulator =
-          LoadTileForRank(i, 0, offsets, strides, shape);
+      const int64_t slot_stride =
+          AlignedElementsPerBuffer(operand.num_elements, operand.element_type);
+      auto load_slot = [&](int32_t src_rank) -> xtile::TensorValue {
+        mlir::Value offset = operand_states_[i].buffer_offset;
+        if (src_rank > 0) {
+          offset = arith::AddIOp::create(
+              builder_, offset,
+              arith::ConstantOp::create(
+                  builder_, builder_.getI64IntegerAttr(
+                                static_cast<int64_t>(src_rank) * slot_stride)));
+        }
+        return LoadTileFromBuffer(i,
+                                  GetRemoteBufferMemref(i, local_rank, offset),
+                                  offsets, strides, shape);
+      };
+      xtile::TensorValue accumulator = load_slot(0);
       for (int32_t rank = 1; rank < ctx_.world_size; ++rank) {
-        xtile::TensorValue next_tile =
-            LoadTileForRank(i, rank, offsets, strides, shape);
         accumulator =
-            reduce_computation_emitter_(builder_, accumulator, next_tile);
+            reduce_computation_emitter_(builder_, accumulator, load_slot(rank));
       }
       results.push_back(accumulator);
     }
@@ -1306,25 +1366,8 @@ absl::StatusOr<BlockLevelFusionConfig> GetBlockLevelConfigForAllGather(
   ABSL_ASSIGN_OR_RETURN(
       const AllGatherInfo all_gather_info,
       BuildAllGatherInfo(gpu_topology, instr, device_assignment));
-
-  const int64_t elements_per_warp =
-      WarpSize(gpu_topology.gpu_target_config().device_description) *
-      se::gpu::kNumElementsPerThread;
-  // Blocks are partitioned across the full output element count (all peers'
-  // slices).
-  const int64_t total_warps =
-      CeilOfRatio(all_gather_info.max_output_elements, elements_per_warp);
-  const int64_t num_warps =
-      std::min<int64_t>(kMaxCollectiveWarpsPerBlock,
-                        llvm::bit_ceil(static_cast<uint64_t>(total_warps)));
-  const int64_t num_blocks =
-      std::min(kAllGatherMaxBlocksPerGrid, CeilOfRatio(total_warps, num_warps));
-
-  ABSL_ASSIGN_OR_RETURN(
-      std::vector<llvm::SmallVector<int64_t>> output_tiles,
-      GetCollectiveOutputTiles(*instr, instr->all_gather_dimension(),
-                               all_gather_info.num_devices, num_blocks));
-  return CreateBlockLevelFusionConfig(num_warps, output_tiles);
+  return CreateBlockLevelFusionConfig(all_gather_info.num_warps,
+                                      all_gather_info.output_tiles);
 }
 
 absl::StatusOr<BlockLevelFusionConfig> GetBlockLevelConfigForReduceScatter(
@@ -1622,35 +1665,35 @@ mlir::Value EmitRemoteBufferMemref(mlir::ImplicitLocOpBuilder& b,
 // own slot (`src_rank`).
 void CopyTileToScratch(mlir::ImplicitLocOpBuilder& b,
                        const AllGatherOperandContext& operand,
-                       mlir::Value src_rank, mlir::Value dst_rank,
-                       mlir::Value buffer_index, int64_t world_size) {
-  // Op handles are value types; MLIR accessors are not const-qualified.
-  xtile::ExtractTileOp input_extract = operand.input_extract;
+                       mlir::ValueRange offsets,
+                       llvm::ArrayRef<int64_t> strides, mlir::Value src_rank,
+                       mlir::Value dst_rank, mlir::Value buffer_index,
+                       int64_t world_size) {
   auto tile_tensor_type = mlir::RankedTensorType::get(
-      operand.tile_sizes, input_extract.getType().getElementType());
-  auto tile = xtile::ExtractTileOp::create(
-      b, tile_tensor_type, operand.input_buffer, input_extract.getOffsets(),
-      operand.tile_sizes, input_extract.getStrides());
+      operand.tile_sizes, operand.input_buffer.getType().getElementType());
+  auto tile =
+      xtile::ExtractTileOp::create(b, tile_tensor_type, operand.input_buffer,
+                                   offsets, operand.tile_sizes, strides);
   mlir::Value scratch_slot = EmitRemoteBufferMemref(
       b, operand, dst_rank, src_rank, buffer_index, world_size);
-  xtile::InsertTileOp::create(b, tile, scratch_slot, input_extract.getOffsets(),
-                              operand.tile_sizes, input_extract.getStrides());
+  xtile::InsertTileOp::create(b, tile, scratch_slot, offsets,
+                              operand.tile_sizes, strides);
 }
 
 // Reads the tile that `src_rank` wrote into our own local scratch buffer
 // (`dst_rank=own_rank`, `src_rank=peer_rank`).
 mlir::Value EmitPullTileFromPeer(mlir::ImplicitLocOpBuilder& b,
-                                 mlir::PatternRewriter& rewriter,
                                  const AllGatherOperandContext& operand,
+                                 mlir::RankedTensorType tile_type,
+                                 mlir::ValueRange offsets,
+                                 llvm::ArrayRef<int64_t> strides,
                                  mlir::Value own_rank, mlir::Value src_rank,
                                  mlir::Value buffer_index, int64_t world_size) {
   mlir::Value own_scratch_slot = EmitRemoteBufferMemref(
       b, operand, /*dst_rank=*/own_rank, src_rank, buffer_index, world_size);
-  xtile::ExtractTileOp input_extract = operand.input_extract;
-  mlir::IRMapping mapping;
-  mapping.map(operand.input_buffer, own_scratch_slot);
-  mlir::Operation* peer_extract = rewriter.clone(*input_extract, mapping);
-  return peer_extract->getResult(0);
+  return xtile::ExtractTileOp::create(b, tile_type, own_scratch_slot, offsets,
+                                      operand.tile_sizes, strides)
+      .getResult();
 }
 
 struct AllToAllRewriteContext {
@@ -2112,6 +2155,18 @@ absl::StatusOr<BlockLevelFusionConfig> GetCollectiveBlockLevelFusionConfig(
                       HloOpcodeString(instr->opcode())));
 }
 
+absl::StatusOr<bool> IsPeerOpsFusion(const HloFusionInstruction& fusion) {
+  const HloComputation* comp = fusion.fused_instructions_computation();
+  const bool has_peer_ops =
+      absl::c_any_of(comp->instructions(), xtile::IsXTileAllToAll);
+  if (has_peer_ops) {
+    TF_RET_CHECK(GetCollectiveHero(comp) == nullptr)
+        << "Fusion cannot contain both a collective op and peer custom calls: "
+        << fusion.ToString();
+  }
+  return has_peer_ops;
+}
+
 absl::Status TrySetGpuBackendConfigForCollective(
     const GpuTopology& gpu_topology, HloFusionInstruction* fusion_instr,
     const DeviceAssignment* device_assignment) {
@@ -2243,8 +2298,8 @@ absl::StatusOr<SymmetricMemoryType> GetSymmetricMemoryType(
     const GpuTopology& gpu_topology, const HloInstruction& instr,
     const DeviceAssignment* device_assignment) {
   const HloInstruction* collective = &instr;
-  if (instr.opcode() == HloOpcode::kFusion) {
-    collective = GetCollectiveHero(instr.fused_instructions_computation());
+  if (const auto* fusion = DynCast<HloFusionInstruction>(&instr)) {
+    collective = GetCollectiveHero(fusion->fused_instructions_computation());
     TF_RET_CHECK(collective != nullptr)
         << "No collective hero found in fusion: " << instr.ToString();
   }
@@ -2273,8 +2328,8 @@ absl::StatusOr<CollectiveKernelSpec> CreateCollectiveKernelSpec(
     SymmetricMemoryType symmetric_memory_type,
     const DeviceAssignment* device_assignment) {
   const HloInstruction* collective = instr;
-  if (instr->opcode() == HloOpcode::kFusion) {
-    collective = GetCollectiveHero(instr->fused_instructions_computation());
+  if (const auto* fusion = DynCast<HloFusionInstruction>(instr)) {
+    collective = GetCollectiveHero(fusion->fused_instructions_computation());
     TF_RET_CHECK(collective != nullptr)
         << "No collective hero found in fusion: " << instr->ToString();
   }
@@ -2350,7 +2405,10 @@ mlir::LogicalResult RewriteAllGather(mlir::stablehlo::AllGatherOp op,
   //   3. Rank 0 reads GPU 2's tile from its own local scratch buffer (slot 2).
   mlir::Value buffer_index = EmitDoubleBufferIndex(builder, signal_value);
   for (const AllGatherOperandContext& operand : ctx.operands) {
-    CopyTileToScratch(builder, operand, /*src_rank=*/rank,
+    // Op handles are value types; MLIR accessors are not const-qualified.
+    xtile::ExtractTileOp input_extract = operand.input_extract;
+    CopyTileToScratch(builder, operand, input_extract.getOffsets(),
+                      input_extract.getStrides(), /*src_rank=*/rank,
                       /*dst_rank=*/peer_replica_id, buffer_index,
                       ctx.world_size);
   }
@@ -2361,8 +2419,10 @@ mlir::LogicalResult RewriteAllGather(mlir::stablehlo::AllGatherOp op,
   llvm::SmallVector<mlir::Value, 2> peer_tiles;
   peer_tiles.reserve(ctx.operands.size());
   for (const AllGatherOperandContext& operand : ctx.operands) {
+    xtile::ExtractTileOp input_extract = operand.input_extract;
     peer_tiles.push_back(EmitPullTileFromPeer(
-        builder, rewriter, operand, /*own_rank=*/ctx.entry_func.getRank(),
+        builder, operand, input_extract.getType(), input_extract.getOffsets(),
+        input_extract.getStrides(), /*own_rank=*/ctx.entry_func.getRank(),
         /*src_rank=*/peer_replica_id, buffer_index, ctx.world_size));
   }
   rewriter.replaceOp(op, peer_tiles);

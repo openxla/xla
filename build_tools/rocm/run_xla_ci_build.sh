@@ -21,8 +21,6 @@ set -x
 SCRIPT_DIR=$(realpath $(dirname $0))
 TAG_FILTERS=$($SCRIPT_DIR/rocm_tag_filters.sh)
 
-mkdir -p /tf/pkg
-
 for arg in "$@"; do
     if [[ "$arg" == "--config=ci_multi_gpu" ]]; then
         TAG_FILTERS="${TAG_FILTERS},multi_gpu"
@@ -37,10 +35,10 @@ for arg in "$@"; do
         TAG_FILTERS="${TAG_FILTERS},-flaky"
     fi
     if [[ "$arg" == "--config=asan" ]]; then
-        TAG_FILTERS="${TAG_FILTERS},-noasan"
+        TAG_FILTERS="${TAG_FILTERS},-noasan,-lit_test"
     fi
     if [[ "$arg" == "--config=tsan" ]]; then
-        TAG_FILTERS="${TAG_FILTERS},-notsan"
+        TAG_FILTERS="${TAG_FILTERS},-notsan,-lit_test"
     fi
 done
 

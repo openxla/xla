@@ -41,6 +41,7 @@ limitations under the License.
 #include "llvm/TargetParser/Triple.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/Support/LLVM.h"
+#include "tsl/platform/protobuf.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
@@ -49,12 +50,16 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/collective_emitter.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/runtime/collective_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/emitters/computation_fingerprint.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/llvm_kernel_source.h"
@@ -67,11 +72,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/ir_emitter_context.h"
-#include "xla/service/gpu/kernel_reuse_cache.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/shape.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
@@ -87,8 +88,13 @@ using ::xla::xtile::BlockLevelParameters;
 
 absl::StatusOr<TritonFusion::EmitThunk> EmitCollectiveFusion(
     Thunk::ThunkInfo info, const HloFusionAnalysis& analysis,
-    IrEmitterContext& ir_emitter_context, const HloFusionInstruction& fusion) {
+    ThunkEmitterContext& thunk_emitter_context,
+    const HloFusionInstruction& fusion) {
   VLOG(5) << "EmitCollectiveFusion: " << info.profile_annotation;
+  TF_RET_CHECK(
+      analysis.fusion_backend_config().block_level_fusion_config().num_ctas() <=
+      1)
+      << "Cluster launch is not supported for collective Triton fusions.";
   TF_RET_CHECK(analysis.fusion_heroes().size() == 1)
       << "EmitCollectiveFusion: Expected exactly one hero in a collective "
          "fusion. Found: "
@@ -107,11 +113,11 @@ absl::StatusOr<TritonFusion::EmitThunk> EmitCollectiveFusion(
   std::vector<CollectiveThunk::Buffer> buffers;
   ABSL_ASSIGN_OR_RETURN(
       buffers,
-      GetCollectiveBuffers(ir_emitter_context.buffer_assignment(), fusion_instr,
-                           Thunk::Kind::kCollectiveKernel,
+      GetCollectiveBuffers(thunk_emitter_context.buffer_assignment(),
+                           fusion_instr, Thunk::Kind::kCollectiveKernel,
                            /*has_dynamic_root=*/false));
 
-  const GpuTopology& gpu_topology = ir_emitter_context.gpu_topology();
+  const GpuTopology& gpu_topology = thunk_emitter_context.gpu_topology();
   ABSL_ASSIGN_OR_RETURN(const SymmetricMemoryType symmetric_memory_type,
                         GetSymmetricMemoryType(gpu_topology, *fusion_instr));
   int devices_in_process = gpu_topology.num_devices_per_process();
@@ -198,21 +204,21 @@ xla::Future<TritonWrapperResult> TritonFusion::GenerateTritonKernelAndWrapper(
 };
 
 AsyncThunkSequence TritonFusion::Emit(
-    IrEmitterContext& ir_emitter_context,
+    ThunkEmitterContext& thunk_emitter_context,
     const HloFusionInstruction& fusion) const {
   Thunk::ThunkInfo thunk_info = Thunk::ThunkInfo::WithProfileAnnotation(
-      &fusion, ir_emitter_context.GetNextThunkId());
+      &fusion, thunk_emitter_context.GetNextThunkId());
   VLOG(5) << "TritonFusion::Emit: " << thunk_info.profile_annotation;
   EmitThunk emit_thunk;
   if (analysis_.fusion_backend_config().kind() == kTritonCollectiveFusionKind) {
     ABSL_ASSIGN_OR_RETURN(emit_thunk,
                           EmitCollectiveFusion(std::move(thunk_info), analysis_,
-                                               ir_emitter_context, fusion));
+                                               thunk_emitter_context, fusion));
   } else {
     emit_thunk =
         [thunk_info = std::move(thunk_info),
          devices_in_process =
-             ir_emitter_context.gpu_topology().num_devices_per_process()](
+             thunk_emitter_context.gpu_topology().num_devices_per_process()](
             KernelReuseCache::Kernel result) -> absl::StatusOr<ThunkSequence> {
       ABSL_ASSIGN_OR_RETURN(CustomKernel custom_kernel,
                             kernel::CreateSharedCubinCustomKernel(
@@ -223,11 +229,11 @@ AsyncThunkSequence TritonFusion::Emit(
           std::move(result.spec.tma_metadata()));
     };
   }
-  return EmitKernel(ir_emitter_context, fusion).Map(std::move(emit_thunk));
+  return EmitKernel(thunk_emitter_context, fusion).Map(std::move(emit_thunk));
 }
 
 xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
-    IrEmitterContext& ir_emitter_context,
+    ThunkEmitterContext& thunk_emitter_context,
     const HloFusionInstruction& fusion) const {
   std::string suggested_kernel_name = std::string(fusion.name());
   VLOG(3) << fusion.ToString();
@@ -235,38 +241,57 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
       emitters::KernelArguments kernel_arguments,
       analysis_.fusion_backend_config().kind() == kTritonCollectiveFusionKind
           ? CreateCollectiveKernelArguments(
-                ir_emitter_context.buffer_assignment(),
+                thunk_emitter_context.buffer_assignment(),
                 GetDefaultBufferAlignment(), fusion)
           : emitters::KernelArguments::Create(
-                ir_emitter_context.buffer_assignment(),
+                thunk_emitter_context.buffer_assignment(),
                 GetDefaultBufferAlignment(), &fusion));
 
   const HloComputation* hlo_computation =
       fusion.fused_instructions_computation();
   VLOG(3) << "hlo_computation: " << hlo_computation->ToString();
 
+  // The kernel cache deduplicates by computation and arguments only. Fusions
+  // with the same computation but different block-level parameters (e.g.
+  // `num_ctas`, `group_size`, or tile sizes) compile to different kernels, so
+  // key directly on the serialized `BlockLevelFusionConfig` proto (using
+  // `TextFormat::Printer` rather than `ShortDebugString` so the key is
+  // deterministic across processes).
+  std::string discriminator = "TritonFusion";
+  if (analysis_.fusion_backend_config().has_block_level_fusion_config()) {
+    tsl::protobuf::TextFormat::Printer printer;
+    printer.SetSingleLineMode(true);
+    std::string config_str;
+    if (!printer.PrintToString(
+            analysis_.fusion_backend_config().block_level_fusion_config(),
+            &config_str)) {
+      return absl::InternalError(
+          "Failed to serialize block-level fusion config.");
+    }
+    absl::StrAppend(&discriminator, ":", config_str);
+  }
+
   std::string fingerprint = emitters::GetComputationFingerprint(
-      hlo_computation, kernel_arguments.args(),
-      /*discriminator=*/"TritonFusion");
+      hlo_computation, kernel_arguments.args(), discriminator);
   auto generate = [&]() -> xla::Future<KernelReuseCache::Entry> {
     VLOG(3) << "Generating: " << suggested_kernel_name;
 
     const std::string sanitized_kernel_name =
-        ir_emitter_context.GetSanitizedUniqueName(suggested_kernel_name);
+        thunk_emitter_context.GetSanitizedUniqueName(suggested_kernel_name);
 
     return GenerateTritonKernelAndWrapper(
                fusion, sanitized_kernel_name,
-               ir_emitter_context.gpu_device_info(),
-               ir_emitter_context.target_triple(),
-               ir_emitter_context.data_layout(),
-               ir_emitter_context.BorrowMlirContext(),
-               ir_emitter_context.kernel_compiler())
+               thunk_emitter_context.gpu_device_info(),
+               thunk_emitter_context.target_triple(),
+               thunk_emitter_context.data_layout(),
+               thunk_emitter_context.BorrowMlirContext(),
+               thunk_emitter_context.kernel_compiler())
         .Map([analysis = &analysis_,
-              kernel_compiler = ir_emitter_context.kernel_compiler(),
-              &gpu_device_info = ir_emitter_context.gpu_device_info(),
+              kernel_compiler = thunk_emitter_context.kernel_compiler(),
+              &gpu_device_info = thunk_emitter_context.gpu_device_info(),
               fusion = &fusion, sanitized_kernel_name,
               sanitized_kernel_impl_name =
-                  ir_emitter_context.GetSanitizedUniqueName(
+                  thunk_emitter_context.GetSanitizedUniqueName(
                       sanitized_kernel_name + "_impl"),
               fingerprint, kernel_arguments](
                  TritonWrapperResult triton_wrapper_result) mutable
@@ -302,7 +327,10 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
           if (fusion->GetModule()
                   ->config()
                   .debug_options()
-                  .xla_gpu_experimental_enable_triton_warp_specialization()) {
+                  .xla_gpu_experimental_enable_triton_warp_specialization() ||
+              analysis->fusion_backend_config()
+                  .block_level_fusion_config()
+                  .is_warp_specialization_allowed()) {
             launch_config =
                 GetLaunchConfig(analysis, triton_wrapper_result.thread_dims);
           } else {
@@ -350,7 +378,7 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
         });
   };
 
-  return ir_emitter_context.kernel_cache()
+  return thunk_emitter_context.kernel_cache()
       .GetWithStatus(fingerprint, kernel_arguments, generate)
       .first;
 }
@@ -439,23 +467,30 @@ std::optional<TritonFusion::LaunchConfig> TritonFusion::GetLaunchConfig(
     }
   }
 
-  const int64_t num_blocks =
+  int64_t num_blocks =
       CeilOfRatio<int64_t>(num_tiles, block_level_parameters.num_tiles_per_pid);
 
   LaunchConfig launch_config;
+  std::optional<se::ClusterDim> cluster_dims;
+  if (block_level_parameters.num_ctas > 1) {
+    // Triton maps one program ID to one CTA cluster of shape (num_ctas, 1, 1),
+    // computing `pid_x = blockIdx.x / num_ctas`, so the CUDA grid dimension in
+    // blocks is `num_pids * num_ctas`.
+    num_blocks *= block_level_parameters.num_ctas;
+    cluster_dims = se::ClusterDim(block_level_parameters.num_ctas, 1, 1);
+  }
   // TODO(b/451901200): We eventually also want to be able to predict this
   // value without compiling so the cost model can rely on it. Currently, we
   // need the override for auto warp specialization.
+  se::ThreadDim thread_dims;
   if (thread_dims_override) {
-    launch_config.launch_dimensions = LaunchDimensions{
-        se::BlockDim(num_blocks), thread_dims_override.value()};
+    thread_dims = thread_dims_override.value();
   } else {
-    int64_t estimated_threads_per_block =
-        block_level_parameters.num_warps * WarpSize(analysis->device_info());
-    launch_config.launch_dimensions =
-        LaunchDimensions{static_cast<uint64_t>(num_blocks),
-                         static_cast<uint64_t>(estimated_threads_per_block)};
+    thread_dims = se::ThreadDim(block_level_parameters.num_warps *
+                                WarpSize(analysis->device_info()));
   }
+  launch_config.launch_dimensions =
+      LaunchDimensions{se::BlockDim(num_blocks), thread_dims, cluster_dims};
 
   launch_config.block_level_parameters = std::move(block_level_parameters);
   return launch_config;

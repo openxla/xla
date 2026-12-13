@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -35,8 +36,12 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/ir_emission_utils.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
+#include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/platform_manager.h"
+#include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -44,6 +49,7 @@ namespace gpu {
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
 
 // Runs CuDnnFusionCompiler on the module's single cuDNN fusion and returns the
 // serialized cuDNN graph as JSON.
@@ -539,6 +545,284 @@ TEST_F(CudnnFusionCompilerConstTest, ReusesGraphsFromCache) {
   EXPECT_EQ(first_results, second_results);
   EXPECT_EQ(first_module->entry_computation()->ToString(),
             second_module->entry_computation()->ToString());
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       GetAvailablePlanIdsCapsRuntimeCompiledPlansWhenFlagDisabled) {
+  // F32 conv with scale + bias + residual + tanh epilogue requires cuDNN
+  // runtime-compiled engines.
+  constexpr absl::string_view kHlo = R"(
+  fusion_runtime {
+    p0 = f32[4,48,48,64] parameter(0)
+    p1 = f32[64,3,3,64] parameter(1)
+    scale = f32[64] parameter(2)
+    bias = f32[64] parameter(3)
+    residual = f32[4,48,48,64] parameter(4)
+    conv = f32[4,48,48,64] convolution(p0, p1),
+      window={size=3x3 pad=1_1x1_1},
+      dim_labels=b01f_o01i->b01f,
+      convolution_kind=fprop
+    scale_b = f32[4,48,48,64] broadcast(scale), dimensions={3}
+    bias_b = f32[4,48,48,64] broadcast(bias), dimensions={3}
+    scaled = f32[4,48,48,64] multiply(conv, scale_b)
+    biased = f32[4,48,48,64] add(scaled, bias_b)
+    added = f32[4,48,48,64] add(biased, residual)
+    ROOT act = f32[4,48,48,64] tanh(added)
+  }
+
+  ENTRY e {
+    p0 = f32[4,48,48,64] parameter(0)
+    p1 = f32[64,3,3,64] parameter(1)
+    p2 = f32[64] parameter(2)
+    p3 = f32[64] parameter(3)
+    p4 = f32[4,48,48,64] parameter(4)
+    ROOT _ = f32[4,48,48,64] fusion(p0, p1, p2, p3, p4),
+      kind=kCustom, calls=fusion_runtime,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+
+  DebugOptions debug_options = hlo_module->config().debug_options();
+  debug_options.set_xla_gpu_cudnn_gemm_max_plans(5);
+  debug_options.set_xla_gpu_use_runtime_fusion(true);
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<int> all_plan_ids,
+      CuDnnFusionCompiler::GetAvailablePlanIds(
+          stream_executor()->AsDnn(), stream_executor()->GetDeviceDescription(),
+          *fusion, debug_options));
+  ASSERT_GT(all_plan_ids.size(), 1);
+
+  debug_options.set_xla_gpu_use_runtime_fusion(false);
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<int> capped_plan_ids,
+      CuDnnFusionCompiler::GetAvailablePlanIds(
+          stream_executor()->AsDnn(), stream_executor()->GetDeviceDescription(),
+          *fusion, debug_options));
+  EXPECT_THAT(capped_plan_ids, ElementsAre(all_plan_ids.front()));
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       GetAvailablePlanIdsDoesNotCapRuntimeCompiledPlansWithEngineFilters) {
+  // Same runtime-compiled epilogue as above, but HIGHEST precision disables
+  // TF32, which makes CudnnGraph::Prepare bar plans by numeric notes.
+  constexpr absl::string_view kHlo = R"(
+  fusion_runtime {
+    p0 = f32[4,48,48,64] parameter(0)
+    p1 = f32[64,3,3,64] parameter(1)
+    scale = f32[64] parameter(2)
+    bias = f32[64] parameter(3)
+    residual = f32[4,48,48,64] parameter(4)
+    conv = f32[4,48,48,64] convolution(p0, p1),
+      window={size=3x3 pad=1_1x1_1},
+      dim_labels=b01f_o01i->b01f,
+      operand_precision={highest,highest},
+      convolution_kind=fprop
+    scale_b = f32[4,48,48,64] broadcast(scale), dimensions={3}
+    bias_b = f32[4,48,48,64] broadcast(bias), dimensions={3}
+    scaled = f32[4,48,48,64] multiply(conv, scale_b)
+    biased = f32[4,48,48,64] add(scaled, bias_b)
+    added = f32[4,48,48,64] add(biased, residual)
+    ROOT act = f32[4,48,48,64] tanh(added)
+  }
+
+  ENTRY e {
+    p0 = f32[4,48,48,64] parameter(0)
+    p1 = f32[64,3,3,64] parameter(1)
+    p2 = f32[64] parameter(2)
+    p3 = f32[64] parameter(3)
+    p4 = f32[4,48,48,64] parameter(4)
+    ROOT _ = f32[4,48,48,64] fusion(p0, p1, p2, p3, p4),
+      kind=kCustom, calls=fusion_runtime,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+
+  DebugOptions debug_options = hlo_module->config().debug_options();
+  debug_options.set_xla_gpu_cudnn_gemm_max_plans(5);
+  debug_options.set_xla_gpu_use_runtime_fusion(true);
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<int> all_plan_ids,
+      CuDnnFusionCompiler::GetAvailablePlanIds(
+          stream_executor()->AsDnn(), stream_executor()->GetDeviceDescription(),
+          *fusion, debug_options));
+
+  debug_options.set_xla_gpu_use_runtime_fusion(false);
+  EXPECT_THAT(
+      CuDnnFusionCompiler::GetAvailablePlanIds(
+          stream_executor()->AsDnn(), stream_executor()->GetDeviceDescription(),
+          *fusion, debug_options),
+      absl_testing::IsOkAndHolds(all_plan_ids));
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       GetAvailablePlanIdsKeepsMultiplePrecompiledPlansWhenFlagDisabled) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_precompiled {
+    p0 = f32[4,48,48,64] parameter(0)
+    p1 = f32[64,3,3,64] parameter(1)
+    ROOT conv = f32[4,48,48,64] convolution(p0, p1),
+      window={size=3x3 pad=1_1x1_1},
+      dim_labels=b01f_o01i->b01f,
+      convolution_kind=fprop
+  }
+
+  ENTRY e {
+    p0 = f32[4,48,48,64] parameter(0)
+    p1 = f32[64,3,3,64] parameter(1)
+    ROOT _ = f32[4,48,48,64] fusion(p0, p1),
+      kind=kCustom, calls=fusion_precompiled,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+
+  DebugOptions debug_options = hlo_module->config().debug_options();
+  debug_options.set_xla_gpu_cudnn_gemm_max_plans(5);
+  debug_options.set_xla_gpu_use_runtime_fusion(false);
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<int> plan_ids,
+      CuDnnFusionCompiler::GetAvailablePlanIds(
+          stream_executor()->AsDnn(), stream_executor()->GetDeviceDescription(),
+          *fusion, debug_options));
+  EXPECT_GT(plan_ids.size(), 1);
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       PredToFloatConvertLowersToCmpNeqAndIdentity) {
+  constexpr absl::string_view kHlo = R"(
+  fusion1 {
+    p0 = f32[32,32] parameter(0)
+    p1 = pred[32,32] parameter(1)
+    c = f32[32,32] convert(p1)
+    ROOT d = f32[32,32] dot(p0, c),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  }
+
+  ENTRY e {
+    p0 = f32[32,32] parameter(0)
+    p1 = pred[32,32] parameter(1)
+    ROOT _ = f32[32,32] fusion(p0, p1), kind=kCustom, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  EXPECT_TRUE(ContainsPointwiseNode(graph, "CMP_NEQ"));
+  EXPECT_TRUE(ContainsPointwiseNode(graph, "IDENTITY"));
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       FloatToPredConvertLowersToCmpNeqWithoutIdentity) {
+  constexpr absl::string_view kHlo = R"(
+  fusion1 {
+    p0 = f32[32,32] parameter(0)
+    p1 = f32[32,32] parameter(1)
+    d = f32[32,32] dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    ROOT c = pred[32,32] convert(d)
+  }
+
+  ENTRY e {
+    p0 = f32[32,32] parameter(0)
+    p1 = f32[32,32] parameter(1)
+    ROOT _ = pred[32,32] fusion(p0, p1), kind=kCustom, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  EXPECT_TRUE(ContainsPointwiseNode(graph, "CMP_NEQ"));
+  EXPECT_FALSE(ContainsPointwiseNode(graph, "IDENTITY"));
+}
+
+TEST_F(CudnnFusionCompilerConstTest, Fp8ToPredConvertReturnsUnimplemented) {
+  constexpr absl::string_view kHlo = R"(
+  fusion1 {
+    p0 = f32[32,32] parameter(0)
+    p1 = f8e4m3fn[32,32] parameter(1)
+    p = pred[32,32] convert(p1)
+    c = f32[32,32] convert(p)
+    ROOT d = f32[32,32] dot(p0, c),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  }
+
+  ENTRY e {
+    p0 = f32[32,32] parameter(0)
+    p1 = f8e4m3fn[32,32] parameter(1)
+    ROOT _ = f32[32,32] fusion(p0, p1), kind=kCustom, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+  EXPECT_THAT(CuDnnFusionCompiler::GetAvailablePlanCount(
+                  stream_executor()->AsDnn(),
+                  stream_executor()->GetDeviceDescription(), *fusion),
+              StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+class CudnnFusionCompilerNonGemmTest : public CudnnFusionCompilerConstTest {
+ protected:
+  void SetUp() override {
+    if (device_description().dnn_version() < se::SemanticVersion(9, 26, 0) ||
+        !device_description().cuda_compute_capability().IsAtLeastBlackwell()) {
+      GTEST_SKIP() << "cuDNN non-GEMM fusion requires cuDNN 9.26+ on "
+                      "Blackwell+ GPUs.";
+    }
+  }
+};
+
+TEST_F(CudnnFusionCompilerNonGemmTest,
+       PredToFloatConvertLowersToCmpNeqAndIdentity) {
+  constexpr absl::string_view kHlo = R"(
+  fusion1 {
+    p0 = pred[5] parameter(0)
+    ROOT c = f32[5] convert(p0)
+  }
+
+  ENTRY e {
+    p0 = pred[5] parameter(0)
+    ROOT _ = f32[5] fusion(p0), kind=kLoop, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  EXPECT_TRUE(ContainsPointwiseNode(graph, "CMP_NEQ"));
+  EXPECT_TRUE(ContainsPointwiseNode(graph, "IDENTITY"));
+}
+
+TEST_F(CudnnFusionCompilerNonGemmTest,
+       FloatToPredConvertLowersToCmpNeqWithoutIdentity) {
+  constexpr absl::string_view kHlo = R"(
+  fusion1 {
+    p0 = f32[5] parameter(0)
+    ROOT c = pred[5] convert(p0)
+  }
+
+  ENTRY e {
+    p0 = f32[5] parameter(0)
+    ROOT _ = pred[5] fusion(p0), kind=kLoop, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  EXPECT_TRUE(ContainsPointwiseNode(graph, "CMP_NEQ"));
+  EXPECT_FALSE(ContainsPointwiseNode(graph, "IDENTITY"));
 }
 
 }  // namespace

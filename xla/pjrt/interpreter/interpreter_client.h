@@ -430,11 +430,11 @@ class InterpreterClient final : public PjRtClient {
     return std::make_unique<HloCostAnalysis>(ShapeSizeBytes);
   }
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
-      const XlaComputation& computation, CompileOptions options) override;
+  absl::StatusOr<PjRtExecutableRef> Compile(const XlaComputation& computation,
+                                            CompileOptions options) override;
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
-      MaybeOwningMlirModule module, CompileOptions options) override;
+  absl::StatusOr<PjRtExecutableRef> Compile(MaybeOwningMlirModule module,
+                                            CompileOptions options) override;
 
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> CompileAndLoad(
       const XlaComputation& computation, CompileOptions options) override;
@@ -443,10 +443,9 @@ class InterpreterClient final : public PjRtClient {
       MaybeOwningMlirModule module, CompileOptions options) override;
 
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Load(
-      std::shared_ptr<PjRtExecutable> executable,
-      const LoadOptions& load_options) override;
+      PjRtExecutableRef executable, const LoadOptions& load_options) override;
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutable(
+  absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       absl::string_view serialized,
       std::optional<CompileOptions> options) override;
 

@@ -46,7 +46,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/while_loop.h"
 #include "xla/comparison_util.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -544,8 +544,7 @@ using OffsetExprProto = DynamicSliceFusionThunkProto::OffsetExprProto;
 
 static OffsetExprProto::Kind OffsetExprKindToProto(const Offset::Expr& expr) {
   return std::visit(
-      [](const auto& e) -> OffsetExprProto::Kind {
-        using T = std::decay_t<decltype(e)>;
+      []<typename T>(const T& e) -> OffsetExprProto::Kind {
         if constexpr (std::is_same_v<T, Offset::Expr::Constant>) {
           return OffsetExprProto::CONSTANT;
         } else if constexpr (std::is_same_v<T, Offset::Expr::Parameter>) {
@@ -620,8 +619,7 @@ static OffsetExprProto OffsetExprToProto(const Offset::Expr& expr) {
   OffsetExprProto proto;
   proto.set_kind(OffsetExprKindToProto(expr));
   std::visit(
-      [&](const auto& e) {
-        using T = std::decay_t<decltype(e)>;
+      [&]<typename T>(const T& e) {
         if constexpr (std::is_same_v<T, Offset::Expr::Constant>) {
           proto.set_value(e.value);
         } else if constexpr (std::is_same_v<T, Offset::Expr::Parameter>) {

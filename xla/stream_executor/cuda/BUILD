@@ -21,7 +21,7 @@ load(
     "xla_cc_test",
 )
 load(
-    "//xla/service/gpu:build_defs.bzl",
+    "//xla/backends/gpu/libraries/cub:build_defs.bzl",
     "get_cub_sort_kernel_types",
 )
 load(
@@ -60,9 +60,16 @@ load(
 )
 load(
     "//xla/tsl/platform/default:cuda_build_defs.bzl",
+    "cuda_gpu_architectures",
+    "if_cuda_is_configured",
     "if_cuda_newer_than",
 )
-load(":build_defs.bzl", "embeddable_cuda_library", "stage_in_bin_subdirectory")
+load(
+    ":build_defs.bzl",
+    "embeddable_cuda_library",
+    "generate_compiled_cuda_architectures_header",
+    "stage_in_bin_subdirectory",
+)
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
@@ -296,16 +303,22 @@ xla_test(
     deps = [
         ":cuda_executor",
         ":cuda_platform_id",
+        ":cuda_stream",
+        ":green_context",
         ":locality_domain",
         "//xla/stream_executor:activate_context",
+        "//xla/stream_executor:command_buffer",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:launch_dim",
         "//xla/stream_executor:platform",
         "//xla/stream_executor:platform_manager",
+        "//xla/stream_executor:semantic_version",
         "//xla/stream_executor:stream",
         "//xla/stream_executor:stream_executor_h",
+        "//xla/stream_executor:trace_command_buffer_factory",
         "//xla/stream_executor/gpu:gpu_test_kernels",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
@@ -469,7 +482,6 @@ cc_library(
         "//xla/tsl/cuda:cufft",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/base",
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -598,6 +610,7 @@ cc_library(
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/container:inlined_vector",
@@ -675,8 +688,8 @@ cc_library(
     ],
     deps = [
         "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/libraries/cudnn:cudnn_support_utils",
         "//xla/hlo/ir:hlo",
-        "//xla/service/gpu:stream_executor_util",
         "//xla/stream_executor:dnn",
         "//xla/tsl/protobuf:dnn_proto_cc",
         "@com_google_absl//absl/container:flat_hash_map",
@@ -725,6 +738,7 @@ cc_library(
     deps = [
         ":cuda_status",
         "//xla/stream_executor:activate_context",
+        "//xla/stream_executor:event",
         "//xla/stream_executor:kernel",
         "//xla/stream_executor:kernel_args",
         "//xla/stream_executor:kernel_metadata",
@@ -744,25 +758,48 @@ cc_library(
     ],
 )
 
+cuda_library(
+    name = "cuda_kernel_test_kernels",
+    testonly = True,
+    srcs = ["cuda_kernel_test_kernels.cu.cc"],
+    hdrs = ["cuda_kernel_test_kernels.h"],
+    # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
+    deps = [
+        "//xla/stream_executor:kernel_spec",
+    ],
+)
+
 xla_test(
     name = "cuda_kernel_test",
     srcs = ["cuda_kernel_test.cc"],
     backends = NVIDIA_GPU_DEFAULT_BACKENDS,
     tags = ["cuda-only"],
     deps = [
+        ":cuda_kernel_test_kernels",
         "//xla/stream_executor:device_address",
+        "//xla/stream_executor:event",
         "//xla/stream_executor:kernel",
         "//xla/stream_executor:kernel_args",
         "//xla/stream_executor:kernel_spec",
         "//xla/stream_executor:launch_dim",
         "//xla/stream_executor:platform",
         "//xla/stream_executor:platform_manager",
+        "//xla/stream_executor:semantic_version",
         "//xla/stream_executor:stream",
         "//xla/stream_executor:stream_executor_h",
         "//xla/stream_executor/gpu:gpu_test_kernels",
         "//xla/tsl/platform:statusor",
+        "//xla/tsl/platform:test_benchmark",
+        "//xla/tsl/platform:test_main",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:status_matchers",  # build_cleaner: keep
-        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest",
         "@local_config_cuda//cuda:cuda_headers",
     ],
 )
@@ -1601,8 +1638,8 @@ xla_cc_test(
     deps = [
         ":cuda_compute_capability",
         "//xla:xla_data_proto_cc",
-        "//xla/service/gpu:gpu_device_info_for_tests",
         "//xla/stream_executor:device_description",
+        "//xla/stream_executor:gpu_device_info_for_tests",
         "//xla/stream_executor/gpu:core_info",
         "@com_google_googletest//:gtest_main",
     ],
@@ -1732,6 +1769,7 @@ cc_library(
         "//xla/stream_executor/gpu:tma_metadata",
         "//xla/tsl/cuda",  # buildcleaner: keep
         "//xla/tsl/cuda:cudart",  # buildcleaner: keep
+        "//xla/tsl/cuda:nvml",  # buildcleaner: keep
         "//xla/tsl/platform:env",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:logging",
@@ -1769,6 +1807,9 @@ xla_test(
     name = "cuda_executor_test",
     srcs = ["cuda_executor_test.cc"],
     backends = NVIDIA_GPU_DEFAULT_BACKENDS,
+    # Tests registering host memory in the primary contexts. The default, a
+    # shared context, is tested by cuda_executor_shared_context_test.
+    env = {"XLA_CUDA_REGISTER_HOST_MEMORY_IN_SHARED_CONTEXT": "0"},
     tags = ["cuda-only"],
     deps = [
         ":cuda_compute_capability",
@@ -1809,7 +1850,6 @@ xla_test(
     srcs = ["cuda_executor_shared_context_test.cc"],
     backend_tags = {gpu: ["multi_gpu"] for gpu in NVIDIA_GPU_BACKENDS},
     backends = NVIDIA_GPU_DEFAULT_BACKENDS,
-    env = {"XLA_CUDA_REGISTER_HOST_MEMORY_IN_SHARED_CONTEXT": "1"},
     tags = [
         "cuda-only",
         "no_oss",
@@ -2063,6 +2103,7 @@ xla_test(
         ":cuda_stream",
         "//xla/stream_executor:activate_context",
         "//xla/stream_executor:device_address",
+        "//xla/stream_executor:event",
         "//xla/stream_executor:kernel",
         "//xla/stream_executor:launch_dim",
         "//xla/stream_executor:platform",
@@ -2096,8 +2137,8 @@ xla_test(
         ":cuda_executor",
         ":cuda_platform_id",
         ":cuda_stream",
-        "//xla/service/gpu:launch_dimensions",
-        "//xla/service/gpu:stream_executor_util",
+        "//xla/backends/gpu/core:launch_dimensions",
+        "//xla/backends/gpu/runtime:stream_executor_util",
         "//xla/stream_executor:kernel",
         "//xla/stream_executor:platform",
         "//xla/stream_executor:platform_manager",
@@ -2318,12 +2359,15 @@ xla_test(
         "//xla/tsl/platform:statusor",
         "//xla/tsl/protobuf:dnn_proto_cc",
         "@com_google_absl//absl/base",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/log:log_entry",
         "@com_google_absl//absl/log:log_sink",
         "@com_google_absl//absl/log:log_sink_registry",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",  # build_cleaner: keep
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
         "@cudnn_frontend_archive//:cudnn_frontend",
@@ -3166,6 +3210,57 @@ xla_cc_test(
     ],
 )
 
+generate_compiled_cuda_architectures_header(
+    name = "compiled_cuda_architectures_data_h",
+    out = "compiled_cuda_architectures_data.h",
+    archs = cuda_gpu_architectures(),
+    # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
+    cuda_enabled = if_cuda_is_configured(
+        True,
+        no_cuda = False,
+    ),
+)
+
+cc_library(
+    name = "compiled_cuda_architectures_data",
+    hdrs = ["compiled_cuda_architectures_data.h"],
+    visibility = ["//visibility:private"],
+)
+
+cc_library(
+    name = "compiled_cuda_architectures",
+    srcs = ["compiled_cuda_architectures.cc"],
+    hdrs = ["compiled_cuda_architectures.h"],
+    deps = [
+        ":compiled_cuda_architectures_data",
+        ":cuda_compute_capability",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "compiled_cuda_architectures_test",
+    srcs = ["compiled_cuda_architectures_test.cc"],
+    local_defines = if_cuda_is_configured(
+        ["XLA_TEST_EXPECT_CUDA_ARCHITECTURES=1"],
+        no_cuda = ["XLA_TEST_EXPECT_CUDA_ARCHITECTURES=0"],
+    ),
+    deps = [
+        ":compiled_cuda_architectures",
+        ":cuda_compute_capability",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cuda_library(
     name = "buffer_comparator_kernel_cuda",
     srcs = [
@@ -3381,10 +3476,8 @@ cuda_library(
 
 cc_library(
     name = "cub_sort_kernel_cuda",
-    srcs = [
-        "cub_sort_kernel_cuda.cc",
-        "cub_sort_kernel_cuda.h",
-    ],
+    srcs = ["cub_sort_kernel_cuda.cc"],
+    hdrs = ["cub_sort_kernel_cuda.h"],
     # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
     tags = [
         "cuda-only",
@@ -3394,8 +3487,7 @@ cc_library(
         ":cuda_status",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu:ffi",
-        "//xla/backends/gpu/libraries/cub:cub_sort_utils",
+        "//xla/backends/gpu/ffi",
         "//xla/ffi",
         "//xla/ffi:ffi_api",
         "//xla/service/gpu:cublas_cudnn",
@@ -3409,6 +3501,41 @@ cc_library(
         for typename in get_cub_sort_kernel_types()
     ],
     alwayslink = 1,
+)
+
+xla_test(
+    name = "cub_sort_kernel_cuda_test",
+    srcs = ["cub_sort_kernel_cuda_test.cc"],
+    backends = NVIDIA_GPU_DEFAULT_BACKENDS,
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
+    deps = [
+        ":cub_sort_kernel_cuda",
+        ":cuda_platform",
+        ":cuda_status",
+        "//xla:xla_data_proto_cc",
+        "//xla/ffi",
+        "//xla/ffi:call_frame",
+        "//xla/ffi:ffi_registry",
+        "//xla/ffi:invoke",
+        "//xla/ffi/api:c_api",
+        "//xla/service/gpu:cublas_cudnn",
+        "//xla/stream_executor:device_address",
+        "//xla/stream_executor:platform",
+        "//xla/stream_executor:platform_manager",
+        "//xla/stream_executor:stream",
+        "//xla/stream_executor:stream_executor_h",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_googletest//:gtest_main",
+    ],
 )
 
 cuda_library(
@@ -3447,7 +3574,7 @@ cc_library(
     deps = [
         ":cub_scan_kernel_cuda_impl",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu:ffi",
+        "//xla/backends/gpu/ffi",
         "//xla/ffi",
         "//xla/service/gpu:cublas_cudnn",
         "@com_google_absl//absl/status",
@@ -3672,6 +3799,55 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "cudart_kernel_registry_internal",
+    srcs = ["cudart_kernel_registry_internal.cc"],
+    hdrs = ["cudart_kernel_registry_internal.h"],
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":cuda_compute_capability",
+        ":cuda_elf_utils",
+        "//xla/tsl/util:maybe_owning_span",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:node_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "cudart_kernel_registry_internal_test",
+    srcs = ["cudart_kernel_registry_internal_test.cc"],
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
+    deps = [
+        ":cuda_compute_capability",
+        ":cuda_fatbin",
+        ":cudart_kernel_registry_internal",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@net_zstd//:zstd",
+    ],
+)
+
+cc_library(
     name = "cudart_kernel_registry",
     srcs = ["cudart_kernel_registry.cc"],
     hdrs = ["cudart_kernel_registry.h"],
@@ -3684,17 +3860,13 @@ cc_library(
     deps = [
         ":cuda_compute_capability",
         ":cuda_elf_utils",
+        ":cudart_kernel_registry_internal",
         "//xla/stream_executor:kernel_spec",
         "@com_google_absl//absl/base",
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:no_destructor",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:span",
     ],
 )
@@ -3719,13 +3891,18 @@ cc_library(
     deps = [
         ":cuda_compute_capability",
         ":cuda_fatbin",
+        "//xla/tsl/platform:lz4",
+        "//xla/tsl/util:maybe_owning_span",
         "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
+        "@net_zstd//:zstd",
     ],
 )
 
@@ -3740,10 +3917,15 @@ xla_cc_test(
         ":cuda_compute_capability",
         ":cuda_elf_utils",
         ":cuda_fatbin",
+        "//xla/tsl/platform:lz4",
+        "//xla/tsl/util:maybe_owning_span",
+        "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
+        "@net_zstd//:zstd",
     ],
 )
 

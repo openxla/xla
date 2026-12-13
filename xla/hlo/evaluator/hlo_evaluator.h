@@ -16,8 +16,6 @@ limitations under the License.
 #ifndef XLA_HLO_EVALUATOR_HLO_EVALUATOR_H_
 #define XLA_HLO_EVALUATOR_HLO_EVALUATOR_H_
 
-#define _USE_MATH_DEFINES
-
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -129,6 +127,16 @@ class HloEvaluator : public ConstDfsHloVisitorWithDefault,
   // Enables subclasses to be notified when a new computation is being
   // evaluated.
   virtual void OnEvaluateComputation(const HloComputation& computation) {}
+
+  // Returns true if `HandleSort`, `HandleReduce`, `HandleReduceWindow`, and
+  // `HandleMap` may evaluate a compiled scalar computation directly without
+  // creating an embedded evaluator. Subclasses whose `Preprocess`/`Postprocess`
+  // hooks modify operand or result values should override this to return false.
+  // `HandleReduceWindow` ignores this for single binary op reducers such as
+  // `add(p0, p1)`.
+  virtual bool CanUseCompiledScalarComputation() const {
+    return eval_literal_handler_ == nullptr;
+  }
 
   // Evaluates an HLO module and an array of pointers to literals.  Returns the
   // evaluated result as a literal if successful.
@@ -561,6 +569,7 @@ class HloEvaluator : public ConstDfsHloVisitorWithDefault,
   absl::Status HandleAddDependency(
       const HloInstruction* add_dependency) override;
   absl::Status HandleReverse(const HloInstruction* reverse) override;
+  absl::Status HandleShuffle(const HloInstruction* shuffle) override;
   absl::Status HandleSelectAndScatter(
       const HloInstruction* select_and_scatter) override;
   absl::Status HandleSlice(const HloInstruction* hlo) override;

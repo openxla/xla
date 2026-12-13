@@ -47,6 +47,7 @@ limitations under the License.
 #include "llvm/Support/Alignment.h"
 #include "llvm/TargetParser/Triple.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/cubin_custom_kernel_compiler.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
@@ -55,6 +56,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
 #include "xla/backends/gpu/codegen/triton/fusion.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_kernel_strategy_annotator.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
@@ -74,9 +76,6 @@ limitations under the License.
 #include "xla/runtime/object_pool.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
-#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_creation_utils.h"
 #include "xla/service/hlo_verifier.h"
@@ -85,6 +84,7 @@ limitations under the License.
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
 #include "xla/util.h"
 #include "xla/xla.pb.h"
@@ -373,6 +373,14 @@ INSTANTIATE_TEST_SUITE_P(
           )pb"},
          {/* .test_name= */ "F32_1040",
           /* .shape= */ ShapeUtil::MakeShape(F32, {1040}),
+          /* .expected_proto= */ R"pb(
+            num_warps: 16
+            num_ctas: 1
+            num_stages: 1
+            output_tiles { sizes: 2048 }
+          )pb"},
+         {/* .test_name= */ "F32_262144",
+          /* .shape= */ ShapeUtil::MakeShape(F32, {262144}),
           /* .expected_proto= */ R"pb(
             num_warps: 16
             num_ctas: 1

@@ -21,7 +21,6 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
-#include <tuple>
 #include <variant>
 #include <vector>
 
@@ -34,6 +33,7 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/backends/cpu/target_machine_options.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/runtime/annotation.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
@@ -53,10 +53,10 @@ limitations under the License.
 #include "xla/service/computation_layout.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/gpu_executable.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
+#include "xla/service/hlo_module_executable.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/service/shaped_buffer.h"
 #include "xla/service/stream_pool.h"
@@ -80,7 +80,7 @@ namespace gpu {
 // Launches the given GPU kernel via the StreamExecutor.
 //
 // This is an immutable data type after initialization, and thus thread safe.
-class GpuExecutable : public Executable {
+class GpuExecutable : public HloModuleExecutable {
  public:
   struct NumAdditionalStreams {
     int compute = 0;
@@ -109,15 +109,8 @@ class GpuExecutable : public Executable {
     static absl::StatusOr<OutputInfo> FromProto(
         const GpuExecutableProto::OutputInfoProto& proto);
 
-    friend bool operator==(const OutputInfo& lhs, const OutputInfo& rhs) {
-      return std::tie(lhs.allocation_index, lhs.passthrough,
-                      lhs.alias_config) ==
-             std::tie(rhs.allocation_index, rhs.passthrough, rhs.alias_config);
-    }
-
-    friend bool operator!=(const OutputInfo& lhs, const OutputInfo& rhs) {
-      return !(lhs == rhs);
-    }
+    friend bool operator==(const OutputInfo& lhs,
+                           const OutputInfo& rhs) = default;
   };
 
   struct Params {
@@ -140,6 +133,20 @@ class GpuExecutable : public Executable {
     BufferAssignmentProto buffer_assignment_proto;
     std::string buffer_allocations_debug_summary;
     std::optional<GpuTopology> gpu_topology;
+    // Whether `buffer_assignment_proto()` returns `buffer_assignment_proto`
+    // (and nullptr otherwise). The compiler sets this if it embeds debug info
+    // and keeps the HloModule; executables loaded from a `GpuExecutableProto`
+    // never set it.
+    //
+    // We don't always expose it because callers treat a non-null buffer
+    // assignment as a promise that the HloModule is there as well. For example,
+    // the PJRT memory stats
+    // (`StreamExecutorExecutable::GetCompiledMemoryStats`) read
+    // `executable->module()` next to it, which CHECK-fails for executables
+    // without a module, and would force building the module for executables
+    // that build it lazily. This matches when the buffer assignment used to be
+    // available through `Executable::hlo_proto()`.
+    bool expose_buffer_assignment_proto = false;
   };
 
   static absl::StatusOr<std::unique_ptr<GpuExecutable>> Create(Params params);
@@ -203,8 +210,10 @@ class GpuExecutable : public Executable {
     return buffer_allocations_debug_summary_;
   }
 
-  // Returns the stored buffer assignment proto.
-  const BufferAssignmentProto& buffer_assignment_proto() const;
+  // Returns the buffer assignment proto the executable was compiled with if the
+  // compiler asked to expose it (see `Params::expose_buffer_assignment_proto`),
+  // nullptr otherwise.
+  const BufferAssignmentProto* buffer_assignment_proto() const override;
 
   const GpuAliasInfo* alias_info() const { return alias_info_.get(); }
 
@@ -347,6 +356,7 @@ class GpuExecutable : public Executable {
       se::ExecutableAbiVersion executable_abi_version,
       std::optional<xla::cpu::TargetMachineOptions> cpu_target_machine_options,
       BufferAssignmentProto buffer_assignment_proto,
+      bool expose_buffer_assignment_proto,
       std::string buffer_allocations_debug_summary,
       bool collective_use_minimal_resource,
       std::optional<GpuTopology> gpu_topology,
@@ -440,6 +450,9 @@ class GpuExecutable : public Executable {
   // compilation.
   BufferAssignmentProto buffer_assignment_proto_;
 
+  // Whether `buffer_assignment_proto()` exposes `buffer_assignment_proto_`.
+  bool expose_buffer_assignment_proto_;
+
   // Extra allocations added by thunk passes outside of the normal buffer
   // assignment process.
   // std::deque is used to ensure pointer stability.
@@ -450,10 +463,10 @@ class GpuExecutable : public Executable {
   std::unique_ptr<GpuAliasInfo> alias_info_;
 
   // The DebugOptions used at run time. These are the compile-time options from
-  // the module config, with `xla_dump_to` and
-  // `xla_gpu_experimental_nccl_window_symmetric` taken from the load-time
-  // options for loaded executables (see `FromProto`). If the executable has no
-  // module config at all, these are the options passed to `Create`.
+  // the module config, with load-time overrides from
+  // `ApplyLoadTimeDebugOptionsOverrides` applied for loaded executables (see
+  // `FromProto`). If the executable has no module config at all, these are the
+  // options passed to `Create`.
   //
   // This is a copy taken in `Create`. Changing the module config after that
   // (e.g. through `HloModule::mutable_config()`) doesn't affect execution.

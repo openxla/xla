@@ -35,6 +35,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/backends/gpu/target_lowering/target_constants.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -44,16 +45,16 @@ limitations under the License.
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
-#include "xla/service/gpu/target_constants.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
 namespace {
 
+using ::testing::HasSubstr;
 using TritonEmitterDevicelessTest = HloHardwareIndependentTestBase;
 using ::xla::xtile::BlockLevelParameters;
 
@@ -147,6 +148,64 @@ ENTRY entry {
           absl::StatusCode::kFailedPrecondition,
           ::testing::HasSubstr(
               "(num_warps, num_ctas, num_stages) must be positive")));
+}
+
+TEST_F(TritonEmitterDevicelessTest, FailsGracefullyForInvalidNumCtas) {
+  constexpr absl::string_view kHloText = R"(
+triton_computation {
+  p0 = f32[10,10] parameter(0)
+  p1 = f32[10,10] parameter(1)
+  ROOT add = f32[10,10] add(p0, p1)
+}
+
+ENTRY entry {
+  p0 = f32[10,10] parameter(0)
+  p1 = f32[10,10] parameter(1)
+  ROOT r = f32[10,10] fusion(p0, p1),
+    kind=kCustom, calls=triton_computation,
+    backend_config={"fusion_backend_config": {
+      "kind":"__triton",
+      "block_level_fusion_config": {"output_tiles":[{"sizes": ["1","1"]}]}}}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  const HloFusionInstruction* triton_fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+  const se::DeviceDescription dev_info =
+      TestGpuDeviceInfo::RTXA6000DeviceInfo();
+  llvm::Triple triple(nvptx::TargetTriple());
+  std::string data_layout = nvptx::DataLayout();
+  mlir::MLIRContext mlir_context;
+  RegisterSymbolicExprStorage(&mlir_context);
+
+  BlockLevelParameters block_level_parameters;
+  block_level_parameters.output_tile_sizes = {{1, 1}};
+  block_level_parameters.num_warps = 4;
+  block_level_parameters.num_stages = 1;
+
+  // CTA clusters require Hopper or newer CUDA GPUs.
+  block_level_parameters.num_ctas = 2;
+  EXPECT_THAT(
+      TritonWrapper(
+          "test_fn", *triton_fusion,
+          se::GpuComputeCapability{se::CudaComputeCapability::Ampere()},
+          dev_info, block_level_parameters, triple, data_layout, mlir_context),
+      absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition,
+                             HasSubstr("require Hopper or newer")));
+
+  // Non-power-of-two and >8 (non-portable) cluster sizes are rejected.
+  const se::DeviceDescription h100_info =
+      TestGpuDeviceInfo::H100SXMDeviceInfo();
+  for (int invalid_num_ctas : {3, 16}) {
+    SCOPED_TRACE(invalid_num_ctas);
+    block_level_parameters.num_ctas = invalid_num_ctas;
+    EXPECT_THAT(TritonWrapper("test_fn", *triton_fusion,
+                              h100_info.gpu_compute_capability(), h100_info,
+                              block_level_parameters, triple, data_layout,
+                              mlir_context),
+                absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition,
+                                       HasSubstr("power of two <= 8")));
+  }
 }
 
 TEST_F(TritonEmitterDevicelessTest,

@@ -1,4 +1,532 @@
 Auto generated patch. Do not edit or delete it, even if empty.
+diff -ruN --strip-trailing-cr a/clang/lib/AST/Expr.cpp b/clang/lib/AST/Expr.cpp
+--- a/clang/lib/AST/Expr.cpp
++++ b/clang/lib/AST/Expr.cpp
+@@ -338,6 +338,8 @@
+ 
+   if (StorageKind == ConstantResultStorageKind::APValue)
+     ::new (getTrailingObjects<APValue>()) APValue();
++  else if (StorageKind == ConstantResultStorageKind::Int64)
++    ::new (getTrailingObjects<uint64_t>()) uint64_t(0);
+ }
+ 
+ ConstantExpr *ConstantExpr::Create(const ASTContext &Context, Expr *E,
+@@ -368,6 +370,8 @@
+ 
+   if (StorageKind == ConstantResultStorageKind::APValue)
+     ::new (getTrailingObjects<APValue>()) APValue();
++  else if (StorageKind == ConstantResultStorageKind::Int64)
++    ::new (getTrailingObjects<uint64_t>()) uint64_t(0);
+ }
+ 
+ ConstantExpr *ConstantExpr::CreateEmpty(const ASTContext &Context,
+diff -ruN --strip-trailing-cr a/clang/lib/Analysis/LifetimeSafety/Checker.cpp b/clang/lib/Analysis/LifetimeSafety/Checker.cpp
+--- a/clang/lib/Analysis/LifetimeSafety/Checker.cpp
++++ b/clang/lib/Analysis/LifetimeSafety/Checker.cpp
+@@ -50,7 +50,6 @@
+ struct PendingWarning {
+   SourceLocation ExpiryLoc; // Where the loan expired.
+   llvm::PointerUnion<const UseFact *, const OriginEscapesFact *> CausingFact;
+-  const Expr *MovedExpr;
+   const Expr *InvalidatedByExpr;
+   bool CausingFactDominatesExpiry;
+ };
+@@ -313,9 +312,6 @@
+             continue;
+           // HeldLoan is expired because its base or itself is expired.
+           PendingWarning &CurWarning = FinalWarningsMap[HeldLoan->getID()];
+-          const Expr *MovedExpr = nullptr;
+-          if (auto *ME = MovedLoans.getMovedLoans(EF).lookup(HeldLoanID))
+-            MovedExpr = *ME;
+           // Skip if we already have a dominating causing fact.
+           if (CurWarning.CausingFactDominatesExpiry)
+             continue;
+@@ -323,7 +319,6 @@
+             CurWarning.CausingFactDominatesExpiry = true;
+           CurWarning.CausingFact = LiveInfo.CausingFact;
+           CurWarning.ExpiryLoc = EF->getExpiryLoc();
+-          CurWarning.MovedExpr = MovedExpr;
+           CurWarning.InvalidatedByExpr = nullptr;
+         }
+       }
+@@ -363,7 +358,6 @@
+               FinalWarningsMap[LiveLoanID] = {
+                   /*ExpiryLoc=*/{},
+                   /*CausingFact=*/LiveInfo.CausingFact,
+-                  /*MovedExpr=*/nullptr,
+                   /*InvalidatedByExpr=*/IOF->getInvalidationExpr(),
+                   /*CausingFactDominatesExpiry=*/CurDomination};
+             }
+@@ -375,6 +369,14 @@
+     llvm::TimeTraceScope TimeTrace("IssuePendingWarnings");
+     if (!SemaHelper)
+       return;
++    // Query MovedLoans at the causing fact rather than at an individual
++    // ExpireFact, so converging paths (e.g. separate returns) automatically
++    // reuse MovedLoansAnalysis's may-move join.
++    auto GetMovedExpr = [this](ProgramPoint P, LoanID LID) -> const Expr * {
++      if (auto *ME = MovedLoans.getMovedLoans(P).lookup(LID))
++        return *ME;
++      return nullptr;
++    };
+     for (const auto &[LID, Warning] : FinalWarningsMap) {
+       const Loan *L = FactMgr.getLoanMgr().getLoan(LID);
+       const Expr *IssueExpr = L->getIssueExpr();
+@@ -384,7 +386,6 @@
+ 
+       llvm::PointerUnion<const UseFact *, const OriginEscapesFact *>
+           CausingFact = Warning.CausingFact;
+-      const Expr *MovedExpr = Warning.MovedExpr;
+       SourceLocation ExpiryLoc = Warning.ExpiryLoc;
+ 
+       if (const auto *UF = dyn_cast<const UseFact *>(CausingFact)) {
+@@ -403,13 +404,15 @@
+ 
+         } else
+           // Scope-based expiry (use-after-scope).
+-          SemaHelper->reportUseAfterScope(IssueExpr, Use, MovedExpr, ExpiryLoc,
+-                                          ExprChain);
++          SemaHelper->reportUseAfterScope(IssueExpr, Use, GetMovedExpr(UF, LID),
++                                          ExpiryLoc, ExprChain);
+ 
+       } else if (const auto *OEF =
+                      dyn_cast<const OriginEscapesFact *>(CausingFact)) {
+         llvm::SmallVector<const Expr *> ExprChain =
+             getExprChain(LoanPropagation.buildOriginFlowChain(OEF, LID, Cfg));
++        const Expr *MovedExpr =
++            Warning.InvalidatedByExpr ? nullptr : GetMovedExpr(OEF, LID);
+         if (Warning.InvalidatedByExpr) {
+           if (const auto *FieldEscape = dyn_cast<FieldEscapeFact>(OEF)) {
+             // Invalidated object escapes to a field.
+diff -ruN --strip-trailing-cr a/clang/test/Sema/LifetimeSafety/dangling-field.cpp b/clang/test/Sema/LifetimeSafety/dangling-field.cpp
+--- a/clang/test/Sema/LifetimeSafety/dangling-field.cpp
++++ b/clang/test/Sema/LifetimeSafety/dangling-field.cpp
+@@ -513,3 +513,46 @@
+ WithField<int> with_field; // escape-note {{in instantiation of member function}} \
+                            // escape-note {{in instantiation of template class}}
+ } // namespace GH236616
++
++namespace MovedAcrossMultipleReturns {
++struct S {
++  std::string_view view; // expected-note 3 {{this field dangles}}
++
++  bool early_return_then_move(std::string s, bool cond) {
++    view = s; // expected-warning-re {{stack memory associated with parameter 's' may escape to the field 'view' which will dangle. {{.*}} may have been moved}}
++    if (cond)
++      return false;
++    takeString(std::move(s)); // expected-note {{potentially moved here}}
++    return true;
++  }
++
++  bool move_then_early_return(std::string s, bool cond) {
++    view = s; // expected-warning-re {{stack memory associated with parameter 's' may escape to the field 'view' which will dangle. {{.*}} may have been moved}}
++    if (!cond) {
++      takeString(std::move(s)); // expected-note {{potentially moved here}}
++      return true;
++    }
++    return false;
++  }
++
++  bool two_moves_picks_earliest(std::string s, bool cond) {
++    view = s; // expected-warning-re {{stack memory associated with parameter 's' may escape to the field 'view' which will dangle. {{.*}} may have been moved}}
++    if (cond) {
++      takeString(std::move(s)); // expected-note {{potentially moved here}}
++      return true;
++    }
++    takeString(std::move(s));
++    return false;
++  }
++
++  std::string_view distinct_causing_fact_stays_unmoved(std::string s,
++                                                       bool cond) {
++    std::string_view sv = s; // expected-warning {{stack memory associated with parameter 's' is returned}}
++    if (cond)
++      return sv; // expected-note {{returned here}}
++    view = sv;
++    takeString(std::move(s));
++    return "";
++  }
++};
++} // namespace MovedAcrossMultipleReturns
+diff -ruN --strip-trailing-cr a/clang/test/Sema/LifetimeSafety/dangling-global.cpp b/clang/test/Sema/LifetimeSafety/dangling-global.cpp
+--- a/clang/test/Sema/LifetimeSafety/dangling-global.cpp
++++ b/clang/test/Sema/LifetimeSafety/dangling-global.cpp
+@@ -4,7 +4,7 @@
+ int *global; // expected-note 12 {{this global dangles}}
+ int *global_backup; // expected-note {{this global dangles}}
+ 
+-std::string_view global_view; // expected-note 2 {{this global dangles}}
++std::string_view global_view; // expected-note 3 {{this global dangles}}
+ void takeString(std::string&& s);
+ 
+ struct ObjWithStaticField {
+@@ -193,6 +193,13 @@
+   global_view = s; // expected-warning-re {{stack memory associated with parameter 's' may escape to the global variable 'global_view' which will dangle{{.*}} may have been moved}}
+   takeString(std::move(s)); //expected-note {{potentially moved here}}
+ }
++
++void store_local_in_global_early_return_then_move(std::string s, bool cond) {
++  global_view = s; // expected-warning-re {{stack memory associated with parameter 's' may escape to the global variable 'global_view' which will dangle{{.*}} may have been moved}}
++  if (cond)
++    return;
++  takeString(std::move(s)); // expected-note {{potentially moved here}}
++}
+ 
+ // The constant condition prunes the false edge, leaving a null predecessor.
+ void store_local_in_global_under_constant_condition() {
+diff -ruN --strip-trailing-cr a/llvm/docs/LangRef.md b/llvm/docs/LangRef.md
+--- a/llvm/docs/LangRef.md
++++ b/llvm/docs/LangRef.md
+@@ -1566,9 +1566,7 @@
+ 
+     Additionally, it is possible to specify that some components are only
+     captured in certain locations. Currently only the return value (`ret`)
+-    and other (default) locations are supported. Components that are captured
+-    only through the return value require the function's return type to be a
+-    pointer.
++    and other (default) locations are supported.
+ 
+     The {ref}`pointer capture section <pointercapture>` discusses these semantics
+     in more detail.
+diff -ruN --strip-trailing-cr a/llvm/include/llvm/IR/Attributes.h b/llvm/include/llvm/IR/Attributes.h
+--- a/llvm/include/llvm/IR/Attributes.h
++++ b/llvm/include/llvm/IR/Attributes.h
+@@ -1515,12 +1515,6 @@
+ /// Update min-legal-vector-width if it is in Attribute and less than Width.
+ LLVM_ABI void updateMinLegalVectorWidthAttr(Function &Fn, uint64_t Width);
+ 
+-/// Adjust the parameter attributes \p ParamAttrs for a function or call site
+-/// whose return type becomes \p RetTy. If the new return type is no longer a
+-/// pointer, a function parameter cannot be captured through the return value
+-/// anymore. Thus, strip the return-only components from its captures attribute.
+-[[nodiscard]] LLVM_ABI AttributeSet dropRetOnlyCaptureComponents(
+-    LLVMContext &C, AttributeSet ParamAttrs, Type *RetTy);
+ } // end namespace AttributeFuncs
+ 
+ } // end namespace llvm
+diff -ruN --strip-trailing-cr a/llvm/lib/IR/Attributes.cpp b/llvm/lib/IR/Attributes.cpp
+--- a/llvm/lib/IR/Attributes.cpp
++++ b/llvm/lib/IR/Attributes.cpp
+@@ -2881,15 +2881,3 @@
+       Fn.addFnAttr("min-legal-vector-width", llvm::utostr(Width));
+   }
+ }
+-
+-AttributeSet AttributeFuncs::dropRetOnlyCaptureComponents(
+-    LLVMContext &C, AttributeSet ParamAttrs, Type *RetTy) {
+-  if (RetTy->isPointerTy())
+-    return ParamAttrs;
+-  CaptureInfo CI = ParamAttrs.getCaptureInfo();
+-  if (capturesNothing(CI.getRetComponents() & ~CI.getOtherComponents()))
+-    return ParamAttrs;
+-  AttrBuilder B(C, ParamAttrs);
+-  B.addCapturesAttr(CaptureInfo(CI.getOtherComponents()));
+-  return AttributeSet::get(C, B);
+-}
+diff -ruN --strip-trailing-cr a/llvm/lib/IR/Verifier.cpp b/llvm/lib/IR/Verifier.cpp
+--- a/llvm/lib/IR/Verifier.cpp
++++ b/llvm/lib/IR/Verifier.cpp
+@@ -2703,14 +2703,6 @@
+       Check(i == FT->getNumParams() - 1,
+             "inalloca isn't on the last parameter!", V);
+     }
+-
+-    if (ArgAttrs.hasAttribute(Attribute::Captures)) {
+-      CaptureInfo CI = ArgAttrs.getCaptureInfo();
+-      bool HasRetOnlyCC =
+-          capturesAnything(CI.getRetComponents() & ~CI.getOtherComponents());
+-      Check(!HasRetOnlyCC || FT->getReturnType()->isPointerTy(),
+-            "Attribute 'captures(ret: ...)' requires a pointer return type", V);
+-    }
+   }
+ 
+   if (!Attrs.hasFnAttrs())
+diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp b/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
+--- a/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
++++ b/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
+@@ -716,7 +716,6 @@
+ 
+   // Start by computing a new prototype for the function, which is the same as
+   // the old function, but has fewer arguments and a different return type.
+-  LLVMContext &Ctx = F->getContext();
+   FunctionType *FTy = F->getFunctionType();
+   std::vector<Type *> Params;
+ 
+@@ -822,13 +821,13 @@
+       NRetTy = RetTypes.front();
+     else if (RetTypes.empty())
+       // No return types? Make it void, but only if we didn't use to return {}.
+-      NRetTy = Type::getVoidTy(Ctx);
++      NRetTy = Type::getVoidTy(F->getContext());
+   }
+ 
+   assert(NRetTy && "No new return type found?");
+ 
+   // The existing function return attributes.
+-  AttrBuilder RAttrs(Ctx, PAL.getRetAttrs());
++  AttrBuilder RAttrs(F->getContext(), PAL.getRetAttrs());
+ 
+   // Remove any incompatible attributes, but only if we removed all return
+   // values. Otherwise, ensure that we don't have any conflicting attributes
+@@ -841,19 +840,16 @@
+                AttributeFuncs::typeIncompatible(NRetTy, PAL.getRetAttrs())) &&
+            "Return attributes no longer compatible?");
+ 
+-  AttributeSet RetAttrs = AttributeSet::get(Ctx, RAttrs);
++  AttributeSet RetAttrs = AttributeSet::get(F->getContext(), RAttrs);
+ 
+   // Strip allocsize attributes. They might refer to the deleted arguments.
+   AttributeSet FnAttrs =
+-      PAL.getFnAttrs().removeAttribute(Ctx, Attribute::AllocSize);
+-
+-  // Strip ret-only captures attribute if the new return type is not a pointer.
+-  for (AttributeSet &Attrs : ArgAttrVec)
+-    Attrs = AttributeFuncs::dropRetOnlyCaptureComponents(Ctx, Attrs, NRetTy);
++      PAL.getFnAttrs().removeAttribute(F->getContext(), Attribute::AllocSize);
+ 
+   // Reconstruct the AttributesList based on the vector we constructed.
+   assert(ArgAttrVec.size() == Params.size());
+-  AttributeList NewPAL = AttributeList::get(Ctx, FnAttrs, RetAttrs, ArgAttrVec);
++  AttributeList NewPAL =
++      AttributeList::get(F->getContext(), FnAttrs, RetAttrs, ArgAttrVec);
+ 
+   // Create the new function type based on the recomputed parameters.
+   FunctionType *NFTy = FunctionType::get(NRetTy, Params, FTy->isVarArg());
+@@ -884,10 +880,10 @@
+ 
+     // Adjust the call return attributes in case the function was changed to
+     // return void.
+-    AttrBuilder RAttrs(Ctx, CallPAL.getRetAttrs());
++    AttrBuilder RAttrs(F->getContext(), CallPAL.getRetAttrs());
+     RAttrs.remove(
+         AttributeFuncs::typeIncompatible(NRetTy, CallPAL.getRetAttrs()));
+-    AttributeSet RetAttrs = AttributeSet::get(Ctx, RAttrs);
++    AttributeSet RetAttrs = AttributeSet::get(F->getContext(), RAttrs);
+ 
+     // Declare these outside of the loops, so we can reuse them for the second
+     // loop, which loops the varargs.
+@@ -907,8 +903,8 @@
+           // attributes on function declaration, but it's less clearly a win and
+           // this is not an expected case anyway
+           ArgAttrVec.push_back(AttributeSet::get(
+-              Ctx,
+-              AttrBuilder(Ctx, Attrs).removeAttribute(Attribute::Returned)));
++              F->getContext(), AttrBuilder(F->getContext(), Attrs)
++                                   .removeAttribute(Attribute::Returned)));
+         } else {
+           // Otherwise, use the original attributes.
+           ArgAttrVec.push_back(Attrs);
+@@ -920,20 +916,17 @@
+       Args.push_back(*I);
+       ArgAttrVec.push_back(CallPAL.getParamAttrs(Pi));
+     }
+-
+-    for (AttributeSet &Attrs : ArgAttrVec)
+-      Attrs = AttributeFuncs::dropRetOnlyCaptureComponents(Ctx, Attrs, NRetTy);
+ 
+     // Reconstruct the AttributesList based on the vector we constructed.
+     assert(ArgAttrVec.size() == Args.size());
+ 
+     // Again, be sure to remove any allocsize attributes, since their indices
+     // may now be incorrect.
+-    AttributeSet FnAttrs =
+-        CallPAL.getFnAttrs().removeAttribute(Ctx, Attribute::AllocSize);
++    AttributeSet FnAttrs = CallPAL.getFnAttrs().removeAttribute(
++        F->getContext(), Attribute::AllocSize);
+ 
+     AttributeList NewCallPAL =
+-        AttributeList::get(Ctx, FnAttrs, RetAttrs, ArgAttrVec);
++        AttributeList::get(F->getContext(), FnAttrs, RetAttrs, ArgAttrVec);
+ 
+     SmallVector<OperandBundleDef, 1> OpBundles;
+     CB.getOperandBundlesAsDefs(OpBundles);
+@@ -1065,7 +1058,8 @@
+         }
+         // Replace the return instruction with one returning the new return
+         // value (possibly 0 if we became void).
+-        auto *NewRet = ReturnInst::Create(Ctx, RetVal, RI->getIterator());
++        auto *NewRet =
++            ReturnInst::Create(F->getContext(), RetVal, RI->getIterator());
+         NewRet->setDebugLoc(RI->getDebugLoc());
+         RI->eraseFromParent();
+       }
+diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
+--- a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
++++ b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
+@@ -5681,10 +5681,8 @@
+     // type. Note that we made sure all incompatible ones are safe to drop.
+     AttributeMask IncompatibleAttrs = AttributeFuncs::typeIncompatible(
+         ParamTy, CallerPAL.getParamAttrs(i), AttributeFuncs::ASK_SAFE_TO_DROP);
+-    AttributeSet ParamAttrs =
+-        CallerPAL.getParamAttrs(i).removeAttributes(Ctx, IncompatibleAttrs);
+-    ArgAttrs.push_back(AttributeFuncs::dropRetOnlyCaptureComponents(
+-        Ctx, ParamAttrs, NewRetTy));
++    ArgAttrs.push_back(
++        CallerPAL.getParamAttrs(i).removeAttributes(Ctx, IncompatibleAttrs));
+   }
+ 
+   // If the function takes more arguments than the call was taking, add them
+diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp b/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
+--- a/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
++++ b/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
+@@ -413,19 +413,6 @@
+         *FailureReason = "Return type mismatch";
+       return false;
+     }
+-
+-  // Capture components that are captured through only the return value require
+-  // a pointer return type.
+-  if (!FuncRetTy->isPointerTy()) {
+-    for (unsigned I = 0, E = CB.arg_size(); I != E; ++I) {
+-      CaptureInfo CI = CB.getParamAttributes(I).getCaptureInfo();
+-      if (capturesAnything(CI.getRetComponents() & ~CI.getOtherComponents())) {
+-        if (FailureReason)
+-          *FailureReason = "captures(ret: ...) with non-pointer return type";
+-        return false;
+-      }
+-    }
+-  }
+ 
+   // The number of formal arguments of the callee.
+   unsigned NumParams = Callee->getFunctionType()->getNumParams();
+diff -ruN --strip-trailing-cr a/llvm/test/Assembler/captures.ll b/llvm/test/Assembler/captures.ll
+--- a/llvm/test/Assembler/captures.ll
++++ b/llvm/test/Assembler/captures.ll
+@@ -42,20 +42,20 @@
+   ret void
+ }
+ 
+-define ptr @test_ret(ptr captures(ret: address, provenance) %p) {
+-; CHECK-LABEL: define ptr @test_ret(
++define void @test_ret(ptr captures(ret: address, provenance) %p) {
++; CHECK-LABEL: define void @test_ret(
+ ; CHECK-SAME: ptr captures(ret: address, provenance) [[P:%.*]]) {
+-; CHECK-NEXT:    ret ptr %p
++; CHECK-NEXT:    ret void
+ ;
+-  ret ptr %p
++  ret void
+ }
+ 
+-define ptr @test_address_is_null_and_ret(ptr captures(address_is_null, ret: address, provenance) %p) {
+-; CHECK-LABEL: define ptr @test_address_is_null_and_ret(
++define void @test_address_is_null_and_ret(ptr captures(address_is_null, ret: address, provenance) %p) {
++; CHECK-LABEL: define void @test_address_is_null_and_ret(
+ ; CHECK-SAME: ptr captures(address_is_null, ret: address, provenance) [[P:%.*]]) {
+-; CHECK-NEXT:    ret ptr %p
++; CHECK-NEXT:    ret void
+ ;
+-  ret ptr %p
++  ret void
+ }
+ 
+ define void @test_address_and_ret_none(ptr captures(address, ret: none) %p) {
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/DeadArgElim/captures-ret.ll b/llvm/test/Transforms/DeadArgElim/captures-ret.ll
+--- a/llvm/test/Transforms/DeadArgElim/captures-ret.ll
++++ b/llvm/test/Transforms/DeadArgElim/captures-ret.ll
+@@ -1,38 +0,0 @@
+-; NOTE: Assertions have been autogenerated by utils/update_test_checks.py UTC_ARGS: --version 6
+-; RUN: opt -S -passes=deadargelim < %s | FileCheck %s
+-
+-; If a dead pointer return value is removed, arguments annotated with captures(ret: ...)
+-; cannot be captured through the return value any longer. Ensure such return-only components
+-; are dropped from the attribute as well.
+-
+-define internal ptr @capture_ret_only(ptr captures(ret: address, provenance) %p) {
+-; CHECK-LABEL: define internal void @capture_ret_only(
+-; CHECK-SAME: ptr captures(none) [[P:%.*]]) {
+-; CHECK-NEXT:    store i64 0, ptr [[P]], align 4
+-; CHECK-NEXT:    ret void
+-;
+-  store i64 0, ptr %p
+-  ret ptr %p
+-}
+-
+-define internal ptr @capture_ret_and_other(ptr captures(address_is_null, ret: address, provenance) %p) {
+-; CHECK-LABEL: define internal void @capture_ret_and_other(
+-; CHECK-SAME: ptr captures(address_is_null) [[P:%.*]]) {
+-; CHECK-NEXT:    store i64 0, ptr [[P]], align 4
+-; CHECK-NEXT:    ret void
+-;
+-  store i64 0, ptr %p
+-  ret ptr %p
+-}
+-
+-define void @caller(ptr %p) {
+-; CHECK-LABEL: define void @caller(
+-; CHECK-SAME: ptr [[P:%.*]]) {
+-; CHECK-NEXT:    call void @capture_ret_only(ptr captures(none) [[P]])
+-; CHECK-NEXT:    call void @capture_ret_and_other(ptr captures(address_is_null) [[P]])
+-; CHECK-NEXT:    ret void
+-;
+-  call ptr @capture_ret_only(ptr captures(ret: address, provenance) %p)
+-  call ptr @capture_ret_and_other(ptr captures(address_is_null, ret: address, provenance) %p)
+-  ret void
+-}
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll b/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
+--- a/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
++++ b/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
+@@ -1,20 +0,0 @@
+-; NOTE: Assertions have been autogenerated by utils/update_test_checks.py UTC_ARGS: --version 6
+-; RUN: opt < %s -passes=instcombine -S | FileCheck %s
+-
+-define void @callee_void(ptr %p) {
+-; CHECK-LABEL: define void @callee_void(
+-; CHECK-SAME: ptr [[P:%.*]]) {
+-; CHECK-NEXT:    ret void
+-;
+-  ret void
+-}
+-
+-define void @caller_void(ptr %p) {
+-; CHECK-LABEL: define void @caller_void(
+-; CHECK-SAME: ptr [[P:%.*]]) {
+-; CHECK-NEXT:    call void @callee_void(ptr captures(none) [[P]])
+-; CHECK-NEXT:    ret void
+-;
+-  %r = call ptr @callee_void(ptr captures(ret: address, provenance) %p)
+-  ret void
+-}
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll b/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
+--- a/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
++++ b/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
+@@ -1,14 +0,0 @@
+-; RUN: opt < %s -S -passes=pgo-icall-prom -pass-remarks-missed=pgo-icall-prom 2>&1 | FileCheck %s
+-
+-; CHECK: remark: <unknown>:0:0: Cannot promote indirect call to target (count=1600): captures(ret: ...) with non-pointer return type
+-
+-define i64 @target(ptr %p) {
+-  ret i64 0
+-}
+-
+-define ptr @caller(ptr %fp, ptr %p) {
+-  %r = call ptr %fp(ptr captures(ret: address, provenance) %p), !prof !0
+-  ret ptr %r
+-}
+-
+-!0 = !{!"VP", i32 0, i64 1600, i64 -2747246343000183230, i64 1600}
+diff -ruN --strip-trailing-cr a/llvm/test/Verifier/captures-ret.ll b/llvm/test/Verifier/captures-ret.ll
+--- a/llvm/test/Verifier/captures-ret.ll
++++ b/llvm/test/Verifier/captures-ret.ll
+@@ -1,18 +0,0 @@
+-; RUN: not opt -passes=verify < %s 2>&1 | FileCheck %s
+-
+-; Ensure that a pointer return type is required when capturing through the return value.
+-
+-; CHECK-NOT: ptr @valid_ret_ty
+-declare ptr @valid_ret_ty(ptr captures(ret: address, provenance))
+-
+-; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
+-; CHECK-NEXT: ptr @invalid_void
+-declare void @invalid_void(ptr captures(ret: address, provenance))
+-
+-; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
+-; CHECK-NEXT: ptr @invalid_struct
+-declare { ptr, i64 } @invalid_struct(ptr captures(ret: address))
+-
+-; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
+-; CHECK-NEXT: ptr @invalid_vector
+-declare <2 x ptr> @invalid_vector(ptr captures(address_is_null, ret: address, provenance))
 diff -ruN --strip-trailing-cr a/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h b/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h
 --- a/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h
 +++ b/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h
@@ -43,8 +571,8 @@ diff -ruN --strip-trailing-cr a/mlir/lib/Dialect/Affine/Transforms/AffineLoopInv
  #include "mlir/Interfaces/SideEffectInterfaces.h"
 -#include "mlir/Transforms/LoopInvariantCodeMotionUtils.h"
  
- namespace mlir {
- namespace affine {
+ #define GEN_PASS_DEF_AFFINELOOPINVARIANTCODEMOTION
+ #include "mlir/Dialect/Affine/Transforms/Passes.h.inc"
 @@ -205,9 +204,6 @@
    for (auto *op : opsToMove) {
      op->moveBefore(forOp);
@@ -341,7 +869,7 @@ diff -ruN --strip-trailing-cr a/mlir/test/Dialect/Affine/affine-loop-invariant-c
  
  // -----
  
-@@ -1127,52 +1047,3 @@
+@@ -1127,55 +1047,6 @@
  // CHECK:      affine.for
  // CHECK-NEXT:   affine.store
  // CHECK-NEXT:   func.call @use
@@ -394,6 +922,9 @@ diff -ruN --strip-trailing-cr a/mlir/test/Dialect/Affine/affine-loop-invariant-c
 -  }
 -  return
 -}
+ 
+ // -----
+ 
 diff -ruN --strip-trailing-cr a/mlir/test/Dialect/SparseTensor/sparse_kernels_to_iterator.mlir b/mlir/test/Dialect/SparseTensor/sparse_kernels_to_iterator.mlir
 --- a/mlir/test/Dialect/SparseTensor/sparse_kernels_to_iterator.mlir
 +++ b/mlir/test/Dialect/SparseTensor/sparse_kernels_to_iterator.mlir
@@ -557,10 +1088,12 @@ diff -ruN --strip-trailing-cr a/mlir/test/Transforms/loop-invariant-code-motion.
    // CHECK: arith.addi %{{.*}}, %[[IF]]
  
    return %sum_result : i32
-@@ -1593,224 +1584,6 @@
+@@ -1591,224 +1582,6 @@
+   }
+   func.return %final : vector<4x4xf32>
  }
- 
- // -----
+-
+-// -----
 -
 -// Invariant ops are hoisted out of regions of ops that stay in the loop.
 -
@@ -777,8 +1310,60 @@ diff -ruN --strip-trailing-cr a/mlir/test/Transforms/loop-invariant-code-motion.
 -  %late = arith.addi %a, %a : i32
 -  return %late : i32
 -}
--
--// -----
  
- func.func private @consume(i32)
+ // -----
  
+diff -ruN --strip-trailing-cr a/utils/bazel/llvm-project-overlay/clang/BUILD.bazel b/utils/bazel/llvm-project-overlay/clang/BUILD.bazel
+--- a/utils/bazel/llvm-project-overlay/clang/BUILD.bazel
++++ b/utils/bazel/llvm-project-overlay/clang/BUILD.bazel
+@@ -3521,6 +3521,7 @@
+         "//mlir:DataLayoutInterfaces",
+         "//mlir:FuncDialect",
+         "//mlir:FuncToLLVM",
++        "//mlir:FunctionInterfaces",
+         "//mlir:IR",
+         "//mlir:LLVMCommonConversion",
+         "//mlir:LLVMDialect",
+diff -ruN --strip-trailing-cr a/utils/bazel/llvm-project-overlay/flang/lib/Optimizer/Passes/BUILD.bazel b/utils/bazel/llvm-project-overlay/flang/lib/Optimizer/Passes/BUILD.bazel
+--- a/utils/bazel/llvm-project-overlay/flang/lib/Optimizer/Passes/BUILD.bazel
++++ b/utils/bazel/llvm-project-overlay/flang/lib/Optimizer/Passes/BUILD.bazel
+@@ -24,6 +24,7 @@
+     ),
+     deps = [
+         "//flang:CommonHeaders",
++        "//flang:LowerHeaders",
+         "//flang:SupportHeaders",
+         "//flang/include/flang/Optimizer/Builder:BuilderHeaders",
+         "//flang/include/flang/Optimizer/CodeGen:CodeGenHeaders",
+diff -ruN --strip-trailing-cr a/utils/bazel/llvm-project-overlay/lldb/unittests/BUILD.bazel b/utils/bazel/llvm-project-overlay/lldb/unittests/BUILD.bazel
+--- a/utils/bazel/llvm-project-overlay/lldb/unittests/BUILD.bazel
++++ b/utils/bazel/llvm-project-overlay/lldb/unittests/BUILD.bazel
+@@ -596,7 +596,9 @@
+         "//lldb:Utility",
+         "//lldb/source/Plugins:PluginObjectFileELF",
+         "//lldb/source/Plugins:PluginPlatformLinux",
++        "//lldb/source/Plugins:PluginScriptInterpreterNone",
+         "//lldb/source/Plugins:PluginSymbolFileSymtab",
++        "//lldb/source/Plugins:PluginTypeSystemClang",
+         "//llvm:Support",
+         "//llvm:TestingSupport",
+         "//third-party/unittest:gmock",
+@@ -1118,6 +1120,7 @@
+     name = "SymbolFileNativePDBTests",
+     srcs = glob(["SymbolFile/NativePDB/*.cpp"]),
+     deps = [
++        ":lldbSymbolHelpers",
+         ":lldbUtilityHelpers",
+         "//lldb:Core",
+         "//lldb:Host",
+diff -ruN --strip-trailing-cr a/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel b/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel
+--- a/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel
++++ b/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel
+@@ -3499,6 +3499,7 @@
+         ":ShardIncGen",
+         ":SideEffectInterfaces",
+         ":Support",
++        ":UBDialect",
+         ":ViewLikeInterface",
+         "//llvm:Support",
+     ],

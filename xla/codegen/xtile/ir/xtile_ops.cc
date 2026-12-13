@@ -18,6 +18,7 @@ limitations under the License.
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -27,18 +28,21 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/Attributes.h"
+#include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/IR/OperationSupport.h"
-#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/TypeRange.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/FunctionImplementation.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Support/LLVM.h"
+#include "mlir/Support/WalkResult.h"
+#include "xla/codegen/xtile/ir/xtile_attrs.h"
 
 #define GET_OP_CLASSES
 #include "xla/codegen/xtile/ir/xtile_interface_ops.cc.inc"
@@ -91,11 +95,13 @@ static mlir::LogicalResult VerifyBufferOp(TiledBufferInterface op) {
 }
 
 // Returns true if `type` is a flat 1D array of 64-bit buffer addresses
-// (for example, `memref<8xi64>` holding one pointer per GPU).
+// (for example, `memref<8xi64>` holding one pointer per GPU). Kernels index
+// GPUs with 32-bit integers, so the GPU count must fit in i32.
 static bool IsPeerTableMemRef(mlir::Type type) {
   auto memref_type = mlir::dyn_cast<mlir::MemRefType>(type);
   return memref_type && memref_type.getRank() == 1 &&
          memref_type.getDimSize(0) > 0 &&
+         memref_type.getDimSize(0) <= std::numeric_limits<int32_t>::max() &&
          memref_type.getElementType().isInteger(64) &&
          memref_type.getLayout().isIdentity();
 }
@@ -216,8 +222,9 @@ mlir::LogicalResult EntryFuncOp::verify() {
     }
   }
 
-  // Signal and scratch buffers are pointer tables (memref<Nxi64>) with one
-  // 64-bit address per GPU, so they must all share the same device count N.
+  // Signal buffers hold one 64-bit address per GPU (memref<Nxi64>). Scratch
+  // tables hold either one address per GPU or one per (slot, GPU) pair when
+  // flattened into a single table, so their size must be a multiple of N.
   if (mlir::Type signal_type = getSignalBufferType()) {
     if (!IsPeerTableMemRef(signal_type)) {
       return emitOpError()
@@ -228,11 +235,13 @@ mlir::LogicalResult EntryFuncOp::verify() {
         mlir::cast<mlir::MemRefType>(signal_type).getDimSize(0);
     for (mlir::Type scratch_type : getScratchBufferTypes()) {
       if (!IsPeerTableMemRef(scratch_type) ||
-          mlir::cast<mlir::MemRefType>(scratch_type).getDimSize(0) !=
-              world_size) {
-        return emitOpError() << "scratch buffer must be a static contiguous 1D "
-                                "i64 memref matching signal buffer size ("
-                             << world_size << "), got " << scratch_type;
+          mlir::cast<mlir::MemRefType>(scratch_type).getDimSize(0) %
+                  world_size !=
+              0) {
+        return emitOpError()
+               << "scratch buffer must be a static contiguous 1D i64 memref "
+                  "with size a multiple of signal buffer size ("
+               << world_size << "), got " << scratch_type;
       }
     }
   }
@@ -264,6 +273,142 @@ mlir::LogicalResult SelectBufferOp::verify() {
       result_offset != 0) {
     return emitOpError("expected result memref to have zero offset, got ")
            << result_type;
+  }
+  return mlir::success();
+}
+
+mlir::LogicalResult KernelEpochOp::verify() {
+  // HasParent<"EntryFuncOp"> is checked before this runs.
+  auto entry = mlir::cast<EntryFuncOp>((*this)->getParentOp());
+  if (!entry.getHasSignalBuffer() || !entry.getHasRank()) {
+    return emitOpError(
+        "requires the parent entry function to have a signal buffer and rank");
+  }
+  if (getSignalBuffers() != entry.getSignalBuffer()) {
+    return emitOpError(
+        "expected the signal buffer of the parent entry function");
+  }
+  if (getRank() != entry.getRank()) {
+    return emitOpError("expected the rank of the parent entry function");
+  }
+  if (getPid() != entry.getProgramId()) {
+    return emitOpError("expected the program id of the parent entry function");
+  }
+  if (*entry.getBody().getOps<KernelEpochOp>().begin() != *this) {
+    return emitOpError(
+        "at most one xtile.kernel_epoch is allowed per entry function");
+  }
+  return mlir::success();
+}
+
+mlir::LogicalResult BarrierOp::verify() {
+  // Barriers may sit in nested regions, so search all ancestors.
+  auto entry = (*this)->getParentOfType<EntryFuncOp>();
+  if (!entry || !entry.getHasSignalBuffer() || !entry.getHasRank()) {
+    return emitOpError(
+        "requires an enclosing entry function with a signal buffer and rank");
+  }
+  if (getSignalBuffers() != entry.getSignalBuffer()) {
+    return emitOpError(
+        "expected the signal buffer of the parent entry function");
+  }
+  if (getRank() != entry.getRank()) {
+    return emitOpError("expected the rank of the parent entry function");
+  }
+  if (!getEpoch().getDefiningOp<KernelEpochOp>()) {
+    return emitOpError("expected epoch to be produced by xtile.kernel_epoch");
+  }
+  if ((*this)->getParentOfType<mlir::LoopLikeOpInterface>()) {
+    return emitOpError("cannot be nested inside a loop");
+  }
+  if (getBarrierMode() == BarrierMode::kSymmetric) {
+    if (getSignalSlot() || getSignalStride() != 0) {
+      return emitOpError(
+          "symmetric barrier_mode requires signal_slot to be omitted and "
+          "signal_stride to be 0");
+    }
+  } else if (getSignalStride() == 0 || !getSignalSlot()) {
+    return emitOpError(
+        "asymmetric barrier_mode requires a positive signal_stride and a "
+        "signal_slot");
+  }
+  // The lowering multiplies signal_stride by the GPU count in 32 bits.
+  const int64_t world_size = getSignalBuffers().getType().getDimSize(0);
+  if (int64_t{getSignalStride()} * world_size >
+      std::numeric_limits<int32_t>::max()) {
+    return emitOpError("signal_stride * world_size must fit in i32");
+  }
+  // Pairwise and consumer_symmetric write target_block slots that alias with
+  // other modes or strides on the same program.
+  auto is_exclusive = [](BarrierMode mode) {
+    return mode == BarrierMode::kPairwiseSymmetric ||
+           mode == BarrierMode::kConsumerSymmetric;
+  };
+  // The PhaseOp verifier keeps pid_offset + num_pids within i32.
+  auto valid_end = [](PhaseOp phase) -> std::optional<int64_t> {
+    if (!phase) {
+      return std::nullopt;
+    }
+    return int64_t{phase.getPidOffset()} + phase.getNumPids();
+  };
+  PhaseOp my_phase = (*this)->getParentOfType<PhaseOp>();
+  std::optional<int64_t> my_end = valid_end(my_phase);
+  mlir::LogicalResult conflict = mlir::success();
+  entry.walk([&](BarrierOp other) {
+    if (other == *this) {
+      return mlir::WalkResult::interrupt();
+    }
+    PhaseOp other_phase = other->getParentOfType<PhaseOp>();
+    if (std::optional<int64_t> other_end = valid_end(other_phase);
+        my_end && other_end &&
+        (*my_end <= other_phase.getPidOffset() ||
+         *other_end <= my_phase.getPidOffset())) {
+      return mlir::WalkResult::advance();
+    }
+    if ((is_exclusive(getBarrierMode()) ||
+         is_exclusive(other.getBarrierMode())) &&
+        (getBarrierMode() != other.getBarrierMode() ||
+         getSignalStride() != other.getSignalStride())) {
+      conflict = emitOpError(
+          "incompatible barrier mode or signal_stride in entry function");
+      return mlir::WalkResult::interrupt();
+    }
+    return mlir::WalkResult::advance();
+  });
+  return conflict;
+}
+
+mlir::LogicalResult PhaseOp::verify() {
+  // HasParent<"EntryFuncOp"> already rejects nested phases and phases outside
+  // an entry function.
+  // Kernels number their programs with 32-bit integers.
+  if (int64_t{getPidOffset()} + getNumPids() >
+      std::numeric_limits<int32_t>::max()) {
+    return emitOpError("pid_offset + num_pids must fit in i32");
+  }
+  mlir::Block* body = getBody();
+  if (body->getNumArguments() != 1 ||
+      !body->getArgument(0).getType().isIndex()) {
+    return emitOpError(
+        "expects the body to have one index argument, the phase-local pid");
+  }
+  std::optional<mlir::ArrayAttr> output_tiles = getOutputTiles();
+  if (output_tiles.has_value() != getNumTilesPerPid().has_value()) {
+    return emitOpError(
+        "output_tiles and num_tiles_per_pid must be set together");
+  }
+  if (output_tiles.has_value()) {
+    if (output_tiles->empty()) {
+      return emitOpError("output_tiles must not be empty");
+    }
+    for (mlir::Attribute tile_attr : *output_tiles) {
+      for (int64_t size :
+           mlir::cast<mlir::DenseI64ArrayAttr>(tile_attr).asArrayRef()) {
+        if (size <= 0) {
+          return emitOpError("output_tiles sizes must be positive");
+        }
+      }
+    }
   }
   return mlir::success();
 }

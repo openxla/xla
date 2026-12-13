@@ -23,8 +23,8 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/backends/gpu/cost_model/gpu_indexing_performance_model.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
@@ -104,7 +104,7 @@ class SoftmaxRewriterTriton : public HloModulePass {
   // increase the amount of memory read/written by the fusion, and that are
   // compatible with any chosen tiling.
   //
-  // We also assume that the reduction is done on the last axis of the producer
+  // We also assume that the reduction is done on a single axis of the producer
   // array.
   DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamond(
       HloInstruction* instr) const;

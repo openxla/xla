@@ -28,11 +28,10 @@ limitations under the License.
 #include "riegeli/base/maker.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/pjrt/proto/compile_options.pb.h"
 #include "xla/service/custom_call_target_registry.h"
-#include "xla/service/gpu/dense_data_intermediate.pb.h"
-#include "xla/service/gpu/gpu_executable.pb.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.pb.h"
 #include "xla/stream_executor/device_description.pb.h"
@@ -369,13 +368,17 @@ TEST(SplitProtoCliTest, InfoCommandPrintsCorrectDetails) {
     thunks {
       custom_kernel_thunk {
         custom_kernel {
-          name: "my_custom_kernel_789"
           kernel_spec {
             ptx { data: "dummy_ptx_code" }
             kernel_name: "my_custom_kernel_789"
           }
-          block_dims { coordinates { x: 1 y: 1 z: 1 } }
-          thread_dims { coordinates { x: 1 y: 1 z: 1 } }
+          spec {
+            name: "my_custom_kernel_789"
+            launch_dimensions {
+              block_counts { coordinates { x: 1 y: 1 z: 1 } }
+              thread_counts_per_block { coordinates { x: 1 y: 1 z: 1 } }
+            }
+          }
         }
       }
     }

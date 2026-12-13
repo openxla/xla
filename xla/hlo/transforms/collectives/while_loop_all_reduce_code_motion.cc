@@ -34,6 +34,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/hlo/utils/dynamic_slicing_utils.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/analysis/hlo_replication_analysis.h"
 #include "xla/hlo/analysis/while_loop_analysis.h"
@@ -49,10 +50,8 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
-#include "xla/map_util.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/collective_ops_utils.h"
-#include "xla/service/gpu/dynamic_slicing_utils.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -1203,7 +1202,7 @@ absl::flat_hash_map<int, HloInstruction*> CreateSinkedAllReduces(
             while_parent->AddInstruction(HloInstruction::CreateConvert(
                 accumulation_buffer_shape, all_reduced_delta));
       }
-      CHECK(ContainsKey(tuple_index_to_old_buffer, tuple_index));
+      CHECK(tuple_index_to_old_buffer.contains(tuple_index));
       HloInstruction* old_buffer = tuple_index_to_old_buffer.at(tuple_index);
       CHECK(Shape::Equal().IgnoreLayout()(old_buffer->shape(),
                                           all_reduced_delta->shape()));
@@ -1479,6 +1478,9 @@ absl::StatusOr<bool> WhileLoopAllReduceCodeMotion::RunImpl(
     if (while_caller_instructions.empty()) {
       continue;
     }
+    // Sort by unique id so caller rewriting (and operand users_ swap-and-pop)
+    // is deterministic; caller_instructions() has unspecified order.
+    absl::c_sort(while_caller_instructions, HloPtrComparator{});
     std::vector<HloAllReduceInstructionBase*> while_body_all_reduces;
     for (HloInstruction* while_body_instruction :
          computation->MakeInstructionPostOrder()) {

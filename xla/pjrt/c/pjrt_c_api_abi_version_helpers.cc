@@ -27,6 +27,7 @@ limitations under the License.
 #include "xla/pjrt/c_api_client/pjrt_c_api_client.h"
 #include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/proto/pjrt_abi_version.pb.h"
+#include "xla/tsl/util/no_cfi_call.h"
 
 namespace pjrt {
 
@@ -53,8 +54,8 @@ CApiRuntimeAbiVersionFromProto(const xla::PjRtRuntimeAbiVersionProto& proto,
   args.struct_size = PJRT_RuntimeAbiVersion_FromProto_Args_STRUCT_SIZE;
   args.serialized_proto = serialized_proto.c_str();
   args.serialized_proto_size = serialized_proto.size();
-  RETURN_STATUS_IF_PJRT_ERROR(extension->runtime_abi_version_from_proto(&args),
-                              c_api);
+  RETURN_STATUS_IF_PJRT_ERROR(
+      tsl::NoCfiCall(extension->runtime_abi_version_from_proto, &args), c_api);
   return std::make_unique<xla::PjRtCApiRuntimeAbiVersion>(args.abi_version,
                                                           c_api, extension);
 }
@@ -83,7 +84,8 @@ CApiExecutableAbiVersionFromProto(
   args.serialized_proto = serialized_proto.c_str();
   args.serialized_proto_size = serialized_proto.size();
   RETURN_STATUS_IF_PJRT_ERROR(
-      extension->executable_abi_version_from_proto(&args), c_api);
+      tsl::NoCfiCall(extension->executable_abi_version_from_proto, &args),
+      c_api);
   return std::make_unique<xla::PjRtCApiExecutableAbiVersion>(args.abi_version,
                                                              c_api, extension);
 }

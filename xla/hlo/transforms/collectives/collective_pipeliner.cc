@@ -33,6 +33,7 @@ limitations under the License.
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/log/vlog_is_on.h"
 #include "absl/numeric/int128.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -61,7 +62,6 @@ limitations under the License.
 #include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
-#include "xla/map_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/constant_value.h"
@@ -508,7 +508,7 @@ std::vector<HloInstruction*> CollectDependenciesToPipeline(
   std::vector<HloInstruction*> to_return;
   for (const HloInstruction* op : ops) {
     for (HloInstruction* operand : op->operands()) {
-      if (!formatting_set.count(operand)) {
+      if (!formatting_set.contains(operand)) {
         formatting_set.insert(operand);
         to_return.push_back(operand);
       }
@@ -536,7 +536,7 @@ std::optional<std::vector<HloInstruction*>> CollectIndependentOperandChain(
           return false;
         }
         return !IsLoopIterator(instr, loop_iter) &&
-               !loop_invariant_params.count(instr) &&
+               !loop_invariant_params.contains(instr) &&
                !ShapeUtil::IsEffectiveScalar(instr->shape());
       };
 
@@ -1243,12 +1243,12 @@ void WhileLoopAnalysis::MergeIntoExistingCollectivesForward(
   existing_entry_instrs.insert(move_infos_[target_idx].collectives_to_move[0]);
   // If instr is already in the set then this instruction is already
   // in formatting-ops of the other one, so its already pipelined.
-  if (existing_entry_instrs.count(instr)) {
+  if (existing_entry_instrs.contains(instr)) {
     return;
   }
   move_infos_[target_idx].formatting_ops.push_back(instr);
   for (auto* op : formatting_ops) {
-    if (!existing_entry_instrs.count(op)) {
+    if (!existing_entry_instrs.contains(op)) {
       move_infos_[target_idx].formatting_ops.push_back(op);
     }
   }
@@ -1286,13 +1286,13 @@ void WhileLoopAnalysis::MergeIntoExistingCollectivesForwardSink(
           int64_t sliced_idx_to_merge,
           std::vector<int64_t>& output_indices_to_merge) {
         for (HloInstruction* op : collectives_to_merge) {
-          if (!existing_collectives_to_move.count(op) &&
-              !existing_formatting_ops.count(op)) {
+          if (!existing_collectives_to_move.contains(op) &&
+              !existing_formatting_ops.contains(op)) {
             move_infos_[target_idx].collectives_to_move.push_back(op);
           }
         }
         for (HloInstruction* op : formatting_ops_to_merge) {
-          if (!existing_formatting_ops.count(op)) {
+          if (!existing_formatting_ops.contains(op)) {
             move_infos_[target_idx].formatting_ops.push_back(op);
           }
         }
@@ -1300,7 +1300,7 @@ void WhileLoopAnalysis::MergeIntoExistingCollectivesForwardSink(
           HloDynamicUpdateSliceInstruction* dyn_update =
               dyn_updates_to_merge[i];
           index_per_dyn_update_slice[dyn_update] = target_idx;
-          if (!existing_dyn_updates.count(dyn_update)) {
+          if (!existing_dyn_updates.contains(dyn_update)) {
             move_infos_[target_idx].dynamic_update_slices.push_back(dyn_update);
             CHECK_EQ(sliced_idx_to_merge, move_infos_[target_idx].sliced_idx);
             move_infos_[target_idx].output_indices.push_back(
@@ -1955,7 +1955,7 @@ absl::StatusOr<HloInstruction*> TransformLoopForward(
     if (instr == loop_parameter) {
       continue;
     }
-    if (ContainsKey(to_skip_set, instr)) {
+    if (to_skip_set.contains(instr)) {
       auto it = while_body_to_peeled.find(instr->operand(0));
       CHECK(it != while_body_to_peeled.end());
       HloInstruction* passthrough_operand = it->second;

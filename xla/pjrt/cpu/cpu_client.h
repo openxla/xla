@@ -51,9 +51,10 @@ limitations under the License.
 #include "xla/pjrt/compiled_memory_stats.h"
 #include "xla/pjrt/cpu/cpu_async_execution_tracker.h"
 #include "xla/pjrt/cpu/cpu_device_memory.h"
-#include "xla/pjrt/cpu/cpu_event.h"
 #include "xla/pjrt/cpu/execution_stream_event_map.h"
+#include "xla/pjrt/cpu_event.h"
 #include "xla/pjrt/device_event.h"
+#include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
@@ -65,6 +66,7 @@ limitations under the License.
 #include "xla/pjrt/semaphore.h"
 #include "xla/pjrt/thread_pool_async_work_runner.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/compiler.h"
 #include "xla/service/cpu/cpu_executable.h"
@@ -116,8 +118,20 @@ class PjRtCpuRawClient : public PjRtRawClient {
 
   CpuDeviceMemory::Allocator* allocator() const { return allocator_.get(); }
 
-  ThreadPoolAsyncWorkRunner* async_work_runner() const override {
+  HostMemoryAllocator* GetHostMemoryAllocator() const {
+    return host_memory_allocator_.get();
+  }
+
+  ThreadPoolAsyncWorkRunner* async_work_runner() const {
     return async_work_runner_.get();
+  }
+
+  PjRtAsyncWorkRunnerInterface* c_async_work_runner() const override {
+    return c_async_work_runner_.get();
+  }
+
+  PjRtHostMemoryAllocatorInterface* c_host_memory_allocator() const override {
+    return c_host_memory_allocator_.get();
   }
 
   ThreadPoolAsyncWorkRunner* execute_work_runner() const {
@@ -174,7 +188,7 @@ class PjRtCpuRawClient : public PjRtRawClient {
   // TODO(b/403584258): PJRT wants to have just one simple Compile API. When the
   // CPU runtime stops supporting the legacy runtime we will unify our compile
   // paths better and this will be redundant.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> CompileAheadOfTime(
+  absl::StatusOr<PjRtExecutableRef> CompileAheadOfTime(
       const XlaComputation& computation, CompileOptions options,
       const CpuTopologyDescription& topology, int process_index,
       const AotCompilationOptions& aot_options);
@@ -189,13 +203,13 @@ class PjRtCpuRawClient : public PjRtRawClient {
       int process_index, CompileOptions&& options);
 
   tsl::AsyncValueRef<PjRtExecutable> ToAsyncExecutable(
-      std::shared_ptr<PjRtExecutable> executable) const override;
+      PjRtExecutableRef executable) const override;
 
   std::pair<tsl::AsyncValueRef<PjRtExecutable>,
             PjRtFulfillAsyncExecutableCallback>
   CreateLinkedExecutablePromise() const override;
 
-  absl::StatusOr<tsl::RCReference<PjRtExecutableLoadState>> MakeLoadState(
+  absl::StatusOr<PjRtExecutableLoadStateRef> MakeLoadState(
       const LoadOptions& load_options) override;
 
   absl::StatusOr<bool> PoisonExecution(LocalDeviceId local_device_id,
@@ -264,6 +278,10 @@ class PjRtCpuRawClient : public PjRtRawClient {
   // A memory allocator used to allocate host memory for PjRtBuffers, and
   // temporary allocations passed to XLA:CPU executable.
   std::shared_ptr<CpuDeviceMemory::Allocator> allocator_;
+  // Adapter exposing `allocator_` through `HostMemoryAllocator` for swap
+  // memory space chunk allocations.
+  std::unique_ptr<HostMemoryAllocator> host_memory_allocator_;
+  PjRtHostMemoryAllocatorRef c_host_memory_allocator_;
 
   std::shared_ptr<cpu::CpuCollectives> collectives_;
 
@@ -298,6 +316,8 @@ class PjRtCpuRawClient : public PjRtRawClient {
 
   // A callback to customize the HloModuleConfig for each compiled module.
   std::function<void(HloModuleConfig&)> customize_hlo_module_config_;
+
+  PjRtAsyncWorkRunnerRef c_async_work_runner_;
 
   // IMPORTANT: All thread pools must be destroyed first, because thread pool
   // destruction guarantees that all scheduled tasks are completed. Otherwise,
@@ -341,6 +361,7 @@ class CpuPjRtRawLoadedExecutable : public PjRtRawLoadedExecutable {
 
   const PjRtCpuExecutable* executable_;
   std::shared_ptr<const DeviceAssignment> device_assignment_;
+  LogicalDeviceId logical_device_id_;
   size_t num_addressable_devices_;
   LocalDeviceId local_device_id_;
   GlobalDeviceId global_device_id_;

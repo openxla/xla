@@ -35,6 +35,8 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/hlo/utils/conv_utils.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -45,11 +47,9 @@ limitations under the License.
 #include "xla/layout_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/computation_layout.h"
-#include "xla/service/gpu/conv_utils.h"
 #include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu/matmul_utils.h"
-#include "xla/service/gpu/stream_executor_util.h"
 #include "xla/service/hlo_value.h"
 #include "xla/service/matmul_indexing_utils.h"
 #include "xla/service/memory_annotations.h"
@@ -58,6 +58,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/dnn.h"
 #include "xla/tsl/protobuf/dnn.pb.h"
 #include "xla/tsl/util/env_var.h"
 #include "xla/util.h"
@@ -329,6 +330,19 @@ void SetFortranLayout(Shape* shape) {
   CHECK_GE(n, 2);
   std::swap(shape->mutable_layout()->mutable_minor_to_major()->at(0),
             shape->mutable_layout()->mutable_minor_to_major()->at(1));
+}
+
+Shape MoveDimToMajor(const Shape& shape, int64_t dim) {
+  Shape ret = shape;
+  ShapeUtil::ForEachMutableLeafShape(
+      &ret, [dim](Shape* subshape, const ShapeIndex&) {
+        if (!subshape->has_layout()) {
+          LayoutUtil::SetToDefaultLayout(subshape);
+        }
+        *subshape->mutable_layout() =
+            LayoutUtil::MoveDimToMajor(subshape->layout(), dim);
+      });
+  return ret;
 }
 
 bool DotCanSupportShapeWithLayout(const HloInstruction* dot,
@@ -742,31 +756,27 @@ absl::Status GpuLayoutAssignment::AddBackendConstraints(
       // is the most major dimension in the layout.
       auto ars = Cast<HloReduceScatterInstruction>(instruction);
       ABSL_RETURN_IF_ERROR(SetInstructionLayout(
-          ShapeUtil::MoveDimToMajor(ars->shape(), ars->scatter_dimension()),
-          ars));
+          MoveDimToMajor(ars->shape(), ars->scatter_dimension()), ars));
     } else if (HloPredicateIsOp<HloOpcode::kAllGather>(instruction)) {
       // XLA:GPU can only support all-gathers where the gather dimension is the
       // most major dimension in the layout.
       auto ag = Cast<HloAllGatherInstruction>(instruction);
       ABSL_RETURN_IF_ERROR(SetInstructionLayout(
-          ShapeUtil::MoveDimToMajor(ag->shape(), ag->all_gather_dimension()),
-          ag));
+          MoveDimToMajor(ag->shape(), ag->all_gather_dimension()), ag));
     } else if (HloPredicateIsOp<HloOpcode::kAllToAll>(instruction) &&
                instruction->shape().IsArray()) {
       // XLA:GPU can only support all-to-all with split dimensions where the
       // split dimension is the most major dimension in the layout.
       auto* all_to_all = Cast<HloAllToAllInstruction>(instruction);
       ABSL_RETURN_IF_ERROR(SetInstructionLayout(
-          ShapeUtil::MoveDimToMajor(all_to_all->shape(),
-                                    *all_to_all->split_dimension()),
+          MoveDimToMajor(all_to_all->shape(), *all_to_all->split_dimension()),
           all_to_all));
     } else if (HloPredicateIsOp<HloOpcode::kRaggedAllToAll>(instruction)) {
       auto* ragged_all_to_all = Cast<HloRaggedAllToAllInstruction>(instruction);
       // XLA:GPU can only support ragged-all-to-all with the most major ragged
       // dimension in the layout.
       ABSL_RETURN_IF_ERROR(SetInstructionLayout(
-          ShapeUtil::MoveDimToMajor(ragged_all_to_all->shape(), 0),
-          ragged_all_to_all));
+          MoveDimToMajor(ragged_all_to_all->shape(), 0), ragged_all_to_all));
     } else if (HloPredicateIsOp<HloOpcode::kSend>(instruction)) {
       Shape s = instruction->operand(0)->shape();
       LayoutUtil::SetToDefaultLayout(&s);

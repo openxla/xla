@@ -32,6 +32,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_state.h"
@@ -40,8 +41,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk_test_utils.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/launch_dimensions.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/service/shaped_slice.h"
@@ -222,10 +222,6 @@ TEST(CustomKernelThunkTest, ToProto) {
               }
               scratch_bytes: 42
             }
-            name: "name"
-            block_dims { coordinates { x: 3, y: 2, z: 1 } }
-            thread_dims { coordinates { x: 4, y: 5, z: 6 } }
-            shared_memory_bytes: 42
           }
           args {
             slice { buffer_allocation_index: 0, offset: 0, size: 512 }

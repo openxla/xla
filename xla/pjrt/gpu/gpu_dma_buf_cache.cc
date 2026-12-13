@@ -15,7 +15,7 @@ limitations under the License.
 
 #include "xla/pjrt/gpu/gpu_dma_buf_cache.h"
 
-#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -49,6 +49,11 @@ bool RangeContains(const stream_executor::DeviceAddressBase& outer,
          inner.size() <= outer.size() - rel_offset;
 }
 
+uint64_t AllocateRegionId() {
+  static std::atomic<uint64_t> next_id(1);
+  return next_id.fetch_add(1, std::memory_order_relaxed);
+}
+
 absl::StatusOr<GpuDmaBufCache::ExportedDmaBuf> ExportUncached(
     const stream_executor::DeviceAddressBase& buffer_range,
     GpuDmaBufCache::ExportFn export_fn) {
@@ -59,6 +64,7 @@ absl::StatusOr<GpuDmaBufCache::ExportedDmaBuf> ExportUncached(
       /*dma_buf=*/std::make_shared<stream_executor::gpu::DmaBuf>(
           std::move(dma_buf)),
       /*offset=*/offset,
+      /*region_id=*/AllocateRegionId(),
   };
 }
 
@@ -86,7 +92,7 @@ void GpuDmaBufCache::RecordAlloc(void* ptr, int32_t device_ordinal,
   absl::MutexLock lock(mu_);
   chunks_[device_ordinal].push_back(Chunk{
       /*range=*/stream_executor::DeviceAddressBase(ptr, bytes),
-      /*id=*/++next_id_,
+      /*id=*/AllocateRegionId(),
       /*dma_buf=*/nullptr,
   });
 }
@@ -105,18 +111,15 @@ void GpuDmaBufCache::RecordFree(void* ptr, int32_t device_ordinal,
       return;
     }
     std::vector<Chunk>& device_chunks = it->second;
-    device_chunks.erase(
-        std::remove_if(device_chunks.begin(), device_chunks.end(),
-                       [&](Chunk& chunk) {
-                         if (chunk.range.opaque() == ptr) {
-                           if (chunk.dma_buf != nullptr) {
-                             to_release.push_back(std::move(chunk.dma_buf));
-                           }
-                           return true;
-                         }
-                         return false;
-                       }),
-        device_chunks.end());
+    std::erase_if(device_chunks, [&](Chunk& chunk) {
+      if (chunk.range.opaque() == ptr) {
+        if (chunk.dma_buf != nullptr) {
+          to_release.push_back(std::move(chunk.dma_buf));
+        }
+        return true;
+      }
+      return false;
+    });
   }
 }
 
@@ -144,6 +147,7 @@ absl::StatusOr<GpuDmaBufCache::ExportedDmaBuf> GpuDmaBufCache::GetOrExport(
             return ExportedDmaBuf{
                 /*dma_buf=*/chunk.dma_buf,
                 /*offset=*/offset,
+                /*region_id=*/chunk.id,
             };
           }
           chunk_range = chunk.range;
@@ -197,6 +201,7 @@ absl::StatusOr<GpuDmaBufCache::ExportedDmaBuf> GpuDmaBufCache::GetOrExport(
     return ExportedDmaBuf{
         /*dma_buf=*/std::move(result_dma_buf),
         /*offset=*/offset,
+        /*region_id=*/chunk_id,
     };
   }
 

@@ -30,6 +30,7 @@ load(
 load("//xla/tsl:tsl.default.bzl", "filegroup", "get_compatible_with_portable")
 load(
     "//xla/tsl/platform:build_config.bzl",
+    "tf_proto_library",
     "tsl_cc_test",
 )
 load(
@@ -428,6 +429,27 @@ tsl_cc_test(
 )
 
 cc_library(
+    name = "no_cfi_call",
+    hdrs = ["no_cfi_call.h"],
+    visibility = [
+        "//xla/backends/profiler/plugin:__pkg__",
+        "//xla/megascale/c_api_client:__pkg__",
+        "//xla/pjrt:__pkg__",
+        "//xla/pjrt/c:__pkg__",
+    ],
+    deps = ["@com_google_absl//absl/base:core_headers"],
+)
+
+tsl_cc_test(
+    name = "no_cfi_call_test",
+    srcs = ["no_cfi_call_test.cc"],
+    deps = [
+        ":no_cfi_call",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "safe_reinterpret_cast",
     hdrs = ["safe_reinterpret_cast.h"],
 )
@@ -511,6 +533,7 @@ py_binary(
     testonly = True,
     srcs = ["filewrapper_testdata_generator.py"],
     compatible_with = get_compatible_with_portable(),
+    type_checking = False,
     deps = [
         "@absl_py//absl:app",
         "@absl_py//absl/flags",
@@ -682,6 +705,26 @@ tsl_cc_test(
     ],
 )
 
+cc_library(
+    name = "maybe_owning_span",
+    hdrs = ["maybe_owning_span.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+tsl_cc_test(
+    name = "maybe_owning_span_test",
+    srcs = ["maybe_owning_span_test.cc"],
+    deps = [
+        ":maybe_owning_span",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 tsl_cc_test(
     name = "sorted_range_test",
     srcs = ["sorted_range_test.cc"],
@@ -692,5 +735,54 @@ tsl_cc_test(
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_googletest//:gtest_main",
+    ],
+)
+
+tf_proto_library(
+    name = "tfevent_proto",
+    srcs = ["tfevent.proto"],
+    create_go_proto = False,
+    create_java_proto = False,
+    create_kotlin_proto = False,
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "tfevents_writer",
+    srcs = ["tfevents_writer.cc"],
+    hdrs = ["tfevents_writer.h"],
+    deps = [
+        ":tfevent_proto_cc",
+        "//xla/tsl/lib/io:record_writer",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
+        "@tsl//tsl/platform:platform_port",
+    ],
+)
+
+tsl_cc_test(
+    name = "tfevents_writer_test",
+    srcs = ["tfevents_writer_test.cc"],
+    deps = [
+        ":tfevent_proto_cc",
+        ":tfevents_writer",
+        "//xla/tsl/lib/io:record_reader",
+        "//xla/tsl/platform:env",
+        "//xla/tsl/platform:test",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest_main",
+        "@tsl//tsl/platform:path",
+        "@tsl//tsl/platform:tstring",
     ],
 )

@@ -44,6 +44,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/command_buffer_requests.h"
 #include "xla/backends/gpu/runtime/execution_stream_id.h"
 #include "xla/backends/gpu/runtime/ffi_kernel_registry.h"
+#include "xla/backends/gpu/runtime/launch_ordering.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_id.h"
 #include "xla/backends/gpu/runtime/thunk_kind.pb.h"
@@ -52,9 +53,10 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/resource_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/service_executable_run_options.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/concurrency/future.h"
@@ -143,6 +145,7 @@ class Thunk {
     kRecv,
     kReduceScatter,
     kReplicaId,
+    kRngGetAndUpdateState,
     kRngSeed,
     kSend,
     kSequential,
@@ -159,9 +162,14 @@ class Thunk {
   // clear what else should become a part of "executable source", we likely
   // need to keep some information about available symbols and signatures.
   struct ExecutableSource {
+    static const BinaryMap& EmptyDnnCompiledGraphs();
+
     absl::string_view text;            // PTX for NVIDIA backend
     absl::Span<const uint8_t> binary;  // CUBIN for NVIDIA backends
-    BinaryMap dnn_compiled_graphs;
+    // Serialized cuDNN graphs keyed by fingerprint. Not owned; defaults to an
+    // empty map.
+    const BinaryMap* absl_nonnull dnn_compiled_graphs =
+        &EmptyDnnCompiledGraphs();
   };
 
   // Metadata associated with a Thunk,
@@ -378,6 +386,12 @@ class Thunk {
 
     // Executable-scoped registry of FFI device kernels.
     FfiKernelRegistry* absl_nonnull ffi_kernel_registry;
+
+    // Backend-pooled streams leased for locality-domain execution. Command
+    // buffers use these same stream identities during initialization and
+    // execution so child graphs are never recorded on an ordinary stream.
+    absl::flat_hash_map<LocalityDomainStreamId, se::Stream*>
+        locality_domain_streams;
   };
 
   //===--------------------------------------------------------------------===//
@@ -454,6 +468,12 @@ class Thunk {
 
     // Execution scoped state shared between prepare, initialize and execute.
     ExecutionScopedState* execution_scoped_state = nullptr;
+
+    LaunchOrdering* launch_ordering = nullptr;
+
+    // Event the thunk records on its launch on stream, null without ordering.
+    absl::StatusOr<stream_executor::Event*> TakeLaunchEvent(
+        const Thunk* thunk, stream_executor::Stream* stream) const;
 
     bool mock_collectives = false;
     int64_t execution_id = 0;
@@ -568,10 +588,10 @@ class Thunk {
   // Return type for `Walk` callbacks. All callbacks must return `void` or all
   // must return `absl::Status`.
   template <typename Arg, typename... Fs>
-  using WalkResult = std::enable_if_t<
-      (std::is_void_v<std::invoke_result_t<Fs, Arg>> && ...) ||
-          (std::is_same_v<std::invoke_result_t<Fs, Arg>, absl::Status> && ...),
-      std::common_type_t<std::invoke_result_t<Fs, Arg>...>>;
+    requires((std::is_void_v<std::invoke_result_t<Fs, Arg>> && ...) ||
+             (std::is_same_v<std::invoke_result_t<Fs, Arg>, absl::Status> &&
+              ...))
+  using WalkResult = std::common_type_t<std::invoke_result_t<Fs, Arg>...>;
 
   // Recursively walks all the thunks nested inside *this one and calls the
   // user-provided callback on every thunk. Always starts traversal with *this,
@@ -668,15 +688,15 @@ class ThunkSequence : public std::vector<std::unique_ptr<Thunk>> {
 
   // Constructs a new thunk in place, appends it to this sequence and returns a
   // pointer to it.
-  template <typename T, typename... Args,
-            std::enable_if_t<std::is_base_of_v<Thunk, T>>* = nullptr>
+  template <typename T, typename... Args>
+    requires std::is_base_of_v<Thunk, T>
   Thunk* Emplace(Args&&... args) {
     return Append(std::make_unique<T>(std::forward<Args>(args)...));
   }
 
   // Creates a thunk sequence by constructing a single thunk of type `T`.
-  template <typename T, typename... Args,
-            std::enable_if_t<std::is_base_of_v<Thunk, T>>* = nullptr>
+  template <typename T, typename... Args>
+    requires std::is_base_of_v<Thunk, T>
   static ThunkSequence Of(Args&&... args) {
     return ThunkSequence::Of(std::make_unique<T>(std::forward<Args>(args)...));
   }

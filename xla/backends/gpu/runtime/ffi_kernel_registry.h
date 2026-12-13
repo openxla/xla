@@ -19,18 +19,17 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
 
 #include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/ffi/api/c_api.h"
 #include "xla/ffi/api/kernel_c_api.h"
 #include "xla/ffi/api/kernel_registry_c_api.h"
 #include "xla/stream_executor/kernel.h"
 #include "xla/stream_executor/kernel_args.h"
-#include "xla/stream_executor/launch_dim.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 
@@ -42,22 +41,41 @@ absl::StatusOr<std::unique_ptr<stream_executor::KernelArgsPackedArray>>
 PackKernelArgs(const XLA_FFI_KernelArgs* absl_nullable args,
                uint32_t shared_mem_bytes);
 
-// Launch dimensions converted from `XLA_FFI_LaunchDims`.
-struct FfiLaunchDims {
-  stream_executor::ThreadDim threads;
-  stream_executor::BlockDim blocks;
-  std::optional<stream_executor::ClusterDim> cluster;
-};
-
 // Validates and converts `XLA_FFI_LaunchDims`. Grid and block dimensions must
 // be positive. The cluster is either all zeros (no cluster) or all positive.
-absl::StatusOr<FfiLaunchDims> ConvertFfiLaunchDims(
+absl::StatusOr<LaunchDimensions> ConvertFfiLaunchDims(
     const XLA_FFI_LaunchDims& launch_dims);
 
 // Returns the kernel loaded on `device_ordinal` for `kernel`, or errors if
 // `kernel` is null or not registered on `device_ordinal`. Lock-free.
 absl::StatusOr<stream_executor::Kernel*> FindDeviceKernel(
     const XLA_FFI_Kernel* absl_nullable kernel, int device_ordinal);
+
+// Owns an opaque `XLA_FFI_Kernel` wrapper created by `WrapDeviceKernelForFfi`
+// (does not own the underlying `stream_executor::Kernel`).
+class ScopedFfiKernel {
+ public:
+  ScopedFfiKernel();
+  ~ScopedFfiKernel();
+  ScopedFfiKernel(ScopedFfiKernel&&) noexcept;
+  ScopedFfiKernel& operator=(ScopedFfiKernel&&) noexcept;
+
+  const XLA_FFI_Kernel* get() const { return kernel_.get(); }
+  explicit operator bool() const { return kernel_ != nullptr; }
+
+ private:
+  friend absl::StatusOr<ScopedFfiKernel> WrapDeviceKernelForFfi(
+      stream_executor::Kernel* absl_nullable kernel, int device_ordinal);
+  explicit ScopedFfiKernel(std::unique_ptr<XLA_FFI_Kernel> kernel);
+
+  std::unique_ptr<XLA_FFI_Kernel> kernel_;
+};
+
+// Wraps an existing loaded StreamExecutor kernel in an `XLA_FFI_Kernel` handle
+// for `device_ordinal` without taking ownership. `kernel` must outlive the
+// returned handle and any CommandBuffer recorded with it.
+absl::StatusOr<ScopedFfiKernel> WrapDeviceKernelForFfi(
+    stream_executor::Kernel* absl_nullable kernel, int device_ordinal);
 
 // Executable-scoped registry that owns the kernels FFI handlers register.
 class FfiKernelRegistry {
@@ -68,7 +86,7 @@ class FfiKernelRegistry {
     // (across executable-wide deduplication); true if another call already
     // loaded it or finished loading it concurrently. Does not synchronize
     // caller side effects performed after `Register` returns.
-    bool already_cached = false;
+    bool already_loaded = false;
   };
 
   explicit FfiKernelRegistry(int num_devices);

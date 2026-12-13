@@ -65,10 +65,16 @@ struct LowerTensorsConfig {
   // use `unordered` so atomic loads remain Ref-only in alias analysis.
   mlir::LLVM::AtomicOrdering atomic_load_store_ordering =
       mlir::LLVM::AtomicOrdering::unordered;
-  // Enables direct `llvm.store atomic` and integer `llvm.atomicrmw` lowering
-  // for 8/16/32/64-bit scalars and 8-byte-aligned `complex<f32>` (CPU: true;
-  // GPU: false, handled by backend patterns).
-  bool direct_scalar_atomics = false;
+  // Maximum bit width (0, 8, 16, 32, 64, or 128) for direct `llvm.store atomic`
+  // lowering of power of two scalar and `complex` elements at least
+  // `min_atomic_bit_width` bits wide (with `i1` zero extended to `i8`).
+  int64_t max_direct_atomic_store_bit_width = 0;
+  // Bitcast `f64` operands to `i64` on direct atomic stores (required by LLVM's
+  // SPIRV backend, which only declares Int64Atomics on integer OpAtomicStore).
+  bool bitcast_fp64_atomic_store = false;
+  // Maximum bit width (0, 8, 16, 32, or 64) for direct integer
+  // `llvm.atomicrmw` lowering (0 on GPU, which uses backend patterns).
+  int64_t max_direct_atomic_rmw_bit_width = 0;
 };
 
 // Runs the two-stage tensor-to-LLVM lowering (`tensor_patterns`, unlowered
@@ -110,11 +116,6 @@ mlir::Value CreateAtomicLoad(mlir::OpBuilder& b, mlir::Location loc,
                              mlir::LLVM::AtomicOrdering ordering,
                              absl::string_view sync_scope);
 
-// Bitcasts `value` to `ty`, bridging across `arith.bitcast`, `llvm.bitcast`,
-// `complex`, and `vector` types.
-mlir::Value CreateBitcast(mlir::ImplicitLocOpBuilder& b, mlir::Value value,
-                          mlir::Type ty);
-
 // Creates a private `llvm.mlir.global` array in `module` for `shaped_ty`
 // (packing 4-bit elements into bytes when needed).
 mlir::LLVM::GlobalOp CreateGlobalOp(mlir::Attribute value,
@@ -127,6 +128,15 @@ mlir::LLVM::GlobalOp CreateGlobalOp(mlir::Attribute value,
 // Offsets `ptr` by `offset_bytes` via `ptrtoint` + `add` + `inttoptr`.
 mlir::Value AddByteOffsetToPointer(mlir::ImplicitLocOpBuilder& b,
                                    mlir::Value ptr, int64_t offset_bytes);
+
+// Emits a scalar store of `value` into `dest` at `indices`. For packed
+// sub-byte element types when `config.atomic_sub_byte_inserts` is true, lowers
+// directly to an atomic CAS loop on the containing word.
+void EmitTensorElementStore(mlir::Operation* op,
+                            mlir::TypedValue<mlir::RankedTensorType> dest,
+                            mlir::ValueRange indices, mlir::Value value,
+                            const LowerTensorsConfig& config,
+                            mlir::PatternRewriter& rewriter);
 
 }  // namespace emitters
 }  // namespace xla

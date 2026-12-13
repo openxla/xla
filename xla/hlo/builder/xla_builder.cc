@@ -3991,6 +3991,13 @@ absl::StatusOr<Shape> InferScanShape(
   final_shapes.reserve(num_outputs + num_carries);
   for (int i = 0; i < num_outputs; ++i) {
     Shape output_element_shape = scan_result_shapes[i];
+    if (scan_dimension < 0 ||
+        scan_dimension >
+            static_cast<int64_t>(output_element_shape.dimensions().size())) {
+      return InvalidArgument(
+          "Scan dimension %d out of bounds for output %d with shape %s",
+          scan_dimension, i, ShapeUtil::HumanString(output_element_shape));
+    }
     // Create array shape by inserting scan_dimension_size at scan_dimension
     std::vector<int64_t> dims(output_element_shape.dimensions().begin(),
                               output_element_shape.dimensions().end());
@@ -5415,7 +5422,7 @@ absl::StatusOr<XlaComputation> XlaBuilder::BuildConstantSubGraph(
 
   // Add related ops to the computation.
   for (int64_t id : related_ops) {
-    if (substitutions.find(id) != substitutions.end()) {
+    if (substitutions.contains(id)) {
       // Skip adding this instruction; we will replace references to it with the
       // substitution instruction's id.
       continue;

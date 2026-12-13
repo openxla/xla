@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/log/vlog_is_on.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -44,8 +45,10 @@ limitations under the License.
 #include "xla/service/hlo_creation_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/side_effect_util.h"
 #include "xla/status_macros.h"
 #include "xla/util.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 
@@ -256,7 +259,9 @@ const HloInstruction* ReshapeMover::FirstNontrivialRearrange(
 //
 //   * at least one operand is a rearrange, and
 //   * all rearrange operands are equivalent (if there's more than one), and
-//   * we can trivially apply the inverse rearrange to all other operands.
+//   * we can trivially apply the inverse rearrange to all other operands, and
+//   * neither the instruction nor any operand carries an allowed call frontend
+//     attribute.
 bool ReshapeMover::IsReshapeMoveCandidate(HloInstruction* instruction) {
   auto print_no_metadata = HloPrintOptions().set_print_metadata(false);
   VLOG(5) << "** Checking instruction: "
@@ -264,6 +269,17 @@ bool ReshapeMover::IsReshapeMoveCandidate(HloInstruction* instruction) {
 
   // Only perform reshape-move for elementwise instructions.
   if (!instruction->IsElementwise()) {
+    return false;
+  }
+  const auto has_call_attr = [](const HloInstruction* instr) {
+    return instr->has_frontend_attributes() &&
+           absl::c_any_of(
+               instr->frontend_attributes().map(), [](const auto& kv) {
+                 return AllowedCallFrontendAttributes().contains(kv.first);
+               });
+  };
+  if (has_call_attr(instruction) ||
+      absl::c_any_of(instruction->operands(), has_call_attr)) {
     return false;
   }
 
@@ -441,7 +457,7 @@ absl::StatusOr<bool> ReshapeMover::TryReshapeMoveOnCandidates(
     removed = false;
     for (auto operand : rearrange_operands) {
       if (absl::c_any_of(operand->users(), [&](HloInstruction* user) {
-            return !candidates->count(user);
+            return !candidates->contains(user);
           })) {
         for (auto* user : operand->users()) {
           removed |= candidates->erase(user) > 0;

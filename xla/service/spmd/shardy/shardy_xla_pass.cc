@@ -55,6 +55,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/ir/stack_frames.h"
+#include "xla/hlo/parallel/hlo_parallel_utils.h"
 #include "xla/hlo/pass/hlo_pass_context.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/hlo/pass/hlo_pass_options.h"
@@ -65,7 +66,6 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
-#include "xla/map_util.h"
 #include "xla/service/computation_layout.h"
 #include "xla/service/dump.h"
 #include "xla/service/hlo.pb.h"
@@ -115,7 +115,7 @@ absl::Status createFromProtoAndReplaceComputations(
     CHECK_NE(computation.get(), nullptr);
     const int64_t computationId = computationProto.id();
     CHECK_NE(computationId, -1);
-    CHECK(!ContainsKey(idToComputation, computationId));
+    CHECK(!idToComputation.contains(computationId));
     idToComputation[computationId] = computation.get();
     if (computationId == proto.entry_computation_id()) {
       CHECK_EQ(entryComputation, nullptr);
@@ -406,6 +406,10 @@ absl::Status runShardingPropagation(HloModule* hloModule,
     }
   }
 
+  if (isShardyVerbose) {
+    options.verifySingleMeshConsistency = true;
+  }
+
   if (!shardyDir.empty()) {
     if (isShardyVerbose) {
       options.debugPropagationEdgeSharding = true;
@@ -514,12 +518,14 @@ absl::StatusOr<bool> eraseInlineableAttrForShardyManualComputations(
           absl::StrContains(instruction->to_apply()->name(),
                             sdy::kManualComputationFuncName.str())) {
         if (std::optional<std::string> inlineable =
-                instruction->get_frontend_attribute(kXlaInlineableAttr)) {
+                instruction->get_frontend_attribute(
+                    parallel::kInlineableAttr)) {
           absl::string_view value = *inlineable;
-          TF_RET_CHECK(value == "false" || value == "xla_late" ||
+          TF_RET_CHECK(value == "false" ||
+                       value == parallel::kXlaLateInlinePolicy ||
                        value == "auto")
               << "Unexpected inlineable attribute value: " << value;
-          instruction->erase_frontend_attribute(kXlaInlineableAttr);
+          instruction->erase_frontend_attribute(parallel::kInlineableAttr);
           // TODO(b/436603025). CallInliner do not inline the Shardy related
           // manual computations based on the callee name. We have to rename the
           // callee to a name such that it can be inlined. If we can remove the

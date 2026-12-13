@@ -37,5 +37,42 @@ xla_cc_test(
         "//xla/mlir/tools/mlir_interpreter/framework",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Support",
+        "@tsl//tsl/platform",
+    ],
+)
+
+xla_cc_test(
+    name = "op_lookup_test",
+    srcs = ["op_lookup_test.cc"],
+    deps = [
+        "//xla/mlir/tools/mlir_interpreter/framework",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Parser",
+        "@llvm-project//mlir:Support",
+    ],
+)
+
+xla_cc_test(
+    name = "region_listener_test",
+    srcs = ["region_listener_test.cc"],
+    deps = [
+        "//xla/mlir/tools/mlir_interpreter/framework",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Parser",
+        "@llvm-project//mlir:Support",
     ],
 )

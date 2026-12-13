@@ -20,11 +20,13 @@ limitations under the License.
 
 #include "mlir/IR/MLIRContext.h"
 #include "tsl/platform/threadpool.h"
-#include "xla/backends/gpu/cost_model/gpu_hlo_cost_analysis.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/config_aware_cse.h"
 #include "xla/backends/gpu/hlo/transforms/conv_canonicalizer.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/conv_fusion_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/fusion/hoist_fusion_boundary_bitcasts.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/multi_output_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/priority_fusion.h"
@@ -37,7 +39,6 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/hlo_constant_folding.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/service/cpu_gpu_shape_verifier.h"
-#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/service/hlo_verifier.h"
 #include "xla/shape.h"
@@ -112,6 +113,9 @@ HloPassPipeline FusionPipeline(
   fusion.AddPass<HloDCE>();
   fusion.AddPass<MultiOutputFusion>(gpu_device_info, alias_info,
                                     shape_size_bytes_function);
+  fusion.AddPass<HoistFusionBoundaryBitcasts>(
+      gpu_device_info, shape_size_bytes_function, mlir_context, thread_pool,
+      mlir_context_pool);
   // TODO(b/538986250): Replace with HloCSE once the new generic config is
   // available (see above).
   fusion.AddPass<ConfigAwareCSE>(mlir_context);

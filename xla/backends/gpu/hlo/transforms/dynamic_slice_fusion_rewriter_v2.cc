@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.h"
 
-#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -37,6 +36,7 @@ limitations under the License.
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/hlo/analysis/gpu_memory_space_assignment.h"
 #include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
@@ -48,7 +48,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/layout.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/gpu_memory_space_assignment.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -146,12 +145,20 @@ const HloInstruction* StripBitcasts(const HloInstruction* instr) {
 }
 
 bool HasSupportedShapes(const HloInstruction* hero) {
+  // Only array operands and results can be sliced, and fusion cost analysis
+  // cannot count elements of token-typed fusion operands.
   for (const HloInstruction* operand : hero->operands()) {
-    if (operand->shape().IsTuple()) {
+    if (!operand->shape().IsArray()) {
       LOG(WARNING) << "DynamicSliceFusionRewriterV2: skipping " << hero->name()
-                   << " because operand " << operand->name() << " is a tuple";
+                   << " because operand " << operand->name()
+                   << " is not an array";
       return false;
     }
+  }
+  if (!hero->shape().IsArray() && !hero->shape().IsTuple()) {
+    LOG(WARNING) << "DynamicSliceFusionRewriterV2: skipping " << hero->name()
+                 << " because its result is not an array or tuple";
+    return false;
   }
   if (hero->shape().IsTuple()) {
     for (const Shape& tuple_shape : hero->shape().tuple_shapes()) {
@@ -159,6 +166,12 @@ bool HasSupportedShapes(const HloInstruction* hero) {
         LOG(WARNING) << "DynamicSliceFusionRewriterV2: skipping "
                      << hero->name()
                      << " because nested tuple results are not supported";
+        return false;
+      }
+      if (!tuple_shape.IsArray()) {
+        LOG(WARNING) << "DynamicSliceFusionRewriterV2: skipping "
+                     << hero->name()
+                     << " because a tuple result element is not an array";
         return false;
       }
     }
@@ -523,13 +536,10 @@ void FilterAliasedParametersAndResults(
     if ((res == nullptr || res->update_slice == nullptr) &&
         aliased_param == nullptr) {
       const HloInstruction* target = hero->operand(op_idx);
-      sliced_params.erase(
-          std::remove_if(sliced_params.begin(), sliced_params.end(),
-                         [&](const SlicedParameter& param) {
-                           return param.operand_number != op_idx &&
-                                  param.slice->operand(0) == target;
-                         }),
-          sliced_params.end());
+      std::erase_if(sliced_params, [&](const SlicedParameter& param) {
+        return param.operand_number != op_idx &&
+               param.slice->operand(0) == target;
+      });
     }
   }
 
@@ -959,7 +969,7 @@ absl::Status SetDynamicSliceFusionBackendConfig(HloInstruction* fusion) {
       *gpu_config.mutable_fusion_backend_config();
   backend_config.set_kind("__custom_fusion");
   xtile::CustomFusionConfig config;
-  config.set_name(std::string(kDynamicSliceFusionConfigName));
+  config.set_name(kDynamicSliceFusionConfigName);
   *backend_config.mutable_custom_fusion_config() = config;
   return fusion->set_backend_config(std::move(gpu_config));
 }

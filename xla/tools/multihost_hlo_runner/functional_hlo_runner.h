@@ -254,6 +254,12 @@ struct RunningOptions {
   // Note that the first repeat is a warmup run, and uses less precise
   // profiling method.
   std::vector<ExecutionProfile>* execution_profiles = nullptr;
+  // Optional callback invoked before each repeat, e.g., to synchronize
+  // multi-host workers before execution. Runs after argument preparation
+  // and outside `total_run_time`/`ExecuteOnDevices` timing. Unlike
+  // `after_arguments_ready_callback`, this is called on every repeat, even
+  // when `recreate_buffers_between_repeats` is false.
+  std::function<absl::Status()> sync_before_repeat_launch_callback = nullptr;
   // If not null, stores the cumulative wall-clock duration spent inside
   // `PjRtLoadedExecutable::Execute` (including awaiting returned execution
   // futures) across all repeats, excluding input generation, host-to-device
@@ -377,7 +383,7 @@ absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Compile(
 // Ahead-of-time compilation using the PjRtTopologyDescription that's passed
 // instead of using the registered topology. This enables reproduction of
 // compilation based on captured information.
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+absl::StatusOr<PjRtExecutableRef> Compile(
     PjRtClient& client, HloModule* hlo_module,
     const PreprocessingOptions& preproc_options,
     const CompileOptions& compile_options,

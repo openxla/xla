@@ -20,7 +20,7 @@ limitations under the License.
 
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/shaped_slice.pb.h"
 #include "xla/shape.h"
 
@@ -37,13 +37,8 @@ struct ShapedSlice {
       absl::Span<const BufferAllocation> buffer_allocations);
   absl::StatusOr<ShapedSliceProto> ToProto() const;
 
-  friend bool operator==(const ShapedSlice& lhs, const ShapedSlice& rhs) {
-    return lhs.slice == rhs.slice && lhs.shape == rhs.shape;
-  }
-
-  friend bool operator!=(const ShapedSlice& lhs, const ShapedSlice& rhs) {
-    return !(lhs == rhs);
-  }
+  friend bool operator==(const ShapedSlice& lhs,
+                         const ShapedSlice& rhs) = default;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const ShapedSlice& shaped_slice) {
@@ -65,15 +60,7 @@ class NullableShapedSlice : public std::optional<ShapedSlice> {
   absl::StatusOr<NullableShapedSliceProto> ToProto() const;
 
   friend bool operator==(const NullableShapedSlice& lhs,
-                         const NullableShapedSlice& rhs) {
-    return static_cast<const std::optional<ShapedSlice>&>(lhs) ==
-           static_cast<const std::optional<ShapedSlice>&>(rhs);
-  }
-
-  friend bool operator!=(const NullableShapedSlice& lhs,
-                         const NullableShapedSlice& rhs) {
-    return !(lhs == rhs);
-  }
+                         const NullableShapedSlice& rhs) = default;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink,

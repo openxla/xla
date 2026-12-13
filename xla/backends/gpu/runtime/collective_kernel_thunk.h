@@ -28,6 +28,7 @@ limitations under the License.*/
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/collective_kernel_thunk.pb.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
@@ -38,8 +39,7 @@ limitations under the License.*/
 #include "xla/backends/gpu/runtime/traced_command.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/symmetric_memory.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/launch_dimensions.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_handle.h"
@@ -171,6 +171,8 @@ class CollectiveKernelThunk : public TracedCommand {
 
     // Single combined allocation backing all scratch buffer slices.
     se::DeviceAddressHandle scratch_allocation;
+    // Last host snapshot copied into the metadata block's IO pointer table.
+    std::vector<const void*> last_io_table_ptrs;
     // Aligned sub-slices within `scratch_allocation`, one per
     // `kernel_spec_.scratch_buffers` entry.
     std::vector<se::DeviceAddressBase> scratch_slices;

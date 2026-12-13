@@ -20,10 +20,6 @@ load("//xla:xla.default.bzl", "xla_cc_test")
 load("//xla/tsl:tsl.bzl", "internal_visibility")
 load("//xla/tsl:tsl.default.bzl", "filegroup")
 load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
-load(
-    "//xla/tsl/platform/default:cuda_build_defs.bzl",
-    "if_cuda_is_configured",
-)
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
@@ -51,7 +47,6 @@ cc_library(
     name = "llvm_util",
     srcs = ["llvm_util.cc"],
     hdrs = ["llvm_util.h"],
-    local_defines = if_cuda_is_configured(["GOOGLE_CUDA=1"]),
     deps = [
         ":llvm_type_conversion_util",
         "//xla:shape_util",
@@ -60,8 +55,6 @@ cc_library(
         "//xla/hlo/ir:hlo",
         "//xla/service:dump",
         "//xla/service:hlo_module_config",
-        "//xla/service/cpu:cpu_options",
-        "//xla/tsl/platform:logging",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
@@ -127,71 +120,10 @@ xla_cc_test(
     srcs = ["llvm_command_line_options_test.cc"],
     deps = [
         ":llvm_command_line_options",
+        "//xla/tsl/platform:env",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Core",
         "@llvm-project//llvm:Support",
-    ],
-)
-
-cc_library(
-    name = "ir_array",
-    srcs = ["ir_array.cc"],
-    hdrs = ["ir_array.h"],
-    deps = [
-        ":llvm_type_conversion_util",
-        ":llvm_util",
-        "//xla:shape_util",
-        "//xla:types",
-        "//xla:util",
-        "//xla:xla_data_proto_cc",
-        "//xla/tsl/platform:logging",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
-        "@llvm-project//llvm:Core",
-        "@llvm-project//llvm:Support",
-    ],
-)
-
-cc_library(
-    name = "llvm_loop",
-    srcs = ["llvm_loop.cc"],
-    hdrs = ["llvm_loop.h"],
-    deps = [
-        ":ir_array",
-        ":llvm_util",
-        "//xla:shape_util",
-        "//xla:types",
-        "//xla:xla_data_proto_cc",
-        "//xla/tsl/platform:logging",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
-        "@llvm-project//llvm:Core",
-        "@tsl//tsl/platform",
-    ],
-)
-
-cc_library(
-    name = "kernel_support_library",
-    srcs = ["kernel_support_library.cc"],
-    hdrs = ["kernel_support_library.h"],
-    deps = [
-        ":llvm_loop",
-        ":llvm_type_conversion_util",
-        ":llvm_util",
-        "//xla/service:hlo_module_config",
-        "//xla/tsl/platform:errors",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
-        "@llvm-project//llvm:Core",
     ],
 )
 
@@ -236,21 +168,5 @@ xla_cc_test(
         "@com_google_absl//absl/synchronization",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Support",
-    ],
-)
-
-xla_cc_test(
-    name = "ir_array_test",
-    srcs = ["ir_array_test.cc"],
-    deps = [
-        ":ir_array",
-        ":llvm_util",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/hlo/testlib:filecheck",
-        "//xla/tests:xla_internal_test_main",
-        "@com_google_googletest//:gtest",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:ir_headers",
     ],
 )

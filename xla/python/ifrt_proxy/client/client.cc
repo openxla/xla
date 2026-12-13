@@ -15,7 +15,6 @@
 #include "xla/python/ifrt_proxy/client/client.h"
 
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -363,7 +362,7 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> Client::CopyArrays(
       }
     }
     if (propagate_layout) {
-      ABSL_ASSIGN_OR_RETURN(layout, proxy_array->pjrt_layout());
+      layout = proxy_array->pjrt_layout();
     }
     uint64_t result_handle = rpc_helper_->NextHandle();
     new_arrays.push_back(
@@ -437,6 +436,9 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> Client::ReshardArrays(
     return absl::InvalidArgumentError(absl::StrCat(
         "ReshardArrays requires arrays and specs to have same size, but got ",
         arrays.size(), " vs ", specs.size()));
+  }
+  for (const auto& spec : specs) {
+    ABSL_RETURN_IF_ERROR(rpc_helper_->CheckBytesDTypeVersion(spec.dtype));
   }
 
   auto req = std::make_unique<ReshardArraysRequest>();
@@ -566,6 +568,7 @@ Client::GetDefaultPjRtLayout(xla::ifrt::DType dtype,
                              xla::ifrt::MemoryKind memory_kind) const {
   tsl::profiler::TraceMe traceme_ifrt_entrypoint(
       "IfrtProxyEntrypointGetDefaultLayout");
+  ABSL_RETURN_IF_ERROR(rpc_helper_->CheckBytesDTypeVersion(dtype));
   auto req = std::make_unique<GetDefaultLayoutRequest>();
 
   LayoutKey key{/*dtype=*/dtype,

@@ -33,6 +33,9 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/fusions.h"
 #include "xla/backends/gpu/codegen/thread_block_specialized.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_wrapper.h"
 #include "xla/codegen/ir_emission_utils.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
@@ -44,13 +47,9 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/gpu_fusible.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
-#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 
 namespace xla::gpu {
@@ -60,6 +59,16 @@ namespace {
 // and final stage outputs) to bound compile time and stay well within PTX's
 // parameter space limit.
 constexpr int64_t kMaxKernelArgs = 256;
+
+// Maximum input size (in bytes) of the hero reduction in a `kReduction` stage.
+// Larger reductions are left unfused so the downstream `ConfigAssignerPass` can
+// pick tiled Triton codegen, if beneficial. This is a stop-gap solution to
+// avoid regressions.
+// TODO(b/480040242): Remove this stop-gap after doing the following:
+// * Move this pass (MultiPhaseFusion) after the ConfigAssignerPass, such that
+//   Triton is selected when beneficial and only then.
+// * Support Triton sub-kernels in multi-phase fusion.
+constexpr int64_t kMaxReductionInputBytes = 256 * 1024;
 
 // Tracks the stages, deduplicated external operands, and root-tuple output
 // count (both intermediate phase buffers and final outputs) of a candidate
@@ -97,7 +106,8 @@ HloInstruction* FindProducerStage(
 // Whether `instr` is a native MLIR fusion (`kLoop`, `kReduction`,
 // `kTranspose`, `kConcatenate`, or an unfused op that `FusionWrapper` would
 // wrap as one) without side effects, aliasing, or control dependencies whose
-// grid fits in one cluster.
+// grid fits in one cluster and reductions stay within
+// `kMaxReductionInputBytes`.
 bool IsEligibleStage(const HloInstruction* instr, FusionWrapper& fusion_wrapper,
                      const se::DeviceDescription& device_info) {
   if (!HasValidStageOutputShape(instr->shape()) || instr->IsDead() ||
@@ -121,12 +131,16 @@ bool IsEligibleStage(const HloInstruction* instr, FusionWrapper& fusion_wrapper,
        fusion_info.CanEmitDynamicUpdateSliceInPlace())) {
     return false;
   }
+  if (analysis.emitter_fusion_kind() ==
+          HloFusionAnalysis::EmitterFusionKind::kReduction &&
+      ShapeUtil::ByteSizeOfElements(
+          analysis.FindHeroReduction()->operand(0)->shape()) >
+          kMaxReductionInputBytes) {
+    return false;
+  }
 
-  bool unroll_small_fusions =
-      device_info.cuda_compute_capability().IsAtLeastHopper();
   std::unique_ptr<MlirKernelEmitter> emitter =
-      ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(
-          analysis, /*unroll_small_fusions=*/unroll_small_fusions);
+      ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(analysis);
   if (emitter == nullptr) {
     return false;
   }
@@ -149,14 +163,28 @@ bool IsEligibleStage(const HloInstruction* instr, FusionWrapper& fusion_wrapper,
 }
 
 // Adds `candidate` to `dag` if it is a new eligible stage that keeps the fused
-// kernel within `kMaxKernelArgs` and introduces no external dataflow cycles
-// once `dag` is collapsed into a single fusion.
+// kernel within `kMaxKernelArgs`, is a transitive producer or consumer of every
+// existing stage in `dag`, and introduces no external dataflow cycles once
+// `dag` is collapsed into a single fusion.
 bool TryAddStage(
     HloInstruction* candidate,
     const absl::flat_hash_map<int, HloInstruction*>& eligible_stages,
     const HloReachabilityMap& reachability, PhaseDag& dag) {
   if (!eligible_stages.contains(candidate->unique_id()) ||
       dag.stages.contains(candidate)) {
+    return false;
+  }
+
+  // Reject candidates that are independent of any existing stage (neither a
+  // transitive producer nor consumer), so independent ops are not serialized
+  // into sequential phases.
+  // TODO(480040242): Replace this strict-chain check with an ALAP
+  // (As-Late-As-Possible) list scheduler to spatially partition concurrent
+  // stages within a phase.
+  if (absl::c_any_of(dag.stages, [&](const HloInstruction* stage) {
+        return !reachability.IsReachable(stage, candidate) &&
+               !reachability.IsReachable(candidate, stage);
+      })) {
     return false;
   }
 

@@ -16,9 +16,11 @@ limitations under the License.
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 #include "llvm/ADT/APFloat.h"
+#include "llvm/Support/Casting.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
@@ -39,6 +41,10 @@ limitations under the License.
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "xla/codegen/emitters/implicit_arith_op_builder.h"
 #include "xla/codegen/emitters/transforms/passes.h"
+#include "xla/codegen/intrinsic/fpext.h"
+#include "xla/codegen/intrinsic/fptrunc.h"
+#include "xla/codegen/intrinsic/type.h"
+#include "xla/mlir/utils/type_util.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
 #include "xla/mlir_hlo/mhlo/transforms/map_mhlo_to_scalar_op.h"
 #include "xla/xla_data.pb.h"
@@ -127,7 +133,7 @@ int GetSignificandBits(mlir::FloatType ty) {
 
 int GetExponentBias(mlir::FloatType ty) {
   return 1 - llvm::APFloat::semanticsMinExponent(ty.getFloatSemantics()) -
-         llvm::isa<mlir::Float8E8M0FNUType>(ty);  // No zero exponent for E8M0.
+         !llvm::APFloat::semanticsHasZero(ty.getFloatSemantics());
 }
 
 bool IsFNUZ(mlir::FloatType ty) {
@@ -165,7 +171,9 @@ Value IsNaN(Value value, mlir::ImplicitLocOpBuilder& b) {
   if (mlir::LLVM::isCompatibleOuterType(ty)) {
     return ma::CmpFOp::create(b, ma::CmpFPredicate::UNO, value, value);
   }
-  if (llvm::isa<mlir::Float4E2M1FNType>(ty)) {
+  // MX float types have neither infinities nor NaNs.
+  if (llvm::isa<mlir::Float4E2M1FNType, mlir::Float6E2M3FNType,
+                mlir::Float6E3M2FNType>(ty)) {
     return ma::ConstantIntOp::create(b, b.getI1Type(), false);
   }
 
@@ -179,7 +187,7 @@ Value IsNaN(Value value, mlir::ImplicitLocOpBuilder& b) {
     return (bits & 0b0111'1111) == 0b0111'1111;
   } else if (llvm::isa<mlir::Float8E3M4Type>(ty)) {
     return (bits & 0b0111'1111).cmp(ma::CmpIPredicate::ugt, 0b0111'0000);
-  } else if (llvm::isa<mlir::Float8E8M0FNUType>(ty)) {
+  } else if (llvm::isa<mlir::Float8E8M0FNUType, mlir::Float8E5M3FNUType>(ty)) {
     return bits == 0xFF;
   }
   return bits == 0x80;
@@ -293,9 +301,17 @@ Value EmitFloatConversion(Value value, mlir::FloatType to_ty,
     return {ma::ConstantIntOp::create(b, ty, n), &b};
   };
 
+  bool from_signed =
+      llvm::APFloat::semanticsHasSignedRepr(from_ty.getFloatSemantics());
+  bool to_signed =
+      llvm::APFloat::semanticsHasSignedRepr(to_ty.getFloatSemantics());
+  bool from_has_zero =
+      llvm::APFloat::semanticsHasZero(from_ty.getFloatSemantics());
+  bool to_has_zero = llvm::APFloat::semanticsHasZero(to_ty.getFloatSemantics());
+
   // Shift bits to destination type, without sign bit.
   Val from_sign_bit;
-  if (!llvm::isa<mlir::Float8E8M0FNUType>(from_ty)) {
+  if (from_signed) {
     from_sign_bit = from_bits.shrui(from_width - 1) != 0;
     from_bits = from_bits & ((1ULL << (from_width - 1)) - 1);
   }
@@ -313,7 +329,7 @@ Value EmitFloatConversion(Value value, mlir::FloatType to_ty,
     to_zero = cst_bits(llvm::APFloat::getZero(to_ty.getFloatSemantics()));
     to_nan = to_zero | 0x8;
     to_inf = cst_bits(llvm::APFloat::getLargest(to_ty.getFloatSemantics()));
-  } else if (llvm::isa<mlir::Float8E8M0FNUType>(to_ty)) {
+  } else if (!to_has_zero) {
     to_nan = cst_bits(llvm::APFloat::getNaN(to_ty.getFloatSemantics()));
     to_inf = to_nan;
     to_zero = Val{to_nan, &b};
@@ -404,7 +420,7 @@ Value EmitFloatConversion(Value value, mlir::FloatType to_ty,
     // the difference in exponent bias. Without zero, biased exponent 0 is
     // normal and values with biased_exponent < 0 clamp to code 0.
     Value subnormal_bits = bits;
-    if (!llvm::APFloat::semanticsHasZero(to_ty.getFloatSemantics())) {
+    if (!to_has_zero) {
       subnormal_bits = bits.MakeConstant(0);
     } else if (exp_offset < wide_int_ty.getWidth()) {
       subnormal_bits = bits.shl(exp_offset);
@@ -421,10 +437,7 @@ Value EmitFloatConversion(Value value, mlir::FloatType to_ty,
     // Without zero (E8M0), biased exponent 0 is a normal binade, not the
     // subnormal one.
     Value is_subnormal = biased_exponent.cmp(
-        llvm::APFloat::semanticsHasZero(to_ty.getFloatSemantics())
-            ? CmpIPredicate::sle
-            : CmpIPredicate::slt,
-        0);
+        to_has_zero ? CmpIPredicate::sle : CmpIPredicate::slt, 0);
     bits =
         Val(SelectOp::create(b, is_subnormal, subnormal_bits, normal_bits), &b);
     if (digit_shift >= 0) {
@@ -441,7 +454,7 @@ Value EmitFloatConversion(Value value, mlir::FloatType to_ty,
     // `To` supports fewer exponents near zero which means that some values in
     // `From` may become subnormal.
     Val biased_to_exp = biased_from_exp + (to_bias - from_bias);
-    if (!llvm::APFloat::semanticsHasZero(to_ty.getFloatSemantics())) {
+    if (!to_has_zero) {
       // Without zero or subnormals (E8M0), biased exponent 0 is normal and
       // already handled above; smaller positive inputs saturate to code 0
       // (from_bits == 0 is mapped to NaN below).
@@ -450,9 +463,8 @@ Value EmitFloatConversion(Value value, mlir::FloatType to_ty,
     } else {
       // Subnormals and zero.
       // Round and shift mantissa down.
-      Val from_has_leading_one = !llvm::isa<mlir::Float8E8M0FNUType>(from_ty)
-                                     ? biased_from_exp != 0
-                                     : cst(i32_ty, 1);
+      Val from_has_leading_one =
+          from_has_zero ? biased_from_exp != 0 : cst(i32_ty, 1);
       Val from_has_leading_one_i32 = convert_int(i32_ty, from_has_leading_one);
       from_has_leading_one = convert_int(from_int_ty, from_has_leading_one);
       Val exponent_shift_i32 =
@@ -493,29 +505,33 @@ Value EmitFloatConversion(Value value, mlir::FloatType to_ty,
   Value result_is_inf = IsInf(value, b);
   Value input_is_nan = IsNaN(value, b);
 
-  if (llvm::isa<mlir::Float8E8M0FNUType>(to_ty)) {
-    // Converting a negative number to E8M0 results in NaN.
-    input_is_nan = from_sign_bit | input_is_nan;
-  } else if (IsFNUZ(to_ty)) {
-    // Clear the sign bit if the result is zero (the output has no negative
-    // zero). Handle the edge case when the input is zero and the result is not.
-    Val result_is_non_zero =
-        (digit_shift > 0 ? from_bits : Val{result, &b}) != 0;
-    from_sign_bit = from_sign_bit & result_is_non_zero;
-  } else if (IsFNUZ(from_ty)) {
-    // Clear the sign bit if the input is NaN (it's positive but encoded as
-    // negative 0).
-    from_sign_bit = from_sign_bit ^ input_is_nan;
+  if (from_signed) {
+    if (!to_signed) {
+      // Converting a negative non-zero number to an unsigned type results in
+      // NaN. Negative zero maps to to_zero (zero if supported, otherwise NaN).
+      input_is_nan = (from_sign_bit & (from_bits != 0)) | input_is_nan;
+    } else if (IsFNUZ(to_ty)) {
+      // Clear the sign bit if the result is zero (the output has no negative
+      // zero). Handle the edge case when the input is zero and the result is
+      // not.
+      Val result_is_non_zero =
+          (digit_shift > 0 ? from_bits : Val{result, &b}) != 0;
+      from_sign_bit = from_sign_bit & result_is_non_zero;
+    } else if (IsFNUZ(from_ty)) {
+      // Clear the sign bit if the input is NaN (it's positive but encoded as
+      // negative 0).
+      from_sign_bit = from_sign_bit ^ input_is_nan;
+    }
   }
 
-  if (!llvm::isa<mlir::Float8E8M0FNUType>(from_ty)) {
+  if (from_has_zero) {
     result = SelectOp::create(b, from_bits == 0, to_zero, result);
   }
   result = SelectOp::create(b, result_is_inf, to_inf, result);
   result = SelectOp::create(b, input_is_nan, to_nan, result);
 
   // Insert sign bit.
-  if (!llvm::isa<mlir::Float8E8M0FNUType>(from_ty)) {
+  if (from_signed && to_signed) {
     Value neg_result = Val{result, &b} | (1ll << (to_int_ty.getWidth() - 1));
     result = SelectOp::create(b, from_sign_bit, neg_result, result);
   }
@@ -523,12 +539,20 @@ Value EmitFloatConversion(Value value, mlir::FloatType to_ty,
   return result;
 }
 
-struct RewriteTruncFPattern : public mlir::OpRewritePattern<ma::TruncFOp> {
-  using OpRewritePattern::OpRewritePattern;
+template <typename Op>
+class RewriteFloatCastPattern : public mlir::OpRewritePattern<Op> {
+ public:
+  RewriteFloatCastPattern(mlir::MLIRContext* context,
+                          bool expand_f8_conversions)
+      : mlir::OpRewritePattern<Op>(context),
+        expand_f8_conversions_(expand_f8_conversions) {}
 
   mlir::LogicalResult matchAndRewrite(
-      ma::TruncFOp op, mlir::PatternRewriter& rewriter) const override {
+      Op op, mlir::PatternRewriter& rewriter) const override {
     using FloatValue = mlir::TypedValue<mlir::FloatType>;
+    using Intrinsic = std::conditional_t<std::is_same_v<Op, ma::TruncFOp>,
+                                         codegen::intrinsics::FpTrunc,
+                                         codegen::intrinsics::FpExt>;
 
     if (!op.getType().isFloat()) {
       return rewriter.notifyMatchFailure(op, "not a scalar float");
@@ -536,37 +560,28 @@ struct RewriteTruncFPattern : public mlir::OpRewritePattern<ma::TruncFOp> {
 
     auto src = mlir::cast<FloatValue>(op.getOperand());
     auto dst_ty = mlir::cast<mlir::FloatType>(op.getType());
-    if (dst_ty.getWidth() > 8) {
-      return rewriter.notifyMatchFailure(op, "not an 8 bit (or less) truncf");
+    mlir::FloatType narrow_ty =
+        std::is_same_v<Op, ma::TruncFOp> ? dst_ty : src.getType();
+    if (narrow_ty.getWidth() > 8) {
+      return rewriter.notifyMatchFailure(op, "not an 8 bit (or less) float");
+    }
+    if (!expand_f8_conversions_) {
+      codegen::intrinsics::Type from_type = codegen::intrinsics::Type::S(
+          ConvertMlirTypeToPrimitiveType(src.getType()));
+      codegen::intrinsics::Type to_type =
+          codegen::intrinsics::Type::S(ConvertMlirTypeToPrimitiveType(dst_ty));
+      if (Intrinsic::IsSupported("", {from_type, to_type})) {
+        return rewriter.notifyMatchFailure(op, "deferred to intrinsic");
+      }
     }
 
     mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
     rewriter.replaceOp(op, EmitFloatConversion(src, dst_ty, b));
     return mlir::success();
   }
-};
 
-struct RewriteExtFPattern : public mlir::OpRewritePattern<ma::ExtFOp> {
-  using OpRewritePattern::OpRewritePattern;
-
-  mlir::LogicalResult matchAndRewrite(
-      ma::ExtFOp op, mlir::PatternRewriter& rewriter) const override {
-    using FloatValue = mlir::TypedValue<mlir::FloatType>;
-
-    if (!op.getType().isFloat()) {
-      return rewriter.notifyMatchFailure(op, "not a scalar float");
-    }
-
-    auto src = mlir::cast<FloatValue>(op.getOperand());
-    auto dst_ty = mlir::cast<mlir::FloatType>(op.getType());
-    if (src.getType().getWidth() > 8) {
-      return rewriter.notifyMatchFailure(op, "not an 8 bit (or less) extf");
-    }
-
-    mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
-    rewriter.replaceOp(op, EmitFloatConversion(src, dst_ty, b));
-    return mlir::success();
-  }
+ private:
+  bool expand_f8_conversions_;
 };
 
 // Lowering for cmpf : f8 for float to pred conversions.
@@ -596,7 +611,9 @@ struct RewriteF8Cst : public mlir::OpRewritePattern<ma::CmpFOp> {
       Val int_value{ma::BitcastOp::create(b, int_ty, lhs), &b};
       int64_t constant = rhs_cst.bitcastToAPInt().getZExtValue();
       // If we're comparing to +-0, compare the absolute values.
-      if (rhs_cst.isZero() && !IsFNUZ(lhs.getType())) {
+      if (rhs_cst.isZero() && !IsFNUZ(lhs.getType()) &&
+          llvm::APFloat::semanticsHasSignedRepr(
+              lhs.getType().getFloatSemantics())) {
         int64_t mask = (1 << (lhs.getType().getWidth() - 1)) - 1;
         int_value = int_value & mask;
         constant &= mask;
@@ -633,7 +650,7 @@ struct RewriteAbsFPattern : public mlir::OpRewritePattern<mlir::math::AbsFOp> {
                                          "not an f8 (or less) or bf16 absf");
     }
 
-    // If type is unsigned (E8M0), the operation is no-op.
+    // If type is unsigned, the operation is a no-op.
     if (!llvm::APFloat::semanticsHasSignedRepr(
             src.getType().getFloatSemantics())) {
       rewriter.replaceAllOpUsesWith(op, op.getOperand());
@@ -699,10 +716,10 @@ struct RewriteMinMaxFPattern : public mlir::OpRewritePattern<Op> {
       return rewriter.notifyMatchFailure(op, "not an 8 bit (or less) float");
     }
     mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
-    auto lhs_f32 = EmitFloatConversion(lhs, b.getF32Type(), b);
-    auto rhs_f32 = EmitFloatConversion(rhs, b.getF32Type(), b);
+    auto lhs_f32 = ma::ExtFOp::create(b, b.getF32Type(), lhs);
+    auto rhs_f32 = ma::ExtFOp::create(b, b.getF32Type(), rhs);
     auto max_f32 = Op::create(b, lhs_f32, rhs_f32, op.getFastmathAttr());
-    rewriter.replaceOp(op, EmitFloatConversion(max_f32, lhs.getType(), b));
+    rewriter.replaceOpWithNewOp<ma::TruncFOp>(op, lhs.getType(), max_f32);
     return mlir::success();
   }
 };
@@ -713,15 +730,17 @@ class ExpandFloatOpsPass
   using ExpandFloatOpsPassBase::ExpandFloatOpsPassBase;
   void runOnOperation() override {
     mlir::RewritePatternSet patterns(&getContext());
-    patterns.add<RewriteTruncFPattern, RewriteExtFPattern, RewriteAbsFPattern,
-                 RewriteF8Cst, RewriteIToFpPattern<ma::SIToFPOp>,
-                 RewriteIToFpPattern<ma::UIToFPOp>,
-                 RewriteFpToIPattern<ma::FPToSIOp>,
-                 RewriteFpToIPattern<ma::FPToUIOp>,
-                 RewriteMinMaxFPattern<ma::MaximumFOp>,
-                 RewriteMinMaxFPattern<ma::MinimumFOp>,
-                 RewriteMinMaxFPattern<ma::MaxNumFOp>,
-                 RewriteMinMaxFPattern<ma::MinNumFOp>>(&getContext());
+    patterns.add<RewriteFloatCastPattern<ma::TruncFOp>,
+                 RewriteFloatCastPattern<ma::ExtFOp>>(&getContext(),
+                                                      expand_f8_conversions_);
+    patterns.add<
+        RewriteMinMaxFPattern<ma::MaximumFOp>,
+        RewriteMinMaxFPattern<ma::MinimumFOp>,
+        RewriteMinMaxFPattern<ma::MaxNumFOp>,
+        RewriteMinMaxFPattern<ma::MinNumFOp>, RewriteAbsFPattern, RewriteF8Cst,
+        RewriteIToFpPattern<ma::SIToFPOp>, RewriteIToFpPattern<ma::UIToFPOp>,
+        RewriteFpToIPattern<ma::FPToSIOp>, RewriteFpToIPattern<ma::FPToUIOp>>(
+        &getContext());
     if (approximate_tanh_) {
       mlir::populatePolynomialApproximateTanhPattern(patterns);
     }

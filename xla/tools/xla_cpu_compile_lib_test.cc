@@ -13,6 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "xla/tools/xla_cpu_compile_lib.h"
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -23,9 +25,12 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "google/protobuf/duration.pb.h"
+#include "llvm/TargetParser/Host.h"
+#include "llvm/TargetParser/Triple.h"
 #include "tsl/platform/path.h"
 #include "tsl/platform/protobuf.h"
 #include "xla/backends/cpu/target_machine_options.h"
@@ -44,13 +49,21 @@ limitations under the License.
 #include "xla/tsl/protobuf/error_codes.pb.h"
 #include "xla/tsl/protobuf/status.pb.h"
 #include "xla/util.h"
+#include "xla/xla.pb.h"
 
 namespace xla {
 namespace {
 
+using ::testing::Contains;
+using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::IsNull;
 using ::testing::Not;
+
+// LLVM's MemorySanitizer doesn't support all OSes, e.g. macOS or Windows.
+bool HostSupportsMsan() {
+  return llvm::Triple(llvm::sys::getProcessTriple()).isOSLinux();
+}
 
 class XlaCompileLibTest : public HloTestBase {
  protected:
@@ -73,6 +86,78 @@ TEST_F(XlaCompileLibTest, CompilesForCpu) {
                         /*cpu_target_config=*/std::nullopt,
                         /*num_partitions=*/1, /*num_replicas=*/1, result),
       absl_testing::IsOkAndHolds(Not(IsEmpty())));
+}
+
+TEST_F(XlaCompileLibTest, CompilesForCpuWithMsan) {
+  if (!HostSupportsMsan()) {
+    GTEST_SKIP() << "msan is not supported on this host";
+  }
+  CompilationResult result;
+  ASSERT_OK_AND_ASSIGN(
+      std::string serialized,
+      CompileExecutable(std::move(module_), BackendType::kCpu,
+                        /*gpu_target_config=*/std::nullopt,
+                        /*cpu_target_config=*/std::nullopt,
+                        /*num_partitions=*/1, /*num_replicas=*/1, result,
+                        /*target_platform_version=*/"",
+                        /*use_attached_device=*/false,
+                        CpuSanitizerOptions{/*sanitize_memory=*/true,
+                                            /*sanitize_memory_track_origins=*/
+                                            0}));
+  EXPECT_TRUE(result.has_hlo_module());
+
+  cpu::CompilationResultProto proto;
+  ASSERT_TRUE(proto.ParseFromString(serialized));
+  ASSERT_THAT(proto.object_files(), Not(IsEmpty()));
+  // The kernels reach MSan's TLS through the emulated TLS bridge, and don't
+  // track origins.
+  EXPECT_THAT(proto.object_files(0).contents(),
+              HasSubstr("__xla_cpu_runtime_emutls_get_address"));
+  EXPECT_THAT(proto.object_files(0).contents(),
+              Not(HasSubstr("__msan_track_origins")));
+}
+
+TEST_F(XlaCompileLibTest, ErrorsOnInvalidMsanTrackOrigins) {
+  for (int track_origins : {-1, 3}) {
+    CompilationResult result;
+    EXPECT_THAT(
+        CompileExecutable(
+            module_->Clone(), BackendType::kCpu,
+            /*gpu_target_config=*/std::nullopt,
+            /*cpu_target_config=*/std::nullopt,
+            /*num_partitions=*/1, /*num_replicas=*/1, result,
+            /*target_platform_version=*/"",
+            /*use_attached_device=*/false,
+            CpuSanitizerOptions{/*sanitize_memory=*/true, track_origins}),
+        absl_testing::StatusIs(absl::StatusCode::kInvalidArgument))
+        << track_origins;
+  }
+}
+
+TEST_F(XlaCompileLibTest, ErrorsOnScheduledModuleWithMsan) {
+  constexpr absl::string_view kHlo = R"(
+HloModule scheduled, is_scheduled=true
+
+ENTRY e {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT add = f32[] add(p0, p1)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_TRUE(module->has_schedule());
+  CompilationResult result;
+  EXPECT_THAT(
+      CompileExecutable(std::move(module), BackendType::kCpu,
+                        /*gpu_target_config=*/std::nullopt,
+                        /*cpu_target_config=*/std::nullopt,
+                        /*num_partitions=*/1, /*num_replicas=*/1, result,
+                        /*target_platform_version=*/"",
+                        /*use_attached_device=*/false,
+                        CpuSanitizerOptions{/*sanitize_memory=*/true,
+                                            /*sanitize_memory_track_origins=*/
+                                            0}),
+      absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
 }
 
 TEST_F(XlaCompileLibTest, ErrorsOnUnexpectedPlatform) {
@@ -203,6 +288,51 @@ TEST_F(XlaCompileLibTest, MainForCpuWithTargetConfigPath) {
   EXPECT_TRUE(result.has_hlo_module());
 }
 
+// Checks that XlaCompileMain plumbs the msan options, that origin tracking
+// implies msan, and that an empty target triple defaults to the host's.
+TEST_F(XlaCompileLibTest, MainForCpuWithMsan) {
+  if (!HostSupportsMsan()) {
+    GTEST_SKIP() << "msan is not supported on this host";
+  }
+  const std::string module_file =
+      tsl::io::JoinPath(tsl::testing::TmpDir(), "module_msan.txt");
+  ASSERT_OK(tsl::WriteStringToFile(tsl::Env::Default(), module_file,
+                                   module_->ToString()));
+
+  std::string target_config_text;
+  tsl::protobuf::TextFormat::PrintToString(cpu::TargetMachineOptionsProto(),
+                                           &target_config_text);
+  const std::string target_config_file =
+      tsl::io::JoinPath(tsl::testing::TmpDir(), "target_config_msan.pbtxt");
+  ASSERT_OK(tsl::WriteStringToFile(tsl::Env::Default(), target_config_file,
+                                   target_config_text));
+
+  const std::string output_file =
+      tsl::io::JoinPath(tsl::testing::TmpDir(), "cpu_output_msan");
+  const std::string result_file =
+      tsl::io::JoinPath(tsl::testing::TmpDir(), "cpu_result_msan.pb");
+
+  XlaCompileOptions options;
+  options.module_path = module_file;
+  options.output_file = output_file;
+  options.platform = "cpu";
+  options.result_output_file = result_file;
+  options.cpu_options.cpu_target_config_path = target_config_file;
+  options.cpu_options.sanitizer_options.sanitize_memory_track_origins = 2;
+  ASSERT_OK(XlaCompileMain(options));
+
+  std::string serialized;
+  ASSERT_OK(
+      tsl::ReadFileToString(tsl::Env::Default(), output_file, &serialized));
+  cpu::CompilationResultProto proto;
+  ASSERT_TRUE(proto.ParseFromString(serialized));
+  ASSERT_THAT(proto.object_files(), Not(IsEmpty()));
+  EXPECT_THAT(proto.object_files(0).contents(),
+              HasSubstr("__xla_cpu_runtime_emutls_get_address"));
+  EXPECT_THAT(proto.object_files(0).contents(),
+              HasSubstr("__msan_track_origins"));
+}
+
 namespace {
 
 class FakeCpuSymbolRepository : public SymbolRepository {
@@ -319,6 +449,107 @@ TEST_F(XlaCompileLibTest, LoadAutotuneDataCpu) {
 
   EXPECT_THAT(internal::LoadAutotuneDataFromModule(&mod, BackendType::kCpu),
               absl_testing::IsOkAndHolds(false));
+}
+
+constexpr absl::string_view kLibmHlo = R"(
+HloModule libm_ops
+
+ENTRY main {
+  a = f32[4] parameter(0)
+  b = f32[4] parameter(1)
+  e = f32[4] exponential(a)
+  l = f32[4] log(e)
+  p = f32[4] power(l, b)
+  at = f32[4] atan2(p, b)
+  th = f32[4] tanh(at)
+  sn = f32[4] sine(th)
+  cs = f32[4] cosine(sn)
+  rm = f32[4] remainder(cs, b)
+  ROOT out = f32[4] cbrt(rm)
+}
+)";
+
+bool HostSupportsSharedObject() {
+  llvm::Triple host(llvm::sys::getProcessTriple());
+  return host.isOSBinFormatELF() && !host.isX32() &&
+         (host.getArch() == llvm::Triple::x86_64 ||
+          host.getArch() == llvm::Triple::aarch64);
+}
+
+TEST_F(XlaCompileLibTest,
+       CompileExecutableWithoutSharedObjectFlagOmitsSharedObject) {
+  CompilationResult result;
+  ASSERT_OK_AND_ASSIGN(
+      std::string serialized,
+      CompileExecutable(std::move(module_), BackendType::kCpu,
+                        /*gpu_target_config=*/std::nullopt,
+                        /*cpu_target_config=*/std::nullopt,
+                        /*num_partitions=*/1, /*num_replicas=*/1, result));
+
+  cpu::CompilationResultProto proto;
+  ASSERT_TRUE(proto.ParseFromString(serialized));
+  EXPECT_THAT(proto.object_files(), Not(IsEmpty()));
+  EXPECT_FALSE(proto.has_shared_object());
+}
+
+TEST_F(XlaCompileLibTest, CompileExecutableWithSharedObject) {
+  if (!HostSupportsSharedObject()) {
+    GTEST_SKIP() << "Shared objects are not supported on "
+                 << llvm::sys::getProcessTriple();
+  }
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> libm_module,
+                       ParseAndReturnVerifiedModule(kLibmHlo));
+  libm_module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_cpu_aot_emit_shared_object(true);
+
+  CompilationResult result;
+  ASSERT_OK_AND_ASSIGN(
+      std::string serialized,
+      CompileExecutable(std::move(libm_module), BackendType::kCpu,
+                        /*gpu_target_config=*/std::nullopt,
+                        /*cpu_target_config=*/std::nullopt,
+                        /*num_partitions=*/1, /*num_replicas=*/1, result));
+
+  cpu::CompilationResultProto proto;
+  ASSERT_TRUE(proto.ParseFromString(serialized));
+  EXPECT_THAT(proto.object_files(), Not(IsEmpty()));
+  ASSERT_TRUE(proto.has_shared_object());
+  EXPECT_THAT(proto.shared_object().contents(), Not(IsEmpty()));
+  EXPECT_THAT(proto.shared_object().imports(), Not(IsEmpty()));
+}
+
+TEST_F(XlaCompileLibTest, CompileExecutableWithSharedObjectAndMsan) {
+  if (!HostSupportsSharedObject() || !HostSupportsMsan()) {
+    GTEST_SKIP() << "Shared objects with msan are not supported on "
+                 << llvm::sys::getProcessTriple();
+  }
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> libm_module,
+                       ParseAndReturnVerifiedModule(kLibmHlo));
+  libm_module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_cpu_aot_emit_shared_object(true);
+
+  CompilationResult result;
+  ASSERT_OK_AND_ASSIGN(
+      std::string serialized,
+      CompileExecutable(std::move(libm_module), BackendType::kCpu,
+                        /*gpu_target_config=*/std::nullopt,
+                        /*cpu_target_config=*/std::nullopt,
+                        /*num_partitions=*/1, /*num_replicas=*/1, result,
+                        /*target_platform_version=*/"",
+                        /*use_attached_device=*/false,
+                        CpuSanitizerOptions{/*sanitize_memory=*/true,
+                                            /*sanitize_memory_track_origins=*/
+                                            0}));
+
+  cpu::CompilationResultProto proto;
+  ASSERT_TRUE(proto.ParseFromString(serialized));
+  EXPECT_THAT(proto.object_files(), Not(IsEmpty()));
+  ASSERT_TRUE(proto.has_shared_object());
+  EXPECT_THAT(proto.shared_object().contents(), Not(IsEmpty()));
+  EXPECT_THAT(proto.shared_object().imports(),
+              Contains("__xla_cpu_runtime_emutls_get_address"));
 }
 
 }  // namespace

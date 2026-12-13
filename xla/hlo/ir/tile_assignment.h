@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <array>
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -26,7 +27,6 @@ limitations under the License.
 #include <optional>
 #include <ostream>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -84,6 +84,7 @@ class IotaTileAssignment {
       absl::Span<const int> transpose_perm);
   static IotaTileAssignment Create(absl::Span<const int64_t> dims,
                                    const MeshProto::IotaTransform& transform);
+  // Same as above, but returns an error if `transform` is invalid for `dims`.
   static absl::StatusOr<IotaTileAssignment> TryCreate(
       absl::Span<const int64_t> dims,
       const MeshProto::IotaTransform& transform);
@@ -223,14 +224,10 @@ class TileAssignment {
   TileAssignment& operator=(TileAssignment&& other);
 
   bool operator==(const TileAssignment& other) const;
-  bool operator!=(const TileAssignment& other) const {
-    return !operator==(other);
-  }
   // Methods that mirrors those of xla::Array<int64_t>.
   template <typename... Dims>
-  typename std::enable_if_t<array_impl::pack_is_integral<Dims...>::value,
-                            int64_t>
-  operator()(Dims... dims) const {
+    requires(std::integral<Dims> && ...)
+  int64_t operator()(Dims... dims) const {
     DCHECK_EQ(sizeof...(dims), num_dimensions());
     std::array<int64_t, sizeof...(dims)> indexes{
         {static_cast<int64_t>(dims)...}};

@@ -22,6 +22,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -126,11 +127,12 @@ class PjRtRawLoadedExecutable {
 
 // Represents state associated with a loaded executable that persists across
 // raw executable launches.
-class PjRtExecutableLoadState
-    : public tsl::ReferenceCounted<PjRtExecutableLoadState> {
- public:
-  virtual ~PjRtExecutableLoadState() = default;
+class PjRtExecutableLoadStateInterface;
+using PjRtExecutableLoadStateRef =
+    tsl::RCReference<PjRtExecutableLoadStateInterface>;
 
+class PjRtExecutableLoadStateInterface : public PJRT_ExecutableLoadState {
+ public:
   struct DeviceAndAssignment {
     PJRT_Memory* default_memory_space = nullptr;
     LocalDeviceId local_device_id;
@@ -140,6 +142,38 @@ class PjRtExecutableLoadState
     int replica;
     int partition;
   };
+
+  void AddRef();
+  void DropRef();
+
+  void Delete();
+  bool IsDeleted() const;
+  absl::Status ClearExecutionState();
+
+  absl::Status Preload(PjRtExecutable* executable);
+  absl::Status SetupMultiSliceConfig(
+      PjRtExecutable* executable,
+      const MultiSliceConfig* multi_slice_config) const;
+  absl::StatusOr<std::unique_ptr<PjRtRawLoadedExecutable>> LoadRawExecutable(
+      tsl::AsyncValueRef<PjRtExecutable> executable,
+      const ExecuteOptions& options, size_t host_callback_idx,
+      xla::RunId run_id, DeviceAndAssignment device_and_assign, int attempt);
+
+  template <typename T>
+  T* down_cast();
+
+  template <typename T>
+  const T* down_cast() const;
+};
+
+class PjRtExecutableLoadState
+    : public PjRtExecutableLoadStateInterface,
+      public tsl::ReferenceCounted<PjRtExecutableLoadState> {
+ public:
+  using tsl::ReferenceCounted<PjRtExecutableLoadState>::AddRef;
+  using tsl::ReferenceCounted<PjRtExecutableLoadState>::DropRef;
+  PjRtExecutableLoadState();
+  virtual ~PjRtExecutableLoadState() = default;
 
   virtual void Delete() = 0;
   virtual bool IsDeleted() const = 0;
@@ -161,6 +195,10 @@ class PjRtExecutableLoadState
                     const ExecuteOptions& options, size_t host_callback_idx,
                     xla::RunId run_id, DeviceAndAssignment device_and_assign,
                     int attempt) = 0;
+
+ private:
+  friend class PjRtExecutableLoadStateInterface;
+  static const PJRT_ExecutableLoadState_FunctionTable kLoadStateVtable;
 };
 
 class PjRtOnceCallbackInterface;
@@ -168,7 +206,8 @@ class PjRtOnceCallbackInterface;
 struct PjRtOnceCallbackDeleter {
   PjRtOnceCallbackDeleter() = default;
   template <typename T>
-  PjRtOnceCallbackDeleter(std::default_delete<T>) {}
+  PjRtOnceCallbackDeleter(  // NOLINT(google-explicit-constructor)
+      std::default_delete<T>) {}
   void operator()(PjRtOnceCallbackInterface* cb) const;
 };
 using PjRtOnceCallbackRef =
@@ -187,6 +226,7 @@ class PjRtFulfillAliasRawBufferCallbackInterface;
 struct PjRtFulfillAliasRawBufferCallbackDeleter {
   PjRtFulfillAliasRawBufferCallbackDeleter() = default;
   template <typename T>
+  // NOLINTNEXTLINE(google-explicit-constructor)
   PjRtFulfillAliasRawBufferCallbackDeleter(std::default_delete<T>) {}
   void operator()(PjRtFulfillAliasRawBufferCallbackInterface* cb) const;
 };
@@ -206,12 +246,89 @@ class PjRtFulfillAliasRawBufferCallbackInterface
 PjRtFulfillAliasRawBufferCallbackRef MakeFulfillAliasRawBufferCallback(
     absl::AnyInvocable<absl::Status(absl::StatusOr<PjRtRawBufferRef>) &&> cb);
 
+class PjRtAsyncWorkRunnerInterface;
+
+struct PjRtAsyncWorkRunnerDeleter {
+  PjRtAsyncWorkRunnerDeleter() = default;
+  template <typename T>
+  PjRtAsyncWorkRunnerDeleter(  // NOLINT(google-explicit-constructor)
+      std::default_delete<T>) {}
+  void operator()(PjRtAsyncWorkRunnerInterface* runner) const;
+};
+using PjRtAsyncWorkRunnerRef =
+    std::unique_ptr<PjRtAsyncWorkRunnerInterface, PjRtAsyncWorkRunnerDeleter>;
+
+class PjRtAsyncWorkRunnerInterface : public PJRT_AsyncWorkRunner {
+ public:
+  void Execute(PjRtOnceCallbackRef task);
+
+  template <typename F,
+            std::enable_if_t<
+                !std::is_same_v<std::decay_t<F>, PjRtOnceCallbackRef>, int> = 0>
+  void Execute(F&& task) {
+    struct Holder : PjRtOnceCallbackInterface {
+      explicit Holder(std::decay_t<F> fn) : fn(std::move(fn)) {}
+      std::decay_t<F> fn;
+    };
+    static constexpr PJRT_OnceCallback_FunctionTable kVtable = {
+        /*struct_size=*/PJRT_OnceCallback_FunctionTable_STRUCT_SIZE,
+        /*instance_size=*/sizeof(Holder),
+        /*extension_start=*/nullptr,
+        /*invoke=*/
+        +[](PJRT_OnceCallback* callback) {
+          std::unique_ptr<Holder> holder(static_cast<Holder*>(callback));
+          std::move(holder->fn)();
+        },
+        /*destroy=*/
+        +[](PJRT_OnceCallback* callback) {
+          delete static_cast<Holder*>(callback);
+        },
+    };
+    auto holder = std::make_unique<Holder>(std::forward<F>(task));
+    holder->vtable = &kVtable;
+    Execute(PjRtOnceCallbackRef(std::move(holder)));
+  }
+
+  // Returns the underlying C++ AsyncWorkRunner* if this runner wraps one, or
+  // nullptr if backed by a foreign C-API implementation.
+  AsyncWorkRunner* AsAsyncWorkRunner() const;
+};
+
+PjRtAsyncWorkRunnerRef WrapAsyncWorkRunner(AsyncWorkRunner* runner);
+
+class PjRtHostMemoryAllocatorInterface;
+
+struct PjRtHostMemoryAllocatorDeleter {
+  PjRtHostMemoryAllocatorDeleter() = default;
+  template <typename T>
+  PjRtHostMemoryAllocatorDeleter(  // NOLINT(google-explicit-constructor)
+      std::default_delete<T>) {}
+  void operator()(PjRtHostMemoryAllocatorInterface* allocator) const;
+};
+using PjRtHostMemoryAllocatorRef =
+    std::unique_ptr<PjRtHostMemoryAllocatorInterface,
+                    PjRtHostMemoryAllocatorDeleter>;
+
+class PjRtHostMemoryAllocatorInterface : public PJRT_HostMemoryAllocator {
+ public:
+  HostMemoryAllocator::OwnedPtr Allocate(
+      size_t size, const HostMemoryAllocator::AllocateOptions& options = {});
+
+  // Returns the underlying C++ HostMemoryAllocator* if this allocator wraps
+  // one, or nullptr if backed by a foreign C-API implementation.
+  HostMemoryAllocator* AsHostMemoryAllocator() const;
+};
+
+PjRtHostMemoryAllocatorRef WrapHostMemoryAllocator(
+    HostMemoryAllocator* allocator);
+
 class PjRtRawClientInterface;
 
 struct PjRtRawClientDeleter {
   PjRtRawClientDeleter() = default;
   template <typename T>
-  PjRtRawClientDeleter(std::default_delete<T>) {}
+  PjRtRawClientDeleter(  // NOLINT(google-explicit-constructor)
+      std::default_delete<T>) {}
   void operator()(PjRtRawClientInterface* client) const;
 };
 using PjRtRawClientRef =
@@ -236,7 +353,7 @@ class PjRtRawClientInterface : public PJRT_RawClient {
 
   void Quiesce();
 
-  AsyncWorkRunner* async_work_runner() const;
+  PjRtAsyncWorkRunnerInterface* async_work_runner() const;
 
   PjRtEventTracker* event_tracker() const;
 
@@ -276,7 +393,7 @@ class PjRtRawClientInterface : public PJRT_RawClient {
 
   bool IsDmaMapped(const void* data, int64_t transfer_size) const;
 
-  HostMemoryAllocator* GetHostMemoryAllocator() const;
+  PjRtHostMemoryAllocatorInterface* GetHostMemoryAllocator() const;
 
   int GetNumaNode(LocalDeviceId local_device_id) const;
 
@@ -292,7 +409,7 @@ class PjRtRawClientInterface : public PJRT_RawClient {
   void CallOomHandlers() const;
 
   bool ShouldRetryOnOom(int attempts, LocalDeviceId local_device_id,
-                        PjRtExecutableLoadState* load_state,
+                        PjRtExecutableLoadStateInterface* load_state,
                         absl::Status prepare_status);
 
   void UpdateGlobalProcessInfo(absl::Span<xla::coordination::TaskInfo> infos);
@@ -309,13 +426,13 @@ class PjRtRawClientInterface : public PJRT_RawClient {
       const;
 
   tsl::AsyncValueRef<PjRtExecutable> ToAsyncExecutable(
-      std::shared_ptr<PjRtExecutable> executable) const;
+      PjRtExecutableRef executable) const;
 
   std::pair<tsl::AsyncValueRef<PjRtExecutable>,
             PjRtFulfillAsyncExecutableCallback>
   CreateLinkedExecutablePromise() const;
 
-  absl::StatusOr<tsl::RCReference<PjRtExecutableLoadState>> MakeLoadState(
+  absl::StatusOr<PjRtExecutableLoadStateRef> MakeLoadState(
       const LoadOptions& load_options);
 
   absl::StatusOr<GlobalDeviceId> TranslateSubsliceDeviceId(
@@ -383,7 +500,7 @@ class PjRtRawClient : public PjRtRawClientInterface {
   // CommonPjRtClient before CommonPjRtClient's members are destroyed.
   virtual void Quiesce() {}
 
-  virtual AsyncWorkRunner* async_work_runner() const = 0;
+  virtual PjRtAsyncWorkRunnerInterface* c_async_work_runner() const = 0;
 
   // Returns the event tracker for this client, or nullptr if event tracking
   // is not enabled.
@@ -475,7 +592,7 @@ class PjRtRawClient : public PjRtRawClientInterface {
   }
 
   // Returns the host memory allocator for the client or null if not supported.
-  virtual HostMemoryAllocator* GetHostMemoryAllocator() const {
+  virtual PjRtHostMemoryAllocatorInterface* c_host_memory_allocator() const {
     return nullptr;
   }
 
@@ -498,14 +615,14 @@ class PjRtRawClient : public PjRtRawClientInterface {
 
   virtual void LaunchOnDevice(LocalDeviceId device_id,
                               PjRtOnceCallbackRef execute_fn) const {
-    async_work_runner()->Execute(ToAnyInvocable(std::move(execute_fn)));
+    c_async_work_runner()->Execute(std::move(execute_fn));
   }
 
   // Backend specific handlers for when an oom is detected during execute.
   virtual void CallOomHandlers() const {}
 
   virtual bool ShouldRetryOnOom(int attempts, LocalDeviceId local_device_id,
-                                PjRtExecutableLoadState* load_state,
+                                PjRtExecutableLoadStateInterface* load_state,
                                 absl::Status prepare_status) {
     return false;
   }
@@ -530,7 +647,7 @@ class PjRtRawClient : public PjRtRawClientInterface {
   }
 
   virtual tsl::AsyncValueRef<PjRtExecutable> ToAsyncExecutable(
-      std::shared_ptr<PjRtExecutable> executable) const = 0;
+      PjRtExecutableRef executable) const = 0;
 
   using PjRtFulfillAsyncExecutableCallback =
       PjRtRawClientInterface::PjRtFulfillAsyncExecutableCallback;
@@ -556,8 +673,8 @@ class PjRtRawClient : public PjRtRawClientInterface {
     return {tsl::AsyncValueRef<T>(std::move(indirect)), std::move(fulfill_cb)};
   }
 
-  virtual absl::StatusOr<tsl::RCReference<PjRtExecutableLoadState>>
-  MakeLoadState(const LoadOptions& load_options) = 0;
+  virtual absl::StatusOr<PjRtExecutableLoadStateRef> MakeLoadState(
+      const LoadOptions& load_options) = 0;
 
   // Translates a subslice-relative device ID from an executable compiled for a
   // subslice into a full-topology GlobalDeviceId given `computation_origin`.
@@ -672,6 +789,26 @@ const T* PjRtRawClientInterface::down_cast() const {
   auto* cpp_client = static_cast<const PjRtRawClient*>(
       static_cast<const PJRT_RawClient*>(this));
   return dynamic_cast<const T*>(cpp_client);
+}
+
+template <typename T>
+T* PjRtExecutableLoadStateInterface::down_cast() {
+  if (vtable != &PjRtExecutableLoadState::kLoadStateVtable) {
+    return nullptr;
+  }
+  auto* cpp_state = static_cast<PjRtExecutableLoadState*>(
+      static_cast<PJRT_ExecutableLoadState*>(this));
+  return dynamic_cast<T*>(cpp_state);
+}
+
+template <typename T>
+const T* PjRtExecutableLoadStateInterface::down_cast() const {
+  if (vtable != &PjRtExecutableLoadState::kLoadStateVtable) {
+    return nullptr;
+  }
+  auto* cpp_state = static_cast<const PjRtExecutableLoadState*>(
+      static_cast<const PJRT_ExecutableLoadState*>(this));
+  return dynamic_cast<const T*>(cpp_state);
 }
 
 }  // namespace xla
