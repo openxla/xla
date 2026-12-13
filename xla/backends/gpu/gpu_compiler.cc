@@ -104,6 +104,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_domain_assigner.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_kernel_strategy_annotator.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_permute_cycle_decomposer.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_pipelining_analyzer.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/convert_async_collectives_to_sync.h"
@@ -1831,13 +1832,24 @@ absl::Status RunDynamicSliceFusionPasses(HloModule* hlo_module,
       opts.xla_gpu_experimental_enable_dynamic_slice_table_offsets());
 
   if (opts.xla_gpu_enable_dynamic_slice_fusion()) {
-    DynamicSliceFusionRewriterV2::Options opts;
-    opts.predicate = [platform_id](const HloInstruction* instr) {
+    DynamicSliceFusionRewriterV2::Options dsf_opts;
+    dsf_opts.predicate = [platform_id](const HloInstruction* instr) {
       return IsNonFusedCublasLtMatmul(*instr) ||
              IsFfiCustomCall(instr, platform_id);
     };
+    const bool redirect_multi_user_dus =
+        opts.xla_gpu_experimental_enable_dynamic_slice_multi_user_dus_redirection();
+    dsf_opts.redirect_multi_user_dus = redirect_multi_user_dus;
+    dsf_opts.look_through_single_array_opt_barrier = redirect_multi_user_dus;
+    dsf_opts.allow_ancestor_carry_users = redirect_multi_user_dus;
+    dsf_opts.redirect_while_last_slice_outputs = redirect_multi_user_dus;
     pipeline.AddPass<DynamicSliceFusionRewriterV2>(platform_id,
-                                                   std::move(opts));
+                                                   std::move(dsf_opts));
+    if (redirect_multi_user_dus) {
+      pipeline.AddPass<HloDCE>();
+      pipeline.AddPass<TupleSimplifier>();
+      pipeline.AddPass<HloDCE>();
+    }
   }
 
   ABSL_RETURN_IF_ERROR(
@@ -2103,9 +2115,25 @@ absl::Status GpuCompiler::RunPreSchedulingCopyInsertion(
   if (hlo_module.config().alias_passthrough_params()) {
     pipeline.AddPass<AliasPassthroughParams>();
   }
-  pipeline.AddPass<LoopScheduleLinearizer>(alias_info);
+  auto is_gpu_collective_fusion = [](const HloInstruction* inst) {
+    return IsCollectiveFusion(*inst);
+  };
+  const int64_t small_loop_array_max_bytes =
+      hlo_module.config()
+          .debug_options()
+          .xla_gpu_experimental_loop_schedule_linearizer_small_array_max_bytes();
+  pipeline.AddPass<LoopScheduleLinearizer>(alias_info, is_gpu_collective_fusion,
+                                           small_loop_array_max_bytes);
 
-  pipeline.AddPass<CopyInsertion>(alias_info);
+  // Preserve tiny (<= small_loop_array_max_bytes) loop-carried array copies
+  // inside while bodies that contain collectives (AsyncCollectiveCreator
+  // already ran in OptimizeHloModule) so CopyRemover::ForceRuntimeOrder does
+  // not inject hard control dependencies between pipelined collective consumers
+  // (e.g., DUS of reduce-scatter) and every use of the loop index before
+  // LatencyHidingScheduler runs.
+  pipeline.AddPass<CopyInsertion>(
+      alias_info, MakeSkipSmallCollectiveLoopArrayCopyPredicate(
+                      is_gpu_collective_fusion, small_loop_array_max_bytes));
 
   pipeline.AddPass<ConstantFillCopyRewriter>();
   pipeline.AddPass<CopyFusion>(device_description);

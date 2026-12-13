@@ -19,6 +19,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -3931,6 +3932,1535 @@ TEST_F(DynamicSliceFusionRewriterV2Test,
   )";
 
   RunAndFilecheckHloRewrite(hlo, MakePipeline(), std::nullopt);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       RedirectMultiUserDusElementwiseAndSharedBitcast) {
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      buf = f32[4,8,8] get-tuple-element(p0), index=1
+      accum = f32[8,8] get-tuple-element(p0), index=2
+      c0 = s32[] constant(0)
+      hero = (f32[8,8], s8[128]) custom-call(accum),
+          custom_call_target="fake_target"
+      gte0 = f32[8,8] get-tuple-element(hero), index=0
+      shared_bc = f32[8,8] bitcast(gte0)
+      bc_dus = f32[1,8,8] bitcast(shared_bc)
+      dus = f32[4,8,8] dynamic-update-slice(buf, bc_dus, ivar, c0, c0)
+      new_accum = f32[8,8] add(accum, shared_bc)
+      c1 = s32[] constant(1)
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], f32[4,8,8], f32[8,8]) tuple(next_ivar, dus, new_accum)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      buf = f32[4,8,8] parameter(0)
+      accum = f32[8,8] parameter(1)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[8,8]) tuple(c0, buf, accum)
+      ROOT while = (s32[], f32[4,8,8], f32[8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = true;
+  const char* expected = R"(
+    ; CHECK:     %dynamic-slice-fusion{{.*}} {
+    ; CHECK:       {{.*}} custom-call(
+    ; CHECK:       {{.*}} dynamic-update-slice(
+    ; CHECK:     }
+    ; CHECK:     body
+    ; CHECK:       [[FUSION:[^ ]+]] = {{.*}} fusion(
+    ; CHECK-SAME:    "name":"dynamic_slice_fusion"
+    ; CHECK:       [[GTE:[^ ]+]] = f32[4,8,8]{2,1,0} get-tuple-element([[FUSION]]), index=0
+    ; CHECK:       [[DS:[^ ]+]] = f32[1,8,8]{2,1,0} dynamic-slice([[GTE]],
+    ; CHECK-SAME:    dynamic_slice_config
+    ; CHECK:       [[BC:[^ ]+]] = f32[8,8]{1,0} bitcast([[DS]])
+    ; CHECK:       {{.*}} add({{.*}}, [[BC]])
+    ; CHECK-NOT:   dynamic-update-slice(
+  )";
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       RedirectMultiUserDusChainedHeroesFusesBoth) {
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      buf0 = f32[4,8,8] get-tuple-element(p0), index=1
+      buf1 = f32[4,8,8] get-tuple-element(p0), index=2
+      x = f32[8,8] get-tuple-element(p0), index=3
+      c0 = s32[] constant(0)
+      h1 = (f32[8,8], s8[128]) custom-call(x),
+          custom_call_target="fake_target"
+      g1 = f32[8,8] get-tuple-element(h1), index=0
+      bc1 = f32[1,8,8] bitcast(g1)
+      dus0 = f32[4,8,8] dynamic-update-slice(buf0, bc1, ivar, c0, c0)
+      h2 = (f32[8,8], s8[128]) custom-call(g1),
+          custom_call_target="fake_target"
+      g2 = f32[8,8] get-tuple-element(h2), index=0
+      bc2 = f32[1,8,8] bitcast(g2)
+      dus1 = f32[4,8,8] dynamic-update-slice(buf1, bc2, ivar, c0, c0)
+      y = f32[8,8] add(x, g2)
+      c1 = s32[] constant(1)
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], f32[4,8,8], f32[4,8,8], f32[8,8])
+          tuple(next_ivar, dus0, dus1, y)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      buf0 = f32[4,8,8] parameter(0)
+      buf1 = f32[4,8,8] parameter(1)
+      x = f32[8,8] parameter(2)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[4,8,8], f32[8,8]) tuple(c0, buf0, buf1, x)
+      ROOT while = (s32[], f32[4,8,8], f32[4,8,8], f32[8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = true;
+  const char* expected = R"(
+    ; CHECK:     body
+    ; CHECK:       [[F1:[^ ]+]] = {{.*}} fusion(
+    ; CHECK-SAME:    "name":"dynamic_slice_fusion"
+    ; CHECK:       [[G1:[^ ]+]] = f32[4,8,8]{2,1,0} get-tuple-element([[F1]]), index=0
+    ; CHECK:       [[F2:[^ ]+]] = {{.*}} fusion([[G1]],
+    ; CHECK-SAME:    "name":"dynamic_slice_fusion"
+    ; CHECK-NOT:   dynamic-update-slice(
+  )";
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       RedirectMultiUserDusSkipsAliasedHeroConsumer) {
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      buf = f32[4,8,8] get-tuple-element(p0), index=1
+      x = f32[8,8] get-tuple-element(p0), index=2
+      c0 = s32[] constant(0)
+      h1 = (f32[8,8], s8[128]) custom-call(x),
+          custom_call_target="fake_target"
+      g1 = f32[8,8] get-tuple-element(h1), index=0
+      bc1 = f32[1,8,8] bitcast(g1)
+      dus = f32[4,8,8] dynamic-update-slice(buf, bc1, ivar, c0, c0)
+      h2 = f32[8,8] custom-call(g1),
+          custom_call_target="fake_target",
+          output_to_operand_aliasing={{}: (0, {})}
+      c1 = s32[] constant(1)
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], f32[4,8,8], f32[8,8]) tuple(next_ivar, dus, h2)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      buf = f32[4,8,8] parameter(0)
+      x = f32[8,8] parameter(1)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[8,8]) tuple(c0, buf, x)
+      ROOT while = (s32[], f32[4,8,8], f32[8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = true;
+  const char* expected = R"(
+    ; CHECK-NOT: dynamic_slice_fusion
+    ; CHECK:     body
+    ; CHECK:       dynamic-update-slice(
+  )";
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       RedirectMultiUserDusSkipsRootTupleUser) {
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      buf = f32[4,8,8] get-tuple-element(p0), index=1
+      x = f32[8,8] get-tuple-element(p0), index=2
+      c0 = s32[] constant(0)
+      h1 = (f32[8,8], s8[128]) custom-call(x),
+          custom_call_target="fake_target"
+      g1 = f32[8,8] get-tuple-element(h1), index=0
+      bc1 = f32[1,8,8] bitcast(g1)
+      dus = f32[4,8,8] dynamic-update-slice(buf, bc1, ivar, c0, c0)
+      c1 = s32[] constant(1)
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], f32[4,8,8], f32[8,8]) tuple(next_ivar, dus, g1)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      buf = f32[4,8,8] parameter(0)
+      x = f32[8,8] parameter(1)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[8,8]) tuple(c0, buf, x)
+      ROOT while = (s32[], f32[4,8,8], f32[8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = true;
+  const char* expected = R"(
+    ; CHECK-NOT: dynamic_slice_fusion
+    ; CHECK:     body
+    ; CHECK:       dynamic-update-slice(
+  )";
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       RedirectMultiUserDusDefaultOffLeavesUnfused) {
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      buf = f32[4,8,8] get-tuple-element(p0), index=1
+      accum = f32[8,8] get-tuple-element(p0), index=2
+      c0 = s32[] constant(0)
+      hero = (f32[8,8], s8[128]) custom-call(accum),
+          custom_call_target="fake_target"
+      gte0 = f32[8,8] get-tuple-element(hero), index=0
+      bc_dus = f32[1,8,8] bitcast(gte0)
+      dus = f32[4,8,8] dynamic-update-slice(buf, bc_dus, ivar, c0, c0)
+      new_accum = f32[8,8] add(accum, gte0)
+      c1 = s32[] constant(1)
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], f32[4,8,8], f32[8,8]) tuple(next_ivar, dus, new_accum)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      buf = f32[4,8,8] parameter(0)
+      accum = f32[8,8] parameter(1)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[8,8]) tuple(c0, buf, accum)
+      ROOT while = (s32[], f32[4,8,8], f32[8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = false;
+  const char* expected = R"(
+    ; CHECK-NOT: dynamic_slice_fusion
+    ; CHECK:     body
+    ; CHECK:       dynamic-update-slice(
+  )";
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       RedirectMultiUserDusNonTupleHeroFusesAndRedirects) {
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      buf = f32[4,8,8] get-tuple-element(p0), index=1
+      accum = f32[8,8] get-tuple-element(p0), index=2
+      c0 = s32[] constant(0)
+      hero = f32[8,8] custom-call(accum), custom_call_target="fake_target"
+      bc_dus = f32[1,8,8] bitcast(hero)
+      dus = f32[4,8,8] dynamic-update-slice(buf, bc_dus, ivar, c0, c0)
+      new_accum = f32[8,8] add(accum, hero)
+      c1 = s32[] constant(1)
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], f32[4,8,8], f32[8,8]) tuple(next_ivar, dus, new_accum)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      buf = f32[4,8,8] parameter(0)
+      accum = f32[8,8] parameter(1)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[8,8]) tuple(c0, buf, accum)
+      ROOT while = (s32[], f32[4,8,8], f32[8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = true;
+  const char* expected = R"(
+    ; CHECK:     body
+    ; CHECK:       [[FUSION:[^ ]+]] = f32[4,8,8]{2,1,0} fusion(
+    ; CHECK-SAME:    "name":"dynamic_slice_fusion"
+    ; CHECK:       [[DS:[^ ]+]] = f32[1,8,8]{2,1,0} dynamic-slice([[FUSION]],
+    ; CHECK:       [[BC:[^ ]+]] = f32[8,8]{1,0} bitcast([[DS]])
+    ; CHECK:       {{.*}} add({{.*}}, [[BC]])
+    ; CHECK-NOT:   dynamic-update-slice(
+  )";
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       RedirectMultiUserDusSkipsNonGteCarryTupleUserAndReshapeToRoot) {
+  const char* hlo_non_gte_tuple_user = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      barrier = (s32[], f32[4,8,8], f32[8,8]) opt-barrier(p0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      buf = f32[4,8,8] get-tuple-element(p0), index=1
+      accum = f32[8,8] get-tuple-element(p0), index=2
+      c0 = s32[] constant(0)
+      hero = f32[8,8] custom-call(accum), custom_call_target="fake_target"
+      bc_dus = f32[1,8,8] bitcast(hero)
+      dus = f32[4,8,8] dynamic-update-slice(buf, bc_dus, ivar, c0, c0)
+      new_accum = f32[8,8] add(accum, hero)
+      c1 = s32[] constant(1)
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], f32[4,8,8], f32[8,8]) tuple(next_ivar, dus, new_accum)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      buf = f32[4,8,8] parameter(0)
+      accum = f32[8,8] parameter(1)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[8,8]) tuple(c0, buf, accum)
+      ROOT while = (s32[], f32[4,8,8], f32[8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = true;
+  const char* expected = R"(
+    ; CHECK-NOT: dynamic_slice_fusion
+    ; CHECK:     body
+    ; CHECK:       dynamic-update-slice(
+  )";
+  RunAndFilecheckHloRewrite(hlo_non_gte_tuple_user,
+                            MakePipeline(std::move(opts)), expected);
+
+  const char* hlo_reshape_to_root = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[8,8], f32[64]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      buf = f32[4,8,8] get-tuple-element(p0), index=1
+      accum = f32[8,8] get-tuple-element(p0), index=2
+      c0 = s32[] constant(0)
+      hero = f32[8,8] custom-call(accum), custom_call_target="fake_target"
+      bc_dus = f32[1,8,8] bitcast(hero)
+      dus = f32[4,8,8] dynamic-update-slice(buf, bc_dus, ivar, c0, c0)
+      reshaped = f32[64] reshape(hero)
+      c1 = s32[] constant(1)
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], f32[4,8,8], f32[8,8], f32[64]) tuple(next_ivar, dus, accum, reshaped)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[8,8], f32[64]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      buf = f32[4,8,8] parameter(0)
+      accum = f32[8,8] parameter(1)
+      flat = f32[64] parameter(2)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[8,8], f32[64]) tuple(c0, buf, accum, flat)
+      ROOT while = (s32[], f32[4,8,8], f32[8,8], f32[64]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+  Options opts_reshape = DefaultOptions();
+  opts_reshape.redirect_multi_user_dus = true;
+  RunAndFilecheckHloRewrite(hlo_reshape_to_root,
+                            MakePipeline(std::move(opts_reshape)), expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       RedirectMultiUserDusSkipsCycleDuplicateAndInPlaceFusionConsumers) {
+  const char* expected = R"(
+    ; CHECK-NOT: dynamic_slice_fusion
+    ; CHECK:     body
+    ; CHECK:       dynamic-update-slice(
+  )";
+
+  // Case 1: Cycle guard (other user feeds a start index of DUS).
+  const char* hlo_cycle = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      buf = f32[4,8,8] get-tuple-element(p0), index=1
+      accum = f32[8,8] get-tuple-element(p0), index=2
+      c0 = s32[] constant(0)
+      hero = f32[8,8] custom-call(accum), custom_call_target="fake_target"
+      sl = f32[1,1] slice(hero), slice={[0:1], [0:1]}
+      sl_s = f32[] reshape(sl)
+      idx = s32[] convert(sl_s)
+      bc_dus = f32[1,8,8] bitcast(hero)
+      dus = f32[4,8,8] dynamic-update-slice(buf, bc_dus, ivar, idx, c0)
+      c1 = s32[] constant(1)
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], f32[4,8,8], f32[8,8]) tuple(next_ivar, dus, accum)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      buf = f32[4,8,8] parameter(0)
+      accum = f32[8,8] parameter(1)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[8,8]) tuple(c0, buf, accum)
+      ROOT while = (s32[], f32[4,8,8], f32[8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+  Options opts1 = DefaultOptions();
+  opts1.redirect_multi_user_dus = true;
+  RunAndFilecheckHloRewrite(hlo_cycle, MakePipeline(std::move(opts1)),
+                            expected);
+
+  // Case 2: In-place kLoop fusion consumer mutating via DUS.
+  const char* hlo_inplace_dus_fusion = R"(
+    HloModule test
+
+    inplace_dus {
+      target = f32[8,8] parameter(0)
+      upd = f32[1,8] parameter(1)
+      c0 = s32[] constant(0)
+      ROOT out = f32[8,8] dynamic-update-slice(target, upd, c0, c0)
+    }
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[8,8], f32[1,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      buf = f32[4,8,8] get-tuple-element(p0), index=1
+      accum = f32[8,8] get-tuple-element(p0), index=2
+      upd = f32[1,8] get-tuple-element(p0), index=3
+      c0 = s32[] constant(0)
+      hero = f32[8,8] custom-call(accum), custom_call_target="fake_target"
+      bc_dus = f32[1,8,8] bitcast(hero)
+      dus = f32[4,8,8] dynamic-update-slice(buf, bc_dus, ivar, c0, c0)
+      mut = f32[8,8] fusion(hero, upd), kind=kLoop, calls=inplace_dus
+      c1 = s32[] constant(1)
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], f32[4,8,8], f32[8,8], f32[1,8]) tuple(next_ivar, dus, mut, upd)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[8,8], f32[1,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      buf = f32[4,8,8] parameter(0)
+      accum = f32[8,8] parameter(1)
+      upd = f32[1,8] parameter(2)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[8,8], f32[1,8]) tuple(c0, buf, accum, upd)
+      ROOT while = (s32[], f32[4,8,8], f32[8,8], f32[1,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+  Options opts2 = DefaultOptions();
+  opts2.redirect_multi_user_dus = true;
+  RunAndFilecheckHloRewrite(hlo_inplace_dus_fusion,
+                            MakePipeline(std::move(opts2)), expected);
+
+  // Case 3: In-place kLoop fusion consumer mutating second operand of variadic
+  // scatter.
+  const char* hlo_variadic_scatter_fusion = R"(
+    HloModule test
+
+    scatter_add {
+      a = f32[] parameter(0)
+      b = f32[] parameter(1)
+      c = f32[] parameter(2)
+      d = f32[] parameter(3)
+      sum0 = f32[] add(a, c)
+      sum1 = f32[] add(b, d)
+      ROOT r = (f32[], f32[]) tuple(sum0, sum1)
+    }
+
+    inplace_scatter {
+      t0 = f32[8,8] parameter(0)
+      t1 = f32[8,8] parameter(1)
+      idx = s32[1,1] parameter(2)
+      upd0 = f32[1,8] parameter(3)
+      upd1 = f32[1,8] parameter(4)
+      ROOT s = (f32[8,8], f32[8,8]) scatter(t0, t1, idx, upd0, upd1),
+          update_window_dims={1}, inserted_window_dims={0},
+          scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+          to_apply=scatter_add
+    }
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[8,8], s32[1,1], f32[1,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      buf = f32[4,8,8] get-tuple-element(p0), index=1
+      accum = f32[8,8] get-tuple-element(p0), index=2
+      idx = s32[1,1] get-tuple-element(p0), index=3
+      upd = f32[1,8] get-tuple-element(p0), index=4
+      c0 = s32[] constant(0)
+      hero = f32[8,8] custom-call(accum), custom_call_target="fake_target"
+      bc_dus = f32[1,8,8] bitcast(hero)
+      dus = f32[4,8,8] dynamic-update-slice(buf, bc_dus, ivar, c0, c0)
+      mut_t = (f32[8,8], f32[8,8]) fusion(accum, hero, idx, upd, upd),
+          kind=kLoop, calls=inplace_scatter
+      mut = f32[8,8] get-tuple-element(mut_t), index=1
+      c1 = s32[] constant(1)
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], f32[4,8,8], f32[8,8], s32[1,1], f32[1,8]) tuple(next_ivar, dus, mut, idx, upd)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[8,8], s32[1,1], f32[1,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      buf = f32[4,8,8] parameter(0)
+      accum = f32[8,8] parameter(1)
+      idx = s32[1,1] parameter(2)
+      upd = f32[1,8] parameter(3)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[8,8], s32[1,1], f32[1,8]) tuple(c0, buf, accum, idx, upd)
+      ROOT while = (s32[], f32[4,8,8], f32[8,8], s32[1,1], f32[1,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+  Options opts3 = DefaultOptions();
+  opts3.redirect_multi_user_dus = true;
+  RunAndFilecheckHloRewrite(hlo_variadic_scatter_fusion,
+                            MakePipeline(std::move(opts3)), expected);
+
+  // Case 4: Duplicate DUS consumer (two DUS ops referencing the same hero).
+  const char* hlo_duplicate_dus = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      buf0 = f32[4,8,8] get-tuple-element(p0), index=1
+      buf1 = f32[4,8,8] get-tuple-element(p0), index=2
+      accum = f32[8,8] get-tuple-element(p0), index=3
+      c0 = s32[] constant(0)
+      hero = f32[8,8] custom-call(accum), custom_call_target="fake_target"
+      bc_dus = f32[1,8,8] bitcast(hero)
+      dus0 = f32[4,8,8] dynamic-update-slice(buf0, bc_dus, ivar, c0, c0)
+      dus1 = f32[4,8,8] dynamic-update-slice(buf1, bc_dus, ivar, c0, c0)
+      c1 = s32[] constant(1)
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], f32[4,8,8], f32[4,8,8], f32[8,8]) tuple(next_ivar, dus0, dus1, accum)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      buf0 = f32[4,8,8] parameter(0)
+      buf1 = f32[4,8,8] parameter(1)
+      accum = f32[8,8] parameter(2)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[4,8,8], f32[8,8]) tuple(c0, buf0, buf1, accum)
+      ROOT while = (s32[], f32[4,8,8], f32[4,8,8], f32[8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+  Options opts4 = DefaultOptions();
+  opts4.redirect_multi_user_dus = true;
+  RunAndFilecheckHloRewrite(hlo_duplicate_dus, MakePipeline(std::move(opts4)),
+                            expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       LookThroughSingleArrayOptBarrierFusesChainAndPreservesMultiTupleFence) {
+  // Two chained array `opt-barrier`s separated by bitcasts (exact `zero2`
+  // `fsdp_utils` + `attn_sub_block` pattern): must fuse cleanly while a
+  // multi-element tuple `opt-barrier` stays blocked.
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[8,8], f32[4,8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      w_zero2 = f32[4,8,8] get-tuple-element(p0), index=1
+      x = f32[8,8] get-tuple-element(p0), index=2
+      w_fenced = f32[4,8,8] get-tuple-element(p0), index=3
+      c0 = s32[] constant(0)
+      ds_z = f32[1,8,8] dynamic-slice(w_zero2, ivar, c0, c0),
+          dynamic_slice_sizes={1,8,8}
+      bc0 = f32[8,8] bitcast(ds_z)
+      bar0 = f32[8,8] opt-barrier(bc0)
+      bc1 = f32[1,8,8] bitcast(bar0)
+      tup1 = (f32[1,8,8]) tuple(bc1)
+      tbar1 = (f32[1,8,8]) opt-barrier(tup1)
+      gte1 = f32[1,8,8] get-tuple-element(tbar1), index=0
+      bc2 = f32[8,8] bitcast(gte1)
+      h1 = f32[8,8] custom-call(x, bc2), custom_call_target="fake_target"
+
+      ds_f = f32[1,8,8] dynamic-slice(w_fenced, ivar, c0, c0),
+          dynamic_slice_sizes={1,8,8}
+      bcf = f32[8,8] bitcast(ds_f)
+      tup2 = (f32[8,8], f32[8,8]) tuple(bcf, h1)
+      tbar2 = (f32[8,8], f32[8,8]) opt-barrier(tup2)
+      gte_f = f32[8,8] get-tuple-element(tbar2), index=0
+      gte_h = f32[8,8] get-tuple-element(tbar2), index=1
+      h2 = f32[8,8] custom-call(gte_h, gte_f), custom_call_target="fake_target"
+
+      c1 = s32[] constant(1)
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], f32[4,8,8], f32[8,8], f32[4,8,8])
+          tuple(next_ivar, w_zero2, h2, w_fenced)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[8,8], f32[4,8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      w0 = f32[4,8,8] parameter(0)
+      x = f32[8,8] parameter(1)
+      w1 = f32[4,8,8] parameter(2)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[8,8], f32[4,8,8]) tuple(c0, w0, x, w1)
+      ROOT while = (s32[], f32[4,8,8], f32[8,8], f32[4,8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.look_through_single_array_opt_barrier = true;
+  const char* expected = R"(
+    ; CHECK:     %dynamic-slice-fusion{{.*}} {
+    ; CHECK:       {{.*}} dynamic-slice(
+    ; CHECK:       ROOT {{.*}} custom-call(
+    ; CHECK:     }
+    ; CHECK:     %body
+    ; CHECK:       [[F1:%[^ ]+]] = f32[8,8]{1,0} fusion(
+    ; CHECK-SAME:    "name":"dynamic_slice_fusion"
+    ; CHECK:       %tup2 = (f32[8,8]{1,0}, f32[8,8]{1,0}) tuple(%bcf, [[F1]])
+    ; CHECK:       %tbar2 = (f32[8,8]{1,0}, f32[8,8]{1,0}) opt-barrier(%tup2)
+    ; CHECK:       %h2 = f32[8,8]{1,0} custom-call(
+  )";
+  auto check_params = [&](HloModule* module) {
+    auto* body = FindDsfBody(module);
+    ASSERT_NE(body, nullptr);
+    auto* hero = DynamicSliceFusion::FindHero(body);
+    ASSERT_NE(hero, nullptr);
+    ASSERT_OK_AND_ASSIGN(auto params,
+                         DynamicSliceFusion::ResolveParameters(hero));
+    ASSERT_EQ(params.size(), 2);
+    EXPECT_FALSE(params[0].slice_config.has_value());
+    EXPECT_TRUE(params[1].slice_config.has_value());
+  };
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected,
+                            check_params);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       AllowAncestorCarryUsersFusesRegion8ResidualTapeDus) {
+  // Mirrors `region_8` `x_f32`: early hero (`h_read`) reads slot `i` of `tape`
+  // via `dynamic-slice`, late hero (`h_write`) computes new slice, writes
+  // slot `i+1` into `tape` via `dynamic-update-slice` AND forwards it to
+  // read-only `h_me`. Also verifies CopyInsertion keeps `tape` in-place.
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[5,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      tape = f32[5,8,8] get-tuple-element(p0), index=1
+      me_cap = f32[8,8] get-tuple-element(p0), index=2
+      c0 = s32[] constant(0)
+      c1 = s32[] constant(1)
+      rd_slice = f32[1,8,8] dynamic-slice(tape, ivar, c0, c0),
+          dynamic_slice_sizes={1,8,8}
+      rd_bc = f32[8,8] bitcast(rd_slice)
+      h_read = f32[8,8] custom-call(rd_bc), custom_call_target="fake_target"
+      h_write = (f32[8,8], s8[128]) custom-call(h_read),
+          custom_call_target="fake_target"
+      out0 = f32[8,8] get-tuple-element(h_write), index=0
+      bc_upd = f32[1,8,8] bitcast(out0)
+      next_ivar = s32[] add(ivar, c1)
+      dus = f32[5,8,8] dynamic-update-slice(tape, bc_upd, next_ivar, c0, c0)
+      h_me = f32[8,8] custom-call(out0, me_cap),
+          custom_call_target="fake_target",
+          output_to_operand_aliasing={{}: (1, {})}
+      ROOT result = (s32[], f32[5,8,8], f32[8,8]) tuple(next_ivar, dus, h_me)
+    }
+
+    condition {
+      p0 = (s32[], f32[5,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      tape = f32[5,8,8] parameter(0)
+      me_cap = f32[8,8] parameter(1)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[5,8,8], f32[8,8]) tuple(c0, tape, me_cap)
+      ROOT while = (s32[], f32[5,8,8], f32[8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = true;
+  opts.allow_ancestor_carry_users = true;
+  const char* expected = R"(
+    ; CHECK:     %body
+    ; CHECK:       [[F_RD:%[^ ]+]] = f32[8,8]{1,0} fusion(%tape,
+    ; CHECK-SAME:    "name":"dynamic_slice_fusion"
+    ; CHECK:       [[F_WR:%[^ ]+]] = (f32[5,8,8]{2,1,0}, s8[128]{0}) fusion([[F_RD]], %tape,
+    ; CHECK-SAME:    "name":"dynamic_slice_fusion"
+    ; CHECK:       [[G_WR:%[^ ]+]] = f32[5,8,8]{2,1,0} get-tuple-element([[F_WR]]), index=0
+    ; CHECK:       [[F_ME:%[^ ]+]] = f32[8,8]{1,0} fusion([[G_WR]],
+    ; CHECK-SAME:    "name":"dynamic_slice_fusion"
+    ; CHECK-NOT:   dynamic-update-slice(
+  )";
+  auto check_no_tape_copy = [&](HloModule* module) {
+    GpuAliasInfo alias_info(se::DeviceDescription{});
+    CopyInsertion copy_insertion(&alias_info);
+    ASSERT_OK(copy_insertion.Run(module).status());
+    const HloComputation* body_comp = module->GetComputationWithName("body");
+    ASSERT_NE(body_comp, nullptr);
+    for (const HloInstruction* instr : body_comp->instructions()) {
+      if (instr->opcode() == HloOpcode::kCopy) {
+        EXPECT_NE(instr->shape().dimensions().size(), 3)
+            << "Unexpected copy of full 3D tape: " << instr->ToString();
+      }
+    }
+  };
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected,
+                            check_no_tape_copy);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       AllowAncestorCarryUsersRejectsNonAncestorUser) {
+  // Independent slice of `tape` NOT preceding `hero` must NOT be bypassed.
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[5,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      tape = f32[5,8,8] get-tuple-element(p0), index=1
+      x = f32[8,8] get-tuple-element(p0), index=2
+      c0 = s32[] constant(0)
+      c1 = s32[] constant(1)
+      hero = f32[8,8] custom-call(x), custom_call_target="fake_target"
+      bc_upd = f32[1,8,8] bitcast(hero)
+      next_ivar = s32[] add(ivar, c1)
+      dus = f32[5,8,8] dynamic-update-slice(tape, bc_upd, next_ivar, c0, c0)
+      other_rd = f32[1,8,8] dynamic-slice(tape, ivar, c0, c0),
+          dynamic_slice_sizes={1,8,8}
+      other_bc = f32[8,8] bitcast(other_rd)
+      y = f32[8,8] add(hero, other_bc)
+      ROOT result = (s32[], f32[5,8,8], f32[8,8]) tuple(next_ivar, dus, y)
+    }
+
+    condition {
+      p0 = (s32[], f32[5,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      tape = f32[5,8,8] parameter(0)
+      x = f32[8,8] parameter(1)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[5,8,8], f32[8,8]) tuple(c0, tape, x)
+      ROOT while = (s32[], f32[5,8,8], f32[8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = true;
+  opts.allow_ancestor_carry_users = true;
+  const char* expected = R"(
+    ; CHECK-NOT: dynamic_slice_fusion
+    ; CHECK:     body
+    ; CHECK:       dynamic-update-slice(
+  )";
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       RedirectWhileLastSliceOutputsFusesKvCarryDus) {
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      kv_tape = f32[4,8,8] get-tuple-element(p0), index=1
+      x = f32[8,8] get-tuple-element(p0), index=3
+      c0 = s32[] constant(0)
+      c1 = s32[] constant(1)
+      prod = (f32[8,8], s8[128]) custom-call(x),
+          custom_call_target="fake_target"
+      k = f32[8,8] get-tuple-element(prod), index=0
+      k_bc_tape = f32[1,8,8] bitcast(k)
+      dus = f32[4,8,8] dynamic-update-slice(kv_tape, k_bc_tape, ivar, c0, c0)
+      k_bc_out = f32[8,8] bitcast(k)
+      next_x = f32[8,8] custom-call(k), custom_call_target="fake_target"
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], f32[4,8,8], f32[8,8], f32[8,8])
+          tuple(next_ivar, dus, k_bc_out, next_x)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      kv_tape = f32[4,8,8] parameter(0)
+      kv_init = f32[8,8] parameter(1)
+      x = f32[8,8] parameter(2)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[8,8], f32[8,8])
+          tuple(c0, kv_tape, kv_init, x)
+      w = (s32[], f32[4,8,8], f32[8,8], f32[8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+      out_tape = f32[4,8,8] get-tuple-element(w), index=1
+      out_last_k = f32[8,8] get-tuple-element(w), index=2
+      ROOT res = (f32[4,8,8], f32[8,8]) tuple(out_tape, out_last_k)
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = true;
+  opts.redirect_while_last_slice_outputs = true;
+  const char* expected = R"(
+    ; CHECK:     %body.clone (p0{{[^:]*}}: (s32[], f32[4,8,8], f32[8,8]))
+    ; CHECK:       fusion(
+    ; CHECK-SAME:    "name":"dynamic_slice_fusion"
+    ; CHECK-NOT:   dynamic-update-slice(
+    ; CHECK:     ENTRY %main
+    ; CHECK:       [[W:%[^ ]+]] = (s32[], f32[4,8,8]{2,1,0}, f32[8,8]{1,0}) while(
+    ; CHECK:       "known_induction_variable":{"tuple_index":"0"}
+    ; CHECK:       %out_tape = f32[4,8,8]{2,1,0} get-tuple-element(%tuple.{{[0-9]+}}), index=1
+    ; CHECK:       [[SL:%[^ ]+]] = f32[1,8,8]{2,1,0} slice(%out_tape), slice={[3:4], [0:8], [0:8]}
+    ; CHECK:       [[BC:%[^ ]+]] = f32[8,8]{1,0} bitcast([[SL]])
+    ; CHECK:       ROOT {{.*}} tuple(%out_tape, [[BC]])
+  )";
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       RedirectWhileLastSliceOutputsSkipsReadCarrySlot) {
+  // When the loop body reads carry slot 2 (`prev_k`), it MUST NOT be
+  // redirected to post-loop slicing of the DUS tape.
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      kv_tape = f32[4,8,8] get-tuple-element(p0), index=1
+      prev_k = f32[8,8] get-tuple-element(p0), index=2
+      x = f32[8,8] get-tuple-element(p0), index=3
+      c0 = s32[] constant(0)
+      c1 = s32[] constant(1)
+      prod = (f32[8,8], s8[128]) custom-call(x, prev_k),
+          custom_call_target="fake_target"
+      k = f32[8,8] get-tuple-element(prod), index=0
+      k_bc_tape = f32[1,8,8] bitcast(k)
+      dus = f32[4,8,8] dynamic-update-slice(kv_tape, k_bc_tape, ivar, c0, c0)
+      k_bc_out = f32[8,8] bitcast(k)
+      next_x = f32[8,8] custom-call(k), custom_call_target="fake_target"
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], f32[4,8,8], f32[8,8], f32[8,8])
+          tuple(next_ivar, dus, k_bc_out, next_x)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      kv_tape = f32[4,8,8] parameter(0)
+      kv_init = f32[8,8] parameter(1)
+      x = f32[8,8] parameter(2)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[8,8], f32[8,8])
+          tuple(c0, kv_tape, kv_init, x)
+      w = (s32[], f32[4,8,8], f32[8,8], f32[8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+      out_tape = f32[4,8,8] get-tuple-element(w), index=1
+      out_last_k = f32[8,8] get-tuple-element(w), index=2
+      ROOT res = (f32[4,8,8], f32[8,8]) tuple(out_tape, out_last_k)
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = true;
+  opts.redirect_while_last_slice_outputs = true;
+  const char* expected = R"(
+    ; CHECK:     %body
+    ; CHECK:       dynamic-update-slice(
+    ; CHECK:     ENTRY %main
+    ; CHECK:       %out_tape = f32[4,8,8]{2,1,0} get-tuple-element(%w), index=1
+    ; CHECK:       %out_last_k = f32[8,8]{1,0} get-tuple-element(%w), index=2
+    ; CHECK:       ROOT %res = {{.*}} tuple(%out_tape, %out_last_k)
+  )";
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       RedirectWhileLastSliceOutputsRejectsTransposedUpdateLayout) {
+  // When `upd` has a different physical layout than `tape[last_iv:last_iv+1]`,
+  // `dynamic-update-slice` performs a physical transpose. Redirecting to a
+  // post-loop `slice` + `bitcast` would silently return transposed bytes and
+  // MUST be rejected. Use a 512-byte (256-byte-aligned) slice with explicit
+  // `dynamic_slice_config` so the test reaches the physical layout check
+  // rather than exiting early in alignment/annotation checks.
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[4,8,16]{2,1,0}, f32[16,8]{1,0}, f32[16,8]{1,0}) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      kv_tape = f32[4,8,16]{2,1,0} get-tuple-element(p0), index=1
+      x = f32[16,8]{1,0} get-tuple-element(p0), index=3
+      c0 = s32[] constant(0)
+      c1 = s32[] constant(1)
+      k = f32[16,8]{1,0} custom-call(x), custom_call_target="fake_target"
+      k_bc_trans = f32[1,8,16]{1,2,0} bitcast(k)
+      dus = f32[4,8,16]{2,1,0} dynamic-update-slice(kv_tape, k_bc_trans, ivar, c0, c0)
+      next_x = f32[16,8]{1,0} custom-call(k), custom_call_target="fake_target"
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], f32[4,8,16]{2,1,0}, f32[16,8]{1,0}, f32[16,8]{1,0})
+          tuple(next_ivar, dus, k, next_x)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,16]{2,1,0}, f32[16,8]{1,0}, f32[16,8]{1,0}) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      kv_tape = f32[4,8,16]{2,1,0} parameter(0)
+      kv_init = f32[16,8]{1,0} parameter(1)
+      x = f32[16,8]{1,0} parameter(2)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,16]{2,1,0}, f32[16,8]{1,0}, f32[16,8]{1,0})
+          tuple(c0, kv_tape, kv_init, x)
+      w = (s32[], f32[4,8,16]{2,1,0}, f32[16,8]{1,0}, f32[16,8]{1,0}) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+      out_tape = f32[4,8,16]{2,1,0} get-tuple-element(w), index=1
+      out_last_k = f32[16,8]{1,0} get-tuple-element(w), index=2
+      ROOT res = (f32[4,8,16]{2,1,0}, f32[16,8]{1,0}) tuple(out_tape, out_last_k)
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = true;
+  opts.redirect_while_last_slice_outputs = true;
+  const char* expected = R"(
+    ; CHECK:     %body
+    ; CHECK:       dynamic-update-slice({{.*}}dynamic_slice_config
+    ; CHECK:     ENTRY %main
+    ; CHECK-NOT:   while_last_slice
+    ; CHECK:       %out_last_k = f32[16,8]{1,0} get-tuple-element(%w), index=2
+  )";
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       AllowAncestorCarryUsersRejectsSharedBitcastWithLateUser) {
+  // A bitcast of an earlier slice of `tape` that feeds BOTH `hero` AND a late
+  // non-ancestor user must NOT be accepted as a safe read-only carry user.
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[5,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      tape = f32[5,8,8] get-tuple-element(p0), index=1
+      c0 = s32[] constant(0)
+      c1 = s32[] constant(1)
+      sl = f32[1,8,8] dynamic-slice(tape, ivar, c0, c0),
+          dynamic_slice_sizes={1,8,8}
+      bc = f32[8,8] bitcast(sl)
+      prod = f32[8,8] custom-call(bc), custom_call_target="fake_target"
+      prod_bc = f32[1,8,8] bitcast(prod)
+      next_ivar = s32[] add(ivar, c1)
+      dus = f32[5,8,8] dynamic-update-slice(tape, prod_bc, next_ivar, c0, c0)
+      late_read = f32[8,8] add(bc, prod)
+      ROOT res = (s32[], f32[5,8,8], f32[8,8]) tuple(next_ivar, dus, late_read)
+    }
+
+    condition {
+      p0 = (s32[], f32[5,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      tape = f32[5,8,8] parameter(0)
+      x = f32[8,8] parameter(1)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[5,8,8], f32[8,8]) tuple(c0, tape, x)
+      ROOT while = (s32[], f32[5,8,8], f32[8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = true;
+  opts.allow_ancestor_carry_users = true;
+  const char* expected = R"(
+    ; CHECK:     %body
+    ; CHECK:       dynamic-update-slice(
+  )";
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       AllowAncestorCarryUsersDropsSelfAliasingDusOnNonAliasedHero) {
+  // Non-aliased hero directly reading `sl = dynamic-slice(tape)` and writing
+  // `dus = dynamic-update-slice(tape, hero)`:
+  // `FilterAliasedParametersAndResults` must drop `dus` so the hero never reads
+  // and writes `tape` concurrently inside the same `dynamic_slice_fusion`.
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[5,8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      tape = f32[5,8,8] get-tuple-element(p0), index=1
+      c0 = s32[] constant(0)
+      c1 = s32[] constant(1)
+      sl = f32[1,8,8] dynamic-slice(tape, ivar, c0, c0),
+          dynamic_slice_sizes={1,8,8}
+      bc = f32[8,8] bitcast(sl)
+      hero = f32[8,8] custom-call(bc), custom_call_target="fake_target"
+      hero_bc = f32[1,8,8] bitcast(hero)
+      next_ivar = s32[] add(ivar, c1)
+      dus = f32[5,8,8] dynamic-update-slice(tape, hero_bc, next_ivar, c0, c0)
+      ROOT res = (s32[], f32[5,8,8]) tuple(next_ivar, dus)
+    }
+
+    condition {
+      p0 = (s32[], f32[5,8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      tape = f32[5,8,8] parameter(0)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[5,8,8]) tuple(c0, tape)
+      ROOT while = (s32[], f32[5,8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = true;
+  opts.allow_ancestor_carry_users = true;
+  const char* expected = R"(
+    ; CHECK:     %body
+    ; CHECK:       dynamic-update-slice(
+  )";
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       RedirectWhileLastSliceOutputsSkipsS8Wraparound) {
+  // An `s8` induction variable with `trip_count=129` overflows past 127 and
+  // wraps negative (`-128`), so static `slice` at `128` must NOT replace it.
+  // Use a 256-byte-aligned `f32[1,64]` slice and explicit
+  // `dynamic_slice_config` running `DynamicSliceFusionRewriterV2` directly so
+  // the rejection is strictly exercised by `MaxRepresentableNonNegativeIv` (not
+  // alignment or `DynamicSliceAnnotator`). Also verify `trip_count=128`
+  // (`last_iv == 127`) redirects positively on the identical module.
+  auto make_hlo = [](absl::string_view trip_count) {
+    return absl::StrReplaceAll(
+        R"(
+    HloModule test
+
+    body {
+      p0 = (s8[], f32[200,64], f32[64]) parameter(0)
+      ivar = s8[] get-tuple-element(p0), index=0
+      tape = f32[200,64] get-tuple-element(p0), index=1
+      c0 = s8[] constant(0)
+      c1 = s8[] constant(1)
+      u = f32[64] custom-call(), custom_call_target="fake_target"
+      ub = f32[1,64] bitcast(u)
+      dus = f32[200,64] dynamic-update-slice(tape, ub, ivar, c0),
+          backend_config={"dynamic_slice_config":{
+              "loop_index":"0",
+              "linear":{"byte_offset":"0","byte_stride":"256"}}}
+      next_ivar = s8[] add(ivar, c1)
+      ROOT res = (s8[], f32[200,64], f32[64]) tuple(next_ivar, dus, u)
+    }
+
+    condition {
+      p0 = (s8[], f32[200,64], f32[64]) parameter(0)
+      ivar = s8[] get-tuple-element(p0), index=0
+      lim = s8[] constant(127)
+      ROOT cmp = pred[] compare(ivar, lim), direction=LT
+    }
+
+    ENTRY main {
+      tape = f32[200,64] parameter(0)
+      carry = f32[64] parameter(1)
+      c0 = s8[] constant(0)
+      init = (s8[], f32[200,64], f32[64]) tuple(c0, tape, carry)
+      w = (s8[], f32[200,64], f32[64]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"$N"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+      out_t = f32[200,64] get-tuple-element(w), index=1
+      out_last = f32[64] get-tuple-element(w), index=2
+      ROOT r = (f32[200,64], f32[64]) tuple(out_t, out_last)
+    }
+  )",
+        {{"$N", trip_count}});
+  };
+
+  Options opts_wrap = DefaultOptions();
+  opts_wrap.redirect_multi_user_dus = true;
+  opts_wrap.redirect_while_last_slice_outputs = true;
+  RunAndFilecheckHloRewrite(
+      make_hlo("129"),
+      DynamicSliceFusionRewriterV2(platform_id(), std::move(opts_wrap)),
+      std::nullopt);
+
+  Options opts_ok = DefaultOptions();
+  opts_ok.redirect_multi_user_dus = true;
+  opts_ok.redirect_while_last_slice_outputs = true;
+  const char* expected_ok = R"(
+    ; CHECK:     ENTRY %main
+    ; CHECK:       %while_last_slice = f32[1,64]{1,0} slice({{.*}}), slice={[127:128], [0:64]}
+  )";
+  RunAndFilecheckHloRewrite(
+      make_hlo("128"),
+      DynamicSliceFusionRewriterV2(platform_id(), std::move(opts_ok)),
+      expected_ok);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       RedirectWhileLastSliceOutputsAvoidsControlDependentTapeGteCycle) {
+  // `out_t` has a control-predecessor on `use_c`, which reads `out_c`.
+  // Reusing `out_t` directly for `slice(out_t)` would create the illegal cycle
+  // `use_c -> bitcast -> slice -> out_t -(ctrl)-> use_c`. The pass must create
+  // a fresh dependency-free `get-tuple-element(w), index=1` instead.
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      tape = f32[4,8,8] get-tuple-element(p0), index=1
+      c0 = s32[] constant(0)
+      c1 = s32[] constant(1)
+      u = f32[8,8] custom-call(), custom_call_target="fake_target"
+      ub = f32[1,8,8] bitcast(u)
+      dus = f32[4,8,8] dynamic-update-slice(tape, ub, ivar, c0, c0)
+      next_ivar = s32[] add(ivar, c1)
+      ROOT res = (s32[], f32[4,8,8], f32[8,8]) tuple(next_ivar, dus, u)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      tape = f32[4,8,8] parameter(0)
+      carry = f32[8,8] parameter(1)
+      x = f32[8,8] parameter(2)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[8,8]) tuple(c0, tape, carry)
+      w = (s32[], f32[4,8,8], f32[8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+      out_c = f32[8,8] get-tuple-element(w), index=2
+      use_c = f32[8,8] add(out_c, x)
+      out_t = f32[4,8,8] get-tuple-element(w), index=1, control-predecessors={use_c}
+      ROOT r = (f32[4,8,8], f32[8,8]) tuple(out_t, use_c)
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = true;
+  opts.redirect_while_last_slice_outputs = true;
+  const char* expected = R"(
+    ; CHECK:     ENTRY %main
+    ; CHECK:       %while_last_slice = f32[1,8,8]{2,1,0} slice({{.*}}), slice={[3:4], [0:8], [0:8]}
+    ; CHECK:       %bitcast = f32[8,8]{1,0} bitcast(%while_last_slice)
+    ; CHECK:       %use_c = f32[8,8]{1,0} add(%bitcast, %x)
+  )";
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       RedirectWhileLastSliceOutputsChecksTiledDim0AcrossControlDepTapeGte) {
+  // Even when an existing `slot_t` GTE is skipped for reuse due to a control
+  // predecessor, its dim-0 tiled sharding must still block the rewrite.
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      tape = f32[4,8,8] get-tuple-element(p0), index=1
+      c0 = s32[] constant(0)
+      c1 = s32[] constant(1)
+      u = f32[8,8] custom-call(), custom_call_target="fake_target"
+      ub = f32[1,8,8] bitcast(u)
+      dus = f32[4,8,8] dynamic-update-slice(tape, ub, ivar, c0, c0)
+      next_ivar = s32[] add(ivar, c1)
+      ROOT res = (s32[], f32[4,8,8], f32[8,8]) tuple(next_ivar, dus, u)
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      tape = f32[4,8,8] parameter(0)
+      carry = f32[8,8] parameter(1)
+      x = f32[8,8] parameter(2)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[8,8]) tuple(c0, tape, carry)
+      w = (s32[], f32[4,8,8], f32[8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+      out_c = f32[8,8] get-tuple-element(w), index=2
+      use_c = f32[8,8] add(out_c, x)
+      out_t = f32[4,8,8] get-tuple-element(w), index=1,
+          sharding={devices=[2,1,1]<=[2]}, control-predecessors={use_c}
+      ROOT r = (f32[4,8,8], f32[8,8]) tuple(out_t, use_c)
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = true;
+  opts.redirect_while_last_slice_outputs = true;
+  const char* expected = R"(
+    ; CHECK:     ENTRY %main
+    ; CHECK-NOT:   while_last_slice
+    ; CHECK:       %out_c = f32[8,8]{1,0} get-tuple-element(%w), index=2
+  )";
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       AllowAncestorCarryUsersDropsSelfAliasingDusOnTupleHero) {
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[5,8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      tape = f32[5,8,8] get-tuple-element(p0), index=1
+      c0 = s32[] constant(0)
+      c1 = s32[] constant(1)
+      sl = f32[1,8,8] dynamic-slice(tape, ivar, c0, c0),
+          dynamic_slice_sizes={1,8,8}
+      bc = f32[8,8] bitcast(sl)
+      hero = (f32[8,8], s8[128]) custom-call(bc),
+          custom_call_target="fake_target"
+      out0 = f32[8,8] get-tuple-element(hero), index=0
+      out0_bc = f32[1,8,8] bitcast(out0)
+      next_ivar = s32[] add(ivar, c1)
+      dus = f32[5,8,8] dynamic-update-slice(tape, out0_bc, next_ivar, c0, c0)
+      ROOT res = (s32[], f32[5,8,8]) tuple(next_ivar, dus)
+    }
+
+    condition {
+      p0 = (s32[], f32[5,8,8]) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      tape = f32[5,8,8] parameter(0)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[5,8,8]) tuple(c0, tape)
+      ROOT while = (s32[], f32[5,8,8]) while(init),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = true;
+  opts.allow_ancestor_carry_users = true;
+  const char* expected = R"(
+    ; CHECK:     %body
+    ; CHECK:       dynamic-update-slice(
+  )";
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       LookThroughSingleArrayOptBarrierRespectsTupleControlDep) {
+  const char* hlo = R"(
+    HloModule test
+
+    ENTRY main {
+      p = f32[4,8,8] parameter(0)
+      c0 = s32[] constant(0)
+      sl = f32[1,8,8] dynamic-slice(p, c0, c0, c0),
+          dynamic_slice_sizes={1,8,8}
+      side = f32[8,8] custom-call(), custom_call_target="side_effect",
+          custom_call_has_side_effect=true
+      t = (f32[1,8,8]) tuple(sl), control-predecessors={side}
+      bar = (f32[1,8,8]) opt-barrier(t)
+      g = f32[1,8,8] get-tuple-element(bar), index=0
+      bc = f32[8,8] bitcast(g)
+      ROOT hero = f32[8,8] custom-call(bc), custom_call_target="fake_target"
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.look_through_single_array_opt_barrier = true;
+  const char* expected = R"(
+    ; CHECK-NOT: dynamic_slice_fusion
+    ; CHECK:     opt-barrier(
+  )";
+  RunAndFilecheckHloRewrite(hlo, MakePipeline(std::move(opts)), expected);
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test,
+       RedirectWhileLastSliceOutputsPreservesShardingWithoutPruning) {
+  const char* hlo = R"(
+    HloModule test
+
+    body {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0),
+          sharding={{replicated}, {replicated}, {replicated}}
+      ivar = s32[] get-tuple-element(p0), index=0, sharding={replicated}
+      tape = f32[4,8,8] get-tuple-element(p0), index=1, sharding={replicated}
+      c0 = s32[] constant(0)
+      c1 = s32[] constant(1)
+      cf0 = f32[] constant(0.0)
+      next_ivar = s32[] add(ivar, c1)
+      val = f32[8,8] broadcast(cf0), dimensions={}
+      val_3d = f32[1,8,8] bitcast(val)
+      dus = f32[4,8,8] dynamic-update-slice(tape, val_3d, ivar, c0, c0),
+          backend_config={"dynamic_slice_config":{"loop_index":"0",
+              "linear":{"byte_offset":"0","byte_stride":"256"}}}
+      ROOT out = (s32[], f32[4,8,8], f32[8,8]) tuple(next_ivar, dus, val),
+          sharding={{replicated}, {replicated}, {replicated}}
+    }
+
+    condition {
+      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0),
+          sharding={{replicated}, {replicated}, {replicated}}
+      ivar = s32[] get-tuple-element(p0), index=0
+      c4 = s32[] constant(4)
+      ROOT cmp = pred[] compare(ivar, c4), direction=LT
+    }
+
+    ENTRY main {
+      tape = f32[4,8,8] parameter(0)
+      last = f32[8,8] parameter(1)
+      c0 = s32[] constant(0)
+      init = (s32[], f32[4,8,8], f32[8,8]) tuple(c0, tape, last),
+          sharding={{replicated}, {replicated}, {replicated}}
+      w = (s32[], f32[4,8,8], f32[8,8]) while(init),
+          condition=condition, body=body,
+          sharding={{replicated}, {replicated}, {replicated}},
+          backend_config={"known_trip_count":{"n":"4"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+      out_t = f32[4,8,8] get-tuple-element(w), index=1, sharding={replicated}
+      out_last = f32[8,8] get-tuple-element(w), index=2, sharding={replicated}
+      ROOT r = (f32[4,8,8], f32[8,8]) tuple(out_t, out_last)
+    }
+  )";
+
+  Options opts = DefaultOptions();
+  opts.redirect_multi_user_dus = true;
+  opts.redirect_while_last_slice_outputs = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       MakePipeline(std::move(opts)).Run(module.get()));
+  EXPECT_TRUE(changed);
+  const HloInstruction* while_op =
+      module->entry_computation()->GetInstructionWithName("w");
+  ASSERT_NE(while_op, nullptr);
+  EXPECT_TRUE(while_op->has_sharding()) << module->ToString();
+  EXPECT_EQ(while_op->shape().tuple_shapes().size(), 3);
 }
 
 }  // namespace
