@@ -18,6 +18,8 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -3566,6 +3568,25 @@ ENTRY main {
   EXPECT_FALSE(result.ok());
 }
 
+TEST_F(HloParserTest, ScanOutputElementRankOutOfRange) {
+  const std::string original = R"(HloModule m
+body {
+  x = f32[2] parameter(0)
+  c = f32[] parameter(1)
+  ROOT t = (f32[], f32[]) tuple(c, c)
+}
+ENTRY main {
+  input = f32[2,4] parameter(0)
+  init = f32[] parameter(1)
+  ROOT scan = scan(input, init), dimensions={1}, num_carries=1, to_apply=body
+})";
+  EXPECT_THAT(
+      ParseAndReturnUnverifiedModule(original),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("scan dimension 1 is out of range for output element "
+                         "of rank 0")));
+}
+
 TEST_F(HloParserTest, RecvNonTupleShape) {
   const std::string original = R"(HloModule m
 ENTRY e {
@@ -4244,6 +4265,55 @@ ENTRY %NanPayload () -> f8e4m3b11fnuz[1] {
 )";
   ExpectHasSubstr(ParseAndReturnUnverifiedModule(original).status().message(),
                   "tries to set NaN payload 0x1");
+}
+
+TEST_F(HloParserTest, ComplexNanAndPayload) {
+  const std::string original =
+      R"(HloModule ComplexNan_module, entry_computation_layout={()->c64[3]{0}}
+
+ENTRY %ComplexNan () -> c64[3] {
+  ROOT %constant = c64[3]{0} constant({(nan, 2), (2, -nan), (-nan(0x123), nan(0x45))})
+}
+
+)";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_EQ(absl::OkStatus(), result.status());
+  EXPECT_EQ(result.value()->ToString(HloPrintOptions()), original);
+
+  const Literal& lit =
+      result.value()->entry_computation()->root_instruction()->literal();
+  auto elem0 = lit.Get<std::complex<float>>({0});
+  EXPECT_TRUE(std::isnan(elem0.real()));
+  EXPECT_EQ(elem0.imag(), 2.0f);
+  auto elem1 = lit.Get<std::complex<float>>({1});
+  EXPECT_EQ(elem1.real(), 2.0f);
+  EXPECT_TRUE(std::isnan(elem1.imag()));
+  EXPECT_TRUE(std::signbit(elem1.imag()));
+
+  const std::string original_c128 =
+      R"(HloModule Complex128Nan_module, entry_computation_layout={()->c128[2]{0}}
+
+ENTRY %Complex128Nan () -> c128[2] {
+  ROOT %constant = c128[2]{0} constant({(nan, 2), (2, -nan(0x123))})
+}
+
+)";
+  auto c128_result = ParseAndReturnUnverifiedModule(original_c128);
+  EXPECT_EQ(absl::OkStatus(), c128_result.status());
+  EXPECT_EQ(c128_result.value()->ToString(HloPrintOptions()), original_c128);
+}
+
+TEST_F(HloParserTest, InvalidComplexImagNanPayload) {
+  const std::string original =
+      R"(HloModule InvalidComplexImagNanPayload_module, entry_computation_layout={()->c64[1]{0}}
+
+ENTRY %NanPayload () -> c64[1] {
+  ROOT %constant = c64[1]{0} constant({(2, nan(0x800000))})
+}
+
+)";
+  ExpectHasSubstr(ParseAndReturnUnverifiedModule(original).status().message(),
+                  "tries to set NaN payload 0x800000");
 }
 
 TEST_F(HloParserTest, AttributesAnyOrder) {
@@ -7809,6 +7879,35 @@ ENTRY %main (lhs: f8e4m3fn[128,256], rhs: f8e4m3fn[64,128], lhs_scale: f8e8m0fnu
   EXPECT_EQ(module->ToString(), hlo_string);
 
   // The proto form carries the same configs.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> from_proto,
+      HloModule::CreateFromProto(module->ToProto(), module->config()));
+  EXPECT_EQ(from_proto->ToString(), hlo_string);
+}
+
+TEST_F(HloParserTest, DotGeneralScaleSubdimensionsRoundTrip) {
+  const char* const hlo_string =
+      R"(HloModule DotGeneralScaleSubdims, entry_computation_layout={(f8e4m3fn[2,100,100]{2,1,0}, f8e4m3fn[2,100,256]{2,0,1}, f8e8m0fnu[1,1,32,4,4]{4,3,2,1,0}, f8e8m0fnu[2,2,1,32,4,4]{5,4,3,2,1,0})->bf16[2,100,256]{2,1,0}}
+
+ENTRY %main (lhs: f8e4m3fn[2,100,100], rhs: f8e4m3fn[2,100,256], lhs_scale: f8e8m0fnu[1,1,32,4,4], rhs_scale: f8e8m0fnu[2,2,1,32,4,4]) -> bf16[2,100,256] {
+  %lhs = f8e4m3fn[2,100,100]{2,1,0} parameter(0)
+  %rhs = f8e4m3fn[2,100,256]{2,0,1} parameter(1)
+  %lhs_scale = f8e8m0fnu[1,1,32,4,4]{4,3,2,1,0} parameter(2)
+  %rhs_scale = f8e8m0fnu[2,2,1,32,4,4]{5,4,3,2,1,0} parameter(3)
+  ROOT %dot-general = bf16[2,100,256]{2,1,0} dot-general(%lhs, %rhs, %lhs_scale, %rhs_scale), lhs_batch_dims={0}, lhs_contracting_dims={2}, rhs_batch_dims={0}, rhs_contracting_dims={1}, block_scaling_config={lhs={scale_idx=2 block_sizes=2x1x32 scale_subdimensions={{},{0,3,2},{1,4}}} rhs={scale_idx=3 block_sizes=1x32x1 scale_subdimensions={{0},{2,5},{1,4,3}}}}
+}
+
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const auto& lhs_subdims =
+      root->block_scaling_config().lhs().scale_subdimensions();
+  ASSERT_EQ(lhs_subdims.size(), 3);
+  EXPECT_THAT(lhs_subdims[0].dimensions(), ::testing::IsEmpty());
+  EXPECT_THAT(lhs_subdims[1].dimensions(), ::testing::ElementsAre(0, 3, 2));
+  EXPECT_THAT(lhs_subdims[2].dimensions(), ::testing::ElementsAre(1, 4));
+  EXPECT_EQ(module->ToString(), hlo_string);
+
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<HloModule> from_proto,
       HloModule::CreateFromProto(module->ToProto(), module->config()));

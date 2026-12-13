@@ -66,6 +66,7 @@ limitations under the License.
 #include "xla/pjrt/semaphore.h"
 #include "xla/pjrt/thread_pool_async_work_runner.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/compiler.h"
 #include "xla/service/cpu/cpu_executable.h"
@@ -117,12 +118,20 @@ class PjRtCpuRawClient : public PjRtRawClient {
 
   CpuDeviceMemory::Allocator* allocator() const { return allocator_.get(); }
 
-  HostMemoryAllocator* GetHostMemoryAllocator() const override {
+  HostMemoryAllocator* GetHostMemoryAllocator() const {
     return host_memory_allocator_.get();
   }
 
-  ThreadPoolAsyncWorkRunner* async_work_runner() const override {
+  ThreadPoolAsyncWorkRunner* async_work_runner() const {
     return async_work_runner_.get();
+  }
+
+  PjRtAsyncWorkRunnerInterface* c_async_work_runner() const override {
+    return c_async_work_runner_.get();
+  }
+
+  PjRtHostMemoryAllocatorInterface* c_host_memory_allocator() const override {
+    return c_host_memory_allocator_.get();
   }
 
   ThreadPoolAsyncWorkRunner* execute_work_runner() const {
@@ -194,7 +203,7 @@ class PjRtCpuRawClient : public PjRtRawClient {
       int process_index, CompileOptions&& options);
 
   tsl::AsyncValueRef<PjRtExecutable> ToAsyncExecutable(
-      std::shared_ptr<PjRtExecutable> executable) const override;
+      PjRtExecutableRef executable) const override;
 
   std::pair<tsl::AsyncValueRef<PjRtExecutable>,
             PjRtFulfillAsyncExecutableCallback>
@@ -272,6 +281,7 @@ class PjRtCpuRawClient : public PjRtRawClient {
   // Adapter exposing `allocator_` through `HostMemoryAllocator` for swap
   // memory space chunk allocations.
   std::unique_ptr<HostMemoryAllocator> host_memory_allocator_;
+  PjRtHostMemoryAllocatorRef c_host_memory_allocator_;
 
   std::shared_ptr<cpu::CpuCollectives> collectives_;
 
@@ -306,6 +316,8 @@ class PjRtCpuRawClient : public PjRtRawClient {
 
   // A callback to customize the HloModuleConfig for each compiled module.
   std::function<void(HloModuleConfig&)> customize_hlo_module_config_;
+
+  PjRtAsyncWorkRunnerRef c_async_work_runner_;
 
   // IMPORTANT: All thread pools must be destroyed first, because thread pool
   // destruction guarantees that all scheduled tasks are completed. Otherwise,
@@ -349,6 +361,7 @@ class CpuPjRtRawLoadedExecutable : public PjRtRawLoadedExecutable {
 
   const PjRtCpuExecutable* executable_;
   std::shared_ptr<const DeviceAssignment> device_assignment_;
+  LogicalDeviceId logical_device_id_;
   size_t num_addressable_devices_;
   LocalDeviceId local_device_id_;
   GlobalDeviceId global_device_id_;

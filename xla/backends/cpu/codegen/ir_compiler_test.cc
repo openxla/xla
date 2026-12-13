@@ -357,6 +357,43 @@ TEST(IrCompilerTest, InferTargetMachineWithEmptyTriple) {
             llvm::sys::getProcessTriple());
 }
 
+TEST(IrCompilerTest, InferTargetMachinePicWhenRequested) {
+  TargetMachineOptions target_machine_options(GetDebugOptionsFromFlags());
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<llvm::TargetMachine> default_target_machine,
+      IrCompiler::InferTargetMachine(llvm::TargetOptions(),
+                                     llvm::CodeGenOptLevel::Default,
+                                     target_machine_options));
+  EXPECT_FALSE(default_target_machine->isPositionIndependent());
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<llvm::TargetMachine> pic_target_machine,
+      IrCompiler::InferTargetMachine(
+          llvm::TargetOptions(), llvm::CodeGenOptLevel::Default,
+          target_machine_options, /*msan_enabled=*/false, llvm::Reloc::PIC_,
+          llvm::CodeModel::Small));
+  EXPECT_TRUE(pic_target_machine->isPositionIndependent());
+  EXPECT_EQ(pic_target_machine->getCodeModel(), llvm::CodeModel::Small);
+}
+
+TEST(IrCompilerTest, CreatePicTargetMachineWhenRequested) {
+  IrCompiler::Options options{/*opt_level=*/llvm::CodeGenOptLevel::Default,
+                              /*optimize_for_size=*/false,
+                              TargetMachineOptions(GetDebugOptionsFromFlags())};
+  options.reloc_model = llvm::Reloc::PIC_;
+  options.code_model = llvm::CodeModel::Small;
+
+  std::unique_ptr<IrCompiler> ir_compiler =
+      IrCompiler::Create(llvm::TargetOptions(), std::move(options),
+                         IrCompiler::CompilationHooks());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<llvm::TargetMachine> target_machine,
+                       ir_compiler->build_target_machine());
+  EXPECT_TRUE(target_machine->isPositionIndependent());
+  EXPECT_EQ(target_machine->getCodeModel(), llvm::CodeModel::Small);
+}
+
 TEST(IrCompilerTest, IntrinsicsUseCpuImpliedFeatures) {
   if (!tsl::port::IsX86CPU()) {
     GTEST_SKIP() << "Test only supported on x86.";
@@ -548,7 +585,7 @@ TEST(IrCompilerTest, DoesNotContractCppGenIntrinsics) {
     GTEST_SKIP() << "CppGen intrinsics are not available.";
   }
   constexpr absl::string_view kIr = R"(
-    declare <2 x double> @xla.exp.v2f64(<2 x double>)
+    declare <4 x float> @xla.erf.v4f32(<4 x float>)
     declare <4 x float> @xla.log.v4f32(<4 x float>)
 
     define <4 x float> @caller_fp(<4 x float> %a, <4 x float> %b, <4 x float> %c) {
@@ -557,9 +594,9 @@ TEST(IrCompilerTest, DoesNotContractCppGenIntrinsics) {
       ret <4 x float> %add
     }
 
-    define <2 x double> @handwritten_intrinsic(<2 x double> %x) {
-      %r = call <2 x double> @xla.exp.v2f64(<2 x double> %x)
-      ret <2 x double> %r
+    define <4 x float> @handwritten_intrinsic(<4 x float> %x) {
+      %r = call <4 x float> @xla.erf.v4f32(<4 x float> %x)
+      ret <4 x float> %r
     }
 
     define <4 x float> @cppgen_intrinsic(<4 x float> %x) {
@@ -650,6 +687,22 @@ TEST_P(IrCompilerParameterizedTest, CrossCompileForDifferentTriples) {
   EXPECT_FALSE(static_cast<bool>((*ir_compiler)(*ir_module).takeError()));
 }
 
+TEST_P(IrCompilerParameterizedTest, InferPicTargetMachineForTriple) {
+  const std::string& triple = GetParam();
+  absl::call_once(init_once, InitializeAllLLVMTargets);
+
+  TargetMachineOptions target_machine_options(triple, /*cpu=*/"",
+                                              /*features=*/"");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<llvm::TargetMachine> target_machine,
+      IrCompiler::InferTargetMachine(
+          llvm::TargetOptions(), llvm::CodeGenOptLevel::Default,
+          target_machine_options, /*msan_enabled=*/false, llvm::Reloc::PIC_,
+          llvm::CodeModel::Small));
+  EXPECT_TRUE(target_machine->isPositionIndependent());
+  EXPECT_EQ(target_machine->getCodeModel(), llvm::CodeModel::Small);
+}
+
 INSTANTIATE_TEST_SUITE_P(IrCompilerParameterizedTestInstantiation,
                          IrCompilerParameterizedTest,
                          ::testing::Values("x86_64-grtev4-linux-gnu",
@@ -712,12 +765,15 @@ static absl::StatusOr<std::unique_ptr<llvm::Module>> CompileIr(
   return ir_module;
 }
 
-TEST(IrCompilerTest, DataFlowSanitizerInstrumentsPolynomialApproximations) {
+TEST(IrCompilerTest, DataFlowSanitizerInstrumentsIntrinsics) {
+  if (!codegen::AreCppGenIntrinsicsAvailable()) {
+    GTEST_SKIP() << "CppGen intrinsics are not available.";
+  }
   constexpr absl::string_view kExpIr = R"(
-  declare float @llvm.exp.f32(float)
+  declare float @xla.exp.f32(float)
 
   define float @test_exp(float %x) {
-    %res = call float @llvm.exp.f32(float %x)
+    %res = call float @xla.exp.f32(float %x)
     ret float %res
   }
   )";
@@ -735,7 +791,8 @@ TEST(IrCompilerTest, DataFlowSanitizerInstrumentsPolynomialApproximations) {
 
   auto ir = llvm_ir::DumpToString(ir_module.get());
   EXPECT_THAT(ir, HasSubstr("@test_exp.dfsan"));
-  EXPECT_THAT(ir, HasSubstr("fmul contract"));
+  EXPECT_THAT(ir, HasSubstr("fmul float"));
+  EXPECT_THAT(ir, Not(HasSubstr("xla.exp")));
   EXPECT_THAT(ir, ContainsRegex("store i8 %[0-9]+, ptr @__dfsan_retval_tls"));
 }
 

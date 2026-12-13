@@ -35,6 +35,7 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
@@ -52,16 +53,18 @@ limitations under the License.
 #include "xla/hlo/ir/named_sharding.h"
 #include "xla/hlo/ir/replica_group.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
+#include "xla/hlo/utils/sort_utils.h"
 #include "xla/layout.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/primitive_util.h"
-#include "xla/service/pattern_matcher.h"
 #include "xla/service/shape_inference.h"
 #include "xla/service/spmd/spmd_partitioner.h"
 #include "xla/service/spmd/spmd_partitioner_util_internal.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/shuffle.h"
+#include "xla/status_macros.h"
 #include "xla/util.h"
 #include "xla/window_util.h"
 #include "xla/xla_data.pb.h"
@@ -2156,49 +2159,8 @@ HloInstruction* HaloExchangeToPadOnLeft(PartitionedHlo& original,
 }
 
 bool IsNanSafeGt(HloComputation* comp) {
-  namespace m = match;
-  auto match_bitcast_f32 = [](int64_t parameter_number) {
-    auto param = m::Parameter(parameter_number)
-                     .WithShape(m::Shape().WithElementType(F32));
-    auto param_s32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(S32));
-    auto param_u32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(U32));
-    return m::Select(
-        m::Lt(param_s32, m::ConstantScalar(0)),
-        m::BitcastConvert(
-            m::Subtract(m::ConstantScalar(std::numeric_limits<int32_t>::max()),
-                        param_u32))
-            .WithShape(m::Shape().WithElementType(S32)),
-        param_s32);
-  };
-  auto match_bitcast_bf16 = [](int64_t parameter_number) {
-    auto param = m::Convert(m::Parameter(parameter_number)
-                                .WithShape(m::Shape().WithElementType(BF16)))
-                     .WithShape(m::Shape().WithElementType(F32));
-    auto param_s32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(S32));
-    auto param_u32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(U32));
-    return m::Select(
-        m::Lt(param_s32, m::ConstantScalar(0)),
-        m::BitcastConvert(
-            m::Subtract(m::ConstantScalar(std::numeric_limits<int32_t>::max()),
-                        param_u32))
-            .WithShape(m::Shape().WithElementType(S32)),
-        param_s32);
-  };
-  // If root instruction is kSelect and compares indices if values are equal.
-  if (comp->root_instruction()->opcode() == HloOpcode::kSelect) {
-    return Match(comp->root_instruction()->operand(2),
-                 m::Gt(match_bitcast_f32(0), match_bitcast_f32(1))) ||
-           Match(comp->root_instruction()->operand(2),
-                 m::Gt(match_bitcast_bf16(0), match_bitcast_bf16(1)));
-  }
-  return Match(comp->root_instruction(),
-               m::Gt(match_bitcast_f32(0), match_bitcast_f32(1))) ||
-         Match(comp->root_instruction(),
-               m::Gt(match_bitcast_bf16(0), match_bitcast_bf16(1)));
+  std::optional<NanSafeGtMatch> matched = MatchNanSafeGt(comp);
+  return matched.has_value() && matched->order == ComparisonOrder::kTotal;
 }
 
 std::optional<int64_t> GetKValueInTopKWhenPartitionSortDim(
@@ -2896,12 +2858,41 @@ HloSharding CanonicalizeSharding(const HloSharding& sharding) {
   return HloSharding(HloSharding::ToNamedSharding(sharding));
 }
 
-std::optional<int64_t> FindRotateRightPattern(const HloInstruction* concat) {
-  if (concat->operand_count() != 2) {
+std::optional<RotateRightPatternMatch> FindRotateRightPattern(
+    const HloInstruction* inst) {
+  if (!inst->has_sharding() || !inst->sharding().IsTiled()) {
     return std::nullopt;
   }
-  const HloInstruction* lhs = SkipCopyOperands(concat->operand(0));
-  const HloInstruction* rhs = SkipCopyOperands(concat->operand(1));
+  if (inst->opcode() == HloOpcode::kShuffle) {
+    auto* shuffle = Cast<HloShuffleInstruction>(inst);
+    if (shuffle->mode() != ShuffleMode::kRotate) {
+      return std::nullopt;
+    }
+    if (shuffle->operand(0)->has_sharding() &&
+        shuffle->operand(0)->sharding().IsReplicated()) {
+      return std::nullopt;
+    }
+    for (int64_t i = 0; i < shuffle->dimensions().size(); ++i) {
+      int64_t dim = shuffle->dimensions()[i];
+      if (shuffle->sharding().dimension(dim) > 1) {
+        int64_t dim_size = shuffle->shape().dimensions(dim);
+        if (dim_size <= 0) {
+          continue;
+        }
+        int64_t left_shift =
+            shuffle::NormalizeShift(shuffle->rotate().shifts(i), dim_size);
+        int64_t right_shift = (dim_size - left_shift) % dim_size;
+        return RotateRightPatternMatch{/*dim=*/dim, /*amount=*/right_shift,
+                                       /*rotate_dim_idx=*/i};
+      }
+    }
+    return std::nullopt;
+  }
+  if (inst->opcode() != HloOpcode::kConcatenate || inst->operand_count() != 2) {
+    return std::nullopt;
+  }
+  const HloInstruction* lhs = SkipCopyOperands(inst->operand(0));
+  const HloInstruction* rhs = SkipCopyOperands(inst->operand(1));
   if (!lhs || !rhs) {
     return std::nullopt;
   }
@@ -2912,16 +2903,52 @@ std::optional<int64_t> FindRotateRightPattern(const HloInstruction* concat) {
     return std::nullopt;
   }
   const HloInstruction* to_rotate = lhs->operand(0);
-  if (!ShapeUtil::Compatible(to_rotate->shape(), concat->shape()) ||
-      concat->sharding() != to_rotate->sharding()) {
+  if (!ShapeUtil::Compatible(to_rotate->shape(), inst->shape()) ||
+      inst->sharding() != to_rotate->sharding()) {
     return std::nullopt;
   }
-  const int64_t dim = concat->concatenate_dimension();
+  const int64_t dim = inst->concatenate_dimension();
+  if (inst->sharding().dimension(dim) == 1) {
+    return std::nullopt;
+  }
   if (lhs->slice_strides(dim) != 1 || rhs->slice_strides(dim) != 1 ||
       lhs->slice_starts(dim) != rhs->slice_limits(dim)) {
     return std::nullopt;
   }
-  return lhs->shape().dimensions(dim);
+  return RotateRightPatternMatch{/*dim=*/dim,
+                                 /*amount=*/lhs->shape().dimensions(dim),
+                                 /*rotate_dim_idx=*/-1};
+}
+
+absl::StatusOr<HloInstruction*> PopRotateDimension(HloInstruction* shuffle_inst,
+                                                   int64_t rotate_dim_idx) {
+  auto* shuffle = Cast<HloShuffleInstruction>(shuffle_inst);
+  TF_RET_CHECK(shuffle->mode() == ShuffleMode::kRotate);
+  TF_RET_CHECK(rotate_dim_idx >= 0 &&
+               rotate_dim_idx < shuffle->dimensions().size());
+  shuffle->mutable_dimensions()->erase(shuffle->mutable_dimensions()->begin() +
+                                       rotate_dim_idx);
+  shuffle->mutable_rotate()->mutable_shifts()->erase(
+      shuffle->mutable_rotate()->mutable_shifts()->begin() + rotate_dim_idx);
+
+  if (shuffle->dimensions().empty()) {
+    HloInstruction* operand = shuffle->mutable_operand(0);
+    for (HloInstruction* ctrl_pred : shuffle->control_predecessors()) {
+      if (ctrl_pred != operand) {
+        ABSL_RETURN_IF_ERROR(ctrl_pred->AddControlDependencyTo(operand));
+      }
+    }
+    for (HloInstruction* ctrl_succ : shuffle->control_successors()) {
+      if (ctrl_succ != operand) {
+        ABSL_RETURN_IF_ERROR(operand->AddControlDependencyTo(ctrl_succ));
+      }
+    }
+    ABSL_RETURN_IF_ERROR(shuffle->DropAllControlDeps());
+    ABSL_RETURN_IF_ERROR(shuffle->ReplaceAllUsesWith(operand));
+    ABSL_RETURN_IF_ERROR(shuffle->parent()->RemoveInstruction(shuffle));
+    return operand;
+  }
+  return shuffle;
 }
 
 std::optional<PadWithWrapPattern> FindPadWithWrapPattern(

@@ -17,12 +17,12 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <vector>
 
 #include "absl/base/optimization.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/strings/string_view.h"
@@ -273,18 +273,31 @@ absl::Status FloatNormalizationVisitor::ChangeOutputTypeThenInsertConvertBack(
     // So we should keep the 'Convert' and replace it after all of the other
     // users has been replaced.
     if (allow_excess_precision && user->opcode() == HloOpcode::kConvert &&
-        user->shape().element_type() == to && to == HighPrecisionType() &&
-        from == LowPrecisionType()) {
-      conversions_to_simplify.push_back(user);
-    } else {
-      ABSL_RETURN_IF_ERROR(hlo->ReplaceUseWithDifferentShape(user, new_hlo));
+        to == HighPrecisionType() && from == LowPrecisionType()) {
+      PrimitiveType user_type = user->shape().element_type();
+      if (user_type == to) {
+        conversions_to_simplify.push_back(user);
+        continue;
+      }
+      if (primitive_util::IsFloatingPointType(from) &&
+          primitive_util::IsFloatingPointType(to) &&
+          primitive_util::IsFloatingPointType(user_type) &&
+          primitive_util::BitWidth(user_type) > primitive_util::BitWidth(to)) {
+        // Keep `user` reading directly from `hlo` (now `to`) instead of
+        // inserting a narrowing `to -> from` convert before a widening convert.
+        continue;
+      }
     }
+    ABSL_RETURN_IF_ERROR(hlo->ReplaceUseWithDifferentShape(user, new_hlo));
   }
   for (auto* convert : conversions_to_simplify) {
     ABSL_RETURN_IF_ERROR(convert->ReplaceAllUsesWith(hlo));
   }
   if (is_root) {
     computation->set_root_instruction(new_hlo, /*accept_different_shape=*/true);
+  } else if (new_hlo != hlo && new_hlo->IsDead() &&
+             new_hlo->opcode() == HloOpcode::kConvert) {
+    ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(new_hlo));
   }
   changed_ = true;
   return absl::OkStatus();
@@ -309,10 +322,15 @@ absl::Status FloatNormalizationVisitor::ConvertCalledComputations(
     HloInstruction* hlo,
     absl::Span<HloComputation* const> low_precision_called_comps) {
   absl::flat_hash_map<HloComputation*, HloComputation*> cloned_computations;
-  for (auto& comp : low_precision_called_comps) {
-    auto cloned = comp->parent()->AddEmbeddedComputation(comp->Clone());
-    cloned_computations[comp] = cloned;
-    changed_ = true;
+  std::vector<HloComputation*> ordered_cloned_computations;
+  ordered_cloned_computations.reserve(low_precision_called_comps.size());
+  for (HloComputation* comp : low_precision_called_comps) {
+    auto [it, inserted] = cloned_computations.try_emplace(comp, nullptr);
+    if (inserted) {
+      it->second = comp->parent()->AddEmbeddedComputation(comp->Clone());
+      ordered_cloned_computations.push_back(it->second);
+      changed_ = true;
+    }
   }
   hlo->ReplaceCalledComputations([&](HloComputation* comp) {
     auto it = cloned_computations.find(comp);
@@ -321,8 +339,7 @@ absl::Status FloatNormalizationVisitor::ConvertCalledComputations(
     }
     return comp;
   });
-  for (auto& comp_pair : cloned_computations) {
-    auto comp = comp_pair.second;
+  for (HloComputation* comp : ordered_cloned_computations) {
     ABSL_RETURN_IF_ERROR(InsertConvertAfterOutput(comp->root_instruction(),
                                                   LowPrecisionType(),
                                                   HighPrecisionType(), comp));

@@ -18,30 +18,23 @@ limitations under the License.
 
 #include "xla/codegen/intrinsic/cpp/vector_ops.h"
 
+#if defined(__has_attribute) && __has_attribute(ext_vector_type) && \
+    defined(__has_builtin) && __has_builtin(__builtin_vectorelements)
+
 namespace xla::codegen {
 
-float xla_log_f32(float x) asm("xla.log.f32");
-Vec2f xla_log_v2f32(Vec2f x) asm("xla.log.v2f32");
+Vec4f xla_exp_v4f32(Vec4f x) asm("xla.exp.v4f32");
+Vec2d xla_exp_v2f64(Vec2d x) asm("xla.exp.v2f64");
+
 Vec4f xla_log_v4f32(Vec4f x) asm("xla.log.v4f32");
-Vec8f xla_log_v8f32(Vec8f x) asm("xla.log.v8f32");
-Vec16f xla_log_v16f32(Vec16f x) asm("xla.log.v16f32");
-
-double xla_log_f64(double x) asm("xla.log.f64");
 Vec2d xla_log_v2f64(Vec2d x) asm("xla.log.v2f64");
-Vec4d xla_log_v4f64(Vec4d x) asm("xla.log.v4f64");
-Vec8d xla_log_v8f64(Vec8d x) asm("xla.log.v8f64");
 
-float xla_log1p_f32(float x) asm("xla.log1p.f32");
-Vec2f xla_log1p_v2f32(Vec2f x) asm("xla.log1p.v2f32");
 Vec4f xla_log1p_v4f32(Vec4f x) asm("xla.log1p.v4f32");
-Vec8f xla_log1p_v8f32(Vec8f x) asm("xla.log1p.v8f32");
-Vec16f xla_log1p_v16f32(Vec16f x) asm("xla.log1p.v16f32");
-
-double xla_log1p_f64(double x) asm("xla.log1p.f64");
 Vec2d xla_log1p_v2f64(Vec2d x) asm("xla.log1p.v2f64");
-Vec4d xla_log1p_v4f64(Vec4d x) asm("xla.log1p.v4f64");
-Vec8d xla_log1p_v8f64(Vec8d x) asm("xla.log1p.v8f64");
 
 }  // namespace xla::codegen
+
+#endif  // defined(__has_attribute) && __has_attribute(ext_vector_type) &&
+        // defined(__has_builtin) && __has_builtin(__builtin_vectorelements)
 
 #endif  // XLA_CODEGEN_INTRINSIC_CPP_YNNPACK_UNARY_H_

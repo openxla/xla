@@ -43,6 +43,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/test_utils.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/backends/gpu/target_lowering/target_constants.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -50,11 +51,10 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/primitive_util.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
-#include "xla/service/gpu/target_constants.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -290,6 +290,34 @@ TEST_F(SupportTest, IsTritonSupportedComputationSkipsRootTuple) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
   EXPECT_TRUE(IsTritonSupportedComputation(
       *module->entry_computation(), se::CudaComputeCapability::Hopper()));
+}
+
+// TODO(b/593322743): Remove this test along with
+// `IsTritonSupportedInstructionForFusion` once PriorityFusion can fuse shift
+// ops without severely regressing compile time (verify b/592705587).
+TEST_F(SupportTest, IsTritonSupportedInstructionForFusionDisallowsShiftOps) {
+  constexpr absl::string_view kHlo = R"(
+  HloModule m
+  ENTRY main {
+    p0 = u32[16] parameter(0)
+    p1 = u32[16] parameter(1)
+    shl = u32[16] shift-left(p0, p1)
+    srl = u32[16] shift-right-logical(p0, p1)
+    sra = u32[16] shift-right-arithmetic(p0, p1)
+    add = u32[16] add(p0, p1)
+    ROOT res = (u32[16], u32[16], u32[16], u32[16]) tuple(shl, srl, sra, add)
+  })";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const se::GpuComputeCapability cc = se::CudaComputeCapability::Hopper();
+  for (absl::string_view name : {"shl", "srl", "sra"}) {
+    const HloInstruction* instr = FindInstruction(module.get(), name);
+    ASSERT_NE(instr, nullptr);
+    EXPECT_TRUE(IsTritonSupportedInstruction(*instr, cc));
+    EXPECT_FALSE(IsTritonSupportedInstructionForFusion(*instr, cc));
+  }
+  const HloInstruction* add = FindInstruction(module.get(), "add");
+  ASSERT_NE(add, nullptr);
+  EXPECT_TRUE(IsTritonSupportedInstructionForFusion(*add, cc));
 }
 
 class SupportTestWithTypeAndOpcodeAndDeviceParam
@@ -1040,15 +1068,7 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
       ParseTemplateAndGetInstruction(kHloTestTemplate, data_type, opcode));
-  bool crashes_on_failure = data_type == PrimitiveType::F8E4M3FN ||
-                            data_type == PrimitiveType::F8E5M2;
-  if (cc.IsRocm()) {
-    crashes_on_failure |= data_type == PrimitiveType::F8E5M2FNUZ ||
-                          data_type == PrimitiveType::F8E4M3FNUZ;
-  }
-  RunSupportTest(
-      std::move(ti), /*output_tile_sizes=*/{1}, cc,
-      crashes_on_failure ? ExpectedFailMode::kCrash : ExpectedFailMode::kFail);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
 constexpr std::array kTestedOpsScan = {HloOpcode::kScan};

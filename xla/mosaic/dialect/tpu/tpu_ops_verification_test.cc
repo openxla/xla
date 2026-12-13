@@ -2685,6 +2685,45 @@ TEST_F(TpuOpsVerificationTest, ConvOpSpatialOutputMismatch) {
                                     "expected 6, got 5")));
 }
 
+TEST_F(TpuOpsVerificationTest, ConvOpSpatialExtentOverflow) {
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  Value lhs = ConstantF32Vector({1, 3, 128}, {1.0f});
+  Value rhs = ConstantF32Vector({3, 128, 128}, {1.0f});
+  Value acc = ConstantF32Vector({1, 1, 128}, {1.0f});
+  auto dnums = ConvDimensionNumbersAttr::get(
+      builder().getContext(),
+      /*input_batch_dimension=*/0, /*input_feature_dimension=*/2,
+      /*input_spatial_dimensions=*/{1},
+      /*kernel_input_feature_dimension=*/1,
+      /*kernel_output_feature_dimension=*/2,
+      /*kernel_spatial_dimensions=*/{0},
+      /*output_batch_dimension=*/0, /*output_feature_dimension=*/2,
+      /*output_spatial_dimensions=*/{1});
+  auto make_conv = [&](int64_t pad_low, int64_t pad_high, int64_t lhs_dil,
+                       int64_t rhs_dil) {
+    return Create<ConvOp>(acc.getType(), lhs, rhs, acc, dnums,
+                          /*window_strides=*/ArrayRef<int64_t>{1},
+                          /*padding=*/ArrayRef<int64_t>{pad_low, pad_high},
+                          /*lhs_dilation=*/ArrayRef<int64_t>{lhs_dil},
+                          /*rhs_dilation=*/ArrayRef<int64_t>{rhs_dil},
+                          /*window_reversal=*/ArrayRef<bool>{false},
+                          /*feature_group_count=*/1, /*batch_group_count=*/1,
+                          /*precision=*/nullptr);
+  };
+  EXPECT_THAT(
+      VerifyOp(make_conv(0, 0, kMax, 1)),
+      StatusIs(_, HasSubstr("Output spatial dimension 1 size mismatch")));
+  EXPECT_THAT(VerifyOp(make_conv(0, 0, 1, kMax)),
+              StatusIs(_, HasSubstr("Padded input spatial size")));
+  EXPECT_THAT(
+      VerifyOp(make_conv(kMax, 0, 1, 1)),
+      StatusIs(_, HasSubstr("Output spatial dimension 1 size mismatch")));
+  EXPECT_THAT(VerifyOp(make_conv(kMin, kMin, 1, 1)),
+              StatusIs(_, HasSubstr("Padded input spatial size")));
+  EXPECT_OK(VerifyOp(make_conv(kMax, -kMax, 1, 1)));
+}
+
 TEST_F(TpuOpsVerificationTest, AnnotateOpVerification) {
   Value vmem_ref = AllocaI32({8, 128}, MemorySpace::kVmem);
   Value smem_ref = AllocaI32({8, 128}, MemorySpace::kSmem);
@@ -3261,6 +3300,74 @@ TEST_F(TpuOpsVerificationTest, MatmulOpResultShapeMismatch) {
                                 /*precision=*/ContractPrecisionAttr(),
                                 dnums_dup_rhs, /*transpose_lhs_hint=*/false)),
       StatusIs(_, HasSubstr("Dim 0 repeats in dimension numbers of rhs")));
+}
+
+TEST_F(TpuOpsVerificationTest, AllocaUnionOpVerification) {
+  MemRefType vmem_f32 =
+      GetMemRefType({16, 128}, builder().getF32Type(), MemorySpace::kVmem);
+  MemRefType vmem_bf16 =
+      GetMemRefType({8, 128}, builder().getBF16Type(), MemorySpace::kVmem);
+  MemRefType vmem_1d = GetMemRefType({256}, i32(), MemorySpace::kVmem);
+  MemRefType smem_i32 = GetMemRefType({4}, i32(), MemorySpace::kSmem);
+
+  auto smem_space =
+      MemorySpaceAttr::get(builder().getContext(), MemorySpace::kSmem);
+  EXPECT_THAT(
+      VerifyOp(Create<AllocaUnionOp>(TypeRange{vmem_f32, vmem_bf16, vmem_1d},
+                                     ArrayRef<int32_t>{1, 2})),
+      absl_testing::IsOk());
+  EXPECT_THAT(
+      VerifyOp(Create<AllocaUnionOp>(
+          TypeRange{smem_i32,
+                    MemRefType::get({4}, i32(),
+                                    TiledLayoutAttr::get(builder().getContext(),
+                                                         {xla::Tile({1})}, {1}),
+                                    smem_space)},
+          ArrayRef<int32_t>{1, 1})),
+      absl_testing::IsOk());
+
+  EXPECT_THAT(VerifyOp(Create<AllocaUnionOp>(TypeRange{vmem_f32},
+                                             ArrayRef<int32_t>{0, 1})),
+              StatusIs(_, HasSubstr("size must be positive")));
+  EXPECT_THAT(VerifyOp(Create<AllocaUnionOp>(TypeRange{vmem_f32, vmem_bf16},
+                                             ArrayRef<int32_t>{3})),
+              StatusIs(_, HasSubstr("sum of group_sizes")));
+  EXPECT_THAT(VerifyOp(Create<AllocaUnionOp>(
+                  TypeRange{GetMemRefType({ShapedType::kDynamic, 128}, i32(),
+                                          MemorySpace::kVmem)},
+                  ArrayRef<int32_t>{1})),
+              StatusIs(_, HasSubstr("must have a static shape")));
+  EXPECT_THAT(VerifyOp(Create<AllocaUnionOp>(
+                  TypeRange{GetMemRefType(
+                      {}, SemaphoreType::get(builder().getContext()),
+                      MemorySpace::kVmem)},
+                  ArrayRef<int32_t>{1})),
+              StatusIs(_, HasSubstr("must have int or float element type")));
+  EXPECT_THAT(
+      VerifyOp(Create<AllocaUnionOp>(
+          TypeRange{MemRefType::get({4}, i32(),
+                                    TiledLayoutAttr::get(builder().getContext(),
+                                                         {xla::Tile({1})}, {4}),
+                                    smem_space)},
+          ArrayRef<int32_t>{1})),
+      StatusIs(_, HasSubstr("must have contiguous tile strides")));
+  EXPECT_THAT(
+      VerifyOp(Create<AllocaUnionOp>(
+          TypeRange{MemRefType::get(
+              {4}, i32(),
+              StridedLayoutAttr::get(builder().getContext(), 0, {2}),
+              smem_space)},
+          ArrayRef<int32_t>{1})),
+      StatusIs(_,
+               HasSubstr("must have an identity or contiguous tiled layout")));
+  EXPECT_THAT(VerifyOp(Create<AllocaUnionOp>(
+                  TypeRange{GetMemRefType({8, 128}, i32(), MemorySpace::kHbm)},
+                  ArrayRef<int32_t>{1})),
+              StatusIs(_, HasSubstr("results must be in vmem or smem")));
+  EXPECT_THAT(
+      VerifyOp(Create<AllocaUnionOp>(TypeRange{vmem_f32, smem_i32},
+                                     ArrayRef<int32_t>{1, 1})),
+      StatusIs(_, HasSubstr("all results must share the same memory space")));
 }
 
 }  // namespace

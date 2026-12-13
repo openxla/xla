@@ -116,7 +116,7 @@ cc_library(
         "//xla/pjrt:pjrt_abi_version",
         "//xla/pjrt/c_api_client:pjrt_c_api_client",
         "//xla/pjrt/proto:pjrt_abi_version_proto_cc",
-        "@com_google_absl//absl/base:core_headers",
+        "//xla/tsl/util:no_cfi_call",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
     ],
@@ -347,6 +347,18 @@ cc_library(
 )
 
 cc_library(
+    name = "pjrt_c_api_raw_client_cross_host_transfers_extension_hdrs",
+    hdrs = ["pjrt_c_api_raw_client_cross_host_transfers_extension.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pjrt_c_api_device_event_hdrs",
+        ":pjrt_c_api_hdrs",
+        ":pjrt_c_api_raw_buffer_extension_hdrs",
+        ":pjrt_c_api_raw_client_hdrs",
+    ],
+)
+
+cc_library(
     name = "pjrt_c_api_raw_buffer_internal",
     srcs = ["pjrt_c_api_raw_buffer_internal.cc"],
     hdrs = ["pjrt_c_api_raw_buffer_internal.h"],
@@ -358,7 +370,6 @@ cc_library(
         ":pjrt_c_api_status_utils",
         ":pjrt_c_api_wrapper_impl",
         "//xla/pjrt:raw_buffer",
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
     ],
 )
@@ -423,7 +434,7 @@ cc_library(
         "//xla/tsl/lib/strings:proto_serialization",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/base:core_headers",
+        "//xla/tsl/util:no_cfi_call",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
@@ -503,6 +514,7 @@ cc_library(
         "//xla/tsl/framework:allocator",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:statusor",
+        "//xla/tsl/util:no_cfi_call",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -538,7 +550,7 @@ cc_library(
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:status",
         "//xla/tsl/protobuf:error_codes_proto_impl_cc",
-        "@com_google_absl//absl/base:core_headers",
+        "//xla/tsl/util:no_cfi_call",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
@@ -574,7 +586,7 @@ cc_library(
         "//xla/tsl/platform:logging",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/protobuf:error_codes_proto_impl_cc",
-        "@com_google_absl//absl/base:core_headers",
+        "//xla/tsl/util:no_cfi_call",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/functional:any_invocable",
@@ -683,6 +695,8 @@ cc_library(
         ":pjrt_c_api_layouts_extension_hdrs",
         ":pjrt_c_api_memory_descriptions_extension_hdrs",
         ":pjrt_c_api_profiler_extension_hdrs",
+        ":pjrt_c_api_raw_buffer_extension_hdrs",
+        ":pjrt_c_api_raw_buffer_internal",
         ":pjrt_c_api_shardings_extension_hdrs",
         ":pjrt_c_api_status_utils",
         ":pjrt_c_api_stream_extension_hdrs",
@@ -826,6 +840,8 @@ xla_test(
         ":pjrt_c_api_hdrs",
         ":pjrt_c_api_helpers",
         ":pjrt_c_api_layouts_extension_hdrs",
+        ":pjrt_c_api_raw_buffer_extension_hdrs",
+        ":pjrt_c_api_raw_buffer_external",
         ":pjrt_c_api_status_utils",
         ":pjrt_c_api_test_base",
         ":pjrt_c_api_test_common",

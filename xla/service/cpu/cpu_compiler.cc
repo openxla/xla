@@ -86,9 +86,14 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/cpu/transforms/collectives/all_reduce_combiner.h"
+#include "xla/backends/cpu/transforms/conv_canonicalization.h"
+#include "xla/backends/cpu/transforms/cpu_instruction_fusion.h"
+#include "xla/backends/cpu/transforms/cpu_layout_assignment.h"
+#include "xla/backends/cpu/transforms/cpu_multi_output_fusion.h"
 #include "xla/backends/cpu/transforms/embedded_while_loop_unroller.h"
 #include "xla/backends/cpu/transforms/fusion_wrapper.h"
 #include "xla/backends/cpu/transforms/library_rewriter.h"
+#include "xla/backends/cpu/transforms/parallel_task_assignment.h"
 #include "xla/backends/cpu/transforms/small_while_loop_hoisting_pass.h"
 #include "xla/backends/cpu/ynn_support.h"
 #include "xla/comparison_util.h"
@@ -137,6 +142,7 @@ limitations under the License.
 #include "xla/hlo/transforms/expanders/scatter_expander.h"
 #include "xla/hlo/transforms/expanders/scatter_simplifier.h"
 #include "xla/hlo/transforms/expanders/select_and_scatter_expander.h"
+#include "xla/hlo/transforms/expanders/shuffle_expander.h"
 #include "xla/hlo/transforms/expanders/stochastic_convert_decomposer.h"
 #include "xla/hlo/transforms/expanders/triangular_solve_expander.h"
 #include "xla/hlo/transforms/layout_assignment.h"
@@ -189,21 +195,16 @@ limitations under the License.
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
 #include "xla/service/cpu/backend_config.pb.h"
-#include "xla/service/cpu/conv_canonicalization.h"
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
 #include "xla/service/cpu/cpu_aot_loader.h"
 #include "xla/service/cpu/cpu_executable.h"
 #include "xla/service/cpu/cpu_float_support.h"
-#include "xla/service/cpu/cpu_instruction_fusion.h"
-#include "xla/service/cpu/cpu_layout_assignment.h"
-#include "xla/service/cpu/cpu_multi_output_fusion.h"
 #include "xla/service/cpu/cpu_options.h"
 #include "xla/service/cpu/dot_op_emitter.h"
 #include "xla/service/cpu/executable.pb.h"
 #include "xla/service/cpu/function_library_loader.h"
 #include "xla/service/cpu/metrics.h"
 #include "xla/service/cpu/orc_function_library_loader.h"
-#include "xla/service/cpu/parallel_task_assignment.h"
 #include "xla/service/cpu/thunk_emitter.h"
 #include "xla/service/cpu_gpu_shape_verifier.h"
 #include "xla/service/dump.h"
@@ -243,10 +244,10 @@ limitations under the License.
 #endif
 
 #ifdef XLA_ONEDNN
+#include "xla/backends/cpu/transforms/onednn_contraction_rewriter.h"
+#include "xla/backends/cpu/transforms/onednn_ops_rewriter.h"
 #include "xla/hlo/transforms/simplifiers/simplify_fp_conversions.h"
-#include "xla/service/cpu/onednn_contraction_rewriter.h"
 #include "xla/service/cpu/onednn_float_support.h"
-#include "xla/service/cpu/onednn_ops_rewriter.h"
 #endif  // XLA_ONEDNN
 
 namespace xla {
@@ -855,6 +856,10 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
 
   pipeline.AddPass(CreateSimplificationPipeline("simplification", module,
                                                 use_onednn_custom_call));
+
+  // Expand shuffles after DynamicPadder and initial simplification so
+  // algebraic simplification and constant folding see the original kShuffle.
+  pipeline.AddPass<ShuffleExpander>();
 
   // Scatter expander is sandwiched between two simplification pipelines to
   // enable constant folding with the original scatter instructions (which is
@@ -1547,6 +1552,8 @@ CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module,
       *hlo_proto->mutable_buffer_assignment() =
           cpu_executable->buffer_assignment().ToProto();
       StripPayloadFromLiteralProto(*hlo_proto);
+      cpu_executable->set_buffer_assignment_proto(
+          hlo_proto->buffer_assignment());
       cpu_executable->set_hlo_proto(std::move(hlo_proto));
     }
     return cpu_executable;
@@ -1605,6 +1612,22 @@ CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module,
   size_t kernel_dylib_index = 0;
   auto add_compiled_module =
       [&](llvm::orc::ThreadSafeModule module) -> absl::Status {
+    if (pic_level != llvm::PICLevel::NotPIC ||
+        pie_level != llvm::PIELevel::Default) {
+      module.withModuleDo([&](llvm::Module& llvm_module) {
+        // `setPICLevel`/`setPIELevel` append via `addModuleFlag` rather than
+        // replacing, so skip if already set to avoid duplicate flag verifier
+        // errors.
+        if (pic_level != llvm::PICLevel::NotPIC &&
+            llvm_module.getModuleFlag("PIC Level") == nullptr) {
+          llvm_module.setPICLevel(pic_level);
+        }
+        if (pie_level != llvm::PIELevel::Default &&
+            llvm_module.getModuleFlag("PIE Level") == nullptr) {
+          llvm_module.setPIELevel(pie_level);
+        }
+      });
+    }
     size_t dylib_index = is_aot_compilation ? 0 : kernel_dylib_index;
     ABSL_RETURN_IF_ERROR(
         llvm_module_compiler->AddModule(std::move(module), dylib_index));
@@ -1737,17 +1760,27 @@ absl::StatusOr<std::unique_ptr<Executable>> CpuCompiler::RunBackend(
       /*msan_enabled=*/IrCompiler::HostMsanEnabled(),
       /*msan_track_origins=*/IrCompiler::HostMsanTrackOrigins(),
   };
+  const bool emit_shared_object =
+      module->config().debug_options().xla_cpu_aot_emit_shared_object();
+  if (emit_shared_object) {
+    // Shared objects need position-independent code (no text relocations) and
+    // the small code model (PC-relative addressing within 2 GiB).
+    ir_compiler_options.reloc_model = llvm::Reloc::PIC_;
+    ir_compiler_options.code_model = llvm::CodeModel::Small;
+  }
 
   auto ir_compiler = IrCompiler::Create(CompilerTargetOptions(module->config()),
                                         std::move(ir_compiler_options), {});
 
+  llvm::PICLevel::Level pic_level =
+      emit_shared_object ? llvm::PICLevel::SmallPIC : llvm::PICLevel::NotPIC;
   // Since we are JIT compiling, we don't need a triple or target machine
   // features as those will be inferred.s
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<CpuExecutable> cpu_executable,
       CompileCpuExecutable(std::move(module),
                            /*is_aot_compilation=*/options.is_aot_compile,
-                           std::move(ir_compiler)));
+                           std::move(ir_compiler), pic_level));
 
   VLOG(1) << "Compilation finished";
   cpu_executable->Finalize();

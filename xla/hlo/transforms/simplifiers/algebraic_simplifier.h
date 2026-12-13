@@ -257,6 +257,13 @@ class AlgebraicSimplifierVisitor : public DfsHloRewriteVisitor {
     return ShapeUtil::ReshapeIsBitcast(from_shape, to_shape);
   }
 
+  // Platform-dependent hook to determine if `outer` (`reshape(inner)`) may be
+  // merged with `inner` (`reshape(x)`) into `reshape(x)`.
+  virtual bool CanMergeReshapes(const HloInstruction* outer,
+                                const HloInstruction* inner) const {
+    return true;
+  }
+
   // Platform-dependent hook to determine if convolution `conv` is lowerable.
   virtual bool ConvIsLowerable(HloInstruction* conv) const { return true; }
 
@@ -265,6 +272,16 @@ class AlgebraicSimplifierVisitor : public DfsHloRewriteVisitor {
   virtual bool ShouldSinkBroadcastAfterUser(const HloInstruction* broadcast,
                                             const HloInstruction* user) const {
     return true;
+  }
+
+  // Returns whether the backend allows introducing new 64-bit integer ops when
+  // simplifying operations over >INT32_MAX dimensions.
+  virtual bool SupportsIntroducing64BitOps() const { return true; }
+
+  // Backend hook to decide whether divide reassociation rules
+  // (e.g., `(A / B) / C => A / (B * C)`) should be applied.
+  virtual bool ShouldReassociateDivide() const {
+    return options_.enable_fast_math();
   }
 
   // A method that allows various backends to specialize the propagation of

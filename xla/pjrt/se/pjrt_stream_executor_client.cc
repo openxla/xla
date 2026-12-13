@@ -99,7 +99,6 @@ limitations under the License.
 #include "riegeli/bytes/cord_reader.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
-#include "tsl/platform/casts.h"
 #include "tsl/platform/context.h"
 #include "tsl/platform/fingerprint.h"
 #include "tsl/platform/mem.h"
@@ -154,6 +153,7 @@ limitations under the License.
 #include "xla/pjrt/utils.h"
 #include "xla/primitive_util.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/runtime/process_id.h"
 #include "xla/service/compiler.h"
 #include "xla/service/computation_layout.h"
@@ -328,10 +328,13 @@ PjRtStreamExecutorRawClient::PjRtStreamExecutorRawClient(
     host_memory_allocator_ = std::make_unique<BasicHostMemoryAllocator>(
         std::make_unique<CpuAllocator>());
   }
+  c_host_memory_allocator_ =
+      WrapHostMemoryAllocator(host_memory_allocator_.get());
   if (!async_work_runner_) {
     async_work_runner_ = MakeUnboundedAsyncWorkRunner(
         "pjrt_async_work_runner", {/*stack_size=*/512 * 1024});
   }
+  c_async_work_runner_ = WrapAsyncWorkRunner(async_work_runner_.get());
   for (const auto& state : local_device_states_) {
     CHECK(state != nullptr);
     local_device_states_by_id_[state->local_device_id()] = state.get();
@@ -1516,7 +1519,8 @@ PjRtStreamExecutorRawLoadedExecutable::Execute(
                   ->backend()
                   .eigen_intra_op_thread_pool_device()
             : nullptr);
-    run_options.set_device_assignment(device_assignment.get());
+    run_options.set_device_assignment(device_assignment.get(),
+                                      LogicalDeviceId{replica, partition});
     run_options.set_run_id(run_id);
     run_options.set_rng_seed(seed);
     run_options.set_gpu_executable_run_options(std::move(gpu_run_options));
@@ -2173,7 +2177,7 @@ absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CrossCompile(
 
 absl::Status PjRtStreamExecutorExecutableLoadState::Preload(
     PjRtExecutable* executable) {
-  return absl::down_cast<StreamExecutorExecutable*>(executable)
+  return executable->down_cast<StreamExecutorExecutable>()
       ->GetOrLoadExecutable(raw_client_->client())
       .status();
 }
@@ -2185,7 +2189,7 @@ PjRtStreamExecutorRawClient::MakeLoadState(const LoadOptions& load_options) {
 
 tsl::AsyncValueRef<PjRtExecutable>
 PjRtStreamExecutorRawClient::ToAsyncExecutable(
-    std::shared_ptr<PjRtExecutable> executable) const {
+    PjRtExecutableRef executable) const {
   return tsl::MakeAvailableAsyncValueRef(
       std::static_pointer_cast<StreamExecutorExecutable>(executable));
 }

@@ -88,8 +88,8 @@ def EntryFuncOp : XTile_Op<"entry_func", [
       `(io_buffers..., scratch_buffers..., signal_buffer, rank, tile_id)`
     For example, on 2 GPUs with 1 input, 1 output, and 1 scratch table:
       `(%in: memref<8xf32>, %out: memref<8xf32>, %scratch: memref<2xi64>, %signal: memref<2xi64>, %rank: index, %tile_id: index)`
-    Here `%scratch` and `%signal` are `memref<2xi64>` tables holding one
-    64-bit device address per GPU. `signal_buffer` and `rank` always come
+    Here `%signal` holds 2 GPU addresses (`memref<2xi64>`); `%scratch` holds
+    2 or `k * 2` entries (flat tables). `signal_buffer` and `rank` always come
     together, and `scratch_buffers` are only allowed when both are present.
   }];
 
@@ -172,7 +172,7 @@ def EntryFuncOp : XTile_Op<"entry_func", [
       return sliceInputOutputBuffers(getArgumentTypes());
     }
 
-    // Peer scratch pointer tables (one memref<Nxi64> per scratch workspace).
+    // Peer scratch tables (memref<Nxi64> or memref<k*Nxi64> flat tables).
     mlir::ArrayRef<mlir::BlockArgument> getScratchBuffers() {
       return sliceScratchBuffers<mlir::BlockArgument>(getBody().getArguments());
     }
@@ -273,35 +273,40 @@ def KernelEpochOp : XTile_Op<"kernel_epoch", [
     HasParent<"EntryFuncOp">, MemoryEffects<[MemRead, MemWrite]>]> {
   let summary = "Returns the launch epoch of this program (starts at 1).";
   let description = [{
-    Reads this program's local epoch counter, advances it for the next launch,
-    and returns the first signal value for this launch (`counter + 1`).
+    Returns the launch number: 1 on the first launch, 2 on the second, and so on.
 
-    The counter lives in a dedicated tail slot of this rank's signal buffer at
-    `signal_buffers[rank][num_blocks * world_size + pid]`, after the
-    `num_blocks * world_size` barrier slots, so peer GPU barriers never
-    overwrite it. Each launch sees larger values starting from 1.
+    Example with read_barrier_slot and 2 barriers:
+      launch 1: the barriers write 1 * 2 + 0 = 2, then 1 * 2 + 1 = 3, into this
+                block's slot
+      launch 2: reads 3, so epoch = 3 / 2 + 1 = 2
 
-    Emitted once in the kernel prologue, so it must sit directly in the
-    entry function and use that function's signal buffer, rank, and pid.
+    - With read_barrier_slot: read back the last value the barriers wrote to
+      this block's own slot, divide by the number of barriers, and add 1.
+      - Only set it when no other GPU writes this GPU's slot. Consumer-symmetric
+        barriers break this (see triton_xla.block_barrier).
+    - Without it: each block keeps its own counter after the barrier slots, at
+      signal_buffers[rank][num_blocks * world_size + pid], and adds 1 to it.
+    - Emitted once, at the start of the entry function.
+    - Reads and writes memory, so the op itself (not its operands) carries the
+      memory effects.
 
-    It loads a pointer from `signal_buffers` and reads/updates the counter it
-    points to, so both read and write effects are put on the op rather than
-    on the operand.
-
-    Example (2 GPUs):
+    Examples (2 GPUs):
 
     ```mlir
-    %epoch = xtile.kernel_epoch %signal, %rank, %pid : memref<2xi64>
+    %e = xtile.kernel_epoch %signal, %rank, %pid <read_barrier_slot> : memref<2xi64>  // read slot
+    %e = xtile.kernel_epoch %signal, %rank, %pid : memref<2xi64>                      // tail counter
     ```
   }];
   let arguments = (ins
     MemRefRankOf<[I64], [1]>:$signal_buffers,
     Index:$rank,
-    Index:$pid
+    Index:$pid,
+    UnitAttr:$read_barrier_slot
   );
   let results = (outs Index:$epoch);
   let assemblyFormat = [{
-    $signal_buffers `,` $rank `,` $pid attr-dict `:` type($signal_buffers)
+    $signal_buffers `,` $rank `,` $pid prop-dict attr-dict `:`
+    type($signal_buffers)
   }];
   let hasVerifier = 1;
 }

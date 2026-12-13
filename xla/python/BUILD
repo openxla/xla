@@ -1,5 +1,6 @@
+load("@xla//third_party/rules_python/python:py_binary.bzl", "py_binary")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
-load("//xla:pytype.bzl", "pytype_strict_binary", "pytype_strict_library")
 load(
     "//xla:xla.default.bzl",
     "xla_cc_test",
@@ -41,9 +42,10 @@ exports_files(
     visibility = [":friends"],
 )
 
-pytype_strict_library(
+py_library(
     name = "xla_client",
     srcs = ["xla_client.py"],
+    type_checking = True,
     visibility = internal_visibility(XLA_PYTHON_XLA_CLIENT_USERS),
     deps = if_google([
         ":_hlo_pass",
@@ -57,9 +59,10 @@ pytype_strict_library(
     ]),
 )
 
-pytype_strict_library(
+py_library(
     name = "xla_extension",
     srcs = ["xla_extension.py"],
+    type_checking = True,
     visibility = internal_visibility(XLA_PYTHON_XLA_EXTENSION_USERS),
     deps = if_google([
         ":_hlo",
@@ -86,6 +89,7 @@ py_test(
     main = "status_casters_test.py",
     strict_deps = True,
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":status_casters_ext",
         "@absl_py//absl/testing:absltest",
@@ -162,6 +166,7 @@ py_test(
     main = "bytes_dtype_test.py",
     strict_deps = True,
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":bytes_dtype_test_ext",
         "//third_party/py/numpy",
@@ -478,9 +483,10 @@ nanobind_pywrap_extension(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "posprocess_ops_stub",
     srcs = ["posprocess_ops_stub.py"],
+    type_checking = True,
     visibility = ["//visibility:private"],
     deps = [
         "@absl_py//absl:app",
@@ -626,6 +632,7 @@ py_test(
         "no_oss",
         "optonly",
     ],
+    type_checking = False,
     deps =
         if_google([
             "//third_party/py/jax",
@@ -853,6 +860,7 @@ py_test(
     main = "xla_compiler_test.py",
     strict_deps = True,
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":xla_extension",
         "//third_party/py/numpy",
@@ -883,6 +891,7 @@ py_test(
     name = "xla_transform_test",
     srcs = ["xla_transform_test.py"],
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":xla_extension",
         ":xla_transform",
@@ -897,6 +906,7 @@ py_test(
     main = "xla_hlo_test.py",
     strict_deps = True,
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":_hlo",
         ":xla_client",

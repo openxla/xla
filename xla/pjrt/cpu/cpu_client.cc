@@ -526,6 +526,8 @@ PjRtCpuRawClient::PjRtCpuRawClient(
       allocator_(std::move(allocator)),
       host_memory_allocator_(
           std::make_unique<CpuHostMemoryAllocator>(allocator_)),
+      c_host_memory_allocator_(
+          WrapHostMemoryAllocator(host_memory_allocator_.get())),
       collectives_(std::move(collectives)),
       asynchronous_(asynchronous),
       max_transpose_threads_(max_transpose_threads),
@@ -540,6 +542,7 @@ PjRtCpuRawClient::PjRtCpuRawClient(
       async_work_runner_(std::make_unique<ThreadPoolAsyncWorkRunner>(
           tsl::Env::Default(), "XLAPjRtCpuClient", num_threads,
           GetThreadOptions())) {
+  c_async_work_runner_ = WrapAsyncWorkRunner(async_work_runner_.get());
   if (intraop_device_ == nullptr) {
     eigen_intraop_pool_ = std::make_unique<tsl::thread::ThreadPool>(
         tsl::Env::Default(), GetThreadOptions(), "XLAEigen",
@@ -807,7 +810,7 @@ PjRtCpuExecutable::Deserialize(riegeli::Any<riegeli::Reader*> reader,
 }
 
 tsl::AsyncValueRef<PjRtExecutable> PjRtCpuRawClient::ToAsyncExecutable(
-    std::shared_ptr<PjRtExecutable> executable) const {
+    PjRtExecutableRef executable) const {
   return tsl::MakeAvailableAsyncValueRef(
       std::static_pointer_cast<PjRtCpuExecutable>(executable));
 }
@@ -1508,7 +1511,7 @@ CpuExecutableLoadState::GetDeviceAssignment(PjRtExecutable* pjrt_executable,
   if (device_assignment_.has_value()) {
     return *device_assignment_;
   }
-  auto* executable = absl::down_cast<PjRtCpuExecutable*>(pjrt_executable);
+  auto* executable = pjrt_executable->down_cast<PjRtCpuExecutable>();
   CompileOptions compile_options = executable->compile_options();
   ABSL_RETURN_IF_ERROR(compile_options.ApplyAllOptionOverrides());
 
@@ -1533,8 +1536,10 @@ CpuExecutableLoadState::LoadRawExecutable(
     const ExecuteOptions& options, size_t host_callback_idx, xla::RunId run_id,
     DeviceAndAssignment device_and_assign, int attempt) {
   auto result = std::make_unique<CpuPjRtRawLoadedExecutable>(run_id);
-  result->executable_ = absl::down_cast<PjRtCpuExecutable*>(&executable.get());
+  result->executable_ = executable.get().down_cast<PjRtCpuExecutable>();
   result->raw_client_ = raw_client_;
+  result->logical_device_id_ = {device_and_assign.replica,
+                                device_and_assign.partition};
   ABSL_ASSIGN_OR_RETURN(
       std::shared_ptr<const DeviceAssignment> device_assignment,
       GetDeviceAssignment(&executable.get(), device_and_assign.process_index));
@@ -1543,6 +1548,7 @@ CpuExecutableLoadState::LoadRawExecutable(
     (*single_device_assignment)(0, 0) =
         device_and_assign.global_device_id.value();
     device_assignment = std::move(single_device_assignment);
+    result->logical_device_id_ = {0, 0};
   }
   int num_addressable_devices = 0;
   for (int r = 0; r < device_assignment->replica_count(); ++r) {
@@ -1670,8 +1676,6 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
 
   ExecutableRunOptions run_options;
   run_options.set_run_id(run_id_);
-  // Need to keep device_assignment alive until execution completes.
-  run_options.set_device_assignment(device_assignment_.get());
   run_options.set_rng_seed(options.seed);
 
   auto cpu_run_options = std::make_unique<cpu::CpuExecutableRunOptions>();
@@ -1719,6 +1723,16 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
   } else {
     run_options.set_device_ordinal(global_device_id_.value());
   }
+  if (run_options.device_ordinal() != global_device_id_.value() &&
+      executable_->compile_options().compile_portable_executable) {
+    // A portable executable's singleton assignment follows the execution's
+    // process-index override.
+    auto assignment = std::make_shared<DeviceAssignment>(1, 1);
+    (*assignment)(0, 0) = run_options.device_ordinal();
+    device_assignment_ = std::move(assignment);
+  }
+  run_options.set_device_assignment(device_assignment_.get(),
+                                    logical_device_id_);
   if (cpu_execute_context != nullptr &&
       cpu_execute_context->collectives() != nullptr) {
     cpu_run_options->set_collectives(cpu_execute_context->collectives());

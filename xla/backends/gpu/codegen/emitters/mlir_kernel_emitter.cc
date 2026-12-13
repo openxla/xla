@@ -88,6 +88,7 @@ limitations under the License.
 #include "tsl/platform/platform.h"
 #include "xla/backends/gpu/codegen/emitters/ir/xla_gpu_ops.h"
 #include "xla/backends/gpu/codegen/emitters/nontemporal_hints.h"
+#include "xla/backends/gpu/codegen/emitters/transforms/lower_to_llvm.h"
 #include "xla/backends/gpu/codegen/emitters/transforms/nontemporal_hint_targets.h"
 #include "xla/backends/gpu/codegen/emitters/transforms/passes.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
@@ -95,11 +96,14 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
+#include "xla/backends/gpu/codegen/target_util.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/target_lowering/ptx_version_util.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/emitters/computation_fingerprint.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
@@ -108,7 +112,6 @@ limitations under the License.
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_api_builder.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
-#include "xla/codegen/emitters/transforms/lower_to_llvm_gpu.h"
 #include "xla/codegen/emitters/transforms/pass_pipelines.h"
 #include "xla/codegen/emitters/transforms/passes.h"
 #include "xla/codegen/ir_printing.h"
@@ -130,9 +133,6 @@ limitations under the License.
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/dump.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/kernel_reuse_cache.h"
-#include "xla/service/gpu/launch_dimensions.h"
-#include "xla/service/gpu/target_util.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -371,7 +371,11 @@ absl::Status AnnotateMlirKernelLlvmModule(
   llvm::Function* kernel_func = module->getFunction(kernel_name);
   TF_RET_CHECK(kernel_func != nullptr)
       << "Kernel " << kernel_name << " not found in LLVM module";
-  AddRanges(kernel_func, launch_dims, module);
+  for (llvm::Function& func : *module) {
+    if (!func.isDeclaration()) {
+      AddRanges(&func, launch_dims, module);
+    }
+  }
   module->setDataLayout(data_layout);
   module->setTargetTriple(target_triple);
   llvm::IRBuilder<> builder(module->getContext());
@@ -852,7 +856,8 @@ void AddLoweringPasses(mlir::OpPassManager& pm,
     pm.addPass(createPromoteShuffleToDPPPass());
   }
 
-  pm.addPass(emitters::createLowerToLLVMGPUPass(device));
+  pm.addPass(createLowerToLLVMPass(device.gpu_compute_capability(),
+                                   device.threads_per_warp()));
   pm.addPass(mlir::createReconcileUnrealizedCastsPass());
 }
 

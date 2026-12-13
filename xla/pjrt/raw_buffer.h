@@ -23,7 +23,6 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "absl/base/attributes.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
@@ -40,6 +39,7 @@ limitations under the License.
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/concurrency/ref_count.h"
+#include "xla/tsl/util/no_cfi_call.h"
 
 namespace xla {
 
@@ -56,8 +56,8 @@ class PjRtRawBufferInterface : public PJRT_RawBuffer {
   void DropRef();
 
   PjRtMemorySpace* memory_space() const;
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI PJRT_Memory* c_memory_space() const {
-    return vtable->get_memory_space(this);
+  PJRT_Memory* c_memory_space() const {
+    return tsl::NoCfiCall(vtable->get_memory_space, this);
   }
   void* GetHostPointer() const;
   size_t GetOnDeviceSizeInBytes() const;
@@ -91,11 +91,18 @@ class PjRtRawBufferInterface : public PJRT_RawBuffer {
 
   // Location of a raw buffer inside a Linux dma-buf, for external DMA engines
   // (e.g. NICs). `offset` is measured from the start of the dma-buf, including
-  // for raw buffers created with Slice(). The backend owns `fd`.
+  // for raw buffers created with Slice(). The backend owns `fd`. `region_id` is
+  // an in-process identifier distinguishing distinct dma-buf export instances
+  // for a given `fd` from the same backend (0 if not assigned): two accesses
+  // backed by the same export share the same non-zero `region_id`, and a new
+  // export created after closing a previous `fd` receives a different non-zero
+  // `region_id`, allowing callers caching registrations by `fd` to detect fd
+  // recycling without syscalls.
   struct ExternalDmaInfo {
     int fd = -1;
     uint64_t offset = 0;
     uint64_t size = 0;
+    uint64_t region_id = 0;
   };
 
   // One access to this buffer by an external DMA engine. PJRT cannot observe

@@ -49,7 +49,6 @@ limitations under the License.
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
@@ -64,6 +63,7 @@ limitations under the License.
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "xla/backends/gpu/codegen/triton/ir/triton_xla_ops.h"
 #include "xla/backends/gpu/codegen/triton/lowering_util.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/runtime/all_gather.h"
 #include "xla/backends/gpu/runtime/all_reduce.h"
@@ -76,6 +76,7 @@ limitations under the License.
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
+#include "xla/codegen/xtile/peer_ops.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -90,7 +91,6 @@ limitations under the License.
 #include "xla/service/device_assignment.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -1665,35 +1665,35 @@ mlir::Value EmitRemoteBufferMemref(mlir::ImplicitLocOpBuilder& b,
 // own slot (`src_rank`).
 void CopyTileToScratch(mlir::ImplicitLocOpBuilder& b,
                        const AllGatherOperandContext& operand,
-                       mlir::Value src_rank, mlir::Value dst_rank,
-                       mlir::Value buffer_index, int64_t world_size) {
-  // Op handles are value types; MLIR accessors are not const-qualified.
-  xtile::ExtractTileOp input_extract = operand.input_extract;
+                       mlir::ValueRange offsets,
+                       llvm::ArrayRef<int64_t> strides, mlir::Value src_rank,
+                       mlir::Value dst_rank, mlir::Value buffer_index,
+                       int64_t world_size) {
   auto tile_tensor_type = mlir::RankedTensorType::get(
-      operand.tile_sizes, input_extract.getType().getElementType());
-  auto tile = xtile::ExtractTileOp::create(
-      b, tile_tensor_type, operand.input_buffer, input_extract.getOffsets(),
-      operand.tile_sizes, input_extract.getStrides());
+      operand.tile_sizes, operand.input_buffer.getType().getElementType());
+  auto tile =
+      xtile::ExtractTileOp::create(b, tile_tensor_type, operand.input_buffer,
+                                   offsets, operand.tile_sizes, strides);
   mlir::Value scratch_slot = EmitRemoteBufferMemref(
       b, operand, dst_rank, src_rank, buffer_index, world_size);
-  xtile::InsertTileOp::create(b, tile, scratch_slot, input_extract.getOffsets(),
-                              operand.tile_sizes, input_extract.getStrides());
+  xtile::InsertTileOp::create(b, tile, scratch_slot, offsets,
+                              operand.tile_sizes, strides);
 }
 
 // Reads the tile that `src_rank` wrote into our own local scratch buffer
 // (`dst_rank=own_rank`, `src_rank=peer_rank`).
 mlir::Value EmitPullTileFromPeer(mlir::ImplicitLocOpBuilder& b,
-                                 mlir::PatternRewriter& rewriter,
                                  const AllGatherOperandContext& operand,
+                                 mlir::RankedTensorType tile_type,
+                                 mlir::ValueRange offsets,
+                                 llvm::ArrayRef<int64_t> strides,
                                  mlir::Value own_rank, mlir::Value src_rank,
                                  mlir::Value buffer_index, int64_t world_size) {
   mlir::Value own_scratch_slot = EmitRemoteBufferMemref(
       b, operand, /*dst_rank=*/own_rank, src_rank, buffer_index, world_size);
-  xtile::ExtractTileOp input_extract = operand.input_extract;
-  mlir::IRMapping mapping;
-  mapping.map(operand.input_buffer, own_scratch_slot);
-  mlir::Operation* peer_extract = rewriter.clone(*input_extract, mapping);
-  return peer_extract->getResult(0);
+  return xtile::ExtractTileOp::create(b, tile_type, own_scratch_slot, offsets,
+                                      operand.tile_sizes, strides)
+      .getResult();
 }
 
 struct AllToAllRewriteContext {
@@ -2155,6 +2155,18 @@ absl::StatusOr<BlockLevelFusionConfig> GetCollectiveBlockLevelFusionConfig(
                       HloOpcodeString(instr->opcode())));
 }
 
+absl::StatusOr<bool> IsPeerOpsFusion(const HloFusionInstruction& fusion) {
+  const HloComputation* comp = fusion.fused_instructions_computation();
+  const bool has_peer_ops =
+      absl::c_any_of(comp->instructions(), xtile::IsXTileAllToAll);
+  if (has_peer_ops) {
+    TF_RET_CHECK(GetCollectiveHero(comp) == nullptr)
+        << "Fusion cannot contain both a collective op and peer custom calls: "
+        << fusion.ToString();
+  }
+  return has_peer_ops;
+}
+
 absl::Status TrySetGpuBackendConfigForCollective(
     const GpuTopology& gpu_topology, HloFusionInstruction* fusion_instr,
     const DeviceAssignment* device_assignment) {
@@ -2286,8 +2298,8 @@ absl::StatusOr<SymmetricMemoryType> GetSymmetricMemoryType(
     const GpuTopology& gpu_topology, const HloInstruction& instr,
     const DeviceAssignment* device_assignment) {
   const HloInstruction* collective = &instr;
-  if (instr.opcode() == HloOpcode::kFusion) {
-    collective = GetCollectiveHero(instr.fused_instructions_computation());
+  if (const auto* fusion = DynCast<HloFusionInstruction>(&instr)) {
+    collective = GetCollectiveHero(fusion->fused_instructions_computation());
     TF_RET_CHECK(collective != nullptr)
         << "No collective hero found in fusion: " << instr.ToString();
   }
@@ -2316,8 +2328,8 @@ absl::StatusOr<CollectiveKernelSpec> CreateCollectiveKernelSpec(
     SymmetricMemoryType symmetric_memory_type,
     const DeviceAssignment* device_assignment) {
   const HloInstruction* collective = instr;
-  if (instr->opcode() == HloOpcode::kFusion) {
-    collective = GetCollectiveHero(instr->fused_instructions_computation());
+  if (const auto* fusion = DynCast<HloFusionInstruction>(instr)) {
+    collective = GetCollectiveHero(fusion->fused_instructions_computation());
     TF_RET_CHECK(collective != nullptr)
         << "No collective hero found in fusion: " << instr->ToString();
   }
@@ -2393,7 +2405,10 @@ mlir::LogicalResult RewriteAllGather(mlir::stablehlo::AllGatherOp op,
   //   3. Rank 0 reads GPU 2's tile from its own local scratch buffer (slot 2).
   mlir::Value buffer_index = EmitDoubleBufferIndex(builder, signal_value);
   for (const AllGatherOperandContext& operand : ctx.operands) {
-    CopyTileToScratch(builder, operand, /*src_rank=*/rank,
+    // Op handles are value types; MLIR accessors are not const-qualified.
+    xtile::ExtractTileOp input_extract = operand.input_extract;
+    CopyTileToScratch(builder, operand, input_extract.getOffsets(),
+                      input_extract.getStrides(), /*src_rank=*/rank,
                       /*dst_rank=*/peer_replica_id, buffer_index,
                       ctx.world_size);
   }
@@ -2404,8 +2419,10 @@ mlir::LogicalResult RewriteAllGather(mlir::stablehlo::AllGatherOp op,
   llvm::SmallVector<mlir::Value, 2> peer_tiles;
   peer_tiles.reserve(ctx.operands.size());
   for (const AllGatherOperandContext& operand : ctx.operands) {
+    xtile::ExtractTileOp input_extract = operand.input_extract;
     peer_tiles.push_back(EmitPullTileFromPeer(
-        builder, rewriter, operand, /*own_rank=*/ctx.entry_func.getRank(),
+        builder, operand, input_extract.getType(), input_extract.getOffsets(),
+        input_extract.getStrides(), /*own_rank=*/ctx.entry_func.getRank(),
         /*src_rank=*/peer_replica_id, buffer_index, ctx.world_size));
   }
   rewriter.replaceOp(op, peer_tiles);

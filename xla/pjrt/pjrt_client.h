@@ -734,8 +734,7 @@ class PjRtClient {
   // generate the executable. Load will use the CompileOptions from within the
   // executable.
   virtual absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Load(
-      std::shared_ptr<PjRtExecutable> executable,
-      const LoadOptions& load_options) {
+      PjRtExecutableRef executable, const LoadOptions& load_options) {
     return absl::UnimplementedError("Loading executable not supported.");
   }
 
@@ -1423,9 +1422,13 @@ class PjRtBuffer {
       const Layout* device_layout) = 0;
 
   // Copies a strided slice of the buffer's on-device bytes into a new buffer
-  // of `dst_shape` in the same memory space.
+  // of `dst_shape` in `dst_memory_space` without layout conversion.
+  // `dst_memory_space` must be a non-null, addressable memory space belonging
+  // to the same client. Unsupported memory-space combinations fail with
+  // UNIMPLEMENTED.
   virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> CopySlice(
-      const StridedGather& gather, const xla::Shape& dst_shape) {
+      const StridedGather& gather, const xla::Shape& dst_shape,
+      PjRtMemorySpace* dst_memory_space) {
     return absl::UnimplementedError("CopySlice is not supported.");
   }
 

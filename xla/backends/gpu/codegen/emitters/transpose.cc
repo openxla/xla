@@ -51,6 +51,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/emitters/ir/xla_gpu_ops.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/emitters/elemental_hlo_to_mlir.h"
@@ -70,7 +71,6 @@ limitations under the License.
 #include "xla/permutation_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
@@ -726,7 +726,8 @@ std::optional<IndexingMap> PackedTranspose::ComputeThreadIdToOutputIndexing(
     int64_t root_index, MLIRContext* mlir_context) const {
   auto map = GetOutputIndexing(mlir_context);
   auto hero_shape = analysis_.fusion_hero(root_index).shape();
-  if (!ShapeUtil::SameDimensions(hero_shape, spec_.original_output_shape())) {
+  if (!ShapeUtil::EqualIgnoringElementType(hero_shape,
+                                           spec_.original_output_shape())) {
     auto bitcast =
         GetBitcastMap(spec_.original_output_shape(), hero_shape, mlir_context);
     map = ComposeIndexingMaps(map, bitcast);
@@ -743,8 +744,8 @@ PackedTranspose::ComputeThreadIdToInputIndexing(
   if (GetDescriptionForTiledTransposeEmitter(hero)) {
     auto map = GetInputIndexing(mlir_context);
     auto operand_shape = hero.operand(0)->shape();
-    if (!ShapeUtil::SameDimensions(operand_shape,
-                                   spec_.original_input_shape())) {
+    if (!ShapeUtil::EqualIgnoringElementType(operand_shape,
+                                             spec_.original_input_shape())) {
       auto bitcast = GetBitcastMap(spec_.original_input_shape(), operand_shape,
                                    mlir_context);
       map = ComposeIndexingMaps(map, bitcast);
@@ -818,8 +819,9 @@ PackedTranspose::WriteResult PackedTranspose::EmitWriteToShMemMlir(
           // Compute bitcasted indices for this specific transpose if needed.
           ValueRange indices = input_indices;
           SmallVector<Value> indices_storage;
-          if (!ShapeUtil::SameDimensions(transpose->operand(0)->shape(),
-                                         spec_.original_input_shape())) {
+          if (!ShapeUtil::EqualIgnoringElementType(
+                  transpose->operand(0)->shape(),
+                  spec_.original_input_shape())) {
             auto map =
                 GetBitcastMap(spec_.original_input_shape(),
                               transpose->operand(0)->shape(), mlir_context);

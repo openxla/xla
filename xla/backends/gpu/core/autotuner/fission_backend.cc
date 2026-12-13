@@ -23,6 +23,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -30,16 +31,17 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
 #include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/core/autotuner/gpu_codegen_backend.h"
 #include "xla/backends/gpu/core/autotuner/gpu_default_backend_policy.h"
-#include "xla/backends/gpu/cost_model/combined_gpu_performance_model.h"
-#include "xla/backends/gpu/cost_model/fusion_analysis_cache.h"
-#include "xla/backends/gpu/cost_model/gpu_hlo_cost_analysis.h"
-#include "xla/backends/gpu/cost_model/gpu_indexing_performance_model.h"
-#include "xla/backends/gpu/cost_model/gpu_performance_model_base.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/combined_gpu_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/priority_fusion.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -52,6 +54,7 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/hlo/utils/hlo_traversal.h"
+#include "xla/primitive_util.h"
 #include "xla/service/compiler.h"
 #include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -108,6 +111,29 @@ absl::Status InlineFissionedComputation(HloInstruction* fusion_instr,
   return absl::OkStatus();
 }
 
+// Removes identity reduce-precision instructions left inside fusions formed
+// before SimplifyFPConversions. Triton and native emitters lower these as
+// no-ops, whereas fission would otherwise materialize standalone kernels.
+absl::Status RemoveNoOpReducePrecision(HloComputation* computation) {
+  for (HloInstruction* instr : computation->MakeInstructionPostOrder()) {
+    if (instr->opcode() != HloOpcode::kReducePrecision ||
+        instr->HasControlDependencies()) {
+      continue;
+    }
+    const auto* reduce_precision = Cast<HloReducePrecisionInstruction>(instr);
+    HloInstruction* operand = instr->mutable_operand(0);
+    if (!ShapeUtil::Equal(reduce_precision->shape(), operand->shape())) {
+      continue;
+    }
+    if (primitive_util::HasFloatingPointPrecision(
+            operand->shape().element_type(), reduce_precision->exponent_bits(),
+            reduce_precision->mantissa_bits())) {
+      ABSL_RETURN_IF_ERROR(computation->ReplaceInstruction(instr, operand));
+    }
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 absl::StatusOr<FissionBackend::FissionedModuleWithInstrs>
@@ -143,71 +169,48 @@ FissionBackend::GetSupportedConfigs(const HloInstruction& instr) {
       *fissioned_instrs.instructions[0]);
 }
 
-absl::StatusOr<std::vector<CodegenBackend::EstimatedConfig>>
-FissionBackend::GetSupportedConfigsWithEstimates(const HloInstruction& instr) {
+absl::StatusOr<std::vector<std::optional<absl::Duration>>>
+FissionBackend::EstimateConfigs(
+    const HloInstruction& instr,
+    absl::Span<const BackendConfig* absl_nonnull const> configs) {
   ABSL_ASSIGN_OR_RETURN(FissionedModuleWithInstrs fissioned_instrs,
                         GetFissionedModuleWithSupportedInstrs(instr));
   if (fissioned_instrs.instructions.empty()) {
-    return std::vector<EstimatedConfig>{};
+    return absl::InvalidArgumentError(
+        "FissionBackend does not support this instruction.");
   }
+
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<std::optional<absl::Duration>> underlying_estimates,
+      codegen_backend_->EstimateConfigs(*fissioned_instrs.instructions[0],
+                                        configs));
+  // It does not make sense to estimate prologue and epilogue without
+  // estimates from the underlying backend.
+  if (!absl::c_any_of(underlying_estimates,
+                      [](const std::optional<absl::Duration>& est) {
+                        return est.has_value() && *est > absl::ZeroDuration();
+                      })) {
+    return underlying_estimates;
+  }
+
+  ABSL_ASSIGN_OR_RETURN(
+      absl::Duration prologue_epilogue_est,
+      EstimateFissionPrologueEpilogue(std::move(fissioned_instrs.module)));
+  VLOG(5) << "Prologue and epilogue estimates with overheads: "
+          << absl::ToDoubleMicroseconds(prologue_epilogue_est);
 
   const size_t num_fissioned_instructions =
       fissioned_instrs.instructions.size();
-
-  ABSL_ASSIGN_OR_RETURN(std::vector<EstimatedConfig> underlying_configs,
-                        codegen_backend_->GetSupportedConfigsWithEstimates(
-                            *fissioned_instrs.instructions[0]));
-
-  const bool has_underlying_estimates =
-      absl::c_any_of(underlying_configs, [](const EstimatedConfig& config) {
-        return config.estimated_runtime.has_value() &&
-               *config.estimated_runtime > absl::ZeroDuration();
-      });
-
-  // It does not make sense to estimate prologue and epilogue without
-  // estimates from the underlying backend.
-  if (!has_underlying_estimates) {
-    return underlying_configs;
-  }
-
-  absl::StatusOr<absl::Duration> prologue_epilogue_est =
-      EstimateFissionPrologueEpilogue(std::move(fissioned_instrs.module));
-
-  if (!prologue_epilogue_est.ok()) {
-    VLOG(1) << "Failed to estimate fissioned prologue and epilogue for "
-               "instruction "
-            << instr.name() << ", returning configs without estimates: "
-            << prologue_epilogue_est.status();
-    // Even though the underlying estimates may be present we cannot use them
-    // because we don't have prologue and epilogue estimates.
-    for (EstimatedConfig& config : underlying_configs) {
-      config.estimated_runtime = std::nullopt;
-    }
-    return underlying_configs;
-  }
-
-  VLOG(5) << "Prologue and epilogue estimates with overheads: "
-          << absl::ToDoubleMicroseconds(*prologue_epilogue_est);
-
-  for (EstimatedConfig& config : underlying_configs) {
-    if (config.estimated_runtime.has_value() &&
-        *config.estimated_runtime > absl::ZeroDuration()) {
-      absl::Duration fissioned_kernel_runtime =
-          *config.estimated_runtime +
-          GpuPerformanceModelBase::kKernelLaunchOverhead;
-
-      VLOG(5) << "Config " << config.config->ShortDebugString()
-              << " kernel runtime: "
-              << absl::ToDoubleMicroseconds(fissioned_kernel_runtime) << " us";
+  for (std::optional<absl::Duration>& est : underlying_estimates) {
+    if (est.has_value() && *est > absl::ZeroDuration()) {
       // We assume that fissioned instructions take the same time since they
       // have the same config.
-      config.estimated_runtime =
-          (num_fissioned_instructions * fissioned_kernel_runtime) +
-          *prologue_epilogue_est;
+      est = num_fissioned_instructions *
+                (*est + GpuPerformanceModelBase::kKernelLaunchOverhead) +
+            prologue_epilogue_est;
     }
   }
-
-  return underlying_configs;
+  return underlying_estimates;
 }
 
 absl::StatusOr<std::unique_ptr<BackendConfig>> FissionBackend::GetDefaultConfig(
@@ -386,6 +389,8 @@ FissionBackend::GetFissionedAndRewrittenModule(
   DebugOptions options = debug_options();
   AdjustDebugOptionsForAutotuning(options);
   hlo_module->mutable_config().set_debug_options(options);
+  ABSL_RETURN_IF_ERROR(
+      RemoveNoOpReducePrecision(hlo_module->entry_computation()));
   ABSL_RETURN_IF_ERROR(rewriter_pipeline_->Run(hlo_module.get()).status());
   return hlo_module;
 }
