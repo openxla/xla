@@ -15,8 +15,10 @@ limitations under the License.
 
 #include "xla/backends/cpu/collectives/mpi_communicator.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -135,6 +137,50 @@ Future<> MpiCommunicator::AllReduce(se::DeviceAddressBase send_buffer,
   ABSL_ASSIGN_OR_RETURN(MPI_Op op, ReductionKindToMpiOp(reduction_kind, type));
   ABSL_RETURN_IF_ERROR(MpiErrorToAbslStatus(MPI_Allreduce(
       send_buffer.opaque(), recv_buffer.opaque(), count, type, op, comm_)));
+  return absl::OkStatus();
+}
+
+Future<> MpiCommunicator::Broadcast(se::DeviceAddressBase send_buffer,
+                                    se::DeviceAddressBase recv_buffer,
+                                    PrimitiveType dtype, size_t count,
+                                    RankId root, const Executor&) {
+  if (root.value() < 0 || root.value() >= mpi_size_) {
+    return absl::InvalidArgumentError("Broadcast root is outside the clique");
+  }
+  if (!primitive_util::IsArrayType(dtype)) {
+    return absl::InvalidArgumentError("Invalid broadcast datatype");
+  }
+  const size_t width = primitive_util::ByteWidth(dtype);
+  const bool is_root = mpi_rank_ == root.value();
+  if (count > recv_buffer.size() / width ||
+      (is_root && count > send_buffer.size() / width)) {
+    return absl::InvalidArgumentError("Broadcast buffer is too small");
+  }
+
+  size_t remaining = count * width;
+  if (remaining == 0) {
+    // An empty broadcast still participates in MPI collective ordering.
+    std::byte dummy;
+    return MpiErrorToAbslStatus(
+        MPI_Bcast(&dummy, 0, MPI_BYTE, root.value(), comm_));
+  }
+  if (!recv_buffer.opaque() || (is_root && !send_buffer.opaque())) {
+    return absl::InvalidArgumentError("Null broadcast buffer");
+  }
+  auto* output = static_cast<std::byte*>(recv_buffer.opaque());
+  if (is_root && send_buffer.opaque() != output) {
+    std::memmove(output, send_buffer.opaque(), remaining);
+  }
+
+  // Use MPI_BYTE to preserve bit patterns and cap each MPI-3 count at INT_MAX.
+  constexpr size_t kMaxChunk = std::numeric_limits<int>::max();
+  while (remaining != 0) {
+    const auto chunk = static_cast<int>(std::min(remaining, kMaxChunk));
+    ABSL_RETURN_IF_ERROR(MpiErrorToAbslStatus(
+        MPI_Bcast(output, chunk, MPI_BYTE, root.value(), comm_)));
+    output += chunk;
+    remaining -= chunk;
+  }
   return absl::OkStatus();
 }
 
