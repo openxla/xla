@@ -1831,13 +1831,24 @@ absl::Status RunDynamicSliceFusionPasses(HloModule* hlo_module,
       opts.xla_gpu_experimental_enable_dynamic_slice_table_offsets());
 
   if (opts.xla_gpu_enable_dynamic_slice_fusion()) {
-    DynamicSliceFusionRewriterV2::Options opts;
-    opts.predicate = [platform_id](const HloInstruction* instr) {
+    DynamicSliceFusionRewriterV2::Options dsf_opts;
+    dsf_opts.predicate = [platform_id](const HloInstruction* instr) {
       return IsNonFusedCublasLtMatmul(*instr) ||
              IsFfiCustomCall(instr, platform_id);
     };
+    const bool redirect_multi_user_dus =
+        opts.xla_gpu_experimental_enable_dynamic_slice_multi_user_dus_redirection();
+    dsf_opts.redirect_multi_user_dus = redirect_multi_user_dus;
+    dsf_opts.look_through_single_array_opt_barrier = redirect_multi_user_dus;
+    dsf_opts.allow_ancestor_carry_users = redirect_multi_user_dus;
+    dsf_opts.redirect_while_last_slice_outputs = redirect_multi_user_dus;
     pipeline.AddPass<DynamicSliceFusionRewriterV2>(platform_id,
-                                                   std::move(opts));
+                                                   std::move(dsf_opts));
+    if (redirect_multi_user_dus) {
+      pipeline.AddPass<HloDCE>();
+      pipeline.AddPass<TupleSimplifier>();
+      pipeline.AddPass<HloDCE>();
+    }
   }
 
   ABSL_RETURN_IF_ERROR(

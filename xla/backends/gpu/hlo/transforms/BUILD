@@ -1961,6 +1961,7 @@ cc_library(
     tags = ["gpu"],
     deps = [
         ":dynamic_slice_fusion",
+        "//xla:literal_util",
         "//xla:shape_util",
         "//xla:status_macros",
         "//xla:xla_data_proto_cc",
@@ -1971,6 +1972,7 @@ cc_library(
         "//xla/hlo/ir:hlo",
         "//xla/hlo/ir:hlo_instruction_utils",
         "//xla/hlo/pass:hlo_pass",
+        "//xla/hlo/transforms/simplifiers:while_loop_simplifier",
         "//xla/service/gpu:backend_configs_cc",
         "//xla/service/gpu:ir_emission_utils",
         "//xla/stream_executor:platform_id",
