@@ -2645,6 +2645,11 @@ class HloInstruction {
       bool ignore_channel_id_values,
       bool ignore_commutative_operand_order) const;
 
+  // Drops shape-coupled window bounds copied from `source` when this
+  // instruction changes opcode, output shape, or any operand shape, while
+  // keeping `output_window_bounds` across same-shape elementwise rewrites.
+  void StripStaleWindowBoundsAttrs(const HloInstruction& source);
+
   // Set the computation containing this instruction.
   void set_parent(HloComputation* computation) { parent_ = computation; }
 

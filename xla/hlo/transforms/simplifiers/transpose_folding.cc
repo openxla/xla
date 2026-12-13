@@ -126,6 +126,9 @@ absl::Status FoldTransposeIntoDot(InstructionOperandsPair& pair) {
       dot->parent()->AddInstruction(HloInstruction::CreateDot(
           dot->shape(), lhs, rhs, new_dot_dims, dot->precision_config()));
   dot->SetupDerivedInstruction(new_dot);
+  // Folding operand transposes into dimension numbers preserves the op's
+  // logical dimensions, so keep all frontend attributes verbatim.
+  new_dot->set_frontend_attributes(dot->frontend_attributes());
   return dot->parent()->ReplaceInstruction(dot, new_dot);
 }
 
@@ -203,6 +206,7 @@ bool FoldTransposeIntoConvolution(InstructionOperandsPair& pair) {
   auto new_conv =
       convolution.CloneWithNewOperands(convolution.shape(), new_operands);
   new_conv->set_convolution_dimension_numbers(new_dnums);
+  new_conv->set_frontend_attributes(convolution.frontend_attributes());
   CHECK_OK(convolution.parent()->ReplaceWithNewInstruction(
       &convolution, std::move(new_conv)));
 

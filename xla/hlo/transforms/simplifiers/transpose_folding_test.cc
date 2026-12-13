@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/service/shape_inference.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/side_effect_util.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -822,6 +823,43 @@ ENTRY entry_computation {
       conv->convolution_dimension_numbers();
   EXPECT_EQ(dnums.input_batch_dimension(), 1);
   EXPECT_EQ(dnums.input_feature_dimension(), 0);
+}
+
+TEST_F(TransposeFoldingTest, FoldDotAndConvTransposePreservesWindowBounds) {
+  constexpr absl::string_view kHloString = R"(
+HloModule FoldWindowBounds
+
+ENTRY entry_computation {
+  p0 = f32[16,8] parameter(0)
+  p1 = f32[32,16] parameter(1)
+  p0_t = f32[8,16] transpose(p0), dimensions={1,0}
+  p1_t = f32[16,32] transpose(p1), dimensions={1,0}
+  dot = f32[8,32] dot(p0_t, p1_t), lhs_contracting_dims={1}, rhs_contracting_dims={0},
+      frontend_attributes={output_window_bounds="1,1",kernel_window_bounds="2,1",buffering_level="3"}
+  conv = f32[8,32] convolution(p0_t, p1_t), dim_labels=bf_io->bf,
+      frontend_attributes={output_window_bounds="1,1",kernel_window_bounds="2,1",buffering_level="3"}
+  ROOT out = (f32[8,32], f32[8,32]) tuple(dot, conv)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloString));
+
+  EXPECT_THAT(TransposeFolding().Run(module.get()), IsOkAndHolds(true));
+
+  HloInstruction* root = module->entry_computation()->root_instruction();
+  HloInstruction* folded_dot = root->mutable_operand(0);
+  EXPECT_THAT(folded_dot, op::Dot(op::Parameter(0), op::Parameter(1)));
+  EXPECT_EQ(folded_dot->get_frontend_attribute(kOutputWindowBoundsAttr), "1,1");
+  EXPECT_EQ(folded_dot->get_frontend_attribute(kKernelWindowBoundsAttr), "2,1");
+  EXPECT_EQ(folded_dot->get_frontend_attribute(kBufferingLevelAttr), "3");
+
+  HloInstruction* folded_conv = root->mutable_operand(1);
+  EXPECT_THAT(folded_conv, op::Convolution(op::Parameter(0), op::Parameter(1)));
+  EXPECT_EQ(folded_conv->get_frontend_attribute(kOutputWindowBoundsAttr),
+            "1,1");
+  EXPECT_EQ(folded_conv->get_frontend_attribute(kKernelWindowBoundsAttr),
+            "2,1");
+  EXPECT_EQ(folded_conv->get_frontend_attribute(kBufferingLevelAttr), "3");
 }
 
 }  // namespace
