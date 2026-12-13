@@ -710,7 +710,8 @@ absl::StatusOr<std::pair<std::string, std::string>> SerializeProgram(
                 xla::Serialize(module.mlir_module(), target_version,
                                sdy_version,
                                /*inplace=*/allow_in_place_mlir_modification));
-            return {std::make_pair(code, std::string(pjrt::kMlirFormat))};
+            return std::make_pair(std::move(code),
+                                  std::string(pjrt::kMlirFormat));
           },
           [](const xla::XlaComputation* program)
               -> absl::StatusOr<std::pair<std::string, std::string>> {
