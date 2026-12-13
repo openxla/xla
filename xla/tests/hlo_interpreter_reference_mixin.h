@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_TESTS_HLO_INTERPRETER_REFERENCE_MIXIN_H_
 
 #include <memory>
+#include <utility>
 
 #include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/service/hlo_runner.h"
@@ -41,8 +42,11 @@ class HloInterpreterReferenceMixin : public HloRunnerAgnosticReferenceMixin<T> {
   template <typename... BaseArgs>
   explicit HloInterpreterReferenceMixin(BaseArgs&&... base_args)
       : HloRunnerAgnosticReferenceMixin<T>(
-            std::make_unique<HloRunner>(MakeAotAwareInterpreterClient(
-                []() { return std::make_unique<HloEvaluator>(); })),
+            std::make_unique<HloRunner>(MakeAotAwareInterpreterClient([]() {
+              auto evaluator = std::make_unique<HloEvaluator>();
+              evaluator->set_use_fast_path(true);
+              return evaluator;
+            })),
             std::forward<BaseArgs>(base_args)...) {}
   ~HloInterpreterReferenceMixin() override = default;
 };
