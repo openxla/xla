@@ -761,7 +761,7 @@ func.func @exp_in_if(%arg0: f64, %cond: i1) -> f64 {
 // -----
 
 // Intrinsic lowering must not also simplify nested region block arguments.
-// This extra region work is pathological on the reporter's large fusion.
+// This extra region work is pathological on large fusions with many nested regions.
 func.func @preserve_cfg_blocks(%arg0: f64) -> f64 {
   cf.br ^next(%arg0 : f64)
 ^next(%unused: f64):
