@@ -178,6 +178,15 @@ int64_t OperandCountAfterFusing(const HloInstruction* fusion,
   return count;
 }
 
+bool IsTriviallyDuplicable(const HloInstruction& instruction) {
+  return instruction.opcode() == HloOpcode::kConstant ||
+         instruction.opcode() == HloOpcode::kBroadcast ||
+         instruction.opcode() == HloOpcode::kIota ||
+         (instruction.opcode() == HloOpcode::kConvert &&
+          ShapeUtil::ByteSizeOf(instruction.operand(0)->shape()) <
+              ShapeUtil::ByteSizeOf(instruction.shape()));
+}
+
 }  // namespace
 
 bool CpuInstructionFusion::IsExpensive(const HloInstruction& instruction) {
@@ -566,6 +575,21 @@ FusionDecision CpuInstructionFusion::ShouldFuse(HloInstruction* consumer,
     }
   }
 
+  // Cap how many times any non-trivial producer may be duplicated across
+  // fusions. Without this bound, chains read by many downstream kernels (e.g.
+  // running maximum or deep reverse-mode AD chains) are copied quadratically
+  // across separate fusions even when each individual fusion stays small.
+  static constexpr int kMaxProducerDuplications = 4;
+  if (may_duplicate() && FusionWouldDuplicate(*producer, *consumer) &&
+      !IsTriviallyDuplicable(*producer)) {
+    auto it = producer_duplication_counts_.find(producer->unique_id());
+    if (it != producer_duplication_counts_.end() &&
+        it->second >= kMaxProducerDuplications) {
+      return FusionDecision::Forbid(
+          "Producer has reached the maximum cross-fusion duplication count.");
+    }
+  }
+
   if (consumer->opcode() == HloOpcode::kDot) {
     // In the general case we call out to optimized "black box" GEMM routines
     // for Dot, which precludes fusion.  However, in very specific cases, we try
@@ -621,6 +645,10 @@ HloInstruction* CpuInstructionFusion::FuseInstruction(
     HloInstruction* fusion_instruction, HloInstruction* producer) {
   if (!may_duplicate()) {
     return InstructionFusion::FuseInstruction(fusion_instruction, producer);
+  }
+
+  if (FusionWouldDuplicate(*producer, *fusion_instruction)) {
+    ++producer_duplication_counts_[producer->unique_id()];
   }
 
   auto evaluation = fusion_node_evaluations_.find(fusion_instruction);

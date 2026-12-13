@@ -60,6 +60,7 @@ class CpuInstructionFusion : public InstructionFusion {
                                const absl::flat_hash_set<absl::string_view>&
                                    execution_threads) override {
     fusion_node_evaluations_.clear();
+    producer_duplication_counts_.clear();
     ABSL_ASSIGN_OR_RETURN(max_fusion_operands_,
                           options::MaxFusionOperands(module->config()));
     ComputeInstructionsToSkip(module, execution_threads);
@@ -81,6 +82,10 @@ class CpuInstructionFusion : public InstructionFusion {
   // indexed with different index vectors.
   absl::flat_hash_map<const HloInstruction*, FusionNodeIndexingEvaluation>
       fusion_node_evaluations_;
+
+  // Tracks how many times each producer instruction (keyed by unique_id) has
+  // been duplicated into a fusion during the current pass run.
+  absl::flat_hash_map<int, int> producer_duplication_counts_;
 
   absl::flat_hash_set<const HloInstruction*> instructions_to_skip_;
 
