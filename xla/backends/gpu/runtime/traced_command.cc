@@ -56,6 +56,7 @@ absl::StatusOr<const se::CommandBuffer::Command*> TracedCommand::Record(
                              [&](se::Stream* stream) {
                                ExecuteParams trace_params = execute_params;
                                trace_params.stream = stream;
+                               trace_params.is_recording_command_buffer = true;
                                return ExecuteOnStream(trace_params);
                              });
 }

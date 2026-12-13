@@ -40,11 +40,15 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/cubin_custom_kernel_compiler.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
+#include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/libraries/cub/cub_support_utils.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_registry.h"
+#include "xla/backends/gpu/runtime/all_to_all_thunk.h"
+#include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/custom_call_thunk.h"
+#include "xla/backends/gpu/runtime/execution_stream_id.h"
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/target_config/target_config.h"
@@ -502,6 +506,88 @@ ENTRY main {
   EXPECT_THAT(CompileToThunks(module.get(), dummy_llvm_compiler),
               StatusIs(absl::StatusCode::kInternal,
                        HasSubstr("Stable sort not supported")));
+}
+
+TEST_F(CompileModuleToLlvmIrTest, P2pAllToAllGetsDedicatedCommunicationId) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule test, replica_count=2, is_scheduled=true
+
+wrapped_p2p {
+  p0 = f32[2,4] parameter(0)
+  ROOT a2a = f32[2,4] all-to-all(p0), replica_groups={{0,1}}, dimensions={0}
+}
+
+wrapped_default {
+  p0 = f32[2,4] parameter(0)
+  ROOT a2a = f32[2,4] all-to-all(p0), replica_groups={{0,1}}, dimensions={0}
+}
+
+ENTRY main {
+  p0 = f32[2,4] parameter(0)
+  p2p_start = ((f32[2,4]), f32[2,4]) async-start(p0), calls=wrapped_p2p,
+      frontend_attributes={_xla_gpu_collective_stream="p2p"}
+  p2p_done = f32[2,4] async-done(p2p_start)
+  def_start = ((f32[2,4]), f32[2,4]) async-start(p2p_done), calls=wrapped_default
+  ROOT def_done = f32[2,4] async-done(def_start)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  DebugOptions debug_options = module->config().debug_options();
+  debug_options.set_xla_gpu_use_memcpy_local_p2p(true);
+  debug_options.clear_xla_gpu_enable_command_buffer();
+  module->mutable_config().set_debug_options(debug_options);
+
+  ASSERT_OK_AND_ASSIGN(
+      GpuTopology gpu_topology,
+      GetGpuTopologyForPlatform("nvidia_h100", /*num_partitions=*/1,
+                                /*num_hosts_per_partition=*/1,
+                                /*num_devices_per_host=*/2));
+  auto dummy_llvm_compiler =
+      [](llvm::Module&, absl::optional_ref<const GpuKernelSpec>,
+         absl::string_view, const se::DeviceDescription&,
+         const DebugOptions&) -> absl::StatusOr<std::vector<uint8_t>> {
+    return std::vector<uint8_t>{1};
+  };
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "compile", 1);
+  CubinCustomKernelCompiler kernel_compiler(
+      dummy_llvm_compiler, gpu_topology.gpu_target_config().device_description,
+      module->config().debug_options(), gpu_topology,
+      llvm::Triple(nvptx::TargetTriple()), nvptx::DataLayout(), &thread_pool);
+  llvm::LLVMContext llvm_context;
+  GpuAliasInfo alias_info(gpu_topology.gpu_target_config().device_description);
+  auto buffer_size_bytes_function = [](const BufferValue& buffer_value) {
+    return ShapeUtil::ByteSizeOf(buffer_value.shape(), /*pointer_size=*/8);
+  };
+  llvm_ir::LLVMCommandLineOptionsReleasableLock llvm_options_lock({});
+  MlirContextPool mlir_context_pool([]() { return CreateMlirContext(); });
+
+  ASSERT_OK_AND_ASSIGN(
+      CompileModuleResults results,
+      CompileModuleToThunks(module.get(), &llvm_context, nvptx::TargetTriple(),
+                            nvptx::DataLayout(), se::cuda::kCudaPlatformId,
+                            gpu_topology, &alias_info,
+                            buffer_size_bytes_function, llvm_options_lock,
+                            &kernel_compiler, xla::cpu::TargetMachineOptions{},
+                            &mlir_context_pool));
+
+  std::vector<std::pair<CommunicationStreamId, CommunicationId>> emitted;
+  for (const std::unique_ptr<Thunk>& thunk : results.executable->thunks()) {
+    if (thunk->kind() == Thunk::kAsyncStart) {
+      const auto& start = static_cast<const AsyncStartThunk&>(*thunk);
+      ASSERT_EQ(start.thunks().size(), 1);
+      ASSERT_EQ(start.thunks()[0]->kind(), Thunk::kAllToAll);
+      const auto& a2a = static_cast<const AllToAllThunk&>(*start.thunks()[0]);
+      ASSERT_TRUE(start.execution_stream_id().is_communication());
+      emitted.emplace_back(start.execution_stream_id().communication_id(),
+                           a2a.communication_id());
+    }
+  }
+  EXPECT_THAT(
+      emitted,
+      ElementsAre(
+          std::make_pair(CommunicationStreamId(1), CommunicationId(2)),
+          std::make_pair(CommunicationStreamId(0), CommunicationId(0))));
 }
 }  // namespace
 }  // namespace xla::gpu

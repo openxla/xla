@@ -276,6 +276,111 @@ TEST(CollectiveThunkTest, ProtoRoundTrip) {
   EXPECT_THAT(round_trip_proto, EqualsProto(proto));
 }
 
+TEST(CollectiveThunkTest, ProtoRoundTripWithP2pFields) {
+  ThunkProto proto = tsl::proto_testing::ParseTextProtoOrDie<ThunkProto>(
+      R"pb(
+        thunk_info { profile_annotation: "p2p_all_to_all" }
+        all_to_all_thunk {
+          collective_config {}
+          has_split_dimension: true
+          p2p_memcpy_enabled: true
+          skip_self_copy: true
+          communication_id: 2
+        }
+      )pb");
+
+  Thunk::ThunkInfo thunk_info;
+  thunk_info.profile_annotation = proto.thunk_info().profile_annotation();
+
+  std::vector<BufferAllocation> buffer_allocations = {
+      BufferAllocation(/*index=*/0, /*size=*/4, /*color=*/0)};
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<AllToAllThunk> thunk,
+      AllToAllThunk::FromProto(thunk_info, proto.all_to_all_thunk(),
+                               buffer_allocations, /*devices_per_host=*/1));
+  EXPECT_EQ(thunk->communication_id(), CommunicationId(2));
+  EXPECT_TRUE(thunk->skip_self_copy());
+
+  ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
+  EXPECT_THAT(round_trip_proto, EqualsProto(proto));
+}
+
+TEST(CollectiveThunkTest, P2pAllToAllWarmupAndRendezvousPerCall) {
+  class ExposedAllToAllThunk : public AllToAllThunk {
+   public:
+    using AllToAllThunk::AllToAllThunk;
+    using AllToAllThunk::RequiresRendezvous;
+    using AllToAllThunk::RequiresRendezvousForCall;
+  };
+
+  se::StreamExecutor* executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, executor->CreateStream());
+  ReplicaGroup rg;
+  rg.add_replica_ids(0);
+  rg.add_replica_ids(1);
+  AllToAllConfig config;
+  config.config.operand_element_type = {F32};
+  config.config.replica_groups = {rg};
+  config.config.group_mode = COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA;
+  config.has_split_dimension = true;
+
+  BufferAllocation alloc(/*index=*/0, 2 * sizeof(float), /*color=*/0);
+  ShapedSlice slice{BufferAllocation::Slice(&alloc, 0, 2 * sizeof(float)),
+                    ShapeUtil::MakeShape(F32, {2})};
+  CollectiveThunk::Buffer buf{.element_count = 2,
+                              .source_buffer = slice,
+                              .destination_buffer = slice,
+                              .source_memory_space = 0,
+                              .destination_memory_space = 0};
+  ExposedAllToAllThunk thunk(Thunk::ThunkInfo(), config, {buf},
+                             /*p2p_memcpy_enabled=*/true,
+                             /*devices_per_host=*/2, CommunicationId(2));
+  EXPECT_FALSE(thunk.RequiresRendezvous());
+  EXPECT_EQ(thunk.communication_id(), CommunicationId(2));
+
+  DeviceAssignment device_assignment(/*replica_count=*/2,
+                                     /*computation_count=*/1);
+  device_assignment(0, 0) = 0;
+  device_assignment(1, 0) = 1;
+  ServiceExecutableRunOptions run_options;
+  run_options.mutable_run_options()->set_stream(stream.get());
+  run_options.mutable_run_options()->set_device_assignment(&device_assignment);
+  ASSERT_OK_AND_ASSIGN(
+      CollectiveParams collective_params,
+      CollectiveParams::Create(run_options, /*async_streams=*/{},
+                               LocalDeviceId(0)));
+  collective_params.local_device_count = 2;
+
+  se::DeviceAddress<float> mem = executor->AllocateArray<float>(2, 0);
+  se::StreamExecutorAddressAllocator allocator(executor);
+  BufferAllocations allocations({mem}, 0, &allocator);
+  Thunk::ExecuteParams params = Thunk::ExecuteParams::Create(
+      run_options, allocations, stream.get(),
+      /*command_buffer_trace_stream=*/stream.get(), &collective_params,
+      /*collective_cliques=*/nullptr, /*collective_memory=*/nullptr);
+
+  GpuCliqueKey local_key({GlobalDeviceId(0), GlobalDeviceId(1)},
+                         /*num_local_participants=*/2, CommunicationId(2));
+  // Eager local P2P memcpy skips the one-shot first-call rendezvous so it does
+  // not consume the flag before a later NCCL call/capture.
+  EXPECT_FALSE(thunk.RequiresRendezvousForCall(params, local_key));
+
+  // Recording or warming up a command buffer MUST keep the rendezvous active.
+  Thunk::ExecuteParams rec_params = params;
+  rec_params.is_recording_command_buffer = true;
+  EXPECT_TRUE(thunk.RequiresRendezvousForCall(rec_params, local_key));
+
+  Thunk::ExecuteParams warmup_params = params;
+  warmup_params.is_warming_up_command_buffer = true;
+  EXPECT_TRUE(thunk.RequiresRendezvousForCall(warmup_params, local_key));
+
+  // Cross-process (non-local) clique falls back to NCCL and needs rendezvous.
+  GpuCliqueKey non_local_key({GlobalDeviceId(0), GlobalDeviceId(1)},
+                             /*num_local_participants=*/1, CommunicationId(2));
+  EXPECT_TRUE(thunk.RequiresRendezvousForCall(params, non_local_key));
+}
+
 // Builds a MemzeroAllToAllThunk with one F32[length] src->dst buffer pair.
 static MemzeroAllToAllThunk MakeThunk(const BufferAllocation& alloc_src,
                                       const BufferAllocation& alloc_dst,

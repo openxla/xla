@@ -372,7 +372,9 @@ absl::Status CommandBufferThunk::ExecuteOnStream(const ExecuteParams& params) {
   // warm up iteration, run through thunks if they are present.
   if (!cmd_buffer->warmup_done && thunks_) {
     VLOG(2) << "Executing warm up iteration of command buffer thunk";
-    ABSL_RETURN_IF_ERROR(thunks_->ExecuteOnStream(params));
+    ExecuteParams warmup_params = params;
+    warmup_params.is_warming_up_command_buffer = true;
+    ABSL_RETURN_IF_ERROR(thunks_->ExecuteOnStream(warmup_params));
     cmd_buffer->warmup_done = true;
     return absl::OkStatus();
   }

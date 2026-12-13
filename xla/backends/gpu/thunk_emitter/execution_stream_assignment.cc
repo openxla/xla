@@ -47,6 +47,8 @@ limitations under the License.
 #include "xla/layout.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/collective_opt_utils.h"
+#include "xla/service/device_assignment.h"
+#include "xla/service/hlo_module_config.h"
 #include "xla/side_effect_util.h"
 
 namespace xla::gpu {
@@ -335,6 +337,80 @@ std::optional<CollectiveCommunicationDomain> FindCollectiveDomain(
   return *domain;
 }
 
+// Returns true if `hlo` is an `async-start` wrapping an intra-process
+// `all-to-all` that is explicitly annotated with
+// `_xla_gpu_collective_stream="p2p"` and will execute via peer D2D memcpy
+// rather than NCCL (`xla_gpu_use_memcpy_local_p2p=true`). Routing such ops to
+// `kPipelinedP2PStreamId0` (`CommunicationStreamId(1)`) lets local DMA run in
+// parallel with NCCL collectives (`all-gather`, `reduce-scatter`) on
+// `CommunicationStreamId(0)` without acquiring an NCCL stream concurrently.
+bool IsLocalMemcpyP2pAllToAll(const HloModule* module,
+                              const HloInstruction* hlo,
+                              ExecutionScopeKind kind,
+                              int64_t num_devices_per_process) {
+  if (kind != ExecutionScopeKind::kCommunication ||
+      num_devices_per_process <= 0 ||
+      !module->config().debug_options().xla_gpu_use_memcpy_local_p2p()) {
+    return false;
+  }
+  const auto* async_start = DynCast<HloAsyncStartInstruction>(hlo);
+  if (async_start == nullptr ||
+      async_start->async_wrapped_opcode() != HloOpcode::kAllToAll) {
+    return false;
+  }
+  const auto* a2a =
+      DynCast<HloAllToAllInstruction>(async_start->async_wrapped_instruction());
+  if (a2a == nullptr) {
+    return false;
+  }
+  const bool has_p2p_attr =
+      hlo->get_frontend_attribute(kCollectiveStreamAttrName) ==
+          kCollectiveStreamP2P ||
+      a2a->get_frontend_attribute(kCollectiveStreamAttrName) ==
+          kCollectiveStreamP2P;
+  if (!has_p2p_attr) {
+    return false;
+  }
+  // Empty replica_groups means all devices participate; reject conservatively
+  // so `IsAllReplicasLocal` does not return vacuous true without a static
+  // device assignment.
+  const std::vector<ReplicaGroup>& replica_groups = a2a->replica_groups();
+  if (replica_groups.empty()) {
+    return false;
+  }
+  absl::StatusOr<CollectiveOpGroupMode> group_mode =
+      GetCollectiveOpGroupMode(a2a);
+  if (!group_mode.ok()) {
+    return false;
+  }
+  const HloModuleConfig& config = module->config();
+  const int64_t total_devices =
+      static_cast<int64_t>(config.replica_count()) * config.num_partitions();
+  const bool has_valid_static_assignment =
+      config.has_static_device_assignment() &&
+      !config.static_device_assignment().IsAll(0);
+  // In a multi-process program without a non-sentinel static device assignment,
+  // raw replica/partition IDs cannot prove that runtime participants live in
+  // the same process. Keep the op on the default collective stream so any
+  // cross-process NCCL fallback does not share the dedicated P2P stream or run
+  // concurrently with `CommunicationStreamId(0)` collectives.
+  if (total_devices > num_devices_per_process && !has_valid_static_assignment) {
+    return false;
+  }
+  DeviceAssignment default_device_assignment;
+  const DeviceAssignment* device_assignment = nullptr;
+  if (has_valid_static_assignment) {
+    device_assignment = &config.static_device_assignment();
+  } else if (config.replica_count() > 0 && config.num_partitions() > 0) {
+    default_device_assignment =
+        DeviceAssignment(config.replica_count(), config.num_partitions());
+    default_device_assignment.FillIota(0);
+    device_assignment = &default_device_assignment;
+  }
+  return IsAllReplicasLocal(num_devices_per_process, replica_groups,
+                            *group_mode, device_assignment);
+}
+
 }  // namespace
 
 ExecutionStreamAssignment::ExecutionStreamAssignment(const HloModule* module,
@@ -413,6 +489,11 @@ ExecutionStreamAssignment::ExecutionStreamAssignment(const HloModule* module,
     if (!stream_id.has_value() && IsPipelinedP2P(hlo) &&
         options.number_of_communication_execution_streams > 1) {
       stream_id = GetP2PStreamId(hlo);
+    }
+    if (!stream_id.has_value() &&
+        IsLocalMemcpyP2pAllToAll(module, hlo, kind,
+                                 options.num_devices_per_process)) {
+      stream_id = ExecutionStreamId(kPipelinedP2PStreamId0);
     }
     if (!stream_id.has_value()) {
       stream_id = execution_streams.Next(kind);

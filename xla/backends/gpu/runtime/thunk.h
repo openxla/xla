@@ -471,6 +471,15 @@ class Thunk {
 
     LaunchOrdering* launch_ordering = nullptr;
 
+    // True while tracing operations into a command buffer via stream capture
+    // (e.g. `CollectiveThunk::Record`, `CollectiveGroupThunk::Record`).
+    bool is_recording_command_buffer = false;
+
+    // True during the pre-capture warmup pass executed by `CommandBufferThunk`
+    // so thunks with dual eager/captured paths (e.g. `AllToAllThunk` P2P
+    // memcpy vs. NCCL) warm up the same NCCL path that will later be captured.
+    bool is_warming_up_command_buffer = false;
+
     // Event the thunk records on its launch on stream, null without ordering.
     absl::StatusOr<stream_executor::Event*> TakeLaunchEvent(
         const Thunk* thunk, stream_executor::Stream* stream) const;

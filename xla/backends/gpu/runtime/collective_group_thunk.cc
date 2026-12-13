@@ -198,6 +198,7 @@ absl::StatusOr<const se::CommandBuffer::Command*> CollectiveGroupThunk::Record(
             ExecuteParams record_execute_params =
                 execute_params.WithComputeStream(stream);
             record_execute_params.launch_ordering = nullptr;
+            record_execute_params.is_recording_command_buffer = true;
             return ExecuteOnStream(record_execute_params);
           }));
 
