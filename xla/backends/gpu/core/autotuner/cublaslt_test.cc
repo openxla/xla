@@ -36,6 +36,7 @@ limitations under the License.
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/compiler.h"
 #include "xla/service/executable.h"
@@ -519,6 +520,500 @@ TEST_F(CublasLtBackendTest, EstimateConfigsFailsWithoutMlirContext) {
   EXPECT_THAT(backend_without_mlir.EstimateConfigs(instr, {gemm_config.get()}),
               StatusIs(absl::StatusCode::kFailedPrecondition));
 }
+
+TEST_F(CublasLtBackendTest, ApplyConfigInsideFusionPropagatesWorkspaceResize) {
+  const char* kDsfTupleRootHlo = R"(
+HloModule module
+
+dsf_body {
+  p0 = f32[100,100]{1,0} parameter(0)
+  p1 = f32[100,100]{1,0} parameter(1)
+  cc = (f32[100,100]{1,0}, s8[1024]{0}) custom-call(p0, p1),
+    custom_call_target="__cublas$lt$matmul",
+    backend_config={
+      "gemm_backend_config":{
+        "selected_algorithm":"0",
+        "alpha_real":1,
+        "beta":0,
+        "dot_dimension_numbers":{
+          "lhs_contracting_dimensions":["1"],
+          "rhs_contracting_dimensions":["0"],
+          "lhs_batch_dimensions":[],
+          "rhs_batch_dimensions":[]
+        },
+        "alpha_imag":0,
+        "epilogue":"DEFAULT"
+      }
+    }
+  out = f32[100,100]{1,0} get-tuple-element(cc), index=0
+  ws = s8[1024]{0} get-tuple-element(cc), index=1
+  ROOT res = (f32[100,100]{1,0}, s8[1024]{0}) tuple(out, ws)
+}
+
+ENTRY main {
+  p0 = f32[100,100]{1,0} parameter(0)
+  p1 = f32[100,100]{1,0} parameter(1)
+  fusion = (f32[100,100]{1,0}, s8[1024]{0}) fusion(p0, p1),
+    kind=kCustom, calls=dsf_body,
+    backend_config={"fusion_backend_config":{"kind":"__custom_fusion","custom_fusion_config":{"name":"dynamic_slice_fusion"}}}
+  out = f32[100,100]{1,0} get-tuple-element(fusion), index=0
+  ws = s8[1024]{0} get-tuple-element(fusion), index=1
+  ROOT tuple = (f32[100,100]{1,0}, s8[1024]{0}) tuple(out, ws)
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kDsfTupleRootHlo));
+  HloInstruction* fusion = module->entry_computation()
+                               ->root_instruction()
+                               ->mutable_operand(0)
+                               ->mutable_operand(0);
+  HloInstruction* cc =
+      fusion->fused_instructions_computation()->GetInstructionWithName("cc");
+  ASSERT_NE(cc, nullptr);
+
+  // Smaller requested workspace keeps existing shape intact.
+  BackendConfig small_cfg;
+  small_cfg.mutable_gemm()->set_algorithm(1);
+  small_cfg.mutable_gemm()->set_autotune_workspace_size(512);
+  EXPECT_OK(backend_.ApplyConfig(*cc, small_cfg));
+  EXPECT_EQ(cc->shape().tuple_shapes(1).dimensions(0), 1024);
+  EXPECT_EQ(fusion->shape().tuple_shapes(1).dimensions(0), 1024);
+
+  // Larger requested workspace propagates to inner GTE, fusion root, fusion,
+  // outer GTE, outer tuple, and entry_computation_layout.
+  BackendConfig large_cfg;
+  large_cfg.mutable_gemm()->set_algorithm(2);
+  large_cfg.mutable_gemm()->set_autotune_workspace_size(4096);
+  EXPECT_OK(backend_.ApplyConfig(*cc, large_cfg));
+  EXPECT_EQ(cc->shape().tuple_shapes(1).dimensions(0), 4096);
+  EXPECT_EQ(fusion->shape().tuple_shapes(1).dimensions(0), 4096);
+  EXPECT_EQ(module->entry_computation()
+                ->root_instruction()
+                ->shape()
+                .tuple_shapes(1)
+                .dimensions(0),
+            4096);
+  EXPECT_EQ(module->entry_computation_layout()
+                .result_layout()
+                .shape()
+                .tuple_shapes(1)
+                .dimensions(0),
+            4096);
+  EXPECT_OK(verifier().Run(module.get()).status());
+}
+
+TEST_F(CublasLtBackendTest, ApplyConfigInsideEntryRootFusionUpdatesLayout) {
+  const char* kDsfEntryRootHlo = R"(
+HloModule module
+
+dsf_body {
+  p0 = f32[100,100]{1,0} parameter(0)
+  p1 = f32[100,100]{1,0} parameter(1)
+  ROOT cc = (f32[100,100]{1,0}, s8[1024]{0}) custom-call(p0, p1),
+    custom_call_target="__cublas$lt$matmul",
+    backend_config={
+      "gemm_backend_config":{
+        "selected_algorithm":"0",
+        "alpha_real":1,
+        "beta":0,
+        "dot_dimension_numbers":{
+          "lhs_contracting_dimensions":["1"],
+          "rhs_contracting_dimensions":["0"],
+          "lhs_batch_dimensions":[],
+          "rhs_batch_dimensions":[]
+        },
+        "alpha_imag":0,
+        "epilogue":"DEFAULT"
+      }
+    }
+}
+
+ENTRY main {
+  p0 = f32[100,100]{1,0} parameter(0)
+  p1 = f32[100,100]{1,0} parameter(1)
+  ROOT fusion = (f32[100,100]{1,0}, s8[1024]{0}) fusion(p0, p1),
+    kind=kCustom, calls=dsf_body,
+    backend_config={"fusion_backend_config":{"kind":"__custom_fusion","custom_fusion_config":{"name":"dynamic_slice_fusion"}}}
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kDsfEntryRootHlo));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  HloInstruction* cc =
+      fusion->fused_instructions_computation()->root_instruction();
+
+  BackendConfig large_cfg;
+  large_cfg.mutable_gemm()->set_algorithm(3);
+  large_cfg.mutable_gemm()->set_autotune_workspace_size(8192);
+  EXPECT_OK(backend_.ApplyConfig(*cc, large_cfg));
+  EXPECT_EQ(fusion->shape().tuple_shapes(1).dimensions(0), 8192);
+  EXPECT_EQ(module->entry_computation_layout()
+                .result_layout()
+                .shape()
+                .tuple_shapes(1)
+                .dimensions(0),
+            8192);
+  EXPECT_OK(verifier().Run(module.get()).status());
+}
+
+TEST_F(CublasLtBackendTest, CompileDsfWrappedMatmulStripsScratchWorkspace) {
+  const char* kDsfMatmulHlo = R"(
+HloModule module
+
+dsf_body {
+  p0 = f32[100,100]{1,0} parameter(0)
+  p1 = f32[100,100]{1,0} parameter(1)
+  cc = (f32[100,100]{1,0}, s8[4194304]{0}) custom-call(p0, p1),
+    custom_call_target="__cublas$lt$matmul",
+    backend_config={
+      "gemm_backend_config":{
+        "selected_algorithm":"0",
+        "alpha_real":1,
+        "beta":0,
+        "dot_dimension_numbers":{
+          "lhs_contracting_dimensions":["1"],
+          "rhs_contracting_dimensions":["0"],
+          "lhs_batch_dimensions":[],
+          "rhs_batch_dimensions":[]
+        },
+        "alpha_imag":0,
+        "epilogue":"DEFAULT"
+      }
+    }
+  out = f32[100,100]{1,0} get-tuple-element(cc), index=0
+  ws = s8[4194304]{0} get-tuple-element(cc), index=1
+  ROOT res = (f32[100,100]{1,0}, s8[4194304]{0}) tuple(out, ws)
+}
+
+ENTRY main {
+  p0 = f32[100,100]{1,0} parameter(0)
+  p1 = f32[100,100]{1,0} parameter(1)
+  fusion = (f32[100,100]{1,0}, s8[4194304]{0}) fusion(p0, p1),
+    kind=kCustom, calls=dsf_body,
+    backend_config={"fusion_backend_config":{"kind":"__custom_fusion","custom_fusion_config":{"name":"dynamic_slice_fusion"}}}
+  ROOT out = f32[100,100]{1,0} get-tuple-element(fusion), index=0
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kDsfMatmulHlo));
+  const HloInstruction* fusion =
+      module->entry_computation()->root_instruction()->operand(0);
+  const HloInstruction* cc =
+      fusion->fused_instructions_computation()->GetInstructionWithName("cc");
+  ASSERT_NE(cc, nullptr);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<BackendConfig> config,
+                       backend_.GetDefaultConfig(*cc));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Executable> executable,
+                       backend_.Compile(*cc, *config));
+  EXPECT_FALSE(executable->result_shape().IsTuple());
+  EXPECT_TRUE(ShapeUtil::Equal(executable->result_shape(),
+                               ShapeUtil::MakeShape(F32, {100, 100})));
+}
+
+TEST_F(CublasLtBackendTest, ApplyConfigInsideFusionDirectWorkspaceGteRoot) {
+  const char* kHlo = R"(
+HloModule module
+
+dsf_body {
+  p0 = f32[100,100]{1,0} parameter(0)
+  p1 = f32[100,100]{1,0} parameter(1)
+  cc = (f32[100,100]{1,0}, s8[1024]{0}) custom-call(p0, p1),
+    custom_call_target="__cublas$lt$matmul",
+    backend_config={
+      "gemm_backend_config":{
+        "selected_algorithm":"0",
+        "alpha_real":1,
+        "beta":0,
+        "dot_dimension_numbers":{
+          "lhs_contracting_dimensions":["1"],
+          "rhs_contracting_dimensions":["0"],
+          "lhs_batch_dimensions":[],
+          "rhs_batch_dimensions":[]
+        },
+        "alpha_imag":0,
+        "epilogue":"DEFAULT"
+      }
+    }
+  ROOT ws = s8[1024]{0} get-tuple-element(cc), index=1
+}
+
+ENTRY main {
+  p0 = f32[100,100]{1,0} parameter(0)
+  p1 = f32[100,100]{1,0} parameter(1)
+  ROOT fusion = s8[1024]{0} fusion(p0, p1),
+    kind=kCustom, calls=dsf_body,
+    backend_config={"fusion_backend_config":{"kind":"__custom_fusion","custom_fusion_config":{"name":"dynamic_slice_fusion"}}}
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  HloInstruction* cc =
+      fusion->fused_instructions_computation()->GetInstructionWithName("cc");
+  ASSERT_NE(cc, nullptr);
+
+  BackendConfig large_cfg;
+  large_cfg.mutable_gemm()->set_algorithm(2);
+  large_cfg.mutable_gemm()->set_autotune_workspace_size(4096);
+  EXPECT_OK(backend_.ApplyConfig(*cc, large_cfg));
+  EXPECT_EQ(fusion->shape().dimensions(0), 4096);
+  EXPECT_EQ(
+      module->entry_computation_layout().result_layout().shape().dimensions(0),
+      4096);
+  EXPECT_OK(verifier().Run(module.get()).status());
+}
+
+TEST_F(CublasLtBackendTest,
+       ApplyConfigInsideFusionRejectsUnsupportedOuterUserWithoutMutating) {
+  const char* kHlo = R"(
+HloModule module
+
+dsf_body {
+  p0 = f32[100,100]{1,0} parameter(0)
+  p1 = f32[100,100]{1,0} parameter(1)
+  cc = (f32[100,100]{1,0}, s8[1024]{0}) custom-call(p0, p1),
+    custom_call_target="__cublas$lt$matmul",
+    backend_config={
+      "gemm_backend_config":{
+        "selected_algorithm":"0",
+        "alpha_real":1,
+        "beta":0,
+        "dot_dimension_numbers":{
+          "lhs_contracting_dimensions":["1"],
+          "rhs_contracting_dimensions":["0"],
+          "lhs_batch_dimensions":[],
+          "rhs_batch_dimensions":[]
+        },
+        "alpha_imag":0,
+        "epilogue":"DEFAULT"
+      }
+    }
+  out = f32[100,100]{1,0} get-tuple-element(cc), index=0
+  ws = s8[1024]{0} get-tuple-element(cc), index=1
+  ROOT res = (f32[100,100]{1,0}, s8[1024]{0}) tuple(out, ws)
+}
+
+ENTRY main {
+  p0 = f32[100,100]{1,0} parameter(0)
+  p1 = f32[100,100]{1,0} parameter(1)
+  fusion = (f32[100,100]{1,0}, s8[1024]{0}) fusion(p0, p1),
+    kind=kCustom, calls=dsf_body,
+    backend_config={"fusion_backend_config":{"kind":"__custom_fusion","custom_fusion_config":{"name":"dynamic_slice_fusion"}}}
+  ws = s8[1024]{0} get-tuple-element(fusion), index=1
+  ROOT cp = s8[1024]{0} copy(ws)
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloInstruction* cp = module->entry_computation()->root_instruction();
+  HloInstruction* fusion = cp->mutable_operand(0)->mutable_operand(0);
+  HloInstruction* cc =
+      fusion->fused_instructions_computation()->GetInstructionWithName("cc");
+  ASSERT_NE(cc, nullptr);
+
+  ASSERT_OK_AND_ASSIGN(GpuBackendConfig before_config,
+                       cc->backend_config<GpuBackendConfig>());
+  std::string before_raw_config = std::string(cc->raw_backend_config_string());
+
+  BackendConfig large_cfg;
+  large_cfg.mutable_gemm()->set_algorithm(2);
+  large_cfg.mutable_gemm()->set_autotune_workspace_size(4096);
+  EXPECT_THAT(backend_.ApplyConfig(*cc, large_cfg),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  // HLO shapes and backend_config remain valid and unmodified.
+  EXPECT_EQ(cc->shape().tuple_shapes(1).dimensions(0), 1024);
+  EXPECT_EQ(fusion->shape().tuple_shapes(1).dimensions(0), 1024);
+  EXPECT_EQ(cc->raw_backend_config_string(), before_raw_config);
+  ASSERT_OK_AND_ASSIGN(GpuBackendConfig after_config,
+                       cc->backend_config<GpuBackendConfig>());
+  EXPECT_EQ(after_config.gemm_backend_config().selected_algorithm(),
+            before_config.gemm_backend_config().selected_algorithm());
+  EXPECT_EQ(after_config.gemm_backend_config().autotune_workspace_size(),
+            before_config.gemm_backend_config().autotune_workspace_size());
+  EXPECT_EQ(after_config.gemm_backend_config().has_algorithm_proto(),
+            before_config.gemm_backend_config().has_algorithm_proto());
+  EXPECT_OK(verifier().Run(module.get()).status());
+}
+
+TEST_F(CublasLtBackendTest,
+       ApplyConfigInsideFusionRejectsNonEntryRootWithoutMutating) {
+  const char* kHlo = R"(
+HloModule module
+
+dsf_body {
+  p0 = f32[100,100]{1,0} parameter(0)
+  p1 = f32[100,100]{1,0} parameter(1)
+  cc = (f32[100,100]{1,0}, s8[1024]{0}) custom-call(p0, p1),
+    custom_call_target="__cublas$lt$matmul",
+    backend_config={
+      "gemm_backend_config":{
+        "selected_algorithm":"0",
+        "alpha_real":1,
+        "beta":0,
+        "dot_dimension_numbers":{
+          "lhs_contracting_dimensions":["1"],
+          "rhs_contracting_dimensions":["0"],
+          "lhs_batch_dimensions":[],
+          "rhs_batch_dimensions":[]
+        },
+        "alpha_imag":0,
+        "epilogue":"DEFAULT"
+      }
+    }
+  out = f32[100,100]{1,0} get-tuple-element(cc), index=0
+  ws = s8[1024]{0} get-tuple-element(cc), index=1
+  ROOT res = (f32[100,100]{1,0}, s8[1024]{0}) tuple(out, ws)
+}
+
+callee {
+  p0 = f32[100,100]{1,0} parameter(0)
+  p1 = f32[100,100]{1,0} parameter(1)
+  ROOT fusion = (f32[100,100]{1,0}, s8[1024]{0}) fusion(p0, p1),
+    kind=kCustom, calls=dsf_body,
+    backend_config={"fusion_backend_config":{"kind":"__custom_fusion","custom_fusion_config":{"name":"dynamic_slice_fusion"}}}
+}
+
+ENTRY main {
+  p0 = f32[100,100]{1,0} parameter(0)
+  p1 = f32[100,100]{1,0} parameter(1)
+  ROOT c = (f32[100,100]{1,0}, s8[1024]{0}) call(p0, p1), to_apply=callee
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloInstruction* fusion =
+      module->GetComputationWithName("callee")->root_instruction();
+  HloInstruction* cc =
+      fusion->fused_instructions_computation()->GetInstructionWithName("cc");
+  ASSERT_NE(cc, nullptr);
+
+  ASSERT_OK_AND_ASSIGN(GpuBackendConfig before_config,
+                       cc->backend_config<GpuBackendConfig>());
+  std::string before_raw_config = std::string(cc->raw_backend_config_string());
+
+  BackendConfig large_cfg;
+  large_cfg.mutable_gemm()->set_algorithm(2);
+  large_cfg.mutable_gemm()->set_autotune_workspace_size(4096);
+  EXPECT_THAT(backend_.ApplyConfig(*cc, large_cfg),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_EQ(cc->shape().tuple_shapes(1).dimensions(0), 1024);
+  EXPECT_EQ(fusion->shape().tuple_shapes(1).dimensions(0), 1024);
+  EXPECT_EQ(cc->raw_backend_config_string(), before_raw_config);
+  ASSERT_OK_AND_ASSIGN(GpuBackendConfig after_config,
+                       cc->backend_config<GpuBackendConfig>());
+  EXPECT_EQ(after_config.gemm_backend_config().selected_algorithm(),
+            before_config.gemm_backend_config().selected_algorithm());
+  EXPECT_EQ(after_config.gemm_backend_config().autotune_workspace_size(),
+            before_config.gemm_backend_config().autotune_workspace_size());
+  EXPECT_EQ(after_config.gemm_backend_config().has_algorithm_proto(),
+            before_config.gemm_backend_config().has_algorithm_proto());
+  EXPECT_OK(verifier().Run(module.get()).status());
+}
+
+TEST_F(CublasLtBackendTest, ApplyConfigRejectsNegativeWorkspaceSize) {
+  const char* kHlo = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[100,100]{1,0} parameter(0)
+  p1 = f32[100,100]{1,0} parameter(1)
+  ROOT cc = (f32[100,100]{1,0}, s8[1024]{0}) custom-call(p0, p1),
+    custom_call_target="__cublas$lt$matmul",
+    backend_config={
+      "gemm_backend_config":{
+        "selected_algorithm":"0",
+        "alpha_real":1,
+        "beta":0,
+        "dot_dimension_numbers":{
+          "lhs_contracting_dimensions":["1"],
+          "rhs_contracting_dimensions":["0"],
+          "lhs_batch_dimensions":[],
+          "rhs_batch_dimensions":[]
+        },
+        "alpha_imag":0,
+        "epilogue":"DEFAULT"
+      }
+    }
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloInstruction* cc = module->entry_computation()->root_instruction();
+  std::string before_raw_config = std::string(cc->raw_backend_config_string());
+
+  BackendConfig bad_cfg;
+  bad_cfg.mutable_gemm()->set_algorithm(1);
+  bad_cfg.mutable_gemm()->set_autotune_workspace_size(-1);
+  EXPECT_THAT(backend_.ApplyConfig(*cc, bad_cfg),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(cc->shape().tuple_shapes(1).dimensions(0), 1024);
+  EXPECT_EQ(cc->raw_backend_config_string(), before_raw_config);
+}
+
+TEST_F(CublasLtBackendTest, ApplyConfigInsideFusionPropagatesDiamondTuples) {
+  const char* kHlo = R"(
+HloModule module
+
+dsf_body {
+  p0 = f32[100,100]{1,0} parameter(0)
+  p1 = f32[100,100]{1,0} parameter(1)
+  cc = (f32[100,100]{1,0}, s8[1024]{0}) custom-call(p0, p1),
+    custom_call_target="__cublas$lt$matmul",
+    backend_config={
+      "gemm_backend_config":{
+        "selected_algorithm":"0",
+        "alpha_real":1,
+        "beta":0,
+        "dot_dimension_numbers":{
+          "lhs_contracting_dimensions":["1"],
+          "rhs_contracting_dimensions":["0"],
+          "lhs_batch_dimensions":[],
+          "rhs_batch_dimensions":[]
+        },
+        "alpha_imag":0,
+        "epilogue":"DEFAULT"
+      }
+    }
+  out = f32[100,100]{1,0} get-tuple-element(cc), index=0
+  ws = s8[1024]{0} get-tuple-element(cc), index=1
+  ROOT res = (f32[100,100]{1,0}, s8[1024]{0}) tuple(out, ws)
+}
+
+ENTRY main {
+  p0 = f32[100,100]{1,0} parameter(0)
+  p1 = f32[100,100]{1,0} parameter(1)
+  fusion = (f32[100,100]{1,0}, s8[1024]{0}) fusion(p0, p1),
+    kind=kCustom, calls=dsf_body,
+    backend_config={"fusion_backend_config":{"kind":"__custom_fusion","custom_fusion_config":{"name":"dynamic_slice_fusion"}}}
+  ws = s8[1024]{0} get-tuple-element(fusion), index=1
+  left = (s8[1024]{0}) tuple(ws)
+  right = (s8[1024]{0}) tuple(ws)
+  diamond = ((s8[1024]{0}), (s8[1024]{0})) tuple(left, right)
+  ROOT outer = (((s8[1024]{0}), (s8[1024]{0}))) tuple(diamond)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloInstruction* fusion =
+      module->entry_computation()->GetInstructionWithName("fusion");
+  ASSERT_NE(fusion, nullptr);
+  HloInstruction* cc =
+      fusion->fused_instructions_computation()->GetInstructionWithName("cc");
+  ASSERT_NE(cc, nullptr);
+
+  BackendConfig large_cfg;
+  large_cfg.mutable_gemm()->set_algorithm(2);
+  large_cfg.mutable_gemm()->set_autotune_workspace_size(4096);
+  EXPECT_OK(backend_.ApplyConfig(*cc, large_cfg));
+  EXPECT_OK(verifier().Run(module.get()).status());
+  const Shape& res_shape =
+      module->entry_computation_layout().result_layout().shape();
+  EXPECT_EQ(
+      res_shape.tuple_shapes(0).tuple_shapes(0).tuple_shapes(0).dimensions(0),
+      4096);
+  EXPECT_EQ(
+      res_shape.tuple_shapes(0).tuple_shapes(1).tuple_shapes(0).dimensions(0),
+      4096);
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

@@ -24,6 +24,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -33,6 +34,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
+#include "xla/backends/gpu/core/autotuner/gpu_codegen_backend.h"
 #include "xla/backends/gpu/core/autotuner/triton/dot_search_space.h"
 #include "xla/backends/gpu/core/autotuner/triton/triton_configs.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_dot_fusion_cost_model.h"
@@ -48,6 +50,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/compiler.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
@@ -218,6 +221,123 @@ absl::StatusOr<absl::Duration> EstimateTritonDotRuntime(
   return last_status;
 }
 
+bool IsEntryComputationRoot(const HloInstruction& instr) {
+  const HloModule* module = instr.GetModule();
+  return module != nullptr && module->entry_computation() != nullptr &&
+         module->entry_computation()->root_instruction() == &instr;
+}
+
+void UpdateEntryResultLayoutIfRoot(const HloInstruction& instr) {
+  if (IsEntryComputationRoot(instr)) {
+    *instr.GetModule()
+         ->mutable_entry_computation_layout()
+         ->mutable_result_layout() = ShapeLayout(instr.shape());
+  }
+}
+
+// Propagates shape changes from `seeds` to all reachable outer `kTuple` users
+// in topological order (producers before consumers) so diamond tuple DAGs are
+// visited once in linear time with all updated operands reflected before any
+// downstream tuple is updated.
+void PropagateShapeUpdateToOuterTuples(
+    absl::Span<HloInstruction* const> seeds) {
+  absl::flat_hash_set<const HloInstruction*> visited;
+  std::vector<HloInstruction*> post_order;
+  auto dfs = [&](auto&& self, HloInstruction* node) -> void {
+    for (HloInstruction* user : node->users()) {
+      if (user->opcode() != HloOpcode::kTuple) {
+        continue;
+      }
+      if (!visited.insert(user).second) {
+        continue;
+      }
+      self(self, user);
+      post_order.push_back(user);
+    }
+  };
+  absl::flat_hash_set<const HloInstruction*> mutated;
+  for (HloInstruction* seed : seeds) {
+    UpdateEntryResultLayoutIfRoot(*seed);
+    mutated.insert(seed);
+    dfs(dfs, seed);
+  }
+  for (auto it = post_order.rbegin(); it != post_order.rend(); ++it) {
+    HloInstruction* tuple = *it;
+    bool updated = false;
+    for (int64_t idx = 0; idx < tuple->operand_count(); ++idx) {
+      if (mutated.contains(tuple->operand(idx))) {
+        *tuple->mutable_shape()->mutable_tuple_shapes(idx) =
+            tuple->operand(idx)->shape();
+        updated = true;
+      }
+    }
+    if (updated) {
+      mutated.insert(tuple);
+      UpdateEntryResultLayoutIfRoot(*tuple);
+    }
+  }
+}
+
+void ApplyInFusionWorkspaceResize(HloInstruction& instr, int64_t ws_idx,
+                                  int64_t target_size) {
+  HloComputation* fusion_comp = instr.parent();
+  HloInstruction* root = fusion_comp->root_instruction();
+  HloInstruction* fusion = fusion_comp->FusionInstruction();
+
+  std::vector<HloInstruction*> ws_gtes;
+  for (HloInstruction* user : instr.users()) {
+    if (user->opcode() == HloOpcode::kGetTupleElement &&
+        user->tuple_index() == ws_idx) {
+      ws_gtes.push_back(user);
+    }
+  }
+
+  instr.mutable_shape()->mutable_tuple_shapes(ws_idx)->set_dimensions(
+      0, target_size);
+  for (HloInstruction* ws_gte : ws_gtes) {
+    ws_gte->mutable_shape()->set_dimensions(0, target_size);
+  }
+
+  std::vector<HloInstruction*> outer_seeds;
+  auto update_fusion_element = [&](int64_t tuple_idx) {
+    fusion->mutable_shape()->mutable_tuple_shapes(tuple_idx)->set_dimensions(
+        0, target_size);
+    for (HloInstruction* user : fusion->users()) {
+      if (user->opcode() == HloOpcode::kGetTupleElement &&
+          user->tuple_index() == tuple_idx &&
+          GpuCodegenBackend::IsRank1S8Workspace(user->shape())) {
+        user->mutable_shape()->set_dimensions(0, target_size);
+        outer_seeds.push_back(user);
+      }
+    }
+  };
+
+  if (root == &instr) {
+    outer_seeds.push_back(fusion);
+    update_fusion_element(ws_idx);
+  } else if (absl::c_linear_search(ws_gtes, root)) {
+    fusion->mutable_shape()->set_dimensions(0, target_size);
+    outer_seeds.push_back(fusion);
+  } else if (root->opcode() == HloOpcode::kTuple && !ws_gtes.empty()) {
+    bool updated_fusion = false;
+    for (int64_t r_idx = 0; r_idx < root->operand_count(); ++r_idx) {
+      if (!absl::c_linear_search(ws_gtes, root->operand(r_idx))) {
+        continue;
+      }
+      root->mutable_shape()->mutable_tuple_shapes(r_idx)->set_dimensions(
+          0, target_size);
+      if (!updated_fusion) {
+        outer_seeds.push_back(fusion);
+        updated_fusion = true;
+      }
+      update_fusion_element(r_idx);
+    }
+  }
+  if (!outer_seeds.empty()) {
+    PropagateShapeUpdateToOuterTuples(outer_seeds);
+  }
+}
+
 }  // namespace
 
 bool CublasLtBackend::IsSupported(const HloInstruction& instr) {
@@ -350,6 +470,10 @@ absl::Status CublasLtBackend::ApplyConfig(HloInstruction& instr,
         "Expected GemmKey config for CublasLtBackend.");
   }
   const AutotuneResult::GemmKey& gemm_key = config.gemm();
+  if (gemm_key.autotune_workspace_size() < 0) {
+    return absl::InvalidArgumentError(
+        "cuBLASLt autotune workspace size must be non-negative.");
+  }
   ABSL_ASSIGN_OR_RETURN(GpuBackendConfig gpu_config,
                         instr.backend_config<GpuBackendConfig>());
   GemmBackendConfig& backend_config = *gpu_config.mutable_gemm_backend_config();
@@ -363,22 +487,45 @@ absl::Status CublasLtBackend::ApplyConfig(HloInstruction& instr,
   } else {
     backend_config.clear_algorithm_proto();
   }
+
+  const bool has_rank1_s8_ws = instr.shape().IsTuple() &&
+                               !instr.shape().tuple_shapes().empty() &&
+                               GpuCodegenBackend::IsRank1S8Workspace(
+                                   instr.shape().tuple_shapes().back());
+  const bool in_fusion =
+      instr.parent() != nullptr && instr.parent()->IsFusionComputation();
+  const int64_t ws_idx =
+      has_rank1_s8_ws ? instr.shape().tuple_shapes().size() - 1 : -1;
+  const bool needs_in_fusion_resize =
+      has_rank1_s8_ws && in_fusion &&
+      gemm_key.autotune_workspace_size() >
+          instr.shape().tuple_shapes(ws_idx).dimensions(0);
+
+  // Validate in-fusion workspace resize propagation before mutating either
+  // `backend_config` or any instruction shapes so errors leave `instr`
+  // unchanged.
+  if (needs_in_fusion_resize) {
+    ABSL_RETURN_IF_ERROR(
+        GpuCodegenBackend::ValidateInFusionWorkspaceResize(instr, ws_idx));
+  }
+
   ABSL_RETURN_IF_ERROR(instr.set_backend_config(std::move(gpu_config)));
 
-  if (instr.shape().IsTuple() && !instr.shape().tuple_shapes().empty()) {
-    Shape* workspace_shape = instr.mutable_shape()->mutable_tuple_shapes(
-        instr.shape().tuple_shapes().size() - 1);
-    if (workspace_shape->element_type() == S8 &&
-        workspace_shape->dimensions().size() == 1) {
-      workspace_shape->set_dimensions(0, gemm_key.autotune_workspace_size());
-      if (HloModule* module = instr.GetModule()) {
-        if (module->entry_computation() &&
-            module->entry_computation()->root_instruction() == &instr) {
-          *module->mutable_entry_computation_layout()->mutable_result_layout() =
-              ShapeLayout(instr.shape());
-        }
+  if (has_rank1_s8_ws) {
+    if (in_fusion) {
+      // Inside a dynamic-slice fusion computation, the workspace tuple
+      // element is exposed through GTE -> ROOT tuple -> enclosing fusion.
+      // Keep the existing shape when it already covers the requested
+      // workspace size, otherwise propagate the updated size outward.
+      if (needs_in_fusion_resize) {
+        ApplyInFusionWorkspaceResize(instr, ws_idx,
+                                     gemm_key.autotune_workspace_size());
       }
+      return absl::OkStatus();
     }
+    instr.mutable_shape()->mutable_tuple_shapes(ws_idx)->set_dimensions(
+        0, gemm_key.autotune_workspace_size());
+    UpdateEntryResultLayoutIfRoot(instr);
   }
   return absl::OkStatus();
 }

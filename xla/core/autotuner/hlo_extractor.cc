@@ -24,6 +24,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/tsl/util/sorted_range.h"
 
 namespace xla {
@@ -41,7 +42,8 @@ bool CompareFingerprintPairs(
 }  // namespace
 
 std::vector<EquivalentInstructions> ExtractEquivalentInstructions(
-    const HloModule& module, const InstructionFilterFn& filter_fn) {
+    const HloModule& module, const InstructionFilterFn& filter_fn,
+    const InstructionFilterFn& should_descend_into_fusion) {
   absl::flat_hash_map<tsl::Fprint128, EquivalentInstructions,
                       tsl::Fprint128Hasher>
       grouped_instructions;
@@ -49,6 +51,16 @@ std::vector<EquivalentInstructions> ExtractEquivalentInstructions(
     for (HloInstruction* instr : computation->instructions()) {
       if (filter_fn(*instr)) {
         grouped_instructions[GetHloFingerprint(*instr)].push_back(instr);
+      }
+      if (should_descend_into_fusion != nullptr &&
+          instr->opcode() == HloOpcode::kFusion &&
+          should_descend_into_fusion(*instr)) {
+        for (HloInstruction* nested :
+             instr->fused_instructions_computation()->instructions()) {
+          if (filter_fn(*nested)) {
+            grouped_instructions[GetHloFingerprint(*nested)].push_back(nested);
+          }
+        }
       }
     }
   }

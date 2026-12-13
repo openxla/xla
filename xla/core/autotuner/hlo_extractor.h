@@ -30,8 +30,14 @@ using InstructionFilterFn = std::function<bool(const xla::HloInstruction&)>;
 
 // Returns a list of equivalent instructions. Each inner vector is a set of
 // instructions that are equivalent as they have the same HLO fingerprint.
+// If `should_descend_into_fusion` is provided and returns true for a fusion
+// instruction, instructions inside its fused computation are also considered.
+// Descent is one level deep (non-recursive into nested fusions), and matching
+// in-fusion instructions share `EquivalentInstructions` groups with top-level
+// instructions that have the same fingerprint.
 std::vector<EquivalentInstructions> ExtractEquivalentInstructions(
-    const HloModule& module, const InstructionFilterFn& filter_fn);
+    const HloModule& module, const InstructionFilterFn& filter_fn,
+    const InstructionFilterFn& should_descend_into_fusion = nullptr);
 
 }  // namespace xla
 

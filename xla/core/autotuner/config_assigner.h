@@ -74,6 +74,9 @@ class ConfigAssigner {
     // autotuning picks the config.
     std::function<std::optional<autotuner::Backend>(const HloInstruction&)>
         default_backend_fn;
+    // Optional predicate controlling which fusion instructions are descended
+    // into when extracting instructions to assign configs to.
+    InstructionFilterFn should_descend_into_fusion;
 
     std::string ToString() const;
   };
