@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/runtime/while_thunk.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -128,13 +129,26 @@ absl::Status WhileThunk::Prepare(const PrepareParams& params) {
 
 absl::Status WhileThunk::Initialize(const InitializeParams& params) {
   if (!condition_executor_.thunks().empty()) {
+    // Keep the while-loop nest stack depth aligned with `ExecuteOnStream` while
+    // passing `std::nullopt` trip count so nested thunks inside the condition
+    // do not shift outer loop indices or speculatively pre-instantiate
+    // multi-slot command buffers for static loop conditions.
+    ScopedWhileLoop cond_loop(profile_annotation(),
+                              /*trip_count=*/std::nullopt);
     ABSL_RETURN_IF_ERROR(condition_executor_.Initialize(params));
   } else if (command_condition_executor_.has_value()) {
+    ScopedWhileLoop cond_loop(profile_annotation(),
+                              /*trip_count=*/std::nullopt);
     ABSL_RETURN_IF_ERROR(command_condition_executor_->Initialize(params));
   }
   if (!body_executor_.thunks().empty()) {
+    // Expose enclosing static loop trip count so nested CommandBufferThunks can
+    // pre-instantiate all per-iteration command buffers before collective
+    // initialization rendezvous.
+    ScopedWhileLoop loop(profile_annotation(), trip_count_);
     ABSL_RETURN_IF_ERROR(body_executor_.Initialize(params));
   } else if (command_body_executor_.has_value()) {
+    ScopedWhileLoop loop(profile_annotation(), trip_count_);
     ABSL_RETURN_IF_ERROR(command_body_executor_->Initialize(params));
   }
 
@@ -239,13 +253,57 @@ absl::StatusOr<const se::CommandBuffer::Command*> WhileThunk::Record(
             dependencies);
       },
       [&](const se::CommandBuffer::Command* command) {
+        Command::RecordParams loop_record_params = record_params;
+        loop_record_params.loop_iteration_fixed = false;
         return command_buffer->UpdateWhile(
             command, se::DeviceAddress<bool>(pred),
             UpdateCommands(&*command_condition_executor_, &execute_params,
-                           &record_params),
+                           &loop_record_params),
             UpdateCommands(&*command_body_executor_, &execute_params,
-                           &record_params));
+                           &loop_record_params));
       });
+}
+
+bool WhileThunk::requires_update_on_execute() const {
+  return (command_condition_executor_.has_value() &&
+          command_condition_executor_->requires_update_on_execute()) ||
+         (command_body_executor_.has_value() &&
+          command_body_executor_->requires_update_on_execute());
+}
+
+bool WhileThunk::requires_update_only_for_loop_iteration() const {
+  if (!is_unrolled_loop_) {
+    return false;
+  }
+  const bool cond_non_loop =
+      command_condition_executor_.has_value() &&
+      command_condition_executor_->requires_non_loop_update_on_execute();
+  const bool body_non_loop =
+      command_body_executor_.has_value() &&
+      command_body_executor_->requires_non_loop_update_on_execute();
+  return !cond_non_loop && !body_non_loop && requires_update_on_execute();
+}
+
+std::optional<size_t> WhileThunk::max_referenced_loop_depth() const {
+  if (!is_unrolled_loop_) {
+    return requires_update_on_execute() ? std::nullopt
+                                        : std::optional<size_t>(0);
+  }
+  size_t inner_depth = 0;
+  for (const std::optional<CommandExecutor>* exec :
+       {&command_condition_executor_, &command_body_executor_}) {
+    if (!exec->has_value()) {
+      continue;
+    }
+    std::optional<size_t> d = (*exec)->max_referenced_loop_depth();
+    if (!d.has_value()) {
+      return std::nullopt;
+    }
+    inner_depth = std::max(inner_depth, *d);
+  }
+  // An unrolled WhileThunk pushes one ScopedWhileLoop level itself, consuming
+  // the innermost loop_index=0 before forwarding deeper outer levels.
+  return inner_depth > 0 ? inner_depth - 1 : 0;
 }
 
 absl::Status WhileThunk::SetOrUpdateCommandBufferExecutors(

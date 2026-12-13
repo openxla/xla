@@ -174,6 +174,7 @@ cc_library(
         "//xla/backends/gpu/hlo/transforms/collectives:collective_domain_assigner",
         "//xla/backends/gpu/hlo/transforms/collectives:collective_fusion",
         "//xla/backends/gpu/hlo/transforms/collectives:collective_kernel_strategy_annotator",
+        "//xla/backends/gpu/hlo/transforms/collectives:collective_ops_utils",
         "//xla/backends/gpu/hlo/transforms/collectives:collective_permute_cycle_decomposer",
         "//xla/backends/gpu/hlo/transforms/collectives:collective_pipelining_analyzer",
         "//xla/backends/gpu/hlo/transforms/collectives:convert_async_collectives_to_sync",

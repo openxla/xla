@@ -127,12 +127,14 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
   //     should block more unrolling or not. For now, let's keep it simple and
   //     only check for transpose.
 
-  // For now, don't allow any multi-output fusions. However register pressure
-  // also does not only depend on the number of outputs, so we might hit it
-  // also for single fusions, or there could be multi-output fusions that
-  // don't face register pressure. This part of the heuristic may need
-  // improvements.
-  constexpr int kMaxNumOutputsForFullUnrolling = 1;
+  // Allow 2-output non-reduction kLoop fusions on Blackwell (e.g. FFN remat
+  // dSiLU + SiLU backward) to vectorize beyond unroll=4; keep transpose and
+  // concatenate fusions at 1 output to avoid register pressure regressions.
+  const int max_num_outputs_for_full_unrolling =
+      analysis->emitter_fusion_kind() ==
+              HloFusionAnalysis::EmitterFusionKind::kLoop
+          ? 2
+          : 1;
   // On PTX level, we can efficiently vectorize up to 128/256 bits (v4/v8.b32).
   // So we allow aggressive unrolling for narrow types to reach this width.
   const int64_t max_vector_bit_width =
@@ -152,7 +154,7 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
            HloFusionAnalysis::EmitterFusionKind::kConcatenate) &&
       analysis->input_output_info().smallest_output_dtype_bits <
           max_bits_for_aggressive_unrolling &&
-      analysis->fusion_root_count() <= kMaxNumOutputsForFullUnrolling &&
+      analysis->fusion_root_count() <= max_num_outputs_for_full_unrolling &&
       !HloAnyOf(
           analysis->fusion(),
           [](HloInstructionAdaptor node) {
@@ -161,6 +163,17 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
     // Do not unroll sub-byte types further for now.
     int64_t max_dtype_bits = 8;
     for (const HloInstruction* param : analysis->fusion().GetParameters()) {
+      // Ignore small (<= 32-bit) integral effective-scalar parameters (e.g.
+      // s32 dynamic-slice index operands) so they do not throttle vectorization
+      // of narrow bf16 tensor parameters. Keep wider or floating-point scalars
+      // (e.g. f32/f64/s64) contributing to `max_dtype_bits` so they throttle
+      // vectorization and avoid register pressure spills.
+      if (ShapeUtil::IsEffectiveScalar(param->shape()) &&
+          primitive_util::IsIntegralType(param->shape().element_type()) &&
+          primitive_util::StorageBitWidth(param->shape().element_type()) <=
+              32) {
+        continue;
+      }
       max_dtype_bits = std::max(
           max_dtype_bits, static_cast<int64_t>(primitive_util::StorageBitWidth(
                               param->shape().element_type())));
@@ -187,6 +200,11 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
         std::min(max_unroll_factor, max_vector_bit_width / max_dtype_bits);
     unroll_factor =
         1LL << (absl::bit_width(static_cast<uint64_t>(unroll_factor)) - 1);
+    if (analysis->fusion_root_count() > 1) {
+      // Cap 2-output kLoop fusions to unroll=16 so narrow sub-16-bit types
+      // (s8/f8/s4) do not scale live per-thread register state up to 32.
+      unroll_factor = std::min(unroll_factor, int64_t{16});
+    }
     if (ContainsPad(analysis->fusion())) {
       // As with pad we often cannot vectorize the loads, unrolling to more than
       // factor 8 usually doesn't help and in fact we may hit register pressure.
@@ -197,11 +215,25 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
                                                   unroll_factor)) {
       unroll_factor /= 2;
     }
+    // Clamp the floor against `max_unroll_factor` (rounded down to a power of
+    // two) so explicit low caps such as
+    // `--xla_gpu_experimental_max_unroll_factor=4` act as a working rollback
+    // kill-switch.
+    const int64_t max_unroll_pow2 =
+        1LL << (absl::bit_width(static_cast<uint64_t>(max_unroll_factor)) - 1);
+    if (analysis->fusion_root_count() > 1 &&
+        max_dtype_bits > max_vector_bit_width / 8) {
+      // Do not force wide mixed-dtype 2-output fusions (e.g. bf16 + f64 at
+      // 256-bit vector width, or bf16 + f32 at 128-bit width) up to unroll=8,
+      // which multiplies live register pressure per thread.
+      return std::max(unroll_factor,
+                      std::min(max_unroll_pow2, int64_t{kDefaultUnrollFactor}));
+    }
     // We have hit regressions in some cases when we don't unroll by at least
     // factor 8. The condition above with
     // `smallest_output_dtype_bits < max_bits_for_aggressive_unrolling` also
     // makes sure that normally, we do want to unroll by at least a factor of 8.
-    return std::max(unroll_factor, int64_t{8});
+    return std::max(unroll_factor, std::min(max_unroll_pow2, int64_t{8}));
   }
   return kDefaultUnrollFactor;
 }

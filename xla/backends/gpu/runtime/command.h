@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_RUNTIME_COMMAND_H_
 #define XLA_BACKENDS_GPU_RUNTIME_COMMAND_H_
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
@@ -106,6 +107,13 @@ class Command : public Thunk {
     // A flag indicating whether we record commands at command buffer thunk
     // initialization time.
     bool is_initialization = false;
+
+    // True when the enclosing while-loop iteration(s) are fixed for this
+    // command buffer instance (e.g. a per-iteration cached command buffer or an
+    // unrolled loop with a fixed outer loop nest). When true, commands where
+    // `requires_update_only_for_loop_iteration()` is true can be skipped during
+    // `RecordUpdate` unless one of their referenced allocations changed.
+    bool loop_iteration_fixed = false;
   };
 
   // Create new commands in the command buffer using the given dependencies.
@@ -163,6 +171,37 @@ class Command : public Thunk {
   // Returns true if command buffer command parameters can change even when
   // buffer allocation base addresses are unchanged.
   virtual bool requires_update_on_execute() const { return false; }
+
+  // Returns true if `requires_update_on_execute()` holds solely because the
+  // recorded command parameters depend strictly on innermost-aligned
+  // `WhileLoopState::loop_iteration` values (`IsInsideWhileLoopNest()`), with
+  // absent outer loop entries (including an empty loop nest during
+  // `Initialize()`) producing the same parameters as iteration `0`. Must
+  // return false if the command depends on `loop_name`, `loop_depth`,
+  // `loop_trip_count`, `loop_nest.size()`, or any other state that requires
+  // updating on execute.
+  virtual bool requires_update_only_for_loop_iteration() const { return false; }
+
+  // Returns the maximum number of innermost enclosing `WhileLoopState` levels
+  // read by this command or any nested command walked via `WalkNestedCommands`
+  // (e.g., `1` when only reading the immediately enclosing loop with
+  // `loop_index == 0`, or `0` when no loop state is referenced or all
+  // loop-dependent updates are internal to an unrolled nested `WhileThunk`).
+  // Returns `std::nullopt` if the command may depend on an arbitrary/unknown
+  // outer loop depth (forcing caching across the full enclosing loop nest).
+  //
+  // Applies to any command or container that wraps a loop-dependent descendant,
+  // even when `requires_update_only_for_loop_iteration()` is false (e.g., a
+  // mixed container holding both a loop-dependent child and a non-loop child).
+  // Defaults to `std::nullopt` whenever `requires_update_on_execute()` is true
+  // so containers that forget to override this method fall back safely to the
+  // full enclosing loop nest rather than reporting depth `0`.
+  virtual std::optional<size_t> max_referenced_loop_depth() const {
+    if (requires_update_on_execute()) {
+      return std::nullopt;
+    }
+    return 0;
+  }
 
   // Returns true if this command is implemented via CUDA stream activity
   // tracing (i.e. a subclass of TracedCommand).

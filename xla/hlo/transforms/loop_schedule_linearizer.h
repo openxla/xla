@@ -16,6 +16,10 @@ limitations under the License.
 #ifndef XLA_HLO_TRANSFORMS_LOOP_SCHEDULE_LINEARIZER_H_
 #define XLA_HLO_TRANSFORMS_LOOP_SCHEDULE_LINEARIZER_H_
 
+#include <cstdint>
+#include <functional>
+#include <utility>
+
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -26,8 +30,48 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
+#include "xla/layout.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
 
 namespace xla {
+
+// Maximum byte size for tiny loop-carried arrays (e.g., scalar/index slots or
+// tiny loop metadata tensors) whose copies are preserved (and read-before-write
+// control edges skipped) inside while loops containing collectives so pipelined
+// collective consumers do not serialize the loop body behind a collective.
+inline constexpr int64_t kMaxSkippedCollectiveLoopArrayBytes = 64;
+
+// Returns true if `shape` is a static, non-buffer array in the default memory
+// space with byte size <= `max_bytes`. Non-default memory spaces (such as
+// host-offloaded S(5) or collective memory) and explicit `BUFFER` shapes are
+// excluded so copies are never forced onto non-copyable or host-resident
+// buffers. Returns false if `max_bytes <= 0`.
+inline bool IsSmallStaticLoopArray(
+    const Shape& shape,
+    int64_t max_bytes = kMaxSkippedCollectiveLoopArrayBytes) {
+  return max_bytes > 0 && shape.IsArrayExcludingBuffer() && shape.is_static() &&
+         (!shape.has_layout() ||
+          shape.layout().memory_space() == Layout::kDefaultMemorySpace) &&
+         ShapeUtil::ByteSizeOf(shape) <= max_bytes;
+}
+
+// Returns a `CopyInsertion` `should_skip_removal` predicate that preserves
+// tiny (<= `max_bytes`) loop-carried array copies at the parameter or root
+// boundary of while bodies containing collectives (and without
+// `xla_disable_while_loop_copies`), so `CopyRemover::ForceRuntimeOrder` does
+// not inject hard control edges before `LatencyHidingScheduler`. Optional
+// `is_extra_collective` identifies backend-specific collective ops (such as
+// Triton collective fusions).
+//
+// Lifetime / thread-safety: caches per-`HloComputation*` results in a shared
+// mutable hash map with no mutex or invalidation hook. The returned predicate
+// (and any copies of it) must only be used single-threaded within a single
+// pass over one unmodified `HloModule` whose computations remain live.
+std::function<bool(const HloInstruction*)>
+MakeSkipSmallCollectiveLoopArrayCopyPredicate(
+    std::function<bool(const HloInstruction*)> is_extra_collective = nullptr,
+    int64_t max_bytes = 0);
 
 // Adds control dependency edges from instructions which "write" values inside
 // the loop, to instructions which "read" those same values, in order to avoid
@@ -41,8 +85,13 @@ class LoopScheduleLinearizer : public HloModulePass {
  public:
   absl::string_view name() const override { return "loop-schedule-linearizer"; }
 
-  explicit LoopScheduleLinearizer(const AliasInfo* alias_info)
-      : alias_info_(alias_info) {}
+  explicit LoopScheduleLinearizer(
+      const AliasInfo* alias_info,
+      std::function<bool(const HloInstruction*)> is_extra_collective = nullptr,
+      int64_t max_skipped_small_array_bytes = 0)
+      : alias_info_(alias_info),
+        is_extra_collective_(std::move(is_extra_collective)),
+        max_skipped_small_array_bytes_(max_skipped_small_array_bytes) {}
 
  protected:
   absl::StatusOr<bool> RunImpl(
@@ -53,6 +102,8 @@ class LoopScheduleLinearizer : public HloModulePass {
   // Backend specific information about whether an instruction can share buffer
   // with its operand.
   const AliasInfo* alias_info_;
+  std::function<bool(const HloInstruction*)> is_extra_collective_;
+  int64_t max_skipped_small_array_bytes_;
 };
 
 }  // namespace xla

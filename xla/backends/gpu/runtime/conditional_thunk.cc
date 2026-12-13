@@ -15,9 +15,11 @@ limitations under the License.
 
 #include "xla/backends/gpu/runtime/conditional_thunk.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -236,6 +238,47 @@ absl::Status ConditionalThunk::SetOrUpdateCommandBufferBranchExecutors(
   }
   command_branch_executors_ = std::move(branch_executors);
   return absl::OkStatus();
+}
+
+bool ConditionalThunk::requires_update_on_execute() const {
+  if (!command_branch_executors_.has_value()) {
+    return false;
+  }
+  for (const CommandExecutor& branch : *command_branch_executors_) {
+    if (branch.requires_update_on_execute()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ConditionalThunk::requires_update_only_for_loop_iteration() const {
+  if (!command_branch_executors_.has_value()) {
+    return false;
+  }
+  bool has_loop_update = false;
+  for (const CommandExecutor& branch : *command_branch_executors_) {
+    if (branch.requires_non_loop_update_on_execute()) {
+      return false;
+    }
+    has_loop_update |= branch.has_loop_dependent_update_on_execute();
+  }
+  return has_loop_update;
+}
+
+std::optional<size_t> ConditionalThunk::max_referenced_loop_depth() const {
+  if (!command_branch_executors_.has_value()) {
+    return 0;
+  }
+  size_t max_depth = 0;
+  for (const CommandExecutor& branch : *command_branch_executors_) {
+    std::optional<size_t> d = branch.max_referenced_loop_depth();
+    if (!d.has_value()) {
+      return std::nullopt;
+    }
+    max_depth = std::max(max_depth, *d);
+  }
+  return max_depth;
 }
 
 absl::Status ConditionalThunk::ExecuteOnStream(const ExecuteParams& params) {

@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_RUNTIME_CONDITIONAL_THUNK_H_
 #define XLA_BACKENDS_GPU_RUNTIME_CONDITIONAL_THUNK_H_
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
@@ -65,6 +66,9 @@ class ConditionalThunk : public Command {
       const Thunk::ExecuteParams& execute_params,
       const RecordParams& record_params, RecordAction record_action,
       se::CommandBuffer* command_buffer) override;
+  bool requires_update_on_execute() const override;
+  bool requires_update_only_for_loop_iteration() const override;
+  std::optional<size_t> max_referenced_loop_depth() const override;
 
   absl::Status SetOrUpdateCommandBufferBranchExecutors(
       std::vector<CommandExecutor> branch_executors);
