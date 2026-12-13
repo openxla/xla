@@ -5379,8 +5379,10 @@ ENTRY main {
 
   class TagPropagation final : public HloDataflowPropagation {
    public:
-    explicit TagPropagation(const HloDataflowAnalysis* analysis)
-        : HloDataflowPropagation(analysis) {}
+    explicit TagPropagation(const HloDataflowAnalysis* analysis,
+                            bool allow_caller_to_while_body = true)
+        : HloDataflowPropagation(analysis),
+          allow_caller_to_while_body_(allow_caller_to_while_body) {}
 
     void SetTag(const HloInstruction* inst, const ShapeIndex& index, int tag) {
       for (const HloValue* val :
@@ -5412,6 +5414,12 @@ ENTRY main {
       return GetTag(instruction, index).has_value();
     }
 
+    bool ShouldPropagateCallerToWhileBody(const HloInstruction*,
+                                          const ShapeIndex&,
+                                          const HloInstruction*) override {
+      return allow_caller_to_while_body_;
+    }
+
     absl::Status PropagateAcrossEdge(const HloInstruction* src_instruction,
                                      const ShapeIndex& src_index,
                                      const HloInstruction* dst_instruction,
@@ -5438,6 +5446,7 @@ ENTRY main {
 
    private:
     absl::flat_hash_map<HloValue::Id, int> tags_;
+    bool allow_caller_to_while_body_;
   };
 
   HloInstruction* x = FindInstruction(module_.get(), "x");
@@ -5461,6 +5470,125 @@ ENTRY main {
                 42);
     }
   }
+
+  ASSERT_OK_AND_ASSIGN(
+      auto ssa_analysis,
+      HloDataflowAnalysis::Run(
+          *module_, /*ssa_form=*/true, /*bitcast_defines_value=*/false,
+          /*execution_threads=*/{}, /*propagate_through_calls=*/false,
+          /*precompute_uses=*/std::nullopt,
+          /*propagate_through_control_flow=*/false));
+  TagPropagation guard_prop(ssa_analysis.get(),
+                            /*allow_caller_to_while_body=*/false);
+  HloInstruction* cond_param =
+      while_inst->while_condition()->parameter_instruction(0);
+  guard_prop.SetTag(while_inst, {}, 7);
+  guard_prop.SetTag(cond_param, {}, 99);
+  ASSERT_OK(guard_prop.PropagateForValue(
+      *ssa_analysis->GetValueSet(cond_param, {}).values().front()));
+  EXPECT_EQ(
+      guard_prop.GetTag(while_inst->while_body()->parameter_instruction(0)),
+      std::nullopt);
+}
+
+TEST_F(HloDataflowAnalysisTest,
+       ForEachCallerBoundaryOrdersSharedCallersByUniqueId) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+HloModule MultiCallerDeterminism
+callee { ROOT p = f32[4] parameter(0) }
+ENTRY main {
+  a = f32[4] parameter(0)
+  call0 = f32[4] call(a), to_apply=callee
+  call1 = f32[4] call(a), to_apply=callee
+  call2 = f32[4] call(a), to_apply=callee
+  ROOT out = (f32[4], f32[4], f32[4]) tuple(call0, call1, call2)
+}
+)hlo"));
+  const HloInstruction* call0 = FindInstruction(module.get(), "call0");
+  const HloInstruction* call1 = FindInstruction(module.get(), "call1");
+  const HloInstruction* call2 = FindInstruction(module.get(), "call2");
+  ASSERT_LT(call0->unique_id(), call1->unique_id());
+  ASSERT_LT(call1->unique_id(), call2->unique_id());
+  std::vector<const HloInstruction*> visited;
+  HloDataflowPropagation::ForEachCallerBoundary(
+      module->GetComputationWithName("callee"),
+      [&](const HloCallBoundary& b) { visited.push_back(b.callsite); });
+  EXPECT_THAT(visited, ::testing::ElementsAre(call0, call1, call2));
+}
+
+TEST_F(HloDataflowAnalysisTest,
+       GetForwardedUseOutputIndexOnlyPrefixesTupleAndTupleAllReduce) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+HloModule ForwardedUseOutputIndex
+sum { ROOT add = f32[] add(f32[] parameter(0), f32[] parameter(1)) }
+ENTRY main {
+  a = f32[4] parameter(0)
+  b = f32[8] parameter(1)
+  tup = (f32[4], f32[8]) tuple(a, b)
+  ar = (f32[4], f32[8]) all-reduce(a, b), replica_groups={{0}}, to_apply=sum
+  ars = (f32[4], f32[8]) all-reduce-start(a, b), replica_groups={{0}},
+    to_apply=sum
+  ard = (f32[4], f32[8]) all-reduce-done(ars)
+  ag = (f32[8], f32[16]) all-gather(a, b), dimensions={0},
+    replica_groups={{0,1}}
+  rs = (f32[2], f32[4]) reduce-scatter(a, b), dimensions={0},
+    replica_groups={{0,1}}, to_apply=sum
+  ROOT out = ((f32[4], f32[8]), (f32[4], f32[8]), (f32[4], f32[8]),
+    (f32[8], f32[16]), (f32[2], f32[4])) tuple(tup, ar, ard, ag, rs)
+}
+)hlo"));
+  HloInstruction* b = FindInstruction(module.get(), "b");
+  EXPECT_EQ(HloDataflowPropagation::GetForwardedUseOutputIndex(
+                HloUse{FindInstruction(module.get(), "tup"), 1, {}}),
+            ShapeIndex({1}));
+  EXPECT_EQ(HloDataflowPropagation::GetForwardedUseOutputIndex(
+                HloUse{FindInstruction(module.get(), "ar"), 1, {}}),
+            ShapeIndex({1}));
+  ASSERT_NE(b, nullptr);
+  for (absl::string_view name : {"ars", "ag", "rs"}) {
+    EXPECT_EQ(HloDataflowPropagation::GetForwardedUseOutputIndex(
+                  HloUse{FindInstruction(module.get(), name), 1, {}}),
+              ShapeIndex({}))
+        << name;
+  }
+}
+
+TEST_F(HloDataflowAnalysisTest,
+       ForEachCallBoundaryPropagatesLateBoundAsyncUpdateParameters) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+HloModule LateBoundAsyncUpdateBoundary
+par_comp {
+  p0 = f32[4] parameter(0)
+  p1 = f32[8] parameter(1)
+  ROOT out = (f32[4], f32[8]) tuple(p0, p1)
+}, execution_thread="parallel"
+ENTRY main {
+  a = f32[4] parameter(0)
+  b = f32[8] parameter(1)
+  start = ((f32[4]), (), s32[]) async-start(a),
+    async_execution_thread="parallel", calls=par_comp
+  update = ((f32[4], f32[8]), (f32[4], f32[8]), ()) async-update(start, b),
+    async_execution_thread="parallel"
+  ROOT done = (f32[4], f32[8]) async-done(update),
+    async_execution_thread="parallel"
+}
+)hlo"));
+  HloComputation* par_comp = module->GetComputationWithName("par_comp");
+  const HloInstruction* start = FindInstruction(module.get(), "start");
+  const HloInstruction* update = FindInstruction(module.get(), "update");
+  std::vector<const HloInstruction*> callers;
+  HloDataflowPropagation::ForEachCallerBoundary(
+      par_comp, [&](const HloCallBoundary& boundary) {
+        callers.push_back(boundary.callsite);
+      });
+  EXPECT_THAT(callers, ::testing::ElementsAre(start, update));
+
+  std::vector<HloInstruction*> update_params;
+  HloDataflowPropagation::ForEachCalledParameter(
+      update, /*operand_number=*/1,
+      [&](HloInstruction* param) { update_params.push_back(param); });
+  EXPECT_THAT(update_params,
+              ::testing::ElementsAre(par_comp->parameter_instruction(1)));
 }
 
 TEST_P(HloDataflowAnalysisTest, LateBoundAsyncStartWrappingDynamicUpdateSlice) {
@@ -6328,6 +6456,106 @@ ENTRY main {
   EXPECT_THAT(GetForwardedInputOutputPairs(done4),
               ElementsAre(Pair(HloOperandIndex{0, {1, 0, 0}}, ShapeIndex{0, 0}),
                           Pair(HloOperandIndex{0, {1, 1}}, ShapeIndex{1})));
+}
+
+TEST_P(HloDataflowAnalysisTest, GetForwardedInputOutputPairsAsyncUpdate) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+par_comp1 {
+  q0 = f32[4] parameter(0)
+  q1 = f32[8] parameter(1)
+  ROOT out = (f32[4], f32[8]) tuple(q0, q1)
+}, execution_thread="parallel"
+
+par_comp2 {
+  q0 = f32[4] parameter(0)
+  ROOT out = (f32[4], f32[8]) custom-call(q0), custom_call_target="foo"
+}, execution_thread="parallel"
+
+par_comp3 {
+  q0 = f32[4] parameter(0)
+  q1 = f32[8] parameter(1)
+  ROOT out = f32[4] custom-call(q0, q1), custom_call_target="bar"
+}, execution_thread="parallel"
+
+dus_comp {
+  dst = f32[4] parameter(0)
+  upd = f32[2] parameter(1)
+  idx = s32[] parameter(2)
+  ROOT out = f32[4] dynamic-update-slice(dst, upd, idx)
+}, execution_thread="parallel"
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[8] parameter(1)
+  p2 = f32[2] parameter(2)
+  c0 = s32[] constant(0)
+
+  start1 = ((f32[4]), (), s32[]) async-start(p0),
+    async_execution_thread="parallel", calls=par_comp1
+  update1 = ((f32[4], f32[8]), (f32[4], f32[8]), ()) async-update(start1, p1),
+    async_execution_thread="parallel"
+  done1 = (f32[4], f32[8]) async-done(update1),
+    async_execution_thread="parallel"
+
+  start2 = ((f32[4]), (f32[4], ()), s32[]) async-start(p0),
+    async_execution_thread="parallel", calls=par_comp2
+  update2 = ((f32[4]), (f32[4], f32[8]), s32[]) async-update(start2),
+    async_execution_thread="parallel"
+  done2 = (f32[4], f32[8]) async-done(update2),
+    async_execution_thread="parallel"
+
+  start3 = ((f32[4]), f32[4], s32[]) async-start(p0),
+    async_execution_thread="parallel", calls=par_comp3
+  update3 = ((f32[4], f32[8]), f32[4], s32[]) async-update(start3, p1),
+    async_execution_thread="parallel"
+  done3 = f32[4] async-done(update3),
+    async_execution_thread="parallel"
+
+  start4 = ((f32[4]), f32[4], s32[]) async-start(p0),
+    async_execution_thread="parallel", calls=dus_comp
+  update4 = ((f32[4], f32[2], s32[]), f32[4], s32[])
+    async-update(start4, p2, c0), async_execution_thread="parallel"
+  done4 = f32[4] async-done(update4),
+    async_execution_thread="parallel"
+
+  ROOT out = ((f32[4], f32[8]), (f32[4], f32[8]), f32[4], f32[4])
+    tuple(done1, done2, done3, done4)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(
+      module_, ParseAndReturnVerifiedModule(kHlo, GetModuleConfigForTest()));
+  const HloDataflowAnalysis& analysis =
+      RunAnalysis(GetParam(), /*bitcast_defines_value=*/false,
+                  /*run_dce=*/false);
+  for (const HloComputation* computation : module_->computations()) {
+    for (const HloInstruction* instruction : computation->instructions()) {
+      ExpectForwardedPairsMatchAnalysis(analysis, instruction);
+    }
+  }
+
+  const HloInstruction* update1 = FindInstruction(module_.get(), "update1");
+  EXPECT_THAT(GetForwardedInputOutputPairs(update1),
+              ElementsAre(Pair(HloOperandIndex{0, {0, 0}}, ShapeIndex{0, 0}),
+                          Pair(HloOperandIndex{1, {}}, ShapeIndex{0, 1})));
+
+  const HloInstruction* update2 = FindInstruction(module_.get(), "update2");
+  EXPECT_THAT(GetForwardedInputOutputPairs(update2),
+              ElementsAre(Pair(HloOperandIndex{0, {0, 0}}, ShapeIndex{0, 0}),
+                          Pair(HloOperandIndex{0, {1, 0}}, ShapeIndex{1, 0})));
+
+  const HloInstruction* update3 = FindInstruction(module_.get(), "update3");
+  EXPECT_THAT(GetForwardedInputOutputPairs(update3),
+              ElementsAre(Pair(HloOperandIndex{0, {0, 0}}, ShapeIndex{0, 0}),
+                          Pair(HloOperandIndex{1, {}}, ShapeIndex{0, 1}),
+                          Pair(HloOperandIndex{0, {1}}, ShapeIndex{1})));
+
+  const HloInstruction* update4 = FindInstruction(module_.get(), "update4");
+  EXPECT_THAT(GetForwardedInputOutputPairs(update4),
+              ElementsAre(Pair(HloOperandIndex{0, {0, 0}}, ShapeIndex{0, 0}),
+                          Pair(HloOperandIndex{1, {}}, ShapeIndex{0, 1}),
+                          Pair(HloOperandIndex{2, {}}, ShapeIndex{0, 2})));
 }
 
 }  // namespace

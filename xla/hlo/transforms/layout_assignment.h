@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <iosfwd>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -28,8 +29,6 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
-#include "absl/container/node_hash_map.h"
-#include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -38,7 +37,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
-#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
@@ -48,8 +46,6 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_layout.h"
 #include "xla/shape_util.h"
-#include "xla/util.h"
-#include "xla/xla_data.pb.h"
 
 namespace xla {
 
@@ -98,9 +94,6 @@ class LayoutConstraint {
   // encountered, higher priority constraints override lower priority ones.
   int64_t priority() const { return priority_; }
 
-  // Returns true if this constraint is set to the default fallback priority.
-  bool IsDefaultPriority() const { return priority_ == kDefaultPriority; }
-
   // Priority of default/fallback layouts when not explicitly specified.
   static constexpr int64_t kDefaultPriority = -2;
   // Beginning priority level used when layout assignment starts.
@@ -134,19 +127,22 @@ std::ostream& operator<<(std::ostream& out, const LayoutConstraint& constraint);
 // - `buffer_`: Points to the LogicalBuffer instance whose output layout is
 //   constrained.
 // - `layout_`: Inlined vector storing the assigned Layout object(s).
-// - `from_user_`: Optional pointer to the user HloInstruction that requested
-//   or induced this buffer layout constraint.
+// - `enforcing_instruction_`: Optional pointer to the HloInstruction that
+//   enforced or induced this buffer layout constraint.
 class BufferLayoutConstraint : public LayoutConstraint {
  public:
   // Constructs a BufferLayoutConstraint for the given HloValue.
   BufferLayoutConstraint(const Layout& layout, const HloValue& buffer,
-                         bool mandatory, bool dfs, int64_t priority);
+                         bool mandatory, bool dfs, int64_t priority,
+                         const HloInstruction* enforcing_instruction = nullptr);
 
   // Returns the constrained HloValue.
   const HloValue& buffer() const { return *buffer_; }
 
   // Returns the target Layout for the buffer.
   const Layout& layout() const { return layout_[0]; }
+
+  bool negotiated() const { return negotiated_; }
 
   // Updates the buffer layout if allowed by priority and mandatory rules,
   // propagating changes back to LayoutAssignment.
@@ -163,8 +159,11 @@ class BufferLayoutConstraint : public LayoutConstraint {
   // The HloValue being constrained.
   const HloValue* buffer_;
 
-  // The consumer instruction that induced this constraint, if any.
-  const HloInstruction* from_user_ = nullptr;
+  // The instruction that enforced or induced this constraint, if any.
+  const HloInstruction* enforcing_instruction_ = nullptr;
+
+  // Whether the active layout was set via NegotiateLayout.
+  bool negotiated_ = false;
 };
 
 // Layout constraint on an operand of an instruction.
@@ -183,8 +182,7 @@ class BufferLayoutConstraint : public LayoutConstraint {
 // - `instruction_`: Points to the consumer HloInstruction imposing the
 //   operand constraint.
 // - `operand_no_`: The zero-based index of the operand being constrained.
-// - `shape_layout_`: Inlined vector storing the expected ShapeLayout for the
-//   operand.
+// - `shape_layout_`: The expected ShapeLayout for the operand.
 class OperandLayoutConstraint : public LayoutConstraint {
  public:
   // Constructs an OperandLayoutConstraint for the specified operand slot.
@@ -193,7 +191,7 @@ class OperandLayoutConstraint : public LayoutConstraint {
                           bool mandatory, bool dfs, int64_t priority);
 
   // Returns the expected ShapeLayout for the operand.
-  const ShapeLayout& shape_layout() const { return shape_layout_[0]; }
+  const ShapeLayout& shape_layout() const { return shape_layout_; }
 
   // Returns the consumer HloInstruction imposing this constraint.
   const HloInstruction* instruction() const { return instruction_; }
@@ -208,13 +206,13 @@ class OperandLayoutConstraint : public LayoutConstraint {
 
   // Updates the operand layout if allowed by priority and mandatory rules.
   bool UpdateLayout(int64_t priority, const Shape& new_shape, bool mandatory,
-                    bool dfs, LayoutAssignment* assignment);
+                    bool dfs);
 
   std::string ToString() const override;
 
  private:
-  // The expected shape layout(s) for the operand.
-  absl::InlinedVector<ShapeLayout, 2> shape_layout_;
+  // The expected shape layout for the operand.
+  ShapeLayout shape_layout_;
 
   // The consumer instruction imposing the constraint.
   const HloInstruction* instruction_;
@@ -231,23 +229,13 @@ class OperandLayoutConstraint : public LayoutConstraint {
 // the interface layout have been explicitly set during layout assignment.
 //
 // Data Structure Usage:
-// - `layout_state_`: A bitmask storing layout state flags
-//   (kDefaultLayoutIsUsed, kResultLayoutIsSet, kParameterLayoutIsSet, or
-//   kComputationLayoutIsSet). Used to track whether parameters, results, or
-//   the overall computation interface layout are explicitly constrained vs.
-//   using default layouts.
+// - `result_layout_is_set_`: Tracks whether the computation result layout is
+//   explicitly constrained rather than using default layouts.
 // - `computation_layout_`: An instance of ComputationLayout containing the
 //   actual ShapeLayout objects for all parameters and the result of the
 //   computation.
 class ComputationLayoutConstraint : public LayoutConstraint {
  public:
-  // Layout state flags indicating which components of the computation
-  // interface layout have been explicitly constrained.
-  static constexpr int64_t kDefaultLayoutIsUsed = 0;
-  static constexpr int64_t kResultLayoutIsSet = 1;
-  static constexpr int64_t kParameterLayoutIsSet = 2;
-  static constexpr int64_t kComputationLayoutIsSet = 3;
-
   // Constructs a ComputationLayoutConstraint for the given computation.
   // If computation_layout is nullptr, initializes a default layout based on
   // the computation's program shape.
@@ -256,9 +244,7 @@ class ComputationLayoutConstraint : public LayoutConstraint {
                                        int64_t priority)
       : LayoutConstraint(/*mandatory=*/true, /*dfs=*/true, priority),
         computation_(computation),
-        layout_state_((computation_layout == nullptr)
-                          ? kDefaultLayoutIsUsed
-                          : kComputationLayoutIsSet),
+        result_layout_is_set_(computation_layout != nullptr),
         computation_layout_(
             (computation_layout == nullptr)
                 ? ComputationLayout(
@@ -282,51 +268,34 @@ class ComputationLayoutConstraint : public LayoutConstraint {
     return &computation_layout_;
   }
 
-  // Resets the computation layout and priority, updating state flags for
-  // result and parameter layouts according to the propagation flags.
+  // Resets the computation layout and priority, marking the result layout as
+  // constrained when `prop_result_layout` is true.
   void ResetComputationLayout(const ComputationLayout& layout, int64_t priority,
-                              bool prop_result_layout,
-                              bool prop_parameter_layout) {
+                              bool prop_result_layout) {
     computation_layout_ = layout;
     priority_ = priority;
     if (prop_result_layout) {
-      layout_state_ |= kResultLayoutIsSet;
-    }
-    if (prop_parameter_layout) {
-      layout_state_ |= kParameterLayoutIsSet;
+      result_layout_is_set_ = true;
     }
   }
 
-  // Resets only the result shape layout, marking result_layout_is_set.
+  // Resets only the result shape layout, marking `result_layout_is_set()`.
   void ResetResultLayout(const ShapeLayout& shape_layout, int64_t priority) {
     *computation_layout_.mutable_result_layout() = shape_layout;
-    layout_state_ |= kResultLayoutIsSet;
+    result_layout_is_set_ = true;
     priority_ = priority;
   }
 
-  // Returns true if parameter layouts have been explicitly set.
-  bool parameter_layout_is_set() const {
-    return layout_state_ & kParameterLayoutIsSet;
-  }
-
   // Returns true if the result layout has been explicitly set.
-  bool result_layout_is_set() const {
-    return layout_state_ & kResultLayoutIsSet;
-  }
-
-  // Returns true if the default layout is currently used.
-  bool default_layout_is_used() const {
-    return layout_state_ == kDefaultLayoutIsUsed;
-  }
+  bool result_layout_is_set() const { return result_layout_is_set_; }
 
   std::string ToString() const override;
 
  private:
   const HloComputation* computation_;
 
-  // Bitmask tracking whether the computation layout is using defaults, or
-  // whether parameter/result layouts have been explicitly constrained.
-  int64_t layout_state_;
+  // Whether the computation result layout has been explicitly constrained.
+  bool result_layout_is_set_ = false;
 
   // The computation interface layout (parameter and result shape layouts).
   ComputationLayout computation_layout_;
@@ -341,9 +310,6 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
   explicit LayoutAssignment(ComputationLayout* entry_computation_layout);
   ~LayoutAssignment() override = default;
   using HloModulePass::Run;
-  const HloDataflowAnalysis& dataflow_analysis() const {
-    return *dataflow_analysis_;
-  }
   absl::string_view name() const override { return "layout-assignment"; }
 
   // Encapsulates all layout constraints associated with a single
@@ -383,9 +349,6 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
     const HloComputation* computation() const { return computation_; }
     HloComputation* computation() { return computation_; }
 
-    // Clears all operand layout constraints associated with this computation.
-    void ResetOperandConstraints() { operand_constraints_.clear(); }
-
     // Returns the constrained ShapeLayout for the given instruction operand,
     // or nullptr if the operand is unconstrained.
     const ShapeLayout* OperandLayout(const HloInstruction* instruction,
@@ -408,9 +371,8 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
 
     // Sets the result layout for the computation and registers the updated
     // computation constraint with the LayoutAssignment pass.
-    absl::Status SetResultLayout(LayoutAssignment* assignment,
-                                 const Shape& shape_with_layout,
-                                 int64_t priority);
+    void SetResultLayout(LayoutAssignment* assignment,
+                         const Shape& shape_with_layout, int64_t priority);
 
     // Accessors for the underlying ComputationLayout and
     // ComputationLayoutConstraint.
@@ -451,23 +413,14 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
     return *FindOrDie(computation_layouts_, computation);
   }
 
-  LayoutConstraints& mutable_computation_constraints(
-      const HloComputation* computation) {
-    return *FindOrDie(computation_layouts_, computation);
-  }
   LayoutConstraints* mutable_computation_constraints(
       HloComputation* computation) {
-    auto it = computation_layouts_.find(computation);
-    LayoutConstraints* constraints = nullptr;
-    if (it == computation_layouts_.end()) {
-      computation_layouts_.emplace(
-          computation,
-          constraints = new LayoutConstraints(
-              computation, nullptr, LayoutConstraint::kDefaultPriority));
-    } else {
-      constraints = (*it).second.get();
+    auto [it, inserted] = computation_layouts_.try_emplace(computation);
+    if (inserted) {
+      it->second = std::make_unique<LayoutConstraints>(
+          computation, nullptr, LayoutConstraint::kDefaultPriority);
     }
-    return constraints;
+    return it->second.get();
   }
   void PushAddedConstraints(const LayoutConstraint* constraint);
 
@@ -495,16 +448,14 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
   absl::Status SetInstructionLayout(const Shape& shape_with_layout,
                                     const HloInstruction* instruction,
                                     bool mandatory = true, bool dfs = true,
-                                    bool allow_alias = false,
-                                    ShapeIndexView subshape_index = {}) {
+                                    bool allow_alias = false) {
     return SetInstructionLayout(shape_with_layout, instruction, mandatory, dfs,
-                                allow_alias, current_priority_, subshape_index);
+                                allow_alias, current_priority_);
   }
   absl::Status SetInstructionLayout(const Shape& shape_with_layout,
                                     const HloInstruction* instruction,
                                     bool mandatory, bool dfs, bool allow_alias,
-                                    int64_t priority,
-                                    ShapeIndexView subshape_index = {});
+                                    int64_t priority);
   // Set the same given layout across all components of the instruction output.
   // It works the same as the API above if the output is a single array.
   absl::Status SetInstructionLayout(const Layout& layout,
@@ -545,12 +496,6 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
                                const HloInstruction* orig_user) {
     return false;
   }
-  virtual bool NegotiateOperandLayout(const HloInstruction* instruction,
-                                      int64_t operand_no,
-                                      const Layout& new_layout,
-                                      const Layout& existing_layout) {
-    return false;
-  }
   // Returns true if overriding an operand buffer's layout during
   // cross computation propagation is allowed to override the existing operand
   // layout constraint on (user, operand_no).
@@ -565,7 +510,9 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
       const HloInstruction* user);
   // Controls when all operands of user must have the same layout as the output.
   virtual bool OutputLayoutAlwaysPropagateToOperands(
-      const HloInstruction* user);
+      const HloInstruction* user) {
+    return !InstructionCanChangeLayoutInstance(user);
+  }
   // Whether to propagate the reduction layout to the operand by preserving the
   // same relative order of the dimensions that are kept, and making the
   // reduction dims the most minor dimensions.
@@ -597,11 +544,6 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
       layout.set_memory_space(buffer.shape().layout().memory_space());
     }
     return layout;
-  }
-  // Called after layouts of an instruction have been finalized to allow
-  // subclasses to check for platform specific assumptions.
-  virtual absl::Status Verify(const HloInstruction* instruction) {
-    return absl::OkStatus();
   }
 
   const BufferLayoutConstraint* GetBufferLayoutConstraint(
@@ -651,28 +593,10 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
       const Layout& operand_layout, const HloInstruction* user,
       int64_t operand_no);
 
-  // Convenient wrapper for InstructionCanChangeLayout which can be overridden
-  // in subclasses.
-  virtual bool InstructionCanChangeLayoutInstance(
-      const HloInstruction* instruction);
-
-  // The shapes in caller can be different from the shapes in callee. For
-  // example, a shape (1024, 128) of an array can be distributed to four threads
-  // so the shape for each thread is (256, 128). When verifying the callee's
-  // shapes based on the caller, we should use this function to compute the
-  // expected shape. The param_id should be the parameter id of the shape or -1
-  // for the result output or unknown.
-  virtual Shape ShardedShape(const HloInstruction* call, const Shape& shape,
-                             int param_id) {
-    return shape;
-  }
-  // When verifying the caller's shapes based on the callee, we should use this
-  // function to compute the expected shape.
-  // The param_id should be the parameter id of the shape or -1 for the result
-  // output or unknown.
-  virtual Shape UnShardedShape(const HloInstruction* call, const Shape& shape,
-                               int param_id) {
-    return shape;
+  // Convenient wrapper for InstructionCanChangeLayout.
+  bool InstructionCanChangeLayoutInstance(
+      const HloInstruction* instruction) const {
+    return InstructionCanChangeLayout(instruction);
   }
 
   // For a custom-call user, propagates the operand constraint to the result
@@ -688,8 +612,10 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
  private:
+  static constexpr int64_t kSubcomputationPriorityBoost = 2;
+
   // Initializes the layout assignment object for a new Run() call.
-  absl::Status Init(HloModule* module);
+  void Init();
 
   // Clones conditional computations with multiple callsites and adds copies
   // for operands of Send and layout-constrained CustomCall instructions.
@@ -707,10 +633,13 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads);
 
-  // Resolves input-output aliasing by resetting layouts to match if they
-  // mismatch. Returns true if any layouts were changed.
-  absl::StatusOr<bool> ResolveInputOutputAliasing(
-      HloModule* module, ComputationLayout* entry_constraint);
+  // Synchronizes, propagates, and resolves entry input_output_alias_config
+  // layouts across parameters and results.
+  void SynchronizeForcedInputOutputAliasing(HloModule* module);
+  absl::Status PropagateConstrainedInputOutputAliasing(
+      HloModule* module,
+      absl::Span<HloComputation* const> computations_to_work);
+  absl::Status ResolveInputOutputAliasing(HloModule* module);
 
   // Adds constraints which must be satisfied for correctness on all
   // backends. Called once prior to propagating constraints.
@@ -734,13 +663,67 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
   absl::Status AddCallConstraints(HloInstruction* instruction);
   absl::Status AddWhileConstraints(HloInstruction* instruction);
   absl::Status AddConditionalConstraints(HloInstruction* instruction);
-  absl::Status AddAsyncStartConstraints(HloInstruction* instruction);
-  absl::Status AddAsyncDoneConstraints(HloInstruction* instruction);
+  absl::Status AddAsyncProducerConstraints(
+      HloInstruction* instruction, bool elevate_result_priority = false);
+  absl::Status AddAsyncDoneConstraints(HloInstruction* instruction,
+                                       LayoutConstraints* constraints);
+  absl::Status SetArrayOperandLayout(const Layout& layout,
+                                     const HloInstruction* instruction,
+                                     int64_t operand_no, bool mandatory,
+                                     bool dfs, int64_t priority,
+                                     bool elevate_mandatory_priority);
+  absl::Status SetInstructionLayout(const Shape& shape_with_layout,
+                                    const HloInstruction* instruction,
+                                    bool mandatory, bool dfs, bool allow_alias,
+                                    int64_t priority,
+                                    bool elevate_mandatory_priority);
+  absl::Status SetOperandLayout(const Shape& shape_with_layout,
+                                const HloInstruction* instruction,
+                                int64_t operand_no, bool mandatory, bool dfs,
+                                int64_t priority,
+                                bool elevate_mandatory_priority);
+  // Enforces a mandatory HLO structural layout on instruction output buffers or
+  // operand_no, elevating priority per leaf or operand to at least any existing
+  // mandatory constraint priority.
+  absl::Status EnforceInstructionLayout(
+      const Shape& shape_with_layout, const HloInstruction* instruction,
+      bool dfs = true, bool allow_alias = false,
+      std::optional<int64_t> min_priority = std::nullopt) {
+    return SetInstructionLayout(shape_with_layout, instruction,
+                                /*mandatory=*/true, dfs, allow_alias,
+                                min_priority.value_or(current_priority_),
+                                /*elevate_mandatory_priority=*/true);
+  }
+  absl::Status EnforceOperandLayout(
+      const Shape& shape_with_layout, const HloInstruction* instruction,
+      int64_t operand_no, bool dfs = true,
+      std::optional<int64_t> min_priority = std::nullopt) {
+    return SetOperandLayout(shape_with_layout, instruction, operand_no,
+                            /*mandatory=*/true, dfs,
+                            min_priority.value_or(current_priority_),
+                            /*elevate_mandatory_priority=*/true);
+  }
+  int64_t MaxBufferPriorityAt(const HloInstruction* instruction) const;
+  absl::Status SetSubcomputationOperandLayout(ShapeLayout param_layout,
+                                              const HloInstruction* instruction,
+                                              int64_t operand_no,
+                                              int64_t min_priority);
+  bool CanOverrideLocalRootAtIndex(
+      const HloInstruction* instruction, const ShapeIndex& index,
+      const HloComputation* local_root_computation) const;
+  absl::Status ConstrainOrOverrideShapeBuffers(
+      const HloInstruction* instruction, const Shape& target_shape,
+      int64_t priority, const HloInstruction* enforcing_user,
+      absl::flat_hash_map<HloValue::Id, int64_t>* override_counts = nullptr,
+      bool* changed = nullptr,
+      const HloComputation* local_root_computation = nullptr,
+      bool allow_mandatory_override = false);
+  absl::Status PropagateCopyDisabledWhileSubcomputations(
+      HloComputation* subcomp, int64_t* sync_priority,
+      absl::flat_hash_map<HloValue::Id, int64_t>* override_counts);
 
-  // Sets the computation result layout based on constraints and
-  // sub-computations.
-  absl::Status AddComputationResultLayoutConstraints(
-      LayoutConstraints* constraints);
+  // Enqueues the entry computation result layout constraint when set.
+  void AddComputationResultLayoutConstraints(LayoutConstraints* constraints);
 
   // Constrains layouts for custom calls that have specific layout requirements.
   absl::Status AddCustomCallConstraints(LayoutConstraints* constraints);
@@ -757,32 +740,26 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
                                    const HloInstruction* dst_instruction,
                                    const ShapeIndex& dst_index,
                                    bool allow_override, bool* changed) override;
-  bool ShouldPropagateAcrossRootBoundary(
-      const HloCallBoundary& boundary) const override;
   const HloComputation* PreferredConditionalBranch(
       const HloInstruction* conditional) const override;
+  const HloInstruction* PreferredWhileBoundarySource(
+      const HloInstruction* while_inst, const ShapeIndex& index,
+      const HloInstruction* fallback_source) override;
   void ResetPropagationState() override;
   absl::Status FlushComputationPropagation() override;
 
-  // Constrains any unconstrained array HloValues at `(instruction, index)` to
-  // `constraint`. If `override_counts` is not nullptr, also overrides an
-  // existing conflicting non mandatory constraint up to `kMaxLayoutProp` times
-  // per buffer. Sets `*changed = true` (if not nullptr) when a constraint is
-  // added or updated.
+  // Constrains unconstrained array HloValues at `(instruction, index)`, or
+  // overrides conflicting constraints when `override_counts` is provided.
   absl::Status ConstrainOrOverrideBuffersAtIndex(
       const HloInstruction* instruction, const ShapeIndex& index,
-      const BufferLayoutConstraint& constraint,
+      const Layout& layout, bool dfs, int64_t priority,
       absl::flat_hash_map<HloValue::Id, int64_t>* override_counts = nullptr,
-      bool* changed = nullptr);
-
-  // Records instructions that lack layout constraints before applying default
-  // layouts.
-  void RecordUnconstrainedLayoutInstructions();
+      bool* changed = nullptr, const HloInstruction* enforcing_user = nullptr,
+      bool allow_mandatory_override = false);
 
   // Iteratively assigns layouts to remaining unconstrained buffers and
   // propagates until all buffers are constrained.
-  absl::Status AssignLayoutsToUnconstrainedBuffers(
-      LayoutConstraints* constraints);
+  absl::Status AssignLayoutsToUnconstrainedBuffers();
 
   // Return a vector containing the constraints which have been added to the
   // LayoutConstraints object since the construction of the object or since the
@@ -813,10 +790,9 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
   // in the computation.
   absl::Status AssignLayouts(LayoutConstraints& constraints);
 
-  // Propagates layout constraints from a set of initial constraints in order to
-  // minimize the local cost of the computation. This propagation is *not*
-  // required for correctness.
-  absl::Status PropagateConstraints(LayoutConstraints* constraints);
+  // Propagates queued layout constraints across the module worklist in order to
+  // minimize local cost. This propagation is *not* required for correctness.
+  absl::Status PropagateConstraints();
 
   absl::Status PropagateBufferConstraintToOperands(
       const BufferLayoutConstraint& buffer_constraint,
@@ -828,15 +804,9 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads);
 
-  // Computes the ComputationLayout of the given constraints based of the
-  // layouts assigned to parameters and root instruction. Also propagate
-  // constraints to computation nested inside.
-  absl::Status CalculateComputationLayout(LayoutConstraints* constraints);
-
-  // Clears the side effects of a previous pass, like added copy instructions.
-  absl::Status ClearPreviousPassSideEffects(
-      HloModule* module,
-      const absl::flat_hash_set<absl::string_view>& execution_threads);
+  // Computes the ComputationLayout of the given constraints based on the
+  // layouts assigned to parameters and root instruction.
+  void CalculateComputationLayout(LayoutConstraints* constraints);
 
   // Propagates the layouts computed by the layout assignment pass on the given
   // computation, to the computation layout passed in to this API.
@@ -849,13 +819,11 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
   // The pointer to the ComputationLayout passed as constructor parameter.
   ComputationLayout* entry_computation_layout_;
 
-  // A copy of entry_computation_layout_ used to reset it to the initial values
-  // during the multiple passes done by the layout assignment operation.
+  // A copy of entry_computation_layout_ used to check which parameter and
+  // result layouts were explicitly specified prior to running the pass.
   ComputationLayout saved_entry_computation_layout_;
 
  protected:
-  static constexpr int64_t kNumberOfPropagationRounds = 2;
-  static constexpr int64_t kMaxPropagationRounds = 6;
   // Sets up the copy instruction according to the characteristic (sharding,
   // metadata, ...) of the reference instruction. The index argument is used
   // when the instruction is a tuple, and in such case the index represents
@@ -879,21 +847,11 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
       const ShapeLayout& operand_layout, HloInstruction* instruction,
       int64_t operand_no);
 
-  // Registers a copy instruction added by the layout assignment pass.
-  void RegisterAddedCopy(HloInstruction* copy) {
-    CHECK_EQ(copy->opcode(), HloOpcode::kCopy);
-    added_copies_.insert(copy);
-  }
-
   // Adds a copy for the operand of an instruction, unless such operand is
   // already a copy, and has a single user (which is forcibly the instruction
   // itself).
   absl::Status AddCopyForOperand(HloInstruction* instruction,
                                  int64_t operand_number);
-
-  void ResetEntryComputationLayout() {
-    *entry_computation_layout_ = saved_entry_computation_layout_;
-  }
 
   // Replaces dataflow_analysis_ and drops the buffer sets memoized from the
   // previous analysis.
@@ -915,25 +873,13 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
   static std::vector<std::pair<const HloInstruction*, int64_t>>
   GetArrayUsesOfBuffer(const HloValue& buffer);
 
-  // The set of HLO instructions which lacked any layout constraint, thus
-  // receiving propagated default layouts.
-  absl::flat_hash_set<const HloInstruction*> unconstrained_layout_instructions_;
-
-  HloPredicate instruction_can_change_layout_func_;
-
   std::string ToString(const LayoutConstraints& constraints) const;
-
-  int64_t current_priority() const { return current_priority_; }
-  // Returns whether the given instruction is in a copy-disabled while loop.
-  bool IsWhileLoopCopyDisabled(const HloInstruction& instruction) const;
 
  private:
   // Returns true if `computation` has an entry in `computation_layouts_` whose
   // ComputationLayout has been explicitly constrained or calculated.
   bool HasConstrainedComputationLayout(const HloComputation* computation) const;
 
-  // Entry computation of the module currently being processed.
-  HloComputation* entry_computation_ = nullptr;
   // Map containing the layouts of all computations assigned so
   // far. Computations are handled in a topological sort where computations are
   // handled before their caller instructions so the layouts of caller
@@ -941,13 +887,8 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
   absl::flat_hash_map<const HloComputation*, std::unique_ptr<LayoutConstraints>>
       computation_layouts_;
 
-  // Map from branch computations to the result layout they should apply.
-  absl::flat_hash_map<const HloComputation*, ComputationLayout>
-      conditional_mismatch_;
-
-  // Every copy added to the module by the layout assignment pass is registered
-  // here.
-  absl::flat_hash_set<HloInstruction*> added_copies_;
+  // Subcomputations whose result layout was pinned externally by their caller.
+  absl::flat_hash_set<const HloComputation*> pinned_result_computations_;
 
   // Array-shaped buffers which have not yet been constrained, in id order.
   absl::btree_set<HloValue::Id> unconstrained_buffer_ids_;
@@ -962,8 +903,7 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
 
   // Buffer layout constraints stored densely by HloValue::Id, which the
   // dataflow analysis assigns sequentially. Clear() invalidates every entry
-  // in O(1) by bumping a generation, so no table is destroyed and rebuilt per
-  // propagation round.
+  // in O(1) by bumping a generation across pass invocations.
   class BufferConstraintTable {
    public:
     // The live constraint of `id`, or nullptr.
@@ -1005,13 +945,9 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
   // Stores the set of while computations that have copy disabled.
   absl::flat_hash_set<const HloComputation*> copy_disabled_while_computations_;
 
-  // Tracks whether while loop parameter/condition layouts changed in the
-  // current propagation round and require another round to converge.
-  bool while_layout_changed_ = false;
-
   // When true, PropagateConstraints also propagates newly constrained buffers
-  // across computation boundaries (kCall, kWhile, kConditional, kAsyncStart)
-  // into unconstrained HloValues.
+  // across computation boundaries (kCall, kWhile, kConditional, kAsyncStart,
+  // kAsyncUpdate) into unconstrained HloValues.
   bool propagate_cross_computation_constraints_ = false;
 
   // Per-buffer override counts used during HloDataflowPropagation::Run.
